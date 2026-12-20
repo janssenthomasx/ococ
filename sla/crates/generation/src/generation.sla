@@ -1,0 +1,1251 @@
+// Generation -- SLA port of lib/generation.ml (generation
+// job polling on a virtual millisecond clock: Status /
+// Route / Started / Poll / polling / wait / resultEvents,
+// ProgressEvent observations, Timeout reason).
+//
+// Representation mappings (behavior identical):
+//   - float option fields -> GnOptF { has, bits } (f64
+//     stored as bits in aggregates, GAPS.md G6).
+//   - route callbacks (status/result/cancel) -> scripted
+//     GnRoute: a status outcome sequence (last repeats),
+//     one result outcome, an optional cancel outcome, with
+//     call counters (GAPS.md G10/G16).
+//   - float_of_string_opt -> gn_float_of_string: exact
+//     OCaml grammar (leading whitespace, sign, inf/nan,
+//     hex floats, underscores in digit runs) with correct
+//     round-to-nearest-even via bignum ratio rounding.
+//   - Printf "%g" -> gn_format_g (6 significant digits,
+//     C99 %g selection); "%.3f" in format_duration ->
+//     scaled round-half-even.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+fn gn_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn gn_i64_str(v: i64) -> Str {
+    if v == 0 { return gn_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn gn_u64_hex(v: u64) -> Str {
+    let hex: Str = gn_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let nib: u64 = (v >> (shift as u64)) & 15;
+        out.push(str_byte(hex, nib) as u8);
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+// ---- bignum (little-endian u32 limbs) ----
+
+fn bn_zero() -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(0);
+    return b;
+}
+
+fn bn_is_zero(b: &Vec<u32>) -> bool {
+    let i: i64 = 0;
+    let zero: bool = true;
+    while i < len(b) {
+        if b[i] != 0 { zero = false; };
+        i = i + 1;
+    }
+    return zero;
+}
+
+fn bn_bitlen(b: &Vec<u32>) -> i64 {
+    let i: i64 = len(b) - 1;
+    while i > 0 && b[i] == 0 { i = i - 1; }
+    let top: u32 = b[i];
+    let bits: i64 = 0;
+    let t: u32 = top;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return i * 32 + bits;
+}
+
+fn bn_mul_small(b: &Vec<u32>, m: u32) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) {
+        let cur: u64 = (b[i] as u64) * (m as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        b.push((carry & 4294967295) as u32);
+        carry = carry >> 32;
+    }
+}
+
+fn bn_add_small(b: &Vec<u32>, a: u32) {
+    let carry: u64 = a as u64;
+    let i: i64 = 0;
+    while carry > 0 {
+        if i >= len(b) { b.push(0); };
+        let cur: u64 = (b[i] as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn bn_copy(b: &Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bn_shl(b: &Vec<u32>, k: i64) -> Vec<u32> {
+    if k == 0 { return bn_copy(b); };
+    let limb_shift: i64 = k / 32;
+    let bit_shift: u64 = (k % 32) as u64;
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u32 = 0;
+    let j: i64 = 0;
+    while j < len(b) {
+        let cur: u64 = ((b[j] as u64) << bit_shift) | (carry as u64);
+        out.push((cur & 4294967295) as u32);
+        carry = (cur >> 32) as u32;
+        j = j + 1;
+    }
+    if carry > 0 { out.push(carry); };
+    return out;
+}
+
+fn bn_cmp(a: &Vec<u32>, b: &Vec<u32>) -> i64 {
+    let la: i64 = bn_bitlen(a);
+    let lb: i64 = bn_bitlen(b);
+    if la < lb { return -1; };
+    if la > lb { return 1; };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u32 = 0;
+        if i < len(a) { av = a[i]; };
+        let bv: u32 = 0;
+        if i < len(b) { bv = b[i]; };
+        if av < bv { return -1; };
+        if av > bv { return 1; };
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn bn_sub(a: &Vec<u32>, b: &Vec<u32>) {
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: i64 = 0;
+        if i < len(b) { bv = b[i] as i64; };
+        let cur: i64 = (a[i] as i64) - bv - borrow;
+        if cur < 0 {
+            a[i] = (cur & 4294967295) as u32;
+            borrow = 1;
+        } else {
+            a[i] = cur as u32;
+            borrow = 0;
+        };
+        i = i + 1;
+    }
+}
+
+struct GnDiv {
+    q: u64,
+    sticky: bool,
+}
+
+// Quotient must fit in 62 bits (callers scale accordingly).
+fn bn_div_q(num: &Vec<u32>, den: &Vec<u32>) -> GnDiv {
+    let rem: Vec<u32> = bn_copy(num);
+    let q: u64 = 0;
+    let shift: i64 = bn_bitlen(num) - bn_bitlen(den);
+    let i: i64 = shift;
+    while i >= 0 {
+        let d: Vec<u32> = bn_shl(den, i);
+        if bn_cmp(&rem, &d) >= 0 {
+            bn_sub(&rem, &d);
+            q = q | (1 << (i as u64));
+        };
+        i = i - 1;
+    }
+    return GnDiv { q: q, sticky: !bn_is_zero(&rem) };
+}
+
+fn u64_bitlen(v: u64) -> i64 {
+    let bits: i64 = 0;
+    let t: u64 = v;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return bits;
+}
+
+// Round num/den * 2^exp2 to f64 bits (positive, round to
+// nearest even, subnormals and overflow included).
+fn gn_round_ratio(num: &Vec<u32>, den: &Vec<u32>, exp2: i64) -> u64 {
+    if bn_is_zero(num) { return 0; };
+    let bl: i64 = bn_bitlen(num) - bn_bitlen(den);
+    let k: i64 = 60 - bl;
+    let n2: Vec<u32> = bn_copy(num);
+    let d2: Vec<u32> = bn_copy(den);
+    if k >= 0 {
+        n2 = bn_shl(num, k);
+    } else {
+        d2 = bn_shl(den, 0 - k);
+    };
+    let div: GnDiv = bn_div_q(&n2, &d2);
+    let q: u64 = div.q;
+    let e2: i64 = exp2 - k;
+    let qbits: i64 = u64_bitlen(q);
+    let shift: i64 = qbits - 53;
+    let e: i64 = e2 + shift + 52;
+    if e < -1022 {
+        let s: i64 = 0 - (e2 + 1074);
+        let units: u64 = q >> (s as u64);
+        let dropped: u64 = q & ((1 << (s as u64)) - 1);
+        let halfway: u64 = 1 << ((s - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || units % 2 == 1)) {
+            units = units + 1;
+        };
+        return units;
+    };
+    let mant: u64 = q;
+    if shift > 0 {
+        mant = q >> (shift as u64);
+        let dropped: u64 = q & ((1 << (shift as u64)) - 1);
+        let halfway: u64 = 1 << ((shift - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || mant % 2 == 1)) {
+            mant = mant + 1;
+        };
+    } else if shift < 0 {
+        mant = q << ((0 - shift) as u64);
+    };
+    let ee: i64 = e;
+    if mant == 9007199254740992 {
+        mant = mant >> 1;
+        ee = ee + 1;
+    };
+    if ee > 1023 { return 9218868437227405312; };
+    return (((ee + 1023) as u64) << 52) | (mant - 4503599627370496);
+}
+
+struct GnParts {
+    m: u64,
+    e: i64,
+}
+
+// Decompose positive finite f64: value = m * 2^e.
+fn gn_f64_parts(f: f64) -> GnParts {
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 0 {
+        return GnParts { m: frac, e: -1074 };
+    };
+    return GnParts { m: frac | 4503599627370496, e: (exp_field as i64) - 1075 };
+}
+
+fn bn_from_u64(v: u64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push((v & 4294967295) as u32);
+    b.push((v >> 32) as u32);
+    return b;
+}
+
+// Exact round-half-even of m * 2^e * 10^k to an integer
+// (result assumed to fit i64 comfortably).
+fn gn_round_scaled_int(m: u64, e: i64, k: i64) -> i64 {
+    if m == 0 { return 0; };
+    let num: Vec<u32> = bn_from_u64(m);
+    let den: Vec<u32> = Vec::new();
+    den.push(1);
+    let exp2: i64 = e + k;
+    if k >= 0 {
+        let p5: Vec<u32> = bn_pow5(k);
+        bn_mul_bn(&num, &p5);
+    } else {
+        den = bn_pow5(0 - k);
+    };
+    let bl: i64 = bn_bitlen(&num) - bn_bitlen(&den);
+    let kk: i64 = 60 - bl;
+    let n2: Vec<u32> = bn_copy(&num);
+    let d2: Vec<u32> = bn_copy(&den);
+    if kk >= 0 {
+        n2 = bn_shl(&num, kk);
+    } else {
+        d2 = bn_shl(&den, 0 - kk);
+    };
+    let div: GnDiv = bn_div_q(&n2, &d2);
+    let e2: i64 = exp2 - kk;
+    let sh: i64 = 0 - e2;
+    if sh <= 0 {
+        return (div.q << ((0 - sh) as u64)) as i64;
+    };
+    let intpart: u64 = div.q >> (sh as u64);
+    let dropped: u64 = div.q & ((1 << (sh as u64)) - 1);
+    let halfway: u64 = 1 << ((sh - 1) as u64);
+    if dropped > halfway || (dropped == halfway && (div.sticky || intpart % 2 == 1)) {
+        intpart = intpart + 1;
+    };
+    return intpart as i64;
+}
+
+fn bn_pow5(e: i64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(1);
+    let i: i64 = 0;
+    while i < e {
+        bn_mul_small(&b, 5);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn gn_is_space(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13;
+}
+
+fn gn_lower(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; };
+    return c;
+}
+
+fn gn_match_word(s: Str, start: u64, word: Str) -> bool {
+    if start + word.len != s.len { return false; };
+    let i: u64 = 0;
+    let ok: bool = true;
+    while i < word.len && ok {
+        if gn_lower(str_byte(s, start + i)) != str_byte(word, i) { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn gn_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return -1;
+}
+
+struct GnParse {
+    ok: bool,
+    bits: u64,
+}
+
+fn gn_parse_fail() -> GnParse {
+    return GnParse { ok: false, bits: 0 };
+}
+
+// Decimal digit run with underscores: returns digits value
+// accumulated into bn and count via struct.
+struct GnDigits {
+    bn: Vec<u32>,
+    count: i64,
+    next: u64,
+}
+
+fn gn_scan_decimal_digits(s: Str, start: u64) -> GnDigits {
+    let bn: Vec<u32> = bn_zero();
+    let count: i64 = 0;
+    let i: u64 = start;
+    let going: bool = true;
+    while going && i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c >= 48 && c <= 57 {
+            bn_mul_small(&bn, 10);
+            bn_add_small(&bn, (c - 48) as u32);
+            count = count + 1;
+            i = i + 1;
+        } else if c == 95 {
+            i = i + 1;
+        } else {
+            going = false;
+        };
+    }
+    return GnDigits { bn: bn, count: count, next: i };
+}
+
+fn gn_scan_hex_digits(s: Str, start: u64) -> GnDigits {
+    let bn: Vec<u32> = bn_zero();
+    let count: i64 = 0;
+    let i: u64 = start;
+    let going: bool = true;
+    while going && i < s.len {
+        let c: i64 = str_byte(s, i);
+        let v: i64 = gn_hex_val(c);
+        if v >= 0 {
+            bn_mul_small(&bn, 16);
+            bn_add_small(&bn, v as u32);
+            count = count + 1;
+            i = i + 1;
+        } else if c == 95 {
+            i = i + 1;
+        } else {
+            going = false;
+        };
+    }
+    return GnDigits { bn: bn, count: count, next: i };
+}
+
+// Exponent digits (decimal, underscores allowed); value
+// capped at 1000000 in magnitude.
+struct GnExp {
+    ok: bool,
+    value: i64,
+    next: u64,
+}
+
+fn gn_scan_exponent(s: Str, start: u64) -> GnExp {
+    let i: u64 = start;
+    let neg: bool = false;
+    if i < s.len && (str_byte(s, i) == 43 || str_byte(s, i) == 45) {
+        neg = str_byte(s, i) == 45;
+        i = i + 1;
+    };
+    let value: i64 = 0;
+    let count: i64 = 0;
+    let going: bool = true;
+    while going && i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c >= 48 && c <= 57 {
+            if value < 1000000 {
+                value = value * 10 + (c - 48);
+            };
+            count = count + 1;
+            i = i + 1;
+        } else if c == 95 {
+            i = i + 1;
+        } else {
+            going = false;
+        };
+    }
+    if count == 0 { return GnExp { ok: false, value: 0, next: i }; };
+    if neg { value = 0 - value; };
+    return GnExp { ok: true, value: value, next: i };
+}
+
+fn gn_float_bits_of_string(s: Str) -> GnParse {
+    let i: u64 = 0;
+    while i < s.len && gn_is_space(str_byte(s, i)) { i = i + 1; }
+    if i >= s.len { return gn_parse_fail(); };
+    let neg: bool = false;
+    if str_byte(s, i) == 43 || str_byte(s, i) == 45 {
+        neg = str_byte(s, i) == 45;
+        i = i + 1;
+    };
+    let sign_bits: u64 = 0;
+    if neg { sign_bits = 9223372036854775808; };
+    if gn_match_word(s, i, gn_s("inf")) || gn_match_word(s, i, gn_s("infinity")) {
+        return GnParse { ok: true, bits: sign_bits | 9218868437227405312 };
+    };
+    if gn_match_word(s, i, gn_s("nan")) {
+        return GnParse { ok: true, bits: sign_bits | 9221120237041090560 };
+    };
+    if i + 1 < s.len && str_byte(s, i) == 48 && (str_byte(s, i + 1) == 120 || str_byte(s, i + 1) == 88) {
+        let int_part: GnDigits = gn_scan_hex_digits(s, i + 2);
+        let frac_part: GnDigits = GnDigits { bn: bn_zero(), count: 0, next: int_part.next };
+        let mant: Vec<u32> = int_part.bn;
+        let frac_digits: i64 = 0;
+        let next: u64 = int_part.next;
+        if next < s.len && str_byte(s, next) == 46 {
+            frac_part = gn_scan_hex_digits(s, next + 1);
+            let j: i64 = 0;
+            while j < frac_part.count {
+                bn_mul_small(&mant, 16);
+                j = j + 1;
+            }
+            bn_add_bn(&mant, &frac_part.bn);
+            frac_digits = frac_part.count;
+            next = frac_part.next;
+        };
+        if int_part.count + frac_digits == 0 { return gn_parse_fail(); };
+        let pexp: i64 = 0;
+        if next < s.len && (str_byte(s, next) == 112 || str_byte(s, next) == 80) {
+            let e: GnExp = gn_scan_exponent(s, next + 1);
+            if !e.ok { return gn_parse_fail(); };
+            pexp = e.value;
+            next = e.next;
+        };
+        if next != s.len { return gn_parse_fail(); };
+        if bn_is_zero(&mant) { return GnParse { ok: true, bits: sign_bits }; };
+        let exp2: i64 = pexp - 4 * frac_digits;
+        if exp2 > 10000 { return GnParse { ok: true, bits: sign_bits | 9218868437227405312 }; };
+        if exp2 < -10000 { return GnParse { ok: true, bits: sign_bits }; };
+        let one: Vec<u32> = Vec::new();
+        one.push(1);
+        return GnParse { ok: true, bits: sign_bits | gn_round_ratio(&mant, &one, exp2) };
+    };
+    let int_part: GnDigits = gn_scan_decimal_digits(s, i);
+    let digits: Vec<u32> = int_part.bn;
+    let frac_digits: i64 = 0;
+    let next: u64 = int_part.next;
+    if next < s.len && str_byte(s, next) == 46 {
+        let frac_part: GnDigits = gn_scan_decimal_digits(s, next + 1);
+        let j: i64 = 0;
+        while j < frac_part.count {
+            bn_mul_small(&digits, 10);
+            j = j + 1;
+        }
+        bn_add_bn(&digits, &frac_part.bn);
+        frac_digits = frac_part.count;
+        next = frac_part.next;
+    };
+    if int_part.count + frac_digits == 0 { return gn_parse_fail(); };
+    let exp10: i64 = 0 - frac_digits;
+    if next < s.len && (str_byte(s, next) == 101 || str_byte(s, next) == 69) {
+        let e: GnExp = gn_scan_exponent(s, next + 1);
+        if !e.ok { return gn_parse_fail(); };
+        exp10 = exp10 + e.value;
+        next = e.next;
+    };
+    if next != s.len { return gn_parse_fail(); };
+    if bn_is_zero(&digits) { return GnParse { ok: true, bits: sign_bits }; };
+    let total_digits: i64 = int_part.count + frac_digits;
+    if exp10 >= 0 {
+        if exp10 > 400 { return GnParse { ok: true, bits: sign_bits | 9218868437227405312 }; };
+        let num: Vec<u32> = bn_copy(&digits);
+        let p5: Vec<u32> = bn_pow5(exp10);
+        bn_mul_bn(&num, &p5);
+        let one: Vec<u32> = Vec::new();
+        one.push(1);
+        return GnParse { ok: true, bits: sign_bits | gn_round_ratio(&num, &one, exp10) };
+    };
+    if total_digits + exp10 < -330 {
+        return GnParse { ok: true, bits: sign_bits };
+    };
+    let den: Vec<u32> = bn_pow5(0 - exp10);
+    return GnParse { ok: true, bits: sign_bits | gn_round_ratio(&digits, &den, exp10) };
+}
+
+fn bn_add_bn(a: &Vec<u32>, b: &Vec<u32>) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) || carry > 0 {
+        if i >= len(a) { a.push(0); };
+        let bv: u64 = 0;
+        if i < len(b) { bv = b[i] as u64; };
+        let cur: u64 = (a[i] as u64) + bv + carry;
+        a[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn bn_mul_bn(a: &Vec<u32>, b: &Vec<u32>) {
+    let out: Vec<u32> = Vec::new();
+    let total: i64 = len(a) + len(b);
+    let z: i64 = 0;
+    while z < total {
+        out.push(0);
+        z = z + 1;
+    }
+    let i: i64 = 0;
+    while i < len(a) {
+        let carry: u64 = 0;
+        let j: i64 = 0;
+        while j < len(b) {
+            let cur: u64 = (out[i + j] as u64) + (a[i] as u64) * (b[j] as u64) + carry;
+            out[i + j] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            j = j + 1;
+        }
+        let k: i64 = i + len(b);
+        while carry > 0 {
+            let cur: u64 = (out[k] as u64) + carry;
+            out[k] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    let n: i64 = 0;
+    while n < len(out) {
+        if n < len(a) { a[n] = out[n]; } else { a.push(out[n]); };
+        n = n + 1;
+    }
+}
+
+// float_of_string_opt equivalent: GnParse { ok, bits }
+// (Option<f64> is outside the SLA subset, GAPS.md G6).
+fn gn_float_of_string(s: Str) -> GnParse {
+    return gn_float_bits_of_string(s);
+}
+
+// ---- Printf %g / %.3f mirrors ----
+
+fn gn_round_half_even_i64(x: f64) -> i64 {
+    let n: i64 = x as i64;
+    let frac: f64 = x - (n as f64);
+    if frac > 0.5 { return n + 1; };
+    if frac == 0.5 && n % 2 != 0 { return n + 1; };
+    return n;
+}
+
+fn gn_digits6(m: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let div: i64 = 100000;
+    let v: i64 = m;
+    while div >= 1 {
+        out.push((48 + v / div) as u8);
+        v = v % div;
+        div = div / 10;
+    }
+    return str_from_vec(out);
+}
+
+fn gn_trim_zeros(s: Str) -> Str {
+    let stop: u64 = s.len;
+    while stop > 0 && str_byte(s, stop - 1) == 48 { stop = stop - 1; }
+    return str_sub(s, 0, stop);
+}
+
+fn gn_format_g(f: f64) -> Str {
+    let bits: u64 = f64_to_bits(f);
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac_field: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac_field != 0 {
+            if neg { return gn_s("-nan"); };
+            return gn_s("nan");
+        };
+        if neg { return gn_s("-inf"); };
+        return gn_s("inf");
+    };
+    if f == 0.0 {
+        if neg { return gn_s("-0"); };
+        return gn_s("0");
+    };
+    let a: f64 = f;
+    if neg { a = 0.0 - f; };
+    let x: f64 = a;
+    let e10: i64 = 0;
+    while x >= 10.0 {
+        x = x / 10.0;
+        e10 = e10 + 1;
+    }
+    while x < 1.0 {
+        x = x * 10.0;
+        e10 = e10 - 1;
+    }
+    let parts: GnParts = gn_f64_parts(a);
+    let m: i64 = gn_round_scaled_int(parts.m, parts.e, 5 - e10);
+    if m >= 1000000 {
+        m = 100000;
+        e10 = e10 + 1;
+    } else if m < 100000 {
+        e10 = e10 - 1;
+        m = gn_round_scaled_int(parts.m, parts.e, 5 - e10);
+        if m >= 1000000 {
+            m = 100000;
+            e10 = e10 + 1;
+        };
+    };
+    let digits: Str = gn_digits6(m);
+    let out: Str = str_empty();
+    if neg { out = gn_s("-"); };
+    if e10 >= -4 && e10 < 6 {
+        if e10 >= 0 {
+            out = str_cat(out, str_sub(digits, 0, (e10 + 1) as u64));
+            let frac: Str = gn_trim_zeros(str_sub(digits, (e10 + 1) as u64, (5 - e10) as u64));
+            if frac.len > 0 {
+                out = str_cat(out, gn_s("."));
+                out = str_cat(out, frac);
+            };
+        } else {
+            out = str_cat(out, gn_s("0."));
+            let zeros: i64 = 0 - e10 - 1;
+            let zi: i64 = 0;
+            while zi < zeros {
+                out = str_cat(out, gn_s("0"));
+                zi = zi + 1;
+            }
+            out = str_cat(out, gn_trim_zeros(digits));
+        };
+        return out;
+    };
+    out = str_cat(out, str_sub(digits, 0, 1));
+    let frac: Str = gn_trim_zeros(str_sub(digits, 1, 5));
+    if frac.len > 0 {
+        out = str_cat(out, gn_s("."));
+        out = str_cat(out, frac);
+    };
+    out = str_cat(out, gn_s("e"));
+    if e10 < 0 {
+        out = str_cat(out, gn_s("-"));
+        e10 = 0 - e10;
+    } else {
+        out = str_cat(out, gn_s("+"));
+    };
+    if e10 < 10 { out = str_cat(out, gn_s("0")); };
+    out = str_cat(out, gn_i64_str(e10));
+    return out;
+}
+
+fn gn_format_3f(value: f64) -> Str {
+    let parts: GnParts = gn_f64_parts(value);
+    let n: i64 = gn_round_scaled_int(parts.m, parts.e, 3);
+    let int_part: i64 = n / 1000;
+    let frac: i64 = n % 1000;
+    let out: Str = str_cat(gn_i64_str(int_part), gn_s("."));
+    if frac < 100 { out = str_cat(out, gn_s("0")); };
+    if frac < 10 { out = str_cat(out, gn_s("0")); };
+    out = str_cat(out, gn_i64_str(frac));
+    return out;
+}
+
+fn gn_duration_trim(value: f64) -> Str {
+    let iv: i64 = value as i64;
+    if (iv as f64) == value {
+        return gn_i64_str(iv);
+    };
+    let text: Str = gn_format_3f(value);
+    let stop: u64 = text.len;
+    while stop > 0 && str_byte(text, stop - 1) == 48 { stop = stop - 1; }
+    return str_sub(text, 0, stop);
+}
+
+fn gn_format_duration(ms: f64) -> Str {
+    if ms >= 86400000.0 { return str_cat(gn_duration_trim(ms / 86400000.0), gn_s("d")); };
+    if ms >= 3600000.0 { return str_cat(gn_duration_trim(ms / 3600000.0), gn_s("h")); };
+    if ms >= 60000.0 { return str_cat(gn_duration_trim(ms / 60000.0), gn_s("m")); };
+    if ms >= 1000.0 { return str_cat(gn_duration_trim(ms / 1000.0), gn_s("s")); };
+    if ms >= 1.0 { return str_cat(gn_duration_trim(ms), gn_s("ms")); };
+    if ms > 0.0 { return str_cat(gn_duration_trim(ms * 1000.0), gn_s("µs")); };
+    return gn_s("0");
+}
+
+fn gn_trim(s: Str) -> Str {
+    let start: u64 = 0;
+    while start < s.len {
+        let c: i64 = str_byte(s, start);
+        if c == 32 || c == 12 || c == 10 || c == 13 || c == 9 {
+            start = start + 1;
+        } else {
+            break;
+        };
+    }
+    let stop: u64 = s.len;
+    while stop > start {
+        let c: i64 = str_byte(s, stop - 1);
+        if c == 32 || c == 12 || c == 10 || c == 13 || c == 9 {
+            stop = stop - 1;
+        } else {
+            break;
+        };
+    }
+    return str_sub(s, start, stop - start);
+}
+
+fn gn_duration_factor(unit: Str) -> GnParse {
+    if str_equal(unit, gn_s("nanos")) || str_equal(unit, gn_s("nano")) || str_equal(unit, gn_s("ns")) { return GnParse { ok: true, bits: f64_to_bits(0.000001) }; };
+    if str_equal(unit, gn_s("micros")) || str_equal(unit, gn_s("micro")) || str_equal(unit, gn_s("us")) { return GnParse { ok: true, bits: f64_to_bits(0.001) }; };
+    if str_equal(unit, gn_s("millis")) || str_equal(unit, gn_s("milli")) || str_equal(unit, gn_s("ms")) { return GnParse { ok: true, bits: f64_to_bits(1.0) }; };
+    if str_equal(unit, gn_s("seconds")) || str_equal(unit, gn_s("second")) || str_equal(unit, gn_s("s")) { return GnParse { ok: true, bits: f64_to_bits(1000.0) }; };
+    if str_equal(unit, gn_s("minutes")) || str_equal(unit, gn_s("minute")) || str_equal(unit, gn_s("m")) { return GnParse { ok: true, bits: f64_to_bits(60000.0) }; };
+    if str_equal(unit, gn_s("hours")) || str_equal(unit, gn_s("hour")) || str_equal(unit, gn_s("h")) { return GnParse { ok: true, bits: f64_to_bits(3600000.0) }; };
+    if str_equal(unit, gn_s("days")) || str_equal(unit, gn_s("day")) || str_equal(unit, gn_s("d")) { return GnParse { ok: true, bits: f64_to_bits(86400000.0) }; };
+    if str_equal(unit, gn_s("weeks")) || str_equal(unit, gn_s("week")) || str_equal(unit, gn_s("w")) { return GnParse { ok: true, bits: f64_to_bits(604800000.0) }; };
+    return gn_parse_fail();
+}
+
+fn gn_duration_of_string(input: Str) -> GnParse {
+    let trimmed: Str = gn_trim(input);
+    let tokens: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i <= trimmed.len {
+        if i == trimmed.len || str_byte(trimmed, i) == 32 {
+            if i > start {
+                tokens.push(str_sub(trimmed, start, i - start));
+            };
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    if len(tokens) == 1 {
+        return gn_float_of_string(tokens[0]);
+    };
+    if len(tokens) == 2 {
+        let value: GnParse = gn_float_of_string(tokens[0]);
+        let result: GnParse = gn_parse_fail();
+        if value.ok {
+            let factor: GnParse = gn_duration_factor(tokens[1]);
+            if factor.ok {
+                result = GnParse { ok: true, bits: f64_to_bits(f64_from_bits(value.bits) * f64_from_bits(factor.bits)) };
+            };
+        };
+        return result;
+    };
+    return gn_parse_fail();
+}
+
+// ---- types ----
+
+struct GnError {
+    tag: Str,
+    message: Str,
+    has_problem: bool,
+    problem: Str,
+    has_scope: bool,
+    scope: Str,
+    has_timeout: bool,
+    timeout_ms: i64,
+    retryable: bool,
+}
+
+fn gn_make_error(tag: Str, message: Str, has_problem: bool, problem: Str, has_scope: bool, scope: Str, has_timeout: bool, timeout_ms: i64, retryable: bool) -> GnError {
+    return GnError { tag: tag, message: message, has_problem: has_problem, problem: problem, has_scope: has_scope, scope: scope, has_timeout: has_timeout, timeout_ms: timeout_ms, retryable: retryable };
+}
+
+fn gn_error_copy(e: &GnError) -> GnError {
+    return GnError { tag: e.tag, message: e.message, has_problem: e.has_problem, problem: e.problem, has_scope: e.has_scope, scope: e.scope, has_timeout: e.has_timeout, timeout_ms: e.timeout_ms, retryable: e.retryable };
+}
+
+struct GnOptF {
+    has: bool,
+    bits: u64,
+}
+
+fn gn_optf_none() -> GnOptF {
+    return GnOptF { has: false, bits: 0 };
+}
+
+fn gn_optf(f: f64) -> GnOptF {
+    return GnOptF { has: true, bits: f64_to_bits(f) };
+}
+
+struct GnRunning {
+    progress: GnOptF,
+    window: GnOptF,
+    total_windows: GnOptF,
+    rendered_seconds: GnOptF,
+    eta_seconds: GnOptF,
+    queue_position: GnOptF,
+    queue_wait_seconds: GnOptF,
+    has_phase: bool,
+    phase: Str,
+    step: GnOptF,
+    total_steps: GnOptF,
+    refine_step: GnOptF,
+    refine_total: GnOptF,
+    has_preview: bool,
+    preview_urls: Vec<Str>,
+}
+
+fn gn_running_empty() -> GnRunning {
+    return GnRunning {
+        progress: gn_optf_none(), window: gn_optf_none(), total_windows: gn_optf_none(),
+        rendered_seconds: gn_optf_none(), eta_seconds: gn_optf_none(),
+        queue_position: gn_optf_none(), queue_wait_seconds: gn_optf_none(),
+        has_phase: false, phase: str_empty(),
+        step: gn_optf_none(), total_steps: gn_optf_none(),
+        refine_step: gn_optf_none(), refine_total: gn_optf_none(),
+        has_preview: false, preview_urls: Vec::new(),
+    };
+}
+
+fn gn_running_copy(r: &GnRunning) -> GnRunning {
+    return GnRunning {
+        progress: r.progress, window: r.window, total_windows: r.total_windows,
+        rendered_seconds: r.rendered_seconds, eta_seconds: r.eta_seconds,
+        queue_position: r.queue_position, queue_wait_seconds: r.queue_wait_seconds,
+        has_phase: r.has_phase, phase: r.phase,
+        step: r.step, total_steps: r.total_steps,
+        refine_step: r.refine_step, refine_total: r.refine_total,
+        has_preview: r.has_preview, preview_urls: r.preview_urls,
+    };
+}
+
+// status kind: 0 Running, 1 Completed, 2 Failed,
+// 3 Cancelled, 4 Expired.
+struct GnStatus {
+    kind: i64,
+    running: GnRunning,
+    error: GnError,
+}
+
+fn gn_status_copy(s: &GnStatus) -> GnStatus {
+    return GnStatus { kind: s.kind, running: gn_running_copy(&s.running), error: gn_error_copy(&s.error) };
+}
+
+fn gn_status_running(r: GnRunning) -> GnStatus {
+    return GnStatus { kind: 0, running: r, error: gn_make_error(str_empty(), str_empty(), false, str_empty(), false, str_empty(), false, 0, false) };
+}
+
+fn gn_status_simple(kind: i64) -> GnStatus {
+    return GnStatus { kind: kind, running: gn_running_empty(), error: gn_make_error(str_empty(), str_empty(), false, str_empty(), false, str_empty(), false, 0, false) };
+}
+
+fn gn_status_failed(e: GnError) -> GnStatus {
+    return GnStatus { kind: 2, running: gn_running_empty(), error: e };
+}
+
+fn gn_is_terminal(s: &GnStatus) -> bool {
+    return s.kind != 0;
+}
+
+fn gn_status_name(s: &GnStatus) -> Str {
+    if s.kind == 0 { return gn_s("running"); };
+    if s.kind == 1 { return gn_s("completed"); };
+    if s.kind == 2 { return gn_s("failed"); };
+    if s.kind == 3 { return gn_s("cancelled"); };
+    return gn_s("expired");
+}
+
+struct GnPolling {
+    interval_bits: u64,
+    timeout_bits: u64,
+}
+
+fn gn_polling_new(interval_ms: f64, timeout_ms: f64) -> GnPolling {
+    return GnPolling { interval_bits: f64_to_bits(interval_ms), timeout_bits: f64_to_bits(timeout_ms) };
+}
+
+fn gn_default_polling() -> GnPolling {
+    return gn_polling_new(5000.0, 600000.0);
+}
+
+struct GnPollingResult {
+    ok: bool,
+    error: GnError,
+    polling: GnPolling,
+}
+
+fn gn_parse_poll_field(name: Str, has: bool, input: Str) -> GnPollingResult {
+    if !has {
+        return GnPollingResult { ok: true, error: gn_make_error(str_empty(), str_empty(), false, str_empty(), false, str_empty(), false, 0, false), polling: gn_polling_new(0.0, 0.0) };
+    };
+    let parsed: GnParse = gn_duration_of_string(input);
+    if parsed.ok {
+        let ms: f64 = f64_from_bits(parsed.bits);
+        return GnPollingResult { ok: true, error: gn_make_error(str_empty(), str_empty(), false, str_empty(), false, str_empty(), false, 0, false), polling: gn_polling_new(ms, ms) };
+    };
+    let msg: Str = str_cat(gn_s("poll."), name);
+    msg = str_cat(msg, gn_s(" is not a valid duration: "));
+    msg = str_cat(msg, input);
+    return GnPollingResult { ok: false, error: gn_make_error(gn_s("InvalidRequest"), msg, false, str_empty(), false, str_empty(), false, 0, false), polling: gn_polling_new(0.0, 0.0) };
+}
+
+fn gn_polling(has_interval: bool, interval: Str, has_timeout: bool, timeout: Str) -> GnPollingResult {
+    let pi: GnPollingResult = gn_parse_poll_field(gn_s("interval"), has_interval, interval);
+    if !pi.ok { return pi; };
+    let pt: GnPollingResult = gn_parse_poll_field(gn_s("timeout"), has_timeout, timeout);
+    if !pt.ok { return pt; };
+    let interval_ms: f64 = 5000.0;
+    if has_interval { interval_ms = f64_from_bits(pi.polling.interval_bits); };
+    let timeout_ms: f64 = 600000.0;
+    if has_timeout { timeout_ms = f64_from_bits(pt.polling.timeout_bits); };
+    return GnPollingResult { ok: true, error: gn_make_error(str_empty(), str_empty(), false, str_empty(), false, str_empty(), false, 0, false), polling: gn_polling_new(interval_ms, timeout_ms) };
+}
+
+fn gn_ceil_nonneg(f: f64) -> i64 {
+    let n: i64 = f as i64;
+    if (n as f64) < f { return n + 1; };
+    return n;
+}
+
+fn gn_timeout_error(id: Str, timeout_ms: f64) -> GnError {
+    let msg: Str = str_cat(gn_s("Generation "), id);
+    msg = str_cat(msg, gn_s(" did not finish within "));
+    msg = str_cat(msg, gn_format_duration(timeout_ms));
+    let clamped: f64 = timeout_ms;
+    if clamped < 0.0 { clamped = 0.0; };
+    return gn_make_error(gn_s("Timeout"), msg, false, str_empty(), true, gn_s("poll"), true, gn_ceil_nonneg(clamped), false);
+}
+
+struct GnObservation {
+    id: Str,
+    progress: GnOptF,
+    window: GnOptF,
+    total_windows: GnOptF,
+    rendered_seconds: GnOptF,
+    eta_seconds: GnOptF,
+    has_phase: bool,
+    phase: Str,
+    refine_step: GnOptF,
+    refine_total: GnOptF,
+    has_preview: bool,
+    preview_urls: Vec<Str>,
+}
+
+fn gn_observation(id: Str, r: &GnRunning) -> GnObservation {
+    return GnObservation {
+        id: id, progress: r.progress, window: r.window, total_windows: r.total_windows,
+        rendered_seconds: r.rendered_seconds, eta_seconds: r.eta_seconds,
+        has_phase: r.has_phase, phase: r.phase,
+        refine_step: r.refine_step, refine_total: r.refine_total,
+        has_preview: r.has_preview, preview_urls: r.preview_urls,
+    };
+}
+
+fn gn_obs_number(fields: &Vec<JsonTField>, name: Str, v: GnOptF) {
+    if v.has {
+        fields.push(JsonTField { key: name, value: JsonT::JNumber(gn_format_g(f64_from_bits(v.bits))) });
+    };
+}
+
+fn gn_obs_json_head(fields: &Vec<JsonTField>, obs: &GnObservation) {
+    fields.push(JsonTField { key: gn_s("type"), value: JsonT::JString(gn_s("generation-progress")) });
+    fields.push(JsonTField { key: gn_s("id"), value: JsonT::JString(obs.id) });
+    gn_obs_number(fields, gn_s("progress"), obs.progress);
+    gn_obs_number(fields, gn_s("window"), obs.window);
+}
+
+fn gn_obs_json_mid(fields: &Vec<JsonTField>, obs: &GnObservation) {
+    gn_obs_number(fields, gn_s("totalWindows"), obs.total_windows);
+    gn_obs_number(fields, gn_s("renderedSeconds"), obs.rendered_seconds);
+    gn_obs_number(fields, gn_s("etaSeconds"), obs.eta_seconds);
+    if obs.has_phase {
+        fields.push(JsonTField { key: gn_s("phase"), value: JsonT::JString(obs.phase) });
+    };
+}
+
+fn gn_obs_json_tail(fields: &Vec<JsonTField>, obs: &GnObservation) {
+    gn_obs_number(fields, gn_s("refineStep"), obs.refine_step);
+    gn_obs_number(fields, gn_s("refineTotal"), obs.refine_total);
+    if obs.has_preview {
+        let urls: Vec<JsonT> = Vec::new();
+        let i: i64 = 0;
+        while i < len(obs.preview_urls) {
+            urls.push(JsonT::JString(obs.preview_urls[i]));
+            i = i + 1;
+        }
+        fields.push(JsonTField { key: gn_s("previewUrls"), value: JsonT::JArray(urls) });
+    };
+}
+
+fn gn_observation_json(obs: &GnObservation) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    gn_obs_json_head(&fields, obs);
+    gn_obs_json_mid(&fields, obs);
+    gn_obs_json_tail(&fields, obs);
+    return JsonT::JObject(fields);
+}
+
+// ---- route scripts + drive ----
+
+struct GnStatusOutcome {
+    hang: bool,
+    status: GnStatus,
+}
+
+struct GnResultOutcome {
+    hang: bool,
+    ok: bool,
+    value: Str,
+    error: GnError,
+}
+
+struct GnCancelOutcome {
+    hang: bool,
+    ok: bool,
+    error: GnError,
+}
+
+struct GnRoute {
+    status_seq: Vec<GnStatusOutcome>,
+    status_idx: i64,
+    result: GnResultOutcome,
+    has_cancel: bool,
+    cancel: GnCancelOutcome,
+    status_calls: i64,
+    result_calls: i64,
+    cancel_calls: i64,
+}
+
+struct GnStarted {
+    id: Str,
+    status: GnStatus,
+    route: GnRoute,
+}
+
+fn gn_route_status(route: &GnRoute) -> GnStatusOutcome {
+    route.status_calls = route.status_calls + 1;
+    let idx: i64 = route.status_idx;
+    if idx >= len(route.status_seq) { idx = len(route.status_seq) - 1; };
+    route.status_idx = route.status_idx + 1;
+    let o: GnStatusOutcome = route.status_seq[idx];
+    return GnStatusOutcome { hang: o.hang, status: gn_status_copy(&o.status) };
+}
+
+fn gn_route_result(route: &GnRoute) -> GnResultOutcome {
+    route.result_calls = route.result_calls + 1;
+    return GnResultOutcome { hang: route.result.hang, ok: route.result.ok, value: route.result.value, error: gn_error_copy(&route.result.error) };
+}
+
+fn gn_route_cancel(route: &GnRoute) -> GnCancelOutcome {
+    route.cancel_calls = route.cancel_calls + 1;
+    return GnCancelOutcome { hang: route.cancel.hang, ok: route.cancel.ok, error: gn_error_copy(&route.cancel.error) };
+}
+
+// wait result kind: 0 Done, 1 Failed_with, 2 Interrupted.
+struct GnWaitResult {
+    kind: i64,
+    value: Str,
+    error: GnError,
+    now_bits: u64,
+    emitted: i64,
+}
+
+fn gn_best_effort_cancel(started: &GnStarted, now: f64) -> f64 {
+    if !started.route.has_cancel { return now; };
+    let c: GnCancelOutcome = gn_route_cancel(&started.route);
+    if c.hang { return now + 5000.0; };
+    return now;
+}
+
+struct GnSleep {
+    interrupted: bool,
+    now_bits: u64,
+}
+
+fn gn_sleep_until(started: &GnStarted, terminal: bool, now: f64, until: f64, has_interrupt: bool, at: f64) -> GnSleep {
+    if has_interrupt && at > now && at <= until {
+        let new_now: f64 = at;
+        if !terminal {
+            new_now = gn_best_effort_cancel(started, new_now);
+        };
+        return GnSleep { interrupted: true, now_bits: f64_to_bits(new_now) };
+    };
+    return GnSleep { interrupted: false, now_bits: f64_to_bits(until) };
+}
+
+fn gn_fetch_result(started: &GnStarted, poll: &GnPolling, has_interrupt: bool, at: f64, now: f64, emitted: i64) -> GnWaitResult {
+    let r: GnResultOutcome = gn_route_result(&started.route);
+    if !r.hang {
+        if r.ok {
+            return GnWaitResult { kind: 0, value: r.value, error: gn_make_error(str_empty(), str_empty(), false, str_empty(), false, str_empty(), false, 0, false), now_bits: f64_to_bits(now), emitted: emitted };
+        };
+        return GnWaitResult { kind: 1, value: str_empty(), error: r.error, now_bits: f64_to_bits(now), emitted: emitted };
+    };
+    let deadline: f64 = f64_from_bits(poll.timeout_bits);
+    let slept: GnSleep = gn_sleep_until(started, true, now, deadline, has_interrupt, at);
+    if slept.interrupted {
+        return GnWaitResult { kind: 2, value: str_empty(), error: gn_make_error(str_empty(), str_empty(), false, str_empty(), false, str_empty(), false, 0, false), now_bits: slept.now_bits, emitted: emitted };
+    };
+    return GnWaitResult { kind: 1, value: str_empty(), error: gn_timeout_error(started.id, deadline), now_bits: slept.now_bits, emitted: emitted };
+}
+
+fn gn_drive(poll: &GnPolling, has_interrupt: bool, at: f64, has_take: bool, take: i64, started: &GnStarted, observations: &Vec<GnObservation>) -> GnWaitResult {
+    let now: f64 = 0.0;
+    let deadline: f64 = f64_from_bits(poll.timeout_bits);
+    let interval: f64 = f64_from_bits(poll.interval_bits);
+    let terminal: bool = gn_is_terminal(&started.status);
+    let emitted: i64 = 0;
+    if terminal {
+        return gn_fetch_result(started, poll, has_interrupt, at, now, emitted);
+    };
+    let first: bool = true;
+    let done: bool = false;
+    let result: GnWaitResult = GnWaitResult { kind: 2, value: str_empty(), error: gn_make_error(str_empty(), str_empty(), false, str_empty(), false, str_empty(), false, 0, false), now_bits: 0, emitted: 0 };
+    while !done {
+        let poll_now: bool = false;
+        if !first {
+            let until: f64 = now + interval;
+            if until > deadline { until = deadline; };
+            let slept: GnSleep = gn_sleep_until(started, terminal, now, until, has_interrupt, at);
+            now = f64_from_bits(slept.now_bits);
+            if slept.interrupted {
+                result = GnWaitResult { kind: 2, value: str_empty(), error: gn_make_error(str_empty(), str_empty(), false, str_empty(), false, str_empty(), false, 0, false), now_bits: f64_to_bits(now), emitted: emitted };
+                done = true;
+            } else if now >= deadline {
+                result = GnWaitResult { kind: 1, value: str_empty(), error: gn_timeout_error(started.id, deadline), now_bits: f64_to_bits(now), emitted: emitted };
+                done = true;
+            } else {
+                poll_now = true;
+            };
+        } else {
+            poll_now = true;
+        };
+        if poll_now {
+            if now >= deadline {
+                result = GnWaitResult { kind: 1, value: str_empty(), error: gn_timeout_error(started.id, deadline), now_bits: f64_to_bits(now), emitted: emitted };
+                done = true;
+            } else {
+                let so: GnStatusOutcome = gn_route_status(&started.route);
+                if so.hang {
+                    let slept: GnSleep = gn_sleep_until(started, terminal, now, deadline, has_interrupt, at);
+                    now = f64_from_bits(slept.now_bits);
+                    if slept.interrupted {
+                        result = GnWaitResult { kind: 2, value: str_empty(), error: gn_make_error(str_empty(), str_empty(), false, str_empty(), false, str_empty(), false, 0, false), now_bits: f64_to_bits(now), emitted: emitted };
+                    } else {
+                        result = GnWaitResult { kind: 1, value: str_empty(), error: gn_timeout_error(started.id, deadline), now_bits: f64_to_bits(now), emitted: emitted };
+                    };
+                    done = true;
+                } else if gn_is_terminal(&so.status) {
+                    terminal = true;
+                    result = gn_fetch_result(started, poll, has_interrupt, at, now, emitted);
+                    done = true;
+                } else {
+                    observations.push(gn_observation(started.id, &so.status.running));
+                    emitted = emitted + 1;
+                    if has_take && emitted >= take {
+                        now = gn_best_effort_cancel(started, now);
+                        result = GnWaitResult { kind: 2, value: str_empty(), error: gn_make_error(str_empty(), str_empty(), false, str_empty(), false, str_empty(), false, 0, false), now_bits: f64_to_bits(now), emitted: emitted };
+                        done = true;
+                    } else {
+                        first = false;
+                    };
+                };
+            };
+        };
+    }
+    return result;
+}
+
+fn gn_wait(poll: &GnPolling, has_interrupt: bool, at: f64, started: &GnStarted) -> GnWaitResult {
+    let observations: Vec<GnObservation> = Vec::new();
+    return gn_drive(poll, has_interrupt, at, false, 0, started, &observations);
+}
+
+struct GnEventsResult {
+    observations: Vec<GnObservation>,
+    result: GnWaitResult,
+}
+
+fn gn_result_events(poll: &GnPolling, has_interrupt: bool, at: f64, has_take: bool, take: i64, started: &GnStarted, expand_kind: i64) -> GnEventsResult {
+    let observations: Vec<GnObservation> = Vec::new();
+    let result: GnWaitResult = gn_drive(poll, has_interrupt, at, has_take, take, started, &observations);
+    if result.kind == 0 && expand_kind == 1 {
+        result.value = str_cat(gn_s("X:"), result.value);
+    };
+    return GnEventsResult { observations: observations, result: result };
+}

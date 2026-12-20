@@ -1,0 +1,455 @@
+// Differential harness for the generation crate. Mirrors
+// generation_oracle.ml line for line. No fixture tree: the
+// drive runs on the virtual clock with scripted routes.
+@import "../src/generation.sla"
+
+fn hs(s: string) -> Str {
+    return gn_s(s);
+}
+
+fn tab_str() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(9 as u8);
+    return str_from_vec(v);
+}
+
+fn print_error(e: &GnError) {
+    let out: Str = str_cat(e.tag, hs("|"));
+    out = str_cat(out, e.message);
+    out = str_cat(out, hs("|"));
+    if e.has_problem { out = str_cat(out, e.problem); } else { out = str_cat(out, hs("-")); };
+    out = str_cat(out, hs("|"));
+    if e.has_scope { out = str_cat(out, e.scope); } else { out = str_cat(out, hs("-")); };
+    out = str_cat(out, hs("|"));
+    if e.has_timeout { out = str_cat(out, gn_i64_str(e.timeout_ms)); } else { out = str_cat(out, hs("-")); };
+    out = str_cat(out, hs("|"));
+    if e.retryable { out = str_cat(out, hs("true")); } else { out = str_cat(out, hs("false")); };
+    str_println(out);
+}
+
+fn duration_case(s: Str) {
+    let r: GnParse = gn_duration_of_string(s);
+    if r.ok {
+        str_println(str_cat(hs("dur "), gn_u64_hex(r.bits)));
+    } else {
+        str_println(hs("dur none"));
+    };
+}
+
+fn durations_1() {
+    duration_case(hs("5000"));
+    duration_case(hs("5 s"));
+    duration_case(hs("5s"));
+    duration_case(hs(" 5 s "));
+    duration_case(hs("1.5 minutes"));
+    duration_case(hs("3 nanos"));
+    duration_case(hs("3 nano"));
+    duration_case(hs("3 ns"));
+    duration_case(hs("3 micros"));
+    duration_case(hs("3 micro"));
+    duration_case(hs("3 us"));
+    duration_case(hs("3 millis"));
+    duration_case(hs("3 milli"));
+    duration_case(hs("3 ms"));
+    duration_case(hs("3 seconds"));
+    duration_case(hs("3 second"));
+    duration_case(hs("3 s"));
+    duration_case(hs("3 minutes"));
+    duration_case(hs("3 minute"));
+    duration_case(hs("3 m"));
+    duration_case(hs("3 hours"));
+    duration_case(hs("3 hour"));
+    duration_case(hs("3 h"));
+    duration_case(hs("3 days"));
+    duration_case(hs("3 day"));
+    duration_case(hs("3 d"));
+    duration_case(hs("3 weeks"));
+    duration_case(hs("3 week"));
+    duration_case(hs("3 w"));
+    duration_case(hs("100 ns"));
+    duration_case(hs("100 us"));
+    duration_case(hs("100 ms"));
+}
+
+fn durations_2() {
+    duration_case(hs("abc"));
+    duration_case(hs("5 x"));
+    duration_case(hs("5 s extra"));
+    duration_case(hs(""));
+    duration_case(hs("1e3"));
+    duration_case(hs("-5 s"));
+    duration_case(hs("inf"));
+    duration_case(hs("nan"));
+    duration_case(hs("0x10"));
+    duration_case(hs("0x1p4"));
+    duration_case(hs("0x1.8p1"));
+    duration_case(hs("1_000"));
+    duration_case(hs("+5"));
+    duration_case(hs(".5"));
+    duration_case(hs("5."));
+    duration_case(hs("5e-3"));
+    duration_case(hs("Infinity"));
+    duration_case(hs("INF"));
+    duration_case(hs("-inf"));
+    duration_case(hs("1e400"));
+    duration_case(hs("1e-400"));
+    duration_case(str_cat(hs("5"), str_cat(tab_str(), hs("s"))));
+    duration_case(hs("2.5e-324"));
+    duration_case(hs("4.9e-324"));
+    duration_case(hs("0.1"));
+    duration_case(hs("3.141592653589793238462643383279"));
+    duration_case(hs("1e22"));
+    duration_case(hs("1e23"));
+    duration_case(hs("123456789.123456789"));
+    duration_case(hs("0x1.fffffffffffffp1023"));
+    duration_case(hs("0x1p-1074"));
+    duration_case(hs("0x1p-1075"));
+}
+
+fn durations_3() {
+    duration_case(hs("0x1.8p-1074"));
+    duration_case(hs("5e-324"));
+    duration_case(hs("2.4703282292062327e-324"));
+    duration_case(hs("1.7976931348623157e308"));
+    duration_case(hs("1.7976931348623159e308"));
+    duration_case(hs("0.30000000000000004"));
+    duration_case(hs("9007199254740993"));
+    duration_case(hs("0.5 s"));
+    duration_case(hs("1_0 ms"));
+    duration_case(hs("  7   minutes  "));
+    duration_case(str_cat(hs("7"), str_cat(tab_str(), hs("minutes"))));
+    duration_case(hs("5 s "));
+    duration_case(hs("5  s"));
+    duration_case(hs("-0"));
+    duration_case(hs("-0.0 s"));
+    duration_case(hs("0x.8"));
+    duration_case(hs("1.e3"));
+    duration_case(hs("1e_3"));
+    duration_case(hs("inf s"));
+    duration_case(hs("nan s"));
+}
+
+fn format_case(f: f64) {
+    str_println(str_cat(hs("fmt "), gn_format_duration(f)));
+}
+
+fn formats() {
+    format_case(0.0);
+    format_case(0.5);
+    format_case(0.0004);
+    format_case(0.9999);
+    format_case(1.0);
+    format_case(1.5);
+    format_case(999.0);
+    format_case(1000.0);
+    format_case(1500.0);
+    format_case(59999.0);
+    format_case(60000.0);
+    format_case(90000.0);
+    format_case(3600000.0);
+    format_case(86400000.0);
+    format_case(604800000.0);
+    format_case(1234.5678);
+    format_case(1000.0004);
+    format_case(0.0000625);
+    format_case(-5.0);
+    format_case(0.0000015);
+    format_case(0.0000025);
+    format_case(86399999.0);
+    format_case(3599999.0);
+    format_case(59999.9999);
+    format_case(1000.0005);
+    format_case(1000.0015);
+    format_case(1000.0025);
+    format_case(2500.0);
+    format_case(0.125);
+    format_case(0.375);
+}
+
+fn polling_case(has_i: bool, i: Str, has_t: bool, t: Str) {
+    let r: GnPollingResult = gn_polling(has_i, i, has_t, t);
+    if r.ok {
+        let out: Str = str_cat(hs("poll "), gn_u64_hex(r.polling.interval_bits));
+        out = str_cat(out, hs(" "));
+        out = str_cat(out, gn_u64_hex(r.polling.timeout_bits));
+        str_println(out);
+    } else {
+        str_print(hs("pollerr "));
+        print_error(&r.error);
+    };
+}
+
+fn pollings() {
+    polling_case(false, hs(""), false, hs(""));
+    polling_case(true, hs("2 s"), false, hs(""));
+    polling_case(false, hs(""), true, hs("1 m"));
+    polling_case(true, hs("bogus"), false, hs(""));
+    polling_case(false, hs(""), true, hs("5 x"));
+    polling_case(true, hs("bogus"), true, hs("5 x"));
+    polling_case(true, hs("0"), false, hs(""));
+    polling_case(true, hs("  3   s  "), true, hs("90 s"));
+}
+
+fn timeouts() {
+    str_print(hs("timeout "));
+    let e1: GnError = gn_timeout_error(hs("g1"), 600000.0);
+    print_error(&e1);
+    str_print(hs("timeout "));
+    let e2: GnError = gn_timeout_error(hs("g2"), 1500.2);
+    print_error(&e2);
+    str_print(hs("timeout "));
+    let e3: GnError = gn_timeout_error(hs("g3"), 0.0);
+    print_error(&e3);
+    str_print(hs("timeout "));
+    let e4: GnError = gn_timeout_error(hs("g4"), -5.0);
+    print_error(&e4);
+    str_print(hs("timeout "));
+    let e5: GnError = gn_timeout_error(hs("g5"), 0.4);
+    print_error(&e5);
+}
+
+fn obs_case(id: Str, r: GnRunning) {
+    let obs: GnObservation = gn_observation(id, &r);
+    str_println(str_cat(hs("obsjson "), json_t_to_string(gn_observation_json(&obs))));
+}
+
+fn obs_progress(f: f64) -> GnRunning {
+    let r: GnRunning = gn_running_empty();
+    r.progress = gn_optf(f);
+    return r;
+}
+
+fn obs_cases_1() {
+    obs_case(hs("gen1"), gn_running_empty());
+    let r: GnRunning = gn_running_empty();
+    r.progress = gn_optf(0.5);
+    r.window = gn_optf(3.0);
+    r.total_windows = gn_optf(12.0);
+    r.rendered_seconds = gn_optf(30.25);
+    r.eta_seconds = gn_optf(45.0);
+    r.queue_position = gn_optf(1.0);
+    r.queue_wait_seconds = gn_optf(2.0);
+    r.has_phase = true;
+    r.phase = hs("refine");
+    r.step = gn_optf(7.0);
+    r.total_steps = gn_optf(20.0);
+    r.refine_step = gn_optf(2.0);
+    r.refine_total = gn_optf(4.0);
+    r.has_preview = true;
+    r.preview_urls.push(hs("https://x/1.png"));
+    r.preview_urls.push(hs("https://x/2.png"));
+    obs_case(hs("gen2"), r);
+    obs_case(hs("gen3"), obs_progress(1e20));
+    obs_case(hs("gen4"), obs_progress(1234567.0));
+    obs_case(hs("gen5"), obs_progress(0.0000123));
+    obs_case(hs("gen6"), obs_progress(100000.0));
+    obs_case(hs("gen7"), obs_progress(999999.5));
+    obs_case(hs("gen8"), obs_progress(0.0001));
+    obs_case(hs("gen9"), obs_progress(0.00001));
+    obs_case(hs("gen10"), obs_progress(2.675));
+    obs_case(hs("gen11"), obs_progress(-0.0));
+}
+
+fn obs_cases_2() {
+    obs_case(hs("gen12"), obs_progress(123456.0));
+    obs_case(hs("gen13"), obs_progress(0.30000000000000004));
+    obs_case(hs("gen14"), obs_progress(f64_from_bits(9218868437227405312)));
+    obs_case(hs("gen15"), obs_progress(f64_from_bits(9221120237041090560)));
+    obs_case(hs("gen16"), obs_progress(0.000123456));
+    obs_case(hs("gen17"), obs_progress(99999.95));
+    obs_case(hs("gen18"), obs_progress(-12.5));
+    obs_case(hs("gen19"), obs_progress(1.005));
+    obs_case(hs("gen20"), obs_progress(123456789.0));
+    let r21: GnRunning = gn_running_empty();
+    r21.has_preview = true;
+    obs_case(hs("gen21"), r21);
+    let r22: GnRunning = gn_running_empty();
+    r22.has_phase = true;
+    r22.phase = hs("");
+    r22.has_preview = true;
+    r22.preview_urls.push(hs("u"));
+    obs_case(hs("gen22"), r22);
+}
+
+fn err1() -> GnError {
+    return gn_make_error(hs("UpstreamError"), hs("boom"), false, hs(""), true, hs("status"), false, 0, true);
+}
+
+fn full_running() -> GnRunning {
+    let r: GnRunning = gn_running_empty();
+    r.progress = gn_optf(0.25);
+    r.window = gn_optf(2.0);
+    r.total_windows = gn_optf(8.0);
+    r.rendered_seconds = gn_optf(10.0);
+    r.eta_seconds = gn_optf(30.0);
+    r.queue_position = gn_optf(0.0);
+    r.queue_wait_seconds = gn_optf(0.0);
+    r.has_phase = true;
+    r.phase = hs("render");
+    r.step = gn_optf(5.0);
+    r.total_steps = gn_optf(20.0);
+    r.refine_step = gn_optf(1.0);
+    r.refine_total = gn_optf(3.0);
+    r.has_preview = true;
+    r.preview_urls.push(hs("https://p/a.png"));
+    return r;
+}
+
+fn so_ready(s: GnStatus) -> GnStatusOutcome {
+    return GnStatusOutcome { hang: false, status: s };
+}
+
+fn so_hang() -> GnStatusOutcome {
+    return GnStatusOutcome { hang: true, status: gn_status_simple(1) };
+}
+
+fn ro_ok(v: Str) -> GnResultOutcome {
+    return GnResultOutcome { hang: false, ok: true, value: v, error: gn_make_error(hs(""), hs(""), false, hs(""), false, hs(""), false, 0, false) };
+}
+
+fn ro_err(e: GnError) -> GnResultOutcome {
+    return GnResultOutcome { hang: false, ok: false, value: hs(""), error: e };
+}
+
+fn ro_hang() -> GnResultOutcome {
+    return GnResultOutcome { hang: true, ok: false, value: hs(""), error: gn_make_error(hs(""), hs(""), false, hs(""), false, hs(""), false, 0, false) };
+}
+
+fn co_ok() -> GnCancelOutcome {
+    return GnCancelOutcome { hang: false, ok: true, error: gn_make_error(hs(""), hs(""), false, hs(""), false, hs(""), false, 0, false) };
+}
+
+fn co_hang() -> GnCancelOutcome {
+    return GnCancelOutcome { hang: true, ok: false, error: gn_make_error(hs(""), hs(""), false, hs(""), false, hs(""), false, 0, false) };
+}
+
+fn co_err(e: GnError) -> GnCancelOutcome {
+    return GnCancelOutcome { hang: false, ok: false, error: e };
+}
+
+fn run_case(name: Str, poll: GnPolling, has_interrupt: bool, at: f64, has_take: bool, take: i64, expand: i64, initial: GnStatus, seq: Vec<GnStatusOutcome>, result: GnResultOutcome, has_cancel: bool, cancel: GnCancelOutcome) {
+    let route: GnRoute = GnRoute { status_seq: seq, status_idx: 0, result: result, has_cancel: has_cancel, cancel: cancel, status_calls: 0, result_calls: 0, cancel_calls: 0 };
+    let started: GnStarted = GnStarted { id: hs("g"), status: initial, route: route };
+    let ev: GnEventsResult = gn_result_events(&poll, has_interrupt, at, has_take, take, &started, expand);
+    str_println(str_cat(hs("case "), name));
+    if ev.result.kind == 0 {
+        str_println(str_cat(hs("done "), ev.result.value));
+    } else if ev.result.kind == 1 {
+        str_print(hs("failed "));
+        print_error(&ev.result.error);
+    } else {
+        str_println(hs("interrupted"));
+    };
+    let calls: Str = str_cat(hs("calls "), gn_i64_str(started.route.status_calls));
+    calls = str_cat(calls, hs(" "));
+    calls = str_cat(calls, gn_i64_str(started.route.result_calls));
+    calls = str_cat(calls, hs(" "));
+    calls = str_cat(calls, gn_i64_str(started.route.cancel_calls));
+    str_println(calls);
+    let i: i64 = 0;
+    while i < len(ev.observations) {
+        let o: GnObservation = ev.observations[i];
+        str_println(str_cat(hs("obs "), json_t_to_string(gn_observation_json(&o))));
+        i = i + 1;
+    }
+}
+
+fn seq1(a: GnStatusOutcome) -> Vec<GnStatusOutcome> {
+    let v: Vec<GnStatusOutcome> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn seq2(a: GnStatusOutcome, b: GnStatusOutcome) -> Vec<GnStatusOutcome> {
+    let v: Vec<GnStatusOutcome> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn seq3(a: GnStatusOutcome, b: GnStatusOutcome, c: GnStatusOutcome) -> Vec<GnStatusOutcome> {
+    let v: Vec<GnStatusOutcome> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn p1000() -> GnPolling {
+    return gn_polling_new(1000.0, 10000.0);
+}
+
+fn p2500() -> GnPolling {
+    return gn_polling_new(1000.0, 2500.0);
+}
+
+fn waits_1() {
+    run_case(hs("w1"), p1000(), false, 0.0, false, 0, 0, gn_status_simple(1), seq1(so_ready(gn_status_simple(1))), ro_ok(hs("v1")), false, co_ok());
+    run_case(hs("w2"), p1000(), false, 0.0, false, 0, 0, gn_status_failed(err1()), seq1(so_ready(gn_status_simple(1))), ro_err(err1()), false, co_ok());
+    run_case(hs("w3"), p1000(), false, 0.0, false, 0, 0, gn_status_simple(3), seq1(so_ready(gn_status_simple(1))), ro_ok(hs("v3")), false, co_ok());
+    run_case(hs("w4"), p1000(), false, 0.0, false, 0, 0, gn_status_simple(4), seq1(so_ready(gn_status_simple(1))), ro_ok(hs("v4")), false, co_ok());
+    run_case(hs("w5"), p1000(), false, 0.0, false, 0, 0, gn_status_simple(1), seq1(so_ready(gn_status_simple(1))), ro_hang(), false, co_ok());
+    run_case(hs("w6"), p1000(), true, 500.0, false, 0, 0, gn_status_simple(1), seq1(so_ready(gn_status_simple(1))), ro_hang(), true, co_ok());
+    run_case(hs("w7"), p1000(), false, 0.0, false, 0, 0, gn_status_running(gn_running_empty()), seq2(so_ready(gn_status_running(gn_running_empty())), so_ready(gn_status_simple(1))), ro_ok(hs("v7")), false, co_ok());
+    run_case(hs("w8"), p2500(), false, 0.0, false, 0, 0, gn_status_running(gn_running_empty()), seq1(so_ready(gn_status_running(gn_running_empty()))), ro_ok(hs("v8")), false, co_ok());
+    run_case(hs("w9"), p1000(), true, 1500.0, false, 0, 0, gn_status_running(gn_running_empty()), seq1(so_hang()), ro_ok(hs("v9")), true, co_ok());
+    run_case(hs("w10"), p1000(), true, 1500.0, false, 0, 0, gn_status_running(gn_running_empty()), seq1(so_hang()), ro_ok(hs("v10")), true, co_hang());
+}
+
+fn waits_2() {
+    run_case(hs("w11"), gn_polling_new(20000.0, 10000.0), false, 0.0, false, 0, 0, gn_status_running(gn_running_empty()), seq1(so_ready(gn_status_running(gn_running_empty()))), ro_ok(hs("v11")), false, co_ok());
+    run_case(hs("w12"), p1000(), true, 500.0, false, 0, 0, gn_status_running(gn_running_empty()), seq2(so_ready(gn_status_running(gn_running_empty())), so_ready(gn_status_simple(1))), ro_ok(hs("v12")), true, co_ok());
+    run_case(hs("w13"), p1000(), true, 1000.0, false, 0, 0, gn_status_running(gn_running_empty()), seq2(so_ready(gn_status_running(gn_running_empty())), so_ready(gn_status_simple(1))), ro_ok(hs("v13")), true, co_ok());
+    run_case(hs("w14"), p1000(), true, 0.0, false, 0, 0, gn_status_running(gn_running_empty()), seq2(so_ready(gn_status_running(gn_running_empty())), so_ready(gn_status_simple(1))), ro_ok(hs("v14")), true, co_ok());
+    run_case(hs("w15"), p1000(), false, 0.0, true, 2, 0, gn_status_running(gn_running_empty()), seq1(so_ready(gn_status_running(gn_running_empty()))), ro_ok(hs("v15")), true, co_ok());
+    run_case(hs("w16"), p1000(), false, 0.0, true, 0, 0, gn_status_running(gn_running_empty()), seq1(so_ready(gn_status_running(gn_running_empty()))), ro_ok(hs("v16")), true, co_ok());
+    run_case(hs("w17"), p1000(), false, 0.0, true, 10, 0, gn_status_running(gn_running_empty()), seq2(so_ready(gn_status_running(gn_running_empty())), so_ready(gn_status_simple(1))), ro_ok(hs("v17")), true, co_ok());
+    run_case(hs("w18"), p1000(), false, 0.0, false, 0, 1, gn_status_simple(1), seq1(so_ready(gn_status_simple(1))), ro_ok(hs("v18")), false, co_ok());
+    run_case(hs("w19"), p1000(), false, 0.0, false, 0, 0, gn_status_running(gn_running_empty()), seq2(so_ready(gn_status_running(gn_running_empty())), so_ready(gn_status_failed(err1()))), ro_err(err1()), false, co_ok());
+    run_case(hs("w20"), p1000(), false, 0.0, true, 1, 0, gn_status_running(gn_running_empty()), seq1(so_ready(gn_status_running(gn_running_empty()))), ro_ok(hs("v20")), false, co_ok());
+}
+
+fn waits_3() {
+    run_case(hs("w21"), p1000(), true, 500.0, false, 0, 0, gn_status_running(gn_running_empty()), seq1(so_ready(gn_status_simple(1))), ro_hang(), true, co_ok());
+    run_case(hs("w22"), gn_polling_new(1000.0, 0.0), false, 0.0, false, 0, 0, gn_status_running(gn_running_empty()), seq1(so_ready(gn_status_simple(1))), ro_ok(hs("v22")), false, co_ok());
+    run_case(hs("w23"), gn_polling_new(0.0, 10000.0), false, 0.0, false, 0, 0, gn_status_running(gn_running_empty()), seq3(so_ready(gn_status_running(gn_running_empty())), so_ready(gn_status_running(gn_running_empty())), so_ready(gn_status_simple(1))), ro_ok(hs("v23")), false, co_ok());
+    run_case(hs("w24"), gn_polling_new(-500.0, 10000.0), false, 0.0, false, 0, 0, gn_status_running(gn_running_empty()), seq2(so_ready(gn_status_running(gn_running_empty())), so_ready(gn_status_simple(1))), ro_ok(hs("v24")), false, co_ok());
+    run_case(hs("w25"), p2500(), false, 0.0, false, 0, 0, gn_status_running(gn_running_empty()), seq1(so_ready(gn_status_running(full_running()))), ro_ok(hs("v25")), false, co_ok());
+    run_case(hs("w26"), p1000(), false, 0.0, true, 1, 0, gn_status_running(gn_running_empty()), seq1(so_ready(gn_status_running(gn_running_empty()))), ro_ok(hs("v26")), true, co_err(err1()));
+    run_case(hs("w27"), p1000(), true, 1500.0, false, 0, 0, gn_status_running(gn_running_empty()), seq2(so_ready(gn_status_running(gn_running_empty())), so_hang()), ro_ok(hs("v27")), true, co_ok());
+    run_case(hs("w28"), p1000(), false, 0.0, false, 0, 0, gn_status_running(gn_running_empty()), seq1(so_ready(gn_status_simple(3))), ro_ok(hs("v28")), false, co_ok());
+}
+
+fn wait_case() {
+    let seq: Vec<GnStatusOutcome> = seq3(so_ready(gn_status_running(gn_running_empty())), so_ready(gn_status_running(gn_running_empty())), so_ready(gn_status_simple(1)));
+    let route: GnRoute = GnRoute { status_seq: seq, status_idx: 0, result: ro_ok(hs("vw")), has_cancel: false, cancel: co_ok(), status_calls: 0, result_calls: 0, cancel_calls: 0 };
+    let started: GnStarted = GnStarted { id: hs("gw"), status: gn_status_running(gn_running_empty()), route: route };
+    let poll: GnPolling = p1000();
+    let r: GnWaitResult = gn_wait(&poll, false, 0.0, &started);
+    if r.kind == 0 {
+        let out: Str = str_cat(hs("wait done "), r.value);
+        out = str_cat(out, hs(" calls "));
+        out = str_cat(out, gn_i64_str(started.route.status_calls));
+        str_println(out);
+    } else if r.kind == 1 {
+        str_print(hs("wait failed "));
+        print_error(&r.error);
+    } else {
+        str_println(hs("wait interrupted"));
+    };
+}
+
+fn main() {
+    durations_1();
+    durations_2();
+    durations_3();
+    formats();
+    pollings();
+    timeouts();
+    obs_cases_1();
+    obs_cases_2();
+    waits_1();
+    waits_2();
+    waits_3();
+    wait_case();
+}
