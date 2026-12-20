@@ -27,7 +27,7 @@
 //     clock (http_date_now, read deadlines), /dev/urandom defect refs
 //     and the socket layer (Unix.select/read/write/accept/listen,
 //     threads) are the host face on HsHost: scripted queues and logs,
-//     modeled in G330-G339. The handler function becomes scripted
+//     modeled in G384-G393. The handler function becomes scripted
 //     per-operation rules (respond / none / raise) with a call log;
 //     exceptions surface as cause strings in Printexc.to_string form.
 //   - read_request deadlines run on a virtual millisecond clock:
@@ -1290,7 +1290,7 @@ struct HsHost {
     argv0: Str,
     cwd: Str,
     fs_files: Vec<HsDiskFile>,
-    // TODO(G338): Openapi/Web_bundle/Global_paths/Which_util are
+    // TODO(G392): Openapi/Web_bundle/Global_paths/Which_util are
     // host-provided data (document/shell, asset lists, bin and
     // gzip paths) rather than linked modules.
     openapi_document: Option<Str>,
@@ -1349,7 +1349,7 @@ fn hs_host_new() -> HsHost {
     };
 }
 
-// TODO(G339): the server_port mutex and thread spawns are plain
+// TODO(G393): the server_port mutex and thread spawns are plain
 // host state; request handling is sequential, no concurrency.
 fn hs_set_server_port(host: &HsHost, port: i64) {
     host.server_port = Some(port);
@@ -1391,7 +1391,7 @@ fn hs_error_response(tag: Str, message: Str) -> HsResponse {
     return hs_json_response(status, JsonT::JObject(fields));
 }
 
-// TODO(G330): /dev/urandom defect refs become a deterministic counter
+// TODO(G384): /dev/urandom defect refs become a deterministic counter
 // (the differential normalizes err_<8 hex> on both sides).
 fn hs_defect_ref(host: &HsHost) -> Str {
     host.defect_counter = host.defect_counter + 1;
@@ -2008,7 +2008,7 @@ fn hs_web_explicit_roots(host: &HsHost) -> Vec<Str> {
 }
 
 // Scripted filesystem: stat kind 0 missing, 1 dir, 2 regular file.
-// TODO(G336): the filesystem/env/executable surface is scripted
+// TODO(G390): the filesystem/env/executable surface is scripted
 // host data (disk files, OPENCODE_WEB_DIR, exe name/argv0/cwd);
 // real fs errors beyond the modeled stat kinds are not covered.
 fn hs_fs_stat(host: &HsHost, path: Str) -> i64 {
@@ -2736,7 +2736,7 @@ fn hs_params_str(params: &Vec<PtParam>) -> Str {
     return out;
 }
 
-// TODO(G335): the handler callback is scripted per-operation
+// TODO(G389): the handler callback is scripted per-operation
 // rules; raised causes are Printexc.to_string-form strings.
 fn hs_call_handler(host: &HsHost, request: &HsRequest, route: &PtRoute, params: &Vec<PtParam>) -> HsHandlerResult {
     let entry: Str = request.method_;
@@ -2985,7 +2985,7 @@ fn hs_crc32(data: Str) -> u64 {
     return crc ^ 4294967295;
 }
 
-// TODO(G332): the gzip subprocess is modeled by the stored-block
+// TODO(G386): the gzip subprocess is modeled by the stored-block
 // gzip encoding (valid gzip, deterministic); the oracle's scripted
 // gzip produces the identical bytes.
 fn hs_gzip_stored(body: Str) -> Str {
@@ -3228,7 +3228,7 @@ fn hs_reason(status: i64) -> Str {
     return hs_s("Unknown");
 }
 
-// TODO(G337): the wall clock is injected as a preformatted date
+// TODO(G391): the wall clock is injected as a preformatted date
 // string; Unix.gmtime/strftime are not computed in this crate.
 fn hs_http_date_now(host: &HsHost) -> Str {
     return host.date_now;
@@ -3360,7 +3360,7 @@ struct HsReadResult {
 
 // read_more: returns 0 = data appended, 1 = eof, 2 = timeout.
 // Appends at most 16384 bytes, mirroring the OCaml chunk read.
-// TODO(G333): sockets are scripted virtual-clock queues (data /
+// TODO(G387): sockets are scripted virtual-clock queues (data /
 // eof / timeout, 100-continue gating, write-failure EPIPE);
 // the 300s body timeout shares this read_more mechanism.
 fn hs_fd_read_more(host: &HsHost, fd_idx: i64, deadline_ms: i64, buf: &Vec<u8>) -> i64 {
@@ -3623,7 +3623,7 @@ struct HsUpgradeResult {
     cause: Str,
 }
 
-// TODO(G335): the upgrade hook is scripted modes (pass / take
+// TODO(G389): the upgrade hook is scripted modes (pass / take
 // over / raise) with a recorded call log.
 fn hs_upgrade_hook(host: &HsHost, request: &HsRequest, fd: i64) -> HsUpgradeResult {
     host.upgrade_log.push(hs_cat3(request.method_, hs_s(" "), request.path));
@@ -3702,7 +3702,7 @@ fn hs_handle_client(host: &HsHost, password: Option<Str>, client: i64) {
     if !upgraded { hs_close_fd(host, client); };
 }
 
-// TODO(G334): name resolution and bind are scripted rules;
+// TODO(G388): name resolution and bind are scripted rules;
 // Unix_error message strings are host-provided, not produced
 // by a real getaddrinfo/bind.
 fn hs_listen(host: &HsHost, host_name: Str, port: i64) -> HsListenResult {
@@ -3769,7 +3769,7 @@ fn hs_serve_n(host: &HsHost, password: Option<Str>, fd: i64, count: i64) {
     }
 }
 
-// TODO(G331): serve's unbounded accept loop is bounded by the
+// TODO(G385): serve's unbounded accept loop is bounded by the
 // scripted accept queue; it returns when the queue is exhausted.
 fn hs_serve(host: &HsHost, password: Option<Str>, host_name: Str, port: i64) -> HsListenResult {
     let result: HsListenResult = hs_listen(host, host_name, port);

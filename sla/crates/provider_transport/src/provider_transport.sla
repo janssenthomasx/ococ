@@ -14,14 +14,14 @@
 // stream crate's framing, exactly as the OCaml delegates to
 // Stream), same debug-log lines.
 //
-// Host faces are injected through PtWorld (TODO(G300); the
+// Host faces are injected through PtWorld (TODO(G370); the
 // differential oracle scripts the same facts against the
 // real OCaml):
 //   - clock: now_s (f64 seconds) advanced by poll delays, so
 //     deadline arithmetic matches Unix.gettimeofday outcomes;
 //     parse_http_date is computed arithmetically as UTC epoch
 //     (the OCaml mktime/gmtime correction cancels the local
-//     offset; DST-gap normalization is TODO(G301)).
+//     offset; DST-gap normalization is TODO(G371)).
 //   - poll sources: spawn engines consume PtPollStep scripts
 //     (delay + Data/Eof/Again/Failed), the pooled engine
 //     consumes host frame bytes (PtHostStep) through the same
@@ -36,10 +36,10 @@
 //   - subprocess facts: spawn failure (errno text), config fd
 //     number, body-write outcomes; compression outcome
 //     (Request_encoding.compress success/failure is scripted,
-//     TODO(G302)); Simulated_provider outcome scripted.
+//     TODO(G372)); Simulated_provider outcome scripted.
 //   - provider parsers (Provider_openai / Provider_anthropic
 //     step/finish) are scripted by payload prefix, the same
-//     script the oracle stubs implement (TODO(G303)).
+//     script the oracle stubs implement (TODO(G373)).
 //
 // Exceptions become result kinds: Interrupted_stream and
 // Stop_stream unwind run_source exactly as the OCaml exception
@@ -937,7 +937,7 @@ struct PtOptF64 {
 
 // IMF-fixdate -> epoch seconds (UTC arithmetic; the OCaml
 // mktime/gmtime correction cancels the local offset).
-// TODO(G301): DST-gap mktime normalization not modeled.
+// TODO(G371): DST-gap mktime normalization not modeled.
 fn pt_parse_http_date(value: Str) -> PtOptF64 {
     let parts_all: Vec<Str> = pt_split_char(value, 32);
     let parts: Vec<Str> = Vec::new();
@@ -1860,7 +1860,7 @@ fn pt_pool_enabled(w: &PtWorld) -> bool {
     return true;
 }
 
-// ---------- provider parser scripts (TODO(G303)) ----------
+// ---------- provider parser scripts (TODO(G373)) ----------
 
 struct PtOaParser {
     metadata_key: Str,

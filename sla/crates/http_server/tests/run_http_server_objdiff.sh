@@ -28,7 +28,7 @@ normalize() {
 }
 
 # Deterministic stored-block gzip script (the SLA port computes the
-# identical bytes locally; see GAPS G332).
+# identical bytes locally; see GAPS G386).
 cat > "$WORK/fake_gzip.py" <<'PY'
 import sys, zlib
 data = sys.stdin.buffer.read()

@@ -5099,3 +5099,246 @@ the scripted bound-port table. No real sockets are opened.
   PoSampling/PoCacheOpts/PoGroqOpts passed as separate
   parameters. Behavior is unaffected; only code shape is
   constrained.
+## G384. defect refs from a deterministic counter (AE3 http_server)
+
+new_defect_ref reads /dev/urandom in the OCaml original; the
+SLA port derives err_%08x from a per-host counter
+((n * 2654435761) & 0xffffffff). The differential runner
+normalizes err_[0-9a-f]{8} on both sides; ref uniqueness and
+format are covered, randomness is not.
+
+## G385. serve accept loop bounded by the scripted queue (AE3 http_server)
+
+serve's unbounded accept loop (thread per connection) runs
+over the host's scripted accept queue and stops when it is
+exhausted; connections are handled sequentially. Accept-error
+and per-connection control flow match; real blocking accept
+and thread scheduling are not modeled.
+
+## G386. gzip subprocess modeled as stored-block gzip (AE3 http_server)
+
+gzip_body spawns the gzip binary in the original. The port
+computes deterministic stored-block gzip bytes locally
+(<=65535-byte stored blocks, CRC32, ISIZE) and scripts the
+which/spawn/exit-failure outcomes as host modes. The oracle
+runs the real http_server.ml against an identical
+stored-block gzip script, so accept/compress decisions,
+headers and failure fallbacks are differentially covered;
+real gzip compression ratios and byte output of the system
+gzip are not.
+
+## G387. socket fd surface as virtual-clock script queues (AE3 http_server)
+
+Unix socket read/write/select are modeled per fd as timed
+event queues (data chunks capped at 16384 bytes, eof,
+100-continue-gated data) against a virtual millisecond
+clock, plus a write-failure flag for EPIPE and a leftover
+table. The oracle exercises the real socketpair surface,
+including the real 60s headers timeout; the 300s body
+timeout shares the same read_more mechanism but is only
+covered virtually on the SLA side. Real socket long-runs
+are excluded from the differential by design.
+
+## G388. listen resolution and bind scripted (AE3 http_server)
+
+listen's getaddrinfo/bind/listen are host rules mapping host
+names to bound ports or Unix_error message strings
+("Cannot assign requested address", "Address already in
+use"). The oracle runs the real loopback listen surface;
+message strings come from the host libc there and are
+scripted verbatim on the SLA side.
+
+## G389. handler and upgrade callbacks scripted (AE3 http_server)
+
+The handler callback becomes per-operation host rules
+(respond / Failure / Sys_error / Unix_error EPIPE) with
+causes in Printexc.to_string form, and the upgrade hook
+becomes scripted modes (pass / take over / raise); both
+record call logs. The oracle installs real callbacks with
+the identical rule model, so routing, defect, storage and
+encode-failure paths are differentially covered.
+
+## G390. filesystem, env and executable surface scripted (AE3 http_server)
+
+Web disk roots resolve against a scripted file table
+(stat kinds: missing / file / directory, prefix-directory
+rule, read contents), OPENCODE_WEB_DIR is a host field,
+and Sys.executable_name / Sys.argv.(0) / cwd are injected
+strings. The oracle runs the real filesystem surface under
+a temp root; fs errors beyond the modeled stat kinds are
+not covered.
+
+## G391. wall clock injected as a formatted date (AE3 http_server)
+
+render_response's date header takes a host-provided
+preformatted GMT string instead of Unix.gmtime/strftime.
+The oracle emits the real date and the runner normalizes
+date lines on both sides; date formatting itself is not
+computed in this crate.
+
+## G392. Openapi/Web_bundle/Global_paths/Which_util as host data (AE3 http_server)
+
+The Openapi document/shell, Web_bundle asset lists
+(plain and brotli), Global_paths.bin and the Which_util
+gzip path are host-provided values instead of linked
+modules; Provider_bedrock's sha256 comes from the
+server_auth crate helpers. The oracle links same-face
+stubs (Provider_bedrock crypto extracted verbatim), so
+OpenAPI generation, web asset serving and CSP hashing are
+differentially covered.
+
+## G393. thread/mutex surface as plain host state (AE3 http_server)
+
+The server_port mutex, stream counter and per-connection
+threads are plain host fields; handling is sequential.
+Observable ordering of port/stream/defect state matches;
+concurrent interleavings are not modeled.
+## G370. provider_transport host faces injected (AE3)
+
+Unix/Thread/Mutex/Condition/Queue, subprocess pipes, select
+timing, Random entropy and the resident sqrequest host process
+have no SLA host equivalent here. PtWorld scripts the same
+facts the oracle scripts against the real OCaml: virtual clock
+advanced by poll delays, spawn poll steps (Data/Eof/Again/
+Failed + exit status + stderr), pool host frame bytes with
+arrival gating and an EOF marker, env values, Sqrequest
+mode/find, Debug_log recording, compression outcome and
+Simulated_provider outcome. OCaml Random is ported exactly
+(lagged-Fibonacci state, MD5 seed expansion) so trace headers
+match bit for bit under Random.init 42. TODO(G370) in
+provider_transport.sla header.
+
+## G371. parse_http_date computed as UTC epoch (AE3)
+
+The OCaml mktime/gmtime correction cancels the local offset;
+the SLA port computes the UTC epoch arithmetically
+(civil-from-days with mktime-style overflow normalization).
+DST-gap local times, where mktime normalization would shift
+the result, are not modeled; the differential runs TZ=UTC.
+TODO(G371) in provider_transport.sla.
+
+## G372. Request_encoding.compress scripted (AE3)
+
+prepare_request's compression outcome (gzip/zstd subprocess
+success or failure) is a scripted world fact with the
+deterministic ENC<enc>: transform both sides share; the real
+compressor byte output and the >2MiB gzip level switch are
+not modeled. TODO(G372) in provider_transport.sla.
+
+## G373. Provider parser step/finish scripted (AE3)
+
+Provider_openai / Provider_anthropic parser step and
+finish_events are scripted by payload prefix (ERR: error,
+[DONE] finished, otherwise one ev: event) identically in the
+oracle stubs and the SLA port; the real protocol parsers are
+their own crates' surface. stream_openai/stream_anthropic
+settlement (body attachment, with_http, finish handling) is
+ported exactly. TODO(G373) in provider_transport.sla.
+## G374. Notty image/render grid model (AE3 tui_notty)
+
+Notty.I is modeled as an observable cell grid (text, packed
+fg/bg, style bitmask, continuation/void flags) with crop via
+render offsets, hcat/vcat void padding, absolute-SGR run
+rendering ending each row with reset + ESC[K, and dumb
+rendering as plain text. Cell widths follow Tui_util.cp_width
+per code point; zero-width code points attach to the previous
+cell unless it is a wide continuation. The oracle stub
+(notty.ml) implements the same model, so the differential
+pins tui_notty's use of the surface, not Notty's internals
+(e.g. Notty's own SGR delta encoding and image tree sharing
+are not reproduced).
+
+## G375. Unescape legacy decoder model (AE3 tui_notty)
+
+Notty.Unescape is mirrored as a byte filter with the same
+observable event stream: CR/LF/BS/DEL/NUL mappings, lone ESC
+as immediate Escape, meta prefixing, CSI letter/tilde tables,
+SGR and X10 mouse, bracketed paste toggling, CSI-u skipping,
+NeedMore on incomplete sequences, U+FFFD on invalid UTF-8,
+and End returned exactly once after EOF. The oracle stub
+implements the identical model; real Notty's internal
+buffering (e.g. ESC disambiguation timing) is not modeled.
+
+## G376. Tui / Tui_dialog / Session scripted host (AE3 tui_notty)
+
+Tui, Tui_dialog and Session are scripted same-face hosts on
+both sides (step/global_step queues, render line scripts,
+create/step/render logs). Tui_dialog's internals are ported
+by the parallel AE3 batch; this crate mirrors only the
+surface tui_notty calls (make_state, step, global_step,
+command_palette, render, key constructors and show helpers).
+Tui.text_width is the real Tui_util.string_width on both
+sides.
+
+## G377. env / clock / stdin / stdout / termios scripted host (AE3 tui_notty)
+
+Sys.getenv_opt reads a scripted env table (cleared = empty
+string, verified equivalent to unset for every use in
+tui_notty); stdout writes append to a capture buffer with
+scripted short writes (write_all's partial-write loop is
+byte-equivalent; individual Unix.write call counts are not
+observable through the real oracle's fd capture either);
+termios get/set is modeled by icrnl/inlcr/igncr flags with
+scripted tcget/tcset failures; the clock is an injected
+millisecond counter. The oracle uses real Unix/Sys on pipes
+and a pty, so host-visible bytes and flag transitions are
+pinned, not syscall counts.
+
+## G378. C term-restore externals + at_exit simulation (AE3 tui_notty)
+
+ocaml_term_restore_install / ocaml_term_restore_set_active
+are modeled by a scripted clog (install:<seq>, active:0|1)
+with scripted failures; the oracle links real C stubs with
+the same log/failure surface. at_exit is simulated by an
+explicit fire_at_exit on the SLA side and by a real
+process exit in a separate oracle run (create_term then
+exit 0), comparing captured stdout and the C log. Signal
+handler behavior of the real C code is out of scope.
+
+## G379. line/dim cache eviction order (AE3 tui_notty)
+
+image_of_line and dim caches evict in insertion order
+instead of Hashtbl iteration order. Eviction choice is
+output-transparent (a miss recomputes the same image), and
+the differential covers cache hits across repeated lines;
+only timing, not bytes, can differ.
+
+## G380. leader float timestamp as integer ms (AE3 tui_notty)
+
+Tui_dialog's Leader_pending carries a float timestamp in
+OCaml; the SLA mirror carries integer milliseconds. The
+oracle stub prints it as pending:<ms> via
+int_of_float (at *. 1000.), and scripted timestamps are
+whole milliseconds, so no observable difference arises for
+the covered values; sub-millisecond float rounding is not
+modeled.
+
+## G381. reader select/read/clock scripting (AE3 tui_notty)
+
+The input reader's select/read loop runs against a scripted
+select outcome queue (timeout / readable / EINTR-with-winch)
+and a scripted read-chunk queue on the SLA side, against
+real pipes, SIGALRM/setitimer and Winch.fire on the oracle
+side. EINTR is scripted rather than signal-delivered; the
+observable event sequence (resize priority, partial-CSI
+pending, EOF End) is pinned by the differential.
+
+## G382. Tui_util width mirrors with generated tables (AE3 tui_notty)
+
+Tui_util is compiled for real in the oracle and mirrored in
+SLA: strict UTF-8 decode, sanitize, codepoints, grapheme
+segmentation (GB rules incl. jamo classes, virama list,
+emoji ZWJ), cp_width/grapheme_width/string_width with the
+printable-ASCII fast path. The Unicode range tables
+(extend, spacing_mark, prepend, extended_pictographic,
+wide) are generated from lib/tui_util.ml into allocation-
+free range-check functions; values are identical, lookup
+strategy differs.
+
+## G383. run re-raise as raised field (AE3 tui_notty)
+
+run's exception path (cleanup then re-raise) surfaces as a
+raised message field on the SLA result instead of an actual
+raise; cleanup order and captured output are identical.
+Notty.I.string's invalid-UTF-8 raise is unreachable behind
+sanitize_segment on both sides and is not modeled.

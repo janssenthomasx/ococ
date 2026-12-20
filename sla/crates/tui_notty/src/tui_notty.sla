@@ -9,7 +9,7 @@
 // interception, SIGWINCH input reader).
 //
 // Representation mappings (behavior identical, see GAPS.md
-// G310-G319):
+// G374-G383):
 //   - OCaml string -> Str (str_util); string list -> Vec<Str>.
 //   - Notty.A.color -> packed i64 0xRRGGBB (-1 = none where an
 //     option is needed); Notty.A.attr -> TnAttr {fg,bg,styles
@@ -382,7 +382,7 @@ fn tn_is_control(cp: i64) -> bool {
     return false;
 }
 
-// TODO(G318): Tui_util width mirrors with generated range tables (see sla/GAPS.md).
+// TODO(G382): Tui_util width mirrors with generated range tables (see sla/GAPS.md).
 fn tn_cp_width(cp: i64) -> i64 {
     if cp < 768 {
         if cp == 0 || tn_is_control(cp) { return 0; };
@@ -838,7 +838,7 @@ fn tn_void_cell() -> TnCell {
     return TnCell { text: tn_s(" "), fg: 0 - 1, bg: 0 - 1, styles: 0, cont: false, void: true };
 }
 
-// TODO(G310): Notty image modeled as observable cell grid (see sla/GAPS.md).
+// TODO(G374): Notty image modeled as observable cell grid (see sla/GAPS.md).
 struct TnImage {
     w: i64,
     h: i64,
@@ -864,7 +864,7 @@ fn tn_img_cell_at(img: &TnImage, x: i64, y: i64) -> TnCell {
     return img.cells[y * img.w + x];
 }
 
-// TODO(G310): I.string cell construction mirrors the stub grid model.
+// TODO(G374): I.string cell construction mirrors the stub grid model.
 fn tn_img_string(attr: TnAttr, s: Str) -> TnImage {
     let cells: Vec<TnCell> = Vec::new();
     let n: i64 = tn_len(s);
@@ -2198,7 +2198,7 @@ fn tn_join_strs(parts: &Vec<Str>) -> Str {
     return cur[0];
 }
 
-// TODO(G313): env/clock/stdin/stdout/termios scripted host (see sla/GAPS.md).
+// TODO(G377): env/clock/stdin/stdout/termios scripted host (see sla/GAPS.md).
 fn tn_env_get(host: &TnHost, name: Str) -> Option<Str> {
     let i: i64 = 0;
     while i < len(host.env_keys) {
@@ -2341,7 +2341,7 @@ fn tn_image_of_line_uncached(has_bg: bool, default_bg: i64, line: Str) -> TnImag
     return tn_cat_balanced(&segments, false);
 }
 
-// TODO(G315): line/dim cache eviction order differs from Hashtbl (see sla/GAPS.md).
+// TODO(G379): line/dim cache eviction order differs from Hashtbl (see sla/GAPS.md).
 fn tn_image_of_line(st: &TnState, has_bg: bool, default_bg: i64, line: Str) -> TnImage {
     if tn_len(line) > 4096 {
         return tn_image_of_line_uncached(has_bg, default_bg, line);
@@ -3279,7 +3279,7 @@ fn tn_restore_sequence() -> Str {
     return out;
 }
 
-// TODO(G314): C term-restore externals + at_exit simulation (see sla/GAPS.md).
+// TODO(G378): C term-restore externals + at_exit simulation (see sla/GAPS.md).
 fn tn_c_install(st: &TnState, seq: Str) -> bool {
     if st.host.c_fail == 1 { return false; };
     st.host.clog.push(tn_cat(tn_s("install:"), tn_esc(seq)));
@@ -3889,7 +3889,7 @@ struct TnNext {
     event: TnEvent,
 }
 
-// TODO(G311): Unescape legacy decoder model (see sla/GAPS.md).
+// TODO(G375): Unescape legacy decoder model (see sla/GAPS.md).
 fn tn_unescape_next(f: &TnUnescape) -> TnNext {
     if len(f.queue) > 0 {
         let ev: TnEvent = f.queue[0];
@@ -4424,7 +4424,7 @@ struct TnTuiStepOut {
     action: TnTuiAction,
 }
 
-// TODO(G312): Tui/Tui_dialog/Session scripted host surface (see sla/GAPS.md).
+// TODO(G376): Tui/Tui_dialog/Session scripted host surface (see sla/GAPS.md).
 fn tn_tui_step(st: &TnState, state: TnTuiState, key: TnTuiKey) -> TnTuiStepOut {
     let line: Str = tn_s("tui.step id=");
     line = str_cat(line, tn_int_str(state.id));
@@ -4486,7 +4486,7 @@ struct TnGlobalOut {
     action: TnGlobalAction,
 }
 
-// TODO(G316): leader float timestamp carried as integer ms (see sla/GAPS.md).
+// TODO(G380): leader float timestamp carried as integer ms (see sla/GAPS.md).
 fn tn_dialog_global_step(st: &TnState, leader: TnLeader, key: TnDialogKey) -> TnGlobalOut {
     let line: Str = tn_s("dialog.global leader=");
     line = str_cat(line, tn_show_leader(leader));
@@ -4893,7 +4893,7 @@ fn tn_term_cursor(st: &TnState, term: i64, cursor: TnCursor) {
     st.host.log_term.push(line);
 }
 
-// TODO(G319): run re-raise surfaced as raised field (see sla/GAPS.md).
+// TODO(G383): run re-raise surfaced as raised field (see sla/GAPS.md).
 fn tn_run(st: &TnState, params: TnRunParams) -> TnRunResult {
     let directory: Str = st.host.cwd;
     if params.has_directory { directory = params.directory; };
@@ -5046,7 +5046,7 @@ fn tn_reader_pending(st: &TnState, reader: &TnReader) -> bool {
     return st.host.stdin_readable;
 }
 
-// TODO(G317): reader select/read/clock scripting (see sla/GAPS.md).
+// TODO(G381): reader select/read/clock scripting (see sla/GAPS.md).
 fn tn_reader_event(st: &TnState, reader: &TnReader, term: i64, has_timeout: bool, timeout_ms: i64) -> Option<TnEvent> {
     let has_deadline: bool = has_timeout;
     let deadline: i64 = st.host.clock_ms + timeout_ms;
