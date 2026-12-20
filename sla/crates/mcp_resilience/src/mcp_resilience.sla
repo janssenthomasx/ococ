@@ -176,92 +176,22 @@ fn mcp_next_cold_start_retry(previous: Option<McpRetry>, now: i64) -> Option<Mcp
 
 // ---- JsonT printer (lib/json.ml Json.to_string + escape_into)
 
-fn json_t_escape_into(out: Vec<u8>, s: Str) -> Vec<u8> {
-    out.push(34);
-    let i: u64 = 0;
-    while i < s.len {
-        let c: i64 = PTR_BYTE_AT(s.ptr as ptr, i as i64) as i64;
-        if c == 34 { out.push(92); out.push(34); }
-        else if c == 92 { out.push(92); out.push(92); }
-        else if c == 10 { out.push(92); out.push(110); }
-        else if c == 13 { out.push(92); out.push(114); }
-        else if c == 9 { out.push(92); out.push(116); }
-        else if c == 8 { out.push(92); out.push(98); }
-        else if c == 12 { out.push(92); out.push(102); }
-        else if c < 32 {
-            out.push(92);
-            out.push(117);
-            out.push(48);
-            out.push(48);
-            let hi: i64 = c >> 4;
-            let lo: i64 = c & 15;
-            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
-            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
-        }
-        else { out.push(c as u8); };
-        i = i + 1;
-    }
-    out.push(34);
-    return out;
-}
 
-fn json_t_write(out: Vec<u8>, v: JsonT) -> Vec<u8> {
-    return match v {
-        JsonT::JNull => { json_t_push_lit(out, "null") },
-        JsonT::JBool(b) => {
-            if b { json_t_push_lit(out, "true") } else { json_t_push_lit(out, "false") }
-        },
-        JsonT::JNumber(raw) => { json_t_push_str(out, raw) },
-        JsonT::JString(s) => { json_t_escape_into(out, s) },
-        JsonT::JArray(items) => { json_t_write_array(out, items) },
-        JsonT::JObject(fields) => { json_t_write_object(out, fields) }
-    };
-}
+
+
 
 fn json_t_push_lit(out: Vec<u8>, s: string) -> Vec<u8> {
     let v: Str = str_from_string(s);
     return json_t_push_str(out, v);
 }
 
-fn json_t_push_str(out: Vec<u8>, s: Str) -> Vec<u8> {
-    let i: u64 = 0;
-    while i < s.len {
-        out.push(PTR_BYTE_AT(s.ptr as ptr, i as i64) as u8);
-        i = i + 1;
-    }
-    return out;
-}
 
-fn json_t_write_array(out: Vec<u8>, items: Vec<JsonT>) -> Vec<u8> {
-    out.push(91);
-    let i: i64 = 0;
-    while i < len(items) {
-        if i > 0 { out.push(44); };
-        out = json_t_write(out, items[i]);
-        i = i + 1;
-    }
-    out.push(93);
-    return out;
-}
 
-fn json_t_write_object(out: Vec<u8>, fields: Vec<JsonTField>) -> Vec<u8> {
-    out.push(123);
-    let i: i64 = 0;
-    while i < len(fields) {
-        if i > 0 { out.push(44); };
-        out = json_t_escape_into(out, fields[i].key);
-        out.push(58);
-        out = json_t_write(out, fields[i].value);
-        i = i + 1;
-    }
-    out.push(125);
-    return out;
-}
 
-fn json_t_to_string(v: JsonT) -> Str {
-    let out: Vec<u8> = Vec::new();
-    return str_from_vec(json_t_write(out, v));
-}
+
+
+
+
 
 // Re-parse printed schema text (kv crate JsonVal parser +
 // conversion to JsonT). Input is printer output, always
@@ -295,7 +225,7 @@ fn mcp_json_val_items_to_t(items: Vec<JsonVal>) -> Vec<JsonT> {
     return out;
 }
 
-fn mcp_json_val_fields_to_t(fields: Vec<JsonValField>) -> Vec<JsonTField> {
+fn mcp_json_val_fields_to_t(fields: Vec<JsonField>) -> Vec<JsonTField> {
     let out: Vec<JsonTField> = Vec::new();
     let i: i64 = 0;
     while i < len(fields) {

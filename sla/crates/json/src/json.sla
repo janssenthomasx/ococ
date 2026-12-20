@@ -1692,3 +1692,7 @@ fn jsone_clone(j: &JsonE) -> JsonE {
         }
     };
 }
+
+fn json_t_as_string(value: &JsonT) -> Option<Str> {
+    return json_as_string(value);
+}

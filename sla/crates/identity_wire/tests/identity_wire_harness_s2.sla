@@ -71,7 +71,7 @@ fn h_val_items_to_t(items: Vec<JsonVal>) -> Vec<JsonT> {
     return out;
 }
 
-fn h_val_fields_to_t(fields: Vec<JsonValField>) -> Vec<JsonTField> {
+fn h_val_fields_to_t(fields: Vec<JsonField>) -> Vec<JsonTField> {
     let out: Vec<JsonTField> = Vec::new();
     let i: i64 = 0;
     while i < len(fields) {

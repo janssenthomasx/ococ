@@ -527,7 +527,7 @@ struct IwClaims {
     claim_name: Option<Str>,
 }
 
-fn iw_claims_string(fields: Vec<JsonValField>, key: Str) -> Option<Str> {
+fn iw_claims_string(fields: Vec<JsonField>, key: Str) -> Option<Str> {
     let i: i64 = 0;
     while i < len(fields) {
         if str_equal(fields[i].key, key) {
@@ -541,7 +541,7 @@ fn iw_claims_string(fields: Vec<JsonValField>, key: Str) -> Option<Str> {
     return None;
 }
 
-fn iw_claims_exp(fields: Vec<JsonValField>) -> Option<Str> {
+fn iw_claims_exp(fields: Vec<JsonField>) -> Option<Str> {
     let i: i64 = 0;
     while i < len(fields) {
         if str_equal(fields[i].key, str_from_string("exp")) {
