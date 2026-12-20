@@ -1,0 +1,2120 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+
+// SLA port of ococ lib/tui_plugin_js.ml (complete behavior equivalence).
+// The OCaml module hosts an external TUI plugin process speaking NDJSON
+// over pipes: entry resolution (directory [tui] executable, package.json
+// exports["./tui"]/main, index.*/tui.* fallbacks), a buffered host line
+// reader, a non-blocking dialog clear/set poll, the load handshake
+// (setup dialogs queued or answered undefined, ready registrations),
+// and request round-trips (dispatch, slot_render, cleanup) with mid-run
+// dialog search/action round-trips and panel events.
+//
+// Host surface modeling (TODO G174): process spawn, pipes, select and
+// the wall clock become a scripted host: read events (chunk / EOF /
+// timeout / read error) plus a write-failure point whose Sys_error text
+// is the modeled "Broken pipe" (the differential pins the SIGPIPE-
+// ignoring embedding the module's own Sys_error catches imply). The
+// stderr drain thread and waitpid reaping are unobservable and modeled
+// as no-ops. Plugin_ocaml (classify / resolve_tui_entry / error texts)
+// is mirrored locally until its crate lands (TODO G173); filesystem
+// stat/access/read outcomes are injected facts, with Sys.is_directory's
+// ENOENT Sys_error modeled (TODO G176). Dialog closures (search_fn,
+// action_fn, clear_poll, on_dialog) become descriptors executed by a
+// scripted handler step vocabulary (TODO G175).
+
+// ---------- small helpers ----------
+
+fn tpj_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn tpj_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn tpj_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn tpj_int_to_str(v: i64) -> Str {
+    if v == 0 { return tpj_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let out: Vec<u8> = Vec::new();
+    while n > 0 {
+        out.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let rev: Vec<u8> = Vec::new();
+    if neg { rev.push(45 as u8); };
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        rev.push(out[i]);
+        i = i - 1;
+    }
+    return str_from_vec(rev);
+}
+
+fn tpj_digit_val(b: i64, base: i64) -> i64 {
+    let d: i64 = 0 - 1;
+    if b >= 48 && b <= 57 { d = b - 48; };
+    if b >= 97 && b <= 102 { d = b - 87; };
+    if b >= 65 && b <= 70 { d = b - 55; };
+    if d >= base { return 0 - 1; };
+    return d;
+}
+
+// OCaml int_of_string_opt: optional sign, 0x/0o/0b prefixes, underscores
+// allowed after the first digit (never first, never right after a base
+// prefix), 63-bit range [-(2^62), 2^62-1], overflow -> None.
+fn tpj_int_of_string_opt(s: Str) -> Option<i64> {
+    let n: i64 = s.len as i64;
+    if n == 0 { return None; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    let b0: i64 = tpj_byte(s, 0);
+    if b0 == 43 { i = 1; };
+    if b0 == 45 { i = 1; neg = true; };
+    if i >= n { return None; };
+    let base: i64 = 10;
+    if i + 1 < n && tpj_byte(s, i) == 48 {
+        let p: i64 = tpj_byte(s, i + 1);
+        if p == 120 || p == 88 { base = 16; i = i + 2; };
+        if p == 111 || p == 79 { base = 8; i = i + 2; };
+        if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    if i >= n { return None; };
+    if tpj_digit_val(tpj_byte(s, i), base) < 0 { return None; };
+    let limit: i64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    let mag: i64 = 0;
+    while i < n {
+        let b: i64 = tpj_byte(s, i);
+        if b == 95 {
+            i = i + 1;
+        } else {
+            let d: i64 = tpj_digit_val(b, base);
+            if d < 0 { return None; };
+            if mag > (limit - d) / base { return None; };
+            mag = mag * base + d;
+            i = i + 1;
+        };
+    }
+    if neg { return Some(0 - mag); };
+    return Some(mag);
+}
+
+fn tpj_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = tpj_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tpj_ends_with(s: Str, suffix: Str) -> bool {
+    if s.len < suffix.len { return false; };
+    return str_equal(tpj_sub(s, s.len as i64 - suffix.len as i64, suffix.len as i64), suffix);
+}
+
+// Filename.concat (OCaml 4.14): empty dir wins nothing, a trailing
+// slash on the dir is not doubled, otherwise one slash joins.
+fn tpj_concat(a: Str, b: Str) -> Str {
+    if a.len == 0 { return b; };
+    if tpj_byte(a, a.len as i64 - 1) == 47 { return str_cat(a, b); };
+    return str_cat(str_cat(a, tpj_s("/")), b);
+}
+
+fn tpj_index_of(s: Str, byte: i64) -> i64 {
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        if tpj_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// ---------- dump helpers (shared with the differential harness) ----------
+
+fn tpj_dump_str(s: Str) -> Str {
+    let needs: bool = false;
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = tpj_byte(s, i);
+        if b < 32 || b >= 127 || b == 34 || b == 92 { needs = true; };
+        i = i + 1;
+    }
+    if needs == false { return s; };
+    let out: Vec<u8> = Vec::new();
+    out.push(34 as u8);
+    i = 0;
+    while i < s.len as i64 {
+        let b: i64 = tpj_byte(s, i);
+        if b == 34 {
+            out.push(92 as u8); out.push(34 as u8);
+        } else if b == 92 {
+            out.push(92 as u8); out.push(92 as u8);
+        } else if b == 10 {
+            out.push(92 as u8); out.push(110 as u8);
+        } else if b == 13 {
+            out.push(92 as u8); out.push(114 as u8);
+        } else if b == 9 {
+            out.push(92 as u8); out.push(116 as u8);
+        } else if b < 32 || b >= 127 {
+            out.push(92 as u8);
+            out.push((48 + b / 100) as u8);
+            out.push((48 + (b / 10) % 10) as u8);
+            out.push((48 + b % 10) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34 as u8);
+    return str_from_vec(out);
+}
+
+fn tpj_dump_opt_str(v: Option<Str>) -> Str {
+    match v {
+        Option::Some(s) => { return tpj_dump_str(s); },
+        Option::None => { return tpj_s("~"); },
+    }
+    return tpj_s("~");
+}
+
+fn tpj_dump_opt_int(v: Option<i64>) -> Str {
+    match v {
+        Option::Some(n) => { return tpj_int_to_str(n); },
+        Option::None => { return tpj_s("~"); },
+    }
+    return tpj_s("~");
+}
+
+fn tpj_b(x: bool) -> Str {
+    if x { return tpj_s("1"); };
+    return tpj_s("0");
+}
+
+// ---------- record types ----------
+
+struct TpjCommand {
+    key: Str,
+    id: Option<Str>,
+    title: Option<Str>,
+    description: Option<Str>,
+    group: Option<Str>,
+    slash_name: Option<Str>,
+    slash_aliases: Vec<Str>,
+    slash_arguments: bool,
+    bind: Option<Str>,
+    bind_disabled: bool,
+    palette: bool,
+    suggested: bool,
+    enabled: bool,
+    layer_mode: Str,
+    layer_priority: i64,
+    layer_enabled: bool,
+    layer_target: Option<Str>,
+    layer_target_active: bool,
+}
+
+struct TpjBinding {
+    binding_id: Str,
+    binding_mode: Str,
+    binding_priority: i64,
+    binding_enabled: bool,
+    binding_target_active: bool,
+}
+
+struct TpjToast {
+    title: Option<Str>,
+    message: Str,
+    variant: Option<Str>,
+}
+
+struct TpjDialogOption {
+    option_title: Str,
+    option_description: Option<Str>,
+    option_footer: Option<Str>,
+    option_category: Option<Str>,
+    option_disabled: bool,
+}
+
+struct TpjDialogAction {
+    action_bind: Option<Str>,
+    action_title: Str,
+    action_side: Option<Str>,
+    action_selection: Str,
+}
+
+struct TpjDialogRequest {
+    kind: Str,
+    title: Str,
+    message: Option<Str>,
+    description: Option<Str>,
+    placeholder: Option<Str>,
+    value: Option<Str>,
+    confirm_label: Option<Str>,
+    cancel_label: Option<Str>,
+    options: Vec<TpjDialogOption>,
+    current_index: Option<i64>,
+    actions: Vec<TpjDialogAction>,
+    size: Str,
+    centered: bool,
+    has_search: bool,
+    has_action: bool,
+}
+
+struct TpjSlotInput {
+    session_id: Str,
+    name: Str,
+    width: i64,
+    presentation: Str,
+    focused: bool,
+}
+
+enum TpjPanelEvent {
+    Focus,
+    Close,
+    Toggle(Str),
+}
+
+struct TpjSlotText {
+    placement: Str,
+    path: Str,
+    text: Str,
+}
+
+struct TpjPendingDialog {
+    seq: i64,
+    request: TpjDialogRequest,
+}
+
+fn tpj_default_slot_input() -> TpjSlotInput {
+    return TpjSlotInput {
+        session_id: tpj_s(""),
+        name: tpj_s(""),
+        width: 80,
+        presentation: tpj_s("panel"),
+        focused: false,
+    };
+}
+
+// ---------- dump lines for records ----------
+
+fn tpj_join_strs(v: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = tpj_s("");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, tpj_dump_str(v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tpj_command_line(c: &TpjCommand) -> Str {
+    let out: Str = tpj_s("cmd key=");
+    out = str_cat(out, tpj_dump_str(c.key));
+    out = str_cat(out, tpj_s(" id=")); out = str_cat(out, tpj_dump_opt_str(c.id));
+    out = str_cat(out, tpj_s(" title=")); out = str_cat(out, tpj_dump_opt_str(c.title));
+    out = str_cat(out, tpj_s(" desc=")); out = str_cat(out, tpj_dump_opt_str(c.description));
+    out = str_cat(out, tpj_s(" group=")); out = str_cat(out, tpj_dump_opt_str(c.group));
+    out = str_cat(out, tpj_s(" slash=")); out = str_cat(out, tpj_dump_opt_str(c.slash_name));
+    out = str_cat(out, tpj_s(" aliases=[")); out = str_cat(out, tpj_join_strs(&c.slash_aliases, tpj_s(","))); out = str_cat(out, tpj_s("]"));
+    out = str_cat(out, tpj_s(" sargs=")); out = str_cat(out, tpj_b(c.slash_arguments));
+    out = str_cat(out, tpj_s(" bind=")); out = str_cat(out, tpj_dump_opt_str(c.bind));
+    out = str_cat(out, tpj_s(" binddis=")); out = str_cat(out, tpj_b(c.bind_disabled));
+    out = str_cat(out, tpj_s(" pal=")); out = str_cat(out, tpj_b(c.palette));
+    out = str_cat(out, tpj_s(" sugg=")); out = str_cat(out, tpj_b(c.suggested));
+    out = str_cat(out, tpj_s(" en=")); out = str_cat(out, tpj_b(c.enabled));
+    out = str_cat(out, tpj_s(" lmode=")); out = str_cat(out, tpj_dump_str(c.layer_mode));
+    out = str_cat(out, tpj_s(" lprio=")); out = str_cat(out, tpj_int_to_str(c.layer_priority));
+    out = str_cat(out, tpj_s(" len=")); out = str_cat(out, tpj_b(c.layer_enabled));
+    out = str_cat(out, tpj_s(" ltgt=")); out = str_cat(out, tpj_dump_opt_str(c.layer_target));
+    out = str_cat(out, tpj_s(" ltgtact=")); out = str_cat(out, tpj_b(c.layer_target_active));
+    return out;
+}
+
+fn tpj_binding_line(x: &TpjBinding) -> Str {
+    let out: Str = tpj_s("bind id=");
+    out = str_cat(out, tpj_dump_str(x.binding_id));
+    out = str_cat(out, tpj_s(" mode=")); out = str_cat(out, tpj_dump_str(x.binding_mode));
+    out = str_cat(out, tpj_s(" prio=")); out = str_cat(out, tpj_int_to_str(x.binding_priority));
+    out = str_cat(out, tpj_s(" en=")); out = str_cat(out, tpj_b(x.binding_enabled));
+    out = str_cat(out, tpj_s(" tact=")); out = str_cat(out, tpj_b(x.binding_target_active));
+    return out;
+}
+
+fn tpj_toast_line(t: &TpjToast) -> Str {
+    let out: Str = tpj_s("toast title=");
+    out = str_cat(out, tpj_dump_opt_str(t.title));
+    out = str_cat(out, tpj_s(" msg=")); out = str_cat(out, tpj_dump_str(t.message));
+    out = str_cat(out, tpj_s(" variant=")); out = str_cat(out, tpj_dump_opt_str(t.variant));
+    return out;
+}
+
+fn tpj_dialog_line(d: &TpjDialogRequest) -> Str {
+    let opts: Str = tpj_s("");
+    let i: i64 = 0;
+    while i < len(d.options) {
+        if i > 0 { opts = str_cat(opts, tpj_s(";")); };
+        opts = str_cat(opts, tpj_dump_str(d.options[i].option_title));
+        opts = str_cat(opts, tpj_s("|")); opts = str_cat(opts, tpj_dump_opt_str(d.options[i].option_description));
+        opts = str_cat(opts, tpj_s("|")); opts = str_cat(opts, tpj_dump_opt_str(d.options[i].option_footer));
+        opts = str_cat(opts, tpj_s("|")); opts = str_cat(opts, tpj_dump_opt_str(d.options[i].option_category));
+        opts = str_cat(opts, tpj_s("|")); opts = str_cat(opts, tpj_b(d.options[i].option_disabled));
+        i = i + 1;
+    }
+    let acts: Str = tpj_s("");
+    i = 0;
+    while i < len(d.actions) {
+        if i > 0 { acts = str_cat(acts, tpj_s(";")); };
+        acts = str_cat(acts, tpj_dump_opt_str(d.actions[i].action_bind));
+        acts = str_cat(acts, tpj_s("|")); acts = str_cat(acts, tpj_dump_str(d.actions[i].action_title));
+        acts = str_cat(acts, tpj_s("|")); acts = str_cat(acts, tpj_dump_opt_str(d.actions[i].action_side));
+        acts = str_cat(acts, tpj_s("|")); acts = str_cat(acts, tpj_dump_str(d.actions[i].action_selection));
+        i = i + 1;
+    }
+    let out: Str = tpj_s("dialog kind=");
+    out = str_cat(out, tpj_dump_str(d.kind));
+    out = str_cat(out, tpj_s(" title=")); out = str_cat(out, tpj_dump_str(d.title));
+    out = str_cat(out, tpj_s(" msg=")); out = str_cat(out, tpj_dump_opt_str(d.message));
+    out = str_cat(out, tpj_s(" desc=")); out = str_cat(out, tpj_dump_opt_str(d.description));
+    out = str_cat(out, tpj_s(" ph=")); out = str_cat(out, tpj_dump_opt_str(d.placeholder));
+    out = str_cat(out, tpj_s(" val=")); out = str_cat(out, tpj_dump_opt_str(d.value));
+    out = str_cat(out, tpj_s(" cl=")); out = str_cat(out, tpj_dump_opt_str(d.confirm_label));
+    out = str_cat(out, tpj_s(" xl=")); out = str_cat(out, tpj_dump_opt_str(d.cancel_label));
+    out = str_cat(out, tpj_s(" opts=[")); out = str_cat(out, opts); out = str_cat(out, tpj_s("]"));
+    out = str_cat(out, tpj_s(" cur=")); out = str_cat(out, tpj_dump_opt_int(d.current_index));
+    out = str_cat(out, tpj_s(" acts=[")); out = str_cat(out, acts); out = str_cat(out, tpj_s("]"));
+    out = str_cat(out, tpj_s(" size=")); out = str_cat(out, tpj_dump_str(d.size));
+    out = str_cat(out, tpj_s(" cent=")); out = str_cat(out, tpj_b(d.centered));
+    out = str_cat(out, tpj_s(" search=")); out = str_cat(out, tpj_b(d.has_search));
+    out = str_cat(out, tpj_s(" action=")); out = str_cat(out, tpj_b(d.has_action));
+    return out;
+}
+
+fn tpj_event_str(e: &TpjPanelEvent) -> Str {
+    match e {
+        TpjPanelEvent::Focus => { return tpj_s("focus"); },
+        TpjPanelEvent::Close => { return tpj_s("close"); },
+        TpjPanelEvent::Toggle(p) => { return str_cat(tpj_s("toggle:"), tpj_dump_str(p)); },
+    }
+    return tpj_s("");
+}
+
+fn tpj_events_str(events: &Vec<TpjPanelEvent>) -> Str {
+    let out: Str = tpj_s("");
+    let i: i64 = 0;
+    while i < len(events) {
+        if i > 0 { out = str_cat(out, tpj_s(",")); };
+        out = str_cat(out, tpj_event_str(&events[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- JSON field access ----------
+
+fn tpj_assoc(fields: &Vec<JsonTField>, name: Str) -> Option<JsonT> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) { return Some(json_t_clone(&fields[i].value)); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tpj_assoc_has(fields: &Vec<JsonTField>, name: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tpj_string_field(fields: &Vec<JsonTField>, name: Str) -> Option<Str> {
+    let v: Option<JsonT> = tpj_assoc(fields, name);
+    match v {
+        Option::Some(j) => {
+            match j {
+                JsonT::JString(s) => { return Some(s); },
+                _ => { return None; },
+            }
+        },
+        Option::None => { return None; },
+    }
+    return None;
+}
+
+fn tpj_bool_field(fields: &Vec<JsonTField>, name: Str, default: bool) -> bool {
+    let v: Option<JsonT> = tpj_assoc(fields, name);
+    match v {
+        Option::Some(j) => {
+            match j {
+                JsonT::JBool(b) => { return b; },
+                _ => { return default; },
+            }
+        },
+        Option::None => { return default; },
+    }
+    return default;
+}
+
+fn tpj_number_int(fields: &Vec<JsonTField>, name: Str) -> Option<i64> {
+    let v: Option<JsonT> = tpj_assoc(fields, name);
+    match v {
+        Option::Some(j) => {
+            match j {
+                JsonT::JNumber(raw) => { return tpj_int_of_string_opt(raw); },
+                _ => { return None; },
+            }
+        },
+        Option::None => { return None; },
+    }
+    return None;
+}
+
+fn tpj_priority(fields: &Vec<JsonTField>, name: Str) -> i64 {
+    let v: Option<i64> = tpj_number_int(fields, name);
+    match v {
+        Option::Some(n) => { return n; },
+        Option::None => { return 0; },
+    }
+    return 0;
+}
+
+fn tpj_seq_of(fields: &Vec<JsonTField>) -> i64 {
+    return tpj_priority(fields, tpj_s("seq"));
+}
+
+fn tpj_opt_or(v: Option<Str>, default: Str) -> Str {
+    match v {
+        Option::Some(s) => { return s; },
+        Option::None => { return default; },
+    }
+    return default;
+}
+
+// ---------- JSON -> records ----------
+
+fn tpj_toasts_of_json(v: &JsonT) -> Vec<TpjToast> {
+    let out: Vec<TpjToast> = Vec::new();
+    match v {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                match json_t_clone(&items[i]) {
+                    JsonT::JObject(fields) => {
+                        let msg: Option<Str> = tpj_string_field(&fields, tpj_s("message"));
+                        match msg {
+                            Option::Some(m) => {
+                                out.push(TpjToast {
+                                    title: tpj_string_field(&fields, tpj_s("title")),
+                                    message: m,
+                                    variant: tpj_string_field(&fields, tpj_s("variant")),
+                                });
+                            },
+                            Option::None => { },
+                        }
+                    },
+                    _ => { },
+                }
+                i = i + 1;
+            }
+        },
+        _ => { },
+    }
+    return out;
+}
+
+fn tpj_aliases_of(fields: &Vec<JsonTField>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let v: Option<JsonT> = tpj_assoc(fields, tpj_s("aliases"));
+    match v {
+        Option::Some(j) => {
+            match j {
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        match json_t_clone(&items[i]) {
+                            JsonT::JString(s) => { out.push(s); },
+                            _ => { },
+                        }
+                        i = i + 1;
+                    }
+                },
+                _ => { },
+            }
+        },
+        Option::None => { },
+    }
+    return out;
+}
+
+fn tpj_command_of(fields: &Vec<JsonTField>) -> TpjCommand {
+    let key: Str = tpj_opt_or(tpj_string_field(fields, tpj_s("key")), tpj_opt_or(tpj_string_field(fields, tpj_s("id")), tpj_s("")));
+    return TpjCommand {
+        key: key,
+        id: tpj_string_field(fields, tpj_s("id")),
+        title: tpj_string_field(fields, tpj_s("title")),
+        description: tpj_string_field(fields, tpj_s("description")),
+        group: tpj_string_field(fields, tpj_s("group")),
+        slash_name: tpj_string_field(fields, tpj_s("slash")),
+        slash_aliases: tpj_aliases_of(fields),
+        slash_arguments: tpj_bool_field(fields, tpj_s("arguments"), false),
+        bind: tpj_string_field(fields, tpj_s("bind")),
+        bind_disabled: tpj_bool_field(fields, tpj_s("bindDisabled"), false),
+        palette: tpj_bool_field(fields, tpj_s("palette"), false),
+        suggested: tpj_bool_field(fields, tpj_s("suggested"), false),
+        enabled: tpj_bool_field(fields, tpj_s("enabled"), true),
+        layer_mode: tpj_opt_or(tpj_string_field(fields, tpj_s("mode")), tpj_s("base")),
+        layer_priority: tpj_priority(fields, tpj_s("priority")),
+        layer_enabled: tpj_bool_field(fields, tpj_s("layerEnabled"), true),
+        layer_target: tpj_string_field(fields, tpj_s("target")),
+        layer_target_active: tpj_bool_field(fields, tpj_s("targetActive"), true),
+    };
+}
+
+fn tpj_commands_of_json(v: &JsonT) -> Vec<TpjCommand> {
+    let out: Vec<TpjCommand> = Vec::new();
+    match v {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                match json_t_clone(&items[i]) {
+                    JsonT::JObject(fields) => { out.push(tpj_command_of(&fields)); },
+                    _ => { },
+                }
+                i = i + 1;
+            }
+        },
+        _ => { },
+    }
+    return out;
+}
+
+fn tpj_bindings_of_json(v: &JsonT) -> Vec<TpjBinding> {
+    let out: Vec<TpjBinding> = Vec::new();
+    match v {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                match json_t_clone(&items[i]) {
+                    JsonT::JObject(fields) => {
+                        let bid: Option<Str> = tpj_string_field(&fields, tpj_s("id"));
+                        match bid {
+                            Option::Some(id) => {
+                                out.push(TpjBinding {
+                                    binding_id: id,
+                                    binding_mode: tpj_opt_or(tpj_string_field(&fields, tpj_s("mode")), tpj_s("base")),
+                                    binding_priority: tpj_priority(&fields, tpj_s("priority")),
+                                    binding_enabled: tpj_bool_field(&fields, tpj_s("enabled"), true),
+                                    binding_target_active: tpj_bool_field(&fields, tpj_s("targetActive"), true),
+                                });
+                            },
+                            Option::None => { },
+                        }
+                    },
+                    _ => { },
+                }
+                i = i + 1;
+            }
+        },
+        _ => { },
+    }
+    return out;
+}
+
+fn tpj_slot_texts_of_json(v: &JsonT) -> Vec<TpjSlotText> {
+    let out: Vec<TpjSlotText> = Vec::new();
+    match v {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                match json_t_clone(&items[i]) {
+                    JsonT::JObject(fields) => {
+                        let placement: Option<Str> = tpj_string_field(&fields, tpj_s("placement"));
+                        let path: Option<Str> = tpj_string_field(&fields, tpj_s("path"));
+                        let text: Option<Str> = tpj_string_field(&fields, tpj_s("text"));
+                        match placement {
+                            Option::Some(p) => {
+                                match path {
+                                    Option::Some(pa) => {
+                                        match text {
+                                            Option::Some(t) => {
+                                                if str_equal(t, tpj_s("")) == false {
+                                                    out.push(TpjSlotText { placement: p, path: pa, text: t });
+                                                };
+                                            },
+                                            Option::None => { },
+                                        }
+                                    },
+                                    Option::None => { },
+                                }
+                            },
+                            Option::None => { },
+                        }
+                    },
+                    _ => { },
+                }
+                i = i + 1;
+            }
+        },
+        _ => { },
+    }
+    return out;
+}
+
+fn tpj_strings_of_json(v: &JsonT) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match v {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                match json_t_clone(&items[i]) {
+                    JsonT::JString(s) => { out.push(s); },
+                    _ => { },
+                }
+                i = i + 1;
+            }
+        },
+        _ => { },
+    }
+    return out;
+}
+
+fn tpj_dialog_actions_of(fields: &Vec<JsonTField>) -> Vec<TpjDialogAction> {
+    let out: Vec<TpjDialogAction> = Vec::new();
+    let v: Option<JsonT> = tpj_assoc(fields, tpj_s("actions"));
+    match v {
+        Option::Some(j) => {
+            match j {
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        match json_t_clone(&items[i]) {
+                            JsonT::JObject(action) => {
+                                out.push(TpjDialogAction {
+                                    action_bind: tpj_string_field(&action, tpj_s("bind")),
+                                    action_title: tpj_opt_or(tpj_string_field(&action, tpj_s("title")), tpj_s("")),
+                                    action_side: tpj_string_field(&action, tpj_s("side")),
+                                    action_selection: tpj_opt_or(tpj_string_field(&action, tpj_s("selection")), tpj_s("required")),
+                                });
+                            },
+                            _ => { },
+                        }
+                        i = i + 1;
+                    }
+                },
+                _ => { },
+            }
+        },
+        Option::None => { },
+    }
+    return out;
+}
+
+fn tpj_dialog_options_of(fields: &Vec<JsonTField>) -> Vec<TpjDialogOption> {
+    let out: Vec<TpjDialogOption> = Vec::new();
+    let v: Option<JsonT> = tpj_assoc(fields, tpj_s("options"));
+    match v {
+        Option::Some(j) => {
+            match j {
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        match json_t_clone(&items[i]) {
+                            JsonT::JObject(option) => {
+                                out.push(TpjDialogOption {
+                                    option_title: tpj_opt_or(tpj_string_field(&option, tpj_s("title")), tpj_s("")),
+                                    option_description: tpj_string_field(&option, tpj_s("description")),
+                                    option_footer: tpj_string_field(&option, tpj_s("footer")),
+                                    option_category: tpj_string_field(&option, tpj_s("category")),
+                                    option_disabled: tpj_bool_field(&option, tpj_s("disabled"), false),
+                                });
+                            },
+                            _ => { },
+                        }
+                        i = i + 1;
+                    }
+                },
+                _ => { },
+            }
+        },
+        Option::None => { },
+    }
+    return out;
+}
+
+fn tpj_dialog_request_of_fields(fields: &Vec<JsonTField>, size: Str, centered: bool) -> TpjDialogRequest {
+    return TpjDialogRequest {
+        kind: tpj_opt_or(tpj_string_field(fields, tpj_s("kind")), tpj_s("alert")),
+        title: tpj_opt_or(tpj_string_field(fields, tpj_s("title")), tpj_s("")),
+        message: tpj_string_field(fields, tpj_s("message")),
+        description: tpj_string_field(fields, tpj_s("description")),
+        placeholder: tpj_string_field(fields, tpj_s("placeholder")),
+        value: tpj_string_field(fields, tpj_s("value")),
+        confirm_label: tpj_string_field(fields, tpj_s("confirmLabel")),
+        cancel_label: tpj_string_field(fields, tpj_s("cancelLabel")),
+        options: tpj_dialog_options_of(fields),
+        current_index: tpj_number_int(fields, tpj_s("currentIndex")),
+        actions: tpj_dialog_actions_of(fields),
+        size: size,
+        centered: centered,
+        has_search: false,
+        has_action: false,
+    };
+}
+
+// ---------- filesystem facts + entry resolution ----------
+
+// kind: 0 dir, 1 regular file, 2 other (non-regular), 3 dangling
+// (stat fails ENOENT). Absence from entries is also stat ENOENT.
+struct TpjFsEntry {
+    path: Str,
+    kind: i64,
+    executable: bool,
+    readable: bool,
+    content: Str,
+}
+
+struct TpjFs {
+    entries: Vec<TpjFsEntry>,
+}
+
+fn tpj_fs_find(fs: &TpjFs, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fs.entries) {
+        if str_equal(fs.entries[i].path, path) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn tpj_fs_stat_kind(fs: &TpjFs, path: Str) -> i64 {
+    let idx: i64 = tpj_fs_find(fs, path);
+    if idx < 0 { return 3; };
+    return fs.entries[idx].kind;
+}
+
+fn tpj_fs_file_exists(fs: &TpjFs, path: Str) -> bool {
+    let k: i64 = tpj_fs_stat_kind(fs, path);
+    return k != 3;
+}
+
+fn tpj_fs_is_executable_file(fs: &TpjFs, path: Str) -> bool {
+    let idx: i64 = tpj_fs_find(fs, path);
+    if idx < 0 { return false; };
+    if fs.entries[idx].kind != 1 { return false; };
+    return fs.entries[idx].executable;
+}
+
+fn tpj_fs_read_file(fs: &TpjFs, path: Str) -> Option<Str> {
+    let idx: i64 = tpj_fs_find(fs, path);
+    if idx < 0 { return None; };
+    if fs.entries[idx].kind != 1 { return None; };
+    if fs.entries[idx].readable == false { return None; };
+    return Some(fs.entries[idx].content);
+}
+
+// Plugin_ocaml mirror (TODO G173).
+fn tpj_has_js_extension(path: Str) -> bool {
+    let lower: Str = tpj_lowercase_ascii(path);
+    if tpj_ends_with(lower, tpj_s(".js")) { return true; };
+    if tpj_ends_with(lower, tpj_s(".mjs")) { return true; };
+    if tpj_ends_with(lower, tpj_s(".cjs")) { return true; };
+    if tpj_ends_with(lower, tpj_s(".jsx")) { return true; };
+    if tpj_ends_with(lower, tpj_s(".ts")) { return true; };
+    if tpj_ends_with(lower, tpj_s(".tsx")) { return true; };
+    if tpj_ends_with(lower, tpj_s(".mts")) { return true; };
+    if tpj_ends_with(lower, tpj_s(".cts")) { return true; };
+    return false;
+}
+
+// 0 Ocaml_executable, 1 Js_entry, 2 Ocaml_source, 3 Other
+fn tpj_classify(fs: &TpjFs, path: Str) -> i64 {
+    if tpj_has_js_extension(path) { return 1; };
+    if tpj_ends_with(path, tpj_s(".ml")) { return 2; };
+    if tpj_fs_is_executable_file(fs, path) { return 0; };
+    return 3;
+}
+
+fn tpj_tui_migration_error(path: Str) -> Str {
+    let out: Str = tpj_s("JS/TS TUI plugin ");
+    out = str_cat(out, path);
+    out = str_cat(out, tpj_s(" is not supported: opencode-fast 0.1.13 removed the Bun/Node "));
+    out = str_cat(out, tpj_s("plugin runtime. Migrate the plugin to OCaml: ship a compiled "));
+    out = str_cat(out, tpj_s("OCaml executable named \"tui\" in the plugin directory speaking "));
+    out = str_cat(out, tpj_s("the NDJSON TUI plugin protocol (see docs/PLUGIN-OCAML.md)."));
+    return out;
+}
+
+fn tpj_source_error(path: Str) -> Str {
+    let out: Str = tpj_s("OCaml plugin source ");
+    out = str_cat(out, path);
+    out = str_cat(out, tpj_s(" must be compiled first: build it with "));
+    out = str_cat(out, tpj_s("ocamlopt/dune and ship the executable as \"server\" (and/or "));
+    out = str_cat(out, tpj_s("\"tui\") in the plugin directory (see docs/PLUGIN-OCAML.md)."));
+    return out;
+}
+
+fn tpj_resolve_tui_entry(fs: &TpjFs, directory: Str) -> Option<Str> {
+    let candidate: Str = tpj_concat(directory, tpj_s("tui"));
+    if tpj_fs_is_executable_file(fs, candidate) { return Some(candidate); };
+    return None;
+}
+
+fn tpj_manifest_entry(fs: &TpjFs, path: Str) -> Option<Str> {
+    let manifest: Str = tpj_concat(path, tpj_s("package.json"));
+    let text: Option<Str> = tpj_fs_read_file(fs, manifest);
+    match text {
+        Option::None => { return None; },
+        Option::Some(t) => {
+            let parsed: Option<JsonT> = jsonm_parse(t);
+            match parsed {
+                Option::None => { return None; },
+                Option::Some(j) => {
+                    match j {
+                        JsonT::JObject(fields) => {
+                            let exports_tui: Option<Str> = tpj_exports_tui(&fields);
+                            match exports_tui {
+                                Option::Some(e) => { return Some(e); },
+                                Option::None => { return tpj_string_field(&fields, tpj_s("main")); },
+                            }
+                        },
+                        _ => { return None; },
+                    }
+                },
+            }
+        },
+    }
+    return None;
+}
+
+fn tpj_exports_tui(fields: &Vec<JsonTField>) -> Option<Str> {
+    let exports: Option<JsonT> = tpj_assoc(fields, tpj_s("exports"));
+    match exports {
+        Option::None => { return None; },
+        Option::Some(j) => {
+            match j {
+                JsonT::JObject(efields) => {
+                    let tui: Option<JsonT> = tpj_assoc(&efields, tpj_s("./tui"));
+                    match tui {
+                        Option::None => { return None; },
+                        Option::Some(t) => {
+                            match t {
+                                JsonT::JString(entry) => { return Some(entry); },
+                                JsonT::JObject(conditions) => {
+                                    let keys: Vec<Str> = Vec::new();
+                                    keys.push(tpj_s("import"));
+                                    keys.push(tpj_s("default"));
+                                    keys.push(tpj_s("bun"));
+                                    keys.push(tpj_s("node"));
+                                    let i: i64 = 0;
+                                    while i < len(keys) {
+                                        let found: Option<Str> = tpj_string_field(&conditions, keys[i]);
+                                        match found {
+                                            Option::Some(v) => { return Some(v); },
+                                            Option::None => { },
+                                        }
+                                        i = i + 1;
+                                    }
+                                    return None;
+                                },
+                                _ => { return None; },
+                            }
+                        },
+                    }
+                },
+                _ => { return None; },
+            }
+        },
+    }
+    return None;
+}
+
+// kind: 0 none, 1 some, 2 raised (Sys_error)
+struct TpjResolveResult {
+    kind: i64,
+    path: Str,
+    msg: Str,
+}
+
+fn tpj_resolve_entry(fs: &TpjFs, path: Str) -> TpjResolveResult {
+    let stat_kind: i64 = tpj_fs_stat_kind(fs, path);
+    if stat_kind == 3 {
+        return TpjResolveResult { kind: 2, path: tpj_s(""), msg: str_cat(path, tpj_s(": No such file or directory")) };
+    };
+    if stat_kind == 0 {
+        let found: Option<Str> = tpj_resolve_tui_entry(fs, path);
+        match found {
+            Option::Some(p) => { return TpjResolveResult { kind: 1, path: p, msg: tpj_s("") }; },
+            Option::None => { },
+        }
+        let from_manifest: Option<Str> = tpj_manifest_entry(fs, path);
+        match from_manifest {
+            Option::Some(entry) => { return TpjResolveResult { kind: 1, path: tpj_concat(path, entry), msg: tpj_s("") }; },
+            Option::None => { },
+        }
+        let names: Vec<Str> = Vec::new();
+        names.push(tpj_s("index.ts"));
+        names.push(tpj_s("index.js"));
+        names.push(tpj_s("index.mjs"));
+        names.push(tpj_s("tui.ts"));
+        names.push(tpj_s("tui.js"));
+        let i: i64 = 0;
+        while i < len(names) {
+            let candidate: Str = tpj_concat(path, names[i]);
+            if tpj_fs_file_exists(fs, candidate) {
+                return TpjResolveResult { kind: 1, path: candidate, msg: tpj_s("") };
+            };
+            i = i + 1;
+        }
+        return TpjResolveResult { kind: 0, path: tpj_s(""), msg: tpj_s("") };
+    };
+    if tpj_fs_file_exists(fs, path) {
+        return TpjResolveResult { kind: 1, path: path, msg: tpj_s("") };
+    };
+    return TpjResolveResult { kind: 0, path: tpj_s(""), msg: tpj_s("") };
+}
+
+// ---------- scripted host ----------
+
+// kind: 0 chunk, 1 eof, 2 timeout/no-data, 3 read error
+struct TpjReadEvent {
+    kind: i64,
+    chunk: Str,
+}
+
+struct TpjHost {
+    events: Vec<TpjReadEvent>,
+    ev: i64,
+    eof: bool,
+    inbuf: Str,
+    pending: Vec<Str>,
+    pending_head: i64,
+    out_lines: Vec<Str>,
+    write_fails_at: i64,
+    write_count: i64,
+    write_msg: Str,
+}
+
+fn tpj_host_new(events: Vec<TpjReadEvent>, write_fails_at: i64) -> TpjHost {
+    return TpjHost {
+        events: events,
+        ev: 0,
+        eof: false,
+        inbuf: tpj_s(""),
+        pending: Vec::new(),
+        pending_head: 0,
+        out_lines: Vec::new(),
+        write_fails_at: write_fails_at,
+        write_count: 0,
+        write_msg: tpj_s("Broken pipe"),
+    };
+}
+
+fn tpj_host_write(host: &TpjHost, line: Str) -> bool {
+    if host.write_count == host.write_fails_at {
+        return false;
+    };
+    host.out_lines.push(line);
+    host.write_count = host.write_count + 1;
+    return true;
+}
+
+struct TpjLineOutcome {
+    has: bool,
+    line: Str,
+}
+
+fn tpj_take_line(host: &TpjHost) -> TpjLineOutcome {
+    let at: i64 = tpj_index_of(host.inbuf, 10);
+    if at < 0 {
+        return TpjLineOutcome { has: false, line: tpj_s("") };
+    };
+    let line: Str = tpj_sub(host.inbuf, 0, at);
+    host.inbuf = tpj_sub(host.inbuf, at + 1, host.inbuf.len as i64 - at - 1);
+    return TpjLineOutcome { has: true, line: line };
+}
+
+// host_read_line: pending queue first, then buffered line, then a
+// scripted read. timeout_positive=false models an already-expired
+// deadline (remaining <= 0): no read is attempted.
+fn tpj_host_read_line(host: &TpjHost, timeout_positive: bool) -> TpjLineOutcome {
+    let out: TpjLineOutcome = TpjLineOutcome { has: false, line: tpj_s("") };
+    let done: bool = false;
+    while done == false {
+        if host.pending_head < len(host.pending) {
+            out.line = host.pending[host.pending_head];
+            host.pending_head = host.pending_head + 1;
+            out.has = true;
+            done = true;
+        } else {
+            let t: TpjLineOutcome = tpj_take_line(host);
+            if t.has {
+                out.has = true;
+                out.line = t.line;
+                done = true;
+            } else if timeout_positive == false {
+                done = true;
+            } else if host.eof {
+                done = true;
+            } else if host.ev >= len(host.events) {
+                done = true;
+            } else {
+                let ev: TpjReadEvent = host.events[host.ev];
+                host.ev = host.ev + 1;
+                if ev.kind == 0 {
+                    host.inbuf = str_cat(host.inbuf, ev.chunk);
+                } else if ev.kind == 1 {
+                    host.eof = true;
+                    done = true;
+                } else {
+                    done = true;
+                };
+            };
+        };
+    }
+    return out;
+}
+
+// ---------- loaded state ----------
+
+struct TpjLoaded {
+    plugin_id: Str,
+    entry: Str,
+    commands: Vec<TpjCommand>,
+    bindings: Vec<TpjBinding>,
+    modes: Vec<Str>,
+    pending_dialogs: Vec<TpjPendingDialog>,
+    dialog_size: Str,
+    dialog_centered: bool,
+    has_panel: bool,
+    panel_name: Str,
+    panel_presentation: Str,
+    panel_events: Vec<TpjPanelEvent>,
+    toasts: Vec<TpjToast>,
+    slots: Vec<Str>,
+    slot_texts: Vec<TpjSlotText>,
+    pages: Vec<Str>,
+    host: TpjHost,
+    alive: bool,
+}
+
+fn tpj_clone_str_vec(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tpj_clone_events(v: &Vec<TpjReadEvent>) -> Vec<TpjReadEvent> {
+    let out: Vec<TpjReadEvent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(TpjReadEvent { kind: v[i].kind, chunk: v[i].chunk });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tpj_host_clone(host: &TpjHost) -> TpjHost {
+    return TpjHost {
+        events: tpj_clone_events(&host.events),
+        ev: host.ev,
+        eof: host.eof,
+        inbuf: host.inbuf,
+        pending: tpj_clone_str_vec(&host.pending),
+        pending_head: host.pending_head,
+        out_lines: tpj_clone_str_vec(&host.out_lines),
+        write_fails_at: host.write_fails_at,
+        write_count: host.write_count,
+        write_msg: host.write_msg,
+    };
+}
+
+fn tpj_loaded_dummy(host: TpjHost) -> TpjLoaded {
+    return TpjLoaded {
+        plugin_id: tpj_s(""),
+        entry: tpj_s(""),
+        commands: Vec::new(),
+        bindings: Vec::new(),
+        modes: Vec::new(),
+        pending_dialogs: Vec::new(),
+        dialog_size: tpj_s("medium"),
+        dialog_centered: false,
+        has_panel: false,
+        panel_name: tpj_s(""),
+        panel_presentation: tpj_s("panel"),
+        panel_events: Vec::new(),
+        toasts: Vec::new(),
+        slots: Vec::new(),
+        slot_texts: Vec::new(),
+        pages: Vec::new(),
+        host: host,
+        alive: false,
+    };
+}
+
+// kind: 0 none, 1 clear, 2 set
+struct TpjPollOutcome {
+    kind: i64,
+    size: Str,
+    centered: bool,
+}
+
+// One buffered line from the poll drain: returns kind 1 (clear) or 2
+// (set) when the line is a dialog_clear/dialog_set message; other
+// lines are queued into host.pending. Mutates through the reference
+// to keep the fn-size cost model away from by-value TpjLoaded copies.
+fn tpj_poll_one_line(loaded: &TpjLoaded, line: Str) -> TpjPollOutcome {
+    let out: TpjPollOutcome = TpjPollOutcome { kind: 0, size: tpj_s(""), centered: false };
+    let parsed: Option<JsonT> = jsonm_parse(line);
+    let handled: bool = false;
+    match parsed {
+        Option::Some(j) => {
+            match j {
+                JsonT::JObject(fields) => {
+                    let ty: Option<Str> = tpj_string_field(&fields, tpj_s("type"));
+                    match ty {
+                        Option::Some(t) => {
+                            if str_equal(t, tpj_s("dialog_clear")) {
+                                out.kind = 1;
+                                handled = true;
+                            } else if str_equal(t, tpj_s("dialog_set")) {
+                                let size: Str = tpj_opt_or(tpj_string_field(&fields, tpj_s("size")), tpj_s("medium"));
+                                let centered: bool = tpj_bool_field(&fields, tpj_s("centered"), false);
+                                loaded.dialog_size = size;
+                                loaded.dialog_centered = centered;
+                                out.kind = 2;
+                                out.size = size;
+                                out.centered = centered;
+                                handled = true;
+                            };
+                        },
+                        Option::None => { },
+                    }
+                },
+                _ => { },
+            }
+        },
+        Option::None => { },
+    }
+    if handled == false {
+        loaded.host.pending.push(line);
+    };
+    return out;
+}
+
+fn tpj_poll_lines(loaded: &TpjLoaded) -> TpjPollOutcome {
+    let out: TpjPollOutcome = TpjPollOutcome { kind: 0, size: tpj_s(""), centered: false };
+    let done: bool = false;
+    while done == false {
+        let at: i64 = tpj_index_of(loaded.host.inbuf, 10);
+        if at < 0 {
+            done = true;
+        } else {
+            let line: Str = tpj_sub(loaded.host.inbuf, 0, at);
+            loaded.host.inbuf = tpj_sub(loaded.host.inbuf, at + 1, loaded.host.inbuf.len as i64 - at - 1);
+            let r: TpjPollOutcome = tpj_poll_one_line(loaded, line);
+            if r.kind != 0 {
+                out.kind = r.kind;
+                out.size = r.size;
+                out.centered = r.centered;
+                done = true;
+            };
+        };
+    }
+    return out;
+}
+
+// host_poll_dialog: one non-blocking read attempt. The buffered
+// inbuf is NOT consulted before the select (mirrors the OCaml
+// control flow): with no readable data the call returns kind 0
+// without touching inbuf; after one chunk read, buffered lines are
+// processed (non-dialog lines queue into host.pending).
+fn tpj_host_poll_dialog(loaded: &TpjLoaded) -> TpjPollOutcome {
+    let out: TpjPollOutcome = TpjPollOutcome { kind: 0, size: tpj_s(""), centered: false };
+    if loaded.host.eof {
+        loaded.alive = false;
+        out.kind = 1;
+        return out;
+    };
+    if loaded.host.ev >= len(loaded.host.events) {
+        return out;
+    };
+    let ev: TpjReadEvent = loaded.host.events[loaded.host.ev];
+    loaded.host.ev = loaded.host.ev + 1;
+    if ev.kind == 0 {
+        loaded.host.inbuf = str_cat(loaded.host.inbuf, ev.chunk);
+        return tpj_poll_lines(loaded);
+    };
+    if ev.kind == 1 {
+        loaded.host.eof = true;
+        loaded.alive = false;
+        out.kind = 1;
+        return out;
+    };
+    return out;
+}
+
+// ---------- dialog result send ----------
+
+fn tpj_f_str(fields: &Vec<JsonTField>, key: Str, val: Str) {
+    fields.push(JsonTField { key: key, value: JsonT::JString(val) });
+}
+
+fn tpj_f_num(fields: &Vec<JsonTField>, key: Str, n: i64) {
+    fields.push(JsonTField { key: key, value: JsonT::JNumber(tpj_int_to_str(n)) });
+}
+
+fn tpj_f_json(fields: &Vec<JsonTField>, key: Str, val: JsonT) {
+    fields.push(JsonTField { key: key, value: val });
+}
+
+fn tpj_f_bool(fields: &Vec<JsonTField>, key: Str, val: bool) {
+    fields.push(JsonTField { key: key, value: JsonT::JBool(val) });
+}
+
+fn tpj_append_log(dst: &Vec<Str>, src: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn tpj_dialog_result_line(seq: i64, answer: JsonT) -> Str {
+    let fields: Vec<JsonTField> = Vec::new();
+    tpj_f_str(&fields, tpj_s("type"), tpj_s("dialog_result"));
+    tpj_f_num(&fields, tpj_s("seq"), seq);
+    tpj_f_json(&fields, tpj_s("value"), answer);
+    let j: JsonT = JsonT::JObject(fields);
+    return jsonm_to_string(&j);
+}
+
+fn tpj_send_dialog_result(loaded: &TpjLoaded, seq: i64, answer: JsonT) -> bool {
+    let line: Str = tpj_dialog_result_line(seq, answer);
+    return tpj_host_write(&loaded.host, line);
+}
+
+fn tpj_drop_pending(loaded: &TpjLoaded, seq: i64) {
+    let kept: Vec<TpjPendingDialog> = Vec::new();
+    let i: i64 = 0;
+    while i < len(loaded.pending_dialogs) {
+        if loaded.pending_dialogs[i].seq != seq {
+            kept.push(loaded.pending_dialogs[i]);
+        };
+        i = i + 1;
+    }
+    loaded.pending_dialogs = kept;
+}
+
+fn tpj_answer_pending_dialog(loaded: &TpjLoaded, seq: i64, answer: JsonT) {
+    tpj_drop_pending(loaded, seq);
+    if loaded.alive {
+        tpj_send_dialog_result(loaded, seq, answer);
+    };
+}
+
+// ---------- load ----------
+
+// kind: 0 ok, 1 error, 2 raised (Sys_error)
+struct TpjLoadResult {
+    kind: i64,
+    msg: Str,
+    loaded: TpjLoaded,
+}
+
+fn tpj_load_err(host: &TpjHost, kind: i64, msg: Str) -> TpjLoadResult {
+    return TpjLoadResult { kind: kind, msg: msg, loaded: tpj_loaded_dummy(tpj_host_clone(host)) };
+}
+
+fn tpj_assoc_or_null(fields: &Vec<JsonTField>, name: Str) -> JsonT {
+    let v: Option<JsonT> = tpj_assoc(fields, name);
+    match v {
+        Option::Some(j) => { return j; },
+        Option::None => { return JsonT::JNull; },
+    }
+    return JsonT::JNull;
+}
+
+fn tpj_build_loaded(fields: &Vec<JsonTField>, entry: Str, host: TpjHost, pending: Vec<TpjPendingDialog>, dsize: Str, dcent: bool) -> TpjLoaded {
+    let commands_j: JsonT = tpj_assoc_or_null(fields, tpj_s("commands"));
+    let bindings_j: JsonT = tpj_assoc_or_null(fields, tpj_s("bindings"));
+    let modes_j: JsonT = tpj_assoc_or_null(fields, tpj_s("modes"));
+    let toasts_j: JsonT = tpj_assoc_or_null(fields, tpj_s("toasts"));
+    let slots_j: JsonT = tpj_assoc_or_null(fields, tpj_s("slots"));
+    let slot_texts_j: JsonT = tpj_assoc_or_null(fields, tpj_s("slotTexts"));
+    let pages_j: JsonT = tpj_assoc_or_null(fields, tpj_s("pages"));
+    return TpjLoaded {
+        plugin_id: tpj_opt_or(tpj_string_field(fields, tpj_s("id")), entry),
+        entry: entry,
+        commands: tpj_commands_of_json(&commands_j),
+        bindings: tpj_bindings_of_json(&bindings_j),
+        modes: tpj_strings_of_json(&modes_j),
+        pending_dialogs: pending,
+        dialog_size: dsize,
+        dialog_centered: dcent,
+        has_panel: false,
+        panel_name: tpj_s(""),
+        panel_presentation: tpj_s("panel"),
+        panel_events: Vec::new(),
+        toasts: tpj_toasts_of_json(&toasts_j),
+        slots: tpj_strings_of_json(&slots_j),
+        slot_texts: tpj_slot_texts_of_json(&slot_texts_j),
+        pages: tpj_strings_of_json(&pages_j),
+        host: host,
+        alive: true,
+    };
+}
+
+struct TpjReadyState {
+    host: TpjHost,
+    pending: Vec<TpjPendingDialog>,
+    dsize: Str,
+    dcent: bool,
+    kind: i64,
+    line: Str,
+    msg: Str,
+}
+
+// dialog_clear during read_ready: answer the newest pending dialog
+// with null and drop it. Returns true when the write failed (raised).
+fn tpj_ready_clear_last(st: &TpjReadyState) -> bool {
+    if len(st.pending) == 0 {
+        return false;
+    };
+    let last_seq: i64 = st.pending[len(st.pending) - 1].seq;
+    let kept: Vec<TpjPendingDialog> = Vec::new();
+    let i: i64 = 0;
+    while i < len(st.pending) - 1 {
+        kept.push(st.pending[i]);
+        i = i + 1;
+    }
+    st.pending = kept;
+    let wok: bool = tpj_host_write(&st.host, tpj_dialog_result_line(last_seq, JsonT::JNull));
+    if wok == false {
+        st.kind = 2;
+        st.msg = st.host.write_msg;
+        return true;
+    };
+    return false;
+}
+
+// One read_ready line. Returns true when the loop should stop
+// (ready-candidate line stored, or a raised write failure).
+fn tpj_ready_line(st: &TpjReadyState, line: Str) -> bool {
+    let parsed: Option<JsonT> = jsonm_parse(line);
+    let consumed: bool = false;
+    match parsed {
+        Option::Some(j) => {
+            match j {
+                JsonT::JObject(fields) => {
+                    let ty: Option<Str> = tpj_string_field(&fields, tpj_s("type"));
+                    match ty {
+                        Option::Some(t) => {
+                            if str_equal(t, tpj_s("dialog")) {
+                                consumed = true;
+                                let seq: i64 = tpj_seq_of(&fields);
+                                let req: TpjDialogRequest = tpj_dialog_request_of_fields(&fields, st.dsize, st.dcent);
+                                if str_equal(req.kind, tpj_s("show")) {
+                                    st.pending.push(TpjPendingDialog { seq: seq, request: req });
+                                } else {
+                                    let wok: bool = tpj_host_write(&st.host, tpj_dialog_result_line(seq, JsonT::JNull));
+                                    if wok == false {
+                                        st.kind = 2;
+                                        st.msg = st.host.write_msg;
+                                        return true;
+                                    };
+                                };
+                            } else if str_equal(t, tpj_s("panel_open")) || str_equal(t, tpj_s("panel_close")) {
+                                consumed = true;
+                            } else if str_equal(t, tpj_s("dialog_set")) {
+                                consumed = true;
+                                st.dsize = tpj_opt_or(tpj_string_field(&fields, tpj_s("size")), tpj_s("medium"));
+                                st.dcent = tpj_bool_field(&fields, tpj_s("centered"), false);
+                            } else if str_equal(t, tpj_s("dialog_clear")) {
+                                consumed = true;
+                                if tpj_ready_clear_last(st) {
+                                    return true;
+                                };
+                            };
+                        },
+                        Option::None => { },
+                    }
+                },
+                _ => { },
+            }
+        },
+        Option::None => { },
+    }
+    if consumed == false {
+        st.kind = 0;
+        st.line = line;
+        return true;
+    };
+    return false;
+}
+
+// read_ready loop; kind: 0 ready-candidate line, 1 exited, 2 raised
+fn tpj_read_ready(host: TpjHost) -> TpjReadyState {
+    let st: TpjReadyState = TpjReadyState {
+        host: host,
+        pending: Vec::new(),
+        dsize: tpj_s("medium"),
+        dcent: false,
+        kind: 0,
+        line: tpj_s(""),
+        msg: tpj_s(""),
+    };
+    let done: bool = false;
+    while done == false {
+        let r: TpjLineOutcome = tpj_host_read_line(&st.host, true);
+        if r.has == false {
+            st.kind = 1;
+            done = true;
+        } else if tpj_ready_line(&st, r.line) {
+            done = true;
+        };
+    }
+    return st;
+}
+
+struct TpjLoadCheck {
+    kind: i64,
+    msg: Str,
+    path: Str,
+}
+
+// resolve + exists + classify gates of load (no host involved).
+// kind: 0 ok (path set), 1 error, 2 raised.
+fn tpj_load_check(fs: &TpjFs, entry: Str) -> TpjLoadCheck {
+    let resolved: TpjResolveResult = tpj_resolve_entry(fs, entry);
+    if resolved.kind == 2 {
+        return TpjLoadCheck { kind: 2, msg: resolved.msg, path: tpj_s("") };
+    };
+    if resolved.kind == 0 {
+        return TpjLoadCheck { kind: 1, msg: str_cat(tpj_s("TUI plugin entry not found: "), entry), path: tpj_s("") };
+    };
+    let path: Str = resolved.path;
+    if tpj_fs_file_exists(fs, path) == false {
+        return TpjLoadCheck { kind: 1, msg: str_cat(tpj_s("TUI plugin entry not found: "), path), path: tpj_s("") };
+    };
+    let class: i64 = tpj_classify(fs, path);
+    if class == 2 {
+        return TpjLoadCheck { kind: 1, msg: tpj_source_error(path), path: tpj_s("") };
+    };
+    if class != 0 {
+        return TpjLoadCheck { kind: 1, msg: tpj_tui_migration_error(path), path: tpj_s("") };
+    };
+    return TpjLoadCheck { kind: 0, msg: tpj_s(""), path: path };
+}
+
+fn tpj_is_ready(fields: &Vec<JsonTField>) -> bool {
+    let ty: Option<Str> = tpj_string_field(fields, tpj_s("type"));
+    match ty {
+        Option::Some(t) => { return str_equal(t, tpj_s("ready")); },
+        Option::None => { return false; },
+    }
+    return false;
+}
+
+fn tpj_load_ok(st: TpjReadyState, entry: Str, fields: &Vec<JsonTField>) -> TpjLoadResult {
+    let loaded: TpjLoaded = tpj_build_loaded(fields, entry, st.host, st.pending, st.dsize, st.dcent);
+    return TpjLoadResult { kind: 0, msg: tpj_s(""), loaded: loaded };
+}
+
+// Interpret the read_ready candidate line as the ready handshake.
+fn tpj_load_finish(st: TpjReadyState, entry: Str) -> TpjLoadResult {
+    let msg: Str = str_cat(tpj_s("TUI plugin protocol error: "), entry);
+    let parsed: Option<JsonT> = jsonm_parse(st.line);
+    match parsed {
+        Option::Some(j) => {
+            match j {
+                JsonT::JObject(fields) => {
+                    if tpj_is_ready(&fields) {
+                        return tpj_load_ok(st, entry, &fields);
+                    };
+                    msg = tpj_opt_or(tpj_string_field(&fields, tpj_s("message")), str_cat(tpj_s("TUI plugin failed to load: "), entry));
+                },
+                _ => { },
+            }
+        },
+        Option::None => { },
+    }
+    return tpj_load_err(&st.host, 1, msg);
+}
+
+fn tpj_load_spawn(host: TpjHost, entry: Str) -> TpjLoadResult {
+    let st: TpjReadyState = tpj_read_ready(host);
+    if st.kind == 2 {
+        return tpj_load_err(&st.host, 2, st.msg);
+    };
+    if st.kind == 1 {
+        return tpj_load_err(&st.host, 1, str_cat(tpj_s("TUI plugin exited loading "), entry));
+    };
+    return tpj_load_finish(st, entry);
+}
+
+fn tpj_load(fs: &TpjFs, entry: Str, host: TpjHost) -> TpjLoadResult {
+    let chk: TpjLoadCheck = tpj_load_check(fs, entry);
+    if chk.kind != 0 {
+        return tpj_load_err(&host, chk.kind, chk.msg);
+    };
+    return tpj_load_spawn(host, entry);
+}
+
+// ---------- scripted dialog handler ----------
+
+// step kind: 0 poll, 1 search, 2 action
+struct TpjHandlerStep {
+    kind: i64,
+    query: Str,
+    index: i64,
+    has_sel: bool,
+    sel: i64,
+}
+
+struct TpjHandler {
+    present: bool,
+    answer: JsonT,
+    steps: Vec<TpjHandlerStep>,
+}
+
+fn tpj_handler_none() -> TpjHandler {
+    return TpjHandler { present: false, answer: JsonT::JNull, steps: Vec::new() };
+}
+
+struct TpjRtOutcome {
+    has: bool,
+    fields: Vec<JsonTField>,
+    log: Vec<Str>,
+    write_failed: bool,
+}
+
+struct TpjHandlerOutcome {
+    answer: JsonT,
+    log: Vec<Str>,
+    write_failed: bool,
+}
+
+struct TpjHandlerState {
+    log: Vec<Str>,
+    write_failed: bool,
+}
+
+fn tpj_hstep_poll(loaded: &TpjLoaded, st: &TpjHandlerState) {
+    let r: TpjPollOutcome = tpj_host_poll_dialog(loaded);
+    if r.kind == 0 {
+        st.log.push(tpj_s("poll none"));
+    } else if r.kind == 1 {
+        st.log.push(tpj_s("poll clear"));
+    } else {
+        let line: Str = tpj_s("poll set:");
+        line = str_cat(line, tpj_dump_str(r.size));
+        line = str_cat(line, tpj_s(":"));
+        line = str_cat(line, tpj_b(r.centered));
+        st.log.push(line);
+    };
+}
+
+fn tpj_hstep_search(loaded: &TpjLoaded, handler: &TpjHandler, req: &TpjDialogRequest, seq: i64, step: TpjHandlerStep, st: &TpjHandlerState) {
+    if req.has_search == false {
+        st.log.push(str_cat(str_cat(tpj_s("search "), tpj_dump_str(step.query)), tpj_s(" none-fn")));
+        return;
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    tpj_f_str(&fields, tpj_s("type"), tpj_s("dialog_search"));
+    tpj_f_num(&fields, tpj_s("seq"), seq);
+    tpj_f_str(&fields, tpj_s("query"), step.query);
+    let rt: TpjRtOutcome = tpj_round_trip(loaded, handler, JsonT::JObject(fields), tpj_s("dialog_search_result"));
+    tpj_append_log(&st.log, &rt.log);
+    if rt.write_failed {
+        st.write_failed = true;
+    } else {
+        st.log.push(tpj_search_log_line(step.query, &rt));
+    };
+}
+
+fn tpj_hstep_action(loaded: &TpjLoaded, handler: &TpjHandler, req: &TpjDialogRequest, seq: i64, step: TpjHandlerStep, st: &TpjHandlerState) {
+    let sel_str: Str = tpj_s("~");
+    if step.has_sel { sel_str = tpj_int_to_str(step.sel); };
+    if req.has_action == false {
+        st.log.push(str_cat(str_cat(str_cat(tpj_s("action "), tpj_int_to_str(step.index)), tpj_s(" ")), str_cat(sel_str, tpj_s(" none-fn"))));
+        return;
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    tpj_f_str(&fields, tpj_s("type"), tpj_s("dialog_action"));
+    tpj_f_num(&fields, tpj_s("seq"), seq);
+    tpj_f_num(&fields, tpj_s("index"), step.index);
+    if step.has_sel {
+        tpj_f_num(&fields, tpj_s("selected"), step.sel);
+    };
+    let rt: TpjRtOutcome = tpj_round_trip(loaded, handler, JsonT::JObject(fields), tpj_s("dialog_action_result"));
+    tpj_append_log(&st.log, &rt.log);
+    if rt.write_failed {
+        st.write_failed = true;
+    } else {
+        st.log.push(str_cat(str_cat(str_cat(tpj_s("action "), tpj_int_to_str(step.index)), tpj_s(" ")), str_cat(sel_str, tpj_s(" done"))));
+    };
+}
+
+fn tpj_run_handler(loaded: &TpjLoaded, handler: &TpjHandler, req: &TpjDialogRequest, seq: i64) -> TpjHandlerOutcome {
+    let st: TpjHandlerState = TpjHandlerState { log: Vec::new(), write_failed: false };
+    st.log.push(str_cat(tpj_s("H "), tpj_dump_str(req.title)));
+    st.log.push(tpj_dialog_line(req));
+    let i: i64 = 0;
+    while i < len(handler.steps) && st.write_failed == false {
+        let step: TpjHandlerStep = handler.steps[i];
+        if step.kind == 0 {
+            tpj_hstep_poll(loaded, &st);
+        } else if step.kind == 1 {
+            tpj_hstep_search(loaded, handler, req, seq, step, &st);
+        } else {
+            tpj_hstep_action(loaded, handler, req, seq, step, &st);
+        };
+        i = i + 1;
+    }
+    return TpjHandlerOutcome { answer: json_t_clone(&handler.answer), log: st.log, write_failed: st.write_failed };
+}
+
+fn tpj_search_log_line(query: Str, rt: &TpjRtOutcome) -> Str {
+    let line: Str = str_cat(tpj_s("search "), tpj_dump_str(query));
+    if rt.has == false {
+        return str_cat(line, tpj_s(" ~"));
+    };
+    let indices: Option<JsonT> = tpj_assoc(&rt.fields, tpj_s("indices"));
+    match indices {
+        Option::Some(j) => {
+            match j {
+                JsonT::JArray(items) => {
+                    let parts: Vec<Str> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        match json_t_clone(&items[i]) {
+                            JsonT::JNumber(raw) => {
+                                let v: Option<i64> = tpj_int_of_string_opt(raw);
+                                match v {
+                                    Option::Some(n) => { parts.push(tpj_int_to_str(n)); },
+                                    Option::None => { },
+                                }
+                            },
+                            _ => { },
+                        }
+                        i = i + 1;
+                    }
+                    let joined: Str = tpj_s("");
+                    i = 0;
+                    while i < len(parts) {
+                        if i > 0 { joined = str_cat(joined, tpj_s(",")); };
+                        joined = str_cat(joined, parts[i]);
+                        i = i + 1;
+                    }
+                    return str_cat(str_cat(line, tpj_s(" [")), str_cat(joined, tpj_s("]")));
+                },
+                _ => { return str_cat(line, tpj_s(" ~")); },
+            }
+        },
+        Option::None => { return str_cat(line, tpj_s(" ~")); },
+    }
+    return str_cat(line, tpj_s(" ~"));
+}
+
+struct TpjRtState {
+    has: bool,
+    fields: Vec<JsonTField>,
+    log: Vec<Str>,
+    write_failed: bool,
+}
+
+// Nested dialog inside a round trip: run the handler (if present) and
+// send its answer. Returns true when the write failed.
+fn tpj_rt_nested(loaded: &TpjLoaded, handler: &TpjHandler, fields: &Vec<JsonTField>, st: &TpjRtState) -> bool {
+    let nested_seq: i64 = tpj_seq_of(fields);
+    let nested: TpjDialogRequest = tpj_dialog_request_of_fields(fields, loaded.dialog_size, loaded.dialog_centered);
+    let answer: JsonT = JsonT::JNull;
+    if handler.present {
+        let hr: TpjHandlerOutcome = tpj_run_handler(loaded, handler, &nested, nested_seq);
+        tpj_append_log(&st.log, &hr.log);
+        if hr.write_failed {
+            st.write_failed = true;
+            return true;
+        };
+        answer = hr.answer;
+    };
+    let sok: bool = tpj_send_dialog_result(loaded, nested_seq, answer);
+    if sok == false {
+        st.write_failed = true;
+        return true;
+    };
+    return false;
+}
+
+// One round-trip line. Returns true when the loop should stop.
+fn tpj_rt_line(loaded: &TpjLoaded, handler: &TpjHandler, result_type: Str, line: Str, st: &TpjRtState) -> bool {
+    let parsed: Option<JsonT> = jsonm_parse(line);
+    match parsed {
+        Option::Some(j) => {
+            match j {
+                JsonT::JObject(fields) => {
+                    if tpj_type_is(&fields, result_type) {
+                        st.has = true;
+                        st.fields = json_t_clone_fields(&fields);
+                        return true;
+                    };
+                    if tpj_type_is(&fields, tpj_s("dialog")) {
+                        return tpj_rt_nested(loaded, handler, &fields, st);
+                    };
+                },
+                _ => { },
+            }
+        },
+        Option::None => { },
+    }
+    return false;
+}
+
+fn tpj_round_trip(loaded: &TpjLoaded, handler: &TpjHandler, payload: JsonT, result_type: Str) -> TpjRtOutcome {
+    let st: TpjRtState = TpjRtState { has: false, fields: Vec::new(), log: Vec::new(), write_failed: false };
+    let line: Str = jsonm_to_string(&payload);
+    let wok: bool = tpj_host_write(&loaded.host, line);
+    if wok == false {
+        st.write_failed = true;
+        return TpjRtOutcome { has: false, fields: Vec::new(), log: st.log, write_failed: true };
+    };
+    let done: bool = false;
+    while done == false {
+        let r: TpjLineOutcome = tpj_host_read_line(&loaded.host, true);
+        if r.has == false {
+            done = true;
+        } else if tpj_rt_line(loaded, handler, result_type, r.line, &st) {
+            done = true;
+        };
+    }
+    return TpjRtOutcome { has: st.has, fields: st.fields, log: st.log, write_failed: st.write_failed };
+}
+
+// ---------- request / dispatch / render_slots / deactivate ----------
+
+struct TpjRequestResult {
+    loaded: TpjLoaded,
+    ok: bool,
+    fields: Vec<JsonTField>,
+    error: Str,
+    log: Vec<Str>,
+}
+
+fn tpj_request_err(loaded: TpjLoaded, error: Str, log: Vec<Str>) -> TpjRequestResult {
+    return TpjRequestResult { loaded: loaded, ok: false, fields: Vec::new(), error: error, log: log };
+}
+
+fn tpj_type_is(fields: &Vec<JsonTField>, want: Str) -> bool {
+    let ty: Option<Str> = tpj_string_field(fields, tpj_s("type"));
+    match ty {
+        Option::Some(t) => { return str_equal(t, want); },
+        Option::None => { return false; },
+    }
+    return false;
+}
+
+// Panel/dialog_set side effects of one request-loop object.
+fn tpj_request_side(result: &TpjRequestResult, fields: &Vec<JsonTField>) -> bool {
+    if tpj_type_is(fields, tpj_s("panel_open")) {
+        result.loaded.has_panel = true;
+        result.loaded.panel_name = tpj_opt_or(tpj_string_field(fields, tpj_s("name")), tpj_s(""));
+        result.loaded.panel_presentation = tpj_opt_or(tpj_string_field(fields, tpj_s("presentation")), tpj_s("panel"));
+        return true;
+    };
+    if tpj_type_is(fields, tpj_s("panel_close")) {
+        result.loaded.has_panel = false;
+        result.loaded.panel_events.push(TpjPanelEvent::Close);
+        return true;
+    };
+    if tpj_type_is(fields, tpj_s("panel_focus")) {
+        result.loaded.panel_events.push(TpjPanelEvent::Focus);
+        return true;
+    };
+    if tpj_type_is(fields, tpj_s("panel_toggle")) {
+        let presentation: Str = tpj_opt_or(tpj_string_field(fields, tpj_s("presentation")), tpj_s("panel"));
+        if result.loaded.has_panel {
+            result.loaded.panel_presentation = presentation;
+        };
+        result.loaded.panel_events.push(TpjPanelEvent::Toggle(presentation));
+        return true;
+    };
+    if tpj_type_is(fields, tpj_s("dialog_set")) {
+        result.loaded.dialog_size = tpj_opt_or(tpj_string_field(fields, tpj_s("size")), tpj_s("medium"));
+        result.loaded.dialog_centered = tpj_bool_field(fields, tpj_s("centered"), false);
+        return true;
+    };
+    if tpj_type_is(fields, tpj_s("dialog_clear")) {
+        return true;
+    };
+    return false;
+}
+
+// Dialog inside the request loop. Returns true when the loop stops
+// (a write failed).
+fn tpj_request_dialog(result: &TpjRequestResult, handler: &TpjHandler, fields: &Vec<JsonTField>) -> bool {
+    let seq: i64 = tpj_seq_of(fields);
+    let req: TpjDialogRequest = tpj_dialog_request_of_fields(fields, result.loaded.dialog_size, result.loaded.dialog_centered);
+    req.has_search = tpj_bool_field(fields, tpj_s("hasSearch"), false);
+    req.has_action = len(req.actions) > 0;
+    let answer: JsonT = JsonT::JNull;
+    if handler.present {
+        let hr: TpjHandlerOutcome = tpj_run_handler(&result.loaded, handler, &req, seq);
+        tpj_append_log(&result.log, &hr.log);
+        if hr.write_failed {
+            result.error = result.loaded.host.write_msg;
+            return true;
+        };
+        answer = hr.answer;
+    };
+    let sok: bool = tpj_send_dialog_result(&result.loaded, seq, answer);
+    if sok == false {
+        result.error = result.loaded.host.write_msg;
+        return true;
+    };
+    return false;
+}
+
+// One request-loop line. Returns true when the loop should stop.
+fn tpj_request_line(result: &TpjRequestResult, handler: &TpjHandler, line: Str) -> bool {
+    let parsed: Option<JsonT> = jsonm_parse(line);
+    let is_object: bool = false;
+    match parsed {
+        Option::Some(j) => {
+            match j {
+                JsonT::JObject(fields) => {
+                    is_object = true;
+                    if tpj_request_side(result, &fields) {
+                        return false;
+                    };
+                    if tpj_type_is(&fields, tpj_s("dialog")) {
+                        return tpj_request_dialog(result, handler, &fields);
+                    };
+                    result.ok = true;
+                    result.fields = json_t_clone_fields(&fields);
+                    return true;
+                },
+                _ => { },
+            }
+        },
+        Option::None => { },
+    }
+    if is_object == false {
+        result.error = tpj_s("TUI plugin protocol error");
+        return true;
+    };
+    return false;
+}
+
+fn tpj_request_loop(result: &TpjRequestResult, handler: &TpjHandler) {
+    let done: bool = false;
+    while done == false {
+        let r: TpjLineOutcome = tpj_host_read_line(&result.loaded.host, true);
+        if r.has == false {
+            result.loaded.alive = false;
+            result.error = tpj_s("TUI plugin exited");
+            done = true;
+        } else if tpj_request_line(result, handler, r.line) {
+            done = true;
+        };
+    }
+}
+
+fn tpj_request(loaded: TpjLoaded, payload: JsonT, handler: &TpjHandler) -> TpjRequestResult {
+    let result: TpjRequestResult = tpj_request_err(loaded, tpj_s(""), Vec::new());
+    let proceed: bool = true;
+    if result.loaded.alive == false {
+        result.error = tpj_s("TUI plugin is not running");
+        proceed = false;
+    };
+    if proceed {
+        let line: Str = jsonm_to_string(&payload);
+        let wok: bool = tpj_host_write(&result.loaded.host, line);
+        if wok == false {
+            result.error = result.loaded.host.write_msg;
+            proceed = false;
+        };
+    };
+    if proceed {
+        tpj_request_loop(&result, handler);
+    };
+    return result;
+}
+
+struct TpjDispatchResult {
+    loaded: TpjLoaded,
+    ok: bool,
+    toasts: Vec<TpjToast>,
+    error: Str,
+    log: Vec<Str>,
+}
+
+fn tpj_dispatch_payload(id: Str, input: Option<Str>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    tpj_f_str(&fields, tpj_s("type"), tpj_s("dispatch"));
+    tpj_f_str(&fields, tpj_s("id"), id);
+    match input {
+        Option::Some(s) => {
+            tpj_f_str(&fields, tpj_s("input"), s);
+        },
+        Option::None => { },
+    }
+    return JsonT::JObject(fields);
+}
+
+fn tpj_apply_slot_texts(r: &TpjRequestResult) {
+    if tpj_assoc_has(&r.fields, tpj_s("slotTexts")) {
+        let v: JsonT = tpj_assoc_or_null(&r.fields, tpj_s("slotTexts"));
+        r.loaded.slot_texts = tpj_slot_texts_of_json(&v);
+    };
+}
+
+fn tpj_apply_commands(r: &TpjRequestResult) {
+    if tpj_assoc_has(&r.fields, tpj_s("commands")) {
+        let v: JsonT = tpj_assoc_or_null(&r.fields, tpj_s("commands"));
+        r.loaded.commands = tpj_commands_of_json(&v);
+    };
+}
+
+fn tpj_apply_bindings(r: &TpjRequestResult) {
+    if tpj_assoc_has(&r.fields, tpj_s("bindings")) {
+        let v: JsonT = tpj_assoc_or_null(&r.fields, tpj_s("bindings"));
+        r.loaded.bindings = tpj_bindings_of_json(&v);
+    };
+}
+
+fn tpj_apply_modes(r: &TpjRequestResult) {
+    if tpj_assoc_has(&r.fields, tpj_s("modes")) {
+        let v: JsonT = tpj_assoc_or_null(&r.fields, tpj_s("modes"));
+        r.loaded.modes = tpj_strings_of_json(&v);
+    };
+}
+
+struct TpjDispatchOutcome {
+    ok: bool,
+    toasts: Vec<TpjToast>,
+    error: Str,
+}
+
+fn tpj_dispatch_outcome(r: &TpjRequestResult) -> TpjDispatchOutcome {
+    let err: Option<Str> = tpj_string_field(&r.fields, tpj_s("error"));
+    match err {
+        Option::Some(m) => {
+            return TpjDispatchOutcome { ok: false, toasts: Vec::new(), error: m };
+        },
+        Option::None => { },
+    }
+    let toasts_j: JsonT = tpj_assoc_or_null(&r.fields, tpj_s("toasts"));
+    let toasts: Vec<TpjToast> = tpj_toasts_of_json(&toasts_j);
+    return TpjDispatchOutcome { ok: true, toasts: toasts, error: tpj_s("") };
+}
+
+fn tpj_dispatch_finish(r: TpjRequestResult) -> TpjDispatchResult {
+    tpj_apply_slot_texts(&r);
+    tpj_apply_commands(&r);
+    tpj_apply_bindings(&r);
+    tpj_apply_modes(&r);
+    let out: TpjDispatchOutcome = tpj_dispatch_outcome(&r);
+    return TpjDispatchResult { loaded: r.loaded, ok: out.ok, toasts: out.toasts, error: out.error, log: r.log };
+}
+
+fn tpj_dispatch_err_result(r: TpjRequestResult) -> TpjDispatchResult {
+    return TpjDispatchResult { loaded: r.loaded, ok: false, toasts: Vec::new(), error: r.error, log: r.log };
+}
+
+fn tpj_dispatch_result(r: TpjRequestResult) -> TpjDispatchResult {
+    if r.ok == false {
+        return tpj_dispatch_err_result(r);
+    };
+    return tpj_dispatch_finish(r);
+}
+
+fn tpj_dispatch(loaded: TpjLoaded, id: Str, input: Option<Str>, handler: &TpjHandler) -> TpjDispatchResult {
+    let payload: JsonT = tpj_dispatch_payload(id, input);
+    let r: TpjRequestResult = tpj_request(loaded, payload, handler);
+    return tpj_dispatch_result(r);
+}
+
+struct TpjRenderResult {
+    loaded: TpjLoaded,
+    slot_texts: Vec<TpjSlotText>,
+    events: Vec<TpjPanelEvent>,
+}
+
+fn tpj_clone_slot_texts(texts: &Vec<TpjSlotText>) -> Vec<TpjSlotText> {
+    let out: Vec<TpjSlotText> = Vec::new();
+    let i: i64 = 0;
+    while i < len(texts) {
+        out.push(TpjSlotText { placement: texts[i].placement, path: texts[i].path, text: texts[i].text });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tpj_render_payload(input: &TpjSlotInput) -> JsonT {
+    let inner: Vec<JsonTField> = Vec::new();
+    tpj_f_str(&inner, tpj_s("sessionID"), input.session_id);
+    tpj_f_str(&inner, tpj_s("name"), input.name);
+    tpj_f_num(&inner, tpj_s("width"), input.width);
+    tpj_f_str(&inner, tpj_s("presentation"), input.presentation);
+    tpj_f_bool(&inner, tpj_s("focused"), input.focused);
+    let fields: Vec<JsonTField> = Vec::new();
+    tpj_f_str(&fields, tpj_s("type"), tpj_s("slot_render"));
+    tpj_f_json(&fields, tpj_s("input"), JsonT::JObject(inner));
+    return JsonT::JObject(fields);
+}
+
+fn tpj_render_err_result(r: TpjRequestResult) -> TpjRenderResult {
+    let st: Vec<TpjSlotText> = tpj_clone_slot_texts(&r.loaded.slot_texts);
+    return TpjRenderResult { loaded: r.loaded, slot_texts: st, events: Vec::new() };
+}
+
+fn tpj_render_ok_result(r: TpjRequestResult) -> TpjRenderResult {
+    tpj_apply_slot_texts(&r);
+    let events: Vec<TpjPanelEvent> = r.loaded.panel_events;
+    r.loaded.panel_events = Vec::new();
+    let st2: Vec<TpjSlotText> = tpj_clone_slot_texts(&r.loaded.slot_texts);
+    return TpjRenderResult { loaded: r.loaded, slot_texts: st2, events: events };
+}
+
+fn tpj_render_result(r: TpjRequestResult) -> TpjRenderResult {
+    if r.ok == false {
+        return tpj_render_err_result(r);
+    };
+    return tpj_render_ok_result(r);
+}
+
+fn tpj_render_slots(loaded: TpjLoaded, input: &TpjSlotInput) -> TpjRenderResult {
+    let payload: JsonT = tpj_render_payload(input);
+    let handler: TpjHandler = tpj_handler_none();
+    let r: TpjRequestResult = tpj_request(loaded, payload, &handler);
+    return tpj_render_result(r);
+}
+
+fn tpj_deactivate(loaded: TpjLoaded) -> TpjLoaded {
+    if loaded.alive {
+        let fields: Vec<JsonTField> = Vec::new();
+        tpj_f_str(&fields, tpj_s("type"), tpj_s("cleanup"));
+        let handler: TpjHandler = tpj_handler_none();
+        let r: TpjRequestResult = tpj_request(loaded, JsonT::JObject(fields), &handler);
+        loaded = r.loaded;
+        loaded.alive = false;
+    };
+    return loaded;
+}

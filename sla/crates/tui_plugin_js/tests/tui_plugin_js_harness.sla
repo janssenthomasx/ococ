@@ -1,0 +1,1122 @@
+// Differential harness for tui_plugin_js: mirrors
+// oracle_tui_plugin_js.ml scenario by scenario. Filesystem outcomes
+// are injected TpjFs facts under the normalized root "W"; plugin
+// behavior is a scripted TpjHost (read events + write-failure point)
+// plus a log spec walking the host's written lines the way the fake
+// plugin's `in` directives consume them.
+@import "../src/tui_plugin_js.sla";
+
+fn h_scenario(name: Str) {
+    str_println(str_cat(tpj_s("== "), name));
+}
+
+// kind: 0 in-tag, 1 argv
+struct HLogItem {
+    kind: i64,
+    tag: Str,
+}
+
+fn h_log_in(tag: string) -> HLogItem {
+    return HLogItem { kind: 0, tag: tpj_s(tag) };
+}
+
+fn h_log_argv(version: string) -> HLogItem {
+    return HLogItem { kind: 1, tag: tpj_s(version) };
+}
+
+fn h_print_log(host: &TpjHost, spec: &Vec<HLogItem>) {
+    let cursor: i64 = 0;
+    let i: i64 = 0;
+    let blocked: bool = false;
+    while i < len(spec) && blocked == false {
+        if spec[i].kind == 1 {
+            str_println(str_cat(tpj_s("log argv:"), spec[i].tag));
+        } else if cursor < len(host.out_lines) {
+            str_println(str_cat(str_cat(tpj_s("log "), spec[i].tag), str_cat(tpj_s(":"), host.out_lines[cursor])));
+            cursor = cursor + 1;
+        } else {
+            blocked = true;
+        };
+        i = i + 1;
+    }
+}
+
+fn h_dump_loaded(l: &TpjLoaded) {
+    let head: Str = tpj_s("loaded id=");
+    head = str_cat(head, tpj_dump_str(l.plugin_id));
+    head = str_cat(head, tpj_s(" entry="));
+    head = str_cat(head, l.entry);
+    head = str_cat(head, tpj_s(" alive="));
+    head = str_cat(head, tpj_b(l.alive));
+    str_println(head);
+    let i: i64 = 0;
+    while i < len(l.commands) {
+        str_println(tpj_command_line(&l.commands[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(l.bindings) {
+        str_println(tpj_binding_line(&l.bindings[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(l.modes) {
+        str_println(str_cat(tpj_s("mode "), tpj_dump_str(l.modes[i])));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(l.toasts) {
+        str_println(tpj_toast_line(&l.toasts[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(l.slots) {
+        str_println(str_cat(tpj_s("slot "), tpj_dump_str(l.slots[i])));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(l.slot_texts) {
+        let line: Str = tpj_s("slottext ");
+        line = str_cat(line, tpj_dump_str(l.slot_texts[i].placement));
+        line = str_cat(line, tpj_s("|"));
+        line = str_cat(line, tpj_dump_str(l.slot_texts[i].path));
+        line = str_cat(line, tpj_s("|"));
+        line = str_cat(line, tpj_dump_str(l.slot_texts[i].text));
+        str_println(line);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(l.pages) {
+        str_println(str_cat(tpj_s("page "), tpj_dump_str(l.pages[i])));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(l.pending_dialogs) {
+        str_println(str_cat(tpj_s("pending seq="), tpj_int_to_str(l.pending_dialogs[i].seq)));
+        str_println(tpj_dialog_line(&l.pending_dialogs[i].request));
+        i = i + 1;
+    }
+    let tail: Str = tpj_s("dsize=");
+    tail = str_cat(tail, tpj_dump_str(l.dialog_size));
+    tail = str_cat(tail, tpj_s(" dcent="));
+    tail = str_cat(tail, tpj_b(l.dialog_centered));
+    tail = str_cat(tail, tpj_s(" panel="));
+    if l.has_panel {
+        tail = str_cat(tail, tpj_dump_str(l.panel_name));
+        tail = str_cat(tail, tpj_s(","));
+        tail = str_cat(tail, tpj_dump_str(l.panel_presentation));
+    } else {
+        tail = str_cat(tail, tpj_s("~"));
+    };
+    tail = str_cat(tail, tpj_s(" events=["));
+    tail = str_cat(tail, tpj_events_str(&l.panel_events));
+    tail = str_cat(tail, tpj_s("]"));
+    str_println(tail);
+}
+
+// ---------- fs / host builders ----------
+
+fn h_fs() -> TpjFs {
+    return TpjFs { entries: Vec::new() };
+}
+
+fn h_dir(fs: &TpjFs, path: Str) {
+    fs.entries.push(TpjFsEntry { path: path, kind: 0, executable: false, readable: false, content: tpj_s("") });
+}
+
+fn h_file(fs: &TpjFs, path: Str, content: Str, executable: bool) {
+    fs.entries.push(TpjFsEntry { path: path, kind: 1, executable: executable, readable: true, content: content });
+}
+
+fn h_dangling(fs: &TpjFs, path: Str) {
+    fs.entries.push(TpjFsEntry { path: path, kind: 3, executable: false, readable: false, content: tpj_s("") });
+}
+
+fn h_plugin_fs(name: Str) -> TpjFs {
+    let fs: TpjFs = h_fs();
+    h_dir(&fs, str_cat(tpj_s("W/"), name));
+    h_file(&fs, str_cat(str_cat(tpj_s("W/"), name), tpj_s("/tui")), tpj_s(""), true);
+    return fs;
+}
+
+fn h_ev_line(line: Str) -> TpjReadEvent {
+    return TpjReadEvent { kind: 0, chunk: str_cat(line, tpj_s("\n")) };
+}
+
+fn h_ev_pair(a: Str, b: Str) -> TpjReadEvent {
+    return TpjReadEvent { kind: 0, chunk: str_cat(str_cat(a, tpj_s("\n")), str_cat(b, tpj_s("\n"))) };
+}
+
+fn h_ev_chunk(chunk: Str) -> TpjReadEvent {
+    return TpjReadEvent { kind: 0, chunk: chunk };
+}
+
+fn h_ev_eof() -> TpjReadEvent {
+    return TpjReadEvent { kind: 1, chunk: tpj_s("") };
+}
+
+fn h_ev_timeout() -> TpjReadEvent {
+    return TpjReadEvent { kind: 2, chunk: tpj_s("") };
+}
+
+fn h_load_case(name: Str, fs: &TpjFs, entry: Str, host: TpjHost, spec: &Vec<HLogItem>) {
+    h_scenario(name);
+    let r: TpjLoadResult = tpj_load(fs, entry, host);
+    if r.kind == 2 {
+        str_println(str_cat(tpj_s("raised "), r.msg));
+        h_print_log(&r.loaded.host, spec);
+    } else if r.kind == 1 {
+        str_println(str_cat(tpj_s("err "), r.msg));
+        h_print_log(&r.loaded.host, spec);
+    } else {
+        h_dump_loaded(&r.loaded);
+        let l2: TpjLoaded = tpj_deactivate(r.loaded);
+        str_println(str_cat(tpj_s("after-deactivate alive="), tpj_b(l2.alive)));
+        h_print_log(&l2.host, spec);
+    };
+}
+
+fn h_resolve_case(name: Str, fs: &TpjFs, entry: Str) {
+    h_scenario(name);
+    let r: TpjResolveResult = tpj_resolve_entry(fs, entry);
+    if r.kind == 2 {
+        str_println(str_cat(tpj_s("raised "), r.msg));
+    } else if r.kind == 1 {
+        str_println(str_cat(tpj_s("some "), r.path));
+    } else {
+        str_println(tpj_s("none"));
+    };
+}
+
+// ---------- S1: resolve_entry ----------
+
+fn h_s1() {
+    let fs: TpjFs = h_fs();
+    h_dir(&fs, tpj_s("W/r_tui"));
+    h_file(&fs, tpj_s("W/r_tui/tui"), tpj_s(""), true);
+    h_resolve_case(tpj_s("resolve_tui"), &fs, tpj_s("W/r_tui"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_tui_nonexec"));
+    h_file(&fs, tpj_s("W/r_tui_nonexec/tui"), tpj_s(""), false);
+    h_resolve_case(tpj_s("resolve_tui_nonexec"), &fs, tpj_s("W/r_tui_nonexec"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_tui_dir"));
+    h_dir(&fs, tpj_s("W/r_tui_dir/tui"));
+    h_resolve_case(tpj_s("resolve_tui_isdir"), &fs, tpj_s("W/r_tui_dir"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_pkg_str"));
+    h_file(&fs, tpj_s("W/r_pkg_str/package.json"), tpj_s("{\"exports\":{\"./tui\":\"./entry.js\"}}"), false);
+    h_resolve_case(tpj_s("resolve_pkg_str"), &fs, tpj_s("W/r_pkg_str"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_pkg_cond"));
+    h_file(&fs, tpj_s("W/r_pkg_cond/package.json"), tpj_s("{\"exports\":{\"./tui\":{\"node\":\"n.js\",\"default\":\"d.js\",\"import\":\"i.js\"}}}"), false);
+    h_resolve_case(tpj_s("resolve_pkg_cond"), &fs, tpj_s("W/r_pkg_cond"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_pkg_cond2"));
+    h_file(&fs, tpj_s("W/r_pkg_cond2/package.json"), tpj_s("{\"exports\":{\"./tui\":{\"bun\":\"b.js\",\"node\":\"n.js\"}}}"), false);
+    h_resolve_case(tpj_s("resolve_pkg_cond2"), &fs, tpj_s("W/r_pkg_cond2"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_pkg_cond3"));
+    h_file(&fs, tpj_s("W/r_pkg_cond3/package.json"), tpj_s("{\"exports\":{\"./tui\":{\"default\":5,\"node\":\"n.js\"}}}"), false);
+    h_resolve_case(tpj_s("resolve_pkg_cond3"), &fs, tpj_s("W/r_pkg_cond3"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_pkg_num"));
+    h_file(&fs, tpj_s("W/r_pkg_num/package.json"), tpj_s("{\"exports\":{\"./tui\":42},\"main\":\"m.js\"}"), false);
+    h_resolve_case(tpj_s("resolve_pkg_num"), &fs, tpj_s("W/r_pkg_num"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_pkg_main"));
+    h_file(&fs, tpj_s("W/r_pkg_main/package.json"), tpj_s("{\"main\":\"lib/main.js\"}"), false);
+    h_resolve_case(tpj_s("resolve_pkg_main"), &fs, tpj_s("W/r_pkg_main"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_pkg_bad"));
+    h_file(&fs, tpj_s("W/r_pkg_bad/package.json"), tpj_s("{oops"), false);
+    h_file(&fs, tpj_s("W/r_pkg_bad/index.js"), tpj_s(""), false);
+    h_resolve_case(tpj_s("resolve_pkg_bad"), &fs, tpj_s("W/r_pkg_bad"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_pkg_arr"));
+    h_file(&fs, tpj_s("W/r_pkg_arr/package.json"), tpj_s("[1,2]"), false);
+    h_file(&fs, tpj_s("W/r_pkg_arr/tui.ts"), tpj_s(""), false);
+    h_resolve_case(tpj_s("resolve_pkg_arr"), &fs, tpj_s("W/r_pkg_arr"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_index_order"));
+    h_file(&fs, tpj_s("W/r_index_order/index.mjs"), tpj_s(""), false);
+    h_file(&fs, tpj_s("W/r_index_order/tui.js"), tpj_s(""), false);
+    h_file(&fs, tpj_s("W/r_index_order/index.js"), tpj_s(""), false);
+    h_resolve_case(tpj_s("resolve_index_order"), &fs, tpj_s("W/r_index_order"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_tuijs"));
+    h_file(&fs, tpj_s("W/r_tuijs/tui.js"), tpj_s(""), false);
+    h_resolve_case(tpj_s("resolve_tuijs"), &fs, tpj_s("W/r_tuijs"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_empty"));
+    h_resolve_case(tpj_s("resolve_empty"), &fs, tpj_s("W/r_empty"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_pkg_dot"));
+    h_file(&fs, tpj_s("W/r_pkg_dot/package.json"), tpj_s("{\"exports\":{\".\":\"x.js\"}}"), false);
+    h_file(&fs, tpj_s("W/r_pkg_dot/index.ts"), tpj_s(""), false);
+    h_resolve_case(tpj_s("resolve_pkg_dot"), &fs, tpj_s("W/r_pkg_dot"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_pkg_empty_str"));
+    h_file(&fs, tpj_s("W/r_pkg_empty_str/package.json"), tpj_s("{\"exports\":{\"./tui\":\"\"}}"), false);
+    h_resolve_case(tpj_s("resolve_pkg_empty_str"), &fs, tpj_s("W/r_pkg_empty_str"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_pkg_main_empty"));
+    h_file(&fs, tpj_s("W/r_pkg_main_empty/package.json"), tpj_s("{\"main\":\"\"}"), false);
+    h_resolve_case(tpj_s("resolve_pkg_main_empty"), &fs, tpj_s("W/r_pkg_main_empty"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/r_pkg_exports_str"));
+    h_file(&fs, tpj_s("W/r_pkg_exports_str/package.json"), tpj_s("{\"exports\":\"x.js\"}"), false);
+    h_file(&fs, tpj_s("W/r_pkg_exports_str/tui.js"), tpj_s(""), false);
+    h_resolve_case(tpj_s("resolve_pkg_exports_str"), &fs, tpj_s("W/r_pkg_exports_str"));
+    fs = h_fs();
+    h_file(&fs, tpj_s("W/plain_file.txt"), tpj_s("hi"), false);
+    h_resolve_case(tpj_s("resolve_file"), &fs, tpj_s("W/plain_file.txt"));
+    fs = h_fs();
+    h_resolve_case(tpj_s("resolve_missing"), &fs, tpj_s("W/nope_xyz"));
+    fs = h_fs();
+    h_dangling(&fs, tpj_s("W/dangling_link"));
+    h_resolve_case(tpj_s("resolve_dangling"), &fs, tpj_s("W/dangling_link"));
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/dir_link"));
+    h_file(&fs, tpj_s("W/dir_link/tui"), tpj_s(""), true);
+    h_resolve_case(tpj_s("resolve_dir_link"), &fs, tpj_s("W/dir_link"));
+    fs = h_fs();
+    h_file(&fs, tpj_s("W/file_link"), tpj_s("hi"), false);
+    h_resolve_case(tpj_s("resolve_file_link"), &fs, tpj_s("W/file_link"));
+}
+
+// ---------- S2: host_read_line ----------
+
+fn h_hrl_step(tag: Str, host: TpjHost, timeout_positive: bool) -> TpjHost {
+    let r: TpjLineOutcome = tpj_host_read_line(&host, timeout_positive);
+    let line: Str = str_cat(tag, tpj_s(" -> "));
+    if r.has {
+        line = str_cat(line, tpj_dump_str(r.line));
+    } else {
+        line = str_cat(line, tpj_s("~"));
+    };
+    line = str_cat(line, tpj_s(" inbuf="));
+    line = str_cat(line, tpj_dump_str(host.inbuf));
+    line = str_cat(line, tpj_s(" pending=["));
+    let i: i64 = host.pending_head;
+    let first: bool = true;
+    while i < len(host.pending) {
+        if first == false { line = str_cat(line, tpj_s(",")); };
+        first = false;
+        line = str_cat(line, tpj_dump_str(host.pending[i]));
+        i = i + 1;
+    }
+    line = str_cat(line, tpj_s("]"));
+    str_println(line);
+    return host;
+}
+
+fn h_hrl_case(name: Str, pending: Vec<Str>, inbuf: Str, events: Vec<TpjReadEvent>, timeout_positive: bool) {
+    h_scenario(name);
+    let host: TpjHost = tpj_host_new(events, 0 - 1);
+    host.pending = pending;
+    host.inbuf = inbuf;
+    host = h_hrl_step(tpj_s("call1"), host, timeout_positive);
+    host = h_hrl_step(tpj_s("call2"), host, timeout_positive);
+    host = h_hrl_step(tpj_s("call3"), host, timeout_positive);
+}
+
+fn h_s2() {
+    let pending: Vec<Str> = Vec::new();
+    pending.push(tpj_s("p1"));
+    pending.push(tpj_s("p2"));
+    h_hrl_case(tpj_s("hrl_pending"), pending, tpj_s("x\n"), Vec::new(), true);
+    let events: Vec<TpjReadEvent> = Vec::new();
+    events.push(h_ev_chunk(tpj_s("\n")));
+    h_hrl_case(tpj_s("hrl_inbuf"), Vec::new(), tpj_s("abc\ndef"), events, true);
+    events = Vec::new();
+    events.push(h_ev_chunk(tpj_s("ab")));
+    events.push(h_ev_chunk(tpj_s("c\nzz")));
+    events.push(h_ev_timeout());
+    events.push(h_ev_chunk(tpj_s("\n")));
+    h_hrl_case(tpj_s("hrl_split"), Vec::new(), tpj_s(""), events, true);
+    events = Vec::new();
+    events.push(h_ev_eof());
+    h_hrl_case(tpj_s("hrl_eof"), Vec::new(), tpj_s(""), events, true);
+    h_hrl_case(tpj_s("hrl_timeout0"), Vec::new(), tpj_s("ab"), Vec::new(), false);
+    h_hrl_case(tpj_s("hrl_timeout0_line"), Vec::new(), tpj_s("ab\n"), Vec::new(), false);
+    events = Vec::new();
+    events.push(h_ev_chunk(tpj_s("a\r\nb\n")));
+    h_hrl_case(tpj_s("hrl_crlf"), Vec::new(), tpj_s(""), events, true);
+    events = Vec::new();
+    events.push(h_ev_chunk(tpj_s("\n\n")));
+    h_hrl_case(tpj_s("hrl_empty_line"), Vec::new(), tpj_s(""), events, true);
+    events = Vec::new();
+    events.push(h_ev_chunk(tpj_s("partial")));
+    events.push(h_ev_eof());
+    h_hrl_case(tpj_s("hrl_partial_eof"), Vec::new(), tpj_s(""), events, true);
+}
+
+// ---------- S3: load ----------
+
+fn h_spec0() -> Vec<HLogItem> {
+    return Vec::new();
+}
+
+fn h_ready_host(wfa: i64) -> TpjHost {
+    let events: Vec<TpjReadEvent> = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_eof());
+    return tpj_host_new(events, wfa);
+}
+
+fn h_s3_1() {
+    let spec0: Vec<HLogItem> = h_spec0();
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    h_load_case(tpj_s("load_missing"), &fs, tpj_s("W/nope_xyz"), tpj_host_new(Vec::new(), 0 - 1), &spec0);
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/l_empty"));
+    h_load_case(tpj_s("load_empty"), &fs, tpj_s("W/l_empty"), tpj_host_new(Vec::new(), 0 - 1), &spec0);
+    fs = h_fs();
+    h_dir(&fs, tpj_s("W/l_js"));
+    h_file(&fs, tpj_s("W/l_js/index.js"), tpj_s(""), false);
+    h_load_case(tpj_s("load_js"), &fs, tpj_s("W/l_js"), tpj_host_new(Vec::new(), 0 - 1), &spec0);
+    fs = h_fs();
+    h_file(&fs, tpj_s("W/plug.ml"), tpj_s("let () = ()\n"), false);
+    h_load_case(tpj_s("load_ml"), &fs, tpj_s("W/plug.ml"), tpj_host_new(Vec::new(), 0 - 1), &spec0);
+}
+
+fn h_s3_2() {
+    let spec0: Vec<HLogItem> = h_spec0();
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    fs = h_fs();
+    h_file(&fs, tpj_s("W/plug.txt"), tpj_s("hi"), false);
+    h_load_case(tpj_s("load_other"), &fs, tpj_s("W/plug.txt"), tpj_host_new(Vec::new(), 0 - 1), &spec0);
+    fs = h_fs();
+    h_file(&fs, tpj_s("W/plug.TS"), tpj_s("hi"), false);
+    h_load_case(tpj_s("load_ts_upper"), &fs, tpj_s("W/plug.TS"), tpj_host_new(Vec::new(), 0 - 1), &spec0);
+    fs = h_fs();
+    h_file(&fs, tpj_s("W/plug.ML"), tpj_s("hi"), false);
+    h_load_case(tpj_s("load_ml_upper_nonexec"), &fs, tpj_s("W/plug.ML"), tpj_host_new(Vec::new(), 0 - 1), &spec0);
+    fs = h_plugin_fs(tpj_s("l_exit"));
+    events = Vec::new();
+    events.push(h_ev_eof());
+    h_load_case(tpj_s("load_exit"), &fs, tpj_s("W/l_exit"), tpj_host_new(events, 0 - 1), &spec0);
+}
+
+fn h_s3_3() {
+    let spec0: Vec<HLogItem> = h_spec0();
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    fs = h_plugin_fs(tpj_s("l_garbage"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("hello")));
+    events.push(h_ev_eof());
+    h_load_case(tpj_s("load_garbage"), &fs, tpj_s("W/l_garbage"), tpj_host_new(events, 0 - 1), &spec0);
+    fs = h_plugin_fs(tpj_s("l_array"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("[1,2]")));
+    events.push(h_ev_eof());
+    h_load_case(tpj_s("load_array"), &fs, tpj_s("W/l_array"), tpj_host_new(events, 0 - 1), &spec0);
+    fs = h_plugin_fs(tpj_s("l_errmsg"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"error\",\"message\":\"boom\"}")));
+    events.push(h_ev_eof());
+    h_load_case(tpj_s("load_errmsg"), &fs, tpj_s("W/l_errmsg"), tpj_host_new(events, 0 - 1), &spec0);
+    fs = h_plugin_fs(tpj_s("l_weird"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"weird\"}")));
+    events.push(h_ev_eof());
+    h_load_case(tpj_s("load_weird"), &fs, tpj_s("W/l_weird"), tpj_host_new(events, 0 - 1), &spec0);
+}
+
+fn h_s3_4() {
+    let spec0: Vec<HLogItem> = h_spec0();
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    fs = h_plugin_fs(tpj_s("l_errnum"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"error\",\"message\":5}")));
+    events.push(h_ev_eof());
+    h_load_case(tpj_s("load_errnum"), &fs, tpj_s("W/l_errnum"), tpj_host_new(events, 0 - 1), &spec0);
+    fs = h_plugin_fs(tpj_s("l_ready_min"));
+    h_load_case(tpj_s("load_ready_min"), &fs, tpj_s("W/l_ready_min"), h_ready_host(0), &spec0);
+    fs = h_plugin_fs(tpj_s("l_ready_id_empty"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\",\"id\":\"\"}")));
+    events.push(h_ev_eof());
+    h_load_case(tpj_s("load_ready_id_empty"), &fs, tpj_s("W/l_ready_id_empty"), tpj_host_new(events, 0), &spec0);
+    fs = h_plugin_fs(tpj_s("l_ready_types"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\",\"id\":\"p1\",\"commands\":{\"x\":1},\"bindings\":\"no\",\"modes\":\"x\",\"toasts\":7,\"slots\":null,\"slotTexts\":{},\"pages\":[1,\"a\",null,\"b\"]}")));
+    events.push(h_ev_eof());
+    h_load_case(tpj_s("load_ready_types"), &fs, tpj_s("W/l_ready_types"), tpj_host_new(events, 0), &spec0);
+}
+
+fn h_s3_5() {
+    let spec0: Vec<HLogItem> = h_spec0();
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    fs = h_plugin_fs(tpj_s("l_ready_full"));
+    let ready_full: Str = tpj_s("{\"type\":\"ready\",\"id\":\"full\",\"commands\":[{\"key\":\"k1\",\"id\":\"i1\",\"title\":\"T1\",\"description\":\"D1\",\"group\":\"g\",\"slash\":\"s1\",\"aliases\":[\"a1\",2,\"a2\"],\"arguments\":true,\"bind\":\"ctrl+k\",\"bindDisabled\":true,\"palette\":true,\"suggested\":true,\"enabled\":false,\"mode\":\"insert\",\"priority\":\"0x10\",\"layerEnabled\":false,\"target\":\"editor\",\"targetActive\":false},{\"id\":\"only-id\"},{\"key\":5,\"id\":\"fb\",\"priority\":\"3.5\",\"aliases\":\"no\",\"arguments\":\"yes\"},\"notobject\",{\"key\":\"k2\",\"priority\":\"4611686018427387904\",\"enabled\":\"x\",\"mode\":7},{\"key\":\"k3\",\"priority\":\"-4611686018427387904\"},{\"key\":\"k4\",\"priority\":42}],\"bindings\":[{\"id\":\"b1\",\"mode\":\"visual\",\"priority\":\"1_0\",\"enabled\":false,\"targetActive\":false},{\"mode\":\"x\"},{\"id\":9},{\"id\":\"b2\",\"priority\":\" 5\"}],\"modes\":[\"base\",3,\"insert\"],\"toasts\":[{\"title\":\"T\",\"message\":\"M\",\"variant\":\"v\"},{\"message\":\"only\"},{\"title\":\"no-msg\"},{\"message\":5},{\"title\":9,\"message\":\"m2\"}],\"slots\":[\"a:b\",5,\"c:d\"],\"slotTexts\":[{\"placement\":\"p1\",\"path\":\"x\",\"text\":\"hello\"},{\"placement\":\"p2\",\"path\":\"y\",\"text\":\"\"},{\"placement\":\"p3\",\"text\":\"t\"},{\"placement\":\"p4\",\"path\":\"z\",\"text\":\"tab\\there\"}],\"pages\":[\"home\",\"settings\"],\"id\":\"dup-last\",}");
+    events = Vec::new();
+    events.push(h_ev_line(ready_full));
+    events.push(h_ev_eof());
+    h_load_case(tpj_s("load_ready_full"), &fs, tpj_s("W/l_ready_full"), tpj_host_new(events, 0), &spec0);
+    fs = h_plugin_fs(tpj_s("l_setup"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":7,\"kind\":\"show\",\"title\":\"S7\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":8,\"kind\":\"confirm\",\"title\":\"C8\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_set\",\"size\":\"large\",\"centered\":true}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":9,\"kind\":\"show\",\"title\":\"S9\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"panel_open\",\"name\":\"ignored\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_clear\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_clear\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_clear\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\",\"id\":\"setup\"}")));
+    events.push(h_ev_eof());
+    spec = Vec::new();
+    spec.push(h_log_in("r8"));
+    spec.push(h_log_in("r9"));
+    spec.push(h_log_in("r7"));
+    h_load_case(tpj_s("load_setup"), &fs, tpj_s("W/l_setup"), tpj_host_new(events, 3), &spec);
+    h_load_pending();
+}
+
+fn h_s3_6() {
+    let spec0: Vec<HLogItem> = h_spec0();
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    fs = h_plugin_fs(tpj_s("l_seqs"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":\"5\",\"kind\":\"alert\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":3.9,\"kind\":\"alert\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":-2,\"kind\":\"alert\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"kind\":\"alert\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":\"007\",\"kind\":\"alert\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_eof());
+    spec = Vec::new();
+    spec.push(h_log_in("s1")); spec.push(h_log_in("s2")); spec.push(h_log_in("s3")); spec.push(h_log_in("s4")); spec.push(h_log_in("s5"));
+    h_load_case(tpj_s("load_seqs"), &fs, tpj_s("W/l_seqs"), tpj_host_new(events, 5), &spec);
+    fs = h_plugin_fs(tpj_s("l_prios"));
+    let raws: Vec<Str> = Vec::new();
+    raws.push(tpj_s("0")); raws.push(tpj_s("-0")); raws.push(tpj_s("7")); raws.push(tpj_s("-42"));
+    raws.push(tpj_s("3.5")); raws.push(tpj_s("1e3")); raws.push(tpj_s("1E+3")); raws.push(tpj_s("0.5"));
+    raws.push(tpj_s("10e-2")); raws.push(tpj_s("4611686018427387903")); raws.push(tpj_s("4611686018427387904"));
+    raws.push(tpj_s("-4611686018427387904")); raws.push(tpj_s("-4611686018427387905"));
+    let cmds: Str = tpj_s("");
+    let i: i64 = 0;
+    while i < len(raws) {
+        if i > 0 { cmds = str_cat(cmds, tpj_s(",")); };
+        cmds = str_cat(cmds, tpj_s("{\"key\":\"p_"));
+        cmds = str_cat(cmds, raws[i]);
+        cmds = str_cat(cmds, tpj_s("\",\"priority\":"));
+        cmds = str_cat(cmds, raws[i]);
+        cmds = str_cat(cmds, tpj_s("}"));
+        i = i + 1;
+    }
+    events = Vec::new();
+    events.push(h_ev_line(str_cat(str_cat(tpj_s("{\"type\":\"ready\",\"commands\":["), cmds), tpj_s("]}"))));
+    events.push(h_ev_eof());
+    h_load_case(tpj_s("load_prios"), &fs, tpj_s("W/l_prios"), tpj_host_new(events, 0), &spec0);
+    fs = h_plugin_fs(tpj_s("l_seqnum"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":1e3,\"kind\":\"alert\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":-0,\"kind\":\"show\",\"currentIndex\":2.5}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":4611686018427387904,\"kind\":\"show\",\"currentIndex\":4611686018427387904}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_eof());
+    spec = Vec::new();
+    spec.push(h_log_in("s1"));
+    h_load_case(tpj_s("load_seqnum"), &fs, tpj_s("W/l_seqnum"), tpj_host_new(events, 1), &spec);
+    fs = h_plugin_fs(tpj_s("l_brokenpipe"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":1,\"kind\":\"confirm\"}")));
+    events.push(h_ev_eof());
+    h_load_case(tpj_s("load_brokenpipe"), &fs, tpj_s("W/l_brokenpipe"), tpj_host_new(events, 0), &spec0);
+    fs = h_plugin_fs(tpj_s("l_version"));
+    spec = Vec::new();
+    spec.push(h_log_argv("9.9"));
+    h_load_case(tpj_s("load_version_custom"), &fs, tpj_s("W/l_version"), h_ready_host(0), &spec);
+    fs = h_plugin_fs(tpj_s("l_version_def"));
+    spec = Vec::new();
+    spec.push(h_log_argv("2.5.1"));
+    h_load_case(tpj_s("load_version_default"), &fs, tpj_s("W/l_version_def"), h_ready_host(0), &spec);
+}
+
+fn h_s3_7() {
+    let spec0: Vec<HLogItem> = h_spec0();
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    fs = h_fs();
+    h_file(&fs, tpj_s("W/plug_exec.ML"), tpj_s(""), true);
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\",\"id\":\"mlexec\"}")));
+    events.push(h_ev_eof());
+    h_load_case(tpj_s("load_ml_exec"), &fs, tpj_s("W/plug_exec.ML"), tpj_host_new(events, 0), &spec0);
+}
+
+fn h_s3() {
+    h_s3_1();
+    h_s3_2();
+    h_s3_3();
+    h_s3_4();
+    h_s3_5();
+    h_s3_6();
+    h_s3_7();
+}
+fn h_load_pending() {
+    h_scenario(tpj_s("load_pending"));
+    let fs: TpjFs = h_plugin_fs(tpj_s("l_pending"));
+    let events: Vec<TpjReadEvent> = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":3,\"kind\":\"show\",\"title\":\"P3\",\"message\":\"m\",\"options\":[{\"title\":\"o1\",\"description\":\"d1\",\"footer\":\"f1\",\"category\":\"c1\",\"disabled\":true},{\"title\":\"o2\"},\"junk\"],\"currentIndex\":\"4\",\"actions\":[{\"bind\":\"a\",\"title\":\"Act\",\"side\":\"left\",\"selection\":\"none\"},{\"title\":\"B2\"}]}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":4,\"kind\":\"show\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    events.push(h_ev_eof());
+    let r: TpjLoadResult = tpj_load(&fs, tpj_s("W/l_pending"), tpj_host_new(events, 2));
+    if r.kind != 0 {
+        str_println(str_cat(tpj_s("err "), r.msg));
+    } else {
+        h_dump_loaded(&r.loaded);
+        let l: TpjLoaded = r.loaded;
+        tpj_answer_pending_dialog(&l, 3, JsonT::JString(tpj_s("yes")));
+        str_println(str_cat(tpj_s("after-answer pending="), tpj_int_to_str(len(l.pending_dialogs))));
+        tpj_answer_pending_dialog(&l, 99, JsonT::JNull);
+        l = tpj_deactivate(l);
+        tpj_answer_pending_dialog(&l, 4, JsonT::JNull);
+        let line: Str = tpj_s("after-deactivate-answer pending=");
+        line = str_cat(line, tpj_int_to_str(len(l.pending_dialogs)));
+        line = str_cat(line, tpj_s(" alive="));
+        line = str_cat(line, tpj_b(l.alive));
+        str_println(line);
+        let spec: Vec<HLogItem> = Vec::new();
+        spec.push(h_log_in("ans3"));
+        spec.push(h_log_in("cleanup"));
+        h_print_log(&l.host, &spec);
+    };
+}
+
+// ---------- S4: request / dispatch / render_slots ----------
+
+fn h_print_handler_log(log: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(log) {
+        str_println(log[i]);
+        i = i + 1;
+    }
+}
+
+fn h_dispatch_case(name: Str, fs: &TpjFs, entry: Str, host: TpjHost, id: Str, input: Option<Str>, handler: TpjHandler, spec: Vec<HLogItem>) {
+    h_scenario(name);
+    let r: TpjLoadResult = tpj_load(fs, entry, host);
+    if r.kind != 0 {
+        str_println(str_cat(tpj_s("load err "), r.msg));
+        h_print_log(&r.loaded.host, &spec);
+    } else {
+        let d: TpjDispatchResult = tpj_dispatch(r.loaded, id, input, &handler);
+        h_print_handler_log(&d.log);
+        if d.ok {
+            str_println(str_cat(tpj_s("dispatch ok toasts="), tpj_int_to_str(len(d.toasts))));
+            let i: i64 = 0;
+            while i < len(d.toasts) {
+                str_println(tpj_toast_line(&d.toasts[i]));
+                i = i + 1;
+            }
+        } else {
+            str_println(str_cat(tpj_s("dispatch err "), d.error));
+        };
+        h_dump_loaded(&d.loaded);
+        let l2: TpjLoaded = tpj_deactivate(d.loaded);
+        h_print_log(&l2.host, &spec);
+    };
+}
+
+fn h_step_poll() -> TpjHandlerStep {
+    return TpjHandlerStep { kind: 0, query: tpj_s(""), index: 0, has_sel: false, sel: 0 };
+}
+
+fn h_step_search(q: string) -> TpjHandlerStep {
+    return TpjHandlerStep { kind: 1, query: tpj_s(q), index: 0, has_sel: false, sel: 0 };
+}
+
+fn h_step_action(i: i64, has_sel: bool, sel: i64) -> TpjHandlerStep {
+    return TpjHandlerStep { kind: 2, query: tpj_s(""), index: i, has_sel: has_sel, sel: sel };
+}
+
+fn h_handler(answer: JsonT, steps: Vec<TpjHandlerStep>) -> TpjHandler {
+    return TpjHandler { present: true, answer: answer, steps: steps };
+}
+
+fn h_cleanup_events(events: &Vec<TpjReadEvent>) {
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    events.push(h_ev_eof());
+}
+
+fn h_spec_disp_cleanup() -> Vec<HLogItem> {
+    let spec: Vec<HLogItem> = Vec::new();
+    spec.push(h_log_in("disp"));
+    spec.push(h_log_in("cleanup"));
+    return spec;
+}
+
+fn h_s4_1() {
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    let steps: Vec<TpjHandlerStep> = Vec::new();
+    let handler: TpjHandler = tpj_handler_none();
+    fs = h_plugin_fs(tpj_s("d_ok"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\",\"id\":\"d1\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\",\"toasts\":[{\"message\":\"hi\",\"title\":\"T\"}]}")));
+    h_cleanup_events(&events);
+    h_dispatch_case(tpj_s("d_ok"), &fs, tpj_s("W/d_ok"), tpj_host_new(events, 0 - 1), tpj_s("cmd1"), Some(tpj_s("in")), tpj_handler_none(), h_spec_disp_cleanup());
+    fs = h_plugin_fs(tpj_s("d_noinput"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    h_dispatch_case(tpj_s("d_noinput"), &fs, tpj_s("W/d_noinput"), tpj_host_new(events, 0 - 1), tpj_s("cmd2"), None, tpj_handler_none(), h_spec_disp_cleanup());
+    fs = h_plugin_fs(tpj_s("d_error_updates"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\",\"slotTexts\":[{\"placement\":\"p\",\"path\":\"x\",\"text\":\"old\"}]}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\",\"error\":\"nope\",\"slotTexts\":[{\"placement\":\"p\",\"path\":\"x\",\"text\":\"new\"}],\"commands\":[{\"key\":\"nk\"}],\"modes\":[\"m1\"]}")));
+    h_cleanup_events(&events);
+    h_dispatch_case(tpj_s("d_error_updates"), &fs, tpj_s("W/d_error_updates"), tpj_host_new(events, 0 - 1), tpj_s("cmd3"), None, tpj_handler_none(), h_spec_disp_cleanup());
+    h_protocol_alive();
+    h_exit_midread();
+    h_exit_before_write();
+    h_panels();
+    h_render_error();
+}
+
+fn h_s4_2() {
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    let steps: Vec<TpjHandlerStep> = Vec::new();
+    let handler: TpjHandler = tpj_handler_none();
+    fs = h_plugin_fs(tpj_s("d_dialog_basic"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":5,\"kind\":\"confirm\",\"title\":\"Sure?\",\"confirmLabel\":\"Yes\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    spec = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("ans")); spec.push(h_log_in("cleanup"));
+    h_dispatch_case(tpj_s("d_dialog_basic"), &fs, tpj_s("W/d_dialog_basic"), tpj_host_new(events, 0 - 1), tpj_s("c"), None, h_handler(JsonT::JBool(true), Vec::new()), spec);
+    fs = h_plugin_fs(tpj_s("d_dialog_nohandler"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":5,\"kind\":\"alert\",\"title\":\"Hi\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    spec = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("ans")); spec.push(h_log_in("cleanup"));
+    h_dispatch_case(tpj_s("d_dialog_nohandler"), &fs, tpj_s("W/d_dialog_nohandler"), tpj_host_new(events, 0 - 1), tpj_s("c"), None, tpj_handler_none(), spec);
+    fs = h_plugin_fs(tpj_s("d_dialog_search"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":6,\"kind\":\"select\",\"title\":\"Pick\",\"hasSearch\":true,\"options\":[{\"title\":\"a\"},{\"title\":\"b\"},{\"title\":\"c\"}]}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_search_result\",\"indices\":[2,\"x\",0,-1]}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_search_result\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    steps = Vec::new();
+    steps.push(h_step_search("ab"));
+    steps.push(h_step_search("zz"));
+    spec = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("search1")); spec.push(h_log_in("search2")); spec.push(h_log_in("ans")); spec.push(h_log_in("cleanup"));
+    h_dispatch_case(tpj_s("d_dialog_search"), &fs, tpj_s("W/d_dialog_search"), tpj_host_new(events, 0 - 1), tpj_s("c"), None, h_handler(JsonT::JString(tpj_s("done")), steps), spec);
+}
+
+fn h_s4_3() {
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    let steps: Vec<TpjHandlerStep> = Vec::new();
+    let handler: TpjHandler = tpj_handler_none();
+    fs = h_plugin_fs(tpj_s("d_dialog_search_eof"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":6,\"kind\":\"select\",\"title\":\"Pick\",\"hasSearch\":true}")));
+    events.push(h_ev_eof());
+    steps = Vec::new();
+    steps.push(h_step_search("ab"));
+    spec = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("search1"));
+    h_dispatch_case(tpj_s("d_dialog_search_eof"), &fs, tpj_s("W/d_dialog_search_eof"), tpj_host_new(events, 2), tpj_s("c"), None, h_handler(JsonT::JString(tpj_s("done")), steps), spec);
+    fs = h_plugin_fs(tpj_s("d_dialog_actions"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":7,\"kind\":\"select\",\"title\":\"Pick\",\"actions\":[{\"title\":\"A\"},{\"title\":\"B\",\"selection\":\"none\"}]}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_action_result\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_action_result\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    steps = Vec::new();
+    steps.push(h_step_action(0, true, 2));
+    steps.push(h_step_action(1, false, 0));
+    spec = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("act1")); spec.push(h_log_in("act2")); spec.push(h_log_in("ans")); spec.push(h_log_in("cleanup"));
+    h_dispatch_case(tpj_s("d_dialog_actions"), &fs, tpj_s("W/d_dialog_actions"), tpj_host_new(events, 0 - 1), tpj_s("c"), None, h_handler(JsonT::JNull, steps), spec);
+    fs = h_plugin_fs(tpj_s("d_dialog_poll_clear"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":8,\"kind\":\"confirm\",\"title\":\"PC\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_clear\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    steps = Vec::new();
+    steps.push(h_step_poll());
+    steps.push(h_step_poll());
+    spec = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("ans")); spec.push(h_log_in("cleanup"));
+    h_dispatch_case(tpj_s("d_dialog_poll_clear"), &fs, tpj_s("W/d_dialog_poll_clear"), tpj_host_new(events, 0 - 1), tpj_s("c"), None, h_handler(JsonT::JNull, steps), spec);
+}
+
+fn h_s4_4() {
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    let steps: Vec<TpjHandlerStep> = Vec::new();
+    let handler: TpjHandler = tpj_handler_none();
+    fs = h_plugin_fs(tpj_s("d_dialog_poll_set"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":8,\"kind\":\"confirm\",\"title\":\"PS\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_set\",\"size\":\"small\",\"centered\":true}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":9,\"kind\":\"alert\",\"title\":\"Second\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    steps = Vec::new();
+    steps.push(h_step_poll());
+    spec = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("ans1")); spec.push(h_log_in("ans2")); spec.push(h_log_in("cleanup"));
+    h_dispatch_case(tpj_s("d_dialog_poll_set"), &fs, tpj_s("W/d_dialog_poll_set"), tpj_host_new(events, 0 - 1), tpj_s("c"), None, h_handler(JsonT::JNull, steps), spec);
+    fs = h_plugin_fs(tpj_s("d_dialog_poll_queue"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_pair(tpj_s("{\"type\":\"dialog\",\"seq\":10,\"kind\":\"confirm\",\"title\":\"PQ\"}"), tpj_s("{\"type\":\"panel_open\",\"name\":\"q\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    steps = Vec::new();
+    steps.push(h_step_poll());
+    spec = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("ans")); spec.push(h_log_in("cleanup"));
+    h_dispatch_case(tpj_s("d_dialog_poll_queue"), &fs, tpj_s("W/d_dialog_poll_queue"), tpj_host_new(events, 0 - 1), tpj_s("c"), None, h_handler(JsonT::JNull, steps), spec);
+    fs = h_plugin_fs(tpj_s("d_dialog_poll_eof"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":11,\"kind\":\"confirm\",\"title\":\"PE\"}")));
+    events.push(h_ev_eof());
+    steps = Vec::new();
+    steps.push(h_step_poll());
+    spec = Vec::new();
+    spec.push(h_log_in("d1"));
+    h_dispatch_case(tpj_s("d_dialog_poll_eof"), &fs, tpj_s("W/d_dialog_poll_eof"), tpj_host_new(events, 1), tpj_s("c"), None, h_handler(JsonT::JNull, steps), spec);
+}
+
+fn h_s4_5() {
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    let steps: Vec<TpjHandlerStep> = Vec::new();
+    let handler: TpjHandler = tpj_handler_none();
+    fs = h_plugin_fs(tpj_s("d_dialog_nested"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":12,\"kind\":\"select\",\"title\":\"Outer\",\"hasSearch\":true}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":13,\"kind\":\"alert\",\"title\":\"Nested\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_search_result\",\"indices\":[1]}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    steps = Vec::new();
+    steps.push(h_step_search("n"));
+    steps.push(h_step_poll());
+    spec = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("search1")); spec.push(h_log_in("nestedans")); spec.push(h_log_in("ans")); spec.push(h_log_in("cleanup"));
+    h_dispatch_case(tpj_s("d_dialog_nested"), &fs, tpj_s("W/d_dialog_nested"), tpj_host_new(events, 0 - 1), tpj_s("c"), None, h_handler(JsonT::JString(tpj_s("ans")), steps), spec);
+    fs = h_plugin_fs(tpj_s("d_dialog_clear_outside"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_clear\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_set\",\"size\":\"large\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    spec = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("cleanup"));
+    h_dispatch_case(tpj_s("d_dialog_clear_outside"), &fs, tpj_s("W/d_dialog_clear_outside"), tpj_host_new(events, 0 - 1), tpj_s("c"), None, tpj_handler_none(), spec);
+    h_input_special();
+    h_request_direct();
+    h_search_wrongtype();
+}
+
+fn h_protocol_alive() {
+    h_scenario(tpj_s("d_protocol_alive"));
+    let fs: TpjFs = h_plugin_fs(tpj_s("d_protocol_alive"));
+    let events: Vec<TpjReadEvent> = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("[1]")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    let r: TpjLoadResult = tpj_load(&fs, tpj_s("W/d_protocol_alive"), tpj_host_new(events, 0 - 1));
+    let handler: TpjHandler = tpj_handler_none();
+    let d1: TpjDispatchResult = tpj_dispatch(r.loaded, tpj_s("a"), None, &handler);
+    if d1.ok {
+        str_println(tpj_s("first ok"));
+    } else {
+        str_println(str_cat(str_cat(tpj_s("first err "), d1.error), str_cat(tpj_s(" alive="), tpj_b(d1.loaded.alive))));
+    };
+    let d2: TpjDispatchResult = tpj_dispatch(d1.loaded, tpj_s("b"), None, &handler);
+    if d2.ok {
+        str_println(tpj_s("second ok"));
+    } else {
+        str_println(str_cat(tpj_s("second err "), d2.error));
+    };
+    let l2: TpjLoaded = tpj_deactivate(d2.loaded);
+    let spec: Vec<HLogItem> = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("d2")); spec.push(h_log_in("cleanup"));
+    h_print_log(&l2.host, &spec);
+}
+
+fn h_exit_midread() {
+    h_scenario(tpj_s("d_exit_midread"));
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    let steps: Vec<TpjHandlerStep> = Vec::new();
+    let handler: TpjHandler = tpj_handler_none();
+    fs = h_plugin_fs(tpj_s("d_exit_midread"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_eof());
+    let r: TpjLoadResult = tpj_load(&fs, tpj_s("W/d_exit_midread"), tpj_host_new(events, 0 - 1));
+    handler = tpj_handler_none();
+    let d1: TpjDispatchResult = tpj_dispatch(r.loaded, tpj_s("a"), None, &handler);
+    if d1.ok {
+        str_println(tpj_s("first ok"));
+    } else {
+        str_println(str_cat(str_cat(tpj_s("first err "), d1.error), str_cat(tpj_s(" alive="), tpj_b(d1.loaded.alive))));
+    };
+    let d2: TpjDispatchResult = tpj_dispatch(d1.loaded, tpj_s("b"), None, &handler);
+    if d2.ok {
+        str_println(tpj_s("second ok"));
+    } else {
+        str_println(str_cat(tpj_s("second err "), d2.error));
+    };
+    let l2: TpjLoaded = tpj_deactivate(d2.loaded);
+    str_println(str_cat(tpj_s("deactivate done alive="), tpj_b(l2.alive)));
+    spec = Vec::new();
+    spec.push(h_log_in("d1"));
+    h_print_log(&l2.host, &spec);
+}
+
+fn h_exit_before_write() {
+    h_scenario(tpj_s("d_exit_before_write"));
+    let fs: TpjFs = h_plugin_fs(tpj_s("d_exit_before_write"));
+    let events: Vec<TpjReadEvent> = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_eof());
+    let r: TpjLoadResult = tpj_load(&fs, tpj_s("W/d_exit_before_write"), tpj_host_new(events, 0));
+    let handler: TpjHandler = tpj_handler_none();
+    let d1: TpjDispatchResult = tpj_dispatch(r.loaded, tpj_s("a"), None, &handler);
+    if d1.ok {
+        str_println(tpj_s("first ok"));
+    } else {
+        str_println(str_cat(str_cat(tpj_s("first err "), d1.error), str_cat(tpj_s(" alive="), tpj_b(d1.loaded.alive))));
+    };
+    let d2: TpjDispatchResult = tpj_dispatch(d1.loaded, tpj_s("b"), None, &handler);
+    if d2.ok {
+        str_println(tpj_s("second ok"));
+    } else {
+        str_println(str_cat(str_cat(tpj_s("second err "), d2.error), str_cat(tpj_s(" alive="), tpj_b(d2.loaded.alive))));
+    };
+}
+
+fn h_panels() {
+    h_scenario(tpj_s("d_panels"));
+    let fs: TpjFs = h_plugin_fs(tpj_s("d_panels"));
+    let events: Vec<TpjReadEvent> = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\",\"slotTexts\":[{\"placement\":\"p\",\"path\":\"x\",\"text\":\"v1\"}]}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"panel_open\",\"name\":\"p1\",\"presentation\":\"side\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"panel_focus\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"panel_toggle\",\"presentation\":\"full\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"panel_close\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"panel_toggle\",\"presentation\":\"x\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"panel_open\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\",\"slotTexts\":[{\"placement\":\"p\",\"path\":\"x\",\"text\":\"v2\"}]}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    let r: TpjLoadResult = tpj_load(&fs, tpj_s("W/d_panels"), tpj_host_new(events, 0 - 1));
+    let handler: TpjHandler = tpj_handler_none();
+    let d: TpjDispatchResult = tpj_dispatch(r.loaded, tpj_s("a"), None, &handler);
+    if d.ok {
+        str_println(tpj_s("dispatch ok"));
+    } else {
+        str_println(str_cat(tpj_s("dispatch err "), d.error));
+    };
+    h_dump_loaded(&d.loaded);
+    let input: TpjSlotInput = TpjSlotInput { session_id: tpj_s("s1"), name: tpj_s("p1"), width: 120, presentation: tpj_s("side"), focused: true };
+    let rr: TpjRenderResult = tpj_render_slots(d.loaded, &input);
+    let line: Str = tpj_s("render1 texts=");
+    line = str_cat(line, tpj_int_to_str(len(rr.slot_texts)));
+    line = str_cat(line, tpj_s(" events=["));
+    line = str_cat(line, tpj_events_str(&rr.events));
+    line = str_cat(line, tpj_s("]"));
+    str_println(line);
+    let i: i64 = 0;
+    while i < len(rr.slot_texts) {
+        let tl: Str = tpj_s("slottext ");
+        tl = str_cat(tl, tpj_dump_str(rr.slot_texts[i].placement));
+        tl = str_cat(tl, tpj_s("|"));
+        tl = str_cat(tl, tpj_dump_str(rr.slot_texts[i].path));
+        tl = str_cat(tl, tpj_s("|"));
+        tl = str_cat(tl, tpj_dump_str(rr.slot_texts[i].text));
+        str_println(tl);
+        i = i + 1;
+    }
+    let def: TpjSlotInput = tpj_default_slot_input();
+    let rr2: TpjRenderResult = tpj_render_slots(rr.loaded, &def);
+    line = tpj_s("render2 texts=");
+    line = str_cat(line, tpj_int_to_str(len(rr2.slot_texts)));
+    line = str_cat(line, tpj_s(" events=["));
+    line = str_cat(line, tpj_events_str(&rr2.events));
+    line = str_cat(line, tpj_s("]"));
+    str_println(line);
+    let l2: TpjLoaded = tpj_deactivate(rr2.loaded);
+    let spec: Vec<HLogItem> = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("render1")); spec.push(h_log_in("render2")); spec.push(h_log_in("cleanup"));
+    h_print_log(&l2.host, &spec);
+}
+
+fn h_render_error() {
+    h_scenario(tpj_s("d_render_error"));
+    let fs: TpjFs = h_fs();
+    let events: Vec<TpjReadEvent> = Vec::new();
+    let spec: Vec<HLogItem> = Vec::new();
+    let steps: Vec<TpjHandlerStep> = Vec::new();
+    let handler: TpjHandler = tpj_handler_none();
+    fs = h_plugin_fs(tpj_s("d_render_error"));
+    events = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\",\"slotTexts\":[{\"placement\":\"p\",\"path\":\"x\",\"text\":\"keep\"}]}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"panel_focus\"}")));
+    events.push(h_ev_eof());
+    let r: TpjLoadResult = tpj_load(&fs, tpj_s("W/d_render_error"), tpj_host_new(events, 0 - 1));
+    let def: TpjSlotInput = tpj_default_slot_input();
+    let rr: TpjRenderResult = tpj_render_slots(r.loaded, &def);
+    let line: Str = tpj_s("render texts=");
+    line = str_cat(line, tpj_int_to_str(len(rr.slot_texts)));
+    line = str_cat(line, tpj_s(" events=["));
+    line = str_cat(line, tpj_events_str(&rr.events));
+    line = str_cat(line, tpj_s("] alive="));
+    line = str_cat(line, tpj_b(rr.loaded.alive));
+    str_println(line);
+    h_dump_loaded(&rr.loaded);
+    spec = Vec::new();
+    spec.push(h_log_in("render1"));
+    h_print_log(&rr.loaded.host, &spec);
+}
+
+fn h_bytes_str(bytes: Vec<u8>) -> Str {
+    return str_from_vec(bytes);
+}
+
+fn h_input_special() {
+    let fs: TpjFs = h_plugin_fs(tpj_s("d_input_special"));
+    let events: Vec<TpjReadEvent> = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    let id_bytes: Vec<u8> = Vec::new();
+    id_bytes.push(99 as u8); id_bytes.push(34 as u8); id_bytes.push(120 as u8);
+    let in_bytes: Vec<u8> = Vec::new();
+    in_bytes.push(97 as u8); in_bytes.push(34 as u8); in_bytes.push(98 as u8);
+    in_bytes.push(10 as u8); in_bytes.push(99 as u8); in_bytes.push(9 as u8);
+    in_bytes.push(100 as u8); in_bytes.push(92 as u8); in_bytes.push(101 as u8);
+    in_bytes.push(1 as u8); in_bytes.push(195 as u8); in_bytes.push(169 as u8);
+    let spec: Vec<HLogItem> = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("cleanup"));
+    h_dispatch_case(tpj_s("d_input_special"), &fs, tpj_s("W/d_input_special"), tpj_host_new(events, 0 - 1), h_bytes_str(id_bytes), Some(h_bytes_str(in_bytes)), tpj_handler_none(), spec);
+}
+
+fn h_request_direct() {
+    h_scenario(tpj_s("d_request_direct"));
+    let fs: TpjFs = h_plugin_fs(tpj_s("d_request_direct"));
+    let events: Vec<TpjReadEvent> = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\",\"extra\":1,\"z\":\"last\"}")));
+    h_cleanup_events(&events);
+    let r: TpjLoadResult = tpj_load(&fs, tpj_s("W/d_request_direct"), tpj_host_new(events, 0 - 1));
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: tpj_s("type"), value: JsonT::JString(tpj_s("custom")) });
+    fields.push(JsonTField { key: tpj_s("n"), value: JsonT::JNumber(tpj_s("3.50")) });
+    let handler: TpjHandler = tpj_handler_none();
+    let rr: TpjRequestResult = tpj_request(r.loaded, JsonT::JObject(fields), &handler);
+    if rr.ok {
+        let reqobj: JsonT = JsonT::JObject(rr.fields);
+        str_println(str_cat(tpj_s("request ok "), jsonm_to_string(&reqobj)));
+    } else {
+        str_println(str_cat(tpj_s("request err "), rr.error));
+    };
+    let l2: TpjLoaded = tpj_deactivate(rr.loaded);
+    let d: TpjDispatchResult = tpj_dispatch(l2, tpj_s("x"), None, &handler);
+    if d.ok {
+        str_println(tpj_s("after-deactivate ok"));
+    } else {
+        str_println(str_cat(tpj_s("after-deactivate err "), d.error));
+    };
+    let l3: TpjLoaded = tpj_deactivate(d.loaded);
+    str_println(tpj_s("second deactivate done"));
+    let spec: Vec<HLogItem> = Vec::new();
+    spec.push(h_log_in("req")); spec.push(h_log_in("cleanup"));
+    h_print_log(&l3.host, &spec);
+}
+
+fn h_s4() {
+    h_s4_1();
+    h_s4_2();
+    h_s4_3();
+    h_s4_4();
+    h_s4_5();
+}
+fn h_search_wrongtype() {
+    h_scenario(tpj_s("d_search_wrongtype"));
+    let fs: TpjFs = h_plugin_fs(tpj_s("d_search_wrongtype"));
+    let events: Vec<TpjReadEvent> = Vec::new();
+    events.push(h_ev_line(tpj_s("{\"type\":\"ready\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog\",\"seq\":6,\"kind\":\"select\",\"title\":\"Pick\",\"hasSearch\":true}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"dialog_search_result\",\"indices\":\"nope\"}")));
+    events.push(h_ev_line(tpj_s("{\"type\":\"result\"}")));
+    h_cleanup_events(&events);
+    let r: TpjLoadResult = tpj_load(&fs, tpj_s("W/d_search_wrongtype"), tpj_host_new(events, 0 - 1));
+    let steps: Vec<TpjHandlerStep> = Vec::new();
+    steps.push(h_step_search("q"));
+    let handler: TpjHandler = h_handler(JsonT::JNull, steps);
+    let d: TpjDispatchResult = tpj_dispatch(r.loaded, tpj_s("c"), None, &handler);
+    h_print_handler_log(&d.log);
+    if d.ok {
+        str_println(tpj_s("dispatch ok"));
+    } else {
+        str_println(str_cat(tpj_s("dispatch err "), d.error));
+    };
+    let l2: TpjLoaded = tpj_deactivate(d.loaded);
+    let spec: Vec<HLogItem> = Vec::new();
+    spec.push(h_log_in("d1")); spec.push(h_log_in("search1")); spec.push(h_log_in("ans")); spec.push(h_log_in("cleanup"));
+    h_print_log(&l2.host, &spec);
+}
+
+fn main() {
+    h_s1();
+    h_s2();
+    h_s3();
+    h_s4();
+    str_println(tpj_s("== done"));
+}
