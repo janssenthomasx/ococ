@@ -113,4 +113,5 @@ members = [
     "pty_socket",
     "tui_effects",
     "form_elicitation",
+    "credential",
 ]
