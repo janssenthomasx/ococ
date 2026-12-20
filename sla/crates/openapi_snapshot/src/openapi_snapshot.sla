@@ -1,0 +1,22 @@
+// Openapi_snapshot -- SLA port of lib/openapi_snapshot.ml
+// (bundled OpenAPI document snapshot: raw_length + the
+// gzip_base64 payload captured from the original v2.5.1
+// binary GET /openapi.json; raw 571048 bytes, gzipped 53503
+// bytes, sha256
+// 19a8678aa9381ea8d4833e9d1cea05740a693eb0c279abf9043689883782f904).
+//
+// The data face was mechanically extracted from
+// lib/openapi_snapshot.ml in batch Q (chunk fns + str_cat
+// groups in sla/crates/openapi/src/openapi_snapshot_face.sla);
+// this crate is the canonical home of the module surface and
+// re-exports that face under osnap_* names. TODO(G123): the
+// face file still lives in the openapi crate; moving it here
+// and rewiring openapi onto this crate is left to the
+// merge/fix round.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../openapi/src/openapi_snapshot_face.sla"
+
+fn osnap_raw_length() -> i64 { return openapi_snapshot_raw_length(); }
+
+fn osnap_gzip_base64() -> Str { return openapi_snapshot_gzip_base64(); }

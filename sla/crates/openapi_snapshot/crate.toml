@@ -1,0 +1,4 @@
+name = "openapi_snapshot"
+deps = ["str_util", "openapi"]
+entry = "src/openapi_snapshot.sla"
+oracle = "lib/openapi_snapshot.ml"

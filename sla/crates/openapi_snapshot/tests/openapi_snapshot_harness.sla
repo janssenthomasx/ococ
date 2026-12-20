@@ -1,0 +1,52 @@
+// openapi_snapshot differential harness: same identity checks
+// as openapi_snapshot_oracle.ml over the ported payload.
+@import "../src/openapi_snapshot.sla"
+
+fn h_lit(s: string) -> Str { return str_from_string(s); }
+
+fn h_fnv(s: Str) -> u64 {
+    let h: u64 = 14695981039346656037;
+    let i: i64 = 0;
+    while i < (s.len as i64) {
+        h = (h ^ (str_byte(s, i as u64) as u64)) * 1099511628211;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn h_u64_s(n: u64) -> Str {
+    // signed print to match OCaml %Ld of the same bit pattern
+    return str_from_string(format("{}", n as i64));
+}
+
+fn h_byte_at(s: Str, i: i64) {
+    str_println(str_cat(str_cat(str_cat(h_lit("byte_"), str_from_string(format("{}", i))), h_lit("=")), str_from_string(format("{}", str_byte(s, i as u64)))));
+}
+
+fn h_slice_at(s: Str, i: i64) {
+    str_println(str_cat(str_cat(str_cat(h_lit("slice_"), str_from_string(format("{}", i))), h_lit("=")), str_sub(s, i as u64, 16)));
+}
+
+fn main() {
+    let b64: Str = osnap_gzip_base64();
+    let n: i64 = b64.len as i64;
+    str_println(str_cat(h_lit("raw_length="), str_from_string(format("{}", osnap_raw_length()))));
+    str_println(str_cat(h_lit("b64_len="), str_from_string(format("{}", n))));
+    str_println(str_cat(h_lit("fnv="), h_u64_s(h_fnv(b64))));
+    str_println(str_cat(h_lit("head="), str_sub(b64, 0, 64)));
+    str_println(str_cat(h_lit("tail="), str_sub(b64, (n - 64) as u64, 64)));
+    h_byte_at(b64, 0);
+    h_byte_at(b64, 1);
+    h_byte_at(b64, 100);
+    h_byte_at(b64, 1000);
+    h_byte_at(b64, 10000);
+    h_byte_at(b64, 30000);
+    h_byte_at(b64, 50000);
+    h_byte_at(b64, n - 2);
+    h_byte_at(b64, n - 1);
+    h_slice_at(b64, 96);
+    h_slice_at(b64, 192);
+    h_slice_at(b64, 960);
+    h_slice_at(b64, 9600);
+    h_slice_at(b64, 48000);
+}

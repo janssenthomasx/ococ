@@ -129,6 +129,7 @@ members = [
     "tool_schema_projection",
     "ai_speech",
     "openapi",
+    "openapi_snapshot",
     "api_with",
     "connect_exec",
     "wellknown",
