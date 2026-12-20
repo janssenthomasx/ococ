@@ -1,0 +1,1320 @@
+// Differential harness for the plugin_sdk crate. Mirrors
+// plugin_sdk_oracle.ml: unit faces (base64, int_of_string_opt,
+// snapshot_of_seed, rpc_error, rpc event frames, exn texts,
+// default load_result) then scripted NDJSON scenarios driven
+// through psdk_serve / psdk_serve_tui with injected inbound
+// lines; outbound frames and END counters print verbatim.
+@import "../src/plugin_sdk.sla"
+
+fn hs(s: string) -> Str {
+    return psdk_s(s);
+}
+
+fn pr(s: Str) {
+    str_println(s);
+}
+
+fn pr2(a: Str, b: Str) {
+    pr(psdk_cat(a, b));
+}
+
+fn pr3(a: Str, b: Str, c: Str) {
+    pr(psdk_cat3(a, b, c));
+}
+
+// ---- JSON builders ----
+
+fn jf(k: string, v: JsonT) -> JsonTField {
+    return psdk_sfield(k, v);
+}
+
+fn jo1(a: JsonTField) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(a);
+    return psdk_obj(f);
+}
+
+fn jo2(a: JsonTField, b: JsonTField) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(a);
+    f.push(b);
+    return psdk_obj(f);
+}
+
+fn jo3(a: JsonTField, b: JsonTField, c: JsonTField) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(a);
+    f.push(b);
+    f.push(c);
+    return psdk_obj(f);
+}
+
+fn jo4_tail(f: Vec<JsonTField>, c: JsonTField, d: JsonTField) -> JsonT {
+    f.push(c);
+    f.push(d);
+    return psdk_obj(f);
+}
+
+fn jo4(a: JsonTField, b: JsonTField, c: JsonTField, d: JsonTField) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(a);
+    f.push(b);
+    return jo4_tail(f, c, d);
+}
+
+fn ja1(a: JsonT) -> JsonT {
+    let v: Vec<JsonT> = Vec::new();
+    v.push(a);
+    return JsonT::JArray(v);
+}
+
+fn ja2(a: JsonT, b: JsonT) -> JsonT {
+    let v: Vec<JsonT> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return JsonT::JArray(v);
+}
+
+fn ja3(a: JsonT, b: JsonT, c: JsonT) -> JsonT {
+    let v: Vec<JsonT> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return JsonT::JArray(v);
+}
+
+fn js(s: string) -> JsonT {
+    return psdk_sstr(s);
+}
+
+fn jn(s: string) -> JsonT {
+    return JsonT::JNumber(hs(s));
+}
+
+fn jb(b: bool) -> JsonT {
+    return JsonT::JBool(b);
+}
+
+fn jnull() -> JsonT {
+    return JsonT::JNull;
+}
+
+fn bx(v: JsonT) -> Str {
+    return psdk_box(v);
+}
+
+fn bx0() -> Str {
+    return hs("");
+}
+
+fn strs1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs(a));
+    return v;
+}
+
+fn strs2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs(a));
+    v.push(hs(b));
+    return v;
+}
+
+// ---- unit helpers ----
+
+fn hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    return 0;
+}
+
+fn hex_decode(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i + 1 < s.len {
+        out.push((hex_val(str_byte(s, i)) * 16 + hex_val(str_byte(s, i + 1))) as u8);
+        i = i + 2;
+    }
+    return str_from_vec(out);
+}
+
+fn bytes_of(v: Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn unit_b64_enc(hex: string) {
+    let hex_s: Str = hs(hex);
+    let raw: Str = hex_decode(hex_s);
+    pr3(hs("b64enc "), hex_s, psdk_cat(hs(" "), psdk_base64_encode(raw)));
+}
+
+fn unit_b64_dec(text: Str) {
+    let dec: Str = psdk_base64_decode(text);
+    pr(psdk_cat3(hs("b64dec "), psdk_hex(text),
+        psdk_cat3(hs(" "), psdk_hex(dec),
+            psdk_cat(hs(" "), psdk_base64_encode(dec)))));
+}
+
+fn unit_b64() {
+    unit_b64_enc("");
+    unit_b64_enc("66");
+    unit_b64_enc("666f");
+    unit_b64_enc("666f6f");
+    unit_b64_enc("666f6f62");
+    unit_b64_enc("666f6f6261");
+    unit_b64_enc("666f6f626172");
+    unit_b64_enc("00fffe");
+    unit_b64_enc("68656c6c6f20776f726c64");
+    unit_b64_enc("000102030405060708090a0b0c0d0e0f");
+    let pat: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    let mod256: i64 = 256;
+    while i < 100 {
+        pat.push(((i * 37) % mod256) as u8);
+        i = i + 1;
+    }
+    let pat_s: Str = str_from_vec(pat);
+    pr3(hs("b64enc pat100 "), psdk_base64_encode(pat_s),
+        psdk_cat(hs(" "), psdk_hex(psdk_base64_decode(psdk_base64_encode(pat_s)))));
+    unit_b64_dec(hs(""));
+    unit_b64_dec(hs("Zg=="));
+    unit_b64_dec(hs("Zg"));
+    unit_b64_dec(hs("Z"));
+    unit_b64_dec(hs("Zg==Zg=="));
+    unit_b64_dec(hs("####"));
+    unit_b64_dec(hs("Z g=="));
+    unit_b64_dec(bytes_of(vec_bytes_1()));
+    unit_b64_dec(hs("QQ=A"));
+    unit_b64_dec(hs("QQ==QQ=="));
+    unit_b64_dec(hs("===="));
+    unit_b64_dec(hs("YQ"));
+    unit_b64_dec(hs("YQ==YQ"));
+    unit_b64_dec(hs("aGVsbG8="));
+    unit_b64_dec(hs("aGVsbG8"));
+    unit_b64_dec(hs("****"));
+    unit_b64_dec(hs("Zg== "));
+    unit_b64_dec(bytes_of(vec_bytes_2()));
+    unit_b64_dec(hs("Zm9vYmFy"));
+    unit_b64_dec(hs("Zm9vYmFy===="));
+    unit_b64_dec(hs("////"));
+    unit_b64_dec(hs("++++"));
+    unit_b64_dec(hs("AB"));
+    unit_b64_dec(hs("ABC"));
+    unit_b64_dec(hs("ABCD"));
+    unit_b64_dec(hs("ABCDE"));
+    unit_b64_dec(bytes_of(vec_bytes_3()));
+    unit_b64_dec(hs("Zg==Zg"));
+    unit_b64_dec(hs("=Zg="));
+    unit_b64_dec(hs("ZZZZ"));
+}
+
+fn vec_bytes_1() -> Vec<i64> {
+    // "Zg==\n"
+    let v: Vec<i64> = Vec::new();
+    v.push(90); v.push(103); v.push(61); v.push(61); v.push(10);
+    return v;
+}
+
+fn vec_bytes_2() -> Vec<i64> {
+    // "Zg==\tZg=="
+    let v: Vec<i64> = Vec::new();
+    v.push(90); v.push(103); v.push(61); v.push(61); v.push(9);
+    v.push(90); v.push(103); v.push(61); v.push(61);
+    return v;
+}
+
+fn vec_bytes_3() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(0); v.push(0); v.push(0); v.push(0);
+    return v;
+}
+
+fn unit_int(text: string) {
+    let text_s: Str = hs(text);
+    let r: Option<i64> = psdk_int_of_string_opt(text_s);
+    let shown: Str = match r {
+        Some(n) => { psdk_i64_str(n) },
+        None => { hs("None") }
+    };
+    pr3(hs("int["), text_s, psdk_cat(hs("] "), shown));
+}
+
+fn unit_ints() {
+    unit_int("0");
+    unit_int("5");
+    unit_int("+5");
+    unit_int("-5");
+    unit_int(" 5");
+    unit_int("5 ");
+    unit_int("0x10");
+    unit_int("0X1f");
+    unit_int("-0x10");
+    unit_int("+0x10");
+    unit_int("0o17");
+    unit_int("0O17");
+    unit_int("0b101");
+    unit_int("0B101");
+    unit_int("1_000");
+    unit_int("_100");
+    unit_int("100_");
+    unit_int("0x_1f");
+    unit_int("0x1_f");
+    unit_int("0x");
+    unit_int("0b2");
+    unit_int("0o8");
+    unit_int("");
+    unit_int("+");
+    unit_int("-");
+    unit_int("4611686018427387903");
+    unit_int("4611686018427387904");
+    unit_int("-4611686018427387904");
+    unit_int("-4611686018427387905");
+    unit_int("0x3fffffffffffffff");
+    unit_int("0x4000000000000000");
+    unit_int("-0x4000000000000000");
+    unit_int("1e2");
+    unit_int("007");
+    unit_int("0_7");
+    unit_int("1__2");
+    unit_int("0b_1");
+    unit_int("+_5");
+    unit_int("5_");
+    unit_int("0x1p4");
+    unit_int("0xffffffffffffffff");
+    unit_int("0b1111111111111111111111111111111111111111111111111111111111111111");
+    unit_int("0000000000000000000000005");
+    unit_int("9223372036854775807");
+    unit_int("-0");
+    unit_int("0x0");
+    unit_int("0x7fffffffffffffff");
+    unit_int("0x8000000000000000");
+    unit_int("0x4000000000000001");
+    unit_int("-0x8000000000000000");
+    unit_int("0o777777777777777777777");
+    unit_int("0x00000000000000000000000ff");
+}
+
+fn unit_snap(name: string, state: JsonT) {
+    let snap: JsonT = psdk_snapshot_of_seed(&state);
+    pr3(hs("snap "), hs(name),
+        psdk_cat(hs(" "), jsonm_to_string(&snap)));
+}
+
+fn snap_full_state() -> JsonT {
+    let agents: JsonT = jo2(
+        jf("a1", jo1(jf("id", js("a1")))),
+        jf("a2", jo1(jf("id", js("a2")))));
+    let agent: JsonT = jo2(jf("agents", agents), jf("default", js("a1")));
+    let command: JsonT = ja3(
+        jo2(jf("name", js("c1")), jf("description", js("d1"))),
+        jo1(jf("name", js("c2"))),
+        jn("5"));
+    let provider: JsonT = ja2(
+        jo3(jf("provider", js("p1")),
+            jf("models", jo1(jf("m1", jo1(jf("id", js("m1")))))),
+            jf("sourceConnection", js("conn1"))),
+        jo1(jf("provider", js("p2"))));
+    let model: JsonT = jo2(
+        jf("models", jo2(
+            jf("p1", ja1(jo1(jf("id", js("m1"))))),
+            jf("p2", jo1(jf("x", jo1(jf("id", js("x")))))))),
+        jf("defaultModel", js("p1/m1")));
+    return jo4(jf("agent", agent), jf("command", command),
+        jf("provider", provider), jf("model", model));
+}
+
+fn unit_snaps() {
+    unit_snap("empty", psdk_obj0());
+    unit_snap("null", jnull());
+    unit_snap("array", ja2(jn("1"), jn("2")));
+    unit_snap("string", js("x"));
+    unit_snap("number", jn("42"));
+    unit_snap("full", snap_full_state());
+    unit_snap("agent-scalar", jo1(jf("agent", jn("7"))));
+    unit_snap("agents-array", jo1(jf("agent",
+        jo1(jf("agents", ja2(js("a"), js("b")))))));
+    unit_snap("command-mixed", jo1(jf("command",
+        ja3(jn("5"), js("s"), jo2(jf("name", jn("7")), jf("description", jn("8")))))));
+    unit_snap("provider-scalar-models", jo1(jf("provider",
+        ja1(jo2(jf("provider", js("p")), jf("models", jn("3")))))));
+    unit_snap("model-scalar-models", jo1(jf("model",
+        jo1(jf("models", js("no"))))));
+    unit_snap("default-null", jo1(jf("agent",
+        jo2(jf("agents", psdk_obj0()), jf("default", jnull())))));
+    unit_snap("defaultmodel-false", jo1(jf("model",
+        jo1(jf("defaultModel", jb(false))))));
+    unit_snap("extra-fields", jo2(jf("zzz", jn("1")), jf("agent",
+        jo2(jf("agents", psdk_obj0()), jf("extra", jn("2"))))));
+    unit_snap("command-object", jo1(jf("command",
+        jo2(jf("k1", jo1(jf("name", js("n1")))), jf("k2", jo1(jf("name", js("n2"))))))));
+}
+
+fn unit_rpc_error() {
+    let e1: PdkRpcError = psdk_rpc_error(hs("rpc.internal"), hs("RPC call failed"), bx0());
+    pr3(hs("rpcerr "), e1.type_, psdk_cat3(hs(" "), e1.message, hs(" -")));
+    let e2: PdkRpcError = psdk_rpc_error(hs("my.error"), hs("it broke"),
+        bx(jo1(jf("code", jn("7")))));
+    let d: Str = if e2.data.len > 0 {
+        e2.data
+    } else {
+        hs("-")
+    };
+    pr3(hs("rpcerr "), e2.type_, psdk_cat3(hs(" "), e2.message, psdk_cat(hs(" "), d)));
+}
+
+fn unit_rpc_event_one(rpc_id: string, name: string, data: JsonT) {
+    let frame: JsonT = psdk_rpc_event_frame(hs(rpc_id), hs(name), data);
+    pr2(hs("rpcevent "), jsonm_to_string(&frame));
+}
+
+fn unit_rpc_events() {
+    unit_rpc_event_one("r1", "pinged", jo1(jf("a", jn("1"))));
+    unit_rpc_event_one("", "", jnull());
+    unit_rpc_event_one("a.b", "c", ja1(jn("1")));
+}
+
+fn unit_exns() {
+    pr2(hs("exn "), psdk_exn_text(PdkExn::ExnFailure(hs("plain msg"))));
+    pr2(hs("exn "), psdk_exn_text(PdkExn::ExnNotFound));
+    pr2(hs("exn "), psdk_exn_text(PdkExn::ExnInvalidArg(hs("bad arg"))));
+    let tricky: Vec<i64> = Vec::new();
+    tricky.push(119); tricky.push(105); tricky.push(116); tricky.push(104);
+    tricky.push(32); tricky.push(34); tricky.push(113); tricky.push(34);
+    tricky.push(32); tricky.push(92); tricky.push(32); tricky.push(9);
+    tricky.push(10); tricky.push(13); tricky.push(8); tricky.push(1);
+    tricky.push(31); tricky.push(127); tricky.push(128); tricky.push(255);
+    tricky.push(12);
+    pr2(hs("exn "), psdk_exn_text(PdkExn::ExnFailure(bytes_of(tricky))));
+}
+
+fn unit_find() {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(jf("a", jn("1")));
+    f.push(jf("a", jn("2")));
+    f.push(jf("b", js("s")));
+    let obj: JsonT = psdk_obj(f);
+    let found: Option<JsonT> = psdk_find_s("a", &obj);
+    let shown: Str = match found {
+        Some(v) => { jsonm_to_string(&v) },
+        None => { hs("-") }
+    };
+    pr2(hs("find-a "), shown);
+    let sf: Option<Str> = psdk_string_field_s("a", &obj);
+    let sf_shown: Str = match sf {
+        Some(s) => { s },
+        None => { hs("-") }
+    };
+    pr2(hs("stringfield-a "), sf_shown);
+    let sfb: Option<Str> = psdk_string_field_s("b", &obj);
+    let sfb_shown: Str = match sfb {
+        Some(s) => { s },
+        None => { hs("-") }
+    };
+    pr2(hs("stringfield-b "), sfb_shown);
+    let arr_val: JsonT = ja1(jn("1"));
+    let arr_found: Option<JsonT> = psdk_find_s("a", &arr_val);
+    let arr_shown: Str = match arr_found {
+        Some(v) => { jsonm_to_string(&v) },
+        None => { hs("-") }
+    };
+    pr2(hs("find-array "), arr_shown);
+}
+
+fn unit_default_load() {
+    let srv: PdkServer = psdk_server_new(psdk_default_plugin(hs("d0")), Vec::new());
+    let r: PdkResJson = psdk_load_result(&srv);
+    match r {
+        PdkResJson::RjOk(v) => { pr2(hs("defaultload "), jsonm_to_string(&v)); },
+        PdkResJson::RjErr(m) => { pr2(hs("defaultload err "), m); },
+        PdkResJson::RjRaise(t) => { pr2(hs("defaultload raise "), t); }
+    };
+}
+
+fn units() {
+    unit_b64();
+    unit_ints();
+    unit_snaps();
+    unit_rpc_error();
+    unit_rpc_events();
+    unit_exns();
+    unit_find();
+    unit_default_load();
+}
+
+// ---- scenario runners ----
+
+fn run_server(name: string, plugin: PdkPlugin, lines: Vec<Str>) {
+    let name_s: Str = hs(name);
+    pr2(hs("=== "), name_s);
+    let srv: PdkServer = psdk_server_new(plugin, lines);
+    psdk_serve(&srv);
+    let i: i64 = 0;
+    while i < len(srv.io.outbound) {
+        pr(srv.io.outbound[i]);
+        i = i + 1;
+    }
+    pr(server_end_line(name_s, &srv));
+}
+
+fn server_end_line(name: Str, srv: &PdkServer) -> Str {
+    let s: Str = psdk_cat3(hs("END "), name, hs(" hooks="));
+    s = psdk_cat(s, psdk_i64_str(srv.st.hook_calls));
+    s = psdk_cat3(s, hs(" tools="), psdk_i64_str(srv.st.tool_calls));
+    s = psdk_cat3(s, hs(" commands="), psdk_i64_str(srv.st.command_calls));
+    s = psdk_cat3(s, hs(" rpcs="), psdk_i64_str(srv.st.rpc_calls));
+    s = psdk_cat3(s, hs(" loads="), psdk_i64_str(srv.st.load_calls));
+    s = psdk_cat3(s, hs(" events="), psdk_i64_str(srv.st.event_calls));
+    s = psdk_cat3(s, hs(" disposes="), psdk_i64_str(srv.st.dispose_calls));
+    s = psdk_cat3(s, hs(" artifacts="), psdk_i64_str(srv.st.artifact_calls));
+    s = psdk_cat3(s, hs(" callbacks="), psdk_i64_str(srv.st.callback_calls));
+    return s;
+}
+
+fn run_tui(name: string, plugin: PdkTuiPlugin, lines: Vec<Str>) {
+    let name_s: Str = hs(name);
+    pr2(hs("=== "), name_s);
+    let tui: PdkTui = psdk_tui_new(plugin, lines);
+    psdk_serve_tui(&tui);
+    let i: i64 = 0;
+    while i < len(tui.outbound) {
+        pr(tui.outbound[i]);
+        i = i + 1;
+    }
+    let halted: Str = if tui.halted { hs("true") } else { hs("false") };
+    pr(psdk_cat3(hs("END "), name_s,
+        psdk_cat3(hs(" cleanups="), psdk_i64_str(tui.cleanup_calls),
+            psdk_cat(hs(" halted="), halted))));
+}
+
+fn lines_of(parts: Vec<Str>) -> Vec<Str> {
+    return parts;
+}
+
+fn push_lines(dst: Vec<Str>, src: Vec<Str>) -> Vec<Str> {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+    return dst;
+}
+
+fn deep_line(depth: i64) -> Str {
+    let s: Str = hs("{\"id\":");
+    let i: i64 = 0;
+    while i < depth {
+        s = psdk_cat(s, hs("["));
+        i = i + 1;
+    }
+    s = psdk_cat(s, hs("1"));
+    let j: i64 = 0;
+    while j < depth {
+        s = psdk_cat(s, hs("]"));
+        j = j + 1;
+    }
+    return psdk_cat(s, hs(",\"method\":\"ping\"}"));
+}
+
+// ---- S1: full plugin ----
+
+fn s1_hooks_a() -> Vec<PdkHook> {
+    let v: Vec<PdkHook> = Vec::new();
+    v.push(PdkHook { domain: hs("tool"), name: hs("execute.before"),
+        provider_id: None, kind: PdkHookKind::HkSetField(hs("seen"), bx(jb(true))) });
+    v.push(PdkHook { domain: hs("tool"), name: hs("execute.before"),
+        provider_id: Some(hs("prov1")), kind: PdkHookKind::HkCountField(hs("n")) });
+    v.push(PdkHook { domain: hs("tool"), name: hs("execute.before"),
+        provider_id: None, kind: PdkHookKind::HkEchoFieldTo(hs("cmd"), hs("cmdCopy")) });
+    v.push(PdkHook { domain: hs("chat"), name: hs("message"),
+        provider_id: None, kind: PdkHookKind::HkReject(hs("no chat")) });
+    return v;
+}
+
+fn s1_hooks_b() -> Vec<PdkHook> {
+    let v: Vec<PdkHook> = Vec::new();
+    v.push(PdkHook { domain: hs("tool"), name: hs("execute.after"),
+        provider_id: None, kind: PdkHookKind::HkDropField(hs("tmp")) });
+    v.push(PdkHook { domain: hs("x"), name: hs("raise"),
+        provider_id: None, kind: PdkHookKind::HkRaise(PdkExn::ExnFailure(hs("hook boom"))) });
+    v.push(PdkHook { domain: hs("x"), name: hs("host"),
+        provider_id: None, kind: PdkHookKind::HkCallHost(hs("storage.get"),
+            bx(jo1(jf("k", js("v"))))) });
+    v.push(PdkHook { domain: hs("x"), name: hs("emit"),
+        provider_id: None, kind: PdkHookKind::HkEmitEvent(hs("r1"), hs("pinged")) });
+    return v;
+}
+
+fn s1_hooks() -> Vec<PdkHook> {
+    let v: Vec<PdkHook> = s1_hooks_a();
+    let b: Vec<PdkHook> = s1_hooks_b();
+    let i: i64 = 0;
+    while i < len(b) {
+        v.push(b[i]);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn s1_tools() -> Vec<PdkTool> {
+    let v: Vec<PdkTool> = Vec::new();
+    v.push(PdkTool { name: hs("echo"), description: hs("Echo tool"),
+        input: bx(jo1(jf("type", js("object")))), kind: PdkToolKind::TkMerge });
+    v.push(PdkTool { name: hs("fail"), description: hs("Fails"),
+        input: bx0(), kind: PdkToolKind::TkReject(hs("tool failed")) });
+    v.push(PdkTool { name: hs("boom"), description: hs("Booms"),
+        input: bx0(), kind: PdkToolKind::TkRaise(PdkExn::ExnNotFound) });
+    v.push(PdkTool { name: hs("host"), description: hs("Host tool"),
+        input: bx0(), kind: PdkToolKind::TkCallHost(hs("storage.list"), bx(psdk_obj0())) });
+    v.push(PdkTool { name: hs("field"), description: hs("Field tool"),
+        input: bx0(), kind: PdkToolKind::TkInputField(hs("q")) });
+    return v;
+}
+
+fn s1_commands() -> Vec<PdkCommand> {
+    let v: Vec<PdkCommand> = Vec::new();
+    v.push(PdkCommand { name: hs("hello"), description: Some(hs("Say hello")),
+        kind: PdkCommandKind::CkEmitEvent(hs("r1"), hs("greeted")) });
+    v.push(PdkCommand { name: hs("bad"), description: None,
+        kind: PdkCommandKind::CkReject(hs("cmd bad")) });
+    v.push(PdkCommand { name: hs("hostcmd"), description: None,
+        kind: PdkCommandKind::CkCallHost(hs("reload"), bx(jnull())) });
+    return v;
+}
+
+fn s1_rpcs() -> Vec<PdkRpc> {
+    let v: Vec<PdkRpc> = Vec::new();
+    let m1: Vec<Str> = Vec::new();
+    m1.push(hs("get")); m1.push(hs("fail")); m1.push(hs("boom"));
+    m1.push(hs("state")); m1.push(hs("host")); m1.push(hs("emit"));
+    v.push(PdkRpc { id: hs("r1"), methods: m1 });
+    v.push(PdkRpc { id: hs("r2"), methods: Vec::new() });
+    return v;
+}
+
+fn s1_rpc_methods() -> Vec<PdkRpcMethod> {
+    let v: Vec<PdkRpcMethod> = Vec::new();
+    v.push(PdkRpcMethod { method: hs("get"), kind: PdkRpcKind::RkEcho });
+    v.push(PdkRpcMethod { method: hs("fail"), kind: PdkRpcKind::RkFail(
+        psdk_rpc_error(hs("my.error"), hs("it broke"),
+            bx(jo1(jf("code", jn("7")))))) });
+    v.push(PdkRpcMethod { method: hs("boom"),
+        kind: PdkRpcKind::RkRaise(PdkExn::ExnFailure(hs("rpc boom"))) });
+    v.push(PdkRpcMethod { method: hs("state"), kind: PdkRpcKind::RkState });
+    v.push(PdkRpcMethod { method: hs("host"), kind: PdkRpcKind::RkCallHost(
+        hs("storage.get"), bx(jo1(jf("k", js("x"))))) });
+    v.push(PdkRpcMethod { method: hs("emit"),
+        kind: PdkRpcKind::RkEmitEvent(hs("r1"), hs("fromRpc")) });
+    return v;
+}
+
+fn s1_artifacts() -> Vec<PdkArtifactProvider> {
+    let v: Vec<PdkArtifactProvider> = Vec::new();
+    v.push(PdkArtifactProvider { id: hs("art1"), name: hs("Art One"),
+        capabilities: strs2("read", "write"), audiences: strs1("server"),
+        default_audience: hs("server"), prompt: hs("Do art"), has_read: true,
+        kind: PdkArtifactKind::AkOpEcho });
+    v.push(PdkArtifactProvider { id: hs("art2"), name: hs("B64"),
+        capabilities: Vec::new(), audiences: Vec::new(),
+        default_audience: hs(""), prompt: hs(""), has_read: false,
+        kind: PdkArtifactKind::AkB64DecodeField(hs("bytesBase64")) });
+    return v;
+}
+
+fn s1_vcs() -> Vec<PdkCallbackProvider> {
+    let v: Vec<PdkCallbackProvider> = Vec::new();
+    v.push(PdkCallbackProvider { id: hs("git"), name: Some(hs("Git")),
+        has_init: true, has_base: true,
+        kind: PdkCallbackKind::CbCost(100, bx(jo1(jf("branch", js("main"))))) });
+    return v;
+}
+
+fn s1_worktree() -> Vec<PdkCallbackProvider> {
+    let v: Vec<PdkCallbackProvider> = Vec::new();
+    v.push(PdkCallbackProvider { id: hs("wt"), name: None,
+        has_init: false, has_base: false, kind: PdkCallbackKind::CbEcho });
+    return v;
+}
+
+fn s1_regs() -> PdkRegs {
+    return PdkRegs {
+        ht: PdkRegsHT { hooks: s1_hooks(), tools: s1_tools() },
+        cr: PdkRegsCR { commands: s1_commands(), rpcs: s1_rpcs() },
+        ma: PdkRegsMA { rpc_methods: s1_rpc_methods(), artifact_providers: s1_artifacts() },
+        vw: PdkRegsVW { vcs_providers: s1_vcs(), worktree_providers: s1_worktree() },
+    };
+}
+
+fn s1_cbs() -> PdkCbs {
+    return PdkCbs {
+        transforms: PdkTransformsKind::TrSnapshot,
+        artifact_default: Some(hs("art1")),
+        vcs_default: Some(hs("git")),
+        worktree_default: None,
+        on_load: PdkLoadKind::LkSeedCallHost(hs("storage.get"),
+            bx(jo1(jf("k", js("seed"))))),
+        on_rpc_default: false,
+        on_event: PdkEventKind::EkEmit(hs("r1"), hs("seen")),
+        on_dispose: PdkDisposeKind::DkEmit(hs("r1"), hs("bye")),
+    };
+}
+
+fn s1_plugin() -> PdkPlugin {
+    return PdkPlugin {
+        id: hs("p1"),
+        regs: s1_regs(),
+        cbs: s1_cbs(),
+    };
+}
+
+fn s1_lines_a() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":1,\"method\":\"ping\"}"));
+    v.push(hs("{\"id\":\"L1\",\"method\":\"load\",\"params\":{\"path\":\"/p\",\"options\":{},\"location\":{},\"state\":{\"agent\":{\"agents\":{\"a1\":{\"id\":\"a1\"},\"a2\":{\"id\":\"a2\"}},\"default\":\"a1\"},\"command\":[{\"name\":\"c1\",\"description\":\"d1\"},{\"name\":\"c2\"},5],\"provider\":[{\"provider\":\"p1\",\"models\":{\"m1\":{\"id\":\"m1\"}},\"sourceConnection\":\"conn1\"},{\"provider\":\"p2\"}],\"model\":{\"models\":{\"p1\":[{\"id\":\"m1\"}],\"p2\":{\"x\":{\"id\":\"x\"}}},\"defaultModel\":\"p1/m1\"}}}}"));
+    v.push(hs("{\"id\":99,\"method\":\"ping\"}"));
+    v.push(hs("{\"reverse_id\":2,\"result\":\"wrong\"}"));
+    v.push(hs("{\"reverse_id\":1,\"result\":{\"seeded\":true}}"));
+    v.push(hs("{\"id\":2,\"method\":\"hook\",\"params\":{\"domain\":\"tool\",\"name\":\"execute.before\",\"providerID\":\"prov1\",\"event\":{\"cmd\":\"ls\",\"tmp\":1}}}"));
+    v.push(hs("{\"id\":3,\"method\":\"hook\",\"params\":{\"domain\":\"tool\",\"name\":\"execute.before\",\"event\":{}}}"));
+    v.push(hs("{\"id\":4,\"method\":\"hook\",\"params\":{\"domain\":\"tool\",\"name\":\"execute.before\",\"providerID\":42,\"event\":{\"cmd\":5}}}"));
+    v.push(hs("{\"id\":5,\"method\":\"hook\",\"params\":{\"domain\":\"chat\",\"name\":\"message\",\"event\":{}}}"));
+    v.push(hs("{\"id\":6,\"method\":\"hook\",\"params\":{\"domain\":\"nope\",\"name\":\"nah\"}}"));
+    return v;
+}
+
+fn s1_lines_b() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":7,\"method\":\"hook\",\"params\":{\"domain\":\"x\",\"name\":\"raise\",\"event\":{}}}"));
+    v.push(hs("{\"id\":8,\"method\":\"hook\",\"params\":{\"domain\":\"x\",\"name\":\"host\",\"event\":{}}}"));
+    v.push(hs("{\"reverse_id\":2,\"error\":\"host denied\"}"));
+    v.push(hs("{\"id\":9,\"method\":\"hook\",\"params\":{\"domain\":\"x\",\"name\":\"host\",\"event\":{\"a\":1}}}"));
+    v.push(hs("not json at all"));
+    v.push(hs("{\"reverse_id\":3,\"result\":[1,2]}"));
+    v.push(hs("{\"id\":10,\"method\":\"hook\",\"params\":{\"domain\":\"x\",\"name\":\"emit\",\"event\":{\"e\":1}}}"));
+    v.push(hs("{\"id\":11,\"method\":\"tool\",\"params\":{\"name\":\"echo\",\"input\":{\"a\":1},\"context\":{\"b\":2}}}"));
+    v.push(hs("{\"id\":12,\"method\":\"tool\",\"params\":{\"name\":\"echo\"}}"));
+    v.push(hs("{\"id\":13,\"method\":\"tool\",\"params\":{\"name\":\"missing\"}}"));
+    return v;
+}
+
+fn s1_lines_c() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":14,\"method\":\"tool\",\"params\":{\"name\":\"fail\"}}"));
+    v.push(hs("{\"id\":15,\"method\":\"tool\",\"params\":{\"name\":\"boom\"}}"));
+    v.push(hs("{\"id\":16,\"method\":\"tool\",\"params\":{\"name\":\"host\"}}"));
+    v.push(hs("{\"reverse_id\":4}"));
+    v.push(hs("{\"id\":17,\"method\":\"tool\",\"params\":{\"name\":\"field\",\"input\":{\"q\":\"hi\"}}}"));
+    v.push(hs("{\"id\":18,\"method\":\"tool\",\"params\":{\"name\":\"field\",\"input\":{}}}"));
+    v.push(hs("{\"id\":19,\"method\":\"command_execute\",\"params\":{\"name\":\"hello\",\"invocation\":{\"args\":\"x\"}}}"));
+    v.push(hs("{\"id\":20,\"method\":\"command_execute\",\"params\":{\"name\":\"bad\"}}"));
+    v.push(hs("{\"id\":21,\"method\":\"command_execute\",\"params\":{\"name\":\"nope\"}}"));
+    v.push(hs("{\"id\":22,\"method\":\"command_execute\",\"params\":{\"name\":\"hostcmd\"}}"));
+    return v;
+}
+
+fn s1_lines_d() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"reverse_id\":5,\"error\":5}"));
+    v.push(hs("{\"id\":23,\"method\":\"artifact_call\",\"params\":{\"providerID\":\"art1\",\"op\":\"read\",\"input\":{\"path\":\"/f\"}}}"));
+    v.push(hs("{\"id\":24,\"method\":\"artifact_call\",\"params\":{\"providerID\":\"art2\",\"op\":\"create\",\"input\":{\"bytesBase64\":\"aGVsbG8=\"}}}"));
+    v.push(hs("{\"id\":25,\"method\":\"artifact_call\",\"params\":{\"providerID\":\"art2\",\"op\":\"create\",\"input\":{\"bytesBase64\":\"QQ=A\"}}}"));
+    v.push(hs("{\"id\":26,\"method\":\"artifact_call\",\"params\":{\"providerID\":\"art2\",\"op\":\"create\",\"input\":{\"other\":1}}}"));
+    v.push(hs("{\"id\":27,\"method\":\"artifact_call\",\"params\":{\"providerID\":\"ghost\",\"op\":\"read\"}}"));
+    v.push(hs("{\"id\":28,\"method\":\"artifact_call\",\"params\":{\"op\":\"read\"}}"));
+    v.push(hs("{\"id\":29,\"method\":\"vcs_call\",\"params\":{\"providerID\":\"git\",\"op\":\"status\",\"abortAfterMs\":50}}"));
+    v.push(hs("{\"id\":30,\"method\":\"vcs_call\",\"params\":{\"providerID\":\"git\",\"op\":\"status\",\"abortAfterMs\":150}}"));
+    v.push(hs("{\"id\":31,\"method\":\"vcs_call\",\"params\":{\"providerID\":\"git\",\"op\":\"status\",\"abortAfterMs\":1e2}}"));
+    return v;
+}
+
+fn s1_lines_e() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":32,\"method\":\"vcs_call\",\"params\":{\"providerID\":\"git\",\"op\":\"status\",\"abortAfterMs\":-5}}"));
+    v.push(hs("{\"id\":33,\"method\":\"vcs_call\",\"params\":{\"providerID\":\"git\",\"op\":\"status\",\"abortAfterMs\":4611686018427387903}}"));
+    v.push(hs("{\"id\":34,\"method\":\"vcs_call\",\"params\":{\"providerID\":\"git\",\"op\":\"status\",\"abortAfterMs\":4611686018427387904}}"));
+    v.push(hs("{\"id\":35,\"method\":\"worktree_call\",\"params\":{\"providerID\":\"wt\",\"op\":\"list\",\"input\":{\"x\":1},\"abortAfterMs\":7}}"));
+    v.push(hs("{\"id\":36,\"method\":\"worktree_call\",\"params\":{\"providerID\":\"git\",\"op\":\"list\"}}"));
+    v.push(hs("{\"id\":37,\"method\":\"vcs_call\",\"params\":{\"providerID\":\"nope\",\"op\":\"status\"}}"));
+    v.push(hs("{\"id\":38,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r1\",\"method\":\"get\",\"input\":{\"q\":1}}}"));
+    v.push(hs("{\"id\":39,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r1\",\"method\":\"fail\"}}"));
+    v.push(hs("{\"id\":40,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r1\",\"method\":\"boom\"}}"));
+    v.push(hs("{\"id\":41,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r1\",\"method\":\"nope\"}}"));
+    return v;
+}
+
+fn s1_lines_f() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":42,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"ghost\",\"method\":\"get\"}}"));
+    v.push(hs("{\"id\":43,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r2\",\"method\":\"get\"}}"));
+    v.push(hs("{\"id\":44,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r1\",\"method\":\"state\"}}"));
+    v.push(hs("{\"id\":45,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r1\",\"method\":\"host\"}}"));
+    v.push(hs("{\"reverse_id\":6,\"result\":\"hv\"}"));
+    v.push(hs("{\"id\":46,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r1\",\"method\":\"emit\",\"input\":{\"d\":1}}}"));
+    v.push(hs("{\"id\":47,\"method\":\"rpc_call\"}"));
+    v.push(hs("{\"id\":48,\"method\":\"emit_event\",\"params\":{\"event\":{\"kind\":\"tick\"}}}"));
+    v.push(hs("{\"id\":49,\"method\":\"emit_event\",\"params\":{}}"));
+    v.push(hs("{\"id\":50,\"method\":\"frobnicate\"}"));
+    return v;
+}
+
+fn s1_lines_g() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":51}"));
+    v.push(hs("{\"id\":52,\"method\":5}"));
+    v.push(hs("[1,2]"));
+    v.push(hs("\"str\""));
+    v.push(hs("42"));
+    v.push(hs("null"));
+    v.push(hs("{\"id\":\"abc\",\"method\":\"ping\"}"));
+    v.push(hs("{\"id\":{\"nested\":true},\"method\":\"ping\"}"));
+    v.push(hs("{\"method\":\"ping\"}"));
+    v.push(hs("{\"id\":1.50,\"method\":\"ping\"}"));
+    return v;
+}
+
+fn s1_lines_h() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":53,\"method\":\"dispose\"}"));
+    v.push(hs("{\"id\":54,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r1\",\"method\":\"get\"}}"));
+    v.push(hs("{\"id\":55,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"ghost\",\"method\":\"get\"}}"));
+    v.push(hs("{\"id\":56,\"method\":\"ping\"}"));
+    v.push(hs("{\"id\":57,\"method\":\"dispose\"}"));
+    v.push(hs("{\"id\":58,\"method\":\"load\",\"params\":{}}"));
+    v.push(hs("{\"reverse_id\":7,\"result\":null}"));
+    v.push(hs("{\"id\":60,\"method\":\"tool\",\"params\":{\"name\":\"echo\",\"input\":{\"z\":0},\"context\":{}}}"));
+    v.push(hs("{\"id\":61,\"method\":\"hook\",\"params\":{\"domain\":\"tool\",\"name\":\"execute.before\",\"event\":{\"cmd\":\"final\"}}}"));
+    return v;
+}
+
+fn s1_lines() -> Vec<Str> {
+    let v: Vec<Str> = s1_lines_a();
+    v = push_lines(v, s1_lines_b());
+    v = push_lines(v, s1_lines_c());
+    v = push_lines(v, s1_lines_d());
+    v = push_lines(v, s1_lines_e());
+    v = push_lines(v, s1_lines_f());
+    v = push_lines(v, s1_lines_g());
+    v = push_lines(v, s1_lines_h());
+    return v;
+}
+
+// ---- S2: default server + bad frame termination ----
+
+fn s2_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":0,\"method\":\"load\",\"params\":{\"path\":\"/x\"}}"));
+    v.push(hs("{\"id\":1,\"method\":\"ping\"}"));
+    v.push(hs("{\"id\":2,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r\",\"method\":\"m\",\"input\":1}}"));
+    v.push(hs("{\"id\":3,\"method\":\"emit_event\",\"params\":{\"event\":{\"a\":1}}}"));
+    v.push(hs("{\"id\":4,\"method\":\"dispose\"}"));
+    v.push(hs("garbage{"));
+    v.push(hs("{\"id\":5,\"method\":\"ping\"}"));
+    return v;
+}
+
+// ---- S3: load reject + rpc table miss ----
+
+fn s3_plugin() -> PdkPlugin {
+    let p: PdkPlugin = psdk_default_plugin(hs("s3"));
+    let rpcs: Vec<PdkRpc> = Vec::new();
+    rpcs.push(PdkRpc { id: hs("r"), methods: strs2("m", "n") });
+    p.regs.cr.rpcs = rpcs;
+    let methods: Vec<PdkRpcMethod> = Vec::new();
+    methods.push(PdkRpcMethod { method: hs("m"),
+        kind: PdkRpcKind::RkConst(bx(jb(true))) });
+    p.regs.ma.rpc_methods = methods;
+    p.cbs.on_rpc_default = false;
+    p.cbs.on_load = PdkLoadKind::LkReject(hs("load denied"));
+    p.cbs.transforms = PdkTransformsKind::TrRaise(PdkExn::ExnFailure(hs("tf boom")));
+    p.cbs.on_event = PdkEventKind::EkCount;
+    p.cbs.on_dispose = PdkDisposeKind::DkCount;
+    return p;
+}
+
+fn s3_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":1,\"method\":\"load\",\"params\":{}}"));
+    v.push(hs("{\"id\":2,\"method\":\"ping\"}"));
+    v.push(hs("{\"id\":3,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r\",\"method\":\"m\"}}"));
+    v.push(hs("{\"id\":4,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r\",\"method\":\"n\"}}"));
+    v.push(hs("{\"id\":5,\"method\":\"load\"}"));
+    v.push(hs("{\"id\":6,\"method\":\"emit_event\",\"params\":{\"event\":[1]}}"));
+    v.push(hs("{\"id\":7,\"method\":\"dispose\"}"));
+    return v;
+}
+
+// ---- S4: load/transforms raises ----
+
+fn s4a_plugin() -> PdkPlugin {
+    let p: PdkPlugin = psdk_default_plugin(hs("s4a"));
+    p.cbs.on_load = PdkLoadKind::LkRaise(PdkExn::ExnInvalidArg(hs("bad load")));
+    return p;
+}
+
+fn s4a_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":1,\"method\":\"load\",\"params\":{}}"));
+    v.push(hs("{\"id\":2,\"method\":\"ping\"}"));
+    v.push(hs("{\"id\":3,\"method\":\"load\",\"params\":{\"state\":{}}}"));
+    return v;
+}
+
+fn s4b_plugin() -> PdkPlugin {
+    let p: PdkPlugin = psdk_default_plugin(hs("s4b"));
+    p.cbs.on_load = PdkLoadKind::LkOk;
+    p.cbs.transforms = PdkTransformsKind::TrRaise(PdkExn::ExnFailure(hs("tf boom")));
+    return p;
+}
+
+fn s4b_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":1,\"method\":\"load\",\"params\":{}}"));
+    v.push(hs("{\"id\":2,\"method\":\"ping\"}"));
+    v.push(hs("{\"id\":3,\"method\":\"tool\",\"params\":{\"name\":\"x\"}}"));
+    return v;
+}
+
+// ---- S5: host closed ----
+
+fn s5a_plugin() -> PdkPlugin {
+    let p: PdkPlugin = psdk_default_plugin(hs("s5a"));
+    p.cbs.on_load = PdkLoadKind::LkCallHost(hs("m"), bx(jnull()));
+    return p;
+}
+
+fn s5a_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":1,\"method\":\"load\",\"params\":{}}"));
+    return v;
+}
+
+fn s5b_plugin() -> PdkPlugin {
+    let p: PdkPlugin = psdk_default_plugin(hs("s5b"));
+    p.cbs.on_load = PdkLoadKind::LkOk;
+    let tools: Vec<PdkTool> = Vec::new();
+    tools.push(PdkTool { name: hs("host"), description: hs("Host"),
+        input: bx0(), kind: PdkToolKind::TkCallHost(hs("m"), bx(jnull())) });
+    p.regs.ht.tools = tools;
+    return p;
+}
+
+fn s5b_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":1,\"method\":\"load\",\"params\":{}}"));
+    v.push(hs("{\"id\":2,\"method\":\"tool\",\"params\":{\"name\":\"host\"}}"));
+    v.push(hs("{\"reverse_id\":9,\"result\":1}"));
+    return v;
+}
+
+// ---- S6: stash order ----
+
+fn s6_fill_ht(p: &PdkPlugin) {
+    let hooks: Vec<PdkHook> = Vec::new();
+    hooks.push(PdkHook { domain: hs("x"), name: hs("host"), provider_id: None,
+        kind: PdkHookKind::HkCallHost(hs("h"), bx(jnull())) });
+    p.regs.ht.hooks = hooks;
+    let tools: Vec<PdkTool> = Vec::new();
+    tools.push(PdkTool { name: hs("host"), description: hs("Host"),
+        input: bx0(), kind: PdkToolKind::TkCallHost(hs("t"), bx(jnull())) });
+    p.regs.ht.tools = tools;
+}
+
+fn s6_fill_rpc(p: &PdkPlugin) {
+    let rpcs: Vec<PdkRpc> = Vec::new();
+    rpcs.push(PdkRpc { id: hs("r"), methods: strs1("state") });
+    p.regs.cr.rpcs = rpcs;
+    let methods: Vec<PdkRpcMethod> = Vec::new();
+    methods.push(PdkRpcMethod { method: hs("state"), kind: PdkRpcKind::RkState });
+    p.regs.ma.rpc_methods = methods;
+    p.cbs.on_rpc_default = false;
+}
+
+fn s6_plugin() -> PdkPlugin {
+    let p: PdkPlugin = psdk_default_plugin(hs("s6"));
+    p.cbs.on_load = PdkLoadKind::LkCallHost(hs("boot"), bx(psdk_obj0()));
+    s6_fill_ht(&p);
+    s6_fill_rpc(&p);
+    return p;
+}
+
+fn s6_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":1,\"method\":\"load\",\"params\":{}}"));
+    v.push(hs("{\"id\":10,\"method\":\"ping\"}"));
+    v.push(hs("{\"id\":11,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r\",\"method\":\"state\"}}"));
+    v.push(hs("{\"reverse_id\":1,\"result\":null}"));
+    v.push(hs("{\"id\":20,\"method\":\"hook\",\"params\":{\"domain\":\"x\",\"name\":\"host\",\"event\":{}}}"));
+    v.push(hs("{\"id\":21,\"method\":\"tool\",\"params\":{\"name\":\"host\"}}"));
+    v.push(hs("{\"reverse_id\":2,\"result\":\"hr\"}"));
+    v.push(hs("{\"reverse_id\":3,\"result\":\"tr\"}"));
+    v.push(hs("{\"id\":22,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r\",\"method\":\"state\"}}"));
+    return v;
+}
+
+// ---- S7: frame parsing faces ----
+
+fn s7_plugin() -> PdkPlugin {
+    let p: PdkPlugin = psdk_default_plugin(hs("s7"));
+    p.cbs.on_load = PdkLoadKind::LkOk;
+    let tools: Vec<PdkTool> = Vec::new();
+    tools.push(PdkTool { name: hs("echo"), description: hs("Echo"),
+        input: bx0(), kind: PdkToolKind::TkInput });
+    p.regs.ht.tools = tools;
+    return p;
+}
+
+fn s7_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":1,\"id\":2,\"method\":\"ping\"}"));
+    v.push(hs("{\"id\":3, /*c*/ \"method\":\"ping\",}"));
+    v.push(hs("{\"id\":4,\"method\":\"tool\",\"params\":{\"name\":\"echo\",\"input\":{\"a\":1,\"a\":2,\"b\":[1,2,],\"c\":\"A\\u00e9\\ud83d\\ude00\",\"d\":1e999,\"e\":-0,\"f\":0.5e+2,\"g\":\"\\u0001\\u001f\",\"h\":\"\\ud800\",\"i\":\"\\ud83d\\ude00\"}}}"));
+    v.push(hs("{\"id\":5,\"method\":\"tool\",\"params\":{\"name\":\"echo\",\"input\":\"line\\nbreak\\ttab\\\"q\\\"\\\\\"}}"));
+    v.push(hs("{\"id\":6,\"method\":\"ping\",\"params\":null}"));
+    v.push(hs("{\"id\":7,\"method\":\"tool\",\"params\":\"str\"}"));
+    v.push(hs("{\"id\":8,\"method\":\"tool\",\"params\":{\"name\":\"echo\",\"input\":{\"deep\":[[[[[[[[[[\"x\"]]]]]]]]]]]}}}"));
+    v.push(deep_line(512));
+    v.push(hs("{\"id\":9,\"method\":\"ping\"}"));
+    return v;
+}
+
+fn s7b_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":1,\"method\":\"ping\"}"));
+    v.push(deep_line(513));
+    v.push(hs("{\"id\":2,\"method\":\"ping\"}"));
+    return v;
+}
+
+fn s7c_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":1,\"method\":\"ping\"}"));
+    v.push(hs(""));
+    v.push(hs("{\"id\":2,\"method\":\"ping\"}"));
+    return v;
+}
+
+// ---- TUI scenarios ----
+
+fn t1_commands() -> Vec<PdkTuiCommand> {
+    let v: Vec<PdkTuiCommand> = Vec::new();
+    v.push(PdkTuiCommand { key: hs("k1"), id: Some(hs("cmd.one")),
+        title: Some(hs("One")), description: Some(hs("First")),
+        slash_name: Some(hs("one")),
+        kind: PdkTuiKind::TuiToasts(strs2("hi", "there")) });
+    v.push(PdkTuiCommand { key: hs("k2"), id: None, title: None,
+        description: None, slash_name: None, kind: PdkTuiKind::TuiEchoInput });
+    v.push(PdkTuiCommand { key: hs("k3"), id: Some(hs("")),
+        title: Some(hs("")), description: Some(hs("")), slash_name: Some(hs("")),
+        kind: PdkTuiKind::TuiReject(hs("nope")) });
+    v.push(PdkTuiCommand { key: hs("k4"), id: None, title: None,
+        description: None, slash_name: None,
+        kind: PdkTuiKind::TuiToasts(Vec::new()) });
+    return v;
+}
+
+fn t1_plugin() -> PdkTuiPlugin {
+    let slot_texts: Vec<PdkSlotText> = Vec::new();
+    slot_texts.push(PdkSlotText { placement: hs("sidebar"), path: hs("/p"),
+        text: hs("Hello") });
+    slot_texts.push(PdkSlotText { placement: hs("footer"), path: hs("/q"),
+        text: hs("Bye") });
+    return PdkTuiPlugin {
+        id: hs("tui1"),
+        commands: t1_commands(),
+        toasts: strs1("welcome"),
+        slots: strs1("sidebar"),
+        slot_texts: slot_texts,
+        on_cleanup: PdkCleanupKind::ClCount,
+    };
+}
+
+fn t1_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"type\":\"dispatch\",\"id\":\"k1\",\"input\":\"x\"}"));
+    v.push(hs("{\"type\":\"dispatch\",\"id\":\"cmd.one\"}"));
+    v.push(hs("{\"type\":\"dispatch\",\"id\":\"one\"}"));
+    v.push(hs("{\"type\":\"dispatch\",\"id\":\"k2\"}"));
+    v.push(hs("{\"type\":\"dispatch\",\"id\":\"k2\",\"input\":\"yo\"}"));
+    v.push(hs("{\"type\":\"dispatch\",\"id\":\"k2\",\"input\":5}"));
+    v.push(hs("{\"type\":\"dispatch\",\"id\":\"ghost\"}"));
+    v.push(hs("{\"type\":\"dispatch\"}"));
+    v.push(hs("{\"type\":\"dispatch\",\"id\":5}"));
+    v.push(hs("{\"type\":\"dispatch\",\"id\":\"k4\"}"));
+    v.push(hs("{\"type\":\"slot_render\"}"));
+    v.push(hs("{\"type\":\"unknown\"}"));
+    v.push(hs("{}"));
+    v.push(hs("junk line here"));
+    v.push(hs("{\"type\":\"dispatch\",\"id\":\"k1\"}"));
+    v.push(hs("{\"type\":\"cleanup\"}"));
+    v.push(hs("{\"type\":\"dispatch\",\"id\":\"k1\"}"));
+    return v;
+}
+
+fn t2_plugin() -> PdkTuiPlugin {
+    let commands: Vec<PdkTuiCommand> = Vec::new();
+    commands.push(PdkTuiCommand { key: hs("k1"), id: None, title: None,
+        description: None, slash_name: None,
+        kind: PdkTuiKind::TuiRaise(PdkExn::ExnFailure(hs("tui boom"))) });
+    return PdkTuiPlugin {
+        id: hs("tui2"),
+        commands: commands,
+        toasts: Vec::new(),
+        slots: Vec::new(),
+        slot_texts: Vec::new(),
+        on_cleanup: PdkCleanupKind::ClCount,
+    };
+}
+
+fn t2_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"type\":\"dispatch\",\"id\":\"k1\"}"));
+    v.push(hs("{\"type\":\"dispatch\",\"id\":\"k1\"}"));
+    return v;
+}
+
+fn t3_plugin() -> PdkTuiPlugin {
+    return PdkTuiPlugin {
+        id: hs("tui3"),
+        commands: Vec::new(),
+        toasts: Vec::new(),
+        slots: Vec::new(),
+        slot_texts: Vec::new(),
+        on_cleanup: PdkCleanupKind::ClRaise(PdkExn::ExnNotFound),
+    };
+}
+
+fn t3_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"type\":\"slot_render\"}"));
+    v.push(hs("{\"type\":\"cleanup\"}"));
+    v.push(hs("{\"type\":\"slot_render\"}"));
+    return v;
+}
+
+fn t4_plugin() -> PdkTuiPlugin {
+    let commands: Vec<PdkTuiCommand> = Vec::new();
+    commands.push(PdkTuiCommand { key: hs("k1"), id: None, title: None,
+        description: None, slash_name: None,
+        kind: PdkTuiKind::TuiToasts(strs1("a")) });
+    return PdkTuiPlugin {
+        id: hs("tui4"),
+        commands: commands,
+        toasts: Vec::new(),
+        slots: Vec::new(),
+        slot_texts: Vec::new(),
+        on_cleanup: PdkCleanupKind::ClCount,
+    };
+}
+
+fn t4_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"type\":\"dispatch\",\"id\":\"k1\"}"));
+    return v;
+}
+
+fn main() {
+    units();
+    run_server("S1", s1_plugin(), s1_lines());
+    run_server("S2", psdk_default_plugin(hs("d1")), s2_lines());
+    run_server("S3", s3_plugin(), s3_lines());
+    run_server("S4a", s4a_plugin(), s4a_lines());
+    run_server("S4b", s4b_plugin(), s4b_lines());
+    run_server("S5a", s5a_plugin(), s5a_lines());
+    run_server("S5b", s5b_plugin(), s5b_lines());
+    run_server("S6", s6_plugin(), s6_lines());
+    run_server("S7", s7_plugin(), s7_lines());
+    run_server("S7b", psdk_default_plugin(hs("s7b")), s7b_lines());
+    run_server("S7c", psdk_default_plugin(hs("s7c")), s7c_lines());
+    run_server("S8", s8_plugin(), s8_lines());
+    run_server("S9", s9_plugin(), s9_lines());
+    run_tui("T1", t1_plugin(), t1_lines());
+    run_tui("T2", t2_plugin(), t2_lines());
+    run_tui("T3", t3_plugin(), t3_lines());
+    run_tui("T4", t4_plugin(), t4_lines());
+    pr(hs("DONE"));
+}
+
+// ---- S8: remaining descriptor kinds + event/dispose raises ----
+
+fn s8_hooks() -> Vec<PdkHook> {
+    let v: Vec<PdkHook> = Vec::new();
+    v.push(PdkHook { domain: hs("tool"), name: hs("execute.after"),
+        provider_id: None, kind: PdkHookKind::HkDropField(hs("tmp")) });
+    v.push(PdkHook { domain: hs("a"), name: hs("ident"),
+        provider_id: None, kind: PdkHookKind::HkIdentity });
+    v.push(PdkHook { domain: hs("a"), name: hs("append"),
+        provider_id: None, kind: PdkHookKind::HkAppendField(hs("x"), bx(jn("1"))) });
+    v.push(PdkHook { domain: hs("a"), name: hs("setnonobj"),
+        provider_id: None, kind: PdkHookKind::HkSetField(hs("k"), bx(jb(true))) });
+    return v;
+}
+
+fn s8_tools() -> Vec<PdkTool> {
+    let v: Vec<PdkTool> = Vec::new();
+    v.push(PdkTool { name: hs("ctx"), description: hs("Ctx"),
+        input: bx0(), kind: PdkToolKind::TkContext });
+    v.push(PdkTool { name: hs("const"), description: hs("Const"),
+        input: bx0(), kind: PdkToolKind::TkConst(bx(jo1(jf("c", jn("3"))))) });
+    v.push(PdkTool { name: hs("emit"), description: hs("Emit"),
+        input: bx0(), kind: PdkToolKind::TkEmitEvent(hs("r9"), hs("tooled")) });
+    return v;
+}
+
+fn s8_commands() -> Vec<PdkCommand> {
+    let v: Vec<PdkCommand> = Vec::new();
+    v.push(PdkCommand { name: hs("ok"), description: None,
+        kind: PdkCommandKind::CkOk });
+    v.push(PdkCommand { name: hs("boom"), description: None,
+        kind: PdkCommandKind::CkRaise(PdkExn::ExnFailure(hs("cmd boom"))) });
+    return v;
+}
+
+fn s8_artifact(id: string, name: string, has_read: bool, kind: PdkArtifactKind) -> PdkArtifactProvider {
+    return PdkArtifactProvider { id: hs(id), name: hs(name),
+        capabilities: Vec::new(), audiences: Vec::new(),
+        default_audience: hs(""), prompt: hs(""), has_read: has_read,
+        kind: kind };
+}
+
+fn s8_artifacts() -> Vec<PdkArtifactProvider> {
+    let v: Vec<PdkArtifactProvider> = Vec::new();
+    v.push(s8_artifact("aconst", "AC", false,
+        PdkArtifactKind::AkConst(bx(ja1(jn("1"))))));
+    v.push(s8_artifact("aecho", "AE", true, PdkArtifactKind::AkEchoInput));
+    return s8_artifacts_b(v);
+}
+
+fn s8_artifacts_b(v: Vec<PdkArtifactProvider>) -> Vec<PdkArtifactProvider> {
+    v.push(s8_artifact("arej", "AR", false,
+        PdkArtifactKind::AkReject(hs("art no"))));
+    v.push(s8_artifact("aboom", "AB", false,
+        PdkArtifactKind::AkRaise(PdkExn::ExnInvalidArg(hs("art bad")))));
+    return v;
+}
+
+fn s8_vcs() -> Vec<PdkCallbackProvider> {
+    let v: Vec<PdkCallbackProvider> = Vec::new();
+    v.push(PdkCallbackProvider { id: hs("vconst"), name: None,
+        has_init: false, has_base: false,
+        kind: PdkCallbackKind::CbConst(bx(js("vc"))) });
+    v.push(PdkCallbackProvider { id: hs("vrej"), name: None,
+        has_init: false, has_base: false,
+        kind: PdkCallbackKind::CbReject(hs("vcs no")) });
+    v.push(PdkCallbackProvider { id: hs("vboom"), name: None,
+        has_init: false, has_base: false,
+        kind: PdkCallbackKind::CbRaise(PdkExn::ExnNotFound) });
+    return v;
+}
+
+fn s8_worktree() -> Vec<PdkCallbackProvider> {
+    let v: Vec<PdkCallbackProvider> = Vec::new();
+    v.push(PdkCallbackProvider { id: hs("wconst"), name: None,
+        has_init: false, has_base: false,
+        kind: PdkCallbackKind::CbConst(bx(jnull())) });
+    return v;
+}
+
+fn s8_plugin() -> PdkPlugin {
+    let p: PdkPlugin = psdk_default_plugin(hs("s8"));
+    p.regs.ht.hooks = s8_hooks();
+    p.regs.ht.tools = s8_tools();
+    p.regs.cr.commands = s8_commands();
+    let rpcs: Vec<PdkRpc> = Vec::new();
+    rpcs.push(PdkRpc { id: hs("r9"), methods: strs1("c") });
+    p.regs.cr.rpcs = rpcs;
+    let methods: Vec<PdkRpcMethod> = Vec::new();
+    methods.push(PdkRpcMethod { method: hs("c"),
+        kind: PdkRpcKind::RkConst(bx(js("rv"))) });
+    p.regs.ma.rpc_methods = methods;
+    p.regs.ma.artifact_providers = s8_artifacts();
+    p.regs.vw.vcs_providers = s8_vcs();
+    p.regs.vw.worktree_providers = s8_worktree();
+    p.cbs.on_rpc_default = false;
+    p.cbs.on_load = PdkLoadKind::LkSeed;
+    p.cbs.transforms = PdkTransformsKind::TrSeedRaw;
+    p.cbs.on_event = PdkEventKind::EkRaise(PdkExn::ExnFailure(hs("event boom")));
+    p.cbs.on_dispose = PdkDisposeKind::DkRaise(PdkExn::ExnFailure(hs("dispose boom")));
+    return p;
+}
+
+fn s8_lines_a() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":1,\"method\":\"load\",\"params\":{\"state\":{\"agent\":{\"agents\":{\"a\":{\"id\":\"a\"}}}}}}"));
+    v.push(hs("{\"id\":2,\"method\":\"hook\",\"params\":{\"domain\":\"tool\",\"name\":\"execute.after\",\"event\":{\"tmp\":9,\"keep\":1}}}"));
+    v.push(hs("{\"id\":3,\"method\":\"hook\",\"params\":{\"domain\":\"a\",\"name\":\"ident\",\"event\":{\"z\":[1]}}}"));
+    v.push(hs("{\"id\":4,\"method\":\"hook\",\"params\":{\"domain\":\"a\",\"name\":\"append\",\"event\":{\"x\":0}}}"));
+    v.push(hs("{\"id\":5,\"method\":\"hook\",\"params\":{\"domain\":\"a\",\"name\":\"append\",\"event\":[1]}}"));
+    v.push(hs("{\"id\":6,\"method\":\"hook\",\"params\":{\"domain\":\"a\",\"name\":\"setnonobj\",\"event\":\"str\"}}"));
+    v.push(hs("{\"id\":7,\"method\":\"tool\",\"params\":{\"name\":\"ctx\",\"input\":{\"i\":1},\"context\":{\"c\":2}}}"));
+    v.push(hs("{\"id\":8,\"method\":\"tool\",\"params\":{\"name\":\"const\"}}"));
+    v.push(hs("{\"id\":9,\"method\":\"tool\",\"params\":{\"name\":\"emit\",\"input\":{\"d\":9}}}"));
+    v.push(hs("{\"id\":10,\"method\":\"command_execute\",\"params\":{\"name\":\"ok\",\"invocation\":{\"a\":1}}}"));
+    return v;
+}
+
+fn s8_lines_b() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":11,\"method\":\"command_execute\",\"params\":{\"name\":\"boom\"}}"));
+    v.push(hs("{\"id\":12,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r9\",\"method\":\"c\"}}"));
+    v.push(hs("{\"id\":13,\"method\":\"artifact_call\",\"params\":{\"providerID\":\"aconst\",\"op\":\"read\"}}"));
+    v.push(hs("{\"id\":14,\"method\":\"artifact_call\",\"params\":{\"providerID\":\"aecho\",\"op\":\"create\",\"input\":{\"k\":\"v\"}}}"));
+    v.push(hs("{\"id\":15,\"method\":\"artifact_call\",\"params\":{\"providerID\":\"arej\",\"op\":\"read\"}}"));
+    v.push(hs("{\"id\":16,\"method\":\"artifact_call\",\"params\":{\"providerID\":\"aboom\",\"op\":\"read\"}}"));
+    v.push(hs("{\"id\":17,\"method\":\"vcs_call\",\"params\":{\"providerID\":\"vconst\",\"op\":\"info\"}}"));
+    v.push(hs("{\"id\":18,\"method\":\"vcs_call\",\"params\":{\"providerID\":\"vrej\",\"op\":\"info\"}}"));
+    v.push(hs("{\"id\":19,\"method\":\"vcs_call\",\"params\":{\"providerID\":\"vboom\",\"op\":\"info\"}}"));
+    v.push(hs("{\"id\":20,\"method\":\"worktree_call\",\"params\":{\"providerID\":\"wconst\",\"op\":\"list\"}}"));
+    return v;
+}
+
+fn s8_lines_c() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":21,\"method\":\"emit_event\",\"params\":{\"event\":{\"e\":1}}}"));
+    v.push(hs("{\"id\":22,\"method\":\"ping\"}"));
+    v.push(hs("{\"id\":23,\"method\":\"dispose\"}"));
+    v.push(hs("{\"id\":24,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r9\",\"method\":\"c\"}}"));
+    v.push(hs("{\"id\":25,\"method\":\"load\",\"params\":{\"state\":{\"model\":{\"models\":{}}}}}"));
+    return v;
+}
+
+fn s8_lines() -> Vec<Str> {
+    let v: Vec<Str> = s8_lines_a();
+    v = push_lines(v, s8_lines_b());
+    v = push_lines(v, s8_lines_c());
+    return v;
+}
+
+// ---- S9: load/event/dispose host calls + const transforms ----
+
+fn s9_plugin() -> PdkPlugin {
+    let p: PdkPlugin = psdk_default_plugin(hs("s9"));
+    p.cbs.on_load = PdkLoadKind::LkEmitEvent(hs("r9"), hs("loaded"));
+    p.cbs.transforms = PdkTransformsKind::TrConst(bx(jo1(jf("t", jb(true)))));
+    let rpcs: Vec<PdkRpc> = Vec::new();
+    rpcs.push(PdkRpc { id: hs("r9"), methods: strs1("state") });
+    p.regs.cr.rpcs = rpcs;
+    let methods: Vec<PdkRpcMethod> = Vec::new();
+    methods.push(PdkRpcMethod { method: hs("state"), kind: PdkRpcKind::RkState });
+    p.regs.ma.rpc_methods = methods;
+    p.cbs.on_rpc_default = false;
+    p.cbs.on_event = PdkEventKind::EkCallHost(hs("evhost"), bx(jnull()));
+    p.cbs.on_dispose = PdkDisposeKind::DkCallHost(hs("dhost"), bx(jnull()));
+    return p;
+}
+
+fn s9_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(hs("{\"id\":1,\"method\":\"load\",\"params\":{\"path\":\"/p\"}}"));
+    v.push(hs("{\"id\":2,\"method\":\"emit_event\",\"params\":{\"event\":{\"e\":2}}}"));
+    v.push(hs("{\"reverse_id\":1,\"error\":\"ev denied\"}"));
+    v.push(hs("{\"id\":3,\"method\":\"rpc_call\",\"params\":{\"rpcID\":\"r9\",\"method\":\"state\"}}"));
+    v.push(hs("{\"id\":4,\"method\":\"dispose\"}"));
+    v.push(hs("{\"reverse_id\":2,\"result\":1}"));
+    v.push(hs("{\"id\":5,\"method\":\"ping\"}"));
+    return v;
+}

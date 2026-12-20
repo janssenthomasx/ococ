@@ -1,0 +1,4 @@
+name = "plugin_sdk"
+deps = ["str_util", "json"]
+entry = "src/plugin_sdk.sla"
+oracle = "lib/plugin_sdk.ml (+ lib/json.ml)"

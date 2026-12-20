@@ -1,0 +1,2535 @@
+// Plugin_sdk -- SLA port of lib/plugin_sdk.ml (OCaml plugin
+// SDK: NDJSON protocol server face -- hook/tool/command/rpc/
+// artifact/vcs/worktree provider registration and dispatch,
+// rpc_error type face, base64 codec, Plugin_transform
+// snapshot face -- plus the TUI plugin face).
+//
+// Behavior equivalence notes:
+//   - Json.t maps to the json crate's JsonT (Number keeps its
+//     source text); frames parse with jsonm_parse and print
+//     with jsonm_to_string, the json crate's port of
+//     lib/json.ml parse/to_string (JSONC comments, trailing
+//     commas, dedup first-order/last-value, depth 512).
+//   - IO is modeled as injected inbound lines plus a
+//     collected outbound line list (GAPS.md G180): emit
+//     appends Json.to_string frame text, serve loops consume
+//     lines exactly like input_line stdin (EOF ends, a bad
+//     JSON line ends serve_server but not serve_tui -- see
+//     the loop ports below).
+//   - Registries (hooks/tools/commands/rpcs/providers) are
+//     descriptor enums (GAPS.md G181, G53/G54 caliber): run
+//     callbacks become kind enums whose scripted behavior the
+//     oracle's real closures mirror; callback counters and
+//     last-event/invocation state live on PdkServer.
+//   - OCaml exceptions raised by scripted callbacks are a
+//     Raise arm carrying the Printexc.to_string text
+//     (GAPS.md G182): the rpc dispatch recovers them as
+//     rpc.internal, the server loop recovers them as
+//     reply_error, serve_tui lets them halt the loop (the
+//     oracle process dies; stdout is the compared surface).
+//   - The module-global stashed queue / next_reverse_id of
+//     call_host become per-server state initialized empty/1
+//     (GAPS.md G183); each differential scenario runs a fresh
+//     oracle process, matching a fresh PdkServer.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+// ---- small helpers ----
+
+fn psdk_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn psdk_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn psdk_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+// string_of_int for i64 (decimal, OCaml spelling).
+fn psdk_i64_str(v: i64) -> Str {
+    if v == 0 { return psdk_s("0"); };
+    let neg: bool = v < 0;
+    let n: u64 = if neg { (0 - v) as u64 } else { v as u64 };
+    let digits: Vec<u8> = Vec::new();
+    let m: u64 = n;
+    while m > 0 {
+        digits.push((48 + (m % 10) as i64) as u8);
+        m = m / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn psdk_hex_digit(n: i64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (87 + n) as u8;
+}
+
+// Lowercase hex of a byte string (scripted artifact behavior).
+fn psdk_hex(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        out.push(psdk_hex_digit(b >> 4));
+        out.push(psdk_hex_digit(b & 15));
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn psdk_strs_mem(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---- JsonT helpers (lib/json.ml faces used by plugin_sdk) ----
+
+fn psdk_field(key: Str, value: JsonT) -> JsonTField {
+    return JsonTField { key: key, value: value };
+}
+
+fn psdk_sfield(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: psdk_s(key), value: value };
+}
+
+fn psdk_obj(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+
+fn psdk_obj0() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    return JsonT::JObject(fields);
+}
+
+fn psdk_str(v: Str) -> JsonT {
+    return JsonT::JString(v);
+}
+
+fn psdk_sstr(v: string) -> JsonT {
+    return JsonT::JString(psdk_s(v));
+}
+
+fn psdk_strings_json(values: &Vec<Str>) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        items.push(JsonT::JString(values[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+// JsonT boxes: descriptor payloads and server JsonT state
+// ride as JSON text (Str, "" = absent) so aggregate copies
+// stay shallow: a by-value JsonT (or Str) field copy
+// inlines a recursive deep copy and blows the per-function
+// instruction limit. Unboxing parses the text back; the
+// texts are produced by jsonm_to_string, whose parse is
+// the identity on JsonT values.
+fn psdk_box(v: JsonT) -> Str {
+    return jsonm_to_string(&v);
+}
+
+fn psdk_unbox(b: Str) -> JsonT {
+    if b.len == 0 { return JsonT::JNull; };
+    let parsed: Option<JsonT> = jsonm_parse(b);
+    return match parsed {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+// Json.find (first match wins, non-object -> None).
+fn psdk_find(name: Str, json: &JsonT) -> Option<JsonT> {
+    return json_find(name, json);
+}
+
+fn psdk_find_s(name: string, json: &JsonT) -> Option<JsonT> {
+    return json_find(psdk_s(name), json);
+}
+
+// string_field: Some s only for a String field.
+fn psdk_string_field(name: Str, json: &JsonT) -> Option<Str> {
+    let found: Option<JsonT> = psdk_find(name, json);
+    return match found {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { Some(s) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn psdk_string_field_s(name: string, json: &JsonT) -> Option<Str> {
+    return psdk_string_field(psdk_s(name), json);
+}
+
+fn psdk_find_or(name: string, json: &JsonT, fallback: JsonT) -> JsonT {
+    let found: Option<JsonT> = psdk_find_s(name, json);
+    return match found {
+        Some(v) => { v },
+        None => { fallback }
+    };
+}
+
+// Index of the first field with key, or -1.
+fn psdk_field_index(fields: &Vec<JsonTField>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// ---- exceptions (Printexc.to_string surface) ----
+
+enum PdkExn {
+    ExnFailure(Str),
+    ExnNotFound,
+    ExnInvalidArg(Str),
+}
+
+// String.escaped: \" \\ \n \r \t \b named; other bytes
+// outside 32..126 as \ddd decimal (probed: \031 \127 \255).
+fn psdk_escaped(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 { out.push(92); out.push(34); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else if b == 10 { out.push(92); out.push(110); }
+        else if b == 13 { out.push(92); out.push(114); }
+        else if b == 9 { out.push(92); out.push(116); }
+        else if b == 8 { out.push(92); out.push(98); }
+        else if b >= 32 && b <= 126 { out.push(b as u8); }
+        else {
+            out.push(92);
+            out.push((48 + b / 100) as u8);
+            out.push((48 + (b / 10) % 10) as u8);
+            out.push((48 + b % 10) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn psdk_exn_text(e: PdkExn) -> Str {
+    return match e {
+        PdkExn::ExnFailure(m) => {
+            psdk_cat3(psdk_s("Failure(\""), psdk_escaped(m), psdk_s("\")"))
+        },
+        PdkExn::ExnNotFound => { psdk_s("Not_found") },
+        PdkExn::ExnInvalidArg(m) => {
+            psdk_cat3(psdk_s("Invalid_argument(\""), psdk_escaped(m), psdk_s("\")"))
+        }
+    };
+}
+
+// ---- result faces: Ok / Error(string) / raised exn text ----
+
+enum PdkResJson {
+    RjOk(JsonT),
+    RjErr(Str),
+    RjRaise(Str),
+}
+
+enum PdkResUnit {
+    RuOk,
+    RuErr(Str),
+    RuRaise(Str),
+}
+
+struct PdkRpcError {
+    type_: Str,
+    message: Str,
+    data: Str,
+}
+
+fn psdk_rpc_error(type_: Str, message: Str, data: Str) -> PdkRpcError {
+    return PdkRpcError { type_: type_, message: message, data: data };
+}
+
+enum PdkResRpc {
+    RrOk(JsonT),
+    RrErr(PdkRpcError),
+    RrRaise(Str),
+}
+
+// handle outcome: completed, or an exception escaped handle
+// (the serve loop replies Printexc.to_string).
+enum PdkHandleRes {
+    HOk,
+    HRaise(Str),
+}
+
+// ---- base64 (artifact file bytes on the wire) ----
+
+fn psdk_b64_alphabet_at(i: i64) -> u8 {
+    let alpha: Str = psdk_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    return str_byte(alpha, i as u64) as u8;
+}
+
+fn psdk_b64_byte_at(text: Str, index: i64, offset: i64) -> i64 {
+    if index + offset < (text.len as i64) {
+        return str_byte(text, (index + offset) as u64);
+    };
+    return 0;
+}
+
+fn psdk_base64_encode(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let index: i64 = 0;
+    let n: i64 = text.len as i64;
+    while index < n {
+        let triple: i64 = (psdk_b64_byte_at(text, index, 0) << 16)
+            | (psdk_b64_byte_at(text, index, 1) << 8)
+            | psdk_b64_byte_at(text, index, 2);
+        let remaining: i64 = n - index;
+        out.push(psdk_b64_alphabet_at((triple >> 18) & 63));
+        out.push(psdk_b64_alphabet_at((triple >> 12) & 63));
+        if remaining > 1 {
+            out.push(psdk_b64_alphabet_at((triple >> 6) & 63));
+        } else {
+            out.push(61);
+        };
+        if remaining > 2 {
+            out.push(psdk_b64_alphabet_at(triple & 63));
+        } else {
+            out.push(61);
+        };
+        index = index + 3;
+    }
+    return str_from_vec(out);
+}
+
+// String.index_opt alphabet c, or 0 (every non-alphabet byte,
+// '=' included, counts 0).
+fn psdk_b64_value(c: i64) -> i64 {
+    let alpha: Str = psdk_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let i: u64 = 0;
+    while i < alpha.len {
+        if str_byte(alpha, i) == c { return i as i64; };
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn psdk_base64_decode(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let index: i64 = 0;
+    let n: i64 = text.len as i64;
+    while index + 3 < n {
+        let triple: i64 = (psdk_b64_value(str_byte(text, index as u64)) << 18)
+            | (psdk_b64_value(str_byte(text, (index + 1) as u64)) << 12)
+            | (psdk_b64_value(str_byte(text, (index + 2) as u64)) << 6)
+            | psdk_b64_value(str_byte(text, (index + 3) as u64));
+        out.push(((triple >> 16) & 255) as u8);
+        if str_byte(text, (index + 2) as u64) != 61 {
+            out.push(((triple >> 8) & 255) as u8);
+        };
+        if str_byte(text, (index + 3) as u64) != 61 {
+            out.push((triple & 255) as u8);
+        };
+        index = index + 4;
+    }
+    return str_from_vec(out);
+}
+
+// ---- int_of_string_opt mirror (abortAfterMs) ----
+
+fn psdk_digit_value(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return 0 - 1;
+}
+
+struct PdkIntScan {
+    ok: bool,
+    neg: bool,
+    base: i64,
+    start: i64,
+}
+
+fn psdk_int_scan_head(text: Str) -> PdkIntScan {
+    let n: i64 = text.len as i64;
+    let bad: PdkIntScan = PdkIntScan { ok: false, neg: false, base: 10, start: 0 };
+    if n == 0 { return bad; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    let c0: i64 = str_byte(text, 0);
+    if c0 == 43 { i = 1; } else if c0 == 45 { i = 1; neg = true; };
+    if i >= n { return bad; };
+    let base: i64 = 10;
+    let start: i64 = i;
+    if str_byte(text, i as u64) == 48 && i + 1 < n {
+        let p: i64 = str_byte(text, (i + 1) as u64);
+        if p == 120 || p == 88 { base = 16; start = i + 2; }
+        else if p == 111 || p == 79 { base = 8; start = i + 2; }
+        else if p == 98 || p == 66 { base = 2; start = i + 2; };
+    };
+    if start >= n { return bad; };
+    let d0: i64 = psdk_digit_value(str_byte(text, start as u64));
+    if d0 < 0 || d0 >= base { return bad; };
+    return PdkIntScan { ok: true, neg: neg, base: base, start: start };
+}
+
+// Decimal magnitude with the 63-bit limit (overflow -> None).
+fn psdk_int_decimal(text: Str, scan: PdkIntScan) -> Option<i64> {
+    let limit: u64 = if scan.neg { 4611686018427387904 } else { 4611686018427387903 };
+    let acc: u64 = 0;
+    let i: i64 = scan.start;
+    let n: i64 = text.len as i64;
+    while i < n {
+        let c: i64 = str_byte(text, i as u64);
+        if c == 95 {
+            i = i + 1;
+        } else {
+            let d: i64 = psdk_digit_value(c);
+            if d < 0 || d >= 10 { return None; };
+            if acc > (limit - (d as u64)) / 10 { return None; };
+            acc = acc * 10 + (d as u64);
+            i = i + 1;
+        };
+    }
+    if scan.neg {
+        if acc == 4611686018427387904 { return Some(0 - 4611686018427387904); };
+        return Some(0 - (acc as i64));
+    };
+    return Some(acc as i64);
+}
+
+// Non-decimal: magnitude must stay below 2^63 (probed:
+// 0x7fff.. -> -1, 0x8000.. -> None); the magnitude then
+// reinterprets as signed 63-bit and negation wraps
+// (0x4000.. -> -2^62, -0x4000.. -> -2^62).
+fn psdk_int_based(text: Str, scan: PdkIntScan) -> Option<i64> {
+    let limit: u64 = 9223372036854775807;
+    let acc: u64 = 0;
+    let i: i64 = scan.start;
+    let n: i64 = text.len as i64;
+    while i < n {
+        let c: i64 = str_byte(text, i as u64);
+        if c == 95 {
+            i = i + 1;
+        } else {
+            let d: i64 = psdk_digit_value(c);
+            if d < 0 || d >= scan.base { return None; };
+            if acc > (limit - (d as u64)) / (scan.base as u64) { return None; };
+            acc = acc * (scan.base as u64) + (d as u64);
+            i = i + 1;
+        };
+    }
+    let signed: i64 = if acc >= 4611686018427387904 {
+        (acc as i64) - 9223372036854775807 - 1
+    } else {
+        acc as i64
+    };
+    if scan.neg {
+        if signed == (0 - 4611686018427387904) { return Some(signed); };
+        return Some(0 - signed);
+    };
+    return Some(signed);
+}
+
+fn psdk_int_of_string_opt(text: Str) -> Option<i64> {
+    let scan: PdkIntScan = psdk_int_scan_head(text);
+    if !scan.ok { return None; };
+    if scan.base == 10 { return psdk_int_decimal(text, scan); };
+    return psdk_int_based(text, scan);
+}
+
+// ---- snapshot_of_seed (transform snapshot for a seed state) ----
+
+// values: Object -> field values in order; Array -> items;
+// anything else -> [].
+fn psdk_seed_values_obj(fs: &Vec<JsonTField>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fs) {
+        out.push(json_t_clone(&fs[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn psdk_seed_values_arr(its: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(its) {
+        out.push(json_t_clone(&its[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn psdk_seed_values(json: &JsonT) -> Vec<JsonT> {
+    return match json {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            psdk_seed_values_obj(&fs)
+        },
+        JsonT::JArray(items) => {
+            let its: Vec<JsonT> = items;
+            psdk_seed_values_arr(&its)
+        },
+        _ => { Vec::new() }
+    };
+}
+
+// field name json = find or Object [].
+fn psdk_seed_field(name: string, json: &JsonT) -> JsonT {
+    return psdk_find_or(name, json, psdk_obj0());
+}
+
+fn psdk_seed_agent(agent: &JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    let agents: JsonT = psdk_seed_field("agents", agent);
+    fields.push(psdk_sfield("agents", JsonT::JArray(psdk_seed_values(&agents))));
+    let dflt: Option<JsonT> = psdk_find_s("default", agent);
+    match dflt {
+        Some(v) => { fields.push(psdk_sfield("default", v)); },
+        None => {}
+    };
+    return psdk_obj(fields);
+}
+
+fn psdk_seed_command_one(command: &JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("name", psdk_seed_field("name", command)));
+    let desc: Option<JsonT> = psdk_find_s("description", command);
+    match desc {
+        Some(v) => { fields.push(psdk_sfield("description", v)); },
+        None => {}
+    };
+    return psdk_obj(fields);
+}
+
+fn psdk_seed_commands(state: &JsonT) -> JsonT {
+    let raw: JsonT = psdk_seed_field("command", state);
+    let values: Vec<JsonT> = psdk_seed_values(&raw);
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        items.push(psdk_seed_command_one(&values[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn psdk_seed_provider_one(record: &JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("provider", psdk_seed_field("provider", record)));
+    let models: JsonT = psdk_seed_field("models", record);
+    fields.push(psdk_sfield("models", JsonT::JArray(psdk_seed_values(&models))));
+    let conn: Option<JsonT> = psdk_find_s("sourceConnection", record);
+    match conn {
+        Some(v) => { fields.push(psdk_sfield("sourceConnection", v)); },
+        None => {}
+    };
+    return psdk_obj(fields);
+}
+
+fn psdk_seed_providers(state: &JsonT) -> JsonT {
+    let raw: JsonT = psdk_seed_field("provider", state);
+    let values: Vec<JsonT> = psdk_seed_values(&raw);
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        items.push(psdk_seed_provider_one(&values[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn psdk_seed_model_fields(models: &JsonT) -> Vec<JsonTField> {
+    return match models {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            psdk_seed_model_fields_of(&fs)
+        },
+        _ => { Vec::new() }
+    };
+}
+
+fn psdk_seed_model_fields_of(fs: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fs) {
+        out.push(psdk_field(fs[i].key,
+            JsonT::JArray(psdk_seed_values(&fs[i].value))));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn psdk_seed_model(model: &JsonT) -> JsonT {
+    let models: JsonT = psdk_seed_field("models", model);
+    let model_fields: Vec<JsonTField> = psdk_seed_model_fields(&models);
+    let out: Vec<JsonTField> = Vec::new();
+    out.push(psdk_sfield("models", psdk_obj(model_fields)));
+    let dflt: Option<JsonT> = psdk_find_s("defaultModel", model);
+    match dflt {
+        Some(v) => { out.push(psdk_sfield("defaultModel", v)); },
+        None => {}
+    };
+    return psdk_obj(out);
+}
+
+fn psdk_snapshot_fields_a(state: &JsonT) -> Vec<JsonTField> {
+    let agent: JsonT = psdk_seed_field("agent", state);
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("agent", psdk_seed_agent(&agent)));
+    fields.push(psdk_sfield("command", psdk_seed_commands(state)));
+    return fields;
+}
+
+fn psdk_snapshot_fields_b(state: &JsonT, fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let model: JsonT = psdk_seed_field("model", state);
+    fields.push(psdk_sfield("provider", psdk_seed_providers(state)));
+    fields.push(psdk_sfield("model", psdk_seed_model(&model)));
+    return fields;
+}
+
+fn psdk_snapshot_of_seed_of(seed_text: Str) -> JsonT {
+    let state: JsonT = psdk_unbox(seed_text);
+    return psdk_snapshot_of_seed(&state);
+}
+
+fn psdk_snapshot_of_seed(state: &JsonT) -> JsonT {
+    return psdk_obj(psdk_snapshot_fields_b(state, psdk_snapshot_fields_a(state)));
+}
+
+// ---- descriptor registries (G181: callbacks as kind enums) ----
+
+enum PdkHookKind {
+    HkIdentity,
+    HkReject(Str),
+    HkSetField(Str, Str),
+    HkDropField(Str),
+    HkAppendField(Str, Str),
+    HkCountField(Str),
+    HkEchoFieldTo(Str, Str),
+    HkCallHost(Str, Str),
+    HkEmitEvent(Str, Str),
+    HkRaise(PdkExn),
+}
+
+struct PdkHook {
+    domain: Str,
+    name: Str,
+    provider_id: Option<Str>,
+    kind: PdkHookKind,
+}
+
+enum PdkToolKind {
+    TkConst(Str),
+    TkInput,
+    TkContext,
+    TkMerge,
+    TkInputField(Str),
+    TkCallHost(Str, Str),
+    TkEmitEvent(Str, Str),
+    TkReject(Str),
+    TkRaise(PdkExn),
+}
+
+struct PdkTool {
+    name: Str,
+    description: Str,
+    input: Str,
+    kind: PdkToolKind,
+}
+
+enum PdkCommandKind {
+    CkOk,
+    CkCallHost(Str, Str),
+    CkEmitEvent(Str, Str),
+    CkReject(Str),
+    CkRaise(PdkExn),
+}
+
+struct PdkCommand {
+    name: Str,
+    description: Option<Str>,
+    kind: PdkCommandKind,
+}
+
+enum PdkRpcKind {
+    RkConst(Str),
+    RkEcho,
+    RkFail(PdkRpcError),
+    RkState,
+    RkCallHost(Str, Str),
+    RkEmitEvent(Str, Str),
+    RkRaise(PdkExn),
+}
+
+struct PdkRpcMethod {
+    method: Str,
+    kind: PdkRpcKind,
+}
+
+struct PdkRpc {
+    id: Str,
+    methods: Vec<Str>,
+}
+
+enum PdkArtifactKind {
+    AkConst(Str),
+    AkEchoInput,
+    AkOpEcho,
+    AkB64DecodeField(Str),
+    AkCallHost(Str, Str),
+    AkReject(Str),
+    AkRaise(PdkExn),
+}
+
+struct PdkArtifactProvider {
+    id: Str,
+    name: Str,
+    capabilities: Vec<Str>,
+    audiences: Vec<Str>,
+    default_audience: Str,
+    prompt: Str,
+    has_read: bool,
+    kind: PdkArtifactKind,
+}
+
+enum PdkCallbackKind {
+    CbConst(Str),
+    CbEcho,
+    CbCost(i64, Str),
+    CbCallHost(Str, Str),
+    CbReject(Str),
+    CbRaise(PdkExn),
+}
+
+struct PdkCallbackProvider {
+    id: Str,
+    name: Option<Str>,
+    has_init: bool,
+    has_base: bool,
+    kind: PdkCallbackKind,
+}
+
+enum PdkLoadKind {
+    LkDefault,
+    LkOk,
+    LkSeed,
+    LkCallHost(Str, Str),
+    LkSeedCallHost(Str, Str),
+    LkEmitEvent(Str, Str),
+    LkReject(Str),
+    LkRaise(PdkExn),
+}
+
+enum PdkTransformsKind {
+    TrEmpty,
+    TrConst(Str),
+    TrSnapshot,
+    TrSeedRaw,
+    TrRaise(PdkExn),
+}
+
+enum PdkEventKind {
+    EkIgnore,
+    EkCount,
+    EkEmit(Str, Str),
+    EkCallHost(Str, Str),
+    EkRaise(PdkExn),
+}
+
+enum PdkDisposeKind {
+    DkIgnore,
+    DkCount,
+    DkEmit(Str, Str),
+    DkCallHost(Str, Str),
+    DkRaise(PdkExn),
+}
+
+struct PdkRegsHT {
+    hooks: Vec<PdkHook>,
+    tools: Vec<PdkTool>,
+}
+
+struct PdkRegsCR {
+    commands: Vec<PdkCommand>,
+    rpcs: Vec<PdkRpc>,
+}
+
+struct PdkRegsMA {
+    rpc_methods: Vec<PdkRpcMethod>,
+    artifact_providers: Vec<PdkArtifactProvider>,
+}
+
+struct PdkRegsVW {
+    vcs_providers: Vec<PdkCallbackProvider>,
+    worktree_providers: Vec<PdkCallbackProvider>,
+}
+
+struct PdkRegs {
+    ht: PdkRegsHT,
+    cr: PdkRegsCR,
+    ma: PdkRegsMA,
+    vw: PdkRegsVW,
+}
+
+struct PdkCbs {
+    transforms: PdkTransformsKind,
+    artifact_default: Option<Str>,
+    vcs_default: Option<Str>,
+    worktree_default: Option<Str>,
+    on_load: PdkLoadKind,
+    on_rpc_default: bool,
+    on_event: PdkEventKind,
+    on_dispose: PdkDisposeKind,
+}
+
+struct PdkPlugin {
+    id: Str,
+    regs: PdkRegs,
+    cbs: PdkCbs,
+}
+
+// default_server: empty registries, transforms Object [],
+// on_load Ok, on_rpc rpc.internal "RPC call failed".
+// Field values come from tiny helpers: a 16-field literal
+// with inline Vec::new()/enum constructions exceeds the
+// per-function instruction limit.
+fn psdk_no_hooks() -> Vec<PdkHook> { return Vec::new(); }
+fn psdk_no_tools() -> Vec<PdkTool> { return Vec::new(); }
+fn psdk_no_commands() -> Vec<PdkCommand> { return Vec::new(); }
+fn psdk_no_rpcs() -> Vec<PdkRpc> { return Vec::new(); }
+fn psdk_no_rpc_methods() -> Vec<PdkRpcMethod> { return Vec::new(); }
+fn psdk_no_artifacts() -> Vec<PdkArtifactProvider> { return Vec::new(); }
+fn psdk_no_callbacks() -> Vec<PdkCallbackProvider> { return Vec::new(); }
+fn psdk_tr_empty() -> PdkTransformsKind { return PdkTransformsKind::TrEmpty; }
+fn psdk_lk_default() -> PdkLoadKind { return PdkLoadKind::LkDefault; }
+fn psdk_ek_ignore() -> PdkEventKind { return PdkEventKind::EkIgnore; }
+fn psdk_dk_ignore() -> PdkDisposeKind { return PdkDisposeKind::DkIgnore; }
+fn psdk_no_str() -> Option<Str> { return None; }
+
+fn psdk_no_regs_ht() -> PdkRegsHT {
+    return PdkRegsHT { hooks: Vec::new(), tools: Vec::new() };
+}
+
+fn psdk_no_regs_cr() -> PdkRegsCR {
+    return PdkRegsCR { commands: Vec::new(), rpcs: Vec::new() };
+}
+
+fn psdk_no_regs_ma() -> PdkRegsMA {
+    return PdkRegsMA { rpc_methods: Vec::new(), artifact_providers: Vec::new() };
+}
+
+fn psdk_no_regs_vw() -> PdkRegsVW {
+    return PdkRegsVW { vcs_providers: Vec::new(), worktree_providers: Vec::new() };
+}
+
+fn psdk_no_regs() -> PdkRegs {
+    return PdkRegs {
+        ht: psdk_no_regs_ht(),
+        cr: psdk_no_regs_cr(),
+        ma: psdk_no_regs_ma(),
+        vw: psdk_no_regs_vw(),
+    };
+}
+
+fn psdk_default_cbs() -> PdkCbs {
+    return PdkCbs {
+        transforms: PdkTransformsKind::TrEmpty,
+        artifact_default: None,
+        vcs_default: None,
+        worktree_default: None,
+        on_load: PdkLoadKind::LkDefault,
+        on_rpc_default: true,
+        on_event: PdkEventKind::EkIgnore,
+        on_dispose: PdkDisposeKind::DkIgnore,
+    };
+}
+
+fn psdk_default_plugin(id: Str) -> PdkPlugin {
+    return PdkPlugin {
+        id: id,
+        regs: psdk_no_regs(),
+        cbs: psdk_default_cbs(),
+    };
+}
+
+// ---- server state (G180/G183: injected IO, per-server stash) ----
+
+struct PdkIo {
+    stash: Vec<Str>,
+    stash_head: i64,
+    next_reverse_id: i64,
+    inbound: Vec<Str>,
+    in_cursor: i64,
+    outbound: Vec<Str>,
+}
+
+struct PdkState {
+    disposed: bool,
+    seed: Str,
+    last_event: Str,
+    last_invocation: Str,
+    hook_calls: i64,
+    tool_calls: i64,
+    command_calls: i64,
+    rpc_calls: i64,
+    load_calls: i64,
+    event_calls: i64,
+    dispose_calls: i64,
+    artifact_calls: i64,
+    callback_calls: i64,
+}
+
+struct PdkServer {
+    plugin: PdkPlugin,
+    io: PdkIo,
+    st: PdkState,
+}
+
+fn psdk_io_new(inbound: Vec<Str>) -> PdkIo {
+    return PdkIo {
+        stash: Vec::new(),
+        stash_head: 0,
+        next_reverse_id: 1,
+        inbound: inbound,
+        in_cursor: 0,
+        outbound: Vec::new(),
+    };
+}
+
+fn psdk_state_new() -> PdkState {
+    return PdkState {
+        disposed: false,
+        seed: psdk_box(psdk_obj0()),
+        last_event: psdk_box(JsonT::JNull),
+        last_invocation: psdk_box(JsonT::JNull),
+        hook_calls: 0,
+        tool_calls: 0,
+        command_calls: 0,
+        rpc_calls: 0,
+        load_calls: 0,
+        event_calls: 0,
+        dispose_calls: 0,
+        artifact_calls: 0,
+        callback_calls: 0,
+    };
+}
+
+fn psdk_server_shell(inbound: Vec<Str>) -> PdkServer {
+    return PdkServer {
+        plugin: psdk_default_plugin(psdk_s("")),
+        io: psdk_io_new(inbound),
+        st: psdk_state_new(),
+    };
+}
+
+fn psdk_server_fill_regs(srv: &PdkServer, plugin: &PdkPlugin) {
+    srv.plugin.id = plugin.id;
+    srv.plugin.regs = plugin.regs;
+}
+
+fn psdk_server_fill_cbs(srv: &PdkServer, plugin: &PdkPlugin) {
+    srv.plugin.cbs = plugin.cbs;
+}
+
+fn psdk_server_new(plugin: PdkPlugin, inbound: Vec<Str>) -> PdkServer {
+    let srv: PdkServer = psdk_server_shell(inbound);
+    psdk_server_fill_regs(&srv, &plugin);
+    psdk_server_fill_cbs(&srv, &plugin);
+    return srv;
+}
+
+fn psdk_read_line(srv: &PdkServer) -> Option<Str> {
+    if srv.io.in_cursor >= len(srv.io.inbound) { return None; };
+    let line: Str = srv.io.inbound[srv.io.in_cursor];
+    srv.io.in_cursor = srv.io.in_cursor + 1;
+    return Some(line);
+}
+
+// emit: output_string stdout (Json.to_string json ^ "\n").
+fn psdk_emit(srv: &PdkServer, json: &JsonT) {
+    srv.io.outbound.push(jsonm_to_string(json));
+}
+
+fn psdk_reply(srv: &PdkServer, id: &JsonT, result: JsonT) {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("id", json_t_clone(id)));
+    fields.push(psdk_sfield("result", result));
+    let frame: JsonT = psdk_obj(fields);
+    psdk_emit(srv, &frame);
+}
+
+fn psdk_reply_error(srv: &PdkServer, id: &JsonT, message: Str) {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("id", json_t_clone(id)));
+    fields.push(psdk_sfield("error", psdk_str(message)));
+    let frame: JsonT = psdk_obj(fields);
+    psdk_emit(srv, &frame);
+}
+
+fn psdk_rpc_event_fields_a(rpc_id: Str, name: Str) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("event", psdk_sstr("rpc.event")));
+    fields.push(psdk_sfield("rpcID", psdk_str(rpc_id)));
+    fields.push(psdk_sfield("name", psdk_str(name)));
+    return fields;
+}
+
+fn psdk_rpc_event_frame(rpc_id: Str, name: Str, data: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = psdk_rpc_event_fields_a(rpc_id, name);
+    fields.push(psdk_sfield("type", psdk_str(
+        psdk_cat3(psdk_cat(psdk_s("rpc."), rpc_id), psdk_s("."), name))));
+    fields.push(psdk_sfield("data", data));
+    return psdk_obj(fields);
+}
+
+fn psdk_emit_rpc_event(srv: &PdkServer, rpc_id: Str, name: Str, data: JsonT) {
+    let frame: JsonT = psdk_rpc_event_frame(rpc_id, name, data);
+    psdk_emit(srv, &frame);
+}
+
+// ---- call_host (reverse RPC into the host) ----
+
+fn psdk_reverse_reply(srv: &PdkServer, id: i64, json: &JsonT) -> PdkResJson {
+    let err: Option<JsonT> = psdk_find_s("error", json);
+    match err {
+        Some(v) => {
+            match v {
+                JsonT::JString(m) => { return PdkResJson::RjErr(m); },
+                _ => {}
+            }
+        },
+        None => {}
+    };
+    let result: Option<JsonT> = psdk_find_s("result", json);
+    return match result {
+        Some(v) => { PdkResJson::RjOk(v) },
+        None => { PdkResJson::RjOk(JsonT::JNull) }
+    };
+}
+
+fn psdk_is_reverse_reply(id: i64, json: &JsonT) -> bool {
+    let found: Option<JsonT> = psdk_find_s("reverse_id", json);
+    return match found {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(t) => { str_equal(t, psdk_i64_str(id)) },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn psdk_call_host_await(srv: &PdkServer, id: i64) -> PdkResJson {
+    let done: bool = false;
+    let out: PdkResJson = PdkResJson::RjErr(psdk_s("host closed"));
+    while !done {
+        let line: Option<Str> = psdk_read_line(srv);
+        match line {
+            None => { done = true; },
+            Some(text) => {
+                let parsed: Option<JsonT> = jsonm_parse(text);
+                match parsed {
+                    Some(json) => {
+                        if psdk_is_reverse_reply(id, &json) {
+                            out = psdk_reverse_reply(srv, id, &json);
+                            done = true;
+                        } else {
+                            srv.io.stash.push(jsonm_to_string(&json));
+                        };
+                    },
+                    None => {}
+                };
+            }
+        };
+    }
+    return out;
+}
+
+fn psdk_call_host(srv: &PdkServer, method: Str, params: JsonT) -> PdkResJson {
+    let id: i64 = srv.io.next_reverse_id;
+    srv.io.next_reverse_id = id + 1;
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("reverse_id", JsonT::JNumber(psdk_i64_str(id))));
+    fields.push(psdk_sfield("method", psdk_str(method)));
+    fields.push(psdk_sfield("params", params));
+    let frame: JsonT = psdk_obj(fields);
+    psdk_emit(srv, &frame);
+    return psdk_call_host_await(srv, id);
+}
+
+// ---- scripted callback runners (oracle closures mirror) ----
+
+// Set field: replace first match in place, else append;
+// non-object event becomes Object [(key, value)].
+fn psdk_event_set(event: JsonT, key: Str, value: JsonT) -> JsonT {
+    return match event {
+        JsonT::JObject(fields) => {
+            let idx: i64 = psdk_field_index(&fields, key);
+            if idx >= 0 {
+                fields[idx] = psdk_field(key, value);
+            } else {
+                fields.push(psdk_field(key, value));
+            };
+            psdk_obj(fields)
+        },
+        _ => {
+            let fields: Vec<JsonTField> = Vec::new();
+            fields.push(psdk_field(key, value));
+            psdk_obj(fields)
+        }
+    };
+}
+
+fn psdk_event_drop(event: JsonT, key: Str) -> JsonT {
+    return match event {
+        JsonT::JObject(fields) => {
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                if !str_equal(fields[i].key, key) {
+                    out.push(fields[i]);
+                };
+                i = i + 1;
+            }
+            psdk_obj(out)
+        },
+        _ => { event }
+    };
+}
+
+fn psdk_event_append(event: JsonT, key: Str, value: JsonT) -> JsonT {
+    return match event {
+        JsonT::JObject(fields) => {
+            fields.push(psdk_field(key, value));
+            psdk_obj(fields)
+        },
+        _ => {
+            let fields: Vec<JsonTField> = Vec::new();
+            fields.push(psdk_field(key, value));
+            psdk_obj(fields)
+        }
+    };
+}
+
+fn psdk_hook_host(srv: &PdkServer, event: JsonT, method: Str, params: JsonT) -> PdkResJson {
+    let r: PdkResJson = psdk_call_host(srv, method, params);
+    return match r {
+        PdkResJson::RjOk(v) => { PdkResJson::RjOk(psdk_event_set(event, psdk_s("host"), v)) },
+        PdkResJson::RjErr(m) => { PdkResJson::RjErr(m) },
+        PdkResJson::RjRaise(t) => { PdkResJson::RjRaise(t) }
+    };
+}
+
+fn psdk_run_hook(srv: &PdkServer, kind: &PdkHookKind, event: JsonT) -> PdkResJson {
+    srv.st.hook_calls = srv.st.hook_calls + 1;
+    let k: PdkHookKind = kind;
+    return match k {
+        PdkHookKind::HkIdentity => { PdkResJson::RjOk(event) },
+        PdkHookKind::HkReject(m) => { PdkResJson::RjErr(m) },
+        PdkHookKind::HkSetField(key, v) => {
+            PdkResJson::RjOk(psdk_event_set(event, key, psdk_unbox(v)))
+        },
+        _ => { psdk_run_hook_a2(srv, &k, event) }
+    };
+}
+
+fn psdk_run_hook_a2(srv: &PdkServer, kind: &PdkHookKind, event: JsonT) -> PdkResJson {
+    let k: PdkHookKind = kind;
+    return match k {
+        PdkHookKind::HkDropField(key) => { PdkResJson::RjOk(psdk_event_drop(event, key)) },
+        PdkHookKind::HkAppendField(key, v) => {
+            PdkResJson::RjOk(psdk_event_append(event, key, psdk_unbox(v)))
+        },
+        _ => { psdk_run_hook_b(srv, &k, event) }
+    };
+}
+
+fn psdk_run_hook_b(srv: &PdkServer, kind: &PdkHookKind, event: JsonT) -> PdkResJson {
+    let k: PdkHookKind = kind;
+    return match k {
+        PdkHookKind::HkCountField(key) => {
+            PdkResJson::RjOk(psdk_event_set(event, key,
+                JsonT::JNumber(psdk_i64_str(srv.st.hook_calls))))
+        },
+        PdkHookKind::HkEchoFieldTo(src, dst) => {
+            let v: JsonT = psdk_find_or2(src, &event);
+            PdkResJson::RjOk(psdk_event_set(event, dst, v))
+        },
+        _ => { psdk_run_hook_b2(srv, &k, event) }
+    };
+}
+
+fn psdk_run_hook_b2(srv: &PdkServer, kind: &PdkHookKind, event: JsonT) -> PdkResJson {
+    let k: PdkHookKind = kind;
+    return match k {
+        PdkHookKind::HkCallHost(m, p) => {
+            psdk_hook_host(srv, event, m, psdk_unbox(p))
+        },
+        PdkHookKind::HkEmitEvent(r, n) => {
+            psdk_emit_rpc_event(srv, r, n, json_t_clone(&event));
+            PdkResJson::RjOk(event)
+        },
+        PdkHookKind::HkRaise(e) => { PdkResJson::RjRaise(psdk_exn_text_of(&e)) },
+        _ => { PdkResJson::RjOk(event) }
+    };
+}
+
+fn psdk_find_or2(key: Str, json: &JsonT) -> JsonT {
+    let found: Option<JsonT> = psdk_find(key, json);
+    return match found {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+// PdkExn by borrow (match payloads arrive by value in this
+// frontend; clone the message out through a helper).
+fn psdk_exn_text_of(e: &PdkExn) -> Str {
+    return match e {
+        PdkExn::ExnFailure(m) => {
+            psdk_cat3(psdk_s("Failure(\""), psdk_escaped(m), psdk_s("\")"))
+        },
+        PdkExn::ExnNotFound => { psdk_s("Not_found") },
+        PdkExn::ExnInvalidArg(m) => {
+            psdk_cat3(psdk_s("Invalid_argument(\""), psdk_escaped(m), psdk_s("\")"))
+        }
+    };
+}
+
+fn psdk_tool_merge(input: JsonT, context: JsonT) -> JsonT {
+    return match input {
+        JsonT::JObject(a) => {
+            match context {
+                JsonT::JObject(b) => {
+                    let i: i64 = 0;
+                    while i < len(b) {
+                        a.push(b[i]);
+                        i = i + 1;
+                    }
+                    psdk_obj(a)
+                },
+                _ => { psdk_obj(a) }
+            }
+        },
+        _ => { input }
+    };
+}
+
+fn psdk_run_tool(srv: &PdkServer, kind: &PdkToolKind, input: JsonT, context: JsonT) -> PdkResJson {
+    srv.st.tool_calls = srv.st.tool_calls + 1;
+    let k: PdkToolKind = kind;
+    return match k {
+        PdkToolKind::TkConst(v) => { PdkResJson::RjOk(psdk_unbox(v)) },
+        PdkToolKind::TkInput => { PdkResJson::RjOk(input) },
+        PdkToolKind::TkContext => { PdkResJson::RjOk(context) },
+        _ => { psdk_run_tool_b(srv, &k, input, context) }
+    };
+}
+
+fn psdk_run_tool_b(srv: &PdkServer, kind: &PdkToolKind, input: JsonT, context: JsonT) -> PdkResJson {
+    let k: PdkToolKind = kind;
+    return match k {
+        PdkToolKind::TkMerge => { PdkResJson::RjOk(psdk_tool_merge(input, context)) },
+        PdkToolKind::TkInputField(key) => { PdkResJson::RjOk(psdk_find_or2(key, &input)) },
+        PdkToolKind::TkCallHost(m, p) => { psdk_call_host(srv, m, psdk_unbox(p)) },
+        _ => { psdk_run_tool_c(srv, &k, input) }
+    };
+}
+
+fn psdk_run_tool_c(srv: &PdkServer, kind: &PdkToolKind, input: JsonT) -> PdkResJson {
+    let k: PdkToolKind = kind;
+    return match k {
+        PdkToolKind::TkEmitEvent(r, n) => {
+            psdk_emit_rpc_event(srv, r, n, json_t_clone(&input));
+            PdkResJson::RjOk(input)
+        },
+        PdkToolKind::TkReject(m) => { PdkResJson::RjErr(m) },
+        PdkToolKind::TkRaise(e) => { PdkResJson::RjRaise(psdk_exn_text_of(&e)) },
+        _ => { PdkResJson::RjOk(input) }
+    };
+}
+
+fn psdk_run_command(srv: &PdkServer, kind: &PdkCommandKind, invocation: JsonT) -> PdkResUnit {
+    srv.st.command_calls = srv.st.command_calls + 1;
+    srv.st.last_invocation = jsonm_to_string(&invocation);
+    let k: PdkCommandKind = kind;
+    return match k {
+        PdkCommandKind::CkOk => { PdkResUnit::RuOk },
+        PdkCommandKind::CkCallHost(m, p) => {
+            psdk_unit_of_host(psdk_call_host(srv, m, psdk_unbox(p)))
+        },
+        PdkCommandKind::CkEmitEvent(r, n) => {
+            psdk_emit_rpc_event(srv, r, n, invocation);
+            PdkResUnit::RuOk
+        },
+        PdkCommandKind::CkReject(m) => { PdkResUnit::RuErr(m) },
+        PdkCommandKind::CkRaise(e) => { PdkResUnit::RuRaise(psdk_exn_text_of(&e)) }
+    };
+}
+
+fn psdk_unit_of_host(r: PdkResJson) -> PdkResUnit {
+    return match r {
+        PdkResJson::RjOk(v) => { PdkResUnit::RuOk },
+        PdkResJson::RjErr(m) => { PdkResUnit::RuErr(m) },
+        PdkResJson::RjRaise(t) => { PdkResUnit::RuRaise(t) }
+    };
+}
+
+fn psdk_artifact_b64(field: Str, input: &JsonT) -> PdkResJson {
+    let found: Option<JsonT> = psdk_find(field, input);
+    let text: Option<Str> = match found {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { Some(s) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+    return match text {
+        Some(s) => {
+            let decoded: Str = psdk_base64_decode(s);
+            let fields: Vec<JsonTField> = Vec::new();
+            fields.push(psdk_sfield("hex", psdk_str(psdk_hex(decoded))));
+            fields.push(psdk_sfield("reencoded",
+                psdk_str(psdk_base64_encode(decoded))));
+            PdkResJson::RjOk(psdk_obj(fields))
+        },
+        None => { PdkResJson::RjErr(psdk_s("missing bytes")) }
+    };
+}
+
+fn psdk_artifact_op_echo(op: Str, input: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("op", psdk_str(op)));
+    fields.push(psdk_sfield("input", input));
+    return psdk_obj(fields);
+}
+
+fn psdk_run_artifact(srv: &PdkServer, kind: &PdkArtifactKind, op: Str, input: JsonT) -> PdkResJson {
+    srv.st.artifact_calls = srv.st.artifact_calls + 1;
+    let k: PdkArtifactKind = kind;
+    return match k {
+        PdkArtifactKind::AkConst(v) => { PdkResJson::RjOk(psdk_unbox(v)) },
+        PdkArtifactKind::AkEchoInput => { PdkResJson::RjOk(input) },
+        PdkArtifactKind::AkOpEcho => { PdkResJson::RjOk(psdk_artifact_op_echo(op, input)) },
+        _ => { psdk_run_artifact_b(srv, &k, input) }
+    };
+}
+
+fn psdk_run_artifact_b(srv: &PdkServer, kind: &PdkArtifactKind, input: JsonT) -> PdkResJson {
+    let k: PdkArtifactKind = kind;
+    return match k {
+        PdkArtifactKind::AkB64DecodeField(f) => { psdk_artifact_b64(f, &input) },
+        PdkArtifactKind::AkCallHost(m, p) => { psdk_call_host(srv, m, psdk_unbox(p)) },
+        PdkArtifactKind::AkReject(m) => { PdkResJson::RjErr(m) },
+        PdkArtifactKind::AkRaise(e) => { PdkResJson::RjRaise(psdk_exn_text_of(&e)) },
+        _ => { PdkResJson::RjOk(input) }
+    };
+}
+
+fn psdk_callback_echo(op: Str, input: JsonT, abort: Option<i64>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("op", psdk_str(op)));
+    fields.push(psdk_sfield("input", input));
+    let abort_json: JsonT = match abort {
+        Some(n) => { JsonT::JNumber(psdk_i64_str(n)) },
+        None => { JsonT::JNull }
+    };
+    fields.push(psdk_sfield("abort", abort_json));
+    return psdk_obj(fields);
+}
+
+fn psdk_run_callback(srv: &PdkServer, kind: &PdkCallbackKind, op: Str, input: JsonT, abort: Option<i64>) -> PdkResJson {
+    srv.st.callback_calls = srv.st.callback_calls + 1;
+    let k: PdkCallbackKind = kind;
+    return match k {
+        PdkCallbackKind::CbConst(v) => { PdkResJson::RjOk(psdk_unbox(v)) },
+        PdkCallbackKind::CbEcho => { PdkResJson::RjOk(psdk_callback_echo(op, input, abort)) },
+        PdkCallbackKind::CbCost(cost, v) => { psdk_callback_cost(cost, v, abort) },
+        _ => { psdk_run_callback_b(srv, &k) }
+    };
+}
+
+fn psdk_callback_cost(cost: i64, v: Str, abort: Option<i64>) -> PdkResJson {
+    return match abort {
+        Some(a) => {
+            if a < cost {
+                PdkResJson::RjErr(psdk_s("aborted"))
+            } else {
+                PdkResJson::RjOk(psdk_unbox(v))
+            }
+        },
+        None => { PdkResJson::RjOk(psdk_unbox(v)) }
+    };
+}
+
+fn psdk_run_callback_b(srv: &PdkServer, kind: &PdkCallbackKind) -> PdkResJson {
+    let k: PdkCallbackKind = kind;
+    return match k {
+        PdkCallbackKind::CbCallHost(m, p) => { psdk_call_host(srv, m, psdk_unbox(p)) },
+        PdkCallbackKind::CbReject(m) => { PdkResJson::RjErr(m) },
+        PdkCallbackKind::CbRaise(e) => { PdkResJson::RjRaise(psdk_exn_text_of(&e)) },
+        _ => { PdkResJson::RjOk(JsonT::JNull) }
+    };
+}
+
+fn psdk_num_field(name: string, v: i64) -> JsonTField {
+    return psdk_sfield(name, JsonT::JNumber(psdk_i64_str(v)));
+}
+
+fn psdk_state_json(srv: &PdkServer) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_num_field("hooks", srv.st.hook_calls));
+    fields.push(psdk_num_field("tools", srv.st.tool_calls));
+    fields.push(psdk_num_field("commands", srv.st.command_calls));
+    return psdk_state_json_mid(srv, fields);
+}
+
+fn psdk_state_json_mid(srv: &PdkServer, fields: Vec<JsonTField>) -> JsonT {
+    fields.push(psdk_num_field("rpcs", srv.st.rpc_calls));
+    fields.push(psdk_num_field("loads", srv.st.load_calls));
+    fields.push(psdk_num_field("events", srv.st.event_calls));
+    return psdk_state_json2(srv, fields);
+}
+
+fn psdk_state_json2(srv: &PdkServer, fields: Vec<JsonTField>) -> JsonT {
+    fields.push(psdk_num_field("disposes", srv.st.dispose_calls));
+    fields.push(psdk_num_field("artifacts", srv.st.artifact_calls));
+    fields.push(psdk_num_field("callbacks", srv.st.callback_calls));
+    return psdk_state_json3(srv, fields);
+}
+
+fn psdk_state_json3(srv: &PdkServer, fields: Vec<JsonTField>) -> JsonT {
+    fields.push(psdk_sfield("lastEvent", psdk_unbox(srv.st.last_event)));
+    fields.push(psdk_sfield("lastInvocation", psdk_unbox(srv.st.last_invocation)));
+    return psdk_obj(fields);
+}
+
+fn psdk_rpc_host(srv: &PdkServer, method: Str, params: JsonT) -> PdkResRpc {
+    let r: PdkResJson = psdk_call_host(srv, method, params);
+    return match r {
+        PdkResJson::RjOk(v) => { PdkResRpc::RrOk(v) },
+        PdkResJson::RjErr(m) => {
+            PdkResRpc::RrErr(psdk_rpc_error(psdk_s("host.error"), m, psdk_s("")))
+        },
+        PdkResJson::RjRaise(t) => { PdkResRpc::RrRaise(t) }
+    };
+}
+
+fn psdk_clone_rpc_error(e: &PdkRpcError) -> PdkRpcError {
+    return PdkRpcError { type_: e.type_, message: e.message, data: e.data };
+}
+
+fn psdk_run_rpc(srv: &PdkServer, kind: &PdkRpcKind, input: JsonT) -> PdkResRpc {
+    srv.st.rpc_calls = srv.st.rpc_calls + 1;
+    let k: PdkRpcKind = kind;
+    return match k {
+        PdkRpcKind::RkConst(v) => { PdkResRpc::RrOk(psdk_unbox(v)) },
+        PdkRpcKind::RkEcho => { PdkResRpc::RrOk(input) },
+        PdkRpcKind::RkFail(e) => { PdkResRpc::RrErr(psdk_clone_rpc_error(&e)) },
+        _ => { psdk_run_rpc_b(srv, &k, input) }
+    };
+}
+
+fn psdk_run_rpc_b(srv: &PdkServer, kind: &PdkRpcKind, input: JsonT) -> PdkResRpc {
+    let k: PdkRpcKind = kind;
+    return match k {
+        PdkRpcKind::RkState => { PdkResRpc::RrOk(psdk_state_json(srv)) },
+        PdkRpcKind::RkCallHost(m, p) => { psdk_rpc_host(srv, m, psdk_unbox(p)) },
+        PdkRpcKind::RkEmitEvent(r, n) => {
+            psdk_emit_rpc_event(srv, r, n, input);
+            PdkResRpc::RrOk(JsonT::JNull)
+        },
+        PdkRpcKind::RkRaise(e) => { PdkResRpc::RrRaise(psdk_exn_text_of(&e)) },
+        _ => { PdkResRpc::RrOk(input) }
+    };
+}
+
+fn psdk_store_seed(srv: &PdkServer, params: &JsonT) {
+    let found_seed: JsonT = psdk_find_or("state", params, psdk_obj0());
+    srv.st.seed = jsonm_to_string(&found_seed);
+}
+
+fn psdk_run_load(srv: &PdkServer, params: JsonT) -> PdkResUnit {
+    let lk0: PdkLoadKind = srv.plugin.cbs.on_load;
+    match lk0 {
+        PdkLoadKind::LkDefault => { return PdkResUnit::RuOk; },
+        _ => {}
+    };
+    srv.st.load_calls = srv.st.load_calls + 1;
+    let lk: PdkLoadKind = srv.plugin.cbs.on_load;
+    return match lk {
+        PdkLoadKind::LkDefault => { PdkResUnit::RuOk },
+        PdkLoadKind::LkOk => { PdkResUnit::RuOk },
+        PdkLoadKind::LkSeed => {
+            psdk_store_seed(srv, &params);
+            PdkResUnit::RuOk
+        },
+        _ => { psdk_run_load_b(srv, &lk, params) }
+    };
+}
+
+fn psdk_run_load_b(srv: &PdkServer, kind: &PdkLoadKind, params: JsonT) -> PdkResUnit {
+    let lk: PdkLoadKind = kind;
+    return match lk {
+        PdkLoadKind::LkCallHost(m, p) => {
+            psdk_unit_of_host(psdk_call_host(srv, m, psdk_unbox(p)))
+        },
+        PdkLoadKind::LkSeedCallHost(m, p) => {
+            psdk_store_seed(srv, &params);
+            psdk_unit_of_host(psdk_call_host(srv, m, psdk_unbox(p)))
+        },
+        PdkLoadKind::LkEmitEvent(r, n) => {
+            psdk_emit_rpc_event(srv, r, n, params);
+            PdkResUnit::RuOk
+        },
+        _ => { psdk_run_load_c(&lk) }
+    };
+}
+
+fn psdk_run_load_c(kind: &PdkLoadKind) -> PdkResUnit {
+    let lk: PdkLoadKind = kind;
+    return match lk {
+        PdkLoadKind::LkReject(m) => { PdkResUnit::RuErr(m) },
+        PdkLoadKind::LkRaise(e) => { PdkResUnit::RuRaise(psdk_exn_text_of(&e)) },
+        _ => { PdkResUnit::RuOk }
+    };
+}
+
+fn psdk_run_transforms(srv: &PdkServer) -> PdkResJson {
+    let tk: PdkTransformsKind = srv.plugin.cbs.transforms;
+    return match tk {
+        PdkTransformsKind::TrEmpty => { PdkResJson::RjOk(psdk_obj0()) },
+        PdkTransformsKind::TrConst(v) => { PdkResJson::RjOk(psdk_unbox(v)) },
+        PdkTransformsKind::TrSnapshot => {
+            PdkResJson::RjOk(psdk_snapshot_of_seed_of(srv.st.seed))
+        },
+        PdkTransformsKind::TrSeedRaw => { PdkResJson::RjOk(psdk_unbox(srv.st.seed)) },
+        PdkTransformsKind::TrRaise(e) => { PdkResJson::RjRaise(psdk_exn_text_of(&e)) }
+    };
+}
+
+fn psdk_run_event(srv: &PdkServer, event: JsonT) -> PdkHandleRes {
+    let ek0: PdkEventKind = srv.plugin.cbs.on_event;
+    match ek0 {
+        PdkEventKind::EkIgnore => { return PdkHandleRes::HOk; },
+        _ => {}
+    };
+    srv.st.event_calls = srv.st.event_calls + 1;
+    srv.st.last_event = jsonm_to_string(&event);
+    let ek: PdkEventKind = srv.plugin.cbs.on_event;
+    return match ek {
+        PdkEventKind::EkIgnore => { PdkHandleRes::HOk },
+        PdkEventKind::EkCount => { PdkHandleRes::HOk },
+        PdkEventKind::EkEmit(r, n) => {
+            psdk_emit_rpc_event(srv, r, n, event);
+            PdkHandleRes::HOk
+        },
+        PdkEventKind::EkCallHost(m, p) => {
+            let ignored: PdkResJson = psdk_call_host(srv, m, psdk_unbox(p));
+            PdkHandleRes::HOk
+        },
+        PdkEventKind::EkRaise(e) => { PdkHandleRes::HRaise(psdk_exn_text_of(&e)) }
+    };
+}
+
+fn psdk_run_dispose(srv: &PdkServer) -> PdkHandleRes {
+    let dk0: PdkDisposeKind = srv.plugin.cbs.on_dispose;
+    match dk0 {
+        PdkDisposeKind::DkIgnore => { return PdkHandleRes::HOk; },
+        _ => {}
+    };
+    srv.st.dispose_calls = srv.st.dispose_calls + 1;
+    let dk: PdkDisposeKind = srv.plugin.cbs.on_dispose;
+    return match dk {
+        PdkDisposeKind::DkIgnore => { PdkHandleRes::HOk },
+        PdkDisposeKind::DkCount => { PdkHandleRes::HOk },
+        PdkDisposeKind::DkEmit(r, n) => {
+            psdk_emit_rpc_event(srv, r, n, JsonT::JNull);
+            PdkHandleRes::HOk
+        },
+        PdkDisposeKind::DkCallHost(m, p) => {
+            let ignored: PdkResJson = psdk_call_host(srv, m, psdk_unbox(p));
+            PdkHandleRes::HOk
+        },
+        PdkDisposeKind::DkRaise(e) => { PdkHandleRes::HRaise(psdk_exn_text_of(&e)) }
+    };
+}
+
+// ---- load_result ----
+
+fn psdk_hook_json(hook: &PdkHook) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("domain", psdk_str(hook.domain)));
+    fields.push(psdk_sfield("name", psdk_str(hook.name)));
+    let pid: Option<Str> = hook.provider_id;
+    match pid {
+        Some(p) => { fields.push(psdk_sfield("providerID", psdk_str(p))); },
+        None => {}
+    };
+    return psdk_obj(fields);
+}
+
+fn psdk_hooks_json(srv: &PdkServer) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(srv.plugin.regs.ht.hooks) {
+        items.push(psdk_hook_json(&srv.plugin.regs.ht.hooks[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn psdk_tool_json(tool: &PdkTool) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("name", psdk_str(tool.name)));
+    fields.push(psdk_sfield("description", psdk_str(tool.description)));
+    if tool.input.len > 0 {
+        fields.push(psdk_sfield("input", psdk_unbox(tool.input)));
+    };
+    return psdk_obj(fields);
+}
+
+fn psdk_tools_json(srv: &PdkServer) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(srv.plugin.regs.ht.tools) {
+        items.push(psdk_tool_json(&srv.plugin.regs.ht.tools[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn psdk_command_json(command: &PdkCommand) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("name", psdk_str(command.name)));
+    let cdesc: Option<Str> = command.description;
+    match cdesc {
+        Some(d) => { fields.push(psdk_sfield("description", psdk_str(d))); },
+        None => {}
+    };
+    return psdk_obj(fields);
+}
+
+fn psdk_commands_json(srv: &PdkServer) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(srv.plugin.regs.cr.commands) {
+        items.push(psdk_command_json(&srv.plugin.regs.cr.commands[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn psdk_rpcs_json(srv: &PdkServer) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(srv.plugin.regs.cr.rpcs) {
+        items.push(psdk_str(srv.plugin.regs.cr.rpcs[i].id));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn psdk_artifact_json_a(provider: &PdkArtifactProvider) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("id", psdk_str(provider.id)));
+    fields.push(psdk_sfield("name", psdk_str(provider.name)));
+    fields.push(psdk_sfield("capabilities", psdk_strings_json(&provider.capabilities)));
+    return fields;
+}
+
+fn psdk_artifact_json(provider: &PdkArtifactProvider) -> JsonT {
+    let fields: Vec<JsonTField> = psdk_artifact_json_a(provider);
+    fields.push(psdk_sfield("audiences", psdk_strings_json(&provider.audiences)));
+    fields.push(psdk_sfield("defaultAudience", psdk_str(provider.default_audience)));
+    return psdk_artifact_json_b(provider, fields);
+}
+
+fn psdk_artifact_json_b(provider: &PdkArtifactProvider, fields: Vec<JsonTField>) -> JsonT {
+    fields.push(psdk_sfield("prompt", psdk_str(provider.prompt)));
+    fields.push(psdk_sfield("hasRead", JsonT::JBool(provider.has_read)));
+    return psdk_obj(fields);
+}
+
+fn psdk_artifacts_json(srv: &PdkServer) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(srv.plugin.regs.ma.artifact_providers) {
+        items.push(psdk_artifact_json(&srv.plugin.regs.ma.artifact_providers[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn psdk_callback_json(provider: &PdkCallbackProvider) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("id", psdk_str(provider.id)));
+    fields.push(psdk_sfield("hasInit", JsonT::JBool(provider.has_init)));
+    fields.push(psdk_sfield("hasBase", JsonT::JBool(provider.has_base)));
+    let pname: Option<Str> = provider.name;
+    match pname {
+        Some(n) => { fields.push(psdk_sfield("name", psdk_str(n))); },
+        None => {}
+    };
+    return psdk_obj(fields);
+}
+
+fn psdk_callbacks_json(providers: &Vec<PdkCallbackProvider>) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(providers) {
+        items.push(psdk_callback_json(&providers[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn psdk_push_default(fields: Vec<JsonTField>, name: string, value: &Option<Str>) -> Vec<JsonTField> {
+    let vcopy: Option<Str> = value;
+    match vcopy {
+        Some(v) => { fields.push(psdk_sfield(name, psdk_str(v))); },
+        None => {}
+    };
+    return fields;
+}
+
+fn psdk_load_result_fields(srv: &PdkServer, transforms: JsonT) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("id", psdk_str(srv.plugin.id)));
+    fields.push(psdk_sfield("hooks", psdk_hooks_json(srv)));
+    fields.push(psdk_sfield("tools", psdk_tools_json(srv)));
+    return psdk_load_result_fields_b(srv, transforms, fields);
+}
+
+fn psdk_load_result_fields_b(srv: &PdkServer, transforms: JsonT, fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    fields.push(psdk_sfield("commands", psdk_commands_json(srv)));
+    fields.push(psdk_sfield("rpcs", psdk_rpcs_json(srv)));
+    fields.push(psdk_sfield("transforms", transforms));
+    return fields;
+}
+
+fn psdk_load_result_providers(srv: &PdkServer, fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    fields.push(psdk_sfield("artifactProviders", psdk_artifacts_json(srv)));
+    fields.push(psdk_sfield("vcsProviders",
+        psdk_callbacks_json(&srv.plugin.regs.vw.vcs_providers)));
+    fields.push(psdk_sfield("worktreeProviders",
+        psdk_callbacks_json(&srv.plugin.regs.vw.worktree_providers)));
+    return fields;
+}
+
+fn psdk_load_result_tail(srv: &PdkServer, fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let f1: Vec<JsonTField> = psdk_load_result_providers(srv, fields);
+    let f2: Vec<JsonTField> = psdk_push_default(f1,
+        "artifactDefault", &srv.plugin.cbs.artifact_default);
+    let f3: Vec<JsonTField> = psdk_push_default(f2,
+        "vcsDefault", &srv.plugin.cbs.vcs_default);
+    return psdk_push_default(f3,
+        "worktreeDefault", &srv.plugin.cbs.worktree_default);
+}
+
+fn psdk_load_result(srv: &PdkServer) -> PdkResJson {
+    let transforms: PdkResJson = psdk_run_transforms(srv);
+    return match transforms {
+        PdkResJson::RjOk(t) => {
+            PdkResJson::RjOk(psdk_obj(psdk_load_result_tail(srv,
+                psdk_load_result_fields(srv, t))))
+        },
+        PdkResJson::RjErr(m) => { PdkResJson::RjErr(m) },
+        PdkResJson::RjRaise(t) => { PdkResJson::RjRaise(t) }
+    };
+}
+
+// ---- handle dispatch ----
+
+fn psdk_id_of(json: &JsonT) -> JsonT {
+    return psdk_find_or("id", json, JsonT::JNull);
+}
+
+fn psdk_params_of(json: &JsonT) -> JsonT {
+    return psdk_find_or("params", json, psdk_obj0());
+}
+
+fn psdk_input_of(params: &JsonT) -> JsonT {
+    return psdk_find_or("input", params, JsonT::JNull);
+}
+
+fn psdk_handle_load(srv: &PdkServer, id: &JsonT, params: JsonT) -> PdkHandleRes {
+    let r: PdkResUnit = psdk_run_load(srv, params);
+    return match r {
+        PdkResUnit::RuOk => {
+            let lr: PdkResJson = psdk_load_result(srv);
+            match lr {
+                PdkResJson::RjOk(v) => {
+                    psdk_reply(srv, id, v);
+                    PdkHandleRes::HOk
+                },
+                PdkResJson::RjErr(m) => {
+                    psdk_reply_error(srv, id, m);
+                    PdkHandleRes::HOk
+                },
+                PdkResJson::RjRaise(t) => { PdkHandleRes::HRaise(t) }
+            }
+        },
+        PdkResUnit::RuErr(m) => {
+            psdk_reply_error(srv, id, m);
+            PdkHandleRes::HOk
+        },
+        PdkResUnit::RuRaise(t) => { PdkHandleRes::HRaise(t) }
+    };
+}
+
+fn psdk_hook_matches(hook: &PdkHook, domain: Str, name: Str, provider_id: &Option<Str>) -> bool {
+    if !str_equal(hook.domain, domain) { return false; };
+    if !str_equal(hook.name, name) { return false; };
+    let hp: Option<Str> = hook.provider_id;
+    return match hp {
+        None => { true },
+        Some(p) => {
+            let qp: Option<Str> = provider_id;
+            match qp {
+                Some(q) => { str_equal(p, q) },
+                None => { false }
+            }
+        }
+    };
+}
+
+fn psdk_handle_hook(srv: &PdkServer, id: &JsonT, params: &JsonT) -> PdkHandleRes {
+    let domain: Str = psdk_str_or_empty(psdk_string_field_s("domain", params));
+    let name: Str = psdk_str_or_empty(psdk_string_field_s("name", params));
+    let provider_id: Option<Str> = psdk_string_field_s("providerID", params);
+    let event: JsonT = psdk_find_or("event", params, psdk_obj0());
+    let i: i64 = 0;
+    let stop: PdkHandleRes = PdkHandleRes::HOk;
+    let stopped: bool = false;
+    while i < len(srv.plugin.regs.ht.hooks) && !stopped {
+        if psdk_hook_matches(&srv.plugin.regs.ht.hooks[i], domain, name, &provider_id) {
+            let r: PdkResJson = psdk_run_hook(srv, &srv.plugin.regs.ht.hooks[i].kind, event);
+            match r {
+                PdkResJson::RjOk(v) => { event = v; },
+                PdkResJson::RjErr(m) => {
+                    psdk_reply_error(srv, id, m);
+                    stopped = true;
+                },
+                PdkResJson::RjRaise(t) => {
+                    stop = PdkHandleRes::HRaise(t);
+                    stopped = true;
+                }
+            };
+        };
+        i = i + 1;
+    }
+    match stop {
+        PdkHandleRes::HRaise(t) => { return PdkHandleRes::HRaise(t); },
+        PdkHandleRes::HOk => {}
+    };
+    if !stopped { psdk_reply(srv, id, event); };
+    return PdkHandleRes::HOk;
+}
+
+fn psdk_str_or_empty(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { s },
+        None => { psdk_s("") }
+    };
+}
+
+fn psdk_find_tool(srv: &PdkServer, name: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(srv.plugin.regs.ht.tools) {
+        if str_equal(srv.plugin.regs.ht.tools[i].name, name) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn psdk_handle_tool(srv: &PdkServer, id: &JsonT, params: &JsonT, input: JsonT) -> PdkHandleRes {
+    let name: Str = psdk_str_or_empty(psdk_string_field_s("name", params));
+    let idx: i64 = psdk_find_tool(srv, name);
+    if idx < 0 {
+        psdk_reply_error(srv, id, psdk_cat(psdk_s("Plugin tool not found: "), name));
+        return PdkHandleRes::HOk;
+    };
+    let context: JsonT = psdk_find_or("context", params, psdk_obj0());
+    let r: PdkResJson = psdk_run_tool(srv, &srv.plugin.regs.ht.tools[idx].kind, input, context);
+    return psdk_reply_res(srv, id, r);
+}
+
+fn psdk_reply_res(srv: &PdkServer, id: &JsonT, r: PdkResJson) -> PdkHandleRes {
+    return match r {
+        PdkResJson::RjOk(v) => {
+            psdk_reply(srv, id, v);
+            PdkHandleRes::HOk
+        },
+        PdkResJson::RjErr(m) => {
+            psdk_reply_error(srv, id, m);
+            PdkHandleRes::HOk
+        },
+        PdkResJson::RjRaise(t) => { PdkHandleRes::HRaise(t) }
+    };
+}
+
+fn psdk_find_command(srv: &PdkServer, name: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(srv.plugin.regs.cr.commands) {
+        if str_equal(srv.plugin.regs.cr.commands[i].name, name) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn psdk_handle_command(srv: &PdkServer, id: &JsonT, params: &JsonT) -> PdkHandleRes {
+    let name: Str = psdk_str_or_empty(psdk_string_field_s("name", params));
+    let idx: i64 = psdk_find_command(srv, name);
+    if idx < 0 {
+        psdk_reply_error(srv, id, psdk_cat(psdk_s("Command not found: "), name));
+        return PdkHandleRes::HOk;
+    };
+    let invocation: JsonT = psdk_find_or("invocation", params, psdk_obj0());
+    let r: PdkResUnit = psdk_run_command(srv, &srv.plugin.regs.cr.commands[idx].kind, invocation);
+    return match r {
+        PdkResUnit::RuOk => {
+            psdk_reply(srv, id, JsonT::JNull);
+            PdkHandleRes::HOk
+        },
+        PdkResUnit::RuErr(m) => {
+            psdk_reply_error(srv, id, m);
+            PdkHandleRes::HOk
+        },
+        PdkResUnit::RuRaise(t) => { PdkHandleRes::HRaise(t) }
+    };
+}
+
+fn psdk_find_artifact(srv: &PdkServer, provider_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(srv.plugin.regs.ma.artifact_providers) {
+        if str_equal(srv.plugin.regs.ma.artifact_providers[i].id, provider_id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn psdk_handle_artifact(srv: &PdkServer, id: &JsonT, params: &JsonT, input: JsonT) -> PdkHandleRes {
+    let provider_id: Str = psdk_str_or_empty(psdk_string_field_s("providerID", params));
+    let op: Str = psdk_str_or_empty(psdk_string_field_s("op", params));
+    let idx: i64 = psdk_find_artifact(srv, provider_id);
+    if idx < 0 {
+        psdk_reply_error(srv, id,
+            psdk_cat(psdk_s("Artifact provider not found: "), provider_id));
+        return PdkHandleRes::HOk;
+    };
+    let r: PdkResJson = psdk_run_artifact(srv,
+        &srv.plugin.regs.ma.artifact_providers[idx].kind, op, input);
+    return psdk_reply_res(srv, id, r);
+}
+
+fn psdk_abort_of(params: &JsonT) -> Option<i64> {
+    let found: Option<JsonT> = psdk_find_s("abortAfterMs", params);
+    return match found {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(t) => { psdk_int_of_string_opt(t) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn psdk_find_callback(providers: &Vec<PdkCallbackProvider>, provider_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(providers) {
+        if str_equal(providers[i].id, provider_id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn psdk_handle_callback(srv: &PdkServer, id: &JsonT, params: &JsonT, input: JsonT, is_vcs: bool) -> PdkHandleRes {
+    let provider_id: Str = psdk_str_or_empty(psdk_string_field_s("providerID", params));
+    let op: Str = psdk_str_or_empty(psdk_string_field_s("op", params));
+    let abort: Option<i64> = psdk_abort_of(params);
+    let idx: i64 = if is_vcs {
+        psdk_find_callback(&srv.plugin.regs.vw.vcs_providers, provider_id)
+    } else {
+        psdk_find_callback(&srv.plugin.regs.vw.worktree_providers, provider_id)
+    };
+    if idx < 0 {
+        psdk_reply_error(srv, id, psdk_cat(psdk_s("Provider not found: "), provider_id));
+        return PdkHandleRes::HOk;
+    };
+    let r: PdkResJson = if is_vcs {
+        psdk_run_callback(srv, &srv.plugin.regs.vw.vcs_providers[idx].kind, op, input, abort)
+    } else {
+        psdk_run_callback(srv, &srv.plugin.regs.vw.worktree_providers[idx].kind, op, input, abort)
+    };
+    return psdk_reply_res(srv, id, r);
+}
+
+fn psdk_rpc_failure_obj(error: PdkRpcError) -> JsonT {
+    let failure_fields: Vec<JsonTField> = Vec::new();
+    failure_fields.push(psdk_sfield("type", psdk_str(error.type_)));
+    failure_fields.push(psdk_sfield("message", psdk_str(error.message)));
+    if error.data.len > 0 {
+        failure_fields.push(psdk_sfield("data", psdk_unbox(error.data)));
+    };
+    return psdk_obj(failure_fields);
+}
+
+fn psdk_rpc_failure(srv: &PdkServer, id: &JsonT, error: PdkRpcError) {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("ok", JsonT::JBool(false)));
+    fields.push(psdk_sfield("failure", psdk_rpc_failure_obj(error)));
+    psdk_reply(srv, id, psdk_obj(fields));
+}
+
+fn psdk_find_rpc(srv: &PdkServer, rpc_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(srv.plugin.regs.cr.rpcs) {
+        if str_equal(srv.plugin.regs.cr.rpcs[i].id, rpc_id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn psdk_find_rpc_method(srv: &PdkServer, method: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(srv.plugin.regs.ma.rpc_methods) {
+        if str_equal(srv.plugin.regs.ma.rpc_methods[i].method, method) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn psdk_handle_rpc_call(srv: &PdkServer, id: &JsonT, rpc_id: Str, method: Str, input: JsonT) -> PdkHandleRes {
+    // Handler defects recover through rpc.internal.
+    if srv.plugin.cbs.on_rpc_default {
+        psdk_rpc_failure(srv, id,
+            psdk_rpc_error(psdk_s("rpc.internal"), psdk_s("RPC call failed"), psdk_s("")));
+        return PdkHandleRes::HOk;
+    };
+    let midx: i64 = psdk_find_rpc_method(srv, method);
+    if midx < 0 {
+        srv.st.rpc_calls = srv.st.rpc_calls + 1;
+        psdk_rpc_failure(srv, id,
+            psdk_rpc_error(psdk_s("rpc.internal"), psdk_s("RPC call failed"), psdk_s("")));
+        return PdkHandleRes::HOk;
+    };
+    let r: PdkResRpc = psdk_run_rpc(srv, &srv.plugin.regs.ma.rpc_methods[midx].kind, input);
+    return match r {
+        PdkResRpc::RrOk(v) => {
+            let fields: Vec<JsonTField> = Vec::new();
+            fields.push(psdk_sfield("ok", JsonT::JBool(true)));
+            fields.push(psdk_sfield("result", v));
+            psdk_reply(srv, id, psdk_obj(fields));
+            PdkHandleRes::HOk
+        },
+        PdkResRpc::RrErr(e) => {
+            psdk_rpc_failure(srv, id, e);
+            PdkHandleRes::HOk
+        },
+        PdkResRpc::RrRaise(t) => {
+            psdk_rpc_failure(srv, id,
+                psdk_rpc_error(psdk_s("rpc.internal"), psdk_s("RPC call failed"), psdk_s("")));
+            PdkHandleRes::HOk
+        }
+    };
+}
+
+fn psdk_handle_rpc(srv: &PdkServer, id: &JsonT, params: &JsonT, input: JsonT) -> PdkHandleRes {
+    let rpc_id: Str = psdk_str_or_empty(psdk_string_field_s("rpcID", params));
+    let method: Str = psdk_str_or_empty(psdk_string_field_s("method", params));
+    if srv.st.disposed {
+        psdk_rpc_failure(srv, id, psdk_rpc_error(psdk_s("rpc.unavailable"),
+            psdk_cat(psdk_s("RPC is unavailable: "), rpc_id), psdk_s("")));
+        return PdkHandleRes::HOk;
+    };
+    let ridx: i64 = psdk_find_rpc(srv, rpc_id);
+    if ridx < 0 {
+        psdk_rpc_failure(srv, id, psdk_rpc_error(psdk_s("rpc.unavailable"),
+            psdk_cat(psdk_s("RPC is unavailable: "), rpc_id), psdk_s("")));
+        return PdkHandleRes::HOk;
+    };
+    if !psdk_strs_mem(&srv.plugin.regs.cr.rpcs[ridx].methods, method) {
+        psdk_rpc_failure(srv, id, psdk_rpc_error(psdk_s("rpc.method_not_found"),
+            psdk_cat3(psdk_cat(psdk_s("Unknown RPC method: "), rpc_id),
+                psdk_s("."), method), psdk_s("")));
+        return PdkHandleRes::HOk;
+    };
+    return psdk_handle_rpc_call(srv, id, rpc_id, method, input);
+}
+
+fn psdk_handle_emit_event(srv: &PdkServer, id: &JsonT, params: &JsonT) -> PdkHandleRes {
+    let found: Option<JsonT> = psdk_find_s("event", params);
+    match found {
+        Some(event) => {
+            let r: PdkHandleRes = psdk_run_event(srv, event);
+            match r {
+                PdkHandleRes::HRaise(t) => { return PdkHandleRes::HRaise(t); },
+                PdkHandleRes::HOk => {}
+            };
+        },
+        None => {}
+    };
+    psdk_reply(srv, id, JsonT::JNull);
+    return PdkHandleRes::HOk;
+}
+
+fn psdk_handle_dispose(srv: &PdkServer, id: &JsonT) -> PdkHandleRes {
+    srv.st.disposed = true;
+    let r: PdkHandleRes = psdk_run_dispose(srv);
+    match r {
+        PdkHandleRes::HRaise(t) => { return PdkHandleRes::HRaise(t); },
+        PdkHandleRes::HOk => {}
+    };
+    psdk_reply(srv, id, JsonT::JNull);
+    return PdkHandleRes::HOk;
+}
+
+fn psdk_handle(srv: &PdkServer, json: &JsonT) -> PdkHandleRes {
+    let id: JsonT = psdk_id_of(json);
+    let params: JsonT = psdk_params_of(json);
+    let input: JsonT = psdk_input_of(&params);
+    let method: Option<Str> = psdk_string_field_s("method", json);
+    return match method {
+        None => { PdkHandleRes::HOk },
+        Some(m) => { psdk_handle_method(srv, &id, &params, input, m) }
+    };
+}
+
+fn psdk_handle_method(srv: &PdkServer, id: &JsonT, params: &JsonT, input: JsonT, m: Str) -> PdkHandleRes {
+    if str_equal(m, psdk_s("load")) {
+        return psdk_handle_load(srv, id, json_t_clone(params));
+    };
+    if str_equal(m, psdk_s("ping")) {
+        psdk_reply(srv, id, JsonT::JNull);
+        return PdkHandleRes::HOk;
+    };
+    if str_equal(m, psdk_s("hook")) {
+        return psdk_handle_hook(srv, id, params);
+    };
+    if str_equal(m, psdk_s("tool")) {
+        return psdk_handle_tool(srv, id, params, input);
+    };
+    if str_equal(m, psdk_s("command_execute")) {
+        return psdk_handle_command(srv, id, params);
+    };
+    return psdk_handle_method2(srv, id, params, input, m);
+}
+
+fn psdk_handle_method2(srv: &PdkServer, id: &JsonT, params: &JsonT, input: JsonT, m: Str) -> PdkHandleRes {
+    if str_equal(m, psdk_s("artifact_call")) {
+        return psdk_handle_artifact(srv, id, params, input);
+    };
+    if str_equal(m, psdk_s("vcs_call")) {
+        return psdk_handle_callback(srv, id, params, input, true);
+    };
+    if str_equal(m, psdk_s("worktree_call")) {
+        return psdk_handle_callback(srv, id, params, input, false);
+    };
+    if str_equal(m, psdk_s("rpc_call")) {
+        return psdk_handle_rpc(srv, id, params, input);
+    };
+    if str_equal(m, psdk_s("emit_event")) {
+        return psdk_handle_emit_event(srv, id, params);
+    };
+    if str_equal(m, psdk_s("dispose")) {
+        return psdk_handle_dispose(srv, id);
+    };
+    psdk_reply_error(srv, id, psdk_cat(psdk_s("Unknown plugin method: "), m));
+    return PdkHandleRes::HOk;
+}
+
+// ---- serve_server loop ----
+
+fn psdk_stash_pop(srv: &PdkServer) -> Option<JsonT> {
+    if srv.io.stash_head >= len(srv.io.stash) { return None; };
+    let text: Str = srv.io.stash[srv.io.stash_head];
+    srv.io.stash_head = srv.io.stash_head + 1;
+    return jsonm_parse(text);
+}
+
+fn psdk_serve(srv: &PdkServer) {
+    let running: bool = true;
+    while running {
+        let next: Option<JsonT> = psdk_next_frame(srv);
+        match next {
+            None => {
+                if srv.io.stash_head >= len(srv.io.stash) {
+                    running = false;
+                };
+            },
+            Some(json) => {
+                let r: PdkHandleRes = psdk_handle(srv, &json);
+                match r {
+                    PdkHandleRes::HRaise(t) => {
+                        let fid: JsonT = psdk_id_of(&json);
+                        psdk_reply_error(srv, &fid, t);
+                    },
+                    PdkHandleRes::HOk => {}
+                };
+            }
+        };
+    }
+}
+
+// next: stashed first; else read a line and parse (EOF or a
+// parse error both yield None, ending the loop when the
+// stash is empty -- a bad frame terminates serve_server).
+fn psdk_next_frame(srv: &PdkServer) -> Option<JsonT> {
+    if srv.io.stash_head < len(srv.io.stash) {
+        return psdk_stash_pop(srv);
+    };
+    let line: Option<Str> = psdk_read_line(srv);
+    return match line {
+        None => { None },
+        Some(text) => { jsonm_parse(text) }
+    };
+}
+
+// ---- TUI plugin ----
+
+enum PdkTuiKind {
+    TuiToasts(Vec<Str>),
+    TuiEchoInput,
+    TuiReject(Str),
+    TuiRaise(PdkExn),
+}
+
+struct PdkTuiCommand {
+    key: Str,
+    id: Option<Str>,
+    title: Option<Str>,
+    description: Option<Str>,
+    slash_name: Option<Str>,
+    kind: PdkTuiKind,
+}
+
+struct PdkSlotText {
+    placement: Str,
+    path: Str,
+    text: Str,
+}
+
+enum PdkCleanupKind {
+    ClCount,
+    ClRaise(PdkExn),
+}
+
+struct PdkTuiPlugin {
+    id: Str,
+    commands: Vec<PdkTuiCommand>,
+    toasts: Vec<Str>,
+    slots: Vec<Str>,
+    slot_texts: Vec<PdkSlotText>,
+    on_cleanup: PdkCleanupKind,
+}
+
+struct PdkTui {
+    plugin: PdkTuiPlugin,
+    inbound: Vec<Str>,
+    in_cursor: i64,
+    outbound: Vec<Str>,
+    cleanup_calls: i64,
+    halted: bool,
+}
+
+fn psdk_tui_new(plugin: PdkTuiPlugin, inbound: Vec<Str>) -> PdkTui {
+    return PdkTui {
+        plugin: plugin,
+        inbound: inbound,
+        in_cursor: 0,
+        outbound: Vec::new(),
+        cleanup_calls: 0,
+        halted: false,
+    };
+}
+
+fn psdk_opt_str_json(v: &Option<Str>) -> JsonT {
+    let vc: Option<Str> = v;
+    return match vc {
+        Some(s) => { psdk_str(s) },
+        None => { JsonT::JNull }
+    };
+}
+
+fn psdk_tui_command_json_a(command: &PdkTuiCommand) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("key", psdk_str(command.key)));
+    fields.push(psdk_sfield("id", psdk_opt_str_json(&command.id)));
+    return fields;
+}
+
+fn psdk_tui_command_json(command: &PdkTuiCommand) -> JsonT {
+    let fields: Vec<JsonTField> = psdk_tui_command_json_a(command);
+    fields.push(psdk_sfield("title", psdk_opt_str_json(&command.title)));
+    fields.push(psdk_sfield("description", psdk_opt_str_json(&command.description)));
+    let slash: Option<Str> = command.slash_name;
+    match slash {
+        Some(s) => { fields.push(psdk_sfield("slash", psdk_str(s))); },
+        None => {}
+    };
+    return psdk_obj(fields);
+}
+
+fn psdk_tui_commands_json(tui: &PdkTui) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(tui.plugin.commands) {
+        items.push(psdk_tui_command_json(&tui.plugin.commands[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn psdk_tui_toasts_json(messages: &Vec<Str>) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        let fields: Vec<JsonTField> = Vec::new();
+        fields.push(psdk_sfield("message", psdk_str(messages[i])));
+        items.push(psdk_obj(fields));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn psdk_slot_texts_json(tui: &PdkTui) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(tui.plugin.slot_texts) {
+        let fields: Vec<JsonTField> = Vec::new();
+        fields.push(psdk_sfield("placement", psdk_str(tui.plugin.slot_texts[i].placement)));
+        fields.push(psdk_sfield("path", psdk_str(tui.plugin.slot_texts[i].path)));
+        fields.push(psdk_sfield("text", psdk_str(tui.plugin.slot_texts[i].text)));
+        items.push(psdk_obj(fields));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn psdk_tui_ready_a(tui: &PdkTui) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("type", psdk_sstr("ready")));
+    fields.push(psdk_sfield("id", psdk_str(tui.plugin.id)));
+    fields.push(psdk_sfield("commands", psdk_tui_commands_json(tui)));
+    return fields;
+}
+
+fn psdk_tui_ready_b(tui: &PdkTui, fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    fields.push(psdk_sfield("bindings", JsonT::JArray(Vec::new())));
+    fields.push(psdk_sfield("modes", JsonT::JArray(Vec::new())));
+    fields.push(psdk_sfield("toasts", psdk_tui_toasts_json(&tui.plugin.toasts)));
+    return fields;
+}
+
+fn psdk_tui_ready(tui: &PdkTui) -> JsonT {
+    let fields: Vec<JsonTField> = psdk_tui_ready_b(tui, psdk_tui_ready_a(tui));
+    fields.push(psdk_sfield("slots", psdk_strings_json(&tui.plugin.slots)));
+    fields.push(psdk_sfield("slotTexts", psdk_slot_texts_json(tui)));
+    fields.push(psdk_sfield("pages", JsonT::JArray(Vec::new())));
+    return psdk_obj(fields);
+}
+
+fn psdk_tui_emit(tui: &PdkTui, json: &JsonT) {
+    tui.outbound.push(jsonm_to_string(json));
+}
+
+fn psdk_tui_find_command(tui: &PdkTui, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(tui.plugin.commands) {
+        if psdk_tui_command_matches(&tui.plugin.commands[i], id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn psdk_tui_command_matches(command: &PdkTuiCommand, id: Str) -> bool {
+    if str_equal(command.key, id) { return true; };
+    let cid: Option<Str> = command.id;
+    match cid {
+        Some(v) => { if str_equal(v, id) { return true; }; },
+        None => {}
+    };
+    let cslash: Option<Str> = command.slash_name;
+    match cslash {
+        Some(v) => { if str_equal(v, id) { return true; }; },
+        None => {}
+    };
+    return false;
+}
+
+enum PdkTuiRes {
+    TuiOk(Vec<Str>),
+    TuiErr(Str),
+    TuiRaise(Str),
+}
+
+fn psdk_tui_run(kind: &PdkTuiKind, input: &Option<Str>) -> PdkTuiRes {
+    let k: PdkTuiKind = kind;
+    return match k {
+        PdkTuiKind::TuiToasts(msgs) => { PdkTuiRes::TuiOk(psdk_clone_strs(&msgs)) },
+        PdkTuiKind::TuiEchoInput => {
+            let msgs: Vec<Str> = Vec::new();
+            let icopy: Option<Str> = input;
+            match icopy {
+                Some(s) => { msgs.push(s); },
+                None => { msgs.push(psdk_s("<none>")); }
+            };
+            PdkTuiRes::TuiOk(msgs)
+        },
+        PdkTuiKind::TuiReject(m) => { PdkTuiRes::TuiErr(m) },
+        PdkTuiKind::TuiRaise(e) => { PdkTuiRes::TuiRaise(psdk_exn_text_of(&e)) }
+    };
+}
+
+fn psdk_clone_strs(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn psdk_tui_dispatch_result(tui: &PdkTui, error: Option<Str>, toasts: Vec<Str>) {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("type", psdk_sstr("dispatch_result")));
+    match error {
+        Some(m) => { fields.push(psdk_sfield("error", psdk_str(m))); },
+        None => {}
+    };
+    fields.push(psdk_sfield("toasts", psdk_tui_toasts_json(&toasts)));
+    fields.push(psdk_sfield("slotTexts", psdk_slot_texts_json(tui)));
+    let frame: JsonT = psdk_obj(fields);
+    psdk_tui_emit(tui, &frame);
+}
+
+// Returns false when the loop must end (cleanup or a raised
+// exception halting serve_tui).
+fn psdk_tui_dispatch(tui: &PdkTui, json: &JsonT) -> bool {
+    let id: Str = psdk_str_or_empty(psdk_string_field_s("id", json));
+    let input: Option<Str> = psdk_string_field_s("input", json);
+    let idx: i64 = psdk_tui_find_command(tui, id);
+    if idx < 0 {
+        psdk_tui_dispatch_result(tui,
+            Some(psdk_cat(psdk_s("Unknown command: "), id)), Vec::new());
+        return true;
+    };
+    let r: PdkTuiRes = psdk_tui_run(&tui.plugin.commands[idx].kind, &input);
+    return match r {
+        PdkTuiRes::TuiOk(msgs) => {
+            psdk_tui_dispatch_result(tui, None, msgs);
+            true
+        },
+        PdkTuiRes::TuiErr(m) => {
+            psdk_tui_dispatch_result(tui, Some(m), Vec::new());
+            true
+        },
+        PdkTuiRes::TuiRaise(t) => {
+            tui.halted = true;
+            false
+        }
+    };
+}
+
+fn psdk_tui_slot_render(tui: &PdkTui) {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("type", psdk_sstr("slot_render_result")));
+    fields.push(psdk_sfield("slotTexts", psdk_slot_texts_json(tui)));
+    let frame: JsonT = psdk_obj(fields);
+    psdk_tui_emit(tui, &frame);
+}
+
+fn psdk_tui_cleanup(tui: &PdkTui) {
+    tui.cleanup_calls = tui.cleanup_calls + 1;
+    let ck: PdkCleanupKind = tui.plugin.on_cleanup;
+    match ck {
+        PdkCleanupKind::ClCount => {},
+        PdkCleanupKind::ClRaise(e) => {
+            tui.halted = true;
+            return;
+        }
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(psdk_sfield("type", psdk_sstr("cleanup_result")));
+    let frame: JsonT = psdk_obj(fields);
+    psdk_tui_emit(tui, &frame);
+}
+
+fn psdk_tui_handle(tui: &PdkTui, json: &JsonT) -> bool {
+    let ty: Option<Str> = psdk_string_field_s("type", json);
+    return match ty {
+        Some(t) => {
+            if str_equal(t, psdk_s("dispatch")) {
+                psdk_tui_dispatch(tui, json)
+            } else if str_equal(t, psdk_s("slot_render")) {
+                psdk_tui_slot_render(tui);
+                true
+            } else if str_equal(t, psdk_s("cleanup")) {
+                psdk_tui_cleanup(tui);
+                false
+            } else {
+                true
+            }
+        },
+        None => { true }
+    };
+}
+
+fn psdk_tui_read_line(tui: &PdkTui) -> Option<Str> {
+    if tui.in_cursor >= len(tui.inbound) { return None; };
+    let line: Str = tui.inbound[tui.in_cursor];
+    tui.in_cursor = tui.in_cursor + 1;
+    return Some(line);
+}
+
+// serve_tui: ready frame first; a bad JSON line is skipped
+// (unlike serve_server); cleanup ends the loop after its
+// result frame; EOF ends it silently.
+fn psdk_serve_tui(tui: &PdkTui) {
+    let ready: JsonT = psdk_tui_ready(tui);
+    psdk_tui_emit(tui, &ready);
+    let running: bool = true;
+    while running {
+        let line: Option<Str> = psdk_tui_read_line(tui);
+        match line {
+            None => { running = false; },
+            Some(text) => {
+                let parsed: Option<JsonT> = jsonm_parse(text);
+                match parsed {
+                    Some(json) => {
+                        if !psdk_tui_handle(tui, &json) { running = false; };
+                    },
+                    None => {}
+                };
+            }
+        };
+    }
+}
