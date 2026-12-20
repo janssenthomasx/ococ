@@ -1,0 +1,5 @@
+@import "../src/ai_core.sla"
+fn main() -> i64 {
+    str_println(ac_lit("probe"));
+    return 0;
+}

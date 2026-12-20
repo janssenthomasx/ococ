@@ -1,0 +1,4 @@
+name = "ai_core"
+deps = ["str_util", "float_bits_util", "json", "message", "mime", "turn"]
+entry = "src/ai_core.sla"
+oracle = "lib/ai_core.ml"

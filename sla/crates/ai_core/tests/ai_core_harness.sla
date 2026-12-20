@@ -1,0 +1,3630 @@
+// Ai_core differential harness: mirrors ai_core_oracle.ml
+// case for case.
+
+@import "../src/ai_core.sla"
+
+fn h_lit(s: string) -> Str { return str_from_string(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 92 { out = str_cat(out, h_lit("\\\\")); }
+        else if b == 10 { out = str_cat(out, h_lit("\\n")); }
+        else if b == 13 { out = str_cat(out, h_lit("\\r")); }
+        else if b == 9 { out = str_cat(out, h_lit("\\t")); }
+        else if b < 32 || b > 126 {
+            let hexd: Str = h_lit("0123456789abcdef");
+            out = str_cat(out, h_lit("\\x"));
+            out = str_cat(out, str_sub(hexd, (b >> 4) as u64, 1));
+            out = str_cat(out, str_sub(hexd, (b & 15) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(s, i as u64, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_case(id: Str) {
+    str_println(str_cat(h_lit("case "), id));
+}
+
+fn h_line(s: Str) {
+    str_println(s);
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return h_lit("true"); };
+    return h_lit("false");
+}
+
+fn h_opt_str(v: &Option<Str>) -> Str {
+    return match v {
+        Some(s) => { str_cat(h_lit("+"), h_esc(s)) },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_opt_bool(v: &Option<bool>) -> Str {
+    return match v {
+        Some(b) => { if b { h_lit("+true") } else { h_lit("+false") } },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_optf(v: AcOptF) -> Str {
+    if v.has { return str_cat(h_lit("+"), ac_string_of_float(f64_from_bits(v.bits))); };
+    return h_lit("-");
+}
+
+fn h_optf_tn(v: &Option<u64>) -> Str {
+    return match v {
+        Some(bits) => { str_cat(h_lit("+"), ac_string_of_float(f64_from_bits(bits))) },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_json(v: &JsonT) -> Str {
+    return ac_json_to_string(v);
+}
+
+fn h_j(s: string) -> JsonT {
+    return match ac_json_parse(h_lit(s)) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn h_msg(v: &Json) -> Str {
+    return tn_json_text(v);
+}
+
+fn h_usage(u: &TnUsage) -> Str {
+    let out: Str = str_cat(h_lit("ctx="), h_optf_tn(&u.context_tokens));
+    out = str_cat(out, str_cat(h_lit(" in="), h_optf_tn(&u.input_tokens)));
+    out = str_cat(out, str_cat(h_lit(" out="), h_optf_tn(&u.output_tokens)));
+    out = str_cat(out, str_cat(h_lit(" nc="), h_optf_tn(&u.non_cached_input_tokens)));
+    out = str_cat(out, str_cat(h_lit(" cr="), h_optf_tn(&u.cache_read_input_tokens)));
+    out = str_cat(out, str_cat(h_lit(" cw="), h_optf_tn(&u.cache_write_input_tokens)));
+    out = str_cat(out, str_cat(h_lit(" rs="), h_optf_tn(&u.reasoning_tokens)));
+    out = str_cat(out, str_cat(h_lit(" tot="), h_optf_tn(&u.total_tokens)));
+    out = str_cat(out, str_cat(h_lit(" cost="), h_optf_tn(&u.cost_usd)));
+    out = str_cat(out, str_cat(h_lit(" src="), h_opt_str(&u.cost_source)));
+    return out;
+}
+
+fn h_opt_usage(v: &Option<TnUsage>) -> Str {
+    return match v {
+        Some(u) => { str_cat(h_lit("+"), h_usage(&u)) },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_finish(f: &TnFinishDetails) -> Str {
+    let out: Str = str_cat(tn_finish_reason_to_string(f.reason), h_lit("/"));
+    out = str_cat(out, h_opt_str(&f.detail));
+    out = str_cat(out, str_cat(h_lit("/"), h_opt_str(&f.raw)));
+    return out;
+}
+
+fn h_repr(r: &TnCompactionRepresentation) -> Str {
+    return match r {
+        TnCompactionRepresentation::Encrypted(s) => { str_cat(h_lit("enc:"), h_esc(s)) },
+        TnCompactionRepresentation::Summary(v) => {
+            match v {
+                Some(s) => { str_cat(h_lit("sum:+"), h_esc(s)) },
+                None => { h_lit("sum:-") }
+            }
+        }
+    };
+}
+
+fn h_native_fold(state: &AcFoldState, idx: i64) -> Str {
+    if idx < 0 { return h_lit("-"); };
+    let fields: Vec<JsonField> = match ac_store_fields(state, idx) {
+        Some(fs) => { fs },
+        None => { Vec::new() }
+    };
+    let j: Json = Json::Obj(fields);
+    return str_cat(h_lit("+"), tn_json_text(&j));
+}
+
+fn h_native_tn(tn: &TnState, idx: i64) -> Str {
+    if idx < 0 { return h_lit("-"); };
+    let fields: Vec<JsonField> = tn_store_fields_or_empty(tn, idx);
+    let j: Json = Json::Obj(fields);
+    return str_cat(h_lit("+"), tn_json_text(&j));
+}
+
+fn h_meta_fold(state: &AcFoldState, idx: i64) -> Str {
+    return h_native_fold(state, idx);
+}
+
+fn h_meta_tn(tn: &TnState, idx: i64) -> Str {
+    return h_native_tn(tn, idx);
+}
+
+fn h_event_fold(state: &AcFoldState, ev: &TnEvent) -> Str {
+    return match ev {
+        TnEvent::StepStart(v) => { str_cat(h_lit("step-start:"), ac_i64_s(v.index)) },
+        TnEvent::TextStart(v) => { h_ev_id_nat(h_lit("text-start:"), v.id, h_native_fold(state, v.native)) },
+        TnEvent::TextDelta(v) => { h_ev_id_text_nat(h_lit("text-delta:"), v.id, v.text, h_native_fold(state, v.native)) },
+        TnEvent::TextEnd(v) => { h_ev_id_opt_nat(h_lit("text-end:"), v.id, &v.text, h_native_fold(state, v.native)) },
+        TnEvent::ReasoningStart(v) => { h_ev_id_nat(h_lit("reasoning-start:"), v.id, h_native_fold(state, v.native)) },
+        TnEvent::ReasoningDelta(v) => { h_ev_id_text_nat(h_lit("reasoning-delta:"), v.id, v.text, h_native_fold(state, v.native)) },
+        TnEvent::ReasoningEnd(v) => { h_ev_id_opt_nat(h_lit("reasoning-end:"), v.id, &v.text, h_native_fold(state, v.native)) },
+        _ => { h_event_fold_b(state, ev) }
+    };
+}
+
+fn h_ev_id_nat(prefix: Str, id: Str, nat: Str) -> Str {
+    return str_cat(str_cat(prefix, id), str_cat(h_lit(":"), nat));
+}
+
+fn h_ev_id_text_nat(prefix: Str, id: Str, text: Str, nat: Str) -> Str {
+    let out: Str = str_cat(prefix, id);
+    out = str_cat(out, str_cat(h_lit(":"), h_esc(text)));
+    out = str_cat(out, str_cat(h_lit(":"), nat));
+    return out;
+}
+
+fn h_ev_id_opt_nat(prefix: Str, id: Str, text: &Option<Str>, nat: Str) -> Str {
+    let out: Str = str_cat(prefix, id);
+    out = str_cat(out, str_cat(h_lit(":"), h_opt_str(text)));
+    out = str_cat(out, str_cat(h_lit(":"), nat));
+    return out;
+}
+
+fn h_event_fold_b(state: &AcFoldState, ev: &TnEvent) -> Str {
+    return match ev {
+        TnEvent::ToolInputStart(v) => {
+            let out: Str = str_cat(h_lit("tool-input-start:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), v.name));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.namespace)));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_bool(&v.provider_executed)));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_fold(state, v.native)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::ToolInputDelta(v) => {
+            let out: Str = str_cat(h_lit("tool-input-delta:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), v.name));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.namespace)));
+            out = str_cat(out, str_cat(h_lit(":"), h_esc(v.text)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::ToolInputEnd(v) => {
+            let out: Str = str_cat(h_lit("tool-input-end:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), v.name));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.namespace)));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_fold(state, v.native)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::ToolInputError(v) => {
+            let out: Str = str_cat(h_lit("tool-input-error:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), v.name));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.namespace)));
+            out = str_cat(out, str_cat(h_lit(":"), h_esc(v.raw)));
+            str_cat(out, h_lit(""))
+        },
+        _ => { h_event_fold_c(state, ev) }
+    };
+}
+
+fn h_event_fold_c(state: &AcFoldState, ev: &TnEvent) -> Str {
+    return match ev {
+        TnEvent::ToolCall(v) => {
+            let input: Json = ac_store_json(state, v.input);
+            let out: Str = str_cat(h_lit("tool-call:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), v.name));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.namespace)));
+            out = str_cat(out, str_cat(h_lit(":"), tn_json_text(&input)));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_bool(&v.provider_executed)));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_fold(state, v.native)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::ToolResult(v) => {
+            let result: Json = ac_store_json(state, v.result);
+            let out: Str = str_cat(h_lit("tool-result:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), v.name));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.namespace)));
+            out = str_cat(out, str_cat(h_lit(":"), tn_json_text(&result)));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_bool(&v.provider_executed)));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_fold(state, v.native)));
+            out = str_cat(out, str_cat(h_lit(":"), h_meta_fold(state, v.metadata)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::ToolProgress(v) => {
+            let out: Str = str_cat(h_lit("tool-progress:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), h_meta_obj_fold(state, v.metadata)));
+            str_cat(out, h_lit(""))
+        },
+        _ => { h_event_fold_d(state, ev) }
+    };
+}
+
+fn h_meta_obj_fold(state: &AcFoldState, idx: i64) -> Str {
+    let fields: Vec<JsonField> = match ac_store_fields(state, idx) {
+        Some(fs) => { fs },
+        None => { Vec::new() }
+    };
+    let j: Json = Json::Obj(fields);
+    return tn_json_text(&j);
+}
+
+fn h_event_fold_d(state: &AcFoldState, ev: &TnEvent) -> Str {
+    return match ev {
+        TnEvent::StepFinish(v) => {
+            let out: Str = str_cat(h_lit("step-finish:"), ac_i64_s(v.index));
+            out = str_cat(out, str_cat(h_lit(":"), h_finish(&v.finish)));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_usage(&v.usage)));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_fold(state, v.native)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::Finish(v) => {
+            let out: Str = str_cat(h_lit("finish:"), h_finish(&v.finish));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_usage(&v.usage)));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_fold(state, v.native)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::Compaction(v) => {
+            let out: Str = str_cat(h_lit("compaction:"), v.provider);
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.id)));
+            out = str_cat(out, str_cat(h_lit(":"), h_repr(&v.representation)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::Raw(idx) => {
+            let j: Json = ac_store_json(state, idx);
+            str_cat(h_lit("raw:"), tn_json_text(&j))
+        },
+        _ => { h_lit("?") }
+    };
+}
+
+fn h_event_tn(tn: &TnState, ev: &TnEvent) -> Str {
+    return match ev {
+        TnEvent::StepStart(v) => { str_cat(h_lit("step-start:"), ac_i64_s(v.index)) },
+        TnEvent::TextStart(v) => { h_ev_id_nat(h_lit("text-start:"), v.id, h_native_tn(tn, v.native)) },
+        TnEvent::TextDelta(v) => { h_ev_id_text_nat(h_lit("text-delta:"), v.id, v.text, h_native_tn(tn, v.native)) },
+        TnEvent::TextEnd(v) => { h_ev_id_opt_nat(h_lit("text-end:"), v.id, &v.text, h_native_tn(tn, v.native)) },
+        TnEvent::ReasoningStart(v) => { h_ev_id_nat(h_lit("reasoning-start:"), v.id, h_native_tn(tn, v.native)) },
+        TnEvent::ReasoningDelta(v) => { h_ev_id_text_nat(h_lit("reasoning-delta:"), v.id, v.text, h_native_tn(tn, v.native)) },
+        TnEvent::ReasoningEnd(v) => { h_ev_id_opt_nat(h_lit("reasoning-end:"), v.id, &v.text, h_native_tn(tn, v.native)) },
+        _ => { h_event_tn_b(tn, ev) }
+    };
+}
+
+fn h_event_tn_b(tn: &TnState, ev: &TnEvent) -> Str {
+    return match ev {
+        TnEvent::ToolInputStart(v) => {
+            let out: Str = str_cat(h_lit("tool-input-start:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), v.name));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.namespace)));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_bool(&v.provider_executed)));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_tn(tn, v.native)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::ToolInputDelta(v) => {
+            let out: Str = str_cat(h_lit("tool-input-delta:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), v.name));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.namespace)));
+            out = str_cat(out, str_cat(h_lit(":"), h_esc(v.text)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::ToolInputEnd(v) => {
+            let out: Str = str_cat(h_lit("tool-input-end:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), v.name));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.namespace)));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_tn(tn, v.native)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::ToolInputError(v) => {
+            let out: Str = str_cat(h_lit("tool-input-error:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), v.name));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.namespace)));
+            out = str_cat(out, str_cat(h_lit(":"), h_esc(v.raw)));
+            str_cat(out, h_lit(""))
+        },
+        _ => { h_event_tn_c(tn, ev) }
+    };
+}
+
+fn h_tn_json(tn: &TnState, idx: i64) -> Json {
+    if idx < 0 { return Json::Null; };
+    return tn_json_clone(&tn.store.jsons[idx]);
+}
+
+fn h_event_tn_c(tn: &TnState, ev: &TnEvent) -> Str {
+    return match ev {
+        TnEvent::ToolCall(v) => {
+            let input: Json = h_tn_json(tn, v.input);
+            let out: Str = str_cat(h_lit("tool-call:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), v.name));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.namespace)));
+            out = str_cat(out, str_cat(h_lit(":"), tn_json_text(&input)));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_bool(&v.provider_executed)));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_tn(tn, v.native)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::ToolResult(v) => {
+            let result: Json = h_tn_json(tn, v.result);
+            let out: Str = str_cat(h_lit("tool-result:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), v.name));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.namespace)));
+            out = str_cat(out, str_cat(h_lit(":"), tn_json_text(&result)));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_bool(&v.provider_executed)));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_tn(tn, v.native)));
+            out = str_cat(out, str_cat(h_lit(":"), h_meta_tn(tn, v.metadata)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::ToolProgress(v) => {
+            let fields: Vec<JsonField> = tn_store_fields_or_empty(tn, v.metadata);
+            let j: Json = Json::Obj(fields);
+            let out: Str = str_cat(h_lit("tool-progress:"), v.id);
+            out = str_cat(out, str_cat(h_lit(":"), tn_json_text(&j)));
+            str_cat(out, h_lit(""))
+        },
+        _ => { h_event_tn_d(tn, ev) }
+    };
+}
+
+fn h_event_tn_d(tn: &TnState, ev: &TnEvent) -> Str {
+    return match ev {
+        TnEvent::StepFinish(v) => {
+            let out: Str = str_cat(h_lit("step-finish:"), ac_i64_s(v.index));
+            out = str_cat(out, str_cat(h_lit(":"), h_finish(&v.finish)));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_usage(&v.usage)));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_tn(tn, v.native)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::Finish(v) => {
+            let out: Str = str_cat(h_lit("finish:"), h_finish(&v.finish));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_usage(&v.usage)));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_tn(tn, v.native)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::Compaction(v) => {
+            let out: Str = str_cat(h_lit("compaction:"), v.provider);
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&v.id)));
+            out = str_cat(out, str_cat(h_lit(":"), h_repr(&v.representation)));
+            str_cat(out, h_lit(""))
+        },
+        TnEvent::Raw(idx) => {
+            let j: Json = h_tn_json(tn, idx);
+            str_cat(h_lit("raw:"), tn_json_text(&j))
+        },
+        _ => { h_lit("?") }
+    };
+}
+
+fn h_bytes(xs: &Vec<u8>) -> Str {
+    return str_from_vec(ac_clone_u8s(xs));
+}
+
+fn ac_clone_u8s(xs: &Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(xs) {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_bvec(a: i64) -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8);
+    return v;
+}
+
+fn h_push_b(v: &Vec<u8>, a: i64) {
+    v.push(a as u8);
+}
+
+// --- usage helpers + float formatting ---
+
+fn case_usage() {
+    h_case(h_lit("usage"));
+    h_line(h_optf(ac_subtract_tokens(ac_none_f(), ac_some_f(5.0))));
+    h_line(h_optf(ac_subtract_tokens(ac_some_f(10.0), ac_none_f())));
+    h_line(h_optf(ac_subtract_tokens(ac_some_f(10.0), ac_some_f(3.0))));
+    h_line(h_optf(ac_subtract_tokens(ac_some_f(10.0), ac_some_f(20.0))));
+    h_line(h_optf(ac_subtract_tokens(ac_some_f(0.0), ac_some_f(0.0))));
+    let vs: Vec<AcOptF> = Vec::new();
+    h_line(h_optf(ac_sum_tokens(&vs)));
+    vs.push(ac_none_f());
+    h_line(h_optf(ac_sum_tokens(&vs)));
+    let vs2: Vec<AcOptF> = Vec::new();
+    vs2.push(ac_some_f(1.5));
+    vs2.push(ac_none_f());
+    vs2.push(ac_some_f(2.25));
+    h_line(h_optf(ac_sum_tokens(&vs2)));
+    let vs3: Vec<AcOptF> = Vec::new();
+    vs3.push(ac_some_f(0.0 - 1.0));
+    vs3.push(ac_some_f(1.0));
+    h_line(h_optf(ac_sum_tokens(&vs3)));
+    h_vis(Some(f64_to_bits(10.0)), Some(f64_to_bits(3.0)));
+    h_vis(None, Some(f64_to_bits(3.0)));
+    h_vis(Some(f64_to_bits(2.0)), Some(f64_to_bits(5.0)));
+    h_vis(None, None);
+}
+
+fn h_vis(out: Option<u64>, rsn: Option<u64>) {
+    let u: TnUsage = tn_empty_usage();
+    u.output_tokens = out;
+    u.reasoning_tokens = rsn;
+    h_line(ac_string_of_float(ac_visible_output_tokens(&u)));
+}
+
+fn case_float_fmt() {
+    h_case(h_lit("float-fmt"));
+    h_line(ac_string_of_float(0.1));
+    h_line(ac_string_of_float(1e20));
+    h_line(ac_string_of_float(123456789.123));
+    h_line(ac_string_of_float(f64_from_bits(9223372036854775808)));
+    h_line(ac_string_of_float(1e-5));
+    h_line(ac_string_of_float(100.0));
+    h_line(ac_string_of_float(1.5));
+    h_line(ac_string_of_float(2.5e-10));
+    h_line(ac_string_of_float(1234567.891));
+    h_line(ac_string_of_float(0.30000000000000004));
+    h_line(ac_string_of_float(1e15));
+    h_line(ac_string_of_float(1e16));
+    h_line(ac_string_of_float(5e-324));
+    h_line(ac_string_of_float(1.7976931348623157e308));
+    h_fos("1.5");
+    h_fos("0x1.8p1");
+    h_fos("inf");
+    h_fos("-Infinity");
+    h_fos("nan");
+    h_fos("1_000.5");
+    h_fos("abc");
+    h_fos(" 2.5 ");
+    h_fos("1e999");
+    h_fos("0x1p-1075");
+    h_fos("5e-324");
+    h_fos("+3.");
+    h_fos(".5");
+    h_fos("0x1p10");
+    h_fos("1e");
+    h_fos("");
+    h_fos("1_");
+    h_fos("_1");
+    h_fos("0x");
+    h_fos("infinity");
+    h_fos("INFINITY");
+    h_fos("-0");
+    h_fos("2.5e-1");
+    h_fos("0b101");
+    h_fos("1.5e310");
+    h_fos("0x1.fffffffffffffp1023");
+    h_fos("0x1p-1074");
+    h_fos("123456789012345678901234567890");
+}
+
+fn h_fos(s: string) {
+    h_line(h_optf(ac_float_of_string_opt(h_lit(s))));
+}
+
+// --- ToolResultValue ---
+
+fn case_trv() {
+    h_case(h_lit("trv"));
+    let ht1: JsonT = ac_tool_result_value(None, JsonT::JString(h_lit("hello"))); h_line(h_json(&ht1));
+    let ht2: JsonT = ac_tool_result_value(None, h_j("42")); h_line(h_json(&ht2));
+    let ht3: JsonT = ac_tool_result_value(Some(h_lit("error")), JsonT::JString(h_lit("x"))); h_line(h_json(&ht3));
+    let ht4: JsonT = ac_tool_result_value(Some(h_lit("content")), h_j("[1]")); h_line(h_json(&ht4));
+    let ht5: JsonT = ac_tool_result_value(None, h_j("{\"a\":1}")); h_line(h_json(&ht5));
+    h_is_trv("{\"type\":\"json\",\"value\":42}");
+    h_is_trv("{\"type\":\"json\"}");
+    h_is_trv("{\"type\":\"text\",\"value\":\"x\"}");
+    h_is_trv("{\"type\":\"text\",\"value\":42}");
+    h_is_trv("{\"type\":\"error\",\"value\":\"x\"}");
+    h_is_trv("{\"type\":\"content\",\"value\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"file\",\"uri\":\"u\",\"mime\":\"m\"}]}");
+    h_is_trv("{\"type\":\"content\",\"value\":[{\"type\":\"text\"}]}");
+    h_is_trv("{\"type\":\"content\",\"value\":[{\"type\":\"file\",\"uri\":\"u\"}]}");
+    h_is_trv("{\"type\":\"content\",\"value\":[{\"type\":\"other\"}]}");
+    h_is_trv("{\"type\":\"content\",\"value\":[42]}");
+    h_is_trv("{\"type\":\"content\",\"value\":[]}");
+    h_is_trv("{\"type\":\"unknown\",\"value\":\"x\"}");
+    h_is_trv("{\"value\":\"x\"}");
+    h_is_trv("{\"type\":42,\"value\":\"x\"}");
+    h_is_trv("[1]");
+    h_is_trv("\"x\"");
+}
+
+fn h_is_trv(s: string) {
+    let ht6: JsonT = h_j(s); h_line(h_bool(ac_is_tool_result_value(&ht6)));
+}
+
+// --- sanitize ---
+
+fn case_sanitize_str() {
+    h_case(h_lit("sanitize-str"));
+    h_san2(104, 105);
+    h_san6(237, 160, 189, 237, 184, 128);
+    h_san3(237, 160, 189);
+    h_san3(237, 184, 128);
+    h_san1(237);
+    h_san2(237, 160);
+    h_san8(97, 237, 160, 189, 237, 184, 128, 98);
+    h_san2(195, 169);
+    h_san2(192, 175);
+    h_san4(237, 160, 189, 97);
+    h_san6(237, 175, 191, 237, 191, 191);
+    h_san6(237, 176, 128, 237, 176, 128);
+    h_san4(240, 159, 152, 128);
+    h_san0();
+    h_san3(237, 159, 191);
+    h_san3(238, 128, 128);
+}
+
+fn h_san0() {
+    let v: Vec<u8> = Vec::new();
+    h_line(h_esc(ac_sanitize_surrogates(h_bytes(&v))));
+}
+
+fn h_san1(a: i64) {
+    let v: Vec<u8> = h_bvec(a);
+    h_line(h_esc(ac_sanitize_surrogates(h_bytes(&v))));
+}
+
+fn h_san2(a: i64, b: i64) {
+    let v: Vec<u8> = h_bvec(a);
+    h_push_b(&v, b);
+    h_line(h_esc(ac_sanitize_surrogates(h_bytes(&v))));
+}
+
+fn h_san3(a: i64, b: i64, c: i64) {
+    let v: Vec<u8> = h_bvec(a);
+    h_push_b(&v, b);
+    h_push_b(&v, c);
+    h_line(h_esc(ac_sanitize_surrogates(h_bytes(&v))));
+}
+
+fn h_san4(a: i64, b: i64, c: i64, d: i64) {
+    let v: Vec<u8> = h_bvec(a);
+    h_push_b(&v, b);
+    h_push_b(&v, c);
+    h_push_b(&v, d);
+    h_line(h_esc(ac_sanitize_surrogates(h_bytes(&v))));
+}
+
+fn h_san6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) {
+    let v: Vec<u8> = h_bvec(a);
+    h_push_b(&v, b);
+    h_push_b(&v, c);
+    h_push_b(&v, d);
+    h_push_b(&v, e);
+    h_push_b(&v, f);
+    h_line(h_esc(ac_sanitize_surrogates(h_bytes(&v))));
+}
+
+fn h_san8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) {
+    let v: Vec<u8> = h_bvec(a);
+    h_push_b(&v, b);
+    h_push_b(&v, c);
+    h_push_b(&v, d);
+    h_push_b(&v, e);
+    h_push_b(&v, f);
+    h_push_b(&v, g);
+    h_push_b(&v, h);
+    h_line(h_esc(ac_sanitize_surrogates(h_bytes(&v))));
+}
+
+fn case_sanitize_json() {
+    h_case(h_lit("sanitize-json"));
+    h_sj("{\"a\":1}");
+    h_sj("\"\\ud83d\\ude00\"");
+    h_sj("\"\\ud83d\"");
+    h_sj("[\"ok\",\"\\ude00\",{\"k\":\"\\ud83d\"}]");
+    h_sj("{\"\\ud83d\":1}");
+    h_sj("42");
+    h_sj("null");
+    h_sj("[1,{\"x\":[true,null]}]");
+    h_sj("\"plain\"");
+}
+
+fn h_sj(s: string) {
+    let v: JsonT = h_j(s);
+    let t: AcSanTracked = ac_sanitize_json_tracked(&v);
+    let out: Str = str_cat(h_json(&t.value), h_lit(" changed="));
+    out = str_cat(out, h_bool(t.changed));
+    h_line(out);
+}
+
+// --- repair_json ---
+
+fn case_repair() {
+    h_case(h_lit("repair"));
+    h_rep("{\"a\":1}");
+    h_rep("\"a\tb\"");
+    h_rep("\"a\\xb\"");
+    h_rep("\"\\u00e9\"");
+    h_rep("\"\\u12zz\"");
+    h_rep("\"abc\\");
+    h_rep("\"a\\\"b\"");
+    h_rep("\"\\u12\"");
+    h_rep("\"\\u\"");
+    h_rep("plain\\ntext");
+    h_rep("\"\\q\\w\"");
+    h_rep_ctrl();
+    h_rep("\"\\u0041\\ud83d\"");
+    h_rep("\"\\\\\"");
+}
+
+fn h_rep(s: string) {
+    h_line(h_esc(ac_repair_json(h_lit(s))));
+}
+
+fn h_rep_ctrl() {
+    let v: Vec<u8> = h_bvec(34);
+    h_push_b(&v, 1);
+    h_push_b(&v, 31);
+    h_push_b(&v, 34);
+    h_line(h_esc(ac_repair_json(h_bytes(&v))));
+}
+
+// --- parse_partial ---
+
+fn h_pp_result(r: &AcPpResult) -> Str {
+    if r.kind == 0 { return str_cat(h_lit("ok "), h_json(&r.value)); };
+    if r.kind == 1 { return str_cat(h_lit("partial "), h_esc(r.message)); };
+    if r.kind == 2 { return str_cat(h_lit("malformed "), h_esc(r.message)); };
+    if r.kind == 3 { return str_cat(h_lit("failure "), h_esc(r.message)); };
+    return str_cat(h_lit("invalid "), h_esc(r.message));
+}
+
+fn case_parse_partial() {
+    h_case(h_lit("parse-partial"));
+    h_pp("{\"a\":1}");
+    h_pp("[1,2]");
+    h_pp("\"str\"");
+    h_pp("42");
+    h_pp("true");
+    h_pp("null");
+    h_pp("{\"a\":1");
+    h_pp("{\"a\":");
+    h_pp("{\"a\"");
+    h_pp("[1,2");
+    h_pp("[1,");
+    h_pp("\"abc");
+    h_pp("\"ab\\");
+    h_pp("tru");
+    h_pp("fals");
+    h_pp("nul");
+    h_pp("Infinit");
+    h_pp("-Infinit");
+    h_pp("Na");
+    h_pp("1e");
+    h_pp("1e+");
+    h_pp("12.");
+    h_pp("-");
+    h_pp("{");
+    h_pp("[");
+    h_pp("");
+    h_pp("   ");
+    h_pp("{\"a\":1}x");
+    h_pp("[1]x");
+    h_pp("{\"a\":1 \"b\":2}");
+    h_pp("{a:1}");
+    h_pp("'single'");
+    h_pp("{\"a\":01}");
+    h_pp("{\"a\":1,}");
+    h_pp("{\"a\":1/*c*/}");
+    h_pp("{\"a\":1//x\n}");
+    h_pp("[1,2,]");
+    h_pp("NaN");
+    h_pp("Infinity");
+    h_pp("-Infinity");
+    h_pp("{\"a\":[1,{\"b\":\"x\"}]}");
+    h_pp("{\"a\" : }");
+    h_pp("{\"a\":1,,\"b\":2}");
+    h_pp("[,1]");
+    h_pp("{\"a\":tru}");
+    h_pp("{\"a\":nul}");
+    h_pp("  {\"a\":1}  ");
+    h_pp("\"a\\u00e9\"");
+    h_pp("\"a\\u00\"");
+    h_pp("12e3.4");
+    h_pp("0x10");
+    h_pp("+1");
+    h_pp(".5");
+    h_pp("{\"a\":1,\"b\"}");
+    h_pp("[{\"x\":1},{\"y\":2}");
+    h_case(h_lit("parse-partial-allow"));
+    h_ppa(0, "{");
+    h_ppa(0, "\"abc\"");
+    h_ppa(0, "12");
+    h_ppa(0, "true");
+    h_ppa(0, "tru");
+    h_ppa(0, "null");
+    h_ppa(0, "nul");
+    h_ppa(ac_allow_str(), "\"abc");
+    h_ppa(ac_allow_str(), "12");
+    h_ppa(ac_allow_num(), "12");
+    h_ppa(ac_allow_num(), "\"abc");
+    h_ppa(ac_allow_obj(), "{");
+    h_ppa(ac_allow_arr(), "[1");
+    h_ppa(ac_allow_bool(), "tru");
+    h_ppa(ac_allow_null(), "nul");
+    h_ppa(ac_allow_nan(), "Na");
+    h_ppa(ac_allow_infinity(), "Infinit");
+    h_ppa(ac_allow_neg_infinity(), "-Infinit");
+    h_ppa(ac_allow_neg_infinity(), "-");
+    h_ppa(ac_allow_all(), "-Inf");
+    h_ppa(ac_allow_all() - ac_allow_obj(), "{\"a\":1");
+    h_ppa(ac_allow_all() - ac_allow_str(), "\"abc");
+    h_ppa(ac_allow_atom(), "{\"a\":1}");
+    h_ppa(ac_allow_collection(), "42");
+}
+
+fn h_pp(s: string) {
+    let r: AcPpResult = ac_parse_partial(ac_allow_all(), h_lit(s));
+    h_line(h_pp_result(&r));
+}
+
+fn h_ppa(allow: i64, s: string) {
+    let r: AcPpResult = ac_parse_partial(allow, h_lit(s));
+    h_line(h_pp_result(&r));
+}
+
+// --- cost ---
+
+fn h_fact_s(f: &AcFact) -> Str {
+    return match f {
+        AcFact::S(s) => { str_cat(h_lit("s:"), h_esc(s)) },
+        AcFact::N(bits) => { str_cat(h_lit("n:"), ac_string_of_float(f64_from_bits(bits))) },
+        AcFact::B(b) => { str_cat(h_lit("b:"), h_bool(b)) }
+    };
+}
+
+fn h_facts_s(facts: &Vec<AcFactPair>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(facts) {
+        if i > 0 { out = str_cat(out, h_lit(";")); };
+        out = str_cat(out, str_cat(facts[i].key, h_lit("=")));
+        out = str_cat(out, h_fact_s(&facts[i].fact));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_facts_std() -> Vec<AcFactPair> {
+    let facts: Vec<AcFactPair> = Vec::new();
+    facts.push(AcFactPair { key: h_lit("n"), fact: AcFact::N(f64_to_bits(10.0)) });
+    facts.push(AcFactPair { key: h_lit("s"), fact: AcFact::S(h_lit("fast")) });
+    facts.push(AcFactPair { key: h_lit("b"), fact: AcFact::B(true) });
+    facts.push(AcFactPair { key: h_lit("z"), fact: AcFact::N(f64_to_bits(0.0)) });
+    return facts;
+}
+
+fn case_cost_merge() {
+    h_case(h_lit("cost-merge"));
+    h_mg("{\"a\":1,\"b\":{\"x\":1,\"y\":2}}", "{\"b\":{\"y\":3,\"z\":4},\"c\":5}");
+    h_mg("{\"when\":{\"a\":1},\"v\":1}", "{\"when\":{\"b\":2},\"v\":2}");
+    h_mg("{\"a\":{\"x\":1}}", "{\"a\":5}");
+    h_mg("{\"a\":5}", "{\"a\":{\"x\":1}}");
+    h_mg("42", "{\"a\":1}");
+    h_mg("{\"a\":1}", "42");
+    h_mg("{}", "{\"b\":1,\"a\":2}");
+    h_mg("{\"a\":1,\"b\":2}", "{\"b\":3,\"c\":4,\"a\":5}");
+    h_mg("{\"a\":{\"when\":1}}", "{\"a\":{\"when\":2,\"z\":3}}");
+    h_mg("null", "null");
+}
+
+fn h_mg(a: string, b: string) {
+    let ht8: JsonT = h_j(a);let ht9: JsonT = h_j(b);  let ht7: JsonT = ac_merge_json(&ht8, &ht9); h_line(h_json(&ht7));
+}
+
+fn case_cost_matches() {
+    h_case(h_lit("cost-matches"));
+    h_cm("{}");
+    h_cm("{\"n\":{\"equals\":10}}");
+    h_cm("{\"n\":{\"equals\":11}}");
+    h_cm("{\"n\":{\"equals\":\"10\"}}");
+    h_cm("{\"s\":{\"equals\":\"fast\"}}");
+    h_cm("{\"b\":{\"equals\":true}}");
+    h_cm("{\"missing\":{\"equals\":1}}");
+    h_cm("{\"n\":{\"gt\":5}}");
+    h_cm("{\"n\":{\"gt\":10}}");
+    h_cm("{\"n\":{\"gte\":10}}");
+    h_cm("{\"n\":{\"lt\":20}}");
+    h_cm("{\"n\":{\"lte\":10}}");
+    h_cm("{\"n\":{\"gt\":\"x\"}}");
+    h_cm("{\"s\":{\"gt\":\"aaa\"}}");
+    h_cm("{\"s\":{\"lt\":\"aaa\"}}");
+    h_cm("{\"n\":{\"in\":[1,10,20]}}");
+    h_cm("{\"n\":{\"in\":[1,2]}}");
+    h_cm("{\"n\":{\"in\":10}}");
+    h_cm("{\"n\":{\"unknown\":1}}");
+    h_cm("{\"n\":5}");
+    h_cm("{\"all\":[{\"n\":{\"gt\":5}},{\"s\":{\"equals\":\"fast\"}}]}");
+    h_cm("{\"all\":[{\"n\":{\"gt\":5}},{\"missing\":{}}]}");
+    h_cm("{\"all\":[]}");
+    h_cm("{\"any\":[{\"n\":{\"gt\":50}},{\"s\":{\"equals\":\"fast\"}}]}");
+    h_cm("{\"any\":[{\"n\":{\"gt\":50}},{\"s\":{\"equals\":\"slow\"}}]}");
+    h_cm("{\"any\":[]}");
+    h_cm("{\"any\":[{\"missing\":{}}]}");
+    h_cm("{\"not\":{\"n\":{\"gt\":50}}}");
+    h_cm("{\"not\":{\"n\":{\"gt\":5}}}");
+    h_cm("{\"not\":{\"missing\":{}}}");
+    h_cm("{\"n\":{\"gt\":5},\"s\":{\"equals\":\"fast\"}}");
+    h_cm("{\"n\":{\"gt\":50},\"s\":{\"equals\":\"fast\"}}");
+    h_cm("42");
+    h_cm("\"x\"");
+    h_cm("{\"z\":{\"equals\":0}}");
+    h_cm("{\"n\":{\"equals\":10,\"gt\":50}}");
+}
+
+fn h_cm(w: string) {
+    let facts: Vec<AcFactPair> = h_facts_std();
+    let ht10: JsonT = h_j(w); let r: AcOptBool = ac_cost_matches(&ht10, &facts);
+    if !r.has {
+        h_line(h_lit("-"));
+        return;
+    };
+    h_line(str_cat(h_lit("+"), h_bool(r.value)));
+}
+
+fn case_cost_override() {
+    h_case(h_lit("cost-override"));
+    h_co("{\"price\":1}");
+    h_co("{\"price\":1,\"overrides\":[{\"when\":{\"n\":{\"gt\":5}},\"price\":2}]}");
+    h_co("{\"price\":1,\"overrides\":[{\"when\":{\"n\":{\"gt\":50}},\"price\":2}]}");
+    h_co("{\"price\":1,\"overrides\":[{\"when\":{\"n\":{\"gt\":5}},\"price\":2},{\"when\":{\"s\":{\"equals\":\"fast\"}},\"price\":3,\"extra\":9}]}");
+    h_co("{\"price\":1,\"overrides\":[{\"price\":2}]}");
+    h_co("{\"price\":1,\"overrides\":42}");
+    h_co("42");
+}
+
+fn h_co(p: string) {
+    let facts: Vec<AcFactPair> = h_facts_std();
+    let ht12: JsonT = h_j(p); let ht11: JsonT = ac_cost_override(&ht12, &facts); h_line(h_json(&ht11));
+}
+
+fn case_cost_factor() {
+    h_case(h_lit("cost-factor"));
+    h_cf0("2");
+    h_cf1("2", "a");
+    h_cf1("{\"a\":3}", "a");
+    h_cf2("{\"a\":{\"b\":4}}", "a", "b");
+    h_cf1("{\"a\":{\"b\":4}}", "a");
+    h_cf2("{\"a\":5}", "a", "b");
+    h_cf1("{\"a\":{}}", "a");
+    h_cf1("{\"a\":\"x\"}", "a");
+    h_cf1("{}", "a");
+    h_cf1("null", "a");
+    h_cf1("{\"a\":{\"x\":7,\"y\":8}}", "a");
+    h_cf0("\"3\"");
+    h_cf1("{\"a\":null}", "a");
+}
+
+fn h_cf0(f: string) {
+    let path: Vec<Str> = Vec::new();
+    let ht13: JsonT = h_j(f); h_line(ac_string_of_float(ac_cost_factor_at(&ht13, &path)));
+}
+
+fn h_cf1(f: string, a: string) {
+    let path: Vec<Str> = Vec::new();
+    path.push(h_lit(a));
+    let ht14: JsonT = h_j(f); h_line(ac_string_of_float(ac_cost_factor_at(&ht14, &path)));
+}
+
+fn h_cf2(f: string, a: string, b: string) {
+    let path: Vec<Str> = Vec::new();
+    path.push(h_lit(a));
+    path.push(h_lit(b));
+    let ht15: JsonT = h_j(f); h_line(ac_string_of_float(ac_cost_factor_at(&ht15, &path)));
+}
+
+fn h_usage_u1() -> AcCostUsage {
+    let u: AcCostUsage = ac_empty_cost_usage();
+    u.input_tokens = ac_some_f(1000000.0);
+    u.output_tokens = ac_some_f(500000.0);
+    return u;
+}
+
+fn h_est(cost: string, usage: &AcCostUsage, facts: &Vec<AcFactPair>) {
+    let ht16: JsonT = h_j(cost); h_line(ac_string_of_float(ac_estimate_cost(&ht16, usage, facts)));
+}
+
+fn h_no_facts() -> Vec<AcFactPair> {
+    return Vec::new();
+}
+
+fn case_cost_estimate() {
+    h_case(h_lit("cost-estimate"));
+    let u1: AcCostUsage = h_usage_u1();
+    let nf: Vec<AcFactPair> = h_no_facts();
+    h_est("{\"text\":{\"input\":{\"price\":3},\"output\":{\"price\":15}}}", &u1, &nf);
+    let u2: AcCostUsage = h_usage_u1();
+    u2.non_cached_input_tokens = ac_some_f(400000.0);
+    u2.cache_read_input_tokens = ac_some_f(300000.0);
+    u2.cache_write_input_tokens = ac_some_f(100000.0);
+    u2.reasoning_tokens = ac_some_f(100000.0);
+    h_est("{\"text\":{\"input\":{\"price\":3,\"cache\":{\"read\":0.3,\"write\":3.75}},\"output\":{\"price\":15,\"reasoning\":20}}}", &u2, &nf);
+    h_est("{\"text\":{\"input\":{\"price\":3,\"cache\":{\"read\":0.3,\"write\":3.75}},\"output\":{\"price\":15}}}", &u2, &nf);
+    let u3: AcCostUsage = h_usage_u1();
+    u3.cache_read_input_tokens = ac_some_f(200000.0);
+    h_est("{\"text\":{\"input\":{\"price\":3,\"cache\":{\"explicit\":{\"read\":0.5,\"write\":4}}},\"output\":{\"price\":15}}}", &u3, &nf);
+    h_est_ttl("1h");
+    h_est_ttl("30m");
+    h_est_ttl_none();
+    case_cost_estimate_b();
+}
+
+fn h_est_ttl(ttl: string) {
+    let u3: AcCostUsage = h_usage_u1();
+    u3.cache_read_input_tokens = ac_some_f(200000.0);
+    u3.cache_write_input_tokens = ac_some_f(100000.0);
+    let facts: Vec<AcFactPair> = Vec::new();
+    facts.push(AcFactPair { key: h_lit("cacheTTL"), fact: AcFact::S(h_lit(ttl)) });
+    h_est("{\"text\":{\"input\":{\"price\":3,\"cache\":{\"write\":{\"5m\":3.75,\"1h\":6}}},\"output\":{\"price\":15}}}", &u3, &facts);
+}
+
+fn h_est_ttl_none() {
+    let u3: AcCostUsage = h_usage_u1();
+    u3.cache_read_input_tokens = ac_some_f(200000.0);
+    u3.cache_write_input_tokens = ac_some_f(100000.0);
+    let nf: Vec<AcFactPair> = h_no_facts();
+    h_est("{\"text\":{\"input\":{\"price\":3,\"cache\":{\"write\":{\"5m\":3.75,\"1h\":6}}},\"output\":{\"price\":15}}}", &u3, &nf);
+}
+
+fn h_meter(modality: Str, side: Str) -> AcMediaMeter {
+    return AcMediaMeter { modality: modality, side: side, fields: Vec::new() };
+}
+
+fn h_meter_add(m: &AcMediaMeter, key: Str, v: f64) {
+    m.fields.push(AcNumField { key: key, bits: f64_to_bits(v) });
+}
+
+fn case_cost_estimate_b() {
+    let u1: AcCostUsage = h_usage_u1();
+    let nf: Vec<AcFactPair> = h_no_facts();
+    let u4: AcCostUsage = h_usage_u1();
+    let m1: AcMediaMeter = h_meter(h_lit("image"), h_lit("input"));
+    h_meter_add(&m1, h_lit("tokens"), 100000.0);
+    h_meter_add(&m1, h_lit("images"), 4.0);
+    u4.media.push(m1);
+    let m2: AcMediaMeter = h_meter(h_lit("audio"), h_lit("input"));
+    h_meter_add(&m2, h_lit("seconds"), 120.0);
+    u4.media.push(m2);
+    h_est("{\"text\":{\"input\":{\"price\":3},\"output\":{\"price\":15}},\"image\":{\"input\":{\"price\":2}},\"audio\":{\"input\":{\"unit\":\"minute\",\"price\":0.5}}}", &u4, &nf);
+    let u5: AcCostUsage = ac_empty_cost_usage();
+    let m3: AcMediaMeter = h_meter(h_lit("image"), h_lit("input"));
+    h_meter_add(&m3, h_lit("images"), 10.0);
+    u5.media.push(m3);
+    let m4: AcMediaMeter = h_meter(h_lit("image"), h_lit("output"));
+    h_meter_add(&m4, h_lit("megapixels"), 2.5);
+    u5.media.push(m4);
+    h_est("{\"image\":{\"input\":{\"unit\":\"image\",\"price\":0.04},\"output\":{\"unit\":\"megapixel\",\"price\":1}}}", &u5, &nf);
+    let u6: AcCostUsage = ac_empty_cost_usage();
+    u6.input_characters = ac_some_f(2000000.0);
+    h_est("{\"text\":{\"input\":{\"unit\":\"character\",\"price\":0.5}}}", &u6, &nf);
+    let u7: AcCostUsage = h_usage_u1();
+    u7.web_searches = ac_some_f(5.0);
+    h_est("{\"text\":{\"input\":{\"price\":3}},\"webSearch\":{\"price\":10}}", &u7, &nf);
+    h_est_mult("fast");
+    h_est_mult("slow");
+    let facts_n: Vec<AcFactPair> = Vec::new();
+    facts_n.push(AcFactPair { key: h_lit("n"), fact: AcFact::N(f64_to_bits(10.0)) });
+    h_est("{\"text\":{\"input\":{\"price\":3,\"overrides\":[{\"when\":{\"n\":{\"gt\":5}},\"price\":6}]}}}", &u1, &facts_n);
+    h_est("{}", &u1, &nf);
+    h_est("{\"text\":{\"input\":{\"price\":\"x\"}}}", &u1, &nf);
+    h_est("{\"text\":{\"input\":{\"unit\":\"token\",\"price\":1e-6}}}", &u1, &nf);
+    let u8: AcCostUsage = ac_empty_cost_usage();
+    let m5: AcMediaMeter = h_meter(h_lit("video"), h_lit("output"));
+    h_meter_add(&m5, h_lit("seconds"), 30.0);
+    u8.media.push(m5);
+    h_est("{\"video\":{\"output\":{\"unit\":\"second\",\"price\":0.1}}}", &u8, &nf);
+}
+
+fn h_est_mult(sval: string) {
+    let u1: AcCostUsage = h_usage_u1();
+    let facts: Vec<AcFactPair> = Vec::new();
+    facts.push(AcFactPair { key: h_lit("s"), fact: AcFact::S(h_lit(sval)) });
+    h_est("{\"text\":{\"input\":{\"price\":3}},\"multipliers\":[{\"when\":{\"s\":{\"equals\":\"fast\"}},\"factor\":{\"text\":{\"input\":{\"price\":2}}}}]}", &u1, &facts);
+}
+
+fn case_cost_facts() {
+    h_case(h_lit("cost-facts"));
+    let u: TnUsage = tn_empty_usage();
+    u.context_tokens = Some(f64_to_bits(100.0));
+    u.input_tokens = Some(f64_to_bits(50.0));
+    let ht18: JsonT = h_j("{\"service_tier\":\"priority\"}"); let ht17: Vec<AcFactPair> = ac_cost_facts(&u, &ht18, h_lit("2026-01-02"), h_lit("3"), h_lit("4"), Some(h_lit("1h"))); h_line(h_facts_s(&ht17));
+    let u2: TnUsage = tn_empty_usage();
+    u2.input_tokens = Some(f64_to_bits(50.0));
+    let ht20: JsonT = h_j("{\"speed\":\"fast\"}"); let ht19: Vec<AcFactPair> = ac_cost_facts(&u2, &ht20, h_lit("2026-01-02"), h_lit("3"), h_lit("4"), None); h_line(h_facts_s(&ht19));
+    let u3: TnUsage = tn_empty_usage();
+    let ht22: JsonT = h_j("{}"); let ht21: Vec<AcFactPair> = ac_cost_facts(&u3, &ht22, h_lit("2026-01-02"), h_lit("3"), h_lit("4"), None); h_line(h_facts_s(&ht21));
+    let ht24: JsonT = h_j("{\"speed\":\"slow\"}"); let ht23: Vec<AcFactPair> = ac_cost_facts(&u3, &ht24, h_lit("2026-01-02"), h_lit("3"), h_lit("4"), Some(h_lit("5m"))); h_line(h_facts_s(&ht23));
+    let u4: TnUsage = tn_empty_usage();
+    u4.context_tokens = Some(f64_to_bits(7.5));
+    let ht26: JsonT = h_j("{\"service_tier\":42,\"speed\":\"fast\"}"); let ht25: Vec<AcFactPair> = ac_cost_facts(&u4, &ht26, h_lit("2026-01-02"), h_lit("3"), h_lit("4"), None); h_line(h_facts_s(&ht25));
+}
+
+// --- endpoint ---
+
+fn case_endpoint() {
+    h_case(h_lit("endpoint"));
+    h_line(h_esc(ac_trim_base_url(h_lit("http://x///"))));
+    h_line(h_esc(ac_trim_base_url(h_lit("/"))));
+    h_line(h_esc(ac_trim_base_url(h_lit(""))));
+    h_line(h_esc(ac_trim_base_url(h_lit("abc"))));
+    h_line(h_esc(ac_trim_base_url(h_lit("a/b/"))));
+    h_line(h_esc(ac_encode_uri_component(h_lit("a b&c=d"))));
+    h_line(h_esc(ac_encode_uri_component(h_lit("-_.!~*'()"))));
+    h_line(h_esc(ac_encode_uri_component(h_lit("%"))));
+    let ev: Vec<u8> = h_bvec(195);
+    h_push_b(&ev, 169);
+    h_line(h_esc(ac_encode_uri_component(h_bytes(&ev))));
+    h_line(h_esc(ac_encode_uri_component(h_lit("a+b"))));
+    h_line(h_esc(ac_encode_uri_component(h_lit(""))));
+    h_vu("https://api.example.com");
+    h_vu("https://");
+    h_vu("https://a b");
+    h_vu("foo://x");
+    h_vu("1http://x");
+    h_vu("http:/x");
+    h_vu("http://");
+    h_vu("a+b-c.d://h");
+    h_vu("https://xy");
+    h_vu("https://x");
+    h_vu("://x");
+    h_vu("http:// x");
+    h_vu("HTTP://EXAMPLE.COM");
+    h_vu("http://x/y z");
+    h_vu("http://x?y=1");
+    h_vu("");
+    h_vu("http: //x");
+    h_vu("a://b c");
+    case_endpoint_query();
+}
+
+fn h_vu(s: string) {
+    h_line(h_bool(ac_valid_url(h_lit(s))));
+}
+
+fn h_q1(key: Str, v1: Str) -> Vec<AcQueryInput> {
+    let vals: Vec<Str> = Vec::new();
+    vals.push(v1);
+    let q: Vec<AcQueryInput> = Vec::new();
+    q.push(AcQueryInput { key: key, values: vals });
+    return q;
+}
+
+fn h_q0() -> Vec<AcQueryInput> {
+    return Vec::new();
+}
+
+fn case_endpoint_query() {
+    let ht27: Vec<AcQueryInput> = h_q0(); h_line(h_esc(ac_apply_query(h_lit("http://x/p"), &ht27)));
+    let ht28: Vec<AcQueryInput> = h_q1(h_lit("a"), h_lit("1")); h_line(h_esc(ac_apply_query(h_lit("http://x/p"), &ht28)));
+    let ht29: Vec<AcQueryInput> = h_q1(h_lit("a"), h_lit("1")); h_line(h_esc(ac_apply_query(h_lit("http://x/p?a=0&b=2"), &ht29)));
+    let ht30: Vec<AcQueryInput> = h_q1(h_lit("c"), h_lit("3")); h_line(h_esc(ac_apply_query(h_lit("http://x/p?a=0&b=2"), &ht30)));
+    let q2: Vec<AcQueryInput> = Vec::new();
+    let vals2: Vec<Str> = Vec::new();
+    vals2.push(h_lit("1"));
+    vals2.push(h_lit("2"));
+    q2.push(AcQueryInput { key: h_lit("a"), values: vals2 });
+    h_line(h_esc(ac_apply_query(h_lit("http://x/p"), &q2)));
+    let q3: Vec<AcQueryInput> = Vec::new();
+    q3.push(AcQueryInput { key: h_lit("a"), values: Vec::new() });
+    h_line(h_esc(ac_apply_query(h_lit("http://x/p?a=0"), &q3)));
+    let ht31: Vec<AcQueryInput> = h_q1(h_lit("a b"), h_lit("1")); h_line(h_esc(ac_apply_query(h_lit("http://x/p?a%20b=0"), &ht31)));
+    let ht32: Vec<AcQueryInput> = h_q1(h_lit("a"), h_lit("1")); h_line(h_esc(ac_apply_query(h_lit("http://x/p?"), &ht32)));
+    let ht33: Vec<AcQueryInput> = h_q1(h_lit("c"), h_lit("3")); h_line(h_esc(ac_apply_query(h_lit("http://x/p?a=1&&b=2"), &ht33)));
+    let ht34: Vec<AcQueryInput> = h_q1(h_lit("a"), h_lit("1")); h_line(h_esc(ac_apply_query(h_lit("http://x/p?a"), &ht34)));
+    let ht35: Vec<AcQueryInput> = h_q1(h_lit("b"), h_lit("9")); h_line(h_esc(ac_apply_query(h_lit("http://x/p?b=2&a=0&b=3"), &ht35)));
+    let ht36: Vec<AcQueryInput> = h_q1(h_lit("k&"), h_lit("v=")); h_line(h_esc(ac_apply_query(h_lit("http://x/p"), &ht36)));
+    let ht37: Vec<AcQueryInput> = h_q1(h_lit("q"), h_lit("x y")); h_er(Some(h_lit("https://api.example.com/")), "/v1/chat", &ht37);
+    let ht38: Vec<AcQueryInput> = h_q0(); h_er(None, "/v1", &ht38);
+    let ht39: Vec<AcQueryInput> = h_q0(); h_er(Some(h_lit("not a url")), "/v1", &ht39);
+    let ht40: Vec<AcQueryInput> = h_q0(); h_er(Some(h_lit("https://h")), "", &ht40);
+    let ht41: Vec<AcQueryInput> = h_q0(); h_er(Some(h_lit("")), "https://h/p", &ht41);
+}
+
+fn h_er(base: Option<Str>, path: string, q: &Vec<AcQueryInput>) {
+    let r: AcEndpointResult = ac_endpoint_render(base, h_lit(path), q);
+    if r.ok {
+        h_line(str_cat(h_lit("ok "), h_esc(r.url)));
+        return;
+    };
+    h_line(str_cat(h_lit("err "), h_esc(r.error)));
+}
+
+// --- tool history ---
+
+fn h_hist_part_s(store: &Vec<JsonT>, p: &AcHistPart) -> Str {
+    if p.kind == 0 { return str_cat(h_lit("text:"), h_esc(p.text)); };
+    if p.kind == 1 {
+        let out: Str = str_cat(h_lit("call:"), p.call.id);
+        out = str_cat(out, str_cat(h_lit("/"), p.call.name));
+        out = str_cat(out, str_cat(h_lit("/"), h_opt_str(&p.call.namespace)));
+        out = str_cat(out, str_cat(h_lit("/"), h_bool(p.call.provider_executed)));
+        return out;
+    };
+    if p.kind == 2 {
+        let out: Str = str_cat(h_lit("result:"), p.result.id);
+        out = str_cat(out, str_cat(h_lit("/"), p.result.name));
+        out = str_cat(out, str_cat(h_lit("/"), h_opt_str(&p.result.namespace)));
+        out = str_cat(out, str_cat(h_lit("/"), h_bool(p.result.provider_executed)));
+        let ht42: JsonT = ac_hist_store_get(store, p.result.result_idx); out = str_cat(out, str_cat(h_lit(":"), h_json(&ht42)));
+        return out;
+    };
+    let ht43: JsonT = ac_hist_store_get(store, p.file_idx); return str_cat(h_lit("file:"), h_json(&ht43));
+}
+
+fn h_hist_s(out: &AcHistOutput) -> Str {
+    let text: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(out.messages) {
+        if i > 0 { text = str_cat(text, h_lit("\n")); };
+        text = str_cat(text, str_cat(out.messages[i].role, h_lit("[")));
+        let j: i64 = 0;
+        while j < len(out.messages[i].content) {
+            if j > 0 { text = str_cat(text, h_lit(",")); };
+            text = str_cat(text, h_hist_part_s(&out.store, &out.messages[i].content[j]));
+            j = j + 1;
+        }
+        text = str_cat(text, h_lit("]"));
+        i = i + 1;
+    }
+    return text;
+}
+
+fn h_hmsg(role: Str, content: Vec<AcHistPart>) -> AcHistMessage {
+    return AcHistMessage { role: role, content: content };
+}
+
+fn h_hcall(id: Str, name: Str, ns: Option<Str>, pe: bool) -> AcHistPart {
+    return ac_hist_call_part(AcHistCall { id: id, name: name, namespace: ns, provider_executed: pe });
+}
+
+fn h_hresult(store: &Vec<JsonT>, id: Str, name: Str, ns: Option<Str>, pe: bool, result: JsonT) -> AcHistPart {
+    let idx: i64 = ac_hist_store_push(store, result);
+    return ac_hist_result_part(AcHistToolResult { id: id, name: name, namespace: ns, provider_executed: pe, result_idx: idx });
+}
+
+fn h_parts1(a: AcHistPart) -> Vec<AcHistPart> {
+    let v: Vec<AcHistPart> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_parts2(a: AcHistPart, b: AcHistPart) -> Vec<AcHistPart> {
+    let v: Vec<AcHistPart> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_run_hist(store: &Vec<JsonT>, msgs: &Vec<AcHistMessage>) {
+    let out: AcHistOutput = ac_normalize_tool_history(store, msgs);
+    h_line(h_hist_s(&out));
+}
+
+fn case_history() {
+    h_case(h_lit("history"));
+    h_hist_1();
+    h_hist_2();
+    h_hist_3();
+    h_hist_4();
+}
+
+fn h_hist_1() {
+    let store: Vec<JsonT> = Vec::new();
+    let msgs: Vec<AcHistMessage> = Vec::new();
+    msgs.push(h_hmsg(h_lit("user"), h_parts1(ac_hist_text(h_lit("hi")))));
+    msgs.push(h_hmsg(h_lit("assistant"), h_parts1(h_hcall(h_lit("c1"), h_lit("f"), None, false))));
+    msgs.push(h_hmsg(h_lit("tool"), h_parts1(h_hresult(&store, h_lit("c1"), h_lit("f"), None, false, JsonT::JString(h_lit("done"))))));
+    msgs.push(h_hmsg(h_lit("user"), h_parts1(ac_hist_text(h_lit("next")))));
+    h_run_hist(&store, &msgs);
+    let store2: Vec<JsonT> = Vec::new();
+    let msgs2: Vec<AcHistMessage> = Vec::new();
+    msgs2.push(h_hmsg(h_lit("assistant"), h_parts1(h_hcall(h_lit("c1"), h_lit("f"), None, false))));
+    msgs2.push(h_hmsg(h_lit("user"), h_parts1(ac_hist_text(h_lit("next")))));
+    h_run_hist(&store2, &msgs2);
+    h_hist_1b();
+}
+
+fn h_hist_1b() {
+    let store3: Vec<JsonT> = Vec::new();
+    let msgs3: Vec<AcHistMessage> = Vec::new();
+    msgs3.push(h_hmsg(h_lit("assistant"), h_parts1(h_hcall(h_lit("c1"), h_lit("f"), Some(h_lit("ns")), false))));
+    msgs3.push(h_hmsg(h_lit("tool"), h_parts1(h_hresult(&store3, h_lit("c1"), h_lit("g"), None, false, h_j("1")))));
+    h_run_hist(&store3, &msgs3);
+    let store4: Vec<JsonT> = Vec::new();
+    let msgs4: Vec<AcHistMessage> = Vec::new();
+    msgs4.push(h_hmsg(h_lit("assistant"), h_parts1(h_hcall(h_lit("c1"), h_lit("f"), None, true))));
+    msgs4.push(h_hmsg(h_lit("user"), h_parts1(ac_hist_text(h_lit("next")))));
+    h_run_hist(&store4, &msgs4);
+    let store5: Vec<JsonT> = Vec::new();
+    let msgs5: Vec<AcHistMessage> = Vec::new();
+    msgs5.push(h_hmsg(h_lit("tool"), h_parts1(h_hresult(&store5, h_lit("c9"), h_lit("f"), None, true, JsonT::JString(h_lit("x"))))));
+    h_run_hist(&store5, &msgs5);
+}
+
+fn h_hist_result_case(result: string) {
+    let store: Vec<JsonT> = Vec::new();
+    let msgs: Vec<AcHistMessage> = Vec::new();
+    msgs.push(h_hmsg(h_lit("assistant"), h_parts1(h_hcall(h_lit("c1"), h_lit("f"), None, false))));
+    msgs.push(h_hmsg(h_lit("tool"), h_parts1(h_hresult(&store, h_lit("c1"), h_lit("f"), None, false, h_j(result)))));
+    h_run_hist(&store, &msgs);
+}
+
+fn h_hist_2() {
+    h_hist_result_case("{\"type\":\"text\",\"value\":\"\"}");
+    h_hist_result_case("{\"type\":\"error\",\"value\":\"\"}");
+    h_hist_result_case("{\"type\":\"json\"}");
+    h_hist_result_case("{\"type\":\"content\",\"value\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"text\",\"text\":\"keep\"}]}");
+    h_hist_result_case("{\"type\":\"content\",\"value\":[{\"type\":\"text\",\"text\":\"\"}]}");
+    h_hist_result_case("{\"type\":\"content\",\"value\":[{\"type\":\"text\",\"text\":\"a\"}]}");
+}
+
+fn h_hist_3() {
+    let store: Vec<JsonT> = Vec::new();
+    let msgs: Vec<AcHistMessage> = Vec::new();
+    msgs.push(h_hmsg(h_lit("assistant"), h_parts1(h_hcall(h_lit("c1"), h_lit("f"), None, false))));
+    msgs.push(h_hmsg(h_lit("system"), h_parts1(ac_hist_text(h_lit("sys")))));
+    msgs.push(h_hmsg(h_lit("tool"), h_parts1(h_hresult(&store, h_lit("c1"), h_lit("f"), None, false, h_j("1")))));
+    msgs.push(h_hmsg(h_lit("user"), h_parts1(ac_hist_text(h_lit("u")))));
+    h_run_hist(&store, &msgs);
+    let store2: Vec<JsonT> = Vec::new();
+    let msgs2: Vec<AcHistMessage> = Vec::new();
+    msgs2.push(h_hmsg(h_lit("assistant"), h_parts1(h_hcall(h_lit("c1"), h_lit("f"), None, false))));
+    msgs2.push(h_hmsg(h_lit("system"), h_parts1(ac_hist_text(h_lit("sys")))));
+    msgs2.push(h_hmsg(h_lit("user"), h_parts1(ac_hist_text(h_lit("u")))));
+    h_run_hist(&store2, &msgs2);
+    h_hist_3b();
+}
+
+fn h_hist_3b() {
+    let store3: Vec<JsonT> = Vec::new();
+    let msgs3: Vec<AcHistMessage> = Vec::new();
+    msgs3.push(h_hmsg(h_lit("assistant"), h_parts2(h_hcall(h_lit("c1"), h_lit("f"), None, false), h_hcall(h_lit("c1"), h_lit("g"), Some(h_lit("n")), false))));
+    msgs3.push(h_hmsg(h_lit("user"), h_parts1(ac_hist_text(h_lit("u")))));
+    h_run_hist(&store3, &msgs3);
+    let store4: Vec<JsonT> = Vec::new();
+    let msgs4: Vec<AcHistMessage> = Vec::new();
+    msgs4.push(h_hmsg(h_lit("tool"), Vec::new()));
+    msgs4.push(h_hmsg(h_lit("user"), h_parts1(ac_hist_text(h_lit("u")))));
+    h_run_hist(&store4, &msgs4);
+    let store5: Vec<JsonT> = Vec::new();
+    let msgs5: Vec<AcHistMessage> = Vec::new();
+    msgs5.push(h_hmsg(h_lit("tool"), h_parts1(h_hresult(&store5, h_lit("cx"), h_lit("f"), None, false, h_j("1")))));
+    h_run_hist(&store5, &msgs5);
+}
+
+fn h_hist_4() {
+    let store: Vec<JsonT> = Vec::new();
+    let msgs: Vec<AcHistMessage> = Vec::new();
+    msgs.push(h_hmsg(h_lit("assistant"), h_parts2(h_hcall(h_lit("c1"), h_lit("f"), None, false), h_hcall(h_lit("c2"), h_lit("g"), None, false))));
+    msgs.push(h_hmsg(h_lit("tool"), h_parts1(h_hresult(&store, h_lit("c2"), h_lit("g"), None, false, h_j("2")))));
+    msgs.push(h_hmsg(h_lit("assistant"), h_parts1(ac_hist_text(h_lit("a")))));
+    h_run_hist(&store, &msgs);
+    let store2: Vec<JsonT> = Vec::new();
+    let fidx: i64 = ac_hist_store_push(&store2, h_j("{\"uri\":\"u\"}"));
+    let msgs2: Vec<AcHistMessage> = Vec::new();
+    msgs2.push(h_hmsg(h_lit("system"), h_parts1(ac_hist_text(h_lit("s")))));
+    msgs2.push(h_hmsg(h_lit("assistant"), h_parts2(ac_hist_text(h_lit("a")), ac_hist_file_part(fidx))));
+    msgs2.push(h_hmsg(h_lit("tool"), h_parts1(ac_hist_text(h_lit("t")))));
+    h_run_hist(&store2, &msgs2);
+    h_hist_result_case("{\"type\":\"content\",\"value\":[42]}");
+    h_hist_result_case("{\"type\":\"json\",\"value\":null}");
+}
+
+// --- ResponseFold ---
+
+fn h_fold_content_s(state: &AcFoldState, c: &AcFoldContent) -> Str {
+    if c.kind == 0 {
+        let out: Str = str_cat(h_lit("text:"), h_esc(c.text));
+        out = str_cat(out, str_cat(h_lit(":"), h_native_fold(state, c.native)));
+        return out;
+    };
+    if c.kind == 1 {
+        let out: Str = str_cat(h_lit("reasoning:"), h_esc(c.text));
+        out = str_cat(out, str_cat(h_lit(":"), h_native_fold(state, c.native)));
+        return out;
+    };
+    if c.kind == 2 {
+        let input: Json = ac_store_json(state, c.input_idx);
+        let out: Str = str_cat(h_lit("call:"), c.id);
+        out = str_cat(out, str_cat(h_lit("/"), c.name));
+        out = str_cat(out, str_cat(h_lit("/"), h_opt_str(&c.namespace)));
+        out = str_cat(out, str_cat(h_lit(":"), tn_json_text(&input)));
+        out = str_cat(out, str_cat(h_lit(":"), h_opt_bool(&c.provider_executed)));
+        out = str_cat(out, str_cat(h_lit(":"), h_native_fold(state, c.native)));
+        return out;
+    };
+    if c.kind == 3 {
+        let result: Json = ac_store_json(state, c.input_idx);
+        let out: Str = str_cat(h_lit("result:"), c.id);
+        out = str_cat(out, str_cat(h_lit("/"), c.name));
+        out = str_cat(out, str_cat(h_lit("/"), h_opt_str(&c.namespace)));
+        out = str_cat(out, str_cat(h_lit(":"), tn_json_text(&result)));
+        out = str_cat(out, str_cat(h_lit(":"), h_opt_bool(&c.provider_executed)));
+        out = str_cat(out, str_cat(h_lit(":"), h_native_fold(state, c.native)));
+        return out;
+    };
+    let out: Str = str_cat(h_lit("compaction:"), c.provider);
+    out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&c.compaction_id)));
+    out = str_cat(out, str_cat(h_lit(":"), h_repr(&c.representation)));
+    return out;
+}
+
+fn h_fold_report(state: &AcFoldState) {
+    let content: Vec<AcFoldContent> = ac_fold_content(state);
+    let out: Str = h_lit("content=[");
+    let i: i64 = 0;
+    while i < len(content) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, h_fold_content_s(state, &content[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, h_lit("]"));
+    h_line(out);
+    h_line(str_cat(h_lit("text="), h_esc(ac_fold_text(state))));
+    h_line(str_cat(h_lit("reasoning="), h_esc(ac_fold_reasoning(state))));
+    let calls: Vec<AcFoldContent> = ac_fold_tool_calls(state);
+    let cout: Str = h_lit("calls=[");
+    let j: i64 = 0;
+    while j < len(calls) {
+        if j > 0 { cout = str_cat(cout, h_lit(",")); };
+        let input: Json = ac_store_json(state, calls[j].input_idx);
+        cout = str_cat(cout, str_cat(calls[j].id, h_lit("/")));
+        cout = str_cat(cout, str_cat(calls[j].name, h_lit(":")));
+        cout = str_cat(cout, tn_json_text(&input));
+        j = j + 1;
+    }
+    cout = str_cat(cout, h_lit("]"));
+    h_line(cout);
+    let iout: Str = h_lit("invalid=[");
+    let k: i64 = 0;
+    while k < len(state.invalid) {
+        if k > 0 { iout = str_cat(iout, h_lit(",")); };
+        iout = str_cat(iout, str_cat(state.invalid[k].id, h_lit("/")));
+        iout = str_cat(iout, str_cat(state.invalid[k].name, h_lit(":")));
+        iout = str_cat(iout, h_esc(state.invalid[k].raw));
+        k = k + 1;
+    }
+    iout = str_cat(iout, h_lit("]"));
+    h_line(iout);
+    h_line(str_cat(h_lit("partial="), h_esc(ac_fold_partial(state))));
+    h_fold_complete_line(state);
+}
+
+fn h_fold_complete_line(state: &AcFoldState) {
+    let completed: Option<AcFoldResponse> = ac_fold_complete(state);
+    match completed {
+        None => { h_line(h_lit("complete=-")); },
+        Some(r) => {
+            let out: Str = str_cat(h_lit("complete=+"), h_finish(&r.finish));
+            out = str_cat(out, str_cat(h_lit(" usage="), h_opt_usage(&r.usage)));
+            out = str_cat(out, h_lit(" events=["));
+            let i: i64 = 0;
+            while i < len(r.events) {
+                if i > 0 { out = str_cat(out, h_lit(",")); };
+                out = str_cat(out, h_event_fold(state, &r.events[i]));
+                i = i + 1;
+            }
+            out = str_cat(out, h_lit("]"));
+            h_line(out);
+        }
+    };
+}
+
+fn h_nat1(key: Str, v: Json) -> Vec<JsonField> {
+    let fs: Vec<JsonField> = Vec::new();
+    fs.push(JsonField { key: key, value: v });
+    return fs;
+}
+
+fn h_ev_text_start(state: &AcFoldState, id: Str, native: i64) {
+    let ht44: TnEvent = TnEvent::TextStart(TnIdNative { id: id, native: native }); ac_fold_reduce(state, &ht44);
+}
+
+fn h_ev_text_delta(state: &AcFoldState, id: Str, text: Str, native: i64) {
+    let ht45: TnEvent = TnEvent::TextDelta(TnIdTextNative { id: id, text: text, native: native }); ac_fold_reduce(state, &ht45);
+}
+
+fn h_ev_text_end(state: &AcFoldState, id: Str, text: Option<Str>, native: i64) {
+    let ht46: TnEvent = TnEvent::TextEnd(TnIdOptTextNative { id: id, text: text, native: native }); ac_fold_reduce(state, &ht46);
+}
+
+fn h_finish_stop() -> TnFinishDetails {
+    return TnFinishDetails { reason: TnFinishReason::Stop, detail: None, raw: None };
+}
+
+fn case_fold_basic() {
+    h_case(h_lit("fold-basic"));
+    let st: AcFoldState = ac_fold_empty();
+    h_ev_text_start(&st, h_lit("t1"), 0 - 1);
+    h_ev_text_delta(&st, h_lit("t1"), h_lit("Hel"), 0 - 1);
+    let nat: i64 = ac_ev_native(&st, Some(h_nat1(h_lit("a"), Json::Int(1))));
+    h_ev_text_delta(&st, h_lit("t1"), h_lit("lo"), nat);
+    h_ev_text_end(&st, h_lit("t1"), None, 0 - 1);
+    h_fold_report(&st);
+    let ht47: TnEvent = TnEvent::Finish(TnFinish { finish: h_finish_stop(), usage: None, native: 0 - 1 }); ac_fold_reduce(&st, &ht47);
+    h_fold_report(&st);
+}
+
+fn case_fold_final_override() {
+    h_case(h_lit("fold-final-override"));
+    let st: AcFoldState = ac_fold_empty();
+    h_ev_text_delta(&st, h_lit("t1"), h_lit("abc"), 0 - 1);
+    h_ev_text_end(&st, h_lit("t1"), Some(h_lit("final")), 0 - 1);
+    h_fold_report(&st);
+    h_ev_text_delta(&st, h_lit("t1"), h_lit("more"), 0 - 1);
+    h_fold_report(&st);
+    h_ev_text_delta(&st, h_lit("t1"), h_lit(""), 0 - 1);
+    h_fold_report(&st);
+    h_ev_text_end(&st, h_lit("t2"), Some(h_lit("new")), 0 - 1);
+    h_ev_text_end(&st, h_lit("t3"), None, 0 - 1);
+    h_fold_report(&st);
+}
+
+fn case_fold_mixed() {
+    h_case(h_lit("fold-mixed"));
+    let st: AcFoldState = ac_fold_empty();
+    let ht48: TnEvent = TnEvent::ReasoningDelta(TnIdTextNative { id: h_lit("r1"), text: h_lit("think"), native: 0 - 1 }); ac_fold_reduce(&st, &ht48);
+    h_ev_text_delta(&st, h_lit("t1"), h_lit("say"), 0 - 1);
+    let ht49: TnEvent = TnEvent::ReasoningEnd(TnIdOptTextNative { id: h_lit("r1"), text: Some(h_lit("thought")), native: 0 - 1 }); ac_fold_reduce(&st, &ht49);
+    let input_idx: i64 = ac_ev_store_json(&st, Json::Obj(h_nat1(h_lit("x"), Json::Int(3))));
+    let ht50: TnEvent = TnEvent::ToolCall(TnToolCall { id: h_lit("c1"), name: h_lit("f"), namespace: Some(h_lit("ns")), input: input_idx, provider_executed: Some(true), native: 0 - 1 }); ac_fold_reduce(&st, &ht50);
+    let ht51: TnEvent = TnEvent::ToolInputError(TnToolInputError { id: h_lit("c2"), name: h_lit("g"), namespace: None, raw: h_lit("{bad") }); ac_fold_reduce(&st, &ht51);
+    let result_idx: i64 = ac_ev_store_json(&st, Json::Text(h_lit("ok")));
+    let meta_idx: i64 = ac_ev_store_fields_list(&st, h_nat1(h_lit("m"), Json::Bool(true)));
+    let ht52: TnEvent = TnEvent::ToolResult(TnToolResult { id: h_lit("c1"), name: h_lit("f"), namespace: Some(h_lit("ns")), result: result_idx, provider_executed: None, native: 0 - 1, metadata: meta_idx }); ac_fold_reduce(&st, &ht52);
+    let ht53: TnEvent = TnEvent::Compaction(TnCompaction { provider: h_lit("p"), id: Some(h_lit("k1")), representation: TnCompactionRepresentation::Summary(Some(h_lit("sum"))) }); ac_fold_reduce(&st, &ht53);
+    let ht54: TnEvent = TnEvent::StepStart(TnStepStart { index: 0 }); ac_fold_reduce(&st, &ht54);
+    let u: TnUsage = tn_empty_usage();
+    u.input_tokens = Some(f64_to_bits(10.0));
+    u.output_tokens = Some(f64_to_bits(5.0));
+    let ht55: TnEvent = TnEvent::StepFinish(TnStepFinish { index: 0, finish: TnFinishDetails { reason: TnFinishReason::ToolCalls, detail: Some(h_lit("d")), raw: None }, usage: Some(u), native: 0 - 1 }); ac_fold_reduce(&st, &ht55);
+    h_fold_report(&st);
+    let ht56: TnEvent = TnEvent::Finish(TnFinish { finish: TnFinishDetails { reason: TnFinishReason::Stop, detail: None, raw: Some(h_lit("stop")) }, usage: None, native: 0 - 1 }); ac_fold_reduce(&st, &ht56);
+    h_fold_report(&st);
+}
+
+fn case_fold_usage_replace() {
+    h_case(h_lit("fold-usage-replace"));
+    let st: AcFoldState = ac_fold_empty();
+    let u1: TnUsage = tn_empty_usage();
+    u1.input_tokens = Some(f64_to_bits(1.0));
+    let ht57: TnEvent = TnEvent::StepFinish(TnStepFinish { index: 0, finish: TnFinishDetails { reason: TnFinishReason::Length, detail: None, raw: None }, usage: Some(u1), native: 0 - 1 }); ac_fold_reduce(&st, &ht57);
+    let u2: TnUsage = tn_empty_usage();
+    u2.input_tokens = Some(f64_to_bits(2.0));
+    let ht58: TnEvent = TnEvent::Finish(TnFinish { finish: TnFinishDetails { reason: TnFinishReason::Length, detail: None, raw: None }, usage: Some(u2), native: 0 - 1 }); ac_fold_reduce(&st, &ht58);
+    h_fold_report(&st);
+}
+
+fn case_fold_native_update() {
+    h_case(h_lit("fold-native-update"));
+    let st: AcFoldState = ac_fold_empty();
+    let n1: i64 = ac_ev_native(&st, Some(h_nat1(h_lit("v"), Json::Int(1))));
+    h_ev_text_start(&st, h_lit("t1"), n1);
+    h_ev_text_delta(&st, h_lit("t1"), h_lit("x"), 0 - 1);
+    h_fold_report(&st);
+    let n2: i64 = ac_ev_native(&st, Some(h_nat1(h_lit("v"), Json::Int(2))));
+    h_ev_text_delta(&st, h_lit("t1"), h_lit("y"), n2);
+    h_fold_report(&st);
+    let n3: i64 = ac_ev_native(&st, Some(h_nat1(h_lit("v"), Json::Int(3))));
+    h_ev_text_end(&st, h_lit("t1"), None, n3);
+    h_fold_report(&st);
+}
+
+// --- partial / ai_error ---
+
+fn case_partial() {
+    h_case(h_lit("partial"));
+    let err: AcAiError = AcAiError { reason_tag: h_lit("Provider"), message: h_lit("boom"), partial: None };
+    let ht59: AcAiError = ac_with_partial(&err, None); h_show_err(&ht59);
+    let ht60: AcAiError = ac_with_partial(&err, Some(AcPartial { text: h_lit("part") })); h_show_err(&ht60);
+    let st: AcFoldState = ac_fold_empty();
+    let ht61: Option<AcPartial> = ac_partial_of_fold(&st); h_line(h_opt_partial(&ht61));
+    h_ev_text_delta(&st, h_lit("t"), h_lit("hi"), 0 - 1);
+    let ht62: Option<AcPartial> = ac_partial_of_fold(&st); h_line(h_opt_partial(&ht62));
+    let p: AcPartial = AcPartial { text: h_lit("x") };
+    let ht63: JsonT = ac_partial_to_json(&p); h_line(h_json(&ht63));
+    h_pj("{\"text\":\"x\"}");
+    h_pj("{\"text\":42}");
+    h_pj("{}");
+    h_pj("[1]");
+    h_pj("{\"other\":\"x\",\"text\":\"y\"}");
+}
+
+fn h_show_err(e: &AcAiError) {
+    let out: Str = str_cat(e.reason_tag, h_lit(":"));
+    out = str_cat(out, h_esc(e.message));
+    out = str_cat(out, str_cat(h_lit(":"), h_opt_partial(&e.partial)));
+    h_line(out);
+}
+
+fn h_opt_partial(p: &Option<AcPartial>) -> Str {
+    return match p {
+        Some(v) => { str_cat(h_lit("+"), h_esc(v.text)) },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_pj(s: string) {
+    let ht65: JsonT = h_j(s); let ht64: Option<AcPartial> = ac_partial_of_json(&ht65); h_line(h_opt_partial(&ht64));
+}
+
+// --- Secret / Auth ---
+
+fn h_headers_s(hs: &Vec<AcHeader>) -> Str {
+    let out: Str = h_lit("[");
+    let i: i64 = 0;
+    while i < len(hs) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, str_cat(hs[i].name, h_lit("=")));
+        out = str_cat(out, h_esc(hs[i].value));
+        i = i + 1;
+    }
+    out = str_cat(out, h_lit("]"));
+    return out;
+}
+
+fn h_apply_s(r: &AcApplyResult) -> Str {
+    if r.ok { return str_cat(h_lit("ok "), h_headers_s(&r.headers)); };
+    let out: Str = str_cat(h_lit("err "), h_esc(r.missing.source));
+    out = str_cat(out, str_cat(h_lit(":"), h_esc(r.missing.message)));
+    return out;
+}
+
+fn h_cred_s(r: &AcCredResult) -> Str {
+    if r.ok { return str_cat(h_lit("ok "), h_esc(r.secret)); };
+    let out: Str = str_cat(h_lit("err "), h_esc(r.missing.source));
+    out = str_cat(out, str_cat(h_lit(":"), h_esc(r.missing.message)));
+    return out;
+}
+
+fn h_header(name: Str, value: Str) -> AcHeader {
+    return AcHeader { name: name, value: value };
+}
+
+fn h_env1(name: Str, value: Str) -> Vec<AcEnvPair> {
+    let env: Vec<AcEnvPair> = Vec::new();
+    env.push(AcEnvPair { name: name, value: value });
+    return env;
+}
+
+fn h_env0() -> Vec<AcEnvPair> {
+    return Vec::new();
+}
+
+fn case_secret() {
+    h_case(h_lit("secret"));
+    let s: Str = ac_secret_make(h_lit("hunter2"));
+    h_line(h_esc(ac_secret_value(s)));
+    h_line(ac_secret_to_string(s));
+    let ht66: JsonT = ac_secret_to_json(s); h_line(h_json(&ht66));
+    h_line(h_bool(ac_secret_is_placeholder(s)));
+    h_line(h_bool(ac_secret_is_placeholder(ac_secret_make(h_lit("<redacted>")))));
+}
+
+fn case_auth_headers() {
+    h_case(h_lit("auth-headers"));
+    let h0: Vec<AcHeader> = Vec::new();
+    h0.push(h_header(h_lit("X-A"), h_lit("1")));
+    h0.push(h_header(h_lit("authorization"), h_lit("old")));
+    h0.push(h_header(h_lit("x-a"), h_lit("2")));
+    let ht67: Vec<AcHeader> = ac_auth_set_header(&h0, h_lit("X-A"), h_lit("9")); h_line(h_headers_s(&ht67));
+    let ht68: Vec<AcHeader> = ac_auth_set_header(&h0, h_lit("new"), h_lit("v")); h_line(h_headers_s(&ht68));
+    let ht69: Vec<AcHeader> = ac_auth_remove_header(&h0, h_lit("AUTHORIZATION")); h_line(h_headers_s(&ht69));
+    let ht70: Vec<AcHeader> = ac_auth_remove_header(&h0, h_lit("zzz")); h_line(h_headers_s(&ht70));
+    let ht71: Option<Str> = ac_auth_get_header(&h0, h_lit("x-a")); h_line(h_opt_str(&ht71));
+    let ht72: Option<Str> = ac_auth_get_header(&h0, h_lit("zzz")); h_line(h_opt_str(&ht72));
+    let empty: Vec<AcHeader> = Vec::new();
+    let ht73: Vec<AcHeader> = ac_auth_set_header(&empty, h_lit("A"), h_lit("b")); h_line(h_headers_s(&ht73));
+}
+
+fn case_auth_cred() {
+    h_case(h_lit("auth-cred"));
+    let creds: AcCredArena = ac_cred_arena_new();
+    let env0: Vec<AcEnvPair> = h_env0();
+    let envk: Vec<AcEnvPair> = h_env1(h_lit("K"), h_lit("v"));
+    h_load(&creds, ac_cred_optional(&creds, h_lit("optional value"), Some(h_lit("k1"))), &env0);
+    h_load(&creds, ac_cred_optional(&creds, h_lit("optional value"), None), &env0);
+    h_load(&creds, ac_cred_optional(&creds, h_lit("optional value"), Some(h_lit(""))), &env0);
+    h_load(&creds, ac_cred_optional(&creds, h_lit("optional value"), Some(h_lit("<redacted>"))), &env0);
+    h_load(&creds, ac_cred_optional(&creds, h_lit("src"), None), &env0);
+    h_load(&creds, ac_cred_config(&creds, h_lit("K")), &envk);
+    h_load(&creds, ac_cred_config(&creds, h_lit("K")), &env0);
+    let envke: Vec<AcEnvPair> = h_env1(h_lit("K"), h_lit(""));
+    h_load(&creds, ac_cred_config(&creds, h_lit("K")), &envke);
+    let o1: i64 = ac_cred_optional(&creds, h_lit("optional value"), None);
+    let c1: i64 = ac_cred_config(&creds, h_lit("K"));
+    h_load(&creds, ac_cred_or_else(&creds, o1, c1), &envk);
+    let o2: i64 = ac_cred_optional(&creds, h_lit("optional value"), Some(h_lit("a")));
+    h_load(&creds, ac_cred_or_else(&creds, o2, c1), &envk);
+    let o3: i64 = ac_cred_optional(&creds, h_lit("optional value"), None);
+    let o4: i64 = ac_cred_optional(&creds, h_lit("second"), None);
+    h_load(&creds, ac_cred_or_else(&creds, o3, o4), &env0);
+    let ht74: AcCredResult = ac_secret_result(h_lit(""), h_lit("s1")); h_line(h_cred_s(&ht74));
+    let ht75: AcCredResult = ac_secret_result(h_lit("<redacted>"), h_lit("s1")); h_line(h_cred_s(&ht75));
+    let ht76: AcCredResult = ac_secret_result(h_lit("ok"), h_lit("s1")); h_line(h_cred_s(&ht76));
+}
+
+fn h_load(creds: &AcCredArena, cred: i64, env: &Vec<AcEnvPair>) {
+    let ht77: AcCredResult = ac_cred_load(creds, cred, env); h_line(h_cred_s(&ht77));
+}
+
+fn h_apply(arena: &AcDefArena, creds: &AcCredArena, def: i64, headers: &Vec<AcHeader>, env: &Vec<AcEnvPair>) {
+    let ht78: AcApplyResult = ac_def_apply(arena, creds, def, headers, env); h_line(h_apply_s(&ht78));
+}
+
+fn case_auth_defs() {
+    h_case(h_lit("auth-defs"));
+    let arena: AcDefArena = ac_def_arena_new();
+    let creds: AcCredArena = ac_cred_arena_new();
+    let env0: Vec<AcEnvPair> = h_env0();
+    let envk: Vec<AcEnvPair> = h_env1(h_lit("K"), h_lit("v"));
+    let h1: Vec<AcHeader> = Vec::new();
+    h1.push(h_header(h_lit("authorization"), h_lit("old")));
+    h1.push(h_header(h_lit("x"), h_lit("1")));
+    let empty: Vec<AcHeader> = Vec::new();
+    h_apply(&arena, &creds, ac_def_none(&arena), &h1, &env0);
+    h_apply(&arena, &creds, ac_def_remove(&arena, h_lit("Authorization")), &h1, &env0);
+    h_apply(&arena, &creds, ac_def_bearer(&arena, &creds, h_lit("tok")), &h1, &env0);
+    h_apply(&arena, &creds, ac_def_bearer(&arena, &creds, h_lit("")), &h1, &env0);
+    h_apply(&arena, &creds, ac_def_bearer(&arena, &creds, h_lit("<redacted>")), &h1, &env0);
+    h_apply(&arena, &creds, ac_def_header(&arena, &creds, h_lit("x-api-key"), h_lit("k")), &h1, &env0);
+    let ck: i64 = ac_cred_config(&creds, h_lit("K"));
+    h_apply(&arena, &creds, ac_def_credential_bearer(&arena, ck), &empty, &envk);
+    let cn: i64 = ac_cred_optional(&creds, h_lit("optional value"), None);
+    h_apply(&arena, &creds, ac_def_credential_header(&arena, cn, h_lit("x-k")), &empty, &env0);
+    h_apply(&arena, &creds, ac_def_custom(&arena, 0), &h1, &env0);
+    h_apply(&arena, &creds, ac_def_custom(&arena, 1), &h1, &env0);
+    h_apply(&arena, &creds, ac_def_custom(&arena, 2), &h1, &env0);
+    case_auth_defs_b(&arena, &creds);
+}
+
+fn case_auth_defs_b(arena: &AcDefArena, creds: &AcCredArena) {
+    let env0: Vec<AcEnvPair> = h_env0();
+    let h1: Vec<AcHeader> = Vec::new();
+    h1.push(h_header(h_lit("authorization"), h_lit("old")));
+    h1.push(h_header(h_lit("x"), h_lit("1")));
+    let empty: Vec<AcHeader> = Vec::new();
+    let d1: i64 = ac_def_and_then(arena, ac_def_bearer(arena, creds, h_lit("t")), ac_def_header(arena, creds, h_lit("x-k"), h_lit("v")));
+    h_apply(arena, creds, d1, &empty, &env0);
+    let d2: i64 = ac_def_and_then(arena, ac_def_bearer(arena, creds, h_lit("")), ac_def_header(arena, creds, h_lit("x-k"), h_lit("v")));
+    h_apply(arena, creds, d2, &empty, &env0);
+    let d3: i64 = ac_def_and_then(arena, ac_def_bearer(arena, creds, h_lit("t")), ac_def_header(arena, creds, h_lit("x-k"), h_lit("")));
+    h_apply(arena, creds, d3, &empty, &env0);
+    let d4: i64 = ac_def_or_else(arena, ac_def_bearer(arena, creds, h_lit("")), ac_def_header(arena, creds, h_lit("x-k"), h_lit("v")));
+    h_apply(arena, creds, d4, &empty, &env0);
+    let d5: i64 = ac_def_or_else(arena, ac_def_bearer(arena, creds, h_lit("t")), ac_def_header(arena, creds, h_lit("x-k"), h_lit("v")));
+    h_apply(arena, creds, d5, &empty, &env0);
+    let d6: i64 = ac_def_or_else(arena, ac_def_bearer(arena, creds, h_lit("")), ac_def_header(arena, creds, h_lit("x-k"), h_lit("")));
+    h_apply(arena, creds, d6, &empty, &env0);
+    let d7: i64 = ac_def_and_then(arena, ac_def_remove(arena, h_lit("x")), ac_def_bearer(arena, creds, h_lit("t")));
+    h_apply(arena, creds, d7, &h1, &env0);
+}
+
+fn h_fmt_s(f: &AcApiKey) {
+    let out: Str = h_lit("env=[");
+    let i: i64 = 0;
+    while i < len(f.env) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, f.env[i]);
+        i = i + 1;
+    }
+    out = str_cat(out, str_cat(h_lit("] header="), f.header));
+    out = str_cat(out, str_cat(h_lit(" prefix="), h_esc(f.prefix)));
+    out = str_cat(out, str_cat(h_lit(" auth_token="), h_opt_bool(&f.auth_token)));
+    h_line(out);
+}
+
+fn h_env_names2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_env_names1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn case_auth_apikey() {
+    h_case(h_lit("auth-apikey"));
+    let ht79: AcApiKey = ac_api_key(None, None, None, h_env_names2(h_lit("K1"), h_lit("K2"))); h_fmt_s(&ht79);
+    let ht80: AcApiKey = ac_api_key(Some(h_lit("x-api-key")), None, None, h_env_names1(h_lit("K"))); h_fmt_s(&ht80);
+    let ht81: AcApiKey = ac_api_key(Some(h_lit("Authorization")), None, None, h_env_names1(h_lit("K"))); h_fmt_s(&ht81);
+    let ht82: AcApiKey = ac_api_key(Some(h_lit("x-k")), Some(h_lit("P ")), None, h_env_names1(h_lit("K"))); h_fmt_s(&ht82);
+    let ht83: AcApiKey = ac_api_key(None, None, Some(true), Vec::new()); h_fmt_s(&ht83);
+    let creds: AcCredArena = ac_cred_arena_new();
+    let arena: AcDefArena = ac_def_arena_new();
+    let envk: Vec<AcEnvPair> = h_env1(h_lit("K1"), h_lit("envv"));
+    let ht84: Vec<Str> = h_env_names1(h_lit("K1")); h_load(&creds, ac_api_key_credential(&creds, Some(h_lit("direct")), &ht84), &envk);
+    let envk2: Vec<AcEnvPair> = h_env1(h_lit("K2"), h_lit("v2"));
+    let ht85: Vec<Str> = h_env_names2(h_lit("K1"), h_lit("K2")); h_load(&creds, ac_api_key_credential(&creds, None, &ht85), &envk2);
+    let env0: Vec<AcEnvPair> = h_env0();
+    let ht86: Vec<Str> = h_env_names2(h_lit("K1"), h_lit("K2")); h_load(&creds, ac_api_key_credential(&creds, None, &ht86), &env0);
+    let envk1: Vec<AcEnvPair> = h_env1(h_lit("K1"), h_lit("v1"));
+    let ht87: Vec<Str> = h_env_names1(h_lit("K1")); h_load(&creds, ac_api_key_credential(&creds, Some(h_lit("")), &ht87), &envk1);
+    let ht88: Vec<Str> = Vec::new(); h_load(&creds, ac_api_key_credential(&creds, None, &ht88), &env0);
+    let empty: Vec<AcHeader> = Vec::new();
+    let fmt1: AcApiKey = ac_api_key(None, None, None, h_env_names1(h_lit("K")));
+    let cs: i64 = ac_cred_optional(&creds, h_lit("optional value"), Some(h_lit("s")));
+    h_apply(&arena, &creds, ac_def_from_api_key(&arena, &fmt1, cs), &empty, &env0);
+    let fmt2: AcApiKey = ac_api_key(Some(h_lit("x-k")), None, None, h_env_names1(h_lit("K")));
+    h_apply(&arena, &creds, ac_def_from_api_key(&arena, &fmt2, cs), &empty, &env0);
+}
+
+fn h_keyed(arena: &AcDefArena, creds: &AcCredArena, def: i64, env: &Vec<AcEnvPair>) {
+    if arena.nodes[def].wk_kind == 0 {
+        h_line(h_lit("no-with-key"));
+        return;
+    };
+    let cred: i64 = ac_cred_optional(creds, h_lit("optional value"), Some(h_lit("kk")));
+    let keyed: i64 = ac_def_apply_with_key(arena, def, cred);
+    let empty: Vec<AcHeader> = Vec::new();
+    h_apply(arena, creds, keyed, &empty, env);
+}
+
+fn case_auth_from_authentication() {
+    h_case(h_lit("auth-from-authentication"));
+    let arena: AcDefArena = ac_def_arena_new();
+    let creds: AcCredArena = ac_cred_arena_new();
+    let fmt: AcApiKey = ac_api_key(None, None, None, h_env_names1(h_lit("K1")));
+    let env1: Vec<AcEnvPair> = h_env1(h_lit("K1"), h_lit("envkey"));
+    let env0: Vec<AcEnvPair> = h_env0();
+    let empty: Vec<AcHeader> = Vec::new();
+    let d_none: i64 = ac_from_authentication(&arena, &creds, &fmt, 1, h_lit(""));
+    h_apply(&arena, &creds, d_none, &empty, &env1);
+    h_keyed(&arena, &creds, d_none, &env1);
+    let d_some: i64 = ac_from_authentication(&arena, &creds, &fmt, 2, h_lit("explicit"));
+    h_apply(&arena, &creds, d_some, &empty, &env1);
+    h_keyed(&arena, &creds, d_some, &env1);
+    let d_env: i64 = ac_from_authentication(&arena, &creds, &fmt, 0, h_lit(""));
+    h_apply(&arena, &creds, d_env, &empty, &env1);
+    let d_missing: i64 = ac_from_authentication(&arena, &creds, &fmt, 0, h_lit(""));
+    h_apply(&arena, &creds, d_missing, &empty, &env0);
+}
+
+fn h_render_node(fmt: &AcApiKey) -> AcDefNode {
+    let node: AcDefNode = ac_def_node(0);
+    node.wk_kind = 1;
+    node.fmt = ac_clone_api_key(fmt);
+    return node;
+}
+
+fn case_auth_with_key_compose() {
+    h_case(h_lit("auth-with-key-compose"));
+    let arena: AcDefArena = ac_def_arena_new();
+    let creds: AcCredArena = ac_cred_arena_new();
+    let fmt: AcApiKey = ac_api_key(None, None, None, h_env_names1(h_lit("K1")));
+    let env0: Vec<AcEnvPair> = h_env0();
+    let empty: Vec<AcHeader> = Vec::new();
+    let left: i64 = ac_def_with_key(&arena, ac_def_bearer(&arena, &creds, h_lit("base")), h_render_node(&fmt));
+    let right: i64 = ac_def_header(&arena, &creds, h_lit("x-r"), h_lit("rv"));
+    let both: i64 = ac_def_and_then(&arena, left, right);
+    h_apply(&arena, &creds, both, &empty, &env0);
+    h_keyed(&arena, &creds, both, &env0);
+    let right_keyed: i64 = ac_def_with_key(&arena, ac_def_header(&arena, &creds, h_lit("x-r"), h_lit("rv")), h_render_node(&fmt));
+    let both2: i64 = ac_def_and_then(&arena, ac_def_bearer(&arena, &creds, h_lit("base")), right_keyed);
+    h_apply(&arena, &creds, both2, &empty, &env0);
+    h_keyed(&arena, &creds, both2, &env0);
+    let oe: i64 = ac_def_or_else(&arena, ac_def_bearer(&arena, &creds, h_lit("")), right_keyed);
+    h_apply(&arena, &creds, oe, &empty, &env0);
+    h_keyed(&arena, &creds, oe, &env0);
+    let oe2: i64 = ac_def_or_else(&arena, left, right);
+    h_keyed(&arena, &creds, oe2, &env0);
+    let plain: i64 = ac_def_bearer(&arena, &creds, h_lit("x"));
+    h_keyed(&arena, &creds, plain, &env0);
+    let inner: i64 = ac_def_and_then(&arena, left, right);
+    let nested: i64 = ac_def_and_then(&arena, inner, ac_def_remove(&arena, h_lit("x-r")));
+    let hxr: Vec<AcHeader> = Vec::new();
+    hxr.push(h_header(h_lit("x-r"), h_lit("old")));
+    h_apply(&arena, &creds, nested, &hxr, &env0);
+    h_keyed(&arena, &creds, nested, &env0);
+}
+
+fn case_auth_to_ai_error() {
+    h_case(h_lit("auth-to-ai-error"));
+    let ht89: AcMissing = ac_auth_missing(h_lit("mysrc")); let e: AcHeader = ac_auth_to_ai_error(&ht89);
+    h_line(str_cat(str_cat(e.name, h_lit(":")), h_esc(e.value)));
+}
+
+// --- Media ---
+
+fn h_asset_s(a: &AcAsset) -> Str {
+    let ht90: JsonT = ac_media_asset_to_json(None, a); let out: Str = str_cat(h_lit("ok "), h_json(&ht90));
+    out = str_cat(out, str_cat(h_lit(" kind="), ac_media_kind(a)));
+    out = str_cat(out, str_cat(h_lit(" mt="), a.media_type));
+    return out;
+}
+
+fn h_media_result_s(r: &AcMediaResult) -> Str {
+    if r.ok { return h_asset_s(&r.asset); };
+    return str_cat(h_lit("err "), h_esc(r.error));
+}
+
+fn case_media_kind() {
+    h_case(h_lit("media-kind"));
+    h_line(ac_media_kind_of(h_lit("image/png")));
+    h_line(ac_media_kind_of(h_lit("IMAGE/PNG")));
+    h_line(ac_media_kind_of(h_lit("video/mp4")));
+    h_line(ac_media_kind_of(h_lit("audio/mpeg")));
+    h_line(ac_media_kind_of(h_lit("application/pdf")));
+    h_line(ac_media_kind_of(h_lit("text/plain")));
+    h_line(ac_media_kind_of(h_lit("application/json")));
+    h_line(ac_media_kind_of(h_lit("")));
+    h_line(ac_media_kind_of(h_lit("text")));
+    h_line(ac_media_kind_of(h_lit("image")));
+    h_line(ac_media_kind_of(h_lit("application/pdfx")));
+}
+
+fn h_png_bytes() -> Str {
+    let v: Vec<u8> = h_bvec(137);
+    h_push_b(&v, 80);
+    h_push_b(&v, 78);
+    h_push_b(&v, 71);
+    h_push_b(&v, 13);
+    h_push_b(&v, 10);
+    h_push_b(&v, 26);
+    h_push_b(&v, 10);
+    return h_bytes(&v);
+}
+
+fn case_media_detect() {
+    h_case(h_lit("media-detect"));
+    let ht91: Option<Str> = ac_media_detect_media_type(h_png_bytes()); h_line(h_opt_str(&ht91));
+    let jpg: Vec<u8> = h_bvec(255);
+    h_push_b(&jpg, 216);
+    h_push_b(&jpg, 255);
+    h_push_b(&jpg, 224);
+    let ht92: Option<Str> = ac_media_detect_media_type(h_bytes(&jpg)); h_line(h_opt_str(&ht92));
+    let gif: Vec<u8> = h_bvec(71);
+    h_push_b(&gif, 73);
+    h_push_b(&gif, 70);
+    h_push_b(&gif, 56);
+    h_push_b(&gif, 57);
+    h_push_b(&gif, 97);
+    let ht93: Option<Str> = ac_media_detect_media_type(h_bytes(&gif)); h_line(h_opt_str(&ht93));
+    let pdf: Vec<u8> = h_bvec(37);
+    h_push_b(&pdf, 80);
+    h_push_b(&pdf, 68);
+    h_push_b(&pdf, 70);
+    h_push_b(&pdf, 45);
+    let ht94: Option<Str> = ac_media_detect_media_type(h_bytes(&pdf)); h_line(h_opt_str(&ht94));
+    let ht95: Option<Str> = ac_media_detect_media_type(h_lit("hello")); h_line(h_opt_str(&ht95));
+    let ht96: Option<Str> = ac_media_detect_media_type(h_lit("")); h_line(h_opt_str(&ht96));
+    let webp: Vec<u8> = h_bvec(82);
+    h_push_b(&webp, 73);
+    h_push_b(&webp, 70);
+    h_push_b(&webp, 70);
+    h_push_b(&webp, 0);
+    h_push_b(&webp, 0);
+    h_push_b(&webp, 0);
+    h_push_b(&webp, 0);
+    h_push_b(&webp, 87);
+    h_push_b(&webp, 69);
+    h_push_b(&webp, 66);
+    h_push_b(&webp, 80);
+    let ht97: Option<Str> = ac_media_detect_media_type(h_bytes(&webp)); h_line(h_opt_str(&ht97));
+    let ht98: Option<Str> = ac_media_file_media_type(h_lit("h"), h_lit("x.png")); h_line(h_opt_str(&ht98));
+    let ht99: Option<Str> = ac_media_file_media_type(h_png_bytes(), h_lit("x.txt")); h_line(h_opt_str(&ht99));
+    let ht100: Option<Str> = ac_media_file_media_type(h_lit("h"), h_lit("x.unknown")); h_line(h_opt_str(&ht100));
+    let ht101: Option<Str> = ac_media_file_media_type(h_lit("h"), h_lit("noext")); h_line(h_opt_str(&ht101));
+    let ht102: Option<Str> = ac_media_media_type_extension(h_lit("image/png")); h_line(h_opt_str(&ht102));
+    let ht103: Option<Str> = ac_media_media_type_extension(h_lit("image/jpeg")); h_line(h_opt_str(&ht103));
+    let ht104: Option<Str> = ac_media_media_type_extension(h_lit("application/pdf")); h_line(h_opt_str(&ht104));
+    let ht105: Option<Str> = ac_media_media_type_extension(h_lit("text/plain")); h_line(h_opt_str(&ht105));
+    let ht106: Option<Str> = ac_media_media_type_extension(h_lit("x/y")); h_line(h_opt_str(&ht106));
+    let ht107: Option<Str> = ac_media_media_type_extension(h_lit("audio/mpeg")); h_line(h_opt_str(&ht107));
+    let ht108: Option<Str> = ac_media_media_type_extension(h_lit("video/mp4")); h_line(h_opt_str(&ht108));
+    let ht109: Option<Str> = ac_media_media_type_extension(h_lit("image/gif")); h_line(h_opt_str(&ht109));
+    let ht110: Option<Str> = ac_media_media_type_extension(h_lit("image/webp")); h_line(h_opt_str(&ht110));
+}
+
+fn case_media_ctors() {
+    h_case(h_lit("media-ctors"));
+    let ht111: AcAsset = ac_media_bytes(None, h_lit("hello")); h_line(h_asset_s(&ht111));
+    let ht112: AcAsset = ac_media_bytes(Some(h_lit("text/plain")), h_lit("hello")); h_line(h_asset_s(&ht112));
+    let png2v: Vec<u8> = h_bvec(137);
+    h_push_b(&png2v, 80);
+    h_push_b(&png2v, 78);
+    h_push_b(&png2v, 71);
+    h_push_b(&png2v, 13);
+    h_push_b(&png2v, 10);
+    h_push_b(&png2v, 26);
+    h_push_b(&png2v, 10);
+    h_push_b(&png2v, 1);
+    h_push_b(&png2v, 2);
+    let png2: Str = h_bytes(&png2v);
+    let ht113: AcAsset = ac_media_bytes(None, png2); h_line(h_asset_s(&ht113));
+    let ht114: AcAsset = ac_media_base64(h_lit("aGk="), h_lit("image/png")); h_line(h_asset_s(&ht114));
+    let ht115: AcAsset = ac_media_url(None, ac_none_f(), h_lit("https://x/y.png")); h_line(h_asset_s(&ht115));
+    let ht116: AcAsset = ac_media_url(Some(h_lit("image/png")), ac_some_f(123.5), h_lit("https://x/y")); h_line(h_asset_s(&ht116));
+    let ht117: AcAsset = ac_media_url(None, ac_some_f(1e20), h_lit("https://x/y")); h_line(h_asset_s(&ht117));
+    let ht118: AcAsset = ac_media_ref(None, h_lit("prov"), h_lit("id1")); h_line(h_asset_s(&ht118));
+    let ht119: AcAsset = ac_media_ref(Some(h_lit("audio/mpeg")), h_lit("prov"), h_lit("id1")); h_line(h_asset_s(&ht119));
+    let ht121: AcAsset = ac_media_base64(h_lit("aGk="), h_lit("image/png")); let ht120: JsonT = ac_media_asset_to_json(Some(h_j("{\"w\":3}")), &ht121); h_line(h_json(&ht120));
+    let ht122: AcAsset = ac_media_url(None, ac_some_f(42.0), h_lit("https://x")); h_line(h_optf(ac_media_expires_at(&ht122)));
+    let ht123: AcAsset = ac_media_base64(h_lit("aGk="), h_lit("image/png")); h_line(h_optf(ac_media_expires_at(&ht123)));
+    let ht124: AcAsset = ac_media_bytes(Some(h_lit("IMAGE/PNG")), h_lit("hi")); h_inl(&ht124);
+    let ht125: AcAsset = ac_media_base64(h_lit("aGk="), h_lit("Image/Png")); h_inl(&ht125);
+    let ht126: AcAsset = ac_media_url(None, ac_none_f(), h_lit("https://x")); h_inl(&ht126);
+    let ht127: AcAsset = ac_media_ref(None, h_lit("p"), h_lit("i")); h_inl(&ht127);
+    let ht128: AcAsset = ac_media_bytes(Some(h_lit("image/png")), h_lit("x")); h_line(h_bool(ac_media_is_image_asset(&ht128)));
+    let ht129: AcAsset = ac_media_url(None, ac_none_f(), h_lit("https://x")); h_line(h_bool(ac_media_is_image_asset(&ht129)));
+    let ht130: AcAsset = ac_media_url(Some(h_lit("text/plain")), ac_none_f(), h_lit("https://x")); h_line(h_bool(ac_media_is_image_asset(&ht130)));
+    let ht131: AcAsset = ac_media_ref(None, h_lit("p"), h_lit("i")); h_line(h_bool(ac_media_is_image_asset(&ht131)));
+    let ht132: AcAsset = ac_media_base64(h_lit("aGk="), h_lit("audio/mpeg")); h_line(h_bool(ac_media_is_image_asset(&ht132)));
+    let ht134: AcAsset = ac_media_url(None, ac_none_f(), h_lit("file:///etc/passwd")); let ht133: Option<Str> = ac_media_local_file_rejection(&ht134); h_line(h_opt_str(&ht133));
+    let ht136: AcAsset = ac_media_url(None, ac_none_f(), h_lit("  FILE:x")); let ht135: Option<Str> = ac_media_local_file_rejection(&ht136); h_line(h_opt_str(&ht135));
+    let ht138: AcAsset = ac_media_url(None, ac_none_f(), h_lit("https://x")); let ht137: Option<Str> = ac_media_local_file_rejection(&ht138); h_line(h_opt_str(&ht137));
+    let ht140: AcAsset = ac_media_ref(None, h_lit("p"), h_lit("file:id")); let ht139: Option<Str> = ac_media_local_file_rejection(&ht140); h_line(h_opt_str(&ht139));
+    let ht142: AcAsset = ac_media_base64(h_lit("aGk="), h_lit("image/png")); let ht141: Option<Str> = ac_media_local_file_rejection(&ht142); h_line(h_opt_str(&ht141));
+}
+
+fn h_inl(a: &AcAsset) {
+    let r: AcInline = ac_media_inline(a);
+    if !r.has {
+        h_line(h_lit("-"));
+        return;
+    };
+    let out: Str = str_cat(r.media_type, h_lit("|"));
+    out = str_cat(out, r.encoded);
+    out = str_cat(out, str_cat(h_lit("|"), h_esc(r.data_url)));
+    h_line(out);
+}
+
+fn case_media_data_url() {
+    h_case(h_lit("media-data-url"));
+    h_pdu("data:image/png;base64,aGk=");
+    h_pdu("DATA:image/png;base64,aGk=");
+    h_pdu("data:image/png;charset=utf-8;base64,aGk=");
+    h_pdu("data:image/png,aGk=");
+    h_pdu("data:;base64,aGk=");
+    h_pdu("data:image/png;;base64,aGk=");
+    h_pdu("data:image/png;base64");
+    h_pdu("data:image/png;BASE64,aGk=");
+    h_pdu("data:text/plain;base64,");
+    h_pdu("http://x");
+    h_pdu("data:");
+    let ht143: AcMediaResult = ac_media_from_data_url(h_lit("data:image/png;base64,aGk=")); h_line(h_media_result_s(&ht143));
+    let ht144: AcMediaResult = ac_media_from_data_url(h_lit("nope")); h_line(h_media_result_s(&ht144));
+    h_tf("data:image/png;base64,aGk=", "image/jpeg");
+    h_tf("https://x/y", "image/png");
+    h_tf("aGk=", "image/png");
+    h_tf("a://b", "text/plain");
+    h_tf("x", "image/png");
+}
+
+fn h_pdu(s: string) {
+    let r: Option<AcAsset> = ac_media_parse_data_url(h_lit(s));
+    match r {
+        None => { h_line(h_lit("-")); },
+        Some(a) => { let ht9001: JsonT = ac_media_asset_to_json(None, &a); h_line(str_cat(h_lit("+"), h_json(&ht9001))); }
+    };
+}
+
+fn h_tf(uri: string, mime: string) {
+    let ht145: AcAsset = ac_media_from_tool_file(h_lit(uri), h_lit(mime)); h_line(h_asset_s(&ht145));
+}
+
+fn case_media_base64() {
+    h_case(h_lit("media-base64"));
+    h_b64("aGk=");
+    h_b64("aGk");
+    h_b64("aGk==");
+    h_b64("aGk===");
+    h_b64("a Gk=");
+    h_b64("aGk= ");
+    h_b64("aGk=x");
+    h_b64("aGk=\n");
+    h_b64("ab-_");
+    h_b64("ab+/");
+    h_b64("ab!");
+    h_b64("");
+    h_b64("=");
+    h_b64("====");
+    h_b64("YWI=");
+    h_b64("YQ==");
+    h_b64d("aGk=");
+    h_b64d("YWI=");
+    h_b64d("YQ==");
+    h_b64d("YQ");
+    h_b64d("YWI");
+    h_b64d("aG k=");
+    h_b64d("!!!!");
+    h_b64d("");
+    h_b64d("aGVsbG8gd29ybGQ=");
+    h_b64d("aGVsbG8gd29ybGQhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEh");
+    h_b64e("");
+    h_b64e("f");
+    h_b64e("fo");
+    h_b64e("foo");
+    h_b64e("foob");
+    h_b64e("fooba");
+    h_b64e("foobar");
+    h_b64e("hello world");
+}
+
+fn h_b64(s: string) {
+    h_line(h_bool(ac_media_is_base64(h_lit(s))));
+}
+
+fn h_b64d(s: string) {
+    h_line(h_esc(ac_media_base64_decode_head(h_lit(s))));
+}
+
+fn h_b64e(s: string) {
+    h_line(ac_media_base64_encode(h_lit(s)));
+}
+
+fn case_media_make() {
+    h_case(h_lit("media-make"));
+    h_mk_asset();
+    h_mk_bytes_png();
+    let ht146: AcMediaInput = AcMediaInput::BytesInput(h_lit("hello")); h_mk(None, &ht146);
+    let ht147: AcMediaInput = AcMediaInput::BytesInput(h_lit("hello")); h_mk(Some(h_lit("text/plain")), &ht147);
+    let ht148: AcMediaInput = AcMediaInput::UrlInput(h_lit("data:image/png;base64,aGk=")); h_mk(None, &ht148);
+    let ht149: AcMediaInput = AcMediaInput::UrlInput(h_lit("data:image/png;base64,aGk=")); h_mk(Some(h_lit("image/jpeg")), &ht149);
+    let ht150: AcMediaInput = AcMediaInput::UrlInput(h_lit("data:bad")); h_mk(None, &ht150);
+    let ht151: AcMediaInput = AcMediaInput::UrlInput(h_lit("https://x/y")); h_mk(None, &ht151);
+    let ht152: AcMediaInput = AcMediaInput::UrlInput(h_lit("https://x/y")); h_mk(Some(h_lit("image/png")), &ht152);
+    let ht153: AcMediaInput = AcMediaInput::StringInput(h_lit("data:image/png;base64,aGk=")); h_mk(None, &ht153);
+    let ht154: AcMediaInput = AcMediaInput::StringInput(h_lit("HTTPS://x/y")); h_mk(None, &ht154);
+    let ht155: AcMediaInput = AcMediaInput::StringInput(h_lit("http://x/y")); h_mk(None, &ht155);
+    let ht156: AcMediaInput = AcMediaInput::StringInput(h_lit("iVBORw0KGgo=")); h_mk(None, &ht156);
+    let ht157: AcMediaInput = AcMediaInput::StringInput(h_lit("aGk=")); h_mk(None, &ht157);
+    let ht158: AcMediaInput = AcMediaInput::StringInput(h_lit("aGk=")); h_mk(Some(h_lit("image/png")), &ht158);
+    let ht159: AcMediaInput = AcMediaInput::StringInput(h_lit("not base64!!")); h_mk(None, &ht159);
+    let ht160: AcMediaInput = AcMediaInput::StringInput(h_lit("data:bad")); h_mk(None, &ht160);
+    h_img_png();
+    let ht161: AcMediaInput = AcMediaInput::StringInput(h_lit("aGVsbG8=")); h_img(None, &ht161);
+    let ht162: AcMediaInput = AcMediaInput::UrlInput(h_lit("https://x/y")); h_img(None, &ht162);
+    let ht163: AcMediaInput = AcMediaInput::UrlInput(h_lit("https://x/y")); h_img(Some(h_lit("audio/mpeg")), &ht163);
+}
+
+fn h_mk(mt: Option<Str>, input: &AcMediaInput) {
+    let ht164: AcMediaResult = ac_media_make(mt, input); h_line(h_media_result_s(&ht164));
+}
+
+fn h_img(mt: Option<Str>, input: &AcMediaInput) {
+    let ht165: AcMediaResult = ac_media_image(mt, input); h_line(h_media_result_s(&ht165));
+}
+
+fn h_mk_asset() {
+    let a: AcAsset = ac_media_base64(h_lit("aGk="), h_lit("image/png"));
+    let ht166: AcMediaInput = AcMediaInput::Asset(a); h_mk(None, &ht166);
+    let a2: AcAsset = ac_media_base64(h_lit("aGk="), h_lit("image/png"));
+    let ht167: AcMediaInput = AcMediaInput::Asset(a2); h_mk(Some(h_lit("text/plain")), &ht167);
+}
+
+fn h_mk_bytes_png() {
+    let ht168: AcMediaInput = AcMediaInput::BytesInput(h_png_bytes()); h_mk(None, &ht168);
+}
+
+fn h_img_png() {
+    let ht169: AcMediaInput = AcMediaInput::BytesInput(h_png_bytes()); h_img(None, &ht169);
+}
+
+fn case_media_source_json() {
+    h_case(h_lit("media-source-json"));
+    h_soj("{\"type\":\"base64\",\"data\":\"aGk=\",\"mediaType\":\"image/png\"}");
+    h_soj("{\"type\":\"bytes\",\"data\":\"aGk=\",\"mediaType\":\"image/png\"}");
+    h_soj("{\"type\":\"bytes\",\"data\":\"aGk\",\"mediaType\":\"image/png\"}");
+    h_soj("{\"type\":\"bytes\",\"data\":\"!!!\",\"mediaType\":\"image/png\"}");
+    h_soj("{\"type\":\"url\",\"url\":\"  https://x  \",\"mediaType\":\"image/png\",\"expiresAt\":42.5}");
+    h_soj("{\"type\":\"url\",\"url\":\"https://x\"}");
+    h_soj("{\"type\":\"url\",\"url\":\"https://x\",\"expiresAt\":\"soon\"}");
+    h_soj("{\"type\":\"ref\",\"provider\":\"p\",\"id\":\"i\"}");
+    h_soj("{\"type\":\"ref\",\"provider\":\"p\"}");
+    h_soj("{\"type\":\"base64\",\"data\":\"aGk=\"}");
+    h_soj("{\"type\":\"other\"}");
+    h_soj("{}");
+    h_soj("[1]");
+    h_soj("{\"type\":\"url\",\"mediaType\":\"image/png\"}");
+}
+
+fn h_soj(s: string) {
+    let ht170: JsonT = h_j(s); let r: Option<AcMediaSource> = ac_media_source_of_json(&ht170);
+    match r {
+        None => { h_line(h_lit("-")); },
+        Some(src) => { let ht9002: JsonT = ac_media_source_to_json(&src); h_line(str_cat(h_lit("+"), h_json(&ht9002))); }
+    };
+}
+
+// --- Cache_policy ---
+
+fn h_hint_s(h: &Option<AcHint>) -> Str {
+    return match h {
+        Some(v) => { str_cat(h_lit("+"), h_opt_str(&v.ttl)) },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_tool_entry_s(e: &AcToolEntry) -> Str {
+    return match e {
+        AcToolEntry::Tool(t) => {
+            let out: Str = str_cat(h_lit("T("), t.name);
+            out = str_cat(out, h_hint_s(&t.cache));
+            out = str_cat(out, h_lit(")"));
+            str_cat(out, h_lit(""))
+        },
+        AcToolEntry::Namespace(ns) => {
+            let out: Str = str_cat(h_lit("N("), ns.name);
+            out = str_cat(out, h_lit("["));
+            let i: i64 = 0;
+            while i < len(ns.tools) {
+                if i > 0 { out = str_cat(out, h_lit(",")); };
+                out = str_cat(out, h_tool_entry_s(&ns.tools[i]));
+                i = i + 1;
+            }
+            out = str_cat(out, h_lit("])"));
+            str_cat(out, h_lit(""))
+        }
+    };
+}
+
+fn h_part_s(p: &AcCpPart) -> Str {
+    return str_cat(p.kind, h_hint_s(&p.cache));
+}
+
+fn h_tools_s(tools: &Vec<AcToolEntry>) -> Str {
+    let out: Str = h_lit("[");
+    let i: i64 = 0;
+    while i < len(tools) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, h_tool_entry_s(&tools[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, h_lit("]"));
+    return out;
+}
+
+fn h_parts_s(parts: &Vec<AcCpPart>) -> Str {
+    let out: Str = h_lit("[");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, h_part_s(&parts[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, h_lit("]"));
+    return out;
+}
+
+fn h_cp_msg_s(m: &AcCpMessage) -> Str {
+    let out: Str = m.role;
+    if m.marker { out = str_cat(out, h_lit("*")); };
+    out = str_cat(out, h_parts_s(&m.content));
+    return out;
+}
+
+fn h_cp_msgs_s(msgs: &Vec<AcCpMessage>) -> Str {
+    let out: Str = h_lit("[");
+    let i: i64 = 0;
+    while i < len(msgs) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, h_cp_msg_s(&msgs[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, h_lit("]"));
+    return out;
+}
+
+fn h_cp_request_s(r: &AcCpRequest) -> Str {
+    let out: Str = str_cat(h_lit("tools="), h_tools_s(&r.tools));
+    out = str_cat(out, str_cat(h_lit(" system="), h_parts_s(&r.system)));
+    out = str_cat(out, str_cat(h_lit(" messages="), h_cp_msgs_s(&r.messages)));
+    return out;
+}
+
+fn h_resolved_s(r: &AcResolved) -> Str {
+    let out: Str = str_cat(h_bool(r.r_tools), h_lit("/"));
+    out = str_cat(out, str_cat(h_bool(r.r_system), h_lit("/")));
+    out = str_cat(out, match r.r_messages {
+        None => { h_lit("-") },
+        Some(s) => {
+            match s {
+                AcMsgStrategy::LatestUser => { h_lit("latest-user") },
+                AcMsgStrategy::LatestAssistant => { h_lit("latest-assistant") },
+                AcMsgStrategy::Tail(n) => { str_cat(h_lit("tail"), ac_i64_s(n)) }
+            }
+        }
+    });
+    return out;
+}
+
+fn h_explicit_s(e: &AcExplicit) -> Str {
+    return match e {
+        AcExplicit::NoExplicit => { h_lit("none") },
+        AcExplicit::ExplicitAll => { h_lit("all") },
+        AcExplicit::Targets(t) => {
+            let out: Str = h_lit("targets[");
+            let i: i64 = 0;
+            while i < len(t.targets) {
+                if i > 0 { out = str_cat(out, h_lit(",")); };
+                out = str_cat(out, t.targets[i]);
+                i = i + 1;
+            }
+            out = str_cat(out, h_lit("]cap="));
+            out = str_cat(out, match t.max_breakpoints {
+                None => { h_lit("-") },
+                Some(n) => { ac_i64_s(n) }
+            });
+            str_cat(out, h_lit(""))
+        }
+    };
+}
+
+fn h_cp_tool(name: Str, cache: Option<AcHint>) -> AcToolEntry {
+    return AcToolEntry::Tool(AcToolE { name: name, cache: cache });
+}
+
+fn h_cp_ns(name: Str, tools: Vec<AcToolEntry>) -> AcToolEntry {
+    return AcToolEntry::Namespace(AcNsE { name: name, tools: tools });
+}
+
+fn h_cp_part(kind: Str, cache: Option<AcHint>) -> AcCpPart {
+    return AcCpPart { kind: kind, cache: cache };
+}
+
+fn h_cp_msg(role: Str, marker: bool, content: Vec<AcCpPart>) -> AcCpMessage {
+    return AcCpMessage { role: role, content: content, marker: marker };
+}
+
+fn h_hint(ttl: Option<Str>) -> AcHint {
+    return AcHint { ttl: ttl };
+}
+
+fn h_obj_policy(tools: Option<bool>, system: Option<bool>, messages_present: bool, messages: Option<AcMsgStrategy>, ttl: Option<Str>) -> AcPolicy {
+    return AcPolicy::Object(AcPolicyObj { tools: tools, system: system, messages_present: messages_present, messages: messages, ttl: ttl });
+}
+
+fn h_tools1(a: AcToolEntry) -> Vec<AcToolEntry> {
+    let v: Vec<AcToolEntry> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_tools2(a: AcToolEntry, b: AcToolEntry) -> Vec<AcToolEntry> {
+    let v: Vec<AcToolEntry> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_parts1(a: AcCpPart) -> Vec<AcCpPart> {
+    let v: Vec<AcCpPart> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_parts2(a: AcCpPart, b: AcCpPart) -> Vec<AcCpPart> {
+    let v: Vec<AcCpPart> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_parts3(a: AcCpPart, b: AcCpPart, c: AcCpPart) -> Vec<AcCpPart> {
+    let v: Vec<AcCpPart> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn case_cache_gateway() {
+    h_case(h_lit("cache-gateway"));
+    let ht171: AcExplicit = ac_cp_gateway_cache(h_lit("anthropic/claude")); h_line(h_explicit_s(&ht171));
+    let ht172: AcExplicit = ac_cp_gateway_cache(h_lit("~anthropic/x")); h_line(h_explicit_s(&ht172));
+    let ht173: AcExplicit = ac_cp_gateway_cache(h_lit("qwen/xx")); h_line(h_explicit_s(&ht173));
+    let ht174: AcExplicit = ac_cp_gateway_cache(h_lit("alibaba/qwen3")); h_line(h_explicit_s(&ht174));
+    let ht175: AcExplicit = ac_cp_gateway_cache(h_lit("openai/gpt")); h_line(h_explicit_s(&ht175));
+    let ht176: AcExplicit = ac_cp_gateway_cache(h_lit("~qwen/")); h_line(h_explicit_s(&ht176));
+    let ht177: AcExplicit = ac_cp_gateway_cache(h_lit("")); h_line(h_explicit_s(&ht177));
+    let ht178: AcExplicit = ac_cp_gateway_cache(h_lit("anthropic")); h_line(h_explicit_s(&ht178));
+    let ht179: AcExplicit = ac_cp_gateway_cache(h_lit("qwenx/y")); h_line(h_explicit_s(&ht179));
+    let ht180: AcExplicit = ac_cp_gateway_cache(h_lit("~")); h_line(h_explicit_s(&ht180));
+}
+
+fn case_cache_resolve() {
+    h_case(h_lit("cache-resolve"));
+    let no_policy: Option<AcPolicy> = None;
+    let ht181: AcResolved = ac_cp_resolve(&no_policy); h_line(h_resolved_s(&ht181));
+    let ht183: Option<AcPolicy> = Some(AcPolicy::Auto); let ht182: AcResolved = ac_cp_resolve(&ht183); h_line(h_resolved_s(&ht182));
+    let ht185: Option<AcPolicy> = Some(AcPolicy::NonePolicy); let ht184: AcResolved = ac_cp_resolve(&ht185); h_line(h_resolved_s(&ht184));
+    let ht187: Option<AcPolicy> = Some(h_obj_policy(Some(false), None, false, None, None)); let ht186: AcResolved = ac_cp_resolve(&ht187); h_line(h_resolved_s(&ht186));
+    let ht189: Option<AcPolicy> = Some(h_obj_policy(None, Some(false), true, None, None)); let ht188: AcResolved = ac_cp_resolve(&ht189); h_line(h_resolved_s(&ht188));
+    let ht191: Option<AcPolicy> = Some(h_obj_policy(None, None, true, Some(AcMsgStrategy::LatestUser), None)); let ht190: AcResolved = ac_cp_resolve(&ht191); h_line(h_resolved_s(&ht190));
+    let ht193: Option<AcPolicy> = Some(h_obj_policy(None, None, true, Some(AcMsgStrategy::Tail(3)), Some(h_lit("1h")))); let ht192: AcResolved = ac_cp_resolve(&ht193); h_line(h_resolved_s(&ht192));
+    let ht195: AcExplicit = AcExplicit::NoExplicit;let ht196: Option<AcPolicy> = Some(AcPolicy::Auto);  let ht194: AcResolved = ac_cp_select_policy(&ht195, &ht196); h_line(h_resolved_s(&ht194));
+    let ht198: AcExplicit = AcExplicit::ExplicitAll;let ht199: Option<AcPolicy> = Some(AcPolicy::Auto);  let ht197: AcResolved = ac_cp_select_policy(&ht198, &ht199); h_line(h_resolved_s(&ht197));
+    let ht201: AcExplicit = ac_cp_qwen();let ht202: Option<AcPolicy> = Some(AcPolicy::Auto);  let ht200: AcResolved = ac_cp_select_policy(&ht201, &ht202); h_line(h_resolved_s(&ht200));
+    let t1: AcTargets = AcTargets { targets: h_env_names1(h_lit("tools")), max_breakpoints: Some(2) };
+    let ht204: AcExplicit = AcExplicit::Targets(t1);let ht205: Option<AcPolicy> = Some(AcPolicy::Auto);  let ht203: AcResolved = ac_cp_select_policy(&ht204, &ht205); h_line(h_resolved_s(&ht203));
+    let t2: AcTargets = AcTargets { targets: Vec::new(), max_breakpoints: None };
+    let ht207: AcExplicit = AcExplicit::Targets(t2);let ht208: Option<AcPolicy> = Some(AcPolicy::Auto);  let ht206: AcResolved = ac_cp_select_policy(&ht207, &ht208); h_line(h_resolved_s(&ht206));
+    let ht210: AcExplicit = AcExplicit::ExplicitAll;let ht211: Option<AcPolicy> = Some(AcPolicy::NonePolicy);  let ht209: AcResolved = ac_cp_select_policy(&ht210, &ht211); h_line(h_resolved_s(&ht209));
+}
+
+fn h_cp_req(cache: Option<AcPolicy>, explicit: AcExplicit) -> AcCpRequest {
+    return AcCpRequest { tools: Vec::new(), system: Vec::new(), messages: Vec::new(), cache: cache, explicit: explicit };
+}
+
+fn case_cache_request_ttl() {
+    h_case(h_lit("cache-request-ttl"));
+    let ht213: AcCpRequest = h_cp_req(Some(h_obj_policy(None, None, false, None, Some(h_lit("5m")))), AcExplicit::ExplicitAll); let ht212: Option<Str> = ac_cp_request_ttl(&ht213); h_line(h_opt_str(&ht212));
+    let ht215: AcCpRequest = h_cp_req(Some(AcPolicy::Auto), AcExplicit::ExplicitAll); let ht214: Option<Str> = ac_cp_request_ttl(&ht215); h_line(h_opt_str(&ht214));
+    let ht217: AcCpRequest = h_cp_req(None, AcExplicit::ExplicitAll); let ht216: Option<Str> = ac_cp_request_ttl(&ht217); h_line(h_opt_str(&ht216));
+    let ht218: AcCpRequest = h_cp_req(Some(AcPolicy::Auto), AcExplicit::ExplicitAll); h_line(h_bool(ac_cp_places_markers(&ht218)));
+    let ht219: AcCpRequest = h_cp_req(Some(AcPolicy::Auto), AcExplicit::NoExplicit); h_line(h_bool(ac_cp_places_markers(&ht219)));
+    let ht220: AcExplicit = ac_cp_qwen();let ht221: Option<AcPolicy> = Some(h_obj_policy(Some(true), Some(false), true, None, None));  h_line(h_bool(ac_cp_places_markers_for(&ht220, &ht221)));
+    let ht222: AcExplicit = ac_cp_qwen();let ht223: Option<AcPolicy> = Some(h_obj_policy(Some(true), Some(true), true, None, None));  h_line(h_bool(ac_cp_places_markers_for(&ht222, &ht223)));
+    let ht224: AcCpPart = h_cp_part(h_lit("text"), None); h_line(h_bool(ac_cp_is_cacheable(&ht224)));
+    let ht225: AcCpPart = h_cp_part(h_lit("compaction"), None); h_line(h_bool(ac_cp_is_cacheable(&ht225)));
+    let ht226: AcCpPart = h_cp_part(h_lit("effort"), None); h_line(h_bool(ac_cp_is_cacheable(&ht226)));
+    let ht227: AcCpPart = h_cp_part(h_lit("media"), None); h_line(h_bool(ac_cp_is_cacheable(&ht227)));
+    let ht228: AcCpPart = h_cp_part(h_lit("reasoning"), None); h_line(h_bool(ac_cp_is_cacheable(&ht228)));
+}
+
+fn h_count_tools() -> Vec<AcToolEntry> {
+    let tools: Vec<AcToolEntry> = Vec::new();
+    tools.push(h_cp_tool(h_lit("a"), Some(h_hint(None))));
+    tools.push(h_cp_ns(h_lit("ns"), h_tools2(h_cp_tool(h_lit("b"), None), h_cp_tool(h_lit("c"), Some(h_hint(Some(h_lit("1h"))))))));
+    tools.push(h_cp_tool(h_lit("d"), None));
+    return tools;
+}
+
+fn case_cache_count() {
+    h_case(h_lit("cache-count"));
+    let tools: Vec<AcToolEntry> = h_count_tools();
+    h_line(ac_i64_s(ac_cp_count_tool_hints(&tools)));
+    let msgs: Vec<AcCpMessage> = Vec::new();
+    msgs.push(h_cp_msg(h_lit("user"), false, h_parts2(h_cp_part(h_lit("text"), Some(h_hint(None))), h_cp_part(h_lit("compaction"), Some(h_hint(None))))));
+    let req: AcCpRequest = AcCpRequest {
+        tools: h_count_tools(),
+        system: h_parts2(h_cp_part(h_lit("text"), Some(h_hint(None))), h_cp_part(h_lit("text"), None)),
+        messages: msgs,
+        cache: Some(AcPolicy::Auto),
+        explicit: AcExplicit::ExplicitAll,
+    };
+    h_line(ac_i64_s(ac_cp_count_hints(&req)));
+}
+
+fn h_mt(tools: &Vec<AcToolEntry>, budget: i64) {
+    let b: AcBudget = AcBudget { remaining: budget };
+    let ht229: AcHint = h_hint(None); let out: Vec<AcToolEntry> = ac_cp_mark_last_tool(tools, &ht229, &b);
+    let s: Str = str_cat(h_tools_s(&out), h_lit(" budget="));
+    s = str_cat(s, ac_i64_s(b.remaining));
+    h_line(s);
+}
+
+fn case_cache_mark_tools() {
+    h_case(h_lit("cache-mark-tools"));
+    let ht230: Vec<AcToolEntry> = Vec::new(); h_mt(&ht230, 4);
+    let ht231: Vec<AcToolEntry> = h_tools1(h_cp_tool(h_lit("a"), None)); h_mt(&ht231, 4);
+    let ht232: Vec<AcToolEntry> = h_tools2(h_cp_tool(h_lit("a"), None), h_cp_tool(h_lit("b"), None)); h_mt(&ht232, 4);
+    let ht233: Vec<AcToolEntry> = h_tools2(h_cp_tool(h_lit("a"), None), h_cp_tool(h_lit("b"), Some(h_hint(None)))); h_mt(&ht233, 4);
+    let ht234: Vec<AcToolEntry> = h_tools1(h_cp_tool(h_lit("a"), None)); h_mt(&ht234, 0);
+    let ht235: Vec<AcToolEntry> = h_tools1(h_cp_ns(h_lit("ns"), h_tools2(h_cp_tool(h_lit("a"), None), h_cp_tool(h_lit("b"), None)))); h_mt(&ht235, 4);
+    let ht236: Vec<AcToolEntry> = h_tools2(h_cp_tool(h_lit("a"), None), h_cp_ns(h_lit("ns"), Vec::new())); h_mt(&ht236, 4);
+    let ht237: Vec<AcToolEntry> = h_tools1(h_cp_ns(h_lit("ns"), h_tools1(h_cp_tool(h_lit("a"), Some(h_hint(None)))))); h_mt(&ht237, 4);
+    let ht238: Vec<AcToolEntry> = h_tools1(h_cp_ns(h_lit("o"), h_tools1(h_cp_ns(h_lit("i"), h_tools1(h_cp_tool(h_lit("a"), None)))))); h_mt(&ht238, 4);
+}
+
+fn h_ms(parts: &Vec<AcCpPart>, budget: i64) {
+    let b: AcBudget = AcBudget { remaining: budget };
+    let ht239: AcHint = h_hint(Some(h_lit("5m"))); let out: Vec<AcCpPart> = ac_cp_mark_system(parts, &ht239, &b);
+    let s: Str = str_cat(h_parts_s(&out), h_lit(" budget="));
+    s = str_cat(s, ac_i64_s(b.remaining));
+    h_line(s);
+}
+
+fn case_cache_mark_system() {
+    h_case(h_lit("cache-mark-system"));
+    let ht240: Vec<AcCpPart> = Vec::new(); h_ms(&ht240, 4);
+    let ht241: Vec<AcCpPart> = h_parts1(h_cp_part(h_lit("text"), None)); h_ms(&ht241, 4);
+    let ht242: Vec<AcCpPart> = h_parts2(h_cp_part(h_lit("text"), None), h_cp_part(h_lit("text"), None)); h_ms(&ht242, 4);
+    let ht243: Vec<AcCpPart> = h_parts3(h_cp_part(h_lit("text"), None), h_cp_part(h_lit("text"), None), h_cp_part(h_lit("text"), None)); h_ms(&ht243, 4);
+    let ht244: Vec<AcCpPart> = h_parts3(h_cp_part(h_lit("text"), None), h_cp_part(h_lit("text"), None), h_cp_part(h_lit("text"), None)); h_ms(&ht244, 1);
+    let ht245: Vec<AcCpPart> = h_parts2(h_cp_part(h_lit("text"), Some(h_hint(None))), h_cp_part(h_lit("text"), None)); h_ms(&ht245, 4);
+}
+
+fn h_m1() -> AcCpMessage {
+    return h_cp_msg(h_lit("user"), false, h_parts2(h_cp_part(h_lit("media"), None), h_cp_part(h_lit("text"), None)));
+}
+
+fn h_m2() -> AcCpMessage {
+    return h_cp_msg(h_lit("assistant"), false, h_parts1(h_cp_part(h_lit("text"), None)));
+}
+
+fn h_m3() -> AcCpMessage {
+    return h_cp_msg(h_lit("user"), false, h_parts1(h_cp_part(h_lit("compaction"), None)));
+}
+
+fn h_m4() -> AcCpMessage {
+    return h_cp_msg(h_lit("user"), true, h_parts1(h_cp_part(h_lit("text"), None)));
+}
+
+fn h_msgs2(a: AcCpMessage, b: AcCpMessage) -> Vec<AcCpMessage> {
+    let v: Vec<AcCpMessage> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_msgs3(a: AcCpMessage, b: AcCpMessage, c: AcCpMessage) -> Vec<AcCpMessage> {
+    let v: Vec<AcCpMessage> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn h_mm(msgs: &Vec<AcCpMessage>, strategy: AcMsgStrategy, budget: i64) {
+    let b: AcBudget = AcBudget { remaining: budget };
+    let ht246: AcHint = h_hint(None); let out: Vec<AcCpMessage> = ac_cp_mark_messages(msgs, &strategy, &ht246, &b);
+    let s: Str = str_cat(h_cp_msgs_s(&out), h_lit(" budget="));
+    s = str_cat(s, ac_i64_s(b.remaining));
+    h_line(s);
+}
+
+fn case_cache_mark_messages() {
+    h_case(h_lit("cache-mark-messages"));
+    let ht247: Vec<AcCpMessage> = h_msgs2(h_m1(), h_m2()); h_mm(&ht247, AcMsgStrategy::LatestUser, 4);
+    let ht248: Vec<AcCpMessage> = h_msgs2(h_m1(), h_m2()); h_mm(&ht248, AcMsgStrategy::LatestAssistant, 4);
+    let ht249: Vec<AcCpMessage> = h_msgs3(h_m1(), h_m2(), h_m3()); h_mm(&ht249, AcMsgStrategy::LatestUser, 4);
+    let ht250: Vec<AcCpMessage> = h_msgs2(h_m1(), h_m2()); h_mm(&ht250, AcMsgStrategy::Tail(1), 4);
+    let ht251: Vec<AcCpMessage> = h_msgs3(h_m1(), h_m2(), h_m4()); h_mm(&ht251, AcMsgStrategy::Tail(2), 4);
+    let ht252: Vec<AcCpMessage> = h_msgs3(h_m1(), h_m2(), h_m4()); h_mm(&ht252, AcMsgStrategy::Tail(0), 4);
+    let ht253: Vec<AcCpMessage> = h_msgs1(h_m2()); h_mm(&ht253, AcMsgStrategy::LatestUser, 4);
+    let ht254: Vec<AcCpMessage> = Vec::new(); h_mm(&ht254, AcMsgStrategy::LatestUser, 4);
+    let ht255: Vec<AcCpMessage> = h_msgs1(h_cp_msg(h_lit("user"), false, Vec::new())); h_mm(&ht255, AcMsgStrategy::LatestUser, 4);
+    let ht256: Vec<AcCpMessage> = h_msgs1(h_cp_msg(h_lit("user"), false, h_parts1(h_cp_part(h_lit("media"), None)))); h_mm(&ht256, AcMsgStrategy::LatestUser, 4);
+    let ht257: Vec<AcCpMessage> = h_msgs1(h_cp_msg(h_lit("user"), false, h_parts1(h_cp_part(h_lit("text"), Some(h_hint(None)))))); h_mm(&ht257, AcMsgStrategy::LatestUser, 4);
+    let ht258: Vec<AcCpMessage> = h_msgs2(h_m1(), h_m2()); h_mm(&ht258, AcMsgStrategy::Tail(5), 1);
+}
+
+fn h_msgs1(a: AcCpMessage) -> Vec<AcCpMessage> {
+    let v: Vec<AcCpMessage> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_base_req() -> AcCpRequest {
+    return AcCpRequest {
+        tools: h_tools2(h_cp_tool(h_lit("a"), None), h_cp_tool(h_lit("b"), None)),
+        system: h_parts2(h_cp_part(h_lit("text"), None), h_cp_part(h_lit("text"), None)),
+        messages: h_msgs2(h_m1(), h_m2()),
+        cache: Some(AcPolicy::Auto),
+        explicit: AcExplicit::ExplicitAll,
+    };
+}
+
+fn h_ap(r: &AcCpRequest) {
+    let ht259: AcCpRequest = ac_cp_apply(r); h_line(h_cp_request_s(&ht259));
+}
+
+fn h_targets3(cap: Option<i64>) -> AcExplicit {
+    let targets: Vec<Str> = Vec::new();
+    targets.push(h_lit("tools"));
+    targets.push(h_lit("system"));
+    targets.push(h_lit("messages"));
+    return AcExplicit::Targets(AcTargets { targets: targets, max_breakpoints: cap });
+}
+
+fn case_cache_apply() {
+    h_case(h_lit("cache-apply"));
+    let ht260: AcCpRequest = h_base_req(); h_ap(&ht260);
+    let r2: AcCpRequest = h_base_req();
+    r2.cache = Some(AcPolicy::NonePolicy);
+    h_ap(&r2);
+    let r3: AcCpRequest = h_base_req();
+    r3.explicit = AcExplicit::NoExplicit;
+    h_ap(&r3);
+    let r4: AcCpRequest = h_base_req();
+    r4.explicit = ac_cp_qwen();
+    h_ap(&r4);
+    let r5: AcCpRequest = h_base_req();
+    r5.explicit = h_targets3(Some(2));
+    h_ap(&r5);
+    let r6: AcCpRequest = h_base_req();
+    r6.tools = h_tools2(h_cp_tool(h_lit("a"), Some(h_hint(None))), h_cp_tool(h_lit("b"), None));
+    r6.explicit = h_targets3(Some(2));
+    h_ap(&r6);
+    let r7: AcCpRequest = h_base_req();
+    r7.cache = Some(h_obj_policy(None, None, false, None, Some(h_lit("1h"))));
+    h_ap(&r7);
+    let r8: AcCpRequest = h_base_req();
+    r8.cache = Some(h_obj_policy(Some(false), None, true, Some(AcMsgStrategy::LatestAssistant), None));
+    h_ap(&r8);
+    let r9: AcCpRequest = h_base_req();
+    r9.explicit = h_targets3(Some(0));
+    h_ap(&r9);
+    let r10: AcCpRequest = h_base_req();
+    r10.messages = h_msgs2(h_m4(), h_m2());
+    r10.cache = Some(h_obj_policy(None, None, true, Some(AcMsgStrategy::Tail(1)), None));
+    h_ap(&r10);
+}
+
+fn h_manual_s(m: &AcManual) -> Str {
+    let out: Str = h_lit("tools=[");
+    let i: i64 = 0;
+    while i < len(m.tool_hints) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        let ht261: Option<AcHint> = Some(m.tool_hints[i].hint); out = str_cat(out, str_cat(ac_i64_s(m.tool_hints[i].index), h_hint_s(&ht261)));
+        i = i + 1;
+    }
+    out = str_cat(out, h_lit("] system=["));
+    let j: i64 = 0;
+    while j < len(m.system_hints) {
+        if j > 0 { out = str_cat(out, h_lit(",")); };
+        let ht262: Option<AcHint> = Some(m.system_hints[j].hint); out = str_cat(out, str_cat(ac_i64_s(m.system_hints[j].index), h_hint_s(&ht262)));
+        j = j + 1;
+    }
+    out = str_cat(out, h_lit("] messages=["));
+    let k: i64 = 0;
+    while k < len(m.message_hints) {
+        if k > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, str_cat(ac_i64_s(m.message_hints[k].mi), h_lit(".")));
+        let ht263: Option<AcHint> = Some(m.message_hints[k].hint); out = str_cat(out, str_cat(ac_i64_s(m.message_hints[k].pi), h_hint_s(&ht263)));
+        k = k + 1;
+    }
+    out = str_cat(out, h_lit("]"));
+    return out;
+}
+
+fn h_req3() -> AcCpRequest {
+    let inner: Vec<AcToolEntry> = Vec::new();
+    inner.push(h_cp_tool(h_lit("b"), None));
+    inner.push(h_cp_ns(h_lit("in"), h_tools1(h_cp_tool(h_lit("c"), None))));
+    inner.push(h_cp_tool(h_lit("d"), None));
+    let tools: Vec<AcToolEntry> = Vec::new();
+    tools.push(h_cp_tool(h_lit("a"), None));
+    tools.push(h_cp_ns(h_lit("ns"), inner));
+    tools.push(h_cp_tool(h_lit("e"), None));
+    return AcCpRequest {
+        tools: tools,
+        system: h_parts2(h_cp_part(h_lit("text"), None), h_cp_part(h_lit("text"), None)),
+        messages: h_msgs2(h_m1(), h_m2()),
+        cache: Some(AcPolicy::Auto),
+        explicit: AcExplicit::ExplicitAll,
+    };
+}
+
+fn h_wm(r: &AcCpRequest, m: &AcManual) {
+    let ht264: AcCpRequest = ac_cp_with_manual(r, m); h_line(h_cp_request_s(&ht264));
+}
+
+fn case_cache_manual() {
+    h_case(h_lit("cache-manual"));
+    let man1: AcManual = ac_cp_empty_manual();
+    man1.tool_hints.push(AcIdxHint { index: 1, hint: h_hint(Some(h_lit("1h"))) });
+    man1.system_hints.push(AcIdxHint { index: 0, hint: h_hint(None) });
+    man1.message_hints.push(AcMsgHint { mi: 0, pi: 1, hint: h_hint(None) });
+    let ht265: AcCpRequest = h_req3(); h_wm(&ht265, &man1);
+    let man2: AcManual = ac_cp_empty_manual();
+    man2.tool_hints.push(AcIdxHint { index: 2, hint: h_hint(None) });
+    man2.tool_hints.push(AcIdxHint { index: 3, hint: h_hint(None) });
+    man2.tool_hints.push(AcIdxHint { index: 4, hint: h_hint(None) });
+    let ht266: AcCpRequest = h_req3(); h_wm(&ht266, &man2);
+    let ht267: AcCpRequest = h_req3();let ht268: AcManual = ac_cp_empty_manual();  h_wm(&ht267, &ht268);
+    let ht271: AcCpRequest = h_req3(); let ht270: AcCpRequest = ac_cp_apply(&ht271); let ht269: AcManual = ac_cp_manual_of_applied(&ht270); h_line(h_manual_s(&ht269));
+    let ht273: AcCpRequest = h_req3(); let ht272: AcManual = ac_cp_manual_of_applied(&ht273); h_line(h_manual_s(&ht272));
+    let req4: AcCpRequest = h_req3();
+    let tools4: Vec<AcToolEntry> = Vec::new();
+    tools4.push(h_cp_ns(h_lit("ns"), h_tools1(h_cp_tool(h_lit("b"), Some(h_hint(None))))));
+    tools4.push(h_cp_tool(h_lit("e"), Some(h_hint(Some(h_lit("5m"))))));
+    req4.tools = tools4;
+    let ht274: AcManual = ac_cp_manual_of_applied(&req4); h_line(h_manual_s(&ht274));
+}
+
+fn h_cc(bp: &AcBreakpoints, h: Option<AcHint>) {
+    let r: Option<Json> = ac_cp_cache_control(bp, h);
+    match r {
+        Some(j) => { h_line(tn_json_text(&j)); },
+        None => { h_line(h_lit("null")); }
+    };
+}
+
+fn case_cache_breakpoints() {
+    h_case(h_lit("cache-breakpoints"));
+    let bp: AcBreakpoints = ac_cp_new_breakpoints(4);
+    h_line(h_bool(ac_cp_take(&bp)));
+    h_cc(&bp, Some(h_hint(None)));
+    h_cc(&bp, Some(h_hint(Some(h_lit("1h")))));
+    h_cc(&bp, None);
+    h_line(str_cat(str_cat(ac_i64_s(bp.remaining), h_lit("/")), ac_i64_s(bp.dropped)));
+    h_line(h_bool(ac_cp_take(&bp)));
+    h_line(h_bool(ac_cp_take(&bp)));
+    h_line(str_cat(str_cat(ac_i64_s(bp.remaining), h_lit("/")), ac_i64_s(bp.dropped)));
+    let bp2: AcBreakpoints = ac_cp_new_breakpoints(1);
+    h_cc(&bp2, Some(h_hint(None)));
+    h_cc(&bp2, Some(h_hint(None)));
+    h_line(str_cat(str_cat(ac_i64_s(bp2.remaining), h_lit("/")), ac_i64_s(bp2.dropped)));
+}
+
+fn h_ot(e: AcExplicit, p: &Option<AcPolicy>) {
+    let fields: Vec<JsonField> = ac_cp_openai_ttl_fields(&e, p);
+    let out: Str = h_lit("[");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, str_cat(fields[i].key, h_lit("=")));
+        out = str_cat(out, tn_json_text(&fields[i].value));
+        i = i + 1;
+    }
+    out = str_cat(out, h_lit("]"));
+    h_line(out);
+}
+
+fn case_cache_openai_ttl() {
+    h_case(h_lit("cache-openai-ttl"));
+    let ht275: Option<AcPolicy> = Some(h_obj_policy(None, None, false, None, Some(h_lit("24h")))); h_ot(AcExplicit::NoExplicit, &ht275);
+    let ht276: Option<AcPolicy> = Some(h_obj_policy(None, None, false, None, Some(h_lit("1h")))); h_ot(AcExplicit::NoExplicit, &ht276);
+    let ht277: Option<AcPolicy> = Some(h_obj_policy(None, None, false, None, Some(h_lit("24h")))); h_ot(AcExplicit::ExplicitAll, &ht277);
+    let ht278: Option<AcPolicy> = Some(AcPolicy::Auto); h_ot(AcExplicit::NoExplicit, &ht278);
+    let no_policy: Option<AcPolicy> = None;
+    h_ot(AcExplicit::NoExplicit, &no_policy);
+    let ht279: Option<AcPolicy> = Some(h_obj_policy(None, None, false, None, None)); h_ot(AcExplicit::NoExplicit, &ht279);
+}
+
+// --- Extraction ---
+
+fn h_ext_err_s(e: &AcExtError) -> Str {
+    let out: Str = str_cat(h_lit("err "), e.tag);
+    out = str_cat(out, str_cat(h_lit(":"), h_esc(e.message)));
+    return out;
+}
+
+fn case_ext_validate() {
+    h_case(h_lit("ext-validate"));
+    let ht280: Vec<JsonTField> = Vec::new(); h_vf(&ht280);
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(ac_jfield(h_lit("a"), h_j("{}")));
+    h_vf(&fields);
+    h_line(str_cat(str_cat(ac_ext_route_name(), h_lit("/")), ac_ext_provider()));
+    h_iat("text");
+    h_iat("number");
+    h_iat("date");
+    h_iat("time");
+    h_iat("datetime");
+    h_iat("duration");
+    h_iat("list");
+    h_iat("estimate");
+    h_iat("forecast");
+    h_iat("other");
+    h_iat("");
+    h_line(ac_ext_endpoint_path(h_lit("model-1")));
+}
+
+fn h_vf(fields: &Vec<JsonTField>) {
+    let r: AcExtValidateResult = ac_ext_validate_fields(fields);
+    if r.ok {
+        h_line(h_lit("ok"));
+        return;
+    };
+    h_line(h_ext_err_s(&r.error));
+}
+
+fn h_iat(t: string) {
+    h_line(h_bool(ac_ext_is_answer_type(h_lit(t))));
+}
+
+fn h_bd(fields: &Vec<JsonTField>, refd: Option<Str>, native: &Vec<JsonTField>, http: &Vec<JsonTField>) {
+    let ht281: JsonT = ac_ext_body(h_lit("m"), h_lit("in"), fields, refd, native, http); h_line(h_json(&ht281));
+}
+
+fn h_field1(name: Str, spec: string) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(ac_jfield(name, h_j(spec)));
+    return fields;
+}
+
+fn case_ext_body() {
+    h_case(h_lit("ext-body"));
+    let nf: Vec<JsonTField> = Vec::new();
+    let ht282: Vec<JsonTField> = h_field1(h_lit("a"), "{\"type\":\"text\"}"); h_bd(&ht282, None, &nf, &nf);
+    let ht283: Vec<JsonTField> = h_field1(h_lit("a"), "{\"type\":\"number\",\"nullThreshold\":0.5}"); h_bd(&ht283, Some(h_lit("2026-01-01")), &nf, &nf);
+    let ht284: Vec<JsonTField> = h_field1(h_lit("a"), "{\"nullThreshold\":1,\"type\":\"text\"}"); h_bd(&ht284, None, &nf, &nf);
+    let ht285: Vec<JsonTField> = h_field1(h_lit("a"), "42"); h_bd(&ht285, None, &nf, &nf);
+    let native1: Vec<JsonTField> = Vec::new();
+    native1.push(ac_jfield(h_lit("x"), h_j("1")));
+    native1.push(ac_jfield(h_lit("model"), JsonT::JString(h_lit("old"))));
+    let http1: Vec<JsonTField> = Vec::new();
+    http1.push(ac_jfield(h_lit("x"), h_j("2")));
+    http1.push(ac_jfield(h_lit("y"), h_j("3")));
+    h_bd(&nf, None, &native1, &http1);
+    case_ext_body_b();
+}
+
+fn case_ext_body_b() {
+    let nf: Vec<JsonTField> = Vec::new();
+    let native2: Vec<JsonTField> = Vec::new();
+    native2.push(ac_jfield(h_lit("state"), JsonT::JString(h_lit("s"))));
+    native2.push(ac_jfield(h_lit("keep"), h_j("true")));
+    let http2: Vec<JsonTField> = Vec::new();
+    http2.push(ac_jfield(h_lit("fields"), h_j("{}")));
+    http2.push(ac_jfield(h_lit("reference_date"), JsonT::JString(h_lit("d"))));
+    h_bd(&nf, None, &native2, &http2);
+    case_ext_body_c();
+}
+
+fn case_ext_body_c() {
+    let nf: Vec<JsonTField> = Vec::new();
+    let native3: Vec<JsonTField> = Vec::new();
+    native3.push(ac_jfield(h_lit("a"), h_j("1")));
+    native3.push(ac_jfield(h_lit("b"), h_j("2")));
+    native3.push(ac_jfield(h_lit("a"), h_j("3")));
+    h_bd(&nf, None, &native3, &nf);
+    let ht286: Vec<JsonTField> = h_field1(h_lit("f"), "{\"type\":\"list\",\"nullThreshold\":0.1,\"extra\":[1]}"); h_bd(&ht286, None, &nf, &nf);
+}
+
+fn h_da(t: string, a: string) {
+    let ht287: JsonT = h_j(a); let r: AcDecodeResult = ac_ext_decode_answer(h_lit(t), &ht287);
+    if r.ok {
+        h_line(str_cat(h_lit("ok "), h_json(&r.value)));
+        return;
+    };
+    h_line(h_lit("err"));
+}
+
+fn case_ext_decode_answer() {
+    h_case(h_lit("ext-decode-answer"));
+    h_da("text", "{\"value\":\"hi\"}");
+    h_da("text", "{\"value\":42}");
+    h_da("text", "{\"value\":null}");
+    h_da("text", "{\"value\":\"hi\",\"guess\":\"yo\",\"p_null\":0.1,\"confidence\":0.9,\"span\":[0,2],\"extra\":1}");
+    h_da("text", "{\"value\":\"hi\",\"guess\":42}");
+    h_da("text", "{\"value\":\"hi\",\"p_null\":\"x\"}");
+    h_da("text", "{\"value\":\"hi\",\"span\":[0]}");
+    h_da("text", "{\"value\":\"hi\",\"span\":[0,\"x\"]}");
+    h_da("text", "{}");
+    h_da("text", "[1]");
+    h_da("number", "{\"value\":3.5}");
+    h_da("number", "{\"value\":\"3.5\"}");
+    h_da("duration", "{\"value\":10}");
+    h_da("date", "{\"value\":\"2026-01-01\"}");
+    h_da("time", "{\"value\":\"10:00\"}");
+    h_da("datetime", "{\"value\":null,\"guess\":\"2026-01-01\"}");
+    h_da("list", "{\"value\":null}");
+    h_da("list", "{\"value\":[\"a\",1]}");
+    h_da("list", "{\"value\":[\"a\",true]}");
+    h_da("list", "{\"value\":[\"a\"],\"spans\":[[0,1],[2,3]],\"confidence\":0.5}");
+    h_da("list", "{\"value\":[\"a\"],\"spans\":[[0]]}");
+    h_da("list", "{\"value\":\"a\"}");
+    h_da("list", "{}");
+    h_da("estimate", "{\"value\":10,\"median\":9,\"p10\":5,\"p90\":15}");
+    h_da("estimate", "{\"value\":10,\"mean\":11,\"median\":9,\"p10\":5,\"p90\":15,\"p_below\":0.2,\"p_above\":0.3,\"quantiles\":[1,2]}");
+    h_da("estimate", "{\"value\":10,\"mean\":\"x\",\"median\":9,\"p10\":5,\"p90\":15}");
+    h_da("estimate", "{\"value\":\"2026-01-01\",\"median\":\"2026-01-02\",\"p10\":\"2026-01-01\",\"p90\":\"2026-01-03\"}");
+    h_da("estimate", "{\"value\":10,\"p10\":5,\"p90\":15}");
+    h_da("estimate", "{\"value\":10,\"median\":9,\"p10\":5,\"p90\":15,\"p_below\":\"x\"}");
+    h_da("estimate", "{\"value\":10,\"median\":9,\"p10\":5,\"p90\":15,\"quantiles\":[1,\"x\"]}");
+    h_da("estimate", "{\"value\":10,\"median\":9,\"p10\":5,\"p90\":15,\"quantiles\":42}");
+    h_da("forecast", "{\"value\":[1,2],\"steps\":[{\"value\":1,\"median\":1,\"p10\":1,\"p90\":1},{\"value\":2,\"median\":2,\"p10\":2,\"p90\":2}]}");
+    h_da("forecast", "{\"value\":[1],\"steps\":[42]}");
+    h_da("forecast", "{\"value\":[true],\"steps\":[]}");
+    h_da("forecast", "{\"value\":[1]}");
+    h_da("unknown", "{\"value\":1}");
+}
+
+fn h_ext_fields() -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(ac_jfield(h_lit("name"), h_j("{\"type\":\"text\"}")));
+    fields.push(ac_jfield(h_lit("age"), h_j("{\"type\":\"number\"}")));
+    fields.push(ac_jfield(h_lit("misc"), h_j("{\"type\":\"other\"}")));
+    fields.push(ac_jfield(h_lit("plain"), h_j("{}")));
+    return fields;
+}
+
+fn h_dr(env: string) {
+    let ht288: Vec<JsonTField> = h_ext_fields();let ht289: JsonT = h_j(env);  let r: AcExtResponseResult = ac_ext_decode_response(&ht288, &ht289);
+    if !r.ok {
+        h_line(h_ext_err_s(&r.error));
+        return;
+    };
+    let out: Str = h_lit("ok answers=[");
+    let i: i64 = 0;
+    while i < len(r.response.answers) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, str_cat(r.response.answers[i].key, h_lit("=")));
+        out = str_cat(out, h_json(&r.response.answers[i].value));
+        i = i + 1;
+    }
+    out = str_cat(out, h_lit("] usage="));
+    out = str_cat(out, h_opt_usage(&r.response.usage));
+    out = str_cat(out, h_lit(" usage_native="));
+    out = str_cat(out, match r.response.usage_native {
+        None => { h_lit("-") },
+        Some(u) => { str_cat(h_lit("+"), h_json(&u)) }
+    });
+    out = str_cat(out, str_cat(h_lit(" native="), h_json(&r.response.native)));
+    h_line(out);
+}
+
+fn case_ext_decode_response() {
+    h_case(h_lit("ext-decode-response"));
+    h_dr("{\"result\":{\"answers\":{\"name\":{\"value\":\"bob\"},\"age\":{\"value\":30},\"misc\":{\"anything\":1},\"plain\":[1,2],\"extra\":{\"value\":\"dropped\"}},\"usage\":{\"input_tokens\":10,\"output_tokens\":5},\"model\":\"cf-model\",\"truncated\":true,\"state_text\":\"hello\"}}");
+    h_dr("{\"result\":{\"answers\":{\"name\":{\"value\":\"bob\"}}}}");
+    h_dr("{\"result\":{\"answers\":{\"name\":{\"value\":42},\"age\":{\"value\":30},\"misc\":1,\"plain\":2}}}");
+    h_dr("{}");
+    h_dr("{\"result\":42}");
+    h_dr("{\"result\":{\"answers\":{\"name\":{\"value\":\"bob\"},\"age\":{\"value\":30},\"misc\":1,\"plain\":2},\"usage\":{\"input_tokens\":\"x\"}}}");
+    h_dr("{\"result\":{\"answers\":{\"name\":{\"value\":\"bob\"},\"age\":{\"value\":30},\"misc\":1,\"plain\":2},\"model\":42,\"truncated\":\"yes\",\"state_text\":42}}");
+    h_dr("{\"result\":{\"answers\":{\"name\":{\"value\":\"bob\"},\"age\":{\"value\":30},\"misc\":1,\"plain\":2},\"usage\":{}}}");
+    h_dr("{\"result\":{\"answers\":[1]}}");
+}
+
+// --- Compaction ---
+
+fn h_pfj_value(v: &JsonT) -> Json {
+    return match v {
+        JsonT::JString(x) => { Json::Text(x) },
+        JsonT::JNumber(_) => { Json::Int(0) },
+        JsonT::JBool(b) => { Json::Bool(b) },
+        JsonT::JNull => { Json::Null },
+        _ => { Json::Null }
+    };
+}
+
+fn h_ic_value(v: &JsonT) -> Json {
+    return match v {
+        JsonT::JString(x) => { Json::Text(x) },
+        JsonT::JNull => { Json::Null },
+        _ => { Json::Int(0) }
+    };
+}
+
+fn h_pfj_json(s: string) -> Json {
+    let j: JsonT = h_j(s);
+    return match j {
+        JsonT::JObject(fs) => {
+            let fields: Vec<JsonField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fs) {
+                fields.push(JsonField { key: fs[i].key, value: h_pfj_value(&fs[i].value) });
+                i = i + 1;
+            }
+            Json::Obj(fields)
+        },
+        _ => { Json::Null }
+    };
+}
+
+fn h_ic_json(s: string) -> Json {
+    let j: JsonT = h_j(s);
+    return match j {
+        JsonT::JObject(fs) => {
+            let fields: Vec<JsonField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fs) {
+                fields.push(JsonField { key: fs[i].key, value: h_ic_value(&fs[i].value) });
+                i = i + 1;
+            }
+            Json::Obj(fields)
+        },
+        _ => { Json::Null }
+    };
+}
+
+fn h_comp_part_s(p: &AcCompactionPart) -> Str {
+    let out: Str = str_cat(h_lit("+"), p.provider);
+    out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&p.id)));
+    out = str_cat(out, str_cat(h_lit(":"), h_repr(&p.representation)));
+    return out;
+}
+
+fn h_pfj(s: string) {
+    let j: Json = h_pfj_json(s);
+    let r: Option<AcCompactionPart> = ac_comp_part_of_json(&j);
+    match r {
+        None => { h_line(h_lit("-")); },
+        Some(p) => { h_line(h_comp_part_s(&p)); }
+    };
+}
+
+fn h_ic(s: string) {
+    let j: Json = h_ic_json(s);
+    h_line(h_bool(ac_comp_is_compaction(&j)));
+}
+
+fn h_ptj(p: &AcCompactionPart) {
+    let ht290: Json = ac_comp_part_to_json(p); h_line(h_msg(&ht290));
+}
+
+fn h_opt_msg(v: &Option<Json>) -> Str {
+    return match v {
+        Some(u) => { str_cat(h_lit("+"), tn_json_text(&u)) },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_rfj(v: &Json) {
+    let r: AcCompResponse = ac_comp_response_of_json(v);
+    if !r.has {
+        h_line(h_lit("-"));
+        return;
+    };
+    let out: Str = h_lit("+[");
+    let i: i64 = 0;
+    while i < len(r.replacement) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, tn_json_text(&r.replacement[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, h_lit("] usage="));
+    out = str_cat(out, h_opt_msg(&r.usage));
+    h_line(out);
+}
+
+fn h_msg_field(key: Str, value: Json) -> JsonField {
+    return JsonField { key: key, value: value };
+}
+
+fn h_cc2(mech: Option<Str>, api: &AcApiCompact) {
+    h_line(h_bool(ac_comp_can_compact(mech, api)));
+}
+
+fn h_uc(mech: Option<Str>) {
+    let r: AcUnsupResult = ac_comp_unsupported(h_lit("prov"), h_lit("rt"), mech);
+    if !r.ok {
+        h_line(str_cat(h_lit("err "), h_esc(r.error)));
+        return;
+    };
+    let out: Str = str_cat(h_lit("ok "), r.value.tag);
+    out = str_cat(out, str_cat(h_lit("/"), r.value.operation));
+    out = str_cat(out, str_cat(h_lit("/"), r.value.provider));
+    out = str_cat(out, str_cat(h_lit("/"), r.value.route));
+    out = str_cat(out, str_cat(h_lit(":"), h_esc(r.value.message)));
+    h_line(out);
+}
+
+fn case_compaction() {
+    h_case(h_lit("compaction"));
+    let ht291: AcCompactionPart = ac_comp_make(h_lit("openai"), None, TnCompactionRepresentation::Encrypted(h_lit("abc"))); h_ptj(&ht291);
+    let ht292: AcCompactionPart = ac_comp_make(h_lit("anthropic"), Some(h_lit("k1")), TnCompactionRepresentation::Summary(Some(h_lit("sum")))); h_ptj(&ht292);
+    let ht293: AcCompactionPart = ac_comp_make(h_lit("anthropic"), None, TnCompactionRepresentation::Summary(None)); h_ptj(&ht293);
+    h_pfj("{\"type\":\"compaction\",\"provider\":\"p\",\"encrypted\":\"e\"}");
+    h_pfj("{\"type\":\"compaction\",\"provider\":\"p\",\"id\":\"i\",\"text\":\"t\"}");
+    h_pfj("{\"type\":\"compaction\",\"provider\":\"p\",\"text\":null}");
+    h_pfj("{\"type\":\"compaction\",\"provider\":\"p\",\"encrypted\":\"e\",\"text\":\"t\"}");
+    h_pfj("{\"type\":\"compaction\",\"provider\":\"p\"}");
+    h_pfj("{\"type\":\"compaction\",\"encrypted\":\"e\"}");
+    h_pfj("{\"type\":\"compaction\",\"provider\":42,\"encrypted\":\"e\"}");
+    h_pfj("{\"type\":\"compaction\",\"provider\":\"p\",\"id\":42,\"encrypted\":\"e\"}");
+    h_pfj("{\"provider\":\"p\",\"encrypted\":\"e\"}");
+    h_pfj("[1]");
+    h_ic("{\"type\":\"compaction\",\"provider\":\"p\",\"encrypted\":\"e\"}");
+    h_ic("{\"type\":\"compaction\",\"provider\":\"p\"}");
+    h_ic("{\"type\":\"other\",\"provider\":\"p\",\"encrypted\":\"e\"}");
+    h_ic("{\"provider\":\"p\",\"encrypted\":\"e\"}");
+    case_compaction_b();
+}
+
+fn case_compaction_b() {
+    let repl1: Vec<Json> = Vec::new();
+    let inner: Vec<JsonField> = Vec::new();
+    inner.push(h_msg_field(h_lit("role"), Json::Text(h_lit("user"))));
+    repl1.push(Json::Obj(inner));
+    let usage_fields: Vec<JsonField> = Vec::new();
+    usage_fields.push(h_msg_field(h_lit("in"), Json::Int(3)));
+    let ht294: Json = ac_comp_response_to_json(&repl1, Some(Json::Obj(usage_fields))); h_line(h_msg(&ht294));
+    let ht296: Vec<Json> = Vec::new(); let ht295: Json = ac_comp_response_to_json(&ht296, None); h_line(h_msg(&ht295));
+    case_compaction_b2();
+}
+
+fn case_compaction_b2() {
+    let rfj1_fields: Vec<JsonField> = Vec::new();
+    let arr1: Vec<Json> = Vec::new();
+    arr1.push(Json::Text(h_lit("a")));
+    rfj1_fields.push(h_msg_field(h_lit("replacement"), Json::Arr(arr1)));
+    rfj1_fields.push(h_msg_field(h_lit("usage"), Json::Int(1)));
+    let ht297: Json = Json::Obj(rfj1_fields); h_rfj(&ht297);
+    let rfj2_fields: Vec<JsonField> = Vec::new();
+    rfj2_fields.push(h_msg_field(h_lit("replacement"), Json::Arr(Vec::new())));
+    let ht298: Json = Json::Obj(rfj2_fields); h_rfj(&ht298);
+    case_compaction_b3();
+}
+
+fn case_compaction_b3() {
+    let rfj3_fields: Vec<JsonField> = Vec::new();
+    rfj3_fields.push(h_msg_field(h_lit("replacement"), Json::Int(1)));
+    let ht299: Json = Json::Obj(rfj3_fields); h_rfj(&ht299);
+    let ht300: Json = Json::Obj(Vec::new()); h_rfj(&ht300);
+    let ht301: Json = Json::Arr(Vec::new()); h_rfj(&ht301);
+    case_compaction_c();
+}
+
+fn case_compaction_c() {
+    let ht302: AcApiCompact = ac_comp_responses_api(); h_cc2(None, &ht302);
+    let ht303: AcApiCompact = ac_comp_responses_api(); h_cc2(Some(h_lit("endpoint")), &ht303);
+    let ht304: AcApiCompact = ac_comp_responses_api(); h_cc2(Some(h_lit("trigger")), &ht304);
+    let ht305: AcApiCompact = ac_comp_xai_responses_api(); h_cc2(Some(h_lit("trigger")), &ht305);
+    let ht306: AcApiCompact = ac_comp_xai_responses_api(); h_cc2(None, &ht306);
+    let ht307: AcApiCompact = ac_comp_no_compact_api(); h_cc2(None, &ht307);
+    let ht308: AcApiCompact = ac_comp_responses_api(); h_cc2(Some(h_lit("other")), &ht308);
+    h_uc(None);
+    h_uc(Some(h_lit("endpoint")));
+    h_uc(Some(h_lit("trigger")));
+    h_uc(Some(h_lit("bogus")));
+}
+
+// --- Request_encoding ---
+
+fn h_enc_s(e: &Option<AcEncoding>) -> Str {
+    return match e {
+        None => { h_lit("-") },
+        Some(v) => { str_cat(h_lit("+"), ac_enc_to_string(&v)) }
+    };
+}
+
+fn h_repeat(ch: Str, n: i64) -> Str {
+    let s: Str = ch;
+    while ac_len(s) < n {
+        s = str_cat(s, s);
+    }
+    return ac_sub(s, 0, n);
+}
+
+fn h_key2(a: Str, b: Str) -> Str {
+    let ht309: Vec<u8> = h_bvec(31); let sep: Str = h_bytes(&ht309);
+    return str_cat(str_cat(a, sep), b);
+}
+
+fn h_row(program: Str, key: Str, input: Str, out: Str) -> AcScriptRow {
+    return AcScriptRow { program: program, args_key: key, input: input, out_has: true, out: out };
+}
+
+fn h_script_found() -> AcCompressScript {
+    let big: Str = h_repeat(h_lit("x"), ac_enc_fast_gzip_threshold() + 1);
+    let edge: Str = h_repeat(h_lit("y"), ac_enc_fast_gzip_threshold());
+    let rows: Vec<AcScriptRow> = Vec::new();
+    rows.push(h_row(h_lit("gzip"), h_lit("-cn"), h_lit("hello"), h_lit("GZ:hello")));
+    rows.push(h_row(h_lit("gzip"), h_lit("-cn"), h_lit(""), h_lit("GZ:")));
+    rows.push(h_row(h_lit("gzip"), h_key2(h_lit("-1"), h_lit("-cn")), big, str_cat(h_lit("GZ1:"), big)));
+    rows.push(h_row(h_lit("gzip"), h_lit("-cn"), edge, str_cat(h_lit("GZ:"), edge)));
+    rows.push(h_row(h_lit("gzip"), h_lit("-dc"), h_lit("GZ:hello"), h_lit("hello")));
+    rows.push(h_row(h_lit("gzip"), h_lit("-dc"), h_lit("GZ1:hello"), h_lit("hello")));
+    rows.push(h_row(h_lit("gzip"), h_lit("-dc"), h_lit("GZ:"), h_lit("")));
+    rows.push(h_row(h_lit("zstd"), h_key2(h_lit("-q"), h_lit("-c")), h_lit("hello"), h_lit("ZS:hello")));
+    rows.push(h_row(h_lit("zstd"), h_key2(h_lit("-q"), h_lit("-dc")), h_lit("ZS:hello"), h_lit("hello")));
+    rows.push(h_row(h_lit("zstd"), h_key2(h_lit("-q"), h_lit("-dc")), h_lit("ZS:"), h_lit("")));
+    return AcCompressScript { gzip_found: true, zstd_found: true, rows: rows };
+}
+
+fn h_script_missing() -> AcCompressScript {
+    return AcCompressScript { gzip_found: false, zstd_found: false, rows: Vec::new() };
+}
+
+fn h_comp_s(r: &AcCompressResult) -> Str {
+    if !r.has { return h_lit("-"); };
+    let out: Str = str_cat(h_lit("+"), ac_enc_to_string(&r.encoding));
+    out = str_cat(out, str_cat(h_lit(":"), h_esc(r.body)));
+    return out;
+}
+
+fn h_compress(script: &AcCompressScript, text: Str, enc: Option<AcEncoding>) {
+    let ht310: AcCompressResult = ac_enc_compress(script, text, enc); h_line(h_comp_s(&ht310));
+}
+
+fn case_req_enc_of_string() {
+    h_case(h_lit("req-enc-of-string"));
+    let ht311: Option<AcEncoding> = ac_enc_of_string(h_lit("zstd")); h_line(h_enc_s(&ht311));
+    let ht312: Option<AcEncoding> = ac_enc_of_string(h_lit("gzip")); h_line(h_enc_s(&ht312));
+    let ht313: Option<AcEncoding> = ac_enc_of_string(h_lit("none")); h_line(h_enc_s(&ht313));
+    let ht314: Option<AcEncoding> = ac_enc_of_string(h_lit("br")); h_line(h_enc_s(&ht314));
+    let ht315: Option<AcEncoding> = ac_enc_of_string(h_lit("")); h_line(h_enc_s(&ht315));
+    let ht316: Option<AcEncoding> = ac_enc_of_string(h_lit("GZIP")); h_line(h_enc_s(&ht316));
+    h_line(ac_i64_s(ac_enc_fast_gzip_threshold()));
+}
+
+fn case_req_enc_compress() {
+    h_case(h_lit("req-enc-compress"));
+    let script: AcCompressScript = h_script_found();
+    h_compress(&script, h_lit("hello"), None);
+    h_compress(&script, h_lit("hello"), Some(AcEncoding::NoneEnc));
+    h_compress(&script, h_lit("hello"), Some(AcEncoding::Gzip));
+    h_compress(&script, h_lit("hello"), Some(AcEncoding::Zstd));
+    h_compress(&script, h_lit(""), Some(AcEncoding::Gzip));
+    let big: Str = h_repeat(h_lit("x"), ac_enc_fast_gzip_threshold() + 1);
+    let rbig: AcCompressResult = ac_enc_compress(&script, big, Some(AcEncoding::Gzip));
+    if rbig.has {
+        let out: Str = str_cat(h_lit("big "), ac_enc_to_string(&rbig.encoding));
+        out = str_cat(out, str_cat(h_lit(" len="), ac_i64_s(ac_len(rbig.body))));
+        out = str_cat(out, str_cat(h_lit(" prefix="), ac_sub(rbig.body, 0, 4)));
+        h_line(out);
+    } else {
+        h_line(h_lit("big -"));
+    };
+    let edge: Str = h_repeat(h_lit("y"), ac_enc_fast_gzip_threshold());
+    let redge: AcCompressResult = ac_enc_compress(&script, edge, Some(AcEncoding::Gzip));
+    if redge.has {
+        h_line(str_cat(h_lit("edge prefix="), ac_sub(redge.body, 0, 3)));
+    } else {
+        h_line(h_lit("edge -"));
+    };
+    let missing: AcCompressScript = h_script_missing();
+    h_compress(&missing, h_lit("hello"), Some(AcEncoding::Gzip));
+    h_compress(&missing, h_lit("hello"), Some(AcEncoding::Zstd));
+}
+
+fn h_dec(script: &AcCompressScript, enc: AcEncoding, body: Str) {
+    let r: Option<Str> = ac_enc_decompress(script, &enc, body);
+    match r {
+        None => { h_line(h_lit("-")); },
+        Some(s) => { h_line(str_cat(h_lit("+"), h_esc(s))); }
+    };
+}
+
+fn case_req_enc_decompress() {
+    h_case(h_lit("req-enc-decompress"));
+    let script: AcCompressScript = h_script_found();
+    h_dec(&script, AcEncoding::Gzip, h_lit("GZ:hello"));
+    h_dec(&script, AcEncoding::Gzip, h_lit("GZ1:hello"));
+    h_dec(&script, AcEncoding::Gzip, h_lit("hello"));
+    h_dec(&script, AcEncoding::Zstd, h_lit("ZS:hello"));
+    h_dec(&script, AcEncoding::Zstd, h_lit("hello"));
+    h_dec(&script, AcEncoding::NoneEnc, h_lit("hello"));
+    h_dec(&script, AcEncoding::Gzip, h_lit("GZ:"));
+    h_dec(&script, AcEncoding::Zstd, h_lit("ZS:"));
+    let ht317: AcCompressScript = h_script_missing(); h_dec(&ht317, AcEncoding::Gzip, h_lit("GZ:hello"));
+}
+
+fn h_hd(script: &AcCompressScript, enc: Option<AcEncoding>, body: Str) {
+    let r: AcEncHeaders = ac_enc_headers(script, enc, body);
+    let out: Str = str_cat(h_headers_s(&r.headers), h_lit(" body="));
+    out = str_cat(out, h_esc(r.body));
+    h_line(out);
+}
+
+fn case_req_enc_headers() {
+    h_case(h_lit("req-enc-headers"));
+    let script: AcCompressScript = h_script_found();
+    h_hd(&script, None, h_lit("hello"));
+    h_hd(&script, Some(AcEncoding::NoneEnc), h_lit("hello"));
+    h_hd(&script, Some(AcEncoding::Gzip), h_lit("hello"));
+    h_hd(&script, Some(AcEncoding::Zstd), h_lit("hello"));
+    let ht318: AcCompressScript = h_script_missing(); h_hd(&ht318, Some(AcEncoding::Gzip), h_lit("hello"));
+}
+
+// --- Route_adapter ---
+
+fn h_ra_err(e: &AcRouteError) -> Str {
+    let out: Str = str_cat(e.tag, h_lit(":"));
+    out = str_cat(out, h_esc(e.message));
+    out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&e.problem)));
+    out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&e.route)));
+    return out;
+}
+
+fn h_ra_api(kind: i64, id: Str) -> AcApi {
+    return ac_ra_http(h_lit("chat"), h_lit("http"), AcProtocol { id: id, kind: kind }, h_lit("/v1"));
+}
+
+fn h_ra_model(api: AcApi) -> AcModel {
+    return AcModel { id: h_lit("m1"), provider: h_lit("prov"), api: api };
+}
+
+fn h_ra_req(kind: i64, id: Str) -> AcRaRequest {
+    let ht319: AcApi = h_ra_api(kind, id); let api: AcApi = ac_ra_with_base_url(&ht319, h_lit("https://h"));
+    return ac_ra_request(h_ra_model(api), h_lit("hello"));
+}
+
+fn h_compile_full(r: &AcCompileResult) {
+    if !r.ok {
+        h_line(str_cat(h_lit("err "), h_ra_err(&r.error)));
+        return;
+    };
+    let out: Str = str_cat(h_lit("ok "), r.prepared.api);
+    out = str_cat(out, str_cat(h_lit(" "), r.prepared.url));
+    out = str_cat(out, str_cat(h_lit(" "), h_json(&r.prepared.body)));
+    h_line(out);
+}
+
+fn h_compile_body(r: &AcCompileResult) {
+    if !r.ok {
+        h_line(str_cat(h_lit("err "), h_ra_err(&r.error)));
+        return;
+    };
+    h_line(str_cat(h_lit("ok "), h_json(&r.prepared.body)));
+}
+
+fn case_route_compile() {
+    h_case(h_lit("route-compile"));
+    let api: AcApi = h_ra_api(0, h_lit("echo"));
+    let req: AcRaRequest = ac_ra_request(h_ra_model(api), h_lit("hello"));
+    let ht320: AcCompileResult = ac_ra_compile(&req); h_compile_full(&ht320);
+    let req2: AcRaRequest = h_ra_req(0, h_lit("echo"));
+    let ht321: AcCompileResult = ac_ra_compile(&req2); h_compile_full(&ht321);
+    let r3: AcCompileResult = ac_ra_compile(&req);
+    if r3.ok {
+        h_line(h_lit("ok"));
+    } else {
+        h_line(str_cat(h_lit("err "), h_ra_err(&r3.error)));
+    };
+    let ht323: AcRaRequest = h_req3_ra(); let ht322: AcCompileResult = ac_ra_compile(&ht323); h_compile_body(&ht322);
+}
+
+fn h_req3_ra() -> AcRaRequest {
+    let kj: JsonT = h_j("{\"k\":1}");
+    let content1: Vec<AcRaPart> = Vec::new();
+    content1.push(ac_ra_part_text(h_lit("a")));
+    content1.push(ac_ra_part_other(&kj));
+    content1.push(ac_ra_part_text(h_lit("b")));
+    let content2: Vec<AcRaPart> = Vec::new();
+    content2.push(ac_ra_part_text(h_lit("s")));
+    let messages: Vec<AcRaMessage> = Vec::new();
+    messages.push(AcRaMessage { role: h_lit("user"), content: content1 });
+    messages.push(AcRaMessage { role: h_lit("system"), content: content2 });
+    let tools: Vec<AcRaTool> = Vec::new();
+    tools.push(AcRaTool { name: h_lit("f"), description: h_lit("d") });
+    let ht324: AcApi = h_ra_api(0, h_lit("echo")); let api: AcApi = ac_ra_with_base_url(&ht324, h_lit("https://h"));
+    return AcRaRequest { model: h_ra_model(api), messages: messages, tools: tools };
+}
+
+fn h_ev_fin() -> TnEvent {
+    return TnEvent::Finish(TnFinish { finish: TnFinishDetails { reason: TnFinishReason::Stop, detail: None, raw: None }, usage: None, native: 0 - 1 });
+}
+
+fn h_ev_td() -> TnEvent {
+    return TnEvent::TextDelta(TnIdTextNative { id: h_lit("t"), text: h_lit("x"), native: 0 - 1 });
+}
+
+fn h_term(tn: &TnState, events: &Vec<TnEvent>) {
+    let r: AcTermResult = ac_ra_require_terminal(h_lit("chat"), events);
+    if !r.ok {
+        h_line(str_cat(h_lit("err "), h_ra_err(&r.error)));
+        return;
+    };
+    let out: Str = h_lit("ok [");
+    let i: i64 = 0;
+    while i < len(r.events) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, h_event_tn(tn, &r.events[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, h_lit("]"));
+    h_line(out);
+}
+
+fn case_route_terminal() {
+    h_case(h_lit("route-terminal"));
+    h_term_1();
+    h_term_2();
+    h_term_3();
+    h_term_4();
+    h_term_5();
+    h_term_7();
+    h_term_8();
+}
+
+fn h_push_fin(e: &Vec<TnEvent>) {
+    e.push(h_ev_fin());
+}
+
+fn h_push_td(e: &Vec<TnEvent>) {
+    e.push(h_ev_td());
+}
+
+fn h_push_raw_null(tn: &TnState, e: &Vec<TnEvent>) {
+    e.push(TnEvent::Raw(tn_store_json(tn, Json::Null)));
+}
+
+fn h_push_raw_done(tn: &TnState, e: &Vec<TnEvent>) {
+    e.push(TnEvent::Raw(tn_store_json(tn, Json::Text(h_lit("done")))));
+}
+
+fn h_push_stepfin(e: &Vec<TnEvent>) {
+    e.push(TnEvent::StepFinish(TnStepFinish { index: 0, finish: TnFinishDetails { reason: TnFinishReason::Stop, detail: None, raw: None }, usage: None, native: 0 - 1 }));
+}
+
+fn h_term_1() {
+    let tn: TnState = tn_empty();
+    let e: Vec<TnEvent> = Vec::new();
+    h_push_fin(&e);
+    h_term(&tn, &e);
+}
+
+fn h_term_2() {
+    let tn: TnState = tn_empty();
+    let e: Vec<TnEvent> = Vec::new();
+    h_push_fin(&e);
+    h_push_raw_null(&tn, &e);
+    h_term(&tn, &e);
+}
+
+fn h_term_3() {
+    let tn: TnState = tn_empty();
+    let e: Vec<TnEvent> = Vec::new();
+    h_push_fin(&e);
+    h_push_td(&e);
+    h_term(&tn, &e);
+}
+
+fn h_term_4() {
+    let tn: TnState = tn_empty();
+    let e: Vec<TnEvent> = Vec::new();
+    h_push_td(&e);
+    h_term(&tn, &e);
+    let e2: Vec<TnEvent> = Vec::new();
+    h_term(&tn, &e2);
+}
+
+fn h_term_5() {
+    let tn: TnState = tn_empty();
+    let e: Vec<TnEvent> = Vec::new();
+    h_push_raw_null(&tn, &e);
+    h_term(&tn, &e);
+}
+
+fn h_term_6() {
+    let tn: TnState = tn_empty();
+    let e: Vec<TnEvent> = Vec::new();
+    h_push_td(&e);
+    h_push_fin(&e);
+    h_term(&tn, &e);
+}
+
+fn h_term_7() {
+    let tn: TnState = tn_empty();
+    let e: Vec<TnEvent> = Vec::new();
+    h_push_td(&e);
+    h_push_fin(&e);
+    h_push_raw_null(&tn, &e);
+    h_push_raw_done(&tn, &e);
+    h_term(&tn, &e);
+}
+
+fn h_term_8() {
+    let tn: TnState = tn_empty();
+    let e: Vec<TnEvent> = Vec::new();
+    h_push_stepfin(&e);
+    h_term(&tn, &e);
+}
+
+fn h_send_script(req: &AcRaRequest, response: Str) -> AcSendScript {
+    let compiled: AcCompileResult = ac_ra_compile(req);
+    let body: Str = if compiled.ok { ac_json_to_string(&compiled.prepared.body) } else { h_lit("") };
+    let rows: Vec<AcSendRow> = Vec::new();
+    rows.push(AcSendRow { url: h_lit("https://h/v1"), body: body, response: response });
+    return AcSendScript { rows: rows };
+}
+
+fn h_stream(kind: i64, id: Str, response: Str) {
+    let req: AcRaRequest = h_ra_req(kind, id);
+    let script: AcSendScript = h_send_script(&req, response);
+    let tn: TnState = tn_empty();
+    let r: AcStreamResult = ac_ra_stream(&script, &req, &tn);
+    if !r.ok {
+        h_line(str_cat(h_lit("err "), h_ra_err(&r.error)));
+        return;
+    };
+    let out: Str = h_lit("ok [");
+    let i: i64 = 0;
+    while i < len(r.events) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, h_event_tn(&tn, &r.events[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, h_lit("]"));
+    h_line(out);
+}
+
+fn case_route_stream() {
+    h_case(h_lit("route-stream"));
+    h_stream(0, h_lit("echo"), h_lit("text:hi\nfinish"));
+    h_stream(0, h_lit("echo"), h_lit("text:hi"));
+    h_stream(0, h_lit("echo"), h_lit(""));
+    h_stream(0, h_lit("echo"), h_lit("finish\ntext:late"));
+    h_stream(0, h_lit("echo"), h_lit("tool\ntext:x\nfinish\nraw"));
+    h_stream(0, h_lit("echo"), h_lit("unknown\nfinish"));
+    h_stream(1, h_lit("semi"), h_lit("text:hi;finish"));
+    h_stream(1, h_lit("semi"), h_lit("text:hi\nfinish"));
+    h_stream(2, h_lit("silent"), h_lit("finish"));
+    h_stream(3, h_lit("usage"), h_lit("text:hi\nfinish"));
+}
+
+fn h_fields_obj(tn: &TnState, idx: i64) -> Str {
+    let fields: Vec<JsonField> = tn_store_fields_or_empty(tn, idx);
+    let j: Json = Json::Obj(fields);
+    return tn_json_text(&j);
+}
+
+fn h_tool_content_s(c: &TnToolContent) -> Str {
+    return match c {
+        TnToolContent::ToolText(t) => { str_cat(h_lit("text:"), h_esc(t)) },
+        TnToolContent::ToolFile(f) => {
+            let out: Str = str_cat(h_lit("file:"), f.uri);
+            out = str_cat(out, str_cat(h_lit("/"), f.mime));
+            out = str_cat(out, str_cat(h_lit("/"), h_opt_str(&f.name)));
+            str_cat(out, h_lit(""))
+        }
+    };
+}
+
+fn h_tool_state_s(tn: &TnState, s: &TnToolState) -> Str {
+    return match s {
+        TnToolState::Streaming(input) => { str_cat(h_lit("streaming:"), h_esc(input)) },
+        TnToolState::Running(r) => {
+            let out: Str = str_cat(h_lit("running:"), h_fields_obj(tn, r.input));
+            out = str_cat(out, str_cat(h_lit(":"), h_fields_obj(tn, r.metadata)));
+            str_cat(out, h_lit(""))
+        },
+        TnToolState::Completed(c) => {
+            let out: Str = str_cat(h_lit("completed:"), h_fields_obj(tn, c.input));
+            out = str_cat(out, h_lit(":["));
+            let i: i64 = 0;
+            while i < len(c.content) {
+                if i > 0 { out = str_cat(out, h_lit(",")); };
+                out = str_cat(out, h_tool_content_s(&c.content[i]));
+                i = i + 1;
+            }
+            out = str_cat(out, h_lit("]:"));
+            out = str_cat(out, h_meta_tn(tn, c.metadata));
+            str_cat(out, h_lit(""))
+        },
+        TnToolState::Error(e) => {
+            let out: Str = str_cat(h_lit("error:"), h_esc(e.error.message));
+            out = str_cat(out, str_cat(h_lit(":"), h_fields_obj(tn, e.input)));
+            str_cat(out, h_lit(""))
+        }
+    };
+}
+
+fn h_content_s(tn: &TnState, c: &TnContent) -> Str {
+    return match c {
+        TnContent::Text(t) => {
+            let out: Str = str_cat(h_lit("text:"), h_esc(t.text));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_tn(tn, t.native)));
+            str_cat(out, h_lit(""))
+        },
+        TnContent::Reasoning(r) => {
+            let out: Str = str_cat(h_lit("reasoning:"), h_esc(r.text));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_tn(tn, r.native)));
+            str_cat(out, h_lit(""))
+        },
+        TnContent::CompactionPart(cp) => {
+            let out: Str = str_cat(h_lit("compaction:"), cp.provider);
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&cp.id)));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&cp.encrypted)));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_str(&cp.text)));
+            str_cat(out, h_lit(""))
+        },
+        TnContent::Tool(t) => {
+            let out: Str = str_cat(h_lit("tool:"), t.id);
+            out = str_cat(out, str_cat(h_lit("/"), t.name));
+            out = str_cat(out, str_cat(h_lit(":"), h_opt_bool(&t.executed)));
+            out = str_cat(out, str_cat(h_lit(":"), h_native_tn(tn, t.native)));
+            out = str_cat(out, str_cat(h_lit(":"), h_tool_state_s(tn, &t.state)));
+            str_cat(out, h_lit(""))
+        }
+    };
+}
+
+fn h_gen_ok(tn: &TnState, res: &TnResult) {
+    let out: Str = str_cat(h_lit("ok finish="), h_finish(&res.finish));
+    out = str_cat(out, str_cat(h_lit(" usage="), h_opt_usage(&res.usage)));
+    out = str_cat(out, h_lit(" tokens=in:"));
+    out = str_cat(out, ac_string_of_float(f64_from_bits(res.tokens.input)));
+    out = str_cat(out, str_cat(h_lit(",out:"), ac_string_of_float(f64_from_bits(res.tokens.output))));
+    out = str_cat(out, str_cat(h_lit(",rs:"), ac_string_of_float(f64_from_bits(res.tokens.reasoning))));
+    out = str_cat(out, str_cat(h_lit(",cr:"), ac_string_of_float(f64_from_bits(res.tokens.cache_read))));
+    out = str_cat(out, str_cat(h_lit(",cw:"), ac_string_of_float(f64_from_bits(res.tokens.cache_write))));
+    out = str_cat(out, h_lit(" content=["));
+    let i: i64 = 0;
+    while i < len(res.content) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, h_content_s(tn, &res.content[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, h_lit("] invalid=["));
+    let j: i64 = 0;
+    while j < len(res.invalid) {
+        if j > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, res.invalid[j].id);
+        out = str_cat(out, str_cat(h_lit("/"), res.invalid[j].name));
+        out = str_cat(out, str_cat(h_lit(":"), h_esc(res.invalid[j].raw)));
+        j = j + 1;
+    }
+    out = str_cat(out, h_lit("]"));
+    h_line(out);
+}
+
+fn h_gen(kind: i64, id: Str, response: Str) {
+    let req: AcRaRequest = h_ra_req(kind, id);
+    let script: AcSendScript = h_send_script(&req, response);
+    let tn: TnState = tn_empty();
+    let r: AcGenerateResult = ac_ra_generate(&script, &req, &tn);
+    if !r.ok {
+        h_line(str_cat(h_lit("err "), h_ra_err(&r.error)));
+        return;
+    };
+    match r.result {
+        TnCompleteResult::Ok(res) => { h_gen_ok(&tn, &res); },
+        TnCompleteResult::Err(_) => { h_line(str_cat(h_lit("err "), h_ra_err(&r.error))); }
+    };
+}
+
+fn case_route_generate() {
+    h_case(h_lit("route-generate"));
+    h_gen(0, h_lit("echo"), h_lit("text:hi\nfinish"));
+    h_gen(0, h_lit("echo"), h_lit("tool\nfinish"));
+    h_gen(0, h_lit("echo"), h_lit("text:hi"));
+    h_gen(3, h_lit("usage"), h_lit("text:hi\nfinish"));
+    h_gen(2, h_lit("silent"), h_lit("finish"));
+    h_gen(0, h_lit("echo"), h_lit("finish"));
+    h_gen(1, h_lit("semi"), h_lit("text:a;text:b;finish"));
+}
+
+// --- main ---
+
+fn main() {
+    case_usage();
+    case_float_fmt();
+    case_trv();
+    case_sanitize_str();
+    case_sanitize_json();
+    case_repair();
+    case_parse_partial();
+    case_cost_merge();
+    case_cost_matches();
+    case_cost_override();
+    case_cost_factor();
+    case_cost_estimate();
+    case_cost_facts();
+    case_endpoint();
+    case_history();
+    case_fold_basic();
+    case_fold_final_override();
+    case_fold_mixed();
+    case_fold_usage_replace();
+    case_fold_native_update();
+    case_partial();
+    case_secret();
+    case_auth_headers();
+    case_auth_cred();
+    case_auth_defs();
+    case_auth_apikey();
+    case_auth_from_authentication();
+    case_auth_with_key_compose();
+    case_auth_to_ai_error();
+    case_media_kind();
+    case_media_detect();
+    case_media_ctors();
+    case_media_data_url();
+    case_media_base64();
+    case_media_make();
+    case_media_source_json();
+    case_cache_gateway();
+    case_cache_resolve();
+    case_cache_request_ttl();
+    case_cache_count();
+    case_cache_mark_tools();
+    case_cache_mark_system();
+    case_cache_mark_messages();
+    case_cache_apply();
+    case_cache_manual();
+    case_cache_breakpoints();
+    case_cache_openai_ttl();
+    case_ext_validate();
+    case_ext_body();
+    case_ext_decode_answer();
+    case_ext_decode_response();
+    case_compaction();
+    case_req_enc_of_string();
+    case_req_enc_compress();
+    case_req_enc_decompress();
+    case_req_enc_headers();
+    case_route_compile();
+    case_route_terminal();
+    case_route_stream();
+    case_route_generate();
+}
