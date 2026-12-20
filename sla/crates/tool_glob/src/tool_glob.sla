@@ -1,6 +1,6 @@
 // tool_glob: SLA port of ococ lib/tool_glob.ml (the glob tool).
 //
-// Host faces modelled as injected facts (TODO(G65)): the ripgrep
+// Host faces modelled as injected facts (TODO(G79)): the ripgrep
 // subprocess runner (fork/pipe/select, 30s timeout, early stop at
 // limit+1 items, 8KiB stderr cap) is injected as TgHost rg outcome
 // (raw stdout split lines, exit code, stderr, timed_out); Unix.stat

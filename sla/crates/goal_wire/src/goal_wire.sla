@@ -3,7 +3,7 @@
 // exist yet, so the pure decisions live here as Gw* mirrors with
 // identical behavior (templates verbatim from goal.ml).
 //
-// Host face TODO(G70): storage, session synthetic/prompt/generate/
+// Host face TODO(G84): storage, session synthetic/prompt/generate/
 // compact, timers, wall clock and id generation are injected
 // through GwWorld (scripted storage assoc-list, generate reply
 // queue, timer table with captured-goal fire semantics, effect

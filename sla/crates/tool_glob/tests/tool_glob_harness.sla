@@ -1,6 +1,6 @@
 // tool_glob differential harness: mirrors tool_glob_oracle.ml case for case.
 // Host facts (rg outcome, stat kind, external resolution, authorize script,
-// HOME) are injected per case; see tool_glob.sla header (TODO(G65)).
+// HOME) are injected per case; see tool_glob.sla header (TODO(G79)).
 @import "../../str_util/src/str_util.sla"
 @import "../../json/src/json.sla"
 @import "../src/tool_glob.sla"

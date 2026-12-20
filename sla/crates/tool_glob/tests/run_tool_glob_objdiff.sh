@@ -2,7 +2,7 @@
 # tool_glob object-mode differential: oracle (real lib/tool_glob.ml
 # with stubbed host modules + a fake rg script, so run_rg's
 # fork/pipe/select path runs for real) vs SLA port compiled natively.
-# Host facts on the SLA side are injected per case (TODO(G65)).
+# Host facts on the SLA side are injected per case (TODO(G79)).
 set -u
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
 CRATE="$REPO_ROOT/sla/crates/tool_glob"

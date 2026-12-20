@@ -3,7 +3,7 @@
 //
 // The presenter callback (a mutable ref installed by the TUI) is
 // modelled as a scripted FpPresenter host fact: installed or not,
-// and the outcome it returns (TODO(G67)). The view state machine
+// and the outcome it returns (TODO(G81)). The view state machine
 // is ported exactly: set_answer prepends, focus_tab wraps modulo
 // fields+1, commit_text commits in-progress text on tab switches,
 // number answers render through OCaml string_of_float (%.12g with
@@ -12,7 +12,7 @@
 // lib/tui_util.ml graphemes (tables in form_present_tables.sla).
 // drop_last on text whose last grapheme exceeds the byte length
 // (invalid UTF-8 tails) raises in the original; the port returns
-// the text unchanged (TODO(G66)); terminal text is valid UTF-8.
+// the text unchanged (TODO(G80)); terminal text is valid UTF-8.
 
 @import "../../str_util/src/str_util.sla"
 @import "../../json/src/json.sla"
@@ -253,7 +253,7 @@ fn fp_drop_last(text: Str) -> Str {
     let clusters: Vec<Str> = fp_graphemes(text);
     if len(clusters) == 0 { return text; };
     let last: Str = clusters[len(clusters) - 1];
-    if fp_len(last) > fp_len(text) { return text; }; // TODO(G66): original raises
+    if fp_len(last) > fp_len(text) { return text; }; // TODO(G80): original raises
     return str_sub(text, 0, (fp_len(text) - fp_len(last)) as u64);
 }
 

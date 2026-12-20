@@ -1,6 +1,6 @@
 // Port of lib/session.ml (Session.Info / session state).
 //
-// Host face TODO(G68): Message.now_ms (wall clock), Sys.getcwd and
+// Host face TODO(G82): Message.now_ms (wall clock), Sys.getcwd and
 // Identifier id generation are injected through SeHost { now, cwd,
 // counter }: now is the harness-supplied millisecond clock (touch /
 // time_idle advance semantics are preserved against it), generated
