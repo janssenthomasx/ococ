@@ -1,0 +1,1205 @@
+// Differential harness for tui_themes: mirrors
+// oracle_tui_themes.ml case for case.
+@import "../src/tui_themes.sla";
+
+fn h_s(s: string) -> Str { return tt_s(s); }
+
+fn h_bits(b: u64) -> Str {
+    if b == 0 { return h_s("0"); };
+    let digits: Str = h_s("0123456789abcdef");
+    let rev: Vec<u8> = Vec::new();
+    let v: u64 = b;
+    while v > 0 {
+        rev.push(str_byte(digits, v & 15) as u8);
+        v = v >> 4;
+    }
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = len(rev) - 1;
+    while i >= 0 {
+        out.push(rev[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_fbits(x: f64) -> Str { return h_bits(tt_bits_of(x)); }
+
+fn h_mode(mode: i64) -> Str { return tt_mode_to_string(mode); }
+
+fn h_color(c: i64) -> Str {
+    let out: Str = tt_int_str(tt_color_r(c));
+    out = str_cat(out, h_s(","));
+    out = str_cat(out, tt_int_str(tt_color_g(c)));
+    out = str_cat(out, h_s(","));
+    out = str_cat(out, tt_int_str(tt_color_b(c)));
+    out = str_cat(out, h_s(","));
+    out = str_cat(out, tt_int_str(tt_color_a(c)));
+    return out;
+}
+
+fn h_colors(cs: Vec<i64>) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(cs) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_color(cs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_scale(scale: Vec<i64>, first_step: i64, step_size: i64) -> Str {
+    let out: Str = str_cat(tt_int_str(len(scale)), h_s("["));
+    let i: i64 = 0;
+    while i < len(scale) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, tt_int_str(first_step + i * step_size));
+        out = str_cat(out, h_s(":"));
+        out = str_cat(out, h_color(scale[i]));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_theme_scale(
+    store: &Vec<i64>, lens: &Vec<i64>, idx: i64) -> Str {
+    let off: i64 = 0;
+    let i: i64 = 0;
+    while i < idx {
+        off = off + lens[i];
+        i = i + 1;
+    }
+    let scale: Vec<i64> = Vec::new();
+    i = 0;
+    while i < lens[idx] {
+        scale.push(store[off + i]);
+        i = i + 1;
+    }
+    return h_scale(scale, 100, 100);
+}
+
+fn h_theme(t: &TtTheme) -> Str {
+    let out: Str = str_cat(t.name, h_s("|"));
+    out = str_cat(out, h_mode(t.mode));
+    out = str_cat(out, h_s("|hue:"));
+    let i: i64 = 0;
+    while i < 9 {
+        if i > 0 { out = str_cat(out, h_s("/")); };
+        out = str_cat(out, h_theme_scale(&t.hue, &t.hue_lens, i));
+        i = i + 1;
+    }
+    out = str_cat(out, h_s("|cat:"));
+    out = str_cat(out, tt_int_str(len(t.cat_lens)));
+    out = str_cat(out, h_s("["));
+    i = 0;
+    while i < len(t.cat_lens) {
+        if i > 0 { out = str_cat(out, h_s("/")); };
+        out = str_cat(out, h_theme_scale(&t.categorical, &t.cat_lens, i));
+        i = i + 1;
+    }
+    out = str_cat(out, h_s("]|f:"));
+    out = str_cat(out, h_colors(t.fields));
+    return out;
+}
+
+fn h_result(r: TtThemeResult) -> Str {
+    if r.raised { return h_s("raised:Not_found"); };
+    if r.ok { return str_cat(h_s("ok:"), h_theme(&r.theme)); };
+    return str_cat(h_s("err:"), r.error);
+}
+
+fn h_v1(r: TtV1Result) -> Str {
+    if r.raised { return h_s("raised:Not_found"); };
+    if !r.ok { return str_cat(h_s("err:"), r.error); };
+    let out: Str = str_cat(h_s("ok:op="), h_bits(r.resolved.thinking_opacity_bits));
+    out = str_cat(out, h_s(",sel="));
+    if r.resolved.has_selected_list_item_text {
+        out = str_cat(out, h_s("true"));
+    } else {
+        out = str_cat(out, h_s("false"));
+    };
+    out = str_cat(out, h_s("["));
+    let i: i64 = 0;
+    while i < len(r.resolved.keys) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, r.resolved.keys[i]);
+        out = str_cat(out, h_s("="));
+        out = str_cat(out, h_color(r.resolved.colors[i]));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_line(label: Str, value: Str) {
+    str_println(str_cat(str_cat(label, h_s("=")), value));
+}
+
+fn h_parse(s: Str) -> JsonT {
+    let parsed: TtcuParsed = ttcu_parse(s);
+    return parsed.value;
+}
+
+fn h_join(items: Vec<Str>, sep: string) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, h_s(sep)); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return h_s("true"); };
+    return h_s("false");
+}
+
+// v1_doc builder mirroring the oracle's.
+fn h_v1_doc(extra: string, defs: string, okeys: &Vec<Str>, ovals: &Vec<Str>) -> JsonT {
+    let keys: Vec<Str> = Vec::new();
+    let vals: Vec<Str> = Vec::new();
+    h_v1_base(&keys, &vals);
+    let theme: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(keys) {
+        if i > 0 { theme = str_cat(theme, h_s(",")); };
+        let v: Str = vals[i];
+        let j: i64 = 0;
+        while j < len(okeys) {
+            if str_equal(okeys[j], keys[i]) { v = ovals[j]; };
+            j = j + 1;
+        }
+        theme = str_cat(theme, h_s("\""));
+        theme = str_cat(theme, keys[i]);
+        theme = str_cat(theme, h_s("\":"));
+        theme = str_cat(theme, v);
+        i = i + 1;
+    }
+    let doc: Str = str_cat(h_s("{"), h_s(defs));
+    doc = str_cat(doc, h_s("\"theme\":{"));
+    doc = str_cat(doc, theme);
+    doc = str_cat(doc, h_s(extra));
+    doc = str_cat(doc, h_s("}}"));
+    return h_parse(doc);
+}
+
+fn h_overrides(pairs: &Vec<Str>) -> Vec<Str> {
+    return pairs;
+}
+
+fn h_case_doc(label: string, doc: JsonT) {
+    let label_str: Str = h_s(label);
+    let modes: Vec<i64> = Vec::new();
+    modes.push(0);
+    modes.push(1);
+    let i: i64 = 0;
+    while i < 2 {
+        let mode: i64 = modes[i];
+        let label1: Str = str_cat(h_s("v1case:"), tt_str_copy(label_str));
+        label1 = str_cat(label1, h_s(":"));
+        label1 = str_cat(label1, h_mode(mode));
+        h_line(str_cat(label1, h_s(":colors")),
+            h_v1(tt_resolve_v1_colors(&doc, mode)));
+        h_line(str_cat(label1, h_s(":resolve")),
+            h_result(tt_resolve_v1(tt_str_copy(label_str), &doc, mode)));
+        i = i + 1;
+    }
+}
+
+fn h_doc_plain() -> JsonT {
+    let k: Vec<Str> = Vec::new();
+    let v: Vec<Str> = Vec::new();
+    return h_v1_doc("", "", &k, &v);
+}
+
+fn h_doc1(key: string, value: string) -> JsonT {
+    let k: Vec<Str> = Vec::new();
+    let v: Vec<Str> = Vec::new();
+    k.push(h_s(key));
+    v.push(h_s(value));
+    return h_v1_doc("", "", &k, &v);
+}
+
+fn h_v1_base_0(keys: &Vec<Str>, vals: &Vec<Str>) {
+    keys.push(h_s("primary"));
+    vals.push(h_s("\"#3366cc\""));
+    keys.push(h_s("secondary"));
+    vals.push(h_s("\"#cc6633\""));
+    keys.push(h_s("accent"));
+    vals.push(h_s("\"#33cc66\""));
+    keys.push(h_s("error"));
+    vals.push(h_s("\"#cc3333\""));
+    keys.push(h_s("warning"));
+    vals.push(h_s("\"#cccc33\""));
+    keys.push(h_s("success"));
+    vals.push(h_s("\"#33cc33\""));
+    keys.push(h_s("info"));
+    vals.push(h_s("\"#3333cc\""));
+    keys.push(h_s("text"));
+    vals.push(h_s("\"#eeeeee\""));
+    keys.push(h_s("textMuted"));
+    vals.push(h_s("\"#999999\""));
+    keys.push(h_s("background"));
+    vals.push(h_s("\"#111111\""));
+}
+fn h_v1_base_1(keys: &Vec<Str>, vals: &Vec<Str>) {
+    keys.push(h_s("backgroundPanel"));
+    vals.push(h_s("\"#1a1a1a\""));
+    keys.push(h_s("backgroundElement"));
+    vals.push(h_s("\"#222222\""));
+    keys.push(h_s("border"));
+    vals.push(h_s("\"#333333\""));
+    keys.push(h_s("borderActive"));
+    vals.push(h_s("\"#555555\""));
+    keys.push(h_s("borderSubtle"));
+    vals.push(h_s("\"#2a2a2a\""));
+    keys.push(h_s("diffAdded"));
+    vals.push(h_s("\"#00ff00\""));
+    keys.push(h_s("diffRemoved"));
+    vals.push(h_s("\"#ff0000\""));
+    keys.push(h_s("diffContext"));
+    vals.push(h_s("\"#888888\""));
+    keys.push(h_s("diffHunkHeader"));
+    vals.push(h_s("\"#888888\""));
+    keys.push(h_s("diffHighlightAdded"));
+    vals.push(h_s("\"#00ff88\""));
+}
+fn h_v1_base_2(keys: &Vec<Str>, vals: &Vec<Str>) {
+    keys.push(h_s("diffHighlightRemoved"));
+    vals.push(h_s("\"#ff0088\""));
+    keys.push(h_s("diffAddedBg"));
+    vals.push(h_s("\"#002200\""));
+    keys.push(h_s("diffRemovedBg"));
+    vals.push(h_s("\"#220000\""));
+    keys.push(h_s("diffContextBg"));
+    vals.push(h_s("\"#1a1a1a\""));
+    keys.push(h_s("diffLineNumber"));
+    vals.push(h_s("\"#666666\""));
+    keys.push(h_s("diffAddedLineNumberBg"));
+    vals.push(h_s("\"#001100\""));
+    keys.push(h_s("diffRemovedLineNumberBg"));
+    vals.push(h_s("\"#110000\""));
+    keys.push(h_s("markdownText"));
+    vals.push(h_s("\"#eeeeee\""));
+    keys.push(h_s("markdownHeading"));
+    vals.push(h_s("\"#3366cc\""));
+    keys.push(h_s("markdownLink"));
+    vals.push(h_s("\"#3366cc\""));
+}
+fn h_v1_base_3(keys: &Vec<Str>, vals: &Vec<Str>) {
+    keys.push(h_s("markdownLinkText"));
+    vals.push(h_s("\"#33cc66\""));
+    keys.push(h_s("markdownCode"));
+    vals.push(h_s("\"#33cc33\""));
+    keys.push(h_s("markdownBlockQuote"));
+    vals.push(h_s("\"#999999\""));
+    keys.push(h_s("markdownEmph"));
+    vals.push(h_s("\"#cccc33\""));
+    keys.push(h_s("markdownStrong"));
+    vals.push(h_s("\"#cc6633\""));
+    keys.push(h_s("markdownHorizontalRule"));
+    vals.push(h_s("\"#999999\""));
+    keys.push(h_s("markdownListItem"));
+    vals.push(h_s("\"#3366cc\""));
+    keys.push(h_s("markdownListEnumeration"));
+    vals.push(h_s("\"#33cc66\""));
+    keys.push(h_s("markdownImage"));
+    vals.push(h_s("\"#3366cc\""));
+    keys.push(h_s("markdownImageText"));
+    vals.push(h_s("\"#33cc66\""));
+}
+fn h_v1_base_4(keys: &Vec<Str>, vals: &Vec<Str>) {
+    keys.push(h_s("markdownCodeBlock"));
+    vals.push(h_s("\"#eeeeee\""));
+    keys.push(h_s("syntaxComment"));
+    vals.push(h_s("\"#777777\""));
+    keys.push(h_s("syntaxKeyword"));
+    vals.push(h_s("\"#cc33cc\""));
+    keys.push(h_s("syntaxFunction"));
+    vals.push(h_s("\"#3366cc\""));
+    keys.push(h_s("syntaxVariable"));
+    vals.push(h_s("\"#eeeeee\""));
+    keys.push(h_s("syntaxString"));
+    vals.push(h_s("\"#33cc33\""));
+    keys.push(h_s("syntaxNumber"));
+    vals.push(h_s("\"#cccc33\""));
+    keys.push(h_s("syntaxType"));
+    vals.push(h_s("\"#33cccc\""));
+    keys.push(h_s("syntaxOperator"));
+    vals.push(h_s("\"#33cccc\""));
+    keys.push(h_s("syntaxPunctuation"));
+    vals.push(h_s("\"#eeeeee\""));
+}
+fn h_v1_base(keys: &Vec<Str>, vals: &Vec<Str>) {
+    h_v1_base_0(keys, vals);
+    h_v1_base_1(keys, vals);
+    h_v1_base_2(keys, vals);
+    h_v1_base_3(keys, vals);
+    h_v1_base_4(keys, vals);
+}
+fn h_utf8_e() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(195 as u8);
+    v.push(169 as u8);
+    return str_from_vec(v);
+}
+fn h_ansi() {
+    let code: i64 = 0 - 5;
+    while code <= 260 {
+        h_line(str_cat(h_s("ansi:"), tt_int_str(code)),
+            h_color(tt_ansi_to_rgba(code)));
+        code = code + 1;
+    }
+}
+
+fn h_oklch() {
+    let vals: Vec<u64> = Vec::new();
+    vals.push(tt_bits_of(-1.0));
+    vals.push(tt_bits_of(-0.001));
+    vals.push(tt_bits_of(0.0));
+    vals.push(tt_bits_of(0.0031308));
+    vals.push(tt_bits_of(0.04045));
+    vals.push(tt_bits_of(0.04046));
+    vals.push(tt_bits_of(0.1));
+    vals.push(tt_bits_of(0.5));
+    vals.push(tt_bits_of(0.75));
+    vals.push(tt_bits_of(1.0));
+    vals.push(tt_bits_of(2.0));
+    let i: i64 = 0;
+    while i < len(vals) {
+        let v: f64 = tt_f64_of(vals[i]);
+        let out: Str = str_cat(h_s("clamp:"), h_bits(vals[i]));
+        out = str_cat(out, h_s("="));
+        out = str_cat(out, h_fbits(tt_clamp(v, 0.25, 0.75)));
+        out = str_cat(out, h_s(" srgb:"));
+        out = str_cat(out, h_fbits(tt_srgb_to_linear(v)));
+        out = str_cat(out, h_s(" lin:"));
+        out = str_cat(out, h_fbits(tt_linear_to_srgb(v)));
+        out = str_cat(out, h_s(" cbrt:"));
+        out = str_cat(out, h_fbits(tt_cbrt(v)));
+        str_println(out);
+        i = i + 1;
+    }
+    let colors: Vec<i64> = Vec::new();
+    colors.push(tt_color_pack(0, 0, 0, 255));
+    colors.push(tt_color_pack(255, 255, 255, 255));
+    colors.push(tt_color_pack(255, 0, 0, 255));
+    colors.push(tt_color_pack(0, 255, 0, 128));
+    colors.push(tt_color_pack(0, 0, 255, 0));
+    colors.push(tt_color_pack(18, 52, 86, 255));
+    colors.push(tt_color_pack(200, 150, 20, 90));
+    colors.push(tt_color_pack(128, 128, 128, 255));
+    colors.push(tt_color_pack(1, 2, 3, 4));
+    colors.push(tt_color_pack(254, 253, 252, 251));
+    i = 0;
+    while i < len(colors) {
+        let o: TtOklch = tt_rgb_to_oklch(colors[i]);
+        let out: Str = str_cat(h_s("oklch:"), h_color(colors[i]));
+        out = str_cat(out, h_s("="));
+        out = str_cat(out, h_bits(o.l_bits));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, h_bits(o.c_bits));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, h_bits(o.h_bits));
+        out = str_cat(out, h_s(" lum:"));
+        out = str_cat(out, h_fbits(tt_luminance(colors[i])));
+        str_println(out);
+        i = i + 1;
+    }
+    h_fit_cases();
+    h_interp_cases();
+    let modes: Vec<i64> = Vec::new();
+    modes.push(0);
+    modes.push(1);
+    i = 0;
+    while i < 2 {
+        let mode: i64 = modes[i];
+        h_line(str_cat(h_s("hue_scale:"), h_mode(mode)),
+            h_scale(tt_hue_scale(tt_color_pack(51, 102, 204, 200), mode), 100, 100));
+        let angles: TtHueAngles = tt_hue_reference_angles(mode);
+        let out: Str = h_s("");
+        let j: i64 = 0;
+        while j < len(angles.names) {
+            if j > 0 { out = str_cat(out, h_s(";")); };
+            out = str_cat(out, angles.names[j]);
+            out = str_cat(out, h_s("="));
+            out = str_cat(out, h_bits(angles.angles[j]));
+            j = j + 1;
+        }
+        h_line(str_cat(h_s("hue_angles:"), h_mode(mode)), out);
+        i = i + 1;
+    }
+    let steps: Vec<i64> = tt_steps();
+    let sout: Str = h_s("");
+    i = 0;
+    while i < len(steps) {
+        if i > 0 { sout = str_cat(sout, h_s(",")); };
+        sout = str_cat(sout, tt_int_str(steps[i]));
+        i = i + 1;
+    }
+    h_line(h_s("steps"), sout);
+    h_line(h_s("chromatic"), h_join(tt_chromatic_hues(), ","));
+    h_line(h_s("cat_tokens"), h_join(tt_categorical_tokens(), ","));
+}
+
+fn h_fit_one(l: f64, c: f64, h: f64, a: i64) {
+    let v: TtOklch = tt_oklch(l, c, h);
+    let fit: TtOklch = tt_fit_oklch(v);
+    let rgb: TtRgbFloat = tt_oklch_to_rgb_float(v);
+    let out: Str = str_cat(h_s("fit:"), h_fbits(l));
+    out = str_cat(out, h_s(","));
+    out = str_cat(out, h_fbits(c));
+    out = str_cat(out, h_s(","));
+    out = str_cat(out, h_fbits(h));
+    out = str_cat(out, h_s(","));
+    out = str_cat(out, tt_int_str(a));
+    out = str_cat(out, h_s("="));
+    out = str_cat(out, h_bits(fit.l_bits));
+    out = str_cat(out, h_s(","));
+    out = str_cat(out, h_bits(fit.c_bits));
+    out = str_cat(out, h_s(","));
+    out = str_cat(out, h_bits(fit.h_bits));
+    out = str_cat(out, h_s(" rgb:"));
+    out = str_cat(out, h_bits(rgb.r_bits));
+    out = str_cat(out, h_s(","));
+    out = str_cat(out, h_bits(rgb.g_bits));
+    out = str_cat(out, h_s(","));
+    out = str_cat(out, h_bits(rgb.b_bits));
+    out = str_cat(out, h_s(" col:"));
+    out = str_cat(out, h_color(tt_oklch_to_color(a, v)));
+    str_println(out);
+}
+
+fn h_fit_cases() {
+    h_fit_one(0.5, 0.1, 30.0, 255);
+    h_fit_one(0.5, 0.4, 30.0, 128);
+    h_fit_one(1.5, 0.2, 720.0, 255);
+    h_fit_one(-0.5, -0.1, -90.0, 0);
+    h_fit_one(0.0, 0.0, 0.0, 255);
+    h_fit_one(1.0, 0.0, 359.9, 255);
+    h_fit_one(0.75, 0.15, 180.0, 200);
+    h_fit_one(0.25, 0.3, 270.0, 255);
+    h_fit_one(0.6, 0.02, 359.0, 255);
+    h_fit_one(0.6, 0.02, 1.0, 255);
+}
+
+fn h_interp_one(first: i64, second: i64, amount: f64) {
+    let out: Str = str_cat(h_s("interp:"), h_color(first));
+    out = str_cat(out, h_s(">"));
+    out = str_cat(out, h_color(second));
+    out = str_cat(out, h_s("@"));
+    out = str_cat(out, h_fbits(amount));
+    out = str_cat(out, h_s("="));
+    out = str_cat(out, h_color(tt_interpolate(first, second, amount)));
+    str_println(out);
+}
+
+fn h_interp_cases() {
+    h_interp_one(tt_color_pack(255, 0, 0, 255), tt_color_pack(0, 0, 255, 255), 0.5);
+    h_interp_one(tt_color_pack(10, 20, 30, 0), tt_color_pack(200, 210, 220, 255), 0.25);
+    h_interp_one(tt_color_pack(0, 0, 0, 255), tt_color_pack(255, 255, 255, 255), 0.0);
+    h_interp_one(tt_color_pack(0, 0, 0, 255), tt_color_pack(255, 255, 255, 255), 1.0);
+    h_interp_one(tt_color_pack(255, 128, 0, 100), tt_color_pack(0, 128, 255, 200), 0.75);
+    h_interp_one(tt_color_pack(128, 128, 128, 255), tt_color_pack(129, 129, 129, 255), 0.5);
+}
+
+fn h_builtins() {
+    let names: Vec<Str> = tt_builtin_v1_names();
+    h_line(h_s("builtin_names"), h_join(names, ","));
+    let docs: TtBuiltinDocs = tt_builtin_v1_documents();
+    h_line(h_s("builtin_count"), tt_int_str(len(docs.names)));
+    let i: i64 = 0;
+    while i < len(docs.names) {
+        let out: Str = str_cat(h_s("doc:"), docs.names[i]);
+        out = str_cat(out, h_s(":len="));
+        out = str_cat(out, tt_int_str(docs.docs[i].len as i64));
+        out = str_cat(out, h_s(" parse="));
+        out = str_cat(out, h_bool(tt_parse_document(docs.docs[i]).found));
+        str_println(out);
+        i = i + 1;
+    }
+    let classic: Str = tt_opencode_classic_json();
+    let out: Str = str_cat(h_s("classic:len="), tt_int_str(classic.len as i64));
+    out = str_cat(out, h_s(" parse="));
+    out = str_cat(out, h_bool(tt_opencode_classic_document().found));
+    str_println(out);
+    h_line(h_s("builtin_unknown"),
+        h_some_none(tt_builtin_v1(h_s("nope")).found));
+    h_line(h_s("parse_bad"),
+        h_some_none(tt_parse_document(h_s("{oops")).found));
+    let all: Vec<Str> = tt_builtin_v1_names();
+    all.push(h_s("opencode"));
+    all.push(h_s("opencode-classic"));
+    all.push(h_s("system"));
+    all.push(h_s("nope"));
+    all.push(h_s(""));
+    let registry: TtRegistry = tt_empty_registry();
+    i = 0;
+    while i < len(all) {
+        let m: i64 = 0;
+        while m < 2 {
+            let label: Str = str_cat(h_s("builtin:"), all[i]);
+            label = str_cat(label, h_s(":"));
+            label = str_cat(label, h_mode(m));
+            h_line(label, h_result(tt_resolve(&registry, all[i], m)));
+            m = m + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(names) {
+        let doc: TtDocOpt = tt_builtin_v1(names[i]);
+        if doc.found {
+            let m: i64 = 0;
+            while m < 2 {
+                let label: Str = str_cat(h_s("v1colors:"), names[i]);
+                label = str_cat(label, h_s(":"));
+                label = str_cat(label, h_mode(m));
+                h_line(label, h_v1(tt_resolve_v1_colors(&doc.doc, m)));
+                m = m + 1;
+            }
+        };
+        i = i + 1;
+    }
+}
+
+fn h_some_none(found: bool) -> Str {
+    if found { return h_s("some"); };
+    return h_s("none");
+}
+
+fn h_v1_cases() {
+    h_case_doc("plain", h_doc_plain());
+    h_case_doc("transparent_bg", h_doc1("background", "\"transparent\""));
+    h_case_doc("none_bg", h_doc1("background", "\"none\""));
+    let k: Vec<Str> = Vec::new();
+    let v: Vec<Str> = Vec::new();
+    k.push(h_s("primary"));
+    v.push(h_s("196"));
+    k.push(h_s("accent"));
+    v.push(h_s("42.9"));
+    h_case_doc("ansi_num", h_v1_doc("", "", &k, &v));
+    h_case_doc("ansi_neg", h_doc1("primary", "-3"));
+    k = Vec::new();
+    v = Vec::new();
+    k.push(h_s("primary"));
+    v.push(h_s("{\"dark\":\"#101010\",\"light\":\"#f0f0f0\"}"));
+    k.push(h_s("text"));
+    v.push(h_s("{\"dark\":\"#eeeeee\",\"light\":\"#111111\"}"));
+    k.push(h_s("background"));
+    v.push(h_s("{\"dark\":\"#000000\",\"light\":\"#ffffff\"}"));
+    h_case_doc("mode_obj", h_v1_doc("", "", &k, &v));
+    h_case_doc("mode_obj_missing",
+        h_doc1("primary", "{\"dark\":\"#101010\"}"));
+    h_case_doc("bad_hex", h_doc1("primary", "\"#12\""));
+    h_case_doc("bad_hex_chars", h_doc1("primary", "\"#gggggg\""));
+    k = Vec::new();
+    v = Vec::new();
+    k.push(h_s("primary"));
+    v.push(h_s("\"#abc\""));
+    k.push(h_s("accent"));
+    v.push(h_s("\"#abcd\""));
+    k.push(h_s("error"));
+    v.push(h_s("\"#aabbccdd\""));
+    h_case_doc("short_hex", h_v1_doc("", "", &k, &v));
+    h_case_doc("missing_ref", h_doc1("primary", "\"nosuch\""));
+    h_case_doc("bool_color", h_doc1("primary", "true"));
+    h_case_doc("null_color", h_doc1("primary", "null"));
+    h_case_doc("array_color", h_doc1("primary", "[1]"));
+    k = Vec::new();
+    v = Vec::new();
+    h_v1_cases_b();
+}
+
+fn h_v1_cases_b() {
+    let k: Vec<Str> = Vec::new();
+    let v: Vec<Str> = Vec::new();
+    h_case_doc("opacity",
+        h_v1_doc(",\"thinkingOpacity\":0.25", "", &k, &v));
+    h_case_doc("opacity_str",
+        h_v1_doc(",\"thinkingOpacity\":\"0.25\"", "", &k, &v));
+    h_case_doc("opacity_int",
+        h_v1_doc(",\"thinkingOpacity\":2", "", &k, &v));
+    h_case_doc("selected",
+        h_v1_doc(",\"selectedListItemText\":\"#010203\"", "", &k, &v));
+    h_case_doc("menu",
+        h_v1_doc(",\"backgroundMenu\":\"#040506\"", "", &k, &v));
+    k = Vec::new();
+    v = Vec::new();
+    k.push(h_s("text"));
+    v.push(h_s("\"#111111\""));
+    k.push(h_s("background"));
+    v.push(h_s("\"#ffffff\""));
+    k.push(h_s("backgroundPanel"));
+    v.push(h_s("\"#f0f0f0\""));
+    k.push(h_s("backgroundElement"));
+    v.push(h_s("\"#e0e0e0\""));
+    k.push(h_s("textMuted"));
+    v.push(h_s("\"#666666\""));
+    h_case_doc("light_theme", h_v1_doc("", "", &k, &v));
+    k = Vec::new();
+    v = Vec::new();
+    k.push(h_s("primary"));
+    v.push(h_s("\"#808080\""));
+    k.push(h_s("secondary"));
+    v.push(h_s("\"#7f7f7f\""));
+    k.push(h_s("accent"));
+    v.push(h_s("\"#909090\""));
+    k.push(h_s("error"));
+    v.push(h_s("\"#707070\""));
+    k.push(h_s("warning"));
+    v.push(h_s("\"#606060\""));
+    k.push(h_s("success"));
+    v.push(h_s("\"#a0a0a0\""));
+    k.push(h_s("info"));
+    v.push(h_s("\"#505050\""));
+    h_case_doc("gray_tokens", h_v1_doc("", "", &k, &v));
+    k = Vec::new();
+    v = Vec::new();
+    k.push(h_s("primary"));
+    v.push(h_s("\"#3366cc00\""));
+    k.push(h_s("backgroundPanel"));
+    v.push(h_s("\"transparent\""));
+    k.push(h_s("backgroundElement"));
+    v.push(h_s("\"transparent\""));
+    k.push(h_s("background"));
+    v.push(h_s("\"transparent\""));
+    h_case_doc("alpha_tokens", h_v1_doc("", "", &k, &v));
+    h_v1_cases_c();
+}
+
+fn h_v1_cases_c() {
+    let k: Vec<Str> = Vec::new();
+    let v: Vec<Str> = Vec::new();
+    // defs / circular / chain
+    k = Vec::new();
+    v = Vec::new();
+    k.push(h_s("primary"));
+    v.push(h_s("\"alias\""));
+    k.push(h_s("accent"));
+    v.push(h_s("\"brand\""));
+    let defs_doc: JsonT = h_v1_doc("",
+        "\"defs\":{\"brand\":\"#123456\",\"alias\":\"brand\",\"loop1\":\"loop2\",\"loop2\":\"loop1\",\"self\":\"self\"},",
+        &k, &v);
+    h_line(h_s("v1_defs"),
+        h_result(tt_resolve_v1(h_s("defs"), &defs_doc, 1)));
+    k = Vec::new();
+    v = Vec::new();
+    k.push(h_s("primary"));
+    v.push(h_s("\"loop1\""));
+    let circ_doc: JsonT = h_v1_doc("",
+        "\"defs\":{\"loop1\":\"loop2\",\"loop2\":\"loop1\"},", &k, &v);
+    h_line(h_s("v1_circular"), h_v1(tt_resolve_v1_colors(&circ_doc, 1)));
+    k = Vec::new();
+    v = Vec::new();
+    k.push(h_s("primary"));
+    v.push(h_s("\"self\""));
+    let self_doc: JsonT = h_v1_doc("",
+        "\"defs\":{\"self\":\"self\"},", &k, &v);
+    h_line(h_s("v1_selfref"), h_v1(tt_resolve_v1_colors(&self_doc, 1)));
+    let chain_doc: JsonT = h_doc1("diffLineNumber", "\"textMuted\"");
+    h_line(h_s("v1_chain"), h_v1(tt_resolve_v1_colors(&chain_doc, 1)));
+    h_v1doc_case("empty_obj", "{}");
+    h_v1doc_case("theme_str", "{\"theme\":\"x\"}");
+    h_v1doc_case("array", "[]");
+    h_v1doc_case("null", "null");
+    h_v1doc_case("theme_empty", "{\"theme\":{}}");
+    h_v1doc_case("defs_only", "{\"defs\":{\"a\":\"#fff\"}}");
+    let no_bg: JsonT = h_parse(
+        h_s("{\"theme\":{\"primary\":\"#fff\",\"text\":\"#eee\"}}"));
+    h_line(h_s("v1_no_bg_direct"), h_v1(tt_resolve_v1_colors(&no_bg, 1)));
+    let keys: Vec<Str> = Vec::new();
+    keys.push(h_s("nobg"));
+    let docs: Vec<JsonT> = Vec::new();
+    docs.push(no_bg);
+    let empty: TtRegistry = tt_empty_registry();
+    let reg: TtRegistry = tt_set_custom_themes(&empty, &keys, &docs);
+    h_line(h_s("v1_no_bg_resolve"),
+        h_result(tt_resolve(&reg, h_s("nobg"), 1)));
+    h_migrate_direct();
+}
+
+fn h_v1doc_case(label: string, text: string) {
+    let label_str: Str = h_s(label);
+    let doc: JsonT = h_parse(h_s(text));
+    let out: Str = str_cat(h_s("v1doc:"), tt_str_copy(label_str));
+    out = str_cat(out, h_s("="));
+    out = str_cat(out, h_v1(tt_resolve_v1_colors(&doc, 1)));
+    out = str_cat(out, h_s(" / "));
+    out = str_cat(out, h_result(tt_resolve_v1(tt_str_copy(label_str), &doc, 1)));
+    str_println(out);
+}
+
+fn h_migrate_direct() {
+    let doc: JsonT = h_doc_plain();
+    let r: TtV1Result = tt_resolve_v1_colors(&doc, 1);
+    if !r.ok {
+        h_line(h_s("migrate_setup"), str_cat(h_s("err:"), r.error));
+        return;
+    };
+    let resolved: TtV1Resolved = r.resolved;
+    h_line(h_s("detect"), h_mode(tt_detect_mode(&resolved).mode));
+    let neutral: TtScaleResult = tt_neutral_scale(&resolved);
+    h_line(h_s("neutral"), h_scale(neutral.scale, 100, 100));
+    let infer: TtInferResult = tt_infer_hues(&resolved);
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(infer.token_keys) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, infer.token_keys[i]);
+        out = str_cat(out, h_s(">"));
+        out = str_cat(out, infer.token_hues[i]);
+        i = i + 1;
+    }
+    h_line(h_s("infer_token"), out);
+    out = h_s("");
+    i = 0;
+    while i < len(infer.hue_keys) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, infer.hue_keys[i]);
+        out = str_cat(out, h_s("="));
+        out = str_cat(out, h_color(infer.hue_colors[i]));
+        i = i + 1;
+    }
+    h_line(h_s("infer_hue"), out);
+    h_line(h_s("dialog_bg"),
+        h_color(tt_dialog_background(&resolved).color));
+    h_line(h_s("selected_fg"),
+        h_color(tt_selected_foreground(
+            &resolved, tt_color_pack(200, 200, 200, 255)).color));
+    let mig: TtThemeResult = tt_migrate_v1(h_s("mig"), &resolved, 0);
+    h_line(h_s("migrate_light"), h_theme(&mig.theme));
+    h_line(h_s("v1_get_primary"),
+        h_color(tt_v1_get(&resolved, h_s("primary")).color));
+    let missing: TtColorOpt = tt_v1_get(&resolved, h_s("nope"));
+    if missing.found {
+        h_line(h_s("v1_get_missing"), h_color(missing.color));
+    } else {
+        h_line(h_s("v1_get_missing"), h_s("raised:Not_found"));
+    };
+}
+
+fn h_v2_cases() {
+    let v2_doc: JsonT = h_parse(h_s("{\"base\":{\"hue\":{\"gray\":{\"100\":\"#101010\",\"200\":\"#202020\",\"300\":\"#303030\",\"400\":\"#404040\",\"500\":\"#505050\",\"600\":\"#606060\",\"700\":\"#707070\",\"800\":\"#808080\",\"900\":\"#909090\"},\"blue\":\"$hue.gray\",\"accent\":\"$hue.blue\"},\"categorical\":[\"gray\",\"blue\",\"missing\",42],\"text\":{\"base\":\"$hue.gray.200\",\"muted\":\"#a0a0a0\",\"action\":{\"primary\":{\"base\":\"#111111\",\"$hovered\":\"#222222\",\"$focused\":\"$text.base\"}}},\"background\":{\"base\":\"#000000\",\"raised\":{\"base\":\"#0a0a0a\"}}},\"dark\":{\"text\":{\"muted\":\"#b0b0b0\"}},\"light\":{\"background\":{\"base\":\"#ffffff\"}}}"));
+    let m: i64 = 0;
+    while m < 2 {
+        h_line(str_cat(h_s("v2:"), h_mode(m)),
+            h_result(tt_resolve_v2(h_s("v2probe"), &v2_doc, m)));
+        m = m + 1;
+    }
+    h_v2case("empty", "{}");
+    h_v2case("base_only", "{\"base\":{\"text\":{\"base\":\"#123456\"}}}");
+    h_v2case("bad_hex", "{\"base\":{\"text\":{\"base\":\"#12\"}}}");
+    h_v2case("transparent",
+        "{\"base\":{\"text\":{\"base\":\"transparent\"}}}");
+    h_v2case("missing_ref",
+        "{\"base\":{\"text\":{\"base\":\"$nope.deep\"}}}");
+    h_v2case("circular", "{\"base\":{\"text\":{\"base\":\"$text.base\"}}}");
+    h_v2case("ref_chain",
+        "{\"base\":{\"text\":{\"base\":\"$other\"},\"other\":\"$deep.value\",\"deep\":{\"value\":\"#abcdef\"}}}");
+    h_v2case("ref_into_ref",
+        "{\"base\":{\"text\":{\"base\":\"#111111\"},\"alias\":\"$text\",\"copy\":\"$alias.base\"}}");
+    h_v2case("number_color", "{\"base\":{\"text\":{\"base\":42}}}");
+    h_v2case("hue_alias_cycle",
+        "{\"base\":{\"hue\":{\"gray\":\"$hue.blue\",\"blue\":\"$hue.gray\"},\"text\":{\"base\":\"#111111\"}}}");
+    h_v2case("hue_partial",
+        "{\"base\":{\"hue\":{\"gray\":{\"200\":\"#222222\",\"bad\":\"#000000\"}},\"text\":{\"base\":\"#111111\"}}}");
+    h_merge_case("nested",
+        "{\"a\":{\"x\":1,\"y\":2},\"b\":1}", "{\"a\":{\"y\":3,\"z\":4}}");
+    h_merge_case("scalar_over", "{\"a\":{\"x\":1}}", "{\"a\":5}");
+    h_merge_case("obj_over_scalar", "{\"a\":5}", "{\"a\":{\"x\":1}}");
+    h_merge_case("array_over", "{\"a\":[1,2]}", "{\"a\":[3]}");
+    h_merge_case("empty", "{}", "{\"a\":1}");
+    h_merge_case("order", "{\"a\":1,\"b\":2,\"c\":3}", "{\"b\":9,\"d\":4}");
+}
+
+fn h_v2case(label: string, text: string) {
+    let label_str: Str = h_s(label);
+    let doc: JsonT = h_parse(h_s(text));
+    h_line(str_cat(h_s("v2case:"), tt_str_copy(label_str)),
+        h_result(tt_resolve_v2(tt_str_copy(label_str), &doc, 1)));
+}
+
+fn h_merge_case(label: string, a: string, b: string) {
+    let da: JsonT = h_parse(h_s(a));
+    let db: JsonT = h_parse(h_s(b));
+    let merged: JsonT = tt_deep_merge(&da, &db);
+    h_line(str_cat(h_s("merge:"), h_s(label)), jsonm_to_string(&merged));
+}
+
+fn h_custom_v1() -> JsonT {
+    let k: Vec<Str> = Vec::new();
+    let v: Vec<Str> = Vec::new();
+    k.push(h_s("primary"));
+    v.push(h_s("\"#ff00ff\""));
+    return h_v1_doc("", "", &k, &v);
+}
+
+fn h_push_custom(
+    keys: &Vec<Str>, docs: &Vec<JsonT>, name: Str, doc: &JsonT) {
+    keys.push(name);
+    docs.push(json_t_clone(doc));
+}
+
+fn h_registry() -> TtRegistry {
+    let custom_v1: JsonT = h_custom_v1();
+    let custom_v2: JsonT = h_parse(
+        h_s("{\"base\":{\"text\":{\"base\":\"#00ff00\"}}}"));
+    let not_theme: JsonT = h_parse(h_s("{\"other\":true}"));
+    let keys: Vec<Str> = Vec::new();
+    let docs: Vec<JsonT> = Vec::new();
+    h_push_custom(&keys, &docs, h_s("mine"), &custom_v1);
+    h_push_custom(&keys, &docs, h_s("opencode"), &custom_v2);
+    h_push_custom(&keys, &docs, h_s("aura"), &custom_v2);
+    h_push_custom(&keys, &docs, h_s("junk"), &not_theme);
+    h_push_custom(&keys, &docs, h_s("system"), &custom_v1);
+    h_push_custom(&keys, &docs, str_cat(h_s("Caf"), h_utf8_e()), &custom_v1);
+    h_push_custom(&keys, &docs, h_s("apple"), &custom_v1);
+    h_push_custom(&keys, &docs, h_s("Apple"), &custom_v1);
+    h_push_custom(&keys, &docs, h_s("10x"), &custom_v1);
+    h_push_custom(&keys, &docs, h_s("_under"), &custom_v1);
+    h_push_custom(&keys, &docs, h_s("zebra"), &custom_v1);
+    let empty: TtRegistry = tt_empty_registry();
+    let reg: TtRegistry = tt_set_custom_themes(&empty, &keys, &docs);
+    h_registry_checks(&reg, &empty, &custom_v2);
+    return reg;
+}
+
+fn h_registry_checks(reg: &TtRegistry, empty: &TtRegistry, custom_v2: &JsonT) {
+    h_line(h_s("reg_names"), h_join(tt_all_names(reg), ","));
+    h_line(h_s("reg_list"), h_join(tt_theme_list(reg), ","));
+    h_line(h_s("reg_empty_names"), h_join(tt_all_names(empty), ","));
+    h_line(h_s("reg_empty_list"), h_join(tt_theme_list(empty), ","));
+    let has_cases: Vec<Str> = Vec::new();
+    has_cases.push(h_s("mine"));
+    has_cases.push(h_s("opencode"));
+    has_cases.push(h_s("system"));
+    has_cases.push(h_s("aura"));
+    has_cases.push(h_s("junk"));
+    has_cases.push(h_s("nope"));
+    has_cases.push(h_s(""));
+    has_cases.push(h_s("Apple"));
+    let i: i64 = 0;
+    while i < len(has_cases) {
+        h_line(str_cat(h_s("has:"), has_cases[i]),
+            h_bool(tt_has_theme(reg, has_cases[i])));
+        i = i + 1;
+    }
+    let resolve_cases: Vec<Str> = Vec::new();
+    resolve_cases.push(h_s("mine"));
+    resolve_cases.push(h_s("opencode"));
+    resolve_cases.push(h_s("aura"));
+    resolve_cases.push(h_s("system"));
+    resolve_cases.push(h_s("junk"));
+    i = 0;
+    while i < len(resolve_cases) {
+        h_line(str_cat(h_s("reg_resolve:"), resolve_cases[i]),
+            h_result(tt_resolve(reg, resolve_cases[i], 1)));
+        i = i + 1;
+    }
+    let sys_doc: JsonT = h_parse(
+        h_s("{\"theme\":{\"primary\":\"#010101\"}}"));
+    let reg_system: TtRegistry = tt_set_system_theme(reg, true, sys_doc);
+    h_line(h_s("reg_system_override"),
+        h_result(tt_resolve(&reg_system, h_s("system"), 1)));
+    let reg_system2: TtRegistry = tt_set_system_theme(
+        empty, true, json_t_clone(custom_v2));
+    h_line(h_s("reg_system_v2"),
+        h_result(tt_resolve(&reg_system2, h_s("system"), 0)));
+    let reg_system3: TtRegistry = tt_set_system_theme(
+        &reg_system2, false, JsonT::JNull);
+    h_line(h_s("reg_system_none"),
+        h_result(tt_resolve(&reg_system3, h_s("system"), 1)));
+    h_is_source("theme", "{\"theme\":{}}");
+    h_is_source("base", "{\"base\":{}}");
+    h_is_source("both", "{\"theme\":{},\"base\":{}}");
+    h_is_source("neither", "{\"x\":1}");
+    h_is_source("array", "[]");
+    h_is_source("str", "\"theme\"");
+    h_is_source("null", "null");
+    h_line(h_s("list_title"), tt_theme_list_title());
+    h_line(h_s("list_placeholder"), tt_theme_list_placeholder());
+    let src_v1: JsonT = h_custom_v1();
+    h_line(h_s("resolve_source_v1"),
+        h_result(tt_resolve_source(h_s("src"), &src_v1, 1)));
+    h_line(h_s("resolve_source_v2"),
+        h_result(tt_resolve_source(h_s("src"), custom_v2, 1)));
+}
+
+fn h_is_source(label: string, text: string) {
+    let doc: JsonT = h_parse(h_s(text));
+    h_line(str_cat(h_s("is_source:"), h_s(label)),
+        h_bool(tt_is_theme_source(&doc)));
+}
+
+fn h_facts() -> TtFsFacts {
+    let dirs: Vec<TtDirFact> = Vec::new();
+    let entries1: Vec<Str> = Vec::new();
+    entries1.push(h_s("alpha.json"));
+    entries1.push(h_s("beta.json"));
+    entries1.push(h_s("notes.txt"));
+    entries1.push(h_s("dir.json"));
+    dirs.push(TtDirFact {
+        directory: h_s("/tmp/tt_disc/cfg/themes"),
+        readdir_ok: true, entries: entries1,
+    });
+    let entries2: Vec<Str> = Vec::new();
+    entries2.push(h_s("alpha.json"));
+    dirs.push(TtDirFact {
+        directory: h_s("/tmp/tt_disc/work/.opencode/themes"),
+        readdir_ok: true, entries: entries2,
+    });
+    let entries3: Vec<Str> = Vec::new();
+    entries3.push(h_s("gamma.json"));
+    entries3.push(h_s("broken.json"));
+    dirs.push(TtDirFact {
+        directory: h_s("/tmp/tt_disc/work/sub/.opencode/themes"),
+        readdir_ok: true, entries: entries3,
+    });
+    let files: Vec<TtFileFact> = Vec::new();
+    files.push(TtFileFact {
+        path: h_s("/tmp/tt_disc/cfg/themes/alpha.json"), is_dir: 0,
+        read_ok: true,
+        content: h_s("{\"theme\":{\"primary\":\"#111111\",\"text\":\"#eeeeee\",\"background\":\"#000000\",\"backgroundPanel\":\"#111111\",\"backgroundElement\":\"#222222\",\"textMuted\":\"#999999\"}}"),
+    });
+    files.push(TtFileFact {
+        path: h_s("/tmp/tt_disc/cfg/themes/beta.json"), is_dir: 0,
+        read_ok: true,
+        content: h_s("{\"base\":{\"text\":{\"base\":\"#222222\"}}}"),
+    });
+    files.push(TtFileFact {
+        path: h_s("/tmp/tt_disc/cfg/themes/dir.json"), is_dir: 1,
+        read_ok: false, content: h_s(""),
+    });
+    files.push(TtFileFact {
+        path: h_s("/tmp/tt_disc/work/.opencode/themes/alpha.json"),
+        is_dir: 0, read_ok: true,
+        content: h_s("{\"base\":{\"text\":{\"base\":\"#333333\"}}}"),
+    });
+    files.push(TtFileFact {
+        path: h_s("/tmp/tt_disc/work/sub/.opencode/themes/gamma.json"),
+        is_dir: 0, read_ok: true,
+        content: h_s("{\"base\":{\"text\":{\"base\":\"#444444\"}}}"),
+    });
+    files.push(TtFileFact {
+        path: h_s("/tmp/tt_disc/work/sub/.opencode/themes/broken.json"),
+        is_dir: 0, read_ok: true, content: h_s("{oops"),
+    });
+    return TtFsFacts { dirs: dirs, files: files };
+}
+
+fn h_discover_dump(label: string, found: TtDiscoverResult) {
+    let label_str: Str = h_s(label);
+    h_line(str_cat(tt_str_copy(label_str), h_s("_names")), h_join(found.names, ","));
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(found.error_files) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, found.error_files[i]);
+        out = str_cat(out, h_s("="));
+        out = str_cat(out, found.error_msgs[i]);
+        i = i + 1;
+    }
+    h_line(str_cat(tt_str_copy(label_str), h_s("_errors")), out);
+}
+
+fn h_discovery() {
+    let facts: TtFsFacts = h_facts();
+    let dirs: Vec<Str> = tt_config_directories(
+        h_s("/tmp/tt_disc/cfg"), h_s("/tmp/tt_disc/work/sub"), h_s("/"));
+    h_line(h_s("config_dirs"), h_join(dirs, ","));
+    h_line(h_s("config_dirs_root"),
+        h_join(tt_config_directories(h_s("/cfg"), h_s("/"), h_s("/")), ","));
+    h_line(h_s("config_dirs_dup"),
+        h_join(tt_config_directories(
+            h_s("/.opencode"), h_s("/a/b"), h_s("/")), ","));
+    h_line(h_s("config_dirs_relative"),
+        h_join(tt_config_directories(
+            h_s("/tmp/tt_disc/cfg"), h_s("sub"), h_s("/tmp/tt_disc/work")), ","));
+    let found: TtDiscoverResult = tt_discover_themes(&dirs, &facts);
+    h_discover_dump("discover", found);
+    let i: i64 = 0;
+    while i < len(found.names) {
+        h_line(str_cat(h_s("discover_doc:"), found.names[i]),
+            jsonm_to_string(&found.docs[i]));
+        i = i + 1;
+    }
+    let dirs2: Vec<Str> = Vec::new();
+    dirs2.push(h_s("/tmp/tt_disc/cfg"));
+    dirs2.push(h_s("/tmp/tt_disc/missing"));
+    dirs2.push(h_s("/tmp/tt_disc/work/.opencode"));
+    let found2: TtDiscoverResult = tt_discover_themes(&dirs2, &facts);
+    h_discover_dump("discover2", found2);
+    let reg1: TtDiscoverRegistry = tt_discover_registry(
+        h_s("/tmp/tt_disc/cfg"), h_s("/tmp/tt_disc/work"), h_s("/"), &facts);
+    let out: Str = str_cat(h_s("discover_registry:ok="), h_bool(reg1.ok));
+    out = str_cat(out, h_s(" names="));
+    out = str_cat(out, h_join(tt_all_names(&reg1.registry), ","));
+    str_println(out);
+    let reg2: TtDiscoverRegistry = tt_discover_registry(
+        h_s("/tmp/tt_disc/cfg"), h_s("/tmp/tt_disc/work/sub"), h_s("/"),
+        &facts);
+    out = str_cat(h_s("discover_registry_broken:ok="), h_bool(reg2.ok));
+    out = str_cat(out, h_s(" names="));
+    out = str_cat(out, h_join(tt_all_names(&reg2.registry), ","));
+    str_println(out);
+}
+
+fn h_colors_empty() -> TtTerminalColors {
+    return TtTerminalColors {
+        has_background: false, background: h_s(""),
+        has_foreground: false, foreground: h_s(""),
+        palette: Vec::new(), palette_has: Vec::new(),
+    };
+}
+
+fn h_system_case(label: string, colors: TtTerminalColors) {
+    let label_str: Str = h_s(label);
+    let tm: TtTerminalMode = tt_terminal_mode(&colors);
+    let mode_str: Str = h_s("none");
+    if tm.has_mode { mode_str = h_mode(tm.mode); };
+    h_line(str_cat(h_s("terminal_mode:"), tt_str_copy(label_str)), mode_str);
+    let m: i64 = 0;
+    while m < 2 {
+        let sys: TtSystemResult = tt_generate_system(&colors, m);
+        let label1: Str = str_cat(h_s("system:"), tt_str_copy(label_str));
+        label1 = str_cat(label1, h_s(":"));
+        label1 = str_cat(label1, h_mode(m));
+        h_line(label1, jsonm_to_string(&sys.doc));
+        let label2: Str = str_cat(h_s("system_resolve:"), tt_str_copy(label_str));
+        label2 = str_cat(label2, h_s(":"));
+        label2 = str_cat(label2, h_mode(m));
+        h_line(label2,
+            h_result(tt_resolve_source(h_s("system"), &sys.doc, m)));
+        m = m + 1;
+    }
+}
+
+fn h_system() {
+    h_system_case("empty", h_colors_empty());
+    let dark: TtTerminalColors = h_colors_empty();
+    dark.has_background = true;
+    dark.background = h_s("#101018");
+    dark.has_foreground = true;
+    dark.foreground = h_s("#e0e0e0");
+    h_system_case("dark_bg", dark);
+    let light: TtTerminalColors = h_colors_empty();
+    light.has_background = true;
+    light.background = h_s("#f5f5f5");
+    light.palette.push(h_s("#000000"));
+    light.palette_has.push(true);
+    light.palette.push(h_s("#aa0000"));
+    light.palette_has.push(true);
+    light.palette.push(h_s(""));
+    light.palette_has.push(false);
+    light.palette.push(h_s("#aaaa00"));
+    light.palette_has.push(true);
+    h_system_case("light_bg", light);
+    let black: TtTerminalColors = h_colors_empty();
+    black.has_background = true;
+    black.background = h_s("#000000");
+    black.has_foreground = true;
+    black.foreground = h_s("#ffffff");
+    h_system_case("black", black);
+    let white: TtTerminalColors = h_colors_empty();
+    white.has_background = true;
+    white.background = h_s("#ffffff");
+    white.has_foreground = true;
+    white.foreground = h_s("#000000");
+    h_system_case("white", white);
+    let full: TtTerminalColors = h_colors_empty();
+    let i: i64 = 0;
+    while i < 16 {
+        let hex: Str = str_cat(h_s("#"), tt_hex2(i * 16));
+        hex = str_cat(hex, tt_hex2(255 - i * 16));
+        hex = str_cat(hex, tt_hex2(128));
+        full.palette.push(hex);
+        full.palette_has.push(true);
+        i = i + 1;
+    }
+    h_system_case("full_palette", full);
+    h_gray_case(tt_color_pack(0, 0, 0, 255), true);
+    h_gray_case(tt_color_pack(255, 255, 255, 255), false);
+    h_gray_case(tt_color_pack(16, 16, 24, 255), true);
+    h_gray_case(tt_color_pack(240, 240, 240, 255), false);
+    h_gray_case(tt_color_pack(128, 64, 32, 255), true);
+    h_gray_case(tt_color_pack(128, 64, 32, 255), false);
+    h_gray_case(tt_color_pack(5, 5, 5, 255), false);
+    h_gray_case(tt_color_pack(250, 250, 250, 255), true);
+    let bad: TtTerminalColors = h_colors_empty();
+    bad.has_background = true;
+    bad.background = h_s("red");
+    let tm: TtTerminalMode = tt_terminal_mode(&bad);
+    if tm.raised {
+        h_line(h_s("terminal_mode_bad"), str_cat(h_s("raised:"), tm.error));
+    } else if tm.has_mode {
+        h_line(h_s("terminal_mode_bad"), h_mode(tm.mode));
+    } else {
+        h_line(h_s("terminal_mode_bad"), h_s("none"));
+    };
+    let bad2: TtTerminalColors = h_colors_empty();
+    bad2.has_background = true;
+    bad2.background = h_s("#12");
+    let sys: TtSystemResult = tt_generate_system(&bad2, 1);
+    if sys.raised {
+        h_line(h_s("generate_system_bad"),
+            str_cat(h_s("raised:"), sys.error));
+    } else {
+        h_line(h_s("generate_system_bad"), jsonm_to_string(&sys.doc));
+    };
+}
+
+fn h_gray_case(bg: i64, is_dark: bool) {
+    let out: Str = str_cat(h_s("gray:"), h_color(bg));
+    out = str_cat(out, h_s(":"));
+    out = str_cat(out, h_bool(is_dark));
+    out = str_cat(out, h_s("="));
+    out = str_cat(out, h_scale(tt_generate_gray_scale(bg, is_dark), 1, 1));
+    out = str_cat(out, h_s(" muted:"));
+    out = str_cat(out, h_color(tt_generate_muted_text(bg, is_dark)));
+    str_println(out);
+}
+
+fn h_config_case(
+    reg: &TtRegistry, label: string,
+    has_name: bool, name: string,
+    has_mode: bool, mode: string,
+    has_terminal: bool, terminal: i64) {
+    let cfg: TtConfig = TtConfig {
+        has_name: has_name, name: h_s(name),
+        has_mode: has_mode, mode: h_s(mode),
+    };
+    let out: Str = str_cat(h_s("config:"), h_s(label));
+    out = str_cat(out, h_s(":mode="));
+    out = str_cat(out, h_mode(tt_select_mode(&cfg, has_terminal, terminal)));
+    out = str_cat(out, h_s(" name="));
+    out = str_cat(out, tt_select_name(&cfg));
+    out = str_cat(out, h_s(" resolve="));
+    out = str_cat(out, h_result(
+        tt_resolve_configured(reg, &cfg, has_terminal, terminal)));
+    str_println(out);
+}
+
+fn h_config(reg: &TtRegistry) {
+    h_config_case(reg, "empty", false, "", false, "", false, 1);
+    h_config_case(reg, "dark_lock", true, "mine", true, "dark", true, 0);
+    h_config_case(reg, "light_lock", true, "", true, "light", true, 1);
+    h_config_case(reg, "bad_mode", true, "aura", true, "auto", true, 0);
+    h_config_case(reg, "terminal_dark", false, "", false, "", true, 1);
+    h_config_case(reg, "unknown_name", true, "nope", true, "dark", false, 1);
+}
+
+
+fn main() {
+    h_ansi();
+    h_oklch();
+    h_builtins();
+    h_v1_cases();
+    h_v2_cases();
+    let reg: TtRegistry = h_registry();
+    h_discovery();
+    h_system();
+    h_config(&reg);
+}
+

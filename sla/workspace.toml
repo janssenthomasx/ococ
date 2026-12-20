@@ -164,4 +164,5 @@ members = [
     "provider_plugins",
     "provider_gemini",
     "config",
+    "tui_themes",
 ]

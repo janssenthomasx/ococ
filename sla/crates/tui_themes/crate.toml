@@ -1,0 +1,2 @@
+name = "tui_themes"
+entry = "src/tui_themes.sla"
