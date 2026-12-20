@@ -1,0 +1,2166 @@
+// Differential harness for the acp crate. Mirrors
+// acp_oracle.ml scenario for scenario: fixture files, catalog
+// and turn scripts are injected into AcHost/AcServer.
+@import "../src/acp.sla"
+
+fn h_s(s: string) -> Str { return ac_s(s); }
+fn h_scrub(s: Str) -> Str {
+    let buf: Vec<u8> = Vec::new();
+    let n: i64 = ac_len(s);
+    let i: i64 = 0;
+    while i < n {
+        if i + 4 <= n && (ac_eq(ac_sub(s, i, 4), h_s("ses_"))
+            || ac_eq(ac_sub(s, i, 4), h_s("msg_"))) {
+            let tag: Str = ac_sub(s, i, 4);
+            let j: i64 = i + 4;
+            while j < n {
+                let c: i64 = ac_byte(s, j);
+                if (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+                    || (c >= 48 && c <= 57) || c == 95 { j = j + 1; }
+                else { j = n + 1; };
+            }
+            if j > n { j = n; };
+            // rescan properly: stop at first non-alnum
+            j = i + 4;
+            let scanning: bool = true;
+            while j < n && scanning {
+                let c: i64 = ac_byte(s, j);
+                if (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+                    || (c >= 48 && c <= 57) || c == 95 { j = j + 1; }
+                else { scanning = false; };
+            }
+            let k: i64 = 0;
+            while k < 4 { buf.push(ac_byte(tag, k) as u8); k = k + 1; }
+            buf.push(71 as u8); buf.push(69 as u8); buf.push(78 as u8);
+            i = j;
+        } else if i + 24 <= n && ac_byte(s, i + 4) == 45
+            && ac_byte(s, i + 7) == 45 && ac_byte(s, i + 10) == 84
+            && ac_byte(s, i + 13) == 58 && ac_byte(s, i + 16) == 58
+            && ac_byte(s, i + 23) == 90
+            && ac_byte(s, i) >= 48 && ac_byte(s, i) <= 57 {
+            buf.push(73 as u8); buf.push(83 as u8); buf.push(79 as u8);
+            i = i + 24;
+        } else {
+            buf.push(ac_byte(s, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(buf);
+}
+fn h_esc(s: Str) -> Str {
+    let digits: Str = h_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < ac_len(s) {
+        let c: i64 = ac_byte(s, i);
+        if c == 34 { out.push(92 as u8); out.push(34 as u8); }
+        else if c == 92 { out.push(92 as u8); out.push(92 as u8); }
+        else if c == 10 { out.push(92 as u8); out.push(110 as u8); }
+        else if c == 13 { out.push(92 as u8); out.push(114 as u8); }
+        else if c == 9 { out.push(92 as u8); out.push(116 as u8); }
+        else if c >= 32 && c <= 126 { out.push(c as u8); }
+        else {
+            out.push(92 as u8); out.push(120 as u8);
+            out.push(ac_byte(digits, c >> 4) as u8);
+            out.push(ac_byte(digits, c & 15) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+fn h_out(name: Str, value: Str) {
+    str_println(ac_cat3(name, h_s(" ["), ac_cat(h_esc(h_scrub(value)), h_s("]"))));
+}
+fn h_out_raw(name: Str, value: Str) {
+    str_println(ac_cat3(name, h_s(" "), h_scrub(value)));
+}
+fn h_out_json(name: Str, json: JsonT) {
+    h_out_raw(name, h_esc(json_t_to_string(json)));
+}
+fn h_out_jsons(name: Str, items: Vec<JsonT>) {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        parts.push(h_esc(json_t_to_string(json_t_clone(&items[i]))));
+        i = i + 1;
+    }
+    h_out_raw(name, ac_cat3(h_s("["), ac_join(h_s(";"), &parts), h_s("]")));
+}
+fn h_out_result(name: Str, result: AcResult) {
+    match result {
+        AcResult::Ok(json) => { h_out_json(ac_cat(name, h_s(".ok")), json); },
+        AcResult::Err(e) => {
+            h_out_json(ac_cat(name, h_s(".err")), ac_error_json(e));
+        }
+    };
+}
+fn h_out_bool(name: Str, b: bool) {
+    if b { h_out_raw(name, h_s("true")); }
+    else { h_out_raw(name, h_s("false")); };
+}
+fn h_out_int(name: Str, v: i64) { h_out_raw(name, ac_i64_str(v)); }
+fn h_obj(fields: Vec<JsonTField>) -> JsonT { return ac_obj(fields); }
+fn h_str(s: string) -> JsonT { return ac_jstr(h_s(s)); }
+fn h_num(i: i64) -> JsonT { return ac_jint(i); }
+fn h_arr(items: Vec<JsonT>) -> JsonT { return ac_jarr(items); }
+fn h_fields(pairs: Vec<JsonTField>) -> Vec<JsonTField> { return pairs; }
+fn h_f(name: string, value: JsonT) -> JsonTField {
+    return ac_field(name, value);
+}
+fn h_vec1(a: JsonT) -> Vec<JsonT> {
+    let v: Vec<JsonT> = Vec::new(); v.push(a); return v;
+}
+fn h_fixture() -> Str { return h_s("/tmp/acp_fixture"); }
+fn h_host() -> AcHost {
+    let host: AcHost = ac_host_new(h_s("/CWD"));
+    host.files.push(AcFile {
+        path: h_s("/tmp/acp_fixture/a.txt"),
+        content: h_s("alpha\nbeta\ngamma\n"), readable: true, is_dir: false,
+    });
+    host.files.push(AcFile {
+        path: h_s("/tmp/acp_fixture/b.txt"),
+        content: h_s("one\ntwo\n"), readable: true, is_dir: false,
+    });
+    host.files.push(AcFile {
+        path: h_s("/tmp/acp_fixture/sub/c.txt"),
+        content: h_s("see\n"), readable: true, is_dir: false,
+    });
+    host.files.push(AcFile {
+        path: h_s("/tmp/acp_fixture/empty.txt"),
+        content: h_s(""), readable: true, is_dir: false,
+    });
+    host.files.push(AcFile {
+        path: h_s("/tmp/acp_fixture"), content: h_s(""),
+        readable: true, is_dir: true,
+    });
+    return host;
+}
+fn h_msg_obj(fields: Vec<AcMsgField>) -> AcMsgJson {
+    return AcMsgJson::MObject(fields);
+}
+fn h_mf(name: string, value: AcMsgJson) -> AcMsgField {
+    return AcMsgField { key: h_s(name), value: value };
+}
+fn h_ms(s: string) -> AcMsgJson { return AcMsgJson::MString(h_s(s)); }
+
+fn h_pure1() {
+    h_out_int(h_s("protocol_version"), ac_protocol_version());
+    h_out(h_s("auth_method_id"), ac_auth_method_id());
+    h_out(h_s("child_meta"), ac_child_session_updates_meta());
+    h_out(h_s("default_version"), ac_default_version());
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f("a", ac_jint(1)));
+    fields.push(h_f("b", ac_jbool(true)));
+    fields.push(h_f("c", h_str("x")));
+    fields.push(h_f("d", h_arr(h_vec1(ac_jint(2)))));
+    h_out_json(h_s("obj"), h_obj(fields));
+    let base: Vec<JsonTField> = Vec::new();
+    base.push(h_f("a", ac_jint(0)));
+    h_out_json(h_s("opt_field_some"),
+        h_obj(ac_opt_field("x", Some(ac_jint(1)), base)));
+    let base2: Vec<JsonTField> = Vec::new();
+    base2.push(h_f("a", ac_jint(0)));
+    h_out_json(h_s("opt_field_none"),
+        h_obj(ac_opt_field("x", None, base2)));
+    let sample_fields: Vec<JsonTField> = Vec::new();
+    sample_fields.push(h_f("s", h_str("v")));
+    sample_fields.push(h_f("n", h_num(3)));
+    sample_fields.push(h_f("a", h_arr(h_vec1(h_str("y")))));
+    let sample: JsonT = h_obj(sample_fields);
+    h_out(h_s("field_s"), match ac_string_field("s", &sample) {
+        Some(v) => { v }, None => { h_s("<none>") }
+    });
+    h_out(h_s("field_n_as_str"), match ac_string_field("n", &sample) {
+        Some(v) => { v }, None => { h_s("<none>") }
+    });
+    h_out_int(h_s("field_a_len"), match ac_array_field("a", &sample) {
+        Some(items) => { len(items) }, None => { 0 }
+    });
+    let zz_field: Option<JsonT> = ac_json_field("zz", &sample);
+    h_out_bool(h_s("field_missing"),
+ac_none_json(&zz_field));
+    let names: Vec<Str> = Vec::new();
+    let errors: Vec<AcRpcError> = Vec::new();
+    names.push(h_s("invalid_params"));
+    errors.push(ac_invalid_params0(h_s("bad thing")));
+    names.push(h_s("invalid_params_data"));
+    errors.push(ac_invalid_params(
+        h_obj(ac_fields1(h_f("k", h_str("v")))), h_s("bad")));
+    names.push(h_s("internal"));
+    errors.push(ac_internal_error0(h_s("boom")));
+    names.push(h_s("session_not_found"));
+    errors.push(ac_session_not_found(h_s("ses_x")));
+    names.push(h_s("mismatch"));
+    errors.push(ac_session_directory_mismatch(h_s("ses_x"), h_s("/a"),
+                                              h_s("/b")));
+    names.push(h_s("unknown_config"));
+    errors.push(ac_unknown_config_option(h_s("effort2")));
+    names.push(h_s("model_not_found"));
+    errors.push(ac_model_not_found(None, h_s("m1")));
+    names.push(h_s("model_not_found_p"));
+    errors.push(ac_model_not_found(Some(h_s("p1")), h_s("m1")));
+    names.push(h_s("effort_not_found"));
+    errors.push(ac_effort_not_found(h_s("high")));
+    names.push(h_s("mode_not_found"));
+    errors.push(ac_mode_not_found(h_s("plan")));
+    names.push(h_s("invalid_addl"));
+    errors.push(ac_invalid_additional_directory(h_s("rel/*")));
+    names.push(h_s("auth_required"));
+    errors.push(ac_auth_required());
+    names.push(h_s("unknown_auth"));
+    errors.push(ac_unknown_auth_method(h_s("oauth")));
+    names.push(h_s("invalid_request"));
+    errors.push(ac_invalid_request(None, h_s("nope")));
+    names.push(h_s("invalid_request_field"));
+    errors.push(ac_invalid_request(Some(h_s("cwd")), h_s("nope")));
+    names.push(h_s("service_failure"));
+    errors.push(ac_service_failure0(h_s("down")));
+    names.push(h_s("service_failure_full"));
+    errors.push(ac_service_failure(Some(h_s("svc")), Some(h_s("E")),
+                                   Some(503), Some(250), h_s("down")));
+    names.push(h_s("server_unavailable"));
+    errors.push(ac_server_unavailable());
+    names.push(h_s("catalog_models"));
+    errors.push(ac_catalog_not_ready(0));
+    names.push(h_s("catalog_agents"));
+    errors.push(ac_catalog_not_ready(1));
+    names.push(h_s("from_unknown"));
+    errors.push(ac_from_unknown());
+    names.push(h_s("invalid_model"));
+    errors.push(ac_invalid_model(h_s("p"), h_s("m")));
+    names.push(h_s("invalid_effort"));
+    errors.push(ac_invalid_effort(h_s("x")));
+    names.push(h_s("invalid_mode"));
+    errors.push(ac_invalid_mode(h_s("x")));
+    names.push(h_s("method_not_found"));
+    errors.push(ac_method_not_found(h_s("session/nope")));
+    let i: i64 = 0;
+    while i < len(names) {
+        h_out_json(ac_cat(h_s("err."), names[i]),
+                   ac_error_json(errors[i]));
+        h_out_bool(ac_cat3(h_s("err."), names[i], h_s(".is_catalog")),
+                   ac_is_catalog_not_ready(&errors[i]));
+        i = i + 1;
+    }
+    h_out_json(h_s("err.null_data"), ac_error_json(AcRpcError {
+        code: -32700, message: h_s("Parse error"), data: JsonT::JNull,
+    }));
+}
+fn h_cap_case(name: string, client: Option<JsonT>) {
+    let c: AcCapabilities = ac_parse_capabilities(client);
+    h_out_raw(ac_cat(h_s("cap."), h_s(name)), ac_cat3(
+        if c.child_session_updates { h_s("true") } else { h_s("false") },
+        h_s(" "),
+        ac_cat3(if c.form_elicitation { h_s("true") } else { h_s("false") },
+                h_s(" "),
+                if c.compaction { h_s("true") } else { h_s("false") })));
+}
+fn h_meta_obj(key: string, value: JsonT) -> JsonT {
+    return h_obj(ac_fields1(h_f("_meta",
+        h_obj(ac_fields1(JsonTField { key: h_s(key), value: value })))));
+}
+fn h_pure2() {
+    h_cap_case("none", None);
+    h_cap_case("empty", Some(h_obj(Vec::new())));
+    h_cap_case("child_true", Some(h_meta_obj(
+        "opencode/child-session-updates", ac_jbool(true))));
+    h_cap_case("child_false", Some(h_meta_obj(
+        "opencode/child-session-updates", ac_jbool(false))));
+    h_cap_case("child_str", Some(h_meta_obj(
+        "opencode/child-session-updates", h_str("yes"))));
+    h_cap_case("form", Some(h_obj(ac_fields1(h_f("elicitation",
+        h_obj(ac_fields1(h_f("form", h_obj(Vec::new())))))))));
+    h_cap_case("form_null", Some(h_obj(ac_fields1(h_f("elicitation",
+        h_obj(ac_fields1(h_f("form", JsonT::JNull))))))));
+    h_cap_case("compaction", Some(h_obj(ac_fields1(h_f("session",
+        h_obj(ac_fields1(h_f("compaction", h_obj(Vec::new())))))))));
+    let all_fields: Vec<JsonTField> = Vec::new();
+    all_fields.push(h_f("_meta", h_obj(ac_fields1(JsonTField {
+        key: h_s("opencode/child-session-updates"),
+        value: ac_jbool(true),
+    }))));
+    all_fields.push(h_f("elicitation",
+        h_obj(ac_fields1(h_f("form", h_num(1))))));
+    all_fields.push(h_f("session",
+        h_obj(ac_fields1(h_f("compaction", ac_jbool(false))))));
+    h_cap_case("all", Some(h_obj(all_fields)));
+    let c: AcCapabilities = ac_no_capabilities();
+    h_out_raw(h_s("cap.none_const"), ac_cat3(
+        if c.child_session_updates { h_s("true") } else { h_s("false") },
+        h_s(" "),
+        ac_cat3(if c.form_elicitation { h_s("true") } else { h_s("false") },
+                h_s(" "),
+                if c.compaction { h_s("true") } else { h_s("false") })));
+    h_out_bool(h_s("present.none"), ac_present(None));
+    h_out_bool(h_s("present.null"), ac_present(Some(JsonT::JNull)));
+    h_out_bool(h_s("present.zero"), ac_present(Some(h_num(0))));
+    h_out_bool(h_s("present.str"), ac_present(Some(h_str(""))));
+    h_init_cases();
+    h_out_json(h_s("init.version"),
+        h_init(h_s("9.9"), h_obj(Vec::new())));
+    h_out_result(h_s("auth.ok"), h_auth(
+        h_obj(ac_fields1(h_f("methodId", h_str("opencode-login"))))));
+    h_out_result(h_s("auth.bad"), h_auth(
+        h_obj(ac_fields1(h_f("methodId", h_str("oauth"))))));
+    h_out_result(h_s("auth.missing"), h_auth(h_obj(Vec::new())));
+    h_out_result(h_s("auth.num"), h_auth(
+        h_obj(ac_fields1(h_f("methodId", h_num(1))))));
+}
+fn h_init(version: Str, params: JsonT) -> JsonT {
+    return ac_initialize_result(version, &params);
+}
+fn h_auth(params: JsonT) -> AcResult {
+    return ac_authenticate(&params);
+}
+fn h_client_caps(fields: Vec<JsonTField>) -> JsonT {
+    return h_obj(ac_fields1(h_f("clientCapabilities", h_obj(fields))));
+}
+fn h_auth_terminal(value: JsonT) -> JsonT {
+    return h_client_caps(ac_fields1(h_f("auth",
+        h_obj(ac_fields1(h_f("terminal", value))))));
+}
+fn h_init_cases() {
+    h_out_json(h_s("init.empty"),
+        h_init(ac_default_version(), h_obj(Vec::new())));
+    h_out_json(h_s("init.terminal_true"), h_init(
+        ac_default_version(), h_auth_terminal(ac_jbool(true))));
+    h_out_json(h_s("init.terminal_obj"), h_init(
+        ac_default_version(), h_auth_terminal(h_obj(Vec::new()))));
+    h_out_json(h_s("init.terminal_arr"), h_init(
+        ac_default_version(), h_auth_terminal(h_arr(Vec::new()))));
+    h_out_json(h_s("init.terminal_str"), h_init(
+        ac_default_version(), h_auth_terminal(h_str("x"))));
+    h_out_json(h_s("init.terminal_empty_str"), h_init(
+        ac_default_version(), h_auth_terminal(h_str(""))));
+    h_out_json(h_s("init.terminal_num"), h_init(
+        ac_default_version(), h_auth_terminal(JsonT::JNumber(h_s("2")))));
+    h_out_json(h_s("init.terminal_zero"), h_init(
+        ac_default_version(), h_auth_terminal(JsonT::JNumber(h_s("0")))));
+    h_out_json(h_s("init.terminal_zero_f"), h_init(
+        ac_default_version(), h_auth_terminal(JsonT::JNumber(h_s("0.0")))));
+    h_out_json(h_s("init.terminal_false"), h_init(
+        ac_default_version(), h_auth_terminal(ac_jbool(false))));
+    h_out_json(h_s("init.meta"), h_init(
+        ac_default_version(), h_client_caps(ac_fields1(h_f("_meta",
+            h_obj(ac_fields1(h_f("terminal-auth", ac_jbool(true)))))))));
+    let both: Vec<JsonTField> = Vec::new();
+    both.push(h_f("auth",
+        h_obj(ac_fields1(h_f("terminal", ac_jbool(true))))));
+    both.push(h_f("_meta",
+        h_obj(ac_fields1(h_f("terminal-auth", ac_jbool(true))))));
+    h_out_json(h_s("init.both"), h_init(
+        ac_default_version(), h_client_caps(both)));
+}
+fn h_pure3() {
+    let paths: Vec<Str> = Vec::new();
+    paths.push(h_s("/a/b")); paths.push(h_s("/a/b/"));
+    paths.push(h_s("/a/./b")); paths.push(h_s("/a/../b"));
+    paths.push(h_s("/")); paths.push(h_s(""));
+    paths.push(h_s("rel")); paths.push(h_s("/a//b///c"));
+    paths.push(h_s("/..")); paths.push(h_s("/a/../../b"));
+    paths.push(h_s("/a/b/..")); paths.push(h_s("/x*"));
+    paths.push(h_s("/x?y")); paths.push(h_s("/a/././."));
+    let i: i64 = 0;
+    while i < len(paths) {
+        h_out_bool(ac_cat(h_s("is_abs."), h_esc(paths[i])),
+                   ac_is_absolute(paths[i]));
+        h_out_bool(ac_cat(h_s("has_glob."), h_esc(paths[i])),
+                   ac_has_glob(paths[i]));
+        h_out(ac_cat(h_s("resolve."), h_esc(paths[i])),
+              ac_resolve_directory(paths[i]));
+        i = i + 1;
+    }
+    h_dirs_case("plain", "/work", Vec::new());
+    let addl: Vec<Str> = Vec::new();
+    addl.push(h_s("/a")); addl.push(h_s("/a/")); addl.push(h_s("/work"));
+    addl.push(h_s("/work/")); addl.push(h_s("/a/./b")); addl.push(h_s("/b"));
+    h_dirs_case("dedupe", "/work", addl);
+    h_dirs_case("rel_cwd", "work", Vec::new());
+    h_dirs_case("empty_cwd", "", Vec::new());
+    let a1: Vec<Str> = Vec::new(); a1.push(h_s("rel"));
+    h_dirs_case("rel_addl", "/work", a1);
+    let a2: Vec<Str> = Vec::new(); a2.push(h_s("/a/*"));
+    h_dirs_case("glob_addl", "/work", a2);
+    let a3: Vec<Str> = Vec::new(); a3.push(h_s("/a?"));
+    h_dirs_case("q_addl", "/work", a3);
+    let a4: Vec<Str> = Vec::new(); a4.push(h_s("/")); a4.push(h_s("/a"));
+    h_dirs_case("root", "/", a4);
+    h_mcp_cases();
+    let texts: Vec<Str> = Vec::new();
+    texts.push(h_s("/compact"));
+    texts.push(h_s("/compact now please"));
+    texts.push(h_s("  /model  a\tb\nc  "));
+    texts.push(h_s("hello"));
+    texts.push(h_s("/ name"));
+    texts.push(h_s("/"));
+    texts.push(h_s(""));
+    texts.push(h_s("   "));
+    texts.push(h_s("/a/b c"));
+    texts.push(h_s("/x\r\ny"));
+    texts.push(h_s("\t/help me"));
+    i = 0;
+    while i < len(texts) {
+        match ac_detect_slash(texts[i]) {
+            None => {
+                h_out(ac_cat(h_s("slash."), h_esc(texts[i])),
+                      h_s("<none>"));
+            },
+            Some(slash) => {
+                h_out(ac_cat(h_s("slash."), h_esc(texts[i])),
+                      ac_cat3(slash.name, h_s("|"), slash.args));
+            }
+        };
+        i = i + 1;
+    }
+}
+fn h_dirs_case(name: string, cwd: string, addl: Vec<Str>) {
+    let name_str: Str = h_s(name);
+    match ac_parse_directories(h_s(cwd), &addl) {
+        AcStrsResult::Ok(dirs) => {
+            h_out(ac_cat(h_s("dirs."), name_str),
+                  ac_join(h_s(","), &dirs));
+        },
+        AcStrsResult::Err(e) => {
+            h_out_json(ac_cat3(h_s("dirs."), name_str, h_s(".err")),
+                       ac_error_json(e));
+        }
+    };
+}
+fn h_mcp_case(name: string, params: JsonT) {
+    let name_str: Str = h_s(name);
+    match ac_supported_mcp_servers(&params) {
+        AcJsonsResult::Ok(servers) => {
+            h_out_int(ac_cat(h_s("mcp."), name_str), len(servers));
+        },
+        AcJsonsResult::Err(e) => {
+            h_out_json(ac_cat3(h_s("mcp."), name_str, h_s(".err")),
+                       ac_error_json(e));
+        }
+    };
+}
+fn h_mcp_params(servers: JsonT) -> JsonT {
+    return h_obj(ac_fields1(h_f("mcpServers", servers)));
+}
+fn h_mcp_cases() {
+    h_mcp_case("none", h_obj(Vec::new()));
+    h_mcp_case("empty", h_mcp_params(h_arr(Vec::new())));
+    h_mcp_case("stdio", h_mcp_params(h_arr(h_vec1(
+        h_obj(ac_fields1(h_f("name", h_str("a"))))))));
+    h_mcp_case("http", h_mcp_params(h_arr(h_vec1(
+        h_obj(ac_fields1(h_f("type", h_str("http"))))))));
+    h_mcp_case("sse", h_mcp_params(h_arr(h_vec1(
+        h_obj(ac_fields1(h_f("type", h_str("sse"))))))));
+    h_mcp_case("null_type", h_mcp_params(h_arr(h_vec1(
+        h_obj(ac_fields1(h_f("type", JsonT::JNull)))))));
+    h_mcp_case("num_type", h_mcp_params(h_arr(h_vec1(
+        h_obj(ac_fields1(h_f("type", h_num(1))))))));
+    h_mcp_case("non_obj", h_mcp_params(h_arr(h_vec1(h_str("x")))));
+    h_mcp_case("non_arr", h_mcp_params(h_obj(Vec::new())));
+    let mixed: Vec<JsonT> = Vec::new();
+    mixed.push(h_obj(Vec::new()));
+    mixed.push(h_obj(ac_fields1(h_f("type", h_str("acp")))));
+    h_mcp_case("mixed", h_mcp_params(h_arr(mixed)));
+}
+
+fn h_block(fields: Vec<JsonTField>) -> JsonT { return h_obj(fields); }
+fn h_text_block(text: string) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f("type", h_str("text")));
+    fields.push(h_f("text", h_str(text)));
+    return h_obj(fields);
+}
+fn h_prompt_case(host: &AcHost, name: string, blocks: Vec<JsonT>) {
+    let name_str: Str = h_s(name);
+    match ac_prepare_prompt(host, &blocks) {
+        AcPromptResult::Err(e) => {
+            h_out_json(ac_cat3(h_s("prompt."), name_str, h_s(".err")),
+                       ac_error_json(e));
+        },
+        AcPromptResult::Ok(p) => {
+            h_out(ac_cat3(h_s("prompt."), name_str, h_s(".text")), p.text);
+            let files: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(p.files) {
+                files.push(ac_cat3(p.files[i].uri, h_s("|"),
+                    match p.files[i].name {
+                        Some(n) => { n }, None => { h_s("<none>") }
+                    }));
+                i = i + 1;
+            }
+            h_out(ac_cat3(h_s("prompt."), name_str, h_s(".files")),
+                  ac_join(h_s(","), &files));
+            h_out(ac_cat3(h_s("prompt."), name_str, h_s(".synthetic")),
+                  ac_join(h_s(","), &p.synthetic));
+            h_out(ac_cat3(h_s("prompt."), name_str, h_s(".slash")),
+                match p.slash {
+                    None => { h_s("<none>") },
+                    Some(slash) => {
+                        ac_cat3(slash.name, h_s("|"), slash.args)
+                    }
+                });
+        }
+    };
+}
+fn h_blocks1(a: JsonT) -> Vec<JsonT> { return h_vec1(a); }
+fn h_blocks2(a: JsonT, b: JsonT) -> Vec<JsonT> {
+    let v: Vec<JsonT> = Vec::new(); v.push(a); v.push(b); return v;
+}
+fn h_audience_block(text: string, audience: Vec<JsonT>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f("type", h_str("text")));
+    fields.push(h_f("text", h_str(text)));
+    fields.push(h_f("annotations",
+        h_obj(ac_fields1(h_f("audience", h_arr(audience))))));
+    return h_obj(fields);
+}
+fn h_prompt_cases(host: &AcHost) {
+    h_prompt_case(host, "text", h_blocks1(h_text_block("hello")));
+    h_prompt_case(host, "two_text",
+        h_blocks2(h_text_block("one"), h_text_block("two")));
+    h_prompt_case(host, "audience_asst", h_blocks2(
+        h_audience_block("secret", h_vec1(h_str("assistant"))),
+        h_text_block("shown")));
+    h_prompt_case(host, "audience_user", h_blocks1(
+        h_audience_block("hidden", h_vec1(h_str("user")))));
+    let both: Vec<JsonT> = Vec::new();
+    both.push(h_str("user")); both.push(h_str("assistant"));
+    h_prompt_case(host, "audience_both",
+        h_blocks1(h_audience_block("both", both)));
+    h_prompt_case(host, "text_no_text", h_blocks1(
+        h_obj(ac_fields1(h_f("type", h_str("text"))))));
+    let audio: Vec<JsonTField> = Vec::new();
+    audio.push(h_f("type", h_str("audio")));
+    audio.push(h_f("data", h_str("x")));
+    h_prompt_case(host, "unknown_type", h_blocks1(h_obj(audio)));
+    h_prompt_cases2(host);
+}
+fn h_image_block(fields: Vec<JsonTField>) -> JsonT {
+    let all: Vec<JsonTField> = ac_fields1(h_f("type", h_str("image")));
+    let i: i64 = 0;
+    while i < len(fields) { all.push(fields[i]); i = i + 1; }
+    return h_obj(all);
+}
+fn h_link_block(uri: string, name: Option<string>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f("type", h_str("resource_link")));
+    fields.push(h_f("uri", h_str(uri)));
+    match name {
+        Some(n) => { fields.push(h_f("name", h_str(n))); }, None => {}
+    };
+    return h_obj(fields);
+}
+fn h_resource_block(resource: Vec<JsonTField>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f("type", h_str("resource")));
+    fields.push(h_f("resource", h_obj(resource)));
+    return h_obj(fields);
+}
+fn h_prompt_cases2(host: &AcHost) {
+    let f1: Vec<JsonTField> = Vec::new();
+    f1.push(h_f("data", h_str("AAAA")));
+    f1.push(h_f("mimeType", h_str("image/jpeg")));
+    h_prompt_case(host, "image_data", h_blocks1(h_image_block(f1)));
+    let f2: Vec<JsonTField> = Vec::new();
+    f2.push(h_f("data", h_str("AAAA")));
+    f2.push(h_f("uri", h_str("file:///pics/cat.png?x=1")));
+    h_prompt_case(host, "image_data_uri", h_blocks1(h_image_block(f2)));
+    let f3: Vec<JsonTField> = Vec::new();
+    f3.push(h_f("data", h_str("BB")));
+    h_prompt_case(host, "image_no_mime", h_blocks1(h_image_block(f3)));
+    let f4: Vec<JsonTField> = Vec::new();
+    f4.push(h_f("uri", h_str("file:///tmp/acp_fixture/a.txt")));
+    h_prompt_case(host, "image_uri_file", h_blocks1(h_image_block(f4)));
+    let f5: Vec<JsonTField> = Vec::new();
+    f5.push(h_f("uri", h_str("file:///nope/x.png")));
+    h_prompt_case(host, "image_uri_missing", h_blocks1(h_image_block(f5)));
+    h_prompt_case(host, "image_empty",
+        h_blocks1(h_image_block(Vec::new())));
+    let f6: Vec<JsonTField> = Vec::new();
+    f6.push(h_f("data", h_str("")));
+    f6.push(h_f("uri", h_str("")));
+    h_prompt_case(host, "image_empty_data", h_blocks1(h_image_block(f6)));
+    h_prompt_case(host, "link_file", h_blocks1(
+        h_link_block("file:///tmp/acp_fixture/b.txt", Some("bee"))));
+    h_prompt_case(host, "link_file_noname", h_blocks1(
+        h_link_block("file:///tmp/acp_fixture/sub/c.txt", None)));
+    h_prompt_case(host, "link_file_short", h_blocks1(
+        h_link_block("file:/tmp/acp_fixture/a.txt", None)));
+    h_prompt_case(host, "link_missing", h_blocks1(
+        h_link_block("file:///nope.txt", Some("nope"))));
+    h_prompt_case(host, "link_missing_noname", h_blocks1(
+        h_link_block("file:///nope.txt", None)));
+    h_prompt_case(host, "link_zed", h_blocks1(
+        h_link_block("zed://agent?path=/work/src/main.ml", None)));
+    h_prompt_case(host, "link_zed_named", h_blocks1(
+        h_link_block("zed://x?a=1&path=/w/f.txt&b=2", Some("eff"))));
+    h_prompt_case(host, "link_zed_nopath", h_blocks1(
+        h_link_block("zed://x?a=1", Some("z"))));
+    h_prompt_case(host, "link_zed_empty", h_blocks1(
+        h_link_block("zed://x?path=", None)));
+    h_prompt_case(host, "link_https", h_blocks1(
+        h_link_block("https://example.com/a", Some("ex"))));
+    h_prompt_case(host, "link_https_noname", h_blocks1(
+        h_link_block("https://example.com/a", None)));
+    h_prompt_case(host, "link_no_uri", h_blocks1(
+        h_obj(ac_fields1(h_f("type", h_str("resource_link"))))));
+    h_prompt_cases3(host);
+}
+fn h_prompt_cases3(host: &AcHost) {
+    let r1: Vec<JsonTField> = Vec::new();
+    r1.push(h_f("uri", h_str("file:///work/a.txt")));
+    r1.push(h_f("text", h_str("body")));
+    h_prompt_case(host, "resource_text", h_blocks1(h_resource_block(r1)));
+    let r2: Vec<JsonTField> = Vec::new();
+    r2.push(h_f("uri", h_str("file:///work/a.txt#L12")));
+    r2.push(h_f("text", h_str("body")));
+    h_prompt_case(host, "resource_text_line",
+                  h_blocks1(h_resource_block(r2)));
+    let r3: Vec<JsonTField> = Vec::new();
+    r3.push(h_f("uri", h_str("file:///work/a.txt#frag")));
+    r3.push(h_f("text", h_str("body")));
+    h_prompt_case(host, "resource_text_frag",
+                  h_blocks1(h_resource_block(r3)));
+    let r4: Vec<JsonTField> = Vec::new();
+    r4.push(h_f("uri", h_str("file:///work/a.txt#L")));
+    r4.push(h_f("text", h_str("body")));
+    h_prompt_case(host, "resource_text_lonly",
+                  h_blocks1(h_resource_block(r4)));
+    let r5: Vec<JsonTField> = Vec::new();
+    r5.push(h_f("uri", h_str("https://x/y")));
+    r5.push(h_f("text", h_str("body")));
+    h_prompt_case(host, "resource_text_uri",
+                  h_blocks1(h_resource_block(r5)));
+    let r6: Vec<JsonTField> = Vec::new();
+    r6.push(h_f("uri", h_str("file:///work/a.bin")));
+    r6.push(h_f("blob", h_str("QUJD")));
+    r6.push(h_f("mimeType", h_str("application/x")));
+    h_prompt_case(host, "resource_blob", h_blocks1(h_resource_block(r6)));
+    let r7: Vec<JsonTField> = Vec::new();
+    r7.push(h_f("uri", h_str("data:text/plain;base64,SGk=")));
+    r7.push(h_f("blob", h_str("QUJD")));
+    h_prompt_case(host, "resource_blob_data",
+                  h_blocks1(h_resource_block(r7)));
+    let r8: Vec<JsonTField> = Vec::new();
+    r8.push(h_f("uri", h_str("")));
+    r8.push(h_f("blob", h_str("QQ==")));
+    h_prompt_case(host, "resource_blob_nomime",
+                  h_blocks1(h_resource_block(r8)));
+    h_prompt_case(host, "resource_none", h_blocks1(
+        h_obj(ac_fields1(h_f("type", h_str("resource"))))));
+    h_prompt_case(host, "resource_empty",
+        h_blocks1(h_resource_block(Vec::new())));
+    h_prompt_case(host, "slash", h_blocks1(h_text_block("/compact now")));
+    let mixed: Vec<JsonT> = Vec::new();
+    mixed.push(h_text_block("look"));
+    let img: Vec<JsonTField> = Vec::new();
+    img.push(h_f("data", h_str("AAAA")));
+    mixed.push(h_image_block(img));
+    mixed.push(h_link_block("https://e.com", Some("e")));
+    h_prompt_case(host, "mixed", mixed);
+}
+fn h_notify_cases() {
+    h_out_json(h_s("text_content"), ac_text_content(h_s("hi")));
+    h_out_json(h_s("update_notif"), ac_update_notification(h_s("ses_1"),
+        h_obj(ac_fields1(h_f("x", h_num(1))))));
+    h_out_json(h_s("agent_chunk"),
+        ac_agent_message_chunk(h_s("m1"), h_s("hi")));
+    h_out_json(h_s("user_chunk"),
+        ac_user_message_chunk(h_s("m1"), h_s("hi")));
+    h_out(h_s("reasoning_id"), ac_reasoning_message_id(h_s("m1"), 3));
+    h_out_json(h_s("thought_chunk"),
+        ac_agent_thought_chunk(h_s("m1"), 2, h_s("think")));
+    h_out_json(h_s("tool_call"),
+        ac_tool_call(h_s("t1"), h_s("Read"), None, None, None));
+    h_out_json(h_s("tool_call_full"), ac_tool_call(h_s("t1"), h_s("Read"),
+        Some(h_s("read")), Some(h_s("pending")),
+        Some(h_obj(ac_fields1(h_f("path", h_str("/a")))))));
+    h_out_json(h_s("tool_call_update"),
+        ac_tool_call_update(h_s("t1"), None, None, None));
+    h_out_json(h_s("tool_call_update_full"), ac_tool_call_update(
+        h_s("t1"), Some(h_s("completed")), Some(h_arr(h_vec1(h_str("c")))),
+        Some(h_obj(Vec::new()))));
+    h_out_json(h_s("session_info"), ac_session_info_update(None, None));
+    h_out_json(h_s("session_info_full"), ac_session_info_update(
+        Some(h_s("T")), Some(h_obj(ac_fields1(h_f("k", h_num(1)))))));
+    h_out_json(h_s("usage_update.0."), ac_usage_update(100, 2000,
+        f64_to_bits(0.0)));
+    h_out_json(h_s("usage_update.1.5"), ac_usage_update(100, 2000,
+        f64_to_bits(1.5)));
+    h_out_json(h_s("usage_update.1.23e-05"), ac_usage_update(100, 2000,
+        f64_to_bits(0.0000123)));
+    h_out_json(h_s("usage_update.123456."), ac_usage_update(100, 2000,
+        f64_to_bits(123456.0)));
+    h_out_json(h_s("usage_update.0.666666666667"),
+        ac_usage_update(100, 2000, f64_to_bits(2.0 / 3.0)));
+    let tokens: AcTokensF = AcTokensF {
+        input: f64_to_bits(1.5), output: f64_to_bits(2.25),
+        reasoning: f64_to_bits(0.5), cache_read: f64_to_bits(10.0),
+        cache_write: f64_to_bits(0.0),
+    };
+    h_out_raw(h_s("tokens_total"),
+              ac_sprintf_g(ac_tokens_total(tokens)));
+    h_out_json(h_s("usage_json.zero"), ac_usage_json(AcUsage {
+        input_tokens: 0, output_tokens: 0, reasoning_tokens: 0,
+        cache_read_tokens: 0, cache_write_tokens: 0,
+    }));
+    h_out_json(h_s("usage_json.full"), ac_usage_json(AcUsage {
+        input_tokens: 10, output_tokens: 5, reasoning_tokens: 3,
+        cache_read_tokens: 2, cache_write_tokens: 1,
+    }));
+    h_out_json(h_s("usage_json.partial"), ac_usage_json(AcUsage {
+        input_tokens: 10, output_tokens: 5, reasoning_tokens: 0,
+        cache_read_tokens: 2, cache_write_tokens: 0,
+    }));
+    h_stop_case("ok", 0, None, None);
+    h_stop_case("stop", 0, Some(h_s("stop")), None);
+    h_stop_case("length", 0, Some(h_s("length")), None);
+    h_stop_case("cf_finish", 0, Some(h_s("content-filter")), None);
+    h_stop_case("cf_error", 2, None, Some(h_s("provider.content-filter")));
+    h_stop_case("aborted", 2, None, Some(h_s("aborted")));
+    h_stop_case("interrupted", 1, Some(h_s("length")), None);
+    h_stop_case("failed", 2, None, Some(h_s("boom")));
+    h_out_json(h_s("prompt_response"),
+        ac_prompt_response(0, None, None, None));
+    h_out_json(h_s("prompt_response_full"), ac_prompt_response(
+        2, Some(h_s("length")), Some(h_s("x")), Some(AcUsage {
+            input_tokens: 1, output_tokens: 2, reasoning_tokens: 0,
+            cache_read_tokens: 0, cache_write_tokens: 0,
+        })));
+}
+fn h_stop_case(name: string, terminal: i64, finish: Option<Str>,
+               error: Option<Str>) {
+    h_out(ac_cat(h_s("stop."), h_s(name)),
+          ac_stop_reason(terminal, finish, error));
+}
+
+fn h_perm_cases(host: &AcHost) {
+    let names: Vec<Str> = Vec::new();
+    names.push(h_s("bash")); names.push(h_s("BASH"));
+    names.push(h_s("task")); names.push(h_s("apply_patch"));
+    names.push(h_s("shell")); names.push(h_s("webfetch"));
+    names.push(h_s("edit")); names.push(h_s("patch"));
+    names.push(h_s("write")); names.push(h_s("grep"));
+    names.push(h_s("glob")); names.push(h_s("context"));
+    names.push(h_s("context7_resolve_library_id"));
+    names.push(h_s("context7_get_library_docs"));
+    names.push(h_s("read")); names.push(h_s("subagent"));
+    names.push(h_s("other_tool")); names.push(h_s(""));
+    let i: i64 = 0;
+    while i < len(names) {
+        h_out(ac_cat(h_s("canonical."), names[i]),
+              ac_canonical_name(names[i]));
+        h_out(ac_cat(h_s("kind."), names[i]),
+              ac_permission_kind(names[i]));
+        i = i + 1;
+    }
+    let fields: Vec<AcMsgField> = Vec::new();
+    fields.push(h_mf("n", AcMsgJson::MNull));
+    fields.push(h_mf("b", AcMsgJson::MBool(true)));
+    fields.push(h_mf("i", AcMsgJson::MInt(-3)));
+    fields.push(h_mf("f1", AcMsgJson::MFloat(f64_to_bits(2.0))));
+    fields.push(h_mf("f2", AcMsgJson::MFloat(f64_to_bits(0.25))));
+    fields.push(h_mf("f3", AcMsgJson::MFloat(f64_to_bits(10000000000000000.0))));
+    fields.push(h_mf("f4", AcMsgJson::MFloat(f64_to_bits(0.0 - 0.0))));
+    fields.push(h_mf("s", h_ms("x")));
+    let arr_items: Vec<AcMsgJson> = Vec::new();
+    arr_items.push(AcMsgJson::MInt(1));
+    arr_items.push(h_ms("y"));
+    fields.push(h_mf("a", AcMsgJson::MArray(arr_items)));
+    fields.push(h_mf("o", h_msg_obj(ac_msg_fields1(
+        h_mf("k", AcMsgJson::MBool(false))))));
+    let mj: AcMsgJson = h_msg_obj(fields);
+    h_out_json(h_s("json_of_message"), ac_json_of_message(&mj));
+    h_out(h_s("input_string"),
+        match ac_input_string(Some(ac_msg_clone(&mj)), "s") {
+            Some(v) => { v }, None => { h_s("<none>") }
+        });
+    h_out(h_s("input_string_int"),
+        match ac_input_string(Some(mj), "i") {
+            Some(v) => { v }, None => { h_s("<none>") }
+        });
+    h_out(h_s("input_string_none"),
+        match ac_input_string(None, "s") {
+            Some(v) => { v }, None => { h_s("<none>") }
+        });
+    h_out(h_s("input_string_arr"),
+        match ac_input_string(Some(AcMsgJson::MArray(Vec::new())), "s") {
+            Some(v) => { v }, None => { h_s("<none>") }
+        });
+    h_out(h_s("abs_rel"), ac_absolute_path(h_s("/work"), h_s("a/b.txt")));
+    h_out(h_s("abs_abs"), ac_absolute_path(h_s("/work"), h_s("/a/b.txt")));
+    h_out(h_s("abs_dot"), ac_absolute_path(h_s("/work"), h_s("./a.txt")));
+    h_out(h_s("read_file"),
+        match ac_read_file_opt(host, h_s("/tmp/acp_fixture/a.txt")) {
+            Some(v) => { v }, None => { h_s("<none>") }
+        });
+    h_out(h_s("read_file_missing"),
+        match ac_read_file_opt(host, h_s("/tmp/acp_fixture/nope")) {
+            Some(v) => { v }, None => { h_s("<none>") }
+        });
+    h_out(h_s("read_file_dir"),
+        match ac_read_file_opt(host, h_fixture()) {
+            Some(v) => { v }, None => { h_s("<none>") }
+        });
+    h_out_json(h_s("diff_json"), ac_diff_json(AcPreview {
+        path: h_s("/a"), old_text: Some(h_s("old")), new_text: h_s("new"),
+    }));
+    h_out_json(h_s("diff_json_null"), ac_diff_json(AcPreview {
+        path: h_s("/a"), old_text: None, new_text: h_s("new"),
+    }));
+}
+fn ac_msg_fields1(a: AcMsgField) -> Vec<AcMsgField> {
+    let v: Vec<AcMsgField> = Vec::new(); v.push(a); return v;
+}
+fn h_rev_ranges(hunks: &Vec<AcPatchHunk>) -> Str {
+    let reversed: Vec<AcPatchHunk> = ac_reverse_patch(hunks);
+    return ac_patch_ranges(&reversed);
+}
+fn h_patch_case(name: string, patch: string) {
+    let name_str: Str = h_s(name);
+    match ac_parse_patch(h_s(patch)) {
+        None => { h_out(ac_cat(h_s("patch."), name_str), h_s("<none>")); },
+        Some(hunks) => {
+            h_out(ac_cat3(h_s("patch."), name_str, h_s(".ranges")),
+                  ac_patch_ranges(&hunks));
+            h_out(ac_cat3(h_s("patch."), name_str, h_s(".rev_ranges")),
+                  h_rev_ranges(&hunks));
+            let i: i64 = 0;
+            while i < len(hunks) {
+                let parts: Vec<Str> = Vec::new();
+                let j: i64 = 0;
+                while j < len(hunks[i].lines) {
+                    let line: AcPatchLine = hunks[i].lines[j];
+                    parts.push(ac_cat3(ac_byte_str(line.sign), h_s(":"),
+                        ac_cat3(line.line_text, h_s(":"),
+                            if line.newline { h_s("true") }
+                            else { h_s("false") })));
+                    j = j + 1;
+                }
+                h_out(ac_cat3(h_s("patch."), name_str,
+                              ac_cat(h_s(".h"), ac_i64_str(i))),
+                      ac_join(h_s(","), &parts));
+                i = i + 1;
+            }
+        }
+    };
+}
+fn h_apply_case(name: string, text: string, patch: string) {
+    let name_str: Str = h_s(name);
+    match ac_parse_patch(h_s(patch)) {
+        None => {
+            h_out(ac_cat(h_s("apply."), name_str), h_s("<noparse>"));
+        },
+        Some(hunks) => {
+            h_out(ac_cat(h_s("apply."), name_str),
+                match ac_apply_patch(h_s(text), &hunks) {
+                    Some(v) => { v }, None => { h_s("<none>") }
+                });
+        }
+    };
+}
+fn h_patch_cases() {
+    h_patch_case("simple", "--- a\n+++ b\n@@ -1,2 +1,2 @@\n alpha\n-beta\n+bravo\n");
+    h_patch_case("no_hunks", "just text\n");
+    h_patch_case("empty", "");
+    h_patch_case("add_only", "@@ -0,0 +1,2 @@\n+one\n+two\n");
+    h_patch_case("no_newline", "@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n");
+    h_patch_case("empty_context", "@@ -1,3 +1,3 @@\n a\n\n b\n");
+    h_patch_case("trailing", "@@ -1 +1 @@\n-a\n+b\n");
+    h_patch_case("bad_header", "@@ x y @@\n-a\n+b\n");
+    h_patch_case("header_extra", "@@ -1,1 +1,1 @@ func\n-a\n+b\n");
+    h_patch_case("multi", "@@ -1 +1 @@\n-a\n+b\n@@ -3 +3 @@\n-c\n+d\n");
+    h_patch_case("junk_lines", "diff --git a b\n@@ -1 +1 @@\n-a\n?junk\n+b\n");
+    h_patch_case("counts", "@@ -10,20 +30,40 @@\n x\n");
+    h_apply_case("ok", "alpha\nbeta\ngamma\n", "@@ -1,2 +1,2 @@\n alpha\n-beta\n+bravo\n");
+    h_apply_case("mismatch", "alpha\nBETA\n", "@@ -1,2 +1,2 @@\n alpha\n-beta\n+bravo\n");
+    h_apply_case("add_at_start", "b\n", "@@ -0,0 +1,2 @@\n+a\n b\n");
+    h_apply_case("delete_all", "a\nb\n", "@@ -1,2 +0,0 @@\n-a\n-b\n");
+    h_apply_case("no_newline", "old", "@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n");
+    h_apply_case("bad_count", "a\n", "@@ -1,5 +1,5 @@\n a\n");
+    h_apply_case("out_of_range", "a\n", "@@ -5 +5 @@\n-a\n+b\n");
+    h_apply_case("multi", "a\nb\nc\nd\ne\n", "@@ -1 +1 @@\n-a\n+A\n@@ -4 +4 @@\n-d\n+D\n");
+    h_apply_case("overlap", "a\nb\n", "@@ -1 +1 @@\n-a\n+A\n@@ -1 +2 @@\n-a\n+B\n");
+    h_apply_case("empty_text_add", "", "@@ -0,0 +1 @@\n+new\n");
+    let lines: Vec<AcTextLine> = ac_split_text_lines(h_s("a\nb\nc"));
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        parts.push(ac_cat(lines[i].text,
+            if lines[i].newline { h_s("\\n") } else { h_s("") }));
+        i = i + 1;
+    }
+    h_out(h_s("split_lines"), ac_join(h_s("|"), &parts));
+    h_out(h_s("split_lines_empty"),
+          ac_i64_str(len(ac_split_text_lines(h_s("")))));
+    let join_lines: Vec<AcTextLine> = Vec::new();
+    join_lines.push(AcTextLine { text: h_s("a"), newline: true });
+    join_lines.push(AcTextLine { text: h_s("b"), newline: false });
+    h_out(h_s("join_lines"), ac_join_text_lines(&join_lines));
+}
+fn h_file_diff_msg(status: string, file: string, patch: string) -> AcMsgJson {
+    let fields: Vec<AcMsgField> = Vec::new();
+    fields.push(h_mf("file", h_ms(file)));
+    fields.push(h_mf("patch", h_ms(patch)));
+    fields.push(h_mf("additions", AcMsgJson::MInt(1)));
+    fields.push(h_mf("deletions", AcMsgJson::MInt(1)));
+    fields.push(h_mf("status", h_ms(status)));
+    return h_msg_obj(fields);
+}
+fn h_decode_case(name: string, value: Option<AcMsgJson>) {
+    let name_str: Str = h_s(name);
+    let diffs: Vec<AcFileDiff> = ac_decode_file_diffs(value);
+    h_out_int(ac_cat(h_s("decode."), name_str), len(diffs));
+    let i: i64 = 0;
+    while i < len(diffs) {
+        let d: AcFileDiff = diffs[i];
+        h_out(ac_cat3(h_s("decode."), name_str, h_s(".one")),
+            ac_cat3(d.file, h_s("|"),
+            ac_cat3(d.patch, h_s("|"),
+            ac_cat3(ac_i64_str(d.additions), h_s("|"),
+            ac_cat3(ac_i64_str(d.deletions), h_s("|"), d.status)))));
+        i = i + 1;
+    }
+}
+fn h_msg_arr1(a: AcMsgJson) -> AcMsgJson {
+    let v: Vec<AcMsgJson> = Vec::new(); v.push(a);
+    return AcMsgJson::MArray(v);
+}
+fn h_decode_cases() {
+    let good: AcMsgJson =
+        h_file_diff_msg("modified", "a.txt", "@@ -1 +1 @@\n-alpha\n+ALPHA\n");
+    h_decode_case("good", Some(h_msg_arr1(good)));
+    h_decode_case("empty", Some(AcMsgJson::MArray(Vec::new())));
+    h_decode_case("none", None);
+    h_decode_case("not_array", Some(h_msg_obj(Vec::new())));
+    h_decode_case("bad_status", Some(h_msg_arr1(
+        h_file_diff_msg("renamed", "a", "p"))));
+    let neg: Vec<AcMsgField> = Vec::new();
+    neg.push(h_mf("file", h_ms("a")));
+    neg.push(h_mf("patch", h_ms("p")));
+    neg.push(h_mf("additions", AcMsgJson::MInt(-1)));
+    neg.push(h_mf("deletions", AcMsgJson::MInt(0)));
+    neg.push(h_mf("status", h_ms("added")));
+    h_decode_case("neg_count", Some(h_msg_arr1(h_msg_obj(neg))));
+    h_decode_case("missing", Some(h_msg_arr1(h_msg_obj(
+        ac_msg_fields1(h_mf("file", h_ms("a")))))));
+    h_decode_case("non_obj", Some(h_msg_arr1(h_ms("x"))));
+    let mixed: Vec<AcMsgJson> = Vec::new();
+    mixed.push(good);
+    mixed.push(AcMsgJson::MNull);
+    h_decode_case("mixed_bad", Some(AcMsgJson::MArray(mixed)));
+}
+fn h_previews_out(name: Str, previews: Vec<AcPreview>) {
+    h_out_int(ac_cat(name, h_s(".count")), len(previews));
+    let i: i64 = 0;
+    while i < len(previews) {
+        h_out_json(ac_cat3(name, h_s("."), ac_i64_str(i)),
+                   ac_diff_json(previews[i]));
+        i = i + 1;
+    }
+}
+fn h_patch_text_input(text: string) -> Option<AcMsgJson> {
+    return Some(h_msg_obj(ac_msg_fields1(
+        h_mf("patchText", h_ms(text)))));
+}
+fn h_preview_cases(host: &AcHost) {
+    let names: Vec<Str> = Vec::new();
+    let texts: Vec<Str> = Vec::new();
+    names.push(h_s("add"));
+    texts.push(h_s("*** Begin Patch\n*** Add File: new.txt\n+hello\n+world\n*** End Patch"));
+    names.push(h_s("delete"));
+    texts.push(h_s("*** Begin Patch\n*** Delete File: a.txt\n*** End Patch"));
+    names.push(h_s("delete_missing"));
+    texts.push(h_s("*** Begin Patch\n*** Delete File: nope.txt\n*** End Patch"));
+    names.push(h_s("update"));
+    texts.push(h_s("*** Begin Patch\n*** Update File: a.txt\n@@\n alpha\n-beta\n+bravo\n gamma\n*** End Patch"));
+    names.push(h_s("update_move"));
+    texts.push(h_s("*** Begin Patch\n*** Update File: a.txt\n*** Move to: moved.txt\n@@\n-alpha\n+ALPHA\n*** End Patch"));
+    names.push(h_s("update_missing"));
+    texts.push(h_s("*** Begin Patch\n*** Update File: nope.txt\n@@\n-x\n+y\n*** End Patch"));
+    names.push(h_s("update_nomatch"));
+    texts.push(h_s("*** Begin Patch\n*** Update File: a.txt\n@@\n-zzz\n+yyy\n*** End Patch"));
+    names.push(h_s("multi"));
+    texts.push(h_s("*** Begin Patch\n*** Add File: n1.txt\n+one\n*** Delete File: b.txt\n*** Update File: sub/c.txt\n@@\n-see\n+saw\n*** End Patch"));
+    names.push(h_s("invalid"));
+    texts.push(h_s("not a patch"));
+    names.push(h_s("context_seek"));
+    texts.push(h_s("*** Begin Patch\n*** Update File: a.txt\n@@ beta\n-beta\n+bravo\n*** End Patch"));
+    names.push(h_s("eof"));
+    texts.push(h_s("*** Begin Patch\n*** Update File: b.txt\n@@\n-two\n+TWO\n*** End of File\n*** End Patch"));
+    let i: i64 = 0;
+    while i < len(names) {
+        let input: Option<AcMsgJson> = Some(h_msg_obj(ac_msg_fields1(
+            AcMsgField { key: h_s("patchText"),
+                         value: AcMsgJson::MString(texts[i]) })));
+        h_previews_out(ac_cat(h_s("patch_previews."), names[i]),
+            ac_patch_previews(host, h_fixture(), input));
+        i = i + 1;
+    }
+    h_previews_out(h_s("patch_previews.none"),
+        ac_patch_previews(host, h_fixture(), None));
+    h_previews_out(h_s("patch_previews.nofield"),
+        ac_patch_previews(host, h_fixture(), Some(h_msg_obj(Vec::new()))));
+    h_previews_out(h_s("perm_previews.modified"),
+        ac_permission_previews(host, h_fixture(), h_s("edit"), None,
+            Some(h_msg_arr1(h_file_diff_msg("modified", "a.txt",
+                "@@ -2 +2 @@\n-beta\n+bravo\n")))));
+    h_previews_out(h_s("perm_previews.added"),
+        ac_permission_previews(host, h_fixture(), h_s("write"), None,
+            Some(h_msg_arr1(h_file_diff_msg("added", "new.txt",
+                "@@ -0,0 +1 @@\n+fresh\n")))));
+    h_previews_out(h_s("perm_previews.deleted"),
+        ac_permission_previews(host, h_fixture(), h_s("edit"), None,
+            Some(h_msg_arr1(h_file_diff_msg("deleted", "b.txt",
+                "@@ -1,2 +0,0 @@\n-one\n-two\n")))));
+    h_previews_out(h_s("perm_previews.missing_file"),
+        ac_permission_previews(host, h_fixture(), h_s("edit"), None,
+            Some(h_msg_arr1(h_file_diff_msg("modified", "nope.txt",
+                "@@ -1 +1 @@\n-x\n+y\n")))));
+    h_previews_out(h_s("perm_previews.bad_patch"),
+        ac_permission_previews(host, h_fixture(), h_s("edit"), None,
+            Some(h_msg_arr1(h_file_diff_msg("modified", "a.txt",
+                "garbage")))));
+    h_previews_out(h_s("perm_previews.patch_tool"),
+        ac_permission_previews(host, h_fixture(), h_s("apply_patch"),
+            h_patch_text_input(
+                "*** Begin Patch\n*** Add File: z.txt\n+zed\n*** End Patch"),
+            None));
+    h_previews_out(h_s("perm_previews.none"),
+        ac_permission_previews(host, h_fixture(), h_s("edit"), None, None));
+}
+
+fn h_input1(name: string, value: string) -> Option<AcMsgJson> {
+    return Some(h_msg_obj(ac_msg_fields1(h_mf(name, h_ms(value)))));
+}
+fn h_input2(n1: string, v1: string, n2: string,
+            v2: string) -> Option<AcMsgJson> {
+    let fields: Vec<AcMsgField> = Vec::new();
+    fields.push(h_mf(n1, h_ms(v1)));
+    fields.push(h_mf(n2, h_ms(v2)));
+    return Some(h_msg_obj(fields));
+}
+fn h_title_case(name: string, tool: string, input: Option<AcMsgJson>,
+                previews: Vec<AcPreview>) {
+    h_out(ac_cat(h_s("perm_title."), h_s(name)),
+        match ac_permission_title(h_s(tool), input, &previews) {
+            Some(v) => { v }, None => { h_s("<none>") }
+        });
+}
+fn h_preview(path: string) -> AcPreview {
+    return AcPreview {
+        path: h_s(path), old_text: None, new_text: h_s("x"),
+    };
+}
+fn h_title_cases() {
+    let multi: Vec<AcPreview> = Vec::new();
+    multi.push(h_preview("/a")); multi.push(h_preview("/b"));
+    h_title_case("multi", "edit", None, multi);
+    h_title_case("ext_desc", "external_directory",
+        h_input2("description", "d", "command", "c"), Vec::new());
+    h_title_case("ext_cmd", "external_directory",
+        h_input2("command", "c", "parentDir", "/p"), Vec::new());
+    h_title_case("ext_parent", "external_directory",
+        h_input1("parentDir", "/p"), Vec::new());
+    h_title_case("webfetch", "webfetch",
+        h_input1("url", "https://e"), Vec::new());
+    h_title_case("websearch", "websearch",
+        h_input1("query", "q"), Vec::new());
+    h_title_case("grep", "grep", h_input1("pattern", "pat"), Vec::new());
+    h_title_case("read_path", "read", h_input1("path", "/a"), Vec::new());
+    h_title_case("read_filepath", "read",
+        h_input1("filePath", "/b"), Vec::new());
+    let one: Vec<AcPreview> = Vec::new();
+    one.push(h_preview("/prev"));
+    h_title_case("read_preview", "read", None, one);
+    h_title_case("read_none", "read", None, Vec::new());
+    h_title_case("shell", "bash", h_input1("command", "ls"), Vec::new());
+    let paths: Vec<Option<Str>> = Vec::new();
+    paths.push(Some(h_s("b.txt")));
+    paths.push(Some(h_s("/a.txt")));
+    paths.push(Some(h_s("b.txt")));
+    paths.push(Some(h_s("")));
+    let no_path: Option<Str> = None;
+    paths.push(no_path);
+    paths.push(Some(h_s("a.txt")));
+    h_out_jsons(h_s("locations_of_paths"),
+                ac_locations_of_paths(h_s("/work"), &paths));
+}
+fn h_perm_req(action: string, resources: Vec<Str>) -> AcPermRequest {
+    return ac_make_perm_request(h_s("per_1"), h_s("ses_1"),
+                                h_s(action), resources);
+}
+fn h_strs(items: Vec<Str>) -> Vec<Str> { return items; }
+fn h_loc_case(name: string, tool: string, input: Option<AcMsgJson>,
+              request: AcPermRequest) {
+    h_out_jsons(ac_cat(h_s("perm_locations."), h_s(name)),
+        ac_permission_locations(h_fixture(), h_s(tool), input, request));
+}
+fn h_location_cases() {
+    h_loc_case("shell_workdir", "bash", h_input1("workdir", "sub"),
+               h_perm_req("bash", Vec::new()));
+    h_loc_case("shell_cwd_field", "bash", h_input1("cwd", "/else"),
+               h_perm_req("bash", Vec::new()));
+    h_loc_case("shell_default", "bash", Some(h_msg_obj(Vec::new())),
+               h_perm_req("bash", Vec::new()));
+    h_loc_case("read", "read", h_input1("path", "a.txt"),
+               h_perm_req("read", Vec::new()));
+    h_loc_case("patch", "apply_patch", h_patch_text_input(
+        "*** Begin Patch\n*** Add File: n.txt\n+x\n*** Update File: a.txt\n*** Move to: m.txt\n@@\n-alpha\n+A\n*** Delete File: b.txt\n*** End Patch"),
+        h_perm_req("edit", Vec::new()));
+    let res1: Vec<Str> = Vec::new(); res1.push(h_s("/res/*"));
+    h_loc_case("patch_bad", "patch", h_patch_text_input("junk"),
+               h_perm_req("edit", res1));
+    h_loc_case("external", "external_directory",
+               h_input1("filepath", "/ext/f"),
+               h_perm_req("external_directory", Vec::new()));
+    h_loc_case("grep_path", "grep", h_input1("path", "sub"),
+               h_perm_req("grep", Vec::new()));
+    let res2: Vec<Str> = Vec::new(); res2.push(h_s("/r"));
+    h_loc_case("grep_nopath", "grep", Some(h_msg_obj(Vec::new())),
+               h_perm_req("grep", res2));
+    let res3: Vec<Str> = Vec::new();
+    res3.push(h_s("/a/*")); res3.push(h_s("/b")); res3.push(h_s(""));
+    res3.push(h_s("/c*")); res3.push(h_s("/d?"));
+    h_loc_case("fallback_read", "unknown_tool", None,
+               h_perm_req("read", res3));
+    let res4: Vec<Str> = Vec::new(); res4.push(h_s("rel.txt"));
+    h_loc_case("fallback_edit", "unknown_tool", None,
+               h_perm_req("edit", res4));
+    let res5: Vec<Str> = Vec::new(); res5.push(h_s("/a"));
+    h_loc_case("fallback_other", "unknown_tool", None,
+               h_perm_req("webfetch", res5));
+}
+fn h_child() -> AcChildSession {
+    return AcChildSession {
+        child_id: h_s("ses_child"), parent_id: h_s("ses_parent"),
+        depth: 2, child_title: Some(h_s("Kid")),
+    };
+}
+fn h_child_notitle() -> AcChildSession {
+    return AcChildSession {
+        child_id: h_s("ses_child"), parent_id: h_s("ses_parent"),
+        depth: 2, child_title: None,
+    };
+}
+fn h_child_cases() {
+    let child: AcChildSession = h_child();
+    let notitle: AcChildSession = h_child_notitle();
+    h_out_json(h_s("child_meta"), ac_child_meta(child));
+    h_out_json(h_s("child_meta_notitle"), ac_child_meta(notitle));
+    h_out(h_s("child_tool_id"),
+          ac_child_tool_call_id(Some(child), h_s("t1")));
+    h_out(h_s("child_tool_id_none"),
+          ac_child_tool_call_id(None, h_s("t1")));
+    h_out(h_s("child_prefix"),
+          ac_child_prefix_title(Some(child), h_s("Read")));
+    h_out(h_s("child_prefix_notitle"),
+          ac_child_prefix_title(Some(notitle), h_s("Read")));
+    h_out(h_s("child_prefix_none"),
+          ac_child_prefix_title(None, h_s("Read")));
+    h_out(h_s("child_method"), ac_child_update_method());
+    h_out(h_s("child_key"), ac_child_meta_key());
+    let tool_fields: Vec<JsonTField> = Vec::new();
+    tool_fields.push(h_f("sessionUpdate", h_str("tool_call")));
+    tool_fields.push(h_f("toolCallId", h_str("t1")));
+    tool_fields.push(h_f("title", h_str("Read")));
+    h_out_json(h_s("child_project.tool"),
+               ac_child_project(child, h_obj(tool_fields)));
+    let meta_fields: Vec<JsonTField> = Vec::new();
+    meta_fields.push(h_f("sessionUpdate", h_str("tool_call_update")));
+    meta_fields.push(h_f("toolCallId", h_str("t1")));
+    meta_fields.push(h_f("title", h_str("Read")));
+    meta_fields.push(h_f("_meta",
+        h_obj(ac_fields1(h_f("keep", h_num(1))))));
+    h_out_json(h_s("child_project.tool_meta"),
+               ac_child_project(child, h_obj(meta_fields)));
+    let nonobj: Vec<JsonTField> = Vec::new();
+    nonobj.push(h_f("sessionUpdate", h_str("agent_message_chunk")));
+    nonobj.push(h_f("_meta", h_str("x")));
+    h_out_json(h_s("child_project.meta_nonobj"),
+               ac_child_project(child, h_obj(nonobj)));
+    let chunk_fields: Vec<JsonTField> = Vec::new();
+    chunk_fields.push(h_f("sessionUpdate", h_str("agent_message_chunk")));
+    let content_fields: Vec<JsonTField> = Vec::new();
+    content_fields.push(h_f("type", h_str("text")));
+    content_fields.push(h_f("text", h_str("hi")));
+    chunk_fields.push(h_f("content", h_obj(content_fields)));
+    h_out_json(h_s("child_project.chunk"),
+               ac_child_project(child, h_obj(chunk_fields)));
+    h_out_json(h_s("child_project.non_obj"),
+               ac_child_project(child, h_str("plain")));
+    h_out_json(h_s("child_params_update"), ac_child_update_params(
+        h_s("ses_root"), child, ac_child_update_event(
+            h_obj(ac_fields1(h_f("sessionUpdate",
+                                 h_str("agent_message_chunk")))))));
+    h_out_json(h_s("child_params_status"), ac_child_update_params(
+        h_s("ses_root"), notitle,
+        ac_child_status_event(h_s("failed"), Some(h_s("E")),
+                              Some(h_s("boom")))));
+    h_out_json(h_s("child_params_status_ok"), ac_child_update_params(
+        h_s("ses_root"), child,
+        ac_child_status_event(h_s("completed"), None, None)));
+    h_out_json(h_s("child_notif"), ac_child_update_notification(
+        h_s("ses_root"), child,
+        ac_child_status_event(h_s("running"), None, None)));
+}
+fn h_perm_params_case(host: &AcHost, name: string,
+                      request: AcPermRequest,
+                      child: Option<AcChildSession>) {
+    h_out_json(ac_cat(h_s("perm_params."), h_s(name)),
+        ac_permission_params(host, child, h_fixture(), request));
+}
+fn h_tool_req(tool: string, input: Option<AcMsgJson>,
+              action: string) -> AcPermRequest {
+    let request: AcPermRequest = h_perm_req(action, Vec::new());
+    request.tool_name = Some(h_s(tool));
+    request.tool_input = input;
+    return request;
+}
+fn h_perm_params_cases(host: &AcHost) {
+    h_perm_params_case(host, "shell",
+        h_tool_req("bash", h_input1("command", "ls -la"), "bash"), None);
+    h_perm_params_case(host, "shell_cwd",
+        h_tool_req("bash", h_input2("command", "ls", "cwd", "/else"),
+                   "bash"), None);
+    let save_req: AcPermRequest =
+        h_tool_req("bash", h_input1("cmd", "ls"), "bash");
+    let save: Vec<Str> = Vec::new(); save.push(h_s("ls *"));
+    save_req.save = Some(save);
+    h_perm_params_case(host, "shell_save", save_req, None);
+    let save_empty: AcPermRequest =
+        h_tool_req("bash", Some(h_msg_obj(Vec::new())), "bash");
+    save_empty.save = Some(Vec::new());
+    h_perm_params_case(host, "shell_save_empty", save_empty, None);
+    h_perm_params_case(host, "read",
+        h_tool_req("read", h_input1("path", "a.txt"), "read"), None);
+    let edit_req: AcPermRequest =
+        h_tool_req("edit", h_input1("path", "a.txt"), "edit");
+    edit_req.files = Some(h_msg_arr1(h_file_diff_msg("modified", "a.txt",
+        "@@ -1 +1 @@\n-alpha\n+ALPHA\n")));
+    h_perm_params_case(host, "edit_files", edit_req, None);
+    let res: Vec<Str> = Vec::new(); res.push(h_s("/a/*"));
+    h_perm_params_case(host, "no_tool", h_perm_req("read", res), None);
+    let source_req: AcPermRequest =
+        h_tool_req("grep", h_input1("pattern", "x"), "grep");
+    source_req.source = Some(AcPermSource {
+        message_id: h_s("m1"), id: h_s("call_9"),
+    });
+    h_perm_params_case(host, "source", source_req, None);
+    h_perm_params_case(host, "child",
+        h_tool_req("read", h_input1("path", "a.txt"), "read"),
+        Some(h_child()));
+    let res2: Vec<Str> = Vec::new(); res2.push(h_s("/x"));
+    h_perm_params_case(host, "child_no_tool", h_perm_req("edit", res2),
+                       Some(h_child_notitle()));
+    h_perm_params_case(host, "input_nonobj",
+        h_tool_req("custom", Some(h_ms("raw")), "custom"), None);
+}
+fn h_tool_case(name: string, tool: string, input: Option<AcMsgJson>) {
+    let name_str: Str = h_s(name);
+    let tool_str: Str = h_s(tool);
+    h_out(ac_cat(h_s("tool_title."), name_str),
+        match ac_tool_title(tool_str, input) {
+            Some(v) => { v }, None => { h_s("<none>") }
+        });
+    h_out_jsons(ac_cat(h_s("tool_locations."), name_str),
+        ac_tool_locations(h_fixture(), tool_str, input));
+    h_out_json(ac_cat(h_s("raw_input."), name_str),
+        ac_raw_input_json(h_fixture(), tool_str, input));
+    h_out_json(ac_cat(h_s("pending."), name_str),
+        ac_pending_tool_call(h_fixture(), h_s("t1"), tool_str, input));
+    h_out_json(ac_cat(h_s("running."), name_str),
+        ac_running_tool_update(h_fixture(), h_s("t1"), tool_str, input));
+}
+fn h_tool_cases() {
+    h_tool_case("shell", "bash", h_input1("command", "make"));
+    h_tool_case("shell_cmd", "bash", h_input1("cmd", "make"));
+    h_tool_case("shell_none", "bash", None);
+    h_tool_case("read", "read", h_input1("path", "a.txt"));
+    h_tool_case("custom", "custom", Some(AcMsgJson::MInt(5)));
+    let texts: Vec<Str> = Vec::new();
+    texts.push(h_s(""));
+    texts.push(h_s("plain"));
+    texts.push(h_s("{\"content\":\"page\",\"type\":\"text-page\"}"));
+    texts.push(h_s("{\"content\":\"utf\",\"encoding\":\"utf8\"}"));
+    texts.push(h_s("{\"content\":\"x\",\"type\":\"other\"}"));
+    texts.push(h_s("{\"entries\":[\"a.txt\",{\"path\":\"b.txt\"},{\"no\":1},5]}"));
+    texts.push(h_s("{\"entries\":[]}"));
+    texts.push(h_s("{bad json"));
+    texts.push(h_s("{\"content\":5,\"type\":\"text-page\"}"));
+    let i: i64 = 0;
+    while i < len(texts) {
+        h_out(ac_cat(h_s("read_display."), h_esc(texts[i])),
+            match ac_read_display_text(texts[i]) {
+                Some(v) => { v }, None => { h_s("<none>") }
+            });
+        i = i + 1;
+    }
+    let content: Vec<AcToolContent> = h_mixed_content();
+    h_out_jsons(h_s("tool_content"), ac_tool_content_json(&content));
+    h_out_json(h_s("metadata_json"),
+        match ac_metadata_json(Some(ac_msg_fields1(
+            h_mf("k", AcMsgJson::MInt(1))))) {
+            Some(v) => { v }, None => { JsonT::JNull }
+        });
+    let no_metadata: Option<JsonT> = ac_metadata_json(None);
+    h_out_bool(h_s("metadata_none"),
+ac_none_json(&no_metadata));
+    h_completed_case("read_page", "read", h_text_content_vec(
+        "{\"content\":\"page body\",\"type\":\"text-page\"}"),
+        Some(ac_msg_fields1(h_mf("exit", AcMsgJson::MInt(0)))));
+    h_completed_case("read_plain", "read",
+        h_text_content_vec("raw"), None);
+    h_completed_case("mixed", "bash", h_mixed_content(),
+        Some(Vec::new()));
+    h_completed_case("empty", "bash", Vec::new(), None);
+}
+fn h_text_content_vec(text: string) -> Vec<AcToolContent> {
+    let v: Vec<AcToolContent> = Vec::new();
+    v.push(AcToolContent::ToolText(h_s(text)));
+    return v;
+}
+fn h_mixed_content() -> Vec<AcToolContent> {
+    let content: Vec<AcToolContent> = Vec::new();
+    content.push(AcToolContent::ToolText(h_s("hello")));
+    content.push(AcToolContent::ToolFile(AcToolFile {
+        uri: h_s("data:image/png;base64,QUJD"), mime: h_s("image/png"),
+        name: None,
+    }));
+    content.push(AcToolContent::ToolFile(AcToolFile {
+        uri: h_s("data:text/plain;base64,SGk="), mime: h_s("text/plain"),
+        name: None,
+    }));
+    content.push(AcToolContent::ToolFile(AcToolFile {
+        uri: h_s("file:///a.png"), mime: h_s("image/png"),
+        name: Some(h_s("a")),
+    }));
+    content.push(AcToolContent::ToolFile(AcToolFile {
+        uri: h_s("data:image/png;base64"), mime: h_s("image/png"),
+        name: None,
+    }));
+    return content;
+}
+fn h_completed_case(name: string, tool: string,
+                    content: Vec<AcToolContent>,
+                    metadata: Option<Vec<AcMsgField>>) {
+    let name_str: Str = h_s(name);
+    let tool_str: Str = h_s(tool);
+    h_out_json(ac_cat(h_s("completed."), name_str),
+        ac_completed_tool_update(h_fixture(), h_s("t1"), tool_str,
+            h_input1("path", "a.txt"), metadata, &content));
+    h_out_json(ac_cat(h_s("error_update."), name_str),
+        ac_error_tool_update(h_fixture(), h_s("t1"), tool_str,
+            h_input1("path", "a.txt"), metadata, &content,
+            h_s("it broke")));
+}
+fn h_completed_diffs_cases(host: &AcHost) {
+    h_cd_case(host, "modified", "edit", None,
+        Some(h_msg_arr1(h_file_diff_msg("modified", "a.txt",
+            "@@ -1 +1 @@\n-OLD\n+alpha\n"))), h_cd_update(Vec::new()));
+    let existing: Vec<JsonT> = Vec::new();
+    existing.push(h_obj(ac_fields1(h_f("type", h_str("content")))));
+    h_cd_case(host, "added", "write", None,
+        Some(h_msg_arr1(h_file_diff_msg("added", "a.txt",
+            "@@ -0,0 +1 @@\n+alpha\n"))), h_cd_update(existing));
+    h_cd_case(host, "deleted", "edit", None,
+        Some(h_msg_arr1(h_file_diff_msg("deleted", "gone.txt",
+            "@@ -1 +0,0 @@\n-x\n"))), h_cd_update(Vec::new()));
+    h_cd_case(host, "missing", "edit", None,
+        Some(h_msg_arr1(h_file_diff_msg("modified", "nope.txt",
+            "@@ -1 +1 @@\n-x\n+y\n"))), h_cd_update(Vec::new()));
+    h_cd_case(host, "execute", "execute", None,
+        Some(h_msg_arr1(h_file_diff_msg("modified", "a.txt",
+            "@@ -1 +1 @@\n-OLD\n+alpha\n"))), h_cd_update(Vec::new()));
+    h_cd_case(host, "not_update", "edit", None,
+        Some(h_msg_arr1(h_file_diff_msg("modified", "a.txt",
+            "@@ -1 +1 @@\n-OLD\n+alpha\n"))),
+        h_obj(ac_fields1(h_f("sessionUpdate", h_str("tool_call")))));
+    h_cd_case(host, "no_files", "edit", None, None,
+              h_cd_update(Vec::new()));
+    let no_content: Vec<JsonTField> = Vec::new();
+    no_content.push(h_f("sessionUpdate", h_str("tool_call_update")));
+    h_cd_case(host, "no_content_field", "edit", None,
+        Some(h_msg_arr1(h_file_diff_msg("added", "a.txt", "x"))),
+        h_obj(no_content));
+    h_cd_case(host, "patch_rebuild", "apply_patch",
+        h_patch_text_input(
+            "*** Begin Patch\n*** Update File: a.txt\n@@\n-alpha\n+ALPHA\n beta\n*** End Patch"),
+        Some(h_msg_arr1(h_file_diff_msg("modified", "a.txt",
+            "@@ -1,2 +1,2 @@\n-alpha\n+ALPHA\n beta\n"))),
+        h_cd_update(Vec::new()));
+}
+fn h_cd_update(content: Vec<JsonT>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f("sessionUpdate", h_str("tool_call_update")));
+    fields.push(h_f("toolCallId", h_str("t1")));
+    fields.push(h_f("status", h_str("completed")));
+    fields.push(h_f("content", h_arr(content)));
+    return h_obj(fields);
+}
+fn h_cd_case(host: &AcHost, name: string, tool: string,
+             input: Option<AcMsgJson>, files: Option<AcMsgJson>,
+             update: JsonT) {
+    let metadata: Option<Vec<AcMsgField>> = match files {
+        Some(f) => { Some(ac_msg_fields1(AcMsgField {
+            key: h_s("files"), value: f,
+        })) },
+        None => { None }
+    };
+    h_out_json(ac_cat(h_s("completed_diffs."), h_s(name)),
+        ac_with_completed_diffs(host, h_fixture(), AcDiffSource {
+            tool_name: h_s(tool), input: input, metadata: metadata,
+        }, update));
+}
+
+fn h_replay_file_case(host: &AcHost, name: string, file: AcMsgJson) {
+    let name_str: Str = h_s(name);
+    match ac_replay_file_chunk(host, h_s("m1"), file) {
+        None => {
+            h_out(ac_cat(h_s("replay_file."), name_str), h_s("<none>"));
+        },
+        Some(chunk) => {
+            h_out_json(ac_cat(h_s("replay_file."), name_str), chunk);
+        }
+    };
+}
+fn h_file_fields(pairs: Vec<AcMsgField>) -> AcMsgJson {
+    return h_msg_obj(pairs);
+}
+fn h_replay_cases(host: &AcHost) {
+    let f1: Vec<AcMsgField> = Vec::new();
+    f1.push(h_mf("mime", h_ms("text/plain")));
+    f1.push(h_mf("name", h_ms("a.txt")));
+    let src1: Vec<AcMsgField> = Vec::new();
+    src1.push(h_mf("type", h_ms("uri")));
+    src1.push(h_mf("uri", h_ms("file:///work/a.txt")));
+    f1.push(h_mf("source", h_msg_obj(src1)));
+    h_replay_file_case(host, "uri_file", h_file_fields(f1));
+    let src2: Vec<AcMsgField> = Vec::new();
+    src2.push(h_mf("type", h_ms("uri")));
+    src2.push(h_mf("uri", h_ms("https://e.com/a")));
+    h_replay_file_case(host, "uri_https", h_file_fields(
+        ac_msg_fields1(h_mf("source", h_msg_obj(src2)))));
+    let f3: Vec<AcMsgField> = Vec::new();
+    f3.push(h_mf("mime", h_ms("image/png")));
+    f3.push(h_mf("name", h_ms("cat.png")));
+    f3.push(h_mf("data", h_ms("QUJD")));
+    h_replay_file_case(host, "data_image", h_file_fields(f3));
+    let f4: Vec<AcMsgField> = Vec::new();
+    f4.push(h_mf("mime", h_ms("text/plain")));
+    f4.push(h_mf("name", h_ms("note.txt")));
+    f4.push(h_mf("data", h_ms("aGVsbG8=")));
+    h_replay_file_case(host, "data_text", h_file_fields(f4));
+    let f5: Vec<AcMsgField> = Vec::new();
+    f5.push(h_mf("mime", h_ms("application/json")));
+    f5.push(h_mf("data", h_ms("e30=")));
+    h_replay_file_case(host, "data_json", h_file_fields(f5));
+    let f6: Vec<AcMsgField> = Vec::new();
+    f6.push(h_mf("mime", h_ms("application/pdf")));
+    f6.push(h_mf("name", h_ms("doc.pdf")));
+    f6.push(h_mf("data", h_ms("QUJD")));
+    h_replay_file_case(host, "data_blob", h_file_fields(f6));
+    let f7: Vec<AcMsgField> = Vec::new();
+    f7.push(h_mf("mime", h_ms("text/plain")));
+    f7.push(h_mf("data", h_ms("!!!")));
+    h_replay_file_case(host, "data_bad_b64", h_file_fields(f7));
+    h_replay_file_case(host, "no_fields", h_file_fields(Vec::new()));
+    h_replay_file_case(host, "non_obj", h_ms("x"));
+    let f10: Vec<AcMsgField> = Vec::new();
+    f10.push(h_mf("mime", h_ms("image/gif")));
+    f10.push(h_mf("data", h_ms("R0lH")));
+    f10.push(h_mf("source", h_msg_obj(
+        ac_msg_fields1(h_mf("type", h_ms("data"))))));
+    h_replay_file_case(host, "source_nonuri", h_file_fields(f10));
+    h_compaction_cases();
+    let messages: Vec<AcMessage> = h_history_messages();
+    let i: i64 = 0;
+    while i < len(messages) {
+        h_out_jsons(ac_cat(h_s("replay."), ac_i64_str(i)),
+            ac_replay_updates(host, false, h_fixture(), messages[i]));
+        h_out_jsons(ac_cat(h_s("replay_compact."), ac_i64_str(i)),
+            ac_replay_updates(host, true, h_fixture(), messages[i]));
+        i = i + 1;
+    }
+    h_out_int(h_s("replay_page_size"), 200);
+}
+fn h_err(type_: string, message: string) -> AcMsgError {
+    return AcMsgError {
+        type_: h_s(type_), message: h_s(message),
+        status: None, retry_after_ms: None,
+    };
+}
+fn h_compaction_case(name: string, standard: bool,
+                     status: AcCompactionStatus) {
+    h_out_jsons(ac_cat(h_s("replay_compaction."), h_s(name)),
+        ac_replay_compaction(standard, h_s("m1"), h_s("auto"), status));
+}
+fn h_compaction_cases() {
+    h_compaction_case("running", true,
+        AcCompactionStatus::Running(h_s("s")));
+    h_compaction_case("running_marker", false,
+        AcCompactionStatus::Running(h_s("s")));
+    h_compaction_case("completed", true,
+        AcCompactionStatus::Completed(h_s("sum")));
+    h_compaction_case("completed_empty", true,
+        AcCompactionStatus::Completed(h_s("")));
+    h_compaction_case("completed_marker", false,
+        AcCompactionStatus::Completed(h_s("sum")));
+    h_compaction_case("failed", true,
+        AcCompactionStatus::Failed(h_err("x", "bad")));
+    h_compaction_case("failed_aborted", true,
+        AcCompactionStatus::Failed(h_err("aborted", "stop")));
+    h_compaction_case("failed_interrupted", true,
+        AcCompactionStatus::Failed(
+            h_err("compaction.interrupted", "stop")));
+    h_compaction_case("failed_empty_msg", true,
+        AcCompactionStatus::Failed(h_err("x", "")));
+    h_compaction_case("failed_multiline", true,
+        AcCompactionStatus::Failed(
+            h_err("compaction.failed", "line1\nline2")));
+    h_compaction_case("failed_marker", false,
+        AcCompactionStatus::Failed(h_err("x", "bad")));
+}
+fn h_message(kind: i64, id: string) -> AcMessage {
+    return AcMessage {
+        kind: kind, base_id: h_s(id), base_time: 1700000000000,
+        text: h_s(""), files: None, content: Vec::new(),
+        reason: h_s(""), status: AcCompactionStatus::Running(h_s("")),
+        time_completed: None,
+    };
+}
+fn h_history_messages() -> Vec<AcMessage> {
+    let messages: Vec<AcMessage> = Vec::new();
+    let user: AcMessage = h_message(0, "msg_u1");
+    user.text = h_s("hi there");
+    let file_fields: Vec<AcMsgField> = Vec::new();
+    file_fields.push(h_mf("mime", h_ms("text/plain")));
+    file_fields.push(h_mf("name", h_ms("a.txt")));
+    file_fields.push(h_mf("data", h_ms("aGk=")));
+    let files: Vec<AcMsgJson> = Vec::new();
+    files.push(h_msg_obj(file_fields));
+    user.files = Some(files);
+    messages.push(user);
+    let assistant: AcMessage = h_message(1, "msg_a1");
+    assistant.time_completed = Some(1700000001000);
+    let content: Vec<AcAssistantContent> = Vec::new();
+    content.push(AcAssistantContent {
+        kind: 1, text: h_s("think1"), tool: None,
+    });
+    content.push(AcAssistantContent {
+        kind: 0, text: h_s("answer"), tool: None,
+    });
+    content.push(AcAssistantContent {
+        kind: 1, text: h_s("think2"), tool: None,
+    });
+    content.push(AcAssistantContent {
+        kind: 2, text: h_s(""), tool: None,
+    });
+    content.push(h_tool_content_part("call1", "read",
+        AcToolState::Completed(AcToolCompleted {
+            input: ac_msg_fields1(h_mf("path", h_ms("a.txt"))),
+            content: h_text_content_vec("alpha"),
+            metadata: Some(ac_msg_fields1(
+                h_mf("exit", AcMsgJson::MInt(0)))),
+        })));
+    content.push(h_tool_content_part("call2", "bash",
+        AcToolState::Streaming(h_s("{\"comm"))));
+    content.push(h_tool_content_part("call3", "bash",
+        AcToolState::Running(AcToolRunning {
+            input: ac_msg_fields1(h_mf("command", h_ms("ls"))),
+            metadata: Vec::new(),
+        })));
+    content.push(h_tool_content_part("call4", "grep",
+        AcToolState::Error(AcToolErrorState {
+            input: ac_msg_fields1(h_mf("pattern", h_ms("x"))),
+            error: h_err("unknown", "no match"),
+            content: None, metadata: None,
+        })));
+    assistant.content = content;
+    messages.push(assistant);
+    let system: AcMessage = h_message(2, "msg_s1");
+    system.text = h_s("sys");
+    messages.push(system);
+    let compaction: AcMessage = h_message(7, "msg_c1");
+    compaction.reason = h_s("manual");
+    compaction.status = AcCompactionStatus::Completed(h_s("done"));
+    messages.push(compaction);
+    return messages;
+}
+fn h_tool_content_part(id: string, name: string,
+                       state: AcToolState) -> AcAssistantContent {
+    return AcAssistantContent {
+        kind: 3, text: h_s(""),
+        tool: Some(AcToolPart {
+            id: h_s(id), name: h_s(name), state: state,
+        }),
+    };
+}
+fn h_catalog_full() -> AcCatalog {
+    let models: Vec<AcCatalogModel> = Vec::new();
+    let v1: Vec<Str> = Vec::new();
+    v1.push(h_s("low")); v1.push(h_s("high_x"));
+    models.push(AcCatalogModel {
+        provider_id: h_s("prov-b"), provider_name: h_s("B Prov"),
+        model_id: h_s("m2"), model_name: h_s("Model Two"), variants: v1,
+    });
+    let v2: Vec<Str> = Vec::new();
+    v2.push(h_s("default")); v2.push(h_s("max"));
+    models.push(AcCatalogModel {
+        provider_id: h_s("prov-a"), provider_name: h_s("A Prov"),
+        model_id: h_s("m1"), model_name: h_s("Model One"), variants: v2,
+    });
+    models.push(AcCatalogModel {
+        provider_id: h_s("prov-a"), provider_name: h_s("A Prov"),
+        model_id: h_s("m0"), model_name: h_s("Aardvark"),
+        variants: Vec::new(),
+    });
+    let modes: Vec<AcCatalogMode> = Vec::new();
+    modes.push(AcCatalogMode {
+        mode_id: h_s("build"), mode_name: h_s("Build"),
+        mode_description: Some(h_s("Build it")),
+    });
+    modes.push(AcCatalogMode {
+        mode_id: h_s("plan"), mode_name: h_s("Plan"),
+        mode_description: Some(h_s("")),
+    });
+    modes.push(AcCatalogMode {
+        mode_id: h_s("chat"), mode_name: h_s("Chat"),
+        mode_description: None,
+    });
+    let commands: Vec<AcPair> = Vec::new();
+    commands.push(AcPair { first: h_s("init"), second: h_s("Init project") });
+    let skills: Vec<AcPair> = Vec::new();
+    skills.push(AcPair { first: h_s("review"), second: h_s("Review code") });
+    return AcCatalog {
+        models: models, modes: modes,
+        default_model: Some(AcPair {
+            first: h_s("prov-a"), second: h_s("m1"),
+        }),
+        default_mode: Some(h_s("plan")),
+        commands: commands, skills: skills,
+    };
+}
+fn h_make_server(catalog: AcCatalog, catalog_for: bool) -> AcServer {
+    let server: AcServer =
+        ac_create_server(h_host(), h_s("1.2.3"), catalog, catalog_for);
+    server.poll_spacing_bits = f64_to_bits(0.001);
+    server.poll_budget_bits = f64_to_bits(0.01);
+    server.steer_accept_text = Some(h_s("steer-ok"));
+    let rules: Vec<AcTurnRule> = Vec::new();
+    rules.push(AcTurnRule { match_text: h_s("emit2"), action: 1 });
+    rules.push(AcTurnRule { match_text: h_s("fail"), action: 2 });
+    rules.push(AcTurnRule { match_text: h_s("cancelme"), action: 3 });
+    rules.push(AcTurnRule { match_text: h_s("elicit"), action: 4 });
+    rules.push(AcTurnRule { match_text: h_s("perm"), action: 5 });
+    rules.push(AcTurnRule { match_text: h_s("child"), action: 6 });
+    server.turn_rules = rules;
+    return server;
+}
+fn h_seed(server: AcServer, id: string, directory: Str,
+          title: Option<Str>, parent_id: Option<Str>,
+          agent: Option<Str>, model: Option<AcModelRef>,
+          messages: Vec<AcMessage>) {
+    server.sessions.push(AcSession {
+        id: h_s(id), parent_id: parent_id, project_id: h_s("global"),
+        agent: agent, model: model, title: title, directory: directory,
+        workspace_id: None, subpath: None, metadata: None,
+        permissions: None, fork_session_id: None,
+        fork_boundary_type: h_s(""), fork_boundary_message_id: h_s(""),
+        time_created: 1700000000000, time_updated: 1700000005000,
+        messages: messages,
+    });
+}
+fn h_req(id: JsonT, method: string, params: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f("jsonrpc", h_str("2.0")));
+    fields.push(h_f("id", id));
+    fields.push(h_f("method", h_str(method)));
+    fields.push(h_f("params", params));
+    return h_obj(fields);
+}
+fn h_handle_out(name: Str, server: AcServer, message: JsonT) {
+    h_out_jsons(name, ac_handle(server, message));
+}
+fn h_params1(name: string, value: JsonT) -> JsonT {
+    return h_obj(ac_fields1(h_f(name, value)));
+}
+fn h_params2(n1: string, v1: JsonT, n2: string, v2: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f(n1, v1));
+    fields.push(h_f(n2, v2));
+    return h_obj(fields);
+}
+
+fn h_full_capabilities() -> JsonT {
+    let elicitation: Vec<JsonTField> = Vec::new();
+    elicitation.push(h_f("form", h_obj(Vec::new())));
+    let roots: Vec<JsonTField> = Vec::new();
+    roots.push(h_f("listChanged", JsonT::JBool(true)));
+    let fs_fields: Vec<JsonTField> = Vec::new();
+    fs_fields.push(h_f("readTextFile", JsonT::JBool(true)));
+    fs_fields.push(h_f("writeTextFile", JsonT::JBool(false)));
+    let terminal_fields: Vec<JsonTField> = Vec::new();
+    terminal_fields.push(h_f("output", JsonT::JBool(true)));
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f("elicitation", h_obj(elicitation)));
+    fields.push(h_f("roots", h_obj(roots)));
+    fields.push(h_f("fs", h_obj(fs_fields)));
+    fields.push(h_f("terminal", h_obj(terminal_fields)));
+    return h_obj(fields);
+}
+fn h_initialize_req(id: i64) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f("protocolVersion", h_num(1)));
+    fields.push(h_f("clientCapabilities", h_full_capabilities()));
+    return h_req(h_num(id), "initialize", h_obj(fields));
+}
+fn h_prompt_params(session_id: string, text: string) -> JsonT {
+    return h_params2("sessionId", h_str(session_id),
+                     "prompt", h_arr(h_vec1(h_text_block(text))));
+}
+fn h_server_scenarios() {
+    let server: AcServer = h_make_server(h_catalog_full(), false);
+    let seed_messages: Vec<AcMessage> = h_history_messages();
+    h_seed(server, "ses_seed1", h_fixture(), Some(h_s("Seeded")), None,
+           Some(h_s("build")), Some(AcModelRef {
+               id: h_s("m1"), provider_id: h_s("prov-a"), variant: None,
+           }), seed_messages);
+    h_seed(server, "ses_child1", h_fixture(), Some(h_s("Kid")),
+           Some(h_s("ses_seed1")), None, None, Vec::new());
+    h_handle_out(h_s("server.initialize"), server, h_initialize_req(1));
+    h_handle_out(h_s("server.auth"), server,
+        h_req(h_num(2), "authenticate",
+              h_params1("methodId", h_str("opencode-login"))));
+    h_handle_out(h_s("server.unknown"), server,
+        h_req(h_num(3), "nope/method", h_obj(Vec::new())));
+    let no_method: Vec<JsonTField> = Vec::new();
+    no_method.push(h_f("id", h_num(4)));
+    h_handle_out(h_s("server.no_method"), server, h_obj(no_method));
+    let notif: Vec<JsonTField> = Vec::new();
+    notif.push(h_f("method", h_str("session/update")));
+    notif.push(h_f("params", h_obj(Vec::new())));
+    h_handle_out(h_s("server.notif_ignored"), server, h_obj(notif));
+    let cancel_notif: Vec<JsonTField> = Vec::new();
+    cancel_notif.push(h_f("method", h_str("session/cancel")));
+    cancel_notif.push(h_f("params",
+        h_params1("sessionId", h_str("ses_seed1"))));
+    h_handle_out(h_s("server.cancel_notif"), server, h_obj(cancel_notif));
+    let new_params: Vec<JsonTField> = Vec::new();
+    new_params.push(h_f("cwd", h_str("/tmp/acp_fixture")));
+    new_params.push(h_f("additionalDirectories",
+        h_arr(h_vec1(h_str("/tmp/acp_fixture/sub")))));
+    let mcp_fields: Vec<JsonTField> = Vec::new();
+    mcp_fields.push(h_f("type", h_str("http")));
+    mcp_fields.push(h_f("name", h_str("x")));
+    mcp_fields.push(h_f("url", h_str("http://e")));
+    new_params.push(h_f("mcpServers", h_arr(h_vec1(h_obj(mcp_fields)))));
+    h_handle_out(h_s("server.new"), server,
+        h_req(h_num(5), "session/new", h_obj(new_params)));
+    h_handle_out(h_s("server.new_bad_cwd"), server,
+        h_req(h_num(6), "session/new",
+              h_params1("cwd", h_str("/nope"))));
+    let bad_mcp: Vec<JsonTField> = Vec::new();
+    bad_mcp.push(h_f("cwd", h_str("/tmp/acp_fixture")));
+    let bad_server: Vec<JsonTField> = Vec::new();
+    bad_server.push(h_f("type", h_str("stdio")));
+    bad_server.push(h_f("name", h_str("y")));
+    bad_mcp.push(h_f("mcpServers", h_arr(h_vec1(h_obj(bad_server)))));
+    h_handle_out(h_s("server.new_bad_mcp"), server,
+        h_req(h_num(7), "session/new", h_obj(bad_mcp)));
+    h_server_scenarios2(server);
+}
+fn h_load_params(session_id: string) -> JsonT {
+    return h_params2("sessionId", h_str(session_id),
+                     "cwd", h_str("/tmp/acp_fixture"));
+}
+fn h_list_params(cwd: Option<string>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    match cwd {
+        Some(c) => { fields.push(h_f("cwd", h_str(c))); }, None => {}
+    };
+    return h_obj(fields);
+}
+fn h_server_scenarios2(server: AcServer) {
+    h_handle_out(h_s("server.load"), server,
+        h_req(h_num(8), "session/load", h_load_params("ses_seed1")));
+    h_handle_out(h_s("server.load_missing"), server,
+        h_req(h_num(9), "session/load", h_load_params("ses_nope")));
+    h_handle_out(h_s("server.load_bad_id"), server,
+        h_req(h_num(10), "session/load",
+              h_params2("sessionId", h_num(5),
+                        "cwd", h_str("/tmp/acp_fixture"))));
+    h_handle_out(h_s("server.load_mismatch"), server,
+        h_req(h_num(11), "session/load",
+              h_params2("sessionId", h_str("ses_seed1"),
+                        "cwd", h_str("/tmp/acp_fixture/sub"))));
+    h_handle_out(h_s("server.resume"), server,
+        h_req(h_num(12), "session/resume", h_load_params("ses_seed1")));
+    h_handle_out(h_s("server.list"), server,
+        h_req(h_num(13), "session/list", h_list_params(None)));
+    h_handle_out(h_s("server.list_cwd"), server,
+        h_req(h_num(14), "session/list",
+              h_list_params(Some("/tmp/acp_fixture"))));
+    h_handle_out(h_s("server.list_bad_cwd"), server,
+        h_req(h_num(15), "session/list",
+              h_list_params(Some("/nope"))));
+    h_handle_out(h_s("server.set_mode"), server,
+        h_req(h_num(16), "session/set_mode",
+              h_params2("sessionId", h_str("ses_seed1"),
+                        "modeId", h_str("chat"))));
+    h_handle_out(h_s("server.set_mode_unknown"), server,
+        h_req(h_num(17), "session/set_mode",
+              h_params2("sessionId", h_str("ses_seed1"),
+                        "modeId", h_str("nope"))));
+    h_handle_out(h_s("server.set_mode_missing"), server,
+        h_req(h_num(18), "session/set_mode",
+              h_params2("sessionId", h_str("ses_nope"),
+                        "modeId", h_str("chat"))));
+    h_handle_out(h_s("server.set_mode_no_id"), server,
+        h_req(h_num(19), "session/set_mode",
+              h_params1("modeId", h_str("chat"))));
+    h_set_config(server, 20, "model", "prov-b/m2/high_x");
+    h_set_config(server, 21, "model", "prov-b/m2/bogus");
+    h_set_config(server, 22, "model", "prov-b/m2");
+    h_set_config(server, 23, "model", "prov-a/m0");
+    h_set_config(server, 24, "effort", "max");
+    h_set_config(server, 25, "effort", "bogus");
+    h_set_config(server, 26, "effort", "default");
+    h_set_config(server, 27, "mode", "plan");
+    h_set_config(server, 28, "mode", "bogus");
+    h_set_config(server, 29, "unknown_option", "x");
+    h_set_config(server, 30, "model", "badformat");
+    h_set_config(server, 31, "model", "prov-a/m1/default");
+    h_handle_out(h_s("server.set_config_nonstring"), server,
+        h_req(h_num(32), "session/set_config_option",
+              h_params3("sessionId", h_str("ses_seed1"),
+                        "configId", h_str("mode"),
+                        "value", h_num(5))));
+    h_server_scenarios3(server);
+}
+fn h_params3(n1: string, v1: JsonT, n2: string, v2: JsonT,
+             n3: string, v3: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_f(n1, v1));
+    fields.push(h_f(n2, v2));
+    fields.push(h_f(n3, v3));
+    return h_obj(fields);
+}
+fn h_set_config(server: AcServer, id: i64, config_id: string,
+                value: string) {
+    let config_id_str: Str = h_s(config_id);
+    let value_str: Str = h_s(value);
+    h_handle_out(ac_cat3(h_s("server.set_config."),
+                         config_id_str, ac_cat(h_s("."), value_str)),
+        server, h_req(h_num(id), "session/set_config_option",
+            h_params3("sessionId", h_str("ses_seed1"),
+                      "configId", JsonT::JString(config_id_str),
+                      "value", JsonT::JString(value_str))));
+}
+fn h_server_scenarios3(server: AcServer) {
+    h_handle_out(h_s("server.prompt_echo"), server,
+        h_req(h_num(40), "session/prompt",
+              h_prompt_params("ses_seed1", "echo me")));
+    h_handle_out(h_s("server.prompt_emit"), server,
+        h_req(h_num(41), "session/prompt",
+              h_prompt_params("ses_seed1", "emit2")));
+    h_handle_out(h_s("server.prompt_fail"), server,
+        h_req(h_num(42), "session/prompt",
+              h_prompt_params("ses_seed1", "fail")));
+    h_handle_out(h_s("server.prompt_cancel"), server,
+        h_req(h_num(43), "session/prompt",
+              h_prompt_params("ses_seed1", "cancelme")));
+    h_handle_out(h_s("server.prompt_child"), server,
+        h_req(h_num(44), "session/prompt",
+              h_prompt_params("ses_seed1", "child")));
+    h_handle_out(h_s("server.prompt_unattached"), server,
+        h_req(h_num(45), "session/prompt",
+              h_prompt_params("ses_nope", "hi")));
+    let bad_image: Vec<JsonTField> = Vec::new();
+    bad_image.push(h_f("type", h_str("image")));
+    h_handle_out(h_s("server.prompt_bad_image"), server,
+        h_req(h_num(46), "session/prompt",
+              h_params2("sessionId", h_str("ses_seed1"),
+                        "prompt", h_arr(h_vec1(h_obj(bad_image))))));
+    h_handle_out(h_s("server.steer_ok"), server,
+        h_req(h_num(47), "opencode/steer",
+              h_prompt_params("ses_seed1", "steer-ok")));
+    h_handle_out(h_s("server.steer_no"), server,
+        h_req(h_num(48), "opencode/steer",
+              h_prompt_params("ses_seed1", "steer-no")));
+    h_handle_out(h_s("server.steer_bad"), server,
+        h_req(h_num(49), "opencode/steer",
+              h_params2("sessionId", h_str("ses_seed1"),
+                        "prompt", h_str("x"))));
+    h_handle_out(h_s("server.fork"), server,
+        h_req(h_num(50), "session/fork", h_load_params("ses_seed1")));
+    h_handle_out(h_s("server.list_after_fork"), server,
+        h_req(h_num(51), "session/list", h_list_params(None)));
+    h_handle_out(h_s("server.close"), server,
+        h_req(h_num(52), "session/close",
+              h_params1("sessionId", h_str("ses_seed1"))));
+    h_handle_out(h_s("server.close_again"), server,
+        h_req(h_num(53), "session/close",
+              h_params1("sessionId", h_str("ses_seed1"))));
+    h_handle_out(h_s("server.delete_child"), server,
+        h_req(h_num(54), "session/delete",
+              h_params1("sessionId", h_str("ses_child1"))));
+    h_handle_out(h_s("server.delete_missing"), server,
+        h_req(h_num(55), "session/delete",
+              h_params1("sessionId", h_str("ses_nope"))));
+    h_handle_out(h_s("server.list_final"), server,
+        h_req(h_num(56), "session/list", h_list_params(None)));
+    h_out(h_s("server.persist_log"), ac_join(h_s(","), &server.persist_log));
+    h_out(h_s("server.cancel_log"), ac_join(h_s(","), &server.cancel_log));
+    h_handle_out(h_s("server.elicit_no_channel"), server,
+        h_req(h_num(57), "session/prompt",
+              h_prompt_params("ses_seed1", "elicit")));
+    h_handle_out(h_s("server.perm_no_channel"), server,
+        h_req(h_num(58), "session/prompt",
+              h_prompt_params("ses_seed1", "perm")));
+    h_perm_reply_cases(server);
+    h_handle_line_cases(server);
+}
+fn h_perm_reply_str(code: i64) -> Str {
+    if code == 0 { return h_s("once"); };
+    if code == 1 { return h_s("always"); };
+    return h_s("reject");
+}
+fn h_perm_reply_case(name: string, response: JsonT) {
+    h_out(ac_cat(h_s("perm_reply."), h_s(name)),
+          h_perm_reply_str(ac_permission_reply_of_response(&response)));
+}
+fn h_outcome_response(kind: string, option_id: Option<string>) -> JsonT {
+    let outcome: Vec<JsonTField> = Vec::new();
+    outcome.push(h_f("outcome", h_str(kind)));
+    match option_id {
+        Some(id) => { outcome.push(h_f("optionId", h_str(id))); },
+        None => {}
+    };
+    return h_obj(ac_fields1(h_f("outcome", h_obj(outcome))));
+}
+fn h_perm_reply_cases(server: AcServer) {
+    h_perm_reply_case("once",
+        h_outcome_response("selected", Some("once")));
+    h_perm_reply_case("always",
+        h_outcome_response("selected", Some("always")));
+    h_perm_reply_case("reject",
+        h_outcome_response("selected", Some("reject")));
+    h_perm_reply_case("cancelled",
+        h_outcome_response("cancelled", None));
+    h_perm_reply_case("empty", h_obj(Vec::new()));
+}
+fn h_handle_line_cases(server: AcServer) {
+    h_out_jsons(h_s("line.ping"), ac_handle_line(server,
+        h_s("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"authenticate\",\"params\":{\"methodId\":\"opencode-login\"}}")));
+    h_out_jsons(h_s("line.bad"), ac_handle_line(server, h_s("{nope")));
+    h_out_jsons(h_s("line.array"), ac_handle_line(server, h_s("[1]")));
+    h_out_jsons(h_s("line.empty"), ac_handle_line(server, h_s("")));
+    h_out_jsons(h_s("line.spaces"), ac_handle_line(server, h_s("   ")));
+}
+
+fn h_catalog_empty() -> AcCatalog {
+    return AcCatalog {
+        models: Vec::new(), modes: Vec::new(),
+        default_model: None, default_mode: None,
+        commands: Vec::new(), skills: Vec::new(),
+    };
+}
+fn h_catalog_p9() -> AcCatalog {
+    let models: Vec<AcCatalogModel> = Vec::new();
+    models.push(AcCatalogModel {
+        provider_id: h_s("p9"), provider_name: h_s("P Nine"),
+        model_id: h_s("m9"), model_name: h_s("Model Nine"),
+        variants: Vec::new(),
+    });
+    return AcCatalog {
+        models: models, modes: Vec::new(),
+        default_model: Some(AcPair { first: h_s("p9"), second: h_s("m9") }),
+        default_mode: None, commands: Vec::new(), skills: Vec::new(),
+    };
+}
+fn h_catalog_scenarios() {
+    let server: AcServer = h_make_server(h_catalog_full(), true);
+    let script: Vec<AcCatalogResult> = Vec::new();
+    script.push(AcCatalogResult::Ok(h_catalog_empty()));
+    script.push(AcCatalogResult::Ok(h_catalog_full()));
+    script.push(AcCatalogResult::Err(
+        ac_service_failure0(h_s("catalog down"))));
+    script.push(AcCatalogResult::Ok(h_catalog_p9()));
+    server.catalog_script = script;
+    let no_msgs1: Vec<AcMessage> = Vec::new();
+    h_seed(server, "ses_cat1", h_fixture(), Some(h_s("Cat")), None,
+           Some(h_s("build")), None, no_msgs1);
+    h_handle_out(h_s("catalog.new_poll"), server,
+        h_req(h_num(1), "session/new",
+              h_params1("cwd", h_str("/tmp/acp_fixture"))));
+    h_out_int(h_s("catalog.calls_1"), len(server.catalog_calls));
+    h_handle_out(h_s("catalog.load_cached"), server,
+        h_req(h_num(2), "session/load", h_load_params("ses_cat1")));
+    h_out_int(h_s("catalog.calls_2"), len(server.catalog_calls));
+    h_handle_out(h_s("catalog.set_mode_reload_fail"), server,
+        h_req(h_num(3), "session/set_mode",
+              h_params2("sessionId", h_str("ses_cat1"),
+                        "modeId", h_str("chat"))));
+    h_out_int(h_s("catalog.calls_3"), len(server.catalog_calls));
+    h_handle_out(h_s("catalog.set_config_reload"), server,
+        h_req(h_num(4), "session/set_config_option",
+              h_params3("sessionId", h_str("ses_cat1"),
+                        "configId", h_str("model"),
+                        "value", h_str("p9/m9"))));
+    h_out_int(h_s("catalog.calls_4"), len(server.catalog_calls));
+    let down: AcServer = h_make_server(h_catalog_full(), true);
+    let down_script: Vec<AcCatalogResult> = Vec::new();
+    down_script.push(AcCatalogResult::Err(ac_catalog_not_ready(0)));
+    down.catalog_script = down_script;
+    h_handle_out(h_s("catalog_not_ready.new"), down,
+        h_req(h_num(1), "session/new",
+              h_params1("cwd", h_str("/tmp/acp_fixture"))));
+    h_handle_out(h_s("catalog_not_ready.list_empty"), down,
+        h_req(h_num(2), "session/list", h_list_params(None)));
+    h_plain_scenarios();
+}
+fn h_plain_scenarios() {
+    let server: AcServer = h_make_server(h_catalog_empty(), false);
+    let cfg_script: Vec<JsonT> = Vec::new();
+    cfg_script.push(h_params2("id", h_str("custom"),
+                              "type", h_str("select")));
+    server.config_options_script = cfg_script;
+    let no_msgs2: Vec<AcMessage> = Vec::new();
+    h_seed(server, "ses_plain", h_fixture(), None, None, None, None,
+           no_msgs2);
+    h_handle_out(h_s("plain.new"), server,
+        h_req(h_num(1), "session/new",
+              h_params1("cwd", h_str("/tmp/acp_fixture"))));
+    h_handle_out(h_s("plain.load"), server,
+        h_req(h_num(2), "session/load", h_load_params("ses_plain")));
+    h_handle_out(h_s("plain.set_mode_any"), server,
+        h_req(h_num(3), "session/set_mode",
+              h_params2("sessionId", h_str("ses_plain"),
+                        "modeId", h_str("anything"))));
+    h_handle_out(h_s("plain.set_config_any"), server,
+        h_req(h_num(4), "session/set_config_option",
+              h_params3("sessionId", h_str("ses_plain"),
+                        "configId", h_str("model"),
+                        "value", h_str("x/y"))));
+    h_handle_out(h_s("plain.prompt"), server,
+        h_req(h_num(5), "session/prompt",
+              h_prompt_params("ses_plain", "hi")));
+    h_db_scenarios();
+}
+fn h_db_scenarios() {
+    let server: AcServer = h_make_server(h_catalog_full(), false);
+    server.db = true;
+    let seqs: Vec<AcSeq> = Vec::new();
+    seqs.push(AcSeq {
+        session_id: h_s("ses_db1"), message_id: h_s("msg_c1"), seq: 42,
+    });
+    server.db_seqs = seqs;
+    let user: AcMessage = h_message(0, "msg_u1");
+    user.text = h_s("first");
+    let compaction: AcMessage = h_message(7, "msg_c1");
+    compaction.reason = h_s("auto");
+    compaction.status = AcCompactionStatus::Completed(h_s("s"));
+    let messages: Vec<AcMessage> = Vec::new();
+    messages.push(user);
+    messages.push(compaction);
+    h_seed(server, "ses_db1", h_fixture(),
+           Some(h_s("Work (fork #2)")), None, None, None, messages);
+    h_handle_out(h_s("db.fork"), server,
+        h_req(h_num(1), "session/fork", h_load_params("ses_db1")));
+    h_out(h_s("db.repl_log"), ac_join(h_s(","), &server.repl_log));
+    h_handle_out(h_s("db.list"), server,
+        h_req(h_num(2), "session/list", h_list_params(None)));
+    h_handle_out(h_s("db.new"), server,
+        h_req(h_num(3), "session/new",
+              h_params1("cwd", h_str("/tmp/acp_fixture"))));
+    h_handle_out(h_s("db.close_new"), server,
+        h_req(h_num(4), "session/close",
+              h_params1("sessionId", h_str("ses_gen1"))));
+    h_handle_out(h_s("db.list_after_close"), server,
+        h_req(h_num(5), "session/list", h_list_params(None)));
+    h_out(h_s("iso.1700000000123"), ac_iso_of_ms(1700000000123));
+    h_out(h_s("iso.zero"), ac_iso_of_ms(0));
+    h_out(h_s("iso.negative"), ac_iso_of_ms(0 - 1));
+    h_stdio_scenarios();
+}
+fn h_stdio_scenarios() {
+    let server: AcServer = h_make_server(h_catalog_full(), false);
+    let no_msgs3: Vec<AcMessage> = Vec::new();
+    h_seed(server, "ses_stdio", h_fixture(), None, None, None, None,
+           no_msgs3);
+    let input: Vec<Str> = Vec::new();
+    input.push(h_s("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientCapabilities\":{\"elicitation\":{\"form\":{}}}}}"));
+    input.push(h_s("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{\"sessionId\":\"ses_stdio\",\"cwd\":\"/tmp/acp_fixture\"}}"));
+    input.push(h_s("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"ses_stdio\",\"prompt\":[{\"type\":\"text\",\"text\":\"elicit\"}]}}"));
+    input.push(h_s("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"action\":\"accept\"}}"));
+    input.push(h_s("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"ses_stdio\",\"prompt\":[{\"type\":\"text\",\"text\":\"perm\"}]}}"));
+    input.push(h_s("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"always\"}}}}"));
+    input.push(h_s("{bad line"));
+    input.push(h_s("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"authenticate\",\"params\":{\"methodId\":\"opencode-login\"}}"));
+    let wire: Vec<JsonT> = ac_serve_stdio(server, input);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(wire) {
+        out.push(json_t_to_string(json_t_clone(&wire[i])));
+        i = i + 1;
+    }
+    let sorted: Vec<Str> = Vec::new();
+    let i2: i64 = 0;
+    while i2 < len(out) { sorted.push(out[i2]); i2 = i2 + 1; }
+    let j: i64 = 1;
+    while j < len(sorted) {
+        let key: Str = sorted[j];
+        let k: i64 = j - 1;
+        while k >= 0 && ac_str_gt(sorted[k], key) {
+            sorted[k + 1] = sorted[k];
+            k = k - 1;
+        }
+        sorted[k + 1] = key;
+        j = j + 1;
+    }
+    let m: i64 = 0;
+    while m < len(sorted) {
+        h_out_raw(ac_cat(h_s("stdio."), ac_i64_str(m)), h_esc(sorted[m]));
+        m = m + 1;
+    }
+    h_out_bool(h_s("stdio.request_client_cleared"),
+               server.request_client_mode == 0);
+    h_out_bool(h_s("stdio.background_cleared"),
+               server.background_write == false);
+}
+fn ac_str_gt(a: Str, b: Str) -> bool {
+    let i: i64 = 0;
+    while i < ac_len(a) && i < ac_len(b) {
+        if ac_byte(a, i) != ac_byte(b, i) { return ac_byte(a, i) > ac_byte(b, i); }
+        i = i + 1;
+    }
+    return ac_len(a) > ac_len(b);
+}
+fn h_run_pure() {
+    let host: AcHost = h_host();
+    h_pure1();
+    h_pure2();
+    h_pure3();
+    h_prompt_cases(&host);
+    h_notify_cases();
+}
+fn h_run_tool() {
+    let host: AcHost = h_host();
+    h_perm_cases(&host);
+    h_patch_cases();
+    h_decode_cases();
+    h_preview_cases(&host);
+    h_title_cases();
+    h_location_cases();
+    h_child_cases();
+    h_perm_params_cases(&host);
+    h_tool_cases();
+    h_completed_diffs_cases(&host);
+    h_replay_cases(&host);
+}
+fn main() {
+    h_run_pure();
+    h_run_tool();
+    h_server_scenarios();
+    h_catalog_scenarios();
+}

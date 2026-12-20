@@ -1,0 +1,1756 @@
+// Differential harness for the tui_input crate. Mirrors
+// tui_input_oracle.ml scenario for scenario: the oracle runs
+// the real lib/tui_input.ml + real lib/fuzzy.ml against the
+// verbatim Tui_util stub face; here host surfaces (env, editor
+// process, temp file) are scripted into TiEditorHost.
+@import "../src/tui_input.sla"
+
+fn h_s(s: string) -> Str { return str_from_string(s); }
+
+fn h_esc(s: Str) -> Str {
+    let digits: Str = h_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < ti_len(s) {
+        let c: i64 = ti_byte(s, i);
+        if c == 34 { out.push(92 as u8); out.push(34 as u8); }
+        else if c == 92 { out.push(92 as u8); out.push(92 as u8); }
+        else if c == 10 { out.push(92 as u8); out.push(110 as u8); }
+        else if c == 13 { out.push(92 as u8); out.push(114 as u8); }
+        else if c == 9 { out.push(92 as u8); out.push(116 as u8); }
+        else if c >= 32 && c <= 126 { out.push(c as u8); }
+        else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            out.push(ti_byte(digits, c >> 4) as u8);
+            out.push(ti_byte(digits, c & 15) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_out(name: Str, value: Str) {
+    str_println(ti_cat3(name, h_s(" ["), ti_cat3(h_esc(value), h_s("]"), h_s(""))));
+}
+
+fn h_out_raw(name: Str, value: Str) {
+    str_println(ti_cat3(name, h_s(" "), value));
+}
+
+fn h_out_int(name: Str, v: i64) { h_out_raw(name, ti_i64_str(v)); }
+
+fn h_out_bool(name: Str, v: bool) {
+    if v { h_out_raw(name, h_s("true")); } else { h_out_raw(name, h_s("false")); };
+}
+
+fn h_out_opt(name: Str, v: Option<Str>) {
+    match v {
+        Option::Some(s) => { h_out(name, ti_cat(h_s("some:"), s)); },
+        Option::None => { h_out(name, h_s("none")); },
+    };
+}
+
+fn h_out_opt_int(name: Str, v: Option<i64>) {
+    match v {
+        Option::Some(n) => {
+            h_out_raw(name, ti_cat(h_s("some:"), ti_i64_str(n)));
+        },
+        Option::None => { h_out_raw(name, h_s("none")); },
+    };
+}
+
+fn h_u64_str(v: u64) -> Str {
+    if v == 0 { return h_s("0"); };
+    let digits: Vec<u8> = Vec::new();
+    let n: u64 = v;
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_hex_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    return c - 55;
+}
+
+fn h_unhex(hex: string) -> Str {
+    let s: Str = h_s(hex);
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i + 1 < ti_len(s) {
+        out.push((h_hex_digit(ti_byte(s, i)) * 16
+            + h_hex_digit(ti_byte(s, i + 1))) as u8);
+        i = i + 2;
+    }
+    return str_from_vec(out);
+}
+
+fn h_mode_s(mode: i64) -> Str {
+    if mode == 1 { return h_s("shell"); };
+    return h_s("normal");
+}
+
+fn h_mention_kind_s(kind: i64) -> Str {
+    if kind == 0 { return h_s("file"); };
+    if kind == 1 { return h_s("agent"); };
+    if kind == 2 { return h_s("skill"); };
+    return h_s("reference");
+}
+
+fn h_option_kind_s(kind: i64) -> Str {
+    if kind == 0 { return h_s("ofile"); };
+    if kind == 1 { return h_s("oagent"); };
+    if kind == 2 { return h_s("oskill"); };
+    if kind == 3 { return h_s("oreference"); };
+    return h_s("ocommand");
+}
+
+fn h_dump_pasted(name: Str, p: &TiPasted) {
+    h_out(ti_cat(name, h_s(".text")), p.text);
+    h_out(ti_cat(name, h_s(".label")), p.label);
+    h_out_int(ti_cat(name, h_s(".start")), p.start);
+    h_out_int(ti_cat(name, h_s(".stop")), p.stop);
+}
+
+fn h_dump_mention(name: Str, m: &TiMention) {
+    h_out_raw(ti_cat(name, h_s(".kind")), h_mention_kind_s(m.kind));
+    h_out(ti_cat(name, h_s(".name")), m.name);
+    h_out_int(ti_cat(name, h_s(".start")), m.start);
+    h_out_int(ti_cat(name, h_s(".stop")), m.stop);
+    h_out(ti_cat(name, h_s(".text")), m.text);
+}
+
+fn h_dump_file(name: Str, f: &TiFileChip) {
+    h_out(ti_cat(name, h_s(".uri")), f.uri);
+    h_out_opt(ti_cat(name, h_s(".name")), ti_clone_opt_str(f.name));
+    h_out_opt(ti_cat(name, h_s(".path")), ti_clone_opt_str(f.path));
+    h_out(ti_cat(name, h_s(".label")), f.label);
+    h_out_int(ti_cat(name, h_s(".start")), f.start);
+    h_out_int(ti_cat(name, h_s(".stop")), f.stop);
+}
+
+fn h_at(name: Str, i: i64) -> Str {
+    return ti_cat3(name, h_s("["), ti_cat3(ti_i64_str(i), h_s("]"), h_s("")));
+}
+
+fn h_dump_entry(name: Str, e: &TiHistoryEntry) {
+    h_out(ti_cat(name, h_s(".text")), e.text);
+    h_out_raw(ti_cat(name, h_s(".mode")), h_mode_s(e.mode));
+    h_out_int(ti_cat(name, h_s(".pasted.count")), len(e.pasted));
+    let i: i64 = 0;
+    while i < len(e.pasted) {
+        h_dump_pasted(h_at(ti_cat(name, h_s(".pasted")), i), &e.pasted[i]);
+        i = i + 1;
+    }
+    h_out_int(ti_cat(name, h_s(".mentions.count")), len(e.mentions));
+    i = 0;
+    while i < len(e.mentions) {
+        h_dump_mention(h_at(ti_cat(name, h_s(".mentions")), i), &e.mentions[i]);
+        i = i + 1;
+    }
+    h_out_int(ti_cat(name, h_s(".files.count")), len(e.files));
+    i = 0;
+    while i < len(e.files) {
+        h_dump_file(h_at(ti_cat(name, h_s(".files")), i), &e.files[i]);
+        i = i + 1;
+    }
+}
+
+fn h_dump_option(name: Str, o: &TiOption) {
+    h_out(ti_cat(name, h_s(".display")), o.display);
+    h_out(ti_cat(name, h_s(".value")), o.value);
+    h_out_opt(ti_cat(name, h_s(".description")), ti_clone_opt_str(o.description));
+    h_out_raw(ti_cat(name, h_s(".kind")), h_option_kind_s(o.kind));
+    h_out_bool(ti_cat(name, h_s(".is_directory")), o.is_directory);
+    h_out_int(ti_cat(name, h_s(".aliases.count")), len(o.aliases));
+    let i: i64 = 0;
+    while i < len(o.aliases) {
+        h_out(h_at(ti_cat(name, h_s(".aliases")), i), o.aliases[i]);
+        i = i + 1;
+    }
+    h_out_bool(ti_cat(name, h_s(".queueable")), o.queueable);
+    h_out_bool(ti_cat(name, h_s(".takes_arguments")), o.takes_arguments);
+    h_out_opt(ti_cat(name, h_s(".command_id")), ti_clone_opt_str(o.command_id));
+}
+
+fn h_dump_options(name: Str, options: &Vec<TiOption>) {
+    h_out_int(ti_cat(name, h_s(".count")), len(options));
+    let i: i64 = 0;
+    while i < len(options) {
+        h_dump_option(h_at(name, i), &options[i]);
+        i = i + 1;
+    }
+}
+
+fn h_dump_snapshot(name: Str, s: &TiSnapshot) {
+    h_out(ti_cat(name, h_s(".text")), s.snap_text);
+    h_out_int(ti_cat(name, h_s(".cursor")), s.snap_cursor);
+    h_out_int(ti_cat(name, h_s(".pasted.count")), len(s.snap_pasted));
+    let i: i64 = 0;
+    while i < len(s.snap_pasted) {
+        h_dump_pasted(h_at(ti_cat(name, h_s(".pasted")), i), &s.snap_pasted[i]);
+        i = i + 1;
+    }
+    h_out_int(ti_cat(name, h_s(".mentions.count")), len(s.snap_mentions));
+    i = 0;
+    while i < len(s.snap_mentions) {
+        h_dump_mention(
+            h_at(ti_cat(name, h_s(".mentions")), i), &s.snap_mentions[i]);
+        i = i + 1;
+    }
+    h_out_int(ti_cat(name, h_s(".files.count")), len(s.snap_files));
+    i = 0;
+    while i < len(s.snap_files) {
+        h_dump_file(h_at(ti_cat(name, h_s(".files")), i), &s.snap_files[i]);
+        i = i + 1;
+    }
+}
+
+fn h_dump_state(name: Str, s: &TiState) {
+    h_out(ti_cat(name, h_s(".text")), s.text);
+    h_out_int(ti_cat(name, h_s(".cursor")), s.cursor);
+    h_out_opt_int(ti_cat(name, h_s(".anchor")), ti_clone_opt_i64(s.anchor));
+    h_out_raw(ti_cat(name, h_s(".mode")), h_mode_s(s.mode));
+    h_out_int(ti_cat(name, h_s(".width")), s.width);
+    h_out_bool(ti_cat(name, h_s(".paste_full")), s.paste_full);
+    h_out_int(ti_cat(name, h_s(".pasted.count")), len(s.pasted));
+    let i: i64 = 0;
+    while i < len(s.pasted) {
+        h_dump_pasted(h_at(ti_cat(name, h_s(".pasted")), i), &s.pasted[i]);
+        i = i + 1;
+    }
+    h_out_int(ti_cat(name, h_s(".mentions.count")), len(s.mentions));
+    i = 0;
+    while i < len(s.mentions) {
+        h_dump_mention(h_at(ti_cat(name, h_s(".mentions")), i), &s.mentions[i]);
+        i = i + 1;
+    }
+    h_out_int(ti_cat(name, h_s(".files.count")), len(s.files));
+    i = 0;
+    while i < len(s.files) {
+        h_dump_file(h_at(ti_cat(name, h_s(".files")), i), &s.files[i]);
+        i = i + 1;
+    }
+    h_out_int(ti_cat(name, h_s(".history.count")), len(s.history));
+    i = 0;
+    while i < len(s.history) {
+        h_dump_entry(h_at(ti_cat(name, h_s(".history")), i), &s.history[i]);
+        i = i + 1;
+    }
+    h_out_int(ti_cat(name, h_s(".history_index")), s.history_index);
+    match s.draft {
+        Option::None => { h_out_raw(ti_cat(name, h_s(".draft")), h_s("none")); },
+        Option::Some(e) => {
+            h_out_raw(ti_cat(name, h_s(".draft")), h_s("some"));
+            h_dump_entry(ti_cat(name, h_s(".draft")), &e);
+        },
+    };
+    h_out_int(ti_cat(name, h_s(".undo.count")), len(s.undo));
+    i = 0;
+    while i < len(s.undo) {
+        h_dump_snapshot(h_at(ti_cat(name, h_s(".undo")), i), &s.undo[i]);
+        i = i + 1;
+    }
+    h_out_int(ti_cat(name, h_s(".redo.count")), len(s.redo));
+    i = 0;
+    while i < len(s.redo) {
+        h_dump_snapshot(h_at(ti_cat(name, h_s(".redo")), i), &s.redo[i]);
+        i = i + 1;
+    }
+    match s.autocomplete {
+        Option::None => {
+            h_out_raw(ti_cat(name, h_s(".autocomplete")), h_s("none"));
+        },
+        Option::Some(ac) => {
+            h_out_raw(ti_cat(name, h_s(".autocomplete")), h_s("some"));
+            let mode_name: Str = h_s("reference");
+            if ac.mode == 1 { mode_name = h_s("command"); };
+            h_out_raw(ti_cat(name, h_s(".autocomplete.mode")), mode_name);
+            h_out_int(ti_cat(name, h_s(".autocomplete.index")), ac.index);
+            h_out(ti_cat(name, h_s(".autocomplete.query")), ac.query);
+            h_dump_options(ti_cat(name, h_s(".autocomplete.options")), &ac.options);
+            h_out_int(ti_cat(name, h_s(".autocomplete.selected")), ac.selected);
+        },
+    };
+    h_out_opt(ti_cat(name, h_s(".dismissed")), ti_clone_opt_str(s.dismissed));
+    h_out_opt_int(ti_cat(name, h_s(".goal_col")), ti_clone_opt_i64(s.goal_col));
+}
+
+fn h_dump_action(name: Str, a: &TiAction) {
+    if a.kind == 0 {
+        h_out_raw(name, h_s("continue"));
+    } else if a.kind == 1 {
+        h_out_raw(name, h_s("submit"));
+        h_out(ti_cat(name, h_s(".text")), a.text);
+        h_out_raw(ti_cat(name, h_s(".mode")), h_mode_s(a.mode));
+        h_out_int(ti_cat(name, h_s(".files.count")), len(a.files));
+        let i: i64 = 0;
+        while i < len(a.files) {
+            h_dump_file(h_at(ti_cat(name, h_s(".files")), i), &a.files[i]);
+            i = i + 1;
+        }
+    } else if a.kind == 2 {
+        h_out_raw(name, h_s("run_command"));
+        h_out(ti_cat(name, h_s(".text")), a.text);
+    } else if a.kind == 3 {
+        h_out_raw(name, h_s("open_editor"));
+        h_out(ti_cat(name, h_s(".text")), a.text);
+    } else {
+        h_out_raw(name, h_s("exit"));
+    };
+}
+
+fn h_dump_step(name: Str, out: &TiStepOut) {
+    h_dump_state(name, &out.state);
+    h_dump_action(ti_cat(name, h_s(".action")), &out.action);
+}
+
+fn h_entry(text: Str, mode: i64) -> TiHistoryEntry {
+    return TiHistoryEntry {
+        text: text, mode: mode, pasted: Vec::new(),
+        mentions: Vec::new(), files: Vec::new(),
+    };
+}
+
+fn h_opt(
+    description: Option<Str>, is_directory: bool, aliases: Vec<Str>,
+    queueable: bool, takes_arguments: bool, command_id: Option<Str>,
+    kind: i64, display: Str, value: Str) -> TiOption {
+    return ti_completion_option(
+        description, is_directory, aliases, queueable, takes_arguments,
+        command_id, kind, display, value);
+}
+
+fn h_no_aliases() -> Vec<Str> { return Vec::new(); }
+
+fn h_aliases1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(h_s(a));
+    return v;
+}
+
+fn h_aliases2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(h_s(a));
+    v.push(h_s(b));
+    return v;
+}
+
+fn h_candidates() -> TiCandidates {
+    let files: Vec<TiOption> = Vec::new();
+    files.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        ti_none_str(), 0, h_s("src/main.ml"), h_s("src/main.ml")));
+    files.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        ti_none_str(), 0, h_s("src/util.ml"), h_s("src/util.ml")));
+    files.push(h_opt(ti_none_str(), true, h_no_aliases(), false, false,
+        ti_none_str(), 0, h_s("src/"), h_s("src/")));
+    files.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        ti_none_str(), 0, h_s("README.md"), h_s("README.md")));
+    files.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        ti_none_str(), 0, h_s("docs/guide.md"), h_s("docs/guide.md")));
+    files.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        ti_none_str(), 3, h_s("libref/alpha.txt"), h_s("libref/alpha.txt")));
+    files.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        ti_none_str(), 3, h_s("libref/sub/beta.txt"),
+        h_s("libref/sub/beta.txt")));
+    files.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        ti_none_str(), 3, h_s("libref/sub/gamma.md"),
+        h_s("libref/sub/gamma.md")));
+    files.push(h_opt(ti_none_str(), true, h_no_aliases(), false, false,
+        ti_none_str(), 3, h_s("libref/sub/"), h_s("libref/sub/")));
+    let agents: Vec<TiOption> = Vec::new();
+    agents.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        ti_none_str(), 1, h_s("@reviewer"), h_s("reviewer")));
+    agents.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        ti_none_str(), 1, h_s("@builder"), h_s("builder")));
+    let skills: Vec<TiOption> = Vec::new();
+    skills.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        ti_none_str(), 2, h_s("@lint"), h_s("lint")));
+    skills.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        ti_none_str(), 2, h_s("@test-runner"), h_s("test-runner")));
+    let references: Vec<TiOption> = Vec::new();
+    references.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        ti_none_str(), 3, h_s("@libref"), h_s("libref")));
+    references.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        ti_none_str(), 3, h_s("@docsref"), h_s("docsref")));
+    let commands: Vec<TiOption> = Vec::new();
+    commands.push(h_opt(Option::Some(h_s("Show help")), false, h_aliases1("h"),
+        false, false, ti_none_str(), 4, h_s("/help"), h_s("help")));
+    commands.push(h_opt(Option::Some(h_s("Open editor")), false,
+        h_no_aliases(), false, false, ti_none_str(), 4, h_s("/editor"),
+        h_s("editor")));
+    commands.push(h_opt(Option::Some(h_s("Run shell command")), false,
+        h_no_aliases(), false, true, ti_none_str(), 4, h_s("/shell"),
+        h_s("shell")));
+    commands.push(h_opt(Option::Some(h_s("Queue a task")), false,
+        h_aliases1("q"), true, false, ti_none_str(), 4, h_s("/queue"),
+        h_s("queue")));
+    commands.push(h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+        Option::Some(h_s("plugin.zap")), 4, h_s("/zap"), h_s("zap")));
+    commands.push(h_opt(Option::Some(h_s("Clear the session")), false,
+        h_aliases2("cls", "c"), false, false, ti_none_str(), 4, h_s("/clear"),
+        h_s("clear")));
+    return TiCandidates {
+        files: files, agents: agents, skills: skills,
+        references: references, commands: commands,
+    };
+}
+
+fn h_empty_history() -> Vec<TiHistoryEntry> { return Vec::new(); }
+
+fn h_create() -> TiState { return ti_create(80, false, h_empty_history()); }
+
+fn h_of_text(text: Str) -> TiState {
+    return ti_of_text(80, false, h_empty_history(), text);
+}
+
+fn h_of_text_w(width: i64, text: Str) -> TiState {
+    return ti_of_text(width, false, h_empty_history(), text);
+}
+
+
+fn h_dump_state_v(name: Str, s: TiState) { h_dump_state(name, &s); }
+fn h_dump_step_v(name: Str, out: TiStepOut) { h_dump_step(name, &out); }
+fn h_dump_options_v(name: Str, options: Vec<TiOption>) {
+    h_dump_options(name, &options);
+}
+
+fn h_sec_constructors() {
+    h_out_int(h_s("max_history_entries"), ti_max_history_entries());
+    h_out_int(h_s("draft_retention_min_chars"), ti_draft_retention_min_chars());
+    h_dump_state_v(h_s("create_default"), h_create());
+    h_dump_state_v(h_s("create_width0"), ti_create(0, false, h_empty_history()));
+    h_dump_state_v(
+        h_s("create_width_neg"), ti_create(-5, true, h_empty_history()));
+    h_dump_state_v(h_s("of_text"), h_of_text_w(10, h_s("hello")));
+    h_dump_state_v(h_s("of_text_empty"), h_of_text(h_s("")));
+    let min_opt: TiOption = ti_completion_option(
+        ti_none_str(), false, h_no_aliases(), false, false, ti_none_str(),
+        0, h_s("d"), h_s("v"));
+    h_dump_option(h_s("completion_option_min"), &min_opt);
+    let full_opt: TiOption = ti_completion_option(
+        Option::Some(h_s("desc")), true, h_aliases2("a", "b"), true, true,
+        Option::Some(h_s("cid")), 4, h_s("/x"), h_s("x"));
+    h_dump_option(h_s("completion_option_full"), &full_opt);
+    let none_c: TiCandidates = ti_no_candidates();
+    h_out_int(h_s("no_candidates.files"), len(none_c.files));
+    h_out_int(h_s("no_candidates.commands"), len(none_c.commands));
+}
+
+fn h_sample(name: string, s: Str) {
+    let n: Str = h_s(name);
+    h_out_int(ti_cat(n, h_s(".cp_count")), ti_cp_count(s));
+    h_out_int(ti_cat(n, h_s(".utf16")), ti_utf16_length(s));
+    h_out_int(ti_cat(n, h_s(".cp_len0")), ti_cp_len(s, 0));
+    h_out_int(ti_cat(n, h_s(".cp_at0")), ti_cp_at(s, 0));
+    h_out_int(ti_cat(n, h_s(".next_cp0")), ti_next_cp(s, 0));
+    h_out_int(ti_cat(n, h_s(".prev_cp_end")), ti_prev_cp(s, ti_len(s)));
+    h_out_int(
+        ti_cat(n, h_s(".prev_grapheme_end")), ti_prev_grapheme(s, ti_len(s)));
+    h_out_int(ti_cat(n, h_s(".next_grapheme0")), ti_next_grapheme(s, 0));
+    h_out_int(ti_cat(n, h_s(".prev_grapheme0")), ti_prev_grapheme(s, 0));
+    h_out_int(
+        ti_cat(n, h_s(".next_grapheme_end")), ti_next_grapheme(s, ti_len(s)));
+    h_out_int(
+        ti_cat(n, h_s(".prev_grapheme_over")),
+        ti_prev_grapheme(s, ti_len(s) + 10));
+    h_out_int(ti_cat(n, h_s(".next_grapheme_neg")), ti_next_grapheme(s, -3));
+    h_out_int(
+        ti_cat(n, h_s(".width_range")), ti_text_width_range(s, 0, ti_len(s)));
+}
+
+fn h_sec_utf8() {
+    h_sample("ascii", h_s("hello"));
+    h_sample("latin", h_unhex("636166c3a9"));
+    h_sample("cjk", h_unhex("e4b8ade69687"));
+    h_sample("astral", h_unhex("61f09f988062"));
+    h_sample("combining", h_unhex("65cc8178"));
+    h_sample(
+        "zwj",
+        h_unhex("f09f91a8e2808df09f91a9e2808df09f91a721"));
+    h_sample("flag", h_unhex("f09f87baf09f87b878"));
+    h_sample("keycap", h_unhex("31efb88fe283a379"));
+    h_sample("skin", h_unhex("f09f918df09f8fbd2e"));
+    h_sample("mixed", h_unhex("61e4b8ad62cc81f09f9880"));
+    let cps: Vec<i64> = Vec::new();
+    cps.push(9); cps.push(32); cps.push(10); cps.push(13); cps.push(4352);
+    cps.push(11904); cps.push(44032); cps.push(63744); cps.push(65072);
+    cps.push(65280); cps.push(131072); cps.push(97); cps.push(95);
+    cps.push(128); cps.push(45); cps.push(57);
+    let i: i64 = 0;
+    while i < len(cps) {
+        let cp: i64 = cps[i];
+        h_out_int(
+            ti_cat(h_s("cp_width_"), ti_i64_str(cp)), ti_input_cp_width(cp));
+        h_out_bool(
+            ti_cat(h_s("is_space_"), ti_i64_str(cp)), ti_is_space_cp(cp));
+        h_out_bool(
+            ti_cat(h_s("is_word_"), ti_i64_str(cp)), ti_is_word_cp(cp));
+        i = i + 1;
+    }
+}
+
+fn h_geo(name: string, width: i64, text: Str) {
+    let n: Str = h_s(name);
+    let s: TiState = h_of_text_w(width, text);
+    let rows: Vec<TiRow> = ti_visual_rows(&s);
+    h_out_int(ti_cat(n, h_s(".rows.count")), len(rows));
+    let i: i64 = 0;
+    while i < len(rows) {
+        h_out_int(
+            ti_cat(h_at(ti_cat(n, h_s(".rows")), i), h_s(".start")),
+            rows[i].start);
+        h_out_int(
+            ti_cat(h_at(ti_cat(n, h_s(".rows")), i), h_s(".stop")),
+            rows[i].stop);
+        i = i + 1;
+    }
+    let cursors: Vec<i64> = Vec::new();
+    cursors.push(0); cursors.push(1); cursors.push(3);
+    cursors.push(ti_len(text) / 2); cursors.push(ti_len(text));
+    i = 0;
+    while i < len(cursors) {
+        let cursor: i64 = cursors[i];
+        if cursor <= ti_len(text) {
+            h_out_int(
+                ti_cat3(n, h_s(".row_index_"), ti_i64_str(cursor)),
+                ti_visual_row_index(&s, cursor));
+            let row: TiRow = ti_visual_row(&s, cursor);
+            h_out_int(
+                ti_cat3(n, h_s(".row_"), ti_cat(ti_i64_str(cursor), h_s(".start"))),
+                row.start);
+            h_out_int(
+                ti_cat3(n, h_s(".row_"), ti_cat(ti_i64_str(cursor), h_s(".stop"))),
+                row.stop);
+            h_out_int(
+                ti_cat3(n, h_s(".col_"), ti_i64_str(cursor)),
+                ti_visual_col(&s, cursor));
+            h_out_int(
+                ti_cat3(n, h_s(".offset_col2_"), ti_i64_str(cursor)),
+                ti_offset_at_visual_col(&s, row.start, row.stop, 2));
+        };
+        i = i + 1;
+    }
+    h_out_int(
+        ti_cat(n, h_s(".line_start_mid")),
+        ti_line_start(text, ti_len(text) / 2));
+    h_out_int(
+        ti_cat(n, h_s(".line_end_mid")), ti_line_end(text, ti_len(text) / 2));
+}
+
+fn h_sec_geo() {
+    h_geo("geo1", 5, h_s("hello world foo"));
+    h_geo("geo2", 5, h_s("abcdefghij"));
+    h_geo("geo3", 10, h_s("one two\nthree four five"));
+    h_geo("geo4", 4, h_unhex("e4b8ade69687e4b8ade69687"));
+    h_geo("geo5", 80, h_s(""));
+    h_geo("geo6", 3, h_s("a b c d"));
+    h_geo("geo7", 6, h_s("hello\n\nworld"));
+}
+
+fn h_chip_state() -> TiState {
+    let s: TiState = h_of_text(h_s("aa [Pasted ~3 lines] bb @file cc"));
+    s.cursor = 3;
+    s.pasted.push(TiPasted {
+        text: h_s("x\ny\nz"), label: h_s("[Pasted ~3 lines]"),
+        start: 3, stop: 20,
+    });
+    s.mentions.push(TiMention {
+        kind: 0, name: h_s("file"), start: 24, stop: 29, text: h_s("@file"),
+    });
+    s.files.push(TiFileChip {
+        uri: h_s("file:///img.png"), name: Option::Some(h_s("img.png")),
+        path: ti_none_str(), label: h_s("[Image 1]"), start: 30, stop: 39,
+    });
+    return s;
+}
+
+fn h_sec_edit() {
+    let cases: Vec<i64> = Vec::new();
+    // flattened (a,b,len,start,stop) x6
+    cases.push(2); cases.push(4); cases.push(1); cases.push(0); cases.push(2);
+    cases.push(2); cases.push(4); cases.push(1); cases.push(4); cases.push(6);
+    cases.push(2); cases.push(4); cases.push(3); cases.push(3); cases.push(5);
+    cases.push(0); cases.push(0); cases.push(2); cases.push(0); cases.push(3);
+    cases.push(5); cases.push(5); cases.push(0); cases.push(5); cases.push(8);
+    cases.push(1); cases.push(3); cases.push(0); cases.push(3); cases.push(3);
+    let i: i64 = 0;
+    while i < 6 {
+        let adj: TiAdjust = ti_adjust_range(
+            cases[i * 5], cases[i * 5 + 1], cases[i * 5 + 2],
+            cases[i * 5 + 3], cases[i * 5 + 4]);
+        if adj.has {
+            h_out_raw(
+                h_at(h_s("adjust_range"), i),
+                ti_cat3(
+                    h_s("some:"), ti_i64_str(adj.start),
+                    ti_cat(h_s(","), ti_i64_str(adj.stop))));
+        } else {
+            h_out_raw(h_at(h_s("adjust_range"), i), h_s("none"));
+        };
+        i = i + 1;
+    }
+    let chip: TiState = h_chip_state();
+    h_dump_state(h_s("chip_state"), &chip);
+    let chips: TiChips = ti_adjust_chips(&chip, 0, 2, 5);
+    h_out_int(h_s("adjust_chips.pasted.count"), len(chips.pasted));
+    i = 0;
+    while i < len(chips.pasted) {
+        h_dump_pasted(h_at(h_s("adjust_chips.pasted"), i), &chips.pasted[i]);
+        i = i + 1;
+    }
+    h_out_int(h_s("adjust_chips.mentions.count"), len(chips.mentions));
+    i = 0;
+    while i < len(chips.mentions) {
+        h_dump_mention(
+            h_at(h_s("adjust_chips.mentions"), i), &chips.mentions[i]);
+        i = i + 1;
+    }
+    h_out_int(h_s("adjust_chips.files.count"), len(chips.files));
+    i = 0;
+    while i < len(chips.files) {
+        h_dump_file(h_at(h_s("adjust_chips.files"), i), &chips.files[i]);
+        i = i + 1;
+    }
+    let sel_none: TiSel = ti_selection_range(&chip);
+    if sel_none.has {
+        h_out_raw(
+            h_s("selection_none"),
+            ti_cat3(
+                h_s("some:"), ti_i64_str(sel_none.a),
+                ti_cat(h_s(","), ti_i64_str(sel_none.b))));
+    } else {
+        h_out_raw(h_s("selection_none"), h_s("none"));
+    };
+    let sel_state: TiState = ti_clone_state(&chip);
+    sel_state.anchor = Option::Some(10);
+    sel_state.cursor = 4;
+    let sel_rev: TiSel = ti_selection_range(&sel_state);
+    if sel_rev.has {
+        h_out_raw(
+            h_s("selection_rev"),
+            ti_cat3(
+                h_s("some:"), ti_i64_str(sel_rev.a),
+                ti_cat(h_s(","), ti_i64_str(sel_rev.b))));
+    } else {
+        h_out_raw(h_s("selection_rev"), h_s("none"));
+    };
+    h_out(h_s("selected_text"), ti_selected_text(&sel_state));
+    h_out(h_s("selected_text_none"), ti_selected_text(&chip));
+    let snap: TiSnapshot = ti_snapshot_of(&chip);
+    h_dump_snapshot(h_s("snapshot_of"), &snap);
+    h_dump_state_v(
+        h_s("replace_mid"), ti_replace(ti_clone_state(&chip), 0, 2, h_s("hello")));
+    h_dump_state_v(
+        h_s("insert_at_cursor"), ti_insert_text(ti_clone_state(&chip), h_s(">>")));
+    h_dump_state_v(
+        h_s("insert_over_selection"), ti_insert_text(ti_clone_state(&sel_state), h_s("X")));
+    h_dump_state_v(
+        h_s("delete_range"), ti_delete_range(ti_clone_state(&chip), 3, 20));
+    h_dump_state_v(
+        h_s("delete_range_empty"), ti_delete_range(ti_clone_state(&chip), 3, 3));
+}
+
+fn h_sec_word() {
+    let text: Str = ti_cat(
+        h_s("foo bar_baz  qux!! end "), ti_cat(h_unhex("e4b8ade69687"), h_s(" x")));
+    let idxs: Vec<i64> = Vec::new();
+    idxs.push(0); idxs.push(2); idxs.push(3); idxs.push(4); idxs.push(11);
+    idxs.push(13); idxs.push(16); idxs.push(18); idxs.push(19); idxs.push(24);
+    idxs.push(25); idxs.push(31); idxs.push(ti_len(text));
+    let i: i64 = 0;
+    while i < len(idxs) {
+        h_out_int(
+            ti_cat(h_s("word_forward_"), ti_i64_str(idxs[i])),
+            ti_word_forward(text, idxs[i]));
+        h_out_int(
+            ti_cat(h_s("word_backward_"), ti_i64_str(idxs[i])),
+            ti_word_backward(text, idxs[i]));
+        i = i + 1;
+    }
+    h_out_int(h_s("word_forward_empty"), ti_word_forward(h_s(""), 0));
+    h_out_int(h_s("word_backward_empty"), ti_word_backward(h_s(""), 0));
+    h_out_int(h_s("word_forward_spaces"), ti_word_forward(h_s("   "), 0));
+    h_out_int(h_s("word_backward_spaces"), ti_word_backward(h_s("   "), 3));
+}
+
+fn h_dump_move(name_in: string, s: TiState, dir: i64) {
+    let name: Str = h_s(name_in);
+    let moved: TiHistMove = ti_history_move(s, dir);
+    if moved.has {
+        h_out_raw(name, h_s("some"));
+        h_dump_entry(ti_cat(name, h_s(".entry")), &moved.entry);
+        h_dump_state(ti_cat(name, h_s(".state")), &moved.state);
+    } else {
+        h_out_raw(name, h_s("none"));
+    };
+}
+
+fn h_hist_state() -> TiState {
+    let s: TiState = h_of_text(h_s("draft text"));
+    s.history.push(h_entry(h_s("old1"), 0));
+    s.history.push(h_entry(h_s("old2"), 1));
+    s.history.push(h_entry(h_s("old3"), 0));
+    return s;
+}
+
+fn h_sec_history() {
+    let hist1: TiState = ti_append_history(h_create(), h_entry(h_s("first"), 0));
+    h_dump_state(h_s("history_append1"), &hist1);
+    let hist2: TiState =
+        ti_append_history(ti_clone_state(&hist1), h_entry(h_s("first"), 0));
+    h_dump_state(h_s("history_append_dup"), &hist2);
+    let hist3: TiState =
+        ti_append_history(ti_clone_state(&hist2), h_entry(h_s("first"), 1));
+    h_dump_state(h_s("history_append_mode_diff"), &hist3);
+    let cap: TiState = h_create();
+    let i: i64 = 0;
+    while i < 55 {
+        cap = ti_append_history(
+            cap, h_entry(ti_cat(h_s("cmd"), ti_i64_str(i)), 0));
+        i = i + 1;
+    }
+    h_out_int(h_s("history_cap.count"), len(cap.history));
+    h_out(h_s("history_cap.first"), cap.history[0].text);
+    h_out(h_s("history_cap.last"), cap.history[49].text);
+    let hist: TiState = h_hist_state();
+    h_dump_move("history_move_prev", ti_clone_state(&hist), -1);
+    h_dump_move("history_move_next_at_draft", ti_clone_state(&hist), 1);
+    let at2: TiState = ti_clone_state(&hist);
+    at2.history_index = -2;
+    at2.text = h_s("old2");
+    at2.mode = 1;
+    h_dump_move("history_move_prev2", ti_clone_state(&at2), -1);
+    h_dump_move("history_move_next2", ti_clone_state(&at2), 1);
+    let edited: TiState = ti_clone_state(&at2);
+    edited.text = h_s("edited");
+    h_dump_move("history_move_edited", edited, -1);
+    let empty_shown: TiState = ti_clone_state(&at2);
+    empty_shown.text = h_s("");
+    h_dump_move("history_move_empty_shown", empty_shown, -1);
+    let beyond: TiState = ti_clone_state(&hist);
+    beyond.history_index = -4;
+    h_dump_move("history_move_beyond", beyond, -1);
+    let to_draft: TiState = ti_clone_state(&hist);
+    to_draft.history_index = -1;
+    to_draft.text = h_s("old3");
+    to_draft.draft = Option::Some(h_entry(h_s("my draft"), 1));
+    h_dump_move("history_move_to_draft", to_draft, 1);
+    let to_draft_none: TiState = ti_clone_state(&hist);
+    to_draft_none.history_index = -1;
+    to_draft_none.text = h_s("old3");
+    h_dump_move("history_move_to_draft_none", to_draft_none, 1);
+    h_dump_state_v(
+        h_s("apply_history_entry"), ti_apply_history_entry(
+            ti_clone_state(&hist), h_entry(h_s("applied"), 1), true));
+    h_dump_state_v(
+        h_s("apply_history_entry_start"), ti_apply_history_entry(
+            ti_clone_state(&hist), h_entry(h_s("applied"), 1), false));
+    let multi: TiState = h_of_text_w(5, h_s("hello world foo bar"));
+    h_dump_state_v(
+        h_s("history_previous_row"), ti_history_previous(ti_clone_state(&multi)));
+    let first_row: TiState = ti_clone_state(&multi);
+    first_row.cursor = 3;
+    h_dump_state_v(h_s("history_previous_first_row"), ti_history_previous(first_row));
+    let recall: TiState = h_of_text_w(5, h_s(""));
+    recall.history.push(h_entry(h_s("recalled"), 0));
+    h_dump_state_v(h_s("history_previous_recall"), ti_history_previous(recall));
+    h_dump_state_v(
+        h_s("history_previous_no_history"), ti_history_previous(h_of_text(h_s(""))));
+    let multi_start: TiState = ti_clone_state(&multi);
+    multi_start.cursor = 0;
+    h_dump_state_v(h_s("history_next_row"), ti_history_next(multi_start));
+    let last_row: TiState = ti_clone_state(&multi);
+    last_row.cursor = 18;
+    h_dump_state_v(h_s("history_next_last_row"), ti_history_next(last_row));
+    let next_draft: TiState = h_of_text(h_s("old3"));
+    next_draft.history.push(h_entry(h_s("old3"), 0));
+    next_draft.history_index = -1;
+    next_draft.draft = Option::Some(h_entry(h_s("drafty"), 0));
+    h_dump_state_v(h_s("history_next_to_draft"), ti_history_next(next_draft));
+    let goal: TiState = h_of_text_w(5, h_s("hello world foo"));
+    goal.cursor = 13;
+    goal.goal_col = Option::Some(1);
+    h_dump_state_v(
+        h_s("history_previous_goal"), ti_history_previous(ti_clone_state(&goal)));
+    let goal_next: TiState = ti_clone_state(&goal);
+    goal_next.cursor = 1;
+    h_dump_state_v(h_s("history_next_goal"), ti_history_next(goal_next));
+}
+
+
+fn h_folded() -> TiState {
+    return ti_paste(h_of_text(h_s("say: ")), h_s("a\nb\nc"));
+}
+
+fn h_sec_paste() {
+    let strips: Vec<Str> = Vec::new();
+    strips.push(h_s("plain"));
+    strips.push(h_unhex("1b5b33316d7265641b5b306d"));
+    strips.push(h_unhex("1b5b313b3248506f73"));
+    strips.push(h_unhex("1b5d383b3b687474703a2f2f78076c696e6b1b5d383b3b07"));
+    strips.push(h_unhex("1b5d303b7469746c651b5c72657374"));
+    strips.push(h_unhex("1b507a2472671b5c6166746572"));
+    strips.push(h_unhex("1b284263686172736574"));
+    strips.push(h_unhex("1b3d6b6579706164"));
+    strips.push(h_unhex("611b"));
+    strips.push(h_unhex("1b5b3331"));
+    strips.push(h_unhex("1b58737472696e671b5c656e64"));
+    strips.push(h_unhex("1b5e706d1b5c656e64"));
+    strips.push(h_unhex("1b5f6170631b5c656e64"));
+    let i: i64 = 0;
+    while i < len(strips) {
+        h_out(h_at(h_s("strip_ansi"), i), ti_strip_ansi(strips[i]));
+        i = i + 1;
+    }
+    let newlines: Vec<Str> = Vec::new();
+    newlines.push(h_s("a\r\nb"));
+    newlines.push(h_s("a\rb"));
+    newlines.push(h_s("a\nb"));
+    newlines.push(h_s("\r\n\r\n"));
+    newlines.push(h_s("trailing\r"));
+    i = 0;
+    while i < len(newlines) {
+        h_out(
+            h_at(h_s("normalize_newlines"), i),
+            ti_normalize_newlines(newlines[i]));
+        i = i + 1;
+    }
+    let counts: Vec<Str> = Vec::new();
+    counts.push(h_s(""));
+    counts.push(h_s("one"));
+    counts.push(h_s("a\nb"));
+    counts.push(h_s("a\nb\nc\n"));
+    i = 0;
+    while i < len(counts) {
+        h_out_int(h_at(h_s("count_lines"), i), ti_count_lines(counts[i]));
+        i = i + 1;
+    }
+    let base: TiState = h_of_text(h_s("say: "));
+    h_dump_state_v(
+        h_s("paste_small"), ti_paste(ti_clone_state(&base), h_s("hello")));
+    h_dump_state_v(
+        h_s("paste_two_lines"), ti_paste(ti_clone_state(&base), h_s("line1\nline2")));
+    h_dump_state_v(
+        h_s("paste_three_lines"), ti_paste(ti_clone_state(&base), h_s("a\nb\nc")));
+    h_dump_state_v(
+        h_s("paste_long"), ti_paste(ti_clone_state(&base), ti_repeat(120, 151)));
+    h_dump_state_v(
+        h_s("paste_exact150"), ti_paste(ti_clone_state(&base), ti_repeat(120, 150)));
+    let astral: Str = h_s("");
+    i = 0;
+    while i < 76 {
+        astral = ti_cat(astral, h_unhex("f09f9880"));
+        i = i + 1;
+    }
+    h_dump_state_v(h_s("paste_astral"), ti_paste(ti_clone_state(&base), astral));
+    let full: TiState = ti_of_text(80, true, h_empty_history(), h_s("say: "));
+    h_dump_state_v(h_s("paste_full"), ti_paste(full, h_s("a\nb\nc")));
+    h_dump_state_v(
+        h_s("paste_ansi_crlf"), ti_paste(
+            ti_clone_state(&base),
+            h_unhex("1b5b33316d610d0a620d0a631b5b306d")));
+    h_dump_state_v(
+        h_s("paste_trimmed_fold"), ti_paste(ti_clone_state(&base), h_s("  \n a\nb\nc \n ")));
+    let folded: TiState = h_folded();
+    h_dump_state(h_s("paste_folded_state"), &folded);
+    h_dump_state_v(
+        h_s("paste_adjacent_expand"), ti_paste(ti_clone_state(&folded), h_s("a\nb\nc")));
+    h_dump_state_v(
+        h_s("paste_adjacent_space"), ti_paste(ti_clone_state(&folded), h_s("a\nb\nc")));
+    let sel: TiState = h_of_text(h_s("hello world"));
+    sel.anchor = Option::Some(0);
+    h_dump_state_v(h_s("paste_over_selection"), ti_paste(sel, h_s("a\nb\nc")));
+    h_dump_state_v(h_s("paste_empty"), ti_paste(ti_clone_state(&base), h_s("")));
+    h_dump_state_v(
+        h_s("insert_file_chip"), ti_insert_file_chip(
+            ti_clone_state(&base), h_s("file:///a.png"),
+            Option::Some(h_s("a.png")), Option::Some(h_s("/a.png")),
+            h_s("[Image 1]")));
+    h_dump_state_v(
+        h_s("insert_file_chip_none"), ti_insert_file_chip(
+            ti_clone_state(&base), h_s("data:x"), ti_none_str(), ti_none_str(),
+            h_s("[PDF 1]")));
+    h_dump_state_v(
+        h_s("insert_pasted_chip"), ti_insert_pasted_chip(
+            ti_clone_state(&base), h_s("<svg/>"), h_s("[SVG: icon]")));
+    h_out(h_s("expanded_text_folded"), ti_expanded_text(&folded));
+    let expanded: TiState =
+        h_of_text(h_s("x [Pasted ~2 lines] y [Pasted ~2 lines] z"));
+    expanded.pasted.push(TiPasted {
+        text: h_s("SECOND"), label: h_s("[Pasted ~2 lines]"),
+        start: 24, stop: 42,
+    });
+    expanded.pasted.push(TiPasted {
+        text: h_s("FIRST"), label: h_s("[Pasted ~2 lines]"),
+        start: 2, stop: 20,
+    });
+    expanded.pasted.push(TiPasted {
+        text: h_s("OOR"), label: h_s("o"), start: 100, stop: 200,
+    });
+    expanded.pasted.push(TiPasted {
+        text: h_s("NEG"), label: h_s("n"), start: -5, stop: 3,
+    });
+    h_out(h_s("expanded_text_multi"), ti_expanded_text(&expanded));
+    h_out(h_s("expanded_text_none"), ti_expanded_text(&base));
+}
+
+fn h_sec_triggers() {
+    let texts: Vec<Str> = Vec::new();
+    let cursors: Vec<i64> = Vec::new();
+    texts.push(h_s("@file")); cursors.push(5);
+    texts.push(h_s("hi @fi")); cursors.push(6);
+    texts.push(h_s("hi@fi")); cursors.push(5);
+    texts.push(h_s("@a b")); cursors.push(4);
+    texts.push(h_s("@")); cursors.push(1);
+    texts.push(h_s("no trigger")); cursors.push(10);
+    texts.push(h_s("/help")); cursors.push(5);
+    texts.push(h_s(" /help")); cursors.push(6);
+    texts.push(h_s("a/help")); cursors.push(6);
+    texts.push(h_s("/a/b")); cursors.push(4);
+    texts.push(h_s("/help me")); cursors.push(8);
+    texts.push(h_s("/")); cursors.push(1);
+    texts.push(h_s("x /cmd arg")); cursors.push(6);
+    texts.push(h_s("@a@b")); cursors.push(4);
+    texts.push(h_s("")); cursors.push(0);
+    texts.push(h_s("hi @")); cursors.push(4);
+    texts.push(h_s("/a /b")); cursors.push(5);
+    let i: i64 = 0;
+    while i < len(texts) {
+        h_out_opt_int(
+            h_at(h_s("mention_trigger"), i),
+            ti_mention_trigger(texts[i], cursors[i]));
+        h_out_opt_int(
+            h_at(h_s("slash_trigger"), i),
+            ti_slash_trigger(texts[i], cursors[i]));
+        i = i + 1;
+    }
+    h_out_bool(h_s("is_ws_byte_space"), ti_is_ws_byte(32));
+    h_out_bool(h_s("is_ws_byte_a"), ti_is_ws_byte(97));
+}
+
+fn h_sec_fuzzy() {
+    let queries: Vec<Str> = Vec::new();
+    let targets: Vec<Str> = Vec::new();
+    queries.push(h_s("help")); targets.push(h_s("help"));
+    queries.push(h_s("hlp")); targets.push(h_s("help"));
+    queries.push(h_s("xyz")); targets.push(h_s("help"));
+    queries.push(h_s("")); targets.push(h_s("help"));
+    queries.push(h_s("help")); targets.push(h_s(""));
+    queries.push(h_s("cafe")); targets.push(h_unhex("636166c3a9"));
+    queries.push(h_s("main")); targets.push(h_s("src/main.ml"));
+    queries.push(h_s("src main")); targets.push(h_s("src/main.ml"));
+    queries.push(h_s("MAIN")); targets.push(h_s("src/main.ml"));
+    queries.push(h_s("util")); targets.push(h_s("src/util.ml"));
+    queries.push(h_s("a b")); targets.push(h_s("alpha beta"));
+    queries.push(h_s("ab")); targets.push(h_s("aXXb"));
+    let i: i64 = 0;
+    while i < len(queries) {
+        let score: TiScore = ti_fuzzy_score(queries[i], targets[i]);
+        if score.has {
+            h_out_raw(
+                h_at(h_s("fuzzy_score"), i),
+                ti_cat(h_s("some:"), h_u64_str(score.bits)));
+        } else {
+            h_out_raw(h_at(h_s("fuzzy_score"), i), h_s("none"));
+        };
+        i = i + 1;
+    }
+    let trims: Vec<Str> = Vec::new();
+    trims.push(h_s("abc  "));
+    trims.push(h_s("abc\t"));
+    trims.push(h_s("abc"));
+    trims.push(h_s("  "));
+    trims.push(h_s("a b "));
+    i = 0;
+    while i < len(trims) {
+        h_out(h_at(h_s("trim_end"), i), ti_trim_end(trims[i]));
+        i = i + 1;
+    }
+    h_out_bool(h_s("starts_with_yes"), ti_starts_with(h_s("ab"), h_s("abc")));
+    h_out_bool(
+        h_s("starts_with_no"), ti_starts_with(h_s("abcd"), h_s("abc")));
+    let alias_opt: TiOption = h_opt(
+        ti_none_str(), false, h_aliases2("cls", "c"), false, false,
+        ti_none_str(), 4, h_s("/clear"), h_s("clear"));
+    h_out_opt(h_s("matched_alias_exact"), ti_matched_alias(h_s("c"), &alias_opt));
+    h_out_opt(
+        h_s("matched_alias_prefix"), ti_matched_alias(h_s("cl"), &alias_opt));
+    h_out_opt(
+        h_s("matched_alias_display"),
+        ti_matched_alias(h_s("clear"), &alias_opt));
+    h_out_opt(h_s("matched_alias_none"), ti_matched_alias(h_s("x"), &alias_opt));
+    let cand: TiCandidates = h_candidates();
+    h_dump_options_v(
+        h_s("filter_reference_main"), ti_filter_options(0, h_s("main"), ti_clone_options(&cand.files)));
+    h_dump_options_v(
+        h_s("filter_reference_empty"), ti_filter_options(0, h_s(""), ti_clone_options(&cand.agents)));
+    h_dump_options_v(
+        h_s("filter_reference_agent"), ti_filter_options(0, h_s("rev"), ti_clone_options(&cand.agents)));
+    h_dump_options_v(
+        h_s("filter_command_help"), ti_filter_options(1, h_s("help"), ti_clone_options(&cand.commands)));
+    h_dump_options_v(
+        h_s("filter_command_alias"), ti_filter_options(1, h_s("c"), ti_clone_options(&cand.commands)));
+    h_dump_options_v(
+        h_s("filter_command_desc"), ti_filter_options(1, h_s("editor"), ti_clone_options(&cand.commands)));
+    h_dump_options_v(
+        h_s("filter_command_none"), ti_filter_options(1, h_s("zzzz"), ti_clone_options(&cand.commands)));
+    h_dump_options_v(
+        h_s("filter_reference_linerange"), ti_filter_options(
+            0, h_s("main#10-20"), ti_clone_options(&cand.files)));
+    let bases: Vec<Str> = Vec::new();
+    bases.push(h_s("main#10"));
+    bases.push(h_s("main#"));
+    bases.push(h_s("main"));
+    bases.push(h_s("#"));
+    bases.push(h_s("a#b"));
+    bases.push(h_s("main#10-"));
+    bases.push(h_s("main#10-5"));
+    i = 0;
+    while i < len(bases) {
+        h_out(h_at(h_s("mention_search_base"), i), ti_mention_search_base(bases[i]));
+        i = i + 1;
+    }
+    h_dump_options_v(
+        h_s("rank_files_empty"), ti_rank_files(h_s(""), ti_clone_options(&cand.files)));
+    h_dump_options_v(
+        h_s("rank_files_main"), ti_rank_files(h_s("main"), ti_clone_options(&cand.files)));
+    h_dump_options_v(
+        h_s("rank_files_src"), ti_rank_files(h_s("src"), ti_clone_options(&cand.files)));
+    let many: Vec<TiOption> = Vec::new();
+    i = 0;
+    while i < 25 {
+        let num: Str = ti_i64_str(i);
+        if i < 10 { num = ti_cat(h_s("0"), num); };
+        let name: Str = ti_cat3(h_s("file"), num, h_s(".txt"));
+        many.push(h_opt(
+            ti_none_str(), false, h_no_aliases(), false, false, ti_none_str(),
+            0, name, name));
+        i = i + 1;
+    }
+    h_dump_options_v(
+        h_s("rank_files_cap"), ti_rank_files(h_s(""), ti_clone_options(&many)));
+    h_dump_options_v(
+        h_s("rank_files_query_cap"), ti_rank_files(h_s("file"), ti_clone_options(&many)));
+    let ranges: Vec<Str> = Vec::new();
+    ranges.push(h_s("main#10"));
+    ranges.push(h_s("main#10-20"));
+    ranges.push(h_s("main#10-"));
+    ranges.push(h_s("main#10-10"));
+    ranges.push(h_s("main"));
+    ranges.push(h_s("main#x"));
+    i = 0;
+    while i < len(ranges) {
+        h_dump_options_v(
+            h_at(h_s("with_line_range"), i), ti_with_line_range(ranges[i], ti_clone_options(&cand.files)));
+        i = i + 1;
+    }
+    h_dump_options_v(
+        h_s("take_2"), ti_take_options(2, ti_clone_options(&cand.commands)));
+    h_dump_options_v(
+        h_s("take_0"), ti_take_options(0, ti_clone_options(&cand.commands)));
+    h_dump_options_v(
+        h_s("take_over"), ti_take_options(99, ti_clone_options(&cand.agents)));
+}
+
+fn h_sec_parse_range() {
+    let queries: Vec<Str> = Vec::new();
+    queries.push(h_s("main#10"));
+    queries.push(h_s("main#10-20"));
+    queries.push(h_s("main#10-"));
+    queries.push(h_s("main#20-10"));
+    queries.push(h_s("#10"));
+    queries.push(h_s("main#"));
+    queries.push(h_s("main#1-2-3"));
+    queries.push(h_s("main#99999999999999999999999"));
+    queries.push(h_s("a#b#5"));
+    let i: i64 = 0;
+    while i < len(queries) {
+        let r: TiLineRange = ti_parse_file_line_range(queries[i]);
+        if r.raised {
+            h_out_raw(h_at(h_s("parse_line_range"), i), h_s("raised"));
+            h_out(
+                ti_cat(h_at(h_s("parse_line_range"), i), h_s(".message")),
+                h_s("int_of_string"));
+        } else {
+            h_out(
+                ti_cat(h_at(h_s("parse_line_range"), i), h_s(".base")), r.base);
+            if r.has {
+                let end_s: Str = h_s("none");
+                if r.has_end { end_s = ti_i64_str(r.end); };
+                h_out_raw(
+                    ti_cat(h_at(h_s("parse_line_range"), i), h_s(".range")),
+                    ti_cat3(
+                        h_s("some:"), ti_i64_str(r.start),
+                        ti_cat(h_s(","), end_s)));
+            } else {
+                h_out_raw(
+                    ti_cat(h_at(h_s("parse_line_range"), i), h_s(".range")),
+                    h_s("none"));
+            };
+        };
+        if r.raised {
+            h_out(h_at(h_s("strip_line_range"), i), h_s("<raised>"));
+        } else {
+            h_out(
+                h_at(h_s("strip_line_range"), i),
+                ti_strip_file_line_range(queries[i]));
+        };
+        i = i + 1;
+    }
+}
+
+
+fn h_refresh(name: string, text: string) {
+    h_dump_state_v(
+        h_s(name), ti_refresh_autocomplete(h_of_text(h_s(text)), h_candidates()));
+}
+
+fn h_open_ac() -> TiState {
+    return ti_refresh_autocomplete(h_of_text(h_s("@ma")), h_candidates());
+}
+
+fn h_open_cmd() -> TiState {
+    return ti_refresh_autocomplete(h_of_text(h_s("/he")), h_candidates());
+}
+
+fn h_empty_ac_state() -> TiState {
+    let s: TiState = h_of_text(h_s("/zz"));
+    s.autocomplete = Option::Some(TiAutocomplete {
+        mode: 1, index: 0, query: h_s("zz"), options: Vec::new(), selected: 0,
+    });
+    return s;
+}
+
+fn h_sec_refresh() {
+    h_refresh("refresh_slash", "/he");
+    h_refresh("refresh_slash_empty", "/");
+    h_refresh("refresh_slash_full", "/help");
+    h_refresh("refresh_mention", "hi @ma");
+    h_refresh("refresh_mention_empty", "@");
+    h_refresh("refresh_mention_agent", "@rev");
+    h_refresh("refresh_none", "hello");
+    h_refresh("refresh_cursor0", "");
+    h_refresh("refresh_exact_reference", "@libref");
+    h_refresh("refresh_nested_reference", "@libref/");
+    h_refresh("refresh_nested_leaf", "@libref/al");
+    h_refresh("refresh_nested_sub", "@libref/sub/");
+    h_refresh("refresh_nested_sub_leaf", "@libref/sub/be");
+    h_refresh("refresh_nested_linerange", "@libref/alpha.txt#3-5");
+    h_refresh("refresh_mention_linerange", "@main#10");
+    let dismissed: TiState = h_of_text(h_s("/he"));
+    dismissed.dismissed = Option::Some(h_s("/he"));
+    h_dump_state_v(
+        h_s("refresh_dismissed"), ti_refresh_autocomplete(ti_clone_state(&dismissed), h_candidates()));
+    let dismissed_other: TiState = ti_clone_state(&dismissed);
+    dismissed_other.dismissed = Option::Some(h_s("/h"));
+    h_dump_state_v(
+        h_s("refresh_dismissed_other"), ti_refresh_autocomplete(dismissed_other, h_candidates()));
+    let open_ac: TiState = h_open_ac();
+    h_dump_state(h_s("refresh_open_state"), &open_ac);
+    let recompute: TiState = ti_clone_state(&open_ac);
+    recompute.text = h_s("@main");
+    recompute.cursor = 5;
+    h_dump_state_v(
+        h_s("refresh_recompute"), ti_refresh_autocomplete(recompute, h_candidates()));
+    let span_ws: TiState = ti_clone_state(&open_ac);
+    span_ws.text = h_s("@ma x");
+    span_ws.cursor = 5;
+    h_dump_state_v(
+        h_s("refresh_span_ws_hide"), ti_refresh_autocomplete(span_ws, h_candidates()));
+    let before: TiState = ti_clone_state(&open_ac);
+    before.cursor = 0;
+    h_dump_state_v(
+        h_s("refresh_cursor_before_hide"), ti_refresh_autocomplete(before, h_candidates()));
+    let at_at: TiState = ti_clone_state(&open_ac);
+    at_at.text = h_s("@a@b");
+    at_at.cursor = 4;
+    h_dump_state_v(
+        h_s("refresh_at_at"), ti_refresh_autocomplete(at_at, h_candidates()));
+    let open_cmd: TiState = h_open_cmd();
+    let slash_slash: TiState = ti_clone_state(&open_cmd);
+    slash_slash.text = h_s("/a/b");
+    slash_slash.cursor = 4;
+    h_dump_state_v(
+        h_s("refresh_slash_slash"), ti_refresh_autocomplete(slash_slash, h_candidates()));
+    h_out(h_s("autocomplete_empty_command"), ti_autocomplete_empty_message(1));
+    h_out(
+        h_s("autocomplete_empty_reference"), ti_autocomplete_empty_message(0));
+    h_dump_state_v(
+        h_s("autocomplete_move_next"), ti_autocomplete_move(ti_clone_state(&open_ac), 1));
+    h_dump_state_v(
+        h_s("autocomplete_move_prev"), ti_autocomplete_move(ti_clone_state(&open_ac), -1));
+    let wrap: TiState = ti_clone_state(&open_ac);
+    match wrap.autocomplete {
+        Option::Some(ac) => {
+            wrap.autocomplete = Option::Some(TiAutocomplete {
+                mode: ac.mode, index: ac.index, query: ac.query,
+                options: ti_clone_options(&ac.options),
+                selected: len(ac.options) - 1,
+            });
+        },
+        Option::None => {},
+    };
+    h_dump_state_v(h_s("autocomplete_move_wrap"), ti_autocomplete_move(wrap, 1));
+    h_dump_state_v(
+        h_s("autocomplete_move_none"), ti_autocomplete_move(h_of_text(h_s("x")), 1));
+    h_dump_state_v(
+        h_s("autocomplete_move_empty"), ti_autocomplete_move(h_empty_ac_state(), 1));
+}
+
+fn h_ac_ref() -> TiAutocomplete {
+    return TiAutocomplete {
+        mode: 0, index: 3, query: h_s("ma"), options: Vec::new(), selected: 0,
+    };
+}
+
+fn h_cmd_state(selected: i64) -> TiState {
+    let cand: TiCandidates = h_candidates();
+    let s: TiState = h_of_text(h_s("/he"));
+    s.autocomplete = Option::Some(TiAutocomplete {
+        mode: 1, index: 0, query: h_s("he"),
+        options: ti_clone_options(&cand.commands), selected: selected,
+    });
+    return s;
+}
+
+fn h_ref_state(selected: i64) -> TiState {
+    let cand: TiCandidates = h_candidates();
+    let s: TiState = h_of_text(h_s("@ma"));
+    s.autocomplete = Option::Some(TiAutocomplete {
+        mode: 0, index: 0, query: h_s("ma"),
+        options: ti_clone_options(&cand.files), selected: selected,
+    });
+    return s;
+}
+
+fn h_sec_select() {
+    h_out_raw(
+        h_s("mention_kind_of_option_file"),
+        h_mention_kind_s(ti_mention_kind_of_option(0)));
+    h_out_raw(
+        h_s("mention_kind_of_option_agent"),
+        h_mention_kind_s(ti_mention_kind_of_option(1)));
+    h_out_raw(
+        h_s("mention_kind_of_option_skill"),
+        h_mention_kind_s(ti_mention_kind_of_option(2)));
+    h_out_raw(
+        h_s("mention_kind_of_option_reference"),
+        h_mention_kind_s(ti_mention_kind_of_option(3)));
+    h_out_raw(
+        h_s("mention_kind_of_option_command"),
+        h_mention_kind_s(ti_mention_kind_of_option(4)));
+    let sel_base: TiState = h_of_text(h_s("hi @ma"));
+    sel_base.autocomplete = Option::Some(h_ac_ref());
+    h_dump_step_v(
+        h_s("select_reference_file"), ti_select_reference(
+            ti_clone_state(&sel_base), h_ac_ref(),
+            h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+                ti_none_str(), 0, h_s("src/main.ml"), h_s("src/main.ml"))));
+    let space_follows: TiState = h_of_text(h_s("hi @ma rest"));
+    space_follows.cursor = 6;
+    h_dump_step_v(
+        h_s("select_reference_space_follows"), ti_select_reference(
+            space_follows, h_ac_ref(),
+            h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+                ti_none_str(), 1, h_s("@reviewer"), h_s("reviewer"))));
+    let skill_dup: TiState = ti_clone_state(&sel_base);
+    skill_dup.mentions.push(TiMention {
+        kind: 2, name: h_s("lint"), start: 0, stop: 5, text: h_s("@lint"),
+    });
+    h_dump_step_v(
+        h_s("select_reference_skill_dup"), ti_select_reference(
+            skill_dup, h_ac_ref(),
+            h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+                ti_none_str(), 2, h_s("@lint"), h_s("lint"))));
+    let agent_dup: TiState = ti_clone_state(&sel_base);
+    agent_dup.mentions.push(TiMention {
+        kind: 1, name: h_s("reviewer"), start: 0, stop: 9,
+        text: h_s("@reviewer"),
+    });
+    h_dump_step_v(
+        h_s("select_reference_agent_dup"), ti_select_reference(
+            agent_dup, h_ac_ref(),
+            h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+                ti_none_str(), 1, h_s("@reviewer"), h_s("reviewer"))));
+    let file_move: TiState = ti_clone_state(&sel_base);
+    file_move.mentions.push(TiMention {
+        kind: 0, name: h_s("src/main.ml"), start: 0, stop: 12,
+        text: h_s("@src/main.ml"),
+    });
+    h_dump_step_v(
+        h_s("select_reference_file_move"), ti_select_reference(
+            file_move, h_ac_ref(),
+            h_opt(ti_none_str(), false, h_no_aliases(), false, false,
+                ti_none_str(), 0, h_s("src/main.ml"), h_s("src/main.ml"))));
+    h_dump_state_v(
+        h_s("insert_slash"), ti_insert_slash(h_of_text(h_s("/he")), h_s("help")));
+    h_dump_state_v(
+        h_s("insert_slash_midline"), ti_insert_slash(h_of_text(h_s("x\n/he")), h_s("help")));
+    h_dump_step_v(
+        h_s("autocomplete_select_none"), ti_autocomplete_select(h_of_text(h_s("x"))));
+    h_dump_step_v(
+        h_s("autocomplete_select_empty"), ti_autocomplete_select(h_empty_ac_state()));
+    let neg: TiState = h_empty_ac_state();
+    let cand: TiCandidates = h_candidates();
+    neg.autocomplete = Option::Some(TiAutocomplete {
+        mode: 1, index: 0, query: h_s("zz"),
+        options: ti_clone_options(&cand.commands), selected: -1,
+    });
+    h_dump_step_v(h_s("autocomplete_select_neg"), ti_autocomplete_select(neg));
+    h_dump_step_v(
+        h_s("autocomplete_select_run"), ti_autocomplete_select(h_cmd_state(0)));
+    h_dump_step_v(
+        h_s("autocomplete_select_takes_args"), ti_autocomplete_select(h_cmd_state(2)));
+    h_dump_step_v(
+        h_s("autocomplete_select_queueable"), ti_autocomplete_select(h_cmd_state(3)));
+    h_dump_step_v(
+        h_s("autocomplete_select_command_id"), ti_autocomplete_select(h_cmd_state(4)));
+    h_dump_step_v(
+        h_s("autocomplete_select_ref"), ti_autocomplete_select(h_ref_state(0)));
+    h_dump_step_v(
+        h_s("autocomplete_complete_dir"), ti_autocomplete_complete(h_ref_state(2)));
+    h_dump_step_v(
+        h_s("autocomplete_complete_file"), ti_autocomplete_complete(h_ref_state(0)));
+    let backslash: TiState = h_of_text(h_s("@sr"));
+    let bs_options: Vec<TiOption> = Vec::new();
+    bs_options.push(h_opt(
+        ti_none_str(), true, h_no_aliases(), false, false, ti_none_str(),
+        0, h_s("src\\"), h_s("src\\")));
+    backslash.autocomplete = Option::Some(TiAutocomplete {
+        mode: 0, index: 0, query: h_s("sr"), options: bs_options, selected: 0,
+    });
+    h_dump_step_v(
+        h_s("autocomplete_complete_backslash"), ti_autocomplete_complete(backslash));
+    h_dump_step_v(
+        h_s("autocomplete_complete_none"), ti_autocomplete_complete(h_of_text(h_s("x"))));
+    h_dump_state_v(
+        h_s("autocomplete_hide"), ti_autocomplete_hide(h_cmd_state(0), false));
+    h_dump_state_v(
+        h_s("autocomplete_hide_remove"), ti_autocomplete_hide(h_cmd_state(0), true));
+    h_dump_state_v(
+        h_s("autocomplete_hide_ref_remove"), ti_autocomplete_hide(h_ref_state(0), true));
+    h_dump_state_v(
+        h_s("autocomplete_hide_none"), ti_autocomplete_hide(h_of_text(h_s("x")), true));
+}
+
+fn h_editor_host(
+    visual: Option<Str>, editor: Option<Str>, spawn_error: Option<Str>,
+    exit_kind: i64, exit_code: i64, file_content: Str) -> TiEditorHost {
+    return TiEditorHost {
+        visual: visual, editor: editor, temp_dir: h_s("/tmp"), now_ms: 12345,
+        write_error: ti_none_str(), spawn_error: spawn_error,
+        exit_kind: exit_kind, exit_code: exit_code, file_content: file_content,
+    };
+}
+
+fn h_run_editor(
+    name_in: string, visual: string, value: string, seen: Option<Str>,
+    host: TiEditorHost) {
+    let name: Str = h_s(name_in);
+    let out: TiEditorOut = ti_open_editor(host, h_s(value));
+    let suspended: i64 = 0;
+    if out.suspended { suspended = 1; };
+    let resumed: i64 = 0;
+    if out.resumed { resumed = 1; };
+    h_out_int(ti_cat(name, h_s(".suspended")), suspended);
+    h_out_int(ti_cat(name, h_s(".resumed")), resumed);
+    match seen {
+        Option::Some(s) => { h_out(ti_cat(name, h_s(".seen")), s); },
+        Option::None => {
+            h_out(ti_cat(name, h_s(".seen")), h_s("<missing>"));
+        },
+    };
+    if out.kind == 3 {
+        h_out_raw(ti_cat(name, h_s(".result")), h_s("raised"));
+        h_out(ti_cat(name, h_s(".message")), out.text);
+    } else if out.kind == 2 {
+        h_out_raw(ti_cat(name, h_s(".result")), h_s("error"));
+        h_out(ti_cat(name, h_s(".message")), out.text);
+    } else if out.kind == 0 {
+        h_out_raw(ti_cat(name, h_s(".result")), h_s("ok_none"));
+    } else {
+        h_out_raw(ti_cat(name, h_s(".result")), h_s("ok_some"));
+        h_out(ti_cat(name, h_s(".content")), out.text);
+    };
+}
+
+fn h_sec_editor() {
+    h_out_opt(
+        h_at(h_s("editor_command"), 0),
+        ti_editor_command(Option::Some(h_s("vim")), Option::Some(h_s("nano"))));
+    h_out_opt(
+        h_at(h_s("editor_command"), 1),
+        ti_editor_command(Option::Some(h_s("")), Option::Some(h_s("nano"))));
+    h_out_opt(
+        h_at(h_s("editor_command"), 2),
+        ti_editor_command(Option::Some(h_s("")), Option::Some(h_s(""))));
+    h_out_opt(
+        h_at(h_s("editor_command"), 3),
+        ti_editor_command(
+            Option::Some(h_s("code --wait")), Option::Some(h_s(""))));
+    let contents: Vec<Str> = Vec::new();
+    contents.push(h_s("hello\n"));
+    contents.push(h_s("hello\r\n"));
+    contents.push(h_s("a\nb\n"));
+    contents.push(h_s("hello"));
+    contents.push(h_s("\n"));
+    contents.push(h_s("a\rb\n"));
+    contents.push(h_s(""));
+    let i: i64 = 0;
+    while i < len(contents) {
+        h_out(
+            h_at(h_s("normalize_editor"), i),
+            ti_normalize_editor_content(contents[i]));
+        i = i + 1;
+    }
+    let base: TiState = h_of_text(h_s("hi @file and @agent"));
+    base.mentions.push(TiMention {
+        kind: 0, name: h_s("file"), start: 3, stop: 8, text: h_s("@file"),
+    });
+    base.mentions.push(TiMention {
+        kind: 1, name: h_s("agent"), start: 13, stop: 19, text: h_s("@agent"),
+    });
+    base.pasted.push(TiPasted {
+        text: h_s("P"), label: h_s("[Pasted ~1 lines]"), start: 0, stop: 2,
+    });
+    h_dump_state_v(
+        h_s("apply_editor_none"), ti_apply_editor_result(ti_clone_state(&base), ti_none_str()));
+    h_dump_state_v(
+        h_s("apply_editor_empty"), ti_apply_editor_result(
+            ti_clone_state(&base), Option::Some(h_s(""))));
+    h_dump_state_v(
+        h_s("apply_editor_realign"), ti_apply_editor_result(
+            ti_clone_state(&base),
+            Option::Some(h_s("xx @agent yy @file zz\n"))));
+    h_dump_state_v(
+        h_s("apply_editor_missing"), ti_apply_editor_result(
+            ti_clone_state(&base), Option::Some(h_s("no mentions here"))));
+    h_dump_state_v(
+        h_s("apply_editor_multiline"), ti_apply_editor_result(
+            ti_clone_state(&base), Option::Some(h_s("line1\n@file\n"))));
+    h_run_editor(
+        "open_editor_none", "", "hello", ti_none_str(),
+        h_editor_host(
+            Option::Some(h_s("")), Option::Some(h_s("")), ti_none_str(),
+            0, 0, h_s("")));
+    h_run_editor(
+        "open_editor_edit", "/tmp/ti_editor_edit.sh", "hello prompt",
+        Option::Some(h_s("hello prompt")),
+        h_editor_host(
+            Option::Some(h_s("/tmp/ti_editor_edit.sh")), Option::Some(h_s("")),
+            ti_none_str(), 0, 0, h_s("edited text\n")));
+    h_run_editor(
+        "open_editor_empty", "/tmp/ti_editor_empty.sh", "hello",
+        Option::Some(h_s("hello")),
+        h_editor_host(
+            Option::Some(h_s("/tmp/ti_editor_empty.sh")), Option::Some(h_s("")),
+            ti_none_str(), 0, 0, h_s("")));
+    h_run_editor(
+        "open_editor_fail", "/tmp/ti_editor_fail.sh", "hello",
+        Option::Some(h_s("hello")),
+        h_editor_host(
+            Option::Some(h_s("/tmp/ti_editor_fail.sh")), Option::Some(h_s("")),
+            ti_none_str(), 0, 3, h_s("")));
+    h_run_editor(
+        "open_editor_kill", "/tmp/ti_editor_kill.sh", "hello", ti_none_str(),
+        h_editor_host(
+            Option::Some(h_s("/tmp/ti_editor_kill.sh")), Option::Some(h_s("")),
+            ti_none_str(), 1, -7, h_s("")));
+    h_run_editor(
+        "open_editor_missing", "/nonexistent_xyz_editor", "hello",
+        ti_none_str(),
+        h_editor_host(
+            Option::Some(h_s("/nonexistent_xyz_editor")), Option::Some(h_s("")),
+            Option::Some(h_s("No such file or directory")), 0, 0, h_s("")));
+    h_run_editor(
+        "open_editor_multiword", "sh /tmp/ti_editor_edit.sh", "multi",
+        Option::Some(h_s("multi")),
+        h_editor_host(
+            Option::Some(h_s("sh /tmp/ti_editor_edit.sh")), Option::Some(h_s("")),
+            ti_none_str(), 0, 0, h_s("edited text\n")));
+}
+
+fn h_sec_submit() {
+    h_dump_step_v(h_s("submit_empty"), ti_submit(h_of_text(h_s("   "))));
+    h_dump_step_v(h_s("submit_exit"), ti_submit(h_of_text(h_s("exit"))));
+    h_dump_step_v(h_s("submit_quit"), ti_submit(h_of_text(h_s(" quit "))));
+    h_dump_step_v(h_s("submit_q"), ti_submit(h_of_text(h_s(":q"))));
+    h_dump_step_v(
+        h_s("submit_normal"), ti_submit(h_of_text(h_s("hello world"))));
+    let shell: TiState = h_of_text(h_s("ls -la"));
+    shell.mode = 1;
+    h_dump_step_v(h_s("submit_shell"), ti_submit(shell));
+    h_dump_step_v(h_s("submit_pasted"), ti_submit(h_folded()));
+    h_dump_step_v(h_s("submit_autocomplete_open"), ti_submit(h_open_ac()));
+    h_dump_step_v(
+        h_s("submit_with_files"), ti_submit(ti_insert_file_chip(
+            h_of_text(h_s("look ")), h_s("file:///a.png"),
+            Option::Some(h_s("a.png")), ti_none_str(), h_s("[Image 1]"))));
+    h_dump_state_v(h_s("clear_short"), ti_clear_prompt(h_of_text(h_s("short"))));
+    h_dump_state_v(
+        h_s("clear_long"), ti_clear_prompt(h_of_text(h_s("this is a fairly long draft text"))));
+    h_dump_state_v(
+        h_s("clear_exact20"), ti_clear_prompt(h_of_text(ti_repeat(97, 20))));
+    h_dump_state_v(
+        h_s("clear_19"), ti_clear_prompt(h_of_text(ti_repeat(97, 19))));
+    h_dump_state_v(h_s("clear_pasted"), ti_clear_prompt(h_folded()));
+    let skill_only: TiState = h_of_text(h_s("@lint"));
+    skill_only.mentions.push(TiMention {
+        kind: 2, name: h_s("lint"), start: 0, stop: 5, text: h_s("@lint"),
+    });
+    h_dump_state_v(h_s("clear_skill_only"), ti_clear_prompt(skill_only));
+    let agent: TiState = h_of_text(h_s("@reviewer"));
+    agent.mentions.push(TiMention {
+        kind: 1, name: h_s("reviewer"), start: 0, stop: 9,
+        text: h_s("@reviewer"),
+    });
+    h_dump_state_v(h_s("clear_agent"), ti_clear_prompt(agent));
+    let clear_shell: TiState = h_of_text(h_s("ls"));
+    clear_shell.mode = 1;
+    h_dump_state_v(
+        h_s("clear_shell_keeps_mode"), ti_clear_prompt(clear_shell));
+    let reset: TiState = h_folded();
+    reset.mode = 1;
+    reset.history.push(h_entry(h_s("h"), 0));
+    reset.history_index = -1;
+    h_dump_state_v(h_s("reset_composer"), ti_reset_composer(reset));
+}
+
+
+fn h_step_base() -> TiState {
+    let s: TiState = h_of_text_w(5, h_s("hello world foo"));
+    s.cursor = 8;
+    s.history.push(h_entry(h_s("old cmd"), 0));
+    return s;
+}
+
+fn h_key(kind: i64) -> TiKey {
+    return TiKey { kind: kind, text: h_s("") };
+}
+
+fn h_key_text(kind: i64, text: Str) -> TiKey {
+    return TiKey { kind: kind, text: text };
+}
+
+fn h_sec_step_keys() {
+    let base: TiState = h_step_base();
+    let names: Vec<Str> = Vec::new();
+    let kinds: Vec<i64> = Vec::new();
+    names.push(h_s("enter")); kinds.push(1);
+    names.push(h_s("newline")); kinds.push(2);
+    names.push(h_s("left")); kinds.push(3);
+    names.push(h_s("right")); kinds.push(4);
+    names.push(h_s("up")); kinds.push(5);
+    names.push(h_s("down")); kinds.push(6);
+    names.push(h_s("select_left")); kinds.push(7);
+    names.push(h_s("select_right")); kinds.push(8);
+    names.push(h_s("select_up")); kinds.push(9);
+    names.push(h_s("select_down")); kinds.push(10);
+    names.push(h_s("line_home")); kinds.push(11);
+    names.push(h_s("line_end")); kinds.push(12);
+    names.push(h_s("select_line_home")); kinds.push(13);
+    names.push(h_s("select_line_end")); kinds.push(14);
+    names.push(h_s("visual_line_home")); kinds.push(15);
+    names.push(h_s("visual_line_end")); kinds.push(16);
+    names.push(h_s("select_visual_line_home")); kinds.push(17);
+    names.push(h_s("select_visual_line_end")); kinds.push(18);
+    names.push(h_s("buffer_home")); kinds.push(19);
+    names.push(h_s("buffer_end")); kinds.push(20);
+    names.push(h_s("select_buffer_home")); kinds.push(21);
+    names.push(h_s("select_buffer_end")); kinds.push(22);
+    names.push(h_s("select_all")); kinds.push(23);
+    names.push(h_s("word_forward")); kinds.push(24);
+    names.push(h_s("word_backward")); kinds.push(25);
+    names.push(h_s("select_word_forward")); kinds.push(26);
+    names.push(h_s("select_word_backward")); kinds.push(27);
+    names.push(h_s("backspace")); kinds.push(28);
+    names.push(h_s("delete")); kinds.push(29);
+    names.push(h_s("delete_line")); kinds.push(30);
+    names.push(h_s("delete_to_line_end")); kinds.push(31);
+    names.push(h_s("delete_to_line_start")); kinds.push(32);
+    names.push(h_s("delete_word_forward")); kinds.push(33);
+    names.push(h_s("delete_word_backward")); kinds.push(34);
+    names.push(h_s("undo")); kinds.push(35);
+    names.push(h_s("redo")); kinds.push(36);
+    names.push(h_s("tab")); kinds.push(37);
+    names.push(h_s("ctrl_p")); kinds.push(38);
+    names.push(h_s("ctrl_n")); kinds.push(39);
+    names.push(h_s("escape")); kinds.push(40);
+    names.push(h_s("ctrl_c")); kinds.push(41);
+    names.push(h_s("editor")); kinds.push(43);
+    names.push(h_s("other")); kinds.push(44);
+    let i: i64 = 0;
+    while i < len(names) {
+        h_dump_step_v(
+            ti_cat(h_s("step_"), names[i]), ti_step(ti_clone_state(&base), h_key(kinds[i])));
+        i = i + 1;
+    }
+}
+
+fn h_sec_step() {
+    let base: TiState = h_step_base();
+    h_dump_step_v(
+        h_s("step_char"), ti_step(ti_clone_state(&base), h_key_text(0, h_s("X"))));
+    h_dump_step_v(
+        h_s("step_char_bang_empty"), ti_step(h_of_text(h_s("")), h_key_text(0, h_s("!"))));
+    h_dump_step_v(
+        h_s("step_char_bang_nonempty"), ti_step(h_of_text(h_s("x")), h_key_text(0, h_s("!"))));
+    let bang_shell: TiState = h_of_text(h_s(""));
+    bang_shell.mode = 1;
+    h_dump_step_v(
+        h_s("step_char_bang_shell"), ti_step(bang_shell, h_key_text(0, h_s("!"))));
+    h_dump_step_v(
+        h_s("step_paste"), ti_step(ti_clone_state(&base), h_key_text(42, h_s("a\nb\nc"))));
+    let esc_shell: TiState = h_of_text(h_s("ls"));
+    esc_shell.mode = 1;
+    h_dump_step_v(h_s("step_escape_shell"), ti_step(esc_shell, h_key(40)));
+    let ctrl_c_shell: TiState = h_of_text(h_s(""));
+    ctrl_c_shell.mode = 1;
+    h_dump_step_v(
+        h_s("step_ctrl_c_shell_empty"), ti_step(ctrl_c_shell, h_key(41)));
+    h_dump_step_v(
+        h_s("step_ctrl_c_empty"), ti_step(h_of_text(h_s("")), h_key(41)));
+    let bs_shell: TiState = h_of_text(h_s("ls"));
+    bs_shell.mode = 1;
+    bs_shell.cursor = 0;
+    h_dump_step_v(h_s("step_backspace_shell_start"), ti_step(bs_shell, h_key(28)));
+    let bs_start: TiState = ti_clone_state(&base);
+    bs_start.cursor = 0;
+    h_dump_step_v(h_s("step_backspace_start"), ti_step(bs_start, h_key(28)));
+    h_dump_step_v(
+        h_s("step_delete_end"), ti_step(ti_clone_state(&base), h_key(29)));
+    let sel: TiState = ti_clone_state(&base);
+    sel.anchor = Option::Some(6);
+    sel.cursor = 11;
+    h_dump_step_v(
+        h_s("step_left_selection"), ti_step(ti_clone_state(&sel), h_key(3)));
+    h_dump_step_v(
+        h_s("step_right_selection"), ti_step(ti_clone_state(&sel), h_key(4)));
+    h_dump_step_v(
+        h_s("step_backspace_selection"), ti_step(ti_clone_state(&sel), h_key(28)));
+    h_dump_step_v(
+        h_s("step_delete_selection"), ti_step(ti_clone_state(&sel), h_key(29)));
+    h_dump_step_v(
+        h_s("step_char_selection"), ti_step(ti_clone_state(&sel), h_key_text(0, h_s("Y"))));
+    let emoji: TiState =
+        h_of_text(h_unhex("61f09f91a8e2808df09f91a9e2808df09f91a762"));
+    emoji.cursor = 19;
+    h_dump_step_v(h_s("step_left_zwj"), ti_step(emoji, h_key(3)));
+    h_dump_step_v(
+        h_s("step_backspace_flag"), ti_step(h_of_text(h_unhex("f09f87baf09f87b8")), h_key(28)));
+    let combining: TiState = h_of_text(h_unhex("65cc8178"));
+    combining.cursor = 0;
+    h_dump_step_v(h_s("step_delete_combining"), ti_step(combining, h_key(29)));
+    let u1: TiStepOut = ti_step(h_of_text(h_s("")), h_key_text(0, h_s("a")));
+    let u2: TiStepOut =
+        ti_step(ti_clone_state(&u1.state), h_key_text(0, h_s("b")));
+    let u3: TiStepOut =
+        ti_step(ti_clone_state(&u2.state), h_key_text(0, h_s("c")));
+    h_dump_state(h_s("undo_chain_typed"), &u3.state);
+    let u4: TiStepOut = ti_step(ti_clone_state(&u3.state), h_key(35));
+    h_dump_state(h_s("undo_once"), &u4.state);
+    let u5: TiStepOut = ti_step(ti_clone_state(&u4.state), h_key(35));
+    h_dump_state(h_s("undo_twice"), &u5.state);
+    let u6: TiStepOut = ti_step(ti_clone_state(&u5.state), h_key(36));
+    h_dump_state(h_s("redo_once"), &u6.state);
+    let u7: TiStepOut =
+        ti_step(ti_clone_state(&u6.state), h_key_text(0, h_s("z")));
+    h_dump_state(h_s("undo_then_type"), &u7.state);
+    h_dump_step_v(
+        h_s("redo_cleared"), ti_step(ti_clone_state(&u7.state), h_key(36)));
+    h_dump_step_v(h_s("undo_empty"), ti_step(h_of_text(h_s("x")), h_key(35)));
+}
+
+fn h_sec_step_ac() {
+    let open_ac: TiState = h_open_ac();
+    let open_cmd: TiState = h_open_cmd();
+    let names: Vec<Str> = Vec::new();
+    let kinds: Vec<i64> = Vec::new();
+    names.push(h_s("up")); kinds.push(5);
+    names.push(h_s("down")); kinds.push(6);
+    names.push(h_s("ctrl_p")); kinds.push(38);
+    names.push(h_s("ctrl_n")); kinds.push(39);
+    names.push(h_s("escape")); kinds.push(40);
+    names.push(h_s("enter")); kinds.push(1);
+    names.push(h_s("tab")); kinds.push(37);
+    names.push(h_s("ctrl_c")); kinds.push(41);
+    names.push(h_s("left")); kinds.push(3);
+    let i: i64 = 0;
+    while i < len(names) {
+        h_dump_step_v(
+            ti_cat(h_s("step_ac_"), names[i]), ti_step(ti_clone_state(&open_ac), h_key(kinds[i])));
+        i = i + 1;
+    }
+    h_dump_step_v(
+        h_s("step_ac_char"), ti_step(ti_clone_state(&open_ac), h_key_text(0, h_s("i"))));
+    i = 0;
+    while i < len(names) {
+        h_dump_step_v(
+            ti_cat(h_s("step_ac_cmd_"), names[i]), ti_step(ti_clone_state(&open_cmd), h_key(kinds[i])));
+        i = i + 1;
+    }
+    h_dump_step_v(
+        h_s("step_ac_cmd_char"), ti_step(ti_clone_state(&open_cmd), h_key_text(0, h_s("i"))));
+    let base: TiState = h_step_base();
+    h_dump_state_v(
+        h_s("move_to_plain"), ti_move_to(ti_clone_state(&base), 2, false));
+    h_dump_state_v(
+        h_s("move_to_select"), ti_move_to(ti_clone_state(&base), 2, true));
+    let anchored: TiState = ti_clone_state(&base);
+    anchored.anchor = Option::Some(5);
+    h_dump_state_v(
+        h_s("move_to_select_anchored"), ti_move_to(anchored, 2, true));
+    h_dump_step_v(
+        h_s("step_with_candidates_at"), ti_step_with_candidates(
+            h_of_text(h_s("hi ")), h_candidates(), h_key_text(0, h_s("@"))));
+    h_dump_step_v(
+        h_s("step_with_candidates_slash"), ti_step_with_candidates(
+            h_of_text(h_s("")), h_candidates(), h_key_text(0, h_s("/"))));
+    h_dump_step_v(
+        h_s("step_with_candidates_type"), ti_step_with_candidates(
+            ti_clone_state(&open_ac), h_candidates(), h_key_text(0, h_s("i"))));
+    h_dump_step_v(
+        h_s("step_with_candidates_backspace"), ti_step_with_candidates(
+            ti_clone_state(&open_ac), h_candidates(), h_key(28)));
+    h_dump_step_v(
+        h_s("step_with_candidates_left"), ti_step_with_candidates(
+            ti_clone_state(&open_ac), h_candidates(), h_key(3)));
+    h_dump_step_v(
+        h_s("step_with_candidates_newline"), ti_step_with_candidates(
+            h_of_text(h_s("/he")), h_candidates(), h_key(2)));
+    h_dump_step_v(
+        h_s("step_with_candidates_paste"), ti_step_with_candidates(
+            h_of_text(h_s("")), h_candidates(), h_key_text(42, h_s("@ma"))));
+}
+
+fn main() {
+    h_sec_constructors();
+    h_sec_utf8();
+    h_sec_geo();
+    h_sec_edit();
+    h_sec_word();
+    h_sec_history();
+    h_sec_paste();
+    h_sec_triggers();
+    h_sec_fuzzy();
+    h_sec_parse_range();
+    h_sec_refresh();
+    h_sec_select();
+    h_sec_editor();
+    h_sec_submit();
+    h_sec_step_keys();
+    h_sec_step();
+    h_sec_step_ac();
+    str_println(h_s("done"));
+}
