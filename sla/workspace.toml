@@ -171,4 +171,5 @@ members = [
     "system_prompt",
     "machine",
     "embedding",
+    "session_asset",
 ]

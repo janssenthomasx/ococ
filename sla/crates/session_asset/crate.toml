@@ -1,0 +1,4 @@
+name = "session_asset"
+deps = ["str_util", "message", "live_overlay", "push_crypto"]
+entry = "src/session_asset.sla"
+oracle = "lib/session_asset.ml (asset draft extraction: extname/mime/type, path resolve/relative, file URL, base64, generated/attachments/mentioned-assets, drafts_of + extract reachability; Message.t face via the live_overlay store model, Provider_bedrock.sha256_hex via push_crypto pc_sha256_hex)"

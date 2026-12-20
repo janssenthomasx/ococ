@@ -1,0 +1,1794 @@
+// Session_asset -- SLA port of lib/session_asset.ml (session
+// asset extraction, aligned with packages/core/src/session/
+// asset.ts [extract] and packages/util/src/media.ts). The
+// module reads nothing from disk: drafts name bytes (hash) or
+// candidate paths for later lookup, so the port is pure given
+// the message, directory and home strings.
+//
+// Representation mappings (behavior identical, see GAPS.md):
+//   - string -> Str (str_util, G1); int -> i64 (63-bit OCaml
+//     ints fit; ordinal = part * 1_000_000 + item stays far
+//     inside i64 for every constructible part count).
+//   - Message.t -> the live_overlay store model (G31/G14):
+//     MsgMessage handles (kind + index) into per-variant
+//     stores. drafts_of reads only User (base.metadata,
+//     files), Synthetic (base.metadata, text) and Assistant
+//     (content Text/Tool parts, time_completed); the other
+//     eight variants yield no drafts and their payloads are
+//     never observed here, so no stores for them are threaded.
+//     Tool states other than Completed (kind 2) and content
+//     parts other than Text (0) / Tool (3) are skipped by kind
+//     check without dereference, exactly as the OCaml match
+//     discards them.
+//   - Message.json -> Json/JsonField (message crate);
+//     json_string is List.assoc_opt (first key match wins)
+//     followed by the String match, so a first non-string
+//     value for the key yields None even if a later field
+//     carries a string.
+//   - Provider_bedrock.sha256_hex -> pc_sha256_hex
+//     (push_crypto ported the same Provider_bedrock SHA-256).
+//   - SessionStored appears in the original only as a comment
+//     (refHash media: prefix); the prefix test is inline.
+//   - resolve ~windows "" "C:" raises Invalid_argument in
+//     OCaml (String.sub past the end on the drive-only form);
+//     the port panics 9110 at the same point. Option.get on
+//     asset_type in generated/replies is unreachable (every
+//     mime reaching it classifies); the port panics 9111
+//     there to mirror the raise shape.
+@import "../../str_util/src/str_util.sla"
+@import "../../message/src/message.sla"
+@import "../../live_overlay/src/live_overlay.sla"
+@import "../../push_crypto/src/push_crypto.sla"
+
+// ---- small helpers ----
+
+fn sasset_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn sasset_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn sasset_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn sasset_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn sasset_str_copy(s: Str) -> Str {
+    return str_sub(s, 0, s.len);
+}
+
+fn sasset_int_to_str(v: i64) -> Str {
+    if v == 0 { return sasset_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let out: Vec<u8> = Vec::new();
+    while n > 0 {
+        out.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let rev: Vec<u8> = Vec::new();
+    if neg { rev.push(45 as u8); };
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        rev.push(out[i]);
+        i = i - 1;
+    }
+    return str_from_vec(rev);
+}
+
+fn sasset_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sasset_len(s) {
+        let b: i64 = sasset_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// OCaml String.trim: strips space, tab, LF, CR and form feed.
+fn sasset_is_trim_byte(b: i64) -> bool {
+    if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 { return true; };
+    return false;
+}
+
+fn sasset_trim(s: Str) -> Str {
+    let n: i64 = sasset_len(s);
+    let lo: i64 = 0;
+    while lo < n && sasset_is_trim_byte(sasset_byte(s, lo)) {
+        lo = lo + 1;
+    }
+    let hi: i64 = n;
+    while hi > lo && sasset_is_trim_byte(sasset_byte(s, hi - 1)) {
+        hi = hi - 1;
+    }
+    return sasset_sub(s, lo, hi - lo);
+}
+
+fn sasset_starts_with(s: Str, prefix: Str) -> bool {
+    if sasset_len(s) < sasset_len(prefix) { return false; };
+    return str_equal(sasset_sub(s, 0, sasset_len(prefix)), prefix);
+}
+
+fn sasset_is_letter(b: i64) -> bool {
+    if b >= 97 && b <= 122 { return true; };
+    if b >= 65 && b <= 90 { return true; };
+    return false;
+}
+
+fn sasset_index_from(s: Str, from: i64, byte: i64) -> i64 {
+    let i: i64 = from;
+    while i < sasset_len(s) {
+        if sasset_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sasset_index(s: Str, byte: i64) -> i64 {
+    return sasset_index_from(s, 0, byte);
+}
+
+fn sasset_rindex(s: Str, byte: i64) -> i64 {
+    let i: i64 = sasset_len(s) - 1;
+    let found: i64 = -1;
+    let done: bool = false;
+    while i >= 0 && !done {
+        if sasset_byte(s, i) == byte {
+            found = i;
+            done = true;
+        };
+        i = i - 1;
+    }
+    return found;
+}
+
+// find_substring: first index >= from where needle occurs, -1
+// for None. Byte-compare form of the original's String.sub
+// equality loop (identical results, including empty needle).
+fn sasset_find_substring(s: Str, needle: Str, from: i64) -> i64 {
+    let n: i64 = sasset_len(needle);
+    let slen: i64 = sasset_len(s);
+    let i: i64 = from;
+    let found: i64 = -1;
+    let done: bool = false;
+    while i + n <= slen && !done {
+        let eq: bool = true;
+        let k: i64 = 0;
+        while k < n && eq {
+            if sasset_byte(s, i + k) != sasset_byte(needle, k) { eq = false; };
+            k = k + 1;
+        }
+        if eq {
+            found = i;
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sasset_contains(s: Str, needle: Str) -> bool {
+    return sasset_find_substring(s, needle, 0) >= 0;
+}
+
+// String.split_on_char: keeps empty segments; "" -> [""].
+fn sasset_split_char(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= sasset_len(s) {
+        if i == sasset_len(s) || sasset_byte(s, i) == sep {
+            out.push(sasset_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sasset_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = sasset_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sasset_mem_str(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(v) && !found {
+        if str_equal(v[i], s) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sasset_copy_strs(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(sasset_str_copy(v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sasset_ordinal(part: i64, item: i64) -> i64 {
+    return (part * 1000000) + item;
+}
+
+// ---- asset extension / mime tables ----
+
+struct SassetExt {
+    ext: Str,
+    mime: Str,
+}
+
+fn sasset_ext_push(v: &Vec<SassetExt>, ext: string, mime: string) {
+    v.push(SassetExt { ext: sasset_s(ext), mime: sasset_s(mime) });
+}
+
+fn sasset_ext_chunk0(v: &Vec<SassetExt>) {
+    sasset_ext_push(v, ".avif", "image/avif");
+    sasset_ext_push(v, ".bmp", "image/bmp");
+    sasset_ext_push(v, ".gif", "image/gif");
+    sasset_ext_push(v, ".heic", "image/heic");
+    sasset_ext_push(v, ".heif", "image/heif");
+    sasset_ext_push(v, ".ico", "image/x-icon");
+    sasset_ext_push(v, ".jpeg", "image/jpeg");
+    sasset_ext_push(v, ".jpg", "image/jpeg");
+    sasset_ext_push(v, ".png", "image/png");
+    sasset_ext_push(v, ".svg", "image/svg+xml");
+}
+
+fn sasset_ext_chunk1(v: &Vec<SassetExt>) {
+    sasset_ext_push(v, ".tif", "image/tiff");
+    sasset_ext_push(v, ".tiff", "image/tiff");
+    sasset_ext_push(v, ".webp", "image/webp");
+    sasset_ext_push(v, ".avi", "video/x-msvideo");
+    sasset_ext_push(v, ".m4v", "video/mp4");
+    sasset_ext_push(v, ".mkv", "video/x-matroska");
+    sasset_ext_push(v, ".mov", "video/quicktime");
+    sasset_ext_push(v, ".mp4", "video/mp4");
+    sasset_ext_push(v, ".ogv", "video/ogg");
+    sasset_ext_push(v, ".webm", "video/webm");
+}
+
+fn sasset_ext_chunk2(v: &Vec<SassetExt>) {
+    sasset_ext_push(v, ".aac", "audio/aac");
+    sasset_ext_push(v, ".aif", "audio/aiff");
+    sasset_ext_push(v, ".aiff", "audio/aiff");
+    sasset_ext_push(v, ".caf", "audio/x-caf");
+    sasset_ext_push(v, ".flac", "audio/flac");
+    sasset_ext_push(v, ".m4a", "audio/mp4");
+    sasset_ext_push(v, ".mp3", "audio/mpeg");
+    sasset_ext_push(v, ".oga", "audio/ogg");
+    sasset_ext_push(v, ".ogg", "audio/ogg");
+    sasset_ext_push(v, ".opus", "audio/ogg");
+}
+
+fn sasset_ext_chunk3(v: &Vec<SassetExt>) {
+    sasset_ext_push(v, ".wav", "audio/wav");
+    sasset_ext_push(v, ".weba", "audio/webm");
+    sasset_ext_push(v, ".doc", "application/msword");
+    sasset_ext_push(v, ".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    sasset_ext_push(v, ".epub", "application/epub+zip");
+    sasset_ext_push(v, ".key", "application/vnd.apple.keynote");
+    sasset_ext_push(v, ".numbers", "application/vnd.apple.numbers");
+    sasset_ext_push(v, ".odp", "application/vnd.oasis.opendocument.presentation");
+    sasset_ext_push(v, ".ods", "application/vnd.oasis.opendocument.spreadsheet");
+    sasset_ext_push(v, ".odt", "application/vnd.oasis.opendocument.text");
+}
+
+fn sasset_ext_chunk4(v: &Vec<SassetExt>) {
+    sasset_ext_push(v, ".pages", "application/vnd.apple.pages");
+    sasset_ext_push(v, ".pdf", "application/pdf");
+    sasset_ext_push(v, ".ppt", "application/vnd.ms-powerpoint");
+    sasset_ext_push(v, ".pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation");
+    sasset_ext_push(v, ".rtf", "application/rtf");
+    sasset_ext_push(v, ".xls", "application/vnd.ms-excel");
+    sasset_ext_push(v, ".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    sasset_ext_push(v, ".zip", "application/zip");
+}
+
+fn sasset_asset_extensions() -> Vec<SassetExt> {
+    let v: Vec<SassetExt> = Vec::new();
+    sasset_ext_chunk0(&v);
+    sasset_ext_chunk1(&v);
+    sasset_ext_chunk2(&v);
+    sasset_ext_chunk3(&v);
+    sasset_ext_chunk4(&v);
+    return v;
+}
+
+fn sasset_document_mimes() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let exts: Vec<SassetExt> = sasset_asset_extensions();
+    let i: i64 = 0;
+    while i < len(exts) {
+        let mime: Str = exts[i].mime;
+        if sasset_len(mime) > 12 && str_equal(sasset_sub(mime, 0, 12), sasset_s("application/")) {
+            out.push(sasset_str_copy(mime));
+        };
+        i = i + 1;
+    }
+    out.push(sasset_s("application/x-iwork-pages-sffpages"));
+    out.push(sasset_s("application/x-iwork-numbers-sffnumbers"));
+    out.push(sasset_s("application/x-iwork-keynote-sffkey"));
+    out.push(sasset_s("application/x-iwork-keynote-sffkeynote"));
+    out.push(sasset_s("application/x-zip-compressed"));
+    out.push(sasset_s("text/rtf"));
+    return out;
+}
+
+fn sasset_extname(name: Str) -> Str {
+    let base: Str = name;
+    let slash: i64 = sasset_rindex(name, 47);
+    if slash >= 0 {
+        base = sasset_sub(name, slash + 1, sasset_len(name) - slash - 1);
+    } else {
+        let back: i64 = sasset_rindex(name, 92);
+        if back >= 0 {
+            base = sasset_sub(name, back + 1, sasset_len(name) - back - 1);
+        };
+    };
+    let dot: i64 = sasset_rindex(base, 46);
+    if dot == 0 { return sasset_s(""); };
+    if dot > 0 {
+        return sasset_lower(sasset_sub(base, dot, sasset_len(base) - dot));
+    };
+    return sasset_s("");
+}
+
+fn sasset_asset_mime(name: Str) -> Option<Str> {
+    let ext: Str = sasset_extname(name);
+    let exts: Vec<SassetExt> = sasset_asset_extensions();
+    let found: Option<Str> = None;
+    let done: bool = false;
+    let i: i64 = 0;
+    while i < len(exts) && !done {
+        if str_equal(exts[i].ext, ext) {
+            found = Some(sasset_str_copy(exts[i].mime));
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+// asset_type ?name mime. The original recurses once with the
+// sniffed mime and no name; the loop form is identical (the
+// second pass has no name, so it cannot sniff again).
+fn sasset_asset_type(name: Option<Str>, mime: Str) -> Option<Str> {
+    let docs: Vec<Str> = sasset_document_mimes();
+    let cur_mime: Str = mime;
+    let cur_name: Option<Str> = copy_opt_str(&name);
+    let result: Option<Str> = None;
+    let done: bool = false;
+    while !done {
+        let semi: i64 = sasset_index(cur_mime, 59);
+        let base_raw: Str = cur_mime;
+        if semi >= 0 { base_raw = sasset_sub(cur_mime, 0, semi); };
+        let type_: Str = sasset_lower(sasset_trim(base_raw));
+        if sasset_starts_with(type_, sasset_s("image/")) {
+            result = Some(sasset_s("image"));
+            done = true;
+        } else if sasset_starts_with(type_, sasset_s("video/")) {
+            result = Some(sasset_s("video"));
+            done = true;
+        } else if sasset_starts_with(type_, sasset_s("audio/")) {
+            result = Some(sasset_s("audio"));
+            done = true;
+        } else if sasset_mem_str(&docs, type_) {
+            result = Some(sasset_s("document"));
+            done = true;
+        } else if !str_equal(type_, sasset_s("")) && !str_equal(type_, sasset_s("application/octet-stream")) {
+            result = None;
+            done = true;
+        } else {
+            let sniffed: Option<Str> = None;
+            match cur_name {
+                Some(n) => { sniffed = sasset_asset_mime(n); },
+                None => { sniffed = None; },
+            }
+            match sniffed {
+                Some(m) => {
+                    cur_mime = m;
+                    cur_name = None;
+                },
+                None => {
+                    result = None;
+                    done = true;
+                },
+            }
+        };
+    }
+    return result;
+}
+
+// ---- paths ----
+
+fn sasset_network_path(file: Str) -> bool {
+    if sasset_len(file) < 2 { return false; };
+    let b0: i64 = sasset_byte(file, 0);
+    let b1: i64 = sasset_byte(file, 1);
+    if (b0 == 47 || b0 == 92) && (b1 == 47 || b1 == 92) { return true; };
+    return false;
+}
+
+fn sasset_drive_form(s: Str) -> bool {
+    if sasset_len(s) < 3 { return false; };
+    if !sasset_is_letter(sasset_byte(s, 0)) { return false; };
+    if sasset_byte(s, 1) != 58 { return false; };
+    let b2: i64 = sasset_byte(s, 2);
+    if b2 == 92 || b2 == 47 { return true; };
+    return false;
+}
+
+fn sasset_is_windows_directory(directory: Str) -> bool {
+    if sasset_network_path(directory) { return true; };
+    return sasset_drive_form(directory);
+}
+
+fn sasset_is_absolute(windows: bool, path: Str) -> bool {
+    if windows {
+        if sasset_network_path(path) { return true; };
+        if sasset_drive_form(path) { return true; };
+        if sasset_len(path) >= 1 {
+            let b0: i64 = sasset_byte(path, 0);
+            if b0 == 92 || b0 == 47 { return true; };
+        };
+        return false;
+    };
+    if sasset_len(path) >= 1 && sasset_byte(path, 0) == 47 { return true; };
+    return false;
+}
+
+fn sasset_normalize_seps(windows: bool, s: Str) -> Str {
+    if !windows { return s; };
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sasset_len(s) {
+        let b: i64 = sasset_byte(s, i);
+        if b == 47 { b = 92; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn sasset_sep_str(windows: bool) -> Str {
+    if windows { return sasset_s("\\"); };
+    return sasset_s("/");
+}
+
+fn sasset_sep_byte(windows: bool) -> i64 {
+    if windows { return 92; };
+    return 47;
+}
+
+struct SassetPrefix {
+    prefix: Str,
+    rest: Str,
+}
+
+fn sasset_trim_leading(s: Str, both_seps: bool, sep: i64) -> Str {
+    let i: i64 = 0;
+    let go: bool = true;
+    while i < sasset_len(s) && go {
+        let b: i64 = sasset_byte(s, i);
+        if both_seps {
+            if b == 92 || b == 47 { i = i + 1; } else { go = false; };
+        } else {
+            if b == sep { i = i + 1; } else { go = false; };
+        };
+    }
+    return sasset_sub(s, i, sasset_len(s) - i);
+}
+
+fn sasset_split_prefix(windows: bool, joined: Str) -> SassetPrefix {
+    let sep: i64 = sasset_sep_byte(windows);
+    if windows && sasset_len(joined) >= 2 && sasset_byte(joined, 1) == 58 {
+        if sasset_len(joined) == 2 {
+            // OCaml String.sub joined 3 (-1) raises here.
+            panic(9110);
+        };
+        return SassetPrefix {
+            prefix: str_cat(sasset_sub(joined, 0, 2), sasset_s("\\")),
+            rest: sasset_sub(joined, 3, sasset_len(joined) - 3),
+        };
+    };
+    if windows && sasset_network_path(joined) {
+        return SassetPrefix {
+            prefix: sasset_s("\\\\"),
+            rest: sasset_trim_leading(joined, true, sep),
+        };
+    };
+    if sasset_len(joined) >= 1 && sasset_byte(joined, 0) == sep {
+        return SassetPrefix {
+            prefix: sasset_sep_str(windows),
+            rest: sasset_trim_leading(joined, false, sep),
+        };
+    };
+    return SassetPrefix { prefix: sasset_s(""), rest: joined };
+}
+
+// Resolve [path] against [directory] in the directory's
+// flavor, normalizing . and .. segments like node
+// path.resolve (mirrors the OCaml definition step for step).
+fn sasset_resolve(windows: bool, directory: Str, path: Str) -> Str {
+    let sep: i64 = sasset_sep_byte(windows);
+    let npath: Str = sasset_normalize_seps(windows, path);
+    let ndir: Str = sasset_normalize_seps(windows, directory);
+    let joined: Str = npath;
+    if !sasset_is_absolute(windows, npath) {
+        if sasset_len(ndir) > 0 {
+            if sasset_byte(ndir, sasset_len(ndir) - 1) == sep {
+                joined = str_cat(ndir, npath);
+            } else {
+                joined = str_cat(str_cat(ndir, sasset_sep_str(windows)), npath);
+            };
+        };
+    };
+    let pr: SassetPrefix = sasset_split_prefix(windows, joined);
+    let segments: Vec<Str> = sasset_split_char(pr.rest, sep);
+    let stack: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(segments) {
+        let segment: Str = segments[i];
+        if sasset_len(segment) == 0 || str_equal(segment, sasset_s(".")) {
+        } else if str_equal(segment, sasset_s("..")) {
+            if len(stack) > 0 {
+                let dropped: Str = stack.pop().unwrap();
+            };
+        } else {
+            stack.push(sasset_str_copy(segment));
+        };
+        i = i + 1;
+    }
+    return str_cat(pr.prefix, sasset_join(&stack, sasset_sep_str(windows)));
+}
+
+// Only used for the network reachability check.
+fn sasset_relative(windows: bool, from: Str, target: Str) -> Str {
+    let from_r: Str = sasset_resolve(windows, from, sasset_s(""));
+    let target_r: Str = sasset_resolve(windows, from, target);
+    if str_equal(from_r, target_r) { return sasset_s("."); };
+    let prefix: Str = str_cat(from_r, sasset_sep_str(windows));
+    if sasset_len(target_r) > sasset_len(prefix) && str_equal(sasset_sub(target_r, 0, sasset_len(prefix)), prefix) {
+        return sasset_sub(target_r, sasset_len(prefix), sasset_len(target_r) - sasset_len(prefix));
+    };
+    return str_cat(str_cat(sasset_s(".."), sasset_sep_str(windows)), target_r);
+}
+
+// ---- percent decoding / file URLs ----
+
+fn sasset_hex_value(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 97 + 10; };
+    if b >= 65 && b <= 70 { return b - 65 + 10; };
+    return -1;
+}
+
+fn sasset_percent_decode(s: Str) -> Option<Str> {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    let bad: bool = false;
+    while i < sasset_len(s) && !bad {
+        if sasset_byte(s, i) == 37 {
+            if i + 2 < sasset_len(s) && sasset_hex_value(sasset_byte(s, i + 1)) >= 0 && sasset_hex_value(sasset_byte(s, i + 2)) >= 0 {
+                out.push(((sasset_hex_value(sasset_byte(s, i + 1)) * 16) + sasset_hex_value(sasset_byte(s, i + 2))) as u8);
+                i = i + 3;
+            } else {
+                bad = true;
+            };
+        } else {
+            out.push(sasset_byte(s, i) as u8);
+            i = i + 1;
+        };
+    }
+    if bad { return None; };
+    return Some(str_from_vec(out));
+}
+
+// fileURLPath: nothing for a host, a fragment or a malformed
+// escape. file:////evil/share parses host="" and
+// pathname="//evil/share" (WHATWG), mirrored here.
+fn sasset_file_url_path(uri: Str) -> Option<Str> {
+    let lower: Str = sasset_lower(uri);
+    if sasset_len(lower) < 5 || !str_equal(sasset_sub(lower, 0, 5), sasset_s("file:")) {
+        return None;
+    };
+    if str_contains_byte(uri, 35) { return None; };
+    let rest: Str = sasset_sub(uri, 5, sasset_len(uri) - 5);
+    let pathname: Option<Str> = None;
+    let have_pathname: bool = false;
+    if sasset_len(rest) >= 2 && str_equal(sasset_sub(rest, 0, 2), sasset_s("//")) {
+        let after: Str = sasset_sub(rest, 2, sasset_len(rest) - 2);
+        let idx: i64 = sasset_index(after, 47);
+        if idx == 0 {
+            pathname = Some(after);
+            have_pathname = true;
+        } else if idx > 0 {
+            let host: Str = sasset_sub(after, 0, idx);
+            if sasset_len(host) == 0 || str_equal(sasset_lower(host), sasset_s("localhost")) {
+                pathname = Some(sasset_sub(after, idx, sasset_len(after) - idx));
+                have_pathname = true;
+            };
+        };
+    } else {
+        pathname = Some(rest);
+        have_pathname = true;
+    };
+    if !have_pathname { return None; };
+    let path: Str = sasset_s("");
+    match pathname {
+        Some(p) => { path = p; },
+        None => { return None; },
+    }
+    let decoded_opt: Option<Str> = sasset_percent_decode(path);
+    let decoded: Str = sasset_s("");
+    match decoded_opt {
+        Some(d) => { decoded = d; },
+        None => { return None; },
+    }
+    if sasset_len(decoded) >= 3 && sasset_byte(decoded, 0) == 47 && sasset_is_letter(sasset_byte(decoded, 1)) && sasset_byte(decoded, 2) == 58 {
+        return Some(sasset_sub(decoded, 1, sasset_len(decoded) - 1));
+    };
+    return Some(decoded);
+}
+
+fn sasset_local_file(windows: bool, uri: Str, directory: Str) -> Option<Str> {
+    let file_opt: Option<Str> = sasset_file_url_path(uri);
+    let result: Option<Str> = None;
+    match file_opt {
+        Some(file) => { result = Some(sasset_resolve(windows, directory, file)); },
+        None => { result = None; },
+    }
+    return result;
+}
+
+// ---- base64 / sha256 ----
+
+fn sasset_b64_value(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b - 65; };
+    if b >= 97 && b <= 122 { return b - 97 + 26; };
+    if b >= 48 && b <= 57 { return b - 48 + 52; };
+    if b == 43 { return 62; };
+    if b == 47 { return 63; };
+    return -1;
+}
+
+// Lenient decode mirroring the original: '=' CR LF space are
+// dropped first, then any char outside the alphabet is
+// skipped; leftover bits at the end are dropped. The
+// accumulator is masked to the live bit count after each
+// emitted byte, which preserves every extracted byte exactly
+// (the original's unmasked 63-bit accumulator only ever
+// exposes its low `bits` bits to the extraction).
+fn sasset_base64_decode(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let acc: u64 = 0;
+    let bits: i64 = 0;
+    let i: i64 = 0;
+    while i < sasset_len(s) {
+        let b: i64 = sasset_byte(s, i);
+        if b != 61 && b != 10 && b != 13 && b != 32 {
+            let v: i64 = sasset_b64_value(b);
+            if v >= 0 {
+                acc = (acc << (6 as u64)) | (v as u64);
+                bits = bits + 6;
+                if bits >= 8 {
+                    out.push(((acc >> ((bits - 8) as u64)) & (255 as u64)) as u8);
+                    bits = bits - 8;
+                    if bits == 0 {
+                        acc = 0;
+                    } else {
+                        acc = acc & (((1 as u64) << (bits as u64)) - 1);
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn sasset_sha256_hex(text: Str) -> Str {
+    return pc_sha256_hex(text);
+}
+
+// ---- json field access (Message.json) ----
+
+// List.assoc_opt: first field with the key, value copied out.
+fn sasset_assoc(fields: &Vec<JsonField>, key: Str) -> Option<Json> {
+    let found: Option<Json> = None;
+    let done: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) && !done {
+        if str_equal(fields[i].key, key) {
+            found = Some(copy_json(&fields[i].value));
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+// json_string: assoc_opt then the String match; a first
+// non-string value for the key yields None.
+fn sasset_json_string(fields: &Vec<JsonField>, key: Str) -> Option<Str> {
+    let found: Option<Str> = None;
+    let done: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) && !done {
+        if str_equal(fields[i].key, key) {
+            done = true;
+            match &fields[i].value {
+                Json::Text(s) => { found = Some(s); },
+                _ => { found = None; },
+            }
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sasset_meta_fields(metadata: &Option<Vec<JsonField>>) -> Vec<JsonField> {
+    return match metadata {
+        Some(f) => { copy_fields(&f) },
+        None => { Vec::new() }
+    };
+}
+
+fn sasset_is_generator(s: Str) -> bool {
+    if str_equal(s, sasset_s("generate_image")) { return true; };
+    if str_equal(s, sasset_s("experimental_image_generate")) { return true; };
+    if str_equal(s, sasset_s("generate_video")) { return true; };
+    if str_equal(s, sasset_s("experimental_video_generate")) { return true; };
+    return false;
+}
+
+fn sasset_split_comma_space(s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    let done: bool = false;
+    while !done {
+        if i + 1 >= sasset_len(s) {
+            out.push(sasset_sub(s, start, sasset_len(s) - start));
+            done = true;
+        } else if sasset_byte(s, i) == 44 && sasset_byte(s, i + 1) == 32 {
+            out.push(sasset_sub(s, start, i - start));
+            start = i + 2;
+            i = i + 2;
+        } else {
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+// ---- drafts ----
+
+struct SassetDraft {
+    slot: Str,
+    position: i64,
+    source: Str,
+    type_: Str,
+    mime: Str,
+    name: Option<Str>,
+    call_id: Option<Str>,
+    hash: Option<Str>,
+    bytes: Option<i64>,
+    candidates: Option<Vec<Str>>,
+    text: Option<Str>,
+}
+
+fn sasset_mk_draft(slot: Str, position: i64, source: Str, type_: Str, mime: Str, name: Option<Str>, call_id: Option<Str>, hash: Option<Str>, bytes: Option<i64>, candidates: Option<Vec<Str>>, text: Option<Str>) -> SassetDraft {
+    return SassetDraft {
+        slot: slot,
+        position: position,
+        source: source,
+        type_: type_,
+        mime: mime,
+        name: name,
+        call_id: call_id,
+        hash: hash,
+        bytes: bytes,
+        candidates: candidates,
+        text: text,
+    };
+}
+
+fn sasset_single_candidate(file: Str) -> Option<Vec<Str>> {
+    let v: Vec<Str> = Vec::new();
+    v.push(sasset_str_copy(file));
+    return Some(v);
+}
+
+fn sasset_slot_index(prefix: string, index: i64) -> Str {
+    return str_cat(sasset_s(prefix), sasset_int_to_str(index));
+}
+
+fn sasset_copy_draft(d: &SassetDraft) -> SassetDraft {
+    let cands: Option<Vec<Str>> = None;
+    match &d.candidates {
+        Some(cs) => { cands = Some(sasset_copy_strs(&cs)); },
+        None => { cands = None; },
+    }
+    return SassetDraft {
+        slot: d.slot,
+        position: d.position,
+        source: d.source,
+        type_: d.type_,
+        mime: d.mime,
+        name: copy_opt_str(&d.name),
+        call_id: copy_opt_str(&d.call_id),
+        hash: copy_opt_str(&d.hash),
+        bytes: copy_opt_i64(&d.bytes),
+        candidates: cands,
+        text: copy_opt_str(&d.text),
+    };
+}
+
+fn sasset_draft_with_candidates(d: &SassetDraft, candidates: Option<Vec<Str>>) -> SassetDraft {
+    let out: SassetDraft = sasset_copy_draft(d);
+    out.candidates = candidates;
+    return out;
+}
+
+// ---- generated(): saved-image/video notices ----
+
+// The " (model)" terminator scan: a space-paren whose close
+// paren is followed by ".", ".\n" or "; stopped at".
+fn sasset_find_paren(text: Str, from: i64) -> i64 {
+    let i: i64 = from;
+    let found: i64 = -1;
+    let done: bool = false;
+    while i + 1 < sasset_len(text) && !done {
+        if sasset_byte(text, i) == 32 && sasset_byte(text, i + 1) == 40 {
+            let close: i64 = sasset_index_from(text, i, 41);
+            if close < 0 {
+                done = true;
+            } else {
+                let after: Str = sasset_s("");
+                if close + 1 < sasset_len(text) {
+                    let avail: i64 = sasset_len(text) - close - 1;
+                    let take: i64 = avail;
+                    if take > 12 { take = 12; };
+                    after = sasset_sub(text, close + 1, take);
+                };
+                let ok: bool = false;
+                if str_equal(after, sasset_s(".")) { ok = true; };
+                if sasset_len(after) >= 2 && str_equal(sasset_sub(after, 0, 2), sasset_s(".\n")) { ok = true; };
+                if sasset_len(after) >= 12 && str_equal(sasset_sub(after, 0, 12), sasset_s("; stopped at")) { ok = true; };
+                if ok {
+                    found = i;
+                    done = true;
+                } else {
+                    i = i + 1;
+                };
+            };
+        } else {
+            i = i + 1;
+        };
+    }
+    return found;
+}
+
+fn sasset_generated_images(text: Str) -> Option<Vec<Str>> {
+    let start: i64 = sasset_find_substring(text, sasset_s("Saved "), 0);
+    if start < 0 { return None; };
+    let colon: i64 = sasset_find_substring(text, sasset_s(": "), start);
+    if colon < 0 { return None; };
+    let header: Str = sasset_sub(text, start, colon - start);
+    if sasset_find_substring(header, sasset_s("image"), 0) < 0 { return None; };
+    let rest_start: i64 = colon + 2;
+    let stop: i64 = sasset_find_paren(text, rest_start);
+    if stop < 0 { return None; };
+    return Some(sasset_split_comma_space(sasset_sub(text, rest_start, stop - rest_start)));
+}
+
+fn sasset_generated_videos(text: Str) -> Option<Vec<Str>> {
+    let start: i64 = sasset_find_substring(text, sasset_s("Saved "), 0);
+    if start < 0 { return None; };
+    let colon: i64 = sasset_find_substring(text, sasset_s(": "), start);
+    if colon < 0 { return None; };
+    let header: Str = sasset_sub(text, start, colon - start);
+    if sasset_find_substring(header, sasset_s("video"), 0) < 0 { return None; };
+    let rest_start: i64 = colon + 2;
+    let nl: i64 = sasset_index_from(text, rest_start, 10);
+    let line_end: i64 = sasset_len(text);
+    if nl >= 0 { line_end = nl; };
+    let line: Str = sasset_sub(text, rest_start, line_end - rest_start);
+    if sasset_len(line) > 0 && sasset_byte(line, sasset_len(line) - 1) == 46 {
+        return Some(sasset_split_comma_space(sasset_sub(line, 0, sasset_len(line) - 1)));
+    };
+    return None;
+}
+
+fn sasset_generated_file_ok(file: Str) -> bool {
+    if sasset_len(file) >= 1 && sasset_byte(file, 0) == 47 { return true; };
+    return sasset_drive_form(file);
+}
+
+fn sasset_generated_mime(file: Str, is_image: bool) -> Str {
+    let fallback: Str = sasset_s("video/mp4");
+    if is_image { fallback = sasset_s("image/png"); };
+    let named: Option<Str> = sasset_asset_mime(file);
+    let mime: Str = fallback;
+    match named {
+        Some(m) => {
+            let t: Option<Str> = sasset_asset_type(None, m);
+            let is_doc: bool = false;
+            match t {
+                Some(x) => { if str_equal(x, sasset_s("document")) { is_doc = true; }; },
+                None => { is_doc = false; },
+            }
+            if !is_doc { mime = m; };
+        },
+        None => { mime = fallback; },
+    }
+    return mime;
+}
+
+fn sasset_type_or_panic(mime: Str) -> Str {
+    let t: Option<Str> = sasset_asset_type(None, mime);
+    let out: Str = sasset_s("");
+    match t {
+        Some(x) => { out = x; },
+        None => { panic(9111); },
+    }
+    return out;
+}
+
+fn sasset_generated(text: Str, metadata: &Option<Vec<JsonField>>) -> Vec<SassetDraft> {
+    let out: Vec<SassetDraft> = Vec::new();
+    let fields: Vec<JsonField> = sasset_meta_fields(metadata);
+    let source: Option<Str> = sasset_json_string(&fields, sasset_s("source"));
+    let state: Option<Str> = sasset_json_string(&fields, sasset_s("state"));
+    let source_ok: bool = false;
+    match source {
+        Some(s) => { source_ok = sasset_is_generator(s); },
+        None => { source_ok = false; },
+    }
+    let state_ok: bool = false;
+    match state {
+        Some(s) => { state_ok = str_equal(s, sasset_s("completed")); },
+        None => { state_ok = false; },
+    }
+    if !source_ok || !state_ok { return out; };
+    let images: Option<Vec<Str>> = sasset_generated_images(text);
+    let files: Vec<Str> = Vec::new();
+    let is_image: bool = false;
+    let have_files: bool = false;
+    match images {
+        Some(f) => {
+            files = f;
+            is_image = true;
+            have_files = true;
+        },
+        None => {
+            let videos: Option<Vec<Str>> = sasset_generated_videos(text);
+            match videos {
+                Some(f) => {
+                    files = f;
+                    is_image = false;
+                    have_files = true;
+                },
+                None => { have_files = false; },
+            }
+        },
+    }
+    if !have_files { return out; };
+    let kept: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        if sasset_generated_file_ok(files[i]) {
+            kept.push(sasset_str_copy(files[i]));
+        };
+        i = i + 1;
+    }
+    let index: i64 = 0;
+    while index < len(kept) {
+        let file: Str = kept[index];
+        let mime: Str = sasset_generated_mime(file, is_image);
+        out.push(sasset_mk_draft(
+            sasset_slot_index("generated:", index),
+            sasset_ordinal(0, index),
+            sasset_s("generated"),
+            sasset_type_or_panic(mime),
+            mime,
+            None,
+            None,
+            None,
+            None,
+            sasset_single_candidate(file),
+            None
+        ));
+        index = index + 1;
+    }
+    return out;
+}
+
+// ---- attachments ----
+
+fn sasset_attachment_mime(name: Str, mime0: Str) -> Str {
+    if !str_equal(mime0, sasset_s("text/plain")) { return mime0; };
+    let named: Option<Str> = sasset_asset_mime(name);
+    let mime: Str = mime0;
+    match named {
+        Some(m) => {
+            if str_equal(m, sasset_s("application/rtf")) || str_equal(m, sasset_s("image/svg+xml")) {
+                mime = m;
+            };
+        },
+        None => { mime = mime0; },
+    }
+    return mime;
+}
+
+fn sasset_attachments(windows: bool, metadata: &Option<Vec<JsonField>>, directory: Str) -> Vec<SassetDraft> {
+    let out: Vec<SassetDraft> = Vec::new();
+    let fields: Vec<JsonField> = sasset_meta_fields(metadata);
+    let listed: Vec<Json> = Vec::new();
+    let att: Option<Json> = sasset_assoc(&fields, sasset_s("attachments"));
+    match att {
+        Some(v) => {
+            match v {
+                Json::Arr(items) => { listed = items; },
+                _ => { listed = Vec::new(); },
+            }
+        },
+        None => { listed = Vec::new(); },
+    }
+    let index: i64 = 0;
+    while index < len(listed) {
+        match &listed[index] {
+            Json::Obj(efields) => {
+                let name_o: Option<Str> = sasset_json_string(&efields, sasset_s("name"));
+                let mime_o: Option<Str> = sasset_json_string(&efields, sasset_s("mime"));
+                let path_o: Option<Str> = sasset_json_string(&efields, sasset_s("path"));
+                let name: Str = sasset_s("");
+                let mime0: Str = sasset_s("");
+                let path: Str = sasset_s("");
+                let all_some: bool = true;
+                match name_o {
+                    Some(x) => { name = x; },
+                    None => { all_some = false; },
+                }
+                match mime_o {
+                    Some(x) => { mime0 = x; },
+                    None => { all_some = false; },
+                }
+                match path_o {
+                    Some(x) => { path = x; },
+                    None => { all_some = false; },
+                }
+                if all_some {
+                    let mime: Str = sasset_attachment_mime(name, mime0);
+                    let t: Option<Str> = sasset_asset_type(Some(name), mime);
+                    match t {
+                        Some(type_) => {
+                            out.push(sasset_mk_draft(
+                                sasset_slot_index("attachment:", index),
+                                sasset_ordinal(1, index),
+                                sasset_s("user"),
+                                type_,
+                                mime,
+                                Some(name),
+                                None,
+                                None,
+                                None,
+                                sasset_single_candidate(sasset_resolve(windows, directory, path)),
+                                None
+                            ));
+                        },
+                        None => { },
+                    }
+                };
+            },
+            _ => { },
+        }
+        index = index + 1;
+    }
+    return out;
+}
+
+// ---- mentioned assets ----
+
+struct SassetMention {
+    text: Str,
+    mime: Str,
+    candidates: Vec<Str>,
+}
+
+fn sasset_has_asset_extension(line: Str) -> bool {
+    let lower: Str = sasset_lower(line);
+    let exts: Vec<SassetExt> = sasset_asset_extensions();
+    let found: bool = false;
+    let i: i64 = 0;
+    while i < len(exts) && !found {
+        if sasset_find_substring(lower, exts[i].ext, 0) >= 0 { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sasset_is_token_delim(b: i64) -> bool {
+    if b == 32 || b == 9 || b == 34 || b == 39 || b == 40 || b == 41 || b == 91 || b == 93 || b == 60 || b == 62 {
+        return true;
+    };
+    return false;
+}
+
+// Tokenize on whitespace and delimiters, keeping backtick
+// spans whole.
+fn sasset_tokenize(line: Str) -> Vec<Str> {
+    let tokens: Vec<Str> = Vec::new();
+    let buf: Vec<u8> = Vec::new();
+    let in_tick: bool = false;
+    let i: i64 = 0;
+    while i < sasset_len(line) {
+        let c: i64 = sasset_byte(line, i);
+        if c == 96 {
+            if len(buf) > 0 {
+                tokens.push(str_from_vec(buf));
+                buf = Vec::new();
+            };
+            in_tick = !in_tick;
+        } else if !in_tick && sasset_is_token_delim(c) {
+            if len(buf) > 0 {
+                tokens.push(str_from_vec(buf));
+                buf = Vec::new();
+            };
+        } else {
+            buf.push(c as u8);
+        };
+        i = i + 1;
+    }
+    if len(buf) > 0 { tokens.push(str_from_vec(buf)); };
+    return tokens;
+}
+
+// Trailing sentence punctuation, dropped only while the
+// remainder still names no asset mime.
+fn sasset_trim_token(token: Str) -> Str {
+    let s: Str = token;
+    let go: bool = true;
+    while go {
+        if sasset_len(s) == 0 {
+            go = false;
+        } else {
+            let last: i64 = sasset_byte(s, sasset_len(s) - 1);
+            let punct: bool = false;
+            if last == 46 || last == 44 || last == 59 || last == 58 || last == 33 || last == 63 {
+                punct = true;
+            };
+            if !punct {
+                go = false;
+            } else {
+                let m: Option<Str> = sasset_asset_mime(s);
+                let has_mime: bool = false;
+                match m {
+                    Some(x) => { has_mime = true; },
+                    None => { has_mime = false; },
+                }
+                if has_mime {
+                    go = false;
+                } else {
+                    s = sasset_sub(s, 0, sasset_len(s) - 1);
+                };
+            };
+        };
+    }
+    return s;
+}
+
+fn sasset_scheme_char(b: i64) -> bool {
+    if sasset_is_letter(b) { return true; };
+    if b >= 48 && b <= 57 { return true; };
+    if b == 43 || b == 45 || b == 46 { return true; };
+    return false;
+}
+
+fn sasset_is_scheme(s: Str) -> bool {
+    let i: i64 = 0;
+    let ok: bool = true;
+    while i < sasset_len(s) && ok {
+        if !sasset_scheme_char(sasset_byte(s, i)) { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn sasset_mention_file(mention: Str) -> Option<Str> {
+    if sasset_len(mention) >= 5 && str_equal(sasset_lower(sasset_sub(mention, 0, 5)), sasset_s("file:")) {
+        return sasset_file_url_path(mention);
+    };
+    return Some(mention);
+}
+
+fn sasset_mention_path(windows: bool, mention: Str, home: Option<Str>) -> Option<Str> {
+    if str_contains_byte(mention, 42) || str_contains_byte(mention, 63) {
+        return None;
+    };
+    if sasset_len(mention) > 0 {
+        let b0: i64 = sasset_byte(mention, 0);
+        if b0 == 64 || b0 == 45 { return None; };
+    };
+    let file_o: Option<Str> = sasset_mention_file(mention);
+    let file: Str = sasset_s("");
+    match file_o {
+        Some(f) => { file = f; },
+        None => { return None; },
+    }
+    if sasset_network_path(file) { return None; };
+    if sasset_drive_form(file) {
+        if windows { return Some(file); };
+        return None;
+    };
+    let colon: i64 = sasset_index(file, 58);
+    if colon > 0 && sasset_is_scheme(sasset_sub(file, 0, colon)) {
+        return None;
+    };
+    if sasset_len(file) >= 2 && sasset_byte(file, 0) == 126 {
+        let b1: i64 = sasset_byte(file, 1);
+        if b1 == 47 || b1 == 92 {
+            let result: Option<Str> = None;
+            match home {
+                Some(h) => { result = Some(sasset_resolve(windows, h, sasset_sub(file, 2, sasset_len(file) - 2))); },
+                None => { result = None; },
+            }
+            return result;
+        };
+    };
+    return Some(file);
+}
+
+// mentionedAssets subset: backtick/quoted/word mentions of
+// media files in reply text, candidates resolved against
+// directory.
+fn sasset_mentioned_assets(windows: bool, texts: &Vec<Str>, directory: Str, home: Option<Str>) -> Vec<Vec<SassetMention>> {
+    let result: Vec<Vec<SassetMention>> = Vec::new();
+    let ti: i64 = 0;
+    while ti < len(texts) {
+        let found: Vec<SassetMention> = Vec::new();
+        let seen: Vec<Str> = Vec::new();
+        let lines: Vec<Str> = sasset_split_char(texts[ti], 10);
+        let li: i64 = 0;
+        while li < len(lines) {
+            let line: Str = lines[li];
+            if sasset_has_asset_extension(line) {
+                let tokens: Vec<Str> = sasset_tokenize(line);
+                let ki: i64 = 0;
+                while ki < len(tokens) {
+                    let token: Str = sasset_trim_token(tokens[ki]);
+                    let file_o: Option<Str> = sasset_mention_path(windows, token, copy_opt_str(&home));
+                    match file_o {
+                        Some(file) => {
+                            let mime_o: Option<Str> = sasset_asset_mime(file);
+                            match mime_o {
+                                Some(mime) => {
+                                    if !sasset_mem_str(&seen, file) {
+                                        seen.push(sasset_str_copy(file));
+                                        let cands: Vec<Str> = Vec::new();
+                                        cands.push(sasset_resolve(windows, directory, file));
+                                        found.push(SassetMention {
+                                            text: token,
+                                            mime: mime,
+                                            candidates: cands,
+                                        });
+                                    };
+                                },
+                                None => { },
+                            }
+                        },
+                        None => { },
+                    }
+                    ki = ki + 1;
+                }
+            };
+            li = li + 1;
+        }
+        result.push(found);
+        ti = ti + 1;
+    }
+    return result;
+}
+
+// ---- drafts_of ----
+
+fn sasset_drafts_append(dst: &Vec<SassetDraft>, src: &Vec<SassetDraft>) {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(sasset_copy_draft(&src[i]));
+        i = i + 1;
+    }
+}
+
+fn sasset_copy_jsons(v: &Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(copy_json(&v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sasset_user_source_file(windows: bool, fields: &Vec<JsonField>, directory: Str) -> Option<Str> {
+    let src_o: Option<Json> = sasset_assoc(fields, sasset_s("source"));
+    let result: Option<Str> = None;
+    match src_o {
+        Some(v) => {
+            match v {
+                Json::Obj(sfields) => {
+                    let t: Option<Str> = sasset_json_string(&sfields, sasset_s("type"));
+                    let is_uri: bool = false;
+                    match t {
+                        Some(x) => { if str_equal(x, sasset_s("uri")) { is_uri = true; }; },
+                        None => { is_uri = false; },
+                    }
+                    if is_uri {
+                        let u: Option<Str> = sasset_json_string(&sfields, sasset_s("uri"));
+                        match u {
+                            Some(uri) => { result = sasset_local_file(windows, uri, directory); },
+                            None => { result = None; },
+                        }
+                    };
+                },
+                _ => { result = None; },
+            }
+        },
+        None => { result = None; },
+    }
+    return result;
+}
+
+fn sasset_user_file_hash(uri_o: &Option<Str>, bytes_o: &Option<Str>) -> Option<Str> {
+    let result: Option<Str> = None;
+    match uri_o {
+        Some(u) => {
+            if sasset_len(u) > 6 && str_equal(sasset_sub(u, 0, 6), sasset_s("media:")) {
+                result = Some(sasset_sub(u, 6, sasset_len(u) - 6));
+            } else {
+                result = None;
+            };
+        },
+        None => {
+            match bytes_o {
+                Some(b) => { result = Some(sasset_sha256_hex(b)); },
+                None => { result = None; },
+            }
+        },
+    }
+    return result;
+}
+
+fn sasset_user_files(windows: bool, user: &MsgUser, directory: Str, out: &Vec<SassetDraft>) {
+    let files: Vec<Json> = Vec::new();
+    match &user.files {
+        Some(f) => { files = sasset_copy_jsons(&f); },
+        None => { files = Vec::new(); },
+    }
+    let index: i64 = 0;
+    while index < len(files) {
+        match &files[index] {
+            Json::Obj(fields) => {
+                let mime_o: Option<Str> = sasset_json_string(&fields, sasset_s("mime"));
+                match mime_o {
+                    Some(mime) => {
+                        let name_o: Option<Str> = sasset_json_string(&fields, sasset_s("name"));
+                        let t: Option<Str> = sasset_asset_type(copy_opt_str(&name_o), mime);
+                        match t {
+                            Some(type_) => {
+                                let data_o: Option<Str> = sasset_json_string(&fields, sasset_s("data"));
+                                let uri_o: Option<Str> = sasset_json_string(&fields, sasset_s("uri"));
+                                let bytes_o: Option<Str> = None;
+                                match data_o {
+                                    Some(d) => { bytes_o = Some(sasset_base64_decode(d)); },
+                                    None => { bytes_o = None; },
+                                }
+                                let from_o: Option<Str> = sasset_user_source_file(windows, &fields, directory);
+                                let hash: Option<Str> = sasset_user_file_hash(&uri_o, &bytes_o);
+                                let bytes: Option<i64> = None;
+                                match bytes_o {
+                                    Some(b) => { bytes = Some(sasset_len(b)); },
+                                    None => { bytes = None; },
+                                }
+                                let candidates: Option<Vec<Str>> = None;
+                                match from_o {
+                                    Some(f) => { candidates = sasset_single_candidate(f); },
+                                    None => { candidates = None; },
+                                }
+                                out.push(sasset_mk_draft(
+                                    sasset_slot_index("file:", index),
+                                    sasset_ordinal(0, index),
+                                    sasset_s("user"),
+                                    type_,
+                                    mime,
+                                    name_o,
+                                    None,
+                                    hash,
+                                    bytes,
+                                    candidates,
+                                    None
+                                ));
+                            },
+                            None => { },
+                        }
+                    },
+                    None => { },
+                }
+            },
+            _ => { },
+        }
+        index = index + 1;
+    }
+}
+
+fn sasset_resolve_name(windows: bool, directory: Str, home: Option<Str>, name: Str) -> Option<Str> {
+    if sasset_len(name) >= 1 && sasset_byte(name, 0) == 126 {
+        let tilde_ok: bool = false;
+        if sasset_len(name) == 1 { tilde_ok = true; };
+        if sasset_len(name) > 1 {
+            let b1: i64 = sasset_byte(name, 1);
+            if b1 == 47 || b1 == 92 { tilde_ok = true; };
+        };
+        if tilde_ok {
+            let result: Option<Str> = None;
+            match home {
+                Some(h) => {
+                    let rest: Str = sasset_s("");
+                    if sasset_len(name) > 1 {
+                        rest = sasset_sub(name, 2, sasset_len(name) - 2);
+                    };
+                    result = Some(sasset_resolve(windows, h, rest));
+                },
+                None => { result = None; },
+            }
+            return result;
+        };
+    };
+    let colon: i64 = sasset_index(name, 58);
+    let colon_bad: bool = false;
+    if colon > 0 {
+        let drive_exc: bool = false;
+        if windows && colon == 1 && sasset_len(name) > 2 {
+            let b2: i64 = sasset_byte(name, 2);
+            if b2 == 92 || b2 == 47 { drive_exc = true; };
+        };
+        if !drive_exc { colon_bad = true; };
+    };
+    if colon_bad || sasset_contains(name, sasset_s("://")) {
+        return None;
+    };
+    return Some(sasset_resolve(windows, directory, name));
+}
+
+fn sasset_tool_named(input: &Vec<JsonField>) -> Option<Str> {
+    let r1: Option<Str> = sasset_json_string(input, sasset_s("path"));
+    let found: Option<Str> = None;
+    let have: bool = false;
+    match r1 {
+        Some(x) => { found = Some(x); have = true; },
+        None => { have = false; },
+    }
+    if !have {
+        let r2: Option<Str> = sasset_json_string(input, sasset_s("filePath"));
+        match r2 {
+            Some(x) => { found = Some(x); have = true; },
+            None => { have = false; },
+        }
+    };
+    if !have {
+        let r3: Option<Str> = sasset_json_string(input, sasset_s("file_path"));
+        match r3 {
+            Some(x) => { found = Some(x); have = true; },
+            None => { have = false; },
+        }
+    };
+    return found;
+}
+
+fn sasset_is_hex64(s: Str) -> bool {
+    if sasset_len(s) != 64 { return false; };
+    let i: i64 = 0;
+    let ok: bool = true;
+    while i < 64 && ok {
+        let b: i64 = sasset_byte(s, i);
+        let hex: bool = false;
+        if b >= 48 && b <= 57 { hex = true; };
+        if b >= 97 && b <= 102 { hex = true; };
+        if !hex { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn sasset_is_media_ref(uri: Str) -> bool {
+    if sasset_len(uri) != 70 { return false; };
+    if !str_equal(sasset_sub(uri, 0, 6), sasset_s("media:")) { return false; };
+    return sasset_is_hex64(sasset_sub(uri, 6, 64));
+}
+
+fn sasset_tool_common(out: &Vec<SassetDraft>, id: Str, index: i64, at: i64, source: Str, type_: Str, mime: Str, fname: Option<Str>, hash: Option<Str>, bytes: Option<i64>, candidates: Option<Vec<Str>>) {
+    out.push(sasset_mk_draft(
+        str_cat(str_cat(sasset_s("tool:"), id), str_cat(sasset_s(":"), sasset_int_to_str(index))),
+        sasset_ordinal(at, index),
+        source,
+        type_,
+        mime,
+        fname,
+        Some(id),
+        hash,
+        bytes,
+        candidates,
+        None
+    ));
+}
+
+fn sasset_read_candidates(direct: &Option<Str>) -> Option<Vec<Str>> {
+    let result: Option<Vec<Str>> = None;
+    match direct {
+        Some(t) => { result = sasset_single_candidate(t); },
+        None => { result = None; },
+    }
+    return result;
+}
+
+fn sasset_tool_files(windows: bool, directory: Str, id: Str, at: i64, source: Str, direct: Option<Str>, content: &Vec<MsgToolContent>, out: &Vec<SassetDraft>) {
+    let index: i64 = 0;
+    while index < len(content) {
+        match &content[index] {
+            MsgToolContent::ToolFile(f) => {
+                let t: Option<Str> = sasset_asset_type(copy_opt_str(&f.name), f.mime);
+                match t {
+                    Some(type_) => {
+                        if sasset_is_media_ref(f.uri) {
+                            sasset_tool_common(out, id, index, at, source, type_, f.mime, copy_opt_str(&f.name),
+                                Some(sasset_sub(f.uri, 6, 64)), None, sasset_read_candidates(&direct));
+                        } else {
+                            let di: i64 = sasset_find_substring(f.uri, sasset_s(";base64,"), 0);
+                            let is_data: bool = false;
+                            if di >= 0 && sasset_len(f.uri) >= 5 && str_equal(sasset_sub(f.uri, 0, 5), sasset_s("data:")) {
+                                is_data = true;
+                            };
+                            if is_data {
+                                let data: Str = sasset_sub(f.uri, di + 8, sasset_len(f.uri) - di - 8);
+                                let bytes: Str = sasset_base64_decode(data);
+                                sasset_tool_common(out, id, index, at, source, type_, f.mime, copy_opt_str(&f.name),
+                                    Some(sasset_sha256_hex(bytes)), Some(sasset_len(bytes)), sasset_read_candidates(&direct));
+                            } else {
+                                let lf: Option<Str> = sasset_local_file(windows, f.uri, directory);
+                                match lf {
+                                    Some(file) => {
+                                        sasset_tool_common(out, id, index, at, source, type_, f.mime, copy_opt_str(&f.name),
+                                            None, None, sasset_single_candidate(file));
+                                    },
+                                    None => { },
+                                }
+                            };
+                        };
+                    },
+                    None => { },
+                }
+            },
+            MsgToolContent::ToolText(x) => { },
+        }
+        index = index + 1;
+    }
+}
+
+fn sasset_path_draft(windows: bool, directory: Str, home: Option<Str>, is_read: bool, id: Str, at: i64, content_len: i64, path: Str, out: &Vec<SassetDraft>) {
+    let mime_o: Option<Str> = sasset_asset_mime(path);
+    let mime: Str = sasset_s("");
+    let have_mime: bool = false;
+    match mime_o {
+        Some(m) => { mime = m; have_mime = true; },
+        None => { have_mime = false; },
+    }
+    if !have_mime { return; };
+    let t: Option<Str> = sasset_asset_type(None, mime);
+    let type_: Str = sasset_s("");
+    let have_type: bool = false;
+    match t {
+        Some(x) => { type_ = x; have_type = true; },
+        None => { have_type = false; },
+    }
+    if !have_type { return; };
+    if is_read && !str_equal(type_, sasset_s("document")) { return; };
+    let target_o: Option<Str> = sasset_resolve_name(windows, directory, home, path);
+    let target: Str = sasset_s("");
+    let have_target: bool = false;
+    match target_o {
+        Some(x) => { target = x; have_target = true; },
+        None => { have_target = false; },
+    }
+    if !have_target { return; };
+    let slot: Str = str_cat(sasset_s("written:"), id);
+    let source: Str = sasset_s("written");
+    if is_read {
+        slot = str_cat(sasset_s("read:"), id);
+        source = sasset_s("tool");
+    };
+    out.push(sasset_mk_draft(
+        slot,
+        sasset_ordinal(at, content_len),
+        source,
+        type_,
+        mime,
+        None,
+        Some(id),
+        None,
+        None,
+        sasset_single_candidate(target),
+        None
+    ));
+}
+
+fn sasset_tool_part_drafts(windows: bool, directory: Str, home: Option<Str>, completeds: &Vec<MsgCompleted>, tool: &MsgToolPart, at: i64, out: &Vec<SassetDraft>) {
+    if tool.state.kind != 2 { return; };
+    let completed: &MsgCompleted = &completeds[tool.state.index];
+    let named: Option<Str> = sasset_tool_named(&completed.input);
+    let source: Str = sasset_s("tool");
+    if sasset_is_generator(tool.name) { source = sasset_s("generated"); };
+    let direct: Option<Str> = None;
+    if str_equal(tool.name, sasset_s("read")) {
+        match &named {
+            Some(p) => { direct = sasset_resolve_name(windows, directory, copy_opt_str(&home), p); },
+            None => { direct = None; },
+        }
+    };
+    let before: i64 = len(out);
+    sasset_tool_files(windows, directory, tool.id, at, source, direct, &completed.content, out);
+    let files_empty: bool = len(out) == before;
+    if str_equal(tool.name, sasset_s("write")) {
+        match &named {
+            Some(p) => { sasset_path_draft(windows, directory, copy_opt_str(&home), false, tool.id, at, len(completed.content), p, out); },
+            None => { },
+        }
+    } else if str_equal(tool.name, sasset_s("read")) && files_empty {
+        match &named {
+            Some(p) => { sasset_path_draft(windows, directory, copy_opt_str(&home), true, tool.id, at, len(completed.content), p, out); },
+            None => { },
+        }
+    };
+}
+
+fn sasset_assistant_drafts(windows: bool, directory: Str, home: Option<Str>, texts: &Vec<MsgTextPart>, tools: &Vec<MsgToolPart>, completeds: &Vec<MsgCompleted>, asst: &MsgAssistant, out: &Vec<SassetDraft>) {
+    let at: i64 = 0;
+    while at < len(asst.content) {
+        let cref: ContentRef = asst.content[at];
+        if cref.kind == 3 {
+            sasset_tool_part_drafts(windows, directory, copy_opt_str(&home), completeds, &tools[cref.index], at, out);
+        };
+        at = at + 1;
+    }
+    let completed_flag: bool = false;
+    match &asst.time_completed {
+        Some(x) => { completed_flag = true; },
+        None => { completed_flag = false; },
+    }
+    if !completed_flag { return; };
+    let text_strs: Vec<Str> = Vec::new();
+    let text_ats: Vec<i64> = Vec::new();
+    let at2: i64 = 0;
+    while at2 < len(asst.content) {
+        let cref2: ContentRef = asst.content[at2];
+        if cref2.kind == 0 {
+            text_strs.push(sasset_str_copy(texts[cref2.index].text));
+            text_ats.push(at2);
+        };
+        at2 = at2 + 1;
+    }
+    let mentions: Vec<Vec<SassetMention>> = sasset_mentioned_assets(windows, &text_strs, directory, home);
+    let part_index: i64 = 0;
+    while part_index < len(mentions) {
+        let part_at: i64 = text_ats[part_index];
+        let inner: &Vec<SassetMention> = &mentions[part_index];
+        let index: i64 = 0;
+        while index < len(inner) {
+            let m: &SassetMention = &inner[index];
+            out.push(sasset_mk_draft(
+                str_cat(str_cat(sasset_s("text:"), sasset_int_to_str(part_index)), str_cat(sasset_s(":"), sasset_int_to_str(index))),
+                sasset_ordinal(part_at, index),
+                sasset_s("reply"),
+                sasset_type_or_panic(m.mime),
+                m.mime,
+                None,
+                None,
+                None,
+                None,
+                Some(sasset_copy_strs(&m.candidates)),
+                Some(m.text)
+            ));
+            index = index + 1;
+        }
+        part_index = part_index + 1;
+    }
+}
+
+fn sasset_drafts_of(users: &Vec<MsgUser>, assistants: &Vec<MsgAssistant>, synthetics: &Vec<MsgSystem>, texts: &Vec<MsgTextPart>, tools: &Vec<MsgToolPart>, completeds: &Vec<MsgCompleted>, message: MsgMessage, directory: Str, home: Option<Str>) -> Vec<SassetDraft> {
+    let windows: bool = sasset_is_windows_directory(directory);
+    let out: Vec<SassetDraft> = Vec::new();
+    if message.kind == 0 {
+        let user: &MsgUser = &users[message.index];
+        sasset_user_files(windows, user, directory, &out);
+        let atts: Vec<SassetDraft> = sasset_attachments(windows, &user.base.metadata, directory);
+        sasset_drafts_append(&out, &atts);
+    } else if message.kind == 3 {
+        let syn: &MsgSystem = &synthetics[message.index];
+        let gens: Vec<SassetDraft> = sasset_generated(syn.text, &syn.base.metadata);
+        sasset_drafts_append(&out, &gens);
+    } else if message.kind == 1 {
+        let asst: &MsgAssistant = &assistants[message.index];
+        sasset_assistant_drafts(windows, directory, home, texts, tools, completeds, asst, &out);
+    };
+    return out;
+}
+
+// ---- extract ----
+
+fn sasset_reachable(windows: bool, directory: Str, file: Str) -> bool {
+    if !sasset_network_path(file) { return true; };
+    let rel: Str = sasset_relative(windows, directory, file);
+    if !sasset_network_path(directory) { return false; };
+    if sasset_len(rel) >= 2 && str_equal(sasset_sub(rel, 0, 2), sasset_s("..")) { return false; };
+    if sasset_is_absolute(windows, rel) { return false; };
+    return true;
+}
+
+fn sasset_extract(users: &Vec<MsgUser>, assistants: &Vec<MsgAssistant>, synthetics: &Vec<MsgSystem>, texts: &Vec<MsgTextPart>, tools: &Vec<MsgToolPart>, completeds: &Vec<MsgCompleted>, home: Option<Str>, message: MsgMessage, directory: Str) -> Vec<SassetDraft> {
+    let windows: bool = sasset_is_windows_directory(directory);
+    let drafts: Vec<SassetDraft> = sasset_drafts_of(users, assistants, synthetics, texts, tools, completeds, message, directory, home);
+    let out: Vec<SassetDraft> = Vec::new();
+    let i: i64 = 0;
+    while i < len(drafts) {
+        let d: &SassetDraft = &drafts[i];
+        match &d.candidates {
+            Some(cs) => {
+                let kept: Vec<Str> = Vec::new();
+                let k: i64 = 0;
+                while k < len(cs) {
+                    if sasset_reachable(windows, directory, cs[k]) {
+                        kept.push(sasset_str_copy(cs[k]));
+                    };
+                    k = k + 1;
+                }
+                if len(kept) > 0 {
+                    out.push(sasset_draft_with_candidates(d, Some(kept)));
+                } else {
+                    let has_hash: bool = false;
+                    match &d.hash {
+                        Some(x) => { has_hash = true; },
+                        None => { has_hash = false; },
+                    }
+                    if has_hash {
+                        out.push(sasset_draft_with_candidates(d, None));
+                    };
+                };
+            },
+            None => {
+                out.push(sasset_copy_draft(d));
+            },
+        }
+        i = i + 1;
+    }
+    return out;
+}

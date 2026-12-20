@@ -1,0 +1,1158 @@
+// Differential harness for session_asset: mirrors
+// oracle_session_asset.ml case for case. Message ids/times are
+// fixed and never rendered.
+@import "../src/session_asset.sla";
+
+fn hs_hexdigit(n: i64) -> i64 {
+    if n < 10 { return 48 + n; };
+    return 97 + n - 10;
+}
+
+fn hs_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sasset_len(s) {
+        let b: i64 = sasset_byte(s, i);
+        if b == 92 {
+            out.push(92 as u8);
+            out.push(92 as u8);
+        } else if b == 124 {
+            out.push(92 as u8);
+            out.push(112 as u8);
+        } else if b == 10 {
+            out.push(92 as u8);
+            out.push(110 as u8);
+        } else if b == 13 {
+            out.push(92 as u8);
+            out.push(114 as u8);
+        } else if b == 9 {
+            out.push(92 as u8);
+            out.push(116 as u8);
+        } else if b >= 32 && b <= 126 {
+            out.push(b as u8);
+        } else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            out.push(hs_hexdigit(b / 16) as u8);
+            out.push(hs_hexdigit(b % 16) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn hs_hex(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sasset_len(s) {
+        let b: i64 = sasset_byte(s, i);
+        out.push(hs_hexdigit(b / 16) as u8);
+        out.push(hs_hexdigit(b % 16) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn hs_opt_str(o: &Option<Str>) -> Str {
+    let out: Str = sasset_s("-");
+    match o {
+        Some(s) => { out = hs_esc(s); },
+        None => { out = sasset_s("-"); },
+    }
+    return out;
+}
+
+fn hs_opt_int(o: &Option<i64>) -> Str {
+    let out: Str = sasset_s("-");
+    match o {
+        Some(n) => { out = sasset_int_to_str(n); },
+        None => { out = sasset_s("-"); },
+    }
+    return out;
+}
+
+fn hs_cands(o: &Option<Vec<Str>>) -> Str {
+    let out: Str = sasset_s("-");
+    match o {
+        Some(cs) => {
+            out = sasset_s("[");
+            let i: i64 = 0;
+            while i < len(cs) {
+                if i > 0 { out = str_cat(out, sasset_s(";")); };
+                out = str_cat(out, hs_esc(cs[i]));
+                i = i + 1;
+            }
+            out = str_cat(out, sasset_s("]"));
+        },
+        None => { out = sasset_s("-"); },
+    }
+    return out;
+}
+
+fn hs_bool(b: bool) -> Str {
+    if b { return sasset_s("1"); };
+    return sasset_s("0");
+}
+
+fn hs_draft_line(d: &SassetDraft) -> Str {
+    let out: Str = sasset_s("d|");
+    out = str_cat(out, hs_esc(d.slot));
+    out = str_cat(out, sasset_s("|"));
+    out = str_cat(out, sasset_int_to_str(d.position));
+    out = str_cat(out, sasset_s("|"));
+    out = str_cat(out, hs_esc(d.source));
+    out = str_cat(out, sasset_s("|"));
+    out = str_cat(out, hs_esc(d.type_));
+    out = str_cat(out, sasset_s("|"));
+    out = str_cat(out, hs_esc(d.mime));
+    out = str_cat(out, sasset_s("|"));
+    out = str_cat(out, hs_opt_str(&d.name));
+    out = str_cat(out, sasset_s("|"));
+    out = str_cat(out, hs_opt_str(&d.call_id));
+    out = str_cat(out, sasset_s("|"));
+    out = str_cat(out, hs_opt_str(&d.hash));
+    out = str_cat(out, sasset_s("|"));
+    out = str_cat(out, hs_opt_int(&d.bytes));
+    out = str_cat(out, sasset_s("|"));
+    out = str_cat(out, hs_cands(&d.candidates));
+    out = str_cat(out, sasset_s("|"));
+    out = str_cat(out, hs_opt_str(&d.text));
+    return out;
+}
+
+fn hs_print_drafts(tag: string, drafts: &Vec<SassetDraft>) {
+    str_println(str_cat(str_cat(sasset_s(tag), sasset_s(" n=")), sasset_int_to_str(len(drafts))));
+    let i: i64 = 0;
+    while i < len(drafts) {
+        str_println(hs_draft_line(&drafts[i]));
+        i = i + 1;
+    }
+}
+
+fn hs_line2(a: Str, b: Str) -> Str {
+    return str_cat(str_cat(a, sasset_s("|")), b);
+}
+
+fn hs_line3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(str_cat(a, sasset_s("|")), b), str_cat(sasset_s("|"), c));
+}
+
+fn hs_line4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(hs_line3(a, b, c), str_cat(sasset_s("|"), d));
+}
+
+fn hs_extname(s: Str) {
+    str_println(hs_line3(sasset_s("extname"), hs_esc(s), hs_esc(sasset_extname(s))));
+}
+
+fn hs_mime(s: Str) {
+    let r: Option<Str> = sasset_asset_mime(s);
+    str_println(hs_line3(sasset_s("mime"), hs_esc(s), hs_opt_str(&r)));
+}
+
+fn hs_atype(mime: Str, name: Option<Str>) {
+    let r: Option<Str> = sasset_asset_type(copy_opt_str(&name), mime);
+    str_println(hs_line4(sasset_s("atype"), hs_esc(mime), hs_opt_str(&name), hs_opt_str(&r)));
+}
+
+fn hs_netpath(s: Str) {
+    str_println(hs_line3(sasset_s("netpath"), hs_esc(s), hs_bool(sasset_network_path(s))));
+}
+
+fn hs_windir(s: Str) {
+    str_println(hs_line3(sasset_s("windir"), hs_esc(s), hs_bool(sasset_is_windows_directory(s))));
+}
+
+fn hs_abs(w: i64, s: Str) {
+    str_println(hs_line4(sasset_s("abs"), sasset_int_to_str(w), hs_esc(s), hs_bool(sasset_is_absolute(w == 1, s))));
+}
+
+fn hs_resolve(w: i64, dir: Str, path: Str) {
+    let r: Str = sasset_resolve(w == 1, dir, path);
+    str_println(hs_line4(hs_line2(sasset_s("resolve"), sasset_int_to_str(w)), hs_esc(dir), hs_esc(path), hs_esc(r)));
+}
+
+fn hs_relative(w: i64, from: Str, target: Str) {
+    let r: Str = sasset_relative(w == 1, from, target);
+    str_println(hs_line4(hs_line2(sasset_s("relative"), sasset_int_to_str(w)), hs_esc(from), hs_esc(target), hs_esc(r)));
+}
+
+fn hs_pct(s: Str) {
+    let r: Option<Str> = sasset_percent_decode(s);
+    let rendered: Str = sasset_s("-");
+    match r {
+        Some(d) => { rendered = hs_hex(d); },
+        None => { rendered = sasset_s("-"); },
+    }
+    str_println(hs_line3(sasset_s("pct"), hs_esc(s), rendered));
+}
+
+fn hs_furl(s: Str) {
+    let r: Option<Str> = sasset_file_url_path(s);
+    str_println(hs_line3(sasset_s("furl"), hs_esc(s), hs_opt_str(&r)));
+}
+
+fn hs_local(w: i64, uri: Str, dir: Str) {
+    let r: Option<Str> = sasset_local_file(w == 1, uri, dir);
+    str_println(hs_line4(hs_line2(sasset_s("local"), sasset_int_to_str(w)), hs_esc(uri), hs_esc(dir), hs_opt_str(&r)));
+}
+
+fn hs_b64(s: Str) {
+    str_println(hs_line3(sasset_s("b64"), hs_esc(s), hs_hex(sasset_base64_decode(s))));
+}
+
+fn hs_sha(s: Str) {
+    str_println(hs_line3(sasset_s("sha"), hs_esc(s), sasset_sha256_hex(s)));
+}
+
+fn hs_splitcs(s: Str) {
+    let parts: Vec<Str> = sasset_split_comma_space(s);
+    let joined: Str = sasset_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { joined = str_cat(joined, sasset_s(";")); };
+        joined = str_cat(joined, hs_esc(parts[i]));
+        i = i + 1;
+    }
+    str_println(hs_line4(sasset_s("splitcs"), hs_esc(s), sasset_int_to_str(len(parts)), joined));
+}
+
+fn hs_findsub(hay: Str, needle: Str, from: i64) {
+    str_println(hs_line4(hs_line2(sasset_s("findsub"), hs_esc(hay)), hs_esc(needle), sasset_int_to_str(from), sasset_int_to_str(sasset_find_substring(hay, needle, from))));
+}
+
+fn hs_jsonstr(fields: &Vec<JsonField>, key: Str) {
+    let r: Option<Str> = sasset_json_string(fields, key);
+    str_println(hs_line3(sasset_s("jsonstr"), hs_esc(key), hs_opt_str(&r)));
+}
+
+fn hs_gen(tag: string, text: Str, meta: &Option<Vec<JsonField>>) {
+    let drafts: Vec<SassetDraft> = sasset_generated(text, meta);
+    hs_print_drafts(tag, &drafts);
+}
+
+fn hs_att(tag: string, w: i64, meta: &Option<Vec<JsonField>>, dir: Str) {
+    let drafts: Vec<SassetDraft> = sasset_attachments(w == 1, meta, dir);
+    hs_print_drafts(tag, &drafts);
+}
+
+fn hs_mentioned(tag: string, w: i64, texts: &Vec<Str>, dir: Str, home: Option<Str>) {
+    let res: Vec<Vec<SassetMention>> = sasset_mentioned_assets(w == 1, texts, dir, home);
+    str_println(str_cat(str_cat(sasset_s(tag), sasset_s(" texts=")), sasset_int_to_str(len(res))));
+    let ti: i64 = 0;
+    while ti < len(res) {
+        let inner: &Vec<SassetMention> = &res[ti];
+        str_println(hs_line3(sasset_s(tag), sasset_int_to_str(ti), sasset_int_to_str(len(inner))));
+        let i: i64 = 0;
+        while i < len(inner) {
+            let m: &SassetMention = &inner[i];
+            str_println(hs_line4(sasset_s("m"), hs_esc(m.text), hs_esc(m.mime), hs_cands(&Some(sasset_copy_strs(&m.candidates)))));
+            i = i + 1;
+        }
+        ti = ti + 1;
+    }
+}
+
+// ---- JSON builders ----
+
+fn hs_field(key: string, value: Json) -> JsonField {
+    return JsonField { key: sasset_s(key), value: value };
+}
+
+fn hs_js(s: string) -> Json {
+    return Json::Text(sasset_s(s));
+}
+
+fn hs_ji(n: i64) -> Json {
+    return Json::Int(n);
+}
+
+fn hs_fields2(a: JsonField, b: JsonField) -> Vec<JsonField> {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn hs_fields3(a: JsonField, b: JsonField, c: JsonField) -> Vec<JsonField> {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn hs_jobj(fields: Vec<JsonField>) -> Json {
+    return Json::Obj(fields);
+}
+
+fn hs_jarr(items: Vec<Json>) -> Json {
+    return Json::Arr(items);
+}
+
+fn hs_gen_meta(source: string, state: string) -> Option<Vec<JsonField>> {
+    return Some(hs_fields2(hs_field("source", hs_js(source)), hs_field("state", hs_js(state))));
+}
+
+fn hs_att_item(name: string, mime: string, path: string) -> Json {
+    return hs_jobj(hs_fields3(hs_field("name", hs_js(name)), hs_field("mime", hs_js(mime)), hs_field("path", hs_js(path))));
+}
+
+fn hs_att_meta(items: Vec<Json>) -> Option<Vec<JsonField>> {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(hs_field("attachments", hs_jarr(items)));
+    return Some(v);
+}
+
+fn hs_jsons1(a: Json) -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn hs_jsons2(a: Json, b: Json) -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn hs_jsons3(a: Json, b: Json, c: Json) -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn hs_repeat(s: string, n: i64) -> Str {
+    let out: Str = sasset_s("");
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, sasset_s(s));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hs_hex64(c: string) -> Str {
+    return hs_repeat(c, 64);
+}
+
+// ---- message builders ----
+
+fn hs_base(meta: Option<Vec<JsonField>>) -> MsgBase {
+    return MsgBase { id: str_empty(), metadata: meta, time_created: 0 };
+}
+
+fn hs_user(users: &Vec<MsgUser>, files: Option<Vec<Json>>, meta: Option<Vec<JsonField>>) -> MsgMessage {
+    users.push(MsgUser {
+        base: hs_base(meta),
+        text: sasset_s("hi"),
+        files: files,
+        agents: None,
+        skills: None,
+    });
+    return MsgMessage { kind: 0, index: len(users) - 1 };
+}
+
+fn hs_synth(synthetics: &Vec<MsgSystem>, text: Str, meta: Option<Vec<JsonField>>) -> MsgMessage {
+    synthetics.push(MsgSystem {
+        base: hs_base(meta),
+        text: text,
+        description: None,
+    });
+    return MsgMessage { kind: 3, index: len(synthetics) - 1 };
+}
+
+fn hs_asst(assistants: &Vec<MsgAssistant>, tc: Option<i64>) -> i64 {
+    assistants.push(msg_empty_assistant());
+    let ai: i64 = len(assistants) - 1;
+    assistants[ai].time_completed = tc;
+    return ai;
+}
+
+fn hs_add_text(texts: &Vec<MsgTextPart>, assistants: &Vec<MsgAssistant>, ai: i64, text: Str) {
+    texts.push(MsgTextPart { text: text, native: None });
+    assistants[ai].content.push(ContentRef { kind: 0, index: len(texts) - 1 });
+}
+
+fn hs_add_reasoning(assistants: &Vec<MsgAssistant>, ai: i64) {
+    assistants[ai].content.push(ContentRef { kind: 1, index: 0 });
+}
+
+fn hs_tfile(uri: Str, mime: string, name: Option<Str>) -> MsgToolContent {
+    return MsgToolContent::ToolFile(MsgToolFile { uri: uri, mime: sasset_s(mime), name: name });
+}
+
+fn hs_ttext(text: string) -> MsgToolContent {
+    return MsgToolContent::ToolText(sasset_s(text));
+}
+
+fn hs_contents1(a: MsgToolContent) -> Vec<MsgToolContent> {
+    let v: Vec<MsgToolContent> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn hs_add_tool(tools: &Vec<MsgToolPart>, completeds: &Vec<MsgCompleted>, assistants: &Vec<MsgAssistant>, ai: i64, id: string, name: string, input: Vec<JsonField>, content: Vec<MsgToolContent>) {
+    completeds.push(MsgCompleted { input: input, content: content, metadata: None });
+    tools.push(MsgToolPart {
+        id: sasset_s(id),
+        name: sasset_s(name),
+        executed: None,
+        native: None,
+        state: ToolStateRef { kind: 2, index: len(completeds) - 1 },
+        time_created: 0,
+        time_ran: None,
+        time_completed: None,
+    });
+    assistants[ai].content.push(ContentRef { kind: 3, index: len(tools) - 1 });
+}
+
+fn hs_add_running_tool(tools: &Vec<MsgToolPart>, assistants: &Vec<MsgAssistant>, ai: i64, id: string, name: string) {
+    tools.push(MsgToolPart {
+        id: sasset_s(id),
+        name: sasset_s(name),
+        executed: None,
+        native: None,
+        state: ToolStateRef { kind: 1, index: 0 },
+        time_created: 0,
+        time_ran: None,
+        time_completed: None,
+    });
+    assistants[ai].content.push(ContentRef { kind: 3, index: len(tools) - 1 });
+}
+
+fn hs_input1(key: string, value: Json) -> Vec<JsonField> {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(hs_field(key, value));
+    return v;
+}
+
+fn hs_drafts(tag: string, users: &Vec<MsgUser>, assistants: &Vec<MsgAssistant>, synthetics: &Vec<MsgSystem>, texts: &Vec<MsgTextPart>, tools: &Vec<MsgToolPart>, completeds: &Vec<MsgCompleted>, msg: MsgMessage, dir: Str, home: Option<Str>) {
+    let drafts: Vec<SassetDraft> = sasset_drafts_of(users, assistants, synthetics, texts, tools, completeds, msg, dir, home);
+    hs_print_drafts(tag, &drafts);
+}
+
+fn hs_extract(tag: string, users: &Vec<MsgUser>, assistants: &Vec<MsgAssistant>, synthetics: &Vec<MsgSystem>, texts: &Vec<MsgTextPart>, tools: &Vec<MsgToolPart>, completeds: &Vec<MsgCompleted>, msg: MsgMessage, dir: Str, home: Option<Str>) {
+    let drafts: Vec<SassetDraft> = sasset_extract(users, assistants, synthetics, texts, tools, completeds, home, msg, dir);
+    hs_print_drafts(tag, &drafts);
+}
+
+fn hs_home() -> Option<Str> {
+    return Some(sasset_s("/home/u"));
+}
+
+fn hs_no_input() -> Vec<JsonField> {
+    return Vec::new();
+}
+
+fn hs_png_file() -> Json {
+    return hs_jobj(hs_fields3(hs_field("mime", hs_js("image/png")), hs_field("name", hs_js("a.png")), hs_field("data", hs_js("QUJD"))));
+}
+
+fn hs_meta_copy(o: &Option<Vec<JsonField>>) -> Option<Vec<JsonField>> {
+    let out: Option<Vec<JsonField>> = None;
+    match o {
+        Some(f) => { out = Some(copy_fields(&f)); },
+        None => { out = None; },
+    }
+    return out;
+}
+
+fn main() {
+    // ---- extname ----
+    hs_extname(sasset_s("photo.png"));
+    hs_extname(sasset_s("PHOTO.PNG"));
+    hs_extname(sasset_s("noext"));
+    hs_extname(sasset_s(".hidden"));
+    hs_extname(sasset_s("a/b/c.txt"));
+    hs_extname(sasset_s("a\\b\\c.txt"));
+    hs_extname(sasset_s("a/b\\c.txt"));
+    hs_extname(sasset_s("a\\b/c"));
+    hs_extname(sasset_s("dir.with.dot/file"));
+    hs_extname(sasset_s("file.tar.gz"));
+    hs_extname(sasset_s(""));
+    hs_extname(sasset_s("x."));
+    hs_extname(sasset_s("a/b/"));
+    hs_extname(sasset_s(".png"));
+    hs_extname(sasset_s("..png"));
+    hs_extname(sasset_s("a..b"));
+    hs_extname(sasset_s("C:\\a\\B.JPEG"));
+    // ---- asset_mime ----
+    hs_mime(sasset_s("x.png"));
+    hs_mime(sasset_s("x.PNG"));
+    hs_mime(sasset_s("x.jpg"));
+    hs_mime(sasset_s("x.jpeg"));
+    hs_mime(sasset_s("x.gif"));
+    hs_mime(sasset_s("x.webp"));
+    hs_mime(sasset_s("x.svg"));
+    hs_mime(sasset_s("x.avif"));
+    hs_mime(sasset_s("x.bmp"));
+    hs_mime(sasset_s("x.ico"));
+    hs_mime(sasset_s("x.tif"));
+    hs_mime(sasset_s("x.tiff"));
+    hs_mime(sasset_s("x.mp4"));
+    hs_mime(sasset_s("x.webm"));
+    hs_mime(sasset_s("x.mov"));
+    hs_mime(sasset_s("x.m4v"));
+    hs_mime(sasset_s("x.mp3"));
+    hs_mime(sasset_s("x.wav"));
+    hs_mime(sasset_s("x.ogg"));
+    hs_mime(sasset_s("x.m4a"));
+    hs_mime(sasset_s("x.flac"));
+    hs_mime(sasset_s("x.aac"));
+    hs_mime(sasset_s("x.pdf"));
+    hs_mime(sasset_s("x.doc"));
+    hs_mime(sasset_s("x.docx"));
+    hs_mime(sasset_s("x.xls"));
+    hs_mime(sasset_s("x.xlsx"));
+    hs_mime(sasset_s("x.ppt"));
+    hs_mime(sasset_s("x.pptx"));
+    hs_mime(sasset_s("x.odt"));
+    hs_mime(sasset_s("x.ods"));
+    hs_mime(sasset_s("x.odp"));
+    hs_mime(sasset_s("x.rtf"));
+    hs_mime(sasset_s("x.csv"));
+    hs_mime(sasset_s("x.md"));
+    hs_mime(sasset_s("x.txt"));
+    hs_mime(sasset_s("x.json"));
+    hs_mime(sasset_s("x.zip"));
+    hs_mime(sasset_s("x.html"));
+    hs_mime(sasset_s("x.htm"));
+    hs_mime(sasset_s("x.exe"));
+    hs_mime(sasset_s("noext"));
+    hs_mime(sasset_s(".png"));
+    hs_mime(sasset_s("x.png "));
+    hs_mime(sasset_s("dir/x.png"));
+    hs_mime(sasset_s("a.b.png"));
+    hs_mime(sasset_s("x.heic"));
+    hs_mime(sasset_s("x.heif"));
+    hs_mime(sasset_s("x.avi"));
+    hs_mime(sasset_s("x.mkv"));
+    hs_mime(sasset_s("x.ogv"));
+    hs_mime(sasset_s("x.aif"));
+    hs_mime(sasset_s("x.caf"));
+    hs_mime(sasset_s("x.oga"));
+    hs_mime(sasset_s("x.opus"));
+    hs_mime(sasset_s("x.weba"));
+    hs_mime(sasset_s("x.epub"));
+    hs_mime(sasset_s("x.key"));
+    hs_mime(sasset_s("x.numbers"));
+    hs_mime(sasset_s("x.pages"));
+    // ---- asset_type ----
+    hs_atype(sasset_s("image/png"), None);
+    hs_atype(sasset_s("IMAGE/PNG"), None);
+    hs_atype(sasset_s(" image/png "), None);
+    hs_atype(sasset_s("\timage/png\n"), None);
+    hs_atype(sasset_s("\x0cimage/png"), None);
+    hs_atype(sasset_s("\x0bimage/png"), None);
+    hs_atype(sasset_s("video/mp4"), None);
+    hs_atype(sasset_s("audio/mpeg"), None);
+    hs_atype(sasset_s("application/pdf"), None);
+    hs_atype(sasset_s("application/json"), None);
+    hs_atype(sasset_s("application/zip"), None);
+    hs_atype(sasset_s("application/octet-stream"), None);
+    hs_atype(sasset_s("application/octet-stream"), Some(sasset_s("x.png")));
+    hs_atype(sasset_s("application/octet-stream"), Some(sasset_s("x.pdf")));
+    hs_atype(sasset_s("application/octet-stream"), Some(sasset_s("x.bin")));
+    hs_atype(sasset_s("application/octet-stream"), Some(sasset_s("x.txt")));
+    hs_atype(sasset_s("text/plain"), None);
+    hs_atype(sasset_s("text/plain"), Some(sasset_s("x.png")));
+    hs_atype(sasset_s(""), None);
+    hs_atype(sasset_s(""), Some(sasset_s("x.png")));
+    hs_atype(sasset_s(""), Some(sasset_s("x.zip")));
+    hs_atype(sasset_s("   "), Some(sasset_s("x.mp4")));
+    hs_atype(sasset_s("image/png; charset=binary"), None);
+    hs_atype(sasset_s("application/pdf;name=x"), None);
+    hs_atype(sasset_s(";image/png"), None);
+    hs_atype(sasset_s(";image/png"), Some(sasset_s("x.gif")));
+    hs_atype(sasset_s("application/rtf"), None);
+    hs_atype(sasset_s("application/x-iwork-keynote-sffkey"), None);
+    hs_atype(sasset_s("application/vnd.ms-excel"), None);
+    hs_atype(sasset_s("application/x-unknown"), None);
+    hs_atype(sasset_s("image/"), None);
+    hs_atype(sasset_s("image"), None);
+    hs_atype(sasset_s("application/octet-stream "), Some(sasset_s("x.png")));
+    hs_atype(sasset_s("APPLICATION/PDF"), None);
+    hs_atype(sasset_s("text/csv"), None);
+    hs_atype(sasset_s("application/vnd.openxmlformats-officedocument.wordprocessingml.document"), None);
+    hs_atype(sasset_s("text/rtf"), None);
+    hs_atype(sasset_s("application/epub+zip"), None);
+    hs_atype(sasset_s("application/x-zip-compressed"), None);
+    hs_atype(sasset_s("application/vnd.apple.pages"), None);
+    hs_atype(sasset_s("application/vnd.apple.keynote"), None);
+    hs_atype(sasset_s("video/x-msvideo"), None);
+    hs_atype(sasset_s("audio/x-caf"), None);
+    hs_atype(sasset_s(""), Some(sasset_s("x.epub")));
+    hs_atype(sasset_s("application/octet-stream"), Some(sasset_s("x.pages")));
+    // ---- network_path / is_windows_directory / is_absolute ----
+    hs_netpath(sasset_s("//srv/share"));
+    hs_netpath(sasset_s("\\\\srv\\share"));
+    hs_netpath(sasset_s("/\\srv"));
+    hs_netpath(sasset_s("\\/srv"));
+    hs_netpath(sasset_s("/srv"));
+    hs_netpath(sasset_s("srv"));
+    hs_netpath(sasset_s("/"));
+    hs_netpath(sasset_s(""));
+    hs_netpath(sasset_s("//"));
+    hs_netpath(sasset_s("a//b"));
+    hs_windir(sasset_s("C:\\work"));
+    hs_windir(sasset_s("C:/work"));
+    hs_windir(sasset_s("c:\\"));
+    hs_windir(sasset_s("/work"));
+    hs_windir(sasset_s("\\\\srv\\share"));
+    hs_windir(sasset_s("work"));
+    hs_windir(sasset_s("C:"));
+    hs_windir(sasset_s("1:\\x"));
+    hs_windir(sasset_s(""));
+    hs_windir(sasset_s("//srv/share"));
+    hs_abs(1, sasset_s("C:\\x"));
+    hs_abs(1, sasset_s("C:/x"));
+    hs_abs(1, sasset_s("\\x"));
+    hs_abs(1, sasset_s("/x"));
+    hs_abs(1, sasset_s("\\\\srv\\x"));
+    hs_abs(1, sasset_s("x\\y"));
+    hs_abs(1, sasset_s("C:x"));
+    hs_abs(1, sasset_s(""));
+    hs_abs(0, sasset_s("/x"));
+    hs_abs(0, sasset_s("x/y"));
+    hs_abs(0, sasset_s("\\x"));
+    hs_abs(0, sasset_s(""));
+    hs_abs(0, sasset_s("//srv"));
+    // ---- resolve ----
+    hs_resolve(0, sasset_s("/a/b"), sasset_s("c.txt"));
+    hs_resolve(0, sasset_s("/a/b/"), sasset_s("c.txt"));
+    hs_resolve(0, sasset_s("/a/b"), sasset_s("/c/d.txt"));
+    hs_resolve(0, sasset_s("/a/b"), sasset_s("../c.txt"));
+    hs_resolve(0, sasset_s("/a/b"), sasset_s("../../c.txt"));
+    hs_resolve(0, sasset_s("/a/b"), sasset_s("../../../c.txt"));
+    hs_resolve(0, sasset_s("/a/b"), sasset_s("./c/./d.txt"));
+    hs_resolve(0, sasset_s("/a/b"), sasset_s("c//d.txt"));
+    hs_resolve(0, sasset_s(""), sasset_s("c.txt"));
+    hs_resolve(0, sasset_s("rel/dir"), sasset_s("c.txt"));
+    hs_resolve(0, sasset_s("/a/b"), sasset_s(""));
+    hs_resolve(0, sasset_s("/"), sasset_s("x.txt"));
+    hs_resolve(0, sasset_s("/a/b"), sasset_s(".."));
+    hs_resolve(0, sasset_s("/a/b"), sasset_s("../.."));
+    hs_resolve(0, sasset_s("a"), sasset_s(".."));
+    hs_resolve(0, sasset_s("/a/b"), sasset_s("c\\d.txt"));
+    hs_resolve(0, sasset_s("/a/b"), sasset_s("."));
+    hs_resolve(0, sasset_s("/a"), sasset_s("b/../c"));
+    hs_resolve(0, sasset_s(""), sasset_s("/abs/x"));
+    hs_resolve(0, sasset_s("/a/b"), sasset_s("x/../../y"));
+    hs_resolve(1, sasset_s("C:\\work"), sasset_s("a\\b.txt"));
+    hs_resolve(1, sasset_s("C:\\work"), sasset_s("a/b.txt"));
+    hs_resolve(1, sasset_s("C:\\work"), sasset_s("D:\\x.txt"));
+    hs_resolve(1, sasset_s(""), sasset_s("C:foo"));
+    hs_resolve(1, sasset_s("C:\\work"), sasset_s("..\\x.txt"));
+    hs_resolve(1, sasset_s("\\\\srv\\share"), sasset_s("a.txt"));
+    hs_resolve(1, sasset_s("\\\\srv\\share"), sasset_s("..\\..\\x"));
+    hs_resolve(1, sasset_s("C:\\work"), sasset_s("\\rooted.txt"));
+    hs_resolve(1, sasset_s("C:\\work"), sasset_s("//srv/share/x"));
+    hs_resolve(1, sasset_s("C:/work"), sasset_s("a.txt"));
+    hs_resolve(1, sasset_s(""), sasset_s("C:\\x"));
+    hs_resolve(1, sasset_s("C:\\work"), sasset_s(""));
+    hs_resolve(0, sasset_s("/a/b"), sasset_s("C:\\x"));
+    // ---- relative ----
+    hs_relative(0, sasset_s("/a/b"), sasset_s("/a/b"));
+    hs_relative(0, sasset_s("/a/b"), sasset_s("/a/b/c.txt"));
+    hs_relative(0, sasset_s("/a/b"), sasset_s("/a/c.txt"));
+    hs_relative(0, sasset_s("/a/b"), sasset_s("c.txt"));
+    hs_relative(0, sasset_s("/a/b"), sasset_s("../c.txt"));
+    hs_relative(1, sasset_s("C:\\a"), sasset_s("C:\\a\\b.txt"));
+    hs_relative(1, sasset_s("C:\\a"), sasset_s("D:\\b.txt"));
+    hs_relative(0, sasset_s("/"), sasset_s("/x"));
+    hs_relative(0, sasset_s("/a/b/"), sasset_s("/a/b"));
+    // ---- percent_decode ----
+    hs_pct(sasset_s("hello"));
+    hs_pct(sasset_s("a%20b"));
+    hs_pct(sasset_s("%41%42"));
+    hs_pct(sasset_s("%4a"));
+    hs_pct(sasset_s("%4A"));
+    hs_pct(sasset_s("%"));
+    hs_pct(sasset_s("%4"));
+    hs_pct(sasset_s("%zz"));
+    hs_pct(sasset_s("%4z"));
+    hs_pct(sasset_s("100%"));
+    hs_pct(sasset_s("%00"));
+    hs_pct(sasset_s("%ff"));
+    hs_pct(sasset_s("a+b"));
+    hs_pct(sasset_s("%2"));
+    hs_pct(sasset_s("%25"));
+    hs_pct(sasset_s(""));
+    // ---- file_url_path / local_file ----
+    hs_furl(sasset_s("file:///a/b.txt"));
+    hs_furl(sasset_s("file:/a/b.txt"));
+    hs_furl(sasset_s("file:a/b.txt"));
+    hs_furl(sasset_s("file://localhost/a.txt"));
+    hs_furl(sasset_s("file://LOCALHOST/a.txt"));
+    hs_furl(sasset_s("file://host/a.txt"));
+    hs_furl(sasset_s("file:///C:/a.txt"));
+    hs_furl(sasset_s("file:///c:/a.txt"));
+    hs_furl(sasset_s("file:///a%20b.txt"));
+    hs_furl(sasset_s("file:///a%zz.txt"));
+    hs_furl(sasset_s("file:///a.txt#frag"));
+    hs_furl(sasset_s("FILE:///a.txt"));
+    hs_furl(sasset_s("filex:///a.txt"));
+    hs_furl(sasset_s("file:////evil/share/x"));
+    hs_furl(sasset_s("file://localhost"));
+    hs_furl(sasset_s("file://"));
+    hs_furl(sasset_s("file:"));
+    hs_furl(sasset_s("http://x/a"));
+    hs_furl(sasset_s("file:///a%2Fb.txt"));
+    hs_furl(sasset_s("file://localhost:80/a"));
+    hs_furl(sasset_s("file:///C:a.txt"));
+    hs_furl(sasset_s("file:///1:/a"));
+    hs_local(0, sasset_s("file:///a/b.txt"), sasset_s("/x"));
+    hs_local(0, sasset_s("file:relative.txt"), sasset_s("/x/y"));
+    hs_local(1, sasset_s("file:///C:/a.txt"), sasset_s("D:\\w"));
+    hs_local(0, sasset_s("https://x/a"), sasset_s("/x"));
+    hs_local(1, sasset_s("file:a\\b.txt"), sasset_s("C:\\w"));
+    hs_local(0, sasset_s("file:///a/../b.txt"), sasset_s("/x"));
+    // ---- base64_decode ----
+    hs_b64(sasset_s("QUJD"));
+    hs_b64(sasset_s("QQ=="));
+    hs_b64(sasset_s("QUI="));
+    hs_b64(sasset_s("QQ"));
+    hs_b64(sasset_s(""));
+    hs_b64(sasset_s("Q Q\nJ D"));
+    hs_b64(sasset_s("Q!U@J#D"));
+    hs_b64(sasset_s("===="));
+    hs_b64(sasset_s("QUJDRA=="));
+    hs_b64(sasset_s("/w=="));
+    hs_b64(sasset_s("+w=="));
+    hs_b64(hs_repeat("QUJD", 1000));
+    hs_b64(sasset_s("QQQQ"));
+    hs_b64(sasset_s("Q"));
+    hs_b64(sasset_s("QUJDREVG"));
+    // ---- sha256 ----
+    hs_sha(sasset_s(""));
+    hs_sha(sasset_s("abc"));
+    hs_sha(sasset_s("ABC"));
+    hs_sha(hs_repeat("a", 1000));
+    let bin: Vec<u8> = Vec::new();
+    bin.push(0 as u8);
+    bin.push(255 as u8);
+    hs_sha(str_from_vec(bin));
+    // ---- split_comma_space ----
+    hs_splitcs(sasset_s("a, b, c"));
+    hs_splitcs(sasset_s("a,b"));
+    hs_splitcs(sasset_s(""));
+    hs_splitcs(sasset_s("a, "));
+    hs_splitcs(sasset_s(", a"));
+    hs_splitcs(sasset_s("a,  b"));
+    hs_splitcs(sasset_s("a , b"));
+    hs_splitcs(sasset_s(", "));
+    // ---- find_substring ----
+    hs_findsub(sasset_s("hello"), sasset_s("ll"), 0);
+    hs_findsub(sasset_s("hello"), sasset_s("ll"), 3);
+    hs_findsub(sasset_s("hello"), sasset_s(""), 0);
+    hs_findsub(sasset_s("hello"), sasset_s(""), 5);
+    hs_findsub(sasset_s("hello"), sasset_s(""), 6);
+    hs_findsub(sasset_s("aaaa"), sasset_s("aa"), 1);
+    hs_findsub(sasset_s("abc"), sasset_s("abcd"), 0);
+    hs_findsub(sasset_s(""), sasset_s("a"), 0);
+    hs_findsub(sasset_s("abc"), sasset_s("c"), 2);
+    hs_findsub(sasset_s("abc"), sasset_s("c"), 3);
+    // ---- json_string ----
+    let f1: Vec<JsonField> = hs_fields3(hs_field("a", hs_js("1")), hs_field("b", hs_ji(2)), hs_field("a", hs_js("2")));
+    hs_jsonstr(&f1, sasset_s("a"));
+    hs_jsonstr(&f1, sasset_s("b"));
+    hs_jsonstr(&f1, sasset_s("c"));
+    let f2: Vec<JsonField> = hs_fields2(hs_field("b", hs_js("x")), hs_field("b", hs_ji(3)));
+    hs_jsonstr(&f2, sasset_s("b"));
+    let empty_items: Vec<Json> = Vec::new();
+    let f3: Vec<JsonField> = hs_fields2(hs_field("a", hs_jarr(empty_items)), hs_field("a", hs_js("y")));
+    hs_jsonstr(&f3, sasset_s("a"));
+    let f4: Vec<JsonField> = Vec::new();
+    hs_jsonstr(&f4, sasset_s("a"));
+    // ---- generated ----
+    let gm: Option<Vec<JsonField>> = hs_gen_meta("generate_image", "completed");
+    let gv: Option<Vec<JsonField>> = hs_gen_meta("generate_video", "completed");
+    hs_gen("gen1", sasset_s("Saved 1 image: /tmp/a.png (gpt-image-1)."), &gm);
+    hs_gen("gen2", sasset_s("Saved 2 images: /tmp/a.png, /tmp/b.jpg (model)."), &gm);
+    hs_gen("gen3", sasset_s("Saved 1 image: relative.png (m)."), &gm);
+    hs_gen("gen4", sasset_s("Saved 1 image: /tmp/a.bin (m)."), &gm);
+    hs_gen("gen5", sasset_s("Saved 1 image: /tmp/a.pdf (m)."), &gm);
+    hs_gen("gen6", sasset_s("Saved 1 image: /tmp/a.mp4 (m)."), &gm);
+    hs_gen("gen7", sasset_s("Saved 1 video: /tmp/v.mp4."), &gv);
+    hs_gen("gen8", sasset_s("Saved 1 video: /tmp/v.mp4"), &gv);
+    hs_gen("gen9", sasset_s("Saved 1 video: /tmp/v.mov.\nDone"), &gv);
+    hs_gen("gen10", sasset_s("Saved 1 image: /tmp/a.png (m); stopped at 3"), &gm);
+    hs_gen("gen11", sasset_s("Saved 1 image: /tmp/a.png (m) extra"), &gm);
+    hs_gen("gen12", sasset_s("Saved 1 image: /tmp/a (x).png (m)."), &gm);
+    hs_gen("gen13", sasset_s("Saved 1 image: C:\\pics\\a.png (m)."), &gm);
+    let no_meta: Option<Vec<JsonField>> = None;
+    hs_gen("gen14", sasset_s("Saved 1 image: /tmp/a.png (m)."), &no_meta);
+    let gpend: Option<Vec<JsonField>> = hs_gen_meta("generate_image", "pending");
+    hs_gen("gen15", sasset_s("Saved 1 image: /tmp/a.png (m)."), &gpend);
+    let gother: Option<Vec<JsonField>> = hs_gen_meta("other", "completed");
+    hs_gen("gen16", sasset_s("Saved 1 image: /tmp/a.png (m)."), &gother);
+    let gexp: Option<Vec<JsonField>> = hs_gen_meta("experimental_image_generate", "completed");
+    hs_gen("gen17", sasset_s("Saved 1 image: /tmp/a.png (m)."), &gexp);
+    hs_gen("gen18", sasset_s("No saved here"), &gm);
+    hs_gen("gen19", sasset_s("Saved image: /tmp/a.png (m)."), &gm);
+    hs_gen("gen20", sasset_s("Saved 1 video: /tmp/v.mp4.\n"), &gv);
+    hs_gen("gen21", sasset_s("Saved 2 images: /tmp/a.png, rel.png, /tmp/b.gif (m)."), &gm);
+    hs_gen("gen22", sasset_s("Saved 1 image: /tmp/a.png (m).\nMore text"), &gm);
+    hs_gen("gen23", sasset_s("Saved 1 image: /tmp/a.png (m"), &gm);
+    hs_gen("gen24", sasset_s("Saved 1 image: /tmp/a.png"), &gm);
+    hs_gen("gen25", sasset_s("Saved 1 video: /tmp/a.png (m)."), &gv);
+    hs_gen("gen26", sasset_s("Saved 1 image: /tmp/a.png, /tmp/b.png (m).\n"), &gm);
+    hs_gen("gen27", sasset_s("Saved 1 image: /tmp/a.zip (m)."), &gm);
+    hs_gen("gen28", sasset_s("Saved 1 video: /tmp/v.mp3."), &gv);
+    // ---- attachments ----
+    let am1: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_att_item("a.png", "image/png", "a.png")));
+    hs_att("att1", 0, &am1, sasset_s("/work"));
+    let am2: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_att_item("doc.pdf", "application/pdf", "docs/doc.pdf")));
+    hs_att("att2", 0, &am2, sasset_s("/work"));
+    let am3: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_att_item("notes.txt", "text/plain", "notes.txt")));
+    hs_att("att3", 0, &am3, sasset_s("/work"));
+    let am4: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_att_item("notes.rtf", "text/plain", "notes.rtf")));
+    hs_att("att4", 0, &am4, sasset_s("/work"));
+    let am5: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_att_item("icon.svg", "text/plain", "icon.svg")));
+    hs_att("att5", 0, &am5, sasset_s("/work"));
+    let am6: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_att_item("pic.png", "text/plain", "pic.png")));
+    hs_att("att6", 0, &am6, sasset_s("/work"));
+    let am7: Option<Vec<JsonField>> = hs_att_meta(hs_jsons3(hs_att_item("a.png", "image/png", "a.png"), hs_js("junk"), hs_att_item("b.jpg", "image/jpeg", "b.jpg")));
+    hs_att("att7", 0, &am7, sasset_s("/work"));
+    hs_att("att8", 0, &no_meta, sasset_s("/work"));
+    let am9f: Vec<JsonField> = Vec::new();
+    am9f.push(hs_field("attachments", hs_js("x")));
+    let am9: Option<Vec<JsonField>> = Some(am9f);
+    hs_att("att9", 0, &am9, sasset_s("/work"));
+    let am10: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_jobj(hs_fields2(hs_field("name", hs_js("a.png")), hs_field("mime", hs_js("image/png"))))));
+    hs_att("att10", 0, &am10, sasset_s("/work"));
+    let am11: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_jobj(hs_fields3(hs_field("name", hs_js("a.png")), hs_field("mime", hs_ji(3)), hs_field("path", hs_js("a.png"))))));
+    hs_att("att11", 0, &am11, sasset_s("/work"));
+    let am12: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_att_item("a.png", "image/png", "sub\\a.png")));
+    hs_att("att12", 1, &am12, sasset_s("C:\\work"));
+    let am13: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_att_item("a.png", "application/octet-stream", "a.png")));
+    hs_att("att13", 0, &am13, sasset_s("/work"));
+    let am14: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_att_item("a.bin", "application/octet-stream", "a.bin")));
+    hs_att("att14", 0, &am14, sasset_s("/work"));
+    let am15f: Vec<JsonField> = Vec::new();
+    am15f.push(hs_field("attachments", hs_jarr(hs_jsons1(hs_att_item("a.png", "image/png", "a.png")))));
+    let empty_items2: Vec<Json> = Vec::new();
+    am15f.push(hs_field("attachments", hs_jarr(empty_items2)));
+    let am15: Option<Vec<JsonField>> = Some(am15f);
+    hs_att("att15", 0, &am15, sasset_s("/work"));
+    let am16: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_att_item("a.png", "IMAGE/PNG", "a.png")));
+    hs_att("att16", 0, &am16, sasset_s("/work"));
+    let am17: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_att_item("a.png", " image/png ; x", "a.png")));
+    hs_att("att17", 0, &am17, sasset_s("/work"));
+    // ---- mentioned_assets ----
+    let mt1: Vec<Str> = Vec::new();
+    mt1.push(sasset_s("see /tmp/a.png please"));
+    hs_mentioned("men1", 0, &mt1, sasset_s("/work"), None);
+    let mt2: Vec<Str> = Vec::new();
+    mt2.push(sasset_s("see a.png and b.jpg"));
+    hs_mentioned("men2", 0, &mt2, sasset_s("/work"), None);
+    let mt3: Vec<Str> = Vec::new();
+    mt3.push(sasset_s("`code/a.png`"));
+    hs_mentioned("men3", 0, &mt3, sasset_s("/work"), None);
+    let mt4: Vec<Str> = Vec::new();
+    mt4.push(sasset_s("(a.png)"));
+    hs_mentioned("men4", 0, &mt4, sasset_s("/work"), None);
+    let mt5: Vec<Str> = Vec::new();
+    mt5.push(sasset_s("a.png."));
+    hs_mentioned("men5", 0, &mt5, sasset_s("/work"), None);
+    let mt6: Vec<Str> = Vec::new();
+    mt6.push(sasset_s("a.png, b.jpg;"));
+    hs_mentioned("men6", 0, &mt6, sasset_s("/work"), None);
+    let mt7: Vec<Str> = Vec::new();
+    mt7.push(sasset_s("a.png a.png"));
+    hs_mentioned("men7", 0, &mt7, sasset_s("/work"), None);
+    let mt8: Vec<Str> = Vec::new();
+    mt8.push(sasset_s("@a.png"));
+    hs_mentioned("men8", 0, &mt8, sasset_s("/work"), None);
+    let mt9: Vec<Str> = Vec::new();
+    mt9.push(sasset_s("-a.png"));
+    hs_mentioned("men9", 0, &mt9, sasset_s("/work"), None);
+    let mt10: Vec<Str> = Vec::new();
+    mt10.push(sasset_s("*.png"));
+    hs_mentioned("men10", 0, &mt10, sasset_s("/work"), None);
+    let mt11: Vec<Str> = Vec::new();
+    mt11.push(sasset_s("a?.png"));
+    hs_mentioned("men11", 0, &mt11, sasset_s("/work"), None);
+    let mt12: Vec<Str> = Vec::new();
+    mt12.push(sasset_s("http://x/a.png"));
+    hs_mentioned("men12", 0, &mt12, sasset_s("/work"), None);
+    let mt13: Vec<Str> = Vec::new();
+    mt13.push(sasset_s("file:///tmp/a.png"));
+    hs_mentioned("men13", 0, &mt13, sasset_s("/work"), None);
+    let mt14: Vec<Str> = Vec::new();
+    mt14.push(sasset_s("~/a.png"));
+    hs_mentioned("men14", 0, &mt14, sasset_s("/work"), Some(sasset_s("/home/u")));
+    hs_mentioned("men15", 0, &mt14, sasset_s("/work"), None);
+    let mt16: Vec<Str> = Vec::new();
+    mt16.push(sasset_s("//srv/a.png"));
+    hs_mentioned("men16", 0, &mt16, sasset_s("/work"), None);
+    let mt17: Vec<Str> = Vec::new();
+    mt17.push(sasset_s("no assets here"));
+    hs_mentioned("men17", 0, &mt17, sasset_s("/work"), None);
+    let mt18: Vec<Str> = Vec::new();
+    mt18.push(sasset_s("a.txt b.png"));
+    hs_mentioned("men18", 0, &mt18, sasset_s("/work"), None);
+    let mt19: Vec<Str> = Vec::new();
+    mt19.push(sasset_s("C:\\pics\\a.png"));
+    hs_mentioned("men19", 1, &mt19, sasset_s("C:\\work"), None);
+    hs_mentioned("men20", 0, &mt19, sasset_s("/work"), None);
+    let mt21: Vec<Str> = Vec::new();
+    mt21.push(sasset_s("\"a.png\""));
+    hs_mentioned("men21", 0, &mt21, sasset_s("/work"), None);
+    let mt22: Vec<Str> = Vec::new();
+    mt22.push(sasset_s("'a.png'"));
+    hs_mentioned("men22", 0, &mt22, sasset_s("/work"), None);
+    let mt23: Vec<Str> = Vec::new();
+    mt23.push(sasset_s("<a.png>"));
+    hs_mentioned("men23", 0, &mt23, sasset_s("/work"), None);
+    let mt24: Vec<Str> = Vec::new();
+    mt24.push(sasset_s("[a.png]"));
+    hs_mentioned("men24", 0, &mt24, sasset_s("/work"), None);
+    let mt25: Vec<Str> = Vec::new();
+    mt25.push(sasset_s("a.png\nb.jpg"));
+    hs_mentioned("men25", 0, &mt25, sasset_s("/work"), None);
+    let mt26: Vec<Str> = Vec::new();
+    mt26.push(sasset_s("`a.png b.jpg`"));
+    hs_mentioned("men26", 0, &mt26, sasset_s("/work"), None);
+    let mt27: Vec<Str> = Vec::new();
+    mt27.push(sasset_s("a.png!"));
+    hs_mentioned("men27", 0, &mt27, sasset_s("/work"), None);
+    let mt28: Vec<Str> = Vec::new();
+    mt28.push(sasset_s("a.png..."));
+    hs_mentioned("men28", 0, &mt28, sasset_s("/work"), None);
+    let mt29: Vec<Str> = Vec::new();
+    mt29.push(sasset_s("x=a.png"));
+    hs_mentioned("men29", 0, &mt29, sasset_s("/work"), None);
+    let mt30: Vec<Str> = Vec::new();
+    mt30.push(sasset_s("a.png\rb.jpg"));
+    hs_mentioned("men30", 0, &mt30, sasset_s("/work"), None);
+    let mt31: Vec<Str> = Vec::new();
+    mt31.push(sasset_s("see a.PNG"));
+    hs_mentioned("men31", 0, &mt31, sasset_s("/work"), None);
+    let mt32: Vec<Str> = Vec::new();
+    mt32.push(sasset_s("a.png"));
+    mt32.push(sasset_s("b.jpg"));
+    hs_mentioned("men32", 0, &mt32, sasset_s("/work"), None);
+    let mt33: Vec<Str> = Vec::new();
+    mt33.push(sasset_s("file://host/a.png"));
+    hs_mentioned("men33", 0, &mt33, sasset_s("/work"), None);
+    let mt34: Vec<Str> = Vec::new();
+    mt34.push(sasset_s("a:b.png"));
+    hs_mentioned("men34", 0, &mt34, sasset_s("/work"), None);
+    let mt35: Vec<Str> = Vec::new();
+    mt35.push(sasset_s("1:a.png"));
+    hs_mentioned("men35", 0, &mt35, sasset_s("/work"), None);
+    let mt36: Vec<Str> = Vec::new();
+    mt36.push(sasset_s("./a.png"));
+    hs_mentioned("men36", 0, &mt36, sasset_s("/work"), None);
+    let mt37: Vec<Str> = Vec::new();
+    mt37.push(sasset_s("../a.png"));
+    hs_mentioned("men37", 0, &mt37, sasset_s("/work"), None);
+    let mt38: Vec<Str> = Vec::new();
+    mt38.push(sasset_s("a.png?x=1"));
+    hs_mentioned("men38", 0, &mt38, sasset_s("/work"), None);
+    let mt39: Vec<Str> = Vec::new();
+    mt39.push(sasset_s("`unclosed a.png"));
+    hs_mentioned("men39", 0, &mt39, sasset_s("/work"), None);
+    let mt40: Vec<Str> = Vec::new();
+    mt40.push(sasset_s("``a.png``"));
+    hs_mentioned("men40", 0, &mt40, sasset_s("/work"), None);
+    // ---- drafts_of ----
+    let users: Vec<MsgUser> = Vec::new();
+    let assistants: Vec<MsgAssistant> = Vec::new();
+    let synthetics: Vec<MsgSystem> = Vec::new();
+    let texts: Vec<MsgTextPart> = Vec::new();
+    let tools: Vec<MsgToolPart> = Vec::new();
+    let completeds: Vec<MsgCompleted> = Vec::new();
+    let u1: MsgMessage = hs_user(&users, None, None);
+    hs_drafts("q1", &users, &assistants, &synthetics, &texts, &tools, &completeds, u1, sasset_s("/work"), hs_home());
+    let u2: MsgMessage = hs_user(&users, Some(hs_jsons1(hs_png_file())), None);
+    hs_drafts("q2", &users, &assistants, &synthetics, &texts, &tools, &completeds, u2, sasset_s("/work"), hs_home());
+    let u3f: Json = hs_jobj(hs_fields3(hs_field("mime", hs_js("image/png")), hs_field("name", hs_js("a.png")), hs_field("source", hs_jobj(hs_fields2(hs_field("type", hs_js("uri")), hs_field("uri", hs_js("file:///tmp/a.png")))))));
+    let u3: MsgMessage = hs_user(&users, Some(hs_jsons1(u3f)), None);
+    hs_drafts("q3", &users, &assistants, &synthetics, &texts, &tools, &completeds, u3, sasset_s("/work"), hs_home());
+    let u4f: Json = hs_jobj(hs_fields2(hs_field("mime", hs_js("image/png")), hs_field("uri", hs_js("media:abcdef"))));
+    let u4: MsgMessage = hs_user(&users, Some(hs_jsons1(u4f)), None);
+    hs_drafts("q4", &users, &assistants, &synthetics, &texts, &tools, &completeds, u4, sasset_s("/work"), hs_home());
+    let u5f: Json = hs_jobj(hs_fields3(hs_field("mime", hs_js("image/png")), hs_field("uri", hs_js("media:")), hs_field("data", hs_js("QUJD"))));
+    let u5: MsgMessage = hs_user(&users, Some(hs_jsons1(u5f)), None);
+    hs_drafts("q5", &users, &assistants, &synthetics, &texts, &tools, &completeds, u5, sasset_s("/work"), hs_home());
+    let u6f: Json = hs_jobj(hs_fields2(hs_field("mime", hs_js("image/png")), hs_field("data", hs_js("QQ=="))));
+    let u6: MsgMessage = hs_user(&users, Some(hs_jsons1(u6f)), None);
+    hs_drafts("q6", &users, &assistants, &synthetics, &texts, &tools, &completeds, u6, sasset_s("/work"), hs_home());
+    let u7f: Json = hs_jobj(hs_fields3(hs_field("mime", hs_js("text/plain")), hs_field("name", hs_js("a.txt")), hs_field("data", hs_js("QUJD"))));
+    let u7: MsgMessage = hs_user(&users, Some(hs_jsons1(u7f)), None);
+    hs_drafts("q7", &users, &assistants, &synthetics, &texts, &tools, &completeds, u7, sasset_s("/work"), hs_home());
+    let u8f: Json = hs_jobj(hs_fields3(hs_field("mime", hs_js("application/octet-stream")), hs_field("name", hs_js("a.png")), hs_field("data", hs_js("QUJD"))));
+    let u8: MsgMessage = hs_user(&users, Some(hs_jsons1(u8f)), None);
+    hs_drafts("q8", &users, &assistants, &synthetics, &texts, &tools, &completeds, u8, sasset_s("/work"), hs_home());
+    let u9: MsgMessage = hs_user(&users, Some(hs_jsons2(hs_js("junk"), hs_png_file())), None);
+    hs_drafts("q9", &users, &assistants, &synthetics, &texts, &tools, &completeds, u9, sasset_s("/work"), hs_home());
+    let u10fv: Vec<JsonField> = Vec::new();
+    u10fv.push(hs_field("mime", hs_ji(3)));
+    let u10: MsgMessage = hs_user(&users, Some(hs_jsons1(hs_jobj(u10fv))), None);
+    hs_drafts("q10", &users, &assistants, &synthetics, &texts, &tools, &completeds, u10, sasset_s("/work"), hs_home());
+    let u11f: Json = hs_jobj(hs_fields2(hs_field("mime", hs_js("image/png")), hs_field("source", hs_jobj(hs_fields2(hs_field("type", hs_js("other")), hs_field("uri", hs_js("file:///tmp/a.png")))))));
+    let u11: MsgMessage = hs_user(&users, Some(hs_jsons1(u11f)), None);
+    hs_drafts("q11", &users, &assistants, &synthetics, &texts, &tools, &completeds, u11, sasset_s("/work"), hs_home());
+    let u12f: Json = hs_jobj(hs_fields2(hs_field("mime", hs_js("image/png")), hs_field("source", hs_jobj(hs_fields2(hs_field("type", hs_js("uri")), hs_field("uri", hs_js("https://x/a.png")))))));
+    let u12: MsgMessage = hs_user(&users, Some(hs_jsons1(u12f)), None);
+    hs_drafts("q12", &users, &assistants, &synthetics, &texts, &tools, &completeds, u12, sasset_s("/work"), hs_home());
+    let u13f: Json = hs_jobj(hs_fields3(hs_field("mime", hs_js("image/png")), hs_field("uri", hs_js("media:xyz")), hs_field("data", hs_js("QUJD"))));
+    let u13: MsgMessage = hs_user(&users, Some(hs_jsons1(u13f)), None);
+    hs_drafts("q13", &users, &assistants, &synthetics, &texts, &tools, &completeds, u13, sasset_s("/work"), hs_home());
+    let u14: MsgMessage = hs_user(&users, Some(hs_jsons1(hs_png_file())), hs_att_meta(hs_jsons1(hs_att_item("b.jpg", "image/jpeg", "b.jpg"))));
+    hs_drafts("q14", &users, &assistants, &synthetics, &texts, &tools, &completeds, u14, sasset_s("/work"), hs_home());
+    let u15files: Vec<Json> = Vec::new();
+    let u15: MsgMessage = hs_user(&users, Some(u15files), None);
+    hs_drafts("q15", &users, &assistants, &synthetics, &texts, &tools, &completeds, u15, sasset_s("/work"), hs_home());
+    let s16: MsgMessage = hs_synth(&synthetics, sasset_s("Saved 1 image: /tmp/a.png (m)."), hs_meta_copy(&gm));
+    hs_drafts("q16", &users, &assistants, &synthetics, &texts, &tools, &completeds, s16, sasset_s("/work"), hs_home());
+    let s17: MsgMessage = hs_synth(&synthetics, sasset_s("Saved 1 image: /tmp/a.png (m)."), None);
+    hs_drafts("q17", &users, &assistants, &synthetics, &texts, &tools, &completeds, s17, sasset_s("/work"), hs_home());
+    let a18: i64 = hs_asst(&assistants, Some(100));
+    hs_add_text(&texts, &assistants, a18, sasset_s("see a.png"));
+    hs_drafts("q18", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a18 }, sasset_s("/work"), hs_home());
+    let a19: i64 = hs_asst(&assistants, None);
+    hs_add_text(&texts, &assistants, a19, sasset_s("see a.png"));
+    hs_drafts("q19", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a19 }, sasset_s("/work"), hs_home());
+    let a20: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a20, "t1", "read", hs_input1("path", hs_js("/work/a.png")), hs_contents1(hs_tfile(str_cat(sasset_s("media:"), hs_hex64("a")), "image/png", Some(sasset_s("a.png")))));
+    hs_drafts("q20", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a20 }, sasset_s("/work"), hs_home());
+    let a21: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a21, "t1", "read", hs_input1("path", hs_js("/work/doc.pdf")), hs_contents1(hs_ttext("x")));
+    hs_drafts("q21", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a21 }, sasset_s("/work"), hs_home());
+    let a22: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a22, "t1", "read", hs_input1("path", hs_js("/work/a.png")), hs_contents1(hs_ttext("x")));
+    hs_drafts("q22", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a22 }, sasset_s("/work"), hs_home());
+    let a23: i64 = hs_asst(&assistants, Some(100));
+    let ec23: Vec<MsgToolContent> = Vec::new();
+    hs_add_tool(&tools, &completeds, &assistants, a23, "t1", "write", hs_input1("path", hs_js("/work/a.png")), ec23);
+    hs_drafts("q23", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a23 }, sasset_s("/work"), hs_home());
+    let a24: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a24, "t1", "write", hs_input1("path", hs_js("/work/b.png")), hs_contents1(hs_tfile(sasset_s("data:image/png;base64,QUJD"), "image/png", Some(sasset_s("a.png")))));
+    hs_drafts("q24", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a24 }, sasset_s("/work"), hs_home());
+    let a25: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a25, "t1", "generate_image", hs_no_input(), hs_contents1(hs_tfile(sasset_s("data:image/png;base64,QUJD"), "image/png", None)));
+    hs_drafts("q25", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a25 }, sasset_s("/work"), hs_home());
+    let a26: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a26, "t1", "read", hs_input1("path", hs_js("/work/a.png")), hs_contents1(hs_tfile(sasset_s("file:///tmp/a.png"), "image/png", Some(sasset_s("a.png")))));
+    hs_drafts("q26", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a26 }, sasset_s("/work"), hs_home());
+    let a27: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a27, "t1", "read", hs_input1("path", hs_js("/work/doc.pdf")), hs_contents1(hs_tfile(sasset_s("https://x/a.png"), "image/png", Some(sasset_s("a.png")))));
+    hs_drafts("q27", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a27 }, sasset_s("/work"), hs_home());
+    let a28: i64 = hs_asst(&assistants, Some(100));
+    hs_add_running_tool(&tools, &assistants, a28, "t1", "read");
+    hs_drafts("q28", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a28 }, sasset_s("/work"), hs_home());
+    let a29: i64 = hs_asst(&assistants, Some(100));
+    hs_add_text(&texts, &assistants, a29, sasset_s("a.png"));
+    let ec29: Vec<MsgToolContent> = Vec::new();
+    hs_add_tool(&tools, &completeds, &assistants, a29, "t1", "write", hs_input1("path", hs_js("/work/w.png")), ec29);
+    hs_add_text(&texts, &assistants, a29, sasset_s("b.jpg"));
+    hs_drafts("q29", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a29 }, sasset_s("/work"), hs_home());
+    let a30: i64 = hs_asst(&assistants, Some(100));
+    hs_add_reasoning(&assistants, a30);
+    hs_add_text(&texts, &assistants, a30, sasset_s("b.jpg"));
+    hs_drafts("q30", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a30 }, sasset_s("/work"), hs_home());
+    let a31: i64 = hs_asst(&assistants, Some(100));
+    let ec31: Vec<MsgToolContent> = Vec::new();
+    hs_add_tool(&tools, &completeds, &assistants, a31, "t1", "write", hs_input1("filePath", hs_js("/work/a.png")), ec31);
+    hs_drafts("q31", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a31 }, sasset_s("/work"), hs_home());
+    let a32: i64 = hs_asst(&assistants, Some(100));
+    let ec32: Vec<MsgToolContent> = Vec::new();
+    hs_add_tool(&tools, &completeds, &assistants, a32, "t1", "write", hs_input1("file_path", hs_js("/work/a.png")), ec32);
+    hs_drafts("q32", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a32 }, sasset_s("/work"), hs_home());
+    let a33: i64 = hs_asst(&assistants, Some(100));
+    let ec33: Vec<MsgToolContent> = Vec::new();
+    hs_add_tool(&tools, &completeds, &assistants, a33, "t1", "write", hs_fields2(hs_field("path", hs_ji(1)), hs_field("filePath", hs_js("/work/a.png"))), ec33);
+    hs_drafts("q33", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a33 }, sasset_s("/work"), hs_home());
+    let a34: i64 = hs_asst(&assistants, Some(100));
+    let ec34: Vec<MsgToolContent> = Vec::new();
+    hs_add_tool(&tools, &completeds, &assistants, a34, "t1", "read", hs_input1("path", hs_js("~/doc.pdf")), ec34);
+    hs_drafts("q34", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a34 }, sasset_s("/work"), hs_home());
+    let a35: i64 = hs_asst(&assistants, Some(100));
+    let ec35: Vec<MsgToolContent> = Vec::new();
+    hs_add_tool(&tools, &completeds, &assistants, a35, "t1", "read", hs_input1("path", hs_js("https://x/doc.pdf")), ec35);
+    hs_drafts("q35", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a35 }, sasset_s("/work"), hs_home());
+    let a36: i64 = hs_asst(&assistants, Some(100));
+    let ec36: Vec<MsgToolContent> = Vec::new();
+    hs_add_tool(&tools, &completeds, &assistants, a36, "t1", "read", hs_input1("path", hs_js("C:\\doc.pdf")), ec36);
+    hs_drafts("q36", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a36 }, sasset_s("/work"), hs_home());
+    let a37: i64 = hs_asst(&assistants, Some(100));
+    let ec37: Vec<MsgToolContent> = Vec::new();
+    hs_add_tool(&tools, &completeds, &assistants, a37, "t1", "read", hs_input1("path", hs_js("C:\\doc.pdf")), ec37);
+    hs_drafts("q37", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a37 }, sasset_s("C:\\work"), hs_home());
+    let a38: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a38, "t1", "read", hs_input1("path", hs_js("/work/doc.pdf")), hs_contents1(hs_tfile(str_cat(sasset_s("media:"), hs_hex64("A")), "image/png", Some(sasset_s("a.png")))));
+    hs_drafts("q38", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a38 }, sasset_s("/work"), hs_home());
+    let a39: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a39, "t1", "write", hs_input1("path", hs_js("/work/a.png")), hs_contents1(hs_tfile(str_cat(sasset_s("media:"), hs_repeat("a", 63)), "image/png", Some(sasset_s("a.png")))));
+    hs_drafts("q39", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a39 }, sasset_s("/work"), hs_home());
+    let a40: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a40, "t1", "generate_image", hs_no_input(), hs_contents1(hs_tfile(sasset_s("DATA:image/png;base64,QUJD"), "image/png", None)));
+    hs_drafts("q40", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a40 }, sasset_s("/work"), hs_home());
+    let a41: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a41, "t1", "generate_image", hs_no_input(), hs_contents1(hs_tfile(sasset_s("x;base64,QUJD"), "image/png", None)));
+    hs_drafts("q41", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a41 }, sasset_s("/work"), hs_home());
+    let a42: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a42, "t1", "generate_image", hs_no_input(), hs_contents1(hs_tfile(sasset_s("data:text/plain;base64,QQ=="), "text/plain", Some(sasset_s("a.txt")))));
+    hs_drafts("q42", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a42 }, sasset_s("/work"), hs_home());
+    let a43: i64 = hs_asst(&assistants, Some(100));
+    hs_drafts("q43", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a43 }, sasset_s("/work"), hs_home());
+    // System (kind 2) and Idle (kind 6) never dereference a store.
+    hs_drafts("q44", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 2, index: 0 }, sasset_s("/work"), hs_home());
+    hs_drafts("q45", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 6, index: 0 }, sasset_s("/work"), hs_home());
+    let u46fv: Vec<JsonField> = hs_fields3(hs_field("mime", hs_js("image/png")), hs_field("name", hs_js("a.png")), hs_field("data", Json::Text(hs_repeat("QUJD", 1000))));
+    let u46: MsgMessage = hs_user(&users, Some(hs_jsons1(hs_jobj(u46fv))), None);
+    hs_drafts("q46", &users, &assistants, &synthetics, &texts, &tools, &completeds, u46, sasset_s("/work"), hs_home());
+    let u47f: Json = hs_jobj(hs_fields3(hs_field("mime", hs_js("image/png")), hs_field("name", hs_js("a.png")), hs_field("data", hs_js(""))));
+    let u47: MsgMessage = hs_user(&users, Some(hs_jsons1(u47f)), None);
+    hs_drafts("q47", &users, &assistants, &synthetics, &texts, &tools, &completeds, u47, sasset_s("/work"), hs_home());
+    let a48: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a48, "t1", "read", hs_input1("path", hs_js("https://x/a.png")), hs_contents1(hs_tfile(str_cat(sasset_s("media:"), hs_hex64("b")), "image/png", Some(sasset_s("a.png")))));
+    hs_drafts("q48", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a48 }, sasset_s("/work"), hs_home());
+    let a49: i64 = hs_asst(&assistants, Some(100));
+    let ec49a: Vec<MsgToolContent> = Vec::new();
+    hs_add_tool(&tools, &completeds, &assistants, a49, "t1", "write", hs_input1("path", hs_js("/work/a.png")), ec49a);
+    let ec49b: Vec<MsgToolContent> = Vec::new();
+    hs_add_tool(&tools, &completeds, &assistants, a49, "t2", "write", hs_input1("path", hs_js("/work/b.jpg")), ec49b);
+    hs_drafts("q49", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a49 }, sasset_s("/work"), hs_home());
+    let a50: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, a50, "t1", "experimental_video_generate", hs_no_input(), hs_contents1(hs_tfile(sasset_s("data:video/mp4;base64,QUJD"), "video/mp4", None)));
+    hs_drafts("q50", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a50 }, sasset_s("/work"), hs_home());
+    let u51f: Json = hs_jobj(hs_fields2(hs_field("mime", hs_js("image/png")), hs_field("source", hs_jobj(hs_fields2(hs_field("type", hs_js("uri")), hs_field("uri", hs_js("file:relative.png")))))));
+    let u51: MsgMessage = hs_user(&users, Some(hs_jsons1(u51f)), None);
+    hs_drafts("q51", &users, &assistants, &synthetics, &texts, &tools, &completeds, u51, sasset_s("/work"), hs_home());
+    let s52: MsgMessage = hs_synth(&synthetics, sasset_s("Saved 1 video: /tmp/v.mp4."), hs_meta_copy(&gv));
+    hs_drafts("q52", &users, &assistants, &synthetics, &texts, &tools, &completeds, s52, sasset_s("/work"), hs_home());
+    // ---- extract ----
+    let ru1: MsgMessage = hs_user(&users, Some(hs_jsons1(hs_png_file())), None);
+    hs_extract("r1", &users, &assistants, &synthetics, &texts, &tools, &completeds, ru1, sasset_s("/work"), hs_home());
+    let ru2f: Json = hs_jobj(hs_fields3(hs_field("mime", hs_js("image/png")), hs_field("name", hs_js("a.png")), hs_field("source", hs_jobj(hs_fields2(hs_field("type", hs_js("uri")), hs_field("uri", hs_js("file:///tmp/a.png")))))));
+    let ru2: MsgMessage = hs_user(&users, Some(hs_jsons1(ru2f)), None);
+    hs_extract("r2", &users, &assistants, &synthetics, &texts, &tools, &completeds, ru2, sasset_s("/work"), hs_home());
+    let rs3: MsgMessage = hs_synth(&synthetics, sasset_s("Saved 1 image: /tmp/a.png (m)."), hs_meta_copy(&gm));
+    hs_extract("r3", &users, &assistants, &synthetics, &texts, &tools, &completeds, rs3, sasset_s("/work"), hs_home());
+    let ru4: MsgMessage = hs_user(&users, None, hs_att_meta(hs_jsons1(hs_att_item("a.png", "image/png", "\\\\evil\\share\\a.png"))));
+    hs_extract("r4", &users, &assistants, &synthetics, &texts, &tools, &completeds, ru4, sasset_s("\\\\srv\\share"), None);
+    let ru5: MsgMessage = hs_user(&users, None, hs_att_meta(hs_jsons1(hs_att_item("a.png", "image/png", "sub\\a.png"))));
+    hs_extract("r5", &users, &assistants, &synthetics, &texts, &tools, &completeds, ru5, sasset_s("\\\\srv\\share"), None);
+    let ra6: i64 = hs_asst(&assistants, Some(100));
+    hs_add_tool(&tools, &completeds, &assistants, ra6, "t1", "read", hs_input1("path", hs_js("\\\\evil\\share\\doc.pdf")), hs_contents1(hs_tfile(str_cat(sasset_s("media:"), hs_hex64("c")), "image/png", Some(sasset_s("a.png")))));
+    hs_extract("r6", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: ra6 }, sasset_s("\\\\srv\\share"), None);
+    let ra7: i64 = hs_asst(&assistants, Some(100));
+    hs_add_text(&texts, &assistants, ra7, sasset_s("a.png"));
+    hs_extract("r7", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: ra7 }, sasset_s("\\\\srv\\share"), None);
+    let ru8f: Json = hs_jobj(hs_fields2(hs_field("mime", hs_js("image/png")), hs_field("source", hs_jobj(hs_fields2(hs_field("type", hs_js("other")), hs_field("uri", hs_js("file:///tmp/a.png")))))));
+    let ru8: MsgMessage = hs_user(&users, Some(hs_jsons1(ru8f)), None);
+    hs_extract("r8", &users, &assistants, &synthetics, &texts, &tools, &completeds, ru8, sasset_s("/work"), hs_home());
+    let ru9: MsgMessage = hs_user(&users, None, hs_att_meta(hs_jsons1(hs_att_item("a.png", "image/png", "/etc/a.png"))));
+    hs_extract("r9", &users, &assistants, &synthetics, &texts, &tools, &completeds, ru9, sasset_s("/work"), hs_home());
+    let ru10: MsgMessage = hs_user(&users, None, hs_att_meta(hs_jsons1(hs_att_item("a.png", "image/png", "D:\\a.png"))));
+    hs_extract("r10", &users, &assistants, &synthetics, &texts, &tools, &completeds, ru10, sasset_s("C:\\work"), hs_home());
+    str_println(sasset_s("done"));
+}
