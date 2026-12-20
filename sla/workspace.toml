@@ -104,4 +104,5 @@ members = [
     "identity_wire",
     "mime",
     "codemode_path",
+    "machine_iroh",
 ]

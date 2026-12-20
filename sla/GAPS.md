@@ -1283,3 +1283,70 @@ jsonm_object_fields. Differential: jsonm 71/71 lines, 0 diff
 - G69: oauth_refresh mirrors the Credential store surface locally (OrCredValue/OrEntry/OrStore with get/update/expiring semantics) pending the credential crate merge; now_ms/stale/refresh/send/fetch callbacks are injected scripts (scripted now sequence, stale descriptors, refresh scripts that mutate/remove the row or re-enter).
 - G70: the credential-refresh file lock is modeled by creating the real lock file and logging lock/unlock events; flock mutual exclusion across processes is unmodeled. A missing lock dir raises like Unix.openfile.
 - G71: generation route callbacks (status/result/cancel) and the interrupt instant are scripted (GnRoute outcome sequences with call counters, Hang as an outcome); the virtual millisecond clock is the module's own, so no host clock is involved. float_of_string_opt and Printf %g/%.3f are reproduced locally with exact round-to-nearest-even (bignum ratio rounding).
+
+## G72. Machine_link surface mirrored locally (batch T)
+
+machine_link.ml (5735 lines) is not ported yet. machine_iroh
+mirrors the surface it uses: identity, relay_mode, the carrier
+shape, and base64url_encode (ported from machine_link.ml);
+serve and configure_relays are scripted outcomes. Move the
+mirrors into the machine_link crate when it lands and rewire
+machine_iroh to it.
+
+## G73. Threads, clock and fd IO injected as facts (batch T)
+
+machine_iroh's carrier and endpoint flow run on threads,
+mutexes, Unix.gettimeofday deadlines and fd reads/writes.
+The port scripts them: read/write/drop are chunk scripts, a
+stalled send is a scripted fact (the 60 s stall deadline is
+not re-run in differentials), with_timeout completion is a
+fact, the handshake counter is threaded state, and
+per-connection threads in listen_with are modeled
+sequentially. The framing, budget and refusal logic itself is
+ported exactly.
+
+## G74. Http_server and Pty surfaces mirrored locally (batch T)
+
+http_server.ml and pty.ml are not ported yet. pty_socket
+mirrors the surface it uses: request/response records,
+header/query lookup, cors_origin_allowed, unauthorized,
+authorized as a scripted credential fact, and the Pty
+registry/ticket/attach surface as scripted outcomes (replay,
+cursor, persistent info/events, input/control recording).
+meta_frame, chunks and decode_input are ported from pty.ml.
+Move the mirrors into the http_server and pty crates when
+they land.
+
+## G75. Socket fd, clock and callbacks injected as facts (batch T)
+
+pty_socket connections run on nonblocking fds with a select
+loop and gettimeofday keepalive timing. The port scripts
+them: reads are chunk/EAGAIN/error/EOF scripts, writes accept
+a scripted byte count or raise EAGAIN/error, the clock is an
+injected f64, and detach/on_message/tick callbacks are
+recorded calls and scripted tick frames. Queueing, framing,
+fragmentation and close semantics are ported exactly.
+
+## G76 - Tui_dialogs surface mirrored locally in tui_effects
+
+`tui_effects.ml` depends on `Tui_dialogs` (setting/setting_value/
+mcp_server types, the 37-entry settings registry, setting_id,
+rename_confirm, usage_loading, usage_no_limits), which is not
+ported yet. `tui_effects.sla` mirrors that surface locally
+(TeSetting/TeSettingValue/TeMcpServer + te_settings registry
+extracted verbatim from lib/tui_dialogs.ml: title/category/path/
+description/default). When tui_dialogs is ported, the mirror is
+replaced by the real crate.
+
+## G77 - Host effects injected as facts in tui_effects
+
+Filesystem (read_file, mkdir_p, save_setting temp-file+rename),
+environment lookups (OPENCODE_CLI_CONFIG_CONTENT, TMUX/STY,
+SSH_CONNECTION/SSH_CLIENT/SSH_TTY/MOSH_CONNECTION,
+WSL_DISTRO_NAME/WSL_INTEROP, DISPLAY/WAYLAND_DISPLAY), the
+clipboard emit/run/exists hooks, and open_url's opener existence
+and exit status are injected facts (TeFs, TeEnvPair lists,
+TeClipboardFacts with recorded runs, TeOpenResult inputs). The
+oracle runs the real module against a real temp filesystem, the
+module's own injectable clipboard hooks, and this machine's real
+/usr/bin/open + /usr/bin/xdg-open probe.

@@ -1,0 +1,742 @@
+// The link over Iroh, 1:1 semantic replica of opencode
+// (packages/core/src/machine/iroh.ts + iroh-binding.ts).
+//
+// The same handshake and frames as over the WebSocket route, on
+// one bidirectional QUIC stream to the home's endpoint, whose key
+// is the home key, so its endpoint id is the [home] of every join
+// string. Each message the WebSocket route carries as one binary
+// message is a 2-byte big-endian length and the message here.
+// Iroh's own keep-alive (every 5 s) and idle timeout (30 s) take
+// the place of the route's ping: a dead peer is noticed within
+// 30 s, where the route takes 30 to 60.
+//
+// The QUIC endpoint itself is the native @number0/iroh binding,
+// an optional dependency with no build for some platforms (Intel
+// Macs). There is no OCaml build of it, so [load_binding]
+// answers [None] here exactly as the original does on a platform
+// without one, and links keep coming over WebSockets only;
+// everything above the stream (carrier framing, relay
+// configuration, admission, handshake budget, describe/route
+// selection, hello-refused flush) is the original's, ready for a
+// binding.
+//
+// SLA port of lib/machine_iroh.ml. Machine_link is not ported
+// yet, so its surface is mirrored locally (TODO G64): identity,
+// relay_mode, carrier shape, base64url_encode (ported from
+// machine_link.ml), and serve/configure_relays as scripted
+// outcomes. Threads, mutexes, the clock and fd IO are injected
+// facts (TODO G65): read/write/drop are chunk scripts, a stalled
+// write is a scripted fact, and the handshake counter is
+// threaded state. Json values are the json crate's JsonT face.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../json/src/json.sla"
+
+fn mi_alpn() -> Str { return str_from_string("opencode-link/1"); }
+
+// How much one read asks the binding for: it copies every byte
+// through a JavaScript array, so reads stay this size.
+fn mi_chunk() -> i64 { return 64 * 1024; }
+
+// As on the WebSocket route: handshakes in progress at once, and
+// how long a stranger may take to open its stream.
+fn mi_max_handshakes() -> i64 { return 32; }
+fn mi_deadline_s() -> f64 { return 10.0; }
+
+// As on the WebSocket route: how long a send waits on a peer
+// that reads nothing before the connection is dropped.
+fn mi_stall_s() -> f64 { return 60.0; }
+
+// As on the WebSocket route: how long hello-refused waits for
+// the peer to acknowledge the stream before closing.
+fn mi_closing_s() -> f64 { return 5.0; }
+
+// The WebSocket route's close: policy violation, no reason, for
+// every connection the home ends.
+fn mi_close_code() -> i64 { return 1008; }
+
+fn mi_keep_alive_s() -> f64 { return 5.0; }
+fn mi_idle_timeout_s() -> f64 { return 30.0; }
+
+// Custom Iroh relay server URLs (http:// or https://), [false]
+// or [] to disable relays (direct UDP only), or [None] to use
+// n0's public relays. (relays = string list option)
+enum MiRelays {
+    None,
+    Some(Vec<Str>),
+}
+
+// Machine_link.relay_mode mirror (TODO G64).
+enum MiRelayMode {
+    PublicRelays,
+    CustomRelays,
+}
+
+// load_binding: no Iroh build for this platform.
+fn mi_load_binding_available() -> bool { return false; }
+
+fn mi_no_binding_error() -> Str { return str_from_string("no Iroh build for this platform"); }
+
+// What [listen] asks the endpoint builder to do, in order. Kept
+// as data so the configuration is the original's even where no
+// binding can run it: applyN0() must precede relayMode(),
+// because Endpoint.builder() starts empty without a crypto
+// provider or pkarr discovery, and calling applyN0() afterwards
+// silently overwrites the custom relay map with n0 defaults.
+enum MiBuilderStep {
+    ApplyMinimal,
+    BindAddr(Str),
+    ApplyN0DisableRelay,
+    ApplyN0,
+    RelayModeCustom(Vec<Str>),
+    SecretKey,
+    Alpns(Vec<Str>),
+}
+
+fn mi_configure_builder(offline: bool, relays: MiRelays) -> Vec<MiBuilderStep> {
+    let steps: Vec<MiBuilderStep> = Vec::new();
+    if offline {
+        steps.push(MiBuilderStep::ApplyMinimal);
+        steps.push(MiBuilderStep::BindAddr(str_from_string("127.0.0.1:0")));
+        return steps;
+    };
+    match relays {
+        MiRelays::Some(urls) => {
+            if len(urls) == 0 {
+                steps.push(MiBuilderStep::ApplyN0DisableRelay);
+            } else {
+                steps.push(MiBuilderStep::ApplyN0);
+                steps.push(MiBuilderStep::RelayModeCustom(urls));
+            };
+        },
+        MiRelays::None => {
+            steps.push(MiBuilderStep::ApplyN0);
+        }
+    };
+    return steps;
+}
+
+fn mi_builder_plan(offline: bool, relays: MiRelays) -> Vec<MiBuilderStep> {
+    let steps: Vec<MiBuilderStep> = mi_configure_builder(offline, relays);
+    steps.push(MiBuilderStep::SecretKey);
+    let alpns: Vec<Str> = Vec::new();
+    alpns.push(mi_alpn());
+    steps.push(MiBuilderStep::Alpns(alpns));
+    return steps;
+}
+
+// Records whether this home's Iroh endpoint uses n0's public
+// relays or custom relay servers (machines.configureRelays in
+// listen).
+fn mi_relay_mode_of(offline: bool, relays: MiRelays) -> MiRelayMode {
+    if !offline {
+        match relays {
+            MiRelays::Some(urls) => {
+                if len(urls) > 0 { return MiRelayMode::CustomRelays; };
+            },
+            MiRelays::None => {}
+        };
+    };
+    return MiRelayMode::PublicRelays;
+}
+
+// Machine_link.identity mirror (TODO G64).
+struct MiIdentity {
+    seed: Str,
+    public_key: Str,
+}
+
+// Machine_link.base64url_encode, ported from machine_link.ml
+// (TODO G64: move to the machine_link crate when it lands).
+fn mi_b64url_char(v: i64) -> i64 {
+    if v < 26 { return 65 + v; };
+    if v < 52 { return 97 + v - 26; };
+    if v < 62 { return 48 + v - 52; };
+    if v == 62 { return 45; };
+    return 95;
+}
+
+fn mi_base64url_encode(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: u64 = text.len;
+    let i: u64 = 0;
+    while i < n {
+        let a: i64 = str_byte(text, i);
+        let b: i64 = 0;
+        if i + 1 < n { b = str_byte(text, i + 1); };
+        let c: i64 = 0;
+        if i + 2 < n { c = str_byte(text, i + 2); };
+        out.push(mi_b64url_char(a >> 2) as u8);
+        out.push(mi_b64url_char(((a & 3) << 4) | (b >> 4)) as u8);
+        if i + 1 < n { out.push(mi_b64url_char(((b & 15) << 2) | (c >> 6)) as u8); };
+        if i + 2 < n { out.push(mi_b64url_char(c & 63) as u8); };
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+// The home endpoint's id is the home key, the [home] of every
+// join string.
+fn mi_endpoint_id(identity: MiIdentity) -> Str {
+    return mi_base64url_encode(identity.public_key);
+}
+
+// rtt_ms stored as f64 bits (f64 aggregate fields are G6).
+struct MiPath {
+    is_relay: bool,
+    rtt_bits: u64,
+    is_selected: bool,
+}
+
+fn mi_path_rtt(p: MiPath) -> f64 {
+    return f64_from_bits(p.rtt_bits);
+}
+
+// OCaml string_of_float: %.12g with a trailing '.' when the
+// result would otherwise look like an integer.
+fn mi_string_of_float(x: f64) -> Str {
+    let bits: u64 = f64_to_bits(x);
+    let sign: bool = (bits >> 63) == 1;
+    let exp: i64 = ((bits >> 52) & 2047) as i64;
+    let mant: u64 = bits & 4503599627370495;
+    if exp == 2047 {
+        if mant != 0 { return str_from_string("nan"); };
+        if sign { return str_from_string("-inf"); };
+        return str_from_string("inf");
+    };
+    if exp == 0 && mant == 0 {
+        if sign { return str_from_string("-0."); };
+        return str_from_string("0.");
+    };
+    let ax: f64 = x;
+    if sign { ax = 0.0 - x; };
+    // decimal exponent by scaling
+    let e: i64 = 0;
+    let v: f64 = ax;
+    while v >= 10.0 { v = v / 10.0; e = e + 1; };
+    while v < 1.0 { v = v * 10.0; e = e - 1; };
+    // 12 significant digits, rounded
+    let m: f64 = v * 100000000000.0;
+    let mi: i64 = (m + 0.5) as i64;
+    if mi >= 1000000000000 { mi = mi / 10; e = e + 1; };
+    let digits: Str = mi_digits12(mi);
+    let sig: Str = mi_strip_trailing_zeros(digits);
+    let body: Str = mi_format_g(sig, e);
+    let out: Str = body;
+    if sign { out = str_cat(str_from_string("-"), body); };
+    return out;
+}
+
+fn mi_digits12(mi: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let div: i64 = 100000000000;
+    let v: i64 = mi;
+    let k: i64 = 0;
+    while k < 12 {
+        let d: i64 = v / div;
+        out.push((48 + d) as u8);
+        v = v - d * div;
+        div = div / 10;
+        k = k + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn mi_strip_trailing_zeros(digits: Str) -> Str {
+    let n: u64 = digits.len;
+    while n > 1 && str_byte(digits, n - 1) == 48 { n = n - 1; };
+    return str_sub(digits, 0, n);
+}
+
+fn mi_format_g(sig: Str, e: i64) -> Str {
+    if e < -4 || e >= 12 {
+        // scientific: d[.rest]e±XX
+        let out: Str = str_sub(sig, 0, 1);
+        if sig.len > 1 {
+            out = str_cat(out, str_from_string("."));
+            out = str_cat(out, str_sub(sig, 1, sig.len - 1));
+        };
+        out = str_cat(out, str_from_string("e"));
+        if e < 0 {
+            out = str_cat(out, str_from_string("-"));
+            out = str_cat(out, mi_exp_digits(0 - e));
+        } else {
+            out = str_cat(out, str_from_string("+"));
+            out = str_cat(out, mi_exp_digits(e));
+        };
+        return out;
+    };
+    if e >= 0 {
+        let int_len: u64 = (e + 1) as u64;
+        let out: Str = str_empty();
+        let i: u64 = 0;
+        while i < int_len {
+            if i < sig.len {
+                out = str_cat(out, str_sub(sig, i, 1));
+            } else {
+                out = str_cat(out, str_from_string("0"));
+            };
+            i = i + 1;
+        }
+        if sig.len > int_len {
+            out = str_cat(out, str_from_string("."));
+            out = str_cat(out, str_sub(sig, int_len, sig.len - int_len));
+        } else {
+            out = str_cat(out, str_from_string("."));
+        };
+        return out;
+    };
+    // -4 <= e < 0: 0.000ddd
+    let out: Str = str_from_string("0.");
+    let zeros: i64 = 0 - e - 1;
+    let k: i64 = 0;
+    while k < zeros {
+        out = str_cat(out, str_from_string("0"));
+        k = k + 1;
+    }
+    out = str_cat(out, sig);
+    return out;
+}
+
+fn mi_exp_digits(e: i64) -> Str {
+    if e < 10 {
+        let out: Vec<u8> = Vec::new();
+        out.push(48 as u8);
+        out.push((48 + e) as u8);
+        return str_from_vec(out);
+    };
+    return str_from_string(format("{}", e));
+}
+
+// Iroh selects one path per remote key, not per connection:
+// when a worker dials again while its old connection is still
+// open (a restart, or a redial before the idle timeout), the
+// old connection's path stays selected and the home never
+// selects one on the new connection. Fall back to direct before
+// relayed, then the lowest round trip.
+fn mi_choose_path(paths: Vec<MiPath>) -> i64 {
+    let n: i64 = len(paths);
+    let i: i64 = 0;
+    while i < n {
+        if paths[i].is_selected { return i; };
+        i = i + 1;
+    }
+    if n == 0 { return -1; };
+    // stable index sort by (relay rank, rtt)
+    let idx: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < n { idx.push(k); k = k + 1; };
+    let a: i64 = 1;
+    while a < n {
+        let key: i64 = idx[a];
+        let b: i64 = a - 1;
+        while b >= 0 && mi_path_after(paths[idx[b]], paths[key]) {
+            idx[b + 1] = idx[b];
+            b = b - 1;
+        }
+        idx[b + 1] = key;
+        a = a + 1;
+    }
+    return idx[0];
+}
+
+fn mi_path_after(a: MiPath, b: MiPath) -> bool {
+    let ra: i64 = 0;
+    if a.is_relay { ra = 1; };
+    let rb: i64 = 0;
+    if b.is_relay { rb = 1; };
+    if ra != rb { return ra > rb; };
+    return mi_path_rtt(a) > mi_path_rtt(b);
+}
+
+fn mi_push_str_field(fields: Vec<JsonTField>, key: string, value: Str) -> Vec<JsonTField> {
+    fields.push(JsonTField { key: str_from_string(key), value: JsonT::JString(value) });
+    return fields;
+}
+
+fn mi_push_num_field(fields: Vec<JsonTField>, key: string, value: Str) -> Vec<JsonTField> {
+    fields.push(JsonTField { key: str_from_string(key), value: JsonT::JNumber(value) });
+    return fields;
+}
+
+fn mi_push_obj_field(fields: Vec<JsonTField>, key: string, value: Vec<JsonTField>) -> Vec<JsonTField> {
+    fields.push(JsonTField { key: str_from_string(key), value: JsonT::JObject(value) });
+    return fields;
+}
+
+fn mi_route_fields(p: MiPath) -> Vec<JsonTField> {
+    let route: Vec<JsonTField> = Vec::new();
+    let kind: Str = str_from_string("direct");
+    if p.is_relay { kind = str_from_string("relayed"); };
+    route = mi_push_str_field(route, "path", kind);
+    route = mi_push_num_field(route, "rtt", mi_string_of_float(mi_path_rtt(p)));
+    return route;
+}
+
+fn mi_describe(paths: Vec<MiPath>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = mi_push_str_field(fields, "type", str_from_string("iroh"));
+    let chosen: i64 = mi_choose_path(paths);
+    if chosen >= 0 {
+        fields = mi_push_obj_field(fields, "route", mi_route_fields(paths[chosen]));
+    };
+    return JsonT::JObject(fields);
+}
+
+// One bidirectional stream as the link's carrier, either side
+// of it: each message is its 2-byte big-endian length and its
+// bytes. What is held unread is at most one read past the
+// message being read. [drop] ends the connection, which the
+// reader then sees as the carrier closing. [read] returns the
+// next chunk (at most [chunk] bytes asked for), [""] at end of
+// stream. Scripted form (TODO G65): read_chunks/read_raises
+// script the stream, write_fails/write_stalls script the send
+// outcome, drop is recorded; use_fd models carrier_of_fd.
+struct MiCarrier {
+    held: Str,
+    offset: u64,
+    read_chunks: Vec<Str>,
+    read_raises: Vec<bool>,
+    read_pos: i64,
+    write_log: Vec<Str>,
+    write_fails: bool,
+    write_stalls: bool,
+    dropped: bool,
+    drop_count: i64,
+    has_paths: bool,
+    paths: Vec<MiPath>,
+    use_fd: bool,
+    fd_data: Str,
+    fd_pos: u64,
+    fd_written: Str,
+    fd_closed: bool,
+    fd_close_count: i64,
+}
+
+fn mi_carrier_new(read_chunks: Vec<Str>, read_raises: Vec<bool>, write_fails: bool, write_stalls: bool, has_paths: bool, paths: Vec<MiPath>) -> MiCarrier {
+    return MiCarrier {
+        held: str_empty(), offset: 0,
+        read_chunks: read_chunks, read_raises: read_raises, read_pos: 0,
+        write_log: Vec::new(), write_fails: write_fails, write_stalls: write_stalls,
+        dropped: false, drop_count: 0,
+        has_paths: has_paths, paths: paths,
+        use_fd: false, fd_data: str_empty(), fd_pos: 0,
+        fd_written: str_empty(), fd_closed: false, fd_close_count: 0
+    };
+}
+
+// A stream over a plain file descriptor (the shape a binding
+// stream takes once opened): reads ask for [chunk] bytes,
+// writes go out whole, [drop] closes.
+fn mi_carrier_of_fd(data: Str, has_paths: bool, paths: Vec<MiPath>) -> MiCarrier {
+    return MiCarrier {
+        held: str_empty(), offset: 0,
+        read_chunks: Vec::new(), read_raises: Vec::new(), read_pos: 0,
+        write_log: Vec::new(), write_fails: false, write_stalls: false,
+        dropped: false, drop_count: 0,
+        has_paths: has_paths, paths: paths,
+        use_fd: true, fd_data: data, fd_pos: 0,
+        fd_written: str_empty(), fd_closed: false, fd_close_count: 0
+    };
+}
+
+struct MiRead {
+    carrier: MiCarrier,
+    piece: Str,
+}
+
+fn mi_read(c: MiCarrier) -> MiRead {
+    if c.use_fd {
+        if c.fd_closed { return MiRead { carrier: c, piece: str_empty() }; };
+        let remaining: u64 = c.fd_data.len - c.fd_pos;
+        let take: u64 = remaining;
+        if take > 65536 { take = 65536; };
+        if take == 0 { return MiRead { carrier: c, piece: str_empty() }; };
+        let piece: Str = str_sub(c.fd_data, c.fd_pos, take);
+        c.fd_pos = c.fd_pos + take;
+        return MiRead { carrier: c, piece: piece };
+    };
+    if c.read_pos >= len(c.read_chunks) { return MiRead { carrier: c, piece: str_empty() }; };
+    let piece: Str = c.read_chunks[c.read_pos];
+    let raises: bool = c.read_raises[c.read_pos];
+    c.read_pos = c.read_pos + 1;
+    if raises { return MiRead { carrier: c, piece: str_empty() }; };
+    return MiRead { carrier: c, piece: piece };
+}
+
+struct MiFill {
+    carrier: MiCarrier,
+    ok: bool,
+}
+
+fn mi_fill(c: MiCarrier, length: u64) -> MiFill {
+    while true {
+        if c.held.len - c.offset >= length { return MiFill { carrier: c, ok: true }; };
+        let r: MiRead = mi_read(c);
+        c = r.carrier;
+        if r.piece.len == 0 { return MiFill { carrier: c, ok: false }; };
+        if c.offset > 0 {
+            c.held = str_sub(c.held, c.offset, c.held.len - c.offset);
+            c.offset = 0;
+        };
+        c.held = str_cat(c.held, r.piece);
+    }
+    return MiFill { carrier: c, ok: false };
+}
+
+fn mi_drop(c: MiCarrier) -> MiCarrier {
+    c.dropped = true;
+    c.drop_count = c.drop_count + 1;
+    if c.use_fd && !c.fd_closed {
+        c.fd_closed = true;
+        c.fd_close_count = c.fd_close_count + 1;
+    };
+    return c;
+}
+
+// A send that fails or stalls past [stall_s] drops the
+// connection; the reader then sees the carrier closing.
+fn mi_carrier_send(c: MiCarrier, message: Str) -> MiCarrier {
+    let length: u64 = message.len;
+    let framed: Vec<u8> = Vec::new();
+    framed.push(((length >> 8) & 255) as u8);
+    framed.push((length & 255) as u8);
+    let bytes: Str = str_cat(str_from_vec(framed), message);
+    if c.write_stalls {
+        return mi_drop(c);
+    };
+    if c.write_fails {
+        return mi_drop(c);
+    };
+    if c.use_fd {
+        c.fd_written = str_cat(c.fd_written, bytes);
+    } else {
+        c.write_log.push(bytes);
+    };
+    return c;
+}
+
+struct MiRecv {
+    carrier: MiCarrier,
+    message: Option<Str>,
+}
+
+fn mi_carrier_receive(c: MiCarrier) -> MiRecv {
+    let f1: MiFill = mi_fill(c, 2);
+    c = f1.carrier;
+    if !f1.ok { return MiRecv { carrier: c, message: None }; };
+    let length: u64 = ((str_byte(c.held, c.offset) << 8) | str_byte(c.held, c.offset + 1)) as u64;
+    let f2: MiFill = mi_fill(c, 2 + length);
+    c = f2.carrier;
+    if !f2.ok { return MiRecv { carrier: c, message: None }; };
+    let message: Str = str_sub(c.held, c.offset + 2, length);
+    c.offset = c.offset + 2 + length;
+    if c.offset == c.held.len {
+        c.held = str_empty();
+        c.offset = 0;
+    };
+    return MiRecv { carrier: c, message: Some(message) };
+}
+
+fn mi_carrier_describe(c: MiCarrier) -> JsonT {
+    if c.has_paths { return mi_describe(c.paths); };
+    let none: Vec<MiPath> = Vec::new();
+    return mi_describe(none);
+}
+
+// Machine_link.serve scripted outcome (TODO G64/G65): serve
+// returns a connection id or raises; hello_refused records
+// whether the hello-refused callback fired during serve.
+struct MiServeScript {
+    ok: bool,
+    hello_refused: bool,
+    connection: i64,
+}
+
+struct MiServeStreamResult {
+    served: Option<i64>,
+    in_progress: i64,
+    flushed: bool,
+}
+
+// One connection, from its QUIC handshake to the end of its
+// link, as the WebSocket route serves an upgrade. [admit] is
+// asked before each connection, as the route reads its flag on
+// each upgrade; a refused or over-budget connection is refused
+// before any stream is read. [flush] finishes the send side
+// and waits for the peer to acknowledge it (bounded by
+// [closing_s] at the binding), so a hello-refused hint reaches
+// an authenticated worker whose hello was rejected.
+fn mi_serve_stream(admit: bool, in_progress: i64, script: MiServeScript) -> MiServeStreamResult {
+    if !admit { return MiServeStreamResult { served: None, in_progress: in_progress, flushed: false }; };
+    let admitted: bool = in_progress < mi_max_handshakes();
+    let count: i64 = in_progress;
+    if admitted { count = count + 1; };
+    if !admitted { return MiServeStreamResult { served: None, in_progress: count, flushed: false }; };
+    count = count - 1;
+    if script.ok {
+        return MiServeStreamResult { served: Some(script.connection), in_progress: count, flushed: false };
+    };
+    let flushed: bool = script.hello_refused;
+    return MiServeStreamResult { served: None, in_progress: count, flushed: flushed };
+}
+
+enum MiOutcome {
+    Ok(i64),
+    Err(Str),
+}
+
+// with_timeout, scripted (TODO G65): [completes] records
+// whether f finished within the budget.
+fn mi_with_timeout(completes: bool, outcome: MiOutcome) -> Option<MiOutcome> {
+    if completes { return Some(outcome); };
+    return None;
+}
+
+struct MiFlushResult {
+    finish_called: bool,
+    stopped_called: bool,
+}
+
+// flush: finish the send side and wait for the peer to
+// acknowledge it, bounded by [closing_s], errors ignored.
+fn mi_flush_stream(finish_raises: bool) -> MiFlushResult {
+    if finish_raises {
+        return MiFlushResult { finish_called: true, stopped_called: false };
+    };
+    return MiFlushResult { finish_called: true, stopped_called: true };
+}
+
+// One incoming connection, scripted (TODO G64/G65).
+// accept_kind / stream_kind: 0 ok, 1 raises, 2 deadline.
+struct MiIncomingScript {
+    accept_kind: i64,
+    stream_kind: i64,
+    serve_ok: bool,
+    hello_refused: bool,
+    connection: i64,
+    finish_raises: bool,
+}
+
+struct MiIncomingResult {
+    served: Option<i64>,
+    refused: bool,
+    close_calls: i64,
+    flushed: bool,
+    connected: bool,
+    in_progress: i64,
+}
+
+// One incoming connection, as iroh.ts serve: admit is asked
+// first and a refused or over-budget incoming is refused
+// before any stream is read; the QUIC handshake and stream
+// open share the [deadline_s] budget each; the connection
+// closes with [close_code] when the link ends; a
+// hello-refused stream is flushed before closing. [connect]
+// is Machines.connect for the admitted machine.
+fn mi_serve_incoming(admit: bool, in_progress: i64, script: MiIncomingScript) -> MiIncomingResult {
+    if !admit {
+        return MiIncomingResult { served: None, refused: true, close_calls: 0, flushed: false, connected: false, in_progress: in_progress };
+    };
+    let admitted: bool = in_progress < mi_max_handshakes();
+    let count: i64 = in_progress;
+    if admitted { count = count + 1; };
+    if !admitted {
+        return MiIncomingResult { served: None, refused: true, close_calls: 0, flushed: false, connected: false, in_progress: count };
+    };
+    let close_calls: i64 = 0;
+    let flushed: bool = false;
+    let served: Option<i64> = None;
+    let failed: bool = false;
+    if script.accept_kind != 0 {
+        failed = true;
+    } else if script.stream_kind != 0 {
+        close_calls = close_calls + 1;
+        failed = true;
+    } else if script.serve_ok {
+        served = Some(script.connection);
+        close_calls = close_calls + 1;
+    } else {
+        if script.hello_refused {
+            let fr: MiFlushResult = mi_flush_stream(script.finish_raises);
+            flushed = fr.finish_called;
+        };
+        close_calls = close_calls + 1;
+        failed = true;
+    };
+    count = count - 1;
+    let connected: bool = false;
+    if !failed { connected = true; };
+    return MiIncomingResult { served: served, refused: false, close_calls: close_calls, flushed: flushed, connected: connected, in_progress: count };
+}
+
+// listen with a binding: configure the builder (applyN0
+// before relayMode, secret key, ALPNs), bind, record the
+// relay mode, then serve every incoming on its own thread
+// until the endpoint closes. Returns the endpoint; closing
+// it ends the accept loop. Scripted form (TODO G65): the
+// builder bind outcome and the incoming sequence are facts;
+// per-connection threads are modeled sequentially (each
+// serve_incoming releases its handshake slot before the next
+// is observed).
+struct MiListenResult {
+    error: Option<Str>,
+    configured: bool,
+    relay_mode: MiRelayMode,
+    endpoint_id: Str,
+    served: Vec<i64>,
+    refused_count: i64,
+    close_calls: i64,
+    connected_count: i64,
+    plan: Vec<MiBuilderStep>,
+}
+
+fn mi_listen_with(bind_ok: bool, bind_error: Str, endpoint_id: Str, incomings: Vec<MiIncomingScript>, admit: bool, offline: bool, relays: MiRelays) -> MiListenResult {
+    let plan: Vec<MiBuilderStep> = mi_builder_plan(offline, relays);
+    if !bind_ok {
+        return MiListenResult {
+            error: Some(bind_error), configured: false,
+            relay_mode: MiRelayMode::PublicRelays, endpoint_id: str_empty(),
+            served: Vec::new(), refused_count: 0, close_calls: 0,
+            connected_count: 0, plan: plan
+        };
+    };
+    let mode: MiRelayMode = mi_relay_mode_of(offline, relays);
+    let served: Vec<i64> = Vec::new();
+    let refused_count: i64 = 0;
+    let close_calls: i64 = 0;
+    let connected_count: i64 = 0;
+    let in_progress: i64 = 0;
+    let i: i64 = 0;
+    let n: i64 = len(incomings);
+    while i < n {
+        let r: MiIncomingResult = mi_serve_incoming(admit, in_progress, incomings[i]);
+        in_progress = r.in_progress;
+        if r.refused { refused_count = refused_count + 1; };
+        close_calls = close_calls + r.close_calls;
+        if r.connected { connected_count = connected_count + 1; };
+        match r.served {
+            Some(id) => { served.push(id); },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return MiListenResult {
+        error: None, configured: true, relay_mode: mode,
+        endpoint_id: endpoint_id, served: served,
+        refused_count: refused_count, close_calls: close_calls,
+        connected_count: connected_count, plan: plan
+    };
+}
+
+// Binds the home's endpoint with the home key and serves
+// every link that arrives on it until the scope closes.
+// Fails when the binding is missing or cannot bind; links
+// then keep coming over WebSockets only.
+fn mi_listen(offline: bool, relays: MiRelays) -> Str {
+    let plan: Vec<MiBuilderStep> = mi_builder_plan(offline, relays);
+    let plan_len: i64 = len(plan);
+    if plan_len < 0 { return str_empty(); };
+    return mi_no_binding_error();
+}

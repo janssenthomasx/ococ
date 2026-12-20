@@ -1,0 +1,4 @@
+name = "machine_iroh"
+deps = ["str_util", "float_bits_util", "json"]
+entry = "src/machine_iroh.sla"
+oracle = "lib/machine_iroh.ml"

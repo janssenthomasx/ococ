@@ -1,0 +1,381 @@
+// Differential harness for the machine_iroh crate. Mirrors
+// machine_iroh_oracle.ml line for line over the same vectors.
+// Host facts (threads, clock, fd) are scripted per TODO G65.
+@import "../src/machine_iroh.sla"
+
+fn render(j: JsonT) -> Str {
+    return match j {
+        JsonT::JNull => { str_from_string("null") },
+        JsonT::JBool(b) => { if b { str_from_string("true") } else { str_from_string("false") } },
+        JsonT::JNumber(n) => { str_cat(str_from_string("n:"), n) },
+        JsonT::JString(s) => { str_cat(str_cat(str_from_string("["), s), str_from_string("]")) },
+        JsonT::JArray(items) => { render_arr(items) },
+        JsonT::JObject(fields) => { render_obj(fields) }
+    };
+}
+
+fn render_arr(items: Vec<JsonT>) -> Str {
+    let out: Str = str_from_string("[");
+    let i: i64 = 0;
+    let n: i64 = len(items);
+    while i < n {
+        if i > 0 { out = str_cat(out, str_from_string(",")); };
+        out = str_cat(out, render(items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, str_from_string("]"));
+}
+
+fn render_obj(fields: Vec<JsonTField>) -> Str {
+    let out: Str = str_from_string("{");
+    let i: i64 = 0;
+    let n: i64 = len(fields);
+    while i < n {
+        if i > 0 { out = str_cat(out, str_from_string(",")); };
+        out = str_cat(out, fields[i].key);
+        out = str_cat(out, str_from_string("="));
+        out = str_cat(out, render(fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, str_from_string("}"));
+}
+
+fn bool_str(v: bool) -> Str {
+    if v { return str_from_string("true"); };
+    return str_from_string("false");
+}
+
+fn line(name: string, value: Str) {
+    let l: Str = str_cat(str_from_string(name), str_from_string(" "));
+    l = str_cat(l, value);
+    str_println(l);
+}
+
+fn line_b(name: string, value: Str) {
+    let l: Str = str_cat(str_from_string(name), str_from_string(" ["));
+    l = str_cat(l, value);
+    l = str_cat(l, str_from_string("]"));
+    str_println(l);
+}
+
+fn hex_of(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        let hi: i64 = b >> 4;
+        let lo: i64 = b & 15;
+        if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+        if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn unhex(h: string) -> Str {
+    let p: Str = str_from_string(h);
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i + 1 < p.len {
+        let hi: i64 = hex_digit(str_byte(p, i));
+        let lo: i64 = hex_digit(str_byte(p, i + 1));
+        out.push((hi * 16 + lo) as u8);
+        i = i + 2;
+    }
+    return str_from_vec(out);
+}
+
+fn hex_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return -1;
+}
+
+fn render_step(s: MiBuilderStep) -> Str {
+    return match s {
+        MiBuilderStep::ApplyMinimal => { str_from_string("apply_minimal") },
+        MiBuilderStep::BindAddr(a) => { str_cat(str_cat(str_from_string("bind_addr("), a), str_from_string(")")) },
+        MiBuilderStep::ApplyN0DisableRelay => { str_from_string("apply_n0_disable_relay") },
+        MiBuilderStep::ApplyN0 => { str_from_string("apply_n0") },
+        MiBuilderStep::RelayModeCustom(urls) => { str_cat(str_cat(str_from_string("relay_mode_custom["), join_strs(urls)), str_from_string("]")) },
+        MiBuilderStep::SecretKey => { str_from_string("secret_key") },
+        MiBuilderStep::Alpns(names) => { str_cat(str_cat(str_from_string("alpns["), join_strs(names)), str_from_string("]")) }
+    };
+}
+
+fn join_strs(v: Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    let n: i64 = len(v);
+    while i < n {
+        if i > 0 { out = str_cat(out, str_from_string(",")); };
+        out = str_cat(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn render_plan(steps: Vec<MiBuilderStep>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    let n: i64 = len(steps);
+    while i < n {
+        if i > 0 { out = str_cat(out, str_from_string(";")); };
+        out = str_cat(out, render_step(steps[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn plan(name: string, offline: bool, relays: MiRelays) {
+    line(name, render_plan(mi_builder_plan(offline, relays)));
+}
+
+fn mode(name: string, offline: bool, relays: MiRelays) {
+    let m: MiRelayMode = mi_relay_mode_of(offline, relays);
+    let s: Str = match m {
+        MiRelayMode::CustomRelays => { str_from_string("custom") },
+        MiRelayMode::PublicRelays => { str_from_string("public") }
+    };
+    line(name, s);
+}
+
+fn path(is_relay: bool, rtt: f64, sel: bool) -> MiPath {
+    return MiPath { is_relay: is_relay, rtt_bits: f64_to_bits(rtt), is_selected: sel };
+}
+
+fn paths1(a: MiPath) -> Vec<MiPath> { let v: Vec<MiPath> = Vec::new(); v.push(a); return v; }
+fn paths2(a: MiPath, b: MiPath) -> Vec<MiPath> { let v: Vec<MiPath> = Vec::new(); v.push(a); v.push(b); return v; }
+fn paths3(a: MiPath, b: MiPath, c: MiPath) -> Vec<MiPath> { let v: Vec<MiPath> = Vec::new(); v.push(a); v.push(b); v.push(c); return v; }
+
+fn desc(name: string, paths: Vec<MiPath>) { line(name, render(mi_describe(paths))); }
+
+fn eid(name: string, pk: Str) {
+    line_b(name, mi_endpoint_id(MiIdentity { seed: str_empty(), public_key: pk }));
+}
+
+fn chunks1(a: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); return v; }
+fn chunks2(a: Str, b: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); return v; }
+fn chunks3(a: Str, b: Str, c: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); v.push(c); return v; }
+fn flags1(a: bool) -> Vec<bool> { let v: Vec<bool> = Vec::new(); v.push(a); return v; }
+fn flags2(a: bool, b: bool) -> Vec<bool> { let v: Vec<bool> = Vec::new(); v.push(a); v.push(b); return v; }
+fn flags3(a: bool, b: bool, c: bool) -> Vec<bool> { let v: Vec<bool> = Vec::new(); v.push(a); v.push(b); v.push(c); return v; }
+
+fn recv(name: string, c: MiCarrier) -> MiCarrier {
+    let r: MiRecv = mi_carrier_receive(c);
+    let s: Str = match r.message {
+        Some(m) => { str_cat(str_cat(str_from_string("["), hex_of(m)), str_from_string("]")) },
+        None => { str_from_string("none") }
+    };
+    line(name, s);
+    return r.carrier;
+}
+
+fn served_str(r: MiServeStreamResult) -> Str {
+    return match r.served {
+        Some(id) => { str_cat(str_from_string("some:"), str_from_string(format("{}", id))) },
+        None => { str_from_string("none") }
+    };
+}
+
+fn incoming(accept_kind: i64, stream_kind: i64, serve_ok: bool, refused: bool) -> MiIncomingScript {
+    return MiIncomingScript {
+        accept_kind: accept_kind, stream_kind: stream_kind,
+        serve_ok: serve_ok, hello_refused: refused,
+        connection: 11, finish_raises: false
+    };
+}
+
+fn si(name: string, admit: bool, script: MiIncomingScript) {
+    let r: MiIncomingResult = mi_serve_incoming(admit, 0, script);
+    let served: Str = match r.served {
+        Some(id) => { str_cat(str_from_string("some:"), str_from_string(format("{}", id))) },
+        None => { str_from_string("none") }
+    };
+    let refused_n: i64 = 0;
+    if r.refused { refused_n = 1; };
+    let closes: Str = str_empty();
+    let k: i64 = 0;
+    while k < r.close_calls {
+        if k > 0 { closes = str_cat(closes, str_from_string(",")); };
+        closes = str_cat(closes, str_from_string("1008"));
+        k = k + 1;
+    }
+    let flush_n: i64 = 0;
+    if r.flushed { flush_n = 1; };
+    let conn_n: i64 = 0;
+    if r.connected { conn_n = 1; };
+    let out: Str = str_cat(str_from_string("served="), served);
+    out = str_cat(out, str_from_string(" refused="));
+    out = str_cat(out, str_from_string(format("{}", refused_n)));
+    out = str_cat(out, str_from_string(" closes=["));
+    out = str_cat(out, closes);
+    out = str_cat(out, str_from_string("] flush="));
+    out = str_cat(out, str_from_string(format("{}", flush_n)));
+    out = str_cat(out, str_from_string(" connected="));
+    out = str_cat(out, str_from_string(format("{}", conn_n)));
+    line(name, out);
+}
+
+fn wt_str(r: Option<MiOutcome>) -> Str {
+    return match r {
+        Some(o) => {
+            match o {
+                MiOutcome::Ok(v) => { str_cat(str_from_string("ok:"), str_from_string(format("{}", v))) },
+                MiOutcome::Err(_) => { str_from_string("err") }
+            }
+        },
+        None => { str_from_string("none") }
+    };
+}
+
+fn main_a() {
+    line_b("alpn", mi_alpn());
+    line("chunk", str_from_string(format("{}", mi_chunk())));
+    line("max_handshakes", str_from_string(format("{}", mi_max_handshakes())));
+    line_b("deadline_s", mi_string_of_float(mi_deadline_s()));
+    line_b("stall_s", mi_string_of_float(mi_stall_s()));
+    line_b("closing_s", mi_string_of_float(mi_closing_s()));
+    line("close_code", str_from_string(format("{}", mi_close_code())));
+    line_b("keep_alive_s", mi_string_of_float(mi_keep_alive_s()));
+    line_b("idle_timeout_s", mi_string_of_float(mi_idle_timeout_s()));
+    line("load_binding", bool_str(mi_load_binding_available()));
+    line_b("no_binding_error", mi_no_binding_error());
+    plan("plan_offline", true, MiRelays::None);
+    plan("plan_offline_relays", true, MiRelays::Some(chunks1(str_from_string("https://r1"))));
+    plan("plan_no_relays", false, MiRelays::Some(Vec::new()));
+    plan("plan_custom", false, MiRelays::Some(chunks2(str_from_string("https://r1"), str_from_string("http://r2"))));
+    plan("plan_public", false, MiRelays::None);
+    mode("mode_offline_custom", true, MiRelays::Some(chunks1(str_from_string("https://r1"))));
+    mode("mode_online_custom", false, MiRelays::Some(chunks1(str_from_string("https://r1"))));
+    mode("mode_online_empty", false, MiRelays::Some(Vec::new()));
+    mode("mode_online_none", false, MiRelays::None);
+    eid("eid_empty", str_empty());
+    eid("eid_zero", unhex("00"));
+    eid("eid_ff", unhex("ffff"));
+    eid("eid_hello", str_from_string("hello"));
+    eid("eid_key", unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"));
+    desc("desc_none", Vec::new());
+    desc("desc_selected_relay", paths2(path(true, 12.5, true), path(false, 3.0, false)));
+    desc("desc_direct_first", paths2(path(true, 10.0, false), path(false, 50.0, false)));
+    desc("desc_lowest_rtt", paths3(path(false, 50.0, false), path(false, 20.0, false), path(false, 30.0, false)));
+    desc("desc_rtt_int", paths1(path(false, 3.0, false)));
+    desc("desc_rtt_quarter", paths1(path(false, 0.25, false)));
+    desc("desc_rtt_hundred", paths1(path(false, 100.0, false)));
+    desc("desc_rtt_big", paths1(path(false, 1e20, false)));
+    desc("desc_rtt_small", paths1(path(false, 0.0001, false)));
+    desc("desc_rtt_tiny", paths1(path(false, 0.00001, false)));
+    desc("desc_rtt_frac", paths1(path(false, 123456.789, false)));
+    desc("desc_rtt_zero", paths1(path(false, 0.0, false)));
+}
+
+fn main_b() {    let c1: MiCarrier = mi_carrier_new(chunks3(unhex("00"), unhex("036162"), unhex("6300017a")), flags3(false, false, false), false, false, false, Vec::new());
+    c1 = recv("recv1_a", c1);
+    c1 = recv("recv1_b", c1);
+    c1 = recv("recv1_c", c1);
+    let c2: MiCarrier = mi_carrier_new(chunks1(unhex("00056162")), flags1(false), false, false, false, Vec::new());
+    c2 = recv("recv2_trunc", c2);
+    let c3: MiCarrier = mi_carrier_new(chunks2(unhex("00026162"), unhex("7a7a")), flags2(false, true), false, false, false, Vec::new());
+    c3 = recv("recv3_a", c3);
+    c3 = recv("recv3_raise", c3);
+    let c4: MiCarrier = mi_carrier_new(Vec::new(), Vec::new(), false, false, false, Vec::new());
+    c4 = recv("recv4_empty", c4);
+    let big: Str = unhex("0100");
+    let k: i64 = 0;
+    while k < 256 { big = str_cat(big, str_from_string("x")); k = k + 1; };
+    let c5: MiCarrier = mi_carrier_new(chunks1(big), flags1(false), false, false, false, Vec::new());
+    c5 = recv("recv5_big", c5);
+    let c6: MiCarrier = mi_carrier_new(chunks1(unhex("00000000")), flags1(false), false, false, false, Vec::new());
+    c6 = recv("recv6_a", c6);
+    c6 = recv("recv6_b", c6);
+}
+
+fn main_b2() {
+    let s1: MiCarrier = mi_carrier_new(Vec::new(), Vec::new(), false, false, false, Vec::new());
+    s1 = mi_carrier_send(s1, str_from_string("hi"));
+    line("send1", str_cat(str_cat(hex_of(s1.write_log[len(s1.write_log) - 1]), str_from_string(" drops=")), str_from_string(format("{}", s1.drop_count))));
+    let y300: Str = str_empty();
+    let j: i64 = 0;
+    while j < 300 { y300 = str_cat(y300, str_from_string("y")); j = j + 1; };
+    s1 = mi_carrier_send(s1, y300);
+    line("send2", str_cat(str_cat(hex_of(s1.write_log[len(s1.write_log) - 1]), str_from_string(" drops=")), str_from_string(format("{}", s1.drop_count))));
+    let s2: MiCarrier = mi_carrier_new(Vec::new(), Vec::new(), true, false, false, Vec::new());
+    s2 = mi_carrier_send(s2, str_from_string("hi"));
+    line("send_fail", str_cat(str_from_string("drops="), str_from_string(format("{}", s2.drop_count))));
+    let cd1: MiCarrier = mi_carrier_new(Vec::new(), Vec::new(), false, false, false, Vec::new());
+    line("cdesc_none", render(mi_carrier_describe(cd1)));
+    let cd2: MiCarrier = mi_carrier_new(Vec::new(), Vec::new(), false, false, true, paths1(path(true, 7.5, true)));
+    line("cdesc_paths", render(mi_carrier_describe(cd2)));
+    let fdc: MiCarrier = mi_carrier_of_fd(unhex("000361626300017a"), false, Vec::new());
+    fdc = recv("fd_recv_a", fdc);
+    fdc = recv("fd_recv_b", fdc);
+    fdc = mi_carrier_send(fdc, str_from_string("yo"));
+    line("fd_written", hex_of(fdc.fd_written));
+    fdc = recv("fd_recv_closed", fdc);
+}
+
+fn main_c() {    let script_ok: MiServeScript = MiServeScript { ok: true, hello_refused: false, connection: 7 };
+    line("ss_admit_no", served_str(mi_serve_stream(false, 0, script_ok)));
+    line("ss_ok", served_str(mi_serve_stream(true, 0, script_ok)));
+    let r_ref: MiServeStreamResult = mi_serve_stream(true, 0, MiServeScript { ok: false, hello_refused: true, connection: 0 });
+    let fl1: i64 = 0;
+    if r_ref.flushed { fl1 = 1; };
+    line("ss_refused", str_cat(str_cat(served_str(r_ref), str_from_string(" flushes=")), str_from_string(format("{}", fl1))));
+    let r_fail: MiServeStreamResult = mi_serve_stream(true, 0, MiServeScript { ok: false, hello_refused: false, connection: 0 });
+    let fl2: i64 = 0;
+    if r_fail.flushed { fl2 = 1; };
+    line("ss_failed", str_cat(str_cat(served_str(r_fail), str_from_string(" flushes=")), str_from_string(format("{}", fl2))));
+    line("ss_budget", served_str(mi_serve_stream(true, 32, MiServeScript { ok: true, hello_refused: false, connection: 9 })));
+    line("ss_after_budget", served_str(mi_serve_stream(true, 0, MiServeScript { ok: true, hello_refused: false, connection: 9 })));
+    line("wt_ok", wt_str(mi_with_timeout(true, MiOutcome::Ok(42))));
+    line("wt_err", wt_str(mi_with_timeout(true, MiOutcome::Err(str_from_string("boom")))));
+    line("wt_timeout", wt_str(mi_with_timeout(false, MiOutcome::Ok(1))));
+    let fr1: MiFlushResult = mi_flush_stream(false);
+    let ff1: i64 = 0;
+    if fr1.finish_called { ff1 = 1; };
+    let fs1: i64 = 0;
+    if fr1.stopped_called { fs1 = 1; };
+    line("flush_ok", str_cat(str_cat(str_cat(str_from_string("finish="), str_from_string(format("{}", ff1))), str_from_string(" stopped=")), str_from_string(format("{}", fs1))));
+    let fr2: MiFlushResult = mi_flush_stream(true);
+    let ff2: i64 = 0;
+    if fr2.finish_called { ff2 = 1; };
+    let fs2: i64 = 0;
+    if fr2.stopped_called { fs2 = 1; };
+    line("flush_bad", str_cat(str_cat(str_cat(str_from_string("finish="), str_from_string(format("{}", ff2))), str_from_string(" stopped=")), str_from_string(format("{}", fs2))));
+    si("si_no_admit", false, incoming(0, 0, true, false));
+    si("si_accept_raise", true, incoming(1, 0, true, false));
+    si("si_accept_timeout", true, incoming(2, 0, true, false));
+    si("si_stream_raise", true, incoming(0, 1, true, false));
+    si("si_stream_timeout", true, incoming(0, 2, true, false));
+    si("si_ok", true, incoming(0, 0, true, false));
+    si("si_refused", true, incoming(0, 0, false, true));
+    si("si_failed", true, incoming(0, 0, false, false));
+    let incs: Vec<MiIncomingScript> = Vec::new();
+    incs.push(MiIncomingScript { accept_kind: 0, stream_kind: 0, serve_ok: true, hello_refused: false, connection: 5, finish_raises: false });
+    incs.push(MiIncomingScript { accept_kind: 0, stream_kind: 0, serve_ok: true, hello_refused: false, connection: 5, finish_raises: false });
+    let lw: MiListenResult = mi_listen_with(true, str_empty(), str_from_string("ep1"), incs, true, false, MiRelays::None);
+    let lw_mode: Str = match lw.relay_mode {
+        MiRelayMode::CustomRelays => { str_from_string("custom") },
+        MiRelayMode::PublicRelays => { str_from_string("public") }
+    };
+    let lw_out: Str = str_cat(str_from_string("ep="), lw.endpoint_id);
+    lw_out = str_cat(lw_out, str_from_string(" connected="));
+    lw_out = str_cat(lw_out, str_from_string(format("{}", lw.connected_count)));
+    lw_out = str_cat(lw_out, str_from_string(" mode="));
+    lw_out = str_cat(lw_out, lw_mode);
+    lw_out = str_cat(lw_out, str_from_string(" plan="));
+    lw_out = str_cat(lw_out, render_plan(lw.plan));
+    line("lw_ok", lw_out);
+    let lw2: MiListenResult = mi_listen_with(false, str_from_string("bind failed"), str_empty(), Vec::new(), true, false, MiRelays::None);
+    line_b("lw_bind_error", match lw2.error { Some(e) => { e }, None => { str_from_string("ok") } });
+    line_b("listen_err", mi_listen(false, MiRelays::None));
+    line_b("listen_err_offline", mi_listen(true, MiRelays::Some(chunks1(str_from_string("https://r")))));
+}
+
+fn main() {
+    main_a();
+    main_b();
+    main_b2();
+    main_c();
+}
