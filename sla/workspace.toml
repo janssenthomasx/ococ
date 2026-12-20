@@ -130,4 +130,5 @@ members = [
     "qr",
     "mcp_skill",
     "worktree_wire",
+    "tool_cd_classify",
 ]

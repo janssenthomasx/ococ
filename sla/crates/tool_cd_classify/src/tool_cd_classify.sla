@@ -1,0 +1,1771 @@
+// Tool_cd_classify -- SLA port of lib/tool_cd_classify.ml
+// (cd / classify built-in tools: names, descriptions, input
+// validation, model-facing wording). Both submodules (Cd,
+// Classify) are ported in full; the module is pure string /
+// Message.json logic with no FS or env access of its own
+// (host services stay in Tool_loop).
+//
+// Representation mappings (behavior identical):
+//   - Message.json -> Json (message crate): Int(i64) holds
+//     OCaml's 63-bit int exactly, Float(u64) is f64 bits.
+//   - Cd.target -> TcCdTarget { kind, a, b }:
+//     0 Local(a), 1 Machine(a, b), 2 Refused(a).
+//   - (string * string) issue lists -> Vec<TcIssue>.
+//   - result types -> { ok, payload..., issues/err } structs.
+//   - Cd.authorize is a host callback *type* only (no use in
+//     this module); it is modeled as a scripted request /
+//     result pair (tc_cd_authorize_scripted), the same
+//     treatment generation gives route callbacks.
+//   - Printf "%g" / "%.15g" / "%.0f" / "%.2f" (via p) are
+//     exact: significant digits come from bignum
+//     round-half-even of the exact binary value (the
+//     generation crate's scaled-rounding approach), %.0f
+//     of integer floats is the exact decimal expansion,
+//     and int_of_float mirrors OCaml's 63-bit truncation.
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../message/src/message.sla"
+
+fn tc_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn tc_i64_str(v: i64) -> Str {
+    if v == 0 { return tc_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tc_bool_str(b: bool) -> Str {
+    if b { return tc_s("true"); };
+    return tc_s("false");
+}
+
+// OCaml int_of_float: truncate toward zero to i64
+// (cvttsd2si: overflow and NaN give i64 min), then the
+// 63-bit int representation truncates to 63 bits.
+fn tc_ocaml_int_of_float(f: f64) -> i64 {
+    let i: i64 = f as i64;
+    let low: i64 = i & 9223372036854775807;
+    if (i >> 62) & 1 == 1 {
+        return low - 9223372036854775807 - 1;
+    };
+    return low;
+}
+
+fn tc_is_digit(c: i64) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn tc_is_lower(c: i64) -> bool {
+    return c >= 97 && c <= 122;
+}
+
+fn tc_is_upper(c: i64) -> bool {
+    return c >= 65 && c <= 90;
+}
+
+// String.trim: trims ' ', form feed, newline, carriage
+// return and tab (vertical tab is NOT trimmed).
+fn tc_trim(s: Str) -> Str {
+    let start: u64 = 0;
+    let going: bool = true;
+    while going && start < s.len {
+        let c: i64 = str_byte(s, start);
+        if c == 32 || c == 12 || c == 10 || c == 13 || c == 9 {
+            start = start + 1;
+        } else {
+            going = false;
+        };
+    }
+    let stop: u64 = s.len;
+    going = true;
+    while going && stop > start {
+        let c: i64 = str_byte(s, stop - 1);
+        if c == 32 || c == 12 || c == 10 || c == 13 || c == 9 {
+            stop = stop - 1;
+        } else {
+            going = false;
+        };
+    }
+    return str_sub(s, start, stop - start);
+}
+
+// ---- bignum (little-endian u32 limbs, generation approach) ----
+
+fn tc_bn_zero() -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(0);
+    return b;
+}
+
+fn tc_bn_is_zero(b: &Vec<u32>) -> bool {
+    let i: i64 = 0;
+    let zero: bool = true;
+    while i < len(b) {
+        if b[i] != 0 { zero = false; };
+        i = i + 1;
+    }
+    return zero;
+}
+
+fn tc_bn_bitlen(b: &Vec<u32>) -> i64 {
+    let i: i64 = len(b) - 1;
+    while i > 0 && b[i] == 0 { i = i - 1; }
+    let top: u32 = b[i];
+    let bits: i64 = 0;
+    let t: u32 = top;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return i * 32 + bits;
+}
+
+fn tc_bn_mul_small(b: &Vec<u32>, m: u32) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) {
+        let cur: u64 = (b[i] as u64) * (m as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        b.push((carry & 4294967295) as u32);
+        carry = carry >> 32;
+    }
+}
+
+fn tc_bn_copy(b: &Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tc_bn_shl(b: &Vec<u32>, k: i64) -> Vec<u32> {
+    if k == 0 { return tc_bn_copy(b); };
+    let limb_shift: i64 = k / 32;
+    let bit_shift: u64 = (k % 32) as u64;
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u32 = 0;
+    let j: i64 = 0;
+    while j < len(b) {
+        let cur: u64 = ((b[j] as u64) << bit_shift) | (carry as u64);
+        out.push((cur & 4294967295) as u32);
+        carry = (cur >> 32) as u32;
+        j = j + 1;
+    }
+    if carry > 0 { out.push(carry); };
+    return out;
+}
+
+fn tc_bn_cmp(a: &Vec<u32>, b: &Vec<u32>) -> i64 {
+    let la: i64 = tc_bn_bitlen(a);
+    let lb: i64 = tc_bn_bitlen(b);
+    if la < lb { return -1; };
+    if la > lb { return 1; };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u32 = 0;
+        if i < len(a) { av = a[i]; };
+        let bv: u32 = 0;
+        if i < len(b) { bv = b[i]; };
+        if av < bv { return -1; };
+        if av > bv { return 1; };
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn tc_bn_sub(a: &Vec<u32>, b: &Vec<u32>) {
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: i64 = 0;
+        if i < len(b) { bv = b[i] as i64; };
+        let cur: i64 = (a[i] as i64) - bv - borrow;
+        if cur < 0 {
+            a[i] = (cur & 4294967295) as u32;
+            borrow = 1;
+        } else {
+            a[i] = cur as u32;
+            borrow = 0;
+        };
+        i = i + 1;
+    }
+}
+
+fn tc_bn_mul_bn(a: &Vec<u32>, b: &Vec<u32>) {
+    let out: Vec<u32> = Vec::new();
+    let total: i64 = len(a) + len(b);
+    let z: i64 = 0;
+    while z < total {
+        out.push(0);
+        z = z + 1;
+    }
+    let i: i64 = 0;
+    while i < len(a) {
+        let carry: u64 = 0;
+        let j: i64 = 0;
+        while j < len(b) {
+            let cur: u64 = (out[i + j] as u64) + (a[i] as u64) * (b[j] as u64) + carry;
+            out[i + j] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            j = j + 1;
+        }
+        let k: i64 = i + len(b);
+        while carry > 0 {
+            let cur: u64 = (out[k] as u64) + carry;
+            out[k] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    let n: i64 = 0;
+    while n < len(out) {
+        if n < len(a) { a[n] = out[n]; } else { a.push(out[n]); };
+        n = n + 1;
+    }
+}
+
+struct TcDiv {
+    q: u64,
+    sticky: bool,
+}
+
+fn tc_bn_div_q(num: &Vec<u32>, den: &Vec<u32>) -> TcDiv {
+    let rem: Vec<u32> = tc_bn_copy(num);
+    let q: u64 = 0;
+    let shift: i64 = tc_bn_bitlen(num) - tc_bn_bitlen(den);
+    let i: i64 = shift;
+    while i >= 0 {
+        let d: Vec<u32> = tc_bn_shl(den, i);
+        if tc_bn_cmp(&rem, &d) >= 0 {
+            tc_bn_sub(&rem, &d);
+            q = q | (1 << (i as u64));
+        };
+        i = i - 1;
+    }
+    return TcDiv { q: q, sticky: !tc_bn_is_zero(&rem) };
+}
+
+struct TcParts {
+    m: u64,
+    e: i64,
+}
+
+fn tc_f64_parts(f: f64) -> TcParts {
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 0 {
+        return TcParts { m: frac, e: -1074 };
+    };
+    return TcParts { m: frac | 4503599627370496, e: (exp_field as i64) - 1075 };
+}
+
+fn tc_bn_from_u64(v: u64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push((v & 4294967295) as u32);
+    b.push((v >> 32) as u32);
+    return b;
+}
+
+fn tc_bn_pow5(e: i64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(1);
+    let i: i64 = 0;
+    while i < e {
+        tc_bn_mul_small(&b, 5);
+        i = i + 1;
+    }
+    return b;
+}
+
+// Exact round-half-even of m * 2^e * 10^k to an integer
+// (result assumed to fit i64 comfortably).
+fn tc_round_scaled_int(m: u64, e: i64, k: i64) -> i64 {
+    if m == 0 { return 0; };
+    let num: Vec<u32> = tc_bn_from_u64(m);
+    let den: Vec<u32> = Vec::new();
+    den.push(1);
+    let exp2: i64 = e + k;
+    if k >= 0 {
+        let p5: Vec<u32> = tc_bn_pow5(k);
+        tc_bn_mul_bn(&num, &p5);
+    } else {
+        den = tc_bn_pow5(0 - k);
+    };
+    let bl: i64 = tc_bn_bitlen(&num) - tc_bn_bitlen(&den);
+    let kk: i64 = 60 - bl;
+    let n2: Vec<u32> = tc_bn_copy(&num);
+    let d2: Vec<u32> = tc_bn_copy(&den);
+    if kk >= 0 {
+        n2 = tc_bn_shl(&num, kk);
+    } else {
+        d2 = tc_bn_shl(&den, 0 - kk);
+    };
+    let div: TcDiv = tc_bn_div_q(&n2, &d2);
+    let e2: i64 = exp2 - kk;
+    let sh: i64 = 0 - e2;
+    if sh <= 0 {
+        return (div.q << ((0 - sh) as u64)) as i64;
+    };
+    let intpart: u64 = div.q >> (sh as u64);
+    let dropped: u64 = div.q & ((1 << (sh as u64)) - 1);
+    let halfway: u64 = 1 << ((sh - 1) as u64);
+    if dropped > halfway || (dropped == halfway && (div.sticky || intpart % 2 == 1)) {
+        intpart = intpart + 1;
+    };
+    return intpart as i64;
+}
+
+// ---- float predicates and Printf mirrors ----
+
+fn tc_f64_is_nan(f: f64) -> bool {
+    return f != f;
+}
+
+fn tc_f64_is_finite(f: f64) -> bool {
+    let exp_field: u64 = (f64_to_bits(f) >> 52) & 2047;
+    return exp_field != 2047;
+}
+
+fn tc_f64_abs(f: f64) -> f64 {
+    return f64_from_bits(f64_to_bits(f) & 9223372036854775807);
+}
+
+// Float.is_integer: finite and integer-valued.
+fn tc_f64_is_integer(f: f64) -> bool {
+    if !tc_f64_is_finite(f) { return false; };
+    let parts: TcParts = tc_f64_parts(tc_f64_abs(f));
+    if parts.m == 0 { return true; };
+    if parts.e >= 0 { return true; };
+    let sh: i64 = 0 - parts.e;
+    if sh >= 64 { return false; };
+    return parts.m & ((1 << (sh as u64)) - 1) == 0;
+}
+
+// Float.max: NaN propagates; max(-0, 0) is +0.
+fn tc_f64_max(a: f64, b: f64) -> f64 {
+    if tc_f64_is_nan(a) || tc_f64_is_nan(b) { return a + b; };
+    if a > b { return a; };
+    if b > a { return b; };
+    if a == 0.0 { return 0.0; };
+    return a;
+}
+
+// Float.compare: NaN is less than every non-NaN (and equal
+// to NaN); -0 and 0 compare equal.
+fn tc_f64_compare(a: f64, b: f64) -> i64 {
+    let a_nan: bool = tc_f64_is_nan(a);
+    let b_nan: bool = tc_f64_is_nan(b);
+    if a_nan && b_nan { return 0; };
+    if a_nan { return -1; };
+    if b_nan { return 1; };
+    if a < b { return -1; };
+    if a > b { return 1; };
+    return 0;
+}
+
+fn tc_pow10_i64(p: i64) -> i64 {
+    let r: i64 = 1;
+    let i: i64 = 0;
+    while i < p {
+        r = r * 10;
+        i = i + 1;
+    }
+    return r;
+}
+
+fn tc_digits_of(m: i64, width: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let div: i64 = tc_pow10_i64(width - 1);
+    let v: i64 = m;
+    while div >= 1 {
+        out.push((48 + v / div) as u8);
+        v = v % div;
+        div = div / 10;
+    }
+    return str_from_vec(out);
+}
+
+fn tc_trim_zeros(s: Str) -> Str {
+    let stop: u64 = s.len;
+    while stop > 0 && str_byte(s, stop - 1) == 48 { stop = stop - 1; }
+    return str_sub(s, 0, stop);
+}
+
+// Printf %g with precision prec (6 for %g, 15 for %.15g):
+// exact significant digits, C99 selection (scientific when
+// the decimal exponent is < -4 or >= prec), trailing zeros
+// removed, exponent at least two digits.
+fn tc_format_g_prec(f: f64, prec: i64) -> Str {
+    let bits: u64 = f64_to_bits(f);
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac_field: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac_field != 0 {
+            if neg { return tc_s("-nan"); };
+            return tc_s("nan");
+        };
+        if neg { return tc_s("-inf"); };
+        return tc_s("inf");
+    };
+    if f == 0.0 {
+        if neg { return tc_s("-0"); };
+        return tc_s("0");
+    };
+    let a: f64 = tc_f64_abs(f);
+    let x: f64 = a;
+    let e10: i64 = 0;
+    while x >= 10.0 {
+        x = x / 10.0;
+        e10 = e10 + 1;
+    }
+    while x < 1.0 {
+        x = x * 10.0;
+        e10 = e10 - 1;
+    }
+    let parts: TcParts = tc_f64_parts(a);
+    let hi: i64 = tc_pow10_i64(prec);
+    let lo: i64 = tc_pow10_i64(prec - 1);
+    let m: i64 = tc_round_scaled_int(parts.m, parts.e, prec - 1 - e10);
+    if m >= hi {
+        m = lo;
+        e10 = e10 + 1;
+    } else if m < lo {
+        e10 = e10 - 1;
+        m = tc_round_scaled_int(parts.m, parts.e, prec - 1 - e10);
+        if m >= hi {
+            m = lo;
+            e10 = e10 + 1;
+        };
+    };
+    let digits: Str = tc_digits_of(m, prec);
+    let out: Str = str_empty();
+    if neg { out = tc_s("-"); };
+    if e10 >= -4 && e10 < prec {
+        if e10 >= 0 {
+            out = str_cat(out, str_sub(digits, 0, (e10 + 1) as u64));
+            let frac: Str = tc_trim_zeros(str_sub(digits, (e10 + 1) as u64, (prec - 1 - e10) as u64));
+            if frac.len > 0 {
+                out = str_cat(out, tc_s("."));
+                out = str_cat(out, frac);
+            };
+        } else {
+            out = str_cat(out, tc_s("0."));
+            let zeros: i64 = 0 - e10 - 1;
+            let zi: i64 = 0;
+            while zi < zeros {
+                out = str_cat(out, tc_s("0"));
+                zi = zi + 1;
+            }
+            out = str_cat(out, tc_trim_zeros(digits));
+        };
+        return out;
+    };
+    out = str_cat(out, str_sub(digits, 0, 1));
+    let frac: Str = tc_trim_zeros(str_sub(digits, 1, (prec - 1) as u64));
+    if frac.len > 0 {
+        out = str_cat(out, tc_s("."));
+        out = str_cat(out, frac);
+    };
+    out = str_cat(out, tc_s("e"));
+    if e10 < 0 {
+        out = str_cat(out, tc_s("-"));
+        e10 = 0 - e10;
+    } else {
+        out = str_cat(out, tc_s("+"));
+    };
+    if e10 < 10 { out = str_cat(out, tc_s("0")); };
+    out = str_cat(out, tc_i64_str(e10));
+    return out;
+}
+
+fn tc_format_g(f: f64) -> Str {
+    return tc_format_g_prec(f, 6);
+}
+
+// Printf %.0f for integer-valued f (the only call site
+// guards with Float.is_integer): exact decimal expansion
+// of m * 2^e via bignum division by 10^9 chunks.
+fn tc_bn_divmod_small(b: &Vec<u32>, d: u32) -> u32 {
+    let rem: u64 = 0;
+    let i: i64 = len(b) - 1;
+    while i >= 0 {
+        let cur: u64 = (rem << 32) | (b[i] as u64);
+        b[i] = (cur / (d as u64)) as u32;
+        rem = cur % (d as u64);
+        i = i - 1;
+    }
+    return rem as u32;
+}
+
+fn tc_format_0f_integer(f: f64) -> Str {
+    let neg: bool = (f64_to_bits(f) >> 63) == 1;
+    let parts: TcParts = tc_f64_parts(tc_f64_abs(f));
+    let b: Vec<u32> = tc_bn_from_u64(parts.m);
+    let v: Vec<u32> = b;
+    if parts.e >= 0 {
+        v = tc_bn_shl(&b, parts.e);
+    } else {
+        let sh: u64 = (0 - parts.e) as u64;
+        v = tc_bn_from_u64(parts.m >> sh);
+    };
+    let chunks: Vec<u32> = Vec::new();
+    let going: bool = true;
+    while going {
+        let r: u32 = tc_bn_divmod_small(&v, 1000000000);
+        chunks.push(r);
+        if tc_bn_is_zero(&v) { going = false; };
+    }
+    let out: Str = str_empty();
+    if neg { out = tc_s("-"); };
+    let top: i64 = len(chunks) - 1;
+    out = str_cat(out, tc_i64_str(chunks[top] as i64));
+    let i: i64 = top - 1;
+    while i >= 0 {
+        let cs: Str = tc_i64_str(chunks[i] as i64);
+        let pad: i64 = 9 - (cs.len as i64);
+        let pi: i64 = 0;
+        while pi < pad {
+            out = str_cat(out, tc_s("0"));
+            pi = pi + 1;
+        }
+        out = str_cat(out, cs);
+        i = i - 1;
+    }
+    return out;
+}
+
+// Classify.p: round to 2 decimals (Float.round is
+// half-away-from-zero), integer results print as ints
+// (OCaml int_of_float 63-bit truncation), else %.2f with
+// one trailing zero stripped.
+fn tc_cl_p(value: f64) -> Str {
+    if tc_f64_is_nan(value) {
+        if (f64_to_bits(value) >> 63) == 1 { return tc_s("-nan"); };
+        return tc_s("nan");
+    };
+    let t: f64 = value * 100.0;
+    if !tc_f64_is_finite(t) {
+        return tc_i64_str(tc_ocaml_int_of_float(t / 100.0));
+    };
+    let parts: TcParts = tc_f64_parts(tc_f64_abs(t));
+    if parts.m == 0 { return tc_s("0"); };
+    if parts.e >= 0 {
+        let rounded: f64 = t / 100.0;
+        if tc_f64_is_integer(rounded) {
+            return tc_i64_str(tc_ocaml_int_of_float(rounded));
+        };
+        return tc_format_2f_of_rounded(t);
+    };
+    let sh: i64 = 0 - parts.e;
+    if sh >= 64 {
+        return tc_s("0");
+    };
+    let intpart: u64 = parts.m >> (sh as u64);
+    let dropped: u64 = parts.m & ((1 << (sh as u64)) - 1);
+    let halfway: u64 = 1 << ((sh - 1) as u64);
+    if dropped >= halfway {
+        intpart = intpart + 1;
+    };
+    let r100: i64 = intpart as i64;
+    if (f64_to_bits(t) >> 63) == 1 { r100 = 0 - r100; };
+    if r100 % 100 == 0 {
+        return tc_i64_str(r100 / 100);
+    };
+    let neg: bool = r100 < 0;
+    let mag: i64 = r100;
+    if neg { mag = 0 - r100; };
+    let out: Str = str_empty();
+    if neg { out = tc_s("-"); };
+    out = str_cat(out, tc_i64_str(mag / 100));
+    out = str_cat(out, tc_s("."));
+    let fr: i64 = mag % 100;
+    if fr < 10 { out = str_cat(out, tc_s("0")); };
+    out = str_cat(out, tc_i64_str(fr));
+    if str_byte(out, out.len - 1) == 48 {
+        out = str_sub(out, 0, out.len - 1);
+    };
+    return out;
+}
+
+// %.2f of round(t)/100 for |t| >= 2^53 (t integer-valued,
+// so round(t) = t and %.2f rounds the exact binary value
+// of t/100 half-even at 2 decimals).
+fn tc_format_2f_of_rounded(t: f64) -> Str {
+    let rounded: f64 = t / 100.0;
+    let neg: bool = (f64_to_bits(rounded) >> 63) == 1;
+    let parts: TcParts = tc_f64_parts(tc_f64_abs(rounded));
+    let scaled: i64 = tc_round_scaled_int(parts.m, parts.e, 2);
+    let out: Str = str_empty();
+    if neg { out = tc_s("-"); };
+    out = str_cat(out, tc_i64_str(scaled / 100));
+    out = str_cat(out, tc_s("."));
+    let fr: i64 = scaled % 100;
+    if fr < 10 { out = str_cat(out, tc_s("0")); };
+    out = str_cat(out, tc_i64_str(fr));
+    if str_byte(out, out.len - 1) == 48 {
+        out = str_sub(out, 0, out.len - 1);
+    };
+    return out;
+}
+
+// ---- Json (Message.json) helpers ----
+// Kind tags: 0 Null, 1 Bool, 2 Int, 3 Float, 4 Text,
+// 5 Arr, 6 Obj. Accessors take &Json (by-value recursive
+// parameters inline deep copies, G9) and find returns a
+// deep copy, as an OCaml caller observes an immutable
+// value either way.
+
+fn tc_json_kind(j: &Json) -> i64 {
+    return match j {
+        Json::Null => { 0 },
+        Json::Bool(_) => { 1 },
+        Json::Int(_) => { 2 },
+        Json::Float(_) => { 3 },
+        Json::Text(_) => { 4 },
+        Json::Arr(_) => { 5 },
+        Json::Obj(_) => { 6 }
+    };
+}
+
+fn tc_json_bool(j: &Json) -> bool {
+    return match j {
+        Json::Bool(b) => { b },
+        _ => { false }
+    };
+}
+
+fn tc_json_int(j: &Json) -> i64 {
+    return match j {
+        Json::Int(n) => { n },
+        _ => { 0 }
+    };
+}
+
+fn tc_json_float(j: &Json) -> f64 {
+    return match j {
+        Json::Float(bits) => { f64_from_bits(bits) },
+        _ => { 0.0 }
+    };
+}
+
+fn tc_json_text(j: &Json) -> Str {
+    return match j {
+        Json::Text(s) => { s },
+        _ => { str_empty() }
+    };
+}
+
+fn tc_clone_items(items: &Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(tc_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tc_clone_fields(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: tc_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tc_clone(j: &Json) -> Json {
+    return match j {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(n) => { Json::Int(n) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(s) => { Json::Text(s) },
+        Json::Arr(items) => {
+            let its: Vec<Json> = items;
+            Json::Arr(tc_clone_items(&its))
+        },
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            Json::Obj(tc_clone_fields(&fs))
+        }
+    };
+}
+
+// Fields of an Obj value (shallow Vec view: callers only
+// read through it and tc_clone values they keep, so no
+// deep copy is needed; a deep copy here inlines tc_clone
+// at every call site and trips the fn-size guard).
+// Empty for non-objects; callers check tc_json_kind
+// first where OCaml matches.
+fn tc_obj_fields(j: &Json) -> Vec<JsonField> {
+    return match j {
+        Json::Obj(fields) => { fields },
+        _ => {
+            let empty: Vec<JsonField> = Vec::new();
+            empty
+        }
+    };
+}
+
+fn tc_arr_items(j: &Json) -> Vec<Json> {
+    return match j {
+        Json::Arr(items) => { items },
+        _ => {
+            let empty: Vec<Json> = Vec::new();
+            empty
+        }
+    };
+}
+
+// List.assoc_opt: first field with a byte-equal key.
+fn tc_find_index(fields: &Vec<JsonField>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn tc_find(fields: &Vec<JsonField>, key: Str) -> Option<Json> {
+    let i: i64 = tc_find_index(fields, key);
+    if i < 0 { return None; };
+    return Some(tc_clone(&fields[i].value));
+}
+
+fn tc_has_key(fields: &Vec<JsonField>, key: Str) -> bool {
+    return tc_find_index(fields, key) >= 0;
+}
+
+// Some(s) iff the field exists and is a String.
+fn tc_find_string(fields: &Vec<JsonField>, key: Str) -> Option<Str> {
+    let i: i64 = tc_find_index(fields, key);
+    if i < 0 { return None; };
+    if tc_json_kind(&fields[i].value) == 4 {
+        return Some(tc_json_text(&fields[i].value));
+    };
+    return None;
+}
+
+fn tc_is_string_field(fields: &Vec<JsonField>, key: Str) -> bool {
+    let i: i64 = tc_find_index(fields, key);
+    if i < 0 { return false; };
+    return tc_json_kind(&fields[i].value) == 4;
+}
+
+struct TcIssue {
+    path: Str,
+    msg: Str,
+}
+
+fn tc_push_issue(issues: &Vec<TcIssue>, path: Str, msg: Str) {
+    issues.push(TcIssue { path: path, msg: msg });
+}
+
+// ---- Cd ----
+
+fn tc_cd_name() -> Str { return tc_s("cd"); }
+
+fn tc_cd_id() -> Str { return tc_s("opencode.tool.cd"); }
+
+fn tc_cd_description() -> Str {
+    return tc_s("Change this session's working directory. Plain paths resolve in the current working directory's environment; use `local:/path` (or `null` to reset to the session default) to return to the server host, `gpu:/work/app` for a paired computer, or `wrk_…:/workspace` for a sandbox. Takes effect from the next step (other tool calls in the same step keep the current working directory). Loads the new directory's AGENTS.md automatically; project .opencode/ plugins stay with the session's Location.");
+}
+
+fn tc_cd_path_description() -> Str {
+    return tc_s("Target directory: a path in the current working directory's environment (absolute, relative, or ~/…), an explicit computer path (`local:/path`, `gpu:/work/app`, `gpu:~/project`, or `wrk_…:/workspace`), or `null` to reset to the session's default directory.");
+}
+
+fn tc_cd_reset_content() -> Str {
+    return tc_s("Reset working directory to the session default from the next step.");
+}
+
+fn tc_cd_set_content(formatted: Str) -> Str {
+    let out: Str = tc_s("Working directory set to ");
+    out = str_cat(out, formatted);
+    out = str_cat(out, tc_s(" from the next step. Other tool calls in this step still use the previous working directory."));
+    return out;
+}
+
+// Cd.authorize (type only): scripted request/result pair.
+struct TcCdAuthorizeReq {
+    action: Str,
+    resources: Vec<Str>,
+    has_save: bool,
+    save: Vec<Str>,
+    metadata: Vec<JsonField>,
+}
+
+struct TcCdAuthorizeRes {
+    ok: bool,
+    err: Str,
+}
+
+fn tc_cd_authorize_scripted(req: &TcCdAuthorizeReq, scripted_ok: bool, scripted_err: Str) -> TcCdAuthorizeRes {
+    if scripted_ok {
+        return TcCdAuthorizeRes { ok: true, err: str_empty() };
+    };
+    return TcCdAuthorizeRes { ok: false, err: scripted_err };
+}
+
+// Cd.target: kind 0 Local(a), 1 Machine(a, b), 2 Refused(a).
+struct TcCdTarget {
+    kind: i64,
+    a: Str,
+    b: Str,
+}
+
+fn tc_cd_local(text: Str) -> TcCdTarget {
+    return TcCdTarget { kind: 0, a: text, b: str_empty() };
+}
+
+fn tc_cd_is_machine_name(name: Str) -> bool {
+    let n: i64 = name.len as i64;
+    if n < 2 || n > 63 { return false; };
+    if str_equal(name, tc_s("local")) { return false; };
+    if !tc_is_lower(str_byte(name, 0)) { return false; };
+    let i: u64 = 1;
+    let ok: bool = true;
+    while ok && i < name.len {
+        let c: i64 = str_byte(name, i);
+        if tc_is_lower(c) || tc_is_digit(c) || c == 45 {
+            i = i + 1;
+        } else {
+            ok = false;
+        };
+    }
+    return ok;
+}
+
+fn tc_cd_is_workspace_id(name: Str) -> bool {
+    if name.len <= 4 { return false; };
+    return str_equal(str_sub(name, 0, 4), tc_s("wrk_"));
+}
+
+fn tc_cd_machine_like(prefix: Str) -> bool {
+    let n: i64 = prefix.len as i64;
+    if n < 2 || n > 63 { return false; };
+    let c0: i64 = str_byte(prefix, 0);
+    if !tc_is_upper(c0) && !tc_is_lower(c0) { return false; };
+    let i: u64 = 1;
+    let ok: bool = true;
+    while ok && i < prefix.len {
+        let c: i64 = str_byte(prefix, i);
+        if tc_is_upper(c) || tc_is_lower(c) || tc_is_digit(c) || c == 46 || c == 95 || c == 45 {
+            i = i + 1;
+        } else {
+            ok = false;
+        };
+    }
+    return ok;
+}
+
+fn tc_cd_refused_machine_paths(prefix: Str) -> TcCdTarget {
+    let msg: Str = tc_s("Machine paths are absolute or start with ~/: write ");
+    msg = str_cat(msg, prefix);
+    msg = str_cat(msg, tc_s(":/… or "));
+    msg = str_cat(msg, prefix);
+    msg = str_cat(msg, tc_s(":~/… (for a local folder with that name, start with ./)"));
+    return TcCdTarget { kind: 2, a: msg, b: str_empty() };
+}
+
+fn tc_cd_classify_known(prefix: Str, rest: Str, text: Str) -> TcCdTarget {
+    if rest.len > 0 && (str_byte(rest, 0) == 47 || str_byte(rest, 0) == 126) {
+        if str_equal(prefix, tc_s("local")) {
+            return tc_cd_local(rest);
+        };
+        return TcCdTarget { kind: 1, a: prefix, b: rest };
+    };
+    if str_equal(prefix, tc_s("local")) || tc_cd_is_workspace_id(prefix) {
+        return tc_cd_refused_machine_paths(prefix);
+    };
+    return tc_cd_local(text);
+}
+
+fn tc_cd_classify_unknown(prefix: Str, rest: Str, text: Str) -> TcCdTarget {
+    let rooted: bool = false;
+    if rest.len > 0 {
+        let c0: i64 = str_byte(rest, 0);
+        if c0 == 126 {
+            rooted = true;
+        } else if c0 == 47 {
+            if !(rest.len >= 2 && str_byte(rest, 1) == 47) {
+                rooted = true;
+            };
+        };
+    };
+    if tc_cd_machine_like(prefix) && rooted {
+        let msg: Str = tc_s("No machine named \"");
+        msg = str_cat(msg, prefix);
+        msg = str_cat(msg, tc_s("\"."));
+        return TcCdTarget { kind: 2, a: msg, b: str_empty() };
+    };
+    return tc_cd_local(text);
+}
+
+fn tc_cd_classify(text: Str) -> TcCdTarget {
+    let colon: i64 = str_find_byte(text, 0, 58);
+    if colon <= 1 { return tc_cd_local(text); };
+    let prefix: Str = str_sub(text, 0, colon as u64);
+    let rest: Str = str_sub(text, (colon + 1) as u64, text.len - (colon as u64) - 1);
+    if rest.len >= 2 && str_byte(rest, 0) == 47 && str_byte(rest, 1) == 47 {
+        return tc_cd_local(text);
+    };
+    if str_equal(prefix, tc_s("local")) || tc_cd_is_workspace_id(prefix) || tc_cd_is_machine_name(prefix) {
+        return tc_cd_classify_known(prefix, rest, text);
+    };
+    return tc_cd_classify_unknown(prefix, rest, text);
+}
+
+struct TcCdIssues {
+    ok: bool,
+    has: bool,
+    path: Str,
+    issues: Vec<TcIssue>,
+}
+
+fn tc_cd_decode_issues(input: &Json) -> TcCdIssues {
+    let issues: Vec<TcIssue> = Vec::new();
+    if tc_json_kind(input) != 6 {
+        tc_push_issue(&issues, tc_s("root"), tc_s("Expected an object"));
+        return TcCdIssues { ok: false, has: false, path: str_empty(), issues: issues };
+    };
+    let fields: Vec<JsonField> = tc_obj_fields(input);
+    let i: i64 = tc_find_index(&fields, tc_s("path"));
+    if i < 0 {
+        tc_push_issue(&issues, tc_s("path"), tc_s("Missing key"));
+        return TcCdIssues { ok: false, has: false, path: str_empty(), issues: issues };
+    };
+    let k: i64 = tc_json_kind(&fields[i].value);
+    if k == 0 {
+        return TcCdIssues { ok: true, has: false, path: str_empty(), issues: issues };
+    };
+    if k == 4 {
+        return TcCdIssues { ok: true, has: true, path: tc_json_text(&fields[i].value), issues: issues };
+    };
+    tc_push_issue(&issues, tc_s("path"), tc_s("Expected string | null"));
+    return TcCdIssues { ok: false, has: false, path: str_empty(), issues: issues };
+}
+
+struct TcCdDecode {
+    ok: bool,
+    has: bool,
+    path: Str,
+    err: Str,
+}
+
+fn tc_cd_decode(input: &Json) -> TcCdDecode {
+    let r: TcCdIssues = tc_cd_decode_issues(input);
+    if !r.ok {
+        if len(r.issues) > 0 {
+            return TcCdDecode { ok: false, has: false, path: str_empty(), err: r.issues[0].msg };
+        };
+        return TcCdDecode { ok: false, has: false, path: str_empty(), err: tc_s("Expected an object") };
+    };
+    if !r.has {
+        return TcCdDecode { ok: true, has: false, path: str_empty(), err: str_empty() };
+    };
+    let trimmed: Str = tc_trim(r.path);
+    if trimmed.len == 0 {
+        return TcCdDecode { ok: false, has: false, path: str_empty(), err: tc_s("Working directory path must not be empty.") };
+    };
+    return TcCdDecode { ok: true, has: true, path: trimmed, err: str_empty() };
+}
+
+fn tc_cd_not_exist(trimmed: Str) -> Str {
+    return str_cat(tc_s("Working directory does not exist: "), trimmed);
+}
+
+fn tc_cd_not_directory(trimmed: Str) -> Str {
+    return str_cat(tc_s("Working directory is not a directory: "), trimmed);
+}
+
+fn tc_cd_unable(has: bool, path: Str) -> Str {
+    if has {
+        return str_cat(tc_s("Unable to change working directory to "), path);
+    };
+    return tc_s("Unable to change working directory to default");
+}
+
+// ---- Classify ----
+
+fn tc_cl_name() -> Str { return tc_s("classify"); }
+
+fn tc_cl_id() -> Str { return tc_s("opencode.tool.classify"); }
+
+fn tc_nl() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(10 as u8);
+    return str_from_vec(v);
+}
+
+fn tc_cl_description() -> Str {
+    let out: Str = tc_s("A fast classifier: labels content, answers yes/no and rates on a scale, with probabilities instead of text. It can't reason or write.");
+    out = str_cat(out, tc_nl());
+    out = str_cat(out, tc_s("Use it instead of judging items yourself to label, filter or rate many of them, or for a calibrated yes/no."));
+    out = str_cat(out, tc_nl());
+    out = str_cat(out, tc_s("\"predicate\": how likely a statement is true. \"choice\": one value from a fixed set. \"score\": ordered levels, lowest first."));
+    out = str_cat(out, tc_nl());
+    out = str_cat(out, tc_s("Split vague judgments into small checkable ones and combine them in code: instead of \"Is this review negative?\", ask \"The reviewer asks for a refund.\", \"The reviewer mentions a defect.\" and score their tone."));
+    out = str_cat(out, tc_nl());
+    out = str_cat(out, tc_s("Ask every question about one input in one call; run inputs in parallel."));
+    return out;
+}
+
+fn tc_cl_input_description() -> Str {
+    return tc_s("The content to classify: text, parts, or one JSON object.");
+}
+
+fn tc_cl_questions_description() -> Str {
+    return tc_s("Unique names; answers are keyed by name.");
+}
+
+fn tc_cl_model_description() -> Str {
+    return tc_s("Omit unless the user names a decision model (\"providerID/modelID\").");
+}
+
+fn tc_cl_part_message() -> Str {
+    return tc_s("Expected { type: \"text\", text } or { type: \"json\", value }. To classify one object, pass it as input itself.");
+}
+
+fn tc_cl_question_message() -> Str {
+    return tc_s("Expected a question object, e.g. { type: \"predicate\", name: \"bug\", instructions: \"The text is a bug report.\" }");
+}
+
+fn tc_cl_is_part(p: &Json) -> bool {
+    if tc_json_kind(p) != 6 { return false; };
+    let fields: Vec<JsonField> = tc_obj_fields(p);
+    let t: Option<Str> = tc_find_string(&fields, tc_s("type"));
+    let is_text: bool = false;
+    let is_json: bool = false;
+    match t {
+        Some(s) => {
+            if str_equal(s, tc_s("text")) { is_text = true; };
+            if str_equal(s, tc_s("json")) { is_json = true; };
+        },
+        None => {}
+    }
+    if is_text {
+        return tc_is_string_field(&fields, tc_s("text"));
+    };
+    if is_json {
+        return tc_has_key(&fields, tc_s("value"));
+    };
+    return false;
+}
+
+// Numeric choice value -> string (normalize_choice Float).
+fn tc_cl_choice_float_str(f: f64) -> Str {
+    let a: f64 = tc_f64_abs(f);
+    if tc_f64_is_integer(f) && a < 1e21 {
+        return tc_format_0f_integer(f);
+    };
+    if a >= 0.000001 && a < 1e21 {
+        return tc_format_g_prec(f, 15);
+    };
+    return tc_format_g(f);
+}
+
+fn tc_cl_normalize_choice(c: &Json) -> Json {
+    if tc_json_kind(c) != 6 { return tc_clone(c); };
+    let fields: Vec<JsonField> = tc_obj_fields(c);
+    let i: i64 = tc_find_index(&fields, tc_s("value"));
+    if i < 0 { return Json::Obj(fields); };
+    let k: i64 = tc_json_kind(&fields[i].value);
+    if k != 2 && k != 3 { return Json::Obj(fields); };
+    let text: Str = str_empty();
+    if k == 2 {
+        text = tc_i64_str(tc_json_int(&fields[i].value));
+    } else {
+        text = tc_cl_choice_float_str(tc_json_float(&fields[i].value));
+    };
+    let out: Vec<JsonField> = Vec::new();
+    let j: i64 = 0;
+    while j < len(fields) {
+        if str_equal(fields[j].key, tc_s("value")) {
+            out.push(JsonField { key: fields[j].key, value: Json::Text(text) });
+        } else {
+            out.push(JsonField { key: fields[j].key, value: tc_clone(&fields[j].value) });
+        };
+        j = j + 1;
+    }
+    return Json::Obj(out);
+}
+
+fn tc_cl_criteria_ok(fields: &Vec<JsonField>) -> bool {
+    let i: i64 = tc_find_index(fields, tc_s("criteria"));
+    if i < 0 { return true; };
+    if tc_json_kind(&fields[i].value) != 6 { return false; };
+    let criteria: Vec<JsonField> = tc_obj_fields(&fields[i].value);
+    let t: i64 = tc_find_index(&criteria, tc_s("true"));
+    if t >= 0 && tc_json_kind(&criteria[t].value) != 4 { return false; };
+    let f: i64 = tc_find_index(&criteria, tc_s("false"));
+    if f >= 0 && tc_json_kind(&criteria[f].value) != 4 { return false; };
+    return true;
+}
+
+fn tc_cl_choice_ok(choice: &Json) -> bool {
+    if tc_json_kind(choice) != 6 { return false; };
+    let fields: Vec<JsonField> = tc_obj_fields(choice);
+    let d: i64 = tc_find_index(&fields, tc_s("description"));
+    if d >= 0 && tc_json_kind(&fields[d].value) != 4 { return false; };
+    let v: i64 = tc_find_index(&fields, tc_s("value"));
+    if v < 0 { return false; };
+    let k: i64 = tc_json_kind(&fields[v].value);
+    if k == 4 || k == 1 || k == 2 { return true; };
+    if k == 3 { return tc_f64_is_finite(tc_json_float(&fields[v].value)); };
+    return false;
+}
+
+fn tc_cl_choices_ok(fields: &Vec<JsonField>) -> bool {
+    let i: i64 = tc_find_index(fields, tc_s("choices"));
+    if i < 0 { return false; };
+    if tc_json_kind(&fields[i].value) != 5 { return false; };
+    let items: Vec<Json> = tc_arr_items(&fields[i].value);
+    if len(items) == 0 { return false; };
+    let j: i64 = 0;
+    let ok: bool = true;
+    while ok && j < len(items) {
+        if !tc_cl_choice_ok(&items[j]) { ok = false; };
+        j = j + 1;
+    }
+    return ok;
+}
+
+fn tc_cl_level_ok(level: &Json) -> bool {
+    if tc_json_kind(level) != 6 { return false; };
+    let fields: Vec<JsonField> = tc_obj_fields(level);
+    let d: i64 = tc_find_index(&fields, tc_s("description"));
+    if d >= 0 && tc_json_kind(&fields[d].value) != 4 { return false; };
+    return tc_is_string_field(&fields, tc_s("label"));
+}
+
+fn tc_cl_levels_ok(fields: &Vec<JsonField>) -> bool {
+    let i: i64 = tc_find_index(fields, tc_s("levels"));
+    if i < 0 { return false; };
+    if tc_json_kind(&fields[i].value) != 5 { return false; };
+    let items: Vec<Json> = tc_arr_items(&fields[i].value);
+    if len(items) == 0 { return false; };
+    let j: i64 = 0;
+    let ok: bool = true;
+    while ok && j < len(items) {
+        if !tc_cl_level_ok(&items[j]) { ok = false; };
+        j = j + 1;
+    }
+    return ok;
+}
+
+fn tc_cl_valid_question(q: &Json) -> bool {
+    if tc_json_kind(q) != 6 { return false; };
+    let fields: Vec<JsonField> = tc_obj_fields(q);
+    if !tc_is_string_field(&fields, tc_s("name")) { return false; };
+    if !tc_is_string_field(&fields, tc_s("instructions")) { return false; };
+    let t: Option<Str> = tc_find_string(&fields, tc_s("type"));
+    let kind: Str = str_empty();
+    match t {
+        Some(s) => { kind = s; },
+        None => {}
+    }
+    if str_equal(kind, tc_s("predicate")) {
+        return tc_cl_criteria_ok(&fields);
+    };
+    if str_equal(kind, tc_s("choice")) {
+        return tc_cl_choices_ok(&fields);
+    };
+    if str_equal(kind, tc_s("score")) {
+        return tc_cl_levels_ok(&fields);
+    };
+    return false;
+}
+
+fn tc_cl_keep_push(out: &Vec<JsonField>, fields: &Vec<JsonField>, name: Str) {
+    let i: i64 = tc_find_index(fields, name);
+    if i >= 0 {
+        out.push(JsonField { key: name, value: tc_clone(&fields[i].value) });
+    };
+}
+
+fn tc_cl_filter_fields(fields: &Vec<JsonField>, k1: Str, k2: Str) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, k1) || str_equal(fields[i].key, k2) {
+            out.push(JsonField { key: fields[i].key, value: tc_clone(&fields[i].value) });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tc_cl_normalize_choice_filtered(c: &Json) -> Json {
+    let nc: Json = tc_cl_normalize_choice(c);
+    if tc_json_kind(&nc) == 6 {
+        let fields: Vec<JsonField> = tc_obj_fields(&nc);
+        return Json::Obj(tc_cl_filter_fields(&fields, tc_s("value"), tc_s("description")));
+    };
+    return nc;
+}
+
+fn tc_cl_normalize_level(l: &Json) -> Json {
+    if tc_json_kind(l) == 6 {
+        let fields: Vec<JsonField> = tc_obj_fields(l);
+        return Json::Obj(tc_cl_filter_fields(&fields, tc_s("label"), tc_s("description")));
+    };
+    return tc_clone(l);
+}
+
+fn tc_cl_norm_q_predicate(fields: &Vec<JsonField>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    tc_cl_keep_push(&out, fields, tc_s("type"));
+    tc_cl_keep_push(&out, fields, tc_s("name"));
+    tc_cl_keep_push(&out, fields, tc_s("instructions"));
+    tc_cl_keep_push(&out, fields, tc_s("criteria"));
+    return Json::Obj(out);
+}
+
+fn tc_cl_norm_q_choice(fields: &Vec<JsonField>) -> Json {
+    let kept: Vec<JsonField> = Vec::new();
+    tc_cl_keep_push(&kept, fields, tc_s("type"));
+    tc_cl_keep_push(&kept, fields, tc_s("name"));
+    tc_cl_keep_push(&kept, fields, tc_s("instructions"));
+    tc_cl_keep_push(&kept, fields, tc_s("choices"));
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(kept) {
+        if str_equal(kept[i].key, tc_s("choices")) && tc_json_kind(&kept[i].value) == 5 {
+            let items: Vec<Json> = tc_arr_items(&kept[i].value);
+            let mapped: Vec<Json> = Vec::new();
+            let j: i64 = 0;
+            while j < len(items) {
+                mapped.push(tc_cl_normalize_choice_filtered(&items[j]));
+                j = j + 1;
+            }
+            out.push(JsonField { key: kept[i].key, value: Json::Arr(mapped) });
+        } else {
+            out.push(JsonField { key: kept[i].key, value: tc_clone(&kept[i].value) });
+        };
+        i = i + 1;
+    }
+    return Json::Obj(out);
+}
+
+fn tc_cl_norm_q_score(fields: &Vec<JsonField>) -> Json {
+    let kept: Vec<JsonField> = Vec::new();
+    tc_cl_keep_push(&kept, fields, tc_s("type"));
+    tc_cl_keep_push(&kept, fields, tc_s("name"));
+    tc_cl_keep_push(&kept, fields, tc_s("instructions"));
+    tc_cl_keep_push(&kept, fields, tc_s("levels"));
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(kept) {
+        if str_equal(kept[i].key, tc_s("levels")) && tc_json_kind(&kept[i].value) == 5 {
+            let items: Vec<Json> = tc_arr_items(&kept[i].value);
+            let mapped: Vec<Json> = Vec::new();
+            let j: i64 = 0;
+            while j < len(items) {
+                mapped.push(tc_cl_normalize_level(&items[j]));
+                j = j + 1;
+            }
+            out.push(JsonField { key: kept[i].key, value: Json::Arr(mapped) });
+        } else {
+            out.push(JsonField { key: kept[i].key, value: tc_clone(&kept[i].value) });
+        };
+        i = i + 1;
+    }
+    return Json::Obj(out);
+}
+
+fn tc_cl_normalize_question(q: &Json) -> Json {
+    if tc_json_kind(q) != 6 { return tc_clone(q); };
+    let fields: Vec<JsonField> = tc_obj_fields(q);
+    let t: Option<Str> = tc_find_string(&fields, tc_s("type"));
+    let kind: Str = str_empty();
+    match t {
+        Some(s) => { kind = s; },
+        None => {}
+    }
+    if str_equal(kind, tc_s("predicate")) {
+        return tc_cl_norm_q_predicate(&fields);
+    };
+    if str_equal(kind, tc_s("choice")) {
+        return tc_cl_norm_q_choice(&fields);
+    };
+    if str_equal(kind, tc_s("score")) {
+        return tc_cl_norm_q_score(&fields);
+    };
+    return tc_clone(q);
+}
+
+fn tc_cl_norm_part_text(fields: &Vec<JsonField>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    out.push(JsonField { key: tc_s("type"), value: Json::Text(tc_s("text")) });
+    let i: i64 = tc_find_index(fields, tc_s("text"));
+    if i >= 0 {
+        out.push(JsonField { key: tc_s("text"), value: tc_clone(&fields[i].value) });
+    } else {
+        out.push(JsonField { key: tc_s("text"), value: Json::Text(str_empty()) });
+    };
+    return Json::Obj(out);
+}
+
+fn tc_cl_norm_part_json(fields: &Vec<JsonField>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    out.push(JsonField { key: tc_s("type"), value: Json::Text(tc_s("json")) });
+    let i: i64 = tc_find_index(fields, tc_s("value"));
+    if i >= 0 {
+        out.push(JsonField { key: tc_s("value"), value: tc_clone(&fields[i].value) });
+    } else {
+        out.push(JsonField { key: tc_s("value"), value: Json::Null });
+    };
+    return Json::Obj(out);
+}
+
+fn tc_cl_normalize_part(p: &Json) -> Json {
+    if tc_json_kind(p) != 6 { return tc_clone(p); };
+    let fields: Vec<JsonField> = tc_obj_fields(p);
+    let t: Option<Str> = tc_find_string(&fields, tc_s("type"));
+    let kind: Str = str_empty();
+    match t {
+        Some(s) => { kind = s; },
+        None => {}
+    }
+    if str_equal(kind, tc_s("text")) {
+        return tc_cl_norm_part_text(&fields);
+    };
+    if str_equal(kind, tc_s("json")) {
+        return tc_cl_norm_part_json(&fields);
+    };
+    return Json::Obj(fields);
+}
+
+struct TcClIssues {
+    ok: bool,
+    payload: Json,
+    issues: Vec<TcIssue>,
+}
+
+// The parts half of decode_issues: fills parts on success,
+// pushes the single input issue and returns false on
+// failure.
+fn tc_cl_parts_array(items: &Vec<Json>, parts: &Vec<Json>, issues: &Vec<TcIssue>) -> bool {
+    if len(items) == 0 {
+        tc_push_issue(issues, tc_s("input"), tc_cl_part_message());
+        return false;
+    };
+    let j: i64 = 0;
+    let all_parts: bool = true;
+    while all_parts && j < len(items) {
+        if !tc_cl_is_part(&items[j]) { all_parts = false; };
+        j = j + 1;
+    }
+    if !all_parts {
+        tc_push_issue(issues, tc_s("input"), tc_cl_part_message());
+        return false;
+    };
+    let m: i64 = 0;
+    while m < len(items) {
+        parts.push(tc_cl_normalize_part(&items[m]));
+        m = m + 1;
+    }
+    return true;
+}
+
+fn tc_cl_parts_object(obj: &Json, parts: &Vec<Json>) -> bool {
+    if tc_cl_is_part(obj) {
+        parts.push(tc_cl_normalize_part(obj));
+    } else {
+        let part: Vec<JsonField> = Vec::new();
+        part.push(JsonField { key: tc_s("type"), value: Json::Text(tc_s("json")) });
+        part.push(JsonField { key: tc_s("value"), value: tc_clone(obj) });
+        parts.push(Json::Obj(part));
+    };
+    return true;
+}
+
+fn tc_cl_parts_of(fields: &Vec<JsonField>, parts: &Vec<Json>, issues: &Vec<TcIssue>) -> bool {
+    let i: i64 = tc_find_index(fields, tc_s("input"));
+    if i < 0 {
+        tc_push_issue(issues, tc_s("input"), tc_s("Missing key"));
+        return false;
+    };
+    let k: i64 = tc_json_kind(&fields[i].value);
+    if k == 4 {
+        let part: Vec<JsonField> = Vec::new();
+        part.push(JsonField { key: tc_s("type"), value: Json::Text(tc_s("text")) });
+        part.push(JsonField { key: tc_s("text"), value: Json::Text(tc_json_text(&fields[i].value)) });
+        parts.push(Json::Obj(part));
+        return true;
+    };
+    if k == 5 {
+        let items: Vec<Json> = tc_arr_items(&fields[i].value);
+        return tc_cl_parts_array(&items, parts, issues);
+    };
+    if k == 6 {
+        return tc_cl_parts_object(&fields[i].value, parts);
+    };
+    tc_push_issue(issues, tc_s("input"), tc_cl_part_message());
+    return false;
+}
+
+fn tc_cl_questions_ok(questions: &Vec<Json>) -> bool {
+    let j: i64 = 0;
+    let ok: bool = true;
+    while ok && j < len(questions) {
+        if !tc_cl_valid_question(&questions[j]) { ok = false; };
+        j = j + 1;
+    }
+    return ok;
+}
+
+fn tc_cl_normalized_questions(questions: &Vec<Json>) -> Vec<Json> {
+    let normalized: Vec<Json> = Vec::new();
+    let j: i64 = 0;
+    while j < len(questions) {
+        normalized.push(tc_cl_normalize_question(&questions[j]));
+        j = j + 1;
+    }
+    return normalized;
+}
+
+fn tc_cl_push_model(out: &Vec<JsonField>, fields: &Vec<JsonField>) {
+    let mi: i64 = tc_find_index(fields, tc_s("model"));
+    if mi >= 0 {
+        out.push(JsonField { key: tc_s("model"), value: tc_clone(&fields[mi].value) });
+    };
+}
+
+fn tc_cl_build_payload(fields: &Vec<JsonField>, parts: Vec<Json>, questions: &Vec<Json>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    out.push(JsonField { key: tc_s("input"), value: Json::Arr(parts) });
+    out.push(JsonField { key: tc_s("questions"), value: Json::Arr(tc_cl_normalized_questions(questions)) });
+    tc_cl_push_model(&out, fields);
+    return Json::Obj(out);
+}
+
+fn tc_cl_decode_issues_q(fields: &Vec<JsonField>, parts: Vec<Json>, issues: Vec<TcIssue>, model_bad: bool) -> TcClIssues {
+    let qi: i64 = tc_find_index(fields, tc_s("questions"));
+    if qi < 0 {
+        tc_push_issue(&issues, tc_s("questions"), tc_s("Missing key"));
+        if model_bad {
+            tc_push_issue(&issues, tc_s("model"), tc_s("Expected string"));
+        };
+        return TcClIssues { ok: false, payload: Json::Null, issues: issues };
+    };
+    let questions: Vec<Json> = tc_arr_items(&fields[qi].value);
+    if tc_json_kind(&fields[qi].value) != 5 || len(questions) == 0 {
+        tc_push_issue(&issues, tc_s("questions"), tc_cl_question_message());
+        if model_bad {
+            tc_push_issue(&issues, tc_s("model"), tc_s("Expected string"));
+        };
+        return TcClIssues { ok: false, payload: Json::Null, issues: issues };
+    };
+    if !tc_cl_questions_ok(&questions) {
+        tc_push_issue(&issues, tc_s("questions"), tc_cl_question_message());
+    };
+    if model_bad {
+        tc_push_issue(&issues, tc_s("model"), tc_s("Expected string"));
+    };
+    if len(issues) > 0 {
+        return TcClIssues { ok: false, payload: Json::Null, issues: issues };
+    };
+    return TcClIssues { ok: true, payload: tc_cl_build_payload(fields, parts, &questions), issues: issues };
+}
+
+fn tc_cl_decode_issues(input: &Json) -> TcClIssues {
+    let issues: Vec<TcIssue> = Vec::new();
+    if tc_json_kind(input) != 6 {
+        tc_push_issue(&issues, tc_s("root"), tc_s("Expected an object"));
+        return TcClIssues { ok: false, payload: Json::Null, issues: issues };
+    };
+    let fields: Vec<JsonField> = tc_obj_fields(input);
+    let parts: Vec<Json> = Vec::new();
+    if !tc_cl_parts_of(&fields, &parts, &issues) {
+        return TcClIssues { ok: false, payload: Json::Null, issues: issues };
+    };
+    let model_bad: bool = false;
+    let mi: i64 = tc_find_index(&fields, tc_s("model"));
+    if mi >= 0 && tc_json_kind(&fields[mi].value) != 4 {
+        model_bad = true;
+    };
+    return tc_cl_decode_issues_q(&fields, parts, issues, model_bad);
+}
+
+struct TcClDecode {
+    ok: bool,
+    payload: Json,
+    err: Str,
+}
+
+fn tc_cl_decode(input: &Json) -> TcClDecode {
+    let r: TcClIssues = tc_cl_decode_issues(input);
+    if r.ok {
+        return TcClDecode { ok: true, payload: r.payload, err: str_empty() };
+    };
+    if len(r.issues) == 0 {
+        return TcClDecode { ok: false, payload: Json::Null, err: tc_cl_question_message() };
+    };
+    if str_equal(r.issues[0].msg, tc_s("Missing key")) {
+        return TcClDecode { ok: false, payload: Json::Null, err: str_cat(tc_s("Missing required field: "), r.issues[0].path) };
+    };
+    return TcClDecode { ok: false, payload: Json::Null, err: r.issues[0].msg };
+}
+
+fn tc_cl_no_model() -> Str {
+    return tc_s("No decision model is available.");
+}
+
+fn tc_cl_invalid_model(input: Str) -> Str {
+    let out: Str = tc_s("Invalid model \"");
+    out = str_cat(out, input);
+    out = str_cat(out, tc_s("\". Use \"providerID/modelID\"."));
+    return out;
+}
+
+fn tc_cl_unavailable_model(provider: Str, id: Str) -> Str {
+    let out: Str = tc_s("Model \"");
+    out = str_cat(out, provider);
+    out = str_cat(out, tc_s("/"));
+    out = str_cat(out, id);
+    out = str_cat(out, tc_s("\" is not an available decision model. Use the models tool with type: \"decision\" to see what is available."));
+    return out;
+}
+
+fn tc_cl_unable() -> Str {
+    return tc_s("Unable to classify");
+}
+
+fn tc_cl_num(j: &Json) -> f64 {
+    let k: i64 = tc_json_kind(j);
+    if k == 2 { return tc_json_int(j) as f64; };
+    if k == 3 { return tc_json_float(j); };
+    return 0.0;
+}
+
+fn tc_cl_num_field(fields: &Vec<JsonField>, key: Str) -> f64 {
+    let i: i64 = tc_find_index(fields, key);
+    if i < 0 { return 0.0; };
+    return tc_cl_num(&fields[i].value);
+}
+
+fn tc_cl_label_of(j: &Json) -> Str {
+    let k: i64 = tc_json_kind(j);
+    if k == 4 { return tc_json_text(j); };
+    if k == 1 { return tc_bool_str(tc_json_bool(j)); };
+    if k == 2 { return tc_i64_str(tc_json_int(j)); };
+    if k == 3 { return tc_format_g(tc_json_float(j)); };
+    return str_empty();
+}
+
+fn tc_cl_str_field(fields: &Vec<JsonField>, key: Str) -> Str {
+    let i: i64 = tc_find_index(fields, key);
+    if i < 0 { return str_empty(); };
+    if tc_json_kind(&fields[i].value) == 4 {
+        return tc_json_text(&fields[i].value);
+    };
+    return str_empty();
+}
+
+struct TcClOption {
+    label: Str,
+    bits: u64,
+}
+
+fn tc_cl_option_of(item: &Json) -> TcClOption {
+    if tc_json_kind(item) != 6 {
+        return TcClOption { label: str_empty(), bits: f64_to_bits(0.0) };
+    };
+    let fields: Vec<JsonField> = tc_obj_fields(item);
+    let li: i64 = tc_find_index(&fields, tc_s("label"));
+    let label: Str = str_empty();
+    if li >= 0 {
+        label = tc_cl_label_of(&fields[li].value);
+    } else {
+        let vi: i64 = tc_find_index(&fields, tc_s("value"));
+        if vi >= 0 {
+            label = tc_cl_label_of(&fields[vi].value);
+        };
+    };
+    return TcClOption { label: label, bits: f64_to_bits(tc_cl_num_field(&fields, tc_s("probability"))) };
+}
+
+fn tc_cl_options_of(fields: &Vec<JsonField>) -> Vec<TcClOption> {
+    let out: Vec<TcClOption> = Vec::new();
+    let i: i64 = tc_find_index(fields, tc_s("probabilities"));
+    if i < 0 { return out; };
+    if tc_json_kind(&fields[i].value) != 5 { return out; };
+    let items: Vec<Json> = tc_arr_items(&fields[i].value);
+    let j: i64 = 0;
+    while j < len(items) {
+        out.push(tc_cl_option_of(&items[j]));
+        j = j + 1;
+    }
+    return out;
+}
+
+// Stable insertion sort, descending by Float.compare of
+// probability (OCaml List.sort with the reversed
+// comparator is stable, so equal probabilities keep
+// their original order).
+fn tc_cl_sort_options_desc(opts: &Vec<TcClOption>) {
+    let i: i64 = 1;
+    while i < len(opts) {
+        let cur: TcClOption = opts[i];
+        let j: i64 = i;
+        while j > 0 && tc_f64_compare(f64_from_bits(opts[j - 1].bits), f64_from_bits(cur.bits)) < 0 {
+            opts[j] = opts[j - 1];
+            j = j - 1;
+        }
+        opts[j] = cur;
+        i = i + 1;
+    }
+}
+
+fn tc_cl_line_error(fields: &Vec<JsonField>, name: Str) -> Str {
+    let out: Str = name;
+    out = str_cat(out, tc_s(": error "));
+    out = str_cat(out, tc_cl_str_field(fields, tc_s("reason")));
+    let mi: i64 = tc_find_index(fields, tc_s("message"));
+    if mi >= 0 && tc_json_kind(&fields[mi].value) == 4 {
+        out = str_cat(out, tc_s(": "));
+        out = str_cat(out, tc_json_text(&fields[mi].value));
+    };
+    return out;
+}
+
+fn tc_cl_line_predicate(fields: &Vec<JsonField>, name: Str) -> Str {
+    let probability: f64 = tc_cl_num_field(fields, tc_s("probability"));
+    let out: Str = name;
+    out = str_cat(out, tc_s(": "));
+    out = str_cat(out, tc_bool_str(probability >= 0.5));
+    out = str_cat(out, tc_s(" "));
+    out = str_cat(out, tc_cl_p(tc_f64_max(probability, 1.0 - probability)));
+    return out;
+}
+
+fn tc_cl_line_kind(fields: &Vec<JsonField>, name: Str, kind: Str) -> Str {
+    let options: Vec<TcClOption> = tc_cl_options_of(fields);
+    let top_label: Str = str_empty();
+    let top_bits: u64 = f64_to_bits(0.0);
+    if len(options) == 0 {
+        let key: Str = tc_s("score");
+        if str_equal(kind, tc_s("choice")) { key = tc_s("choice"); };
+        let ki: i64 = tc_find_index(fields, key);
+        if ki >= 0 {
+            top_label = tc_cl_label_of(&fields[ki].value);
+        };
+        top_bits = f64_to_bits(tc_cl_num_field(fields, tc_s("confidence")));
+    } else {
+        let best: i64 = 0;
+        let j: i64 = 1;
+        while j < len(options) {
+            if f64_from_bits(options[j].bits) > f64_from_bits(options[best].bits) {
+                best = j;
+            };
+            j = j + 1;
+        }
+        top_label = options[best].label;
+        top_bits = options[best].bits;
+    };
+    let top_prob: f64 = f64_from_bits(top_bits);
+    let close: Vec<TcClOption> = Vec::new();
+    let m: i64 = 0;
+    while m < len(options) {
+        let prob: f64 = f64_from_bits(options[m].bits);
+        let same_top: bool = str_equal(options[m].label, top_label) && prob == top_prob;
+        if !same_top && prob >= 0.1 {
+            close.push(options[m]);
+        };
+        m = m + 1;
+    }
+    tc_cl_sort_options_desc(&close);
+    let out: Str = name;
+    out = str_cat(out, tc_s(": "));
+    out = str_cat(out, top_label);
+    out = str_cat(out, tc_s(" "));
+    out = str_cat(out, tc_cl_p(top_prob));
+    if len(close) > 0 {
+        out = str_cat(out, tc_s(" ("));
+        let n: i64 = 0;
+        while n < len(close) {
+            if n > 0 { out = str_cat(out, tc_s(", ")); };
+            out = str_cat(out, close[n].label);
+            out = str_cat(out, tc_s(" "));
+            out = str_cat(out, tc_cl_p(f64_from_bits(close[n].bits)));
+            n = n + 1;
+        }
+        out = str_cat(out, tc_s(")"));
+    };
+    return out;
+}
+
+fn tc_cl_line(answer: &Json) -> Str {
+    if tc_json_kind(answer) != 6 { return str_empty(); };
+    let fields: Vec<JsonField> = tc_obj_fields(answer);
+    let name: Str = tc_cl_str_field(&fields, tc_s("name"));
+    let kind: Str = tc_cl_str_field(&fields, tc_s("type"));
+    if str_equal(kind, tc_s("error")) {
+        return tc_cl_line_error(&fields, name);
+    };
+    if str_equal(kind, tc_s("predicate")) {
+        return tc_cl_line_predicate(&fields, name);
+    };
+    return tc_cl_line_kind(&fields, name, kind);
+}
+
+fn tc_cl_output_of_answers(answers: &Vec<Json>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(answers) {
+        if tc_json_kind(&answers[i]) == 6 {
+            let fields: Vec<JsonField> = tc_obj_fields(&answers[i]);
+            let ni: i64 = tc_find_index(&fields, tc_s("name"));
+            if ni >= 0 && tc_json_kind(&fields[ni].value) == 4 {
+                let kept: Vec<JsonField> = Vec::new();
+                let j: i64 = 0;
+                while j < len(fields) {
+                    if !str_equal(fields[j].key, tc_s("name")) {
+                        kept.push(JsonField { key: fields[j].key, value: tc_clone(&fields[j].value) });
+                    };
+                    j = j + 1;
+                }
+                out.push(JsonField { key: tc_json_text(&fields[ni].value), value: Json::Obj(kept) });
+            };
+        };
+        i = i + 1;
+    }
+    return Json::Obj(out);
+}

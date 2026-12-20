@@ -1,0 +1,1209 @@
+// Differential harness for tool_cd_classify. Mirrors
+// tool_cd_classify_oracle.ml line for line. Floats in
+// canonical JSON print as IEEE-754 bit patterns (NaN
+// canonicalized: payloads are unobservable in SLA, G6).
+@import "../src/tool_cd_classify.sla"
+
+fn hs(s: string) -> Str { return tc_s(s); }
+
+fn hex16(n: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let d: u64 = (n >> (shift as u64)) & 15;
+        if d < 10 { out.push((48 + d as i64) as u8); } else { out.push((87 + d as i64) as u8); };
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn esc_byte(out: Str, c: i64) -> Str {
+    if c == 34 { return str_cat(out, hs("\\\"")); };
+    if c == 92 { return str_cat(out, hs("\\\\")); };
+    if c < 32 {
+        let hex: Str = hs("0123456789abcdef");
+        let r: Str = str_cat(out, hs("\\x"));
+        r = str_cat(r, str_sub(hex, (c / 16) as u64, 1));
+        r = str_cat(r, str_sub(hex, (c % 16) as u64, 1));
+        return r;
+    };
+    let v: Vec<u8> = Vec::new();
+    v.push(c as u8);
+    return str_cat(out, str_from_vec(v));
+}
+
+fn q(s: Str) -> Str {
+    let out: Str = hs("\"");
+    let i: u64 = 0;
+    while i < s.len {
+        out = esc_byte(out, str_byte(s, i));
+        i = i + 1;
+    }
+    return str_cat(out, hs("\""));
+}
+
+fn canon(j: &Json) -> Str {
+    let k: i64 = tc_json_kind(j);
+    if k == 0 { return hs("null"); };
+    if k == 1 { return tc_bool_str(tc_json_bool(j)); };
+    if k == 2 { return tc_i64_str(tc_json_int(j)); };
+    if k == 3 {
+        let f: f64 = tc_json_float(j);
+        if f != f { return hs("f:nan"); };
+        return str_cat(hs("f:"), hex16(f64_to_bits(f)));
+    };
+    if k == 4 { return q(tc_json_text(j)); };
+    if k == 5 {
+        let items: Vec<Json> = tc_arr_items(j);
+        let out: Str = hs("[");
+        let i: i64 = 0;
+        while i < len(items) {
+            if i > 0 { out = str_cat(out, hs(",")); };
+            out = str_cat(out, canon(&items[i]));
+            i = i + 1;
+        }
+        return str_cat(out, hs("]"));
+    };
+    let fields: Vec<JsonField> = tc_obj_fields(j);
+    let out: Str = hs("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, hs(",")); };
+        out = str_cat(out, q(fields[i].key));
+        out = str_cat(out, hs(":"));
+        out = str_cat(out, canon(&fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, hs("}"));
+}
+
+fn ln(label: string, v: Str) {
+    str_println(str_cat(str_cat(hs(label), hs("=")), v));
+}
+
+fn js(s: string) -> Json { return Json::Text(hs(s)); }
+fn ji(n: i64) -> Json { return Json::Int(n); }
+fn jf(x: f64) -> Json { return json_float(x); }
+fn jb(b: bool) -> Json { return Json::Bool(b); }
+fn jn() -> Json { return Json::Null; }
+
+fn pf(fs: &Vec<JsonField>, k: string, v: Json) {
+    fs.push(JsonField { key: hs(k), value: v });
+}
+
+fn pj(items: &Vec<Json>, v: Json) {
+    items.push(v);
+}
+
+fn jo(fs: Vec<JsonField>) -> Json { return Json::Obj(fs); }
+fn ja(items: Vec<Json>) -> Json { return Json::Arr(items); }
+
+fn fs0() -> Vec<JsonField> { let v: Vec<JsonField> = Vec::new(); return v; }
+fn js0() -> Vec<Json> { let v: Vec<Json> = Vec::new(); return v; }
+
+fn obj1(k: string, v: Json) -> Json {
+    let fs: Vec<JsonField> = fs0();
+    pf(&fs, k, v);
+    return jo(fs);
+}
+
+fn obj2(k1: string, v1: Json, k2: string, v2: Json) -> Json {
+    let fs: Vec<JsonField> = fs0();
+    pf(&fs, k1, v1);
+    pf(&fs, k2, v2);
+    return jo(fs);
+}
+
+fn obj3(k1: string, v1: Json, k2: string, v2: Json, k3: string, v3: Json) -> Json {
+    let fs: Vec<JsonField> = fs0();
+    pf(&fs, k1, v1);
+    pf(&fs, k2, v2);
+    pf(&fs, k3, v3);
+    return jo(fs);
+}
+
+fn arr1(a: Json) -> Json {
+    let v: Vec<Json> = js0();
+    pj(&v, a);
+    return ja(v);
+}
+
+fn arr2(a: Json, b: Json) -> Json {
+    let v: Vec<Json> = js0();
+    pj(&v, a);
+    pj(&v, b);
+    return ja(v);
+}
+
+fn arr3(a: Json, b: Json, c: Json) -> Json {
+    let v: Vec<Json> = js0();
+    pj(&v, a);
+    pj(&v, b);
+    pj(&v, c);
+    return ja(v);
+}
+
+fn text_part(t: string) -> Json { return obj2("type", js("text"), "text", js(t)); }
+fn json_part(v: Json) -> Json { return obj2("type", js("json"), "value", v); }
+
+fn pred_q(name: string) -> Json {
+    return obj3("type", js("predicate"), "name", js(name), "instructions", js("I."));
+}
+
+fn target_dump(t: TcCdTarget) -> Str {
+    if t.kind == 0 { return str_cat(hs("Local("), str_cat(q(t.a), hs(")"))); };
+    if t.kind == 1 {
+        let out: Str = str_cat(hs("Machine("), q(t.a));
+        out = str_cat(out, hs(","));
+        out = str_cat(out, q(t.b));
+        return str_cat(out, hs(")"));
+    };
+    return str_cat(hs("Refused("), str_cat(q(t.a), hs(")")));
+}
+
+fn issues_dump(issues: &Vec<TcIssue>) -> Str {
+    let out: Str = hs("[");
+    let i: i64 = 0;
+    while i < len(issues) {
+        if i > 0 { out = str_cat(out, hs(";")); };
+        out = str_cat(out, q(issues[i].path));
+        out = str_cat(out, hs("|"));
+        out = str_cat(out, q(issues[i].msg));
+        i = i + 1;
+    }
+    return str_cat(out, hs("]"));
+}
+
+fn cd_issues_dump(r: TcCdIssues) -> Str {
+    if r.ok {
+        if r.has { return str_cat(hs("Ok Some("), str_cat(q(r.path), hs(")"))); };
+        return hs("Ok None");
+    };
+    return str_cat(hs("Err "), issues_dump(&r.issues));
+}
+
+fn cd_decode_dump(r: TcCdDecode) -> Str {
+    if r.ok {
+        if r.has { return str_cat(hs("Ok Some("), str_cat(q(r.path), hs(")"))); };
+        return hs("Ok None");
+    };
+    return str_cat(hs("Err("), str_cat(q(r.err), hs(")")));
+}
+
+fn cl_issues_dump(r: TcClIssues) -> Str {
+    if r.ok { return str_cat(hs("Ok "), canon(&r.payload)); };
+    return str_cat(hs("Err "), issues_dump(&r.issues));
+}
+
+fn cl_decode_dump(r: TcClDecode) -> Str {
+    if r.ok { return str_cat(hs("Ok "), canon(&r.payload)); };
+    return str_cat(hs("Err("), str_cat(q(r.err), hs(")")));
+}
+
+fn classify_case(label: string, text: Str) {
+    ln(label, target_dump(tc_cd_classify(text)));
+}
+
+fn cd_decode_case(label: string, input: Json) {
+    ln(label, str_cat(cd_issues_dump(tc_cd_decode_issues(&input)), str_cat(hs(" // "), cd_decode_dump(tc_cd_decode(&input)))));
+}
+
+fn cl_decode_case(label: string, input: Json) {
+    ln(label, str_cat(cl_issues_dump(tc_cl_decode_issues(&input)), str_cat(hs(" // "), cl_decode_dump(tc_cl_decode(&input)))));
+}
+
+fn main() {
+    cd_consts();
+    cd_classify_1();
+    cd_classify_2();
+    cd_classify_3();
+    cd_names();
+    cd_decode_1();
+    cd_decode_2();
+    cd_authorize();
+    cl_consts();
+    cl_is_part();
+    cl_norm_choice_1();
+    cl_norm_choice_2();
+    cl_valid_1();
+    cl_valid_2();
+    cl_norm_q();
+    cl_norm_part();
+    cl_decode_1();
+    cl_decode_2();
+    cl_decode_3();
+    cl_p();
+    cl_num_label();
+    cl_line_1();
+    cl_line_2();
+    cl_line_3();
+    cl_output();
+}
+
+fn cd_consts() {
+    ln("cd01", q(tc_cd_name()));
+    ln("cd02", q(tc_cd_id()));
+    ln("cd03", q(tc_cd_description()));
+    ln("cd04", q(tc_cd_path_description()));
+    ln("cd05", q(tc_cd_reset_content()));
+    ln("cd06", q(tc_cd_set_content(hs("gpu:/work/app"))));
+    ln("cd07", q(tc_cd_set_content(hs(""))));
+    ln("cd08", q(tc_cd_not_exist(hs("/nope"))));
+    ln("cd09", q(tc_cd_not_directory(hs("/etc/hosts"))));
+    ln("cd10", q(tc_cd_unable(true, hs("gpu:/x"))));
+    ln("cd11", q(tc_cd_unable(false, hs(""))));
+}
+
+fn cd_classify_1() {
+    classify_case("k01", hs(""));
+    classify_case("k02", hs("foo"));
+    classify_case("k03", hs("/abs/path"));
+    classify_case("k04", hs("~/x"));
+    classify_case("k05", hs("a:b"));
+    classify_case("k06", hs(":x"));
+    classify_case("k07", hs("foo:bar"));
+    classify_case("k08", hs("./x:y"));
+    classify_case("k09", hs("gpu:/x"));
+    classify_case("k10", hs("gpu:~/p"));
+    classify_case("k11", hs("gpu:~"));
+    classify_case("k12", hs("gpu:"));
+    classify_case("k13", hs("gpu:relative"));
+    classify_case("k14", hs("gpu:./rel"));
+    classify_case("k15", hs("local:/x"));
+    classify_case("k16", hs("local:~/x"));
+    classify_case("k17", hs("local:~"));
+    classify_case("k18", hs("local:"));
+    classify_case("k19", hs("local:rel"));
+    classify_case("k20", hs("local://x"));
+}
+
+fn cd_classify_2() {
+    classify_case("k21", hs("gpu://x"));
+    classify_case("k22", hs("wrk_abc:/ws"));
+    classify_case("k23", hs("wrk_:/x"));
+    classify_case("k24", hs("wrk_a:rel"));
+    classify_case("k25", hs("wrk_a:~"));
+    classify_case("k26", hs("wrk_a:/"));
+    classify_case("k27", hs("ab:/x"));
+    classify_case("k28", hs("a:/x"));
+    classify_case("k29", hs("a1:/x"));
+    classify_case("k30", hs("1a:/x"));
+    classify_case("k31", hs("-a:/x"));
+    classify_case("k32", hs("a-:/x"));
+    classify_case("k33", hs("a_b:/x"));
+    classify_case("k34", hs("a.b:/x"));
+    classify_case("k35", hs("AB:/x"));
+    classify_case("k36", hs("Ab:/x"));
+    classify_case("k37", hs("GPU:/x"));
+    classify_case("k38", hs("gpu-1:/x"));
+    classify_case("k39", hs("gpu_1:/x"));
+    classify_case("k40", hs("localx:/x"));
+}
+
+fn cd_classify_3() {
+    classify_case("k41", hs("LOCAL:/x"));
+    classify_case("k42", hs("l:/x"));
+    classify_case("k43", hs("gpu:/"));
+    classify_case("k44", hs("gpu:~user"));
+    classify_case("k45", hs("gpu:////x"));
+    classify_case("k46", hs("C:/x"));
+    classify_case("k47", hs("foo:/bar"));
+    classify_case("k48", hs("foo:~bar"));
+    classify_case("k49", hs("foo:"));
+    classify_case("k50", hs("x:y:z"));
+    classify_case("k51", hs("ab:cd:ef"));
+    classify_case("k52", hs("ab:/cd:ef"));
+    classify_case("k53", hs("gpu :/x"));
+    classify_case("k54", hs("gpu:/x y"));
+    classify_case("k55", hs("é:/x"));
+    classify_case("k56", hs("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:/x"));
+    classify_case("k57", hs("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:/x"));
+    classify_case("k58", hs("wrk_abcdefghij:~/ws"));
+    classify_case("k59", hs("a:/"));
+    classify_case("k60", hs("ab:~"));
+    classify_case("k61", hs("local:~/"));
+    classify_case("k62", hs("gpu:~/../x"));
+    classify_case("k63", hs(":"));
+    classify_case("k64", hs("::"));
+    classify_case("k65", hs("a::/x"));
+}
+
+fn cd_names() {
+    ln("n01", tc_bool_str(tc_cd_is_machine_name(hs(""))));
+    ln("n02", tc_bool_str(tc_cd_is_machine_name(hs("a"))));
+    ln("n03", tc_bool_str(tc_cd_is_machine_name(hs("ab"))));
+    ln("n04", tc_bool_str(tc_cd_is_machine_name(hs("local"))));
+    ln("n05", tc_bool_str(tc_cd_is_machine_name(hs("localx"))));
+    ln("n06", tc_bool_str(tc_cd_is_machine_name(hs("a-"))));
+    ln("n07", tc_bool_str(tc_cd_is_machine_name(hs("-a"))));
+    ln("n08", tc_bool_str(tc_cd_is_machine_name(hs("a_b"))));
+    ln("n09", tc_bool_str(tc_cd_is_machine_name(hs("A"))));
+    ln("n10", tc_bool_str(tc_cd_is_machine_name(hs("aB"))));
+    ln("n11", tc_bool_str(tc_cd_is_machine_name(hs("a1"))));
+    ln("n12", tc_bool_str(tc_cd_is_machine_name(hs("1a"))));
+    ln("n13", tc_bool_str(tc_cd_is_machine_name(hs("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))));
+    ln("n14", tc_bool_str(tc_cd_is_machine_name(hs("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))));
+    ln("n15", tc_bool_str(tc_cd_is_workspace_id(hs("wrk_"))));
+    ln("n16", tc_bool_str(tc_cd_is_workspace_id(hs("wrk_a"))));
+    ln("n17", tc_bool_str(tc_cd_is_workspace_id(hs("wrk"))));
+    ln("n18", tc_bool_str(tc_cd_is_workspace_id(hs("wrkXa"))));
+    ln("n19", tc_bool_str(tc_cd_is_workspace_id(hs("WRK_a"))));
+    ln("n20", tc_bool_str(tc_cd_is_workspace_id(hs("wrk_ab"))));
+}
+
+fn cd_decode_1() {
+    cd_decode_case("d01", jn());
+    cd_decode_case("d02", js("x"));
+    cd_decode_case("d03", ji(5));
+    cd_decode_case("d04", arr1(js("p")));
+    cd_decode_case("d05", jb(true));
+    cd_decode_case("d06", jf(1.5));
+    cd_decode_case("d07", jo(fs0()));
+    cd_decode_case("d08", obj1("path", jn()));
+    cd_decode_case("d09", obj1("path", js("/x")));
+    cd_decode_case("d10", obj1("path", js("  /x  ")));
+    cd_decode_case("d11", obj1("path", js("")));
+    cd_decode_case("d12", obj1("path", js("   ")));
+    cd_decode_case("d13", obj1("path", ji(5)));
+    cd_decode_case("d14", obj1("path", jb(true)));
+    cd_decode_case("d15", obj1("path", ja(js0())));
+    cd_decode_case("d16", obj1("path", jo(fs0())));
+    cd_decode_case("d17", obj1("path", jf(1.5)));
+    cd_decode_case("d18", obj2("other", ji(1), "path", js("/y")));
+    cd_decode_case("d19", obj1("Path", js("/x")));
+    cd_decode_case("d20", obj2("path", js("/first"), "path", js("/second")));
+}
+
+fn cd_decode_2() {
+    let vt: Vec<u8> = Vec::new();
+    vt.push(11 as u8);
+    let ff: Vec<u8> = Vec::new();
+    ff.push(12 as u8);
+    let tab: Vec<u8> = Vec::new();
+    tab.push(9 as u8);
+    let nl: Vec<u8> = Vec::new();
+    nl.push(10 as u8);
+    cd_decode_case("d21", obj1("path", Json::Text(str_cat(str_from_vec(tab), str_cat(hs(" /a"), str_from_vec(nl))))));
+    cd_decode_case("d22", obj1("path", Json::Text(str_cat(str_from_vec(vt), hs("/x")))));
+    cd_decode_case("d23", obj1("path", Json::Text(str_cat(str_from_vec(ff), str_cat(hs("/x"), str_from_vec(ff))))));
+    cd_decode_case("d24", obj1("path", js("gpu:/work")));
+    cd_decode_case("d25", obj2("path", jn(), "extra", js("e")));
+    cd_decode_case("d26", obj1("path", js(" ~ ")));
+    let crlf: Vec<u8> = Vec::new();
+    crlf.push(13 as u8);
+    crlf.push(10 as u8);
+    cd_decode_case("d27", obj1("path", Json::Text(str_from_vec(crlf))));
+}
+
+fn cd_authorize() {
+    let resources: Vec<Str> = Vec::new();
+    resources.push(hs("/data"));
+    resources.push(hs("/etc"));
+    let save: Vec<Str> = Vec::new();
+    save.push(hs("/data"));
+    let meta: Vec<JsonField> = fs0();
+    pf(&meta, "cd", jb(true));
+    let req: TcCdAuthorizeReq = TcCdAuthorizeReq { action: hs("external_directory"), resources: resources, has_save: true, save: save, metadata: meta };
+    let r1: TcCdAuthorizeRes = tc_cd_authorize_scripted(&req, true, hs(""));
+    ln("a01", str_cat(tc_bool_str(r1.ok), str_cat(hs("|"), q(r1.err))));
+    let r2: TcCdAuthorizeRes = tc_cd_authorize_scripted(&req, false, hs("denied"));
+    ln("a02", str_cat(tc_bool_str(r2.ok), str_cat(hs("|"), q(r2.err))));
+    let req2: TcCdAuthorizeReq = TcCdAuthorizeReq { action: hs("external_directory"), resources: req.resources, has_save: false, save: req.save, metadata: req.metadata };
+    ln("a03", str_cat(q(req2.action), str_cat(hs("|"), tc_bool_str(req2.has_save))));
+}
+
+fn cl_consts() {
+    ln("c01", q(tc_cl_name()));
+    ln("c02", q(tc_cl_id()));
+    ln("c03", q(tc_cl_description()));
+    ln("c04", q(tc_cl_input_description()));
+    ln("c05", q(tc_cl_questions_description()));
+    ln("c06", q(tc_cl_model_description()));
+    ln("c07", q(tc_cl_part_message()));
+    ln("c08", q(tc_cl_question_message()));
+    ln("c09", q(tc_cl_no_model()));
+    ln("c10", q(tc_cl_invalid_model(hs("x"))));
+    ln("c11", q(tc_cl_invalid_model(hs(""))));
+    ln("c12", q(tc_cl_unavailable_model(hs("prov"), hs("mod"))));
+    ln("c13", q(tc_cl_unable()));
+}
+
+fn is_part_case(label: string, p: Json) {
+    ln(label, tc_bool_str(tc_cl_is_part(&p)));
+}
+
+fn cl_is_part() {
+    is_part_case("p01", text_part("hi"));
+    is_part_case("p02", obj1("type", js("text")));
+    is_part_case("p03", obj2("type", js("text"), "text", ji(5)));
+    is_part_case("p04", obj3("type", js("text"), "text", js("hi"), "extra", ji(1)));
+    is_part_case("p05", json_part(jn()));
+    is_part_case("p06", obj1("type", js("json")));
+    is_part_case("p07", json_part(ji(3)));
+    is_part_case("p08", obj2("type", js("image"), "text", js("hi")));
+    is_part_case("p09", obj1("text", js("hi")));
+    is_part_case("p10", obj2("type", ji(1), "text", js("hi")));
+    is_part_case("p11", js("text"));
+    is_part_case("p12", jn());
+    is_part_case("p13", obj3("type", js("text"), "type", js("json"), "text", js("hi")));
+    is_part_case("p14", obj2("type", js("json"), "type", js("text")));
+    is_part_case("p15", arr1(text_part("x")));
+}
+
+fn norm_choice_case(label: string, c: Json) {
+    let r: Json = tc_cl_normalize_choice(&c);
+    ln(label, canon(&r));
+}
+
+fn cl_norm_choice_1() {
+    norm_choice_case("nc01", obj1("value", ji(0)));
+    norm_choice_case("nc02", obj1("value", ji(-5)));
+    norm_choice_case("nc03", obj2("value", ji(7), "description", js("d")));
+    norm_choice_case("nc04", obj1("value", jf(1.5)));
+    norm_choice_case("nc05", obj1("value", jf(2.0)));
+    norm_choice_case("nc06", obj1("value", jf(-0.0)));
+    norm_choice_case("nc07", obj1("value", jf(0.1)));
+    norm_choice_case("nc08", obj1("value", jf(1e20)));
+    norm_choice_case("nc09", obj1("value", jf(1e21)));
+    norm_choice_case("nc10", obj1("value", jf(0.000001)));
+    norm_choice_case("nc11", obj1("value", jf(0.0000001)));
+    norm_choice_case("nc12", obj1("value", jf(123456789.123456789)));
+    norm_choice_case("nc13", obj1("value", jf(2.5)));
+    norm_choice_case("nc14", obj1("value", jf(100.0)));
+    norm_choice_case("nc15", obj1("value", jf(1e15)));
+}
+
+fn cl_norm_choice_2() {
+    norm_choice_case("nc16", obj1("value", jf(9.999999999999999e20)));
+    norm_choice_case("nc17", obj1("value", jf(0.0 / 0.0)));
+    norm_choice_case("nc18", obj1("value", jf(1.0 / 0.0)));
+    norm_choice_case("nc19", obj1("value", jf(-1.0 / 0.0)));
+    norm_choice_case("nc20", obj1("value", jf(1.0000000000000002)));
+    norm_choice_case("nc21", obj1("value", jf(123.456e-10)));
+    norm_choice_case("nc22", obj1("value", jf(0.30000000000000004)));
+    norm_choice_case("nc23", obj1("value", jf(5e-324)));
+    norm_choice_case("nc24", obj1("value", jf(1.7976931348623157e308)));
+    norm_choice_case("nc25", obj1("value", js("x")));
+    norm_choice_case("nc26", obj1("value", jb(true)));
+    norm_choice_case("nc27", obj1("value", jn()));
+    norm_choice_case("nc28", obj1("description", js("d")));
+    norm_choice_case("nc29", ji(3));
+    norm_choice_case("nc30", obj2("value", ji(7), "value", js("x")));
+    norm_choice_case("nc31", obj2("value", js("x"), "value", ji(7)));
+    norm_choice_case("nc32", obj1("value", jf(9.999999999999998e14)));
+    norm_choice_case("nc33", obj1("value", jf(1234567890123456789.0)));
+    norm_choice_case("nc34", obj1("value", jf(0.5)));
+    norm_choice_case("nc35", obj1("value", jf(-1.5)));
+    norm_choice_case("nc36", obj1("value", jf(-1e21)));
+    norm_choice_case("nc37", obj1("value", jf(0.0000015)));
+    norm_choice_case("nc38", obj1("value", jf(1234567890123456.0)));
+    norm_choice_case("nc39", obj1("value", jf(999999999999999999999.0)));
+}
+
+fn valid_case(label: string, qv: Json) {
+    ln(label, tc_bool_str(tc_cl_valid_question(&qv)));
+}
+
+fn choice_q(choices: Json) -> Json {
+    return obj3("type", js("choice"), "name", js("c"), "instructions", js("I."));
+}
+
+fn cl_valid_1() {
+    valid_case("v01", pred_q("bug"));
+    valid_case("v02", obj2("type", js("predicate"), "instructions", js("I.")));
+    valid_case("v03", obj2("type", js("predicate"), "name", js("b")));
+    valid_case("v04", obj3("type", js("predicate"), "name", ji(1), "instructions", js("I.")));
+    let crit: Vec<JsonField> = fs0();
+    pf(&crit, "true", js("yes"));
+    pf(&crit, "false", js("no"));
+    let q1: Vec<JsonField> = fs0();
+    pf(&q1, "type", js("predicate"));
+    pf(&q1, "name", js("b"));
+    pf(&q1, "instructions", js("I."));
+    pf(&q1, "criteria", jo(crit));
+    valid_case("v05", jo(q1));
+    let crit2: Vec<JsonField> = fs0();
+    pf(&crit2, "true", js("yes"));
+    pf(&crit2, "maybe", ji(5));
+    let q2: Vec<JsonField> = fs0();
+    pf(&q2, "type", js("predicate"));
+    pf(&q2, "name", js("b"));
+    pf(&q2, "instructions", js("I."));
+    pf(&q2, "criteria", jo(crit2));
+    valid_case("v06", jo(q2));
+    let crit3: Vec<JsonField> = fs0();
+    pf(&crit3, "false", ji(0));
+    let q3: Vec<JsonField> = fs0();
+    pf(&q3, "type", js("predicate"));
+    pf(&q3, "name", js("b"));
+    pf(&q3, "instructions", js("I."));
+    pf(&q3, "criteria", jo(crit3));
+    valid_case("v07", jo(q3));
+    let q4: Vec<JsonField> = fs0();
+    pf(&q4, "type", js("predicate"));
+    pf(&q4, "name", js("b"));
+    pf(&q4, "instructions", js("I."));
+    pf(&q4, "criteria", js("x"));
+    valid_case("v08", jo(q4));
+    let q5: Vec<JsonField> = fs0();
+    pf(&q5, "type", js("predicate"));
+    pf(&q5, "name", js("b"));
+    pf(&q5, "instructions", js("I."));
+    pf(&q5, "criteria", jn());
+    valid_case("v09", jo(q5));
+    let q6: Vec<JsonField> = fs0();
+    pf(&q6, "type", js("predicate"));
+    pf(&q6, "name", js("b"));
+    pf(&q6, "instructions", js("I."));
+    pf(&q6, "extra", ji(1));
+    valid_case("v10", jo(q6));
+}
+
+fn cl_valid_2() {
+    let c1: Vec<JsonField> = fs0();
+    pf(&c1, "type", js("choice"));
+    pf(&c1, "name", js("c"));
+    pf(&c1, "instructions", js("I."));
+    pf(&c1, "choices", arr2(obj1("value", js("a")), obj2("value", ji(2), "description", js("two"))));
+    valid_case("v11", jo(c1));
+    let c2: Vec<JsonField> = fs0();
+    pf(&c2, "type", js("choice"));
+    pf(&c2, "name", js("c"));
+    pf(&c2, "instructions", js("I."));
+    pf(&c2, "choices", ja(js0()));
+    valid_case("v12", jo(c2));
+    let c3: Vec<JsonField> = fs0();
+    pf(&c3, "type", js("choice"));
+    pf(&c3, "name", js("c"));
+    pf(&c3, "instructions", js("I."));
+    pf(&c3, "choices", js("x"));
+    valid_case("v13", jo(c3));
+    let c4: Vec<JsonField> = fs0();
+    pf(&c4, "type", js("choice"));
+    pf(&c4, "name", js("c"));
+    pf(&c4, "instructions", js("I."));
+    pf(&c4, "choices", arr1(obj1("value", jf(1.0 / 0.0))));
+    valid_case("v14", jo(c4));
+    let c5: Vec<JsonField> = fs0();
+    pf(&c5, "type", js("choice"));
+    pf(&c5, "name", js("c"));
+    pf(&c5, "instructions", js("I."));
+    pf(&c5, "choices", arr1(obj1("value", jf(0.0 / 0.0))));
+    valid_case("v15", jo(c5));
+    let c6: Vec<JsonField> = fs0();
+    pf(&c6, "type", js("choice"));
+    pf(&c6, "name", js("c"));
+    pf(&c6, "instructions", js("I."));
+    pf(&c6, "choices", arr1(obj1("value", jn())));
+    valid_case("v16", jo(c6));
+    let c7: Vec<JsonField> = fs0();
+    pf(&c7, "type", js("choice"));
+    pf(&c7, "name", js("c"));
+    pf(&c7, "instructions", js("I."));
+    pf(&c7, "choices", arr1(obj1("description", js("d"))));
+    valid_case("v17", jo(c7));
+    let c8: Vec<JsonField> = fs0();
+    pf(&c8, "type", js("choice"));
+    pf(&c8, "name", js("c"));
+    pf(&c8, "instructions", js("I."));
+    pf(&c8, "choices", arr1(obj2("value", jb(false), "description", ji(1))));
+    valid_case("v18", jo(c8));
+    let c9: Vec<JsonField> = fs0();
+    pf(&c9, "type", js("choice"));
+    pf(&c9, "name", js("c"));
+    pf(&c9, "instructions", js("I."));
+    pf(&c9, "choices", arr1(js("x")));
+    valid_case("v19", jo(c9));
+    let s1: Vec<JsonField> = fs0();
+    pf(&s1, "type", js("score"));
+    pf(&s1, "name", js("s"));
+    pf(&s1, "instructions", js("I."));
+    pf(&s1, "levels", arr2(obj1("label", js("low")), obj2("label", js("high"), "description", js("h"))));
+    valid_case("v20", jo(s1));
+    let s2: Vec<JsonField> = fs0();
+    pf(&s2, "type", js("score"));
+    pf(&s2, "name", js("s"));
+    pf(&s2, "instructions", js("I."));
+    pf(&s2, "levels", ja(js0()));
+    valid_case("v21", jo(s2));
+    let s3: Vec<JsonField> = fs0();
+    pf(&s3, "type", js("score"));
+    pf(&s3, "name", js("s"));
+    pf(&s3, "instructions", js("I."));
+    pf(&s3, "levels", arr1(obj1("description", js("d"))));
+    valid_case("v22", jo(s3));
+    let s4: Vec<JsonField> = fs0();
+    pf(&s4, "type", js("score"));
+    pf(&s4, "name", js("s"));
+    pf(&s4, "instructions", js("I."));
+    pf(&s4, "levels", arr1(obj2("label", ji(1), "description", js("d"))));
+    valid_case("v23", jo(s4));
+    valid_case("v24", obj3("type", js("rank"), "name", js("r"), "instructions", js("I.")));
+    valid_case("v25", obj2("name", js("r"), "instructions", js("I.")));
+    valid_case("v26", js("predicate"));
+    valid_case("v27", obj3("type", js("choice"), "name", js("c"), "instructions", js("I.")));
+    let c10: Vec<JsonField> = fs0();
+    pf(&c10, "type", js("choice"));
+    pf(&c10, "name", js("c"));
+    pf(&c10, "instructions", js("I."));
+    pf(&c10, "choices", arr1(obj1("value", jf(-0.0))));
+    valid_case("v28", jo(c10));
+}
+
+fn norm_q_case(label: string, qv: Json) {
+    let r: Json = tc_cl_normalize_question(&qv);
+    ln(label, canon(&r));
+}
+
+fn cl_norm_q() {
+    let q1: Vec<JsonField> = fs0();
+    pf(&q1, "extra", ji(1));
+    pf(&q1, "instructions", js("I."));
+    pf(&q1, "name", js("b"));
+    pf(&q1, "type", js("predicate"));
+    norm_q_case("nq01", jo(q1));
+    let crit: Vec<JsonField> = fs0();
+    pf(&crit, "true", js("y"));
+    pf(&crit, "other", ji(3));
+    let q2: Vec<JsonField> = fs0();
+    pf(&q2, "type", js("predicate"));
+    pf(&q2, "name", js("b"));
+    pf(&q2, "instructions", js("I."));
+    pf(&q2, "criteria", jo(crit));
+    pf(&q2, "junk", js("z"));
+    norm_q_case("nq02", jo(q2));
+    let ch1: Vec<JsonField> = fs0();
+    pf(&ch1, "description", js("two"));
+    pf(&ch1, "value", ji(2));
+    pf(&ch1, "extra", js("e"));
+    let ch2: Vec<JsonField> = fs0();
+    pf(&ch2, "value", jf(1.5));
+    let q3: Vec<JsonField> = fs0();
+    pf(&q3, "type", js("choice"));
+    pf(&q3, "name", js("c"));
+    pf(&q3, "instructions", js("I."));
+    pf(&q3, "choices", arr3(jo(ch1), jo(ch2), js("raw")));
+    pf(&q3, "extra", ji(9));
+    norm_q_case("nq03", jo(q3));
+    let q4: Vec<JsonField> = fs0();
+    pf(&q4, "type", js("choice"));
+    pf(&q4, "name", js("c"));
+    pf(&q4, "instructions", js("I."));
+    pf(&q4, "choices", js("notarray"));
+    norm_q_case("nq04", jo(q4));
+    let lv1: Vec<JsonField> = fs0();
+    pf(&lv1, "extra", ji(1));
+    pf(&lv1, "label", js("low"));
+    pf(&lv1, "description", js("d"));
+    let q5: Vec<JsonField> = fs0();
+    pf(&q5, "type", js("score"));
+    pf(&q5, "name", js("s"));
+    pf(&q5, "instructions", js("I."));
+    pf(&q5, "levels", arr2(jo(lv1), ji(4)));
+    norm_q_case("nq05", jo(q5));
+    norm_q_case("nq06", obj3("type", js("rank"), "name", js("r"), "extra", ji(1)));
+    norm_q_case("nq07", js("x"));
+    norm_q_case("nq08", obj2("name", js("first"), "name", js("second")));
+    let q6: Vec<JsonField> = fs0();
+    pf(&q6, "type", js("predicate"));
+    pf(&q6, "name", js("first"));
+    pf(&q6, "name", js("second"));
+    pf(&q6, "instructions", js("I."));
+    norm_q_case("nq09", jo(q6));
+    norm_q_case("nq10", obj1("type", js("score")));
+}
+
+fn norm_part_case(label: string, p: Json) {
+    let r: Json = tc_cl_normalize_part(&p);
+    ln(label, canon(&r));
+}
+
+fn cl_norm_part() {
+    norm_part_case("np01", obj3("type", js("text"), "text", js("hi"), "extra", ji(1)));
+    norm_part_case("np02", obj1("type", js("text")));
+    norm_part_case("np03", obj2("type", js("text"), "text", ji(5)));
+    norm_part_case("np04", json_part(obj1("a", ji(1))));
+    norm_part_case("np05", obj1("type", js("json")));
+    norm_part_case("np06", obj2("type", js("image"), "url", js("u")));
+    norm_part_case("np07", js("x"));
+    norm_part_case("np08", obj2("text", js("hi"), "type", js("text")));
+}
+
+fn cl_decode_1() {
+    cl_decode_case("e01", jn());
+    cl_decode_case("e02", js("x"));
+    cl_decode_case("e03", jo(fs0()));
+    let i1: Vec<JsonField> = fs0();
+    pf(&i1, "input", js("hello"));
+    pf(&i1, "questions", arr1(pred_q("bug")));
+    cl_decode_case("e04", jo(i1));
+    let i2: Vec<JsonField> = fs0();
+    pf(&i2, "input", ja(js0()));
+    pf(&i2, "questions", arr1(pred_q("bug")));
+    cl_decode_case("e05", jo(i2));
+    let i3: Vec<JsonField> = fs0();
+    pf(&i3, "input", arr2(text_part("a"), json_part(ji(3))));
+    pf(&i3, "questions", arr1(pred_q("bug")));
+    cl_decode_case("e06", jo(i3));
+    let i4: Vec<JsonField> = fs0();
+    pf(&i4, "input", arr2(text_part("a"), js("bad")));
+    pf(&i4, "questions", arr1(pred_q("bug")));
+    cl_decode_case("e07", jo(i4));
+    let i5: Vec<JsonField> = fs0();
+    pf(&i5, "input", text_part("solo"));
+    pf(&i5, "questions", arr1(pred_q("bug")));
+    cl_decode_case("e08", jo(i5));
+    let i6: Vec<JsonField> = fs0();
+    pf(&i6, "input", obj2("review", js("great"), "stars", ji(5)));
+    pf(&i6, "questions", arr1(pred_q("bug")));
+    cl_decode_case("e09", jo(i6));
+    let i7: Vec<JsonField> = fs0();
+    pf(&i7, "input", json_part(arr1(ji(1))));
+    pf(&i7, "questions", arr1(pred_q("bug")));
+    cl_decode_case("e10", jo(i7));
+}
+
+fn cl_decode_2() {
+    let i1: Vec<JsonField> = fs0();
+    pf(&i1, "input", ji(5));
+    pf(&i1, "questions", arr1(pred_q("bug")));
+    cl_decode_case("e11", jo(i1));
+    let i2: Vec<JsonField> = fs0();
+    pf(&i2, "input", jn());
+    pf(&i2, "questions", arr1(pred_q("bug")));
+    cl_decode_case("e12", jo(i2));
+    let i3: Vec<JsonField> = fs0();
+    pf(&i3, "input", js("x"));
+    cl_decode_case("e13", jo(i3));
+    let i4: Vec<JsonField> = fs0();
+    pf(&i4, "input", js("x"));
+    pf(&i4, "questions", ja(js0()));
+    cl_decode_case("e14", jo(i4));
+    let i5: Vec<JsonField> = fs0();
+    pf(&i5, "input", js("x"));
+    pf(&i5, "questions", js("nope"));
+    cl_decode_case("e15", jo(i5));
+    let i6: Vec<JsonField> = fs0();
+    pf(&i6, "input", js("x"));
+    pf(&i6, "questions", arr2(pred_q("ok"), obj1("type", js("rank"))));
+    cl_decode_case("e16", jo(i6));
+    let i7: Vec<JsonField> = fs0();
+    pf(&i7, "input", js("x"));
+    pf(&i7, "questions", arr1(pred_q("bug")));
+    pf(&i7, "model", js("prov/mod"));
+    cl_decode_case("e17", jo(i7));
+    let i8: Vec<JsonField> = fs0();
+    pf(&i8, "input", js("x"));
+    pf(&i8, "questions", arr1(pred_q("bug")));
+    pf(&i8, "model", ji(3));
+    cl_decode_case("e18", jo(i8));
+    let i9: Vec<JsonField> = fs0();
+    pf(&i9, "input", js("x"));
+    pf(&i9, "questions", arr1(obj1("type", js("rank"))));
+    pf(&i9, "model", ji(3));
+    cl_decode_case("e19", jo(i9));
+    let i10: Vec<JsonField> = fs0();
+    pf(&i10, "input", js("x"));
+    pf(&i10, "model", jb(true));
+    cl_decode_case("e20", jo(i10));
+}
+
+fn cl_decode_3() {
+    let i1: Vec<JsonField> = fs0();
+    pf(&i1, "input", ji(5));
+    pf(&i1, "model", ji(3));
+    cl_decode_case("e21", jo(i1));
+    let ch: Vec<JsonField> = fs0();
+    pf(&ch, "value", jf(2.0));
+    pf(&ch, "extra", js("e"));
+    let cq: Vec<JsonField> = fs0();
+    pf(&cq, "type", js("choice"));
+    pf(&cq, "name", js("tone"));
+    pf(&cq, "instructions", js("I."));
+    pf(&cq, "choices", arr2(jo(ch), obj1("value", js("b"))));
+    pf(&cq, "junk", ji(1));
+    let lv: Vec<JsonField> = fs0();
+    pf(&lv, "label", js("low"));
+    pf(&lv, "extra", ji(2));
+    let sq: Vec<JsonField> = fs0();
+    pf(&sq, "type", js("score"));
+    pf(&sq, "name", js("sev"));
+    pf(&sq, "instructions", js("I."));
+    pf(&sq, "levels", arr1(jo(lv)));
+    let i2: Vec<JsonField> = fs0();
+    pf(&i2, "input", arr1(obj3("type", js("text"), "text", js("body"), "extra", ji(7))));
+    pf(&i2, "questions", arr3(pred_q("bug"), jo(cq), jo(sq)));
+    pf(&i2, "model", js("p/m"));
+    cl_decode_case("e22", jo(i2));
+    let i3: Vec<JsonField> = fs0();
+    pf(&i3, "questions", arr1(pred_q("bug")));
+    pf(&i3, "model", ji(1));
+    cl_decode_case("e23", jo(i3));
+    let i4: Vec<JsonField> = fs0();
+    pf(&i4, "input", obj1("type", js("text")));
+    pf(&i4, "questions", arr1(pred_q("bug")));
+    cl_decode_case("e24", jo(i4));
+    let i5: Vec<JsonField> = fs0();
+    pf(&i5, "input", obj1("type", js("json")));
+    pf(&i5, "questions", arr1(pred_q("bug")));
+    cl_decode_case("e25", jo(i5));
+    cl_decode_case("e26", arr1(js("x")));
+    let i6: Vec<JsonField> = fs0();
+    pf(&i6, "input", js(""));
+    pf(&i6, "questions", arr1(pred_q("bug")));
+    cl_decode_case("e27", jo(i6));
+    let i7: Vec<JsonField> = fs0();
+    pf(&i7, "input", obj3("type", js("json"), "value", ji(5), "extra", ji(1)));
+    pf(&i7, "questions", arr1(pred_q("bug")));
+    cl_decode_case("e28", jo(i7));
+    let i8: Vec<JsonField> = fs0();
+    pf(&i8, "input", js("x"));
+    pf(&i8, "questions", arr1(pred_q("first")));
+    pf(&i8, "questions", arr1(pred_q("second")));
+    cl_decode_case("e29", jo(i8));
+    let i9: Vec<JsonField> = fs0();
+    pf(&i9, "input", js("x"));
+    pf(&i9, "questions", arr1(pred_q("bug")));
+    pf(&i9, "model", jn());
+    cl_decode_case("e30", jo(i9));
+}
+
+fn p_case(label: string, v: f64) {
+    ln(label, q(tc_cl_p(v)));
+}
+
+fn cl_p() {
+    p_case("pp01", 0.0);
+    p_case("pp02", 0.5);
+    p_case("pp03", 0.005);
+    p_case("pp04", 0.015);
+    p_case("pp05", 0.125);
+    p_case("pp06", 0.375);
+    p_case("pp07", 0.995);
+    p_case("pp08", 1.005);
+    p_case("pp09", 2.675);
+    p_case("pp10", 0.994);
+    p_case("pp11", 0.999);
+    p_case("pp12", 1.0);
+    p_case("pp13", -0.0);
+    p_case("pp14", -0.004);
+    p_case("pp15", -0.005);
+    p_case("pp16", 12.345);
+    p_case("pp17", 100.005);
+    p_case("pp18", 0.1);
+    p_case("pp19", 0.3333333333333333);
+    p_case("pp20", 0.6666666666666666);
+    p_case("pp21", 0.25);
+    p_case("pp22", 0.75);
+    p_case("pp23", 0.045);
+    p_case("pp24", 0.055);
+    p_case("pp25", 0.0049);
+    p_case("pp26", 999.995);
+    p_case("pp27", 1e20);
+    p_case("pp28", 9e18);
+    p_case("pp29", 4.6e18);
+    p_case("pp30", 1.0 / 0.0);
+    p_case("pp31", -1.0 / 0.0);
+    p_case("pp32", 0.0 / 0.0);
+    p_case("pp33", 0.9950000000000001);
+    p_case("pp34", 123456789.0);
+    p_case("pp35", 0.004999999999999999);
+    p_case("pp36", 2.5);
+    p_case("pp37", 0.015000000000000001);
+    p_case("pp38", 4503599627370496.0);
+    p_case("pp39", 4503599627370497.0);
+    p_case("pp40", 9007199254740992.0);
+    p_case("pp41", 90071992547409.92);
+    p_case("pp42", 1e17);
+    p_case("pp43", 5e18);
+    p_case("pp44", 0.575);
+    p_case("pp45", 1.0050000000000000266);
+}
+
+fn num_case(label: string, j: Json) {
+    ln(label, hex16(f64_to_bits(tc_cl_num(&j))));
+}
+
+fn label_case(label: string, j: Json) {
+    ln(label, q(tc_cl_label_of(&j)));
+}
+
+fn cl_num_label() {
+    num_case("nl01", ji(-3));
+    num_case("nl02", jf(2.5));
+    num_case("nl03", js("2.5"));
+    num_case("nl04", jn());
+    num_case("nl05", jb(true));
+    label_case("nl06", js("x"));
+    label_case("nl07", jb(true));
+    label_case("nl08", jb(false));
+    label_case("nl09", ji(-42));
+    label_case("nl10", jf(0.1));
+    label_case("nl11", jf(1e20));
+    label_case("nl12", jf(2.5));
+    label_case("nl13", jf(-0.0));
+    label_case("nl14", jf(1.0 / 0.0));
+    label_case("nl15", jf(0.0 / 0.0));
+    label_case("nl16", jf(5e-324));
+    label_case("nl17", jf(1234567.0));
+    label_case("nl18", jn());
+    label_case("nl19", arr1(ji(1)));
+    label_case("nl20", jo(fs0()));
+    label_case("nl21", jf(0.000012345));
+    label_case("nl22", jf(999999.5));
+}
+
+fn line_case(label: string, a: Json) {
+    ln(label, q(tc_cl_line(&a)));
+}
+
+fn prob_item(label: Json, p: Json) -> Json {
+    return obj2("label", label, "probability", p);
+}
+
+fn cl_line_1() {
+    let a1: Vec<JsonField> = fs0();
+    pf(&a1, "name", js("bug"));
+    pf(&a1, "type", js("error"));
+    pf(&a1, "reason", js("timeout"));
+    line_case("L01", jo(a1));
+    let a2: Vec<JsonField> = fs0();
+    pf(&a2, "name", js("bug"));
+    pf(&a2, "type", js("error"));
+    pf(&a2, "reason", js("timeout"));
+    pf(&a2, "message", js("slow"));
+    line_case("L02", jo(a2));
+    let a3: Vec<JsonField> = fs0();
+    pf(&a3, "name", js("bug"));
+    pf(&a3, "type", js("error"));
+    pf(&a3, "message", ji(5));
+    line_case("L03", jo(a3));
+    let a4: Vec<JsonField> = fs0();
+    pf(&a4, "type", js("error"));
+    line_case("L04", jo(a4));
+    let p1: Vec<JsonField> = fs0();
+    pf(&p1, "name", js("bug"));
+    pf(&p1, "type", js("predicate"));
+    pf(&p1, "probability", jf(0.5));
+    line_case("L05", jo(p1));
+    let p2: Vec<JsonField> = fs0();
+    pf(&p2, "name", js("bug"));
+    pf(&p2, "type", js("predicate"));
+    pf(&p2, "probability", jf(0.49));
+    line_case("L06", jo(p2));
+    let p3: Vec<JsonField> = fs0();
+    pf(&p3, "name", js("bug"));
+    pf(&p3, "type", js("predicate"));
+    pf(&p3, "probability", jf(0.99));
+    line_case("L07", jo(p3));
+    let p4: Vec<JsonField> = fs0();
+    pf(&p4, "name", js("bug"));
+    pf(&p4, "type", js("predicate"));
+    line_case("L08", jo(p4));
+    let p5: Vec<JsonField> = fs0();
+    pf(&p5, "name", js("bug"));
+    pf(&p5, "type", js("predicate"));
+    pf(&p5, "probability", js("0.9"));
+    line_case("L09", jo(p5));
+    let p6: Vec<JsonField> = fs0();
+    pf(&p6, "name", js("bug"));
+    pf(&p6, "type", js("predicate"));
+    pf(&p6, "probability", ji(1));
+    line_case("L10", jo(p6));
+    let p7: Vec<JsonField> = fs0();
+    pf(&p7, "name", js("bug"));
+    pf(&p7, "type", js("predicate"));
+    pf(&p7, "probability", jf(0.0 / 0.0));
+    line_case("L11", jo(p7));
+    let p8: Vec<JsonField> = fs0();
+    pf(&p8, "name", js("bug"));
+    pf(&p8, "type", js("predicate"));
+    pf(&p8, "probability", jf(1.0 / 0.0));
+    line_case("L12", jo(p8));
+    let p9: Vec<JsonField> = fs0();
+    pf(&p9, "name", js("bug"));
+    pf(&p9, "type", js("predicate"));
+    pf(&p9, "probability", jf(-0.2));
+    line_case("L13", jo(p9));
+    let p10: Vec<JsonField> = fs0();
+    pf(&p10, "name", js("bug"));
+    pf(&p10, "type", js("predicate"));
+    pf(&p10, "probability", jf(1.7));
+    line_case("L14", jo(p10));
+    line_case("L15", js("x"));
+    line_case("L16", jn());
+}
+
+fn cl_line_2() {
+    let c1: Vec<JsonField> = fs0();
+    pf(&c1, "name", js("tone"));
+    pf(&c1, "type", js("choice"));
+    pf(&c1, "probabilities", arr3(prob_item(js("neg"), jf(0.7)), prob_item(js("pos"), jf(0.2)), prob_item(js("neu"), jf(0.05))));
+    line_case("L17", jo(c1));
+    let c2: Vec<JsonField> = fs0();
+    pf(&c2, "name", js("tone"));
+    pf(&c2, "type", js("choice"));
+    pf(&c2, "probabilities", arr3(prob_item(js("a"), jf(0.4)), prob_item(js("b"), jf(0.4)), prob_item(js("c"), jf(0.2))));
+    line_case("L18", jo(c2));
+    let c3: Vec<JsonField> = fs0();
+    pf(&c3, "name", js("tone"));
+    pf(&c3, "type", js("choice"));
+    pf(&c3, "probabilities", arr3(prob_item(js("a"), jf(0.5)), prob_item(js("a"), jf(0.5)), prob_item(js("b"), jf(0.3))));
+    line_case("L19", jo(c3));
+    let c4: Vec<JsonField> = fs0();
+    pf(&c4, "name", js("tone"));
+    pf(&c4, "type", js("choice"));
+    pf(&c4, "probabilities", arr3(prob_item(js("a"), jf(0.6)), prob_item(js("b"), jf(0.1)), prob_item(js("c"), jf(0.0999))));
+    line_case("L20", jo(c4));
+    let c5: Vec<JsonField> = fs0();
+    pf(&c5, "name", js("tone"));
+    pf(&c5, "type", js("choice"));
+    pf(&c5, "probabilities", arr3(prob_item(js("a"), jf(0.3)), prob_item(js("b"), jf(0.5)), prob_item(js("c"), jf(0.45))));
+    line_case("L21", jo(c5));
+    let c6: Vec<JsonField> = fs0();
+    pf(&c6, "name", js("tone"));
+    pf(&c6, "type", js("choice"));
+    pf(&c6, "probabilities", arr2(obj2("value", ji(7), "probability", jf(0.8)), obj2("value", jb(true), "probability", jf(0.15))));
+    line_case("L22", jo(c6));
+    let c7: Vec<JsonField> = fs0();
+    pf(&c7, "name", js("tone"));
+    pf(&c7, "type", js("choice"));
+    pf(&c7, "probabilities", arr3(prob_item(jf(2.5), jf(0.9)), js("junk"), obj1("label", js("nopro"))));
+    line_case("L23", jo(c7));
+    let c8: Vec<JsonField> = fs0();
+    pf(&c8, "name", js("tone"));
+    pf(&c8, "type", js("choice"));
+    pf(&c8, "choice", js("neg"));
+    pf(&c8, "confidence", jf(0.83));
+    line_case("L24", jo(c8));
+    let c9: Vec<JsonField> = fs0();
+    pf(&c9, "name", js("sev"));
+    pf(&c9, "type", js("score"));
+    pf(&c9, "score", js("high"));
+    pf(&c9, "confidence", jf(0.4));
+    line_case("L25", jo(c9));
+    let c10: Vec<JsonField> = fs0();
+    pf(&c10, "name", js("sev"));
+    pf(&c10, "type", js("weird"));
+    pf(&c10, "score", js("mid"));
+    pf(&c10, "choice", js("neg"));
+    pf(&c10, "confidence", ji(1));
+    line_case("L26", jo(c10));
+}
+
+fn cl_line_3() {
+    let c1: Vec<JsonField> = fs0();
+    pf(&c1, "name", js("tone"));
+    pf(&c1, "type", js("choice"));
+    pf(&c1, "probabilities", js("nope"));
+    pf(&c1, "choice", js("pos"));
+    pf(&c1, "confidence", jf(0.25));
+    line_case("L27", jo(c1));
+    let c2: Vec<JsonField> = fs0();
+    pf(&c2, "name", js("tone"));
+    pf(&c2, "type", js("choice"));
+    pf(&c2, "probabilities", ja(js0()));
+    pf(&c2, "choice", ji(3));
+    line_case("L28", jo(c2));
+    let c3: Vec<JsonField> = fs0();
+    pf(&c3, "name", js("tone"));
+    pf(&c3, "type", js("choice"));
+    pf(&c3, "probabilities", arr3(prob_item(js("a"), jf(0.0 / 0.0)), prob_item(js("b"), jf(0.5)), prob_item(js("c"), jf(0.3))));
+    line_case("L29", jo(c3));
+    let c4: Vec<JsonField> = fs0();
+    pf(&c4, "name", js("tone"));
+    pf(&c4, "type", js("choice"));
+    pf(&c4, "probabilities", arr3(prob_item(js("a"), jf(0.5)), prob_item(js("b"), jf(0.0 / 0.0)), prob_item(js("c"), jf(0.3))));
+    line_case("L30", jo(c4));
+    let c5: Vec<JsonField> = fs0();
+    pf(&c5, "name", js("tone"));
+    pf(&c5, "type", js("choice"));
+    pf(&c5, "probabilities", arr2(prob_item(js("a"), jf(-0.0)), prob_item(js("b"), jf(0.0))));
+    line_case("L31", jo(c5));
+    let c6: Vec<JsonField> = fs0();
+    pf(&c6, "name", ji(9));
+    pf(&c6, "type", js("choice"));
+    pf(&c6, "choice", js("x"));
+    pf(&c6, "confidence", jf(0.5));
+    line_case("L32", jo(c6));
+    let c7: Vec<JsonField> = fs0();
+    pf(&c7, "name", js("tone"));
+    pf(&c7, "probabilities", arr1(prob_item(js("a"), jf(1.0))));
+    line_case("L33", jo(c7));
+    let c8: Vec<JsonField> = fs0();
+    pf(&c8, "name", js("sev"));
+    pf(&c8, "type", js("score"));
+    pf(&c8, "probabilities", arr3(prob_item(js("low"), jf(0.2)), prob_item(js("mid"), jf(0.2)), prob_item(js("high"), jf(0.2))));
+    line_case("L34", jo(c8));
+    let c9: Vec<JsonField> = fs0();
+    pf(&c9, "name", js("tone"));
+    pf(&c9, "type", js("choice"));
+    pf(&c9, "probabilities", arr3(prob_item(js("a"), jf(0.9)), prob_item(js("b"), jf(0.2)), prob_item(js("c"), jf(0.2))));
+    line_case("L35", jo(c9));
+    let c10: Vec<JsonField> = fs0();
+    pf(&c10, "name", js("tone"));
+    pf(&c10, "type", js("choice"));
+    pf(&c10, "probabilities", arr2(prob_item(js("a"), jf(1e20)), prob_item(js("b"), jf(0.5))));
+    line_case("L36", jo(c10));
+    let c11: Vec<JsonField> = fs0();
+    pf(&c11, "name", js("tone"));
+    pf(&c11, "type", js("choice"));
+    let probs: Vec<Json> = js0();
+    pj(&probs, prob_item(js("b"), jf(0.2)));
+    pj(&probs, prob_item(js("c"), jf(0.2)));
+    pj(&probs, prob_item(js("d"), jf(0.2)));
+    pj(&probs, prob_item(js("a"), jf(0.9)));
+    pf(&c11, "probabilities", ja(probs));
+    line_case("L37", jo(c11));
+    let c12: Vec<JsonField> = fs0();
+    pf(&c12, "name", js("bug"));
+    pf(&c12, "type", js("predicate"));
+    pf(&c12, "probability", jf(0.005));
+    line_case("L38", jo(c12));
+    let c13: Vec<JsonField> = fs0();
+    pf(&c13, "name", js("tone"));
+    pf(&c13, "type", js("choice"));
+    pf(&c13, "probabilities", arr1(prob_item(js("a"), jf(0.995))));
+    line_case("L39", jo(c13));
+}
+
+fn cl_output() {
+    let a1: Vec<JsonField> = fs0();
+    pf(&a1, "name", js("bug"));
+    pf(&a1, "type", js("predicate"));
+    pf(&a1, "probability", jf(0.9));
+    let a2: Vec<JsonField> = fs0();
+    pf(&a2, "type", js("predicate"));
+    pf(&a2, "probability", jf(0.1));
+    let a3: Vec<JsonField> = fs0();
+    pf(&a3, "name", ji(5));
+    pf(&a3, "type", js("score"));
+    let a4: Vec<JsonField> = fs0();
+    pf(&a4, "name", js("bug"));
+    pf(&a4, "type", js("choice"));
+    pf(&a4, "name", js("dupe"));
+    let answers: Vec<Json> = js0();
+    pj(&answers, jo(a1));
+    pj(&answers, jo(a2));
+    pj(&answers, jo(a3));
+    pj(&answers, js("junk"));
+    pj(&answers, jo(a4));
+    let out1: Json = tc_cl_output_of_answers(&answers);
+    ln("o01", canon(&out1));
+    let empty: Vec<Json> = js0();
+    let out2: Json = tc_cl_output_of_answers(&empty);
+    ln("o02", canon(&out2));
+    let b1: Vec<JsonField> = fs0();
+    pf(&b1, "name", js("only"));
+    let one: Vec<Json> = js0();
+    pj(&one, jo(b1));
+    let out3: Json = tc_cl_output_of_answers(&one);
+    ln("o03", canon(&out3));
+    let b2: Vec<JsonField> = fs0();
+    pf(&b2, "name", js(""));
+    pf(&b2, "type", js("score"));
+    let one2: Vec<Json> = js0();
+    pj(&one2, jo(b2));
+    let out4: Json = tc_cl_output_of_answers(&one2);
+    ln("o04", canon(&out4));
+}
