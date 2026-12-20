@@ -1,0 +1,666 @@
+// Differential harness for http_engine: mirrors
+// http_engine_oracle.ml case for case. Process cases run the
+// SLA spawn/collect/streaming model against scripted host facts
+// (HeHost/HeIo) that mirror the oracle's /bin/sh children:
+// same stdout bytes, stderr text, exit status and deadline
+// arithmetic. EINTR/EAGAIN/read-error steps are implemented in
+// the model but not differentially pinned (the oracle cannot
+// produce them deterministically).
+@import "../src/http_engine.sla"
+
+fn h_show(label: Str, value: Str) {
+    str_println(str_cat(str_cat(he_s("== "), label), he_s(" ==")));
+    str_println(value);
+    str_println(he_s("--"));
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return he_s("true"); };
+    return he_s("false");
+}
+
+fn h_show_status(status: &HeStatus) -> Str {
+    if status.kind == 0 { return str_cat(he_s("exited:"), he_of_i64(status.code)); };
+    if status.kind == 1 { return str_cat(he_s("signaled:"), he_of_i64(status.code)); };
+    return str_cat(he_s("stopped:"), he_of_i64(status.code));
+}
+
+fn h_show_headers(headers: &Vec<HeHeader>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        parts.push(he_cat3(headers[i].name, he_s("="), headers[i].value));
+        i = i + 1;
+    }
+    return he_join(he_s(","), &parts);
+}
+
+fn h_show_split(label: Str, raw: Str) {
+    let result: HeSplitResult = he_split_head(raw);
+    let text: Str = he_s("none");
+    if result.kind == 2 {
+        text = he_s("raised");
+    } else if result.kind == 1 {
+        text = he_cat5(he_of_i64(result.split.code), he_s("|"), h_show_headers(&result.split.headers), he_s("|"), result.split.body);
+    };
+    h_show(label, text);
+}
+
+fn h_show_parse_head(label: Str, raw: Str) {
+    let parsed: HeParseHead = he_parse_head(raw);
+    let text: Str = he_s("none");
+    if parsed.kind == 2 {
+        text = str_cat(he_s("interim:"), parsed.rest);
+    } else if parsed.kind == 3 {
+        text = str_cat(he_s("bad:"), parsed.bad_line);
+    } else if parsed.kind == 1 {
+        text = he_cat5(he_s("head:"), he_of_i64(parsed.head.status), he_s("|"), parsed.head.reason, he_s("|"));
+        text = he_cat5(text, h_show_headers(&parsed.head.headers), he_s("|"), parsed.head.prefix, he_s(""));
+    };
+    h_show(label, text);
+}
+
+fn h_show_collected(label: Str, c: HeCollected) {
+    h_show(str_cat(label, he_s("-raw")), c.raw);
+    h_show(str_cat(label, he_s("-stderr")), c.stderr);
+    h_show(str_cat(label, he_s("-status")), h_show_status(&c.status));
+    h_show(str_cat(label, he_s("-exit")), he_of_i64(he_exit_code(&c.status)));
+    h_show(str_cat(label, he_s("-timed-out")), h_bool(c.timed_out));
+    h_show(str_cat(label, he_s("-too-large")), h_bool(c.too_large));
+    let engine: Str = he_s("curl");
+    if c.engine.is_sqrequest { engine = he_s("sqrequest"); };
+    h_show(str_cat(label, he_s("-engine")), engine);
+}
+
+fn h_collected_copy(c: &HeCollected) -> HeCollected {
+    return HeCollected { raw: c.raw, stderr: c.stderr, status: HeStatus { kind: c.status.kind, code: c.status.code }, timed_out: c.timed_out, too_large: c.too_large, engine: HeEngine { is_sqrequest: c.engine.is_sqrequest, path: c.engine.path }, killed: c.killed };
+}
+
+fn h_show_head_result(label: Str, r: &HeReadHeadResult) {
+    let text: Str = str_empty();
+    if r.ok {
+        text = he_cat5(he_s("head:"), he_of_i64(r.head.status), he_s("|"), r.head.reason, he_s("|"));
+        text = he_cat5(text, h_show_headers(&r.head.headers), he_s("|"), r.head.prefix, he_s(""));
+    } else if r.error.kind == 0 {
+        text = he_s("error:timeout");
+    } else {
+        text = str_cat(he_s("error:eof:"), r.error.message);
+    };
+    h_show(label, text);
+}
+
+fn h_show_chunk(label: Str, r: &HeReadChunkResult) {
+    let text: Str = he_s("none");
+    if r.kind == 0 { text = str_cat(he_s("some:"), r.data); };
+    if r.kind == 2 { text = he_s("error:timeout"); };
+    h_show(label, text);
+}
+
+fn h_headers0() -> Vec<HeHeader> {
+    return Vec::new();
+}
+
+fn h_header_push(list: Vec<HeHeader>, name: Str, value: Str) -> Vec<HeHeader> {
+    list.push(HeHeader { name: name, value: value });
+    return list;
+}
+
+fn h_part_ints() {
+    h_show_int(0, he_s("0"));
+    h_show_int(1, he_s("-0"));
+    h_show_int(2, he_s("+0"));
+    h_show_int(3, he_s("007"));
+    h_show_int(4, he_s("0x10"));
+    h_show_int(5, he_s("0XFF"));
+    h_show_int(6, he_s("0o17"));
+    h_show_int(7, he_s("0O17"));
+    h_show_int(8, he_s("0b101"));
+    h_show_int(9, he_s("0B101"));
+    h_show_int(10, he_s("1_000"));
+    h_show_int(11, he_s("1_"));
+    h_show_int(12, he_s("_1"));
+    h_show_int(13, he_s("0x_1"));
+    h_show_int(14, he_s("0x1_"));
+    h_show_int(15, he_s("0x1_0"));
+    h_show_int(16, he_s(" 1"));
+    h_show_int(17, he_s("1 "));
+    h_show_int(18, he_s("+ 1"));
+    h_show_int(19, he_s("-"));
+    h_show_int(20, he_s("0x"));
+    h_show_int(21, he_s("0b2"));
+    h_show_int(22, he_s("0o8"));
+    h_show_int(23, he_s("4611686018427387903"));
+    h_show_int(24, he_s("4611686018427387904"));
+    h_show_int(25, he_s("-4611686018427387904"));
+    h_show_int(26, he_s("-4611686018427387905"));
+    h_show_int(27, he_s("0x3FFFFFFFFFFFFFFF"));
+    h_show_int(28, he_s("0x4000000000000000"));
+    h_show_int(29, he_s("-0x4000000000000000"));
+    h_show_int(30, he_s("18446744073709551615"));
+    h_show_int(31, he_s("1e3"));
+    h_show_int(32, he_s("0xG"));
+    h_show_int(33, he_s("00x10"));
+    h_show_int(34, he_s("2_00"));
+    h_show_int(35, he_s("200_"));
+    h_show_int(36, he_s("-5"));
+    h_show_int(37, he_s("+200"));
+    h_show_int(38, he_s("0xC8"));
+    h_show_int(39, he_s("0xFFFFFFFFFFFFFFFF"));
+    h_show_int(40, he_s("0x8000000000000000"));
+}
+
+fn h_show_int(idx: i64, s: Str) {
+    let parsed: Option<i64> = he_int_of_string_opt(s);
+    let text: Str = he_s("none");
+    match parsed {
+        Some(n) => { text = he_of_i64(n); },
+        None => {}
+    }
+    h_show(str_cat(he_s("int-"), he_of_i64(idx)), text);
+}
+
+fn h_bytes_of(list: Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        out.push(list[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_i64s1(a: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_i64s2(a: i64, b: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+fn h_i64s3(a: i64, b: i64, c: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    return out;
+}
+
+fn h_part_pure() {
+    h_show(he_s("esc-0"), he_curl_escape(he_s("plain")));
+    h_show(he_s("esc-1"), he_curl_escape(he_s("say \"hi\"")));
+    h_show(he_s("esc-2"), he_curl_escape(he_s("back\\slash")));
+    h_show(he_s("esc-3"), he_curl_escape(he_s("line1\nline2")));
+    h_show(he_s("esc-4"), he_curl_escape(he_s("car\rriage")));
+    h_show(he_s("esc-5"), he_curl_escape(he_s("tab\there")));
+    h_show(he_s("esc-6"), he_curl_escape(he_s("")));
+    h_show(he_s("esc-7"), he_curl_escape(he_s("a\"b\\c\nd\re")));
+    h_show(he_s("esc-8"), he_curl_escape(h_bytes_of(h_i64s3(1, 31, 127))));
+    h_show(he_s("esc-9"), he_curl_escape(str_cat(he_s("caf"), h_bytes_of(h_i64s2(195, 169)))));
+    let cfg0: Vec<HeHeader> = h_headers0();
+    h_show(he_s("cfg-0"), he_curl_config(&cfg0));
+    let cfg1: Vec<HeHeader> = h_header_push(h_headers0(), he_s("A"), he_s("1"));
+    h_show(he_s("cfg-1"), he_curl_config(&cfg1));
+    let cfg2: Vec<HeHeader> = h_headers0();
+    cfg2 = h_header_push(cfg2, he_s("X-A"), he_s("v \"q\" \\ \n"));
+    cfg2 = h_header_push(cfg2, he_s("B"), he_s("2"));
+    cfg2 = h_header_push(cfg2, he_s("We\"ird"), he_s("x"));
+    h_show(he_s("cfg-2"), he_curl_config(&cfg2));
+    h_show_sqh(he_s("sqh-0"), h_headers0());
+    let sqh1: Vec<HeHeader> = h_headers0();
+    sqh1 = h_header_push(sqh1, he_s("Content-Length"), he_s("5"));
+    sqh1 = h_header_push(sqh1, he_s("CONTENT-LENGTH"), he_s("6"));
+    sqh1 = h_header_push(sqh1, he_s("content-length "), he_s("7"));
+    sqh1 = h_header_push(sqh1, he_s("X-A"), he_s("b"));
+    h_show_sqh(he_s("sqh-1"), sqh1);
+    let sqh2: Vec<HeHeader> = h_headers0();
+    sqh2 = h_header_push(sqh2, he_s("Expect"), he_s(""));
+    sqh2 = h_header_push(sqh2, he_s("expect"), he_s("  "));
+    sqh2 = h_header_push(sqh2, he_s("EXPECT"), he_s("100-continue"));
+    sqh2 = h_header_push(sqh2, he_s("Expect"), he_s("\t"));
+    h_show_sqh(he_s("sqh-2"), sqh2);
+    let sqh3: Vec<HeHeader> = h_headers0();
+    sqh3 = h_header_push(sqh3, he_s("X-A"), he_s("1"));
+    sqh3 = h_header_push(sqh3, he_s("X-A"), he_s("2"));
+    sqh3 = h_header_push(sqh3, he_s("Accept"), he_s("*/*"));
+    h_show_sqh(he_s("sqh-3"), sqh3);
+    h_show(he_s("jesc-0"), he_sq_json_escape(he_s("plain")));
+    h_show(he_s("jesc-1"), he_sq_json_escape(he_s("a\"b")));
+    h_show(he_s("jesc-2"), he_sq_json_escape(he_s("a\\b")));
+    h_show(he_s("jesc-3"), he_sq_json_escape(he_s("a\nb\rc\td")));
+    h_show(he_s("jesc-4"), he_sq_json_escape(h_bytes_of(h_i64s3(0, 1, 31))));
+    h_show(he_s("jesc-5"), he_sq_json_escape(h_bytes_of(h_i64s3(127, 128, 255))));
+    h_show(he_s("jesc-6"), he_sq_json_escape(he_s("")));
+    let meta0: Vec<HeHeader> = h_headers0();
+    h_show(he_s("meta-0"), he_sq_meta(he_s("GET"), he_s("https://x.test/a"), &meta0, 0));
+    let meta1: Vec<HeHeader> = h_headers0();
+    meta1 = h_header_push(meta1, he_s("Content-Type"), he_s("text/plain"));
+    meta1 = h_header_push(meta1, he_s("Content-Length"), he_s("9"));
+    meta1 = h_header_push(meta1, he_s("Expect"), he_s(""));
+    h_show(he_s("meta-1"), he_sq_meta(he_s("POST"), he_s("https://x.test/a?b=\"c\""), &meta1, 3));
+    let meta2: Vec<HeHeader> = h_headers0();
+    meta2 = h_header_push(meta2, he_s("X-A"), he_s("1"));
+    meta2 = h_header_push(meta2, he_s("X-A"), he_s("2"));
+    h_show(he_s("meta-2"), he_sq_meta(he_s("PUT"), he_s("https://x.test/\n"), &meta2, -1));
+    h_show_exit(0, 0, 0);
+    h_show_exit(1, 0, 3);
+    h_show_exit(2, 0, 255);
+    h_show_exit(3, 1, 9);
+    h_show_exit(4, 1, 15);
+    h_show_exit(5, 2, 19);
+}
+
+fn h_show_sqh(label: Str, headers: Vec<HeHeader>) {
+    let filtered: Vec<HeHeader> = he_sq_headers(&headers);
+    h_show(label, h_show_headers(&filtered));
+}
+
+fn h_show_exit(idx: i64, kind: i64, code: i64) {
+    let status: HeStatus = HeStatus { kind: kind, code: code };
+    h_show(str_cat(he_s("exit-"), he_of_i64(idx)), he_of_i64(he_exit_code(&status)));
+}
+
+fn h_raw(idx: i64) -> Str {
+    if idx == 0 { return he_s("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-A:  b \r\n\r\nBODY"); };
+    if idx == 1 { return he_s("HTTP/1.1 404 Not Found\nX-A: b\n\nnope"); };
+    if idx == 2 { return he_s("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\nB"); };
+    if idx == 3 { return he_s("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nHTTP/1.1 200 OK\r\n\r\nB"); };
+    if idx == 4 { return he_s("HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 301 Moved\r\nLocation: /x\r\n\r\n"); };
+    if idx == 5 { return he_s("HTTP/1.1 200 CONNECTION ESTABLISHED\r\n\r\nHTTP/1.1 200 OK\r\n\r\nB"); };
+    if idx == 6 { return he_s("HTTP/1.1 200 Connection established-ish\r\n\r\nB"); };
+    if idx == 7 { return he_s("HTTP/1.1 200 OK\r\nX-A: b"); };
+    if idx == 8 { return he_s(""); };
+    if idx == 9 { return he_s("\r\n\r\n"); };
+    if idx == 10 { return he_s("HTTP/1.1 abc OK\r\n\r\n"); };
+    if idx == 11 { return he_s("HTTP/1.1 0xC8 OK\r\n\r\nB"); };
+    if idx == 12 { return he_s("HTTP/1.1 +200 OK\r\n\r\nB"); };
+    if idx == 13 { return he_s("HTTP/1.1 2_00 OK\r\n\r\nB"); };
+    if idx == 14 { return he_s("HTTP/1.1 200_ OK\r\n\r\nB"); };
+    if idx == 15 { return he_s("HTTP/1.1 99999999999999999999 OK\r\n\r\nB"); };
+    if idx == 16 { return he_s("HTTP/1.1  200 OK\r\n\r\nB"); };
+    if idx == 17 { return he_s("HTTP/1.1 204\r\n\r\n"); };
+    if idx == 18 { return he_s("HTTP/1.1 200 OK\r\nGarbageLine\r\nX-A: b\r\n\r\nB"); };
+    if idx == 19 { return he_s("HTTP/1.1 200 OK\r\nX-Empty:\r\nX-A: b:c\r\n X-B : d \r\n\r\nB"); };
+    if idx == 20 { return he_s("HTTP/1.1 200 OK\r\nX-A: 1\r\nX-A: 2\r\n\r\nB"); };
+    if idx == 21 { return he_s("HTTP/1.1 99 Weird\r\n\r\nB"); };
+    if idx == 22 { return he_s("HTTP/1.1 600 Strange\r\n\r\nB"); };
+    if idx == 23 { return he_s("HTTP/1.1 200 OK\r\n\r\nB\r\n\r\nC"); };
+    if idx == 24 { return he_s("HTTP/1.1 200 OK\nX-A: b\n\nB\n\nC"); };
+    if idx == 25 { return he_s("HTTP/1.1 200 OK\r\nX-A: b\n\nB"); };
+    if idx == 26 { return he_s("HTTP/1.1 -5 Neg\r\n\r\nB"); };
+    if idx == 27 { return he_s("HTTP/1.1 404 Not Found Here\r\n\r\n"); };
+    if idx == 28 { return he_s("GARBAGE\r\n\r\n"); };
+    if idx == 29 { return he_s("HTTP/1.1 200"); };
+    if idx == 30 { return he_s("HTTP/1.1 100 Continue\r\n\r\nREST"); };
+    if idx == 31 { return str_cat(he_s("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"), h_repeat_b(100)); };
+    return str_cat(he_s("HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 301 Moved\r\nLocation: /x\r\n\r\n"), h_repeat_c(100));
+}
+
+fn h_part_heads() {
+    let i: i64 = 0;
+    while i < 33 {
+        h_show_split(str_cat(he_s("split-"), he_of_i64(i)), h_raw(i));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 33 {
+        h_show_parse_head(str_cat(he_s("phead-"), he_of_i64(i)), h_raw(i));
+        i = i + 1;
+    }
+}
+
+fn h_show_resolve(label: Str, curl_path: Str, transport: Option<Str>, found: Option<Str>) {
+    let engine: HeEngine = he_resolve(curl_path, transport, found);
+    let text: Str = he_s("curl");
+    if engine.is_sqrequest {
+        if str_equal(engine.path, he_s("/fake/sqrequest")) {
+            text = he_s("sqrequest:script");
+        } else {
+            text = str_cat(he_s("sqrequest:"), engine.path);
+        };
+    };
+    h_show(label, text);
+}
+
+fn h_part_resolve() {
+    h_show_resolve(he_s("resolve-0"), he_s("/usr/bin/curl"), Some(he_s("sqrequest")), Some(he_s("/fake/sqrequest")));
+    h_show_resolve(he_s("resolve-1"), he_s("curl"), Some(he_s("curl")), Some(he_s("/fake/sqrequest")));
+    h_show_resolve(he_s("resolve-2"), he_s("curl"), Some(he_s(" CURL ")), Some(he_s("/fake/sqrequest")));
+    h_show_resolve(he_s("resolve-3"), he_s("curl"), Some(he_s("sqrequest")), Some(he_s("/fake/sqrequest")));
+    h_show_resolve(he_s("resolve-4"), he_s("curl"), Some(he_s("sqrequest")), None);
+    h_show_resolve(he_s("resolve-5"), he_s("curl"), Some(he_s("")), Some(he_s("/fake/sqrequest")));
+    h_show_resolve(he_s("resolve-6"), he_s("curl"), Some(he_s("bogus")), None);
+    h_show_resolve(he_s("resolve-7"), he_s("curl"), Some(he_s("SqRequest")), Some(he_s("/fake/sqrequest")));
+}
+
+// ---------- host / io builders ----------
+
+fn h_strs0() -> Vec<Str> {
+    return Vec::new();
+}
+
+fn h_str_push(list: Vec<Str>, s: Str) -> Vec<Str> {
+    list.push(s);
+    return list;
+}
+
+fn h_host() -> HeHost {
+    return HeHost {
+        transport_env: None,
+        sqrequest_found: None,
+        config_fd: 7,
+        head_fd: 9,
+        spawn_error: None,
+        pid: 4242,
+        argv_template: h_str_push(h_str_push(h_str_push(h_strs0(), he_s("/bin/sh")), he_s("-c")), he_s("printf spawned")),
+    };
+}
+
+fn h_step_data(data: Str) -> HeIoStep {
+    return HeIoStep { select_kind: 0, read_kind: 0, data: data, err_msg: str_empty() };
+}
+
+fn h_step_eof() -> HeIoStep {
+    return HeIoStep { select_kind: 0, read_kind: 1, data: str_empty(), err_msg: str_empty() };
+}
+
+fn h_step_empty() -> HeIoStep {
+    return HeIoStep { select_kind: 1, read_kind: 0, data: str_empty(), err_msg: str_empty() };
+}
+
+fn h_steps0() -> Vec<HeIoStep> {
+    return Vec::new();
+}
+
+fn h_step_push(list: Vec<HeIoStep>, step: HeIoStep) -> Vec<HeIoStep> {
+    list.push(step);
+    return list;
+}
+
+fn h_status_exited(code: i64) -> HeStatus {
+    return HeStatus { kind: 0, code: code };
+}
+
+fn h_status_signaled(code: i64) -> HeStatus {
+    return HeStatus { kind: 1, code: code };
+}
+
+fn h_io(out_steps: Vec<HeIoStep>, status: HeStatus, stderr: Str) -> HeIo {
+    return HeIo { out_steps: out_steps, head_steps: h_steps0(), clock_ms: Vec::new(), status: status, stderr: stderr, stderr_fail: false };
+}
+
+fn h_io_clock(out_steps: Vec<HeIoStep>, clock: Vec<i64>, status: HeStatus) -> HeIo {
+    return HeIo { out_steps: out_steps, head_steps: h_steps0(), clock_ms: clock, status: status, stderr: str_empty(), stderr_fail: false };
+}
+
+fn h_clock1(a: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_clock3(a: i64, b: i64, c: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    return out;
+}
+
+fn h_spawn_sh(host: &HeHost, stdin_text: Option<Str>, body: Option<Str>) -> Result<HeSpawned, Str> {
+    return he_spawn(host, he_s("/bin/sh"), stdin_text, he_s("GET"), he_s("https://example.test/"), h_headers0(), body, 0);
+}
+
+fn h_must_spawn(result: Result<HeSpawned, Str>, label: Str) -> HeSpawned {
+    let spawned: HeSpawned = HeSpawned { pid: 0, engine: he_engine_curl(), program: str_empty(), args: Vec::new(), config_text: str_empty(), stdin_payload: str_empty(), config_path: str_empty(), head_path: str_empty(), separate_head: false };
+    match result {
+        Ok(s) => { spawned = s; },
+        Err(e) => { h_show(label, str_cat(he_s("spawn-error:"), e)); }
+    }
+    return spawned;
+}
+
+fn h_collect_sh(label: Str, deadline: Option<i64>, cap: Option<i64>, stdin_text: Option<Str>, body: Option<Str>, io: HeIo) {
+    let host: HeHost = h_host();
+    let spawned: HeSpawned = h_must_spawn(h_spawn_sh(&host, stdin_text, body), label);
+    let collected: HeCollected = he_collect(&spawned, deadline, cap, io);
+    h_show_collected(label, collected);
+}
+
+fn h_repeat_b(n: i64) -> Str {
+    let out: Str = he_s("B");
+    let size: i64 = 1;
+    while size * 2 <= n {
+        out = str_cat(out, out);
+        size = size * 2;
+    }
+    while size < n {
+        out = str_cat(out, he_s("B"));
+        size = size + 1;
+    }
+    return out;
+}
+
+fn h_repeat_c(n: i64) -> Str {
+    let out: Str = he_s("C");
+    let size: i64 = 1;
+    while size * 2 <= n {
+        out = str_cat(out, out);
+        size = size * 2;
+    }
+    while size < n {
+        out = str_cat(out, he_s("C"));
+        size = size + 1;
+    }
+    return out;
+}
+
+fn h_repeat_a(n: i64) -> Str {
+    let out: Str = he_s("a");
+    let size: i64 = 1;
+    while size * 2 <= n {
+        out = str_cat(out, out);
+        size = size * 2;
+    }
+    while size < n {
+        out = str_cat(out, he_s("a"));
+        size = size + 1;
+    }
+    return out;
+}
+
+fn h_part_spawn() {
+    let host: HeHost = h_host();
+    let spawned0: HeSpawned = h_must_spawn(h_spawn_sh(&host, None, Some(he_s("payload"))), he_s("spawn-0"));
+    h_show(he_s("spawn-0-config"), he_s("/dev/fd/N"));
+    h_show(he_s("spawn-0-head"), spawned0.head_path);
+    let steps0: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("spawned"))), h_step_eof());
+    h_show_collected(he_s("spawn-0"), he_collect(&spawned0, None, None, h_io(steps0, h_status_exited(0), he_s(""))));
+    let spawned1: HeSpawned = h_must_spawn(he_spawn_stream(&host, he_s("/bin/sh"), None, he_s("GET"), he_s("https://x.test/"), h_headers0(), None, 0), he_s("spawn-1"));
+    h_show(he_s("spawn-1-config"), he_s("/dev/fd/N"));
+    h_show(he_s("spawn-1-head"), he_s("/dev/fd/N"));
+    let steps1: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("spawned"))), h_step_eof());
+    h_show_collected(he_s("spawn-1"), he_collect(&spawned1, None, None, h_io(steps1, h_status_exited(0), he_s(""))));
+    let host2: HeHost = h_host();
+    host2.spawn_error = Some(he_s("No such file or directory"));
+    h_show_spawn_error(he_s("spawn-2"), he_spawn(&host2, he_s("/nonexistent/opencode-curl-xyz"), None, he_s("GET"), he_s("https://x.test/"), h_headers0(), None, 0));
+    let host3: HeHost = h_host();
+    host3.spawn_error = Some(he_s("Permission denied"));
+    h_show_spawn_error(he_s("spawn-3"), he_spawn(&host3, he_s("/tmp"), None, he_s("GET"), he_s("https://x.test/"), h_headers0(), None, 0));
+    let headers4: Vec<HeHeader> = h_headers0();
+    headers4 = h_header_push(headers4, he_s("X-A"), he_s("b \"q\""));
+    headers4 = h_header_push(headers4, he_s("Content-Type"), he_s("text/plain"));
+    let spawned4: HeSpawned = h_must_spawn(he_spawn(&host, he_s("/bin/sh"), None, he_s("POST"), he_s("https://x.test/"), headers4, None, 0), he_s("spawn-4"));
+    let steps4: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(spawned4.config_text)), h_step_eof());
+    h_show_collected(he_s("spawn-4"), he_collect(&spawned4, None, None, h_io(steps4, h_status_exited(0), he_s(""))));
+    let host5: HeHost = h_host();
+    host5.sqrequest_found = Some(he_s("/fake/sqrequest"));
+    host5.transport_env = Some(he_s(""));
+    let headers5: Vec<HeHeader> = h_headers0();
+    headers5 = h_header_push(headers5, he_s("Content-Type"), he_s("text/plain"));
+    headers5 = h_header_push(headers5, he_s("Content-Length"), he_s("999"));
+    headers5 = h_header_push(headers5, he_s("Expect"), he_s(""));
+    let spawned5: HeSpawned = h_must_spawn(he_spawn(&host5, he_s("curl"), None, he_s("POST"), he_s("https://x.test/a"), headers5, Some(he_s("BODY")), 3), he_s("spawn-5"));
+    let steps5: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(str_cat(he_s("argv:--curl-compat\n"), spawned5.stdin_payload))), h_step_eof());
+    h_show_collected(he_s("spawn-5"), he_collect(&spawned5, None, None, h_io(steps5, h_status_exited(0), he_s(""))));
+}
+
+fn h_show_spawn_error(label: Str, result: Result<HeSpawned, Str>) {
+    match result {
+        Ok(_) => { h_show(label, he_s("ok")); },
+        Err(e) => { h_show(label, str_cat(he_s("error:"), e)); }
+    }
+}
+
+fn h_part_collect() {
+    let steps0: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"))), h_step_eof());
+    h_collect_sh(he_s("collect-0"), None, None, None, None, h_io(steps0, h_status_exited(0), he_s("")));
+    let steps1: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("out"))), h_step_eof());
+    h_collect_sh(he_s("collect-1"), None, None, None, None, h_io(steps1, h_status_exited(3), he_s("errtext")));
+    let steps2: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(h_repeat_a(100))), h_step_eof());
+    h_collect_sh(he_s("collect-2"), None, Some(10), None, None, h_io(steps2, h_status_signaled(-7), he_s("")));
+    let steps3: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("abcdef"))), h_step_eof());
+    h_collect_sh(he_s("collect-3"), None, Some(6), None, None, h_io(steps3, h_status_exited(0), he_s("")));
+    let steps4: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("x"))), h_step_eof());
+    h_collect_sh(he_s("collect-4"), None, Some(0), None, None, h_io(steps4, h_status_signaled(-7), he_s("")));
+    let steps5: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("late"))), h_step_eof());
+    h_collect_sh(he_s("collect-5"), Some(1000), None, None, None, h_io_clock(steps5, h_clock1(2000), h_status_signaled(-7)));
+    let steps6: Vec<HeIoStep> = h_step_push(h_steps0(), h_step_empty());
+    h_collect_sh(he_s("collect-6"), Some(1000), None, None, None, h_io_clock(steps6, h_clock1(0), h_status_signaled(-7)));
+    let steps7: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("hi"))), h_step_eof());
+    h_collect_sh(he_s("collect-7"), Some(100000), None, None, None, h_io_clock(steps7, h_clock3(0, 0, 0), h_status_exited(0)));
+    let steps8: Vec<HeIoStep> = h_steps0();
+    steps8 = h_step_push(steps8, h_step_data(he_s("aaa")));
+    steps8 = h_step_push(steps8, h_step_data(he_s("bbb")));
+    steps8 = h_step_push(steps8, h_step_eof());
+    h_collect_sh(he_s("collect-8"), None, None, None, None, h_io(steps8, h_status_exited(0), he_s("")));
+    h_collect_echo(he_s("collect-9"), None, Some(he_s("payload-body")));
+    h_collect_echo(he_s("collect-10"), Some(he_s("override-text")), Some(he_s("ignored")));
+    h_collect_echo(he_s("collect-11"), None, None);
+    let host: HeHost = h_host();
+    let stepsr: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("HTTP/1.1 200 OK\r\n\r\nhello"))), h_step_eof());
+    let result: Result<HeCollected, Str> = he_request(&host, he_s("/bin/sh"), None, None, None, he_s("GET"), he_s("https://x.test/"), h_headers0(), None, 0, h_io(stepsr, h_status_exited(0), he_s("")));
+    match result {
+        Ok(c) => {
+            h_show_collected(he_s("request-0"), h_collected_copy(&c));
+            h_show_split(he_s("request-0-split"), c.raw);
+        },
+        Err(e) => { h_show(he_s("request-0"), str_cat(he_s("error:"), e)); }
+    }
+}
+
+fn h_collect_echo(label: Str, stdin_text: Option<Str>, body: Option<Str>) {
+    let host: HeHost = h_host();
+    let spawned: HeSpawned = h_must_spawn(h_spawn_sh(&host, stdin_text, body), label);
+    let steps: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(spawned.stdin_payload)), h_step_eof());
+    h_show_collected(label, he_collect(&spawned, None, None, h_io(steps, h_status_exited(0), he_s(""))));
+}
+
+fn h_read_head_sh(label: Str, deadline: Option<i64>, io: HeIo) {
+    let host: HeHost = h_host();
+    let spawned: HeSpawned = h_must_spawn(h_spawn_sh(&host, None, None), label);
+    let stream: HeStream = he_stream_new(io);
+    let result: HeReadHeadResult = he_read_head(&spawned, deadline, stream);
+    h_show_head_result(label, &result);
+}
+
+fn h_part_read_head() {
+    let steps0: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("HTTP/1.1 200 OK\r\nX-A: b\r\n\r\nBODY"))), h_step_eof());
+    h_read_head_sh(he_s("rhead-0"), None, h_io(steps0, h_status_exited(0), he_s("")));
+    let steps1: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\nB"))), h_step_eof());
+    h_read_head_sh(he_s("rhead-1"), None, h_io(steps1, h_status_exited(0), he_s("")));
+    let steps2: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 404 Not Found\r\n\r\nnope"))), h_step_eof());
+    h_read_head_sh(he_s("rhead-2"), None, h_io(steps2, h_status_exited(0), he_s("")));
+    let steps3: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("GARBAGE\r\n\r\n"))), h_step_eof());
+    h_read_head_sh(he_s("rhead-3"), None, h_io(steps3, h_status_exited(0), he_s("")));
+    let steps4: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("HTTP/1.1 xyz OK\r\n\r\n"))), h_step_eof());
+    h_read_head_sh(he_s("rhead-4"), None, h_io(steps4, h_status_exited(0), he_s("")));
+    let steps5: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("HTTP/1.1 200"))), h_step_eof());
+    h_read_head_sh(he_s("rhead-5"), None, h_io(steps5, h_status_exited(0), he_s("child-err")));
+    let steps6: Vec<HeIoStep> = h_steps0();
+    steps6 = h_step_push(steps6, h_step_data(he_s("HTTP/1.1 200 OK\r\nX-A:")));
+    steps6 = h_step_push(steps6, h_step_data(he_s(" b\r\n\r\nBODY")));
+    steps6 = h_step_push(steps6, h_step_eof());
+    h_read_head_sh(he_s("rhead-6"), None, h_io(steps6, h_status_exited(0), he_s("")));
+    let steps7: Vec<HeIoStep> = h_step_push(h_steps0(), h_step_empty());
+    h_read_head_sh(he_s("rhead-7"), Some(1000), h_io_clock(steps7, h_clock1(2000), h_status_signaled(-7)));
+    let steps8: Vec<HeIoStep> = h_steps0();
+    let chunk_a: Str = h_repeat_a(65536);
+    let i: i64 = 0;
+    while i < 16 {
+        steps8.push(h_step_data(chunk_a));
+        i = i + 1;
+    }
+    steps8.push(h_step_data(h_repeat_a(51424)));
+    steps8.push(h_step_eof());
+    h_read_head_sh(he_s("rhead-8"), None, h_io(steps8, h_status_exited(0), he_s("")));
+    let host: HeHost = h_host();
+    let spawned9: HeSpawned = h_must_spawn(h_spawn_sh(&host, None, None), he_s("rhead-9"));
+    let steps9: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("HTTP/1.1 200 OK\r\n\r\n0123456789"))), h_step_eof());
+    let stream9: HeStream = he_stream_new(h_io(steps9, h_status_exited(0), he_s("")));
+    let result9: HeReadHeadResult = he_read_head(&spawned9, None, stream9);
+    h_show_head_result(he_s("rhead-9"), &result9);
+    let chunk9: HeReadChunkResult = he_read_chunk(&spawned9, None, 65536, result9.stream);
+    h_show_chunk(he_s("rhead-9-chunk"), &chunk9);
+}
+
+fn h_part_stream() {
+    let host: HeHost = h_host();
+    let spawned: HeSpawned = h_must_spawn(h_spawn_sh(&host, None, None), he_s("rchunk-0"));
+    let steps: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("abcdefghij"))), h_step_eof());
+    let stream: HeStream = he_stream_new(h_io(steps, h_status_exited(0), he_s("")));
+    let c0: HeReadChunkResult = he_read_chunk(&spawned, None, 4, stream);
+    h_show_chunk(he_s("rchunk-0"), &c0);
+    let c1: HeReadChunkResult = he_read_chunk(&spawned, None, 4, c0.stream);
+    h_show_chunk(he_s("rchunk-1"), &c1);
+    let c2: HeReadChunkResult = he_read_chunk(&spawned, None, 4, c1.stream);
+    h_show_chunk(he_s("rchunk-2"), &c2);
+    let c3: HeReadChunkResult = he_read_chunk(&spawned, None, 4, c2.stream);
+    h_show_chunk(he_s("rchunk-3"), &c3);
+    let spawnedf: HeSpawned = h_must_spawn(h_spawn_sh(&host, None, None), he_s("finish-0"));
+    let stepsf: Vec<HeIoStep> = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("x"))), h_step_eof());
+    let iof: HeIo = h_io(stepsf, h_status_exited(7), he_s("err7"));
+    let streamf: HeStream = he_stream_new(iof);
+    let cf0: HeReadChunkResult = he_read_chunk(&spawnedf, None, 65536, streamf);
+    h_show_chunk(he_s("finish-0-chunk"), &cf0);
+    let cf1: HeReadChunkResult = he_read_chunk(&spawnedf, None, 65536, cf0.stream);
+    h_show_chunk(he_s("finish-0-eof"), &cf1);
+    let fin: HeFinish = he_finish_stream(&spawnedf, &cf1.stream.io);
+    h_show(he_s("finish-0-status"), h_show_status(&fin.status));
+    h_show(he_s("finish-0-stderr"), fin.stderr);
+    let spawneds: HeSpawned = h_must_spawn(he_spawn_stream(&host, he_s("/bin/sh"), None, he_s("GET"), he_s("https://x.test/"), h_headers0(), None, 0), he_s("stream-0"));
+    let ios: HeIo = h_io(h_steps0(), h_status_exited(0), he_s(""));
+    ios.head_steps = h_step_push(h_steps0(), h_step_data(he_s("HTTP/1.1 200 OK\r\nX-H: 1\r\n\r\n")));
+    ios.out_steps = h_step_push(h_step_push(h_steps0(), h_step_data(he_s("BODY"))), h_step_eof());
+    let streams: HeStream = he_stream_new(ios);
+    let hs: HeReadHeadResult = he_read_head(&spawneds, None, streams);
+    h_show_head_result(he_s("stream-0-head"), &hs);
+    let cs0: HeReadChunkResult = he_read_chunk(&spawneds, None, 65536, hs.stream);
+    h_show_chunk(he_s("stream-0-chunk"), &cs0);
+    let cs1: HeReadChunkResult = he_read_chunk(&spawneds, None, 65536, cs0.stream);
+    h_show_chunk(he_s("stream-0-eof"), &cs1);
+    let fins: HeFinish = he_finish_stream(&spawneds, &cs1.stream.io);
+    h_show(he_s("stream-0-status"), h_show_status(&fins.status));
+    h_show(he_s("stream-0-stderr"), fins.stderr);
+    let spawneda: HeSpawned = h_must_spawn(h_spawn_sh(&host, None, None), he_s("abort-0"));
+    let ioa: HeIo = h_io(h_steps0(), h_status_signaled(-7), he_s(""));
+    let aborted: HeStatus = he_abort_stream(&spawneda, &ioa);
+    let alive: Str = he_s("alive");
+    if aborted.kind == 1 { alive = he_s("dead"); };
+    h_show(he_s("abort-0"), alive);
+}
+
+fn main() {
+    h_part_ints();
+    h_part_pure();
+    h_part_heads();
+    h_part_resolve();
+    h_part_spawn();
+    h_part_collect();
+    h_part_read_head();
+    h_part_stream();
+}

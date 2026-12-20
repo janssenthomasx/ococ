@@ -1,0 +1,962 @@
+// Http_engine -- SLA port of lib/http_engine.ml (generic HTTP
+// subprocess engine: sqrequest first, curl fallback).
+//
+// The pure surface (curl config/escape, sqrequest meta, response
+// head splitting/parsing, exit codes, engine resolution) is
+// ported exactly. The process/pipe/thread surface has no SLA
+// host equivalent (GAPS.md G66/G51 pattern), so spawn/collect/
+// streaming run against an injected host model:
+//
+//   HeHost -- engine-resolution facts (OPENCODE_TRANSPORT value,
+//     sqrequest discovery result), the config/head fd numbers
+//     the curl argv callback receives, the curl argv template
+//     ("{config}"/"{head}" tokens substituted with the fd
+//     paths), the spawn-failure message when create_process
+//     fails, and the child pid.
+//   HeIo -- the byte-arrival script: per-iteration select/read
+//     outcomes (ready/empty/EINTR, data/EOF/EAGAIN/error),
+//     gettimeofday readings in ms for deadline arithmetic, the
+//     waitpid status, and the stderr file content (or a read
+//     failure, which read_stderr maps to "").
+//
+// Reads slice at most 65536 bytes (the OCaml chunk buffer);
+// a scripted data step longer than the slice leaves a pending
+// remainder for the next read. Steps exhausted reads as EOF.
+// Sqrequest.find (filesystem discovery) and Debug_log side
+// effects are host facts, not modeled.
+@import "../../str_util/src/str_util.sla"
+
+fn he_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn he_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn he_cat4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(str_cat(str_cat(a, b), c), d);
+}
+
+fn he_cat5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Str {
+    return str_cat(he_cat4(a, b, c, d), e);
+}
+
+fn he_join(sep: Str, parts: &Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn he_of_i64(n: i64) -> Str {
+    if n == 0 { return he_s("0"); };
+    let neg: bool = n < 0;
+    let v: i64 = n;
+    if neg { v = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while v > 0 {
+        digits.push((48 + v % 10) as u8);
+        v = v / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn he_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+// String.trim: ' ', '\t', '\n', '\r', '\012'.
+fn he_trim(s: Str) -> Str {
+    let start: i64 = 0;
+    let stop: i64 = s.len as i64;
+    while start < stop && he_is_trim_byte(str_byte(s, start as u64)) {
+        start = start + 1;
+    }
+    while stop > start && he_is_trim_byte(str_byte(s, (stop - 1) as u64)) {
+        stop = stop - 1;
+    }
+    return str_sub(s, start as u64, (stop - start) as u64);
+}
+
+fn he_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < (s.len as i64) {
+        let b: i64 = str_byte(s, i as u64);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn he_index_of_byte(s: Str, byte: i64, from: i64) -> i64 {
+    let i: i64 = from;
+    while i < (s.len as i64) {
+        if str_byte(s, i as u64) == byte { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+// String.split_on_char: keeps empty parts; "" -> [""].
+fn he_split_char(s: Str, byte: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= (s.len as i64) {
+        if i == (s.len as i64) || str_byte(s, i as u64) == byte {
+            out.push(str_sub(s, start as u64, (i - start) as u64));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn he_contains_sub(s: Str, needle: Str) -> bool {
+    let n: i64 = s.len as i64;
+    let m: i64 = needle.len as i64;
+    let i: i64 = 0;
+    while i + m <= n {
+        if str_equal(str_sub(s, i as u64, m as u64), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// int_of_string_opt mirror: optional sign, 0x/0o/0b base
+// prefixes, underscores between digits, 63-bit overflow -> None.
+fn he_digit_value(b: i64, base: i64) -> i64 {
+    let d: i64 = -1;
+    if b >= 48 && b <= 57 { d = b - 48; };
+    if b >= 97 && b <= 102 { d = b - 87; };
+    if b >= 65 && b <= 70 { d = b - 55; };
+    if d >= base { return -1; };
+    return d;
+}
+
+fn he_int_of_string_opt(s: Str) -> Option<i64> {
+    let n: i64 = s.len as i64;
+    let i: i64 = 0;
+    let neg: bool = false;
+    if i < n && (str_byte(s, i as u64) == 43 || str_byte(s, i as u64) == 45) {
+        neg = str_byte(s, i as u64) == 45;
+        i = i + 1;
+    };
+    let base: i64 = 10;
+    if i + 1 < n && str_byte(s, i as u64) == 48 {
+        let p: i64 = str_byte(s, (i + 1) as u64);
+        if p == 120 || p == 88 { base = 16; i = i + 2; };
+        if p == 111 || p == 79 { base = 8; i = i + 2; };
+        if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    // Decimal overflow fails; 0x/0o/0b magnitudes up to 2^63-1
+    // wrap into the signed 63-bit range (caml_int_of_string).
+    let limit: u64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    if base != 10 { limit = 9223372036854775807; };
+    let acc: u64 = 0;
+    let digits: i64 = 0;
+    let prev_digit: bool = false;
+    while i < n {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 95 {
+            if !prev_digit { return None; };
+            prev_digit = false;
+            i = i + 1;
+        } else {
+            let d: i64 = he_digit_value(b, base);
+            if d < 0 { return None; };
+            if acc > (limit - (d as u64)) / (base as u64) { return None; };
+            acc = acc * (base as u64) + (d as u64);
+            digits = digits + 1;
+            prev_digit = true;
+            i = i + 1;
+        };
+    }
+    if digits == 0 { return None; };
+    if base == 10 {
+        if neg { return Some(0 - (acc as i64)); };
+        return Some(acc as i64);
+    };
+    let total: u64 = acc;
+    if neg { total = (9223372036854775808 - acc) % 9223372036854775808; };
+    if total >= 4611686018427387904 {
+        return Some(((total - 4611686018427387904) as i64) - 4611686018427387904);
+    };
+    return Some(total as i64);
+}
+
+// ---------- curl config / sqrequest meta ----------
+
+struct HeHeader {
+    name: Str,
+    value: Str,
+}
+
+fn he_curl_escape(value: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < (value.len as i64) {
+        let b: i64 = str_byte(value, i as u64);
+        if b == 34 {
+            out.push(92);
+            out.push(34);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if b == 10 || b == 13 {
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn he_curl_config(headers: &Vec<HeHeader>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(headers) {
+        out = he_cat5(out, he_s("header = \""), headers[i].name, he_s(": "), he_curl_escape(headers[i].value));
+        out = str_cat(out, he_s("\"\n"));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn he_sq_headers(headers: &Vec<HeHeader>) -> Vec<HeHeader> {
+    let out: Vec<HeHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        let lower: Str = he_lowercase_ascii(headers[i].name);
+        let keep: bool = true;
+        if str_equal(lower, he_s("content-length")) { keep = false; };
+        if str_equal(lower, he_s("expect")) && he_trim(headers[i].value).len == 0 {
+            keep = false;
+        };
+        if keep {
+            out.push(HeHeader { name: headers[i].name, value: headers[i].value });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn he_hex_digit(d: i64) -> i64 {
+    if d < 10 { return 48 + d; };
+    return 87 + d;
+}
+
+// Sqrequest.json_escape.
+fn he_sq_json_escape(value: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < (value.len as i64) {
+        let b: i64 = str_byte(value, i as u64);
+        if b == 34 {
+            out.push(92);
+            out.push(34);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if b == 10 {
+            out.push(92);
+            out.push(110);
+        } else if b == 13 {
+            out.push(92);
+            out.push(114);
+        } else if b == 9 {
+            out.push(92);
+            out.push(116);
+        } else if b < 32 {
+            out.push(92);
+            out.push(117);
+            out.push(48);
+            out.push(48);
+            out.push(he_hex_digit(b / 16) as u8);
+            out.push(he_hex_digit(b % 16) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn he_sq_meta(method: Str, url: Str, headers: &Vec<HeHeader>, redirects: i64) -> Str {
+    let filtered: Vec<HeHeader> = he_sq_headers(headers);
+    let pairs: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(filtered) {
+        pairs.push(he_cat5(he_s("[\""), he_sq_json_escape(filtered[i].name), he_s("\",\""), he_sq_json_escape(filtered[i].value), he_s("\"]")));
+        i = i + 1;
+    }
+    let out: Str = he_cat5(he_s("{\"url\":\""), he_sq_json_escape(url), he_s("\",\"method\":\""), he_sq_json_escape(method), he_s("\",\"headers\":["));
+    out = he_cat5(out, he_join(he_s(","), &pairs), he_s("],\"redirects\":"), he_of_i64(redirects), he_s("}\n"));
+    return out;
+}
+
+// ---------- engine resolution (Sqrequest.resolve) ----------
+
+struct HeEngine {
+    is_sqrequest: bool,
+    path: Str,
+}
+
+fn he_engine_curl() -> HeEngine {
+    return HeEngine { is_sqrequest: false, path: str_empty() };
+}
+
+fn he_engine_sqrequest(path: Str) -> HeEngine {
+    return HeEngine { is_sqrequest: true, path: path };
+}
+
+// mode: 0 auto, 1 sqrequest only, 2 curl only.
+fn he_transport_mode(env: &Option<Str>) -> i64 {
+    match env {
+        Some(value) => {
+            let normalized: Str = he_lowercase_ascii(he_trim(value));
+            if str_equal(normalized, he_s("sqrequest")) { return 1; };
+            if str_equal(normalized, he_s("curl")) { return 2; };
+            return 0;
+        },
+        None => { return 0; }
+    }
+}
+
+fn he_resolve(curl_path: Str, transport_env: Option<Str>, sqrequest_found: Option<Str>) -> HeEngine {
+    if !str_equal(curl_path, he_s("curl")) { return he_engine_curl(); };
+    let mode: i64 = he_transport_mode(&transport_env);
+    if mode == 2 { return he_engine_curl(); };
+    let found: Str = str_empty();
+    let has_found: bool = false;
+    match sqrequest_found {
+        Some(p) => { found = p; has_found = true; },
+        None => {}
+    }
+    if mode == 1 {
+        if has_found { return he_engine_sqrequest(found); };
+        return he_engine_sqrequest(he_s("sqrequest"));
+    };
+    if has_found { return he_engine_sqrequest(found); };
+    return he_engine_curl();
+}
+
+// ---------- process status ----------
+
+// kind: 0 exited, 1 signaled, 2 stopped.
+struct HeStatus {
+    kind: i64,
+    code: i64,
+}
+
+fn he_exit_code(status: &HeStatus) -> i64 {
+    if status.kind == 0 { return status.code; };
+    return 128 + status.code;
+}
+
+// ---------- response head parsing ----------
+
+struct HeHeadEnd {
+    found: bool,
+    index: i64,
+    sep: i64,
+}
+
+fn he_find_header_end(raw: Str) -> HeHeadEnd {
+    let n: i64 = raw.len as i64;
+    let i: i64 = 0;
+    while i < n {
+        let b: i64 = str_byte(raw, i as u64);
+        if b == 13 && i + 4 <= n && str_equal(str_sub(raw, i as u64, 4), he_s("\r\n\r\n")) {
+            return HeHeadEnd { found: true, index: i, sep: 4 };
+        };
+        if b == 10 && i + 2 <= n && str_equal(str_sub(raw, i as u64, 2), he_s("\n\n")) {
+            return HeHeadEnd { found: true, index: i, sep: 2 };
+        };
+        i = i + 1;
+    }
+    return HeHeadEnd { found: false, index: 0, sep: 0 };
+}
+
+fn he_parse_header_lines(lines: &Vec<Str>, from: i64) -> Vec<HeHeader> {
+    let out: Vec<HeHeader> = Vec::new();
+    let i: i64 = from;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        let colon: i64 = he_index_of_byte(line, 58, 0);
+        if colon >= 0 {
+            let name: Str = he_lowercase_ascii(he_trim(str_sub(line, 0, colon as u64)));
+            let value: Str = he_trim(str_sub(line, (colon + 1) as u64, (line.len - (colon as u64) - 1)));
+            out.push(HeHeader { name: name, value: value });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn he_trimmed_lines(head: Str) -> Vec<Str> {
+    let parts: Vec<Str> = he_split_char(head, 10);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        out.push(he_trim(parts[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn he_is_connect_block(status_line: Str) -> bool {
+    return he_contains_sub(he_lowercase_ascii(status_line), he_s("connection established"));
+}
+
+struct HeSplit {
+    code: i64,
+    headers: Vec<HeHeader>,
+    body: Str,
+}
+
+// kind: 0 none, 1 some, 2 raised.
+//
+// The original split_head has a closure bug replicated here
+// exactly: find_header_end scans the ORIGINAL raw on every
+// go() round, so after a 1xx / CONNECT skip the head/body
+// substrings are taken at the original offsets from the
+// shortened body. Short bodies raise Invalid_argument
+// ("String.sub / Bytes.sub"); long bodies return a mis-sliced
+// head/body. parse_head does not have the bug (single pass).
+struct HeSplitResult {
+    kind: i64,
+    split: HeSplit,
+}
+
+fn he_split_none() -> HeSplitResult {
+    return HeSplitResult { kind: 0, split: HeSplit { code: 0, headers: Vec::new(), body: str_empty() } };
+}
+
+fn he_split_raised() -> HeSplitResult {
+    return HeSplitResult { kind: 2, split: HeSplit { code: 0, headers: Vec::new(), body: str_empty() } };
+}
+
+fn he_split_head(raw: Str) -> HeSplitResult {
+    let end0: HeHeadEnd = he_find_header_end(raw);
+    if !end0.found { return he_split_none(); };
+    let current: Str = raw;
+    while true {
+        if end0.index > (current.len as i64) { return he_split_raised(); };
+        let head: Str = str_sub(current, 0, end0.index as u64);
+        if end0.index + end0.sep > (current.len as i64) { return he_split_raised(); };
+        let body: Str = str_sub(current, (end0.index + end0.sep) as u64, (current.len - (end0.index as u64) - (end0.sep as u64)));
+        let lines: Vec<Str> = he_trimmed_lines(head);
+        let status_line: Str = lines[0];
+        let parts: Vec<Str> = he_split_char(status_line, 32);
+        if len(parts) < 2 { return he_split_none(); };
+        let parsed: Option<i64> = he_int_of_string_opt(parts[1]);
+        let code: i64 = 0;
+        let code_ok: bool = false;
+        match parsed {
+            Some(c) => { code = c; code_ok = true; },
+            None => {}
+        }
+        if !code_ok { return he_split_none(); };
+        if code >= 100 && code < 200 {
+            current = body;
+        } else if code == 200 && he_is_connect_block(status_line) {
+            current = body;
+        } else {
+            return HeSplitResult { kind: 1, split: HeSplit { code: code, headers: he_parse_header_lines(&lines, 1), body: body } };
+        };
+    }
+    return he_split_none();
+}
+
+struct HeHead {
+    status: i64,
+    reason: Str,
+    headers: Vec<HeHeader>,
+    prefix: Str,
+}
+
+fn he_head_empty() -> HeHead {
+    return HeHead { status: 0, reason: str_empty(), headers: Vec::new(), prefix: str_empty() };
+}
+
+// kind: 0 none (need more bytes), 1 head, 2 interim, 3 bad.
+struct HeParseHead {
+    kind: i64,
+    head: HeHead,
+    rest: Str,
+    bad_line: Str,
+}
+
+fn he_parse_head(raw: Str) -> HeParseHead {
+    let end: HeHeadEnd = he_find_header_end(raw);
+    if !end.found {
+        return HeParseHead { kind: 0, head: he_head_empty(), rest: str_empty(), bad_line: str_empty() };
+    };
+    let head_text: Str = str_sub(raw, 0, end.index as u64);
+    let rest: Str = str_sub(raw, (end.index + end.sep) as u64, (raw.len - (end.index as u64) - (end.sep as u64)));
+    let lines: Vec<Str> = he_trimmed_lines(head_text);
+    let status_line: Str = lines[0];
+    let parts: Vec<Str> = he_split_char(status_line, 32);
+    if len(parts) < 2 {
+        return HeParseHead { kind: 3, head: he_head_empty(), rest: str_empty(), bad_line: status_line };
+    };
+    let parsed: Option<i64> = he_int_of_string_opt(parts[1]);
+    let code: i64 = 0;
+    let code_ok: bool = false;
+    match parsed {
+        Some(c) => { code = c; code_ok = true; },
+        None => {}
+    }
+    if !code_ok {
+        return HeParseHead { kind: 3, head: he_head_empty(), rest: str_empty(), bad_line: status_line };
+    };
+    if code >= 100 && code < 200 {
+        return HeParseHead { kind: 2, head: he_head_empty(), rest: rest, bad_line: str_empty() };
+    };
+    if code == 200 && he_is_connect_block(status_line) {
+        return HeParseHead { kind: 2, head: he_head_empty(), rest: rest, bad_line: str_empty() };
+    };
+    let reason_parts: Vec<Str> = Vec::new();
+    let i: i64 = 2;
+    while i < len(parts) {
+        reason_parts.push(parts[i]);
+        i = i + 1;
+    }
+    return HeParseHead {
+        kind: 1,
+        head: HeHead { status: code, reason: he_join(he_s(" "), &reason_parts), headers: he_parse_header_lines(&lines, 1), prefix: rest },
+        rest: str_empty(),
+        bad_line: str_empty(),
+    };
+}
+
+// ---------- spawn model ----------
+
+struct HeHost {
+    transport_env: Option<Str>,
+    sqrequest_found: Option<Str>,
+    config_fd: i64,
+    head_fd: i64,
+    spawn_error: Option<Str>,
+    pid: i64,
+    argv_template: Vec<Str>,
+}
+
+struct HeSpawned {
+    pid: i64,
+    engine: HeEngine,
+    program: Str,
+    args: Vec<Str>,
+    config_text: Str,
+    stdin_payload: Str,
+    config_path: Str,
+    head_path: Str,
+    separate_head: bool,
+}
+
+fn he_substitute_argv(template: &Vec<Str>, config_path: Str, head_path: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(template) {
+        let token: Str = template[i];
+        if str_equal(token, he_s("{config}")) {
+            out.push(config_path);
+        } else if str_equal(token, he_s("{head}")) {
+            out.push(head_path);
+        } else {
+            out.push(token);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn he_opt_or_empty(value: &Option<Str>) -> Str {
+    return match value {
+        Some(s) => { s },
+        None => { str_empty() }
+    };
+}
+
+fn he_spawn_gen(host: &HeHost, curl_path: Str, stdin_text: Option<Str>, method: Str, url: Str, headers: Vec<HeHeader>, body: Option<Str>, redirects: i64, separate_head: bool) -> Result<HeSpawned, Str> {
+    let engine: HeEngine = he_resolve(curl_path, host.transport_env, host.sqrequest_found);
+    let config_path: Str = str_cat(he_s("/dev/fd/"), he_of_i64(host.config_fd));
+    let head_path: Str = str_empty();
+    if separate_head {
+        head_path = str_cat(he_s("/dev/fd/"), he_of_i64(host.head_fd));
+    };
+    let program: Str = str_empty();
+    let args: Vec<Str> = Vec::new();
+    let config_text: Str = str_empty();
+    let stdin_payload: Str = str_empty();
+    if engine.is_sqrequest {
+        program = engine.path;
+        args.push(engine.path);
+        args.push(he_s("--curl-compat"));
+        stdin_payload = str_cat(he_sq_meta(method, url, &headers, redirects), he_opt_or_empty(&body));
+    } else {
+        program = curl_path;
+        args = he_substitute_argv(&host.argv_template, config_path, head_path);
+        config_text = he_curl_config(&headers);
+        match stdin_text {
+            Some(s) => { stdin_payload = s; },
+            None => { stdin_payload = he_opt_or_empty(&body); }
+        }
+    };
+    match host.spawn_error {
+        Some(message) => { return Err(message); },
+        None => {}
+    }
+    return Ok(HeSpawned {
+        pid: host.pid,
+        engine: engine,
+        program: program,
+        args: args,
+        config_text: config_text,
+        stdin_payload: stdin_payload,
+        config_path: config_path,
+        head_path: head_path,
+        separate_head: separate_head,
+    });
+}
+
+fn he_spawn(host: &HeHost, curl_path: Str, stdin_text: Option<Str>, method: Str, url: Str, headers: Vec<HeHeader>, body: Option<Str>, redirects: i64) -> Result<HeSpawned, Str> {
+    return he_spawn_gen(host, curl_path, stdin_text, method, url, headers, body, redirects, false);
+}
+
+fn he_spawn_stream(host: &HeHost, curl_path: Str, stdin_text: Option<Str>, method: Str, url: Str, headers: Vec<HeHeader>, body: Option<Str>, redirects: i64) -> Result<HeSpawned, Str> {
+    return he_spawn_gen(host, curl_path, stdin_text, method, url, headers, body, redirects, true);
+}
+
+// ---------- IO model (collect / streaming) ----------
+
+// select_kind: 0 ready, 1 empty (deadline hit), 2 EINTR.
+// read_kind: 0 data, 1 EOF, 2 EAGAIN, 3 error (err_msg set).
+struct HeIoStep {
+    select_kind: i64,
+    read_kind: i64,
+    data: Str,
+    err_msg: Str,
+}
+
+struct HeIo {
+    out_steps: Vec<HeIoStep>,
+    head_steps: Vec<HeIoStep>,
+    clock_ms: Vec<i64>,
+    status: HeStatus,
+    stderr: Str,
+    stderr_fail: bool,
+}
+
+struct HeStream {
+    io: HeIo,
+    out_idx: i64,
+    head_idx: i64,
+    out_pending: Str,
+    head_pending: Str,
+    clock_idx: i64,
+}
+
+fn he_stream_new(io: HeIo) -> HeStream {
+    return HeStream { io: io, out_idx: 0, head_idx: 0, out_pending: str_empty(), head_pending: str_empty(), clock_idx: 0 };
+}
+
+fn he_read_stderr(io: &HeIo) -> Str {
+    if io.stderr_fail { return str_empty(); };
+    return io.stderr;
+}
+
+struct HeClockRead {
+    now: i64,
+    stream: HeStream,
+}
+
+fn he_clock_now(stream: HeStream) -> HeClockRead {
+    let now: i64 = 0;
+    if len(stream.io.clock_ms) > 0 {
+        let idx: i64 = stream.clock_idx;
+        if idx >= len(stream.io.clock_ms) { idx = len(stream.io.clock_ms) - 1; };
+        now = stream.io.clock_ms[idx];
+        if stream.clock_idx < len(stream.io.clock_ms) {
+            stream.clock_idx = stream.clock_idx + 1;
+        };
+    };
+    return HeClockRead { now: now, stream: stream };
+}
+
+// kind: 0 data, 1 eof, 2 eagain, 3 error, 4 select empty,
+// 5 select eintr.
+struct HeReadResult {
+    kind: i64,
+    data: Str,
+    err_msg: Str,
+    stream: HeStream,
+}
+
+fn he_read_slice(stream: HeStream, source: i64, bytes: Str, size: i64) -> HeReadResult {
+    let take: i64 = size;
+    if take > (bytes.len as i64) { take = bytes.len as i64; };
+    let slice: Str = str_sub(bytes, 0, take as u64);
+    let rest: Str = str_sub(bytes, take as u64, (bytes.len - (take as u64)));
+    if source == 1 { stream.head_pending = rest; } else { stream.out_pending = rest; };
+    if slice.len == 0 {
+        return HeReadResult { kind: 1, data: str_empty(), err_msg: str_empty(), stream: stream };
+    };
+    return HeReadResult { kind: 0, data: slice, err_msg: str_empty(), stream: stream };
+}
+
+fn he_read_simple(stream: HeStream, kind: i64, err_msg: Str) -> HeReadResult {
+    return HeReadResult { kind: kind, data: str_empty(), err_msg: err_msg, stream: stream };
+}
+
+fn he_stream_read(stream: HeStream, source: i64, max_bytes: i64) -> HeReadResult {
+    let size: i64 = max_bytes;
+    if size < 0 { size = 0; };
+    let pending: Str = stream.out_pending;
+    if source == 1 { pending = stream.head_pending; };
+    if pending.len > 0 {
+        return he_read_slice(stream, source, pending, size);
+    };
+    let idx: i64 = stream.out_idx;
+    if source == 1 { idx = stream.head_idx; };
+    let steps_len: i64 = len(stream.io.out_steps);
+    if source == 1 { steps_len = len(stream.io.head_steps); };
+    if idx >= steps_len {
+        return he_read_simple(stream, 1, str_empty());
+    };
+    let step: HeIoStep = stream.io.out_steps[idx];
+    if source == 1 { step = stream.io.head_steps[idx]; };
+    if source == 1 { stream.head_idx = idx + 1; } else { stream.out_idx = idx + 1; };
+    if step.select_kind == 2 { return he_read_simple(stream, 5, str_empty()); };
+    if step.select_kind == 1 { return he_read_simple(stream, 4, str_empty()); };
+    if step.read_kind == 1 { return he_read_simple(stream, 1, str_empty()); };
+    if step.read_kind == 2 { return he_read_simple(stream, 2, str_empty()); };
+    if step.read_kind == 3 { return he_read_simple(stream, 3, step.err_msg); };
+    return he_read_slice(stream, source, step.data, size);
+}
+
+struct HeCollected {
+    raw: Str,
+    stderr: Str,
+    status: HeStatus,
+    timed_out: bool,
+    too_large: bool,
+    engine: HeEngine,
+    killed: bool,
+}
+
+fn he_collect(spawned: &HeSpawned, deadline_ms: Option<i64>, cap: Option<i64>, io: HeIo) -> HeCollected {
+    let stream: HeStream = he_stream_new(io);
+    let raw: Str = str_empty();
+    let timed_out: bool = false;
+    let too_large: bool = false;
+    let deadline: i64 = 0;
+    let has_deadline: bool = false;
+    match deadline_ms {
+        Some(d) => { deadline = d; has_deadline = true; },
+        None => {}
+    }
+    let cap_value: i64 = 0;
+    let has_cap: bool = false;
+    match cap {
+        Some(c) => { cap_value = c; has_cap = true; },
+        None => {}
+    }
+    while true {
+        if has_deadline {
+            let clock: HeClockRead = he_clock_now(stream);
+            stream = clock.stream;
+            if deadline - clock.now <= 0 {
+                timed_out = true;
+                break;
+            };
+        };
+        let r: HeReadResult = he_stream_read(stream, 0, 65536);
+        stream = r.stream;
+        if r.kind == 5 {
+            continue;
+        };
+        if r.kind == 4 {
+            if has_deadline {
+                timed_out = true;
+                break;
+            };
+            continue;
+        };
+        if r.kind == 1 { break; };
+        if r.kind == 2 { continue; };
+        if r.kind == 3 { break; };
+        let n: i64 = r.data.len as i64;
+        if has_cap && (raw.len as i64) + n > cap_value {
+            too_large = true;
+            let keep: i64 = cap_value - (raw.len as i64);
+            if keep < 0 { keep = 0; };
+            raw = str_cat(raw, str_sub(r.data, 0, keep as u64));
+            break;
+        };
+        raw = str_cat(raw, r.data);
+    }
+    return HeCollected {
+        raw: raw,
+        stderr: he_read_stderr(&stream.io),
+        status: stream.io.status,
+        timed_out: timed_out,
+        too_large: too_large,
+        engine: HeEngine { is_sqrequest: spawned.engine.is_sqrequest, path: spawned.engine.path },
+        killed: timed_out || too_large,
+    };
+}
+
+fn he_request(host: &HeHost, curl_path: Str, stdin_text: Option<Str>, deadline_ms: Option<i64>, cap: Option<i64>, method: Str, url: Str, headers: Vec<HeHeader>, body: Option<Str>, redirects: i64, io: HeIo) -> Result<HeCollected, Str> {
+    let spawned_result: Result<HeSpawned, Str> = he_spawn(host, curl_path, stdin_text, method, url, headers, body, redirects);
+    let spawned: HeSpawned = HeSpawned { pid: 0, engine: he_engine_curl(), program: str_empty(), args: Vec::new(), config_text: str_empty(), stdin_payload: str_empty(), config_path: str_empty(), head_path: str_empty(), separate_head: false };
+    let spawn_ok: bool = false;
+    let spawn_err: Str = str_empty();
+    match spawned_result {
+        Ok(s) => { spawned = s; spawn_ok = true; },
+        Err(e) => { spawn_err = e; }
+    }
+    if !spawn_ok { return Err(spawn_err); };
+    return Ok(he_collect(&spawned, deadline_ms, cap, io));
+}
+
+// kind: 0 timeout, 1 eof_without_head.
+struct HeStreamError {
+    kind: i64,
+    message: Str,
+}
+
+struct HeReadHeadResult {
+    ok: bool,
+    head: HeHead,
+    error: HeStreamError,
+    stream: HeStream,
+}
+
+fn he_read_head_error(kind: i64, message: Str, stream: HeStream) -> HeReadHeadResult {
+    return HeReadHeadResult { ok: false, head: he_head_empty(), error: HeStreamError { kind: kind, message: message }, stream: stream };
+}
+
+fn he_read_head(spawned: &HeSpawned, deadline_ms: Option<i64>, stream_in: HeStream) -> HeReadHeadResult {
+    let stream: HeStream = stream_in;
+    let source: i64 = 0;
+    if !spawned.engine.is_sqrequest && spawned.separate_head { source = 1; };
+    let deadline: i64 = 0;
+    let has_deadline: bool = false;
+    match deadline_ms {
+        Some(d) => { deadline = d; has_deadline = true; },
+        None => {}
+    }
+    let raw: Str = str_empty();
+    while true {
+        let parsed: HeParseHead = he_parse_head(raw);
+        if parsed.kind == 1 {
+            return HeReadHeadResult { ok: true, head: parsed.head, error: HeStreamError { kind: 0, message: str_empty() }, stream: stream };
+        };
+        if parsed.kind == 2 {
+            raw = parsed.rest;
+            continue;
+        };
+        if parsed.kind == 3 {
+            return he_read_head_error(1, parsed.bad_line, stream);
+        };
+        if has_deadline {
+            let clock: HeClockRead = he_clock_now(stream);
+            stream = clock.stream;
+            if deadline - clock.now <= 0 {
+                return he_read_head_error(0, str_empty(), stream);
+            };
+        };
+        let r: HeReadResult = he_stream_read(stream, source, 65536);
+        stream = r.stream;
+        if r.kind == 5 { continue; };
+        if r.kind == 4 { return he_read_head_error(0, str_empty(), stream); };
+        if r.kind == 1 {
+            return he_read_head_error(1, he_trim(he_read_stderr(&stream.io)), stream);
+        };
+        if r.kind == 2 { continue; };
+        if r.kind == 3 { return he_read_head_error(1, r.err_msg, stream); };
+        raw = str_cat(raw, r.data);
+        if (raw.len as i64) > 1048576 {
+            return he_read_head_error(1, he_s("response head too large"), stream);
+        };
+    }
+    return he_read_head_error(0, str_empty(), stream);
+}
+
+// kind: 0 some, 1 none (EOF), 2 timeout.
+struct HeReadChunkResult {
+    kind: i64,
+    data: Str,
+    stream: HeStream,
+}
+
+fn he_read_chunk(spawned: &HeSpawned, deadline_ms: Option<i64>, max_bytes: i64, stream_in: HeStream) -> HeReadChunkResult {
+    let stream: HeStream = stream_in;
+    let size: i64 = max_bytes;
+    if size > 65536 { size = 65536; };
+    let deadline: i64 = 0;
+    let has_deadline: bool = false;
+    match deadline_ms {
+        Some(d) => { deadline = d; has_deadline = true; },
+        None => {}
+    }
+    let kind: i64 = 1;
+    let data: Str = str_empty();
+    while true {
+        let timed_out: bool = false;
+        if has_deadline {
+            let clock: HeClockRead = he_clock_now(stream);
+            stream = clock.stream;
+            if deadline - clock.now <= 0 { timed_out = true; };
+        };
+        if timed_out {
+            kind = 2;
+            break;
+        };
+        let r: HeReadResult = he_stream_read(stream, 0, size);
+        stream = r.stream;
+        if r.kind == 5 { continue; };
+        if r.kind == 4 { kind = 2; break; };
+        if r.kind == 1 { kind = 1; break; };
+        if r.kind == 2 { continue; };
+        if r.kind == 3 { kind = 1; break; };
+        kind = 0;
+        data = r.data;
+        break;
+    }
+    return HeReadChunkResult { kind: kind, data: data, stream: stream };
+}
+
+struct HeFinish {
+    status: HeStatus,
+    stderr: Str,
+}
+
+fn he_finish_stream(spawned: &HeSpawned, io: &HeIo) -> HeFinish {
+    return HeFinish { status: io.status, stderr: he_read_stderr(io) };
+}
+
+fn he_kill(spawned: &HeSpawned, io: &HeIo) -> HeStatus {
+    return io.status;
+}
+
+fn he_abort_stream(spawned: &HeSpawned, io: &HeIo) -> HeStatus {
+    return he_kill(spawned, io);
+}

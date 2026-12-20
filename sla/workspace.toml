@@ -138,4 +138,5 @@ members = [
     "free_models",
     "artifact_provider",
     "tool_media",
+    "http_engine",
 ]
