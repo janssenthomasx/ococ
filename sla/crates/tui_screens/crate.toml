@@ -1,0 +1,4 @@
+name = "tui_screens"
+deps = ["str_util", "float_bits_util", "json", "tui_theme", "qr", "tui_keybind", "embedding"]
+entry = "src/tui_screens.sla"
+oracle = "lib/tui_screens.ml (+ Tui.text_width/truncate face, Tui_util width-machinery face, Tui_dialog item/state/create face, Tui_dialogs panel face, Worktree dialog face, Tui_feature types face, Stats_debug.activity face; verbatim lib/json.ml, lib/qr.ml, lib/tui_theme.ml, lib/tui_keybind.ml)"
