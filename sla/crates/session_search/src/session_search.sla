@@ -1,0 +1,3036 @@
+// Session_search -- SLA port of lib/session_search.ml (session
+// full-text search: SQLite FTS5 index layout/triggers, chunked
+// build state in kv, list/search queries with snippets).
+// Behavior-equivalent: same SQL text byte for byte, same state
+// JSON, same ensure/build_chunk/fail/retry/build_all control
+// flow and error propagation, same list/search result JSON,
+// same snippet/normalize/stem behavior.
+//
+// Representation mappings (behavior identical, see GAPS.md):
+//   - OCaml string -> Str (str_util); string list -> Vec<Str>;
+//     string option list (a DB row) -> SsRow { cells };
+//     row list -> Vec<SsRow>; Json.t -> JsonT (json crate).
+//   - Sqlite_store.t (the sqlite3 CLI subprocess store) is the
+//     host face: SsDb carries scripted queues for exec / query /
+//     query_one (result or typed error: kind 0 Sqlite_error,
+//     1 Not_found, 2 Decode_error, 3 Invalid, with
+//     error_to_string mapping) plus a log of every call's exact
+//     SQL, in call order. Message.now_ms is a scripted queue on
+//     the same SsDb. An exhausted script yields the error
+//     "script exhausted: <op>" (the real store never exhausts).
+//   - immediate's closure becomes per-site begin/body/commit
+//     code (ss_immediate_* wrappers over body helpers); commit
+//     failure replaces the body result, rollback is ignored on
+//     body error, exactly as the OCaml.
+//   - Unix.gmtime is computed arithmetically (civil-from-days);
+//     format_time keeps Printf %04d/%02d padding.
+//   - Json.as_int / int_of_string_opt / Int64.of_string_opt are
+//     local helpers (json crate unchanged): float_of_string and
+//     integer literal grammars mirrored for hand-built values.
+//   - (string * string) list (folds, triggers) -> Vec<SsPair>.
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+
+fn ss_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ss_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn ss_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn ss_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn ss_cat2(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn ss_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn ss_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn ss_int_str(v: i64) -> Str {
+    if v == 0 { return ss_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let out: Str = ss_s("");
+    while n > 0 {
+        out = str_cat(ss_byte_str(48 + (n % 10)), out);
+        n = n / 10;
+    }
+    if neg { return str_cat(ss_s("-"), out); };
+    return out;
+}
+
+// OCaml String.concat sep list.
+fn ss_concat(sep: Str, items: &Vec<Str>) -> Str {
+    let out: Str = ss_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_str_mem(items: &Vec<Str>, value: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        if str_equal(items[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---- constants ----
+
+fn ss_version() -> i64 { return 1; }
+fn ss_max_text() -> i64 { return 64 * 1024; }
+fn ss_max_chunk_bytes() -> i64 { return 1024 * 1024; }
+fn ss_chunk_limit() -> i64 { return 50; }
+fn ss_snippet_context() -> i64 { return 120; }
+fn ss_max_matches_per_session() -> i64 { return 3; }
+fn ss_state_key() -> Str { return ss_s("session.search"); }
+fn ss_index_unavailable() -> Str {
+    return ss_s("Session search index is unavailable.");
+}
+
+enum SsLayout {
+    Compact,
+    Text,
+}
+
+fn ss_layout_name(layout: SsLayout) -> Str {
+    return match layout {
+        SsLayout::Compact => { ss_s("compact") },
+        SsLayout::Text => { ss_s("text") }
+    };
+}
+
+fn ss_layout_of_name(name: Str) -> Option<SsLayout> {
+    if str_equal(name, ss_s("compact")) { return Some(SsLayout::Compact); };
+    if str_equal(name, ss_s("text")) { return Some(SsLayout::Text); };
+    return None;
+}
+
+enum SsStatus {
+    Building,
+    Done,
+    Failed,
+}
+
+enum SsPhase {
+    Titles,
+    Messages,
+}
+
+struct SsState {
+    version: i64,
+    layout: SsLayout,
+    status: SsStatus,
+    phase: SsPhase,
+    after: Option<Str>,
+    processed: i64,
+    total: i64,
+    skipped: i64,
+    error: Option<Str>,
+}
+
+enum SsEnsured {
+    Newer,
+    Unsupported(Str),
+    Ready(SsState),
+}
+
+struct SsPair {
+    first: Str,
+    second: Str,
+}
+
+fn ss_folds() -> Vec<SsPair> {
+    let out: Vec<SsPair> = Vec::new();
+    out.push(SsPair { first: ss_s("đ"), second: ss_s("d") });
+    out.push(SsPair { first: ss_s("Đ"), second: ss_s("D") });
+    out.push(SsPair { first: ss_s("ð"), second: ss_s("d") });
+    out.push(SsPair { first: ss_s("Ð"), second: ss_s("D") });
+    out.push(SsPair { first: ss_s("ł"), second: ss_s("l") });
+    out.push(SsPair { first: ss_s("Ł"), second: ss_s("L") });
+    out.push(SsPair { first: ss_s("ø"), second: ss_s("o") });
+    out.push(SsPair { first: ss_s("Ø"), second: ss_s("O") });
+    out.push(SsPair { first: ss_s("ħ"), second: ss_s("h") });
+    out.push(SsPair { first: ss_s("Ħ"), second: ss_s("H") });
+    out.push(SsPair { first: ss_s("ı"), second: ss_s("i") });
+    out.push(SsPair { first: ss_s("ŋ"), second: ss_s("n") });
+    out.push(SsPair { first: ss_s("Ŋ"), second: ss_s("N") });
+    out.push(SsPair { first: ss_s("ß"), second: ss_s("ss") });
+    out.push(SsPair { first: ss_s("æ"), second: ss_s("ae") });
+    out.push(SsPair { first: ss_s("Æ"), second: ss_s("AE") });
+    out.push(SsPair { first: ss_s("œ"), second: ss_s("oe") });
+    out.push(SsPair { first: ss_s("Œ"), second: ss_s("OE") });
+    out.push(SsPair { first: ss_s("þ"), second: ss_s("th") });
+    out.push(SsPair { first: ss_s("Þ"), second: ss_s("TH") });
+    return out;
+}
+
+fn ss_replace_all(text: Str, from: Str, into: Str) -> Str {
+    if ss_len(from) == 0 { return text; };
+    let out: Str = ss_s("");
+    let start: i64 = 0;
+    let done: bool = false;
+    while !done {
+        let found: i64 = -1;
+        let i: i64 = start;
+        while i + ss_len(from) <= ss_len(text) && found < 0 {
+            if str_equal(ss_sub(text, i, ss_len(from)), from) {
+                found = i;
+            } else {
+                i = i + 1;
+            };
+        }
+        if found < 0 {
+            out = str_cat(out, ss_sub(text, start, ss_len(text) - start));
+            done = true;
+        } else {
+            out = str_cat(out, ss_sub(text, start, found - start));
+            out = str_cat(out, into);
+            start = found + ss_len(from);
+        };
+    }
+    return out;
+}
+
+fn ss_fold_text(value: Str) -> Str {
+    let folds: Vec<SsPair> = ss_folds();
+    let text: Str = value;
+    let i: i64 = 0;
+    while i < len(folds) {
+        text = ss_replace_all(text, folds[i].first, folds[i].second);
+        i = i + 1;
+    }
+    return text;
+}
+
+fn ss_columns() -> Str { return ss_s("title, summary, user_text, assistant_text"); }
+fn ss_tokenizer() -> Str {
+    return ss_s("tokenize='porter unicode61 remove_diacritics 2'");
+}
+fn ss_indexed_types() -> Str { return ss_s("'user', 'assistant', 'compaction'"); }
+
+fn ss_fold_column(column: Str) -> Str {
+    let folds: Vec<SsPair> = ss_folds();
+    let text: Str = column;
+    let i: i64 = 0;
+    while i < len(folds) {
+        let next: Str = ss_s("replace(");
+        next = str_cat(next, text);
+        next = str_cat(next, ss_s(", '"));
+        next = str_cat(next, folds[i].first);
+        next = str_cat(next, ss_s("', '"));
+        next = str_cat(next, folds[i].second);
+        next = str_cat(next, ss_s("')"));
+        text = next;
+        i = i + 1;
+    }
+    return ss_cat3(text, ss_s(" AS "), column);
+}
+
+fn ss_source_view() -> Str {
+    let mt: Str = ss_int_str(ss_max_text());
+    let out: Str = ss_s("CREATE VIEW session_search_source AS\nSELECT source_id, session_id, ");
+    out = str_cat(out, ss_fold_column(ss_s("title")));
+    out = str_cat(out, ss_s(", "));
+    out = str_cat(out, ss_fold_column(ss_s("summary")));
+    out = str_cat(out, ss_s(", "));
+    out = str_cat(out, ss_fold_column(ss_s("user_text")));
+    out = str_cat(out, ss_s(", "));
+    out = str_cat(out, ss_fold_column(ss_s("assistant_text")));
+    out = str_cat(out, ss_s(" FROM (\n  SELECT id AS source_id, id AS session_id, substr(title, 1, "));
+    out = str_cat(out, mt);
+    out = str_cat(out, ss_s(") AS title, NULL AS summary, NULL AS user_text, NULL AS assistant_text\n  FROM session_v2 WHERE trim(coalesce(title, '')) <> ''\n  UNION ALL\n  SELECT m.id, m.session_id, NULL,\n    CASE WHEN m.type = 'compaction' AND json_extract(m.data, '$.status') = 'completed'\n      THEN nullif(substr(json_extract(m.data, '$.summary'), 1, "));
+    out = str_cat(out, mt);
+    out = str_cat(out, ss_s("), '') END,\n    CASE WHEN m.type = 'user' THEN nullif(substr(json_extract(m.data, '$.text'), 1, "));
+    out = str_cat(out, mt);
+    out = str_cat(out, ss_s("), '') END,\n    CASE WHEN m.type = 'assistant' AND json_extract(m.data, '$.time.completed') IS NOT NULL THEN substr((\n      SELECT group_concat(t, char(10) || char(10)) FROM (\n        SELECT 0 AS o, p.ordinal AS k, substr(json_extract(p.data, '$.text'), 1, "));
+    out = str_cat(out, mt);
+    out = str_cat(out, ss_s(") AS t\n        FROM session_part AS p WHERE p.message_id = m.id AND p.type = 'text' AND json_valid(p.data)\n        UNION ALL\n        SELECT 1, c.key, substr(json_extract(m.data, c.fullkey || '.text'), 1, "));
+    out = str_cat(out, mt);
+    out = str_cat(out, ss_s(")\n        FROM json_each(m.data, '$.content') AS c WHERE json_extract(m.data, c.fullkey || '.type') = 'text'\n        ORDER BY 1, 2\n      ) WHERE trim(t) <> ''\n    ), 1, "));
+    out = str_cat(out, mt);
+    out = str_cat(out, ss_s(") END\n  FROM session_message AS m\n  WHERE m.type IN ("));
+    out = str_cat(out, ss_indexed_types());
+    out = str_cat(out, ss_s(") AND json_valid(m.data) AND json_type(m.data) = 'object'\n) WHERE coalesce(title, summary, user_text, assistant_text) IS NOT NULL"));
+    return out;
+}
+
+fn ss_finished(row: Str) -> Str {
+    let out: Str = ss_s("(");
+    out = str_cat(out, row);
+    out = str_cat(out, ss_s(".type <> 'assistant' OR NOT json_valid("));
+    out = str_cat(out, row);
+    out = str_cat(out, ss_s(".data) OR json_extract("));
+    out = str_cat(out, row);
+    out = str_cat(out, ss_s(".data, '$.time.completed') IS NOT NULL)"));
+    return out;
+}
+
+fn ss_parent_finished(row: Str) -> Str {
+    let out: Str = ss_s("EXISTS (SELECT 1 FROM session_message AS m WHERE m.id = ");
+    out = str_cat(out, row);
+    out = str_cat(out, ss_s(".message_id AND m.type = 'assistant' AND json_valid(m.data) AND json_extract(m.data, '$.time.completed') IS NOT NULL)"));
+    return out;
+}
+
+fn ss_remove_sql(layout: SsLayout, id: Str) -> Str {
+    return match layout {
+        SsLayout::Compact => {
+            let out: Str = ss_s("DELETE FROM session_search WHERE rowid = (SELECT id FROM session_search_document WHERE source_id = ");
+            out = str_cat(out, id);
+            out = str_cat(out, ss_s("); DELETE FROM session_search_document WHERE source_id = "));
+            out = str_cat(out, id);
+            out = str_cat(out, ss_s(";"));
+            out
+        },
+        SsLayout::Text => {
+            ss_cat3(ss_s("DELETE FROM session_search_document WHERE source_id = "), id, ss_s(";"))
+        }
+    };
+}
+
+fn ss_layout_is_compact(layout: SsLayout) -> bool {
+    return match layout {
+        SsLayout::Compact => { true },
+        SsLayout::Text => { false }
+    };
+}
+
+fn ss_reindex_sql(layout: SsLayout, id: Str, session: Str) -> Str {
+    if ss_layout_is_compact(layout) {
+        let out: Str = ss_remove_sql(SsLayout::Compact, id);
+        out = str_cat(out, ss_s(" INSERT INTO session_search_document (source_id, session_id) VALUES ("));
+        out = str_cat(out, id);
+        out = str_cat(out, ss_s(", "));
+        out = str_cat(out, session);
+        out = str_cat(out, ss_s("); INSERT INTO session_search (rowid, "));
+        out = str_cat(out, ss_columns());
+        out = str_cat(out, ss_s(") SELECT document.id, source.title, source.summary, source.user_text, source.assistant_text FROM session_search_source AS source, session_search_document AS document WHERE source.source_id = "));
+        out = str_cat(out, id);
+        out = str_cat(out, ss_s(" AND document.source_id = "));
+        out = str_cat(out, id);
+        out = str_cat(out, ss_s(";"));
+        return out;
+    };
+    let out: Str = ss_s("DELETE FROM session_search_document WHERE source_id = ");
+    out = str_cat(out, id);
+    out = str_cat(out, ss_s("; INSERT INTO session_search_document (source_id, session_id, "));
+    out = str_cat(out, ss_columns());
+    out = str_cat(out, ss_s(") SELECT source_id, session_id, "));
+    out = str_cat(out, ss_columns());
+    out = str_cat(out, ss_s(" FROM session_search_source WHERE source_id = "));
+    out = str_cat(out, id);
+    out = str_cat(out, ss_s(";"));
+    return out;
+}
+
+fn ss_source_triggers(layout: SsLayout) -> Vec<SsPair> {
+    let out: Vec<SsPair> = Vec::new();
+    let body: Str = ss_s("AFTER INSERT ON session_message WHEN NEW.type IN (");
+    body = str_cat(body, ss_indexed_types());
+    body = str_cat(body, ss_s(") AND "));
+    body = str_cat(body, ss_finished(ss_s("NEW")));
+    body = str_cat(body, ss_s(" BEGIN "));
+    body = str_cat(body, ss_reindex_sql(layout, ss_s("NEW.id"), ss_s("NEW.session_id")));
+    body = str_cat(body, ss_s(" END"));
+    out.push(SsPair { first: ss_s("session_search_message_insert"), second: body });
+
+    body = ss_s("AFTER UPDATE OF type, data ON session_message WHEN (NEW.type IN (");
+    body = str_cat(body, ss_indexed_types());
+    body = str_cat(body, ss_s(") AND "));
+    body = str_cat(body, ss_finished(ss_s("NEW")));
+    body = str_cat(body, ss_s(") OR (OLD.type IN ("));
+    body = str_cat(body, ss_indexed_types());
+    body = str_cat(body, ss_s(") AND NEW.type NOT IN ("));
+    body = str_cat(body, ss_indexed_types());
+    body = str_cat(body, ss_s(")) BEGIN "));
+    body = str_cat(body, ss_reindex_sql(layout, ss_s("NEW.id"), ss_s("NEW.session_id")));
+    body = str_cat(body, ss_s(" END"));
+    out.push(SsPair { first: ss_s("session_search_message_update"), second: body });
+
+    body = ss_s("AFTER DELETE ON session_message WHEN OLD.type IN (");
+    body = str_cat(body, ss_indexed_types());
+    body = str_cat(body, ss_s(") BEGIN "));
+    body = str_cat(body, ss_remove_sql(layout, ss_s("OLD.id")));
+    body = str_cat(body, ss_s(" END"));
+    out.push(SsPair { first: ss_s("session_search_message_delete"), second: body });
+
+    body = ss_s("AFTER INSERT ON session_part WHEN NEW.type = 'text' AND ");
+    body = str_cat(body, ss_parent_finished(ss_s("NEW")));
+    body = str_cat(body, ss_s(" BEGIN "));
+    body = str_cat(body, ss_reindex_sql(layout, ss_s("NEW.message_id"), ss_s("NEW.session_id")));
+    body = str_cat(body, ss_s(" END"));
+    out.push(SsPair { first: ss_s("session_search_part_insert"), second: body });
+
+    body = ss_s("AFTER UPDATE OF type, data, ordinal ON session_part WHEN (NEW.type = 'text' OR OLD.type = 'text') AND ");
+    body = str_cat(body, ss_parent_finished(ss_s("NEW")));
+    body = str_cat(body, ss_s(" BEGIN "));
+    body = str_cat(body, ss_reindex_sql(layout, ss_s("NEW.message_id"), ss_s("NEW.session_id")));
+    body = str_cat(body, ss_s(" END"));
+    out.push(SsPair { first: ss_s("session_search_part_update"), second: body });
+
+    body = ss_s("AFTER DELETE ON session_part WHEN OLD.type = 'text' AND EXISTS (SELECT 1 FROM session_v2 AS s WHERE s.id = OLD.session_id) AND ");
+    body = str_cat(body, ss_parent_finished(ss_s("OLD")));
+    body = str_cat(body, ss_s(" BEGIN "));
+    body = str_cat(body, ss_reindex_sql(layout, ss_s("OLD.message_id"), ss_s("OLD.session_id")));
+    body = str_cat(body, ss_s(" END"));
+    out.push(SsPair { first: ss_s("session_search_part_delete"), second: body });
+
+    body = ss_s("AFTER INSERT ON session_v2 WHEN trim(coalesce(NEW.title, '')) <> '' BEGIN ");
+    body = str_cat(body, ss_reindex_sql(layout, ss_s("NEW.id"), ss_s("NEW.id")));
+    body = str_cat(body, ss_s(" END"));
+    out.push(SsPair { first: ss_s("session_search_session_insert"), second: body });
+
+    body = ss_s("AFTER UPDATE OF title ON session_v2 WHEN NEW.title IS NOT OLD.title BEGIN ");
+    body = str_cat(body, ss_reindex_sql(layout, ss_s("NEW.id"), ss_s("NEW.id")));
+    body = str_cat(body, ss_s(" END"));
+    out.push(SsPair { first: ss_s("session_search_session_update"), second: body });
+
+    body = ss_s("AFTER DELETE ON session_v2 BEGIN ");
+    body = str_cat(body, ss_remove_sql(layout, ss_s("OLD.id")));
+    body = str_cat(body, ss_s(" END"));
+    out.push(SsPair { first: ss_s("session_search_session_delete"), second: body });
+    return out;
+}
+
+fn ss_fts_sql(name: Str, layout: SsLayout) -> Str {
+    let out: Str = ss_cat3(ss_s("CREATE VIRTUAL TABLE "), name, ss_s(" USING fts5("));
+    out = str_cat(out, ss_columns());
+    return match layout {
+        SsLayout::Compact => {
+            out = str_cat(out, ss_s(", content='', contentless_delete=1, "));
+            out = str_cat(out, ss_tokenizer());
+            out = str_cat(out, ss_s(")"));
+            out
+        },
+        SsLayout::Text => {
+            out = str_cat(out, ss_s(", content='session_search_document', content_rowid='id', "));
+            out = str_cat(out, ss_tokenizer());
+            out = str_cat(out, ss_s(")"));
+            out
+        }
+    };
+}
+
+fn ss_document_sql(layout: SsLayout) -> Str {
+    return match layout {
+        SsLayout::Compact => {
+            ss_s("CREATE TABLE session_search_document (id INTEGER PRIMARY KEY, source_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL)")
+        },
+        SsLayout::Text => {
+            let out: Str = ss_s("CREATE TABLE session_search_document (id INTEGER PRIMARY KEY, source_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL, ");
+            out = str_cat(out, ss_columns());
+            out = str_cat(out, ss_s(")"));
+            out
+        }
+    };
+}
+
+fn ss_layout_triggers(layout: SsLayout) -> Vec<SsPair> {
+    let out: Vec<SsPair> = Vec::new();
+    match layout {
+        SsLayout::Compact => {},
+        SsLayout::Text => {
+            let body: Str = ss_s("AFTER INSERT ON session_search_document BEGIN INSERT INTO session_search (rowid, ");
+            body = str_cat(body, ss_columns());
+            body = str_cat(body, ss_s(") VALUES (NEW.id, NEW.title, NEW.summary, NEW.user_text, NEW.assistant_text); END"));
+            out.push(SsPair { first: ss_s("session_search_document_insert"), second: body });
+            body = ss_s("AFTER DELETE ON session_search_document BEGIN INSERT INTO session_search (session_search, rowid, ");
+            body = str_cat(body, ss_columns());
+            body = str_cat(body, ss_s(") VALUES ('delete', OLD.id, OLD.title, OLD.summary, OLD.user_text, OLD.assistant_text); END"));
+            out.push(SsPair { first: ss_s("session_search_document_delete"), second: body });
+        }
+    };
+    return out;
+}
+
+fn ss_expected_objects(layout: SsLayout) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ss_s("session_search"));
+    out.push(ss_s("session_search_document"));
+    out.push(ss_s("session_search_source"));
+    let src: Vec<SsPair> = ss_source_triggers(layout);
+    let i: i64 = 0;
+    while i < len(src) {
+        out.push(src[i].first);
+        i = i + 1;
+    }
+    let lay: Vec<SsPair> = ss_layout_triggers(layout);
+    i = 0;
+    while i < len(lay) {
+        out.push(lay[i].first);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- host face: Sqlite_store + Message.now_ms scripted ----
+
+struct SsRow {
+    cells: Vec<Option<Str>>,
+}
+
+struct SsDb {
+    exec_ok: Vec<bool>,
+    exec_kind: Vec<i64>,
+    exec_err: Vec<Str>,
+    exec_line_start: Vec<i64>,
+    exec_line_count: Vec<i64>,
+    exec_lines: Vec<Str>,
+    exec_idx: i64,
+    query_ok: Vec<bool>,
+    query_kind: Vec<i64>,
+    query_err: Vec<Str>,
+    query_row_start: Vec<i64>,
+    query_row_count: Vec<i64>,
+    query_idx: i64,
+    one_ok: Vec<bool>,
+    one_kind: Vec<i64>,
+    one_err: Vec<Str>,
+    one_row: Vec<i64>,
+    one_idx: i64,
+    rows: Vec<SsRow>,
+    now_vals: Vec<i64>,
+    now_idx: i64,
+    log: Vec<Str>,
+}
+
+fn ss_db_new() -> SsDb {
+    return SsDb {
+        exec_ok: Vec::new(), exec_kind: Vec::new(), exec_err: Vec::new(),
+        exec_line_start: Vec::new(), exec_line_count: Vec::new(),
+        exec_lines: Vec::new(), exec_idx: 0,
+        query_ok: Vec::new(), query_kind: Vec::new(), query_err: Vec::new(),
+        query_row_start: Vec::new(), query_row_count: Vec::new(), query_idx: 0,
+        one_ok: Vec::new(), one_kind: Vec::new(), one_err: Vec::new(),
+        one_row: Vec::new(), one_idx: 0,
+        rows: Vec::new(), now_vals: Vec::new(), now_idx: 0, log: Vec::new()
+    };
+}
+
+// Script builders (host-model API for the harness / embedder).
+fn ss_db_exec_ok(db: &SsDb, lines: Vec<Str>) {
+    db.exec_ok.push(true);
+    db.exec_kind.push(0);
+    db.exec_err.push(ss_s(""));
+    db.exec_line_start.push(len(db.exec_lines));
+    db.exec_line_count.push(len(lines));
+    let i: i64 = 0;
+    while i < len(lines) {
+        db.exec_lines.push(lines[i]);
+        i = i + 1;
+    }
+}
+
+fn ss_db_exec_err(db: &SsDb, kind: i64, err: Str) {
+    db.exec_ok.push(false);
+    db.exec_kind.push(kind);
+    db.exec_err.push(err);
+    db.exec_line_start.push(len(db.exec_lines));
+    db.exec_line_count.push(0);
+}
+
+fn ss_db_query_ok(db: &SsDb, rows: Vec<SsRow>) {
+    db.query_ok.push(true);
+    db.query_kind.push(0);
+    db.query_err.push(ss_s(""));
+    db.query_row_start.push(len(db.rows));
+    db.query_row_count.push(len(rows));
+    let i: i64 = 0;
+    while i < len(rows) {
+        db.rows.push(rows[i]);
+        i = i + 1;
+    }
+}
+
+fn ss_db_query_err(db: &SsDb, kind: i64, err: Str) {
+    db.query_ok.push(false);
+    db.query_kind.push(kind);
+    db.query_err.push(err);
+    db.query_row_start.push(len(db.rows));
+    db.query_row_count.push(0);
+}
+
+// row_idx is an index into db.rows, or -1 for no row. Use
+// ss_db_one_ok_row to append the row and script it in one call.
+fn ss_db_one_ok(db: &SsDb, row_idx: i64) {
+    db.one_ok.push(true);
+    db.one_kind.push(0);
+    db.one_err.push(ss_s(""));
+    db.one_row.push(row_idx);
+}
+
+fn ss_db_one_ok_row(db: &SsDb, row: SsRow) {
+    let idx: i64 = len(db.rows);
+    db.rows.push(row);
+    ss_db_one_ok(db, idx);
+}
+
+fn ss_db_one_err(db: &SsDb, kind: i64, err: Str) {
+    db.one_ok.push(false);
+    db.one_kind.push(kind);
+    db.one_err.push(err);
+    db.one_row.push(-1);
+}
+
+fn ss_db_now(db: &SsDb, value: i64) {
+    db.now_vals.push(value);
+}
+
+fn ss_error_to_string(kind: i64, err: Str) -> Str {
+    if kind == 1 { return str_cat(ss_s("not found: "), err); };
+    return err;
+}
+
+// Sqlite_store.sql_text: CAST(x'<hex>' AS TEXT).
+fn ss_sql_text(value: Str) -> Str {
+    let out: Str = ss_s("CAST(x'");
+    let i: i64 = 0;
+    while i < ss_len(value) {
+        let b: i64 = ss_byte(value, i);
+        let hi: i64 = b >> 4;
+        let lo: i64 = b & 15;
+        if hi < 10 { out = str_cat(out, ss_byte_str(48 + hi)); }
+        else { out = str_cat(out, ss_byte_str(87 + hi)); };
+        if lo < 10 { out = str_cat(out, ss_byte_str(48 + lo)); }
+        else { out = str_cat(out, ss_byte_str(87 + lo)); };
+        i = i + 1;
+    }
+    return str_cat(out, ss_s("' AS TEXT)"));
+}
+
+fn ss_text(value: Str) -> Str {
+    return ss_sql_text(value);
+}
+
+fn ss_exec(db: &SsDb, script: Str) -> Result<Vec<Str>, Str> {
+    db.log.push(str_cat(ss_s("exec:"), script));
+    if db.exec_idx >= len(db.exec_ok) {
+        return Err(ss_s("script exhausted: exec"));
+    };
+    let idx: i64 = db.exec_idx;
+    db.exec_idx = idx + 1;
+    if !db.exec_ok[idx] {
+        return Err(ss_error_to_string(db.exec_kind[idx], db.exec_err[idx]));
+    };
+    let lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < db.exec_line_count[idx] {
+        lines.push(db.exec_lines[db.exec_line_start[idx] + i]);
+        i = i + 1;
+    }
+    return Ok(lines);
+}
+
+fn ss_query_rows(db: &SsDb, columns: &Vec<Str>, rest: Str) -> Result<Vec<SsRow>, Str> {
+    let entry: Str = ss_s("query:");
+    entry = str_cat(entry, ss_concat(ss_byte_str(31), columns));
+    entry = str_cat(entry, ss_byte_str(30));
+    entry = str_cat(entry, rest);
+    db.log.push(entry);
+    if db.query_idx >= len(db.query_ok) {
+        return Err(ss_s("script exhausted: query"));
+    };
+    let idx: i64 = db.query_idx;
+    db.query_idx = idx + 1;
+    if !db.query_ok[idx] {
+        return Err(ss_error_to_string(db.query_kind[idx], db.query_err[idx]));
+    };
+    let rows: Vec<SsRow> = Vec::new();
+    let i: i64 = 0;
+    while i < db.query_row_count[idx] {
+        rows.push(db.rows[db.query_row_start[idx] + i]);
+        i = i + 1;
+    }
+    return Ok(rows);
+}
+
+fn ss_query_one(db: &SsDb, columns: &Vec<Str>, rest: Str) -> Result<Option<SsRow>, Str> {
+    let entry: Str = ss_s("one:");
+    entry = str_cat(entry, ss_concat(ss_byte_str(31), columns));
+    entry = str_cat(entry, ss_byte_str(30));
+    entry = str_cat(entry, rest);
+    db.log.push(entry);
+    if db.one_idx >= len(db.one_ok) {
+        return Err(ss_s("script exhausted: query_one"));
+    };
+    let idx: i64 = db.one_idx;
+    db.one_idx = idx + 1;
+    if !db.one_ok[idx] {
+        return Err(ss_error_to_string(db.one_kind[idx], db.one_err[idx]));
+    };
+    if db.one_row[idx] < 0 { return Ok(None); };
+    return Ok(Some(db.rows[db.one_row[idx]]));
+}
+
+fn ss_now_ms(db: &SsDb) -> i64 {
+    if db.now_idx >= len(db.now_vals) { return 0; };
+    let value: i64 = db.now_vals[db.now_idx];
+    db.now_idx = db.now_idx + 1;
+    return value;
+}
+
+// ---- integer / float literal parsing (OCaml grammars) ----
+
+fn ss_digit_value(c: i64, base: i64) -> i64 {
+    let v: i64 = -1;
+    if c >= 48 && c <= 57 { v = c - 48; };
+    if c >= 97 && c <= 102 { v = c - 87; };
+    if c >= 65 && c <= 70 { v = c - 55; };
+    if v >= base { return -1; };
+    return v;
+}
+
+// int_of_string_opt (63-bit) when int64_mode is false,
+// Int64.of_string_opt when true.
+fn ss_int_of_string_opt_mode(text: Str, int64_mode: bool) -> Option<i64> {
+    let n: i64 = ss_len(text);
+    if n == 0 { return None; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    if ss_byte(text, 0) == 43 { i = 1; }
+    else if ss_byte(text, 0) == 45 { i = 1; neg = true; };
+    if i >= n { return None; };
+    let base: i64 = 10;
+    if i + 1 < n && ss_byte(text, i) == 48 {
+        let p: i64 = ss_byte(text, i + 1);
+        if p == 120 || p == 88 { base = 16; i = i + 2; }
+        else if p == 111 || p == 79 { base = 8; i = i + 2; }
+        else if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    if i >= n { return None; };
+    if ss_digit_value(ss_byte(text, i), base) < 0 { return None; };
+    let limit: u64 = 4611686018427387903;
+    if int64_mode { limit = 9223372036854775807; };
+    if neg { limit = limit + 1; };
+    let acc: u64 = 0;
+    while i < n {
+        let c: i64 = ss_byte(text, i);
+        if c == 95 {
+            i = i + 1;
+        } else {
+            let d: i64 = ss_digit_value(c, base);
+            if d < 0 { return None; };
+            if acc > (limit - (d as u64)) / (base as u64) { return None; };
+            acc = acc * (base as u64) + (d as u64);
+            i = i + 1;
+        };
+    }
+    if neg {
+        if acc == (9223372036854775807 as u64) + 1 { return Some(0 - 9223372036854775807 - 1); };
+        return Some(0 - (acc as i64));
+    };
+    return Some(acc as i64);
+}
+
+fn ss_int_of_string_opt(text: Str) -> Option<i64> {
+    return ss_int_of_string_opt_mode(text, false);
+}
+
+fn ss_int64_of_string_opt(text: Str) -> Option<i64> {
+    return ss_int_of_string_opt_mode(text, true);
+}
+
+fn ss_is_space(c: i64) -> bool {
+    return c == 32 || (c >= 9 && c <= 13);
+}
+
+fn ss_lower_byte(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; };
+    return c;
+}
+
+// Json.as_int over a JsonT value: float_of_string grammar on the
+// Number raw text (leading whitespace, sign, underscores anywhere,
+// hex floats, inf/nan), integer-valued and |f| < 2^53.
+fn ss_json_as_int(value: &JsonT) -> Option<i64> {
+    let raw: Str = match value {
+        JsonT::JNumber(r) => { r },
+        _ => { return None; }
+    };
+    // Strip underscores (float_of_string ignores them anywhere).
+    let clean: Str = ss_s("");
+    let i: i64 = 0;
+    while i < ss_len(raw) {
+        if ss_byte(raw, i) != 95 {
+            clean = str_cat(clean, ss_byte_str(ss_byte(raw, i)));
+        };
+        i = i + 1;
+    }
+    let n: i64 = ss_len(clean);
+    i = 0;
+    while i < n && ss_is_space(ss_byte(clean, i)) { i = i + 1; }
+    let neg: bool = false;
+    if i < n && (ss_byte(clean, i) == 43 || ss_byte(clean, i) == 45) {
+        neg = ss_byte(clean, i) == 45;
+        i = i + 1;
+    };
+    if i >= n { return None; };
+    // inf / infinity / nan (case-insensitive): never an int.
+    let rest: Str = ss_s("");
+    let j: i64 = i;
+    while j < n {
+        rest = str_cat(rest, ss_byte_str(ss_lower_byte(ss_byte(clean, j))));
+        j = j + 1;
+    }
+    if str_equal(rest, ss_s("inf")) || str_equal(rest, ss_s("infinity")) {
+        return None;
+    };
+    if ss_len(rest) >= 3 && str_equal(ss_sub(rest, 0, 3), ss_s("nan")) {
+        return None;
+    };
+    let f: f64 = 0.0;
+    if i + 1 < n && ss_byte(clean, i) == 48
+        && (ss_byte(clean, i + 1) == 120 || ss_byte(clean, i + 1) == 88) {
+        // Hex float: hexdigits [. hexdigits] [pP sign digits].
+        i = i + 2;
+        let int_digits: i64 = 0;
+        while i < n && ss_digit_value(ss_byte(clean, i), 16) >= 0 {
+            f = f * 16.0 + (ss_digit_value(ss_byte(clean, i), 16) as f64);
+            int_digits = int_digits + 1;
+            i = i + 1;
+        }
+        let frac_digits: i64 = 0;
+        if i < n && ss_byte(clean, i) == 46 {
+            i = i + 1;
+            let scale: f64 = 1.0;
+            while i < n && ss_digit_value(ss_byte(clean, i), 16) >= 0 {
+                scale = scale / 16.0;
+                f = f + (ss_digit_value(ss_byte(clean, i), 16) as f64) * scale;
+                frac_digits = frac_digits + 1;
+                i = i + 1;
+            }
+        };
+        if int_digits + frac_digits == 0 { return None; };
+        if i < n && (ss_byte(clean, i) == 112 || ss_byte(clean, i) == 80) {
+            i = i + 1;
+            let eneg: bool = false;
+            if i < n && (ss_byte(clean, i) == 43 || ss_byte(clean, i) == 45) {
+                eneg = ss_byte(clean, i) == 45;
+                i = i + 1;
+            };
+            if i >= n || ss_digit_value(ss_byte(clean, i), 10) < 0 {
+                return None;
+            };
+            let exp: i64 = 0;
+            while i < n && ss_digit_value(ss_byte(clean, i), 10) >= 0 {
+                if exp < 100000 {
+                    exp = exp * 10 + ss_digit_value(ss_byte(clean, i), 10);
+                };
+                i = i + 1;
+            }
+            let k: i64 = 0;
+            while k < exp && k < 10000 {
+                if eneg { f = f / 2.0; } else { f = f * 2.0; };
+                k = k + 1;
+            }
+        };
+        if i != n { return None; };
+        if neg { f = 0.0 - f; };
+    } else {
+        // Decimal: digits [. digits] | . digits, optional exponent.
+        let int_start: i64 = i;
+        while i < n && ss_digit_value(ss_byte(clean, i), 10) >= 0 { i = i + 1; }
+        let int_end: i64 = i;
+        let frac_start: i64 = i;
+        let frac_end: i64 = i;
+        if i < n && ss_byte(clean, i) == 46 {
+            i = i + 1;
+            frac_start = i;
+            while i < n && ss_digit_value(ss_byte(clean, i), 10) >= 0 { i = i + 1; }
+            frac_end = i;
+        };
+        if int_end == int_start && frac_end == frac_start { return None; };
+        let exp_part: Str = ss_s("");
+        if i < n && (ss_byte(clean, i) == 101 || ss_byte(clean, i) == 69) {
+            let e_start: i64 = i;
+            i = i + 1;
+            if i < n && (ss_byte(clean, i) == 43 || ss_byte(clean, i) == 45) {
+                i = i + 1;
+            };
+            if i >= n || ss_digit_value(ss_byte(clean, i), 10) < 0 {
+                return None;
+            };
+            while i < n && ss_digit_value(ss_byte(clean, i), 10) >= 0 { i = i + 1; }
+            exp_part = ss_sub(clean, e_start, i - e_start);
+        };
+        if i != n { return None; };
+        let norm: Str = ss_s("");
+        if neg { norm = ss_s("-"); };
+        if int_end > int_start {
+            norm = str_cat(norm, ss_sub(clean, int_start, int_end - int_start));
+        } else {
+            norm = str_cat(norm, ss_s("0"));
+        };
+        if frac_end > frac_start {
+            norm = str_cat(norm, ss_s("."));
+            norm = str_cat(norm, ss_sub(clean, frac_start, frac_end - frac_start));
+        };
+        norm = str_cat(norm, exp_part);
+        let bits: Option<u64> = jsone_parse_number_bits(norm);
+        match bits {
+            Some(b) => { f = f64_from_bits(b); },
+            None => { return None; }
+        };
+    };
+    let bound: f64 = 9007199254740992.0;
+    if f < bound && f > (0.0 - bound) {
+        let v: i64 = f as i64;
+        if (v as f64) == f { return Some(v); };
+    };
+    return None;
+}
+
+// ---- Json helpers over JsonT ----
+
+fn ss_json_find(key: Str, value: &JsonT) -> Option<JsonT> {
+    return json_find(key, value);
+}
+
+fn ss_json_string(value: Option<JsonT>) -> Option<Str> {
+    return match value {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { Some(s) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn ss_field(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: ss_s(key), value: value };
+}
+
+// ---- build state in kv ----
+
+fn ss_push_field(fields: &Vec<JsonTField>, key: string, value: JsonT) {
+    fields.push(ss_field(key, value));
+}
+
+fn ss_state_to_json(state: SsState) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_push_field(&fields, "version", JsonT::JNumber(ss_int_str(state.version)));
+    ss_push_field(&fields, "layout", JsonT::JString(ss_layout_name(state.layout)));
+    let status: Str = match state.status {
+        SsStatus::Building => { ss_s("building") },
+        SsStatus::Done => { ss_s("done") },
+        SsStatus::Failed => { ss_s("failed") }
+    };
+    ss_push_field(&fields, "status", JsonT::JString(status));
+    let phase: Str = match state.phase {
+        SsPhase::Titles => { ss_s("titles") },
+        SsPhase::Messages => { ss_s("messages") }
+    };
+    ss_push_field(&fields, "phase", JsonT::JString(phase));
+    match state.after {
+        Some(after) => { ss_push_field(&fields, "after", JsonT::JString(after)); },
+        None => {}
+    };
+    ss_push_field(&fields, "processed", JsonT::JNumber(ss_int_str(state.processed)));
+    ss_push_field(&fields, "total", JsonT::JNumber(ss_int_str(state.total)));
+    ss_push_field(&fields, "skipped", JsonT::JNumber(ss_int_str(state.skipped)));
+    match state.error {
+        Some(error) => { ss_push_field(&fields, "error", JsonT::JString(error)); },
+        None => {}
+    };
+    return JsonT::JObject(fields);
+}
+
+fn ss_state_of_json(value: JsonT) -> Option<SsState> {
+    let fields: Vec<JsonTField> = Vec::new();
+    let is_object: bool = false;
+    match value {
+        JsonT::JObject(fs) => { fields = fs; is_object = true; },
+        _ => {}
+    };
+    if !is_object { return None; };
+    let obj: JsonT = JsonT::JObject(fields);
+    let version_v: i64 = 0;
+    let has_version: bool = false;
+    match ss_json_find(ss_s("version"), &obj) {
+        Some(v) => {
+            match ss_json_as_int(&v) {
+                Some(n) => { version_v = n; has_version = true; },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    let layout_compact: bool = true;
+    let has_layout: bool = false;
+    match ss_json_string(ss_json_find(ss_s("layout"), &obj)) {
+        Some(name) => {
+            match ss_layout_of_name(name) {
+                Some(layout) => {
+                    layout_compact = ss_layout_is_compact(layout);
+                    has_layout = true;
+                },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    let status_s: Str = ss_s("");
+    let has_status: bool = false;
+    match ss_json_string(ss_json_find(ss_s("status"), &obj)) {
+        Some(v) => { status_s = v; has_status = true; },
+        None => {}
+    };
+    let phase_s: Str = ss_s("");
+    let has_phase: bool = false;
+    match ss_json_string(ss_json_find(ss_s("phase"), &obj)) {
+        Some(v) => { phase_s = v; has_phase = true; },
+        None => {}
+    };
+    let processed_v: i64 = 0;
+    let has_processed: bool = false;
+    match ss_json_find(ss_s("processed"), &obj) {
+        Some(v) => {
+            match ss_json_as_int(&v) {
+                Some(n) => { processed_v = n; has_processed = true; },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    let total_v: i64 = 0;
+    let has_total: bool = false;
+    match ss_json_find(ss_s("total"), &obj) {
+        Some(v) => {
+            match ss_json_as_int(&v) {
+                Some(n) => { total_v = n; has_total = true; },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    let skipped_v: i64 = 0;
+    let has_skipped: bool = false;
+    match ss_json_find(ss_s("skipped"), &obj) {
+        Some(v) => {
+            match ss_json_as_int(&v) {
+                Some(n) => { skipped_v = n; has_skipped = true; },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    if !has_version || !has_layout || !has_status || !has_phase
+        || !has_processed || !has_total || !has_skipped {
+        return None;
+    };
+    let status: SsStatus = SsStatus::Building;
+    let status_ok: bool = true;
+    if str_equal(status_s, ss_s("building")) {
+        status = SsStatus::Building;
+    } else if str_equal(status_s, ss_s("done")) {
+        status = SsStatus::Done;
+    } else if str_equal(status_s, ss_s("failed")) {
+        status = SsStatus::Failed;
+    } else {
+        status_ok = false;
+    };
+    if !status_ok { return None; };
+    let phase: SsPhase = SsPhase::Titles;
+    let phase_ok: bool = true;
+    if str_equal(phase_s, ss_s("titles")) {
+        phase = SsPhase::Titles;
+    } else if str_equal(phase_s, ss_s("messages")) {
+        phase = SsPhase::Messages;
+    } else {
+        phase_ok = false;
+    };
+    if !phase_ok { return None; };
+    let layout: SsLayout = SsLayout::Text;
+    if layout_compact { layout = SsLayout::Compact; };
+    return Some(SsState {
+        version: version_v,
+        layout: layout,
+        status: status,
+        phase: phase,
+        after: ss_json_string(ss_json_find(ss_s("after"), &obj)),
+        processed: processed_v,
+        total: total_v,
+        skipped: skipped_v,
+        error: ss_json_string(ss_json_find(ss_s("error"), &obj))
+    });
+}
+
+enum SsRawState {
+    RawNone,
+    RawVersion(i64),
+    RawState(SsState),
+}
+
+fn ss_read_state(db: &SsDb) -> Result<SsRawState, Str> {
+    let columns: Vec<Str> = Vec::new();
+    columns.push(ss_s("value"));
+    let rest: Str = str_cat(ss_s("FROM kv WHERE key = "), ss_text(ss_state_key()));
+    let row: Result<Option<SsRow>, Str> = ss_query_one(db, &columns, rest);
+    match row {
+        Err(e) => { return Err(e); },
+        Ok(opt) => {
+            match opt {
+                Some(r) => {
+                    if len(r.cells) == 1 {
+                        match r.cells[0] {
+                            Some(value) => {
+                                match jsonm_parse(value) {
+                                    Some(json) => {
+                                        match ss_state_of_json(json) {
+                                            Some(state) => {
+                                                return Ok(SsRawState::RawState(state));
+                                            },
+                                            None => {
+                                                match ss_json_find(ss_s("version"), &json) {
+                                                    Some(v) => {
+                                                        match ss_json_as_int(&v) {
+                                                            Some(version) => {
+                                                                return Ok(SsRawState::RawVersion(version));
+                                                            },
+                                                            None => {
+                                                                return Ok(SsRawState::RawNone);
+                                                            }
+                                                        };
+                                                    },
+                                                    None => {
+                                                        return Ok(SsRawState::RawNone);
+                                                    }
+                                                };
+                                            }
+                                        };
+                                    },
+                                    None => { return Ok(SsRawState::RawNone); }
+                                };
+                            },
+                            None => { return Ok(SsRawState::RawNone); }
+                        };
+                    };
+                    return Ok(SsRawState::RawNone);
+                },
+                None => { return Ok(SsRawState::RawNone); }
+            };
+        }
+    };
+}
+
+fn ss_write_state(db: &SsDb, state: SsState) -> Result<i64, Str> {
+    let now: Str = ss_int_str(ss_now_ms(db));
+    let script: Str = ss_s("INSERT INTO kv (key, value, time_created, time_updated) VALUES (");
+    script = str_cat(script, ss_text(ss_state_key()));
+    script = str_cat(script, ss_s(", "));
+    script = str_cat(script, ss_text(json_t_to_string(ss_state_to_json(state))));
+    script = str_cat(script, ss_s(", "));
+    script = str_cat(script, now);
+    script = str_cat(script, ss_s(", "));
+    script = str_cat(script, now);
+    script = str_cat(script, ss_s(") ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = excluded.time_updated;"));
+    match ss_exec(db, script) {
+        Ok(_) => { return Ok(0); },
+        Err(e) => { return Err(e); }
+    };
+}
+
+fn ss_current(raw: SsRawState) -> Option<SsState> {
+    return match raw {
+        SsRawState::RawState(state) => {
+            if state.version == ss_version() { Some(state) } else { None }
+        },
+        _ => { None }
+    };
+}
+
+fn ss_total_count(db: &SsDb) -> Result<i64, Str> {
+    let columns: Vec<Str> = Vec::new();
+    columns.push(ss_s("(SELECT count(*) FROM session_v2) + (SELECT count(*) FROM session_message)"));
+    match ss_query_one(db, &columns, ss_s("")) {
+        Err(e) => { return Err(e); },
+        Ok(opt) => {
+            match opt {
+                Some(r) => {
+                    if len(r.cells) == 1 {
+                        match r.cells[0] {
+                            Some(count) => {
+                                match ss_int_of_string_opt(count) {
+                                    Some(v) => { return Ok(v); },
+                                    None => { return Ok(0); }
+                                };
+                            },
+                            None => { return Ok(0); }
+                        };
+                    };
+                    return Ok(0);
+                },
+                None => { return Ok(0); }
+            };
+        }
+    };
+}
+
+// ---- ensure / build ----
+
+fn ss_object_names(db: &SsDb) -> Result<Vec<Str>, Str> {
+    let columns: Vec<Str> = Vec::new();
+    columns.push(ss_s("name"));
+    match ss_query_rows(db, &columns,
+        ss_s("FROM sqlite_master WHERE name GLOB 'session_search*' AND type IN ('table', 'view', 'trigger')")) {
+        Err(e) => { return Err(e); },
+        Ok(rows) => {
+            let names: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(rows) {
+                if len(rows[i].cells) == 1 {
+                    match rows[i].cells[0] {
+                        Some(name) => { names.push(name); },
+                        None => {}
+                    };
+                };
+                i = i + 1;
+            }
+            return Ok(names);
+        }
+    };
+}
+
+fn ss_probe(db: &SsDb, index: bool) -> Option<Str> {
+    match ss_exec(db, ss_s("SELECT json_extract('{\"a\":[1]}', '$.a'), json_valid('{}'), json_type('{}'), (SELECT count(*) FROM json_each('[1]'));")) {
+        Err(reason) => { return Some(reason); },
+        Ok(_) => {
+            if !index { return None; };
+            match ss_exec(db, ss_s("SELECT rowid FROM session_search WHERE rowid = 0;")) {
+                Err(reason) => { return Some(reason); },
+                Ok(_) => { return None; }
+            };
+        }
+    };
+}
+
+// immediate wrapper for creatable: body creates + drops the probe.
+fn ss_creatable(db: &SsDb, layout: SsLayout) -> Option<Str> {
+    match ss_exec(db, ss_s("BEGIN IMMEDIATE;")) {
+        Err(e) => { return Some(e); },
+        Ok(_) => {}
+    };
+    let body_err: Option<Str> = None;
+    match ss_exec(db, str_cat(ss_fts_sql(ss_s("session_search_probe"), layout), ss_s(";"))) {
+        Err(e) => { body_err = Some(e); },
+        Ok(_) => {
+            match ss_exec(db, ss_s("DROP TABLE session_search_probe;")) {
+                Err(e) => { body_err = Some(e); },
+                Ok(_) => {}
+            };
+        }
+    };
+    match body_err {
+        Some(e) => {
+            match ss_exec(db, ss_s("ROLLBACK;")) {
+                Ok(_) => {},
+                Err(_) => {}
+            };
+            return Some(e);
+        },
+        None => {
+            match ss_exec(db, ss_s("COMMIT;")) {
+                Err(e) => { return Some(e); },
+                Ok(_) => { return None; }
+            };
+        }
+    };
+}
+
+fn ss_unlink(db: &SsDb) -> Result<i64, Str> {
+    let columns: Vec<Str> = Vec::new();
+    columns.push(ss_s("name"));
+    let rows: Vec<SsRow> = match ss_query_rows(db, &columns,
+        ss_s("FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'session_search*'")) {
+        Err(e) => { return Err(e); },
+        Ok(r) => { r }
+    };
+    let i: i64 = 0;
+    while i < len(rows) {
+        if len(rows[i].cells) == 1 {
+            match rows[i].cells[0] {
+                Some(name) => {
+                    let script: Str = ss_cat3(ss_s("DROP TRIGGER "), name, ss_s(";"));
+                    match ss_exec(db, script) {
+                        Err(e) => { return Err(e); },
+                        Ok(_) => {}
+                    };
+                },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    match ss_exec(db, ss_s("DROP VIEW IF EXISTS session_search_source;")) {
+        Err(e) => { return Err(e); },
+        Ok(_) => { return Ok(0); }
+    };
+}
+
+fn ss_link(db: &SsDb, layout: SsLayout) -> Result<i64, Str> {
+    match ss_exec(db, str_cat(ss_source_view(), ss_s(";"))) {
+        Err(e) => { return Err(e); },
+        Ok(_) => {}
+    };
+    let triggers: Vec<SsPair> = ss_layout_triggers(layout);
+    let src: Vec<SsPair> = ss_source_triggers(layout);
+    let i: i64 = 0;
+    while i < len(src) {
+        triggers.push(src[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(triggers) {
+        let script: Str = ss_s("CREATE TRIGGER ");
+        script = str_cat(script, triggers[i].first);
+        script = str_cat(script, ss_s(" "));
+        script = str_cat(script, triggers[i].second);
+        script = str_cat(script, ss_s(";"));
+        match ss_exec(db, script) {
+            Err(e) => { return Err(e); },
+            Ok(_) => {}
+        };
+        i = i + 1;
+    }
+    return Ok(0);
+}
+
+fn ss_reset(db: &SsDb, layout: SsLayout) -> Result<i64, Str> {
+    match ss_unlink(db) {
+        Err(e) => { return Err(e); },
+        Ok(_) => {}
+    };
+    match ss_exec(db, ss_s("DROP TABLE IF EXISTS session_search;")) {
+        Err(e) => { return Err(e); },
+        Ok(_) => {}
+    };
+    match ss_exec(db, ss_s("DROP TABLE IF EXISTS session_search_document;")) {
+        Err(e) => { return Err(e); },
+        Ok(_) => {}
+    };
+    match ss_exec(db, str_cat(ss_document_sql(layout), ss_s(";"))) {
+        Err(e) => { return Err(e); },
+        Ok(_) => {}
+    };
+    match ss_exec(db, str_cat(ss_fts_sql(ss_s("session_search"), layout), ss_s(";"))) {
+        Err(e) => { return Err(e); },
+        Ok(_) => {}
+    };
+    return ss_link(db, layout);
+}
+
+fn ss_all_present(names: &Vec<Str>, layout: SsLayout) -> bool {
+    let expected: Vec<Str> = ss_expected_objects(layout);
+    let i: i64 = 0;
+    while i < len(expected) {
+        if !ss_str_mem(names, expected[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ss_ensure_body(db: &SsDb, layout: SsLayout) -> Result<SsEnsured, Str> {
+    let raw: SsRawState = match ss_read_state(db) {
+        Err(e) => { return Err(e); },
+        Ok(r) => { r }
+    };
+    match raw {
+        SsRawState::RawVersion(newer) => {
+            if newer > ss_version() { return Ok(SsEnsured::Newer); };
+        },
+        SsRawState::RawState(state) => {
+            if state.version > ss_version() { return Ok(SsEnsured::Newer); };
+        },
+        SsRawState::RawNone => {}
+    };
+    let present: Vec<Str> = match ss_object_names(db) {
+        Err(e) => { return Err(e); },
+        Ok(n) => { n }
+    };
+    match ss_current(raw) {
+        Some(state) => {
+            let same_layout: bool = match state.layout {
+                SsLayout::Compact => {
+                    match layout { SsLayout::Compact => { true }, SsLayout::Text => { false } }
+                },
+                SsLayout::Text => {
+                    match layout { SsLayout::Compact => { false }, SsLayout::Text => { true } }
+                }
+            };
+            if same_layout && ss_all_present(&present, layout) {
+                return Ok(SsEnsured::Ready(state));
+            };
+        },
+        None => {}
+    };
+    match ss_reset(db, layout) {
+        Err(e) => { return Err(e); },
+        Ok(_) => {}
+    };
+    let total: i64 = match ss_total_count(db) {
+        Err(e) => { return Err(e); },
+        Ok(t) => { t }
+    };
+    let next: SsState = SsState {
+        version: ss_version(), layout: layout, status: SsStatus::Building,
+        phase: SsPhase::Titles, after: None, processed: 0, total: total,
+        skipped: 0, error: None
+    };
+    match ss_write_state(db, next) {
+        Err(e) => { return Err(e); },
+        Ok(_) => { return Ok(SsEnsured::Ready(next)); }
+    };
+}
+
+fn ss_ensure(db: &SsDb) -> Result<SsEnsured, Str> {
+    let names: Vec<Str> = match ss_object_names(db) {
+        Err(e) => { return Err(e); },
+        Ok(n) => { n }
+    };
+    match ss_probe(db, ss_str_mem(&names, ss_s("session_search"))) {
+        Some(reason) => { return Ok(SsEnsured::Unsupported(reason)); },
+        None => {}
+    };
+    let before: SsRawState = match ss_read_state(db) {
+        Err(e) => { return Err(e); },
+        Ok(r) => { r }
+    };
+    match before {
+        SsRawState::RawVersion(newer) => {
+            if newer > ss_version() { return Ok(SsEnsured::Newer); };
+        },
+        SsRawState::RawState(state) => {
+            if state.version > ss_version() { return Ok(SsEnsured::Newer); };
+        },
+        SsRawState::RawNone => {}
+    };
+    match ss_current(before) {
+        Some(state) => {
+            if ss_all_present(&names, state.layout) {
+                return Ok(SsEnsured::Ready(state));
+            };
+        },
+        None => {}
+    };
+    let kept: Option<SsLayout> = None;
+    match ss_current(before) {
+        Some(state) => {
+            match ss_creatable(db, state.layout) {
+                None => { kept = Some(state.layout); },
+                Some(_) => {}
+            };
+        },
+        None => {}
+    };
+    let layout: SsLayout = SsLayout::Compact;
+    match kept {
+        Some(k) => { layout = k; },
+        None => {
+            match ss_creatable(db, SsLayout::Compact) {
+                None => { layout = SsLayout::Compact; },
+                Some(_) => {
+                    match ss_creatable(db, SsLayout::Text) {
+                        None => { layout = SsLayout::Text; },
+                        Some(reason) => {
+                            return Ok(SsEnsured::Unsupported(reason));
+                        }
+                    };
+                }
+            };
+        }
+    };
+    match ss_exec(db, ss_s("BEGIN IMMEDIATE;")) {
+        Err(e) => { return Err(e); },
+        Ok(_) => {}
+    };
+    let body: Result<SsEnsured, Str> = ss_ensure_body(db, layout);
+    match body {
+        Ok(ensured) => {
+            match ss_exec(db, ss_s("COMMIT;")) {
+                Err(e) => { return Err(e); },
+                Ok(_) => { return Ok(ensured); }
+            };
+        },
+        Err(e) => {
+            match ss_exec(db, ss_s("ROLLBACK;")) {
+                Ok(_) => {},
+                Err(_) => {}
+            };
+            return Err(e);
+        }
+    };
+}
+
+fn ss_reindex_batch(db: &SsDb, layout: SsLayout, rows: &Vec<SsPair>) -> Result<i64, Str> {
+    let start: i64 = 0;
+    while start < len(rows) {
+        let stop: i64 = start + ss_chunk_limit();
+        if stop > len(rows) { stop = len(rows); };
+        let ids: Str = ss_s("");
+        let i: i64 = start;
+        while i < stop {
+            if i > start { ids = str_cat(ids, ss_s(", ")); };
+            ids = str_cat(ids, ss_text(rows[i].first));
+            i = i + 1;
+        }
+        match layout {
+            SsLayout::Text => {
+                let script: Str = ss_s("DELETE FROM session_search_document WHERE source_id IN (");
+                script = str_cat(script, ids);
+                script = str_cat(script, ss_s(");"));
+                match ss_exec(db, script) {
+                    Err(e) => { return Err(e); },
+                    Ok(_) => {}
+                };
+                script = ss_s("INSERT INTO session_search_document (source_id, session_id, ");
+                script = str_cat(script, ss_columns());
+                script = str_cat(script, ss_s(") SELECT source_id, session_id, "));
+                script = str_cat(script, ss_columns());
+                script = str_cat(script, ss_s(" FROM session_search_source WHERE source_id IN ("));
+                script = str_cat(script, ids);
+                script = str_cat(script, ss_s(");"));
+                match ss_exec(db, script) {
+                    Err(e) => { return Err(e); },
+                    Ok(_) => {}
+                };
+            },
+            SsLayout::Compact => {
+                let values: Str = ss_s("");
+                i = start;
+                while i < stop {
+                    if i > start { values = str_cat(values, ss_s(", ")); };
+                    values = str_cat(values, ss_s("("));
+                    values = str_cat(values, ss_text(rows[i].first));
+                    values = str_cat(values, ss_s(", "));
+                    values = str_cat(values, ss_text(rows[i].second));
+                    values = str_cat(values, ss_s(")"));
+                    i = i + 1;
+                }
+                let script: Str = ss_s("DELETE FROM session_search WHERE rowid IN (SELECT id FROM session_search_document WHERE source_id IN (");
+                script = str_cat(script, ids);
+                script = str_cat(script, ss_s("));"));
+                match ss_exec(db, script) {
+                    Err(e) => { return Err(e); },
+                    Ok(_) => {}
+                };
+                script = ss_s("DELETE FROM session_search_document WHERE source_id IN (");
+                script = str_cat(script, ids);
+                script = str_cat(script, ss_s(");"));
+                match ss_exec(db, script) {
+                    Err(e) => { return Err(e); },
+                    Ok(_) => {}
+                };
+                script = ss_s("INSERT INTO session_search_document (source_id, session_id) VALUES ");
+                script = str_cat(script, values);
+                script = str_cat(script, ss_s(";"));
+                match ss_exec(db, script) {
+                    Err(e) => { return Err(e); },
+                    Ok(_) => {}
+                };
+                script = ss_s("INSERT INTO session_search (rowid, ");
+                script = str_cat(script, ss_columns());
+                script = str_cat(script, ss_s(") SELECT document.id, source.title, source.summary, source.user_text, source.assistant_text FROM session_search_source AS source JOIN session_search_document AS document ON document.source_id = source.source_id WHERE source.source_id IN ("));
+                script = str_cat(script, ids);
+                script = str_cat(script, ss_s(");"));
+                match ss_exec(db, script) {
+                    Err(e) => { return Err(e); },
+                    Ok(_) => {}
+                };
+            }
+        };
+        start = stop;
+    }
+    return Ok(0);
+}
+
+struct SsCandidate {
+    id: Str,
+    session: Str,
+    indexed: bool,
+    size: i64,
+}
+
+fn ss_budget(rows: &Vec<SsCandidate>) -> Vec<SsCandidate> {
+    let picked: Vec<SsCandidate> = Vec::new();
+    let bytes: i64 = 0;
+    let i: i64 = 0;
+    let stop: bool = false;
+    while i < len(rows) && !stop {
+        if len(picked) > 0 && bytes + rows[i].size > ss_max_chunk_bytes() {
+            stop = true;
+        } else {
+            picked.push(rows[i]);
+            bytes = bytes + rows[i].size;
+            i = i + 1;
+        };
+    }
+    return picked;
+}
+
+fn ss_counted(state: SsState, skip: bool, visited: i64) -> SsState {
+    let next: SsState = state;
+    next.processed = state.processed + visited;
+    if skip { next.skipped = state.skipped + visited; };
+    return next;
+}
+
+fn ss_build_chunk_body(db: &SsDb, limit: i64, skip: bool) -> Result<bool, Str> {
+    let raw: SsRawState = match ss_read_state(db) {
+        Err(e) => { return Err(e); },
+        Ok(r) => { r }
+    };
+    let state: SsState = match ss_current(raw) {
+        Some(s) => {
+            match s.status {
+                SsStatus::Building => { s },
+                _ => { return Ok(true); }
+            }
+        },
+        None => { return Ok(true); }
+    };
+    match state.phase {
+        SsPhase::Titles => {
+            let after: Str = match state.after {
+                None => { ss_s("1 = 1") },
+                Some(a) => { str_cat(ss_s("id > "), ss_text(a)) }
+            };
+            let columns: Vec<Str> = Vec::new();
+            columns.push(ss_s("id"));
+            let rest: Str = ss_s("FROM session_v2 WHERE ");
+            rest = str_cat(rest, after);
+            rest = str_cat(rest, ss_s(" ORDER BY id LIMIT "));
+            rest = str_cat(rest, ss_int_str(limit));
+            let rows: Vec<SsRow> = match ss_query_rows(db, &columns, rest) {
+                Err(e) => { return Err(e); },
+                Ok(r) => { r }
+            };
+            let ids: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(rows) {
+                if len(rows[i].cells) == 1 {
+                    match rows[i].cells[0] {
+                        Some(id) => { ids.push(id); },
+                        None => {}
+                    };
+                };
+                i = i + 1;
+            }
+            if len(ids) > 0 && !skip {
+                let pairs: Vec<SsPair> = Vec::new();
+                i = 0;
+                while i < len(ids) {
+                    pairs.push(SsPair { first: ids[i], second: ids[i] });
+                    i = i + 1;
+                }
+                match ss_reindex_batch(db, state.layout, &pairs) {
+                    Err(e) => { return Err(e); },
+                    Ok(_) => {}
+                };
+            };
+            let next: SsState = ss_counted(state, skip, len(ids));
+            if len(ids) < limit {
+                next.phase = SsPhase::Messages;
+                next.after = None;
+            } else {
+                if len(ids) > 0 {
+                    next.after = Some(ids[len(ids) - 1]);
+                } else {
+                    next.after = None;
+                };
+            };
+            match ss_write_state(db, next) {
+                Err(e) => { return Err(e); },
+                Ok(_) => { return Ok(false); }
+            };
+        },
+        SsPhase::Messages => {
+            let size: Str = match state.layout {
+                SsLayout::Compact => { ss_s("octet_length") },
+                SsLayout::Text => { ss_s("length") }
+            };
+            let before: Str = match state.after {
+                None => { ss_s("1 = 1") },
+                Some(a) => { str_cat(ss_s("id < "), ss_text(a)) }
+            };
+            let columns: Vec<Str> = Vec::new();
+            columns.push(ss_s("message.id"));
+            columns.push(ss_s("message.session_id"));
+            let col: Str = ss_s("CASE WHEN message.type IN (");
+            col = str_cat(col, ss_indexed_types());
+            col = str_cat(col, ss_s(") THEN 1 ELSE 0 END"));
+            columns.push(col);
+            col = ss_s("CASE WHEN message.type IN (");
+            col = str_cat(col, ss_indexed_types());
+            col = str_cat(col, ss_s(") THEN "));
+            col = str_cat(col, size);
+            col = str_cat(col, ss_s("(message.data) + coalesce((SELECT sum("));
+            col = str_cat(col, size);
+            col = str_cat(col, ss_s("(part.data)) FROM session_part AS part WHERE part.message_id = message.id), 0) ELSE 0 END"));
+            columns.push(col);
+            let rest: Str = ss_s("FROM session_message AS message WHERE ");
+            rest = str_cat(rest, before);
+            rest = str_cat(rest, ss_s(" ORDER BY message.id DESC LIMIT "));
+            rest = str_cat(rest, ss_int_str(limit));
+            let rows: Vec<SsRow> = match ss_query_rows(db, &columns, rest) {
+                Err(e) => { return Err(e); },
+                Ok(r) => { r }
+            };
+            let candidates: Vec<SsCandidate> = Vec::new();
+            let i: i64 = 0;
+            while i < len(rows) {
+                if len(rows[i].cells) == 4 {
+                    match rows[i].cells[0] {
+                        Some(id) => {
+                            match rows[i].cells[1] {
+                                Some(session) => {
+                                    match rows[i].cells[2] {
+                                        Some(indexed) => {
+                                            match rows[i].cells[3] {
+                                                Some(bytes) => {
+                                                    let size_v: i64 = 0;
+                                                    match ss_int_of_string_opt(bytes) {
+                                                        Some(v) => { size_v = v; },
+                                                        None => {}
+                                                    };
+                                                    candidates.push(SsCandidate {
+                                                        id: id, session: session,
+                                                        indexed: str_equal(indexed, ss_s("1")),
+                                                        size: size_v
+                                                    });
+                                                },
+                                                None => {}
+                                            };
+                                        },
+                                        None => {}
+                                    };
+                                },
+                                None => {}
+                            };
+                        },
+                        None => {}
+                    };
+                };
+                i = i + 1;
+            }
+            let picked: Vec<SsCandidate> = ss_budget(&candidates);
+            let indexed_pairs: Vec<SsPair> = Vec::new();
+            i = 0;
+            while i < len(picked) {
+                if picked[i].indexed {
+                    indexed_pairs.push(SsPair {
+                        first: picked[i].id, second: picked[i].session
+                    });
+                };
+                i = i + 1;
+            }
+            if len(indexed_pairs) > 0 && !skip {
+                match ss_reindex_batch(db, state.layout, &indexed_pairs) {
+                    Err(e) => { return Err(e); },
+                    Ok(_) => {}
+                };
+            };
+            let last: Option<Str> = None;
+            if len(picked) > 0 { last = Some(picked[len(picked) - 1].id); };
+            let done_flag: bool = false;
+            match last {
+                None => { done_flag = true; },
+                Some(_) => {
+                    if len(candidates) < limit && len(picked) == len(candidates) {
+                        done_flag = true;
+                    };
+                }
+            };
+            let next: SsState = ss_counted(state, skip, len(picked));
+            if done_flag {
+                next.status = SsStatus::Done;
+            } else {
+                next.after = last;
+            };
+            match ss_write_state(db, next) {
+                Err(e) => { return Err(e); },
+                Ok(_) => { return Ok(done_flag); }
+            };
+        }
+    };
+}
+
+fn ss_build_chunk(db: &SsDb, limit: i64, skip: bool) -> Result<bool, Str> {
+    match ss_exec(db, ss_s("BEGIN IMMEDIATE;")) {
+        Err(e) => { return Err(e); },
+        Ok(_) => {}
+    };
+    let body: Result<bool, Str> = ss_build_chunk_body(db, limit, skip);
+    match body {
+        Ok(done_flag) => {
+            match ss_exec(db, ss_s("COMMIT;")) {
+                Err(e) => { return Err(e); },
+                Ok(_) => { return Ok(done_flag); }
+            };
+        },
+        Err(e) => {
+            match ss_exec(db, ss_s("ROLLBACK;")) {
+                Ok(_) => {},
+                Err(_) => {}
+            };
+            return Err(e);
+        }
+    };
+}
+
+fn ss_fail_body(db: &SsDb, error: Str) -> Result<i64, Str> {
+    let raw: SsRawState = match ss_read_state(db) {
+        Err(e) => { return Err(e); },
+        Ok(r) => { r }
+    };
+    match ss_current(raw) {
+        Some(state) => {
+            match state.status {
+                SsStatus::Building => {
+                    let next: SsState = state;
+                    next.status = SsStatus::Failed;
+                    next.error = Some(error);
+                    return ss_write_state(db, next);
+                },
+                _ => { return Ok(0); }
+            };
+        },
+        None => { return Ok(0); }
+    };
+}
+
+fn ss_fail(db: &SsDb, error: Str) -> Result<i64, Str> {
+    match ss_exec(db, ss_s("BEGIN IMMEDIATE;")) {
+        Err(e) => { return Err(e); },
+        Ok(_) => {}
+    };
+    let body: Result<i64, Str> = ss_fail_body(db, error);
+    match body {
+        Ok(v) => {
+            match ss_exec(db, ss_s("COMMIT;")) {
+                Err(e) => { return Err(e); },
+                Ok(_) => { return Ok(v); }
+            };
+        },
+        Err(e) => {
+            match ss_exec(db, ss_s("ROLLBACK;")) {
+                Ok(_) => {},
+                Err(_) => {}
+            };
+            return Err(e);
+        }
+    };
+}
+
+fn ss_retry_body(db: &SsDb) -> Result<i64, Str> {
+    let raw: SsRawState = match ss_read_state(db) {
+        Err(e) => { return Err(e); },
+        Ok(r) => { r }
+    };
+    match ss_current(raw) {
+        Some(state) => {
+            match state.status {
+                SsStatus::Failed => {
+                    let next: SsState = state;
+                    next.status = SsStatus::Building;
+                    next.phase = SsPhase::Titles;
+                    next.after = None;
+                    next.processed = 0;
+                    next.skipped = 0;
+                    next.error = None;
+                    return ss_write_state(db, next);
+                },
+                _ => { return Ok(0); }
+            };
+        },
+        None => { return Ok(0); }
+    };
+}
+
+fn ss_retry(db: &SsDb) -> Result<i64, Str> {
+    match ss_exec(db, ss_s("BEGIN IMMEDIATE;")) {
+        Err(e) => { return Err(e); },
+        Ok(_) => {}
+    };
+    let body: Result<i64, Str> = ss_retry_body(db);
+    match body {
+        Ok(v) => {
+            match ss_exec(db, ss_s("COMMIT;")) {
+                Err(e) => { return Err(e); },
+                Ok(_) => { return Ok(v); }
+            };
+        },
+        Err(e) => {
+            match ss_exec(db, ss_s("ROLLBACK;")) {
+                Ok(_) => {},
+                Err(_) => {}
+            };
+            return Err(e);
+        }
+    };
+}
+
+fn ss_state(db: &SsDb) -> Result<Option<SsState>, Str> {
+    match ss_read_state(db) {
+        Err(e) => { return Err(e); },
+        Ok(raw) => { return Ok(ss_current(raw)); }
+    };
+}
+
+fn ss_build_all(db: &SsDb) -> Result<i64, Str> {
+    let ensured: SsEnsured = match ss_ensure(db) {
+        Err(e) => { return Err(e); },
+        Ok(v) => { v }
+    };
+    match ensured {
+        SsEnsured::Unsupported(reason) => { return Err(reason); },
+        SsEnsured::Newer => { return Ok(0); },
+        SsEnsured::Ready(state) => {
+            match state.status {
+                SsStatus::Building => {},
+                _ => { return Ok(0); }
+            };
+        }
+    };
+    let skipped: bool = false;
+    let done_flag: bool = false;
+    while !done_flag {
+        match ss_build_chunk(db, ss_chunk_limit(), skipped) {
+            Ok(chunk_done) => {
+                if chunk_done { done_flag = true; } else { skipped = false; };
+            },
+            Err(message) => {
+                if skipped {
+                    match ss_fail(db, message) {
+                        Err(e) => { return Err(e); },
+                        Ok(_) => { return Err(message); }
+                    };
+                } else {
+                    skipped = true;
+                };
+            }
+        };
+    }
+    return Ok(0);
+}
+
+// ---- query ----
+
+fn ss_clamp(value: i64, low: i64, high: i64) -> i64 {
+    let v: i64 = value;
+    if v < low { v = low; };
+    if v > high { v = high; };
+    return v;
+}
+
+fn ss_floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b;
+    if a % b != 0 && ((a < 0) != (b < 0)) { q = q - 1; };
+    return q;
+}
+
+fn ss_pad(value: i64, width: i64) -> Str {
+    // Printf %0<width>d: sign counts toward the width.
+    let neg: bool = value < 0;
+    let digits: Str = ss_int_str(value);
+    if neg { digits = ss_sub(digits, 1, ss_len(digits) - 1); };
+    let total: i64 = ss_len(digits);
+    if neg { total = total + 1; };
+    let out: Str = ss_s("");
+    if neg { out = ss_s("-"); };
+    let i: i64 = total;
+    while i < width {
+        out = str_cat(out, ss_s("0"));
+        i = i + 1;
+    }
+    return str_cat(out, digits);
+}
+
+fn ss_format_time(ms: i64) -> Str {
+    // Unix.gmtime (Int64.to_float ms /. 1000.): the C conversion
+    // truncates toward zero for sub-second negatives.
+    let secs: i64 = ms / 1000;
+    let days: i64 = ss_floor_div(secs, 86400);
+    let tod: i64 = secs - days * 86400;
+    let hour: i64 = tod / 3600;
+    let minute: i64 = (tod % 3600) / 60;
+    // Civil from days (Howard Hinnant's algorithm).
+    let z: i64 = days + 719468;
+    let era: i64 = ss_floor_div(z, 146097);
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let year: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let day: i64 = doy - (153 * mp + 2) / 5 + 1;
+    let month: i64 = mp + 3;
+    if mp >= 10 { month = mp - 9; };
+    if month <= 2 { year = year + 1; };
+    let out: Str = ss_pad(year, 4);
+    out = str_cat(out, ss_s("-"));
+    out = str_cat(out, ss_pad(month, 2));
+    out = str_cat(out, ss_s("-"));
+    out = str_cat(out, ss_pad(day, 2));
+    out = str_cat(out, ss_s(" "));
+    out = str_cat(out, ss_pad(hour, 2));
+    out = str_cat(out, ss_s(":"));
+    out = str_cat(out, ss_pad(minute, 2));
+    return out;
+}
+
+fn ss_is_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+fn ss_trim_query(query: Str) -> Str {
+    let start: i64 = 0;
+    while start < ss_len(query) && ss_is_trim_byte(ss_byte(query, start)) {
+        start = start + 1;
+    }
+    let stop: i64 = ss_len(query);
+    while stop > 0 && ss_is_trim_byte(ss_byte(query, stop - 1)) {
+        stop = stop - 1;
+    }
+    if stop <= start { return ss_s(""); };
+    return ss_sub(query, start, stop - start);
+}
+
+fn ss_normalize_dir(directory: Str) -> Str {
+    let trimmed: Str = ss_trim_query(directory);
+    let slashed: Str = ss_s("");
+    let i: i64 = 0;
+    while i < ss_len(trimmed) {
+        let c: i64 = ss_byte(trimmed, i);
+        if c == 92 { c = 47; };
+        slashed = str_cat(slashed, ss_byte_str(c));
+        i = i + 1;
+    }
+    let stop: i64 = ss_len(slashed);
+    while stop > 0 && ss_byte(slashed, stop - 1) == 47 {
+        stop = stop - 1;
+    }
+    let stripped: Str = ss_sub(slashed, 0, stop);
+    if ss_len(stripped) == 0 { return ss_s("/"); };
+    return stripped;
+}
+
+fn ss_escape_like(value: Str) -> Str {
+    let v: Str = ss_replace_all(value, ss_s("\\"), ss_s("\\\\"));
+    v = ss_replace_all(v, ss_s("%"), ss_s("\\%"));
+    v = ss_replace_all(v, ss_s("_"), ss_s("\\_"));
+    return v;
+}
+
+fn ss_session_conditions(prefix: Str, session_id: Option<Str>,
+    project_id: Option<Str>, directory: Option<Str>, subagents: bool) -> Vec<Str> {
+    let conditions: Vec<Str> = Vec::new();
+    match session_id {
+        Some(id) => {
+            conditions.push(ss_cat3(str_cat(prefix, ss_s("id = ")), ss_text(id), ss_s("")));
+        },
+        None => {}
+    };
+    match project_id {
+        Some(id) => {
+            conditions.push(str_cat(str_cat(prefix, ss_s("project_id = ")), ss_text(id)));
+        },
+        None => {}
+    };
+    match directory {
+        Some(dir_value) => {
+            let dir: Str = ss_normalize_dir(dir_value);
+            let pattern: Str = ss_s("/%");
+            if !str_equal(dir, ss_s("/")) {
+                pattern = str_cat(ss_escape_like(dir), ss_s("/%"));
+            };
+            let cond: Str = ss_s("(");
+            cond = str_cat(cond, prefix);
+            cond = str_cat(cond, ss_s("directory = "));
+            cond = str_cat(cond, ss_text(dir));
+            cond = str_cat(cond, ss_s(" OR "));
+            cond = str_cat(cond, prefix);
+            cond = str_cat(cond, ss_s("directory LIKE "));
+            cond = str_cat(cond, ss_text(pattern));
+            cond = str_cat(cond, ss_s(" ESCAPE '\\')"));
+            conditions.push(cond);
+        },
+        None => {}
+    };
+    if !subagents {
+        conditions.push(str_cat(prefix, ss_s("parent_id IS NULL")));
+    };
+    return conditions;
+}
+
+fn ss_summary_columns(prefix: Str) -> Vec<Str> {
+    let columns: Vec<Str> = Vec::new();
+    columns.push(str_cat(prefix, ss_s("id")));
+    columns.push(str_cat(prefix, ss_s("title")));
+    columns.push(str_cat(prefix, ss_s("directory")));
+    columns.push(str_cat(prefix, ss_s("time_created")));
+    columns.push(str_cat(prefix, ss_s("time_updated")));
+    columns.push(str_cat(prefix, ss_s("parent_id")));
+    return columns;
+}
+
+fn ss_time_of_cell(cell: Option<Str>) -> Str {
+    let ms: i64 = 0;
+    match cell {
+        Some(text) => {
+            match ss_int64_of_string_opt(text) {
+                Some(v) => { ms = v; },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    return ss_format_time(ms);
+}
+
+fn ss_summary_of_row(row: SsRow) -> Option<JsonT> {
+    if len(row.cells) != 6 { return None; };
+    let id: Str = match row.cells[0] {
+        Some(v) => { v },
+        None => { return None; }
+    };
+    let directory: Str = match row.cells[2] {
+        Some(v) => { v },
+        None => { return None; }
+    };
+    let created: Str = match row.cells[3] {
+        Some(v) => { v },
+        None => { return None; }
+    };
+    let updated: Str = match row.cells[4] {
+        Some(v) => { v },
+        None => { return None; }
+    };
+    let title: Str = ss_s("(untitled)");
+    match row.cells[1] {
+        Some(t) => {
+            if ss_len(t) > 0 { title = t; };
+        },
+        None => {}
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_push_field(&fields, "sessionID", JsonT::JString(id));
+    ss_push_field(&fields, "title", JsonT::JString(title));
+    ss_push_field(&fields, "directory", JsonT::JString(directory));
+    ss_push_field(&fields, "created", JsonT::JString(ss_time_of_cell(Some(created))));
+    ss_push_field(&fields, "updated", JsonT::JString(ss_time_of_cell(Some(updated))));
+    match row.cells[5] {
+        Some(parent) => {
+            ss_push_field(&fields, "parentID", JsonT::JString(parent));
+        },
+        None => {}
+    };
+    return Some(JsonT::JObject(fields));
+}
+
+struct SsInput {
+    query: Option<Str>,
+    project_id: Option<Str>,
+    session_id: Option<Str>,
+    directory: Option<Str>,
+    subagents: Option<bool>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+fn ss_input_empty() -> SsInput {
+    return SsInput {
+        query: None, project_id: None, session_id: None, directory: None,
+        subagents: None, limit: None, offset: None
+    };
+}
+
+fn ss_opt_i64_or(value: Option<i64>, default_value: i64) -> i64 {
+    return match value {
+        Some(v) => { v },
+        None => { default_value }
+    };
+}
+
+fn ss_list_sessions(db: &SsDb, input: SsInput) -> Result<JsonT, Str> {
+    let limit: i64 = ss_clamp(ss_opt_i64_or(input.limit, 20), 1, 100);
+    let offset: i64 = ss_opt_i64_or(input.offset, 0);
+    if offset < 0 { offset = 0; };
+    let project_id: Option<Str> = input.project_id;
+    let subagents: bool = false;
+    match input.session_id {
+        Some(_) => {
+            project_id = None;
+            subagents = true;
+        },
+        None => {
+            match input.subagents {
+                Some(v) => { subagents = v; },
+                None => { subagents = false; }
+            };
+        }
+    };
+    let conditions: Vec<Str> = ss_session_conditions(
+        ss_s(""), input.session_id, project_id, input.directory, subagents);
+    let where_part: Str = ss_s("");
+    if len(conditions) > 0 {
+        where_part = ss_s("WHERE ");
+        where_part = str_cat(where_part, ss_concat(ss_s(" AND "), &conditions));
+        where_part = str_cat(where_part, ss_s(" "));
+    };
+    let columns: Vec<Str> = ss_summary_columns(ss_s(""));
+    let rest: Str = ss_s("FROM session_v2 ");
+    rest = str_cat(rest, where_part);
+    rest = str_cat(rest, ss_s("ORDER BY time_updated DESC, id DESC LIMIT "));
+    rest = str_cat(rest, ss_int_str(limit + 1));
+    rest = str_cat(rest, ss_s(" OFFSET "));
+    rest = str_cat(rest, ss_int_str(offset));
+    let rows: Vec<SsRow> = match ss_query_rows(db, &columns, rest) {
+        Err(e) => { return Err(e); },
+        Ok(r) => { r }
+    };
+    let page: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    let kept: i64 = 0;
+    while i < len(rows) {
+        match ss_summary_of_row(rows[i]) {
+            Some(summary) => {
+                if kept < limit { page.push(summary); };
+                kept = kept + 1;
+            },
+            None => {}
+        };
+        i = i + 1;
+    }
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_push_field(&fields, "sessions", JsonT::JArray(page));
+    if len(rows) > limit {
+        ss_push_field(&fields, "next", JsonT::JNumber(ss_int_str(offset + limit)));
+    } else {
+        ss_push_field(&fields, "next", JsonT::JNull);
+    };
+    return Ok(JsonT::JObject(fields));
+}
+
+// ---- snippet terms ----
+
+struct SsPoint {
+    offset: i64,
+    len: i64,
+    cp: i64,
+}
+
+fn ss_codepoints(text: Str) -> Vec<SsPoint> {
+    let points: Vec<SsPoint> = Vec::new();
+    let i: i64 = 0;
+    let n: i64 = ss_len(text);
+    while i < n {
+        let b: i64 = ss_byte(text, i);
+        let len_v: i64 = 1;
+        let cp: i64 = b;
+        if b < 128 {
+            len_v = 1; cp = b;
+        } else if b < 224 && i + 1 < n {
+            len_v = 2;
+            cp = ((b & 31) << 6) | (ss_byte(text, i + 1) & 63);
+        } else if b < 240 && i + 2 < n {
+            len_v = 3;
+            cp = ((b & 15) << 12) | ((ss_byte(text, i + 1) & 63) << 6)
+                | (ss_byte(text, i + 2) & 63);
+        } else if i + 3 < n {
+            len_v = 4;
+            cp = ((b & 7) << 18) | ((ss_byte(text, i + 1) & 63) << 12)
+                | ((ss_byte(text, i + 2) & 63) << 6) | (ss_byte(text, i + 3) & 63);
+        } else {
+            len_v = 1; cp = b;
+        };
+        points.push(SsPoint { offset: i, len: len_v, cp: cp });
+        i = i + len_v;
+    }
+    return points;
+}
+
+fn ss_is_letter_or_number(cp: i64) -> bool {
+    return (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90)
+        || (cp >= 97 && cp <= 122) || cp >= 192;
+}
+
+// Returns the ASCII byte, or -1 for None.
+fn ss_strip_diacritic(cp: i64) -> i64 {
+    if cp >= 768 && cp <= 879 { return -1; };
+    if cp >= 192 && cp <= 197 { return 97; };
+    if cp == 198 { return 97; };
+    if cp == 199 { return 99; };
+    if cp >= 200 && cp <= 203 { return 101; };
+    if cp >= 204 && cp <= 207 { return 105; };
+    if cp >= 210 && cp <= 214 { return 111; };
+    if cp >= 217 && cp <= 220 { return 117; };
+    if cp == 221 { return 121; };
+    if cp >= 224 && cp <= 229 { return 97; };
+    if cp == 230 { return 97; };
+    if cp == 231 { return 99; };
+    if cp >= 232 && cp <= 235 { return 101; };
+    if cp >= 236 && cp <= 239 { return 105; };
+    if cp >= 242 && cp <= 246 { return 111; };
+    if cp >= 249 && cp <= 252 { return 117; };
+    if cp == 253 || cp == 255 { return 121; };
+    if cp == 241 { return 110; };
+    if cp == 209 { return 110; };
+    return -1;
+}
+
+struct SsNormalized {
+    text: Str,
+    offsets: Vec<i64>,
+}
+
+fn ss_normalize_with_offsets(value: Str) -> SsNormalized {
+    let folded: Str = ss_fold_text(value);
+    let out: Str = ss_s("");
+    let offsets: Vec<i64> = Vec::new();
+    let points: Vec<SsPoint> = ss_codepoints(folded);
+    let i: i64 = 0;
+    while i < len(points) {
+        let offset: i64 = points[i].offset;
+        let plen: i64 = points[i].len;
+        let cp: i64 = points[i].cp;
+        if cp < 128 {
+            if cp != 94 && cp != 96 {
+                let c: i64 = cp;
+                if c >= 65 && c <= 90 { c = c + 32; };
+                out = str_cat(out, ss_byte_str(c));
+                offsets.push(offset);
+            };
+        } else {
+            let ascii: i64 = ss_strip_diacritic(cp);
+            if ascii >= 0 {
+                out = str_cat(out, ss_byte_str(ascii));
+                offsets.push(offset);
+            } else if cp >= 768 && cp <= 879 {
+                // combining mark: dropped
+            } else {
+                out = str_cat(out, ss_sub(folded, offset, plen));
+                let k: i64 = 0;
+                while k < plen {
+                    offsets.push(offset);
+                    k = k + 1;
+                }
+            };
+        };
+        i = i + 1;
+    }
+    return SsNormalized { text: out, offsets: offsets };
+}
+
+fn ss_normalize_text(value: Str) -> Str {
+    return ss_normalize_with_offsets(value).text;
+}
+
+fn ss_parse_snippet_terms(query: Str) -> Vec<Str> {
+    let normalized: Str = ss_normalize_text(query);
+    let terms: Vec<Str> = Vec::new();
+    let current: Str = ss_s("");
+    let points: Vec<SsPoint> = ss_codepoints(normalized);
+    let i: i64 = 0;
+    while i <= len(points) {
+        let flush: bool = false;
+        if i == len(points) {
+            flush = true;
+        } else if ss_is_letter_or_number(points[i].cp) {
+            current = str_cat(current,
+                ss_sub(normalized, points[i].offset, points[i].len));
+        } else {
+            flush = true;
+        };
+        if flush && ss_len(current) > 0 {
+            if !str_equal(current, ss_s("and")) && !str_equal(current, ss_s("or"))
+                && !str_equal(current, ss_s("not")) && !ss_str_mem(&terms, current) {
+                terms.push(current);
+            };
+            current = ss_s("");
+        };
+        i = i + 1;
+    }
+    // OCaml prepends each term, so the pre-sort list is reverse
+    // discovery order; List.sort is stable.
+    let lo: i64 = 0;
+    let hi: i64 = len(terms) - 1;
+    while lo < hi {
+        let tmp: Str = terms[lo];
+        terms[lo] = terms[hi];
+        terms[hi] = tmp;
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    // List.sort by descending length (stable merge sort in OCaml;
+    // insertion sort here keeps equal-length order identical).
+    let sorted: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(terms) {
+        let pos: i64 = len(sorted);
+        let j: i64 = 0;
+        let placed: bool = false;
+        while j < len(sorted) && !placed {
+            if ss_len(sorted[j]) < ss_len(terms[i]) {
+                pos = j;
+                placed = true;
+            };
+            j = j + 1;
+        }
+        sorted.push(ss_s(""));
+        let k: i64 = len(sorted) - 1;
+        while k > pos {
+            sorted[k] = sorted[k - 1];
+            k = k - 1;
+        }
+        sorted[pos] = terms[i];
+        i = i + 1;
+    }
+    return sorted;
+}
+
+fn ss_stem_prefix(term: Str) -> Str {
+    let suffixes: Vec<Str> = Vec::new();
+    suffixes.push(ss_s("ies"));
+    suffixes.push(ss_s("ing"));
+    suffixes.push(ss_s("ed"));
+    suffixes.push(ss_s("es"));
+    suffixes.push(ss_s("s"));
+    suffixes.push(ss_s("ly"));
+    suffixes.push(ss_s("er"));
+    suffixes.push(ss_s("est"));
+    suffixes.push(ss_s("tion"));
+    suffixes.push(ss_s("ment"));
+    suffixes.push(ss_s("ness"));
+    let stripped: Str = term;
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(suffixes) && !found {
+        let suffix: Str = suffixes[i];
+        if ss_len(term) > ss_len(suffix)
+            && str_equal(ss_sub(term, ss_len(term) - ss_len(suffix), ss_len(suffix)), suffix)
+            && ss_len(term) - ss_len(suffix) >= 3 {
+            stripped = ss_sub(term, 0, ss_len(term) - ss_len(suffix));
+            found = true;
+        };
+        i = i + 1;
+    }
+    let base: Str = stripped;
+    let length: i64 = ss_len(stripped);
+    if length >= 4 {
+        let last: i64 = ss_byte(stripped, length - 1);
+        if last == ss_byte(stripped, length - 2)
+            && str_contains_byte(ss_s("bcdfghjklmnpqrstvwxyz"), last) {
+            base = ss_sub(stripped, 0, length - 1);
+        };
+    };
+    let take: i64 = ss_len(base);
+    if take < 3 { take = 3; };
+    if take > ss_len(base) { take = ss_len(base); };
+    return ss_sub(base, 0, take);
+}
+
+fn ss_find_sub(haystack: Str, needle: Str) -> i64 {
+    if ss_len(needle) == 0 { return -1; };
+    let i: i64 = 0;
+    while i + ss_len(needle) <= ss_len(haystack) {
+        if str_equal(ss_sub(haystack, i, ss_len(needle)), needle) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ss_make_snippet(text: Str, terms: &Vec<Str>) -> Str {
+    let normalized: SsNormalized = ss_normalize_with_offsets(text);
+    let at: i64 = -1;
+    let i: i64 = 0;
+    while i < len(terms) && at < 0 {
+        at = ss_find_sub(normalized.text, terms[i]);
+        i = i + 1;
+    }
+    if at < 0 {
+        i = 0;
+        while i < len(terms) && at < 0 {
+            at = ss_find_sub(normalized.text, ss_stem_prefix(terms[i]));
+            i = i + 1;
+        }
+    };
+    let origin: i64 = 0;
+    if at >= 0 && at < len(normalized.offsets) {
+        origin = normalized.offsets[at];
+    };
+    let start: i64 = origin - ss_snippet_context();
+    if start < 0 { start = 0; };
+    while start < ss_len(text) && (ss_byte(text, start) & 192) == 128 {
+        start = start + 1;
+    }
+    let stop: i64 = origin + ss_snippet_context();
+    if stop > ss_len(text) { stop = ss_len(text); };
+    while stop > start && stop < ss_len(text)
+        && (ss_byte(text, stop) & 192) == 128 {
+        stop = stop - 1;
+    }
+    let body_raw: Str = ss_sub(text, start, stop - start);
+    let body: Str = ss_s("");
+    let pending_space: bool = false;
+    i = 0;
+    while i < ss_len(body_raw) {
+        let c: i64 = ss_byte(body_raw, i);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            pending_space = ss_len(body) > 0;
+        } else {
+            if pending_space { body = str_cat(body, ss_s(" ")); };
+            pending_space = false;
+            body = str_cat(body, ss_byte_str(c));
+        };
+        i = i + 1;
+    }
+    let out: Str = ss_s("");
+    if start > 0 { out = ss_s("…"); };
+    out = str_cat(out, body);
+    if stop < ss_len(text) { out = str_cat(out, ss_s("…")); };
+    return out;
+}
+
+fn ss_split_on(text: Str, sep: i64) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < ss_len(text) {
+        if ss_byte(text, i) == sep {
+            parts.push(ss_sub(text, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    parts.push(ss_sub(text, start, ss_len(text) - start));
+    return parts;
+}
+
+fn ss_has_fts_syntax(query: Str) -> bool {
+    if str_contains_byte(query, 34) || str_contains_byte(query, 42) {
+        return true;
+    };
+    let by_space: Vec<Str> = ss_split_on(query, 32);
+    let i: i64 = 0;
+    while i < len(by_space) {
+        let words: Vec<Str> = ss_split_on(by_space[i], 9);
+        let j: i64 = 0;
+        while j < len(words) {
+            if str_equal(words[j], ss_s("AND")) || str_equal(words[j], ss_s("OR"))
+                || str_equal(words[j], ss_s("NOT")) {
+                return true;
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ss_plain_or_query(folded: Str) -> Option<Str> {
+    let stage: Vec<Str> = ss_split_on(folded, 32);
+    let stage2: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(stage) {
+        let parts: Vec<Str> = ss_split_on(stage[i], 9);
+        let j: i64 = 0;
+        while j < len(parts) {
+            stage2.push(parts[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let stage3: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(stage2) {
+        let parts: Vec<Str> = ss_split_on(stage2[i], 10);
+        let j: i64 = 0;
+        while j < len(parts) {
+            stage3.push(parts[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let terms: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(stage3) {
+        let cleaned: Str = ss_replace_all(stage3[i], ss_s("\""), ss_s(""));
+        let points: Vec<SsPoint> = ss_codepoints(cleaned);
+        let has: bool = false;
+        let j: i64 = 0;
+        while j < len(points) {
+            if ss_is_letter_or_number(points[j].cp) { has = true; };
+            j = j + 1;
+        }
+        if has {
+            terms.push(ss_cat3(ss_s("\""), cleaned, ss_s("\"")));
+        };
+        i = i + 1;
+    }
+    if len(terms) == 0 { return None; };
+    return Some(ss_concat(ss_s(" OR "), &terms));
+}
+
+fn ss_cap_text(value: Str) -> Str {
+    if ss_len(value) > ss_max_text() {
+        return ss_sub(value, 0, ss_max_text());
+    };
+    return value;
+}
+
+fn ss_extract_indexed_text(type_name: Str, data: Str) -> Str {
+    let json: JsonT = match jsonm_parse(data) {
+        Some(v) => { v },
+        None => { return ss_s(""); }
+    };
+    if str_equal(type_name, ss_s("user")) {
+        match ss_json_string(ss_json_find(ss_s("text"), &json)) {
+            Some(text) => { return ss_cap_text(text); },
+            None => { return ss_s(""); }
+        };
+    };
+    if str_equal(type_name, ss_s("compaction")) {
+        let status: Option<Str> = ss_json_string(ss_json_find(ss_s("status"), &json));
+        let summary: Option<Str> = ss_json_string(ss_json_find(ss_s("summary"), &json));
+        match status {
+            Some(s) => {
+                if str_equal(s, ss_s("completed")) {
+                    match summary {
+                        Some(text) => { return ss_cap_text(text); },
+                        None => { return ss_s(""); }
+                    };
+                };
+                return ss_s("");
+            },
+            None => { return ss_s(""); }
+        };
+    };
+    if str_equal(type_name, ss_s("assistant")) {
+        match ss_json_find(ss_s("content"), &json) {
+            Some(content) => {
+                match content {
+                    JsonT::JArray(parts) => {
+                        let texts: Vec<Str> = Vec::new();
+                        let i: i64 = 0;
+                        while i < len(parts) {
+                            let part_type: Option<Str> =
+                                ss_json_string(ss_json_find(ss_s("type"), &parts[i]));
+                            let part_text: Option<Str> =
+                                ss_json_string(ss_json_find(ss_s("text"), &parts[i]));
+                            match part_type {
+                                Some(t) => {
+                                    if str_equal(t, ss_s("text")) {
+                                        match part_text {
+                                            Some(text) => {
+                                                if ss_len(ss_trim_query(text)) > 0 {
+                                                    texts.push(ss_cap_text(text));
+                                                };
+                                            },
+                                            None => {}
+                                        };
+                                    };
+                                },
+                                None => {}
+                            };
+                            i = i + 1;
+                        }
+                        return ss_cap_text(ss_concat(ss_s("\n\n"), &texts));
+                    },
+                    _ => { return ss_s(""); }
+                };
+            },
+            None => { return ss_s(""); }
+        };
+    };
+    return ss_s("");
+}
+
+struct SsGroup {
+    session: Str,
+    sources: Vec<Str>,
+}
+
+fn ss_in_list(ids: &Vec<Str>) -> Str {
+    let quoted: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ids) {
+        quoted.push(ss_text(ids[i]));
+        i = i + 1;
+    }
+    return ss_concat(ss_s(", "), &quoted);
+}
+
+fn ss_run_match(db: &SsDb, filters: &Vec<Str>, hit_limit: i64,
+    expression: Str) -> Result<Vec<SsRow>, Str> {
+    let columns: Vec<Str> = Vec::new();
+    columns.push(ss_s("d.source_id"));
+    columns.push(ss_s("d.session_id"));
+    columns.push(ss_s("bm25(session_search, 3.0, 2.0, 1.5, 1.0)"));
+    let rest: Str = ss_s("FROM session_search JOIN session_search_document AS d ON d.id = session_search.rowid JOIN session_v2 ON session_v2.id = d.session_id WHERE session_search MATCH ");
+    rest = str_cat(rest, ss_text(expression));
+    if len(filters) > 0 {
+        rest = str_cat(rest, ss_s(" AND "));
+        rest = str_cat(rest, ss_concat(ss_s(" AND "), filters));
+    };
+    rest = str_cat(rest, ss_s(" ORDER BY bm25(session_search, 3.0, 2.0, 1.5, 1.0) LIMIT "));
+    rest = str_cat(rest, ss_int_str(hit_limit));
+    return ss_query_rows(db, &columns, rest);
+}
+
+fn ss_empty_results() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    let empty: Vec<JsonT> = Vec::new();
+    ss_push_field(&fields, "results", JsonT::JArray(empty));
+    return JsonT::JObject(fields);
+}
+
+fn ss_group_hits(hits: &Vec<SsRow>, limit: i64) -> Vec<SsGroup> {
+    let grouped: Vec<SsGroup> = Vec::new();
+    let i: i64 = 0;
+    while i < len(hits) {
+        if len(hits[i].cells) == 3 {
+            match hits[i].cells[0] {
+                Some(source) => {
+                    match hits[i].cells[1] {
+                        Some(session) => {
+                            let gi: i64 = -1;
+                            let j: i64 = 0;
+                            while j < len(grouped) && gi < 0 {
+                                if str_equal(grouped[j].session, session) {
+                                    gi = j;
+                                };
+                                j = j + 1;
+                            }
+                            if gi >= 0 {
+                                if len(grouped[gi].sources) < ss_max_matches_per_session()
+                                    && !ss_str_mem(&grouped[gi].sources, source) {
+                                    grouped[gi].sources.push(source);
+                                };
+                            } else if len(grouped) < limit {
+                                let sources: Vec<Str> = Vec::new();
+                                sources.push(source);
+                                grouped.push(SsGroup { session: session, sources: sources });
+                            };
+                        },
+                        None => {}
+                    };
+                },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    return grouped;
+}
+
+struct SsSessionMap {
+    ids: Vec<Str>,
+    summaries: Vec<JsonT>,
+    titles: Vec<Option<Str>>,
+    created: Vec<Option<Str>>,
+}
+
+fn ss_session_map(session_rows: &Vec<SsRow>) -> SsSessionMap {
+    let map: SsSessionMap = SsSessionMap {
+        ids: Vec::new(), summaries: Vec::new(),
+        titles: Vec::new(), created: Vec::new()
+    };
+    let i: i64 = 0;
+    while i < len(session_rows) {
+        if len(session_rows[i].cells) == 6 {
+            match session_rows[i].cells[0] {
+                Some(id) => {
+                    match ss_summary_of_row(session_rows[i]) {
+                        Some(summary) => {
+                            map.ids.push(id);
+                            map.summaries.push(summary);
+                            map.titles.push(session_rows[i].cells[1]);
+                            map.created.push(session_rows[i].cells[3]);
+                        },
+                        None => {}
+                    };
+                },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    return map;
+}
+
+struct SsMessageMap {
+    ids: Vec<Str>,
+    types: Vec<Str>,
+    created: Vec<Str>,
+    data: Vec<Str>,
+}
+
+fn ss_message_map(message_rows: &Vec<SsRow>) -> SsMessageMap {
+    let map: SsMessageMap = SsMessageMap {
+        ids: Vec::new(), types: Vec::new(),
+        created: Vec::new(), data: Vec::new()
+    };
+    let i: i64 = 0;
+    while i < len(message_rows) {
+        if len(message_rows[i].cells) == 4 {
+            match message_rows[i].cells[0] {
+                Some(id) => {
+                    match message_rows[i].cells[1] {
+                        Some(type_name) => {
+                            match message_rows[i].cells[2] {
+                                Some(created) => {
+                                    match message_rows[i].cells[3] {
+                                        Some(data) => {
+                                            map.ids.push(id);
+                                            map.types.push(type_name);
+                                            map.created.push(created);
+                                            map.data.push(data);
+                                        },
+                                        None => {}
+                                    };
+                                },
+                                None => {}
+                            };
+                        },
+                        None => {}
+                    };
+                },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    return map;
+}
+
+fn ss_title_match(title: Str, created: Option<Str>, terms: &Vec<Str>) -> JsonT {
+    let mfields: Vec<JsonTField> = Vec::new();
+    ss_push_field(&mfields, "type", JsonT::JString(ss_s("title")));
+    ss_push_field(&mfields, "time", JsonT::JString(ss_time_of_cell(created)));
+    ss_push_field(&mfields, "snippet",
+        JsonT::JString(ss_make_snippet(title, terms)));
+    return JsonT::JObject(mfields);
+}
+
+fn ss_message_match(source: Str, type_name: Str, created: Str, text: Str,
+    terms: &Vec<Str>) -> JsonT {
+    let mfields: Vec<JsonTField> = Vec::new();
+    ss_push_field(&mfields, "messageID", JsonT::JString(source));
+    ss_push_field(&mfields, "type", JsonT::JString(type_name));
+    ss_push_field(&mfields, "time",
+        JsonT::JString(ss_time_of_cell(Some(created))));
+    ss_push_field(&mfields, "snippet",
+        JsonT::JString(ss_make_snippet(text, terms)));
+    return JsonT::JObject(mfields);
+}
+
+fn ss_group_matches(group: SsGroup, smap: &SsSessionMap, mi: i64,
+    mmap: &SsMessageMap, terms: &Vec<Str>) -> Vec<JsonT> {
+    let matches: Vec<JsonT> = Vec::new();
+    let j: i64 = 0;
+    while j < len(group.sources) {
+        let source: Str = group.sources[j];
+        if str_equal(source, group.session) {
+            match smap.titles[mi] {
+                Some(title) => {
+                    if ss_len(title) > 0 {
+                        matches.push(ss_title_match(
+                            title, smap.created[mi], terms));
+                    };
+                },
+                None => {}
+            };
+        } else {
+            let ki: i64 = -1;
+            let k: i64 = 0;
+            while k < len(mmap.ids) && ki < 0 {
+                if str_equal(mmap.ids[k], source) { ki = k; };
+                k = k + 1;
+            }
+            if ki >= 0 {
+                let text: Str = ss_extract_indexed_text(
+                    mmap.types[ki], mmap.data[ki]);
+                if ss_len(text) > 0 {
+                    matches.push(ss_message_match(source, mmap.types[ki],
+                        mmap.created[ki], text, terms));
+                };
+            };
+        };
+        j = j + 1;
+    }
+    return matches;
+}
+
+fn ss_build_results(grouped: &Vec<SsGroup>, smap: &SsSessionMap,
+    mmap: &SsMessageMap, terms: &Vec<Str>) -> Vec<JsonT> {
+    let results: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(grouped) {
+        let mi: i64 = -1;
+        let j: i64 = 0;
+        while j < len(smap.ids) && mi < 0 {
+            if str_equal(smap.ids[j], grouped[i].session) { mi = j; };
+            j = j + 1;
+        }
+        if mi >= 0 {
+            let matches: Vec<JsonT> = ss_group_matches(
+                grouped[i], smap, mi, mmap, terms);
+            if len(matches) > 0 {
+                match smap.summaries[mi] {
+                    JsonT::JObject(fields) => {
+                        ss_push_field(&fields, "matches",
+                            JsonT::JArray(matches));
+                        results.push(JsonT::JObject(fields));
+                    },
+                    _ => { results.push(smap.summaries[mi]); }
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return results;
+}
+
+fn ss_fetch_hits(db: &SsDb, filters: &Vec<Str>, hit_limit: i64, raw: Str,
+    fallback: Str) -> Result<Vec<SsRow>, Str> {
+    match ss_run_match(db, filters, hit_limit, raw) {
+        Ok(rows) => { return Ok(rows); },
+        Err(_) => {
+            if !str_equal(raw, fallback) {
+                match ss_run_match(db, filters, hit_limit, fallback) {
+                    Ok(rows) => { return Ok(rows); },
+                    Err(_) => {}
+                };
+            };
+        }
+    };
+    return Err(ss_index_unavailable());
+}
+
+fn ss_search_fetch(db: &SsDb, grouped: &Vec<SsGroup>,
+    query: Str) -> Result<JsonT, Str> {
+    let session_ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(grouped) {
+        session_ids.push(grouped[i].session);
+        i = i + 1;
+    }
+    let columns: Vec<Str> = ss_summary_columns(ss_s(""));
+    let rest: Str = ss_s("FROM session_v2 WHERE id IN (");
+    rest = str_cat(rest, ss_in_list(&session_ids));
+    rest = str_cat(rest, ss_s(")"));
+    let session_rows: Vec<SsRow> = match ss_query_rows(db, &columns, rest) {
+        Err(e) => { return Err(e); },
+        Ok(r) => { r }
+    };
+    let smap: SsSessionMap = ss_session_map(&session_rows);
+    let message_ids: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(grouped) {
+        let j: i64 = 0;
+        while j < len(grouped[i].sources) {
+            if !str_equal(grouped[i].sources[j], grouped[i].session) {
+                message_ids.push(grouped[i].sources[j]);
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let message_rows: Vec<SsRow> = Vec::new();
+    if len(message_ids) > 0 {
+        let mcolumns: Vec<Str> = Vec::new();
+        mcolumns.push(ss_s("id"));
+        mcolumns.push(ss_s("type"));
+        mcolumns.push(ss_s("time_created"));
+        mcolumns.push(ss_s("data"));
+        let mrest: Str = ss_s("FROM session_message WHERE id IN (");
+        mrest = str_cat(mrest, ss_in_list(&message_ids));
+        mrest = str_cat(mrest, ss_s(")"));
+        match ss_query_rows(db, &mcolumns, mrest) {
+            Err(e) => { return Err(e); },
+            Ok(r) => { message_rows = r; }
+        };
+    };
+    let mmap: SsMessageMap = ss_message_map(&message_rows);
+    let terms: Vec<Str> = ss_parse_snippet_terms(query);
+    let results: Vec<JsonT> = ss_build_results(grouped, &smap, &mmap, &terms);
+    let fields: Vec<JsonTField> = Vec::new();
+    ss_push_field(&fields, "results", JsonT::JArray(results));
+    return Ok(JsonT::JObject(fields));
+}
+
+fn ss_search_sessions(db: &SsDb, input: SsInput, query: Str) -> Result<JsonT, Str> {
+    let folded: Str = ss_fold_text(query);
+    let fallback: Str = match ss_plain_or_query(folded) {
+        Some(v) => { v },
+        None => { return Ok(ss_empty_results()); }
+    };
+    let limit: i64 = ss_clamp(ss_opt_i64_or(input.limit, 5), 1, 20);
+    let hit_limit: i64 = limit * 20;
+    if hit_limit < 100 { hit_limit = 100; };
+    if hit_limit > 400 { hit_limit = 400; };
+    let project_id: Option<Str> = input.project_id;
+    let subagents: bool = true;
+    match input.session_id {
+        Some(_) => {
+            project_id = None;
+            subagents = true;
+        },
+        None => {
+            match input.subagents {
+                Some(v) => { subagents = v; },
+                None => { subagents = true; }
+            };
+        }
+    };
+    let filters: Vec<Str> = ss_session_conditions(
+        ss_s("session_v2."), input.session_id, project_id, input.directory,
+        subagents);
+    let raw: Str = fallback;
+    if ss_has_fts_syntax(folded) { raw = folded; };
+    let hits: Vec<SsRow> = match ss_fetch_hits(db, &filters, hit_limit, raw, fallback) {
+        Err(e) => { return Err(e); },
+        Ok(rows) => { rows }
+    };
+    let grouped: Vec<SsGroup> = ss_group_hits(&hits, limit);
+    if len(grouped) == 0 { return Ok(ss_empty_results()); };
+    return ss_search_fetch(db, &grouped, query);
+}
+
+fn ss_search(db: &SsDb, input: SsInput) -> Result<JsonT, Str> {
+    match input.query {
+        None => { return ss_list_sessions(db, input); },
+        Some(query) => {
+            let trimmed: Str = ss_trim_query(query);
+            if ss_len(trimmed) == 0 {
+                return ss_list_sessions(db, input);
+            };
+            return ss_search_sessions(db, input, trimmed);
+        }
+    };
+}

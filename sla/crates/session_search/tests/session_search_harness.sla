@@ -1,0 +1,2570 @@
+// Differential harness for session_search: mirrors
+// oracle_session_search.ml (real lib/session_search.ml with
+// scripted Sqlite_store / Message stubs).
+@import "../src/session_search.sla";
+
+fn h_print(label: Str, value: Str) {
+    str_println(str_cat(str_cat(label, ss_s("=")), value));
+}
+
+fn p(label: string, value: Str) {
+    h_print(ss_s(label), value);
+}
+
+fn pi(label: string, value: i64) {
+    p(label, ss_int_str(value));
+}
+
+fn pb(label: string, value: bool) {
+    if value { p(label, ss_s("true")); } else { p(label, ss_s("false")); };
+}
+
+fn pn(prefix: string, i: i64, value: Str) {
+    h_print(str_cat(ss_s(prefix), ss_int_str(i)), value);
+}
+
+fn h_cases(prefix: string, cases: Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(cases) {
+        pn(prefix, i, cases[i]);
+        i = i + 1;
+    }
+}
+
+fn h_strs1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ss_s(a));
+    return out;
+}
+
+fn h_some(s: string) -> Option<Str> { return Some(ss_s(s)); }
+fn h_none() -> Option<Str> { return None; }
+
+fn h_r0() -> SsRow {
+    return SsRow { cells: Vec::new() };
+}
+
+fn h_r1(a: Option<Str>) -> SsRow {
+    let row: SsRow = h_r0();
+    row.cells.push(a);
+    return row;
+}
+
+fn h_r2(a: Option<Str>, b: Option<Str>) -> SsRow {
+    let row: SsRow = h_r1(a);
+    row.cells.push(b);
+    return row;
+}
+
+fn h_r3(a: Option<Str>, b: Option<Str>, c: Option<Str>) -> SsRow {
+    let row: SsRow = h_r2(a, b);
+    row.cells.push(c);
+    return row;
+}
+
+fn h_r4(a: Option<Str>, b: Option<Str>, c: Option<Str>, d: Option<Str>) -> SsRow {
+    let row: SsRow = h_r3(a, b, c);
+    row.cells.push(d);
+    return row;
+}
+
+fn h_r6(a: Option<Str>, b: Option<Str>, c: Option<Str>, d: Option<Str>,
+    e: Option<Str>, f: Option<Str>) -> SsRow {
+    let row: SsRow = h_r4(a, b, c, d);
+    row.cells.push(e);
+    row.cells.push(f);
+    return row;
+}
+
+fn h_base_state() -> SsState {
+    return SsState {
+        version: 1, layout: SsLayout::Compact, status: SsStatus::Building,
+        phase: SsPhase::Titles, after: None, processed: 0, total: 10,
+        skipped: 0, error: None
+    };
+}
+
+fn h_state_json(state: SsState) -> Str {
+    return json_t_to_string(ss_state_to_json(state));
+}
+
+fn h_show_state(state: SsState) -> Str {
+    return h_state_json(state);
+}
+
+fn h_show_ensured(ensured: SsEnsured) -> Str {
+    return match ensured {
+        SsEnsured::Newer => { ss_s("newer") },
+        SsEnsured::Unsupported(reason) => {
+            str_cat(ss_s("unsupported:"), reason)
+        },
+        SsEnsured::Ready(state) => {
+            str_cat(ss_s("ready:"), h_show_state(state))
+        }
+    };
+}
+
+fn h_dump_log(label: Str, db: &SsDb) {
+    h_print(str_cat(label, ss_s(".logcount")), ss_int_str(len(db.log)));
+    let i: i64 = 0;
+    while i < len(db.log) {
+        let entry: Str = db.log[i];
+        let line: Str = str_cat(label, ss_s(".log"));
+        line = str_cat(line, ss_int_str(i));
+        line = str_cat(line, ss_s("="));
+        line = str_cat(line, ss_int_str(ss_len(entry)));
+        line = str_cat(line, ss_s(":"));
+        line = str_cat(line, entry);
+        str_println(line);
+        i = i + 1;
+    }
+    let used: Str = ss_int_str(db.exec_idx);
+    used = str_cat(used, ss_s("/"));
+    used = str_cat(used, ss_int_str(len(db.exec_ok)));
+    used = str_cat(used, ss_s(","));
+    used = str_cat(used, ss_int_str(db.query_idx));
+    used = str_cat(used, ss_s("/"));
+    used = str_cat(used, ss_int_str(len(db.query_ok)));
+    used = str_cat(used, ss_s(","));
+    used = str_cat(used, ss_int_str(db.one_idx));
+    used = str_cat(used, ss_s("/"));
+    used = str_cat(used, ss_int_str(len(db.one_ok)));
+    used = str_cat(used, ss_s(",now "));
+    used = str_cat(used, ss_int_str(db.now_idx));
+    used = str_cat(used, ss_s("/"));
+    used = str_cat(used, ss_int_str(len(db.now_vals)));
+    h_print(str_cat(label, ss_s(".used")), used);
+}
+
+fn h_scen(label: string, db: &SsDb, shown: Str) {
+    let label_str: Str = ss_s(label);
+    h_print(label_str, shown);
+    h_dump_log(label_str, db);
+}
+
+fn h_show_unit(result: Result<i64, Str>) -> Str {
+    return match result {
+        Ok(_) => { ss_s("ok:unit") },
+        Err(e) => { str_cat(ss_s("err:"), e) }
+    };
+}
+
+fn h_show_bool_result(result: Result<bool, Str>) -> Str {
+    return match result {
+        Ok(v) => {
+            if v { ss_s("ok:true") } else { ss_s("ok:false") }
+        },
+        Err(e) => { str_cat(ss_s("err:"), e) }
+    };
+}
+
+fn h_show_json_result(result: Result<JsonT, Str>) -> Str {
+    return match result {
+        Ok(v) => { str_cat(ss_s("ok:"), json_t_to_string(v)) },
+        Err(e) => { str_cat(ss_s("err:"), e) }
+    };
+}
+
+fn h_show_ensured_result(result: Result<SsEnsured, Str>) -> Str {
+    return match result {
+        Ok(v) => { str_cat(ss_s("ok:"), h_show_ensured(v)) },
+        Err(e) => { str_cat(ss_s("err:"), e) }
+    };
+}
+
+fn h_show_int_result(result: Result<i64, Str>) -> Str {
+    return match result {
+        Ok(v) => { str_cat(ss_s("ok:"), ss_int_str(v)) },
+        Err(e) => { str_cat(ss_s("err:"), e) }
+    };
+}
+
+fn h_show_str_result(result: Result<Str, Str>) -> Str {
+    return match result {
+        Ok(v) => { str_cat(ss_s("ok:"), v) },
+        Err(e) => { str_cat(ss_s("err:"), e) }
+    };
+}
+
+fn h_show_state_opt_result(result: Result<Option<SsState>, Str>) -> Str {
+    return match result {
+        Ok(opt) => {
+            match opt {
+                None => { ss_s("ok:none") },
+                Some(state) => {
+                    str_cat(ss_s("ok:some:"), h_show_state(state))
+                }
+            }
+        },
+        Err(e) => { str_cat(ss_s("err:"), e) }
+    };
+}
+
+fn h_ex_ok(db: &SsDb) {
+    ss_db_exec_ok(db, Vec::new());
+}
+
+fn h_ex_ok_n(db: &SsDb, n: i64) {
+    let i: i64 = 0;
+    while i < n {
+        h_ex_ok(db);
+        i = i + 1;
+    }
+}
+
+fn h_ex_err(db: &SsDb, kind: i64, msg: string) {
+    ss_db_exec_err(db, kind, ss_s(msg));
+}
+
+fn h_q_ok(db: &SsDb, rows: Vec<SsRow>) {
+    ss_db_query_ok(db, rows);
+}
+
+fn h_q_err(db: &SsDb, kind: i64, msg: string) {
+    ss_db_query_err(db, kind, ss_s(msg));
+}
+
+fn h_one_row(db: &SsDb, row: SsRow) {
+    ss_db_one_ok_row(db, row);
+}
+
+fn h_one_none(db: &SsDb) {
+    ss_db_one_ok(db, -1);
+}
+
+fn h_one_err(db: &SsDb, kind: i64, msg: string) {
+    ss_db_one_err(db, kind, ss_s(msg));
+}
+
+fn h_now(db: &SsDb, value: i64) {
+    ss_db_now(db, value);
+}
+
+fn h_name_rows(names: Vec<Str>) -> Vec<SsRow> {
+    let rows: Vec<SsRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(names) {
+        rows.push(h_r1(Some(names[i])));
+        i = i + 1;
+    }
+    return rows;
+}
+
+fn h_rows1(a: SsRow) -> Vec<SsRow> {
+    let rows: Vec<SsRow> = Vec::new();
+    rows.push(a);
+    return rows;
+}
+
+fn h_input0() -> SsInput {
+    return ss_input_empty();
+}
+
+fn h_summary_row(id: string, title: Option<Str>) -> SsRow {
+    return h_r6(h_some(id), title, h_some("/work"),
+        h_some("1700000000000"), h_some("1700000060000"), h_none());
+}
+
+fn h_hit(source: string, session: string) -> SsRow {
+    return h_r3(h_some(source), h_some(session), h_some("-1.5"));
+}
+
+fn h_candidate_ids(rows: &Vec<SsCandidate>) -> Str {
+    let ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) {
+        ids.push(rows[i].id);
+        i = i + 1;
+    }
+    return ss_concat(ss_s(","), &ids);
+}
+
+fn h_show_raw(result: Result<SsRawState, Str>) -> Str {
+    return match result {
+        Ok(raw) => {
+            match raw {
+                SsRawState::RawState(state) => {
+                    str_cat(ss_s("state:"), h_show_state(state))
+                },
+                SsRawState::RawVersion(v) => {
+                    str_cat(ss_s("version:"), ss_int_str(v))
+                },
+                SsRawState::RawNone => { ss_s("none") }
+            }
+        },
+        Err(e) => { str_cat(ss_s("err:"), e) }
+    };
+}
+
+fn h_show_opt_str(result: Result<Option<Str>, Str>) -> Str {
+    match result {
+        Ok(opt) => {
+            match opt {
+                None => { return ss_s("none"); },
+                Some(v) => { return str_cat(ss_s("some:"), v); }
+            };
+        },
+        Err(e) => { return str_cat(ss_s("err:"), e); }
+    };
+    return ss_s("");
+}
+
+fn h_show_probe(probe_result: Option<Str>) -> Str {
+    match probe_result {
+        None => { return ss_s("none"); },
+        Some(r) => { return str_cat(ss_s("some:"), r); }
+    };
+    return ss_s("");
+}
+
+fn h_text_state() -> SsState {
+    let state: SsState = h_base_state();
+    state.layout = SsLayout::Text;
+    return state;
+}
+
+fn h_messages_state() -> SsState {
+    let state: SsState = h_base_state();
+    state.phase = SsPhase::Messages;
+    state.processed = 2;
+    return state;
+}
+
+fn h_messages_text_state() -> SsState {
+    let state: SsState = h_messages_state();
+    state.layout = SsLayout::Text;
+    return state;
+}
+
+fn h_grouping_hits(db: &SsDb) {
+    let rows: Vec<SsRow> = Vec::new();
+    rows.push(h_hit("m1", "s1"));
+    rows.push(h_hit("m1", "s1"));
+    rows.push(h_hit("m2", "s1"));
+    rows.push(h_hit("m3", "s1"));
+    rows.push(h_hit("m4", "s1"));
+    rows.push(h_hit("m5", "s2"));
+    rows.push(h_hit("m6", "s3"));
+    rows.push(h_r3(h_none(), h_some("s9"), h_some("0")));
+    rows.push(h_r3(h_some("m7"), h_none(), h_some("0")));
+    rows.push(h_r2(h_some("m8"), h_some("s9")));
+    h_q_ok(db, rows);
+}
+
+fn h_grouping_sessions(db: &SsDb) {
+    let rows: Vec<SsRow> = Vec::new();
+    rows.push(h_summary_row("s1", h_some("One")));
+    rows.push(h_summary_row("s2", h_some("Two")));
+    h_q_ok(db, rows);
+}
+
+fn h_grouping_messages(db: &SsDb) {
+    let rows: Vec<SsRow> = Vec::new();
+    rows.push(h_r4(h_some("m1"), h_some("user"), h_some("0"), h_some("{\"text\":\"alpha one\"}")));
+    rows.push(h_r4(h_some("m2"), h_some("user"), h_some("0"), h_some("{\"text\":\"alpha two\"}")));
+    rows.push(h_r4(h_some("m3"), h_some("compaction"), h_some("0"), h_some("{\"status\":\"completed\",\"summary\":\"alpha three\"}")));
+    rows.push(h_r4(h_some("m5"), h_some("user"), h_some("0"), h_some("{\"text\":\"\"}")));
+    h_q_ok(db, rows);
+}
+
+fn h_part_1() {
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    let folds: Vec<SsPair> = ss_folds();
+    let layout: SsLayout = SsLayout::Compact;
+    pi("const.version", ss_version());
+    pi("const.max_text", ss_max_text());
+    pi("const.max_chunk_bytes", ss_max_chunk_bytes());
+    pi("const.chunk_limit", ss_chunk_limit());
+    pi("const.snippet_context", ss_snippet_context());
+    pi("const.max_matches", ss_max_matches_per_session());
+    p("const.state_key", ss_state_key());
+    p("const.index_unavailable", ss_index_unavailable());
+    p("layout.compact", ss_layout_name(SsLayout::Compact));
+    p("layout.text", ss_layout_name(SsLayout::Text));
+    cases.push(ss_s("compact"));
+    cases.push(ss_s("text"));
+    cases.push(ss_s("Compact"));
+    cases.push(ss_s(""));
+    cases.push(ss_s(" compact"));
+    cases.push(ss_s("text "));
+    while i < len(cases) {
+        let shown: Str = ss_s("none");
+        match ss_layout_of_name(cases[i]) {
+            Some(layout) => { shown = ss_layout_name(layout); },
+            None => {}
+        };
+        pn("layout_of", i, shown);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(folds) {
+        pn("fold", i, ss_cat3(folds[i].first, ss_s(">"), folds[i].second));
+        i = i + 1;
+    }
+    pn("replace", 0, ss_replace_all(ss_s("hello world hello"), ss_s("hello"), ss_s("bye")));
+    pn("replace", 1, ss_replace_all(ss_s("aaaa"), ss_s("aa"), ss_s("b")));
+    pn("replace", 2, ss_replace_all(ss_s("abc"), ss_s(""), ss_s("x")));
+    pn("replace", 3, ss_replace_all(ss_s("abc"), ss_s("abcd"), ss_s("x")));
+    pn("replace", 4, ss_replace_all(ss_s(""), ss_s("a"), ss_s("b")));
+    pn("replace", 5, ss_replace_all(ss_s("aaa"), ss_s("a"), ss_s("aa")));
+    pn("replace", 6, ss_replace_all(ss_s("ßß"), ss_s("ß"), ss_s("ss")));
+    pn("replace", 7, ss_replace_all(ss_s("no match"), ss_s("z"), ss_s("q")));
+    pn("replace", 8, ss_replace_all(ss_s("ababab"), ss_s("ab"), ss_s("")));
+}
+
+fn h_part_2() {
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    cases = Vec::new();
+    cases.push(ss_s("Đakovo łódź øya"));
+    cases.push(ss_s("Æsop Œuvre þing ß"));
+    cases.push(ss_s("plain ascii"));
+    cases.push(ss_s(""));
+    cases.push(ss_s("ĦıŋŊÐð"));
+    cases.push(ss_s("café naïve"));
+    i = 0;
+    while i < len(cases) {
+        pn("fold_text", i, ss_fold_text(cases[i]));
+        i = i + 1;
+    }
+    p("columns", ss_columns());
+    p("tokenizer", ss_tokenizer());
+    p("indexed_types", ss_indexed_types());
+    pn("fold_column", 0, ss_fold_column(ss_s("title")));
+    pn("fold_column", 1, ss_fold_column(ss_s("x")));
+    pi("source_view", ss_len(ss_source_view()));
+    p("source_view.body", ss_source_view());
+}
+
+fn h_part_3() {
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    let triggers: Vec<SsPair> = Vec::new();
+    let expected: Vec<Str> = Vec::new();
+    let layout_i: i64 = 0;
+    let layout: SsLayout = SsLayout::Compact;
+    let tag: Str = ss_s("");
+    cases = Vec::new();
+    cases.push(ss_s("NEW"));
+    cases.push(ss_s("OLD"));
+    cases.push(ss_s("m"));
+    i = 0;
+    while i < len(cases) {
+        pn("finished", i, ss_finished(cases[i]));
+        i = i + 1;
+    }
+    pn("parent_finished", 0, ss_parent_finished(ss_s("NEW")));
+    pn("parent_finished", 1, ss_parent_finished(ss_s("OLD")));
+    p("remove.compact", ss_remove_sql(SsLayout::Compact, ss_s("NEW.id")));
+    p("remove.text", ss_remove_sql(SsLayout::Text, ss_s("OLD.id")));
+    p("reindex.compact", ss_reindex_sql(SsLayout::Compact, ss_s("NEW.id"), ss_s("NEW.session_id")));
+    p("reindex.text", ss_reindex_sql(SsLayout::Text, ss_s("NEW.id"), ss_s("NEW.session_id")));
+    while layout_i < 2 {
+        let layout: SsLayout = SsLayout::Compact;
+        let tag: Str = ss_s("compact");
+        if layout_i == 1 {
+            layout = SsLayout::Text;
+            tag = ss_s("text");
+        };
+        let triggers: Vec<SsPair> = ss_source_triggers(layout);
+        i = 0;
+        while i < len(triggers) {
+            h_print(str_cat(str_cat(ss_s("src_trig."), tag), ss_int_str(i)),
+                ss_cat3(triggers[i].first, ss_s("|"), triggers[i].second));
+            i = i + 1;
+        }
+        h_print(str_cat(ss_s("fts."), tag), ss_fts_sql(ss_s("session_search"), layout));
+        h_print(str_cat(ss_s("fts_probe."), tag), ss_fts_sql(ss_s("session_search_probe"), layout));
+        h_print(str_cat(ss_s("document."), tag), ss_document_sql(layout));
+        triggers = ss_layout_triggers(layout);
+        i = 0;
+        while i < len(triggers) {
+            h_print(str_cat(str_cat(ss_s("lay_trig."), tag), ss_int_str(i)),
+                ss_cat3(triggers[i].first, ss_s("|"), triggers[i].second));
+            i = i + 1;
+        }
+        let expected: Vec<Str> = ss_expected_objects(layout);
+        h_print(str_cat(ss_s("expected."), tag), ss_concat(ss_s(","), &expected));
+        layout_i = layout_i + 1;
+    }
+}
+
+fn h_part_4() {
+    let cases: Vec<Str> = Vec::new();
+    let state: SsState = h_base_state();
+    let i: i64 = 0;
+    let layout: SsLayout = SsLayout::Compact;
+    cases = Vec::new();
+    cases.push(ss_s(""));
+    cases.push(ss_s("abc"));
+    cases.push(ss_s("it's"));
+    cases.push(ss_s("ß"));
+    let nul_case: Str = str_cat(ss_s("a"), ss_byte_str(0));
+    nul_case = str_cat(nul_case, ss_s("b"));
+    cases.push(nul_case);
+    cases.push(ss_s("session.search"));
+    cases.push(ss_s("%_\\"));
+    i = 0;
+    while i < len(cases) {
+        pn("sql_text", i, ss_text(cases[i]));
+        i = i + 1;
+    }
+    pn("state_json", 0, h_state_json(state));
+    state = h_base_state();
+    state.layout = SsLayout::Text;
+    state.status = SsStatus::Done;
+    state.phase = SsPhase::Messages;
+    pn("state_json", 1, h_state_json(state));
+    state = h_base_state();
+    state.status = SsStatus::Failed;
+    state.after = h_some("msg_9");
+    state.processed = 42;
+    state.total = 100;
+    state.skipped = 3;
+    state.error = h_some("boom \"quoted\"");
+    pn("state_json", 2, h_state_json(state));
+    state = h_base_state();
+    state.version = 2;
+    state.after = h_some("");
+    state.error = h_some("");
+    pn("state_json", 3, h_state_json(state));
+    state = h_base_state();
+    state.processed = -5;
+    state.total = 0;
+    pn("state_json", 4, h_state_json(state));
+}
+
+fn h_part_5() {
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    let layout: SsLayout = SsLayout::Compact;
+    cases = Vec::new();
+    cases.push(ss_s("{\"version\":1,\"layout\":\"compact\",\"status\":\"building\",\"phase\":\"titles\",\"processed\":0,\"total\":10,\"skipped\":0}"));
+    cases.push(ss_s("{\"version\":1,\"layout\":\"text\",\"status\":\"done\",\"phase\":\"messages\",\"after\":\"m1\",\"processed\":5,\"total\":6,\"skipped\":1,\"error\":\"e\"}"));
+    cases.push(ss_s("{\"version\":1.0,\"layout\":\"compact\",\"status\":\"failed\",\"phase\":\"titles\",\"processed\":1e2,\"total\":-0,\"skipped\":0}"));
+    cases.push(ss_s("{\"version\":2,\"layout\":\"bogus\",\"status\":\"building\",\"phase\":\"titles\",\"processed\":0,\"total\":0,\"skipped\":0}"));
+    cases.push(ss_s("{\"version\":1,\"layout\":\"compact\",\"status\":\"bogus\",\"phase\":\"titles\",\"processed\":0,\"total\":0,\"skipped\":0}"));
+    cases.push(ss_s("{\"version\":1,\"layout\":\"compact\",\"status\":\"building\",\"phase\":\"bogus\",\"processed\":0,\"total\":0,\"skipped\":0}"));
+    cases.push(ss_s("{\"version\":1,\"layout\":\"compact\",\"status\":\"building\",\"phase\":\"titles\",\"processed\":0.5,\"total\":0,\"skipped\":0}"));
+    cases.push(ss_s("{\"version\":\"1\",\"layout\":\"compact\",\"status\":\"building\",\"phase\":\"titles\",\"processed\":0,\"total\":0,\"skipped\":0}"));
+    cases.push(ss_s("{\"layout\":\"compact\",\"status\":\"building\",\"phase\":\"titles\",\"processed\":0,\"total\":0,\"skipped\":0}"));
+    cases.push(ss_s("{\"version\":1,\"layout\":\"compact\",\"status\":\"building\",\"phase\":\"titles\",\"after\":7,\"processed\":0,\"total\":0,\"skipped\":0,\"error\":true}"));
+    cases.push(ss_s("[]"));
+    cases.push(ss_s("\"x\""));
+    cases.push(ss_s("null"));
+    cases.push(ss_s("{\"version\":9007199254740991,\"layout\":\"compact\",\"status\":\"building\",\"phase\":\"titles\",\"processed\":0,\"total\":0,\"skipped\":0}"));
+    cases.push(ss_s("{\"version\":9007199254740992,\"layout\":\"compact\",\"status\":\"building\",\"phase\":\"titles\",\"processed\":0,\"total\":0,\"skipped\":0}"));
+    cases.push(ss_s("{\"version\":1,\"version\":2,\"layout\":\"compact\",\"status\":\"building\",\"phase\":\"titles\",\"processed\":0,\"total\":0,\"skipped\":0}"));
+    i = 0;
+    while i < len(cases) {
+        let shown: Str = ss_s("parse-err");
+        match jsonm_parse(cases[i]) {
+            Some(json) => {
+                match ss_state_of_json(json) {
+                    None => { shown = ss_s("none"); },
+                    Some(parsed) => {
+                        shown = str_cat(ss_s("some:"), h_state_json(parsed));
+                    }
+                };
+            },
+            None => {}
+        };
+        pn("state_of", i, shown);
+        i = i + 1;
+    }
+}
+
+fn h_part_6() {
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    let times: Vec<i64> = Vec::new();
+    let layout: SsLayout = SsLayout::Compact;
+    cases = Vec::new();
+    cases.push(ss_s("1"));
+    cases.push(ss_s("+1"));
+    cases.push(ss_s(" 1"));
+    cases.push(ss_s("1 "));
+    cases.push(ss_s("1_0"));
+    cases.push(ss_s("0x10p0"));
+    cases.push(ss_s("0x1.8p1"));
+    cases.push(ss_s("inf"));
+    cases.push(ss_s("-inf"));
+    cases.push(ss_s("nan"));
+    cases.push(ss_s("1e2"));
+    cases.push(ss_s(".5"));
+    cases.push(ss_s("5."));
+    cases.push(ss_s("-0"));
+    cases.push(ss_s("007"));
+    cases.push(ss_s("1e"));
+    cases.push(ss_s(""));
+    cases.push(ss_s("abc"));
+    cases.push(ss_s("0x1p4"));
+    cases.push(ss_s("_7"));
+    cases.push(ss_s("7_"));
+    cases.push(ss_s("1.0000000000000001"));
+    cases.push(ss_s("9007199254740993"));
+    i = 0;
+    while i < len(cases) {
+        let fields: Vec<JsonTField> = Vec::new();
+        ss_push_field(&fields, "version", JsonT::JNumber(cases[i]));
+        ss_push_field(&fields, "layout", JsonT::JString(ss_s("compact")));
+        ss_push_field(&fields, "status", JsonT::JString(ss_s("building")));
+        ss_push_field(&fields, "phase", JsonT::JString(ss_s("titles")));
+        ss_push_field(&fields, "processed", JsonT::JNumber(ss_s("0")));
+        ss_push_field(&fields, "total", JsonT::JNumber(ss_s("0")));
+        ss_push_field(&fields, "skipped", JsonT::JNumber(ss_s("0")));
+        let shown: Str = ss_s("none");
+        match ss_state_of_json(JsonT::JObject(fields)) {
+            None => {},
+            Some(parsed) => {
+                shown = str_cat(ss_s("some:"), ss_int_str(parsed.version));
+            }
+        };
+        pn("state_num", i, shown);
+        i = i + 1;
+    }
+    times.push(0);
+    times.push(1);
+    times.push(999);
+    times.push(1000);
+    times.push(-1);
+    times.push(-999);
+    times.push(-1000);
+    times.push(-1500);
+    times.push(-86400000);
+    times.push(1700000000123);
+    times.push(951782400000);
+    times.push(4102444800000);
+    times.push(-62167219200000);
+    times.push(253402300799999);
+    times.push(253402300800000);
+    times.push(-377705116800000);
+    times.push(123456789);
+    times.push(-123456789);
+    times.push(86399000);
+    times.push(86400000);
+    i = 0;
+    while i < len(times) {
+        pn("time", i, ss_format_time(times[i]));
+        i = i + 1;
+    }
+}
+
+fn h_part_7() {
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    cases = Vec::new();
+    cases.push(ss_s("/home/user/"));
+    cases.push(ss_s("/home/user"));
+    cases.push(ss_s("  /a/b///  "));
+    cases.push(ss_s(""));
+    cases.push(ss_s("   "));
+    cases.push(ss_s("/"));
+    cases.push(ss_s("///"));
+    cases.push(ss_s("C:\\Users\\x\\"));
+    cases.push(ss_s("relative/path/"));
+    cases.push(ss_s("\\"));
+    cases.push(ss_s("a\\b"));
+    cases.push(ss_s("\t/x\n"));
+    cases.push(ss_s("/a b/c "));
+    i = 0;
+    while i < len(cases) {
+        pn("normdir", i, ss_normalize_dir(cases[i]));
+        i = i + 1;
+    }
+}
+
+fn h_part_8() {
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    cases = Vec::new();
+    cases.push(ss_s("plain"));
+    cases.push(ss_s("100%"));
+    cases.push(ss_s("a_b"));
+    cases.push(ss_s("a\\b"));
+    cases.push(ss_s("%_\\"));
+    cases.push(ss_s(""));
+    i = 0;
+    while i < len(cases) {
+        pn("esclike", i, ss_escape_like(cases[i]));
+        i = i + 1;
+    }
+}
+
+fn h_part_9() {
+    let summary_rows: Vec<SsRow> = Vec::new();
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    cases = Vec::new();
+    cases.push(ss_s("  hello  "));
+    cases.push(ss_s(""));
+    cases.push(ss_s("   "));
+    cases.push(ss_s("\t\nx\r"));
+    cases.push(ss_s("a b"));
+    cases.push(ss_s("x"));
+    i = 0;
+    while i < len(cases) {
+        pn("trim", i, ss_cat3(ss_s("["), ss_trim_query(cases[i]), ss_s("]")));
+        i = i + 1;
+    }
+    h_print(ss_s("clamp0"), ss_int_str(ss_clamp(5, 1, 10)));
+    h_print(ss_s("clamp1"), ss_int_str(ss_clamp(0, 1, 10)));
+    h_print(ss_s("clamp2"), ss_int_str(ss_clamp(11, 1, 10)));
+    h_print(ss_s("clamp3"), ss_int_str(ss_clamp(-3, -2, 2)));
+    h_print(ss_s("clamp4"), ss_int_str(ss_clamp(3, 5, 2)));
+    let conds: Vec<Str> = ss_session_conditions(ss_s(""), h_none(), h_none(), h_none(), false);
+    pn("cond", 0, ss_concat(ss_s(" AND "), &conds));
+    conds = ss_session_conditions(ss_s(""), h_none(), h_none(), h_none(), true);
+    pn("cond", 1, ss_concat(ss_s(" AND "), &conds));
+    conds = ss_session_conditions(ss_s(""), h_some("s1"), h_none(), h_none(), true);
+    pn("cond", 2, ss_concat(ss_s(" AND "), &conds));
+    conds = ss_session_conditions(ss_s("session_v2."), h_none(), h_some("p1"), h_none(), false);
+    pn("cond", 3, ss_concat(ss_s(" AND "), &conds));
+    conds = ss_session_conditions(ss_s(""), h_none(), h_none(), h_some("/a/b/"), false);
+    pn("cond", 4, ss_concat(ss_s(" AND "), &conds));
+    conds = ss_session_conditions(ss_s("session_v2."), h_some("s'1"), h_some("p1"), h_some("/"), true);
+    pn("cond", 5, ss_concat(ss_s(" AND "), &conds));
+    conds = ss_session_conditions(ss_s(""), h_none(), h_none(), h_some("/a%b_c\\d"), false);
+    pn("cond", 6, ss_concat(ss_s(" AND "), &conds));
+    conds = ss_session_conditions(ss_s(""), h_none(), h_none(), h_some("   "), false);
+    pn("cond", 7, ss_concat(ss_s(" AND "), &conds));
+    let cols: Vec<Str> = ss_summary_columns(ss_s(""));
+    p("summary_cols", ss_concat(ss_s(","), &cols));
+    cols = ss_summary_columns(ss_s("session_v2."));
+    p("summary_cols.p", ss_concat(ss_s(","), &cols));
+    summary_rows.push(h_r6(h_some("s1"), h_some("Title"), h_some("/a"), h_some("1700000000000"), h_some("1700000060000"), h_none()));
+    summary_rows.push(h_r6(h_some("s2"), h_none(), h_some("/b"), h_some("0"), h_some("bad"), h_some("parent1")));
+    summary_rows.push(h_r6(h_some("s3"), h_some(""), h_some("/c"), h_some("-1500"), h_some("0x10"), h_none()));
+    summary_rows.push(h_r6(h_none(), h_some("T"), h_some("/d"), h_some("0"), h_some("0"), h_none()));
+    summary_rows.push(h_r6(h_some("s5"), h_some("T"), h_none(), h_some("0"), h_some("0"), h_none()));
+    summary_rows.push(h_r6(h_some("s6"), h_some("T"), h_some("/d"), h_none(), h_some("0"), h_none()));
+    summary_rows.push(h_r2(h_some("s7"), h_some("T")));
+    summary_rows.push(h_r0());
+    summary_rows.push(h_r6(h_some("s8"), h_some("T"), h_some("/d"), h_some(" 12"), h_some("+12"), h_some("")));
+    summary_rows.push(h_r6(h_some("s9"), h_some("T"), h_some("/d"), h_some("9223372036854775807"), h_some("9223372036854775808"), h_none()));
+    i = 0;
+    while i < len(summary_rows) {
+        let shown: Str = ss_s("none");
+        match ss_summary_of_row(summary_rows[i]) {
+            None => {},
+            Some(json) => { shown = json_t_to_string(json); }
+        };
+        pn("summary", i, shown);
+        i = i + 1;
+    }
+}
+
+fn h_part_10() {
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    let cps: Vec<i64> = Vec::new();
+    let strip_shown: Str = ss_s("");
+    cases = Vec::new();
+    cases.push(ss_s("abc"));
+    cases.push(ss_s("café"));
+    cases.push(ss_s("ßæ"));
+    let raw_case: Str = ss_byte_str(195);
+    cases.push(raw_case);
+    raw_case = str_cat(ss_s("a"), ss_byte_str(255));
+    raw_case = str_cat(raw_case, ss_s("b"));
+    cases.push(raw_case);
+    raw_case = str_cat(ss_byte_str(226), ss_byte_str(130));
+    cases.push(raw_case);
+    cases.push(ss_s("😀x"));
+    cases.push(ss_s(""));
+    i = 0;
+    while i < len(cases) {
+        let points: Vec<SsPoint> = ss_codepoints(cases[i]);
+        let shown: Str = ss_s("");
+        let j: i64 = 0;
+        while j < len(points) {
+            if j > 0 { shown = str_cat(shown, ss_s(";")); };
+            shown = str_cat(shown, ss_int_str(points[j].offset));
+            shown = str_cat(shown, ss_s(","));
+            shown = str_cat(shown, ss_int_str(points[j].len));
+            shown = str_cat(shown, ss_s(","));
+            shown = str_cat(shown, ss_int_str(points[j].cp));
+            j = j + 1;
+        }
+        pn("points", i, shown);
+        i = i + 1;
+    }
+    cps.push(47); cps.push(48); cps.push(57); cps.push(58); cps.push(64);
+    cps.push(65); cps.push(90); cps.push(91); cps.push(96); cps.push(97);
+    cps.push(122); cps.push(123); cps.push(191); cps.push(192); cps.push(768);
+    i = 0;
+    while i < len(cps) {
+        let shown: Str = ss_s("false");
+        if ss_is_letter_or_number(cps[i]) { shown = ss_s("true"); };
+        pn("letter", i, shown);
+        i = i + 1;
+    }
+    let cp: i64 = 160;
+    while cp <= 400 {
+        let ascii: i64 = ss_strip_diacritic(cp);
+        if ascii >= 0 {
+            if ss_len(strip_shown) > 0 {
+                strip_shown = str_cat(strip_shown, ss_s(","));
+            };
+            strip_shown = str_cat(strip_shown, ss_int_str(cp));
+            strip_shown = str_cat(strip_shown, ss_s(":"));
+            strip_shown = str_cat(strip_shown, ss_byte_str(ascii));
+        };
+        cp = cp + 1;
+    }
+    p("strip_diacritic", strip_shown);
+}
+
+fn h_part_11() {
+    let raw_case: Str = ss_s("");
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    cases = Vec::new();
+    cases.push(ss_s("Café ß Æsop"));
+    cases.push(ss_s("Hello^World`x"));
+    raw_case = str_cat(ss_s("e"), ss_byte_str(204));
+    raw_case = str_cat(raw_case, ss_byte_str(129));
+    raw_case = str_cat(raw_case, ss_s("clair"));
+    cases.push(raw_case);
+    cases.push(ss_s("Łódź"));
+    cases.push(ss_s("plain"));
+    cases.push(ss_s(""));
+    cases.push(ss_s("Ωμέγα"));
+    cases.push(ss_s("naïve façade Ñoño"));
+    i = 0;
+    while i < len(cases) {
+        let normalized: SsNormalized = ss_normalize_with_offsets(cases[i]);
+        let shown: Str = str_cat(normalized.text, ss_s("|"));
+        let j: i64 = 0;
+        while j < len(normalized.offsets) {
+            if j > 0 { shown = str_cat(shown, ss_s(",")); };
+            shown = str_cat(shown, ss_int_str(normalized.offsets[j]));
+            j = j + 1;
+        }
+        pn("normoff", i, shown);
+        i = i + 1;
+    }
+    pn("normtext", 0, ss_normalize_text(ss_s("Café")));
+    pn("normtext", 1, ss_normalize_text(ss_s("ß")));
+    pn("normtext", 2, ss_normalize_text(ss_s("ABC xyz")));
+}
+
+fn h_part_12() {
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    cases = Vec::new();
+    cases.push(ss_s("hello world"));
+    cases.push(ss_s("the quick brown fox"));
+    cases.push(ss_s("and or not"));
+    cases.push(ss_s("running runs runner"));
+    cases.push(ss_s("café ß test"));
+    cases.push(ss_s("a bb ccc dd"));
+    cases.push(ss_s("hello hello HELLO"));
+    cases.push(ss_s("foo-bar_baz 123"));
+    cases.push(ss_s(""));
+    cases.push(ss_s("!!!"));
+    cases.push(ss_s("one two three four five"));
+    i = 0;
+    while i < len(cases) {
+        let terms: Vec<Str> = ss_parse_snippet_terms(cases[i]);
+        pn("terms", i, ss_concat(ss_s(","), &terms));
+        i = i + 1;
+    }
+}
+
+fn h_part_13() {
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    let long_text: Str = ss_s("");
+    let x130: Str = ss_s("");
+    let y130: Str = ss_s("");
+    cases = Vec::new();
+    cases.push(ss_s("running"));
+    cases.push(ss_s("runs"));
+    cases.push(ss_s("ponies"));
+    cases.push(ss_s("walked"));
+    cases.push(ss_s("classes"));
+    cases.push(ss_s("quickly"));
+    cases.push(ss_s("bigger"));
+    cases.push(ss_s("biggest"));
+    cases.push(ss_s("creation"));
+    cases.push(ss_s("movement"));
+    cases.push(ss_s("darkness"));
+    cases.push(ss_s("cat"));
+    cases.push(ss_s("cats"));
+    cases.push(ss_s("ab"));
+    cases.push(ss_s("hopping"));
+    cases.push(ss_s("stopped"));
+    cases.push(ss_s("flies"));
+    cases.push(ss_s("ties"));
+    cases.push(ss_s("ing"));
+    cases.push(ss_s("s"));
+    cases.push(ss_s("ssss"));
+    cases.push(ss_s("better"));
+    i = 0;
+    while i < len(cases) {
+        pn("stem", i, ss_stem_prefix(cases[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 200 {
+        long_text = str_cat(long_text, ss_s("a"));
+        i = i + 1;
+    }
+    long_text = str_cat(long_text, ss_s(" needle "));
+    i = 0;
+    while i < 200 {
+        long_text = str_cat(long_text, ss_s("b"));
+        i = i + 1;
+    }
+    let terms1: Vec<Str> = h_strs1("world");
+    pn("snippet", 0, ss_make_snippet(ss_s("hello world this is a test"), &terms1));
+    terms1 = h_strs1("missing");
+    pn("snippet", 1, ss_make_snippet(ss_s("hello world"), &terms1));
+    terms1 = h_strs1("runs");
+    pn("snippet", 2, ss_make_snippet(ss_s("running fast today"), &terms1));
+    terms1 = h_strs1("needle");
+    pn("snippet", 3, ss_make_snippet(long_text, &terms1));
+    terms1 = h_strs1("text");
+    pn("snippet", 4, ss_make_snippet(ss_s("  spaced   out\n\ttext  here "), &terms1));
+    terms1 = h_strs1("cafe");
+    pn("snippet", 5, ss_make_snippet(ss_s("café au lait"), &terms1));
+    terms1 = h_strs1("x");
+    pn("snippet", 6, ss_make_snippet(ss_s(""), &terms1));
+    terms1 = Vec::new();
+    pn("snippet", 7, ss_make_snippet(ss_s("short"), &terms1));
+    i = 0;
+    while i < 130 {
+        x130 = str_cat(x130, ss_s("x"));
+        i = i + 1;
+    }
+    terms1 = h_strs1("target");
+    pn("snippet", 8, ss_make_snippet(str_cat(x130, ss_s("target")), &terms1));
+    i = 0;
+    while i < 130 {
+        y130 = str_cat(y130, ss_s("y"));
+        i = i + 1;
+    }
+    pn("snippet", 9, ss_make_snippet(str_cat(ss_s("target"), y130), &terms1));
+    terms1 = h_strs1("elan");
+    pn("snippet", 10, ss_make_snippet(ss_s("Ünïcödé text with élan"), &terms1));
+    terms1 = Vec::new();
+    terms1.push(ss_s("ccc"));
+    terms1.push(ss_s("aaa"));
+    pn("snippet", 11, ss_make_snippet(ss_s("aaa bbb ccc"), &terms1));
+}
+
+fn h_part_14() {
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    cases = Vec::new();
+    cases.push(ss_s("hello world"));
+    cases.push(ss_s("\"phrase\""));
+    cases.push(ss_s("wild*"));
+    cases.push(ss_s("a AND b"));
+    cases.push(ss_s("a OR b"));
+    cases.push(ss_s("a NOT b"));
+    cases.push(ss_s("and or not"));
+    cases.push(ss_s("AND"));
+    cases.push(ss_s("a\tOR\tb"));
+    cases.push(ss_s("android"));
+    cases.push(ss_s(""));
+    cases.push(ss_s("a ANDROID b"));
+    i = 0;
+    while i < len(cases) {
+        let shown: Str = ss_s("false");
+        if ss_has_fts_syntax(cases[i]) { shown = ss_s("true"); };
+        pn("fts_syntax", i, shown);
+        i = i + 1;
+    }
+}
+
+fn h_part_15() {
+    let cases: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    cases = Vec::new();
+    cases.push(ss_s("hello world"));
+    cases.push(ss_s("  spaced  out "));
+    cases.push(ss_s("a\tb\nc"));
+    cases.push(ss_s("\"quoted\" word"));
+    cases.push(ss_s("!!! ???"));
+    cases.push(ss_s(""));
+    cases.push(ss_s("café ß"));
+    cases.push(ss_s("a \" b"));
+    cases.push(ss_s("123 45.6"));
+    cases.push(ss_s("-foo bar-"));
+    i = 0;
+    while i < len(cases) {
+        let shown: Str = ss_s("none");
+        match ss_plain_or_query(cases[i]) {
+            Some(q) => { shown = q; },
+            None => {}
+        };
+        pn("plain_or", i, shown);
+        i = i + 1;
+    }
+}
+
+fn h_part_16() {
+    let extract_cases: Vec<SsPair> = Vec::new();
+}
+
+fn h_part_17() {
+    let extract_cases: Vec<SsPair> = Vec::new();
+    let i: i64 = 0;
+    let big: Str = ss_s("");
+    extract_cases.push(SsPair { first: ss_s("user"), second: ss_s("{\"text\":\"hello\"}") });
+    extract_cases.push(SsPair { first: ss_s("user"), second: ss_s("{\"text\":7}") });
+    extract_cases.push(SsPair { first: ss_s("user"), second: ss_s("{}") });
+    extract_cases.push(SsPair { first: ss_s("user"), second: ss_s("not json") });
+    extract_cases.push(SsPair { first: ss_s("compaction"), second: ss_s("{\"status\":\"completed\",\"summary\":\"sum\"}") });
+    extract_cases.push(SsPair { first: ss_s("compaction"), second: ss_s("{\"status\":\"pending\",\"summary\":\"sum\"}") });
+    extract_cases.push(SsPair { first: ss_s("compaction"), second: ss_s("{\"status\":\"completed\"}") });
+    extract_cases.push(SsPair { first: ss_s("assistant"), second: ss_s("{\"content\":[{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"tool\",\"text\":\"x\"},{\"type\":\"text\",\"text\":\"  \"},{\"type\":\"text\",\"text\":\"two\"},{\"type\":\"text\"}]}") });
+    extract_cases.push(SsPair { first: ss_s("assistant"), second: ss_s("{\"content\":\"nope\"}") });
+    extract_cases.push(SsPair { first: ss_s("assistant"), second: ss_s("{}") });
+    extract_cases.push(SsPair { first: ss_s("system"), second: ss_s("{\"text\":\"hello\"}") });
+    extract_cases.push(SsPair { first: ss_s("user"), second: ss_s("{\"text\":\"\"}") });
+    i = 0;
+    while i < len(extract_cases) {
+        let text: Str = ss_extract_indexed_text(
+            extract_cases[i].first, extract_cases[i].second);
+        pn("extract", i, ss_cat3(ss_int_str(ss_len(text)), ss_s(":"), text));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 700 {
+        let chunk: Str = ss_s("");
+        let j: i64 = 0;
+        while j < 100 {
+            chunk = str_cat(chunk, ss_s("a"));
+            j = j + 1;
+        }
+        big = str_cat(big, chunk);
+        i = i + 1;
+    }
+}
+
+fn h_part_18() {
+    let candidates: Vec<SsCandidate> = Vec::new();
+    let db: SsDb = ss_db_new();
+    let i: i64 = 0;
+    let layout: SsLayout = SsLayout::Compact;
+    let big: Str = ss_s("");
+    let text_state: SsState = h_base_state();
+    let building_json: Str = h_state_json(h_base_state());
+    i = 0;
+    while i < 700 {
+        let chunk: Str = ss_s("");
+        let j: i64 = 0;
+        while j < 100 {
+            chunk = str_cat(chunk, ss_s("a"));
+            j = j + 1;
+        }
+        big = str_cat(big, chunk);
+        i = i + 1;
+    }
+    let capped: Str = ss_extract_indexed_text(ss_s("user"),
+        ss_cat3(ss_s("{\"text\":\""), big, ss_s("\"}")));
+    p("extract.cap", ss_cat3(ss_int_str(ss_len(capped)), ss_s(":"),
+        str_cat(ss_sub(capped, 0, 4), ss_sub(capped, ss_len(capped) - 4, 4))));
+    let x40k: Str = ss_s("");
+    let y40k: Str = ss_s("");
+    i = 0;
+    while i < 400 {
+        let chunk_x: Str = ss_s("");
+        let chunk_y: Str = ss_s("");
+        let j: i64 = 0;
+        while j < 100 {
+            chunk_x = str_cat(chunk_x, ss_s("x"));
+            chunk_y = str_cat(chunk_y, ss_s("y"));
+            j = j + 1;
+        }
+        x40k = str_cat(x40k, chunk_x);
+        y40k = str_cat(y40k, chunk_y);
+        i = i + 1;
+    }
+    let data2: Str = ss_s("{\"content\":[{\"type\":\"text\",\"text\":\"");
+    data2 = str_cat(data2, x40k);
+    data2 = str_cat(data2, ss_s("\"},{\"type\":\"text\",\"text\":\""));
+    data2 = str_cat(data2, y40k);
+    data2 = str_cat(data2, ss_s("\"}]}"));
+    let capped2: Str = ss_extract_indexed_text(ss_s("assistant"), data2);
+    p("extract.cap2", ss_cat3(ss_int_str(ss_len(capped2)), ss_s(":"),
+        ss_sub(capped2, 39996, 12)));
+    let picked: Vec<SsCandidate> = ss_budget(&candidates);
+    pn("budget", 0, h_candidate_ids(&picked));
+    candidates = Vec::new();
+    candidates.push(SsCandidate { id: ss_s("a"), session: ss_s("s"), indexed: true, size: 10 });
+    picked = ss_budget(&candidates);
+    pn("budget", 1, h_candidate_ids(&picked));
+    candidates = Vec::new();
+    candidates.push(SsCandidate { id: ss_s("a"), session: ss_s("s"), indexed: true, size: 2000000 });
+    candidates.push(SsCandidate { id: ss_s("b"), session: ss_s("s"), indexed: true, size: 10 });
+    picked = ss_budget(&candidates);
+    pn("budget", 2, h_candidate_ids(&picked));
+    candidates = Vec::new();
+    candidates.push(SsCandidate { id: ss_s("a"), session: ss_s("s"), indexed: true, size: 600000 });
+    candidates.push(SsCandidate { id: ss_s("b"), session: ss_s("s"), indexed: true, size: 600000 });
+    candidates.push(SsCandidate { id: ss_s("c"), session: ss_s("s"), indexed: true, size: 10 });
+    picked = ss_budget(&candidates);
+    pn("budget", 3, h_candidate_ids(&picked));
+    candidates = Vec::new();
+    candidates.push(SsCandidate { id: ss_s("a"), session: ss_s("s"), indexed: true, size: 524288 });
+    candidates.push(SsCandidate { id: ss_s("b"), session: ss_s("s"), indexed: true, size: 524288 });
+    candidates.push(SsCandidate { id: ss_s("c"), session: ss_s("s"), indexed: true, size: 1 });
+    picked = ss_budget(&candidates);
+    pn("budget", 4, h_candidate_ids(&picked));
+    candidates = Vec::new();
+    candidates.push(SsCandidate { id: ss_s("a"), session: ss_s("s"), indexed: false, size: 0 });
+    candidates.push(SsCandidate { id: ss_s("b"), session: ss_s("s"), indexed: true, size: 1048576 });
+    candidates.push(SsCandidate { id: ss_s("c"), session: ss_s("s"), indexed: true, size: 0 });
+    picked = ss_budget(&candidates);
+    pn("budget", 5, h_candidate_ids(&picked));
+    text_state.layout = SsLayout::Text;
+    let building_text_json: Str = h_state_json(text_state);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_scen("db.read_ok", &db, h_show_raw(ss_read_state(&db)));
+}
+
+fn h_part_19() {
+    let db: SsDb = ss_db_new();
+    let layout: SsLayout = SsLayout::Compact;
+    db = ss_db_new();
+    h_one_row(&db, h_r1(h_some("{\"version\":7,\"layout\":\"x\"}")));
+    h_scen("db.read_newer_undecodable", &db, h_show_raw(ss_read_state(&db)));
+    db = ss_db_new();
+    h_one_row(&db, h_r1(h_some("not json")));
+    h_scen("db.read_bad_json", &db, h_show_raw(ss_read_state(&db)));
+    db = ss_db_new();
+    h_one_none(&db);
+    h_scen("db.read_no_row", &db, h_show_raw(ss_read_state(&db)));
+}
+
+fn h_part_20() {
+    let db: SsDb = ss_db_new();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_one_row(&db, h_r1(h_none()));
+    h_scen("db.read_null_cell", &db, h_show_raw(ss_read_state(&db)));
+    db = ss_db_new();
+    h_one_row(&db, h_r2(Some(building_json), h_some("x")));
+    h_scen("db.read_wide_row", &db, h_show_raw(ss_read_state(&db)));
+    db = ss_db_new();
+    h_one_row(&db, h_r1(h_some("{\"version\":\"7\"}")));
+    h_scen("db.read_version_string", &db, h_show_raw(ss_read_state(&db)));
+}
+
+fn h_part_21() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_one_err(&db, 1, "kv");
+    h_scen("db.read_err", &db, h_show_raw(ss_read_state(&db)));
+    db = ss_db_new();
+    h_now(&db, 1700000000123);
+    let exec_lines: Vec<Str> = Vec::new();
+    exec_lines.push(ss_s("line1"));
+    exec_lines.push(ss_s("line2"));
+    ss_db_exec_ok(&db, exec_lines);
+    h_scen("db.write_ok", &db, h_show_unit(ss_write_state(&db, h_base_state())));
+}
+
+fn h_part_22() {
+    let db: SsDb = ss_db_new();
+    let i: i64 = 0;
+    let total_rows: Vec<SsRow> = Vec::new();
+    db = ss_db_new();
+    h_now(&db, 42);
+    h_ex_err(&db, 2, "decode boom");
+    h_scen("db.write_err", &db, h_show_unit(ss_write_state(&db, h_base_state())));
+    total_rows.push(h_r1(h_some("123")));
+    total_rows.push(h_r1(h_some("bad")));
+    total_rows.push(h_r1(h_none()));
+    total_rows.push(h_r0());
+    total_rows.push(h_r1(h_some("0x10")));
+    total_rows.push(h_r2(h_some("1"), h_some("2")));
+    i = 0;
+    while i < len(total_rows) {
+        db = ss_db_new();
+        if i == 3 {
+            h_one_none(&db);
+        } else {
+            h_one_row(&db, total_rows[i]);
+        };
+        let label: Str = str_cat(ss_s("db.total"), ss_int_str(i));
+        h_print(label, h_show_int_result(ss_total_count(&db)));
+        h_dump_log(label, &db);
+        i = i + 1;
+    }
+}
+
+fn h_part_23() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_one_err(&db, 3, "invalid x");
+    h_scen("db.total_err", &db, h_show_int_result(ss_total_count(&db)));
+    db = ss_db_new();
+    let rows: Vec<SsRow> = Vec::new();
+    rows.push(h_r1(h_some("session_search")));
+    rows.push(h_r1(h_none()));
+    rows.push(h_r2(h_some("x"), h_some("y")));
+    rows.push(h_r0());
+    rows.push(h_r1(h_some("session_search_source")));
+    h_q_ok(&db, rows);
+    let obj_result: Result<Vec<Str>, Str> = ss_object_names(&db);
+    let obj_shown: Str = ss_s("");
+    match obj_result {
+        Ok(names) => { obj_shown = str_cat(ss_s("ok:"), ss_concat(ss_s(","), &names)); },
+        Err(e) => { obj_shown = str_cat(ss_s("err:"), e); }
+    };
+    h_scen("db.objects", &db, obj_shown);
+}
+
+fn h_part_24() {
+    let obj_result: Result<Vec<Str>, Str> = Err(ss_s(""));
+    let obj_shown: Str = ss_s("");
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_q_err(&db, 0, "no table");
+    obj_result = ss_object_names(&db);
+    match obj_result {
+        Ok(names) => { obj_shown = str_cat(ss_s("ok:"), ss_concat(ss_s(","), &names)); },
+        Err(e) => { obj_shown = str_cat(ss_s("err:"), e); }
+    };
+    h_scen("db.objects_err", &db, obj_shown);
+}
+
+fn h_part_25() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_scen("db.probe_noindex", &db, h_show_probe(ss_probe(&db, false)));
+    db = ss_db_new();
+    h_ex_ok_n(&db, 2);
+    h_scen("db.probe_index", &db, h_show_probe(ss_probe(&db, true)));
+    db = ss_db_new();
+    h_ex_err(&db, 0, "no json fn");
+    h_scen("db.probe_json_err", &db, h_show_probe(ss_probe(&db, true)));
+}
+
+fn h_part_26() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_ex_err(&db, 0, "fts corrupt");
+    h_scen("db.probe_index_err", &db, h_show_probe(ss_probe(&db, true)));
+    db = ss_db_new();
+    h_ex_ok_n(&db, 4);
+    h_scen("db.creatable_ok", &db, h_show_probe(ss_creatable(&db, SsLayout::Compact)));
+    db = ss_db_new();
+    h_ex_ok_n(&db, 4);
+    h_scen("db.creatable_text_ok", &db, h_show_probe(ss_creatable(&db, SsLayout::Text)));
+}
+
+fn h_part_27() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_ex_err(&db, 0, "no fts5");
+    h_ex_ok(&db);
+    h_scen("db.creatable_create_err", &db, h_show_probe(ss_creatable(&db, SsLayout::Compact)));
+    db = ss_db_new();
+    h_ex_ok_n(&db, 2);
+    h_ex_err(&db, 0, "drop fail");
+    h_ex_ok(&db);
+    h_scen("db.creatable_drop_err", &db, h_show_probe(ss_creatable(&db, SsLayout::Text)));
+}
+
+fn h_part_28() {
+    let rows: Vec<SsRow> = Vec::new();
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_ex_ok_n(&db, 3);
+    h_ex_err(&db, 0, "commit fail");
+    h_scen("db.creatable_commit_err", &db, h_show_probe(ss_creatable(&db, SsLayout::Compact)));
+    db = ss_db_new();
+    h_ex_err(&db, 0, "locked");
+    h_scen("db.creatable_begin_err", &db, h_show_probe(ss_creatable(&db, SsLayout::Compact)));
+    db = ss_db_new();
+    rows = Vec::new();
+    rows.push(h_r1(h_some("trig_a")));
+    rows.push(h_r1(h_none()));
+    rows.push(h_r2(h_some("x"), h_some("y")));
+    rows.push(h_r1(h_some("trig_b")));
+    h_q_ok(&db, rows);
+    h_ex_ok_n(&db, 3);
+    h_scen("db.unlink", &db, h_show_unit(ss_unlink(&db)));
+}
+
+fn h_part_29() {
+    let rows: Vec<SsRow> = Vec::new();
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    rows = Vec::new();
+    rows.push(h_r1(h_some("trig_a")));
+    rows.push(h_r1(h_some("trig_b")));
+    h_q_ok(&db, rows);
+    h_ex_ok(&db);
+    h_ex_err(&db, 0, "drop trig fail");
+    h_scen("db.unlink_drop_err", &db, h_show_unit(ss_unlink(&db)));
+}
+
+fn h_part_30() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_q_err(&db, 0, "master fail");
+    h_scen("db.unlink_query_err", &db, h_show_unit(ss_unlink(&db)));
+    db = ss_db_new();
+    h_ex_ok_n(&db, 10);
+    h_scen("db.link_compact", &db, h_show_unit(ss_link(&db, SsLayout::Compact)));
+    db = ss_db_new();
+    h_ex_ok_n(&db, 12);
+    h_scen("db.link_text", &db, h_show_unit(ss_link(&db, SsLayout::Text)));
+}
+
+fn h_part_31() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_ex_ok_n(&db, 3);
+    h_ex_err(&db, 0, "trigger fail");
+    h_scen("db.link_err", &db, h_show_unit(ss_link(&db, SsLayout::Text)));
+    db = ss_db_new();
+    h_q_ok(&db, h_rows1(h_r1(h_some("old_trig"))));
+    h_ex_ok_n(&db, 16);
+    h_scen("db.reset_compact", &db, h_show_unit(ss_reset(&db, SsLayout::Compact)));
+}
+
+fn h_part_32() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok_n(&db, 17);
+    h_scen("db.reset_text", &db, h_show_unit(ss_reset(&db, SsLayout::Text)));
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok(&db);
+    h_ex_err(&db, 0, "drop table fail");
+    h_scen("db.reset_err", &db, h_show_unit(ss_reset(&db, SsLayout::Compact)));
+}
+
+fn h_part_33() {
+    let db: SsDb = ss_db_new();
+    let layout: SsLayout = SsLayout::Compact;
+    let text_state: SsState = h_base_state();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_err(&db, 0, "no json");
+    text_state.layout = SsLayout::Text;
+    let building_text_json: Str = h_state_json(text_state);
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_err(&db, 0, "no json");
+    h_scen("ensure.probe_fail", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_34() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_q_err(&db, 0, "master fail");
+    h_scen("ensure.objects_err", &db, h_show_ensured_result(ss_ensure(&db)));
+    db = ss_db_new();
+    h_q_ok(&db, h_name_rows(ss_expected_objects(SsLayout::Compact)));
+    h_ex_ok_n(&db, 2);
+    h_one_row(&db, h_r1(h_some("{\"version\":9}")));
+    h_scen("ensure.newer_version", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_35() {
+    let db: SsDb = ss_db_new();
+    let state: SsState = h_base_state();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok(&db);
+    state = h_base_state();
+    state.version = 3;
+    h_one_row(&db, h_r1(Some(h_state_json(state))));
+    h_scen("ensure.newer_state", &db, h_show_ensured_result(ss_ensure(&db)));
+    db = ss_db_new();
+    h_q_ok(&db, h_name_rows(ss_expected_objects(SsLayout::Compact)));
+    h_ex_ok_n(&db, 2);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_scen("ensure.ready_compact", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_36() {
+    let db: SsDb = ss_db_new();
+    let state: SsState = h_base_state();
+    let layout: SsLayout = SsLayout::Compact;
+    db = ss_db_new();
+    h_q_ok(&db, h_name_rows(ss_expected_objects(SsLayout::Text)));
+    h_ex_ok_n(&db, 2);
+    state = h_base_state();
+    state.layout = SsLayout::Text;
+    state.status = SsStatus::Done;
+    h_one_row(&db, h_r1(Some(h_state_json(state))));
+    h_scen("ensure.ready_text_done", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_37() {
+    let db: SsDb = ss_db_new();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok(&db);
+    h_one_err(&db, 0, "kv fail");
+    h_scen("ensure.read_err", &db, h_show_ensured_result(ss_ensure(&db)));
+    db = ss_db_new();
+    let some_names: Vec<Str> = Vec::new();
+    some_names.push(ss_s("session_search"));
+    some_names.push(ss_s("session_search_document"));
+    h_q_ok(&db, h_name_rows(some_names));
+    h_ex_ok_n(&db, 2);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_ex_ok_n(&db, 4);
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_ok(&db, h_rows1(h_r1(h_some("session_search"))));
+    h_q_ok(&db, h_rows1(h_r1(h_some("old_trig"))));
+    h_ex_ok_n(&db, 16);
+    h_one_row(&db, h_r1(h_some("77")));
+    h_now(&db, 1000);
+    h_ex_ok_n(&db, 2);
+    h_scen("ensure.rebuild_kept", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_38() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_ex_ok_n(&db, 4);
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_q_ok(&db, Vec::new());
+    h_q_ok(&db, Vec::new());
+    h_ex_ok_n(&db, 15);
+    h_one_row(&db, h_r1(h_some("5")));
+    h_now(&db, 2000);
+    h_ex_ok_n(&db, 2);
+    h_scen("ensure.fresh_compact", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_39() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_ex_ok(&db);
+    h_ex_err(&db, 0, "no contentless");
+    h_ex_ok(&db);
+    h_ex_ok_n(&db, 4);
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_q_ok(&db, Vec::new());
+    h_q_ok(&db, Vec::new());
+    h_ex_ok_n(&db, 17);
+    h_one_row(&db, h_r1(h_some("5")));
+    h_now(&db, 3000);
+    h_ex_ok_n(&db, 2);
+    h_scen("ensure.fresh_text", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_40() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_ex_ok(&db);
+    h_ex_err(&db, 0, "no compact");
+    h_ex_ok(&db);
+    h_ex_ok(&db);
+    h_ex_err(&db, 0, "no text either");
+    h_ex_ok(&db);
+    h_scen("ensure.unsupported", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_41() {
+    let building_text_json: Str = h_state_json(h_text_state());
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_q_ok(&db, h_rows1(h_r1(h_some("session_search"))));
+    h_ex_ok_n(&db, 2);
+    h_one_row(&db, h_r1(Some(building_text_json)));
+    h_ex_ok(&db);
+    h_ex_err(&db, 0, "text gone");
+    h_ex_ok(&db);
+    h_ex_ok_n(&db, 4);
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_text_json)));
+    h_q_ok(&db, h_rows1(h_r1(h_some("session_search"))));
+    h_q_ok(&db, Vec::new());
+    h_ex_ok_n(&db, 15);
+    h_one_row(&db, h_r1(h_some("9")));
+    h_now(&db, 4000);
+    h_ex_ok_n(&db, 2);
+    h_scen("ensure.kept_lost", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_42() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_ex_ok_n(&db, 4);
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(h_some("{\"version\":8}")));
+    h_ex_ok(&db);
+    h_scen("ensure.inner_newer", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_43() {
+    let db: SsDb = ss_db_new();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_ex_ok_n(&db, 4);
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_ok(&db, h_name_rows(ss_expected_objects(SsLayout::Compact)));
+    h_ex_ok(&db);
+    h_scen("ensure.inner_ready", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_44() {
+    let building_text_json: Str = h_state_json(h_text_state());
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_ex_ok_n(&db, 4);
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_text_json)));
+    h_q_ok(&db, h_name_rows(ss_expected_objects(SsLayout::Text)));
+    h_q_ok(&db, Vec::new());
+    h_ex_ok_n(&db, 15);
+    h_one_row(&db, h_r1(h_some("3")));
+    h_now(&db, 5000);
+    h_ex_ok_n(&db, 2);
+    h_scen("ensure.inner_mismatch", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_45() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_ex_ok_n(&db, 4);
+    h_ex_err(&db, 0, "locked");
+    h_scen("ensure.begin_err", &db, h_show_ensured_result(ss_ensure(&db)));
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_ex_ok_n(&db, 4);
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_q_ok(&db, Vec::new());
+    h_q_ok(&db, Vec::new());
+    h_ex_ok_n(&db, 15);
+    h_one_row(&db, h_r1(h_some("5")));
+    h_now(&db, 6000);
+    h_ex_ok(&db);
+    h_ex_err(&db, 0, "commit fail");
+    h_scen("ensure.commit_err", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_46() {
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_ex_ok_n(&db, 4);
+    h_ex_ok(&db);
+    h_one_err(&db, 0, "kv inner fail");
+    h_ex_ok(&db);
+    h_scen("ensure.body_err", &db, h_show_ensured_result(ss_ensure(&db)));
+}
+
+fn h_part_47() {
+    let pairs: Vec<SsPair> = Vec::new();
+    let db: SsDb = ss_db_new();
+    let layout: SsLayout = SsLayout::Compact;
+    let text_state: SsState = h_base_state();
+    db = ss_db_new();
+    text_state.layout = SsLayout::Text;
+    let building_text_json: Str = h_state_json(text_state);
+    h_ex_ok_n(&db, 4);
+    pairs.push(SsPair { first: ss_s("m1"), second: ss_s("s1") });
+    pairs.push(SsPair { first: ss_s("m2"), second: ss_s("s1") });
+    h_scen("batch.compact", &db, h_show_unit(ss_reindex_batch(&db, SsLayout::Compact, &pairs)));
+}
+
+fn h_part_48() {
+    let pairs: Vec<SsPair> = Vec::new();
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_ex_ok_n(&db, 2);
+    pairs = Vec::new();
+    pairs.push(SsPair { first: ss_s("m1"), second: ss_s("s1") });
+    h_scen("batch.text", &db, h_show_unit(ss_reindex_batch(&db, SsLayout::Text, &pairs)));
+    db = ss_db_new();
+    pairs = Vec::new();
+    h_scen("batch.empty", &db, h_show_unit(ss_reindex_batch(&db, SsLayout::Compact, &pairs)));
+}
+
+fn h_part_49() {
+    let pairs: Vec<SsPair> = Vec::new();
+    let db: SsDb = ss_db_new();
+    let i: i64 = 0;
+    let big: Str = ss_s("");
+    db = ss_db_new();
+    h_ex_ok_n(&db, 12);
+    pairs = Vec::new();
+    i = 0;
+    while i < 120 {
+        pairs.push(SsPair {
+            first: str_cat(ss_s("m"), ss_int_str(i)),
+            second: str_cat(ss_s("s"), ss_int_str(i / 10))
+        });
+        i = i + 1;
+    }
+    h_scen("batch.big", &db, h_show_unit(ss_reindex_batch(&db, SsLayout::Compact, &pairs)));
+}
+
+fn h_part_50() {
+    let pairs: Vec<SsPair> = Vec::new();
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_ex_ok_n(&db, 2);
+    h_ex_err(&db, 0, "insert fail");
+    pairs = Vec::new();
+    pairs.push(SsPair { first: ss_s("m1"), second: ss_s("s1") });
+    h_scen("batch.err", &db, h_show_unit(ss_reindex_batch(&db, SsLayout::Compact, &pairs)));
+    db = ss_db_new();
+    h_ex_err(&db, 1, "doc");
+    h_scen("batch.text_err", &db, h_show_unit(ss_reindex_batch(&db, SsLayout::Text, &pairs)));
+}
+
+fn h_part_51() {
+    let db: SsDb = ss_db_new();
+    let state: SsState = h_base_state();
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_ex_ok(&db);
+    h_scen("chunk.no_state", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+    db = ss_db_new();
+    h_ex_ok(&db);
+    state = h_base_state();
+    state.status = SsStatus::Done;
+    h_one_row(&db, h_r1(Some(h_state_json(state))));
+    h_ex_ok(&db);
+    h_scen("chunk.done_state", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+}
+
+fn h_part_52() {
+    let rows: Vec<SsRow> = Vec::new();
+    let db: SsDb = ss_db_new();
+    let state: SsState = h_base_state();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_ex_ok(&db);
+    state = h_base_state();
+    state.status = SsStatus::Failed;
+    h_one_row(&db, h_r1(Some(h_state_json(state))));
+    h_ex_ok(&db);
+    h_scen("chunk.failed_state", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    rows = Vec::new();
+    rows.push(h_r1(h_some("s2")));
+    rows.push(h_r1(h_some("s1")));
+    h_q_ok(&db, rows);
+    h_ex_ok_n(&db, 4);
+    h_now(&db, 100);
+    h_ex_ok_n(&db, 2);
+    h_scen("chunk.titles_partial", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+}
+
+fn h_part_53() {
+    let rows: Vec<SsRow> = Vec::new();
+    let db: SsDb = ss_db_new();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    rows = Vec::new();
+    rows.push(h_r1(h_some("s1")));
+    rows.push(h_r1(h_some("s2")));
+    rows.push(h_r1(h_some("s3")));
+    h_q_ok(&db, rows);
+    h_ex_ok_n(&db, 4);
+    h_now(&db, 101);
+    h_ex_ok_n(&db, 2);
+    h_scen("chunk.titles_full", &db, h_show_bool_result(ss_build_chunk(&db, 3, false)));
+}
+
+fn h_part_54() {
+    let rows: Vec<SsRow> = Vec::new();
+    let db: SsDb = ss_db_new();
+    let state: SsState = h_base_state();
+    db = ss_db_new();
+    h_ex_ok(&db);
+    state = h_base_state();
+    state.after = h_some("s0");
+    state.processed = 5;
+    h_one_row(&db, h_r1(Some(h_state_json(state))));
+    rows = Vec::new();
+    rows.push(h_r1(h_some("s1")));
+    rows.push(h_r1(h_none()));
+    rows.push(h_r2(h_some("x"), h_some("y")));
+    rows.push(h_r0());
+    h_q_ok(&db, rows);
+    h_now(&db, 102);
+    h_ex_ok_n(&db, 2);
+    h_scen("chunk.titles_skip", &db, h_show_bool_result(ss_build_chunk(&db, 50, true)));
+}
+
+fn h_part_55() {
+    let db: SsDb = ss_db_new();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_ok(&db, Vec::new());
+    h_now(&db, 103);
+    h_ex_ok_n(&db, 2);
+    h_scen("chunk.titles_empty", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_ok(&db, Vec::new());
+    h_now(&db, 104);
+    h_ex_ok_n(&db, 2);
+    h_scen("chunk.titles_limit0", &db, h_show_bool_result(ss_build_chunk(&db, 0, false)));
+}
+
+fn h_part_56() {
+    let building_text_json: Str = h_state_json(h_text_state());
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_text_json)));
+    h_q_ok(&db, h_rows1(h_r1(h_some("s1"))));
+    h_ex_ok_n(&db, 2);
+    h_now(&db, 105);
+    h_ex_ok_n(&db, 2);
+    h_scen("chunk.titles_text", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+}
+
+fn h_part_57() {
+    let db: SsDb = ss_db_new();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_err(&db, 0, "v2 fail");
+    h_ex_ok(&db);
+    h_scen("chunk.titles_query_err", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_ok(&db, h_rows1(h_r1(h_some("s1"))));
+    h_ex_err(&db, 0, "reindex fail");
+    h_ex_ok(&db);
+    h_scen("chunk.titles_reindex_err", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+}
+
+fn h_part_58() {
+    let db: SsDb = ss_db_new();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_ok(&db, Vec::new());
+    h_now(&db, 106);
+    h_ex_err(&db, 0, "kv write fail");
+    h_ex_ok(&db);
+    h_scen("chunk.titles_write_err", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+}
+
+fn h_part_59() {
+    let db: SsDb = ss_db_new();
+    let state: SsState = h_base_state();
+    let layout: SsLayout = SsLayout::Compact;
+    db = ss_db_new();
+    h_ex_err(&db, 0, "locked");
+    h_scen("chunk.begin_err", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_ex_err(&db, 0, "commit fail");
+    h_scen("chunk.commit_err", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+    state = h_base_state();
+    state.phase = SsPhase::Messages;
+    state.processed = 2;
+    let messages_json: Str = h_state_json(state);
+    state.layout = SsLayout::Text;
+    let messages_text_json: Str = h_state_json(state);
+}
+
+fn h_part_60() {
+    let rows: Vec<SsRow> = Vec::new();
+    let messages_json: Str = h_state_json(h_messages_state());
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(messages_json)));
+    rows = Vec::new();
+    rows.push(h_r4(h_some("m3"), h_some("s1"), h_some("1"), h_some("100")));
+    rows.push(h_r4(h_some("m2"), h_some("s1"), h_some("0"), h_some("0")));
+    rows.push(h_r4(h_some("m1"), h_some("s2"), h_some("1"), h_some("bad")));
+    h_q_ok(&db, rows);
+    h_ex_ok_n(&db, 4);
+    h_now(&db, 200);
+    h_ex_ok_n(&db, 2);
+    h_scen("chunk.msgs_done", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+}
+
+fn h_part_61() {
+    let rows: Vec<SsRow> = Vec::new();
+    let messages_json: Str = h_state_json(h_messages_state());
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(messages_json)));
+    rows = Vec::new();
+    rows.push(h_r4(h_some("m3"), h_some("s1"), h_some("1"), h_some("900000")));
+    rows.push(h_r4(h_some("m2"), h_some("s1"), h_some("1"), h_some("900000")));
+    rows.push(h_r4(h_some("m1"), h_some("s1"), h_some("1"), h_some("10")));
+    h_q_ok(&db, rows);
+    h_ex_ok_n(&db, 4);
+    h_now(&db, 201);
+    h_ex_ok_n(&db, 2);
+    h_scen("chunk.msgs_budget", &db, h_show_bool_result(ss_build_chunk(&db, 3, false)));
+}
+
+fn h_part_62() {
+    let rows: Vec<SsRow> = Vec::new();
+    let db: SsDb = ss_db_new();
+    let state: SsState = h_base_state();
+    db = ss_db_new();
+    h_ex_ok(&db);
+    state = h_base_state();
+    state.phase = SsPhase::Messages;
+    state.after = h_some("m9");
+    h_one_row(&db, h_r1(Some(h_state_json(state))));
+    rows = Vec::new();
+    rows.push(h_r4(h_some("m8"), h_some("s1"), h_some("0"), h_some("0")));
+    rows.push(h_r4(h_some("m7"), h_some("s1"), h_some("0"), h_some("0")));
+    h_q_ok(&db, rows);
+    h_now(&db, 202);
+    h_ex_ok_n(&db, 2);
+    h_scen("chunk.msgs_full_not_done", &db, h_show_bool_result(ss_build_chunk(&db, 2, false)));
+}
+
+fn h_part_63() {
+    let messages_json: Str = h_state_json(h_messages_state());
+    let messages_text_json: Str = h_state_json(h_messages_text_state());
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(messages_json)));
+    h_q_ok(&db, Vec::new());
+    h_now(&db, 203);
+    h_ex_ok_n(&db, 2);
+    h_scen("chunk.msgs_empty", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(messages_text_json)));
+    h_q_ok(&db, h_rows1(h_r4(h_some("m1"), h_some("s1"), h_some("1"), h_some("10"))));
+    h_now(&db, 204);
+    h_ex_ok_n(&db, 2);
+    h_scen("chunk.msgs_skip_text", &db, h_show_bool_result(ss_build_chunk(&db, 50, true)));
+}
+
+fn h_part_64() {
+    let rows: Vec<SsRow> = Vec::new();
+    let messages_json: Str = h_state_json(h_messages_state());
+    let db: SsDb = ss_db_new();
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(messages_json)));
+    rows = Vec::new();
+    rows.push(h_r4(h_none(), h_some("s1"), h_some("1"), h_some("10")));
+    rows.push(h_r4(h_some("m2"), h_none(), h_some("1"), h_some("10")));
+    rows.push(h_r4(h_some("m1"), h_some("s1"), h_none(), h_some("10")));
+    rows.push(h_r4(h_some("m0"), h_some("s1"), h_some("1"), h_none()));
+    rows.push(h_r3(h_some("mx"), h_some("s1"), h_some("1")));
+    h_q_ok(&db, rows);
+    h_now(&db, 205);
+    h_ex_ok_n(&db, 2);
+    h_scen("chunk.msgs_bad_rows", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+}
+
+fn h_part_65() {
+    let messages_json: Str = h_state_json(h_messages_state());
+    let db: SsDb = ss_db_new();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(messages_json)));
+    h_q_err(&db, 0, "msg fail");
+    h_ex_ok(&db);
+    h_scen("chunk.msgs_query_err", &db, h_show_bool_result(ss_build_chunk(&db, 50, false)));
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_now(&db, 300);
+    h_ex_ok_n(&db, 2);
+    h_scen("fail.building", &db, h_show_unit(ss_fail(&db, ss_s("chunk exploded"))));
+}
+
+fn h_part_66() {
+    let db: SsDb = ss_db_new();
+    let state: SsState = h_base_state();
+    db = ss_db_new();
+    h_ex_ok(&db);
+    state = h_base_state();
+    state.status = SsStatus::Done;
+    h_one_row(&db, h_r1(Some(h_state_json(state))));
+    h_ex_ok(&db);
+    h_scen("fail.done", &db, h_show_unit(ss_fail(&db, ss_s("x"))));
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_none(&db);
+    h_ex_ok(&db);
+    h_scen("fail.no_state", &db, h_show_unit(ss_fail(&db, ss_s("x"))));
+}
+
+fn h_part_67() {
+    let db: SsDb = ss_db_new();
+    let state: SsState = h_base_state();
+    db = ss_db_new();
+    h_ex_err(&db, 0, "locked");
+    h_scen("fail.begin_err", &db, h_show_unit(ss_fail(&db, ss_s("x"))));
+    db = ss_db_new();
+    h_ex_ok(&db);
+    state = h_base_state();
+    state.status = SsStatus::Failed;
+    state.phase = SsPhase::Messages;
+    state.after = h_some("m1");
+    state.processed = 9;
+    state.skipped = 2;
+    state.error = h_some("old");
+    h_one_row(&db, h_r1(Some(h_state_json(state))));
+    h_now(&db, 301);
+    h_ex_ok_n(&db, 2);
+    h_scen("retry.failed", &db, h_show_unit(ss_retry(&db)));
+}
+
+fn h_part_68() {
+    let db: SsDb = ss_db_new();
+    let state: SsState = h_base_state();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_ex_ok(&db);
+    h_scen("retry.building", &db, h_show_unit(ss_retry(&db)));
+    db = ss_db_new();
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_scen("state.current", &db, h_show_state_opt_result(ss_state(&db)));
+}
+
+fn h_part_69() {
+    let db: SsDb = ss_db_new();
+    let state: SsState = h_base_state();
+    db = ss_db_new();
+    state = h_base_state();
+    state.version = 0;
+    h_one_row(&db, h_r1(Some(h_state_json(state))));
+    h_scen("state.old_version", &db, h_show_state_opt_result(ss_state(&db)));
+    db = ss_db_new();
+    h_one_err(&db, 0, "kv fail");
+    h_scen("state.err", &db, h_show_state_opt_result(ss_state(&db)));
+}
+
+fn h_part_70() {
+    let db: SsDb = ss_db_new();
+    let state: SsState = h_base_state();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_err(&db, 0, "no json");
+    state = h_base_state();
+    state.phase = SsPhase::Messages;
+    state.processed = 2;
+    let messages_json: Str = h_state_json(state);
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_err(&db, 0, "no json");
+    h_scen("build_all.unsupported", &db, h_show_unit(ss_build_all(&db)));
+}
+
+fn h_part_71() {
+    let db: SsDb = ss_db_new();
+    let state: SsState = h_base_state();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(h_some("{\"version\":9}")));
+    h_scen("build_all.newer", &db, h_show_unit(ss_build_all(&db)));
+    db = ss_db_new();
+    h_q_ok(&db, h_name_rows(ss_expected_objects(SsLayout::Compact)));
+    h_ex_ok_n(&db, 2);
+    state = h_base_state();
+    state.status = SsStatus::Done;
+    h_one_row(&db, h_r1(Some(h_state_json(state))));
+    h_scen("build_all.done", &db, h_show_unit(ss_build_all(&db)));
+}
+
+fn h_part_72() {
+    let messages_json: Str = h_state_json(h_messages_state());
+    let db: SsDb = ss_db_new();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_q_err(&db, 0, "master fail");
+    h_scen("build_all.ensure_err", &db, h_show_unit(ss_build_all(&db)));
+    db = ss_db_new();
+    h_q_ok(&db, h_name_rows(ss_expected_objects(SsLayout::Compact)));
+    h_ex_ok_n(&db, 2);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_ok(&db, h_rows1(h_r1(h_some("s1"))));
+    h_ex_ok_n(&db, 4);
+    h_now(&db, 400);
+    h_ex_ok_n(&db, 2);
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(messages_json)));
+    h_q_ok(&db, Vec::new());
+    h_now(&db, 401);
+    h_ex_ok_n(&db, 2);
+    h_scen("build_all.loop", &db, h_show_unit(ss_build_all(&db)));
+}
+
+fn h_part_73() {
+    let messages_json: Str = h_state_json(h_messages_state());
+    let db: SsDb = ss_db_new();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_q_ok(&db, h_name_rows(ss_expected_objects(SsLayout::Compact)));
+    h_ex_ok_n(&db, 2);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_err(&db, 0, "titles boom");
+    h_ex_ok(&db);
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_ok(&db, h_rows1(h_r1(h_some("s1"))));
+    h_now(&db, 402);
+    h_ex_ok_n(&db, 2);
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(messages_json)));
+    h_q_ok(&db, Vec::new());
+    h_now(&db, 403);
+    h_ex_ok_n(&db, 2);
+    h_scen("build_all.skip_once", &db, h_show_unit(ss_build_all(&db)));
+}
+
+fn h_part_74() {
+    let db: SsDb = ss_db_new();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_q_ok(&db, h_name_rows(ss_expected_objects(SsLayout::Compact)));
+    h_ex_ok_n(&db, 2);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_err(&db, 0, "first boom");
+    h_ex_ok(&db);
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_err(&db, 0, "second boom");
+    h_ex_ok(&db);
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_now(&db, 404);
+    h_ex_ok_n(&db, 2);
+    h_scen("build_all.fail_twice", &db, h_show_unit(ss_build_all(&db)));
+}
+
+fn h_part_75() {
+    let db: SsDb = ss_db_new();
+    let building_json: Str = h_state_json(h_base_state());
+    db = ss_db_new();
+    h_q_ok(&db, h_name_rows(ss_expected_objects(SsLayout::Compact)));
+    h_ex_ok_n(&db, 2);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_err(&db, 0, "first boom");
+    h_ex_ok(&db);
+    h_ex_ok(&db);
+    h_one_row(&db, h_r1(Some(building_json)));
+    h_q_err(&db, 0, "second boom");
+    h_ex_ok(&db);
+    h_ex_err(&db, 0, "fail locked");
+    h_scen("build_all.fail_err", &db, h_show_unit(ss_build_all(&db)));
+}
+
+fn h_part_76() {
+    let rows: Vec<SsRow> = Vec::new();
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    rows = Vec::new();
+    rows.push(h_summary_row("s2", h_some("Two")));
+    rows.push(h_summary_row("s1", h_none()));
+    h_q_ok(&db, rows);
+    h_scen("list.default", &db, h_show_json_result(ss_list_sessions(&db, input)));
+    db = ss_db_new();
+    rows = Vec::new();
+    rows.push(h_summary_row("s3", h_some("Three")));
+    rows.push(h_summary_row("s2", h_some("Two")));
+    rows.push(h_summary_row("s1", h_some("One")));
+    h_q_ok(&db, rows);
+    input = h_input0();
+    input.limit = Some(2);
+    input.offset = Some(5);
+    h_scen("list.page_next", &db, h_show_json_result(ss_list_sessions(&db, input)));
+}
+
+fn h_part_77() {
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    h_q_ok(&db, h_rows1(h_summary_row("s1", h_some("One"))));
+    input = h_input0();
+    input.limit = Some(0);
+    input.offset = Some(-3);
+    h_scen("list.clamp_limit", &db, h_show_json_result(ss_list_sessions(&db, input)));
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    input = h_input0();
+    input.limit = Some(500);
+    h_scen("list.clamp_limit_high", &db, h_show_json_result(ss_list_sessions(&db, input)));
+}
+
+fn h_part_78() {
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    input = h_input0();
+    input.project_id = h_some("p1");
+    input.directory = h_some("/a/b/");
+    input.subagents = Some(true);
+    h_scen("list.filters", &db, h_show_json_result(ss_list_sessions(&db, input)));
+    db = ss_db_new();
+    h_q_ok(&db, h_rows1(h_summary_row("s1", h_some("One"))));
+    input = h_input0();
+    input.session_id = h_some("s1");
+    input.project_id = h_some("p1");
+    input.subagents = Some(false);
+    h_scen("list.session_overrides", &db, h_show_json_result(ss_list_sessions(&db, input)));
+}
+
+fn h_part_79() {
+    let rows: Vec<SsRow> = Vec::new();
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    rows = Vec::new();
+    rows.push(h_r6(h_none(), h_some("T"), h_some("/d"), h_some("0"), h_some("0"), h_none()));
+    rows.push(h_summary_row("s1", h_some("One")));
+    rows.push(h_summary_row("s0", h_some("Zero")));
+    h_q_ok(&db, rows);
+    input = h_input0();
+    input.limit = Some(1);
+    h_scen("list.bad_rows_next", &db, h_show_json_result(ss_list_sessions(&db, input)));
+}
+
+fn h_part_80() {
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    h_q_err(&db, 0, "v2 fail");
+    h_scen("list.err", &db, h_show_json_result(ss_list_sessions(&db, h_input0())));
+    db = ss_db_new();
+    h_q_ok(&db, h_rows1(h_summary_row("s1", h_some("One"))));
+    h_scen("search.no_query", &db, h_show_json_result(ss_search(&db, h_input0())));
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    input = h_input0();
+    input.query = h_some("   ");
+    h_scen("search.blank_query", &db, h_show_json_result(ss_search(&db, input)));
+}
+
+fn h_part_81() {
+    let rows: Vec<SsRow> = Vec::new();
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    input = h_input0();
+    input.query = h_some("!!! ???");
+    h_scen("search.symbols_only", &db, h_show_json_result(ss_search(&db, input)));
+    db = ss_db_new();
+    rows = Vec::new();
+    rows.push(h_hit("s1", "s1"));
+    rows.push(h_hit("m1", "s1"));
+    rows.push(h_hit("m2", "s2"));
+    h_q_ok(&db, rows);
+    rows = Vec::new();
+    rows.push(h_summary_row("s1", h_some("Hello world")));
+    rows.push(h_summary_row("s2", h_some("Other")));
+    h_q_ok(&db, rows);
+    rows = Vec::new();
+    rows.push(h_r4(h_some("m1"), h_some("user"), h_some("1700000000000"), h_some("{\"text\":\"hello there world\"}")));
+    rows.push(h_r4(h_some("m2"), h_some("assistant"), h_some("1700000060000"), h_some("{\"content\":[{\"type\":\"text\",\"text\":\"world peace\"}]}")));
+    h_q_ok(&db, rows);
+    input = h_input0();
+    input.query = h_some("hello world");
+    h_scen("search.basic", &db, h_show_json_result(ss_search(&db, input)));
+}
+
+fn h_part_82() {
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    h_grouping_hits(&db);
+    h_grouping_sessions(&db);
+    h_grouping_messages(&db);
+    input.query = h_some("alpha");
+    input.limit = Some(2);
+    h_scen("search.grouping", &db, h_show_json_result(ss_search(&db, input)));
+}
+
+fn h_part_83() {
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    input = h_input0();
+    input.query = h_some("hello");
+    h_scen("search.no_hits", &db, h_show_json_result(ss_search(&db, input)));
+    db = ss_db_new();
+    h_q_ok(&db, h_rows1(h_hit("m1", "ghost")));
+    h_q_ok(&db, Vec::new());
+    h_q_ok(&db, h_rows1(h_r4(h_some("m1"), h_some("user"), h_some("0"), h_some("{\"text\":\"hello\"}"))));
+    h_scen("search.missing_session", &db, h_show_json_result(ss_search(&db, input)));
+}
+
+fn h_part_84() {
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    input.query = h_some("hello");
+    h_q_ok(&db, h_rows1(h_hit("s1", "s1")));
+    h_q_ok(&db, h_rows1(h_summary_row("s1", h_some("Hello title"))));
+    h_scen("search.title_only_no_messages", &db, h_show_json_result(ss_search(&db, input)));
+    db = ss_db_new();
+    h_q_ok(&db, h_rows1(h_hit("s1", "s1")));
+    h_q_ok(&db, h_rows1(h_summary_row("s1", h_some(""))));
+    h_scen("search.empty_title_match", &db, h_show_json_result(ss_search(&db, input)));
+}
+
+fn h_part_85() {
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    input = h_input0();
+    input.query = h_some("\"hello world\" AND x*");
+    h_scen("search.fts_syntax", &db, h_show_json_result(ss_search(&db, input)));
+    db = ss_db_new();
+    h_q_err(&db, 0, "fts syntax error");
+    h_q_ok(&db, Vec::new());
+    input = h_input0();
+    input.query = h_some("hello AND world");
+    h_scen("search.fts_fallback", &db, h_show_json_result(ss_search(&db, input)));
+}
+
+fn h_part_86() {
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    h_q_err(&db, 0, "fts syntax error");
+    h_q_err(&db, 0, "still bad");
+    input.query = h_some("hello AND world");
+    h_scen("search.fts_fallback_fail", &db, h_show_json_result(ss_search(&db, input)));
+    db = ss_db_new();
+    h_q_err(&db, 0, "no index");
+    input = h_input0();
+    input.query = h_some("hello");
+    h_scen("search.plain_fail", &db, h_show_json_result(ss_search(&db, input)));
+}
+
+fn h_part_87() {
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    input = h_input0();
+    input.query = h_some("hello");
+    input.project_id = h_some("p1");
+    input.directory = h_some("/a/");
+    input.subagents = Some(false);
+    input.limit = Some(100);
+    h_scen("search.filters", &db, h_show_json_result(ss_search(&db, input)));
+}
+
+fn h_part_88() {
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    input = h_input0();
+    input.query = h_some("hello");
+    input.session_id = h_some("s1");
+    input.project_id = h_some("p1");
+    input.limit = Some(1);
+    h_scen("search.session_filter", &db, h_show_json_result(ss_search(&db, input)));
+}
+
+fn h_part_89() {
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    h_q_ok(&db, Vec::new());
+    input = h_input0();
+    input.query = h_some("Æsop ß");
+    h_scen("search.folded_query", &db, h_show_json_result(ss_search(&db, input)));
+    db = ss_db_new();
+    h_q_ok(&db, h_rows1(h_hit("s1", "s1")));
+    h_q_err(&db, 0, "v2 fail");
+    input = h_input0();
+    input.query = h_some("hello");
+    h_scen("search.session_rows_err", &db, h_show_json_result(ss_search(&db, input)));
+}
+
+fn h_part_90() {
+    let exec_lines: Vec<Str> = Vec::new();
+    let db: SsDb = ss_db_new();
+    let input: SsInput = h_input0();
+    db = ss_db_new();
+    h_q_ok(&db, h_rows1(h_hit("m1", "s1")));
+    h_q_ok(&db, h_rows1(h_summary_row("s1", h_some("One"))));
+    h_q_err(&db, 0, "msg fail");
+    input.query = h_some("hello");
+    h_scen("search.message_rows_err", &db, h_show_json_result(ss_search(&db, input)));
+    db = ss_db_new();
+    exec_lines = Vec::new();
+    exec_lines.push(ss_s("a"));
+    exec_lines.push(ss_s("b"));
+    ss_db_exec_ok(&db, exec_lines);
+    let lines_result: Result<Vec<Str>, Str> = ss_exec(&db, ss_s("SELECT 1;"));
+    let lines_shown: Str = ss_s("");
+    match lines_result {
+        Ok(lines) => { lines_shown = str_cat(ss_s("ok:"), ss_concat(ss_s(","), &lines)); },
+        Err(e) => { lines_shown = str_cat(ss_s("err:"), e); }
+    };
+    h_scen("wrap.exec_ok", &db, lines_shown);
+}
+
+fn h_part_91() {
+    let lines_result: Result<Vec<Str>, Str> = Err(ss_s(""));
+    let db: SsDb = ss_db_new();
+    let i: i64 = 0;
+    let wrap_shown: Str = ss_s("");
+    db = ss_db_new();
+    h_ex_err(&db, 1, "gone");
+    h_ex_err(&db, 2, "decode");
+    h_ex_err(&db, 3, "invalid");
+    h_ex_err(&db, 0, "plain");
+    i = 0;
+    while i < 4 {
+        if i > 0 { wrap_shown = str_cat(wrap_shown, ss_s("|")); };
+        lines_result = ss_exec(&db, ss_s("X;"));
+        match lines_result {
+            Ok(lines) => {
+                wrap_shown = str_cat(wrap_shown, str_cat(ss_s("ok:"), ss_concat(ss_s(","), &lines)));
+            },
+            Err(e) => {
+                wrap_shown = str_cat(wrap_shown, str_cat(ss_s("err:"), e));
+            }
+        };
+        i = i + 1;
+    }
+    h_scen("wrap.exec_err_kinds", &db, wrap_shown);
+}
+
+fn h_part_92() {
+    let db: SsDb = ss_db_new();
+    let i: i64 = 0;
+    let one_cols: Vec<Str> = Vec::new();
+    db = ss_db_new();
+    h_one_row(&db, h_r2(h_some("v"), h_none()));
+    one_cols.push(ss_s("a"));
+    one_cols.push(ss_s("b"));
+    let one_result: Result<Option<SsRow>, Str> = ss_query_one(&db, &one_cols, ss_s("FROM t"));
+    let one_shown: Str = ss_s("");
+    match one_result {
+        Ok(opt) => {
+            match opt {
+                None => { one_shown = ss_s("ok:none"); },
+                Some(row) => {
+                    let cells: Vec<Str> = Vec::new();
+                    i = 0;
+                    while i < len(row.cells) {
+                        match row.cells[i] {
+                            None => { cells.push(ss_s("NULL")); },
+                            Some(v) => { cells.push(v); }
+                        };
+                        i = i + 1;
+                    }
+                    one_shown = str_cat(ss_s("ok:"), ss_concat(ss_s(","), &cells));
+                }
+            };
+        },
+        Err(e) => { one_shown = str_cat(ss_s("err:"), e); }
+    };
+    h_scen("wrap.query_one_ok", &db, one_shown);
+}
+
+fn h_part_93() {
+    let lines_result: Result<Vec<Str>, Str> = Err(ss_s(""));
+    let one_result: Result<Option<SsRow>, Str> = Err(ss_s(""));
+    let db: SsDb = ss_db_new();
+    let one_cols: Vec<Str> = Vec::new();
+    let wrap_shown: Str = ss_s("");
+    db = ss_db_new();
+    wrap_shown = ss_s("");
+    lines_result = ss_exec(&db, ss_s("X;"));
+    match lines_result {
+        Ok(lines) => {
+            wrap_shown = str_cat(ss_s("ok:"), ss_concat(ss_s(","), &lines));
+        },
+        Err(e) => { wrap_shown = str_cat(ss_s("err:"), e); }
+    };
+    wrap_shown = str_cat(wrap_shown, ss_s("|"));
+    one_cols = Vec::new();
+    one_cols.push(ss_s("a"));
+    let query_result: Result<Vec<SsRow>, Str> = ss_query_rows(&db, &one_cols, ss_s("FROM t"));
+    match query_result {
+        Ok(qrows) => {
+            wrap_shown = str_cat(wrap_shown, str_cat(ss_s("ok:"), ss_int_str(len(qrows))));
+        },
+        Err(e) => {
+            wrap_shown = str_cat(wrap_shown, str_cat(ss_s("err:"), e));
+        }
+    };
+    wrap_shown = str_cat(wrap_shown, ss_s("|"));
+    one_result = ss_query_one(&db, &one_cols, ss_s("FROM t"));
+    match one_result {
+        Ok(_) => { wrap_shown = str_cat(wrap_shown, ss_s("ok:row")); },
+        Err(e) => {
+            wrap_shown = str_cat(wrap_shown, str_cat(ss_s("err:"), e));
+        }
+    };
+    h_scen("wrap.exhausted", &db, wrap_shown);
+    p("done", ss_s("1"));
+}
+
+fn main() {
+    h_part_1();
+    h_part_2();
+    h_part_3();
+    h_part_4();
+    h_part_5();
+    h_part_6();
+    h_part_7();
+    h_part_8();
+    h_part_9();
+    h_part_10();
+    h_part_11();
+    h_part_12();
+    h_part_13();
+    h_part_14();
+    h_part_15();
+    h_part_16();
+    h_part_17();
+    h_part_18();
+    h_part_19();
+    h_part_20();
+    h_part_21();
+    h_part_22();
+    h_part_23();
+    h_part_24();
+    h_part_25();
+    h_part_26();
+    h_part_27();
+    h_part_28();
+    h_part_29();
+    h_part_30();
+    h_part_31();
+    h_part_32();
+    h_part_33();
+    h_part_34();
+    h_part_35();
+    h_part_36();
+    h_part_37();
+    h_part_38();
+    h_part_39();
+    h_part_40();
+    h_part_41();
+    h_part_42();
+    h_part_43();
+    h_part_44();
+    h_part_45();
+    h_part_46();
+    h_part_47();
+    h_part_48();
+    h_part_49();
+    h_part_50();
+    h_part_51();
+    h_part_52();
+    h_part_53();
+    h_part_54();
+    h_part_55();
+    h_part_56();
+    h_part_57();
+    h_part_58();
+    h_part_59();
+    h_part_60();
+    h_part_61();
+    h_part_62();
+    h_part_63();
+    h_part_64();
+    h_part_65();
+    h_part_66();
+    h_part_67();
+    h_part_68();
+    h_part_69();
+    h_part_70();
+    h_part_71();
+    h_part_72();
+    h_part_73();
+    h_part_74();
+    h_part_75();
+    h_part_76();
+    h_part_77();
+    h_part_78();
+    h_part_79();
+    h_part_80();
+    h_part_81();
+    h_part_82();
+    h_part_83();
+    h_part_84();
+    h_part_85();
+    h_part_86();
+    h_part_87();
+    h_part_88();
+    h_part_89();
+    h_part_90();
+    h_part_91();
+    h_part_92();
+    h_part_93();
+}

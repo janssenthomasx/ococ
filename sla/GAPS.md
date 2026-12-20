@@ -3699,3 +3699,47 @@ impossible in the single-threaded differential, where the
 original would block on the entry mutex - surfaces as a
 raised Failure("WouldBlock") result instead of blocking.
 
+## G266. Sqlite_store / Message.now_ms injected as scripted host (AE2 session_search)
+
+SsDb carries scripted queues for Sqlite_store.exec / query /
+query_one (Ok value or typed error kind 0 Sqlite_error,
+1 Not_found, 2 Decode_error, 3 Invalid, with the real
+error_to_string mapping) and for Message.now_ms, plus a log
+of every call's exact SQL in call order. The oracle runs the
+real lib/session_search.ml against stub Sqlite_store /
+Message modules with the identical script model, so ensure /
+build_chunk / fail / retry / build_all / list / search
+control flow, error propagation and every generated SQL
+string are differentially covered. The real sqlite3 CLI
+subprocess store (process spawn, row encoding/decoding,
+actual FTS5 execution) is not modeled; an exhausted script
+yields "script exhausted: <op>", which the real store never
+produces. sql_text hex encoding is mirrored byte for byte.
+
+## G267. immediate closures as per-site begin/body/commit (AE2 session_search)
+
+immediate's body closure becomes per-site code (creatable,
+ensure, build_chunk, fail, retry over body helpers): BEGIN
+IMMEDIATE failure propagates, body Ok then COMMIT (commit
+failure replaces the result), body Error then ignored
+ROLLBACK. Observable call order and results match.
+
+## G268. Unix.gmtime computed arithmetically (AE2 session_search)
+
+format_time converts ms with truncation toward zero (the C
+gmtime sub-second behavior) and a civil-from-days algorithm
+instead of Unix.gmtime. Differentially covered from year 0
+to beyond 9999, including negative ms; ms magnitudes where
+Int64.to_float loses integer precision (> 2^53) are not
+covered.
+
+## G269. Json.as_int / int_of_string_opt local mirrors (AE2 session_search)
+
+Json.as_int is a local helper over the json crate's number
+parser, extended to the float_of_string grammar (leading
+whitespace, sign, underscores anywhere, hex floats,
+inf/nan) for hand-built Json.Number values; decimal
+rounding goes through jsone_parse_number_bits, whose
+long-mantissa rounding is approximate. int_of_string_opt
+(63-bit) and Int64.of_string_opt mirror the OCaml literal
+grammars (sign, 0x/0o/0b prefixes, underscores, overflow).

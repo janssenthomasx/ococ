@@ -190,4 +190,5 @@ members = [
   "plugin_transform",
   "cli_wire",
   "skill_builtins",
+  "session_search",
 ]

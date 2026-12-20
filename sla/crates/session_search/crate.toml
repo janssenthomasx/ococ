@@ -1,0 +1,2 @@
+name = "session_search"
+entry = "src/session_search.sla"
