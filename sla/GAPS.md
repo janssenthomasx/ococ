@@ -778,3 +778,34 @@ the xiaomao-sla segment through the five gates, not here.
   auth_models 47 lines, 0 diff). Probes:
   sla/crates/tui_graphics/tests/tg_probe.sla,
   sla/crates/auth_models/tests/am_probe{,2}.sla.
+
+## G38. Native-backend Str/Vec ownership quirks (tui_graphics, auth_models)
+
+- Construct: object-mode native execution (dump-sa -> bear
+  build-asm --object) of code that (a) threads a Vec<u8>
+  builder through by-value helper round trips
+  (`out = push_bytes(out, s)`), or (b) rebuilds a Vec<Str>
+  via reassignment (`out = next`) with elements copied by
+  `str_cat(x, "")`.
+- Repro: (a) the 256MiB SA heap arena exhausts mid-run
+  (tui_graphics harness died at sixel case S2 after 44/54
+  lines; a single-case probe passed): a by-value Vec copy
+  resets capacity, so every subsequent push reallocates and
+  the bump arena never reclaims the churn. (b) Vec<Str>
+  elements read back empty and, at 17 elements, the process
+  segfaults (auth_models models_output): str_cat(s, "")
+  aliases s's buffer, and dropping the source vec on
+  reassignment leaves dangling elements.
+- Expected: Vec copies preserve capacity (or push growth is
+  amortized after a copy), str_cat always materializes a
+  fresh buffer, and Vec reassignment transfers ownership
+  without freeing transferred elements.
+- Workaround: build strings by Str accumulation (str_cat
+  onto a growing Str) instead of Vec<u8> by-value round
+  trips; deep-copy Str elements byte-by-byte
+  (am_str_copy) and mutate Vec<Str> in place with index
+  assignment instead of reassignment. Both differentials
+  then pass natively in seconds (tui_graphics 54 lines,
+  auth_models 47 lines, 0 diff). Probes:
+  sla/crates/tui_graphics/tests/tg_probe.sla,
+  sla/crates/auth_models/tests/am_probe{,2}.sla.
