@@ -1,0 +1,4 @@
+name = "snapshot"
+deps = ["str_util", "filename_util"]
+entry = "src/snapshot.sla"
+oracle = "lib/snapshot.ml verbatim (+ Tool_edit status/file_diff type extract; fake git host in tests/fake_git.ml)"

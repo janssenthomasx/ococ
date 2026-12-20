@@ -1,0 +1,2011 @@
+// Differential harness for snapshot: mirrors
+// oracle_snapshot.ml case for case. The oracle runs the
+// real lib/snapshot.ml over a real temp filesystem with a
+// fake git; here the same filesystem facts and git rules
+// are scripted on SnWorld.
+@import "../src/snapshot.sla";
+
+fn h_root() -> Str { return sn_s("/tmp/snap_oracle"); }
+fn h_repo() -> Str { return sn_s("/tmp/snap_oracle/repo"); }
+fn h_sub() -> Str { return sn_s("/tmp/snap_oracle/repo/sub"); }
+fn h_home() -> Str { return sn_s("/tmp/snap_oracle/home"); }
+fn h_data() -> Str { return sn_s("/tmp/snap_oracle/data"); }
+fn h_store() -> Str {
+    return sn_cat(sn_s("/tmp/snap_oracle/data/snapshot/proj1/"),
+                  sn_md5_hex(h_repo()));
+}
+fn h_idx() -> Str {
+    return sn_cat(h_store(), sn_s("/index.opencode-0-0"));
+}
+fn h_tree40() -> Str {
+    return sn_s("0123456789abcdef0123456789abcdef01234567");
+}
+fn h_tab() -> Str { return sn_byte_str(9); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = sn_s("");
+    let i: i64 = 0;
+    while i < sn_len(s) {
+        let c: i64 = sn_byte(s, i);
+        if c == 92 { out = sn_cat(out, sn_s("\\\\")); }
+        else if c == 10 { out = sn_cat(out, sn_s("\\n")); }
+        else if c == 9 { out = sn_cat(out, sn_s("\\t")); }
+        else if c == 13 { out = sn_cat(out, sn_s("\\r")); }
+        else if c == 0 { out = sn_cat(out, sn_s("\\0")); }
+        else if c < 32 || c > 126 {
+            let hex: Str = sn_s("0123456789abcdef");
+            out = sn_cat(out, sn_s("\\x"));
+            out = sn_cat(out, sn_sub(hex, c / 16, 1));
+            out = sn_cat(out, sn_sub(hex, c % 16, 1));
+        }
+        else { out = sn_cat(out, sn_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_p(label: string, value: Str) {
+    str_println(sn_cat3(sn_s(label), sn_s("="), h_esc(value)));
+}
+
+fn h_praw(label: string, value: Str) {
+    str_println(sn_cat3(sn_s(label), sn_s("="), value));
+}
+
+fn h_pint(label: string, value: i64) {
+    str_println(sn_cat3(sn_s(label), sn_s("="), sn_int_str(value)));
+}
+
+fn h_pbool(label: string, value: bool) {
+    if value { h_pint(label, 1); } else { h_pint(label, 0); };
+}
+
+fn h_line(text: Str) {
+    str_println(text);
+}
+
+fn h_fnv(s: Str) -> Str {
+    let h: u64 = 14695981039346656037;
+    let i: i64 = 0;
+    while i < sn_len(s) {
+        h = (h ^ (sn_byte(s, i) as u64)) * 1099511628211;
+        i = i + 1;
+    }
+    let hex: Str = sn_s("0123456789abcdef");
+    let out: Str = sn_s("");
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let nibble: i64 = ((h >> (shift as u64)) & 15) as i64;
+        out = sn_cat(out, sn_sub(hex, nibble, 1));
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn h_patch_repr(s: Str) -> Str {
+    if sn_len(s) <= 300 { return h_esc(s); };
+    return sn_cat3(sn_cat(sn_s("len"), sn_int_str(sn_len(s))),
+                   sn_s(":"), h_fnv(s));
+}
+
+// Split a "|"-joined authoring string into a Vec<Str>;
+// the empty string is the empty vec.
+fn h_strs(text: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if sn_len(sn_s(format("{}", text))) == 0 { return out; };
+    return sn_split(124, sn_s(text));
+}
+
+fn h_args(text: string) -> Vec<Str> {
+    return h_strs(text);
+}
+
+fn h_store_args(tail: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sn_s("--git-dir"));
+    out.push(h_store());
+    out.push(sn_s("--work-tree"));
+    out.push(h_repo());
+    let i: i64 = 0;
+    while i < len(tail) {
+        out.push(tail[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_nul_join(items: Vec<Str>) -> Str {
+    return sn_cat(sn_join(&items, sn_nul()), sn_nul());
+}
+
+fn h_reset(w: &SnWorld) {
+    w.entries = Vec::new();
+    w.entries.push(SnFsEntry {
+        path: h_root(), kind: 1, content: sn_s(""), size: 0 - 1,
+        mtime: 1500000000 });
+    w.rules = Vec::new();
+    w.git_log = Vec::new();
+    w.rp_from = Vec::new();
+    w.rp_to = Vec::new();
+    w.home_has = false;
+    w.home = sn_s("");
+    w.git_missing = false;
+}
+
+fn h_case(w: &SnWorld, name: string) {
+    h_reset(w);
+    h_line(sn_cat(sn_s("case "), sn_s(name)));
+}
+
+fn h_add_dir(w: &SnWorld, path: Str) {
+    sn_ensure_dir(w, path);
+}
+
+fn h_set_entry(w: &SnWorld, entry: SnFsEntry) {
+    let idx: i64 = sn_fs_find(w, entry.path);
+    if idx >= 0 {
+        w.entries[idx] = entry;
+    } else {
+        w.entries.push(entry);
+    };
+}
+
+fn h_add_file_mtime(w: &SnWorld, path: Str, content: Str,
+                    mtime: i64) {
+    sn_ensure_dir(w, filename_dirname(path));
+    h_set_entry(w, SnFsEntry {
+        path: sn_fs_resolve(w, path), kind: 0, content: content,
+        size: 0 - 1, mtime: mtime });
+}
+
+fn h_add_file(w: &SnWorld, path: Str, content: Str) {
+    h_add_file_mtime(w, path, content, 1500000000);
+}
+
+fn h_add_sparse(w: &SnWorld, path: Str, size: i64) {
+    sn_ensure_dir(w, filename_dirname(path));
+    h_set_entry(w, SnFsEntry {
+        path: sn_fs_resolve(w, path), kind: 0, content: sn_s(""),
+        size: size, mtime: 1500000000 });
+}
+
+fn h_add_link(w: &SnWorld, path: Str, target: Str) {
+    sn_ensure_dir(w, filename_dirname(path));
+    h_set_entry(w, SnFsEntry {
+        path: sn_fs_resolve(w, path), kind: 2, content: target,
+        size: 0 - 1, mtime: 1500000000 });
+}
+
+fn h_rp(w: &SnWorld, from: Str, to: Str) {
+    w.rp_from.push(from);
+    w.rp_to.push(to);
+}
+
+// ---------- git rules ----------
+
+fn h_eff(kind: i64, path: Str, content: Str) -> SnEffect {
+    return SnEffect { kind: kind, path: path, content: content };
+}
+
+fn h_no_effects() -> Vec<SnEffect> {
+    return Vec::new();
+}
+
+fn h_rule(w: &SnWorld, cwd: Str, env_index: SnStrOpt, stdin: Str,
+          code: i64, signal: i64, out: Str, err: Str,
+          effects: Vec<SnEffect>, args: Vec<Str>) {
+    let key: Str = sn_git_key(cwd, env_index, &args, stdin);
+    let kept: Vec<SnGitRule> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.rules) {
+        if !sn_eq(w.rules[i].key, key) { kept.push(w.rules[i]); };
+        i = i + 1;
+    }
+    kept.push(SnGitRule {
+        key: key, code: code, signal: signal, stdout: out,
+        stderr: err, effects: effects });
+    w.rules = kept;
+}
+
+fn h_r_discover(w: &SnWorld, dir: Str, code: i64, out: Str,
+                err: Str) {
+    let args: Vec<Str> = Vec::new();
+    args.push(sn_s("-C"));
+    args.push(dir);
+    args.push(sn_s("rev-parse"));
+    args.push(sn_s("--show-toplevel"));
+    args.push(sn_s("--git-dir"));
+    args.push(sn_s("--git-common-dir"));
+    h_rule(w, h_root(), sn_none(), sn_s(""), code, 0, out, err,
+           h_no_effects(), args);
+}
+
+fn h_discover_out() -> Str {
+    return sn_cat(h_repo(), sn_s("\n.git\n.git\n"));
+}
+
+fn h_r_init(w: &SnWorld, code: i64, err: Str,
+            effects: Vec<SnEffect>) {
+    h_rule(w, h_root(), sn_none(), sn_s(""), code, 0, sn_s(""), err,
+           effects, h_store_args(h_args("init|--quiet")));
+}
+
+fn h_default_init_effects() -> Vec<SnEffect> {
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(0, sn_cat(h_store(), sn_s("/HEAD")),
+                       sn_s("ref: refs/heads/main\n")));
+    effects.push(h_eff(0, sn_cat(h_store(), sn_s("/config")),
+                       sn_s("[core]\n\trepositoryformatversion = 0\n")));
+    return effects;
+}
+
+fn h_r_store(w: &SnWorld, stdin: Str, code: i64, out: Str,
+             err: Str, effects: Vec<SnEffect>, args: Vec<Str>) {
+    h_rule(w, h_repo(), sn_none(), stdin, code, 0, out, err,
+           effects, args);
+}
+
+fn h_r_store_env(w: &SnWorld, stdin: Str, code: i64, out: Str,
+                 err: Str, effects: Vec<SnEffect>, args: Vec<Str>) {
+    h_rule(w, h_repo(), sn_some(h_idx()), stdin, code, 0, out, err,
+           effects, args);
+}
+
+fn h_r_capture(w: &SnWorld, stdin: Str, code: i64, out: Str,
+               err: Str, effects: Vec<SnEffect>, args: Vec<Str>) {
+    h_rule(w, h_repo(), sn_some(h_idx()), stdin, code, 0, out, err,
+           effects, args);
+}
+
+fn h_r_check_ignore(w: &SnWorld, code: i64, out: Str, stdin: Str) {
+    h_rule(w, h_repo(), sn_none(), stdin, code, 0, out, sn_s(""),
+           h_no_effects(),
+           h_args("check-ignore|--no-index|--stdin|-z"));
+}
+
+// ---------- dump ----------
+
+fn h_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = sn_len(a);
+    if sn_len(b) < n { n = sn_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        if sn_byte(a, i) != sn_byte(b, i) {
+            return sn_byte(a, i) - sn_byte(b, i);
+        };
+        i = i + 1;
+    }
+    return sn_len(a) - sn_len(b);
+}
+
+fn h_dump_fs(w: &SnWorld) {
+    let entries: Vec<SnFsEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.entries) {
+        let path: Str = w.entries[i].path;
+        if sn_eq(path, h_root())
+            || sn_starts_with(path, sn_cat(h_root(), sn_s("/"))) {
+            entries.push(w.entries[i]);
+        };
+        i = i + 1;
+    }
+    // insertion sort by path
+    let a: i64 = 1;
+    while a < len(entries) {
+        let b: i64 = a;
+        while b > 0 && h_compare(entries[b - 1].path,
+                                 entries[b].path) > 0 {
+            let tmp: SnFsEntry = entries[b - 1];
+            entries[b - 1] = entries[b];
+            entries[b] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    let j: i64 = 0;
+    while j < len(entries) {
+        let entry: SnFsEntry = entries[j];
+        let rel: Str = sn_s(".");
+        if !sn_eq(entry.path, h_root()) {
+            rel = sn_sub(entry.path, sn_len(h_root()) + 1,
+                         sn_len(entry.path) - sn_len(h_root()) - 1);
+        };
+        rel = sn_normalize_index(rel);
+        if entry.kind == 1 {
+            h_line(sn_cat3(sn_s("fs "), h_esc(rel),
+                           sn_s(" dir - - -")));
+        } else if entry.kind == 2 {
+            h_line(sn_cat3(
+                sn_cat3(sn_s("fs "), h_esc(rel), sn_s(" link ")),
+                sn_int_str(sn_len(entry.content)),
+                sn_cat(sn_s(" - "), h_esc(entry.content))));
+        } else if entry.kind == 0 {
+            let size: i64 = entry.size;
+            if size < 0 { size = sn_len(entry.content); };
+            let bucket: Str = sn_s("now");
+            if entry.mtime <= 1600000000 {
+                bucket = sn_int_str(entry.mtime);
+            };
+            let content: Str = sn_s("big");
+            if size <= 100000 { content = h_esc(entry.content); };
+            h_line(sn_cat3(
+                sn_cat3(sn_s("fs "), h_esc(rel), sn_s(" reg ")),
+                sn_int_str(size),
+                sn_cat3(sn_s(" "), bucket,
+                        sn_cat(sn_s(" "), content))));
+        } else {
+            h_line(sn_cat3(sn_s("fs "), h_esc(rel),
+                           sn_s(" other - - -")));
+        };
+        j = j + 1;
+    }
+}
+
+fn h_dump_log(w: &SnWorld) {
+    let i: i64 = 0;
+    while i < len(w.git_log) {
+        h_line(sn_cat(sn_s("git "), h_esc(w.git_log[i])));
+        i = i + 1;
+    }
+    w.git_log = Vec::new();
+}
+
+fn h_dump_all(w: &SnWorld) {
+    h_dump_log(w);
+    h_dump_fs(w);
+    h_pint("counter", w.counter);
+}
+
+// ---------- result printers ----------
+
+fn h_show_opt(label: string, value: SnStrOpt) {
+    if value.has { h_p(label, value.value); }
+    else { h_praw(label, sn_s("-")); };
+}
+
+fn h_show_files(label: string, res: SnFilesRes) {
+    if res.ok {
+        h_line(sn_cat3(sn_s(label), sn_s(" ok "),
+                       sn_int_str(len(res.files))));
+        let i: i64 = 0;
+        while i < len(res.files) {
+            h_p("file", res.files[i]);
+            i = i + 1;
+        }
+    } else {
+        h_line(sn_cat3(
+            sn_cat(sn_s(label), sn_s(" error ")),
+            h_esc(res.error.operation),
+            sn_cat(sn_s("|"), h_esc(res.error.message))));
+    };
+}
+
+fn h_status_name(status: i64) -> Str {
+    if status == 0 { return sn_s("added"); };
+    if status == 1 { return sn_s("deleted"); };
+    return sn_s("modified");
+}
+
+fn h_show_diff(label: string, res: SnDiffRes) {
+    if res.ok {
+        h_line(sn_cat3(sn_s(label), sn_s(" ok "),
+                       sn_int_str(len(res.diffs))));
+        let i: i64 = 0;
+        while i < len(res.diffs) {
+            let d: SnFileDiff = res.diffs[i];
+            let line: Str = sn_cat(sn_s("diff "), h_esc(d.file));
+            line = sn_cat3(line, sn_s("|"), h_status_name(d.status));
+            line = sn_cat3(line, sn_s("|"), sn_int_str(d.additions));
+            line = sn_cat3(line, sn_s("|"), sn_int_str(d.deletions));
+            line = sn_cat3(line, sn_s("|"), h_patch_repr(d.patch));
+            h_line(line);
+            i = i + 1;
+        }
+    } else {
+        h_line(sn_cat3(
+            sn_cat(sn_s(label), sn_s(" error ")),
+            h_esc(res.error.operation),
+            sn_cat(sn_s("|"), h_esc(res.error.message))));
+    };
+}
+
+fn h_show_unit(label: string, res: SnUnitRes) {
+    if res.ok {
+        h_line(sn_cat(sn_s(label), sn_s(" ok")));
+    } else {
+        h_line(sn_cat3(
+            sn_cat(sn_s(label), sn_s(" error ")),
+            h_esc(res.error.operation),
+            sn_cat(sn_s("|"), h_esc(res.error.message))));
+    };
+}
+
+fn h_mk() -> Sn {
+    return sn_create(h_repo(), h_repo(), h_data(), sn_s("proj1"),
+                     true, true);
+}
+
+fn h_mk2(directory: Str, data: Str, project_id: Str,
+         vcs_git: bool, local: bool) -> Sn {
+    return sn_create(directory, h_repo(), data, project_id,
+                     vcs_git, local);
+}
+
+fn h_std_repo_files(w: &SnWorld) {
+    h_add_dir(w, sn_cat(h_repo(), sn_s("/.git")));
+    h_add_file(w, sn_cat(h_repo(), sn_s("/a.txt")), sn_s("alpha\n"));
+    h_add_file_mtime(w, sn_cat(h_repo(), sn_s("/.git/index")),
+                     sn_s("SRCIDX"), 1400000000);
+}
+
+// ---------- cases ----------
+
+fn h_show_list(label: string, items: Vec<Str>) {
+    let escaped: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        escaped.push(h_esc(items[i]));
+        i = i + 1;
+    }
+    h_line(sn_cat3(
+        sn_cat3(sn_s(label), sn_s(" "), sn_int_str(len(items))),
+        sn_s(" "), sn_join(&escaped, sn_s(","))));
+}
+
+fn case_probes(w: &SnWorld) {
+    h_case(w, "probes");
+    h_pbool("contains /a/b /a/b", sn_contains(sn_s("/a/b"), sn_s("/a/b")));
+    h_pbool("contains /a/b /a/b/c", sn_contains(sn_s("/a/b"), sn_s("/a/b/c")));
+    h_pbool("contains /a/b /a/bc", sn_contains(sn_s("/a/b"), sn_s("/a/bc")));
+    h_pbool("contains / /etc", sn_contains(sn_s("/"), sn_s("/etc")));
+    h_pbool("contains / /", sn_contains(sn_s("/"), sn_s("/")));
+    h_pbool("contains /a /", sn_contains(sn_s("/a"), sn_s("/")));
+    h_pbool("contains  /a", sn_contains(sn_s(""), sn_s("/a")));
+    h_pbool("contains  ", sn_contains(sn_s(""), sn_s("")));
+    h_pbool("contains /a/b/ /a/b/c",
+            sn_contains(sn_s("/a/b/"), sn_s("/a/b/c")));
+    h_pbool("contains /a/b /a/b/",
+            sn_contains(sn_s("/a/b"), sn_s("/a/b/")));
+    h_show_list("nuls-empty", sn_nuls(sn_s("")));
+    h_show_list("nuls-one", sn_nuls(sn_s("a")));
+    let nul_mix: Str = sn_cat3(sn_nul(), sn_s("a"), sn_nul());
+    nul_mix = sn_cat3(nul_mix, sn_nul(), sn_s("b"));
+    nul_mix = sn_cat(nul_mix, sn_nul());
+    h_show_list("nuls-mix", sn_nuls(nul_mix));
+    h_p("trim", sn_trim(sn_cat3(sn_s(" \t\n\r"), sn_byte_str(12), sn_s("hello world \n"))));
+    h_p("trim-empty", sn_trim(sn_s("   ")));
+    h_p("empty-patch", sn_empty_patch(sn_s("src/a.txt")));
+    h_p("config", sn_snapshot_config());
+    let t: Sn = h_mk();
+    h_p("git-dir", sn_git_directory(&t, h_repo()));
+    h_p("git-dir-empty-worktree", sn_git_directory(&t, sn_s("")));
+    h_p("git-dir-long", sn_git_directory(&t, sn_s("/tmp/snap_oracle/a/very/long/worktree/path/that/exceeds/fifty/five/bytes/for/md5")));
+    let t2: Sn = h_mk2(h_repo(), h_data(), sn_s("a/b"), true, true);
+    h_p("git-dir-slash-proj", sn_git_directory(&t2, h_repo()));
+    let t3: Sn = h_mk2(h_repo(), h_data(), sn_s(""), true, true);
+    h_p("git-dir-empty-proj", sn_git_directory(&t3, h_repo()));
+    let t4: Sn = h_mk2(h_repo(), sn_s("relative-data"),
+                       sn_s("proj1"), true, true);
+    h_p("git-dir-relative-data", sn_git_directory(&t4, h_repo()));
+    h_show_list("chunks", sn_chunks_by_file(sn_s("preamble\ndiff --git a/x b/x\nbody x\ndiff --git a/y b/y\nbody y\n")));
+    h_show_list("chunks-none", sn_chunks_by_file(sn_s("no diff here\n")));
+    h_show_list("chunks-midline", sn_chunks_by_file(sn_s("xxdiff --git a/x b/x\nbody\n")));
+    h_show_list("chunks-start", sn_chunks_by_file(sn_s("diff --git a/x b/x\n")));
+    h_show_opt("file-of-chunk", sn_file_of_chunk(sn_s("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@\n")));
+    h_show_opt("file-of-chunk", sn_file_of_chunk(sn_s("diff --git a/x b/x\n--- a/x\n+++ /dev/null\n")));
+    h_show_opt("file-of-chunk", sn_file_of_chunk(sn_s("diff --git a/x b/x\n--- /dev/null\n+++ b/x\n")));
+    h_show_opt("file-of-chunk", sn_file_of_chunk(sn_cat3(sn_s("diff --git a/x b/x\n--- a/x\n+++ b/x"), h_tab(), sn_s("2026-01-01\n"))));
+    h_show_opt("file-of-chunk", sn_file_of_chunk(sn_s("diff --git a/x b/x\n--- old\n+++ new\n")));
+    h_show_opt("file-of-chunk", sn_file_of_chunk(sn_s("diff --git a/x b/x\nBinary files differ\n")));
+    h_show_opt("file-of-chunk", sn_file_of_chunk(sn_s("diff --git a/x b/x\n+++ b/dir with space/f.txt\n")));
+    h_show_opt("file-of-chunk", sn_file_of_chunk(sn_s("diff --git a/x b/x\n+++ b/\n")));
+    h_show_opt("file-of-chunk", sn_file_of_chunk(sn_s("diff --git a/x b/x\n+++ \n")));
+    h_show_opt("file-of-chunk", sn_file_of_chunk(sn_s("diff --git a/x b/x\n--- a/only-del.txt\n+++ /dev/null\n")));
+    h_add_dir(w, h_repo());
+    h_add_file(w, sn_cat(h_repo(), sn_s("/a.txt")), sn_s("hello"));
+    h_add_link(w, sn_cat(h_root(), sn_s("/link")), h_repo());
+    h_rp(w, sn_cat(h_root(), sn_s("/link")), h_repo());
+    h_rp(w, sn_cat(h_root(), sn_s("/link/a.txt")),
+         sn_cat(h_repo(), sn_s("/a.txt")));
+    h_p("realpath-repo", sn_real_path(w, h_repo()));
+    h_p("realpath-link", sn_real_path(w, sn_cat(h_root(), sn_s("/link"))));
+    h_p("realpath-link-file",
+        sn_real_path(w, sn_cat(h_root(), sn_s("/link/a.txt"))));
+    h_p("realpath-missing", sn_real_path(w, sn_cat(h_root(), sn_s("/nope"))));
+    h_p("realpath-empty", sn_real_path(w, sn_s("")));
+    h_p("realpath-dotdot",
+        sn_real_path(w, sn_cat(h_repo(), sn_s("/../repo"))));
+    h_show_opt("read-file",
+               sn_read_file(w, sn_cat(h_repo(), sn_s("/a.txt"))));
+    h_show_opt("read-dir", sn_read_file(w, h_repo()));
+    h_show_opt("read-missing",
+               sn_read_file(w, sn_cat(h_repo(), sn_s("/nope"))));
+    h_pbool("copy-ok", sn_copy_file(
+        w, sn_cat(h_repo(), sn_s("/a.txt")),
+        sn_cat(h_repo(), sn_s("/b.txt"))));
+    h_pbool("copy-missing-src", sn_copy_file(
+        w, sn_cat(h_repo(), sn_s("/nope")),
+        sn_cat(h_repo(), sn_s("/c.txt"))));
+    h_pbool("copy-dir-src", sn_copy_file(
+        w, h_repo(), sn_cat(h_repo(), sn_s("/d.txt"))));
+    h_pbool("copy-bad-parent", sn_copy_file(
+        w, sn_cat(h_repo(), sn_s("/a.txt")),
+        sn_cat(h_repo(), sn_s("/no-dir/e.txt"))));
+    h_pbool("copy-onto-dir", sn_copy_file(
+        w, sn_cat(h_repo(), sn_s("/a.txt")), h_repo()));
+    sn_ensure_dir(w, sn_cat(h_root(), sn_s("/deep/nested/dir")));
+    sn_ensure_dir(w, sn_cat(h_repo(), sn_s("/a.txt")));
+    sn_ensure_dir(w, sn_cat(h_repo(), sn_s("/a.txt/sub")));
+    sn_ensure_dir(w, sn_s(""));
+    sn_ensure_dir(w, sn_s("/"));
+    h_dump_all(w);
+}
+
+fn case_enabled(w: &SnWorld) {
+    h_case(w, "enabled");
+    // (local, vcs, codes) rows mirror oracle enabled_cases
+    let locals: Vec<i64> = Vec::new();
+    let vcss: Vec<i64> = Vec::new();
+    let code_rows: Vec<Str> = Vec::new();
+    locals.push(1); vcss.push(1); code_rows.push(sn_s(""));
+    locals.push(0); vcss.push(1); code_rows.push(sn_s(""));
+    locals.push(1); vcss.push(0); code_rows.push(sn_s(""));
+    locals.push(0); vcss.push(0); code_rows.push(sn_s(""));
+    locals.push(1); vcss.push(1); code_rows.push(sn_s("0"));
+    locals.push(1); vcss.push(1); code_rows.push(sn_s("1"));
+    locals.push(1); vcss.push(1); code_rows.push(sn_s("2"));
+    locals.push(1); vcss.push(1); code_rows.push(sn_s("3"));
+    locals.push(1); vcss.push(1); code_rows.push(sn_s("4"));
+    locals.push(1); vcss.push(1); code_rows.push(sn_s("0,1"));
+    locals.push(1); vcss.push(1); code_rows.push(sn_s("1,0"));
+    locals.push(1); vcss.push(1); code_rows.push(sn_s("0,2"));
+    locals.push(1); vcss.push(1); code_rows.push(sn_s("2,0,2"));
+    locals.push(0); vcss.push(1); code_rows.push(sn_s("1"));
+    let i: i64 = 0;
+    while i < len(locals) {
+        let t: Sn = h_mk2(h_repo(), h_data(), sn_s("proj1"),
+                          vcss[i] == 1, locals[i] == 1);
+        let codes_text: Str = code_rows[i];
+        if sn_len(codes_text) > 0 {
+            let codes: Vec<Str> = sn_split(44, codes_text);
+            let j: i64 = 0;
+            while j < len(codes) {
+                sn_transform(&t, sn_byte(codes[j], 0) - 48);
+                j = j + 1;
+            }
+        };
+        let line: Str = sn_cat3(sn_s("enabled local="),
+                                sn_int_str(locals[i]),
+                                sn_s(" vcs="));
+        line = sn_cat3(line, sn_int_str(vcss[i]), sn_s(" codes="));
+        line = sn_cat3(line, codes_text, sn_s(" -> "));
+        let enabled_value: i64 = 0;
+        if sn_enabled(&t) { enabled_value = 1; };
+        line = sn_cat3(line, sn_int_str(enabled_value),
+                       sn_s(" flag="));
+        let flag_value: i64 = 0;
+        if t.enabled_flag { flag_value = 1; };
+        line = sn_cat(line, sn_int_str(flag_value));
+        h_line(line);
+        i = i + 1;
+    }
+    let t: Sn = h_mk();
+    sn_transform(&t, 0);
+    h_pbool("after-off", sn_enabled(&t));
+    sn_reload(&t);
+    h_pbool("after-reload", sn_enabled(&t));
+    sn_transform(&t, 1);
+    h_pbool("after-on", sn_enabled(&t));
+    h_dump_all(w);
+}
+
+fn case_too_broad(w: &SnWorld) {
+    h_case(w, "too-broad");
+    h_add_dir(w, h_repo());
+    h_add_dir(w, h_home());
+    h_add_dir(w, h_data());
+    let t: Sn = h_mk2(sn_s("/"), h_data(), sn_s("proj1"), true, true);
+    h_pbool("tb-root", sn_too_broad(w, &t));
+    w.home_has = true;
+    w.home = h_home();
+    let t_2: Sn = h_mk2(h_home(), h_data(), sn_s("proj1"), true, true);
+    h_pbool("tb-home", sn_too_broad(w, &t_2));
+    w.home_has = false;
+    w.home = sn_s("");
+    let t_3: Sn = h_mk2(sn_s(""), h_data(), sn_s("proj1"), true, true);
+    h_pbool("tb-home-unset-empty-dir", sn_too_broad(w, &t_3));
+    w.home_has = true;
+    w.home = sn_cat(h_root(), sn_s("/ghost-home"));
+    let t_4: Sn = h_mk2(sn_cat(h_root(), sn_s("/ghost-home")), h_data(),
+                      sn_s("proj1"), true, true);
+    h_pbool("tb-home-missing", sn_too_broad(w, &t_4));
+    w.home_has = false;
+    let t_5: Sn = h_mk2(h_repo(), sn_cat(h_repo(), sn_s("/data")),
+                      sn_s("proj1"), true, true);
+    h_pbool("tb-data-inside", sn_too_broad(w, &t_5));
+    let t_6: Sn = h_mk2(h_repo(), h_repo(), sn_s("proj1"), true, true);
+    h_pbool("tb-data-equal", sn_too_broad(w, &t_6));
+    let t_7: Sn = h_mk2(h_repo(), sn_cat(h_root(), sn_s("/repo2/data")),
+                      sn_s("proj1"), true, true);
+    h_pbool("tb-data-sibling-prefix", sn_too_broad(w, &t_7));
+    w.home_has = true;
+    w.home = h_home();
+    let t_8: Sn = h_mk();
+    h_pbool("tb-normal", sn_too_broad(w, &t_8));
+    w.home_has = false;
+    let t_9: Sn = h_mk2(h_sub(), h_repo(), sn_s("proj1"), true, true);
+    h_pbool("tb-data-parent", sn_too_broad(w, &t_9));
+    h_add_link(w, sn_cat(h_root(), sn_s("/homelink")), h_repo());
+    h_rp(w, sn_cat(h_root(), sn_s("/homelink")), h_repo());
+    w.home_has = true;
+    w.home = sn_cat(h_root(), sn_s("/homelink"));
+    let t_10: Sn = h_mk();
+    h_pbool("tb-home-symlink", sn_too_broad(w, &t_10));
+    h_show_opt("capture-too-broad", sn_capture(w, &t_10));
+    w.home_has = false;
+    w.home = sn_s("");
+    let t2: Sn = h_mk2(sn_s("/"), h_data(), sn_s("proj1"), true, true);
+    h_show_opt("capture-root", sn_capture(w, &t2));
+    h_dump_all(w);
+}
+
+fn case_discover(w: &SnWorld) {
+    h_case(w, "discover");
+    h_add_dir(w, h_repo());
+    h_add_dir(w, sn_cat(h_repo(), sn_s("/.git")));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let t: Sn = h_mk();
+    let disc: SnDiscover = sn_discover(w, &t);
+    if disc.found {
+        h_p("disc-worktree", disc.worktree);
+        h_p("disc-git-dir", disc.git_dir);
+        h_p("disc-common", disc.common_dir);
+    } else {
+        h_praw("disc", sn_s("-"));
+    };
+    let _d1: SnDiscover = sn_discover(w, &t);
+    let _d2: SnStoreOf = sn_store_of(w, &t);
+    h_dump_log(w);
+    h_reset(w);
+    h_add_dir(w, h_repo());
+    h_r_discover(w, h_repo(), 0,
+                 sn_cat(h_repo(), sn_cat(sn_s("\n"),
+                     sn_cat(h_repo(), sn_cat(sn_s("/.git\n"),
+                         sn_cat(h_repo(), sn_s("/.git\n")))))),
+                 sn_s(""));
+    let t_2: Sn = h_mk();
+    let disc_2: SnDiscover = sn_discover(w, &t_2);
+    if disc_2.found {
+        h_p("disc-abs-git-dir", disc_2.git_dir);
+    } else {
+        h_praw("disc", sn_s("-"));
+    };
+    h_reset(w);
+    h_add_dir(w, h_sub());
+    h_r_discover(w, h_sub(), 0,
+                 sn_cat3(sn_s("  "), h_repo(),
+                         sn_s("  \n../.git\n../.git\nextra line\n")),
+                 sn_s(""));
+    let t_3: Sn = h_mk2(h_sub(), h_data(), sn_s("proj1"), true, true);
+    let disc_3: SnDiscover = sn_discover(w, &t_3);
+    if disc_3.found {
+        h_p("disc-sub-worktree", disc_3.worktree);
+        h_p("disc-sub-git-dir", disc_3.git_dir);
+        h_p("disc-sub-common", disc_3.common_dir);
+    } else {
+        h_praw("disc", sn_s("-"));
+    };
+    h_reset(w);
+    h_add_dir(w, h_repo());
+    h_r_discover(w, h_repo(), 0, sn_cat(h_repo(), sn_s("\n.git\n")),
+                 sn_s(""));
+    let t_4: Sn = h_mk();
+    h_pbool("disc-two-lines", sn_discover(w, &t_4).found);
+    h_pbool("disc-two-lines-cached", sn_discover(w, &t_4).found);
+    h_reset(w);
+    h_add_dir(w, h_repo());
+    h_r_discover(w, h_repo(), 128, sn_s(""),
+                 sn_s("fatal: not a git repository\n"));
+    let t_5: Sn = h_mk();
+    h_pbool("disc-code128", sn_discover(w, &t_5).found);
+    let _d3: SnDiscover = sn_discover(w, &t_5);
+    h_reset(w);
+    h_add_dir(w, h_repo());
+    h_r_discover(w, h_repo(), 0, sn_s("\n"), sn_s(""));
+    let t_6: Sn = h_mk();
+    h_pbool("disc-blank", sn_discover(w, &t_6).found);
+    h_dump_all(w);
+}
+
+fn case_capture_happy(w: &SnWorld) {
+    h_case(w, "capture-happy");
+    h_std_repo_files(w);
+    h_add_file(w, sn_cat(h_repo(), sn_s("/b.txt")), sn_s("beta\n"));
+    h_add_file(w, sn_cat(h_repo(), sn_s("/c.log")), sn_s("log\n"));
+    h_add_file(w, sn_cat(h_repo(), sn_s("/.git/info/exclude")),
+               sn_s("*.log\n"));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(0, sn_cat(h_store(), sn_s("/HEAD")),
+                       sn_s("ref: refs/heads/main\n")));
+    effects.push(h_eff(0, sn_cat(h_store(), sn_s("/config")),
+                       sn_s("[core]\n\trepositoryformatversion = 0")));
+    h_r_init(w, 0, sn_s(""), effects);
+    h_r_capture(w, sn_s(""), 0, h_nul_join(h_strs("a.txt")), sn_s(""),
+                h_no_effects(),
+                h_store_args(h_args("diff-files|--name-only|-z|--|:(literal).")));
+    let ls_args: Vec<Str> = Vec::new();
+    ls_args.push(sn_s("ls-files"));
+    ls_args.push(sn_s("--others"));
+    ls_args.push(sn_cat(sn_s("--exclude-from="),
+                        sn_cat(h_repo(), sn_s("/.git/info/exclude"))));
+    ls_args.push(sn_s("--exclude-standard"));
+    ls_args.push(sn_s("-z"));
+    ls_args.push(sn_s("--"));
+    ls_args.push(sn_s(":(literal)."));
+    h_r_capture(w, sn_s(""), 0, h_nul_join(h_strs("b.txt|c.log")),
+                sn_s(""), h_no_effects(), h_store_args(ls_args));
+    h_r_check_ignore(w, 0, h_nul_join(h_strs("c.log")),
+                     h_nul_join(h_strs("a.txt|b.txt|c.log")));
+    let upd_effects: Vec<SnEffect> = Vec::new();
+    upd_effects.push(h_eff(0, sn_s("$GIT_INDEX_FILE"), sn_s("NEWIDX")));
+    h_r_capture(w, h_nul_join(h_strs("a.txt|b.txt")), 0, sn_s(""),
+                sn_s(""), upd_effects,
+                h_store_args(h_args("update-index|--add|--remove|--replace|-z|--stdin")));
+    h_r_capture(w, sn_s(""), 0, sn_cat(h_tree40(), sn_s("\n")),
+                sn_s(""), h_no_effects(),
+                h_store_args(h_args("write-tree")));
+    let t: Sn = h_mk();
+    h_show_opt("capture", sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn h_ls_files_args() -> Vec<Str> {
+    return h_store_args(h_args("ls-files|--others|--exclude-standard|-z|--|:(literal)."));
+}
+
+fn h_diff_files_dot_args() -> Vec<Str> {
+    return h_store_args(h_args("diff-files|--name-only|-z|--|:(literal)."));
+}
+
+fn h_write_tree_args() -> Vec<Str> {
+    return h_store_args(h_args("write-tree"));
+}
+
+fn h_update_add_args() -> Vec<Str> {
+    return h_store_args(h_args("update-index|--add|--remove|--replace|-z|--stdin"));
+}
+
+fn h_update_remove_args() -> Vec<Str> {
+    return h_store_args(h_args("update-index|--force-remove|-z|--stdin"));
+}
+
+fn case_capture_nonfresh(w: &SnWorld) {
+    h_case(w, "capture-nonfresh");
+    h_std_repo_files(w);
+    h_add_dir(w, h_store());
+    h_add_file(w, sn_cat(h_store(), sn_s("/HEAD")),
+               sn_s("ref: refs/heads/main\n"));
+    h_add_file(w, sn_cat(h_store(), sn_s("/config")),
+               sn_s("[core]\n[include]\n\tpath = opencode.gitconfig\n"));
+    h_add_file_mtime(w, sn_cat(h_store(), sn_s("/index")),
+                     sn_s("OLDIDX"), 1400000000);
+    h_add_file(w, sn_cat(h_store(), sn_s("/objects/info/alternates")),
+               sn_s("PREEXISTING\n"));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_init(w, 0, sn_s(""), h_default_init_effects());
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_diff_files_dot_args());
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_ls_files_args());
+    h_r_capture(w, sn_s(""), 0, sn_cat(h_tree40(), sn_s("\n")),
+                sn_s(""), h_no_effects(), h_write_tree_args());
+    let t: Sn = h_mk();
+    h_show_opt("capture", sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn case_capture_subdir(w: &SnWorld) {
+    h_case(w, "capture-subdir");
+    h_std_repo_files(w);
+    h_add_file(w, sn_cat(h_sub(), sn_s("/s.txt")), sn_s("sub\n"));
+    h_r_discover(w, h_sub(), 0, h_discover_out(), sn_s(""));
+    h_r_init(w, 0, sn_s(""), h_default_init_effects());
+    h_r_capture(w, sn_s(""), 0, h_nul_join(h_strs("sub/s.txt")),
+                sn_s(""), h_no_effects(),
+                h_store_args(h_args("diff-files|--name-only|-z|--|:(literal)sub")));
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_store_args(h_args("ls-files|--others|--exclude-standard|-z|--|:(literal)sub")));
+    h_r_check_ignore(w, 0, sn_s(""), h_nul_join(h_strs("sub/s.txt")));
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(0, sn_s("$GIT_INDEX_FILE"), sn_s("SUBIDX")));
+    h_r_capture(w, h_nul_join(h_strs("sub/s.txt")), 0, sn_s(""),
+                sn_s(""), effects, h_update_add_args());
+    h_r_capture(w, sn_s(""), 0, sn_cat(h_tree40(), sn_s("\n")),
+                sn_s(""), h_no_effects(), h_write_tree_args());
+    let t: Sn = h_mk2(h_sub(), h_data(), sn_s("proj1"), true, true);
+    h_show_opt("capture", sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn case_capture_outside(w: &SnWorld) {
+    h_case(w, "capture-outside");
+    h_add_dir(w, sn_cat(h_root(), sn_s("/other")));
+    h_add_dir(w, h_repo());
+    h_r_discover(w, sn_cat(h_root(), sn_s("/other")), 0,
+                 h_discover_out(), sn_s(""));
+    let t: Sn = h_mk2(sn_cat(h_root(), sn_s("/other")), h_data(),
+                      sn_s("proj1"), true, true);
+    h_show_opt("capture", sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn case_capture_disabled(w: &SnWorld) {
+    h_case(w, "capture-disabled");
+    h_std_repo_files(w);
+    let t: Sn = h_mk2(h_repo(), h_data(), sn_s("proj1"), true, false);
+    h_show_opt("capture-local", sn_capture(w, &t));
+    let t_2: Sn = h_mk2(h_repo(), h_data(), sn_s("proj1"), false, true);
+    h_show_opt("capture-vcs", sn_capture(w, &t_2));
+    let t_3: Sn = h_mk();
+    sn_transform(&t_3, 0);
+    h_show_opt("capture-transform", sn_capture(w, &t_3));
+    h_dump_all(w);
+}
+
+fn case_capture_init_fail(w: &SnWorld) {
+    h_case(w, "capture-init-fail");
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_init(w, 1, sn_s("fatal: cannot init\n"), h_no_effects());
+    let t: Sn = h_mk();
+    h_show_opt("capture", sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn h_capture_config_run(w: &SnWorld, label: string,
+                        effects: Vec<SnEffect>) {
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_init(w, 0, sn_s(""), effects);
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_diff_files_dot_args());
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_ls_files_args());
+    h_r_capture(w, sn_s(""), 0, sn_cat(h_tree40(), sn_s("\n")),
+                sn_s(""), h_no_effects(), h_write_tree_args());
+    let t: Sn = h_mk();
+    h_show_opt(label, sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn case_capture_config_variants(w: &SnWorld) {
+    h_case(w, "capture-config-variants");
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(0, sn_cat(h_store(), sn_s("/HEAD")),
+                       sn_s("ref: refs/heads/main\n")));
+    h_capture_config_run(w, "config-missing", effects);
+    let effects_2: Vec<SnEffect> = Vec::new();
+    effects_2.push(h_eff(0, sn_cat(h_store(), sn_s("/HEAD")),
+                       sn_s("ref: refs/heads/main\n")));
+    effects_2.push(h_eff(0, sn_cat(h_store(), sn_s("/config")),
+                       sn_s("")));
+    h_capture_config_run(w, "config-empty", effects_2);
+    let effects_3: Vec<SnEffect> = Vec::new();
+    effects_3.push(h_eff(0, sn_cat(h_store(), sn_s("/HEAD")),
+                       sn_s("ref: refs/heads/main\n")));
+    effects_3.push(h_eff(0, sn_cat(h_store(), sn_s("/config")),
+                       sn_s("[core]\n")));
+    h_capture_config_run(w, "config-trailing-nl", effects_3);
+    let effects_4: Vec<SnEffect> = Vec::new();
+    effects_4.push(h_eff(0, sn_cat(h_store(), sn_s("/HEAD")),
+                       sn_s("ref: refs/heads/main\n")));
+    effects_4.push(h_eff(0, sn_cat(h_store(), sn_s("/config")),
+                       sn_s("[include]\n\tpath = opencode.gitconfig\n")));
+    h_capture_config_run(w, "config-has-include", effects_4);
+    let effects_5: Vec<SnEffect> = Vec::new();
+    effects_5.push(h_eff(0, sn_cat(h_store(), sn_s("/HEAD")),
+                       sn_s("ref: refs/heads/main\n")));
+    effects_5.push(h_eff(1, sn_cat(h_store(), sn_s("/config")),
+                       sn_s("")));
+    h_capture_config_run(w, "config-is-dir", effects_5);
+}
+
+fn h_capture_list_run(w: &SnWorld, label: string, diff_code: i64,
+                      ls_code: i64) {
+    h_reset(w);
+    h_std_repo_files(w);
+    h_add_file_mtime(w, sn_cat(h_store(), sn_s("/index")),
+                     sn_s("OLDIDX"), 1400000000);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_init(w, 0, sn_s(""), h_default_init_effects());
+    h_r_capture(w, sn_s(""), diff_code, h_nul_join(h_strs("a.txt")),
+                sn_s(""), h_no_effects(), h_diff_files_dot_args());
+    h_r_capture(w, sn_s(""), ls_code, sn_s(""), sn_s(""),
+                h_no_effects(), h_ls_files_args());
+    let t: Sn = h_mk();
+    h_show_opt(label, sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn case_capture_list_failures(w: &SnWorld) {
+    h_case(w, "capture-list-failures");
+    h_capture_list_run(w, "diff-files-fail", 1, 0);
+    h_capture_list_run(w, "ls-files-fail", 0, 1);
+}
+
+fn case_capture_filtering(w: &SnWorld) {
+    h_case(w, "capture-filtering");
+    h_std_repo_files(w);
+    h_add_file(w, sn_cat(h_repo(), sn_s("/keep.txt")), sn_s("keep\n"));
+    h_add_file(w, sn_cat(h_repo(), sn_s("/ignored.txt")),
+               sn_s("ignored\n"));
+    h_add_dir(w, sn_cat(h_repo(), sn_s("/embed/.git")));
+    h_add_file(w, sn_cat(h_repo(), sn_s("/embed/inner.txt")),
+               sn_s("inner\n"));
+    h_add_sparse(w, sn_cat(h_repo(), sn_s("/big-tracked.bin")),
+                 3 * 1024 * 1024);
+    h_add_file(w, sn_cat(h_repo(), sn_s("/new.txt")), sn_s("new\n"));
+    h_add_sparse(w, sn_cat(h_repo(), sn_s("/big.bin")),
+                 2 * 1024 * 1024 + 1);
+    h_add_sparse(w, sn_cat(h_repo(), sn_s("/exact.bin")),
+                 2 * 1024 * 1024);
+    h_add_sparse(w, sn_cat(h_repo(), sn_s("/huge-ignored.bin")),
+                 3 * 1024 * 1024);
+    h_add_file(w, sn_cat(h_repo(), sn_s("/ignored2.log")),
+               sn_s("log\n"));
+    h_add_dir(w, sn_cat(h_repo(), sn_s("/plaindir")));
+    h_add_link(w, sn_cat(h_repo(), sn_s("/biglink")), sn_s("big.bin"));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_init(w, 0, sn_s(""), h_default_init_effects());
+    h_r_capture(w, sn_s(""), 0,
+                h_nul_join(h_strs("keep.txt|ignored.txt|embed/|big-tracked.bin")),
+                sn_s(""), h_no_effects(), h_diff_files_dot_args());
+    h_r_capture(w, sn_s(""), 0,
+                h_nul_join(h_strs("new.txt|big.bin|exact.bin|huge-ignored.bin|ignored2.log|plaindir/|biglink")),
+                sn_s(""), h_no_effects(), h_ls_files_args());
+    h_r_check_ignore(
+        w, 0,
+        h_nul_join(h_strs("ignored.txt|huge-ignored.bin|ignored2.log")),
+        h_nul_join(h_strs("keep.txt|ignored.txt|embed|big-tracked.bin|new.txt|big.bin|exact.bin|huge-ignored.bin|ignored2.log|plaindir|biglink")));
+    h_r_capture(w, h_nul_join(h_strs("ignored.txt")), 0, sn_s(""),
+                sn_s(""), h_no_effects(), h_update_remove_args());
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(0, sn_s("$GIT_INDEX_FILE"), sn_s("FILTIDX")));
+    h_r_capture(w,
+                h_nul_join(h_strs("keep.txt|embed|big-tracked.bin|new.txt|exact.bin|plaindir|embed")),
+                0, sn_s(""), sn_s(""), effects, h_update_add_args());
+    h_r_capture(w, sn_s(""), 0, sn_cat(h_tree40(), sn_s("\n")),
+                sn_s(""), h_no_effects(), h_write_tree_args());
+    let t: Sn = h_mk();
+    h_show_opt("capture", sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn case_capture_embedded_excluded(w: &SnWorld) {
+    h_case(w, "capture-embedded-excluded");
+    h_std_repo_files(w);
+    h_add_dir(w, sn_cat(h_repo(), sn_s("/embed/.git")));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_init(w, 0, sn_s(""), h_default_init_effects());
+    h_r_capture(w, sn_s(""), 0, h_nul_join(h_strs("embed|a.txt")),
+                sn_s(""), h_no_effects(), h_diff_files_dot_args());
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_ls_files_args());
+    h_r_check_ignore(w, 0, h_nul_join(h_strs("embed")),
+                     h_nul_join(h_strs("embed|a.txt")));
+    h_r_capture(w, h_nul_join(h_strs("embed")), 0, sn_s(""),
+                sn_s(""), h_no_effects(), h_update_remove_args());
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(0, sn_s("$GIT_INDEX_FILE"), sn_s("IDX")));
+    h_r_capture(w, h_nul_join(h_strs("a.txt")), 0, sn_s(""),
+                sn_s(""), effects, h_update_add_args());
+    h_r_capture(w, sn_s(""), 0, sn_cat(h_tree40(), sn_s("\n")),
+                sn_s(""), h_no_effects(), h_write_tree_args());
+    let t: Sn = h_mk();
+    h_show_opt("capture", sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn h_capture_update_run(w: &SnWorld, label: string,
+                        remove_code: i64, add_code: i64) {
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_init(w, 0, sn_s(""), h_default_init_effects());
+    h_r_capture(w, sn_s(""), 0, h_nul_join(h_strs("a.txt|gone.txt")),
+                sn_s(""), h_no_effects(), h_diff_files_dot_args());
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_ls_files_args());
+    h_r_check_ignore(w, 0, h_nul_join(h_strs("gone.txt")),
+                     h_nul_join(h_strs("a.txt|gone.txt")));
+    h_r_capture(w, h_nul_join(h_strs("gone.txt")), remove_code,
+                sn_s(""), sn_s(""), h_no_effects(),
+                h_update_remove_args());
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(0, sn_s("$GIT_INDEX_FILE"), sn_s("PARTIDX")));
+    h_r_capture(w, h_nul_join(h_strs("a.txt")), add_code, sn_s(""),
+                sn_s(""), effects, h_update_add_args());
+    h_r_capture(w, sn_s(""), 0, sn_cat(h_tree40(), sn_s("\n")),
+                sn_s(""), h_no_effects(), h_write_tree_args());
+    let t: Sn = h_mk();
+    h_show_opt(label, sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn case_capture_update_failures(w: &SnWorld) {
+    h_case(w, "capture-update-failures");
+    h_capture_update_run(w, "force-remove-fail", 1, 0);
+    h_capture_update_run(w, "add-fail", 0, 1);
+}
+
+fn case_capture_write_failures(w: &SnWorld) {
+    h_case(w, "capture-write-failures");
+    h_add_dir(w, sn_cat(h_repo(), sn_s("/.git")));
+    h_add_file(w, sn_cat(h_repo(), sn_s("/a.txt")), sn_s("alpha\n"));
+    h_add_dir(w, sn_cat(h_store(), sn_s("/opencode.gitconfig")));
+    h_add_file(w, sn_cat(h_store(), sn_s("/objects/info")),
+               sn_s("not a dir"));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_init(w, 0, sn_s(""), h_default_init_effects());
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_diff_files_dot_args());
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_ls_files_args());
+    h_r_capture(w, sn_s(""), 0, sn_cat(h_tree40(), sn_s("\n")),
+                sn_s(""), h_no_effects(), h_write_tree_args());
+    let t: Sn = h_mk();
+    h_show_opt("capture", sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn h_capture_write_tree_run(w: &SnWorld, label: string, code: i64,
+                            out: Str) {
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_init(w, 0, sn_s(""), h_default_init_effects());
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_diff_files_dot_args());
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_ls_files_args());
+    h_r_capture(w, sn_s(""), code, out, sn_s(""), h_no_effects(),
+                h_write_tree_args());
+    let t: Sn = h_mk();
+    h_show_opt(label, sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn case_capture_write_tree(w: &SnWorld) {
+    h_case(w, "capture-write-tree");
+    h_capture_write_tree_run(w, "write-tree-fail", 1,
+                             sn_cat(h_tree40(), sn_s("\n")));
+    h_capture_write_tree_run(w, "write-tree-short", 0,
+                             sn_cat(sn_sub(h_tree40(), 0, 39),
+                                    sn_s("\n")));
+    h_capture_write_tree_run(w, "write-tree-spaces", 0,
+                             sn_cat3(sn_s("  "), h_tree40(),
+                                     sn_s("  \n")));
+    h_capture_write_tree_run(w, "write-tree-64", 0,
+                             sn_cat3(h_tree40(), h_tree40(),
+                                     sn_s("\n")));
+    h_capture_write_tree_run(w, "write-tree-empty", 0, sn_s("\n"));
+}
+
+fn case_capture_check_ignore_code2(w: &SnWorld) {
+    h_case(w, "capture-check-ignore-code2");
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_init(w, 0, sn_s(""), h_default_init_effects());
+    h_r_capture(w, sn_s(""), 0, h_nul_join(h_strs("a.txt")),
+                sn_s(""), h_no_effects(), h_diff_files_dot_args());
+    h_r_capture(w, sn_s(""), 0, h_nul_join(h_strs("b.txt")),
+                sn_s(""), h_no_effects(), h_ls_files_args());
+    h_r_check_ignore(w, 2, h_nul_join(h_strs("a.txt")),
+                     h_nul_join(h_strs("a.txt|b.txt")));
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(0, sn_s("$GIT_INDEX_FILE"), sn_s("IDX")));
+    h_r_capture(w, h_nul_join(h_strs("a.txt|b.txt")), 0, sn_s(""),
+                sn_s(""), effects, h_update_add_args());
+    h_r_capture(w, sn_s(""), 0, sn_cat(h_tree40(), sn_s("\n")),
+                sn_s(""), h_no_effects(), h_write_tree_args());
+    let t: Sn = h_mk();
+    h_show_opt("capture", sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn case_capture_store_index_dir(w: &SnWorld) {
+    h_case(w, "capture-store-index-dir");
+    h_std_repo_files(w);
+    h_add_dir(w, sn_cat(h_store(), sn_s("/index")));
+    h_add_file(w, sn_cat(h_store(), sn_s("/HEAD")),
+               sn_s("ref: refs/heads/main\n"));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_init(w, 0, sn_s(""), h_default_init_effects());
+    h_r_capture(w, sn_s(""), 0, h_nul_join(h_strs("a.txt")),
+                sn_s(""), h_no_effects(), h_diff_files_dot_args());
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_ls_files_args());
+    h_r_check_ignore(w, 0, sn_s(""), h_nul_join(h_strs("a.txt")));
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(0, sn_s("$GIT_INDEX_FILE"), sn_s("IDX")));
+    h_r_capture(w, h_nul_join(h_strs("a.txt")), 0, sn_s(""),
+                sn_s(""), effects, h_update_add_args());
+    h_r_capture(w, sn_s(""), 0, sn_cat(h_tree40(), sn_s("\n")),
+                sn_s(""), h_no_effects(), h_write_tree_args());
+    let t: Sn = h_mk();
+    h_show_opt("capture", sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn h_custom_store_args(store: Str, tail: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sn_s("--git-dir"));
+    out.push(store);
+    out.push(sn_s("--work-tree"));
+    out.push(h_repo());
+    let i: i64 = 0;
+    while i < len(tail) {
+        out.push(tail[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn case_capture_relative_data(w: &SnWorld) {
+    h_case(w, "capture-relative-data");
+    h_std_repo_files(w);
+    let rel_store: Str = sn_cat(sn_s("data-rel/snapshot/proj1/"),
+                                sn_md5_hex(h_repo()));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(
+        0, sn_cat3(h_root(), sn_s("/"), sn_cat(rel_store, sn_s("/HEAD"))),
+        sn_s("ref: refs/heads/main\n")));
+    effects.push(h_eff(
+        0, sn_cat3(h_root(), sn_s("/"), sn_cat(rel_store, sn_s("/config"))),
+        sn_s("[core]\n")));
+    h_rule(w, h_root(), sn_none(), sn_s(""), 0, 0, sn_s(""), sn_s(""),
+           effects,
+           h_custom_store_args(rel_store, h_args("init|--quiet")));
+    let rel_idx: Str = sn_cat(rel_store, sn_s("/index.opencode-0-0"));
+    h_rule(w, h_repo(), sn_some(rel_idx), sn_s(""), 0, 0, sn_s(""),
+           sn_s(""), h_no_effects(),
+           h_custom_store_args(rel_store,
+               h_args("diff-files|--name-only|-z|--|:(literal).")));
+    h_rule(w, h_repo(), sn_some(rel_idx), sn_s(""), 0, 0, sn_s(""),
+           sn_s(""), h_no_effects(),
+           h_custom_store_args(rel_store,
+               h_args("ls-files|--others|--exclude-standard|-z|--|:(literal).")));
+    h_rule(w, h_repo(), sn_some(rel_idx), sn_s(""), 0, 0,
+           sn_cat(h_tree40(), sn_s("\n")), sn_s(""), h_no_effects(),
+           h_custom_store_args(rel_store, h_args("write-tree")));
+    let t: Sn = h_mk2(h_repo(), sn_s("data-rel"), sn_s("proj1"),
+                      true, true);
+    h_show_opt("capture", sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn case_capture_symlink_directory(w: &SnWorld) {
+    h_case(w, "capture-symlink-directory");
+    h_std_repo_files(w);
+    h_add_link(w, sn_cat(h_root(), sn_s("/link")), h_repo());
+    h_rp(w, sn_cat(h_root(), sn_s("/link")), h_repo());
+    h_r_discover(w, sn_cat(h_root(), sn_s("/link")), 0,
+                 h_discover_out(), sn_s(""));
+    h_r_init(w, 0, sn_s(""), h_default_init_effects());
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_diff_files_dot_args());
+    h_r_capture(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+                h_ls_files_args());
+    h_r_capture(w, sn_s(""), 0, sn_cat(h_tree40(), sn_s("\n")),
+                sn_s(""), h_no_effects(), h_write_tree_args());
+    let t: Sn = h_mk2(sn_cat(h_root(), sn_s("/link")), h_data(),
+                      sn_s("proj1"), true, true);
+    h_show_opt("capture", sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn case_capture_project_slash(w: &SnWorld) {
+    h_case(w, "capture-project-slash");
+    h_std_repo_files(w);
+    let slash_store: Str = sn_cat(
+        sn_s("/tmp/snap_oracle/data/snapshot/a/b/"),
+        sn_md5_hex(h_repo()));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(0, sn_cat(slash_store, sn_s("/HEAD")),
+                       sn_s("ref: refs/heads/main\n")));
+    effects.push(h_eff(0, sn_cat(slash_store, sn_s("/config")),
+                       sn_s("[core]\n")));
+    h_rule(w, h_root(), sn_none(), sn_s(""), 0, 0, sn_s(""), sn_s(""),
+           effects,
+           h_custom_store_args(slash_store, h_args("init|--quiet")));
+    let slash_idx: Str = sn_cat(slash_store,
+                                sn_s("/index.opencode-0-0"));
+    h_rule(w, h_repo(), sn_some(slash_idx), sn_s(""), 0, 0, sn_s(""),
+           sn_s(""), h_no_effects(),
+           h_custom_store_args(slash_store,
+               h_args("diff-files|--name-only|-z|--|:(literal).")));
+    h_rule(w, h_repo(), sn_some(slash_idx), sn_s(""), 0, 0, sn_s(""),
+           sn_s(""), h_no_effects(),
+           h_custom_store_args(slash_store,
+               h_args("ls-files|--others|--exclude-standard|-z|--|:(literal).")));
+    h_rule(w, h_repo(), sn_some(slash_idx), sn_s(""), 0, 0,
+           sn_cat(h_tree40(), sn_s("\n")), sn_s(""), h_no_effects(),
+           h_custom_store_args(slash_store, h_args("write-tree")));
+    let t: Sn = h_mk2(h_repo(), h_data(), sn_s("a/b"), true, true);
+    h_show_opt("capture", sn_capture(w, &t));
+    h_dump_all(w);
+}
+
+fn h_files_args(from: string, to: string) -> Vec<Str> {
+    let tail: Vec<Str> = h_args("diff|--name-only|--no-renames|-z");
+    tail.push(sn_s(from));
+    tail.push(sn_s(to));
+    return h_store_args(tail);
+}
+
+fn case_files(w: &SnWorld) {
+    h_case(w, "files");
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 0,
+              h_nul_join(h_strs("a.txt|b.log|c.txt")), sn_s(""),
+              h_no_effects(), h_files_args("tree1", "tree2"));
+    h_r_check_ignore(w, 0, h_nul_join(h_strs("b.log")),
+                     h_nul_join(h_strs("a.txt|b.log|c.txt")));
+    let t: Sn = h_mk();
+    h_show_files("files",
+                 sn_files(w, &t, sn_s("tree1"), sn_s("tree2")));
+    h_dump_all(w);
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+              h_files_args("tree1", "tree2"));
+    let t_2: Sn = h_mk();
+    h_show_files("files-empty",
+                 sn_files(w, &t_2, sn_s("tree1"), sn_s("tree2")));
+    h_dump_all(w);
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 128, sn_s(""),
+              sn_s("fatal: bad object treeX\n"), h_no_effects(),
+              h_files_args("treeX", "tree2"));
+    let t_3: Sn = h_mk();
+    h_show_files("files-error",
+                 sn_files(w, &t_3, sn_s("treeX"), sn_s("tree2")));
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 1, sn_s(""), sn_s("  \n"), h_no_effects(),
+              h_files_args("tree1", "tree2"));
+    let t_4: Sn = h_mk();
+    h_show_files("files-error-empty",
+                 sn_files(w, &t_4, sn_s("tree1"), sn_s("tree2")));
+    h_reset(w);
+    h_add_dir(w, h_repo());
+    h_r_discover(w, h_repo(), 128, sn_s(""),
+                 sn_s("fatal: not a git repository\n"));
+    let t_5: Sn = h_mk();
+    h_show_files("files-not-git",
+                 sn_files(w, &t_5, sn_s("tree1"), sn_s("tree2")));
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 0, h_nul_join(h_strs("a.txt|b.txt")),
+              sn_s(""), h_no_effects(), h_files_args("tree1", "tree2"));
+    h_r_check_ignore(w, 2, h_nul_join(h_strs("a.txt")),
+                     h_nul_join(h_strs("a.txt|b.txt")));
+    let t_6: Sn = h_mk();
+    h_show_files("files-ignore-code2",
+                 sn_files(w, &t_6, sn_s("tree1"), sn_s("tree2")));
+    h_dump_all(w);
+}
+
+fn h_diff_args(subcommand: Vec<Str>, paths: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sn_s("--literal-pathspecs"));
+    out.push(sn_s("--git-dir"));
+    out.push(h_store());
+    out.push(sn_s("--work-tree"));
+    out.push(h_repo());
+    out.push(sn_s("diff"));
+    let i: i64 = 0;
+    while i < len(subcommand) {
+        out.push(subcommand[i]);
+        i = i + 1;
+    }
+    out.push(sn_s("--no-renames"));
+    out.push(sn_s("tree1"));
+    out.push(sn_s("tree2"));
+    out.push(sn_s("--"));
+    i = 0;
+    while i < len(paths) {
+        out.push(paths[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_patch_args(context: i64, paths: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sn_s("--literal-pathspecs"));
+    out.push(sn_s("-c"));
+    out.push(sn_s("core.quotepath=false"));
+    out.push(sn_s("--git-dir"));
+    out.push(h_store());
+    out.push(sn_s("--work-tree"));
+    out.push(h_repo());
+    out.push(sn_s("diff"));
+    out.push(sn_s("--no-ext-diff"));
+    out.push(sn_cat(sn_s("--unified="), sn_int_str(context)));
+    out.push(sn_s("--no-renames"));
+    out.push(sn_s("tree1"));
+    out.push(sn_s("tree2"));
+    out.push(sn_s("--"));
+    let i: i64 = 0;
+    while i < len(paths) {
+        out.push(paths[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_no_paths() -> Vec<Str> { return Vec::new(); }
+
+fn case_diff_happy(w: &SnWorld) {
+    let empty_paths: Vec<Str> = Vec::new();
+    h_case(w, "diff-happy");
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let tab_name: Str = sn_cat3(sn_s("tab"), h_tab(), sn_s("name.txt"));
+    let names: Vec<Str> = h_strs("A|added.txt|D|deleted.txt|M|mod.txt|R100|renamed.txt|T|type.txt|M|bin.dat|M");
+    names.push(tab_name);
+    let names_tail: Vec<Str> = h_strs("M|ignored.log|M|nochunk.txt");
+    let ni: i64 = 0;
+    while ni < len(names_tail) {
+        names.push(names_tail[ni]);
+        ni = ni + 1;
+    }
+    h_r_store(w, sn_s(""), 0, h_nul_join(names), sn_s(""),
+              h_no_effects(),
+              h_diff_args(h_args("--name-status|-z"), h_no_paths()));
+    let stats: Vec<Str> = Vec::new();
+    stats.push(sn_cat3(sn_s("5"), h_tab(), sn_cat3(sn_s("0"), h_tab(), sn_s("added.txt"))));
+    stats.push(sn_cat3(sn_s("0"), h_tab(), sn_cat3(sn_s("7"), h_tab(), sn_s("deleted.txt"))));
+    stats.push(sn_cat3(sn_s("3"), h_tab(), sn_cat3(sn_s("2"), h_tab(), sn_s("mod.txt"))));
+    stats.push(sn_cat3(sn_s("1"), h_tab(), sn_cat3(sn_s("1"), h_tab(), sn_s("renamed.txt"))));
+    stats.push(sn_cat3(sn_s("-"), h_tab(), sn_cat3(sn_s("-"), h_tab(), sn_s("bin.dat"))));
+    stats.push(sn_cat3(sn_s("4"), h_tab(), sn_cat3(sn_s("4"), h_tab(), tab_name)));
+    stats.push(sn_cat3(sn_s("2"), h_tab(), sn_cat3(sn_s("2"), h_tab(), sn_s("ignored.log"))));
+    stats.push(sn_cat3(sn_s("9"), h_tab(), sn_cat3(sn_s("9"), h_tab(), sn_s("nochunk.txt"))));
+    stats.push(sn_s("badline"));
+    stats.push(sn_cat3(sn_s("1"), h_tab(), sn_s("2")));
+    h_r_store(w, sn_s(""), 0, h_nul_join(stats), sn_s(""),
+              h_no_effects(),
+              h_diff_args(h_args("--numstat|-z"), h_no_paths()));
+    let patch: Str = sn_s("diff --git a/added.txt b/added.txt\n--- /dev/null\n+++ b/added.txt\n@@ -0,0 +1 @@\n+new\n");
+    patch = sn_cat(patch, sn_s("diff --git a/deleted.txt b/deleted.txt\n--- a/deleted.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"));
+    patch = sn_cat(patch, sn_s("diff --git a/mod.txt b/mod.txt\n--- a/mod.txt\n+++ b/mod.txt\n@@ -1 +1 @@\n-a\n+b\n"));
+    patch = sn_cat(patch, sn_cat3(sn_s("diff --git a/renamed.txt b/renamed.txt\n--- a/renamed.txt\n+++ b/renamed.txt"), h_tab(), sn_s("2026\n@@\n")));
+    patch = sn_cat(patch, sn_s("diff --git a/type.txt b/type.txt\n--- oldname\n+++ newname\n@@\n"));
+    patch = sn_cat(patch, sn_s("diff --git a/bin.dat b/bin.dat\nBinary files a/bin.dat and b/bin.dat differ\n"));
+    patch = sn_cat(patch, sn_cat3(sn_s("diff --git a/tab"), h_tab(), sn_s("name.txt b/tab")));
+    patch = sn_cat(patch, sn_cat3(h_tab(), sn_s("name.txt\n--- a/tab"), h_tab()));
+    patch = sn_cat(patch, sn_cat3(sn_s("name.txt\n+++ b/tab"), h_tab(), sn_s("name.txt\n@@\n")));
+    patch = sn_cat(patch, sn_s("diff --git a/ignored.log b/ignored.log\n--- a/ignored.log\n+++ b/ignored.log\n@@\n"));
+    patch = sn_cat(patch, sn_s("diff --git a/orphan.txt b/orphan.txt\nBinary files differ\n"));
+    h_r_store(w, sn_s(""), 0, patch, sn_s(""), h_no_effects(),
+              h_patch_args(3, h_no_paths()));
+    let entry_files: Vec<Str> = h_strs("added.txt|deleted.txt|mod.txt|renamed.txt|type.txt|bin.dat");
+    entry_files.push(tab_name);
+    entry_files.push(sn_s("ignored.log"));
+    entry_files.push(sn_s("nochunk.txt"));
+    h_r_check_ignore(w, 0, h_nul_join(h_strs("ignored.log")),
+                     h_nul_join(entry_files));
+    let t: Sn = h_mk();
+    h_show_diff("diff", sn_diff(w, &t, sn_s("tree1"), sn_s("tree2"),
+                                false, 0, false, &empty_paths));
+    h_dump_all(w);
+}
+
+fn h_stat_line(additions: string, deletions: string,
+               file: string) -> Str {
+    return sn_cat3(sn_s(additions), h_tab(),
+                   sn_cat3(sn_s(deletions), h_tab(), sn_s(file)));
+}
+
+fn case_diff_numstat_parse(w: &SnWorld) {
+    let empty_paths: Vec<Str> = Vec::new();
+    h_case(w, "diff-numstat-parse");
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let files: Vec<Str> = h_strs("f1|f2|f3|f4|f5|f6|f7|f8|f9|f10");
+    let names: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        names.push(sn_s("M"));
+        names.push(files[i]);
+        i = i + 1;
+    }
+    h_r_store(w, sn_s(""), 0, h_nul_join(names), sn_s(""),
+              h_no_effects(),
+              h_diff_args(h_args("--name-status|-z"), h_no_paths()));
+    let stats: Vec<Str> = Vec::new();
+    stats.push(h_stat_line("0x10", "0b101", "f1"));
+    stats.push(h_stat_line("1_0", "+5", "f2"));
+    stats.push(h_stat_line("-3", "010", "f3"));
+    stats.push(h_stat_line(" 5", "5 ", "f4"));
+    stats.push(h_stat_line("4611686018427387904", "1", "f5"));
+    stats.push(h_stat_line("-4611686018427387904", "0x_1", "f6"));
+    stats.push(h_stat_line("-", "5", "f7"));
+    stats.push(h_stat_line("5", "-", "f8"));
+    stats.push(h_stat_line("0o17", "1__2", "f9"));
+    stats.push(h_stat_line("abc", "", "f10"));
+    h_r_store(w, sn_s(""), 0, h_nul_join(stats), sn_s(""),
+              h_no_effects(),
+              h_diff_args(h_args("--numstat|-z"), h_no_paths()));
+    h_r_store(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+              h_patch_args(3, h_no_paths()));
+    h_r_check_ignore(w, 0, sn_s(""), h_nul_join(files));
+    let t: Sn = h_mk();
+    h_show_diff("diff", sn_diff(w, &t, sn_s("tree1"), sn_s("tree2"),
+                                false, 0, false, &empty_paths));
+    h_dump_all(w);
+}
+
+fn case_diff_variants(w: &SnWorld) {
+    let empty_paths: Vec<Str> = Vec::new();
+    h_case(w, "diff-variants");
+    h_std_repo_files(w);
+    let t: Sn = h_mk();
+    h_show_diff("diff-paths-empty",
+                sn_diff(w, &t, sn_s("tree1"), sn_s("tree2"),
+                        false, 0, true, &empty_paths));
+    h_dump_log(w);
+    h_reset(w);
+    h_add_dir(w, h_repo());
+    h_r_discover(w, h_repo(), 128, sn_s(""),
+                 sn_s("fatal: not a git repository\n"));
+    let t_2: Sn = h_mk();
+    h_show_diff("diff-not-git",
+                sn_diff(w, &t_2, sn_s("tree1"), sn_s("tree2"),
+                        false, 0, false, &empty_paths));
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 128, sn_s(""), sn_s("fatal: bad tree\n"),
+              h_no_effects(),
+              h_diff_args(h_args("--name-status|-z"), h_no_paths()));
+    let t_3: Sn = h_mk();
+    h_show_diff("diff-error",
+                sn_diff(w, &t_3, sn_s("tree1"), sn_s("tree2"),
+                        false, 0, false, &empty_paths));
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 1, sn_s(""), sn_s(""), h_no_effects(),
+              h_diff_args(h_args("--name-status|-z"), h_no_paths()));
+    let t_4: Sn = h_mk();
+    h_show_diff("diff-error-empty",
+                sn_diff(w, &t_4, sn_s("tree1"), sn_s("tree2"),
+                        false, 0, false, &empty_paths));
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+              h_diff_args(h_args("--name-status|-z"), h_no_paths()));
+    let t_5: Sn = h_mk();
+    h_show_diff("diff-empty",
+                sn_diff(w, &t_5, sn_s("tree1"), sn_s("tree2"),
+                        false, 0, false, &empty_paths));
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 0, h_nul_join(h_strs("M|a.txt|Dangling")),
+              sn_s(""), h_no_effects(),
+              h_diff_args(h_args("--name-status|-z"), h_no_paths()));
+    h_r_store(w, sn_s(""), 1, sn_s(""), sn_s(""), h_no_effects(),
+              h_diff_args(h_args("--numstat|-z"), h_no_paths()));
+    h_r_store(w, sn_s(""), 1, sn_s(""), sn_s(""), h_no_effects(),
+              h_patch_args(3, h_no_paths()));
+    h_r_check_ignore(w, 0, sn_s(""), h_nul_join(h_strs("a.txt")));
+    let t_6: Sn = h_mk();
+    h_show_diff("diff-odd-parts",
+                sn_diff(w, &t_6, sn_s("tree1"), sn_s("tree2"),
+                        false, 0, false, &empty_paths));
+    h_dump_all(w);
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let paths: Vec<Str> = h_strs("x.txt|a b.txt");
+    h_r_store(w, sn_s(""), 0, h_nul_join(h_strs("M|x.txt")), sn_s(""),
+              h_no_effects(),
+              h_diff_args(h_args("--name-status|-z"), paths));
+    let stats: Vec<Str> = Vec::new();
+    stats.push(h_stat_line("1", "1", "x.txt"));
+    h_r_store(w, sn_s(""), 0, h_nul_join(stats), sn_s(""),
+              h_no_effects(),
+              h_diff_args(h_args("--numstat|-z"), paths));
+    h_r_store(w, sn_s(""), 0,
+              sn_s("diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@\n"),
+              sn_s(""), h_no_effects(), h_patch_args(0, paths));
+    h_r_check_ignore(w, 0, sn_s(""), h_nul_join(h_strs("x.txt")));
+    let t_7: Sn = h_mk();
+    h_show_diff("diff-paths-context0",
+                sn_diff(w, &t_7, sn_s("tree1"), sn_s("tree2"),
+                        true, 0, true, &paths));
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 0, h_nul_join(h_strs("M|x.txt")), sn_s(""),
+              h_no_effects(),
+              h_diff_args(h_args("--name-status|-z"), h_no_paths()));
+    let stats_2: Vec<Str> = Vec::new();
+    stats_2.push(h_stat_line("1", "1", "x.txt"));
+    h_r_store(w, sn_s(""), 0, h_nul_join(stats_2), sn_s(""),
+              h_no_effects(),
+              h_diff_args(h_args("--numstat|-z"), h_no_paths()));
+    h_r_store(w, sn_s(""), 0,
+              sn_s("diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@\n"),
+              sn_s(""), h_no_effects(), h_patch_args(7, h_no_paths()));
+    h_r_check_ignore(w, 0, sn_s(""), h_nul_join(h_strs("x.txt")));
+    let t_8: Sn = h_mk();
+    h_show_diff("diff-context7",
+                sn_diff(w, &t_8, sn_s("tree1"), sn_s("tree2"),
+                        true, 7, false, &empty_paths));
+    h_dump_all(w);
+}
+
+fn h_repeat(text: Str, count: i64) -> Str {
+    let out: Str = sn_s("");
+    let chunk: Str = text;
+    let n: i64 = count;
+    while n > 0 {
+        if n % 2 == 1 { out = sn_cat(out, chunk); };
+        n = n / 2;
+        if n > 0 { chunk = sn_cat(chunk, chunk); };
+    }
+    return out;
+}
+
+fn h_big_chunk(file: string, total: i64) -> Str {
+    let name: Str = sn_s(file);
+    let header: Str = sn_cat3(
+        sn_cat3(sn_s("diff --git a/"), name, sn_s(" b/")),
+        name,
+        sn_cat3(sn_s("\n--- a/"), name,
+                sn_cat3(sn_s("\n+++ b/"), name, sn_s("\n"))));
+    return sn_cat3(header,
+                   h_repeat(sn_s("x"),
+                            total - sn_len(header) - 1),
+                   sn_s("\n"));
+}
+
+fn case_diff_budget(w: &SnWorld) {
+    let empty_paths: Vec<Str> = Vec::new();
+    h_case(w, "diff-budget");
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 0,
+              h_nul_join(h_strs("M|big1|M|big2|M|small")), sn_s(""),
+              h_no_effects(),
+              h_diff_args(h_args("--name-status|-z"), h_no_paths()));
+    let stats: Vec<Str> = Vec::new();
+    stats.push(h_stat_line("1", "1", "big1"));
+    stats.push(h_stat_line("1", "1", "big2"));
+    stats.push(h_stat_line("1", "1", "small"));
+    h_r_store(w, sn_s(""), 0, h_nul_join(stats), sn_s(""),
+              h_no_effects(),
+              h_diff_args(h_args("--numstat|-z"), h_no_paths()));
+    let patch: Str = sn_cat3(h_big_chunk("big1", 6000000),
+                             h_big_chunk("big2", 6000000),
+                             h_big_chunk("small", 100));
+    h_r_store(w, sn_s(""), 0, patch, sn_s(""), h_no_effects(),
+              h_patch_args(3, h_no_paths()));
+    h_r_check_ignore(w, 0, sn_s(""),
+                     h_nul_join(h_strs("big1|big2|small")));
+    let t: Sn = h_mk();
+    h_show_diff("diff", sn_diff(w, &t, sn_s("tree1"), sn_s("tree2"),
+                                false, 0, false, &empty_paths));
+    h_dump_log(w);
+    h_pint("counter", w.counter);
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 0, h_nul_join(h_strs("M|exact|M|tiny")),
+              sn_s(""), h_no_effects(),
+              h_diff_args(h_args("--name-status|-z"), h_no_paths()));
+    let stats_2: Vec<Str> = Vec::new();
+    stats_2.push(h_stat_line("1", "1", "exact"));
+    stats_2.push(h_stat_line("1", "1", "tiny"));
+    h_r_store(w, sn_s(""), 0, h_nul_join(stats_2), sn_s(""),
+              h_no_effects(),
+              h_diff_args(h_args("--numstat|-z"), h_no_paths()));
+    let patch_2: Str = sn_cat(h_big_chunk("exact", 10000000),
+                            h_big_chunk("tiny", 60));
+    h_r_store(w, sn_s(""), 0, patch_2, sn_s(""), h_no_effects(),
+              h_patch_args(3, h_no_paths()));
+    h_r_check_ignore(w, 0, sn_s(""),
+                     h_nul_join(h_strs("exact|tiny")));
+    let t_2: Sn = h_mk();
+    h_show_diff("diff-exact",
+                sn_diff(w, &t_2, sn_s("tree1"), sn_s("tree2"),
+                        false, 0, false, &empty_paths));
+    h_dump_log(w);
+    h_pint("counter", w.counter);
+}
+
+fn h_pair(path: Str, tree: string) -> SnPair {
+    return SnPair { path: path, tree: sn_s(tree) };
+}
+
+fn case_restore_happy(w: &SnWorld) {
+    h_case(w, "restore-happy");
+    h_std_repo_files(w);
+    h_add_file(w, sn_cat(h_repo(), sn_s("/keep.txt")),
+               sn_s("current keep\n"));
+    h_add_file(w, sn_cat(h_repo(), sn_s("/gone.txt")),
+               sn_s("to remove\n"));
+    h_add_dir(w, sn_cat(h_repo(), sn_s("/dirtree/nested")));
+    h_add_file(w, sn_cat(h_repo(), sn_s("/dirtree/nested/deep.txt")),
+               sn_s("deep\n"));
+    h_add_link(w, sn_cat(h_repo(), sn_s("/linkgone")),
+               sn_s("keep.txt"));
+    h_add_file(w, sn_cat(h_repo(), sn_s("/other.txt")),
+               sn_s("current other\n"));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let records: Vec<Str> = Vec::new();
+    records.push(sn_cat3(sn_s("100644 blob aaa"), h_tab(),
+                         sn_s("other.txt")));
+    records.push(sn_s("record-without-tab"));
+    h_r_store(w, sn_s(""), 0, h_nul_join(records), sn_s(""),
+              h_no_effects(),
+              h_store_args(h_args("ls-tree|-z|treeB|--|:(literal)linkgone|:(literal)other.txt")));
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(0, sn_cat(h_repo(), sn_s("/other.txt")),
+                       sn_s("restored other\n")));
+    h_r_store_env(w, h_nul_join(h_strs(":(literal)other.txt")), 0,
+                  sn_s(""), sn_s(""), effects,
+                  h_store_args(h_args("checkout|treeB|--pathspec-from-file=-|--pathspec-file-nul")));
+    let records_2: Vec<Str> = Vec::new();
+    records_2.push(sn_cat3(sn_s("100644 blob bbb"), h_tab(),
+                         sn_s("keep.txt")));
+    h_r_store(w, sn_s(""), 0, h_nul_join(records_2), sn_s(""),
+              h_no_effects(),
+              h_store_args(h_args("ls-tree|-z|treeA|--|:(literal)dirtree|:(literal)gone.txt|:(literal)keep.txt")));
+    let effects_2: Vec<SnEffect> = Vec::new();
+    effects_2.push(h_eff(0, sn_cat(h_repo(), sn_s("/keep.txt")),
+                       sn_s("restored keep\n")));
+    h_r_store_env(w, h_nul_join(h_strs(":(literal)keep.txt")), 0,
+                  sn_s(""), sn_s(""), effects_2,
+                  h_store_args(h_args("checkout|treeA|--pathspec-from-file=-|--pathspec-file-nul")));
+    let t: Sn = h_mk();
+    let files_map: Vec<SnPair> = Vec::new();
+    files_map.push(h_pair(sn_s("keep.txt"), "treeA"));
+    files_map.push(h_pair(sn_s("other.txt"), "treeB"));
+    files_map.push(h_pair(sn_s("gone.txt"), "treeA"));
+    files_map.push(h_pair(sn_s("dirtree"), "treeA"));
+    files_map.push(h_pair(sn_s("linkgone"), "treeB"));
+    h_show_unit("restore", sn_restore(w, &t, &files_map));
+    h_dump_all(w);
+}
+
+fn case_restore_escape(w: &SnWorld) {
+    h_case(w, "restore-escape");
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let t: Sn = h_mk();
+    let files_map: Vec<SnPair> = Vec::new();
+    files_map.push(h_pair(sn_s("../evil.txt"), "treeA"));
+    h_show_unit("escape-dotdot", sn_restore(w, &t, &files_map));
+    let files_map_2: Vec<SnPair> = Vec::new();
+    files_map_2.push(h_pair(sn_s("/etc/passwd"), "treeA"));
+    h_show_unit("escape-absolute", sn_restore(w, &t, &files_map_2));
+    let files_map_3: Vec<SnPair> = Vec::new();
+    files_map_3.push(h_pair(sn_s("a/../../evil.txt"), "treeA"));
+    h_show_unit("escape-nested", sn_restore(w, &t, &files_map_3));
+    let files_map_4: Vec<SnPair> = Vec::new();
+    files_map_4.push(h_pair(sn_s("sub/../../evil.txt"), "treeA"));
+    h_show_unit("escape-sub", sn_restore(w, &t, &files_map_4));
+    let files_map_5: Vec<SnPair> = Vec::new();
+    files_map_5.push(h_pair(sn_cat(h_root(), sn_s("/repo2/evil.txt")),
+                          "treeA"));
+    h_show_unit("escape-sibling", sn_restore(w, &t, &files_map_5));
+    let files_map_6: Vec<SnPair> = Vec::new();
+    files_map_6.push(h_pair(sn_s("/../tmp/snap_oracle/repo/x.txt"),
+                          "treeA"));
+    h_show_unit("escape-weird", sn_restore(w, &t, &files_map_6));
+    h_dump_log(w);
+    h_reset(w);
+    h_std_repo_files(w);
+    h_add_file(w, sn_cat(h_repo(), sn_s("/b.txt")), sn_s("bee\n"));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+              h_store_args(h_args("ls-tree|-z|treeA|--|:(literal)a/../b.txt")));
+    let t_2: Sn = h_mk();
+    let files_map_7: Vec<SnPair> = Vec::new();
+    files_map_7.push(h_pair(sn_s("a/../b.txt"), "treeA"));
+    h_show_unit("restore-normalized-inside",
+                sn_restore(w, &t_2, &files_map_7));
+    h_dump_all(w);
+    h_reset(w);
+    h_std_repo_files(w);
+    h_add_file(w, sn_cat(h_repo(), sn_s("/abs.txt")), sn_s("abs\n"));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let ls_args: Vec<Str> = h_args("ls-tree|-z|treeA|--");
+    ls_args.push(sn_cat(sn_s(":(literal)"),
+                        sn_cat(h_repo(), sn_s("/abs.txt"))));
+    h_r_store(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+              h_store_args(ls_args));
+    let t_3: Sn = h_mk();
+    let files_map_8: Vec<SnPair> = Vec::new();
+    files_map_8.push(h_pair(sn_cat(h_repo(), sn_s("/abs.txt")),
+                          "treeA"));
+    h_show_unit("restore-absolute-inside",
+                sn_restore(w, &t_3, &files_map_8));
+    h_dump_all(w);
+}
+
+fn case_restore_empty_path(w: &SnWorld) {
+    h_case(w, "restore-empty-path");
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+              h_store_args(h_args("ls-tree|-z|treeA|--|:(literal)")));
+    let t: Sn = h_mk();
+    let files_map: Vec<SnPair> = Vec::new();
+    files_map.push(h_pair(sn_s(""), "treeA"));
+    h_show_unit("restore", sn_restore(w, &t, &files_map));
+    h_dump_all(w);
+}
+
+fn case_restore_dot_paths(w: &SnWorld) {
+    h_case(w, "restore-dot-paths");
+    h_std_repo_files(w);
+    h_add_file(w, sn_cat(h_repo(), sn_s("/keep.txt")), sn_s("keep\n"));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+              h_store_args(h_args("ls-tree|-z|treeA|--|:(literal).")));
+    let t: Sn = h_mk();
+    let files_map: Vec<SnPair> = Vec::new();
+    files_map.push(h_pair(sn_s("."), "treeA"));
+    h_show_unit("restore-dot", sn_restore(w, &t, &files_map));
+    h_dump_all(w);
+}
+
+fn case_restore_failures(w: &SnWorld) {
+    h_case(w, "restore-failures");
+    h_std_repo_files(w);
+    let t: Sn = h_mk2(h_repo(), h_data(), sn_s("proj1"), true, false);
+    let files_map: Vec<SnPair> = Vec::new();
+    files_map.push(h_pair(sn_s("a.txt"), "treeA"));
+    h_show_unit("restore-disabled", sn_restore(w, &t, &files_map));
+    let t_2: Sn = h_mk();
+    sn_transform(&t_2, 0);
+    h_show_unit("restore-transform-off", sn_restore(w, &t_2, &files_map));
+    h_reset(w);
+    h_add_dir(w, h_repo());
+    h_r_discover(w, h_repo(), 128, sn_s(""),
+                 sn_s("fatal: not a git repository\n"));
+    let t_3: Sn = h_mk();
+    h_show_unit("restore-not-git", sn_restore(w, &t_3, &files_map));
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 128, sn_s(""), sn_s("fatal: bad tree\n"),
+              h_no_effects(),
+              h_store_args(h_args("ls-tree|-z|treeX|--|:(literal)a.txt")));
+    let t_4: Sn = h_mk();
+    let files_map_x: Vec<SnPair> = Vec::new();
+    files_map_x.push(h_pair(sn_s("a.txt"), "treeX"));
+    h_show_unit("restore-ls-tree-error",
+                sn_restore(w, &t_4, &files_map_x));
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_r_store(w, sn_s(""), 1, sn_s(""), sn_s(""), h_no_effects(),
+              h_store_args(h_args("ls-tree|-z|treeX|--|:(literal)a.txt")));
+    let t_5: Sn = h_mk();
+    h_show_unit("restore-ls-tree-empty",
+                sn_restore(w, &t_5, &files_map_x));
+    h_reset(w);
+    h_std_repo_files(w);
+    h_add_file(w, sn_cat(h_repo(), sn_s("/gone.txt")),
+               sn_s("still here\n"));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let records: Vec<Str> = Vec::new();
+    records.push(sn_cat3(sn_s("100644 blob aaa"), h_tab(),
+                         sn_s("keep.txt")));
+    h_r_store(w, sn_s(""), 0, h_nul_join(records), sn_s(""),
+              h_no_effects(),
+              h_store_args(h_args("ls-tree|-z|treeB|--|:(literal)gone.txt|:(literal)keep.txt")));
+    h_r_store_env(w, h_nul_join(h_strs(":(literal)keep.txt")), 1,
+                  sn_s(""), sn_s("error: checkout failed\n"),
+                  h_no_effects(),
+                  h_store_args(h_args("checkout|treeB|--pathspec-from-file=-|--pathspec-file-nul")));
+    let t_6: Sn = h_mk();
+    let files_map2: Vec<SnPair> = Vec::new();
+    files_map2.push(h_pair(sn_s("a.txt"), "treeA"));
+    files_map2.push(h_pair(sn_s("keep.txt"), "treeB"));
+    files_map2.push(h_pair(sn_s("gone.txt"), "treeB"));
+    h_show_unit("restore-checkout-error",
+                sn_restore(w, &t_6, &files_map2));
+    h_dump_all(w);
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let records_2: Vec<Str> = Vec::new();
+    records_2.push(sn_cat3(sn_s("100644 blob aaa"), h_tab(),
+                         sn_s("a.txt")));
+    h_r_store(w, sn_s(""), 0, h_nul_join(records_2), sn_s(""),
+              h_no_effects(),
+              h_store_args(h_args("ls-tree|-z|treeA|--|:(literal)a.txt")));
+    h_r_store_env(w, h_nul_join(h_strs(":(literal)a.txt")), 1,
+                  sn_s(""), sn_s(""), h_no_effects(),
+                  h_store_args(h_args("checkout|treeA|--pathspec-from-file=-|--pathspec-file-nul")));
+    let t_7: Sn = h_mk();
+    h_show_unit("restore-checkout-empty",
+                sn_restore(w, &t_7, &files_map));
+    h_dump_all(w);
+}
+
+fn case_restore_tab_path(w: &SnWorld) {
+    h_case(w, "restore-tab-path");
+    h_std_repo_files(w);
+    let tab_name: Str = sn_cat3(sn_s("tab"), h_tab(), sn_s("name.txt"));
+    h_add_file(w, sn_cat(h_repo(), sn_cat(sn_s("/"), tab_name)),
+               sn_s("current\n"));
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let records: Vec<Str> = Vec::new();
+    records.push(sn_cat3(sn_s("100644 blob aaa"), h_tab(), tab_name));
+    let ls_args: Vec<Str> = h_args("ls-tree|-z|treeA|--");
+    ls_args.push(sn_cat(sn_s(":(literal)"), tab_name));
+    h_r_store(w, sn_s(""), 0, h_nul_join(records), sn_s(""),
+              h_no_effects(), h_store_args(ls_args));
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(
+        0, sn_cat(h_repo(), sn_cat(sn_s("/"), tab_name)),
+        sn_s("restored\n")));
+    let stdin_items: Vec<Str> = Vec::new();
+    stdin_items.push(sn_cat(sn_s(":(literal)"), tab_name));
+    h_r_store_env(w, h_nul_join(stdin_items), 0, sn_s(""), sn_s(""),
+                  effects,
+                  h_store_args(h_args("checkout|treeA|--pathspec-from-file=-|--pathspec-file-nul")));
+    let t: Sn = h_mk();
+    let files_map: Vec<SnPair> = Vec::new();
+    files_map.push(h_pair(tab_name, "treeA"));
+    h_show_unit("restore", sn_restore(w, &t, &files_map));
+    h_dump_all(w);
+}
+
+fn case_host_git_missing(w: &SnWorld) {
+    h_case(w, "host-git-missing");
+    h_std_repo_files(w);
+    w.git_missing = true;
+    let t: Sn = h_mk();
+    h_show_opt("capture-git-missing", sn_capture(w, &t));
+    let t_2: Sn = h_mk();
+    h_show_files("files-git-missing",
+                 sn_files(w, &t_2, sn_s("tree1"), sn_s("tree2")));
+    h_dump_all(w);
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    let t_3: Sn = h_mk();
+    h_r_store(w, sn_s(""), 0, sn_s(""), sn_s(""), h_no_effects(),
+              h_files_args("tree1", "tree2"));
+    h_show_files("files-before",
+                 sn_files(w, &t_3, sn_s("tree1"), sn_s("tree2")));
+    w.git_missing = true;
+    h_show_files("files-cwd-git-missing",
+                 sn_files(w, &t_3, sn_s("tree1"), sn_s("tree2")));
+    h_dump_all(w);
+}
+
+fn case_host_cwd_missing(w: &SnWorld) {
+    h_case(w, "host-cwd-missing");
+    h_add_dir(w, h_repo());
+    let ghost: Str = sn_cat(h_root(), sn_s("/ghost"));
+    h_r_discover(w, h_repo(), 0,
+                 sn_cat(ghost, sn_s("\n.git\n.git\n")), sn_s(""));
+    let t: Sn = h_mk();
+    h_show_files("files-ghost",
+                 sn_files(w, &t, sn_s("tree1"), sn_s("tree2")));
+    h_dump_all(w);
+    h_reset(w);
+    let ghost_store: Str = sn_cat(
+        sn_s("/tmp/snap_oracle/data/snapshot/proj1/"),
+        sn_md5_hex(ghost));
+    h_r_discover(w, sn_cat(ghost, sn_s("/sub")), 0,
+                 sn_cat(ghost, sn_s("\n.git\n.git\n")), sn_s(""));
+    let effects: Vec<SnEffect> = Vec::new();
+    effects.push(h_eff(0, sn_cat(ghost_store, sn_s("/HEAD")),
+                       sn_s("ref: refs/heads/main\n")));
+    effects.push(h_eff(0, sn_cat(ghost_store, sn_s("/config")),
+                       sn_s("[core]\n")));
+    let init_args: Vec<Str> = Vec::new();
+    init_args.push(sn_s("--git-dir"));
+    init_args.push(ghost_store);
+    init_args.push(sn_s("--work-tree"));
+    init_args.push(ghost);
+    init_args.push(sn_s("init"));
+    init_args.push(sn_s("--quiet"));
+    h_rule(w, h_root(), sn_none(), sn_s(""), 0, 0, sn_s(""), sn_s(""),
+           effects, init_args);
+    let t_2: Sn = h_mk2(sn_cat(ghost, sn_s("/sub")), h_data(),
+                      sn_s("proj1"), true, true);
+    h_show_opt("capture-ghost-sub", sn_capture(w, &t_2));
+    h_dump_all(w);
+}
+
+fn case_host_signal(w: &SnWorld) {
+    h_case(w, "host-signal");
+    h_add_dir(w, h_repo());
+    let args: Vec<Str> = Vec::new();
+    args.push(sn_s("-C"));
+    args.push(h_repo());
+    args.push(sn_s("rev-parse"));
+    args.push(sn_s("--show-toplevel"));
+    args.push(sn_s("--git-dir"));
+    args.push(sn_s("--git-common-dir"));
+    h_rule(w, h_root(), sn_none(), sn_s(""), 0, 15, sn_s(""),
+           sn_s("terminated\n"), h_no_effects(), args);
+    let t: Sn = h_mk();
+    h_show_files("files-signal",
+                 sn_files(w, &t, sn_s("tree1"), sn_s("tree2")));
+    h_reset(w);
+    h_std_repo_files(w);
+    h_r_discover(w, h_repo(), 0, h_discover_out(), sn_s(""));
+    h_rule(w, h_repo(), sn_none(), sn_s(""), 0, 9, sn_s(""),
+           sn_s("killed\n"), h_no_effects(),
+           h_files_args("tree1", "tree2"));
+    let t_2: Sn = h_mk();
+    h_show_files("files-diff-signal",
+                 sn_files(w, &t_2, sn_s("tree1"), sn_s("tree2")));
+    h_dump_all(w);
+}
+
+fn main() {
+    let w: SnWorld = sn_world_new(h_root());
+    case_probes(&w);
+    case_enabled(&w);
+    case_too_broad(&w);
+    case_discover(&w);
+    case_capture_happy(&w);
+    case_capture_nonfresh(&w);
+    case_capture_subdir(&w);
+    case_capture_outside(&w);
+    case_capture_disabled(&w);
+    case_capture_init_fail(&w);
+    case_capture_config_variants(&w);
+    case_capture_list_failures(&w);
+    case_capture_filtering(&w);
+    case_capture_embedded_excluded(&w);
+    case_capture_update_failures(&w);
+    case_capture_write_failures(&w);
+    case_capture_write_tree(&w);
+    case_capture_check_ignore_code2(&w);
+    case_capture_store_index_dir(&w);
+    case_capture_relative_data(&w);
+    case_capture_symlink_directory(&w);
+    case_capture_project_slash(&w);
+    case_files(&w);
+    case_diff_happy(&w);
+    case_diff_numstat_parse(&w);
+    case_diff_variants(&w);
+    case_diff_budget(&w);
+    case_restore_happy(&w);
+    case_restore_escape(&w);
+    case_restore_empty_path(&w);
+    case_restore_dot_paths(&w);
+    case_restore_failures(&w);
+    case_restore_tab_path(&w);
+    case_host_git_missing(&w);
+    case_host_cwd_missing(&w);
+    case_host_signal(&w);
+}

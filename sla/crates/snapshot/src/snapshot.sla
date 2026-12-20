@@ -1,0 +1,2168 @@
+// Snapshot -- SLA port of lib/snapshot.ml (snapshot.ts +
+// git.ts tree capture/files/diff/restore: content-addressed
+// capture of the location-scoped filesystem state in a
+// separate snapshot git repository under
+// <data>/snapshot/<projectID>/<md5(worktree)>).
+//
+// Behavior-equivalent: same enable/transform semantics, same
+// too-broad guard, same git argv/stdin/env shapes, same
+// store setup (opencode.gitconfig include, alternates,
+// seeded index), same capture filtering (ignored / oversized
+// untracked / embedded .git), same files/diff parsing
+// (name-status, numstat, patch chunking, 10MB patch budget,
+// empty-patch fallback) and same restore grouping, escape
+// check and removal semantics.
+//
+// Host modeling (see GAPS.md AE4-snapshot-*):
+//   - The git subprocess is a scripted rule table on
+//     SnWorld (key = cwd|env|argv|stdin, code/stdout/stderr
+//     plus filesystem side effects); every call is logged.
+//     The oracle runs the real lib/snapshot.ml with a fake
+//     `git` first on PATH implementing the same rules over
+//     a real temp filesystem. git itself is the host; its
+//     own behavior (tree hashing, diff generation) is not
+//     reimplemented here.
+//   - The filesystem is a fact table on SnWorld: entries
+//     {path, kind, content, size, mtime} (kind 0=regular
+//     1=directory 2=symlink 3=other), a realpath map for
+//     symlink resolution, HOME, and structural failure
+//     facts (a path whose parent is a file fails the same
+//     way on both sides). The oracle uses real files.
+//   - Tool_edit.file_diff/status are mirrored locally as
+//     SnFileDiff (status 0=Added 1=Deleted 2=Modified, the
+//     TeStatus order of the tool_edit crate); rewire to
+//     tool_edit when the merge round joins the crates.
+//   - The module-global run counter lives on SnWorld and
+//     increments exactly where the original increments it
+//     (every run_git, capture index naming, restore
+//     checkout index naming); the wall clock is the
+//     injected now_ms. Both only surface in the temp index
+//     file name.
+//   - Transform editor closures are scripted codes
+//     (0=set false, 1=set true, 2=no-op, 3=set false then
+//     true, 4=set true then false); the oracle registers
+//     real closures with the same effects.
+//   - Options are has/value pairs; results are ok/error
+//     structs carrying SnError {operation, message}.
+
+@import "../../str_util/src/str_util.sla";
+@import "../../filename_util/src/filename_util.sla";
+
+// ---------- small helpers ----------
+
+fn sn_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn sn_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn sn_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn sn_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn sn_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn sn_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn sn_eq(a: Str, b: Str) -> bool {
+    return str_equal(a, b);
+}
+
+fn sn_eq_lit(a: Str, b: string) -> bool {
+    return str_equal(a, sn_s(b));
+}
+
+fn sn_int_str(v: i64) -> Str {
+    return sn_s(format("{}", v));
+}
+
+fn sn_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn sn_nul() -> Str {
+    return sn_byte_str(0);
+}
+
+// String.trim: ' ', '\t', '\n', '\r', '\012'.
+fn sn_is_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+fn sn_trim(s: Str) -> Str {
+    let start: i64 = 0;
+    while start < sn_len(s) && sn_is_trim_byte(sn_byte(s, start)) {
+        start = start + 1;
+    }
+    let stop: i64 = sn_len(s);
+    while stop > start && sn_is_trim_byte(sn_byte(s, stop - 1)) {
+        stop = stop - 1;
+    }
+    return sn_sub(s, start, stop - start);
+}
+
+// String.split_on_char.
+fn sn_split(sep: i64, text: Str) -> Vec<Str> {
+    return str_split_on_char(sep, text);
+}
+
+fn sn_join(items: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = sn_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = sn_cat(out, sep); };
+        out = sn_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sn_mem(items: &Vec<Str>, needle: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        if sn_eq(items[i], needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// String.index_opt.
+fn sn_index_opt(s: Str, c: i64) -> i64 {
+    let i: i64 = 0;
+    while i < sn_len(s) {
+        if sn_byte(s, i) == c { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn sn_starts_with(s: Str, prefix: Str) -> bool {
+    if sn_len(s) < sn_len(prefix) { return false; };
+    return sn_eq(sn_sub(s, 0, sn_len(prefix)), prefix);
+}
+
+// int_of_string_opt with exact OCaml grammar (sign, 0x/0o/0b
+// prefixes, underscores between digits, 63-bit range).
+// Returns has/value; overflow or bad grammar is has=false.
+struct SnIntOpt {
+    has: bool,
+    value: i64,
+}
+
+fn sn_digit_value(c: i64, base: i64) -> i64 {
+    let d: i64 = 0 - 1;
+    if c >= 48 && c <= 57 { d = c - 48; };
+    if c >= 97 && c <= 122 { d = c - 87; };
+    if c >= 65 && c <= 90 { d = c - 55; };
+    if d >= base { return 0 - 1; };
+    return d;
+}
+
+fn sn_int_of_string_opt(s: Str) -> SnIntOpt {
+    let none: SnIntOpt = SnIntOpt { has: false, value: 0 };
+    if sn_len(s) == 0 { return none; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    let first: i64 = sn_byte(s, 0);
+    if first == 43 || first == 45 {
+        neg = first == 45;
+        i = 1;
+        if i >= sn_len(s) { return none; };
+    };
+    let base: i64 = 10;
+    if i + 1 < sn_len(s) && sn_byte(s, i) == 48 {
+        let p: i64 = sn_byte(s, i + 1);
+        if p == 120 || p == 88 { base = 16; i = i + 2; };
+        if p == 111 || p == 79 { base = 8; i = i + 2; };
+        if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    if i >= sn_len(s) { return none; };
+    if sn_digit_value(sn_byte(s, i), base) < 0 { return none; };
+    let limit: i64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    let acc: i64 = 0;
+    let overflow: bool = false;
+    while i < sn_len(s) {
+        let b: i64 = sn_byte(s, i);
+        if b == 95 {
+            i = i + 1;
+        } else {
+            let d: i64 = sn_digit_value(b, base);
+            if d < 0 { return none; };
+            if !overflow {
+                if acc > (limit - d) / base { overflow = true; };
+                if !overflow { acc = acc * base + d; };
+            };
+            i = i + 1;
+        };
+    }
+    if overflow { return none; };
+    if neg { return SnIntOpt { has: true, value: 0 - acc }; };
+    return SnIntOpt { has: true, value: acc };
+}
+
+// ---------- Digest.string (MD5) + Digest.to_hex ----------
+// Pure-SLA RFC 1321, same construction as skill_discovery's
+// sd_md5_* (differentially pinned there and here).
+
+fn sn_md5_k(i: i64) -> i64 {
+    if i == 0 { return 3614090360; };
+    if i == 1 { return 3905402710; };
+    if i == 2 { return 606105819; };
+    if i == 3 { return 3250441966; };
+    if i == 4 { return 4118548399; };
+    if i == 5 { return 1200080426; };
+    if i == 6 { return 2821735955; };
+    if i == 7 { return 4249261313; };
+    if i == 8 { return 1770035416; };
+    if i == 9 { return 2336552879; };
+    if i == 10 { return 4294925233; };
+    if i == 11 { return 2304563134; };
+    if i == 12 { return 1804603682; };
+    if i == 13 { return 4254626195; };
+    if i == 14 { return 2792965006; };
+    if i == 15 { return 1236535329; };
+    if i == 16 { return 4129170786; };
+    if i == 17 { return 3225465664; };
+    if i == 18 { return 643717713; };
+    if i == 19 { return 3921069994; };
+    if i == 20 { return 3593408605; };
+    if i == 21 { return 38016083; };
+    if i == 22 { return 3634488961; };
+    if i == 23 { return 3889429448; };
+    if i == 24 { return 568446438; };
+    if i == 25 { return 3275163606; };
+    if i == 26 { return 4107603335; };
+    if i == 27 { return 1163531501; };
+    if i == 28 { return 2850285829; };
+    if i == 29 { return 4243563512; };
+    if i == 30 { return 1735328473; };
+    if i == 31 { return 2368359562; };
+    if i == 32 { return 4294588738; };
+    if i == 33 { return 2272392833; };
+    if i == 34 { return 1839030562; };
+    if i == 35 { return 4259657740; };
+    if i == 36 { return 2763975236; };
+    if i == 37 { return 1272893353; };
+    if i == 38 { return 4139469664; };
+    if i == 39 { return 3200236656; };
+    if i == 40 { return 681279174; };
+    if i == 41 { return 3936430074; };
+    if i == 42 { return 3572445317; };
+    if i == 43 { return 76029189; };
+    if i == 44 { return 3654602809; };
+    if i == 45 { return 3873151461; };
+    if i == 46 { return 530742520; };
+    if i == 47 { return 3299628645; };
+    if i == 48 { return 4096336452; };
+    if i == 49 { return 1126891415; };
+    if i == 50 { return 2878612391; };
+    if i == 51 { return 4237533241; };
+    if i == 52 { return 1700485571; };
+    if i == 53 { return 2399980690; };
+    if i == 54 { return 4293915773; };
+    if i == 55 { return 2240044497; };
+    if i == 56 { return 1873313359; };
+    if i == 57 { return 4264355552; };
+    if i == 58 { return 2734768916; };
+    if i == 59 { return 1309151649; };
+    if i == 60 { return 4149444226; };
+    if i == 61 { return 3174756917; };
+    if i == 62 { return 718787259; };
+    return 3951481745;
+}
+
+fn sn_md5_s(i: i64) -> i64 {
+    let r: i64 = i / 16;
+    let m: i64 = i % 4;
+    if r == 0 {
+        if m == 0 { return 7; };
+        if m == 1 { return 12; };
+        if m == 2 { return 17; };
+        return 22;
+    };
+    if r == 1 {
+        if m == 0 { return 5; };
+        if m == 1 { return 9; };
+        if m == 2 { return 14; };
+        return 20;
+    };
+    if r == 2 {
+        if m == 0 { return 4; };
+        if m == 1 { return 11; };
+        if m == 2 { return 16; };
+        return 23;
+    };
+    if m == 0 { return 6; };
+    if m == 1 { return 10; };
+    if m == 2 { return 15; };
+    return 21;
+}
+
+fn sn_md5_f(i: i64, x: i64, y: i64, z: i64) -> i64 {
+    let mask: i64 = 4294967295;
+    if i < 16 { return ((x & y) | ((x ^ mask) & z)) & mask; };
+    if i < 32 { return ((x & z) | (y & (z ^ mask))) & mask; };
+    if i < 48 { return (x ^ y ^ z) & mask; };
+    return (y ^ (x | (z ^ mask))) & mask;
+}
+
+fn sn_md5_g(i: i64) -> i64 {
+    if i < 16 { return i; };
+    if i < 32 { return (5 * i + 1) % 16; };
+    if i < 48 { return (3 * i + 5) % 16; };
+    return (7 * i) % 16;
+}
+
+fn sn_rotl32(x: i64, n: i64) -> i64 {
+    let mask: i64 = 4294967295;
+    let v: i64 = x & mask;
+    return ((v << n) | (v >> (32 - n))) & mask;
+}
+
+fn sn_md5_word(bytes: &Vec<i64>, block: i64, j: i64) -> i64 {
+    let at: i64 = block * 64 + j * 4;
+    let w: i64 = bytes[at];
+    w = w | (bytes[at + 1] << 8);
+    w = w | (bytes[at + 2] << 16);
+    w = w | (bytes[at + 3] << 24);
+    return w & 4294967295;
+}
+
+struct SnMd5State {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+fn sn_md5_block(st: SnMd5State, bytes: &Vec<i64>, block: i64) -> SnMd5State {
+    let mask: i64 = 4294967295;
+    let a: i64 = st.a;
+    let b: i64 = st.b;
+    let c: i64 = st.c;
+    let d: i64 = st.d;
+    let i: i64 = 0;
+    while i < 64 {
+        let f: i64 = sn_md5_f(i, b, c, d);
+        let sum: i64 = (a + f + sn_md5_k(i)
+            + sn_md5_word(bytes, block, sn_md5_g(i))) & mask;
+        let tmp: i64 = d;
+        d = c;
+        c = b;
+        b = (b + sn_rotl32(sum, sn_md5_s(i))) & mask;
+        a = tmp;
+        i = i + 1;
+    }
+    return SnMd5State {
+        a: (st.a + a) & mask,
+        b: (st.b + b) & mask,
+        c: (st.c + c) & mask,
+        d: (st.d + d) & mask,
+    };
+}
+
+fn sn_md5_hex(text: Str) -> Str {
+    let bytes: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < sn_len(text) {
+        bytes.push(sn_byte(text, i));
+        i = i + 1;
+    }
+    let bitlen: i64 = sn_len(text) * 8;
+    bytes.push(128);
+    while len(bytes) % 64 != 56 {
+        bytes.push(0);
+    }
+    let k: i64 = 0;
+    while k < 8 {
+        bytes.push((bitlen >> (k * 8)) & 255);
+        k = k + 1;
+    }
+    let st: SnMd5State = SnMd5State {
+        a: 1732584193, b: 4023233417, c: 2562383102, d: 271733878 };
+    let blocks: i64 = len(bytes) / 64;
+    let blk: i64 = 0;
+    while blk < blocks {
+        st = sn_md5_block(st, &bytes, blk);
+        blk = blk + 1;
+    }
+    let hex: Str = sn_s("0123456789abcdef");
+    let out: Str = sn_s("");
+    let words: Vec<i64> = Vec::new();
+    words.push(st.a);
+    words.push(st.b);
+    words.push(st.c);
+    words.push(st.d);
+    let wi: i64 = 0;
+    while wi < 4 {
+        let w: i64 = words[wi];
+        let bi: i64 = 0;
+        while bi < 4 {
+            let byte: i64 = (w >> (bi * 8)) & 255;
+            out = sn_cat(out, sn_sub(hex, byte / 16, 1));
+            out = sn_cat(out, sn_sub(hex, byte % 16, 1));
+            bi = bi + 1;
+        }
+        wi = wi + 1;
+    }
+    return out;
+}
+
+// ---------- public types ----------
+
+struct SnError {
+    operation: Str,
+    message: Str,
+}
+
+fn sn_error(operation: Str, message: Str) -> SnError {
+    return SnError { operation: operation, message: message };
+}
+
+struct SnStrOpt {
+    has: bool,
+    value: Str,
+}
+
+fn sn_none() -> SnStrOpt {
+    return SnStrOpt { has: false, value: sn_s("") };
+}
+
+fn sn_some(value: Str) -> SnStrOpt {
+    return SnStrOpt { has: true, value: value };
+}
+
+// Tool_edit.file_diff mirror; status 0=Added 1=Deleted
+// 2=Modified.
+struct SnFileDiff {
+    file: Str,
+    patch: Str,
+    additions: i64,
+    deletions: i64,
+    status: i64,
+}
+
+struct SnFilesRes {
+    ok: bool,
+    files: Vec<Str>,
+    error: SnError,
+}
+
+struct SnDiffRes {
+    ok: bool,
+    diffs: Vec<SnFileDiff>,
+    error: SnError,
+}
+
+struct SnUnitRes {
+    ok: bool,
+    error: SnError,
+}
+
+// ---------- host world ----------
+
+// Filesystem entry. kind: 0=regular 1=directory 2=symlink
+// (content is the target) 3=other. size -1 means the content
+// length (regular files); an explicit size models a sparse
+// file. mtime is seconds since the epoch.
+struct SnFsEntry {
+    path: Str,
+    kind: i64,
+    content: Str,
+    size: i64,
+    mtime: i64,
+}
+
+// Git side effect. kind: 0=write file 1=mkdir -p
+// 2=remove recursive 3=append file. The path
+// "$GIT_INDEX_FILE" substitutes the call's index env value.
+struct SnEffect {
+    kind: i64,
+    path: Str,
+    content: Str,
+}
+
+struct SnGitRule {
+    key: Str,
+    code: i64,
+    signal: i64,
+    stdout: Str,
+    stderr: Str,
+    effects: Vec<SnEffect>,
+}
+
+struct SnGitRes {
+    code: i64,
+    stdout: Str,
+    stderr: Str,
+}
+
+struct SnWorld {
+    home_has: bool,
+    home: Str,
+    process_cwd: Str,
+    now_ms: i64,
+    counter: i64,
+    git_missing: bool,
+    entries: Vec<SnFsEntry>,
+    rp_from: Vec<Str>,
+    rp_to: Vec<Str>,
+    rules: Vec<SnGitRule>,
+    git_log: Vec<Str>,
+}
+
+fn sn_world_new(process_cwd: Str) -> SnWorld {
+    return SnWorld {
+        home_has: false,
+        home: sn_s(""),
+        process_cwd: process_cwd,
+        now_ms: 1700000000000,
+        counter: 0,
+        git_missing: false,
+        entries: Vec::new(),
+        rp_from: Vec::new(),
+        rp_to: Vec::new(),
+        rules: Vec::new(),
+        git_log: Vec::new(),
+    };
+}
+
+// ---------- filesystem model ----------
+
+fn sn_is_relative(path: Str) -> bool {
+    return sn_len(path) == 0 || sn_byte(path, 0) != 47;
+}
+
+// Resolve against the process cwd and lexically normalize
+// "." / ".." / duplicate slashes, the way the real
+// filesystem resolves the path for the entry table. A ".."
+// whose preceding component does not exist as a directory
+// fails resolution on a real filesystem (ENOENT/ENOTDIR),
+// modeled by a NUL-prefixed sentinel that matches no
+// entry; the empty path likewise resolves nowhere.
+// Realpath-map entries substitute proper path prefixes
+// (symlinked directory components).
+fn sn_fs_resolve(w: &SnWorld, path: Str) -> Str {
+    if sn_len(path) == 0 {
+        return sn_cat(sn_nul(), path);
+    };
+    let absolute: Str = path;
+    if sn_is_relative(path) {
+        absolute = filename_concat(w.process_cwd, path);
+    };
+    let raw: Vec<Str> = sn_split(47, absolute);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw) {
+        let part: Str = raw[i];
+        if sn_len(part) == 0 || sn_eq_lit(part, ".") {
+            // skip
+        } else if sn_eq_lit(part, "..") {
+            if len(parts) > 0 {
+                let prefix: Str = sn_cat(
+                    sn_s("/"), sn_join(&parts, sn_s("/")));
+                let idx: i64 = sn_fs_follow(w, prefix);
+                if idx < 0 || w.entries[idx].kind != 1 {
+                    return sn_cat(sn_nul(), path);
+                };
+                let popped: Vec<Str> = Vec::new();
+                let j: i64 = 0;
+                while j + 1 < len(parts) {
+                    popped.push(parts[j]);
+                    j = j + 1;
+                }
+                parts = popped;
+            };
+        } else {
+            parts.push(part);
+        };
+        i = i + 1;
+    }
+    let resolved: Str = sn_s("/");
+    if len(parts) > 0 {
+        resolved = sn_cat(sn_s("/"), sn_join(&parts, sn_s("/")));
+    };
+    let r: i64 = 0;
+    while r < len(w.rp_from) {
+        let from: Str = w.rp_from[r];
+        if sn_starts_with(resolved, sn_cat(from, sn_s("/"))) {
+            return sn_cat(
+                w.rp_to[r],
+                sn_sub(resolved, sn_len(from),
+                       sn_len(resolved) - sn_len(from)));
+        };
+        r = r + 1;
+    }
+    return resolved;
+}
+
+fn sn_fs_find(w: &SnWorld, resolved: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(w.entries) {
+        if sn_eq(w.entries[i].path, resolved) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Follow symlinks (content is the target, relative targets
+// resolve against the link's directory). Returns the final
+// entry index or -1.
+fn sn_fs_follow(w: &SnWorld, resolved: Str) -> i64 {
+    let cur: Str = resolved;
+    let hops: i64 = 0;
+    while hops < 40 {
+        let idx: i64 = sn_fs_find(w, cur);
+        if idx < 0 { return 0 - 1; };
+        if w.entries[idx].kind != 2 { return idx; };
+        let target: Str = w.entries[idx].content;
+        if sn_is_relative(target) {
+            cur = filename_concat(filename_dirname(cur), target);
+        } else {
+            cur = target;
+        };
+        hops = hops + 1;
+    }
+    return 0 - 1;
+}
+
+// Sys.file_exists (stat-based).
+fn sn_fs_exists(w: &SnWorld, path: Str) -> bool {
+    let resolved: Str = sn_fs_resolve(w, path);
+    if sn_eq_lit(resolved, "/") { return true; };
+    return sn_fs_follow(w, resolved) >= 0;
+}
+
+fn sn_fs_is_dir(w: &SnWorld, path: Str) -> bool {
+    let resolved: Str = sn_fs_resolve(w, path);
+    if sn_eq_lit(resolved, "/") { return true; };
+    let idx: i64 = sn_fs_follow(w, resolved);
+    return idx >= 0 && w.entries[idx].kind == 1;
+}
+
+struct SnStat {
+    ok: bool,
+    kind: i64,
+    size: i64,
+    mtime: i64,
+}
+
+fn sn_fs_stat(w: &SnWorld, path: Str) -> SnStat {
+    let bad: SnStat = SnStat { ok: false, kind: 3, size: 0, mtime: 0 };
+    let resolved: Str = sn_fs_resolve(w, path);
+    if sn_eq_lit(resolved, "/") {
+        return SnStat { ok: true, kind: 1, size: 0, mtime: 0 };
+    };
+    let idx: i64 = sn_fs_follow(w, resolved);
+    if idx < 0 { return bad; };
+    let entry: SnFsEntry = w.entries[idx];
+    let size: i64 = entry.size;
+    if size < 0 { size = sn_len(entry.content); };
+    return SnStat { ok: true, kind: entry.kind, size: size,
+                    mtime: entry.mtime };
+}
+
+// Unix.lstat kind, or -1 when absent.
+fn sn_fs_lstat_kind(w: &SnWorld, path: Str) -> i64 {
+    let resolved: Str = sn_fs_resolve(w, path);
+    if sn_eq_lit(resolved, "/") { return 1; };
+    let idx: i64 = sn_fs_find(w, resolved);
+    if idx < 0 { return 0 - 1; };
+    return w.entries[idx].kind;
+}
+
+fn sn_fs_read(w: &SnWorld, path: Str) -> SnStrOpt {
+    let resolved: Str = sn_fs_resolve(w, path);
+    let idx: i64 = sn_fs_follow(w, resolved);
+    if idx < 0 { return sn_none(); };
+    if w.entries[idx].kind != 0 { return sn_none(); };
+    return sn_some(w.entries[idx].content);
+}
+
+fn sn_fs_parent_ok(w: &SnWorld, resolved: Str) -> bool {
+    let parent: Str = filename_dirname(resolved);
+    return sn_fs_is_dir(w, parent);
+}
+
+fn sn_fs_write(w: &SnWorld, path: Str, content: Str) -> bool {
+    let resolved: Str = sn_fs_resolve(w, path);
+    if !sn_fs_parent_ok(w, resolved) { return false; };
+    let idx: i64 = sn_fs_follow(w, resolved);
+    if idx >= 0 {
+        if w.entries[idx].kind != 0 { return false; };
+        let entry: SnFsEntry = w.entries[idx];
+        entry.content = content;
+        entry.size = 0 - 1;
+        entry.mtime = w.now_ms / 1000;
+        w.entries[idx] = entry;
+        return true;
+    };
+    if sn_fs_find(w, resolved) >= 0 {
+        // Broken symlink: open follows and creates the target.
+        let link_idx: i64 = sn_fs_find(w, resolved);
+        let target: Str = w.entries[link_idx].content;
+        let target_path: Str = target;
+        if sn_is_relative(target) {
+            target_path = filename_concat(filename_dirname(resolved),
+                                          target);
+        };
+        return sn_fs_write(w, target_path, content);
+    };
+    w.entries.push(SnFsEntry {
+        path: resolved, kind: 0, content: content, size: 0 - 1,
+        mtime: w.now_ms / 1000 });
+    return true;
+}
+
+fn sn_fs_append(w: &SnWorld, path: Str, content: Str) -> bool {
+    let resolved: Str = sn_fs_resolve(w, path);
+    let idx: i64 = sn_fs_follow(w, resolved);
+    if idx < 0 { return false; };
+    if w.entries[idx].kind != 0 { return false; };
+    let entry: SnFsEntry = w.entries[idx];
+    entry.content = sn_cat(entry.content, content);
+    entry.size = 0 - 1;
+    entry.mtime = w.now_ms / 1000;
+    w.entries[idx] = entry;
+    return true;
+}
+
+fn sn_fs_mkdir(w: &SnWorld, path: Str) -> bool {
+    let resolved: Str = sn_fs_resolve(w, path);
+    if sn_fs_find(w, resolved) >= 0 { return false; };
+    if !sn_fs_parent_ok(w, resolved) { return false; };
+    w.entries.push(SnFsEntry {
+        path: resolved, kind: 1, content: sn_s(""), size: 0 - 1,
+        mtime: w.now_ms / 1000 });
+    return true;
+}
+
+fn sn_fs_remove_entry(w: &SnWorld, resolved: Str) {
+    let out: Vec<SnFsEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.entries) {
+        if !sn_eq(w.entries[i].path, resolved) {
+            out.push(w.entries[i]);
+        };
+        i = i + 1;
+    }
+    w.entries = out;
+}
+
+// Sys.remove.
+fn sn_fs_remove(w: &SnWorld, path: Str) -> bool {
+    let resolved: Str = sn_fs_resolve(w, path);
+    let idx: i64 = sn_fs_find(w, resolved);
+    if idx < 0 { return false; };
+    if w.entries[idx].kind == 1 { return false; };
+    sn_fs_remove_entry(w, resolved);
+    return true;
+}
+
+// Unix.rmdir. A trailing "." or ".." component makes
+// rmdir fail (EINVAL) even though the directory resolves.
+fn sn_fs_rmdir(w: &SnWorld, path: Str) -> bool {
+    let base: Str = path;
+    let slash: i64 = 0 - 1;
+    let bi: i64 = 0;
+    while bi < sn_len(base) {
+        if sn_byte(base, bi) == 47 { slash = bi; };
+        bi = bi + 1;
+    }
+    let last: Str = sn_sub(base, slash + 1, sn_len(base) - slash - 1);
+    if sn_eq_lit(last, ".") || sn_eq_lit(last, "..") {
+        return false;
+    };
+    let resolved: Str = sn_fs_resolve(w, path);
+    let idx: i64 = sn_fs_find(w, resolved);
+    if idx < 0 { return false; };
+    if w.entries[idx].kind != 1 { return false; };
+    let i: i64 = 0;
+    while i < len(w.entries) {
+        if sn_eq(filename_dirname(w.entries[i].path), resolved) {
+            return false;
+        };
+        i = i + 1;
+    }
+    sn_fs_remove_entry(w, resolved);
+    return true;
+}
+
+// Unix.rename for the shapes snapshot uses (file onto
+// absent/file; onto a directory fails).
+fn sn_fs_rename(w: &SnWorld, from: Str, to: Str) -> bool {
+    let src: Str = sn_fs_resolve(w, from);
+    let dst: Str = sn_fs_resolve(w, to);
+    let src_idx: i64 = sn_fs_find(w, src);
+    if src_idx < 0 { return false; };
+    if !sn_fs_parent_ok(w, dst) { return false; };
+    let dst_idx: i64 = sn_fs_find(w, dst);
+    if dst_idx >= 0 && w.entries[dst_idx].kind == 1 { return false; };
+    if w.entries[src_idx].kind == 1 && dst_idx >= 0 { return false; };
+    if dst_idx >= 0 { sn_fs_remove_entry(w, dst); };
+    let idx: i64 = sn_fs_find(w, src);
+    let entry: SnFsEntry = w.entries[idx];
+    entry.path = dst;
+    w.entries[idx] = entry;
+    return true;
+}
+
+fn sn_fs_readdir(w: &SnWorld, path: Str) -> Vec<Str> {
+    let resolved: Str = sn_fs_resolve(w, path);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.entries) {
+        if sn_eq(filename_dirname(w.entries[i].path), resolved) {
+            let name: Str = w.entries[i].path;
+            let slash: i64 = 0 - 1;
+            let j: i64 = 0;
+            while j < sn_len(name) {
+                if sn_byte(name, j) == 47 { slash = j; };
+                j = j + 1;
+            }
+            out.push(sn_sub(name, slash + 1, sn_len(name) - slash - 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sn_fs_set_mtime(w: &SnWorld, path: Str, mtime: i64) {
+    let resolved: Str = sn_fs_resolve(w, path);
+    let idx: i64 = sn_fs_follow(w, resolved);
+    if idx >= 0 {
+        let entry: SnFsEntry = w.entries[idx];
+        entry.mtime = mtime;
+        w.entries[idx] = entry;
+    };
+}
+
+// Unix.realpath, falling back to the path itself on error.
+fn sn_real_path(w: &SnWorld, path: Str) -> Str {
+    let i: i64 = 0;
+    while i < len(w.rp_from) {
+        if sn_eq(w.rp_from[i], path) { return w.rp_to[i]; };
+        i = i + 1;
+    }
+    if sn_fs_exists(w, path) {
+        return sn_fs_resolve(w, path);
+    };
+    return path;
+}
+
+// ---------- git subprocess model ----------
+
+// Normalize the temp index name index.opencode-<ms>-<n> to
+// index.opencode-TS-N inside a key/log line (the counter
+// itself is pinned separately in the differential).
+fn sn_normalize_index(text: Str) -> Str {
+    let needle: Str = sn_s("index.opencode-");
+    let out: Str = sn_s("");
+    let i: i64 = 0;
+    while i < sn_len(text) {
+        if sn_len(text) - i >= sn_len(needle)
+            && sn_eq(sn_sub(text, i, sn_len(needle)), needle) {
+            let j: i64 = i + sn_len(needle);
+            let digits: i64 = 0;
+            while j < sn_len(text) && sn_byte(text, j) >= 48
+                && sn_byte(text, j) <= 57 {
+                j = j + 1;
+                digits = digits + 1;
+            }
+            if digits > 0 && j < sn_len(text) && sn_byte(text, j) == 45 {
+                let k: i64 = j + 1;
+                let tail_digits: i64 = 0;
+                while k < sn_len(text) && sn_byte(text, k) >= 48
+                    && sn_byte(text, k) <= 57 {
+                    k = k + 1;
+                    tail_digits = tail_digits + 1;
+                }
+                if tail_digits > 0 {
+                    out = sn_cat(out, sn_s("index.opencode-TS-N"));
+                    i = k;
+                } else {
+                    out = sn_cat(out, sn_sub(text, i, 1));
+                    i = i + 1;
+                };
+            } else {
+                out = sn_cat(out, sn_sub(text, i, 1));
+                i = i + 1;
+            };
+        } else {
+            out = sn_cat(out, sn_sub(text, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn sn_git_key(cwd: Str, env_index: SnStrOpt, args: &Vec<Str>,
+              stdin: Str) -> Str {
+    let env_part: Str = sn_s("-");
+    if env_index.has {
+        env_part = sn_normalize_index(env_index.value);
+    };
+    let key: Str = sn_cat3(cwd, sn_s("|"), env_part);
+    key = sn_cat3(key, sn_s("|"), sn_join(args, sn_s(" ")));
+    key = sn_cat3(key, sn_s("|"), stdin);
+    return key;
+}
+
+fn sn_apply_effect(w: &SnWorld, effect: SnEffect,
+                   env_index: SnStrOpt) {
+    let path: Str = effect.path;
+    if sn_eq_lit(path, "$GIT_INDEX_FILE") {
+        if !env_index.has { return; };
+        path = env_index.value;
+    };
+    if effect.kind == 0 {
+        let ok: bool = sn_fs_write(w, path, effect.content);
+        if ok { return; };
+        // Fake git writes best-effort: create parents first.
+        sn_ensure_dir(w, filename_dirname(sn_fs_resolve(w, path)));
+        let _ignored: bool = sn_fs_write(w, path, effect.content);
+    } else if effect.kind == 1 {
+        sn_ensure_dir(w, path);
+    } else if effect.kind == 2 {
+        sn_remove_recursive(w, path);
+    } else if effect.kind == 3 {
+        let _ignored2: bool = sn_fs_append(w, path, effect.content);
+    };
+}
+
+// run_git: argv (no shell), optional stdin text and extra
+// env, capturing stdout/stderr byte-exact. The temp-file
+// plumbing and pid/clock stamp are host detail; the counter
+// increment, spawn/chdir failure codes and the scripted
+// result are the observable behavior.
+fn sn_run_git(w: &SnWorld, env: &Vec<Str>, stdin: SnStrOpt,
+              cwd: SnStrOpt, args: &Vec<Str>) -> SnGitRes {
+    w.counter = w.counter + 1;
+    let env_index: SnStrOpt = sn_none();
+    let i: i64 = 0;
+    while i < len(env) {
+        if sn_starts_with(env[i], sn_s("GIT_INDEX_FILE=")) {
+            env_index = sn_some(sn_sub(env[i], 15,
+                                       sn_len(env[i]) - 15));
+        };
+        i = i + 1;
+    }
+    if w.git_missing {
+        if cwd.has {
+            // fork + chdir + execve /usr/bin/env: env cannot
+            // find git on PATH and exits 127.
+            return SnGitRes {
+                code: 127, stdout: sn_s(""),
+                stderr: sn_s("env: 'git': No such file or directory\n") };
+        };
+        // create_process_env raises, caught by run_git.
+        return SnGitRes { code: 1, stdout: sn_s(""), stderr: sn_s("") };
+    };
+    let effective_cwd: Str = w.process_cwd;
+    if cwd.has {
+        if !sn_fs_is_dir(w, cwd.value) {
+            // chdir fails in the child: _exit 127, no output.
+            return SnGitRes { code: 127, stdout: sn_s(""),
+                              stderr: sn_s("") };
+        };
+        effective_cwd = sn_fs_resolve(w, cwd.value);
+    };
+    let stdin_text: Str = sn_s("");
+    if stdin.has { stdin_text = stdin.value; };
+    let key: Str = sn_git_key(effective_cwd, env_index, args,
+                              stdin_text);
+    w.git_log.push(key);
+    let r: i64 = 0;
+    while r < len(w.rules) {
+        if sn_eq(w.rules[r].key, key) {
+            let rule: SnGitRule = w.rules[r];
+            let e: i64 = 0;
+            while e < len(rule.effects) {
+                sn_apply_effect(w, rule.effects[e], env_index);
+                e = e + 1;
+            }
+            let code: i64 = rule.code;
+            if rule.signal > 0 { code = 128 + rule.signal; };
+            return SnGitRes { code: code, stdout: rule.stdout,
+                              stderr: rule.stderr };
+        };
+        r = r + 1;
+    }
+    return SnGitRes {
+        code: 1, stdout: sn_s(""),
+        stderr: sn_s("fatal: unmatched fake git\n") };
+}
+
+// ---------- snapshot service ----------
+
+struct Sn {
+    directory: Str,
+    project_directory: Str,
+    data: Str,
+    project_id: Str,
+    vcs_git: bool,
+    local: bool,
+    enabled_flag: bool,
+    transforms: Vec<i64>,
+    // discovered cache: 0=unknown 1=None 2=found
+    disc_state: i64,
+    disc_worktree: Str,
+    disc_git_dir: Str,
+    disc_common: Str,
+}
+
+fn sn_create(directory: Str, project_directory: Str, data: Str,
+             project_id: Str, vcs_git: bool, local: bool) -> Sn {
+    return Sn {
+        directory: directory,
+        project_directory: project_directory,
+        data: data,
+        project_id: project_id,
+        vcs_git: vcs_git,
+        local: local,
+        enabled_flag: true,
+        transforms: Vec::new(),
+        disc_state: 0,
+        disc_worktree: sn_s(""),
+        disc_git_dir: sn_s(""),
+        disc_common: sn_s(""),
+    };
+}
+
+fn sn_apply_transform(code: i64, editor: bool) -> bool {
+    if code == 0 { return false; };
+    if code == 1 { return true; };
+    if code == 3 { return true; };
+    if code == 4 { return false; };
+    return editor;
+}
+
+fn sn_reload(t: &Sn) {
+    let editor: bool = true;
+    let i: i64 = 0;
+    while i < len(t.transforms) {
+        editor = sn_apply_transform(t.transforms[i], editor);
+        i = i + 1;
+    }
+    t.enabled_flag = editor;
+}
+
+fn sn_transform(t: &Sn, code: i64) {
+    t.transforms.push(code);
+    sn_reload(t);
+}
+
+fn sn_enabled(t: &Sn) -> bool {
+    return t.local && t.vcs_git && t.enabled_flag;
+}
+
+fn sn_contains(root: Str, path: Str) -> bool {
+    if sn_eq(root, path) { return true; };
+    return sn_len(path) > sn_len(root)
+        && sn_eq(sn_sub(path, 0, sn_len(root)), root)
+        && (sn_eq_lit(root, "/")
+            || sn_byte(path, sn_len(root)) == 47);
+}
+
+fn sn_too_broad(w: &SnWorld, t: &Sn) -> bool {
+    let directory: Str = sn_real_path(w, t.directory);
+    let home: Str = sn_s("");
+    if w.home_has { home = w.home; };
+    return sn_eq_lit(directory, "/")
+        || sn_eq(directory, sn_real_path(w, home))
+        || sn_contains(directory, sn_real_path(w, t.data));
+}
+
+fn sn_nuls(text: Str) -> Vec<Str> {
+    let parts: Vec<Str> = sn_split(0, text);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if sn_len(parts[i]) > 0 { out.push(parts[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct SnDiscover {
+    found: bool,
+    worktree: Str,
+    git_dir: Str,
+    common_dir: Str,
+}
+
+fn sn_discover(w: &SnWorld, t: &Sn) -> SnDiscover {
+    if t.disc_state == 1 {
+        return SnDiscover { found: false, worktree: sn_s(""),
+                            git_dir: sn_s(""), common_dir: sn_s("") };
+    };
+    if t.disc_state == 2 {
+        return SnDiscover { found: true, worktree: t.disc_worktree,
+                            git_dir: t.disc_git_dir,
+                            common_dir: t.disc_common };
+    };
+    let args: Vec<Str> = Vec::new();
+    args.push(sn_s("-C"));
+    args.push(t.directory);
+    args.push(sn_s("rev-parse"));
+    args.push(sn_s("--show-toplevel"));
+    args.push(sn_s("--git-dir"));
+    args.push(sn_s("--git-common-dir"));
+    let env: Vec<Str> = Vec::new();
+    let res: SnGitRes = sn_run_git(w, &env, sn_none(), sn_none(),
+                                   &args);
+    let found: SnDiscover = SnDiscover {
+        found: false, worktree: sn_s(""), git_dir: sn_s(""),
+        common_dir: sn_s("") };
+    if res.code == 0 {
+        let lines: Vec<Str> = sn_split(10, sn_trim(res.stdout));
+        if len(lines) >= 3 {
+            let git_dir: Str = sn_trim(lines[1]);
+            let common: Str = sn_trim(lines[2]);
+            let abs_git: Str = git_dir;
+            if sn_is_relative(git_dir) {
+                abs_git = filename_concat(t.directory, git_dir);
+            };
+            let abs_common: Str = common;
+            if sn_is_relative(common) {
+                abs_common = filename_concat(t.directory, common);
+            };
+            found = SnDiscover {
+                found: true,
+                worktree: sn_real_path(w, sn_trim(lines[0])),
+                git_dir: abs_git,
+                common_dir: abs_common };
+        };
+    };
+    if found.found {
+        t.disc_state = 2;
+        t.disc_worktree = found.worktree;
+        t.disc_git_dir = found.git_dir;
+        t.disc_common = found.common_dir;
+    } else {
+        t.disc_state = 1;
+    };
+    return found;
+}
+
+fn sn_git_directory(t: &Sn, worktree: Str) -> Str {
+    return filename_concat(
+        filename_concat(filename_concat(t.data, sn_s("snapshot")),
+                        t.project_id),
+        sn_md5_hex(worktree));
+}
+
+fn sn_snapshot_config() -> Str {
+    let out: Str = sn_s("[core]\n\tautocrlf = false\n\tlongpaths = true\n\tsymlinks = true\n");
+    out = sn_cat(out, sn_s("\tfsmonitor = false\n\tuntrackedCache = true\n\tsplitIndex = false\n"));
+    out = sn_cat(out, sn_s("[feature]\n\tmanyFiles = true\n[index]\n\tversion = 4\n\tthreads = true\n"));
+    return out;
+}
+
+fn sn_ensure_dir(w: &SnWorld, path: Str) {
+    if sn_len(path) == 0 || sn_eq_lit(path, "/")
+        || sn_fs_exists(w, path) {
+        return;
+    };
+    sn_ensure_dir(w, filename_dirname(path));
+    let _ignored: bool = sn_fs_mkdir(w, path);
+}
+
+fn sn_write_file(w: &SnWorld, path: Str, content: Str) -> bool {
+    return sn_fs_write(w, path, content);
+}
+
+fn sn_read_file(w: &SnWorld, path: Str) -> SnStrOpt {
+    return sn_fs_read(w, path);
+}
+
+fn sn_copy_file(w: &SnWorld, from: Str, to: Str) -> bool {
+    let content: SnStrOpt = sn_read_file(w, from);
+    if !content.has { return false; };
+    if !sn_write_file(w, to, content.value) { return false; };
+    let stat: SnStat = sn_fs_stat(w, from);
+    if !stat.ok {
+        // write succeeded but stat failed: original returns
+        // false with the copy already in place.
+        return false;
+    };
+    sn_fs_set_mtime(w, to, stat.mtime);
+    return true;
+}
+
+fn sn_contains_sub(text: Str, needle: Str) -> bool {
+    if sn_len(needle) > sn_len(text) { return false; };
+    let i: i64 = 0;
+    while i + sn_len(needle) <= sn_len(text) {
+        if sn_eq(sn_sub(text, i, sn_len(needle)), needle) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Initialize (or adopt) the snapshot store.
+fn sn_setup_store(w: &SnWorld, t: &Sn, worktree: Str,
+                  git_dir: Str, common_dir: Str) -> SnStrOpt {
+    let store: Str = sn_git_directory(t, worktree);
+    let fresh: bool = !sn_fs_exists(w, filename_concat(store,
+                                                       sn_s("HEAD")));
+    sn_ensure_dir(w, store);
+    let args: Vec<Str> = Vec::new();
+    args.push(sn_s("--git-dir"));
+    args.push(store);
+    args.push(sn_s("--work-tree"));
+    args.push(worktree);
+    args.push(sn_s("init"));
+    args.push(sn_s("--quiet"));
+    let env: Vec<Str> = Vec::new();
+    let res: SnGitRes = sn_run_git(w, &env, sn_none(), sn_none(),
+                                   &args);
+    if res.code != 0 { return sn_none(); };
+    let _w1: bool = sn_write_file(
+        w, filename_concat(store, sn_s("opencode.gitconfig")),
+        sn_snapshot_config());
+    let config: Str = filename_concat(store, sn_s("config"));
+    let current: SnStrOpt = sn_read_file(w, config);
+    if current.has
+        && !sn_contains_sub(current.value,
+                            sn_s("path = opencode.gitconfig")) {
+        let prefix: Str = sn_s("\n\n");
+        if sn_len(current.value) > 0
+            && sn_byte(current.value, sn_len(current.value) - 1) == 10 {
+            prefix = sn_s("\n");
+        };
+        let _w2: bool = sn_fs_append(
+            w, config,
+            sn_cat(prefix, sn_s("[include]\n\tpath = opencode.gitconfig\n")));
+    };
+    if fresh {
+        sn_ensure_dir(w, filename_concat(
+            filename_concat(store, sn_s("objects")), sn_s("info")));
+        let _w3: bool = sn_write_file(
+            w,
+            filename_concat(
+                filename_concat(
+                    filename_concat(store, sn_s("objects")),
+                    sn_s("info")),
+                sn_s("alternates")),
+            sn_cat(filename_concat(common_dir, sn_s("objects")),
+                   sn_s("\n")));
+        let _w4: bool = sn_copy_file(
+            w, filename_concat(git_dir, sn_s("index")),
+            filename_concat(store, sn_s("index")));
+    };
+    return sn_some(store);
+}
+
+fn sn_ignored_paths(w: &SnWorld, worktree: Str,
+                    paths: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if len(paths) == 0 { return out; };
+    let stdin: Str = sn_cat(sn_join(paths, sn_nul()), sn_nul());
+    let args: Vec<Str> = Vec::new();
+    args.push(sn_s("check-ignore"));
+    args.push(sn_s("--no-index"));
+    args.push(sn_s("--stdin"));
+    args.push(sn_s("-z"));
+    let env: Vec<Str> = Vec::new();
+    let res: SnGitRes = sn_run_git(w, &env, sn_some(stdin),
+                                   sn_some(worktree), &args);
+    if res.code == 0 || res.code == 1 {
+        return sn_nuls(res.stdout);
+    };
+    return out;
+}
+
+struct SnListRes {
+    ok: bool,
+    files: Vec<Str>,
+}
+
+fn sn_capture_list(w: &SnWorld, worktree: Str, store: Str,
+                   index: Str, args: &Vec<Str>) -> SnListRes {
+    let full: Vec<Str> = Vec::new();
+    full.push(sn_s("--git-dir"));
+    full.push(store);
+    full.push(sn_s("--work-tree"));
+    full.push(worktree);
+    let i: i64 = 0;
+    while i < len(args) {
+        full.push(args[i]);
+        i = i + 1;
+    }
+    let env: Vec<Str> = Vec::new();
+    env.push(sn_cat(sn_s("GIT_INDEX_FILE="), index));
+    let res: SnGitRes = sn_run_git(w, &env, sn_none(),
+                                   sn_some(worktree), &full);
+    if res.code != 0 {
+        return SnListRes { ok: false, files: Vec::new() };
+    };
+    let items: Vec<Str> = sn_nuls(res.stdout);
+    let out: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(items) {
+        let file: Str = items[j];
+        if sn_len(file) > 1 && sn_byte(file, sn_len(file) - 1) == 47 {
+            out.push(sn_sub(file, 0, sn_len(file) - 1));
+        } else {
+            out.push(file);
+        };
+        j = j + 1;
+    }
+    return SnListRes { ok: true, files: out };
+}
+
+fn sn_store_git(w: &SnWorld, worktree: Str, store: Str,
+                index: SnStrOpt, stdin: SnStrOpt,
+                args: &Vec<Str>) -> SnGitRes {
+    let full: Vec<Str> = Vec::new();
+    full.push(sn_s("--git-dir"));
+    full.push(store);
+    full.push(sn_s("--work-tree"));
+    full.push(worktree);
+    let i: i64 = 0;
+    while i < len(args) {
+        full.push(args[i]);
+        i = i + 1;
+    }
+    let env: Vec<Str> = Vec::new();
+    if index.has {
+        env.push(sn_cat(sn_s("GIT_INDEX_FILE="), index.value));
+    };
+    return sn_run_git(w, &env, stdin, sn_some(worktree), &full);
+}
+
+fn sn_capture(w: &SnWorld, t: &Sn) -> SnStrOpt {
+    if !sn_enabled(t) || sn_too_broad(w, t) { return sn_none(); };
+    let disc: SnDiscover = sn_discover(w, t);
+    if !disc.found { return sn_none(); };
+    let worktree: Str = disc.worktree;
+    let directory: Str = sn_real_path(w, t.directory);
+    if !sn_contains(worktree, directory) { return sn_none(); };
+    let store_opt: SnStrOpt = sn_setup_store(
+        w, t, worktree, disc.git_dir, disc.common_dir);
+    if !store_opt.has { return sn_none(); };
+    let store: Str = store_opt.value;
+    let scope: Str = sn_s(".");
+    if !sn_eq(directory, worktree) {
+        scope = sn_sub(directory, sn_len(worktree) + 1,
+                       sn_len(directory) - sn_len(worktree) - 1);
+    };
+    w.counter = w.counter + 1;
+    let index: Str = filename_concat(
+        store,
+        sn_cat3(sn_s("index.opencode-"), sn_int_str(w.now_ms),
+                sn_cat(sn_s("-"), sn_int_str(w.counter))));
+    let store_index: Str = filename_concat(store, sn_s("index"));
+    if sn_fs_exists(w, store_index) {
+        let _c: bool = sn_copy_file(w, store_index, index);
+    };
+    let exclude_from: Vec<Str> = Vec::new();
+    let candidate: Str = filename_concat(
+        filename_concat(disc.common_dir, sn_s("info")),
+        sn_s("exclude"));
+    if sn_fs_exists(w, candidate) {
+        exclude_from.push(sn_cat(sn_s("--exclude-from="), candidate));
+    };
+    let diff_args: Vec<Str> = Vec::new();
+    diff_args.push(sn_s("diff-files"));
+    diff_args.push(sn_s("--name-only"));
+    diff_args.push(sn_s("-z"));
+    diff_args.push(sn_s("--"));
+    diff_args.push(sn_cat(sn_s(":(literal)"), scope));
+    let tracked: SnListRes = sn_capture_list(
+        w, worktree, store, index, &diff_args);
+    let ls_args: Vec<Str> = Vec::new();
+    ls_args.push(sn_s("ls-files"));
+    ls_args.push(sn_s("--others"));
+    let ei: i64 = 0;
+    while ei < len(exclude_from) {
+        ls_args.push(exclude_from[ei]);
+        ei = ei + 1;
+    }
+    ls_args.push(sn_s("--exclude-standard"));
+    ls_args.push(sn_s("-z"));
+    ls_args.push(sn_s("--"));
+    ls_args.push(sn_cat(sn_s(":(literal)"), scope));
+    let untracked: SnListRes = sn_capture_list(
+        w, worktree, store, index, &ls_args);
+    let result: SnStrOpt = sn_none();
+    if tracked.ok && untracked.ok {
+        let candidates: Vec<Str> = Vec::new();
+        let ci: i64 = 0;
+        while ci < len(tracked.files) {
+            candidates.push(tracked.files[ci]);
+            ci = ci + 1;
+        }
+        ci = 0;
+        while ci < len(untracked.files) {
+            candidates.push(untracked.files[ci]);
+            ci = ci + 1;
+        }
+        let excluded: Vec<Str> = sn_ignored_paths(w, worktree,
+                                                  &candidates);
+        let skipped: Vec<Str> = Vec::new();
+        let si: i64 = 0;
+        while si < len(untracked.files) {
+            let file: Str = untracked.files[si];
+            if !sn_mem(&excluded, file) {
+                let stat: SnStat = sn_fs_stat(
+                    w, filename_concat(worktree, file));
+                if stat.ok && stat.kind == 0
+                    && stat.size > 2 * 1024 * 1024 {
+                    skipped.push(file);
+                };
+            };
+            si = si + 1;
+        }
+        let added: Vec<Str> = Vec::new();
+        let ai: i64 = 0;
+        while ai < len(candidates) {
+            let file: Str = candidates[ai];
+            if !sn_mem(&excluded, file) && !sn_mem(&skipped, file) {
+                added.push(file);
+            };
+            ai = ai + 1;
+        }
+        let removed: Vec<Str> = Vec::new();
+        let ri: i64 = 0;
+        while ri < len(tracked.files) {
+            if sn_mem(&excluded, tracked.files[ri]) {
+                removed.push(tracked.files[ri]);
+            };
+            ri = ri + 1;
+        }
+        let embedded: Vec<Str> = Vec::new();
+        let bi: i64 = 0;
+        while bi < len(tracked.files) {
+            let file: Str = tracked.files[bi];
+            if !sn_mem(&excluded, file)
+                && sn_fs_exists(
+                    w, filename_concat(
+                        filename_concat(worktree, file),
+                        sn_s(".git"))) {
+                embedded.push(file);
+            };
+            bi = bi + 1;
+        }
+        let ok: bool = true;
+        if len(removed) > 0 {
+            let stdin: Str = sn_cat(sn_join(&removed, sn_nul()),
+                                    sn_nul());
+            let args: Vec<Str> = Vec::new();
+            args.push(sn_s("update-index"));
+            args.push(sn_s("--force-remove"));
+            args.push(sn_s("-z"));
+            args.push(sn_s("--stdin"));
+            let res: SnGitRes = sn_store_git(
+                w, worktree, store, sn_some(index), sn_some(stdin),
+                &args);
+            if res.code != 0 { ok = false; };
+        };
+        if ok && len(added) > 0 {
+            let both: Vec<Str> = Vec::new();
+            let i2: i64 = 0;
+            while i2 < len(added) {
+                both.push(added[i2]);
+                i2 = i2 + 1;
+            }
+            i2 = 0;
+            while i2 < len(embedded) {
+                both.push(embedded[i2]);
+                i2 = i2 + 1;
+            }
+            let stdin: Str = sn_cat(sn_join(&both, sn_nul()),
+                                    sn_nul());
+            let args: Vec<Str> = Vec::new();
+            args.push(sn_s("update-index"));
+            args.push(sn_s("--add"));
+            args.push(sn_s("--remove"));
+            args.push(sn_s("--replace"));
+            args.push(sn_s("-z"));
+            args.push(sn_s("--stdin"));
+            let res: SnGitRes = sn_store_git(
+                w, worktree, store, sn_some(index), sn_some(stdin),
+                &args);
+            if res.code != 0 { ok = false; };
+        };
+        if ok {
+            let args: Vec<Str> = Vec::new();
+            args.push(sn_s("write-tree"));
+            let res: SnGitRes = sn_store_git(
+                w, worktree, store, sn_some(index), sn_none(),
+                &args);
+            let tree: Str = sn_trim(res.stdout);
+            if res.code == 0 && sn_len(tree) >= 40 {
+                result = sn_some(tree);
+            };
+        };
+    };
+    // finish: rename the temp index over the store index on
+    // success, always remove the temp index path.
+    if result.has {
+        let _r: bool = sn_fs_rename(w, index, store_index);
+    };
+    let _rm: bool = sn_fs_remove(w, index);
+    return result;
+}
+
+struct SnStoreOf {
+    found: bool,
+    worktree: Str,
+    store: Str,
+}
+
+fn sn_store_of(w: &SnWorld, t: &Sn) -> SnStoreOf {
+    let disc: SnDiscover = sn_discover(w, t);
+    if !disc.found {
+        return SnStoreOf { found: false, worktree: sn_s(""),
+                           store: sn_s("") };
+    };
+    return SnStoreOf {
+        found: true, worktree: disc.worktree,
+        store: sn_git_directory(t, disc.worktree) };
+}
+
+fn sn_files(w: &SnWorld, t: &Sn, from: Str, to: Str) -> SnFilesRes {
+    let store_of: SnStoreOf = sn_store_of(w, t);
+    if !store_of.found {
+        return SnFilesRes {
+            ok: false, files: Vec::new(),
+            error: sn_error(sn_s("files"),
+                            sn_s("Project is not a Git repository")) };
+    };
+    let args: Vec<Str> = Vec::new();
+    args.push(sn_s("diff"));
+    args.push(sn_s("--name-only"));
+    args.push(sn_s("--no-renames"));
+    args.push(sn_s("-z"));
+    args.push(from);
+    args.push(to);
+    let res: SnGitRes = sn_store_git(
+        w, store_of.worktree, store_of.store, sn_none(), sn_none(),
+        &args);
+    if res.code != 0 {
+        let message: Str = sn_trim(res.stderr);
+        if sn_len(message) == 0 {
+            message = sn_s("snapshot diff failed");
+        };
+        return SnFilesRes {
+            ok: false, files: Vec::new(),
+            error: sn_error(sn_s("files"), message) };
+    };
+    let changed: Vec<Str> = sn_nuls(res.stdout);
+    if len(changed) == 0 {
+        return SnFilesRes { ok: true, files: Vec::new(),
+                            error: sn_error(sn_s(""), sn_s("")) };
+    };
+    let skipped: Vec<Str> = sn_ignored_paths(w, store_of.worktree,
+                                             &changed);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(changed) {
+        if !sn_mem(&skipped, changed[i]) { out.push(changed[i]); };
+        i = i + 1;
+    }
+    return SnFilesRes { ok: true, files: out,
+                        error: sn_error(sn_s(""), sn_s("")) };
+}
+
+fn sn_empty_patch(file: Str) -> Str {
+    let equals: Str = sn_s("");
+    let i: i64 = 0;
+    while i < 67 {
+        equals = sn_cat(equals, sn_s("="));
+        i = i + 1;
+    }
+    let out: Str = sn_cat3(sn_s("Index: "), file, sn_s("\n"));
+    out = sn_cat3(out, equals, sn_s("\n--- "));
+    out = sn_cat3(out, file, sn_s("\n+++ "));
+    out = sn_cat3(out, file, sn_s("\n"));
+    return out;
+}
+
+// Split git diff output into per-file chunks keyed by the
+// b/ path.
+fn sn_chunks_by_file(text: Str) -> Vec<Str> {
+    let starts: Vec<i64> = Vec::new();
+    let n: i64 = sn_len(text);
+    let needle: Str = sn_s("diff --git ");
+    let i: i64 = 0;
+    while i + 11 <= n {
+        if (i == 0 || sn_byte(text, i - 1) == 10)
+            && sn_eq(sn_sub(text, i, 11), needle) {
+            starts.push(i);
+        };
+        i = i + 1;
+    }
+    let out: Vec<Str> = Vec::new();
+    let index: i64 = 0;
+    while index < len(starts) {
+        let start: i64 = starts[index];
+        let finish: i64 = n;
+        if index + 1 < len(starts) { finish = starts[index + 1]; };
+        out.push(sn_sub(text, start, finish - start));
+        index = index + 1;
+    }
+    return out;
+}
+
+fn sn_pick_chunk_path(lines: &Vec<Str>, prefix: Str) -> SnStrOpt {
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        if sn_len(line) > 4
+            && sn_eq(sn_sub(line, 0, 4), prefix)
+            && !sn_eq(line, sn_cat(prefix, sn_s("/dev/null"))) {
+            let path: Str = sn_sub(line, 4, sn_len(line) - 4);
+            let tab: i64 = sn_index_opt(path, 9);
+            if tab >= 0 { path = sn_sub(path, 0, tab); };
+            if sn_len(path) > 2
+                && (sn_eq(sn_sub(path, 0, 2), sn_s("a/"))
+                    || sn_eq(sn_sub(path, 0, 2), sn_s("b/"))) {
+                return sn_some(sn_sub(path, 2, sn_len(path) - 2));
+            };
+            return sn_some(path);
+        };
+        i = i + 1;
+    }
+    return sn_none();
+}
+
+fn sn_file_of_chunk(chunk: Str) -> SnStrOpt {
+    let lines: Vec<Str> = sn_split(10, chunk);
+    let found: SnStrOpt = sn_pick_chunk_path(&lines, sn_s("+++ "));
+    if found.has { return found; };
+    return sn_pick_chunk_path(&lines, sn_s("--- "));
+}
+
+struct SnEntry {
+    file: Str,
+    status: i64,
+}
+
+struct SnStatEntry {
+    file: Str,
+    additions: i64,
+    deletions: i64,
+    binary: bool,
+}
+
+struct SnChunk {
+    file: Str,
+    chunk: Str,
+}
+
+fn sn_diff_tail(from: Str, to: Str, has_paths: bool,
+                paths: &Vec<Str>) -> Vec<Str> {
+    let tail: Vec<Str> = Vec::new();
+    tail.push(sn_s("--no-renames"));
+    tail.push(from);
+    tail.push(to);
+    tail.push(sn_s("--"));
+    if has_paths {
+        let pi: i64 = 0;
+        while pi < len(paths) {
+            tail.push(paths[pi]);
+            pi = pi + 1;
+        }
+    };
+    return tail;
+}
+
+fn sn_diff_call_args(store: Str, worktree: Str, subcommand: Str,
+                     tail: &Vec<Str>) -> Vec<Str> {
+    let args: Vec<Str> = Vec::new();
+    args.push(sn_s("--literal-pathspecs"));
+    args.push(sn_s("--git-dir"));
+    args.push(store);
+    args.push(sn_s("--work-tree"));
+    args.push(worktree);
+    args.push(sn_s("diff"));
+    args.push(subcommand);
+    args.push(sn_s("-z"));
+    let i: i64 = 0;
+    while i < len(tail) {
+        args.push(tail[i]);
+        i = i + 1;
+    }
+    return args;
+}
+
+fn sn_diff_patch_args(store: Str, worktree: Str, context: i64,
+                      tail: &Vec<Str>) -> Vec<Str> {
+    let args: Vec<Str> = Vec::new();
+    args.push(sn_s("--literal-pathspecs"));
+    args.push(sn_s("-c"));
+    args.push(sn_s("core.quotepath=false"));
+    args.push(sn_s("--git-dir"));
+    args.push(store);
+    args.push(sn_s("--work-tree"));
+    args.push(worktree);
+    args.push(sn_s("diff"));
+    args.push(sn_s("--no-ext-diff"));
+    args.push(sn_cat(sn_s("--unified="), sn_int_str(context)));
+    let i: i64 = 0;
+    while i < len(tail) {
+        args.push(tail[i]);
+        i = i + 1;
+    }
+    return args;
+}
+
+fn sn_parse_entries(parts: &Vec<Str>) -> Vec<SnEntry> {
+    let entries: Vec<SnEntry> = Vec::new();
+    let pi: i64 = 0;
+    while pi + 1 < len(parts) {
+        let code: Str = parts[pi];
+        let status: i64 = 2;
+        if sn_len(code) > 0 && sn_byte(code, 0) == 65 {
+            status = 0;
+        } else if sn_len(code) > 0 && sn_byte(code, 0) == 68 {
+            status = 1;
+        };
+        entries.push(SnEntry { file: parts[pi + 1],
+                               status: status });
+        pi = pi + 2;
+    }
+    return entries;
+}
+
+fn sn_parse_stats(stdout: Str) -> Vec<SnStatEntry> {
+    let stats: Vec<SnStatEntry> = Vec::new();
+    let items: Vec<Str> = sn_nuls(stdout);
+    let ii: i64 = 0;
+    while ii < len(items) {
+        let fields: Vec<Str> = sn_split(9, items[ii]);
+        if len(fields) >= 3 {
+            let rest: Vec<Str> = Vec::new();
+            let fi: i64 = 2;
+            while fi < len(fields) {
+                rest.push(fields[fi]);
+                fi = fi + 1;
+            }
+            let file: Str = sn_join(&rest, sn_byte_str(9));
+            if sn_eq_lit(fields[0], "-")
+                || sn_eq_lit(fields[1], "-") {
+                stats.push(SnStatEntry {
+                    file: file, additions: 0, deletions: 0,
+                    binary: true });
+            } else {
+                let additions: SnIntOpt =
+                    sn_int_of_string_opt(fields[0]);
+                let deletions: SnIntOpt =
+                    sn_int_of_string_opt(fields[1]);
+                let add_value: i64 = 0;
+                if additions.has { add_value = additions.value; };
+                let del_value: i64 = 0;
+                if deletions.has { del_value = deletions.value; };
+                stats.push(SnStatEntry {
+                    file: file, additions: add_value,
+                    deletions: del_value, binary: false });
+            };
+        };
+        ii = ii + 1;
+    }
+    return stats;
+}
+
+fn sn_parse_chunks(patch_text: Str) -> Vec<SnChunk> {
+    let raw_chunks: Vec<Str> = sn_chunks_by_file(patch_text);
+    let chunks: Vec<SnChunk> = Vec::new();
+    let chi: i64 = 0;
+    while chi < len(raw_chunks) {
+        let file: SnStrOpt = sn_file_of_chunk(raw_chunks[chi]);
+        if file.has {
+            chunks.push(SnChunk { file: file.value,
+                                  chunk: raw_chunks[chi] });
+        };
+        chi = chi + 1;
+    }
+    return chunks;
+}
+
+fn sn_build_diffs(entries: &Vec<SnEntry>,
+                  stats: &Vec<SnStatEntry>,
+                  chunks: &Vec<SnChunk>) -> Vec<SnFileDiff> {
+    let budget: i64 = 10000000;
+    let diffs: Vec<SnFileDiff> = Vec::new();
+    let di: i64 = 0;
+    while di < len(entries) {
+        let entry: SnEntry = entries[di];
+        let additions: i64 = 0;
+        let deletions: i64 = 0;
+        let binary: bool = false;
+        let sti: i64 = 0;
+        let stat_found: bool = false;
+        while sti < len(stats) && !stat_found {
+            if sn_eq(stats[sti].file, entry.file) {
+                additions = stats[sti].additions;
+                deletions = stats[sti].deletions;
+                binary = stats[sti].binary;
+                stat_found = true;
+            };
+            sti = sti + 1;
+        }
+        let patch_text: Str = sn_s("");
+        if !binary {
+            let chunk_found: bool = false;
+            let chunk_text: Str = sn_s("");
+            let cki: i64 = 0;
+            while cki < len(chunks) && !chunk_found {
+                if sn_eq(chunks[cki].file, entry.file) {
+                    chunk_found = true;
+                    chunk_text = chunks[cki].chunk;
+                };
+                cki = cki + 1;
+            }
+            if chunk_found && sn_len(chunk_text) <= budget {
+                budget = budget - sn_len(chunk_text);
+                patch_text = chunk_text;
+            } else {
+                patch_text = sn_empty_patch(entry.file);
+            };
+        };
+        diffs.push(SnFileDiff {
+            file: entry.file, patch: patch_text,
+            additions: additions, deletions: deletions,
+            status: entry.status });
+        di = di + 1;
+    }
+    return diffs;
+}
+
+// paths: has_paths=false is None; has_paths=true with an
+// empty vec is Some []. context: has_context=false is None
+// (default 3).
+fn sn_diff(w: &SnWorld, t: &Sn, from: Str, to: Str,
+           has_context: bool, context: i64,
+           has_paths: bool, paths: &Vec<Str>) -> SnDiffRes {
+    if has_paths && len(paths) == 0 {
+        return SnDiffRes { ok: true, diffs: Vec::new(),
+                           error: sn_error(sn_s(""), sn_s("")) };
+    };
+    let store_of: SnStoreOf = sn_store_of(w, t);
+    if !store_of.found {
+        return SnDiffRes {
+            ok: false, diffs: Vec::new(),
+            error: sn_error(sn_s("diff"),
+                            sn_s("Project is not a Git repository")) };
+    };
+    let worktree: Str = store_of.worktree;
+    let store: Str = store_of.store;
+    let context_value: i64 = 3;
+    if has_context { context_value = context; };
+    let tail: Vec<Str> = sn_diff_tail(from, to, has_paths, paths);
+    let env: Vec<Str> = Vec::new();
+    let names_args: Vec<Str> = sn_diff_call_args(
+        store, worktree, sn_s("--name-status"), &tail);
+    let names: SnGitRes = sn_run_git(w, &env, sn_none(),
+                                     sn_some(worktree), &names_args);
+    if names.code != 0 {
+        let message: Str = sn_trim(names.stderr);
+        if sn_len(message) == 0 {
+            message = sn_s("snapshot diff failed");
+        };
+        return SnDiffRes {
+            ok: false, diffs: Vec::new(),
+            error: sn_error(sn_s("diff"), message) };
+    };
+    let name_parts: Vec<Str> = sn_nuls(names.stdout);
+    let entries: Vec<SnEntry> = sn_parse_entries(&name_parts);
+    if len(entries) == 0 {
+        return SnDiffRes { ok: true, diffs: Vec::new(),
+                           error: sn_error(sn_s(""), sn_s("")) };
+    };
+    let numbers_args: Vec<Str> = sn_diff_call_args(
+        store, worktree, sn_s("--numstat"), &tail);
+    let numbers: SnGitRes = sn_run_git(w, &env, sn_none(),
+                                       sn_some(worktree),
+                                       &numbers_args);
+    let stats: Vec<SnStatEntry> = sn_parse_stats(numbers.stdout);
+    let patch_args: Vec<Str> = sn_diff_patch_args(
+        store, worktree, context_value, &tail);
+    let patch: SnGitRes = sn_run_git(w, &env, sn_none(),
+                                     sn_some(worktree), &patch_args);
+    let chunks: Vec<SnChunk> = sn_parse_chunks(patch.stdout);
+    let diffs: Vec<SnFileDiff> =
+        sn_build_diffs(&entries, &stats, &chunks);
+    let entry_files: Vec<Str> = Vec::new();
+    let ei: i64 = 0;
+    while ei < len(entries) {
+        entry_files.push(entries[ei].file);
+        ei = ei + 1;
+    }
+    let skipped: Vec<Str> = sn_ignored_paths(w, worktree,
+                                             &entry_files);
+    let out: Vec<SnFileDiff> = Vec::new();
+    let oi: i64 = 0;
+    while oi < len(diffs) {
+        if !sn_mem(&skipped, diffs[oi].file) {
+            out.push(diffs[oi]);
+        };
+        oi = oi + 1;
+    }
+    return SnDiffRes { ok: true, diffs: out,
+                       error: sn_error(sn_s(""), sn_s("")) };
+}
+
+fn sn_remove_recursive(w: &SnWorld, path: Str) {
+    let kind: i64 = sn_fs_lstat_kind(w, path);
+    if kind < 0 { return; };
+    if kind == 1 {
+        let names: Vec<Str> = sn_fs_readdir(w, path);
+        let i: i64 = 0;
+        while i < len(names) {
+            if !sn_eq_lit(names[i], ".")
+                && !sn_eq_lit(names[i], "..") {
+                sn_remove_recursive(
+                    w, filename_concat(path, names[i]));
+            };
+            i = i + 1;
+        }
+        let _r: bool = sn_fs_rmdir(w, path);
+    } else {
+        let _r2: bool = sn_fs_remove(w, path);
+    };
+}
+
+struct SnPair {
+    path: Str,
+    tree: Str,
+}
+
+struct SnGroup {
+    tree: Str,
+    paths: Vec<Str>,
+}
+
+fn sn_restore(w: &SnWorld, t: &Sn,
+              files_map: &Vec<SnPair>) -> SnUnitRes {
+    if !sn_enabled(t) {
+        return SnUnitRes {
+            ok: false,
+            error: sn_error(sn_s("restore"),
+                            sn_s("Snapshots are disabled")) };
+    };
+    let store_of: SnStoreOf = sn_store_of(w, t);
+    if !store_of.found {
+        return SnUnitRes {
+            ok: false,
+            error: sn_error(sn_s("restore"),
+                            sn_s("Project is not a Git repository")) };
+    };
+    let worktree: Str = store_of.worktree;
+    let store: Str = store_of.store;
+    // escape check, first escaping path in list order
+    let escape: SnStrOpt = sn_none();
+    let ei: i64 = 0;
+    while ei < len(files_map) && !escape.has {
+        let path: Str = files_map[ei].path;
+        let absolute: Str = path;
+        if sn_is_relative(path) {
+            absolute = filename_concat(worktree, path);
+        };
+        let raw_parts: Vec<Str> = sn_split(47, absolute);
+        let acc: Vec<Str> = Vec::new();
+        let ppi: i64 = 0;
+        while ppi < len(raw_parts) {
+            let part: Str = raw_parts[ppi];
+            if sn_len(part) == 0 || sn_eq_lit(part, ".") {
+                // skip
+            } else if sn_eq_lit(part, "..") && len(acc) > 0 {
+                let popped: Vec<Str> = Vec::new();
+                let qi: i64 = 1;
+                while qi < len(acc) {
+                    popped.push(acc[qi]);
+                    qi = qi + 1;
+                }
+                acc = popped;
+            } else {
+                // acc is built head-first, like the original
+                let pushed: Vec<Str> = Vec::new();
+                pushed.push(part);
+                let qi2: i64 = 0;
+                while qi2 < len(acc) {
+                    pushed.push(acc[qi2]);
+                    qi2 = qi2 + 1;
+                }
+                acc = pushed;
+            };
+            ppi = ppi + 1;
+        }
+        let parts: Vec<Str> = Vec::new();
+        let rri: i64 = len(acc) - 1;
+        while rri >= 0 {
+            parts.push(acc[rri]);
+            rri = rri - 1;
+        }
+        let normalized: Str = sn_cat(sn_s("/"),
+                                     sn_join(&parts, sn_s("/")));
+        if !sn_contains(worktree, normalized) {
+            escape = sn_some(path);
+        };
+        ei = ei + 1;
+    }
+    if escape.has {
+        return SnUnitRes {
+            ok: false,
+            error: sn_error(
+                sn_s("restore"),
+                sn_cat(sn_s("Path escapes the project: "),
+                       escape.value)) };
+    };
+    // group by tree, original fold order
+    let groups: Vec<SnGroup> = Vec::new();
+    let gi: i64 = 0;
+    while gi < len(files_map) {
+        let path: Str = files_map[gi].path;
+        let tree: Str = files_map[gi].tree;
+        let found_at: i64 = 0 - 1;
+        let gj: i64 = 0;
+        while gj < len(groups) {
+            if sn_eq(groups[gj].tree, tree) { found_at = gj; };
+            gj = gj + 1;
+        }
+        let next: Vec<SnGroup> = Vec::new();
+        if found_at >= 0 {
+            let paths: Vec<Str> = Vec::new();
+            paths.push(path);
+            let pk: i64 = 0;
+            while pk < len(groups[found_at].paths) {
+                paths.push(groups[found_at].paths[pk]);
+                pk = pk + 1;
+            }
+            next.push(SnGroup { tree: tree, paths: paths });
+            let gk: i64 = 0;
+            while gk < len(groups) {
+                if gk != found_at { next.push(groups[gk]); };
+                gk = gk + 1;
+            }
+        } else {
+            let paths: Vec<Str> = Vec::new();
+            paths.push(path);
+            next.push(SnGroup { tree: tree, paths: paths });
+            let gk2: i64 = 0;
+            while gk2 < len(groups) {
+                next.push(groups[gk2]);
+                gk2 = gk2 + 1;
+            }
+        };
+        groups = next;
+        gi = gi + 1;
+    }
+    let failure: SnError = sn_error(sn_s(""), sn_s(""));
+    let has_failure: bool = false;
+    let gri: i64 = 0;
+    while gri < len(groups) && !has_failure {
+        let group: SnGroup = groups[gri];
+        let args: Vec<Str> = Vec::new();
+        args.push(sn_s("ls-tree"));
+        args.push(sn_s("-z"));
+        args.push(group.tree);
+        args.push(sn_s("--"));
+        let ai: i64 = 0;
+        while ai < len(group.paths) {
+            args.push(sn_cat(sn_s(":(literal)"), group.paths[ai]));
+            ai = ai + 1;
+        }
+        let res: SnGitRes = sn_store_git(
+            w, worktree, store, sn_none(), sn_none(), &args);
+        if res.code != 0 {
+            let message: Str = sn_trim(res.stderr);
+            if sn_len(message) == 0 {
+                message = sn_s("snapshot restore failed");
+            };
+            failure = sn_error(sn_s("restore"), message);
+            has_failure = true;
+        } else {
+            let records: Vec<Str> = sn_nuls(res.stdout);
+            let present: Vec<Str> = Vec::new();
+            let rci: i64 = 0;
+            while rci < len(records) {
+                let tab: i64 = sn_index_opt(records[rci], 9);
+                if tab >= 0 {
+                    present.push(sn_sub(
+                        records[rci], tab + 1,
+                        sn_len(records[rci]) - tab - 1));
+                };
+                rci = rci + 1;
+            }
+            let checkout: Vec<Str> = Vec::new();
+            let coi: i64 = 0;
+            while coi < len(group.paths) {
+                if sn_mem(&present, group.paths[coi]) {
+                    checkout.push(group.paths[coi]);
+                };
+                coi = coi + 1;
+            }
+            if len(checkout) > 0 {
+                w.counter = w.counter + 1;
+                let index: Str = filename_concat(
+                    store,
+                    sn_cat3(sn_s("index.opencode-"),
+                            sn_int_str(w.now_ms),
+                            sn_cat(sn_s("-"),
+                                   sn_int_str(w.counter))));
+                let literals: Vec<Str> = Vec::new();
+                let li: i64 = 0;
+                while li < len(checkout) {
+                    literals.push(sn_cat(sn_s(":(literal)"),
+                                         checkout[li]));
+                    li = li + 1;
+                }
+                let stdin: Str = sn_cat(
+                    sn_join(&literals, sn_nul()), sn_nul());
+                let cargs: Vec<Str> = Vec::new();
+                cargs.push(sn_s("checkout"));
+                cargs.push(group.tree);
+                cargs.push(sn_s("--pathspec-from-file=-"));
+                cargs.push(sn_s("--pathspec-file-nul"));
+                let cres: SnGitRes = sn_store_git(
+                    w, worktree, store, sn_some(index),
+                    sn_some(stdin), &cargs);
+                let _rm: bool = sn_fs_remove(w, index);
+                if cres.code != 0 {
+                    let message: Str = sn_trim(cres.stderr);
+                    if sn_len(message) == 0 {
+                        message = sn_s("snapshot restore failed");
+                    };
+                    failure = sn_error(sn_s("restore"), message);
+                    has_failure = true;
+                };
+            };
+            if !has_failure {
+                let rmi: i64 = 0;
+                while rmi < len(group.paths) {
+                    if !sn_mem(&present, group.paths[rmi]) {
+                        sn_remove_recursive(
+                            w, filename_concat(worktree,
+                                               group.paths[rmi]));
+                    };
+                    rmi = rmi + 1;
+                }
+            };
+        };
+        gri = gri + 1;
+    }
+    if has_failure {
+        return SnUnitRes { ok: false, error: failure };
+    };
+    return SnUnitRes { ok: true,
+                       error: sn_error(sn_s(""), sn_s("")) };
+}
