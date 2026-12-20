@@ -1,0 +1,548 @@
+// Differential harness for form_elicitation. Canonical lines;
+// oracle prints the identical format from lib/form_elicitation.ml.
+// Field/metadata/content inputs are JSON texts parsed by each
+// side's parser (jsonm_parse here, Json.parse in the oracle).
+@import "../src/form_elicitation.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 && b != 124 {
+            out.push(b as u8);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn bstr(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn line3(a: Str, b: Str, c: Str) {
+    str_println(str_cat(str_cat(str_cat(a, lit("|")), str_cat(b, lit("|"))), c));
+}
+
+fn pj(text: Str) -> JsonT {
+    let v: Option<JsonT> = jsonm_parse(text);
+    return match v {
+        Some(x) => { x },
+        None => { JsonT::JNull }
+    };
+}
+
+fn pjo(text: Str) -> Option<JsonT> {
+    return Some(pj(text));
+}
+
+fn opt_json_s(v: Option<JsonT>) -> Str {
+    return match v {
+        Some(x) => { json_t_to_string(x) },
+        None => { lit("-") }
+    };
+}
+
+fn hex16(v: u64) -> Str {
+    let out: Str = lit("");
+    let i: i64 = 15;
+    while i >= 0 {
+        let nib: u64 = (v >> ((i * 4) as u64)) & 15;
+        if nib < 10 {
+            out = str_cat(out, fe_byte_str((48 + (nib as i64))));
+        } else {
+            out = str_cat(out, fe_byte_str((87 + (nib as i64))));
+        };
+        i = i - 1;
+    }
+    return out;
+}
+
+fn fields1(a: Str) -> Vec<JsonT> {
+    let v: Vec<JsonT> = Vec::new();
+    v.push(pj(a));
+    return v;
+}
+
+fn fields2(a: Str, b: Str) -> Vec<JsonT> {
+    let v: Vec<JsonT> = Vec::new();
+    v.push(pj(a));
+    v.push(pj(b));
+    return v;
+}
+
+fn fields4(a: Str, b: Str, c: Str, d: Str) -> Vec<JsonT> {
+    let v: Vec<JsonT> = Vec::new();
+    v.push(pj(a));
+    v.push(pj(b));
+    v.push(pj(c));
+    v.push(pj(d));
+    return v;
+}
+
+fn fields0() -> Vec<JsonT> {
+    let v: Vec<JsonT> = Vec::new();
+    return v;
+}
+
+
+fn schema_cases_0() {
+    line3(lit("sch"), lit("s01"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")))));
+    line3(lit("sch"), lit("s02"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"code\",\"type\":\"string\",\"format\":\"email\",\"minLength\":2,\"maxLength\":9,\"pattern\":\"^a+$\",\"default\":\"abc\"}")))));
+    line3(lit("sch"), lit("s03"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"req\",\"type\":\"string\",\"required\":true,\"minLength\":0}")))));
+    line3(lit("sch"), lit("s04"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"color\",\"type\":\"string\",\"options\":[{\"value\":\"r\",\"label\":\"Red\"},{\"value\":\"g\",\"label\":\"Green\",\"description\":\"go\"}],\"default\":\"g\"}")))));
+    line3(lit("sch"), lit("s05"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"color\",\"type\":\"string\",\"custom\":true,\"options\":[{\"value\":\"r\",\"label\":\"Red\"},{\"value\":\"g\",\"label\":\"Green\",\"description\":\"go\"}],\"default\":\"g\"}")))));
+    line3(lit("sch"), lit("s05b"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"color\",\"type\":\"string\",\"title\":\"Colour\",\"custom\":true,\"options\":[{\"value\":\"r\",\"label\":\"Red\"}]}")))));
+    line3(lit("sch"), lit("s06"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"color\",\"type\":\"string\",\"custom\":true,\"required\":true,\"options\":[{\"value\":\"r\",\"label\":\"Red\"}]}")))));
+    line3(lit("sch"), lit("s07"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"color\",\"type\":\"string\",\"options\":[{\"value\":\"r\",\"label\":\"Red\"}],\"default\":\"x\"}")))));
+}
+
+fn schema_cases_1() {
+    line3(lit("sch"), lit("s08"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"options\":[{\"value\":\"a\",\"label\":\"A\"},{\"value\":\"b\",\"label\":\"B\"}],\"minItems\":1,\"maxItems\":3,\"required\":true}")))));
+    line3(lit("sch"), lit("s09"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"A\"}],\"minItems\":1}")))));
+    line3(lit("sch"), lit("s10"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"A\"},{\"value\":\"b\",\"label\":\"B\"}]}")))));
+    line3(lit("sch"), lit("s11"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"n\",\"type\":\"number\",\"minimum\":1.5,\"maximum\":10}")))));
+    line3(lit("sch"), lit("s12"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"i\",\"type\":\"integer\",\"minimum\":-3,\"maximum\":1e21}")))));
+    line3(lit("sch"), lit("s12b"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"i\",\"type\":\"integer\",\"minimum\":123456789.25,\"maximum\":0.1}")))));
+    line3(lit("sch"), lit("s12c"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"i\",\"type\":\"number\",\"minimum\":-0,\"maximum\":9007199254740993}")))));
+    line3(lit("sch"), lit("s13"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"ok\",\"type\":\"boolean\",\"default\":true}")))));
+}
+
+fn schema_cases_2() {
+    line3(lit("sch"), lit("s14"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"api_key\",\"type\":\"string\"}")))));
+    line3(lit("sch"), lit("s15"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"provider\",\"type\":\"string\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"API key A\"},{\"value\":\"b\",\"label\":\"B\"}]}")))));
+    line3(lit("sch"), lit("s16"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"token_ok\",\"type\":\"boolean\"}")))));
+    line3(lit("sch"), lit("s17"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"hid\",\"type\":\"string\",\"hidden\":true,\"required\":true}")))));
+    line3(lit("sch"), lit("s18"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields2(lit("{\"key\":\"hid\",\"type\":\"string\",\"hidden\":true,\"required\":true,\"default\":\"dflt\"}"), lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")))));
+    line3(lit("sch"), lit("s19"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields2(lit("{\"key\":\"hid\",\"type\":\"string\",\"hidden\":true}"), lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")))));
+    line3(lit("sch"), lit("s20"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"ext\",\"type\":\"external\"}")))));
+    line3(lit("sch"), lit("s21"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"cond\",\"type\":\"string\",\"when\":{\"x\":1}}")))));
+}
+
+fn schema_cases_3() {
+    line3(lit("sch"), lit("s22"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields2(lit("{\"key\":\"when_date\",\"type\":\"date\"}"), lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")))));
+    line3(lit("sch"), lit("s23"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"type\":\"string\"}")))));
+    line3(lit("sch"), lit("s24"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"x\"}")))));
+    line3(lit("sch"), lit("s25"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("42")))));
+    line3(lit("sch"), lit("s26"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields2(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"A\"},{\"value\":\"b\",\"label\":\"B\"}]}"), lit("{\"key\":\"tags_custom\",\"type\":\"string\"}")))));
+    line3(lit("sch"), lit("s27"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"m\",\"type\":\"string\",\"options\":[{\"value\":\"a\"},{\"value\":\"b\",\"label\":\"B\"},42,{\"label\":\"C\"},{\"value\":\"d\",\"label\":\"D\",\"description\":5}]}")))));
+    line3(lit("sch"), lit("s28"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"x\",\"type\":\"string\",\"description\":\"enter your password\"}")))));
+    line3(lit("sch"), lit("s29a"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"minLength\":2.5}")))));
+}
+
+fn schema_cases_4() {
+    line3(lit("sch"), lit("s29b"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"minLength\":\"3\"}")))));
+    line3(lit("sch"), lit("s29c"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"minLength\":1e2}")))));
+    line3(lit("sch"), lit("s30"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"options\":[{\"value\":\"a\",\"label\":\"A\"}],\"default\":[\"a\",5,\"a\"]}")))));
+    line3(lit("sch"), lit("s31"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"options\":[]}")))));
+    line3(lit("sch"), lit("s32"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"multiselect\",\"options\":[]}")))));
+    line3(lit("sch"), lit("s33"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"other\"}")), fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")))));
+    line3(lit("sch"), lit("s34"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"websearch.provider\"}")), fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")))));
+    line3(lit("sch"), lit("s35"), opt_json_s(fe_requested_schema(true, pjo(lit("{}")), fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")))));
+}
+
+fn schema_cases_5() {
+    line3(lit("sch"), lit("s36"), opt_json_s(fe_requested_schema(true, None, fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")))));
+    line3(lit("sch"), lit("s37"), opt_json_s(fe_requested_schema(true, pjo(lit("5")), fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")))));
+    line3(lit("sch"), lit("s38"), opt_json_s(fe_requested_schema(false, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")))));
+    line3(lit("sch"), lit("s39"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":5}")), fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")))));
+    line3(lit("sch"), lit("s40"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields4(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}"), lit("{\"key\":\"color\",\"type\":\"string\",\"options\":[{\"value\":\"r\",\"label\":\"Red\"},{\"value\":\"g\",\"label\":\"Green\",\"description\":\"go\"}],\"default\":\"g\"}"), lit("{\"key\":\"n\",\"type\":\"number\",\"minimum\":1.5,\"maximum\":10}"), lit("{\"key\":\"ok\",\"type\":\"boolean\",\"default\":true}")))));
+    line3(lit("sch"), lit("s41"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"color\",\"type\":\"string\",\"options\":[{\"value\":\"r\",\"label\":\"Red\"}],\"default\":[\"r\"]}")))));
+    line3(lit("sch"), lit("s44"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"required\":true,\"minItems\":0,\"options\":[{\"value\":\"a\",\"label\":\"A\"}]}")))));
+    line3(lit("sch"), lit("s45"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"required\":true,\"minLength\":5}")))));
+}
+
+fn schema_cases_6() {
+    line3(lit("sch"), lit("s46"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"format\":\"date-time\"}")))));
+    line3(lit("sch"), lit("s47"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"x\",\"type\":\"string\",\"title\":\"Your token\"}")))));
+    line3(lit("sch"), lit("s48"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"provider\",\"type\":\"string\",\"options\":[{\"value\":\"a\",\"label\":\"API key A\"}]}")))));
+    line3(lit("sch"), lit("s49"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"secret sauce\"}]}")))));
+    line3(lit("sch"), lit("s50"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"default\":null}")))));
+    line3(lit("sch"), lit("s51"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"default\":true}")))));
+    line3(lit("sch"), lit("s52"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"c\",\"type\":\"string\",\"options\":[{\"value\":\"a\",\"label\":\"A\",\"description\":\"\"}]}")))));
+    line3(lit("sch"), lit("s53"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"c\",\"type\":\"string\",\"options\":[{\"value\":\"r\",\"label\":\"R1\"},{\"value\":\"r\",\"label\":\"R2\"}]}")))));
+}
+
+fn schema_cases_7() {
+    line3(lit("sch"), lit("s54"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"caf\\u00e9\",\"type\":\"string\",\"custom\":true,\"options\":[{\"value\":\"x\",\"label\":\"X\"}]}")))));
+    line3(lit("sch"), lit("s55"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"t\",\"type\":\"string\",\"title\":\"line1\\nline2 \\\"q\\\" \\\\ end\"}")))));
+    line3(lit("sch"), lit("s56"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"minLength\":-2,\"maxLength\":-1}")))));
+    line3(lit("sch"), lit("s57"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"n\",\"type\":\"number\",\"minimum\":2.5e-5,\"maximum\":0.00001}")))));
+    line3(lit("sch"), lit("s58"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"required\":true,\"minLength\":-5}")))));
+    line3(lit("sch"), lit("s59"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"minItems\":-1,\"maxItems\":-2,\"options\":[{\"value\":\"a\",\"label\":\"A\"}]}")))));
+    line3(lit("sch"), lit("s60"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"title\":\"\",\"description\":\"\"}")))));
+    line3(lit("sch"), lit("s61"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields0())));
+}
+
+fn schema_cases_8() {
+    line3(lit("sch"), lit("s62"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\",\"extra\":[1,2]}")), fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")))));
+    line3(lit("sch"), lit("s63"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"hid\",\"type\":\"string\",\"hidden\":true,\"required\":true,\"default\":\"dflt\"}")))));
+    line3(lit("sch"), lit("s64"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields2(lit("{\"key\":\"ext\",\"type\":\"external\"}"), lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")))));
+    line3(lit("sch"), lit("s65"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"e\",\"type\":\"external\",\"hidden\":true}")))));
+    line3(lit("sch"), lit("s66"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"custom\":true}")))));
+    line3(lit("sch"), lit("s67"), opt_json_s(fe_requested_schema(true, pjo(lit("{\"kind\":\"question\"}")), fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"A\"}],\"default\":\"zz\"}")))));
+}
+
+fn ans_s(a: FeAnswer) -> Str {
+    if !a.ok { return lit("-"); };
+    return json_t_to_string(JsonT::JObject(a.fields));
+}
+
+
+fn answer_cases_0() {
+    line3(lit("ans"), lit("a01"), ans_s(fe_answer(fields2(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}"), lit("{\"key\":\"color\",\"type\":\"string\",\"options\":[{\"value\":\"r\",\"label\":\"Red\"},{\"value\":\"g\",\"label\":\"Green\",\"description\":\"go\"}],\"default\":\"g\"}")), lit("accept"), pjo(lit("{\"name\":\"bob\",\"color\":\"r\"}")))));
+    line3(lit("ans"), lit("a02"), ans_s(fe_answer(fields1(lit("{\"key\":\"color\",\"type\":\"string\",\"custom\":true,\"options\":[{\"value\":\"r\",\"label\":\"Red\"},{\"value\":\"g\",\"label\":\"Green\",\"description\":\"go\"}],\"default\":\"g\"}")), lit("accept"), pjo(lit("{\"color\":\"r\",\"color_custom\":\"  pink  \"}")))));
+    line3(lit("ans"), lit("a03"), ans_s(fe_answer(fields1(lit("{\"key\":\"color\",\"type\":\"string\",\"custom\":true,\"options\":[{\"value\":\"r\",\"label\":\"Red\"},{\"value\":\"g\",\"label\":\"Green\",\"description\":\"go\"}],\"default\":\"g\"}")), lit("accept"), pjo(lit("{\"color\":\"r\",\"color_custom\":\"   \"}")))));
+    line3(lit("ans"), lit("a04"), ans_s(fe_answer(fields1(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"A\"},{\"value\":\"b\",\"label\":\"B\"}]}")), lit("accept"), pjo(lit("{\"tags\":[\"a\"],\"tags_custom\":\"z\"}")))));
+    line3(lit("ans"), lit("a05"), ans_s(fe_answer(fields1(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"A\"},{\"value\":\"b\",\"label\":\"B\"}]}")), lit("accept"), pjo(lit("{\"tags\":\"nope\",\"tags_custom\":\"z\"}")))));
+    line3(lit("ans"), lit("a06"), ans_s(fe_answer(fields2(lit("{\"key\":\"hid\",\"type\":\"string\",\"hidden\":true,\"required\":true,\"default\":\"dflt\"}"), lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")), lit("accept"), pjo(lit("{\"name\":\"x\",\"hid\":\"override\"}")))));
+    line3(lit("ans"), lit("a07"), ans_s(fe_answer(fields1(lit("{\"key\":\"ext\",\"type\":\"external\",\"hidden\":true}")), lit("accept"), pjo(lit("{\"ext\":\"v\"}")))));
+    line3(lit("ans"), lit("a07b"), ans_s(fe_answer(fields1(lit("{\"key\":\"ext\",\"type\":\"external\"}")), lit("accept"), pjo(lit("{\"ext\":\"v\"}")))));
+}
+
+fn answer_cases_1() {
+    line3(lit("ans"), lit("a08"), ans_s(fe_answer(fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")), lit("decline"), pjo(lit("{\"name\":\"x\"}")))));
+    line3(lit("ans"), lit("a09"), ans_s(fe_answer(fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")), lit("cancel"), pjo(lit("{\"name\":\"x\"}")))));
+    line3(lit("ans"), lit("a10"), ans_s(fe_answer(fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")), lit("Accept"), pjo(lit("{\"name\":\"x\"}")))));
+    line3(lit("ans"), lit("a11"), ans_s(fe_answer(fields1(lit("{\"key\":\"hid\",\"type\":\"string\",\"hidden\":true,\"required\":true,\"default\":\"dflt\"}")), lit("accept"), None)));
+    line3(lit("ans"), lit("a12"), ans_s(fe_answer(fields2(lit("{\"key\":\"hid\",\"type\":\"string\",\"hidden\":true,\"required\":true,\"default\":\"dflt\"}"), lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")), lit("accept"), pjo(lit("[\"x\"]")))));
+    line3(lit("ans"), lit("a13"), ans_s(fe_answer(fields2(lit("{\"type\":\"string\"}"), lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")), lit("accept"), pjo(lit("{\"name\":\"x\"}")))));
+    line3(lit("ans"), lit("a14"), ans_s(fe_answer(fields1(lit("{\"key\":\"provider\",\"type\":\"string\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"API key A\"},{\"value\":\"b\",\"label\":\"B\"}]}")), lit("accept"), pjo(lit("{\"provider\":\"a\",\"provider_custom\":\"sekret\"}")))));
+    line3(lit("ans"), lit("a15"), ans_s(fe_answer(fields2(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}"), lit("{\"key\":\"color\",\"type\":\"string\",\"options\":[{\"value\":\"r\",\"label\":\"Red\"},{\"value\":\"g\",\"label\":\"Green\",\"description\":\"go\"}],\"default\":\"g\"}")), lit("accept"), pjo(lit("{\"color\":\"g\"}")))));
+}
+
+fn answer_cases_2() {
+    line3(lit("ans"), lit("a16"), ans_s(fe_answer(fields1(lit("{\"key\":\"color\",\"type\":\"string\",\"custom\":true,\"options\":[{\"value\":\"r\",\"label\":\"Red\"},{\"value\":\"g\",\"label\":\"Green\",\"description\":\"go\"}],\"default\":\"g\"}")), lit("accept"), pjo(lit("{\"color\":\"r\",\"color_custom\":5}")))));
+    line3(lit("ans"), lit("a17"), ans_s(fe_answer(fields1(lit("{\"key\":\"s\",\"type\":\"string\",\"custom\":true}")), lit("accept"), pjo(lit("{\"s\":\"v\",\"s_custom\":\"w\"}")))));
+    line3(lit("ans"), lit("a18"), ans_s(fe_answer(fields2(lit("{\"key\":\"ok\",\"type\":\"boolean\",\"default\":true}"), lit("{\"key\":\"n\",\"type\":\"number\",\"minimum\":1.5,\"maximum\":10}")), lit("accept"), pjo(lit("{\"ok\":false,\"n\":3.5}")))));
+    line3(lit("ans"), lit("a19"), ans_s(fe_answer(fields1(lit("{\"key\":\"hid\",\"type\":\"string\",\"hidden\":true}")), lit("accept"), pjo(lit("{\"hid\":\"v\"}")))));
+    line3(lit("ans"), lit("a20"), ans_s(fe_answer(fields1(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"A\"},{\"value\":\"b\",\"label\":\"B\"}]}")), lit("accept"), pjo(lit("{\"tags_custom\":\"z\"}")))));
+    line3(lit("ans"), lit("a21"), ans_s(fe_answer(fields1(lit("{\"key\":\"color\",\"type\":\"string\",\"custom\":true,\"options\":[{\"value\":\"r\",\"label\":\"Red\"},{\"value\":\"g\",\"label\":\"Green\",\"description\":\"go\"}],\"default\":\"g\"}")), lit("accept"), pjo(lit("{\"color_custom\":\"\\t\\n\"}")))));
+    line3(lit("ans"), lit("a22"), ans_s(fe_answer(fields1(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"A\"},{\"value\":\"b\",\"label\":\"B\"}]}")), lit("accept"), pjo(lit("{\"tags\":[],\"tags_custom\":\"\"}")))));
+    line3(lit("ans"), lit("a23"), ans_s(fe_answer(fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")), lit("accept"), pjo(lit("{\"name\":null}")))));
+}
+
+fn answer_cases_3() {
+    line3(lit("ans"), lit("a24"), ans_s(fe_answer(fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")), lit("accept"), pjo(lit("{}")))));
+    line3(lit("ans"), lit("a25"), ans_s(fe_answer(fields0(), lit("accept"), pjo(lit("{\"x\":1}")))));
+    line3(lit("ans"), lit("a26"), ans_s(fe_answer(fields1(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")), lit(""), pjo(lit("{\"name\":\"x\"}")))));
+    line3(lit("ans"), lit("a27"), ans_s(fe_answer(fields1(lit("{\"key\":\"hid\",\"type\":\"string\",\"hidden\":true,\"required\":true}")), lit("accept"), pjo(lit("{\"hid\":\"v\"}")))));
+    line3(lit("ans"), lit("a28"), ans_s(fe_answer(fields1(lit("{\"key\":\"ext\",\"type\":\"external\",\"hidden\":true,\"default\":\"dd\"}")), lit("accept"), pjo(lit("{}")))));
+    line3(lit("ans"), lit("a29"), ans_s(fe_answer(fields1(lit("{\"key\":\"color\",\"type\":\"string\",\"custom\":true,\"options\":[{\"value\":\"r\",\"label\":\"Red\"},{\"value\":\"g\",\"label\":\"Green\",\"description\":\"go\"}],\"default\":\"g\"}")), lit("accept"), pjo(lit("{\"color_custom\":\"only\"}")))));
+    line3(lit("ans"), lit("a30"), ans_s(fe_answer(fields1(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"A\"},{\"value\":\"b\",\"label\":\"B\"}]}")), lit("accept"), pjo(lit("{\"tags\":[\"a\",\"b\"],\"tags_custom\":\"  c  \"}")))));
+}
+
+fn params_cases() {
+    line3(lit("par"), lit("p01"), json_t_to_string(fe_create_params(lit("ses_1"), Some(lit("call_9")), lit("Pick one"), pj(lit("{\"type\":\"object\"}")))));
+    line3(lit("par"), lit("p02"), json_t_to_string(fe_create_params(lit("ses_2"), None, lit("Hello"), pj(lit("{\"type\":\"object\",\"properties\":{}}")))));
+    line3(lit("par"), lit("p03"), json_t_to_string(fe_create_params(lit("s"), Some(lit("")), lit("msg with \"quotes\" and \\ slash"), pj(lit("null")))));
+    line3(lit("par"), lit("p04"), json_t_to_string(fe_create_params(lit(""), None, lit(""), pj(lit("[]")))));
+}
+
+fn fld_dump(text: Str) -> Str {
+    let one: Vec<JsonT> = fields1(text);
+    let store: FeStore = fe_elicit_all(fe_parse_fields(&one));
+    if len(store.fields) == 0 { return lit("none"); };
+    let keys: Vec<Str> = Vec::new();
+    let s: Str = esc(store.fields[0].key);
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, esc(store.fields[0].type_));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, bstr(store.fields[0].required));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, bstr(store.fields[0].custom));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, bstr(store.fields[0].hidden));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, bstr(fe_is_select(&store, 0)));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, bstr(fe_collects_secret(&store, 0)));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, bstr(fe_credential_like(&store, 0)));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, bstr(fe_representable(&store, 0, &keys)));
+    return s;
+}
+
+
+fn fld_cases_0() {
+    line3(lit("fld"), lit("f00"), fld_dump(lit("{\"key\":\"name\",\"type\":\"string\",\"title\":\"Name\",\"required\":true}")));
+    line3(lit("fld"), lit("f01"), fld_dump(lit("{\"key\":\"color\",\"type\":\"string\",\"options\":[{\"value\":\"r\",\"label\":\"Red\"},{\"value\":\"g\",\"label\":\"Green\",\"description\":\"go\"}],\"default\":\"g\"}")));
+    line3(lit("fld"), lit("f02"), fld_dump(lit("{\"key\":\"color\",\"type\":\"string\",\"custom\":true,\"options\":[{\"value\":\"r\",\"label\":\"Red\"},{\"value\":\"g\",\"label\":\"Green\",\"description\":\"go\"}],\"default\":\"g\"}")));
+    line3(lit("fld"), lit("f03"), fld_dump(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"options\":[{\"value\":\"a\",\"label\":\"A\"},{\"value\":\"b\",\"label\":\"B\"}],\"minItems\":1,\"maxItems\":3,\"required\":true}")));
+    line3(lit("fld"), lit("f04"), fld_dump(lit("{\"key\":\"tags\",\"type\":\"multiselect\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"A\"},{\"value\":\"b\",\"label\":\"B\"}]}")));
+    line3(lit("fld"), lit("f05"), fld_dump(lit("{\"key\":\"api_key\",\"type\":\"string\"}")));
+    line3(lit("fld"), lit("f06"), fld_dump(lit("{\"key\":\"provider\",\"type\":\"string\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"API key A\"},{\"value\":\"b\",\"label\":\"B\"}]}")));
+    line3(lit("fld"), lit("f07"), fld_dump(lit("{\"key\":\"token_ok\",\"type\":\"boolean\"}")));
+}
+
+fn fld_cases_1() {
+    line3(lit("fld"), lit("f08"), fld_dump(lit("{\"key\":\"hid\",\"type\":\"string\",\"hidden\":true,\"required\":true}")));
+    line3(lit("fld"), lit("f09"), fld_dump(lit("{\"key\":\"ext\",\"type\":\"external\"}")));
+    line3(lit("fld"), lit("f10"), fld_dump(lit("{\"key\":\"when_date\",\"type\":\"date\"}")));
+    line3(lit("fld"), lit("f11"), fld_dump(lit("{\"key\":\"m\",\"type\":\"string\",\"options\":[{\"value\":\"a\"},{\"value\":\"b\",\"label\":\"B\"},42,{\"label\":\"C\"},{\"value\":\"d\",\"label\":\"D\",\"description\":5}]}")));
+    line3(lit("fld"), lit("f12"), fld_dump(lit("{\"key\":\"s\",\"type\":\"string\",\"options\":[]}")));
+    line3(lit("fld"), lit("f13"), fld_dump(lit("{\"key\":\"s\",\"type\":\"multiselect\",\"options\":[]}")));
+    line3(lit("fld"), lit("f14"), fld_dump(lit("{\"key\":\"x\"}")));
+    line3(lit("fld"), lit("f15"), fld_dump(lit("{\"type\":\"string\"}")));
+}
+
+fn fld_cases_2() {
+    line3(lit("fld"), lit("f16"), fld_dump(lit("[]")));
+    line3(lit("fld"), lit("f17"), fld_dump(lit("\"str\"")));
+    line3(lit("fld"), lit("f18"), fld_dump(lit("{\"key\":5,\"type\":\"string\"}")));
+    line3(lit("fld"), lit("f19"), fld_dump(lit("{\"key\":\"k\",\"type\":\"string\",\"required\":\"yes\"}")));
+    line3(lit("fld"), lit("f20"), fld_dump(lit("{\"key\":\"k\",\"type\":\"number\",\"minimum\":\"5\"}")));
+    line3(lit("fld"), lit("f21"), fld_dump(lit("{\"key\":\"k\",\"type\":\"string\",\"options\":\"x\"}")));
+    line3(lit("fld"), lit("f22"), fld_dump(lit("{\"key\":\"k\",\"type\":\"multiselect\",\"options\":[{\"value\":\"a\"}]}")));
+    line3(lit("fld"), lit("f23"), fld_dump(lit("{\"key\":\"k\",\"type\":\"string\",\"options\":[{\"value\":\"a\",\"label\":\"A\"}],\"custom\":true,\"required\":true}")));
+}
+
+fn fld_cases_3() {
+    line3(lit("fld"), lit("f24"), fld_dump(lit("{\"key\":\"k\",\"type\":\"multiselect\",\"custom\":true,\"options\":[{\"value\":\"a\",\"label\":\"A\"}],\"maxItems\":2}")));
+    line3(lit("fld"), lit("f25"), fld_dump(lit("{\"key\":\"k\",\"type\":\"string\",\"default\":[\"a\",\"b\"],\"options\":[{\"value\":\"a\",\"label\":\"A\"}]}")));
+    line3(lit("fld"), lit("f26"), fld_dump(lit("{\"key\":\"k\",\"type\":\"boolean\",\"custom\":true}")));
+    line3(lit("fld"), lit("f27"), fld_dump(lit("{\"key\":\"k\",\"type\":\"number\",\"custom\":true}")));
+    line3(lit("fld"), lit("f28"), fld_dump(lit("null")));
+    line3(lit("fld"), lit("f29"), fld_dump(lit("true")));
+    line3(lit("fld"), lit("f30"), fld_dump(lit("{\"key\":\"k\",\"type\":\"string\",\"when\":null}")));
+    line3(lit("fld"), lit("f31"), fld_dump(lit("{\"key\":\"k\",\"type\":\"string\",\"hidden\":true,\"required\":true,\"default\":null}")));
+}
+
+fn cred_cases_0() {
+    line3(lit("cred"), esc(lit("Password")), bstr(fe_credential_like_text(lit("Password"))));
+    line3(lit("cred"), esc(lit("my API-KEY here")), bstr(fe_credential_like_text(lit("my API-KEY here"))));
+    line3(lit("cred"), esc(lit("tokens")), bstr(fe_credential_like_text(lit("tokens"))));
+    line3(lit("cred"), esc(lit("privatekey")), bstr(fe_credential_like_text(lit("privatekey"))));
+    line3(lit("cred"), esc(lit("pass")), bstr(fe_credential_like_text(lit("pass"))));
+    line3(lit("cred"), esc(lit("SECRET")), bstr(fe_credential_like_text(lit("SECRET"))));
+    line3(lit("cred"), esc(lit("credentials")), bstr(fe_credential_like_text(lit("credentials"))));
+    line3(lit("cred"), esc(lit("api key")), bstr(fe_credential_like_text(lit("api key"))));
+    line3(lit("cred"), esc(lit("monkey")), bstr(fe_credential_like_text(lit("monkey"))));
+    line3(lit("cred"), esc(lit("tokenize")), bstr(fe_credential_like_text(lit("tokenize"))));
+}
+
+fn cred_cases_1() {
+    line3(lit("cred"), esc(lit("APIKEY")), bstr(fe_credential_like_text(lit("APIKEY"))));
+    line3(lit("cred"), esc(lit("private key")), bstr(fe_credential_like_text(lit("private key"))));
+    line3(lit("cred"), esc(lit("passphrase")), bstr(fe_credential_like_text(lit("passphrase"))));
+    line3(lit("cred"), esc(lit("auth")), bstr(fe_credential_like_text(lit("auth"))));
+    line3(lit("cred"), esc(lit("bearer")), bstr(fe_credential_like_text(lit("bearer"))));
+    line3(lit("cred"), esc(lit("x-api-key")), bstr(fe_credential_like_text(lit("x-api-key"))));
+    line3(lit("cred"), esc(lit("credentialed")), bstr(fe_credential_like_text(lit("credentialed"))));
+    line3(lit("cred"), esc(lit("secrets")), bstr(fe_credential_like_text(lit("secrets"))));
+    line3(lit("cred"), esc(lit("mysecret")), bstr(fe_credential_like_text(lit("mysecret"))));
+    line3(lit("cred"), esc(lit("token123")), bstr(fe_credential_like_text(lit("token123"))));
+}
+
+fn cred_cases_2() {
+    line3(lit("cred"), esc(lit("123token")), bstr(fe_credential_like_text(lit("123token"))));
+    line3(lit("cred"), esc(lit("pa55word")), bstr(fe_credential_like_text(lit("pa55word"))));
+    line3(lit("cred"), esc(lit("pass word")), bstr(fe_credential_like_text(lit("pass word"))));
+    line3(lit("cred"), esc(lit("key")), bstr(fe_credential_like_text(lit("key"))));
+    line3(lit("cred"), esc(lit("api")), bstr(fe_credential_like_text(lit("api"))));
+    line3(lit("cred"), esc(lit("private")), bstr(fe_credential_like_text(lit("private"))));
+    line3(lit("cred"), esc(lit("public key")), bstr(fe_credential_like_text(lit("public key"))));
+    line3(lit("cred"), esc(lit("")), bstr(fe_credential_like_text(lit(""))));
+    line3(lit("cred"), esc(lit("a")), bstr(fe_credential_like_text(lit("a"))));
+    line3(lit("cred"), esc(lit("TOKEN")), bstr(fe_credential_like_text(lit("TOKEN"))));
+}
+
+fn cred_cases_3() {
+    line3(lit("cred"), esc(lit("api_key")), bstr(fe_credential_like_text(lit("api_key"))));
+    line3(lit("cred"), esc(lit("api-key")), bstr(fe_credential_like_text(lit("api-key"))));
+    line3(lit("cred"), esc(lit("private_key")), bstr(fe_credential_like_text(lit("private_key"))));
+    line3(lit("cred"), esc(lit("private-key")), bstr(fe_credential_like_text(lit("private-key"))));
+    line3(lit("cred"), esc(lit("passWORD")), bstr(fe_credential_like_text(lit("passWORD"))));
+    line3(lit("cred"), esc(lit("sEcReT")), bstr(fe_credential_like_text(lit("sEcReT"))));
+    line3(lit("cred"), esc(lit("tok")), bstr(fe_credential_like_text(lit("tok"))));
+    line3(lit("cred"), esc(lit("en")), bstr(fe_credential_like_text(lit("en"))));
+}
+
+fn num_probe(text: Str) {
+    let bits: Option<u64> = fe_parse_f64_bits(text);
+    match bits {
+        Some(b) => {
+            line3(lit("bits"), esc(text), hex16(b));
+            line3(lit("num"), esc(text), json_t_to_string(fe_number_json(b)));
+        },
+        None => {
+            line3(lit("bits"), esc(text), lit("none"));
+            line3(lit("num"), esc(text), lit("none"));
+        }
+    };
+}
+
+
+fn num_cases_0() {
+    num_probe(lit("0"));
+    num_probe(lit("-0"));
+    num_probe(lit("1.5"));
+    num_probe(lit("-1.5"));
+    num_probe(lit("1e21"));
+    num_probe(lit("-1e21"));
+    num_probe(lit("9223372036854775808"));
+    num_probe(lit("4611686018427387904"));
+    num_probe(lit("-4611686018427387904"));
+    num_probe(lit("0.1"));
+}
+
+fn num_cases_1() {
+    num_probe(lit("123456789.25"));
+    num_probe(lit("5e-324"));
+    num_probe(lit("2.4703282292062327e-324"));
+    num_probe(lit("2.4703282292062328e-324"));
+    num_probe(lit("1.7976931348623157e308"));
+    num_probe(lit("1.7976931348623159e308"));
+    num_probe(lit("100"));
+    num_probe(lit("-3"));
+    num_probe(lit("2.5e-5"));
+    num_probe(lit("1e15"));
+}
+
+fn num_cases_2() {
+    num_probe(lit("1e16"));
+    num_probe(lit("0.0001"));
+    num_probe(lit("0.00001"));
+    num_probe(lit("9007199254740993"));
+    num_probe(lit("0.30000000000000004"));
+    num_probe(lit("3.141592653589793"));
+    num_probe(lit("1e-7"));
+    num_probe(lit("1234567.891"));
+    num_probe(lit("0.5"));
+    num_probe(lit("2.5"));
+}
+
+fn num_cases_3() {
+    num_probe(lit("1e100"));
+    num_probe(lit("1e-100"));
+    num_probe(lit("4.9e-324"));
+    num_probe(lit("2.2250738585072014e-308"));
+    num_probe(lit("2.2250738585072009e-308"));
+    num_probe(lit("inf"));
+    num_probe(lit("-inf"));
+    num_probe(lit("nan"));
+    num_probe(lit("-nan"));
+    num_probe(lit("1_000.5"));
+}
+
+fn num_cases_4() {
+    num_probe(lit("0x1.8p1"));
+    num_probe(lit("0x1p-1074"));
+    num_probe(lit("0x1p-1075"));
+    num_probe(lit(" 2.5"));
+    num_probe(lit("+2.5"));
+    num_probe(lit(".5"));
+    num_probe(lit("1."));
+    num_probe(lit("1e"));
+    num_probe(lit("abc"));
+    num_probe(lit(""));
+}
+
+fn num_cases_5() {
+    num_probe(lit("1.5 "));
+    num_probe(lit("0x"));
+    num_probe(lit("0x1p"));
+    num_probe(lit("1e999999999999999999"));
+    num_probe(lit("1e-999999999999999999"));
+    num_probe(lit("0.00000000000000000000000001"));
+    num_probe(lit("123456789012345678901234567890.5"));
+    num_probe(lit("0.17976931348623157e309"));
+    num_probe(lit("17976931348623157e292"));
+    num_probe(lit("0x1.fffffffffffffp1023"));
+}
+
+fn num_cases_6() {
+    num_probe(lit("0x1.00000000000008p0"));
+    num_probe(lit("0x1.0000000000000800001p0"));
+    num_probe(lit("Infinity"));
+    num_probe(lit("INFINITY"));
+    num_probe(lit("NaN"));
+    num_probe(lit("_1"));
+    num_probe(lit("1_"));
+    num_probe(lit("1_.5"));
+    num_probe(lit("1._5"));
+    num_probe(lit("0X1P4"));
+}
+
+fn num_cases_7() {
+    num_probe(lit("0x1.8"));
+    num_probe(lit("1E5"));
+    num_probe(lit("1e+5"));
+    num_probe(lit(".e5"));
+    num_probe(lit("0.5e1"));
+    num_probe(lit("007"));
+    num_probe(lit("0.00700"));
+    num_probe(lit("7e-3"));
+    num_probe(lit("123.456e2"));
+    num_probe(lit("9.999999999999999e99"));
+}
+
+fn num_cases_8() {
+    num_probe(lit("1.0000000000000002"));
+    num_probe(lit("0.9999999999999999"));
+    num_probe(lit("4503599627370496.5"));
+    num_probe(lit("4503599627370497"));
+    num_probe(lit("9007199254740992"));
+    num_probe(lit("9007199254740994"));
+    num_probe(lit("18446744073709551616"));
+    num_probe(lit("0.1e-310"));
+    num_probe(lit("2.5e-324"));
+    num_probe(lit("7.4e-324"));
+}
+
+fn num_cases_9() {
+    num_probe(lit("1.5e-323"));
+    num_probe(lit("3e-324"));
+    num_probe(lit("6e-324"));
+    num_probe(lit("1e-323"));
+}
+
+fn main() {
+    line3(lit("msg"), lit("unshown"), esc(fe_unshown_question_message()));
+    schema_cases_0();
+    schema_cases_1();
+    schema_cases_2();
+    schema_cases_3();
+    schema_cases_4();
+    schema_cases_5();
+    schema_cases_6();
+    schema_cases_7();
+    schema_cases_8();
+    answer_cases_0();
+    answer_cases_1();
+    answer_cases_2();
+    answer_cases_3();
+    params_cases();
+    fld_cases_0();
+    fld_cases_1();
+    fld_cases_2();
+    fld_cases_3();
+    cred_cases_0();
+    cred_cases_1();
+    cred_cases_2();
+    cred_cases_3();
+    num_cases_0();
+    num_cases_1();
+    num_cases_2();
+    num_cases_3();
+    num_cases_4();
+    num_cases_5();
+    num_cases_6();
+    num_cases_7();
+    num_cases_8();
+    num_cases_9();
+}

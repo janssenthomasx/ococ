@@ -1,0 +1,3 @@
+@import "../src/tui_slot.sla"
+@import "probe_cases_probes.sla"
+fn main() -> i32 { println(format("ok probes")); return 0; }

@@ -1,0 +1,11 @@
+@import "../src/tui_slot.sla"
+fn lit(s: string) -> Str { return str_from_string(s); }
+fn main() -> i32 {
+    let paths: Vec<Str> = tui_mounted_paths(false, true);
+    let claims: Vec<TuiClaim> = Vec::new();
+    claims.push(TuiClaim { placement: lit("append"), path: lit("prompt.footer"), text: lit("A") });
+    claims.push(TuiClaim { placement: lit("replace"), path: lit("prompt.footer"), text: lit("R") });
+    let resolved: TuiResolved = tui_resolve(paths, claims);
+    println(format("slotted={} sup={} deg={}", len(resolved.slotted), len(resolved.suppressed), len(resolved.degraded)));
+    return 0;
+}

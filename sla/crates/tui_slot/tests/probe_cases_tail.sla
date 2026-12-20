@@ -1,0 +1,236 @@
+fn ts_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ts_claim(placement: string, path: string, text: string) -> TuiClaim {
+    return TuiClaim { placement: ts_lit(placement), path: ts_lit(path), text: ts_lit(text) };
+}
+
+fn ts_case_count() -> i64 { return 33; }
+
+fn ts_valid_count() -> i64 { return 17; }
+fn ts_valid_of(i: i64) -> Str {
+    if i == 0 { return ts_lit(""); };
+    if i == 1 { return ts_lit("."); };
+    if i == 2 { return ts_lit(".."); };
+    if i == 3 { return ts_lit("..."); };
+    if i == 4 { return ts_lit("a"); };
+    if i == 5 { return ts_lit("a."); };
+    if i == 6 { return ts_lit(".a"); };
+    if i == 7 { return ts_lit("a..b"); };
+    if i == 8 { return ts_lit("a.b"); };
+    if i == 9 { return ts_lit("a.b."); };
+    if i == 10 { return ts_lit(".a.b"); };
+    if i == 11 { return ts_lit("a...b"); };
+    if i == 12 { return ts_lit("a.b.c"); };
+    if i == 13 { return ts_lit("a b"); };
+    if i == 14 { return ts_lit("a/b"); };
+    if i == 15 { return ts_lit("-a"); };
+    if i == 16 { return ts_lit("a-"); };
+    return ts_lit("");
+}
+
+fn ts_contains_count() -> i64 { return 14; }
+fn ts_contains_a_of(i: i64) -> Str {
+    if i == 0 { return ts_lit("a"); };
+    if i == 1 { return ts_lit("a"); };
+    if i == 2 { return ts_lit("a"); };
+    if i == 3 { return ts_lit("a"); };
+    if i == 4 { return ts_lit("a.b"); };
+    if i == 5 { return ts_lit("a.b"); };
+    if i == 6 { return ts_lit(""); };
+    if i == 7 { return ts_lit(""); };
+    if i == 8 { return ts_lit(""); };
+    if i == 9 { return ts_lit("a"); };
+    if i == 10 { return ts_lit("a.b"); };
+    if i == 11 { return ts_lit("ab"); };
+    if i == 12 { return ts_lit("a"); };
+    if i == 13 { return ts_lit(""); };
+    return ts_lit("");
+}
+fn ts_contains_p_of(i: i64) -> Str {
+    if i == 0 { return ts_lit("a"); };
+    if i == 1 { return ts_lit("a.b"); };
+    if i == 2 { return ts_lit("ab"); };
+    if i == 3 { return ts_lit("a."); };
+    if i == 4 { return ts_lit("a.b.c"); };
+    if i == 5 { return ts_lit("a.bc"); };
+    if i == 6 { return ts_lit("a"); };
+    if i == 7 { return ts_lit(".a"); };
+    if i == 8 { return ts_lit("."); };
+    if i == 9 { return ts_lit("a.b.c"); };
+    if i == 10 { return ts_lit("a.b"); };
+    if i == 11 { return ts_lit("a.b"); };
+    if i == 12 { return ts_lit(""); };
+    if i == 13 { return ts_lit(""); };
+    return ts_lit("");
+}
+
+fn ts_depth_count() -> i64 { return 7; }
+fn ts_depth_of(i: i64) -> Str {
+    if i == 0 { return ts_lit(""); };
+    if i == 1 { return ts_lit("a"); };
+    if i == 2 { return ts_lit("a.b"); };
+    if i == 3 { return ts_lit("a..b"); };
+    if i == 4 { return ts_lit("."); };
+    if i == 5 { return ts_lit("a.b.c.d"); };
+    if i == 6 { return ts_lit(".."); };
+    return ts_lit("");
+}
+
+fn ts_ancestor_count() -> i64 { return 15; }
+fn ts_ancestor_path_of(i: i64) -> Str {
+    if i == 0 { return ts_lit("a.b.c"); };
+    if i == 1 { return ts_lit("a.b.c"); };
+    if i == 2 { return ts_lit("a.b.c"); };
+    if i == 3 { return ts_lit("a.b.c"); };
+    if i == 4 { return ts_lit("a"); };
+    if i == 5 { return ts_lit("a.b"); };
+    if i == 6 { return ts_lit(".a.b"); };
+    if i == 7 { return ts_lit(".a.b"); };
+    if i == 8 { return ts_lit(".a.b"); };
+    if i == 9 { return ts_lit("a.b.c.d"); };
+    if i == 10 { return ts_lit("x.y"); };
+    if i == 11 { return ts_lit("a..b"); };
+    if i == 12 { return ts_lit("a.b."); };
+    if i == 13 { return ts_lit(""); };
+    if i == 14 { return ts_lit("a.b.c"); };
+    return ts_lit("");
+}
+fn ts_ancestor_paths_of(i: i64) -> Vec<Str> {
+    if i == 0 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a.b"));
+        return v;
+    };
+    if i == 1 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        return v;
+    };
+    if i == 2 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a.b.c"));
+        return v;
+    };
+    if i == 3 {
+        let v: Vec<Str> = Vec::new();
+        return v;
+    };
+    if i == 4 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        return v;
+    };
+    if i == 5 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        return v;
+    };
+    if i == 6 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit(".a"));
+        return v;
+    };
+    if i == 7 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 8 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit(".a"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 9 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b.c"));
+        return v;
+    };
+    if i == 10 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        return v;
+    };
+    if i == 11 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        return v;
+    };
+    if i == 12 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        return v;
+    };
+    if i == 13 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        return v;
+    };
+    if i == 14 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a"));
+        return v;
+    };
+    return Vec::new();
+}
+
+fn ts_lines_count() -> i64 { return 10; }
+fn ts_lines_texts_of(i: i64) -> Vec<Str> {
+    if i == 0 {
+        let v: Vec<Str> = Vec::new();
+        return v;
+    };
+    if i == 1 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 2 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        return v;
+    };
+    if i == 3 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a\n"));
+        return v;
+    };
+    if i == 4 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("\n"));
+        return v;
+    };
+    if i == 5 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a\n\nb"));
+        return v;
+    };
+    if i == 6 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("x"));
+        v.push(ts_lit("y\nz"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 7 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("\n\n"));
+        return v;
+    };
+    if i == 8 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a\rb"));
+        return v;
+    };
+    if i == 9 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("trailing\n\n"));
+        return v;
+    };
+    return Vec::new();
+}

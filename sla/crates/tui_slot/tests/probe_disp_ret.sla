@@ -1,0 +1,29 @@
+@import "../src/tui_slot.sla"
+fn ts_lit(s: string) -> Str { return str_from_string(s); }
+fn ts_claim(placement: string, path: string, text: string) -> TuiClaim { return TuiClaim { placement: ts_lit(placement), path: ts_lit(path), text: ts_lit(text) }; }
+fn grp0(i: i64) -> Vec<TuiClaim> { let v: Vec<TuiClaim> = Vec::new(); v.push(ts_claim("append", "a", "x")); return v; }
+fn grp1(i: i64) -> Vec<TuiClaim> { let v: Vec<TuiClaim> = Vec::new(); v.push(ts_claim("append", "a", "x")); return v; }
+fn grp2(i: i64) -> Vec<TuiClaim> { let v: Vec<TuiClaim> = Vec::new(); v.push(ts_claim("append", "a", "x")); return v; }
+fn grp3(i: i64) -> Vec<TuiClaim> { let v: Vec<TuiClaim> = Vec::new(); v.push(ts_claim("append", "a", "x")); return v; }
+fn grp4(i: i64) -> Vec<TuiClaim> { let v: Vec<TuiClaim> = Vec::new(); v.push(ts_claim("append", "a", "x")); return v; }
+fn grp5(i: i64) -> Vec<TuiClaim> { let v: Vec<TuiClaim> = Vec::new(); v.push(ts_claim("append", "a", "x")); return v; }
+fn grp6(i: i64) -> Vec<TuiClaim> { let v: Vec<TuiClaim> = Vec::new(); v.push(ts_claim("append", "a", "x")); return v; }
+fn grp7(i: i64) -> Vec<TuiClaim> { let v: Vec<TuiClaim> = Vec::new(); v.push(ts_claim("append", "a", "x")); return v; }
+fn grp8(i: i64) -> Vec<TuiClaim> { let v: Vec<TuiClaim> = Vec::new(); v.push(ts_claim("append", "a", "x")); return v; }
+fn grp9(i: i64) -> Vec<TuiClaim> { let v: Vec<TuiClaim> = Vec::new(); v.push(ts_claim("append", "a", "x")); return v; }
+fn grp10(i: i64) -> Vec<TuiClaim> { let v: Vec<TuiClaim> = Vec::new(); v.push(ts_claim("append", "a", "x")); return v; }
+fn disp(i: i64) -> Vec<TuiClaim> {
+    if i < 3 { return grp0(i); };
+    if i < 6 { return grp1(i); };
+    if i < 9 { return grp2(i); };
+    if i < 12 { return grp3(i); };
+    if i < 15 { return grp4(i); };
+    if i < 18 { return grp5(i); };
+    if i < 21 { return grp6(i); };
+    if i < 24 { return grp7(i); };
+    if i < 27 { return grp8(i); };
+    if i < 30 { return grp9(i); };
+    if i < 33 { return grp10(i); };
+    return Vec::new();
+}
+fn main() -> i32 { println(format("{}", len(disp(0)))); return 0; }

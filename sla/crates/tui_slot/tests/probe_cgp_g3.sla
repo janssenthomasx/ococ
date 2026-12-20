@@ -1,0 +1,3 @@
+@import "../src/tui_slot.sla"
+@import "probe_cg_g3.sla"
+fn main() -> i32 { println(format("ok")); return 0; }

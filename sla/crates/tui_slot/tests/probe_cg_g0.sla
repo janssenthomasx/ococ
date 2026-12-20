@@ -1,0 +1,81 @@
+fn ts_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ts_claim(placement: string, path: string, text: string) -> TuiClaim {
+    return TuiClaim { placement: ts_lit(placement), path: ts_lit(path), text: ts_lit(text) };
+}
+
+fn ts_case_count() -> i64 { return 33; }
+
+fn ts_claims_g0(i: i64) -> Vec<TuiClaim> {
+    if i == 0 {
+        let v: Vec<TuiClaim> = Vec::new();
+        return v;
+    };
+    if i == 1 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("before", "prompt.footer", "BEFORE"));
+        v.push(ts_claim("prepend", "prompt.footer", "PREPEND"));
+        v.push(ts_claim("append", "prompt.footer", "APPEND"));
+        v.push(ts_claim("after", "prompt.footer", "AFTER"));
+        return v;
+    };
+    if i == 2 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("replace", "prompt.footer.status", "INNER-REPLACE"));
+        v.push(ts_claim("append", "prompt.footer.status", "INNER-APPEND"));
+        v.push(ts_claim("replace", "prompt.footer", "FIRST"));
+        v.push(ts_claim("replace", "prompt.footer", "TAKEOVER"));
+        v.push(ts_claim("before", "prompt.footer", "BEFORE"));
+        v.push(ts_claim("after", "prompt.footer", "AFTER"));
+        v.push(ts_claim("prepend", "prompt.footer", "INSIDE"));
+        return v;
+    };
+    if i == 3 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("append", "prompt.footer.missing", "DEGRADED"));
+        v.push(ts_claim("replace", "prompt.footer.missing", "GONE"));
+        v.push(ts_claim("append", "no.such.path", "ORPHAN"));
+        v.push(ts_claim("append", ".bad", "INVALID"));
+        return v;
+    };
+    if i == 4 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("append", "a", "X"));
+        v.push(ts_claim("replace", "a", "R"));
+        v.push(ts_claim("before", "a.b", "Y"));
+        v.push(ts_claim("append", "a..b", "Z"));
+        return v;
+    };
+    if i == 5 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("replace", "", "E1"));
+        v.push(ts_claim("replace", ".a", "E2"));
+        v.push(ts_claim("replace", "a.", "E3"));
+        v.push(ts_claim("replace", "a..b", "E4"));
+        v.push(ts_claim("replace", "..", "E5"));
+        v.push(ts_claim("replace", ".", "E6"));
+        v.push(ts_claim("replace", "a", "OK"));
+        return v;
+    };
+    if i == 6 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("before", "a..b", "B"));
+        v.push(ts_claim("prepend", ".x", "P"));
+        v.push(ts_claim("append", "a.", "A"));
+        v.push(ts_claim("after", "", "F"));
+        v.push(ts_claim("append", "a", "OK"));
+        return v;
+    };
+    if i == 7 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("replace", "a", "R1"));
+        v.push(ts_claim("replace", "a", "R2"));
+        v.push(ts_claim("replace", "a", "R3"));
+        v.push(ts_claim("replace", "a.b", "RB"));
+        return v;
+    };
+    return Vec::new();
+}
+

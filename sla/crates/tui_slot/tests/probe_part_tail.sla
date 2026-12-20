@@ -1,0 +1,3 @@
+@import "../src/tui_slot.sla"
+@import "probe_cases_tail.sla"
+fn main() -> i32 { println(format("ok tail")); return 0; }

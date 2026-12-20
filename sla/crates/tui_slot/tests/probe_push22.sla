@@ -1,0 +1,30 @@
+@import "../src/tui_slot.sla"
+fn ts_lit(s: string) -> Str { return str_from_string(s); }
+fn ts_claim(placement: string, path: string, text: string) -> TuiClaim { return TuiClaim { placement: ts_lit(placement), path: ts_lit(path), text: ts_lit(text) }; }
+fn big(i: i64) -> Vec<TuiClaim> {
+    let v: Vec<TuiClaim> = Vec::new();
+    v.push(ts_claim("append", "a.b", "t0"));
+    v.push(ts_claim("append", "a.b", "t1"));
+    v.push(ts_claim("append", "a.b", "t2"));
+    v.push(ts_claim("append", "a.b", "t3"));
+    v.push(ts_claim("append", "a.b", "t4"));
+    v.push(ts_claim("append", "a.b", "t5"));
+    v.push(ts_claim("append", "a.b", "t6"));
+    v.push(ts_claim("append", "a.b", "t7"));
+    v.push(ts_claim("append", "a.b", "t8"));
+    v.push(ts_claim("append", "a.b", "t9"));
+    v.push(ts_claim("append", "a.b", "t10"));
+    v.push(ts_claim("append", "a.b", "t11"));
+    v.push(ts_claim("append", "a.b", "t12"));
+    v.push(ts_claim("append", "a.b", "t13"));
+    v.push(ts_claim("append", "a.b", "t14"));
+    v.push(ts_claim("append", "a.b", "t15"));
+    v.push(ts_claim("append", "a.b", "t16"));
+    v.push(ts_claim("append", "a.b", "t17"));
+    v.push(ts_claim("append", "a.b", "t18"));
+    v.push(ts_claim("append", "a.b", "t19"));
+    v.push(ts_claim("append", "a.b", "t20"));
+    v.push(ts_claim("append", "a.b", "t21"));
+    return v;
+}
+fn main() -> i32 { println(format("{}", len(big(0)))); return 0; }

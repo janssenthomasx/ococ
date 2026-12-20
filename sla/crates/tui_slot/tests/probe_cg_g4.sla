@@ -1,0 +1,23 @@
+fn ts_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ts_claim(placement: string, path: string, text: string) -> TuiClaim {
+    return TuiClaim { placement: ts_lit(placement), path: ts_lit(path), text: ts_lit(text) };
+}
+
+fn ts_case_count() -> i64 { return 33; }
+
+fn ts_claims_g4(i: i64) -> Vec<TuiClaim> {
+    if i == 32 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("prepend", "a", "PRE"));
+        v.push(ts_claim("append", "a", "APP"));
+        v.push(ts_claim("before", "a", "BEF\nBEF2"));
+        v.push(ts_claim("after", "a", "AFT"));
+        v.push(ts_claim("replace", "a", "W1\n\nW3"));
+        return v;
+    };
+    return Vec::new();
+}
+

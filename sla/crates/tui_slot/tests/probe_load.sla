@@ -1,0 +1,6 @@
+@import "../src/tui_slot.sla"
+@import "tui_slot_cases.sla"
+fn main() -> i32 {
+    println(format("loaded cases={}", ts_case_count()));
+    return 0;
+}

@@ -1,0 +1,1525 @@
+// Form_elicitation -- SLA port of lib/form_elicitation.ml:
+// ACP form elicitation. A Form becomes an ACP elicitation/create
+// requestedSchema only for credential-free kinds (question,
+// websearch.provider), never collecting secrets; answers map
+// back through the custom-answer fields.
+//
+// Representation mappings (behavior identical):
+//   - Json.t -> JsonT (json crate); field order preserved,
+//     List.assoc_opt first-match via json_find_in_fields.
+//   - float option (minimum/maximum) -> Option<u64> bit
+//     pattern (Option<f64> is outside the SLA subset, G6).
+//   - when_ : Json.t option -> has_when bool (the original
+//     only tests presence).
+//   - answer's (string * Json.t) list option -> FeAnswer
+//     { ok, fields } (Option<Vec<..>> is outside the subset).
+//   - Float.is_integer / int_of_float emulate OCaml's 63-bit
+//     semantics exactly (G63): integer-valued finite floats
+//     are integers (inf/nan are not); int_of_float truncates
+//     toward zero, wraps modulo 2^63 into [-2^62, 2^62), and
+//     yields 0 for NaN or |f| >= 2^63 (cvttsd2si indefinite
+//     value tagged). Printf "%g" is sr_g6 (shell_result).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../shell_result/src/shell_result.sla"
+
+fn fe_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn fe_unshown_question_message() -> Str {
+    return fe_lit("The question couldn't be shown to the user in this client. Continue without an answer: make reasonable assumptions and state them, or ask the user in your reply if you can't proceed.");
+}
+
+// String.lowercase_ascii.
+fn fe_lower(s: Str) -> Str {
+    let out: Str = fe_lit("");
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out = str_cat(out, fe_byte_str(b));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fe_byte_str(b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(b as u8);
+    return str_from_vec(v);
+}
+
+// Substring test on bytes (the original scans String.sub).
+fn fe_contains(hay: Str, needle: Str) -> bool {
+    if needle.len == 0 { return true; };
+    if needle.len > hay.len { return false; };
+    let i: u64 = 0;
+    let last: u64 = hay.len - needle.len;
+    while i <= last {
+        if str_equal(str_sub(hay, i, needle.len), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn fe_needle(i: i64) -> Str {
+    if i == 0 { return fe_lit("password"); };
+    if i == 1 { return fe_lit("passphrase"); };
+    if i == 2 { return fe_lit("secret"); };
+    if i == 3 { return fe_lit("token"); };
+    if i == 4 { return fe_lit("api_key"); };
+    if i == 5 { return fe_lit("api-key"); };
+    if i == 6 { return fe_lit("api key"); };
+    if i == 7 { return fe_lit("apikey"); };
+    if i == 8 { return fe_lit("credential"); };
+    if i == 9 { return fe_lit("private_key"); };
+    if i == 10 { return fe_lit("private-key"); };
+    if i == 11 { return fe_lit("private key"); };
+    return fe_lit("privatekey");
+}
+
+// password|passphrase|secret|token|api[_ -]?key|credential|
+// private[_ -]?key, case-insensitive.
+fn fe_credential_like_text(text: Str) -> bool {
+    let lower: Str = fe_lower(text);
+    let i: i64 = 0;
+    while i < 13 {
+        if fe_contains(lower, fe_needle(i)) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// String.trim: strips ' ', '\t', '\n', '\012', '\r'.
+fn fe_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 12 || b == 13;
+}
+
+fn fe_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && fe_trim_byte(str_byte(s, lo)) { lo = lo + 1; };
+    let hi: u64 = s.len;
+    while hi > lo && fe_trim_byte(str_byte(s, hi - 1)) { hi = hi - 1; };
+    return str_sub(s, lo, hi - lo);
+}
+
+// Json.as_int on JsonT: Some (int_of_float f) when f is
+// integer-valued and |f| < 2^53; None otherwise.
+fn fe_as_int(value: &JsonT) -> Option<i64> {
+    return match value {
+        JsonT::JNumber(raw) => {
+            let bits: Option<u64> = fe_parse_f64_bits(raw);
+            match bits {
+                Some(b) => {
+                    let f: f64 = f64_from_bits(b);
+                    let bound: f64 = 9007199254740992.0;
+                    if f < bound && f > (0.0 - bound) {
+                        let i: i64 = f as i64;
+                        if (i as f64) == f { Some(i) } else { None }
+                    } else {
+                        None
+                    }
+                },
+                None => { None }
+            }
+        },
+        _ => { None }
+    };
+}
+
+// float_of_string_opt on Number text, as bits.
+fn fe_float_bits(value: &JsonT) -> Option<u64> {
+    return match value {
+        JsonT::JNumber(raw) => { fe_parse_f64_bits(raw) },
+        _ => { None }
+    };
+}
+
+// Float.is_integer: finite and integer-valued.
+fn fe_is_integer(bits: u64) -> bool {
+    let exp: u64 = (bits >> 52) & 2047;
+    if exp == 2047 { return false; };
+    let f: f64 = f64_from_bits(bits);
+    let mag: f64 = if f < 0.0 { 0.0 - f } else { f };
+    if mag >= 4503599627370496.0 { return true; };
+    let i: i64 = f as i64;
+    return (i as f64) == f;
+}
+
+// OCaml int_of_float (63-bit): trunc toward zero, wrap modulo
+// 2^63 into [-2^62, 2^62); NaN or |f| >= 2^63 yields 0.
+fn fe_int_of_float(bits: u64) -> i64 {
+    let f: f64 = f64_from_bits(bits);
+    let lim: f64 = 9223372036854775808.0;
+    if !(f >= (0.0 - lim) && f < lim) { return 0; };
+    let t: i64 = f as i64;
+    return (t << 1) >> 1;
+}
+
+fn fe_i64_s(n: i64) -> Str {
+    return str_from_string(format("{}", n));
+}
+
+fn fe_number_json(bits: u64) -> JsonT {
+    if fe_is_integer(bits) {
+        return JsonT::JNumber(fe_i64_s(fe_int_of_float(bits)));
+    };
+    return JsonT::JNumber(fe_g6(bits));
+}
+
+// Printf "%g": sr_g6, except a sign-bit NaN prints "-nan"
+// (glibc %g; sr_g6 drops the NaN sign).
+fn fe_g6(bits: u64) -> Str {
+    let exp: u64 = (bits >> 52) & 2047;
+    let mant: u64 = bits & 4503599627370495;
+    if exp == 2047 && mant != 0 {
+        if (bits >> 63) == 1 { return fe_lit("-nan"); };
+        return fe_lit("nan");
+    };
+    return sr_g6(f64_from_bits(bits));
+}
+
+// ---- exact float_of_string_opt (OCaml caml_float_of_string)
+// ---- as f64 bits. Grammar: leading whitespace skipped,
+// ---- optional sign, then inf/infinity/nan (case-insensitive)
+// ---- or a hex float 0x<hex>[.<hex>][p<dec>] or a decimal
+// ---- float; '_' is skipped inside digit runs; the whole
+// ---- string must be consumed. Conversion is exact
+// ---- (round-to-nearest-even on the true decimal/hex value)
+// ---- via base-2^32 bignums, matching strtod.
+
+struct FeParse {
+    ok: bool,
+    bits: u64,
+}
+
+fn fe_big_norm(v: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let top: i64 = len(v) - 1;
+    while top > 0 && v[top] == 0 { top = top - 1; };
+    let i: i64 = 0;
+    while i <= top {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fe_big_is_zero(v: &Vec<u64>) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if v[i] != 0 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn fe_big_bitlen(v: &Vec<u64>) -> i64 {
+    let top: i64 = len(v) - 1;
+    while top > 0 && v[top] == 0 { top = top - 1; };
+    if len(v) == 0 || v[top] == 0 { return 0; };
+    let x: u64 = v[top];
+    let b: i64 = 0;
+    while x != 0 {
+        b = b + 1;
+        x = x >> 1;
+    }
+    return top * 32 + b;
+}
+
+fn fe_big_cmp(a: &Vec<u64>, b: &Vec<u64>) -> i64 {
+    let la: i64 = fe_big_bitlen(a);
+    let lb: i64 = fe_big_bitlen(b);
+    if la < lb { return -1; };
+    if la > lb { return 1; };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u64 = 0;
+        if i < len(a) { av = a[i]; };
+        let bv: u64 = 0;
+        if i < len(b) { bv = b[i]; };
+        if av < bv { return -1; };
+        if av > bv { return 1; };
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn fe_big_mul_small(v: &Vec<u64>, m: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(v) {
+        let cur: u64 = v[i] * m + carry;
+        out.push(cur & 4294967295);
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry != 0 {
+        out.push(carry & 4294967295);
+        carry = carry >> 32;
+    }
+    return fe_big_norm(out);
+}
+
+fn fe_big_add_small(v: &Vec<u64>, a: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let carry: u64 = a;
+    let i: i64 = 0;
+    while i < len(v) {
+        let cur: u64 = v[i] + carry;
+        out.push(cur & 4294967295);
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry != 0 {
+        out.push(carry & 4294967295);
+        carry = carry >> 32;
+    }
+    return fe_big_norm(out);
+}
+
+fn fe_big_shl(v: &Vec<u64>, bits: i64) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    if fe_big_is_zero(v) { out.push(0); return out; };
+    let limb_shift: i64 = bits / 32;
+    let bit_shift: u64 = (bits % 32) as u64;
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u64 = 0;
+    let j: i64 = 0;
+    while j < len(v) {
+        let cur: u64 = (v[j] << bit_shift) | carry;
+        out.push(cur & 4294967295);
+        if bit_shift == 0 { carry = 0; } else { carry = v[j] >> (32 - bit_shift); };
+        j = j + 1;
+    }
+    if carry != 0 { out.push(carry); };
+    return fe_big_norm(out);
+}
+
+fn fe_big_sub(a: &Vec<u64>, b: &Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let borrow: u64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: u64 = 0;
+        if i < len(b) { bv = b[i]; };
+        let cur: u64 = a[i] - bv - borrow;
+        out.push(cur & 4294967295);
+        if a[i] < bv + borrow { borrow = 1; } else { borrow = 0; };
+        i = i + 1;
+    }
+    return fe_big_norm(out);
+}
+
+fn fe_big_pow10(n: i64) -> Vec<u64> {
+    let v: Vec<u64> = Vec::new();
+    v.push(1);
+    let left: i64 = n;
+    while left >= 9 {
+        v = fe_big_mul_small(&v, 1000000000);
+        left = left - 9;
+    }
+    while left > 0 {
+        v = fe_big_mul_small(&v, 10);
+        left = left - 1;
+    }
+    return v;
+}
+
+fn fe_big_from_dec(digits: Str) -> Vec<u64> {
+    let v: Vec<u64> = Vec::new();
+    v.push(0);
+    let i: u64 = 0;
+    while i < digits.len {
+        v = fe_big_mul_small(&v, 10);
+        v = fe_big_add_small(&v, (str_byte(digits, i) - 48) as u64);
+        i = i + 1;
+    }
+    return v;
+}
+
+struct FeDivMod {
+    q: u64,
+    r: Vec<u64>,
+}
+
+// Quotient (assumed < 2^55) and remainder of n / d.
+fn fe_big_divmod(n: &Vec<u64>, d: &Vec<u64>) -> FeDivMod {
+    let r: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(n) {
+        r.push(n[i]);
+        i = i + 1;
+    }
+    let q: u64 = 0;
+    let top: i64 = fe_big_bitlen(n) - fe_big_bitlen(d);
+    let k: i64 = top;
+    while k >= 0 {
+        let ds: Vec<u64> = fe_big_shl(d, k);
+        if fe_big_cmp(&r, &ds) >= 0 {
+            r = fe_big_sub(&r, &ds);
+            q = q | (1 << (k as u64));
+        };
+        k = k - 1;
+    }
+    return FeDivMod { q: q, r: r };
+}
+
+// Round q to nearest, ties to even, given remainder r over
+// divisor d.
+fn fe_round_q(q: u64, r: &Vec<u64>, d: &Vec<u64>) -> u64 {
+    let r2: Vec<u64> = fe_big_shl(r, 1);
+    let c: i64 = fe_big_cmp(&r2, d);
+    if c > 0 { return q + 1; };
+    if c == 0 { return q + (q & 1); };
+    return q;
+}
+
+// floor(log2(n / d)) for positive n, d.
+fn fe_floor_log2_ratio(n: &Vec<u64>, d: &Vec<u64>) -> i64 {
+    let bl: i64 = fe_big_bitlen(n) - fe_big_bitlen(d);
+    if bl >= 0 {
+        let ds: Vec<u64> = fe_big_shl(d, bl);
+        if fe_big_cmp(n, &ds) >= 0 { return bl; };
+        return bl - 1;
+    };
+    let ns: Vec<u64> = fe_big_shl(n, 0 - bl);
+    if fe_big_cmp(&ns, d) >= 0 { return bl; };
+    return bl - 1;
+}
+
+// Bits of sign * (n / d) rounded to nearest-even f64.
+fn fe_ratio_to_bits(sign: bool, n: &Vec<u64>, d: &Vec<u64>) -> u64 {
+    let sbit: u64 = 0;
+    if sign { sbit = 9223372036854775808; };
+    if fe_big_is_zero(n) { return sbit; };
+    let e2: i64 = fe_floor_log2_ratio(n, d);
+    if e2 > 1023 { return sbit | 9218868437227405312; };
+    if e2 >= -1022 {
+        let shift: i64 = 52 - e2;
+        let dm: FeScaledDiv = fe_scaled_divmod(n, d, shift);
+        let q: u64 = fe_round_q(dm.q, &dm.r, &dm.d);
+        let e: i64 = e2;
+        if q == 9007199254740992 {
+            q = 4503599627370496;
+            e = e + 1;
+        };
+        if e > 1023 { return sbit | 9218868437227405312; };
+        return sbit | (((e + 1023) as u64) << 52) | (q & 4503599627370495);
+    };
+    let dm2: FeScaledDiv = fe_scaled_divmod(n, d, 1074);
+    let q2: u64 = fe_round_q(dm2.q, &dm2.r, &dm2.d);
+    if q2 == 4503599627370496 { return sbit | 4503599627370496; };
+    return sbit | q2;
+}
+
+struct FeScaledDiv {
+    q: u64,
+    r: Vec<u64>,
+    d: Vec<u64>,
+}
+
+// (n * 2^shift) / d with the effective divisor for rounding.
+fn fe_scaled_divmod(n: &Vec<u64>, d: &Vec<u64>, shift: i64) -> FeScaledDiv {
+    if shift >= 0 {
+        let ns: Vec<u64> = fe_big_shl(n, shift);
+        let dm: FeDivMod = fe_big_divmod(&ns, d);
+        let dc: Vec<u64> = Vec::new();
+        let i: i64 = 0;
+        while i < len(d) {
+            dc.push(d[i]);
+            i = i + 1;
+        }
+        return FeScaledDiv { q: dm.q, r: dm.r, d: dc };
+    };
+    let ds: Vec<u64> = fe_big_shl(d, 0 - shift);
+    let dm2: FeDivMod = fe_big_divmod(n, &ds);
+    return FeScaledDiv { q: dm2.q, r: dm2.r, d: ds };
+}
+
+fn fe_is_ws(b: i64) -> bool {
+    return b == 32 || (b >= 9 && b <= 13);
+}
+
+fn fe_is_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn fe_hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 87; };
+    if b >= 65 && b <= 70 { return b - 55; };
+    return -1;
+}
+
+// Case-insensitive word match at pos; returns end pos or -1.
+fn fe_match_word(s: Str, pos: u64, word: Str) -> i64 {
+    if pos + word.len > s.len { return -1; };
+    let i: u64 = 0;
+    while i < word.len {
+        let a: i64 = str_byte(s, pos + i);
+        let w: i64 = str_byte(word, i);
+        if a >= 65 && a <= 90 { a = a + 32; };
+        if a != w { return -1; };
+        i = i + 1;
+    }
+    return (pos + word.len) as i64;
+}
+
+struct FeScan {
+    ok: bool,
+    pos: u64,
+    digits: Str,
+    count: i64,
+}
+
+// Scan a digit run (decimal or hex) skipping '_'; digits are
+// collected normalized (hex lowercased value chars kept raw).
+fn fe_scan_digits(s: Str, pos: u64, hex: bool) -> FeScan {
+    let out: Str = fe_lit("");
+    let count: i64 = 0;
+    let p: u64 = pos;
+    while p < s.len {
+        let b: i64 = str_byte(s, p);
+        if b == 95 {
+            p = p + 1;
+        } else if hex && fe_hex_val(b) >= 0 {
+            out = str_cat(out, str_sub(s, p, 1));
+            count = count + 1;
+            p = p + 1;
+        } else if !hex && fe_is_digit(b) {
+            out = str_cat(out, str_sub(s, p, 1));
+            count = count + 1;
+            p = p + 1;
+        } else {
+            return FeScan { ok: true, pos: p, digits: out, count: count };
+        };
+    }
+    return FeScan { ok: true, pos: p, digits: out, count: count };
+}
+
+struct FeExpScan {
+    ok: bool,
+    pos: u64,
+    exp: i64,
+    count: i64,
+}
+
+// Scan exponent digits with optional sign; magnitude clamped
+// at 1000000 (far beyond the inf/zero thresholds).
+fn fe_scan_exp(s: Str, pos: u64) -> FeExpScan {
+    let p: u64 = pos;
+    let neg: bool = false;
+    if p < s.len && (str_byte(s, p) == 43 || str_byte(s, p) == 45) {
+        if str_byte(s, p) == 45 { neg = true; };
+        p = p + 1;
+    };
+    let sc: FeScan = fe_scan_digits(s, p, false);
+    let exp: i64 = 0;
+    let i: u64 = 0;
+    while i < sc.digits.len {
+        if exp < 1000000 {
+            exp = exp * 10 + (str_byte(sc.digits, i) - 48);
+            if exp > 1000000 { exp = 1000000; };
+        };
+        i = i + 1;
+    }
+    if neg { exp = 0 - exp; };
+    return FeExpScan { ok: sc.count > 0, pos: sc.pos, exp: exp, count: sc.count };
+}
+
+fn fe_parse_f64_bits(raw: Str) -> Option<u64> {
+    let r: FeParse = fe_parse_f64(raw);
+    if r.ok { return Some(r.bits); };
+    return None;
+}
+
+fn fe_parse_f64(raw: Str) -> FeParse {
+    let bad: FeParse = FeParse { ok: false, bits: 0 };
+    let p: u64 = 0;
+    while p < raw.len && fe_is_ws(str_byte(raw, p)) { p = p + 1; };
+    let sign: bool = false;
+    if p < raw.len && (str_byte(raw, p) == 43 || str_byte(raw, p) == 45) {
+        if str_byte(raw, p) == 45 { sign = true; };
+        p = p + 1;
+    };
+    let sbit: u64 = 0;
+    if sign { sbit = 9223372036854775808; };
+    // inf / infinity / nan
+    let w: i64 = fe_match_word(raw, p, fe_lit("inf"));
+    if w >= 0 {
+        let end: u64 = w as u64;
+        let w2: i64 = fe_match_word(raw, end, fe_lit("inity"));
+        if w2 >= 0 { end = w2 as u64; };
+        if end == raw.len { return FeParse { ok: true, bits: sbit | 9218868437227405312 }; };
+        return bad;
+    };
+    let wn: i64 = fe_match_word(raw, p, fe_lit("nan"));
+    if wn >= 0 {
+        if (wn as u64) == raw.len { return FeParse { ok: true, bits: sbit | 9221120237041090560 }; };
+        return bad;
+    };
+    // hex float
+    if p + 1 < raw.len && str_byte(raw, p) == 48 && (str_byte(raw, p + 1) == 120 || str_byte(raw, p + 1) == 88) {
+        return fe_parse_hex(raw, p + 2, sign);
+    };
+    return fe_parse_dec(raw, p, sign);
+}
+
+fn fe_parse_hex(raw: Str, pos: u64, sign: bool) -> FeParse {
+    let bad: FeParse = FeParse { ok: false, bits: 0 };
+    let int_part: FeScan = fe_scan_digits(raw, pos, true);
+    let p: u64 = int_part.pos;
+    let frac: Str = fe_lit("");
+    let frac_count: i64 = 0;
+    if p < raw.len && str_byte(raw, p) == 46 {
+        let fs: FeScan = fe_scan_digits(raw, p + 1, true);
+        frac = fs.digits;
+        frac_count = fs.count;
+        p = fs.pos;
+    };
+    if int_part.count + frac_count == 0 { return bad; };
+    let pexp: i64 = 0;
+    if p < raw.len && (str_byte(raw, p) == 112 || str_byte(raw, p) == 80) {
+        let es: FeExpScan = fe_scan_exp(raw, p + 1);
+        if !es.ok { return bad; };
+        pexp = es.exp;
+        p = es.pos;
+    };
+    if p != raw.len { return bad; };
+    // value = H * 2^(pexp - 4*frac_count)
+    let h: Vec<u64> = fe_big_from_hex(str_cat(int_part.digits, frac));
+    let k: i64 = pexp - 4 * frac_count;
+    let sbit: u64 = 0;
+    if sign { sbit = 9223372036854775808; };
+    if fe_big_is_zero(&h) { return FeParse { ok: true, bits: sbit }; };
+    if k >= 0 {
+        let n: Vec<u64> = fe_big_shl(&h, k);
+        let one: Vec<u64> = Vec::new();
+        one.push(1);
+        return FeParse { ok: true, bits: fe_ratio_to_bits(sign, &n, &one) };
+    };
+    let one: Vec<u64> = fe_one();
+    let d: Vec<u64> = fe_big_shl(&one, 0 - k);
+    return FeParse { ok: true, bits: fe_ratio_to_bits(sign, &h, &d) };
+}
+
+fn fe_one() -> Vec<u64> {
+    let v: Vec<u64> = Vec::new();
+    v.push(1);
+    return v;
+}
+
+fn fe_big_from_hex(digits: Str) -> Vec<u64> {
+    let v: Vec<u64> = Vec::new();
+    v.push(0);
+    let i: u64 = 0;
+    while i < digits.len {
+        v = fe_big_mul_small(&v, 16);
+        v = fe_big_add_small(&v, fe_hex_val(str_byte(digits, i)) as u64);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn fe_parse_dec(raw: Str, pos: u64, sign: bool) -> FeParse {
+    let bad: FeParse = FeParse { ok: false, bits: 0 };
+    let int_part: FeScan = fe_scan_digits(raw, pos, false);
+    let p: u64 = int_part.pos;
+    let frac: Str = fe_lit("");
+    let frac_count: i64 = 0;
+    if p < raw.len && str_byte(raw, p) == 46 {
+        let fs: FeScan = fe_scan_digits(raw, p + 1, false);
+        frac = fs.digits;
+        frac_count = fs.count;
+        p = fs.pos;
+    };
+    if int_part.count + frac_count == 0 { return bad; };
+    let exp: i64 = 0;
+    if p < raw.len && (str_byte(raw, p) == 101 || str_byte(raw, p) == 69) {
+        let es: FeExpScan = fe_scan_exp(raw, p + 1);
+        if !es.ok { return bad; };
+        exp = es.exp;
+        p = es.pos;
+    };
+    if p != raw.len { return bad; };
+    let digits: Str = str_cat(int_part.digits, frac);
+    let e10: i64 = exp - frac_count;
+    // strip leading zeros
+    let lo: u64 = 0;
+    while lo < digits.len && str_byte(digits, lo) == 48 { lo = lo + 1; };
+    let sbit: u64 = 0;
+    if sign { sbit = 9223372036854775808; };
+    if lo == digits.len { return FeParse { ok: true, bits: sbit }; };
+    let sig: Str = str_sub(digits, lo, digits.len - lo);
+    let dec_exp: i64 = (sig.len as i64) + e10;
+    if dec_exp > 309 { return FeParse { ok: true, bits: sbit | 9218868437227405312 }; };
+    if dec_exp < -323 { return FeParse { ok: true, bits: sbit }; };
+    let dv: Vec<u64> = fe_big_from_dec(sig);
+    if e10 >= 0 {
+        let p10: Vec<u64> = fe_big_pow10(e10);
+        let n: Vec<u64> = fe_big_mul(&dv, &p10);
+        let one: Vec<u64> = fe_one();
+        return FeParse { ok: true, bits: fe_ratio_to_bits(sign, &n, &one) };
+    };
+    let den: Vec<u64> = fe_big_pow10(0 - e10);
+    return FeParse { ok: true, bits: fe_ratio_to_bits(sign, &dv, &den) };
+}
+
+// Bignum multiply (schoolbook on 2^32 limbs).
+fn fe_big_mul(a: &Vec<u64>, b: &Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let total: i64 = len(a) + len(b);
+    let i: i64 = 0;
+    while i < total {
+        out.push(0);
+        i = i + 1;
+    }
+    let x: i64 = 0;
+    while x < len(a) {
+        let carry: u64 = 0;
+        let y: i64 = 0;
+        while y < len(b) {
+            let cur: u64 = out[x + y] + a[x] * b[y] + carry;
+            out[x + y] = cur & 4294967295;
+            carry = cur >> 32;
+            y = y + 1;
+        }
+        let z: i64 = x + len(b);
+        while carry != 0 {
+            let cur2: u64 = out[z] + carry;
+            out[z] = cur2 & 4294967295;
+            carry = cur2 >> 32;
+            z = z + 1;
+        }
+        x = x + 1;
+    }
+    return fe_big_norm(out);
+}
+
+struct FeOption {
+    value: Str,
+    label: Str,
+    has_desc: bool,
+    desc: Str,
+}
+
+// The OCaml field record, split for the SLA subset: scalar/text
+// fields in FeFieldCore, the JsonT default and the options in
+// parallel store vectors (a single 18-field aggregate's copy
+// glue exceeds the per-function instruction limit, G31).
+struct FeFieldCore {
+    key: Str,
+    type_: Str,
+    title: Option<Str>,
+    description: Option<Str>,
+    required: bool,
+    custom: bool,
+    hidden: bool,
+    format: Option<Str>,
+    min_length: Option<i64>,
+    max_length: Option<i64>,
+    pattern: Option<Str>,
+    minimum_bits: Option<u64>,
+    maximum_bits: Option<u64>,
+    min_items: Option<i64>,
+    max_items: Option<i64>,
+    has_when: bool,
+}
+
+struct FeStore {
+    fields: Vec<FeFieldCore>,
+    defaults: Vec<JsonT>,
+    has_default: Vec<bool>,
+    options: Vec<Vec<FeOption>>,
+}
+
+fn fe_empty_store() -> FeStore {
+    let fields: Vec<FeFieldCore> = Vec::new();
+    let defaults: Vec<JsonT> = Vec::new();
+    let has_default: Vec<bool> = Vec::new();
+    let options: Vec<Vec<FeOption>> = Vec::new();
+    return FeStore { fields: fields, defaults: defaults, has_default: has_default, options: options };
+}
+
+fn fe_assoc(fields: &Vec<JsonTField>, name: Str) -> Option<JsonT> {
+    return json_find_in_fields(name, fields);
+}
+
+// Index of the first field with a byte-equal key, or -1
+// (List.assoc_opt position without the owned copy).
+fn fe_find_index(fields: &Vec<JsonTField>, name: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn fe_string_of(fields: &Vec<JsonTField>, name: Str) -> Option<Str> {
+    let i: i64 = fe_find_index(fields, name);
+    if i < 0 { return None; };
+    return json_as_string(&fields[i].value);
+}
+
+fn fe_bool_of(fields: &Vec<JsonTField>, name: Str) -> bool {
+    let i: i64 = fe_find_index(fields, name);
+    if i < 0 { return false; };
+    return match fields[i].value {
+        JsonT::JBool(b) => { b },
+        _ => { false }
+    };
+}
+
+fn fe_int_of(fields: &Vec<JsonTField>, name: Str) -> Option<i64> {
+    let i: i64 = fe_find_index(fields, name);
+    if i < 0 { return None; };
+    return fe_as_int(&fields[i].value);
+}
+
+fn fe_float_of(fields: &Vec<JsonTField>, name: Str) -> Option<u64> {
+    let i: i64 = fe_find_index(fields, name);
+    if i < 0 { return None; };
+    return fe_float_bits(&fields[i].value);
+}
+
+fn fe_has(fields: &Vec<JsonTField>, name: Str) -> bool {
+    return fe_find_index(fields, name) >= 0;
+}
+
+fn fe_option_of(item: &JsonT) -> Option<FeOption> {
+    return match item {
+        JsonT::JObject(ofields) => {
+            let value: Option<Str> = fe_string_of(&ofields, fe_lit("value"));
+            let label: Option<Str> = fe_string_of(&ofields, fe_lit("label"));
+            match value {
+                Some(v) => {
+                    match label {
+                        Some(l) => {
+                            let d: Option<Str> = fe_string_of(&ofields, fe_lit("description"));
+                            match d {
+                                Some(dd) => {
+                                    Some(FeOption { value: v, label: l, has_desc: true, desc: dd })
+                                },
+                                None => {
+                                    Some(FeOption { value: v, label: l, has_desc: false, desc: fe_lit("") })
+                                }
+                            }
+                        },
+                        None => { None }
+                    }
+                },
+                None => { None }
+            }
+        },
+        _ => { None }
+    };
+}
+
+fn fe_options_of(fields: &Vec<JsonTField>) -> Vec<FeOption> {
+    let out: Vec<FeOption> = Vec::new();
+    let idx: i64 = fe_find_index(fields, fe_lit("options"));
+    if idx < 0 { return out; };
+    match fields[idx].value {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                let o: Option<FeOption> = fe_option_of(&items[i]);
+                match o {
+                    Some(oo) => { out.push(oo); },
+                    None => {}
+                };
+                i = i + 1;
+            }
+        },
+        _ => {}
+    };
+    return out;
+}
+
+fn fe_push_core(store: FeStore, key: Str, type_: Str) -> FeStore {
+    store.fields.push(FeFieldCore {
+        key: key,
+        type_: type_,
+        title: None,
+        description: None,
+        required: false,
+        custom: false,
+        hidden: false,
+        format: None,
+        min_length: None,
+        max_length: None,
+        pattern: None,
+        minimum_bits: None,
+        maximum_bits: None,
+        min_items: None,
+        max_items: None,
+        has_when: false,
+    });
+    return store;
+}
+
+fn fe_push_big(store: FeStore, fs: &Vec<JsonTField>) -> FeStore {
+    let di: i64 = fe_find_index(fs, fe_lit("default"));
+    if di >= 0 {
+        store.defaults.push(json_t_clone(&fs[di].value));
+        store.has_default.push(true);
+    } else {
+        store.defaults.push(JsonT::JNull);
+        store.has_default.push(false);
+    };
+    store.options.push(fe_options_of(fs));
+    return store;
+}
+
+fn fe_fill_text(store: FeStore, i: i64, fs: &Vec<JsonTField>) -> FeStore {
+    store.fields[i].title = fe_string_of(fs, fe_lit("title"));
+    store.fields[i].description = fe_string_of(fs, fe_lit("description"));
+    store.fields[i].format = fe_string_of(fs, fe_lit("format"));
+    store.fields[i].pattern = fe_string_of(fs, fe_lit("pattern"));
+    store.fields[i].required = fe_bool_of(fs, fe_lit("required"));
+    store.fields[i].custom = fe_bool_of(fs, fe_lit("custom"));
+    store.fields[i].hidden = fe_bool_of(fs, fe_lit("hidden"));
+    store.fields[i].has_when = fe_has(fs, fe_lit("when"));
+    return store;
+}
+
+fn fe_fill_nums(store: FeStore, i: i64, fs: &Vec<JsonTField>) -> FeStore {
+    store.fields[i].min_length = fe_int_of(fs, fe_lit("minLength"));
+    store.fields[i].max_length = fe_int_of(fs, fe_lit("maxLength"));
+    store.fields[i].min_items = fe_int_of(fs, fe_lit("minItems"));
+    store.fields[i].max_items = fe_int_of(fs, fe_lit("maxItems"));
+    store.fields[i].minimum_bits = fe_float_of(fs, fe_lit("minimum"));
+    store.fields[i].maximum_bits = fe_float_of(fs, fe_lit("maximum"));
+    return store;
+}
+
+fn fe_parse_one_obj(store: FeStore, fs: &Vec<JsonTField>) -> FeStore {
+    let key: Option<Str> = fe_string_of(fs, fe_lit("key"));
+    let type_: Option<Str> = fe_string_of(fs, fe_lit("type"));
+    match key {
+        Some(k) => {
+            match type_ {
+                Some(t) => {
+                    store = fe_push_core(store, k, t);
+                    store = fe_push_big(store, fs);
+                    let i: i64 = len(store.fields) - 1;
+                    store = fe_fill_text(store, i, fs);
+                    store = fe_fill_nums(store, i, fs);
+                },
+                None => {}
+            }
+        },
+        None => {}
+    };
+    return store;
+}
+
+fn fe_parse_one(store: FeStore, value: &JsonT) -> FeStore {
+    match value {
+        JsonT::JObject(fields) => {
+            store = fe_parse_one_obj(store, &fields);
+        },
+        _ => {}
+    };
+    return store;
+}
+
+fn fe_parse_fields(fields: &Vec<JsonT>) -> FeStore {
+    let store: FeStore = fe_empty_store();
+    let i: i64 = 0;
+    while i < len(fields) {
+        store = fe_parse_one(store, &fields[i]);
+        i = i + 1;
+    }
+    return store;
+}
+
+fn fe_is_select(store: &FeStore, i: i64) -> bool {
+    let t: bool = str_equal(store.fields[i].type_, fe_lit("string")) || str_equal(store.fields[i].type_, fe_lit("multiselect"));
+    if !t { return false; };
+    return str_equal(store.fields[i].type_, fe_lit("multiselect")) || len(store.options[i]) > 0;
+}
+
+fn fe_credential_like(store: &FeStore, i: i64) -> bool {
+    if fe_credential_like_text(store.fields[i].key) { return true; };
+    match store.fields[i].title {
+        Some(t) => { if fe_credential_like_text(t) { return true; }; },
+        None => {}
+    };
+    match store.fields[i].description {
+        Some(d) => { if fe_credential_like_text(d) { return true; }; },
+        None => {}
+    };
+    if str_equal(store.fields[i].type_, fe_lit("string")) || str_equal(store.fields[i].type_, fe_lit("multiselect")) {
+        let j: i64 = 0;
+        while j < len(store.options[i]) {
+            if fe_credential_like_text(store.options[i][j].label) { return true; };
+            j = j + 1;
+        }
+    };
+    return false;
+}
+
+// A choice can't carry a secret, so a choice worded like one is
+// still asked, without its typed answer.
+fn fe_elicit_at(store: FeStore, i: i64) -> FeStore {
+    if fe_is_select(&store, i) && store.fields[i].custom && fe_credential_like(&store, i) {
+        store.fields[i].custom = false;
+    };
+    return store;
+}
+
+fn fe_elicit_all(store: FeStore) -> FeStore {
+    let i: i64 = 0;
+    while i < len(store.fields) {
+        store = fe_elicit_at(store, i);
+        i = i + 1;
+    }
+    return store;
+}
+
+fn fe_collects_secret(store: &FeStore, i: i64) -> bool {
+    if str_equal(store.fields[i].type_, fe_lit("boolean")) { return false; };
+    if fe_is_select(store, i) && !store.fields[i].custom { return false; };
+    return fe_credential_like(store, i);
+}
+
+fn fe_custom_key(store: &FeStore, i: i64) -> Str {
+    return str_cat(store.fields[i].key, fe_lit("_custom"));
+}
+
+fn fe_str_mem(values: &Vec<Str>, v: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(values) {
+        if str_equal(values[i], v) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn fe_none_i64(v: Option<i64>) -> bool {
+    return match v {
+        Some(_) => { false },
+        None => { true }
+    };
+}
+
+fn fe_default_strs(store: &FeStore, i: i64) -> Vec<Str> {
+    let defaults: Vec<Str> = Vec::new();
+    if !store.has_default[i] { return defaults; };
+    match store.defaults[i] {
+        JsonT::JString(s) => { defaults.push(s); },
+        JsonT::JArray(items) => {
+            let j: i64 = 0;
+            while j < len(items) {
+                match items[j] {
+                    JsonT::JString(s) => { defaults.push(s); },
+                    _ => {}
+                };
+                j = j + 1;
+            }
+        },
+        _ => {}
+    };
+    return defaults;
+}
+
+fn fe_representable(store: &FeStore, i: i64, keys: &Vec<Str>) -> bool {
+    if !str_equal(store.fields[i].type_, fe_lit("string")) && !str_equal(store.fields[i].type_, fe_lit("multiselect")) {
+        return true;
+    };
+    if !fe_is_select(store, i) { return true; };
+    let values: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(store.options[i]) {
+        values.push(store.options[i][j].value);
+        j = j + 1;
+    }
+    let defaults: Vec<Str> = fe_default_strs(store, i);
+    let k: i64 = 0;
+    while k < len(defaults) {
+        if !fe_str_mem(&values, defaults[k]) { return false; };
+        k = k + 1;
+    }
+    if !store.fields[i].custom { return true; };
+    if store.fields[i].required || fe_str_mem(keys, fe_custom_key(store, i)) { return false; };
+    if str_equal(store.fields[i].type_, fe_lit("string")) { return true; };
+    return fe_none_i64(store.fields[i].min_items) && fe_none_i64(store.fields[i].max_items);
+}
+
+fn fe_push_field(out: Vec<JsonTField>, key: Str, value: JsonT) -> Vec<JsonTField> {
+    out.push(JsonTField { key: key, value: value });
+    return out;
+}
+
+fn fe_append_fields(out: Vec<JsonTField>, more: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let i: i64 = 0;
+    while i < len(more) {
+        out.push(JsonTField { key: more[i].key, value: json_t_clone(&more[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+// Core rejects an empty string for a required field.
+fn fe_string_constraints(store: &FeStore, i: i64) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    match store.fields[i].format {
+        Some(f) => { out = fe_push_field(out, fe_lit("format"), JsonT::JString(f)); },
+        None => {}
+    };
+    let min_length: Option<i64> = store.fields[i].min_length;
+    if store.fields[i].required {
+        let base: i64 = 0;
+        match store.fields[i].min_length {
+            Some(v) => { base = v; },
+            None => {}
+        };
+        if base < 1 { base = 1; };
+        min_length = Some(base);
+    };
+    match min_length {
+        Some(v) => { out = fe_push_field(out, fe_lit("minLength"), JsonT::JNumber(fe_i64_s(v))); },
+        None => {}
+    };
+    match store.fields[i].max_length {
+        Some(v) => { out = fe_push_field(out, fe_lit("maxLength"), JsonT::JNumber(fe_i64_s(v))); },
+        None => {}
+    };
+    match store.fields[i].pattern {
+        Some(p) => { out = fe_push_field(out, fe_lit("pattern"), JsonT::JString(p)); },
+        None => {}
+    };
+    return out;
+}
+
+fn fe_options_json(store: &FeStore, i: i64) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let j: i64 = 0;
+    while j < len(store.options[i]) {
+        let fs: Vec<JsonTField> = Vec::new();
+        fs = fe_push_field(fs, fe_lit("const"), JsonT::JString(store.options[i][j].value));
+        fs = fe_push_field(fs, fe_lit("title"), JsonT::JString(store.options[i][j].label));
+        if store.options[i][j].has_desc {
+            fs = fe_push_field(fs, fe_lit("description"), JsonT::JString(store.options[i][j].desc));
+        };
+        items.push(JsonT::JObject(fs));
+        j = j + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn fe_base_properties(store: &FeStore, i: i64) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    match store.fields[i].title {
+        Some(t) => { out = fe_push_field(out, fe_lit("title"), JsonT::JString(t)); },
+        None => {}
+    };
+    match store.fields[i].description {
+        Some(d) => { out = fe_push_field(out, fe_lit("description"), JsonT::JString(d)); },
+        None => {}
+    };
+    return out;
+}
+
+fn fe_default_property(store: &FeStore, i: i64) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    if store.has_default[i] {
+        out = fe_push_field(out, fe_lit("default"), json_t_clone(&store.defaults[i]));
+    };
+    return out;
+}
+
+fn fe_other_property(store: &FeStore, i: i64, description: Str) -> JsonTField {
+    let fs: Vec<JsonTField> = Vec::new();
+    fs = fe_push_field(fs, fe_lit("type"), JsonT::JString(fe_lit("string")));
+    let title: Str = store.fields[i].key;
+    match store.fields[i].title {
+        Some(t) => { title = t; },
+        None => {}
+    };
+    fs = fe_push_field(fs, fe_lit("title"), JsonT::JString(str_cat(title, fe_lit(" (other)"))));
+    fs = fe_push_field(fs, fe_lit("description"), JsonT::JString(description));
+    if str_equal(store.fields[i].type_, fe_lit("string")) {
+        let c: Vec<JsonTField> = fe_string_constraints(store, i);
+        fs = fe_append_fields(fs, &c);
+    };
+    return JsonTField { key: fe_custom_key(store, i), value: JsonT::JObject(fs) };
+}
+
+fn fe_properties_string_plain(store: &FeStore, i: i64) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let fs: Vec<JsonTField> = Vec::new();
+    fs = fe_push_field(fs, fe_lit("type"), JsonT::JString(fe_lit("string")));
+    let base: Vec<JsonTField> = fe_base_properties(store, i);
+    fs = fe_append_fields(fs, &base);
+    let c: Vec<JsonTField> = fe_string_constraints(store, i);
+    fs = fe_append_fields(fs, &c);
+    let d: Vec<JsonTField> = fe_default_property(store, i);
+    fs = fe_append_fields(fs, &d);
+    out.push(JsonTField { key: store.fields[i].key, value: JsonT::JObject(fs) });
+    return out;
+}
+
+fn fe_properties_string_select(store: &FeStore, i: i64) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let fs: Vec<JsonTField> = Vec::new();
+    fs = fe_push_field(fs, fe_lit("type"), JsonT::JString(fe_lit("string")));
+    let base: Vec<JsonTField> = fe_base_properties(store, i);
+    fs = fe_append_fields(fs, &base);
+    fs = fe_push_field(fs, fe_lit("oneOf"), fe_options_json(store, i));
+    let d: Vec<JsonTField> = fe_default_property(store, i);
+    fs = fe_append_fields(fs, &d);
+    out.push(JsonTField { key: store.fields[i].key, value: JsonT::JObject(fs) });
+    if store.fields[i].custom {
+        out.push(fe_other_property(store, i, fe_lit("Type your own answer")));
+    };
+    return out;
+}
+
+fn fe_properties_string(store: &FeStore, i: i64) -> Vec<JsonTField> {
+    if fe_is_select(store, i) { return fe_properties_string_select(store, i); };
+    return fe_properties_string_plain(store, i);
+}
+
+fn fe_multi_min_items(store: &FeStore, i: i64) -> Option<i64> {
+    if !store.fields[i].required { return store.fields[i].min_items; };
+    let base: i64 = 0;
+    match store.fields[i].min_items {
+        Some(v) => { base = v; },
+        None => {}
+    };
+    if base < 1 { base = 1; };
+    return Some(base);
+}
+
+fn fe_multi_items_field(store: &FeStore, i: i64) -> JsonTField {
+    let items_fs: Vec<JsonTField> = Vec::new();
+    items_fs = fe_push_field(items_fs, fe_lit("anyOf"), fe_options_json(store, i));
+    return JsonTField { key: fe_lit("items"), value: JsonT::JObject(items_fs) };
+}
+
+fn fe_multi_head(store: &FeStore, i: i64) -> Vec<JsonTField> {
+    let fs: Vec<JsonTField> = Vec::new();
+    fs = fe_push_field(fs, fe_lit("type"), JsonT::JString(fe_lit("array")));
+    let basep: Vec<JsonTField> = fe_base_properties(store, i);
+    fs = fe_append_fields(fs, &basep);
+    fs.push(fe_multi_items_field(store, i));
+    return fs;
+}
+
+fn fe_multi_bounds(store: &FeStore, i: i64, fs: Vec<JsonTField>) -> Vec<JsonTField> {
+    match fe_multi_min_items(store, i) {
+        Some(v) => { fs = fe_push_field(fs, fe_lit("minItems"), JsonT::JNumber(fe_i64_s(v))); },
+        None => {}
+    };
+    match store.fields[i].max_items {
+        Some(v) => { fs = fe_push_field(fs, fe_lit("maxItems"), JsonT::JNumber(fe_i64_s(v))); },
+        None => {}
+    };
+    let d: Vec<JsonTField> = fe_default_property(store, i);
+    fs = fe_append_fields(fs, &d);
+    return fs;
+}
+
+fn fe_properties_multi(store: &FeStore, i: i64) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let fs: Vec<JsonTField> = fe_multi_bounds(store, i, fe_multi_head(store, i));
+    out.push(JsonTField { key: store.fields[i].key, value: JsonT::JObject(fs) });
+    if store.fields[i].custom {
+        out.push(fe_other_property(store, i, fe_lit("Add your own answer")));
+    };
+    return out;
+}
+
+fn fe_properties_number(store: &FeStore, i: i64) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let fs: Vec<JsonTField> = Vec::new();
+    fs = fe_push_field(fs, fe_lit("type"), JsonT::JString(store.fields[i].type_));
+    let base: Vec<JsonTField> = fe_base_properties(store, i);
+    fs = fe_append_fields(fs, &base);
+    match store.fields[i].minimum_bits {
+        Some(b) => { fs = fe_push_field(fs, fe_lit("minimum"), fe_number_json(b)); },
+        None => {}
+    };
+    match store.fields[i].maximum_bits {
+        Some(b) => { fs = fe_push_field(fs, fe_lit("maximum"), fe_number_json(b)); },
+        None => {}
+    };
+    let d: Vec<JsonTField> = fe_default_property(store, i);
+    fs = fe_append_fields(fs, &d);
+    out.push(JsonTField { key: store.fields[i].key, value: JsonT::JObject(fs) });
+    return out;
+}
+
+fn fe_properties_bool(store: &FeStore, i: i64) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let fs: Vec<JsonTField> = Vec::new();
+    fs = fe_push_field(fs, fe_lit("type"), JsonT::JString(fe_lit("boolean")));
+    let base: Vec<JsonTField> = fe_base_properties(store, i);
+    fs = fe_append_fields(fs, &base);
+    let d: Vec<JsonTField> = fe_default_property(store, i);
+    fs = fe_append_fields(fs, &d);
+    out.push(JsonTField { key: store.fields[i].key, value: JsonT::JObject(fs) });
+    return out;
+}
+
+fn fe_properties(store: &FeStore, i: i64) -> Vec<JsonTField> {
+    if str_equal(store.fields[i].type_, fe_lit("string")) { return fe_properties_string(store, i); };
+    if str_equal(store.fields[i].type_, fe_lit("multiselect")) { return fe_properties_multi(store, i); };
+    if str_equal(store.fields[i].type_, fe_lit("number")) || str_equal(store.fields[i].type_, fe_lit("integer")) {
+        return fe_properties_number(store, i);
+    };
+    if str_equal(store.fields[i].type_, fe_lit("boolean")) { return fe_properties_bool(store, i); };
+    let out: Vec<JsonTField> = Vec::new();
+    return out;
+}
+
+// requestedSchema: only credential-free kinds, no external
+// fields, no conditional fields, hidden required needs a
+// default, every visible field representable.
+fn fe_schema_kind_ok(metadata: Option<JsonT>) -> bool {
+    let kind: Option<Str> = None;
+    match metadata {
+        Some(m) => {
+            match m {
+                JsonT::JObject(mfields) => {
+                    kind = fe_string_of(&mfields, fe_lit("kind"));
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    };
+    return match kind {
+        Some(k) => {
+            str_equal(k, fe_lit("question")) || str_equal(k, fe_lit("websearch.provider"))
+        },
+        None => { false }
+    };
+}
+
+struct FeGate {
+    ok: bool,
+    input_idx: Vec<i64>,
+    keys: Vec<Str>,
+}
+
+fn fe_schema_gate(store: &FeStore, fields_len: i64) -> FeGate {
+    let input_idx: Vec<i64> = Vec::new();
+    let keys: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(store.fields) {
+        if fe_collects_secret(store, j) { return FeGate { ok: false, input_idx: input_idx, keys: keys }; };
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < len(store.fields) {
+        if !str_equal(store.fields[k].type_, fe_lit("external")) {
+            input_idx.push(k);
+        };
+        k = k + 1;
+    }
+    if len(input_idx) != fields_len { return FeGate { ok: false, input_idx: input_idx, keys: keys }; };
+    let m: i64 = 0;
+    while m < len(input_idx) {
+        let fi: i64 = input_idx[m];
+        if store.fields[fi].has_when { return FeGate { ok: false, input_idx: input_idx, keys: keys }; };
+        if store.fields[fi].hidden && store.fields[fi].required && !store.has_default[fi] {
+            return FeGate { ok: false, input_idx: input_idx, keys: keys };
+        };
+        m = m + 1;
+    }
+    let n: i64 = 0;
+    while n < len(input_idx) {
+        keys.push(store.fields[input_idx[n]].key);
+        n = n + 1;
+    }
+    return FeGate { ok: true, input_idx: input_idx, keys: keys };
+}
+
+struct FeProps {
+    ok: bool,
+    props: Vec<JsonTField>,
+    required: Vec<JsonT>,
+}
+
+fn fe_schema_props(store: &FeStore, gate: &FeGate) -> FeProps {
+    let props: Vec<JsonTField> = Vec::new();
+    let required: Vec<JsonT> = Vec::new();
+    let p: i64 = 0;
+    while p < len(gate.input_idx) {
+        let fi: i64 = gate.input_idx[p];
+        if !store.fields[fi].hidden {
+            if !fe_representable(store, fi, &gate.keys) {
+                return FeProps { ok: false, props: props, required: required };
+            };
+            let pf: Vec<JsonTField> = fe_properties(store, fi);
+            props = fe_append_fields(props, &pf);
+            if store.fields[fi].required {
+                required.push(JsonT::JString(store.fields[fi].key));
+            };
+        };
+        p = p + 1;
+    }
+    return FeProps { ok: true, props: props, required: required };
+}
+
+fn fe_schema_finish(props: Vec<JsonTField>, required: Vec<JsonT>) -> JsonT {
+    let schema: Vec<JsonTField> = Vec::new();
+    schema = fe_push_field(schema, fe_lit("type"), JsonT::JString(fe_lit("object")));
+    schema = fe_push_field(schema, fe_lit("properties"), JsonT::JObject(props));
+    schema = fe_push_field(schema, fe_lit("required"), JsonT::JArray(required));
+    return JsonT::JObject(schema);
+}
+
+fn fe_requested_schema(form_elicitation: bool, metadata: Option<JsonT>, fields: Vec<JsonT>) -> Option<JsonT> {
+    if !form_elicitation { return None; };
+    if !fe_schema_kind_ok(metadata) { return None; };
+    let store: FeStore = fe_elicit_all(fe_parse_fields(&fields));
+    if len(store.fields) != len(fields) { return None; };
+    let gate: FeGate = fe_schema_gate(&store, len(fields));
+    if !gate.ok { return None; };
+    let built: FeProps = fe_schema_props(&store, &gate);
+    if !built.ok { return None; };
+    return Some(fe_schema_finish(built.props, built.required));
+}
+
+fn fe_custom_text(store: &FeStore, i: i64, content: &Vec<JsonTField>) -> Option<Str> {
+    let custom_v: Option<JsonT> = fe_assoc(content, fe_custom_key(store, i));
+    let custom_s: Option<Str> = None;
+    match custom_v {
+        Some(cv) => { custom_s = json_as_string(&cv); },
+        None => {}
+    };
+    return match custom_s {
+        Some(cs) => {
+            if str_equal(fe_trim(cs), fe_lit("")) { None } else { Some(cs) }
+        },
+        None => { None }
+    };
+}
+
+fn fe_value_items(value: Option<JsonT>) -> Vec<JsonT> {
+    let items: Vec<JsonT> = Vec::new();
+    match value {
+        Some(v) => {
+            match v {
+                JsonT::JArray(vitems) => {
+                    let j: i64 = 0;
+                    while j < len(vitems) {
+                        items.push(json_t_clone(&vitems[j]));
+                        j = j + 1;
+                    }
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    };
+    return items;
+}
+
+fn fe_merge_custom(value: Option<JsonT>, custom_text: Str, is_string: bool) -> Option<JsonT> {
+    if is_string {
+        return Some(JsonT::JString(custom_text));
+    };
+    let items: Vec<JsonT> = fe_value_items(value);
+    items.push(JsonT::JString(custom_text));
+    return Some(JsonT::JArray(items));
+}
+
+fn fe_field_answer(store: &FeStore, i: i64, content: &Vec<JsonTField>) -> Option<JsonT> {
+    if !str_equal(store.fields[i].type_, fe_lit("external")) && store.fields[i].hidden {
+        if store.has_default[i] {
+            return Some(json_t_clone(&store.defaults[i]));
+        };
+        return None;
+    };
+    let value: Option<JsonT> = fe_assoc(content, store.fields[i].key);
+    let plain: bool = (!str_equal(store.fields[i].type_, fe_lit("string")) && !str_equal(store.fields[i].type_, fe_lit("multiselect")))
+        || !store.fields[i].custom || !fe_is_select(store, i);
+    if plain { return value; };
+    let ct: Option<Str> = fe_custom_text(store, i, content);
+    return match ct {
+        Some(cs) => {
+            fe_merge_custom(value, cs, str_equal(store.fields[i].type_, fe_lit("string")))
+        },
+        None => { value }
+    };
+}
+
+struct FeAnswer {
+    ok: bool,
+    fields: Vec<JsonTField>,
+}
+
+// answer(): accept maps content through the fields; anything
+// else cancels.
+fn fe_content_fields(content: Option<JsonT>) -> Vec<JsonTField> {
+    let content_fields: Vec<JsonTField> = Vec::new();
+    match content {
+        Some(c) => {
+            match c {
+                JsonT::JObject(cfields) => {
+                    let i: i64 = 0;
+                    while i < len(cfields) {
+                        content_fields.push(JsonTField { key: cfields[i].key, value: json_t_clone(&cfields[i].value) });
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    };
+    return content_fields;
+}
+
+fn fe_answer_step(out: Vec<JsonTField>, store: &FeStore, j: i64, content_fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let v: Option<JsonT> = fe_field_answer(store, j, content_fields);
+    match v {
+        Some(vv) => { out.push(JsonTField { key: store.fields[j].key, value: vv }); },
+        None => {}
+    };
+    return out;
+}
+
+fn fe_answer(fields: Vec<JsonT>, action: Str, content: Option<JsonT>) -> FeAnswer {
+    let out: Vec<JsonTField> = Vec::new();
+    if !str_equal(action, fe_lit("accept")) {
+        return FeAnswer { ok: false, fields: out };
+    };
+    let content_fields: Vec<JsonTField> = fe_content_fields(content);
+    let store: FeStore = fe_elicit_all(fe_parse_fields(&fields));
+    let j: i64 = 0;
+    while j < len(store.fields) {
+        out = fe_answer_step(out, &store, j, &content_fields);
+        j = j + 1;
+    }
+    return FeAnswer { ok: true, fields: out };
+}
+
+// The elicitation/create params (ask()).
+fn fe_create_params(session_id: Str, tool_call_id: Option<Str>, message: Str, requested_schema: JsonT) -> JsonT {
+    let fs: Vec<JsonTField> = Vec::new();
+    fs = fe_push_field(fs, fe_lit("mode"), JsonT::JString(fe_lit("form")));
+    fs = fe_push_field(fs, fe_lit("sessionId"), JsonT::JString(session_id));
+    match tool_call_id {
+        Some(id) => { fs = fe_push_field(fs, fe_lit("toolCallId"), JsonT::JString(id)); },
+        None => {}
+    };
+    fs = fe_push_field(fs, fe_lit("message"), JsonT::JString(message));
+    fs = fe_push_field(fs, fe_lit("requestedSchema"), requested_schema);
+    return JsonT::JObject(fs);
+}

@@ -1,0 +1,4 @@
+name = "form_elicitation"
+deps = ["str_util", "json", "float_bits_util", "shell_result"]
+entry = "src/form_elicitation.sla"
+oracle = "lib/form_elicitation.ml (+ lib/json.ml)"

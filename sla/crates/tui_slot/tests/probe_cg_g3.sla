@@ -1,0 +1,99 @@
+fn ts_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ts_claim(placement: string, path: string, text: string) -> TuiClaim {
+    return TuiClaim { placement: ts_lit(placement), path: ts_lit(path), text: ts_lit(text) };
+}
+
+fn ts_case_count() -> i64 { return 33; }
+
+fn ts_claims_g3(i: i64) -> Vec<TuiClaim> {
+    if i == 24 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("append", "app.a.b.c.d", "DEEP"));
+        v.push(ts_claim("replace", "app.a", "UNMOUNTED"));
+        v.push(ts_claim("prepend", "app", "PRE"));
+        return v;
+    };
+    if i == 25 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("append", "sidebar.content", "SIDE"));
+        v.push(ts_claim("replace", "prompt.footer.status", "STATUS-R"));
+        v.push(ts_claim("append", "prompt.footer.status", "STATUS-A"));
+        v.push(ts_claim("before", "app", "APP-BEF"));
+        v.push(ts_claim("replace", "session.panel", "PANEL-R"));
+        v.push(ts_claim("prepend", "session.panel", "PANEL-P"));
+        v.push(ts_claim("after", "session.panel", "PANEL-AFT"));
+        v.push(ts_claim("append", "session.panel.inner", "PANEL-IN"));
+        v.push(ts_claim("append", "prompt.footer.file.x", "FILE-DEG"));
+        v.push(ts_claim("replace", "prompt.footer", "FOOT-R"));
+        v.push(ts_claim("append", "prompt.footer.file", "FILE-A"));
+        v.push(ts_claim("before", "prompt.footer.file", "FILE-B"));
+        v.push(ts_claim("append", "sidebar.footer", "SIDE-F"));
+        v.push(ts_claim("replace", "sidebar.footer", "SIDE-FR"));
+        v.push(ts_claim("append", "nowhere.at.all", "ORPHAN"));
+        v.push(ts_claim("after", "app", "APP-AFT"));
+        return v;
+    };
+    if i == 26 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("replace", "a.b", "B1"));
+        v.push(ts_claim("replace", "a.b", "B2"));
+        v.push(ts_claim("replace", "a", "A"));
+        v.push(ts_claim("replace", "a.b.c", "C"));
+        v.push(ts_claim("append", "a.b.c", "IN"));
+        v.push(ts_claim("before", "a", "PRE"));
+        return v;
+    };
+    if i == 27 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("replace", "a", "RA"));
+        v.push(ts_claim("prepend", "a.b", "P"));
+        v.push(ts_claim("after", "a.b", "F"));
+        v.push(ts_claim("append", "a.x", "X"));
+        v.push(ts_claim("before", "a", "B"));
+        return v;
+    };
+    if i == 28 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("replace", "x", "RX"));
+        v.push(ts_claim("append", "x", "AX"));
+        v.push(ts_claim("before", "x", "BX"));
+        v.push(ts_claim("append", "y", "ORPHAN"));
+        v.push(ts_claim("append", "y.z", "ORPHAN2"));
+        return v;
+    };
+    if i == 29 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("append", "a", "a\tb"));
+        v.push(ts_claim("append", "a", "c\\d"));
+        v.push(ts_claim("append", "a", "say \"hi\""));
+        v.push(ts_claim("append", "a", "  padded  "));
+        v.push(ts_claim("append", "a", "trail\\"));
+        return v;
+    };
+    if i == 30 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("replace", "a.b.c", "RC"));
+        v.push(ts_claim("append", "a.b.c.d", "IN-DEEP"));
+        v.push(ts_claim("append", "a.b", "OUTSIDE"));
+        v.push(ts_claim("prepend", "a.b.c", "CONTENTS"));
+        v.push(ts_claim("after", "a.b.c", "SIBLING"));
+        return v;
+    };
+    if i == 31 {
+        let v: Vec<TuiClaim> = Vec::new();
+        v.push(ts_claim("append", "b", "B1"));
+        v.push(ts_claim("append", "a", "A1"));
+        v.push(ts_claim("append", "b", "B2"));
+        v.push(ts_claim("prepend", "a", "A0"));
+        v.push(ts_claim("append", "a", "A2"));
+        v.push(ts_claim("before", "b", "BB"));
+        v.push(ts_claim("prepend", "b", "B0"));
+        v.push(ts_claim("after", "a", "AF"));
+        return v;
+    };
+    return Vec::new();
+}
+

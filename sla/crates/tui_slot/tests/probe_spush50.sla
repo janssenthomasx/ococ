@@ -1,0 +1,58 @@
+@import "../src/tui_slot.sla"
+fn ts_lit(s: string) -> Str { return str_from_string(s); }
+fn ts_claim(placement: string, path: string, text: string) -> TuiClaim { return TuiClaim { placement: ts_lit(placement), path: ts_lit(path), text: ts_lit(text) }; }
+fn big(i: i64) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ts_lit("a.b.c0"));
+    v.push(ts_lit("a.b.c1"));
+    v.push(ts_lit("a.b.c2"));
+    v.push(ts_lit("a.b.c3"));
+    v.push(ts_lit("a.b.c4"));
+    v.push(ts_lit("a.b.c5"));
+    v.push(ts_lit("a.b.c6"));
+    v.push(ts_lit("a.b.c7"));
+    v.push(ts_lit("a.b.c8"));
+    v.push(ts_lit("a.b.c9"));
+    v.push(ts_lit("a.b.c10"));
+    v.push(ts_lit("a.b.c11"));
+    v.push(ts_lit("a.b.c12"));
+    v.push(ts_lit("a.b.c13"));
+    v.push(ts_lit("a.b.c14"));
+    v.push(ts_lit("a.b.c15"));
+    v.push(ts_lit("a.b.c16"));
+    v.push(ts_lit("a.b.c17"));
+    v.push(ts_lit("a.b.c18"));
+    v.push(ts_lit("a.b.c19"));
+    v.push(ts_lit("a.b.c20"));
+    v.push(ts_lit("a.b.c21"));
+    v.push(ts_lit("a.b.c22"));
+    v.push(ts_lit("a.b.c23"));
+    v.push(ts_lit("a.b.c24"));
+    v.push(ts_lit("a.b.c25"));
+    v.push(ts_lit("a.b.c26"));
+    v.push(ts_lit("a.b.c27"));
+    v.push(ts_lit("a.b.c28"));
+    v.push(ts_lit("a.b.c29"));
+    v.push(ts_lit("a.b.c30"));
+    v.push(ts_lit("a.b.c31"));
+    v.push(ts_lit("a.b.c32"));
+    v.push(ts_lit("a.b.c33"));
+    v.push(ts_lit("a.b.c34"));
+    v.push(ts_lit("a.b.c35"));
+    v.push(ts_lit("a.b.c36"));
+    v.push(ts_lit("a.b.c37"));
+    v.push(ts_lit("a.b.c38"));
+    v.push(ts_lit("a.b.c39"));
+    v.push(ts_lit("a.b.c40"));
+    v.push(ts_lit("a.b.c41"));
+    v.push(ts_lit("a.b.c42"));
+    v.push(ts_lit("a.b.c43"));
+    v.push(ts_lit("a.b.c44"));
+    v.push(ts_lit("a.b.c45"));
+    v.push(ts_lit("a.b.c46"));
+    v.push(ts_lit("a.b.c47"));
+    v.push(ts_lit("a.b.c48"));
+    v.push(ts_lit("a.b.c49"));
+    return v;
+}
+fn main() -> i32 { println(format("{}", len(big(0)))); return 0; }

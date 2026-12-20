@@ -1,0 +1,397 @@
+fn ts_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ts_claim(placement: string, path: string, text: string) -> TuiClaim {
+    return TuiClaim { placement: ts_lit(placement), path: ts_lit(path), text: ts_lit(text) };
+}
+
+fn ts_case_count() -> i64 { return 33; }
+
+fn ts_probe_paths_of(i: i64) -> Vec<Str> {
+    if i == 0 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("app"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("prompt.footer.status"));
+        v.push(ts_lit("prompt.footer.file"));
+        v.push(ts_lit("session.composer.top"));
+        v.push(ts_lit("session.panel"));
+        v.push(ts_lit("sidebar.content"));
+        v.push(ts_lit("sidebar.footer"));
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 1 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("app"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("prompt.footer.status"));
+        v.push(ts_lit("prompt.footer.file"));
+        v.push(ts_lit("session.composer.top"));
+        v.push(ts_lit("session.panel"));
+        v.push(ts_lit("sidebar.content"));
+        v.push(ts_lit("sidebar.footer"));
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 2 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("app"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("prompt.footer.status"));
+        v.push(ts_lit("prompt.footer.file"));
+        v.push(ts_lit("session.composer.top"));
+        v.push(ts_lit("session.panel"));
+        v.push(ts_lit("sidebar.content"));
+        v.push(ts_lit("sidebar.footer"));
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 3 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("app"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("prompt.footer.status"));
+        v.push(ts_lit("prompt.footer.file"));
+        v.push(ts_lit("session.composer.top"));
+        v.push(ts_lit("session.panel"));
+        v.push(ts_lit("sidebar.content"));
+        v.push(ts_lit("sidebar.footer"));
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 4 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 5 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 6 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 7 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 8 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("a.b.c.d"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 9 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("a.b.c.d"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 10 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.x"));
+        v.push(ts_lit("a.c"));
+        v.push(ts_lit("a.c.y"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 11 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.x"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 12 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 13 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 14 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 15 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 16 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 17 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("b"));
+        v.push(ts_lit("c"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 18 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 19 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 20 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 21 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 22 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a..b"));
+        v.push(ts_lit("a"));
+        v.push(ts_lit(".a"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 23 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("app"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("prompt.footer.status"));
+        v.push(ts_lit("prompt.footer.file"));
+        v.push(ts_lit("home.footer"));
+        v.push(ts_lit("home.footer.status"));
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 24 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("app"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 25 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("app"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("prompt.footer.status"));
+        v.push(ts_lit("prompt.footer.file"));
+        v.push(ts_lit("session.composer.top"));
+        v.push(ts_lit("session.panel"));
+        v.push(ts_lit("sidebar.content"));
+        v.push(ts_lit("sidebar.footer"));
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 26 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 27 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 28 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("x"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 29 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 30 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 31 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("b"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    if i == 32 {
+        let v: Vec<Str> = Vec::new();
+        v.push(ts_lit("a"));
+        v.push(ts_lit("a.b"));
+        v.push(ts_lit("prompt.footer"));
+        v.push(ts_lit("a.b.c"));
+        v.push(ts_lit("nope"));
+        v.push(ts_lit(""));
+        return v;
+    };
+    return Vec::new();
+}
+
