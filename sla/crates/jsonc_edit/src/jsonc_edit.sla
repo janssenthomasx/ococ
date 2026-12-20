@@ -468,7 +468,11 @@ fn jsonc_nest(path: Vec<Str>, from: i64, value: JsonT) -> JsonT {
     return JsonT::JObject(fields);
 }
 
-fn jsonc_insert_property(text: Str, info: JsoncProperty, depth: i64, property: Str) -> Str {
+// intermediate: the create-intermediate-object call site keeps
+// the newline after the inserted trailing comma; the final-key
+// call site strips it (lib/jsonc_edit.ml modify, two distinct
+// trailing_comma formulas).
+fn jsonc_insert_property(text: Str, info: JsoncProperty, depth: i64, property: Str, intermediate: bool) -> Str {
     if !info.has_properties {
         let insertion: Str = str_from_string("\n");
         insertion = str_cat(insertion, jsonc_indent(depth));
@@ -484,7 +488,11 @@ fn jsonc_insert_property(text: Str, info: JsoncProperty, depth: i64, property: S
         let insertion: Str = str_from_string("\n");
         insertion = str_cat(insertion, jsonc_indent(depth));
         insertion = str_cat(insertion, property);
-        insertion = str_cat(insertion, str_from_string(","));
+        if intermediate {
+            insertion = str_cat(insertion, str_from_string(",\n"));
+        } else {
+            insertion = str_cat(insertion, str_from_string(","));
+        };
         insertion = str_cat(insertion, jsonc_indent(depth - 1));
         return jsonc_replace_span(text, info.object_end, info.object_end, insertion);
     };
@@ -511,7 +519,7 @@ fn jsonc_modify_go(text: Str, start: u64, depth: i64, path: Vec<Str>, from: i64,
         if found.has_value {
             return Option::Some(jsonc_replace_span(text, found.value_start, found.value_end, jsonc_format_value(depth, &value)));
         };
-        return Option::Some(jsonc_insert_property(text, found.info, depth, jsonc_property_text(key, depth, &value)));
+        return Option::Some(jsonc_insert_property(text, found.info, depth, jsonc_property_text(key, depth, &value), false));
     };
     if found.has_value {
         if str_byte(text, found.value_start) != 123 {
@@ -521,7 +529,7 @@ fn jsonc_modify_go(text: Str, start: u64, depth: i64, path: Vec<Str>, from: i64,
         return jsonc_modify_go(text, found.value_start, depth + 1, path, from + 1, value);
     };
     let nested: JsonT = jsonc_nest(path, from + 1, value);
-    return Option::Some(jsonc_insert_property(text, found.info, depth, jsonc_property_text(key, depth, &nested)));
+    return Option::Some(jsonc_insert_property(text, found.info, depth, jsonc_property_text(key, depth, &nested), true));
 }
 
 fn jsonc_modify(text: Str, path: Vec<Str>, value: JsonT) -> Option<Str> {
