@@ -1201,7 +1201,7 @@ R
   rj "S22.7" (request host "m" (jobj []));
   rj "S22.8" (request host "m" (jobj []));
   st "S22.8" host;
-  (* G193: settle between back-to-back requests so the writer
+  (* G206: settle between back-to-back requests so the writer
      threads land frames in request order even under load. *)
   settle ();
   rj "S22.9" (request host "m" (jobj []));

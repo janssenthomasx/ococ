@@ -19,9 +19,9 @@
 // Push_crypto.seal is the ported pc_seal with an injected
 // nonce (PsWorld.nonce): the original draws 12 random bytes
 // per seal, which no differential can reproduce; the oracle
-// pins Machine_link.random_bytes to the same bytes (G176).
+// pins Machine_link.random_bytes to the same bytes (G189).
 // Tui_util.codepoints is mirrored locally (ps_decode /
-// ps_codepoint_strings, G177): the strict UTF-8 decode with
+// ps_codepoint_strings, G190): the strict UTF-8 decode with
 // U+FFFD replacement, transcribed from lib/tui_util.ml.
 // Json.t is JsonT (json crate); printing is a local
 // shared-&Vec<u8> printer (ps_jw*) mirroring lib/json.ml

@@ -2,10 +2,10 @@
    run_openssl, with_temp_file, hex_bytes, AES-256-GCM) plus
    Http_server.base64_decode, via
    sla/crates/push_crypto/tests/push_crypto_oracle.ml lines
-   156-496; random_bytes pinned to zero bytes (G176). *)
+   156-496; random_bytes pinned to zero bytes (G189). *)
 (* Differential pin: Push_crypto.seal draws its nonce here;
    fixed zero bytes make the sealed box reproducible and match
-   the SLA harness nonce (G176). *)
+   the SLA harness nonce (G189). *)
 let random_bytes count = String.make count '\000'
 let base64_encode text =
   let alphabet =

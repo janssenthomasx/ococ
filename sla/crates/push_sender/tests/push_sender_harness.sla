@@ -2,7 +2,7 @@
 // push_sender_oracle.ml scenario for scenario: same scripted
 // targets/kv/post/session tables, clock, hook script and
 // print formats. The seal nonce is 12 zero bytes, matching
-// the oracle's pinned Machine_link.random_bytes (G176).
+// the oracle's pinned Machine_link.random_bytes (G189).
 @import "../src/push_sender.sla"
 
 fn h_out(s: Str) {

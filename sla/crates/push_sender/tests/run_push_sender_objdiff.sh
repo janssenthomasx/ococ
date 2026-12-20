@@ -4,7 +4,7 @@
 # codepoint face (tui_util_stub.ml, verbatim) and real
 # lib/push_crypto.ml (provider_bedrock_stub.ml /
 # machine_link_stub.ml verbatim segments, random_bytes pinned
-# to zero bytes so sealed boxes are reproducible; G176). The
+# to zero bytes so sealed boxes are reproducible; G189). The
 # SLA side is the whole native route: test_sla --dump-sa,
 # SA build-asm (whole), SA_HEAP_BYTES raised, as+ld, run.
 # targets/kv/post/session lookup/send/clear/hook/clock are

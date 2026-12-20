@@ -4,7 +4,7 @@
 // real plugin_js.ml against scripted fake plugin
 // processes over real pipes; this harness scripts the
 // same transport outcomes as injected PjStep facts
-// (G192). Outbound frames are printed from the recorded
+// (G205). Outbound frames are printed from the recorded
 // outbound log up to the count the fake plugin read.
 
 @import "../src/plugin_js.sla"

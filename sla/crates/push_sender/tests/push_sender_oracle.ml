@@ -3,7 +3,7 @@
    (tui_util_stub.ml, verbatim) and real lib/push_crypto.ml
    (machine_link_stub.ml / provider_bedrock_stub.ml verbatim
    segments, random_bytes pinned to zero bytes so sealed boxes
-   are reproducible; G176). targets/kv/post/session lookup/
+   are reproducible; G189). targets/kv/post/session lookup/
    send/clear/hook/clock are scripted from the same fact table
    as push_sender_harness.sla. *)
 

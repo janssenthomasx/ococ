@@ -2569,3 +2569,353 @@ as a result field carrying the exact message, and the
 parser buffer is a packed Str (the native Vec<u8> slot
 size makes a 64MiB Vec buffer exhaust the arena; Str
 storage keeps the 64MiB line/event caps reachable).
+## G178. Formatter enabled closures as probe enum (batch Z, formatter)
+
+info.enabled (unit -> string list option) has no
+first-class closure form (G22/G30); formatter.sla models
+each built-in probe as an FmProbe enum value evaluated by
+fm_eval_probe against FmWorld facts. The guarded probes'
+exception semantics (read_json raising Not_found on a
+missing or unparseable file, caught by guarded) are
+modeled as an immediate probe-None abort, including the
+List.find_map fall-through when a dependency is present
+but npm_which misses. Transform callbacks (editor -> unit)
+are FmTransform op lists; editor.set inside a transform
+allocates a fresh id at apply time, as make_info does.
+
+## G179. Formatter subprocess spawn-failure arm unreached (batch Z)
+
+run_in/run_capture return None only when openfile/fork
+raises; on POSIX the oracle cannot reach that arm
+(exec failure and chdir failure both surface as
+WEXITED 127 from the child). The SLA run table models
+kind=0 (spawn failure -> "failed to format file" log)
+but no differential line exercises it; the ported branch
+is verbatim. environment_array's filter_map drop of
+environment entries without '=' is likewise untestable
+through a real envp and is ported verbatim.
+
+## G180. npm_pick readdir head order injected (batch Z, formatter)
+
+npm_pick's fallback returns List.hd of Sys.readdir,
+whose order is filesystem-defined. The SLA side takes
+readdir entries in injected order; the runner
+pre-creates the two head-fallback .bin directories,
+probes their order, and regenerates tests/hd_order.sla
+in its work copy. The committed hd_order.sla default
+matches the probe on the authoring filesystem.
+
+## G181. Global_paths passwd home fallback not modeled (batch Z)
+
+fm_default_cache mirrors of_env's cache/bin derivation
+over the process-environment facts, but os_home's
+passwd fallback (HOME unset or empty) yields "" in the
+SLA mirror instead of the passwd entry. The differential
+always sets HOME. create's worktree default (the
+directory itself) is an explicit harness argument on
+both sides.
+
+## G182. formatter.ml _is_executable is dead code (batch Z)
+
+lib/formatter.ml defines _is_executable (stat kind <>
+S_DIR plus access X_OK) but never calls it; the SLA port
+omits it. Which_util's is_executable (S_REG plus X_OK)
+is the live predicate and is modeled by per-candidate
+executable facts in FmWorld (access(2) uid/gid
+semantics are not modeled; the oracle runs the real
+access). Filename.concat is mirrored for the slash-free
+command shapes Which_util produces.
+
+## G183. estimate_bytes mirrors reachable_words for the stub Message shape (batch Z, session_store)
+
+The original estimate_bytes is Obj.reachable_words over
+messages_rev times the word size. The SLA port computes
+the same quantity for the mirrored Message shape
+({id, typ, body} record): per message 3 cons words + 4
+record words + per-string (1 + ceil((len+1)/8)) words,
+times 8. The real Message.t graph (variants, parts,
+metadata) has a different word count, and
+reachable_words counts a shared string/message object
+once where the SLA sum counts per occurrence; the
+differential's stub Message.make copies strings so no
+sharing occurs inside a history. Byte-cap eviction
+decisions are differentially covered at this metering.
+
+## G184. history_cache not modeled; messages stored chronologically (batch Z, session_store)
+
+Session.messages_rev (newest first) is stored as the
+chronological history; history_cache is unobservable
+past history equality (its only effect is memoizing
+List.rev, keyed by physical identity of messages_rev)
+and is not modeled.
+
+## G185. Backend, hooks, mutex and clock scripted (batch Z, session_store)
+
+The backend record is a scripted in-memory database
+over session rows (load/load_metadata/list/save/remove/
+message_owner implementing the documented contract,
+including a rogue-row mode proving list re-filters
+backend rows). Remove hooks (Session_execution
+interrupt/settle_asks/await_idle/notify_deleted,
+Permission.reject_session, Background_jobs
+cancel_session, Session_environment.clear) append to
+the world log in call order; is_active/is_owner are
+scripted sets. with_lock is the identity (single-
+threaded differential). Message.now_ms,
+create_session_id and cwd are scripted. Session fields
+Session_store never reaches (fork, tokens, outcome,
+revert, time_busy/idle/viewed) are not mirrored.
+
+## G186. NaN cost sign through bits (batch Z, session_store)
+
+The fingerprint %g reads the stored cost_bits directly
+(ss_g6_bits), so a negative-NaN cost prints "-nan" and
+a positive NaN "nan", matching OCaml Printf %g on the
+same bits. A NaN cost set from an f64 value passes
+through f64_to_bits, which canonicalizes NaN payloads
+to the positive canonical NaN (float_bits_util), so
+the sign of a value-set NaN is lost; the differential
+sets NaN costs via bits.
+
+## G187. find_message_owner cache scan order (batch Z, session_store)
+
+The original folds the cache Hashtbl, whose iteration
+order is unspecified; the SLA port scans entries in
+insertion order. Results agree whenever a message id
+lives in at most one cached session (the differential
+keeps ids unique across cached sessions); the
+cache-before-backend precedence is preserved.
+
+## G188. Json mirror representation (batch Z, session_store)
+
+SsJson is a tagged struct, not an enum (recursive-enum
+copies exceeded the fn-size guard at push sites), and
+Session.permissions is stored as its rendered JSON
+text plus a has flag (the value passes through
+Session_store uninspected). Rendering is the compact
+form with only quote/backslash/control escapes;
+Session_store itself never renders Json, so this is
+observable only through the harness summaries.
+
+## G189. Push_sender seal nonce pinned in differential (batch Z, push_sender)
+
+Push_crypto.seal draws 12 random bytes per seal
+(Machine_link.random_bytes); no differential can reproduce a
+CSPRNG draw. The SLA port seals through pc_seal with an
+injected nonce (PsWorld.nonce, 12 zero bytes in the harness)
+and the oracle pins Machine_link.random_bytes to the same
+zero bytes, so sealed boxes compare byte for byte and
+open_sealed round-trips are covered. The random-nonce face
+itself remains the push_crypto G40 gap; production wiring
+must supply a real nonce source where ps_deliver is driven.
+
+## G190. Tui_util.codepoints mirrored locally (batch Z, push_sender)
+
+push_sender reaches only Tui_util.codepoints (strict UTF-8
+decode with U+FFFD replacement). The full tui_util module is
+not an importable crate face for this slice, so the port
+carries a local mirror (ps_decode / ps_codepoint_strings)
+transcribed from lib/tui_util.ml; the oracle compiles the
+verbatim codepoint face (tui_util_stub.ml). Differentially
+covered including invalid/overlong/surrogate/truncated
+inputs.
+
+## G191. Watcher hook scripted, not a plugin callback (batch Z, push_sender)
+
+The watcher's push/send plugin hook is an injected callback
+in the original. The port models it as scripted PsWorld
+fields (hook_mode Ok-Some/Ok-None/Error, title/body/
+attention/data edits, hook_clear triggering clear_ids
+mid-hook); all three outcomes and the clear-during-hook
+suppression are differentially covered. A real plugin
+runtime face is out of scope for this slice.
+
+## G192. int overflow width not mirrored (batch Z, push_sender)
+
+OCaml int is 63-bit; SLA i64 arithmetic wraps at 64 bits.
+viewed_after arithmetic (created - idle) and message time
+printing agree across the harness range (including
+9999999999 and -5); values within 2^62 of the OCaml wrap
+point are not mirrored.
+
+## G193. Plugin SDK stdin/stdout modeled as injected lines (batch Z, plugin_sdk)
+
+- Construct: serve_server / serve_tui read NDJSON frames
+  from stdin and emit frames on stdout (lib/plugin_sdk.ml).
+- Repro (2026-12-20): SLA has no stdin line reader surface
+  for the port; emit flushes stdout per frame.
+- Expected: a stdin/stdout line surface, or the host wiring
+  ported over the same injected-line face.
+- Workaround: PdkServer/PdkTui take an inbound Vec<Str> and
+  collect outbound frame texts (Json.to_string per emit);
+  EOF, bad-frame termination (server) vs skip (tui), and
+  call_host await/stash behavior are replayed exactly over
+  the injected lines. The oracle feeds the same lines via a
+  dup2'd temp file on real stdin.
+
+## G194. Plugin callbacks as descriptor enums (batch Z, plugin_sdk)
+
+- Construct: hook/tool/command/artifact/callback run
+  closures, on_load/on_rpc/on_event/on_dispose closures and
+  the transforms thunk (lib/plugin_sdk.ml server_plugin).
+- Repro (2026-12-20): no first-class closures (G16/G53).
+- Expected: first-class functions, or plugin authors ported
+  behind the descriptor interface.
+- Workaround: registries carry kind enums (set/drop/append/
+  count/echo-field hooks, merge/field tools, cost-checked
+  callbacks, typed rpc failures, snapshot/const transforms,
+  ...); callback counters and last event/invocation live on
+  PdkServer. The oracle's real closures mirror each kind
+  and increment the same counters, so dispatch order,
+  provider matching, abort deadlines and state reads match.
+
+## G195. Callback exceptions as Printexc text arms (batch Z, plugin_sdk)
+
+- Construct: serve_server recovers handle exceptions as
+  reply_error (Printexc.to_string exn); rpc dispatch
+  recovers on_rpc exceptions as rpc.internal; serve_tui
+  lets dispatch/cleanup exceptions kill the process.
+- Repro (2026-12-20): SLA has no exception surface.
+- Expected: an exception mechanism with Printexc spelling.
+- Workaround: scripted raises carry a PdkExn (Failure /
+  Not_found / Invalid_argument) rendered with String.escaped
+  decimal rules; the server loop and rpc dispatch recover at
+  the same points as the original, and serve_tui halts
+  (stdout compared; the oracle catches at its top level to
+  print the END line). Exn kinds beyond the three scripted
+  ones are not modeled.
+
+## G196. call_host module-global stash per server (batch Z, plugin_sdk)
+
+- Construct: stashed queue and next_reverse_id are
+  module-global refs shared by every serve_server call in a
+  process (lib/plugin_sdk.ml).
+- Repro (2026-12-20): SLA port state is per-server value
+  state; no module globals.
+- Expected: module-level mutable state.
+- Workaround: PdkServer owns stash/next_reverse_id
+  initialized empty/1 per serve; the differential runs one
+  oracle scenario per process, so global-vs-instance is
+  unobservable. A host running two servers in one process
+  would need the globals restored.
+
+## G197. Codemode_agents_wire dependency mirrors are scripted (batch Z, codemode_agents_wire)
+
+The port mirrors the dependency surfaces it touches instead of
+linking the real modules: Codemode_exec (call_error, output
+schemas, check_output with validate + String-value JSON reparse,
+compile_output root keyword lifting, parse_prompt/parse_options/
+agent_input_of_args, agents_handler_of_ops run gating, notice/
+notice_id), Session_store/Session, Tool_task.Subagent
+(depth_reached/model_ref_of_agent/inherited_model), the Agent
+registry and Models_catalog find surfaces. The Codemode host,
+journal and execute surfaces are not modeled; the differential
+oracle runs the real lib/codemode_agents_wire.ml against stub
+mirrors of the same surfaces, with Message/Json/Model_ref/
+Tui_util real.
+
+## G198. stopping Mutex omitted (batch Z, codemode_agents_wire)
+
+The module-global stopping table is a plain count list on the
+env; the OCaml Mutex guarding it has no single-threaded
+counterpart and is not mirrored. stop_marked/is_stopping counts
+and ordering are otherwise identical.
+
+## G199. float_of_string Failure surface not mirrored (batch Z, codemode_agents_wire)
+
+message_of_json on a raw number string that float_of_string
+rejects (e.g. "12 " with a trailing space) raises
+Failure("float_of_string") in OCaml; the SLA mirror parses via
+generation's gn_float_of_string and does not reproduce the
+exception. Such raws cannot arise from Json.parse output or %g
+rendering, so the surface is unreachable from the ported call
+paths.
+
+## G200. deterministic session/message ids and clock (batch Z, codemode_agents_wire)
+
+Session ids are deterministic ses_N (counter consumed per create
+attempt, including failed parent lookups) and user message ids
+msg_uN; now_ms is fixed. OCaml uses random/time-based ids.
+The differential renders user messages without ids and never
+observes wall-clock values, so this is unobservable in the
+verdict; startedAt renders from scripted job start times.
+
+## G201. Session/Session_store subset (batch Z, codemode_agents_wire)
+
+Only the fields and operations the wire touches are modeled:
+create (deterministic id, parent metadata/permissions
+inheritance, Not_found parent error), get, children sorted by
+numeric id suffix, idempotent add_message and chronological
+history. Location/project/fork/revert, eviction and backend
+persistence are not mirrored.
+
+## G202. env callbacks are scripted sequences (batch Z, codemode_agents_wire)
+
+authorize, run_turn, generate, persist, stop, resume and
+Session_deep.repl_forget are scripted queues plus call logs on
+the env. An exhausted generate script returns the error
+"generate script exhausted" (the OCaml generate never exhausts);
+the harness never drives it past the scripted sequences.
+
+## G203. closures modeled as state structs (batch Z, codemode_agents_wire)
+
+worker_ops, the agents handler and the durable agent closures
+are explicit state structs (CaWorker closed/first flags,
+CaHandler has_stopped/stopped/workers, durable start/wait/cancel
+functions over the env) rather than first-class closures. Call
+order, gating and observable state transitions match the OCaml
+closures differentially.
+
+## G204. running_jobs from a scripted job table (batch Z, codemode_agents_wire)
+
+running_jobs reads a scripted job table on the env and sorts by
+float started_at compare; the real job registry, notice
+delivery into a live runner and resume side effects beyond the
+resume判定 log are not modeled.
+
+## G205. Plugin transport injected as scripted facts (batch Z, plugin_js)
+
+fork/pipe/fd/select/clock and the child process are modeled
+as injected PjStep facts: each step scripts one select
+outcome (stderr/stdout readiness, stdout chunk, EOF,
+select/read Unix_error text, deadline expiry), spawn facts
+carry pid/program/args and the child exit behavior (exits
+on stdin EOF / already exited / ignores EOF and is killed),
+and writes are recorded in the outbound log. The oracle
+runs the real fork/pipe transport against scripted fake
+plugins and the differential covers frame splitting, id
+allocation, stash order, reverse dispatch, stderr tail
+truncation, the 16 MiB frame cap and the error texts
+(including select EBADF and read EISDIR via manual hosts).
+The fork-failure branch of spawn_program is implemented
+(fork_error fact) but the oracle cannot force a fork
+failure, so that branch is not differentially covered.
+Frame-buffer scan resume state (scan_chunk/scan_off) and
+pairwise piece joining are representation-only: the
+observable buffer bytes and line splits are identical.
+
+## G206. Writer-thread race modeled as not-yet-run (batch Z, plugin_js)
+
+request spawns a writer thread per frame and checks
+write_error immediately; with no blocking point between
+Thread.create and the check, the observed value is None,
+so the port proceeds to the await unconditionally and
+write failures surface as EOF there. Cross-request frame
+order in the original is writer-thread scheduling order;
+the oracle settles 50 ms after stash/buffered/instant-
+timeout returns so the observed order is request order,
+which is what the port's synchronous writes produce.
+
+## G207. Plugin / Ai_freeform closures mirrored locally (batch Z, plugin_js)
+
+Plugin.entrypoint_not_found, Plugin.invalid_definition,
+Plugin.is_hook_point (the 23 hook_points) and
+Ai_freeform.format_of_json are mirrored verbatim in the
+crate; the oracle runs the real plugin_js.ml against stub
+modules carrying the same closures extracted from
+lib/plugin.ml and lib/ai_freeform.ml.
+
+## G208. Sys.file_exists injected in load (batch Z, plugin_js)
+
+load takes a path_exists fact instead of stat-ing the
+path; the oracle creates a real file (plug1) and a real

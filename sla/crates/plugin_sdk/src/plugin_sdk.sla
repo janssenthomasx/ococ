@@ -11,25 +11,25 @@
 //     lib/json.ml parse/to_string (JSONC comments, trailing
 //     commas, dedup first-order/last-value, depth 512).
 //   - IO is modeled as injected inbound lines plus a
-//     collected outbound line list (GAPS.md G180): emit
+//     collected outbound line list (GAPS.md G193): emit
 //     appends Json.to_string frame text, serve loops consume
 //     lines exactly like input_line stdin (EOF ends, a bad
 //     JSON line ends serve_server but not serve_tui -- see
 //     the loop ports below).
 //   - Registries (hooks/tools/commands/rpcs/providers) are
-//     descriptor enums (GAPS.md G181, G53/G54 caliber): run
+//     descriptor enums (GAPS.md G194, G53/G54 caliber): run
 //     callbacks become kind enums whose scripted behavior the
 //     oracle's real closures mirror; callback counters and
 //     last-event/invocation state live on PdkServer.
 //   - OCaml exceptions raised by scripted callbacks are a
 //     Raise arm carrying the Printexc.to_string text
-//     (GAPS.md G182): the rpc dispatch recovers them as
+//     (GAPS.md G195): the rpc dispatch recovers them as
 //     rpc.internal, the server loop recovers them as
 //     reply_error, serve_tui lets them halt the loop (the
 //     oracle process dies; stdout is the compared surface).
 //   - The module-global stashed queue / next_reverse_id of
 //     call_host become per-server state initialized empty/1
-//     (GAPS.md G183); each differential scenario runs a fresh
+//     (GAPS.md G196); each differential scenario runs a fresh
 //     oracle process, matching a fresh PdkServer.
 @import "../../str_util/src/str_util.sla"
 @import "../../json/src/json.sla"
@@ -618,7 +618,7 @@ fn psdk_snapshot_of_seed(state: &JsonT) -> JsonT {
     return psdk_obj(psdk_snapshot_fields_b(state, psdk_snapshot_fields_a(state)));
 }
 
-// ---- descriptor registries (G181: callbacks as kind enums) ----
+// ---- descriptor registries (G194: callbacks as kind enums) ----
 
 enum PdkHookKind {
     HkIdentity,
@@ -874,7 +874,7 @@ fn psdk_default_plugin(id: Str) -> PdkPlugin {
     };
 }
 
-// ---- server state (G180/G183: injected IO, per-server stash) ----
+// ---- server state (G193/G196: injected IO, per-server stash) ----
 
 struct PdkIo {
     stash: Vec<Str>,

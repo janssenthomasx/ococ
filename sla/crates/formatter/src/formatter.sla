@@ -396,7 +396,7 @@ fn fm_add_dir_entry(w: &FmWorld, dir: Str, entry: Str) {
 }
 
 // Sys.readdir: None models the Sys_error arm.
-// TODO(G167): entry order is injected readdir order.
+// TODO(G180): entry order is injected readdir order.
 fn fm_readdir(w: &FmWorld, path: Str) -> Option<Vec<Str>> {
     let index: i64 = fm_dir_index(w, path);
     if index < 0 { return None; };
@@ -681,7 +681,7 @@ fn fm_run_lookup(w: &FmWorld, cwd: Str, environment: &Vec<FmPair>, command: &Vec
     };
     let index: i64 = fm_run_index(w, fm_run_key(cwd, command));
     if index < 0 {
-        // TODO(G166): no scripted outcome models the
+        // TODO(G179): no scripted outcome models the
         // spawn-failure arm (unreached by the oracle).
         return FmRunRes { has: false, kind: 0, code: 0, output: fm_s("") };
     };
@@ -930,7 +930,7 @@ fn fm_npm_which_default(w: &FmWorld, cache_dir: Str, bin: Str, package: Str) -> 
 
 // ---- info / probes / service ----
 
-// TODO(G165): probe enum stands in for the enabled closures.
+// TODO(G178): probe enum stands in for the enabled closures.
 enum FmProbe {
     Exec(Str, Vec<Str>),
     NpmDep(Str, Vec<Str>),
@@ -1820,7 +1820,7 @@ fn fm_env_or(w: &FmWorld, name: Str, fallback: Str) -> Str {
     };
 }
 
-// TODO(G168): passwd home fallback not modeled.
+// TODO(G181): passwd home fallback not modeled.
 fn fm_default_cache(w: &FmWorld) -> Str {
     let home: Str = match fm_process_getenv(w, fm_s("HOME")) {
         Some(value) => {

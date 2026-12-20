@@ -7,7 +7,7 @@
 // (synthetic background-result admission + resume unless worker
 // or torn down).
 //
-// Dependency mirrors (scripted, see GAPS.md G184+):
+// Dependency mirrors (scripted, see GAPS.md G197+):
 //   - Codemode_exec: call_error/output_schema/inputs, check_output
 //     (validate + String JSON reparse), compile_output,
 //     parse_prompt/parse_options/agent_input_of_args,
@@ -25,7 +25,7 @@
 //     sequences + logs on CaEnv.
 //   - module globals (open_workers/agent_children/stopping
 //     counts) live on CaEnv; the stopping Mutex is unneeded
-//     single-threaded (G185).
+//     single-threaded (G198).
 // Real surfaces reused: message Json, json JsonT + jsonm_parse,
 // model_ref parse, generation gn_format_g (Printf %g exact
 // bignum rounding) + gn_float_of_string (float_of_string).

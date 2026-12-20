@@ -44,7 +44,7 @@
 //     is evictable. Byte accounting mirrors the original
 //     estimate_bytes (Obj.reachable_words over
 //     messages_rev * word bytes) for the mirrored
-//     Message shape -- see G170.
+//     Message shape -- see G183.
 //
 // Representation mappings (behavior identical):
 //   - Session identity: sessions live in a world arena
@@ -58,7 +58,7 @@
 //     order); add_message appends / replaces by id in
 //     place, history is the stored order. history_cache
 //     is unobservable past history equality and is not
-//     modeled (G171).
+//     modeled (G184).
 //   - The backend record of callbacks is a scripted
 //     in-memory database in SsWorld (rows of session
 //     data): load materializes a fresh object per call,
@@ -70,7 +70,7 @@
 //     the world log so the differential observes call
 //     order and fetch limits.
 //   - Mutex: the differential is single-threaded, so
-//     with_lock is the identity (G172). The clock
+//     with_lock is the identity (G185). The clock
 //     (Message.now_ms), session id counter, cwd and the
 //     Session_execution active/owner sets are scripted
 //     through SsWorld so both sides observe identical
@@ -377,7 +377,7 @@ fn ss_g6_bits(bits: u64) -> Str {
 
 // Message.t mirror: the surface Session_store reads (id,
 // type_name) plus a body whose length drives the
-// reachable-words byte estimate (G170).
+// reachable-words byte estimate (G183).
 struct SsMsg {
     id: Str,
     typ: Str,
@@ -1447,7 +1447,7 @@ fn ss_hydrated_bytes(store: &SsStore) -> i64 {
 // (word_size / 8) for the mirrored Message shape: each
 // message contributes a cons cell (3 words), a 3-field
 // record (4 words) and its strings (1 header word plus
-// ceil((len+1)/8) data words each). G170.
+// ceil((len+1)/8) data words each). G183.
 fn ss_str_words(len_bytes: u64) -> i64 {
     return 1 + (((len_bytes as i64) + 8) / 8);
 }

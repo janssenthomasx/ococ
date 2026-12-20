@@ -24,20 +24,20 @@
 //     frame splitting, the max_frame check and the leftover
 //     buffer are byte-identical to the string version.
 //   - Transport (fork/pipe/fd/select/clock/writer thread)
-//     is modeled as injected facts (GAPS.md G192): PjStep
+//     is modeled as injected facts (GAPS.md G205): PjStep
 //     scripts select outcomes (stderr/stdout readiness,
 //     stdout chunks, EOF, select/read Unix_errors, deadline
 //     expiry); spawn facts carry pid, program, args and the
 //     child exit behavior; writes are recorded in outbound.
 //     The request writer-thread race is modeled as "writer
-//     has not run yet" at the write_error check (G193).
+//     has not run yet" at the write_error check (G206).
 //   - Plugin.entrypoint_not_found / invalid_definition /
 //     is_hook_point and Ai_freeform.format_of_json are
-//     mirrored locally (verbatim closures, G194); the
+//     mirrored locally (verbatim closures, G207); the
 //     oracle runs the real plugin_js.ml against stub
 //     modules carrying the same closures.
 //   - Sys.file_exists in load is an injected fact
-//     (path_exists parameter, G195).
+//     (path_exists parameter, G208).
 @import "../../json/src/json.sla"
 
 fn pj_s(s: string) -> Str {
@@ -1200,7 +1200,7 @@ fn pj_request(host: &PjHost, timeout_ms: i64, method_name: Str, params: JsonT) -
     // after Thread.create observes None (the new thread
     // has not run yet), so the request always proceeds to
     // the await; write failures surface as EOF there
-    // (G193). The payload write is recorded verbatim.
+    // (G206). The payload write is recorded verbatim.
     host.transport.outbound.push(pj_cat(pj_to_string(&payload), pj_s("\n")));
     return pj_await_reply(host, id, timeout_ms);
 }
@@ -1299,7 +1299,7 @@ fn pj_empty_loaded() -> PjLoaded {
 }
 
 // Plugin.is_hook_point mirror (lib/plugin.ml hook_points,
-// verbatim; G194).
+// verbatim; G207).
 fn pj_hook_pair(domain: Str, name: Str, d: Str, n: Str) -> bool {
     return str_equal(domain, d) && str_equal(name, n);
 }
