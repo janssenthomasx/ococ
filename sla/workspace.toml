@@ -206,4 +206,5 @@ members = [
     "tui_feature",
     "tool_read",
     "tui_live",
+    "session_deep",
 ]

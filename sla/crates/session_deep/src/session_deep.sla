@@ -1,0 +1,3621 @@
+// Session_deep -- SLA port of lib/session_deep.ml (session deep
+// handlers: fork, move, compact + inbox admission/promotion,
+// revert stage/clear/commit, form create/reply/cancel with field
+// and answer validation, codemode repl persistence hooks).
+// Behavior-equivalent port; see sla/GAPS.md G240-G249 for the
+// mirrored host surfaces.
+//
+// Representation mappings (behavior identical):
+//   - Session.t / Session_store.t -> SdSession rows in the
+//     SdWorld session table (store get/put/find_message_owner
+//     over stored rows; history kept in history order, the
+//     add_message replace-in-place rule preserved). Message.t
+//     payloads beyond what session_deep observes travel as the
+//     normalized `aux` descriptor (G240).
+//   - Sqlite_store.t -> scripted SdDb: exec SQL text is logged
+//     verbatim (sql_text hex quoting ported), query/query_one
+//     results are scripted rows, message_seq a scripted table,
+//     instruction_fork_seed logged by call arguments (G241).
+//   - Snapshot.t -> scripted SdSnap capture/diff queues and a
+//     restore argument log (G242).
+//   - Filesystem probes (Sys.file_exists/is_directory/getcwd,
+//     Project_id.resolve git reads) -> SdFs facts; project ids
+//     resolve through the project_id crate's pi_resolve (G243).
+//   - Clock and id generators (Message.now_ms, create_id,
+//     create_session_id, Identifier.ascending) -> SdWorld
+//     counters; the differential symbolizes generated ids and
+//     now-derived times (G244).
+//   - Hooks (repl forget/cancel, form events, settle-asks
+//     registration) -> SdWorld logs; the form hook can be
+//     scripted to raise, mirroring emit_form_event's swallow
+//     (G245). pattern_test's grep subprocess is a scripted
+//     (pattern, value) table verified against real grep by
+//     the oracle (G246). The inbox Mutex is a no-op in the
+//     single-threaded model (G247).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../json/src/json.sla"
+@import "../../message/src/message.sla"
+@import "../../generation/src/generation.sla"
+@import "../../project_id/src/project_id.sla"
+
+fn sd_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn sd_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn sd_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn sd_i64_str(v: i64) -> Str {
+    return gn_i64_str(v);
+}
+
+fn sd_bool_str(v: bool) -> Str {
+    if v { return sd_s("true"); };
+    return sd_s("false");
+}
+
+fn sd_opt_str(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { s },
+        None => { sd_s("-") }
+    };
+}
+
+struct SdOptI {
+    has: bool,
+    value: i64,
+}
+
+fn sd_opt_i_none() -> SdOptI {
+    return SdOptI { has: false, value: 0 };
+}
+
+fn sd_opt_i_some(v: i64) -> SdOptI {
+    return SdOptI { has: true, value: v };
+}
+
+struct SdOptStr {
+    has: bool,
+    value: Str,
+}
+
+fn sd_opt_str_none() -> SdOptStr {
+    return SdOptStr { has: false, value: sd_s("") };
+}
+
+fn sd_opt_str_some(v: Str) -> SdOptStr {
+    return SdOptStr { has: true, value: v };
+}
+
+fn sd_to_opt_str(v: SdOptStr) -> Option<Str> {
+    if v.has { return Some(v.value); };
+    return None;
+}
+
+fn sd_from_opt_str(v: Option<Str>) -> SdOptStr {
+    return match v {
+        Some(s) => { sd_opt_str_some(s) },
+        None => { sd_opt_str_none() }
+    };
+}
+
+// ---------- byte/string helpers (OCaml String/Filename) ----------
+
+fn sd_is_space_byte(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+// String.trim: strips ' ', '\t', '\n', '\r', '\012' both ends.
+fn sd_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && sd_is_space_byte(str_byte(s, lo)) {
+        lo = lo + 1;
+    }
+    let hi: u64 = s.len;
+    while hi > lo && sd_is_space_byte(str_byte(s, hi - 1)) {
+        hi = hi - 1;
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+fn sd_split_char(s: Str, byte: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == byte {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start, s.len - start));
+    return out;
+}
+
+fn sd_contains_byte(s: Str, byte: i64) -> bool {
+    return str_contains_byte(s, byte);
+}
+
+fn sd_index_byte(s: Str, byte: i64) -> i64 {
+    let i: u64 = 0;
+    let found: i64 = -1;
+    while i < s.len && found < 0 {
+        if str_byte(s, i) == byte { found = i as i64; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sd_rindex_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = (s.len as i64) - 1;
+    let found: i64 = -1;
+    while i >= 0 && found < 0 {
+        if str_byte(s, i as u64) == byte { found = i; };
+        i = i - 1;
+    }
+    return found;
+}
+
+fn sd_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    let i: u64 = 0;
+    let ok: bool = true;
+    while i < prefix.len && ok {
+        if str_byte(s, i) != str_byte(prefix, i) { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn sd_sub_eq_at(s: Str, at: u64, lit: Str) -> bool {
+    if s.len < at + lit.len { return false; };
+    let i: u64 = 0;
+    let ok: bool = true;
+    while i < lit.len && ok {
+        if str_byte(s, at + i) != str_byte(lit, i) { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn sd_all_digits(s: Str) -> bool {
+    if s.len == 0 { return false; };
+    let i: u64 = 0;
+    let ok: bool = true;
+    while i < s.len && ok {
+        let c: i64 = str_byte(s, i);
+        if c < 48 || c > 57 { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+// String.compare: lexicographic byte order, shorter-first.
+fn sd_str_cmp(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    let r: i64 = 0;
+    while i < n && r == 0 {
+        let ca: i64 = str_byte(a, i);
+        let cb: i64 = str_byte(b, i);
+        if ca < cb { r = -1; };
+        if ca > cb { r = 1; };
+        i = i + 1;
+    }
+    if r != 0 { return r; };
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn sd_sort_strs(v: Vec<Str>) -> Vec<Str> {
+    let i: i64 = 1;
+    while i < len(v) {
+        let key: Str = v[i];
+        let j: i64 = i - 1;
+        while j >= 0 && sd_str_cmp(v[j], key) > 0 {
+            v[j + 1] = v[j];
+            j = j - 1;
+        }
+        v[j + 1] = key;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn sd_strs_mem(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(v) && !found {
+        if str_equal(v[i], s) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sd_join_strs(v: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = sd_s("");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Filename.concat: "" left yields right; a trailing slash on
+// the left is not doubled.
+fn sd_filename_concat(a: Str, b: Str) -> Str {
+    if a.len == 0 { return b; };
+    if str_byte(a, a.len - 1) == 47 { return str_cat(a, b); };
+    return sd_cat3(a, sd_s("/"), b);
+}
+
+fn sd_filename_is_relative(path: Str) -> bool {
+    return path.len == 0 || str_byte(path, 0) != 47;
+}
+
+// Filename.dirname (Unix): strips trailing slashes, then the
+// last component; "/" stays "/", a bare name yields ".".
+fn sd_filename_dirname(path: Str) -> Str {
+    let hi: u64 = path.len;
+    while hi > 1 && str_byte(path, hi - 1) == 47 {
+        hi = hi - 1;
+    }
+    let slash: i64 = -1;
+    let i: i64 = (hi as i64) - 1;
+    while i >= 0 && slash < 0 {
+        if str_byte(path, i as u64) == 47 { slash = i; };
+        i = i - 1;
+    }
+    if slash < 0 { return sd_s("."); };
+    if slash == 0 { return sd_s("/"); };
+    return str_sub(path, 0, slash as u64);
+}
+
+// ---------- OCaml numeric parsing ----------
+
+fn sd_digit_value(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return -1;
+}
+
+// int_of_string_opt / Int64.of_string_opt grammar: optional
+// sign, optional 0x/0o/0b prefix, digits with underscores
+// allowed only after the first digit (trailing underscore
+// accepted, matching the OCaml runtime). Range-checked
+// against the signed limits.
+fn sd_parse_int_opt(s: Str, pos_limit: u64, neg_limit: u64) -> SdOptI {
+    let n: u64 = s.len;
+    if n == 0 { return sd_opt_i_none(); };
+    let i: u64 = 0;
+    let neg: bool = false;
+    let c0: i64 = str_byte(s, 0);
+    if c0 == 43 { i = 1; };
+    if c0 == 45 { neg = true; i = 1; };
+    let base: u64 = 10;
+    if i + 1 < n && str_byte(s, i) == 48 {
+        let c1: i64 = str_byte(s, i + 1);
+        if c1 == 120 || c1 == 88 { base = 16; i = i + 2; };
+        if c1 == 111 || c1 == 79 { base = 8; i = i + 2; };
+        if c1 == 98 || c1 == 66 { base = 2; i = i + 2; };
+    };
+    let limit: u64 = pos_limit;
+    if neg { limit = neg_limit; };
+    let mag: u64 = 0;
+    let digits: i64 = 0;
+    let ok: bool = true;
+    while i < n && ok {
+        let c: i64 = str_byte(s, i);
+        if c == 95 {
+            if digits == 0 { ok = false; };
+        } else {
+            let d: i64 = sd_digit_value(c);
+            if d < 0 || (d as u64) >= base {
+                ok = false;
+            } else {
+                let du: u64 = d as u64;
+                if mag > (limit - du) / base {
+                    ok = false;
+                } else {
+                    mag = mag * base + du;
+                    digits = digits + 1;
+                };
+            };
+        };
+        i = i + 1;
+    }
+    if !ok || digits == 0 { return sd_opt_i_none(); };
+    if neg {
+        let two63: u64 = 4611686018427387904;
+        if mag == two63 * 2 { return sd_opt_i_some(-9223372036854775807 - 1); };
+        return sd_opt_i_some(0 - (mag as i64));
+    };
+    return sd_opt_i_some(mag as i64);
+}
+
+// OCaml int is 63-bit on this platform.
+fn sd_int_of_string_opt(s: Str) -> SdOptI {
+    return sd_parse_int_opt(s, 4611686018427387903, 4611686018427387904);
+}
+
+fn sd_int64_of_string_opt(s: Str) -> SdOptI {
+    let two63: u64 = 4611686018427387904;
+    return sd_parse_int_opt(s, 9223372036854775807, two63 * 2);
+}
+
+// Float.is_integer on a bit pattern.
+fn sd_is_integer_bits(bits: u64) -> bool {
+    let exp: u64 = (bits >> 52) & 2047;
+    let mant: u64 = bits & 4503599627370495;
+    if exp == 2047 { return false; };
+    if exp == 0 { return mant == 0; };
+    if exp < 1023 { return false; };
+    let shift: u64 = exp - 1023;
+    if shift >= 52 { return true; };
+    let low_mask: u64 = (1 << (52 - shift)) - 1;
+    return (mant & low_mask) == 0;
+}
+
+// ---------- Json.t helpers over the json crate ----------
+
+fn sd_json_find(key: Str, value: &JsonT) -> Option<JsonT> {
+    return json_find(key, value);
+}
+
+fn sd_json_find_str(key: Str, value: &JsonT) -> Option<Str> {
+    return match json_find(key, value) {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+}
+
+fn sd_json_is_string(v: &JsonT, s: Str) -> bool {
+    return match json_as_string(v) {
+        Some(x) => { str_equal(x, s) },
+        None => { false }
+    };
+}
+
+// Json.as_float: Number raw through float_of_string_opt.
+fn sd_json_as_float_bits(value: &JsonT) -> SdOptStr {
+    let out: SdOptStr = sd_opt_str_none();
+    match value {
+        JsonT::JNumber(raw) => {
+            let p: GnParse = gn_float_bits_of_string(raw);
+            if p.ok { out = SdOptStr { has: true, value: sd_hex16(p.bits) }; };
+        },
+        _ => { }
+    };
+    return out;
+}
+
+fn sd_hex16(bits: u64) -> Str {
+    let out: Str = sd_s("");
+    let i: i64 = 15;
+    while i >= 0 {
+        let nib: u64 = (bits >> (i * 4)) & 15;
+        let ch: i64 = 48 + (nib as i64);
+        if nib >= 10 { ch = 87 + (nib as i64); };
+        let one: Vec<u8> = Vec::new();
+        one.push(ch as u8);
+        out = str_cat(out, str_from_vec(one));
+        i = i - 1;
+    }
+    return out;
+}
+
+fn sd_bits_of_hex16(s: Str) -> u64 {
+    let v: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        let d: i64 = sd_digit_value(str_byte(s, i));
+        v = v * 16 + (d as u64);
+        i = i + 1;
+    }
+    return v;
+}
+
+// Structural Json.t equality (Number compares raw text).
+fn sd_json_equal(a: &JsonT, b: &JsonT) -> bool {
+    let r: bool = false;
+    match a {
+        JsonT::JNull => {
+            match b {
+                JsonT::JNull => { r = true; },
+                _ => { }
+            };
+        },
+        JsonT::JBool(x) => {
+            match b {
+                JsonT::JBool(y) => { r = x == y; },
+                _ => { }
+            };
+        },
+        JsonT::JNumber(x) => {
+            match b {
+                JsonT::JNumber(y) => { r = str_equal(x, y); },
+                _ => { }
+            };
+        },
+        JsonT::JString(x) => {
+            match b {
+                JsonT::JString(y) => { r = str_equal(x, y); },
+                _ => { }
+            };
+        },
+        JsonT::JArray(xs) => {
+            match b {
+                JsonT::JArray(ys) => {
+                    if len(xs) == len(ys) {
+                        r = true;
+                        let i: i64 = 0;
+                        while i < len(xs) && r {
+                            if !sd_json_equal(&xs[i], &ys[i]) { r = false; };
+                            i = i + 1;
+                        }
+                    };
+                },
+                _ => { }
+            };
+        },
+        JsonT::JObject(xs) => {
+            match b {
+                JsonT::JObject(ys) => {
+                    if len(xs) == len(ys) {
+                        r = true;
+                        let i: i64 = 0;
+                        while i < len(xs) && r {
+                            if !str_equal(xs[i].key, ys[i].key) { r = false; };
+                            if r && !sd_json_equal(&xs[i].value, &ys[i].value) { r = false; };
+                            i = i + 1;
+                        }
+                    };
+                },
+                _ => { }
+            };
+        }
+    };
+    return r;
+}
+
+fn sd_json_obj(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+
+fn sd_json_field(key: Str, value: JsonT) -> JsonTField {
+    return JsonTField { key: key, value: value };
+}
+
+fn sd_json_str(s: Str) -> JsonT {
+    return JsonT::JString(s);
+}
+
+fn sd_json_fields_clone(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    return json_t_clone_fields(fields);
+}
+
+fn sd_jsons_clone(items: &Vec<JsonT>) -> Vec<JsonT> {
+    return json_t_clone_items(items);
+}
+
+// Message.json deep copy (message crate has no clone).
+fn sd_mjson_clone_items(items: &Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(sd_mjson_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sd_mjson_clone_fields(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: sd_mjson_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sd_mjson_clone(j: &Json) -> Json {
+    let out: Json = Json::Null;
+    match j {
+        Json::Null => { out = Json::Null; },
+        Json::Bool(v) => { out = Json::Bool(v); },
+        Json::Int(v) => { out = Json::Int(v); },
+        Json::Float(v) => { out = Json::Float(v); },
+        Json::Text(v) => { out = Json::Text(v); },
+        Json::Arr(items) => { out = Json::Arr(sd_mjson_clone_items(&items)); },
+        Json::Obj(fields) => { out = Json::Obj(sd_mjson_clone_fields(&fields)); }
+    };
+    return out;
+}
+
+fn sd_mjsons_clone(items: &Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(sd_mjson_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sd_mfields_clone(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: sd_mjson_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+// message_json_of_json: Number tries int, then float, then
+// keeps the raw text as a string.
+fn sd_mjson_of_number(raw: Str) -> Json {
+    let iv: SdOptI = sd_int_of_string_opt(raw);
+    if iv.has { return Json::Int(iv.value); };
+    let p: GnParse = gn_float_bits_of_string(raw);
+    if p.ok { return Json::Float(p.bits); };
+    return Json::Text(raw);
+}
+
+fn sd_mjson_of_items(items: &Vec<JsonT>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(sd_message_json_of_json(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sd_mjson_of_fields(fields: &Vec<JsonTField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: sd_message_json_of_json(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sd_message_json_of_json(j: &JsonT) -> Json {
+    let out: Json = Json::Null;
+    match j {
+        JsonT::JNull => { out = Json::Null; },
+        JsonT::JBool(v) => { out = Json::Bool(v); },
+        JsonT::JNumber(raw) => { out = sd_mjson_of_number(raw); },
+        JsonT::JString(v) => { out = Json::Text(v); },
+        JsonT::JArray(items) => { out = Json::Arr(sd_mjson_of_items(&items)); },
+        JsonT::JObject(fields) => { out = Json::Obj(sd_mjson_of_fields(&fields)); }
+    };
+    return out;
+}
+
+// ---------- world model ----------
+
+struct SdLocation {
+    directory: Str,
+    workspace_id: Option<Str>,
+    project_id: Str,
+    subpath: Option<Str>,
+}
+
+fn sd_location(directory: Str, workspace_id: Option<Str>, project_id: Str, subpath: Option<Str>) -> SdLocation {
+    return SdLocation { directory: directory, workspace_id: workspace_id, project_id: project_id, subpath: subpath };
+}
+
+struct SdInboxItem {
+    id: Str,
+    session_id: Str,
+    kind: Str,
+    payload_idx: i64,
+    delivery: Str,
+    time_created: i64,
+    admitted_after: i64,
+    enqueued_seq: i64,
+    wake_on_restart: bool,
+}
+
+struct SdRevert {
+    message_id: Str,
+    snapshot: Option<Str>,
+    files_idx: i64,
+}
+
+struct SdFormEntry {
+    form_id: Str,
+    session_id: Str,
+    title: Str,
+    has_metadata: bool,
+    metadata_idx: i64,
+    fields_idx: i64,
+    state_idx: i64,
+}
+
+struct SdLocEntry {
+    session_id: Str,
+    location: SdLocation,
+}
+
+struct SdForkEntry {
+    session_id: Str,
+    parent_id: Str,
+    boundary_type: Str,
+    boundary_id: Str,
+}
+
+struct SdRevertEntry {
+    session_id: Str,
+    revert: SdRevert,
+}
+
+struct SdState {
+    db_attached: bool,
+    snap_attached: bool,
+    next_seq: i64,
+    inbox: Vec<SdInboxItem>,
+    active: Vec<Str>,
+}
+
+struct SdTables {
+    forms: Vec<SdFormEntry>,
+    form_order: Vec<Str>,
+    locations: Vec<SdLocEntry>,
+    forks: Vec<SdForkEntry>,
+    reverts: Vec<SdRevertEntry>,
+}
+
+
+fn sd_v_inbox() -> Vec<SdInboxItem> { return Vec::new(); }
+fn sd_v_forms() -> Vec<SdFormEntry> { return Vec::new(); }
+fn sd_v_strs() -> Vec<Str> { return Vec::new(); }
+fn sd_v_locs() -> Vec<SdLocEntry> { return Vec::new(); }
+fn sd_v_forks() -> Vec<SdForkEntry> { return Vec::new(); }
+fn sd_v_reverts() -> Vec<SdRevertEntry> { return Vec::new(); }
+fn sd_v_msgs() -> Vec<SdMsg> { return Vec::new(); }
+fn sd_v_mfields() -> Vec<JsonField> { return Vec::new(); }
+fn sd_v_mjsons() -> Vec<Json> { return Vec::new(); }
+fn sd_v_jsons() -> Vec<JsonT> { return Vec::new(); }
+fn sd_v_jfields() -> Vec<JsonTField> { return Vec::new(); }
+fn sd_v_states() -> Vec<SdState> { return Vec::new(); }
+fn sd_v_tables() -> Vec<SdTables> { return Vec::new(); }
+fn sd_v_i64s() -> Vec<i64> { return Vec::new(); }
+fn sd_v_sessions() -> Vec<SdSession> { return Vec::new(); }
+fn sd_v_rows() -> Vec<SdRow> { return Vec::new(); }
+fn sd_v_replrows() -> Vec<SdReplRow> { return Vec::new(); }
+fn sd_v_seqrows() -> Vec<SdSeqRow> { return Vec::new(); }
+fn sd_v_optstrs() -> Vec<SdOptStr> { return Vec::new(); }
+fn sd_v_diffres() -> Vec<SdDiffRes> { return Vec::new(); }
+fn sd_v_fsfiles() -> Vec<SdFsFile> { return Vec::new(); }
+fn sd_v_pats() -> Vec<SdPat> { return Vec::new(); }
+fn sd_v_cells() -> Vec<SdCell> { return Vec::new(); }
+fn sd_v_diffs() -> Vec<SdFileDiff> { return Vec::new(); }
+fn sd_v_plans() -> Vec<SdPlanEntry> { return Vec::new(); }
+
+fn sd_state_new() -> SdState {
+    return SdState {
+        db_attached: false,
+        snap_attached: false,
+        next_seq: 0,
+        inbox: sd_v_inbox(),
+        active: sd_v_strs(),
+    };
+}
+
+fn sd_tables_new() -> SdTables {
+    return SdTables {
+        forms: sd_v_forms(),
+        form_order: sd_v_strs(),
+        locations: sd_v_locs(),
+        forks: sd_v_forks(),
+        reverts: sd_v_reverts(),
+    };
+}
+
+// Message kinds: 0 user, 1 assistant, 2 system, 3 synthetic,
+// 4 agent-switched, 5 model-switched, 6 idle, 7 compaction,
+// 8 location-switched, 9 skill, 10 shell.
+struct SdModelRef {
+    id: Str,
+    provider_id: Str,
+    variant: Option<Str>,
+}
+
+fn sd_model_ref(id: Str, provider_id: Str, variant: Option<Str>) -> SdModelRef {
+    return SdModelRef { id: id, provider_id: provider_id, variant: variant };
+}
+
+struct SdMsg {
+    kind: i64,
+    id: Str,
+    time_created: i64,
+    has_meta: bool,
+    meta_idx: i64,
+    text: Str,
+    has_desc: bool,
+    desc: Str,
+    has_files: bool,
+    files_idx: i64,
+    has_agents: bool,
+    agents_idx: i64,
+    has_skills: bool,
+    skills_idx: i64,
+    agent: Str,
+    model: SdModelRef,
+    has_completed: bool,
+    completed_ms: i64,
+    has_snapshot: bool,
+    snap_has_start: bool,
+    snap_start: Str,
+    snap_has_end: bool,
+    snap_end: Str,
+    snap_has_files: bool,
+    snap_files: Vec<Str>,
+    aux: Str,
+}
+
+fn sd_msg_blank(kind: i64, id: Str, time_created: i64) -> SdMsg {
+    return SdMsg {
+        kind: kind,
+        id: id,
+        time_created: time_created,
+        has_meta: false,
+        meta_idx: -1,
+        text: sd_s(""),
+        has_desc: false,
+        desc: sd_s(""),
+        has_files: false,
+        files_idx: -1,
+        has_agents: false,
+        agents_idx: -1,
+        has_skills: false,
+        skills_idx: -1,
+        agent: sd_s(""),
+        model: sd_model_ref(sd_s(""), sd_s(""), None),
+        has_completed: false,
+        completed_ms: 0,
+        has_snapshot: false,
+        snap_has_start: false,
+        snap_start: sd_s(""),
+        snap_has_end: false,
+        snap_end: sd_s(""),
+        snap_has_files: false,
+        snap_files: sd_v_strs(),
+        aux: sd_s(""),
+    };
+}
+
+fn sd_strs_clone(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sd_msg_clone(m: &SdMsg) -> SdMsg {
+    return SdMsg {
+        kind: m.kind,
+        id: m.id,
+        time_created: m.time_created,
+        has_meta: m.has_meta,
+        meta_idx: m.meta_idx,
+        text: m.text,
+        has_desc: m.has_desc,
+        desc: m.desc,
+        has_files: m.has_files,
+        files_idx: m.files_idx,
+        has_agents: m.has_agents,
+        agents_idx: m.agents_idx,
+        has_skills: m.has_skills,
+        skills_idx: m.skills_idx,
+        agent: m.agent,
+        model: m.model,
+        has_completed: m.has_completed,
+        completed_ms: m.completed_ms,
+        has_snapshot: m.has_snapshot,
+        snap_has_start: m.snap_has_start,
+        snap_start: m.snap_start,
+        snap_has_end: m.snap_has_end,
+        snap_end: m.snap_end,
+        snap_has_files: m.snap_has_files,
+        snap_files: sd_strs_clone(&m.snap_files),
+        aux: m.aux,
+    };
+}
+
+fn sd_msg_kind_name(kind: i64) -> Str {
+    if kind == 0 { return sd_s("user"); };
+    if kind == 1 { return sd_s("assistant"); };
+    if kind == 2 { return sd_s("system"); };
+    if kind == 3 { return sd_s("synthetic"); };
+    if kind == 4 { return sd_s("agent-switched"); };
+    if kind == 5 { return sd_s("model-switched"); };
+    if kind == 6 { return sd_s("idle"); };
+    if kind == 7 { return sd_s("compaction"); };
+    if kind == 8 { return sd_s("location-switched"); };
+    if kind == 9 { return sd_s("skill"); };
+    return sd_s("shell");
+}
+
+// is_settled: assistant messages need time.completed.
+fn sd_is_settled(m: &SdMsg) -> bool {
+    if m.kind == 1 { return m.has_completed; };
+    return true;
+}
+
+// copy_message: fresh base id, everything else preserved.
+fn sd_copy_message(new_id: Str, m: &SdMsg) -> SdMsg {
+    let out: SdMsg = sd_msg_clone(m);
+    out.id = new_id;
+    return out;
+}
+
+struct SdSession {
+    stored: bool,
+    id: Str,
+    parent_id: Option<Str>,
+    has_fork: bool,
+    fork_session_id: Str,
+    fork_boundary_type: Str,
+    fork_boundary_id: Str,
+    project_id: Str,
+    agent: Option<Str>,
+    has_model: bool,
+    model: SdModelRef,
+    title: Option<Str>,
+    loc_directory: Str,
+    loc_workspace: Option<Str>,
+    subpath: Option<Str>,
+    has_metadata: bool,
+    metadata_idx: i64,
+    has_permissions: bool,
+    permissions_idx: i64,
+    has_revert: bool,
+    revert_message_id: Str,
+    revert_part_id: Option<Str>,
+    revert_snapshot: Option<Str>,
+    revert_has_files: bool,
+    revert_files_idx: i64,
+    time_created: i64,
+    time_updated: i64,
+    msgs: Vec<SdMsg>,
+}
+
+struct SdCell {
+    has: bool,
+    value: Str,
+}
+
+struct SdRow {
+    cells: Vec<SdCell>,
+}
+
+struct SdReplRow {
+    session_id: Str,
+    mode: i64,
+    value: Str,
+}
+
+struct SdSeqRow {
+    session_id: Str,
+    message_id: Str,
+    seq: i64,
+}
+
+struct SdDb {
+    exec_log: Vec<Str>,
+    seed_log: Vec<Str>,
+    query_log: Vec<Str>,
+    inbox_rows: Vec<SdRow>,
+    inbox_error: bool,
+    v2_rows: Vec<SdRow>,
+    v2_error: bool,
+}
+
+struct SdScript {
+    repl_rows: Vec<SdReplRow>,
+    seq_rows: Vec<SdSeqRow>,
+    capture_queue: Vec<SdOptStr>,
+    capture_cursor: i64,
+    diff_queue: Vec<SdDiffRes>,
+    diff_cursor: i64,
+    root_lines: Vec<SdFsFile>,
+}
+
+struct SdLogs {
+    restore_log: Vec<Str>,
+    diff_log: Vec<Str>,
+    forget_log: Vec<Str>,
+    cancel_log: Vec<Str>,
+    form_log: Vec<Str>,
+}
+
+struct SdFileDiff {
+    file: Str,
+    patch: Str,
+    additions: i64,
+    deletions: i64,
+    status: i64,
+}
+
+struct SdDiffRes {
+    is_error: bool,
+    diffs: Vec<SdFileDiff>,
+}
+
+struct SdFsFile {
+    path: Str,
+    text: Str,
+}
+
+struct SdFs {
+    cwd: Str,
+    exists: Vec<Str>,
+    dirs: Vec<Str>,
+    git_files: Vec<SdFsFile>,
+    configs: Vec<SdFsFile>,
+    cached: Vec<SdFsFile>,
+}
+
+struct SdHost {
+    db: SdDb,
+    script: SdScript,
+    fs: SdFs,
+    logs: SdLogs,
+}
+
+struct SdPat {
+    pattern: Str,
+    value: Str,
+    result: i64,
+}
+
+struct SdWorldA {
+    states: Vec<SdState>,
+    all_states: Vec<i64>,
+    now_counter: i64,
+    id_counter: i64,
+    ses_counter: i64,
+    asc_counter: i64,
+    hook_mode: i64,
+    settle_registered: bool,
+}
+
+struct SdWorldB {
+    tables: Vec<SdTables>,
+    patterns: Vec<SdPat>,
+}
+
+struct SdWorldC {
+    sessions: Vec<SdSession>,
+}
+
+struct SdPools {
+    json_pool: Vec<JsonT>,
+    mjson_pool: Vec<Json>,
+}
+
+struct SdHostA {
+    db: SdDb,
+    script: SdScript,
+    pools: SdPools,
+}
+
+struct SdHostB {
+    fs: SdFs,
+    logs: SdLogs,
+}
+
+fn sd_world_a_new() -> SdWorldA {
+    return SdWorldA {
+        states: sd_v_states(),
+        all_states: sd_v_i64s(),
+        now_counter: 1000000,
+        id_counter: 0,
+        ses_counter: 0,
+        asc_counter: 0,
+        hook_mode: 0,
+        settle_registered: true,
+    };
+}
+
+fn sd_world_b_new() -> SdWorldB {
+    return SdWorldB {
+        tables: sd_v_tables(),
+        patterns: sd_v_pats(),
+    };
+}
+
+fn sd_world_c_shell(sessions: Vec<SdSession>) -> SdWorldC {
+    return SdWorldC {
+        sessions: sessions,
+    };
+}
+
+fn sd_world_c_new() -> SdWorldC {
+    return sd_world_c_shell(sd_v_sessions());
+}
+
+fn sd_db_new() -> SdDb {
+    return SdDb {
+        exec_log: sd_v_strs(),
+        seed_log: sd_v_strs(),
+        query_log: sd_v_strs(),
+        inbox_rows: sd_v_rows(),
+        inbox_error: false,
+        v2_rows: sd_v_rows(),
+        v2_error: false,
+    };
+}
+
+fn sd_script_new() -> SdScript {
+    return SdScript {
+        repl_rows: sd_v_replrows(),
+        seq_rows: sd_v_seqrows(),
+        capture_queue: sd_v_optstrs(),
+        capture_cursor: 0,
+        diff_queue: sd_v_diffres(),
+        diff_cursor: 0,
+        root_lines: sd_v_fsfiles(),
+    };
+}
+
+fn sd_fs_new() -> SdFs {
+    return SdFs {
+        cwd: sd_s("/tmp/sddeep/work"),
+        exists: sd_v_strs(),
+        dirs: sd_v_strs(),
+        git_files: sd_v_fsfiles(),
+        configs: sd_v_fsfiles(),
+        cached: sd_v_fsfiles(),
+    };
+}
+
+fn sd_logs_new() -> SdLogs {
+    return SdLogs {
+        restore_log: sd_v_strs(),
+        diff_log: sd_v_strs(),
+        forget_log: sd_v_strs(),
+        cancel_log: sd_v_strs(),
+        form_log: sd_v_strs(),
+    };
+}
+
+fn sd_pools_new() -> SdPools {
+    return SdPools {
+        json_pool: sd_v_jsons(),
+        mjson_pool: sd_v_mjsons(),
+    };
+}
+
+fn sd_host_a_new() -> SdHostA {
+    return SdHostA {
+        db: sd_db_new(),
+        script: sd_script_new(),
+        pools: sd_pools_new(),
+    };
+}
+
+fn sd_pool_push(ha: &SdHostA, v: JsonT) -> i64 {
+    ha.pools.json_pool.push(v);
+    return len(ha.pools.json_pool) - 1;
+}
+
+fn sd_pool_get(ha: &SdHostA, idx: i64) -> JsonT {
+    return json_t_clone(&ha.pools.json_pool[idx]);
+}
+
+fn sd_pool_array_items(ha: &SdHostA, idx: i64) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    match sd_pool_get(ha, idx) {
+        JsonT::JArray(items) => { out = sd_jsons_clone(&items); },
+        _ => { }
+    };
+    return out;
+}
+
+fn sd_mpool_push(ha: &SdHostA, v: Json) -> i64 {
+    ha.pools.mjson_pool.push(v);
+    return len(ha.pools.mjson_pool) - 1;
+}
+
+fn sd_mpool_get(ha: &SdHostA, idx: i64) -> Json {
+    return sd_mjson_clone(&ha.pools.mjson_pool[idx]);
+}
+
+fn sd_host_b_new() -> SdHostB {
+    return SdHostB {
+        fs: sd_fs_new(),
+        logs: sd_logs_new(),
+    };
+}
+
+// ---------- clock / id generators (host surface G244) ----------
+
+fn sd_now_ms(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB) -> i64 {
+    a.now_counter = a.now_counter + 1;
+    return a.now_counter;
+}
+
+fn sd_pad_hex12(n: i64) -> Str {
+    let out: Str = sd_s("");
+    let v: u64 = n as u64;
+    let i: i64 = 11;
+    while i >= 0 {
+        let nib: u64 = (v >> (i * 4)) & 15;
+        let ch: i64 = 48 + (nib as i64);
+        if nib >= 10 { ch = 87 + (nib as i64); };
+        let one: Vec<u8> = Vec::new();
+        one.push(ch as u8);
+        out = str_cat(out, str_from_vec(one));
+        i = i - 1;
+    }
+    return out;
+}
+
+fn sd_ascending(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB) -> Str {
+    a.asc_counter = a.asc_counter + 1;
+    let tail: Str = sd_cat(sd_s("AAAAAAAAAAAAA"), sd_i64_str(a.asc_counter % 10));
+    return str_cat(sd_pad_hex12(a.asc_counter), tail);
+}
+
+fn sd_create_id(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB) -> Str {
+    a.id_counter = a.id_counter + 1;
+    let tail: Str = sd_cat(sd_s("BBBBBBBBBBBBB"), sd_i64_str(a.id_counter % 10));
+    return sd_cat3(sd_s("msg_"), sd_pad_hex12(a.id_counter), tail);
+}
+
+fn sd_create_session_id(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB) -> Str {
+    a.ses_counter = a.ses_counter + 1;
+    let tail: Str = sd_cat(sd_s("CCCCCCCCCCCCC"), sd_i64_str(a.ses_counter % 10));
+    return sd_cat3(sd_s("ses_"), sd_pad_hex12(a.ses_counter), tail);
+}
+
+// ---------- session / store model ----------
+
+fn sd_session_touch(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, idx: i64) {
+    let now: i64 = sd_now_ms(a, b, c, ha, hb);
+    c.sessions[idx].time_updated = now;
+}
+
+// Session.create_new with the fork call shape: generated id,
+// one now for created/updated, global project, cwd location.
+fn sd_session_create_new(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, agent: Option<Str>, has_model: bool, model: SdModelRef, title: Option<Str>) -> i64 {
+    let id: Str = sd_create_session_id(a, b, c, ha, hb);
+    let now: i64 = sd_now_ms(a, b, c, ha, hb);
+    c.sessions.push(SdSession {
+        stored: false,
+        id: id,
+        parent_id: None,
+        has_fork: false,
+        fork_session_id: sd_s(""),
+        fork_boundary_type: sd_s(""),
+        fork_boundary_id: sd_s(""),
+        project_id: sd_s("global"),
+        agent: agent,
+        has_model: has_model,
+        model: model,
+        title: title,
+        loc_directory: hb.fs.cwd,
+        loc_workspace: None,
+        subpath: None,
+        has_metadata: false,
+        metadata_idx: -1,
+        has_permissions: false,
+        permissions_idx: -1,
+        has_revert: false,
+        revert_message_id: sd_s(""),
+        revert_part_id: None,
+        revert_snapshot: None,
+        revert_has_files: false,
+        revert_files_idx: -1,
+        time_created: now,
+        time_updated: now,
+        msgs: sd_v_msgs(),
+    });
+    return len(c.sessions) - 1;
+}
+
+fn sd_store_get(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, session_id: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(c.sessions) && found < 0 {
+        if c.sessions[i].stored && str_equal(c.sessions[i].id, session_id) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sd_store_put(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, idx: i64) {
+    let id: Str = c.sessions[idx].id;
+    let existing: i64 = sd_store_get(a, b, c, ha, hb, id);
+    if existing >= 0 && existing != idx {
+        c.sessions[existing].stored = false;
+    };
+    c.sessions[idx].stored = true;
+}
+
+fn sd_store_find_message_owner(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, message_id: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(c.sessions) && !found {
+        if c.sessions[i].stored {
+            let j: i64 = 0;
+            while j < len(c.sessions[i].msgs) && !found {
+                if str_equal(c.sessions[i].msgs[j].id, message_id) { found = true; };
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+// Session.add_message: replace in place by id, else append
+// (history order); touches either way.
+fn sd_session_add_message(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, idx: i64, message: SdMsg) {
+    let pos: i64 = -1;
+    let i: i64 = 0;
+    while i < len(c.sessions[idx].msgs) && pos < 0 {
+        if str_equal(c.sessions[idx].msgs[i].id, message.id) { pos = i; };
+        i = i + 1;
+    }
+    if pos >= 0 {
+        c.sessions[idx].msgs[pos] = message;
+    } else {
+        c.sessions[idx].msgs.push(message);
+    };
+    sd_session_touch(a, b, c, ha, hb, idx);
+}
+
+fn sd_session_msg_index(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, idx: i64, message_id: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(c.sessions[idx].msgs) && found < 0 {
+        if str_equal(c.sessions[idx].msgs[i].id, message_id) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+// ---------- sqlite host surface (G241) ----------
+
+fn sd_hex_encode(s: Str) -> Str {
+    let out: Str = sd_s("");
+    let i: u64 = 0;
+    while i < s.len {
+        let c: u64 = str_byte(s, i) as u64;
+        let hi: u64 = c >> 4;
+        let lo: u64 = c & 15;
+        let ch1: i64 = 48 + (hi as i64);
+        if hi >= 10 { ch1 = 87 + (hi as i64); };
+        let ch2: i64 = 48 + (lo as i64);
+        if lo >= 10 { ch2 = 87 + (lo as i64); };
+        let pair: Vec<u8> = Vec::new();
+        pair.push(ch1 as u8);
+        pair.push(ch2 as u8);
+        out = str_cat(out, str_from_vec(pair));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sd_sql_text(s: Str) -> Str {
+    return sd_cat3(sd_s("CAST(x'"), sd_hex_encode(s), sd_s("' AS TEXT)"));
+}
+
+fn sd_sql_text_opt(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { sd_sql_text(s) },
+        None => { sd_s("NULL") }
+    };
+}
+
+fn sd_db_exec(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, sql: Str) {
+    ha.db.exec_log.push(sql);
+}
+
+fn sd_db_message_seq(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, session_id: Str, message_id: Str) -> SdOptI {
+    ha.db.query_log.push(sd_cat3(sd_s("message_seq "), session_id, sd_cat(sd_s(" "), message_id)));
+    let i: i64 = 0;
+    let found: SdOptI = sd_opt_i_none();
+    while i < len(ha.script.seq_rows) && !found.has {
+        if str_equal(ha.script.seq_rows[i].session_id, session_id) && str_equal(ha.script.seq_rows[i].message_id, message_id) {
+            found = sd_opt_i_some(ha.script.seq_rows[i].seq);
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sd_db_instruction_fork_seed(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, parent_id: Str, child_id: Str, copied_seq: i64) {
+    let line: Str = sd_cat3(sd_s("seed parent="), parent_id, sd_s(" child="));
+    line = str_cat(line, child_id);
+    line = str_cat(line, sd_s(" copied_seq="));
+    line = str_cat(line, sd_i64_str(copied_seq));
+    ha.db.seed_log.push(line);
+}
+
+// ---------- snapshot host surface (G242) ----------
+
+fn sd_snap_capture(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB) -> Option<Str> {
+    if ha.script.capture_cursor < len(ha.script.capture_queue) {
+        let r: SdOptStr = ha.script.capture_queue[ha.script.capture_cursor];
+        ha.script.capture_cursor = ha.script.capture_cursor + 1;
+        return sd_to_opt_str(r);
+    };
+    return None;
+}
+
+fn sd_snap_restore(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, files: Vec<Str>, trees: Vec<Str>) {
+    let line: Str = sd_s("restore");
+    let i: i64 = 0;
+    while i < len(files) {
+        line = str_cat(line, sd_s(" "));
+        line = str_cat(line, files[i]);
+        line = str_cat(line, sd_s("="));
+        line = str_cat(line, trees[i]);
+        i = i + 1;
+    }
+    hb.logs.restore_log.push(line);
+}
+
+fn sd_status_string(status: i64) -> Str {
+    if status == 0 { return sd_s("added"); };
+    if status == 1 { return sd_s("deleted"); };
+    return sd_s("modified");
+}
+
+fn sd_snap_diff(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, from: Str, to: Str, paths: Vec<Str>) -> SdDiffRes {
+    let line: Str = sd_cat3(sd_s("diff from="), from, sd_s(" to="));
+    line = str_cat(line, to);
+    line = str_cat(line, sd_s(" paths=["));
+    line = str_cat(line, sd_join_strs(&paths, sd_s(",")));
+    line = str_cat(line, sd_s("]"));
+    hb.logs.diff_log.push(line);
+    if len(paths) == 0 {
+        return SdDiffRes { is_error: false, diffs: Vec::new() };
+    };
+    if ha.script.diff_cursor < len(ha.script.diff_queue) {
+        let r: SdDiffRes = ha.script.diff_queue[ha.script.diff_cursor];
+        ha.script.diff_cursor = ha.script.diff_cursor + 1;
+        return r;
+    };
+    return SdDiffRes { is_error: true, diffs: Vec::new() };
+}
+
+// ---------- state basics ----------
+
+fn sd_make_state(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB) -> i64 {
+    a.states.push(sd_state_new());
+    b.tables.push(sd_tables_new());
+    let idx: i64 = len(a.states) - 1;
+    a.all_states.push(idx);
+    let j: i64 = len(a.all_states) - 1;
+    while j > 0 {
+        a.all_states[j] = a.all_states[j - 1];
+        j = j - 1;
+    }
+    a.all_states[0] = idx;
+    return idx;
+}
+
+fn sd_attach_snapshot(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64) {
+    a.states[si].snap_attached = true;
+}
+
+fn sd_mark_active(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str, value: bool) {
+    if value {
+        if !sd_strs_mem(&a.states[si].active, session_id) {
+            a.states[si].active.push(session_id);
+        };
+    } else {
+        let kept: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(a.states[si].active) {
+            if !str_equal(a.states[si].active[i], session_id) {
+                kept.push(a.states[si].active[i]);
+            };
+            i = i + 1;
+        }
+        a.states[si].active = kept;
+    };
+}
+
+fn sd_is_active(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str) -> bool {
+    return sd_strs_mem(&a.states[si].active, session_id);
+}
+
+fn sd_active_sessions(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64) -> Vec<Str> {
+    return sd_sort_strs(sd_strs_clone(&a.states[si].active));
+}
+
+fn sd_location_index(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(b.tables[si].locations) && found < 0 {
+        if str_equal(b.tables[si].locations[i].session_id, session_id) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sd_set_location(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str, location: SdLocation) {
+    let idx: i64 = sd_location_index(a, b, c, ha, hb, si, session_id);
+    if idx >= 0 {
+        b.tables[si].locations[idx].location = location;
+    } else {
+        b.tables[si].locations.push(SdLocEntry { session_id: session_id, location: location });
+    };
+}
+
+fn sd_fork_index(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(b.tables[si].forks) && found < 0 {
+        if str_equal(b.tables[si].forks[i].session_id, session_id) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sd_revert_index(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(b.tables[si].reverts) && found < 0 {
+        if str_equal(b.tables[si].reverts[i].session_id, session_id) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sd_revert_json(ha: &SdHostA, revert: &SdRevert) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sd_json_field(sd_s("messageID"), sd_json_str(revert.message_id)));
+    fields.push(sd_json_field(sd_s("files"), sd_pool_get(ha, revert.files_idx)));
+    match revert.snapshot {
+        Some(id) => { fields.push(sd_json_field(sd_s("snapshot"), sd_json_str(id))); },
+        None => { }
+    };
+    return JsonT::JObject(fields);
+}
+
+// ---------- repl hooks + persistence ----------
+
+fn sd_repl_forget(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, session_id: Str) {
+    hb.logs.forget_log.push(session_id);
+}
+
+fn sd_repl_cancel(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, session_id: Str) {
+    hb.logs.cancel_log.push(session_id);
+}
+
+fn sd_repl_delete_persisted(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, session_id: Str) {
+    sd_db_exec(a, b, c, ha, hb, sd_cat3(sd_s("DELETE FROM codemode_repl_session WHERE session_id = "), sd_sql_text(session_id), sd_s(";")));
+    sd_db_exec(a, b, c, ha, hb, sd_cat3(sd_s("DELETE FROM codemode_repl_blob_ref WHERE session_id = "), sd_sql_text(session_id), sd_s(";")));
+    sd_db_exec(a, b, c, ha, hb, sd_s("DELETE FROM codemode_repl_blob WHERE hash NOT IN (SELECT hash FROM codemode_repl_blob_ref);"));
+}
+
+// mode: 0 query error, 1 no row, 2 row with NULL, 3 row value.
+fn sd_repl_visible(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, session_id: Str) -> SdReplRow {
+    ha.db.query_log.push(sd_cat(sd_s("repl_visible "), session_id));
+    let i: i64 = 0;
+    let found: SdReplRow = SdReplRow { session_id: session_id, mode: 1, value: sd_s("") };
+    let done: bool = false;
+    while i < len(ha.script.repl_rows) && !done {
+        if str_equal(ha.script.repl_rows[i].session_id, session_id) {
+            found = ha.script.repl_rows[i];
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sd_repl_fork_sql(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, source_id: Str, target_id: Str, through_seq: i64) {
+    sd_repl_forget(a, b, c, ha, hb, target_id);
+    if !str_equal(source_id, target_id) {
+        let row: SdReplRow = sd_repl_visible(a, b, c, ha, hb, source_id);
+        if row.mode == 3 {
+            let visible: SdOptI = sd_int_of_string_opt(row.value);
+            if visible.has && visible.value <= through_seq {
+                sd_repl_delete_persisted(a, b, c, ha, hb, target_id);
+                let sql: Str = sd_s("INSERT INTO codemode_repl_session (session_id, visible_seq, root_blob, bytes, metadata, time_updated) SELECT ");
+                sql = str_cat(sql, sd_sql_text(target_id));
+                sql = str_cat(sql, sd_s(", visible_seq, root_blob, bytes, metadata, time_updated FROM codemode_repl_session WHERE session_id = "));
+                sql = str_cat(sql, sd_sql_text(source_id));
+                sql = str_cat(sql, sd_s(" ON CONFLICT(session_id) DO UPDATE SET visible_seq = excluded.visible_seq, root_blob = excluded.root_blob, bytes = excluded.bytes, metadata = excluded.metadata, time_updated = excluded.time_updated;"));
+                sd_db_exec(a, b, c, ha, hb, sql);
+                let sql2: Str = sd_s("INSERT OR IGNORE INTO codemode_repl_blob_ref (session_id, hash) SELECT ");
+                sql2 = str_cat(sql2, sd_sql_text(target_id));
+                sql2 = str_cat(sql2, sd_s(", hash FROM codemode_repl_blob_ref WHERE session_id = "));
+                sql2 = str_cat(sql2, sd_sql_text(source_id));
+                sql2 = str_cat(sql2, sd_s(";"));
+                sd_db_exec(a, b, c, ha, hb, sql2);
+            };
+        };
+    };
+}
+
+fn sd_repl_release_from_sql(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, session_id: Str, seq: i64) {
+    sd_repl_forget(a, b, c, ha, hb, session_id);
+    let row: SdReplRow = sd_repl_visible(a, b, c, ha, hb, session_id);
+    if row.mode == 3 {
+        let visible: SdOptI = sd_int_of_string_opt(row.value);
+        if visible.has && visible.value >= seq {
+            sd_repl_delete_persisted(a, b, c, ha, hb, session_id);
+        };
+    };
+}
+
+fn sd_repl_fork(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, source_id: Str, target_id: Str, has_through: bool, through_seq: i64) {
+    if has_through {
+        sd_repl_fork_sql(a, b, c, ha, hb, source_id, target_id, through_seq);
+    };
+}
+
+// ---------- persistence writers ----------
+
+fn sd_persist_inbox_insert(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, item_idx: i64) {
+    if a.states[si].db_attached {
+        let item: SdInboxItem = a.states[si].inbox[item_idx];
+        let sql: Str = sd_s("INSERT OR IGNORE INTO session_inbox (id, session_id, type, payload, delivery, wake_on_restart, enqueued_seq, time_created) VALUES (");
+        sql = str_cat(sql, sd_sql_text(item.id));
+        sql = str_cat(sql, sd_s(", "));
+        sql = str_cat(sql, sd_sql_text(item.session_id));
+        sql = str_cat(sql, sd_s(", "));
+        sql = str_cat(sql, sd_sql_text(item.kind));
+        sql = str_cat(sql, sd_s(", "));
+        sql = str_cat(sql, sd_sql_text(json_t_to_string(sd_pool_get(ha, item.payload_idx))));
+        sql = str_cat(sql, sd_s(", "));
+        sql = str_cat(sql, sd_sql_text(item.delivery));
+        sql = str_cat(sql, sd_s(", "));
+        if item.wake_on_restart { sql = str_cat(sql, sd_s("1")); } else { sql = str_cat(sql, sd_s("0")); };
+        sql = str_cat(sql, sd_s(", "));
+        sql = str_cat(sql, sd_i64_str(item.enqueued_seq));
+        sql = str_cat(sql, sd_s(", "));
+        sql = str_cat(sql, sd_i64_str(item.time_created));
+        sql = str_cat(sql, sd_s(");"));
+        sd_db_exec(a, b, c, ha, hb, sql);
+    };
+}
+
+fn sd_persist_inbox_delete(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, id: Str) {
+    if a.states[si].db_attached {
+        sd_db_exec(a, b, c, ha, hb, sd_cat3(sd_s("DELETE FROM session_inbox WHERE id = "), sd_sql_text(id), sd_s(";")));
+    };
+}
+
+fn sd_persist_inbox_delivery(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, item_idx: i64) {
+    if a.states[si].db_attached {
+        let item: SdInboxItem = a.states[si].inbox[item_idx];
+        let sql: Str = sd_cat3(sd_s("UPDATE session_inbox SET delivery = "), sd_sql_text(item.delivery), sd_s(" WHERE id = "));
+        sql = str_cat(sql, sd_sql_text(item.id));
+        sql = str_cat(sql, sd_s(";"));
+        sd_db_exec(a, b, c, ha, hb, sql);
+    };
+}
+
+fn sd_persist_location(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str, location: SdLocation) {
+    if a.states[si].db_attached {
+        let sql: Str = sd_cat3(sd_s("UPDATE session_v2 SET project_id = "), sd_sql_text(location.project_id), sd_s(", directory = "));
+        sql = str_cat(sql, sd_sql_text(location.directory));
+        sql = str_cat(sql, sd_s(", workspace_id = "));
+        sql = str_cat(sql, sd_sql_text_opt(location.workspace_id));
+        sql = str_cat(sql, sd_s(", path = "));
+        sql = str_cat(sql, sd_sql_text_opt(location.subpath));
+        sql = str_cat(sql, sd_s(" WHERE id = "));
+        sql = str_cat(sql, sd_sql_text(session_id));
+        sql = str_cat(sql, sd_s(";"));
+        sd_db_exec(a, b, c, ha, hb, sql);
+    };
+}
+
+fn sd_persist_revert_none(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str) {
+    if a.states[si].db_attached {
+        sd_db_exec(a, b, c, ha, hb, sd_cat3(sd_s("UPDATE session_v2 SET revert = NULL WHERE id = "), sd_sql_text(session_id), sd_s(";")));
+    };
+}
+
+fn sd_persist_revert_some(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str, revert: &SdRevert) {
+    if a.states[si].db_attached {
+        let fields: Vec<JsonTField> = Vec::new();
+        fields.push(sd_json_field(sd_s("messageID"), sd_json_str(revert.message_id)));
+        match revert.snapshot {
+            Some(id) => { fields.push(sd_json_field(sd_s("snapshot"), sd_json_str(id))); },
+            None => { fields.push(sd_json_field(sd_s("snapshot"), JsonT::JNull)); }
+        };
+        fields.push(sd_json_field(sd_s("files"), sd_pool_get(ha, revert.files_idx)));
+        let value: Str = sd_sql_text(json_t_to_string(JsonT::JObject(fields)));
+        sd_db_exec(a, b, c, ha, hb, sd_cat3(sd_s("UPDATE session_v2 SET revert = "), value, sd_cat3(sd_s(" WHERE id = "), sd_sql_text(session_id), sd_s(";"))));
+    };
+}
+
+fn sd_persist_fork(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str, parent_id: Str, boundary_type: Str, boundary_id: Str) {
+    if a.states[si].db_attached {
+        let fields: Vec<JsonTField> = Vec::new();
+        fields.push(sd_json_field(sd_s("type"), sd_json_str(boundary_type)));
+        fields.push(sd_json_field(sd_s("messageID"), sd_json_str(boundary_id)));
+        let sql: Str = sd_cat3(sd_s("UPDATE session_v2 SET fork_session_id = "), sd_sql_text(parent_id), sd_s(", fork_boundary = "));
+        sql = str_cat(sql, sd_sql_text(json_t_to_string(JsonT::JObject(fields))));
+        sql = str_cat(sql, sd_s(" WHERE id = "));
+        sql = str_cat(sql, sd_sql_text(session_id));
+        sql = str_cat(sql, sd_s(";"));
+        sd_db_exec(a, b, c, ha, hb, sql);
+    };
+}
+
+// ---------- attach_db ----------
+
+fn sd_cell_str(row: &SdRow, i: i64) -> SdOptStr {
+    if i < len(row.cells) && row.cells[i].has {
+        return sd_opt_str_some(row.cells[i].value);
+    };
+    return sd_opt_str_none();
+}
+
+fn sd_attach_db_inbox(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64) {
+    ha.db.query_log.push(sd_s("attach_inbox"));
+    if ha.db.inbox_error { return; };
+    let r: i64 = 0;
+    while r < len(ha.db.inbox_rows) {
+        let row: SdRow = ha.db.inbox_rows[r];
+        if len(row.cells) == 8 {
+            let id: SdOptStr = sd_cell_str(&row, 0);
+            let session_id: SdOptStr = sd_cell_str(&row, 1);
+            let kind: SdOptStr = sd_cell_str(&row, 2);
+            let payload: SdOptStr = sd_cell_str(&row, 3);
+            let delivery: SdOptStr = sd_cell_str(&row, 4);
+            let seq: SdOptStr = sd_cell_str(&row, 5);
+            let created: SdOptStr = sd_cell_str(&row, 6);
+            if id.has && session_id.has && kind.has && payload.has && delivery.has && seq.has && created.has {
+                let seq_v: SdOptI = sd_int_of_string_opt(seq.value);
+                let enqueued_seq: i64 = 0;
+                if seq_v.has { enqueued_seq = seq_v.value; };
+                if enqueued_seq >= a.states[si].next_seq {
+                    a.states[si].next_seq = enqueued_seq + 1;
+                };
+                let exists: bool = false;
+                let i: i64 = 0;
+                while i < len(a.states[si].inbox) && !exists {
+                    if str_equal(a.states[si].inbox[i].id, id.value) { exists = true; };
+                    i = i + 1;
+                }
+                if !exists {
+                    let parsed: JsonT = JsonT::JNull;
+                    match jsonm_parse(payload.value) {
+                        Some(v) => { parsed = v; },
+                        None => { }
+                    };
+                    let created_v: SdOptI = sd_int64_of_string_opt(created.value);
+                    let time_created: i64 = 0;
+                    if created_v.has { time_created = created_v.value; };
+                    let wake: bool = row.cells[7].has && str_equal(row.cells[7].value, sd_s("1"));
+                    a.states[si].inbox.push(SdInboxItem {
+                        id: id.value,
+                        session_id: session_id.value,
+                        kind: kind.value,
+                        payload_idx: sd_pool_push(ha, parsed),
+                        delivery: delivery.value,
+                        time_created: time_created,
+                        admitted_after: 0,
+                        enqueued_seq: enqueued_seq,
+                        wake_on_restart: wake,
+                    });
+                };
+            };
+        };
+        r = r + 1;
+    }
+}
+
+fn sd_attach_db_v2(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64) {
+    ha.db.query_log.push(sd_s("attach_v2"));
+    if ha.db.v2_error { return; };
+    let r: i64 = 0;
+    while r < len(ha.db.v2_rows) {
+        let row: SdRow = ha.db.v2_rows[r];
+        if len(row.cells) == 8 {
+            let id: SdOptStr = sd_cell_str(&row, 0);
+            let project_id: SdOptStr = sd_cell_str(&row, 1);
+            let directory: SdOptStr = sd_cell_str(&row, 2);
+            if id.has && project_id.has && directory.has {
+                sd_set_location(a, b, c, ha, hb, si, id.value, SdLocation {
+                    directory: directory.value,
+                    workspace_id: sd_to_opt_str(sd_cell_str(&row, 3)),
+                    project_id: project_id.value,
+                    subpath: sd_to_opt_str(sd_cell_str(&row, 4)),
+                });
+                let fork_sid: SdOptStr = sd_cell_str(&row, 5);
+                let fork_bnd: SdOptStr = sd_cell_str(&row, 6);
+                if fork_sid.has && fork_bnd.has {
+                    match jsonm_parse(fork_bnd.value) {
+                        Some(v) => {
+                            let t: Option<Str> = sd_json_find_str(sd_s("type"), &v);
+                            let m: Option<Str> = sd_json_find_str(sd_s("messageID"), &v);
+                            match t {
+                                Some(tv) => {
+                                    match m {
+                                        Some(mv) => {
+                                            let fi: i64 = sd_fork_index(a, b, c, ha, hb, si, id.value);
+                                            if fi >= 0 {
+                                                b.tables[si].forks[fi].parent_id = fork_sid.value;
+                                                b.tables[si].forks[fi].boundary_type = tv;
+                                                b.tables[si].forks[fi].boundary_id = mv;
+                                            } else {
+                                                b.tables[si].forks.push(SdForkEntry { session_id: id.value, parent_id: fork_sid.value, boundary_type: tv, boundary_id: mv });
+                                            };
+                                        },
+                                        None => { }
+                                    };
+                                },
+                                None => { }
+                            };
+                        },
+                        None => { }
+                    };
+                };
+                let revert_cell: SdOptStr = sd_cell_str(&row, 7);
+                if revert_cell.has {
+                    match jsonm_parse(revert_cell.value) {
+                        Some(v) => {
+                            match sd_json_find_str(sd_s("messageID"), &v) {
+                                Some(mid) => {
+                                    let files: Vec<JsonT> = Vec::new();
+                                    match sd_json_find(sd_s("files"), &v) {
+                                        Some(fv) => {
+                                            match fv {
+                                                JsonT::JArray(items) => { files = sd_jsons_clone(&items); },
+                                                _ => { }
+                                            };
+                                        },
+                                        None => { }
+                                    };
+                                    let snapshot: Option<Str> = sd_json_find_str(sd_s("snapshot"), &v);
+                                    let ri: i64 = sd_revert_index(a, b, c, ha, hb, si, id.value);
+                                    let entry: SdRevert = SdRevert { message_id: mid, snapshot: snapshot, files_idx: sd_pool_push(ha, JsonT::JArray(files)) };
+                                    if ri >= 0 {
+                                        b.tables[si].reverts[ri].revert = entry;
+                                    } else {
+                                        b.tables[si].reverts.push(SdRevertEntry { session_id: id.value, revert: entry });
+                                    };
+                                },
+                                None => { }
+                            };
+                        },
+                        None => { }
+                    };
+                };
+            };
+        };
+        r = r + 1;
+    }
+}
+
+fn sd_attach_db(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64) {
+    a.states[si].db_attached = true;
+    sd_attach_db_inbox(a, b, c, ha, hb, si);
+    sd_attach_db_v2(a, b, c, ha, hb, si);
+}
+
+// ---------- inbox ----------
+
+fn sd_inbox_item_json_a(item: &SdInboxItem, fields: &Vec<JsonTField>) {
+    let time_fields: Vec<JsonTField> = Vec::new();
+    time_fields.push(sd_json_field(sd_s("created"), JsonT::JNumber(sd_i64_str(item.time_created))));
+    fields.push(sd_json_field(sd_s("id"), sd_json_str(item.id)));
+    fields.push(sd_json_field(sd_s("sessionID"), sd_json_str(item.session_id)));
+    fields.push(sd_json_field(sd_s("time"), JsonT::JObject(time_fields)));
+}
+
+fn sd_inbox_item_json_b(ha: &SdHostA, item: &SdInboxItem, fields: &Vec<JsonTField>) {
+    fields.push(sd_json_field(sd_s("type"), sd_json_str(item.kind)));
+    fields.push(sd_json_field(sd_s("payload"), sd_pool_get(ha, item.payload_idx)));
+    fields.push(sd_json_field(sd_s("delivery"), sd_json_str(item.delivery)));
+}
+
+fn sd_inbox_item_json(ha: &SdHostA, item: &SdInboxItem) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    sd_inbox_item_json_a(item, &fields);
+    sd_inbox_item_json_b(ha, item, &fields);
+    return JsonT::JObject(fields);
+}
+
+fn sd_find_inbox(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, id: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(a.states[si].inbox) && found < 0 {
+        if str_equal(a.states[si].inbox[i].id, id) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sd_remove_inbox(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, id: Str) {
+    let kept: Vec<SdInboxItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(a.states[si].inbox) {
+        if !str_equal(a.states[si].inbox[i].id, id) {
+            kept.push(a.states[si].inbox[i]);
+        };
+        i = i + 1;
+    }
+    a.states[si].inbox = kept;
+    sd_persist_inbox_delete(a, b, c, ha, hb, si, id);
+}
+
+fn sd_inbox_indices(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(a.states[si].inbox) {
+        if str_equal(a.states[si].inbox[i].session_id, session_id) {
+            out.push(i);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sd_admit_locked(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, time_created: i64, session_id: Str, id: Str, kind: Str, payload: JsonT, delivery: Str, admitted_after: i64, wake: bool) -> i64 {
+    let existing: i64 = sd_find_inbox(a, b, c, ha, hb, si, id);
+    if existing >= 0 { return existing; };
+    let enqueued_seq: i64 = a.states[si].next_seq;
+    a.states[si].next_seq = enqueued_seq + 1;
+    a.states[si].inbox.push(SdInboxItem {
+        id: id,
+        session_id: session_id,
+        kind: kind,
+        payload_idx: sd_pool_push(ha, payload),
+        delivery: delivery,
+        time_created: time_created,
+        admitted_after: admitted_after,
+        enqueued_seq: enqueued_seq,
+        wake_on_restart: wake,
+    });
+    let idx: i64 = len(a.states[si].inbox) - 1;
+    sd_persist_inbox_insert(a, b, c, ha, hb, si, idx);
+    return idx;
+}
+
+fn sd_admit(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str, id: Str, kind: Str, payload: JsonT, delivery: Str, admitted_after: i64, wake: bool) -> i64 {
+    let now: i64 = sd_now_ms(a, b, c, ha, hb);
+    return sd_admit_locked(a, b, c, ha, hb, si, now, session_id, id, kind, payload, delivery, admitted_after, wake);
+}
+
+fn sd_admit_at(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, time_created: i64, session_id: Str, id: Str, kind: Str, payload: JsonT, delivery: Str, admitted_after: i64) -> i64 {
+    return sd_admit_locked(a, b, c, ha, hb, si, time_created, session_id, id, kind, payload, delivery, admitted_after, false);
+}
+
+fn sd_set_wake_on_restart(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str, id: Str) {
+    let idx: i64 = sd_find_inbox(a, b, c, ha, hb, si, id);
+    if idx >= 0 && str_equal(a.states[si].inbox[idx].session_id, session_id) && str_equal(a.states[si].inbox[idx].kind, sd_s("synthetic")) {
+        a.states[si].inbox[idx].wake_on_restart = true;
+        if a.states[si].db_attached {
+            let sql: Str = sd_cat3(sd_s("UPDATE session_inbox SET wake_on_restart = 1 WHERE id = "), sd_sql_text(id), sd_s(" AND session_id = "));
+            sql = str_cat(sql, sd_sql_text(session_id));
+            sql = str_cat(sql, sd_s(" AND type = 'synthetic';"));
+            sd_db_exec(a, b, c, ha, hb, sql);
+        };
+    };
+}
+
+fn sd_cancel_inbox(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str, inbox_id: Str) {
+    let idx: i64 = sd_find_inbox(a, b, c, ha, hb, si, inbox_id);
+    if idx >= 0 && str_equal(a.states[si].inbox[idx].session_id, session_id) {
+        sd_remove_inbox(a, b, c, ha, hb, si, inbox_id);
+    };
+}
+
+fn sd_change_delivery(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str, inbox_id: Str, delivery: Str) -> bool {
+    let idx: i64 = sd_find_inbox(a, b, c, ha, hb, si, inbox_id);
+    if idx >= 0 && str_equal(a.states[si].inbox[idx].session_id, session_id) && !str_equal(a.states[si].inbox[idx].delivery, delivery) {
+        a.states[si].inbox[idx].delivery = delivery;
+        sd_persist_inbox_delivery(a, b, c, ha, hb, si, idx);
+        return true;
+    };
+    return false;
+}
+
+// promote_inbox_locked: steers all promote; at the idle
+// boundary one queued prompt promotes when no steers wait.
+// Items without a string text are still removed.
+fn sd_promote_fill_meta(ha: &SdHostA, payload: &JsonT, message: &SdMsg) {
+    let has_meta: bool = false;
+    let meta: Vec<JsonField> = Vec::new();
+    match sd_json_find(sd_s("metadata"), payload) {
+        Some(mv) => {
+            match mv {
+                JsonT::JObject(mfields) => {
+                    has_meta = true;
+                    let i: i64 = 0;
+                    while i < len(mfields) {
+                        meta.push(JsonField { key: mfields[i].key, value: sd_message_json_of_json(&mfields[i].value) });
+                        i = i + 1;
+                    }
+                },
+                _ => { }
+            };
+        },
+        None => { }
+    };
+    message.has_meta = has_meta;
+    if has_meta { message.meta_idx = sd_mpool_push(ha, Json::Obj(meta)); };
+}
+
+fn sd_promote_fill_array(ha: &SdHostA, payload: &JsonT, key: Str) -> Option<i64> {
+    let out: Option<i64> = None;
+    match sd_json_find(key, payload) {
+        Some(fv) => {
+            match fv {
+                JsonT::JArray(items) => {
+                    if len(items) > 0 {
+                        let converted: Vec<Json> = Vec::new();
+                        let i: i64 = 0;
+                        while i < len(items) {
+                            converted.push(sd_message_json_of_json(&items[i]));
+                            i = i + 1;
+                        }
+                        out = Some(sd_mpool_push(ha, Json::Arr(converted)));
+                    };
+                },
+                _ => { }
+            };
+        },
+        None => { }
+    };
+    return out;
+}
+
+fn sd_promote_fill_arrays(ha: &SdHostA, payload: &JsonT, message: &SdMsg) {
+    match sd_promote_fill_array(ha, payload, sd_s("files")) {
+        Some(v) => { message.has_files = true; message.files_idx = v; },
+        None => { }
+    };
+    match sd_promote_fill_array(ha, payload, sd_s("agents")) {
+        Some(v) => { message.has_agents = true; message.agents_idx = v; },
+        None => { }
+    };
+    match sd_promote_fill_array(ha, payload, sd_s("skills")) {
+        Some(v) => { message.has_skills = true; message.skills_idx = v; },
+        None => { }
+    };
+}
+fn sd_promote_one(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, sess: i64, item: SdInboxItem) -> i64 {
+    let promoted: i64 = 0;
+    let payload: JsonT = sd_pool_get(ha, item.payload_idx);
+    match sd_json_find_str(sd_s("text"), &payload) {
+        Some(text) => {
+            if sd_session_msg_index(a, b, c, ha, hb, sess, item.id) < 0 {
+                let kind: i64 = 0;
+                if str_equal(item.kind, sd_s("synthetic")) { kind = 3; };
+                let message: SdMsg = sd_msg_blank(kind, item.id, item.time_created);
+                sd_promote_fill_meta(ha, &payload, &message);
+                message.text = text;
+                if kind == 3 {
+                    match sd_json_find_str(sd_s("description"), &payload) {
+                        Some(d) => { message.has_desc = true; message.desc = d; },
+                        None => { }
+                    };
+                } else {
+                    sd_promote_fill_arrays(ha, &payload, &message);
+                };
+                sd_session_add_message(a, b, c, ha, hb, sess, message);
+                promoted = 1;
+            };
+        },
+        None => { }
+    };
+    sd_remove_inbox(a, b, c, ha, hb, si, item.id);
+    return promoted;
+}
+fn sd_promote_inbox(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, sess: i64, reach_input: bool) -> i64 {
+    let session_id: Str = c.sessions[sess].id;
+    let pending: Vec<SdInboxItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(a.states[si].inbox) {
+        let item: SdInboxItem = a.states[si].inbox[i];
+        if str_equal(item.session_id, session_id) && (str_equal(item.kind, sd_s("user")) || str_equal(item.kind, sd_s("synthetic"))) {
+            pending.push(item);
+        };
+        i = i + 1;
+    }
+    let sa: i64 = 1;
+    while sa < len(pending) {
+        let key: SdInboxItem = pending[sa];
+        let sb: i64 = sa - 1;
+        while sb >= 0 && pending[sb].enqueued_seq > key.enqueued_seq {
+            pending[sb + 1] = pending[sb];
+            sb = sb - 1;
+        }
+        pending[sb + 1] = key;
+        sa = sa + 1;
+    }
+    let steers: Vec<SdInboxItem> = Vec::new();
+    let j: i64 = 0;
+    while j < len(pending) {
+        if str_equal(pending[j].delivery, sd_s("steer")) { steers.push(pending[j]); };
+        j = j + 1;
+    }
+    let items: Vec<SdInboxItem> = Vec::new();
+    if len(steers) > 0 {
+        let k: i64 = 0;
+        while k < len(steers) {
+            items.push(steers[k]);
+            k = k + 1;
+        }
+    } else if reach_input {
+        let k: i64 = 0;
+        let done: bool = false;
+        while k < len(pending) && !done {
+            if str_equal(pending[k].delivery, sd_s("queue")) {
+                items.push(pending[k]);
+                done = true;
+            };
+            k = k + 1;
+        }
+    };
+    let promoted: i64 = 0;
+    let m: i64 = 0;
+    while m < len(items) {
+        promoted = promoted + sd_promote_one(a, b, c, ha, hb, si, sess, items[m]);
+        m = m + 1;
+    }
+    return promoted;
+}
+
+// ---------- fork ----------
+
+struct SdForkTitle {
+    raised: bool,
+    has: bool,
+    value: Str,
+}
+
+// fork_title: increments a trailing " (fork #N)" suffix. A
+// digit run beyond the 63-bit int range raises Failure in
+// int_of_string; the wrap at max_int+1 is preserved.
+fn sd_fork_title(title: Option<Str>) -> SdForkTitle {
+    let out: SdForkTitle = SdForkTitle { raised: false, has: false, value: sd_s("") };
+    match title {
+        None => { },
+        Some(t) => {
+            let suffix: Str = sd_s(" (fork #");
+            let found: i64 = -1;
+            let i: u64 = 0;
+            while i + suffix.len <= t.len && found < 0 {
+                if sd_sub_eq_at(t, i, suffix) { found = i as i64; };
+                i = i + 1;
+            }
+            let handled: bool = false;
+            if found >= 0 {
+                let iu: u64 = found as u64;
+                if t.len > iu + suffix.len && str_byte(t, t.len - 1) == 41 {
+                    let digits: Str = str_sub(t, iu + suffix.len, t.len - iu - suffix.len - 1);
+                    if sd_all_digits(digits) {
+                        let parsed: SdOptI = sd_int_of_string_opt(digits);
+                        if parsed.has {
+                            let next: i64 = parsed.value + 1;
+                            if parsed.value == 4611686018427387903 { next = -4611686018427387904; };
+                            out = SdForkTitle { raised: false, has: true, value: sd_cat3(str_sub(t, 0, iu), sd_s(" (fork #"), sd_cat(sd_i64_str(next), sd_s(")"))) };
+                            handled = true;
+                        } else {
+                            out = SdForkTitle { raised: true, has: false, value: sd_s("") };
+                            handled = true;
+                        };
+                    };
+                };
+            };
+            if !handled {
+                out = SdForkTitle { raised: false, has: true, value: str_cat(t, sd_s(" (fork #1)")) };
+            };
+        }
+    };
+    return out;
+}
+
+struct SdForkRes {
+    tag: i64,
+    session_idx: i64,
+    detail: Str,
+}
+
+fn sd_fork_copied(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, parent: i64, boundary_id: Str, boundary_type: Str) -> Vec<i64> {
+    let copied: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    let done: bool = false;
+    while i < len(c.sessions[parent].msgs) && !done {
+        let mid: Str = c.sessions[parent].msgs[i].id;
+        if str_equal(mid, boundary_id) {
+            if str_equal(boundary_type, sd_s("through")) { copied.push(i); };
+            done = true;
+        } else {
+            copied.push(i);
+            i = i + 1;
+        };
+    }
+    let settled: Vec<i64> = Vec::new();
+    let j: i64 = 0;
+    while j < len(copied) {
+        if sd_is_settled(&c.sessions[parent].msgs[copied[j]]) { settled.push(copied[j]); };
+        j = j + 1;
+    }
+    return settled;
+}
+
+fn sd_fork(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str, before: Option<Str>, default_location: SdLocation) -> SdForkRes {
+    let parent: i64 = sd_store_get(a, b, c, ha, hb, session_id);
+    if parent < 0 {
+        return SdForkRes { tag: 1, session_idx: -1, detail: sd_s("") };
+    };
+    let boundary_idx: i64 = -1;
+    let boundary_type: Str = sd_s("through");
+    match before {
+        Some(mid) => {
+            boundary_type = sd_s("before");
+            boundary_idx = sd_session_msg_index(a, b, c, ha, hb, parent, mid);
+            if boundary_idx < 0 {
+                return SdForkRes { tag: 2, session_idx: -1, detail: mid };
+            };
+        },
+        None => {
+            if len(c.sessions[parent].msgs) == 0 {
+                return SdForkRes { tag: 3, session_idx: -1, detail: sd_s("") };
+            };
+            boundary_idx = len(c.sessions[parent].msgs) - 1;
+        }
+    };
+    let boundary_id: Str = c.sessions[parent].msgs[boundary_idx].id;
+    let copied: Vec<i64> = sd_fork_copied(a, b, c, ha, hb, parent, boundary_id, boundary_type);
+    let title: SdForkTitle = sd_fork_title(c.sessions[parent].title);
+    if title.raised {
+        return SdForkRes { tag: 4, session_idx: -1, detail: sd_s("") };
+    };
+    let parent_agent: Option<Str> = c.sessions[parent].agent;
+    let parent_has_model: bool = c.sessions[parent].has_model;
+    let parent_model: SdModelRef = c.sessions[parent].model;
+    let forked: i64 = sd_session_create_new(a, b, c, ha, hb, parent_agent, parent_has_model, parent_model, sd_to_opt_str(SdOptStr { has: title.has, value: title.value }));
+    let event_id: Str = sd_create_id(a, b, c, ha, hb);
+    let ci: i64 = 0;
+    while ci < len(copied) {
+        let src: SdMsg = c.sessions[parent].msgs[copied[ci]];
+        let seq: i64 = ci;
+        if a.states[si].db_attached {
+            let found_seq: SdOptI = sd_db_message_seq(a, b, c, ha, hb, session_id, src.id);
+            if found_seq.has { seq = found_seq.value; };
+        };
+        let new_id: Str = sd_cat3(event_id, sd_s("_"), sd_i64_str(seq));
+        sd_session_add_message(a, b, c, ha, hb, forked, sd_copy_message(new_id, &src));
+        ci = ci + 1;
+    }
+    sd_session_touch(a, b, c, ha, hb, forked);
+    c.sessions[forked].has_fork = true;
+    c.sessions[forked].fork_session_id = session_id;
+    c.sessions[forked].fork_boundary_type = boundary_type;
+    c.sessions[forked].fork_boundary_id = boundary_id;
+    c.sessions[forked].project_id = c.sessions[parent].project_id;
+    c.sessions[forked].loc_directory = c.sessions[parent].loc_directory;
+    c.sessions[forked].loc_workspace = c.sessions[parent].loc_workspace;
+    c.sessions[forked].subpath = c.sessions[parent].subpath;
+    c.sessions[forked].has_metadata = c.sessions[parent].has_metadata;
+    c.sessions[forked].metadata_idx = c.sessions[parent].metadata_idx;
+    c.sessions[forked].has_permissions = c.sessions[parent].has_permissions;
+    c.sessions[forked].permissions_idx = c.sessions[parent].permissions_idx;
+    sd_store_put(a, b, c, ha, hb, forked);
+    let forked_id: Str = c.sessions[forked].id;
+    let fi: i64 = sd_fork_index(a, b, c, ha, hb, si, forked_id);
+    if fi >= 0 {
+        b.tables[si].forks[fi].parent_id = session_id;
+        b.tables[si].forks[fi].boundary_type = boundary_type;
+        b.tables[si].forks[fi].boundary_id = boundary_id;
+    } else {
+        b.tables[si].forks.push(SdForkEntry { session_id: forked_id, parent_id: session_id, boundary_type: boundary_type, boundary_id: boundary_id });
+    };
+    sd_persist_fork(a, b, c, ha, hb, si, forked_id, session_id, boundary_type, boundary_id);
+    if a.states[si].db_attached {
+        let copied_seq: i64 = -1;
+        if len(copied) > 0 {
+            let last_id: Str = c.sessions[parent].msgs[copied[len(copied) - 1]].id;
+            let found_seq: SdOptI = sd_db_message_seq(a, b, c, ha, hb, session_id, last_id);
+            if found_seq.has { copied_seq = found_seq.value; } else { copied_seq = len(copied) - 1; };
+        };
+        sd_db_instruction_fork_seed(a, b, c, ha, hb, session_id, forked_id, copied_seq);
+        sd_repl_fork_sql(a, b, c, ha, hb, session_id, forked_id, copied_seq);
+    };
+    let location: SdLocation = sd_location(c.sessions[parent].loc_directory, c.sessions[parent].loc_workspace, c.sessions[parent].project_id, c.sessions[parent].subpath);
+    let li: i64 = sd_location_index(a, b, c, ha, hb, si, session_id);
+    if li >= 0 { location = b.tables[si].locations[li].location; };
+    sd_set_location(a, b, c, ha, hb, si, forked_id, location);
+    sd_persist_location(a, b, c, ha, hb, si, forked_id, location);
+    return SdForkRes { tag: 0, session_idx: forked, detail: sd_s("") };
+}
+
+// ---------- move ----------
+
+fn sd_expand_home(home: Str, input: Str) -> Str {
+    if str_equal(input, sd_s("~")) { return home; };
+    if input.len >= 2 && sd_sub_eq_at(input, 0, sd_s("~/")) {
+        return sd_filename_concat(home, str_sub(input, 2, input.len - 2));
+    };
+    return input;
+}
+
+fn sd_normalize_path(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, path: Str) -> Str {
+    let absolute: Str = path;
+    if sd_filename_is_relative(path) {
+        absolute = sd_filename_concat(hb.fs.cwd, path);
+    };
+    let parts: Vec<Str> = sd_split_char(absolute, 47);
+    let stack: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if part.len == 0 || str_equal(part, sd_s(".")) {
+        } else if str_equal(part, sd_s("..")) {
+            if len(stack) > 0 {
+                let kept: Vec<Str> = Vec::new();
+                let j: i64 = 0;
+                while j < len(stack) - 1 {
+                    kept.push(stack[j]);
+                    j = j + 1;
+                }
+                stack = kept;
+            };
+        } else {
+            stack.push(part);
+        };
+        i = i + 1;
+    }
+    return sd_cat(sd_s("/"), sd_join_strs(&stack, sd_s("/")));
+}
+
+fn sd_fs_exists(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, path: Str) -> bool {
+    return sd_strs_mem(&hb.fs.exists, path);
+}
+
+fn sd_fs_is_dir(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, path: Str) -> bool {
+    return sd_strs_mem(&hb.fs.dirs, path);
+}
+
+fn sd_find_git_root(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, directory: Str) -> Option<Str> {
+    let dir: Str = directory;
+    let result: Option<Str> = None;
+    let done: bool = false;
+    while !done {
+        if sd_fs_exists(a, b, c, ha, hb, sd_filename_concat(dir, sd_s(".git"))) {
+            result = Some(dir);
+            done = true;
+        } else {
+            let parent: Str = sd_filename_dirname(dir);
+            if str_equal(parent, dir) { done = true; } else { dir = parent; };
+        };
+    }
+    return result;
+}
+
+fn sd_subpath_of_directory(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, directory: Str) -> Str {
+    let dir: Str = sd_normalize_path(a, b, c, ha, hb, directory);
+    let project_directory: Str = dir;
+    match sd_find_git_root(a, b, c, ha, hb, dir) {
+        Some(root) => { project_directory = root; },
+        None => { }
+    };
+    if str_equal(dir, project_directory) { return sd_s(""); };
+    return str_sub(dir, project_directory.len + 1, dir.len - project_directory.len - 1);
+}
+
+fn sd_fs_file_text(files: &Vec<SdFsFile>, path: Str) -> Option<Str> {
+    let i: i64 = 0;
+    let found: Option<Str> = None;
+    let done: bool = false;
+    while i < len(files) && !done {
+        if str_equal(files[i].path, path) {
+            found = Some(files[i].text);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+// Project_id.resolve over SdFs facts through pi_resolve.
+fn sd_project_resolve(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, directory: Str) -> Str {
+    let root: Option<Str> = sd_find_git_root(a, b, c, ha, hb, directory);
+    match root {
+        None => { return pi_resolve(directory, None, None, None, sd_s("")); },
+        Some(r) => {
+            let git_path: Str = sd_filename_concat(r, sd_s(".git"));
+            let is_dir: bool = sd_fs_is_dir(a, b, c, ha, hb, git_path);
+            let file_text: Option<Str> = sd_fs_file_text(&hb.fs.git_files, git_path);
+            let markers: Vec<PiMarker> = Vec::new();
+            markers.push(PiMarker { root: r, git_is_dir: is_dir, git_file_text: file_text });
+            let git: Option<PiGitDir> = pi_git_dir_of(markers);
+            let git_dir: Str = git_path;
+            match git {
+                Some(g) => { git_dir = g.git_dir; },
+                None => { }
+            };
+            let git_dir_lookup: Str = sd_normalize_path(a, b, c, ha, hb, git_dir);
+            let config_text: Option<Str> = sd_fs_file_text(&hb.fs.configs, sd_filename_concat(git_dir_lookup, sd_s("config")));
+            let cached_text: Option<Str> = sd_fs_file_text(&hb.fs.cached, sd_filename_concat(git_dir_lookup, sd_s("opencode")));
+            let root_line: Str = sd_s("");
+            match sd_fs_file_text(&ha.script.root_lines, r) {
+                Some(line) => { root_line = line; },
+                None => { }
+            };
+            return pi_resolve(directory, git, config_text, cached_text, root_line);
+        }
+    };
+    return sd_s("");
+}
+
+struct SdMoveRes {
+    ok: bool,
+    err_tag: i64,
+    err_dir: Str,
+    location: SdLocation,
+}
+
+fn sd_resolve_destination(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, session_directory: Str, home: Str, input: Str) -> SdMoveRes {
+    let trimmed: Str = sd_trim(input);
+    let expanded: Str = sd_expand_home(home, trimmed);
+    let joined: Str = expanded;
+    if sd_filename_is_relative(expanded) {
+        joined = sd_filename_concat(session_directory, expanded);
+    };
+    let directory: Str = sd_normalize_path(a, b, c, ha, hb, joined);
+    if !sd_fs_exists(a, b, c, ha, hb, directory) {
+        return SdMoveRes { ok: false, err_tag: 1, err_dir: directory, location: sd_location(sd_s(""), None, sd_s(""), None) };
+    };
+    if !sd_fs_is_dir(a, b, c, ha, hb, directory) {
+        return SdMoveRes { ok: false, err_tag: 2, err_dir: directory, location: sd_location(sd_s(""), None, sd_s(""), None) };
+    };
+    let project_directory: Str = directory;
+    match sd_find_git_root(a, b, c, ha, hb, directory) {
+        Some(root) => { project_directory = root; },
+        None => { }
+    };
+    let subpath: Option<Str> = None;
+    if !str_equal(directory, project_directory) {
+        subpath = Some(str_sub(directory, project_directory.len + 1, directory.len - project_directory.len - 1));
+    };
+    let project_id: Str = sd_project_resolve(a, b, c, ha, hb, directory);
+    return SdMoveRes { ok: true, err_tag: 0, err_dir: sd_s(""), location: sd_location(directory, None, project_id, subpath) };
+}
+
+fn sd_move_payload_loc(location: &SdLocation, fields: &Vec<JsonTField>) {
+    let loc_fields: Vec<JsonTField> = Vec::new();
+    loc_fields.push(sd_json_field(sd_s("directory"), sd_json_str(location.directory)));
+    fields.push(sd_json_field(sd_s("location"), JsonT::JObject(loc_fields)));
+    fields.push(sd_json_field(sd_s("projectID"), sd_json_str(location.project_id)));
+}
+
+fn sd_move_payload(location: SdLocation) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    sd_move_payload_loc(&location, &fields);
+    match location.subpath {
+        Some(sp) => { fields.push(sd_json_field(sd_s("subpath"), sd_json_str(sp))); },
+        None => { }
+    };
+    return JsonT::JObject(fields);
+}
+
+fn sd_apply_move(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str, location: SdLocation) {
+    let i: i64 = 0;
+    while i < len(a.states[si].inbox) {
+        if str_equal(a.states[si].inbox[i].session_id, session_id) && str_equal(a.states[si].inbox[i].kind, sd_s("move")) {
+            sd_persist_inbox_delete(a, b, c, ha, hb, si, a.states[si].inbox[i].id);
+        };
+        i = i + 1;
+    }
+    let kept: Vec<SdInboxItem> = Vec::new();
+    let j: i64 = 0;
+    while j < len(a.states[si].inbox) {
+        let item: SdInboxItem = a.states[si].inbox[j];
+        if !(str_equal(item.session_id, session_id) && str_equal(item.kind, sd_s("move"))) {
+            kept.push(item);
+        };
+        j = j + 1;
+    }
+    a.states[si].inbox = kept;
+    sd_set_location(a, b, c, ha, hb, si, session_id, location);
+    sd_persist_location(a, b, c, ha, hb, si, session_id, location);
+}
+
+// ---------- revert ----------
+
+struct SdPlanEntry {
+    file: Str,
+    tree: Str,
+}
+
+fn sd_plan_index(plan: &Vec<SdPlanEntry>, file: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(plan) && found < 0 {
+        if str_equal(plan[i].file, file) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+// plan: assistant messages after the boundary, first
+// snapshot.start per file wins, first-appearance order.
+fn sd_revert_plan(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, sess: i64, boundary: i64) -> Vec<SdPlanEntry> {
+    let plan: Vec<SdPlanEntry> = Vec::new();
+    let i: i64 = boundary + 1;
+    while i < len(c.sessions[sess].msgs) {
+        let m: SdMsg = c.sessions[sess].msgs[i];
+        if m.kind == 1 && m.has_snapshot && m.snap_has_start && m.snap_has_files {
+            let j: i64 = 0;
+            while j < len(m.snap_files) {
+                if sd_plan_index(&plan, m.snap_files[j]) < 0 {
+                    plan.push(SdPlanEntry { file: m.snap_files[j], tree: m.snap_start });
+                };
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+    return plan;
+}
+
+fn sd_revert_previous_files(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, sess: i64, original: Str) -> Vec<SdPlanEntry> {
+    let out: Vec<SdPlanEntry> = Vec::new();
+    if c.sessions[sess].has_revert && c.sessions[sess].revert_has_files {
+        let sfiles: Vec<JsonT> = sd_pool_array_items(ha, c.sessions[sess].revert_files_idx);
+        let i: i64 = 0;
+        while i < len(sfiles) {
+            match sd_json_find_str(sd_s("file"), &sfiles[i]) {
+                Some(path) => { out.push(SdPlanEntry { file: path, tree: original }); },
+                None => { }
+            };
+            i = i + 1;
+        }
+    };
+    return out;
+}
+
+struct SdRevertRes {
+    tag: i64,
+    detail: Str,
+    revert: SdRevert,
+}
+
+fn sd_stage_restore_plan(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, sess: i64, plan: &Vec<SdPlanEntry>, original: Option<Str>, files: bool) -> Vec<SdPlanEntry> {
+let restore: Vec<SdPlanEntry> = Vec::new();
+match original {
+    Some(orig) => {
+        let previous: Vec<SdPlanEntry> = sd_revert_previous_files(a, b, c, ha, hb, sess, orig);
+        let pi: i64 = 0;
+        while pi < len(previous) {
+            restore.push(previous[pi]);
+            pi = pi + 1;
+        }
+        if files {
+            let fi: i64 = 0;
+            while fi < len(plan) {
+                let kept: Vec<SdPlanEntry> = Vec::new();
+                let ki: i64 = 0;
+                while ki < len(restore) {
+                    if !str_equal(restore[ki].file, plan[fi].file) { kept.push(restore[ki]); };
+                    ki = ki + 1;
+                }
+                restore = Vec::new();
+                restore.push(plan[fi]);
+                let ki2: i64 = 0;
+                while ki2 < len(kept) {
+                    restore.push(kept[ki2]);
+                    ki2 = ki2 + 1;
+                }
+                fi = fi + 1;
+            }
+        };
+    },
+    None => {
+        if files {
+            let restore2: Vec<SdPlanEntry> = Vec::new();
+            let fi: i64 = 0;
+            while fi < len(plan) {
+                let kept: Vec<SdPlanEntry> = Vec::new();
+                let ki: i64 = 0;
+                while ki < len(restore2) {
+                    if !str_equal(restore2[ki].file, plan[fi].file) { kept.push(restore2[ki]); };
+                    ki = ki + 1;
+                }
+                let next: Vec<SdPlanEntry> = Vec::new();
+                next.push(plan[fi]);
+                let ki2: i64 = 0;
+                while ki2 < len(kept) {
+                    next.push(kept[ki2]);
+                    ki2 = ki2 + 1;
+                }
+                restore2 = next;
+                fi = fi + 1;
+            }
+            let ri: i64 = 0;
+            while ri < len(restore2) {
+                restore.push(restore2[ri]);
+                ri = ri + 1;
+            }
+        };
+    }
+};
+    return restore;
+}
+
+fn sd_file_diff_json_a(d: &SdFileDiff, fields: &Vec<JsonTField>) {
+    fields.push(sd_json_field(sd_s("file"), sd_json_str(d.file)));
+    fields.push(sd_json_field(sd_s("patch"), sd_json_str(d.patch)));
+    fields.push(sd_json_field(sd_s("additions"), JsonT::JNumber(sd_i64_str(d.additions))));
+}
+
+fn sd_file_diff_json_b(d: &SdFileDiff, fields: &Vec<JsonTField>) {
+    fields.push(sd_json_field(sd_s("deletions"), JsonT::JNumber(sd_i64_str(d.deletions))));
+    fields.push(sd_json_field(sd_s("status"), sd_json_str(sd_status_string(d.status))));
+}
+
+fn sd_file_diff_json(d: &SdFileDiff) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    sd_file_diff_json_a(d, &fields);
+    sd_file_diff_json_b(d, &fields);
+    return JsonT::JObject(fields);
+}
+
+fn sd_stage_files_json(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, has_service: bool, original: Option<Str>, paths: Vec<Str>) -> Vec<JsonT> {
+    let files_json: Vec<JsonT> = Vec::new();
+    match original {
+        Some(orig) => {
+            if has_service {
+                let current: Str = orig;
+                match sd_snap_capture(a, b, c, ha, hb) {
+                    Some(c2) => { current = c2; },
+                    None => { }
+                };
+                let diff: SdDiffRes = sd_snap_diff(a, b, c, ha, hb, orig, current, paths);
+                if !diff.is_error {
+                    let di: i64 = 0;
+                    while di < len(diff.diffs) {
+                        files_json.push(sd_file_diff_json(&diff.diffs[di]));
+                        di = di + 1;
+                    }
+                };
+            };
+        },
+        None => { }
+    };
+    return files_json;
+}
+fn sd_stage_revert(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str, message_id: Str, files: bool) -> SdRevertRes {
+    let empty: SdRevert = SdRevert { message_id: sd_s(""), snapshot: None, files_idx: -1 };
+    if sd_is_active(a, b, c, ha, hb, si, session_id) {
+        return SdRevertRes { tag: 1, detail: sd_s(""), revert: empty };
+    };
+    let sess: i64 = sd_store_get(a, b, c, ha, hb, session_id);
+    if sess < 0 {
+        return SdRevertRes { tag: 2, detail: message_id, revert: empty };
+    };
+    let boundary: i64 = sd_session_msg_index(a, b, c, ha, hb, sess, message_id);
+    if boundary < 0 {
+        return SdRevertRes { tag: 2, detail: message_id, revert: empty };
+    };
+    let plan: Vec<SdPlanEntry> = sd_revert_plan(a, b, c, ha, hb, sess, boundary);
+    let has_service: bool = a.states[si].snap_attached;
+    let original: Option<Str> = None;
+    if c.sessions[sess].has_revert {
+        match c.sessions[sess].revert_snapshot {
+            Some(s) => { original = Some(s); },
+            None => { }
+        };
+    };
+    match original {
+        Some(_) => { },
+        None => {
+            if has_service { original = sd_snap_capture(a, b, c, ha, hb); };
+        }
+    };
+    let restore: Vec<SdPlanEntry> = sd_stage_restore_plan(a, b, c, ha, hb, sess, &plan, original, files);
+    if has_service && len(restore) > 0 {
+        let rfiles: Vec<Str> = Vec::new();
+        let rtrees: Vec<Str> = Vec::new();
+        let ri: i64 = 0;
+        while ri < len(restore) {
+            rfiles.push(restore[ri].file);
+            rtrees.push(restore[ri].tree);
+            ri = ri + 1;
+        }
+        sd_snap_restore(a, b, c, ha, hb, rfiles, rtrees);
+    };
+    let paths: Vec<Str> = Vec::new();
+    if files {
+        let pi2: i64 = 0;
+        while pi2 < len(plan) {
+            paths.push(plan[pi2].file);
+            pi2 = pi2 + 1;
+        }
+    };
+    let files_json: Vec<JsonT> = sd_stage_files_json(a, b, c, ha, hb, has_service, original, paths);
+    let files_idx: i64 = sd_pool_push(ha, JsonT::JArray(sd_jsons_clone(&files_json)));
+    let revert: SdRevert = SdRevert { message_id: message_id, snapshot: original, files_idx: files_idx };
+    let ri2: i64 = sd_revert_index(a, b, c, ha, hb, si, session_id);
+    if ri2 >= 0 {
+        b.tables[si].reverts[ri2].revert = SdRevert { message_id: revert.message_id, snapshot: revert.snapshot, files_idx: revert.files_idx };
+    } else {
+        b.tables[si].reverts.push(SdRevertEntry { session_id: session_id, revert: SdRevert { message_id: revert.message_id, snapshot: revert.snapshot, files_idx: revert.files_idx } });
+    };
+    sd_persist_revert_some(a, b, c, ha, hb, si, session_id, &revert);
+    c.sessions[sess].has_revert = true;
+    c.sessions[sess].revert_message_id = message_id;
+    c.sessions[sess].revert_part_id = None;
+    c.sessions[sess].revert_snapshot = original;
+    c.sessions[sess].revert_has_files = true;
+    c.sessions[sess].revert_files_idx = files_idx;
+    sd_session_touch(a, b, c, ha, hb, sess);
+    sd_repl_cancel(a, b, c, ha, hb, session_id);
+    sd_repl_forget(a, b, c, ha, hb, session_id);
+    return SdRevertRes { tag: 0, detail: sd_s(""), revert: revert };
+}
+
+fn sd_clear_revert(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str) -> i64 {
+    if sd_is_active(a, b, c, ha, hb, si, session_id) { return 1; };
+    let sess: i64 = sd_store_get(a, b, c, ha, hb, session_id);
+    if a.states[si].snap_attached && sess >= 0 && c.sessions[sess].has_revert {
+        match c.sessions[sess].revert_snapshot {
+            Some(original) => {
+                let files: Vec<Str> = Vec::new();
+                let trees: Vec<Str> = Vec::new();
+                if c.sessions[sess].revert_has_files {
+                    let sfiles: Vec<JsonT> = sd_pool_array_items(ha, c.sessions[sess].revert_files_idx);
+                    let i: i64 = 0;
+                    while i < len(sfiles) {
+                        match sd_json_find_str(sd_s("file"), &sfiles[i]) {
+                            Some(path) => { files.push(path); trees.push(original); },
+                            None => { }
+                        };
+                        i = i + 1;
+                    }
+                };
+                if len(files) > 0 { sd_snap_restore(a, b, c, ha, hb, files, trees); };
+            },
+            None => { }
+        };
+    };
+    let ri: i64 = sd_revert_index(a, b, c, ha, hb, si, session_id);
+    if ri >= 0 {
+        let kept: Vec<SdRevertEntry> = Vec::new();
+        let i: i64 = 0;
+        while i < len(b.tables[si].reverts) {
+            if i != ri { kept.push(b.tables[si].reverts[i]); };
+            i = i + 1;
+        }
+        b.tables[si].reverts = kept;
+    };
+    sd_persist_revert_none(a, b, c, ha, hb, si, session_id);
+    if sess >= 0 {
+        c.sessions[sess].has_revert = false;
+        sd_session_touch(a, b, c, ha, hb, sess);
+    };
+    sd_repl_forget(a, b, c, ha, hb, session_id);
+    return 0;
+}
+
+fn sd_commit_revert(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str) -> i64 {
+    if sd_is_active(a, b, c, ha, hb, si, session_id) { return 1; };
+    let staged_has: bool = false;
+    let staged: SdRevert = SdRevert { message_id: sd_s(""), snapshot: None, files_idx: -1 };
+    let ri: i64 = sd_revert_index(a, b, c, ha, hb, si, session_id);
+    if ri >= 0 {
+        staged_has = true;
+        staged = SdRevert { message_id: b.tables[si].reverts[ri].revert.message_id, snapshot: b.tables[si].reverts[ri].revert.snapshot, files_idx: b.tables[si].reverts[ri].revert.files_idx };
+    } else {
+        let sess0: i64 = sd_store_get(a, b, c, ha, hb, session_id);
+        if sess0 >= 0 && c.sessions[sess0].has_revert {
+            staged_has = true;
+            let sfiles_idx: i64 = sd_pool_push(ha, JsonT::JArray(Vec::new()));
+            if c.sessions[sess0].revert_has_files { sfiles_idx = c.sessions[sess0].revert_files_idx; };
+            staged = SdRevert { message_id: c.sessions[sess0].revert_message_id, snapshot: c.sessions[sess0].revert_snapshot, files_idx: sfiles_idx };
+        };
+    };
+    if !staged_has { return 0; };
+    let sess: i64 = sd_store_get(a, b, c, ha, hb, session_id);
+    if sess < 0 {
+        if ri >= 0 {
+            let kept: Vec<SdRevertEntry> = Vec::new();
+            let i: i64 = 0;
+            while i < len(b.tables[si].reverts) {
+                if i != ri { kept.push(b.tables[si].reverts[i]); };
+                i = i + 1;
+            }
+            b.tables[si].reverts = kept;
+        };
+        sd_persist_revert_none(a, b, c, ha, hb, si, session_id);
+        return 0;
+    };
+    let index: i64 = sd_session_msg_index(a, b, c, ha, hb, sess, staged.message_id);
+    if index >= 0 {
+        if a.states[si].db_attached {
+            let found_seq: SdOptI = sd_db_message_seq(a, b, c, ha, hb, session_id, staged.message_id);
+            if found_seq.has {
+                sd_repl_release_from_sql(a, b, c, ha, hb, session_id, found_seq.value);
+            } else {
+                sd_repl_forget(a, b, c, ha, hb, session_id);
+            };
+        } else {
+            sd_repl_forget(a, b, c, ha, hb, session_id);
+        };
+        let kept_msgs: Vec<SdMsg> = Vec::new();
+        let mi: i64 = 0;
+        while mi < index {
+            kept_msgs.push(sd_msg_clone(&c.sessions[sess].msgs[mi]));
+            mi = mi + 1;
+        }
+        c.sessions[sess].msgs = kept_msgs;
+        let ii: i64 = 0;
+        while ii < len(a.states[si].inbox) {
+            if str_equal(a.states[si].inbox[ii].session_id, session_id) && a.states[si].inbox[ii].admitted_after > index {
+                sd_persist_inbox_delete(a, b, c, ha, hb, si, a.states[si].inbox[ii].id);
+            };
+            ii = ii + 1;
+        }
+        let kept_items: Vec<SdInboxItem> = Vec::new();
+        let ij: i64 = 0;
+        while ij < len(a.states[si].inbox) {
+            let item: SdInboxItem = a.states[si].inbox[ij];
+            if !(str_equal(item.session_id, session_id) && item.admitted_after > index) {
+                kept_items.push(item);
+            };
+            ij = ij + 1;
+        }
+        a.states[si].inbox = kept_items;
+    };
+    if ri >= 0 {
+        let kept: Vec<SdRevertEntry> = Vec::new();
+        let i: i64 = 0;
+        while i < len(b.tables[si].reverts) {
+            if i != ri { kept.push(b.tables[si].reverts[i]); };
+            i = i + 1;
+        }
+        b.tables[si].reverts = kept;
+    };
+    sd_persist_revert_none(a, b, c, ha, hb, si, session_id);
+    c.sessions[sess].has_revert = false;
+    sd_session_touch(a, b, c, ha, hb, sess);
+    return 0;
+}
+
+// ---------- compaction admission ----------
+
+struct SdCompRes {
+    tag: i64,
+    item_idx: i64,
+    detail: Str,
+}
+
+fn sd_admit_compaction(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Str, id: Option<Str>, delivery: Str) -> SdCompRes {
+    let sess: i64 = sd_store_get(a, b, c, ha, hb, session_id);
+    if sess < 0 {
+        return SdCompRes { tag: 2, item_idx: -1, detail: sd_s("") };
+    };
+    let ignored: i64 = sd_commit_revert(a, b, c, ha, hb, si, session_id);
+    let input_id: Str = sd_s("");
+    match id {
+        Some(v) => { input_id = v; },
+        None => { input_id = sd_create_id(a, b, c, ha, hb); }
+    };
+    let found: i64 = sd_find_inbox(a, b, c, ha, hb, si, input_id);
+    if found >= 0 {
+        if str_equal(a.states[si].inbox[found].kind, sd_s("compaction")) && str_equal(a.states[si].inbox[found].session_id, session_id) {
+            return SdCompRes { tag: 0, item_idx: found, detail: sd_s("") };
+        };
+        return SdCompRes { tag: 1, item_idx: -1, detail: input_id };
+    };
+    if sd_store_find_message_owner(a, b, c, ha, hb, input_id) {
+        return SdCompRes { tag: 1, item_idx: -1, detail: input_id };
+    };
+    let pending: i64 = -1;
+    let i: i64 = 0;
+    while i < len(a.states[si].inbox) && pending < 0 {
+        if str_equal(a.states[si].inbox[i].session_id, session_id) && str_equal(a.states[si].inbox[i].kind, sd_s("compaction")) {
+            pending = i;
+        };
+        i = i + 1;
+    }
+    if pending >= 0 {
+        return SdCompRes { tag: 0, item_idx: pending, detail: sd_s("") };
+    };
+    let admitted_after: i64 = len(c.sessions[sess].msgs);
+    let idx: i64 = sd_admit(a, b, c, ha, hb, si, session_id, input_id, sd_s("compaction"), JsonT::JObject(Vec::new()), delivery, admitted_after, false);
+    return SdCompRes { tag: 0, item_idx: idx, detail: sd_s("") };
+}
+
+// ---------- form ----------
+
+fn sd_form_id_create(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB) -> Str {
+    return str_cat(sd_s("frm_"), sd_ascending(a, b, c, ha, hb));
+}
+
+fn sd_form_info_json_a(entry: &SdFormEntry, fields: &Vec<JsonTField>) {
+    fields.push(sd_json_field(sd_s("id"), sd_json_str(entry.form_id)));
+    fields.push(sd_json_field(sd_s("sessionID"), sd_json_str(entry.session_id)));
+    fields.push(sd_json_field(sd_s("title"), sd_json_str(entry.title)));
+}
+
+fn sd_form_info_json(ha: &SdHostA, entry: &SdFormEntry) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    sd_form_info_json_a(entry, &fields);
+    if entry.has_metadata {
+        fields.push(sd_json_field(sd_s("metadata"), sd_pool_get(ha, entry.metadata_idx)));
+    };
+    fields.push(sd_json_field(sd_s("fields"), sd_pool_get(ha, entry.fields_idx)));
+    return JsonT::JObject(fields);
+}
+
+fn sd_form_detail_json(ha: &SdHostA, entry: &SdFormEntry) -> JsonT {
+    let info: JsonT = sd_form_info_json(ha, entry);
+    match info {
+        JsonT::JObject(fields) => {
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                out.push(fields[i]);
+                i = i + 1;
+            }
+            out.push(sd_json_field(sd_s("state"), sd_pool_get(ha, entry.state_idx)));
+            return JsonT::JObject(out);
+        },
+        _ => { return info; }
+    };
+    return info;
+}
+
+fn sd_form_index(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, id: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(b.tables[si].forms) && found < 0 {
+        if str_equal(b.tables[si].forms[i].form_id, id) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sd_form_is_pending(ha: &SdHostA, entry: &SdFormEntry) -> bool {
+    let state: JsonT = sd_pool_get(ha, entry.state_idx);
+    return match sd_json_find(sd_s("status"), &state) {
+        Some(v) => { sd_json_is_string(&v, sd_s("pending")) },
+        None => { false }
+    };
+}
+
+fn sd_form_list(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, session_id: Option<Str>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b.tables[si].form_order) {
+        let idx: i64 = sd_form_index(a, b, c, ha, hb, si, b.tables[si].form_order[i]);
+        if idx >= 0 && sd_form_is_pending(ha, &b.tables[si].forms[idx]) {
+            let keep: bool = true;
+            match session_id {
+                Some(sid) => { keep = str_equal(b.tables[si].forms[idx].session_id, sid); },
+                None => { }
+            };
+            if keep { out.push(idx); };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sd_emit_form_event(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, descriptor: Str) {
+    if a.hook_mode == 1 {
+        hb.logs.form_log.push(str_cat(sd_s("hook-raise "), descriptor));
+    } else {
+        hb.logs.form_log.push(descriptor);
+    };
+}
+
+fn sd_field_key(field: &JsonT) -> Option<Str> {
+    return sd_json_find_str(sd_s("key"), field);
+}
+
+fn sd_field_type(field: &JsonT) -> Option<Str> {
+    return sd_json_find_str(sd_s("type"), field);
+}
+
+fn sd_string_field(field: &JsonT, name: Str) -> Option<Str> {
+    return sd_json_find_str(name, field);
+}
+
+fn sd_bool_field(field: &JsonT, name: Str) -> SdOptI {
+    let out: SdOptI = sd_opt_i_none();
+    match sd_json_find(name, field) {
+        Some(v) => {
+            match v {
+                JsonT::JBool(b) => { out = sd_opt_i_some(if b { 1 } else { 0 }); },
+                _ => { }
+            };
+        },
+        None => { }
+    };
+    return out;
+}
+
+fn sd_bool_field_true(field: &JsonT, name: Str) -> bool {
+    let v: SdOptI = sd_bool_field(field, name);
+    return v.has && v.value == 1;
+}
+
+// number_field: Json.as_float bits (SdOptStr carries hex).
+fn sd_number_field(field: &JsonT, name: Str) -> SdOptStr {
+    return match sd_json_find(name, field) {
+        Some(v) => { sd_json_as_float_bits(&v) },
+        None => { sd_opt_str_none() }
+    };
+}
+
+fn sd_validate_when(when_: &JsonT, target: &JsonT) -> Option<Str> {
+    let value: Option<JsonT> = sd_json_find(sd_s("value"), when_);
+    let ttype: Option<Str> = sd_field_type(target);
+    let is_bool: bool = false;
+    let is_num: bool = false;
+    match ttype {
+        Some(t) => {
+            if str_equal(t, sd_s("boolean")) { is_bool = true; };
+            if str_equal(t, sd_s("number")) || str_equal(t, sd_s("integer")) { is_num = true; };
+        },
+        None => { }
+    };
+    if is_bool {
+        match value {
+            Some(v) => {
+                match v {
+                    JsonT::JBool(_) => { return None; },
+                    _ => { }
+                };
+            },
+            None => { }
+        };
+        return Some(sd_s("Form field condition value must be a boolean"));
+    };
+    if is_num {
+        match value {
+            Some(v) => {
+                match v {
+                    JsonT::JNumber(_) => { return None; },
+                    _ => { }
+                };
+            },
+            None => { }
+        };
+        return Some(sd_s("Form field condition value must be a number"));
+    };
+    match value {
+        Some(v) => {
+            match json_as_string(&v) {
+                Some(wanted) => {
+                    let custom: bool = sd_bool_field_true(target, sd_s("custom"));
+                    let has_options: bool = false;
+                    let options: Vec<JsonT> = Vec::new();
+                    match sd_json_find(sd_s("options"), target) {
+                        Some(ov) => {
+                            match ov {
+                                JsonT::JArray(items) => { has_options = true; options = sd_jsons_clone(&items); },
+                                _ => { }
+                            };
+                        },
+                        None => { }
+                    };
+                    let is_multi: bool = false;
+                    match ttype {
+                        Some(t) => { if str_equal(t, sd_s("multiselect")) { is_multi = true; }; },
+                        None => { }
+                    };
+                    let closed: bool = false;
+                    if is_multi { closed = !custom; } else { closed = has_options && !custom; };
+                    if closed {
+                        let hit: bool = false;
+                        let i: i64 = 0;
+                        while i < len(options) && !hit {
+                            match sd_json_find(sd_s("value"), &options[i]) {
+                                Some(ov) => { if sd_json_is_string(&ov, wanted) { hit = true; }; },
+                                None => { }
+                            };
+                            i = i + 1;
+                        }
+                        if !hit {
+                            return Some(sd_s("Form field condition value must be one of the field's options"));
+                        };
+                    };
+                    return None;
+                },
+                None => { }
+            };
+        },
+        None => { }
+    };
+    return Some(sd_s("Form field condition value must be a string"));
+}
+
+fn sd_validate_fields(fields: &Vec<JsonT>) -> Option<Str> {
+    if len(fields) == 0 {
+        return Some(sd_s("Form must have at least one field"));
+    };
+    let keys: Vec<Str> = Vec::new();
+    let earlier_keys: Vec<Str> = Vec::new();
+    let earlier_idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let field: JsonT = fields[i];
+        match sd_field_key(&field) {
+            None => { return Some(sd_s("Form field key is required")); },
+            Some(key) => {
+                if sd_strs_mem(&keys, key) {
+                    return Some(str_cat(sd_s("Duplicate form field key: "), key));
+                };
+                let is_external: bool = false;
+                match sd_field_type(&field) {
+                    Some(t) => { if str_equal(t, sd_s("external")) { is_external = true; }; },
+                    None => { }
+                };
+                if is_external {
+                    keys.push(key);
+                } else {
+                    let whens: Vec<JsonT> = Vec::new();
+                    match sd_json_find(sd_s("when"), &field) {
+                        Some(wv) => {
+                            match wv {
+                                JsonT::JArray(items) => { whens = sd_jsons_clone(&items); },
+                                _ => { }
+                            };
+                        },
+                        None => { }
+                    };
+                    let wi: i64 = 0;
+                    while wi < len(whens) {
+                        let when_: JsonT = whens[wi];
+                        let target_key: Str = sd_s("");
+                        let has_target_key: bool = false;
+                        match sd_string_field(&when_, sd_s("key")) {
+                            Some(k) => { target_key = k; has_target_key = true; },
+                            None => { }
+                        };
+                        let target_pos: i64 = -1;
+                        if has_target_key {
+                            let ei: i64 = 0;
+                            while ei < len(earlier_keys) && target_pos < 0 {
+                                if str_equal(earlier_keys[ei], target_key) { target_pos = earlier_idx[ei]; };
+                                ei = ei + 1;
+                            }
+                        };
+                        if target_pos < 0 {
+                            let msg: Str = sd_cat3(sd_s("Form field condition must reference an earlier field: "), key, sd_s(" -> "));
+                            msg = str_cat(msg, target_key);
+                            return Some(msg);
+                        };
+                        match sd_validate_when(&when_, &fields[target_pos]) {
+                            Some(invalid) => {
+                                let msg: Str = sd_cat3(invalid, sd_s(": "), key);
+                                msg = str_cat(msg, sd_s(" -> "));
+                                msg = str_cat(msg, target_key);
+                                return Some(msg);
+                            },
+                            None => { }
+                        };
+                        wi = wi + 1;
+                    }
+                    earlier_keys.push(key);
+                    earlier_idx.push(i);
+                    keys.push(key);
+                };
+            }
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+struct SdFormCreateRes {
+    tag: i64,
+    entry_idx: i64,
+    detail: Str,
+}
+
+fn sd_form_create(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, id: Option<Str>, session_id: Str, title: Str, metadata: Option<JsonT>, fields: Vec<JsonT>) -> SdFormCreateRes {
+    let fid: Str = sd_s("");
+    match id {
+        Some(v) => { fid = v; },
+        None => { fid = sd_form_id_create(a, b, c, ha, hb); }
+    };
+    if sd_form_index(a, b, c, ha, hb, si, fid) >= 0 {
+        return SdFormCreateRes { tag: 1, entry_idx: -1, detail: fid };
+    };
+    match sd_validate_fields(&fields) {
+        Some(invalid) => { return SdFormCreateRes { tag: 2, entry_idx: -1, detail: invalid }; },
+        None => { }
+    };
+    let state_fields: Vec<JsonTField> = Vec::new();
+    state_fields.push(sd_json_field(sd_s("status"), sd_json_str(sd_s("pending"))));
+    let has_metadata: bool = false;
+    let metadata_idx: i64 = -1;
+    match metadata {
+        Some(m) => { has_metadata = true; metadata_idx = sd_pool_push(ha, m); },
+        None => { }
+    };
+    b.tables[si].forms.push(SdFormEntry {
+        form_id: fid,
+        session_id: session_id,
+        title: title,
+        has_metadata: has_metadata,
+        metadata_idx: metadata_idx,
+        fields_idx: sd_pool_push(ha, JsonT::JArray(sd_jsons_clone(&fields))),
+        state_idx: sd_pool_push(ha, JsonT::JObject(state_fields)),
+    });
+    b.tables[si].form_order.push(fid);
+    let idx: i64 = len(b.tables[si].forms) - 1;
+    sd_emit_form_event(a, b, c, ha, hb, str_cat(sd_s("created "), fid));
+    return SdFormCreateRes { tag: 0, entry_idx: idx, detail: sd_s("") };
+}
+
+fn sd_answer_index(answer: &Vec<JsonTField>, key: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(answer) && found < 0 {
+        if str_equal(answer[i].key, key) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sd_matches_when(when_: &JsonT, answer: &Vec<JsonTField>) -> bool {
+    let key: Str = sd_s("");
+    match sd_string_field(when_, sd_s("key")) {
+        Some(k) => { key = k; },
+        None => { }
+    };
+    let op: Str = sd_s("eq");
+    match sd_string_field(when_, sd_s("op")) {
+        Some(o) => { op = o; },
+        None => { }
+    };
+    let idx: i64 = sd_answer_index(answer, key);
+    if idx < 0 { return false; };
+    let value: JsonT = answer[idx].value;
+    let wanted: Option<JsonT> = sd_json_find(sd_s("value"), when_);
+    let hit: bool = false;
+    match value {
+        JsonT::JArray(items) => {
+            match wanted {
+                Some(wv) => {
+                    let i: i64 = 0;
+                    while i < len(items) && !hit {
+                        if sd_json_equal(&items[i], &wv) { hit = true; };
+                        i = i + 1;
+                    }
+                },
+                None => { }
+            };
+        },
+        _ => {
+            match wanted {
+                Some(wv) => { hit = sd_json_equal(&value, &wv); },
+                None => { }
+            };
+        }
+    };
+    if str_equal(op, sd_s("eq")) { return hit; };
+    return !hit;
+}
+
+fn sd_is_active_field(field: &JsonT, answer: &Vec<JsonTField>) -> bool {
+    match sd_json_find(sd_s("when"), field) {
+        Some(wv) => {
+            match wv {
+                JsonT::JArray(whens) => {
+                    let i: i64 = 0;
+                    let ok: bool = true;
+                    while i < len(whens) && ok {
+                        if !sd_matches_when(&whens[i], answer) { ok = false; };
+                        i = i + 1;
+                    }
+                    return ok;
+                },
+                _ => { return true; }
+            };
+        },
+        None => { return true; }
+    };
+    return true;
+}
+
+// pattern_test host surface (G246): scripted grep outcomes.
+fn sd_pattern_test(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, pattern: Str, value: Str) -> i64 {
+    let i: i64 = 0;
+    let result: i64 = 2;
+    let done: bool = false;
+    while i < len(b.patterns) && !done {
+        if str_equal(b.patterns[i].pattern, pattern) && str_equal(b.patterns[i].value, value) {
+            result = b.patterns[i].result;
+            done = true;
+        };
+        i = i + 1;
+    }
+    return result;
+}
+
+fn sd_is_email(value: Str) -> bool {
+    let parts: Vec<Str> = sd_split_char(value, 64);
+    if len(parts) != 2 { return false; };
+    let local: Str = parts[0];
+    let domain: Str = parts[1];
+    if local.len == 0 { return false; };
+    if sd_contains_byte(local, 32) { return false; };
+    if sd_contains_byte(domain, 32) { return false; };
+    let dot: i64 = sd_rindex_byte(domain, 46);
+    return dot > 0 && dot < (domain.len as i64) - 1;
+}
+
+fn sd_is_uri(value: Str) -> bool {
+    let i: i64 = sd_index_byte(value, 58);
+    if i <= 0 { return false; };
+    let scheme: Str = str_sub(value, 0, i as u64);
+    let j: u64 = 0;
+    let ok: bool = true;
+    while j < scheme.len && ok {
+        let c: i64 = str_byte(scheme, j);
+        let good: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46;
+        if !good { ok = false; };
+        j = j + 1;
+    }
+    return ok && value.len > (i as u64) + 1 && !sd_contains_byte(value, 32);
+}
+
+fn sd_is_date(value: Str) -> bool {
+    let parts: Vec<Str> = sd_split_char(value, 45);
+    if len(parts) != 3 { return false; };
+    if parts[0].len != 4 || parts[1].len != 2 || parts[2].len != 2 { return false; };
+    if !sd_all_digits(parts[0]) || !sd_all_digits(parts[1]) || !sd_all_digits(parts[2]) { return false; };
+    let year: i64 = sd_int_of_string_opt(parts[0]).value;
+    let month: i64 = sd_int_of_string_opt(parts[1]).value;
+    let day: i64 = sd_int_of_string_opt(parts[2]).value;
+    if month < 1 || month > 12 { return false; };
+    let leap: bool = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days: i64 = 31;
+    if month == 2 { days = if leap { 29 } else { 28 }; };
+    if month == 4 || month == 6 || month == 9 || month == 11 { days = 30; };
+    return day >= 1 && day <= days;
+}
+
+fn sd_is_date_time(value: Str) -> bool {
+    if value.len < 19 { return false; };
+    if !sd_is_date(str_sub(value, 0, 10)) { return false; };
+    let c: i64 = str_byte(value, 10);
+    return c == 84 || c == 32;
+}
+
+fn sd_validate_string_field(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, field: &JsonT, key: Str, required: bool, text: Str) -> Option<Str> {
+    if required && text.len == 0 {
+        return Some(str_cat(sd_s("Missing required form field: "), key));
+    };
+    let min_len: SdOptStr = sd_number_field(field, sd_s("minLength"));
+    if min_len.has {
+        let minv: f64 = f64_from_bits(sd_bits_of_hex16(min_len.value));
+        if (text.len as f64) < minv {
+            return Some(str_cat(sd_s("Form field is too short: "), key));
+        };
+    };
+    let max_len: SdOptStr = sd_number_field(field, sd_s("maxLength"));
+    if max_len.has {
+        let maxv: f64 = f64_from_bits(sd_bits_of_hex16(max_len.value));
+        if (text.len as f64) > maxv {
+            return Some(str_cat(sd_s("Form field is too long: "), key));
+        };
+    };
+    match sd_string_field(field, sd_s("pattern")) {
+        Some(pattern) => {
+            let r: i64 = sd_pattern_test(a, b, c, ha, hb, pattern, text);
+            if r == 1 { return Some(str_cat(sd_s("Form field does not match pattern: "), key)); };
+            if r == 2 { return Some(str_cat(sd_s("Form field has invalid pattern: "), key)); };
+        },
+        None => { }
+    };
+    let format: Option<Str> = sd_string_field(field, sd_s("format"));
+    match format {
+        Some(f) => {
+            if str_equal(f, sd_s("email")) && !sd_is_email(text) {
+                return Some(str_cat(sd_s("Expected email for form field: "), key));
+            };
+            if str_equal(f, sd_s("uri")) && !sd_is_uri(text) {
+                return Some(str_cat(sd_s("Expected URI for form field: "), key));
+            };
+            if str_equal(f, sd_s("date")) && !sd_is_date(text) {
+                return Some(str_cat(sd_s("Expected date for form field: "), key));
+            };
+            if str_equal(f, sd_s("date-time")) && !sd_is_date_time(text) {
+                return Some(str_cat(sd_s("Expected date-time for form field: "), key));
+            };
+        },
+        None => { }
+    };
+    match sd_json_find(sd_s("options"), field) {
+        Some(ov) => {
+            match ov {
+                JsonT::JArray(options) => {
+                    if !sd_bool_field_true(field, sd_s("custom")) {
+                        let hit: bool = false;
+                        let i: i64 = 0;
+                        while i < len(options) && !hit {
+                            match sd_json_find(sd_s("value"), &options[i]) {
+                                Some(v) => { if sd_json_is_string(&v, text) { hit = true; }; },
+                                None => { }
+                            };
+                            i = i + 1;
+                        }
+                        if !hit {
+                            return Some(str_cat(sd_s("Invalid option for form field: "), key));
+                        };
+                    };
+                },
+                _ => { }
+            };
+        },
+        None => { }
+    };
+    return None;
+}
+
+fn sd_validate_number_field(field: &JsonT, key: Str, is_integer_type: bool, value: &JsonT) -> Option<Str> {
+    let num: SdOptStr = sd_json_as_float_bits(value);
+    if !num.has {
+        return Some(str_cat(sd_s("Expected number for form field: "), key));
+    };
+    let bits: u64 = sd_bits_of_hex16(num.value);
+    if is_integer_type && !sd_is_integer_bits(bits) {
+        return Some(str_cat(sd_s("Expected integer for form field: "), key));
+    };
+    let x: f64 = f64_from_bits(bits);
+    let minimum: SdOptStr = sd_number_field(field, sd_s("minimum"));
+    if minimum.has && x < f64_from_bits(sd_bits_of_hex16(minimum.value)) {
+        return Some(str_cat(sd_s("Form field is too small: "), key));
+    };
+    let maximum: SdOptStr = sd_number_field(field, sd_s("maximum"));
+    if maximum.has && x > f64_from_bits(sd_bits_of_hex16(maximum.value)) {
+        return Some(str_cat(sd_s("Form field is too large: "), key));
+    };
+    return None;
+}
+
+fn sd_validate_multiselect_field(field: &JsonT, key: Str, required: bool, value: &JsonT) -> Option<Str> {
+    let items: Vec<JsonT> = Vec::new();
+    let is_str_array: bool = false;
+    match value {
+        JsonT::JArray(arr) => {
+            items = sd_jsons_clone(&arr);
+            is_str_array = true;
+            let i: i64 = 0;
+            while i < len(items) && is_str_array {
+                match items[i] {
+                    JsonT::JString(_) => { },
+                    _ => { is_str_array = false; }
+                };
+                i = i + 1;
+            }
+        },
+        _ => { }
+    };
+    if !is_str_array {
+        return Some(str_cat(sd_s("Expected string array for form field: "), key));
+    };
+    if required && len(items) == 0 {
+        return Some(str_cat(sd_s("Missing required form field: "), key));
+    };
+    let min_items: SdOptStr = sd_number_field(field, sd_s("minItems"));
+    if min_items.has && (len(items) as f64) < f64_from_bits(sd_bits_of_hex16(min_items.value)) {
+        return Some(str_cat(sd_s("Too few selections for form field: "), key));
+    };
+    let max_items: SdOptStr = sd_number_field(field, sd_s("maxItems"));
+    if max_items.has && (len(items) as f64) > f64_from_bits(sd_bits_of_hex16(max_items.value)) {
+        return Some(str_cat(sd_s("Too many selections for form field: "), key));
+    };
+    let options: Vec<JsonT> = Vec::new();
+    match sd_json_find(sd_s("options"), field) {
+        Some(ov) => {
+            match ov {
+                JsonT::JArray(arr) => { options = sd_jsons_clone(&arr); },
+                _ => { }
+            };
+        },
+        None => { }
+    };
+    if !sd_bool_field_true(field, sd_s("custom")) {
+        let i: i64 = 0;
+        while i < len(items) {
+            let hit: bool = false;
+            let j: i64 = 0;
+            while j < len(options) && !hit {
+                match sd_json_find(sd_s("value"), &options[j]) {
+                    Some(v) => { if sd_json_equal(&v, &items[i]) { hit = true; }; },
+                    None => { }
+                };
+                j = j + 1;
+            }
+            if !hit {
+                return Some(str_cat(sd_s("Invalid option for form field: "), key));
+            };
+            i = i + 1;
+        }
+    };
+    return None;
+}
+
+fn sd_validate_field(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, field: &JsonT, value: &JsonT) -> Option<Str> {
+    let key: Str = sd_s("");
+    match sd_field_key(field) {
+        Some(k) => { key = k; },
+        None => { }
+    };
+    let required: bool = sd_bool_field_true(field, sd_s("required"));
+    let ftype: Str = sd_s("");
+    let has_type: bool = false;
+    match sd_field_type(field) {
+        Some(t) => { ftype = t; has_type = true; },
+        None => { }
+    };
+    if has_type && str_equal(ftype, sd_s("string")) {
+        match value {
+            JsonT::JString(text) => { return sd_validate_string_field(a, b, c, ha, hb, field, key, required, text); },
+            _ => { return Some(str_cat(sd_s("Expected string for form field: "), key)); }
+        };
+    };
+    if has_type && (str_equal(ftype, sd_s("number")) || str_equal(ftype, sd_s("integer"))) {
+        return sd_validate_number_field(field, key, str_equal(ftype, sd_s("integer")), value);
+    };
+    if has_type && str_equal(ftype, sd_s("boolean")) {
+        match value {
+            JsonT::JBool(_) => { return None; },
+            _ => { return Some(str_cat(sd_s("Expected boolean for form field: "), key)); }
+        };
+    };
+    if has_type && str_equal(ftype, sd_s("multiselect")) {
+        return sd_validate_multiselect_field(field, key, required, value);
+    };
+    return None;
+}
+
+fn sd_validate_answer(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, fields: &Vec<JsonT>, answer: &Vec<JsonTField>) -> Option<Str> {
+    let keys: Vec<Str> = Vec::new();
+    let fi: i64 = 0;
+    while fi < len(fields) {
+        match sd_field_key(&fields[fi]) {
+            Some(k) => { keys.push(k); },
+            None => { }
+        };
+        fi = fi + 1;
+    }
+    let ai: i64 = 0;
+    while ai < len(answer) {
+        if !sd_strs_mem(&keys, answer[ai].key) {
+            return Some(str_cat(sd_s("Unknown form field: "), answer[ai].key));
+        };
+        ai = ai + 1;
+    }
+    let i: i64 = 0;
+    while i < len(fields) {
+        let field: JsonT = fields[i];
+        let key: Str = sd_s("");
+        match sd_field_key(&field) {
+            Some(k) => { key = k; },
+            None => { }
+        };
+        let is_external: bool = false;
+        match sd_field_type(&field) {
+            Some(t) => { if str_equal(t, sd_s("external")) { is_external = true; }; },
+            None => { }
+        };
+        let vidx: i64 = sd_answer_index(answer, key);
+        if is_external {
+            let acked: bool = false;
+            if vidx >= 0 {
+                match answer[vidx].value {
+                    JsonT::JBool(b) => { acked = b; },
+                    _ => { }
+                };
+            };
+            if !acked {
+                return Some(str_cat(sd_s("External form field must be acknowledged: "), key));
+            };
+        } else {
+            let active: bool = sd_is_active_field(&field, answer);
+            if vidx < 0 {
+                if sd_bool_field_true(&field, sd_s("required")) && active {
+                    return Some(str_cat(sd_s("Missing required form field: "), key));
+                };
+            } else {
+                if !active {
+                    return Some(str_cat(sd_s("Form field is not active: "), key));
+                };
+                match sd_validate_field(a, b, c, ha, hb, &field, &answer[vidx].value) {
+                    Some(invalid) => { return Some(invalid); },
+                    None => { }
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+struct SdSettleRes {
+    tag: i64,
+    detail: Str,
+}
+
+fn sd_form_reply(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, id: Str, answer: Vec<JsonTField>) -> SdSettleRes {
+    let idx: i64 = sd_form_index(a, b, c, ha, hb, si, id);
+    if idx < 0 { return SdSettleRes { tag: 1, detail: sd_s("") }; };
+    if !sd_form_is_pending(ha, &b.tables[si].forms[idx]) {
+        return SdSettleRes { tag: 2, detail: sd_s("") };
+    };
+    let entry_fields: Vec<JsonT> = sd_pool_array_items(ha, b.tables[si].forms[idx].fields_idx);
+    match sd_validate_answer(a, b, c, ha, hb, &entry_fields, &answer) {
+        Some(invalid) => { return SdSettleRes { tag: 3, detail: invalid }; },
+        None => { }
+    };
+    let state_fields: Vec<JsonTField> = Vec::new();
+    state_fields.push(sd_json_field(sd_s("status"), sd_json_str(sd_s("answered"))));
+    state_fields.push(sd_json_field(sd_s("answer"), JsonT::JObject(sd_json_fields_clone(&answer))));
+    b.tables[si].forms[idx].state_idx = sd_pool_push(ha, JsonT::JObject(state_fields));
+    let descriptor: Str = sd_cat3(sd_s("replied "), id, sd_s(" answer="));
+    descriptor = str_cat(descriptor, json_t_to_string(JsonT::JObject(sd_json_fields_clone(&answer))));
+    sd_emit_form_event(a, b, c, ha, hb, descriptor);
+    return SdSettleRes { tag: 0, detail: sd_s("") };
+}
+
+fn sd_form_cancel(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, si: i64, id: Str, message: Option<Str>) -> SdSettleRes {
+    let idx: i64 = sd_form_index(a, b, c, ha, hb, si, id);
+    if idx < 0 { return SdSettleRes { tag: 1, detail: sd_s("") }; };
+    if !sd_form_is_pending(ha, &b.tables[si].forms[idx]) {
+        return SdSettleRes { tag: 2, detail: sd_s("") };
+    };
+    let state_fields: Vec<JsonTField> = Vec::new();
+    state_fields.push(sd_json_field(sd_s("status"), sd_json_str(sd_s("cancelled"))));
+    match message {
+        Some(m) => { state_fields.push(sd_json_field(sd_s("message"), sd_json_str(m))); },
+        None => { }
+    };
+    b.tables[si].forms[idx].state_idx = sd_pool_push(ha, JsonT::JObject(state_fields));
+    sd_emit_form_event(a, b, c, ha, hb, str_cat(sd_s("cancelled "), id));
+    return SdSettleRes { tag: 0, detail: sd_s("") };
+}
+
+fn sd_cancel_session_forms(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, session_id: Str) {
+    let si: i64 = 0;
+    while si < len(a.all_states) {
+        let state_idx: i64 = a.all_states[si];
+        let pending: Vec<i64> = sd_form_list(a, b, c, ha, hb, state_idx, Some(session_id));
+        let i: i64 = 0;
+        while i < len(pending) {
+            let fid: Str = b.tables[state_idx].forms[pending[i]].form_id;
+            let ignored: SdSettleRes = sd_form_cancel(a, b, c, ha, hb, state_idx, fid, None);
+            i = i + 1;
+        }
+        si = si + 1;
+    }
+}
