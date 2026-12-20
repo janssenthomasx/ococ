@@ -1,0 +1,1356 @@
+// Config_observers -- SLA port of lib/config_observers.ml
+// (config/plugin/observers.ts + entry-observer.ts): built-in
+// single-key config observers over config entries.
+//
+// Modeling notes (GAPS G44-G47): the entries/load/subscribe
+// callbacks become scripted sequences with cursors; the domain
+// editor lists (Shell_select/Tool_output/Snapshot transforms and
+// the websearch editor list) become editor descriptor enums
+// replayed over the latest loaded entries; reload side effects
+// become counters (on_updated) and returned traces (location
+// watcher / worktree configure calls). Config.t is reduced to
+// the fields this module reads (shell, snapshots, extra).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../filename_util/src/filename_util.sla"
+
+fn co_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+struct CoConfig {
+    shell: Option<Str>,
+    snapshots: Option<bool>,
+    extra: JsonE,
+}
+
+struct CoEntry {
+    kind: i64,
+    config: CoConfig,
+    path: Str,
+}
+
+// ---- JsonE helpers (Json.find / as_string / as_bool / as_int) ----
+
+fn co_clone_json_push(out: Vec<JsonE>, item: &JsonE) -> Vec<JsonE> {
+    out.push(co_clone_json(item));
+    return out;
+}
+
+fn co_clone_json_arr(items: &Vec<JsonE>) -> JsonE {
+    let out: Vec<JsonE> = Vec::new();
+    let i: u64 = 0;
+    while i < items.len() {
+        out = co_clone_json_push(out, &items[i]);
+        i = i + 1;
+    }
+    return JsonE::Arr(out);
+}
+
+fn co_clone_json_pair_push(out: Vec<JsonEPair>, pair: &JsonEPair) -> Vec<JsonEPair> {
+    out.push(JsonEPair { key: pair.key, value: co_clone_json(&pair.value) });
+    return out;
+}
+
+fn co_clone_json_obj(fields: &Vec<JsonEPair>) -> JsonE {
+    let out: Vec<JsonEPair> = Vec::new();
+    let i: u64 = 0;
+    while i < fields.len() {
+        out = co_clone_json_pair_push(out, &fields[i]);
+        i = i + 1;
+    }
+    return JsonE::Obj(out);
+}
+
+fn co_clone_json(value: &JsonE) -> JsonE {
+    return match value {
+        JsonE::Null => { JsonE::Null },
+        JsonE::Bool(b) => { JsonE::Bool(b) },
+        JsonE::Number(raw) => { JsonE::Number(raw) },
+        JsonE::Text(text) => { JsonE::Text(text) },
+        JsonE::Arr(items) => { co_clone_json_arr(&items) },
+        JsonE::Obj(fields) => { co_clone_json_obj(&fields) },
+    };
+}
+
+fn co_find(value: &JsonE, key: Str) -> Option<JsonE> {
+    return match value {
+        JsonE::Obj(fields) => {
+            let found: Option<JsonE> = None;
+            let i: u64 = 0;
+            while i < fields.len() {
+                if str_equal(fields[i].key, key) {
+                    found = Some(co_clone_json(&fields[i].value));
+                    i = fields.len();
+                } else {
+                    i = i + 1;
+                };
+            }
+            found
+        },
+        _ => { None },
+    };
+}
+
+fn co_as_string(value: &JsonE) -> Option<Str> {
+    return match value {
+        JsonE::Text(text) => { Some(text) },
+        _ => { None },
+    };
+}
+
+fn co_as_bool(value: &JsonE) -> Option<bool> {
+    return match value {
+        JsonE::Bool(b) => { Some(b) },
+        _ => { None },
+    };
+}
+
+// Json.as_int: float_of_string_opt, integer-valued, |f| < 2^53.
+fn co_as_int(value: &JsonE) -> Option<i64> {
+    let bits: Option<u64> = match value {
+        JsonE::Number(raw) => { jsone_parse_number_bits(raw) },
+        _ => { None },
+    };
+    return match bits {
+        Some(b) => {
+            let f: f64 = f64_from_bits(b);
+            let bound: f64 = 9007199254740992.0;
+            if f < bound && f > (0.0 - bound) {
+                let i: i64 = f as i64;
+                if (i as f64) == f { Some(i) } else { None }
+            } else {
+                None
+            }
+        },
+        None => { None },
+    };
+}
+
+// Structural equality on JsonE (OCaml <> on Json.t, used by the
+// observe select comparison): Number raw text must match.
+fn co_json_struct_equal(a: &JsonE, b: &JsonE) -> bool {
+    return match a {
+        JsonE::Null => { match b { JsonE::Null => { true }, _ => { false } } },
+        JsonE::Bool(x) => { match b { JsonE::Bool(y) => { x == y }, _ => { false } } },
+        JsonE::Number(x) => { match b { JsonE::Number(y) => { str_equal(x, y) }, _ => { false } } },
+        JsonE::Text(x) => { match b { JsonE::Text(y) => { str_equal(x, y) }, _ => { false } } },
+        JsonE::Arr(xs) => {
+            match b {
+                JsonE::Arr(ys) => {
+                    let same: bool = xs.len() == ys.len();
+                    let i: u64 = 0;
+                    while same && i < xs.len() {
+                        if !co_json_struct_equal(&xs[i], &ys[i]) { same = false; };
+                        i = i + 1;
+                    }
+                    same
+                },
+                _ => { false },
+            }
+        },
+        JsonE::Obj(xs) => {
+            match b {
+                JsonE::Obj(ys) => {
+                    let same: bool = xs.len() == ys.len();
+                    let i: u64 = 0;
+                    while same && i < xs.len() {
+                        if !str_equal(xs[i].key, ys[i].key) || !co_json_struct_equal(&xs[i].value, &ys[i].value) { same = false; };
+                        i = i + 1;
+                    }
+                    same
+                },
+                _ => { false },
+            }
+        },
+    };
+}
+
+// ---- entries: latest / extra / layers ----
+
+fn co_clone_config(config: &CoConfig) -> CoConfig {
+    return CoConfig { shell: co_clone_opt_str(&config.shell), snapshots: config.snapshots, extra: co_clone_json(&config.extra) };
+}
+
+fn co_entry_document(config: CoConfig) -> CoEntry {
+    return CoEntry { kind: 0, config: config, path: co_lit("") };
+}
+
+fn co_entry_integration(config: CoConfig) -> CoEntry {
+    return CoEntry { kind: 1, config: config, path: co_lit("") };
+}
+
+fn co_entry_directory(path: Str) -> CoEntry {
+    return CoEntry { kind: 2, config: CoConfig { shell: None, snapshots: None, extra: JsonE::Obj(Vec::new()) }, path: path };
+}
+
+fn co_clone_entry(entry: &CoEntry) -> CoEntry {
+    return CoEntry { kind: entry.kind, config: co_clone_config(&entry.config), path: entry.path };
+}
+
+fn co_entries_push_slot(out: Vec<CoEntry>) -> Vec<CoEntry> {
+    out.push(co_entry_directory(co_lit("")));
+    return out;
+}
+
+fn co_entries_set2(out: Vec<CoEntry>, idx: u64, e: CoEntry) -> Vec<CoEntry> {
+    out[idx] = e;
+    return out;
+}
+
+fn co_entries_set(out: Vec<CoEntry>, idx: u64, entry: &CoEntry) -> Vec<CoEntry> {
+    return co_entries_set2(out, idx, co_clone_entry(entry));
+}
+
+fn co_entries_push(out: Vec<CoEntry>, entry: &CoEntry) -> Vec<CoEntry> {
+    out = co_entries_push_slot(out);
+    let idx: u64 = out.len() - 1;
+    return co_entries_set(out, idx, entry);
+}
+
+fn co_clone_entries(entries: &Vec<CoEntry>) -> Vec<CoEntry> {
+    let out: Vec<CoEntry> = Vec::new();
+    let i: u64 = 0;
+    while i < entries.len() {
+        out = co_entries_push(out, &entries[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn co_script_push_slot(out: Vec<Vec<CoEntry>>) -> Vec<Vec<CoEntry>> {
+    out.push(Vec::new());
+    return out;
+}
+
+fn co_script_set2(out: Vec<Vec<CoEntry>>, idx: u64, entries: Vec<CoEntry>) -> Vec<Vec<CoEntry>> {
+    out[idx] = entries;
+    return out;
+}
+
+fn co_script_set(out: Vec<Vec<CoEntry>>, idx: u64, entries: &Vec<CoEntry>) -> Vec<Vec<CoEntry>> {
+    return co_script_set2(out, idx, co_clone_entries(entries));
+}
+
+fn co_script_push(out: Vec<Vec<CoEntry>>, entries: &Vec<CoEntry>) -> Vec<Vec<CoEntry>> {
+    out = co_script_push_slot(out);
+    let idx: u64 = out.len() - 1;
+    return co_script_set(out, idx, entries);
+}
+
+fn co_clone_script(script: &Vec<Vec<CoEntry>>) -> Vec<Vec<CoEntry>> {
+    let out: Vec<Vec<CoEntry>> = Vec::new();
+    let i: u64 = 0;
+    while i < script.len() {
+        out = co_script_push(out, &script[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn co_strs_push(out: Vec<Str>, s: Str) -> Vec<Str> {
+    out.push(s);
+    return out;
+}
+
+fn co_clone_strs(strs: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < strs.len() {
+        out = co_strs_push(out, strs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn co_str_script_push(out: Vec<Vec<Str>>, strs: &Vec<Str>) -> Vec<Vec<Str>> {
+    out.push(co_clone_strs(strs));
+    return out;
+}
+
+fn co_clone_str_script(script: &Vec<Vec<Str>>) -> Vec<Vec<Str>> {
+    let out: Vec<Vec<Str>> = Vec::new();
+    let i: u64 = 0;
+    while i < script.len() {
+        out = co_str_script_push(out, &script[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn co_clone_opt_str(value: &Option<Str>) -> Option<Str> {
+    return match value {
+        Some(s) => { Some(s) },
+        None => { None },
+    };
+}
+
+// Config.latest (fun c -> c.shell): last document defining it wins.
+fn co_latest_shell(entries: &Vec<CoEntry>) -> Option<Str> {
+    let found: Option<Str> = None;
+    let i: u64 = 0;
+    while i < entries.len() {
+        let entry: CoEntry = co_clone_entry(&entries[i]);
+        if entry.kind != 2 {
+            match entry.config.shell { Some(v) => { found = Some(v); }, None => {} };
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn co_latest_snapshots(entries: &Vec<CoEntry>) -> Option<bool> {
+    let found: Option<bool> = None;
+    let i: u64 = 0;
+    while i < entries.len() {
+        let entry: CoEntry = co_clone_entry(&entries[i]);
+        if entry.kind != 2 {
+            match entry.config.snapshots { Some(v) => { found = Some(v); }, None => {} };
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+// extra key config = List.assoc_opt key config.extra (first match).
+fn co_extra_of(config: &CoConfig, key: Str) -> Option<JsonE> {
+    return co_find(&config.extra, key);
+}
+
+fn co_entry_extra(entry: &CoEntry, key: Str) -> Option<JsonE> {
+    if entry.kind == 2 { return None; };
+    return co_extra_of(&entry.config, key);
+}
+
+// Config.latest (extra key): last document defining the key wins.
+fn co_latest_extra(entries: &Vec<CoEntry>, key: Str) -> Option<JsonE> {
+    let found: Option<JsonE> = None;
+    let i: u64 = 0;
+    while i < entries.len() {
+        match co_entry_extra(&entries[i], key) {
+            Some(value) => { found = Some(value); },
+            None => {},
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+// layers entries key, as kept indices: integration entries are
+// kept only at the last index defining the key.
+fn co_layers_indices(entries: &Vec<CoEntry>, key: Str) -> Vec<i64> {
+    let last: i64 = -1;
+    let i: u64 = 0;
+    while i < entries.len() {
+        match co_entry_extra(&entries[i], key) {
+            Some(_value) => { last = i as i64; },
+            None => {},
+        };
+        i = i + 1;
+    }
+    let out: Vec<i64> = Vec::new();
+    i = 0;
+    while i < entries.len() {
+        let entry: CoEntry = co_clone_entry(&entries[i]);
+        let keep: bool = entry.kind != 1 || (i as i64) == last;
+        if keep { out.push(i as i64); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// isDirectorySource: anything at or under <root>/<name>.
+fn co_is_directory_source(entries: &Vec<CoEntry>, file: Str, names: &Vec<Str>) -> bool {
+    let found: bool = false;
+    let i: u64 = 0;
+    while !found && i < entries.len() {
+        let entry: CoEntry = co_clone_entry(&entries[i]);
+        if entry.kind == 2 {
+            let path: Str = entry.path;
+            let j: u64 = 0;
+            while !found && j < names.len() {
+                let root: Str = filename_concat(path, names[j]);
+                if str_equal(root, file) {
+                    found = true;
+                } else if file.len > root.len && str_equal(str_sub(file, 0, root.len), root) && str_byte(file, root.len) == 47 {
+                    found = true;
+                };
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+// ---- observe ----
+
+enum CoSelect {
+    CoSelectNone,
+    CoSelectShell,
+    CoSelectExtra(Str),
+}
+
+struct CoObserve {
+    script: Vec<Vec<CoEntry>>,
+    cursor: i64,
+    loaded: Vec<CoEntry>,
+    subscribed: bool,
+    reload_count: i64,
+    select_kind: CoSelect,
+}
+
+fn co_script_entries(script: &Vec<Vec<CoEntry>>, cursor: i64) -> Vec<CoEntry> {
+    let index: i64 = cursor;
+    if index >= (script.len() as i64) { index = (script.len() as i64) - 1; };
+    if index < 0 { index = 0; };
+    return co_clone_entries(&script[index as u64]);
+}
+
+// observe: initial read, subscribe, re-read to close the race.
+fn co_clone_select(select_kind: &CoSelect) -> CoSelect {
+    return match select_kind {
+        CoSelect::CoSelectNone => { CoSelect::CoSelectNone },
+        CoSelect::CoSelectShell => { CoSelect::CoSelectShell },
+        CoSelect::CoSelectExtra(key) => { CoSelect::CoSelectExtra(key) },
+    };
+}
+
+fn co_observe_build(script: &Vec<Vec<CoEntry>>, loaded: &Vec<CoEntry>, select_kind: CoSelect) -> CoObserve {
+    return CoObserve {
+        script: co_clone_script(script),
+        cursor: 2,
+        loaded: co_clone_entries(loaded),
+        subscribed: true,
+        reload_count: 0,
+        select_kind: select_kind,
+    };
+}
+
+fn co_observe_ref(script: &Vec<Vec<CoEntry>>, select_kind: CoSelect) -> CoObserve {
+    let loaded: Vec<CoEntry> = co_script_entries(script, 0);
+    loaded = co_script_entries(script, 1);
+    return co_observe_build(script, &loaded, select_kind);
+}
+
+fn co_select_changed(select_kind: &CoSelect, before: &Vec<CoEntry>, next: &Vec<CoEntry>) -> bool {
+    return match select_kind {
+        CoSelect::CoSelectNone => { true },
+        CoSelect::CoSelectShell => {
+            let a: Option<Str> = co_latest_shell(before);
+            let b: Option<Str> = co_latest_shell(next);
+            match a {
+                Some(x) => { match b { Some(y) => { !str_equal(x, y) }, None => { true } } },
+                None => { match b { Some(_y) => { true }, None => { false } } },
+            }
+        },
+        CoSelect::CoSelectExtra(key) => {
+            let a: Option<JsonE> = co_latest_extra(before, key);
+            let b: Option<JsonE> = co_latest_extra(next, key);
+            match a {
+                Some(x) => { match b { Some(y) => { !co_json_struct_equal(&x, &y) }, None => { true } } },
+                None => { match b { Some(_y) => { true }, None => { false } } },
+            }
+        },
+    };
+}
+
+// The refresh callback: reload only when the selected slice
+// changed (or always without a select).
+fn co_observe_rebuild(obs: &CoObserve, next: &Vec<CoEntry>, changed: bool) -> CoObserve {
+    let reload_count: i64 = obs.reload_count;
+    if changed { reload_count = reload_count + 1; };
+    return CoObserve {
+        script: co_clone_script(&obs.script),
+        cursor: obs.cursor + 1,
+        loaded: co_clone_entries(next),
+        subscribed: obs.subscribed,
+        reload_count: reload_count,
+        select_kind: co_clone_select(&obs.select_kind),
+    };
+}
+
+fn co_observe_refresh_ref(obs: &CoObserve) -> CoObserve {
+    let next: Vec<CoEntry> = co_script_entries(&obs.script, obs.cursor);
+    let changed: bool = co_select_changed(&obs.select_kind, &obs.loaded, &next);
+    return co_observe_rebuild(obs, &next, changed);
+}
+
+// ---- observe_sources ----
+
+struct CoSources {
+    script: Vec<Vec<CoEntry>>,
+    cursor: i64,
+    loaded_documents: Vec<Str>,
+    pending: bool,
+    load_script: Vec<Vec<Str>>,
+    load_cursor: i64,
+    directories: Vec<Str>,
+    reload_count: i64,
+    subscribed_changes: bool,
+    subscribed_updated: bool,
+}
+
+fn co_script_documents(load_script: &Vec<Vec<Str>>, cursor: i64) -> Vec<Str> {
+    let index: i64 = cursor;
+    if index >= (load_script.len() as i64) { index = (load_script.len() as i64) - 1; };
+    if index < 0 { index = 0; };
+    let out: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < load_script[index as u64].len() {
+        out = co_strs_push(out, load_script[index as u64][i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn co_sources_rebuild(src: &CoSources, cursor: i64, pending: bool, loaded_documents: Vec<Str>, load_cursor: i64, reload_count: i64) -> CoSources {
+    return CoSources {
+        script: co_clone_script(&src.script),
+        cursor: cursor,
+        loaded_documents: loaded_documents,
+        pending: pending,
+        load_script: co_clone_str_script(&src.load_script),
+        load_cursor: load_cursor,
+        directories: co_clone_strs(&src.directories),
+        reload_count: reload_count,
+        subscribed_changes: src.subscribed_changes,
+        subscribed_updated: src.subscribed_updated,
+    };
+}
+
+fn co_observe_sources_ref(script: &Vec<Vec<CoEntry>>, directories: &Vec<Str>, load_script: &Vec<Vec<Str>>) -> CoSources {
+    let loaded: Vec<Str> = co_script_documents(load_script, 0);
+    return CoSources {
+        script: co_clone_script(script),
+        cursor: 0,
+        loaded_documents: loaded,
+        pending: false,
+        load_script: co_clone_str_script(load_script),
+        load_cursor: 1,
+        directories: co_clone_strs(directories),
+        reload_count: 0,
+        subscribed_changes: true,
+        subscribed_updated: true,
+    };
+}
+
+fn co_sources_feed_change_ref(src: &CoSources, path: Str) -> CoSources {
+    let entries: Vec<CoEntry> = co_script_entries(&src.script, src.cursor);
+    let pending: bool = src.pending;
+    if co_is_directory_source(&entries, path, &src.directories) { pending = true; };
+    return co_sources_rebuild(src, src.cursor + 1, pending, co_clone_strs(&src.loaded_documents), src.load_cursor, src.reload_count);
+}
+
+fn co_sources_notify_updated_ref(src: &CoSources) -> CoSources {
+    return co_sources_rebuild(src, src.cursor, true, co_clone_strs(&src.loaded_documents), src.load_cursor, src.reload_count);
+}
+
+fn co_sources_flush_ref(src: &CoSources) -> CoSources {
+    if src.pending {
+        return co_sources_rebuild(src, src.cursor, false, co_script_documents(&src.load_script, src.load_cursor), src.load_cursor + 1, src.reload_count + 1);
+    };
+    return co_sources_rebuild(src, src.cursor, false, co_clone_strs(&src.loaded_documents), src.load_cursor, src.reload_count);
+}
+
+// ---- Shell_select face ----
+
+enum CoShellEditor {
+    CoShellApply,
+    CoShellSet(Str),
+    CoShellNoop,
+}
+
+struct CoShell {
+    shell: Option<Str>,
+    editors: Vec<CoShellEditor>,
+    loaded: Vec<CoEntry>,
+    on_updated_count: i64,
+}
+
+fn co_shell_editors_push(out: Vec<CoShellEditor>, editor: &CoShellEditor) -> Vec<CoShellEditor> {
+    let e: CoShellEditor = match editor {
+        CoShellEditor::CoShellApply => { CoShellEditor::CoShellApply },
+        CoShellEditor::CoShellSet(value) => { CoShellEditor::CoShellSet(value) },
+        CoShellEditor::CoShellNoop => { CoShellEditor::CoShellNoop },
+    };
+    out.push(e);
+    return out;
+}
+
+fn co_clone_shell_editors(editors: &Vec<CoShellEditor>) -> Vec<CoShellEditor> {
+    let out: Vec<CoShellEditor> = Vec::new();
+    let i: u64 = 0;
+    while i < editors.len() {
+        out = co_shell_editors_push(out, &editors[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn co_shell_create_ref(loaded: &Vec<CoEntry>) -> CoShell {
+    return CoShell { shell: None, editors: Vec::new(), loaded: co_clone_entries(loaded), on_updated_count: 0 };
+}
+
+fn co_shell_rebuild(shell: Option<Str>, editors: Vec<CoShellEditor>, loaded: Vec<CoEntry>, on_updated_count: i64) -> CoShell {
+    return CoShell { shell: shell, editors: editors, loaded: loaded, on_updated_count: on_updated_count };
+}
+
+fn co_shell_cell_step(cell: Option<Str>, sh: &CoShell, editor: &CoShellEditor) -> Option<Str> {
+    return match editor {
+        CoShellEditor::CoShellApply => {
+            match co_latest_shell(&sh.loaded) {
+                Some(configured) => { Some(configured) },
+                None => { cell },
+            }
+        },
+        CoShellEditor::CoShellSet(value) => { Some(value) },
+        CoShellEditor::CoShellNoop => { cell },
+    };
+}
+
+fn co_shell_cell(sh: &CoShell) -> Option<Str> {
+    let cell: Option<Str> = None;
+    let i: u64 = 0;
+    while i < sh.editors.len() {
+        cell = co_shell_cell_step(cell, sh, &sh.editors[i]);
+        i = i + 1;
+    }
+    return cell;
+}
+
+fn co_shell_changed(before: &Option<Str>, cell: &Option<Str>) -> bool {
+    let b: Option<Str> = co_clone_opt_str(before);
+    return match b {
+        Some(x) => {
+            match co_clone_opt_str(cell) {
+                Some(y) => { !str_equal(x, y) },
+                None => { true },
+            }
+        },
+        None => {
+            match co_clone_opt_str(cell) {
+                Some(_y) => { true },
+                None => { false },
+            }
+        },
+    };
+}
+
+fn co_shell_reload_ref(sh: &CoShell) -> CoShell {
+    let cell: Option<Str> = co_shell_cell(sh);
+    let count: i64 = sh.on_updated_count;
+    if co_shell_changed(&sh.shell, &cell) { count = count + 1; };
+    return co_shell_rebuild(cell, co_clone_shell_editors(&sh.editors), co_clone_entries(&sh.loaded), count);
+}
+
+fn co_shell_with_editor(sh: &CoShell, editor: CoShellEditor) -> CoShell {
+    let editors: Vec<CoShellEditor> = co_shell_editors_push(co_clone_shell_editors(&sh.editors), &editor);
+    return co_shell_rebuild(co_clone_opt_str(&sh.shell), editors, co_clone_entries(&sh.loaded), sh.on_updated_count);
+}
+
+fn co_shell_transform_ref(sh: &CoShell, editor: CoShellEditor) -> CoShell {
+    let sh2: CoShell = co_shell_with_editor(sh, editor);
+    return co_shell_reload_ref(&sh2);
+}
+
+fn co_apply_shell_ref(sh: &CoShell) -> CoShell {
+    return co_shell_transform_ref(sh, CoShellEditor::CoShellApply);
+}
+
+fn co_shell_set_entries_ref(sh: &CoShell, entries: &Vec<CoEntry>) -> CoShell {
+    return co_shell_rebuild(co_clone_opt_str(&sh.shell), co_clone_shell_editors(&sh.editors), co_clone_entries(entries), sh.on_updated_count);
+}
+
+// ---- Tool_output face ----
+
+enum CoToolEditor {
+    CoToolApply,
+    CoToolSet(Option<i64>, Option<i64>),
+}
+
+struct CoToolOutput {
+    max_lines: i64,
+    max_bytes: i64,
+    editors: Vec<CoToolEditor>,
+    loaded: Vec<CoEntry>,
+}
+
+fn co_tool_editors_push(out: Vec<CoToolEditor>, editor: &CoToolEditor) -> Vec<CoToolEditor> {
+    let e: CoToolEditor = match editor {
+        CoToolEditor::CoToolApply => { CoToolEditor::CoToolApply },
+        CoToolEditor::CoToolSet(max_lines, max_bytes) => { CoToolEditor::CoToolSet(max_lines, max_bytes) },
+    };
+    out.push(e);
+    return out;
+}
+
+fn co_clone_tool_editors(editors: &Vec<CoToolEditor>) -> Vec<CoToolEditor> {
+    let out: Vec<CoToolEditor> = Vec::new();
+    let i: u64 = 0;
+    while i < editors.len() {
+        out = co_tool_editors_push(out, &editors[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn co_tool_create_ref(loaded: &Vec<CoEntry>) -> CoToolOutput {
+    return CoToolOutput { max_lines: 2000, max_bytes: 51200, editors: Vec::new(), loaded: co_clone_entries(loaded) };
+}
+
+fn co_tool_rebuild(max_lines: i64, max_bytes: i64, editors: Vec<CoToolEditor>, loaded: Vec<CoEntry>) -> CoToolOutput {
+    return CoToolOutput { max_lines: max_lines, max_bytes: max_bytes, editors: editors, loaded: loaded };
+}
+
+struct CoToolCell {
+    max_lines: i64,
+    max_bytes: i64,
+}
+
+fn co_tool_cell_field(cell: CoToolCell, configured: &JsonE, is_lines: bool) -> CoToolCell {
+    let key: Str = co_lit("max_bytes");
+    if is_lines { key = co_lit("max_lines"); };
+    match co_find(configured, key) {
+        Some(v) => {
+            match co_as_int(&v) {
+                Some(n) => {
+                    if is_lines { cell.max_lines = n; } else { cell.max_bytes = n; };
+                },
+                None => {},
+            };
+        },
+        None => {},
+    };
+    return cell;
+}
+
+fn co_tool_cell_apply2(cell: CoToolCell, configured: &JsonE) -> CoToolCell {
+    cell = co_tool_cell_field(cell, configured, true);
+    return co_tool_cell_field(cell, configured, false);
+}
+
+fn co_tool_cell_apply(cell: CoToolCell, tool: &CoToolOutput) -> CoToolCell {
+    return match co_latest_extra(&tool.loaded, co_lit("tool_output")) {
+        Some(configured) => { co_tool_cell_apply2(cell, &configured) },
+        None => { cell },
+    };
+}
+
+fn co_tool_cell_set(cell: CoToolCell, max_lines: &Option<i64>, max_bytes: &Option<i64>) -> CoToolCell {
+    match max_lines { Some(n) => { cell.max_lines = n; }, None => {} };
+    match max_bytes { Some(n) => { cell.max_bytes = n; }, None => {} };
+    return cell;
+}
+
+fn co_tool_cell_step(cell: CoToolCell, tool: &CoToolOutput, editor: &CoToolEditor) -> CoToolCell {
+    return match editor {
+        CoToolEditor::CoToolApply => { co_tool_cell_apply(cell, tool) },
+        CoToolEditor::CoToolSet(max_lines, max_bytes) => { co_tool_cell_set(cell, &max_lines, &max_bytes) },
+    };
+}
+
+fn co_tool_cell(tool: &CoToolOutput) -> CoToolCell {
+    let cell: CoToolCell = CoToolCell { max_lines: 2000, max_bytes: 51200 };
+    let i: u64 = 0;
+    while i < tool.editors.len() {
+        cell = co_tool_cell_step(cell, tool, &tool.editors[i]);
+        i = i + 1;
+    }
+    return cell;
+}
+
+fn co_tool_reload_ref(tool: &CoToolOutput) -> CoToolOutput {
+    let cell: CoToolCell = co_tool_cell(tool);
+    return co_tool_rebuild(cell.max_lines, cell.max_bytes, co_clone_tool_editors(&tool.editors), co_clone_entries(&tool.loaded));
+}
+
+fn co_tool_with_editor(tool: &CoToolOutput, editor: CoToolEditor) -> CoToolOutput {
+    let editors: Vec<CoToolEditor> = co_tool_editors_push(co_clone_tool_editors(&tool.editors), &editor);
+    return co_tool_rebuild(tool.max_lines, tool.max_bytes, editors, co_clone_entries(&tool.loaded));
+}
+
+fn co_tool_transform_ref(tool: &CoToolOutput, editor: CoToolEditor) -> CoToolOutput {
+    let tool2: CoToolOutput = co_tool_with_editor(tool, editor);
+    return co_tool_reload_ref(&tool2);
+}
+
+fn co_apply_tool_output_ref(tool: &CoToolOutput) -> CoToolOutput {
+    return co_tool_transform_ref(tool, CoToolEditor::CoToolApply);
+}
+
+fn co_tool_set_entries_ref(tool: &CoToolOutput, entries: &Vec<CoEntry>) -> CoToolOutput {
+    return co_tool_rebuild(tool.max_lines, tool.max_bytes, co_clone_tool_editors(&tool.editors), co_clone_entries(entries));
+}
+
+// ---- Snapshot face ----
+
+enum CoSnapEditor {
+    CoSnapApply,
+    CoSnapSet(bool),
+}
+
+struct CoSnapshot {
+    enabled: bool,
+    local: bool,
+    vcs_git: bool,
+    editors: Vec<CoSnapEditor>,
+    loaded: Vec<CoEntry>,
+}
+
+fn co_snap_editors_push(out: Vec<CoSnapEditor>, editor: &CoSnapEditor) -> Vec<CoSnapEditor> {
+    let e: CoSnapEditor = match editor {
+        CoSnapEditor::CoSnapApply => { CoSnapEditor::CoSnapApply },
+        CoSnapEditor::CoSnapSet(value) => { CoSnapEditor::CoSnapSet(value) },
+    };
+    out.push(e);
+    return out;
+}
+
+fn co_clone_snap_editors(editors: &Vec<CoSnapEditor>) -> Vec<CoSnapEditor> {
+    let out: Vec<CoSnapEditor> = Vec::new();
+    let i: u64 = 0;
+    while i < editors.len() {
+        out = co_snap_editors_push(out, &editors[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn co_snapshot_create_ref(local: bool, vcs_git: bool, loaded: &Vec<CoEntry>) -> CoSnapshot {
+    return CoSnapshot { enabled: true, local: local, vcs_git: vcs_git, editors: Vec::new(), loaded: co_clone_entries(loaded) };
+}
+
+fn co_snapshot_rebuild(enabled: bool, local: bool, vcs_git: bool, editors: Vec<CoSnapEditor>, loaded: Vec<CoEntry>) -> CoSnapshot {
+    return CoSnapshot { enabled: enabled, local: local, vcs_git: vcs_git, editors: editors, loaded: loaded };
+}
+
+fn co_snap_cell_step(cell: bool, snap: &CoSnapshot, editor: &CoSnapEditor) -> bool {
+    return match editor {
+        CoSnapEditor::CoSnapApply => {
+            match co_latest_snapshots(&snap.loaded) {
+                Some(configured) => { configured },
+                None => { cell },
+            }
+        },
+        CoSnapEditor::CoSnapSet(value) => { value },
+    };
+}
+
+fn co_snap_cell(snap: &CoSnapshot) -> bool {
+    let cell: bool = true;
+    let i: u64 = 0;
+    while i < snap.editors.len() {
+        cell = co_snap_cell_step(cell, snap, &snap.editors[i]);
+        i = i + 1;
+    }
+    return cell;
+}
+
+fn co_snapshot_reload_ref(snap: &CoSnapshot) -> CoSnapshot {
+    return co_snapshot_rebuild(co_snap_cell(snap), snap.local, snap.vcs_git, co_clone_snap_editors(&snap.editors), co_clone_entries(&snap.loaded));
+}
+
+fn co_snapshot_with_editor(snap: &CoSnapshot, editor: CoSnapEditor) -> CoSnapshot {
+    let editors: Vec<CoSnapEditor> = co_snap_editors_push(co_clone_snap_editors(&snap.editors), &editor);
+    return co_snapshot_rebuild(snap.enabled, snap.local, snap.vcs_git, editors, co_clone_entries(&snap.loaded));
+}
+
+fn co_snapshot_transform_ref(snap: &CoSnapshot, editor: CoSnapEditor) -> CoSnapshot {
+    let snap2: CoSnapshot = co_snapshot_with_editor(snap, editor);
+    return co_snapshot_reload_ref(&snap2);
+}
+
+fn co_apply_snapshot_ref(snap: &CoSnapshot) -> CoSnapshot {
+    return co_snapshot_transform_ref(snap, CoSnapEditor::CoSnapApply);
+}
+
+fn co_snapshot_enabled(snap: &CoSnapshot) -> bool {
+    return snap.local && snap.vcs_git && snap.enabled;
+}
+
+fn co_snapshot_set_entries_ref(snap: &CoSnapshot, entries: &Vec<CoEntry>) -> CoSnapshot {
+    return co_snapshot_rebuild(snap.enabled, snap.local, snap.vcs_git, co_clone_snap_editors(&snap.editors), co_clone_entries(entries));
+}
+
+// ---- Websearch ----
+
+enum CoWsSelection {
+    CoWsDisabled,
+    CoWsRandom,
+    CoWsProvider(Str),
+}
+
+enum CoWsEditor {
+    CoWsApply,
+    CoWsSetSelection(Option<CoWsSelection>),
+    CoWsAddProvider(Str, Str),
+    CoWsClearProviders,
+}
+
+struct CoWsPair {
+    id: Str,
+    name: Str,
+}
+
+struct CoWebsearch {
+    providers: Vec<CoWsPair>,
+    selection: Option<CoWsSelection>,
+    editors: Vec<CoWsEditor>,
+    stored: Option<CoWsSelection>,
+    loaded: Vec<CoEntry>,
+}
+
+fn co_ws_editors_push(out: Vec<CoWsEditor>, editor: &CoWsEditor) -> Vec<CoWsEditor> {
+    let e: CoWsEditor = match editor {
+        CoWsEditor::CoWsApply => { CoWsEditor::CoWsApply },
+        CoWsEditor::CoWsSetSelection(selection) => { CoWsEditor::CoWsSetSelection(co_ws_clone_selection(&selection)) },
+        CoWsEditor::CoWsAddProvider(id, name) => { CoWsEditor::CoWsAddProvider(id, name) },
+        CoWsEditor::CoWsClearProviders => { CoWsEditor::CoWsClearProviders },
+    };
+    out.push(e);
+    return out;
+}
+
+fn co_clone_ws_editors(editors: &Vec<CoWsEditor>) -> Vec<CoWsEditor> {
+    let out: Vec<CoWsEditor> = Vec::new();
+    let i: u64 = 0;
+    while i < editors.len() {
+        out = co_ws_editors_push(out, &editors[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn co_ws_rebuild(providers: Vec<CoWsPair>, selection: Option<CoWsSelection>, editors: &Vec<CoWsEditor>, stored: Option<CoWsSelection>, loaded: &Vec<CoEntry>) -> CoWebsearch {
+    return CoWebsearch { providers: providers, selection: selection, editors: co_clone_ws_editors(editors), stored: stored, loaded: co_clone_entries(loaded) };
+}
+
+fn co_ws_create_ref(loaded: &Vec<CoEntry>, stored: &Option<CoWsSelection>) -> CoWebsearch {
+    return CoWebsearch { providers: Vec::new(), selection: None, editors: Vec::new(), stored: co_ws_clone_selection(stored), loaded: co_clone_entries(loaded) };
+}
+
+fn co_ws_mem_assoc(providers: &Vec<CoWsPair>, id: Str) -> bool {
+    let found: bool = false;
+    let i: u64 = 0;
+    while !found && i < providers.len() {
+        if str_equal(providers[i].id, id) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn co_ws_providers_push(out: Vec<CoWsPair>, id: Str, name: Str) -> Vec<CoWsPair> {
+    out.push(CoWsPair { id: id, name: name });
+    return out;
+}
+
+fn co_ws_clone_providers(providers: &Vec<CoWsPair>) -> Vec<CoWsPair> {
+    let out: Vec<CoWsPair> = Vec::new();
+    let i: u64 = 0;
+    while i < providers.len() {
+        out = co_ws_providers_push(out, providers[i].id, providers[i].name);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn co_ws_config_disabled(configured: &JsonE) -> bool {
+    return match co_clone_json(configured) {
+        JsonE::Bool(b) => { !b },
+        _ => { false },
+    };
+}
+
+fn co_ws_provider_selection(configured: &JsonE, fallback: Option<CoWsSelection>) -> Option<CoWsSelection> {
+    return match co_find(configured, co_lit("provider")) {
+        Some(v) => {
+            match co_as_string(&v) {
+                Some(provider) => {
+                    if str_equal(provider, co_lit("random")) {
+                        Some(CoWsSelection::CoWsRandom)
+                    } else {
+                        Some(CoWsSelection::CoWsProvider(provider))
+                    }
+                },
+                None => { fallback },
+            }
+        },
+        None => { fallback },
+    };
+}
+
+fn co_ws_apply_selection(ws: &CoWebsearch) -> Option<CoWsSelection> {
+    return match co_latest_extra(&ws.loaded, co_lit("websearch")) {
+        Some(configured) => {
+            if co_ws_config_disabled(&configured) {
+                Some(CoWsSelection::CoWsDisabled)
+            } else {
+                co_ws_provider_selection(&configured, co_ws_clone_selection(&ws.selection))
+            }
+        },
+        None => { co_ws_clone_selection(&ws.selection) },
+    };
+}
+
+fn co_ws_add_provider(providers: &Vec<CoWsPair>, id: Str, name: Str) -> Vec<CoWsPair> {
+    if co_ws_mem_assoc(providers, id) {
+        return co_ws_clone_providers(providers);
+    };
+    return co_ws_providers_push(co_ws_clone_providers(providers), id, name);
+}
+
+fn co_ws_apply_apply(ws: &CoWebsearch) -> CoWebsearch {
+    return co_ws_rebuild(co_ws_clone_providers(&ws.providers), co_ws_apply_selection(ws), &ws.editors, co_ws_clone_selection(&ws.stored), &ws.loaded);
+}
+
+fn co_ws_apply_set(ws: &CoWebsearch, selection: &Option<CoWsSelection>) -> CoWebsearch {
+    return co_ws_rebuild(co_ws_clone_providers(&ws.providers), co_ws_clone_selection(selection), &ws.editors, co_ws_clone_selection(&ws.stored), &ws.loaded);
+}
+
+fn co_ws_apply_add(ws: &CoWebsearch, id: Str, name: Str) -> CoWebsearch {
+    return co_ws_rebuild(co_ws_add_provider(&ws.providers, id, name), co_ws_clone_selection(&ws.selection), &ws.editors, co_ws_clone_selection(&ws.stored), &ws.loaded);
+}
+
+fn co_ws_apply_clear(ws: &CoWebsearch) -> CoWebsearch {
+    return co_ws_rebuild(Vec::new(), co_ws_clone_selection(&ws.selection), &ws.editors, co_ws_clone_selection(&ws.stored), &ws.loaded);
+}
+
+fn co_ws_apply_editor_ref(ws: &CoWebsearch, editor: &CoWsEditor) -> CoWebsearch {
+    return match editor {
+        CoWsEditor::CoWsApply => { co_ws_apply_apply(ws) },
+        CoWsEditor::CoWsSetSelection(selection) => { co_ws_apply_set(ws, &selection) },
+        CoWsEditor::CoWsAddProvider(id, name) => { co_ws_apply_add(ws, id, name) },
+        CoWsEditor::CoWsClearProviders => { co_ws_apply_clear(ws) },
+    };
+}
+
+// websearch_reload: providers are saved and restored around the
+// editor replay (editor provider mutations are discarded).
+fn co_ws_replay(cur: CoWebsearch, ws: &CoWebsearch) -> CoWebsearch {
+    let i: u64 = 0;
+    while i < ws.editors.len() {
+        cur = co_ws_apply_editor_ref(&cur, &ws.editors[i]);
+        i = i + 1;
+    }
+    return cur;
+}
+
+fn co_ws_reload_ref(ws: &CoWebsearch) -> CoWebsearch {
+    let saved: Vec<CoWsPair> = co_ws_clone_providers(&ws.providers);
+    let cur: CoWebsearch = co_ws_rebuild(co_ws_clone_providers(&ws.providers), None, &ws.editors, co_ws_clone_selection(&ws.stored), &ws.loaded);
+    cur = co_ws_replay(cur, ws);
+    return co_ws_rebuild(saved, co_ws_clone_selection(&cur.selection), &cur.editors, co_ws_clone_selection(&cur.stored), &cur.loaded);
+}
+
+fn co_ws_with_editor(ws: &CoWebsearch, editor: CoWsEditor) -> CoWebsearch {
+    let editors: Vec<CoWsEditor> = co_ws_editors_push(co_clone_ws_editors(&ws.editors), &editor);
+    return co_ws_rebuild(co_ws_clone_providers(&ws.providers), co_ws_clone_selection(&ws.selection), &editors, co_ws_clone_selection(&ws.stored), &ws.loaded);
+}
+
+fn co_ws_transform_ref(ws: &CoWebsearch, editor: CoWsEditor) -> CoWebsearch {
+    let ws2: CoWebsearch = co_ws_with_editor(ws, editor);
+    return co_ws_reload_ref(&ws2);
+}
+
+fn co_apply_websearch_ref(ws: &CoWebsearch) -> CoWebsearch {
+    return co_ws_transform_ref(ws, CoWsEditor::CoWsApply);
+}
+
+// websearch_add: direct add, no reload.
+fn co_ws_add_ref(ws: &CoWebsearch, id: Str, name: Str) -> CoWebsearch {
+    return co_ws_rebuild(co_ws_add_provider(&ws.providers, id, name), co_ws_clone_selection(&ws.selection), &ws.editors, co_ws_clone_selection(&ws.stored), &ws.loaded);
+}
+
+// String.compare: byte lexicographic, shorter first on prefix.
+fn co_str_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let result: i64 = 0;
+    let i: u64 = 0;
+    while result == 0 && i < n {
+        let x: i64 = str_byte(a, i);
+        let y: i64 = str_byte(b, i);
+        if x < y { result = -1; };
+        if x > y { result = 1; };
+        i = i + 1;
+    }
+    if result != 0 { return result; };
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+// websearch_providers: stable sort by name.
+fn co_ws_providers(ws: &CoWebsearch) -> Vec<CoWsPair> {
+    let out: Vec<CoWsPair> = co_ws_clone_providers(&ws.providers);
+    let i: u64 = 1;
+    while i < out.len() {
+        let item: CoWsPair = CoWsPair { id: out[i].id, name: out[i].name };
+        let j: u64 = i;
+        while j > 0 && co_str_compare(out[j - 1].name, item.name) > 0 {
+            out[j] = CoWsPair { id: out[j - 1].id, name: out[j - 1].name };
+            j = j - 1;
+        }
+        out[j] = item;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn co_ws_clone_selection(selection: &Option<CoWsSelection>) -> Option<CoWsSelection> {
+    return match selection {
+        Some(sel) => {
+            match sel {
+                CoWsSelection::CoWsDisabled => { Some(CoWsSelection::CoWsDisabled) },
+                CoWsSelection::CoWsRandom => { Some(CoWsSelection::CoWsRandom) },
+                CoWsSelection::CoWsProvider(id) => { Some(CoWsSelection::CoWsProvider(id)) },
+            }
+        },
+        None => { None },
+    };
+}
+
+// websearch_selection: explicit Disabled/Random win; a Provider
+// must still be registered; otherwise the stored selection.
+fn co_ws_selection(ws: &CoWebsearch) -> Option<CoWsSelection> {
+    return match co_ws_clone_selection(&ws.selection) {
+        Some(sel) => {
+            match sel {
+                CoWsSelection::CoWsDisabled => { Some(CoWsSelection::CoWsDisabled) },
+                CoWsSelection::CoWsRandom => { Some(CoWsSelection::CoWsRandom) },
+                CoWsSelection::CoWsProvider(id) => {
+                    if co_ws_mem_assoc(&ws.providers, id) {
+                        Some(CoWsSelection::CoWsProvider(id))
+                    } else {
+                        co_ws_clone_selection(&ws.stored)
+                    }
+                },
+            }
+        },
+        None => { co_ws_clone_selection(&ws.stored) },
+    };
+}
+
+// websearch_default.
+fn co_ws_default(ws: &CoWebsearch) -> Result<Option<CoWsPair>, Str> {
+    return match co_ws_selection(ws) {
+        Some(sel) => {
+            match sel {
+                CoWsSelection::CoWsDisabled => { Err(co_lit("WebSearch.Disabled")) },
+                CoWsSelection::CoWsRandom => {
+                    if ws.providers.len() > 0 {
+                        Ok(Some(CoWsPair { id: ws.providers[0].id, name: ws.providers[0].name }))
+                    } else {
+                        Ok(None)
+                    }
+                },
+                CoWsSelection::CoWsProvider(id) => {
+                    let found: Option<CoWsPair> = None;
+                    let i: u64 = 0;
+                    while i < ws.providers.len() {
+                        if str_equal(ws.providers[i].id, id) {
+                            found = Some(CoWsPair { id: ws.providers[i].id, name: ws.providers[i].name });
+                            i = ws.providers.len();
+                        } else {
+                            i = i + 1;
+                        };
+                    }
+                    Ok(found)
+                },
+            }
+        },
+        None => { Ok(None) },
+    };
+}
+
+fn co_ws_available(ws: &CoWebsearch) -> bool {
+    let disabled: bool = match co_ws_selection(ws) {
+        Some(sel) => {
+            match sel {
+                CoWsSelection::CoWsDisabled => { true },
+                _ => { false },
+            }
+        },
+        None => { false },
+    };
+    return ws.providers.len() > 0 && !disabled;
+}
+
+fn co_ws_set_entries_ref(ws: &CoWebsearch, entries: &Vec<CoEntry>) -> CoWebsearch {
+    return co_ws_rebuild(co_ws_clone_providers(&ws.providers), co_ws_clone_selection(&ws.selection), &ws.editors, co_ws_clone_selection(&ws.stored), entries);
+}
+
+fn co_ws_set_stored_ref(ws: &CoWebsearch, stored: &Option<CoWsSelection>) -> CoWebsearch {
+    return co_ws_rebuild(co_ws_clone_providers(&ws.providers), co_ws_clone_selection(&ws.selection), &ws.editors, co_ws_clone_selection(stored), &ws.loaded);
+}
+
+// ---- apply_image / apply_compaction ----
+
+struct CoImageLimits {
+    auto_resize: Option<bool>,
+    max_width: Option<i64>,
+    max_height: Option<i64>,
+    max_base64_bytes: Option<i64>,
+}
+
+fn co_image_create() -> CoImageLimits {
+    return CoImageLimits { auto_resize: None, max_width: None, max_height: None, max_base64_bytes: None };
+}
+
+// Field present assigns the as_* result (possibly None, which
+// resets the limit); field absent leaves the limit unchanged.
+fn co_apply_image(limits: CoImageLimits, entries: &Vec<CoEntry>) -> CoImageLimits {
+    let indices: Vec<i64> = co_layers_indices(entries, co_lit("media"));
+    let k: u64 = 0;
+    while k < indices.len() {
+        match co_entry_extra(&entries[indices[k] as u64], co_lit("media")) {
+            Some(media) => {
+                match co_find(&media, co_lit("image")) {
+                    Some(configured) => {
+                        match co_find(&configured, co_lit("auto_resize")) {
+                            Some(v) => { limits.auto_resize = co_as_bool(&v); },
+                            None => {},
+                        };
+                        match co_find(&configured, co_lit("max_width")) {
+                            Some(v) => { limits.max_width = co_as_int(&v); },
+                            None => {},
+                        };
+                        match co_find(&configured, co_lit("max_height")) {
+                            Some(v) => { limits.max_height = co_as_int(&v); },
+                            None => {},
+                        };
+                        match co_find(&configured, co_lit("max_base64_bytes")) {
+                            Some(v) => { limits.max_base64_bytes = co_as_int(&v); },
+                            None => {},
+                        };
+                    },
+                    None => {},
+                };
+            },
+            None => {},
+        };
+        k = k + 1;
+    }
+    return limits;
+}
+
+struct CoCompaction {
+    auto: Option<bool>,
+    background: Option<bool>,
+    buffer: Option<i64>,
+    keep: Option<i64>,
+}
+
+fn co_compaction_create() -> CoCompaction {
+    return CoCompaction { auto: None, background: None, buffer: None, keep: None };
+}
+
+fn co_apply_compaction(settings: CoCompaction, entries: &Vec<CoEntry>) -> CoCompaction {
+    let indices: Vec<i64> = co_layers_indices(entries, co_lit("compaction"));
+    let k: u64 = 0;
+    while k < indices.len() {
+        match co_entry_extra(&entries[indices[k] as u64], co_lit("compaction")) {
+            Some(configured) => {
+                match co_find(&configured, co_lit("auto")) {
+                    Some(v) => { settings.auto = co_as_bool(&v); },
+                    None => {},
+                };
+                match co_find(&configured, co_lit("background")) {
+                    Some(v) => { settings.background = co_as_bool(&v); },
+                    None => {},
+                };
+                match co_find(&configured, co_lit("buffer")) {
+                    Some(v) => { settings.buffer = co_as_int(&v); },
+                    None => {},
+                };
+                match co_find(&configured, co_lit("keep")) {
+                    Some(keep) => {
+                        match co_find(&keep, co_lit("tokens")) {
+                            Some(v) => { settings.keep = co_as_int(&v); },
+                            None => {},
+                        };
+                    },
+                    None => {},
+                };
+            },
+            None => {},
+        };
+        k = k + 1;
+    }
+    return settings;
+}
+
+// ---- apply_location_watcher / apply_worktree (traces) ----
+
+// Returns one string list per ignore call, in entry order.
+fn co_apply_location_watcher(entries: &Vec<CoEntry>) -> Vec<Vec<Str>> {
+    let trace: Vec<Vec<Str>> = Vec::new();
+    let i: u64 = 0;
+    while i < entries.len() {
+        match co_entry_extra(&entries[i], co_lit("watcher")) {
+            Some(watcher) => {
+                match co_find(&watcher, co_lit("ignore")) {
+                    Some(ignore_v) => {
+                        match ignore_v {
+                            JsonE::Arr(items) => {
+                                let filtered: Vec<Str> = Vec::new();
+                                let j: u64 = 0;
+                                while j < items.len() {
+                                    match co_as_string(&items[j]) {
+                                        Some(text) => { filtered.push(text); },
+                                        None => {},
+                                    };
+                                    j = j + 1;
+                                }
+                                trace.push(filtered);
+                            },
+                            _ => {},
+                        };
+                    },
+                    None => {},
+                };
+            },
+            None => {},
+        };
+        i = i + 1;
+    }
+    return trace;
+}
+
+fn co_is_relative(path: Str) -> bool {
+    return path.len == 0 || str_byte(path, 0) != 47;
+}
+
+// Returns the configure calls in entry order.
+fn co_apply_worktree(entries: &Vec<CoEntry>, home: Str, project_canonical: Str) -> Vec<Str> {
+    let trace: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < entries.len() {
+        match co_entry_extra(&entries[i], co_lit("worktree")) {
+            Some(worktree) => {
+                match co_find(&worktree, co_lit("directory")) {
+                    Some(v) => {
+                        match co_as_string(&v) {
+                            Some(directory) => {
+                                let resolved: Str = directory;
+                                if directory.len >= 2 && str_equal(str_sub(directory, 0, 2), co_lit("~/")) {
+                                    resolved = filename_concat(home, str_sub(directory, 2, directory.len - 2));
+                                } else if co_is_relative(directory) {
+                                    resolved = filename_concat(project_canonical, directory);
+                                };
+                                trace.push(resolved);
+                            },
+                            None => {},
+                        };
+                    },
+                    None => {},
+                };
+            },
+            None => {},
+        };
+        i = i + 1;
+    }
+    return trace;
+}

@@ -1,0 +1,4 @@
+name = "config_observers"
+deps = ["str_util", "json", "filename_util"]
+entry = "src/config_observers.sla"
+oracle = "lib/config_observers.ml (+ lib/json.ml, lib/config.ml, lib/shell_select.ml, lib/tool_output.ml, lib/snapshot.ml)"

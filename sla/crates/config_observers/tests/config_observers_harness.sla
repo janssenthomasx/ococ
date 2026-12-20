@@ -1,0 +1,1256 @@
+@import "../src/config_observers.sla"
+
+fn line(label: Str, value: Str) {
+    str_println(str_cat(str_cat(label, co_lit("=")), value));
+}
+
+fn i64_s(n: i64) -> Str {
+    let neg: bool = n < 0;
+    let v: u64 = n as u64;
+    if neg { v = (0 - n) as u64; };
+    let digits: Vec<u8> = Vec::new();
+    if v == 0 { digits.push(48); };
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: u64 = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i]);
+    }
+    return str_from_vec(out);
+}
+
+fn bool_s(b: bool) -> Str {
+    if b { return co_lit("true"); };
+    return co_lit("false");
+}
+
+fn opt_str_s(v: Option<Str>) -> Str {
+    return match v {
+        Some(text) => { str_cat(str_cat(co_lit("["), text), co_lit("]")) },
+        None => { co_lit("none") },
+    };
+}
+
+fn opt_bool_s(v: Option<bool>) -> Str {
+    return match v {
+        Some(b) => { bool_s(b) },
+        None => { co_lit("none") },
+    };
+}
+
+fn opt_i64_s(v: Option<i64>) -> Str {
+    return match v {
+        Some(n) => { i64_s(n) },
+        None => { co_lit("none") },
+    };
+}
+
+// Compact JSON text for canonical lines (test values are
+// escape-free, so this matches Json.to_string).
+fn json_text(value: &JsonE) -> Str {
+    return match value {
+        JsonE::Null => { co_lit("null") },
+        JsonE::Bool(b) => { bool_s(b) },
+        JsonE::Number(raw) => { raw },
+        JsonE::Text(text) => { str_cat(str_cat(co_lit("\""), text), co_lit("\"")) },
+        JsonE::Arr(items) => {
+            let out: Str = co_lit("[");
+            let i: u64 = 0;
+            while i < items.len() {
+                if i > 0 { out = str_cat(out, co_lit(",")); };
+                out = str_cat(out, json_text(&items[i]));
+                i = i + 1;
+            }
+            str_cat(out, co_lit("]"))
+        },
+        JsonE::Obj(fields) => {
+            let out: Str = co_lit("{");
+            let i: u64 = 0;
+            while i < fields.len() {
+                if i > 0 { out = str_cat(out, co_lit(",")); };
+                out = str_cat(out, co_lit("\""));
+                out = str_cat(out, fields[i].key);
+                out = str_cat(out, co_lit("\":"));
+                out = str_cat(out, json_text(&fields[i].value));
+                i = i + 1;
+            }
+            str_cat(out, co_lit("}"))
+        },
+    };
+}
+
+fn opt_json_s(v: Option<JsonE>) -> Str {
+    return match v {
+        Some(value) => { json_text(&value) },
+        None => { co_lit("none") },
+    };
+}
+
+fn fields_push_step(out: Vec<JsonEPair>, key: string, value: &JsonE) -> Vec<JsonEPair> {
+    out.push(JsonEPair { key: co_lit(key), value: co_clone_json(value) });
+    return out;
+}
+
+fn entries_push_step(out: Vec<CoEntry>, entry: &CoEntry) -> Vec<CoEntry> {
+    return co_entries_push(out, entry);
+}
+
+fn script_push_step(out: Vec<Vec<CoEntry>>, entries: &Vec<CoEntry>) -> Vec<Vec<CoEntry>> {
+    return co_script_push(out, entries);
+}
+
+fn strs_push_step(out: Vec<Str>, s: Str) -> Vec<Str> {
+    out.push(s);
+    return out;
+}
+
+fn str_script_push_step(out: Vec<Vec<Str>>, strs: &Vec<Str>) -> Vec<Vec<Str>> {
+    out.push(co_clone_strs(strs));
+    return out;
+}
+
+fn extra1_ref(key: string, value: &JsonE) -> JsonE {
+    let fields: Vec<JsonEPair> = Vec::new();
+    return JsonE::Obj(fields_push_step(fields, key, value));
+}
+
+fn cfg(shell: Option<Str>, snapshots: Option<bool>, extra: JsonE) -> CoConfig {
+    return CoConfig { shell: shell, snapshots: snapshots, extra: extra };
+}
+
+fn no_extra() -> JsonE {
+    return JsonE::Obj(Vec::new());
+}
+
+fn extra1(key: string, value: JsonE) -> JsonE {
+    return extra1_ref(key, &value);
+}
+
+fn extra2(k1: string, v1: JsonE, k2: string, v2: JsonE) -> JsonE {
+    let fields: Vec<JsonEPair> = Vec::new();
+    fields = fields_push_step(fields, k1, &v1);
+    return JsonE::Obj(fields_push_step(fields, k2, &v2));
+}
+
+fn jnum(raw: string) -> JsonE {
+    return JsonE::Number(co_lit(raw));
+}
+
+fn co_jstr(text: string) -> JsonE {
+    return JsonE::Text(co_lit(text));
+}
+
+fn jbool(b: bool) -> JsonE {
+    return JsonE::Bool(b);
+}
+
+fn jobj1(k1: string, v1: JsonE) -> JsonE {
+    let fields: Vec<JsonEPair> = Vec::new();
+    return JsonE::Obj(fields_push_step(fields, k1, &v1));
+}
+
+fn jobj2(k1: string, v1: JsonE, k2: string, v2: JsonE) -> JsonE {
+    let fields: Vec<JsonEPair> = Vec::new();
+    fields = fields_push_step(fields, k1, &v1);
+    return JsonE::Obj(fields_push_step(fields, k2, &v2));
+}
+
+fn jobj3(k1: string, v1: JsonE, k2: string, v2: JsonE, k3: string, v3: JsonE) -> JsonE {
+    let fields: Vec<JsonEPair> = Vec::new();
+    fields = fields_push_step(fields, k1, &v1);
+    fields = fields_push_step(fields, k2, &v2);
+    return JsonE::Obj(fields_push_step(fields, k3, &v3));
+}
+
+fn entries1(e1: CoEntry) -> Vec<CoEntry> {
+    let out: Vec<CoEntry> = Vec::new();
+    return entries_push_step(out, &e1);
+}
+
+fn entries2(e1: CoEntry, e2: CoEntry) -> Vec<CoEntry> {
+    let out: Vec<CoEntry> = Vec::new();
+    out = entries_push_step(out, &e1);
+    return entries_push_step(out, &e2);
+}
+
+fn entries3(e1: CoEntry, e2: CoEntry, e3: CoEntry) -> Vec<CoEntry> {
+    let out: Vec<CoEntry> = Vec::new();
+    out = entries_push_step(out, &e1);
+    out = entries_push_step(out, &e2);
+    return entries_push_step(out, &e3);
+}
+
+fn indices_s(indices: &Vec<i64>) -> Str {
+    let out: Str = co_lit("");
+    let i: u64 = 0;
+    while i < indices.len() {
+        if i > 0 { out = str_cat(out, co_lit(",")); };
+        out = str_cat(out, i64_s(indices[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn strs_s(items: &Vec<Str>) -> Str {
+    let out: Str = co_lit("[");
+    let i: u64 = 0;
+    while i < items.len() {
+        if i > 0 { out = str_cat(out, co_lit(",")); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return str_cat(out, co_lit("]"));
+}
+
+fn main() {
+    s01();
+}
+
+fn s01() -> i64 {
+    let entries: Vec<CoEntry> = Vec::new();
+    let push_tmp1: CoEntry = co_entry_document(cfg(Some(co_lit("a")), None, no_extra()));
+    entries = entries_push_step(entries, &push_tmp1);
+    let push_tmp2: CoEntry = co_entry_directory(co_lit("/x"));
+    entries = entries_push_step(entries, &push_tmp2);
+    let push_tmp3: CoEntry = co_entry_document(cfg(None, None, no_extra()));
+    entries = entries_push_step(entries, &push_tmp3);
+    let push_tmp4: CoEntry = co_entry_integration(cfg(Some(co_lit("b")), None, no_extra()));
+    entries = entries_push_step(entries, &push_tmp4);
+    line(co_lit("l01"), opt_str_s(co_latest_shell(&entries)));
+    let entries2v: Vec<CoEntry> = entries2(co_entry_document(cfg(None, None, no_extra())), co_entry_directory(co_lit("/x")));
+    line(co_lit("l02"), opt_str_s(co_latest_shell(&entries2v)));
+    let entries3v: Vec<CoEntry> = entries2(co_entry_document(cfg(None, Some(true), no_extra())), co_entry_document(cfg(None, Some(false), no_extra())));
+    line(co_lit("l03"), opt_bool_s(co_latest_snapshots(&entries3v)));
+    return s02(0);
+}
+
+fn s02(_t: i64) -> i64 {
+    let entries: Vec<CoEntry> = entries2(co_entry_document(cfg(None, Some(false), no_extra())), co_entry_document(cfg(None, None, no_extra())));
+    line(co_lit("l04"), opt_bool_s(co_latest_snapshots(&entries)));
+    let entries2v: Vec<CoEntry> = Vec::new();
+    let push_tmp5: CoEntry = co_entry_document(cfg(None, None, extra1("k", jnum("1"))));
+    entries2v = entries_push_step(entries2v, &push_tmp5);
+    let push_tmp6: CoEntry = co_entry_directory(co_lit("/x"));
+    entries2v = entries_push_step(entries2v, &push_tmp6);
+    let push_tmp7: CoEntry = co_entry_integration(cfg(None, None, extra1("k", jnum("2"))));
+    entries2v = entries_push_step(entries2v, &push_tmp7);
+    let push_tmp8: CoEntry = co_entry_document(cfg(None, None, extra1("other", jnum("9"))));
+    entries2v = entries_push_step(entries2v, &push_tmp8);
+    line(co_lit("l05"), opt_json_s(co_latest_extra(&entries2v, co_lit("k"))));
+    let dup: Vec<CoEntry> = entries1(co_entry_document(cfg(None, None, extra2("k", jnum("1"), "k", jnum("2")))));
+    line(co_lit("l06"), opt_json_s(co_latest_extra(&dup, co_lit("k"))));
+    return s03(0, true);
+}
+
+fn s03(_t: i64, _b: bool) -> i64 {
+    let entries: Vec<CoEntry> = Vec::new();
+    let push_tmp9: CoEntry = co_entry_integration(cfg(None, None, extra1("media", jobj1("image", jobj1("max_width", jnum("100"))))));
+    entries = entries_push_step(entries, &push_tmp9);
+    let push_tmp10: CoEntry = co_entry_document(cfg(None, None, extra1("media", jobj1("image", jobj1("max_height", jnum("50"))))));
+    entries = entries_push_step(entries, &push_tmp10);
+    let push_tmp11: CoEntry = co_entry_integration(cfg(None, None, extra1("media", jobj1("image", jobj1("max_width", jnum("200"))))));
+    entries = entries_push_step(entries, &push_tmp11);
+    let layers1v: Vec<i64> = co_layers_indices(&entries, co_lit("media"));
+    line(co_lit("layers1"), indices_s(&layers1v));
+    let entries2v: Vec<CoEntry> = entries2(co_entry_integration(cfg(None, None, no_extra())), co_entry_document(cfg(None, None, no_extra())));
+    let layers2v: Vec<i64> = co_layers_indices(&entries2v, co_lit("media"));
+    line(co_lit("layers2"), indices_s(&layers2v));
+    let entries3v: Vec<CoEntry> = entries2(co_entry_document(cfg(None, None, extra1("k", jnum("1")))), co_entry_integration(cfg(None, None, extra1("k", jnum("2")))));
+    let layers3v: Vec<i64> = co_layers_indices(&entries3v, co_lit("k"));
+    line(co_lit("layers3"), indices_s(&layers3v));
+    return s04(0, true, 0);
+}
+
+fn s04(_t: i64, _b: bool, _u: i64) -> i64 {
+    let entries: Vec<CoEntry> = entries2(co_entry_integration(cfg(None, None, extra1("k", jnum("1")))), co_entry_integration(cfg(None, None, no_extra())));
+    let layers4v: Vec<i64> = co_layers_indices(&entries, co_lit("k"));
+    line(co_lit("layers4"), indices_s(&layers4v));
+    let entries2v: Vec<CoEntry> = entries2(co_entry_directory(co_lit("/cfg")), co_entry_document(cfg(None, None, no_extra())));
+    let names: Vec<Str> = Vec::new();
+    names.push(co_lit("opencode"));
+    names.push(co_lit("config"));
+    line(co_lit("dir1"), bool_s(co_is_directory_source(&entries2v, co_lit("/cfg/opencode"), &names)));
+    line(co_lit("dir2"), bool_s(co_is_directory_source(&entries2v, co_lit("/cfg/opencode/x.json"), &names)));
+    return s05(entries2v, names, 0, true);
+}
+
+fn s05(entries: Vec<CoEntry>, names: Vec<Str>, _t: i64, _b: bool) -> i64 {
+    line(co_lit("dir3"), bool_s(co_is_directory_source(&entries, co_lit("/cfg/opencode2"), &names)));
+    line(co_lit("dir4"), bool_s(co_is_directory_source(&entries, co_lit("/cfg/config/a"), &names)));
+    line(co_lit("dir5"), bool_s(co_is_directory_source(&entries, co_lit("/other/opencode"), &names)));
+    return s06(entries, names, 0, true, 0);
+}
+
+fn s06(entries: Vec<CoEntry>, names: Vec<Str>, _t: i64, _b: bool, _u: i64) -> i64 {
+    line(co_lit("dir6"), bool_s(co_is_directory_source(&entries, co_lit("/cfg"), &names)));
+    line(co_lit("dir7"), bool_s(co_is_directory_source(&entries, co_lit("/cfg/opencode/"), &names)));
+    let slash_entries: Vec<CoEntry> = entries1(co_entry_directory(co_lit("/cfg/")));
+    line(co_lit("dir8"), bool_s(co_is_directory_source(&slash_entries, co_lit("/cfg/opencode"), &names)));
+    return s07(0, true, 0, true);
+}
+
+fn s07(_t: i64, _b: bool, _u: i64, _c: bool) -> i64 {
+    let entries: Vec<CoEntry> = entries1(co_entry_directory(co_lit("/cfg")));
+    let no_names: Vec<Str> = Vec::new();
+    line(co_lit("dir9"), bool_s(co_is_directory_source(&entries, co_lit("/cfg/opencode"), &no_names)));
+    let doc_entries: Vec<CoEntry> = entries1(co_entry_document(cfg(None, None, no_extra())));
+    let names: Vec<Str> = Vec::new();
+    names.push(co_lit("opencode"));
+    line(co_lit("dir10"), bool_s(co_is_directory_source(&doc_entries, co_lit("/cfg/opencode"), &names)));
+    return s08(0, true, 0, true, 0);
+}
+
+fn shell_entries(shell: Option<Str>) -> Vec<CoEntry> {
+    let e: CoEntry = co_entry_document(cfg(shell, None, no_extra()));
+    let out: Vec<CoEntry> = Vec::new();
+    return entries_push_step(out, &e);
+}
+
+fn s08(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64) -> i64 {
+    let script: Vec<Vec<CoEntry>> = Vec::new();
+    let push_tmp12: Vec<CoEntry> = shell_entries(Some(co_lit("e0")));
+    script = script_push_step(script, &push_tmp12);
+    let push_tmp13: Vec<CoEntry> = shell_entries(Some(co_lit("e1")));
+    script = script_push_step(script, &push_tmp13);
+    let push_tmp14: Vec<CoEntry> = shell_entries(Some(co_lit("e2")));
+    script = script_push_step(script, &push_tmp14);
+    let push_tmp15: Vec<CoEntry> = shell_entries(Some(co_lit("e3")));
+    script = script_push_step(script, &push_tmp15);
+    let obs: CoObserve = co_observe_ref(&script, CoSelect::CoSelectNone);
+    line(co_lit("ob1a"), opt_str_s(co_latest_shell(&obs.loaded)));
+    line(co_lit("ob1b"), bool_s(obs.subscribed));
+    line(co_lit("ob1c"), i64_s(obs.reload_count));
+    return s09(obs, 0, true);
+}
+
+fn s09(obs: CoObserve, _t: i64, _b: bool) -> i64 {
+    obs = co_observe_refresh_ref(&obs);
+    line(co_lit("ob1d"), str_cat(opt_str_s(co_latest_shell(&obs.loaded)), str_cat(co_lit("|"), i64_s(obs.reload_count))));
+    return s09a(obs, 0);
+}
+
+fn s09a(obs: CoObserve, _da: i64) -> i64 {
+    obs = co_observe_refresh_ref(&obs);
+    line(co_lit("ob1e"), str_cat(opt_str_s(co_latest_shell(&obs.loaded)), str_cat(co_lit("|"), i64_s(obs.reload_count))));
+    return s09b(obs, true);
+}
+
+fn s09b(obs: CoObserve, _db: bool) -> i64 {
+    obs = co_observe_refresh_ref(&obs);
+    line(co_lit("ob1f"), str_cat(opt_str_s(co_latest_shell(&obs.loaded)), str_cat(co_lit("|"), i64_s(obs.reload_count))));
+    return s10(0, true, 0);
+}
+
+fn s10(_t: i64, _b: bool, _u: i64) -> i64 {
+    let script: Vec<Vec<CoEntry>> = Vec::new();
+    let push_tmp16: Vec<CoEntry> = shell_entries(Some(co_lit("a")));
+    script = script_push_step(script, &push_tmp16);
+    let push_tmp17: Vec<CoEntry> = shell_entries(Some(co_lit("a")));
+    script = script_push_step(script, &push_tmp17);
+    return s10a(script, 0);
+}
+
+fn s10a(script: Vec<Vec<CoEntry>>, _da: i64) -> i64 {
+    let push_tmp18: Vec<CoEntry> = shell_entries(Some(co_lit("a")));
+    script = script_push_step(script, &push_tmp18);
+    let push_tmp19: Vec<CoEntry> = shell_entries(Some(co_lit("b")));
+    script = script_push_step(script, &push_tmp19);
+    return s10b(script, true);
+}
+
+fn s10b(script: Vec<Vec<CoEntry>>, _db: bool) -> i64 {
+    let push_tmp20: Vec<CoEntry> = shell_entries(Some(co_lit("b")));
+    script = script_push_step(script, &push_tmp20);
+    let push_tmp21: Vec<CoEntry> = shell_entries(None);
+    script = script_push_step(script, &push_tmp21);
+    return s10c(script, 0, true);
+}
+
+fn s10c(script: Vec<Vec<CoEntry>>, _da: i64, _db: bool) -> i64 {
+    let obs: CoObserve = co_observe_ref(&script, CoSelect::CoSelectShell);
+    line(co_lit("ob2a"), i64_s(obs.reload_count));
+    obs = co_observe_refresh_ref(&obs);
+    line(co_lit("ob2b"), i64_s(obs.reload_count));
+    return s11(obs, 0, true, 0, true);
+}
+
+
+
+
+fn s11(obs: CoObserve, _t: i64, _b: bool, _u: i64, _c: bool) -> i64 {
+    obs = co_observe_refresh_ref(&obs);
+    line(co_lit("ob2c"), i64_s(obs.reload_count));
+    return s11a(obs, 0);
+}
+
+fn s11a(obs: CoObserve, _da: i64) -> i64 {
+    obs = co_observe_refresh_ref(&obs);
+    line(co_lit("ob2d"), i64_s(obs.reload_count));
+    return s11b(obs, true);
+}
+
+fn s11b(obs: CoObserve, _db: bool) -> i64 {
+    obs = co_observe_refresh_ref(&obs);
+    line(co_lit("ob2e"), i64_s(obs.reload_count));
+    return s12(0, true, 0, true, 0);
+}
+
+fn k_entry_some(value: &JsonE) -> CoEntry {
+    return co_entry_document(cfg(None, None, extra1_ref("k", value)));
+}
+
+fn k_entries_some(value: &JsonE) -> Vec<CoEntry> {
+    let e: CoEntry = k_entry_some(value);
+    let out: Vec<CoEntry> = Vec::new();
+    return entries_push_step(out, &e);
+}
+
+fn k_entries_none(_t: i64) -> Vec<CoEntry> {
+    let e: CoEntry = co_entry_document(cfg(None, None, no_extra()));
+    let out: Vec<CoEntry> = Vec::new();
+    return entries_push_step(out, &e);
+}
+
+fn k_entries(value: Option<JsonE>) -> Vec<CoEntry> {
+    return match value {
+        Some(v) => { k_entries_some(&v) },
+        None => { k_entries_none(0) },
+    };
+}
+
+fn s12(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64) -> i64 {
+    let script: Vec<Vec<CoEntry>> = Vec::new();
+    let push_tmp22: Vec<CoEntry> = k_entries(Some(jnum("1")));
+    script = script_push_step(script, &push_tmp22);
+    let push_tmp23: Vec<CoEntry> = k_entries(Some(jnum("1.0")));
+    script = script_push_step(script, &push_tmp23);
+    return s12a(script, 0);
+}
+
+fn s12a(script: Vec<Vec<CoEntry>>, _da: i64) -> i64 {
+    let push_tmp24: Vec<CoEntry> = k_entries(Some(jnum("1.0")));
+    script = script_push_step(script, &push_tmp24);
+    let push_tmp25: Vec<CoEntry> = k_entries(Some(jnum("1")));
+    script = script_push_step(script, &push_tmp25);
+    return s12b(script, true);
+}
+
+fn s12b(script: Vec<Vec<CoEntry>>, _db: bool) -> i64 {
+    let push_tmp26: Vec<CoEntry> = k_entries(None);
+    script = script_push_step(script, &push_tmp26);
+    return s12c(script, 0, true);
+}
+
+fn s12c(script: Vec<Vec<CoEntry>>, _da: i64, _db: bool) -> i64 {
+    let push_tmp27: Vec<CoEntry> = k_entries(Some(jobj2("a", jnum("1"), "b", jnum("2"))));
+    script = script_push_step(script, &push_tmp27);
+    return s12d(script, true, 0);
+}
+
+fn s12d(script: Vec<Vec<CoEntry>>, _db: bool, _da: i64) -> i64 {
+    let push_tmp28: Vec<CoEntry> = k_entries(Some(jobj2("b", jnum("2"), "a", jnum("1"))));
+    script = script_push_step(script, &push_tmp28);
+    let obs: CoObserve = co_observe_ref(&script, CoSelect::CoSelectExtra(co_lit("k")));
+    return s12e(obs, 0, 0);
+}
+
+fn s12e(obs: CoObserve, _da: i64, _db: i64) -> i64 {
+    obs = co_observe_refresh_ref(&obs);
+    line(co_lit("ob3a"), i64_s(obs.reload_count));
+    obs = co_observe_refresh_ref(&obs);
+    line(co_lit("ob3b"), i64_s(obs.reload_count));
+    return s13(obs, 0, true, 0, true, 0);
+}
+
+
+
+
+
+
+fn s13(obs: CoObserve, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64) -> i64 {
+    obs = co_observe_refresh_ref(&obs);
+    line(co_lit("ob3c"), i64_s(obs.reload_count));
+    return s13a(obs, 0);
+}
+
+fn s13a(obs: CoObserve, _da: i64) -> i64 {
+    obs = co_observe_refresh_ref(&obs);
+    line(co_lit("ob3d"), i64_s(obs.reload_count));
+    return s13b(obs, true);
+}
+
+fn s13b(obs: CoObserve, _db: bool) -> i64 {
+    obs = co_observe_refresh_ref(&obs);
+    line(co_lit("ob3e"), i64_s(obs.reload_count));
+    return s14(0, true, 0, true, 0, true);
+}
+
+fn s14(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool) -> i64 {
+    let script: Vec<Vec<CoEntry>> = Vec::new();
+    let push_tmp29: Vec<CoEntry> = entries1(co_entry_directory(co_lit("/cfg")));
+    script = script_push_step(script, &push_tmp29);
+    return s14a(script, 0);
+}
+
+fn s14a(script: Vec<Vec<CoEntry>>, _da: i64) -> i64 {
+    let push_tmp30: Vec<CoEntry> = entries1(co_entry_directory(co_lit("/cfg")));
+    script = script_push_step(script, &push_tmp30);
+    return s14b(script, true);
+}
+
+fn s14b(script: Vec<Vec<CoEntry>>, _db: bool) -> i64 {
+    let push_tmp31: Vec<CoEntry> = entries1(co_entry_directory(co_lit("/other")));
+    script = script_push_step(script, &push_tmp31);
+    return s14c(script, 0, true);
+}
+
+fn s14c(script: Vec<Vec<CoEntry>>, _da: i64, _db: bool) -> i64 {
+    let push_tmp32: Vec<CoEntry> = entries1(co_entry_directory(co_lit("/cfg")));
+    script = script_push_step(script, &push_tmp32);
+    let directories: Vec<Str> = Vec::new();
+    directories.push(co_lit("opencode"));
+    return s14d(script, directories, true, 0);
+}
+
+fn s14d(script: Vec<Vec<CoEntry>>, directories: Vec<Str>, _db: bool, _da: i64) -> i64 {
+    let load_script: Vec<Vec<Str>> = Vec::new();
+    let docs1: Vec<Str> = Vec::new();
+    docs1.push(co_lit("a"));
+    load_script = str_script_push_step(load_script, &docs1);
+    let docs2: Vec<Str> = Vec::new();
+    return s14e(script, directories, load_script, docs2, 0, 0);
+}
+
+fn s14e(script: Vec<Vec<CoEntry>>, directories: Vec<Str>, load_script: Vec<Vec<Str>>, docs2: Vec<Str>, _da: i64, _db: i64) -> i64 {
+    docs2.push(co_lit("b"));
+    load_script = str_script_push_step(load_script, &docs2);
+    let docs3: Vec<Str> = Vec::new();
+    return s14f(script, directories, load_script, docs3, true, true);
+}
+
+fn s14f(script: Vec<Vec<CoEntry>>, directories: Vec<Str>, load_script: Vec<Vec<Str>>, docs3: Vec<Str>, _db: bool, _dc: bool) -> i64 {
+    docs3.push(co_lit("c"));
+    load_script = str_script_push_step(load_script, &docs3);
+    let src: CoSources = co_observe_sources_ref(&script, &directories, &load_script);
+    return s14g(src, 0, true, 0);
+}
+
+fn s14g(src: CoSources, _da: i64, _db: bool, _dc: i64) -> i64 {
+    line(co_lit("src1a"), str_cat(strs_s(&src.loaded_documents), str_cat(co_lit("|"), bool_s(src.pending))));
+    src = co_sources_feed_change_ref(&src, co_lit("/cfg/opencode/x"));
+    line(co_lit("src1b"), bool_s(src.pending));
+    return s15(src, 0, true, 0, true, 0, true);
+}
+
+fn s15(src: CoSources, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool) -> i64 {
+    src = co_sources_flush_ref(&src);
+    line(co_lit("src1c"), str_cat(strs_s(&src.loaded_documents), str_cat(co_lit("|"), i64_s(src.reload_count))));
+    src = co_sources_feed_change_ref(&src, co_lit("/cfg/opencode/x"));
+    src = co_sources_feed_change_ref(&src, co_lit("/zzz"));
+    line(co_lit("src1d"), bool_s(src.pending));
+    src = co_sources_flush_ref(&src);
+    line(co_lit("src1e"), str_cat(strs_s(&src.loaded_documents), str_cat(co_lit("|"), i64_s(src.reload_count))));
+    return s16(src, 0, true, 0, true, 0, true, 0);
+}
+
+fn s16(src: CoSources, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64) -> i64 {
+    src = co_sources_feed_change_ref(&src, co_lit("/cfg/opencode"));
+    src = co_sources_notify_updated_ref(&src);
+    src = co_sources_flush_ref(&src);
+    line(co_lit("src1f"), str_cat(strs_s(&src.loaded_documents), str_cat(co_lit("|"), i64_s(src.reload_count))));
+    src = co_sources_flush_ref(&src);
+    line(co_lit("src1g"), str_cat(strs_s(&src.loaded_documents), str_cat(co_lit("|"), i64_s(src.reload_count))));
+    return s17(0, true, 0, true, 0, true, 0, true);
+}
+
+fn s17(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool) -> i64 {
+    let create_tmp33: Vec<CoEntry> = shell_entries(Some(co_lit("bash")));
+    let sh: CoShell = co_shell_create_ref(&create_tmp33);
+    sh = co_apply_shell_ref(&sh);
+    line(co_lit("sh1a"), str_cat(opt_str_s(sh.shell), str_cat(co_lit("|"), i64_s(sh.on_updated_count))));
+    let set_tmp34: Vec<CoEntry> = shell_entries(Some(co_lit("zsh")));
+    sh = co_shell_set_entries_ref(&sh, &set_tmp34);
+    sh = co_shell_reload_ref(&sh);
+    line(co_lit("sh1b"), str_cat(opt_str_s(sh.shell), str_cat(co_lit("|"), i64_s(sh.on_updated_count))));
+    sh = co_shell_reload_ref(&sh);
+    line(co_lit("sh1c"), str_cat(opt_str_s(sh.shell), str_cat(co_lit("|"), i64_s(sh.on_updated_count))));
+    return s18(sh, 0, true, 0, true, 0, true, 0);
+}
+
+fn s18(sh: CoShell, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64) -> i64 {
+    let set_tmp35: Vec<CoEntry> = shell_entries(None);
+    sh = co_shell_set_entries_ref(&sh, &set_tmp35);
+    sh = co_shell_reload_ref(&sh);
+    line(co_lit("sh1d"), str_cat(opt_str_s(sh.shell), str_cat(co_lit("|"), i64_s(sh.on_updated_count))));
+    let create_tmp36: Vec<CoEntry> = shell_entries(Some(co_lit("a")));
+    let sh2: CoShell = co_shell_create_ref(&create_tmp36);
+    sh2 = co_apply_shell_ref(&sh2);
+    sh2 = co_shell_transform_ref(&sh2, CoShellEditor::CoShellSet(co_lit("b")));
+    line(co_lit("sh2a"), str_cat(opt_str_s(sh2.shell), str_cat(co_lit("|"), i64_s(sh2.on_updated_count))));
+    return s19(sh2, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s19(sh: CoShell, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool) -> i64 {
+    let set_tmp37: Vec<CoEntry> = shell_entries(Some(co_lit("c")));
+    sh = co_shell_set_entries_ref(&sh, &set_tmp37);
+    sh = co_shell_reload_ref(&sh);
+    line(co_lit("sh2b"), str_cat(opt_str_s(sh.shell), str_cat(co_lit("|"), i64_s(sh.on_updated_count))));
+    sh = co_shell_transform_ref(&sh, CoShellEditor::CoShellNoop);
+    line(co_lit("sh2c"), str_cat(opt_str_s(sh.shell), str_cat(co_lit("|"), i64_s(sh.on_updated_count))));
+    sh = co_shell_transform_ref(&sh, CoShellEditor::CoShellSet(co_lit("d")));
+    line(co_lit("sh2d"), str_cat(opt_str_s(sh.shell), str_cat(co_lit("|"), i64_s(sh.on_updated_count))));
+    return s20(0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s20(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64) -> i64 {
+    let script: Vec<Vec<CoEntry>> = Vec::new();
+    let push_tmp38: Vec<CoEntry> = shell_entries(Some(co_lit("a")));
+    script = script_push_step(script, &push_tmp38);
+    let push_tmp39: Vec<CoEntry> = shell_entries(Some(co_lit("a")));
+    script = script_push_step(script, &push_tmp39);
+    return s20a(script, 0);
+}
+
+fn s20a(script: Vec<Vec<CoEntry>>, _da: i64) -> i64 {
+    let push_tmp40: Vec<CoEntry> = shell_entries(Some(co_lit("b")));
+    script = script_push_step(script, &push_tmp40);
+    let push_tmp41: Vec<CoEntry> = shell_entries(Some(co_lit("b")));
+    script = script_push_step(script, &push_tmp41);
+    return s20b(script, true);
+}
+
+fn s20b(script: Vec<Vec<CoEntry>>, _db: bool) -> i64 {
+    let obs: CoObserve = co_observe_ref(&script, CoSelect::CoSelectShell);
+    let create_tmp42: Vec<CoEntry> = co_clone_entries(&obs.loaded);
+    let sh: CoShell = co_shell_create_ref(&create_tmp42);
+    sh = co_apply_shell_ref(&sh);
+    return s20c(obs, sh, 0, true);
+}
+
+fn s20c(obs: CoObserve, sh: CoShell, _da: i64, _db: bool) -> i64 {
+    line(co_lit("sh3a"), str_cat(opt_str_s(sh.shell), str_cat(co_lit("|"), i64_s(sh.on_updated_count))));
+    return s20ca(obs, sh, 0);
+}
+
+fn s20ca(obs: CoObserve, sh: CoShell, _da: i64) -> i64 {
+    let before_count: i64 = obs.reload_count;
+    obs = co_observe_refresh_ref(&obs);
+    sh = sh3_maybe_reload(&obs, sh, before_count);
+    return s20d(obs, sh, true, 0);
+}
+
+fn s20d(obs: CoObserve, sh: CoShell, _db: bool, _da: i64) -> i64 {
+    line(co_lit("sh3b"), str_cat(opt_str_s(sh.shell), str_cat(co_lit("|"), i64_s(sh.on_updated_count))));
+    return s21(obs, sh, 0, true, 0, true, 0, true, 0, true);
+}
+
+
+
+
+
+fn sh3_maybe_reload(obs: &CoObserve, sh: CoShell, before_count: i64) -> CoShell {
+    if obs.reload_count != before_count {
+        let set_tmp: Vec<CoEntry> = co_clone_entries(&obs.loaded);
+        sh = co_shell_set_entries_ref(&sh, &set_tmp);
+        sh = co_shell_reload_ref(&sh);
+    };
+    return sh;
+}
+
+fn s21(obs: CoObserve, sh: CoShell, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool) -> i64 {
+    let before_count: i64 = obs.reload_count;
+    obs = co_observe_refresh_ref(&obs);
+    sh = sh3_maybe_reload(&obs, sh, before_count);
+    return s21a(sh, 0);
+}
+
+fn s21a(sh: CoShell, _da: i64) -> i64 {
+    line(co_lit("sh3c"), str_cat(opt_str_s(sh.shell), str_cat(co_lit("|"), i64_s(sh.on_updated_count))));
+    return s22(0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn tool_entry_some(value: &JsonE) -> CoEntry {
+    return co_entry_document(cfg(None, None, extra1_ref("tool_output", value)));
+}
+
+fn tool_entries_some(value: &JsonE, _t: i64) -> Vec<CoEntry> {
+    let e: CoEntry = tool_entry_some(value);
+    let out: Vec<CoEntry> = Vec::new();
+    return entries_push_step(out, &e);
+}
+
+fn tool_entries_none(_b: bool) -> Vec<CoEntry> {
+    let e: CoEntry = co_entry_document(cfg(None, None, no_extra()));
+    let out: Vec<CoEntry> = Vec::new();
+    return entries_push_step(out, &e);
+}
+
+fn tool_entries(value: Option<JsonE>) -> Vec<CoEntry> {
+    return match value {
+        Some(v) => { tool_entries_some(&v, 0) },
+        None => { tool_entries_none(true) },
+    };
+}
+
+fn tool_s(tool: &CoToolOutput) -> Str {
+    return str_cat(i64_s(tool.max_lines), str_cat(co_lit("|"), i64_s(tool.max_bytes)));
+}
+
+fn s22(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64) -> i64 {
+    let create_tmp45: Vec<CoEntry> = tool_entries(Some(jobj2("max_lines", jnum("10"), "max_bytes", jnum("99"))));
+    let tool: CoToolOutput = co_tool_create_ref(&create_tmp45);
+    tool = co_apply_tool_output_ref(&tool);
+    line(co_lit("to1a"), tool_s(&tool));
+    let set_tmp46: Vec<CoEntry> = tool_entries(Some(jobj1("max_lines", jnum("5"))));
+    tool = co_tool_set_entries_ref(&tool, &set_tmp46);
+    tool = co_tool_reload_ref(&tool);
+    line(co_lit("to1b"), tool_s(&tool));
+    return s23(tool, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s23(tool: CoToolOutput, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool) -> i64 {
+    let set_tmp47: Vec<CoEntry> = tool_entries(Some(JsonE::Obj(Vec::new())));
+    tool = co_tool_set_entries_ref(&tool, &set_tmp47);
+    tool = co_tool_reload_ref(&tool);
+    line(co_lit("to1c"), tool_s(&tool));
+    let set_tmp48: Vec<CoEntry> = tool_entries(None);
+    tool = co_tool_set_entries_ref(&tool, &set_tmp48);
+    tool = co_tool_reload_ref(&tool);
+    line(co_lit("to1d"), tool_s(&tool));
+    return s24(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s24(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64) -> i64 {
+    let create_tmp49: Vec<CoEntry> = tool_entries(Some(jobj2("max_lines", jnum("1.5"), "max_bytes", jnum("1e3"))));
+    let tool: CoToolOutput = co_tool_create_ref(&create_tmp49);
+    tool = co_apply_tool_output_ref(&tool);
+    line(co_lit("to2a"), tool_s(&tool));
+    let set_tmp50: Vec<CoEntry> = tool_entries(Some(jobj2("max_lines", jnum("9007199254740991"), "max_bytes", jnum("-5"))));
+    tool = co_tool_set_entries_ref(&tool, &set_tmp50);
+    tool = co_tool_reload_ref(&tool);
+    line(co_lit("to2b"), tool_s(&tool));
+    return s25(tool, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s25(tool: CoToolOutput, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool) -> i64 {
+    let set_tmp51: Vec<CoEntry> = tool_entries(Some(jobj2("max_lines", jnum("9007199254740992"), "max_bytes", co_jstr("x"))));
+    tool = co_tool_set_entries_ref(&tool, &set_tmp51);
+    tool = co_tool_reload_ref(&tool);
+    line(co_lit("to2c"), tool_s(&tool));
+    let set_tmp52: Vec<CoEntry> = tool_entries(Some(jobj1("max_lines", jbool(true))));
+    tool = co_tool_set_entries_ref(&tool, &set_tmp52);
+    tool = co_tool_reload_ref(&tool);
+    line(co_lit("to2d"), tool_s(&tool));
+    return s26(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s26(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64) -> i64 {
+    let create_tmp53: Vec<CoEntry> = tool_entries(Some(jobj1("max_bytes", jnum("42"))));
+    let tool: CoToolOutput = co_tool_create_ref(&create_tmp53);
+    tool = co_tool_transform_ref(&tool, CoToolEditor::CoToolSet(Some(7), None));
+    tool = co_apply_tool_output_ref(&tool);
+    line(co_lit("to3a"), tool_s(&tool));
+    let set_tmp54: Vec<CoEntry> = tool_entries(Some(jobj1("max_lines", jnum("100"))));
+    tool = co_tool_set_entries_ref(&tool, &set_tmp54);
+    tool = co_tool_reload_ref(&tool);
+    line(co_lit("to3b"), tool_s(&tool));
+    return s27(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn snap_entries(value: Option<bool>) -> Vec<CoEntry> {
+    let e: CoEntry = co_entry_document(cfg(None, value, no_extra()));
+    let out: Vec<CoEntry> = Vec::new();
+    return entries_push_step(out, &e);
+}
+
+fn snap_s(snap: &CoSnapshot) -> Str {
+    return str_cat(bool_s(snap.enabled), str_cat(co_lit("|"), bool_s(co_snapshot_enabled(snap))));
+}
+
+fn s27(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool) -> i64 {
+    let create_tmp55: Vec<CoEntry> = snap_entries(Some(false));
+    let snap: CoSnapshot = co_snapshot_create_ref(true, true, &create_tmp55);
+    line(co_lit("sn1a"), snap_s(&snap));
+    snap = co_apply_snapshot_ref(&snap);
+    line(co_lit("sn1b"), snap_s(&snap));
+    let set_tmp56: Vec<CoEntry> = snap_entries(Some(true));
+    snap = co_snapshot_set_entries_ref(&snap, &set_tmp56);
+    snap = co_snapshot_reload_ref(&snap);
+    line(co_lit("sn1c"), snap_s(&snap));
+    return s28(snap, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s28(snap: CoSnapshot, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64) -> i64 {
+    let set_tmp57: Vec<CoEntry> = snap_entries(None);
+    snap = co_snapshot_set_entries_ref(&snap, &set_tmp57);
+    snap = co_snapshot_reload_ref(&snap);
+    line(co_lit("sn1d"), snap_s(&snap));
+    snap = co_snapshot_transform_ref(&snap, CoSnapEditor::CoSnapSet(false));
+    line(co_lit("sn1e"), snap_s(&snap));
+    let set_tmp58: Vec<CoEntry> = snap_entries(Some(true));
+    snap = co_snapshot_set_entries_ref(&snap, &set_tmp58);
+    snap = co_snapshot_reload_ref(&snap);
+    line(co_lit("sn1f"), snap_s(&snap));
+    return s29(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s29(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64) -> i64 {
+    let create_tmp59: Vec<CoEntry> = snap_entries(Some(true));
+    let snap: CoSnapshot = co_snapshot_create_ref(false, true, &create_tmp59);
+    snap = co_apply_snapshot_ref(&snap);
+    line(co_lit("sn2a"), snap_s(&snap));
+    let create_tmp60: Vec<CoEntry> = snap_entries(Some(true));
+    let snap2: CoSnapshot = co_snapshot_create_ref(true, false, &create_tmp60);
+    snap2 = co_apply_snapshot_ref(&snap2);
+    line(co_lit("sn2b"), snap_s(&snap2));
+    return s30(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn ws_entry_some(value: &JsonE) -> CoEntry {
+    return co_entry_document(cfg(None, None, extra1_ref("websearch", value)));
+}
+
+fn ws_entries_some(value: &JsonE, _b: bool) -> Vec<CoEntry> {
+    let e: CoEntry = ws_entry_some(value);
+    let out: Vec<CoEntry> = Vec::new();
+    return entries_push_step(out, &e);
+}
+
+fn ws_entries_none(_t: i64, _b: bool) -> Vec<CoEntry> {
+    let e: CoEntry = co_entry_document(cfg(None, None, no_extra()));
+    let out: Vec<CoEntry> = Vec::new();
+    return entries_push_step(out, &e);
+}
+
+fn ws_entries(value: Option<JsonE>) -> Vec<CoEntry> {
+    return match value {
+        Some(v) => { ws_entries_some(&v, true) },
+        None => { ws_entries_none(0, true) },
+    };
+}
+
+fn selection_s(selection: Option<CoWsSelection>) -> Str {
+    return match selection {
+        Some(sel) => {
+            match sel {
+                CoWsSelection::CoWsDisabled => { co_lit("disabled") },
+                CoWsSelection::CoWsRandom => { co_lit("random") },
+                CoWsSelection::CoWsProvider(id) => { str_cat(co_lit("provider:"), id) },
+            }
+        },
+        None => { co_lit("none") },
+    };
+}
+
+fn default_s(result: Result<Option<CoWsPair>, Str>) -> Str {
+    return match result {
+        Ok(opt) => {
+            match opt {
+                Some(pair) => { str_cat(str_cat(pair.id, co_lit(":")), pair.name) },
+                None => { co_lit("none") },
+            }
+        },
+        Err(message) => { str_cat(co_lit("err:"), message) },
+    };
+}
+
+fn providers_s(providers: &Vec<CoWsPair>) -> Str {
+    let out: Str = co_lit("[");
+    let i: u64 = 0;
+    while i < providers.len() {
+        if i > 0 { out = str_cat(out, co_lit(",")); };
+        out = str_cat(out, providers[i].id);
+        out = str_cat(out, co_lit(":"));
+        out = str_cat(out, providers[i].name);
+        i = i + 1;
+    }
+    return str_cat(out, co_lit("]"));
+}
+
+fn s30(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool) -> i64 {
+    let create_tmp61: Vec<CoEntry> = ws_entries(None);
+    let stored_tmp61: Option<CoWsSelection> = None;
+    let ws: CoWebsearch = co_ws_create_ref(&create_tmp61, &stored_tmp61);
+    ws = co_ws_add_ref(&ws, co_lit("p2"), co_lit("Beta"));
+    ws = co_ws_add_ref(&ws, co_lit("p1"), co_lit("alpha"));
+    ws = co_ws_add_ref(&ws, co_lit("p2"), co_lit("Dup"));
+    let ws1av: Vec<CoWsPair> = co_ws_providers(&ws);
+    line(co_lit("ws1a"), providers_s(&ws1av));
+    line(co_lit("ws1b"), selection_s(co_ws_selection(&ws)));
+    line(co_lit("ws1c"), default_s(co_ws_default(&ws)));
+    return s31(ws, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s31(ws: CoWebsearch, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64) -> i64 {
+    line(co_lit("ws1d"), bool_s(co_ws_available(&ws)));
+    let set_tmp62: Vec<CoEntry> = ws_entries(Some(jbool(false)));
+    ws = co_ws_set_entries_ref(&ws, &set_tmp62);
+    ws = co_apply_websearch_ref(&ws);
+    line(co_lit("ws2a"), selection_s(co_ws_selection(&ws)));
+    line(co_lit("ws2b"), default_s(co_ws_default(&ws)));
+    line(co_lit("ws2c"), bool_s(co_ws_available(&ws)));
+    return s32(0, ws, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s32(_lead: i64, ws: CoWebsearch, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64) -> i64 {
+    let set_tmp63: Vec<CoEntry> = ws_entries(Some(jobj1("provider", co_jstr("random"))));
+    ws = co_ws_set_entries_ref(&ws, &set_tmp63);
+    return s32a(ws, 0);
+}
+
+fn s32a(ws: CoWebsearch, _da: i64) -> i64 {
+    ws = co_ws_reload_ref(&ws);
+    line(co_lit("ws3a"), selection_s(co_ws_selection(&ws)));
+    line(co_lit("ws3b"), default_s(co_ws_default(&ws)));
+    return s32b(ws, true);
+}
+
+fn s32b(ws: CoWebsearch, _db: bool) -> i64 {
+    let set_tmp64: Vec<CoEntry> = ws_entries(Some(jobj1("provider", co_jstr("p1"))));
+    ws = co_ws_set_entries_ref(&ws, &set_tmp64);
+    return s32c(ws, 0, true);
+}
+
+fn s32c(ws: CoWebsearch, _da: i64, _db: bool) -> i64 {
+    ws = co_ws_reload_ref(&ws);
+    line(co_lit("ws4a"), default_s(co_ws_default(&ws)));
+    return s33(ws, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s33(ws: CoWebsearch, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64) -> i64 {
+    ws = co_ws_transform_ref(&ws, CoWsEditor::CoWsAddProvider(co_lit("p3"), co_lit("Gamma")));
+    let ws4bv: Vec<CoWsPair> = co_ws_providers(&ws);
+    line(co_lit("ws4b"), providers_s(&ws4bv));
+    return s33a(ws, 0);
+}
+
+fn s33a(ws: CoWebsearch, _da: i64) -> i64 {
+    ws = co_ws_transform_ref(&ws, CoWsEditor::CoWsClearProviders);
+    let ws4cv: Vec<CoWsPair> = co_ws_providers(&ws);
+    line(co_lit("ws4c"), providers_s(&ws4cv));
+    let stored_tmp65: Option<CoWsSelection> = Some(CoWsSelection::CoWsProvider(co_lit("p2")));
+    ws = co_ws_set_stored_ref(&ws, &stored_tmp65);
+    return s33b(ws, true);
+}
+
+fn s33b(ws: CoWebsearch, _db: bool) -> i64 {
+    ws = co_ws_transform_ref(&ws, CoWsEditor::CoWsSetSelection(Some(CoWsSelection::CoWsProvider(co_lit("ghost")))));
+    line(co_lit("ws4d"), selection_s(co_ws_selection(&ws)));
+    return s34(0, ws, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s34(_t: i64, ws: CoWebsearch, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool, _am: i64) -> i64 {
+    line(co_lit("ws4e"), default_s(co_ws_default(&ws)));
+    let create_tmp66: Vec<CoEntry> = ws_entries(Some(jobj1("provider", jnum("5"))));
+    let stored_tmp66: Option<CoWsSelection> = None;
+    let ws5: CoWebsearch = co_ws_create_ref(&create_tmp66, &stored_tmp66);
+    return s34a(ws5, 0);
+}
+
+fn s34a(ws5: CoWebsearch, _da: i64) -> i64 {
+    ws5 = co_ws_add_ref(&ws5, co_lit("p1"), co_lit("alpha"));
+    ws5 = co_apply_websearch_ref(&ws5);
+    line(co_lit("ws5a"), selection_s(co_ws_selection(&ws5)));
+    return s34b(ws5, true);
+}
+
+fn s34b(ws5: CoWebsearch, _db: bool) -> i64 {
+    let set_tmp67: Vec<CoEntry> = ws_entries(Some(co_jstr("x")));
+    ws5 = co_ws_set_entries_ref(&ws5, &set_tmp67);
+    ws5 = co_ws_reload_ref(&ws5);
+    return s34c(ws5, 0, true);
+}
+
+fn s34c(ws5: CoWebsearch, _da: i64, _db: bool) -> i64 {
+    line(co_lit("ws5b"), selection_s(co_ws_selection(&ws5)));
+    return s35(ws5, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s35(ws: CoWebsearch, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool, _am: i64, _an: bool, _ao: i64) -> i64 {
+    let set_tmp68: Vec<CoEntry> = ws_entries(Some(jbool(true)));
+    ws = co_ws_set_entries_ref(&ws, &set_tmp68);
+    ws = co_ws_reload_ref(&ws);
+    line(co_lit("ws5c"), selection_s(co_ws_selection(&ws)));
+    return s35a(ws, 0);
+}
+
+fn s35a(ws: CoWebsearch, _da: i64) -> i64 {
+    let set_tmp69: Vec<CoEntry> = ws_entries(Some(JsonE::Arr(Vec::new())));
+    ws = co_ws_set_entries_ref(&ws, &set_tmp69);
+    ws = co_ws_reload_ref(&ws);
+    line(co_lit("ws5d"), selection_s(co_ws_selection(&ws)));
+    return s35b(ws, true);
+}
+
+fn s35b(ws: CoWebsearch, _db: bool) -> i64 {
+    let set_tmp70: Vec<CoEntry> = ws_entries(None);
+    ws = co_ws_set_entries_ref(&ws, &set_tmp70);
+    ws = co_ws_reload_ref(&ws);
+    line(co_lit("ws5e"), selection_s(co_ws_selection(&ws)));
+    return s36(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+
+
+fn s36(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool, _am: i64, _an: bool, _ao: i64, _ap: bool, _aq: i64) -> i64 {
+    let create_tmp71: Vec<CoEntry> = ws_entries(None);
+    let stored_tmp71: Option<CoWsSelection> = Some(CoWsSelection::CoWsRandom);
+    let ws: CoWebsearch = co_ws_create_ref(&create_tmp71, &stored_tmp71);
+    line(co_lit("ws6a"), default_s(co_ws_default(&ws)));
+    line(co_lit("ws6b"), bool_s(co_ws_available(&ws)));
+    ws = co_ws_add_ref(&ws, co_lit("p1"), co_lit("alpha"));
+    let stored_tmp72: Option<CoWsSelection> = Some(CoWsSelection::CoWsDisabled);
+    ws = co_ws_set_stored_ref(&ws, &stored_tmp72);
+    line(co_lit("ws6c"), bool_s(co_ws_available(&ws)));
+    line(co_lit("ws6d"), default_s(co_ws_default(&ws)));
+    return s37(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s37(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool, _am: i64, _an: bool, _ao: i64, _ap: bool, _aq: i64, _ar: bool, _as: i64) -> i64 {
+    let create_tmp73: Vec<CoEntry> = ws_entries(Some(jobj1("provider", co_jstr("p1"))));
+    let stored_tmp73: Option<CoWsSelection> = Some(CoWsSelection::CoWsProvider(co_lit("p9")));
+    let ws: CoWebsearch = co_ws_create_ref(&create_tmp73, &stored_tmp73);
+    ws = co_ws_add_ref(&ws, co_lit("p1"), co_lit("alpha"));
+    ws = co_apply_websearch_ref(&ws);
+    return s37a(ws, 0);
+}
+
+fn s37a(ws: CoWebsearch, _da: i64) -> i64 {
+    ws = co_ws_transform_ref(&ws, CoWsEditor::CoWsSetSelection(None));
+    line(co_lit("ws7a"), selection_s(co_ws_selection(&ws)));
+    let set_tmp74: Vec<CoEntry> = ws_entries(Some(jobj1("provider", co_jstr("random"))));
+    ws = co_ws_set_entries_ref(&ws, &set_tmp74);
+    return s37b(ws, true);
+}
+
+fn s37b(ws: CoWebsearch, _db: bool) -> i64 {
+    ws = co_ws_reload_ref(&ws);
+    line(co_lit("ws7b"), selection_s(co_ws_selection(&ws)));
+    let create_tmp75: Vec<CoEntry> = ws_entries(None);
+    let stored_tmp75: Option<CoWsSelection> = None;
+    let ws8: CoWebsearch = co_ws_create_ref(&create_tmp75, &stored_tmp75);
+    return s37c(ws8, 0, true);
+}
+
+fn s37c(ws8: CoWebsearch, _da: i64, _db: bool) -> i64 {
+    ws8 = co_ws_add_ref(&ws8, co_lit("a"), co_lit("Same"));
+    ws8 = co_ws_add_ref(&ws8, co_lit("b"), co_lit("Same"));
+    ws8 = co_ws_add_ref(&ws8, co_lit("c"), co_lit("Another"));
+    let ws8av: Vec<CoWsPair> = co_ws_providers(&ws8);
+    line(co_lit("ws8a"), providers_s(&ws8av));
+    return s38(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+
+
+
+fn image_s(limits: &CoImageLimits) -> Str {
+    let out: Str = opt_bool_s(limits.auto_resize);
+    out = str_cat(out, co_lit("|"));
+    out = str_cat(out, opt_i64_s(limits.max_width));
+    out = str_cat(out, co_lit("|"));
+    out = str_cat(out, opt_i64_s(limits.max_height));
+    out = str_cat(out, co_lit("|"));
+    out = str_cat(out, opt_i64_s(limits.max_base64_bytes));
+    return out;
+}
+
+fn media_entries(image: JsonE) -> Vec<CoEntry> {
+    return entries1(co_entry_document(cfg(None, None, extra1("media", jobj1("image", image)))));
+}
+
+fn s38(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool, _am: i64, _an: bool, _ao: i64, _ap: bool, _aq: i64, _ar: bool, _as: i64, _at: bool, _au: i64) -> i64 {
+    let entries: Vec<CoEntry> = Vec::new();
+    let push_tmp76: CoEntry = co_entry_integration(cfg(None, None, extra1("media", jobj1("image", jobj2("max_width", jnum("100"), "auto_resize", jbool(true))))));
+    entries = entries_push_step(entries, &push_tmp76);
+    let push_tmp77: CoEntry = co_entry_document(cfg(None, None, extra1("media", jobj1("image", jobj1("max_height", jnum("50"))))));
+    entries = entries_push_step(entries, &push_tmp77);
+    let push_tmp78: CoEntry = co_entry_integration(cfg(None, None, extra1("media", jobj1("image", jobj1("max_width", jnum("200"))))));
+    entries = entries_push_step(entries, &push_tmp78);
+    let limits: CoImageLimits = co_apply_image(co_image_create(), &entries);
+    line(co_lit("im1"), image_s(&limits));
+    return s39(limits, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s39(limits: CoImageLimits, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool, _am: i64, _an: bool, _ao: i64, _ap: bool, _aq: i64, _ar: bool, _as: i64, _at: bool, _au: i64, _av: bool, _aw: i64) -> i64 {
+    let entries: Vec<CoEntry> = Vec::new();
+    let push_tmp79: CoEntry = co_entry_document(cfg(None, None, extra1("media", jobj1("image", jobj1("max_width", jnum("100"))))));
+    entries = entries_push_step(entries, &push_tmp79);
+    let push_tmp80: CoEntry = co_entry_document(cfg(None, None, extra1("media", jobj1("image", jobj1("max_width", co_jstr("x"))))));
+    entries = entries_push_step(entries, &push_tmp80);
+    let limits2: CoImageLimits = co_apply_image(co_image_create(), &entries);
+    line(co_lit("im2a"), image_s(&limits2));
+    let entries2v: Vec<CoEntry> = entries2(co_entry_document(cfg(None, None, extra1("media", jobj1("image", jobj1("max_width", jnum("100")))))), co_entry_document(cfg(None, None, extra1("media", jobj1("image", jobj1("max_width", jnum("1.5")))))));
+    let limits3: CoImageLimits = co_apply_image(co_image_create(), &entries2v);
+    line(co_lit("im2b"), image_s(&limits3));
+    return s40(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s40(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool, _am: i64, _an: bool, _ao: i64, _ap: bool, _aq: i64, _ar: bool, _as: i64, _at: bool, _au: i64, _av: bool, _aw: i64, _ax: bool, _ay: i64) -> i64 {
+    let entries: Vec<CoEntry> = Vec::new();
+    let push_tmp81: CoEntry = co_entry_document(cfg(None, None, extra1("media", jobj1("image", jobj1("max_width", jnum("100"))))));
+    entries = entries_push_step(entries, &push_tmp81);
+    let push_tmp82: CoEntry = co_entry_document(cfg(None, None, extra1("media", JsonE::Obj(Vec::new()))));
+    entries = entries_push_step(entries, &push_tmp82);
+    let push_tmp83: CoEntry = co_entry_document(cfg(None, None, extra1("media", jobj1("image", JsonE::Null))));
+    entries = entries_push_step(entries, &push_tmp83);
+    let push_tmp84: CoEntry = co_entry_document(cfg(None, None, extra1("media", co_jstr("x"))));
+    entries = entries_push_step(entries, &push_tmp84);
+    let limits: CoImageLimits = co_apply_image(co_image_create(), &entries);
+    line(co_lit("im2c"), image_s(&limits));
+    let entries2v: Vec<CoEntry> = media_entries(jobj2("max_base64_bytes", jnum("12345"), "auto_resize", jbool(false)));
+    let limits2: CoImageLimits = co_apply_image(co_image_create(), &entries2v);
+    line(co_lit("im3"), image_s(&limits2));
+    return s41(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn compaction_s(settings: &CoCompaction) -> Str {
+    let out: Str = opt_bool_s(settings.auto);
+    out = str_cat(out, co_lit("|"));
+    out = str_cat(out, opt_bool_s(settings.background));
+    out = str_cat(out, co_lit("|"));
+    out = str_cat(out, opt_i64_s(settings.buffer));
+    out = str_cat(out, co_lit("|"));
+    out = str_cat(out, opt_i64_s(settings.keep));
+    return out;
+}
+
+fn s41(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool, _am: i64, _an: bool, _ao: i64, _ap: bool, _aq: i64, _ar: bool, _as: i64, _at: bool, _au: i64, _av: bool, _aw: i64, _ax: bool, _ay: i64, _az: bool, _ba: i64) -> i64 {
+    let entries: Vec<CoEntry> = entries2(co_entry_document(cfg(None, None, extra1("compaction", jobj3("auto", jbool(true), "buffer", jnum("10"), "keep", jobj1("tokens", jnum("500")))))), co_entry_integration(cfg(None, None, extra1("compaction", jobj2("auto", jbool(false), "background", jbool(true))))));
+    let settings: CoCompaction = co_apply_compaction(co_compaction_create(), &entries);
+    line(co_lit("cp1"), compaction_s(&settings));
+    let entries2v: Vec<CoEntry> = entries2(co_entry_integration(cfg(None, None, extra1("compaction", jobj1("auto", jbool(false))))), co_entry_document(cfg(None, None, extra1("compaction", jobj1("buffer", jnum("3"))))));
+    let settings2: CoCompaction = co_apply_compaction(co_compaction_create(), &entries2v);
+    line(co_lit("cp2"), compaction_s(&settings2));
+    return s42(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn s42(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool, _am: i64, _an: bool, _ao: i64, _ap: bool, _aq: i64, _ar: bool, _as: i64, _at: bool, _au: i64, _av: bool, _aw: i64, _ax: bool, _ay: i64, _az: bool, _ba: i64, _bb: bool, _bc: i64) -> i64 {
+    let entries: Vec<CoEntry> = Vec::new();
+    let push_tmp85: CoEntry = co_entry_document(cfg(None, None, extra1("compaction", jobj1("keep", jobj1("tokens", jnum("500"))))));
+    entries = entries_push_step(entries, &push_tmp85);
+    let push_tmp86: CoEntry = co_entry_document(cfg(None, None, extra1("compaction", jobj1("keep", jobj1("tokens", co_jstr("x"))))));
+    entries = entries_push_step(entries, &push_tmp86);
+    let settings: CoCompaction = co_apply_compaction(co_compaction_create(), &entries);
+    line(co_lit("cp3a"), compaction_s(&settings));
+    let entries2v: Vec<CoEntry> = Vec::new();
+    let push_tmp87: CoEntry = co_entry_document(cfg(None, None, extra1("compaction", jobj1("keep", jobj1("tokens", jnum("500"))))));
+    entries2v = entries_push_step(entries2v, &push_tmp87);
+    let push_tmp88: CoEntry = co_entry_document(cfg(None, None, extra1("compaction", jobj1("keep", jnum("5")))));
+    entries2v = entries_push_step(entries2v, &push_tmp88);
+    let push_tmp89: CoEntry = co_entry_document(cfg(None, None, extra1("compaction", jobj1("keep", JsonE::Obj(Vec::new())))));
+    entries2v = entries_push_step(entries2v, &push_tmp89);
+    let push_tmp90: CoEntry = co_entry_document(cfg(None, None, extra1("compaction", jobj1("buffer", jnum("2.5")))));
+    entries2v = entries_push_step(entries2v, &push_tmp90);
+    let settings2: CoCompaction = co_apply_compaction(co_compaction_create(), &entries2v);
+    line(co_lit("cp3b"), compaction_s(&settings2));
+    return s43(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn trace_s(trace: &Vec<Vec<Str>>) -> Str {
+    let out: Str = co_lit("");
+    let i: u64 = 0;
+    while i < trace.len() {
+        if i > 0 { out = str_cat(out, co_lit(";")); };
+        out = str_cat(out, strs_s(&trace[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn s43(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool, _am: i64, _an: bool, _ao: i64, _ap: bool, _aq: i64, _ar: bool, _as: i64, _at: bool, _au: i64, _av: bool, _aw: i64, _ax: bool, _ay: i64, _az: bool, _ba: i64, _bb: bool, _bc: i64, _bd: bool, _be: i64) -> i64 {
+    let ignore_items: Vec<JsonE> = Vec::new();
+    ignore_items.push(co_jstr("a"));
+    ignore_items.push(jnum("1"));
+    ignore_items.push(co_jstr("b"));
+    ignore_items.push(JsonE::Null);
+    return s43a(ignore_items, 0);
+}
+
+fn s43a(ignore_items: Vec<JsonE>, _da: i64) -> i64 {
+    ignore_items.push(jbool(true));
+    let entries: Vec<CoEntry> = Vec::new();
+    let push_tmp91: CoEntry = co_entry_document(cfg(None, None, extra1("watcher", jobj1("ignore", JsonE::Arr(ignore_items)))));
+    entries = entries_push_step(entries, &push_tmp91);
+    return s43b(entries, true);
+}
+
+fn s43b(entries: Vec<CoEntry>, _db: bool) -> i64 {
+    let push_tmp92: CoEntry = co_entry_integration(cfg(None, None, extra1("watcher", jobj1("ignore", JsonE::Arr(Vec::new())))));
+    entries = entries_push_step(entries, &push_tmp92);
+    let push_tmp93: CoEntry = co_entry_document(cfg(None, None, extra1("watcher", jobj1("ignore", co_jstr("x")))));
+    entries = entries_push_step(entries, &push_tmp93);
+    return s43c(entries, 0, true);
+}
+
+fn s43c(entries: Vec<CoEntry>, _da: i64, _db: bool) -> i64 {
+    let push_tmp94: CoEntry = co_entry_document(cfg(None, None, no_extra()));
+    entries = entries_push_step(entries, &push_tmp94);
+    let push_tmp95: CoEntry = co_entry_document(cfg(None, None, extra1("watcher", JsonE::Obj(Vec::new()))));
+    entries = entries_push_step(entries, &push_tmp95);
+    return s43d(entries, true, 0);
+}
+
+fn s43d(entries: Vec<CoEntry>, _db: bool, _da: i64) -> i64 {
+    let lw1v: Vec<Vec<Str>> = co_apply_location_watcher(&entries);
+    line(co_lit("lw1"), trace_s(&lw1v));
+    return s44(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+
+
+
+
+fn s44(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool, _am: i64, _an: bool, _ao: i64, _ap: bool, _aq: i64, _ar: bool, _as: i64, _at: bool, _au: i64, _av: bool, _aw: i64, _ax: bool, _ay: i64, _az: bool, _ba: i64, _bb: bool, _bc: i64, _bd: bool, _be: i64, _bf: bool, _bg: i64) -> i64 {
+    let entries: Vec<CoEntry> = entries2(co_entry_document(cfg(None, None, extra1("watcher", co_jstr("x")))), co_entry_directory(co_lit("/cfg")));
+    let lw2v: Vec<Vec<Str>> = co_apply_location_watcher(&entries);
+    line(co_lit("lw2"), trace_s(&lw2v));
+    return s45(0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0);
+}
+
+fn wt_entry(directory: JsonE) -> CoEntry {
+    return co_entry_document(cfg(None, None, extra1("worktree", jobj1("directory", directory))));
+}
+
+fn s45(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool, _am: i64, _an: bool, _ao: i64, _ap: bool, _aq: i64, _ar: bool, _as: i64, _at: bool, _au: i64, _av: bool, _aw: i64, _ax: bool, _ay: i64, _az: bool, _ba: i64, _bb: bool, _bc: i64, _bd: bool, _be: i64, _bf: bool, _bg: i64, _bh: bool, _bi: i64) -> i64 {
+    let entries: Vec<CoEntry> = Vec::new();
+    let push_tmp96: CoEntry = wt_entry(co_jstr("~/wt"));
+    entries = entries_push_step(entries, &push_tmp96);
+    let push_tmp97: CoEntry = wt_entry(co_jstr("rel/path"));
+    entries = entries_push_step(entries, &push_tmp97);
+    let push_tmp98: CoEntry = wt_entry(co_jstr("/abs/path"));
+    entries = entries_push_step(entries, &push_tmp98);
+    let push_tmp99: CoEntry = wt_entry(co_jstr("~"));
+    entries = entries_push_step(entries, &push_tmp99);
+    let push_tmp100: CoEntry = wt_entry(co_jstr("~/"));
+    entries = entries_push_step(entries, &push_tmp100);
+    let push_tmp101: CoEntry = wt_entry(co_jstr(""));
+    entries = entries_push_step(entries, &push_tmp101);
+    return s46(entries, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true, 0, true);
+}
+
+fn s46(entries: Vec<CoEntry>, _t: i64, _b: bool, _u: i64, _c: bool, _v: i64, _d: bool, _w: i64, _e: bool, _x: i64, _f: bool, _y: i64, _g: bool, _z: i64, _h: bool, _aa: i64, _ab: bool, _ac: i64, _ad: bool, _ae: i64, _af: bool, _ag: i64, _ah: bool, _ai: i64, _aj: bool, _ak: i64, _al: bool, _am: i64, _an: bool, _ao: i64, _ap: bool, _aq: i64, _ar: bool, _as: i64, _at: bool, _au: i64, _av: bool, _aw: i64, _ax: bool, _ay: i64, _az: bool, _ba: i64, _bb: bool, _bc: i64, _bd: bool, _be: i64, _bf: bool, _bg: i64, _bh: bool, _bi: i64, _bj: bool) -> i64 {
+    let push_tmp102: CoEntry = wt_entry(co_jstr("a//b"));
+    entries = entries_push_step(entries, &push_tmp102);
+    let push_tmp103: CoEntry = wt_entry(jnum("5"));
+    entries = entries_push_step(entries, &push_tmp103);
+    let push_tmp104: CoEntry = co_entry_document(cfg(None, None, extra1("worktree", JsonE::Obj(Vec::new()))));
+    entries = entries_push_step(entries, &push_tmp104);
+    let push_tmp105: CoEntry = co_entry_directory(co_lit("/cfg"));
+    entries = entries_push_step(entries, &push_tmp105);
+    let trace: Vec<Str> = co_apply_worktree(&entries, co_lit("/home/u"), co_lit("/proj"));
+    let out: Str = co_lit("");
+    let i: u64 = 0;
+    while i < trace.len() {
+        if i > 0 { out = str_cat(out, co_lit(";")); };
+        out = str_cat(out, trace[i]);
+        i = i + 1;
+    }
+    line(co_lit("wt1"), out);
+    return 0;
+}
