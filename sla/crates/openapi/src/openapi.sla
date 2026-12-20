@@ -1,0 +1,1241 @@
+// Openapi -- SLA port of lib/openapi.ml (OpenAPI document
+// post-processing: parameter-description lifting and
+// stabilization, plus the bundled gzip snapshots).
+//
+// Mapping notes:
+//   - Json.t maps to the json crate's JsonT face
+//     (json_find / jsonm_to_string mirror Json.find /
+//     Json.to_string; Number keeps source text).
+//   - Provider_bedrock.sha256_hex is the shared_cache
+//     sha256_util face (same algorithm and output).
+//   - Openapi_snapshot's data face is mechanically
+//     extracted in openapi_snapshot_face.sla;
+//     Web_shell_snapshot is the web_shell_snapshot crate.
+//   - gunzip_text's gzip subprocess is the pure-SLA
+//     decompressor in openapi_gzip.sla; the
+//     Which_util/Global_paths gzip-availability gate is
+//     kept for real. The process environment arrives as
+//     an explicit EnvPair list (the original reads
+//     Sys.getenv_opt), so callers thread the same env
+//     Global_paths.current would read.
+//   - The document_cache / web_shell_cache refs become an
+//     explicit OaCache threaded through calls (failure is
+//     not cached, exactly like the original).
+//   - failwith in canonical/stabilize becomes an
+//     ok/err result pair carrying the exact message.
+//   - rename_refs' function argument becomes an assoc
+//     list plus a transitive flag (the two original call
+//     sites are assoc lookup and transitive assoc
+//     resolution; GAPS.md G90).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../shared_cache/src/sha256_util.sla"
+@import "../../global_paths/src/global_paths.sla"
+@import "../../which_util/src/which_util.sla"
+@import "../../web_shell_snapshot/src/web_shell_snapshot.sla"
+@import "openapi_gzip.sla"
+@import "openapi_snapshot_face.sla"
+
+struct OaPair {
+    name: Str,
+    value: Str,
+}
+
+struct OaJsonOut {
+    value: JsonT,
+    ok: bool,
+    err: Str,
+}
+
+fn oa_ok_json(value: JsonT) -> OaJsonOut {
+    return OaJsonOut { value: value, ok: true, err: str_empty() };
+}
+
+fn oa_err_json(msg: Str) -> OaJsonOut {
+    return OaJsonOut { value: JsonT::JNull, ok: false, err: msg };
+}
+
+fn oa_str_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    let result: i64 = 0;
+    let decided: bool = false;
+    while i < n && !decided {
+        let ba: i64 = str_byte(a, i);
+        let bb: i64 = str_byte(b, i);
+        if ba != bb {
+            result = ba - bb;
+            decided = true;
+        };
+        i = i + 1;
+    }
+    if !decided {
+        if a.len < b.len { result = -1; };
+        if a.len > b.len { result = 1; };
+    };
+    return result;
+}
+
+fn oa_assoc_opt(pairs: &Vec<OaPair>, name: Str) -> Option<Str> {
+    let found: Option<Str> = None;
+    let done: bool = false;
+    let i: i64 = 0;
+    while i < len(pairs) && !done {
+        if str_equal(pairs[i].name, name) {
+            found = Some(str_cat(pairs[i].value, str_empty()));
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn oa_mem_assoc(fields: &Vec<JsonTField>, name: Str) -> bool {
+    let found: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) && !found {
+        if str_equal(fields[i].key, name) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn oa_assoc_json(fields: &Vec<JsonTField>, name: Str) -> Option<JsonT> {
+    let found: Option<JsonT> = None;
+    let done: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) && !done {
+        if str_equal(fields[i].key, name) {
+            found = Some(json_t_clone(&fields[i].value));
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn oa_mem_str(list: &Vec<Str>, name: Str) -> bool {
+    let found: bool = false;
+    let i: i64 = 0;
+    while i < len(list) && !found {
+        if str_equal(list[i], name) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn oa_sort_fields(fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        idx.push(i);
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(idx) {
+        let cur: i64 = idx[a];
+        let b: i64 = a;
+        let shifting: bool = true;
+        while b > 0 && shifting {
+            if oa_str_compare(fields[idx[b - 1]].key, fields[cur].key) > 0 {
+                idx[b] = idx[b - 1];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        idx[b] = cur;
+        a = a + 1;
+    }
+    let out: Vec<JsonTField> = Vec::new();
+    let k: i64 = 0;
+    while k < len(idx) {
+        out.push(JsonTField {
+            key: str_cat(fields[idx[k]].key, str_empty()),
+            value: json_t_clone(&fields[idx[k]].value),
+        });
+        k = k + 1;
+    }
+    return out;
+}
+
+// --- liftParameterDescriptions ---
+
+fn oa_remove_field(name: Str, fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !str_equal(fields[i].key, name) {
+            out.push(JsonTField {
+                key: str_cat(fields[i].key, str_empty()),
+                value: json_t_clone(&fields[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn oa_is_description(node: &JsonT) -> bool {
+    return match node {
+        JsonT::JObject(fields) => {
+            if len(fields) == 1 && str_equal(fields[0].key, str_from_string("description")) {
+                match json_as_string(&fields[0].value) {
+                    Some(_) => { true },
+                    None => { false }
+                }
+            } else {
+                false
+            }
+        },
+        _ => { false }
+    };
+}
+
+fn oa_description_of(node: &JsonT) -> Option<Str> {
+    return match node {
+        JsonT::JObject(fields) => {
+            if len(fields) == 1 && str_equal(fields[0].key, str_from_string("description")) {
+                json_as_string(&fields[0].value)
+            } else {
+                None
+            }
+        },
+        _ => { None }
+    };
+}
+
+fn oa_lift_parameter(parameter: &JsonT) -> JsonT {
+    return match parameter {
+        JsonT::JObject(fields) => {
+            let desc: Option<JsonT> =
+                json_find(str_from_string("description"), parameter);
+            let schema: Option<JsonT> =
+                json_find(str_from_string("schema"), parameter);
+            match desc {
+                Some(_) => { json_t_clone(parameter) },
+                None => {
+                    match schema {
+                        None => { json_t_clone(parameter) },
+                        Some(sv) => {
+                            match sv {
+                                JsonT::JObject(schema_fields) => {
+                                    let fields_v: Vec<JsonTField> = fields;
+                                    let schema_v: Vec<JsonTField> = schema_fields;
+                                    oa_lift_with_schema(&fields_v, &schema_v)
+                                },
+                                _ => { json_t_clone(parameter) }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ => { json_t_clone(parameter) }
+    };
+}
+
+fn oa_schema_all_of(schema_obj: &JsonT) -> Vec<JsonT> {
+    return match json_find(str_from_string("allOf"), schema_obj) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(members) => { members },
+                _ => { Vec::new() }
+            }
+        },
+        None => { Vec::new() }
+    };
+}
+
+fn oa_find_lift_description(
+    schema_obj: &JsonT,
+    all_of: &Vec<JsonT>,
+) -> Option<Str> {
+    let description: Option<Str> = None;
+    let i: i64 = 0;
+    let done: bool = false;
+    while i < len(all_of) && !done {
+        match oa_description_of(&all_of[i]) {
+            Some(s) => {
+                description = Some(s);
+                done = true;
+            },
+            None => { }
+        };
+        i = i + 1;
+    }
+    match description {
+        Some(_) => { return description; },
+        None => { }
+    };
+    return match json_find(str_from_string("description"), schema_obj) {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+}
+
+fn oa_build_new_schema(
+    schema_fields: &Vec<JsonTField>,
+    all_of: &Vec<JsonT>,
+) -> JsonT {
+    let rest0: Vec<JsonTField> =
+        oa_remove_field(str_from_string("description"), schema_fields);
+    let rest: Vec<JsonTField> =
+        oa_remove_field(str_from_string("allOf"), &rest0);
+    let kept: Vec<JsonT> = Vec::new();
+    let j: i64 = 0;
+    while j < len(all_of) {
+        if !oa_is_description(&all_of[j]) {
+            kept.push(json_t_clone(&all_of[j]));
+        };
+        j = j + 1;
+    }
+    if len(kept) == 0 {
+        return JsonT::JObject(rest);
+    };
+    if len(kept) == 1 && len(rest) == 0 {
+        return json_t_clone(&kept[0]);
+    };
+    let with_all: Vec<JsonTField> = oa_clone_fields(&rest);
+    with_all.push(JsonTField {
+        key: str_from_string("allOf"),
+        value: JsonT::JArray(kept),
+    });
+    return JsonT::JObject(with_all);
+}
+
+fn oa_apply_lift(
+    fields: &Vec<JsonTField>,
+    new_schema: &JsonT,
+    text: Str,
+) -> JsonT {
+    let out: Vec<JsonTField> = Vec::new();
+    let k: i64 = 0;
+    while k < len(fields) {
+        if str_equal(fields[k].key, str_from_string("schema")) {
+            out.push(JsonTField {
+                key: str_cat(fields[k].key, str_empty()),
+                value: json_t_clone(new_schema),
+            });
+        } else {
+            out.push(JsonTField {
+                key: str_cat(fields[k].key, str_empty()),
+                value: json_t_clone(&fields[k].value),
+            });
+        };
+        k = k + 1;
+    }
+    out.push(JsonTField {
+        key: str_from_string("description"),
+        value: JsonT::JString(text),
+    });
+    return JsonT::JObject(out);
+}
+
+fn oa_lift_with_schema(
+    fields: &Vec<JsonTField>,
+    schema_fields: &Vec<JsonTField>,
+) -> JsonT {
+    let schema_obj: JsonT = JsonT::JObject(oa_clone_fields(schema_fields));
+    let all_of: Vec<JsonT> = oa_schema_all_of(&schema_obj);
+    return match oa_find_lift_description(&schema_obj, &all_of) {
+        None => { JsonT::JObject(oa_clone_fields(fields)) },
+        Some(text) => {
+            let new_schema: JsonT = oa_build_new_schema(schema_fields, &all_of);
+            oa_apply_lift(fields, &new_schema, text)
+        }
+    };
+}
+
+fn oa_clone_fields(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField {
+            key: str_cat(fields[i].key, str_empty()),
+            value: json_t_clone(&fields[i].value),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn oa_replace_field(
+    fields: &Vec<JsonTField>,
+    name: Str,
+    value: &JsonT,
+) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let k: i64 = 0;
+    while k < len(fields) {
+        if str_equal(fields[k].key, name) {
+            out.push(JsonTField {
+                key: str_cat(fields[k].key, str_empty()),
+                value: json_t_clone(value),
+            });
+        } else {
+            out.push(JsonTField {
+                key: str_cat(fields[k].key, str_empty()),
+                value: json_t_clone(&fields[k].value),
+            });
+        };
+        k = k + 1;
+    }
+    return out;
+}
+
+fn oa_lift_operation(operation: &JsonT) -> JsonT {
+    return match operation {
+        JsonT::JObject(op_fields) => {
+            match json_find(str_from_string("parameters"), operation) {
+                Some(v) => {
+                    match v {
+                        JsonT::JArray(params) => {
+                            let lifted: Vec<JsonT> = Vec::new();
+                            let i: i64 = 0;
+                            while i < len(params) {
+                                lifted.push(oa_lift_parameter(&params[i]));
+                                i = i + 1;
+                            }
+                            let op_v: Vec<JsonTField> = op_fields;
+                            let lifted_arr: JsonT = JsonT::JArray(lifted);
+                            JsonT::JObject(oa_replace_field(
+                                &op_v,
+                                str_from_string("parameters"),
+                                &lifted_arr,
+                            ))
+                        },
+                        _ => { json_t_clone(operation) }
+                    }
+                },
+                None => { json_t_clone(operation) }
+            }
+        },
+        _ => { json_t_clone(operation) }
+    };
+}
+
+fn oa_clone_items(items: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(json_t_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn oa_lift_paths(paths: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let new_paths: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(paths) {
+        new_paths.push(JsonTField {
+            key: str_cat(paths[i].key, str_empty()),
+            value: oa_lift_path_item(&paths[i].value),
+        });
+        i = i + 1;
+    }
+    return new_paths;
+}
+
+fn oa_lift_parameter_descriptions(document: &JsonT) -> JsonT {
+    return match document {
+        JsonT::JObject(fields) => {
+            match json_find(str_from_string("paths"), document) {
+                Some(v) => {
+                    match v {
+                        JsonT::JObject(paths) => {
+                            let fields_v: Vec<JsonTField> = fields;
+                            let paths_v: Vec<JsonTField> = paths;
+                            let new_paths_obj: JsonT =
+                                JsonT::JObject(oa_lift_paths(&paths_v));
+                            JsonT::JObject(oa_replace_field(
+                                &fields_v,
+                                str_from_string("paths"),
+                                &new_paths_obj,
+                            ))
+                        },
+                        _ => { json_t_clone(document) }
+                    }
+                },
+                None => { json_t_clone(document) }
+            }
+        },
+        _ => { json_t_clone(document) }
+    };
+}
+
+fn oa_lift_path_item(item: &JsonT) -> JsonT {
+    return match item {
+        JsonT::JObject(operations) => {
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(operations) {
+                out.push(JsonTField {
+                    key: str_cat(operations[i].key, str_empty()),
+                    value: oa_lift_operation(&operations[i].value),
+                });
+                i = i + 1;
+            }
+            JsonT::JObject(out)
+        },
+        _ => { json_t_clone(item) }
+    };
+}
+
+// --- stabilizeOpenApi ---
+
+fn oa_prefix() -> Str {
+    return str_from_string("#/components/schemas/");
+}
+
+fn oa_starts_with(p: Str, s: Str) -> bool {
+    if s.len < p.len { return false; };
+    return str_equal(str_sub(s, 0, p.len), p);
+}
+
+fn oa_ref_name(node: &JsonT) -> Option<Str> {
+    return match node {
+        JsonT::JString(value) => {
+            let prefix: Str = oa_prefix();
+            if oa_starts_with(prefix, value) {
+                Some(str_sub(value, prefix.len, value.len - prefix.len))
+            } else {
+                None
+            }
+        },
+        _ => { None }
+    };
+}
+
+struct OaRename {
+    pairs: Vec<OaPair>,
+    transitive: bool,
+}
+
+fn oa_apply_rename(rename: &OaRename, name: Str) -> Str {
+    if rename.transitive {
+        let cur: Str = str_cat(name, str_empty());
+        let stepping: bool = true;
+        while stepping {
+            match oa_assoc_opt(&rename.pairs, cur) {
+                Some(next) => { cur = next; },
+                None => { stepping = false; }
+            };
+        }
+        return cur;
+    };
+    return match oa_assoc_opt(&rename.pairs, name) {
+        Some(next) => { next },
+        None => { str_cat(name, str_empty()) }
+    };
+}
+
+fn oa_rename_field(rename: &OaRename, field: &JsonTField) -> JsonTField {
+    let key: Str = str_cat(field.key, str_empty());
+    let renamed: Option<Str> = if str_equal(key, str_from_string("$ref")) {
+        oa_ref_name(&field.value)
+    } else {
+        None
+    };
+    return match renamed {
+        Some(name) => {
+            JsonTField {
+                key: key,
+                value: JsonT::JString(str_cat(
+                    oa_prefix(),
+                    oa_apply_rename(rename, name),
+                )),
+            }
+        },
+        None => {
+            JsonTField {
+                key: key,
+                value: oa_rename_refs(rename, &field.value),
+            }
+        }
+    };
+}
+
+fn oa_rename_refs(rename: &OaRename, node: &JsonT) -> JsonT {
+    return match node {
+        JsonT::JArray(items) => {
+            let out: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                out.push(oa_rename_refs(rename, &items[i]));
+                i = i + 1;
+            }
+            JsonT::JArray(out)
+        },
+        JsonT::JObject(fields) => {
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                out.push(oa_rename_field(rename, &fields[i]));
+                i = i + 1;
+            }
+            JsonT::JObject(out)
+        },
+        _ => { json_t_clone(node) }
+    };
+}
+
+fn oa_canonical_array(
+    inline_schemas: &Vec<JsonTField>,
+    seen: &Vec<Str>,
+    items: &Vec<JsonT>,
+) -> OaJsonOut {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    let failed: OaJsonOut = oa_ok_json(JsonT::JNull);
+    let has_failed: bool = false;
+    while i < len(items) && !has_failed {
+        let r: OaJsonOut = oa_canonical(inline_schemas, seen, &items[i]);
+        if r.ok {
+            out.push(r.value);
+        } else {
+            failed = r;
+            has_failed = true;
+        };
+        i = i + 1;
+    }
+    if has_failed {
+        return failed;
+    };
+    return oa_ok_json(JsonT::JArray(out));
+}
+
+fn oa_canonical_inline(
+    inline_schemas: &Vec<JsonTField>,
+    seen: &Vec<Str>,
+    name: Str,
+) -> OaJsonOut {
+    if oa_mem_str(seen, name) {
+        return oa_err_json(str_cat(
+            str_from_string("Recursive anonymous OpenAPI component: "),
+            name,
+        ));
+    };
+    let target: JsonT = match oa_assoc_json(inline_schemas, name) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+    let seen2: Vec<Str> = Vec::new();
+    seen2.push(str_cat(name, str_empty()));
+    let si: i64 = 0;
+    while si < len(seen) {
+        seen2.push(str_cat(seen[si], str_empty()));
+        si = si + 1;
+    }
+    return oa_canonical(inline_schemas, &seen2, &target);
+}
+
+struct OaFieldOut {
+    field: JsonTField,
+    ok: bool,
+    err: Str,
+}
+
+fn oa_canonical_field(
+    inline_schemas: &Vec<JsonTField>,
+    seen: &Vec<Str>,
+    field: &JsonTField,
+) -> OaFieldOut {
+    let key: Str = str_cat(field.key, str_empty());
+    let refname: Option<Str> = if str_equal(key, str_from_string("$ref")) {
+        oa_ref_name(&field.value)
+    } else {
+        None
+    };
+    match refname {
+        Some(name) => {
+            if oa_mem_assoc(inline_schemas, name) {
+                let r: OaJsonOut = oa_canonical_inline(inline_schemas, seen, name);
+                return OaFieldOut {
+                    field: JsonTField { key: key, value: r.value },
+                    ok: r.ok,
+                    err: r.err,
+                };
+            };
+        },
+        None => { }
+    };
+    let r: OaJsonOut = oa_canonical(inline_schemas, seen, &field.value);
+    return OaFieldOut {
+        field: JsonTField { key: key, value: r.value },
+        ok: r.ok,
+        err: r.err,
+    };
+}
+
+fn oa_canonical_object(
+    inline_schemas: &Vec<JsonTField>,
+    seen: &Vec<Str>,
+    fields: &Vec<JsonTField>,
+) -> OaJsonOut {
+    let sorted: Vec<JsonTField> = oa_sort_fields(oa_clone_fields(fields));
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    let failed: OaJsonOut = oa_ok_json(JsonT::JNull);
+    let has_failed: bool = false;
+    while i < len(sorted) && !has_failed {
+        let r: OaFieldOut = oa_canonical_field(inline_schemas, seen, &sorted[i]);
+        if r.ok {
+            out.push(r.field);
+        } else {
+            failed = oa_err_json(r.err);
+            has_failed = true;
+        };
+        i = i + 1;
+    }
+    if has_failed {
+        return failed;
+    };
+    return oa_ok_json(JsonT::JObject(out));
+}
+
+fn oa_canonical(
+    inline_schemas: &Vec<JsonTField>,
+    seen: &Vec<Str>,
+    node: &JsonT,
+) -> OaJsonOut {
+    return match node {
+        JsonT::JArray(items) => {
+            let items_v: Vec<JsonT> = items;
+            oa_canonical_array(inline_schemas, seen, &items_v)
+        },
+        JsonT::JObject(fields) => {
+            let fields_v: Vec<JsonTField> = fields;
+            oa_canonical_object(inline_schemas, seen, &fields_v)
+        },
+        _ => { oa_ok_json(json_t_clone(node)) }
+    };
+}
+
+struct OaStrOut {
+    text: Str,
+    ok: bool,
+    err: Str,
+}
+
+fn oa_shape(inline_schemas: &Vec<JsonTField>, node: &JsonT) -> OaStrOut {
+    let empty_seen: Vec<Str> = Vec::new();
+    let r: OaJsonOut = oa_canonical(inline_schemas, &empty_seen, node);
+    if r.ok {
+        return OaStrOut { text: jsonm_to_string(&r.value), ok: true, err: str_empty() };
+    };
+    return OaStrOut { text: str_empty(), ok: false, err: r.err };
+}
+
+fn oa_shape_plain(node: &JsonT) -> Str {
+    let empty_inline: Vec<JsonTField> = Vec::new();
+    return oa_shape(&empty_inline, node).text;
+}
+
+fn oa_strip_suffix_digits(name: Str) -> Str {
+    let i: i64 = name.len as i64;
+    let going: bool = true;
+    while i > 0 && going {
+        let b: i64 = str_byte(name, (i - 1) as u64);
+        if b >= 48 && b <= 57 {
+            i = i - 1;
+        } else {
+            going = false;
+        };
+    }
+    return str_sub(name, 0, i as u64);
+}
+
+fn oa_strip_underscore_digits(name: Str) -> Str {
+    let n: i64 = name.len as i64;
+    let i: i64 = n;
+    let going: bool = true;
+    while i > 0 && going {
+        let b: i64 = str_byte(name, (i - 1) as u64);
+        if b >= 48 && b <= 57 {
+            i = i - 1;
+        } else {
+            going = false;
+        };
+    }
+    if i < n && i > 0 && str_byte(name, (i - 1) as u64) == 95 {
+        return str_sub(name, 0, (i - 1) as u64);
+    };
+    if i == n && n > 0 && str_byte(name, (n - 1) as u64) == 95 {
+        return str_sub(name, 0, (n - 1) as u64);
+    };
+    return str_cat(name, str_empty());
+}
+
+fn oa_encoded_base(name: Str) -> Option<Str> {
+    let base: Str = oa_strip_underscore_digits(name);
+    if !str_equal(base, name) && base.len >= 7
+        && str_equal(str_sub(base, base.len - 7, 7), str_from_string("Encoded"))
+    {
+        return Some(base);
+    };
+    return None;
+}
+
+fn oa_schemas_of(document: &JsonT) -> Vec<JsonTField> {
+    return match json_find(str_from_string("components"), document) {
+        Some(components) => {
+            match json_find(str_from_string("schemas"), &components) {
+                Some(v) => {
+                    match v {
+                        JsonT::JObject(schemas) => { schemas },
+                        _ => { Vec::new() }
+                    }
+                },
+                None => { Vec::new() }
+            }
+        },
+        None => { Vec::new() }
+    };
+}
+
+fn oa_object_fields(node: &JsonT) -> Option<Vec<JsonTField>> {
+    return match node {
+        JsonT::JObject(fields) => { Some(oa_clone_fields(&fields)) },
+        _ => { None }
+    };
+}
+
+fn oa_with_schemas_field(
+    field: &JsonTField,
+    schemas: &Vec<JsonTField>,
+) -> JsonTField {
+    let key: Str = str_cat(field.key, str_empty());
+    if str_equal(key, str_from_string("components")) {
+        match oa_object_fields(&field.value) {
+            Some(comp) => {
+                let schemas_obj: JsonT = JsonT::JObject(oa_clone_fields(schemas));
+                return JsonTField {
+                    key: key,
+                    value: JsonT::JObject(oa_replace_field(
+                        &comp,
+                        str_from_string("schemas"),
+                        &schemas_obj,
+                    )),
+                };
+            },
+            None => { }
+        };
+    };
+    return JsonTField {
+        key: key,
+        value: json_t_clone(&field.value),
+    };
+}
+
+fn oa_with_schemas(document: &JsonT, schemas: &Vec<JsonTField>) -> JsonT {
+    return match document {
+        JsonT::JObject(fields) => {
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                out.push(oa_with_schemas_field(&fields[i], schemas));
+                i = i + 1;
+            }
+            JsonT::JObject(out)
+        },
+        _ => { json_t_clone(document) }
+    };
+}
+
+fn oa_folded_shape(
+    schemas: &Vec<JsonTField>,
+    copies: &Vec<OaPair>,
+    name: Str,
+) -> Str {
+    let rename: OaRename = OaRename {
+        pairs: oa_clone_pairs(copies),
+        transitive: true,
+    };
+    let target: JsonT = match oa_assoc_json(schemas, name) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+    let renamed: JsonT = oa_rename_refs(&rename, &target);
+    return oa_shape_plain(&renamed);
+}
+
+fn oa_clone_pairs(pairs: &Vec<OaPair>) -> Vec<OaPair> {
+    let out: Vec<OaPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        out.push(OaPair {
+            name: str_cat(pairs[i].name, str_empty()),
+            value: str_cat(pairs[i].value, str_empty()),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn oa_collapse_copies(document: &JsonT) -> JsonT {
+    let schemas: Vec<JsonTField> = oa_schemas_of(document);
+    let copies: Vec<OaPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(schemas) {
+        let name: Str = str_cat(schemas[i].key, str_empty());
+        let original: Str = oa_strip_underscore_digits(name);
+        if !str_equal(original, name) && oa_mem_assoc(&schemas, original) {
+            copies.push(OaPair { name: name, value: original });
+        };
+        i = i + 1;
+    }
+    let live: i64 = len(copies);
+    let pruning: bool = true;
+    while pruning {
+        let before: i64 = live;
+        let snapshot: Vec<OaPair> = Vec::new();
+        let s: i64 = 0;
+        while s < live {
+            snapshot.push(OaPair {
+                name: str_cat(copies[s].name, str_empty()),
+                value: str_cat(copies[s].value, str_empty()),
+            });
+            s = s + 1;
+        }
+        let w: i64 = 0;
+        let j: i64 = 0;
+        while j < before {
+            let copy_name: Str = str_cat(snapshot[j].name, str_empty());
+            let orig_name: Str = str_cat(snapshot[j].value, str_empty());
+            if str_equal(
+                oa_folded_shape(&schemas, &snapshot, copy_name),
+                oa_folded_shape(&schemas, &snapshot, orig_name),
+            ) {
+                copies[w] = OaPair { name: copy_name, value: orig_name };
+                w = w + 1;
+            };
+            j = j + 1;
+        }
+        live = w;
+        if live == before { pruning = false; };
+    }
+    if live == 0 {
+        return json_t_clone(document);
+    };
+    let final_copies: Vec<OaPair> = Vec::new();
+    let fc: i64 = 0;
+    while fc < live {
+        final_copies.push(OaPair {
+            name: str_cat(copies[fc].name, str_empty()),
+            value: str_cat(copies[fc].value, str_empty()),
+        });
+        fc = fc + 1;
+    }
+    let rename: OaRename = OaRename { pairs: final_copies, transitive: true };
+    let result: JsonT = oa_rename_refs(&rename, document);
+    let result_schemas: Vec<JsonTField> = oa_schemas_of(&result);
+    let filtered: Vec<JsonTField> = Vec::new();
+    let k: i64 = 0;
+    while k < len(result_schemas) {
+        let nm: Str = str_cat(result_schemas[k].key, str_empty());
+        match oa_assoc_opt(&rename.pairs, nm) {
+            Some(_) => { },
+            None => {
+                filtered.push(JsonTField {
+                    key: nm,
+                    value: json_t_clone(&result_schemas[k].value),
+                });
+            }
+        };
+        k = k + 1;
+    }
+    return oa_with_schemas(&result, &filtered);
+}
+
+fn oa_stabilize_families(schemas: &Vec<JsonTField>) -> Vec<Str> {
+    let families: Vec<Str> = Vec::new();
+    let fam_names: Vec<Str> = Vec::new();
+    fam_names.push(str_from_string("Union_"));
+    fam_names.push(str_from_string("Objects_"));
+    fam_names.push(str_from_string("Arrays_"));
+    let fi: i64 = 0;
+    while fi < len(fam_names) {
+        if oa_mem_assoc(schemas, fam_names[fi]) {
+            families.push(str_cat(fam_names[fi], str_empty()));
+        };
+        fi = fi + 1;
+    }
+    return families;
+}
+
+fn oa_stabilize_encoded(schemas: &Vec<JsonTField>) -> Vec<Str> {
+    let encoded: Vec<Str> = Vec::new();
+    let ei: i64 = 0;
+    while ei < len(schemas) {
+        match oa_encoded_base(schemas[ei].key) {
+            Some(base) => { encoded.push(base); },
+            None => { }
+        };
+        ei = ei + 1;
+    }
+    return encoded;
+}
+
+fn oa_stabilize_anonymous(
+    schemas: &Vec<JsonTField>,
+    families: &Vec<Str>,
+    encoded: &Vec<Str>,
+) -> Vec<JsonTField> {
+    let anonymous: Vec<JsonTField> = Vec::new();
+    let ai: i64 = 0;
+    while ai < len(schemas) {
+        let nm: Str = str_cat(schemas[ai].key, str_empty());
+        if oa_mem_str(families, oa_strip_suffix_digits(nm))
+            || oa_mem_str(encoded, oa_strip_underscore_digits(nm))
+        {
+            anonymous.push(JsonTField {
+                key: nm,
+                value: json_t_clone(&schemas[ai].value),
+            });
+        };
+        ai = ai + 1;
+    }
+    return anonymous;
+}
+
+struct OaRenamesOut {
+    pairs: Vec<OaPair>,
+    ok: bool,
+    err: Str,
+}
+
+fn oa_stabilize_renames(anonymous: &Vec<JsonTField>) -> OaRenamesOut {
+    let renames: Vec<OaPair> = Vec::new();
+    let ri: i64 = 0;
+    let failed: Str = str_empty();
+    let has_failed: bool = false;
+    while ri < len(anonymous) && !has_failed {
+        let nm: Str = str_cat(anonymous[ri].key, str_empty());
+        let shaped: OaStrOut = oa_shape(anonymous, &anonymous[ri].value);
+        if !shaped.ok {
+            failed = shaped.err;
+            has_failed = true;
+        } else {
+            let hash: Str = sha256_hex(shaped.text);
+            let target: Str = str_cat(
+                str_cat(oa_strip_underscore_digits(nm), str_from_string("_")),
+                str_sub(hash, 0, 12),
+            );
+            renames.push(OaPair { name: nm, value: target });
+        };
+        ri = ri + 1;
+    }
+    return OaRenamesOut { pairs: renames, ok: !has_failed, err: failed };
+}
+
+struct OaStableOut {
+    stable: Vec<JsonTField>,
+    ok: bool,
+    err: Str,
+}
+
+fn oa_stabilize_fold(
+    result_schemas: &Vec<JsonTField>,
+    rename: &OaRename,
+) -> OaStableOut {
+    let stable: Vec<JsonTField> = Vec::new();
+    let si: i64 = 0;
+    let failed: Str = str_empty();
+    let has_failed: bool = false;
+    while si < len(result_schemas) && !has_failed {
+        let nm: Str = str_cat(result_schemas[si].key, str_empty());
+        let target: Str = oa_apply_rename(rename, nm);
+        match oa_assoc_json(&stable, target) {
+            Some(previous) => {
+                if !str_equal(
+                    oa_shape_plain(&previous),
+                    oa_shape_plain(&result_schemas[si].value),
+                ) {
+                    failed = str_cat(
+                        str_from_string(
+                            "Content-addressed OpenAPI component collision: ",
+                        ),
+                        target,
+                    );
+                    has_failed = true;
+                };
+            },
+            None => { }
+        };
+        if !has_failed && !oa_mem_assoc(&stable, target) {
+            stable.push(JsonTField {
+                key: target,
+                value: json_t_clone(&result_schemas[si].value),
+            });
+        };
+        si = si + 1;
+    }
+    return OaStableOut { stable: stable, ok: !has_failed, err: failed };
+}
+
+fn oa_stabilize(document: &JsonT) -> OaJsonOut {
+    let schemas: Vec<JsonTField> = oa_schemas_of(document);
+    let families: Vec<Str> = oa_stabilize_families(&schemas);
+    let encoded: Vec<Str> = oa_stabilize_encoded(&schemas);
+    let anonymous: Vec<JsonTField> =
+        oa_stabilize_anonymous(&schemas, &families, &encoded);
+    let renames_out: OaRenamesOut = oa_stabilize_renames(&anonymous);
+    if !renames_out.ok {
+        return oa_err_json(renames_out.err);
+    };
+    let rename: OaRename = OaRename { pairs: renames_out.pairs, transitive: false };
+    let result: JsonT = oa_rename_refs(&rename, document);
+    let result_schemas: Vec<JsonTField> = oa_schemas_of(&result);
+    let fold_out: OaStableOut = oa_stabilize_fold(&result_schemas, &rename);
+    if !fold_out.ok {
+        return oa_err_json(fold_out.err);
+    };
+    let sorted_stable: Vec<JsonTField> = oa_sort_fields(fold_out.stable);
+    let with_stable: JsonT = oa_with_schemas(&result, &sorted_stable);
+    return oa_ok_json(oa_collapse_copies(&with_stable));
+}
+
+// --- bundled document (full schema snapshot) ---
+
+fn oa_base64_value(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b - 65; };
+    if b >= 97 && b <= 122 { return b - 97 + 26; };
+    if b >= 48 && b <= 57 { return b - 48 + 52; };
+    if b == 43 { return 62; };
+    if b == 47 { return 63; };
+    if b == 61 { return -1; };
+    return -2;
+}
+
+fn oa_base64_decode(text: Str) -> Option<Str> {
+    let length: i64 = text.len as i64;
+    if length % 4 != 0 { return None; };
+    let out: Vec<u8> = Vec::new();
+    let ok: bool = true;
+    let i: i64 = 0;
+    while i < length && ok {
+        let a: i64 = oa_base64_value(str_byte(text, i as u64));
+        let b: i64 = oa_base64_value(str_byte(text, (i + 1) as u64));
+        let c: i64 = oa_base64_value(str_byte(text, (i + 2) as u64));
+        let d: i64 = oa_base64_value(str_byte(text, (i + 3) as u64));
+        if a < 0 || b < 0 || c == -2 || d == -2 {
+            ok = false;
+        } else {
+            out.push(((a << 2) | (b >> 4)) as u8);
+            if c >= 0 {
+                out.push((((b & 15) << 4) | (c >> 2)) as u8);
+            };
+            if d >= 0 && c >= 0 {
+                out.push((((c & 3) << 6) | d) as u8);
+            };
+        };
+        i = i + 4;
+    }
+    if ok { return Some(str_from_vec(out)); };
+    return None;
+}
+
+fn oa_env_clone(env: &Vec<EnvPair>) -> Vec<EnvPair> {
+    let out: Vec<EnvPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(env) {
+        out.push(EnvPair {
+            key: str_cat(env[i].key, str_empty()),
+            value: str_cat(env[i].value, str_empty()),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn oa_gunzip_text(env: Vec<EnvPair>, text: Str) -> Option<Str> {
+    let paths: GlobalPaths = gp_of_env(oa_env_clone(&env));
+    let found: Option<Str> = which_which(
+        Some(env),
+        Some(paths.bin),
+        str_from_string("gzip"),
+    );
+    return match found {
+        None => { None },
+        Some(_) => { oa_gunzip_inflate(text) }
+    };
+}
+
+struct OaCache {
+    doc: Option<Str>,
+    shell: Option<Str>,
+}
+
+struct OaTextOut {
+    cache: OaCache,
+    text: Option<Str>,
+}
+
+fn oa_cache_empty() -> OaCache {
+    return OaCache { doc: None, shell: None };
+}
+
+fn oa_opt_clone(o: &Option<Str>) -> Option<Str> {
+    return match o {
+        Some(s) => { Some(str_cat(s, str_empty())) },
+        None => { None }
+    };
+}
+
+fn oa_document_text(cache: OaCache, env: Vec<EnvPair>) -> OaTextOut {
+    match oa_opt_clone(&cache.doc) {
+        Some(text) => {
+            return OaTextOut { cache: cache, text: Some(text) };
+        },
+        None => { }
+    };
+    let decoded: Option<Str> = match oa_base64_decode(openapi_snapshot_gzip_base64()) {
+        Some(raw) => { oa_gunzip_text(env, raw) },
+        None => { None }
+    };
+    return match decoded {
+        Some(text) => {
+            if (text.len as i64) == openapi_snapshot_raw_length() {
+                let new_cache: OaCache = OaCache {
+                    doc: Some(str_cat(text, str_empty())),
+                    shell: oa_opt_clone(&cache.shell),
+                };
+                OaTextOut { cache: new_cache, text: Some(text) }
+            } else {
+                OaTextOut { cache: cache, text: None }
+            }
+        },
+        None => { OaTextOut { cache: cache, text: None } }
+    };
+}
+
+fn oa_web_shell_text(cache: OaCache, env: Vec<EnvPair>) -> OaTextOut {
+    match oa_opt_clone(&cache.shell) {
+        Some(text) => {
+            return OaTextOut { cache: cache, text: Some(text) };
+        },
+        None => { }
+    };
+    let decoded: Option<Str> =
+        match oa_base64_decode(web_shell_snapshot_gzip_base64()) {
+            Some(raw) => { oa_gunzip_text(env, raw) },
+            None => { None }
+        };
+    return match decoded {
+        Some(text) => {
+            if (text.len as i64) == web_shell_snapshot_raw_length() {
+                let new_cache: OaCache = OaCache {
+                    doc: oa_opt_clone(&cache.doc),
+                    shell: Some(str_cat(text, str_empty())),
+                };
+                OaTextOut { cache: new_cache, text: Some(text) }
+            } else {
+                OaTextOut { cache: cache, text: None }
+            }
+        },
+        None => { OaTextOut { cache: cache, text: None } }
+    };
+}

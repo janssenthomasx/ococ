@@ -1,0 +1,4 @@
+name = "openapi"
+deps = ["str_util", "json", "shared_cache", "global_paths", "which_util", "web_shell_snapshot"]
+entry = "src/openapi.sla"
+oracle = "lib/openapi.ml (+ lib/json.ml, lib/global_paths.ml, lib/which_util.ml, lib/openapi_snapshot.ml, lib/web_shell_snapshot.ml; Provider_bedrock.sha256_hex extracted)"

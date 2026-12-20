@@ -123,4 +123,5 @@ members = [
     "skill_discovery",
     "tool_schema_projection",
     "ai_speech",
+    "openapi",
 ]

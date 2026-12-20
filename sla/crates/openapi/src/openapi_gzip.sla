@@ -1,0 +1,1105 @@
+// Openapi gzip face -- pure-SLA replacement for the
+// `gzip -dc` subprocess Openapi.gunzip_text spawns in
+// lib/openapi.ml (Unix.pipe + create_process + Thread
+// writer). The SLA subset has no process-spawn surface
+// (GAPS.md G37/G48), so decompression is implemented here
+// and mirrors gzip 1.12's observable behavior: gzip
+// members (header flags FEXTRA/FNAME/FCOMMENT/FHCRC,
+// multi-member concatenation, trailing-zero tolerance,
+// trailing-garbage rejection, CRC32/ISIZE checks),
+// DEFLATE (stored/fixed/dynamic blocks with gzip's
+// Huffman build rules), compress .Z LZW (block-mode
+// clear codes, code-width growth with group alignment,
+// table-full freeze), and single-entry zip extraction
+// (stored/deflate, data descriptors, more-than-one-entry
+// rejection). The pack format (1f 1e) is not implemented
+// (GAPS.md G89). Every failure maps to None, exactly like
+// a nonzero gzip exit status in the original.
+@import "../../str_util/src/str_util.sla"
+
+// --- CRC-32 (IEEE, as gzip) ---
+
+fn oa_crc_table() -> Vec<i64> {
+    let table: Vec<i64> = Vec::new();
+    let n: i64 = 0;
+    while n < 256 {
+        let c: i64 = n;
+        let k: i64 = 0;
+        while k < 8 {
+            if (c & 1) != 0 {
+                c = 3988292384 ^ (c >> 1);
+            } else {
+                c = c >> 1;
+            };
+            k = k + 1;
+        }
+        table.push(c);
+        n = n + 1;
+    }
+    return table;
+}
+
+fn oa_crc_update(table: &Vec<i64>, crc: i64, byte: i64) -> i64 {
+    return table[(crc ^ byte) & 255] ^ (crc >> 8);
+}
+
+fn oa_crc_of_str(table: &Vec<i64>, s: Str, from: i64, upto: i64) -> i64 {
+    let crc: i64 = 4294967295;
+    let i: i64 = from;
+    while i < upto {
+        crc = oa_crc_update(table, crc, str_byte(s, i as u64));
+        i = i + 1;
+    }
+    return crc ^ 4294967295;
+}
+
+fn oa_crc_of_vec(table: &Vec<i64>, v: &Vec<u8>, from: i64, upto: i64) -> i64 {
+    let crc: i64 = 4294967295;
+    let i: i64 = from;
+    while i < upto {
+        crc = oa_crc_update(table, crc, v[i] as i64);
+        i = i + 1;
+    }
+    return crc ^ 4294967295;
+}
+
+// --- DEFLATE bit reader (LSB-first) ---
+
+struct OaBits {
+    data: Str,
+    bitpos: i64,
+    total: i64,
+}
+
+fn oa_bits_new(data: Str, bytepos: i64) -> OaBits {
+    return OaBits {
+        data: data,
+        bitpos: bytepos * 8,
+        total: (data.len as i64) * 8,
+    };
+}
+
+struct OaBitOut {
+    bits: OaBits,
+    value: i64,
+    ok: bool,
+}
+
+fn oa_getbits(bits: OaBits, count: i64) -> OaBitOut {
+    if bits.bitpos + count > bits.total {
+        return OaBitOut { bits: bits, value: 0, ok: false };
+    };
+    let value: i64 = 0;
+    let i: i64 = 0;
+    let pos: i64 = bits.bitpos;
+    while i < count {
+        let byte: i64 = str_byte(bits.data, (pos / 8) as u64);
+        let bit: i64 = (byte >> (pos % 8)) & 1;
+        value = value | (bit << i);
+        pos = pos + 1;
+        i = i + 1;
+    }
+    return OaBitOut {
+        bits: OaBits { data: bits.data, bitpos: pos, total: bits.total },
+        value: value,
+        ok: true,
+    };
+}
+
+fn oa_getbit(bits: OaBits) -> OaBitOut {
+    return oa_getbits(bits, 1);
+}
+
+// --- Huffman codes (canonical, gzip build rules) ---
+// Build rejects oversubscribed codes and incomplete codes,
+// except a single 1-bit code and the empty code (which
+// builds but fails on use), matching gzip's inflate.
+
+struct OaHuff {
+    counts: Vec<i64>,
+    symbols: Vec<i64>,
+    maxlen: i64,
+    ok: bool,
+}
+
+fn oa_huff_build(lengths: &Vec<i64>) -> OaHuff {
+    let counts: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 16 {
+        counts.push(0);
+        i = i + 1;
+    }
+    let total: i64 = 0;
+    let maxlen: i64 = 0;
+    let j: i64 = 0;
+    while j < len(lengths) {
+        let l: i64 = lengths[j];
+        if l < 0 || l > 15 {
+            return OaHuff { counts: counts, symbols: Vec::new(), maxlen: 0, ok: false };
+        };
+        if l > 0 {
+            counts[l] = counts[l] + 1;
+            total = total + 1;
+            if l > maxlen { maxlen = l; };
+        };
+        j = j + 1;
+    }
+    let left: i64 = 1;
+    let len_i: i64 = 1;
+    let oversub: bool = false;
+    while len_i <= 15 {
+        left = left << 1;
+        left = left - counts[len_i];
+        if left < 0 { oversub = true; };
+        len_i = len_i + 1;
+    }
+    if oversub {
+        return OaHuff { counts: counts, symbols: Vec::new(), maxlen: 0, ok: false };
+    };
+    if left > 0 && total != 0 && !(total == 1 && maxlen == 1) {
+        return OaHuff { counts: counts, symbols: Vec::new(), maxlen: 0, ok: false };
+    };
+    let offs: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < 16 {
+        offs.push(0);
+        k = k + 1;
+    }
+    let m: i64 = 1;
+    while m < 15 {
+        offs[m + 1] = offs[m] + counts[m];
+        m = m + 1;
+    }
+    let symbols: Vec<i64> = Vec::new();
+    let s: i64 = 0;
+    while s < total {
+        symbols.push(0);
+        s = s + 1;
+    }
+    let t: i64 = 0;
+    while t < len(lengths) {
+        let l2: i64 = lengths[t];
+        if l2 > 0 {
+            symbols[offs[l2]] = t;
+            offs[l2] = offs[l2] + 1;
+        };
+        t = t + 1;
+    }
+    return OaHuff { counts: counts, symbols: symbols, maxlen: maxlen, ok: true };
+}
+
+struct OaDecOut {
+    bits: OaBits,
+    symbol: i64,
+    ok: bool,
+}
+
+fn oa_huff_decode(huff: &OaHuff, bits: OaBits) -> OaDecOut {
+    let code: i64 = 0;
+    let first: i64 = 0;
+    let index: i64 = 0;
+    let len_i: i64 = 1;
+    let cur: OaBits = bits;
+    while len_i <= huff.maxlen {
+        let b: OaBitOut = oa_getbit(cur);
+        if !b.ok {
+            return OaDecOut { bits: cur, symbol: 0, ok: false };
+        };
+        cur = b.bits;
+        code = (code << 1) | b.value;
+        let count: i64 = huff.counts[len_i];
+        if code - first < count {
+            return OaDecOut {
+                bits: cur,
+                symbol: huff.symbols[index + (code - first)],
+                ok: true,
+            };
+        };
+        index = index + count;
+        first = (first + count) << 1;
+        len_i = len_i + 1;
+    }
+    return OaDecOut { bits: cur, symbol: 0, ok: false };
+}
+
+// --- DEFLATE inflate ---
+
+fn oa_len_base(sym: i64) -> i64 {
+    if sym == 257 { return 3; };
+    if sym == 258 { return 4; };
+    if sym == 259 { return 5; };
+    if sym == 260 { return 6; };
+    if sym == 261 { return 7; };
+    if sym == 262 { return 8; };
+    if sym == 263 { return 9; };
+    if sym == 264 { return 10; };
+    if sym == 265 { return 11; };
+    if sym == 266 { return 13; };
+    if sym == 267 { return 15; };
+    if sym == 268 { return 17; };
+    if sym == 269 { return 19; };
+    if sym == 270 { return 23; };
+    if sym == 271 { return 27; };
+    if sym == 272 { return 31; };
+    if sym == 273 { return 35; };
+    if sym == 274 { return 43; };
+    if sym == 275 { return 51; };
+    if sym == 276 { return 59; };
+    if sym == 277 { return 67; };
+    if sym == 278 { return 83; };
+    if sym == 279 { return 99; };
+    if sym == 280 { return 115; };
+    if sym == 281 { return 131; };
+    if sym == 282 { return 163; };
+    if sym == 283 { return 195; };
+    if sym == 284 { return 227; };
+    return 258;
+}
+
+fn oa_len_extra(sym: i64) -> i64 {
+    if sym >= 257 && sym <= 264 { return 0; };
+    if sym >= 265 && sym <= 268 { return 1; };
+    if sym >= 269 && sym <= 272 { return 2; };
+    if sym >= 273 && sym <= 276 { return 3; };
+    if sym >= 277 && sym <= 280 { return 4; };
+    if sym >= 281 && sym <= 284 { return 5; };
+    return 0;
+}
+
+fn oa_dist_base(sym: i64) -> i64 {
+    if sym == 0 { return 1; };
+    if sym == 1 { return 2; };
+    if sym == 2 { return 3; };
+    if sym == 3 { return 4; };
+    if sym == 4 { return 5; };
+    if sym == 5 { return 7; };
+    if sym == 6 { return 9; };
+    if sym == 7 { return 13; };
+    if sym == 8 { return 17; };
+    if sym == 9 { return 25; };
+    if sym == 10 { return 33; };
+    if sym == 11 { return 49; };
+    if sym == 12 { return 65; };
+    if sym == 13 { return 97; };
+    if sym == 14 { return 129; };
+    if sym == 15 { return 193; };
+    if sym == 16 { return 257; };
+    if sym == 17 { return 385; };
+    if sym == 18 { return 513; };
+    if sym == 19 { return 769; };
+    if sym == 20 { return 1025; };
+    if sym == 21 { return 1537; };
+    if sym == 22 { return 2049; };
+    if sym == 23 { return 3073; };
+    if sym == 24 { return 4097; };
+    if sym == 25 { return 6145; };
+    if sym == 26 { return 8193; };
+    if sym == 27 { return 12289; };
+    if sym == 28 { return 16385; };
+    return 24577;
+}
+
+fn oa_dist_extra(sym: i64) -> i64 {
+    if sym >= 0 && sym <= 3 { return 0; };
+    if sym == 4 || sym == 5 { return 1; };
+    if sym == 6 || sym == 7 { return 2; };
+    if sym == 8 || sym == 9 { return 3; };
+    if sym == 10 || sym == 11 { return 4; };
+    if sym == 12 || sym == 13 { return 5; };
+    if sym == 14 || sym == 15 { return 6; };
+    if sym == 16 || sym == 17 { return 7; };
+    if sym == 18 || sym == 19 { return 8; };
+    if sym == 20 || sym == 21 { return 9; };
+    if sym == 22 || sym == 23 { return 10; };
+    if sym == 24 || sym == 25 { return 11; };
+    if sym == 26 || sym == 27 { return 12; };
+    return 13;
+}
+
+struct OaInflateOut {
+    out: Vec<u8>,
+    endpos: i64,
+    bitpos: i64,
+    ok: bool,
+}
+
+fn oa_inflate_block_data(
+    lit: &OaHuff,
+    dist: &OaHuff,
+    bits: OaBits,
+    out: Vec<u8>,
+) -> OaInflateOut {
+    let cur: OaBits = bits;
+    let done: bool = false;
+    let failed: bool = false;
+    while !done && !failed {
+        let d: OaDecOut = oa_huff_decode(lit, cur);
+        if !d.ok {
+            failed = true;
+        } else {
+            cur = d.bits;
+            let sym: i64 = d.symbol;
+            if sym < 256 {
+                out.push(sym as u8);
+            } else if sym == 256 {
+                done = true;
+            } else if sym >= 257 && sym <= 285 {
+                let length: i64 = oa_len_base(sym);
+                let ex: OaBitOut = oa_getbits(cur, oa_len_extra(sym));
+                if !ex.ok {
+                    failed = true;
+                } else {
+                    cur = ex.bits;
+                    length = length + ex.value;
+                    let dd: OaDecOut = oa_huff_decode(dist, cur);
+                    if !dd.ok || dd.symbol > 29 {
+                        failed = true;
+                    } else {
+                        cur = dd.bits;
+                        let distance: i64 = oa_dist_base(dd.symbol);
+                        let dex: OaBitOut =
+                            oa_getbits(cur, oa_dist_extra(dd.symbol));
+                        if !dex.ok {
+                            failed = true;
+                        } else {
+                            cur = dex.bits;
+                            distance = distance + dex.value;
+                            if distance > len(out) {
+                                failed = true;
+                            } else {
+                                let copied: i64 = 0;
+                                while copied < length {
+                                    let src: i64 = len(out) - distance;
+                                    out.push(out[src]);
+                                    copied = copied + 1;
+                                }
+                            };
+                        };
+                    };
+                };
+            } else {
+                failed = true;
+            };
+        };
+    }
+    return OaInflateOut {
+        out: out,
+        endpos: (cur.bitpos + 7) / 8,
+        bitpos: cur.bitpos,
+        ok: !failed,
+    };
+}
+
+fn oa_fixed_lit_lengths() -> Vec<i64> {
+    let lengths: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 288 {
+        if i < 144 {
+            lengths.push(8);
+        } else if i < 256 {
+            lengths.push(9);
+        } else if i < 280 {
+            lengths.push(7);
+        } else {
+            lengths.push(8);
+        };
+        i = i + 1;
+    }
+    return lengths;
+}
+
+fn oa_fixed_dist_lengths() -> Vec<i64> {
+    let lengths: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 32 {
+        lengths.push(5);
+        i = i + 1;
+    }
+    return lengths;
+}
+
+struct OaDynOut {
+    lit: OaHuff,
+    dist: OaHuff,
+    bits: OaBits,
+    ok: bool,
+}
+
+fn oa_cl_order(i: i64) -> i64 {
+    if i == 0 { return 16; };
+    if i == 1 { return 17; };
+    if i == 2 { return 18; };
+    if i == 3 { return 0; };
+    if i == 4 { return 8; };
+    if i == 5 { return 7; };
+    if i == 6 { return 9; };
+    if i == 7 { return 6; };
+    if i == 8 { return 10; };
+    if i == 9 { return 5; };
+    if i == 10 { return 11; };
+    if i == 11 { return 4; };
+    if i == 12 { return 12; };
+    if i == 13 { return 3; };
+    if i == 14 { return 13; };
+    if i == 15 { return 2; };
+    if i == 16 { return 14; };
+    if i == 17 { return 1; };
+    return 15;
+}
+
+fn oa_bad_huff() -> OaHuff {
+    return OaHuff {
+        counts: Vec::new(),
+        symbols: Vec::new(),
+        maxlen: 0,
+        ok: false,
+    };
+}
+
+
+struct OaLengthsOut {
+    lengths: Vec<i64>,
+    bits: OaBits,
+    ok: bool,
+}
+
+fn oa_read_lengths(cl: &OaHuff, bits: OaBits, total: i64) -> OaLengthsOut {
+    let cur: OaBits = bits;
+    let lengths: Vec<i64> = Vec::new();
+    let prev: i64 = 0;
+    let failed: bool = false;
+    while len(lengths) < total && !failed {
+        let d: OaDecOut = oa_huff_decode(cl, cur);
+        if !d.ok {
+            failed = true;
+        } else {
+            cur = d.bits;
+            let sym: i64 = d.symbol;
+            if sym < 16 {
+                lengths.push(sym);
+                prev = sym;
+            } else {
+                let r: OaRepeatOut = oa_read_repeat(cur, sym);
+                if !r.ok || len(lengths) + r.reps > total {
+                    failed = true;
+                } else {
+                    cur = r.bits;
+                    let fill: i64 = prev;
+                    if sym != 16 { fill = 0; };
+                    let q: i64 = 0;
+                    while q < r.reps {
+                        lengths.push(fill);
+                        q = q + 1;
+                    }
+                    prev = fill;
+                };
+            };
+        };
+    }
+    return OaLengthsOut { lengths: lengths, bits: cur, ok: !failed };
+}
+
+struct OaRepeatOut {
+    bits: OaBits,
+    reps: i64,
+    ok: bool,
+}
+
+fn oa_read_repeat(bits: OaBits, sym: i64) -> OaRepeatOut {
+    if sym == 16 {
+        let r: OaBitOut = oa_getbits(bits, 2);
+        return OaRepeatOut { bits: r.bits, reps: r.value + 3, ok: r.ok };
+    };
+    if sym == 17 {
+        let r: OaBitOut = oa_getbits(bits, 3);
+        return OaRepeatOut { bits: r.bits, reps: r.value + 3, ok: r.ok };
+    };
+    let r: OaBitOut = oa_getbits(bits, 7);
+    return OaRepeatOut { bits: r.bits, reps: r.value + 11, ok: r.ok };
+}
+
+fn oa_dynamic_tables(bits: OaBits) -> OaDynOut {
+    let cur: OaBits = bits;
+    let hlit_o: OaBitOut = oa_getbits(cur, 5);
+    if !hlit_o.ok { return OaDynOut { lit: oa_bad_huff(), dist: oa_bad_huff(), bits: cur, ok: false }; };
+    cur = hlit_o.bits;
+    let hlit: i64 = hlit_o.value + 257;
+    let hdist_o: OaBitOut = oa_getbits(cur, 5);
+    if !hdist_o.ok { return OaDynOut { lit: oa_bad_huff(), dist: oa_bad_huff(), bits: cur, ok: false }; };
+    cur = hdist_o.bits;
+    let hdist: i64 = hdist_o.value + 1;
+    if hlit > 286 || hdist > 30 {
+        return OaDynOut { lit: oa_bad_huff(), dist: oa_bad_huff(), bits: cur, ok: false };
+    };
+    let hclen_o: OaBitOut = oa_getbits(cur, 4);
+    if !hclen_o.ok { return OaDynOut { lit: oa_bad_huff(), dist: oa_bad_huff(), bits: cur, ok: false }; };
+    cur = hclen_o.bits;
+    let hclen: i64 = hclen_o.value + 4;
+    let cl_lengths: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 19 {
+        cl_lengths.push(0);
+        i = i + 1;
+    }
+    let failed: bool = false;
+    let j: i64 = 0;
+    while j < hclen && !failed {
+        let v: OaBitOut = oa_getbits(cur, 3);
+        if !v.ok {
+            failed = true;
+        } else {
+            cur = v.bits;
+            cl_lengths[oa_cl_order(j)] = v.value;
+        };
+        j = j + 1;
+    }
+    if failed { return OaDynOut { lit: oa_bad_huff(), dist: oa_bad_huff(), bits: cur, ok: false }; };
+    let cl: OaHuff = oa_huff_build(&cl_lengths);
+    if !cl.ok { return OaDynOut { lit: oa_bad_huff(), dist: oa_bad_huff(), bits: cur, ok: false }; };
+    let total: i64 = hlit + hdist;
+    let lr: OaLengthsOut = oa_read_lengths(&cl, cur, total);
+    if !lr.ok {
+        return OaDynOut { lit: oa_bad_huff(), dist: oa_bad_huff(), bits: cur, ok: false };
+    };
+    cur = lr.bits;
+    let lengths: Vec<i64> = lr.lengths;
+    let lit_lengths: Vec<i64> = Vec::new();
+    let a: i64 = 0;
+    while a < hlit {
+        lit_lengths.push(lengths[a]);
+        a = a + 1;
+    }
+    let dist_lengths: Vec<i64> = Vec::new();
+    let b: i64 = 0;
+    while b < hdist {
+        dist_lengths.push(lengths[hlit + b]);
+        b = b + 1;
+    }
+    let lit: OaHuff = oa_huff_build(&lit_lengths);
+    let dist: OaHuff = oa_huff_build(&dist_lengths);
+    if !lit.ok || !dist.ok {
+        return OaDynOut { lit: oa_bad_huff(), dist: oa_bad_huff(), bits: cur, ok: false };
+    };
+    return OaDynOut { lit: lit, dist: dist, bits: cur, ok: true };
+}
+
+fn oa_inflate(data: Str, bytepos: i64, out: Vec<u8>) -> OaInflateOut {
+    let bits: OaBits = oa_bits_new(data, bytepos);
+    let failed: bool = false;
+    let final_seen: bool = false;
+    while !failed && !final_seen {
+        let bf: OaBitOut = oa_getbit(bits);
+        if !bf.ok {
+            failed = true;
+        } else {
+            bits = bf.bits;
+            let bt: OaBitOut = oa_getbits(bits, 2);
+            if !bt.ok {
+                failed = true;
+            } else {
+                bits = bt.bits;
+                if bt.value == 0 {
+                    bits = OaBits {
+                        data: bits.data,
+                        bitpos: ((bits.bitpos + 7) / 8) * 8,
+                        total: bits.total,
+                    };
+                    let len_o: OaBitOut = oa_getbits(bits, 16);
+                    if !len_o.ok {
+                        failed = true;
+                    } else {
+                        bits = len_o.bits;
+                        let nlen_o: OaBitOut = oa_getbits(bits, 16);
+                        if !nlen_o.ok {
+                            failed = true;
+                        } else {
+                            bits = nlen_o.bits;
+                            if (len_o.value ^ nlen_o.value) != 65535 {
+                                failed = true;
+                            } else {
+                                let n: i64 = 0;
+                                while n < len_o.value && !failed {
+                                    let byte_o: OaBitOut = oa_getbits(bits, 8);
+                                    if !byte_o.ok {
+                                        failed = true;
+                                    } else {
+                                        bits = byte_o.bits;
+                                        out.push(byte_o.value as u8);
+                                    };
+                                    n = n + 1;
+                                }
+                            };
+                        };
+                    };
+                } else if bt.value == 1 {
+                    let fl: Vec<i64> = oa_fixed_lit_lengths();
+                    let fd: Vec<i64> = oa_fixed_dist_lengths();
+                    let lit: OaHuff = oa_huff_build(&fl);
+                    let dist: OaHuff = oa_huff_build(&fd);
+                    let r: OaInflateOut = oa_inflate_block_data(&lit, &dist, bits, out);
+                    out = r.out;
+                    bits = OaBits {
+                        data: data,
+                        bitpos: r.bitpos,
+                        total: bits.total,
+                    };
+                    if !r.ok { failed = true; };
+                } else if bt.value == 2 {
+                    let dt: OaDynOut = oa_dynamic_tables(bits);
+                    if !dt.ok {
+                        failed = true;
+                    } else {
+                        let r: OaInflateOut =
+                            oa_inflate_block_data(&dt.lit, &dt.dist, dt.bits, out);
+                        out = r.out;
+                        bits = OaBits {
+                            data: data,
+                            bitpos: r.bitpos,
+                            total: bits.total,
+                        };
+                        if !r.ok { failed = true; };
+                    };
+                } else {
+                    failed = true;
+                };
+                if bf.value == 1 { final_seen = true; };
+            };
+        };
+    }
+    return OaInflateOut {
+        out: out,
+        endpos: (bits.bitpos + 7) / 8,
+        bitpos: bits.bitpos,
+        ok: !failed && final_seen,
+    };
+}
+
+// --- gzip members ---
+
+fn oa_le16(s: Str, pos: i64) -> i64 {
+    return str_byte(s, pos as u64) | (str_byte(s, (pos + 1) as u64) << 8);
+}
+
+fn oa_le32(s: Str, pos: i64) -> i64 {
+    return str_byte(s, pos as u64)
+        | (str_byte(s, (pos + 1) as u64) << 8)
+        | (str_byte(s, (pos + 2) as u64) << 16)
+        | (str_byte(s, (pos + 3) as u64) << 24);
+}
+
+struct OaMemberOut {
+    out: Vec<u8>,
+    endpos: i64,
+    ok: bool,
+}
+
+fn oa_gzip_member(
+    table: &Vec<i64>,
+    data: Str,
+    pos: i64,
+    out: Vec<u8>,
+) -> OaMemberOut {
+    let n: i64 = data.len as i64;
+    if pos + 10 > n {
+        return OaMemberOut { out: out, endpos: pos, ok: false };
+    };
+    if str_byte(data, pos as u64) != 31 || str_byte(data, (pos + 1) as u64) != 139 {
+        return OaMemberOut { out: out, endpos: pos, ok: false };
+    };
+    if str_byte(data, (pos + 2) as u64) != 8 {
+        return OaMemberOut { out: out, endpos: pos, ok: false };
+    };
+    let flg: i64 = str_byte(data, (pos + 3) as u64);
+    if (flg & 224) != 0 {
+        return OaMemberOut { out: out, endpos: pos, ok: false };
+    };
+    let p: i64 = pos + 10;
+    let failed: bool = false;
+    if (flg & 4) != 0 {
+        if p + 2 > n {
+            failed = true;
+        } else {
+            let xlen: i64 = oa_le16(data, p);
+            p = p + 2 + xlen;
+            if p > n { failed = true; };
+        };
+    };
+    if (flg & 8) != 0 && !failed {
+        let found: bool = false;
+        while p < n && !found {
+            if str_byte(data, p as u64) == 0 { found = true; };
+            p = p + 1;
+        }
+        if !found { failed = true; };
+    };
+    if (flg & 16) != 0 && !failed {
+        let found: bool = false;
+        while p < n && !found {
+            if str_byte(data, p as u64) == 0 { found = true; };
+            p = p + 1;
+        }
+        if !found { failed = true; };
+    };
+    if (flg & 2) != 0 && !failed {
+        if p + 2 > n {
+            failed = true;
+        } else {
+            let want: i64 = oa_le16(data, p);
+            let got: i64 = oa_crc_of_str(table, data, pos, p) & 65535;
+            if want != got { failed = true; };
+            p = p + 2;
+        };
+    };
+    if failed {
+        return OaMemberOut { out: out, endpos: pos, ok: false };
+    };
+    let out_start: i64 = len(out);
+    let r: OaInflateOut = oa_inflate(data, p, out);
+    if !r.ok {
+        return OaMemberOut { out: r.out, endpos: pos, ok: false };
+    };
+    let tp: i64 = r.endpos;
+    if tp + 8 > n {
+        return OaMemberOut { out: r.out, endpos: pos, ok: false };
+    };
+    let crc_want: i64 = oa_le32(data, tp);
+    let isize_want: i64 = oa_le32(data, tp + 4);
+    let crc_got: i64 = oa_crc_of_vec(table, &r.out, out_start, len(r.out));
+    let isize_got: i64 = (len(r.out) - out_start) % 4294967296;
+    if crc_want != crc_got || isize_want != isize_got {
+        return OaMemberOut { out: r.out, endpos: pos, ok: false };
+    };
+    return OaMemberOut { out: r.out, endpos: tp + 8, ok: true };
+}
+
+fn oa_gunzip_members(data: Str) -> Option<Str> {
+    let table: Vec<i64> = oa_crc_table();
+    let n: i64 = data.len as i64;
+    let out: Vec<u8> = Vec::new();
+    let pos: i64 = 0;
+    let members: i64 = 0;
+    let failed: bool = false;
+    let done: bool = false;
+    while !failed && !done {
+        if pos == n {
+            done = members > 0;
+            if members == 0 { failed = true; };
+        } else if members > 0 && oa_all_zero(data, pos) {
+            done = true;
+        } else {
+            let r: OaMemberOut = oa_gzip_member(&table, data, pos, out);
+            out = r.out;
+            if !r.ok {
+                failed = true;
+            } else {
+                pos = r.endpos;
+                members = members + 1;
+            };
+        };
+    }
+    if failed { return None; };
+    return Some(str_from_vec(out));
+}
+
+fn oa_all_zero(data: Str, from: i64) -> bool {
+    let i: i64 = from;
+    let n: i64 = data.len as i64;
+    let all: bool = true;
+    while i < n {
+        if str_byte(data, i as u64) != 0 { all = false; };
+        i = i + 1;
+    }
+    return all;
+}
+
+// --- compress .Z LZW (gzip unlzw) ---
+
+struct OaLzwState {
+    width: i64,
+    maxcode: i64,
+    free: i64,
+    bitpos: i64,
+    group_start: i64,
+    in_group: i64,
+    total: i64,
+}
+
+struct OaLzwCode {
+    state: OaLzwState,
+    code: i64,
+    eof: bool,
+}
+
+fn oa_lzw_align(state: OaLzwState, width: i64) -> OaLzwState {
+    if state.in_group > 0 {
+        let nb: i64 = state.group_start + width * 8;
+        return OaLzwState {
+            width: state.width,
+            maxcode: state.maxcode,
+            free: state.free,
+            bitpos: nb,
+            group_start: nb,
+            in_group: 0,
+            total: state.total,
+        };
+    };
+    return state;
+}
+
+fn oa_lzw_getcode(data: Str, state: OaLzwState, maxmax: i64, maxbits: i64) -> OaLzwCode {
+    let st: OaLzwState = state;
+    if st.free > st.maxcode {
+        let old_width: i64 = st.width;
+        st = oa_lzw_align(st, old_width);
+        let new_width: i64 = old_width + 1;
+        let new_maxcode: i64 = (1 << new_width) - 1;
+        if new_width == maxbits { new_maxcode = maxmax; };
+        st = OaLzwState {
+            width: new_width,
+            maxcode: new_maxcode,
+            free: st.free,
+            bitpos: st.bitpos,
+            group_start: st.group_start,
+            in_group: st.in_group,
+            total: st.total,
+        };
+    };
+    if st.bitpos + st.width > st.total {
+        return OaLzwCode { state: st, code: 0, eof: true };
+    };
+    let value: i64 = 0;
+    let i: i64 = 0;
+    let pos: i64 = st.bitpos;
+    while i < st.width {
+        let byte: i64 = str_byte(data, (pos / 8) as u64);
+        let bit: i64 = (byte >> (pos % 8)) & 1;
+        value = value | (bit << i);
+        pos = pos + 1;
+        i = i + 1;
+    }
+    let in_group: i64 = st.in_group + 1;
+    let group_start: i64 = st.group_start;
+    if in_group == 8 {
+        in_group = 0;
+        group_start = pos;
+    };
+    return OaLzwCode {
+        state: OaLzwState {
+            width: st.width,
+            maxcode: st.maxcode,
+            free: st.free,
+            bitpos: pos,
+            group_start: group_start,
+            in_group: in_group,
+            total: st.total,
+        },
+        code: value,
+        eof: false,
+    };
+}
+
+fn oa_lzw_clear(state: OaLzwState) -> OaLzwState {
+    let st: OaLzwState = oa_lzw_align(state, state.width);
+    return OaLzwState {
+        width: 9,
+        maxcode: 511,
+        free: 257,
+        bitpos: st.bitpos,
+        group_start: st.group_start,
+        in_group: st.in_group,
+        total: st.total,
+    };
+}
+
+fn oa_unlzw(data: Str) -> Option<Str> {
+    let n: i64 = data.len as i64;
+    if n < 3 { return None; };
+    let b2: i64 = str_byte(data, 2);
+    let maxbits: i64 = b2 & 31;
+    let block: bool = (b2 & 128) != 0;
+    if maxbits > 16 { return None; };
+    let maxmax: i64 = 1 << maxbits;
+    let prefix: Vec<i64> = Vec::new();
+    let suffix: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 65536 {
+        prefix.push(-1);
+        suffix.push(0);
+        i = i + 1;
+    }
+    let free0: i64 = 256;
+    if block { free0 = 257; };
+    let state: OaLzwState = OaLzwState {
+        width: 9,
+        maxcode: 511,
+        free: free0,
+        bitpos: 24,
+        group_start: 24,
+        in_group: 0,
+        total: n * 8,
+    };
+    let out: Vec<u8> = Vec::new();
+    let first: OaLzwCode = oa_lzw_getcode(data, state, maxmax, maxbits);
+    if first.eof { return Some(str_from_vec(out)); };
+    if first.code > 255 { return None; };
+    state = first.state;
+    out.push(first.code as u8);
+    let oldcode: i64 = first.code;
+    let finchar: i64 = first.code;
+    let failed: bool = false;
+    let done: bool = false;
+    while !failed && !done {
+        let c: OaLzwCode = oa_lzw_getcode(data, state, maxmax, maxbits);
+        if c.eof {
+            done = true;
+        } else {
+            state = c.state;
+            let code: i64 = c.code;
+            if block && code == 256 {
+                state = oa_lzw_clear(state);
+                let literal: bool = false;
+                while !literal && !failed && !done {
+                    let c2: OaLzwCode = oa_lzw_getcode(data, state, maxmax, maxbits);
+                    if c2.eof {
+                        done = true;
+                    } else {
+                        state = c2.state;
+                        if block && c2.code == 256 {
+                            state = oa_lzw_clear(state);
+                        } else if c2.code > 255 {
+                            failed = true;
+                        } else {
+                            out.push(c2.code as u8);
+                            oldcode = c2.code;
+                            finchar = c2.code;
+                            literal = true;
+                        };
+                    };
+                }
+            } else {
+                let incode: i64 = code;
+                let stack: Vec<i64> = Vec::new();
+                if code >= state.free {
+                    if code > state.free {
+                        failed = true;
+                    } else {
+                        stack.push(finchar);
+                        code = oldcode;
+                    };
+                };
+                if !failed {
+                    while code > 255 {
+                        stack.push(suffix[code]);
+                        code = prefix[code];
+                    }
+                    finchar = code;
+                    stack.push(code);
+                    let si: i64 = len(stack) - 1;
+                    while si >= 0 {
+                        out.push(stack[si] as u8);
+                        si = si - 1;
+                    }
+                    if state.free < maxmax {
+                        prefix[state.free] = oldcode;
+                        suffix[state.free] = finchar;
+                        state = OaLzwState {
+                            width: state.width,
+                            maxcode: state.maxcode,
+                            free: state.free + 1,
+                            bitpos: state.bitpos,
+                            group_start: state.group_start,
+                            in_group: state.in_group,
+                            total: state.total,
+                        };
+                    };
+                    oldcode = incode;
+                };
+            };
+        };
+    }
+    if failed { return None; };
+    return Some(str_from_vec(out));
+}
+
+// --- single-entry zip (gzip's zip extraction) ---
+
+fn oa_zip_trailing_ok(data: Str, pos: i64) -> bool {
+    let n: i64 = data.len as i64;
+    if pos + 5 > n { return true; };
+    if str_byte(data, pos as u64) == 80
+        && str_byte(data, (pos + 1) as u64) == 75
+        && str_byte(data, (pos + 2) as u64) == 3
+        && str_byte(data, (pos + 3) as u64) == 4
+    {
+        return false;
+    };
+    return true;
+}
+
+fn oa_unzip(data: Str) -> Option<Str> {
+    let table: Vec<i64> = oa_crc_table();
+    let n: i64 = data.len as i64;
+    if n < 30 { return None; };
+    let flags: i64 = oa_le16(data, 6);
+    let method: i64 = oa_le16(data, 8);
+    if (flags & 1) != 0 { return None; };
+    if method != 0 && method != 8 { return None; };
+    let crc_hdr: i64 = oa_le32(data, 14);
+    let csize_hdr: i64 = oa_le32(data, 18);
+    let usize_hdr: i64 = oa_le32(data, 22);
+    let namelen: i64 = oa_le16(data, 26);
+    let extralen: i64 = oa_le16(data, 28);
+    let data_pos: i64 = 30 + namelen + extralen;
+    if data_pos > n { return None; };
+    let descriptor: bool = (flags & 8) != 0;
+    let out: Vec<u8> = Vec::new();
+    let endpos: i64 = data_pos;
+    if method == 0 {
+        if csize_hdr != usize_hdr { return None; };
+        if data_pos + csize_hdr > n { return None; };
+        let i: i64 = 0;
+        while i < csize_hdr {
+            out.push(str_byte(data, (data_pos + i) as u64) as u8);
+            i = i + 1;
+        }
+        endpos = data_pos + csize_hdr;
+    } else {
+        let r: OaInflateOut = oa_inflate(data, data_pos, out);
+        if !r.ok { return None; };
+        out = r.out;
+        endpos = r.endpos;
+    };
+    let crc_want: i64 = crc_hdr;
+    let usize_want: i64 = usize_hdr;
+    if descriptor {
+        if endpos + 16 > n { return None; };
+        crc_want = oa_le32(data, endpos + 4);
+        usize_want = oa_le32(data, endpos + 12);
+        endpos = endpos + 16;
+    };
+    if oa_crc_of_vec(&table, &out, 0, len(out)) != crc_want { return None; };
+    if (len(out) % 4294967296) != usize_want { return None; };
+    if !oa_zip_trailing_ok(data, endpos) { return None; };
+    return Some(str_from_vec(out));
+}
+
+// Dispatch on the gzip get_method magics. Pack (1f 1e)
+// returns None here; see GAPS.md G89.
+fn oa_gunzip_inflate(data: Str) -> Option<Str> {
+    let n: i64 = data.len as i64;
+    if n >= 2 && str_byte(data, 0) == 31 && str_byte(data, 1) == 139 {
+        return oa_gunzip_members(data);
+    };
+    if n >= 2 && str_byte(data, 0) == 31 && str_byte(data, 1) == 157 {
+        return oa_unlzw(data);
+    };
+    if n >= 4
+        && str_byte(data, 0) == 80
+        && str_byte(data, 1) == 75
+        && str_byte(data, 2) == 3
+        && str_byte(data, 3) == 4
+    {
+        return oa_unzip(data);
+    };
+    return None;
+}
