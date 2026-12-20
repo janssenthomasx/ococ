@@ -1,0 +1,2172 @@
+// Simulated_provider -- SLA port of lib/simulated_provider.ml
+// (simulation DRIVE backend: loopback WebSocket JSON-RPC control
+// server driving the scripted model + simulated tools).
+//
+// Pure logic is ported in full: capabilities, provider-safe tool
+// validation, canonical fingerprint, OpenAI chunk/SSE framing,
+// handshake, the llm.*/tool.* handle dispatch, settle/update
+// sequence discipline, endpoint/header parsing, and the
+// serve_client frame step.
+//
+// Host/IO/thread/callback surface (GAPS.md G10/G11), two-phase:
+//   - The mutable record + Mutex/Condition/Hashtbl/Queue state
+//     becomes an explicit SpState value mutated through borrows.
+//     Pending invocations stay in their Vec with in_pending=false
+//     after removal, mirroring the original where the blocking
+//     stream/invoke waiter retains the invocation object (and its
+//     event queue / completion) after the pending table drops it.
+//   - Clients are host-assigned i64 ids with a closed flag;
+//     send_text/notify/on_chunk/progress callbacks become
+//     SpEffect values the host performs in order. send_text's
+//     size/closed failures are decided here, before the effect.
+//   - Blocking waits become polls: sp_stream_poll consumes one
+//     queued event (status 0 = would block, host waits);
+//     sp_tool_completion reads the settled completion.
+//   - Socket bind/accept/read/write, thread spawn, and the
+//     Drive_manifest resolve behind ensure_started stay host:
+//     sp_start_plan/sp_start_finish, sp_serve_* steps, and
+//     sp_ensure_started_begin/finish bracket them. The direct
+//     host entry points trap loudly (panic 9511..9513); they
+//     never fabricate a socket, a manifest, or a callback result.
+//   - Json.parse error text is not in the json crate surface
+//     (jsonm_parse is Option-valued), so sp_dispatch takes the
+//     host parser's error message for the failure response,
+//     exactly the error.Json.message the original forwards.
+//   - JsonT payloads inside queue/state elements (invocation
+//     body, queued items, tool notification, completion
+//     structured/content) are stored as JSON text and parsed
+//     back at the use site; by-value JsonT fields there inline
+//     deep-copy glue past the fn-size limit (G9/G31). Number
+//     text and field order round-trip; payloads arrive
+//     parser-produced, so duplicate keys are already deduped.
+// Failures the original raises as Failure msg become ok=false /
+// error=msg results carrying the identical message text.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../websocket/src/websocket.sla"
+
+fn sp_lit(s: string) -> Str { return str_from_string(s); }
+
+// ---- JsonT serialization (borrow-push) ----
+// Byte-identical to json crate jsonm_to_string /
+// but writes through &Vec<u8> pushes.
+// The json crate writers thread Vec<u8> by value, which deep
+// copies the buffer per byte and exhausts the 256 MiB SA arena
+// on export-sized documents (measured: ~19 MiB per 786-byte
+// info_json serialization). json.sla itself is not modified.
+
+fn sp_write_byte(out: &Vec<u8>, b: i64) {
+    out.push(b as u8);
+}
+
+fn sp_write_str(out: &Vec<u8>, s: Str) {
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+}
+
+fn sp_write_lit(out: &Vec<u8>, s: string) {
+    sp_write_str(out, str_from_string(s));
+}
+
+fn sp_write_escaped(out: &Vec<u8>, s: Str) {
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 { out.push(92); out.push(34); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else if b == 10 { out.push(92); out.push(110); }
+        else if b == 13 { out.push(92); out.push(114); }
+        else if b == 9 { out.push(92); out.push(116); }
+        else if b == 8 { out.push(92); out.push(98); }
+        else if b == 12 { out.push(92); out.push(102); }
+        else if b < 32 {
+            out.push(92);
+            out.push(117);
+            out.push(48);
+            out.push(48);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); }
+            else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); }
+            else { out.push((87 + lo) as u8); };
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+}
+
+fn sp_write_jsont(out: &Vec<u8>, value: &JsonT) {
+    match value {
+        JsonT::JNull => { sp_write_lit(out, "null"); },
+        JsonT::JBool(b) => {
+            if b { sp_write_lit(out, "true"); }
+            else { sp_write_lit(out, "false"); };
+        },
+        JsonT::JNumber(raw) => { sp_write_str(out, raw); },
+        JsonT::JString(text) => { sp_write_escaped(out, text); },
+        JsonT::JArray(items) => {
+            out.push(91);
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out.push(44); };
+                sp_write_jsont(out, &items[i]);
+                i = i + 1;
+            }
+            out.push(93);
+        },
+        JsonT::JObject(fields) => {
+            out.push(123);
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out.push(44); };
+                sp_write_escaped(out, fields[i].key);
+                out.push(58);
+                sp_write_jsont(out, &fields[i].value);
+                i = i + 1;
+            }
+            out.push(125);
+        }
+    };
+}
+
+fn sp_jsont_to_string(value: &JsonT) -> Str {
+    let out: Vec<u8> = Vec::new();
+    sp_write_jsont(&out, value);
+    return str_from_vec(out);
+}
+
+fn sp_i64_s(n: i64) -> Str { return str_from_string(format("{}", n)); }
+fn sp_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+
+fn sp_capabilities() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sp_lit("llm.attach"));
+    out.push(sp_lit("llm.chunk"));
+    out.push(sp_lit("llm.finish"));
+    out.push(sp_lit("llm.disconnect"));
+    out.push(sp_lit("llm.pending"));
+    out.push(sp_lit("llm.request"));
+    out.push(sp_lit("llm.tool-input-delta"));
+    out.push(sp_lit("tool.attach"));
+    out.push(sp_lit("tool.update"));
+    out.push(sp_lit("tool.finish"));
+    out.push(sp_lit("tool.fail"));
+    out.push(sp_lit("tool.invocation"));
+    out.push(sp_lit("tool.cancel"));
+    return out;
+}
+
+fn sp_openai_url() -> Str {
+    return sp_lit("https://api.openai.com/v1/chat/completions");
+}
+
+fn sp_max_outbound_bytes() -> i64 { return 67108864; }
+
+// ---- JsonT helpers (lib/json.ml Json.t via the json crate) ----
+
+fn sp_field(key: string, value: &JsonT) -> Option<JsonT> {
+    return json_find(sp_lit(key), value);
+}
+
+fn sp_string_field(value: &JsonT, name: string) -> Option<Str> {
+    return match sp_field(name, value) {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+}
+
+fn sp_string_field_or(value: &JsonT, name: string, fallback: string) -> Str {
+    return match sp_string_field(value, name) {
+        Some(s) => { s },
+        None => { sp_lit(fallback) }
+    };
+}
+
+fn sp_f(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: sp_lit(key), value: value };
+}
+
+fn sp_js(s: string) -> JsonT { return JsonT::JString(sp_lit(s)); }
+fn sp_jstr(s: Str) -> JsonT { return JsonT::JString(s); }
+fn sp_jbool(b: bool) -> JsonT { return JsonT::JBool(b); }
+fn sp_jnum(n: i64) -> JsonT { return JsonT::JNumber(sp_i64_s(n)); }
+
+fn sp_push_field_value(fields: &Vec<JsonTField>, field: JsonTField) {
+    fields.push(field);
+}
+
+fn sp_obj1(a: JsonTField) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    sp_push_field_value(&f, a);
+    return JsonT::JObject(f);
+}
+
+fn sp_obj2(a: JsonTField, b: JsonTField) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    sp_push_field_value(&f, a);
+    sp_push_field_value(&f, b);
+    return JsonT::JObject(f);
+}
+
+fn sp_obj3(a: JsonTField, b: JsonTField, c: JsonTField) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    sp_push_field_value(&f, a);
+    sp_push_field_value(&f, b);
+    sp_push_field_value(&f, c);
+    return JsonT::JObject(f);
+}
+
+fn sp_arr1(a: JsonT) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    sp_push_json(&items, a);
+    return JsonT::JArray(items);
+}
+
+// One-push helpers: Vec<JsonTField>/Vec<JsonT> push glue inlines
+// ~1400 instructions per site (GAPS.md G9), so pushes go through
+// these shared helpers instead of open-coding at every site.
+fn sp_push_field(fields: &Vec<JsonTField>, key: string, value: JsonT) {
+    fields.push(JsonTField { key: sp_lit(key), value: value });
+}
+
+fn sp_push_json(items: &Vec<JsonT>, value: JsonT) {
+    items.push(value);
+}
+
+fn sp_clone_json(value: &JsonT) -> JsonT { return json_t_clone(value); }
+
+fn sp_clone_jsons(values: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        out.push(json_t_clone(&values[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Json.as_int: float_of_string_opt on Number text, integer-valued
+// and |f| < 2^53, then int_of_float.
+fn sp_as_int(value: &JsonT) -> Option<i64> {
+    return match value {
+        JsonT::JNumber(raw) => {
+            match jsone_parse_number_bits(raw) {
+                Some(bits) => {
+                    let f: f64 = f64_from_bits(bits);
+                    let bound: f64 = 9007199254740992.0;
+                    if f < bound && f > (0.0 - bound) {
+                        let n: i64 = f as i64;
+                        if (n as f64) == f { Some(n) } else { None }
+                    } else { None }
+                },
+                None => { None }
+            }
+        },
+        _ => { None }
+    };
+}
+
+// OCaml String.compare (byte lexicographic, shorter first).
+fn sp_str_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let x: i64 = str_byte(a, i);
+        let y: i64 = str_byte(b, i);
+        if x != y { return x - y; };
+        i = i + 1;
+    }
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn sp_split_char(s: Str, byte: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == byte {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start, s.len - start));
+    return out;
+}
+
+fn sp_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len {
+        let b: i64 = str_byte(s, lo);
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 { lo = lo + 1; }
+        else { break; };
+    }
+    let hi: u64 = s.len;
+    while hi > lo {
+        let b: i64 = str_byte(s, hi - 1);
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 { hi = hi - 1; }
+        else { break; };
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+fn sp_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); }
+        else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// OCaml int_of_string_opt on the 63-bit int: optional sign,
+// 0x/0o/0b prefixes, '_' separators between digits. None on
+// malformed input or overflow, exactly the original option face.
+fn sp_digit_value(b: i64, base: i64) -> i64 {
+    let v: i64 = -1;
+    if b >= 48 && b <= 57 { v = b - 48; }
+    else if b >= 97 && b <= 122 { v = b - 87; }
+    else if b >= 65 && b <= 90 { v = b - 55; };
+    if v >= base { return -1; };
+    return v;
+}
+
+fn sp_int_of_string_opt(text: Str) -> Option<i64> {
+    let n: u64 = text.len;
+    if n == 0 { return None; };
+    let i: u64 = 0;
+    let neg: bool = false;
+    if str_byte(text, 0) == 45 { neg = true; i = 1; }
+    else if str_byte(text, 0) == 43 { i = 1; };
+    if i >= n { return None; };
+    let base: i64 = 10;
+    if i + 1 < n && str_byte(text, i) == 48 {
+        let p: i64 = str_byte(text, i + 1);
+        if p == 120 || p == 88 { base = 16; i = i + 2; }
+        else if p == 111 || p == 79 { base = 8; i = i + 2; }
+        else if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    if i >= n { return None; };
+    // Accumulate the magnitude in u64 against the 63-bit bounds:
+    // positive <= 2^62-1, negative magnitude <= 2^62.
+    let limit: u64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    let acc: u64 = 0;
+    let digits: i64 = 0;
+    let prev_underscore: bool = true;
+    while i < n {
+        let b: i64 = str_byte(text, i);
+        if b == 95 {
+            if prev_underscore { return None; };
+            prev_underscore = true;
+            i = i + 1;
+        } else {
+            let d: i64 = sp_digit_value(b, base);
+            if d < 0 { return None; };
+            if acc > (limit - (d as u64)) / (base as u64) { return None; };
+            acc = acc * (base as u64) + (d as u64);
+            digits = digits + 1;
+            prev_underscore = false;
+            i = i + 1;
+        };
+    }
+    if digits == 0 || prev_underscore { return None; };
+    if neg {
+        if acc == 4611686018427387904 { return Some(0 - 4611686018427387904); };
+        return Some(0 - (acc as i64));
+    }
+    return Some(acc as i64);
+}
+
+// ---- validation helpers (protocol/src/simulation.ts Backend) ----
+
+fn sp_provider_safe(name: Str) -> bool {
+    let n: u64 = name.len;
+    if n < 1 || n > 64 { return false; };
+    let c: i64 = str_byte(name, 0);
+    if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90)) { return false; };
+    let i: u64 = 1;
+    while i < n {
+        let b: i64 = str_byte(name, i);
+        if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57) || b == 95 || b == 45) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sp_exposed_tool_name(registration: &JsonT) -> Str {
+    return match sp_string_field(registration, "name") {
+        None => { sp_lit("") },
+        Some(name) => {
+            match sp_field("options", registration) {
+                Some(options) => {
+                    match sp_string_field(&options, "namespace") {
+                        Some(namespace) => {
+                            let mapped: Vec<u8> = Vec::new();
+                            let i: u64 = 0;
+                            while i < namespace.len {
+                                let b: i64 = str_byte(namespace, i);
+                                if b == 46 { mapped.push(95); }
+                                else { mapped.push(b as u8); };
+                                i = i + 1;
+                            }
+                            sp_cat3(str_from_vec(mapped), sp_lit("_"), name)
+                        },
+                        None => { name }
+                    }
+                },
+                None => { name }
+            }
+        }
+    };
+}
+
+// validate_tools: None when valid, Some(message) for the first
+// Failure the original raises, in the original check order.
+fn sp_validate_one_tool(tool: &JsonT) -> Option<Str> {
+    let name_ok: bool = match sp_string_field(tool, "name") {
+        Some(name) => { sp_provider_safe(name) },
+        None => { false }
+    };
+    if !name_ok {
+        return Some(sp_lit("simulated tool names must be provider-safe"));
+    };
+    match sp_field("options", tool) {
+        Some(options) => {
+            match sp_string_field(&options, "namespace") {
+                Some(namespace) => {
+                    let segments: Vec<Str> = sp_split_char(namespace, 46);
+                    let i: i64 = 0;
+                    while i < len(segments) {
+                        if !sp_provider_safe(segments[i]) {
+                            return Some(sp_lit("simulated tool namespaces must contain provider-safe segments"));
+                        };
+                        i = i + 1;
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    };
+    let is_execute: bool = match sp_string_field(tool, "name") {
+        Some(name) => { str_equal(name, sp_lit("execute")) },
+        None => { false }
+    };
+    if is_execute {
+        let reserved: bool = match sp_field("options", tool) {
+            Some(options) => {
+                let no_ns: bool = match sp_string_field(&options, "namespace") {
+                    Some(ns) => { false },
+                    None => { true }
+                };
+                let codemode_false: bool = match sp_field("codemode", &options) {
+                    Some(v) => {
+                        match v {
+                            JsonT::JBool(b) => { !b },
+                            _ => { false }
+                        }
+                    },
+                    None => { false }
+                };
+                no_ns && codemode_false
+            },
+            None => { false }
+        };
+        if reserved {
+            return Some(sp_lit("direct simulated tool name \"execute\" is reserved"));
+        };
+    };
+    return None;
+}
+
+fn sp_validate_tools(tools: &Vec<JsonT>) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(tools) {
+        let err: Option<Str> = sp_validate_one_tool(&tools[i]);
+        match err {
+            Some(msg) => { return Some(msg); },
+            None => {}
+        };
+        i = i + 1;
+    }
+    let names: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(tools) {
+        names.push(sp_exposed_tool_name(&tools[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(names) {
+        if !sp_provider_safe(names[i]) {
+            return Some(sp_lit("simulated tool names including namespaces must be provider-safe"));
+        };
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(names) {
+        let j: i64 = 0;
+        while j < i {
+            if str_equal(names[j], names[i]) {
+                return Some(sp_lit("simulated tool registrations must have unique exposed names"));
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return None;
+}
+
+// canonical: object fields sorted by key (List.sort is stable,
+// so duplicate keys keep their relative order), recursively.
+fn sp_canonical_fields(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let sorted: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let field: JsonTField = JsonTField {
+            key: fields[i].key,
+            value: sp_canonical(&fields[i].value),
+        };
+        let pos: i64 = len(sorted);
+        let j: i64 = 0;
+        let placed: bool = false;
+        while j < len(sorted) && !placed {
+            if sp_str_compare(field.key, sorted[j].key) < 0 {
+                pos = j;
+                placed = true;
+            };
+            j = j + 1;
+        }
+        sorted.push(field);
+        let k: i64 = len(sorted) - 1;
+        while k > pos {
+            let tmp: JsonTField = sorted[k - 1];
+            sorted[k - 1] = sorted[k];
+            sorted[k] = tmp;
+            k = k - 1;
+        }
+        i = i + 1;
+    }
+    return sorted;
+}
+
+fn sp_canonical(value: &JsonT) -> JsonT {
+    return match value {
+        JsonT::JObject(fields) => { JsonT::JObject(sp_canonical_fields(&fields)) },
+        JsonT::JArray(items) => {
+            let out: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                out.push(sp_canonical(&items[i]));
+                i = i + 1;
+            }
+            JsonT::JArray(out)
+        },
+        _ => { json_t_clone(value) }
+    };
+}
+
+fn sp_fingerprint(value: &JsonT) -> Str {
+    let canon: JsonT = sp_canonical(value);
+    return sp_jsont_to_string(&canon);
+}
+
+// ---- OpenAI route (openai.ts chunkOf / sseBody) ----
+
+fn sp_delta(fields: Vec<JsonTField>) -> JsonT {
+    return sp_obj1(sp_f("choices", sp_arr1(sp_obj1(sp_f("delta", JsonT::JObject(fields))))));
+}
+
+fn sp_delta1(field: JsonTField) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(field);
+    return sp_delta(fields);
+}
+
+fn sp_tool_call_delta(item: &JsonT, with_id_name: bool, arguments: Str) -> JsonT {
+    let call_fields: Vec<JsonTField> = Vec::new();
+    let index: JsonT = match sp_field("index", item) {
+        Some(v) => { v },
+        None => { sp_jnum(0) }
+    };
+    sp_push_field(&call_fields, "index", index);
+    if with_id_name {
+        sp_push_field(&call_fields, "id", sp_jstr(sp_string_field_or(item, "id", "")));
+    };
+    let fn_fields: Vec<JsonTField> = Vec::new();
+    if with_id_name {
+        sp_push_field(&fn_fields, "name", sp_jstr(sp_string_field_or(item, "name", "")));
+    };
+    sp_push_field(&fn_fields, "arguments", sp_jstr(arguments));
+    sp_push_field(&call_fields, "function", JsonT::JObject(fn_fields));
+    return sp_delta1(sp_f("tool_calls", sp_arr1(JsonT::JObject(call_fields))));
+}
+
+fn sp_chunk_of(item: &JsonT) -> JsonT {
+    let kind: Str = sp_string_field_or(item, "type", "");
+    if str_equal(kind, sp_lit("textDelta")) {
+        return sp_delta1(sp_f("content", sp_jstr(sp_string_field_or(item, "text", ""))));
+    };
+    if str_equal(kind, sp_lit("reasoningDelta")) {
+        return sp_delta1(sp_f("reasoning_content", sp_jstr(sp_string_field_or(item, "text", ""))));
+    };
+    if str_equal(kind, sp_lit("toolInputStart")) {
+        return sp_tool_call_delta(item, true, sp_lit(""));
+    };
+    if str_equal(kind, sp_lit("toolInputDelta")) {
+        return sp_tool_call_delta(item, false, sp_string_field_or(item, "text", ""));
+    };
+    if str_equal(kind, sp_lit("toolCall")) {
+        let input: JsonT = match sp_field("input", item) {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        return sp_tool_call_delta(item, true, sp_jsont_to_string(&input));
+    };
+    if str_equal(kind, sp_lit("raw")) {
+        return match sp_field("chunk", item) {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+    };
+    return json_t_clone(item);
+}
+
+fn sp_finish_wire(reason: Str) -> Str {
+    if str_equal(reason, sp_lit("tool-calls")) { return sp_lit("tool_calls"); };
+    if str_equal(reason, sp_lit("content-filter")) { return sp_lit("content_filter"); };
+    return reason;
+}
+
+fn sp_frame(payload: &JsonT) -> Str {
+    return sp_cat3(sp_lit("data: "), sp_jsont_to_string(payload), sp_lit("\n\n"));
+}
+
+fn sp_finish_frame(reason: Str) -> Str {
+    let choice_fields: Vec<JsonTField> = Vec::new();
+    let empty: Vec<JsonTField> = Vec::new();
+    sp_push_field(&choice_fields, "delta", JsonT::JObject(empty));
+    sp_push_field(&choice_fields, "finish_reason", sp_jstr(sp_finish_wire(reason)));
+    let payload: JsonT = sp_obj1(sp_f("choices", sp_arr1(JsonT::JObject(choice_fields))));
+    return sp_frame(&payload);
+}
+
+fn sp_done_frame() -> Str { return sp_lit("data: [DONE]\n\n"); }
+
+// ---- explicit state + host effects ----
+
+// Effect kinds: 0 send_text (host writes ws_text_frame(text) to
+// client_id), 1 progress callback (progress_id, update as JSON
+// text in text),
+// 2 on_chunk(text), 3 close listen socket, 4 print text to
+// stderr, 5 close client socket, 6 send_raw bytes to client_id.
+struct SpEffect {
+    kind: i64,
+    client_id: i64,
+    text: Str,
+    progress_id: i64,
+}
+
+fn sp_effect(kind: i64, client_id: i64, text: Str) -> SpEffect {
+    return SpEffect {
+        kind: kind, client_id: client_id, text: text, progress_id: 0,
+    };
+}
+
+struct SpClient {
+    id: i64,
+    closed: bool,
+}
+
+// kind: 0 Item (text = item JSON text), 1 Finish (text =
+// reason), 2 Disconnected. JsonT payloads are stored as JSON
+// text: by-value JsonT fields in queue elements inline deep-copy
+// glue past the fn-size limit (GAPS.md G9/G31); text round-trips
+// through jsonm_parse at the use site (number text and field
+// order preserved; bodies/items arrive parser-produced).
+struct SpEvent {
+    kind: i64,
+    text: Str,
+}
+
+struct SpInvocation {
+    id: Str,
+    url: Str,
+    body_text: Str,
+    events: Vec<SpEvent>,
+    event_head: i64,
+    in_pending: bool,
+    stream_done: bool,
+}
+
+struct SpToolInvocation {
+    tool_id: Str,
+    notification_text: Str,
+    progress_id: i64,
+    has_update: bool,
+    update_seq: i64,
+    update_print: Str,
+    has_completion: bool,
+    completion_ok: bool,
+    completion_structured_text: Str,
+    completion_content_texts: Vec<Str>,
+    completion_error: Str,
+    in_pending: bool,
+}
+
+struct SpCompleted {
+    id: Str,
+    print: Str,
+}
+
+struct SpMeta {
+    version: Str,
+    counter: i64,
+    tool_counter: i64,
+    controller: Option<i64>,
+    tool_controller: Option<i64>,
+    generation: i64,
+    completed_head: i64,
+    url: Str,
+    stopped: bool,
+}
+
+struct SpQueues {
+    pending: Vec<SpInvocation>,
+    tool_pending: Vec<SpToolInvocation>,
+}
+
+struct SpRegs {
+    registrations: Vec<JsonT>,
+    completed: Vec<SpCompleted>,
+    clients: Vec<SpClient>,
+}
+
+struct SpState {
+    meta: SpMeta,
+    queues: SpQueues,
+    regs: SpRegs,
+}
+
+fn sp_meta_new(version: Str, url: Str) -> SpMeta {
+    return SpMeta {
+        version: version, counter: 0, tool_counter: 0,
+        controller: None, tool_controller: None, generation: 0,
+        completed_head: 0, url: url, stopped: false,
+    };
+}
+
+fn sp_queues_new() -> SpQueues {
+    return SpQueues { pending: Vec::new(), tool_pending: Vec::new() };
+}
+
+fn sp_regs_new() -> SpRegs {
+    return SpRegs {
+        registrations: Vec::new(), completed: Vec::new(), clients: Vec::new() };
+}
+
+fn sp_state_new(version: Str, url: Str) -> SpState {
+    return SpState {
+        meta: sp_meta_new(version, url),
+        queues: sp_queues_new(),
+        regs: sp_regs_new(),
+    };
+}
+
+fn sp_client_index(state: &SpState, client_id: i64) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.regs.clients) {
+        if state.regs.clients[i].id == client_id { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Register a host-accepted client (serve_client entry). A repeat
+// id replaces the closed flag, mirroring a fresh client record.
+fn sp_client_add(state: &SpState, client_id: i64, closed: bool) {
+    let i: i64 = sp_client_index(state, client_id);
+    if i < 0 {
+        state.regs.clients.push(SpClient { id: client_id, closed: closed });
+    } else {
+        state.regs.clients[i].closed = closed;
+    };
+}
+
+fn sp_client_closed(state: &SpState, client_id: i64) -> bool {
+    let i: i64 = sp_client_index(state, client_id);
+    if i < 0 { return true; };
+    return state.regs.clients[i].closed;
+}
+
+fn sp_client_set_closed(state: &SpState, client_id: i64, closed: bool) {
+    let i: i64 = sp_client_index(state, client_id);
+    if i >= 0 { state.regs.clients[i].closed = closed; };
+}
+
+// send_text decision half: the size cap is checked before the
+// closed check, as in the original. On success the send effect
+// is appended; the host writes ws_text_frame(message).
+fn sp_send_text(state: &SpState, effects: &Vec<SpEffect>, client_id: i64, message: Str) -> Option<Str> {
+    if (message.len as i64) > sp_max_outbound_bytes() {
+        return Some(str_cat(
+            sp_lit("Simulation outbound queue exceeds "),
+            str_cat(sp_i64_s(sp_max_outbound_bytes()), sp_lit(" bytes"))));
+    };
+    if sp_client_closed(state, client_id) {
+        return Some(sp_lit("Simulation control socket is not open"));
+    };
+    effects.push(sp_effect(0, client_id, message));
+    return None;
+}
+
+fn sp_notify_text(method: Str, params: &JsonT) -> Str {
+    let payload: JsonT = sp_obj3(
+        sp_f("jsonrpc", sp_js("2.0")),
+        sp_f("method", sp_jstr(method)),
+        sp_f("params", json_t_clone(params)));
+    return sp_jsont_to_string(&payload);
+}
+
+fn sp_notify(state: &SpState, effects: &Vec<SpEffect>, client_id: i64, method: Str, params: &JsonT) -> Option<Str> {
+    return sp_send_text(state, effects, client_id, sp_notify_text(method, params));
+}
+
+fn sp_parse_or_null(text: Str) -> JsonT {
+    return match jsonm_parse(text) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn sp_invocation_json(inv: &SpInvocation) -> JsonT {
+    return sp_obj3(
+        sp_f("id", sp_jstr(inv.id)),
+        sp_f("url", sp_jstr(inv.url)),
+        sp_f("body", sp_parse_or_null(inv.body_text)));
+}
+
+fn sp_push_effect(effects: &Vec<SpEffect>, effect: SpEffect) {
+    effects.push(effect);
+}
+
+fn sp_push_event(state: &SpState, index: i64, kind: i64, text: Str) {
+    state.queues.pending[index].events.push(SpEvent {
+        kind: kind, text: text });
+}
+
+fn sp_pending_index(state: &SpState, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.queues.pending) {
+        if state.queues.pending[i].in_pending && str_equal(state.queues.pending[i].id, id) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sp_invocation_index(state: &SpState, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.queues.pending) {
+        if str_equal(state.queues.pending[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sp_tool_index(state: &SpState, id: Str, pending_only: bool) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.queues.tool_pending) {
+        if str_equal(state.queues.tool_pending[i].tool_id, id)
+            && (!pending_only || state.queues.tool_pending[i].in_pending) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sp_pending_list_json(state: &SpState) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.queues.pending) {
+        if state.queues.pending[i].in_pending {
+            sp_push_json(&items, sp_invocation_json(&state.queues.pending[i]));
+        };
+        i = i + 1;
+    }
+    return sp_obj1(sp_f("invocations", JsonT::JArray(items)));
+}
+
+fn sp_registrations(state: &SpState) -> Vec<JsonT> {
+    return sp_clone_jsons(&state.regs.registrations);
+}
+
+struct SpRegistrationsSnapshot {
+    generation: i64,
+    registrations: Vec<JsonT>,
+}
+
+fn sp_registrations_snapshot(state: &SpState) -> SpRegistrationsSnapshot {
+    return SpRegistrationsSnapshot {
+        generation: state.meta.generation,
+        registrations: sp_clone_jsons(&state.regs.registrations),
+    };
+}
+
+fn sp_attached() -> JsonT { return sp_obj1(sp_f("attached", sp_jbool(true))); }
+fn sp_ok_result() -> JsonT { return sp_obj1(sp_f("ok", sp_jbool(true))); }
+
+// handle/dispatch outcome: ok=false carries the Failure message
+// the original raises; effects holds every host effect decided
+// before that point, in order.
+struct SpOut {
+    ok: bool,
+    result: JsonT,
+    error: Str,
+    effects: Vec<SpEffect>,
+}
+
+fn sp_out_ok(result: JsonT, effects: Vec<SpEffect>) -> SpOut {
+    return SpOut { ok: true, result: result, error: sp_lit(""), effects: effects };
+}
+
+fn sp_out_err(error: Str, effects: Vec<SpEffect>) -> SpOut {
+    return SpOut { ok: false, result: JsonT::JNull, error: error, effects: effects };
+}
+
+fn sp_handshake_check(params: &JsonT) -> Option<Str> {
+    let expected: Option<Str> = sp_string_field(params, "expectedRole");
+    let role_ok: bool = match expected {
+        Some(role) => { str_equal(role, sp_lit("backend")) },
+        None => { false }
+    };
+    if !role_ok {
+        let shown: Str = match expected {
+            Some(role) => { role },
+            None => { sp_lit("") }
+        };
+        return Some(sp_cat3(
+            sp_lit("Expected simulation endpoint role "),
+            shown, sp_lit(", received backend")));
+    };
+    let offered: Vec<JsonT> = match sp_field("offeredVersions", params) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => { items },
+                _ => { let empty: Vec<JsonT> = Vec::new(); empty }
+            }
+        },
+        None => { let empty: Vec<JsonT> = Vec::new(); empty }
+    };
+    let has_v1: bool = false;
+    let i: i64 = 0;
+    while i < len(offered) {
+        match offered[i] {
+            JsonT::JNumber(raw) => {
+                if str_equal(raw, sp_lit("1")) { has_v1 = true; };
+            },
+            _ => {}
+        };
+        i = i + 1;
+    }
+    if !has_v1 {
+        return Some(sp_lit("No mutually supported simulation protocol version"));
+    };
+    let required: Vec<Str> = Vec::new();
+    match sp_field("requiredCapabilities", params) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(caps) => {
+                    let j: i64 = 0;
+                    while j < len(caps) {
+                        match caps[j] {
+                            JsonT::JString(cap) => { required.push(cap); },
+                            _ => {}
+                        };
+                        j = j + 1;
+                    }
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    };
+    let caps: Vec<Str> = sp_capabilities();
+    let missing: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(required) {
+        let found: bool = false;
+        let j: i64 = 0;
+        while j < len(caps) {
+            if str_equal(caps[j], required[i]) { found = true; };
+            j = j + 1;
+        }
+        if !found { missing.push(required[i]); };
+        i = i + 1;
+    }
+    if len(missing) > 0 {
+        let joined: Str = missing[0];
+        i = 1;
+        while i < len(missing) {
+            joined = sp_cat3(joined, sp_lit(", "), missing[i]);
+            i = i + 1;
+        }
+        return Some(str_cat(
+            sp_lit("Simulation endpoint is missing required capabilities: "),
+            joined));
+    };
+    return None;
+}
+
+fn sp_handshake_result(version: Str) -> JsonT {
+    let caps: Vec<Str> = sp_capabilities();
+    let cap_items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(caps) {
+        sp_push_json(&cap_items, sp_jstr(caps[i]));
+        i = i + 1;
+    }
+    let server: JsonT = sp_obj2(
+        sp_f("name", sp_js("opencode")),
+        sp_f("version", sp_jstr(version)));
+    let fields: Vec<JsonTField> = Vec::new();
+    sp_push_field(&fields, "protocolVersion", sp_jnum(1));
+    sp_push_field(&fields, "role", sp_js("backend"));
+    sp_push_field(&fields, "server", server);
+    sp_push_field(&fields, "capabilities", JsonT::JArray(cap_items));
+    return JsonT::JObject(fields);
+}
+
+fn sp_handshake(version: Str, params: &JsonT) -> SpOut {
+    return match sp_handshake_check(params) {
+        Some(msg) => { sp_out_err(msg, Vec::new()) },
+        None => { sp_out_ok(sp_handshake_result(version), Vec::new()) }
+    };
+}
+
+// ---- driver operations ----
+
+fn sp_require_tool_controller(state: &SpState, client_id: i64) -> Option<Str> {
+    let attached: bool = match state.meta.tool_controller {
+        Some(id) => { id == client_id },
+        None => { false }
+    };
+    if attached { return None; };
+    return Some(sp_lit("Drive tool controller is not attached"));
+}
+
+// settle_tool completion transform: success output structured /
+// content (file parts become data: URIs), failure message.
+fn sp_settle_content(output: &JsonT) -> Vec<JsonT> {
+    let content: Vec<JsonT> = Vec::new();
+    match sp_field("content", output) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(parts) => {
+                    let i: i64 = 0;
+                    while i < len(parts) {
+                        let is_file: bool = match sp_string_field(&parts[i], "type") {
+                            Some(t) => { str_equal(t, sp_lit("file")) },
+                            None => { false }
+                        };
+                        if is_file {
+                            let mime: Str = sp_string_field_or(&parts[i], "mime", "");
+                            let data: Str = sp_string_field_or(&parts[i], "data", "");
+                            let uri: Str = str_cat(
+                                sp_cat3(sp_lit("data:"), mime, sp_lit(";base64,")),
+                                data);
+                            let fields: Vec<JsonTField> = Vec::new();
+                            sp_push_field(&fields, "type", sp_js("file"));
+                            sp_push_field(&fields, "uri", sp_jstr(uri));
+                            sp_push_field(&fields, "mime", sp_jstr(mime));
+                            match sp_string_field(&parts[i], "name") {
+                                Some(name) => {
+                                    sp_push_field(&fields, "name", sp_jstr(name));
+                                },
+                                None => {}
+                            };
+                            sp_push_json(&content, JsonT::JObject(fields));
+                        } else {
+                            sp_push_json(&content, json_t_clone(&parts[i]));
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    };
+    return content;
+}
+
+fn sp_json_texts(values: &Vec<JsonT>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        out.push(sp_jsont_to_string(&values[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sp_apply_completion(state: &SpState, index: i64, completion: &JsonT) {
+    let is_success: bool = match sp_string_field(completion, "type") {
+        Some(t) => { str_equal(t, sp_lit("success")) },
+        None => { false }
+    };
+    state.queues.tool_pending[index].has_completion = true;
+    if is_success {
+        state.queues.tool_pending[index].completion_ok = true;
+        match sp_field("output", completion) {
+            Some(output) => {
+                let structured: JsonT = match sp_field("structured", &output) {
+                    Some(v) => { v },
+                    None => { JsonT::JNull }
+                };
+                state.queues.tool_pending[index].completion_structured_text =
+                    sp_jsont_to_string(&structured);
+                let settled_content: Vec<JsonT> = sp_settle_content(&output);
+                state.queues.tool_pending[index].completion_content_texts =
+                    sp_json_texts(&settled_content);
+            },
+            None => {
+                state.queues.tool_pending[index].completion_structured_text =
+                    sp_lit("null");
+                let empty: Vec<Str> = Vec::new();
+                state.queues.tool_pending[index].completion_content_texts = empty;
+            }
+        };
+    } else {
+        state.queues.tool_pending[index].completion_ok = false;
+        state.queues.tool_pending[index].completion_error =
+            sp_string_field_or(completion, "message", "");
+    };
+}
+
+fn sp_push_completed(state: &SpState, id: Str, print: Str) {
+    state.regs.completed.push(SpCompleted { id: id, print: print });
+}
+
+fn sp_compact_completed(state: &SpState) {
+    let kept: Vec<SpCompleted> = Vec::new();
+    let i: i64 = state.meta.completed_head;
+    while i < len(state.regs.completed) {
+        kept.push(SpCompleted {
+            id: state.regs.completed[i].id, print: state.regs.completed[i].print });
+        i = i + 1;
+    }
+    state.regs.completed = kept;
+    state.meta.completed_head = 0;
+}
+
+fn sp_settle_tool(state: &SpState, client_id: i64, id: Str, completion: &JsonT) -> Option<Str> {
+    let err: Option<Str> = sp_require_tool_controller(state, client_id);
+    match err {
+        Some(msg) => { return Some(msg); },
+        None => {}
+    };
+    let print: Str = sp_fingerprint(completion);
+    let index: i64 = sp_tool_index(state, id, true);
+    if index < 0 {
+        let i: i64 = state.meta.completed_head;
+        while i < len(state.regs.completed) {
+            if str_equal(state.regs.completed[i].id, id)
+                && str_equal(state.regs.completed[i].print, print) {
+                return None;
+            };
+            i = i + 1;
+        }
+        return Some(str_cat(
+            sp_lit("Simulated tool invocation not found or already finished: "), id));
+    };
+    state.queues.tool_pending[index].in_pending = false;
+    sp_push_completed(state, id, print);
+    while len(state.regs.completed) - state.meta.completed_head > 256 {
+        state.meta.completed_head = state.meta.completed_head + 1;
+    }
+    if state.meta.completed_head > 1024 {
+        sp_compact_completed(state);
+    };
+    sp_apply_completion(state, index, completion);
+    return None;
+}
+
+struct SpInvokeBegin {
+    ok: bool,
+    tool_id: Str,
+    error: Str,
+    effects: Vec<SpEffect>,
+}
+
+// invoke_tool, phase 1: register + notify. The host then waits
+// and reads sp_tool_completion; progress_id names the host
+// progress callback tool.update effects address.
+fn sp_invoke_tool_begin(
+    state: &SpState, name: Str, input: &JsonT, session_id: Str,
+    agent: Str, message_id: Str, call_id: Str, progress_id: i64,
+    generation: Option<i64>
+) -> SpInvokeBegin {
+    let effects: Vec<SpEffect> = Vec::new();
+    match generation {
+        Some(expected) => {
+            if expected != state.meta.generation {
+                return SpInvokeBegin {
+                    ok: false, tool_id: sp_lit(""),
+                    error: str_cat(
+                        sp_lit("Simulated tool registration is no longer active: "),
+                        name),
+                    effects: effects,
+                };
+            };
+        },
+        None => {}
+    };
+    state.meta.tool_counter = state.meta.tool_counter + 1;
+    let id: Str = str_cat(sp_lit("tool_"), sp_i64_s(state.meta.tool_counter));
+    let context_fields: Vec<JsonTField> = Vec::new();
+    sp_push_field(&context_fields, "sessionID", sp_jstr(session_id));
+    sp_push_field(&context_fields, "agent", sp_jstr(agent));
+    sp_push_field(&context_fields, "messageID", sp_jstr(message_id));
+    sp_push_field(&context_fields, "id", sp_jstr(call_id));
+    let fields: Vec<JsonTField> = Vec::new();
+    sp_push_field(&fields, "id", sp_jstr(id));
+    sp_push_field(&fields, "name", sp_jstr(name));
+    sp_push_field(&fields, "input", json_t_clone(input));
+    sp_push_field(&fields, "context", JsonT::JObject(context_fields));
+    let notification: JsonT = JsonT::JObject(fields);
+    state.queues.tool_pending.push(SpToolInvocation {
+        tool_id: id, notification_text: sp_jsont_to_string(&notification),
+        progress_id: progress_id,
+        has_update: false, update_seq: 0, update_print: sp_lit(""),
+        has_completion: false, completion_ok: false,
+        completion_structured_text: sp_lit("null"),
+        completion_content_texts: Vec::new(), completion_error: sp_lit(""),
+        in_pending: true,
+    });
+    match state.meta.tool_controller {
+        Some(client_id) => {
+            if !sp_client_closed(state, client_id) {
+                let ignored: Option<Str> = sp_notify(
+                    state, &effects, client_id,
+                    sp_lit("tool.invocation"), &notification);
+            };
+        },
+        None => {}
+    };
+    return SpInvokeBegin {
+        ok: true, tool_id: id, error: sp_lit(""), effects: effects };
+}
+
+struct SpToolCompletion {
+    present: bool,
+    ok: bool,
+    structured_text: Str,
+    content_texts: Vec<Str>,
+    error: Str,
+}
+
+// invoke_tool, phase 2 (poll): present=false is the blocking
+// wait in the original; the host waits for a settle/cancel.
+fn sp_clone_strs(values: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        out.push(values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sp_tool_completion(state: &SpState, tool_id: Str) -> SpToolCompletion {
+    let index: i64 = sp_tool_index(state, tool_id, false);
+    if index < 0 || !state.queues.tool_pending[index].has_completion {
+        return SpToolCompletion {
+            present: false, ok: false, structured_text: sp_lit("null"),
+            content_texts: Vec::new(), error: sp_lit("") };
+    };
+    return SpToolCompletion {
+        present: true,
+        ok: state.queues.tool_pending[index].completion_ok,
+        structured_text: state.queues.tool_pending[index].completion_structured_text,
+        content_texts: sp_clone_strs(&state.queues.tool_pending[index].completion_content_texts),
+        error: state.queues.tool_pending[index].completion_error,
+    };
+}
+
+fn sp_cancel_tool(state: &SpState, id: Str) -> Vec<SpEffect> {
+    let effects: Vec<SpEffect> = Vec::new();
+    let index: i64 = sp_tool_index(state, id, true);
+    if index < 0 { return effects; };
+    state.queues.tool_pending[index].in_pending = false;
+    state.queues.tool_pending[index].has_completion = true;
+    state.queues.tool_pending[index].completion_ok = false;
+    state.queues.tool_pending[index].completion_error = sp_lit("interrupted");
+    match state.meta.tool_controller {
+        Some(client_id) => {
+            if !sp_client_closed(state, client_id) {
+                let params: JsonT = sp_obj2(
+                    sp_f("id", sp_jstr(id)),
+                    sp_f("reason", sp_js("interrupted")));
+                let ignored: Option<Str> = sp_notify(
+                    state, &effects, client_id, sp_lit("tool.cancel"), &params);
+            };
+        },
+        None => {}
+    };
+    return effects;
+}
+
+// ---- stream (blocking loop as begin + poll) ----
+
+struct SpStreamBegin {
+    ok: bool,
+    inv_id: Str,
+    error: Str,
+    effects: Vec<SpEffect>,
+}
+
+fn sp_stream_begin(state: &SpState, url: Str, body: &JsonT) -> SpStreamBegin {
+    let effects: Vec<SpEffect> = Vec::new();
+    state.meta.counter = state.meta.counter + 1;
+    let id: Str = str_cat(sp_lit("inv_"), sp_i64_s(state.meta.counter));
+    state.queues.pending.push(SpInvocation {
+        id: id, url: url, body_text: sp_jsont_to_string(body),
+        events: Vec::new(), event_head: 0, in_pending: true, stream_done: false,
+    });
+    let index: i64 = len(state.queues.pending) - 1;
+    match state.meta.controller {
+        Some(client_id) => {
+            if !sp_client_closed(state, client_id) {
+                let params: JsonT = sp_invocation_json(&state.queues.pending[index]);
+                let ignored: Option<Str> = sp_notify(
+                    state, &effects, client_id, sp_lit("llm.request"), &params);
+            };
+        },
+        None => {}
+    };
+    return SpStreamBegin {
+        ok: true, inv_id: id, error: sp_lit(""), effects: effects };
+}
+
+fn sp_stream_openai_begin(state: &SpState, url: Str, body_text: Str) -> SpStreamBegin {
+    return match jsonm_parse(body_text) {
+        Some(body) => { sp_stream_begin(state, url, &body) },
+        None => {
+            SpStreamBegin {
+                ok: false, inv_id: sp_lit(""),
+                error: sp_lit("Simulation received an invalid OpenAI request body"),
+                effects: Vec::new(),
+            }
+        }
+    };
+}
+
+struct SpStreamPoll {
+    // 0 would block, 1 chunk emitted, 2 finished Ok,
+    // 3 disconnected Error, 4 unknown/finished invocation.
+    status: i64,
+    error: Str,
+    effects: Vec<SpEffect>,
+}
+
+fn sp_stream_poll(state: &SpState, inv_id: Str) -> SpStreamPoll {
+    let effects: Vec<SpEffect> = Vec::new();
+    let index: i64 = sp_invocation_index(state, inv_id);
+    if index < 0 || state.queues.pending[index].stream_done {
+        return SpStreamPoll { status: 4, error: sp_lit(""), effects: effects };
+    };
+    let head: i64 = state.queues.pending[index].event_head;
+    if head >= len(state.queues.pending[index].events) {
+        return SpStreamPoll { status: 0, error: sp_lit(""), effects: effects };
+    };
+    let event_kind: i64 = state.queues.pending[index].events[head].kind;
+    let event_text: Str = state.queues.pending[index].events[head].text;
+    let event_item: JsonT = sp_parse_or_null(state.queues.pending[index].events[head].text);
+    state.queues.pending[index].event_head = head + 1;
+    if event_kind == 0 {
+        let chunk: JsonT = sp_chunk_of(&event_item);
+        effects.push(sp_effect(2, 0, sp_frame(&chunk)));
+        return SpStreamPoll { status: 1, error: sp_lit(""), effects: effects };
+    };
+    state.queues.pending[index].in_pending = false;
+    state.queues.pending[index].stream_done = true;
+    if event_kind == 1 {
+        effects.push(sp_effect(2, 0, sp_finish_frame(event_text)));
+        effects.push(sp_effect(2, 0, sp_done_frame()));
+        return SpStreamPoll { status: 2, error: sp_lit(""), effects: effects };
+    };
+    return SpStreamPoll {
+        status: 3,
+        error: sp_lit("Simulated model provider disconnected"),
+        effects: effects,
+    };
+}
+
+// ---- JSON-RPC dispatch ----
+
+fn sp_require_invocation(state: &SpState, id: Str) -> i64 {
+    return sp_pending_index(state, id);
+}
+
+fn sp_invocation_not_found(id: Str) -> Str {
+    return str_cat(
+        sp_lit("Simulated provider invocation not found or already finished: "), id);
+}
+
+fn sp_handle_llm_attach(state: &SpState, client_id: i64) -> SpOut {
+    let effects: Vec<SpEffect> = Vec::new();
+    if sp_client_closed(state, client_id) {
+        return sp_out_err(
+            sp_lit("Drive controller disconnected before attachment"), effects);
+    };
+    state.meta.controller = Some(client_id);
+    let i: i64 = 0;
+    while i < len(state.queues.pending) {
+        if state.queues.pending[i].in_pending {
+            let params: JsonT = sp_invocation_json(&state.queues.pending[i]);
+            let err: Option<Str> = sp_notify(
+                state, &effects, client_id, sp_lit("llm.request"), &params);
+            match err {
+                Some(msg) => { return sp_out_err(msg, effects); },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    return sp_out_ok(sp_attached(), effects);
+}
+
+fn sp_push_item_event(state: &SpState, index: i64, item: &JsonT) {
+    state.queues.pending[index].events.push(SpEvent {
+        kind: 0, text: sp_jsont_to_string(item) });
+}
+
+fn sp_handle_llm_chunk(state: &SpState, params: &JsonT) -> SpOut {
+    let effects: Vec<SpEffect> = Vec::new();
+    let id: Str = sp_string_field_or(params, "id", "");
+    let index: i64 = sp_require_invocation(state, id);
+    if index < 0 { return sp_out_err(sp_invocation_not_found(id), effects); };
+    match sp_field("items", params) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        sp_push_item_event(state, index, &items[i]);
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    };
+    return sp_out_ok(sp_ok_result(), effects);
+}
+
+fn sp_handle_llm_finish(state: &SpState, params: &JsonT, disconnect: bool) -> SpOut {
+    let effects: Vec<SpEffect> = Vec::new();
+    let id: Str = sp_string_field_or(params, "id", "");
+    let reason: Str = sp_string_field_or(params, "reason", "stop");
+    if !disconnect
+        && !str_equal(reason, sp_lit("stop"))
+        && !str_equal(reason, sp_lit("tool-calls"))
+        && !str_equal(reason, sp_lit("length"))
+        && !str_equal(reason, sp_lit("content-filter")) {
+        return sp_out_err(str_cat(sp_lit("Invalid finish reason: "), reason), effects);
+    };
+    let index: i64 = sp_require_invocation(state, id);
+    if index < 0 { return sp_out_err(sp_invocation_not_found(id), effects); };
+    state.queues.pending[index].in_pending = false;
+    if disconnect {
+        sp_push_event(state, index, 2, sp_lit(""));
+    } else {
+        sp_push_event(state, index, 1, reason);
+    };
+    return sp_out_ok(sp_ok_result(), effects);
+}
+
+fn sp_tool_attach_replay(
+    state: &SpState, client_id: i64, effects: &Vec<SpEffect>
+) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(state.queues.tool_pending) {
+        if state.queues.tool_pending[i].in_pending {
+            let params2: JsonT = sp_parse_or_null(
+                state.queues.tool_pending[i].notification_text);
+            let err: Option<Str> = sp_notify(
+                state, effects, client_id,
+                sp_lit("tool.invocation"), &params2);
+            match err {
+                Some(msg) => { return Some(msg); },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn sp_tool_attach_replace_check(
+    state: &SpState, tools: &Vec<JsonT>, replay: bool
+) -> Option<Str> {
+    let pending_tools: i64 = 0;
+    let i: i64 = 0;
+    while i < len(state.queues.tool_pending) {
+        if state.queues.tool_pending[i].in_pending {
+            pending_tools = pending_tools + 1;
+        };
+        i = i + 1;
+    }
+    if replay && pending_tools > 0 {
+        let old_regs: JsonT = JsonT::JArray(sp_clone_jsons(&state.regs.registrations));
+        let new_regs: JsonT = JsonT::JArray(sp_clone_jsons(tools));
+        if !str_equal(sp_fingerprint(&old_regs), sp_fingerprint(&new_regs)) {
+            return Some(sp_lit(
+                "A reconnecting Drive tool controller must settle pending invocations before replacing tools"));
+        };
+    };
+    return None;
+}
+
+struct SpToolAttachCheck {
+    error: Option<Str>,
+    replay: bool,
+}
+
+fn sp_tool_attach_check(
+    state: &SpState, client_id: i64, tools: &Vec<JsonT>
+) -> SpToolAttachCheck {
+    let invalid: Option<Str> = sp_validate_tools(tools);
+    match invalid {
+        Some(msg) => {
+            return SpToolAttachCheck { error: Some(msg), replay: false };
+        },
+        None => {}
+    };
+    if sp_client_closed(state, client_id) {
+        return SpToolAttachCheck {
+            error: Some(sp_lit(
+                "Drive tool controller disconnected before attachment")),
+            replay: false };
+    };
+    let other_attached: bool = match state.meta.tool_controller {
+        Some(other) => { other != client_id && !sp_client_closed(state, other) },
+        None => { false }
+    };
+    if other_attached {
+        return SpToolAttachCheck {
+            error: Some(sp_lit(
+                "Another Drive tool controller is already attached")),
+            replay: false };
+    };
+    let replay: bool = match state.meta.tool_controller {
+        Some(current) => { current != client_id },
+        None => { true }
+    };
+    return SpToolAttachCheck { error: None, replay: replay };
+}
+
+fn sp_handle_tool_attach(state: &SpState, client_id: i64, params: &JsonT) -> SpOut {
+    let effects: Vec<SpEffect> = Vec::new();
+    let tools: Vec<JsonT> = match sp_field("tools", params) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => { items },
+                _ => { let empty: Vec<JsonT> = Vec::new(); empty }
+            }
+        },
+        None => { let empty: Vec<JsonT> = Vec::new(); empty }
+    };
+    let check: SpToolAttachCheck = sp_tool_attach_check(state, client_id, &tools);
+    match check.error {
+        Some(msg) => { return sp_out_err(msg, effects); },
+        None => {}
+    };
+    let replay: bool = check.replay;
+    let replace_err: Option<Str> =
+        sp_tool_attach_replace_check(state, &tools, replay);
+    match replace_err {
+        Some(msg) => { return sp_out_err(msg, effects); },
+        None => {}
+    };
+    state.meta.tool_controller = Some(client_id);
+    state.regs.registrations = sp_clone_jsons(&tools);
+    state.meta.generation = state.meta.generation + 1;
+    if replay {
+        let replay_err: Option<Str> =
+            sp_tool_attach_replay(state, client_id, &effects);
+        match replay_err {
+            Some(msg) => { return sp_out_err(msg, effects); },
+            None => {}
+        };
+    };
+    return sp_out_ok(sp_attached(), effects);
+}
+
+fn sp_tool_update_apply(
+    state: &SpState, index: i64, sequence: i64, print: Str
+) -> Option<Str> {
+    if state.queues.tool_pending[index].has_update
+        && state.queues.tool_pending[index].update_seq == sequence {
+        if !str_equal(state.queues.tool_pending[index].update_print, print) {
+            return Some(sp_cat3(
+                sp_lit("Simulated tool update sequence "),
+                sp_i64_s(sequence),
+                sp_lit(" was reused with different progress")));
+        };
+        return None;
+    };
+    let expected: i64 = 0;
+    if state.queues.tool_pending[index].has_update {
+        expected = state.queues.tool_pending[index].update_seq + 1;
+    };
+    if sequence != expected {
+        return Some(sp_cat3(
+            sp_cat3(sp_lit("Expected simulated tool update sequence "),
+                sp_i64_s(expected), sp_lit(", received ")),
+            sp_i64_s(sequence), sp_lit("")));
+    };
+    state.queues.tool_pending[index].has_update = true;
+    state.queues.tool_pending[index].update_seq = sequence;
+    state.queues.tool_pending[index].update_print = print;
+    return None;
+}
+
+fn sp_handle_tool_update(state: &SpState, client_id: i64, params: &JsonT) -> SpOut {
+    let effects: Vec<SpEffect> = Vec::new();
+    let id: Str = sp_string_field_or(params, "id", "");
+    let err: Option<Str> = sp_require_tool_controller(state, client_id);
+    match err {
+        Some(msg) => { return sp_out_err(msg, effects); },
+        None => {}
+    };
+    let index: i64 = sp_tool_index(state, id, true);
+    if index < 0 {
+        return sp_out_err(str_cat(
+            sp_lit("Simulated tool invocation not found or already finished: "), id),
+            effects);
+    };
+    let sequence: i64 = match sp_field("sequence", params) {
+        Some(v) => {
+            match sp_as_int(&v) {
+                Some(n) => { n },
+                None => { -1 }
+            }
+        },
+        None => { -1 }
+    };
+    let update: JsonT = match sp_field("update", params) {
+        Some(v) => { v },
+        None => {
+            let empty: Vec<JsonTField> = Vec::new();
+            JsonT::JObject(empty)
+        }
+    };
+    let print: Str = sp_fingerprint(&update);
+    let apply_err: Option<Str> =
+        sp_tool_update_apply(state, index, sequence, print);
+    match apply_err {
+        Some(msg) => { return sp_out_err(msg, effects); },
+        None => {}
+    };
+    effects.push(SpEffect {
+        kind: 1, client_id: 0, text: sp_jsont_to_string(&update),
+        progress_id: state.queues.tool_pending[index].progress_id,
+    });
+    return sp_out_ok(sp_ok_result(), effects);
+}
+
+fn sp_handle_a(state: &SpState, client_id: i64, method: Str, params: &JsonT) -> SpOut {
+    if str_equal(method, sp_lit("simulation.handshake")) {
+        return sp_handshake(state.meta.version, params);
+    };
+    if str_equal(method, sp_lit("llm.attach")) {
+        return sp_handle_llm_attach(state, client_id);
+    };
+    if str_equal(method, sp_lit("llm.pending")) {
+        return sp_out_ok(sp_pending_list_json(state), Vec::new());
+    };
+    if str_equal(method, sp_lit("llm.chunk")) {
+        return sp_handle_llm_chunk(state, params);
+    };
+    if str_equal(method, sp_lit("llm.finish")) {
+        return sp_handle_llm_finish(state, params, false);
+    };
+    if str_equal(method, sp_lit("llm.disconnect")) {
+        return sp_handle_llm_finish(state, params, true);
+    };
+    return sp_handle_b(state, client_id, method, params);
+}
+
+fn sp_handle_tool_finish(state: &SpState, client_id: i64, params: &JsonT) -> SpOut {
+    let id: Str = sp_string_field_or(params, "id", "");
+    let output: JsonT = match sp_field("output", params) {
+        Some(v) => { v },
+        None => {
+            let empty: Vec<JsonTField> = Vec::new();
+            JsonT::JObject(empty)
+        }
+    };
+    let completion: JsonT = sp_obj2(
+        sp_f("type", sp_js("success")), sp_f("output", output));
+    let err: Option<Str> = sp_settle_tool(state, client_id, id, &completion);
+    return match err {
+        Some(msg) => { sp_out_err(msg, Vec::new()) },
+        None => { sp_out_ok(sp_ok_result(), Vec::new()) }
+    };
+}
+
+fn sp_handle_tool_fail(state: &SpState, client_id: i64, params: &JsonT) -> SpOut {
+    let id: Str = sp_string_field_or(params, "id", "");
+    let message: Str = sp_string_field_or(params, "message", "");
+    let completion: JsonT = sp_obj2(
+        sp_f("type", sp_js("failure")),
+        sp_f("message", sp_jstr(message)));
+    let err: Option<Str> = sp_settle_tool(state, client_id, id, &completion);
+    return match err {
+        Some(msg) => { sp_out_err(msg, Vec::new()) },
+        None => { sp_out_ok(sp_ok_result(), Vec::new()) }
+    };
+}
+
+fn sp_handle_b(state: &SpState, client_id: i64, method: Str, params: &JsonT) -> SpOut {
+    if str_equal(method, sp_lit("tool.attach")) {
+        return sp_handle_tool_attach(state, client_id, params);
+    };
+    if str_equal(method, sp_lit("tool.update")) {
+        return sp_handle_tool_update(state, client_id, params);
+    };
+    if str_equal(method, sp_lit("tool.finish")) {
+        return sp_handle_tool_finish(state, client_id, params);
+    };
+    if str_equal(method, sp_lit("tool.fail")) {
+        return sp_handle_tool_fail(state, client_id, params);
+    };
+    return sp_out_err(str_cat(sp_lit("Unknown simulation method: "), method), Vec::new());
+}
+
+fn sp_handle(state: &SpState, client_id: i64, method: Str, params: &JsonT) -> SpOut {
+    return sp_handle_a(state, client_id, method, params);
+}
+
+struct SpDispatchOut {
+    // error is a send_text failure escaping dispatch; handle
+    // Failures become JSON-RPC error responses, not this field.
+    has_error: bool,
+    error: Str,
+    effects: Vec<SpEffect>,
+}
+
+fn sp_dispatch_respond(
+    state: &SpState, effects: &Vec<SpEffect>, client_id: i64,
+    id: Option<JsonT>, result: &JsonT
+) -> Option<Str> {
+    return match id {
+        None => { None },
+        Some(id_value) => {
+            let payload: JsonT = sp_obj3(
+                sp_f("jsonrpc", sp_js("2.0")),
+                sp_f("id", id_value),
+                sp_f("result", json_t_clone(result)));
+            sp_send_text(state, effects, client_id, sp_jsont_to_string(&payload))
+        }
+    };
+}
+
+fn sp_dispatch_fail(
+    state: &SpState, effects: &Vec<SpEffect>, client_id: i64,
+    id: Option<JsonT>, message: Str
+) -> Option<Str> {
+    let id_value: JsonT = match id {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+    let error_obj: JsonT = sp_obj2(
+        sp_f("code", JsonT::JNumber(sp_lit("-32000"))),
+        sp_f("message", sp_jstr(message)));
+    let payload: JsonT = sp_obj3(
+        sp_f("jsonrpc", sp_js("2.0")),
+        sp_f("id", id_value),
+        sp_f("error", error_obj));
+    return sp_send_text(state, effects, client_id, sp_jsont_to_string(&payload));
+}
+
+// host_parse_error: the host Json.parse error message, forwarded
+// verbatim when jsonm_parse rejects the input (see file header).
+fn sp_dispatch(
+    state: &SpState, client_id: i64, input: Str, host_parse_error: Str
+) -> SpDispatchOut {
+    let effects: Vec<SpEffect> = Vec::new();
+    return match jsonm_parse(input) {
+        None => {
+            let err: Option<Str> = sp_dispatch_fail(
+                state, &effects, client_id, None, host_parse_error);
+            match err {
+                Some(msg) => {
+                    SpDispatchOut { has_error: true, error: msg, effects: effects }
+                },
+                None => {
+                    SpDispatchOut { has_error: false, error: sp_lit(""), effects: effects }
+                }
+            }
+        },
+        Some(request) => {
+            let id: Option<JsonT> = sp_field("id", &request);
+            let method: Str = sp_string_field_or(&request, "method", "");
+            let params: JsonT = match sp_field("params", &request) {
+                Some(v) => { v },
+                None => {
+                    let empty: Vec<JsonTField> = Vec::new();
+                    JsonT::JObject(empty)
+                }
+            };
+            let out: SpOut = sp_handle(state, client_id, method, &params);
+            let i: i64 = 0;
+            while i < len(out.effects) {
+                effects.push(SpEffect {
+                    kind: out.effects[i].kind,
+                    client_id: out.effects[i].client_id,
+                    text: out.effects[i].text,
+                    progress_id: out.effects[i].progress_id,
+                });
+                i = i + 1;
+            }
+            let err: Option<Str> = if out.ok {
+                sp_dispatch_respond(state, &effects, client_id, id, &out.result)
+            } else {
+                sp_dispatch_fail(state, &effects, client_id, id, out.error)
+            };
+            match err {
+                Some(msg) => {
+                    SpDispatchOut { has_error: true, error: msg, effects: effects }
+                },
+                None => {
+                    SpDispatchOut { has_error: false, error: sp_lit(""), effects: effects }
+                }
+            }
+        }
+    };
+}
+
+// ---- control server (control-server.ts) ----
+
+struct SpEndpoint {
+    ok: bool,
+    port: i64,
+    error: Str,
+}
+
+fn sp_parse_endpoint(endpoint: Str) -> SpEndpoint {
+    let prefix: Str = sp_lit("ws://127.0.0.1:");
+    let plen: u64 = prefix.len;
+    if endpoint.len <= plen
+        || !str_equal(str_sub(endpoint, 0, plen), prefix) {
+        return SpEndpoint {
+            ok: false, port: 0,
+            error: str_cat(sp_lit("Invalid Drive backend endpoint: "), endpoint) };
+    };
+    let rest: Str = str_sub(endpoint, plen, endpoint.len - plen);
+    let slash: i64 = str_find_byte(rest, 0, 47);
+    let port_text: Str = rest;
+    if slash >= 0 { port_text = str_sub(rest, 0, slash as u64); };
+    return match sp_int_of_string_opt(port_text) {
+        Some(port) => { SpEndpoint { ok: true, port: port, error: sp_lit("") } },
+        // int_of_string raises Failure "int_of_string".
+        None => { SpEndpoint { ok: false, port: 0, error: sp_lit("int_of_string") } }
+    };
+}
+
+fn sp_header_value(headers: &Vec<Str>, name: Str) -> Option<Str> {
+    let wanted: Str = sp_lower(name);
+    let i: i64 = 0;
+    while i < len(headers) {
+        let line: Str = headers[i];
+        let colon: i64 = str_find_byte(line, 0, 58);
+        if colon >= 0 {
+            let key: Str = sp_lower(sp_trim(str_sub(line, 0, colon as u64)));
+            if str_equal(key, wanted) {
+                let rest: Str = str_sub(
+                    line, (colon + 1) as u64, line.len - (colon + 1) as u64);
+                return Some(sp_trim(rest));
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+struct SpHeadersSplit {
+    // 0 need more bytes, 1 split found, 2 handshake too large.
+    status: i64,
+    headers_text: Str,
+    leftover: Str,
+}
+
+// read_headers decision half over the accumulated buffer.
+fn sp_headers_split(buffer: Str) -> SpHeadersSplit {
+    let i: u64 = 0;
+    while i + 4 <= buffer.len {
+        if str_equal(str_sub(buffer, i, 4), sp_lit("\r\n\r\n")) {
+            return SpHeadersSplit {
+                status: 1,
+                headers_text: str_sub(buffer, 0, i),
+                leftover: str_sub(buffer, i + 4, buffer.len - i - 4),
+            };
+        };
+        i = i + 1;
+    }
+    if buffer.len > 65536 {
+        return SpHeadersSplit {
+            status: 2, headers_text: sp_lit(""), leftover: sp_lit("") };
+    };
+    return SpHeadersSplit {
+        status: 0, headers_text: sp_lit(""), leftover: sp_lit("") };
+}
+
+struct SpServeHandshake {
+    ok: bool,
+    response: Str,
+    error: Str,
+}
+
+fn sp_serve_handshake(headers_text: Str) -> SpServeHandshake {
+    let headers: Vec<Str> = sp_split_char(headers_text, 10);
+    return match sp_header_value(&headers, sp_lit("sec-websocket-key")) {
+        Some(key) => {
+            SpServeHandshake {
+                ok: true, response: ws_handshake_response(key), error: sp_lit("") }
+        },
+        None => {
+            SpServeHandshake {
+                ok: false, response: sp_lit(""),
+                error: sp_lit("missing Sec-WebSocket-Key") }
+        }
+    };
+}
+
+fn sp_serve_cleanup(state: &SpState, client_id: i64) -> Vec<SpEffect> {
+    sp_client_set_closed(state, client_id, true);
+    match state.meta.controller {
+        Some(id) => { if id == client_id { state.meta.controller = None; }; },
+        None => {}
+    };
+    match state.meta.tool_controller {
+        Some(id) => { if id == client_id { state.meta.tool_controller = None; }; },
+        None => {}
+    };
+    let effects: Vec<SpEffect> = Vec::new();
+    effects.push(sp_effect(5, client_id, sp_lit("")));
+    return effects;
+}
+
+struct SpServeFeed {
+    parser: WsParser,
+    fragment: Str,
+    closed: bool,
+    effects: Vec<SpEffect>,
+}
+
+// serve_client frame step: feed raw bytes through the websocket
+// parser and dispatch complete messages. closed=true means the
+// host runs cleanup (close frame, protocol error, or a dispatch
+// send failure -- the original catches every exception there).
+fn sp_serve_feed(
+    state: &SpState, client_id: i64, parser: WsParser,
+    fragment: Str, data: Str, host_parse_error: Str
+) -> SpServeFeed {
+    let effects: Vec<SpEffect> = Vec::new();
+    let feed: WsFeed = ws_feed(parser, data);
+    return match feed.result {
+        WsFeedResult::WsProtocolError(message) => {
+            effects.push(sp_effect(6, client_id, ws_close_frame(1002, sp_lit(""))));
+            let cleanup: Vec<SpEffect> = sp_serve_cleanup(state, client_id);
+            let i: i64 = 0;
+            while i < len(cleanup) {
+                effects.push(sp_effect(cleanup[i].kind, cleanup[i].client_id, cleanup[i].text));
+                i = i + 1;
+            }
+            SpServeFeed {
+                parser: feed.parser, fragment: fragment,
+                closed: true, effects: effects }
+        },
+        WsFeedResult::WsFrames(frames) => {
+            let frag: Str = fragment;
+            let closed: bool = false;
+            let i: i64 = 0;
+            while i < len(frames) && !closed {
+                let opcode: i64 = ws_int_of_opcode(frames[i].opcode);
+                if opcode == 9 {
+                    effects.push(sp_effect(
+                        6, client_id, ws_pong_frame(frames[i].payload)));
+                } else if opcode == 8 {
+                    closed = true;
+                } else if opcode == 1 || opcode == 2 || opcode == 0 {
+                    frag = str_cat(frag, frames[i].payload);
+                    if frames[i].fin {
+                        let message: Str = frag;
+                        frag = sp_lit("");
+                        let out: SpDispatchOut = sp_dispatch(
+                            state, client_id, message, host_parse_error);
+                        let j: i64 = 0;
+                        while j < len(out.effects) {
+                            effects.push(SpEffect {
+                                kind: out.effects[j].kind,
+                                client_id: out.effects[j].client_id,
+                                text: out.effects[j].text,
+                                progress_id: out.effects[j].progress_id,
+                            });
+                            j = j + 1;
+                        }
+                        if out.has_error { closed = true; };
+                    };
+                };
+                i = i + 1;
+            }
+            if closed {
+                let cleanup: Vec<SpEffect> = sp_serve_cleanup(state, client_id);
+                let k: i64 = 0;
+                while k < len(cleanup) {
+                    effects.push(sp_effect(
+                        cleanup[k].kind, cleanup[k].client_id, cleanup[k].text));
+                    k = k + 1;
+                }
+            };
+            SpServeFeed {
+                parser: feed.parser, fragment: frag,
+                closed: closed, effects: effects }
+        }
+    };
+}
+
+// start, phase 1: endpoint validation; the host binds/listens
+// and spawns the accept thread. Phase 2 builds the state with
+// the actual bound port (port 0 in the endpoint binds ephemeral).
+fn sp_start_plan(endpoint: Str) -> SpEndpoint {
+    return sp_parse_endpoint(endpoint);
+}
+
+fn sp_start_finish(version: Str, actual_port: i64) -> SpState {
+    let url: Str = str_cat(sp_lit("ws://127.0.0.1:"), sp_i64_s(actual_port));
+    return sp_state_new(version, url);
+}
+
+fn sp_url(state: &SpState) -> Str { return state.meta.url; }
+
+fn sp_stop(state: &SpState) -> Vec<SpEffect> {
+    state.meta.stopped = true;
+    let effects: Vec<SpEffect> = Vec::new();
+    effects.push(sp_effect(3, 0, sp_lit("")));
+    return effects;
+}
+
+// Process-global instance (current/current_mutex): explicit
+// value; the host serializes access as the original mutex does.
+struct SpGlobal {
+    has_current: bool,
+    state: SpState,
+}
+
+fn sp_global_new() -> SpGlobal {
+    return SpGlobal {
+        has_current: false,
+        state: sp_state_new(sp_lit(""), sp_lit("")),
+    };
+}
+
+fn sp_current_url(global: &SpGlobal) -> Option<Str> {
+    if global.has_current { return Some(global.state.meta.url); };
+    return None;
+}
+
+struct SpEnsureBegin {
+    // 0 already running, 1 host must resolve the Drive manifest.
+    action: i64,
+    url: Str,
+}
+
+fn sp_ensure_started_begin(global: &SpGlobal) -> SpEnsureBegin {
+    if global.has_current {
+        return SpEnsureBegin { action: 0, url: global.state.meta.url };
+    };
+    return SpEnsureBegin { action: 1, url: sp_lit("") };
+}
+
+struct SpEnsureFinish {
+    ok: bool,
+    error: Str,
+    url: Str,
+    effects: Vec<SpEffect>,
+}
+
+// ensure_started, phase 2: host supplies the manifest backend
+// endpoint (or its resolve error message) and the actual bound
+// port after binding the sp_start_plan port. The stderr banner
+// is an effect; current is set only on success.
+fn sp_ensure_started_finish(
+    global: &SpGlobal, version: Str, backend: Option<Str>,
+    manifest_error: Str, actual_port: i64
+) -> SpEnsureFinish {
+    let effects: Vec<SpEffect> = Vec::new();
+    if global.has_current {
+        return SpEnsureFinish {
+            ok: true, error: sp_lit(""), url: global.state.meta.url, effects: effects };
+    };
+    return match backend {
+        None => {
+            SpEnsureFinish {
+                ok: false, error: manifest_error, url: sp_lit(""), effects: effects }
+        },
+        Some(endpoint) => {
+            let plan: SpEndpoint = sp_parse_endpoint(endpoint);
+            if !plan.ok {
+                SpEnsureFinish {
+                    ok: false, error: plan.error, url: sp_lit(""), effects: effects }
+            } else {
+                global.state = sp_start_finish(version, actual_port);
+                global.has_current = true;
+                effects.push(sp_effect(4, 0, sp_cat3(
+                    sp_lit("opencode drive backend websocket: "),
+                    global.state.meta.url, sp_lit("\n"))));
+                SpEnsureFinish {
+                    ok: true, error: sp_lit(""),
+                    url: global.state.meta.url, effects: effects }
+            }
+        }
+    };
+}
+
+// Host entry points with no SLA surface (socket/thread/manifest
+// IO): loud traps, never fabricated results.
+fn sp_host_start_stub(endpoint: Str, version: Str) -> SpState {
+    panic(9511);
+    return sp_state_new(version, endpoint);
+}
+
+fn sp_host_serve_client_stub(state: &SpState, client_id: i64) {
+    panic(9512);
+}
+
+fn sp_host_ensure_started_stub(global: &SpGlobal, version: Str) -> Str {
+    panic(9513);
+    return version;
+}

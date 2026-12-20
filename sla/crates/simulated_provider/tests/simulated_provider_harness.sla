@@ -1,0 +1,654 @@
+// Differential harness for the simulated_provider SLA draft.
+// Mirrors simulated_provider_oracle.ml scenario for scenario and
+// prints the same canonical lines (label|esc(payload)). Host
+// simulation, noted where it occurs: the Json.parse error text
+// for the bad-JSON dispatch (the oracle's real parser message),
+// masked client wire frames fed to sp_serve_feed, and the
+// actual bound port behind sp_start_finish /
+// sp_ensure_started_finish (normalized to PORT in urls).
+@import "../src/simulated_provider.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+fn num(n: i64) -> Str { return str_from_string(format("{}", n)); }
+fn cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 { out.push(b as u8); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); }
+            else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); }
+            else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn line(label: Str, payload: Str) {
+    str_println(cat3(label, lit("|"), esc(payload)));
+}
+
+fn parse(text: string) -> JsonT {
+    return match jsonm_parse(lit(text)) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn norm_url(url: Str) -> Str {
+    let prefix: Str = lit("ws://127.0.0.1:");
+    if url.len > prefix.len
+        && str_equal(str_sub(url, 0, prefix.len), prefix) {
+        return str_cat(prefix, lit("PORT"));
+    };
+    return url;
+}
+
+fn bool_s(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn out_canon(out: &SpOut) -> Str {
+    if out.ok {
+        return str_cat(lit("ok:"), sp_jsont_to_string(&out.result));
+    };
+    return str_cat(lit("err:"), out.error);
+}
+
+fn handle_line(
+    label: string, state: &SpState, client_id: i64,
+    method: string, params_text: string
+) -> SpOut {
+    let params: JsonT = parse(params_text);
+    let out: SpOut = sp_handle(state, client_id, lit(method), &params);
+    line(lit(label), out_canon(&out));
+    return out;
+}
+
+// First send_text effect as the oracle's op1 frame payload.
+fn frame_line(label: string, effects: &Vec<SpEffect>) {
+    let i: i64 = 0;
+    while i < len(effects) {
+        if effects[i].kind == 0 {
+            line(lit(label), str_cat(lit("op1:"), effects[i].text));
+            return;
+        };
+        i = i + 1;
+    }
+    line(lit(label), lit("none"));
+}
+
+fn no_frame_line(label: string, effects: &Vec<SpEffect>) {
+    frame_line(label, effects);
+}
+
+fn dispatch_line(
+    label: string, state: &SpState, client_id: i64, input: string
+) {
+    // Host simulation: the real Json.parse message for "{bad json"
+    // (see file header); unused for inputs that parse.
+    let out: SpDispatchOut = sp_dispatch(
+        state, client_id, lit(input), lit("Expected string key"));
+    if out.has_error {
+        line(lit(label), str_cat(lit("err:"), out.error));
+        return;
+    };
+    frame_line(label, &out.effects);
+}
+
+// Drain stream polls: chunk lines, then the result line.
+fn drain_stream(
+    state: &SpState, inv_id: Str, chunk_prefix: string, result_label: string
+) {
+    let index: i64 = 0;
+    let done: bool = false;
+    while !done {
+        let poll: SpStreamPoll = sp_stream_poll(state, inv_id);
+        if poll.status == 1 {
+            line(cat3(lit(chunk_prefix), num(index), lit("")),
+                poll.effects[0].text);
+            index = index + 1;
+        } else if poll.status == 2 {
+            let j: i64 = 0;
+            while j < len(poll.effects) {
+                line(cat3(lit(chunk_prefix), num(index), lit("")),
+                    poll.effects[j].text);
+                index = index + 1;
+                j = j + 1;
+            }
+            line(lit(result_label), lit("ok"));
+            done = true;
+        } else if poll.status == 3 {
+            line(lit(result_label), str_cat(lit("err:"), poll.error));
+            done = true;
+        } else {
+            line(lit(result_label), str_cat(lit("status:"), num(poll.status)));
+            done = true;
+        };
+    }
+}
+
+fn completion_canon(state: &SpState, tool_id: string) -> Str {
+    let completion: SpToolCompletion = sp_tool_completion(state, lit(tool_id));
+    if !completion.present { return lit("pending"); };
+    if !completion.ok {
+        return str_cat(lit("err:"), completion.error);
+    };
+    let content: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(completion.content_texts) {
+        if i > 0 { content = str_cat(content, lit(",")); };
+        content = str_cat(content, completion.content_texts[i]);
+        i = i + 1;
+    }
+    content = str_cat(content, lit("]"));
+    return cat3(str_cat(lit("ok:"), completion.structured_text),
+        lit(":"), content);
+}
+
+fn pure_part1() {
+    let caps: Vec<Str> = sp_capabilities();
+    let joined: Str = caps[0];
+    let i: i64 = 1;
+    while i < len(caps) {
+        joined = cat3(joined, lit(","), caps[i]);
+        i = i + 1;
+    }
+    line(lit("capabilities"), joined);
+    line(lit("openai_url"), sp_openai_url());
+    line(lit("max_outbound"), num(sp_max_outbound_bytes()));
+    let names: Vec<Str> = Vec::new();
+    names.push(lit("a"));
+    names.push(lit("A-1_x"));
+    names.push(lit(""));
+    names.push(lit("1a"));
+    names.push(lit("-a"));
+    let a64: Vec<u8> = Vec::new();
+    i = 0;
+    while i < 64 { a64.push(97); i = i + 1; }
+    names.push(str_from_vec(a64));
+    let a65: Vec<u8> = Vec::new();
+    i = 0;
+    while i < 65 { a65.push(97); i = i + 1; }
+    names.push(str_from_vec(a65));
+    names.push(lit("a.b"));
+    names.push(lit("a b"));
+    names.push(lit("_a"));
+    i = 0;
+    while i < len(names) {
+        line(str_cat(lit("provider_safe:"), esc(names[i])),
+            bool_s(sp_provider_safe(names[i])));
+        i = i + 1;
+    }
+    let exposed_cases: Vec<Str> = Vec::new();
+    exposed_cases.push(lit("{\"name\":\"echo\"}"));
+    exposed_cases.push(lit("{\"name\":\"echo\",\"options\":{\"namespace\":\"a.b.c\"}}"));
+    exposed_cases.push(lit("{\"options\":{\"namespace\":\"a\"}}"));
+    exposed_cases.push(lit("{\"name\":\"echo\",\"options\":{}}"));
+    exposed_cases.push(lit("{\"name\":\"echo\",\"options\":\"x\"}"));
+    i = 0;
+    while i < len(exposed_cases) {
+        let value: JsonT = match jsonm_parse(exposed_cases[i]) {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        line(str_cat(lit("exposed:"), esc(exposed_cases[i])),
+            sp_exposed_tool_name(&value));
+        i = i + 1;
+    }
+}
+
+fn validate_case(text: string) {
+    let label: Str = str_cat(lit("validate:"), esc(lit(format("{}", text))));
+    let value: JsonT = parse(text);
+    let tools: Vec<JsonT> = match value {
+        JsonT::JArray(items) => { items },
+        _ => { let empty: Vec<JsonT> = Vec::new(); empty }
+    };
+    let payload: Str = match sp_validate_tools(&tools) {
+        Some(msg) => { str_cat(lit("err:"), msg) },
+        None => { lit("ok:valid") }
+    };
+    line(label, payload);
+}
+
+fn pure_part2() {
+    validate_case("[{\"name\":\"echo\"},{\"name\":\"tool\",\"options\":{\"namespace\":\"a.b\"}}]");
+    validate_case("[{\"name\":\"1bad\"}]");
+    validate_case("[{\"options\":{}}]");
+    validate_case("[{\"name\":\"echo\",\"options\":{\"namespace\":\"a.1b\"}}]");
+    validate_case("[{\"name\":\"echo\",\"options\":{\"namespace\":\"a..b\"}}]");
+    validate_case("[{\"name\":\"execute\",\"options\":{\"codemode\":false}}]");
+    validate_case("[{\"name\":\"execute\",\"options\":{\"codemode\":true}}]");
+    validate_case("[{\"name\":\"execute\"}]");
+    validate_case("[{\"name\":\"execute\",\"options\":{\"namespace\":\"ns\",\"codemode\":false}}]");
+    validate_case("[{\"name\":\"echo\"},{\"name\":\"echo\"}]");
+    validate_case("[{\"name\":\"b\",\"options\":{\"namespace\":\"a\"}},{\"name\":\"a_b\"}]");
+    let fp_cases: Vec<Str> = Vec::new();
+    fp_cases.push(lit("{\"b\":1,\"a\":{\"d\":[3,{\"z\":1,\"y\":2}],\"c\":null}}"));
+    fp_cases.push(lit("[{\"b\":1,\"a\":2},{\"a\":1}]"));
+    fp_cases.push(lit("\"plain\""));
+    fp_cases.push(lit("{\"a\":1,\"A\":2,\"a0\":3}"));
+    let i: i64 = 0;
+    while i < len(fp_cases) {
+        let value: JsonT = match jsonm_parse(fp_cases[i]) {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        line(str_cat(lit("fingerprint:"), esc(fp_cases[i])),
+            sp_fingerprint(&value));
+        i = i + 1;
+    }
+}
+
+fn chunk_case(text: string) {
+    let label: Str = str_cat(lit("chunk:"), esc(lit(format("{}", text))));
+    let value: JsonT = parse(text);
+    let chunk: JsonT = sp_chunk_of(&value);
+    line(label, sp_jsont_to_string(&chunk));
+}
+
+fn pure_part3() {
+    chunk_case("{\"type\":\"textDelta\",\"text\":\"hi\"}");
+    chunk_case("{\"type\":\"textDelta\"}");
+    chunk_case("{\"type\":\"reasoningDelta\",\"text\":\"think\"}");
+    chunk_case("{\"type\":\"toolInputStart\",\"index\":2,\"id\":\"call_1\",\"name\":\"echo\"}");
+    chunk_case("{\"type\":\"toolInputStart\"}");
+    chunk_case("{\"type\":\"toolInputDelta\",\"index\":1,\"text\":\"{\\\"x\\\"\"}");
+    chunk_case("{\"type\":\"toolCall\",\"index\":0,\"id\":\"call_2\",\"name\":\"echo\",\"input\":{\"x\":1}}");
+    chunk_case("{\"type\":\"toolCall\",\"name\":\"echo\"}");
+    chunk_case("{\"type\":\"raw\",\"chunk\":{\"custom\":true}}");
+    chunk_case("{\"type\":\"raw\"}");
+    chunk_case("{\"type\":\"mystery\",\"v\":1}");
+    chunk_case("{\"v\":2}");
+    let reasons: Vec<Str> = Vec::new();
+    reasons.push(lit("tool-calls"));
+    reasons.push(lit("content-filter"));
+    reasons.push(lit("stop"));
+    reasons.push(lit("length"));
+    reasons.push(lit("other"));
+    let i: i64 = 0;
+    while i < len(reasons) {
+        line(str_cat(lit("finish_wire:"), reasons[i]),
+            sp_finish_wire(reasons[i]));
+        i = i + 1;
+    }
+    let payload: JsonT = parse("{\"a\":1}");
+    line(lit("frame"), sp_frame(&payload));
+    let endpoints: Vec<Str> = Vec::new();
+    endpoints.push(lit("ws://127.0.0.1:40950"));
+    endpoints.push(lit("ws://127.0.0.1:0/path"));
+    endpoints.push(lit("ws://127.0.0.1:"));
+    endpoints.push(lit("ws://127.0.0.1:abc"));
+    endpoints.push(lit("ws://localhost:1234"));
+    endpoints.push(lit("ws://127.0.0.1:12x"));
+    endpoints.push(lit(""));
+    i = 0;
+    while i < len(endpoints) {
+        let plan: SpEndpoint = sp_parse_endpoint(endpoints[i]);
+        let out: Str = if plan.ok {
+            str_cat(lit("ok:"), num(plan.port))
+        } else {
+            str_cat(lit("err:"), plan.error)
+        };
+        line(str_cat(lit("endpoint:"), esc(endpoints[i])), out);
+        i = i + 1;
+    }
+    let headers: Vec<Str> = Vec::new();
+    headers.push(lit("GET / HTTP/1.1"));
+    headers.push(lit("Host: 127.0.0.1"));
+    headers.push(lit("Sec-WebSocket-Key:  abc123  "));
+    headers.push(lit("x-custom:value:with:colons"));
+    headers.push(lit("no-colon-line"));
+    let header_names: Vec<Str> = Vec::new();
+    header_names.push(lit("sec-websocket-key"));
+    header_names.push(lit("SEC-WEBSOCKET-KEY"));
+    header_names.push(lit("x-custom"));
+    header_names.push(lit("missing"));
+    i = 0;
+    while i < len(header_names) {
+        let out2: Str = match sp_header_value(&headers, header_names[i]) {
+            Some(v) => { str_cat(lit("some:"), v) },
+            None => { lit("none") }
+        };
+        line(str_cat(lit("header:"), header_names[i]), out2);
+        i = i + 1;
+    }
+}
+
+fn llm_part(state: &SpState) {
+    handle_line("handshake_ok", state, 1, "simulation.handshake",
+        "{\"expectedRole\":\"backend\",\"offeredVersions\":[1],\"requiredCapabilities\":[\"llm.attach\",\"tool.finish\"]}");
+    handle_line("handshake_role", state, 1, "simulation.handshake",
+        "{\"expectedRole\":\"frontend\",\"offeredVersions\":[1]}");
+    handle_line("handshake_no_role", state, 1, "simulation.handshake",
+        "{\"offeredVersions\":[1]}");
+    handle_line("handshake_version", state, 1, "simulation.handshake",
+        "{\"expectedRole\":\"backend\",\"offeredVersions\":[2]}");
+    handle_line("handshake_caps", state, 1, "simulation.handshake",
+        "{\"expectedRole\":\"backend\",\"offeredVersions\":[1],\"requiredCapabilities\":[\"llm.attach\",\"nope\",\"also.nope\",42]}");
+    dispatch_line("dispatch_pending", state, 1,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"llm.pending\",\"params\":{}}");
+    dispatch_line("dispatch_unknown", state, 1,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"bogus.method\",\"params\":{}}");
+    dispatch_line("dispatch_no_id", state, 1,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"llm.pending\"}");
+    dispatch_line("dispatch_bad_json", state, 1, "{bad json");
+    dispatch_line("dispatch_closed", state, 9,
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"llm.pending\",\"params\":{}}");
+    handle_line("llm_attach", state, 1, "llm.attach", "{}");
+    let body: JsonT = parse("{\"model\":\"sim\",\"messages\":[]}");
+    let begin: SpStreamBegin = sp_stream_begin(state, sp_openai_url(), &body);
+    frame_line("stream_notify", &begin.effects);
+    handle_line("llm_pending_one", state, 2, "llm.pending", "{}");
+    handle_line("llm_chunk", state, 1, "llm.chunk",
+        "{\"id\":\"inv_1\",\"items\":[{\"type\":\"textDelta\",\"text\":\"hi\"},{\"type\":\"toolCall\",\"index\":0,\"id\":\"call_1\",\"name\":\"echo\",\"input\":{\"x\":1}}]}");
+    handle_line("llm_finish_bad_reason", state, 1, "llm.finish",
+        "{\"id\":\"inv_1\",\"reason\":\"bogus\"}");
+    handle_line("llm_finish", state, 1, "llm.finish",
+        "{\"id\":\"inv_1\",\"reason\":\"tool-calls\"}");
+    drain_stream(state, lit("inv_1"), "stream_chunk_", "stream_result");
+    handle_line("llm_pending_empty", state, 2, "llm.pending", "{}");
+    handle_line("llm_chunk_unknown", state, 1, "llm.chunk",
+        "{\"id\":\"inv_99\",\"items\":[]}");
+    let body2: JsonT = parse("{\"model\":\"sim2\"}");
+    let begin2: SpStreamBegin =
+        sp_stream_begin(state, lit("https://example.invalid/v1"), &body2);
+    frame_line("stream2_notify", &begin2.effects);
+    handle_line("llm_disconnect", state, 1, "llm.disconnect",
+        "{\"id\":\"inv_2\"}");
+    let poll: SpStreamPoll = sp_stream_poll(state, lit("inv_2"));
+    line(lit("stream2_chunks"), num(len(poll.effects)));
+    line(lit("stream2_result"), str_cat(lit("err:"), poll.error));
+    let bad: SpStreamBegin = sp_stream_openai_begin(
+        state, sp_openai_url(), lit("{nope"));
+    line(lit("stream_openai_bad"), str_cat(lit("err:"), bad.error));
+    let begin3: SpStreamBegin = sp_stream_openai_begin(
+        state, sp_openai_url(), lit("{\"model\":\"sim3\"}"));
+    frame_line("stream3_notify", &begin3.effects);
+    handle_line("llm_finish_stop", state, 1, "llm.finish",
+        "{\"id\":\"inv_3\",\"reason\":\"stop\"}");
+    drain_stream(state, lit("inv_3"), "stream3_chunk_", "stream3_result");
+    handle_line("llm_attach_closed", state, 9, "llm.attach", "{}");
+}
+
+fn invoke_begin_line(
+    label: string, state: &SpState, name: string, input_text: string,
+    message_id: string, call_id: string, generation: Option<i64>
+) {
+    let input: JsonT = parse(input_text);
+    let begin: SpInvokeBegin = sp_invoke_tool_begin(
+        state, lit(name), &input, lit("ses_1"), lit("build"),
+        lit(message_id), lit(call_id), 1, generation);
+    if begin.ok {
+        frame_line(label, &begin.effects);
+    } else {
+        line(lit(label), str_cat(lit("err:"), begin.error));
+    };
+}
+
+fn tools_part(state: &SpState) {
+    let tools_text: string =
+        "{\"tools\":[{\"name\":\"echo\"},{\"name\":\"tool\",\"options\":{\"namespace\":\"a.b\"}}]}";
+    handle_line("tool_attach", state, 2, "tool.attach", tools_text);
+    let snapshot: SpRegistrationsSnapshot = sp_registrations_snapshot(state);
+    line(lit("generation_1"), num(snapshot.generation));
+    let regs_json: JsonT = JsonT::JArray(snapshot.registrations);
+    line(lit("registrations_1"), sp_jsont_to_string(&regs_json));
+    handle_line("tool_attach_bad", state, 2, "tool.attach",
+        "{\"tools\":[{\"name\":\"1bad\"}]}");
+    let kept_json: JsonT = JsonT::JArray(sp_registrations(state));
+    line(lit("registrations_kept"), sp_jsont_to_string(&kept_json));
+    invoke_begin_line("tool_notify", state, "a_b_tool", "{\"q\":\"hi\"}",
+        "msg_1", "call_9", Some(snapshot.generation));
+    let progress: Vec<Str> = Vec::new();
+    let out0: SpOut = handle_line("tool_update_0", state, 2, "tool.update",
+        "{\"id\":\"tool_1\",\"sequence\":0,\"update\":{\"pct\":10}}");
+    progress.push(out0.effects[0].text);
+    let out0d: SpOut = handle_line("tool_update_0_dup", state, 2, "tool.update",
+        "{\"id\":\"tool_1\",\"sequence\":0,\"update\":{\"pct\":10}}");
+    progress.push(out0d.effects[0].text);
+    handle_line("tool_update_0_diff", state, 2, "tool.update",
+        "{\"id\":\"tool_1\",\"sequence\":0,\"update\":{\"pct\":11}}");
+    handle_line("tool_update_skip", state, 2, "tool.update",
+        "{\"id\":\"tool_1\",\"sequence\":2,\"update\":{\"pct\":20}}");
+    let out1: SpOut = handle_line("tool_update_1", state, 2, "tool.update",
+        "{\"id\":\"tool_1\",\"sequence\":1,\"update\":{\"pct\":50}}");
+    progress.push(out1.effects[0].text);
+    let i: i64 = 0;
+    while i < len(progress) {
+        line(cat3(lit("progress_"), num(i), lit("")), progress[i]);
+        i = i + 1;
+    }
+    handle_line("tool_update_wrong_client", state, 1, "tool.update",
+        "{\"id\":\"tool_1\",\"sequence\":2,\"update\":{}}");
+    let finish_text: string =
+        "{\"id\":\"tool_1\",\"output\":{\"structured\":{\"answer\":42},\"content\":[{\"type\":\"text\",\"text\":\"done\"},{\"type\":\"file\",\"mime\":\"image/png\",\"data\":\"aGk=\",\"name\":\"pic.png\"},{\"type\":\"file\",\"mime\":\"text/plain\",\"data\":\"eA==\"}]}}";
+    handle_line("tool_finish", state, 2, "tool.finish", finish_text);
+    line(lit("invoke_result"), completion_canon(state, "tool_1"));
+    handle_line("tool_finish_dup", state, 2, "tool.finish", finish_text);
+    handle_line("tool_finish_diff", state, 2, "tool.finish",
+        "{\"id\":\"tool_1\",\"output\":{\"structured\":{\"answer\":43}}}");
+    invoke_begin_line("tool2_notify", state, "echo", "{}", "msg_2", "call_10",
+        None);
+    handle_line("tool_fail", state, 2, "tool.fail",
+        "{\"id\":\"tool_2\",\"message\":\"boom\"}");
+    line(lit("invoke2_result"), completion_canon(state, "tool_2"));
+    invoke_begin_line("tool3_notify", state, "echo", "{}", "msg_3", "call_11",
+        None);
+    let cancel_effects: Vec<SpEffect> = sp_cancel_tool(state, lit("tool_3"));
+    frame_line("tool_cancel_notify", &cancel_effects);
+    line(lit("invoke3_result"), completion_canon(state, "tool_3"));
+    let cancel_unknown: Vec<SpEffect> = sp_cancel_tool(state, lit("tool_99"));
+    no_frame_line("cancel_unknown", &cancel_unknown);
+    let input: JsonT = parse("{}");
+    let stale: SpInvokeBegin = sp_invoke_tool_begin(
+        state, lit("echo"), &input, lit("ses_1"), lit("build"),
+        lit("msg_4"), lit("call_12"), 1, Some(snapshot.generation + 5));
+    line(lit("invoke_stale_generation"), str_cat(lit("err:"), stale.error));
+    invoke_begin_line("tool4_notify", state, "echo", "{\"n\":4}",
+        "msg_5", "call_13", None);
+    handle_line("tool_attach_other", state, 3, "tool.attach", tools_text);
+    handle_line("tool4_finish", state, 2, "tool.finish",
+        "{\"id\":\"tool_4\",\"output\":{\"structured\":{\"n\":4}}}");
+    let completion4: SpToolCompletion = sp_tool_completion(state, lit("tool_4"));
+    line(lit("invoke4_result"),
+        str_cat(lit("ok:"), completion4.structured_text));
+    handle_line("tool_attach_closed", state, 9, "tool.attach",
+        "{\"tools\":[{\"name\":\"1bad\"}]}");
+    handle_line("tool_attach_closed_valid", state, 9, "tool.attach", tools_text);
+}
+
+fn reconnect_part(state: &SpState) {
+    let tools_text: string =
+        "{\"tools\":[{\"name\":\"echo\"},{\"name\":\"tool\",\"options\":{\"namespace\":\"a.b\"}}]}";
+    let cleanup: Vec<SpEffect> = sp_serve_cleanup(state, 2);
+    let input: JsonT = parse("{\"n\":5}");
+    let begin: SpInvokeBegin = sp_invoke_tool_begin(
+        state, lit("echo"), &input, lit("ses_1"), lit("build"),
+        lit("msg_6"), lit("call_14"), 1, None);
+    handle_line("tool_reconnect_replace", state, 3, "tool.attach",
+        "{\"tools\":[{\"name\":\"other\"}]}");
+    let reattach: SpOut =
+        handle_line("tool_reconnect_same", state, 3, "tool.attach", tools_text);
+    frame_line("tool_replay_notify", &reattach.effects);
+    let snapshot: SpRegistrationsSnapshot = sp_registrations_snapshot(state);
+    line(lit("generation_2"), num(snapshot.generation));
+    handle_line("tool5_finish", state, 3, "tool.finish",
+        "{\"id\":\"tool_5\",\"output\":{\"structured\":{\"n\":5}}}");
+    let completion5: SpToolCompletion = sp_tool_completion(state, lit("tool_5"));
+    line(lit("invoke5_result"),
+        str_cat(lit("ok:"), completion5.structured_text));
+    let cleanup1: Vec<SpEffect> = sp_serve_cleanup(state, 1);
+    let body: JsonT = parse("{\"model\":\"sim4\"}");
+    let begin4: SpStreamBegin = sp_stream_begin(state, sp_openai_url(), &body);
+    let reattach_llm: SpOut =
+        handle_line("llm_reattach", state, 3, "llm.attach", "{}");
+    frame_line("llm_replay_notify", &reattach_llm.effects);
+    handle_line("llm_finish_replay", state, 3, "llm.finish",
+        "{\"id\":\"inv_4\",\"reason\":\"length\"}");
+    drain_stream(state, lit("inv_4"), "stream4_chunk_", "stream4_result");
+}
+
+// Masked client wire frame (host simulation of the socket input).
+fn client_frame(fin: bool, opcode: i64, payload: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let b0: i64 = opcode;
+    if fin { b0 = b0 + 128; };
+    out.push(b0 as u8);
+    out.push((128 + (payload.len as i64)) as u8);
+    out.push(17); out.push(34); out.push(51); out.push(68);
+    let mask: Vec<i64> = Vec::new();
+    mask.push(17); mask.push(34); mask.push(51); mask.push(68);
+    let i: u64 = 0;
+    while i < payload.len {
+        out.push((str_byte(payload, i) ^ mask[(i % 4) as i64]) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn raw_effect_line(label: string, effects: &Vec<SpEffect>) {
+    let i: i64 = 0;
+    while i < len(effects) {
+        if effects[i].kind == 6 {
+            line(lit(label), effects[i].text);
+            return;
+        };
+        i = i + 1;
+    }
+    line(lit(label), lit("none"));
+}
+
+fn serve_part(state: &SpState) {
+    sp_client_add(state, 5, false);
+    let split: SpHeadersSplit = sp_headers_split(
+        lit("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n"));
+    if split.status == 0 {
+        line(lit("serve_partial_headers"), lit("none"));
+    } else {
+        line(lit("serve_partial_headers"), num(split.status));
+    };
+    let handshake: SpServeHandshake = sp_serve_handshake(lit(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="));
+    line(lit("serve_handshake"), handshake.response);
+    let parser: WsParser = ws_make_parser();
+    let feed1: SpServeFeed = sp_serve_feed(
+        state, 5, parser, lit(""), client_frame(true, 9, lit("pingdata")),
+        lit("Expected string key"));
+    raw_effect_line("serve_pong", &feed1.effects);
+    let feed2: SpServeFeed = sp_serve_feed(
+        state, 5, feed1.parser, feed1.fragment,
+        client_frame(true, 1,
+            lit("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"llm.pending\",\"params\":{}}")),
+        lit("Expected string key"));
+    frame_line("serve_dispatch", &feed2.effects);
+    let feed3: SpServeFeed = sp_serve_feed(
+        state, 5, feed2.parser, feed2.fragment,
+        client_frame(false, 1,
+            lit("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"llm.pen")),
+        lit("Expected string key"));
+    no_frame_line("serve_fragment_wait", &feed3.effects);
+    let feed4: SpServeFeed = sp_serve_feed(
+        state, 5, feed3.parser, feed3.fragment,
+        client_frame(true, 0, lit("ding\",\"params\":{}}")),
+        lit("Expected string key"));
+    frame_line("serve_fragment_done", &feed4.effects);
+    let pong_and_ping: Str = str_cat(
+        client_frame(true, 10, lit("pongdata")),
+        client_frame(true, 9, lit("x")));
+    let feed5: SpServeFeed = sp_serve_feed(
+        state, 5, feed4.parser, feed4.fragment, pong_and_ping,
+        lit("Expected string key"));
+    raw_effect_line("serve_after_pong", &feed5.effects);
+    let close_payload: Vec<u8> = Vec::new();
+    close_payload.push(3); close_payload.push(232);
+    let feed6: SpServeFeed = sp_serve_feed(
+        state, 5, feed5.parser, feed5.fragment,
+        client_frame(true, 8, str_from_vec(close_payload)),
+        lit("Expected string key"));
+    if feed6.closed {
+        line(lit("serve_close_eof"), lit("eof"));
+    } else {
+        line(lit("serve_close_eof"), lit("data"));
+    };
+    // Protocol error: unmasked frame.
+    sp_client_add(state, 6, false);
+    let unmasked: Vec<u8> = Vec::new();
+    unmasked.push(129); unmasked.push(2); unmasked.push(104); unmasked.push(105);
+    let feed7: SpServeFeed = sp_serve_feed(
+        state, 6, ws_make_parser(), lit(""), str_from_vec(unmasked),
+        lit("Expected string key"));
+    raw_effect_line("serve_protocol_error", &feed7.effects);
+    if feed7.closed {
+        line(lit("serve_protocol_eof"), lit("eof"));
+    } else {
+        line(lit("serve_protocol_eof"), lit("data"));
+    };
+    // Missing key.
+    let missing: SpServeHandshake =
+        sp_serve_handshake(lit("GET / HTTP/1.1\r\nHost: x"));
+    if missing.ok {
+        line(lit("serve_missing_key"), lit("data"));
+    } else {
+        line(lit("serve_missing_key"), lit("eof"));
+    };
+}
+
+fn main() -> i32 {
+    pure_part1();
+    pure_part2();
+    pure_part3();
+    // ensure_started manifest error (global still empty).
+    let global: SpGlobal = sp_global_new();
+    let begin: SpEnsureBegin = sp_ensure_started_begin(&global);
+    let finish: SpEnsureFinish = sp_ensure_started_finish(
+        &global, lit("2.5.1"), None,
+        lit("Invalid Drive configuration: OPENCODE_DRIVE must be a valid Drive instance name"),
+        0);
+    line(lit("ensure_error"), str_cat(lit("err:"), finish.error));
+    let current: Str = match sp_current_url(&global) {
+        Some(url) => { norm_url(url) },
+        None => { lit("none") }
+    };
+    line(lit("current_none"), current);
+    // Stateful server; actual bound port is host-supplied.
+    let plan: SpEndpoint = sp_start_plan(lit("ws://127.0.0.1:0"));
+    let state: SpState = sp_start_finish(lit("9.9.9-test"), 45678);
+    line(lit("start_url"), norm_url(sp_url(&state)));
+    sp_client_add(&state, 1, false);
+    sp_client_add(&state, 2, false);
+    sp_client_add(&state, 3, false);
+    sp_client_add(&state, 9, true);
+    llm_part(&state);
+    tools_part(&state);
+    reconnect_part(&state);
+    serve_part(&state);
+    let stop_effects: Vec<SpEffect> = sp_stop(&state);
+    line(lit("stopped_url"), norm_url(sp_url(&state)));
+    // ensure_started success: host supplies manifest backend +
+    // actual bound port; banner effect is not printed (stderr in
+    // the oracle, captured separately by the run script).
+    let ensured: SpEnsureFinish = sp_ensure_started_finish(
+        &global, lit("9.9.9-test"), Some(lit("ws://127.0.0.1:0")),
+        lit(""), 45679);
+    line(lit("ensure_url"), norm_url(ensured.url));
+    let again: SpEnsureBegin = sp_ensure_started_begin(&global);
+    line(lit("ensure_again_url"), norm_url(again.url));
+    let current2: Str = match sp_current_url(&global) {
+        Some(url) => { norm_url(url) },
+        None => { lit("none") }
+    };
+    line(lit("current_some"), current2);
+    return 0;
+}

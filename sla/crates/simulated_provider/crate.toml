@@ -1,0 +1,8 @@
+name = "simulated_provider"
+deps = ["str_util", "json", "websocket"]
+entry = "src/simulated_provider.sla"
+oracle = "lib/simulated_provider.ml (+ lib/json.ml, lib/websocket.ml, lib/drive_manifest.ml, lib/project_id.ml)"
+# State/effects two-phase: SpState + SpEffect replace the
+# Mutex/Condition/Hashtbl record, client sockets, and the
+# on_chunk/progress callbacks; bind/accept/serve threads and
+# Drive_manifest resolve stay host (panic-trap stubs).
