@@ -9,7 +9,7 @@
 // Representation mappings:
 //   - Message.json -> Json (message crate); Json.t (lib/json.ml)
 //     -> JsonT (json crate) for json_text via json_t_to_string;
-//     Printf "%g" -> sr_g6 (shell_result, exact C %g).
+//     Printf "%g" -> tn_g6 (local, exact C %g).
 //   - Message.assistant_content / tool_state / tool_content /
 //     error / tokens are not in the message crate yet; they are
 //     face-mirrored here as TnContent / TnToolState /
@@ -2327,12 +2327,178 @@ fn tn_json_to_jsont_fields(fields: &Vec<JsonField>) -> Vec<JsonTField> {
     return out;
 }
 
+// Exact C "%g" (precision 6), local to turn: sr_g6 in
+// shell_result can emit a leading zero in its digit string
+// (zero top limb not trimmed), shifting the exponent by one
+// for values like 1.23456789012345678e17.  This copy strips
+// leading zeros and uses u64 limb indices throughout.
+
+fn tn_g6_mul_small(limbs: Vec<u64>, n: u64) -> Vec<u64> {
+    let carry: u64 = 0;
+    let i: u64 = 0;
+    while i < len(limbs) {
+        let cur: u64 = limbs[i] * n + carry;
+        limbs[i] = cur % 1000000000;
+        carry = cur / 1000000000;
+        i = i + 1;
+    }
+    while carry > 0 {
+        limbs.push(carry % 1000000000);
+        carry = carry / 1000000000;
+    }
+    return limbs;
+}
+
+fn tn_g6_big_digits(limbs: Vec<u64>) -> Str {
+    let top: u64 = len(limbs) - 1;
+    while top > 0 && limbs[top] == 0 { top = top - 1; };
+    let out: Str = tn_i64_to_str(limbs[top] as i64);
+    let i: u64 = top;
+    while i > 0 {
+        i = i - 1;
+        let part: Str = tn_i64_to_str(limbs[i] as i64);
+        let pad: u64 = 9 - part.len;
+        let j: u64 = 0;
+        while j < pad { out = str_cat(out, tn_s("0")); j = j + 1; };
+        out = str_cat(out, part);
+    }
+    let k: u64 = 0;
+    while k + 1 < out.len && str_byte(out, k) == 48 { k = k + 1; };
+    if k > 0 { return str_sub(out, k, out.len - k); };
+    return out;
+}
+
+struct TnG6Digits {
+    digits: Str,
+    exp10: i64,
+    sign: bool,
+    special: Str,
+}
+
+fn tn_g6_digits(x: f64) -> TnG6Digits {
+    let bits: u64 = f64_to_bits(x);
+    let sign: bool = (bits >> 63) == 1;
+    let exp_bits: u64 = (bits >> 52) & 2047;
+    let mantissa: u64 = bits & 4503599627370495;
+    if exp_bits == 2047 {
+        if mantissa != 0 { return TnG6Digits { digits: tn_s(""), exp10: 0, sign: sign, special: tn_s("nan") }; };
+        if sign { return TnG6Digits { digits: tn_s(""), exp10: 0, sign: sign, special: tn_s("-inf") }; };
+        return TnG6Digits { digits: tn_s(""), exp10: 0, sign: sign, special: tn_s("inf") };
+    };
+    if exp_bits == 0 && mantissa == 0 {
+        if sign { return TnG6Digits { digits: tn_s(""), exp10: 0, sign: sign, special: tn_s("-0") }; };
+        return TnG6Digits { digits: tn_s(""), exp10: 0, sign: sign, special: tn_s("0") };
+    };
+    let m: u64 = mantissa;
+    let e: i64 = 0;
+    if exp_bits == 0 {
+        e = -1074;
+    } else {
+        m = mantissa | 4503599627370496;
+        e = (exp_bits as i64) - 1075;
+    };
+    let limbs: Vec<u64> = Vec::new();
+    limbs.push(m % 1000000000);
+    limbs.push((m / 1000000000) % 1000000000);
+    limbs.push(m / 1000000000000000000);
+    if e >= 0 {
+        let i: i64 = 0;
+        while i < e { limbs = tn_g6_mul_small(limbs, 2); i = i + 1; };
+    } else {
+        let i: i64 = 0;
+        while i < (0 - e) { limbs = tn_g6_mul_small(limbs, 5); i = i + 1; };
+    };
+    let digits: Str = tn_g6_big_digits(limbs);
+    let exp10: i64 = (digits.len as i64) - 1;
+    if e < 0 { exp10 = exp10 + e; };
+    return TnG6Digits { digits: digits, exp10: exp10, sign: sign, special: tn_s("") };
+}
+
+struct TnG6Round {
+    keep: Str,
+    exp10: i64,
+}
+
+fn tn_g6_round(digits: Str, exp10: i64) -> TnG6Round {
+    if digits.len <= 6 {
+        return TnG6Round { keep: digits, exp10: exp10 };
+    };
+    let keep: Str = str_sub(digits, 0, 6);
+    let first_rest: u8 = str_byte(digits, 6);
+    let sticky: bool = false;
+    let i: u64 = 7;
+    while i < digits.len {
+        if str_byte(digits, i) != 48 { sticky = true; };
+        i = i + 1;
+    }
+    let up: bool = false;
+    if first_rest > 53 { up = true; };
+    if first_rest == 53 && sticky { up = true; };
+    if first_rest == 53 && !sticky && (str_byte(keep, 5) % 2) == 1 { up = true; };
+    if up {
+        let n: i64 = 0;
+        let j: u64 = 0;
+        while j < keep.len {
+            n = n * 10 + ((str_byte(keep, j) - 48) as i64);
+            j = j + 1;
+        }
+        n = n + 1;
+        if n >= 1000000 {
+            return TnG6Round { keep: tn_s("100000"), exp10: exp10 + 1 };
+        };
+        keep = tn_i64_to_str(n);
+        while keep.len < 6 { keep = str_cat(tn_s("0"), keep); };
+    };
+    return TnG6Round { keep: keep, exp10: exp10 };
+}
+
+fn tn_g6_strip(s: Str) -> Str {
+    let hi: u64 = s.len;
+    while hi > 0 && str_byte(s, hi - 1) == 48 { hi = hi - 1; };
+    if hi > 0 && str_byte(s, hi - 1) == 46 { hi = hi - 1; };
+    return str_sub(s, 0, hi);
+}
+
+fn tn_g6_format(digits: Str, exp10: i64) -> Str {
+    if exp10 < -4 || exp10 >= 6 {
+        let mant: Str = tn_g6_strip(str_cat(str_cat(str_sub(digits, 0, 1), tn_s(".")), str_sub(digits, 1, digits.len - 1)));
+        let esign: Str = if exp10 < 0 { tn_s("-") } else { tn_s("+") };
+        let ea: i64 = if exp10 < 0 { 0 - exp10 } else { exp10 };
+        let edigits: Str = tn_i64_to_str(ea);
+        if edigits.len < 2 { edigits = str_cat(tn_s("0"), edigits); };
+        return str_cat(str_cat(mant, tn_s("e")), str_cat(esign, edigits));
+    };
+    if exp10 >= 0 {
+        let int_part: Str = str_sub(digits, 0, (exp10 + 1) as u64);
+        let frac_part: Str = tn_s("");
+        if digits.len > (exp10 + 1) as u64 {
+            frac_part = tn_g6_strip(str_sub(digits, (exp10 + 1) as u64, digits.len - (exp10 + 1) as u64));
+        };
+        if frac_part.len == 0 { return int_part; };
+        return str_cat(str_cat(int_part, tn_s(".")), frac_part);
+    };
+    let zeros: Str = tn_s("");
+    let i: i64 = 0;
+    while i < (0 - exp10 - 1) { zeros = str_cat(zeros, tn_s("0")); i = i + 1; };
+    let frac_part: Str = tn_g6_strip(digits);
+    return str_cat(str_cat(tn_s("0."), zeros), frac_part);
+}
+
+fn tn_g6(x: f64) -> Str {
+    let d: TnG6Digits = tn_g6_digits(x);
+    if d.special.len > 0 { return d.special; };
+    let r: TnG6Round = tn_g6_round(d.digits, d.exp10);
+    let body: Str = tn_g6_format(r.keep, r.exp10);
+    if d.sign { return str_cat(tn_s("-"), body); };
+    return body;
+}
+
 fn tn_json_to_jsont(j: &Json) -> JsonT {
     return match j {
         Json::Null => { JsonT::JNull },
         Json::Bool(b) => { JsonT::JBool(b) },
         Json::Int(v) => { JsonT::JNumber(tn_i64_to_str(v)) },
-        Json::Float(bits) => { JsonT::JNumber(sr_g6(f64_from_bits(bits))) },
+        Json::Float(bits) => { JsonT::JNumber(tn_g6(f64_from_bits(bits))) },
         Json::Text(s) => { JsonT::JString(s) },
         Json::Arr(items) => { JsonT::JArray(tn_json_to_jsont_items(&items)) },
         Json::Obj(fields) => { JsonT::JObject(tn_json_to_jsont_fields(&fields)) }
