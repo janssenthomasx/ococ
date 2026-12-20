@@ -1,0 +1,4 @@
+name = "session_runner"
+deps = ["str_util", "float_bits_util"]
+entry = "src/session_runner.sla"
+oracle = "lib/session_runner.ml (pure entry points replicated in tests/session_runner_oracle.ml; dependency closure Message/Agent/Session_store/Turn/Tool_loop is host-side)"

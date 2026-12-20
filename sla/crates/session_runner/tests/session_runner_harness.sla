@@ -1,0 +1,807 @@
+@import "../src/session_runner.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+fn num(i: i64) -> Str { return str_from_string(format("{}", i)); }
+fn boolean(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 { out.push(b as u8); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn line(label: string, body: Str) {
+    str_println(str_cat(lit(label), esc(body)));
+}
+
+fn opt_str(v: Option<Str>) -> Str {
+    return match v { Some(s) => { s }, None => { lit("-") } };
+}
+
+fn opt_num(v: Option<i64>) -> Str {
+    return match v { Some(n) => { num(n) }, None => { lit("-") } };
+}
+
+fn list_str(items: Vec<Str>) -> Str {
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn some(s: string) -> Option<Str> { return Some(lit(s)); }
+
+fn err_canon(e: SrMessageError) -> Str {
+    let out: Str = str_cat(e.type_, lit("|"));
+    out = str_cat(out, e.message);
+    out = str_cat(out, lit("|"));
+    out = str_cat(out, opt_num(e.status));
+    out = str_cat(out, lit("|"));
+    out = str_cat(out, opt_num(e.retry_after_ms));
+    return out;
+}
+
+fn perr(type_: string, message: string) -> SrProviderError {
+    return sr_provider_error(
+        sr_message_error(lit(type_), lit(message), None, None),
+        None, None, false, None, None, None);
+}
+
+fn perr_full(
+    type_: string, message: string, status: Option<i64>, retry_after: Option<i64>,
+    code: Option<Str>, retryable: bool, delivery: Option<Str>
+) -> SrProviderError {
+    return sr_provider_error(
+        sr_message_error(lit(type_), lit(message), status, retry_after),
+        code, None, retryable, None, None, delivery);
+}
+
+fn item_canon(item: SrInboxItem) -> Str {
+    let out: Str = str_cat(item.id, lit("|"));
+    out = str_cat(out, item.session_id);
+    out = str_cat(out, lit("|"));
+    out = str_cat(out, item.text);
+    out = str_cat(out, lit("|"));
+    out = str_cat(out, sr_delivery_to_string(item.delivery));
+    out = str_cat(out, lit("|"));
+    out = str_cat(out, num(item.seq));
+    out = str_cat(out, lit("|"));
+    out = str_cat(out, num(item.time_created));
+    return out;
+}
+
+fn items_canon(items: &Vec<SrInboxItem>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        parts.push(item_canon(items[i]));
+        i = i + 1;
+    }
+    return list_str(parts);
+}
+
+fn state_canon(state: &SrRunnerState) -> Str {
+    let active: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.active) {
+        let flag: Str = lit("0");
+        if state.active[i].interrupted { flag = lit("1"); };
+        active.push(str_cat(str_cat(state.active[i].session_id, lit(":")), flag));
+        i = i + 1;
+    }
+    let out: Str = str_cat(lit("inbox="), items_canon(&state.inbox));
+    out = str_cat(out, lit(" active="));
+    out = str_cat(out, list_str(active));
+    out = str_cat(out, lit(" next="));
+    out = str_cat(out, num(state.next_seq));
+    return out;
+}
+
+fn part_spellings() {
+    line("delivery steer=", sr_delivery_to_string(SrDelivery::Steer));
+    line("delivery queue=", sr_delivery_to_string(SrDelivery::Queue));
+    line("delivery of steer=", opt_str(match sr_delivery_of_string(lit("steer")) {
+        Some(d) => { Some(sr_delivery_to_string(d)) }, None => { None } }));
+    line("delivery of queue=", opt_str(match sr_delivery_of_string(lit("queue")) {
+        Some(d) => { Some(sr_delivery_to_string(d)) }, None => { None } }));
+    line("delivery of bad=", opt_str(match sr_delivery_of_string(lit("later")) {
+        Some(d) => { Some(sr_delivery_to_string(d)) }, None => { None } }));
+    line("outcome succeeded=", sr_outcome_to_string(SrOutcome::Succeeded));
+    line("outcome failed=", sr_outcome_to_string(SrOutcome::Failed(
+        sr_message_error(lit("x"), lit("y"), None, None))));
+    line("outcome interrupted=", sr_outcome_to_string(SrOutcome::Interrupted));
+    line("outcome declined=", sr_outcome_to_string(SrOutcome::Declined));
+    line("outcome busy=", sr_outcome_to_string(SrOutcome::Busy));
+    line("outcome no-work=", sr_outcome_to_string(SrOutcome::NoWork));
+    line("not-found=", sr_session_not_found(lit("ses_1")));
+    line("reach steer=", sr_reach_to_string(SrReach::SteerReach));
+    line("reach control=", sr_reach_to_string(SrReach::ControlReach));
+    line("reach input=", sr_reach_to_string(SrReach::InputReach));
+}
+
+fn part_constants_hooks() {
+    line("const retry-after-max=", num(sr_retry_after_max_ms()));
+    line("const max-retries=", num(sr_max_retries()));
+    line("const max-timeout=", num(sr_max_timeout_retries()));
+    line("const unreachable-window=", num(sr_unreachable_window_ms()));
+    line("const unreachable-gap=", num(sr_unreachable_gap_max_ms()));
+    line("const one-shot=", num(sr_one_shot_retries()));
+    line("unreachable-codes=", list_str(sr_unreachable_codes()));
+    line("not-sent-codes=", list_str(sr_not_sent_codes()));
+    line("hook-names=", list_str(sr_tool_hook_names()));
+    let hooks: SrToolHooks = sr_no_tool_hooks();
+    let flags: Vec<Str> = Vec::new();
+    flags.push(boolean(hooks.question_ask));
+    flags.push(boolean(hooks.subagent_handler));
+    flags.push(boolean(hooks.websearch_handler));
+    flags.push(match hooks.todo_enabled { Some(b) => { boolean(b) }, None => { lit("-") } });
+    flags.push(boolean(hooks.full_codemode));
+    flags.push(boolean(hooks.skill_resolve));
+    flags.push(boolean(hooks.instruction_discover));
+    flags.push(boolean(hooks.wait_handler));
+    flags.push(boolean(hooks.cancel_handler));
+    flags.push(boolean(hooks.env_secret_handler));
+    flags.push(boolean(hooks.shell_env));
+    flags.push(boolean(hooks.redactor));
+    flags.push(boolean(hooks.namespace_handler));
+    flags.push(boolean(hooks.media_handler));
+    flags.push(boolean(hooks.cd_handler));
+    flags.push(boolean(hooks.classify_handler));
+    line("no-hooks=", list_str(flags));
+    line("agent-default=", sr_agent_default_id());
+}
+
+fn pending_canon(state: &SrRunnerState, session_id: Str) -> Str {
+    let items: Vec<SrInboxItem> = sr_pending(&state, session_id);
+    return items_canon(&items);
+}
+
+fn promotable_canon(state: &SrRunnerState, session_id: Str, reach_queue: bool) -> Str {
+    let items: Vec<SrInboxItem> = sr_promotable(&state, session_id, reach_queue);
+    return items_canon(&items);
+}
+
+fn admit_show(label: string, r: SrAdmitResult) -> SrRunnerState {
+    let body: Str = match r.result {
+        Ok(item) => { str_cat(lit("ok:"), item_canon(item)) },
+        Err(e) => { str_cat(lit("err:"), e) }
+    };
+    body = str_cat(body, lit(" event="));
+    body = str_cat(body, boolean(r.admitted_event));
+    body = str_cat(body, lit(" "));
+    body = str_cat(body, state_canon(&r.state));
+    line(label, body);
+    return r.state;
+}
+
+fn part_admit_a() {
+    let state: SrRunnerState = sr_runner_state_create();
+    state = admit_show("admit not-found=", sr_admit_decide(
+        state, false, lit("ses_1"), some("msg_1"), SrDelivery::Steer,
+        lit("hello"), None, lit("msg_gen"), 1000));
+    state = admit_show("admit new=", sr_admit_decide(
+        state, true, lit("ses_1"), some("msg_1"), SrDelivery::Steer,
+        lit("hello"), None, lit("msg_gen"), 1000));
+    state = admit_show("admit idempotent=", sr_admit_decide(
+        state, true, lit("ses_1"), some("msg_1"), SrDelivery::Queue,
+        lit("changed"), None, lit("msg_gen"), 2000));
+    state = admit_show("admit conflict=", sr_admit_decide(
+        state, true, lit("ses_2"), some("msg_1"), SrDelivery::Steer,
+        lit("hello"), None, lit("msg_gen"), 2000));
+    line("pending ses_1=", pending_canon(&state, lit("ses_1")));
+    line("pending ses_2=", pending_canon(&state, lit("ses_2")));
+    line("find msg_1=", opt_str(match sr_find_inbox(&state, lit("msg_1")) {
+        Some(item) => { Some(item_canon(item)) }, None => { None } }));
+    line("find missing=", opt_str(match sr_find_inbox(&state, lit("msg_x")) {
+        Some(item) => { Some(item_canon(item)) }, None => { None } }));
+}
+
+fn part_admit_b() {
+    let state: SrRunnerState = sr_runner_state_create();
+    let history: SrHistoryOwner = SrHistoryOwner {
+        owner: lit("ses_1"), text: lit("old prompt"), time_created: 500,
+    };
+    state = admit_show("admit history=", sr_admit_decide(
+        state, true, lit("ses_1"), some("msg_old"), SrDelivery::Queue,
+        lit("new text"), Some(history), lit("msg_gen"), 1000));
+    state = admit_show("admit history-conflict=", sr_admit_decide(
+        state, true, lit("ses_2"), some("msg_old"), SrDelivery::Steer,
+        lit("new text"), Some(history), lit("msg_gen"), 1000));
+    state = admit_show("admit generated=", sr_admit_decide(
+        state, true, lit("ses_1"), None, SrDelivery::Queue,
+        lit("queued one"), None, lit("msg_gen1"), 3000));
+    state = admit_show("admit second=", sr_admit_decide(
+        state, true, lit("ses_1"), some("msg_2"), SrDelivery::Steer,
+        lit("steer one"), None, lit("msg_gen2"), 4000));
+    line("promotable steers=", promotable_canon(&state, lit("ses_1"), true));
+}
+
+fn set_delivery_show(label: string, r: SrSetDeliveryResult) -> SrRunnerState {
+    let body: Str = str_cat(boolean(r.changed), lit(" "));
+    body = str_cat(body, state_canon(&r.state));
+    line(label, body);
+    return r.state;
+}
+
+fn seeded_state() -> SrRunnerState {
+    let state: SrRunnerState = sr_runner_state_create();
+    let r1: SrAdmitResult = sr_admit_decide(state, true, lit("ses_1"), some("msg_q1"),
+        SrDelivery::Queue, lit("q1"), None, lit("g"), 100);
+    let r2: SrAdmitResult = sr_admit_decide(r1.state, true, lit("ses_1"), some("msg_q2"),
+        SrDelivery::Queue, lit("q2"), None, lit("g"), 200);
+    let r3: SrAdmitResult = sr_admit_decide(r2.state, true, lit("ses_2"), some("msg_s1"),
+        SrDelivery::Steer, lit("s1"), None, lit("g"), 300);
+    return r3.state;
+}
+
+fn part_delivery_promotable() {
+    let state: SrRunnerState = seeded_state();
+    line("seeded=", state_canon(&state));
+    line("promotable queue-reach=", promotable_canon(&state, lit("ses_1"), true));
+    line("promotable no-reach=", promotable_canon(&state, lit("ses_1"), false));
+    line("promotable other=", promotable_canon(&state, lit("ses_2"), false));
+    state = set_delivery_show("steer q2=", sr_steer(state, lit("ses_1"), lit("msg_q2")));
+    line("promotable after-steer=", promotable_canon(&state, lit("ses_1"), false));
+    state = set_delivery_show("queue wrong-session=", sr_queue(state, lit("ses_2"), lit("msg_q2")));
+    state = set_delivery_show("queue missing=", sr_queue(state, lit("ses_1"), lit("msg_x")));
+    state = set_delivery_show("queue q2=", sr_queue(state, lit("ses_1"), lit("msg_q2")));
+    line("promotable final=", promotable_canon(&state, lit("ses_1"), true));
+}
+
+fn pi(id: string, kind: SrInboxKind, delivery: SrDelivery) -> SrPlanItem {
+    return SrPlanItem { plan_id: lit(id), kind: kind, delivery: delivery };
+}
+
+fn plan_items(specs: Vec<SrPlanItem>) -> Vec<SrPlanItem> { return specs; }
+
+fn boundary_canon(b: SrBoundary) -> Str {
+    return match b {
+        SrBoundary::Empty => { lit("empty") },
+        SrBoundary::Parked => { lit("parked") },
+        SrBoundary::Promote(items) => {
+            let ids: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) { ids.push(items[i].plan_id); i = i + 1; }
+            str_cat(lit("promote:"), list_str(ids))
+        },
+        SrBoundary::Control(item) => { str_cat(lit("control:"), item.plan_id) }
+    };
+}
+
+fn part_plan_a() {
+    line("plan empty=", boundary_canon(sr_plan(Vec::new(), SrReach::InputReach)));
+    let items: Vec<SrPlanItem> = Vec::new();
+    items.push(pi("a", SrInboxKind::User, SrDelivery::Steer));
+    items.push(pi("b", SrInboxKind::Synthetic, SrDelivery::Steer));
+    items.push(pi("c", SrInboxKind::User, SrDelivery::Queue));
+    line("plan steers=", boundary_canon(sr_plan(items, SrReach::SteerReach)));
+    let items2: Vec<SrPlanItem> = Vec::new();
+    items2.push(pi("a", SrInboxKind::User, SrDelivery::Steer));
+    items2.push(pi("k", SrInboxKind::Compaction, SrDelivery::Steer));
+    line("plan compaction-first=", boundary_canon(sr_plan(items2, SrReach::SteerReach)));
+    let items3: Vec<SrPlanItem> = Vec::new();
+    items3.push(pi("a", SrInboxKind::User, SrDelivery::Steer));
+    items3.push(pi("m", SrInboxKind::Move, SrDelivery::Steer));
+    items3.push(pi("b", SrInboxKind::User, SrDelivery::Steer));
+    line("plan move-after-prompt=", boundary_canon(sr_plan(items3, SrReach::SteerReach)));
+    let items4: Vec<SrPlanItem> = Vec::new();
+    items4.push(pi("m", SrInboxKind::Move, SrDelivery::Steer));
+    items4.push(pi("a", SrInboxKind::User, SrDelivery::Steer));
+    line("plan move-first=", boundary_canon(sr_plan(items4, SrReach::SteerReach)));
+    let items5: Vec<SrPlanItem> = Vec::new();
+    items5.push(pi("k", SrInboxKind::Compaction, SrDelivery::Steer));
+    line("plan compaction-alone=", boundary_canon(sr_plan(items5, SrReach::SteerReach)));
+}
+
+fn part_plan_b() {
+    let items: Vec<SrPlanItem> = Vec::new();
+    items.push(pi("q", SrInboxKind::User, SrDelivery::Queue));
+    line("plan queued-input=", boundary_canon(sr_plan(items, SrReach::InputReach)));
+    line("plan queued-steer=", boundary_canon(sr_plan(items, SrReach::SteerReach)));
+    line("plan queued-control=", boundary_canon(sr_plan(items, SrReach::ControlReach)));
+    let items2: Vec<SrPlanItem> = Vec::new();
+    items2.push(pi("k", SrInboxKind::Compaction, SrDelivery::Queue));
+    line("plan queued-compact-steer=", boundary_canon(sr_plan(items2, SrReach::SteerReach)));
+    line("plan queued-compact-control=", boundary_canon(sr_plan(items2, SrReach::ControlReach)));
+    line("plan queued-compact-input=", boundary_canon(sr_plan(items2, SrReach::InputReach)));
+    let items3: Vec<SrPlanItem> = Vec::new();
+    items3.push(pi("m", SrInboxKind::Move, SrDelivery::Queue));
+    items3.push(pi("q", SrInboxKind::User, SrDelivery::Queue));
+    line("plan queued-move-first=", boundary_canon(sr_plan(items3, SrReach::InputReach)));
+    let items4: Vec<SrPlanItem> = Vec::new();
+    items4.push(pi("q", SrInboxKind::Synthetic, SrDelivery::Queue));
+    items4.push(pi("a", SrInboxKind::User, SrDelivery::Steer));
+    line("plan steer-beats-queue=", boundary_canon(sr_plan(items4, SrReach::InputReach)));
+    line("is-prompt user=", boolean(sr_is_prompt(pi("a", SrInboxKind::User, SrDelivery::Steer))));
+    line("is-prompt move=", boolean(sr_is_prompt(pi("a", SrInboxKind::Move, SrDelivery::Steer))));
+    line("is-control compaction=", boolean(sr_is_control(pi("a", SrInboxKind::Compaction, SrDelivery::Steer))));
+}
+
+fn part_reach_active() {
+    line("reach continue-entering=", sr_reach_to_string(sr_reach_of(
+        SrPosition::Continue(2), true, SrPromotableKind::PromotableInput)));
+    line("reach continue=", sr_reach_to_string(sr_reach_of(
+        SrPosition::Continue(2), false, SrPromotableKind::PromotableSteer)));
+    line("reach fresh-steer=", sr_reach_to_string(sr_reach_of(
+        SrPosition::Fresh(true), false, SrPromotableKind::PromotableSteer)));
+    line("reach fresh-input=", sr_reach_to_string(sr_reach_of(
+        SrPosition::Fresh(false), true, SrPromotableKind::PromotableInput)));
+    line("reach between-steer=", sr_reach_to_string(sr_reach_of(
+        SrPosition::BetweenTurns, false, SrPromotableKind::PromotableSteer)));
+    line("reach between-input=", sr_reach_to_string(sr_reach_of(
+        SrPosition::BetweenTurns, false, SrPromotableKind::PromotableInput)));
+    let state: SrRunnerState = sr_runner_state_create();
+    line("active idle=", boolean(sr_is_active(&state, lit("ses_1"))));
+    let r: SrInterruptResult = sr_interrupt(state, lit("ses_1"));
+    line("interrupt idle=", str_cat(boolean(r.accepted), str_cat(lit(" "), state_canon(&r.state))));
+    state = sr_begin_active(state, lit("ses_1"));
+    line("active begun=", str_cat(boolean(sr_is_active(&state, lit("ses_1"))),
+        str_cat(lit(" "), state_canon(&state))));
+    let r2: SrInterruptResult = sr_interrupt(state, lit("ses_1"));
+    line("interrupt active=", str_cat(boolean(r2.accepted), str_cat(lit(" "), state_canon(&r2.state))));
+    state = r2.state;
+    line("interrupted=", boolean(sr_interrupted(&state, lit("ses_1"))));
+    let r3: SrInterruptResult = sr_interrupt(state, lit("ses_1"));
+    line("interrupt again=", str_cat(boolean(r3.accepted), str_cat(lit(" "), state_canon(&r3.state))));
+    state = sr_end_active(state, lit("ses_1"));
+    line("active ended=", str_cat(boolean(sr_is_active(&state, lit("ses_1"))),
+        str_cat(lit(" "), state_canon(&state))));
+    line("interrupted idle=", boolean(sr_interrupted(&state, lit("ses_1"))));
+}
+
+fn part_classify() {
+    line("network network=", boolean(sr_is_network_class(lit("network"))));
+    line("network transport=", boolean(sr_is_network_class(lit("provider.transport"))));
+    line("network other=", boolean(sr_is_network_class(lit("timeout"))));
+    line("unreachable code=", boolean(sr_is_unreachable(perr_full(
+        "network", "dns", None, None, some("ENOTFOUND"), true, None))));
+    line("unreachable transport=", boolean(sr_is_unreachable(perr_full(
+        "provider.transport", "dns", None, None, some("EAI_AGAIN"), true, None))));
+    line("unreachable other-code=", boolean(sr_is_unreachable(perr_full(
+        "network", "refused", None, None, some("ECONNREFUSED"), true, None))));
+    line("unreachable no-code=", boolean(sr_is_unreachable(perr("network", "dns"))));
+    line("unreachable wrong-type=", boolean(sr_is_unreachable(perr_full(
+        "internal", "dns", None, None, some("ENOTFOUND"), true, None))));
+    line("contains empty=", boolean(sr_contains_ci(lit("abc"), lit(""))));
+    line("contains ci=", boolean(sr_contains_ci(lit("Self-Signed Certificate"), lit("self-signed"))));
+    line("contains no=", boolean(sr_contains_ci(lit("abc"), lit("abcd"))));
+    line("cert code=", boolean(sr_is_certificate_failure(perr_full(
+        "network", "tls", None, None, some("CERT_HAS_EXPIRED"), true, None))));
+    line("cert message=", boolean(sr_is_certificate_failure(perr(
+        "provider.transport", "certificate verify failed"))));
+    line("cert self-signed=", boolean(sr_is_certificate_failure(perr(
+        "network", "self-signed certificate in chain"))));
+    line("cert clean=", boolean(sr_is_certificate_failure(perr_full(
+        "network", "connection reset", None, None, some("ECONNRESET"), true, None))));
+    line("cert wrong-type=", boolean(sr_is_certificate_failure(perr(
+        "internal", "certificate verify failed"))));
+}
+
+fn part_retry_delay() {
+    let e: SrProviderError = perr("internal", "boom");
+    line("delay idx0=", num(sr_retry_delay_ms(1.0, 0, e)));
+    line("delay idx1=", num(sr_retry_delay_ms(1.0, 1, e)));
+    line("delay idx2=", num(sr_retry_delay_ms(1.0, 2, e)));
+    line("delay idx3=", num(sr_retry_delay_ms(1.0, 3, e)));
+    line("delay idx9=", num(sr_retry_delay_ms(1.0, 9, e)));
+    line("delay jitter-low=", num(sr_retry_delay_ms(0.8, 0, e)));
+    line("delay jitter-high=", num(sr_retry_delay_ms(1.2, 0, e)));
+    line("delay jitter-ceil=", num(sr_retry_delay_ms(0.85, 1, e)));
+    line("delay retry-after=", num(sr_retry_delay_ms(1.0, 0, perr_full(
+        "rate-limit", "slow", None, Some(30000), None, true, None))));
+    line("delay retry-after-floor=", num(sr_retry_delay_ms(1.2, 3, perr_full(
+        "provider.rate-limit", "slow", None, Some(5000), None, true, None))));
+    line("delay retry-after-cap=", num(sr_retry_delay_ms(1.0, 0, perr_full(
+        "internal", "slow", None, Some(99999999), None, true, None))));
+    line("delay retry-after-quota=", num(sr_retry_delay_ms(1.0, 0, perr_full(
+        "quota", "slow", None, Some(30000), None, true, None))));
+    line("delay retry-after-timeout=", num(sr_retry_delay_ms(1.0, 0, perr_full(
+        "timeout", "slow", None, Some(30000), None, true, None))));
+    line("unreachable-delay 0=", num(sr_unreachable_delay_ms(1.0, 0)));
+    line("unreachable-delay 3=", num(sr_unreachable_delay_ms(1.0, 3)));
+    line("unreachable-delay 4=", num(sr_unreachable_delay_ms(1.0, 4)));
+    line("unreachable-delay cap=", num(sr_unreachable_delay_ms(1.2, 9)));
+    line("unreachable-delay jitter=", num(sr_unreachable_delay_ms(0.8, 2)));
+}
+
+fn retry_state_canon(s: &SrRetryState) -> Str {
+    let out: Str = str_cat(lit("g="), num(s.general));
+    out = str_cat(out, lit(" t="));
+    out = str_cat(out, num(s.timeouts));
+    out = str_cat(out, lit(" waited="));
+    out = str_cat(out, num(s.unreachable_waited_ms));
+    out = str_cat(out, lit(" started="));
+    out = str_cat(out, opt_num(s.unreachable_started_ms));
+    out = str_cat(out, lit(" count="));
+    out = str_cat(out, num(s.unreachable_count));
+    return out;
+}
+
+fn policy_show(label: string, r: SrRetryPolicyResult) -> SrRetryState {
+    let body: Str = match r.decision {
+        Some(d) => { str_cat(str_cat(lit("delay="), num(d.delay_ms)),
+            str_cat(lit(" retry="), boolean(d.retry))) },
+        None => { lit("none") }
+    };
+    body = str_cat(body, lit(" "));
+    body = str_cat(body, retry_state_canon(&r.state));
+    line(label, body);
+    return r.state;
+}
+
+fn part_retry_policy_a() {
+    let state: SrRetryState = sr_fresh_retry_state();
+    state = policy_show("policy retryable=", sr_retry_policy_decision(
+        state, perr_full("internal", "boom", None, None, None, true, None), 1.0, 0));
+    state = policy_show("policy unretryable=", sr_retry_policy_decision(
+        state, perr("internal", "boom"), 1.0, 0));
+    state = policy_show("policy cert=", sr_retry_policy_decision(
+        state, perr("network", "certificate verify failed"), 1.0, 0));
+    let d: SrRetryDecisionResult = sr_retry_decision(
+        state, perr_full("internal", "boom", None, None, None, true, None), 1.0, 0);
+    line("decision delay=", str_cat(opt_num(d.delay_ms),
+        str_cat(lit(" "), retry_state_canon(&d.state))));
+    let d2: SrRetryDecisionResult = sr_retry_decision(
+        d.state, perr("internal", "boom"), 1.0, 0);
+    line("decision none=", str_cat(opt_num(d2.delay_ms),
+        str_cat(lit(" "), retry_state_canon(&d2.state))));
+}
+
+fn part_retry_policy_timeouts() {
+    let state: SrRetryState = sr_fresh_retry_state();
+    let e: SrProviderError = perr_full("timeout", "slow", None, None, None, true, None);
+    state = policy_show("timeout 1=", sr_retry_policy_decision(state, e, 1.0, 0));
+    state = policy_show("timeout 2=", sr_retry_policy_decision(state, e, 1.0, 0));
+    state = policy_show("timeout 3=", sr_retry_policy_decision(state, e, 1.0, 0));
+    state = policy_show("timeout 4=", sr_retry_policy_decision(state, e, 1.0, 0));
+    state = policy_show("timeout 5=", sr_retry_policy_decision(state, e, 1.0, 0));
+}
+
+fn part_retry_policy_exhaust() {
+    let state: SrRetryState = sr_fresh_retry_state();
+    let e: SrProviderError = perr_full("internal", "boom", None, None, None, true, None);
+    let i: i64 = 0;
+    while i < 11 {
+        let r: SrRetryPolicyResult = sr_retry_policy_decision(state, e, 1.0, 0);
+        state = policy_show("exhaust=", r);
+        i = i + 1;
+    }
+}
+
+fn part_retry_policy_unreachable() {
+    let state: SrRetryState = sr_fresh_retry_state();
+    let e: SrProviderError = perr_full(
+        "network", "dns", None, None, some("ENOTFOUND"), true, None);
+    state = policy_show("unreachable 1=", sr_retry_policy_decision(state, e, 1.0, 10000));
+    state = policy_show("unreachable 2=", sr_retry_policy_decision(state, e, 1.0, 20000));
+    state = policy_show("unreachable window=", sr_retry_policy_decision(
+        state, e, 1.0, 10000 + 3600000));
+    let state2: SrRetryState = sr_fresh_retry_state();
+    state2 = policy_show("unreachable unproposed=", sr_retry_policy_decision(
+        state2, perr_full("network", "dns", None, None, some("ENOTFOUND"), false, None),
+        1.0, 10000));
+    state2 = policy_show("unreachable then-general=", sr_retry_policy_decision(
+        state2, perr_full("internal", "boom", None, None, None, true, None), 1.0, 20000));
+}
+
+fn part_hook_notrun() {
+    line("hook refuse=", opt_num(sr_apply_retry_hook(2000, None)));
+    line("hook override=", opt_num(sr_apply_retry_hook(2000, Some(f64_to_bits(1500.2)))));
+    line("hook zero=", opt_num(sr_apply_retry_hook(2000, Some(f64_to_bits(0.0)))));
+    line("hook negative=", opt_num(sr_apply_retry_hook(2000, Some(f64_to_bits(0.0 - 5.0)))));
+    line("hook inf=", opt_num(sr_apply_retry_hook(2000, Some(9218868437227405312))));
+    line("hook nan=", opt_num(sr_apply_retry_hook(2000, Some(9221120237041090560))));
+    line("hook neg-zero=", opt_num(sr_apply_retry_hook(2000, Some(9223372036854775808))));
+}
+
+fn http_err(status: i64, hint: Option<Str>, type_: string) -> SrProviderError {
+    let headers: Vec<SrHeader> = Vec::new();
+    let has_hint: bool = match hint { Some(h) => { true }, None => { false } };
+    if has_hint {
+        let h: Str = match hint { Some(v) => { v }, None => { str_empty() } };
+        headers.push(SrHeader { key: lit("x-should-retry"), value: h });
+    };
+    return sr_provider_error(
+        sr_message_error(lit(type_), lit("boom"), None, None),
+        None, None, false, None,
+        Some(SrHttpContext { url: lit("https://example.com"), status: status, headers: headers }),
+        None);
+}
+
+fn part_not_run() {
+    line("notrun hint-true=", boolean(sr_not_run(http_err(500, some("true"), "internal"))));
+    line("notrun hint-false=", boolean(sr_not_run(http_err(503, some("false"), "internal"))));
+    line("notrun hint-low-status=", boolean(sr_not_run(http_err(200, some("true"), "internal"))));
+    line("notrun hint-other=", boolean(sr_not_run(http_err(500, some("yes"), "rate-limit"))));
+    line("notrun rate-limit=", boolean(sr_not_run(perr("rate-limit", "slow"))));
+    line("notrun provider-rate-limit=", boolean(sr_not_run(perr("provider.rate-limit", "slow"))));
+    line("notrun internal-503=", boolean(sr_not_run(perr_full(
+        "internal", "boom", Some(503), None, None, false, None))));
+    line("notrun internal-529=", boolean(sr_not_run(perr_full(
+        "provider.internal", "boom", Some(529), None, None, false, None))));
+    line("notrun internal-500=", boolean(sr_not_run(perr_full(
+        "internal", "boom", Some(500), None, None, false, None))));
+    line("notrun internal-none=", boolean(sr_not_run(perr("internal", "boom"))));
+    line("notrun not-sent=", boolean(sr_not_run(perr_full(
+        "network", "boom", None, None, None, false, some("not-sent")))));
+    line("notrun refused=", boolean(sr_not_run(perr_full(
+        "provider.transport", "boom", None, None, some("ECONNREFUSED"), false, None))));
+    line("notrun enetunreach=", boolean(sr_not_run(perr_full(
+        "network", "boom", None, None, some("ENETUNREACH"), false, None))));
+    line("notrun sent=", boolean(sr_not_run(perr_full(
+        "network", "boom", None, None, some("ECONNRESET"), false, some("sent")))));
+    line("notrun unknown=", boolean(sr_not_run(perr("timeout", "slow"))));
+}
+
+fn one_shot_show(label: string, r: SrOneShotResult) -> SrRetryState {
+    let body: Str = match r.action {
+        SrOneShotAction::Retry(delay) => { str_cat(lit("retry:"), num(delay)) },
+        SrOneShotAction::Settle => { lit("settle") }
+    };
+    body = str_cat(body, lit(" "));
+    body = str_cat(body, retry_state_canon(&r.state));
+    line(label, body);
+    return r.state;
+}
+
+fn part_one_shot() {
+    let state: SrRetryState = sr_fresh_retry_state();
+    let e: SrProviderError = perr("rate-limit", "slow");
+    state = one_shot_show("oneshot 0=", sr_one_shot_decide(state, 0, e, 1.0, 0));
+    state = one_shot_show("oneshot 1=", sr_one_shot_decide(state, 1, e, 1.0, 0));
+    state = one_shot_show("oneshot 2=", sr_one_shot_decide(state, 2, e, 1.0, 0));
+    state = one_shot_show("oneshot 3=", sr_one_shot_decide(state, 3, e, 1.0, 0));
+    let state2: SrRetryState = sr_fresh_retry_state();
+    state2 = one_shot_show("oneshot ran=", sr_one_shot_decide(
+        state2, 0, perr_full("internal", "boom", Some(500), None, None, false, None), 1.0, 0));
+    state2 = one_shot_show("oneshot cert=", sr_one_shot_decide(
+        state2, 0, perr("network", "certificate verify failed"), 1.0, 0));
+}
+
+fn repeat_str(s: string, n: i64) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, lit(s));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn part_title() {
+    line("title short=", sr_truncate_title(lit("hello")));
+    line("title exact100=", sr_truncate_title(repeat_str("a", 100)));
+    line("title 101=", sr_truncate_title(repeat_str("a", 101)));
+    line("title emoji60=", sr_truncate_title(repeat_str("😀", 60)));
+    line("title euro101=", sr_truncate_title(repeat_str("€", 101)));
+    line("title mixed=", sr_truncate_title(str_cat(repeat_str("a", 96), repeat_str("😀", 3))));
+    line("maybe ok=", opt_str(sr_maybe_generate_title_decide(
+        None, true, true, some("  My Title  "))));
+    line("maybe parent=", opt_str(sr_maybe_generate_title_decide(
+        some("ses_parent"), true, true, some("My Title"))));
+    line("maybe not-fallback=", opt_str(sr_maybe_generate_title_decide(
+        None, false, true, some("My Title"))));
+    line("maybe no-provider=", opt_str(sr_maybe_generate_title_decide(
+        None, true, false, some("My Title"))));
+    line("maybe none=", opt_str(sr_maybe_generate_title_decide(
+        None, true, true, None)));
+    line("maybe blank=", opt_str(sr_maybe_generate_title_decide(
+        None, true, true, some("   "))));
+    line("maybe long=", opt_str(sr_maybe_generate_title_decide(
+        None, true, true, Some(repeat_str("b", 120)))));
+}
+
+fn part_agent_model_settled() {
+    let known: Vec<Str> = Vec::new();
+    known.push(lit("build"));
+    known.push(lit("plan"));
+    line("agent default=", match sr_agent_of_decide(None, known) {
+        Ok(id) => { str_cat(lit("ok:"), id) }, Err(e) => { str_cat(lit("err:"), e) } });
+    line("agent known=", match sr_agent_of_decide(some("plan"), known) {
+        Ok(id) => { str_cat(lit("ok:"), id) }, Err(e) => { str_cat(lit("err:"), e) } });
+    line("agent unknown=", match sr_agent_of_decide(some("nope"), known) {
+        Ok(id) => { str_cat(lit("ok:"), id) }, Err(e) => { str_cat(lit("err:"), e) } });
+    let model: SrModelRef = sr_model_of(None);
+    line("model default=", str_cat(str_cat(model.id, lit("|")),
+        str_cat(model.provider_id, str_cat(lit("|"), opt_str(model.variant)))));
+    let model2: SrModelRef = sr_model_of(Some(SrModelRef {
+        id: lit("m1"), provider_id: lit("p1"), variant: some("high") }));
+    line("model some=", str_cat(str_cat(model2.id, lit("|")),
+        str_cat(model2.provider_id, str_cat(lit("|"), opt_str(model2.variant)))));
+    let content: Vec<SrContentItem> = Vec::new();
+    content.push(SrContentItem::OtherContent(lit("text:hi")));
+    content.push(SrContentItem::ToolContent(lit("call_1")));
+    content.push(SrContentItem::ToolContent(lit("call_2")));
+    let settled: Vec<SrSettled> = Vec::new();
+    settled.push(SrSettled { call_id: lit("call_1"),
+        content: SrContentItem::OtherContent(lit("tool-result:done")) });
+    settled.push(SrSettled { call_id: lit("call_1"),
+        content: SrContentItem::OtherContent(lit("tool-result:second")) });
+    let out: Vec<SrContentItem> = sr_settled_content(content, settled);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(out) {
+        parts.push(match out[i] {
+            SrContentItem::ToolContent(id) => { str_cat(lit("tool:"), id) },
+            SrContentItem::OtherContent(tag) => { tag }
+        });
+        i = i + 1;
+    }
+    line("settled=", list_str(parts));
+    line("last-step none=", boolean(sr_last_step(None, 99)));
+    line("last-step under=", boolean(sr_last_step(Some(3), 2)));
+    line("last-step at=", boolean(sr_last_step(Some(3), 3)));
+    line("last-step over=", boolean(sr_last_step(Some(3), 4)));
+}
+
+fn attempt_show(label: string, r: SrAttemptResult) -> SrRetryState {
+    let body: Str = match r.action {
+        SrAttemptAction::AttemptInterrupted => { lit("interrupted") },
+        SrAttemptAction::AttemptEvents => { lit("events") },
+        SrAttemptAction::AttemptFailed(e) => { str_cat(lit("failed:"), err_canon(e)) },
+        SrAttemptAction::AttemptRetry(s) => {
+            let out: Str = str_cat(lit("retry:"), s.session_id);
+            out = str_cat(out, lit("|"));
+            out = str_cat(out, num(s.attempt));
+            out = str_cat(out, lit("|"));
+            out = str_cat(out, num(s.delay_ms));
+            out = str_cat(out, lit("|"));
+            out = str_cat(out, err_canon(s.error));
+            out
+        }
+    };
+    body = str_cat(body, lit(" "));
+    body = str_cat(body, retry_state_canon(&r.retry_state));
+    line(label, body);
+    return r.retry_state;
+}
+
+fn part_attempt() {
+    let state: SrRetryState = sr_fresh_retry_state();
+    state = attempt_show("attempt interrupted=", sr_attempt_decide(
+        true, lit("ses_1"), 1, Ok(true), state, 1.0, 0));
+    state = attempt_show("attempt events=", sr_attempt_decide(
+        false, lit("ses_1"), 1, Ok(true), state, 1.0, 0));
+    state = attempt_show("attempt retry=", sr_attempt_decide(
+        false, lit("ses_1"), 1,
+        Err(perr_full("internal", "boom", None, None, None, true, None)), state, 1.0, 0));
+    state = attempt_show("attempt failed=", sr_attempt_decide(
+        false, lit("ses_1"), 2, Err(perr("internal", "boom")), state, 1.0, 0));
+    state = attempt_show("attempt cert=", sr_attempt_decide(
+        false, lit("ses_1"), 1,
+        Err(perr_full("network", "certificate verify failed", None, None, None, true, None)),
+        state, 1.0, 0));
+}
+
+fn drain_show(label: string, r: SrDrainResult) -> SrRunnerState {
+    let body: Str = match r.action {
+        SrDrainAction::DrainError(e) => { str_cat(lit("err:"), e) },
+        SrDrainAction::DrainBusy => { lit("busy") },
+        SrDrainAction::DrainNoWork => { lit("no-work") },
+        SrDrainAction::DrainPromote(items) => { str_cat(lit("promote:"), items_canon(&items)) }
+    };
+    body = str_cat(body, lit(" "));
+    body = str_cat(body, state_canon(&r.state));
+    line(label, body);
+    return r.state;
+}
+
+fn part_drain() {
+    let state: SrRunnerState = seeded_state();
+    let r: SrDrainResult = sr_drain_decide(state, false, lit("ses_x"), true);
+    line("drain not-found=", str_cat(match r.action {
+        SrDrainAction::DrainError(e) => { str_cat(lit("err:"), e) },
+        _ => { lit("other") }
+    }, str_cat(lit(" "), state_canon(&r.state))));
+    state = drain_show("drain promote-queue=", sr_drain_decide(state, true, lit("ses_1"), true));
+    state = drain_show("drain busy=", sr_drain_decide(state, true, lit("ses_1"), true));
+    state = sr_drain_finish(state, lit("ses_1"));
+    line("drain finished=", state_canon(&state));
+    state = drain_show("drain promote-next=", sr_drain_decide(state, true, lit("ses_1"), true));
+    state = sr_drain_finish(state, lit("ses_1"));
+    state = drain_show("drain no-work=", sr_drain_decide(state, true, lit("ses_1"), true));
+    state = drain_show("drain steer-other=", sr_drain_decide(state, true, lit("ses_2"), false));
+}
+
+fn step_canon(a: SrStepAction) -> Str {
+    return match a {
+        SrStepAction::StepInterrupted => { lit("interrupted") },
+        SrStepAction::StepDeclined => { lit("declined") },
+        SrStepAction::StepContinue => { lit("continue") },
+        SrStepAction::StepSucceeded => { lit("succeeded") }
+    };
+}
+
+fn part_step_events() {
+    line("step interrupted=", step_canon(sr_step_decide(true, true, true)));
+    line("step declined=", step_canon(sr_step_decide(false, true, true)));
+    line("step continue=", step_canon(sr_step_decide(false, false, true)));
+    line("step succeeded=", step_canon(sr_step_decide(false, false, false)));
+    let item: SrInboxItem = SrInboxItem {
+        id: lit("msg_1"), session_id: lit("ses_1"), text: lit("hi"),
+        delivery: SrDelivery::Steer, seq: 1, time_created: 100,
+    };
+    line("event admitted=", sr_event_kind(SrEvent::PromptAdmitted(item)));
+    line("event promoted=", sr_event_kind(SrEvent::PromptPromoted(item)));
+    line("event step=", sr_event_kind(SrEvent::StepStarted(SrStepStarted {
+        session_id: lit("ses_1"), step: 1, attempt: 1 })));
+    line("event retry=", sr_event_kind(SrEvent::RetryScheduled(SrRetryScheduled {
+        session_id: lit("ses_1"), attempt: 2, delay_ms: 2000,
+        error: sr_message_error(lit("internal"), lit("boom"), None, None) })));
+    line("event assistant=", sr_event_kind(SrEvent::AssistantMessage(SrAssistantMessage {
+        session_id: lit("ses_1"), message_id: lit("msg_2") })));
+    line("event title=", sr_event_kind(SrEvent::TitleGenerated(SrTitleGenerated {
+        session_id: lit("ses_1"), title: lit("Hi") })));
+    line("event idle=", sr_event_kind(SrEvent::Idle(SrIdle {
+        session_id: lit("ses_1"), outcome: lit("succeeded"), error: None })));
+    let e: SrProviderError = sr_provider_error(
+        sr_message_error(lit("rate-limit"), lit("slow"), Some(429), Some(30000)),
+        some("RATE"), some("raw slow"), true, some("body"), None, some("sent"));
+    let body: Str = err_canon(e.error);
+    body = str_cat(body, lit(" retryable="));
+    body = str_cat(body, boolean(e.retryable));
+    body = str_cat(body, lit(" code="));
+    body = str_cat(body, opt_str(e.code));
+    body = str_cat(body, lit(" body="));
+    body = str_cat(body, opt_str(e.body));
+    body = str_cat(body, lit(" raw="));
+    body = str_cat(body, opt_str(e.raw_message));
+    body = str_cat(body, lit(" delivery="));
+    body = str_cat(body, opt_str(e.delivery));
+    line("provider-error=", body);
+    let idle: SrIdle = sr_append_idle_decide(lit("ses_1"), lit("failed"),
+        Some(sr_message_error(lit("stream"), lit("bad"), None, None)));
+    line("append-idle=", str_cat(str_cat(idle.session_id, lit("|")),
+        str_cat(idle.outcome, str_cat(lit("|"), match idle.error {
+            Some(e) => { err_canon(e) }, None => { lit("-") } }))));
+    let idle2: SrIdle = sr_append_idle_decide(lit("ses_1"), lit("succeeded"), None);
+    line("append-idle-ok=", str_cat(str_cat(idle2.session_id, lit("|")),
+        str_cat(idle2.outcome, str_cat(lit("|"), match idle2.error {
+            Some(e) => { err_canon(e) }, None => { lit("-") } }))));
+}
+
+fn main() -> i32 {
+    part_spellings();
+    part_constants_hooks();
+    part_admit_a();
+    part_admit_b();
+    part_delivery_promotable();
+    part_plan_a();
+    part_plan_b();
+    part_reach_active();
+    part_classify();
+    part_retry_delay();
+    part_retry_policy_a();
+    part_retry_policy_timeouts();
+    part_retry_policy_exhaust();
+    part_retry_policy_unreachable();
+    part_hook_notrun();
+    part_not_run();
+    part_one_shot();
+    part_title();
+    part_agent_model_settled();
+    part_attempt();
+    part_drain();
+    part_step_events();
+    return 0;
+}

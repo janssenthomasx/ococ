@@ -143,4 +143,5 @@ members = [
     "provider3_wire",
     "protocol",
     "release",
+    "session_runner",
 ]

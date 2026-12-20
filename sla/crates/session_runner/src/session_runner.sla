@@ -1,0 +1,1420 @@
+// Session_runner -- SLA port of lib/session_runner.ml
+// (session execution: prompt admission/promotion, boundary
+// planning, active ownership/interrupt, model-retry policy,
+// title trigger, drain step decisions).
+//
+// Ported for real (pure logic, behavior-equivalent):
+// delivery/outcome/reach spellings, inbox admission decision
+// (idempotent by message id, cross-session conflict wording,
+// seq allocation), pending/set_delivery/steer/queue,
+// promotable, boundary plan + reach_of, active/interrupt
+// ownership, the full retry policy (network/certificate
+// classification, jittered backoff with retry-after floor,
+// unreachable one-hour budget, timeout cap, hook delay
+// override, not_run one-shot judgement), truncate_title
+// (Message.truncate_title), title-generation decision,
+// agent/model resolution decisions, settled-content
+// replacement, and the drain/call-provider/step-loop
+// decisions as explicit state machines.
+//
+// Host/IO/callback surface (two-phase or panic trap stub,
+// never a fabricated result; GAPS.md G10/G11):
+//   - Closures cannot be stored/passed, so provider,
+//     title_provider, sleep_ms, on_event, ask, formatter,
+//     tool_output, shell_select and every tool_hooks callback
+//     are host dispatch by name/id. SrToolHooks carries only
+//     presence flags + todo_enabled/full_codemode values.
+//   - Session_store / Session / Agent registry / Turn /
+//     Tool_loop values stay host-side: admission takes
+//     session_exists + history-owner projection + generated
+//     id + now_ms as inputs; drain takes session_exists and
+//     returns the promotion set for the host to settle;
+//     provider results enter as Result<bool, SrProviderError>
+//     (Ok = events arrived; the events themselves are host
+//     Turn values); jitter and clock readings are injected
+//     per decision (the OCaml jitter/now_ms functions).
+//   - Request/Event/Assistant-message values are projections:
+//     agent by id, history by message ids, assistant message
+//     by id. Content items project to tool-id / other-tag.
+//   - Direct host entry points that cannot run in the SLA
+//     subset trap loudly: sr_host_create_stub (9911),
+//     sr_host_provider_stub (9912), sr_host_sleep_stub
+//     (9913), sr_host_tool_hook_stub (9914),
+//     sr_host_drain_stub (9915), sr_host_prompt_stub (9916),
+//     sr_host_retry_one_shot_stub (9917),
+//     sr_host_find_history_owner_stub (9918). Hosts drive the
+//     *_decide state machines instead and must perform the
+//     real side effects (store writes, events, sleeps,
+//     provider/tool calls) themselves, in the order the
+//     decisions prescribe.
+//   - Float delay options ride as Option<u64> IEEE bits
+//     (G6); NaN/inf jitter or hook delays follow the finite
+//     checks below (OCaml int_of_float on NaN/inf is
+//     unspecified and is not reproduced).
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+fn sr_lit(s: string) -> Str { return str_from_string(s); }
+fn sr_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+
+// ---- delivery / inbox ----
+
+enum SrDelivery {
+    Steer,
+    Queue,
+}
+
+fn sr_delivery_to_string(delivery: SrDelivery) -> Str {
+    return match delivery {
+        SrDelivery::Steer => { sr_lit("steer") },
+        SrDelivery::Queue => { sr_lit("queue") }
+    };
+}
+
+fn sr_delivery_of_string(s: Str) -> Option<SrDelivery> {
+    if str_equal(s, sr_lit("steer")) { return Some(SrDelivery::Steer); };
+    if str_equal(s, sr_lit("queue")) { return Some(SrDelivery::Queue); };
+    return None;
+}
+
+struct SrInboxItem {
+    id: Str,
+    session_id: Str,
+    text: Str,
+    delivery: SrDelivery,
+    seq: i64,
+    time_created: i64,
+}
+
+// ---- message error / provider error projections ----
+
+// Message.error (lib/message.ml).
+struct SrMessageError {
+    type_: Str,
+    message: Str,
+    status: Option<i64>,
+    retry_after_ms: Option<i64>,
+}
+
+fn sr_message_error(type_: Str, message: Str, status: Option<i64>, retry_after_ms: Option<i64>) -> SrMessageError {
+    return SrMessageError {
+        type_: type_, message: message, status: status, retry_after_ms: retry_after_ms,
+    };
+}
+
+struct SrHeader {
+    key: Str,
+    value: Str,
+}
+
+// Provider_error.http_context.
+struct SrHttpContext {
+    url: Str,
+    status: i64,
+    headers: Vec<SrHeader>,
+}
+
+struct SrProviderError {
+    error: SrMessageError,
+    retryable: bool,
+    code: Option<Str>,
+    body: Option<Str>,
+    http: Option<SrHttpContext>,
+    raw_message: Option<Str>,
+    delivery: Option<Str>,
+}
+
+// provider_error constructor; OCaml optional arguments become
+// explicit Option parameters in declaration order
+// (?code ?raw_message ?retryable ?body ?http ?delivery).
+fn sr_provider_error(
+    error: SrMessageError, code: Option<Str>, raw_message: Option<Str>,
+    retryable: bool, body: Option<Str>, http: Option<SrHttpContext>,
+    delivery: Option<Str>
+) -> SrProviderError {
+    return SrProviderError {
+        error: error, retryable: retryable, code: code, body: body,
+        http: http, raw_message: raw_message, delivery: delivery,
+    };
+}
+
+// Message.model_ref.
+struct SrModelRef {
+    id: Str,
+    provider_id: Str,
+    variant: Option<Str>,
+}
+
+// Request projection: agent by id, history by message ids
+// (Agent.info / Message.t stay host-side).
+struct SrRequest {
+    session_id: Str,
+    agent_id: Str,
+    model: SrModelRef,
+    step: i64,
+    attempt: i64,
+    last_step: bool,
+    system: Vec<Str>,
+    history_ids: Vec<Str>,
+}
+
+// ---- events / outcome ----
+
+struct SrStepStarted {
+    session_id: Str,
+    step: i64,
+    attempt: i64,
+}
+
+struct SrRetryScheduled {
+    session_id: Str,
+    attempt: i64,
+    delay_ms: i64,
+    error: SrMessageError,
+}
+
+struct SrAssistantMessage {
+    session_id: Str,
+    message_id: Str,
+}
+
+struct SrTitleGenerated {
+    session_id: Str,
+    title: Str,
+}
+
+struct SrIdle {
+    session_id: Str,
+    outcome: Str,
+    error: Option<SrMessageError>,
+}
+
+enum SrEvent {
+    PromptAdmitted(SrInboxItem),
+    PromptPromoted(SrInboxItem),
+    StepStarted(SrStepStarted),
+    RetryScheduled(SrRetryScheduled),
+    AssistantMessage(SrAssistantMessage),
+    TitleGenerated(SrTitleGenerated),
+    Idle(SrIdle),
+}
+
+fn sr_event_kind(event: SrEvent) -> Str {
+    return match event {
+        SrEvent::PromptAdmitted(item) => { sr_lit("prompt-admitted") },
+        SrEvent::PromptPromoted(item) => { sr_lit("prompt-promoted") },
+        SrEvent::StepStarted(fields) => { sr_lit("step-started") },
+        SrEvent::RetryScheduled(fields) => { sr_lit("retry-scheduled") },
+        SrEvent::AssistantMessage(fields) => { sr_lit("assistant-message") },
+        SrEvent::TitleGenerated(fields) => { sr_lit("title-generated") },
+        SrEvent::Idle(fields) => { sr_lit("idle") }
+    };
+}
+
+enum SrOutcome {
+    Succeeded,
+    Failed(SrMessageError),
+    Interrupted,
+    Declined,
+    Busy,
+    NoWork,
+}
+
+fn sr_outcome_to_string(outcome: SrOutcome) -> Str {
+    return match outcome {
+        SrOutcome::Succeeded => { sr_lit("succeeded") },
+        SrOutcome::Failed(error) => { sr_lit("failed") },
+        SrOutcome::Interrupted => { sr_lit("interrupted") },
+        SrOutcome::Declined => { sr_lit("interrupted") },
+        SrOutcome::Busy => { sr_lit("busy") },
+        SrOutcome::NoWork => { sr_lit("no-work") }
+    };
+}
+
+// ---- tool hooks presence surface ----
+
+// Every callback field of tool_hooks, by name, in record
+// order. Presence only: dispatch is host-side (9914 stub).
+fn sr_tool_hook_names() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sr_lit("question_ask"));
+    out.push(sr_lit("subagent_handler"));
+    out.push(sr_lit("websearch_handler"));
+    out.push(sr_lit("todo_enabled"));
+    out.push(sr_lit("full_codemode"));
+    out.push(sr_lit("skill_resolve"));
+    out.push(sr_lit("instruction_discover"));
+    out.push(sr_lit("wait_handler"));
+    out.push(sr_lit("cancel_handler"));
+    out.push(sr_lit("env_secret_handler"));
+    out.push(sr_lit("shell_env"));
+    out.push(sr_lit("redactor"));
+    out.push(sr_lit("namespace_handler"));
+    out.push(sr_lit("media_handler"));
+    out.push(sr_lit("cd_handler"));
+    out.push(sr_lit("classify_handler"));
+    return out;
+}
+
+struct SrToolHooks {
+    question_ask: bool,
+    subagent_handler: bool,
+    websearch_handler: bool,
+    todo_enabled: Option<bool>,
+    full_codemode: bool,
+    skill_resolve: bool,
+    instruction_discover: bool,
+    wait_handler: bool,
+    cancel_handler: bool,
+    env_secret_handler: bool,
+    shell_env: bool,
+    redactor: bool,
+    namespace_handler: bool,
+    media_handler: bool,
+    cd_handler: bool,
+    classify_handler: bool,
+}
+
+fn sr_no_tool_hooks() -> SrToolHooks {
+    return SrToolHooks {
+        question_ask: false, subagent_handler: false, websearch_handler: false,
+        todo_enabled: None, full_codemode: false, skill_resolve: false,
+        instruction_discover: false, wait_handler: false, cancel_handler: false,
+        env_secret_handler: false, shell_env: false, redactor: false,
+        namespace_handler: false, media_handler: false, cd_handler: false,
+        classify_handler: false,
+    };
+}
+
+// ---- runner state (inbox + active + next_seq) ----
+
+struct SrActiveFlag {
+    session_id: Str,
+    interrupted: bool,
+}
+
+struct SrRunnerState {
+    inbox: Vec<SrInboxItem>,
+    active: Vec<SrActiveFlag>,
+    next_seq: i64,
+}
+
+fn sr_runner_state_create() -> SrRunnerState {
+    return SrRunnerState { inbox: Vec::new(), active: Vec::new(), next_seq: 1 };
+}
+
+fn sr_session_not_found(session_id: Str) -> Str {
+    return str_cat(sr_lit("Session not found: "), session_id);
+}
+
+fn sr_find_inbox_index(state: &SrRunnerState, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.inbox) {
+        if str_equal(state.inbox[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sr_find_inbox(state: &SrRunnerState, id: Str) -> Option<SrInboxItem> {
+    let i: i64 = sr_find_inbox_index(&state, id);
+    if i < 0 { return None; };
+    return Some(state.inbox[i]);
+}
+
+// History-owner projection for admission: the durable record
+// is a user message owned by `owner` (host store lookup).
+struct SrHistoryOwner {
+    owner: Str,
+    text: Str,
+    time_created: i64,
+}
+
+struct SrAdmitResult {
+    state: SrRunnerState,
+    result: Result<SrInboxItem, Str>,
+    // true exactly when the OCaml admit fires Prompt_admitted
+    // (a fresh admission; idempotent re-admission is silent).
+    admitted_event: bool,
+}
+
+// admit decision. Host supplies session_exists
+// (Session_store.get), history_owner
+// (Session_store.find_message_owner projected to a user
+// message, None otherwise), generated_id (Message.create_id)
+// and now_ms (Message.now_ms); generated_id/now_ms are only
+// consumed on a fresh admission without an explicit id /
+// always stamped on the fresh item, as in the original.
+fn sr_admit_decide(
+    state: SrRunnerState, session_exists: bool, session_id: Str,
+    id: Option<Str>, delivery: SrDelivery, text: Str,
+    history_owner: Option<SrHistoryOwner>, generated_id: Str, now_ms: i64
+) -> SrAdmitResult {
+    if !session_exists {
+        return SrAdmitResult {
+            state: state, result: Err(sr_session_not_found(session_id)),
+            admitted_event: false,
+        };
+    };
+    let has_id: bool = match id { Some(v) => { true }, None => { false } };
+    if has_id {
+        let wanted: Str = match id { Some(v) => { v }, None => { str_empty() } };
+        let existing: Option<SrInboxItem> = sr_find_inbox(&state, wanted);
+        let in_inbox: bool = match existing { Some(item) => { true }, None => { false } };
+        if in_inbox {
+            let item: SrInboxItem = match existing {
+                Some(v) => { v },
+                None => { SrInboxItem { id: wanted, session_id: session_id, text: text,
+                    delivery: delivery, seq: 0, time_created: 0 } }
+            };
+            if !str_equal(item.session_id, session_id) {
+                return SrAdmitResult {
+                    state: state,
+                    result: Err(str_cat(
+                        sr_lit("Prompt message ID conflicts with an existing durable record: "),
+                        wanted)),
+                    admitted_event: false,
+                };
+            };
+            return SrAdmitResult { state: state, result: Ok(item), admitted_event: false };
+        };
+        let has_history: bool = match history_owner { Some(h) => { true }, None => { false } };
+        if has_history {
+            let history: SrHistoryOwner = match history_owner {
+                Some(h) => { h },
+                None => { SrHistoryOwner { owner: session_id, text: text, time_created: 0 } }
+            };
+            if !str_equal(history.owner, session_id) {
+                return SrAdmitResult {
+                    state: state,
+                    result: Err(str_cat(
+                        sr_lit("Prompt message ID conflicts with an existing durable record: "),
+                        wanted)),
+                    admitted_event: false,
+                };
+            };
+            let item: SrInboxItem = SrInboxItem {
+                id: wanted, session_id: history.owner, text: history.text,
+                delivery: delivery, seq: 0, time_created: history.time_created,
+            };
+            return SrAdmitResult { state: state, result: Ok(item), admitted_event: false };
+        };
+    };
+    let item_id: Str = generated_id;
+    if has_id {
+        item_id = match id { Some(v) => { v }, None => { generated_id } };
+    };
+    let item: SrInboxItem = SrInboxItem {
+        id: item_id, session_id: session_id, text: text, delivery: delivery,
+        seq: state.next_seq, time_created: now_ms,
+    };
+    let next: SrRunnerState = state;
+    next.next_seq = state.next_seq + 1;
+    next.inbox.push(item);
+    return SrAdmitResult { state: next, result: Ok(item), admitted_event: true };
+}
+
+fn sr_pending(state: &SrRunnerState, session_id: Str) -> Vec<SrInboxItem> {
+    let out: Vec<SrInboxItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.inbox) {
+        if str_equal(state.inbox[i].session_id, session_id) {
+            out.push(state.inbox[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct SrSetDeliveryResult {
+    state: SrRunnerState,
+    changed: bool,
+}
+
+fn sr_set_delivery(
+    state: SrRunnerState, session_id: Str, id: Str, delivery: SrDelivery
+) -> SrSetDeliveryResult {
+    let i: i64 = sr_find_inbox_index(&state, id);
+    if i >= 0 && str_equal(state.inbox[i].session_id, session_id) {
+        let next: SrRunnerState = state;
+        let item: SrInboxItem = next.inbox[i];
+        item.delivery = delivery;
+        next.inbox[i] = item;
+        return SrSetDeliveryResult { state: next, changed: true };
+    };
+    return SrSetDeliveryResult { state: state, changed: false };
+}
+
+fn sr_steer(state: SrRunnerState, session_id: Str, id: Str) -> SrSetDeliveryResult {
+    return sr_set_delivery(state, session_id, id, SrDelivery::Steer);
+}
+
+fn sr_queue(state: SrRunnerState, session_id: Str, id: Str) -> SrSetDeliveryResult {
+    return sr_set_delivery(state, session_id, id, SrDelivery::Queue);
+}
+
+fn sr_is_steer(item: SrInboxItem) -> bool {
+    return match item.delivery {
+        SrDelivery::Steer => { true },
+        SrDelivery::Queue => { false }
+    };
+}
+
+// Promotion plan for one boundary: steered prompts first, in
+// admission order; with no steers, one queued prompt at the
+// head when the boundary may reach queued input.
+fn sr_promotable(state: &SrRunnerState, session_id: Str, reach_queue: bool) -> Vec<SrInboxItem> {
+    let items: Vec<SrInboxItem> = sr_pending(&state, session_id);
+    let steers: Vec<SrInboxItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        if sr_is_steer(items[i]) { steers.push(items[i]); };
+        i = i + 1;
+    }
+    if len(steers) != 0 { return steers; };
+    if reach_queue {
+        let j: i64 = 0;
+        while j < len(items) {
+            if !sr_is_steer(items[j]) {
+                let out: Vec<SrInboxItem> = Vec::new();
+                out.push(items[j]);
+                return out;
+            };
+            j = j + 1;
+        }
+    };
+    return Vec::new();
+}
+
+// ---- boundary planning (session/inbox.ts plan) ----
+
+enum SrInboxKind {
+    User,
+    Synthetic,
+    Compaction,
+    Move,
+}
+
+struct SrPlanItem {
+    plan_id: Str,
+    kind: SrInboxKind,
+    delivery: SrDelivery,
+}
+
+enum SrReach {
+    SteerReach,
+    ControlReach,
+    InputReach,
+}
+
+fn sr_reach_to_string(reach: SrReach) -> Str {
+    return match reach {
+        SrReach::SteerReach => { sr_lit("steer") },
+        SrReach::ControlReach => { sr_lit("control") },
+        SrReach::InputReach => { sr_lit("input") }
+    };
+}
+
+enum SrBoundary {
+    Empty,
+    Parked,
+    Promote(Vec<SrPlanItem>),
+    Control(SrPlanItem),
+}
+
+fn sr_is_prompt(item: SrPlanItem) -> bool {
+    return match item.kind {
+        SrInboxKind::User => { true },
+        SrInboxKind::Synthetic => { true },
+        SrInboxKind::Compaction => { false },
+        SrInboxKind::Move => { false }
+    };
+}
+
+fn sr_is_control(item: SrPlanItem) -> bool { return !sr_is_prompt(item); }
+
+fn sr_plan_is_compaction(item: SrPlanItem) -> bool {
+    return match item.kind {
+        SrInboxKind::Compaction => { true },
+        _ => { false }
+    };
+}
+
+fn sr_reach_is(reach: SrReach, wanted: SrReach) -> bool {
+    return str_equal(sr_reach_to_string(reach), sr_reach_to_string(wanted));
+}
+
+// plan: steered prompts promote in order, but a steered
+// control goes first when no prompt precedes it or it is a
+// compaction (never pull compaction across a move; compact
+// before promoting even earlier steers). Queued input needs
+// InputReach, queued controls need Control/Input reach.
+fn sr_plan(pending: Vec<SrPlanItem>, reach: SrReach) -> SrBoundary {
+    let steers: Vec<SrPlanItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pending) {
+        let is_steer: bool = match pending[i].delivery {
+            SrDelivery::Steer => { true },
+            SrDelivery::Queue => { false }
+        };
+        if is_steer { steers.push(pending[i]); };
+        i = i + 1;
+    }
+    // take_prompts: leading prompts of the steered list.
+    let prompts: Vec<SrPlanItem> = Vec::new();
+    let j: i64 = 0;
+    let taking: bool = true;
+    while j < len(steers) && taking {
+        if sr_is_prompt(steers[j]) {
+            prompts.push(steers[j]);
+        } else {
+            taking = false;
+        };
+        j = j + 1;
+    }
+    // first steered control, if any.
+    let control_index: i64 = -1;
+    let k: i64 = 0;
+    while k < len(steers) && control_index < 0 {
+        if sr_is_control(steers[k]) { control_index = k; };
+        k = k + 1;
+    }
+    if control_index >= 0
+        && (len(prompts) == 0 || sr_plan_is_compaction(steers[control_index])) {
+        return SrBoundary::Control(steers[control_index]);
+    };
+    if len(prompts) != 0 { return SrBoundary::Promote(prompts); };
+    // first queued item, if any.
+    let queued_index: i64 = -1;
+    let m: i64 = 0;
+    while m < len(pending) && queued_index < 0 {
+        let is_queue: bool = match pending[m].delivery {
+            SrDelivery::Queue => { true },
+            SrDelivery::Steer => { false }
+        };
+        if is_queue { queued_index = m; };
+        m = m + 1;
+    }
+    if queued_index < 0 { return SrBoundary::Empty; };
+    let queued: SrPlanItem = pending[queued_index];
+    if sr_is_prompt(queued) {
+        if sr_reach_is(reach, SrReach::InputReach) {
+            let out: Vec<SrPlanItem> = Vec::new();
+            out.push(queued);
+            return SrBoundary::Promote(out);
+        };
+        return SrBoundary::Parked;
+    };
+    if sr_reach_is(reach, SrReach::SteerReach) { return SrBoundary::Parked; };
+    return SrBoundary::Control(queued);
+}
+
+enum SrPosition {
+    Fresh(bool),
+    BetweenTurns,
+    Continue(i64),
+}
+
+enum SrPromotableKind {
+    PromotableInput,
+    PromotableSteer,
+}
+
+fn sr_reach_of(position: SrPosition, entering: bool, promotable: SrPromotableKind) -> SrReach {
+    let is_continue: bool = match position {
+        SrPosition::Continue(step) => { true },
+        _ => { false }
+    };
+    if is_continue {
+        if entering { return SrReach::ControlReach; };
+        return SrReach::SteerReach;
+    };
+    let is_steer: bool = match promotable {
+        SrPromotableKind::PromotableSteer => { true },
+        SrPromotableKind::PromotableInput => { false }
+    };
+    if is_steer { return SrReach::ControlReach; };
+    return SrReach::InputReach;
+}
+
+// ---- active ownership / interrupt ----
+
+fn sr_active_index(state: &SrRunnerState, session_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.active) {
+        if str_equal(state.active[i].session_id, session_id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sr_is_active(state: &SrRunnerState, session_id: Str) -> bool {
+    return sr_active_index(&state, session_id) >= 0;
+}
+
+fn sr_interrupted(state: &SrRunnerState, session_id: Str) -> bool {
+    let i: i64 = sr_active_index(&state, session_id);
+    if i < 0 { return false; };
+    return state.active[i].interrupted;
+}
+
+struct SrInterruptResult {
+    state: SrRunnerState,
+    accepted: bool,
+}
+
+// Idle interruption is a no-op returning false; interrupting
+// an active run is accepted once.
+fn sr_interrupt(state: SrRunnerState, session_id: Str) -> SrInterruptResult {
+    let i: i64 = sr_active_index(&state, session_id);
+    if i < 0 { return SrInterruptResult { state: state, accepted: false }; };
+    if state.active[i].interrupted {
+        return SrInterruptResult { state: state, accepted: false };
+    };
+    let next: SrRunnerState = state;
+    let flag: SrActiveFlag = next.active[i];
+    flag.interrupted = true;
+    next.active[i] = flag;
+    return SrInterruptResult { state: next, accepted: true };
+}
+
+// Hashtbl.replace active flag (drain entry) / remove (finish).
+fn sr_begin_active(state: SrRunnerState, session_id: Str) -> SrRunnerState {
+    let next: SrRunnerState = state;
+    let i: i64 = sr_active_index(&next, session_id);
+    if i >= 0 {
+        let flag: SrActiveFlag = next.active[i];
+        flag.interrupted = false;
+        next.active[i] = flag;
+    } else {
+        next.active.push(SrActiveFlag { session_id: session_id, interrupted: false });
+    };
+    return next;
+}
+
+fn sr_end_active(state: SrRunnerState, session_id: Str) -> SrRunnerState {
+    let next: SrRunnerState = SrRunnerState {
+        inbox: state.inbox, active: Vec::new(), next_seq: state.next_seq,
+    };
+    let i: i64 = 0;
+    while i < len(state.active) {
+        if !str_equal(state.active[i].session_id, session_id) {
+            next.active.push(state.active[i]);
+        };
+        i = i + 1;
+    }
+    return next;
+}
+
+// ---- retry policy (model-retry.ts) ----
+
+fn sr_retry_after_max_ms() -> i64 { return 15 * 60 * 1000; }
+fn sr_max_retries() -> i64 { return 10; }
+fn sr_max_timeout_retries() -> i64 { return 3; }
+fn sr_unreachable_window_ms() -> i64 { return 60 * 60 * 1000; }
+fn sr_unreachable_gap_max_ms() -> i64 { return 30000; }
+fn sr_one_shot_retries() -> i64 { return 3; }
+
+fn sr_unreachable_codes() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sr_lit("ENOTFOUND"));
+    out.push(sr_lit("EAI_AGAIN"));
+    out.push(sr_lit("ENETUNREACH"));
+    out.push(sr_lit("EHOSTUNREACH"));
+    out.push(sr_lit("ENETDOWN"));
+    return out;
+}
+
+fn sr_mem_str(needle: Str, haystack: Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(haystack) {
+        if str_equal(haystack[i], needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// The main path spells a network failure "provider.transport"
+// while one-shot transport mapping keeps "network".
+fn sr_is_network_class(type_: Str) -> bool {
+    return str_equal(type_, sr_lit("network"))
+        || str_equal(type_, sr_lit("provider.transport"));
+}
+
+fn sr_is_unreachable(error: SrProviderError) -> bool {
+    if !sr_is_network_class(error.error.type_) { return false; };
+    return match error.code {
+        Some(code) => { sr_mem_str(code, sr_unreachable_codes()) },
+        None => { false }
+    };
+}
+
+fn sr_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+// Case-insensitive substring (ASCII lowercase both sides).
+fn sr_contains_ci(haystack: Str, needle: Str) -> bool {
+    if needle.len == 0 { return true; };
+    if needle.len > haystack.len { return false; };
+    let i: u64 = 0;
+    while i + needle.len <= haystack.len {
+        let matched: bool = true;
+        let j: u64 = 0;
+        while j < needle.len && matched {
+            if sr_lower_byte(str_byte(haystack, i + j))
+                != sr_lower_byte(str_byte(needle, j)) {
+                matched = false;
+            };
+            j = j + 1;
+        }
+        if matched { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sr_certificate_needles() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sr_lit("ERR_CERT_"));
+    out.push(sr_lit("ERR_TLS_CERT_"));
+    out.push(sr_lit("DEPTH_ZERO_SELF_SIGNED_CERT"));
+    out.push(sr_lit("SELF_SIGNED_CERT_IN_CHAIN"));
+    out.push(sr_lit("UNABLE_TO_VERIFY_LEAF_SIGNATURE"));
+    out.push(sr_lit("UNABLE_TO_GET_ISSUER_CERT"));
+    out.push(sr_lit("CERT_HAS_EXPIRED"));
+    out.push(sr_lit("CERT_NOT_YET_VALID"));
+    out.push(sr_lit("CERT_SIGNATURE_FAILURE"));
+    out.push(sr_lit("CERT_REVOKED"));
+    out.push(sr_lit("HOSTNAME_MISMATCH"));
+    out.push(sr_lit("UNKNOWN_CA"));
+    out.push(sr_lit("certificate verify failed"));
+    out.push(sr_lit("certificate chain verification failed"));
+    out.push(sr_lit("certificate does not match host"));
+    out.push(sr_lit("self-signed certificate"));
+    out.push(sr_lit("self signed certificate"));
+    return out;
+}
+
+fn sr_is_certificate_failure(error: SrProviderError) -> bool {
+    if !sr_is_network_class(error.error.type_) { return false; };
+    let code: Str = match error.code { Some(c) => { c }, None => { str_empty() } };
+    let haystack: Str = sr_cat3(code, sr_lit(" "), error.error.message);
+    let needles: Vec<Str> = sr_certificate_needles();
+    let i: i64 = 0;
+    while i < len(needles) {
+        if sr_contains_ci(haystack, needles[i]) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// int_of_float (Float.ceil x) for finite x in i64 range.
+fn sr_ceil_to_i64(x: f64) -> i64 {
+    let n: i64 = x as i64;
+    if x > 0.0 && x > (n as f64) { return n + 1; };
+    return n;
+}
+
+// Exponential from 2s capped at 10s per gap; a provider
+// retry-after raises the gap, bounded to 15 minutes. Jitter
+// applies BEFORE the retry-after max, so retry-after stays a
+// hard floor; the result is ceiled. [jitter] is the host's
+// draw (OCaml default_jitter: 0.8 +. Random.float 0.4).
+fn sr_retry_delay_ms(jitter: f64, retry_index: i64, error: SrProviderError) -> i64 {
+    let base: i64 = 10000;
+    if retry_index < 3 { base = 2000 << (retry_index as u64); };
+    let jittered: i64 = sr_ceil_to_i64((base as f64) * jitter);
+    let raises: bool = str_equal(error.error.type_, sr_lit("rate-limit"))
+        || str_equal(error.error.type_, sr_lit("provider.rate-limit"))
+        || str_equal(error.error.type_, sr_lit("internal"))
+        || str_equal(error.error.type_, sr_lit("provider.internal"));
+    let has_after: bool = match error.error.retry_after_ms {
+        Some(v) => { true }, None => { false }
+    };
+    if raises && has_after {
+        let retry_after: i64 = match error.error.retry_after_ms {
+            Some(v) => { v }, None => { 0 }
+        };
+        let bounded: i64 = retry_after;
+        if bounded > sr_retry_after_max_ms() { bounded = sr_retry_after_max_ms(); };
+        if jittered > bounded { return jittered; };
+        return bounded;
+    };
+    return jittered;
+}
+
+// Unreachable gaps: exponential from 2s capped at 30s per
+// gap, jittered then re-capped at 30s.
+fn sr_unreachable_delay_ms(jitter: f64, count: i64) -> i64 {
+    let base: i64 = sr_unreachable_gap_max_ms();
+    if count < 4 { base = 2000 << (count as u64); };
+    let jittered: i64 = sr_ceil_to_i64((base as f64) * jitter);
+    if jittered > sr_unreachable_gap_max_ms() {
+        return sr_unreachable_gap_max_ms();
+    };
+    return jittered;
+}
+
+struct SrRetryState {
+    general: i64,
+    timeouts: i64,
+    unreachable_waited_ms: i64,
+    unreachable_started_ms: Option<i64>,
+    unreachable_count: i64,
+}
+
+fn sr_fresh_retry_state() -> SrRetryState {
+    return SrRetryState {
+        general: 0, timeouts: 0, unreachable_waited_ms: 0,
+        unreachable_started_ms: None, unreachable_count: 0,
+    };
+}
+
+struct SrRetryPolicyDecision {
+    delay_ms: i64,
+    retry: bool,
+}
+
+struct SrRetryPolicyResult {
+    state: SrRetryState,
+    decision: Option<SrRetryPolicyDecision>,
+}
+
+// model-retry.ts policy: every failure but a certificate
+// failure advances a schedule, retryable or not. None only
+// when the schedule is exhausted. Unreachable failures retry
+// on their own one-hour budget without spending the general
+// allowance, but only while retry is proposed; an unproposed
+// unreachable failure spends the general schedule. Timeouts
+// cap at three retries. [jitter]/[now_ms] are the host's
+// injected draws for this decision.
+fn sr_retry_policy_decision(
+    state: SrRetryState, error: SrProviderError, jitter: f64, now_ms: i64
+) -> SrRetryPolicyResult {
+    if sr_is_certificate_failure(error) {
+        return SrRetryPolicyResult { state: state, decision: None };
+    };
+    if error.retryable && sr_is_unreachable(error) {
+        let next: SrRetryState = state;
+        let started: i64 = now_ms;
+        let has_started: bool = match state.unreachable_started_ms {
+            Some(v) => { true }, None => { false }
+        };
+        if has_started {
+            started = match state.unreachable_started_ms {
+                Some(v) => { v }, None => { now_ms }
+            };
+        } else {
+            next.unreachable_started_ms = Some(now_ms);
+        };
+        if now_ms - started >= sr_unreachable_window_ms() {
+            return SrRetryPolicyResult { state: next, decision: None };
+        };
+        let delay: i64 = sr_unreachable_delay_ms(jitter, state.unreachable_count);
+        next.unreachable_count = state.unreachable_count + 1;
+        next.unreachable_waited_ms = state.unreachable_waited_ms + delay;
+        return SrRetryPolicyResult {
+            state: next,
+            decision: Some(SrRetryPolicyDecision {
+                delay_ms: delay,
+                retry: state.timeouts <= sr_max_timeout_retries(),
+            }),
+        };
+    };
+    if state.general >= sr_max_retries() {
+        return SrRetryPolicyResult { state: state, decision: None };
+    };
+    let next: SrRetryState = state;
+    next.general = state.general + 1;
+    if str_equal(error.error.type_, sr_lit("timeout")) {
+        next.timeouts = state.timeouts + 1;
+    };
+    return SrRetryPolicyResult {
+        state: next,
+        decision: Some(SrRetryPolicyDecision {
+            delay_ms: sr_retry_delay_ms(jitter, next.general - 1, error),
+            retry: error.retryable && next.timeouts <= sr_max_timeout_retries(),
+        }),
+    };
+}
+
+struct SrRetryDecisionResult {
+    state: SrRetryState,
+    delay_ms: Option<i64>,
+}
+
+// The delay before the next attempt, or None when the
+// failure must settle without a hook to consult.
+fn sr_retry_decision(
+    state: SrRetryState, error: SrProviderError, jitter: f64, now_ms: i64
+) -> SrRetryDecisionResult {
+    let result: SrRetryPolicyResult = sr_retry_policy_decision(state, error, jitter, now_ms);
+    let delay: Option<i64> = match result.decision {
+        Some(decision) => {
+            if decision.retry { Some(decision.delay_ms) } else { None }
+        },
+        None => { None }
+    };
+    return SrRetryDecisionResult { state: result.state, delay_ms: delay };
+}
+
+// runner/retry.ts decide: the session.retry hook may refuse
+// (None) or override the delay; a finite non-negative delay
+// is ceiled, anything else keeps the policy delay. The hook
+// delay rides as Option<u64> IEEE bits (G6).
+fn sr_apply_retry_hook(delay_ms: i64, hook_delay_bits: Option<u64>) -> Option<i64> {
+    let has: bool = match hook_delay_bits { Some(b) => { true }, None => { false } };
+    if !has { return None; };
+    let bits: u64 = match hook_delay_bits { Some(b) => { b }, None => { 0 } };
+    let delay: f64 = f64_from_bits(bits);
+    // Float.is_finite: exponent field != 0x7ff.
+    let exponent: u64 = (bits >> 52) & 2047;
+    if exponent != 2047 && delay >= 0.0 {
+        return Some(sr_ceil_to_i64(delay));
+    };
+    return Some(delay_ms);
+}
+
+// model-retry.ts notRun: one-shot generations retry only
+// failures the provider never ran.
+fn sr_not_sent_codes() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sr_lit("ECONNREFUSED"));
+    out.push(sr_lit("ENOTFOUND"));
+    out.push(sr_lit("EAI_AGAIN"));
+    return out;
+}
+
+fn sr_header_value(headers: Vec<SrHeader>, key: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(headers) {
+        if str_equal(headers[i].key, key) { return Some(headers[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn sr_not_run_hint(error: SrProviderError) -> Option<Str> {
+    let has_http: bool = match error.http { Some(h) => { true }, None => { false } };
+    if !has_http { return None; };
+    let http: SrHttpContext = match error.http {
+        Some(h) => { h },
+        None => { SrHttpContext { url: str_empty(), status: 0, headers: Vec::new() } }
+    };
+    if http.status < 400 { return None; };
+    return sr_header_value(http.headers, sr_lit("x-should-retry"));
+}
+
+fn sr_not_run(error: SrProviderError) -> bool {
+    let hint: Option<Str> = sr_not_run_hint(error);
+    let hint_true: bool = match hint {
+        Some(v) => { str_equal(v, sr_lit("true")) }, None => { false }
+    };
+    if hint_true { return true; };
+    let hint_false: bool = match hint {
+        Some(v) => { str_equal(v, sr_lit("false")) }, None => { false }
+    };
+    if hint_false { return false; };
+    if str_equal(error.error.type_, sr_lit("rate-limit"))
+        || str_equal(error.error.type_, sr_lit("provider.rate-limit")) {
+        return true;
+    };
+    if str_equal(error.error.type_, sr_lit("internal"))
+        || str_equal(error.error.type_, sr_lit("provider.internal")) {
+        return match error.error.status {
+            Some(status) => { status == 503 || status == 529 },
+            None => { false }
+        };
+    };
+    if sr_is_network_class(error.error.type_) {
+        let not_sent: bool = match error.delivery {
+            Some(d) => { str_equal(d, sr_lit("not-sent")) }, None => { false }
+        };
+        if not_sent { return true; };
+        return match error.code {
+            Some(code) => { sr_mem_str(code, sr_not_sent_codes()) },
+            None => { false }
+        };
+    };
+    return false;
+}
+
+// One-shot retry decision (retry_one_shot loop body): retry
+// at most sr_one_shot_retries times, only on not-run
+// failures, sharing the policy schedule. The host runs the
+// call, sleeps delay_ms on Retry, and settles on Settle.
+enum SrOneShotAction {
+    Retry(i64),
+    Settle,
+}
+
+struct SrOneShotResult {
+    state: SrRetryState,
+    action: SrOneShotAction,
+}
+
+fn sr_one_shot_decide(
+    state: SrRetryState, retries: i64, error: SrProviderError,
+    jitter: f64, now_ms: i64
+) -> SrOneShotResult {
+    let proposed: SrProviderError = error;
+    proposed.retryable = sr_not_run(error);
+    let result: SrRetryPolicyResult =
+        sr_retry_policy_decision(state, proposed, jitter, now_ms);
+    let action: SrOneShotAction = match result.decision {
+        Some(decision) => {
+            if decision.retry && retries < sr_one_shot_retries() {
+                SrOneShotAction::Retry(decision.delay_ms)
+            } else {
+                SrOneShotAction::Settle
+            }
+        },
+        None => { SrOneShotAction::Settle }
+    };
+    return SrOneShotResult { state: result.state, action: action };
+}
+
+// ---- title generation trigger (session/title.ts) ----
+
+// Message.truncate_title: width units per UTF-8 lead byte
+// (1/1/1/2), cut before exceeding 97 units, "..." suffix
+// when total units exceed 100.
+fn sr_truncate_title(value: Str) -> Str {
+    let units: i64 = 0;
+    let cut: i64 = -1;
+    let i: u64 = 0;
+    while i < value.len {
+        let byte: i64 = str_byte(value, i);
+        let len_bytes: u64 = 4;
+        let width: i64 = 2;
+        if byte < 128 { len_bytes = 1; width = 1; }
+        else if byte < 224 { len_bytes = 2; width = 1; }
+        else if byte < 240 { len_bytes = 3; width = 1; };
+        if units + width > 97 && cut < 0 { cut = i as i64; };
+        units = units + width;
+        let step: u64 = len_bytes;
+        if value.len - i < step { step = value.len - i; };
+        i = i + step;
+    }
+    if units <= 100 { return value; };
+    if cut >= 0 {
+        return str_cat(str_sub(value, 0, cut as u64), sr_lit("..."));
+    };
+    return str_cat(value, sr_lit("..."));
+}
+
+fn sr_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 12 || b == 10 || b == 13 || b == 9;
+}
+
+fn sr_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && sr_is_trim_byte(str_byte(s, lo)) { lo = lo + 1; }
+    let hi: u64 = s.len;
+    while hi > lo && sr_is_trim_byte(str_byte(s, hi - 1)) { hi = hi - 1; }
+    return str_sub(s, lo, hi - lo);
+}
+
+// maybe_generate_title decision: root session, still exactly
+// the root fallback title, title provider present and
+// returning text whose trimmed/truncated form is non-empty.
+// Returns the title the host must set (+ touch + event), or
+// None for no change. Inputs are host projections:
+// parent_id (Session.parentID), is_exact_root_fallback
+// (Session.is_exact_root_fallback), generated
+// (title_provider first_text; None also when no provider).
+fn sr_maybe_generate_title_decide(
+    parent_id: Option<Str>, is_exact_root_fallback: bool,
+    has_title_provider: bool, generated: Option<Str>
+) -> Option<Str> {
+    let is_root: bool = match parent_id { Some(p) => { false }, None => { true } };
+    if !is_root || !has_title_provider || !is_exact_root_fallback {
+        return None;
+    };
+    let has_generated: bool = match generated { Some(g) => { true }, None => { false } };
+    if !has_generated { return None; };
+    let raw: Str = match generated { Some(g) => { g }, None => { str_empty() } };
+    let title: Str = sr_truncate_title(sr_trim(raw));
+    if title.len == 0 { return None; };
+    return Some(title);
+}
+
+// ---- drain decisions ----
+
+// Agent.default_id (lib/agent.ml).
+fn sr_agent_default_id() -> Str { return sr_lit("build"); }
+
+// agent_of decision: session agent id or the default, looked
+// up in the host registry's id set.
+fn sr_agent_of_decide(session_agent: Option<Str>, known_agent_ids: Vec<Str>) -> Result<Str, Str> {
+    let id: Str = match session_agent {
+        Some(v) => { v },
+        None => { sr_agent_default_id() }
+    };
+    if sr_mem_str(id, known_agent_ids) { return Ok(id); };
+    return Err(str_cat(sr_lit("Agent not found: "), id));
+}
+
+fn sr_model_of(session_model: Option<SrModelRef>) -> SrModelRef {
+    return match session_model {
+        Some(model) => { model },
+        None => { SrModelRef { id: str_empty(), provider_id: str_empty(), variant: None } }
+    };
+}
+
+// Content projection for settled_content: tool content by
+// call id, everything else by tag (host keeps the values).
+enum SrContentItem {
+    ToolContent(Str),
+    OtherContent(Str),
+}
+
+struct SrSettled {
+    call_id: Str,
+    content: SrContentItem,
+}
+
+fn sr_settled_content(
+    content: Vec<SrContentItem>, settled: Vec<SrSettled>
+) -> Vec<SrContentItem> {
+    let out: Vec<SrContentItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(content) {
+        let item: SrContentItem = content[i];
+        let tool_id: Option<Str> = match item {
+            SrContentItem::ToolContent(id) => { Some(id) },
+            SrContentItem::OtherContent(tag) => { None }
+        };
+        let is_tool: bool = match tool_id { Some(id) => { true }, None => { false } };
+        if is_tool {
+            let wanted: Str = match tool_id { Some(id) => { id }, None => { str_empty() } };
+            let found: i64 = -1;
+            let j: i64 = 0;
+            while j < len(settled) && found < 0 {
+                if str_equal(settled[j].call_id, wanted) { found = j; };
+                j = j + 1;
+            }
+            if found >= 0 {
+                out.push(settled[found].content);
+            } else {
+                out.push(item);
+            };
+        } else {
+            out.push(item);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// call_provider attempt decision. The host checks
+// sr_interrupted before each attempt and runs the provider;
+// provider_result Ok(true) means events arrived (host Turn
+// values). On Retry the host fires Retry_scheduled with
+// attempt+1, sleeps delay_ms, and re-attempts; attempt
+// numbering matches the original (first retry is attempt 2).
+enum SrAttemptAction {
+    AttemptInterrupted,
+    AttemptEvents,
+    AttemptFailed(SrMessageError),
+    AttemptRetry(SrRetryScheduled),
+}
+
+struct SrAttemptResult {
+    retry_state: SrRetryState,
+    action: SrAttemptAction,
+}
+
+fn sr_attempt_decide(
+    interrupted: bool, session_id: Str, attempt: i64,
+    provider_result: Result<bool, SrProviderError>,
+    retry_state: SrRetryState, jitter: f64, now_ms: i64
+) -> SrAttemptResult {
+    if interrupted {
+        return SrAttemptResult {
+            retry_state: retry_state, action: SrAttemptAction::AttemptInterrupted,
+        };
+    };
+    let is_ok: bool = match provider_result {
+        Ok(v) => { true }, Err(e) => { false }
+    };
+    if is_ok {
+        return SrAttemptResult {
+            retry_state: retry_state, action: SrAttemptAction::AttemptEvents,
+        };
+    };
+    let error: SrProviderError = match provider_result {
+        Ok(v) => { sr_provider_error(
+            sr_message_error(str_empty(), str_empty(), None, None),
+            None, None, false, None, None, None) },
+        Err(e) => { e }
+    };
+    let decision: SrRetryDecisionResult =
+        sr_retry_decision(retry_state, error, jitter, now_ms);
+    let has_delay: bool = match decision.delay_ms {
+        Some(d) => { true }, None => { false }
+    };
+    if !has_delay {
+        return SrAttemptResult {
+            retry_state: decision.state,
+            action: SrAttemptAction::AttemptFailed(error.error),
+        };
+    };
+    let delay_ms: i64 = match decision.delay_ms { Some(d) => { d }, None => { 0 } };
+    return SrAttemptResult {
+        retry_state: decision.state,
+        action: SrAttemptAction::AttemptRetry(SrRetryScheduled {
+            session_id: session_id, attempt: attempt + 1,
+            delay_ms: delay_ms, error: error.error,
+        }),
+    };
+}
+
+// drain entry decision: not-found / busy / no-work, or
+// promote (active flag set, promoted items removed from the
+// inbox in admission order; the host appends them to history
+// firing Prompt_promoted each, generates the title, then
+// runs steps). finish removes the active flag.
+enum SrDrainAction {
+    DrainError(Str),
+    DrainBusy,
+    DrainNoWork,
+    DrainPromote(Vec<SrInboxItem>),
+}
+
+struct SrDrainResult {
+    state: SrRunnerState,
+    action: SrDrainAction,
+}
+
+fn sr_drain_decide(
+    state: SrRunnerState, session_exists: bool, session_id: Str, reach_queue: bool
+) -> SrDrainResult {
+    if !session_exists {
+        return SrDrainResult {
+            state: state, action: SrDrainAction::DrainError(sr_session_not_found(session_id)),
+        };
+    };
+    if sr_is_active(&state, session_id) {
+        return SrDrainResult { state: state, action: SrDrainAction::DrainBusy };
+    };
+    let promoted: Vec<SrInboxItem> = sr_promotable(&state, session_id, reach_queue);
+    if len(promoted) == 0 {
+        return SrDrainResult { state: state, action: SrDrainAction::DrainNoWork };
+    };
+    // Remove exactly the promoted items (identity in OCaml
+    // List.memq; admission seq is unique per item, seq 0
+    // history projections are never in the inbox).
+    let next: SrRunnerState = SrRunnerState {
+        inbox: Vec::new(), active: state.active, next_seq: state.next_seq,
+    };
+    let i: i64 = 0;
+    while i < len(state.inbox) {
+        let item: SrInboxItem = state.inbox[i];
+        let is_promoted: bool = false;
+        let j: i64 = 0;
+        while j < len(promoted) {
+            if promoted[j].seq == item.seq && str_equal(promoted[j].id, item.id) {
+                is_promoted = true;
+            };
+            j = j + 1;
+        }
+        if !is_promoted { next.inbox.push(item); };
+        i = i + 1;
+    }
+    return SrDrainResult {
+        state: sr_begin_active(next, session_id),
+        action: SrDrainAction::DrainPromote(promoted),
+    };
+}
+
+fn sr_drain_finish(state: SrRunnerState, session_id: Str) -> SrRunnerState {
+    return sr_end_active(state, session_id);
+}
+
+// Step-loop settle decision after a turn's tools settle:
+// interrupted wins over declined, declined over
+// continuation. The host appends the assistant message
+// first, then the idle marker with the outcome spelling
+// ("interrupted" for both Interrupted and Declined).
+enum SrStepAction {
+    StepInterrupted,
+    StepDeclined,
+    StepContinue,
+    StepSucceeded,
+}
+
+fn sr_step_decide(interrupted: bool, declined: bool, needs_continuation: bool) -> SrStepAction {
+    if interrupted { return SrStepAction::StepInterrupted; };
+    if declined { return SrStepAction::StepDeclined; };
+    if needs_continuation { return SrStepAction::StepContinue; };
+    return SrStepAction::StepSucceeded;
+}
+
+// last_step: step >= agent.steps when a cap is set.
+fn sr_last_step(agent_steps: Option<i64>, step: i64) -> bool {
+    return match agent_steps {
+        Some(max_steps) => { step >= max_steps },
+        None => { false }
+    };
+}
+
+// append_idle decision: the Idle event the host fires after
+// appending Message.idle and applying the session-view
+// execution terminal (both host-side).
+fn sr_append_idle_decide(
+    session_id: Str, outcome: Str, error: Option<SrMessageError>
+) -> SrIdle {
+    return SrIdle { session_id: session_id, outcome: outcome, error: error };
+}
+
+// ---- host stubs (panic trap; never fabricate results) ----
+
+// create: host wiring (store/agents/provider/callbacks).
+fn sr_host_create_stub() -> SrRunnerState {
+    panic(9911);
+    return sr_runner_state_create();
+}
+
+// provider dispatch (request -> events | provider_error).
+fn sr_host_provider_stub(request: SrRequest) -> Result<bool, SrProviderError> {
+    panic(9912);
+    return Ok(true);
+}
+
+// sleep_ms (Unix.sleepf in the original default).
+fn sr_host_sleep_stub(ms: i64) {
+    panic(9913);
+}
+
+// tool_hooks callback dispatch by hook name.
+fn sr_host_tool_hook_stub(hook_name: Str) -> Result<Str, Str> {
+    panic(9914);
+    return Ok(str_empty());
+}
+
+// drain: host drives sr_drain_decide + step loop instead.
+fn sr_host_drain_stub(session_id: Str) -> Result<SrOutcome, Str> {
+    panic(9915);
+    return Ok(SrOutcome::NoWork);
+}
+
+// prompt (admit then drain): host composes the decisions.
+fn sr_host_prompt_stub(session_id: Str, text: Str) -> Result<SrOutcome, Str> {
+    panic(9916);
+    return Ok(SrOutcome::NoWork);
+}
+
+// retry_one_shot loop: host drives sr_one_shot_decide.
+fn sr_host_retry_one_shot_stub() -> Result<bool, SrProviderError> {
+    panic(9917);
+    return Ok(true);
+}
+
+// Session_store.find_message_owner store lookup.
+fn sr_host_find_history_owner_stub(id: Str) -> Option<SrHistoryOwner> {
+    panic(9918);
+    return None;
+}
