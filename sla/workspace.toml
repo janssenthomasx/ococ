@@ -156,4 +156,5 @@ members = [
     "push_sender",
     "plugin_sdk",
     "codemode_agents_wire",
+    "plugin_js",
 ]

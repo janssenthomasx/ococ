@@ -1,0 +1,2182 @@
+// Plugin_js -- SLA port of lib/plugin_js.ml (plugin process
+// NDJSON RPC client: spawn/fork/pipe, frame read/write,
+// reverse RPC, stderr tail, method dispatch).
+//
+// Representation mappings (behavior identical):
+//   - Json.t -> the json crate's JsonT face; Json.parse ->
+//     jsonm_parse (None mirrors Error; plugin_js only
+//     distinguishes Ok/Error), Json.to_string ->
+//     pj_to_string (byte-identical local writer; the
+//     json crate's jsonm_to_string passes its Vec<u8> by
+//     value per byte, which churns the bump arena
+//     quadratically on large strings), Json.find ->
+//     json_find, Json.as_int ->
+//     pj_as_int (exact float_of_string round-to-nearest-even
+//     via a local bignum ratio rounding, then the
+//     Float.is_integer / |f| < 2^53 test).
+//   - host record -> PjHost mutated through &PjHost (the
+//     OCaml record's mutable fields); events list ->
+//     Vec<JsonT> in arrival order, stashed assoc list ->
+//     Vec<PjStash> in insertion order searched from the end
+//     (List.assoc_opt / remove_assoc first-occurrence
+//     semantics: the most recent entry wins).
+//   - buffer string -> chunked Vec<Str> + total length;
+//     frame splitting, the max_frame check and the leftover
+//     buffer are byte-identical to the string version.
+//   - Transport (fork/pipe/fd/select/clock/writer thread)
+//     is modeled as injected facts (GAPS.md G192): PjStep
+//     scripts select outcomes (stderr/stdout readiness,
+//     stdout chunks, EOF, select/read Unix_errors, deadline
+//     expiry); spawn facts carry pid, program, args and the
+//     child exit behavior; writes are recorded in outbound.
+//     The request writer-thread race is modeled as "writer
+//     has not run yet" at the write_error check (G193).
+//   - Plugin.entrypoint_not_found / invalid_definition /
+//     is_hook_point and Ai_freeform.format_of_json are
+//     mirrored locally (verbatim closures, G194); the
+//     oracle runs the real plugin_js.ml against stub
+//     modules carrying the same closures.
+//   - Sys.file_exists in load is an injected fact
+//     (path_exists parameter, G195).
+@import "../../json/src/json.sla"
+
+fn pj_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn pj_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn pj_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn pj_i64_str(v: i64) -> Str {
+    if v == 0 { return pj_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pj_bool_str(b: bool) -> Str {
+    if b { return pj_s("true"); };
+    return pj_s("false");
+}
+
+// OCaml String.trim: strips ' ', '\t', '\n', '\r', '\x0C'
+// (probed against the home toolchain; '\x0B' is kept).
+fn pj_is_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+fn pj_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && pj_is_trim_byte(str_byte(s, lo)) {
+        lo = lo + 1;
+    }
+    let hi: u64 = s.len;
+    while hi > lo && pj_is_trim_byte(str_byte(s, hi - 1)) {
+        hi = hi - 1;
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+// ---- JsonT builders ----
+
+// ---- JSON writer (byte-identical to jsonm_to_string:
+// same escapes, raw number text, field order) ----
+
+fn pj_push_bytes(out: &Vec<u8>, s: Str) {
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+}
+
+fn pj_escape_byte(out: &Vec<u8>, c: i64) {
+    if c == 34 { out.push(92 as u8); out.push(34 as u8); return; };
+    if c == 92 { out.push(92 as u8); out.push(92 as u8); return; };
+    if c == 10 { out.push(92 as u8); out.push(110 as u8); return; };
+    if c == 13 { out.push(92 as u8); out.push(114 as u8); return; };
+    if c == 9 { out.push(92 as u8); out.push(116 as u8); return; };
+    if c == 8 { out.push(92 as u8); out.push(98 as u8); return; };
+    if c == 12 { out.push(92 as u8); out.push(102 as u8); return; };
+    if c < 32 {
+        out.push(92 as u8);
+        out.push(117 as u8);
+        out.push(48 as u8);
+        out.push(48 as u8);
+        out.push(jsonm_hex_lower(c >> 4) as u8);
+        out.push(jsonm_hex_lower(c & 15) as u8);
+        return;
+    };
+    out.push(c as u8);
+}
+
+fn pj_escape_into(out: &Vec<u8>, s: Str) {
+    out.push(34 as u8);
+    let i: u64 = 0;
+    while i < s.len {
+        pj_escape_byte(out, str_byte(s, i));
+        i = i + 1;
+    }
+    out.push(34 as u8);
+}
+
+fn pj_write_json(j: &JsonT, out: &Vec<u8>) {
+    match j {
+        JsonT::JNull => { pj_push_bytes(out, pj_s("null")); },
+        JsonT::JBool(b) => {
+            if b { pj_push_bytes(out, pj_s("true")); } else { pj_push_bytes(out, pj_s("false")); };
+        },
+        JsonT::JNumber(raw) => { pj_push_bytes(out, raw); },
+        JsonT::JString(s) => { pj_escape_into(out, s); },
+        JsonT::JArray(items) => { pj_write_array(&items, out); },
+        JsonT::JObject(fields) => { pj_write_object(&fields, out); }
+    };
+}
+
+fn pj_write_array(items: &Vec<JsonT>, out: &Vec<u8>) {
+    out.push(91 as u8);
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out.push(44 as u8); };
+        pj_write_json(&items[i], out);
+        i = i + 1;
+    }
+    out.push(93 as u8);
+}
+
+fn pj_write_object(fields: &Vec<JsonTField>, out: &Vec<u8>) {
+    out.push(123 as u8);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out.push(44 as u8); };
+        pj_escape_into(out, fields[i].key);
+        out.push(58 as u8);
+        pj_write_json(&fields[i].value, out);
+        i = i + 1;
+    }
+    out.push(125 as u8);
+}
+
+fn pj_to_string(j: &JsonT) -> Str {
+    let out: Vec<u8> = Vec::new();
+    pj_write_json(j, &out);
+    return str_from_vec(out);
+}
+
+fn pj_jstr(s: Str) -> JsonT {
+    return JsonT::JString(s);
+}
+
+fn pj_jnum_i64(v: i64) -> JsonT {
+    return JsonT::JNumber(pj_i64_str(v));
+}
+
+fn pj_jfield(key: Str, value: JsonT) -> JsonTField {
+    return JsonTField { key: key, value: value };
+}
+
+fn pj_jobj(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+
+// Field push helpers: one aggregate-copy site shared by
+// every params/outcome builder.
+fn pj_push_field(fields: &Vec<JsonTField>, key: Str, value: JsonT) {
+    fields.push(JsonTField { key: key, value: value });
+}
+
+fn pj_push_str(fields: &Vec<JsonTField>, key: Str, value: Str) {
+    pj_push_field(fields, key, JsonT::JString(value));
+}
+
+fn pj_push_num(fields: &Vec<JsonTField>, key: Str, value: i64) {
+    pj_push_field(fields, key, JsonT::JNumber(pj_i64_str(value)));
+}
+
+fn pj_string_field(name: Str, json: &JsonT) -> Option<Str> {
+    let found: Option<JsonT> = json_find(name, json);
+    match found {
+        Some(v) => {
+            return match v {
+                JsonT::JString(s) => { Some(s) },
+                _ => { None }
+            };
+        },
+        None => { return None; }
+    };
+}
+
+// ---- bignum (Vec<u32> little-endian limbs) for exact
+// float_of_string rounding, adapted from the ai_freeform
+// crate's afbn machinery ----
+
+fn pjbn_is_zero(b: &Vec<u32>) -> bool {
+    let i: i64 = 0;
+    while i < len(b) {
+        if b[i] != 0 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pjbn_bitlen(b: &Vec<u32>) -> i64 {
+    let i: i64 = len(b) - 1;
+    while i > 0 && b[i] == 0 {
+        i = i - 1;
+    }
+    if i < 0 { return 0; };
+    let bits: i64 = 0;
+    let t: u32 = b[i];
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return i * 32 + bits;
+}
+
+fn pjbn_mul_small(b: &Vec<u32>, m: u32) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) {
+        let cur: u64 = (b[i] as u64) * (m as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        b.push((carry & 4294967295) as u32);
+        carry = carry >> 32;
+    }
+}
+
+fn pjbn_add_small(b: &Vec<u32>, a: u32) {
+    let carry: u64 = a as u64;
+    let i: i64 = 0;
+    while carry > 0 {
+        if i >= len(b) { b.push(0); };
+        let cur: u64 = (b[i] as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn pjbn_copy(b: &Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pjbn_shl(b: &Vec<u32>, k: i64) -> Vec<u32> {
+    if k == 0 { return pjbn_copy(b); };
+    let limb_shift: i64 = k / 32;
+    let bit_shift: u64 = (k % 32) as u64;
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u32 = 0;
+    let j: i64 = 0;
+    while j < len(b) {
+        let cur: u64 = ((b[j] as u64) << bit_shift) | (carry as u64);
+        out.push((cur & 4294967295) as u32);
+        carry = (cur >> 32) as u32;
+        j = j + 1;
+    }
+    if carry > 0 { out.push(carry); };
+    return out;
+}
+
+fn pjbn_cmp(a: &Vec<u32>, b: &Vec<u32>) -> i64 {
+    let la: i64 = pjbn_bitlen(a);
+    let lb: i64 = pjbn_bitlen(b);
+    if la < lb { return -1; };
+    if la > lb { return 1; };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u32 = 0;
+        if i < len(a) { av = a[i]; };
+        let bv: u32 = 0;
+        if i < len(b) { bv = b[i]; };
+        if av < bv { return -1; };
+        if av > bv { return 1; };
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn pjbn_sub(a: &Vec<u32>, b: &Vec<u32>) {
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: i64 = 0;
+        if i < len(b) { bv = b[i] as i64; };
+        let cur: i64 = (a[i] as i64) - bv - borrow;
+        if cur < 0 {
+            a[i] = (cur & 4294967295) as u32;
+            borrow = 1;
+        } else {
+            a[i] = cur as u32;
+            borrow = 0;
+        };
+        i = i + 1;
+    }
+}
+
+struct PjDiv {
+    q: u64,
+    sticky: bool,
+}
+
+// Quotient must fit in 62 bits (callers scale accordingly).
+fn pjbn_div_q(num: &Vec<u32>, den: &Vec<u32>) -> PjDiv {
+    let rem: Vec<u32> = pjbn_copy(num);
+    let q: u64 = 0;
+    let shift: i64 = pjbn_bitlen(num) - pjbn_bitlen(den);
+    let i: i64 = shift;
+    while i >= 0 {
+        let d: Vec<u32> = pjbn_shl(den, i);
+        if pjbn_cmp(&rem, &d) >= 0 {
+            pjbn_sub(&rem, &d);
+            q = q | (1 << (i as u64));
+        };
+        i = i - 1;
+    }
+    return PjDiv { q: q, sticky: !pjbn_is_zero(&rem) };
+}
+
+fn pj_u64_bitlen(v: u64) -> i64 {
+    let bits: i64 = 0;
+    let t: u64 = v;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return bits;
+}
+
+// Round num/den * 2^exp2 to f64 magnitude bits (round to
+// nearest even, subnormals and overflow included).
+// ext_sticky: the true value is slightly above the ratio
+// (dropped decimal tail), so an exact halfway rounds up.
+fn pj_round_ratio(num: &Vec<u32>, den: &Vec<u32>, exp2: i64, ext_sticky: bool) -> u64 {
+    if pjbn_is_zero(num) { return 0; };
+    let bl: i64 = pjbn_bitlen(num) - pjbn_bitlen(den);
+    let k: i64 = 60 - bl;
+    let n2: Vec<u32> = pjbn_copy(num);
+    let d2: Vec<u32> = pjbn_copy(den);
+    if k >= 0 {
+        n2 = pjbn_shl(num, k);
+    } else {
+        d2 = pjbn_shl(den, 0 - k);
+    };
+    let div: PjDiv = pjbn_div_q(&n2, &d2);
+    let sticky: bool = div.sticky || ext_sticky;
+    let q: u64 = div.q;
+    let e2: i64 = exp2 - k;
+    let qbits: i64 = pj_u64_bitlen(q);
+    let shift: i64 = qbits - 53;
+    let e: i64 = e2 + shift + 52;
+    if e < -1022 {
+        let s: i64 = 0 - (e2 + 1074);
+        let units: u64 = q >> (s as u64);
+        let dropped: u64 = q & ((1 << (s as u64)) - 1);
+        let halfway: u64 = 1 << ((s - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (sticky || units % 2 == 1)) {
+            units = units + 1;
+        };
+        return units;
+    };
+    let mant: u64 = q;
+    if shift > 0 {
+        mant = q >> (shift as u64);
+        let dropped: u64 = q & ((1 << (shift as u64)) - 1);
+        let halfway: u64 = 1 << ((shift - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (sticky || mant % 2 == 1)) {
+            mant = mant + 1;
+        };
+    } else if shift < 0 {
+        mant = q << ((0 - shift) as u64);
+    };
+    let ee: i64 = e;
+    if mant == 9007199254740992 {
+        mant = mant >> 1;
+        ee = ee + 1;
+    };
+    if ee > 1023 { return 9218868437227405312; };
+    return (((ee + 1023) as u64) << 52) | (mant - 4503599627370496);
+}
+
+fn pjbn_pow5(e: i64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(1);
+    let i: i64 = 0;
+    while i < e {
+        pjbn_mul_small(&b, 5);
+        i = i + 1;
+    }
+    return b;
+}
+
+// Exact float_of_string magnitude bits for a JSON-grammar
+// decimal: digits are digit values 0..9 (int+frac digits
+// concatenated, leading zeros allowed), value =
+// digits * 10^exp10. float_of_string_opt never fails on
+// JSON number raws (the only inputs pj_as_int sees).
+fn pj_decimal_bits(digits: &Vec<u8>, exp10: i64) -> u64 {
+    // Strip leading zeros.
+    let lo: i64 = 0;
+    while lo < len(digits) && digits[lo] == 0 {
+        lo = lo + 1;
+    }
+    if lo >= len(digits) { return 0; };
+    // Strip trailing zeros.
+    let hi: i64 = len(digits);
+    let e10: i64 = exp10;
+    while hi > lo && digits[hi - 1] == 0 {
+        hi = hi - 1;
+        e10 = e10 + 1;
+    }
+    let n: i64 = hi - lo;
+    // Magnitude shortcuts: value in [10^(n-1+e10), 10^(n+e10)).
+    if n - 1 + e10 >= 309 { return 9218868437227405312; };
+    if n + e10 <= -324 { return 0; };
+    // Cap at 1200 significant digits with a sticky tail
+    // (midpoints have <= ~1100 significant decimal digits,
+    // so 1200 + sticky is exact for round-to-nearest-even).
+    let take: i64 = n;
+    let sticky: bool = false;
+    if n > 1200 {
+        take = 1200;
+        let j: i64 = lo + 1200;
+        while j < hi {
+            if digits[j] != 0 { sticky = true; };
+            j = j + 1;
+        }
+        e10 = e10 + (n - 1200);
+    };
+    let num: Vec<u32> = Vec::new();
+    num.push(0);
+    let i: i64 = 0;
+    while i < take {
+        pjbn_mul_small(&num, 10);
+        pjbn_add_small(&num, digits[lo + i] as u32);
+        i = i + 1;
+    }
+    let den: Vec<u32> = Vec::new();
+    den.push(1);
+    let exp2: i64 = e10;
+    if e10 >= 0 {
+        let t: i64 = 0;
+        while t < e10 {
+            pjbn_mul_small(&num, 5);
+            t = t + 1;
+        }
+    } else {
+        den = pjbn_pow5(0 - e10);
+    };
+    return pj_round_ratio(&num, &den, exp2, sticky);
+}
+
+// Json.as_int for JsonT: Number raw -> float_of_string_opt,
+// Some (int_of_float f) when f is integer-valued and
+// |f| < 2^53. In that range int_of_float is exact, so the
+// f64 -> i64 truncation round-trips iff f is an integer.
+fn pj_as_int_raw(raw: Str) -> Option<i64> {
+    let n: u64 = raw.len;
+    let i: u64 = 0;
+    let neg: bool = false;
+    if i < n && str_byte(raw, i) == 45 {
+        neg = true;
+        i = i + 1;
+    };
+    let digits: Vec<u8> = Vec::new();
+    while i < n && str_byte(raw, i) >= 48 && str_byte(raw, i) <= 57 {
+        digits.push((str_byte(raw, i) - 48) as u8);
+        i = i + 1;
+    }
+    let exp10: i64 = 0;
+    if i < n && str_byte(raw, i) == 46 {
+        i = i + 1;
+        while i < n && str_byte(raw, i) >= 48 && str_byte(raw, i) <= 57 {
+            digits.push((str_byte(raw, i) - 48) as u8);
+            exp10 = exp10 - 1;
+            i = i + 1;
+        }
+    };
+    if i < n && (str_byte(raw, i) == 101 || str_byte(raw, i) == 69) {
+        i = i + 1;
+        let eneg: bool = false;
+        if i < n && str_byte(raw, i) == 43 { i = i + 1; };
+        if i < n && str_byte(raw, i) == 45 {
+            eneg = true;
+            i = i + 1;
+        };
+        let e: i64 = 0;
+        while i < n && str_byte(raw, i) >= 48 && str_byte(raw, i) <= 57 {
+            if e < 1000000 { e = e * 10 + (str_byte(raw, i) - 48); };
+            i = i + 1;
+        }
+        if eneg { exp10 = exp10 - e; } else { exp10 = exp10 + e; };
+    };
+    let bits: u64 = pj_decimal_bits(&digits, exp10);
+    let fbits: u64 = bits;
+    if neg { fbits = bits | (1 << 63); };
+    let f: f64 = f64_from_bits(fbits);
+    let bound: f64 = 9007199254740992.0;
+    if f < bound && f > (0.0 - bound) {
+        let v: i64 = f as i64;
+        if (v as f64) == f { return Some(v); };
+    };
+    return None;
+}
+
+fn pj_as_int(value: &JsonT) -> Option<i64> {
+    return match value {
+        JsonT::JNumber(raw) => { pj_as_int_raw(raw) },
+        _ => { None }
+    };
+}
+
+// ---- host and injected transport ----
+
+struct PjStash {
+    id: i64,
+    msg: JsonT,
+}
+
+// One scripted select outcome. kind: 0 data, 1 select
+// timeout (no fd ready), 2 select Unix_error (io_error,
+// no drain), 3 read Unix_error (io_error, stderr drained
+// first when stderr_ready).
+struct PjStep {
+    kind: i64,
+    stderr_ready: bool,
+    stderr_chunks: Vec<Str>,
+    stdout_ready: bool,
+    eof: bool,
+    chunk: Str,
+    io_error: Str,
+    expire_next: bool,
+}
+
+fn pj_step_data(stderr_ready: bool, stderr_chunks: Vec<Str>, stdout_ready: bool, eof: bool, chunk: Str) -> PjStep {
+    return PjStep {
+        kind: 0,
+        stderr_ready: stderr_ready,
+        stderr_chunks: stderr_chunks,
+        stdout_ready: stdout_ready,
+        eof: eof,
+        chunk: chunk,
+        io_error: str_empty(),
+        expire_next: false,
+    };
+}
+
+fn pj_step_timeout() -> PjStep {
+    return PjStep {
+        kind: 1,
+        stderr_ready: false,
+        stderr_chunks: Vec::new(),
+        stdout_ready: false,
+        eof: false,
+        chunk: str_empty(),
+        io_error: str_empty(),
+        expire_next: false,
+    };
+}
+
+fn pj_step_io_error(kind: i64, stderr_ready: bool, stderr_chunks: Vec<Str>, io_error: Str) -> PjStep {
+    return PjStep {
+        kind: kind,
+        stderr_ready: stderr_ready,
+        stderr_chunks: stderr_chunks,
+        stdout_ready: true,
+        eof: false,
+        chunk: str_empty(),
+        io_error: io_error,
+        expire_next: false,
+    };
+}
+
+// Reverse handler table entry (the injected reverse_handler
+// fact). kind: 0 ok value, 1 err, 2 nested request,
+// 3 echo params. Unmatched methods fail with
+// "unhandled reverse: <method>" on both sides.
+// JsonT payloads ride in 0/1-element Vecs: copying an
+// entry then copies Vec headers instead of deep-copying
+// three JsonT aggregates inline (the SA copy code for a
+// JsonT-bearing struct exceeds the fn-size guard at
+// every table-construction site).
+struct PjHandlerEntry {
+    method: Str,
+    kind: i64,
+    value: Vec<JsonT>,
+    err: Str,
+    nested_method: Str,
+    nested_params: Vec<JsonT>,
+    nested_mode: i64,
+    fixed_value: Vec<JsonT>,
+    fixed_err: Str,
+}
+
+fn pj_one_json(v: JsonT) -> Vec<JsonT> {
+    let vs: Vec<JsonT> = Vec::new();
+    vs.push(v);
+    return vs;
+}
+
+fn pj_no_json() -> Vec<JsonT> {
+    return Vec::new();
+}
+
+fn pj_handler_ok(method: Str, value: JsonT) -> PjHandlerEntry {
+    return PjHandlerEntry {
+        method: method,
+        kind: 0,
+        value: pj_one_json(value),
+        err: str_empty(),
+        nested_method: str_empty(),
+        nested_params: pj_no_json(),
+        nested_mode: 0,
+        fixed_value: pj_no_json(),
+        fixed_err: str_empty(),
+    };
+}
+
+fn pj_handler_err(method: Str, err: Str) -> PjHandlerEntry {
+    return PjHandlerEntry {
+        method: method,
+        kind: 1,
+        value: pj_no_json(),
+        err: err,
+        nested_method: str_empty(),
+        nested_params: pj_no_json(),
+        nested_mode: 0,
+        fixed_value: pj_no_json(),
+        fixed_err: str_empty(),
+    };
+}
+
+fn pj_handler_echo(method: Str) -> PjHandlerEntry {
+    return PjHandlerEntry {
+        method: method,
+        kind: 3,
+        value: pj_no_json(),
+        err: str_empty(),
+        nested_method: str_empty(),
+        nested_params: pj_no_json(),
+        nested_mode: 0,
+        fixed_value: pj_no_json(),
+        fixed_err: str_empty(),
+    };
+}
+
+fn pj_handler_nested(method: Str, nested_method: Str, nested_params: JsonT, nested_mode: i64, fixed_value: JsonT, fixed_err: Str) -> PjHandlerEntry {
+    return PjHandlerEntry {
+        method: method,
+        kind: 2,
+        value: pj_no_json(),
+        err: str_empty(),
+        nested_method: nested_method,
+        nested_params: pj_one_json(nested_params),
+        nested_mode: nested_mode,
+        fixed_value: pj_one_json(fixed_value),
+        fixed_err: fixed_err,
+    };
+}
+
+// child_exit: 0 exits when stdin closes, 1 already exited,
+// 2 ignores stdin EOF (shutdown kills after the deadline).
+struct PjTransport {
+    pid: i64,
+    steps: Vec<PjStep>,
+    step_pos: i64,
+    outbound: Vec<Str>,
+    child_exit: i64,
+    eof_seen: bool,
+    program: Str,
+    args: Vec<Str>,
+}
+
+struct PjHost {
+    has_handler: bool,
+    handler: Vec<PjHandlerEntry>,
+    events: Vec<JsonT>,
+    stashed: Vec<PjStash>,
+    buffer_chunks: Vec<Str>,
+    buffer_len: i64,
+    scan_chunk: i64,
+    scan_off: i64,
+    stderr_tail: Str,
+    next_id: i64,
+    closed: bool,
+    transport: PjTransport,
+}
+
+struct PjResJson {
+    ok: bool,
+    value: JsonT,
+    err: Str,
+}
+
+fn pj_ok_json(value: JsonT) -> PjResJson {
+    return PjResJson { ok: true, value: value, err: str_empty() };
+}
+
+fn pj_err_json(err: Str) -> PjResJson {
+    return PjResJson { ok: false, value: JsonT::JNull, err: err };
+}
+
+struct PjResUnit {
+    ok: bool,
+    err: Str,
+}
+
+fn pj_unit_of(r: PjResJson) -> PjResUnit {
+    return PjResUnit { ok: r.ok, err: r.err };
+}
+
+// ---- chunked frame buffer ----
+
+fn pj_buf_push(host: &PjHost, chunk: Str) {
+    host.buffer_chunks.push(chunk);
+    host.buffer_len = host.buffer_len + (chunk.len as i64);
+}
+
+// Global index of the first '\n', or -1. The scan resumes
+// at (scan_chunk, scan_off): chunks only append, so bytes
+// before the resume point are known to hold no '\n'
+// (rescanning them per 64 KiB chunk would make a 16 MiB
+// frame quadratic). take_line resets the resume point.
+fn pj_buf_find_nl(host: &PjHost) -> i64 {
+    let base: i64 = 0;
+    let ci: i64 = 0;
+    while ci < host.scan_chunk {
+        base = base + (host.buffer_chunks[ci].len as i64);
+        ci = ci + 1;
+    }
+    while ci < len(host.buffer_chunks) {
+        let chunk: Str = host.buffer_chunks[ci];
+        let start: u64 = 0;
+        if ci == host.scan_chunk { start = host.scan_off as u64; };
+        let at: i64 = str_find_byte(chunk, start, 10);
+        if at >= 0 { return base + at; };
+        base = base + (chunk.len as i64);
+        ci = ci + 1;
+    }
+    if len(host.buffer_chunks) > 0 {
+        host.scan_chunk = len(host.buffer_chunks) - 1;
+        host.scan_off = host.buffer_chunks[host.scan_chunk].len as i64;
+    };
+    return -1;
+}
+
+// Pairwise join: total copied bytes are n log n instead
+// of the quadratic prefix-copy of a left fold (a 16 MiB
+// frame line would churn gigabytes of arena).
+fn pj_join_pieces(pieces: &Vec<Str>) -> Str {
+    if len(pieces) == 0 { return str_empty(); };
+    let cur: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pieces) {
+        cur.push(pieces[i]);
+        i = i + 1;
+    }
+    while len(cur) > 1 {
+        let nxt: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < len(cur) {
+            if j + 1 < len(cur) {
+                nxt.push(str_cat(cur[j], cur[j + 1]));
+                j = j + 2;
+            } else {
+                nxt.push(cur[j]);
+                j = j + 1;
+            };
+        }
+        cur = nxt;
+    }
+    return cur[0];
+}
+
+// Extract the line before nl (global index), leaving the
+// remainder as the new buffer.
+fn pj_buf_take_line(host: &PjHost, nl: i64) -> Str {
+    let pieces: Vec<Str> = Vec::new();
+    let rest: Vec<Str> = Vec::new();
+    let base: i64 = 0;
+    let ci: i64 = 0;
+    let consumed: bool = false;
+    while ci < len(host.buffer_chunks) {
+        let chunk: Str = host.buffer_chunks[ci];
+        let clen: i64 = chunk.len as i64;
+        if consumed {
+            rest.push(chunk);
+        } else if base + clen <= nl {
+            pieces.push(chunk);
+        } else {
+            let cut: i64 = nl - base;
+            pieces.push(str_sub(chunk, 0, cut as u64));
+            let tail: Str = str_sub(chunk, (cut + 1) as u64, (clen - cut - 1) as u64);
+            if tail.len > 0 { rest.push(tail); };
+            consumed = true;
+        };
+        base = base + clen;
+        ci = ci + 1;
+    }
+    host.buffer_chunks = rest;
+    host.buffer_len = host.buffer_len - nl - 1;
+    host.scan_chunk = 0;
+    host.scan_off = 0;
+    if len(pieces) == 1 { return pieces[0]; };
+    return pj_join_pieces(&pieces);
+}
+
+// drain_stderr: append each drained chunk, truncating the
+// tail to the last 1000 bytes after every chunk (the
+// per-4096-read truncation in the original has the same
+// final tail for any chunking).
+fn pj_drain(host: &PjHost, chunks: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(chunks) {
+        let text: Str = str_cat(host.stderr_tail, chunks[i]);
+        let tlen: i64 = text.len as i64;
+        if tlen > 1000 {
+            host.stderr_tail = str_sub(text, (tlen - 1000) as u64, 1000);
+        } else {
+            host.stderr_tail = text;
+        };
+        i = i + 1;
+    }
+}
+
+struct PjLineRes {
+    ok: bool,
+    line: Str,
+    err: Str,
+}
+
+fn pj_line_ok(line: Str) -> PjLineRes {
+    return PjLineRes { ok: true, line: line, err: str_empty() };
+}
+
+fn pj_line_err(err: Str) -> PjLineRes {
+    return PjLineRes { ok: false, line: str_empty(), err: err };
+}
+
+// read_line: frame split first, then the max_frame check,
+// then the deadline, then one select outcome per loop.
+fn pj_read_line(host: &PjHost, timeout_ms: i64) -> PjLineRes {
+    let expired: bool = timeout_ms <= 0;
+    let result: PjLineRes = pj_line_err(pj_s("Plugin request timed out"));
+    let done: bool = false;
+    while !done {
+        let nl: i64 = pj_buf_find_nl(host);
+        if nl >= 0 {
+            result = pj_line_ok(pj_buf_take_line(host, nl));
+            done = true;
+        } else if host.buffer_len > 16777216 {
+            result = pj_line_err(pj_s("Plugin frame exceeds 16 MiB"));
+            done = true;
+        } else if expired {
+            result = pj_line_err(pj_s("Plugin request timed out"));
+            done = true;
+        } else if host.transport.step_pos >= len(host.transport.steps) {
+            // Script exhaustion is a harness bug; surface it
+            // as a timeout rather than looping forever.
+            result = pj_line_err(pj_s("Plugin request timed out"));
+            done = true;
+        } else {
+            let step: PjStep = host.transport.steps[host.transport.step_pos];
+            host.transport.step_pos = host.transport.step_pos + 1;
+            if step.kind == 1 {
+                result = pj_line_err(pj_s("Plugin request timed out"));
+                done = true;
+            } else if step.kind == 2 {
+                result = pj_line_err(step.io_error);
+                done = true;
+            } else if step.kind == 3 {
+                if step.stderr_ready {
+                    pj_drain(host, &step.stderr_chunks);
+                };
+                result = pj_line_err(step.io_error);
+                done = true;
+            } else if step.stdout_ready && step.eof {
+                pj_drain(host, &step.stderr_chunks);
+                result = pj_line_err(pj_cat(pj_s("Plugin process exited: "), pj_trim(host.stderr_tail)));
+                done = true;
+            } else {
+                if step.stderr_ready {
+                    pj_drain(host, &step.stderr_chunks);
+                };
+                if step.stdout_ready {
+                    pj_buf_push(host, step.chunk);
+                    expired = step.expire_next;
+                };
+            };
+        };
+    }
+    return result;
+}
+
+// ---- request machinery ----
+
+fn pj_reply_of(message: &JsonT) -> PjResJson {
+    let err_field: Option<JsonT> = json_find(pj_s("error"), message);
+    match err_field {
+        Some(v) => {
+            match v {
+                JsonT::JString(text) => { return pj_err_json(text); },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    let result_field: Option<JsonT> = json_find(pj_s("result"), message);
+    match result_field {
+        Some(result) => { return pj_ok_json(result); },
+        None => { return pj_ok_json(JsonT::JNull); }
+    };
+}
+
+fn pj_handler_find(host: &PjHost, method: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(host.handler) {
+        if str_equal(host.handler[i].method, method) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Nested request back into the same host (a reverse
+// handler calling request); its replies may be stashed by
+// the outer await. JsonT values are never mutated after
+// construction in this port, so handler payloads flow by
+// shallow copy. Handler fields are read by index (copying
+// the whole entry aggregate is expensive).
+fn pj_handler_nested(host: &PjHost, idx: i64) -> PjResJson {
+    let nested: PjResJson = pj_request(host, 30000, host.handler[idx].nested_method, host.handler[idx].nested_params[0]);
+    if !nested.ok {
+        return pj_err_json(nested.err);
+    };
+    if host.handler[idx].nested_mode == 1 {
+        return pj_ok_json(host.handler[idx].fixed_value[0]);
+    };
+    if host.handler[idx].nested_mode == 2 {
+        return pj_err_json(host.handler[idx].fixed_err);
+    };
+    return pj_ok_json(nested.value);
+}
+
+fn pj_handler_call(host: &PjHost, method: Str, params: JsonT) -> PjResJson {
+    let found: i64 = pj_handler_find(host, method);
+    if found < 0 {
+        return pj_err_json(pj_cat(pj_s("unhandled reverse: "), method));
+    };
+    if host.handler[found].kind == 0 {
+        return pj_ok_json(host.handler[found].value[0]);
+    };
+    if host.handler[found].kind == 1 {
+        return pj_err_json(host.handler[found].err);
+    };
+    if host.handler[found].kind == 3 {
+        return pj_ok_json(params);
+    };
+    return pj_handler_nested(host, found);
+}
+
+fn pj_outcome_obj(reverse_key: Str, reverse_id: JsonT, field_name: Str, field_value: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    pj_push_field(&fields, reverse_key, reverse_id);
+    pj_push_field(&fields, field_name, field_value);
+    return pj_jobj(fields);
+}
+
+fn pj_reverse_outcome_handled(host: &PjHost, reverse_key: Str, reverse_id: JsonT, method: Str, params: JsonT) -> JsonT {
+    let outcome: PjResJson = pj_handler_call(host, method, params);
+    if outcome.ok {
+        return pj_outcome_obj(reverse_key, reverse_id, pj_s("result"), outcome.value);
+    };
+    return pj_outcome_obj(reverse_key, reverse_id, pj_s("error"), pj_jstr(outcome.err));
+}
+
+fn pj_reverse_outcome(host: &PjHost, reverse_key: Str, reverse_id: JsonT, method: Str, params: JsonT) -> JsonT {
+    if host.has_handler {
+        return pj_reverse_outcome_handled(host, reverse_key, reverse_id, method, params);
+    };
+    // The no-handler branch always replies with the
+    // "reverse_id" key, even for reverseId callers.
+    return pj_outcome_obj(pj_s("reverse_id"), reverse_id, pj_s("error"), pj_jstr(pj_cat(pj_s("Reverse RPC is not available: "), method)));
+}
+
+fn pj_service_reverse(host: &PjHost, message: &JsonT) -> bool {
+    let reverse_key: Str = pj_s("reverse_id");
+    let reverse_id: Option<JsonT> = json_find(pj_s("reverse_id"), message);
+    match reverse_id {
+        Some(_) => {},
+        None => {
+            reverse_key = pj_s("reverseId");
+            reverse_id = json_find(pj_s("reverseId"), message);
+        }
+    };
+    let method_field: Option<JsonT> = json_find(pj_s("method"), message);
+    let method: Str = str_empty();
+    let has_method: bool = false;
+    match method_field {
+        Some(v) => {
+            match v {
+                JsonT::JString(m) => {
+                    method = m;
+                    has_method = true;
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    let rid: JsonT = JsonT::JNull;
+    let has_rid: bool = false;
+    match reverse_id {
+        Some(v) => {
+            rid = v;
+            has_rid = true;
+        },
+        None => {}
+    };
+    if !has_rid || !has_method { return false; };
+    let params: JsonT = pj_jobj(Vec::new());
+    match json_find(pj_s("params"), message) {
+        Some(p) => { params = p; },
+        None => {}
+    };
+    let outcome: JsonT = pj_reverse_outcome(host, reverse_key, rid, method, params);
+    // write_all failures are swallowed by the original
+    // (try ... with Unix.Unix_error -> ()); the recorded
+    // write is the observable payload either way.
+    host.transport.outbound.push(pj_cat(pj_to_string(&outcome), pj_s("\n")));
+    return true;
+}
+
+fn pj_stash_find(host: &PjHost, id: i64) -> i64 {
+    let i: i64 = len(host.stashed) - 1;
+    while i >= 0 {
+        if host.stashed[i].id == id { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn pj_stash_remove(host: &PjHost, idx: i64) {
+    let i: i64 = idx;
+    while i + 1 < len(host.stashed) {
+        host.stashed[i] = host.stashed[i + 1];
+        i = i + 1;
+    }
+    let dropped: PjStash = host.stashed.pop().unwrap();
+}
+
+struct PjAwaitStep {
+    done: bool,
+    result: PjResJson,
+}
+
+fn pj_await_continue() -> PjAwaitStep {
+    return PjAwaitStep { done: false, result: pj_err_json(pj_s("Plugin request timed out")) };
+}
+
+fn pj_await_finish(result: PjResJson) -> PjAwaitStep {
+    return PjAwaitStep { done: true, result: result };
+}
+
+// Id match / stash / ignore for one parsed message.
+fn pj_await_dispatch_id(host: &PjHost, id: i64, message: JsonT) -> PjAwaitStep {
+    let step: PjAwaitStep = pj_await_continue();
+    let id_field: Option<JsonT> = json_find(pj_s("id"), &message);
+    match id_field {
+        Some(value) => {
+            let ai: Option<i64> = pj_as_int(&value);
+            match ai {
+                Some(other) => {
+                    if other == id {
+                        step = pj_await_finish(pj_reply_of(&message));
+                    } else {
+                        host.stashed.push(PjStash { id: other, msg: message });
+                    };
+                },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    return step;
+}
+
+// One parsed message while awaiting: reverse service,
+// event queue, id match / stash / ignore.
+fn pj_await_dispatch(host: &PjHost, id: i64, message: JsonT) -> PjAwaitStep {
+    if pj_service_reverse(host, &message) {
+        return pj_await_continue();
+    };
+    let event_field: Option<JsonT> = json_find(pj_s("event"), &message);
+    match event_field {
+        Some(_) => {
+            host.events.push(message);
+            return pj_await_continue();
+        },
+        None => {}
+    };
+    return pj_await_dispatch_id(host, id, message);
+}
+
+fn pj_await_step(host: &PjHost, id: i64, timeout_ms: i64) -> PjAwaitStep {
+    let si: i64 = pj_stash_find(host, id);
+    if si >= 0 {
+        let message: JsonT = host.stashed[si].msg;
+        pj_stash_remove(host, si);
+        return pj_await_finish(pj_reply_of(&message));
+    };
+    let lr: PjLineRes = pj_read_line(host, timeout_ms);
+    if !lr.ok {
+        return pj_await_finish(pj_err_json(lr.err));
+    };
+    let parsed: Option<JsonT> = jsonm_parse(lr.line);
+    match parsed {
+        Some(message) => { return pj_await_dispatch(host, id, message); },
+        None => { return pj_await_continue(); }
+    };
+}
+
+fn pj_await_reply(host: &PjHost, id: i64, timeout_ms: i64) -> PjResJson {
+    let result: PjResJson = pj_err_json(pj_s("Plugin request timed out"));
+    let done: bool = false;
+    while !done {
+        let step: PjAwaitStep = pj_await_step(host, id, timeout_ms);
+        if step.done {
+            result = step.result;
+            done = true;
+        };
+    }
+    return result;
+}
+
+fn pj_request(host: &PjHost, timeout_ms: i64, method_name: Str, params: JsonT) -> PjResJson {
+    if host.closed {
+        return pj_err_json(pj_s("Plugin process is closed"));
+    };
+    let id: i64 = host.next_id;
+    host.next_id = id + 1;
+    let fields: Vec<JsonTField> = Vec::new();
+    pj_push_num(&fields, pj_s("id"), id);
+    pj_push_str(&fields, pj_s("method"), method_name);
+    pj_push_field(&fields, pj_s("params"), params);
+    let payload: JsonT = pj_jobj(fields);
+    // Writer thread: the write_error check immediately
+    // after Thread.create observes None (the new thread
+    // has not run yet), so the request always proceeds to
+    // the await; write failures surface as EOF there
+    // (G193). The payload write is recorded verbatim.
+    host.transport.outbound.push(pj_cat(pj_to_string(&payload), pj_s("\n")));
+    return pj_await_reply(host, id, timeout_ms);
+}
+
+// ---- loaded plugin metadata ----
+
+struct PjHook {
+    domain: Str,
+    name: Str,
+    has_provider: bool,
+    provider: Str,
+}
+
+// Ai_freeform.format mirror: kind 0 text, 1 lark, 2 regex;
+// text holds the grammar/pattern (empty for text).
+struct PjFormat {
+    kind: i64,
+    text: Str,
+    has_field: bool,
+    field: Str,
+}
+
+struct PjTool {
+    name: Str,
+    description: Str,
+    has_input: bool,
+    input: JsonT,
+    has_async: bool,
+    async_: bool,
+    has_native: bool,
+    native: JsonT,
+    has_freeform: bool,
+    freeform: PjFormat,
+}
+
+struct PjCommand {
+    name: Str,
+    has_description: bool,
+    description: Str,
+}
+
+struct PjArtifactProvider {
+    id: Str,
+    name: Str,
+    capabilities: Vec<Str>,
+    audiences: Vec<Str>,
+    default_audience: Str,
+    prompt: Str,
+    has_read: bool,
+}
+
+struct PjCallbackProvider {
+    id: Str,
+    has_name: bool,
+    name: Str,
+    has_init: bool,
+    has_base: bool,
+}
+
+struct PjLoaded {
+    id: Str,
+    hooks: Vec<PjHook>,
+    tools: Vec<PjTool>,
+    rpcs: Vec<Str>,
+    commands: Vec<PjCommand>,
+    transforms: JsonT,
+    artifact_providers: Vec<PjArtifactProvider>,
+    has_artifact_default: bool,
+    artifact_default: Str,
+    vcs_providers: Vec<PjCallbackProvider>,
+    has_vcs_default: bool,
+    vcs_default: Str,
+    worktree_providers: Vec<PjCallbackProvider>,
+    has_worktree_default: bool,
+    worktree_default: Str,
+}
+
+fn pj_empty_loaded() -> PjLoaded {
+    return PjLoaded {
+        id: str_empty(),
+        hooks: Vec::new(),
+        tools: Vec::new(),
+        rpcs: Vec::new(),
+        commands: Vec::new(),
+        transforms: pj_jobj(Vec::new()),
+        artifact_providers: Vec::new(),
+        has_artifact_default: false,
+        artifact_default: str_empty(),
+        vcs_providers: Vec::new(),
+        has_vcs_default: false,
+        vcs_default: str_empty(),
+        worktree_providers: Vec::new(),
+        has_worktree_default: false,
+        worktree_default: str_empty(),
+    };
+}
+
+// Plugin.is_hook_point mirror (lib/plugin.ml hook_points,
+// verbatim; G194).
+fn pj_hook_pair(domain: Str, name: Str, d: Str, n: Str) -> bool {
+    return str_equal(domain, d) && str_equal(name, n);
+}
+
+fn pj_is_hook_point_a(domain: Str, name: Str) -> bool {
+    if pj_hook_pair(domain, name, pj_s("aisdk"), pj_s("sdk")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("aisdk"), pj_s("language")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("fork")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("prompt")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("context")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("compaction")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("generate")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("title")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("experimental.model.resolve")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("model.request")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("http.request")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("http.response")) { return true; };
+    return false;
+}
+
+fn pj_is_hook_point_b(domain: Str, name: Str) -> bool {
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("experimental.ws.handshake")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("experimental.ws.send")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("experimental.ws.receive")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("retry")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("experimental.step")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("session"), pj_s("experimental.idle")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("permission"), pj_s("evaluate")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("push"), pj_s("send")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("shell"), pj_s("create.before")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("tool"), pj_s("execute.before")) { return true; };
+    if pj_hook_pair(domain, name, pj_s("tool"), pj_s("execute.after")) { return true; };
+    return false;
+}
+
+fn pj_is_hook_point(domain: Str, name: Str) -> bool {
+    return pj_is_hook_point_a(domain, name) || pj_is_hook_point_b(domain, name);
+}
+
+// Field-index decode helpers: per-item field lookups go
+// through json_find_index on borrowed field lists (no
+// aggregate copies), mirroring Json.find first-match
+// semantics. Decoders fill caller-owned Vecs in place.
+fn pj_fstr(fields: &Vec<JsonTField>, key: Str) -> Option<Str> {
+    let idx: i64 = json_find_index(key, fields);
+    if idx < 0 { return None; };
+    return match fields[idx].value {
+        JsonT::JString(s) => { Some(s) },
+        _ => { None }
+    };
+}
+
+fn pj_fbool(fields: &Vec<JsonTField>, key: Str) -> bool {
+    let idx: i64 = json_find_index(key, fields);
+    if idx < 0 { return false; };
+    return match fields[idx].value {
+        JsonT::JBool(b) => { b },
+        _ => { false }
+    };
+}
+
+fn pj_fstrings_items(v: &JsonT, out: &Vec<Str>) {
+    match v {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                match items[i] {
+                    JsonT::JString(s) => { out.push(s); },
+                    _ => {}
+                };
+                i = i + 1;
+            }
+        },
+        _ => {}
+    };
+}
+
+fn pj_fstrings_fill(fields: &Vec<JsonTField>, key: Str, out: &Vec<Str>) {
+    let idx: i64 = json_find_index(key, fields);
+    if idx < 0 { return; };
+    pj_fstrings_items(&fields[idx].value, out);
+}
+
+// Ai_freeform.format_of_json mirror (verbatim closure).
+fn pj_format_of_fields(fields: &Vec<JsonTField>) -> Option<PjFormat> {
+    let has_field: bool = false;
+    let field_name: Str = str_empty();
+    match pj_fstr(fields, pj_s("field")) {
+        Some(f) => {
+            has_field = true;
+            field_name = f;
+        },
+        None => {}
+    };
+    let type_field: Option<Str> = pj_fstr(fields, pj_s("type"));
+    match type_field {
+        Some(t) => {
+            if str_equal(t, pj_s("text")) {
+                return Some(PjFormat { kind: 0, text: str_empty(), has_field: has_field, field: field_name });
+            };
+            if str_equal(t, pj_s("lark")) {
+                let grammar: Option<Str> = pj_fstr(fields, pj_s("grammar"));
+                match grammar {
+                    Some(g) => {
+                        return Some(PjFormat { kind: 1, text: g, has_field: has_field, field: field_name });
+                    },
+                    None => { return None; }
+                };
+            };
+            if str_equal(t, pj_s("regex")) {
+                let pattern: Option<Str> = pj_fstr(fields, pj_s("pattern"));
+                match pattern {
+                    Some(p) => {
+                        return Some(PjFormat { kind: 2, text: p, has_field: has_field, field: field_name });
+                    },
+                    None => { return None; }
+                };
+            };
+            return None;
+        },
+        None => { return None; }
+    };
+}
+
+fn pj_artifact_provider_push(out: &Vec<PjArtifactProvider>, fields: &Vec<JsonTField>, artifact_id: Str) {
+    let provider: PjArtifactProvider = PjArtifactProvider {
+        id: artifact_id,
+        name: artifact_id,
+        capabilities: Vec::new(),
+        audiences: Vec::new(),
+        default_audience: pj_s("local"),
+        prompt: str_empty(),
+        has_read: false,
+    };
+    out.push(provider);
+    let idx: i64 = len(out) - 1;
+    match pj_fstr(fields, pj_s("name")) {
+        Some(n) => { out[idx].name = n; },
+        None => {}
+    };
+    pj_fstrings_fill(fields, pj_s("capabilities"), &out[idx].capabilities);
+    pj_fstrings_fill(fields, pj_s("audiences"), &out[idx].audiences);
+    match pj_fstr(fields, pj_s("defaultAudience")) {
+        Some(d) => { out[idx].default_audience = d; },
+        None => {}
+    };
+    match pj_fstr(fields, pj_s("prompt")) {
+        Some(p) => { out[idx].prompt = p; },
+        None => {}
+    };
+    out[idx].has_read = pj_fbool(fields, pj_s("hasRead"));
+}
+
+fn pj_artifact_provider_item(out: &Vec<PjArtifactProvider>, item: &JsonT) {
+    match item {
+        JsonT::JObject(fields) => {
+            match pj_fstr(&fields, pj_s("id")) {
+                Some(artifact_id) => { pj_artifact_provider_push(out, &fields, artifact_id); },
+                None => {}
+            };
+        },
+        _ => {}
+    };
+}
+
+fn pj_artifact_providers_fill_items(v: &JsonT, out: &Vec<PjArtifactProvider>) {
+    match v {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                pj_artifact_provider_item(out, &items[i]);
+                i = i + 1;
+            }
+        },
+        _ => {}
+    };
+}
+
+fn pj_artifact_providers_fill(result: &JsonT, out: &Vec<PjArtifactProvider>) {
+    match result {
+        JsonT::JObject(fields) => {
+            let idx: i64 = json_find_index(pj_s("artifactProviders"), &fields);
+            if idx >= 0 {
+                pj_artifact_providers_fill_items(&fields[idx].value, out);
+            };
+        },
+        _ => {}
+    };
+}
+
+fn pj_apply_artifact_reload(loaded: &PjLoaded, params: &JsonT) {
+    loaded.artifact_providers = Vec::new();
+    pj_artifact_providers_fill(params, &loaded.artifact_providers);
+    let def: Option<Str> = pj_string_field(pj_s("artifactDefault"), params);
+    match def {
+        Some(d) => {
+            loaded.has_artifact_default = true;
+            loaded.artifact_default = d;
+        },
+        None => {
+            loaded.has_artifact_default = false;
+            loaded.artifact_default = str_empty();
+        }
+    };
+}
+
+fn pj_callback_provider_push(out: &Vec<PjCallbackProvider>, fields: &Vec<JsonTField>, provider_id: Str) {
+    let provider: PjCallbackProvider = PjCallbackProvider {
+        id: provider_id,
+        has_name: false,
+        name: str_empty(),
+        has_init: false,
+        has_base: false,
+    };
+    out.push(provider);
+    let idx: i64 = len(out) - 1;
+    match pj_fstr(fields, pj_s("name")) {
+        Some(n) => {
+            out[idx].has_name = true;
+            out[idx].name = n;
+        },
+        None => {}
+    };
+    out[idx].has_init = pj_fbool(fields, pj_s("hasInit"));
+    out[idx].has_base = pj_fbool(fields, pj_s("hasBase"));
+}
+
+fn pj_callback_provider_item(out: &Vec<PjCallbackProvider>, item: &JsonT) {
+    match item {
+        JsonT::JObject(fields) => {
+            match pj_fstr(&fields, pj_s("id")) {
+                Some(provider_id) => { pj_callback_provider_push(out, &fields, provider_id); },
+                None => {}
+            };
+        },
+        _ => {}
+    };
+}
+
+fn pj_callback_providers_fill_items(v: &JsonT, out: &Vec<PjCallbackProvider>) {
+    match v {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                pj_callback_provider_item(out, &items[i]);
+                i = i + 1;
+            }
+        },
+        _ => {}
+    };
+}
+
+fn pj_callback_providers_fill(kind: Str, result: &JsonT, out: &Vec<PjCallbackProvider>) {
+    match result {
+        JsonT::JObject(fields) => {
+            let idx: i64 = json_find_index(pj_cat(kind, pj_s("Providers")), &fields);
+            if idx >= 0 {
+                pj_callback_providers_fill_items(&fields[idx].value, out);
+            };
+        },
+        _ => {}
+    };
+}
+
+fn pj_apply_callback_reload(loaded: &PjLoaded, kind: Str, params: &JsonT) {
+    let present: Option<JsonT> = json_find(pj_cat(kind, pj_s("Providers")), params);
+    match present {
+        None => { return; },
+        Some(_) => {}
+    };
+    if str_equal(kind, pj_s("vcs")) {
+        loaded.vcs_providers = Vec::new();
+        pj_callback_providers_fill(pj_s("vcs"), params, &loaded.vcs_providers);
+        let def: Option<Str> = pj_string_field(pj_s("vcsDefault"), params);
+        match def {
+            Some(d) => {
+                loaded.has_vcs_default = true;
+                loaded.vcs_default = d;
+            },
+            None => {
+                loaded.has_vcs_default = false;
+                loaded.vcs_default = str_empty();
+            }
+        };
+    } else {
+        loaded.worktree_providers = Vec::new();
+        pj_callback_providers_fill(pj_s("worktree"), params, &loaded.worktree_providers);
+        let def: Option<Str> = pj_string_field(pj_s("worktreeDefault"), params);
+        match def {
+            Some(d) => {
+                loaded.has_worktree_default = true;
+                loaded.worktree_default = d;
+            },
+            None => {
+                loaded.has_worktree_default = false;
+                loaded.worktree_default = str_empty();
+            }
+        };
+    };
+}
+
+fn pj_hook_push(out: &Vec<PjHook>, fields: &Vec<JsonTField>, domain: Str, name: Str) {
+    let hook: PjHook = PjHook { domain: domain, name: name, has_provider: false, provider: str_empty() };
+    out.push(hook);
+    let idx: i64 = len(out) - 1;
+    match pj_fstr(fields, pj_s("providerID")) {
+        Some(p) => {
+            out[idx].has_provider = true;
+            out[idx].provider = p;
+        },
+        None => {}
+    };
+}
+
+fn pj_hook_item(out: &Vec<PjHook>, item: &JsonT) {
+    match item {
+        JsonT::JObject(fields) => {
+            let domain: Option<Str> = pj_fstr(&fields, pj_s("domain"));
+            let name: Option<Str> = pj_fstr(&fields, pj_s("name"));
+            match domain {
+                Some(d) => {
+                    match name {
+                        Some(n) => {
+                            if pj_is_hook_point(d, n) {
+                                pj_hook_push(out, &fields, d, n);
+                            };
+                        },
+                        None => {}
+                    };
+                },
+                None => {}
+            };
+        },
+        _ => {}
+    };
+}
+
+fn pj_hooks_fill_items(v: &JsonT, out: &Vec<PjHook>) {
+    match v {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                pj_hook_item(out, &items[i]);
+                i = i + 1;
+            }
+        },
+        _ => {}
+    };
+}
+
+fn pj_hooks_fill(result: &JsonT, out: &Vec<PjHook>) {
+    match result {
+        JsonT::JObject(fields) => {
+            let idx: i64 = json_find_index(pj_s("hooks"), &fields);
+            if idx >= 0 {
+                pj_hooks_fill_items(&fields[idx].value, out);
+            };
+        },
+        _ => {}
+    };
+}
+
+fn pj_tool_empty(name: Str) -> PjTool {
+    return PjTool {
+        name: name,
+        description: str_empty(),
+        has_input: false,
+        input: JsonT::JNull,
+        has_async: false,
+        async_: false,
+        has_native: false,
+        native: JsonT::JNull,
+        has_freeform: false,
+        freeform: PjFormat { kind: 0, text: str_empty(), has_field: false, field: str_empty() },
+    };
+}
+
+fn pj_tool_fill_a(tool: &PjTool, fields: &Vec<JsonTField>) {
+    match pj_fstr(fields, pj_s("description")) {
+        Some(d) => { tool.description = d; },
+        None => {}
+    };
+    let input_idx: i64 = json_find_index(pj_s("input"), fields);
+    if input_idx >= 0 {
+        match fields[input_idx].value {
+            JsonT::JNull => {},
+            _ => {
+                tool.has_input = true;
+                tool.input = fields[input_idx].value;
+            }
+        };
+    };
+    let async_idx: i64 = json_find_index(pj_s("async"), fields);
+    if async_idx >= 0 {
+        match fields[async_idx].value {
+            JsonT::JBool(b) => {
+                tool.has_async = true;
+                tool.async_ = b;
+            },
+            _ => {}
+        };
+    };
+}
+
+fn pj_tool_freeform_value(tool: &PjTool, v: &JsonT) {
+    match v {
+        JsonT::JObject(ff_fields) => {
+            let f: Option<PjFormat> = pj_format_of_fields(&ff_fields);
+            match f {
+                Some(fmt) => {
+                    tool.has_freeform = true;
+                    tool.freeform = fmt;
+                },
+                None => {}
+            };
+        },
+        _ => {}
+    };
+}
+
+fn pj_tool_fill_b(tool: &PjTool, fields: &Vec<JsonTField>) {
+    let native_idx: i64 = json_find_index(pj_s("native"), fields);
+    if native_idx >= 0 {
+        match fields[native_idx].value {
+            JsonT::JObject(_) => {
+                tool.has_native = true;
+                tool.native = fields[native_idx].value;
+            },
+            _ => {}
+        };
+    };
+    let freeform_idx: i64 = json_find_index(pj_s("freeform"), fields);
+    if freeform_idx >= 0 {
+        pj_tool_freeform_value(tool, &fields[freeform_idx].value);
+    };
+}
+
+fn pj_tool_push(out: &Vec<PjTool>, fields: &Vec<JsonTField>, name: Str) {
+    out.push(pj_tool_empty(name));
+    let idx: i64 = len(out) - 1;
+    pj_tool_fill_a(&out[idx], fields);
+    pj_tool_fill_b(&out[idx], fields);
+}
+
+fn pj_tool_item(out: &Vec<PjTool>, item: &JsonT) {
+    match item {
+        JsonT::JObject(fields) => {
+            match pj_fstr(&fields, pj_s("name")) {
+                Some(name) => { pj_tool_push(out, &fields, name); },
+                None => {}
+            };
+        },
+        _ => {}
+    };
+}
+
+fn pj_tools_fill_items(v: &JsonT, out: &Vec<PjTool>) {
+    match v {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                pj_tool_item(out, &items[i]);
+                i = i + 1;
+            }
+        },
+        _ => {}
+    };
+}
+
+fn pj_tools_fill(result: &JsonT, out: &Vec<PjTool>) {
+    match result {
+        JsonT::JObject(fields) => {
+            let idx: i64 = json_find_index(pj_s("tools"), &fields);
+            if idx >= 0 {
+                pj_tools_fill_items(&fields[idx].value, out);
+            };
+        },
+        _ => {}
+    };
+}
+
+fn pj_command_push(out: &Vec<PjCommand>, fields: &Vec<JsonTField>, name: Str) {
+    let command: PjCommand = PjCommand { name: name, has_description: false, description: str_empty() };
+    out.push(command);
+    let idx: i64 = len(out) - 1;
+    match pj_fstr(fields, pj_s("description")) {
+        Some(d) => {
+            out[idx].has_description = true;
+            out[idx].description = d;
+        },
+        None => {}
+    };
+}
+
+fn pj_command_item(out: &Vec<PjCommand>, item: &JsonT) {
+    match item {
+        JsonT::JObject(fields) => {
+            match pj_fstr(&fields, pj_s("name")) {
+                Some(name) => { pj_command_push(out, &fields, name); },
+                None => {}
+            };
+        },
+        _ => {}
+    };
+}
+
+fn pj_commands_fill_items(v: &JsonT, out: &Vec<PjCommand>) {
+    match v {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                pj_command_item(out, &items[i]);
+                i = i + 1;
+            }
+        },
+        _ => {}
+    };
+}
+
+fn pj_commands_fill(result: &JsonT, out: &Vec<PjCommand>) {
+    match result {
+        JsonT::JObject(fields) => {
+            let idx: i64 = json_find_index(pj_s("commands"), &fields);
+            if idx >= 0 {
+                pj_commands_fill_items(&fields[idx].value, out);
+            };
+        },
+        _ => {}
+    };
+}
+
+fn pj_loaded_defaults(loaded: &PjLoaded, result: &JsonT) {
+    match pj_string_field(pj_s("artifactDefault"), result) {
+        Some(d) => {
+            loaded.has_artifact_default = true;
+            loaded.artifact_default = d;
+        },
+        None => {}
+    };
+    match pj_string_field(pj_s("vcsDefault"), result) {
+        Some(d) => {
+            loaded.has_vcs_default = true;
+            loaded.vcs_default = d;
+        },
+        None => {}
+    };
+    match pj_string_field(pj_s("worktreeDefault"), result) {
+        Some(d) => {
+            loaded.has_worktree_default = true;
+            loaded.worktree_default = d;
+        },
+        None => {}
+    };
+}
+
+fn pj_loaded_transforms(loaded: &PjLoaded, result: &JsonT) {
+    match json_find(pj_s("transforms"), result) {
+        Some(v) => { loaded.transforms = v; },
+        None => { loaded.transforms = pj_jobj(Vec::new()); }
+    };
+    match result {
+        JsonT::JObject(fields) => {
+            pj_fstrings_fill(&fields, pj_s("rpcs"), &loaded.rpcs);
+        },
+        _ => {}
+    };
+}
+
+fn pj_loaded_fill(loaded: &PjLoaded, id: Str, result: &JsonT) {
+    loaded.id = id;
+    pj_hooks_fill(result, &loaded.hooks);
+    pj_tools_fill(result, &loaded.tools);
+    pj_commands_fill(result, &loaded.commands);
+    pj_loaded_transforms(loaded, result);
+    pj_artifact_providers_fill(result, &loaded.artifact_providers);
+    pj_callback_providers_fill(pj_s("vcs"), result, &loaded.vcs_providers);
+    pj_callback_providers_fill(pj_s("worktree"), result, &loaded.worktree_providers);
+    pj_loaded_defaults(loaded, result);
+}
+
+fn pj_load(host: &PjHost, timeout_ms: i64, options: JsonT, location: JsonT, state: JsonT, path: Str, path_exists: bool, out: &PjLoaded) -> PjResUnit {
+    if !path_exists {
+        return PjResUnit { ok: false, err: pj_cat(pj_s("Plugin entrypoint not found: "), path) };
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    pj_push_str(&fields, pj_s("path"), path);
+    pj_push_field(&fields, pj_s("options"), options);
+    pj_push_field(&fields, pj_s("location"), location);
+    pj_push_field(&fields, pj_s("state"), state);
+    let r: PjResJson = pj_request(host, timeout_ms, pj_s("load"), pj_jobj(fields));
+    if !r.ok {
+        return PjResUnit { ok: false, err: r.err };
+    };
+    let id_field: Option<Str> = pj_string_field(pj_s("id"), &r.value);
+    match id_field {
+        Some(id) => {
+            pj_loaded_fill(out, id, &r.value);
+            return PjResUnit { ok: true, err: str_empty() };
+        },
+        None => {
+            return PjResUnit {
+                ok: false,
+                err: pj_s("Plugin must export a default definition with an id and an effect or setup function."),
+            };
+        }
+    };
+}
+
+// ---- method wrappers ----
+
+fn pj_trigger_hook(host: &PjHost, timeout_ms: i64, has_provider: bool, provider_id: Str, plugin_id: Str, domain: Str, name: Str, event: JsonT) -> PjResJson {
+    let provider: JsonT = JsonT::JNull;
+    if has_provider { provider = pj_jstr(provider_id); };
+    let fields: Vec<JsonTField> = Vec::new();
+    pj_push_str(&fields, pj_s("pluginID"), plugin_id);
+    pj_push_str(&fields, pj_s("domain"), domain);
+    pj_push_str(&fields, pj_s("name"), name);
+    pj_push_field(&fields, pj_s("providerID"), provider);
+    pj_push_field(&fields, pj_s("event"), event);
+    return pj_request(host, timeout_ms, pj_s("hook"), pj_jobj(fields));
+}
+
+fn pj_call_tool(host: &PjHost, timeout_ms: i64, context: JsonT, plugin_id: Str, name: Str, input: JsonT) -> PjResJson {
+    let fields: Vec<JsonTField> = Vec::new();
+    pj_push_str(&fields, pj_s("pluginID"), plugin_id);
+    pj_push_str(&fields, pj_s("name"), name);
+    pj_push_field(&fields, pj_s("input"), input);
+    pj_push_field(&fields, pj_s("context"), context);
+    return pj_request(host, timeout_ms, pj_s("tool"), pj_jobj(fields));
+}
+
+fn pj_command_execute(host: &PjHost, timeout_ms: i64, plugin_id: Str, name: Str, invocation: JsonT) -> PjResUnit {
+    let fields: Vec<JsonTField> = Vec::new();
+    pj_push_str(&fields, pj_s("pluginID"), plugin_id);
+    pj_push_str(&fields, pj_s("name"), name);
+    pj_push_field(&fields, pj_s("invocation"), invocation);
+    return pj_unit_of(pj_request(host, timeout_ms, pj_s("command_execute"), pj_jobj(fields)));
+}
+
+fn pj_artifact_call(host: &PjHost, timeout_ms: i64, plugin_id: Str, provider_id: Str, op: Str, input: JsonT) -> PjResJson {
+    let fields: Vec<JsonTField> = Vec::new();
+    pj_push_str(&fields, pj_s("pluginID"), plugin_id);
+    pj_push_str(&fields, pj_s("providerID"), provider_id);
+    pj_push_str(&fields, pj_s("op"), op);
+    pj_push_field(&fields, pj_s("input"), input);
+    return pj_request(host, timeout_ms, pj_s("artifact_call"), pj_jobj(fields));
+}
+
+fn pj_callback_call(host: &PjHost, kind: Str, has_timeout: bool, timeout_ms: i64, plugin_id: Str, provider_id: Str, op: Str, input: JsonT) -> PjResJson {
+    let t: i64 = 30000;
+    if has_timeout { t = timeout_ms; };
+    let abort: i64 = t - 50;
+    if abort < 1 { abort = 1; };
+    let fields: Vec<JsonTField> = Vec::new();
+    pj_push_str(&fields, pj_s("pluginID"), plugin_id);
+    pj_push_str(&fields, pj_s("providerID"), provider_id);
+    pj_push_str(&fields, pj_s("op"), op);
+    pj_push_field(&fields, pj_s("input"), input);
+    pj_push_num(&fields, pj_s("abortAfterMs"), abort);
+    return pj_request(host, t, pj_cat(kind, pj_s("_call")), pj_jobj(fields));
+}
+
+fn pj_vcs_call(host: &PjHost, has_timeout: bool, timeout_ms: i64, plugin_id: Str, provider_id: Str, op: Str, input: JsonT) -> PjResJson {
+    return pj_callback_call(host, pj_s("vcs"), has_timeout, timeout_ms, plugin_id, provider_id, op, input);
+}
+
+fn pj_worktree_call(host: &PjHost, has_timeout: bool, timeout_ms: i64, plugin_id: Str, provider_id: Str, op: Str, input: JsonT) -> PjResJson {
+    return pj_callback_call(host, pj_s("worktree"), has_timeout, timeout_ms, plugin_id, provider_id, op, input);
+}
+
+fn pj_dispose(host: &PjHost, timeout_ms: i64, plugin_id: Str) -> PjResUnit {
+    let fields: Vec<JsonTField> = Vec::new();
+    pj_push_str(&fields, pj_s("pluginID"), plugin_id);
+    return pj_unit_of(pj_request(host, timeout_ms, pj_s("dispose"), pj_jobj(fields)));
+}
+
+fn pj_ping(host: &PjHost, timeout_ms: i64) -> PjResUnit {
+    return pj_unit_of(pj_request(host, timeout_ms, pj_s("ping"), pj_jobj(Vec::new())));
+}
+
+struct PjResRpc {
+    ok: bool,
+    value: JsonT,
+    ftype: Str,
+    fmessage: Str,
+    has_data: bool,
+    data: JsonT,
+}
+
+fn pj_rpc_failure(ftype: Str, fmessage: Str, has_data: bool, data: JsonT) -> PjResRpc {
+    return PjResRpc {
+        ok: false,
+        value: JsonT::JNull,
+        ftype: ftype,
+        fmessage: fmessage,
+        has_data: has_data,
+        data: data,
+    };
+}
+
+fn pj_rpc_is_ok(result: &JsonT) -> bool {
+    let ok_field: Option<JsonT> = json_find(pj_s("ok"), result);
+    match ok_field {
+        Some(v) => {
+            return match v {
+                JsonT::JBool(b) => { b },
+                _ => { false }
+            };
+        },
+        None => { return false; }
+    };
+}
+
+fn pj_rpc_ok_result(result: &JsonT) -> PjResRpc {
+    let value: JsonT = JsonT::JNull;
+    match json_find(pj_s("result"), result) {
+        Some(v) => { value = v; },
+        None => {}
+    };
+    return PjResRpc {
+        ok: true,
+        value: value,
+        ftype: str_empty(),
+        fmessage: str_empty(),
+        has_data: false,
+        data: JsonT::JNull,
+    };
+}
+
+fn pj_rpc_failure_from(result: &JsonT) -> PjResRpc {
+    let failure: JsonT = pj_jobj(Vec::new());
+    match json_find(pj_s("failure"), result) {
+        Some(f) => { failure = f; },
+        None => {}
+    };
+    let ftype: Str = pj_s("rpc.internal");
+    match pj_string_field(pj_s("type"), &failure) {
+        Some(t) => { ftype = t; },
+        None => {}
+    };
+    let fmessage: Str = pj_s("RPC call failed");
+    match pj_string_field(pj_s("message"), &failure) {
+        Some(m) => { fmessage = m; },
+        None => {}
+    };
+    let has_data: bool = false;
+    let data: JsonT = JsonT::JNull;
+    match json_find(pj_s("data"), &failure) {
+        Some(d) => {
+            has_data = true;
+            data = d;
+        },
+        None => {}
+    };
+    return pj_rpc_failure(ftype, fmessage, has_data, data);
+}
+
+fn pj_rpc_call(host: &PjHost, timeout_ms: i64, rpc_id: Str, method_name: Str, input: JsonT) -> PjResRpc {
+    let fields: Vec<JsonTField> = Vec::new();
+    pj_push_str(&fields, pj_s("rpcID"), rpc_id);
+    pj_push_str(&fields, pj_s("method"), method_name);
+    pj_push_field(&fields, pj_s("input"), input);
+    let r: PjResJson = pj_request(host, timeout_ms, pj_s("rpc_call"), pj_jobj(fields));
+    if !r.ok {
+        return pj_rpc_failure(pj_s("rpc.internal"), r.err, false, JsonT::JNull);
+    };
+    if pj_rpc_is_ok(&r.value) {
+        return pj_rpc_ok_result(&r.value);
+    };
+    return pj_rpc_failure_from(&r.value);
+}
+
+fn pj_drain_events(host: &PjHost) -> Vec<JsonT> {
+    let events: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(host.events) {
+        events.push(host.events[i]);
+        i = i + 1;
+    }
+    host.events = Vec::new();
+    return events;
+}
+
+fn pj_emit_event(host: &PjHost, timeout_ms: i64, event: JsonT) -> PjResUnit {
+    let fields: Vec<JsonTField> = Vec::new();
+    pj_push_field(&fields, pj_s("event"), event);
+    return pj_unit_of(pj_request(host, timeout_ms, pj_s("emit_event"), pj_jobj(fields)));
+}
+
+// ---- spawn / shutdown / runtime ----
+
+fn pj_runtime_name() -> Str {
+    return pj_s("ocaml");
+}
+
+fn pj_new_str_vec() -> Vec<Str> {
+    return Vec::new();
+}
+
+fn pj_new_events() -> Vec<JsonT> {
+    return Vec::new();
+}
+
+fn pj_new_stash() -> Vec<PjStash> {
+    return Vec::new();
+}
+
+fn pj_new_steps() -> Vec<PjStep> {
+    return Vec::new();
+}
+
+fn pj_new_handlers() -> Vec<PjHandlerEntry> {
+    return Vec::new();
+}
+
+fn pj_transport_empty() -> PjTransport {
+    return PjTransport {
+        pid: 0,
+        steps: pj_new_steps(),
+        step_pos: 0,
+        outbound: pj_new_str_vec(),
+        child_exit: 0,
+        eof_seen: false,
+        program: str_empty(),
+        args: pj_new_str_vec(),
+    };
+}
+
+fn pj_host_setup_a(host: &PjHost, has_handler: bool, handler: Vec<PjHandlerEntry>, pid: i64, program: Str, args: Vec<Str>) {
+    host.has_handler = has_handler;
+    host.handler = handler;
+    host.transport.pid = pid;
+    host.transport.program = program;
+    host.transport.args = args;
+}
+
+fn pj_host_setup_b(host: &PjHost, steps: Vec<PjStep>, child_exit: i64) {
+    host.transport.steps = steps;
+    host.transport.child_exit = child_exit;
+}
+
+// spawn_program: fork failure is the injected fork_error
+// fact ("" = fork succeeded; the child exec outcome is
+// part of the scripted transport). On success the host
+// fact fields are installed into the caller's host.
+fn pj_spawn_program(host: &PjHost, has_handler: bool, handler: Vec<PjHandlerEntry>, program: Str, args: Vec<Str>, pid: i64, steps: Vec<PjStep>, child_exit: i64, fork_error: Str) -> PjResUnit {
+    if fork_error.len > 0 {
+        return PjResUnit { ok: false, err: fork_error };
+    };
+    pj_host_setup_a(host, has_handler, handler, pid, program, args);
+    pj_host_setup_b(host, steps, child_exit);
+    return PjResUnit { ok: true, err: str_empty() };
+}
+
+fn pj_spawn_ocaml(host: &PjHost, has_handler: bool, handler: Vec<PjHandlerEntry>, program: Str, pid: i64, steps: Vec<PjStep>, child_exit: i64, fork_error: Str) -> PjResUnit {
+    return pj_spawn_program(host, has_handler, handler, program, Vec::new(), pid, steps, child_exit, fork_error);
+}
+
+struct PjShutdown {
+    killed: bool,
+    already_closed: bool,
+}
+
+// shutdown: close stdin, wait up to the deadline, SIGKILL
+// a child that ignores EOF. killed/already_closed report
+// the observable outcome; eof_seen records a child that
+// exited on stdin EOF.
+fn pj_shutdown(host: &PjHost) -> PjShutdown {
+    if host.closed {
+        return PjShutdown { killed: false, already_closed: true };
+    };
+    host.closed = true;
+    let killed: bool = false;
+    if host.transport.child_exit == 2 {
+        killed = true;
+    } else if host.transport.child_exit == 0 {
+        host.transport.eof_seen = true;
+    };
+    return PjShutdown { killed: killed, already_closed: false };
+}

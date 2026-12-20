@@ -1,0 +1,4 @@
+[crate]
+name = "plugin_js"
+version = "0.1.0"
+entry = "src/plugin_js.sla"

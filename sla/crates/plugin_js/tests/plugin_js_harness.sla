@@ -1,0 +1,2207 @@
+// Differential harness for the plugin_js crate.
+// Mirrors plugin_js_oracle.ml line for line: same
+// scenarios, same canonical prints. The oracle runs the
+// real plugin_js.ml against scripted fake plugin
+// processes over real pipes; this harness scripts the
+// same transport outcomes as injected PjStep facts
+// (G192). Outbound frames are printed from the recorded
+// outbound log up to the count the fake plugin read.
+
+@import "../src/plugin_js.sla"
+
+// ---- small builders ----
+
+fn hs(s: string) -> Str {
+    return pj_s(s);
+}
+
+fn eobj() -> JsonT {
+    return pj_jobj(Vec::new());
+}
+
+fn jp(s: string) -> JsonT {
+    match jsonm_parse(pj_s(s)) {
+        Some(v) => { return v; },
+        None => { return JsonT::JNull; }
+    };
+}
+
+fn req(host: &PjHost, method_name: Str) -> PjResJson {
+    return pj_request(host, 30000, method_name, eobj());
+}
+
+fn reqt(host: &PjHost, timeout_ms: i64, method_name: Str) -> PjResJson {
+    return pj_request(host, timeout_ms, method_name, eobj());
+}
+
+fn dstep(chunk: Str) -> PjStep {
+    return pj_step_data(false, pj_new_str_vec(), true, false, chunk);
+}
+
+fn estep(chunks: Vec<Str>) -> PjStep {
+    return pj_step_data(true, chunks, true, true, str_empty());
+}
+
+fn chunks0() -> Vec<Str> {
+    return pj_new_str_vec();
+}
+
+fn chunks1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = pj_new_str_vec();
+    v.push(a);
+    return v;
+}
+
+fn chunks2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = pj_new_str_vec();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+// Byte-string builder for chunks carrying control bytes
+// (SLA literals have no \x escape).
+fn push_bytes(v: &Vec<u8>, s: Str) {
+    let i: u64 = 0;
+    while i < s.len {
+        v.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+}
+
+fn rep_n(s: Str, n: i64) -> Str {
+    let out: Str = str_empty();
+    let chunk: Str = s;
+    let m: i64 = n;
+    while m > 0 {
+        if m % 2 == 1 {
+            out = str_cat(out, chunk);
+        };
+        m = m / 2;
+        if m > 0 {
+            chunk = str_cat(chunk, chunk);
+        };
+    }
+    return out;
+}
+
+fn rep64k(s: string) -> Str {
+    return rep_n(pj_s(s), 65536);
+}
+
+fn deep_line(n: i64, id: i64) -> Str {
+    let out: Str = pj_cat3(hs("{\"id\":"), pj_i64_str(id), hs(",\"result\":"));
+    out = str_cat(out, rep_n(hs("["), n));
+    out = str_cat(out, rep_n(hs("]"), n));
+    return str_cat(out, hs("}\n"));
+}
+
+fn deepobj_line(n: i64, id: i64) -> Str {
+    let out: Str = pj_cat3(hs("{\"id\":"), pj_i64_str(id), hs(",\"result\":"));
+    out = str_cat(out, rep_n(hs("{\"a\":"), n));
+    out = str_cat(out, hs("1"));
+    out = str_cat(out, rep_n(hs("}"), n));
+    return str_cat(out, hs("}\n"));
+}
+
+// ---- canonical printing (mirrored in the oracle) ----
+
+fn cat_all(parts: &Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn join_sep(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 {
+            out = str_cat(out, sep);
+        };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pline(parts: Vec<Str>) {
+    str_println(cat_all(&parts));
+}
+
+fn esc(s: Str) -> Str {
+    let hexd: Str = hs("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 92 {
+            out.push(92 as u8);
+            out.push(92 as u8);
+        } else if b >= 32 && b < 127 {
+            out.push(b as u8);
+        } else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            out.push(str_byte(hexd, (b / 16) as u64) as u8);
+            out.push(str_byte(hexd, (b % 16) as u64) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn hash_str(s: Str) -> i64 {
+    let h: i64 = 5381;
+    let i: u64 = 0;
+    while i < s.len {
+        h = (h * 33 + str_byte(s, i)) % 1000000007;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn canon(s: Str) -> Str {
+    let n: i64 = s.len as i64;
+    if n <= 120 {
+        return esc(s);
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("len="));
+    parts.push(pj_i64_str(n));
+    parts.push(hs(" h="));
+    parts.push(pj_i64_str(hash_str(s)));
+    parts.push(hs(" head="));
+    parts.push(esc(str_sub(s, 0, 40)));
+    parts.push(hs(" tail="));
+    parts.push(esc(str_sub(s, (n - 40) as u64, 40)));
+    return cat_all(&parts);
+}
+
+fn jprint(j: &JsonT) -> Str {
+    return canon(pj_to_string(j));
+}
+
+fn opt_esc(has: bool, s: Str) -> Str {
+    if has {
+        return esc(s);
+    };
+    return hs("-");
+}
+
+fn opt_jprint(has: bool, j: &JsonT) -> Str {
+    if has {
+        return jprint(j);
+    };
+    return hs("-");
+}
+
+fn buf_hash(host: &PjHost) -> i64 {
+    let h: i64 = 5381;
+    let ci: i64 = 0;
+    while ci < len(host.buffer_chunks) {
+        let chunk: Str = host.buffer_chunks[ci];
+        let i: u64 = 0;
+        while i < chunk.len {
+            h = (h * 33 + str_byte(chunk, i)) % 1000000007;
+            i = i + 1;
+        }
+        ci = ci + 1;
+    }
+    return h;
+}
+
+fn buf_head40(host: &PjHost) -> Str {
+    let out: Str = str_empty();
+    let ci: i64 = 0;
+    while ci < len(host.buffer_chunks) && (out.len as i64) < 40 {
+        let chunk: Str = host.buffer_chunks[ci];
+        let need: i64 = 40 - (out.len as i64);
+        let clen: i64 = chunk.len as i64;
+        if clen <= need {
+            out = str_cat(out, chunk);
+        } else {
+            out = str_cat(out, str_sub(chunk, 0, need as u64));
+        };
+        ci = ci + 1;
+    }
+    return out;
+}
+
+fn buf_tail40(host: &PjHost) -> Str {
+    let pieces: Vec<Str> = Vec::new();
+    let remaining: i64 = 40;
+    let ci: i64 = len(host.buffer_chunks) - 1;
+    while ci >= 0 && remaining > 0 {
+        let chunk: Str = host.buffer_chunks[ci];
+        let clen: i64 = chunk.len as i64;
+        if clen <= remaining {
+            pieces.push(chunk);
+            remaining = remaining - clen;
+        } else {
+            pieces.push(str_sub(chunk, (clen - remaining) as u64, remaining as u64));
+            remaining = 0;
+        };
+        ci = ci - 1;
+    }
+    let out: Str = str_empty();
+    let i: i64 = len(pieces) - 1;
+    while i >= 0 {
+        out = str_cat(out, pieces[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+// canon of the chunked buffer without materializing it
+// (a 16 MiB buffer would churn the arena quadratically
+// through repeated concatenation).
+fn canon_buf(host: &PjHost) -> Str {
+    if host.buffer_len <= 120 {
+        return canon(buf_str(host));
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("len="));
+    parts.push(pj_i64_str(host.buffer_len));
+    parts.push(hs(" h="));
+    parts.push(pj_i64_str(buf_hash(host)));
+    parts.push(hs(" head="));
+    parts.push(esc(buf_head40(host)));
+    parts.push(hs(" tail="));
+    parts.push(esc(buf_tail40(host)));
+    return cat_all(&parts);
+}
+
+fn buf_str(host: &PjHost) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(host.buffer_chunks) {
+        out = str_cat(out, host.buffer_chunks[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn st(label: Str, host: &PjHost) {
+    let ids: Vec<Str> = Vec::new();
+    let i: i64 = len(host.stashed) - 1;
+    while i >= 0 {
+        ids.push(pj_i64_str(host.stashed[i].id));
+        i = i - 1;
+    }
+    let closed_s: Str = hs("0");
+    if host.closed {
+        closed_s = hs("1");
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("ST "));
+    parts.push(label);
+    parts.push(hs(" next="));
+    parts.push(pj_i64_str(host.next_id));
+    parts.push(hs(" closed="));
+    parts.push(closed_s);
+    parts.push(hs(" buf="));
+    parts.push(canon_buf(host));
+    parts.push(hs(" tail="));
+    parts.push(canon(host.stderr_tail));
+    parts.push(hs(" ev="));
+    parts.push(pj_i64_str(len(host.events)));
+    parts.push(hs(" stash=["));
+    parts.push(join_sep(&ids, hs(",")));
+    parts.push(hs("]"));
+    pline(parts);
+}
+
+fn rj(label: Str, r: &PjResJson) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("RJ "));
+    parts.push(label);
+    if r.ok {
+        parts.push(hs(" ok "));
+        parts.push(jprint(&r.value));
+    } else {
+        parts.push(hs(" err "));
+        parts.push(canon(r.err));
+    };
+    pline(parts);
+}
+
+fn ru(label: Str, r: &PjResUnit) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("RU "));
+    parts.push(label);
+    if r.ok {
+        parts.push(hs(" ok"));
+    } else {
+        parts.push(hs(" err "));
+        parts.push(canon(r.err));
+    };
+    pline(parts);
+}
+
+fn rr(label: Str, r: &PjResRpc) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("RR "));
+    parts.push(label);
+    if r.ok {
+        parts.push(hs(" ok "));
+        parts.push(jprint(&r.value));
+    } else {
+        parts.push(hs(" fail type="));
+        parts.push(esc(r.ftype));
+        parts.push(hs(" msg="));
+        parts.push(canon(r.fmessage));
+        parts.push(hs(" data="));
+        parts.push(opt_jprint(r.has_data, &r.data));
+    };
+    pline(parts);
+}
+
+fn ld_hooks(label: Str, l: &PjLoaded) {
+    let items: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(l.hooks) {
+        let h: PjHook = l.hooks[i];
+        let parts: Vec<Str> = Vec::new();
+        parts.push(esc(h.domain));
+        parts.push(hs("/"));
+        parts.push(esc(h.name));
+        parts.push(hs("/"));
+        parts.push(opt_esc(h.has_provider, h.provider));
+        items.push(cat_all(&parts));
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("LD "));
+    parts.push(label);
+    parts.push(hs(" hooks=["));
+    parts.push(join_sep(&items, hs(";")));
+    parts.push(hs("]"));
+    pline(parts);
+}
+
+fn ff_str(t: &PjTool) -> Str {
+    if !t.has_freeform {
+        return hs("-");
+    };
+    let kind_name: Str = hs("text");
+    if t.freeform.kind == 1 {
+        kind_name = hs("lark");
+    } else if t.freeform.kind == 2 {
+        kind_name = hs("regex");
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(kind_name);
+    parts.push(hs(":"));
+    parts.push(esc(t.freeform.text));
+    parts.push(hs(":"));
+    parts.push(opt_esc(t.freeform.has_field, t.freeform.field));
+    return cat_all(&parts);
+}
+
+fn ld_tools(label: Str, l: &PjLoaded) {
+    let items: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(l.tools) {
+        let t: PjTool = l.tools[i];
+        let async_s: Str = hs("-");
+        if t.has_async {
+            async_s = pj_bool_str(t.async_);
+        };
+        let parts: Vec<Str> = Vec::new();
+        parts.push(esc(t.name));
+        parts.push(hs("|"));
+        parts.push(esc(t.description));
+        parts.push(hs("|"));
+        parts.push(opt_jprint(t.has_input, &t.input));
+        parts.push(hs("|"));
+        parts.push(async_s);
+        parts.push(hs("|"));
+        parts.push(opt_jprint(t.has_native, &t.native));
+        parts.push(hs("|"));
+        parts.push(ff_str(&t));
+        items.push(cat_all(&parts));
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("LD "));
+    parts.push(label);
+    parts.push(hs(" tools=["));
+    parts.push(join_sep(&items, hs(";")));
+    parts.push(hs("]"));
+    pline(parts);
+}
+
+fn ld_mid(label: Str, l: &PjLoaded) {
+    let rpcs: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(l.rpcs) {
+        rpcs.push(esc(l.rpcs[i]));
+        i = i + 1;
+    }
+    let cmds: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(l.commands) {
+        let c: PjCommand = l.commands[i];
+        let parts: Vec<Str> = Vec::new();
+        parts.push(esc(c.name));
+        parts.push(hs("|"));
+        parts.push(opt_esc(c.has_description, c.description));
+        cmds.push(cat_all(&parts));
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("LD "));
+    parts.push(label);
+    parts.push(hs(" rpcs=["));
+    parts.push(join_sep(&rpcs, hs(",")));
+    parts.push(hs("] commands=["));
+    parts.push(join_sep(&cmds, hs(";")));
+    parts.push(hs("] transforms="));
+    parts.push(jprint(&l.transforms));
+    pline(parts);
+}
+
+fn esc_join(items: &Vec<Str>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        parts.push(esc(items[i]));
+        i = i + 1;
+    }
+    return join_sep(&parts, hs(","));
+}
+
+fn ld_art(label: Str, l: &PjLoaded) {
+    let items: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(l.artifact_providers) {
+        let p: PjArtifactProvider = l.artifact_providers[i];
+        let parts: Vec<Str> = Vec::new();
+        parts.push(esc(p.id));
+        parts.push(hs("|"));
+        parts.push(esc(p.name));
+        parts.push(hs("|"));
+        parts.push(esc_join(&p.capabilities));
+        parts.push(hs("|"));
+        parts.push(esc_join(&p.audiences));
+        parts.push(hs("|"));
+        parts.push(esc(p.default_audience));
+        parts.push(hs("|"));
+        parts.push(esc(p.prompt));
+        parts.push(hs("|"));
+        parts.push(pj_bool_str(p.has_read));
+        items.push(cat_all(&parts));
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("LD "));
+    parts.push(label);
+    parts.push(hs(" art=["));
+    parts.push(join_sep(&items, hs(";")));
+    parts.push(hs("] artdef="));
+    parts.push(opt_esc(l.has_artifact_default, l.artifact_default));
+    pline(parts);
+}
+
+fn cb_items(providers: &Vec<PjCallbackProvider>) -> Str {
+    let items: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(providers) {
+        let p: PjCallbackProvider = providers[i];
+        let parts: Vec<Str> = Vec::new();
+        parts.push(esc(p.id));
+        parts.push(hs("|"));
+        parts.push(opt_esc(p.has_name, p.name));
+        parts.push(hs("|"));
+        parts.push(pj_bool_str(p.has_init));
+        parts.push(hs("|"));
+        parts.push(pj_bool_str(p.has_base));
+        items.push(cat_all(&parts));
+        i = i + 1;
+    }
+    return join_sep(&items, hs(";"));
+}
+
+fn ld_tail(label: Str, l: &PjLoaded) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("LD "));
+    parts.push(label);
+    parts.push(hs(" vcs=["));
+    parts.push(cb_items(&l.vcs_providers));
+    parts.push(hs("] vcsdef="));
+    parts.push(opt_esc(l.has_vcs_default, l.vcs_default));
+    parts.push(hs(" wt=["));
+    parts.push(cb_items(&l.worktree_providers));
+    parts.push(hs("] wtdef="));
+    parts.push(opt_esc(l.has_worktree_default, l.worktree_default));
+    pline(parts);
+}
+
+fn ld(label: Str, l: &PjLoaded) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("LD "));
+    parts.push(label);
+    parts.push(hs(" id="));
+    parts.push(esc(l.id));
+    pline(parts);
+    ld_hooks(label, l);
+    ld_tools(label, l);
+    ld_mid(label, l);
+    ld_art(label, l);
+    ld_tail(label, l);
+}
+
+fn ld_or_err(label: Str, r: &PjResUnit, l: &PjLoaded) {
+    if r.ok {
+        ld(label, l);
+    } else {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(hs("LD "));
+        parts.push(label);
+        parts.push(hs(" err "));
+        parts.push(canon(r.err));
+        pline(parts);
+    };
+}
+
+fn ev(label: Str, host: &PjHost) {
+    let events: Vec<JsonT> = pj_drain_events(host);
+    let i: i64 = 0;
+    while i < len(events) {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(hs("EV "));
+        parts.push(label);
+        parts.push(hs(" "));
+        parts.push(pj_i64_str(i));
+        parts.push(hs(" "));
+        parts.push(jprint(&events[i]));
+        pline(parts);
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("EV "));
+    parts.push(label);
+    parts.push(hs(" count="));
+    parts.push(pj_i64_str(len(events)));
+    pline(parts);
+}
+
+fn print_w(label: Str, host: &PjHost, consumed: i64) {
+    let i: i64 = 0;
+    while i < consumed {
+        let frame: Str = host.transport.outbound[i];
+        let body: Str = str_sub(frame, 0, frame.len - 1);
+        let parts: Vec<Str> = Vec::new();
+        parts.push(hs("W "));
+        parts.push(label);
+        parts.push(hs(" "));
+        parts.push(pj_i64_str(i));
+        parts.push(hs(" "));
+        parts.push(canon(body));
+        pline(parts);
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("W "));
+    parts.push(label);
+    parts.push(hs(" count="));
+    parts.push(pj_i64_str(consumed));
+    pline(parts);
+}
+
+fn do_shutdown(label: Str, host: &PjHost, consumed: i64) {
+    let sd: PjShutdown = pj_shutdown(host);
+    let bucket: Str = hs("fast");
+    if sd.already_closed {
+        bucket = hs("noop");
+    } else if sd.killed {
+        bucket = hs("killed");
+    };
+    let eofm: Str = hs("0");
+    if host.transport.eof_seen {
+        eofm = hs("1");
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("SD "));
+    parts.push(label);
+    parts.push(hs(" "));
+    parts.push(bucket);
+    parts.push(hs(" eofm="));
+    parts.push(eofm);
+    pline(parts);
+    st(label, host);
+    print_w(label, host, consumed);
+}
+
+fn spawn_print(label: Str, host: &PjHost) {
+    let args_s: Str = host.transport.program;
+    let i: i64 = 0;
+    while i < len(host.transport.args) {
+        args_s = pj_cat3(args_s, hs(","), host.transport.args[i]);
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("SP "));
+    parts.push(label);
+    parts.push(hs(" ok pid>0 args="));
+    parts.push(args_s);
+    pline(parts);
+}
+
+fn spawn_scen(host: &PjHost, label: Str, has_handler: bool, handler: Vec<PjHandlerEntry>, steps: Vec<PjStep>, child_exit: i64) {
+    let args: Vec<Str> = pj_new_str_vec();
+    args.push(pj_cat3(hs("scen_"), label, hs(".txt")));
+    args.push(pj_cat3(hs("recv_"), label, hs(".log")));
+    let r: PjResUnit = pj_spawn_program(host, has_handler, handler, hs("fake_plugin"), args, 4242, steps, child_exit, str_empty());
+    if r.ok {
+        spawn_print(label, host);
+    } else {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(hs("SP "));
+        parts.push(label);
+        parts.push(hs(" err "));
+        parts.push(canon(r.err));
+        pline(parts);
+    };
+}
+
+// ---- handler tables (mirrored in the oracle) ----
+
+fn push_h_storage(t: &Vec<PjHandlerEntry>) {
+    t.push(pj_handler_ok(hs("storage.get"), jp("{\"v\":42}")));
+}
+
+fn push_h_echo(t: &Vec<PjHandlerEntry>) {
+    t.push(pj_handler_echo(hs("echo")));
+}
+
+fn push_h_agent(t: &Vec<PjHandlerEntry>) {
+    t.push(pj_handler_err(hs("agent.list"), hs("no agents")));
+}
+
+fn push_h_boom(t: &Vec<PjHandlerEntry>) {
+    t.push(pj_handler_err(hs("boom"), str_empty()));
+}
+
+fn push_h_outer(t: &Vec<PjHandlerEntry>) {
+    t.push(pj_handler_nested(hs("outer"), hs("inner"), jp("{\"n\":1}"), 0, JsonT::JNull, str_empty()));
+}
+
+fn push_h_outer2(t: &Vec<PjHandlerEntry>) {
+    t.push(pj_handler_nested(hs("outer2"), hs("inner"), jp("{\"n\":2}"), 1, pj_jstr(hs("fixed")), str_empty()));
+}
+
+fn push_h_outer3(t: &Vec<PjHandlerEntry>) {
+    t.push(pj_handler_nested(hs("outer3"), hs("inner"), jp("{\"n\":3}"), 2, JsonT::JNull, hs("fixed-err")));
+}
+
+fn std_handlers() -> Vec<PjHandlerEntry> {
+    let t: Vec<PjHandlerEntry> = pj_new_handlers();
+    push_h_storage(&t);
+    push_h_echo(&t);
+    push_h_agent(&t);
+    push_h_boom(&t);
+    return t;
+}
+
+fn nested_handlers() -> Vec<PjHandlerEntry> {
+    let t: Vec<PjHandlerEntry> = pj_new_handlers();
+    push_h_storage(&t);
+    push_h_echo(&t);
+    push_h_agent(&t);
+    push_h_outer(&t);
+    push_h_outer2(&t);
+    push_h_outer3(&t);
+    return t;
+}
+
+// ---- scenarios ----
+
+fn steps_s01() -> Vec<PjStep> {
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"id\":1,\"result\":{}}\n")));
+    steps.push(dstep(hs("{\"id\":2,\"result\":{\"echo\":[true,null]}}\n")));
+    steps.push(dstep(hs("{\"id\":3}\n")));
+    steps.push(dstep(hs("{\"id\":4,\"error\":\"boom\"}\n")));
+    steps.push(dstep(hs("{\"id\":5,\"error\":42,\"result\":\"r\"}\n")));
+    steps.push(dstep(hs("{\"id\":6,\"error\":\"\"}\n")));
+    return steps;
+}
+
+fn s01() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S01"), false, pj_new_handlers(), steps_s01(), 0);
+    let r1: PjResUnit = pj_ping(&host, 30000);
+    ru(hs("S01.1"), &r1);
+    st(hs("S01.1"), &host);
+    let r2: PjResJson = pj_request(&host, 30000, hs("custom"), jp("{\"a\":[1,2.5,\"x\"],\"b\":null}"));
+    rj(hs("S01.2"), &r2);
+    let r3: PjResJson = req(&host, hs("noresult"));
+    rj(hs("S01.3"), &r3);
+    let r4: PjResJson = req(&host, hs("errstr"));
+    rj(hs("S01.4"), &r4);
+    let r5: PjResJson = req(&host, hs("errnum"));
+    rj(hs("S01.5"), &r5);
+    let r6: PjResJson = req(&host, hs("errempty"));
+    rj(hs("S01.6"), &r6);
+    st(hs("S01.6"), &host);
+    do_shutdown(hs("S01"), &host, 6);
+}
+
+fn steps_s02() -> Vec<PjStep> {
+    let chunk: Str = hs("not json\n\n{}\n[1,2]\n42\n\"str\"\nnull\n{\"id\":null,\"result\":\"x\"}\n{\"id\":true,\"result\":\"x\"}\n{\"id\":\"1\",\"result\":\"x\"}\n{\"id\":1.5,\"result\":\"x\"}\n{\"id\":-5,\"result\":\"neg\"}\n");
+    chunk = str_cat(chunk, hs("{\"id\":1e2,\"result\":\"hundred\"}\n{\"id\":9007199254740993,\"result\":\"big\"}\n{\"id\":9007199254740991,\"result\":\"maxsafe\"}\n{\"id\":4503599627370496.5,\"result\":\"half\"}\n{\"id\":4503599627370497.5,\"result\":\"half2\"}\n"));
+    chunk = str_cat(chunk, hs("{\"id\":9007199254740991.5,\"result\":\"edge\"}\n{\"id\":0.5,\"result\":\"frac\"}\n{\"id\":1e-999,\"result\":\"tiny\"}\n{\"id\":5e-324,\"result\":\"sub\"}\n{\"id\":-4503599627370496.5,\"result\":\"neghalf\"}\n{\"id\":1.0,\"result\":\"one\"}\n"));
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(chunk));
+    steps.push(dstep(hs("{\"id\":2,\"result\":\"two\"}\n")));
+    return steps;
+}
+
+fn s02() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S02"), false, pj_new_handlers(), steps_s02(), 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S02.1"), &r1);
+    st(hs("S02.1"), &host);
+    let r2: PjResJson = req(&host, hs("m2"));
+    rj(hs("S02.2"), &r2);
+    st(hs("S02.2"), &host);
+    do_shutdown(hs("S02"), &host, 2);
+}
+
+fn s03() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"id\":3,\"result\":\"three-a\"}\n{\"id\":3,\"result\":\"three-b\"}\n{\"id\":2,\"result\":\"two\"}\n{\"id\":1,\"result\":\"one\"}\n")));
+    steps.push(dstep(hs("{\"id\":4,\"result\":\"four\"}\n")));
+    spawn_scen(&host, hs("S03"), false, pj_new_handlers(), steps, 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S03.1"), &r1);
+    st(hs("S03.1"), &host);
+    let r2: PjResJson = req(&host, hs("m"));
+    rj(hs("S03.2"), &r2);
+    st(hs("S03.2"), &host);
+    let r3: PjResJson = req(&host, hs("m"));
+    rj(hs("S03.3"), &r3);
+    st(hs("S03.3"), &host);
+    let r4: PjResJson = req(&host, hs("m"));
+    rj(hs("S03.4"), &r4);
+    st(hs("S03.4"), &host);
+    do_shutdown(hs("S03"), &host, 4);
+}
+
+fn s04() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"event\":\"started\"}\n{\"event\":null}\n{\"event\":{\"x\":1},\"id\":1,\"result\":\"no\"}\n{\"reverse_id\":\"r9\",\"event\":\"rev-ev\"}\n{\"id\":1,\"result\":\"done\"}\n")));
+    steps.push(dstep(hs("{\"id\":2,\"result\":2}\n")));
+    spawn_scen(&host, hs("S04"), false, pj_new_handlers(), steps, 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S04.1"), &r1);
+    st(hs("S04.1"), &host);
+    ev(hs("S04.1"), &host);
+    ev(hs("S04.2"), &host);
+    let r3: PjResJson = req(&host, hs("m"));
+    rj(hs("S04.3"), &r3);
+    do_shutdown(hs("S04"), &host, 2);
+}
+
+fn push_steps_s05a(steps: &Vec<PjStep>) {
+    steps.push(dstep(hs("{\"reverse_id\":\"r1\",\"method\":\"storage.get\",\"params\":{\"k\":\"a\"}}\n{\"id\":1,\"result\":\"ok1\"}\n")));
+    steps.push(dstep(hs("{\"reverseId\":7,\"method\":\"echo\",\"params\":[1,2]}\n{\"id\":2,\"result\":\"ok2\"}\n")));
+    steps.push(dstep(hs("{\"reverse_id\":null,\"method\":\"echo\"}\n{\"id\":3,\"result\":\"ok3\"}\n")));
+    steps.push(dstep(hs("{\"reverse_id\":{\"x\":1},\"method\":\"agent.list\",\"params\":{}}\n{\"id\":4,\"result\":\"ok4\"}\n")));
+    steps.push(dstep(hs("{\"reverse_id\":\"r5\",\"method\":\"unknown.m\",\"params\":{}}\n{\"id\":5,\"result\":\"ok5\"}\n")));
+}
+
+fn push_steps_s05b(steps: &Vec<PjStep>) {
+    steps.push(dstep(hs("{\"reverse_id\":\"r6\"}\n{\"method\":\"echo\",\"params\":{}}\n{\"reverse_id\":\"r6\",\"method\":42}\n{\"id\":6,\"result\":\"ok6\"}\n")));
+    steps.push(dstep(hs("{\"reverseId\":\"camel\",\"reverse_id\":\"snake\",\"method\":\"echo\",\"params\":1}\n{\"id\":7,\"result\":\"ok7\"}\n")));
+    steps.push(dstep(hs("{\"reverse_id\":\"r8\",\"method\":\"echo\",\"params\":\"p\",\"event\":\"e\"}\n{\"id\":8,\"result\":\"ok8\"}\n")));
+    steps.push(dstep(hs("{\"reverse_id\":\"r9\",\"method\":\"boom\",\"params\":{}}\n{\"id\":9,\"result\":\"ok9\"}\n")));
+}
+
+fn steps_s05() -> Vec<PjStep> {
+    let steps: Vec<PjStep> = pj_new_steps();
+    push_steps_s05a(&steps);
+    push_steps_s05b(&steps);
+    return steps;
+}
+
+fn s05() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S05"), true, std_handlers(), steps_s05(), 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S05.1"), &r1);
+    let r2: PjResJson = req(&host, hs("m"));
+    rj(hs("S05.2"), &r2);
+    let r3: PjResJson = req(&host, hs("m"));
+    rj(hs("S05.3"), &r3);
+    let r4: PjResJson = req(&host, hs("m"));
+    rj(hs("S05.4"), &r4);
+    let r5: PjResJson = req(&host, hs("m"));
+    rj(hs("S05.5"), &r5);
+    let r6: PjResJson = req(&host, hs("m"));
+    rj(hs("S05.6"), &r6);
+    let r7: PjResJson = req(&host, hs("m"));
+    rj(hs("S05.7"), &r7);
+    let r8: PjResJson = req(&host, hs("m"));
+    rj(hs("S05.8"), &r8);
+    ev(hs("S05.8"), &host);
+    let r9: PjResJson = req(&host, hs("m"));
+    rj(hs("S05.9"), &r9);
+    st(hs("S05.9"), &host);
+    do_shutdown(hs("S05"), &host, 17);
+}
+
+fn s06() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"reverseId\":\"c1\",\"method\":\"storage.get\",\"params\":{}}\n{\"id\":1,\"result\":\"x\"}\n")));
+    steps.push(dstep(hs("{\"reverse_id\":9,\"method\":\"\"}\n{\"id\":2,\"result\":\"y\"}\n")));
+    spawn_scen(&host, hs("S06"), false, pj_new_handlers(), steps, 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S06.1"), &r1);
+    let r2: PjResJson = req(&host, hs("m"));
+    rj(hs("S06.2"), &r2);
+    do_shutdown(hs("S06"), &host, 4);
+}
+
+fn s06b() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"reverse_id\":\"gone\",\"method\":\"echo\",\"params\":1}\n")));
+    steps.push(estep(chunks0()));
+    spawn_scen(&host, hs("S06b"), true, std_handlers(), steps, 1);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S06b.1"), &r1);
+    st(hs("S06b.1"), &host);
+    do_shutdown(hs("S06b"), &host, 1);
+}
+
+fn steps_s07() -> Vec<PjStep> {
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"reverse_id\":\"a\",\"method\":\"outer\",\"params\":{}}\n{\"id\":2,\"result\":\"in1\"}\n{\"id\":1,\"result\":\"out1\"}\n")));
+    steps.push(dstep(hs("{\"reverse_id\":\"b\",\"method\":\"outer\",\"params\":{}}\n{\"id\":3,\"result\":\"out2\"}\n{\"id\":4,\"result\":\"in2\"}\n")));
+    steps.push(dstep(hs("{\"reverse_id\":\"c\",\"method\":\"outer2\",\"params\":{}}\n{\"id\":6,\"result\":\"ignored\"}\n{\"id\":5,\"result\":\"out3\"}\n")));
+    steps.push(dstep(hs("{\"reverse_id\":\"d\",\"method\":\"outer3\",\"params\":{}}\n{\"id\":8,\"result\":\"z\"}\n{\"id\":7,\"result\":\"out4\"}\n")));
+    steps.push(dstep(hs("{\"reverse_id\":\"e\",\"method\":\"outer\",\"params\":{}}\n{\"id\":10,\"error\":\"inner boom\"}\n{\"id\":9,\"result\":\"out5\"}\n")));
+    return steps;
+}
+
+fn s07() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S07"), true, nested_handlers(), steps_s07(), 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S07.1"), &r1);
+    st(hs("S07.1"), &host);
+    let r2: PjResJson = req(&host, hs("m"));
+    rj(hs("S07.2"), &r2);
+    st(hs("S07.2"), &host);
+    let r3: PjResJson = req(&host, hs("m"));
+    rj(hs("S07.3"), &r3);
+    let r4: PjResJson = req(&host, hs("m"));
+    rj(hs("S07.4"), &r4);
+    let r5: PjResJson = req(&host, hs("m"));
+    rj(hs("S07.5"), &r5);
+    st(hs("S07.5"), &host);
+    do_shutdown(hs("S07"), &host, 15);
+}
+
+fn s08() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(pj_step_timeout());
+    steps.push(dstep(hs("{\"id\":1,\"result\":\"late\"}\n{\"id\":2,\"result\":\"two\"}\n")));
+    steps.push(pj_step_timeout());
+    spawn_scen(&host, hs("S08"), false, pj_new_handlers(), steps, 0);
+    let r1: PjResJson = reqt(&host, 200, hs("m"));
+    rj(hs("S08.1"), &r1);
+    st(hs("S08.1"), &host);
+    let r2: PjResJson = reqt(&host, 5000, hs("m"));
+    rj(hs("S08.2"), &r2);
+    st(hs("S08.2"), &host);
+    let r3: PjResJson = reqt(&host, 200, hs("m"));
+    rj(hs("S08.3"), &r3);
+    st(hs("S08.3"), &host);
+    do_shutdown(hs("S08"), &host, 3);
+}
+
+fn s09() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"id\":1,\"result\":\"one\"}\n{\"id\":2,\"result\":\"two\"}\n")));
+    steps.push(dstep(hs("{\"id\":3,\"result\":\"three\"}\n{\"id\":4,\"result\":\"four\"}\n")));
+    spawn_scen(&host, hs("S09"), false, pj_new_handlers(), steps, 0);
+    let r1: PjResJson = reqt(&host, 5000, hs("m"));
+    rj(hs("S09.1"), &r1);
+    st(hs("S09.1"), &host);
+    let r2: PjResJson = reqt(&host, 0, hs("m"));
+    rj(hs("S09.2"), &r2);
+    st(hs("S09.2"), &host);
+    let r3: PjResJson = reqt(&host, 0, hs("m"));
+    rj(hs("S09.3"), &r3);
+    st(hs("S09.3"), &host);
+    let r4: PjResJson = reqt(&host, 5000, hs("m"));
+    rj(hs("S09.4"), &r4);
+    st(hs("S09.4"), &host);
+    do_shutdown(hs("S09"), &host, 4);
+}
+
+fn s10a() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(estep(chunks1(hs("boom line\n"))));
+    spawn_scen(&host, hs("S10a"), false, pj_new_handlers(), steps, 1);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S10a.1"), &r1);
+    st(hs("S10a.1"), &host);
+    do_shutdown(hs("S10a"), &host, 1);
+}
+
+fn s10b() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let b: Vec<u8> = Vec::new();
+    b.push(11 as u8);
+    b.push(12 as u8);
+    push_bytes(&b, hs("  hi "));
+    b.push(12 as u8);
+    b.push(11 as u8);
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(estep(chunks1(str_from_vec(b))));
+    spawn_scen(&host, hs("S10b"), false, pj_new_handlers(), steps, 1);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S10b.1"), &r1);
+    st(hs("S10b.1"), &host);
+    do_shutdown(hs("S10b"), &host, 1);
+}
+
+fn s10c() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let b: Vec<u8> = Vec::new();
+    push_bytes(&b, hs(" "));
+    b.push(9 as u8);
+    b.push(13 as u8);
+    b.push(10 as u8);
+    b.push(12 as u8);
+    push_bytes(&b, hs("  hi there  "));
+    b.push(12 as u8);
+    b.push(13 as u8);
+    b.push(10 as u8);
+    b.push(9 as u8);
+    push_bytes(&b, hs(" "));
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(estep(chunks1(str_from_vec(b))));
+    spawn_scen(&host, hs("S10c"), false, pj_new_handlers(), steps, 1);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S10c.1"), &r1);
+    st(hs("S10c.1"), &host);
+    do_shutdown(hs("S10c"), &host, 1);
+}
+
+fn s10d() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"id\":1,\"res")));
+    steps.push(estep(chunks0()));
+    spawn_scen(&host, hs("S10d"), false, pj_new_handlers(), steps, 1);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S10d.1"), &r1);
+    st(hs("S10d.1"), &host);
+    do_shutdown(hs("S10d"), &host, 1);
+}
+
+fn s10e() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(estep(chunks0()));
+    spawn_scen(&host, hs("S10e"), false, pj_new_handlers(), steps, 1);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S10e.1"), &r1);
+    st(hs("S10e.1"), &host);
+    do_shutdown(hs("S10e"), &host, 0);
+}
+
+fn s10f() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(estep(chunks2(hs("first\n"), hs("second\n"))));
+    spawn_scen(&host, hs("S10f"), false, pj_new_handlers(), steps, 1);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S10f.1"), &r1);
+    st(hs("S10f.1"), &host);
+    do_shutdown(hs("S10f"), &host, 1);
+}
+
+fn steps_s11() -> Vec<PjStep> {
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(pj_step_data(true, chunks2(rep_n(hs("a"), 1500), hs("END\n")), true, false, hs("{\"id\":1,\"result\":1}\n")));
+    steps.push(pj_step_data(true, chunks1(rep_n(hs("b"), 600)), true, false, hs("{\"id\":2,\"result\":2}\n")));
+    steps.push(pj_step_data(true, chunks1(hs("early\n")), false, false, str_empty()));
+    steps.push(dstep(hs("{\"id\":3,\"result\":3}\n")));
+    steps.push(pj_step_data(true, chunks1(rep_n(hs("c"), 9000)), true, false, hs("{\"id\":4,\"result\":4}\n")));
+    return steps;
+}
+
+fn s11() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S11"), false, pj_new_handlers(), steps_s11(), 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S11.1"), &r1);
+    st(hs("S11.1"), &host);
+    let r2: PjResJson = req(&host, hs("m"));
+    rj(hs("S11.2"), &r2);
+    st(hs("S11.2"), &host);
+    let r3: PjResJson = req(&host, hs("m"));
+    rj(hs("S11.3"), &r3);
+    st(hs("S11.3"), &host);
+    let r4: PjResJson = req(&host, hs("m"));
+    rj(hs("S11.4"), &r4);
+    st(hs("S11.4"), &host);
+    do_shutdown(hs("S11"), &host, 4);
+}
+
+fn steps_s12() -> Vec<PjStep> {
+    let bom: Vec<u8> = Vec::new();
+    bom.push(239 as u8);
+    bom.push(187 as u8);
+    bom.push(191 as u8);
+    push_bytes(&bom, hs("{\"id\":5,\"result\":\"bom\"}\n"));
+    let ctrl: Vec<u8> = Vec::new();
+    push_bytes(&ctrl, hs("{\"id\":6,\"result\":\"a"));
+    ctrl.push(1 as u8);
+    push_bytes(&ctrl, hs("b\"}\n{\"id\":6,\"result\":\"clean\"}\n"));
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"id\":1,\"res")));
+    steps.push(dstep(hs("ult\":\"split\"}\n")));
+    steps.push(dstep(hs("{\"id\":2,\"result\":\"a\"}\n{\"id\":3,\"res")));
+    steps.push(dstep(hs("ult\":\"b\"}\n")));
+    steps.push(dstep(hs("  {\"id\":4,/*c*/\"result\":\"jsonc\",}\r\n")));
+    steps.push(dstep(str_from_vec(bom)));
+    steps.push(dstep(str_from_vec(ctrl)));
+    return steps;
+}
+
+fn s12() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S12"), false, pj_new_handlers(), steps_s12(), 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S12.1"), &r1);
+    st(hs("S12.1"), &host);
+    let r2: PjResJson = req(&host, hs("m"));
+    rj(hs("S12.2"), &r2);
+    st(hs("S12.2"), &host);
+    let r3: PjResJson = req(&host, hs("m"));
+    rj(hs("S12.3"), &r3);
+    st(hs("S12.3"), &host);
+    let r4: PjResJson = req(&host, hs("m"));
+    rj(hs("S12.4"), &r4);
+    let r5: PjResJson = req(&host, hs("m"));
+    rj(hs("S12.5"), &r5);
+    let r6: PjResJson = req(&host, hs("m"));
+    rj(hs("S12.6"), &r6);
+    st(hs("S12.6"), &host);
+    do_shutdown(hs("S12"), &host, 6);
+}
+
+fn big_steps(c: string, tail_chunk: Str) -> Vec<PjStep> {
+    let steps: Vec<PjStep> = pj_new_steps();
+    let chunk: Str = rep64k(c);
+    let i: i64 = 0;
+    while i < 256 {
+        steps.push(dstep(chunk));
+        i = i + 1;
+    }
+    steps.push(dstep(tail_chunk));
+    return steps;
+}
+
+fn s13a() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S13a"), false, pj_new_handlers(), big_steps("y", hs("\n{\"id\":1,\"result\":\"after\"}\n")), 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S13a.1"), &r1);
+    st(hs("S13a.1"), &host);
+    do_shutdown(hs("S13a"), &host, 1);
+}
+
+fn s13b() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S13b"), false, pj_new_handlers(), big_steps("x", hs("x")), 1);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S13b.1"), &r1);
+    st(hs("S13b.1"), &host);
+    do_shutdown(hs("S13b"), &host, 1);
+}
+
+fn s13c() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S13c"), false, pj_new_handlers(), big_steps("z", hs("z\n{\"id\":1,\"result\":\"bigline\"}\n")), 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S13c.1"), &r1);
+    st(hs("S13c.1"), &host);
+    do_shutdown(hs("S13c"), &host, 1);
+}
+
+fn steps_s14() -> Vec<PjStep> {
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"id\":1,\"result\":{\"id\":\"plug-one\",\"hooks\":[{\"domain\":\"tool\",\"name\":\"execute.before\",\"providerID\":\"p1\"},{\"domain\":\"tool\",\"name\":\"execute.after\"},{\"domain\":\"session\",\"name\":\"prompt\",\"providerID\":42},{\"domain\":\"bogus\",\"name\":\"prompt\"},{\"domain\":\"tool\",\"name\":\"bogus\"},{\"domain\":\"aisdk\",\"name\":\"sdk\",\"providerID\":\"prov\"},{\"name\":\"prompt\"},{\"domain\":\"session\"},\"notobject\",{\"domain\":5,\"name\":\"prompt\"},{\"domain\":\"push\",\"name\":\"send\",\"providerID\":\"\"}],\"tools\":[{\"name\":\"t1\",\"description\":\"d1\",\"input\":{\"type\":\"object\"},\"async\":true,\"native\":{\"x\":1},\"freeform\":{\"type\":\"text\",\"field\":\"body\"}},{\"name\":\"t2\",\"input\":null,\"async\":false,\"native\":\"str\",\"freeform\":{\"type\":\"lark\",\"grammar\":\"G\"}},{\"name\":\"t3\",\"description\":7,\"input\":[1],\"async\":\"yes\",\"native\":null,\"freeform\":{\"type\":\"regex\",\"pattern\":\"P\",\"field\":3}},{\"name\":\"t4\",\"freeform\":{\"type\":\"lark\"}},{\"name\":\"t5\",\"freeform\":{\"type\":\"regex\"}},{\"name\":\"t6\",\"freeform\":{\"type\":\"bogus\",\"field\":\"f\"}},{\"name\":\"t7\",\"freeform\":\"text\"},{\"name\":\"t8\",\"freeform\":null},{\"description\":\"noname\"},42,{\"name\":\"t9\",\"freeform\":{\"type\":\"text\"}},{\"name\":\"t10\",\"freeform\":{\"type\":\"lark\",\"grammar\":\"G2\",\"field\":\"fld\"},\"native\":{}}],\"rpcs\":[\"r1\",5,\"r2\",null,\"r3\"],\"commands\":[{\"name\":\"c1\",\"description\":\"cd\"},{\"name\":\"c2\"},{\"name\":\"c3\",\"description\":9},{\"description\":\"x\"}],\"transforms\":{\"a\":1},\"artifactProviders\":[{\"id\":\"a1\",\"name\":\"A One\",\"capabilities\":[\"read\",\"write\",3],\"audiences\":[\"local\"],\"defaultAudience\":\"remote\",\"prompt\":\"P1\",\"hasRead\":true},{\"id\":\"a2\"},{\"name\":\"noid\"},{\"id\":\"a3\",\"capabilities\":\"nope\",\"audiences\":[1,2],\"hasRead\":\"yes\",\"defaultAudience\":5,\"prompt\":null},\"junk\"],\"artifactDefault\":\"a1\",\"vcsProviders\":[{\"id\":\"v1\",\"name\":\"V1\",\"hasInit\":true,\"hasBase\":false},{\"id\":\"v2\",\"hasInit\":\"x\"},{\"name\":\"x\"}],\"vcsDefault\":\"v1\",\"worktreeProviders\":[{\"id\":\"w1\"}],\"worktreeDefault\":7}}\n")));
+    return steps;
+}
+
+fn s14() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S14"), false, pj_new_handlers(), steps_s14(), 0);
+    let loaded: PjLoaded = pj_empty_loaded();
+    let r1: PjResUnit = pj_load(&host, 30000, jp("{\"o\":1}"), jp("{\"dir\":\"/x\"}"), jp("[1,2]"), hs("plug1"), true, &loaded);
+    if r1.ok {
+        ld(hs("S14.1"), &loaded);
+        let rp1: JsonT = jp("{\"artifactProviders\":[{\"id\":\"a9\",\"name\":\"Nine\"}],\"artifactDefault\":\"a9\"}");
+        pj_apply_artifact_reload(&loaded, &rp1);
+        ld(hs("S14.2"), &loaded);
+        let rp2: JsonT = jp("{}");
+        pj_apply_artifact_reload(&loaded, &rp2);
+        ld(hs("S14.3"), &loaded);
+        let rp3: JsonT = jp("{\"vcsProviders\":[{\"id\":\"v9\"}],\"vcsDefault\":\"v9\"}");
+        pj_apply_callback_reload(&loaded, hs("vcs"), &rp3);
+        ld(hs("S14.4"), &loaded);
+        let rp4: JsonT = jp("{\"vcsDefault\":\"zzz\"}");
+        pj_apply_callback_reload(&loaded, hs("vcs"), &rp4);
+        ld(hs("S14.5"), &loaded);
+        let rp5: JsonT = jp("{\"worktreeProviders\":[],\"worktreeDefault\":\"w0\"}");
+        pj_apply_callback_reload(&loaded, hs("worktree"), &rp5);
+        ld(hs("S14.6"), &loaded);
+        let rp6: JsonT = jp("{\"fooProviders\":[{\"id\":\"f1\"}],\"worktreeProviders\":[{\"id\":\"w7\",\"name\":\"W7\"}],\"worktreeDefault\":\"w7\",\"vcsProviders\":[{\"id\":\"vx\"}]}");
+        pj_apply_callback_reload(&loaded, hs("foo"), &rp6);
+        ld(hs("S14.7"), &loaded);
+        let rp7: JsonT = jp("{\"worktreeProviders\":[{\"id\":\"w8\"}]}");
+        pj_apply_callback_reload(&loaded, hs("foo"), &rp7);
+        ld(hs("S14.8"), &loaded);
+        let rp8: JsonT = jp("{\"vcsProviders\":\"notarray\",\"vcsDefault\":3}");
+        pj_apply_callback_reload(&loaded, hs("vcs"), &rp8);
+        ld(hs("S14.9"), &loaded);
+    } else {
+        ld_or_err(hs("S14.1"), &r1, &loaded);
+    };
+    st(hs("S14.9"), &host);
+    do_shutdown(hs("S14"), &host, 1);
+}
+
+fn steps_s15() -> Vec<PjStep> {
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"id\":1,\"result\":{\"hooks\":[]}}\n")));
+    steps.push(dstep(hs("{\"id\":2,\"result\":{\"id\":42}}\n")));
+    steps.push(dstep(hs("{\"id\":3,\"result\":[1,2]}\n")));
+    steps.push(dstep(hs("{\"id\":4,\"error\":\"load boom\"}\n")));
+    steps.push(dstep(hs("{\"id\":5,\"result\":{\"id\":\"min\"}}\n")));
+    steps.push(dstep(hs("{\"id\":6,\"result\":{\"id\":\"t2\",\"transforms\":[1,{\"x\":\"y\"}],\"hooks\":\"nope\",\"tools\":{},\"rpcs\":\"x\",\"commands\":null,\"artifactProviders\":{},\"vcsProviders\":null}}\n")));
+    return steps;
+}
+
+fn s15() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S15"), false, pj_new_handlers(), steps_s15(), 0);
+    let loaded: PjLoaded = pj_empty_loaded();
+    let r1: PjResUnit = pj_load(&host, 30000, eobj(), eobj(), eobj(), hs("nope"), false, &loaded);
+    ld_or_err(hs("S15.1"), &r1, &loaded);
+    st(hs("S15.1"), &host);
+    let r2: PjResUnit = pj_load(&host, 30000, eobj(), eobj(), eobj(), hs("plugdir"), true, &loaded);
+    ld_or_err(hs("S15.2"), &r2, &loaded);
+    let r3: PjResUnit = pj_load(&host, 30000, eobj(), eobj(), eobj(), hs("plug1"), true, &loaded);
+    ld_or_err(hs("S15.3"), &r3, &loaded);
+    let r4: PjResUnit = pj_load(&host, 30000, eobj(), eobj(), eobj(), hs("plug1"), true, &loaded);
+    ld_or_err(hs("S15.4"), &r4, &loaded);
+    let r5: PjResUnit = pj_load(&host, 30000, eobj(), eobj(), eobj(), hs("plug1"), true, &loaded);
+    ld_or_err(hs("S15.5"), &r5, &loaded);
+    let r6: PjResUnit = pj_load(&host, 30000, eobj(), eobj(), eobj(), hs("plug1"), true, &loaded);
+    ld_or_err(hs("S15.6"), &r6, &loaded);
+    let r7: PjResUnit = pj_load(&host, 30000, eobj(), eobj(), eobj(), hs("plug1"), true, &loaded);
+    ld_or_err(hs("S15.7"), &r7, &loaded);
+    st(hs("S15.7"), &host);
+    do_shutdown(hs("S15"), &host, 6);
+}
+
+fn push_steps_s16a(steps: &Vec<PjStep>) {
+    steps.push(dstep(hs("{\"id\":1,\"result\":{\"mutated\":true}}\n")));
+    steps.push(dstep(hs("{\"id\":2,\"error\":\"hook fail\"}\n")));
+    steps.push(dstep(hs("{\"id\":3,\"result\":\"toolres\"}\n")));
+    steps.push(dstep(hs("{\"id\":4,\"result\":null}\n")));
+    steps.push(dstep(hs("{\"id\":5,\"result\":{\"anything\":1}}\n")));
+    steps.push(dstep(hs("{\"id\":6,\"error\":\"not found: xyz\"}\n")));
+}
+
+fn push_steps_s16b(steps: &Vec<PjStep>) {
+    steps.push(dstep(hs("{\"id\":7,\"result\":{\"ok\":1}}\n")));
+    steps.push(dstep(hs("{\"id\":8,\"result\":{}}\n")));
+    steps.push(dstep(hs("{\"id\":9,\"error\":\"disp fail\"}\n")));
+    steps.push(dstep(hs("{\"id\":10,\"error\":\"ping fail\"}\n")));
+    steps.push(dstep(hs("{\"id\":11,\"result\":0}\n")));
+    steps.push(dstep(hs("{\"id\":12,\"error\":\"emit fail\"}\n")));
+}
+
+fn steps_s16() -> Vec<PjStep> {
+    let steps: Vec<PjStep> = pj_new_steps();
+    push_steps_s16a(&steps);
+    push_steps_s16b(&steps);
+    return steps;
+}
+
+fn s16() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S16"), false, pj_new_handlers(), steps_s16(), 0);
+    let r1: PjResJson = pj_trigger_hook(&host, 30000, true, hs("p1"), hs("pl"), hs("tool"), hs("execute.before"), jp("{\"e\":1}"));
+    rj(hs("S16.1"), &r1);
+    let r2: PjResJson = pj_trigger_hook(&host, 30000, false, str_empty(), hs("pl"), hs("session"), hs("prompt"), eobj());
+    rj(hs("S16.2"), &r2);
+    let r3: PjResJson = pj_call_tool(&host, 30000, jp("{\"ctx\":1}"), hs("pl"), hs("t1"), jp("{\"x\":\"y\"}"));
+    rj(hs("S16.3"), &r3);
+    let r4: PjResJson = pj_call_tool(&host, 30000, eobj(), hs("pl"), hs("t2"), JsonT::JNull);
+    rj(hs("S16.4"), &r4);
+    let r5: PjResUnit = pj_command_execute(&host, 30000, hs("pl"), hs("c1"), jp("{\"args\":[]}"));
+    ru(hs("S16.5"), &r5);
+    let r6: PjResUnit = pj_command_execute(&host, 30000, hs("pl"), hs("nope"), eobj());
+    ru(hs("S16.6"), &r6);
+    let r7: PjResJson = pj_artifact_call(&host, 30000, hs("pl"), hs("a1"), hs("read"), jp("{\"path\":\"/f\"}"));
+    rj(hs("S16.7"), &r7);
+    let r8: PjResUnit = pj_dispose(&host, 30000, hs("pl"));
+    ru(hs("S16.8"), &r8);
+    let r9: PjResUnit = pj_dispose(&host, 30000, hs("pl"));
+    ru(hs("S16.9"), &r9);
+    let r10: PjResUnit = pj_ping(&host, 30000);
+    ru(hs("S16.10"), &r10);
+    let r11: PjResUnit = pj_emit_event(&host, 30000, jp("{\"type\":\"x\"}"));
+    ru(hs("S16.11"), &r11);
+    let r12: PjResUnit = pj_emit_event(&host, 30000, eobj());
+    ru(hs("S16.12"), &r12);
+    st(hs("S16.12"), &host);
+    do_shutdown(hs("S16"), &host, 12);
+}
+
+fn push_steps_s17a(steps: &Vec<PjStep>) {
+    steps.push(dstep(hs("{\"id\":1,\"result\":\"v1\"}\n")));
+    steps.push(dstep(hs("{\"id\":2,\"result\":\"v2\"}\n")));
+    steps.push(dstep(hs("{\"id\":3,\"result\":\"w3\"}\n")));
+    steps.push(dstep(hs("{\"id\":4,\"result\":\"w4\"}\n")));
+    steps.push(dstep(hs("{\"id\":5,\"result\":\"w5\"}\n")));
+}
+
+fn push_steps_s17b(steps: &Vec<PjStep>) {
+    steps.push(dstep(hs("{\"id\":6,\"result\":\"w6\"}\n")));
+    steps.push(dstep(hs("{\"id\":7,\"result\":\"w7\"}\n{\"id\":8,\"result\":\"w8\"}\n")));
+    steps.push(pj_step_timeout());
+    steps.push(dstep(hs("{\"id\":9,\"result\":\"v9late\"}\n{\"id\":10,\"result\":\"p10\"}\n")));
+}
+
+fn steps_s17() -> Vec<PjStep> {
+    let steps: Vec<PjStep> = pj_new_steps();
+    push_steps_s17a(&steps);
+    push_steps_s17b(&steps);
+    return steps;
+}
+
+fn s17() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S17"), false, pj_new_handlers(), steps_s17(), 0);
+    let r1: PjResJson = pj_vcs_call(&host, false, 0, hs("pl"), hs("v1"), hs("init"), eobj());
+    rj(hs("S17.1"), &r1);
+    let r2: PjResJson = pj_vcs_call(&host, true, 100, hs("pl"), hs("v1"), hs("base"), eobj());
+    rj(hs("S17.2"), &r2);
+    let r3: PjResJson = pj_worktree_call(&host, true, 50, hs("pl"), hs("w1"), hs("init"), eobj());
+    rj(hs("S17.3"), &r3);
+    let r4: PjResJson = pj_worktree_call(&host, true, 30, hs("pl"), hs("w1"), hs("init"), eobj());
+    rj(hs("S17.4"), &r4);
+    let r5: PjResJson = pj_worktree_call(&host, true, 51, hs("pl"), hs("w1"), hs("init"), eobj());
+    rj(hs("S17.5"), &r5);
+    let r6: PjResJson = pj_worktree_call(&host, true, 52, hs("pl"), hs("w1"), hs("init"), eobj());
+    rj(hs("S17.6"), &r6);
+    let r7: PjResJson = pj_vcs_call(&host, true, 0, hs("pl"), hs("v1"), hs("init"), eobj());
+    rj(hs("S17.7"), &r7);
+    st(hs("S17.7"), &host);
+    let r8: PjResJson = pj_vcs_call(&host, true, 5000, hs("pl"), hs("v1"), hs("init"), eobj());
+    rj(hs("S17.8"), &r8);
+    st(hs("S17.8"), &host);
+    let r9: PjResJson = pj_vcs_call(&host, true, 150, hs("pl"), hs("v1"), hs("init"), eobj());
+    rj(hs("S17.9"), &r9);
+    st(hs("S17.9"), &host);
+    let r10: PjResUnit = pj_ping(&host, 5000);
+    ru(hs("S17.10"), &r10);
+    st(hs("S17.10"), &host);
+    do_shutdown(hs("S17"), &host, 10);
+}
+
+fn push_steps_s18a(steps: &Vec<PjStep>) {
+    steps.push(dstep(hs("{\"id\":1,\"result\":{\"ok\":true,\"result\":{\"v\":1}}}\n")));
+    steps.push(dstep(hs("{\"id\":2,\"result\":{\"ok\":true}}\n")));
+    steps.push(dstep(hs("{\"id\":3,\"result\":{\"ok\":false,\"failure\":{\"type\":\"rpc.method_not_found\",\"message\":\"no method\",\"data\":{\"m\":\"x\"}}}}\n")));
+    steps.push(dstep(hs("{\"id\":4,\"result\":{\"ok\":false,\"failure\":{}}}\n")));
+    steps.push(dstep(hs("{\"id\":5,\"result\":{\"ok\":false}}\n")));
+    steps.push(dstep(hs("{\"id\":6,\"result\":{}}\n")));
+}
+
+fn push_steps_s18b(steps: &Vec<PjStep>) {
+    steps.push(dstep(hs("{\"id\":7,\"result\":{\"ok\":\"true\",\"result\":1,\"failure\":{\"type\":\"t7\",\"message\":\"m7\",\"data\":null}}}\n")));
+    steps.push(dstep(hs("{\"id\":8,\"result\":{\"ok\":1,\"failure\":\"str\"}}\n")));
+    steps.push(dstep(hs("{\"id\":9,\"result\":{\"ok\":true,\"result\":null,\"failure\":{\"type\":\"x\"}}}\n")));
+    steps.push(dstep(hs("{\"id\":10,\"error\":\"transport boom\"}\n")));
+    steps.push(pj_step_timeout());
+    steps.push(dstep(hs("{\"id\":11,\"result\":{\"ok\":true,\"result\":\"late\"}}\n{\"id\":12,\"result\":{}}\n")));
+}
+
+fn steps_s18() -> Vec<PjStep> {
+    let steps: Vec<PjStep> = pj_new_steps();
+    push_steps_s18a(&steps);
+    push_steps_s18b(&steps);
+    return steps;
+}
+
+fn s18() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S18"), false, pj_new_handlers(), steps_s18(), 0);
+    let r1: PjResRpc = pj_rpc_call(&host, 30000, hs("r1"), hs("m1"), eobj());
+    rr(hs("S18.1"), &r1);
+    let r2: PjResRpc = pj_rpc_call(&host, 30000, hs("r1"), hs("m2"), eobj());
+    rr(hs("S18.2"), &r2);
+    let r3: PjResRpc = pj_rpc_call(&host, 30000, hs("r1"), hs("m3"), eobj());
+    rr(hs("S18.3"), &r3);
+    let r4: PjResRpc = pj_rpc_call(&host, 30000, hs("r1"), hs("m4"), eobj());
+    rr(hs("S18.4"), &r4);
+    let r5: PjResRpc = pj_rpc_call(&host, 30000, hs("r1"), hs("m5"), eobj());
+    rr(hs("S18.5"), &r5);
+    let r6: PjResRpc = pj_rpc_call(&host, 30000, hs("r1"), hs("m6"), eobj());
+    rr(hs("S18.6"), &r6);
+    let r7: PjResRpc = pj_rpc_call(&host, 30000, hs("r1"), hs("m7"), eobj());
+    rr(hs("S18.7"), &r7);
+    let r8: PjResRpc = pj_rpc_call(&host, 30000, hs("r1"), hs("m8"), eobj());
+    rr(hs("S18.8"), &r8);
+    let r9: PjResRpc = pj_rpc_call(&host, 30000, hs("r1"), hs("m9"), eobj());
+    rr(hs("S18.9"), &r9);
+    let r10: PjResRpc = pj_rpc_call(&host, 30000, hs("r1"), hs("m10"), eobj());
+    rr(hs("S18.10"), &r10);
+    let r11: PjResRpc = pj_rpc_call(&host, 150, hs("r1"), hs("m11"), eobj());
+    rr(hs("S18.11"), &r11);
+    st(hs("S18.11"), &host);
+    let r12: PjResUnit = pj_ping(&host, 5000);
+    ru(hs("S18.12"), &r12);
+    st(hs("S18.12"), &host);
+    do_shutdown(hs("S18"), &host, 12);
+}
+
+fn s19a() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"event\":\"e1\"}\n{\"id\":1,\"result\":1}\n")));
+    spawn_scen(&host, hs("S19a"), false, pj_new_handlers(), steps, 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S19a.1"), &r1);
+    st(hs("S19a.1"), &host);
+    do_shutdown(hs("S19a"), &host, 1);
+    ev(hs("S19a.2"), &host);
+    let r3: PjResJson = req(&host, hs("m"));
+    rj(hs("S19a.3"), &r3);
+    let r4: PjResUnit = pj_ping(&host, 30000);
+    ru(hs("S19a.4"), &r4);
+    let loaded: PjLoaded = pj_empty_loaded();
+    let r5: PjResUnit = pj_load(&host, 30000, eobj(), eobj(), eobj(), hs("nope"), false, &loaded);
+    ld_or_err(hs("S19a.5"), &r5, &loaded);
+    let r6: PjResUnit = pj_load(&host, 30000, eobj(), eobj(), eobj(), hs("plug1"), true, &loaded);
+    ld_or_err(hs("S19a.6"), &r6, &loaded);
+    st(hs("S19a.6"), &host);
+    let sd2: PjShutdown = pj_shutdown(&host);
+    let bucket: Str = hs("noop");
+    if sd2.killed {
+        bucket = hs("killed");
+    };
+    let eofm: Str = hs("0");
+    if host.transport.eof_seen {
+        eofm = hs("1");
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("SD S19a2 "));
+    parts.push(bucket);
+    parts.push(hs(" eofm="));
+    parts.push(eofm);
+    pline(parts);
+    ev(hs("S19a.7"), &host);
+}
+
+fn s19b() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S19b"), false, pj_new_handlers(), pj_new_steps(), 2);
+    do_shutdown(hs("S19b"), &host, 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S19b.1"), &r1);
+}
+
+fn s19c() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(pj_step_data(true, chunks1(hs("late\n")), true, false, hs("{\"id\":1,\"result\":1}\n")));
+    spawn_scen(&host, hs("S19c"), false, pj_new_handlers(), steps, 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S19c.1"), &r1);
+    st(hs("S19c.1"), &host);
+    do_shutdown(hs("S19c"), &host, 1);
+}
+
+fn s19d() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(estep(chunks0()));
+    spawn_scen(&host, hs("S19d"), false, pj_new_handlers(), steps, 1);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S19d.1"), &r1);
+    do_shutdown(hs("S19d"), &host, 0);
+}
+
+fn s20a() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(estep(chunks0()));
+    let r: PjResUnit = pj_spawn_program(&host, false, pj_new_handlers(), hs("plug-xyz"), pj_new_str_vec(), 4242, steps, 1, str_empty());
+    if r.ok {
+        spawn_print(hs("S20a"), &host);
+        let r1: PjResJson = req(&host, hs("m"));
+        rj(hs("S20a.1"), &r1);
+        st(hs("S20a.1"), &host);
+        do_shutdown(hs("S20a"), &host, 0);
+    } else {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(hs("SP S20a err "));
+        parts.push(canon(r.err));
+        pline(parts);
+    };
+}
+
+fn s20b() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"id\":1,\"result\":{\"pong\":true}}\n")));
+    let r: PjResUnit = pj_spawn_ocaml(&host, false, pj_new_handlers(), hs("fake_plugin"), 4242, steps, 0, str_empty());
+    if r.ok {
+        spawn_print(hs("S20b"), &host);
+        let r1: PjResUnit = pj_ping(&host, 30000);
+        ru(hs("S20b.1"), &r1);
+        st(hs("S20b.1"), &host);
+        do_shutdown(hs("S20b"), &host, 1);
+    } else {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(hs("SP S20b err "));
+        parts.push(canon(r.err));
+        pline(parts);
+    };
+}
+
+fn s21a() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(pj_step_io_error(2, false, chunks0(), hs("Bad file descriptor")));
+    spawn_scen(&host, hs("S21a"), false, pj_new_handlers(), steps, 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S21a.1"), &r1);
+    st(hs("S21a.1"), &host);
+    do_shutdown(hs("S21a"), &host, 0);
+}
+
+fn manual_spawn(host: &PjHost, label: Str, steps: Vec<PjStep>, child_exit: i64) {
+    let r: PjResUnit = pj_spawn_program(host, false, pj_new_handlers(), hs("manual"), pj_new_str_vec(), 4242, steps, child_exit, str_empty());
+    if r.ok {
+        spawn_print(label, host);
+    };
+}
+
+fn s21b() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(pj_step_io_error(3, false, chunks0(), hs("Is a directory")));
+    manual_spawn(&host, hs("S21b"), steps, 1);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S21b.1"), &r1);
+    st(hs("S21b.1"), &host);
+    do_shutdown(hs("S21b"), &host, 0);
+}
+
+fn s21c() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(pj_step_data(true, chunks0(), true, false, hs("{\"id\":1,\"result\":\"direrr\"}\n")));
+    manual_spawn(&host, hs("S21c"), steps, 1);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S21c.1"), &r1);
+    st(hs("S21c.1"), &host);
+    do_shutdown(hs("S21c"), &host, 0);
+}
+
+fn s21d() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(estep(chunks1(hs("taildata\n"))));
+    manual_spawn(&host, hs("S21d"), steps, 1);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S21d.1"), &r1);
+    st(hs("S21d.1"), &host);
+    do_shutdown(hs("S21d"), &host, 0);
+}
+
+fn push_steps_s22a(steps: &Vec<PjStep>) {
+    steps.push(dstep(hs("{\"id\":1,\"result\":[1.50e3,-0,0.1e-9,123456789012345678901234567890,1E+2,0.000]}\n")));
+    steps.push(dstep(hs("{\"id\":2,\"result\":\"a\\u0041b\\u00e9\\ud83d\\ude00\\u0000\\u001f\\\"\\\\\\/\\b\\f\\n\\r\\t\"}\n")));
+    steps.push(dstep(hs("{\"id\":3,\"result\":\"\\ud800x\\udc00\\ud800\\ud800\\udc00\"}\n")));
+    steps.push(dstep(hs("{\"id\":4,\"result\":\"\\ud800\\u0041\"}\n")));
+    steps.push(dstep(hs("{\"id\":5,\"result\":\"\\q\"}\n{\"id\":5,\"result\":01}\n{\"id\":5,\"result\":1.}\n{\"id\":5,\"result\":+1}\n{\"id\":5,\"result\":.5}\n{\"id\":5,\"result\":1e}\n{\"id\":5,\"result\":\"ok\"}\n")));
+    steps.push(dstep(hs("{\"id\":7,\"id\":6,\"result\":\"dup\"}\n")));
+    steps.push(dstep(hs("{\"id\":7,\"result\":\"a\",\"result\":\"b\"}\n")));
+}
+
+fn push_steps_s22b(steps: &Vec<PjStep>) {
+    steps.push(dstep(hs("{\"id\":8,\"id\":9,\"result\":\"x\"}\n{\"id\":8,\"result\":\"y\"}\n")));
+    let deep_chunk: Str = deep_line(512, 9);
+    deep_chunk = str_cat(deep_chunk, deep_line(513, 10));
+    deep_chunk = str_cat(deep_chunk, hs("{\"id\":10,\"result\":\"shallow\"}\n"));
+    steps.push(dstep(deep_chunk));
+    steps.push(dstep(deepobj_line(100, 11)));
+}
+
+fn steps_s22() -> Vec<PjStep> {
+    let steps: Vec<PjStep> = pj_new_steps();
+    push_steps_s22a(&steps);
+    push_steps_s22b(&steps);
+    return steps;
+}
+
+fn s22() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S22"), false, pj_new_handlers(), steps_s22(), 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S22.1"), &r1);
+    let r2: PjResJson = req(&host, hs("m"));
+    rj(hs("S22.2"), &r2);
+    let r3: PjResJson = req(&host, hs("m"));
+    rj(hs("S22.3"), &r3);
+    let r4: PjResJson = req(&host, hs("m"));
+    rj(hs("S22.4"), &r4);
+    let r5: PjResJson = req(&host, hs("m"));
+    rj(hs("S22.5"), &r5);
+    let r6: PjResJson = req(&host, hs("m"));
+    rj(hs("S22.6"), &r6);
+    let r7: PjResJson = req(&host, hs("m"));
+    rj(hs("S22.7"), &r7);
+    let r8: PjResJson = req(&host, hs("m"));
+    rj(hs("S22.8"), &r8);
+    st(hs("S22.8"), &host);
+    let r9: PjResJson = req(&host, hs("m"));
+    rj(hs("S22.9"), &r9);
+    let r10: PjResJson = req(&host, hs("m"));
+    rj(hs("S22.10"), &r10);
+    let r11: PjResJson = req(&host, hs("m"));
+    rj(hs("S22.11"), &r11);
+    st(hs("S22.11"), &host);
+    do_shutdown(hs("S22"), &host, 11);
+}
+
+fn s23() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"id\":1,\"result\":\"big-ok\"}\n")));
+    steps.push(dstep(hs("{\"reverse_id\":\"L1\",\"method\":\"storage.get\",\"params\":{\"k\":\"v\"}}\n{\"id\":2,\"result\":{\"id\":\"loaded2\"}}\n")));
+    spawn_scen(&host, hs("S23"), true, std_handlers(), steps, 0);
+    let r1: PjResJson = pj_call_tool(&host, 30000, eobj(), hs("pl"), hs("big"), pj_jstr(rep_n(hs("q"), 100000)));
+    rj(hs("S23.1"), &r1);
+    st(hs("S23.1"), &host);
+    let loaded: PjLoaded = pj_empty_loaded();
+    let r2: PjResUnit = pj_load(&host, 30000, eobj(), eobj(), eobj(), hs("plug1"), true, &loaded);
+    ld_or_err(hs("S23.2"), &r2, &loaded);
+    st(hs("S23.2"), &host);
+    do_shutdown(hs("S23"), &host, 3);
+}
+
+fn steps_s24() -> Vec<PjStep> {
+    let steps: Vec<PjStep> = pj_new_steps();
+    steps.push(dstep(hs("{\"id\":1,\"error\":\"e1\",\"result\":5}\n")));
+    steps.push(dstep(hs("{\"id\":2,\"error\":null,\"result\":5}\n")));
+    steps.push(dstep(hs("{\"id\":3,\"error\":false,\"result\":6}\n")));
+    steps.push(dstep(hs("{\"id\":4,\"error\":{\"code\":1},\"result\":7}\n")));
+    steps.push(dstep(hs("{\"id\":5,\"error\":[\"x\"],\"result\":8}\n")));
+    steps.push(dstep(hs("{\"id\":7,\"error\":\"stashed-err\"}\n{\"id\":6,\"result\":6}\n")));
+    return steps;
+}
+
+fn s24() {
+    let host: PjHost = PjHost {
+        has_handler: false,
+        handler: Vec::new(),
+        events: Vec::new(),
+        stashed: Vec::new(),
+        buffer_chunks: Vec::new(),
+        buffer_len: 0,
+        scan_chunk: 0,
+        scan_off: 0,
+        stderr_tail: str_empty(),
+        next_id: 1,
+        closed: false,
+        transport: pj_transport_empty(),
+    };
+    spawn_scen(&host, hs("S24"), false, pj_new_handlers(), steps_s24(), 0);
+    let r1: PjResJson = req(&host, hs("m"));
+    rj(hs("S24.1"), &r1);
+    let r2: PjResJson = req(&host, hs("m"));
+    rj(hs("S24.2"), &r2);
+    let r3: PjResJson = req(&host, hs("m"));
+    rj(hs("S24.3"), &r3);
+    let r4: PjResJson = req(&host, hs("m"));
+    rj(hs("S24.4"), &r4);
+    let r5: PjResJson = req(&host, hs("m"));
+    rj(hs("S24.5"), &r5);
+    let r6: PjResJson = req(&host, hs("m"));
+    rj(hs("S24.6"), &r6);
+    st(hs("S24.6"), &host);
+    let r7: PjResJson = req(&host, hs("m"));
+    rj(hs("S24.7"), &r7);
+    st(hs("S24.7"), &host);
+    do_shutdown(hs("S24"), &host, 7);
+}
+
+fn main() {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("RT "));
+    parts.push(pj_runtime_name());
+    pline(parts);
+    s01();
+    s02();
+    s03();
+    s04();
+    s05();
+    s06();
+    s06b();
+    s07();
+    s08();
+    s09();
+    s10a();
+    s10b();
+    s10c();
+    s10d();
+    s10e();
+    s10f();
+    s11();
+    s12();
+    s13a();
+    s13b();
+    s13c();
+    s14();
+    s15();
+    s16();
+    s17();
+    s18();
+    s19a();
+    s19b();
+    s19c();
+    s19d();
+    s20a();
+    s20b();
+    s21a();
+    s21b();
+    s21c();
+    s21d();
+    s22();
+    s23();
+    s24();
+}
