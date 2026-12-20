@@ -1,0 +1,4 @@
+name = "tui_effects"
+deps = ["str_util", "json", "float_bits_util"]
+entry = "src/tui_effects.sla"
+oracle = "tests/tui_effects_oracle.ml"

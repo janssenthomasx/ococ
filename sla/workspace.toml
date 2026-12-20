@@ -9,6 +9,7 @@
 members = [
     "crates/pty_socket",
     "crates/ai_async_tools",
+    "crates/tui_effects",
     "str_util",
     "json",
     "float_bits_util",

@@ -1,0 +1,1886 @@
+// tui_effects.sla - SLA port of lib/tui_effects.ml (TUI dialog side
+// effects, 1:1 opencode): settings persistence, MCP toggle decision,
+// debug clipboard, rename submit, usage lines.
+//
+// TODO(G68): Tui_dialogs is not ported yet; its surface used here
+// (setting/setting_value/mcp_server types, the settings registry,
+// setting_id, rename_confirm, usage_loading, usage_no_limits) is
+// mirrored locally below (TeSetting/TeSettingValue/TeMcpServer +
+// te_settings registry extracted from lib/tui_dialogs.ml).
+// TODO(G69): host surfaces are injected facts: the filesystem
+// (TeFs: read_file/mkdir_p/save temp+rename), environment lookups
+// (TeEnvPair lists: OPENCODE_CLI_CONFIG_CONTENT, TMUX/STY, SSH/mosh,
+// WSL, DISPLAY/WAYLAND_DISPLAY), clipboard emit/run/exists hooks
+// (TeClipboardFacts + recorded TeRunCalls), and open_url's opener
+// existence + exit status. The oracle runs the real module against
+// a real temp filesystem and the injectable clipboard hooks.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+// ---------- small helpers ----------
+
+fn str_byte_at(s: Str, i: u64) -> u8 {
+    return str_byte(s, i) as u8;
+}
+
+fn te_int_to_string(n: i64) -> Str {
+    if n == 0 {
+        return str_from_string("0");
+    }
+    let neg: bool = n < 0;
+    let mag: u64 = if neg { (0 - n) as u64 } else { n as u64 };
+    let digits: Vec<u8> = Vec::new();
+    let m: u64 = mag;
+    while m > 0 {
+        digits.push(((m % 10) + 48) as u8);
+        m = m / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg {
+        out.push(45 as u8);
+    }
+    let i: u64 = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i]);
+    }
+    return str_from_vec(out);
+}
+
+fn te_u64_to_string(n: u64) -> Str {
+    if n == 0 {
+        return str_from_string("0");
+    }
+    let digits: Vec<u8> = Vec::new();
+    let m: u64 = n;
+    while m > 0 {
+        digits.push(((m % 10) + 48) as u8);
+        m = m / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i]);
+    }
+    return str_from_vec(out);
+}
+
+fn te_str_eq(a: Str, b: Str) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    let i: u64 = 0;
+    while i < a.len {
+        if str_byte_at(a, i) != str_byte_at(b, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn te_str_slice(s: Str, start: u64, stop: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = start;
+    while i < stop {
+        out.push(str_byte_at(s, i));
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn te_path1(a: Str) -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(a);
+    return p;
+}
+
+fn te_path2(a: Str, b: Str) -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(a);
+    p.push(b);
+    return p;
+}
+
+// ---------- float formatting (OCaml Printf %g / %.2f, int_of_float) ----------
+
+struct TeFloatParts {
+    neg: bool,
+    exp_field: u64,
+    frac: u64,
+    mantissa: u64,
+    exp2: i64,
+    kind: u64,
+}
+
+fn te_float_parts(bits: u64) -> TeFloatParts {
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac == 0 {
+            return TeFloatParts { neg: neg, exp_field: exp_field, frac: frac, mantissa: 0, exp2: 0, kind: 1 };
+        }
+        return TeFloatParts { neg: neg, exp_field: exp_field, frac: frac, mantissa: 0, exp2: 0, kind: 2 };
+    }
+    if exp_field == 0 {
+        return TeFloatParts { neg: neg, exp_field: exp_field, frac: frac, mantissa: frac, exp2: -1074, kind: 0 };
+    }
+    return TeFloatParts { neg: neg, exp_field: exp_field, frac: frac, mantissa: frac | 4503599627370496, exp2: (exp_field as i64) - 1075, kind: 0 };
+}
+
+fn te_is_integer(bits: u64) -> bool {
+    let p: TeFloatParts = te_float_parts(bits);
+    if p.kind != 0 {
+        return false;
+    }
+    if p.mantissa == 0 {
+        return true;
+    }
+    let e: i64 = (p.exp_field as i64) - 1023;
+    if e < 0 {
+        return false;
+    }
+    if e >= 52 {
+        return true;
+    }
+    let shift: u64 = (52 - e) as u64;
+    return (p.mantissa & ((1 << shift) - 1)) == 0;
+}
+
+// OCaml int_of_float rendered via string_of_int. Out-of-range and
+// NaN follow the x86-64 cvttsd2si + tagging behavior (0).
+fn te_int_of_float_string(bits: u64) -> Str {
+    let p: TeFloatParts = te_float_parts(bits);
+    if p.kind != 0 {
+        return str_from_string("0");
+    }
+    if p.mantissa == 0 {
+        return str_from_string("0");
+    }
+    let e: i64 = (p.exp_field as i64) - 1023;
+    if e < 0 {
+        return str_from_string("0");
+    }
+    if e > 62 {
+        return str_from_string("0");
+    }
+    let mag: u64 = if e >= 52 { p.mantissa << ((e - 52) as u64) } else { p.mantissa >> ((52 - e) as u64) };
+    if p.neg {
+        return te_int_to_string(0 - (mag as i64));
+    }
+    return te_u64_to_string(mag);
+}
+
+// Minimal bignum (base 2^32 limbs in u64 slots) for exact %g digits.
+struct TeBig {
+    limbs: Vec<u64>,
+}
+
+fn te_big_from_u64(v: u64) -> TeBig {
+    let limbs: Vec<u64> = Vec::new();
+    limbs.push(v & 4294967295);
+    limbs.push(v >> 32);
+    return TeBig { limbs: limbs };
+}
+
+fn te_big_trim(b: TeBig) -> TeBig {
+    let limbs: Vec<u64> = b.limbs;
+    let n: u64 = limbs.len();
+    while n > 1 && limbs[n - 1] == 0 {
+        n = n - 1;
+    }
+    let out: Vec<u64> = Vec::new();
+    let i: u64 = 0;
+    while i < n {
+        out.push(limbs[i]);
+        i = i + 1;
+    }
+    return TeBig { limbs: out };
+}
+
+fn te_big_mul_small(b: TeBig, x: u64) -> TeBig {
+    let limbs: Vec<u64> = b.limbs;
+    let out: Vec<u64> = Vec::new();
+    let carry: u64 = 0;
+    let i: u64 = 0;
+    while i < limbs.len() {
+        let cur: u64 = limbs[i] * x + carry;
+        out.push(cur & 4294967295);
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        out.push(carry & 4294967295);
+        carry = carry >> 32;
+    }
+    return te_big_trim(TeBig { limbs: out });
+}
+
+fn te_big_cmp(a: TeBig, b: TeBig) -> i64 {
+    let la: Vec<u64> = a.limbs;
+    let lb: Vec<u64> = b.limbs;
+    let na: u64 = la.len();
+    let nb: u64 = lb.len();
+    while na > 1 && la[na - 1] == 0 {
+        na = na - 1;
+    }
+    while nb > 1 && lb[nb - 1] == 0 {
+        nb = nb - 1;
+    }
+    if na != nb {
+        if na > nb {
+            return 1;
+        }
+        return -1;
+    }
+    let i: u64 = na;
+    while i > 0 {
+        i = i - 1;
+        if la[i] != lb[i] {
+            if la[i] > lb[i] {
+                return 1;
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+
+fn te_big_sub(a: TeBig, b: TeBig) -> TeBig {
+    let la: Vec<u64> = a.limbs;
+    let lb: Vec<u64> = b.limbs;
+    let out: Vec<u64> = Vec::new();
+    let borrow: u64 = 0;
+    let i: u64 = 0;
+    while i < la.len() {
+        let bv: u64 = if i < lb.len() { lb[i] } else { 0 };
+        let sub: u64 = bv + borrow;
+        if la[i] >= sub {
+            out.push(la[i] - sub);
+            borrow = 0;
+        } else {
+            out.push(la[i] + 4294967296 - sub);
+            borrow = 1;
+        }
+        i = i + 1;
+    }
+    return te_big_trim(TeBig { limbs: out });
+}
+
+struct TeScaledDigits {
+    q: u64,
+    d: i64,
+}
+
+// round_half_even(value * 10^(5-d)) as a 6-digit integer, adjusting
+// d so the result lands in [100000, 999999].
+fn te_scaled_digits(p: TeFloatParts) -> TeScaledDigits {
+    let e2: i64 = (p.exp_field as i64) - 1023;
+    let d: i64 = ((e2 as f64) * 0.3010299956639812) as i64;
+    let tries: u64 = 0;
+    while tries < 8 {
+        let t: i64 = 5 - d;
+        let a: TeBig = te_big_from_u64(p.mantissa);
+        let b: TeBig = te_big_from_u64(1);
+        if p.exp2 >= 0 {
+            let k: i64 = 0;
+            while k < p.exp2 {
+                a = te_big_mul_small(a, 2);
+                k = k + 1;
+            }
+        } else {
+            let k: i64 = 0;
+            while k < (0 - p.exp2) {
+                b = te_big_mul_small(b, 2);
+                k = k + 1;
+            }
+        }
+        if t >= 0 {
+            let k: i64 = 0;
+            while k < t {
+                a = te_big_mul_small(a, 10);
+                k = k + 1;
+            }
+        } else {
+            let k: i64 = 0;
+            while k < (0 - t) {
+                b = te_big_mul_small(b, 10);
+                k = k + 1;
+            }
+        }
+        let lo: u64 = 0;
+        let hi: u64 = 10000000;
+        while lo + 1 < hi {
+            let mid: u64 = (lo + hi) / 2;
+            let prod: TeBig = te_big_mul_small(b, mid);
+            if te_big_cmp(prod, a) <= 0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let q: u64 = lo;
+        let r: TeBig = te_big_sub(a, te_big_mul_small(b, q));
+        let twice: TeBig = te_big_mul_small(r, 2);
+        let cmp: i64 = te_big_cmp(twice, b);
+        let rounded: u64 = q;
+        if cmp > 0 {
+            rounded = q + 1;
+        }
+        if cmp == 0 {
+            rounded = q + (q & 1);
+        }
+        if rounded >= 1000000 {
+            d = d + 1;
+            tries = tries + 1;
+        } else {
+            if rounded < 100000 {
+                d = d - 1;
+                tries = tries + 1;
+            } else {
+                return TeScaledDigits { q: rounded, d: d };
+            }
+        }
+    }
+    return TeScaledDigits { q: 100000, d: d };
+}
+
+fn te_sprintf_g(bits: u64) -> Str {
+    let p: TeFloatParts = te_float_parts(bits);
+    if p.kind == 2 {
+        return str_from_string("nan");
+    }
+    if p.kind == 1 {
+        if p.neg {
+            return str_from_string("-inf");
+        }
+        return str_from_string("inf");
+    }
+    if p.mantissa == 0 {
+        if p.neg {
+            return str_from_string("-0");
+        }
+        return str_from_string("0");
+    }
+    let sd: TeScaledDigits = te_scaled_digits(p);
+    let digits_full: Str = te_u64_to_string(sd.q);
+    let sig_len: u64 = digits_full.len;
+    while sig_len > 1 && str_byte_at(digits_full, sig_len - 1) == 48 {
+        sig_len = sig_len - 1;
+    }
+    let sig: Str = te_str_slice(digits_full, 0, sig_len);
+    let out: Str = str_from_string("");
+    if p.neg {
+        out = str_cat(out, str_from_string("-"));
+    }
+    if sd.d < -4 || sd.d >= 6 {
+        out = str_cat(out, te_str_slice(sig, 0, 1));
+        if sig_len > 1 {
+            out = str_cat(out, str_from_string("."));
+            out = str_cat(out, te_str_slice(sig, 1, sig_len));
+        }
+        out = str_cat(out, str_from_string("e"));
+        if sd.d < 0 {
+            out = str_cat(out, str_from_string("-"));
+        } else {
+            out = str_cat(out, str_from_string("+"));
+        }
+        let ad: u64 = if sd.d < 0 { (0 - sd.d) as u64 } else { sd.d as u64 };
+        if ad < 10 {
+            out = str_cat(out, str_from_string("0"));
+        }
+        out = str_cat(out, te_u64_to_string(ad));
+        return out;
+    }
+    if sd.d >= 0 {
+        let int_len: u64 = (sd.d + 1) as u64;
+        let i: u64 = 0;
+        while i < int_len {
+            if i < sig_len {
+                out = str_cat(out, te_str_slice(sig, i, i + 1));
+            } else {
+                out = str_cat(out, str_from_string("0"));
+            }
+            i = i + 1;
+        }
+        if sig_len > int_len {
+            out = str_cat(out, str_from_string("."));
+            out = str_cat(out, te_str_slice(sig, int_len, sig_len));
+        }
+        return out;
+    }
+    out = str_cat(out, str_from_string("0."));
+    let zeros: u64 = (0 - sd.d - 1) as u64;
+    let i: u64 = 0;
+    while i < zeros {
+        out = str_cat(out, str_from_string("0"));
+        i = i + 1;
+    }
+    out = str_cat(out, sig);
+    return out;
+}
+
+fn te_sprintf_2f(bits: u64) -> Str {
+    let p: TeFloatParts = te_float_parts(bits);
+    if p.kind == 2 {
+        return str_from_string("nan");
+    }
+    if p.kind == 1 {
+        if p.neg {
+            return str_from_string("-inf");
+        }
+        return str_from_string("inf");
+    }
+    let n: u64 = 0;
+    if p.mantissa != 0 {
+        let a: u64 = p.mantissa * 25;
+        let s: i64 = p.exp2 + 2;
+        if s >= 0 {
+            n = a << (s as u64);
+        } else {
+            let k: u64 = (0 - s) as u64;
+            if k <= 58 {
+                let q: u64 = a >> k;
+                let r: u64 = a & ((1 << k) - 1);
+                let half: u64 = 1 << (k - 1);
+                if r > half {
+                    n = q + 1;
+                } else {
+                    if r == half {
+                        n = q + (q & 1);
+                    } else {
+                        n = q;
+                    }
+                }
+            }
+        }
+    }
+    let out: Str = str_from_string("");
+    if p.neg {
+        out = str_cat(out, str_from_string("-"));
+    }
+    out = str_cat(out, te_u64_to_string(n / 100));
+    out = str_cat(out, str_from_string("."));
+    let frac: u64 = n % 100;
+    if frac < 10 {
+        out = str_cat(out, str_from_string("0"));
+    }
+    out = str_cat(out, te_u64_to_string(frac));
+    return out;
+}
+
+// OCaml float_of_string_opt, returning f64 bits.
+fn te_is_digit(c: u8) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn te_hex_digit(c: u8) -> i64 {
+    if c >= 48 && c <= 57 {
+        return (c - 48) as i64;
+    }
+    if c >= 97 && c <= 102 {
+        return (c - 97 + 10) as i64;
+    }
+    if c >= 65 && c <= 70 {
+        return (c - 65 + 10) as i64;
+    }
+    return -1;
+}
+
+fn te_lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    return c;
+}
+
+fn te_word_eq(raw: Str, start: u64, word: Str) -> bool {
+    if raw.len - start != word.len {
+        return false;
+    }
+    let i: u64 = 0;
+    while i < word.len {
+        if te_lower(str_byte_at(raw, start + i)) != str_byte_at(word, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn te_pow10_f64(k: u64) -> f64 {
+    let value: f64 = 1.0;
+    let i: u64 = 0;
+    while i < k {
+        value = value * 10.0;
+        i = i + 1;
+    }
+    return value;
+}
+
+fn te_scale_pow10(value: f64, scale: i64) -> f64 {
+    let result: f64 = value;
+    let remaining: i64 = scale;
+    while remaining > 0 {
+        let chunk: u64 = if remaining > 22 { 22 } else { remaining as u64 };
+        result = result * te_pow10_f64(chunk);
+        remaining = remaining - (chunk as i64);
+    }
+    while remaining < 0 {
+        let chunk: u64 = if remaining < -22 { 22 } else { (0 - remaining) as u64 };
+        result = result / te_pow10_f64(chunk);
+        remaining = remaining + (chunk as i64);
+    }
+    return result;
+}
+
+fn te_apply_sign(value: f64, neg: bool) -> u64 {
+    let bits: u64 = f64_to_bits(value);
+    if neg {
+        return bits | 9223372036854775808;
+    }
+    return bits;
+}
+
+fn te_parse_float_bits(raw: Str) -> Option<u64> {
+    let len: u64 = raw.len;
+    let i: u64 = 0;
+    while i < len && (str_byte_at(raw, i) == 32 || str_byte_at(raw, i) == 9) {
+        i = i + 1;
+    }
+    if i >= len {
+        return Option::None;
+    }
+    let neg: bool = false;
+    if str_byte_at(raw, i) == 45 {
+        neg = true;
+        i = i + 1;
+    } else {
+        if str_byte_at(raw, i) == 43 {
+            i = i + 1;
+        }
+    }
+    if te_word_eq(raw, i, str_from_string("inf")) || te_word_eq(raw, i, str_from_string("infinity")) {
+        if neg {
+            return Option::Some(18442240474082181120);
+        }
+        return Option::Some(9218868437227405312);
+    }
+    if te_word_eq(raw, i, str_from_string("nan")) {
+        return Option::Some(9221120237041090560);
+    }
+    if i + 1 < len && str_byte_at(raw, i) == 48 && (str_byte_at(raw, i + 1) == 120 || str_byte_at(raw, i + 1) == 88) {
+        return te_parse_hex_float(raw, i + 2, neg);
+    }
+    let mantissa: u64 = 0;
+    let digits: u64 = 0;
+    let frac_digits: i64 = 0;
+    let extra_exp: i64 = 0;
+    let seen_dot: bool = false;
+    while i < len {
+        let c: u8 = str_byte_at(raw, i);
+        if te_is_digit(c) {
+            if mantissa <= 1844674407370955160 {
+                mantissa = mantissa * 10 + ((c - 48) as u64);
+                if seen_dot {
+                    frac_digits = frac_digits + 1;
+                }
+            } else {
+                if !seen_dot {
+                    extra_exp = extra_exp + 1;
+                }
+            }
+            digits = digits + 1;
+            i = i + 1;
+        } else {
+            if c == 95 {
+                i = i + 1;
+            } else {
+                if c == 46 && !seen_dot {
+                    seen_dot = true;
+                    i = i + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if digits == 0 {
+        return Option::None;
+    }
+    let exp10: i64 = 0;
+    if i < len && (str_byte_at(raw, i) == 101 || str_byte_at(raw, i) == 69) {
+        i = i + 1;
+        let eneg: bool = false;
+        if i < len && str_byte_at(raw, i) == 45 {
+            eneg = true;
+            i = i + 1;
+        } else {
+            if i < len && str_byte_at(raw, i) == 43 {
+                i = i + 1;
+            }
+        }
+        let edigits: u64 = 0;
+        let ev: i64 = 0;
+        while i < len && te_is_digit(str_byte_at(raw, i)) {
+            ev = ev * 10 + ((str_byte_at(raw, i) - 48) as i64);
+            edigits = edigits + 1;
+            i = i + 1;
+        }
+        if edigits == 0 {
+            return Option::None;
+        }
+        exp10 = if eneg { 0 - ev } else { ev };
+    }
+    if i != len {
+        return Option::None;
+    }
+    let scale: i64 = exp10 - frac_digits + extra_exp;
+    let value: f64 = te_scale_pow10(mantissa as f64, scale);
+    return Option::Some(te_apply_sign(value, neg));
+}
+
+fn te_parse_hex_float(raw: Str, start: u64, neg: bool) -> Option<u64> {
+    let len: u64 = raw.len;
+    let i: u64 = start;
+    let mantissa: u64 = 0;
+    let digits: u64 = 0;
+    let frac_digits: i64 = 0;
+    let extra_exp: i64 = 0;
+    let seen_dot: bool = false;
+    while i < len {
+        let c: u8 = str_byte_at(raw, i);
+        let hd: i64 = te_hex_digit(c);
+        if hd >= 0 {
+            if mantissa <= 1152921504606846975 {
+                mantissa = mantissa * 16 + (hd as u64);
+                if seen_dot {
+                    frac_digits = frac_digits + 1;
+                }
+            } else {
+                if !seen_dot {
+                    extra_exp = extra_exp + 4;
+                }
+            }
+            digits = digits + 1;
+            i = i + 1;
+        } else {
+            if c == 95 {
+                i = i + 1;
+            } else {
+                if c == 46 && !seen_dot {
+                    seen_dot = true;
+                    i = i + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if digits == 0 {
+        return Option::None;
+    }
+    let exp2: i64 = 0;
+    if i < len && (str_byte_at(raw, i) == 112 || str_byte_at(raw, i) == 80) {
+        i = i + 1;
+        let eneg: bool = false;
+        if i < len && str_byte_at(raw, i) == 45 {
+            eneg = true;
+            i = i + 1;
+        } else {
+            if i < len && str_byte_at(raw, i) == 43 {
+                i = i + 1;
+            }
+        }
+        let edigits: u64 = 0;
+        let ev: i64 = 0;
+        while i < len && te_is_digit(str_byte_at(raw, i)) {
+            ev = ev * 10 + ((str_byte_at(raw, i) - 48) as i64);
+            edigits = edigits + 1;
+            i = i + 1;
+        }
+        if edigits == 0 {
+            return Option::None;
+        }
+        exp2 = if eneg { 0 - ev } else { ev };
+    }
+    if i != len {
+        return Option::None;
+    }
+    let scale: i64 = exp2 - frac_digits * 4 + extra_exp;
+    let value: f64 = mantissa as f64;
+    if scale > 0 {
+        let k: i64 = 0;
+        while k < scale {
+            value = value * 2.0;
+            k = k + 1;
+        }
+    } else {
+        let k: i64 = 0;
+        while k < (0 - scale) {
+            value = value / 2.0;
+            k = k + 1;
+        }
+    }
+    return Option::Some(te_apply_sign(value, neg));
+}
+
+// ---------- Tui_dialogs mirror (G68) ----------
+
+enum TeSettingValue {
+    TeSBool(bool),
+    TeSString(Str),
+    TeSNumber(u64),
+}
+
+struct TeSetting {
+    title: Str,
+    category: Str,
+    path: Vec<Str>,
+    description: Str,
+    default: TeSettingValue,
+}
+
+fn te_mk_setting(title: Str, category: Str, path: Vec<Str>, description: Str, default: TeSettingValue) -> TeSetting {
+    return TeSetting { title: title, category: category, path: path, description: description, default: default };
+}
+
+fn te_settings() -> Vec<TeSetting> {
+    let settings: Vec<TeSetting> = Vec::new();
+    te_settings_a(&settings);
+    te_settings_b(&settings);
+    te_settings_c(&settings);
+    return settings;
+}
+
+fn te_setting_id(setting: TeSetting) -> Str {
+    let out: Str = str_from_string("");
+    let i: u64 = 0;
+    while i < setting.path.len() {
+        if i > 0 {
+            out = str_cat(out, str_from_string("."));
+        }
+        out = str_cat(out, setting.path[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn te_clone_setting_value(v: TeSettingValue) -> TeSettingValue {
+    return match v {
+        TeSettingValue::TeSBool(b) => { TeSettingValue::TeSBool(b) },
+        TeSettingValue::TeSString(s) => { TeSettingValue::TeSString(s) },
+        TeSettingValue::TeSNumber(bits) => { TeSettingValue::TeSNumber(bits) },
+    };
+}
+
+fn te_clone_setting(s: TeSetting) -> TeSetting {
+    let path: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < s.path.len() {
+        path.push(s.path[i]);
+        i = i + 1;
+    }
+    return TeSetting { title: s.title, category: s.category, path: path, description: s.description, default: te_clone_setting_value(s.default) };
+}
+
+struct TeMcpServer {
+    name: Str,
+    status: Str,
+    error: Option<Str>,
+    integration_id: Option<Str>,
+}
+
+fn te_clone_opt_str(v: Option<Str>) -> Option<Str> {
+    return match v {
+        Option::None => { Option::None },
+        Option::Some(s) => { Option::Some(s) },
+    };
+}
+
+fn te_clone_mcp_server(s: TeMcpServer) -> TeMcpServer {
+    return TeMcpServer { name: s.name, status: s.status, error: te_clone_opt_str(s.error), integration_id: te_clone_opt_str(s.integration_id) };
+}
+
+fn te_is_trim_char(c: u8) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+fn te_trim(s: Str) -> Str {
+    let start: u64 = 0;
+    while start < s.len && te_is_trim_char(str_byte_at(s, start)) {
+        start = start + 1;
+    }
+    let stop: u64 = s.len;
+    while stop > start && te_is_trim_char(str_byte_at(s, stop - 1)) {
+        stop = stop - 1;
+    }
+    return te_str_slice(s, start, stop);
+}
+
+fn te_rename_confirm(value: Str) -> Option<Str> {
+    let title: Str = te_trim(value);
+    if title.len == 0 {
+        return Option::None;
+    }
+    return Option::Some(title);
+}
+
+fn te_usage_loading() -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    let prefix: Str = str_from_string("Loading");
+    let i: u64 = 0;
+    while i < prefix.len {
+        bytes.push(str_byte_at(prefix, i));
+        i = i + 1;
+    }
+    bytes.push(226 as u8);
+    bytes.push(128 as u8);
+    bytes.push(166 as u8);
+    return str_from_vec(bytes);
+}
+
+fn te_usage_no_limits(model_name: Str) -> Str {
+    return str_cat(str_cat(str_from_string("No limits apply to "), model_name), str_from_string("."));
+}
+
+// ---------- settings persistence ----------
+
+fn te_json_of_setting_value(value: TeSettingValue) -> JsonT {
+    return match value {
+        TeSettingValue::TeSBool(b) => { JsonT::JBool(b) },
+        TeSettingValue::TeSString(s) => { JsonT::JString(s) },
+        TeSettingValue::TeSNumber(bits) => {
+            if te_is_integer(bits) {
+                JsonT::JNumber(te_int_of_float_string(bits))
+            } else {
+                JsonT::JNumber(te_sprintf_g(bits))
+            }
+        },
+    };
+}
+
+fn te_setting_value_of_json(json: JsonT) -> Option<TeSettingValue> {
+    return match json {
+        JsonT::JBool(b) => { Option::Some(TeSettingValue::TeSBool(b)) },
+        JsonT::JString(s) => { Option::Some(TeSettingValue::TeSString(s)) },
+        JsonT::JNumber(raw) => {
+            let parsed: Option<u64> = te_parse_float_bits(raw);
+            match parsed {
+                Option::None => { Option::None },
+                Option::Some(bits) => { Option::Some(TeSettingValue::TeSNumber(bits)) },
+            }
+        },
+        JsonT::JNull => { Option::None },
+        JsonT::JArray(items) => { Option::None },
+        JsonT::JObject(fields) => { Option::None },
+    };
+}
+
+fn te_get_path(json: JsonT, path: Vec<Str>) -> Option<JsonT> {
+    let current: JsonT = json;
+    let i: u64 = 0;
+    while i < path.len() {
+        let found: Option<JsonT> = json_find(path[i], &current);
+        match found {
+            Option::None => {
+                return Option::None;
+            },
+            Option::Some(child) => {
+                current = child;
+            },
+        }
+        i = i + 1;
+    }
+    return Option::Some(current);
+}
+
+fn te_fields_set(fields: Vec<JsonTField>, key: Str, value: JsonT) -> Vec<JsonTField> {
+    let found: i64 = -1;
+    let i: u64 = 0;
+    while i < fields.len() {
+        if found < 0 && te_str_eq(fields[i].key, key) {
+            found = i as i64;
+        }
+        i = i + 1;
+    }
+    if found >= 0 {
+        let idx: u64 = found as u64;
+        fields[idx] = JsonTField { key: fields[idx].key, value: value };
+        return fields;
+    }
+    fields.push(JsonTField { key: key, value: value });
+    return fields;
+}
+
+fn te_set_path_from(json: JsonT, path: Vec<Str>, idx: u64, value: JsonT) -> JsonT {
+    if idx >= path.len() {
+        return value;
+    }
+    let key: Str = path[idx];
+    if idx + 1 == path.len() {
+        return te_set_path_last(json, key, value);
+    }
+    return te_set_path_step(json, path, idx, key, value);
+}
+
+fn te_set_path_last(json: JsonT, key: Str, value: JsonT) -> JsonT {
+    return match json {
+        JsonT::JObject(fields) => { JsonT::JObject(te_fields_set(fields, key, value)) },
+        JsonT::JNull => { te_singleton_object(key, value) },
+        JsonT::JBool(b) => { te_singleton_object(key, value) },
+        JsonT::JNumber(raw) => { te_singleton_object(key, value) },
+        JsonT::JString(s) => { te_singleton_object(key, value) },
+        JsonT::JArray(items) => { te_singleton_object(key, value) },
+    };
+}
+
+fn te_set_path_step(json: JsonT, path: Vec<Str>, idx: u64, key: Str, value: JsonT) -> JsonT {
+    return match json {
+        JsonT::JObject(fields) => {
+            let child: JsonT = te_child_object(fields, key);
+            let updated: JsonT = te_set_path_from(child, path, idx + 1, value);
+            JsonT::JObject(te_fields_set(fields, key, updated))
+        },
+        JsonT::JNull => { te_singleton_object(key, te_set_path_from(te_empty_object(), path, idx + 1, value)) },
+        JsonT::JBool(b) => { te_singleton_object(key, te_set_path_from(te_empty_object(), path, idx + 1, value)) },
+        JsonT::JNumber(raw) => { te_singleton_object(key, te_set_path_from(te_empty_object(), path, idx + 1, value)) },
+        JsonT::JString(s) => { te_singleton_object(key, te_set_path_from(te_empty_object(), path, idx + 1, value)) },
+        JsonT::JArray(items) => { te_singleton_object(key, te_set_path_from(te_empty_object(), path, idx + 1, value)) },
+    };
+}
+
+fn te_singleton_object(key: Str, value: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: key, value: value });
+    return JsonT::JObject(fields);
+}
+
+fn te_empty_object() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    return JsonT::JObject(fields);
+}
+
+fn te_child_object(fields: Vec<JsonTField>, key: Str) -> JsonT {
+    let i: u64 = 0;
+    while i < fields.len() {
+        if te_str_eq(fields[i].key, key) {
+            return match fields[i].value {
+                JsonT::JObject(child_fields) => { JsonT::JObject(child_fields) },
+                JsonT::JNull => { te_empty_object() },
+                JsonT::JBool(b) => { te_empty_object() },
+                JsonT::JNumber(raw) => { te_empty_object() },
+                JsonT::JString(s) => { te_empty_object() },
+                JsonT::JArray(items) => { te_empty_object() },
+            };
+        }
+        i = i + 1;
+    }
+    return te_empty_object();
+}
+
+fn te_set_path(json: JsonT, path: Vec<Str>, value: JsonT) -> JsonT {
+    return te_set_path_from(json, path, 0, value);
+}
+
+// ---------- filesystem facts (G69) ----------
+
+struct TeFile {
+    path: Str,
+    content: Str,
+}
+
+struct TeFs {
+    files: Vec<TeFile>,
+    dirs: Vec<Str>,
+}
+
+fn te_fs_read(fs: TeFs, path: Str) -> Option<Str> {
+    let i: u64 = 0;
+    while i < fs.files.len() {
+        if te_str_eq(fs.files[i].path, path) {
+            return Option::Some(fs.files[i].content);
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+fn te_fs_write(fs: TeFs, path: Str, content: Str) -> TeFs {
+    let files: Vec<TeFile> = fs.files;
+    let i: u64 = 0;
+    while i < files.len() {
+        if te_str_eq(files[i].path, path) {
+            files[i] = TeFile { path: files[i].path, content: content };
+            return TeFs { files: files, dirs: fs.dirs };
+        }
+        i = i + 1;
+    }
+    files.push(TeFile { path: path, content: content });
+    return TeFs { files: files, dirs: fs.dirs };
+}
+
+fn te_fs_remove(fs: TeFs, path: Str) -> TeFs {
+    let out: Vec<TeFile> = Vec::new();
+    let i: u64 = 0;
+    while i < fs.files.len() {
+        if !te_str_eq(fs.files[i].path, path) {
+            out.push(fs.files[i]);
+        }
+        i = i + 1;
+    }
+    return TeFs { files: out, dirs: fs.dirs };
+}
+
+fn te_fs_dir_exists(fs: TeFs, dir: Str) -> bool {
+    let i: u64 = 0;
+    while i < fs.dirs.len() {
+        if te_str_eq(fs.dirs[i], dir) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn te_read_file(fs: TeFs, path: Str) -> Option<Str> {
+    return te_fs_read(fs, path);
+}
+
+fn te_strip_slashes(s: Str) -> u64 {
+    let i: u64 = s.len;
+    while i > 0 && str_byte_at(s, i - 1) == 47 {
+        i = i - 1;
+    }
+    return i;
+}
+
+fn te_find_slash(s: Str, upto: u64) -> i64 {
+    let i: u64 = upto;
+    while i > 0 {
+        i = i - 1;
+        if str_byte_at(s, i) == 47 {
+            return i as i64;
+        }
+    }
+    return -1;
+}
+
+fn te_basename(name: Str) -> Str {
+    let i: u64 = te_strip_slashes(name);
+    if i == 0 {
+        return te_str_slice(name, 0, 0);
+    }
+    let j: i64 = te_find_slash(name, i - 1);
+    if j < 0 {
+        return te_str_slice(name, 0, i);
+    }
+    return te_str_slice(name, (j + 1) as u64, i);
+}
+
+fn te_dirname(name: Str) -> Str {
+    let i: u64 = te_strip_slashes(name);
+    if i == 0 {
+        return str_from_string(".");
+    }
+    let j: i64 = te_find_slash(name, i - 1);
+    if j < 0 {
+        return str_from_string(".");
+    }
+    if j == 0 {
+        return str_from_string("/");
+    }
+    return te_str_slice(name, 0, j as u64);
+}
+
+fn te_concat_path(dir: Str, file: Str) -> Str {
+    if dir.len == 0 {
+        return file;
+    }
+    if str_byte_at(dir, dir.len - 1) == 47 {
+        return str_cat(dir, file);
+    }
+    return str_cat(str_cat(dir, str_from_string("/")), file);
+}
+
+fn te_merge_records(base: JsonT, overlay: JsonT) -> JsonT {
+    return match base {
+        JsonT::JObject(base_fields) => { te_merge_records_obj(base_fields, overlay) },
+        JsonT::JNull => { overlay },
+        JsonT::JBool(b) => { overlay },
+        JsonT::JNumber(raw) => { overlay },
+        JsonT::JString(s) => { overlay },
+        JsonT::JArray(items) => { overlay },
+    };
+}
+
+fn te_merge_records_obj(base_fields: Vec<JsonTField>, overlay: JsonT) -> JsonT {
+    return match overlay {
+        JsonT::JObject(overlay_fields) => { JsonT::JObject(te_merge_fields(base_fields, overlay_fields)) },
+        JsonT::JNull => { overlay },
+        JsonT::JBool(b) => { overlay },
+        JsonT::JNumber(raw) => { overlay },
+        JsonT::JString(s) => { overlay },
+        JsonT::JArray(items) => { overlay },
+    };
+}
+
+fn te_merge_fields(base_fields: Vec<JsonTField>, overlay_fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = base_fields;
+    let i: u64 = 0;
+    while i < overlay_fields.len() {
+        let key: Str = overlay_fields[i].key;
+        let value: JsonT = overlay_fields[i].value;
+        let existing: Option<JsonT> = te_fields_lookup(fields, key);
+        match existing {
+            Option::None => {
+                fields.push(JsonTField { key: key, value: value });
+            },
+            Option::Some(existing_value) => {
+                let merged: JsonT = te_merge_pair(existing_value, value);
+                fields = te_fields_set(fields, key, merged);
+            },
+        }
+        i = i + 1;
+    }
+    return fields;
+}
+
+fn te_merge_pair(existing: JsonT, value: JsonT) -> JsonT {
+    return match existing {
+        JsonT::JObject(existing_fields) => { te_merge_pair_obj(existing_fields, value) },
+        JsonT::JNull => { value },
+        JsonT::JBool(b) => { value },
+        JsonT::JNumber(raw) => { value },
+        JsonT::JString(s) => { value },
+        JsonT::JArray(items) => { value },
+    };
+}
+
+fn te_merge_pair_obj(existing_fields: Vec<JsonTField>, value: JsonT) -> JsonT {
+    return match value {
+        JsonT::JObject(value_fields) => { te_merge_records(JsonT::JObject(existing_fields), JsonT::JObject(value_fields)) },
+        JsonT::JNull => { value },
+        JsonT::JBool(b) => { value },
+        JsonT::JNumber(raw) => { value },
+        JsonT::JString(s) => { value },
+        JsonT::JArray(items) => { value },
+    };
+}
+
+fn te_fields_lookup(fields: Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    let i: u64 = 0;
+    while i < fields.len() {
+        if te_str_eq(fields[i].key, key) {
+            return Option::Some(fields[i].value);
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+fn te_cli_config_content(env_content: Option<Str>) -> Option<JsonT> {
+    return match env_content {
+        Option::None => { Option::None },
+        Option::Some(text) => { te_cli_config_content_text(text) },
+    };
+}
+
+fn te_cli_config_content_text(text: Str) -> Option<JsonT> {
+    if text.len == 0 {
+        return Option::None;
+    }
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    return match parsed {
+        Option::None => { Option::None },
+        Option::Some(json) => { te_json_if_object(json) },
+    };
+}
+
+fn te_json_if_object(json: JsonT) -> Option<JsonT> {
+    return match json {
+        JsonT::JObject(fields) => { Option::Some(JsonT::JObject(fields)) },
+        _ => { Option::None },
+    };
+}
+
+fn te_load_config(fs: TeFs, env_content: Option<Str>, path: Str) -> JsonT {
+    let found: Option<Str> = te_read_file(fs, path);
+    let text_opt: Option<Str> = match found {
+        Option::Some(text) => { Option::Some(text) },
+        Option::None => {
+            if te_str_eq(te_basename(path), str_from_string("cli.json")) {
+                te_read_file(fs, te_concat_path(te_dirname(path), str_from_string("tui.json")))
+            } else {
+                Option::None
+            }
+        },
+    };
+    let file: JsonT = match text_opt {
+        Option::None => { te_empty_object() },
+        Option::Some(text) => {
+            let parsed: Option<JsonT> = jsonm_parse(text);
+            match parsed {
+                Option::None => { te_empty_object() },
+                Option::Some(json) => { json },
+            }
+        },
+    };
+    let content: Option<JsonT> = te_cli_config_content(env_content);
+    return match content {
+        Option::None => { file },
+        Option::Some(env_json) => { te_merge_records(file, env_json) },
+    };
+}
+
+fn te_stored_of_config(config: JsonT, setting: TeSetting) -> Option<TeSettingValue> {
+    let found: Option<JsonT> = te_get_path(config, setting.path);
+    return match found {
+        Option::None => { Option::None },
+        Option::Some(json) => { te_setting_value_of_json(json) },
+    };
+}
+
+fn te_stored_lookup(config: JsonT, setting: TeSetting) -> Option<TeSettingValue> {
+    return te_stored_of_config(config, setting);
+}
+
+struct TeMkdirResult {
+    fs: TeFs,
+    created: Vec<Str>,
+}
+
+fn te_mkdir_p(fs: TeFs, dir: Str) -> TeMkdirResult {
+    let created: Vec<Str> = Vec::new();
+    let current: TeFs = fs;
+    if dir.len > 0 && !te_str_eq(dir, str_from_string(".")) && !te_fs_dir_exists(current, dir) {
+        let parent_result: TeMkdirResult = te_mkdir_p(current, te_dirname(dir));
+        current = parent_result.fs;
+        let i: u64 = 0;
+        while i < parent_result.created.len() {
+            created.push(parent_result.created[i]);
+            i = i + 1;
+        }
+        let dirs: Vec<Str> = current.dirs;
+        dirs.push(dir);
+        current = TeFs { files: current.files, dirs: dirs };
+        created.push(dir);
+    }
+    return TeMkdirResult { fs: current, created: created };
+}
+
+struct TeSaveResult {
+    config: JsonT,
+    fs: TeFs,
+    created: Vec<Str>,
+}
+
+fn te_save_setting(fs: TeFs, path: Str, config: JsonT, setting: TeSetting, value: TeSettingValue) -> TeSaveResult {
+    let new_config: JsonT = te_set_path(config, setting.path, te_json_of_setting_value(value));
+    let mkdir_result: TeMkdirResult = te_mkdir_p(fs, te_dirname(path));
+    let current: TeFs = mkdir_result.fs;
+    let tmp: Str = str_cat(path, str_from_string(".tmp"));
+    let content: Str = str_cat(json_t_to_string_pretty(new_config), str_from_string("\n"));
+    current = te_fs_write(current, tmp, content);
+    current = te_fs_remove(current, tmp);
+    current = te_fs_write(current, path, content);
+    return TeSaveResult { config: new_config, fs: current, created: mkdir_result.created };
+}
+
+fn te_find_setting(id: Str) -> Option<TeSetting> {
+    let settings: Vec<TeSetting> = te_settings();
+    let i: u64 = 0;
+    while i < settings.len() {
+        if te_str_eq(te_setting_id(te_clone_setting(settings[i])), id) {
+            return Option::Some(te_clone_setting(settings[i]));
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+// ---------- MCP toggle decision ----------
+
+enum TeMcpToggle {
+    TeMcpConnect(Str),
+    TeMcpDisconnect(Str),
+    TeMcpSignIn(Str),
+    TeMcpBusy,
+    TeMcpUnknown,
+}
+
+fn te_mcp_toggle(loading: Vec<Str>, servers: Vec<TeMcpServer>, name: Str) -> TeMcpToggle {
+    let i: u64 = 0;
+    while i < loading.len() {
+        if te_str_eq(loading[i], name) {
+            return TeMcpToggle::TeMcpBusy;
+        }
+        i = i + 1;
+    }
+    let found: Option<TeMcpServer> = Option::None;
+    let j: u64 = 0;
+    while j < servers.len() {
+        if te_str_eq(servers[j].name, name) {
+            found = Option::Some(te_clone_mcp_server(servers[j]));
+            break;
+        }
+        j = j + 1;
+    }
+    return match found {
+        Option::None => { TeMcpToggle::TeMcpUnknown },
+        Option::Some(server) => {
+            if te_str_eq(server.status, str_from_string("pending")) {
+                TeMcpToggle::TeMcpBusy
+            } else {
+                if te_str_eq(server.status, str_from_string("needs_auth")) {
+                    match server.integration_id {
+                        Option::Some(integration) => { TeMcpToggle::TeMcpSignIn(integration) },
+                        Option::None => { TeMcpToggle::TeMcpConnect(name) },
+                    }
+                } else {
+                    if te_str_eq(server.status, str_from_string("connected")) {
+                        TeMcpToggle::TeMcpDisconnect(name)
+                    } else {
+                        TeMcpToggle::TeMcpConnect(name)
+                    }
+                }
+            }
+        },
+    };
+}
+
+fn te_mcp_settle(loading: Vec<Str>, name: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < loading.len() {
+        if !te_str_eq(loading[i], name) {
+            out.push(loading[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+struct TeErrorDetail {
+    title: Str,
+    message: Str,
+    body: Str,
+}
+
+fn te_mcp_error_detail(server: TeMcpServer) -> TeErrorDetail {
+    let message: Str = match server.error {
+        Option::None => { str_from_string("Unknown MCP connection error") },
+        Option::Some(error) => { error },
+    };
+    let body: Str = str_cat(str_cat(str_cat(str_from_string("Status: "), server.status), str_from_string("\nConfiguration: mcp.servers.")), server.name);
+    body = match server.integration_id {
+        Option::None => { body },
+        Option::Some(integration) => { str_cat(str_cat(body, str_from_string("\nIntegration: ")), integration) },
+    };
+    return TeErrorDetail { title: str_cat(str_from_string("MCP server: "), server.name), message: message, body: body };
+}
+
+// ---------- debug clipboard ----------
+
+fn te_base64(input: Str) -> Str {
+    let alphabet: Str = str_from_string("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let out: Vec<u8> = Vec::new();
+    let len: u64 = input.len;
+    let i: u64 = 0;
+    while i < len {
+        let a: u64 = str_byte_at(input, i) as u64;
+        let b: u64 = if i + 1 < len { str_byte_at(input, i + 1) as u64 } else { 0 };
+        let c: u64 = if i + 2 < len { str_byte_at(input, i + 2) as u64 } else { 0 };
+        out.push(str_byte_at(alphabet, a >> 2));
+        out.push(str_byte_at(alphabet, ((a & 3) << 4) | (b >> 4)));
+        if i + 1 < len {
+            out.push(str_byte_at(alphabet, ((b & 15) << 2) | (c >> 6)));
+        } else {
+            out.push(61 as u8);
+        }
+        if i + 2 < len {
+            out.push(str_byte_at(alphabet, c & 63));
+        } else {
+            out.push(61 as u8);
+        }
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+fn te_osc52(text: Str) -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    bytes.push(27 as u8);
+    let mid: Str = str_cat(str_from_string("]52;c;"), te_base64(text));
+    let i: u64 = 0;
+    while i < mid.len {
+        bytes.push(str_byte_at(mid, i));
+        i = i + 1;
+    }
+    bytes.push(7 as u8);
+    return str_from_vec(bytes);
+}
+
+struct TeEnvPair {
+    name: Str,
+    value: Str,
+}
+
+fn te_env_get(env: &Vec<TeEnvPair>, name: Str) -> Option<Str> {
+    let i: u64 = 0;
+    while i < env.len() {
+        if te_str_eq(env[i].name, name) {
+            return Option::Some(env[i].value);
+        }
+        i = i + 1;
+    }
+    return Option::None;
+}
+
+fn te_env_present(env: &Vec<TeEnvPair>, name: Str) -> bool {
+    return match te_env_get(env, name) {
+        Option::None => { false },
+        Option::Some(value) => { true },
+    };
+}
+
+fn te_osc52_wrapped(env: &Vec<TeEnvPair>, text: Str) -> Str {
+    let seq: Str = te_osc52(text);
+    if te_env_present(env, str_from_string("TMUX")) {
+        let bytes: Vec<u8> = Vec::new();
+        bytes.push(27 as u8);
+        let head: Str = str_from_string("Ptmux;");
+        let i: u64 = 0;
+        while i < head.len {
+            bytes.push(str_byte_at(head, i));
+            i = i + 1;
+        }
+        bytes.push(27 as u8);
+        let j: u64 = 0;
+        while j < seq.len {
+            bytes.push(str_byte_at(seq, j));
+            j = j + 1;
+        }
+        bytes.push(27 as u8);
+        bytes.push(92 as u8);
+        return str_from_vec(bytes);
+    }
+    if te_env_present(env, str_from_string("STY")) {
+        let bytes: Vec<u8> = Vec::new();
+        bytes.push(27 as u8);
+        bytes.push(80 as u8);
+        let j: u64 = 0;
+        while j < seq.len {
+            bytes.push(str_byte_at(seq, j));
+            j = j + 1;
+        }
+        bytes.push(27 as u8);
+        bytes.push(92 as u8);
+        return str_from_vec(bytes);
+    }
+    return seq;
+}
+
+fn te_osc52_sequences(env: &Vec<TeEnvPair>, text: Str) -> Str {
+    let seq: Str = te_osc52(text);
+    if te_env_present(env, str_from_string("TMUX")) || te_env_present(env, str_from_string("STY")) {
+        return str_cat(seq, te_osc52_wrapped(env, text));
+    }
+    return seq;
+}
+
+fn te_utf16le_bom(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(255 as u8);
+    out.push(254 as u8);
+    let len: u64 = text.len;
+    let i: u64 = 0;
+    while i < len {
+        let byte: u64 = str_byte_at(text, i) as u64;
+        let cp: u64 = 0;
+        let width: u64 = 1;
+        if byte < 128 {
+            cp = byte;
+            width = 1;
+        } else {
+            if byte < 224 && i + 1 < len {
+                cp = ((byte & 31) << 6) | ((str_byte_at(text, i + 1) as u64) & 63);
+                width = 2;
+            } else {
+                if byte < 240 && i + 2 < len {
+                    cp = ((byte & 15) << 12) | (((str_byte_at(text, i + 1) as u64) & 63) << 6) | ((str_byte_at(text, i + 2) as u64) & 63);
+                    width = 3;
+                } else {
+                    if i + 3 < len {
+                        cp = ((byte & 7) << 18) | (((str_byte_at(text, i + 1) as u64) & 63) << 12) | (((str_byte_at(text, i + 2) as u64) & 63) << 6) | ((str_byte_at(text, i + 3) as u64) & 63);
+                        width = 4;
+                    } else {
+                        cp = 65533;
+                        width = 1;
+                    }
+                }
+            }
+        }
+        if cp < 65536 {
+            out.push((cp & 255) as u8);
+            out.push((cp >> 8) as u8);
+        } else {
+            let v: u64 = cp - 65536;
+            let hi: u64 = 55296 | (v >> 10);
+            let lo: u64 = 56320 | (v & 1023);
+            out.push((hi & 255) as u8);
+            out.push((hi >> 8) as u8);
+            out.push((lo & 255) as u8);
+            out.push((lo >> 8) as u8);
+        }
+        i = i + width;
+    }
+    return str_from_vec(out);
+}
+
+fn te_clipboard_commands() -> Vec<Str> {
+    let commands: Vec<Str> = Vec::new();
+    commands.push(str_from_string("pbcopy"));
+    commands.push(str_from_string("wl-copy"));
+    commands.push(str_from_string("xclip -selection clipboard"));
+    commands.push(str_from_string("xsel --clipboard --input"));
+    commands.push(str_from_string("clip.exe"));
+    return commands;
+}
+
+struct TeRunScript {
+    command: Str,
+    ok: bool,
+    raises: bool,
+}
+
+struct TeClipboardFacts {
+    env: Vec<TeEnvPair>,
+    existing: Vec<Str>,
+    script: Vec<TeRunScript>,
+}
+
+struct TeRunCall {
+    command: Str,
+    payload: Str,
+}
+
+struct TeCopyResult {
+    emitted: Str,
+    runs: Vec<TeRunCall>,
+    result: bool,
+}
+
+fn te_first_word(command: Str) -> Str {
+    let i: u64 = 0;
+    while i < command.len && str_byte_at(command, i) != 32 {
+        i = i + 1;
+    }
+    return te_str_slice(command, 0, i);
+}
+
+fn te_command_exists(facts: &TeClipboardFacts, command: Str) -> bool {
+    let name: Str = te_first_word(command);
+    let i: u64 = 0;
+    while i < facts.existing.len() {
+        if te_str_eq(facts.existing[i], name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn te_run(facts: &TeClipboardFacts, runs: &Vec<TeRunCall>, command: Str, payload: Str) -> bool {
+    runs.push(TeRunCall { command: command, payload: payload });
+    let i: u64 = 0;
+    while i < facts.script.len() {
+        if te_str_eq(facts.script[i].command, command) {
+            if facts.script[i].raises {
+                return false;
+            }
+            return facts.script[i].ok;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn te_strip_nul(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        if str_byte_at(text, i) != 0 {
+            out.push(str_byte_at(text, i));
+        }
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn te_copy_to_clipboard(facts: TeClipboardFacts, text: Str) -> TeCopyResult {
+    let clean: Str = te_strip_nul(text);
+    let emitted: Str = te_osc52_sequences(&facts.env, clean);
+    let runs: Vec<TeRunCall> = Vec::new();
+    if te_env_present(&facts.env, str_from_string("TMUX")) && te_command_exists(&facts, str_from_string("tmux load-buffer -w -")) {
+        let ignored: bool = te_run(&facts, &runs, str_from_string("tmux load-buffer -w -"), clean);
+    }
+    let remote: bool = te_env_present(&facts.env, str_from_string("SSH_CONNECTION")) || te_env_present(&facts.env, str_from_string("SSH_CLIENT")) || te_env_present(&facts.env, str_from_string("SSH_TTY")) || te_env_present(&facts.env, str_from_string("MOSH_CONNECTION"));
+    if remote {
+        return TeCopyResult { emitted: emitted, runs: runs, result: true };
+    }
+    let wsl: bool = te_env_present(&facts.env, str_from_string("WSL_DISTRO_NAME")) || te_env_present(&facts.env, str_from_string("WSL_INTEROP"));
+    let commands: Vec<Str> = Vec::new();
+    if wsl {
+        commands.push(str_from_string("clip.exe"));
+    } else {
+        let all: Vec<Str> = te_clipboard_commands();
+        let i: u64 = 0;
+        while i < all.len() {
+            let command: Str = all[i];
+            let keep: bool = true;
+            if te_str_eq(command, str_from_string("wl-copy")) {
+                keep = te_env_present(&facts.env, str_from_string("WAYLAND_DISPLAY"));
+            } else {
+                if te_str_eq(command, str_from_string("xclip -selection clipboard")) || te_str_eq(command, str_from_string("xsel --clipboard --input")) {
+                    keep = te_env_present(&facts.env, str_from_string("DISPLAY"));
+                }
+            }
+            if keep {
+                commands.push(command);
+            }
+            i = i + 1;
+        }
+    }
+    let j: u64 = 0;
+    let done: bool = false;
+    while j < commands.len() && !done {
+        let command: Str = commands[j];
+        if te_command_exists(&facts, command) {
+            let payload: Str = if te_str_eq(command, str_from_string("clip.exe")) { te_utf16le_bom(clean) } else { clean };
+            if te_run(&facts, &runs, command, payload) {
+                done = true;
+            }
+        }
+        j = j + 1;
+    }
+    return TeCopyResult { emitted: emitted, runs: runs, result: true };
+}
+
+struct TeOpenResult {
+    command: Option<Str>,
+    result: bool,
+}
+
+fn te_open_url(url: Str, open_exists: bool, xdg_exists: bool, exit_zero: bool) -> TeOpenResult {
+    if open_exists {
+        return TeOpenResult { command: Option::Some(str_from_string("open")), result: exit_zero };
+    }
+    if xdg_exists {
+        return TeOpenResult { command: Option::Some(str_from_string("xdg-open")), result: exit_zero };
+    }
+    return TeOpenResult { command: Option::None, result: false };
+}
+
+// ---------- rename submit ----------
+
+enum TeRenameResult {
+    TeRenameNoop,
+    TeRenameSubmit(Str),
+}
+
+fn te_rename_submit(value: Str) -> TeRenameResult {
+    let confirmed: Option<Str> = te_rename_confirm(value);
+    return match confirmed {
+        Option::None => { TeRenameResult::TeRenameNoop },
+        Option::Some(title) => { TeRenameResult::TeRenameSubmit(title) },
+    };
+}
+
+// ---------- usage lines ----------
+
+struct TeGoRow {
+    title: Str,
+    description: Str,
+    footer: Str,
+}
+
+struct TeUsageRow {
+    name: Str,
+    footer: Option<Str>,
+}
+
+struct TeUsageLimits {
+    workspace: Option<Str>,
+    resets: Option<Str>,
+    go_rows: Vec<TeGoRow>,
+    rows: Vec<TeUsageRow>,
+}
+
+enum TeUsageState {
+    TeUsageLoading,
+    TeUsageSignedOut,
+    TeUsageLimitsState(TeUsageLimits),
+}
+
+fn te_usage_signed_out_line() -> Str {
+    return str_from_string("Sign in to OpenCode Console with /connect to see your workspace's usage limits.");
+}
+
+fn te_usage_empty_line() -> Str {
+    return str_from_string("No limits apply to your models. Paid models stop only if the workspace runs out of credits.");
+}
+
+fn te_usage_lines(state: TeUsageState) -> Vec<Str> {
+    return match state {
+        TeUsageState::TeUsageLoading => {
+            let lines: Vec<Str> = Vec::new();
+            lines.push(te_usage_loading());
+            lines
+        },
+        TeUsageState::TeUsageSignedOut => {
+            let lines: Vec<Str> = Vec::new();
+            lines.push(te_usage_signed_out_line());
+            lines
+        },
+        TeUsageState::TeUsageLimitsState(limits) => { te_usage_limits_lines(limits) },
+    };
+}
+
+fn te_usage_limits_lines(limits: TeUsageLimits) -> Vec<Str> {
+    let lines: Vec<Str> = Vec::new();
+    match limits.workspace {
+        Option::None => {},
+        Option::Some(name) => {
+            lines.push(str_cat(str_from_string("Workspace: "), name));
+        },
+    }
+    match limits.resets {
+        Option::None => {},
+        Option::Some(resets) => {
+            lines.push(resets);
+        },
+    }
+    if limits.go_rows.len() == 0 && limits.rows.len() == 0 {
+        lines.push(te_usage_empty_line());
+        return lines;
+    }
+    if limits.go_rows.len() > 0 {
+        lines.push(str_from_string("OpenCode Go"));
+        let i: u64 = 0;
+        while i < limits.go_rows.len() {
+            lines.push(str_cat(str_cat(str_cat(str_cat(limits.go_rows[i].title, str_from_string("  ")), limits.go_rows[i].description), str_from_string("  ")), limits.go_rows[i].footer));
+            i = i + 1;
+        }
+    }
+    if limits.go_rows.len() > 0 && limits.rows.len() > 0 {
+        lines.push(str_from_string("Console limits"));
+    }
+    let j: u64 = 0;
+    while j < limits.rows.len() {
+        match limits.rows[j].footer {
+            Option::None => {
+                lines.push(limits.rows[j].name);
+            },
+            Option::Some(footer) => {
+                lines.push(str_cat(str_cat(limits.rows[j].name, str_from_string("  ")), footer));
+            },
+        }
+        j = j + 1;
+    }
+    return lines;
+}
+
+fn te_usage_lines_of_session(tokens: Option<i64>, cost_bits: u64, model_name: Option<Str>) -> Vec<Str> {
+    let lines: Vec<Str> = Vec::new();
+    match tokens {
+        Option::None => {
+            lines.push(str_from_string("Tokens: n/a"));
+        },
+        Option::Some(count) => {
+            lines.push(str_cat(str_from_string("Tokens: "), te_int_to_string(count)));
+        },
+    }
+    lines.push(str_cat(str_from_string("Cost: $"), te_sprintf_2f(cost_bits)));
+    match model_name {
+        Option::None => {},
+        Option::Some(name) => {
+            lines.push(te_usage_no_limits(name));
+        },
+    }
+    return lines;
+}
+fn te_settings_a(settings: &Vec<TeSetting>) {
+    te_settings_a1(settings);
+    te_settings_a2(settings);
+}
+
+fn te_settings_a1(settings: &Vec<TeSetting>) {
+    settings.push(te_mk_setting(str_from_string("Theme"), str_from_string("Appearance"), te_path2(str_from_string("theme"), str_from_string("name")), str_from_string("Color theme used across the interface"), TeSettingValue::TeSString(str_from_string("opencode"))));
+    settings.push(te_mk_setting(str_from_string("Color mode"), str_from_string("Appearance"), te_path2(str_from_string("theme"), str_from_string("mode")), str_from_string("Dark or light variant, or follow the system"), TeSettingValue::TeSString(str_from_string("system"))));
+    settings.push(te_mk_setting(str_from_string("Animations"), str_from_string("Appearance"), te_path1(str_from_string("animations")), str_from_string("Whether spinners and transitions animate"), TeSettingValue::TeSBool(false)));
+    settings.push(te_mk_setting(str_from_string("Sidebar"), str_from_string("Session"), te_path2(str_from_string("session"), str_from_string("sidebar")), str_from_string("Whether the sidebar shows when there is room"), TeSettingValue::TeSString(str_from_string("auto"))));
+    settings.push(te_mk_setting(str_from_string("Scrollbar"), str_from_string("Session"), te_path2(str_from_string("session"), str_from_string("scrollbar")), str_from_string("Whether a scrollbar is shown next to the chat"), TeSettingValue::TeSBool(false)));
+    settings.push(te_mk_setting(str_from_string("Scroll on send"), str_from_string("Session"), te_path2(str_from_string("session"), str_from_string("submit_scroll")), str_from_string("Whether sending a prompt jumps to the latest message"), TeSettingValue::TeSString(str_from_string("bottom"))));
+}
+
+fn te_settings_a2(settings: &Vec<TeSetting>) {
+    settings.push(te_mk_setting(str_from_string("Thinking"), str_from_string("Session"), te_path2(str_from_string("session"), str_from_string("thinking")), str_from_string("Whether model thinking is shown in the chat"), TeSettingValue::TeSString(str_from_string("hide"))));
+    settings.push(te_mk_setting(str_from_string("Markdown"), str_from_string("Session"), te_path2(str_from_string("session"), str_from_string("markdown")), str_from_string("Whether chat markdown is rendered or shown as source"), TeSettingValue::TeSString(str_from_string("rendered"))));
+    settings.push(te_mk_setting(str_from_string("Tool grouping"), str_from_string("Session"), te_path2(str_from_string("session"), str_from_string("grouping")), str_from_string("Whether consecutive reads and searches are grouped"), TeSettingValue::TeSString(str_from_string("auto"))));
+    settings.push(te_mk_setting(str_from_string("Verbosity"), str_from_string("Session"), te_path2(str_from_string("session"), str_from_string("verbosity")), str_from_string("How much tool activity is shown in the chat"), TeSettingValue::TeSString(str_from_string("low"))));
+    settings.push(te_mk_setting(str_from_string("Transcript images"), str_from_string("Session"), te_path2(str_from_string("session"), str_from_string("image_preview")), str_from_string("Whether images are shown in the chat"), TeSettingValue::TeSBool(false)));
+    settings.push(te_mk_setting(str_from_string("TPS"), str_from_string("Session"), te_path2(str_from_string("session"), str_from_string("tps")), str_from_string("Whether tokens per second are shown for responses"), TeSettingValue::TeSBool(true)));
+    settings.push(te_mk_setting(str_from_string("New session location"), str_from_string("Session"), te_path2(str_from_string("session"), str_from_string("new_location")), str_from_string("Directory new sessions start in"), TeSettingValue::TeSString(str_from_string("launch"))));
+}
+
+fn te_settings_b(settings: &Vec<TeSetting>) {
+    te_settings_b1(settings);
+    te_settings_b2(settings);
+}
+
+fn te_settings_b1(settings: &Vec<TeSetting>) {
+    settings.push(te_mk_setting(str_from_string("Permissions"), str_from_string("Session"), te_path2(str_from_string("session"), str_from_string("permissions")), str_from_string("Whether permission requests ask you or auto accept"), TeSettingValue::TeSString(str_from_string("prompt"))));
+    settings.push(te_mk_setting(str_from_string("Mode"), str_from_string("Tabs"), te_path2(str_from_string("tabs"), str_from_string("mode")), str_from_string("Whether sessions open in tabs"), TeSettingValue::TeSString(str_from_string("auto"))));
+    settings.push(te_mk_setting(str_from_string("Scope"), str_from_string("Tabs"), te_path2(str_from_string("tabs"), str_from_string("scope")), str_from_string("Whether tabs are per directory or shared everywhere"), TeSettingValue::TeSString(str_from_string("cwd"))));
+    settings.push(te_mk_setting(str_from_string("Layout"), str_from_string("Tabs"), te_path2(str_from_string("tabs"), str_from_string("layout")), str_from_string("Whether tabs run along the top or down the side"), TeSettingValue::TeSString(str_from_string("horizontal"))));
+    settings.push(te_mk_setting(str_from_string("Indicators"), str_from_string("Tabs"), te_path2(str_from_string("tabs"), str_from_string("indicators")), str_from_string("Whether tabs show status icons or always numbers"), TeSettingValue::TeSString(str_from_string("status"))));
+    settings.push(te_mk_setting(str_from_string("Layout"), str_from_string("Diffs"), te_path2(str_from_string("diffs"), str_from_string("view")), str_from_string("Whether diffs are side by side or in one column"), TeSettingValue::TeSString(str_from_string("auto"))));
+}
+
+fn te_settings_b2(settings: &Vec<TeSetting>) {
+    settings.push(te_mk_setting(str_from_string("Wrapping"), str_from_string("Diffs"), te_path2(str_from_string("diffs"), str_from_string("wrap")), str_from_string("Whether long lines in diffs wrap"), TeSettingValue::TeSString(str_from_string("word"))));
+    settings.push(te_mk_setting(str_from_string("File tree"), str_from_string("Diffs"), te_path2(str_from_string("diffs"), str_from_string("tree")), str_from_string("Whether a file tree is shown next to diffs"), TeSettingValue::TeSBool(true)));
+    settings.push(te_mk_setting(str_from_string("Single patch"), str_from_string("Diffs"), te_path2(str_from_string("diffs"), str_from_string("single")), str_from_string("Whether diffs show one file at a time"), TeSettingValue::TeSBool(false)));
+    settings.push(te_mk_setting(str_from_string("Scroll speed"), str_from_string("Input"), te_path2(str_from_string("scroll"), str_from_string("speed")), str_from_string("How far each scroll step moves"), TeSettingValue::TeSNumber(f64_to_bits(3.0))));
+    settings.push(te_mk_setting(str_from_string("Acceleration"), str_from_string("Input"), te_path2(str_from_string("scroll"), str_from_string("acceleration")), str_from_string("Whether scrolling speeds up the faster you scroll"), TeSettingValue::TeSBool(false)));
+    settings.push(te_mk_setting(str_from_string("Mouse"), str_from_string("Input"), te_path1(str_from_string("mouse")), str_from_string("Whether the interface responds to the mouse"), TeSettingValue::TeSBool(true)));
+    settings.push(te_mk_setting(str_from_string("Editor context"), str_from_string("Input"), te_path2(str_from_string("prompt"), str_from_string("editor")), str_from_string("Whether your editor's selection is added to prompts"), TeSettingValue::TeSBool(true)));
+}
+
+fn te_settings_c(settings: &Vec<TeSetting>) {
+    te_settings_c1(settings);
+    te_settings_c2(settings);
+}
+
+fn te_settings_c1(settings: &Vec<TeSetting>) {
+    settings.push(te_mk_setting(str_from_string("Large pastes"), str_from_string("Input"), te_path2(str_from_string("prompt"), str_from_string("paste")), str_from_string("Whether large pastes are summarized or shown in full"), TeSettingValue::TeSString(str_from_string("compact"))));
+    settings.push(te_mk_setting(str_from_string("Image previews"), str_from_string("Input"), te_path2(str_from_string("prompt"), str_from_string("image_preview")), str_from_string("Whether attached images are previewed in the prompt"), TeSettingValue::TeSBool(false)));
+    settings.push(te_mk_setting(str_from_string("Shortcut hints"), str_from_string("Input"), te_path2(str_from_string("prompt"), str_from_string("hints")), str_from_string("Whether agent and command shortcuts are shown under the prompt"), TeSettingValue::TeSBool(true)));
+    settings.push(te_mk_setting(str_from_string("Leader timeout"), str_from_string("Input"), te_path2(str_from_string("leader"), str_from_string("timeout")), str_from_string("How long the leader key waits for the next key"), TeSettingValue::TeSNumber(f64_to_bits(2000.0))));
+    settings.push(te_mk_setting(str_from_string("Notifications"), str_from_string("Alerts"), te_path2(str_from_string("attention"), str_from_string("notifications")), str_from_string("Whether to notify when a session needs attention"), TeSettingValue::TeSBool(false)));
+}
+
+fn te_settings_c2(settings: &Vec<TeSetting>) {
+    settings.push(te_mk_setting(str_from_string("Sounds"), str_from_string("Alerts"), te_path2(str_from_string("attention"), str_from_string("sound")), str_from_string("Whether a sound plays when a session needs attention"), TeSettingValue::TeSBool(false)));
+    settings.push(te_mk_setting(str_from_string("Volume"), str_from_string("Alerts"), te_path2(str_from_string("attention"), str_from_string("volume")), str_from_string("Volume of alert sounds"), TeSettingValue::TeSNumber(f64_to_bits(0.4))));
+    settings.push(te_mk_setting(str_from_string("Release highlights"), str_from_string("Alerts"), te_path1(str_from_string("highlights")), str_from_string("Whether release highlights are shown after an update"), TeSettingValue::TeSBool(true)));
+    settings.push(te_mk_setting(str_from_string("Window title"), str_from_string("Terminal"), te_path2(str_from_string("terminal"), str_from_string("title")), str_from_string("Whether the window title shows the current session"), TeSettingValue::TeSBool(true)));
+    settings.push(te_mk_setting(str_from_string("Copy behavior"), str_from_string("Terminal"), te_path2(str_from_string("terminal"), str_from_string("copy")), str_from_string("Whether selecting text copies it"), TeSettingValue::TeSString(str_from_string("select"))));
+    settings.push(te_mk_setting(str_from_string("Developer tools"), str_from_string("Debug"), te_path2(str_from_string("debug"), str_from_string("devtools")), str_from_string("Whether the developer tools bar is shown"), TeSettingValue::TeSBool(false)));
+}
+
