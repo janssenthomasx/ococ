@@ -2,7 +2,7 @@
 // store: files under <data>/blobs/<sha256>, one blob_v2 row
 // per blob, anchor-cursor listing, release/reclaim).
 //
-// Host face TODO(G124): the filesystem and the sqlite store
+// Host face TODO(G353): the filesystem and the sqlite store
 // are modeled as BsWorld (files map with modes, rows, refs,
 // released set); the wall clock (now), id generation
 // (id_counter over the fixed Identifier timestamp face),

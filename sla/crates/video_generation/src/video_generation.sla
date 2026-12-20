@@ -2,7 +2,7 @@
 // (video job service: kv records under video:<id>, leader
 // lease polling, blob downloads, 2h deadline, 24h retention).
 //
-// Host face TODO(G125): VgWorld carries the blob_store world,
+// Host face TODO(G354): VgWorld carries the blob_store world,
 // the kv map, the leader lease, the checking set, scripted
 // provider callbacks (status/download queues; progress and
 // cancel recorded as canonical events), and the clock is the

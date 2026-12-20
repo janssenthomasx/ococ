@@ -5,7 +5,7 @@
 // definitions, stateless Responses defaults, Messages adaptive
 // thinking, video hoisting, hosted stream recovery).
 //
-// TODO(G126): the provider_openai / provider_responses /
+// TODO(G355): the provider_openai / provider_responses /
 // provider_anthropic / turn / stream / ai_freeform /
 // provider_error / ai_core (Media, Content_part, Cache_policy)
 // surfaces this module composes are not yet ported as crates,

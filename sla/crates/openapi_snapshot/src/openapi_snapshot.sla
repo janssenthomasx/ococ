@@ -9,7 +9,7 @@
 // lib/openapi_snapshot.ml in batch Q (chunk fns + str_cat
 // groups in sla/crates/openapi/src/openapi_snapshot_face.sla);
 // this crate is the canonical home of the module surface and
-// re-exports that face under osnap_* names. TODO(G123): the
+// re-exports that face under osnap_* names. TODO(G352): the
 // face file still lives in the openapi crate; moving it here
 // and rewiring openapi onto this crate is left to the
 // merge/fix round.

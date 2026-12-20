@@ -4669,3 +4669,86 @@ never requests a host after shutdown in these scenarios.
   re-entrant call effects (wake/auto/overflow, store
   swap/remove, background-set replacement) and
   publish/persist raise points.
+## G351. Goal canonical crate alongside goal_wire mirror (batch Y)
+
+lib/goal.ml is now ported canonically as sla/crates/goal
+(Goal* shapes, templates verbatim, updated_at as f64 bits per
+G6). goal_wire still carries its Gw* mirror of the same pure
+layer from batch S; rewiring goal_wire onto the goal crate is
+left to the merge/fix round (both are differentially pinned to
+lib/goal.ml behavior).
+
+## G352. Openapi_snapshot data face lives in openapi crate (batch Y)
+
+sla/crates/openapi_snapshot re-exports the mechanically
+extracted data face from
+sla/crates/openapi/src/openapi_snapshot_face.sla (batch Q).
+Moving the face file into this crate and rewiring openapi
+onto it is left to the merge/fix round; payload identity is
+pinned by FNV-1a over the full base64 text on both sides.
+
+## G353 blob_store host face (batch Y)
+Filesystem + sqlite + wall clock + Identifier randomness are
+modeled as BsWorld in the SLA port (files map with modes,
+rows, blob_ref_v2 refs, released set, injected now/id
+counter, dir_is_file and fail_exec fault switches). The
+oracle runs the real lib/blob_store.ml over a temp dir with
+stub Sqlite_store (in-memory parser for exactly the statement
+shapes blob_store generates, CAST(x'..' AS TEXT) sql_text
+form), stub Message.Identifier.descending (fixed timestamp
+1700000000000 + counter, base62 tail formula mirrored in
+SLA), extracted Provider_bedrock sha256 face, real Json/Mime.
+mkdir_p tolerates an existing non-directory path, so a stage
+against a file-as-dir still consumes an id before write_part
+fails ENOTDIR -- modeled. release's 5s reclaim thread is
+modeled as register + flush_released/reclaim; transaction
+rollback on publish failure is modeled by ordering (row
+insert is the last fallible step before publish, publish
+failure after insert is not injected). OS error texts are
+canonicalized to the "Could not store blob(s) <id|hash>:"
+prefix on both sides.
+
+## G354 video_generation host face (batch Y)
+The service's host faces are modeled in VgWorld: the
+blob_store world (G353), the kv map (Vec of entries, scan
+sorted by key), the leader lease (owner/until, claimable
+when absent, same owner, or expired), the checking set
+(newline-joined id list), and scripted provider callbacks:
+status/download queues consumed FIFO, plus keyed statuses
+that answer per job id without consumption (mirroring the
+oracle's id-keyed tick callbacks so thread scheduling
+cannot swap them). The clock is the explicit now argument
+the original entry points already take. tick runs checks
+inline instead of forking a thread per job; the observable
+record state after the tick is the same. start_polling's
+loop is modeled by poll_flags plus explicit tick calls;
+retry_delay_s is accepted and ignored (delays are
+unobservable in record state). cancel's threaded callback
+is recorded as a canonical event; the differential sorts
+events before printing because the original's cancel
+callback order is thread-racy. Filename.extension's "." /
+".." basename special case is modeled in the posix branch.
+
+## G355 provider_meta dependency face (batch Y)
+provider_meta's dependencies provider_openai,
+provider_responses, provider_anthropic, turn, stream,
+ai_freeform, provider_error and ai_core are not ported
+yet, so their faces are mirrored locally in the
+provider_meta crate (per G112): request/message/part
+models (PmMessage/PmAnthMessage with kind+flags packing,
+requests split into core + opts parts threaded in
+parallel), the three body builders (chat, responses,
+messages) with cache-policy and media lowering, the
+freeform custom-tool face over JsonT, the error
+classifier with its regex engine (gateway label
+extraction hand-written), the stream JSON parser and
+SSE framing, the turn event model (PmEvent kinds), and
+the responses/meta/anthropic stream parsers. failwith
+paths are modeled as PmRes kind=1 Failure values. The
+process-global responses mint counter is threaded as an
+explicit &i64 through parser construction. PmError
+carries no http response (the original classify path
+never sets one). Namespace tool entries are not
+mirrored (unreachable from provider_meta's own face).
+When the dependency crates land, rewire to them and
+rerun the differential.
