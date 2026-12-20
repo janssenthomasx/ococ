@@ -1,0 +1,831 @@
+// Image_resize -- SLA port of lib/image_resize.ml (image
+// normalization decision logic: limits, base64 accounting,
+// header dimension parse, transparency sampling, size
+// ladder, encoder order, error shapes).
+//
+// The ffmpeg engine subprocess is modelled as injected
+// host facts (TODO(G87)): ffmpeg presence (env override /
+// which resolution), decodability probe outcome, RGBA
+// decode output, and per-encode candidate outcomes keyed
+// by (mime, quality, target dims). The port still builds
+// the exact ffmpeg argv for every engine call (including
+// the Lanczos scale filter and the Photon-quality ->
+// mjpeg qscale mapping) and records it in the result
+// trace; the differential oracle runs the real
+// run_ffmpeg against a fake ffmpeg script implementing
+// the same candidate rules.
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../message/src/message.sla"
+
+fn ir_lit(s: string) -> Str { return str_from_string(s); }
+fn ir_i64_s(n: i64) -> Str { return str_from_string(format("{}", n)); }
+
+struct IrLimits {
+    auto_resize: bool,
+    max_width: i64,
+    max_height: i64,
+    max_base64_bytes: i64,
+}
+
+fn ir_default_limits() -> IrLimits {
+    return IrLimits { auto_resize: true, max_width: 2000, max_height: 2000, max_base64_bytes: 5 * 1024 * 1024 };
+}
+
+struct IrConfigure {
+    has_auto_resize: bool,
+    auto_resize: bool,
+    has_max_width: bool,
+    max_width: i64,
+    has_max_height: bool,
+    max_height: i64,
+    has_max_base64_bytes: bool,
+    max_base64_bytes: i64,
+}
+
+fn ir_configure(limits: IrLimits, opts: &IrConfigure) -> IrLimits {
+    let out: IrLimits = limits;
+    if opts.has_auto_resize { out.auto_resize = opts.auto_resize; };
+    if opts.has_max_width { out.max_width = opts.max_width; };
+    if opts.has_max_height { out.max_height = opts.max_height; };
+    if opts.has_max_base64_bytes { out.max_base64_bytes = opts.max_base64_bytes; };
+    return out;
+}
+
+fn ir_no_configure() -> IrConfigure {
+    return IrConfigure {
+        has_auto_resize: false, auto_resize: false,
+        has_max_width: false, max_width: 0,
+        has_max_height: false, max_height: 0,
+        has_max_base64_bytes: false, max_base64_bytes: 0,
+    };
+}
+
+fn ir_json_clone_items(items: &Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(ir_json_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ir_json_clone_fields(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: ir_json_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ir_json_clone(j: &Json) -> Json {
+    return match j {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(n) => { Json::Int(n) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(s) => { Json::Text(s) },
+        Json::Arr(items) => { Json::Arr(ir_json_clone_items(&items)) },
+        Json::Obj(fields) => { Json::Obj(ir_json_clone_fields(&fields)) }
+    };
+}
+
+fn ir_field_in(fields: &Vec<JsonField>, name: Str) -> Option<Json> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) {
+            return Some(ir_json_clone(&fields[i].value));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ir_field(json: &Json, name: Str) -> Option<Json> {
+    return match json {
+        Json::Obj(fields) => { ir_field_in(&fields, name) },
+        _ => { None }
+    };
+}
+
+fn ir_opt_bool(fields: &Vec<JsonField>, name: Str, opts: &Vec<IrConfigure>) {
+    match ir_field_in(fields, name) {
+        Some(v) => {
+            match v {
+                Json::Bool(b) => { opts[0].has_auto_resize = true; opts[0].auto_resize = b; },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+}
+
+fn ir_opt_int(fields: &Vec<JsonField>, name: Str, which: i64, opts: &Vec<IrConfigure>) {
+    match ir_field_in(fields, name) {
+        Some(v) => {
+            match v {
+                Json::Int(n) => {
+                    if which == 0 { opts[0].has_max_width = true; opts[0].max_width = n; };
+                    if which == 1 { opts[0].has_max_height = true; opts[0].max_height = n; };
+                    if which == 2 { opts[0].has_max_base64_bytes = true; opts[0].max_base64_bytes = n; };
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+}
+
+fn ir_limits_of_image_obj(fields: &Vec<JsonField>) -> IrLimits {
+    let opts: Vec<IrConfigure> = Vec::new();
+    opts.push(ir_no_configure());
+    ir_opt_bool(fields, ir_lit("auto_resize"), &opts);
+    ir_opt_int(fields, ir_lit("max_width"), 0, &opts);
+    ir_opt_int(fields, ir_lit("max_height"), 1, &opts);
+    ir_opt_int(fields, ir_lit("max_base64_bytes"), 2, &opts);
+    return ir_configure(ir_default_limits(), &opts[0]);
+}
+
+fn ir_limits_of_image(image: &Json) -> IrLimits {
+    return match image {
+        Json::Obj(fields) => { ir_limits_of_image_obj(&fields) },
+        _ => { ir_default_limits() }
+    };
+}
+
+fn ir_limits_of_media(media: &Json) -> IrLimits {
+    return match ir_field(media, ir_lit("image")) {
+        Some(image) => { ir_limits_of_image(&image) },
+        None => { ir_default_limits() }
+    };
+}
+
+fn ir_limits_of_config_json(json: &Json) -> IrLimits {
+    return match ir_field(json, ir_lit("media")) {
+        Some(media) => { ir_limits_of_media(&media) },
+        None => { ir_default_limits() }
+    };
+}
+
+struct IrSizeError {
+    resource: Str,
+    width: i64,
+    height: i64,
+    bytes: i64,
+    max_width: i64,
+    max_height: i64,
+    max_bytes: i64,
+}
+
+enum IrError {
+    ResizerUnavailable,
+    DecodeError(Str),
+    SizeError(IrSizeError),
+}
+
+fn ir_error_message(e: &IrError) -> Str {
+    return match e {
+        IrError::ResizerUnavailable => { ir_lit("Image resizer unavailable") },
+        IrError::DecodeError(resource) => {
+            str_cat(ir_lit("Image could not be decoded: "), resource)
+        },
+        IrError::SizeError(se) => {
+            if se.width <= 0 || se.height <= 0 {
+                let out: Str = str_cat(ir_lit("Image "), se.resource);
+                out = str_cat(out, ir_lit(" has base64 size "));
+                out = str_cat(out, ir_i64_s(se.bytes));
+                out = str_cat(out, ir_lit(", exceeding configured limit "));
+                out = str_cat(out, ir_i64_s(se.max_bytes));
+                out = str_cat(out, ir_lit(" bytes"));
+                out
+            } else {
+                let out: Str = str_cat(ir_lit("Image "), se.resource);
+                out = str_cat(out, ir_lit(" is "));
+                out = str_cat(out, ir_i64_s(se.width));
+                out = str_cat(out, ir_lit("x"));
+                out = str_cat(out, ir_i64_s(se.height));
+                out = str_cat(out, ir_lit(" with base64 size "));
+                out = str_cat(out, ir_i64_s(se.bytes));
+                out = str_cat(out, ir_lit(", exceeding configured limits "));
+                out = str_cat(out, ir_i64_s(se.max_width));
+                out = str_cat(out, ir_lit("x"));
+                out = str_cat(out, ir_i64_s(se.max_height));
+                out = str_cat(out, ir_lit("/"));
+                out = str_cat(out, ir_i64_s(se.max_bytes));
+                out = str_cat(out, ir_lit(" bytes"));
+                out
+            }
+        }
+    };
+}
+
+struct IrContent {
+    mime: Str,
+    base64: Str,
+}
+
+fn ir_png_passthrough_max_base64_bytes() -> i64 { return 384 * 1024; }
+fn ir_small_png_max_pixels() -> i64 { return 256 * 256; }
+
+fn ir_base64_length(bytes: i64) -> i64 { return ((bytes + 2) / 3) * 4; }
+
+fn ir_b64_alpha_at(i: i64) -> i64 {
+    let alpha: Str = ir_lit("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    return str_byte(alpha, i as u64);
+}
+
+fn ir_base64_encode(text: Str) -> Str {
+    let n: i64 = text.len as i64;
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let a: i64 = str_byte(text, i as u64);
+        let b: i64 = if i + 1 < n { str_byte(text, (i + 1) as u64) } else { 0 };
+        let c: i64 = if i + 2 < n { str_byte(text, (i + 2) as u64) } else { 0 };
+        out.push(ir_b64_alpha_at(a >> 2) as u8);
+        out.push(ir_b64_alpha_at(((a & 3) << 4) | (b >> 4)) as u8);
+        if i + 1 < n {
+            out.push(ir_b64_alpha_at(((b & 15) << 2) | (c >> 6)) as u8);
+        } else {
+            out.push(61);
+        };
+        if i + 2 < n {
+            out.push(ir_b64_alpha_at(c & 63) as u8);
+        } else {
+            out.push(61);
+        };
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+fn ir_base64_value(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c - 65; };
+    if c >= 97 && c <= 122 { return c - 97 + 26; };
+    if c >= 48 && c <= 57 { return c - 48 + 52; };
+    if c == 43 { return 62; };
+    if c == 47 { return 63; };
+    return -1;
+}
+
+fn ir_b64_v(text: Str, idx: i64, last: bool, padding: i64, valid: &Vec<bool>) -> i64 {
+    let c: i64 = str_byte(text, idx as u64);
+    if c == 61 {
+        let j: i64 = idx % 4;
+        if last && j >= 4 - padding { return 0; };
+        valid[0] = false;
+        return 0;
+    };
+    let value: i64 = ir_base64_value(c);
+    if value < 0 { valid[0] = false; };
+    if value < 0 { return 0; };
+    return value;
+}
+
+fn ir_base64_decode(text: Str) -> Option<Str> {
+    let n: i64 = text.len as i64;
+    if n % 4 != 0 { return None; };
+    let padding: i64 = 0;
+    if n >= 2 && str_byte(text, (n - 1) as u64) == 61 && str_byte(text, (n - 2) as u64) == 61 {
+        padding = 2;
+    } else if n >= 1 && str_byte(text, (n - 1) as u64) == 61 {
+        padding = 1;
+    };
+    let out: Vec<u8> = Vec::new();
+    let valid: Vec<bool> = Vec::new();
+    valid.push(true);
+    let i: i64 = 0;
+    while i < n {
+        let last: bool = i + 4 == n;
+        let a: i64 = ir_b64_v(text, i, last, padding, &valid);
+        let b: i64 = ir_b64_v(text, i + 1, last, padding, &valid);
+        let c: i64 = ir_b64_v(text, i + 2, last, padding, &valid);
+        let d: i64 = ir_b64_v(text, i + 3, last, padding, &valid);
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if !(last && padding == 2) {
+            out.push((((b & 15) << 4) | (c >> 2)) as u8);
+        };
+        if !(last && padding >= 1) {
+            out.push((((c & 3) << 6) | d) as u8);
+        };
+        i = i + 4;
+    }
+    if valid[0] { return Some(str_from_vec(out)); };
+    return None;
+}
+
+// ---------- dimensions ----------
+
+fn ir_be16(s: Str, i: i64) -> i64 {
+    return (str_byte(s, i as u64) << 8) | str_byte(s, (i + 1) as u64);
+}
+
+fn ir_be32(s: Str, i: i64) -> i64 {
+    return (str_byte(s, i as u64) << 24) | (str_byte(s, (i + 1) as u64) << 16)
+        | (str_byte(s, (i + 2) as u64) << 8) | str_byte(s, (i + 3) as u64);
+}
+
+fn ir_le16(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64) | (str_byte(s, (i + 1) as u64) << 8);
+}
+
+fn ir_le24(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64) | (str_byte(s, (i + 1) as u64) << 8) | (str_byte(s, (i + 2) as u64) << 16);
+}
+
+fn ir_le32(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64) | (str_byte(s, (i + 1) as u64) << 8)
+        | (str_byte(s, (i + 2) as u64) << 16) | (str_byte(s, (i + 3) as u64) << 24);
+}
+
+fn ir_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+
+struct IrDims {
+    width: i64,
+    height: i64,
+}
+
+fn ir_jpeg_scan(bytes: Str, n: i64, i: i64) -> Option<IrDims> {
+    let pos: i64 = i;
+    let result: Option<IrDims> = None;
+    let done: bool = false;
+    while !done {
+        if pos + 9 > n {
+            done = true;
+        } else if str_byte(bytes, pos as u64) != 255 {
+            done = true;
+        } else {
+            let marker: i64 = str_byte(bytes, (pos + 1) as u64);
+            if marker == 216 || marker == 1 || (marker >= 208 && marker <= 215) {
+                pos = pos + 2;
+            } else {
+                let length: i64 = ir_be16(bytes, pos + 2);
+                if marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204 {
+                    result = Some(IrDims { width: ir_be16(bytes, pos + 7), height: ir_be16(bytes, pos + 5) });
+                    done = true;
+                } else {
+                    pos = pos + 2 + length;
+                };
+            };
+        };
+    }
+    return result;
+}
+
+fn ir_webp_dims(bytes: Str, n: i64) -> Option<IrDims> {
+    let kind: Str = str_sub(bytes, 12, 4);
+    if str_equal(kind, ir_lit("VP8X")) {
+        return Some(IrDims { width: ir_le24(bytes, 24) + 1, height: ir_le24(bytes, 27) + 1 });
+    };
+    if str_equal(kind, ir_lit("VP8L")) && n >= 25 {
+        let bits: i64 = ir_le32(bytes, 21);
+        return Some(IrDims { width: (bits & 16383) + 1, height: ((bits >> 14) & 16383) + 1 });
+    };
+    if str_equal(kind, ir_lit("VP8 ")) && n >= 30 {
+        return Some(IrDims { width: ir_le16(bytes, 26) & 16383, height: ir_le16(bytes, 28) & 16383 });
+    };
+    return None;
+}
+
+fn ir_dimensions(bytes: Str) -> Option<IrDims> {
+    let n: i64 = bytes.len as i64;
+    let png_sig: Vec<u8> = Vec::new();
+    png_sig.push(137); png_sig.push(80); png_sig.push(78); png_sig.push(71);
+    png_sig.push(13); png_sig.push(10); png_sig.push(26); png_sig.push(10);
+    if ir_starts_with(bytes, str_from_vec(png_sig)) && n >= 24 {
+        return Some(IrDims { width: ir_be32(bytes, 16), height: ir_be32(bytes, 20) });
+    };
+    let jpeg_sig: Vec<u8> = Vec::new();
+    jpeg_sig.push(255); jpeg_sig.push(216);
+    if ir_starts_with(bytes, str_from_vec(jpeg_sig)) {
+        return ir_jpeg_scan(bytes, n, 2);
+    };
+    if (ir_starts_with(bytes, ir_lit("GIF87a")) || ir_starts_with(bytes, ir_lit("GIF89a"))) && n >= 10 {
+        return Some(IrDims { width: ir_le16(bytes, 6), height: ir_le16(bytes, 8) });
+    };
+    if n >= 30 && str_equal(str_sub(bytes, 0, 4), ir_lit("RIFF")) && str_equal(str_sub(bytes, 8, 4), ir_lit("WEBP")) {
+        return ir_webp_dims(bytes, n);
+    };
+    if ir_starts_with(bytes, ir_lit("BM")) && n >= 26 {
+        let width: i64 = ir_le32(bytes, 18);
+        let height: i64 = ir_le32(bytes, 22);
+        let abs_h: i64 = height;
+        if abs_h < 0 { abs_h = 0 - abs_h; };
+        return Some(IrDims { width: width, height: abs_h });
+    };
+    return None;
+}
+
+// ---------- engine host model ----------
+
+struct IrEncodeRule {
+    mime: Str,
+    quality: i64,
+    tw: i64, // 0 = any
+    th: i64,
+    len: i64, // <0 = encode failure
+}
+
+struct IrHost {
+    ffmpeg_present: bool,
+    decodable: bool,
+    decode_ok: bool,
+    pixels: Str,
+    rules: Vec<IrEncodeRule>,
+    default_len: i64,
+}
+
+struct IrTrace {
+    calls: Vec<Str>,
+}
+
+fn ir_trace_push(trace: &Vec<IrTrace>, args: &Vec<Str>) {
+    let joined: Str = ir_lit("");
+    let i: i64 = 0;
+    while i < len(args) {
+        if i > 0 { joined = str_cat(joined, ir_lit(" ")); };
+        joined = str_cat(joined, args[i]);
+        i = i + 1;
+    }
+    trace[0].calls.push(joined);
+}
+
+fn ir_run_ffmpeg(host: &IrHost, trace: &Vec<IrTrace>, args: &Vec<Str>) -> bool {
+    let full: Vec<Str> = Vec::new();
+    full.push(ir_lit("-nostdin"));
+    full.push(ir_lit("-v"));
+    full.push(ir_lit("error"));
+    let i: i64 = 0;
+    while i < len(args) {
+        full.push(args[i]);
+        i = i + 1;
+    }
+    ir_trace_push(trace, &full);
+    return host.ffmpeg_present;
+}
+
+fn ir_decode_rgba(host: &IrHost, trace: &Vec<IrTrace>, bytes: Str) -> Option<Str> {
+    let args: Vec<Str> = Vec::new();
+    args.push(ir_lit("-i")); args.push(ir_lit("pipe:0"));
+    args.push(ir_lit("-frames:v")); args.push(ir_lit("1"));
+    args.push(ir_lit("-f")); args.push(ir_lit("rawvideo"));
+    args.push(ir_lit("-pix_fmt")); args.push(ir_lit("rgba"));
+    args.push(ir_lit("pipe:1"));
+    if !ir_run_ffmpeg(host, trace, &args) { return None; };
+    if !host.decode_ok { return None; };
+    return Some(host.pixels);
+}
+
+fn ir_decodable(host: &IrHost, trace: &Vec<IrTrace>, bytes: Str) -> bool {
+    let args: Vec<Str> = Vec::new();
+    args.push(ir_lit("-i")); args.push(ir_lit("pipe:0"));
+    args.push(ir_lit("-frames:v")); args.push(ir_lit("1"));
+    args.push(ir_lit("-f")); args.push(ir_lit("null"));
+    args.push(ir_lit("-"));
+    if !ir_run_ffmpeg(host, trace, &args) { return false; };
+    return host.decodable;
+}
+
+fn ir_qscale(quality: i64) -> i64 {
+    let v: i64 = (31.0 - ((quality as f64) * 0.29)) as i64;
+    if v < 2 { return 2; };
+    if v > 31 { return 31; };
+    return v;
+}
+
+fn ir_candidate_bytes(len: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len {
+        let byte: i64 = (i * 31 + len) % 256;
+        out.push(byte as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ir_encode_lookup(host: &IrHost, mime: Str, quality: i64, tw: i64, th: i64) -> i64 {
+    let i: i64 = 0;
+    while i < len(host.rules) {
+        let r: IrEncodeRule = host.rules[i];
+        if str_equal(r.mime, mime) && r.quality == quality
+            && (r.tw == 0 || r.tw == tw) && (r.th == 0 || r.th == th) {
+            return r.len;
+        };
+        i = i + 1;
+    }
+    return host.default_len;
+}
+
+fn ir_encode_rgba(host: &IrHost, trace: &Vec<IrTrace>, width: i64, height: i64,
+                  has_target: bool, tw: i64, th: i64, mime: Str, quality: i64,
+                  pixels: Str) -> Option<Str> {
+    let args: Vec<Str> = Vec::new();
+    args.push(ir_lit("-f")); args.push(ir_lit("rawvideo"));
+    args.push(ir_lit("-pix_fmt")); args.push(ir_lit("rgba"));
+    args.push(ir_lit("-s"));
+    let size_s: Str = str_cat(ir_i64_s(width), ir_lit("x"));
+    size_s = str_cat(size_s, ir_i64_s(height));
+    args.push(size_s);
+    args.push(ir_lit("-i")); args.push(ir_lit("pipe:0"));
+    args.push(ir_lit("-frames:v")); args.push(ir_lit("1"));
+    if has_target && (tw != width || th != height) {
+        args.push(ir_lit("-vf"));
+        let scale_s: Str = str_cat(ir_lit("scale="), ir_i64_s(tw));
+        scale_s = str_cat(scale_s, ir_lit(":"));
+        scale_s = str_cat(scale_s, ir_i64_s(th));
+        scale_s = str_cat(scale_s, ir_lit(":flags=lanczos"));
+        args.push(scale_s);
+    };
+    if str_equal(mime, ir_lit("image/png")) {
+        args.push(ir_lit("-vcodec")); args.push(ir_lit("png"));
+    } else {
+        args.push(ir_lit("-vcodec")); args.push(ir_lit("mjpeg"));
+        args.push(ir_lit("-q:v")); args.push(ir_i64_s(ir_qscale(quality)));
+        args.push(ir_lit("-pix_fmt")); args.push(ir_lit("yuvj420p"));
+    };
+    args.push(ir_lit("-f")); args.push(ir_lit("image2pipe"));
+    args.push(ir_lit("pipe:1"));
+    if !ir_run_ffmpeg(host, trace, &args) { return None; };
+    let eff_tw: i64 = if has_target { tw } else { width };
+    let eff_th: i64 = if has_target { th } else { height };
+    let cand_len: i64 = ir_encode_lookup(host, mime, quality, eff_tw, eff_th);
+    if cand_len < 0 { return None; };
+    return Some(ir_candidate_bytes(cand_len));
+}
+
+fn ir_has_transparency(pixels: Str, width: i64, height: i64) -> bool {
+    let columns: i64 = if width < 64 { width } else { 64 };
+    let rows: i64 = if height < 64 { height } else { 64 };
+    let transparent: i64 = 0;
+    let row: i64 = 0;
+    while row < rows {
+        let y: i64 = (((row as f64) + 0.5) * (height as f64) / (rows as f64)) as i64;
+        let column: i64 = 0;
+        while column < columns {
+            let x: i64 = (((column as f64) + 0.5) * (width as f64) / (columns as f64)) as i64;
+            let idx: i64 = (y * width + x) * 4 + 3;
+            if str_byte(pixels, idx as u64) < 250 { transparent = transparent + 1; };
+            column = column + 1;
+        }
+        row = row + 1;
+    }
+    return (transparent as f64) / ((columns * rows) as f64) > 0.05;
+}
+
+fn ir_round_i64(x: f64) -> i64 {
+    // Float.round: nearest integer, ties away from zero.
+    let n: i64 = x as i64;
+    let frac: f64 = x - (n as f64);
+    if x >= 0.0 {
+        if frac >= 0.5 { return n + 1; };
+        return n;
+    };
+    if frac <= -0.5 { return n - 1; };
+    return n;
+}
+
+struct IrSize {
+    tw: i64,
+    th: i64,
+}
+
+fn ir_size_mem(sizes: &Vec<IrSize>, tw: i64, th: i64) -> bool {
+    let i: i64 = 0;
+    while i < len(sizes) {
+        if sizes[i].tw == tw && sizes[i].th == th { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ir_shrink(v: i64) -> i64 {
+    if v == 1 { return 1; };
+    let n: i64 = ((v as f64) * 0.75) as i64;
+    if n < 1 { return 1; };
+    return n;
+}
+
+fn ir_size_ladder(width: i64, height: i64, limits: IrLimits) -> Vec<IrSize> {
+    let sw: f64 = (limits.max_width as f64) / (width as f64);
+    let sh: f64 = (limits.max_height as f64) / (height as f64);
+    let scale: f64 = if sw < sh { sw } else { sh };
+    let scale_capped: f64 = if scale < 1.0 { scale } else { 1.0 };
+    let fw: i64 = ir_round_i64((width as f64) * scale_capped);
+    let fh: i64 = ir_round_i64((height as f64) * scale_capped);
+    let first: IrSize = IrSize {
+        tw: if fw < 1 { 1 } else { fw },
+        th: if fh < 1 { 1 } else { fh },
+    };
+    let acc: Vec<IrSize> = Vec::new();
+    let remaining: i64 = 32;
+    while remaining > 0 {
+        let next: IrSize = first;
+        if len(acc) > 0 {
+            let prev: IrSize = acc[len(acc) - 1];
+            next = IrSize { tw: ir_shrink(prev.tw), th: ir_shrink(prev.th) };
+        };
+        if !ir_size_mem(&acc, next.tw, next.th) {
+            acc.push(next);
+        };
+        remaining = remaining - 1;
+    }
+    return acc;
+}
+
+struct IrNormResult {
+    ok: bool,
+    content: IrContent,
+    error: IrError,
+    trace: Vec<Str>,
+}
+
+fn ir_norm_ok(content: IrContent, trace: &Vec<IrTrace>) -> IrNormResult {
+    return IrNormResult { ok: true, content: content, error: IrError::ResizerUnavailable, trace: trace[0].calls };
+}
+
+fn ir_norm_err(error: IrError, trace: &Vec<IrTrace>) -> IrNormResult {
+    return IrNormResult { ok: false, content: IrContent { mime: ir_lit(""), base64: ir_lit("") }, error: error, trace: trace[0].calls };
+}
+
+fn ir_size_error_of(resource: Str, width: i64, height: i64, bytes: i64, limits: IrLimits) -> IrError {
+    return IrError::SizeError(IrSizeError {
+        resource: resource, width: width, height: height, bytes: bytes,
+        max_width: limits.max_width, max_height: limits.max_height,
+        max_bytes: limits.max_base64_bytes,
+    });
+}
+
+struct IrEncoder {
+    mime: Str,
+    quality: i64,
+}
+
+fn ir_encoders(png_first: bool) -> Vec<IrEncoder> {
+    let out: Vec<IrEncoder> = Vec::new();
+    if png_first { out.push(IrEncoder { mime: ir_lit("image/png"), quality: 0 }); };
+    out.push(IrEncoder { mime: ir_lit("image/jpeg"), quality: 80 });
+    out.push(IrEncoder { mime: ir_lit("image/jpeg"), quality: 70 });
+    out.push(IrEncoder { mime: ir_lit("image/jpeg"), quality: 55 });
+    out.push(IrEncoder { mime: ir_lit("image/jpeg"), quality: 40 });
+    if !png_first { out.push(IrEncoder { mime: ir_lit("image/png"), quality: 0 }); };
+    return out;
+}
+
+fn ir_try_sizes(host: &IrHost, trace: &Vec<IrTrace>, limits: IrLimits, resource: Str,
+                width: i64, height: i64, bytes: i64, pixels: Str, transparent: bool,
+                sizes: &Vec<IrSize>) -> IrNormResult {
+    let si: i64 = 0;
+    while si < len(sizes) {
+        let tw: i64 = sizes[si].tw;
+        let th: i64 = sizes[si].th;
+        let png_first: bool = transparent || tw * th <= ir_small_png_max_pixels();
+        let encoders: Vec<IrEncoder> = ir_encoders(png_first);
+        let ei: i64 = 0;
+        while ei < len(encoders) {
+            match ir_encode_rgba(host, trace, width, height, true, tw, th, encoders[ei].mime, encoders[ei].quality, pixels) {
+                Some(candidate) => {
+                    if ir_base64_length(candidate.len as i64) <= limits.max_base64_bytes {
+                        return ir_norm_ok(IrContent { mime: encoders[ei].mime, base64: ir_base64_encode(candidate) }, trace);
+                    };
+                },
+                None => { }
+            }
+            ei = ei + 1;
+        }
+        si = si + 1;
+    }
+    return ir_norm_err(ir_size_error_of(resource, width, height, bytes, limits), trace);
+}
+
+fn ir_normalize_decoded(host: &IrHost, trace: &Vec<IrTrace>, limits: IrLimits, resource: Str,
+                        content: IrContent, width: i64, height: i64, bytes: i64,
+                        fits: bool, pixels: Str) -> IrNormResult {
+    if pixels.len as i64 < width * height * 4 {
+        return ir_norm_err(IrError::DecodeError(resource), trace);
+    };
+    let transparent: bool = !str_equal(content.mime, ir_lit("image/jpeg"))
+        && ir_has_transparency(pixels, width, height);
+    if fits {
+        if transparent { return ir_norm_ok(content, trace); };
+        match ir_encode_rgba(host, trace, width, height, false, 0, 0, ir_lit("image/jpeg"), 80, pixels) {
+            Some(jpeg) => {
+                if ir_base64_length(jpeg.len as i64) < bytes {
+                    return ir_norm_ok(IrContent { mime: ir_lit("image/jpeg"), base64: ir_base64_encode(jpeg) }, trace);
+                };
+                return ir_norm_ok(content, trace);
+            },
+            None => { return ir_norm_ok(content, trace); }
+        }
+    };
+    let sizes: Vec<IrSize> = ir_size_ladder(width, height, limits);
+    return ir_try_sizes(host, trace, limits, resource, width, height, bytes, pixels, transparent, &sizes);
+}
+
+fn ir_normalize_sized(host: &IrHost, trace: &Vec<IrTrace>, limits: IrLimits, resource: Str,
+                      content: IrContent, raw: Str, width: i64, height: i64) -> IrNormResult {
+    let bytes: i64 = content.base64.len as i64;
+    let fits: bool = width <= limits.max_width && height <= limits.max_height
+        && bytes <= limits.max_base64_bytes;
+    let small_png: bool = bytes <= ir_png_passthrough_max_base64_bytes()
+        || width * height <= ir_small_png_max_pixels();
+    if fits && (!limits.auto_resize || !str_equal(content.mime, ir_lit("image/png")) || small_png) {
+        if ir_decodable(host, trace, raw) { return ir_norm_ok(content, trace); };
+        return ir_norm_err(IrError::DecodeError(resource), trace);
+    };
+    if !limits.auto_resize {
+        return ir_norm_err(ir_size_error_of(resource, width, height, bytes, limits), trace);
+    };
+    return match ir_decode_rgba(host, trace, raw) {
+        Some(pixels) => {
+            ir_normalize_decoded(host, trace, limits, resource, content, width, height, bytes, fits, pixels)
+        },
+        None => { ir_norm_err(IrError::DecodeError(resource), trace) }
+    };
+}
+
+fn ir_normalize_nodims(host: &IrHost, trace: &Vec<IrTrace>, limits: IrLimits, resource: Str,
+                       content: IrContent, raw: Str) -> IrNormResult {
+    if !ir_decodable(host, trace, raw) {
+        return ir_norm_err(IrError::DecodeError(resource), trace);
+    };
+    if content.base64.len as i64 > limits.max_base64_bytes {
+        return ir_norm_err(ir_size_error_of(resource, 0, 0, content.base64.len as i64, limits), trace);
+    };
+    return ir_norm_ok(content, trace);
+}
+
+fn ir_normalize_raw(host: &IrHost, trace: &Vec<IrTrace>, limits: IrLimits, resource: Str,
+                    content: IrContent, raw: Str) -> IrNormResult {
+    if raw.len == 0 {
+        return ir_norm_err(IrError::DecodeError(resource), trace);
+    };
+    if !host.ffmpeg_present {
+        return ir_norm_err(IrError::ResizerUnavailable, trace);
+    };
+    return match ir_dimensions(raw) {
+        None => { ir_normalize_nodims(host, trace, limits, resource, content, raw) },
+        Some(dims) => {
+            ir_normalize_sized(host, trace, limits, resource, content, raw, dims.width, dims.height)
+        }
+    };
+}
+
+fn ir_normalize(host: &IrHost, limits: IrLimits, resource: Str, content: IrContent) -> IrNormResult {
+    let trace: Vec<IrTrace> = Vec::new();
+    trace.push(IrTrace { calls: Vec::new() });
+    return match ir_base64_decode(content.base64) {
+        None => { ir_norm_err(IrError::DecodeError(resource), &trace) },
+        Some(raw) => { ir_normalize_raw(host, &trace, limits, resource, content, raw) }
+    };
+}
+
+struct IrBytesResult {
+    ok: bool,
+    mime: Str,
+    bytes: Str,
+    error: IrError,
+    trace: Vec<Str>,
+}
+
+fn ir_normalize_bytes(host: &IrHost, limits: IrLimits, resource: Str, mime: Str, bytes: Str) -> IrBytesResult {
+    let r: IrNormResult = ir_normalize(host, limits, resource, IrContent { mime: mime, base64: ir_base64_encode(bytes) });
+    if !r.ok {
+        return IrBytesResult { ok: false, mime: ir_lit(""), bytes: ir_lit(""), error: r.error, trace: r.trace };
+    };
+    return match ir_base64_decode(r.content.base64) {
+        Some(decoded) => {
+            IrBytesResult { ok: true, mime: r.content.mime, bytes: decoded, error: IrError::ResizerUnavailable, trace: r.trace }
+        },
+        None => {
+            IrBytesResult { ok: false, mime: ir_lit(""), bytes: ir_lit(""), error: IrError::DecodeError(resource), trace: r.trace }
+        }
+    };
+}
+
+fn ir_omitted_note(count: i64, error: &IrError) -> Str {
+    let suffix: Str = if count == 1 { ir_lit("") } else { ir_lit("s") };
+    return match error {
+        IrError::DecodeError(_) => {
+            let out: Str = str_cat(ir_lit("["), ir_i64_s(count));
+            out = str_cat(out, ir_lit(" image"));
+            out = str_cat(out, suffix);
+            out = str_cat(out, ir_lit(" omitted: could not be decoded.]"));
+            out
+        },
+        IrError::SizeError(_) => {
+            let out: Str = str_cat(ir_lit("["), ir_i64_s(count));
+            out = str_cat(out, ir_lit(" image"));
+            out = str_cat(out, suffix);
+            out = str_cat(out, ir_lit(" omitted: could not be resized below the image size limit.]"));
+            out
+        },
+        IrError::ResizerUnavailable => { ir_lit("") }
+    };
+}

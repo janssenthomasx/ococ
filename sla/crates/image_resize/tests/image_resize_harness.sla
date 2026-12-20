@@ -1,0 +1,711 @@
+// image_resize differential harness: mirrors image_resize_oracle.ml.
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../message/src/message.sla"
+@import "../src/image_resize.sla"
+
+fn l(s: string) -> Str { return str_from_string(s); }
+
+fn hex2(n: i64) -> Str {
+    let d: Str = l("0123456789abcdef");
+    return str_cat(str_sub(d, (n / 16) as u64, 1), str_sub(d, (n % 16) as u64, 1));
+}
+
+fn esc(s: Str) -> Str {
+    let out: Str = l("");
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let n: i64 = str_byte(s, i as u64);
+        if n >= 32 && n <= 126 && n != 92 && n != 124 {
+            out = str_cat(out, str_sub(s, i as u64, 1));
+        } else {
+            out = str_cat(out, str_cat(l("\\x"), hex2(n)));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn emit(tag: Str, label: Str, value: Str) {
+    let out: Str = str_cat(tag, l("|"));
+    out = str_cat(out, label);
+    out = str_cat(out, l("|"));
+    out = str_cat(out, value);
+    str_println(out);
+}
+
+fn bstr(b: bool) -> Str { if b { return l("true"); }; return l("false"); }
+
+fn sum_s(s: Str) -> i64 {
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        acc = (acc + str_byte(s, i as u64)) % 1000003;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn be32(n: i64) -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push(((n >> 24) & 255) as u8); b.push(((n >> 16) & 255) as u8);
+    b.push(((n >> 8) & 255) as u8); b.push((n & 255) as u8);
+    return str_from_vec(b);
+}
+
+fn be16(n: i64) -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push(((n >> 8) & 255) as u8); b.push((n & 255) as u8);
+    return str_from_vec(b);
+}
+
+fn le16(n: i64) -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push((n & 255) as u8); b.push(((n >> 8) & 255) as u8);
+    return str_from_vec(b);
+}
+
+fn le24(n: i64) -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push((n & 255) as u8); b.push(((n >> 8) & 255) as u8); b.push(((n >> 16) & 255) as u8);
+    return str_from_vec(b);
+}
+
+fn le32(n: i64) -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push((n & 255) as u8); b.push(((n >> 8) & 255) as u8);
+    b.push(((n >> 16) & 255) as u8); b.push(((n >> 24) & 255) as u8);
+    return str_from_vec(b);
+}
+
+fn filler(n: i64) -> Str {
+    let b: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        b.push(120);
+        i = i + 1;
+    }
+    return str_from_vec(b);
+}
+
+fn cat2(a: Str, b: Str) -> Str { return str_cat(a, b); }
+
+fn png_raw(w: i64, h: i64, extra: i64) -> Str {
+    let sig: Vec<u8> = Vec::new();
+    sig.push(137); sig.push(80); sig.push(78); sig.push(71);
+    sig.push(13); sig.push(10); sig.push(26); sig.push(10);
+    let out: Str = str_from_vec(sig);
+    out = str_cat(out, be32(13));
+    out = str_cat(out, l("IHDR"));
+    out = str_cat(out, be32(w));
+    out = str_cat(out, be32(h));
+    let tail: Vec<u8> = Vec::new();
+    tail.push(8); tail.push(6); tail.push(0); tail.push(0); tail.push(0);
+    let tail_s: Str = str_from_vec(tail);
+    out = str_cat(out, tail_s);
+    out = str_cat(out, filler(extra));
+    return out;
+}
+
+fn jpeg_raw(marker: i64, w: i64, h: i64, pre: Str) -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push(255); b.push(216);
+    let out: Str = str_from_vec(b);
+    out = str_cat(out, pre);
+    let m: Vec<u8> = Vec::new();
+    m.push(255); m.push(marker as u8);
+    let m_s: Str = str_from_vec(m);
+    out = str_cat(out, m_s);
+    out = str_cat(out, be16(17));
+    let p: Vec<u8> = Vec::new();
+    p.push(8);
+    let p_s: Str = str_from_vec(p);
+    out = str_cat(out, p_s);
+    out = str_cat(out, be16(h));
+    out = str_cat(out, be16(w));
+    out = str_cat(out, filler(10));
+    return out;
+}
+
+fn gif_raw(ver: Str, w: i64, h: i64) -> Str {
+    let out: Str = ver;
+    out = str_cat(out, le16(w));
+    out = str_cat(out, le16(h));
+    out = str_cat(out, filler(4));
+    return out;
+}
+
+fn webp_x(w: i64, h: i64) -> Str {
+    let out: Str = str_cat(l("RIFF"), le32(22));
+    out = str_cat(out, l("WEBP"));
+    out = str_cat(out, l("VP8X"));
+    out = str_cat(out, le32(10));
+    out = str_cat(out, filler(4));
+    out = str_cat(out, le24(w - 1));
+    out = str_cat(out, le24(h - 1));
+    return out;
+}
+
+fn webp_l(w: i64, h: i64) -> Str {
+    let out: Str = str_cat(l("RIFF"), le32(17));
+    out = str_cat(out, l("WEBP"));
+    out = str_cat(out, l("VP8L"));
+    out = str_cat(out, le32(5));
+    let b: Vec<u8> = Vec::new();
+    b.push(47);
+    let b_s: Str = str_from_vec(b);
+    out = str_cat(out, b_s);
+    out = str_cat(out, le32((w - 1) | ((h - 1) << 14)));
+    return out;
+}
+
+fn webp_vp8(w: i64, h: i64) -> Str {
+    let out: Str = str_cat(l("RIFF"), le32(22));
+    out = str_cat(out, l("WEBP"));
+    out = str_cat(out, l("VP8 "));
+    out = str_cat(out, le32(10));
+    out = str_cat(out, filler(6));
+    out = str_cat(out, le16(w));
+    out = str_cat(out, le16(h));
+    return out;
+}
+
+fn bmp_raw(w: i64, h: i64) -> Str {
+    let out: Str = str_cat(l("BM"), filler(16));
+    out = str_cat(out, le32(w));
+    out = str_cat(out, le32(h));
+    out = str_cat(out, filler(4));
+    return out;
+}
+
+fn alpha_of(mode: i64, x: i64, y: i64, w: i64) -> i64 {
+    if mode == 0 { return 255; };
+    if mode == 1 { return 0; };
+    if mode == 2 {
+        if (x + y) % 7 == 0 { return 0; };
+        return 255;
+    };
+    if mode == 3 { return 250; };
+    if mode == 4 { return 249; };
+    if mode == 5 {
+        if x * 2 < w { return 0; };
+        return 255;
+    };
+    return 255;
+}
+
+fn pixels(w: i64, h: i64, mode: i64, short: bool) -> Str {
+    let b: Vec<u8> = Vec::new();
+    let y: i64 = 0;
+    while y < h {
+        let x: i64 = 0;
+        while x < w {
+            let r: i64 = (x * 3 + y * 5) % 256;
+            b.push(r as u8);
+            let g: i64 = (x + y) % 256;
+            b.push(g as u8);
+            let bl: i64 = (x * 7) % 256;
+            b.push(bl as u8);
+            b.push(alpha_of(mode, x, y, w) as u8);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let s: Str = str_from_vec(b);
+    if short && s.len > 0 { return str_sub(s, 0, s.len - 1); };
+    return s;
+}
+
+fn bytes_0_255() -> Str {
+    let b: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 256 {
+        b.push(i as u8);
+        i = i + 1;
+    }
+    return str_from_vec(b);
+}
+
+fn rep_a(n: i64) -> Str {
+    let b: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        b.push(97);
+        i = i + 1;
+    }
+    return str_from_vec(b);
+}
+
+fn pure_cases_a() {
+    emit(l("b64enc"), l("e00"), ir_base64_encode(l("")));
+    emit(l("b64enc"), l("e01"), ir_base64_encode(l("f")));
+    emit(l("b64enc"), l("e02"), ir_base64_encode(l("fo")));
+    emit(l("b64enc"), l("e03"), ir_base64_encode(l("foo")));
+    emit(l("b64enc"), l("e04"), ir_base64_encode(l("foob")));
+    emit(l("b64enc"), l("e05"), ir_base64_encode(l("fooba")));
+    emit(l("b64enc"), l("e06"), ir_base64_encode(l("foobar")));
+    emit(l("b64enc"), l("e07"), ir_base64_encode(bytes_0_255()));
+    emit(l("b64enc"), l("e08"), ir_base64_encode(rep_a(300)));
+    dec_case(l("d00"), l("Zg=="));
+    dec_case(l("d01"), l("Zm8="));
+    dec_case(l("d02"), l("Zm9v"));
+    dec_case(l("d03"), l("Zm9vYg=="));
+    dec_case(l("d04"), l("Zm9vYmE="));
+    dec_case(l("d05"), l("Zm9vYmFy"));
+    dec_case(l("d06"), l("Zg"));
+    dec_case(l("d07"), l("Zg="));
+    dec_case(l("d08"), l("Z==="));
+    dec_case(l("d09"), l("===="));
+    dec_case(l("d10"), l("Zg==Zg=="));
+    dec_case(l("d11"), l("Zm9*"));
+    dec_case(l("d12"), l("Zm 9v"));
+    dec_case(l("d13"), l("Zm9v\n"));
+    dec_case(l("d14"), l("Zm9vYg"));
+    dec_case(l("d15"), l("QQ==QQ=="));
+    dec_case(l("d16"), l("QQ==QQ"));
+    dec_case(l("d17"), l("QUJD"));
+    dec_case(l("d18"), l("QUJDRA=="));
+    dec_case(l("d19"), l("QUJDREU="));
+    dec_case(l("d20"), l("QUJDREVG"));
+    dec_case(l("d21"), l("/w=="));
+    dec_case(l("d22"), l("////"));
+    dec_case(l("d23"), l("AAAA"));
+    dec_case(l("d24"), l("AA=A"));
+    dec_case(l("d25"), l("AAA="));
+    dec_case(l("d26"), l(""));
+    b64len_case(0); b64len_case(1); b64len_case(2); b64len_case(3);
+    b64len_case(4); b64len_case(5); b64len_case(100); b64len_case(393216);
+}
+
+fn dec_case(label: Str, s: Str) {
+    let v: Str = l("none");
+    match ir_base64_decode(s) {
+        Some(x) => { v = str_cat(l("some:"), esc(x)); },
+        None => { }
+    }
+    emit(l("b64dec"), label, v);
+}
+
+fn b64len_case(n: i64) {
+    emit(l("b64len"), ir_i64_s(n), ir_i64_s(ir_base64_length(n)));
+}
+
+fn dims_case(label: Str, s: Str) {
+    let v: Str = l("none");
+    match ir_dimensions(s) {
+        Some(d) => {
+            v = ir_i64_s(d.width);
+            v = str_cat(v, l("x"));
+            v = str_cat(v, ir_i64_s(d.height));
+        },
+        None => { }
+    }
+    emit(l("dims"), label, v);
+}
+
+fn seg(marker: i64, len: i64, fill: i64) -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push(255); b.push(marker as u8);
+    let out: Str = str_from_vec(b);
+    out = str_cat(out, be16(len));
+    out = str_cat(out, filler(fill));
+    return out;
+}
+
+fn pure_cases_b() {
+    dims_case(l("m00"), png_raw(640, 480, 0));
+    dims_case(l("m01"), str_sub(png_raw(640, 480, 0), 0, 23));
+    dims_case(l("m02"), str_cat(l("X"), str_sub(png_raw(640, 480, 0), 1, 28)));
+    dims_case(l("m03"), jpeg_raw(192, 320, 240, l("")));
+    dims_case(l("m04"), jpeg_raw(194, 1024, 768, l("")));
+    dims_case(l("m05"), jpeg_raw(192, 10, 20, seg(196, 6, 4)));
+    let rst: Vec<u8> = Vec::new();
+    rst.push(255); rst.push(208);
+    let rst_s: Str = str_from_vec(rst);
+    dims_case(l("m06"), jpeg_raw(193, 33, 44, rst_s));
+    dims_case(l("m07"), jpeg_raw(192, 50, 60, seg(224, 16, 14)));
+    let trunc: Vec<u8> = Vec::new();
+    trunc.push(255); trunc.push(216); trunc.push(255); trunc.push(224); trunc.push(0);
+    let trunc_s: Str = str_from_vec(trunc);
+    dims_case(l("m08"), trunc_s);
+    let badscan: Vec<u8> = Vec::new();
+    badscan.push(255); badscan.push(216); badscan.push(88); badscan.push(255); badscan.push(192);
+    let badscan_s: Str = str_from_vec(badscan);
+    dims_case(l("m09"), badscan_s);
+    dims_case(l("m10"), jpeg_raw(192, 70, 80, seg(200, 4, 2)));
+    dims_case(l("m11"), jpeg_raw(192, 90, 100, seg(204, 4, 2)));
+    dims_case(l("m12"), gif_raw(l("GIF87a"), 16, 17));
+    dims_case(l("m13"), gif_raw(l("GIF89a"), 18, 19));
+    dims_case(l("m14"), str_sub(gif_raw(l("GIF89a"), 18, 19), 0, 9));
+    dims_case(l("m15"), webp_x(300, 200));
+    dims_case(l("m16"), webp_l(123, 45));
+    dims_case(l("m17"), webp_vp8(640, 480));
+    let vp8z: Str = str_cat(l("RIFF"), le32(22));
+    vp8z = str_cat(vp8z, l("WEBP"));
+    vp8z = str_cat(vp8z, l("VP8Z"));
+    vp8z = str_cat(vp8z, le32(10));
+    vp8z = str_cat(vp8z, filler(10));
+    dims_case(l("m18"), vp8z);
+    dims_case(l("m19"), str_sub(webp_x(300, 200), 0, 29));
+    dims_case(l("m20"), bmp_raw(200, -150));
+    dims_case(l("m21"), bmp_raw(200, 150));
+    dims_case(l("m22"), str_sub(bmp_raw(200, 150), 0, 25));
+    dims_case(l("m23"), l(""));
+    dims_case(l("m24"), l("BM"));
+    dims_case(l("m25"), l("hello world, no dims here...."));
+    dims_case(l("m26"), png_raw(0, 0, 0));
+    dims_case(l("m27"), png_raw(4294967295, 7, 0));
+}
+
+fn lim(mw: i64, mh: i64, mb: i64) -> IrLimits {
+    return IrLimits { auto_resize: true, max_width: mw, max_height: mh, max_base64_bytes: mb };
+}
+
+fn ladder_case(label: Str, w: i64, h: i64, limits: IrLimits) {
+    let sizes: Vec<IrSize> = ir_size_ladder(w, h, limits);
+    let out: Str = l("");
+    let i: i64 = 0;
+    while i < len(sizes) {
+        if i > 0 { out = str_cat(out, l(",")); };
+        out = str_cat(out, ir_i64_s(sizes[i].tw));
+        out = str_cat(out, l("x"));
+        out = str_cat(out, ir_i64_s(sizes[i].th));
+        i = i + 1;
+    }
+    emit(l("ladder"), label, out);
+}
+
+fn transp_case(label: Str, px: Str, w: i64, h: i64) {
+    emit(l("transp"), label, bstr(ir_has_transparency(px, w, h)));
+}
+
+fn lim_s(x: IrLimits) -> Str {
+    let out: Str = bstr(x.auto_resize);
+    out = str_cat(out, l(","));
+    out = str_cat(out, ir_i64_s(x.max_width));
+    out = str_cat(out, l(","));
+    out = str_cat(out, ir_i64_s(x.max_height));
+    out = str_cat(out, l(","));
+    out = str_cat(out, ir_i64_s(x.max_base64_bytes));
+    return out;
+}
+
+fn pure_cases_c() {
+    ladder_case(l("s00"), 300, 200, lim(100, 100, 5000));
+    ladder_case(l("s01"), 2000, 2000, ir_default_limits());
+    ladder_case(l("s02"), 100, 100, ir_default_limits());
+    ladder_case(l("s03"), 1, 1000, ir_default_limits());
+    ladder_case(l("s04"), 1000, 1, ir_default_limits());
+    ladder_case(l("s05"), 0, 0, ir_default_limits());
+    ladder_case(l("s06"), 5, 5, lim(3, 3, 5242880));
+    ladder_case(l("s07"), 7, 7, lim(2, 5, 5242880));
+    ladder_case(l("s08"), 333, 222, lim(100, 100, 5000));
+    ladder_case(l("s09"), 2001, 10, ir_default_limits());
+    ladder_case(l("s10"), 1200, 900, lim(1000, 1000, 5242880));
+    ladder_case(l("s11"), 3, 3, ir_default_limits());
+    transp_case(l("t00"), pixels(4, 1, 5, false), 4, 1);
+    transp_case(l("t01"), pixels(20, 1, 2, false), 20, 1);
+    transp_case(l("t02"), pixels(20, 1, 1, false), 20, 1);
+    transp_case(l("t03"), pixels(1, 1, 4, false), 1, 1);
+    transp_case(l("t04"), pixels(1, 1, 3, false), 1, 1);
+    transp_case(l("t05"), pixels(100, 100, 0, false), 100, 100);
+    transp_case(l("t06"), pixels(100, 100, 5, false), 100, 100);
+    transp_case(l("t07"), pixels(3, 3, 1, false), 3, 3);
+    transp_case(l("t08"), pixels(0, 5, 0, false), 0, 5);
+    transp_case(l("t09"), pixels(5, 0, 0, false), 5, 0);
+    transp_case(l("t10"), pixels(64, 64, 2, false), 64, 64);
+    transp_case(l("t11"), pixels(65, 65, 2, false), 65, 65);
+}
+
+fn obj(fields: Vec<JsonField>) -> Json { return Json::Obj(fields); }
+
+fn fld(key: Str, value: Json) -> JsonField { return JsonField { key: key, value: value }; }
+
+fn cfg_case(label: Str, json: Json) {
+    emit(l("cfg"), label, lim_s(ir_limits_of_config_json(&json)));
+}
+
+fn errmsg_case(label: Str, e: IrError) {
+    emit(l("errmsg"), label, esc(ir_error_message(&e)));
+}
+
+fn note_case(label: Str, count: i64, e: IrError) {
+    emit(l("note"), label, esc(ir_omitted_note(count, &e)));
+}
+
+fn media_image(img: Vec<JsonField>) -> Json {
+    let med: Vec<JsonField> = Vec::new();
+    med.push(fld(l("image"), obj(img)));
+    let top: Vec<JsonField> = Vec::new();
+    top.push(fld(l("media"), obj(med)));
+    return obj(top);
+}
+
+fn cfg_c00() {
+    let empty: Vec<JsonField> = Vec::new();
+    cfg_case(l("c00"), obj(empty));
+}
+
+fn cfg_c01() {
+    let img: Vec<JsonField> = Vec::new();
+    img.push(fld(l("max_width"), Json::Int(100)));
+    cfg_case(l("c01"), media_image(img));
+}
+
+fn cfg_c02() {
+    let img: Vec<JsonField> = Vec::new();
+    img.push(fld(l("auto_resize"), Json::Bool(false)));
+    img.push(fld(l("max_width"), Json::Text(l("x"))));
+    img.push(fld(l("max_height"), Json::Float(f64_to_bits(1.5))));
+    img.push(fld(l("max_base64_bytes"), Json::Int(42)));
+    cfg_case(l("c02"), media_image(img));
+}
+
+fn cfg_c03() {
+    let top: Vec<JsonField> = Vec::new();
+    top.push(fld(l("media"), Json::Text(l("x"))));
+    cfg_case(l("c03"), obj(top));
+}
+
+fn cfg_c04() {
+    let med: Vec<JsonField> = Vec::new();
+    med.push(fld(l("image"), Json::Int(3)));
+    let top: Vec<JsonField> = Vec::new();
+    top.push(fld(l("media"), obj(med)));
+    cfg_case(l("c04"), obj(top));
+}
+
+fn cfg_c05() {
+    let img: Vec<JsonField> = Vec::new();
+    img.push(fld(l("max_width"), Json::Int(7)));
+    img.push(fld(l("max_width"), Json::Int(9)));
+    cfg_case(l("c05"), media_image(img));
+}
+
+fn cfg_c06() {
+    let img: Vec<JsonField> = Vec::new();
+    img.push(fld(l("max_width"), Json::Int(-5)));
+    cfg_case(l("c06"), media_image(img));
+}
+
+fn cfg_c07() {
+    let arr: Vec<Json> = Vec::new();
+    cfg_case(l("c07"), Json::Arr(arr));
+}
+
+fn cfg_c08() {
+    let img: Vec<JsonField> = Vec::new();
+    img.push(fld(l("auto_resize"), Json::Int(1)));
+    cfg_case(l("c08"), media_image(img));
+}
+
+fn pure_cases_d() {
+    cfg_c00(); cfg_c01(); cfg_c02(); cfg_c03(); cfg_c04();
+    cfg_c05(); cfg_c06(); cfg_c07(); cfg_c08();
+    let o0: IrConfigure = ir_no_configure();
+    o0.has_max_width = true; o0.max_width = 5;
+    emit(l("conf"), l("f00"), lim_s(ir_configure(ir_default_limits(), &o0)));
+    let o1: IrConfigure = ir_no_configure();
+    o1.has_auto_resize = true; o1.auto_resize = false;
+    o1.has_max_base64_bytes = true; o1.max_base64_bytes = 9;
+    emit(l("conf"), l("f01"), lim_s(ir_configure(ir_default_limits(), &o1)));
+    let o2: IrConfigure = ir_no_configure();
+    emit(l("conf"), l("f02"), lim_s(ir_configure(ir_default_limits(), &o2)));
+    errmsg_case(l("e00"), IrError::ResizerUnavailable);
+    errmsg_case(l("e01"), IrError::DecodeError(l("img.png")));
+    errmsg_case(l("e02"), IrError::SizeError(IrSizeError { resource: l("a.jpg"), width: 0, height: 0, bytes: 123, max_width: 2000, max_height: 2000, max_bytes: 100 }));
+    errmsg_case(l("e03"), IrError::SizeError(IrSizeError { resource: l("b.png"), width: 3000, height: 100, bytes: 999, max_width: 2000, max_height: 2000, max_bytes: 500 }));
+    errmsg_case(l("e04"), IrError::SizeError(IrSizeError { resource: l("c.png"), width: 5, height: 0, bytes: 10, max_width: 1, max_height: 2, max_bytes: 3 }));
+    note_case(l("o00"), 1, IrError::DecodeError(l("x")));
+    note_case(l("o01"), 2, IrError::DecodeError(l("x")));
+    note_case(l("o02"), 0, IrError::DecodeError(l("x")));
+    note_case(l("o03"), 1, IrError::SizeError(IrSizeError { resource: l("x"), width: 1, height: 1, bytes: 1, max_width: 1, max_height: 1, max_bytes: 1 }));
+    note_case(l("o04"), 3, IrError::SizeError(IrSizeError { resource: l("x"), width: 1, height: 1, bytes: 1, max_width: 1, max_height: 1, max_bytes: 1 }));
+    note_case(l("o05"), 5, IrError::ResizerUnavailable);
+}
+
+fn rule(mime: Str, quality: i64, tw: i64, th: i64, len: i64) -> IrEncodeRule {
+    return IrEncodeRule { mime: mime, quality: quality, tw: tw, th: th, len: len };
+}
+
+fn no_rules() -> Vec<IrEncodeRule> { return Vec::new(); }
+
+fn host(present: bool, decodable: bool, decode_ok: bool, pix: Str, rules: Vec<IrEncodeRule>, default_len: i64) -> IrHost {
+    return IrHost {
+        ffmpeg_present: present, decodable: decodable, decode_ok: decode_ok,
+        pixels: pix, rules: rules, default_len: default_len,
+    };
+}
+
+fn trace_s(calls: &Vec<Str>) -> Str {
+    let joined: Str = l("");
+    let i: i64 = 0;
+    while i < len(calls) {
+        joined = str_cat(joined, calls[i]);
+        joined = str_cat(joined, l("\n"));
+        i = i + 1;
+    }
+    let out: Str = ir_i64_s(len(calls));
+    out = str_cat(out, l(":"));
+    out = str_cat(out, ir_i64_s(sum_s(joined)));
+    out = str_cat(out, l(":"));
+    if len(calls) > 0 { out = str_cat(out, esc(calls[0])); };
+    out = str_cat(out, l(":"));
+    if len(calls) > 0 { out = str_cat(out, esc(calls[len(calls) - 1])); };
+    return out;
+}
+
+fn err_kind(e: &IrError) -> Str {
+    return match e {
+        IrError::ResizerUnavailable => { l("unavailable") },
+        IrError::DecodeError(_) => { l("decode") },
+        IrError::SizeError(_) => { l("size") }
+    };
+}
+
+fn norm_case(label: Str, limits: IrLimits, resource: Str, mime: Str, b64: Str, h: IrHost) {
+    let r: IrNormResult = ir_normalize(&h, limits, resource, IrContent { mime: mime, base64: b64 });
+    let body: Str = l("");
+    if r.ok {
+        body = str_cat(l("ok|"), r.content.mime);
+        body = str_cat(body, l("|"));
+        body = str_cat(body, ir_i64_s(r.content.base64.len as i64));
+        body = str_cat(body, l("|"));
+        body = str_cat(body, ir_i64_s(sum_s(r.content.base64)));
+        body = str_cat(body, l("|"));
+        let plen: u64 = if r.content.base64.len < 48 { r.content.base64.len } else { 48 };
+        body = str_cat(body, esc(str_sub(r.content.base64, 0, plen)));
+    } else {
+        body = str_cat(l("err|"), err_kind(&r.error));
+        body = str_cat(body, l("|"));
+        body = str_cat(body, esc(ir_error_message(&r.error)));
+    };
+    body = str_cat(body, l("|trace="));
+    body = str_cat(body, trace_s(&r.trace));
+    emit(l("norm"), label, body);
+}
+
+fn bytes_case(label: Str, limits: IrLimits, resource: Str, mime: Str, raw: Str, h: IrHost) {
+    let r: IrBytesResult = ir_normalize_bytes(&h, limits, resource, mime, raw);
+    let body: Str = l("");
+    if r.ok {
+        body = str_cat(l("ok|"), r.mime);
+        body = str_cat(body, l("|"));
+        body = str_cat(body, ir_i64_s(r.bytes.len as i64));
+        body = str_cat(body, l("|"));
+        body = str_cat(body, ir_i64_s(sum_s(r.bytes)));
+    } else {
+        body = str_cat(l("err|"), err_kind(&r.error));
+        body = str_cat(body, l("|"));
+        body = str_cat(body, esc(ir_error_message(&r.error)));
+    };
+    body = str_cat(body, l("|trace="));
+    body = str_cat(body, trace_s(&r.trace));
+    emit(l("bytes"), label, body);
+}
+
+fn l0() -> IrLimits { return ir_default_limits(); }
+fn l1() -> IrLimits { return IrLimits { auto_resize: false, max_width: 2000, max_height: 2000, max_base64_bytes: 5242880 }; }
+fn l2() -> IrLimits { return lim(100, 100, 5000); }
+fn l4() -> IrLimits { return lim(2000, 2000, 100); }
+fn l5() -> IrLimits { return lim(1000, 1000, 100000); }
+
+fn enc(raw: Str) -> Str { return ir_base64_encode(raw); }
+
+fn rules1(a: IrEncodeRule) -> Vec<IrEncodeRule> {
+    let v: Vec<IrEncodeRule> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn rules2(a: IrEncodeRule, b: IrEncodeRule) -> Vec<IrEncodeRule> {
+    let v: Vec<IrEncodeRule> = Vec::new();
+    v.push(a); v.push(b);
+    return v;
+}
+
+fn norm_cases_a() {
+    let small_png: Str = png_raw(100, 100, 0);
+    norm_case(l("n00"), l0(), l("r.png"), l("image/png"), l("!!!"), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n01"), l0(), l("r.png"), l("image/png"), l(""), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n02"), l0(), l("r.png"), l("image/png"), l("===="), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n03"), l0(), l("r.png"), l("image/png"), enc(small_png), host(false, true, true, l(""), no_rules(), -1));
+    norm_case(l("n04"), l0(), l("r.png"), l("image/png"), l("!!!"), host(false, true, true, l(""), no_rules(), -1));
+    norm_case(l("n05"), l0(), l("r.bin"), l("image/png"), enc(l("hello world, no dims here....")), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n06"), l0(), l("r.bin"), l("image/png"), enc(l("hello world, no dims here....")), host(true, false, true, l(""), no_rules(), -1));
+    norm_case(l("n07"), l4(), l("r.bin"), l("image/png"), enc(filler(200)), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n08"), l0(), l("r.png"), l("image/png"), enc(small_png), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n09"), l0(), l("r.png"), l("image/png"), enc(small_png), host(true, false, true, l(""), no_rules(), -1));
+    let big_png: Str = png_raw(1000, 1000, 400000);
+    norm_case(l("n10"), l0(), l("big.png"), l("image/png"), enc(big_png), host(true, true, true, pixels(1000, 1000, 0, false), rules1(rule(l("image/jpeg"), 80, 0, 0, 1000)), -1));
+    norm_case(l("n11"), l0(), l("big.png"), l("image/png"), enc(big_png), host(true, true, true, pixels(1000, 1000, 1, false), rules1(rule(l("image/jpeg"), 80, 0, 0, 1000)), -1));
+    norm_case(l("n12"), l0(), l("big.png"), l("image/png"), enc(big_png), host(true, true, true, pixels(1000, 1000, 0, false), rules1(rule(l("image/jpeg"), 80, 0, 0, 600000)), -1));
+    norm_case(l("n13"), l0(), l("big.png"), l("image/png"), enc(big_png), host(true, true, true, pixels(1000, 1000, 0, false), no_rules(), -1));
+    norm_case(l("n14"), l0(), l("big.jpg"), l("image/jpeg"), enc(jpeg_raw(192, 1000, 1000, l(""))), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n15"), l1(), l("big.png"), l("image/png"), enc(big_png), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n16"), l1(), l("wide.png"), l("image/png"), enc(png_raw(3000, 1000, 0)), host(true, true, true, l(""), no_rules(), -1));
+}
+
+fn norm_cases_b() {
+    let mid: Str = png_raw(300, 200, 0);
+    norm_case(l("n17"), l2(), l("mid.png"), l("image/png"), enc(mid), host(true, true, true, pixels(300, 200, 0, false), rules2(rule(l("image/png"), 0, 0, 0, 100000), rule(l("image/jpeg"), 80, 0, 0, 3000)), -1));
+    norm_case(l("n18"), l2(), l("mid.png"), l("image/png"), enc(mid), host(true, true, true, pixels(300, 200, 0, false), rules1(rule(l("image/png"), 0, 0, 0, 3000)), -1));
+    let r19: Vec<IrEncodeRule> = Vec::new();
+    r19.push(rule(l("image/png"), 0, 0, 0, 100000));
+    r19.push(rule(l("image/jpeg"), 80, 0, 0, 100000));
+    r19.push(rule(l("image/jpeg"), 70, 0, 0, 100000));
+    r19.push(rule(l("image/jpeg"), 55, 0, 0, 100000));
+    r19.push(rule(l("image/jpeg"), 40, 0, 0, 3000));
+    norm_case(l("n19"), l2(), l("mid.png"), l("image/png"), enc(mid), host(true, true, true, pixels(300, 200, 0, false), r19, -1));
+    let r20: Vec<IrEncodeRule> = Vec::new();
+    r20.push(rule(l("image/png"), 0, 100, 67, 100000));
+    r20.push(rule(l("image/jpeg"), 80, 100, 67, 100000));
+    r20.push(rule(l("image/jpeg"), 70, 100, 67, 100000));
+    r20.push(rule(l("image/jpeg"), 55, 100, 67, 100000));
+    r20.push(rule(l("image/jpeg"), 40, 100, 67, 100000));
+    norm_case(l("n20"), l2(), l("mid.png"), l("image/png"), enc(mid), host(true, true, true, pixels(300, 200, 0, false), r20, 3000));
+    norm_case(l("n21"), l2(), l("mid.png"), l("image/png"), enc(mid), host(true, true, true, pixels(300, 200, 0, false), no_rules(), -1));
+    norm_case(l("n22"), l2(), l("mid.png"), l("image/png"), enc(mid), host(true, true, false, l(""), no_rules(), -1));
+    norm_case(l("n23"), l2(), l("mid.png"), l("image/png"), enc(mid), host(true, true, true, pixels(300, 200, 0, true), no_rules(), -1));
+    let wide: Str = png_raw(1200, 900, 0);
+    norm_case(l("n24"), l5(), l("wide.png"), l("image/png"), enc(wide), host(true, true, true, pixels(1200, 900, 2, false), rules1(rule(l("image/png"), 0, 0, 0, 50000)), -1));
+    norm_case(l("n25"), l5(), l("wide.png"), l("image/png"), enc(wide), host(true, true, true, pixels(1200, 900, 0, false), rules1(rule(l("image/jpeg"), 80, 0, 0, 50000)), -1));
+    norm_case(l("n26"), l5(), l("wide.jpg"), l("image/jpeg"), enc(jpeg_raw(192, 1200, 900, l(""))), host(true, true, true, pixels(1200, 900, 1, false), rules1(rule(l("image/jpeg"), 80, 0, 0, 50000)), -1));
+}
+
+fn norm_cases_c() {
+    norm_case(l("n27"), l0(), l("zero.png"), l("image/png"), enc(png_raw(0, 100, 0)), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n28"), l4(), l("zero.png"), l("image/png"), enc(png_raw(0, 0, 200)), host(true, true, true, l(""), rules1(rule(l("image/png"), 0, 0, 0, 10)), -1));
+    norm_case(l("n29"), l0(), l("p.jpg"), l("image/jpeg"), enc(jpeg_raw(194, 640, 480, l(""))), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n30"), l0(), l("g.gif"), l("image/gif"), enc(gif_raw(l("GIF89a"), 50, 50)), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n31"), l0(), l("w.webp"), l("image/webp"), enc(webp_x(3000, 100)), host(true, true, true, pixels(3000, 100, 0, false), rules1(rule(l("image/jpeg"), 80, 0, 0, 4000)), -1));
+    norm_case(l("n32"), l0(), l("b.bmp"), l("image/bmp"), enc(bmp_raw(200, -150)), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n36"), l4(), l("s.png"), l("image/png"), enc(png_raw(100, 100, 200)), host(true, true, true, pixels(100, 100, 0, false), rules2(rule(l("image/png"), 0, 0, 0, 100000), rule(l("image/jpeg"), 80, 0, 0, 60)), -1));
+    norm_case(l("n37"), l2(), l("s.png"), l("image/png"), enc(png_raw(333, 222, 0)), host(true, true, true, pixels(333, 222, 0, false), rules1(rule(l("image/png"), 0, 0, 0, 10)), -1));
+    let res39: Vec<u8> = Vec::new();
+    let pre39: Str = l("my img ");
+    let i39: i64 = 0;
+    while i39 < pre39.len as i64 { res39.push(str_byte(pre39, i39 as u64) as u8); i39 = i39 + 1; }
+    res39.push(195); res39.push(169);
+    let post39: Str = l(".png");
+    let j39: i64 = 0;
+    while j39 < post39.len as i64 { res39.push(str_byte(post39, j39 as u64) as u8); j39 = j39 + 1; }
+    let res39_s: Str = str_from_vec(res39);
+    norm_case(l("n39"), l0(), res39_s, l("image/png"), l("!!!"), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n40"), l0(), l("r.png"), l("image/png"), enc(png_raw(100, 100, 0)), host(true, true, true, l(""), no_rules(), -1));
+    norm_case(l("n41"), l0(), l("r.png"), l("image/png"), enc(png_raw(100, 100, 0)), host(false, true, true, l(""), no_rules(), -1));
+    bytes_case(l("b00"), l0(), l("r.png"), l("image/png"), png_raw(10, 10, 0), host(true, true, true, l(""), no_rules(), -1));
+    bytes_case(l("b01"), l0(), l("r.png"), l("image/png"), png_raw(10, 10, 0), host(false, true, true, l(""), no_rules(), -1));
+    bytes_case(l("b02"), l0(), l("big.png"), l("image/png"), png_raw(300, 300, 400000), host(true, true, true, pixels(300, 300, 0, false), rules1(rule(l("image/jpeg"), 80, 0, 0, 1000)), -1));
+    bytes_case(l("b03"), l2(), l("mid.png"), l("image/png"), png_raw(300, 200, 0), host(true, true, true, pixels(300, 200, 0, false), rules1(rule(l("image/png"), 0, 0, 0, 3000)), -1));
+}
+
+fn main() {
+    pure_cases_a();
+    pure_cases_b();
+    pure_cases_c();
+    pure_cases_d();
+    norm_cases_a();
+    norm_cases_b();
+    norm_cases_c();
+}

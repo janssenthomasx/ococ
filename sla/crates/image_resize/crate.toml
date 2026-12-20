@@ -1,0 +1,4 @@
+name = "image_resize"
+deps = ["str_util", "float_bits_util", "message"]
+entry = "src/image_resize.sla"
+oracle = "lib/image_resize.ml (+ lib/message.ml, tests/stubs/*, tests/fake_ffmpeg.py)"
