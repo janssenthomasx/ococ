@@ -1,0 +1,353 @@
+// Provider_packages -- SLA port of lib/provider_packages.ml
+// (bundled @opencode/ai provider entrypoints and their
+// provider/api/auth metadata; load thunks are not modeled in
+// the original either).
+//
+// The table, aliases and keyless allowlist are mechanically
+// extracted into provider_packages_data.sla (single literals)
+// and parsed here; lookup semantics mirror the original's
+// hash indexes: table_index keeps the first entry per name,
+// alias_index replaces (last wins, one alias today), get
+// resolves the alias first. auth_kind maps to i64 codes
+// (0=Api_key 1=Auth_token 2=Access_token 3=Sigv4).
+@import "../../str_util/src/str_util.sla"
+@import "provider_packages_data.sla"
+
+struct PpEntry {
+    name: Str,
+    provider: Str,
+    api: Str,
+    auth: i64,
+}
+
+struct PpSpec {
+    provider: Str,
+    api: Str,
+    auth: i64,
+}
+
+struct PpAlias {
+    name: Str,
+    target: Str,
+}
+
+fn pp_auth_of_string(s: Str) -> i64 {
+    if str_equal(s, str_from_string("auth-token")) { return 1; };
+    if str_equal(s, str_from_string("access-token")) { return 2; };
+    if str_equal(s, str_from_string("sigv4")) { return 3; };
+    return 0;
+}
+
+fn pp_auth_to_string(auth: i64) -> Str {
+    if auth == 1 { return str_from_string("auth-token"); };
+    if auth == 2 { return str_from_string("access-token"); };
+    if auth == 3 { return str_from_string("sigv4"); };
+    return str_from_string("api-key");
+}
+
+// Split text into lines on \n (no trailing empty line: the
+// generated literals have no trailing newline).
+fn pp_lines(text: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < text.len {
+        if PTR_BYTE_AT(text.ptr as ptr, i as i64) == 10 {
+            out.push(str_sub(text, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    if start < text.len { out.push(str_sub(text, start, text.len - start)); };
+    return out;
+}
+
+// Parse one TAB-separated table line into an entry (single pass).
+fn pp_entry_of_line(line: Str) -> PpEntry {
+    let name: Str = str_empty();
+    let provider: Str = str_empty();
+    let api: Str = str_empty();
+    let auth: Str = str_empty();
+    let field: i64 = 0;
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i <= line.len {
+        let at_end: bool = i == line.len;
+        let is_tab: bool = false;
+        if !at_end { is_tab = PTR_BYTE_AT(line.ptr as ptr, i as i64) == 9; };
+        if at_end || is_tab {
+            let part: Str = str_sub(line, start, i - start);
+            if field == 0 { name = part; };
+            if field == 1 { provider = part; };
+            if field == 2 { api = part; };
+            if field == 3 { auth = part; };
+            field = field + 1;
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return PpEntry { name: name, provider: provider, api: api, auth: pp_parse_auth_code(auth) };
+}
+
+fn pp_alias_of_line(line: Str) -> PpAlias {
+    let name: Str = str_empty();
+    let target: Str = str_empty();
+    let field: i64 = 0;
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i <= line.len {
+        let at_end: bool = i == line.len;
+        let is_tab: bool = false;
+        if !at_end { is_tab = PTR_BYTE_AT(line.ptr as ptr, i as i64) == 9; };
+        if at_end || is_tab {
+            let part: Str = str_sub(line, start, i - start);
+            if field == 0 { name = part; };
+            if field == 1 { target = part; };
+            field = field + 1;
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return PpAlias { name: name, target: target };
+}
+
+// Lexicographic byte comparison: -1, 0 or 1.
+fn pp_str_cmp(a: Str, b: Str) -> i64 {
+    let i: u64 = 0;
+    while i < a.len && i < b.len {
+        let ca: i64 = PTR_BYTE_AT(a.ptr as ptr, i as i64) as i64;
+        let cb: i64 = PTR_BYTE_AT(b.ptr as ptr, i as i64) as i64;
+        if ca != cb {
+            if ca < cb { return 0 - 1; };
+            return 1;
+        };
+        i = i + 1;
+    }
+    if a.len < b.len { return 0 - 1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+// Stable insertion sort by name (equal names keep table order,
+// so a lower-bound search still finds the first entry, matching
+// the original table_index first-wins semantics).
+fn pp_sorted_table(table: &Vec<PpEntry>) -> Vec<PpEntry> {
+    // Stable insertion sort over an index array (scalar moves
+    // only), then materialize the sorted entries once. The
+    // earlier rebuild-per-insert form aliased entry buffers
+    // under the native backend and segfaulted in object mode.
+    let idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(table) { idx.push(i); i = i + 1; }
+    let a: i64 = 1;
+    while a < len(idx) {
+        let key: i64 = idx[a];
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while b >= 0 && shifting {
+            if pp_str_cmp(table[idx[b]].name, table[key].name) > 0 {
+                idx[b + 1] = idx[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        idx[b + 1] = key;
+        a = a + 1;
+    }
+    let out: Vec<PpEntry> = Vec::new();
+    let j: i64 = 0;
+    while j < len(idx) { out.push(table[idx[j]]); j = j + 1; }
+    return out;
+}
+
+fn pp_parse_auth_code(s: Str) -> i64 {
+    if s.len == 0 { return 0; };
+    let c: i64 = PTR_BYTE_AT(s.ptr as ptr, 0) as i64;
+    if c >= 48 && c <= 57 { return c - 48; };
+    return 0;
+}
+
+// Parsed package data. The OCaml original builds its table and
+// alias indexes once at module initialization; SLA has no
+// module-level state, so the parsed tables are threaded
+// explicitly as a PpDb built once by pp_db().
+struct PpDb {
+    table: Vec<PpEntry>,
+    sorted: Vec<PpEntry>,
+    aliases: Vec<PpAlias>,
+    keyless: Vec<Str>,
+}
+
+fn pp_db() -> PpDb {
+    let lines: Vec<Str> = pp_lines(pp_table_text());
+    let table: Vec<PpEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        table.push(pp_entry_of_line(lines[i]));
+        i = i + 1;
+    }
+    let alias_lines: Vec<Str> = pp_lines(pp_alias_text());
+    let aliases: Vec<PpAlias> = Vec::new();
+    let j: i64 = 0;
+    while j < len(alias_lines) {
+        aliases.push(pp_alias_of_line(alias_lines[j]));
+        j = j + 1;
+    }
+    return PpDb { table: table, sorted: pp_sorted_table(&table), aliases: aliases, keyless: pp_lines(pp_keyless_text()) };
+}
+
+// all = table names @ alias names, in order.
+fn pp_all(db: &PpDb) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(db.table) { out.push(db.table[i].name); i = i + 1; }
+    let j: i64 = 0;
+    while j < len(db.aliases) { out.push(db.aliases[j].name); j = j + 1; }
+    return out;
+}
+
+// First table entry with this name (table_index keeps first;
+// the sorted index is stable, so lower-bound finds it).
+fn pp_table_find(db: &PpDb, name: Str) -> Option<PpSpec> {
+    let lo: i64 = 0;
+    let hi: i64 = len(db.sorted);
+    while lo < hi {
+        let mid: i64 = (lo + hi) / 2;
+        if pp_str_cmp(db.sorted[mid].name, name) < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        };
+    }
+    if lo < len(db.sorted) && str_equal(db.sorted[lo].name, name) {
+        return Some(PpSpec { provider: db.sorted[lo].provider, api: db.sorted[lo].api, auth: db.sorted[lo].auth });
+    };
+    return None;
+}
+
+// Alias target (alias_index replaces: last wins).
+fn pp_alias_find(db: &PpDb, name: Str) -> Option<Str> {
+    let found: Option<Str> = None;
+    let i: i64 = 0;
+    while i < len(db.aliases) {
+        if str_equal(db.aliases[i].name, name) { found = Some(db.aliases[i].target); };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn pp_mem_all(db: &PpDb, name: Str) -> bool {
+    let in_table: bool = false;
+    match pp_table_find(db, name) {
+        Some(_s) => { in_table = true; },
+        None => { in_table = false; }
+    }
+    if in_table { return true; };
+    let in_alias: bool = false;
+    match pp_alias_find(db, name) {
+        Some(_t) => { in_alias = true; },
+        None => { in_alias = false; }
+    }
+    return in_alias;
+}
+
+fn pp_get(db: &PpDb, specifier: Str) -> Option<PpSpec> {
+    let key: Str = specifier;
+    let aliased: bool = false;
+    let replacement: Str = str_empty();
+    match pp_alias_find(db, specifier) {
+        Some(r) => { replacement = r; aliased = true; },
+        None => { aliased = false; }
+    }
+    if aliased { key = replacement; };
+    return pp_table_find(db, key);
+}
+
+fn pp_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    let i: u64 = 0;
+    let ok: bool = true;
+    while i < prefix.len && ok {
+        if PTR_BYTE_AT(s.ptr as ptr, i as i64) != PTR_BYTE_AT(prefix.ptr as ptr, i as i64) {
+            ok = false;
+        };
+        i = i + 1;
+    }
+    return ok;
+}
+
+// AISDKNative.packageName: old scope maps onto the bundled scope.
+fn pp_package_name(specifier: Str) -> Option<Str> {
+    let old_prefix: Str = str_from_string("@opencode-ai/ai/");
+    if pp_starts_with(specifier, old_prefix) {
+        let rest: Str = str_sub(specifier, old_prefix.len, specifier.len - old_prefix.len);
+        return Some(str_cat(str_from_string("@opencode/ai/"), rest));
+    };
+    if pp_starts_with(specifier, str_from_string("@opencode/ai/")) {
+        return Some(specifier);
+    };
+    return None;
+}
+
+fn pp_loadable(db: &PpDb, specifier: Str) -> bool {
+    let out: bool = false;
+    match pp_package_name(specifier) {
+        Some(name) => {
+            match pp_get(db, name) {
+                Some(_s) => { out = true; },
+                None => { out = false; }
+            }
+        },
+        None => { out = false; }
+    }
+    return out;
+}
+
+fn pp_mem_str(list: &Vec<Str>, name: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(list) && !found {
+        if str_equal(list[i], name) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn pp_uses_api_key_auth(db: &PpDb, specifier: Option<Str>) -> bool {
+    let name_opt: Option<Str> = None;
+    match specifier {
+        Some(s) => { name_opt = pp_package_name(s); },
+        None => { name_opt = None; }
+    }
+    match name_opt {
+        Some(name) => {
+            match pp_get(db, name) {
+                Some(spec) => {
+                    let auth_ok: bool = spec.auth == 0 || spec.auth == 1;
+                    let provider_ok: bool = str_equal(spec.provider, str_from_string("openai"))
+                        || str_equal(spec.provider, str_from_string("azure"));
+                    let listed: bool = pp_mem_str(&db.keyless, name);
+                    return auth_ok && (provider_ok || listed);
+                },
+                None => { return false; }
+            }
+        },
+        None => { return false; }
+    }
+}
+
+fn pp_oauth_token_key(db: &PpDb, specifier: Str) -> Str {
+    if str_equal(specifier, str_from_string("@opencode/ai/providers/google-vertex-messages")) {
+        return str_from_string("apiKey");
+    };
+    let out: Str = str_from_string("apiKey");
+    match pp_get(db, specifier) {
+        Some(spec) => {
+            if spec.auth == 1 { out = str_from_string("authToken"); };
+            if spec.auth == 2 { out = str_from_string("accessToken"); };
+        },
+        None => { out = str_from_string("apiKey"); }
+    }
+    return out;
+}

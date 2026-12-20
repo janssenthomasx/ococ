@@ -1,0 +1,4 @@
+name = "provider_packages"
+deps = ["str_util"]
+entry = "src/provider_packages.sla"
+oracle = "lib/provider_packages.ml"

@@ -1,0 +1,107 @@
+// Differential harness for provider_packages. Mirrors
+// provider_packages_oracle.ml.
+@import "../src/provider_packages.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn out(line: Str) { str_println(line); }
+
+fn bool_str(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn opt_str(o: Option<Str>) -> Str {
+    let out: Str = lit("none");
+    match o {
+        Some(s) => { out = str_cat(lit("some:"), s); },
+        None => { out = lit("none"); }
+    }
+    return out;
+}
+
+fn spec_str(o: Option<PpSpec>) -> Str {
+    let out: Str = lit("none");
+    match o {
+        Some(spec) => {
+            let l: Str = str_cat(lit("some:"), spec.provider);
+            l = str_cat(l, lit("/"));
+            l = str_cat(l, spec.api);
+            l = str_cat(l, lit("/"));
+            l = str_cat(l, pp_auth_to_string(spec.auth));
+            out = l;
+        },
+        None => { out = lit("none"); }
+    }
+    return out;
+}
+
+fn probe(db: &PpDb, name: Str) {
+    let l: Str = str_cat(lit("probe "), name);
+    l = str_cat(l, lit(" get="));
+    l = str_cat(l, spec_str(pp_get(db, name)));
+    l = str_cat(l, lit(" mem="));
+    l = str_cat(l, bool_str(pp_mem_all(db, name)));
+    l = str_cat(l, lit(" pkg="));
+    l = str_cat(l, opt_str(pp_package_name(name)));
+    l = str_cat(l, lit(" load="));
+    l = str_cat(l, bool_str(pp_loadable(db, name)));
+    l = str_cat(l, lit(" key="));
+    l = str_cat(l, pp_oauth_token_key(db, name));
+    l = str_cat(l, lit(" uses="));
+    l = str_cat(l, bool_str(pp_uses_api_key_auth(db, Some(name))));
+    out(l);
+}
+
+fn main() {
+    let db: PpDb = pp_db();
+    let table: Vec<PpEntry> = db.table;
+    out(str_cat(lit("table_len "), lit(format("{}", len(table)))));
+    let i: i64 = 0;
+    while i < len(table) {
+        let l: Str = str_cat(lit("entry "), table[i].name);
+        l = str_cat(l, lit(" "));
+        l = str_cat(l, table[i].provider);
+        l = str_cat(l, lit(" "));
+        l = str_cat(l, table[i].api);
+        l = str_cat(l, lit(" "));
+        l = str_cat(l, pp_auth_to_string(table[i].auth));
+        out(l);
+        i = i + 1;
+    }
+    let all: Vec<Str> = pp_all(&db);
+    out(str_cat(lit("all_len "), lit(format("{}", len(all)))));
+    let j: i64 = 0;
+    while j < len(all) {
+        probe(&db, all[j]);
+        j = j + 1;
+    }
+    probe(&db, lit("@opencode/ai/providers/openai-compatible-responses"));
+    probe(&db, lit("@opencode-ai/ai/providers/openai"));
+    probe(&db, lit("@opencode-ai/ai/providers/openai-compatible-responses"));
+    probe(&db, lit("@opencode/ai/providers/nope"));
+    probe(&db, lit("@opencode/ai/"));
+    probe(&db, lit("@opencode-ai/ai/"));
+    probe(&db, lit("openai"));
+    probe(&db, lit(""));
+    probe(&db, lit("@opencode/ai/providers/google-vertex-messages"));
+    probe(&db, lit("@opencode-ai/ai/providers/google-vertex-messages"));
+    let uses_none: Str = str_cat(lit("uses_none "), bool_str(pp_uses_api_key_auth(&db, None)));
+    out(uses_none);
+    let auth_probes: Vec<Str> = Vec::new();
+    auth_probes.push(lit("auth-token"));
+    auth_probes.push(lit("access-token"));
+    auth_probes.push(lit("sigv4"));
+    auth_probes.push(lit("api-key"));
+    auth_probes.push(lit(""));
+    auth_probes.push(lit("AUTH-TOKEN"));
+    auth_probes.push(lit("sigv4x"));
+    let k: i64 = 0;
+    while k < len(auth_probes) {
+        let l: Str = str_cat(lit("auth_of "), auth_probes[k]);
+        l = str_cat(l, lit(" "));
+        l = str_cat(l, pp_auth_to_string(pp_auth_of_string(auth_probes[k])));
+        out(l);
+        k = k + 1;
+    }
+}
