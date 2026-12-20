@@ -1,0 +1,4 @@
+[crate]
+name = "server_sse"
+version = "0.1.0"
+entry = "src/server_sse.sla"

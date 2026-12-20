@@ -131,4 +131,5 @@ members = [
     "mcp_skill",
     "worktree_wire",
     "tool_cd_classify",
+    "server_sse",
 ]

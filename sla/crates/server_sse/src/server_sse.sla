@@ -1,0 +1,1353 @@
+// Server_sse -- SLA port of lib/server_sse.ml (SSE event
+// feed: make_event envelope, public-event filter, bounded
+// subscriber queues with overflow failure, encoding-failure
+// fan-out, extension sends bypassing the types filter,
+// location-scoped routing, types query validation, response
+// head / chunk framing, connection out-buffer pump).
+//
+// Representation mappings (behavior identical):
+//   - Http_server / Protocol / Bus.Routing / Message surfaces
+//     are mirrored locally (those modules are not ported as
+//     crates yet): frame/heartbeat/sse_headers/cors/json_
+//     response/header, Protocol.is_event_type (the full
+//     session+other type lists plus the rpc. prefix), and
+//     Bus.Routing (owners table, scopes_of snapshot,
+//     apply_transition, scope_matches) on the JsonT face.
+//   - Message.Identifier.ascending / Message.now_ms /
+//     Random.int are injected facts threaded as SsGen: a
+//     deterministic ascending counter, a deterministic ms
+//     counter and an LCG draw source, fed identically on
+//     both differential sides. make_event evaluates the
+//     default id eagerly exactly like Option.value ~default
+//     in the original (the ascending counter advances even
+//     when an id is supplied).
+//   - Queue.t -> Vec<Str> plus a head index (pending =
+//     len - qhead); subscription removal (physical identity
+//     filter in the original) -> a removed flag: removed
+//     subscribers keep their queue/failure for poll, leave
+//     subscriber_count, and stop extension sends, matching
+//     the original's list membership observations.
+//   - bus.encode (a closure) -> encode_mode descriptor:
+//     0 = frame, 1 = fail on event type "rpc.boom",
+//     2 = fail always. An encode failure is the original's
+//     raised exception caught at the same points.
+//   - extensions (open_ closures) -> scripted SsExtension:
+//     on subscribe, unless fail_open, each scripted event
+//     is sent through the same send path (membership check,
+//     encode, offer; encode failure dropped).
+//   - Unix socket serving (serve/serve_fd/dispatch/
+//     serve_connection/flush/client_gone) is not modeled;
+//     the pure out-buffer half (queue_out compaction, pump,
+//     out_drained) is ported as SsConn. http_date_now is an
+//     injected date string.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+fn ss_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ss_i64_str(v: i64) -> Str {
+    if v == 0 { return ss_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ss_hex_str(v: i64) -> Str {
+    if v == 0 { return ss_s("0"); };
+    let hex: Str = ss_s("0123456789abcdef");
+    let digits: Vec<u8> = Vec::new();
+    let n: i64 = v;
+    while n > 0 {
+        digits.push(str_byte(hex, (n % 16) as u64) as u8);
+        n = n / 16;
+    }
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ss_pad4(v: i64) -> Str {
+    let t: Str = ss_i64_str(v);
+    let out: Str = t;
+    while out.len < 4 {
+        out = str_cat(ss_s("0"), out);
+    }
+    return out;
+}
+
+fn ss_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ss_starts(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+
+fn ss_str_mem(list: &Vec<Str>, needle: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(list) && !found {
+        if str_equal(list[i], needle) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+// ---- injected generator state (Message + Random faces) ----
+
+struct SsGen {
+    asc: i64,
+    ms: i64,
+    rng: u64,
+}
+
+fn ss_gen_new() -> SsGen {
+    return SsGen { asc: 0, ms: 0, rng: 42 };
+}
+
+struct SsGenStr {
+    gen: SsGen,
+    text: Str,
+}
+
+struct SsGenI64 {
+    gen: SsGen,
+    value: i64,
+}
+
+// Message.Identifier.ascending (deterministic feed).
+fn ss_ascending(gen: SsGen) -> SsGenStr {
+    let n: i64 = gen.asc + 1;
+    let g2: SsGen = SsGen { asc: n, ms: gen.ms, rng: gen.rng };
+    return SsGenStr { gen: g2, text: str_cat(ss_s("asc"), ss_pad4(n)) };
+}
+
+// Message.now_ms (deterministic feed).
+fn ss_now_ms(gen: SsGen) -> SsGenI64 {
+    let g2: SsGen = SsGen { asc: gen.asc, ms: gen.ms + 1, rng: gen.rng };
+    return SsGenI64 { gen: g2, value: 1700000000000 + gen.ms };
+}
+
+fn ss_draw(gen: SsGen, n: i64) -> SsGenI64 {
+    let r: u64 = gen.rng * 6364136223846793005 + 1442695040888963407;
+    let g2: SsGen = SsGen { asc: gen.asc, ms: gen.ms, rng: r };
+    return SsGenI64 { gen: g2, value: ((r >> 33) % (n as u64)) as i64 };
+}
+
+fn ss_create_event_id(gen: SsGen) -> SsGenStr {
+    let a: SsGenStr = ss_ascending(gen);
+    return SsGenStr { gen: a.gen, text: str_cat(ss_s("evt_"), a.text) };
+}
+
+// random_uuid: 8-4-4-4-12 hex, version 4, variant 8/9/a/b.
+fn ss_random_uuid(gen: SsGen) -> SsGenStr {
+    let hex: Str = ss_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let g: SsGen = gen;
+    let i: i64 = 0;
+    while i < 36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            out.push(45 as u8);
+        } else if i == 14 {
+            out.push(52 as u8);
+        } else if i == 19 {
+            let d: SsGenI64 = ss_draw(g, 4);
+            g = d.gen;
+            out.push(str_byte(hex, (8 + d.value) as u64) as u8);
+        } else {
+            let d: SsGenI64 = ss_draw(g, 16);
+            g = d.gen;
+            out.push(str_byte(hex, d.value as u64) as u8);
+        };
+        i = i + 1;
+    }
+    return SsGenStr { gen: g, text: str_from_vec(out) };
+}
+
+// ---- constants and errors ----
+
+fn ss_subscriber_capacity() -> i64 {
+    return 4096;
+}
+
+fn ss_heartbeat_interval() -> f64 {
+    return 15.0;
+}
+
+fn ss_heartbeat_frame() -> Str {
+    return ss_s(": heartbeat\n\n");
+}
+
+// kind 0 = Subscriber_overflow { capacity }
+// kind 1 = Encoding_error { event_id, event_type }
+struct SsError {
+    kind: i64,
+    capacity: i64,
+    event_id: Str,
+    event_type: Str,
+}
+
+fn ss_overflow_error(capacity: i64) -> SsError {
+    return SsError { kind: 0, capacity: capacity, event_id: ss_s(""), event_type: ss_s("") };
+}
+
+fn ss_encoding_error(event_id: Str, event_type: Str) -> SsError {
+    return SsError { kind: 1, capacity: 0, event_id: event_id, event_type: event_type };
+}
+
+fn ss_error_to_string(e: &SsError) -> Str {
+    if e.kind == 0 {
+        let out: Str = str_cat(ss_s("EventFeed.SubscriberOverflow (capacity "), ss_i64_str(e.capacity));
+        return str_cat(out, ss_s(")"));
+    };
+    let out: Str = str_cat(ss_s("EventFeed.EncodingError (eventID "), e.event_id);
+    out = str_cat(out, ss_s(", eventType "));
+    out = str_cat(out, e.event_type);
+    return str_cat(out, ss_s(")"));
+}
+
+// ---- Protocol.is_event_type mirror ----
+
+fn ss_types_chunk1(v: Vec<Str>) -> Vec<Str> {
+    v.push(ss_s("session.created"));
+    v.push(ss_s("session.agent.selected"));
+    v.push(ss_s("session.model.selected"));
+    v.push(ss_s("session.moved"));
+    v.push(ss_s("session.renamed"));
+    v.push(ss_s("session.metadata.updated"));
+    v.push(ss_s("session.permissions"));
+    v.push(ss_s("session.viewed"));
+    v.push(ss_s("session.archived"));
+    v.push(ss_s("session.unarchived"));
+    v.push(ss_s("session.message.content.updated"));
+    v.push(ss_s("session.usage.recorded"));
+    v.push(ss_s("session.usage.updated"));
+    v.push(ss_s("session.deleted"));
+    v.push(ss_s("session.forked"));
+    v.push(ss_s("session.inbox.delivered"));
+    v.push(ss_s("session.inbox.enqueued"));
+    v.push(ss_s("session.inbox.cancelled"));
+    v.push(ss_s("session.inbox.delivery.changed"));
+    v.push(ss_s("session.execution.started"));
+    v.push(ss_s("session.execution.succeeded"));
+    v.push(ss_s("session.execution.failed"));
+    v.push(ss_s("session.execution.interrupted"));
+    v.push(ss_s("session.instructions.updated"));
+    v.push(ss_s("session.synthetic"));
+    v.push(ss_s("session.skill.activated"));
+    v.push(ss_s("session.shell.started"));
+    v.push(ss_s("session.shell.ended"));
+    return v;
+}
+
+fn ss_types_chunk2(v: Vec<Str>) -> Vec<Str> {
+    v.push(ss_s("session.step.started"));
+    v.push(ss_s("session.step.first-token"));
+    v.push(ss_s("session.step.streamed"));
+    v.push(ss_s("session.step.ended"));
+    v.push(ss_s("session.step.failed"));
+    v.push(ss_s("session.text.started"));
+    v.push(ss_s("session.text.delta"));
+    v.push(ss_s("session.text.ended"));
+    v.push(ss_s("session.reasoning.started"));
+    v.push(ss_s("session.reasoning.delta"));
+    v.push(ss_s("session.reasoning.ended"));
+    v.push(ss_s("session.tool.input.started"));
+    v.push(ss_s("session.tool.input.delta"));
+    v.push(ss_s("session.tool.input.ended"));
+    v.push(ss_s("session.tool.called"));
+    v.push(ss_s("session.tool.durable"));
+    v.push(ss_s("session.tool.progress"));
+    v.push(ss_s("session.tool.success"));
+    v.push(ss_s("session.tool.failed"));
+    v.push(ss_s("session.retry.scheduled"));
+    v.push(ss_s("session.compaction.started"));
+    v.push(ss_s("session.compaction.delta"));
+    v.push(ss_s("session.compaction.ended"));
+    v.push(ss_s("session.compaction.failed"));
+    v.push(ss_s("session.revert.staged"));
+    v.push(ss_s("session.revert.cleared"));
+    v.push(ss_s("session.revert.committed"));
+    v.push(ss_s("server.connected"));
+    return v;
+}
+
+fn ss_types_chunk3(v: Vec<Str>) -> Vec<Str> {
+    v.push(ss_s("session.status"));
+    v.push(ss_s("session.idle"));
+    v.push(ss_s("permission.asked"));
+    v.push(ss_s("permission.replied"));
+    v.push(ss_s("form.created"));
+    v.push(ss_s("form.replied"));
+    v.push(ss_s("form.cancelled"));
+    v.push(ss_s("model.updated"));
+    v.push(ss_s("provider.updated"));
+    v.push(ss_s("agent.updated"));
+    v.push(ss_s("config.updated"));
+    v.push(ss_s("project.updated"));
+    v.push(ss_s("command.updated"));
+    v.push(ss_s("skill.updated"));
+    v.push(ss_s("plugin.updated"));
+    v.push(ss_s("filesystem.changed"));
+    v.push(ss_s("pty.created"));
+    v.push(ss_s("pty.updated"));
+    v.push(ss_s("pty.exited"));
+    v.push(ss_s("pty.deleted"));
+    v.push(ss_s("persistent-pty.added"));
+    v.push(ss_s("persistent-pty.removed"));
+    v.push(ss_s("persistent-pty.updated"));
+    v.push(ss_s("shell.created"));
+    v.push(ss_s("shell.exited"));
+    v.push(ss_s("shell.deleted"));
+    v.push(ss_s("credential.updated"));
+    v.push(ss_s("credential.switched"));
+    return v;
+}
+
+fn ss_types_chunk4(v: Vec<Str>) -> Vec<Str> {
+    v.push(ss_s("integration.updated"));
+    v.push(ss_s("reference.updated"));
+    v.push(ss_s("websearch.updated"));
+    v.push(ss_s("models-dev.refreshed"));
+    v.push(ss_s("location.shutdown"));
+    v.push(ss_s("tui.command.execute"));
+    v.push(ss_s("tui.prompt.append"));
+    v.push(ss_s("tui.session.select"));
+    v.push(ss_s("tui.toast.show"));
+    v.push(ss_s("installation.update-available"));
+    v.push(ss_s("installation.updated"));
+    v.push(ss_s("vcs.branch.updated"));
+    v.push(ss_s("mcp.status.changed"));
+    v.push(ss_s("mcp.resources.changed"));
+    v.push(ss_s("experimental.mcp.event"));
+    v.push(ss_s("experimental.job.updated"));
+    v.push(ss_s("experimental.push.updated"));
+    v.push(ss_s("artifact.updated"));
+    v.push(ss_s("env_secret.updated"));
+    v.push(ss_s("experimental.space.updated"));
+    v.push(ss_s("experimental.space.deleted"));
+    v.push(ss_s("experimental.space.resync"));
+    v.push(ss_s("session.asset.added"));
+    v.push(ss_s("session.asset.updated"));
+    v.push(ss_s("session.asset.removed"));
+    v.push(ss_s("worktree.updated"));
+    v.push(ss_s("worktree.resolved"));
+    return v;
+}
+
+fn ss_event_types() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v = ss_types_chunk1(v);
+    v = ss_types_chunk2(v);
+    v = ss_types_chunk3(v);
+    v = ss_types_chunk4(v);
+    return v;
+}
+
+fn ss_is_event_type(type_: Str) -> bool {
+    let types: Vec<Str> = ss_event_types();
+    if ss_str_mem(&types, type_) { return true; };
+    return type_.len > 4 && str_equal(str_sub(type_, 0, 4), ss_s("rpc."));
+}
+
+// ---- event construction ----
+
+fn ss_opt_field(name: Str, value: Option<JsonT>) -> Vec<JsonTField> {
+    let v: Vec<JsonTField> = Vec::new();
+    let done: bool = false;
+    match value {
+        Some(x) => {
+            if !done { v.push(JsonTField { key: name, value: x }); };
+        },
+        None => {}
+    }
+    return v;
+}
+
+fn ss_append_fields(dst: Vec<JsonTField>, src: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(JsonTField { key: src[i].key, value: json_t_clone(&src[i].value) });
+        i = i + 1;
+    }
+    return dst;
+}
+
+struct SsMakeOut {
+    gen: SsGen,
+    event: JsonT,
+}
+
+// make_event: envelope order id, created?, metadata?, type,
+// location?, data, durable?. The default id is evaluated
+// eagerly (Option.value ~default), so the ascending counter
+// advances on every call. Split into head/tail halves to
+// stay under the per-function instruction limit.
+struct SsFieldsOut {
+    gen: SsGen,
+    fields: Vec<JsonTField>,
+}
+
+fn ss_make_head(gen: SsGen, id: Option<Str>, type_: Str) -> SsFieldsOut {
+    let fresh: SsGenStr = ss_create_event_id(gen);
+    let g: SsGen = fresh.gen;
+    let id_text: Str = fresh.text;
+    match id {
+        Some(x) => { id_text = x; },
+        None => {}
+    }
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: ss_s("id"), value: JsonT::JString(id_text) });
+    if !str_equal(type_, ss_s("server.connected")) {
+        let m: SsGenI64 = ss_now_ms(g);
+        g = m.gen;
+        fields.push(JsonTField { key: ss_s("created"), value: JsonT::JNumber(ss_i64_str(m.value)) });
+    };
+    return SsFieldsOut { gen: g, fields: fields };
+}
+
+fn ss_make_mid(fields: Vec<JsonTField>, metadata: Option<JsonT>, type_: Str) -> Vec<JsonTField> {
+    let f_meta: Vec<JsonTField> = ss_opt_field(ss_s("metadata"), metadata);
+    let f2: Vec<JsonTField> = ss_append_fields(fields, &f_meta);
+    f2.push(JsonTField { key: ss_s("type"), value: JsonT::JString(type_) });
+    return f2;
+}
+
+fn ss_make_end(fields: Vec<JsonTField>, location: Option<JsonT>, durable: Option<JsonT>, data: JsonT) -> Vec<JsonTField> {
+    let f_loc: Vec<JsonTField> = ss_opt_field(ss_s("location"), location);
+    let f3: Vec<JsonTField> = ss_append_fields(fields, &f_loc);
+    f3.push(JsonTField { key: ss_s("data"), value: data });
+    let f_dur: Vec<JsonTField> = ss_opt_field(ss_s("durable"), durable);
+    return ss_append_fields(f3, &f_dur);
+}
+
+fn ss_make_tail(fields: Vec<JsonTField>, metadata: Option<JsonT>, location: Option<JsonT>, durable: Option<JsonT>, type_: Str, data: JsonT) -> Vec<JsonTField> {
+    let f2: Vec<JsonTField> = ss_make_mid(fields, metadata, type_);
+    return ss_make_end(f2, location, durable, data);
+}
+
+fn ss_make_event(gen: SsGen, id: Option<Str>, metadata: Option<JsonT>, location: Option<JsonT>, durable: Option<JsonT>, type_: Str, data: JsonT) -> SsMakeOut {
+    let head: SsFieldsOut = ss_make_head(gen, id, type_);
+    let fields: Vec<JsonTField> = ss_make_tail(head.fields, metadata, location, durable, type_, data);
+    return SsMakeOut { gen: head.gen, event: JsonT::JObject(fields) };
+}
+
+fn ss_event_type(event: &JsonT) -> Option<Str> {
+    let found: Option<JsonT> = json_find(ss_s("type"), event);
+    return match found {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+}
+
+fn ss_event_id(event: &JsonT) -> Str {
+    let found: Option<JsonT> = json_find(ss_s("id"), event);
+    let out: Str = ss_s("");
+    match found {
+        Some(v) => {
+            let s: Option<Str> = json_as_string(&v);
+            match s {
+                Some(x) => { out = x; },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    return out;
+}
+
+fn ss_is_public_event(event: &JsonT) -> bool {
+    let t: Option<Str> = ss_event_type(event);
+    return match t {
+        Some(x) => { ss_is_event_type(x) },
+        None => { false }
+    };
+}
+
+// Http_server.event_frame.
+fn ss_frame(event: JsonT) -> Str {
+    let out: Str = str_cat(ss_s("data: "), json_t_to_string(event));
+    return str_cat(out, ss_s("\n\n"));
+}
+
+// ---- Bus.Routing mirror ----
+
+struct SsLocation {
+    directory: Str,
+    workspace_id: Option<Str>,
+}
+
+struct SsOwner {
+    session_id: Str,
+    location: SsLocation,
+}
+
+struct SsRouting {
+    owners: Vec<SsOwner>,
+}
+
+fn ss_routing_create() -> SsRouting {
+    return SsRouting { owners: Vec::new() };
+}
+
+fn ss_location_eq(a: SsLocation, b: SsLocation) -> bool {
+    if !str_equal(a.directory, b.directory) { return false; };
+    return match a.workspace_id {
+        Some(x) => {
+            match b.workspace_id {
+                Some(y) => { str_equal(x, y) },
+                None => { false }
+            }
+        },
+        None => {
+            match b.workspace_id {
+                Some(y) => { false },
+                None => { true }
+            }
+        }
+    };
+}
+
+fn ss_string_field(name: Str, data: &JsonT) -> Option<Str> {
+    let found: Option<JsonT> = json_find(name, data);
+    return match found {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+}
+
+fn ss_location_of_json(json: &JsonT) -> Option<SsLocation> {
+    let dir: Option<Str> = ss_string_field(ss_s("directory"), json);
+    return match dir {
+        Some(d) => { Some(SsLocation { directory: d, workspace_id: ss_string_field(ss_s("workspaceID"), json) }) },
+        None => { None }
+    };
+}
+
+fn ss_data_location(data: &JsonT) -> Option<SsLocation> {
+    let found: Option<JsonT> = json_find(ss_s("location"), data);
+    return match found {
+        Some(v) => { ss_location_of_json(&v) },
+        None => { None }
+    };
+}
+
+fn ss_owners_find(owners: &Vec<SsOwner>, session_id: Str) -> Option<SsLocation> {
+    let i: i64 = 0;
+    let out: Option<SsLocation> = None;
+    let done: bool = false;
+    while i < len(owners) && !done {
+        if str_equal(owners[i].session_id, session_id) {
+            out = Some(SsLocation { directory: owners[i].location.directory, workspace_id: owners[i].location.workspace_id });
+            done = true;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_owners_replace(owners: Vec<SsOwner>, session_id: Str, location: SsLocation) -> Vec<SsOwner> {
+    let out: Vec<SsOwner> = Vec::new();
+    let i: i64 = 0;
+    let replaced: bool = false;
+    while i < len(owners) {
+        if str_equal(owners[i].session_id, session_id) && !replaced {
+            out.push(SsOwner { session_id: session_id, location: location });
+            replaced = true;
+        } else {
+            out.push(SsOwner { session_id: owners[i].session_id, location: SsLocation { directory: owners[i].location.directory, workspace_id: owners[i].location.workspace_id } });
+        };
+        i = i + 1;
+    }
+    if !replaced { out.push(SsOwner { session_id: session_id, location: location }); };
+    return out;
+}
+
+fn ss_owners_remove(owners: Vec<SsOwner>, session_id: Str) -> Vec<SsOwner> {
+    let out: Vec<SsOwner> = Vec::new();
+    let i: i64 = 0;
+    while i < len(owners) {
+        if !str_equal(owners[i].session_id, session_id) {
+            out.push(SsOwner { session_id: owners[i].session_id, location: SsLocation { directory: owners[i].location.directory, workspace_id: owners[i].location.workspace_id } });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_routing_seed(rt: SsRouting, session_id: Str, location: SsLocation) -> SsRouting {
+    return SsRouting { owners: ss_owners_replace(rt.owners, session_id, location) };
+}
+
+fn ss_is_session_event(type_: Str) -> bool {
+    return type_.len >= 8 && str_equal(str_sub(type_, 0, 8), ss_s("session."));
+}
+
+fn ss_scopes1(scope: Option<SsLocation>) -> Vec<Option<SsLocation>> {
+    let v: Vec<Option<SsLocation>> = Vec::new();
+    v.push(scope);
+    return v;
+}
+
+fn ss_scopes2(a: SsLocation, b: SsLocation) -> Vec<Option<SsLocation>> {
+    let v: Vec<Option<SsLocation>> = Vec::new();
+    v.push(Some(a));
+    v.push(Some(b));
+    return v;
+}
+
+fn ss_scopes_of(rt: &SsRouting, location: Option<SsLocation>, type_: Str, data: &JsonT) -> Vec<Option<SsLocation>> {
+    let session_id: Option<Str> = ss_string_field(ss_s("sessionID"), data);
+    let owner: Option<SsLocation> = None;
+    match session_id {
+        Some(sid) => { owner = ss_owners_find(&rt.owners, sid); },
+        None => {}
+    }
+    let has_explicit: bool = false;
+    let explicit: SsLocation = SsLocation { directory: ss_s(""), workspace_id: None };
+    match location {
+        Some(l) => { has_explicit = true; explicit = l; },
+        None => {}
+    }
+    if has_explicit {
+        if str_equal(type_, ss_s("session.moved")) {
+            let dest: Option<SsLocation> = ss_data_location(data);
+            let out: Vec<Option<SsLocation>> = ss_scopes1(Some(explicit));
+            match dest {
+                Some(d) => {
+                    if !ss_location_eq(d, explicit) { out = ss_scopes2(explicit, d); };
+                },
+                None => {}
+            }
+            return out;
+        };
+        return ss_scopes1(Some(explicit));
+    };
+    if !ss_is_session_event(type_) { return ss_scopes1(None); };
+    if str_equal(type_, ss_s("session.created")) {
+        let created: Option<SsLocation> = ss_data_location(data);
+        let out: Vec<Option<SsLocation>> = ss_scopes1(None);
+        match created {
+            Some(c) => { out = ss_scopes1(Some(c)); },
+            None => {}
+        }
+        return out;
+    };
+    if str_equal(type_, ss_s("session.moved")) {
+        let dest: Option<SsLocation> = ss_data_location(data);
+        let out: Vec<Option<SsLocation>> = ss_scopes1(None);
+        let has_owner: bool = false;
+        let old: SsLocation = SsLocation { directory: ss_s(""), workspace_id: None };
+        match owner {
+            Some(o) => { has_owner = true; old = o; },
+            None => {}
+        }
+        match dest {
+            Some(d) => {
+                if has_owner && !ss_location_eq(old, d) { out = ss_scopes2(old, d); } else { out = ss_scopes1(Some(d)); };
+            },
+            None => {
+                if has_owner { out = ss_scopes1(Some(old)); };
+            }
+        }
+        return out;
+    };
+    if str_equal(type_, ss_s("session.forked")) {
+        let parent_id: Option<Str> = ss_string_field(ss_s("parentID"), data);
+        let out: Vec<Option<SsLocation>> = ss_scopes1(None);
+        match parent_id {
+            Some(pid) => {
+                let parent: Option<SsLocation> = ss_owners_find(&rt.owners, pid);
+                match parent {
+                    Some(p) => { out = ss_scopes1(Some(p)); },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        return out;
+    };
+    let out2: Vec<Option<SsLocation>> = ss_scopes1(None);
+    match owner {
+        Some(o) => { out2 = ss_scopes1(Some(o)); },
+        None => {}
+    }
+    return out2;
+}
+
+fn ss_apply_transition(rt: SsRouting, type_: Str, data: &JsonT) -> SsRouting {
+    let session_id: Option<Str> = ss_string_field(ss_s("sessionID"), data);
+    let sid: Str = ss_s("");
+    let has_sid: bool = false;
+    match session_id {
+        Some(x) => { sid = x; has_sid = true; },
+        None => {}
+    }
+    if !has_sid { return rt; };
+    if str_equal(type_, ss_s("session.created")) || str_equal(type_, ss_s("session.moved")) {
+        let loc: Option<SsLocation> = ss_data_location(data);
+        let out: SsRouting = rt;
+        match loc {
+            Some(l) => { out = ss_routing_seed(out, sid, l); },
+            None => {}
+        }
+        return out;
+    };
+    if str_equal(type_, ss_s("session.forked")) {
+        let parent_id: Option<Str> = ss_string_field(ss_s("parentID"), data);
+        let out: SsRouting = rt;
+        match parent_id {
+            Some(pid) => {
+                let parent: Option<SsLocation> = ss_owners_find(&rt.owners, pid);
+                match parent {
+                    Some(p) => { out = ss_routing_seed(out, sid, p); },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        return out;
+    };
+    if str_equal(type_, ss_s("session.deleted")) {
+        return SsRouting { owners: ss_owners_remove(rt.owners, sid) };
+    };
+    return rt;
+}
+
+struct SsRouteOut {
+    routing: SsRouting,
+    scopes: Vec<Option<SsLocation>>,
+}
+
+fn ss_route(rt: SsRouting, location: Option<SsLocation>, type_: Str, data: &JsonT) -> SsRouteOut {
+    let scopes: Vec<Option<SsLocation>> = ss_scopes_of(&rt, location, type_, data);
+    let rt2: SsRouting = ss_apply_transition(rt, type_, data);
+    return SsRouteOut { routing: rt2, scopes: scopes };
+}
+
+fn ss_scope_matches(scopes: &Vec<Option<SsLocation>>, scope: Option<SsLocation>) -> bool {
+    let target: SsLocation = SsLocation { directory: ss_s(""), workspace_id: None };
+    let has_scope: bool = false;
+    match scope {
+        Some(s) => { target = s; has_scope = true; },
+        None => {}
+    }
+    if !has_scope { return true; };
+    let i: i64 = 0;
+    let ok: bool = false;
+    while i < len(scopes) && !ok {
+        match scopes[i] {
+            Some(t) => {
+                if ss_location_eq(t, target) { ok = true; };
+            },
+            None => { ok = true; }
+        }
+        i = i + 1;
+    }
+    return ok;
+}
+
+// ---- bus / feed ----
+
+struct SsSub {
+    id: Str,
+    has_types: bool,
+    types: Vec<Str>,
+    scope: Option<SsLocation>,
+    queue: Vec<Str>,
+    qhead: i64,
+    has_failure: bool,
+    failure: SsError,
+    closed: bool,
+    removed: bool,
+}
+
+struct SsExtension {
+    fail_open: bool,
+    events: Vec<JsonT>,
+}
+
+struct SsBus {
+    capacity: i64,
+    encode_mode: i64,
+    extensions: Vec<SsExtension>,
+    routing: SsRouting,
+    subs: Vec<SsSub>,
+}
+
+fn ss_create_bus(capacity: i64, encode_mode: i64, extensions: Vec<SsExtension>) -> SsBus {
+    return SsBus { capacity: capacity, encode_mode: encode_mode, extensions: extensions, routing: ss_routing_create(), subs: Vec::new() };
+}
+
+fn ss_seed_session(bus: SsBus, session_id: Str, location: SsLocation) -> SsBus {
+    let rt: SsRouting = ss_routing_seed(bus.routing, session_id, location);
+    return SsBus { capacity: bus.capacity, encode_mode: bus.encode_mode, extensions: bus.extensions, routing: rt, subs: bus.subs };
+}
+
+fn ss_subscriber_count(bus: &SsBus) -> i64 {
+    let i: i64 = 0;
+    let n: i64 = 0;
+    while i < len(bus.subs) {
+        if !bus.subs[i].removed { n = n + 1; };
+        i = i + 1;
+    }
+    return n;
+}
+
+fn ss_sub_clone(s: &SsSub) -> SsSub {
+    return SsSub { id: s.id, has_types: s.has_types, types: s.types, scope: s.scope, queue: s.queue, qhead: s.qhead, has_failure: s.has_failure, failure: s.failure, closed: s.closed, removed: s.removed };
+}
+
+fn ss_sub_set(bus: SsBus, idx: i64, sub: SsSub) -> SsBus {
+    let out: Vec<SsSub> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bus.subs) {
+        if i == idx { out.push(ss_sub_clone(&sub)); } else { out.push(ss_sub_clone(&bus.subs[i])); };
+        i = i + 1;
+    }
+    return SsBus { capacity: bus.capacity, encode_mode: bus.encode_mode, extensions: bus.extensions, routing: bus.routing, subs: out };
+}
+
+fn ss_pending(bus: &SsBus, idx: i64) -> i64 {
+    return len(bus.subs[idx].queue) - bus.subs[idx].qhead;
+}
+
+fn ss_remove_subscriber(bus: SsBus, idx: i64) -> SsBus {
+    let s: SsSub = ss_sub_clone(&bus.subs[idx]);
+    s.removed = true;
+    return ss_sub_set(bus, idx, s);
+}
+
+fn ss_fail_all(bus: SsBus, error: SsError) -> SsBus {
+    let out: Vec<SsSub> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bus.subs) {
+        let s: SsSub = ss_sub_clone(&bus.subs[i]);
+        if !s.removed {
+            if !s.has_failure { s.has_failure = true; s.failure = error; };
+            s.removed = true;
+        };
+        out.push(s);
+        i = i + 1;
+    }
+    return SsBus { capacity: bus.capacity, encode_mode: bus.encode_mode, extensions: bus.extensions, routing: bus.routing, subs: out };
+}
+
+// Queue.offerUnsafe on a dropping queue.
+fn ss_offer(bus: SsBus, idx: i64, encoded: Str) -> SsBus {
+    let s: SsSub = ss_sub_clone(&bus.subs[idx]);
+    if s.closed || s.has_failure { return bus; };
+    if len(s.queue) - s.qhead >= bus.capacity {
+        s.removed = true;
+        s.has_failure = true;
+        s.failure = ss_overflow_error(bus.capacity);
+        return ss_sub_set(bus, idx, s);
+    };
+    s.queue.push(encoded);
+    return ss_sub_set(bus, idx, s);
+}
+
+struct SsEncode {
+    ok: bool,
+    text: Str,
+}
+
+fn ss_encode(bus: &SsBus, event: &JsonT) -> SsEncode {
+    if bus.encode_mode == 2 { return SsEncode { ok: false, text: ss_s("") }; };
+    if bus.encode_mode == 1 {
+        let t: Option<Str> = ss_event_type(event);
+        let boom: bool = false;
+        match t {
+            Some(x) => { boom = str_equal(x, ss_s("rpc.boom")); },
+            None => {}
+        }
+        if boom { return SsEncode { ok: false, text: ss_s("") }; };
+    };
+    return SsEncode { ok: true, text: ss_frame(json_t_clone(event)) };
+}
+
+struct SsPubRoute {
+    bus: SsBus,
+    scopes: Vec<Option<SsLocation>>,
+    type_text: Str,
+}
+
+struct SsDataLoc {
+    data: JsonT,
+    loc: Option<SsLocation>,
+}
+
+fn ss_event_data_loc(event: &JsonT) -> SsDataLoc {
+    let data_found: Option<JsonT> = json_find(ss_s("data"), event);
+    let data: JsonT = JsonT::JNull;
+    match data_found {
+        Some(d) => { data = d; },
+        None => {}
+    }
+    let loc_found: Option<JsonT> = json_find(ss_s("location"), event);
+    let loc: Option<SsLocation> = None;
+    match loc_found {
+        Some(lv) => { loc = ss_location_of_json(&lv); },
+        None => {}
+    }
+    return SsDataLoc { data: data, loc: loc };
+}
+
+fn ss_publish_route(bus: SsBus, event: &JsonT) -> SsPubRoute {
+    let b: SsBus = bus;
+    let ev_type: Option<Str> = ss_event_type(event);
+    let scopes: Vec<Option<SsLocation>> = ss_scopes1(None);
+    let type_text: Str = ss_s("");
+    match ev_type {
+        Some(t) => {
+            type_text = t;
+            let dl: SsDataLoc = ss_event_data_loc(event);
+            let routed: SsRouteOut = ss_route(b.routing, dl.loc, t, &dl.data);
+            b = SsBus { capacity: b.capacity, encode_mode: b.encode_mode, extensions: b.extensions, routing: routed.routing, subs: b.subs };
+            scopes = routed.scopes;
+        },
+        None => {}
+    }
+    return SsPubRoute { bus: b, scopes: scopes, type_text: type_text };
+}
+
+struct SsFanState {
+    bus: SsBus,
+    has_enc: bool,
+    enc_text: Str,
+    failed: bool,
+}
+
+fn ss_publish_encode_step(state: SsFanState, event: &JsonT, type_text: Str, idx: i64) -> SsFanState {
+    let st: SsFanState = state;
+    let enc: SsEncode = ss_encode(&st.bus, event);
+    if enc.ok {
+        st.has_enc = true;
+        st.enc_text = enc.text;
+        st.bus = ss_offer(st.bus, idx, st.enc_text);
+    } else {
+        st.failed = true;
+        st.bus = ss_fail_all(st.bus, ss_encoding_error(ss_event_id(event), type_text));
+    };
+    return st;
+}
+
+fn ss_publish_step(state: SsFanState, event: &JsonT, scopes: &Vec<Option<SsLocation>>, type_text: Str, idx: i64) -> SsFanState {
+    let st: SsFanState = state;
+    let deliver: bool = !st.failed && ss_scope_matches(scopes, st.bus.subs[idx].scope);
+    if deliver {
+        let filtered: bool = st.bus.subs[idx].has_types && !ss_str_mem(&st.bus.subs[idx].types, type_text);
+        if !filtered {
+            if st.has_enc {
+                st.bus = ss_offer(st.bus, idx, st.enc_text);
+            } else {
+                st = ss_publish_encode_step(st, event, type_text, idx);
+            };
+        };
+    };
+    return st;
+}
+
+fn ss_publish_fanout(bus: SsBus, event: &JsonT, scopes: Vec<Option<SsLocation>>, type_text: Str) -> SsBus {
+    let snapshot: Vec<i64> = Vec::new();
+    let si: i64 = 0;
+    while si < len(bus.subs) {
+        if !bus.subs[si].removed { snapshot.push(si); };
+        si = si + 1;
+    }
+    let state: SsFanState = SsFanState { bus: bus, has_enc: false, enc_text: ss_s(""), failed: false };
+    let i: i64 = 0;
+    while i < len(snapshot) {
+        state = ss_publish_step(state, event, &scopes, type_text, snapshot[i]);
+        i = i + 1;
+    }
+    return state.bus;
+}
+
+fn ss_publish(bus: SsBus, event: JsonT) -> SsBus {
+    let routed: SsPubRoute = ss_publish_route(bus, &event);
+    if !ss_is_public_event(&event) { return routed.bus; };
+    return ss_publish_fanout(routed.bus, &event, routed.scopes, routed.type_text);
+}
+
+struct SsSubOut {
+    bus: SsBus,
+    gen: SsGen,
+    idx: i64,
+    id: Str,
+}
+
+fn ss_ext_send(bus: SsBus, idx: i64, event: &JsonT) -> SsBus {
+    if bus.subs[idx].removed { return bus; };
+    let enc: SsEncode = ss_encode(&bus, event);
+    if enc.ok { return ss_offer(bus, idx, enc.text); };
+    return bus;
+}
+
+struct SsNormTypes {
+    has: bool,
+    types: Vec<Str>,
+}
+
+fn ss_norm_types(types: Option<Vec<Str>>) -> SsNormTypes {
+    return match types {
+        Some(ts) => {
+            if len(ts) > 0 { SsNormTypes { has: true, types: ts } } else { SsNormTypes { has: false, types: Vec::new() } }
+        },
+        None => { SsNormTypes { has: false, types: Vec::new() } }
+    };
+}
+
+fn ss_subscribe_add(bus: SsBus, gen: SsGen, types: Option<Vec<Str>>, scope: Option<SsLocation>) -> SsSubOut {
+    let norm: SsNormTypes = ss_norm_types(types);
+    let has_types: bool = norm.has;
+    let type_list: Vec<Str> = norm.types;
+    let u: SsGenStr = ss_random_uuid(gen);
+    let idx: i64 = len(bus.subs);
+    let sub: SsSub = SsSub { id: u.text, has_types: has_types, types: type_list, scope: scope, queue: Vec::new(), qhead: 0, has_failure: false, failure: ss_overflow_error(0), closed: false, removed: false };
+    let subs2: Vec<SsSub> = Vec::new();
+    let ci: i64 = 0;
+    while ci < len(bus.subs) {
+        subs2.push(ss_sub_clone(&bus.subs[ci]));
+        ci = ci + 1;
+    }
+    subs2.push(sub);
+    let b: SsBus = SsBus { capacity: bus.capacity, encode_mode: bus.encode_mode, extensions: bus.extensions, routing: bus.routing, subs: subs2 };
+    return SsSubOut { bus: b, gen: u.gen, idx: idx, id: u.text };
+}
+
+fn ss_run_one_extension(bus: SsBus, idx: i64, ei: i64) -> SsBus {
+    let b: SsBus = bus;
+    if !b.extensions[ei].fail_open {
+        let vi: i64 = 0;
+        while vi < len(b.extensions[ei].events) {
+            b = ss_ext_send(b, idx, &b.extensions[ei].events[vi]);
+            vi = vi + 1;
+        }
+    };
+    return b;
+}
+
+fn ss_run_extensions(bus: SsBus, idx: i64) -> SsBus {
+    let b: SsBus = bus;
+    let ei: i64 = 0;
+    while ei < len(b.extensions) {
+        b = ss_run_one_extension(b, idx, ei);
+        ei = ei + 1;
+    }
+    return b;
+}
+
+fn ss_subscribe(bus: SsBus, gen: SsGen, types: Option<Vec<Str>>, scope: Option<SsLocation>) -> SsSubOut {
+    let added: SsSubOut = ss_subscribe_add(bus, gen, types, scope);
+    let b: SsBus = ss_run_extensions(added.bus, added.idx);
+    return SsSubOut { bus: b, gen: added.gen, idx: added.idx, id: added.id };
+}
+
+fn ss_subscription_id(bus: &SsBus, idx: i64) -> Str {
+    return bus.subs[idx].id;
+}
+
+fn ss_close(bus: SsBus, idx: i64) -> SsBus {
+    let s: SsSub = ss_sub_clone(&bus.subs[idx]);
+    s.closed = true;
+    s.removed = true;
+    return ss_sub_set(bus, idx, s);
+}
+
+// kind 0 = None, 1 = Ok text, 2 = Error
+struct SsPollOut {
+    bus: SsBus,
+    kind: i64,
+    text: Str,
+    error: SsError,
+}
+
+fn ss_poll(bus: SsBus, idx: i64) -> SsPollOut {
+    let s: SsSub = ss_sub_clone(&bus.subs[idx]);
+    if s.qhead < len(s.queue) {
+        let text: Str = s.queue[s.qhead];
+        s.qhead = s.qhead + 1;
+        let b2: SsBus = ss_sub_set(bus, idx, s);
+        return SsPollOut { bus: b2, kind: 1, text: text, error: ss_overflow_error(0) };
+    };
+    if s.has_failure {
+        return SsPollOut { bus: bus, kind: 2, text: ss_s(""), error: s.failure };
+    };
+    return SsPollOut { bus: bus, kind: 0, text: ss_s(""), error: ss_overflow_error(0) };
+}
+
+struct SsFailureOut {
+    has: bool,
+    error: SsError,
+}
+
+fn ss_failure(bus: &SsBus, idx: i64) -> SsFailureOut {
+    return SsFailureOut { has: bus.subs[idx].has_failure, error: bus.subs[idx].failure };
+}
+
+// ---- Http_server request/response mirror ----
+
+struct SsPair {
+    name: Str,
+    value: Str,
+}
+
+struct SsRequest {
+    method_: Str,
+    path: Str,
+    query: Vec<SsPair>,
+    headers: Vec<SsPair>,
+    body: Str,
+    cors_extra: Vec<Str>,
+}
+
+struct SsResponse {
+    status: i64,
+    headers: Vec<SsPair>,
+    body: Str,
+}
+
+fn ss_assoc(pairs: &Vec<SsPair>, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    let out: Option<Str> = None;
+    let done: bool = false;
+    while i < len(pairs) && !done {
+        if str_equal(pairs[i].name, name) { out = Some(pairs[i].value); done = true; };
+        i = i + 1;
+    }
+    return out;
+}
+
+// Http_server.header lowercases the lookup name only.
+fn ss_header(req: &SsRequest, name: Str) -> Option<Str> {
+    return ss_assoc(&req.headers, ss_lower(name));
+}
+
+fn ss_cors_origin_allowed(req: &SsRequest, origin: Str) -> bool {
+    if ss_starts(origin, ss_s("http://localhost:")) { return true; };
+    if ss_starts(origin, ss_s("http://127.0.0.1:")) { return true; };
+    if ss_starts(origin, ss_s("oc://renderer")) { return true; };
+    if str_equal(origin, ss_s("tauri://localhost")) { return true; };
+    if str_equal(origin, ss_s("http://tauri.localhost")) { return true; };
+    if str_equal(origin, ss_s("https://tauri.localhost")) { return true; };
+    if ss_str_mem(&req.cors_extra, origin) { return true; };
+    // ^https://([a-z0-9-]+\.)*opencode\.ai$
+    if !ss_starts(origin, ss_s("https://")) { return false; };
+    let host: Str = str_sub(origin, 8, origin.len - 8);
+    if str_equal(host, ss_s("opencode.ai")) { return true; };
+    let suffix: Str = ss_s(".opencode.ai");
+    if host.len <= suffix.len { return false; };
+    if !str_equal(str_sub(host, host.len - suffix.len, suffix.len), suffix) { return false; };
+    let labels: Str = str_sub(host, 0, host.len - suffix.len);
+    if labels.len == 0 { return false; };
+    let i: u64 = 0;
+    let ok: bool = true;
+    while i < labels.len && ok {
+        let c: i64 = str_byte(labels, i);
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46) { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn ss_cors_headers(req: &SsRequest) -> Vec<SsPair> {
+    let out: Vec<SsPair> = Vec::new();
+    let origin: Option<Str> = ss_header(req, ss_s("origin"));
+    match origin {
+        Some(o) => {
+            if ss_cors_origin_allowed(req, o) { out.push(SsPair { name: ss_s("access-control-allow-origin"), value: o }); };
+        },
+        None => {}
+    }
+    return out;
+}
+
+fn ss_json_response(status: i64, value: JsonT) -> SsResponse {
+    let headers: Vec<SsPair> = Vec::new();
+    headers.push(SsPair { name: ss_s("content-type"), value: ss_s("application/json") });
+    return SsResponse { status: status, headers: headers, body: json_t_to_string(value) };
+}
+
+fn ss_sse_headers() -> Vec<SsPair> {
+    let v: Vec<SsPair> = Vec::new();
+    v.push(SsPair { name: ss_s("content-type"), value: ss_s("text/event-stream") });
+    v.push(SsPair { name: ss_s("cache-control"), value: ss_s("no-cache, no-transform") });
+    v.push(SsPair { name: ss_s("x-accel-buffering"), value: ss_s("no") });
+    v.push(SsPair { name: ss_s("x-content-type-options"), value: ss_s("nosniff") });
+    return v;
+}
+
+fn ss_append_pairs(dst: Vec<SsPair>, src: &Vec<SsPair>) -> Vec<SsPair> {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(SsPair { name: src[i].name, value: src[i].value });
+        i = i + 1;
+    }
+    return dst;
+}
+
+// ---- types query ----
+
+struct SsTypesOut {
+    has: bool,
+    types: Vec<Str>,
+}
+
+fn ss_types_of_request(req: &SsRequest) -> SsTypesOut {
+    let types: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(req.query) {
+        if str_equal(req.query[i].name, ss_s("types")) { types.push(req.query[i].value); };
+        i = i + 1;
+    }
+    return SsTypesOut { has: len(types) > 0, types: types };
+}
+
+fn ss_invalid_types(types: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(types) {
+        if str_equal(types[i], ss_s("server.connected")) || !ss_is_event_type(types[i]) { out.push(types[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_invalid_types_message() -> Str {
+    return ss_s("Expected \"location.shutdown\" | \"models-dev.refreshed\" | \"credential.updated\" | \"credential.switched\" | \"integration.updated\" | \"provider.updated\" | \"model.updated\" | \"agent.updated\" | \"session.created\" | \"session.agent.selected\" | \"session.model.selected\" | \"session.moved\" | \"session.renamed\" | \"session.metadata.updated\" | \"session.permissions\" | \"session.viewed\" | \"session.archived\" | \"session.unarchived\" | \"session.usage.updated\" | \"session.deleted\" | \"session.forked\" | \"session.inbox.delivered\" | \"session.inbox.enqueued\" | \"session.inbox.cancelled\" | \"session.inbox.delivery.changed\" | \"session.execution.started\" | \"session.execution.succeeded\" | \"session.execution.failed\" | \"session.execution.interrupted\" | \"session.instructions.updated\" | \"session.synthetic\" | \"session.skill.activated\" | \"session.shell.started\" | \"session.shell.ended\" | \"session.step.started\" | \"session.step.first-token\" | \"session.step.streamed\" | \"session.step.ended\" | \"session.step.failed\" | \"session.text.started\" | \"session.text.delta... (4061 more chars)");
+}
+
+fn ss_invalid_types_response(req: &SsRequest) -> SsResponse {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: ss_s("_tag"), value: JsonT::JString(ss_s("InvalidRequestError")) });
+    fields.push(JsonTField { key: ss_s("message"), value: JsonT::JString(ss_invalid_types_message()) });
+    fields.push(JsonTField { key: ss_s("kind"), value: JsonT::JString(ss_s("Query")) });
+    let base: SsResponse = ss_json_response(400, JsonT::JObject(fields));
+    let vary: Vec<SsPair> = Vec::new();
+    vary.push(SsPair { name: ss_s("vary"), value: ss_s("Origin, Accept-Encoding") });
+    let h1: Vec<SsPair> = ss_append_pairs(base.headers, &vary);
+    let cors: Vec<SsPair> = ss_cors_headers(req);
+    let h2: Vec<SsPair> = ss_append_pairs(h1, &cors);
+    return SsResponse { status: base.status, headers: h2, body: base.body };
+}
+
+// ---- stream serving (pure parts) ----
+
+fn ss_connected_frame(gen: SsGen, sub_id: Str) -> SsGenStr {
+    let data_fields: Vec<JsonTField> = Vec::new();
+    data_fields.push(JsonTField { key: ss_s("stream"), value: JsonT::JString(sub_id) });
+    let made: SsMakeOut = ss_make_event(gen, None, None, None, None, ss_s("server.connected"), JsonT::JObject(data_fields));
+    return SsGenStr { gen: made.gen, text: ss_frame(made.event) };
+}
+
+fn ss_response_head_for(req: &SsRequest, date: Str) -> Str {
+    let headers: Vec<SsPair> = ss_sse_headers();
+    let vary: Vec<SsPair> = Vec::new();
+    vary.push(SsPair { name: ss_s("vary"), value: ss_s("Origin") });
+    let h1: Vec<SsPair> = ss_append_pairs(headers, &vary);
+    let cors: Vec<SsPair> = ss_cors_headers(req);
+    let h2: Vec<SsPair> = ss_append_pairs(h1, &cors);
+    let out: Str = ss_s("HTTP/1.1 200 OK\r\n");
+    let i: i64 = 0;
+    while i < len(h2) {
+        out = str_cat(out, h2[i].name);
+        out = str_cat(out, ss_s(": "));
+        out = str_cat(out, h2[i].value);
+        out = str_cat(out, ss_s("\r\n"));
+        i = i + 1;
+    }
+    out = str_cat(out, ss_s("date: "));
+    out = str_cat(out, date);
+    out = str_cat(out, ss_s("\r\nconnection: keep-alive\r\ntransfer-encoding: chunked\r\n\r\n"));
+    return out;
+}
+
+fn ss_default_request() -> SsRequest {
+    return SsRequest { method_: ss_s("GET"), path: ss_s("/api/event"), query: Vec::new(), headers: Vec::new(), body: ss_s(""), cors_extra: Vec::new() };
+}
+
+fn ss_response_head(date: Str) -> Str {
+    let req: SsRequest = ss_default_request();
+    return ss_response_head_for(&req, date);
+}
+
+fn ss_chunk_frame(text: Str) -> Str {
+    let out: Str = str_cat(ss_hex_str(text.len as i64), ss_s("\r\n"));
+    out = str_cat(out, text);
+    return str_cat(out, ss_s("\r\n"));
+}
+
+struct SsConn {
+    out: Str,
+    out_offset: i64,
+    done_: bool,
+    sub_idx: i64,
+}
+
+fn ss_conn_new(sub_idx: i64) -> SsConn {
+    return SsConn { out: ss_s(""), out_offset: 0, done_: false, sub_idx: sub_idx };
+}
+
+fn ss_queue_out(conn: SsConn, text: Str) -> SsConn {
+    if conn.out_offset > 0 {
+        let rest: Str = str_sub(conn.out, conn.out_offset as u64, conn.out.len - (conn.out_offset as u64));
+        return SsConn { out: str_cat(rest, text), out_offset: 0, done_: conn.done_, sub_idx: conn.sub_idx };
+    };
+    return SsConn { out: str_cat(conn.out, text), out_offset: conn.out_offset, done_: conn.done_, sub_idx: conn.sub_idx };
+}
+
+fn ss_out_drained(conn: &SsConn) -> bool {
+    return conn.out_offset >= (conn.out.len as i64);
+}
+
+struct SsPumpOut {
+    bus: SsBus,
+    conn: SsConn,
+}
+
+fn ss_pump(bus: SsBus, conn: SsConn) -> SsPumpOut {
+    let b: SsBus = bus;
+    let c: SsConn = conn;
+    let more: bool = true;
+    while more {
+        let p: SsPollOut = ss_poll(b, c.sub_idx);
+        b = p.bus;
+        if p.kind == 1 {
+            c = ss_queue_out(c, ss_chunk_frame(p.text));
+        } else if p.kind == 2 {
+            c = SsConn { out: c.out, out_offset: c.out_offset, done_: true, sub_idx: c.sub_idx };
+            more = false;
+        } else {
+            more = false;
+        };
+    }
+    return SsPumpOut { bus: b, conn: c };
+}
