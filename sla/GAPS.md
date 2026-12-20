@@ -897,3 +897,18 @@ the xiaomao-sla segment through the five gates, not here.
   ["/h/.claude"]; isolated in probe_aggvec.sla probe3.
 - Workaround: early-return shape mirroring cd_agents_from
   (build at top level, return the call result directly).
+
+## G44. Deep JsonT nesting: native stack/arena pressure from by-value subtree copies
+
+Recursive-descent JsonM parse/print over JsonT returns subtrees by
+value, so each nesting level deep-copies the accumulated subtree
+(O(n^2) node copies at depth n). At the lib/json.ml depth limit
+(512) the native object-mode binary needs an unlimited stack
+(aggregate-heavy recursion frames) and an enlarged SA heap arena
+(the differential runtime raises SA_HEAP_BYTES to 2GB; the stock
+256MiB arena exhausts). Behavior is equivalent; this is a resource
+envelope gap, not a semantics gap. Work-struct threading of the
+accumulator made it worse (extra subtree copies per level) and was
+replaced with inline loops + place pushes in jsonm_array_items /
+jsonm_object_fields. Differential: jsonm 71/71 lines, 0 diff
+(object mode, run_jsonm_objdiff.sh).

@@ -1,0 +1,137 @@
+// Differential harness for the JsonM parse/print face
+// (jsonm_parse / jsonm_to_string in ../src/json.sla).
+// Prints canonical lines: P<n> Ok(<json>) or P<n> Err.
+@import "../src/json.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn case_parse(tag: string, input: Str) {
+    let r: Option<JsonT> = jsonm_parse(input);
+    let line: Str = str_cat(lit(tag), lit(" "));
+    line = match r {
+        Some(v) => { str_cat(str_cat(line, lit("Ok(")), str_cat(esc(jsonm_to_string(&v)), lit(")"))) },
+        None => { str_cat(line, lit("Err")) }
+    };
+    str_println(line);
+}
+
+fn nest(n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n { out.push(91); i = i + 1; }
+    i = 0;
+    while i < n { out.push(93); i = i + 1; }
+    return str_from_vec(out);
+}
+
+fn bom_json() -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(239);
+    out.push(187);
+    out.push(191);
+    out.push(123);
+    out.push(34);
+    out.push(97);
+    out.push(34);
+    out.push(58);
+    out.push(49);
+    out.push(125);
+    return str_from_vec(out);
+}
+
+fn main() {
+    case_parse("P0", lit("null"));
+    case_parse("P1", lit("true"));
+    case_parse("P2", lit("false"));
+    case_parse("P3", lit("42"));
+    case_parse("P4", lit("-0.5e+10"));
+    case_parse("P5", lit("\"hello\""));
+    case_parse("P6", lit("[1,2,3]"));
+    case_parse("P7", lit("{\"a\":1,\"b\":[true,null]}"));
+    case_parse("P8", lit("  {  \"a\" : 1 }  "));
+    case_parse("P9", lit(""));
+    case_parse("P10", lit("   "));
+    case_parse("P11", lit("01"));
+    case_parse("P12", lit("1."));
+    case_parse("P13", lit(".5"));
+    case_parse("P14", lit("+1"));
+    case_parse("P15", lit("1e"));
+    case_parse("P16", lit("-"));
+    case_parse("P17", lit("1e-"));
+    case_parse("P18", lit("-0"));
+    case_parse("P19", lit("0.0e0"));
+    case_parse("P20", lit("tru"));
+    case_parse("P21", lit("truex"));
+    case_parse("P22", lit("nulL"));
+    case_parse("P23", lit("[1,2,]"));
+    case_parse("P24", lit("{\"a\":1,}"));
+    case_parse("P25", lit("// comment\n{\"a\":1}"));
+    case_parse("P26", lit("/* block */ [1, /* mid */ 2]"));
+    case_parse("P27", lit("/* unterminated [1]"));
+    case_parse("P28", lit("[1 // tail\n,2]"));
+    case_parse("P29", lit("{\"a\":1,\"b\":2,\"a\":3}"));
+    case_parse("P30", lit("{\"a\":1,\"a\":2,\"a\":3}"));
+    case_parse("P31", lit("\"a\\nb\\t\\\\\\\"\""));
+    case_parse("P32", lit("\"\\u0041\\u00e9\\u4e2d\""));
+    case_parse("P33", lit("\"\\ud83d\\ude00\""));
+    case_parse("P34", lit("\"\\ud83dx\""));
+    case_parse("P35", lit("\"\\ude00\""));
+    case_parse("P36", lit("\"\\ud83d\\u0041\""));
+    case_parse("P37", lit("\"bad\\xescape\""));
+    case_parse("P38", lit("\"unterminated"));
+    case_parse("P39", lit("\"\\u00zz\""));
+    case_parse("P40", lit("\"\\u041\""));
+    case_parse("P41", lit("[1 2]"));
+    case_parse("P42", lit("{\"a\" 1}"));
+    case_parse("P43", lit("{a:1}"));
+    case_parse("P44", lit("[1,2"));
+    case_parse("P45", lit("{\"a\":1"));
+    case_parse("P46", lit("[]"));
+    case_parse("P47", lit("{}"));
+    case_parse("P48", lit("[[]]"));
+    case_parse("P49", lit("{\"\":{}}"));
+    case_parse("P50", lit("1 2"));
+    case_parse("P51", lit("[1]]"));
+    case_parse("P52", lit("\"\\b\\f\\r\\/\""));
+    case_parse("P53", lit("\"\\u0001\\u001f\""));
+    case_parse("P54", lit("[0.1,1e100,-123.456E-7]"));
+    case_parse("P55", lit("{\"x\":[{\"y\":[1,{\"z\":null}]}]}"));
+    case_parse("P56", bom_json());
+    case_parse("P57", lit("[1,2] trailing"));
+    case_parse("P58", lit("/*a*/ /*b*/ true"));
+    case_parse("P59", lit("[,1]"));
+    case_parse("P60", lit("{,}"));
+    case_parse("P61", lit("\"tab\there\""));
+    case_parse("P62", nest(10));
+    case_parse("P63", nest(100));
+    case_parse("P64", nest(512));
+    case_parse("P65", nest(513));
+    case_parse("P66", lit("{\"a\":[1,2,3],\"b\":{\"c\":[]},\"d\":[[[[]]]]}"));
+    case_parse("P67", lit("9007199254740993"));
+    case_parse("P68", lit("\"\\ud800\\udc00\""));
+    case_parse("P69", lit("[true,false,null,\"s\",1.5,{},[]]"));
+    case_parse("P70", lit("{\"a\":1}/*tail*/"));
+}

@@ -854,3 +854,674 @@ fn json_find_index(key: Str, fields: &Vec<JsonTField>) -> i64 {
     }
     return -1;
 }
+
+// --- JsonM face: Json.parse/to_string (batch M 3f6381b) ---
+struct JsonmParser {
+    input: Str,
+    pos: u64,
+    failed: bool,
+}
+
+struct JsonmValue {
+    p: JsonmParser,
+    value: JsonT,
+}
+
+struct JsonmStrValue {
+    p: JsonmParser,
+    value: Str,
+}
+
+struct JsonmHex {
+    p: JsonmParser,
+    value: i64,
+}
+
+struct JsonmHead {
+    p: JsonmParser,
+    b: i64,
+}
+
+struct JsonmSep {
+    p: JsonmParser,
+    done: bool,
+}
+
+struct JsonmFieldResult {
+    p: JsonmParser,
+    field: JsonTField,
+    ok: bool,
+}
+
+fn jsonm_byte(p: JsonmParser, at: u64) -> i64 {
+    if at >= p.input.len { return 0 - 1; };
+    return str_byte(p.input, at);
+}
+
+fn jsonm_peek_is(p: JsonmParser, byte: i64) -> bool {
+    return jsonm_byte(p, p.pos) == byte;
+}
+
+fn jsonm_skip_block_comment(p: JsonmParser) -> JsonmParser {
+    p.pos = p.pos + 2;
+    let closed: bool = false;
+    while closed == false {
+        if p.pos + 1 >= p.input.len {
+            p.failed = true;
+            closed = true;
+        } else if str_byte(p.input, p.pos) == 42 && str_byte(p.input, p.pos + 1) == 47 {
+            p.pos = p.pos + 2;
+            closed = true;
+        } else {
+            p.pos = p.pos + 1;
+        };
+    }
+    return p;
+}
+
+fn jsonm_skip(p: JsonmParser) -> JsonmParser {
+    let again: bool = true;
+    while again && p.failed == false {
+        again = false;
+        if p.pos == 0 && p.input.len >= 3
+            && str_byte(p.input, 0) == 239 && str_byte(p.input, 1) == 187
+            && str_byte(p.input, 2) == 191 {
+            p.pos = 3;
+            again = true;
+        } else if jsonm_peek_is(p, 32) || jsonm_peek_is(p, 9)
+            || jsonm_peek_is(p, 10) || jsonm_peek_is(p, 13) {
+            p.pos = p.pos + 1;
+            again = true;
+        } else if jsonm_peek_is(p, 47) && p.pos + 1 < p.input.len
+            && str_byte(p.input, p.pos + 1) == 47 {
+            while p.pos < p.input.len && str_byte(p.input, p.pos) != 10 {
+                p.pos = p.pos + 1;
+            }
+            again = true;
+        } else if jsonm_peek_is(p, 47) && p.pos + 1 < p.input.len
+            && str_byte(p.input, p.pos + 1) == 42 {
+            p = jsonm_skip_block_comment(p);
+            again = true;
+        };
+    }
+    return p;
+}
+
+fn jsonm_utf8_encode(out: Vec<u8>, code: i64) -> Vec<u8> {
+    if code < 128 {
+        out.push(code as u8);
+    } else if code < 2048 {
+        out.push((192 | (code >> 6)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else if code < 65536 {
+        out.push((224 | (code >> 12)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else {
+        out.push((240 | (code >> 18)) as u8);
+        out.push((128 | ((code >> 12) & 63)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    };
+    return out;
+}
+
+fn jsonm_hex4(p: JsonmParser) -> JsonmHex {
+    if p.pos + 4 > p.input.len {
+        p.failed = true;
+        return JsonmHex { p: p, value: 0 };
+    };
+    let value: i64 = 0;
+    let i: u64 = 0;
+    while i < 4 {
+        let c: i64 = str_byte(p.input, p.pos + i);
+        let digit: i64 = 0 - 1;
+        if c >= 48 && c <= 57 { digit = c - 48; };
+        if c >= 97 && c <= 102 { digit = c - 97 + 10; };
+        if c >= 65 && c <= 70 { digit = c - 65 + 10; };
+        if digit < 0 {
+            p.failed = true;
+            return JsonmHex { p: p, value: 0 };
+        };
+        value = value * 16 + digit;
+        i = i + 1;
+    }
+    p.pos = p.pos + 4;
+    return JsonmHex { p: p, value: value };
+}
+
+fn jsonm_string_unicode(p: JsonmParser, out: Vec<u8>) -> JsonmStrValue {
+    let h: JsonmHex = jsonm_hex4(p);
+    p = h.p;
+    if p.failed {
+        return JsonmStrValue { p: p, value: str_from_vec(out) };
+    };
+    let code: i64 = h.value;
+    if code >= 55296 && code <= 56319 {
+        if p.pos + 1 < p.input.len && str_byte(p.input, p.pos) == 92
+            && str_byte(p.input, p.pos + 1) == 117 {
+            p.pos = p.pos + 2;
+            let h2: JsonmHex = jsonm_hex4(p);
+            p = h2.p;
+            if p.failed {
+                return JsonmStrValue { p: p, value: str_from_vec(out) };
+            };
+            if h2.value >= 56320 && h2.value <= 57343 {
+                out = jsonm_utf8_encode(out, 65536 + ((code - 55296) << 10) + (h2.value - 56320));
+            } else {
+                out = jsonm_utf8_encode(out, 65533);
+            };
+        } else {
+            out = jsonm_utf8_encode(out, 65533);
+        };
+    } else if code >= 56320 && code <= 57343 {
+        out = jsonm_utf8_encode(out, 65533);
+    } else {
+        out = jsonm_utf8_encode(out, code);
+    };
+    return JsonmStrValue { p: p, value: str_from_vec(out) };
+}
+
+fn jsonm_string_escape(p: JsonmParser, out: Vec<u8>) -> JsonmStrValue {
+    // p.pos is just past the backslash.
+    if p.pos >= p.input.len {
+        p.failed = true;
+        return JsonmStrValue { p: p, value: str_from_vec(out) };
+    };
+    let esc: i64 = str_byte(p.input, p.pos);
+    p.pos = p.pos + 1;
+    if esc == 34 { out.push(34); }
+    else if esc == 92 { out.push(92); }
+    else if esc == 47 { out.push(47); }
+    else if esc == 98 { out.push(8); }
+    else if esc == 102 { out.push(12); }
+    else if esc == 110 { out.push(10); }
+    else if esc == 114 { out.push(13); }
+    else if esc == 116 { out.push(9); }
+    else if esc == 117 {
+        return jsonm_string_unicode(p, out);
+    } else {
+        p.failed = true;
+    };
+    return JsonmStrValue { p: p, value: str_from_vec(out) };
+}
+
+fn jsonm_string_run(p: JsonmParser, out: Vec<u8>) -> JsonmStrValue {
+    let start: u64 = p.pos;
+    let scanning: bool = true;
+    while scanning {
+        if p.pos >= p.input.len {
+            scanning = false;
+        } else {
+            let c: i64 = str_byte(p.input, p.pos);
+            if c == 34 || c == 92 || c < 32 {
+                scanning = false;
+            } else {
+                p.pos = p.pos + 1;
+            };
+        };
+    }
+    let i: u64 = start;
+    while i < p.pos {
+        out.push(str_byte(p.input, i) as u8);
+        i = i + 1;
+    }
+    return JsonmStrValue { p: p, value: str_from_vec(out) };
+}
+
+fn jsonm_string(p: JsonmParser) -> JsonmStrValue {
+    if jsonm_peek_is(p, 34) == false {
+        p.failed = true;
+        return JsonmStrValue { p: p, value: str_from_string("") };
+    };
+    p.pos = p.pos + 1;
+    let out: Vec<u8> = Vec::new();
+    let done: bool = false;
+    while done == false && p.failed == false {
+        let r: JsonmStrValue = jsonm_string_run(p, out);
+        p = r.p;
+        out = Vec::new();
+        let i: u64 = 0;
+        while i < r.value.len {
+            out.push(str_byte(r.value, i) as u8);
+            i = i + 1;
+        }
+        if p.pos >= p.input.len {
+            p.failed = true;
+        } else if str_byte(p.input, p.pos) == 34 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else if str_byte(p.input, p.pos) == 92 {
+            p.pos = p.pos + 1;
+            let r2: JsonmStrValue = jsonm_string_escape(p, out);
+            p = r2.p;
+            out = Vec::new();
+            let j: u64 = 0;
+            while j < r2.value.len {
+                out.push(str_byte(r2.value, j) as u8);
+                j = j + 1;
+            }
+        } else {
+            p.failed = true;
+        };
+    }
+    return JsonmStrValue { p: p, value: str_from_vec(out) };
+}
+
+fn jsonm_digit_at(p: JsonmParser, at: u64) -> bool {
+    let c: i64 = jsonm_byte(p, at);
+    return c >= 48 && c <= 57;
+}
+
+fn jsonm_scan_digits(p: JsonmParser) -> JsonmParser {
+    while jsonm_digit_at(p, p.pos) { p.pos = p.pos + 1; }
+    return p;
+}
+
+fn jsonm_number_tail(p: JsonmParser) -> JsonmParser {
+    if jsonm_peek_is(p, 46) {
+        p.pos = p.pos + 1;
+        if jsonm_digit_at(p, p.pos) == false {
+            p.failed = true;
+            return p;
+        };
+        p = jsonm_scan_digits(p);
+    };
+    let e: i64 = jsonm_byte(p, p.pos);
+    if e == 101 || e == 69 {
+        p.pos = p.pos + 1;
+        if jsonm_peek_is(p, 43) || jsonm_peek_is(p, 45) {
+            p.pos = p.pos + 1;
+        };
+        if jsonm_digit_at(p, p.pos) == false {
+            p.failed = true;
+            return p;
+        };
+        p = jsonm_scan_digits(p);
+    };
+    return p;
+}
+
+fn jsonm_number(p: JsonmParser) -> JsonmValue {
+    let start: u64 = p.pos;
+    if jsonm_peek_is(p, 45) { p.pos = p.pos + 1; };
+    let b: i64 = jsonm_byte(p, p.pos);
+    if b == 48 {
+        p.pos = p.pos + 1;
+    } else if b >= 49 && b <= 57 {
+        p = jsonm_scan_digits(p);
+    } else {
+        p.failed = true;
+        return jsonm_value_of(p, JsonT::JNull);
+    };
+    p = jsonm_number_tail(p);
+    if p.failed {
+        return jsonm_value_of(p, JsonT::JNull);
+    };
+    return jsonm_value_of(p, JsonT::JNumber(str_sub(p.input, start, p.pos - start)));
+}
+
+fn jsonm_literal(p: JsonmParser, word: Str, value: JsonT) -> JsonmValue {
+    let ok: bool = true;
+    let i: u64 = 0;
+    while i < word.len {
+        if jsonm_byte(p, p.pos + i) != str_byte(word, i) {
+            ok = false;
+        };
+        i = i + 1;
+    }
+    if ok {
+        p.pos = p.pos + word.len;
+        return JsonmValue { p: p, value: value };
+    };
+    p.failed = true;
+    return JsonmValue { p: p, value: JsonT::JNull };
+}
+
+fn jsonm_field_index(fields: &Vec<JsonTField>, key: Str) -> i64 {
+    let found: i64 = 0 - 1;
+    let j: i64 = 0;
+    while j < len(fields) {
+        if str_equal(fields[j].key, key) { found = j; };
+        j = j + 1;
+    }
+    return found;
+}
+
+fn jsonm_dedup_replace(out: Vec<JsonTField>, found: i64, field: JsonTField) -> Vec<JsonTField> {
+    let value: JsonT = field.value;
+    out[found] = JsonTField { key: out[found].key, value: value };
+    return out;
+}
+
+fn jsonm_dedup_push(out: Vec<JsonTField>, field: JsonTField) -> Vec<JsonTField> {
+    out.push(field);
+    return out;
+}
+
+fn jsonm_dedup_step(out: Vec<JsonTField>, field: JsonTField) -> Vec<JsonTField> {
+    let found: i64 = jsonm_field_index(&out, field.key);
+    if found >= 0 {
+        return jsonm_dedup_replace(out, found, field);
+    };
+    return jsonm_dedup_push(out, field);
+}
+
+fn jsonm_dedup_fields(fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out = jsonm_dedup_step(out, fields[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jsonm_value_word(p: JsonmParser, b: i64) -> JsonmValue {
+    let word: Str = str_from_string("null");
+    let value: JsonT = JsonT::JNull;
+    if b == 116 { word = str_from_string("true"); value = JsonT::JBool(true); };
+    if b == 102 { word = str_from_string("false"); value = JsonT::JBool(false); };
+    return jsonm_literal(p, word, value);
+}
+
+fn jsonm_value_of(p: JsonmParser, value: JsonT) -> JsonmValue {
+    return JsonmValue { p: p, value: value };
+}
+
+fn jsonm_value_string(p: JsonmParser) -> JsonmValue {
+    let r: JsonmStrValue = jsonm_string(p);
+    return jsonm_value_of(r.p, JsonT::JString(r.value));
+}
+
+fn jsonm_value_scalar2(p: JsonmParser, b: i64) -> JsonmValue {
+    if b == 45 || (b >= 48 && b <= 57) { return jsonm_number(p); };
+    p.failed = true;
+    return jsonm_value_of(p, JsonT::JNull);
+}
+
+fn jsonm_value_scalar(p: JsonmParser, b: i64) -> JsonmValue {
+    if b == 34 { return jsonm_value_string(p); };
+    if b == 116 || b == 102 || b == 110 { return jsonm_value_word(p, b); };
+    return jsonm_value_scalar2(p, b);
+}
+
+fn jsonm_value_head(p: JsonmParser, depth: i64) -> JsonmHead {
+    if depth > 512 {
+        p.failed = true;
+        return JsonmHead { p: p, b: 0 - 1 };
+    };
+    p = jsonm_skip(p);
+    if p.failed { return JsonmHead { p: p, b: 0 - 1 }; };
+    let b: i64 = jsonm_byte(p, p.pos);
+    if b < 0 {
+        p.failed = true;
+        return JsonmHead { p: p, b: 0 - 1 };
+    };
+    return JsonmHead { p: p, b: b };
+}
+
+fn jsonm_value_dispatch(p: JsonmParser, b: i64, depth: i64) -> JsonmValue {
+    if b == 123 { return jsonm_object(p, depth); };
+    if b == 91 { return jsonm_array(p, depth); };
+    return jsonm_value_scalar(p, b);
+}
+
+fn jsonm_value(p: JsonmParser, depth: i64) -> JsonmValue {
+    let head: JsonmHead = jsonm_value_head(p, depth);
+    p = head.p;
+    let b: i64 = head.b;
+    if b < 0 {
+        return jsonm_value_of(p, JsonT::JNull);
+    };
+    return jsonm_value_dispatch(p, b, depth);
+}
+
+fn jsonm_sep(p: JsonmParser, close_b: i64) -> JsonmSep {
+    p = jsonm_skip(p);
+    let b: i64 = jsonm_byte(p, p.pos);
+    if b == 44 {
+        p.pos = p.pos + 1;
+        p = jsonm_skip(p);
+        if jsonm_peek_is(p, close_b) {
+            p.pos = p.pos + 1;
+            return JsonmSep { p: p, done: true };
+        };
+        return JsonmSep { p: p, done: false };
+    };
+    if b == close_b {
+        p.pos = p.pos + 1;
+        return JsonmSep { p: p, done: true };
+    };
+    p.failed = true;
+    return JsonmSep { p: p, done: false };
+}
+
+fn jsonm_array_items(p: JsonmParser, depth: i64, items: Vec<JsonT>) -> JsonmValue {
+    let done: bool = false;
+    while done == false && p.failed == false {
+        let r: JsonmValue = jsonm_value(p, depth + 1);
+        p = r.p;
+        if p.failed {
+            done = true;
+        } else {
+            items.push(r.value);
+            let sep: JsonmSep = jsonm_sep(p, 93);
+            p = sep.p;
+            done = sep.done;
+        };
+    }
+    if p.failed {
+        return JsonmValue { p: p, value: JsonT::JNull };
+    };
+    return JsonmValue { p: p, value: JsonT::JArray(items) };
+}
+
+fn jsonm_array(p: JsonmParser, depth: i64) -> JsonmValue {
+    p.pos = p.pos + 1;
+    p = jsonm_skip(p);
+    let items: Vec<JsonT> = Vec::new();
+    if jsonm_peek_is(p, 93) {
+        p.pos = p.pos + 1;
+        return JsonmValue { p: p, value: JsonT::JArray(items) };
+    };
+    return jsonm_array_items(p, depth, items);
+}
+
+fn jsonm_object_key(p: JsonmParser) -> JsonmStrValue {
+    p = jsonm_skip(p);
+    if jsonm_peek_is(p, 34) == false {
+        p.failed = true;
+        return JsonmStrValue { p: p, value: str_from_string("") };
+    };
+    let kr: JsonmStrValue = jsonm_string(p);
+    p = kr.p;
+    if p.failed {
+        return JsonmStrValue { p: p, value: str_from_string("") };
+    };
+    p = jsonm_skip(p);
+    if jsonm_peek_is(p, 58) == false {
+        p.failed = true;
+        return JsonmStrValue { p: p, value: str_from_string("") };
+    };
+    p.pos = p.pos + 1;
+    return JsonmStrValue { p: p, value: kr.value };
+}
+
+fn jsonm_field_fail(p: JsonmParser) -> JsonmFieldResult {
+    return JsonmFieldResult {
+        p: p,
+        field: JsonTField { key: str_from_string(""), value: JsonT::JNull },
+        ok: false,
+    };
+}
+
+fn jsonm_object_field_value(p: JsonmParser, depth: i64, key: Str) -> JsonmFieldResult {
+    let vr: JsonmValue = jsonm_value(p, depth + 1);
+    p = vr.p;
+    if p.failed {
+        return jsonm_field_fail(p);
+    };
+    return JsonmFieldResult {
+        p: p,
+        field: JsonTField { key: key, value: vr.value },
+        ok: true,
+    };
+}
+
+fn jsonm_object_field(p: JsonmParser, depth: i64) -> JsonmFieldResult {
+    let kr: JsonmStrValue = jsonm_object_key(p);
+    p = kr.p;
+    if p.failed {
+        return jsonm_field_fail(p);
+    };
+    return jsonm_object_field_value(p, depth, kr.value);
+}
+
+fn jsonm_object_fields(p: JsonmParser, depth: i64, fields: Vec<JsonTField>) -> JsonmValue {
+    let done: bool = false;
+    let failed: bool = false;
+    while done == false && failed == false {
+        let fr: JsonmFieldResult = jsonm_object_field(p, depth);
+        p = fr.p;
+        if fr.ok == false {
+            failed = true;
+            done = true;
+        } else {
+            fields.push(fr.field);
+            let sep: JsonmSep = jsonm_sep(p, 125);
+            p = sep.p;
+            done = sep.done;
+        };
+    }
+    if failed {
+        return JsonmValue { p: p, value: JsonT::JNull };
+    };
+    return JsonmValue { p: p, value: JsonT::JObject(jsonm_dedup_fields(fields)) };
+}
+
+fn jsonm_object(p: JsonmParser, depth: i64) -> JsonmValue {
+    p.pos = p.pos + 1;
+    p = jsonm_skip(p);
+    let fields: Vec<JsonTField> = Vec::new();
+    if jsonm_peek_is(p, 125) {
+        p.pos = p.pos + 1;
+        return JsonmValue { p: p, value: JsonT::JObject(fields) };
+    };
+    return jsonm_object_fields(p, depth, fields);
+}
+
+fn jsonm_parse_tail_ok(p: JsonmParser, input_len: u64) -> bool {
+    if p.failed { return false; };
+    p = jsonm_skip(p);
+    if p.failed { return false; };
+    return p.pos == input_len;
+}
+
+fn jsonm_parse_finish(p: JsonmParser, value: JsonT, input_len: u64) -> Option<JsonT> {
+    if jsonm_parse_tail_ok(p, input_len) {
+        return Some(value);
+    };
+    return None;
+}
+
+fn jsonm_parse(input: Str) -> Option<JsonT> {
+    let p: JsonmParser = JsonmParser { input: input, pos: 0, failed: false };
+    let r: JsonmValue = jsonm_value(p, 0);
+    return jsonm_parse_finish(r.p, r.value, input.len);
+}
+
+fn jsonm_hex_lower(n: i64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (87 + n) as u8;
+}
+
+fn jsonm_escape_ctrl(out: Vec<u8>, c: i64) -> Vec<u8> {
+    out.push(92);
+    out.push(117);
+    out.push(48);
+    out.push(48);
+    out.push(jsonm_hex_lower(c >> 4));
+    out.push(jsonm_hex_lower(c & 15));
+    return out;
+}
+
+fn jsonm_escape_byte(out: Vec<u8>, c: i64) -> Vec<u8> {
+    if c == 34 { out.push(92); out.push(34); return out; };
+    if c == 92 { out.push(92); out.push(92); return out; };
+    if c == 10 { out.push(92); out.push(110); return out; };
+    if c == 13 { out.push(92); out.push(114); return out; };
+    if c == 9 { out.push(92); out.push(116); return out; };
+    if c == 8 { out.push(92); out.push(98); return out; };
+    if c == 12 { out.push(92); out.push(102); return out; };
+    if c < 32 { return jsonm_escape_ctrl(out, c); };
+    out.push(c as u8);
+    return out;
+}
+
+fn jsonm_escape_into(out: Vec<u8>, s: Str) -> Vec<u8> {
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        out = jsonm_escape_byte(out, str_byte(s, i));
+        i = i + 1;
+    }
+    out.push(34);
+    return out;
+}
+
+fn jsonm_write(j: &JsonT, out: Vec<u8>) -> Vec<u8> {
+    return match j {
+        JsonT::JNull => { jsonm_write_lit(out, "null") },
+        JsonT::JBool(b) => {
+            if b { jsonm_write_lit(out, "true") } else { jsonm_write_lit(out, "false") }
+        },
+        JsonT::JNumber(raw) => { jsonm_write_str(out, raw) },
+        JsonT::JString(s) => { jsonm_escape_into(out, s) },
+        JsonT::JArray(items) => { jsonm_write_array(&items, out) },
+        JsonT::JObject(fields) => { jsonm_write_object(&fields, out) }
+    };
+}
+
+fn jsonm_write_lit(out: Vec<u8>, lit: string) -> Vec<u8> {
+    return jsonm_write_str(out, str_from_string(lit));
+}
+
+fn jsonm_write_str(out: Vec<u8>, s: Str) -> Vec<u8> {
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jsonm_write_array(items: &Vec<JsonT>, out: Vec<u8>) -> Vec<u8> {
+    out.push(91);
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out.push(44); };
+        out = jsonm_write(&items[i], out);
+        i = i + 1;
+    }
+    out.push(93);
+    return out;
+}
+
+fn jsonm_write_object(fields: &Vec<JsonTField>, out: Vec<u8>) -> Vec<u8> {
+    out.push(123);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out.push(44); };
+        out = jsonm_escape_into(out, fields[i].key);
+        out.push(58);
+        out = jsonm_write(&fields[i].value, out);
+        i = i + 1;
+    }
+    out.push(125);
+    return out;
+}
+
+fn jsonm_to_string(j: &JsonT) -> Str {
+    return str_from_vec(jsonm_write(j, Vec::new()));
+}
