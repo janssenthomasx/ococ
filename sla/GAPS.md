@@ -2144,3 +2144,306 @@ tolerant) against lib Json.parse; scenario bodies are strict JSON
 or malformed, where the two agree. The libm externs (exp/log/pow)
 are declared with extern "C" fn in the crate because sa_std/math.sai
 is a shim whose nested import the frontend does not chase.
+## G149. Cd.authorize callback scripted (batch V, tool_cd_classify)
+
+Cd.authorize is a pure callback type with no use inside the
+module; SLA has no function values, so it is modeled as a
+scripted request/result pair (TcCdAuthorizeReq/Res +
+tc_cd_authorize_scripted), same caliber as generation route
+callbacks. Real host wiring lives on the Tool_loop side.
+
+## G150. Negative NaN formatting unproven (batch V, tool_cd_classify)
+
+p formats negative NaN as "-nan" by sign bit (matching glibc
+%.2f), but the harness constructs no negative-NaN case (SLA
+0.0/0.0 sign is not controllable); that branch is code-mirrored
+only, without differential evidence.
+
+## G151. Deep-copy fn-size pressure in tool_cd_classify (batch V)
+
+13 tc_ functions carry fn-size warnings (3412-4309, under the
+5000 cap): match-bound Vec<Json> deep copies inline expensively;
+dispatch splits plus shallow read-only field views keep them
+under the cap. G8/G9 family; no behavior difference.
+
+## G134. Unix socket serve surface not modeled (batch V, server_sse)
+
+serve/serve_fd/dispatch/serve_connection/flush/client_gone,
+Protocol.match_route + auth routing and Server_handlers
+mounting are not modeled. Only the pure out-buffer half
+(queue_out/pump/out_drained) is ported; the oracle verifies it
+over a socketpair-built connection.
+
+## G135. True concurrency not modeled (batch V, server_sse)
+
+The original bus is itself not thread-safe (its comment requires
+publishing from the serving thread); the port is a sequential
+state machine with Queue modeled as Vec plus head index.
+
+## G136. Random/clock injection (batch V, server_sse)
+
+random_uuid is fed LCG draws (uuid values differ from OCaml
+Random; the differential checks shape plus normalized frames).
+Message.Identifier.ascending/now_ms are deterministic counters
+(asc%04d, 1700000000000+ms), not real base62 plus clock.
+
+## G137. Dependency surfaces mirrored locally (batch V, server_sse)
+
+Http_server/Protocol/Bus.Routing/Message are mirrored in this
+crate (frame/cors/sse_headers, full is_event_type list, Routing
+scopes+transitions, JsonT face); cors_origins global extras are
+modeled as the SsRequest.cors_extra field. Rewire when those
+crates land.
+
+## G138. http_date_now injected (batch V, server_sse)
+
+http_date_now is an injected fixed date string; GMT clock
+formatting is not ported (Http_server surface).
+
+## G139. Closure surfaces descriptorized (batch V, server_sse)
+
+bus.encode becomes encode_mode (0=frame, 1=rpc.boom failure,
+2=always fails); extensions become scripted event lists plus
+fail_open. Arbitrary encode functions and stateful extension
+open are not expressible.
+
+## G140. Subscriber identity removal by flag (batch V, server_sse)
+
+Physical-identity subscriber removal is modeled with a removed
+flag plus stable indices; poll/count/membership observations are
+equivalent, identity itself is not observable.
+
+## G141. G43 variant: Vec reassign lost for 1-element list (batch V, server_sse)
+
+New G43 evidence: in `if len(ts) > 0 { has_types = true;
+type_list = ts; }` the Vec reassign silently drops for a
+1-element list (the bool assignment survives), while a 2-element
+list on the same path survives. Worked around with a
+match-returned struct (ss_norm_types).
+
+## G142. OCaml partial-function exceptions modeled as flags (batch V, ai_freeform)
+
+decode_line's String.sub (header < 12 bytes), describe's
+List.hd (empty fields), not_starting_with's List.tl (empty
+string) and line_grammar's List.map2 (unequal lengths) have no
+SLA exception counterpart; modeled with raised flags on
+AfText/AfDecode, aligned in the harness as EXC lines.
+
+## G143. Option<f64> carrier (batch V, ai_freeform)
+
+Option<f64> is outside the subset; schema_number carries
+AfOptF {has, bits:u64} (same family as G6).
+
+## G144. float_of_string_opt / %g exact mirrors (batch V, ai_freeform)
+
+No stdlib face for float_of_string_opt or Printf "%g";
+af_float_of_string/af_format_g are exact mirrors of
+generation's gn_ machinery (bignum rounding), mechanically
+extracted and renamed af_, not hand-copied.
+
+## G145. OCaml float edge semantics hand-mirrored (batch V, ai_freeform)
+
+Polymorphic max is IEEE a>=b?a:b (max 1. nan=nan, max nan 1.=1);
+Float.is_integer is false for inf/nan; int_of_float truncates
+64-bit then wraps 63-bit (2^62 -> -2^62, >=2^63 -> 0).
+af_fmax/af_is_integer/af_int_of_float implement these from
+probe evidence.
+
+## G146. Move/clone glue fn-size pressure (batch V, ai_freeform)
+
+Under the 5000-instruction cap, JsonT/AfCustom/AfPending
+move/clone glue inlines at every construction and Vec push
+site; constructor/push-helper splits are required
+(af_custom_with_options, af_push_field_copy, hs_push_json).
+Several 2000-4900 warnings remain, all within cap.
+
+## G147. Ai_tool_stream dependency (batch V, ai_freeform)
+
+close depends on Ai_tool_stream (Input_delta/partial_input)
+beyond Json; the SLA side imports the ai_tool_stream crate's
+at_partial_input/AtEvent; the oracle extracts lib/ai_core.ml
+164-483 as Ai_core_face following the ai_tool_stream runner
+precedent.
+
+## G148. Same-scope let redeclaration rejected (batch V, ai_freeform)
+
+Same-scope let rebinding is rejected; one harness tag rebinding
+was rewritten as assignment.
+
+## G128. Debug_log host surface (batch V, sqrequest)
+
+SLA captures message bodies in SqState.log_lines; the real log
+file (timestamped filename, clock prefix, redact() scrub,
+stderr notice, XDG log directory) is not modeled. The
+differential reads bodies back from the real log file (clock
+prefix stripped); scenario strings avoid redact triggers.
+Production needs a Debug_log crate or an sa_std log surface.
+
+## G129. find_cache_mutex no-op (batch V, sqrequest)
+
+lock/unlock are modeled as no-ops (single-threaded
+differential). Concurrent find() cache consistency
+(last-writer-wins, revalidation races) is not modeled.
+
+## G130. executable() facts are root-caliber (batch V, sqrequest)
+
+regular && perm&0o111!=0. Non-root owner/group/other class
+resolution is not modeled; the differential runs as root
+(uid 0). Non-root deployment needs per-entry uid/gid+owner
+facts.
+
+## G131. stat error classes merged (batch V, sqrequest)
+
+Fact-table absence models all Unix_error kinds
+(ENOENT/EACCES/ELOOP...). The oracle covers the ENOENT class
+(missing, dangling symlink); path-component EACCES and ELOOP
+are indistinguishable under root and modeled by absence only.
+readdir EACCES likewise via has_listing=false (oracle covers
+ENOENT/ENOTDIR).
+
+## G132. chmod failure classes (batch V, sqrequest)
+
+Modeled by a per-entry chmod_fails fact; the oracle verifies
+with a real EPERM on /proc/self/cmdline. EROFS and non-root
+foreign-owner take the same Unix_error->false branch in the
+original, so the model branches are complete, but only procfs
+EPERM has oracle evidence.
+
+## G133. find()'s Sys.argv.(0) (batch V, sqrequest)
+
+OCaml indexes directly (empty argv raises Invalid_argument);
+SLA models argv0 as a state input that always exists. The
+empty-argv crash is not modeled (the replica entry always has
+argv0; unreachable).
+
+## G152. Subprocess/HTTP execution surface (batch V, sqrequest)
+
+lib/sqrequest.ml contains no spawn code (pure integration seam;
+host-pool spawn lives in Provider_transport). Frame encode/decode
+is fully ported; spawn-side behavior belongs to the
+provider_transport port.
+
+## G153. Symlink aliasing (batch V, sqrequest)
+
+The fact table keys stat results by queried path; chmod through
+a link updates only that path's entry, not the target's. The
+differential observes chmod results through the same path
+(oracle stat follows links); cross-path alias observation
+(chmod via link, stat via target) is not modeled.
+
+## G154. Sqlite_store/Migrations mirrored as state (batch V, store_wiring)
+
+Sqlite_store/Migrations are not ported; the DB surface is
+mirrored state (tables/journal/rows). SQL text is differentially
+checked verbatim only on the bootstrap and migration-journal
+faces; credential/session SQL text is not.
+
+## G155. Migration bodies are no-ops (batch V, store_wiring)
+
+Migration bodies only insert journal rows (plus scripted
+failures); their table-creation side effects are unobservable
+after a full-schema reopen and are not differentially checked.
+
+## G156. Probe subprocess injected (batch V, store_wiring)
+
+Probe subprocess results are injected (exit code 26, signal
+-10, ENOENT text measured on local sqlite3 3.45.1); completed
+row order is modeled as TEXT PRIMARY KEY covering-index
+ascending.
+
+## G157. Session_store byte eviction not modeled (batch V, store_wiring)
+
+The 96MB byte eviction is not modeled, only count eviction
+(32; scenarios differential-test with 3); fingerprint cost
+terms are always 0 (scenarios do not vary cost);
+threads/locks/settle hooks are out of scope.
+
+## G158. Duplicate-id UNIQUE error text approximate (batch V, store_wiring)
+
+append_message's duplicate-id UNIQUE error text is approximate
+("UNIQUE constraint failed: session_message.id"); the real
+sqlite text is not differentially checked.
+
+## G159. Json.as_int decimal-exact mirror (batch V, store_wiring)
+
+Json.as_int mirrors the float route with exact decimal
+arithmetic; fractional rounding corners near 2^53 may deviate
+(scenario expires values are all safe).
+
+## G160. JSON error locator partial (batch V, store_wiring)
+
+The JSON error locator mirrors only lib/json.ml's main fail
+sites (deep \u escape / comment corners not fully covered);
+jsonm_parse itself has no error text.
+
+## G161. instruction_entry_put FK constraint not modeled (batch V, store_wiring)
+
+The FK constraint for a nonexistent session is not modeled
+(mirror returns Ok).
+
+## G162. Credential.create duplicate id (batch V, store_wiring)
+
+The real module raises invalid_arg on duplicate id; the mirror
+returns the existing entry (unreachable on the load path).
+
+## G163. Session physical identity by token (batch V, store_wiring)
+
+Session physical identity is mirrored with obj tokens;
+Session_store.put's == semantics are approximate.
+
+## G164. Sqlite_store connect failure surface (batch V, store_wiring)
+
+Connect failures (missing directory etc.) are modeled only by
+scripted fail_open; restrict_to_owner and other file-permission
+surfaces are not modeled.
+
+## G122. Models_catalog not ported (batch V, free_models)
+
+SLA side mirrors locally (arena-indexed FmCatalog/FmModel/
+FmProvider); the oracle uses models_catalog_stub.ml (verbatim
+extraction of the free_models-reachable closure of
+lib/models_catalog.ml, including the later-added
+available_of_types fields). The real closure is too heavy
+(dune lacks notty.unix; Service->Http_server cascade explodes).
+The stub omits apply_config/snapshot merge/discovery/small/
+resolve/timeouts and other free_models-unreachable surfaces.
+
+## G123. Variant.resolve spelling surface not mirrored (batch V, free_models)
+
+With reasoning.supported=true the SLA decode yields variants=[]
+(the real one spells variants); variants in cache JSON are
+covered through variant_of_json/to_json round-trips. Harness
+source models keep reasoning.supported non-true (v1 m1 has
+reasoning=true but supports=[] on both sides).
+
+## G124. utc_day host clock injected as today (batch V, free_models)
+
+fm_decode_fetch_response / fm_apply_date_costs /
+fm_catalog_of_cache_entry / fm_apply_refresh all take a today
+parameter. Differential dates agree for any today in
+2020..2998; SLA today="2026-12-20", oracle passes the same
+~today explicitly except decode_fetch_response, which runs the
+real clock but with collect=true promotion is always None and
+date_costs records are clock-independent.
+
+## G125. released_ms 63-bit overflow wrap not mirrored (batch V, free_models)
+
+OCaml int overflow vs SLA f64 arithmetic for released_ms is not
+exactly mirrored; tier gt/gte int_of_float overflow is
+mirrored (|f|>=2^62 -> 0, probed 1e30->0). Harness years are
+in normal range; 275760 is covered via the next_day bound.
+
+## G126. mode_cost/tier_prices and collect=false not mirrored (batch V, free_models)
+
+free_models reaches base_promotion only via collect:true and
+decode_source_model never calls mode_cost; SLA implements only
+collect=true semantics (promotion=None plus date_cost output).
+
+## G127. JSON printing hand-written in free_models (batch V)
+
+jsonm_to_string's by-value Vec<u8> threading exhausts the SA
+heap arena on catalog-scale values (the 2GB cap is imm32-bound
+and cannot be raised). free_models writes its own fm_jw*
+(shared &Vec<u8> direct push) with escape rules mirrored
+verbatim from lib/json.ml to_string; differentially covered.
+The json crate itself is unchanged.
