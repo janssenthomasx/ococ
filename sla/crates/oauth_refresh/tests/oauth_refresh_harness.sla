@@ -1,0 +1,604 @@
+// Differential harness for the oauth_refresh crate.
+// Mirrors oauth_refresh_oracle.ml line for line. FIXDIR
+// (env) prefixes this side's fixture tree (locks/).
+@import "../src/oauth_refresh.sla"
+@import "../../env_util/src/env_util.sla"
+
+fn line(name: string, value: Str) {
+    str_println(str_cat(str_cat(str_from_string(format("{}", name)), or_s("=")), value));
+}
+
+fn line2(name: Str, value: Str) {
+    str_println(str_cat(str_cat(name, or_s("=")), value));
+}
+
+fn bstr(b: bool) -> Str {
+    if b { return or_s("true"); };
+    return or_s("false");
+}
+
+fn show_meta(v: &OrCredValue) -> Str {
+    if v.has_metadata {
+        return json_t_to_string(JsonT::JObject(v.metadata));
+    };
+    return or_s("-");
+}
+
+fn show_value(v: &OrCredValue) -> Str {
+    if v.kind == 0 {
+        let out: Str = str_cat(or_s("key("), v.key);
+        out = str_cat(out, or_s(","));
+        out = str_cat(out, show_meta(v));
+        return str_cat(out, or_s(")"));
+    };
+    if v.kind == 2 {
+        let out: Str = str_cat(or_s("external("), v.method_id);
+        out = str_cat(out, or_s(","));
+        out = str_cat(out, show_meta(v));
+        return str_cat(out, or_s(")"));
+    };
+    let out: Str = str_cat(or_s("oauth("), v.method_id);
+    out = str_cat(out, or_s(","));
+    out = str_cat(out, v.refresh);
+    out = str_cat(out, or_s(","));
+    out = str_cat(out, v.access);
+    out = str_cat(out, or_s(","));
+    out = str_cat(out, or_i64_str(v.expires));
+    out = str_cat(out, or_s(","));
+    out = str_cat(out, show_meta(v));
+    return str_cat(out, or_s(")"));
+}
+
+fn no_meta() -> Vec<JsonTField> {
+    return Vec::new();
+}
+
+fn oauth_v(access: string, refresh: string, expires: i64) -> OrCredValue {
+    return or_oauth(or_s("m1"), or_s(refresh), or_s(access), expires, false, no_meta());
+}
+
+fn oauth_def() -> OrCredValue {
+    return oauth_v("a1", "r1", 1000000);
+}
+
+fn mk_store1(id: string, value: OrCredValue) -> OrStore {
+    let rows: Vec<OrEntry> = Vec::new();
+    rows.push(OrEntry { id: or_s(id), integration_id: or_s("int1"), label: or_s("default"), active: true, value: value });
+    return OrStore { rows: rows };
+}
+
+fn show_store(name: string, store: &OrStore, id: string) {
+    match or_get(store, or_s(id)) {
+        Some(e) => {
+            let out: Str = str_cat(show_value(&e.value), or_s("|"));
+            line(format("{}", name), str_cat(out, e.label));
+        },
+        None => { line(format("{}", name), or_s("gone")); }
+    }
+}
+
+fn seq1(a: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn seq3(a: i64, b: i64, c: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c);
+    return v;
+}
+
+fn seq4(a: i64, b: i64, c: i64, d: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c); v.push(d);
+    return v;
+}
+
+fn seq2(a: i64, b: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b);
+    return v;
+}
+
+fn stale_kind(kind: i64) -> OrStale {
+    if kind == 3 {
+        return OrStale { kind: 3, margin: 300000, access_eq: or_s("tok") };
+    };
+    return OrStale { kind: kind, margin: 300000, access_eq: str_empty() };
+}
+
+fn script_ok(value: OrCredValue) -> OrRefreshScript {
+    return OrRefreshScript { mode: 0, value: value, error: str_empty(), mutate_value: oauth_def() };
+}
+
+fn script_err(msg: string) -> OrRefreshScript {
+    return OrRefreshScript { mode: 1, value: oauth_def(), error: or_s(msg), mutate_value: oauth_def() };
+}
+
+fn mk_io(now_seq: Vec<i64>, stale: OrStale, script: OrRefreshScript) -> OrRefreshIo {
+    return OrRefreshIo {
+        now: OrNow { seq: now_seq, idx: 0, real: false },
+        stale: stale, script: script,
+        updated: Vec::new(), pending: Vec::new(), lock_log: Vec::new(),
+    };
+}
+
+fn run_refresh(name: string, store: &OrStore, id: string, io: &OrRefreshIo, lock_dir: Option<Str>) {
+    let r: OrRefreshResult = or_refresh(store, io, lock_dir, 30000, or_s(format("{}", id)), true);
+    if r.raised {
+        line(format("{}", name), str_cat(or_s("raised:"), r.error));
+    } else if !r.ok {
+        line(format("{}", name), str_cat(or_s("error:"), r.error));
+    } else {
+        let kind: Str = or_s("gone");
+        if r.outcome.kind == 0 { kind = or_s("refreshed"); };
+        if r.outcome.kind == 1 { kind = or_s("already"); };
+        if r.outcome.kind == 2 { kind = or_s("discarded"); };
+        let value: Str = or_s("-");
+        match or_outcome_value(&r.outcome) {
+            Some(v) => { value = show_value(&v); },
+            None => {}
+        }
+        line(format("{}", name), str_cat(str_cat(kind, or_s(":")), value));
+    };
+    let upd: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(io.updated) {
+        if i > 0 { upd = str_cat(upd, or_s(",")); };
+        upd = str_cat(upd, io.updated[i]);
+        i = i + 1;
+    }
+    line2(str_cat(str_from_string(format("{}", name)), or_s(".updated")), upd);
+    let sname: Str = str_cat(str_from_string(format("{}", name)), or_s(".store"));
+    match or_get(store, or_s(format("{}", id))) {
+        Some(e) => {
+            let out: Str = str_cat(show_value(&e.value), or_s("|"));
+            line2(sname, str_cat(out, e.label));
+        },
+        None => { line2(sname, or_s("gone")); }
+    }
+}
+
+fn main() {
+    let fix: Str = str_empty();
+    match sys_getenv_opt(or_s("FIXDIR")) {
+        Some(v) => { fix = v; },
+        None => {}
+    }
+    case_ex();
+    case_r1();
+    case_r2();
+    case_r3();
+    case_r4();
+    case_r5();
+    case_r6();
+    case_r7();
+    case_r8();
+    case_r9();
+    case_r10();
+    case_r11();
+    case_r12();
+    case_r13();
+    case_r14();
+    case_r15(fix);
+    case_r16(fix);
+    case_r17();
+    case_r18();
+    case_r19();
+    case_r20();
+    case_pt();
+    case_rq();
+    case_ep();
+    case_et();
+    case_rs();
+}
+
+fn case_ex() {
+    let now: i64 = 700000;
+    let v1: OrCredValue = oauth_v("a1", "r1", 0);
+    line("ex1", bstr(or_expiring(now, &v1)));
+    let v2: OrCredValue = oauth_v("a1", "r1", 1000000);
+    line("ex2", bstr(or_expiring(now, &v2)));
+    let v3: OrCredValue = oauth_v("a1", "r1", 1000001);
+    line("ex3", bstr(or_expiring(now, &v3)));
+    let v4: OrCredValue = oauth_v("a1", "r1", 699999);
+    line("ex4", bstr(or_expiring(now, &v4)));
+    let v5: OrCredValue = or_key(or_s("k"), false, no_meta());
+    line("ex5", bstr(or_expiring(now, &v5)));
+    let v6: OrCredValue = or_external(or_s("m"), false, no_meta());
+    line("ex6", bstr(or_expiring(now, &v6)));
+    let v7: OrCredValue = oauth_v("a1", "r1", now);
+    line("ex7", bstr(or_expiring_margin(0, now, &v7)));
+    let v8: OrCredValue = oauth_v("a1", "r1", now + 1);
+    line("ex8", bstr(or_expiring_margin(0, now, &v8)));
+    line("lf1", or_lock_filename(or_s("abc-DEF_1.2")));
+    line("lf2", or_lock_filename(or_s("a/b c@d")));
+    line("lf3", or_lock_filename(str_empty()));
+}
+
+fn case_r1() {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let io: OrRefreshIo = mk_io(seq1(0), stale_kind(1), script_ok(oauth_v("a2", "r1", 1000000)));
+    run_refresh("r1", &store, "missing", &io, None);
+}
+
+fn case_r2() {
+    let store: OrStore = mk_store1("cred1", or_key(or_s("k"), false, no_meta()));
+    let io: OrRefreshIo = mk_io(seq1(0), stale_kind(1), script_ok(oauth_def()));
+    run_refresh("r2", &store, "cred1", &io, None);
+}
+
+fn case_r3() {
+    let store: OrStore = mk_store1("cred1", or_external(or_s("m"), false, no_meta()));
+    let io: OrRefreshIo = mk_io(seq1(0), stale_kind(1), script_ok(oauth_def()));
+    run_refresh("r3", &store, "cred1", &io, None);
+}
+
+fn case_r4() {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let io: OrRefreshIo = mk_io(seq1(0), stale_kind(2), script_ok(oauth_v("a2", "r1", 1000000)));
+    run_refresh("r4", &store, "cred1", &io, None);
+}
+
+fn case_r5() {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let io: OrRefreshIo = mk_io(seq3(0, 0, 10), stale_kind(1), script_ok(oauth_v("a2", "r2", 1000000)));
+    run_refresh("r5", &store, "cred1", &io, None);
+}
+
+fn case_r6() {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let io: OrRefreshIo = mk_io(seq1(0), stale_kind(1), script_err("boom"));
+    run_refresh("r6", &store, "cred1", &io, None);
+}
+
+fn case_r7() {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let io: OrRefreshIo = mk_io(seq3(1000, 1000, 31001), stale_kind(1), script_ok(oauth_v("a2", "r1", 1000000)));
+    run_refresh("r7", &store, "cred1", &io, None);
+    let store2: OrStore = mk_store1("cred1", oauth_def());
+    let io2: OrRefreshIo = mk_io(seq3(1000, 1000, 31000), stale_kind(1), script_ok(oauth_v("a2", "r1", 1000000)));
+    run_refresh("r7b", &store2, "cred1", &io2, None);
+}
+
+fn case_r8() {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let script: OrRefreshScript = OrRefreshScript { mode: 2, value: oauth_v("a2", "r1", 1000000), error: str_empty(), mutate_value: oauth_v("aX", "r1", 1000000) };
+    let io: OrRefreshIo = mk_io(seq3(0, 0, 1), stale_kind(1), script);
+    run_refresh("r8", &store, "cred1", &io, None);
+}
+
+fn case_r9() {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let script: OrRefreshScript = OrRefreshScript { mode: 2, value: oauth_v("a2", "r1", 1000000), error: str_empty(), mutate_value: oauth_v("a1", "rX", 1000000) };
+    let io: OrRefreshIo = mk_io(seq3(0, 0, 1), stale_kind(1), script);
+    run_refresh("r9", &store, "cred1", &io, None);
+}
+
+fn case_r10() {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let script: OrRefreshScript = OrRefreshScript { mode: 3, value: oauth_v("a2", "r1", 1000000), error: str_empty(), mutate_value: oauth_def() };
+    let io: OrRefreshIo = mk_io(seq3(0, 0, 1), stale_kind(1), script);
+    run_refresh("r10", &store, "cred1", &io, None);
+}
+
+fn case_r11() {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let script: OrRefreshScript = OrRefreshScript { mode: 2, value: oauth_v("a2", "r1", 1000000), error: str_empty(), mutate_value: or_key(or_s("k"), false, no_meta()) };
+    let io: OrRefreshIo = mk_io(seq3(0, 0, 1), stale_kind(1), script);
+    run_refresh("r11", &store, "cred1", &io, None);
+}
+
+fn case_r12() {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let io: OrRefreshIo = mk_io(seq3(0, 0, 1), stale_kind(1), script_ok(oauth_v("", "", 1000000)));
+    run_refresh("r12", &store, "cred1", &io, None);
+}
+
+fn case_r13() {
+    let store: OrStore = mk_store1("cred1", oauth_v("", "", 1000000));
+    let io: OrRefreshIo = mk_io(seq3(0, 0, 1), stale_kind(1), script_ok(oauth_v("", "", 1000000)));
+    run_refresh("r13", &store, "cred1", &io, None);
+}
+
+fn case_r14() {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let script: OrRefreshScript = OrRefreshScript { mode: 5, value: oauth_def(), error: str_empty(), mutate_value: oauth_def() };
+    let io: OrRefreshIo = mk_io(seq3(0, 0, 1), stale_kind(1), script);
+    run_refresh("r14", &store, "cred1", &io, None);
+    let io2: OrRefreshIo = mk_io(seq3(0, 0, 1), stale_kind(1), script_ok(oauth_v("a2", "r1", 1000000)));
+    run_refresh("r14b", &store, "cred1", &io2, None);
+}
+
+fn case_r15(fix: Str) {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let io: OrRefreshIo = mk_io(seq3(0, 0, 1), stale_kind(1), script_ok(oauth_v("a2", "r1", 1000000)));
+    run_refresh("r15", &store, "cred1", &io, Some(str_cat(fix, or_s("/locks"))));
+    let lockpath: Str = str_cat(fix, or_s("/locks/credential-refresh-cred1.lock"));
+    let handle: u64 = 0;
+    let rc: i32 = sa_std_fs_metadata(lockpath.ptr as ptr, lockpath.len, &handle);
+    if rc == 0 {
+        sa_std_fs_metadata_free(handle);
+        line("r15.lockfile", or_s("yes"));
+    } else {
+        line("r15.lockfile", or_s("no"));
+    };
+}
+
+fn case_r16(fix: Str) {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let io: OrRefreshIo = mk_io(seq1(0), stale_kind(1), script_ok(oauth_v("a2", "r1", 1000000)));
+    run_refresh("r16", &store, "cred1", &io, Some(str_cat(fix, or_s("/nope/locks"))));
+}
+
+fn case_r17() {
+    let store: OrStore = mk_store1("cred1", oauth_v("tok", "r1", 1000000));
+    let io: OrRefreshIo = mk_io(seq3(0, 0, 1), stale_kind(3), script_ok(oauth_v("a2", "r1", 1000000)));
+    run_refresh("r17", &store, "cred1", &io, None);
+    let store2: OrStore = mk_store1("cred1", oauth_v("other", "r1", 1000000));
+    let io2: OrRefreshIo = mk_io(seq1(0), stale_kind(3), script_ok(oauth_v("a2", "r1", 1000000)));
+    run_refresh("r17b", &store2, "cred1", &io2, None);
+}
+
+fn case_r18() {
+    let store: OrStore = mk_store1("cred1", oauth_v("a1", "r1", 1000000));
+    let io: OrRefreshIo = mk_io(seq3(700000, 700000, 700100), stale_kind(0), script_ok(oauth_v("a2", "r1", 1000000)));
+    run_refresh("r18", &store, "cred1", &io, None);
+}
+
+fn case_r19() {
+    let store: OrStore = mk_store1("cred1", oauth_def());
+    let script: OrRefreshScript = OrRefreshScript { mode: 2, value: oauth_v("a2", "r1", 1000000), error: str_empty(), mutate_value: oauth_v("a1", "r1", 2000000) };
+    let io: OrRefreshIo = mk_io(seq3(0, 0, 1), stale_kind(1), script);
+    run_refresh("r19", &store, "cred1", &io, None);
+}
+
+fn case_r20() {
+    let store: OrStore = mk_store1("cred1", oauth_v("", "r1", 1000000));
+    let io: OrRefreshIo = mk_io(seq3(0, 0, 1), stale_kind(1), script_ok(oauth_v("", "", 1000000)));
+    run_refresh("r20", &store, "cred1", &io, None);
+}
+
+fn pt(name: string, body: string) {
+    let r: OrParseResult = or_parse_token_response(or_s(body));
+    if r.ok {
+        let exp: Str = or_s("-");
+        if r.tokens.has_expires { exp = or_i64_str(r.tokens.expires_in); };
+        let scope: Str = or_s("-");
+        if r.tokens.has_scope { scope = r.tokens.scope; };
+        let out: Str = str_cat(or_s("ok("), r.tokens.access_token);
+        out = str_cat(out, or_s(","));
+        out = str_cat(out, r.tokens.refresh_token);
+        out = str_cat(out, or_s(","));
+        out = str_cat(out, exp);
+        out = str_cat(out, or_s(","));
+        out = str_cat(out, scope);
+        line(format("{}", name), str_cat(out, or_s(")")));
+    } else {
+        line(format("{}", name), str_cat(or_s("error:"), r.error));
+    };
+}
+
+fn case_pt() {
+    pt("pt1", "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":3600,\"scope\":\"a b\"}");
+    pt("pt2", "{\"access_token\":\"at\"}");
+    pt("pt3", "{\"access_token\":123,\"refresh_token\":\"rt\"}");
+    pt("pt4", "not json");
+    pt("pt5", "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":3600.0}");
+    pt("pt6", "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":3600.5}");
+    pt("pt7", "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":\"3600\"}");
+    pt("pt8", "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":1e3}");
+    pt("pt9", "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":9007199254740993}");
+    pt("pt10", "[1,2]");
+    pt("pt11", "{\"access_token\":null,\"refresh_token\":\"rt\"}");
+    pt("pt12", "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":-5}");
+    pt("pt13", "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"scope\":42}");
+    line("ig1", bstr(or_is_invalid_grant(or_s("{\"error\":\"invalid_grant\"}"))));
+    line("ig2", bstr(or_is_invalid_grant(or_s("{\"error\":\"other\"}"))));
+    line("ig3", bstr(or_is_invalid_grant(or_s("nope"))));
+    line("ig4", bstr(or_is_invalid_grant(or_s("{\"error\":123}"))));
+    let pairs1: Vec<OrPair> = Vec::new();
+    pairs1.push(OrPair { name: or_s("a b"), value: or_s("x+y") });
+    pairs1.push(OrPair { name: or_s("k~"), value: or_s("%") });
+    pairs1.push(OrPair { name: str_empty(), value: str_empty() });
+    line("fe1", or_form_encode(&pairs1));
+    let pairs0: Vec<OrPair> = Vec::new();
+    line("fe2", or_form_encode(&pairs0));
+    let pairs3: Vec<OrPair> = Vec::new();
+    pairs3.push(OrPair { name: or_s("k"), value: or_s("é") });
+    line("fe3", or_form_encode(&pairs3));
+}
+
+fn rq(name: string, has_resource: bool, resource: string, current: &OrCredValue) {
+    let r: OrReqResult = or_refresh_request(or_s("https://example.test/token"), or_s("cid"), has_resource, or_s(resource), current);
+    if r.ok {
+        let out: Str = str_cat(r.request.url, or_s("|"));
+        out = str_cat(out, r.request.content_type);
+        out = str_cat(out, or_s("|"));
+        line(format("{}", name), str_cat(out, r.request.body));
+    } else {
+        line(format("{}", name), str_cat(or_s("error:"), r.error));
+    };
+}
+
+fn tok(has_expires: bool, expires_in: i64, has_scope: bool, scope: string) -> OrTokenResponse {
+    return OrTokenResponse { access_token: or_s("na"), refresh_token: or_s("nr"), has_expires: has_expires, expires_in: expires_in, has_scope: has_scope, scope: or_s(scope) };
+}
+
+fn case_rq() {
+    let rq1v: OrCredValue = oauth_v("a1", "r t", 1000000);
+    rq("rq1", false, "", &rq1v);
+    let defv: OrCredValue = oauth_def();
+    rq("rq2", true, "res", &defv);
+    let keyv: OrCredValue = or_key(or_s("k"), false, no_meta());
+    rq("rq3", false, "", &keyv);
+    let t0: OrTokenResponse = tok(false, 0, false, "");
+    let ap1v: OrCredValue = or_apply_token_response(1000, &defv, &t0);
+    line("ap1", show_value(&ap1v));
+    let t60: OrTokenResponse = tok(true, 60, false, "");
+    let ap2v: OrCredValue = or_apply_token_response(1000, &defv, &t60);
+    line("ap2", show_value(&ap2v));
+    let meta3: Vec<JsonTField> = Vec::new();
+    meta3.push(JsonTField { key: or_s("x"), value: JsonT::JNumber(or_s("1")) });
+    let empty_arr: Vec<JsonT> = Vec::new();
+    meta3.push(JsonTField { key: or_s("scopes"), value: JsonT::JArray(empty_arr) });
+    let cur3: OrCredValue = or_oauth(or_s("m1"), or_s("r1"), or_s("a1"), 1000000, true, meta3);
+    let tsc: OrTokenResponse = tok(false, 0, true, "a b  c");
+    let ap3v: OrCredValue = or_apply_token_response(1000, &cur3, &tsc);
+    line("ap3", show_value(&ap3v));
+    let ts1: OrTokenResponse = tok(false, 0, true, "s1");
+    let ap4v: OrCredValue = or_apply_token_response(1000, &defv, &ts1);
+    line("ap4", show_value(&ap4v));
+    let meta5: Vec<JsonTField> = Vec::new();
+    meta5.push(JsonTField { key: or_s("x"), value: JsonT::JNumber(or_s("1")) });
+    let cur5: OrCredValue = or_oauth(or_s("m1"), or_s("r1"), or_s("a1"), 1000000, true, meta5);
+    let ap5v: OrCredValue = or_apply_token_response(1000, &cur5, &t0);
+    line("ap5", show_value(&ap5v));
+    let ap6v: OrCredValue = or_apply_token_response(1000, &keyv, &t0);
+    line("ap6", show_value(&ap6v));
+}
+
+fn ep(name: string, send: &OrSendScript, has_rejected: bool, rejected: string, current: &OrCredValue) {
+    let r: OrValueResult = or_refresh_via_endpoint(or_s("https://example.test/token"), or_s("cid"), false, str_empty(), has_rejected, or_s(rejected), send, 5000, current);
+    if r.ok {
+        line(format("{}", name), str_cat(or_s("ok:"), show_value(&r.value)));
+    } else {
+        line(format("{}", name), str_cat(or_s("error:"), r.error));
+    };
+    if send.sent {
+        let out: Str = str_cat(send.last_request.url, or_s("|"));
+        out = str_cat(out, send.last_request.content_type);
+        out = str_cat(out, or_s("|"));
+        line2(str_cat(str_from_string(format("{}", name)), or_s(".req")), str_cat(out, send.last_request.body));
+    } else {
+        line2(str_cat(str_from_string(format("{}", name)), or_s(".req")), or_s("-"));
+    };
+}
+
+fn send_ok(status: i64, body: string) -> OrSendScript {
+    return OrSendScript { mode: 0, status: status, body: or_s(body), error: str_empty(), sent: false, last_request: OrTokenRequest { url: str_empty(), content_type: str_empty(), body: str_empty() } };
+}
+
+fn case_ep() {
+    let defv: OrCredValue = oauth_def();
+    let sep1: OrSendScript = send_ok(200, "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":120}");
+    ep("ep1", &sep1, false, "", &defv);
+    let sep2: OrSendScript = send_ok(200, "junk");
+    ep("ep2", &sep2, false, "", &defv);
+    let sep3: OrSendScript = send_ok(200, "{}");
+    ep("ep3", &sep3, false, "", &defv);
+    let sep4: OrSendScript = send_ok(400, "{\"error\":\"invalid_grant\"}");
+    ep("ep4", &sep4, true, "please reconnect", &defv);
+    let sep5: OrSendScript = send_ok(400, "{\"error\":\"invalid_grant\"}");
+    ep("ep5", &sep5, false, "", &defv);
+    let sep6: OrSendScript = send_ok(500, "oops");
+    ep("ep6", &sep6, false, "", &defv);
+    let sep7: OrSendScript = send_ok(201, "{\"access_token\":\"at\",\"refresh_token\":\"rt\"}");
+    ep("ep7", &sep7, false, "", &defv);
+    let sep8: OrSendScript = send_ok(300, "{\"access_token\":\"at\",\"refresh_token\":\"rt\"}");
+    ep("ep8", &sep8, false, "", &defv);
+    let send9: OrSendScript = OrSendScript { mode: 1, status: 0, body: str_empty(), error: or_s("net down"), sent: false, last_request: OrTokenRequest { url: str_empty(), content_type: str_empty(), body: str_empty() } };
+    ep("ep9", &send9, false, "", &defv);
+    let sep10: OrSendScript = send_ok(200, "{}");
+    let keyv: OrCredValue = or_key(or_s("k"), false, no_meta());
+    ep("ep10", &sep10, false, "", &keyv);
+}
+
+fn et(name: string, provider: &OrExternalProvider, scope: string, now: i64, has_metadata: bool, metadata: &Vec<JsonTField>) {
+    let r: OrExtResult = or_external_token(provider, or_s(scope), now, has_metadata, metadata);
+    if r.ok {
+        let out: Str = str_cat(or_s("ok("), r.token.token);
+        out = str_cat(out, or_s(","));
+        out = str_cat(out, or_i64_str(r.token.expires));
+        line(format("{}", name), str_cat(out, or_s(")")));
+    } else {
+        line(format("{}", name), str_cat(or_s("error:"), r.error));
+    };
+    line2(str_cat(str_from_string(format("{}", name)), or_s(".calls")), or_i64_str(provider.fetch.calls));
+}
+
+fn case_et() {
+    let provider: OrExternalProvider = OrExternalProvider {
+        method_id: or_s("az"),
+        fetch: OrFetchScript { token: OrExternalToken { token: or_s("ext-tok"), expires: 2000000 }, error: or_s("fetch failed"), calls: 0, seen: Vec::new() },
+        cache: Vec::new(),
+    };
+    let nom: Vec<JsonTField> = Vec::new();
+    et("et1", &provider, "", 1000000, false, &nom);
+    et("et2", &provider, "", 1600000, false, &nom);
+    et("et3", &provider, "", 1700000, false, &nom);
+    et("et4", &provider, "", 1699999, false, &nom);
+    let meta5: Vec<JsonTField> = Vec::new();
+    meta5.push(JsonTField { key: or_s("tenant"), value: JsonT::JString(or_s("t1")) });
+    et("et5", &provider, "b", 1000000, true, &meta5);
+    let meta6: Vec<JsonTField> = Vec::new();
+    meta6.push(JsonTField { key: or_s("fail"), value: JsonT::JBool(true) });
+    et("et6", &provider, "c", 1000000, true, &meta6);
+    let seen: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(provider.fetch.seen) {
+        if i > 0 { seen = str_cat(seen, or_s(";")); };
+        seen = str_cat(seen, provider.fetch.seen[i]);
+        i = i + 1;
+    }
+    line("et.seen", seen);
+    let bad: OrExternalProvider = OrExternalProvider {
+        method_id: or_s("bad"),
+        fetch: OrFetchScript { token: OrExternalToken { token: or_s("x"), expires: 0 }, error: or_s("fetch failed"), calls: 0, seen: Vec::new() },
+        cache: Vec::new(),
+    };
+    let rb: OrExtResult = or_external_token(&bad, str_empty(), 1000, false, &nom);
+    if rb.ok { line("et7", or_s("ok")); } else { line("et7", str_cat(or_s("error:"), rb.error)); };
+    line("et7.calls", or_i64_str(bad.fetch.calls));
+    let neg: OrExternalProvider = OrExternalProvider {
+        method_id: or_s("neg"),
+        fetch: OrFetchScript { token: OrExternalToken { token: or_s("x"), expires: -10 }, error: or_s("fetch failed"), calls: 0, seen: Vec::new() },
+        cache: Vec::new(),
+    };
+    let rn: OrExtResult = or_external_token(&neg, str_empty(), 1000, false, &nom);
+    if rn.ok { line("et8", or_s("ok")); } else { line("et8", str_cat(or_s("error:"), rn.error)); };
+}
+
+fn run_resolve(name: string, store: &OrStore, id: string, io: &OrRefreshIo, has_impl: bool) {
+    let r: OrResolveResult = or_resolve(store, io, None, or_s(id), has_impl);
+    if !r.ok {
+        line(format("{}", name), str_cat(or_s("error:"), r.error));
+    } else if r.has_value {
+        line(format("{}", name), str_cat(or_s("some:"), show_value(&r.value)));
+    } else {
+        line(format("{}", name), or_s("none"));
+    };
+}
+
+fn case_rs() {
+    let store: OrStore = mk_store1("cred1", oauth_v("a1", "r1", 2000000));
+    let io: OrRefreshIo = mk_io(seq1(1000), stale_kind(0), script_ok(oauth_def()));
+    run_resolve("rs1", &store, "missing", &io, false);
+    let store2: OrStore = mk_store1("cred1", or_key(or_s("k"), false, no_meta()));
+    let io2: OrRefreshIo = mk_io(seq1(1000), stale_kind(0), script_ok(oauth_def()));
+    run_resolve("rs2", &store2, "cred1", &io2, false);
+    let store3: OrStore = mk_store1("cred1", or_external(or_s("m"), false, no_meta()));
+    let io3: OrRefreshIo = mk_io(seq1(1000), stale_kind(0), script_ok(oauth_def()));
+    run_resolve("rs3", &store3, "cred1", &io3, false);
+    let store4: OrStore = mk_store1("cred1", oauth_v("a1", "r1", 2000000));
+    let io4: OrRefreshIo = mk_io(seq1(1000), stale_kind(0), script_ok(oauth_v("a2", "r1", 1000000)));
+    run_resolve("rs4", &store4, "cred1", &io4, true);
+    let store5: OrStore = mk_store1("cred1", oauth_v("a1", "r1", 1100000));
+    let io5: OrRefreshIo = mk_io(seq1(1000000), stale_kind(0), script_ok(oauth_def()));
+    run_resolve("rs5", &store5, "cred1", &io5, false);
+    let store6: OrStore = mk_store1("cred1", oauth_v("a1", "r1", 1100000));
+    let io6: OrRefreshIo = mk_io(seq4(1000000, 1000000, 1000000, 1000100), stale_kind(0), script_ok(oauth_v("a2", "r1", 9000000)));
+    run_resolve("rs6", &store6, "cred1", &io6, true);
+    show_store("rs6.store", &store6, "cred1");
+    let store7: OrStore = mk_store1("cred1", oauth_v("a1", "r1", 1100000));
+    let io7: OrRefreshIo = mk_io(seq2(1000000, 1000000), stale_kind(0), script_err("refresh boom"));
+    run_resolve("rs7", &store7, "cred1", &io7, true);
+    let store8: OrStore = mk_store1("cred1", oauth_v("a1", "r1", 1100000));
+    let io8: OrRefreshIo = mk_io(seq2(1000000, 500000), stale_kind(0), script_ok(oauth_v("a2", "r1", 1000000)));
+    run_resolve("rs8", &store8, "cred1", &io8, true);
+    let store9: OrStore = mk_store1("cred1", oauth_v("a1", "r1", 1100000));
+    let script9: OrRefreshScript = OrRefreshScript { mode: 3, value: oauth_v("a2", "r1", 1000000), error: str_empty(), mutate_value: oauth_def() };
+    let io9: OrRefreshIo = mk_io(seq4(1000000, 1000000, 1000000, 1000100), stale_kind(0), script9);
+    run_resolve("rs9", &store9, "cred1", &io9, true);
+}

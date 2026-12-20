@@ -1,0 +1,763 @@
+// Oauth_refresh -- SLA port of lib/oauth_refresh.ml (OAuth
+// refresh under a per-credential lock with stale re-check
+// and changed-meanwhile discard, the chatgpt-style token
+// endpoint shape, external-provider token caching, and
+// connection.resolve).
+//
+// Representation mappings (behavior identical):
+//   - Credential.value/entry/store -> OrCredValue /
+//     OrEntry / OrStore mirroring lib/credential.ml's
+//     get/update/expiring semantics (GAPS.md G69; the
+//     credential crate merge reconciles the surface).
+//   - The pending registry (Hashtbl) -> OrRefreshIo.pending
+//     id list; the file lock -> a real lock file created
+//     under lock_dir with lock/unlock events logged (the
+//     flock exclusion itself is unmodeled, GAPS.md G70; a
+//     missing lock dir raises like Unix.openfile).
+//   - now_ms / stale / refresh / on_updated / send / fetch
+//     callbacks -> injected scripts on OrRefreshIo /
+//     OrSendScript / OrFetchScript: now_ms is a scripted
+//     sequence, stale a descriptor (expiring-margin /
+//     always / never / access-eq), refresh a script that
+//     may mutate or remove the store row mid-refresh or
+//     re-enter (GAPS.md G10/G16).
+//   - Json.parse -> jsonm_parse (Option<JsonT>); Json.as_int
+//     -> or_as_int over jsone_parse_number_bits with the
+//     same 2^53 integer rule.
+@import "../../str_util/src/str_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "sa_std/fs.sai"
+extern "C" fn sa_time_unix_ms() -> i64;
+
+fn or_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn or_i64_str(v: i64) -> Str {
+    if v == 0 { return or_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+// Credential.value mirror. kind: 0 Key, 1 OAuth, 2 External.
+struct OrCredValue {
+    kind: i64,
+    key: Str,
+    method_id: Str,
+    refresh: Str,
+    access: Str,
+    expires: i64,
+    has_metadata: bool,
+    metadata: Vec<JsonTField>,
+}
+
+fn or_value_copy(v: &OrCredValue) -> OrCredValue {
+    return OrCredValue {
+        kind: v.kind, key: v.key, method_id: v.method_id,
+        refresh: v.refresh, access: v.access, expires: v.expires,
+        has_metadata: v.has_metadata, metadata: json_t_clone_fields(&v.metadata),
+    };
+}
+
+fn or_key(key: Str, has_metadata: bool, metadata: Vec<JsonTField>) -> OrCredValue {
+    return OrCredValue { kind: 0, key: key, method_id: str_empty(), refresh: str_empty(), access: str_empty(), expires: 0, has_metadata: has_metadata, metadata: metadata };
+}
+
+fn or_oauth(method_id: Str, refresh: Str, access: Str, expires: i64, has_metadata: bool, metadata: Vec<JsonTField>) -> OrCredValue {
+    return OrCredValue { kind: 1, key: str_empty(), method_id: method_id, refresh: refresh, access: access, expires: expires, has_metadata: has_metadata, metadata: metadata };
+}
+
+fn or_external(method_id: Str, has_metadata: bool, metadata: Vec<JsonTField>) -> OrCredValue {
+    return OrCredValue { kind: 2, key: str_empty(), method_id: method_id, refresh: str_empty(), access: str_empty(), expires: 0, has_metadata: has_metadata, metadata: metadata };
+}
+
+struct OrEntry {
+    id: Str,
+    integration_id: Str,
+    label: Str,
+    active: bool,
+    value: OrCredValue,
+}
+
+fn or_entry_copy(e: &OrEntry) -> OrEntry {
+    return OrEntry { id: e.id, integration_id: e.integration_id, label: e.label, active: e.active, value: or_value_copy(&e.value) };
+}
+
+struct OrStore {
+    rows: Vec<OrEntry>,
+}
+
+fn or_find_idx(store: &OrStore, id: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(store.rows) && found < 0 {
+        if str_equal(store.rows[i].id, id) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn or_get(store: &OrStore, id: Str) -> Option<OrEntry> {
+    let idx: i64 = or_find_idx(store, id);
+    if idx < 0 { return None; };
+    return Some(or_entry_copy(&store.rows[idx]));
+}
+
+fn or_update(store: &OrStore, id: Str, has_label: bool, label: Str, has_value: bool, value: &OrCredValue) -> bool {
+    let idx: i64 = or_find_idx(store, id);
+    if idx < 0 { return false; };
+    if has_label { store.rows[idx].label = label; };
+    if has_value { store.rows[idx].value = or_value_copy(value); };
+    return true;
+}
+
+fn or_remove(store: &OrStore, id: Str) -> bool {
+    let idx: i64 = or_find_idx(store, id);
+    if idx < 0 { return false; };
+    let kept: Vec<OrEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.rows) {
+        if i != idx { kept.push(or_entry_copy(&store.rows[i])); };
+        i = i + 1;
+    }
+    store.rows = kept;
+    return true;
+}
+
+fn or_expiring_margin(margin_ms: i64, now_ms: i64, value: &OrCredValue) -> bool {
+    if value.kind != 1 { return false; };
+    return value.expires != 0 && value.expires <= now_ms + margin_ms;
+}
+
+fn or_expiring(now_ms: i64, value: &OrCredValue) -> bool {
+    return or_expiring_margin(300000, now_ms, value);
+}
+
+fn or_lock_filename(id: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < id.len {
+        let c: i64 = str_byte(id, i);
+        let ok: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46;
+        if ok { out.push(c as u8); } else { out.push(95 as u8); };
+        i = i + 1;
+    }
+    let mid: Str = str_from_vec(out);
+    return str_cat(str_cat(or_s("credential-refresh-"), mid), or_s(".lock"));
+}
+
+struct OrNow {
+    seq: Vec<i64>,
+    idx: i64,
+    real: bool,
+}
+
+fn or_now_next(now: &OrNow) -> i64 {
+    if now.real { return sa_time_unix_ms(); };
+    if len(now.seq) == 0 { return 0; };
+    let i: i64 = now.idx;
+    if i >= len(now.seq) { i = len(now.seq) - 1; };
+    now.idx = now.idx + 1;
+    return now.seq[i];
+}
+
+// stale descriptor: 0 expiring(margin), 1 always, 2 never,
+// 3 access == access_eq.
+struct OrStale {
+    kind: i64,
+    margin: i64,
+    access_eq: Str,
+}
+
+fn or_stale_eval(stale: &OrStale, value: &OrCredValue, now: i64) -> bool {
+    if stale.kind == 1 { return true; };
+    if stale.kind == 2 { return false; };
+    if stale.kind == 3 { return str_equal(value.access, stale.access_eq); };
+    return or_expiring_margin(stale.margin, now, value);
+}
+
+// refresh script modes: 0 ok value, 1 error, 2 ok + replace
+// store value with mutate_value, 3 ok + remove store row,
+// 5 re-entrant (inner refresh reports already-in-progress).
+struct OrRefreshScript {
+    mode: i64,
+    value: OrCredValue,
+    error: Str,
+    mutate_value: OrCredValue,
+}
+
+struct OrRefreshIo {
+    now: OrNow,
+    stale: OrStale,
+    script: OrRefreshScript,
+    updated: Vec<Str>,
+    pending: Vec<Str>,
+    lock_log: Vec<Str>,
+}
+
+struct OrOutcome {
+    kind: i64,
+    value: OrCredValue,
+}
+
+struct OrRefreshResult {
+    ok: bool,
+    raised: bool,
+    error: Str,
+    outcome: OrOutcome,
+}
+
+fn or_gone() -> OrOutcome {
+    return OrOutcome { kind: 3, value: or_key(str_empty(), false, Vec::new()) };
+}
+
+fn or_ok_outcome(outcome: OrOutcome) -> OrRefreshResult {
+    return OrRefreshResult { ok: true, raised: false, error: str_empty(), outcome: outcome };
+}
+
+fn or_err_outcome(message: Str) -> OrRefreshResult {
+    return OrRefreshResult { ok: false, raised: false, error: message, outcome: or_gone() };
+}
+
+fn or_outcome_value(outcome: &OrOutcome) -> Option<OrCredValue> {
+    if outcome.kind == 3 { return None; };
+    return Some(or_value_copy(&outcome.value));
+}
+
+fn or_pending_has(io: &OrRefreshIo, id: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(io.pending) {
+        if str_equal(io.pending[i], id) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn or_pending_remove(io: &OrRefreshIo, id: Str) {
+    let kept: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(io.pending) {
+        if !str_equal(io.pending[i], id) { kept.push(io.pending[i]); };
+        i = i + 1;
+    }
+    io.pending = kept;
+}
+
+struct OrScriptResult {
+    ok: bool,
+    error: Str,
+    value: OrCredValue,
+}
+
+fn or_run_script(store: &OrStore, io: &OrRefreshIo, id: Str) -> OrScriptResult {
+    let mode: i64 = io.script.mode;
+    if mode == 1 {
+        return OrScriptResult { ok: false, error: io.script.error, value: or_value_copy(&io.script.value) };
+    };
+    if mode == 5 {
+        return OrScriptResult { ok: false, error: or_s("credential refresh already in progress"), value: or_value_copy(&io.script.value) };
+    };
+    if mode == 2 {
+        or_update(store, id, false, str_empty(), true, &io.script.mutate_value);
+    } else if mode == 3 {
+        or_remove(store, id);
+    };
+    return OrScriptResult { ok: true, error: str_empty(), value: or_value_copy(&io.script.value) };
+}
+
+fn or_refresh_body(store: &OrStore, io: &OrRefreshIo, timeout_ms: i64, id: Str, record_updated: bool) -> OrRefreshResult {
+    let entry: OrEntry = OrEntry { id: str_empty(), integration_id: str_empty(), label: str_empty(), active: false, value: or_key(str_empty(), false, Vec::new()) };
+    match or_get(store, id) {
+        None => { return or_ok_outcome(or_gone()); },
+        Some(e) => { entry = e; }
+    }
+    if entry.value.kind != 1 {
+        return or_ok_outcome(or_gone());
+    };
+    let current: OrCredValue = or_value_copy(&entry.value);
+    if !or_stale_eval(&io.stale, &current, or_now_next(&io.now)) {
+        return or_ok_outcome(OrOutcome { kind: 1, value: current });
+    };
+    let started: i64 = or_now_next(&io.now);
+    let refreshed: OrScriptResult = or_run_script(store, io, id);
+    if !refreshed.ok {
+        return or_err_outcome(refreshed.error);
+    };
+    if or_now_next(&io.now) - started > timeout_ms {
+        let msg: Str = str_cat(or_s("credential refresh timed out after "), or_i64_str(timeout_ms / 1000));
+        return or_err_outcome(str_cat(msg, or_s(" seconds")));
+    };
+    return or_refresh_finish(store, io, id, &entry, &current, &refreshed.value, record_updated);
+}
+
+fn or_refresh_finish(store: &OrStore, io: &OrRefreshIo, id: Str, entry: &OrEntry, current: &OrCredValue, value: &OrCredValue, record_updated: bool) -> OrRefreshResult {
+    let latest: OrEntry = OrEntry { id: str_empty(), integration_id: str_empty(), label: str_empty(), active: false, value: or_key(str_empty(), false, Vec::new()) };
+    match or_get(store, id) {
+        None => { return or_ok_outcome(or_gone()); },
+        Some(e) => { latest = e; }
+    }
+    if latest.value.kind != 1 {
+        return or_ok_outcome(or_gone());
+    };
+    if !str_equal(latest.value.access, current.access) || !str_equal(latest.value.refresh, current.refresh) {
+        return or_ok_outcome(OrOutcome { kind: 2, value: or_value_copy(&latest.value) });
+    };
+    or_update(store, id, false, str_empty(), true, value);
+    if value.kind == 1 && value.access.len == 0 && value.refresh.len == 0
+        && (current.access.len > 0 || current.refresh.len > 0) && record_updated {
+        io.updated.push(str_cat(str_cat(entry.integration_id, or_s("|")), id));
+    };
+    return or_ok_outcome(OrOutcome { kind: 0, value: or_value_copy(value) });
+}
+
+fn or_refresh(store: &OrStore, io: &OrRefreshIo, lock_dir: Option<Str>, timeout_ms: i64, id: Str, record_updated: bool) -> OrRefreshResult {
+    if or_pending_has(io, id) {
+        return or_err_outcome(or_s("credential refresh already in progress"));
+    };
+    io.pending.push(id);
+    let result: OrRefreshResult = or_err_outcome(str_empty());
+    let raised: bool = false;
+    let raise_msg: Str = str_empty();
+    match lock_dir {
+        Some(dir) => {
+            let path: Str = filename_concat(dir, or_lock_filename(id));
+            let empty: Str = str_empty();
+            let rc: i32 = sa_fs_write_file(path.ptr as ptr, path.len, empty.ptr as ptr, 0);
+            if rc != 0 {
+                raised = true;
+                raise_msg = or_s("No such file or directory");
+            } else {
+                io.lock_log.push(str_cat(or_s("lock:"), or_lock_filename(id)));
+                result = or_refresh_body(store, io, timeout_ms, id, record_updated);
+                io.lock_log.push(str_cat(or_s("unlock:"), or_lock_filename(id)));
+            };
+        },
+        None => {
+            result = or_refresh_body(store, io, timeout_ms, id, record_updated);
+        }
+    }
+    or_pending_remove(io, id);
+    if raised {
+        return OrRefreshResult { ok: false, raised: true, error: raise_msg, outcome: or_gone() };
+    };
+    return result;
+}
+
+// ---- token endpoint ----
+
+fn or_as_int(value: &JsonT) -> Option<i64> {
+    let result: Option<i64> = None;
+    match value {
+        JsonT::JNumber(raw) => {
+            match jsone_parse_number_bits(raw) {
+                Some(b) => {
+                    let f: f64 = f64_from_bits(b);
+                    let bound: f64 = 9007199254740992.0;
+                    if f < bound && f > (0.0 - bound) {
+                        let i: i64 = f as i64;
+                        if (i as f64) == f { result = Some(i); };
+                    };
+                },
+                None => {}
+            }
+        },
+        _ => {}
+    }
+    return result;
+}
+
+fn or_string_field(json: &JsonT, name: Str) -> Option<Str> {
+    let result: Option<Str> = None;
+    match json_find(name, json) {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { result = Some(s); },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    return result;
+}
+
+struct OrTokenResponse {
+    access_token: Str,
+    refresh_token: Str,
+    has_expires: bool,
+    expires_in: i64,
+    has_scope: bool,
+    scope: Str,
+}
+
+struct OrParseResult {
+    ok: bool,
+    error: Str,
+    tokens: OrTokenResponse,
+}
+
+fn or_empty_tokens() -> OrTokenResponse {
+    return OrTokenResponse { access_token: str_empty(), refresh_token: str_empty(), has_expires: false, expires_in: 0, has_scope: false, scope: str_empty() };
+}
+
+fn or_parse_token_response(body: Str) -> OrParseResult {
+    let json: JsonT = JsonT::JNull;
+    let parsed: bool = false;
+    match jsonm_parse(body) {
+        Some(v) => { json = v; parsed = true; },
+        None => {}
+    }
+    if !parsed {
+        return OrParseResult { ok: false, error: or_s("token response is not valid JSON"), tokens: or_empty_tokens() };
+    };
+    let access: Option<Str> = or_string_field(&json, or_s("access_token"));
+    let refresh: Option<Str> = or_string_field(&json, or_s("refresh_token"));
+    let access_s: Str = str_empty();
+    let refresh_s: Str = str_empty();
+    let have: bool = false;
+    match access {
+        Some(a) => {
+            match refresh {
+                Some(r) => { access_s = a; refresh_s = r; have = true; },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    if !have {
+        return OrParseResult { ok: false, error: or_s("token response is missing access_token or refresh_token"), tokens: or_empty_tokens() };
+    };
+    let has_expires: bool = false;
+    let expires_in: i64 = 0;
+    match json_find(or_s("expires_in"), &json) {
+        Some(v) => {
+            match or_as_int(&v) {
+                Some(n) => { has_expires = true; expires_in = n; },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    let has_scope: bool = false;
+    let scope: Str = str_empty();
+    match or_string_field(&json, or_s("scope")) {
+        Some(s) => { has_scope = true; scope = s; },
+        None => {}
+    }
+    return OrParseResult {
+        ok: true, error: str_empty(),
+        tokens: OrTokenResponse { access_token: access_s, refresh_token: refresh_s, has_expires: has_expires, expires_in: expires_in, has_scope: has_scope, scope: scope },
+    };
+}
+
+fn or_is_invalid_grant(body: Str) -> bool {
+    let result: bool = false;
+    match jsonm_parse(body) {
+        Some(json) => {
+            match or_string_field(&json, or_s("error")) {
+                Some(e) => { result = str_equal(e, or_s("invalid_grant")); },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    return result;
+}
+
+struct OrPair {
+    name: Str,
+    value: Str,
+}
+
+fn or_form_encode_one(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let hex: Str = or_s("0123456789ABCDEF");
+    let i: u64 = 0;
+    while i < text.len {
+        let c: i64 = str_byte(text, i);
+        let unreserved: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46 || c == 126;
+        if unreserved {
+            out.push(c as u8);
+        } else if c == 32 {
+            out.push(43 as u8);
+        } else {
+            out.push(37 as u8);
+            out.push(str_byte(hex, (c / 16) as u64) as u8);
+            out.push(str_byte(hex, (c % 16) as u64) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn or_form_encode(pairs: &Vec<OrPair>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if i > 0 { out = str_cat(out, or_s("&")); };
+        out = str_cat(out, or_form_encode_one(pairs[i].name));
+        out = str_cat(out, or_s("="));
+        out = str_cat(out, or_form_encode_one(pairs[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+struct OrTokenRequest {
+    url: Str,
+    content_type: Str,
+    body: Str,
+}
+
+struct OrReqResult {
+    ok: bool,
+    error: Str,
+    request: OrTokenRequest,
+}
+
+fn or_refresh_request(url: Str, client_id: Str, has_resource: bool, resource: Str, current: &OrCredValue) -> OrReqResult {
+    if current.kind != 1 {
+        return OrReqResult { ok: false, error: or_s("credential is not an OAuth credential"), request: OrTokenRequest { url: str_empty(), content_type: str_empty(), body: str_empty() } };
+    };
+    let pairs: Vec<OrPair> = Vec::new();
+    pairs.push(OrPair { name: or_s("grant_type"), value: or_s("refresh_token") });
+    pairs.push(OrPair { name: or_s("client_id"), value: client_id });
+    pairs.push(OrPair { name: or_s("refresh_token"), value: current.refresh });
+    if has_resource {
+        pairs.push(OrPair { name: or_s("resource"), value: resource });
+    };
+    return OrReqResult {
+        ok: true, error: str_empty(),
+        request: OrTokenRequest { url: url, content_type: or_s("application/x-www-form-urlencoded"), body: or_form_encode(&pairs) },
+    };
+}
+
+fn or_split_scope(scope: Str) -> Vec<JsonT> {
+    let scopes: Vec<JsonT> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i <= scope.len {
+        if i == scope.len || str_byte(scope, i) == 32 {
+            if i > start {
+                scopes.push(JsonT::JString(str_sub(scope, start, i - start)));
+            };
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return scopes;
+}
+
+fn or_apply_token_response(now_ms: i64, current: &OrCredValue, tokens: &OrTokenResponse) -> OrCredValue {
+    if current.kind != 1 {
+        return or_value_copy(current);
+    };
+    let has_metadata: bool = current.has_metadata;
+    let metadata: Vec<JsonTField> = json_t_clone_fields(&current.metadata);
+    if tokens.has_scope {
+        let kept: Vec<JsonTField> = Vec::new();
+        if current.has_metadata {
+            let i: i64 = 0;
+            while i < len(metadata) {
+                if !str_equal(metadata[i].key, or_s("scopes")) {
+                    kept.push(JsonTField { key: metadata[i].key, value: json_t_clone(&metadata[i].value) });
+                };
+                i = i + 1;
+            }
+        };
+        kept.push(JsonTField { key: or_s("scopes"), value: JsonT::JArray(or_split_scope(tokens.scope)) });
+        metadata = kept;
+        has_metadata = true;
+    };
+    let expires_in: i64 = 3600;
+    if tokens.has_expires { expires_in = tokens.expires_in; };
+    return OrCredValue {
+        kind: 1, key: str_empty(), method_id: current.method_id,
+        refresh: tokens.refresh_token, access: tokens.access_token,
+        expires: now_ms + expires_in * 1000,
+        has_metadata: has_metadata, metadata: metadata,
+    };
+}
+
+struct OrSendScript {
+    mode: i64,
+    status: i64,
+    body: Str,
+    error: Str,
+    sent: bool,
+    last_request: OrTokenRequest,
+}
+
+struct OrValueResult {
+    ok: bool,
+    error: Str,
+    value: OrCredValue,
+}
+
+fn or_refresh_via_endpoint(url: Str, client_id: Str, has_resource: bool, resource: Str, has_rejected: bool, rejected: Str, send: &OrSendScript, now_ms: i64, current: &OrCredValue) -> OrValueResult {
+    let req: OrReqResult = or_refresh_request(url, client_id, has_resource, resource, current);
+    if !req.ok {
+        return OrValueResult { ok: false, error: req.error, value: or_value_copy(current) };
+    };
+    send.sent = true;
+    send.last_request = req.request;
+    if send.mode == 1 {
+        return OrValueResult { ok: false, error: send.error, value: or_value_copy(current) };
+    };
+    let status: i64 = send.status;
+    if status >= 200 && status < 300 {
+        let parsed: OrParseResult = or_parse_token_response(send.body);
+        if parsed.ok {
+            return OrValueResult { ok: true, error: str_empty(), value: or_apply_token_response(now_ms, current, &parsed.tokens) };
+        };
+        return OrValueResult { ok: false, error: parsed.error, value: or_value_copy(current) };
+    };
+    if or_is_invalid_grant(send.body) && has_rejected {
+        return OrValueResult { ok: false, error: rejected, value: or_value_copy(current) };
+    };
+    let msg: Str = str_cat(or_s("Request failed: "), or_i64_str(status));
+    return OrValueResult { ok: false, error: msg, value: or_value_copy(current) };
+}
+
+// ---- external provider ----
+
+struct OrExternalToken {
+    token: Str,
+    expires: i64,
+}
+
+struct OrFetchScript {
+    token: OrExternalToken,
+    error: Str,
+    calls: i64,
+    seen: Vec<Str>,
+}
+
+struct OrCacheEntry {
+    scope: Str,
+    token: OrExternalToken,
+}
+
+struct OrExternalProvider {
+    method_id: Str,
+    fetch: OrFetchScript,
+    cache: Vec<OrCacheEntry>,
+}
+
+struct OrExtResult {
+    ok: bool,
+    error: Str,
+    token: OrExternalToken,
+}
+
+fn or_metadata_has(metadata: &Vec<JsonTField>, key: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(metadata) {
+        if str_equal(metadata[i].key, key) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn or_external_token(provider: &OrExternalProvider, scope: Str, now_ms: i64, has_metadata: bool, metadata: &Vec<JsonTField>) -> OrExtResult {
+    let i: i64 = 0;
+    let cached: OrExternalToken = OrExternalToken { token: str_empty(), expires: 0 };
+    let have_cached: bool = false;
+    while i < len(provider.cache) {
+        if str_equal(provider.cache[i].scope, scope) {
+            cached = provider.cache[i].token;
+            have_cached = true;
+        };
+        i = i + 1;
+    }
+    if have_cached && cached.expires - now_ms > 300000 {
+        return OrExtResult { ok: true, error: str_empty(), token: cached };
+    };
+    provider.fetch.calls = provider.fetch.calls + 1;
+    if has_metadata {
+        provider.fetch.seen.push(json_t_to_string(JsonT::JObject(metadata)));
+    } else {
+        provider.fetch.seen.push(or_s("-"));
+    };
+    if has_metadata && or_metadata_has(metadata, or_s("fail")) {
+        return OrExtResult { ok: false, error: provider.fetch.error, token: cached };
+    };
+    let token: OrExternalToken = provider.fetch.token;
+    if token.expires <= 0 {
+        return OrExtResult { ok: false, error: or_s("external provider returned an invalid token expiration"), token: cached };
+    };
+    let replaced: bool = false;
+    let j: i64 = 0;
+    while j < len(provider.cache) {
+        if str_equal(provider.cache[j].scope, scope) {
+            provider.cache[j].token = token;
+            replaced = true;
+        };
+        j = j + 1;
+    }
+    if !replaced {
+        provider.cache.push(OrCacheEntry { scope: scope, token: token });
+    };
+    return OrExtResult { ok: true, error: str_empty(), token: token };
+}
+
+// ---- connection.resolve ----
+
+struct OrResolveResult {
+    ok: bool,
+    error: Str,
+    has_value: bool,
+    value: OrCredValue,
+}
+
+fn or_resolve(store: &OrStore, io: &OrRefreshIo, lock_dir: Option<Str>, id: Str, has_impl: bool) -> OrResolveResult {
+    let entry: OrEntry = OrEntry { id: str_empty(), integration_id: str_empty(), label: str_empty(), active: false, value: or_key(str_empty(), false, Vec::new()) };
+    match or_get(store, id) {
+        None => { return OrResolveResult { ok: true, error: str_empty(), has_value: false, value: or_key(str_empty(), false, Vec::new()) }; },
+        Some(e) => { entry = e; }
+    }
+    if entry.value.kind != 1 {
+        return OrResolveResult { ok: true, error: str_empty(), has_value: true, value: or_value_copy(&entry.value) };
+    };
+    let now: i64 = or_now_next(&io.now);
+    if has_impl && or_expiring(now, &entry.value) {
+        return or_resolve_refresh(store, io, lock_dir, id);
+    };
+    return OrResolveResult { ok: true, error: str_empty(), has_value: true, value: or_value_copy(&entry.value) };
+}
+
+fn or_resolve_refresh(store: &OrStore, io: &OrRefreshIo, lock_dir: Option<Str>, id: Str) -> OrResolveResult {
+    let saved_stale: OrStale = io.stale;
+    io.stale = OrStale { kind: 0, margin: 300000, access_eq: str_empty() };
+    let saved_real: bool = io.now.real;
+    io.now.real = true;
+    let r: OrRefreshResult = or_refresh(store, io, lock_dir, 30000, id, false);
+    io.now.real = saved_real;
+    io.stale = saved_stale;
+    if !r.ok {
+        return OrResolveResult { ok: false, error: r.error, has_value: false, value: or_key(str_empty(), false, Vec::new()) };
+    };
+    let result: OrResolveResult = OrResolveResult { ok: true, error: str_empty(), has_value: false, value: or_key(str_empty(), false, Vec::new()) };
+    match or_outcome_value(&r.outcome) {
+        Some(v) => { result.has_value = true; result.value = v; },
+        None => {}
+    }
+    return result;
+}
