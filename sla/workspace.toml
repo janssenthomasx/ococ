@@ -235,4 +235,5 @@ members = [
   "stats_debug",
   "media_limit",
   "agent",
+  "instructions",
 ]

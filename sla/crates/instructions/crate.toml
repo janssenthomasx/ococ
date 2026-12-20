@@ -1,0 +1,2 @@
+name = "instructions"
+entry = "src/instructions.sla"
