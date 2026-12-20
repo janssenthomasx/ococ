@@ -1,0 +1,2296 @@
+// tool_task: the subagent, question and todowrite tools,
+// mirroring lib/tool_task.ml (opencode tool/plugin/subagent.ts,
+// question.ts, todo.ts).
+//
+// Host surface modeling (TODO G177): Agent/Permission/Session/
+// Session_store/Message are mirrored locally until those crates
+// land (agent and session_store are in flight in other batches);
+// the Permission wildcard matcher is reproduced from
+// lib/permission.ml (code_units/fold_unit/match_tokens, " *"
+// suffix rule, explicit_actions quirk). platform_ignores_case is
+// pinned false (Linux differential host; the macOS /System check
+// is not modeled). Session ids, message ids and the session clock
+// are deterministic counters in the store (ses_stub_N / msg_N /
+// now_ms from 1001), matching the oracle stubs. execute callbacks
+// (authorize/resolve_model/is_running/admit/switch/create_child)
+// and the question ask callback are scripted descriptors
+// (TtExecScript / TtQFormState); their observable calls are
+// recorded as log lines in the result. Question.Cancelled (a
+// raised exception in the original) surfaces as result kind 2
+// (TODO G178).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../model_ref/src/model_ref.sla"
+@import "../../generation/src/generation.sla"
+
+fn tt_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn tt_int_to_str(n: i64) -> Str {
+    if n == 0 {
+        return tt_s("0");
+    };
+    let neg: bool = n < 0;
+    let v: i64 = n;
+    if neg {
+        v = 0 - v;
+    };
+    let digits: Vec<u8> = Vec::new();
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg {
+        out.push(45);
+    };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tt_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = tt_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 {
+            out = str_cat(out, sep);
+        };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tt_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn tt_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len {
+        return false;
+    };
+    return str_equal(tt_sub(s, 0, prefix.len as i64), prefix);
+}
+
+// ---------- shared types ----------
+
+struct TtPermRequest {
+    action: Str,
+    resources: Vec<Str>,
+    has_save: bool,
+    save: Vec<Str>,
+}
+
+struct TtFailure {
+    message: Str,
+    type_: Str,
+}
+
+fn tt_failure(message: Str) -> TtFailure {
+    return TtFailure { message: message, type_: tt_s("tool.execution") };
+}
+
+fn tt_failure_typed(message: Str, type_: Str) -> TtFailure {
+    return TtFailure { message: message, type_: type_ };
+}
+
+fn tt_unknown_failure(message: Str) -> TtFailure {
+    return TtFailure { message: message, type_: tt_s("unknown") };
+}
+
+struct TtIssue {
+    path: Str,
+    message: Str,
+}
+
+struct TtStrResult {
+    ok: bool,
+    value: Str,
+    error: Str,
+}
+
+struct TtOptStrResult {
+    ok: bool,
+    has: bool,
+    value: Str,
+    error: Str,
+}
+
+// ---------- Json helpers (JsonT/JsonM face) ----------
+
+fn tt_json_find(j: &JsonT, name: Str) -> Option<JsonT> {
+    match j {
+        JsonT::JObject(fields) => {
+            let i: i64 = 0;
+            while i < len(fields) {
+                if str_equal(fields[i].key, name) {
+                    return Some(json_t_clone(&fields[i].value));
+                };
+                i = i + 1;
+            }
+            return None;
+        },
+        _ => { return None; },
+    }
+    return None;
+}
+
+fn tt_assoc(fields: &Vec<JsonTField>, name: Str) -> Option<JsonT> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) {
+            return Some(json_t_clone(&fields[i].value));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+// Json.as_int: float_of_string_opt then integer + |f| < 2^53.
+fn tt_as_int(j: &JsonT) -> Option<i64> {
+    match j {
+        JsonT::JNumber(raw) => {
+            let p: GnParse = gn_float_bits_of_string(raw);
+            if p.ok == false {
+                return None;
+            };
+            let bits: u64 = p.bits;
+            let sign: u64 = (bits >> 63) & 1;
+            let exp: i64 = ((bits >> 52) & 2047) as i64;
+            let frac: u64 = bits & 4503599627370495;
+            if exp == 2047 {
+                return None;
+            };
+            if exp == 0 {
+                if frac == 0 {
+                    return Some(0);
+                };
+                return None;
+            };
+            let e: i64 = exp - 1023;
+            let mant: u64 = frac | 4503599627370496;
+            let mag: u64 = 0;
+            if e >= 52 {
+                if e > 52 {
+                    return None;
+                };
+                mag = mant;
+            } else if e < 0 {
+                return None;
+            } else {
+                let shift: i64 = 52 - e;
+                let mask: u64 = (1 << shift) - 1;
+                if (mant & mask) != 0 {
+                    return None;
+                };
+                mag = mant >> shift;
+            };
+            if sign == 1 {
+                return Some(0 - (mag as i64));
+            };
+            return Some(mag as i64);
+        },
+        _ => { return None; },
+    }
+    return None;
+}
+
+fn tt_string_field(name: Str, j: &JsonT) -> TtStrResult {
+    let v: Option<JsonT> = tt_json_find(j, name);
+    match v {
+        Option::Some(x) => {
+            match x {
+                JsonT::JString(s) => {
+                    return TtStrResult { ok: true, value: s, error: tt_s("") };
+                },
+                _ => {
+                    return TtStrResult { ok: false, value: tt_s(""), error: str_cat(name, tt_s(" must be a string")) };
+                },
+            }
+        },
+        Option::None => {
+            return TtStrResult { ok: false, value: tt_s(""), error: str_cat(name, tt_s(" is required")) };
+        },
+    }
+    return TtStrResult { ok: false, value: tt_s(""), error: tt_s("") };
+}
+
+fn tt_optional_string_field(name: Str, j: &JsonT) -> TtOptStrResult {
+    let v: Option<JsonT> = tt_json_find(j, name);
+    match v {
+        Option::Some(x) => {
+            match x {
+                JsonT::JString(s) => {
+                    return TtOptStrResult { ok: true, has: true, value: s, error: tt_s("") };
+                },
+                _ => {
+                    return TtOptStrResult { ok: false, has: false, value: tt_s(""), error: str_cat(name, tt_s(" must be a string")) };
+                },
+            }
+        },
+        Option::None => {
+            return TtOptStrResult { ok: true, has: false, value: tt_s(""), error: tt_s("") };
+        },
+    }
+    return TtOptStrResult { ok: false, has: false, value: tt_s(""), error: tt_s("") };
+}
+
+fn tt_validate_string(issues: &Vec<TtIssue>, fields: &Vec<JsonTField>, path: Str, name: Str) -> Option<Str> {
+    let v: Option<JsonT> = tt_assoc(&fields, name);
+    match v {
+        Option::Some(x) => {
+            match x {
+                JsonT::JString(s) => { return Some(s); },
+                _ => {
+                    issues.push(TtIssue { path: path, message: tt_s("Expected string") });
+                    return None;
+                },
+            }
+        },
+        Option::None => {
+            issues.push(TtIssue { path: path, message: tt_s("Missing key") });
+            return None;
+        },
+    }
+    return None;
+}
+
+fn tt_validate_optional_string(issues: &Vec<TtIssue>, fields: &Vec<JsonTField>, path: Str, name: Str) -> Option<Str> {
+    let v: Option<JsonT> = tt_assoc(&fields, name);
+    match v {
+        Option::Some(x) => {
+            match x {
+                JsonT::JString(s) => { return Some(s); },
+                _ => {
+                    issues.push(TtIssue { path: path, message: tt_s("Expected string") });
+                    return None;
+                },
+            }
+        },
+        Option::None => { return None; },
+    }
+    return None;
+}
+
+fn tt_first_issue_error(issues: &Vec<TtIssue>) -> Str {
+    if len(issues) == 0 {
+        return tt_s("invalid input");
+    };
+    return str_cat(str_cat(issues[0].path, tt_s(": ")), issues[0].message);
+}
+
+// ---------- Permission mirror (TODO G177) ----------
+
+// effect: 0 allow, 1 deny, 2 ask
+struct TtRule {
+    action: Str,
+    resource: Str,
+    effect: i64,
+}
+
+fn tt_normalize_slashes(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 92 {
+            out.push(47);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tt_cont(s: Str, i: i64) -> i64 {
+    if i < s.len as i64 {
+        let c: i64 = str_byte(s, i as u64);
+        if c >= 128 && c < 192 {
+            return c & 63;
+        };
+    };
+    return 0 - 1;
+}
+
+fn tt_code_units(s: Str) -> Vec<i64> {
+    let units: Vec<i64> = Vec::new();
+    let len_s: i64 = s.len as i64;
+    let i: i64 = 0;
+    while i < len_s {
+        let c: i64 = str_byte(s, i as u64);
+        if c < 128 {
+            units.push(c);
+            i = i + 1;
+        } else if c >= 194 && c < 224 {
+            let a: i64 = tt_cont(s, i + 1);
+            if a >= 0 {
+                units.push(((c & 31) << 6) | a);
+                i = i + 2;
+            } else {
+                units.push(1114112 + c);
+                i = i + 1;
+            };
+        } else if c >= 224 && c < 240 {
+            let a: i64 = tt_cont(s, i + 1);
+            let b: i64 = tt_cont(s, i + 2);
+            if a >= 0 && b >= 0 {
+                units.push(((c & 15) << 12) | (a << 6) | b);
+                i = i + 3;
+            } else {
+                units.push(1114112 + c);
+                i = i + 1;
+            };
+        } else if c >= 240 && c < 245 {
+            let a: i64 = tt_cont(s, i + 1);
+            let b: i64 = tt_cont(s, i + 2);
+            let d: i64 = tt_cont(s, i + 3);
+            if a >= 0 && b >= 0 && d >= 0 {
+                units.push(((c & 7) << 18) | (a << 12) | (b << 6) | d);
+                i = i + 4;
+            } else {
+                units.push(1114112 + c);
+                i = i + 1;
+            };
+        } else {
+            units.push(1114112 + c);
+            i = i + 1;
+        };
+    }
+    return units;
+}
+
+fn tt_fold_unit(u: i64) -> i64 {
+    if u >= 65 && u <= 90 {
+        return u + 32;
+    };
+    if u >= 192 && u <= 222 && u != 215 {
+        return u + 32;
+    };
+    if u >= 913 && u <= 929 {
+        return u + 32;
+    };
+    if u >= 931 && u <= 939 {
+        return u + 32;
+    };
+    if u >= 1040 && u <= 1071 {
+        return u + 32;
+    };
+    if u == 8490 {
+        return 107;
+    };
+    if u == 376 {
+        return 255;
+    };
+    if u == 383 {
+        return 115;
+    };
+    return u;
+}
+
+// token kind: 0 lit, 1 star, 2 quest
+struct TtToken {
+    kind: i64,
+    lit: i64,
+}
+
+fn tt_tokens_of_pattern(pattern: Str) -> Vec<TtToken> {
+    let units: Vec<i64> = tt_code_units(pattern);
+    let out: Vec<TtToken> = Vec::new();
+    let i: i64 = 0;
+    while i < len(units) {
+        if units[i] == 42 {
+            out.push(TtToken { kind: 1, lit: 0 });
+        } else if units[i] == 63 {
+            out.push(TtToken { kind: 2, lit: 0 });
+        } else {
+            out.push(TtToken { kind: 0, lit: units[i] });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tt_match_tokens(tokens: &Vec<TtToken>, input: &Vec<i64>, ignore_case: bool) -> bool {
+    let n: i64 = len(input);
+    let prev: Vec<bool> = Vec::new();
+    let j: i64 = 0;
+    while j <= n {
+        prev.push(j == 0);
+        j = j + 1;
+    }
+    let ti: i64 = 0;
+    while ti < len(tokens) {
+        let cur: Vec<bool> = Vec::new();
+        j = 0;
+        while j <= n {
+            cur.push(false);
+            j = j + 1;
+        }
+        if tokens[ti].kind == 1 {
+            cur[0] = prev[0];
+            j = 1;
+            while j <= n {
+                cur[j] = prev[j] || cur[j - 1];
+                j = j + 1;
+            }
+        } else if tokens[ti].kind == 2 {
+            j = 1;
+            while j <= n {
+                cur[j] = prev[j - 1];
+                j = j + 1;
+            }
+        } else {
+            let c: i64 = tokens[ti].lit;
+            if ignore_case {
+                c = tt_fold_unit(c);
+            };
+            j = 1;
+            while j <= n {
+                let d: i64 = input[j - 1];
+                if ignore_case {
+                    d = tt_fold_unit(d);
+                };
+                cur[j] = prev[j - 1] && c == d;
+                j = j + 1;
+            }
+        };
+        j = 0;
+        while j <= n {
+            prev[j] = cur[j];
+            j = j + 1;
+        }
+        ti = ti + 1;
+    }
+    return prev[n];
+}
+
+fn tt_wildcard_match(input: Str, pattern: Str, ignore_case: bool) -> bool {
+    let units: Vec<i64> = tt_code_units(tt_normalize_slashes(input));
+    let pat: Str = tt_normalize_slashes(pattern);
+    let plen: i64 = pat.len as i64;
+    if plen >= 2 && str_byte(pat, (plen - 2) as u64) == 32 && str_byte(pat, (plen - 1) as u64) == 42 {
+        let prefix: Str = tt_sub(pat, 0, plen - 2);
+        let toks: Vec<TtToken> = tt_tokens_of_pattern(prefix);
+        if tt_match_tokens(&toks, &units, ignore_case) {
+            return true;
+        };
+        toks.push(TtToken { kind: 0, lit: 32 });
+        toks.push(TtToken { kind: 1, lit: 0 });
+        return tt_match_tokens(&toks, &units, ignore_case);
+    };
+    let toks: Vec<TtToken> = tt_tokens_of_pattern(pat);
+    return tt_match_tokens(&toks, &units, ignore_case);
+}
+
+fn tt_is_windows_rest(s: Str) -> bool {
+    let len_s: i64 = s.len as i64;
+    if len_s >= 3 {
+        let b0: i64 = str_byte(s, 0);
+        let alpha: bool = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122);
+        if alpha && str_byte(s, 1) == 58 && (str_byte(s, 2) == 47 || str_byte(s, 2) == 92) {
+            return true;
+        };
+    };
+    if len_s >= 2 && str_byte(s, 0) == 47 && str_byte(s, 1) == 47 {
+        return true;
+    };
+    if len_s >= 2 && str_byte(s, 0) == 92 && str_byte(s, 1) == 92 {
+        return true;
+    };
+    return false;
+}
+
+fn tt_is_workspace_id(s: Str) -> bool {
+    if s.len as i64 <= 4 {
+        return false;
+    };
+    if str_equal(tt_sub(s, 0, 4), tt_s("wrk_")) == false {
+        return false;
+    };
+    let i: i64 = 4;
+    while i < s.len as i64 {
+        let c: i64 = str_byte(s, i as u64);
+        let ok: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 45;
+        if ok == false {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tt_is_machine_name(s: Str) -> bool {
+    let len_s: i64 = s.len as i64;
+    if len_s < 2 || len_s > 63 {
+        return false;
+    };
+    if str_equal(s, tt_s("local")) {
+        return false;
+    };
+    let b0: i64 = str_byte(s, 0);
+    if b0 < 97 || b0 > 122 {
+        return false;
+    };
+    let i: i64 = 0;
+    while i < len_s {
+        let c: i64 = str_byte(s, i as u64);
+        let ok: bool = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45;
+        if ok == false {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tt_is_machine_rest(s: Str) -> bool {
+    if str_equal(s, tt_s("*")) {
+        return true;
+    };
+    let len_s: i64 = s.len as i64;
+    if len_s >= 1 && str_byte(s, 0) == 126 {
+        return true;
+    };
+    if len_s >= 1 && str_byte(s, 0) == 92 {
+        return true;
+    };
+    if len_s >= 1 && str_byte(s, 0) == 47 && (len_s == 1 || str_byte(s, 1) != 47) {
+        return true;
+    };
+    if len_s >= 3 {
+        let b0: i64 = str_byte(s, 0);
+        let alpha: bool = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122);
+        if alpha && str_byte(s, 1) == 58 && (str_byte(s, 2) == 47 || str_byte(s, 2) == 92) {
+            return true;
+        };
+    };
+    return false;
+}
+
+fn tt_ignores_case(action: Str, resource: Str) -> bool {
+    let is_path: bool = str_equal(action, tt_s("external_directory")) || str_equal(action, tt_s("read")) || str_equal(action, tt_s("edit"));
+    if is_path == false {
+        return false;
+    };
+    if tt_is_windows_rest(resource) {
+        return true;
+    };
+    let colon: i64 = str_find_byte(resource, 0, 58);
+    if colon > 1 {
+        let prefix: Str = tt_sub(resource, 0, colon);
+        let rest: Str = tt_sub(resource, colon + 1, resource.len as i64 - colon - 1);
+        let known: bool = str_equal(prefix, tt_s("local")) || tt_is_machine_name(prefix) || tt_is_workspace_id(prefix);
+        if known && tt_is_windows_rest(rest) {
+            return true;
+        };
+        if tt_is_workspace_id(prefix) {
+            return false;
+        };
+        return false;
+    };
+    return false;
+}
+
+fn tt_matches_action(rule: &TtRule, action: Str) -> bool {
+    if rule.effect == 0 && str_equal(rule.action, action) == false && str_equal(action, tt_s("artifact_publish")) {
+        return false;
+    };
+    return tt_wildcard_match(action, rule.action, false);
+}
+
+// Permission.evaluate over Rules (from_rules): last match wins,
+// no match -> Ask.
+fn tt_evaluate(rules: &Vec<TtRule>, action: Str, resource: Str) -> i64 {
+    let ignore_case: bool = tt_ignores_case(action, resource);
+    let found: i64 = 2;
+    let i: i64 = 0;
+    while i < len(rules) {
+        if tt_matches_action(&rules[i], action) && tt_wildcard_match(resource, rules[i].resource, ignore_case) {
+            found = rules[i].effect;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+// ---------- Agent mirror (TODO G177) ----------
+
+// mode: 0 subagent, 1 primary, 2 all
+struct TtAgent {
+    id: Str,
+    name: Str,
+    model: Option<ModelRef>,
+    description: Option<Str>,
+    mode: i64,
+    hidden: bool,
+    permissions: Vec<TtRule>,
+}
+
+struct TtRegistry {
+    agents: Vec<TtAgent>,
+    default: Option<Str>,
+}
+
+fn tt_agent_get(reg: &TtRegistry, id: Str) -> Option<i64> {
+    let i: i64 = 0;
+    while i < len(reg.agents) {
+        if str_equal(reg.agents[i].id, id) {
+            return Some(i);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tt_agent_selectable(reg: &TtRegistry, idx: Option<i64>) -> Option<i64> {
+    match idx {
+        Option::Some(i) => {
+            if reg.agents[i].mode != 0 && reg.agents[i].hidden == false {
+                return Some(i);
+            };
+            return None;
+        },
+        Option::None => { return None; },
+    }
+    return None;
+}
+
+fn tt_agent_selected_default(reg: &TtRegistry) -> Option<i64> {
+    match reg.default {
+        Option::Some(id) => {
+            let found: Option<i64> = tt_agent_selectable(reg, tt_agent_get(reg, id));
+            match found {
+                Option::Some(i) => { return Some(i); },
+                Option::None => { },
+            }
+        },
+        Option::None => { },
+    }
+    let found2: Option<i64> = tt_agent_selectable(reg, tt_agent_get(reg, tt_s("build")));
+    match found2 {
+        Option::Some(i) => { return Some(i); },
+        Option::None => { },
+    }
+    let i: i64 = 0;
+    while i < len(reg.agents) {
+        if reg.agents[i].mode != 0 && reg.agents[i].hidden == false {
+            return Some(i);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+// Agent.list as agent indices (selected default first).
+fn tt_agent_list(reg: &TtRegistry) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let sel: Option<i64> = tt_agent_selected_default(reg);
+    match sel {
+        Option::Some(si) => {
+            out.push(si);
+            let i: i64 = 0;
+            while i < len(reg.agents) {
+                if str_equal(reg.agents[i].id, reg.agents[si].id) == false {
+                    out.push(i);
+                };
+                i = i + 1;
+            }
+        },
+        Option::None => {
+            let i: i64 = 0;
+            while i < len(reg.agents) {
+                out.push(i);
+                i = i + 1;
+            }
+        },
+    }
+    return out;
+}
+
+// ---------- Session / Session_store / Message mirrors (TODO G177) ----------
+
+struct TtModelRef {
+    id: Str,
+    provider_id: Str,
+    variant: Option<Str>,
+}
+
+struct TtMessage {
+    id: Str,
+    text: Str,
+}
+
+struct TtSession {
+    id: Str,
+    parent_id: Option<Str>,
+    agent: Option<Str>,
+    model: Option<TtModelRef>,
+    title: Option<Str>,
+    time_created: i64,
+    time_updated: i64,
+    messages: Vec<TtMessage>,
+}
+
+struct TtStore {
+    sessions: Vec<TtSession>,
+    next_ses: i64,
+    next_msg: i64,
+    clock: i64,
+}
+
+fn tt_store_new() -> TtStore {
+    return TtStore { sessions: Vec::new(), next_ses: 0, next_msg: 0, clock: 1000 };
+}
+
+fn tt_now_ms(store: &TtStore) -> i64 {
+    store.clock = store.clock + 1;
+    return store.clock;
+}
+
+fn tt_create_session_id(store: &TtStore) -> Str {
+    store.next_ses = store.next_ses + 1;
+    return str_cat(tt_s("ses_stub_"), tt_int_to_str(store.next_ses));
+}
+
+fn tt_create_msg_id(store: &TtStore) -> Str {
+    store.next_msg = store.next_msg + 1;
+    return str_cat(tt_s("msg_"), tt_int_to_str(store.next_msg));
+}
+
+fn tt_session_create(store: &TtStore, id: Str, parent_id: Option<Str>, agent: Option<Str>, model: Option<TtModelRef>, title: Option<Str>) -> TtSession {
+    let now: i64 = tt_now_ms(store);
+    return TtSession {
+        id: id,
+        parent_id: parent_id,
+        agent: agent,
+        model: model,
+        title: title,
+        time_created: now,
+        time_updated: now,
+        messages: Vec::new(),
+    };
+}
+
+fn tt_store_get(store: &TtStore, id: Str) -> Option<i64> {
+    let i: i64 = 0;
+    while i < len(store.sessions) {
+        if str_equal(store.sessions[i].id, id) {
+            return Some(i);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tt_store_put(store: &TtStore, session: TtSession) -> i64 {
+    let existing: Option<i64> = tt_store_get(store, session.id);
+    match existing {
+        Option::Some(i) => {
+            store.sessions[i] = session;
+            return i;
+        },
+        Option::None => {
+            store.sessions.push(session);
+            return len(store.sessions) - 1;
+        },
+    }
+    return 0 - 1;
+}
+
+struct TtStoreCreateResult {
+    ok: bool,
+    index: i64,
+    not_found: Str,
+}
+
+fn tt_store_create(store: &TtStore, id: Option<Str>, parent_id: Option<Str>, agent: Option<Str>, model: Option<TtModelRef>, title: Option<Str>) -> TtStoreCreateResult {
+    let session_id: Str = tt_s("");
+    match id {
+        Option::Some(x) => { session_id = x; },
+        Option::None => { session_id = tt_create_session_id(store); },
+    }
+    let existing: Option<i64> = tt_store_get(store, session_id);
+    match existing {
+        Option::Some(i) => {
+            return TtStoreCreateResult { ok: true, index: i, not_found: tt_s("") };
+        },
+        Option::None => { },
+    }
+    match parent_id {
+        Option::Some(pid) => {
+            let parent: Option<i64> = tt_store_get(store, pid);
+            match parent {
+                Option::Some(_) => { },
+                Option::None => {
+                    return TtStoreCreateResult { ok: false, index: 0 - 1, not_found: pid };
+                },
+            }
+        },
+        Option::None => { },
+    }
+    let session: TtSession = tt_session_create(store, session_id, parent_id, agent, model, title);
+    let idx: i64 = tt_store_put(store, session);
+    return TtStoreCreateResult { ok: true, index: idx, not_found: tt_s("") };
+}
+
+fn tt_touch(store: &TtStore, idx: i64) {
+    store.sessions[idx].time_updated = tt_now_ms(store);
+}
+
+fn tt_add_message(store: &TtStore, idx: i64, msg: TtMessage) {
+    let found: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(store.sessions[idx].messages) {
+        if str_equal(store.sessions[idx].messages[i].id, msg.id) {
+            found = i;
+        };
+        i = i + 1;
+    }
+    if found >= 0 {
+        store.sessions[idx].messages[found] = msg;
+    } else {
+        store.sessions[idx].messages.push(msg);
+    };
+    tt_touch(store, idx);
+}
+
+fn tt_append_message(store: &TtStore, session_id: Str, msg: TtMessage) -> bool {
+    let idx: Option<i64> = tt_store_get(store, session_id);
+    match idx {
+        Option::Some(i) => {
+            tt_add_message(store, i, msg);
+            return true;
+        },
+        Option::None => { return false; },
+    }
+    return false;
+}
+
+fn tt_user_message(store: &TtStore, text: Str) -> TtMessage {
+    return TtMessage { id: tt_create_msg_id(store), text: text };
+}
+
+// ---------- subagent ----------
+
+fn tt_sub_name() -> Str {
+    return tt_s("subagent");
+}
+
+fn tt_sub_id() -> Str {
+    return tt_s("opencode.tool.subagent");
+}
+
+fn tt_sub_depth_limit(exp: &JsonT) -> i64 {
+    match exp {
+        JsonT::JObject(fields) => {
+            let v: Option<JsonT> = tt_assoc(&fields, tt_s("subagent_depth"));
+            match v {
+                Option::Some(x) => {
+                    let n: Option<i64> = tt_as_int(&x);
+                    match n {
+                        Option::Some(limit) => {
+                            if limit >= 0 {
+                                return limit;
+                            };
+                            return 2;
+                        },
+                        Option::None => { return 2; },
+                    }
+                },
+                Option::None => { return 2; },
+            }
+        },
+        _ => { return 2; },
+    }
+    return 2;
+}
+
+struct TtSubInput {
+    agent: Str,
+    description: Str,
+    prompt: Str,
+    model: Option<Str>,
+    session_id: Option<Str>,
+}
+
+struct TtSubOutput {
+    session_id: Str,
+    status: Str,
+    output: Str,
+}
+
+fn tt_sub_description(wait: bool, join: bool) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(tt_s("Spawns an agent in a child session to work on the specified task."));
+    if join {
+        parts.push(tt_s("Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind=\"subagent\">` message when the child goes idle."));
+    } else {
+        parts.push(tt_s("Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind=\"subagent\">` message each time the child goes idle, including after later work."));
+    };
+    if wait {
+        parts.push(tt_s("Keep working on non-overlapping tasks, or call `wait` when you have nothing else to do. Do not sleep, poll, or proactively check on the child's progress."));
+    } else {
+        parts.push(tt_s("Keep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress."));
+    };
+    parts.push(tt_s("New child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID."));
+    parts.push(tt_s("Pass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run."));
+    return tt_join(&parts, tt_s("\n"));
+}
+
+fn tt_sub_background_result(wait: bool, join: bool, session_id: Str) -> TtSubOutput {
+    let parts: Vec<Str> = Vec::new();
+    if join {
+        parts.push(str_cat(str_cat(tt_s("The subagent is working in the background (sessionID: "), session_id), tt_s("). You will receive a <background-result kind=\"subagent\"> message when it goes idle.")));
+    } else {
+        parts.push(str_cat(str_cat(tt_s("The subagent is working in the background (sessionID: "), session_id), tt_s("). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.")));
+    };
+    parts.push(tt_s("DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work."));
+    if wait {
+        parts.push(tt_s("Keep working on other tasks, or call `wait` when you have nothing else to do."));
+    } else {
+        parts.push(tt_s("Work on non-overlapping tasks, or briefly tell the user what you launched and end your response."));
+    };
+    parts.push(tt_s("To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID."));
+    return TtSubOutput { session_id: session_id, status: tt_s("running"), output: tt_join(&parts, tt_s("\n")) };
+}
+
+fn tt_sub_normalize(input: &TtSubInput) -> TtSubInput {
+    let model: Option<Str> = input.model;
+    match model {
+        Option::Some(m) => {
+            if m.len == 0 {
+                model = None;
+            };
+        },
+        Option::None => { },
+    }
+    let sid: Option<Str> = input.session_id;
+    match sid {
+        Option::Some(m) => {
+            if m.len == 0 {
+                sid = None;
+            };
+        },
+        Option::None => { },
+    }
+    return TtSubInput { agent: input.agent, description: input.description, prompt: input.prompt, model: model, session_id: sid };
+}
+
+struct TtSubValidateResult {
+    ok: bool,
+    input: TtSubInput,
+    issues: Vec<TtIssue>,
+}
+
+fn tt_sub_empty_input() -> TtSubInput {
+    return TtSubInput { agent: tt_s(""), description: tt_s(""), prompt: tt_s(""), model: None, session_id: None };
+}
+
+fn tt_sub_validate(j: &JsonT) -> TtSubValidateResult {
+    match j {
+        JsonT::JObject(fields) => {
+            let issues: Vec<TtIssue> = Vec::new();
+            let agent: Option<Str> = tt_validate_string(&issues, &fields, tt_s("agent"), tt_s("agent"));
+            let description: Option<Str> = tt_validate_string(&issues, &fields, tt_s("description"), tt_s("description"));
+            let prompt: Option<Str> = tt_validate_string(&issues, &fields, tt_s("prompt"), tt_s("prompt"));
+            let model: Option<Str> = tt_validate_optional_string(&issues, &fields, tt_s("model"), tt_s("model"));
+            match model {
+                Option::Some(m) => {
+                    if m.len == 0 {
+                        model = None;
+                    };
+                },
+                Option::None => { },
+            }
+            let session_id: Option<Str> = tt_validate_optional_string(&issues, &fields, tt_s("sessionID"), tt_s("sessionID"));
+            match session_id {
+                Option::Some(id) => {
+                    if id.len == 0 {
+                        session_id = None;
+                    } else if tt_starts_with(id, tt_s("ses")) == false {
+                        issues.push(TtIssue { path: tt_s("sessionID"), message: tt_s("Expected a string starting with \"ses\"") });
+                        session_id = None;
+                    };
+                },
+                Option::None => { },
+            }
+            if len(issues) == 0 {
+                match agent {
+                    Option::Some(a) => {
+                        match description {
+                            Option::Some(d) => {
+                                match prompt {
+                                    Option::Some(p) => {
+                                        return TtSubValidateResult { ok: true, input: TtSubInput { agent: a, description: d, prompt: p, model: model, session_id: session_id }, issues: issues };
+                                    },
+                                    Option::None => { },
+                                }
+                            },
+                            Option::None => { },
+                        }
+                    },
+                    Option::None => { },
+                }
+            };
+            return TtSubValidateResult { ok: false, input: tt_sub_empty_input(), issues: issues };
+        },
+        _ => {
+            let issues: Vec<TtIssue> = Vec::new();
+            issues.push(TtIssue { path: tt_s("root"), message: tt_s("Expected an object") });
+            return TtSubValidateResult { ok: false, input: tt_sub_empty_input(), issues: issues };
+        },
+    }
+    let issues: Vec<TtIssue> = Vec::new();
+    return TtSubValidateResult { ok: false, input: tt_sub_empty_input(), issues: issues };
+}
+
+struct TtSubInputResult {
+    ok: bool,
+    input: TtSubInput,
+    error: Str,
+}
+
+fn tt_sub_input_of_json(j: &JsonT) -> TtSubInputResult {
+    let v: TtSubValidateResult = tt_sub_validate(j);
+    if v.ok {
+        return TtSubInputResult { ok: true, input: v.input, error: tt_s("") };
+    };
+    return TtSubInputResult { ok: false, input: tt_sub_empty_input(), error: tt_first_issue_error(&v.issues) };
+}
+
+fn tt_f_str(fields: &Vec<JsonTField>, key: Str, val: Str) {
+    fields.push(JsonTField { key: key, value: JsonT::JString(val) });
+}
+
+fn tt_sub_output_to_json(output: &TtSubOutput) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    tt_f_str(&fields, tt_s("sessionID"), output.session_id);
+    tt_f_str(&fields, tt_s("status"), output.status);
+    tt_f_str(&fields, tt_s("output"), output.output);
+    return JsonT::JObject(fields);
+}
+
+fn tt_sub_available_description(reg: &TtRegistry, selected: &TtAgent, description: Str) -> Str {
+    let order: Vec<i64> = tt_agent_list(reg);
+    let avail: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(order) {
+        let a: TtAgent = reg.agents[order[i]];
+        if a.mode != 1 && a.hidden == false && tt_evaluate(&selected.permissions, tt_sub_name(), a.id) != 1 {
+            avail.push(order[i]);
+        };
+        i = i + 1;
+    }
+    if len(avail) == 0 {
+        return description;
+    };
+    // stable sort by id (insertion sort on indices)
+    let n: i64 = len(avail);
+    i = 1;
+    while i < n {
+        let key: i64 = avail[i];
+        let j: i64 = i - 1;
+        while j >= 0 && tt_str_compare(reg.agents[avail[j]].id, reg.agents[key].id) > 0 {
+            avail[j + 1] = avail[j];
+            j = j - 1;
+        }
+        avail[j + 1] = key;
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(description);
+    parts.push(tt_s(""));
+    parts.push(tt_s("Available subagents:"));
+    i = 0;
+    while i < len(avail) {
+        let a2: TtAgent = reg.agents[avail[i]];
+        let desc: Str = tt_s("This subagent should only be called when explicitly requested.");
+        match a2.description {
+            Option::Some(d) => { desc = d; },
+            Option::None => { },
+        }
+        parts.push(str_cat(str_cat(tt_s("- "), a2.id), str_cat(tt_s(": "), desc)));
+        i = i + 1;
+    }
+    return tt_join(&parts, tt_s("\n"));
+}
+
+fn tt_str_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = a.len as i64;
+    if b.len as i64 < n {
+        n = b.len as i64;
+    };
+    let i: i64 = 0;
+    while i < n {
+        let x: i64 = str_byte(a, i as u64);
+        let y: i64 = str_byte(b, i as u64);
+        if x != y {
+            return x - y;
+        };
+        i = i + 1;
+    }
+    return (a.len as i64) - (b.len as i64);
+}
+
+fn tt_sub_permission_request(agent: &TtAgent) -> TtPermRequest {
+    let resources: Vec<Str> = Vec::new();
+    resources.push(agent.id);
+    let save: Vec<Str> = Vec::new();
+    save.push(agent.id);
+    return TtPermRequest { action: tt_sub_name(), resources: resources, has_save: true, save: save };
+}
+
+fn tt_sub_depth_reached(store: &TtStore, limit: i64, parent_idx: i64) -> Option<i64> {
+    let depth: i64 = 0;
+    let current: i64 = parent_idx;
+    let done: bool = false;
+    let result: Option<i64> = None;
+    while done == false {
+        if depth >= limit {
+            result = Some(limit);
+            done = true;
+        } else {
+            match store.sessions[current].parent_id {
+                Option::Some(pid) => {
+                    let next: Option<i64> = tt_store_get(store, pid);
+                    match next {
+                        Option::Some(ni) => {
+                            current = ni;
+                            depth = depth + 1;
+                        },
+                        Option::None => { done = true; },
+                    }
+                },
+                Option::None => { done = true; },
+            }
+        };
+    }
+    return result;
+}
+
+fn tt_model_ref_of_agent(r: &ModelRef) -> TtModelRef {
+    return TtModelRef { id: r.model_id, provider_id: r.provider_id, variant: r.variant };
+}
+
+fn tt_sub_inherited_model(session: &TtSession) -> Option<TtModelRef> {
+    match session.model {
+        Option::Some(m) => {
+            if str_equal(m.provider_id, tt_s("openai")) {
+                match m.variant {
+                    Option::Some(v) => {
+                        if str_equal(v, tt_s("persistent")) {
+                            return Some(TtModelRef { id: m.id, provider_id: m.provider_id, variant: None });
+                        };
+                    },
+                    Option::None => { },
+                }
+            };
+            return Some(m);
+        },
+        Option::None => { return None; },
+    }
+    return None;
+}
+
+// ---------- subagent execute ----------
+
+// switch_kind: 0 default, 1 ok, 2 fail
+// create_kind: 0 default, 1 folder-not-found, 2 other, 3 id
+// resolve_kind: 0 default, 1 fail
+struct TtExecScript {
+    authorize_ok: bool,
+    running: Vec<Str>,
+    admit_ok: bool,
+    switch_kind: i64,
+    create_kind: i64,
+    create_msg: Str,
+    create_id: Str,
+    resolve_kind: i64,
+    resolve_msg: Str,
+}
+
+struct TtSubResult {
+    ok: bool,
+    failure: TtFailure,
+    output: TtSubOutput,
+    content: Str,
+    metadata: JsonT,
+    log: Vec<Str>,
+}
+
+fn tt_sub_err(log: Vec<Str>, failure: TtFailure) -> TtSubResult {
+    return TtSubResult {
+        ok: false,
+        failure: failure,
+        output: TtSubOutput { session_id: tt_s(""), status: tt_s(""), output: tt_s("") },
+        content: tt_s(""),
+        metadata: JsonT::JNull,
+        log: log,
+    };
+}
+
+fn tt_dump_str(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34);
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 34 {
+            out.push(92);
+            out.push(34);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if b == 10 {
+            out.push(92);
+            out.push(110);
+        } else if b == 13 {
+            out.push(92);
+            out.push(114);
+        } else if b == 9 {
+            out.push(92);
+            out.push(116);
+        } else if b >= 32 && b < 127 {
+            out.push(b as u8);
+        } else {
+            out.push(92);
+            out.push((48 + (b / 100)) as u8);
+            out.push((48 + ((b / 10) % 10)) as u8);
+            out.push((48 + (b % 10)) as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return str_from_vec(out);
+}
+
+fn tt_dump_opt_str(o: &Option<Str>) -> Str {
+    match o {
+        Option::Some(x) => { return tt_dump_str(x); },
+        Option::None => { return tt_s("~"); },
+    }
+    return tt_s("~");
+}
+
+fn tt_dump_model_opt(m: &Option<TtModelRef>) -> Str {
+    match m {
+        Option::Some(x) => {
+            return str_cat(str_cat(str_cat(x.provider_id, tt_s("/")), x.id), str_cat(tt_s("#"), tt_dump_opt_str(&x.variant)));
+        },
+        Option::None => { return tt_s("~"); },
+    }
+    return tt_s("~");
+}
+
+fn tt_log_permreq(log: &Vec<Str>, req: &TtPermRequest) {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(req.resources) {
+        parts.push(tt_dump_str(req.resources[i]));
+        i = i + 1;
+    }
+    let save: Str = tt_s("~");
+    if req.has_save {
+        let sparts: Vec<Str> = Vec::new();
+        i = 0;
+        while i < len(req.save) {
+            sparts.push(tt_dump_str(req.save[i]));
+            i = i + 1;
+        }
+        save = str_cat(tt_s("["), str_cat(tt_join(&sparts, tt_s(",")), tt_s("]")));
+    };
+    log.push(str_cat(str_cat(str_cat(str_cat(tt_s("permreq action="), req.action), str_cat(tt_s(" resources=["), tt_join(&parts, tt_s(",")))), tt_s("] save=")), save));
+}
+
+struct TtSubCheck {
+    proceed: bool,
+    parent_idx: i64,
+    ai: i64,
+    failure: TtFailure,
+}
+
+fn tt_sub_check(store: &TtStore, agents: &TtRegistry, parent_session_id: Str, depth_limit: i64, input: &TtSubInput) -> TtSubCheck {
+    let parent: Option<i64> = tt_store_get(store, parent_session_id);
+    match parent {
+        Option::None => {
+            return TtSubCheck { proceed: false, parent_idx: 0 - 1, ai: 0 - 1, failure: tt_failure(str_cat(tt_s("Parent session not found: "), parent_session_id)) };
+        },
+        Option::Some(parent_idx) => {
+            let reached: Option<i64> = tt_sub_depth_reached(store, depth_limit, parent_idx);
+            match reached {
+                Option::Some(limit) => {
+                    return TtSubCheck { proceed: false, parent_idx: parent_idx, ai: 0 - 1, failure: tt_failure(str_cat(str_cat(tt_s("Subagent depth limit reached ("), tt_int_to_str(limit)), tt_s("). Increase \"experimental.subagent_depth\" to allow nested subagents."))) };
+                },
+                Option::None => { },
+            }
+            let agent_idx: Option<i64> = tt_agent_get(agents, input.agent);
+            match agent_idx {
+                Option::None => {
+                    return TtSubCheck { proceed: false, parent_idx: parent_idx, ai: 0 - 1, failure: tt_failure(str_cat(tt_s("Unknown agent: "), input.agent)) };
+                },
+                Option::Some(ai) => {
+                    if agents.agents[ai].mode == 1 {
+                        return TtSubCheck { proceed: false, parent_idx: parent_idx, ai: ai, failure: tt_failure(str_cat(str_cat(tt_s("Agent "), input.agent), tt_s(" cannot run as a subagent"))) };
+                    };
+                    return TtSubCheck { proceed: true, parent_idx: parent_idx, ai: ai, failure: tt_failure(tt_s("")) };
+                },
+            }
+        },
+    }
+    return TtSubCheck { proceed: false, parent_idx: 0 - 1, ai: 0 - 1, failure: tt_failure(tt_s("")) };
+}
+
+fn tt_sub_execute_typed(store: &TtStore, agents: &TtRegistry, script: &TtExecScript, parent_session_id: Str, depth_limit: i64, wait: bool, join: bool, raw_input: &TtSubInput) -> TtSubResult {
+    let log: Vec<Str> = Vec::new();
+    let input: TtSubInput = tt_sub_normalize(raw_input);
+    let check: TtSubCheck = tt_sub_check(store, agents, parent_session_id, depth_limit, &input);
+    if check.proceed == false {
+        return tt_sub_err(log, check.failure);
+    };
+    let req: TtPermRequest = tt_sub_permission_request(&agents.agents[check.ai]);
+    tt_log_permreq(&log, &req);
+    if script.authorize_ok == false {
+        return tt_sub_err(log, tt_failure_typed(str_cat(tt_s("Subagent denied: "), agents.agents[check.ai].id), tt_s("permission.rejected")));
+    };
+    return tt_sub_execute_body(store, agents, script, log, check.parent_idx, check.ai, depth_limit, wait, join, &input);
+}
+
+struct TtSubPrep {
+    proceed: bool,
+    has_existing: bool,
+    existing_idx: i64,
+    override_model: Option<TtModelRef>,
+    failure: TtFailure,
+}
+
+fn tt_sub_prepare(store: &TtStore, script: &TtExecScript, parent_id: Str, input: &TtSubInput) -> TtSubPrep {
+    let has_existing: bool = false;
+    let existing_idx: i64 = 0 - 1;
+    match input.session_id {
+        Option::Some(sid) => {
+            let found: Option<i64> = tt_store_get(store, sid);
+            match found {
+                Option::None => {
+                    return TtSubPrep { proceed: false, has_existing: false, existing_idx: 0 - 1, override_model: None, failure: tt_failure(str_cat(tt_s("Subagent session not found: "), sid)) };
+                },
+                Option::Some(ei) => {
+                    let is_child: bool = false;
+                    match store.sessions[ei].parent_id {
+                        Option::Some(pid) => { is_child = str_equal(pid, parent_id); },
+                        Option::None => { },
+                    }
+                    if is_child == false {
+                        return TtSubPrep { proceed: false, has_existing: true, existing_idx: ei, override_model: None, failure: tt_failure(str_cat(str_cat(tt_s("Session "), store.sessions[ei].id), tt_s(" is not a child of the current session"))) };
+                    };
+                    has_existing = true;
+                    existing_idx = ei;
+                },
+            }
+        },
+        Option::None => { },
+    }
+    let override_model: Option<TtModelRef> = None;
+    match input.model {
+        Option::Some(m) => {
+            if script.resolve_kind == 1 {
+                return TtSubPrep { proceed: false, has_existing: has_existing, existing_idx: existing_idx, override_model: None, failure: tt_failure(script.resolve_msg) };
+            };
+            let parsed: Result<ModelRef, Str> = model_ref_parse(m);
+            match parsed {
+                Result::Ok(r) => { override_model = Some(tt_model_ref_of_agent(&r)); },
+                Result::Err(e) => {
+                    return TtSubPrep { proceed: false, has_existing: has_existing, existing_idx: existing_idx, override_model: None, failure: tt_failure(e) };
+                },
+            }
+        },
+        Option::None => { },
+    }
+    return TtSubPrep { proceed: true, has_existing: has_existing, existing_idx: existing_idx, override_model: override_model, failure: tt_failure(tt_s("")) };
+}
+
+fn tt_sub_finish(store: &TtStore, agents: &TtRegistry, script: &TtExecScript, log: Vec<Str>, parent_id: Str, ai: i64, wait: bool, join: bool, input: &TtSubInput, has_existing: bool, child_idx: i64) -> TtSubResult {
+    let child_id: Str = store.sessions[child_idx].id;
+    let running: bool = false;
+    if has_existing {
+        let i: i64 = 0;
+        while i < len(script.running) {
+            if str_equal(script.running[i], child_id) {
+                running = true;
+            };
+            i = i + 1;
+        }
+    };
+    log.push(str_cat(tt_s("progress "), child_id));
+    let admit_text: Str = input.prompt;
+    if has_existing == false {
+        admit_text = str_cat(tt_s("You are a subagent spawned by another session.\n"), input.prompt);
+    };
+    let resume: Str = tt_s("0");
+    if running {
+        resume = tt_s("~");
+    };
+    log.push(str_cat(str_cat(str_cat(str_cat(tt_s("admit sid="), child_id), str_cat(tt_s(" resume="), resume)), tt_s(" text=")), tt_dump_str(admit_text)));
+    if script.admit_ok == false {
+        return tt_sub_err(log, tt_unknown_failure(str_cat(tt_s("Failed to prompt subagent: "), child_id)));
+    };
+    let msg: TtMessage = tt_user_message(store, admit_text);
+    tt_append_message(store, child_id, msg);
+    log.push(str_cat(str_cat(str_cat(str_cat(str_cat(tt_s("job parent="), parent_id), str_cat(tt_s(" child="), child_id)), str_cat(tt_s(" agent="), agents.agents[ai].name)), tt_s(" desc=")), tt_dump_str(input.description)));
+    let output: TtSubOutput = tt_sub_background_result(wait, join, child_id);
+    let fields: Vec<JsonTField> = Vec::new();
+    tt_f_str(&fields, tt_s("sessionID"), child_id);
+    tt_f_str(&fields, tt_s("status"), tt_s("running"));
+    return TtSubResult {
+        ok: true,
+        failure: tt_failure(tt_s("")),
+        output: output,
+        content: output.output,
+        metadata: JsonT::JObject(fields),
+        log: log,
+    };
+}
+
+fn tt_sub_execute_body(store: &TtStore, agents: &TtRegistry, script: &TtExecScript, log: Vec<Str>, parent_idx: i64, ai: i64, depth_limit: i64, wait: bool, join: bool, input: &TtSubInput) -> TtSubResult {
+    let parent_id: Str = store.sessions[parent_idx].id;
+    let prep: TtSubPrep = tt_sub_prepare(store, script, parent_id, input);
+    if prep.proceed == false {
+        return tt_sub_err(log, prep.failure);
+    };
+    let existing_opt: Option<i64> = None;
+    if prep.has_existing {
+        existing_opt = Some(prep.existing_idx);
+    };
+    let child_idx: i64 = tt_sub_resolve_child(store, agents, script, &log, parent_idx, ai, &input, existing_opt, &prep.override_model);
+    if child_idx < 0 {
+        return tt_sub_err(log, tt_sub_resolve_failure(script, parent_id, store, existing_opt));
+    };
+    return tt_sub_finish(store, agents, script, log, parent_id, ai, wait, join, input, prep.has_existing, child_idx);
+}
+
+fn tt_sub_resolve_failure(script: &TtExecScript, parent_id: Str, store: &TtStore, existing_idx: Option<i64>) -> TtFailure {
+    match existing_idx {
+        Option::Some(ei) => {
+            return tt_unknown_failure(str_cat(tt_s("Failed to switch subagent session: "), store.sessions[ei].id));
+        },
+        Option::None => { },
+    }
+    if script.create_kind == 1 {
+        return tt_unknown_failure(script.create_msg);
+    };
+    return tt_unknown_failure(str_cat(tt_s("Parent session not found: "), parent_id));
+}
+
+fn tt_sub_resolve_child(store: &TtStore, agents: &TtRegistry, script: &TtExecScript, log: &Vec<Str>, parent_idx: i64, ai: i64, input: &TtSubInput, existing_idx: Option<i64>, override_model: &Option<TtModelRef>) -> i64 {
+    let parent_id: Str = store.sessions[parent_idx].id;
+    match existing_idx {
+        Option::Some(ei) => {
+            let switched: bool = true;
+            match store.sessions[ei].agent {
+                Option::Some(a) => { switched = str_equal(a, agents.agents[ai].id) == false; },
+                Option::None => { },
+            }
+            let model: Option<TtModelRef> = None;
+            match override_model {
+                Option::Some(m) => { model = Some(m); },
+                Option::None => {
+                    if switched {
+                        match agents.agents[ai].model {
+                            Option::Some(r) => { model = Some(tt_model_ref_of_agent(&r)); },
+                            Option::None => { },
+                        }
+                    };
+                },
+            }
+            let has_model: bool = false;
+            match model {
+                Option::Some(_) => { has_model = true; },
+                Option::None => { },
+            }
+            if switched == false && has_model == false {
+                return ei;
+            };
+            if script.switch_kind == 0 {
+                if switched {
+                    store.sessions[ei].agent = Some(agents.agents[ai].id);
+                };
+                match model {
+                    Option::Some(m) => { store.sessions[ei].model = Some(m); },
+                    Option::None => { },
+                }
+                tt_touch(store, ei);
+                return ei;
+            };
+            log.push(str_cat(str_cat(str_cat(str_cat(tt_s("switch sid="), store.sessions[ei].id), str_cat(tt_s(" agent="), agents.agents[ai].id)), tt_s(" model=")), tt_dump_model_opt(&model)));
+            if script.switch_kind == 2 {
+                return 0 - 1;
+            };
+            return ei;
+        },
+        Option::None => {
+            if script.create_kind == 1 || script.create_kind == 2 {
+                return 0 - 1;
+            };
+            if script.create_kind == 3 {
+                let created: TtStoreCreateResult = tt_store_create(store, Some(script.create_id), Some(parent_id), Some(input.agent), None, Some(tt_s("custom")));
+                if created.ok == false {
+                    return 0 - 1;
+                };
+                return created.index;
+            };
+            let model: Option<TtModelRef> = None;
+            match override_model {
+                Option::Some(m) => { model = Some(m); },
+                Option::None => {
+                    match agents.agents[ai].model {
+                        Option::Some(r) => { model = Some(tt_model_ref_of_agent(&r)); },
+                        Option::None => {
+                            model = tt_sub_inherited_model(&store.sessions[parent_idx]);
+                        },
+                    }
+                },
+            }
+            let created: TtStoreCreateResult = tt_store_create(store, None, Some(parent_id), Some(agents.agents[ai].id), model, Some(input.description));
+            if created.ok == false {
+                return 0 - 1;
+            };
+            return created.index;
+        },
+    }
+    return 0 - 1;
+}
+
+struct TtSubExecStrResult {
+    ok: bool,
+    result: TtSubResult,
+    error: Str,
+}
+
+fn tt_sub_execute(store: &TtStore, agents: &TtRegistry, script: &TtExecScript, parent_session_id: Str, depth_limit: i64, wait: bool, join: bool, input: &TtSubInput) -> TtSubExecStrResult {
+    let r: TtSubResult = tt_sub_execute_typed(store, agents, script, parent_session_id, depth_limit, wait, join, input);
+    if r.ok {
+        return TtSubExecStrResult { ok: true, result: r, error: tt_s("") };
+    };
+    let msg: Str = r.failure.message;
+    return TtSubExecStrResult { ok: false, result: r, error: msg };
+}
+
+struct TtStrPair {
+    key: Str,
+    value: Str,
+}
+
+fn tt_sub_field_descriptions() -> Vec<TtStrPair> {
+    let out: Vec<TtStrPair> = Vec::new();
+    out.push(TtStrPair { key: tt_s("agent"), value: tt_s("The type of specialized agent to use for this task. If the user asks for a subagent by a name that is not one of the available subagents, they most likely mean a model: pick a suitable agent and pass the name through the model parameter instead.") });
+    out.push(TtStrPair { key: tt_s("description"), value: tt_s("A short 3-5 word label for the task, displayed to the user") });
+    out.push(TtStrPair { key: tt_s("prompt"), value: tt_s("The task for the subagent to perform") });
+    out.push(TtStrPair { key: tt_s("model"), value: tt_s("NEVER set this unless the user explicitly asks for a particular model or variant. It must be a chat model; image and decision models can't run subagents. The value is written as \"providerID/modelID\", or \"providerID/modelID#variant\" to include a variant. Do not guess the ID: look the model up with the models tool, filtering to your own provider first.") });
+    out.push(TtStrPair { key: tt_s("sessionID"), value: tt_s("Send a follow-up to an existing subagent, running or finished. Omit to start a new one.") });
+    return out;
+}
+
+// ---------- question ----------
+
+fn tt_q_name() -> Str {
+    return tt_s("question");
+}
+
+fn tt_q_id() -> Str {
+    return tt_s("opencode.tool.question");
+}
+
+fn tt_q_description() -> Str {
+    return tt_s("Use this tool when you genuinely need a decision or clarification from the user, whether before starting, while working, or at the end of a turn. This allows you to:\n1. Gather user preferences or requirements\n2. Clarify ambiguous instructions\n3. Get decisions on implementation or plan choices\n4. Offer choices to the user about what direction or next step to take.\n\nUsage notes:\n- Only ask when the answer cannot be resolved from the codebase or context\n- A \"Type your own answer\" option is added automatically; don't include a separate option for free form answers\n- Set `multiple: true` to allow selecting more than one option\n- If you recommend a specific option, make that the first option in the list and add \"(Recommended)\" at the end of the label");
+}
+
+fn tt_q_permission_request() -> TtPermRequest {
+    let resources: Vec<Str> = Vec::new();
+    resources.push(tt_s("*"));
+    return TtPermRequest { action: tt_q_name(), resources: resources, has_save: false, save: Vec::new() };
+}
+
+fn tt_q_cancelled_message() -> Str {
+    return tt_s("The user dismissed this question");
+}
+
+struct TtQOption {
+    label: Str,
+    description: Str,
+}
+
+struct TtQPrompt {
+    question: Str,
+    header: Str,
+    options: Vec<TtQOption>,
+    multiple: Option<bool>,
+}
+
+struct TtQInput {
+    questions: Vec<TtQPrompt>,
+}
+
+struct TtQOutput {
+    answers: Vec<Vec<Str>>,
+}
+
+fn tt_q_to_model_content(questions: &Vec<TtQPrompt>, answers: &Vec<Vec<Str>>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(questions) {
+        let answer: Vec<Str> = Vec::new();
+        if i < len(answers) {
+            answer = answers[i];
+        };
+        let rendered: Str = tt_s("Unanswered");
+        if len(answer) > 0 {
+            rendered = tt_join(&answer, tt_s(", "));
+        };
+        parts.push(str_cat(str_cat(str_cat(tt_s("\""), questions[i].question), tt_s("\"")), str_cat(tt_s("="), str_cat(tt_s("\""), str_cat(rendered, tt_s("\""))))));
+        i = i + 1;
+    }
+    return str_cat(str_cat(tt_s("User has answered your questions: "), tt_join(&parts, tt_s(", "))), tt_s(". You can now continue with the user's answers in mind."));
+}
+
+struct TtQFieldOpt {
+    value: Str,
+    label: Str,
+    description: Str,
+}
+
+struct TtQField {
+    key: Str,
+    title: Str,
+    description: Str,
+    type_: Str,
+    options: Vec<TtQFieldOpt>,
+    custom: bool,
+}
+
+fn tt_q_to_field(q: &TtQPrompt, index: i64) -> TtQField {
+    let options: Vec<TtQFieldOpt> = Vec::new();
+    let i: i64 = 0;
+    while i < len(q.options) {
+        options.push(TtQFieldOpt { value: q.options[i].label, label: q.options[i].label, description: q.options[i].description });
+        i = i + 1;
+    }
+    let multiple: bool = false;
+    match q.multiple {
+        Option::Some(x) => { multiple = x; },
+        Option::None => { },
+    }
+    let type_: Str = tt_s("string");
+    if multiple {
+        type_ = tt_s("multiselect");
+    };
+    return TtQField {
+        key: str_cat(tt_s("q"), tt_int_to_str(index)),
+        title: q.header,
+        description: q.question,
+        type_: type_,
+        options: options,
+        custom: true,
+    };
+}
+
+struct TtQFormRequest {
+    session_id: Str,
+    title: Str,
+    metadata: JsonT,
+    fields: Vec<TtQField>,
+}
+
+fn tt_q_opt_field(fields: &Vec<JsonTField>, key: Str, value: Option<Str>) {
+    match value {
+        Option::Some(x) => { tt_f_str(fields, key, x); },
+        Option::None => { },
+    }
+}
+
+fn tt_q_form_request(session_id: Str, message_id: Option<Str>, parent_id: Option<Str>, call_id: Str, input: &TtQInput) -> TtQFormRequest {
+    let tool_fields: Vec<JsonTField> = Vec::new();
+    tt_q_opt_field(&tool_fields, tt_s("messageID"), message_id);
+    let id_value: Str = call_id;
+    match parent_id {
+        Option::Some(p) => { id_value = p; },
+        Option::None => { },
+    }
+    tt_f_str(&tool_fields, tt_s("id"), id_value);
+    let fields: Vec<JsonTField> = Vec::new();
+    tt_f_str(&fields, tt_s("kind"), tt_s("question"));
+    fields.push(JsonTField { key: tt_s("tool"), value: JsonT::JObject(tool_fields) });
+    let form_fields: Vec<TtQField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(input.questions) {
+        form_fields.push(tt_q_to_field(&input.questions[i], i));
+        i = i + 1;
+    }
+    return TtQFormRequest {
+        session_id: session_id,
+        title: tt_s("Questions"),
+        metadata: JsonT::JObject(fields),
+        fields: form_fields,
+    };
+}
+
+// Form state kinds: 0 answered, 1 cancelled with message,
+// 2 cancelled bare (raises Cancelled in the original, TODO G178).
+struct TtQAnswerValue {
+    multiple: bool,
+    values: Vec<Str>,
+}
+
+struct TtQAnswerPair {
+    key: Str,
+    value: TtQAnswerValue,
+}
+
+struct TtQFormState {
+    kind: i64,
+    msg: Str,
+    answers: Vec<TtQAnswerPair>,
+}
+
+// result kinds: 0 ok, 1 error, 2 raised Cancelled
+struct TtQResult {
+    kind: i64,
+    error: Str,
+    output: TtQOutput,
+    content: Str,
+    metadata: JsonT,
+    log: Vec<Str>,
+}
+
+fn tt_q_find_answer(state: &TtQFormState, key: Str) -> Option<TtQAnswerValue> {
+    let i: i64 = 0;
+    while i < len(state.answers) {
+        if str_equal(state.answers[i].key, key) {
+            return Some(state.answers[i].value);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tt_q_form_dump(form: &TtQFormRequest) -> Str {
+    return str_cat(str_cat(str_cat(str_cat(tt_s("ask sid="), form.session_id), str_cat(tt_s(" meta="), jsonm_to_string(&form.metadata))), tt_s(" fields=")), tt_int_to_str(len(form.fields)));
+}
+
+fn tt_q_build_answers(state: &TtQFormState, input: &TtQInput) -> Vec<Vec<Str>> {
+    let answers: Vec<Vec<Str>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(input.questions) {
+        let key: Str = str_cat(tt_s("q"), tt_int_to_str(i));
+        let found: Option<TtQAnswerValue> = tt_q_find_answer(state, key);
+        let vals: Vec<Str> = Vec::new();
+        match found {
+            Option::Some(v) => {
+                let j: i64 = 0;
+                while j < len(v.values) {
+                    vals.push(v.values[j]);
+                    j = j + 1;
+                }
+            },
+            Option::None => { },
+        }
+        answers.push(vals);
+        i = i + 1;
+    }
+    return answers;
+}
+
+fn tt_q_answers_json(answers: &Vec<Vec<Str>>) -> JsonT {
+    let arr: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(answers) {
+        let inner: Vec<JsonT> = Vec::new();
+        let j: i64 = 0;
+        while j < len(answers[i]) {
+            inner.push(JsonT::JString(answers[i][j]));
+            j = j + 1;
+        }
+        arr.push(JsonT::JArray(inner));
+        i = i + 1;
+    }
+    return JsonT::JArray(arr);
+}
+
+fn tt_q_execute(authorize_ok: bool, state: &TtQFormState, session_id: Str, message_id: Option<Str>, parent_id: Option<Str>, call_id: Str, input: &TtQInput) -> TtQResult {
+    let log: Vec<Str> = Vec::new();
+    let req: TtPermRequest = tt_q_permission_request();
+    tt_log_permreq(&log, &req);
+    let result: TtQResult = TtQResult { kind: 0, error: tt_s(""), output: TtQOutput { answers: Vec::new() }, content: tt_s(""), metadata: JsonT::JNull, log: log };
+    if authorize_ok == false {
+        result.kind = 1;
+        result.error = tt_s("Permission denied: question");
+        return result;
+    };
+    let form: TtQFormRequest = tt_q_form_request(session_id, message_id, parent_id, call_id, input);
+    result.log.push(tt_q_form_dump(&form));
+    if state.kind == 1 {
+        result.kind = 1;
+        result.error = state.msg;
+        return result;
+    };
+    if state.kind == 2 {
+        result.kind = 2;
+        return result;
+    };
+    tt_q_finish(&result, state, input);
+    return result;
+}
+
+fn tt_q_finish(result: &TtQResult, state: &TtQFormState, input: &TtQInput) {
+    let answers: Vec<Vec<Str>> = tt_q_build_answers(state, input);
+    result.output = TtQOutput { answers: answers };
+    result.content = tt_q_to_model_content(&input.questions, &result.output.answers);
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: tt_s("answers"), value: tt_q_answers_json(&result.output.answers) });
+    result.metadata = JsonT::JObject(fields);
+}
+
+// ---------- question validate ----------
+
+struct TtQValidateResult {
+    ok: bool,
+    input: TtQInput,
+    issues: Vec<TtIssue>,
+}
+
+fn tt_q_validate_option(issues: &Vec<TtIssue>, j: &JsonT, path: Str) -> TtQOption {
+    match j {
+        JsonT::JObject(fields) => {
+            let label: Option<Str> = tt_validate_string(issues, &fields, str_cat(path, tt_s(".label")), tt_s("label"));
+            let description: Option<Str> = tt_validate_string(issues, &fields, str_cat(path, tt_s(".description")), tt_s("description"));
+            let l: Str = tt_s("");
+            let d: Str = tt_s("");
+            match label {
+                Option::Some(x) => { l = x; },
+                Option::None => { },
+            }
+            match description {
+                Option::Some(x) => { d = x; },
+                Option::None => { },
+            }
+            return TtQOption { label: l, description: d };
+        },
+        _ => {
+            issues.push(TtIssue { path: path, message: tt_s("Expected an object") });
+            return TtQOption { label: tt_s(""), description: tt_s("") };
+        },
+    }
+    return TtQOption { label: tt_s(""), description: tt_s("") };
+}
+
+fn tt_q_validate_prompt(issues: &Vec<TtIssue>, j: &JsonT, path: Str) -> TtQPrompt {
+    match j {
+        JsonT::JObject(fields) => {
+            let question: Option<Str> = tt_validate_string(issues, &fields, str_cat(path, tt_s(".question")), tt_s("question"));
+            let header: Option<Str> = tt_validate_string(issues, &fields, str_cat(path, tt_s(".header")), tt_s("header"));
+            let options: Vec<TtQOption> = Vec::new();
+            let opts: Option<JsonT> = tt_assoc(&fields, tt_s("options"));
+            match opts {
+                Option::Some(o) => {
+                    match o {
+                        JsonT::JArray(items) => {
+                            let i: i64 = 0;
+                            while i < len(items) {
+                                options.push(tt_q_validate_option(issues, &items[i], str_cat(str_cat(str_cat(path, tt_s(".options[")), tt_int_to_str(i)), tt_s("]"))));
+                                i = i + 1;
+                            }
+                        },
+                        _ => {
+                            issues.push(TtIssue { path: str_cat(path, tt_s(".options")), message: tt_s("Expected an array") });
+                        },
+                    }
+                },
+                Option::None => {
+                    issues.push(TtIssue { path: str_cat(path, tt_s(".options")), message: tt_s("Missing key") });
+                },
+            }
+            let multiple: Option<bool> = None;
+            let mv: Option<JsonT> = tt_assoc(&fields, tt_s("multiple"));
+            match mv {
+                Option::Some(x) => {
+                    match x {
+                        JsonT::JBool(b) => { multiple = Some(b); },
+                        _ => {
+                            issues.push(TtIssue { path: str_cat(path, tt_s(".multiple")), message: tt_s("Expected boolean") });
+                        },
+                    }
+                },
+                Option::None => { },
+            }
+            let q: Str = tt_s("");
+            let h: Str = tt_s("");
+            match question {
+                Option::Some(x) => { q = x; },
+                Option::None => { },
+            }
+            match header {
+                Option::Some(x) => { h = x; },
+                Option::None => { },
+            }
+            return TtQPrompt { question: q, header: h, options: options, multiple: multiple };
+        },
+        _ => {
+            issues.push(TtIssue { path: path, message: tt_s("Expected an object") });
+            return TtQPrompt { question: tt_s(""), header: tt_s(""), options: Vec::new(), multiple: None };
+        },
+    }
+    return TtQPrompt { question: tt_s(""), header: tt_s(""), options: Vec::new(), multiple: None };
+}
+
+fn tt_q_validate(j: &JsonT) -> TtQValidateResult {
+    match j {
+        JsonT::JObject(fields) => {
+            let issues: Vec<TtIssue> = Vec::new();
+            let questions: Vec<TtQPrompt> = Vec::new();
+            let qs: Option<JsonT> = tt_assoc(&fields, tt_s("questions"));
+            match qs {
+                Option::Some(x) => {
+                    match x {
+                        JsonT::JArray(items) => {
+                            if len(items) == 0 {
+                                issues.push(TtIssue { path: tt_s("questions"), message: tt_s("Expected a value with a length of at least 1") });
+                            };
+                            let i: i64 = 0;
+                            while i < len(items) {
+                                questions.push(tt_q_validate_prompt(&issues, &items[i], str_cat(str_cat(tt_s("questions["), tt_int_to_str(i)), tt_s("]"))));
+                                i = i + 1;
+                            }
+                        },
+                        _ => {
+                            issues.push(TtIssue { path: tt_s("questions"), message: tt_s("Expected an array") });
+                        },
+                    }
+                },
+                Option::None => {
+                    issues.push(TtIssue { path: tt_s("questions"), message: tt_s("Missing key") });
+                },
+            }
+            if len(issues) == 0 {
+                return TtQValidateResult { ok: true, input: TtQInput { questions: questions }, issues: issues };
+            };
+            return TtQValidateResult { ok: false, input: TtQInput { questions: Vec::new() }, issues: issues };
+        },
+        _ => {
+            let issues: Vec<TtIssue> = Vec::new();
+            issues.push(TtIssue { path: tt_s("root"), message: tt_s("Expected an object") });
+            return TtQValidateResult { ok: false, input: TtQInput { questions: Vec::new() }, issues: issues };
+        },
+    }
+    let issues: Vec<TtIssue> = Vec::new();
+    return TtQValidateResult { ok: false, input: TtQInput { questions: Vec::new() }, issues: issues };
+}
+
+struct TtQInputResult {
+    ok: bool,
+    input: TtQInput,
+    error: Str,
+}
+
+fn tt_q_input_of_json(j: &JsonT) -> TtQInputResult {
+    let v: TtQValidateResult = tt_q_validate(j);
+    if v.ok {
+        return TtQInputResult { ok: true, input: v.input, error: tt_s("") };
+    };
+    return TtQInputResult { ok: false, input: TtQInput { questions: Vec::new() }, error: tt_first_issue_error(&v.issues) };
+}
+
+// ---------- todo ----------
+
+fn tt_todo_name() -> Str {
+    return tt_s("todowrite");
+}
+
+fn tt_todo_id() -> Str {
+    return tt_s("opencode.tool.todo");
+}
+
+fn tt_todo_description() -> Str {
+    return tt_s("Create and update a todo list for the current session. The user sees it as your working plan.\n\nUse it proactively when a task has 3 or more distinct steps, or when the user gives several tasks or asks for a todo list. Skip it for a single simple task or a purely conversational request. When in doubt, use it.\n\n- Send the full list on every call; it replaces the previous one.\n- Mark items `in_progress` when you start them and `completed` as soon as they're actually done.\n- Only call it when the list changes.\n");
+}
+
+fn tt_todo_available(enabled: bool) -> bool {
+    return enabled;
+}
+
+fn tt_todo_permission_request() -> TtPermRequest {
+    let resources: Vec<Str> = Vec::new();
+    resources.push(tt_s("*"));
+    let save: Vec<Str> = Vec::new();
+    save.push(tt_s("*"));
+    return TtPermRequest { action: tt_todo_name(), resources: resources, has_save: true, save: save };
+}
+
+// status: 0 pending, 1 in_progress, 2 completed, 3 cancelled
+fn tt_todo_status_to_string(s: i64) -> Str {
+    if s == 0 {
+        return tt_s("pending");
+    };
+    if s == 1 {
+        return tt_s("in_progress");
+    };
+    if s == 2 {
+        return tt_s("completed");
+    };
+    return tt_s("cancelled");
+}
+
+fn tt_todo_status_of_string(s: Str) -> Option<i64> {
+    if str_equal(s, tt_s("pending")) {
+        return Some(0);
+    };
+    if str_equal(s, tt_s("in_progress")) {
+        return Some(1);
+    };
+    if str_equal(s, tt_s("completed")) {
+        return Some(2);
+    };
+    if str_equal(s, tt_s("cancelled")) {
+        return Some(3);
+    };
+    return None;
+}
+
+struct TtTodoInfo {
+    content: Str,
+    status: i64,
+}
+
+struct TtTodoInput {
+    todos: Vec<TtTodoInfo>,
+}
+
+fn tt_todo_count(todos: &Vec<TtTodoInfo>, status: i64) -> i64 {
+    let n: i64 = 0;
+    let i: i64 = 0;
+    while i < len(todos) {
+        if todos[i].status == status {
+            n = n + 1;
+        };
+        i = i + 1;
+    }
+    return n;
+}
+
+fn tt_todo_status_label(status: i64) -> Str {
+    let s: Str = tt_todo_status_to_string(status);
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 95 {
+            out.push(32);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tt_todo_summarize(todos: &Vec<TtTodoInfo>) -> Str {
+    if len(todos) == 0 {
+        return tt_s("Todos cleared");
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(str_cat(str_cat(tt_int_to_str(tt_todo_count(todos, 2)), tt_s("/")), str_cat(tt_int_to_str(len(todos)), tt_s(" completed"))));
+    let statuses: Vec<i64> = Vec::new();
+    statuses.push(1);
+    statuses.push(0);
+    statuses.push(3);
+    let i: i64 = 0;
+    while i < len(statuses) {
+        let n: i64 = tt_todo_count(todos, statuses[i]);
+        if n > 0 {
+            parts.push(str_cat(str_cat(tt_int_to_str(n), tt_s(" ")), tt_todo_status_label(statuses[i])));
+        };
+        i = i + 1;
+    }
+    let active: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(todos) {
+        if todos[i].status == 1 {
+            let cj: JsonT = JsonT::JString(todos[i].content);
+            active.push(jsonm_to_string(&cj));
+        };
+        i = i + 1;
+    }
+    let suffix: Str = tt_s("");
+    if len(active) > 0 {
+        suffix = str_cat(tt_s(". In progress: "), tt_join(&active, tt_s(", ")));
+    };
+    return str_cat(str_cat(tt_s("Todos updated: "), tt_join(&parts, tt_s(", "))), suffix);
+}
+
+fn tt_todo_info_to_json(info: &TtTodoInfo) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    tt_f_str(&fields, tt_s("content"), info.content);
+    tt_f_str(&fields, tt_s("status"), tt_todo_status_to_string(info.status));
+    return JsonT::JObject(fields);
+}
+
+fn tt_todo_todos_to_json(todos: &Vec<TtTodoInfo>) -> JsonT {
+    let arr: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(todos) {
+        arr.push(tt_todo_info_to_json(&todos[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(arr);
+}
+
+fn tt_todo_clone(todos: &Vec<TtTodoInfo>) -> Vec<TtTodoInfo> {
+    let out: Vec<TtTodoInfo> = Vec::new();
+    let i: i64 = 0;
+    while i < len(todos) {
+        out.push(TtTodoInfo { content: todos[i].content, status: todos[i].status });
+        i = i + 1;
+    }
+    return out;
+}
+
+struct TtTodoState {
+    current: Vec<TtTodoInfo>,
+}
+
+struct TtTodoResult {
+    ok: bool,
+    error: Str,
+    content: Str,
+    metadata: JsonT,
+    todos: Vec<TtTodoInfo>,
+    log: Vec<Str>,
+}
+
+fn tt_todo_execute(authorize_ok: bool, state: &TtTodoState, has_state: bool, input: &TtTodoInput) -> TtTodoResult {
+    let log: Vec<Str> = Vec::new();
+    let req: TtPermRequest = tt_todo_permission_request();
+    tt_log_permreq(&log, &req);
+    if authorize_ok == false {
+        return TtTodoResult { ok: false, error: tt_s("Unable to update todos"), content: tt_s(""), metadata: JsonT::JNull, todos: Vec::new(), log: log };
+    };
+    if has_state {
+        state.current = tt_todo_clone(&input.todos);
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: tt_s("todos"), value: tt_todo_todos_to_json(&input.todos) });
+    return TtTodoResult {
+        ok: true,
+        error: tt_s(""),
+        content: tt_todo_summarize(&input.todos),
+        metadata: JsonT::JObject(fields),
+        todos: input.todos,
+        log: log,
+    };
+}
+
+struct TtTodoValidateResult {
+    ok: bool,
+    input: TtTodoInput,
+    issues: Vec<TtIssue>,
+}
+
+fn tt_todo_validate_item(issues: &Vec<TtIssue>, j: &JsonT, path: Str) -> TtTodoInfo {
+    match j {
+        JsonT::JObject(fields) => {
+            let content: Option<Str> = tt_validate_string(issues, &fields, str_cat(path, tt_s(".content")), tt_s("content"));
+            let status: i64 = 0;
+            let sv: Option<JsonT> = tt_assoc(&fields, tt_s("status"));
+            match sv {
+                Option::Some(x) => {
+                    match x {
+                        JsonT::JString(s) => {
+                            let parsed: Option<i64> = tt_todo_status_of_string(s);
+                            match parsed {
+                                Option::Some(v) => { status = v; },
+                                Option::None => {
+                                    issues.push(TtIssue { path: str_cat(path, tt_s(".status")), message: tt_s("Expected \"pending\" | \"in_progress\" | \"completed\" | \"cancelled\"") });
+                                },
+                            }
+                        },
+                        _ => {
+                            issues.push(TtIssue { path: str_cat(path, tt_s(".status")), message: tt_s("Expected \"pending\" | \"in_progress\" | \"completed\" | \"cancelled\"") });
+                        },
+                    }
+                },
+                Option::None => {
+                    issues.push(TtIssue { path: str_cat(path, tt_s(".status")), message: tt_s("Missing key") });
+                },
+            }
+            let c: Str = tt_s("");
+            match content {
+                Option::Some(x) => { c = x; },
+                Option::None => { },
+            }
+            return TtTodoInfo { content: c, status: status };
+        },
+        _ => {
+            issues.push(TtIssue { path: path, message: tt_s("Expected an object") });
+            return TtTodoInfo { content: tt_s(""), status: 0 };
+        },
+    }
+    return TtTodoInfo { content: tt_s(""), status: 0 };
+}
+
+fn tt_todo_validate(j: &JsonT) -> TtTodoValidateResult {
+    match j {
+        JsonT::JObject(fields) => {
+            let issues: Vec<TtIssue> = Vec::new();
+            let todos: Vec<TtTodoInfo> = Vec::new();
+            let ts: Option<JsonT> = tt_assoc(&fields, tt_s("todos"));
+            match ts {
+                Option::Some(x) => {
+                    match x {
+                        JsonT::JArray(items) => {
+                            let i: i64 = 0;
+                            while i < len(items) {
+                                todos.push(tt_todo_validate_item(&issues, &items[i], str_cat(str_cat(tt_s("todos["), tt_int_to_str(i)), tt_s("]"))));
+                                i = i + 1;
+                            }
+                        },
+                        _ => {
+                            issues.push(TtIssue { path: tt_s("todos"), message: tt_s("Expected an array") });
+                        },
+                    }
+                },
+                Option::None => {
+                    issues.push(TtIssue { path: tt_s("todos"), message: tt_s("Missing key") });
+                },
+            }
+            if len(issues) == 0 {
+                return TtTodoValidateResult { ok: true, input: TtTodoInput { todos: todos }, issues: issues };
+            };
+            return TtTodoValidateResult { ok: false, input: TtTodoInput { todos: Vec::new() }, issues: issues };
+        },
+        _ => {
+            let issues: Vec<TtIssue> = Vec::new();
+            issues.push(TtIssue { path: tt_s("root"), message: tt_s("Expected an object") });
+            return TtTodoValidateResult { ok: false, input: TtTodoInput { todos: Vec::new() }, issues: issues };
+        },
+    }
+    let issues: Vec<TtIssue> = Vec::new();
+    return TtTodoValidateResult { ok: false, input: TtTodoInput { todos: Vec::new() }, issues: issues };
+}
+
+struct TtTodoInputResult {
+    ok: bool,
+    input: TtTodoInput,
+    error: Str,
+}
+
+fn tt_todo_input_of_json(j: &JsonT) -> TtTodoInputResult {
+    let v: TtTodoValidateResult = tt_todo_validate(j);
+    if v.ok {
+        return TtTodoInputResult { ok: true, input: v.input, error: tt_s("") };
+    };
+    return TtTodoInputResult { ok: false, input: TtTodoInput { todos: Vec::new() }, error: tt_first_issue_error(&v.issues) };
+}

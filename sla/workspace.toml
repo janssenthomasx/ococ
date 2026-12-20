@@ -174,4 +174,5 @@ members = [
     "turn",
     "responses_ws",
     "tui_plugin_js",
+    "tool_task",
 ]

@@ -1,0 +1,995 @@
+// Differential harness for tool_task: mirrors
+// oracle_tool_task.ml scenario by scenario. Session/message/clock
+// counters are global across scenarios (carried in a TtStore
+// shell), matching the oracle stubs' global refs.
+@import "../src/tool_task.sla";
+
+fn h_scenario(name: Str) {
+    str_println(str_cat(tt_s("== "), name));
+}
+
+fn h_bool(b: bool) -> Str {
+    if b {
+        return tt_s("1");
+    };
+    return tt_s("0");
+}
+
+fn h_jparse(s: Str) -> JsonT {
+    let v: Option<JsonT> = jsonm_parse(s);
+    match v {
+        Option::Some(x) => { return x; },
+        Option::None => { return JsonT::JNull; },
+    }
+    return JsonT::JNull;
+}
+
+fn h_dump_issues(issues: &Vec<TtIssue>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(issues) {
+        parts.push(str_cat(tt_dump_str(issues[i].path), str_cat(tt_s(":"), tt_dump_str(issues[i].message))));
+        i = i + 1;
+    }
+    return tt_join(&parts, tt_s(";"));
+}
+
+fn h_dump_failure(f: &TtFailure) {
+    str_println(str_cat(str_cat(tt_s("failure type="), f.type_), str_cat(tt_s(" msg="), tt_dump_str(f.message))));
+}
+
+fn h_dump_session(s: &TtSession) {
+    let msgs: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(s.messages) {
+        msgs.push(str_cat(str_cat(s.messages[i].id, tt_s(":")), tt_dump_str(s.messages[i].text)));
+        i = i + 1;
+    }
+    str_println(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(tt_s("session id="), s.id), str_cat(tt_s(" parent="), tt_dump_opt_str(&s.parent_id))), str_cat(tt_s(" agent="), tt_dump_opt_str(&s.agent))), str_cat(tt_s(" model="), tt_dump_model_opt(&s.model))), str_cat(tt_s(" title="), tt_dump_opt_str(&s.title))), str_cat(tt_s(" created="), tt_int_to_str(s.time_created))), str_cat(tt_s(" updated="), tt_int_to_str(s.time_updated))), str_cat(tt_s(" msgs=["), str_cat(tt_join(&msgs, tt_s(";")), tt_s("]")))));
+}
+
+fn h_dump_store(store: &TtStore, ids: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(ids) {
+        let idx: Option<i64> = tt_store_get(store, ids[i]);
+        match idx {
+            Option::Some(x) => { h_dump_session(&store.sessions[x]); },
+            Option::None => {
+                str_println(str_cat(str_cat(tt_s("session id="), ids[i]), tt_s(" missing")));
+            },
+        }
+        i = i + 1;
+    }
+}
+
+fn h_dump_perm_req(r: &TtPermRequest) {
+    let log: Vec<Str> = Vec::new();
+    tt_log_permreq(&log, r);
+    str_println(log[0]);
+}
+
+fn h_new_store(counters: &TtStore) -> TtStore {
+    let store: TtStore = tt_store_new();
+    store.next_ses = counters.next_ses;
+    store.next_msg = counters.next_msg;
+    store.clock = counters.clock;
+    return store;
+}
+
+fn h_save_counters(store: &TtStore, counters: &TtStore) {
+    counters.next_ses = store.next_ses;
+    counters.next_msg = store.next_msg;
+    counters.clock = store.clock;
+}
+
+// ---------- S0 ----------
+
+fn h_sf(label: Str, r: &TtStrResult) {
+    if r.ok {
+        str_println(str_cat(str_cat(label, tt_s(" ok ")), tt_dump_str(r.value)));
+    } else {
+        str_println(str_cat(str_cat(label, tt_s(" err ")), tt_dump_str(r.error)));
+    };
+}
+
+fn h_osf(label: Str, r: &TtOptStrResult) {
+    if r.ok {
+        let v: Str = tt_s("~");
+        if r.has {
+            v = tt_dump_str(r.value);
+        };
+        str_println(str_cat(str_cat(label, tt_s(" ok ")), v));
+    } else {
+        str_println(str_cat(str_cat(label, tt_s(" err ")), tt_dump_str(r.error)));
+    };
+}
+
+fn h_s0() {
+    h_scenario(tt_s("field_helpers"));
+    let j: JsonT = h_jparse(tt_s("{\"a\":\"x\",\"b\":5,\"c\":null}"));
+    let arr: JsonT = h_jparse(tt_s("[1]"));
+    let strj: JsonT = h_jparse(tt_s("\"s\""));
+    let r_a: TtStrResult = tt_string_field(tt_s("a"), &j);
+    h_sf(tt_s("sf_a"), &r_a);
+    let r_b: TtStrResult = tt_string_field(tt_s("b"), &j);
+    h_sf(tt_s("sf_b"), &r_b);
+    let r_c: TtStrResult = tt_string_field(tt_s("c"), &j);
+    h_sf(tt_s("sf_c"), &r_c);
+    let r_m: TtStrResult = tt_string_field(tt_s("zz"), &j);
+    h_sf(tt_s("sf_missing"), &r_m);
+    let r_n: TtStrResult = tt_string_field(tt_s("a"), &arr);
+    h_sf(tt_s("sf_nonobj"), &r_n);
+    let o_a: TtOptStrResult = tt_optional_string_field(tt_s("a"), &j);
+    h_osf(tt_s("osf_a"), &o_a);
+    let o_b: TtOptStrResult = tt_optional_string_field(tt_s("b"), &j);
+    h_osf(tt_s("osf_b"), &o_b);
+    let o_m: TtOptStrResult = tt_optional_string_field(tt_s("zz"), &j);
+    h_osf(tt_s("osf_missing"), &o_m);
+    let o_n: TtOptStrResult = tt_optional_string_field(tt_s("a"), &strj);
+    h_osf(tt_s("osf_nonobj"), &o_n);
+    let f1: TtFailure = tt_failure(tt_s("m"));
+    let f2: TtFailure = tt_failure_typed(tt_s("m"), tt_s("x.y"));
+    let f3: TtFailure = tt_unknown_failure(tt_s("m"));
+    str_println(str_cat(str_cat(tt_s("failure "), f1.type_), str_cat(tt_s(" "), f2.type_)));
+    str_println(str_cat(tt_s("unknown "), f3.type_));
+}
+
+// ---------- S1 ----------
+
+fn h_dump_sub_input(label: Str, i: &TtSubInput) {
+    str_println(str_cat(str_cat(str_cat(str_cat(str_cat(label, str_cat(tt_s(" agent="), tt_dump_str(i.agent))), str_cat(tt_s(" desc="), tt_dump_str(i.description))), str_cat(tt_s(" prompt="), tt_dump_str(i.prompt))), str_cat(tt_s(" model="), tt_dump_opt_str(&i.model))), str_cat(tt_s(" sid="), tt_dump_opt_str(&i.session_id))));
+}
+
+fn h_depth(label: Str, has: bool, json_text: Str) {
+    let v: i64 = 2;
+    if has {
+        let j: JsonT = h_jparse(json_text);
+        v = tt_sub_depth_limit(&j);
+    } else {
+        let j: JsonT = JsonT::JNull;
+        v = tt_sub_depth_limit(&j);
+    };
+    str_println(str_cat(str_cat(str_cat(tt_s("depth "), label), tt_s(" ")), tt_int_to_str(v)));
+}
+
+fn h_s1() {
+    h_scenario(tt_s("subagent_pure"));
+    str_println(str_cat(str_cat(str_cat(str_cat(tt_s("name="), tt_sub_name()), str_cat(tt_s(" id="), tt_sub_id())), str_cat(tt_s(" codemode="), h_bool(false))), str_cat(tt_s(" depth="), tt_int_to_str(2))));
+    let fds: Vec<TtStrPair> = tt_sub_field_descriptions();
+    let i: i64 = 0;
+    while i < len(fds) {
+        str_println(str_cat(str_cat(str_cat(tt_s("fd "), fds[i].key), tt_s(" ")), tt_dump_str(fds[i].value)));
+        i = i + 1;
+    }
+    h_desc_only(false, false);
+    h_desc_only(true, false);
+    h_desc_only(false, true);
+    h_desc_only(true, true);
+    h_bg_only(false, false);
+    h_bg_only(true, false);
+    h_bg_only(false, true);
+    h_bg_only(true, true);
+    let inp1: TtSubInput = TtSubInput { agent: tt_s("a"), description: tt_s("d"), prompt: tt_s("p"), model: Some(tt_s("")), session_id: Some(tt_s("")) };
+    let n1: TtSubInput = tt_sub_normalize(&inp1);
+    h_dump_sub_input(tt_s("norm_empty"), &n1);
+    let inp2: TtSubInput = TtSubInput { agent: tt_s("a"), description: tt_s("d"), prompt: tt_s("p"), model: Some(tt_s("m")), session_id: Some(tt_s("ses_1")) };
+    let n2: TtSubInput = tt_sub_normalize(&inp2);
+    h_dump_sub_input(tt_s("norm_keep"), &n2);
+    let inp3: TtSubInput = TtSubInput { agent: tt_s("a"), description: tt_s("d"), prompt: tt_s("p"), model: None, session_id: None };
+    let n3: TtSubInput = tt_sub_normalize(&inp3);
+    h_dump_sub_input(tt_s("norm_none"), &n3);
+    h_depth(tt_s("none"), false, tt_s(""));
+    h_depth(tt_s("null"), true, tt_s("null"));
+    h_depth(tt_s("arr"), true, tt_s("[1]"));
+    h_depth(tt_s("missing"), true, tt_s("{\"other\":1}"));
+    h_depth(tt_s("zero"), true, tt_s("{\"subagent_depth\":0}"));
+    h_depth(tt_s("two"), true, tt_s("{\"subagent_depth\":2}"));
+    h_depth(tt_s("neg"), true, tt_s("{\"subagent_depth\":-1}"));
+    h_depth(tt_s("frac"), true, tt_s("{\"subagent_depth\":2.5}"));
+    h_depth(tt_s("floatint"), true, tt_s("{\"subagent_depth\":3.0}"));
+    h_depth(tt_s("str"), true, tt_s("{\"subagent_depth\":\"3\"}"));
+    h_depth(tt_s("exp"), true, tt_s("{\"subagent_depth\":1e3}"));
+    h_depth(tt_s("bool"), true, tt_s("{\"subagent_depth\":true}"));
+    h_depth(tt_s("max53m1"), true, tt_s("{\"subagent_depth\":9007199254740991}"));
+    h_depth(tt_s("max53"), true, tt_s("{\"subagent_depth\":9007199254740992}"));
+    h_depth(tt_s("huge"), true, tt_s("{\"subagent_depth\":1e999}"));
+    h_depth(tt_s("tiny"), true, tt_s("{\"subagent_depth\":0.5}"));
+    h_depth(tt_s("negzero"), true, tt_s("{\"subagent_depth\":-0}"));
+}
+
+fn h_desc_only(wait: bool, join: bool) {
+    str_println(str_cat(str_cat(str_cat(str_cat(tt_s("desc wait="), h_bool(wait)), str_cat(tt_s(" join="), h_bool(join))), tt_s(" ")), tt_dump_str(tt_sub_description(wait, join))));
+}
+
+fn h_bg_only(wait: bool, join: bool) {
+    let o: TtSubOutput = tt_sub_background_result(wait, join, tt_s("ses_x"));
+    str_println(str_cat(str_cat(str_cat(str_cat(str_cat(tt_s("bg wait="), h_bool(wait)), str_cat(tt_s(" join="), h_bool(join))), str_cat(tt_s(" sid="), o.session_id)), str_cat(tt_s(" status="), o.status)), str_cat(tt_s(" out="), tt_dump_str(o.output))));
+}
+
+fn h_validate_case(label: Str, json_text: Str) {
+    h_scenario(str_cat(tt_s("sub_validate_"), label));
+    let j: JsonT = h_jparse(json_text);
+    let v: TtSubValidateResult = tt_sub_validate(&j);
+    if v.ok {
+        str_println(str_cat(str_cat(str_cat(str_cat(str_cat(tt_s("ok agent="), tt_dump_str(v.input.agent)), str_cat(tt_s(" desc="), tt_dump_str(v.input.description))), str_cat(tt_s(" prompt="), tt_dump_str(v.input.prompt))), str_cat(tt_s(" model="), tt_dump_opt_str(&v.input.model))), str_cat(tt_s(" sid="), tt_dump_opt_str(&v.input.session_id))));
+    } else {
+        str_println(str_cat(str_cat(tt_s("err ["), h_dump_issues(&v.issues)), tt_s("]")));
+    };
+}
+
+fn h_input_case(label: Str, json_text: Str) {
+    h_scenario(str_cat(tt_s("sub_input_"), label));
+    let j: JsonT = h_jparse(json_text);
+    let v: TtSubInputResult = tt_sub_input_of_json(&j);
+    if v.ok {
+        str_println(str_cat(tt_s("ok agent="), tt_dump_str(v.input.agent)));
+    } else {
+        str_println(str_cat(tt_s("err "), tt_dump_str(v.error)));
+    };
+}
+
+fn h_s1_validate() {
+    h_validate_case(tt_s("full"), tt_s("{\"agent\":\"a\",\"description\":\"d\",\"prompt\":\"p\",\"model\":\"m\",\"sessionID\":\"ses_1\"}"));
+    h_validate_case(tt_s("minimal"), tt_s("{\"agent\":\"a\",\"description\":\"d\",\"prompt\":\"p\"}"));
+    h_validate_case(tt_s("empty_obj"), tt_s("{}"));
+    h_validate_case(tt_s("nonstring"), tt_s("{\"agent\":1,\"description\":true,\"prompt\":null,\"model\":5,\"sessionID\":6}"));
+    h_validate_case(tt_s("empty_model_sid"), tt_s("{\"agent\":\"a\",\"description\":\"d\",\"prompt\":\"p\",\"model\":\"\",\"sessionID\":\"\"}"));
+    h_validate_case(tt_s("sid_bad"), tt_s("{\"agent\":\"a\",\"description\":\"d\",\"prompt\":\"p\",\"sessionID\":\"abc\"}"));
+    h_validate_case(tt_s("sid_short"), tt_s("{\"agent\":\"a\",\"description\":\"d\",\"prompt\":\"p\",\"sessionID\":\"se\"}"));
+    h_validate_case(tt_s("sid_ses"), tt_s("{\"agent\":\"a\",\"description\":\"d\",\"prompt\":\"p\",\"sessionID\":\"ses\"}"));
+    h_validate_case(tt_s("sid_case"), tt_s("{\"agent\":\"a\",\"description\":\"d\",\"prompt\":\"p\",\"sessionID\":\"SES_1\"}"));
+    h_validate_case(tt_s("root_arr"), tt_s("[1,2]"));
+    h_validate_case(tt_s("root_str"), tt_s("\"x\""));
+    h_validate_case(tt_s("root_null"), tt_s("null"));
+    h_validate_case(tt_s("extra"), tt_s("{\"agent\":\"a\",\"description\":\"d\",\"prompt\":\"p\",\"zzz\":1}"));
+    h_input_case(tt_s("ok"), tt_s("{\"agent\":\"a\",\"description\":\"d\",\"prompt\":\"p\"}"));
+    h_input_case(tt_s("first_issue"), tt_s("{\"description\":1}"));
+    h_input_case(tt_s("root"), tt_s("42"));
+    h_scenario(tt_s("sub_output_json"));
+    let o: TtSubOutput = TtSubOutput { session_id: tt_s("ses_1"), status: tt_s("running"), output: tt_s("hi \"x\"") };
+    let oj: JsonT = tt_sub_output_to_json(&o);
+    str_println(jsonm_to_string(&oj));
+}
+
+// ---------- S2 ----------
+
+fn h_rule(action: string, resource: string, effect: i64) -> TtRule {
+    return TtRule { action: tt_s(action), resource: tt_s(resource), effect: effect };
+}
+
+fn h_agent(id: string, name: string, mode: i64, hidden: bool, description: Option<Str>, model: Option<ModelRef>, permissions: Vec<TtRule>) -> TtAgent {
+    return TtAgent { id: tt_s(id), name: tt_s(name), model: model, description: description, mode: mode, hidden: hidden, permissions: permissions };
+}
+
+fn h_s2_selected() -> TtAgent {
+    let sel_rules: Vec<TtRule> = Vec::new();
+    sel_rules.push(h_rule("subagent", "denied1", 1));
+    sel_rules.push(h_rule("subagent", "wild-*", 1));
+    sel_rules.push(h_rule("subagent", "wild-ok", 0));
+    sel_rules.push(h_rule("*", "star-denied", 1));
+    sel_rules.push(h_rule("other", "x", 1));
+    return h_agent("build", "Build", 1, false, None, None, sel_rules);
+}
+
+fn h_s2_agents_a(agents: &Vec<TtAgent>, selected: &TtAgent) {
+    agents.push(selected);
+    agents.push(h_agent("prim", "Prim", 1, false, None, None, Vec::new()));
+    agents.push(h_agent("hid", "Hid", 0, true, None, None, Vec::new()));
+    agents.push(h_agent("denied1", "Denied", 0, false, None, None, Vec::new()));
+    agents.push(h_agent("wild-1", "Wild1", 0, false, None, None, Vec::new()));
+    agents.push(h_agent("wild-ok", "WildOk", 0, false, Some(tt_s("Does wild things")), None, Vec::new()));
+}
+
+fn h_s2_agents_b(agents: &Vec<TtAgent>) {
+    agents.push(h_agent("star-denied", "Star", 0, false, None, None, Vec::new()));
+    agents.push(h_agent("zeta", "Zeta", 0, false, Some(tt_s("Zeta agent")), None, Vec::new()));
+    agents.push(h_agent("alpha", "Alpha", 2, false, None, None, Vec::new()));
+    agents.push(h_agent("dup", "Dup1", 0, false, Some(tt_s("first dup")), None, Vec::new()));
+    agents.push(h_agent("dup", "Dup2", 0, false, Some(tt_s("second dup")), None, Vec::new()));
+}
+
+fn h_s2_mixed() {
+    let selected: TtAgent = h_s2_selected();
+    let agents: Vec<TtAgent> = Vec::new();
+    h_s2_agents_a(&agents, &selected);
+    h_s2_agents_b(&agents);
+    let registry: TtRegistry = TtRegistry { agents: agents, default: Some(tt_s("build")) };
+    h_scenario(tt_s("available_mixed"));
+    str_println(tt_dump_str(tt_sub_available_description(&registry, &selected, tt_s("BASE DESC"))));
+}
+
+fn h_s2_none() {
+    let selected: TtAgent = h_s2_selected();
+    h_scenario(tt_s("available_none"));
+    let agents2: Vec<TtAgent> = Vec::new();
+    agents2.push(selected);
+    let registry2: TtRegistry = TtRegistry { agents: agents2, default: None };
+    str_println(tt_dump_str(tt_sub_available_description(&registry2, &selected, tt_s("BASE DESC"))));
+}
+
+fn h_s2_sel2() -> TtAgent {
+    let sel2_rules: Vec<TtRule> = Vec::new();
+    sel2_rules.push(h_rule("subagent", "a?c", 1));
+    sel2_rules.push(h_rule("subagent", "sp *", 1));
+    sel2_rules.push(h_rule("subagent", "back\\slash", 1));
+    sel2_rules.push(h_rule("Subagent", "case1", 1));
+    sel2_rules.push(h_rule("subagent", "CASE2", 1));
+    sel2_rules.push(h_rule("subagent", "*", 0));
+    sel2_rules.push(h_rule("subagent", "late", 1));
+    return h_agent("build", "Build", 1, false, None, None, sel2_rules);
+}
+
+fn h_s2_agents_c(agents: &Vec<TtAgent>, sel2: &TtAgent) {
+    agents.push(sel2);
+    agents.push(h_agent("abc", "Abc", 0, false, None, None, Vec::new()));
+    agents.push(h_agent("ac", "Ac", 0, false, None, None, Vec::new()));
+    agents.push(h_agent("sp", "Sp", 0, false, None, None, Vec::new()));
+    agents.push(h_agent("sp x", "SpX", 0, false, None, None, Vec::new()));
+    agents.push(h_agent("back/slash", "Bs", 0, false, None, None, Vec::new()));
+}
+
+fn h_s2_agents_d(agents: &Vec<TtAgent>) {
+    agents.push(h_agent("case1", "Case1", 0, false, None, None, Vec::new()));
+    agents.push(h_agent("case2", "Case2", 0, false, None, None, Vec::new()));
+    agents.push(h_agent("late", "Late", 0, false, None, None, Vec::new()));
+    agents.push(h_agent("early", "Early", 0, false, None, None, Vec::new()));
+}
+
+fn h_s2_wildcards() {
+    h_scenario(tt_s("available_wildcards"));
+    let sel2: TtAgent = h_s2_sel2();
+    let agents3: Vec<TtAgent> = Vec::new();
+    h_s2_agents_c(&agents3, &sel2);
+    h_s2_agents_d(&agents3);
+    let registry3: TtRegistry = TtRegistry { agents: agents3, default: None };
+    str_println(tt_dump_str(tt_sub_available_description(&registry3, &sel2, tt_s("D"))));
+}
+
+fn h_s2() {
+    h_s2_mixed();
+    h_s2_none();
+    h_s2_wildcards();
+    h_scenario(tt_s("perm_request_sub"));
+    let ag1: TtAgent = h_agent("ag1", "Ag1", 0, false, None, None, Vec::new());
+    let pr_sub: TtPermRequest = tt_sub_permission_request(&ag1);
+    h_dump_perm_req(&pr_sub);
+}
+
+// ---------- S3 ----------
+
+fn h_show_depth(store: &TtStore, label: Str, limit: i64, id: Str) {
+    let idx: Option<i64> = tt_store_get(store, id);
+    let text: Str = tt_s("none");
+    match idx {
+        Option::Some(x) => {
+            let r: Option<i64> = tt_sub_depth_reached(store, limit, x);
+            match r {
+                Option::Some(n) => { text = str_cat(tt_s("some "), tt_int_to_str(n)); },
+                Option::None => { },
+            }
+        },
+        Option::None => { },
+    }
+    str_println(str_cat(str_cat(str_cat(label, str_cat(tt_s(" limit="), tt_int_to_str(limit))), tt_s(" ")), text));
+}
+
+fn h_mr(provider: string, id: string, variant: Option<Str>) -> TtModelRef {
+    return TtModelRef { id: tt_s(id), provider_id: tt_s(provider), variant: variant };
+}
+
+fn h_inherited(counters: &TtStore, label: Str, model: Option<TtModelRef>) {
+    let store: TtStore = h_new_store(counters);
+    let s: TtSession = tt_session_create(&store, tt_s("ses_tmp"), None, None, model, None);
+    h_save_counters(&store, counters);
+    let inh: Option<TtModelRef> = tt_sub_inherited_model(&s);
+    str_println(str_cat(str_cat(label, tt_s(" ")), tt_dump_model_opt(&inh)));
+}
+
+fn h_s3(counters: &TtStore) {
+    h_scenario(tt_s("depth_reached"));
+    let store: TtStore = h_new_store(counters);
+    tt_store_create(&store, Some(tt_s("ses_root")), None, None, None, None);
+    tt_store_create(&store, Some(tt_s("ses_c1")), Some(tt_s("ses_root")), None, None, None);
+    tt_store_create(&store, Some(tt_s("ses_c2")), Some(tt_s("ses_c1")), None, None, None);
+    tt_store_create(&store, Some(tt_s("ses_c3")), Some(tt_s("ses_c2")), None, None, None);
+    let orphan: TtSession = tt_session_create(&store, tt_s("ses_orphan"), Some(tt_s("ses_ghost")), None, None, None);
+    tt_store_put(&store, orphan);
+    h_show_depth(&store, tt_s("root_l2"), 2, tt_s("ses_root"));
+    h_show_depth(&store, tt_s("c1_l2"), 2, tt_s("ses_c1"));
+    h_show_depth(&store, tt_s("c2_l2"), 2, tt_s("ses_c2"));
+    h_show_depth(&store, tt_s("c3_l2"), 2, tt_s("ses_c3"));
+    h_show_depth(&store, tt_s("c1_l1"), 1, tt_s("ses_c1"));
+    h_show_depth(&store, tt_s("root_l0"), 0, tt_s("ses_root"));
+    h_show_depth(&store, tt_s("c3_l0"), 0, tt_s("ses_c3"));
+    h_show_depth(&store, tt_s("orphan_l2"), 2, tt_s("ses_orphan"));
+    h_show_depth(&store, tt_s("c3_l5"), 5, tt_s("ses_c3"));
+    h_save_counters(&store, counters);
+    h_scenario(tt_s("inherited_model"));
+    h_inherited(counters, tt_s("none"), None);
+    h_inherited(counters, tt_s("openai_persistent"), Some(h_mr("openai", "gpt", Some(tt_s("persistent")))));
+    h_inherited(counters, tt_s("openai_other"), Some(h_mr("openai", "gpt", Some(tt_s("fast")))));
+    h_inherited(counters, tt_s("openai_none"), Some(h_mr("openai", "gpt", None)));
+    h_inherited(counters, tt_s("other_persistent"), Some(h_mr("anthropic", "cl", Some(tt_s("persistent")))));
+    let r: ModelRef = ModelRef { provider_id: tt_s("p"), model_id: tt_s("m/x"), variant: Some(tt_s("v")) };
+    let conv: TtModelRef = tt_model_ref_of_agent(&r);
+    let conv_opt: Option<TtModelRef> = Some(conv);
+    str_println(str_cat(tt_s("model_ref_of_agent "), tt_dump_model_opt(&conv_opt)));
+}
+
+// ---------- S4 ----------
+
+fn h_base_agents() -> TtRegistry {
+    let agents: Vec<TtAgent> = Vec::new();
+    agents.push(h_agent("build", "Build", 1, false, None, None, Vec::new()));
+    agents.push(h_agent("explore", "Explore", 0, false, None, None, Vec::new()));
+    let coder_model: ModelRef = ModelRef { provider_id: tt_s("anthropic"), model_id: tt_s("claude"), variant: Some(tt_s("fast")) };
+    agents.push(h_agent("coder", "Coder", 0, false, None, Some(coder_model), Vec::new()));
+    return TtRegistry { agents: agents, default: Some(tt_s("build")) };
+}
+
+fn h_input_new() -> TtSubInput {
+    return TtSubInput { agent: tt_s("explore"), description: tt_s("find things"), prompt: tt_s("go find"), model: None, session_id: None };
+}
+
+fn h_default_script() -> TtExecScript {
+    return TtExecScript {
+        authorize_ok: true,
+        running: Vec::new(),
+        admit_ok: true,
+        switch_kind: 0,
+        create_kind: 0,
+        create_msg: tt_s(""),
+        create_id: tt_s(""),
+        resolve_kind: 0,
+        resolve_msg: tt_s(""),
+    };
+}
+
+// setup kinds: 0 ghost parent, 1 gp chain, 2 parent, 3 parent+model,
+// 4 not-child, 5 child, 6 parent+custom ids, 7 parent+stub ids
+fn h_exec_case(counters: &TtStore, label: Str, script: &TtExecScript, depth_limit: i64, wait: bool, join: bool, setup: i64, input: &TtSubInput) {
+    h_scenario(str_cat(tt_s("exec_"), label));
+    let store: TtStore = h_new_store(counters);
+    let ids: Vec<Str> = Vec::new();
+    let parent_id: Str = tt_s("ses_parent");
+    if setup == 0 {
+        parent_id = tt_s("ses_ghost");
+    } else if setup == 1 {
+        tt_store_create(&store, Some(tt_s("ses_gp")), None, None, None, None);
+        tt_store_create(&store, Some(tt_s("ses_parent")), Some(tt_s("ses_gp")), None, None, None);
+        ids.push(tt_s("ses_gp"));
+        ids.push(tt_s("ses_parent"));
+    } else if setup == 2 {
+        tt_store_create(&store, Some(tt_s("ses_parent")), None, Some(tt_s("build")), None, None);
+        ids.push(tt_s("ses_parent"));
+    } else if setup == 3 {
+        tt_store_create(&store, Some(tt_s("ses_parent")), None, Some(tt_s("build")), Some(h_mr("openai", "gpt", Some(tt_s("persistent")))), None);
+        ids.push(tt_s("ses_parent"));
+    } else if setup == 4 {
+        tt_store_create(&store, Some(tt_s("ses_parent")), None, None, None, None);
+        tt_store_create(&store, Some(tt_s("ses_other")), None, None, None, None);
+        tt_store_create(&store, Some(tt_s("ses_kid")), Some(tt_s("ses_other")), None, None, None);
+        ids.push(tt_s("ses_parent"));
+        ids.push(tt_s("ses_other"));
+        ids.push(tt_s("ses_kid"));
+    } else if setup == 5 {
+        tt_store_create(&store, Some(tt_s("ses_parent")), None, None, None, None);
+        tt_store_create(&store, Some(tt_s("ses_kid")), Some(tt_s("ses_parent")), Some(tt_s("explore")), None, Some(tt_s("kid title")));
+        ids.push(tt_s("ses_parent"));
+        ids.push(tt_s("ses_kid"));
+    } else if setup == 6 {
+        tt_store_create(&store, Some(tt_s("ses_parent")), None, None, None, None);
+        ids.push(tt_s("ses_parent"));
+        ids.push(tt_s("ses_custom"));
+    } else {
+        tt_store_create(&store, Some(tt_s("ses_parent")), None, None, None, None);
+        ids.push(tt_s("ses_parent"));
+        ids.push(tt_s("ses_stub_1"));
+    };
+    let agents: TtRegistry = h_base_agents();
+    let r: TtSubResult = tt_sub_execute_typed(&store, &agents, script, parent_id, depth_limit, wait, join, input);
+    let i: i64 = 0;
+    while i < len(r.log) {
+        str_println(r.log[i]);
+        i = i + 1;
+    }
+    if r.ok {
+        str_println(str_cat(str_cat(str_cat(tt_s("ok sid="), r.output.session_id), tt_s(" status=")), r.output.status));
+        str_println(str_cat(tt_s("content "), tt_dump_str(r.content)));
+        str_println(str_cat(tt_s("metadata "), jsonm_to_string(&r.metadata)));
+    } else {
+        h_dump_failure(&r.failure);
+    };
+    h_dump_store(&store, &ids);
+    h_save_counters(&store, counters);
+}
+
+fn h_s4(counters: &TtStore) {
+    let inp: TtSubInput = h_input_new();
+    let ds: TtExecScript = h_default_script();
+    h_exec_case(counters, tt_s("parent_missing"), &ds, 2, false, false, 0, &inp);
+    h_exec_case(counters, tt_s("depth_reached"), &ds, 1, false, false, 1, &inp);
+    let inp_nope: TtSubInput = TtSubInput { agent: tt_s("nope"), description: inp.description, prompt: inp.prompt, model: None, session_id: None };
+    h_exec_case(counters, tt_s("unknown_agent"), &ds, 2, false, false, 2, &inp_nope);
+    let inp_build: TtSubInput = TtSubInput { agent: tt_s("build"), description: inp.description, prompt: inp.prompt, model: None, session_id: None };
+    h_exec_case(counters, tt_s("primary_agent"), &ds, 2, false, false, 2, &inp_build);
+    let denied: TtExecScript = h_default_script();
+    denied.authorize_ok = false;
+    h_exec_case(counters, tt_s("denied"), &denied, 2, false, false, 2, &inp);
+    h_exec_case(counters, tt_s("new_child"), &ds, 2, false, false, 2, &inp);
+    h_exec_case(counters, tt_s("new_child_wait_join"), &ds, 2, true, true, 2, &inp);
+    let inp_coder: TtSubInput = TtSubInput { agent: tt_s("coder"), description: inp.description, prompt: inp.prompt, model: None, session_id: None };
+    h_exec_case(counters, tt_s("new_child_agent_model"), &ds, 2, false, false, 2, &inp_coder);
+    h_exec_case(counters, tt_s("new_child_inherit"), &ds, 2, false, false, 3, &inp);
+    h_s4_b(counters);
+}
+
+fn h_s4_b(counters: &TtStore) {
+    let inp: TtSubInput = h_input_new();
+    let ds: TtExecScript = h_default_script();
+    h_exec_model_case(counters, tt_s("new_child_override"), &ds, tt_s("prov/mod#var"));
+    h_exec_model_case(counters, tt_s("override_bad_noslash"), &ds, tt_s("noslash"));
+    h_exec_model_case(counters, tt_s("override_bad_empty_model"), &ds, tt_s("prov/"));
+    h_exec_model_case(counters, tt_s("override_bad_empty_variant"), &ds, tt_s("prov/mod#"));
+    h_exec_model_case(counters, tt_s("override_bad_hash"), &ds, tt_s("prov/mod#a#b"));
+    let rfail: TtExecScript = h_default_script();
+    rfail.resolve_kind = 1;
+    rfail.resolve_msg = tt_s("custom resolve fail");
+    h_exec_model_case(counters, tt_s("override_custom_fail"), &rfail, tt_s("prov/mod"));
+    let inp_missing: TtSubInput = TtSubInput { agent: inp.agent, description: inp.description, prompt: inp.prompt, model: None, session_id: Some(tt_s("ses_nope")) };
+    h_exec_case(counters, tt_s("session_missing"), &ds, 2, false, false, 2, &inp_missing);
+    let inp_kid: TtSubInput = TtSubInput { agent: inp.agent, description: inp.description, prompt: inp.prompt, model: None, session_id: Some(tt_s("ses_kid")) };
+    h_exec_case(counters, tt_s("session_not_child"), &ds, 2, false, false, 4, &inp_kid);
+    let inp_more: TtSubInput = TtSubInput { agent: inp.agent, description: inp.description, prompt: tt_s("more"), model: None, session_id: Some(tt_s("ses_kid")) };
+    h_exec_case(counters, tt_s("continue_same"), &ds, 2, false, false, 5, &inp_more);
+    let running: TtExecScript = h_default_script();
+    running.running.push(tt_s("ses_kid"));
+    h_exec_case(counters, tt_s("continue_running"), &running, 2, false, false, 5, &inp_more);
+    h_s4_c(counters);
+}
+
+fn h_s4_c(counters: &TtStore) {
+    let inp: TtSubInput = h_input_new();
+    let ds: TtExecScript = h_default_script();
+    let inp_kid: TtSubInput = TtSubInput { agent: inp.agent, description: inp.description, prompt: inp.prompt, model: None, session_id: Some(tt_s("ses_kid")) };
+    let inp_coder_kid: TtSubInput = TtSubInput { agent: tt_s("coder"), description: inp.description, prompt: inp.prompt, model: None, session_id: Some(tt_s("ses_kid")) };
+    h_exec_case(counters, tt_s("continue_switch_agent"), &ds, 2, false, false, 5, &inp_coder_kid);
+    let inp_model_kid: TtSubInput = TtSubInput { agent: inp.agent, description: inp.description, prompt: inp.prompt, model: Some(tt_s("prov/mod")), session_id: Some(tt_s("ses_kid")) };
+    h_exec_case(counters, tt_s("continue_switch_model_only"), &ds, 2, false, false, 5, &inp_model_kid);
+    let inp_both: TtSubInput = TtSubInput { agent: tt_s("coder"), description: inp.description, prompt: inp.prompt, model: Some(tt_s("prov/mod#v")), session_id: Some(tt_s("ses_kid")) };
+    h_exec_case(counters, tt_s("continue_switch_both"), &ds, 2, false, false, 5, &inp_both);
+    let swok: TtExecScript = h_default_script();
+    swok.switch_kind = 1;
+    h_exec_case(counters, tt_s("continue_switch_custom_ok"), &swok, 2, false, false, 5, &inp_coder_kid);
+    let swfail: TtExecScript = h_default_script();
+    swfail.switch_kind = 2;
+    h_exec_case(counters, tt_s("continue_switch_fail"), &swfail, 2, false, false, 5, &inp_coder_kid);
+    h_exec_case(counters, tt_s("continue_same_custom_switch_not_called"), &swok, 2, false, false, 5, &inp_kid);
+    let folder: TtExecScript = h_default_script();
+    folder.create_kind = 1;
+    folder.create_msg = tt_s("folder gone");
+    h_exec_case(counters, tt_s("create_folder_fail"), &folder, 2, false, false, 2, &inp);
+    let other: TtExecScript = h_default_script();
+    other.create_kind = 2;
+    h_exec_case(counters, tt_s("create_other_fail"), &other, 2, false, false, 2, &inp);
+    let custom: TtExecScript = h_default_script();
+    custom.create_kind = 3;
+    custom.create_id = tt_s("ses_custom");
+    h_exec_case(counters, tt_s("create_custom_id"), &custom, 2, false, false, 6, &inp);
+    let admitfail: TtExecScript = h_default_script();
+    admitfail.admit_ok = false;
+    h_exec_case(counters, tt_s("admit_fail"), &admitfail, 2, false, false, 7, &inp);
+    h_scenario(tt_s("exec_string_error"));
+    let store: TtStore = h_new_store(counters);
+    let agents: TtRegistry = h_base_agents();
+    let ds2: TtExecScript = h_default_script();
+    let r: TtSubExecStrResult = tt_sub_execute(&store, &agents, &ds2, tt_s("ses_ghost"), 2, false, false, &inp);
+    if r.ok {
+        str_println(tt_s("ok"));
+    } else {
+        str_println(str_cat(tt_s("err "), tt_dump_str(r.error)));
+    };
+    h_save_counters(&store, counters);
+}
+
+fn h_exec_model_case(counters: &TtStore, label: Str, script: &TtExecScript, model: Str) {
+    let inp: TtSubInput = h_input_new();
+    let with_model: TtSubInput = TtSubInput { agent: inp.agent, description: inp.description, prompt: inp.prompt, model: Some(model), session_id: None };
+    h_exec_case(counters, label, script, 2, false, false, 2, &with_model);
+}
+
+// ---------- S5 ----------
+
+fn h_q1() -> TtQPrompt {
+    let options: Vec<TtQOption> = Vec::new();
+    options.push(TtQOption { label: tt_s("A"), description: tt_s("first") });
+    options.push(TtQOption { label: tt_s("B"), description: tt_s("second") });
+    return TtQPrompt { question: tt_s("Pick one?"), header: tt_s("Pick"), options: options, multiple: None };
+}
+
+fn h_q2() -> TtQPrompt {
+    let options: Vec<TtQOption> = Vec::new();
+    options.push(TtQOption { label: tt_s("X"), description: tt_s("x") });
+    return TtQPrompt { question: tt_s("Many?"), header: tt_s("Many"), options: options, multiple: Some(true) };
+}
+
+fn h_dump_field(f: &TtQField) {
+    let opts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(f.options) {
+        opts.push(str_cat(str_cat(str_cat(tt_dump_str(f.options[i].value), tt_s("|")), tt_dump_str(f.options[i].label)), str_cat(tt_s("|"), tt_dump_str(f.options[i].description))));
+        i = i + 1;
+    }
+    str_println(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(tt_s("field key="), f.key), str_cat(tt_s(" title="), tt_dump_str(f.title))), str_cat(tt_s(" desc="), tt_dump_str(f.description))), str_cat(tt_s(" type="), f.type_)), str_cat(tt_s(" custom="), h_bool(f.custom))), str_cat(tt_s(" opts=["), str_cat(tt_join(&opts, tt_s(";")), tt_s("]")))));
+}
+
+fn h_dump_form(label: Str, fr: &TtQFormRequest) {
+    str_println(str_cat(str_cat(str_cat(str_cat(tt_s("form "), label), str_cat(tt_s(" sid="), fr.session_id)), str_cat(tt_s(" title="), tt_dump_str(fr.title))), str_cat(tt_s(" meta="), jsonm_to_string(&fr.metadata))));
+    let i: i64 = 0;
+    while i < len(fr.fields) {
+        h_dump_field(&fr.fields[i]);
+        i = i + 1;
+    }
+}
+
+fn h_content(label: Str, questions: &Vec<TtQPrompt>, answers: &Vec<Vec<Str>>) {
+    str_println(str_cat(str_cat(str_cat(tt_s("content "), label), tt_s(" ")), tt_dump_str(tt_q_to_model_content(questions, answers))));
+}
+
+fn h_strs(items: Vec<Str>) -> Vec<Str> {
+    return items;
+}
+
+fn h_s5() {
+    h_scenario(tt_s("question_pure"));
+    str_println(str_cat(str_cat(str_cat(tt_s("name="), tt_q_name()), str_cat(tt_s(" id="), tt_q_id())), str_cat(tt_s(" codemode="), h_bool(false))));
+    str_println(str_cat(tt_s("desc "), tt_dump_str(tt_q_description())));
+    let pr_q: TtPermRequest = tt_q_permission_request();
+    h_dump_perm_req(&pr_q);
+    str_println(str_cat(tt_s("cancelled_msg "), tt_dump_str(tt_q_cancelled_message())));
+    let q1: TtQPrompt = h_q1();
+    let q2: TtQPrompt = h_q2();
+    let f0: TtQField = tt_q_to_field(&q1, 0);
+    h_dump_field(&f0);
+    let f3: TtQField = tt_q_to_field(&q2, 3);
+    h_dump_field(&f3);
+    let q1f: TtQPrompt = TtQPrompt { question: q1.question, header: q1.header, options: q1.options, multiple: Some(false) };
+    let f1: TtQField = tt_q_to_field(&q1f, 1);
+    h_dump_field(&f1);
+    let questions: Vec<TtQPrompt> = Vec::new();
+    questions.push(h_q1());
+    questions.push(h_q2());
+    let input: TtQInput = TtQInput { questions: questions };
+    let cq: Vec<TtQPrompt> = Vec::new();
+    cq.push(h_q1());
+    cq.push(h_q2());
+    let form_full: TtQFormRequest = tt_q_form_request(tt_s("ses_1"), Some(tt_s("msg_9")), Some(tt_s("call_p")), tt_s("call_1"), &input);
+    h_dump_form(tt_s("full"), &form_full);
+    let questions1: Vec<TtQPrompt> = Vec::new();
+    questions1.push(h_q1());
+    let input1: TtQInput = TtQInput { questions: questions1 };
+    let form_bare: TtQFormRequest = tt_q_form_request(tt_s("ses_1"), None, None, tt_s("call_1"), &input1);
+    h_dump_form(tt_s("bare"), &form_bare);
+    let input0: TtQInput = TtQInput { questions: Vec::new() };
+    let form_msg: TtQFormRequest = tt_q_form_request(tt_s("ses_1"), Some(tt_s("msg_9")), None, tt_s("call_1"), &input0);
+    h_dump_form(tt_s("msg_only"), &form_msg);
+    h_s5_content(&cq);
+}
+
+fn h_s5_content(cq: &Vec<TtQPrompt>) {
+    let a_both: Vec<Vec<Str>> = Vec::new();
+    a_both.push(h_one(tt_s("A")));
+    a_both.push(h_two(tt_s("X"), tt_s("Y")));
+    h_content(tt_s("both"), cq, &a_both);
+    let a_ef: Vec<Vec<Str>> = Vec::new();
+    a_ef.push(Vec::new());
+    a_ef.push(h_one(tt_s("X")));
+    h_content(tt_s("empty_first"), cq, &a_ef);
+    let a_missing: Vec<Vec<Str>> = Vec::new();
+    a_missing.push(h_one(tt_s("A")));
+    h_content(tt_s("missing"), cq, &a_missing);
+    let a_none: Vec<Vec<Str>> = Vec::new();
+    h_content(tt_s("none"), cq, &a_none);
+    let a_extra: Vec<Vec<Str>> = Vec::new();
+    a_extra.push(h_one(tt_s("A")));
+    a_extra.push(h_one(tt_s("X")));
+    a_extra.push(h_one(tt_s("Z")));
+    h_content(tt_s("extra"), cq, &a_extra);
+}
+
+fn h_one(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_two(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_qexec_case(label: Str, authorize_ok: bool, state: &TtQFormState, input: &TtQInput) {
+    h_scenario(str_cat(tt_s("qexec_"), label));
+    let r: TtQResult = tt_q_execute(authorize_ok, state, tt_s("ses_1"), None, None, tt_s("call_1"), input);
+    let i: i64 = 0;
+    while i < len(r.log) {
+        str_println(r.log[i]);
+        i = i + 1;
+    }
+    if r.kind == 2 {
+        str_println(tt_s("raised cancelled"));
+    } else if r.kind == 1 {
+        str_println(str_cat(tt_s("err "), tt_dump_str(r.error)));
+    } else {
+        let parts: Vec<Str> = Vec::new();
+        i = 0;
+        while i < len(r.output.answers) {
+            let inner: Vec<Str> = Vec::new();
+            let j: i64 = 0;
+            while j < len(r.output.answers[i]) {
+                inner.push(tt_dump_str(r.output.answers[i][j]));
+                j = j + 1;
+            }
+            parts.push(str_cat(tt_s("["), str_cat(tt_join(&inner, tt_s(",")), tt_s("]"))));
+            i = i + 1;
+        }
+        str_println(str_cat(str_cat(tt_s("ok answers=["), tt_join(&parts, tt_s(";"))), tt_s("]")));
+        str_println(str_cat(tt_s("content "), tt_dump_str(r.content)));
+        str_println(str_cat(tt_s("metadata "), jsonm_to_string(&r.metadata)));
+    };
+}
+
+fn h_qstate(kind: i64, msg: Str, answers: Vec<TtQAnswerPair>) -> TtQFormState {
+    return TtQFormState { kind: kind, msg: msg, answers: answers };
+}
+
+fn h_s5_exec() {
+    let q1: TtQPrompt = h_q1_short();
+    let q2: TtQPrompt = h_q2();
+    let questions: Vec<TtQPrompt> = Vec::new();
+    questions.push(h_q1());
+    questions.push(h_q2());
+    let input: TtQInput = TtQInput { questions: questions };
+    let cq: Vec<TtQPrompt> = Vec::new();
+    cq.push(h_q1());
+    cq.push(h_q2());
+    let st_denied: TtQFormState = h_qstate(0, tt_s(""), Vec::new());
+    h_qexec_case(tt_s("denied"), false, &st_denied, &input);
+    let st_cmsg: TtQFormState = h_qstate(1, tt_s("user said no"), Vec::new());
+    h_qexec_case(tt_s("cancelled_msg"), true, &st_cmsg, &input);
+    let st_cbare: TtQFormState = h_qstate(2, tt_s(""), Vec::new());
+    h_qexec_case(tt_s("cancelled_bare"), true, &st_cbare, &input);
+    h_s5_exec_b(&input);
+}
+
+fn h_s5_exec_b(input: &TtQInput) {
+    let ans1: Vec<TtQAnswerPair> = Vec::new();
+    ans1.push(TtQAnswerPair { key: tt_s("q0"), value: TtQAnswerValue { multiple: false, values: h_one(tt_s("A")) } });
+    ans1.push(TtQAnswerPair { key: tt_s("q1"), value: TtQAnswerValue { multiple: true, values: h_two(tt_s("X"), tt_s("Y")) } });
+    let st1: TtQFormState = h_qstate(0, tt_s(""), ans1);
+    h_qexec_case(tt_s("answered"), true, &st1, input);
+    let ans2: Vec<TtQAnswerPair> = Vec::new();
+    ans2.push(TtQAnswerPair { key: tt_s("q1"), value: TtQAnswerValue { multiple: false, values: h_one(tt_s("only")) } });
+    let st2: TtQFormState = h_qstate(0, tt_s(""), ans2);
+    h_qexec_case(tt_s("answered_partial"), true, &st2, input);
+    let ans3: Vec<TtQAnswerPair> = Vec::new();
+    ans3.push(TtQAnswerPair { key: tt_s("q9"), value: TtQAnswerValue { multiple: false, values: h_one(tt_s("zzz")) } });
+    ans3.push(TtQAnswerPair { key: tt_s("q0"), value: TtQAnswerValue { multiple: true, values: Vec::new() } });
+    let st3: TtQFormState = h_qstate(0, tt_s(""), ans3);
+    h_qexec_case(tt_s("answered_extra"), true, &st3, input);
+    let ans4: Vec<TtQAnswerPair> = Vec::new();
+    ans4.push(TtQAnswerPair { key: tt_s("q0"), value: TtQAnswerValue { multiple: false, values: h_one(tt_s("first")) } });
+    ans4.push(TtQAnswerPair { key: tt_s("q0"), value: TtQAnswerValue { multiple: false, values: h_one(tt_s("second")) } });
+    let st4: TtQFormState = h_qstate(0, tt_s(""), ans4);
+    h_qexec_case(tt_s("answered_dup_key"), true, &st4, input);
+}
+
+fn h_q1_short() -> TtQPrompt {
+    let options: Vec<TtQOption> = Vec::new();
+    options.push(TtQOption { label: tt_s("A"), description: tt_s("first") });
+    return TtQPrompt { question: tt_s("Pick one?"), header: tt_s("Pick"), options: options, multiple: None };
+}
+
+fn h_qvalidate_case(label: Str, json_text: Str) {
+    h_scenario(str_cat(tt_s("q_validate_"), label));
+    let j: JsonT = h_jparse(json_text);
+    let v: TtQValidateResult = tt_q_validate(&j);
+    if v.ok {
+        str_println(str_cat(tt_s("ok n="), tt_int_to_str(len(v.input.questions))));
+        let i: i64 = 0;
+        while i < len(v.input.questions) {
+            let q: TtQPrompt = v.input.questions[i];
+            let mult: Str = tt_s("~");
+            match q.multiple {
+                Option::Some(b) => { mult = h_bool(b); },
+                Option::None => { },
+            }
+            let opts: Vec<Str> = Vec::new();
+            let k: i64 = 0;
+            while k < len(q.options) {
+                opts.push(str_cat(tt_dump_str(q.options[k].label), str_cat(tt_s("|"), tt_dump_str(q.options[k].description))));
+                k = k + 1;
+            }
+            str_println(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(tt_s("q"), tt_int_to_str(i)), str_cat(tt_s(" question="), tt_dump_str(q.question))), str_cat(tt_s(" header="), tt_dump_str(q.header))), str_cat(tt_s(" multiple="), mult)), str_cat(tt_s(" opts=["), tt_join(&opts, tt_s(";")))), tt_s("]")));
+            i = i + 1;
+        }
+    } else {
+        str_println(str_cat(str_cat(tt_s("err ["), h_dump_issues(&v.issues)), tt_s("]")));
+    };
+}
+
+fn h_s5_validate() {
+    h_qvalidate_case(tt_s("full"), tt_s("{\"questions\":[{\"question\":\"Q?\",\"header\":\"H\",\"options\":[{\"label\":\"A\",\"description\":\"a\"}],\"multiple\":true}]}"));
+    h_qvalidate_case(tt_s("minimal"), tt_s("{\"questions\":[{\"question\":\"Q?\",\"header\":\"H\",\"options\":[]}]}"));
+    h_qvalidate_case(tt_s("root_arr"), tt_s("[]"));
+    h_qvalidate_case(tt_s("missing"), tt_s("{}"));
+    h_qvalidate_case(tt_s("nonarray"), tt_s("{\"questions\":{}}"));
+    h_qvalidate_case(tt_s("empty"), tt_s("{\"questions\":[]}"));
+    h_qvalidate_case(tt_s("prompt_nonobj"), tt_s("{\"questions\":[5]}"));
+    h_qvalidate_case(tt_s("prompt_missing_fields"), tt_s("{\"questions\":[{}]}"));
+    h_qvalidate_case(tt_s("prompt_nonstring"), tt_s("{\"questions\":[{\"question\":1,\"header\":2,\"options\":\"x\",\"multiple\":\"y\"}]}"));
+    h_qvalidate_case(tt_s("option_nonobj"), tt_s("{\"questions\":[{\"question\":\"Q\",\"header\":\"H\",\"options\":[7]}]}"));
+    h_qvalidate_case(tt_s("option_missing"), tt_s("{\"questions\":[{\"question\":\"Q\",\"header\":\"H\",\"options\":[{}]}]}"));
+    h_qvalidate_case(tt_s("option_nonstring"), tt_s("{\"questions\":[{\"question\":\"Q\",\"header\":\"H\",\"options\":[{\"label\":1,\"description\":2}]}]}"));
+    h_qvalidate_case(tt_s("multi_issues"), tt_s("{\"questions\":[{\"question\":\"Q\",\"options\":[{\"label\":\"A\"}]},9]}"));
+    h_scenario(tt_s("q_input_first"));
+    let j: JsonT = h_jparse(tt_s("{\"questions\":[]}"));
+    let v: TtQInputResult = tt_q_input_of_json(&j);
+    if v.ok {
+        str_println(tt_s("ok"));
+    } else {
+        str_println(str_cat(tt_s("err "), tt_dump_str(v.error)));
+    };
+}
+
+// ---------- S6 ----------
+
+fn h_todo(content: string, status: i64) -> TtTodoInfo {
+    return TtTodoInfo { content: tt_s(content), status: status };
+}
+
+fn h_summ(label: Str, todos: &Vec<TtTodoInfo>) {
+    str_println(str_cat(str_cat(str_cat(tt_s("summarize "), label), tt_s(" ")), tt_dump_str(tt_todo_summarize(todos))));
+}
+
+fn h_s6() {
+    h_scenario(tt_s("todo_pure"));
+    str_println(str_cat(str_cat(str_cat(tt_s("name="), tt_todo_name()), str_cat(tt_s(" id="), tt_todo_id())), str_cat(tt_s(" codemode="), h_bool(false))));
+    str_println(str_cat(tt_s("desc "), tt_dump_str(tt_todo_description())));
+    str_println(str_cat(str_cat(tt_s("available t="), h_bool(tt_todo_available(true))), str_cat(tt_s(" f="), h_bool(tt_todo_available(false)))));
+    let pr_t: TtPermRequest = tt_todo_permission_request();
+    h_dump_perm_req(&pr_t);
+    h_status_case(tt_s("pending"));
+    h_status_case(tt_s("in_progress"));
+    h_status_case(tt_s("completed"));
+    h_status_case(tt_s("cancelled"));
+    h_status_case(tt_s("done"));
+    h_status_case(tt_s(""));
+    h_status_case(tt_s("Pending"));
+    let t0: Vec<TtTodoInfo> = Vec::new();
+    h_summ(tt_s("empty"), &t0);
+    let t1: Vec<TtTodoInfo> = Vec::new();
+    t1.push(h_todo("a", 0));
+    h_summ(tt_s("one_pending"), &t1);
+    let t2: Vec<TtTodoInfo> = Vec::new();
+    t2.push(h_todo("a", 2));
+    t2.push(h_todo("b", 2));
+    h_summ(tt_s("all_done"), &t2);
+    let t3: Vec<TtTodoInfo> = Vec::new();
+    t3.push(h_todo("a", 2));
+    t3.push(h_todo("b", 1));
+    t3.push(h_todo("c", 0));
+    t3.push(h_todo("d", 3));
+    t3.push(h_todo("e", 1));
+    h_summ(tt_s("mixed"), &t3);
+    let t4: Vec<TtTodoInfo> = Vec::new();
+    t4.push(TtTodoInfo { content: tt_s("say \"hi\"\nbye"), status: 1 });
+    h_summ(tt_s("active_escape"), &t4);
+    let t5: Vec<TtTodoInfo> = Vec::new();
+    t5.push(h_todo("x", 3));
+    h_summ(tt_s("only_cancelled"), &t5);
+    let t6: Vec<TtTodoInfo> = Vec::new();
+    t6.push(h_todo("a", 0));
+    t6.push(h_todo("b", 1));
+    let t6j: JsonT = tt_todo_todos_to_json(&t6);
+    str_println(str_cat(tt_s("todos_json "), jsonm_to_string(&t6j)));
+}
+
+fn h_status_case(s: Str) {
+    let parsed: Option<i64> = tt_todo_status_of_string(s);
+    let out: Str = tt_s("~");
+    match parsed {
+        Option::Some(v) => { out = tt_todo_status_to_string(v); },
+        Option::None => { },
+    }
+    str_println(str_cat(str_cat(str_cat(tt_s("status "), tt_dump_str(s)), tt_s(" -> ")), out));
+}
+
+fn h_todo_show(label: Str, r: &TtTodoResult) {
+    if r.ok {
+        str_println(str_cat(str_cat(str_cat(label, tt_s(" ok content=")), tt_dump_str(r.content)), str_cat(tt_s(" meta="), jsonm_to_string(&r.metadata))));
+    } else {
+        str_println(str_cat(str_cat(label, tt_s(" err ")), tt_dump_str(r.error)));
+    };
+}
+
+fn h_s6_exec() {
+    h_scenario(tt_s("todo_exec"));
+    let todos1: Vec<TtTodoInfo> = Vec::new();
+    todos1.push(h_todo("a", 1));
+    todos1.push(h_todo("b", 0));
+    let input1: TtTodoInput = TtTodoInput { todos: todos1 };
+    let todos2: Vec<TtTodoInfo> = Vec::new();
+    todos2.push(h_todo("a", 2));
+    let input2: TtTodoInput = TtTodoInput { todos: todos2 };
+    let state: TtTodoState = TtTodoState { current: Vec::new() };
+    let tr_denied: TtTodoResult = tt_todo_execute(false, &state, false, &input1);
+    h_todo_show(tt_s("denied"), &tr_denied);
+    let tr_no_state: TtTodoResult = tt_todo_execute(true, &state, false, &input1);
+    h_todo_show(tt_s("no_state"), &tr_no_state);
+    let tr_state1: TtTodoResult = tt_todo_execute(true, &state, true, &input1);
+    h_todo_show(tt_s("state1"), &tr_state1);
+    let sj1: JsonT = tt_todo_todos_to_json(&state.current);
+    str_println(str_cat(tt_s("state_after1 "), jsonm_to_string(&sj1)));
+    let tr_state2: TtTodoResult = tt_todo_execute(true, &state, true, &input2);
+    h_todo_show(tt_s("state2"), &tr_state2);
+    let sj2: JsonT = tt_todo_todos_to_json(&state.current);
+    str_println(str_cat(tt_s("state_after2 "), jsonm_to_string(&sj2)));
+    let tr_state_denied_keeps: TtTodoResult = tt_todo_execute(false, &state, true, &input1);
+    h_todo_show(tt_s("state_denied_keeps"), &tr_state_denied_keeps);
+    let sj3: JsonT = tt_todo_todos_to_json(&state.current);
+    str_println(str_cat(tt_s("state_after_denied "), jsonm_to_string(&sj3)));
+}
+
+fn h_tvalidate_case(label: Str, json_text: Str) {
+    h_scenario(str_cat(tt_s("t_validate_"), label));
+    let j: JsonT = h_jparse(json_text);
+    let v: TtTodoValidateResult = tt_todo_validate(&j);
+    if v.ok {
+        let vj: JsonT = tt_todo_todos_to_json(&v.input.todos);
+        str_println(str_cat(tt_s("ok "), jsonm_to_string(&vj)));
+    } else {
+        str_println(str_cat(str_cat(tt_s("err ["), h_dump_issues(&v.issues)), tt_s("]")));
+    };
+}
+
+fn h_s6_validate() {
+    h_tvalidate_case(tt_s("full"), tt_s("{\"todos\":[{\"content\":\"a\",\"status\":\"pending\"},{\"content\":\"b\",\"status\":\"in_progress\"},{\"content\":\"c\",\"status\":\"completed\"},{\"content\":\"d\",\"status\":\"cancelled\"}]}"));
+    h_tvalidate_case(tt_s("empty"), tt_s("{\"todos\":[]}"));
+    h_tvalidate_case(tt_s("root"), tt_s("\"x\""));
+    h_tvalidate_case(tt_s("missing"), tt_s("{}"));
+    h_tvalidate_case(tt_s("nonarray"), tt_s("{\"todos\":{}}"));
+    h_tvalidate_case(tt_s("item_nonobj"), tt_s("{\"todos\":[3]}"));
+    h_tvalidate_case(tt_s("item_missing"), tt_s("{\"todos\":[{}]}"));
+    h_tvalidate_case(tt_s("content_nonstring"), tt_s("{\"todos\":[{\"content\":1,\"status\":\"pending\"}]}"));
+    h_tvalidate_case(tt_s("status_bad"), tt_s("{\"todos\":[{\"content\":\"a\",\"status\":\"done\"}]}"));
+    h_tvalidate_case(tt_s("status_nonstring"), tt_s("{\"todos\":[{\"content\":\"a\",\"status\":1}]}"));
+    h_tvalidate_case(tt_s("multi"), tt_s("{\"todos\":[{\"status\":\"x\"},5]}"));
+    h_scenario(tt_s("t_input_first"));
+    let j: JsonT = h_jparse(tt_s("{}"));
+    let v: TtTodoInputResult = tt_todo_input_of_json(&j);
+    if v.ok {
+        str_println(tt_s("ok"));
+    } else {
+        str_println(str_cat(tt_s("err "), tt_dump_str(v.error)));
+    };
+}
+
+fn main() {
+    let counters: TtStore = tt_store_new();
+    h_s0();
+    h_s1();
+    h_s1_validate();
+    h_s2();
+    h_s3(&counters);
+    h_s4(&counters);
+    h_s5();
+    h_s5_exec();
+    h_s5_validate();
+    h_s6();
+    h_s6_exec();
+    h_s6_validate();
+    str_println(tt_s("== done"));
+}

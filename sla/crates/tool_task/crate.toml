@@ -1,0 +1,4 @@
+name = "tool_task"
+deps = ["str_util", "json", "model_ref", "generation"]
+entry = "src/tool_task.sla"
+oracle = "lib/tool_task.ml"
