@@ -2,7 +2,7 @@
    closure of lib/models_catalog.ml: the record types plus
    empty_provider / empty_model. The real module pulls in
    Service and the whole catalog machinery, which
-   subscription_models never reaches (TODO(G220)). *)
+   subscription_models never reaches (TODO(G252)). *)
 
 type activation = Auto | Enabled | Disabled
 

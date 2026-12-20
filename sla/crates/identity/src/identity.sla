@@ -12,15 +12,15 @@
 //     metadata URLs/decode/issuer validation, form_encode,
 //     token client auth, authorization_url,
 //     prepare_authorization_url, parse_oauth_error, SHA-256
-//     PKCE) is mirrored locally as idm_* (TODO(G250)).
+//     PKCE) is mirrored locally as idm_* (TODO(G257)).
 //   - The Oauth_exec host face (transport, clock, loopback
 //     listener/poll/respond, state/verifier entropy) is an
 //     injected script on IdEnv; its pure helpers
 //     (base64url_decode, query_params, pasted) are mirrored
-//     as idx_* (TODO(G251)). Callback pages come from the
+//     as idx_* (TODO(G258)). Callback pages come from the
 //     oauth_page crate.
 //   - run_command's fork/exec/pipe/timeout host is scripted
-//     outcomes keyed by argv (TODO(G252)); the differential
+//     outcomes keyed by argv (TODO(G259)); the differential
 //     oracle runs the real commands.
 //   - The authorize pending (poll/submit/cancel closures)
 //     becomes IdAuthState driven by id_auth_poll /
@@ -28,7 +28,7 @@
 //     closures become IdService + id_service_* functions
 //     over IdEnv's credential rows and save script.
 //   - int_of_float overflow is unspecified in OCaml; the
-//     differential covers in-range values (TODO(G254)).
+//     differential covers in-range values (TODO(G260)).
 @import "../../credential/src/credential.sla"
 @import "../../oauth_page/src/oauth_page.sla"
 
@@ -421,7 +421,7 @@ fn id_code_challenge(verifier: Str) -> Str {
     return id_b64_encode(id_sha256(verifier), true, false);
 }
 
-// --- Mcp_remote pure mirrors (TODO(G250)) ---
+// --- Mcp_remote pure mirrors (TODO(G257)) ---
 
 struct IdUrlParts {
     ok: bool,
@@ -761,7 +761,7 @@ fn idm_parse_oauth_error(body: Str) -> IdOauthError {
     };
 }
 
-// --- Oauth_exec pure mirrors (TODO(G251)) ---
+// --- Oauth_exec pure mirrors (TODO(G258)) ---
 
 fn idx_hex_val(c: i64) -> i64 {
     if c >= 48 && c <= 57 { return c - 48; };
@@ -1415,7 +1415,7 @@ fn id_sign_in_label(identity: &IdOidc, credential: &CrValue) -> Str {
 }
 
 // --- host environment (Oauth_exec.env + listener + command
-// spawn, scripted; TODO(G251)/TODO(G252)) ---
+// spawn, scripted; TODO(G258)/TODO(G259)) ---
 
 struct IdTransportResp {
     is_error: bool,

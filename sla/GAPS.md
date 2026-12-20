@@ -3493,3 +3493,209 @@ idempotence), formatter_of_config and the session /
 multistep runner creations are modelled as trace
 effects carrying directory/project/db identity and the
 optional-argument presence flags the original forwards.
+## G257 - identity mirrors the Mcp_remote pure surface (batch AB2)
+
+lib/identity.ml calls Mcp_remote for discovery metadata
+URLs/decode/issuer validation, form encoding, token client
+auth negotiation, authorization URL building (incl. the
+SHA-256 PKCE challenge), Google access_type preparation,
+and OAuth error parsing. No mcp_remote crate exists yet,
+so the identity crate mirrors that pure surface locally
+as idm_* (parse_url, metadata URLs, decode, issuer
+normalization, url_encode/form_encode, token auth,
+authorization_url, prepare_authorization_url,
+parse_oauth_error, SHA-256/base64url/base64). The
+differential oracle compiles lib/identity.ml against a
+Mcp_remote double whose pure parts are copied verbatim
+from lib/mcp_remote.ml. Reconcile when mcp_remote is
+ported.
+
+## G258 - identity Oauth_exec host face injected (batch AB2)
+
+Identity's transport, clock, loopback listener/poll/
+respond, and state/verifier entropy (Mcp_remote.new_state
+/new_code_verifier read /dev/urandom) are injected
+scripts on IdEnv: a transport response queue with a
+request log, a now_ms sequence (pop, clamp to last), a
+listen outcome queue (bound / addr-in-use / other, the
+in-use message computed by identity's own format), a
+poll target queue whose requests carry params parsed by
+the mirrored idx_query_params and a once-guarded respond
+log, and scripted state/verifier values. The pure
+Oauth_exec helpers identity uses (base64url_decode,
+query_params/url_decode, pasted) are mirrored as idx_*;
+callback pages come from the oauth_page crate. The
+authorize pending's poll/submit/cancel closures become
+IdAuthState driven by id_auth_poll/id_auth_submit/
+id_auth_cancel, preserving the original's re-exchange on
+repeated polls and first-received-wins submit semantics.
+Wire IdEnv to a real transport/listener when the host
+layer is ported.
+
+## G259 - identity run_command subprocess host scripted (batch AB2)
+
+run_command forks/execs argv with stdin from /dev/null,
+captures stdout up to 1 MiB (a chunk that would cross the
+cap is dropped and sets truncated), kills on timeout,
+and maps signals to 128 + OCaml's abstract signal number
+(SIGKILL yields 121, not 137). The port models it as
+scripted outcomes keyed by the NUL-joined argv (exit
+code, stdout, truncated, or start/timeout error); the
+differential oracle runs the real commands (echo, exit
+codes, a missing program's 127, the 1 MiB truncation, a
+300 ms timeout, SIGKILL, and the service's real 60 s
+timeout via sleep 61), so identity's consumption of
+every outcome is differentially checked. Wire to a real
+subprocess face when the host layer is ported.
+
+## G260 - identity int_of_float overflow arm excluded (batch AB2)
+
+expiry and command expires_at convert seconds with
+int_of_float (exp *. 1000.). Overflow beyond OCaml's
+63-bit int is unspecified in OCaml (the bytecode and
+native runtimes disagree), so the differential covers
+in-range values (including 1e15 s and fractional
+truncation) and excludes the overflow arm; the port's
+f64-to-i64 truncation matches in range.
+## G252 - Models_catalog mirrored locally in subscription_models (batch AB2)
+
+Models_catalog is still unported (see G122). The SLA side
+mirrors the record shapes locally (SmModel / SmProvider /
+SmSnapshot / SmCaps / SmVariant / SmCost / SmSpeed /
+SmPromo) with empty_model / empty_provider reproduced
+verbatim; the oracle compiles the real
+lib/subscription_models.ml against models_catalog_stub.ml,
+a verbatim extraction of the reachable closure (the types
+plus empty_provider / empty_model). The Json.t option
+fields (settings / body on models, variants, provider)
+are i64 indices into a caller-owned Json arena
+(Vec<JsonT> threaded through the model-building calls,
+-1 = None), the free_models arena pattern: by-value JsonT
+fields make every SmModel copy inline thousands of
+instructions of clone glue and breach the SA fn-size
+guard (a 22-field literal with two Option<JsonT> fields
+measured 6213 instructions against the 5000 limit). All
+models in one call share one arena; indices are only
+meaningful against that arena. When models_catalog lands
+as its own crate, these mirrors collapse onto it.
+
+## G253 - Copilot_auto route cache is explicit state (batch AB2)
+
+Copilot_auto.routes is a Hashtbl guarded by a Mutex. The
+port models it as an explicit functional SmRouteCache
+(Vec<SmRouteEntry>) threaded by the caller:
+sm_cache_get / sm_cache_put / sm_cache_mark_reroute /
+sm_session_token_header. Thread synchronization is not
+modelled; the host must serialize access the way the
+Mutex did. The expired-entry sweep on put removes every
+entry with until_ms <= now_ms before replacing, exactly
+as the Hashtbl fold does (fold order is unobservable
+through get). Differentially pinned over a put / get /
+mark / sweep / replace sequence.
+
+## G254 - Json.as_float reproduced locally (batch AB2)
+
+The JsonT face of the json crate has no as_float (only
+the JsonE face carries one, and its number parse rounds
+approximately). sm_as_float reproduces Json.as_float
+(Number raw -> float_of_string_opt raw) over generation's
+exact gn_float_of_string mirror; json.sla is unchanged.
+Json.parse is consumed through jsonm_parse (Option
+instead of (t, error) result): rewrite_error only
+distinguishes Ok from Error, and parse accept/reject
+fidelity is differentially pinned through the
+rewrite_error bodies, including JSONC trailing commas
+and comments.
+
+## G255 - Result/variant carriers in subscription_models (batch AB2)
+
+OCaml shapes with no direct SLA counterpart are modelled
+as data: Copilot.endpoint as an i64 kind (0 Messages,
+1 Responses, 2 Chat), Gitlab_discovery.headers'
+polymorphic variant as a kind (0 Oauth, 1 Key),
+Copilot_auto.decide's (session_route, string) result as
+SmDecide { ok, route, error }, Google_quota.
+rewrite_error's (int * string * float option) option as
+SmRewrite { has, status, message, retry_has, retry_bits },
+and float options as SmOptF { has, bits } (G6 pattern).
+All are differentially pinned field by field.
+
+## G256 - int_of_float / Float.round / ceil exact mirrors (batch AB2)
+
+OCaml int_of_float is hand-mirrored with its Val_long
+wrap: cvttsd2si to int64 (NaN / |f| >= 2^63 -> -2^63),
+then wrap into 63 bits, so int_of_float(2^62) = min_int,
+int_of_float(5e18) = 5e18 - 2^63, int_of_float(1e30) = 0
+(all probed against the home OCaml). Float.round is
+nearest-integer ties-away-from-zero and ceil is exact,
+both via trunc + fraction compare below 2^52 and
+identity above. Differentially pinned through
+decode_remote token limits (1e30, 2^62, -2^62, 5e18,
+2^62-1), duration rounding edges, and rewrite_error
+Retry-After ceilings, with floats compared by bits.
+## G261 - Tool_edit pure surface mirrored locally in tool_patch (batch AB2)
+
+lib/tool_patch.ml depends on Tool_edit (codepoints,
+normalize_codepoint, split_bom/join_bom, is_valid_utf8,
+file_diff with its Hirschberg structured patch, target shape,
+external_request) and Tool_read.dirname, none of which are
+ported yet. The tool_patch port mirrors exactly the pure
+functions it uses, with identical semantics (including
+split_bom's recursive multi-BOM strip and codepoints'
+continuation-blind length checks). When tool_edit is ported,
+replace the mirrors with imports and rerun this crate's
+differential.
+
+## G262 - tool_patch File_access context facts injected (batch AB2)
+
+Tool_read.access_context computes the File_access context from
+the host: project root by walking up for .git/.hg with
+Sys.file_exists, HOME from the environment, type_following
+from Unix.stat, realpath facts. The port runs the ported
+fa_resolve over FaFsFacts supplied as host facts (entries for
+the seeded tree with realpath results) and takes HOME as a
+host input; project_directory is fa_project_root over the
+same facts, defaulting to the cwd exactly as the original.
+Wire the facts to the real filesystem when the host layer is
+ported.
+
+## G263 - tool_patch filesystem face injected (batch AB2)
+
+execute performs real filesystem effects (Unix.stat/lstat,
+read_whole/write_whole with mkdir_p, unlink, rename). The
+port models the filesystem as TpHost entries with kernel-style
+lookup (intermediate symlink following, ENOTDIR/ELOOP/
+ENAMETOOLONG rules, dangling-symlink write creation, rename
+replacement and ENOTEMPTY/EISDIR arms) plus scripted error
+overrides for permission arms the differential produces with
+chmod under an unprivileged user. Unix_error vs Sys_error
+faces and strerror texts mirror OCaml's. Wire TpHost to the
+real filesystem when the host layer is ported.
+
+## G264 - tool_patch authorize/formatter callbacks injected (batch AB2)
+
+execute takes authorize (permission requests in the original's
+order: external_directory per external target while preparing,
+then one edit request with the diff preview) and format_file
+(Formatter.file, may rewrite the file) as callbacks. SLA has
+no first-class closures in the ported subset, so the port
+models them as scripted host rules: authorize rules keyed by
+(action, resource) with allow/deny/raise-Failure decisions,
+and formatter rules keyed by path (write/unlink/raise arms).
+Every authorize request is recorded in the host trace in
+order, exactly as the differential oracle records them.
+Callers that settle permission outcomes by raising map to the
+raise decision.
+
+## G265 - tool_patch mutation lock via File_mutation state machine (batch AB2)
+
+execute wraps execute_locked in File_mutation.with_lock over
+every target and move destination. The port computes the
+same sorted-unique lock keys (file_mutation_sorted_keys_from)
+and acquires/releases them through the ported File_mutation
+state machine around the locked body, releasing on the
+raised path too (Fun.protect). A WouldBlock acquisition -
+impossible in the single-threaded differential, where the
+original would block on the entry mutex - surfaces as a
+raised Failure("WouldBlock") result instead of blocking.
+

@@ -5,14 +5,14 @@
 // Port of lib/subscription_models.ml.
 //
 // Representation mappings (behavior identical):
-//   - Models_catalog is not ported yet (TODO(G220)): the
+//   - Models_catalog is not ported yet (TODO(G252)): the
 //     SmModel / SmProvider / SmSnapshot / SmCaps / SmVariant /
 //     SmCost mirrors below reproduce the record shapes and
 //     empty_model / empty_provider verbatim.
 //   - Json.t -> JsonT (json crate); Json.as_float has no
 //     JsonT-face equivalent, sm_as_float reproduces it over
 //     generation's exact float_of_string_opt mirror
-//     (TODO(G222)).
+//     (TODO(G254)).
 //   - float option -> SmOptF { has, bits }; plain float record
 //     fields -> u64 bits (GAPS.md G6 pattern).
 //   - Json.t option fields (settings/body) -> i64 indices into
@@ -23,11 +23,11 @@
 //     breach the SA fn-size guard. All models in one call
 //     share one arena.
 //   - (session_route, string) result -> SmDecide;
-//     endpoint / headers variants -> i64 kinds (TODO(G223)).
+//     endpoint / headers variants -> i64 kinds (TODO(G255)).
 //   - Copilot_auto's Hashtbl + Mutex route cache -> explicit
-//     functional SmRouteCache state (TODO(G221)).
+//     functional SmRouteCache state (TODO(G253)).
 //   - int_of_float / Float.round / ceil hand-mirrored exactly
-//     (TODO(G224)).
+//     (TODO(G256)).
 
 @import "../../json/src/json.sla";
 @import "../../generation/src/generation.sla";
@@ -238,7 +238,7 @@ fn sm_i64_str(v: i64) -> Str {
     return str_from_vec(out);
 }
 
-// ---------- numeric mirrors (TODO(G224)) ----------
+// ---------- numeric mirrors (TODO(G256)) ----------
 
 struct SmOptF {
     has: bool,
@@ -359,7 +359,7 @@ fn sm_as_bool(j: &JsonT) -> Option<bool> {
     };
 }
 
-// Json.as_float: Number raw -> float_of_string_opt raw (TODO(G222)).
+// Json.as_float: Number raw -> float_of_string_opt raw (TODO(G254)).
 fn sm_as_float(j: &JsonT) -> SmOptF {
     return match j {
         JsonT::JNumber(raw) => { sm_fos(raw) },
@@ -546,7 +546,7 @@ fn sm_json_opt(jsons: &Vec<JsonT>, idx: i64) -> Option<JsonT> {
     return Some(jsons[idx]);
 }
 
-// ---------- Models_catalog mirror (TODO(G220)) ----------
+// ---------- Models_catalog mirror (TODO(G252)) ----------
 
 struct SmPair {
     key: Str,
@@ -1849,7 +1849,7 @@ fn sm_usable(now_ms: f64, account: Str, tier: Option<Str>, route: SmSessionRoute
 }
 
 // Route cache: Hashtbl + Mutex modelled as explicit state
-// (TODO(G221)).
+// (TODO(G253)).
 struct SmRouteEntry {
     session_id: Str,
     route: SmSessionRoute,
