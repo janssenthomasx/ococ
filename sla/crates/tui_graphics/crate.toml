@@ -1,0 +1,4 @@
+name = "tui_graphics"
+deps = ["str_util", "env_util"]
+entry = "src/tui_graphics.sla"
+oracle = "lib/tui_graphics.ml"

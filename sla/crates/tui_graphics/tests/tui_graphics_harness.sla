@@ -1,0 +1,264 @@
+// Differential harness for the tui_graphics crate.
+@import "../src/tui_graphics.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn env_at(k: i64) -> Vec<EnvPair> {
+    let e: Vec<EnvPair> = Vec::new();
+    if k == 1 { e.push(env_pair("TERM", "xterm-256color")); };
+    if k == 2 { e.push(env_pair("TERM", "tmux-256color")); e.push(env_pair("KITTY_WINDOW_ID", "1")); };
+    if k == 3 { e.push(env_pair("TERM", "screen-256color")); e.push(env_pair("TERM_PROGRAM", "WezTerm")); };
+    if k == 4 { e.push(env_pair("KITTY_WINDOW_ID", "7")); };
+    if k == 5 { e.push(env_pair("KITTY_WINDOW_ID", "")); };
+    if k == 6 { e.push(env_pair("TERM", "xterm-kitty")); };
+    if k == 7 { e.push(env_pair("TERM", "XTERM-KITTY")); };
+    if k == 8 { e.push(env_pair("TERM", "ghostty")); };
+    if k == 9 { e.push(env_pair("TERM_PROGRAM", "ghostty")); };
+    if k == 10 { e.push(env_pair("TERM_PROGRAM", "WezTerm")); };
+    if k == 11 { e.push(env_pair("WEZTERM_PANE", "3")); };
+    if k == 12 { e.push(env_pair("TERM", "konsole-256color")); };
+    if k == 13 { e.push(env_pair("TERM_PROGRAM", "WarpTerminal")); };
+    if k == 14 { e.push(env_pair("TERM", "foot")); };
+    if k == 15 { e.push(env_pair("TERM", "mlterm-256color")); };
+    if k == 16 { e.push(env_pair("TERM", "contour")); };
+    if k == 17 { e.push(env_pair("TERM", "rio")); };
+    if k == 18 { e.push(env_pair("TERM", "xterm-sixel")); };
+    if k == 19 { e.push(env_pair("SIXEL", "1")); };
+    if k == 20 { e.push(env_pair("TERM", "foot")); e.push(env_pair("KITTY_WINDOW_ID", "1")); };
+    if k == 21 { e.push(env_pair("TERM", "screen")); e.push(env_pair("TERM", "xterm-kitty")); };
+    if k == 22 { e.push(env_pair("TERM_PROGRAM", "Apple_Terminal")); e.push(env_pair("TERM", "xterm-256color")); };
+    if k == 23 { e.push(env_pair("TERM", "rio-256color")); e.push(env_pair("SIXEL", "")); };
+    return e;
+}
+
+fn run_env(k: i64) {
+    let p: TgProtocol = tui_graphics_protocol_of_env(env_at(k));
+    let line: Str = str_cat(lit("E"), tg_i64_str(k));
+    line = str_cat(line, lit(" "));
+    line = str_cat(line, tui_graphics_protocol_name(p));
+    line = str_cat(line, lit(" "));
+    line = str_cat(line, tg_i64_str(tui_graphics_thumbnail_fps(p)));
+    str_println(line);
+}
+
+fn px1(r: i64, g: i64, b: i64, a: i64) -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(r as u8);
+    v.push(g as u8);
+    v.push(b as u8);
+    v.push(a as u8);
+    return v;
+}
+
+fn px_cat(v: Vec<u8>, r: i64, g: i64, b: i64, a: i64) -> Vec<u8> {
+    v.push(r as u8);
+    v.push(g as u8);
+    v.push(b as u8);
+    v.push(a as u8);
+    return v;
+}
+
+fn b64_at(k: i64) -> Str {
+    if k == 0 { return str_empty(); };
+    if k == 1 { return lit("f"); };
+    if k == 2 { return lit("fo"); };
+    if k == 3 { return lit("foo"); };
+    if k == 4 { return lit("foob"); };
+    if k == 5 { return lit("fooba"); };
+    if k == 6 { return lit("foobar"); };
+    if k == 7 {
+        let v: Vec<u8> = Vec::new();
+        v.push(0);
+        v.push(255);
+        v.push(128);
+        v.push(1);
+        return str_from_vec(v);
+    };
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 100 {
+        v.push(120);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn run_b64(k: i64) {
+    let line: Str = str_cat(lit("B"), tg_i64_str(k));
+    line = str_cat(line, lit(" "));
+    line = str_cat(line, esc(tui_graphics_base64_encode(b64_at(k))));
+    str_println(line);
+}
+
+fn fill_bytes(byte: i64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        v.push(byte as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn kitty_px(k: i64) -> Str {
+    if k == 0 { return str_from_vec(px1(255, 0, 0, 255)); };
+    if k == 1 {
+        let v: Vec<u8> = px1(0, 0, 0, 0);
+        v = px_cat(v, 1, 2, 3, 4);
+        v = px_cat(v, 250, 251, 252, 253);
+        v = px_cat(v, 9, 9, 9, 9);
+        return str_from_vec(v);
+    };
+    if k == 2 { return str_empty(); };
+    if k == 3 { return fill_bytes(90, 4000); };
+    if k == 4 { return fill_bytes(0, 3072); };
+    return fill_bytes(0, 3073);
+}
+
+fn run_kitty(k: i64) {
+    let id: i64 = 1;
+    let w: i64 = 1;
+    let h: i64 = 1;
+    let c: i64 = 1;
+    let r: i64 = 1;
+    if k == 1 { id = 42; w = 2; h = 2; c = 4; r = 2; };
+    if k == 2 { id = 7; w = 0; h = 0; c = 0; r = 0; };
+    if k >= 3 { id = 3; w = 10; h = 10; c = 5; r = 5; };
+    let line: Str = str_cat(lit("K"), tg_i64_str(k));
+    line = str_cat(line, lit(" "));
+    line = str_cat(line, esc(tui_graphics_kitty_encode(id, w, h, c, r, kitty_px(k))));
+    str_println(line);
+}
+
+fn sixel_px(k: i64) -> Str {
+    if k == 0 { return str_empty(); };
+    if k == 1 { return str_from_vec(px1(255, 0, 0, 255)); };
+    if k == 2 { return str_from_vec(px1(255, 0, 0, 127)); };
+    if k == 3 { return str_from_vec(px1(255, 0, 0, 128)); };
+    if k == 4 {
+        let v: Vec<u8> = px1(255, 0, 0, 255);
+        v = px_cat(v, 0, 255, 0, 255);
+        v = px_cat(v, 0, 0, 255, 255);
+        v = px_cat(v, 255, 255, 255, 255);
+        return str_from_vec(v);
+    };
+    if k == 5 {
+        let v: Vec<u8> = Vec::new();
+        let i: i64 = 0;
+        while i < 8 { v = px_cat(v, 10, 20, 30, 255); i = i + 1; }
+        return str_from_vec(v);
+    };
+    if k == 6 {
+        let v: Vec<u8> = Vec::new();
+        let i: i64 = 0;
+        while i < 8 {
+            if i < 4 { v = px_cat(v, 10, 20, 30, 255); } else { v = px_cat(v, 200, 100, 50, 255); };
+            i = i + 1;
+        }
+        return str_from_vec(v);
+    };
+    if k == 7 {
+        let v: Vec<u8> = Vec::new();
+        let i: i64 = 0;
+        while i < 21 { v = px_cat(v, (i * 12) % 256, (i * 7) % 256, (i * 3) % 256, 255); i = i + 1; }
+        return str_from_vec(v);
+    };
+    if k == 8 {
+        let v: Vec<u8> = Vec::new();
+        let i: i64 = 0;
+        while i < 52 {
+            let a: i64 = 255;
+            if i % 5 == 0 { a = 0; };
+            v = px_cat(v, 255 - i * 4, i * 4, 128, a);
+            i = i + 1;
+        }
+        return str_from_vec(v);
+    };
+    if k == 9 {
+        let v: Vec<u8> = Vec::new();
+        let i: i64 = 0;
+        while i < 30 { v = px_cat(v, 26, 77, 128, 255); i = i + 1; }
+        return str_from_vec(v);
+    };
+    if k == 10 { return str_empty(); };
+    return str_from_vec(px1(255, 255, 0, 255));
+}
+
+fn run_sixel(k: i64) {
+    let w: i64 = 0;
+    let h: i64 = 0;
+    if k == 1 || k == 2 || k == 3 { w = 1; h = 1; };
+    if k == 4 { w = 2; h = 2; };
+    if k == 5 || k == 6 { w = 8; h = 1; };
+    if k == 7 { w = 3; h = 7; };
+    if k == 8 { w = 4; h = 13; };
+    if k == 9 { w = 5; h = 6; };
+    if k == 10 { w = 6; h = 12; };
+    if k == 11 { w = 2; h = 3; };
+    let line: Str = str_cat(lit("S"), tg_i64_str(k));
+    line = str_cat(line, lit(" "));
+    line = str_cat(line, esc(tui_graphics_sixel_encode(w, h, sixel_px(k))));
+    str_println(line);
+}
+
+fn main() -> i32 {
+    let k: i64 = 0;
+    while k < 24 {
+        run_env(k);
+        k = k + 1;
+    }
+    k = 0;
+    while k < 9 {
+        run_b64(k);
+        k = k + 1;
+    }
+    k = 0;
+    while k < 6 {
+        run_kitty(k);
+        k = k + 1;
+    }
+    str_println(str_cat(lit("KD "), esc(tui_graphics_kitty_delete(123))));
+    let ci: Str = lit("CI ");
+    ci = str_cat(ci, tg_i64_str(tui_graphics_cube_index(0, 0, 0)));
+    ci = str_cat(ci, lit(" "));
+    ci = str_cat(ci, tg_i64_str(tui_graphics_cube_index(255, 255, 255)));
+    ci = str_cat(ci, lit(" "));
+    ci = str_cat(ci, tg_i64_str(tui_graphics_cube_index(25, 26, 76)));
+    ci = str_cat(ci, lit(" "));
+    ci = str_cat(ci, tg_i64_str(tui_graphics_cube_index(77, 128, 229)));
+    ci = str_cat(ci, lit(" "));
+    ci = str_cat(ci, tg_i64_str(tui_graphics_cube_index(230, 254, 26)));
+    str_println(ci);
+    str_println(str_cat(lit("PAL "), esc(tui_graphics_sixel_palette())));
+    k = 0;
+    while k < 12 {
+        run_sixel(k);
+        k = k + 1;
+    }
+    return 0;
+}

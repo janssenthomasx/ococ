@@ -1,0 +1,16 @@
+// Probe: isolate native-mode OOM in sixel encode (batch K objdiff).
+@import "../src/tui_graphics.sla"
+
+fn main() -> i32 {
+    let v: Vec<u8> = Vec::new();
+    v.push(255);
+    v.push(0);
+    v.push(0);
+    v.push(127);
+    let px: Str = str_from_vec(v);
+    str_println(str_from_string("before"));
+    let out: Str = tui_graphics_sixel_encode(1, 1, px);
+    str_println(str_from_string("after"));
+    str_println(tg_i64_str(out.len as i64));
+    return 0;
+}
