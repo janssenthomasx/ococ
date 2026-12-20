@@ -103,9 +103,9 @@ fn svc_ends_with(suffix: Str, s: Str) -> bool {
     return svc_eq(svc_sub(s, m - n, n), suffix);
 }
 
-// Http_server.trim (local mirror, G320): spaces/tabs at the
+// Http_server.trim (local mirror, G360): spaces/tabs at the
 // front, spaces/tabs/CR at the back.
-// TODO(G320): Http_server.trim mirrored locally (parallel http_server port).
+// TODO(G360): Http_server.trim mirrored locally (parallel http_server port).
 fn svc_trim(s: Str) -> Str {
     let len: i64 = svc_len(s);
     let a: i64 = 0;
@@ -462,7 +462,7 @@ fn svc_pairs_assoc(pairs: &Vec<SvcPair>, key: Str) -> Option<Str> {
 // Raise kinds: 0 none, 1 Unix_error, 2 Failure, 3 Sys_error,
 // 4 Invalid_argument, 5 Not_found, 6 Exit.
 
-// TODO(G321): scripted Unix/Sys world; exceptions via raise flag.
+// TODO(G361): scripted Unix/Sys world; exceptions via raise flag.
 struct SvcWorld {
     sfields: Vec<Vec<Str>>,
     ifields: Vec<Vec<i64>>,
@@ -2003,7 +2003,7 @@ fn svc_base64_encode(s: Str) -> Str {
     return svc_base64_encode_with(s, svc_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"), true);
 }
 
-// TODO(G327): deterministic clock/rng (integer-ms clock, formula rng).
+// TODO(G367): deterministic clock/rng (integer-ms clock, formula rng).
 fn svc_random_password(w: &SvcWorld) -> Str {
     return svc_base64url_encode(svc_random_bytes(w, 32));
 }
@@ -2217,7 +2217,7 @@ fn svc_default_port(channel: Str, platform: Str) -> i64 {
     return port;
 }
 
-// TODO(G323): Global_paths.current/paths injected as SvcPaths.
+// TODO(G363): Global_paths.current/paths injected as SvcPaths.
 struct SvcPaths {
     state: Str,
     config: Str,
@@ -2721,7 +2721,7 @@ fn svc_json_error_string(input: Str, offset: i64, msg: Str) -> Str {
     return out;
 }
 
-// TODO(G324): local JSON parser reproducing lib/json.ml fail_at text.
+// TODO(G364): local JSON parser reproducing lib/json.ml fail_at text.
 fn svc_json_parse(input: Str) -> SvcJsonParseRes {
     let p: SvcJsonParser = SvcJsonParser { input: input, pos: 0, failed: false, err_off: 0, err_msg: svc_s("") };
     let r: SvcJsonValue = svc_json_value(p, 0);
@@ -3437,7 +3437,7 @@ struct SvcSplitFind {
     sep: i64,
 }
 
-// TODO(G322): Http_engine.split_head closure quirk mirrored verbatim.
+// TODO(G362): Http_engine.split_head closure quirk mirrored verbatim.
 fn svc_split_head(w: &SvcWorld, raw: Str) -> SvcSplitRes {
     let current: Str = raw;
     let done: bool = false;
@@ -3844,7 +3844,7 @@ struct SvcSpawnRes {
     err: Str,
 }
 
-// TODO(G328): spawn stderr temp-file modelling in scripted FS.
+// TODO(G368): spawn stderr temp-file modelling in scripted FS.
 fn svc_spawn_contender(w: &SvcWorld, command: Vec<Str>, env: Vec<SvcPair>) -> SvcSpawnRes {
     let dummy: SvcContender = SvcContender { pid: 0, stderr_file: svc_s(""), exited_kind: 0, exited_code: 0 };
     if len(command) == 0 {
@@ -3926,7 +3926,7 @@ fn svc_spawn_contender(w: &SvcWorld, command: Vec<Str>, env: Vec<SvcPair>) -> Sv
     };
 }
 
-// TODO(G326): polls-based child exit; blocking waitpid modelled by poll loop.
+// TODO(G366): polls-based child exit; blocking waitpid modelled by poll loop.
 fn svc_contender_finished(w: &SvcWorld, contender: &SvcContender) -> bool {
     if contender.exited_kind != 0 { return true; };
     let res: SvcWaitRes = svc_waitpid(w, contender.pid);
@@ -3987,7 +3987,7 @@ struct SvcEndpointRes {
     err: Str,
 }
 
-// TODO(G325): on_start/stop_service/handler callbacks are scripted world rules.
+// TODO(G365): on_start/stop_service/handler callbacks are scripted world rules.
 fn svc_now_sec(w: &SvcWorld) -> f64 {
     return (w.scalars[0] as f64) / 1000.0;
 }
@@ -5260,7 +5260,7 @@ fn svc_accept_one(w: &SvcWorld, fd: i64, password: Str, cors: Vec<Str>) -> bool 
     return true;
 }
 
-// TODO(G329): run_serve accept loop on scripted accept queue; no real sockets.
+// TODO(G369): run_serve accept loop on scripted accept queue; no real sockets.
 fn svc_run_serve(w: &SvcWorld, paths: SvcPaths, channel: Str, version: Str, options: SvcServeOptions) -> SvcUnitRes {
     let res: SvcResolvedRes = svc_resolve_serve(w, paths, channel, options);
     if w.sbools[0] { return SvcUnitRes { ok: false, err: svc_s("") }; };

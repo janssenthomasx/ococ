@@ -4941,3 +4941,161 @@ contains ';' or '=' (the runner's spec encoding), and
 environment values containing ';' (same encoding). The
 port's own logic for those paths is the same code the
 covered cases exercise.
+## G356. libm exp/log/pow via double-double series (AE3 tui_dialog)
+
+Fuzzysort normalize/denormalize call libm exp, log and pow,
+which glibc rounds correctly. The port computes all three in
+Dekker double-double precision (~106 bits): log by argument
+reduction to [sqrt(2)/2, sqrt(2)) plus an atanh series, exp by
+ln2 range reduction plus a Taylor series, pow as exp(y*log x),
+each rounded once at the end. Differentially bit-exact on the
+fuzzy score surface; a theoretical midpoint case within the
+series truncation (~1e-32 relative) could still round one ulp
+off libm.
+## G360. Http_server trim/handler face mirrored locally (AE3 service)
+
+http_server is ported in a parallel batch; service mirrors the
+needed face locally (svc_trim copied from Http_server.trim;
+request/response handling goes through the scripted handler
+queue and svc_accept_one instead of Http_server.listen/accept/
+parse_request). Reconcile with the http_server crate when it
+lands.
+
+## G361. Scripted Unix/Sys world SvcWorld with raise-flag exceptions (AE3 service)
+
+All Unix filesystem/process/signal/clock/random and Sys
+getenv/file_exists/remove/temp_file effects run against the
+SvcWorld scripted world (SoA FS/fd/process/server tables,
+integer-ms clock, formula rng) mirroring the oracle Host stub
+line for line. OCaml exceptions (Unix_error, Failure, Sys_error,
+Invalid_argument, Not_found, Exit) become a raise flag
+(raised/raise_kind/raise_text/raise_err) checked at the same
+points the OCaml code catches them.
+
+## G362. Http_engine split_head closure quirk mirrored (AE3 service)
+
+svc_split_head reproduces lib/http_engine.ml split_head
+exactly, including its closure quirk: find_header_end closes
+over the original raw while the 1xx/CONNECT recursion slices
+the body by the original offset, raising Invalid_argument
+("String.sub / Bytes.sub") when 2*(index+sep) exceeds the raw
+length and otherwise slicing at the wrong offset. The https
+path itself is the scripted queue (svc_host_https) standing in
+for Http_engine.request/curl.
+
+## G363. Global_paths.current/paths injected as SvcPaths (AE3 service)
+
+Global_paths.current() and path joins are injected: SvcPaths
+carries only state/config roots and svc_join mirrors
+Global_paths.join; world.gp_state/gp_config stand in for
+Global_paths.current. svc_default_channel mirrors
+Global_paths.default_channel ("local").
+
+## G364. Local JSON parser for error text; as_int/int_of_string_opt mirrors (AE3 service)
+
+read_config_file's parse errors must match lib/json.ml
+fail_at messages and line/column offsets exactly, so service
+carries a local iterative JSON parser (svc_json_parse)
+reproducing those messages, while value printing/dedup/find
+reuse the json crate. svc_json_as_int mirrors Json.as_int
+(|f| < 2^53 and integral) over jsone_parse_number_bits;
+svc_int_of_string_opt mirrors the OCaml int_of_string_opt
+grammar (sign, 0x/0o/0b, first digit required, underscores,
+63-bit range). json.sla is unmodified.
+
+## G365. Callbacks as scripted world rules (AE3 service)
+
+ensure's on_start announce, get/set/unset's stop_service, the
+CORS handler, interfaces enumeration, should_stop polling and
+process-env reads are scripted SvcWorld rules (on_start flag,
+stop_service log, handler queue, interfaces list/raise flag,
+should_stop_after counter, env table) instead of real
+closures; observable call order and results match the oracle.
+
+## G366. Process-table semantics: polls-based exit, blocking waitpid modelled (AE3 service)
+
+Child exits are polls-based (exit_after_polls on kill 0 /
+waitpid WNOHANG); WSTOPPED is unreachable under WNOHANG as in
+OCaml. Blocking waitpid in contender_finished/standalone
+paths is modelled by the same poll loop the oracle Host uses,
+advancing the scripted clock by poll intervals; no real
+processes or sleeps run in the differential.
+
+## G367. Clock/rng determinism (AE3 service)
+
+Unix.gettimeofday becomes an integer-ms clock starting at
+1700000000000 advanced only by scripted sleep/select steps;
+random_bytes is the deterministic formula
+(seed + pos*37 + (pos/8)*11 + (pos%8)*3) % 256 shared with the
+oracle Host, so password/route/uuid/SHA1 outputs are
+reproducible. Unix.error_message texts are the glibc strerror
+table for the exercised errno names.
+
+## G368. Spawn stderr/temp-file modelling (AE3 service)
+
+spawn_contender/start_standalone stderr redirection is modelled
+by temp_file in the scripted FS (opencode-service-stderr-
+prefix, pid-suffixed counters) with scripted exit stderr
+written at exit; the 8192-byte tail read, trim and status
+string formation match service.ml. create_process environment
+construction (process_env filter, XDG overrides, password
+pass-through) is logged identically.
+
+## G369. run_serve accept scripting; no real sockets (AE3 service)
+
+run_serve's accept loop runs on the scripted accept queue
+(svc_accept_one) reproducing the oracle Http_server stub's
+accept log line (method/path/headers/route/params/password/
+resp) and the 5s registration-ownership re-check on the
+scripted clock; listen_serve's bind scan (explicit port,
+EADDRINUSE, 4096-port scan from the channel default) runs on
+the scripted bound-port table. No real sockets are opened.
+## G357. Textual @import has no namespacing: stream/ai_freeform helper collision (AE3 provider_openai)
+
+- Construct: importing both the stream crate and the
+  ai_freeform crate into one SLA unit.
+- Repro: both crates define a top-level helper `u64_bitlen`;
+  textual @import splices definitions into one namespace, so
+  co-importing them collides and the unit does not compile.
+- Expected: per-crate namespacing (or collision-free helper
+  naming) so any two crates can be co-imported.
+- Workaround: provider_openai mirrors the two Stream surfaces
+  it uses locally (Stream.Json.parse_opt as a minimal
+  Message.json decoder, and parse_all with the default
+  terminal predicate, include_done=true, no event filter),
+  differentially covered against the real lib/stream.ml in
+  the oracle. Behavior is unaffected.
+
+## G358. Vec<u8> elements occupy 8-byte slots: large byte buffers cost 8x arena (AE3 provider_openai)
+
+- Construct: building a large Str byte-by-byte through a
+  Vec<u8> (the 64MiB SSE framing cases).
+- Repro: SA Vec storage uses one 8-byte slot per element
+  regardless of element type (push growth allocates cap*8
+  bytes), so a 64MiB Vec<u8> buffer is 512MiB of arena and
+  its doubling reallocations bump ~1GiB, exhausting the
+  2.1GiB SA_HEAP arena before the case runs.
+- Expected: packed byte storage for Vec<u8> (or a Str builder
+  with amortized append), making large byte buffers cost
+  their byte length.
+- Workaround: the harness builds large strings by str_cat
+  doubling from a 64KiB chunk (h_repeat_byte); src byte
+  buffers stay small. Behavior is unaffected.
+
+## G359. PoMessage parts/calls stored Json-encoded, PoRequest split (AE3 provider_openai, G9 pressure)
+
+- Construct: Vec<PoMessage> pushes and by-value PoRequest
+  aggregates in the provider_openai port.
+- Repro: under G9, a Vec<PoMessage> push inlined ~5500
+  instructions of deep-copy machinery for the natural
+  aggregate (parts/tool_calls/reasoning_parts Vecs), and the
+  25-field PoRequest aggregate pushed body/cache functions
+  over the 5000 limit.
+- Expected: shared deep-copy helpers (G9) or Box.
+- Workaround: PoMessage stores parts/tool_calls/
+  reasoning_parts as one Json-encoded `encoded` field
+  (Obj{p,c,r}) with encode/decode accessors, and PoRequest
+  is split into PoRequestCore/PoRequestTools/PoRequestMisc/
+  PoSampling/PoCacheOpts/PoGroqOpts passed as separate
+  parameters. Behavior is unaffected; only code shape is
+  constrained.

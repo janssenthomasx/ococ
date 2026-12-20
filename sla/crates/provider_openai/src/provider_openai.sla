@@ -14,7 +14,7 @@
 //   pe_classify_provider_failure/pe_problem_of_reason/PeHttp;
 //   Stream.Json.parse_opt and Stream.parse_all are
 //   po_st_json_parse_opt/po_st_parse_all_default (local Stream
-//   mirror, TODO(G290)); Mime.essence is
+//   mirror, TODO(G357)); Mime.essence is
 //   mime_essence.
 // - Ai_core.Media.asset/Content_part.t are PoAsset/PoPart;
 //   Media.inline (with base64_encode) is mirrored locally.
@@ -452,7 +452,7 @@ struct PoReasoningPart {
     native: Option<Vec<JsonField>>,
 }
 
-// TODO(G292): parts/tool_calls/reasoning_parts are stored
+// TODO(G359): parts/tool_calls/reasoning_parts are stored
 // Json-encoded in `encoded` (Obj{p,c,r}) under G9 pressure;
 // see po_part_encode/po_msg_part accessors.
 struct PoMessage {
@@ -3877,7 +3877,7 @@ fn po_with_http(e: &PoError, url: Str, status: i64, headers: &Vec<PePair>) -> Po
 }
 
 // ---------- Stream mirror (Json.parse_opt / parse_all) ----------
-// TODO(G290): the stream crate cannot be co-imported with
+// TODO(G357): the stream crate cannot be co-imported with
 // ai_freeform (both define u64_bitlen; textual @import has no
 // namespacing), so the two Stream surfaces this module uses are
 // mirrored locally: Json.parse_opt (minimal Message.json decoder)

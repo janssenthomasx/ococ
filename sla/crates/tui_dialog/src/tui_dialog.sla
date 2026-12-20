@@ -18,7 +18,7 @@
 //     tests/gen_tui_dialog_tables.py). exp/log/pow for the
 //     fuzzysort score normalization are double-double series
 //     implementations rounded once, bit-exact against libm on
-//     the differential surface (TODO(G280)).
+//     the differential surface (TODO(G356)).
 //   - Host surfaces are explicit: TdHost carries the scripted
 //     clock (Message.now_ms, Unix.gettimeofday) and the fixed
 //     UTC offset modelling Unix.localtime under a fixed-offset
@@ -211,7 +211,7 @@ fn td_bf(b: i64) -> f64 { return f64_from_bits(b as u64); }
 // correctly rounded, so the port computes in ~106-bit precision
 // and rounds once. Pairs ride as i64 f64-bit fields (f64 struct
 // fields are outside the SLA subset).
-// TODO(G280): series truncation leaves a theoretical midpoint
+// TODO(G356): series truncation leaves a theoretical midpoint
 // risk far below the differential surface.
 struct TdDd {
     hi: i64,

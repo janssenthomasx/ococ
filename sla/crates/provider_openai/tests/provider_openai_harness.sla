@@ -15110,7 +15110,7 @@ fn h_ev(payload: Str) -> Str {
     return h3(h_s("data: "), payload, h_s("\n\n"));
 }
 
-// TODO(G291): str_cat doubling; a Vec<u8> of 64M elements
+// TODO(G358): str_cat doubling; a Vec<u8> of 64M elements
 // would occupy 8-byte slots (512MiB arena).
 fn h_repeat_byte(byte: i64, count: i64) -> Str {
     if count <= 0 { return h_s(""); };
