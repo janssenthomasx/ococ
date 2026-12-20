@@ -1,0 +1,1506 @@
+// Differential harness for sla/crates/free_models: drives the SLA
+// port and prints the same lines as free_models_oracle.ml (real
+// lib/free_models.ml). Clock: today is injected as "2026-12-20";
+// every dated case gives the same result for any today in
+// 2020..2998 on the oracle side.
+@import "../src/free_models.sla"
+
+fn h_today() -> Str { return fm_s("2026-12-20"); }
+
+fn h_c(a: Str, b: Str) -> Str { return str_cat(a, b); }
+
+fn h_out(s: Str) { str_println(s); }
+
+fn h_b01(b: bool) -> Str {
+    if b { return fm_s("1"); };
+    return fm_s("0");
+}
+
+fn h_opt_s(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { s },
+        None => { fm_s("-") }
+    };
+}
+
+fn h_opt_b(v: Option<bool>) -> Str {
+    return match v {
+        Some(b) => { h_b01(b) },
+        None => { fm_s("-") }
+    };
+}
+
+fn h_opt_i(v: Option<i64>) -> Str {
+    return match v {
+        Some(x) => { fm_i64_str(x) },
+        None => { fm_s("-") }
+    };
+}
+
+fn h_csv(items: &Vec<Str>) -> Str {
+    let out: Str = fm_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, fm_s(",")); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_opt_json_idx(cat: &FmCatalog, idx: i64) -> Str {
+    if idx < 0 { return fm_s("-"); };
+    return fm_json_to_string(&cat.json[idx]);
+}
+
+fn h_headers_idx(cat: &FmCatalog, idx: i64) -> Str {
+    if idx < 0 { return fm_s("-"); };
+    let out: Str = fm_s("");
+    let i: i64 = 0;
+    while i < len(cat.headers[idx]) {
+        if i > 0 { out = str_cat(out, fm_s(";")); };
+        out = str_cat(out, cat.headers[idx][i].key);
+        out = str_cat(out, fm_s("="));
+        out = str_cat(out, cat.headers[idx][i].value);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_cost_str(c: &FmCost) -> Str {
+    let out: Str = h_opt_i(c.tier_size);
+    out = str_cat(out, fm_s(":"));
+    out = str_cat(out, fm_bits_hex(c.input_bits));
+    out = str_cat(out, fm_s(","));
+    out = str_cat(out, fm_bits_hex(c.output_bits));
+    out = str_cat(out, fm_s(","));
+    out = str_cat(out, fm_bits_hex(c.cache_read_bits));
+    out = str_cat(out, fm_s(","));
+    out = str_cat(out, fm_bits_hex(c.cache_write_bits));
+    return out;
+}
+
+fn h_costs_str(cat: &FmCatalog, idx: i64) -> Str {
+    if idx < 0 { return fm_s(""); };
+    let out: Str = fm_s("");
+    let i: i64 = 0;
+    while i < len(cat.costs[idx]) {
+        if i > 0 { out = str_cat(out, fm_s(";")); };
+        out = str_cat(out, h_cost_str(&cat.costs[idx][i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_variants_str(cat: &FmCatalog, idx: i64) -> Str {
+    if idx < 0 { return fm_s(""); };
+    let out: Str = fm_s("");
+    let i: i64 = 0;
+    while i < len(cat.variants[idx]) {
+        if i > 0 { out = str_cat(out, fm_s(";")); };
+        out = str_cat(out, cat.variants[idx][i].id);
+        out = str_cat(out, fm_s(":"));
+        out = str_cat(out, h_opt_json_idx(cat, cat.variants[idx][i].settings));
+        out = str_cat(out, fm_s(":"));
+        out = str_cat(out, h_headers_idx(cat, cat.variants[idx][i].headers));
+        out = str_cat(out, fm_s(":"));
+        out = str_cat(out, h_opt_json_idx(cat, cat.variants[idx][i].body));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_strs_csv(cat: &FmCatalog, idx: i64) -> Str {
+    if idx < 0 { return fm_s(""); };
+    let items: Vec<Str> = fm_cat_strs(cat, idx);
+    return h_csv(&items);
+}
+
+fn h_freeform_str(cat: &FmCatalog, idx: i64) -> Str {
+    if idx < 0 { return fm_s("-"); };
+    return h_strs_csv(cat, idx);
+}
+
+fn h_speed_str(m: &FmModel) -> Str {
+    return match m.speed {
+        Some(sp) => {
+            let out: Str = sp.base;
+            out = str_cat(out, fm_s(","));
+            out = str_cat(out, sp.id);
+            out = str_cat(out, fm_s(","));
+            out = str_cat(out, h_b01(sp.faster));
+            out
+        },
+        None => { fm_s("-") }
+    };
+}
+
+fn h_promo_str(m: &FmModel) -> Str {
+    return match m.promotion {
+        Some(pr) => {
+            let out: Str = fm_bits_hex(pr.factor_bits);
+            out = str_cat(out, fm_s(","));
+            out = str_cat(out, pr.until);
+            out
+        },
+        None => { fm_s("-") }
+    };
+}
+
+fn h_model_line1(cat: &FmCatalog, m: &FmModel) -> Str {
+    let out: Str = fm_s("MODEL ");
+    out = str_cat(out, m.provider_id);
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, m.id);
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, m.model_id);
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, m.type_);
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, m.name);
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_s(m.family));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_s(m.canonical));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_s(m.package));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, m.status);
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_b01(m.enabled));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_bits_hex(m.released_bits));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_costs_str(cat, m.cost));
+    return out;
+}
+
+fn h_model_line2(cat: &FmCatalog, m: &FmModel) -> Str {
+    let out: Str = fm_s("|");
+    out = str_cat(out, h_b01(m.tools));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_strs_csv(cat, m.input));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_strs_csv(cat, m.output));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_b(m.temperature));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_b(m.reasoning_updates));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_b(m.reasoning_block_binding));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_b(m.tools_async));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_freeform_str(cat, m.tools_freeform));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_strs_csv(cat, m.tools_updates));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_b(m.system_updates));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_speed_str(m));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_promo_str(m));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_i64_str(m.limit_context));
+    out = str_cat(out, fm_s(","));
+    out = str_cat(out, h_opt_i(m.limit_input));
+    out = str_cat(out, fm_s(","));
+    out = str_cat(out, fm_i64_str(m.limit_output));
+    return out;
+}
+
+fn h_model_line3(cat: &FmCatalog, m: &FmModel) -> Str {
+    let out: Str = fm_s("|");
+    out = str_cat(out, h_opt_json_idx(cat, m.settings));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_headers_idx(cat, m.headers));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_json_idx(cat, m.body));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_variants_str(cat, m.variants));
+    return out;
+}
+
+fn h_model_line(cat: &FmCatalog, m: &FmModel) -> Str {
+    let out: Str = h_model_line1(cat, m);
+    out = str_cat(out, h_model_line2(cat, m));
+    out = str_cat(out, h_model_line3(cat, m));
+    return out;
+}
+
+fn h_activation_str(a: FmActivation) -> Str {
+    return match a {
+        FmActivation::Auto => { fm_s("auto") },
+        FmActivation::Enabled => { fm_s("enabled") },
+        FmActivation::Disabled => { fm_s("disabled") }
+    };
+}
+
+fn h_snap_line(cat: &FmCatalog, s: &FmSnapshot) -> Str {
+    let out: Str = fm_s("SNAP ");
+    out = str_cat(out, s.provider.id);
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, s.provider.name);
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_activation_str(s.provider.activation));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, s.provider.package);
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_s(s.provider.integration_id));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_s(s.provider.canonical));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_s(s.provider.identity));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_strs_csv(cat, s.environment));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_json_idx(cat, s.provider.settings));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_headers_idx(cat, s.provider.headers));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_json_idx(cat, s.provider.body));
+    return out;
+}
+
+fn h_print_catalog(cat: &FmCatalog) {
+    h_out(str_cat(fm_s("CATALOG "), fm_i64_str(len(cat.snapshots))));
+    let i: i64 = 0;
+    while i < len(cat.snapshots) {
+        h_out(h_snap_line(cat, &cat.snapshots[i]));
+        let j: i64 = 0;
+        while j < len(cat.snapshots[i].models) {
+            h_out(h_model_line(cat, &cat.snapshots[i].models[j]));
+            j = j + 1;
+        }
+        h_out(fm_s("ENDSNAP"));
+        i = i + 1;
+    }
+    h_out(fm_s("ENDCATALOG"));
+}
+
+fn h_print_catjson(cat: &FmCatalog) {
+    let j: JsonT = fm_catalog_to_json(cat);
+    h_out(str_cat(fm_s("CATJSON "), fm_json_to_string(&j)));
+}
+
+fn h_print_fetch(label: Str, status: i64, body: Str, etag: Option<Str>) {
+    let resp: FmFetchResponse = FmFetchResponse { status: status, etag: etag, body: body };
+    let d: FmDecodeFetch = fm_decode_fetch_response(&resp, h_today());
+    if !d.ok {
+        let out: Str = fm_s("FETCH ");
+        out = str_cat(out, label);
+        out = str_cat(out, fm_s(" error "));
+        out = str_cat(out, d.error);
+        h_out(out);
+        return;
+    };
+    if d.kind == 0 {
+        h_out(str_cat(str_cat(fm_s("FETCH "), label), fm_s(" not_modified")));
+        return;
+    };
+    if d.kind == 2 {
+        h_out(str_cat(str_cat(fm_s("FETCH "), label), fm_s(" empty")));
+        return;
+    };
+    let out: Str = fm_s("FETCH ");
+    out = str_cat(out, label);
+    out = str_cat(out, fm_s(" updated digest="));
+    out = str_cat(out, d.updated.digest);
+    out = str_cat(out, fm_s(" etag="));
+    out = str_cat(out, h_opt_s(d.updated.etag));
+    h_out(out);
+    let dcj: JsonT = fm_date_costs_to_json(&d.updated.date_costs);
+    h_out(str_cat(fm_s("DCJSON "), fm_json_to_string(&dcj)));
+    h_print_catalog(&d.updated.catalog);
+    h_print_catjson(&d.updated.catalog);
+    let applied: FmCatalog = fm_apply_date_costs(&d.updated.catalog, &d.updated.date_costs, h_today());
+    h_out(fm_s("APPLIED"));
+    h_print_catjson(&applied);
+}
+
+fn h_decode_text(body: Str) -> FmDecodeFetch {
+    let resp: FmFetchResponse = FmFetchResponse { status: 200, etag: None, body: body };
+    return fm_decode_fetch_response(&resp, h_today());
+}
+
+fn h_date_costs_clone(v: &Vec<FmDateCost>) -> Vec<FmDateCost> {
+    let out: Vec<FmDateCost> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) { out.push(fm_date_cost_clone(&v[i])); i = i + 1; };
+    return out;
+}
+
+fn h_print_ids(label: Str, models: &Vec<FmModel>) {
+    let out: Str = label;
+    out = str_cat(out, fm_s(" "));
+    let i: i64 = 0;
+    while i < len(models) {
+        if i > 0 { out = str_cat(out, fm_s(",")); };
+        out = str_cat(out, models[i].provider_id);
+        out = str_cat(out, fm_s("/"));
+        out = str_cat(out, models[i].id);
+        i = i + 1;
+    }
+    h_out(out);
+}
+
+fn h_access_str(a: FmAccess) -> Str {
+    return match a {
+        FmAccess::HasKey => { fm_s("has_key") },
+        FmAccess::SignedOutFree => { fm_s("signed_out_free") },
+        FmAccess::FreeDisabled => { fm_s("free_disabled") }
+    };
+}
+
+fn h_env_pair(name: Str, value: Str) -> FmEnvPair {
+    return FmEnvPair { name: name, value: value };
+}
+
+fn h_env(i: i64) -> Vec<FmEnvPair> {
+    let out: Vec<FmEnvPair> = Vec::new();
+    if i == 1 { out.push(h_env_pair(fm_s("OPENCODE_API_KEY"), fm_s("sk-x"))); };
+    if i == 2 { out.push(h_env_pair(fm_s("OPENCODE_API_KEY"), fm_s(""))); };
+    if i == 3 { out.push(h_env_pair(fm_disable_env_name(), fm_s("1"))); };
+    if i == 4 {
+        out.push(h_env_pair(fm_disable_env_name(), fm_s("TRUE")));
+        out.push(h_env_pair(fm_s("OPENCODE_API_KEY"), fm_s("sk-x")));
+    };
+    if i == 5 { out.push(h_env_pair(fm_disable_env_name(), fm_s(" true"))); };
+    if i == 6 { out.push(h_env_pair(fm_s("ANTHROPIC_API_KEY"), fm_s("sk-a"))); };
+    return out;
+}
+
+fn h_env_label(i: i64) -> Str {
+    return str_cat(fm_s("e"), fm_i64_str(i));
+}
+
+fn h_extra(i: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if i == 1 { out.push(fm_s("anthropic")); };
+    if i == 2 { out.push(fm_s("opencode")); };
+    return out;
+}
+
+fn h_bom_body() -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    bytes.push(239 as u8);
+    bytes.push(187 as u8);
+    bytes.push(191 as u8);
+    return str_cat(str_from_vec(bytes), fm_s("{}"));
+}
+
+fn h_ctrl_body() -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    bytes.push(9 as u8);
+    let out: Str = fm_s("{\"a\":\"x");
+    out = str_cat(out, str_from_vec(bytes));
+    out = str_cat(out, fm_s("y\"}"));
+    return out;
+}
+
+fn h_deep_body(n: i64) -> Str {
+    let out: Str = fm_s("");
+    let i: i64 = 0;
+    while i < n { out = str_cat(out, fm_s("[")); i = i + 1; };
+    i = 0;
+    while i < n { out = str_cat(out, fm_s("]")); i = i + 1; };
+    return out;
+}
+
+fn h_repeat(ch: Str, n: i64) -> Str {
+    let out: Str = fm_s("");
+    let i: i64 = 0;
+    while i < n { out = str_cat(out, ch); i = i + 1; };
+    return out;
+}
+
+fn h_meta_clone(m: &FmCacheMeta) -> FmCacheMeta {
+    return FmCacheMeta { updated_at_bits: m.updated_at_bits, digest: m.digest, etag: m.etag, version: m.version };
+}
+
+fn h_model_ref(provider_id: Str, model_id: Str) -> FmModelRef {
+    return FmModelRef { provider_id: provider_id, model_id: model_id };
+}
+
+fn h_default_str(cat: &FmCatalog, configured: Option<FmModelRef>, recent: Option<FmModelRef>) -> Str {
+    let found: Option<FmModel> = fm_default_model(cat, configured, recent);
+    return match found {
+        Some(m) => {
+            let out: Str = m.provider_id;
+            out = str_cat(out, fm_s("/"));
+            out = str_cat(out, m.id);
+            out
+        },
+        None => { fm_s("-") }
+    };
+}
+fn h_text_cat_a() -> Str { return fm_s("{\"opencode\":{\"id\":\"opencode\",\"name\":\"OpenCode\",\"env\":[\"OPENCODE_API_KEY\"],\"models\":{\"big-pickle\":{\"id\":\"big-pickle\",\"type\":\"chat\",\"name\":\"big-pickle\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"deepseek-v4.1-flash-free\":{\"id\":\"deepseek-v4.1-flash-free\",\"type\":\"chat\",\"name\":\"deepseek-v4.1-flash-free\",\"release_date\":\"2025-06-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"muse-spark-1.3-contributor-free\":{\"id\":\"muse-spark-1.3-contributor-free\",\"type\":\"chat\",\"name\":\"muse-spark-1.3-contributor-free\",\"release_date\":\"2025-03-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"zeta-free\":{\"id\":\"zeta-free\",\"type\":\"chat\",\"name\":\"zeta-free\",\"release_date\":\"2026-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"paid-pro\":{\"id\":\"paid-pro\",\"type\":\"chat\",\"name\":\"paid-pro\",\"release_date\":\"2025-02-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"},\"base_url\":\"https://api.example.com/v1\",\"capabilities\":{\"effort_updates\":true,\"system_updates\":true,\"tools\":{\"freeform\":[\"text\",\"bogus\",\"lark\"]}},\"compatibility\":{\"reasoning_field\":\"reasoning_content\",\"max_tokens_field\":\"max_completion_tokens\",\"media_input\":\"assets\"}}},\"cost\":{\"text\":{\"input\":{\"price\":3,\"cache\":{\"read\":0.3,\"explicit\":{\"write\":{\"amount\":3.75}}},\"overrides\":[{\"when\":{\"context\":{\"gt\":200000}},\"price\":6,\"cache\":{\"read\":0.6}}]},\"output\":{\"price\":15,\"overrides\":[{\"when\":{\"context\":{\"gte\":100000}},\"price\":22.5}]}}}},\"no-cost-model\":{\"id\":\"no-cost-model\",\"type\":\"chat\",\"name\":\"no-cost-model\",\"release_date\":\"2025-04-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}}},\"deprecated-free\":{\"id\":\"deprecated-free\",\"type\":\"chat\",\"name\":\"deprecated-free\",\"release_date\":\"2026-06-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"status\":\"deprecated\",\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"speed-model\":{\"id\":\"speed-model\",\"type\":\"chat\",\"name\":\"speed-model\",\"release_date\":\"2025-09-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}},\"experimental\":{\"speed\":{\"base\":\"big-pickle\",\"id\":\"fast\",\"faster\":true}}},\"promo-model\":{\"id\":\"promo-model\",\"type\":\"chat\",\"name\":\"promo-model\",\"release_date\":\"2025-05-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":2},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lt\":\"2999-01-01\"}},\"factor\":0.5}]}},\"aisdk-model\":{\"id\":\"aisdk-model\",\"type\":\"chat\",\"name\":\"aisdk-model\",\"release_date\":\"2025-07-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"responses\":{\"sdk\":{\"aisdk\":\"@ai-sdk/openai\"},\"base_url\":\"https://api.openai.com/v1\"}}},\"unknown-pkg-model\":{\"id\":\"unknown-pkg-model\",\"type\":\"chat\",\"name\":\"unknown-pkg-model\",\"release_date\":\"2025-08-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/nope-x\",\"aisdk\":\"@ai-sdk/mistral\"}}}},\"realtime-model\":{\"id\":\"realtime-model\",\"type\":\"realtime\",\"name\":\"realtime-model\",\"release_date\":\"2025-10-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"live\":{\"sdk\":{\"aisdk\":\"@ai-sdk/google\"},\"base_url\":\"wss://rt.example.com\"},\"bidi\":{\"sdk\":{\"aisdk\":\"@ai-sdk/google\"}}}},\"speech-model\":{\"id\":\"speech-model\",\"type\":\"speech\",\"name\":\"speech-model\",\"release_date\":\"2025-11-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/speech\"}}}},\"embedding-model\":{\"id\":\"embedding-model\",\"type\":\"embedding\",\"name\":\"embedding-model\",\"release_date\":\"2025-12-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/embeddings\"}}}},\"image-model\":{\"id\":\"image-model\",\"type\":\"image\",\"name\":\"image-model\",\"release_date\":\"2025-12-15\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/images\"}}}},\"modalities-model\":{\"id\":\"modalities-model\",\"type\":\"chat\",\"name\":\"modalities-model\",\"release_date\":\"2024-02-29\",\"modalities\":{\"input\":[\"text/plain\",\"image/png\",\"application/pdf\",\"audio/wav\",\"text\",\"video/mp4\",\"application/json\"],\"output\":[\"text\",\"image\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":1},\"output\":{\"price\":2}}}},\"beta-model\":{\"id\":\"beta-model\",\"type\":\"chat\",\"name\":\"beta-model\",\"release_date\":\"2024-06-15\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true,\"async\":true},\"reasoning\":{\"supported\":false},\"temperature\":true},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"status\":\"beta\",\"family\":\"fam-x\",\"cost\":{\"text\":{\"input\":{\"price\":0.5},\"output\":{\"price\":1.5}}},\"limit\":{\"context\":1000,\"input\":500,\"output\":100}},\"weird-date-model\":{\"id\":\"weird-date-model\",\"type\":\"chat\",\"name\":\"weird-date-model\",\"release_date\":\"2024-13-40\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"hex-date-model\":{\"id\":\"hex-date-model\",\"type\":\"chat\",\"name\":\"hex-date-model\",\"release_date\":\"0x7e8-1-5\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}}}},\"opencode-go\":{\"id\":\"opencode-go\",\"name\":\"OpenCode Go\",\"env\":[\"OPENCODE_API_KEY\"],\"models\":{\"go-free\":{\"id\":\"go-free\",\"type\":\"chat\",\"name\":\"go-free\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"go-paid\":{\"id\":\"go-paid\",\"type\":\"chat\",\"name\":\"go-paid\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":5},\"output\":{\"price\":5}}}}}},\"anthropic\":{\"id\":\"anthropic\",\"name\":\"Anthropic\",\"env\":[\"ANTHROPIC_API_KEY\"],\"models\":{\"claude-x\":{\"id\":\"claude-x\",\"type\":\"chat\",\"name\":\"claude-x\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"messages\":{\"sdk\":{\"aisdk\":\"@ai-sdk/anthropic\"}}},\"cost\":{\"text\":{\"input\":{\"price\":3},\"output\":{\"price\":15}}}}}}}"); }
+fn h_text_cat_b() -> Str { return fm_s("{\"prov-tie\":{\"id\":\"prov-tie\",\"name\":\"Tie\",\"env\":[],\"models\":{\"t1\":{\"id\":\"t1\",\"type\":\"chat\",\"name\":\"t1\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/chat\"}}}},\"t2\":{\"id\":\"t2\",\"type\":\"chat\",\"name\":\"t2\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/chat\"}}}},\"t3\":{\"id\":\"t3\",\"type\":\"chat\",\"name\":\"t3\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/responses\"}}}},\"t4\":{\"id\":\"t4\",\"type\":\"chat\",\"name\":\"t4\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/responses\"}}}}}},\"prov-urls\":{\"id\":\"prov-urls\",\"name\":\"Urls\",\"env\":[\"URLS_KEY\"],\"models\":{\"u1\":{\"id\":\"u1\",\"type\":\"chat\",\"name\":\"u1\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/chat\"},\"base_url\":\"https://u1.example.com\"}}},\"u2\":{\"id\":\"u2\",\"type\":\"chat\",\"name\":\"u2\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/chat\"},\"base_url\":\"https://u1.example.com\"}}},\"u3\":{\"id\":\"u3\",\"type\":\"chat\",\"name\":\"u3\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/chat\"},\"base_url\":\"https://u2.example.com\"}}}}},\"prov-partial-url\":{\"id\":\"prov-partial-url\",\"name\":\"Partial\",\"env\":[],\"models\":{\"p1\":{\"id\":\"p1\",\"type\":\"chat\",\"name\":\"p1\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/chat\"},\"base_url\":\"https://p.example.com\"}}},\"p2\":{\"id\":\"p2\",\"type\":\"chat\",\"name\":\"p2\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/chat\"}}}}}},\"google-vertex\":{\"id\":\"google-vertex\",\"name\":\"Vertex\",\"env\":[],\"models\":{\"gv1\":{\"id\":\"gv1\",\"type\":\"chat\",\"name\":\"gv1\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/google/chat\"}},\"responses\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/google/responses\"}}},\"recommended_api\":\"responses\"}}},\"prov-rec\":{\"id\":\"prov-rec\",\"name\":\"Rec\",\"env\":[],\"models\":{\"r1\":{\"id\":\"r1\",\"type\":\"chat\",\"name\":\"r1\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/google/chat\"}},\"responses\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/google/responses\"}}},\"recommended_api\":\"responses\"}}},\"openai-codex\":{\"id\":\"openai-codex\",\"name\":\"Codex\",\"env\":[],\"models\":{\"c1\":{\"id\":\"c1\",\"type\":\"chat\",\"name\":\"c1\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":1},\"output\":{\"price\":1}}}}}},\"prov-empty\":{\"id\":\"prov-empty\",\"name\":\"Empty\",\"env\":[],\"models\":{\"e1\":{\"id\":\"e1\",\"type\":\"chat\",\"name\":\"E1\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}}}}}}"); }
+fn h_text_cat_dup() -> Str { return fm_s("{\"prov-dup\":{\"id\":\"prov-dup\",\"name\":\"First\",\"env\":[],\"models\":{\"d1\":{\"id\":\"d1\",\"type\":\"chat\",\"name\":\"d1\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":1},\"output\":{\"price\":1}}}}}},\"prov-dup\":{\"id\":\"prov-dup\",\"name\":\"Second\",\"env\":[],\"models\":{\"d2\":{\"id\":\"d2\",\"type\":\"chat\",\"name\":\"d2\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":2},\"output\":{\"price\":2}}}}}}}"); }
+fn h_text_cat_c() -> Str { return fm_s("{\"v1prov\":{\"id\":\"v1prov\",\"name\":\"V1\",\"env\":[\"V1_KEY\"],\"npm\":\"@ai-sdk/openai\",\"api\":\"https://v1.example.com\",\"models\":{\"m1\":{\"id\":\"m1\",\"name\":\"M1\",\"release_date\":\"2025-01-01\",\"tool_call\":false,\"reasoning\":true,\"temperature\":true,\"cost\":{\"input\":1.5,\"output\":2.5,\"cache_read\":0.1},\"limit\":{\"context\":100,\"output\":50},\"family\":\"vfam\",\"status\":\"beta\"},\"m2\":{\"id\":\"m2\",\"name\":\"M2\",\"release_date\":\"2025-02-01\",\"provider\":{\"npm\":\"@ai-sdk/anthropic\",\"api\":\"https://alt.example.com\"},\"cost\":{\"output\":3}},\"m3\":{\"id\":\"m3\",\"name\":\"M3\"},\"m4\":{\"id\":\"m4\",\"name\":\"M4\",\"release_date\":\"2025-03-01\",\"type\":\"speech\",\"cost\":{\"input\":1,\"output\":1}}}}}"); }
+fn h_text_cat_d() -> Str { return fm_s("{\"noenv\":{\"id\":\"noenv\",\"name\":\"NoEnv\",\"models\":{\"x1\":{\"id\":\"x1\",\"type\":\"chat\",\"name\":\"x1\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}}}}},\"badmodels\":{\"id\":\"badmodels\",\"name\":\"Bad\",\"env\":[],\"models\":[1,2]},\"mixed\":{\"id\":\"mixed\",\"name\":\"Mixed\",\"env\":[],\"models\":{\"ok1\":{\"id\":\"ok1\",\"type\":\"chat\",\"name\":\"ok1\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":1},\"output\":{\"price\":1}}}},\"nomod\":{\"id\":\"nomod\",\"type\":\"chat\",\"name\":\"NoMod\",\"release_date\":\"2025-01-01\",\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/chat\"}}}},\"weirdtype\":{\"id\":\"weirdtype\",\"type\":\"weird\",\"name\":\"weirdtype\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}}},\"badapi\":{\"id\":\"badapi\",\"type\":\"chat\",\"name\":\"badapi\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":\"x\"},\"badmod\":{\"id\":\"badmod\",\"type\":\"chat\",\"name\":\"badmod\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[1],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}}},\"notools\":{\"id\":\"notools\",\"type\":\"chat\",\"name\":\"NoTools\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/chat\"}}}},\"noreason\":{\"id\":\"noreason\",\"type\":\"chat\",\"name\":\"NoReason\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/chat\"}}}},\"badrelease\":{\"id\":\"badrelease\",\"type\":\"chat\",\"name\":\"badrelease\",\"release_date\":20250101,\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}}}}}}"); }
+fn h_text_cat_f() -> Str { return fm_s("{\"prov-mult\":{\"id\":\"prov-mult\",\"name\":\"Mult\",\"env\":[],\"models\":{\"mult-lt\":{\"id\":\"mult-lt\",\"type\":\"chat\",\"name\":\"mult-lt\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lt\":\"2999-01-01\"}},\"factor\":0.5}]}},\"mult-lte-leap\":{\"id\":\"mult-lte-leap\",\"type\":\"chat\",\"name\":\"mult-lte-leap\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lte\":\"2024-02-28\"}},\"factor\":0.25}]}},\"mult-gt\":{\"id\":\"mult-gt\",\"type\":\"chat\",\"name\":\"mult-gt\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"gt\":\"2999-01-01\"}},\"factor\":2}]}},\"mult-objfactor\":{\"id\":\"mult-objfactor\",\"type\":\"chat\",\"name\":\"mult-objfactor\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lt\":\"2999-01-01\"}},\"factor\":{\"text\":{\"input\":{\"price\":0.1},\"output\":{\"price\":0.2},\"cache\":{\"read\":0.3,\"write\":0.4}}}}]}},\"mult-firstval\":{\"id\":\"mult-firstval\",\"type\":\"chat\",\"name\":\"mult-firstval\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lt\":\"2999-01-01\"}},\"factor\":{\"a\":0.5}}]}},\"mult-invalid\":{\"id\":\"mult-invalid\",\"type\":\"chat\",\"name\":\"mult-invalid\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lt\":\"2999-01-01\"}},\"factor\":\"x\"}]}},\"mult-extrawhen\":{\"id\":\"mult-extrawhen\",\"type\":\"chat\",\"name\":\"mult-extrawhen\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lt\":\"2999-01-01\"},\"tier\":\"x\"},\"factor\":0.5}]}},\"mult-baddate\":{\"id\":\"mult-baddate\",\"type\":\"chat\",\"name\":\"mult-baddate\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lt\":5}},\"factor\":0.5}]}},\"mult-round\":{\"id\":\"mult-round\",\"type\":\"chat\",\"name\":\"mult-round\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":3},\"output\":{\"price\":3}},\"multipliers\":[{\"when\":{\"date\":{\"lt\":\"2999-01-01\"}},\"factor\":0.333333333333}]}},\"mult-two\":{\"id\":\"mult-two\",\"type\":\"chat\",\"name\":\"mult-two\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lt\":\"2999-01-01\"}},\"factor\":0.5},{\"when\":{\"date\":{\"gte\":\"2000-01-01\"}},\"factor\":0.25}]}},\"mult-lte-1970\":{\"id\":\"mult-lte-1970\",\"type\":\"chat\",\"name\":\"mult-lte-1970\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lte\":\"1970-01-01\"}},\"factor\":0.5}]}},\"mult-lte-1969\":{\"id\":\"mult-lte-1969\",\"type\":\"chat\",\"name\":\"mult-lte-1969\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lte\":\"1969-12-31\"}},\"factor\":0.5}]}},\"mult-lte-9999\":{\"id\":\"mult-lte-9999\",\"type\":\"chat\",\"name\":\"mult-lte-9999\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lte\":\"9999-12-31\"}},\"factor\":0.5}]}},\"mult-lte-bad\":{\"id\":\"mult-lte-bad\",\"type\":\"chat\",\"name\":\"mult-lte-bad\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lte\":\"2024-13-01\"}},\"factor\":0.5}]}},\"mult-lte-max\":{\"id\":\"mult-lte-max\",\"type\":\"chat\",\"name\":\"mult-lte-max\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lte\":\"275760-09-13\"}},\"factor\":0.5}]}},\"mult-lte-maxm1\":{\"id\":\"mult-lte-maxm1\",\"type\":\"chat\",\"name\":\"mult-lte-maxm1\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lte\":\"275760-09-12\"}},\"factor\":0.5}]}},\"mult-lte-garbage\":{\"id\":\"mult-lte-garbage\",\"type\":\"chat\",\"name\":\"mult-lte-garbage\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lte\":\"garbage\"}},\"factor\":0.5}]}},\"mult-lt-leap\":{\"id\":\"mult-lt-leap\",\"type\":\"chat\",\"name\":\"mult-lt-leap\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":4},\"output\":{\"price\":8}},\"multipliers\":[{\"when\":{\"date\":{\"lt\":\"2024-02-29\"}},\"factor\":0.5}]}}}}}"); }
+fn h_text_cat_dates() -> Str { return fm_s("{\"prov-dates\":{\"id\":\"prov-dates\",\"name\":\"Dates\",\"env\":[],\"models\":{\"d0\":{\"id\":\"d0\",\"type\":\"chat\",\"name\":\"d0\",\"release_date\":\"2024-02-29\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d1\":{\"id\":\"d1\",\"type\":\"chat\",\"name\":\"d1\",\"release_date\":\"2023-02-29\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d2\":{\"id\":\"d2\",\"type\":\"chat\",\"name\":\"d2\",\"release_date\":\"2024-13-40\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d3\":{\"id\":\"d3\",\"type\":\"chat\",\"name\":\"d3\",\"release_date\":\"0x7e8-1-5\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d4\":{\"id\":\"d4\",\"type\":\"chat\",\"name\":\"d4\",\"release_date\":\"2024/01/05\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d5\":{\"id\":\"d5\",\"type\":\"chat\",\"name\":\"d5\",\"release_date\":\"0001-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d6\":{\"id\":\"d6\",\"type\":\"chat\",\"name\":\"d6\",\"release_date\":\"9999-12-31\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d7\":{\"id\":\"d7\",\"type\":\"chat\",\"name\":\"d7\",\"release_date\":\"1970-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d8\":{\"id\":\"d8\",\"type\":\"chat\",\"name\":\"d8\",\"release_date\":\"1969-12-31\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d9\":{\"id\":\"d9\",\"type\":\"chat\",\"name\":\"d9\",\"release_date\":\"2024-00-10\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d10\":{\"id\":\"d10\",\"type\":\"chat\",\"name\":\"d10\",\"release_date\":\"2024-01-00\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d11\":{\"id\":\"d11\",\"type\":\"chat\",\"name\":\"d11\",\"release_date\":\"2024-+1-05\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d12\":{\"id\":\"d12\",\"type\":\"chat\",\"name\":\"d12\",\"release_date\":\"2024- 1-05\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d13\":{\"id\":\"d13\",\"type\":\"chat\",\"name\":\"d13\",\"release_date\":\"2_024-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d14\":{\"id\":\"d14\",\"type\":\"chat\",\"name\":\"d14\",\"release_date\":\"2024-1__0-05\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d15\":{\"id\":\"d15\",\"type\":\"chat\",\"name\":\"d15\",\"release_date\":\"2024-_1-05\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d16\":{\"id\":\"d16\",\"type\":\"chat\",\"name\":\"d16\",\"release_date\":\"2024-01-05x\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d17\":{\"id\":\"d17\",\"type\":\"chat\",\"name\":\"d17\",\"release_date\":\" 2024-01-05\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d18\":{\"id\":\"d18\",\"type\":\"chat\",\"name\":\"d18\",\"release_date\":\"2024-01-05 \",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},\"d19\":{\"id\":\"d19\",\"type\":\"chat\",\"name\":\"d19\",\"release_date\":\"0o17-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"text\"]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{\"supported\":false}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"}}},\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}}}}}"); }
+fn h_text_cat_e() -> Str { return fm_s("[{\"info\":{\"id\":\"opencode\",\"name\":\"OpenCode\",\"activation\":\"enabled\",\"package\":\"@opencode/ai/providers/openai-compatible\",\"integrationID\":\"oc-int\",\"canonical\":\"oc-canon\",\"identity\":\"top-id\",\"experimental\":{\"identity\":\"exp-id\"},\"settings\":{\"apiKey\":\"sk-e\",\"supportsPromptCacheKey\":true,\"reasoningField\":\"rf\"},\"headers\":{\"X-A\":\"1\",\"X-B\":5,\"X-C\":\"3\"},\"body\":{\"b\":1},\"compatibility\":{\"supportsPromptCacheKey\":false}},\"models\":[{\"id\":\"e1\",\"modelID\":\"e1-alt\",\"providerID\":\"opencode\",\"canonical\":\"canon-e1\",\"type\":\"chat\",\"family\":\"\",\"name\":\"E1\",\"package\":\"@opencode/ai/providers/openai/chat\",\"settings\":{\"apiKey\":\"k1\",\"maxTokensField\":\"max_tokens\",\"mediaInput\":\"root\",\"z\":1},\"headers\":{\"H\":\"v\"},\"body\":[1,2],\"capabilities\":{\"tools\":true,\"freeform\":[\"lark\",\"bogus\"],\"input\":[\"text\",\"image\"],\"output\":[\"text\"],\"temperature\":false},\"compatibility\":{\"supportsEffortUpdates\":true,\"supportsThinkingBlockBinding\":true,\"supportsAsyncTools\":true,\"supportsSystemUpdates\":true,\"reasoningField\":\"rf2\"},\"variants\":[{\"id\":\"v1\",\"settings\":{\"a\":1},\"headers\":{\"X\":\"y\"},\"body\":{\"b\":2}},{\"id\":\"v2\"},{\"settings\":{}}],\"time\":{\"released\":1e999},\"cost\":[{\"input\":1,\"output\":2,\"cache\":{\"read\":0.5,\"write\":0.25},\"tier\":{\"type\":\"context\",\"size\":100}},{\"input\":\"x\",\"output\":2},{\"output\":2}],\"status\":\"beta\",\"enabled\":false,\"experimental\":{\"speed\":{\"base\":\"e0\",\"id\":\"fast\",\"faster\":true},\"promotion\":{\"factor\":0.5,\"until\":\"2999-01-01\"}},\"limit\":{\"context\":10,\"input\":5,\"output\":3}},{\"id\":\"e2\",\"providerID\":\"opencode\",\"name\":\"E2\"},{\"id\":\"e3\",\"providerID\":\"opencode\",\"name\":\"E3\",\"cost\":[{\"input\":0,\"output\":0}]},{\"name\":\"NoId\"}],\"environment\":[\"OPENCODE_API_KEY\"]},{\"info\":{\"id\":\"p2\",\"name\":\"P2\",\"activation\":\"weird\"},\"models\":[],\"environment\":[\"A\",\"B\",5]},{\"info\":{\"name\":\"NoId\"},\"models\":[],\"environment\":[]}]"); }
+fn h_text_dc_json() -> Str { return fm_s("[{\"providerID\":\"opencode\",\"modelID\":\"paid-pro\",\"cases\":[{\"date\":{\"lt\":\"2999-01-01\",\"gte\":\"2000-01-01\"},\"cost\":[{\"input\":9,\"output\":9}],\"promotion\":{\"factor\":0.9,\"until\":\"2999-01-01\"}},{\"cost\":[]}]},{\"providerID\":\"opencode\",\"modelID\":\"paid-pro\",\"cases\":[{\"cost\":[{\"input\":7,\"output\":7}]}]},{\"providerID\":\"other\",\"modelID\":\"paid-pro\",\"cases\":[{\"cost\":[{\"input\":5,\"output\":5}]}]}]"); }
+fn h_text_keys_json() -> Str { return fm_s("[{\"info\":{\"id\":\"opencode\",\"name\":\"OC\",\"settings\":{\"apiKey\":\"sk-real\"}},\"models\":[],\"environment\":[]},{\"info\":{\"id\":\"opencode\",\"name\":\"OC\",\"settings\":{\"apiKey\":\"public\"}},\"models\":[],\"environment\":[]},{\"info\":{\"id\":\"opencode\",\"name\":\"OC\",\"settings\":{\"apiKey\":\"\"}},\"models\":[],\"environment\":[]},{\"info\":{\"id\":\"opencode\",\"name\":\"OC\",\"settings\":{\"apiKey\":5}},\"models\":[],\"environment\":[]},{\"info\":{\"id\":\"opencode\",\"name\":\"OC\",\"settings\":{}},\"models\":[],\"environment\":[]},{\"info\":{\"id\":\"opencode\",\"name\":\"OC\"},\"models\":[],\"environment\":[]},{\"info\":{\"id\":\"opencode\",\"name\":\"OC\",\"settings\":{\"apiKey\":\"sk-real\"}},\"models\":[{\"id\":\"km\",\"providerID\":\"opencode\",\"name\":\"KM\",\"settings\":{\"apiKey\":\"sk-model\"}}],\"environment\":[]}]"); }
+fn h_dc_bad_count() -> i64 { return 8; }
+fn h_dc_bad_label(i: i64) -> Str {
+    if i == 0 { return fm_s("missing_fields"); };
+    if i == 1 { return fm_s("bad_cost"); };
+    if i == 2 { return fm_s("bad_date"); };
+    if i == 3 { return fm_s("bad_promo"); };
+    if i == 4 { return fm_s("not_array"); };
+    if i == 5 { return fm_s("empty_cases"); };
+    if i == 6 { return fm_s("case_no_cost"); };
+    if i == 7 { return fm_s("tier_bad"); };
+    return fm_s("");
+}
+fn h_dc_bad_text(i: i64) -> Str {
+    if i == 0 { return fm_s("[{\"providerID\":\"x\"}]"); };
+    if i == 1 { return fm_s("[{\"providerID\":\"x\",\"modelID\":\"y\",\"cases\":[{\"cost\":[{\"input\":\"x\",\"output\":1}]}]}]"); };
+    if i == 2 { return fm_s("[{\"providerID\":\"x\",\"modelID\":\"y\",\"cases\":[{\"date\":{\"lt\":5},\"cost\":[]}]}]"); };
+    if i == 3 { return fm_s("[{\"providerID\":\"x\",\"modelID\":\"y\",\"cases\":[{\"cost\":[],\"promotion\":{\"factor\":\"x\",\"until\":\"2999-01-01\"}}]}]"); };
+    if i == 4 { return fm_s("{}"); };
+    if i == 5 { return fm_s("[{\"providerID\":\"x\",\"modelID\":\"y\",\"cases\":[]}]"); };
+    if i == 6 { return fm_s("[{\"providerID\":\"x\",\"modelID\":\"y\",\"cases\":[{}]}]"); };
+    if i == 7 { return fm_s("[{\"providerID\":\"x\",\"modelID\":\"y\",\"cases\":[{\"cost\":[{\"input\":1,\"output\":2,\"tier\":{\"type\":\"context\",\"size\":\"z\"}}]}]}]"); };
+    return fm_s("");
+}
+fn h_entry_bad_count() -> i64 { return 7; }
+fn h_entry_bad_label(i: i64) -> Str {
+    if i == 0 { return fm_s("ok"); };
+    if i == 1 { return fm_s("no_dc"); };
+    if i == 2 { return fm_s("dc_obj"); };
+    if i == 3 { return fm_s("bad_updated"); };
+    if i == 4 { return fm_s("no_base"); };
+    if i == 5 { return fm_s("no_version"); };
+    if i == 6 { return fm_s("meta_missing"); };
+    return fm_s("");
+}
+fn h_entry_bad_text(i: i64) -> Str {
+    if i == 0 { return fm_s("{\"version\":\"1.0\",\"updatedAt\":5,\"digest\":\"d\",\"base\":\"[]\",\"dateCosts\":[],\"meta\":{\"updatedAt\":7,\"version\":\"9.9\"}}"); };
+    if i == 1 { return fm_s("{\"version\":\"1.0\",\"updatedAt\":5,\"digest\":\"d\",\"base\":\"[]\"}"); };
+    if i == 2 { return fm_s("{\"version\":\"1.0\",\"updatedAt\":5,\"digest\":\"d\",\"base\":\"[]\",\"dateCosts\":{}}"); };
+    if i == 3 { return fm_s("{\"version\":\"1.0\",\"updatedAt\":\"x\",\"digest\":\"d\",\"base\":\"[]\",\"dateCosts\":[]}"); };
+    if i == 4 { return fm_s("{\"version\":\"1.0\",\"updatedAt\":5,\"digest\":\"d\",\"dateCosts\":[]}"); };
+    if i == 5 { return fm_s("{\"updatedAt\":5,\"digest\":\"d\",\"base\":\"[]\",\"dateCosts\":[]}"); };
+    if i == 6 { return fm_s("{\"version\":\"1.0\",\"updatedAt\":5,\"digest\":\"d\",\"base\":\"[]\",\"dateCosts\":[]}"); };
+    return fm_s("");
+}
+fn h_fetch_bad_count() -> i64 { return 39; }
+fn h_fetch_bad_label(i: i64) -> Str {
+    if i == 0 { return fm_s("s304"); };
+    if i == 1 { return fm_s("s201"); };
+    if i == 2 { return fm_s("s299"); };
+    if i == 3 { return fm_s("s300"); };
+    if i == 4 { return fm_s("s199"); };
+    if i == 5 { return fm_s("s404"); };
+    if i == 6 { return fm_s("s500"); };
+    if i == 7 { return fm_s("s0"); };
+    if i == 8 { return fm_s("sneg"); };
+    if i == 9 { return fm_s("empty_obj"); };
+    if i == 10 { return fm_s("empty_arr"); };
+    if i == 11 { return fm_s("null_body"); };
+    if i == 12 { return fm_s("num_body"); };
+    if i == 13 { return fm_s("str_body"); };
+    if i == 14 { return fm_s("empty_body"); };
+    if i == 15 { return fm_s("lbrace"); };
+    if i == 16 { return fm_s("bad_value"); };
+    if i == 17 { return fm_s("trailing_comma"); };
+    if i == 18 { return fm_s("span_bad"); };
+    if i == 19 { return fm_s("leading_zero"); };
+    if i == 20 { return fm_s("trailing_garbage"); };
+    if i == 21 { return fm_s("bad_unicode"); };
+    if i == 22 { return fm_s("bad_escape"); };
+    if i == 23 { return fm_s("ctrl_char"); };
+    if i == 24 { return fm_s("missing_comma"); };
+    if i == 25 { return fm_s("bare_key"); };
+    if i == 26 { return fm_s("unterminated_str"); };
+    if i == 27 { return fm_s("unterminated_comment"); };
+    if i == 28 { return fm_s("bad_literal"); };
+    if i == 29 { return fm_s("plus_num"); };
+    if i == 30 { return fm_s("dot_num"); };
+    if i == 31 { return fm_s("exp_num"); };
+    if i == 32 { return fm_s("arr_missing_comma"); };
+    if i == 33 { return fm_s("deep"); };
+    if i == 34 { return fm_s("deep_ok"); };
+    if i == 35 { return fm_s("comments"); };
+    if i == 36 { return fm_s("bom"); };
+    if i == 37 { return fm_s("dup_in_provider"); };
+    if i == 38 { return fm_s("key_escapes"); };
+    return fm_s("");
+}
+fn h_fetch_bad_status(i: i64) -> i64 {
+    if i == 0 { return 304; };
+    if i == 1 { return 201; };
+    if i == 2 { return 299; };
+    if i == 3 { return 300; };
+    if i == 4 { return 199; };
+    if i == 5 { return 404; };
+    if i == 6 { return 500; };
+    if i == 7 { return 0; };
+    if i == 8 { return -1; };
+    if i == 9 { return 200; };
+    if i == 10 { return 200; };
+    if i == 11 { return 200; };
+    if i == 12 { return 200; };
+    if i == 13 { return 200; };
+    if i == 14 { return 200; };
+    if i == 15 { return 200; };
+    if i == 16 { return 200; };
+    if i == 17 { return 200; };
+    if i == 18 { return 200; };
+    if i == 19 { return 200; };
+    if i == 20 { return 200; };
+    if i == 21 { return 200; };
+    if i == 22 { return 200; };
+    if i == 23 { return 200; };
+    if i == 24 { return 200; };
+    if i == 25 { return 200; };
+    if i == 26 { return 200; };
+    if i == 27 { return 200; };
+    if i == 28 { return 200; };
+    if i == 29 { return 200; };
+    if i == 30 { return 200; };
+    if i == 31 { return 200; };
+    if i == 32 { return 200; };
+    if i == 33 { return 200; };
+    if i == 34 { return 200; };
+    if i == 35 { return 200; };
+    if i == 36 { return 200; };
+    if i == 37 { return 200; };
+    if i == 38 { return 200; };
+    return 0;
+}
+fn h_fetch_bad_body(i: i64) -> Str {
+    if i == 0 { return fm_s("garbage"); };
+    if i == 1 { return fm_s("{}"); };
+    if i == 2 { return fm_s("[]"); };
+    if i == 3 { return fm_s("{}"); };
+    if i == 4 { return fm_s("{}"); };
+    if i == 5 { return fm_s("{}"); };
+    if i == 6 { return fm_s("{}"); };
+    if i == 7 { return fm_s("{}"); };
+    if i == 8 { return fm_s("{}"); };
+    if i == 9 { return fm_s("{}"); };
+    if i == 10 { return fm_s("[]"); };
+    if i == 11 { return fm_s("null"); };
+    if i == 12 { return fm_s("5"); };
+    if i == 13 { return fm_s("\"x\""); };
+    if i == 14 { return fm_s(""); };
+    if i == 15 { return fm_s("{"); };
+    if i == 16 { return fm_s("{\"a\":}"); };
+    if i == 17 { return fm_s("{\"a\":1,}"); };
+    if i == 18 { return fm_s("{\"a\":tru}"); };
+    if i == 19 { return fm_s("{\"a\":01}"); };
+    if i == 20 { return fm_s("{\"a\":1} garbage"); };
+    if i == 21 { return fm_s("{\"a\":\"\\u00zz\"}"); };
+    if i == 22 { return fm_s("{\"a\":\"\\q\"}"); };
+    if i == 23 { return h_ctrl_body(); };
+    if i == 24 { return fm_s("{\"a\":1 \"b\":2}"); };
+    if i == 25 { return fm_s("{a:1}"); };
+    if i == 26 { return fm_s("{\"a\":\"x}"); };
+    if i == 27 { return fm_s("/* xx"); };
+    if i == 28 { return fm_s("{\"a\":nul}"); };
+    if i == 29 { return fm_s("{\"a\":+1}"); };
+    if i == 30 { return fm_s("{\"a\":.5}"); };
+    if i == 31 { return fm_s("{\"a\":1e}"); };
+    if i == 32 { return fm_s("[1 2]"); };
+    if i == 33 { return h_deep_body(513); };
+    if i == 34 { return h_deep_body(100); };
+    if i == 35 { return fm_s("{/*c*/\"p\":{\"id\":\"p\",\"name\":\"P\",\"env\":[],\"models\":{}},//x
+}"); };
+    if i == 36 { return h_bom_body(); };
+    if i == 37 { return fm_s("{\"p\":{\"id\":\"p\",\"name\":\"First\",\"name\":\"Second\",\"env\":[],\"models\":{}}}"); };
+    if i == 38 { return fm_s("{\"p\\u0061\":{\"id\":\"pa\",\"name\":\"PA\",\"env\":[],\"models\":{}}}"); };
+    return fm_s("");
+}
+fn h_section_consts() {
+    let out: Str = fm_s("CONST ");
+    out = str_cat(out, fm_provider_id());
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_go_provider_id());
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_provider_name());
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_provider_doc());
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_s("OPENCODE_API_KEY"));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_plugin_id());
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_models_dev_plugin_id());
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_public_api_key());
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_disable_env_name());
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_default_source());
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_catalog_path());
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_catalog_url(fm_default_source()));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_i64_str(fm_cache_ttl_ms()));
+    h_out(out);
+    let pref: Vec<Str> = fm_preferred_free();
+    h_out(str_cat(fm_s("PREFERRED "), h_csv(&pref)));
+    let auth: Vec<FmAuthMethod> = fm_auth_methods();
+    let aout: Str = fm_s("AUTH ");
+    let i: i64 = 0;
+    while i < len(auth) {
+        if i > 0 { aout = str_cat(aout, fm_s(";")); };
+        aout = str_cat(aout, h_opt_s(auth[i].id));
+        aout = str_cat(aout, fm_s(":"));
+        aout = str_cat(aout, auth[i].type_);
+        aout = str_cat(aout, fm_s(":"));
+        aout = str_cat(aout, auth[i].label);
+        i = i + 1;
+    }
+    h_out(aout);
+    let dout: Str = fm_s("DEFINITION ");
+    dout = str_cat(dout, fm_provider_id());
+    dout = str_cat(dout, fm_s("|"));
+    dout = str_cat(dout, fm_provider_name());
+    dout = str_cat(dout, fm_s("|"));
+    dout = str_cat(dout, fm_provider_doc());
+    dout = str_cat(dout, fm_s("|"));
+    dout = str_cat(dout, fm_s("OPENCODE_API_KEY"));
+    dout = str_cat(dout, fm_s("|"));
+    dout = str_cat(dout, fm_plugin_id());
+    dout = str_cat(dout, fm_s("|"));
+    dout = str_cat(dout, fm_i64_str(len(auth)));
+    h_out(dout);
+    let cout: Str = fm_s("CACHEKEYS ");
+    cout = str_cat(cout, fm_cache_key(fm_default_source()));
+    cout = str_cat(cout, fm_s("|"));
+    cout = str_cat(cout, fm_cache_key(fm_s("https://mirror.example.com")));
+    cout = str_cat(cout, fm_s("|"));
+    cout = str_cat(cout, fm_cache_meta_key(fm_default_source()));
+    cout = str_cat(cout, fm_s("|"));
+    cout = str_cat(cout, fm_cache_meta_key(fm_s("https://mirror.example.com")));
+    h_out(cout);
+}
+
+fn h_sha256_line(s: Str) {
+    let out: Str = fm_s("SHA256 ");
+    out = str_cat(out, fm_i64_str(s.len as i64));
+    out = str_cat(out, fm_s(" "));
+    out = str_cat(out, fm_sha256_hex(s));
+    h_out(out);
+}
+
+fn h_section_digest() {
+    h_sha256_line(fm_s(""));
+    h_sha256_line(fm_s("a"));
+    h_sha256_line(fm_s("abc"));
+    h_sha256_line(h_repeat(fm_s("x"), 56));
+    h_sha256_line(h_repeat(fm_s("y"), 64));
+    h_sha256_line(h_repeat(fm_s("a"), 1000));
+    h_sha256_line(fm_s("The quick brown fox jumps over the lazy dog"));
+    h_out(str_cat(fm_s("SHA1 "), fm_sha1_hex(fm_s("abc"))));
+    h_out(str_cat(fm_s("SHA1 "), fm_sha1_hex(fm_s("https://mirror.example.com"))));
+    h_out(str_cat(fm_s("SHA1 "), fm_sha1_hex(fm_s(""))));
+}
+
+fn h_jsonnum_line(bits: u64) {
+    let j: JsonT = fm_json_number(bits);
+    let out: Str = fm_s("JSONNUM ");
+    out = str_cat(out, fm_bits_hex(bits));
+    out = str_cat(out, fm_s(" "));
+    out = str_cat(out, fm_json_to_string(&j));
+    h_out(out);
+}
+
+fn h_section_jsonnum() {
+    h_jsonnum_line(0);
+    h_jsonnum_line(9223372036854775808);
+    h_jsonnum_line(4607182418800017408);
+    h_jsonnum_line(13830554455654793216);
+    h_jsonnum_line(4602678819172646912);
+    h_jsonnum_line(4591870180066957722);
+    h_jsonnum_line(4921056587992461136);
+    h_jsonnum_line(4831355200913801216);
+    h_jsonnum_line(4845873199050653695);
+    h_jsonnum_line(4845873199050653696);
+    h_jsonnum_line(4524193975976911956);
+    h_jsonnum_line(4728057454355442549);
+    h_jsonnum_line(4502148214488346440);
+    h_jsonnum_line(4787879562027466752);
+    h_jsonnum_line(4612811918334230528);
+    h_jsonnum_line(13876516538906639021);
+    h_jsonnum_line(4636737291354636288);
+    h_jsonnum_line(4547007122018943789);
+    h_jsonnum_line(4532020583610935537);
+    h_jsonnum_line(4817745636528479808);
+    h_jsonnum_line(1);
+    h_jsonnum_line(9218868437227405311);
+    h_jsonnum_line(4614256656552045848);
+    h_jsonnum_line(4846369599423283200);
+    h_jsonnum_line(4861130398305394688);
+    h_jsonnum_line(4831355200913801208);
+    h_jsonnum_line(4841369599423283200);
+    h_jsonnum_line(9218868437227405312);
+    h_jsonnum_line(18442240474082181120);
+    h_jsonnum_line(9221120237041090560);
+    h_jsonnum_line(1);
+    h_jsonnum_line(2);
+    h_jsonnum_line(4503599627370495);
+    h_jsonnum_line(4503599627370496);
+}
+
+fn h_disable_value(i: i64) -> Option<Str> {
+    if i == 0 { return None; };
+    if i == 1 { return Some(fm_s("1")); };
+    if i == 2 { return Some(fm_s("true")); };
+    if i == 3 { return Some(fm_s("TRUE")); };
+    if i == 4 { return Some(fm_s(" true")); };
+    if i == 5 { return Some(fm_s("0")); };
+    if i == 6 { return Some(fm_s("yes")); };
+    if i == 7 { return Some(fm_s("TrUe")); };
+    if i == 8 { return Some(fm_s("")); };
+    return Some(fm_s("TRUE "));
+}
+
+fn h_section_disable() {
+    let i: i64 = 0;
+    while i < 10 {
+        let v: Option<Str> = h_disable_value(i);
+        let env: Vec<FmEnvPair> = Vec::new();
+        match v {
+            Some(x) => { env.push(h_env_pair(fm_disable_env_name(), x)); },
+            None => { }
+        };
+        let out: Str = fm_s("DISABLE ");
+        out = str_cat(out, h_opt_s(v));
+        out = str_cat(out, fm_s(" "));
+        out = str_cat(out, h_b01(fm_disable_free_of_value(v)));
+        out = str_cat(out, fm_s(" "));
+        out = str_cat(out, h_b01(fm_disable_free(&env)));
+        h_out(out);
+        i = i + 1;
+    }
+}
+
+fn h_section_catalogs() {
+    h_print_fetch(fm_s("cat_a"), 200, h_text_cat_a(), Some(fm_s("etag-a")));
+    h_print_fetch(fm_s("cat_b"), 200, h_text_cat_b(), None);
+    h_print_fetch(fm_s("cat_dup"), 200, h_text_cat_dup(), None);
+    h_print_fetch(fm_s("cat_c"), 200, h_text_cat_c(), None);
+    h_print_fetch(fm_s("cat_d"), 200, h_text_cat_d(), None);
+    h_print_fetch(fm_s("cat_f"), 200, h_text_cat_f(), None);
+    h_print_fetch(fm_s("cat_dates"), 200, h_text_cat_dates(), None);
+}
+
+fn h_section_fetchbad() {
+    let i: i64 = 0;
+    while i < h_fetch_bad_count() {
+        h_print_fetch(h_fetch_bad_label(i), h_fetch_bad_status(i), h_fetch_bad_body(i), None);
+        i = i + 1;
+    }
+}
+
+fn h_types_vec() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(fm_s("chat"));
+    out.push(fm_s("image"));
+    out.push(fm_s("speech"));
+    out.push(fm_s("realtime"));
+    out.push(fm_s("embedding"));
+    return out;
+}
+
+fn h_access_case(cat: &FmCatalog, env_i: i64, connected: bool, extra_i: i64) {
+    let env: Vec<FmEnvPair> = h_env(env_i);
+    let extra: Vec<Str> = h_extra(extra_i);
+    let ids: Vec<Str> = fm_connected_ids(connected, &extra);
+    let out: Str = fm_s("ACCESS ");
+    out = str_cat(out, h_env_label(env_i));
+    out = str_cat(out, fm_s(" c="));
+    out = str_cat(out, h_b01(connected));
+    out = str_cat(out, fm_s(" x="));
+    out = str_cat(out, h_csv(&extra));
+    out = str_cat(out, fm_s(" "));
+    out = str_cat(out, h_access_str(fm_access(&env, connected, cat)));
+    out = str_cat(out, fm_s(" ids="));
+    out = str_cat(out, h_csv(&ids));
+    h_out(out);
+    let prepared: FmCatalog = fm_prepare(&env, connected, cat);
+    let available: FmCatalog = fm_available_catalog(&env, &ids, &prepared);
+    h_print_catjson(&available);
+    let avail_models: Vec<FmModel> = fm_available_models(&available);
+    h_print_ids(fm_s("AVAILABLE"), &avail_models);
+    let free_models: Vec<FmModel> = fm_available_free_models(&env, connected, &extra, cat);
+    h_print_ids(fm_s("AVAILABLE_FREE"), &free_models);
+    let types: Vec<Str> = h_types_vec();
+    let typed: Vec<FmModel> = fm_available_of_types(&available, &types);
+    h_print_ids(fm_s("AVAILABLE_TYPES"), &typed);
+    let empty_types: Vec<Str> = Vec::new();
+    let typed_empty: Vec<FmModel> = fm_available_of_types(&available, &empty_types);
+    h_print_ids(fm_s("AVAILABLE_TYPES_EMPTY"), &typed_empty);
+    h_out(str_cat(fm_s("DEFAULT "), h_default_str(&available, None, None)));
+}
+
+fn h_section_access(cat: &FmCatalog) {
+    let e: i64 = 0;
+    while e < 7 {
+        let c: i64 = 0;
+        while c < 2 {
+            let x: i64 = 0;
+            while x < 3 {
+                h_access_case(cat, e, c == 1, x);
+                x = x + 1;
+            }
+            c = c + 1;
+        }
+        e = e + 1;
+    }
+}
+
+fn h_section_apply(cat: &FmCatalog) {
+    let env1: Vec<FmEnvPair> = h_env(1);
+    let env0: Vec<FmEnvPair> = h_env(0);
+    let env3: Vec<FmEnvPair> = h_env(3);
+    h_out(fm_s("PREPARE_E1"));
+    let p1: FmCatalog = fm_prepare(&env1, false, cat);
+    h_print_catjson(&p1);
+    h_out(fm_s("PREPARE_E0_CONN"));
+    let p2: FmCatalog = fm_prepare(&env0, true, cat);
+    h_print_catjson(&p2);
+    h_out(fm_s("APPLY_PROVIDER"));
+    let p3: FmCatalog = fm_apply_provider(&env1, false, cat);
+    h_print_catjson(&p3);
+    h_out(fm_s("APPLY_MODELS"));
+    let p4: FmCatalog = fm_apply_models(&env1, false, cat);
+    h_print_catjson(&p4);
+    h_out(fm_s("APPLY_DISABLE_E3"));
+    let p5: FmCatalog = fm_apply_disable_free(&env3, cat);
+    h_print_catjson(&p5);
+    h_out(fm_s("APPLY_DISABLE_E0"));
+    let p6: FmCatalog = fm_apply_disable_free(&env0, cat);
+    h_print_catjson(&p6);
+}
+
+fn h_default_case(label: Str, available: &FmCatalog, configured: Option<FmModelRef>, recent: Option<FmModelRef>) {
+    let out: Str = fm_s("DEFAULT ");
+    out = str_cat(out, label);
+    out = str_cat(out, fm_s(" "));
+    out = str_cat(out, h_default_str(available, configured, recent));
+    h_out(out);
+}
+
+fn h_section_default(cat: &FmCatalog) {
+    let env1: Vec<FmEnvPair> = h_env(1);
+    let extra: Vec<Str> = h_extra(0);
+    let ids: Vec<Str> = fm_connected_ids(false, &extra);
+    let prepared: FmCatalog = fm_prepare(&env1, false, cat);
+    let available: FmCatalog = fm_available_catalog(&env1, &ids, &prepared);
+    h_default_case(fm_s("cfg_paid"), &available, Some(h_model_ref(fm_s("opencode"), fm_s("paid-pro"))), None);
+    h_default_case(fm_s("cfg_big"), &available, Some(h_model_ref(fm_s("opencode"), fm_s("big-pickle"))), None);
+    h_default_case(fm_s("cfg_missing"), &available, Some(h_model_ref(fm_s("opencode"), fm_s("nope"))), None);
+    h_default_case(fm_s("cfg_image"), &available, Some(h_model_ref(fm_s("opencode"), fm_s("image-model"))), None);
+    h_default_case(fm_s("cfg_deprecated"), &available, Some(h_model_ref(fm_s("opencode"), fm_s("deprecated-free"))), None);
+    h_default_case(fm_s("cfg_anthropic"), &available, Some(h_model_ref(fm_s("anthropic"), fm_s("claude-x"))), None);
+    h_default_case(fm_s("recent_zeta"), &available, None, Some(h_model_ref(fm_s("opencode"), fm_s("zeta-free"))));
+    h_default_case(fm_s("recent_missing"), &available, None, Some(h_model_ref(fm_s("opencode"), fm_s("nope"))));
+    h_default_case(fm_s("both"), &available, Some(h_model_ref(fm_s("opencode"), fm_s("nope"))), Some(h_model_ref(fm_s("opencode"), fm_s("zeta-free"))));
+}
+
+fn h_section_modelflags(cat: &FmCatalog) {
+    let i: i64 = 0;
+    while i < len(cat.snapshots) {
+        let j: i64 = 0;
+        while j < len(cat.snapshots[i].models) {
+            let m: &FmModel = &cat.snapshots[i].models[j];
+            let out: Str = fm_s("MODELFLAGS ");
+            out = str_cat(out, m.provider_id);
+            out = str_cat(out, fm_s("/"));
+            out = str_cat(out, m.id);
+            out = str_cat(out, fm_s(" free="));
+            out = str_cat(out, h_b01(fm_model_is_free(cat, m)));
+            out = str_cat(out, fm_s(" paid="));
+            out = str_cat(out, h_b01(fm_model_has_paid_input(cat, m)));
+            out = str_cat(out, fm_s(" oc="));
+            out = str_cat(out, h_b01(str_equal(m.provider_id, fm_s("opencode"))));
+            out = str_cat(out, fm_s(" speed="));
+            out = str_cat(out, h_b01(fm_speed_offered(cat, m)));
+            out = str_cat(out, fm_s(" text="));
+            out = str_cat(out, h_b01(fm_supports_text(cat, m)));
+            h_out(out);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn h_section_keys() {
+    let parsed: FmJsonParse = fm_json_parse(h_text_keys_json());
+    let cat: FmCatalog = fm_catalog_of_json(&parsed.value);
+    let env1: Vec<FmEnvPair> = h_env(1);
+    let env0: Vec<FmEnvPair> = h_env(0);
+    let env2: Vec<FmEnvPair> = h_env(2);
+    let out: Str = fm_s("ENVKEY ");
+    out = str_cat(out, h_opt_s(fm_env_key(&env1)));
+    out = str_cat(out, fm_s(" "));
+    out = str_cat(out, h_opt_s(fm_env_key(&env0)));
+    out = str_cat(out, fm_s(" "));
+    out = str_cat(out, h_opt_s(fm_env_key(&env2)));
+    h_out(out);
+    let i: i64 = 0;
+    while i < len(cat.snapshots) {
+        let kout: Str = fm_s("KEYS ");
+        kout = str_cat(kout, fm_i64_str(i));
+        kout = str_cat(kout, fm_s(" settings="));
+        kout = str_cat(kout, h_opt_s(fm_settings_api_key(&cat, &cat.snapshots[i])));
+        kout = str_cat(kout, fm_s(" provkey="));
+        kout = str_cat(kout, h_b01(fm_provider_has_key(&env1, false, &cat, &cat.snapshots[i])));
+        kout = str_cat(kout, fm_s(" modelkey="));
+        kout = str_cat(kout, h_b01(fm_model_has_key(&env1, false, &cat, &cat.snapshots[i])));
+        h_out(kout);
+        let cout: Str = fm_s("KEYS ");
+        cout = str_cat(cout, fm_i64_str(i));
+        cout = str_cat(cout, fm_s(" conn provkey="));
+        cout = str_cat(cout, h_b01(fm_provider_has_key(&env0, true, &cat, &cat.snapshots[i])));
+        cout = str_cat(cout, fm_s(" modelkey="));
+        cout = str_cat(cout, h_b01(fm_model_has_key(&env0, true, &cat, &cat.snapshots[i])));
+        h_out(cout);
+        i = i + 1;
+    }
+}
+
+fn h_opt_json_val(v: Option<JsonT>) -> Str {
+    return match v {
+        Some(j) => {
+            let jj: JsonT = j;
+            fm_json_to_string(&jj)
+        },
+        None => { fm_s("-") }
+    };
+}
+
+fn h_wpk_case(label: Str, settings: Option<JsonT>) {
+    let out: Str = fm_s("WPK ");
+    out = str_cat(out, label);
+    out = str_cat(out, fm_s(" "));
+    out = str_cat(out, h_opt_json_val(fm_with_public_api_key(settings)));
+    h_out(out);
+}
+
+fn h_wpk_dup() {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: fm_s("apiKey"), value: JsonT::JNumber(fm_s("1")) });
+    fields.push(JsonTField { key: fm_s("apiKey"), value: JsonT::JString(fm_s("y")) });
+    fields.push(JsonTField { key: fm_s("other"), value: JsonT::JNumber(fm_s("2")) });
+    h_wpk_case(fm_s("dup"), Some(JsonT::JObject(fields)));
+}
+
+fn h_wpk_nokey() {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: fm_s("other"), value: JsonT::JNumber(fm_s("2")) });
+    h_wpk_case(fm_s("no_key"), Some(JsonT::JObject(fields)));
+}
+
+fn h_wpk_empty() {
+    let fields: Vec<JsonTField> = Vec::new();
+    h_wpk_case(fm_s("empty_obj"), Some(JsonT::JObject(fields)));
+}
+
+fn h_wpk_array() {
+    let items: Vec<JsonT> = Vec::new();
+    h_wpk_case(fm_s("array"), Some(JsonT::JArray(items)));
+}
+
+fn h_section_wpk() {
+    h_wpk_case(fm_s("none"), None);
+    h_wpk_case(fm_s("string"), Some(JsonT::JString(fm_s("x"))));
+    h_wpk_dup();
+    h_wpk_nokey();
+}
+
+fn h_section_wpk2() {
+    h_wpk_empty();
+    h_wpk_array();
+    h_wpk_case(fm_s("null"), Some(JsonT::JNull));
+}
+
+fn h_print_refresh(label: Str, stored: Option<FmCacheEntry>, kind: i64, updated: &FmUpdatedFetch) {
+    let r: FmRefreshResult = fm_apply_refresh(f64_to_bits(2000.0), fm_s("1.0"), &stored, kind, updated, h_today());
+    let out: Str = fm_s("REFRESH ");
+    out = str_cat(out, label);
+    out = str_cat(out, fm_s(" refreshed="));
+    out = str_cat(out, h_b01(r.refreshed));
+    h_out(out);
+    if r.has_catalog {
+        h_print_catjson(&r.catalog);
+    } else {
+        h_out(fm_s("REFRESH_CATALOG none"));
+    };
+    match r.entry {
+        Some(e) => {
+            let ee: FmCacheEntry = e;
+            let ej: JsonT = fm_cache_entry_to_json(&ee);
+            h_out(str_cat(fm_s("REFRESH_ENTRY "), fm_json_to_string(&ej)));
+        },
+        None => { h_out(fm_s("REFRESH_ENTRY none")); }
+    };
+}
+
+fn h_updated_from(d: &FmDecodeFetch, etag: Option<Str>) -> FmUpdatedFetch {
+    return FmUpdatedFetch {
+        catalog: fm_catalog_clone(&d.updated.catalog),
+        date_costs: h_date_costs_clone(&d.updated.date_costs),
+        etag: etag,
+        digest: d.updated.digest,
+    };
+}
+
+fn h_section_refresh(cat_a: &FmCatalog, dcs_a: &Vec<FmDateCost>, digest_a: Str) {
+    let entry: FmCacheEntry = fm_make_cache_entry(cat_a, dcs_a, f64_to_bits(1000.0), fm_s("1.0"), Some(digest_a), Some(fm_s("e1")));
+    let ej: JsonT = fm_cache_entry_to_json(&entry);
+    h_out(str_cat(fm_s("ENTRY "), fm_json_to_string(&ej)));
+    let rt: Option<FmCacheEntry> = fm_cache_entry_of_json(&ej);
+    match rt {
+        Some(e) => {
+            let ee: FmCacheEntry = e;
+            let out: Str = fm_s("ENTRY_RT ");
+            out = str_cat(out, fm_bits_hex(ee.meta.updated_at_bits));
+            out = str_cat(out, fm_s("|"));
+            out = str_cat(out, ee.version);
+            out = str_cat(out, fm_s("|"));
+            out = str_cat(out, h_opt_s(ee.meta.digest));
+            out = str_cat(out, fm_s("|"));
+            out = str_cat(out, h_opt_s(ee.meta.etag));
+            out = str_cat(out, fm_s("|"));
+            out = str_cat(out, h_opt_s(ee.meta.version));
+            h_out(out);
+            h_out(str_cat(fm_s("ENTRY_RT_BASE "), ee.base));
+            h_out(str_cat(fm_s("ENTRY_RT_DC "), fm_json_to_string(&ee.date_costs)));
+        },
+        None => { h_out(fm_s("ENTRY_RT none")); }
+    };
+    h_section_refresh_cases(&entry);
+    h_section_refresh_coce(&entry);
+    h_section_refresh_dc(&entry);
+    h_section_should(&entry);
+}
+
+fn h_section_refresh_cases(entry: &FmCacheEntry) {
+    let d_b: FmDecodeFetch = h_decode_text(h_text_cat_b());
+    let updated_b: FmUpdatedFetch = h_updated_from(&d_b, Some(fm_s("e9")));
+    let d_a: FmDecodeFetch = h_decode_text(h_text_cat_a());
+    let updated_same: FmUpdatedFetch = h_updated_from(&d_a, Some(fm_s("e2")));
+    let updated_same_noetag: FmUpdatedFetch = h_updated_from(&d_a, None);
+    let empty_upd: FmUpdatedFetch = fm_updated_empty();
+    h_print_refresh(fm_s("empty_stored"), Some(fm_cache_entry_clone(&entry)), 2, &empty_upd);
+    h_print_refresh(fm_s("empty_none"), None, 2, &empty_upd);
+    h_print_refresh(fm_s("notmod_stored"), Some(fm_cache_entry_clone(&entry)), 0, &empty_upd);
+    h_print_refresh(fm_s("notmod_none"), None, 0, &empty_upd);
+    h_print_refresh(fm_s("same_digest"), Some(fm_cache_entry_clone(&entry)), 1, &updated_same);
+    h_print_refresh(fm_s("same_digest_noetag"), Some(fm_cache_entry_clone(&entry)), 1, &updated_same_noetag);
+    h_print_refresh(fm_s("changed"), Some(fm_cache_entry_clone(&entry)), 1, &updated_b);
+    h_print_refresh(fm_s("changed_none"), None, 1, &updated_b);
+    h_section_refresh_corrupt(entry, &updated_same);
+}
+
+fn h_section_refresh_corrupt(entry: &FmCacheEntry, updated_same: &FmUpdatedFetch) {
+    let empty_upd: FmUpdatedFetch = fm_updated_empty();
+    let corrupt: FmCacheEntry = fm_cache_entry_clone(entry);
+    corrupt.base = fm_s("not json");
+    h_print_refresh(fm_s("empty_corrupt"), Some(fm_cache_entry_clone(&corrupt)), 2, &empty_upd);
+    h_print_refresh(fm_s("notmod_corrupt"), Some(fm_cache_entry_clone(&corrupt)), 0, &empty_upd);
+    h_print_refresh(fm_s("same_corrupt"), Some(fm_cache_entry_clone(&corrupt)), 1, updated_same);
+}
+
+fn h_section_refresh_coce(entry: &FmCacheEntry) {
+    let dummy: FmCacheEntry = fm_cache_entry_clone(entry);
+    dummy.base = fm_s("not json");
+    h_section_refresh_coce2(entry, &dummy);
+}
+
+fn h_section_refresh_coce2(entry: &FmCacheEntry, corrupt: &FmCacheEntry) {
+    let coce: Option<FmCatalog> = fm_catalog_of_cache_entry(entry, h_today());
+    match coce {
+        Some(c) => {
+            let cc: FmCatalog = c;
+            h_out(fm_s("COCE"));
+            h_print_catjson(&cc);
+        },
+        None => { h_out(fm_s("COCE none")); }
+    };
+    let coce_c: Option<FmCatalog> = fm_catalog_of_cache_entry(corrupt, h_today());
+    match coce_c {
+        Some(c) => { h_out(fm_s("COCE_CORRUPT some")); },
+        None => { h_out(fm_s("COCE_CORRUPT none")); }
+    };
+}
+
+fn h_dc_date_obj() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: fm_s("lt"), value: JsonT::JString(fm_s("2999-01-01")) });
+    return JsonT::JObject(fields);
+}
+
+fn h_dc_cost_arr() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: fm_s("input"), value: JsonT::JNumber(fm_s("9")) });
+    fields.push(JsonTField { key: fm_s("output"), value: JsonT::JNumber(fm_s("9")) });
+    let items: Vec<JsonT> = Vec::new();
+    items.push(JsonT::JObject(fields));
+    return JsonT::JArray(items);
+}
+
+fn h_dc_promo_obj() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: fm_s("factor"), value: JsonT::JNumber(fm_s("0.9")) });
+    fields.push(JsonTField { key: fm_s("until"), value: JsonT::JString(fm_s("2999-01-01")) });
+    return JsonT::JObject(fields);
+}
+
+fn h_dc_case_obj() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: fm_s("date"), value: h_dc_date_obj() });
+    fields.push(JsonTField { key: fm_s("cost"), value: h_dc_cost_arr() });
+    fields.push(JsonTField { key: fm_s("promotion"), value: h_dc_promo_obj() });
+    return JsonT::JObject(fields);
+}
+
+fn h_dc_cases_arr() -> JsonT {
+    let cases: Vec<JsonT> = Vec::new();
+    cases.push(h_dc_case_obj());
+    return JsonT::JArray(cases);
+}
+
+fn h_dc_obj() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: fm_s("providerID"), value: JsonT::JString(fm_s("opencode")) });
+    fields.push(JsonTField { key: fm_s("modelID"), value: JsonT::JString(fm_s("paid-pro")) });
+    return h_dc_obj2(fields);
+}
+
+fn h_dc_obj2(fields: Vec<JsonTField>) -> JsonT {
+    fields.push(JsonTField { key: fm_s("cases"), value: h_dc_cases_arr() });
+    return JsonT::JObject(fields);
+}
+
+fn h_dc_json_value() -> JsonT {
+    let root: Vec<JsonT> = Vec::new();
+    root.push(h_dc_obj());
+    return JsonT::JArray(root);
+}
+
+fn h_section_refresh_dc(entry: &FmCacheEntry) {
+    let e2: FmCacheEntry = fm_cache_entry_clone(entry);
+    e2.date_costs = h_dc_json_value();
+    let coce: Option<FmCatalog> = fm_catalog_of_cache_entry(&e2, h_today());
+    match coce {
+        Some(c) => {
+            let cc: FmCatalog = c;
+            h_out(fm_s("COCE_DC"));
+            h_print_catjson(&cc);
+        },
+        None => { h_out(fm_s("COCE_DC none")); }
+    };
+}
+
+fn h_should_case(label: Str, now_bits: u64, force: bool, version: Str, stored: Option<FmCacheMeta>) {
+    let out: Str = fm_s("SHOULD ");
+    out = str_cat(out, label);
+    out = str_cat(out, fm_s(" "));
+    out = str_cat(out, h_b01(fm_should_refresh(now_bits, force, version, &stored)));
+    h_out(out);
+}
+
+fn h_reval_case(label: Str, force: bool, stored: Option<FmCacheMeta>) {
+    let out: Str = fm_s("REVAL ");
+    out = str_cat(out, label);
+    out = str_cat(out, fm_s(" "));
+    out = str_cat(out, h_opt_s(fm_revalidate_etag(force, &stored)));
+    h_out(out);
+}
+
+fn h_section_should(entry: &FmCacheEntry) {
+    let meta: FmCacheMeta = h_meta_clone(&entry.meta);
+    let meta_nover: FmCacheMeta = h_meta_clone(&entry.meta);
+    meta_nover.version = None;
+    let meta_ver2: FmCacheMeta = h_meta_clone(&entry.meta);
+    meta_ver2.version = Some(fm_s("2.0"));
+    let meta_nodigest: FmCacheMeta = h_meta_clone(&entry.meta);
+    meta_nodigest.digest = None;
+    let meta_noetag: FmCacheMeta = h_meta_clone(&entry.meta);
+    meta_noetag.etag = None;
+    h_should_case(fm_s("exact_ttl"), f64_to_bits(301000.0), false, fm_s("1.0"), Some(h_meta_clone(&meta)));
+    h_should_case(fm_s("before_ttl"), f64_to_bits(300999.0), false, fm_s("1.0"), Some(h_meta_clone(&meta)));
+    h_should_case(fm_s("after_ttl"), f64_to_bits(301001.0), false, fm_s("1.0"), Some(h_meta_clone(&meta)));
+    h_should_case(fm_s("version_diff"), f64_to_bits(1000.0), false, fm_s("2.0"), Some(h_meta_clone(&meta)));
+    h_should_case(fm_s("force"), f64_to_bits(1000.0), true, fm_s("1.0"), Some(h_meta_clone(&meta)));
+    h_should_case(fm_s("none_stored"), f64_to_bits(1000.0), false, fm_s("1.0"), None);
+    h_should_case(fm_s("meta_nover"), f64_to_bits(1000.0), false, fm_s("1.0"), Some(meta_nover));
+    h_should_case(fm_s("meta_ver2"), f64_to_bits(1000.0), false, fm_s("2.0"), Some(meta_ver2));
+    h_reval_case(fm_s("normal"), false, Some(h_meta_clone(&meta)));
+    h_reval_case(fm_s("force"), true, Some(h_meta_clone(&meta)));
+    h_reval_case(fm_s("none"), false, None);
+    h_reval_case(fm_s("no_digest"), false, Some(meta_nodigest));
+    h_reval_case(fm_s("no_etag"), false, Some(meta_noetag));
+}
+
+fn h_section_dc(cat_a: &FmCatalog) {
+    let parsed: FmJsonParse = fm_json_parse(h_text_dc_json());
+    if !parsed.ok {
+        h_out(fm_s("DC parse error"));
+    } else {
+        let dcs: Option<Vec<FmDateCost>> = fm_date_costs_of_json(&parsed.value);
+        match dcs {
+            Some(list) => {
+                let ll: Vec<FmDateCost> = list;
+                let dcj: JsonT = fm_date_costs_to_json(&ll);
+                h_out(str_cat(fm_s("DC_RT "), fm_json_to_string(&dcj)));
+                let applied: FmCatalog = fm_apply_date_costs(cat_a, &ll, h_today());
+                let i: i64 = 0;
+                while i < len(applied.snapshots) {
+                    let j: i64 = 0;
+                    while j < len(applied.snapshots[i].models) {
+                        if str_equal(applied.snapshots[i].models[j].id, fm_s("paid-pro")) {
+                            h_out(h_model_line(&applied, &applied.snapshots[i].models[j]));
+                        };
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+            },
+            None => { h_out(fm_s("DC none")); }
+        };
+    };
+    let i: i64 = 0;
+    while i < h_dc_bad_count() {
+        let text: Str = h_dc_bad_text(i);
+        let p: FmJsonParse = fm_json_parse(text);
+        let out: Str = fm_s("DCBAD ");
+        out = str_cat(out, h_dc_bad_label(i));
+        out = str_cat(out, fm_s(" "));
+        if !p.ok {
+            out = str_cat(out, fm_s("parse "));
+            out = str_cat(out, fm_json_error_string(text, p.err_msg, p.err_off));
+        } else {
+            let r: Option<Vec<FmDateCost>> = fm_date_costs_of_json(&p.value);
+            match r {
+                Some(list) => { out = str_cat(out, fm_s("some")); },
+                None => { out = str_cat(out, fm_s("none")); }
+            };
+        };
+        h_out(out);
+        i = i + 1;
+    }
+}
+
+fn h_section_cate() {
+    let text: Str = h_text_cat_e();
+    let parsed: FmJsonParse = fm_json_parse(text);
+    if !parsed.ok {
+        h_out(str_cat(fm_s("CATE parse "), fm_json_error_string(text, parsed.err_msg, parsed.err_off)));
+    } else {
+        let cat: FmCatalog = fm_catalog_of_json(&parsed.value);
+        h_out(fm_s("CATE"));
+        h_print_catalog(&cat);
+        h_print_catjson(&cat);
+        let catj: JsonT = fm_catalog_to_json(&cat);
+        let rt: FmCatalog = fm_catalog_of_json(&catj);
+        h_out(fm_s("CATE_RT"));
+        h_print_catalog(&rt);
+        h_print_catjson(&rt);
+    };
+    let p2: FmJsonParse = fm_json_parse(fm_s("{}"));
+    if p2.ok {
+        let empty_cat: FmCatalog = fm_catalog_of_json(&p2.value);
+        h_print_catalog(&empty_cat);
+    };
+}
+
+fn h_section_entrybad() {
+    let i: i64 = 0;
+    while i < h_entry_bad_count() {
+        let text: Str = h_entry_bad_text(i);
+        let p: FmJsonParse = fm_json_parse(text);
+        let out: Str = fm_s("ENTRYBAD ");
+        out = str_cat(out, h_entry_bad_label(i));
+        out = str_cat(out, fm_s(" "));
+        if !p.ok {
+            out = str_cat(out, fm_s("parse"));
+        } else {
+            let r: Option<FmCacheEntry> = fm_cache_entry_of_json(&p.value);
+            match r {
+                Some(e) => {
+                    let ee: FmCacheEntry = e;
+                    out = str_cat(out, fm_s("some "));
+                    out = str_cat(out, ee.version);
+                    out = str_cat(out, fm_s(" "));
+                    out = str_cat(out, h_opt_s(ee.meta.version));
+                },
+                None => { out = str_cat(out, fm_s("none")); }
+            };
+        };
+        h_out(out);
+        i = i + 1;
+    }
+}
+
+fn h_pop_str(p: FmPopulateSource) -> Str {
+    return match p {
+        FmPopulateSource::FileCatalog => { fm_s("file") },
+        FmPopulateSource::PendingRefresh => { fm_s("pending") },
+        FmPopulateSource::Cache => { fm_s("cache") },
+        FmPopulateSource::BundledSnapshot => { fm_s("bundled") },
+        FmPopulateSource::Fetch => { fm_s("fetch") },
+        FmPopulateSource::Empty => { fm_s("empty") }
+    };
+}
+
+fn h_section_pop() {
+    let i: i64 = 0;
+    while i < 32 {
+        let p: FmPopulateSource = fm_choose_populate((i & 1) != 0, (i & 2) != 0, (i & 4) != 0, (i & 8) != 0, (i & 16) != 0);
+        let out: Str = fm_s("POP ");
+        out = str_cat(out, fm_i64_str(i));
+        out = str_cat(out, fm_s(" "));
+        out = str_cat(out, h_pop_str(p));
+        h_out(out);
+        i = i + 1;
+    }
+}
+
+fn h_headers_vec_str(headers: &Vec<FmHeader>) -> Str {
+    let out: Str = fm_s("");
+    let i: i64 = 0;
+    while i < len(headers) {
+        if i > 0 { out = str_cat(out, fm_s(";")); };
+        out = str_cat(out, headers[i].key);
+        out = str_cat(out, fm_s("="));
+        out = str_cat(out, headers[i].value);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_section_url() {
+    let out: Str = fm_s("URL ");
+    out = str_cat(out, fm_catalog_url(fm_default_source()));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, fm_catalog_url(fm_s("https://mirror.example.com/x")));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_s(fm_fallback_url(fm_default_source())));
+    out = str_cat(out, fm_s("|"));
+    out = str_cat(out, h_opt_s(fm_fallback_url(fm_s("https://mirror.example.com/x"))));
+    h_out(out);
+    let r1: FmFetchRequest = fm_fetch_request(fm_default_source(), fm_s("ua-test"), None);
+    let o1: Str = fm_s("REQ - ");
+    o1 = str_cat(o1, r1.url);
+    o1 = str_cat(o1, fm_s(" "));
+    o1 = str_cat(o1, h_headers_vec_str(&r1.headers));
+    h_out(o1);
+    let r2: FmFetchRequest = fm_fetch_request(fm_default_source(), fm_s("ua-test"), Some(fm_s("e1")));
+    let o2: Str = fm_s("REQ e1 ");
+    o2 = str_cat(o2, r2.url);
+    o2 = str_cat(o2, fm_s(" "));
+    o2 = str_cat(o2, h_headers_vec_str(&r2.headers));
+    h_out(o2);
+}
+
+fn h_mk(cat: &FmCatalog, id: Str, released_bits: u64, cost_input_bits: u64, enabled: bool, input_one: Str, has_speed: bool, speed_base: Str) -> FmModel {
+    let m: FmModel = fm_empty_model(cat, fm_s("opencode"), id);
+    m.released_bits = released_bits;
+    m.enabled = enabled;
+    let input: Vec<Str> = Vec::new();
+    input.push(input_one);
+    m.input = fm_cat_push_strs(cat, input);
+    let costs: Vec<FmCost> = Vec::new();
+    costs.push(FmCost { tier_size: None, input_bits: cost_input_bits, output_bits: 0, cache_read_bits: 0, cache_write_bits: 0 });
+    m.cost = fm_cat_push_costs(cat, costs);
+    if has_speed {
+        m.speed = Some(FmSpeed { base: speed_base, id: fm_s("fast"), faster: true });
+    };
+    return m;
+}
+
+
+
+fn h_manual_models1(cat: &FmCatalog, models: &Vec<FmModel>) {
+    models.push(h_mk(cat, fm_s("big-pickle"), f64_to_bits(2000.0), 9221120237041090560, true, fm_s("text"), false, fm_s("")));
+    models.push(h_mk(cat, fm_s("plain-free"), f64_to_bits(3000.0), 0, true, fm_s("text"), false, fm_s("")));
+    models.push(h_mk(cat, fm_s("audio-only"), f64_to_bits(4000.0), 0, true, fm_s("audio"), false, fm_s("")));
+}
+
+fn h_manual_models2(cat: &FmCatalog, models: &Vec<FmModel>) {
+    models.push(h_mk(cat, fm_s("fast-x"), f64_to_bits(5000.0), 0, true, fm_s("text"), true, fm_s("base-x")));
+    models.push(h_mk(cat, fm_s("base-x"), f64_to_bits(1000.0), 0, false, fm_s("text"), false, fm_s("")));
+    models.push(h_mk(cat, fm_s("fast-y"), f64_to_bits(6000.0), 0, true, fm_s("text"), true, fm_s("plain-free")));
+    models.push(h_mk(cat, fm_s("nan-released"), 9221120237041090560, 0, true, fm_s("text"), false, fm_s("")));
+}
+
+fn h_section_manual() {
+    let cat: FmCatalog = fm_cat_new();
+    let provider: FmProvider = fm_empty_provider(fm_s("opencode"));
+    provider.name = fm_s("OC");
+    provider.package = fm_s("pkg");
+    let models: Vec<FmModel> = Vec::new();
+    h_manual_models1(&cat, &models);
+    h_manual_models2(&cat, &models);
+    cat.snapshots.push(FmSnapshot { provider: provider, models: models, environment: -1 });
+    let avail: Vec<FmModel> = fm_available_models(&cat);
+    h_print_ids(fm_s("MANUAL_AVAILABLE"), &avail);
+    let env0: Vec<FmEnvPair> = h_env(0);
+    let extra0: Vec<Str> = h_extra(0);
+    let free_models: Vec<FmModel> = fm_available_free_models(&env0, false, &extra0, &cat);
+    h_print_ids(fm_s("MANUAL_FREE"), &free_models);
+    let ids0: Vec<Str> = fm_connected_ids(false, &extra0);
+    let prepared: FmCatalog = fm_prepare(&env0, false, &cat);
+    let available: FmCatalog = fm_available_catalog(&env0, &ids0, &prepared);
+    h_out(str_cat(fm_s("MANUAL_DEFAULT "), h_default_str(&available, None, None)));
+    h_manual_flags(&cat);
+}
+
+fn h_manual_flags(cat: &FmCatalog) {
+    let j: i64 = 0;
+    while j < len(cat.snapshots[0].models) {
+        let m: &FmModel = &cat.snapshots[0].models[j];
+        let out: Str = fm_s("MANUALFLAGS ");
+        out = str_cat(out, m.id);
+        out = str_cat(out, fm_s(" free="));
+        out = str_cat(out, h_b01(fm_model_is_free(&cat, m)));
+        out = str_cat(out, fm_s(" paid="));
+        out = str_cat(out, h_b01(fm_model_has_paid_input(&cat, m)));
+        out = str_cat(out, fm_s(" speed="));
+        out = str_cat(out, h_b01(fm_speed_offered(&cat, m)));
+        out = str_cat(out, fm_s(" text="));
+        out = str_cat(out, h_b01(fm_supports_text(&cat, m)));
+        h_out(out);
+        j = j + 1;
+    }
+}
+
+fn main() {
+    h_section_consts();
+    h_section_digest();
+    h_section_jsonnum();
+    h_section_disable();
+    h_section_catalogs();
+    h_section_fetchbad();
+    let d_a: FmDecodeFetch = h_decode_text(h_text_cat_a());
+    let cat_a: FmCatalog = fm_catalog_clone(&d_a.updated.catalog);
+    let dcs_a: Vec<FmDateCost> = h_date_costs_clone(&d_a.updated.date_costs);
+    let digest_a: Str = d_a.updated.digest;
+    h_section_access(&cat_a);
+    h_section_apply(&cat_a);
+    h_section_default(&cat_a);
+    h_section_modelflags(&cat_a);
+    h_section_keys();
+    h_section_wpk();
+    h_section_wpk2();
+    h_section_refresh(&cat_a, &dcs_a, digest_a);
+    h_section_dc(&cat_a);
+    h_section_cate();
+    h_section_entrybad();
+    h_section_pop();
+    h_section_url();
+    h_section_manual();
+    h_out(fm_s("DONE"));
+}

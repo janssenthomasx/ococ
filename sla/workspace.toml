@@ -135,4 +135,5 @@ members = [
     "ai_freeform",
     "sqrequest",
     "store_wiring",
+    "free_models",
 ]

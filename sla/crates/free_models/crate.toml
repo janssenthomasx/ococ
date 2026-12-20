@@ -1,0 +1,4 @@
+name = "free_models"
+deps = ["str_util", "json", "float_bits_util", "generation"]
+entry = "src/free_models.sla"
+oracle = "tests/free_models_oracle.ml"
