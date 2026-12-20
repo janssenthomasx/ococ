@@ -230,4 +230,5 @@ members = [
     "tui_notty",
     "tui_dialog",
     "service",
+    "provider_openai",
 ]

@@ -1,0 +1,7 @@
+[package]
+name = "provider_openai"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+deps = ["str_util", "message", "json", "ai_freeform", "ai_tool_stream", "provider_error", "mime"]
