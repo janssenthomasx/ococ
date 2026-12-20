@@ -4803,3 +4803,73 @@ the token POST body are canonicalized because the oracle
 uses real time. write_temp failure modes (temp_file /
 openfile raising) are not modeled; the original lets them
 propagate.
+## AE4-fuzzy-1 go callback injection (AE4)
+
+lib/fuzzy.ml's `go` is polymorphic over targets with
+`keys`/`score_fn` closures. The SLA port injects keys as
+data (Vec<Vec<FzKeyOpt>>, one inner Vec per target) and
+score_fn as a scripted kind (0..11, documented at
+fz_score_fn_apply) plus an f64 parameter; fz_go returns
+the matching indexes and a log of every score_fn call
+(per-key normalized scores, combined score, target index)
+so the callback's observable inputs are pinned by the
+differential. Arbitrary user closures are not modeled;
+callers with a new score_fn shape add a kind (and the
+oracle closure) or compute from the returned call log
+inputs. Target identity beyond its key list and index is
+not modeled, matching everything `go` itself observes.
+
+## AE4-fuzzy-2 normalize/denormalize transcendental ulp (AE4)
+
+normalize/denormalize call C libm exp/log/pow through
+OCaml in the original and the x87 sa_math_exp/log/pow
+externs in SLA (same choice as the mini_service mirror).
+The two can differ by a few ulp: normalize(-408.0) is
+bits 4603161692354151789 in OCaml and 4603161692354151792
+in SLA (correctly rounded is ...790, so neither side is
+exact). Raw algorithm scores (single/spaces/algorithm,
+heap order) are exact IEEE arithmetic and print as exact
+bits in the differential; normalized/denormalized values
+print quantized to 1e-12 (relative for large magnitudes).
+A threshold or heap comparison landing exactly inside
+that ulp window could in principle flip versus the
+original; no corpus case does.
+
+## AE4-fuzzy-3 raise sites become panics (AE4)
+
+encode_cp on a codepoint whose Char.chr byte is out of
+range and decode outside the string raise
+Invalid_argument in the original; the port panics
+(9401/9402) with no message. find_sub with a negative
+`from`, and single/spaces on hand-built unit/next arrays
+that violate the prepared shapes (next entries pointing
+outside the target, partial shorter than the word count),
+index out of bounds in both implementations but are not
+differentially covered; the harness covers prepared
+shapes plus well-formed raw arrays.
+
+## AE4-fuzzy-4 representation threading (AE4)
+
+Word searches keep only their lower units (the only field
+algorithmSpaces reads; the original word records carry
+bitflags 0 / contains_space false / spaces []). The heap
+capacity is explicit (cap) mirroring the items array
+length and doubling growth. Mutable partial arrays thread
+by value: fz_spaces/fz_algorithm return the updated
+partial, heap operations take and return FzHeap.
+encode_cp returns the encoded chunk Str instead of
+appending to a Buffer. remove_accents binary-searches the
+fuzzy_accents packed table data directly instead of
+materializing its Vec table per call (the original probes
+the global fold array; rebuilding Vecs per call leaks
+arena memory in proportion to call count) -- behavior is
+pinned by the corpus remove_accents/lower_units,
+locale_compare_base and single_score lines.
+
+## AE4-fuzzy-5 pre-existing fuzzy mirrors (AE4)
+
+mini_service (ms_fz_*) and worktree_wire still carry
+their local fuzzysort mirrors from before this crate
+existed. Rewiring them onto sla/crates/fuzzy is left to
+the merge/fix round; both mirrors and this crate are
+differentially pinned to lib/fuzzy.ml behavior.

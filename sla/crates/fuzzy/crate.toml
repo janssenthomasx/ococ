@@ -1,0 +1,4 @@
+name = "fuzzy"
+deps = ["str_util", "float_bits_util", "fuzzy_accents"]
+entry = "src/fuzzy.sla"
+oracle = "lib/fuzzy.ml"

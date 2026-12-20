@@ -223,4 +223,5 @@ members = [
     "provider_responses",
     "server_media",
     "credential_chain",
+    "fuzzy",
 ]

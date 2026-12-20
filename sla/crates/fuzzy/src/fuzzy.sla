@@ -1,0 +1,1285 @@
+// Fuzzy -- SLA port of lib/fuzzy.ml (693 lines): fuzzysort
+// 3.1.0 go/single scoring (prepare / algorithm /
+// algorithmSpaces / normalize / denormalize and the
+// fastpriorityqueue heap tie order), plus the localeCompare
+// (root and base-sensitivity) transcriptions. Strings are
+// compared as UTF-16 code units, accents folded via the
+// fuzzy_accents crate, then lowercased. Scores are
+// fuzzysort's normalized scores: 1 is a perfect match, 0 is
+// no match; threshold and limit behave as fuzzysort's
+// options of the same name.
+//
+// Representation mappings (behavior identical, see GAPS.md
+// AE4-fuzzy-*):
+//   - OCaml string -> Str; int -> i64; int array/list ->
+//     Vec<i64>; float -> f64 in locals, u64 bit pattern in
+//     aggregates (frontend G6); float option -> FzFloatOpt
+//     {has, bits}; int option -> FzIntOpt {has, value}.
+//   - search record -> FzSearch {lower, bitflags,
+//     contains_space, spaces: Vec<FzWord>} where a word
+//     search keeps only its lower units (the only field
+//     algorithmSpaces reads; the original word records
+//     carry bitflags 0 / contains_space false / spaces []).
+//     prepared -> FzPrepared {lower, bitflags, next}.
+//   - encode_cp's Buffer append -> fz_encode_cp returns the
+//     encoded chunk Str (callers concatenate). A codepoint
+//     whose Char.chr byte is out of range raises
+//     Invalid_argument in the original; here panic(9401).
+//     decode out of bounds likewise panic(9402).
+//   - go's polymorphic targets + keys/score_fn callbacks
+//     are injected data: keys as Vec<Vec<FzKeyOpt>> (one
+//     inner Vec per target, FzKeyOpt {has, key} for the
+//     string option list keys returns) and score_fn as a
+//     scripted kind + parameter (fz_score_fn_apply; kinds
+//     documented there). fz_go returns FzGoResult {indexes,
+//     calls} where calls logs every score_fn invocation
+//     (per-key normalized score bits, combined bits,
+//     target index) in call order, so the callback's
+//     observable inputs are part of the result.
+//   - Mutable arrays (partial, heap items) thread by value:
+//     fz_spaces / fz_algorithm return the updated partial
+//     in FzAlgoOut; heap operations take and return FzHeap
+//     (fz_heap_poll returns FzHeapPoll). Heap capacity is
+//     explicit (cap) mirroring the items array length and
+//     its doubling growth.
+//   - normalize/denormalize use the sa_math_exp/log/pow
+//     externs (x87), as in the mini_service mirror; the
+//     original calls C libm through OCaml Float.exp / log /
+//     ( ** ). See GAPS AE4-fuzzy-2 for the ulp disclosure.
+//   - Tui_util.decode is a local exact copy (fz_decode);
+//     Fuzzy_accents.fold is the fuzzy_accents crate table.
+@import "../../str_util/src/str_util.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../fuzzy_accents/src/fuzzy_accents.sla";
+// sa_std/math.sai is a shim whose nested import the frontend
+// does not chase; declare the libm externs directly.
+extern "C" fn sa_math_exp(x: f64) -> f64;
+extern "C" fn sa_math_log(x: f64) -> f64;
+extern "C" fn sa_math_pow(base: f64, exp: f64) -> f64;
+
+fn fz_s(s: string) -> Str { return str_from_string(s); }
+fn fz_len(s: Str) -> i64 { return s.len as i64; }
+fn fz_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn fz_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn fz_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+
+fn fz_neg_bits() -> u64 { return 0xfff0000000000000; }
+fn fz_neg() -> f64 { return f64_from_bits(fz_neg_bits()); }
+fn fz_bits(x: f64) -> u64 { return f64_to_bits(x); }
+fn fz_from_bits(bits: u64) -> f64 { return f64_from_bits(bits); }
+fn fz_is_neg(x: f64) -> bool { return f64_to_bits(x) == fz_neg_bits(); }
+fn fz_is_nan(x: f64) -> bool { return x != x; }
+
+fn fz_clone_i64s(values: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) { out.push(values[i]); i = i + 1; }
+    return out;
+}
+
+fn fz_clone_u64s(values: &Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) { out.push(values[i]); i = i + 1; }
+    return out;
+}
+
+struct FzFloatOpt {
+    has: bool,
+    bits: u64,
+}
+
+struct FzIntOpt {
+    has: bool,
+    value: i64,
+}
+
+// ---------- UTF-8 decode / encode, JS whitespace, lowercase ----------
+
+struct FzDecode {
+    cp: i64,
+    step: i64,
+}
+
+fn fz_decode_cont(s: Str, j: i64, n: i64) -> bool {
+    if j >= n { return false; };
+    let b: i64 = fz_byte(s, j);
+    return b >= 128 && b < 192;
+}
+
+// Tui_util.decode, exact copy.
+fn fz_decode(s: Str, i: i64) -> FzDecode {
+    let n: i64 = fz_len(s);
+    if i < 0 || i >= n { panic(9402); };
+    let c: i64 = fz_byte(s, i);
+    if c < 128 { return FzDecode { cp: c, step: 1 }; };
+    if c >= 194 && c < 224 && fz_decode_cont(s, i + 1, n) {
+        return FzDecode { cp: ((c & 31) << 6) | (fz_byte(s, i + 1) & 63), step: 2 };
+    };
+    if c >= 224 && c < 240 && i + 2 < n && fz_decode_cont(s, i + 1, n)
+        && fz_decode_cont(s, i + 2, n)
+        && ((c == 224 && fz_byte(s, i + 1) >= 160)
+            || (c == 237 && fz_byte(s, i + 1) < 160)
+            || (c != 224 && c != 237)) {
+        return FzDecode {
+            cp: ((c & 15) << 12) | ((fz_byte(s, i + 1) & 63) << 6) | (fz_byte(s, i + 2) & 63),
+            step: 3
+        };
+    };
+    if c >= 240 && c <= 244 && i + 3 < n && fz_decode_cont(s, i + 1, n)
+        && fz_decode_cont(s, i + 2, n) && fz_decode_cont(s, i + 3, n)
+        && ((c == 240 && fz_byte(s, i + 1) >= 144)
+            || (c == 244 && fz_byte(s, i + 1) < 144)
+            || (c != 240 && c != 244)) {
+        return FzDecode {
+            cp: ((c & 7) << 18) | ((fz_byte(s, i + 1) & 63) << 12)
+                | ((fz_byte(s, i + 2) & 63) << 6) | (fz_byte(s, i + 3) & 63),
+            step: 4
+        };
+    };
+    return FzDecode { cp: 65533, step: 1 };
+}
+
+fn fz_codepoints(s: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    let n: i64 = fz_len(s);
+    while i < n {
+        let decoded: FzDecode = fz_decode(s, i);
+        out.push(decoded.cp);
+        i = i + decoded.step;
+    }
+    return out;
+}
+
+fn fz_chr_byte(b: i64) -> u8 {
+    if b < 0 || b > 255 { panic(9401); };
+    return b as u8;
+}
+
+// encode_cp: the chunk the original appends to its buffer.
+fn fz_encode_cp(cp: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    if cp < 128 {
+        out.push(fz_chr_byte(cp));
+    } else if cp < 2048 {
+        out.push(fz_chr_byte(192 | (cp >> 6)));
+        out.push(fz_chr_byte(128 | (cp & 63)));
+    } else if cp < 65536 {
+        out.push(fz_chr_byte(224 | (cp >> 12)));
+        out.push(fz_chr_byte(128 | ((cp >> 6) & 63)));
+        out.push(fz_chr_byte(128 | (cp & 63)));
+    } else {
+        out.push(fz_chr_byte(240 | (cp >> 18)));
+        out.push(fz_chr_byte(128 | ((cp >> 12) & 63)));
+        out.push(fz_chr_byte(128 | ((cp >> 6) & 63)));
+        out.push(fz_chr_byte(128 | (cp & 63)));
+    };
+    return str_from_vec(out);
+}
+
+// JavaScript white space, as \s and String.prototype.trim see it.
+fn fz_is_js_whitespace(cp: i64) -> bool {
+    if cp >= 9 && cp <= 13 { return true; };
+    if cp == 32 || cp == 160 || cp == 5760 { return true; };
+    if cp >= 8192 && cp <= 8202 { return true; };
+    return cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287
+        || cp == 12288 || cp == 65279;
+}
+
+// String.prototype.toLowerCase for the ranges the original
+// covers (ASCII, Latin-1 / Latin Extended-A pairs, Greek,
+// Cyrillic, fullwidth, dotted capital I). Full Unicode case
+// mapping is not reproduced, exactly as the original.
+fn fz_lowercase_cp(cp: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    if cp >= 65 && cp <= 90 { out.push(cp + 32); return out; };
+    if cp == 304 { out.push(105); out.push(775); return out; };
+    if cp >= 192 && cp <= 222 && cp != 215 { out.push(cp + 32); return out; };
+    if cp >= 256 && cp <= 303 && cp % 2 == 0 { out.push(cp + 1); return out; };
+    if cp >= 306 && cp <= 311 && cp % 2 == 0 { out.push(cp + 1); return out; };
+    if cp >= 313 && cp <= 328 && cp % 2 == 1 { out.push(cp + 1); return out; };
+    if cp >= 330 && cp <= 375 && cp % 2 == 0 { out.push(cp + 1); return out; };
+    if cp == 376 { out.push(255); return out; };
+    if cp >= 377 && cp <= 382 && cp % 2 == 1 { out.push(cp + 1); return out; };
+    if cp >= 913 && cp <= 929 { out.push(cp + 32); return out; };
+    if cp >= 931 && cp <= 939 { out.push(cp + 32); return out; };
+    if cp >= 1024 && cp <= 1039 { out.push(cp + 80); return out; };
+    if cp >= 1040 && cp <= 1071 { out.push(cp + 32); return out; };
+    if cp >= 65313 && cp <= 65338 { out.push(cp + 32); return out; };
+    if cp == 8490 { out.push(107); return out; };
+    if cp == 8491 { out.push(229); return out; };
+    out.push(cp);
+    return out;
+}
+
+// Binary search over the fuzzy_accents packed table data
+// (4-char base36 fixed width) without
+// materializing the key/value Vecs on every call: the
+// original probes the global Fuzzy_accents.fold array, and
+// rebuilding the crate's Vec table per remove_accents call
+// would leak arena memory in proportion to call count.
+// Returns the stored value encoding (codepoint + 1, 0 for
+// the empty fold) when cp is in the table.
+fn fz_fold_lookup(keys_data: Str, vals_data: Str, cp: i64) -> FzIntOpt {
+    let lo: i64 = 0;
+    let hi: i64 = fz_len(keys_data) / 4 - 1;
+    while lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        let o: i64 = 4 * mid;
+        let key: i64 = fa_b36_digit(fz_byte(keys_data, o));
+        key = key * 36 + fa_b36_digit(fz_byte(keys_data, o + 1));
+        key = key * 36 + fa_b36_digit(fz_byte(keys_data, o + 2));
+        key = key * 36 + fa_b36_digit(fz_byte(keys_data, o + 3));
+        if key == cp {
+            let value: i64 = fa_b36_digit(fz_byte(vals_data, o));
+            value = value * 36 + fa_b36_digit(fz_byte(vals_data, o + 1));
+            value = value * 36 + fa_b36_digit(fz_byte(vals_data, o + 2));
+            value = value * 36 + fa_b36_digit(fz_byte(vals_data, o + 3));
+            return FzIntOpt { has: true, value: value };
+        } else if key < cp {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        };
+    }
+    return FzIntOpt { has: false, value: 0 };
+}
+
+fn fz_remove_accents(s: Str) -> Str {
+    let n: i64 = fz_len(s);
+    let ascii: bool = true;
+    let i: i64 = 0;
+    while i < n {
+        if fz_byte(s, i) >= 128 { ascii = false; };
+        i = i + 1;
+    }
+    if ascii { return s; };
+    let keys_data: Str = fa_keys_data();
+    let vals_data: Str = fa_vals_data();
+    let out: Str = str_empty();
+    let cps: Vec<i64> = fz_codepoints(s);
+    let j: i64 = 0;
+    while j < len(cps) {
+        let folded: FzIntOpt = fz_fold_lookup(keys_data, vals_data, cps[j]);
+        if folded.has {
+            if folded.value != 0 {
+                out = fz_cat(out, fz_encode_cp(folded.value - 1));
+            };
+        } else {
+            out = fz_cat(out, fz_encode_cp(cps[j]));
+        };
+        j = j + 1;
+    }
+    return out;
+}
+
+fn fz_utf16_units(cps: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cps) {
+        let cp: i64 = cps[i];
+        if cp < 65536 {
+            out.push(cp);
+        } else {
+            let v: i64 = cp - 65536;
+            out.push(55296 | (v >> 10));
+            out.push(56320 | (v & 1023));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fz_lower_units(text: Str) -> Vec<i64> {
+    let cps: Vec<i64> = fz_codepoints(fz_remove_accents(text));
+    let lowered: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cps) {
+        let parts: Vec<i64> = fz_lowercase_cp(cps[i]);
+        let j: i64 = 0;
+        while j < len(parts) { lowered.push(parts[j]); j = j + 1; }
+        i = i + 1;
+    }
+    return fz_utf16_units(&lowered);
+}
+
+struct FzLowerInfo {
+    lower: Vec<i64>,
+    bitflags: i64,
+    contains_space: bool,
+}
+
+fn fz_lower_info(text: Str) -> FzLowerInfo {
+    let lower: Vec<i64> = fz_lower_units(text);
+    let bitflags: i64 = 0;
+    let space: bool = false;
+    let i: i64 = 0;
+    while i < len(lower) {
+        let code: i64 = lower[i];
+        if code == 32 {
+            space = true;
+        } else {
+            let bit: i64 = 31;
+            if code >= 97 && code <= 122 { bit = code - 97; }
+            else if code >= 48 && code <= 57 { bit = 26; }
+            else if code <= 127 { bit = 30; };
+            bitflags = bitflags | (1 << bit);
+        };
+        i = i + 1;
+    }
+    return FzLowerInfo { lower: lower, bitflags: bitflags, contains_space: space };
+}
+
+struct FzWord {
+    lower: Vec<i64>,
+}
+
+struct FzSearch {
+    lower: Vec<i64>,
+    bitflags: i64,
+    contains_space: bool,
+    spaces: Vec<FzWord>,
+}
+
+struct FzPrepared {
+    lower: Vec<i64>,
+    bitflags: i64,
+    next: Vec<i64>,
+}
+
+fn fz_trim_js(s: Str) -> Str {
+    let cps: Vec<i64> = fz_codepoints(s);
+    let lo: i64 = 0;
+    while lo < len(cps) && fz_is_js_whitespace(cps[lo]) { lo = lo + 1; }
+    let hi: i64 = len(cps);
+    while hi > lo && fz_is_js_whitespace(cps[hi - 1]) { hi = hi - 1; }
+    let out: Str = str_empty();
+    let i: i64 = lo;
+    while i < hi {
+        out = fz_cat(out, fz_encode_cp(cps[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fz_split_js_whitespace(s: Str) -> Vec<Str> {
+    let words: Vec<Str> = Vec::new();
+    let buf: Str = str_empty();
+    let cps: Vec<i64> = fz_codepoints(s);
+    let i: i64 = 0;
+    while i < len(cps) {
+        if fz_is_js_whitespace(cps[i]) {
+            if fz_len(buf) > 0 { words.push(buf); buf = str_empty(); };
+        } else {
+            buf = fz_cat(buf, fz_encode_cp(cps[i]));
+        };
+        i = i + 1;
+    }
+    if fz_len(buf) > 0 { words.push(buf); };
+    return words;
+}
+
+fn fz_prepare_search(text: Str) -> FzSearch {
+    let trimmed: Str = fz_trim_js(text);
+    let info: FzLowerInfo = fz_lower_info(trimmed);
+    let spaces: Vec<FzWord> = Vec::new();
+    if info.contains_space {
+        let seen: Vec<Str> = Vec::new();
+        let words: Vec<Str> = fz_split_js_whitespace(trimmed);
+        let i: i64 = 0;
+        while i < len(words) {
+            let word: Str = words[i];
+            let dup: bool = false;
+            let j: i64 = 0;
+            while j < len(seen) {
+                if fz_eq(seen[j], word) { dup = true; };
+                j = j + 1;
+            }
+            if fz_len(word) > 0 && !dup {
+                seen.push(word);
+                spaces.push(FzWord { lower: fz_lower_units(word) });
+            };
+            i = i + 1;
+        }
+    };
+    return FzSearch {
+        lower: info.lower,
+        bitflags: info.bitflags,
+        contains_space: info.contains_space,
+        spaces: spaces
+    };
+}
+
+fn fz_next_beginnings(target: Str) -> Vec<i64> {
+    let cps: Vec<i64> = fz_codepoints(fz_remove_accents(target));
+    let codes: Vec<i64> = fz_utf16_units(&cps);
+    let beginnings: Vec<i64> = Vec::new();
+    let was_upper: bool = false;
+    let was_alnum: bool = false;
+    let i: i64 = 0;
+    while i < len(codes) {
+        let code: i64 = codes[i];
+        let upper: bool = code >= 65 && code <= 90;
+        let alnum: bool = upper || (code >= 97 && code <= 122)
+            || (code >= 48 && code <= 57);
+        if (upper && !was_upper) || !was_alnum || !alnum {
+            beginnings.push(i);
+        };
+        was_upper = upper;
+        was_alnum = alnum;
+        i = i + 1;
+    }
+    let n: i64 = len(codes);
+    let next: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < n { next.push(0); k = k + 1; }
+    // fuzzysort: last starts at beginnings[0], last_i at 0, and
+    // the first slot already advances past it.
+    let last_i: i64 = 0;
+    let has_current: bool = len(beginnings) > 0;
+    let current: i64 = 0;
+    if has_current { current = beginnings[0]; };
+    let i2: i64 = 0;
+    while i2 < n {
+        if has_current && current > i2 {
+            next[i2] = current;
+        } else {
+            last_i = last_i + 1;
+            if last_i < len(beginnings) {
+                has_current = true;
+                current = beginnings[last_i];
+                next[i2] = current;
+            } else {
+                has_current = false;
+                next[i2] = n;
+            };
+        };
+        i2 = i2 + 1;
+    }
+    return next;
+}
+
+fn fz_prepare(target: Str) -> FzPrepared {
+    let info: FzLowerInfo = fz_lower_info(target);
+    return FzPrepared {
+        lower: info.lower,
+        bitflags: info.bitflags,
+        next: fz_next_beginnings(target)
+    };
+}
+
+fn fz_find_sub(haystack: &Vec<i64>, needle: &Vec<i64>, from: i64) -> FzIntOpt {
+    let h: i64 = len(haystack);
+    let n: i64 = len(needle);
+    if n == 0 {
+        let v: i64 = from;
+        if h < v { v = h; };
+        return FzIntOpt { has: true, value: v };
+    };
+    let i: i64 = from;
+    while i <= h - n {
+        let eq: bool = true;
+        let j: i64 = 0;
+        while j < n {
+            if haystack[i + j] != needle[j] { eq = false; };
+            j = j + 1;
+        }
+        if eq { return FzIntOpt { has: true, value: i }; };
+        i = i + 1;
+    }
+    return FzIntOpt { has: false, value: 0 };
+}
+
+// ---------- algorithm (single) ----------
+
+struct FzSingle {
+    has: bool,
+    score_bits: u64,
+    indexes: Vec<i64>,
+}
+
+fn fz_single_none() -> FzSingle {
+    let empty: Vec<i64> = Vec::new();
+    return FzSingle { has: false, score_bits: 0, indexes: empty };
+}
+
+fn fz_score_of(matches: &Vec<i64>, search_len: i64, target_len: i64,
+               next: &Vec<i64>, success: bool, is_substring: bool,
+               substring_beginning: bool) -> f64 {
+    let score: f64 = 0.0;
+    let groups: f64 = 0.0;
+    let i: i64 = 1;
+    while i < search_len {
+        if matches[i] - matches[i - 1] != 1 {
+            score = score - (matches[i] as f64);
+            groups = groups + 1.0;
+        };
+        i = i + 1;
+    }
+    let unmatched: f64 = (matches[search_len - 1] - matches[0] - (search_len - 1)) as f64;
+    score = score - ((12.0 + unmatched) * groups);
+    if matches[0] != 0 {
+        score = score - (((matches[0] * matches[0]) as f64) * 0.2);
+    };
+    if !success {
+        score = score * 1000.0;
+    } else {
+        let unique: i64 = 1;
+        let j: i64 = next[0];
+        while j < target_len {
+            unique = unique + 1;
+            j = next[j];
+        }
+        if unique > 24 {
+            score = score * (((unique - 24) as f64) * 10.0);
+        };
+    };
+    let longer: f64 = ((target_len - search_len) as f64) / 2.0;
+    score = score - longer;
+    let bonus: f64 = 1.0 + ((search_len * search_len) as f64);
+    if is_substring { score = score / bonus; };
+    if substring_beginning { score = score / bonus; };
+    return score - longer;
+}
+
+fn fz_single(search: &Vec<i64>, codes: &Vec<i64>, next: &Vec<i64>) -> FzSingle {
+    let search_len: i64 = len(search);
+    let target_len: i64 = len(codes);
+    if search_len == 0 || target_len == 0 { return fz_single_none(); };
+    let simple: Vec<i64> = Vec::new();
+    let z: i64 = 0;
+    while z < search_len { simple.push(0); z = z + 1; }
+    let scanned: bool = false;
+    let search_i: i64 = 0;
+    let target_i: i64 = 0;
+    let scanning: bool = true;
+    while scanning {
+        if target_i >= target_len {
+            scanning = false;
+        } else if search[search_i] == codes[target_i] {
+            simple[search_i] = target_i;
+            if search_i + 1 == search_len {
+                scanned = true;
+                scanning = false;
+            } else {
+                search_i = search_i + 1;
+                target_i = target_i + 1;
+            };
+        } else {
+            target_i = target_i + 1;
+        };
+    }
+    if !scanned { return fz_single_none(); };
+    let strict: Vec<i64> = Vec::new();
+    let z2: i64 = 0;
+    while z2 < search_len { strict.push(0); z2 = z2 + 1; }
+    let success: bool = false;
+    let s_i: i64 = 0;
+    let t_i: i64 = 0;
+    if simple[0] != 0 { t_i = next[simple[0] - 1]; };
+    let backtracks: i64 = 0;
+    if t_i != target_len {
+        let stop: bool = false;
+        while !stop {
+            if t_i >= target_len {
+                if s_i == 0 {
+                    stop = true;
+                } else {
+                    backtracks = backtracks + 1;
+                    if backtracks > 200 {
+                        stop = true;
+                    } else {
+                        s_i = s_i - 1;
+                        t_i = next[strict[s_i]];
+                    };
+                };
+            } else if search[s_i] == codes[t_i] {
+                strict[s_i] = t_i;
+                s_i = s_i + 1;
+                if s_i == search_len {
+                    success = true;
+                    stop = true;
+                } else {
+                    t_i = t_i + 1;
+                };
+            } else {
+                t_i = next[t_i];
+            };
+        }
+    };
+    let substring: FzIntOpt = FzIntOpt { has: false, value: 0 };
+    if search_len > 1 {
+        substring = fz_find_sub(codes, search, simple[0]);
+    };
+    let substring_beginning: bool = false;
+    if substring.has {
+        substring_beginning = substring.value == 0
+            || next[substring.value - 1] == substring.value;
+    };
+    if substring.has && !substring_beginning {
+        let found: i64 = substring.value;
+        let i: i64 = 0;
+        let searching: bool = true;
+        while searching && i < len(next) {
+            let eq: bool = true;
+            let s: i64 = 0;
+            while s < search_len {
+                if i + s >= target_len || codes[i + s] != search[s] {
+                    eq = false;
+                };
+                s = s + 1;
+            }
+            if i > found && eq {
+                substring = FzIntOpt { has: true, value: i };
+                substring_beginning = true;
+                searching = false;
+            } else {
+                i = next[i];
+            };
+        }
+    };
+    let is_substring: bool = substring.has;
+    let best: Vec<i64> = Vec::new();
+    if !success && substring.has {
+        let i: i64 = 0;
+        while i < search_len { best.push(substring.value + i); i = i + 1; }
+    } else if !success {
+        best = fz_clone_i64s(&simple);
+    } else if substring.has && substring_beginning {
+        let i: i64 = 0;
+        while i < search_len { best.push(substring.value + i); i = i + 1; }
+    } else {
+        best = fz_clone_i64s(&strict);
+    };
+    let score: f64 = fz_score_of(&best, search_len, target_len, next,
+        success, is_substring, substring_beginning);
+    return FzSingle { has: true, score_bits: fz_bits(score), indexes: best };
+}
+
+// ---------- algorithmSpaces / algorithm ----------
+
+struct FzAlgoOut {
+    has: bool,
+    score_bits: u64,
+    partial: Vec<u64>,
+}
+
+fn fz_consecutive(indexes: &Vec<i64>) -> bool {
+    let j: i64 = 1;
+    while j < len(indexes) {
+        if indexes[j] - indexes[j - 1] != 1 { return false; };
+        j = j + 1;
+    }
+    return true;
+}
+
+fn fz_spaces(search: &FzSearch, target: &FzPrepared, partial_match: bool,
+             partial: Vec<u64>) -> FzAlgoOut {
+    let count: i64 = len(search.spaces);
+    let has_moved: bool = false;
+    let moved: Vec<i64> = Vec::new();
+    let score: f64 = 0.0;
+    let first_seen: i64 = 0;
+    let any: bool = false;
+    let failed: bool = false;
+    let i: i64 = 0;
+    while i < count {
+        if !failed {
+            partial[i] = fz_neg_bits();
+            let next: Vec<i64> = target.next;
+            if has_moved { next = moved; };
+            let result: FzSingle = fz_single(&search.spaces[i].lower, &target.lower, &next);
+            if !result.has {
+                if !partial_match { failed = true; };
+            } else {
+                any = true;
+                if i != count - 1 && fz_consecutive(&result.indexes) {
+                    let beginning: i64 = result.indexes[len(result.indexes) - 1] + 1;
+                    if !has_moved {
+                        moved = fz_clone_i64s(&target.next);
+                        has_moved = true;
+                    };
+                    let replace: i64 = moved[beginning - 1];
+                    let at: i64 = beginning - 1;
+                    while at >= 0 && moved[at] == replace {
+                        moved[at] = beginning;
+                        at = at - 1;
+                    }
+                };
+                let value: f64 = fz_from_bits(result.score_bits);
+                score = score + (value / (count as f64));
+                partial[i] = fz_bits(value / (count as f64));
+                if result.indexes[0] < first_seen {
+                    score = score - (((first_seen - result.indexes[0]) as f64) * 2.0);
+                };
+                first_seen = result.indexes[0];
+            };
+        };
+        i = i + 1;
+    }
+    if failed {
+        return FzAlgoOut { has: false, score_bits: 0, partial: partial };
+    };
+    if partial_match && !any {
+        return FzAlgoOut { has: false, score_bits: 0, partial: partial };
+    };
+    let whole: FzSingle = fz_single(&search.lower, &target.lower, &target.next);
+    if whole.has && fz_from_bits(whole.score_bits) > score {
+        if partial_match {
+            let j: i64 = 0;
+            while j < len(partial) {
+                partial[j] = fz_bits(fz_from_bits(whole.score_bits) / (count as f64));
+                j = j + 1;
+            }
+        };
+        return FzAlgoOut { has: true, score_bits: whole.score_bits, partial: partial };
+    };
+    return FzAlgoOut { has: true, score_bits: fz_bits(score), partial: partial };
+}
+
+fn fz_algorithm(search: &FzSearch, target: &FzPrepared, allow_spaces: bool,
+                partial_match: bool, partial: Vec<u64>) -> FzAlgoOut {
+    if !allow_spaces && search.contains_space {
+        return fz_spaces(search, target, partial_match, partial);
+    };
+    let result: FzSingle = fz_single(&search.lower, &target.lower, &target.next);
+    if result.has {
+        return FzAlgoOut { has: true, score_bits: result.score_bits, partial: partial };
+    };
+    return FzAlgoOut { has: false, score_bits: 0, partial: partial };
+}
+
+fn fz_normalize(score: f64) -> f64 {
+    if fz_is_neg(score) { return 0.0; };
+    if score > 1.0 { return score; };
+    return sa_math_exp((sa_math_pow(0.0 - score + 1.0, 0.04307) - 1.0) * -2.0);
+}
+
+fn fz_denormalize(score: f64) -> f64 {
+    if score == 0.0 { return fz_neg(); };
+    if score > 1.0 { return score; };
+    return 1.0 - sa_math_pow((sa_math_log(score) / -2.0) + 1.0, 1.0 / 0.04307);
+}
+
+// ---------- fastpriorityqueue heap ----------
+
+struct FzHeap {
+    scores: Vec<u64>,
+    indexes: Vec<i64>,
+    len: i64,
+    cap: i64,
+}
+
+fn fz_heap_create() -> FzHeap {
+    let scores: Vec<u64> = Vec::new();
+    let indexes: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 16 { scores.push(0); indexes.push(0); i = i + 1; }
+    return FzHeap { scores: scores, indexes: indexes, len: 0, cap: 16 };
+}
+
+fn fz_heap_score(heap: &FzHeap, i: i64) -> f64 {
+    return fz_from_bits(heap.scores[i]);
+}
+
+fn fz_heap_sift(heap: FzHeap) -> FzHeap {
+    let o: i64 = heap.len;
+    let a: i64 = 0;
+    let v_score: u64 = heap.scores[0];
+    let v_index: i64 = heap.indexes[0];
+    let c: i64 = 1;
+    while c < o {
+        let s: i64 = c + 1;
+        a = c;
+        if s < o && fz_heap_score(&heap, s) < fz_heap_score(&heap, c) {
+            a = s;
+        };
+        let parent: i64 = (a - 1) >> 1;
+        heap.scores[parent] = heap.scores[a];
+        heap.indexes[parent] = heap.indexes[a];
+        c = 1 + (a << 1);
+    }
+    let up: bool = true;
+    while up {
+        if a > 0 {
+            let f: i64 = (a - 1) >> 1;
+            if fz_from_bits(v_score) < fz_heap_score(&heap, f) {
+                heap.scores[a] = heap.scores[f];
+                heap.indexes[a] = heap.indexes[f];
+                a = f;
+            } else {
+                up = false;
+            };
+        } else {
+            up = false;
+        };
+    }
+    heap.scores[a] = v_score;
+    heap.indexes[a] = v_index;
+    return heap;
+}
+
+fn fz_heap_add(heap: FzHeap, score_bits: u64, index: i64) -> FzHeap {
+    if heap.cap <= heap.len {
+        let grown_cap: i64 = 2 * heap.cap;
+        if grown_cap < 16 { grown_cap = 16; };
+        let scores: Vec<u64> = Vec::new();
+        let indexes: Vec<i64> = Vec::new();
+        let i: i64 = 0;
+        while i < grown_cap {
+            if i < heap.len {
+                scores.push(heap.scores[i]);
+                indexes.push(heap.indexes[i]);
+            } else {
+                scores.push(0);
+                indexes.push(0);
+            };
+            i = i + 1;
+        }
+        heap.scores = scores;
+        heap.indexes = indexes;
+        heap.cap = grown_cap;
+    };
+    let a: i64 = heap.len;
+    heap.len = heap.len + 1;
+    let up: bool = true;
+    while up {
+        if a > 0 {
+            let parent: i64 = (a - 1) >> 1;
+            if fz_from_bits(score_bits) < fz_heap_score(&heap, parent) {
+                heap.scores[a] = heap.scores[parent];
+                heap.indexes[a] = heap.indexes[parent];
+                a = parent;
+            } else {
+                up = false;
+            };
+        } else {
+            up = false;
+        };
+    }
+    heap.scores[a] = score_bits;
+    heap.indexes[a] = index;
+    return heap;
+}
+
+struct FzHeapPoll {
+    heap: FzHeap,
+    has: bool,
+    score_bits: u64,
+    index: i64,
+}
+
+fn fz_heap_poll(heap: FzHeap) -> FzHeapPoll {
+    if heap.len == 0 {
+        return FzHeapPoll { heap: heap, has: false, score_bits: 0, index: 0 };
+    };
+    let top_score: u64 = heap.scores[0];
+    let top_index: i64 = heap.indexes[0];
+    heap.len = heap.len - 1;
+    heap.scores[0] = heap.scores[heap.len];
+    heap.indexes[0] = heap.indexes[heap.len];
+    heap = fz_heap_sift(heap);
+    return FzHeapPoll { heap: heap, has: true, score_bits: top_score, index: top_index };
+}
+
+// ---------- go / single_score ----------
+
+struct FzKeyOpt {
+    has: bool,
+    key: Str,
+}
+
+fn fz_key(key: Str) -> FzKeyOpt { return FzKeyOpt { has: true, key: key }; }
+fn fz_no_key() -> FzKeyOpt { return FzKeyOpt { has: false, key: str_empty() }; }
+
+struct FzScoreCall {
+    scores: Vec<u64>,
+    combined_bits: u64,
+    index: i64,
+}
+
+struct FzGoResult {
+    indexes: Vec<i64>,
+    calls: Vec<FzScoreCall>,
+}
+
+// Scripted score_fn kinds (the oracle's closures mirror
+// these exactly). scores are the per-key normalized score
+// bits, combined the normalized combined score, index the
+// target index, param an injected f64 bit pattern:
+//   0 combined
+//   1 first per-key score (0.0 when there are no keys)
+//   2 sum of per-key scores
+//   3 combined * param
+//   4 0.0
+//   5 NaN
+//   6 combined on even index, 0.0 on odd index
+//   7 param (constant)
+//   8 max per-key score (neg-infinity when no keys)
+//   9 min per-key score (neg-infinity when no keys)
+//  10 combined + param
+//  11 last per-key score (0.0 when there are no keys)
+fn fz_score_fn_apply(kind: i64, param_bits: u64, scores: &Vec<u64>,
+                     combined: f64, index: i64) -> f64 {
+    if kind == 0 { return combined; };
+    if kind == 1 {
+        if len(scores) == 0 { return 0.0; };
+        return fz_from_bits(scores[0]);
+    };
+    if kind == 2 {
+        let total: f64 = 0.0;
+        let i: i64 = 0;
+        while i < len(scores) {
+            total = total + fz_from_bits(scores[i]);
+            i = i + 1;
+        }
+        return total;
+    };
+    if kind == 3 { return combined * fz_from_bits(param_bits); };
+    if kind == 4 { return 0.0; };
+    if kind == 5 { return 0.0 / 0.0; };
+    if kind == 6 {
+        if index % 2 == 0 { return combined; };
+        return 0.0;
+    };
+    if kind == 7 { return fz_from_bits(param_bits); };
+    if kind == 8 {
+        let best: f64 = fz_neg();
+        let i: i64 = 0;
+        while i < len(scores) {
+            let v: f64 = fz_from_bits(scores[i]);
+            if v > best { best = v; };
+            i = i + 1;
+        }
+        return best;
+    };
+    if kind == 9 {
+        let best: f64 = fz_neg();
+        let i: i64 = 0;
+        while i < len(scores) {
+            let v: f64 = fz_from_bits(scores[i]);
+            if i == 0 || v < best { best = v; };
+            i = i + 1;
+        }
+        return best;
+    };
+    if kind == 10 { return combined + fz_from_bits(param_bits); };
+    if kind == 11 {
+        if len(scores) == 0 { return 0.0; };
+        return fz_from_bits(scores[len(scores) - 1]);
+    };
+    return combined;
+}
+
+fn fz_max_f64(a: f64, b: f64) -> f64 {
+    // OCaml max: polymorphic compare; for floats NaN is
+    // greater than every number and equal to itself, and
+    // -0.0 < 0.0. (max on floats in the original combined
+    // fold sees no NaN: results are neg or algorithm scores.)
+    if a != a { return a; };
+    if b != b { return b; };
+    if a > b { return a; };
+    if b > a { return b; };
+    if a == 0.0 && b == 0.0 {
+        if (1.0 / a) < 0.0 { return b; };
+        return a;
+    };
+    return a;
+}
+
+// go with explicit threshold/limit (defaults in fz_go_default).
+fn fz_go(threshold: f64, limit: i64, keys: &Vec<Vec<FzKeyOpt>>,
+         score_kind: i64, score_param_bits: u64, search_text: Str) -> FzGoResult {
+    let empty_indexes: Vec<i64> = Vec::new();
+    let calls: Vec<FzScoreCall> = Vec::new();
+    if fz_len(search_text) == 0 {
+        return FzGoResult { indexes: empty_indexes, calls: calls };
+    };
+    let search: FzSearch = fz_prepare_search(search_text);
+    let threshold_denorm: f64 = fz_denormalize(threshold);
+    let heap: FzHeap = fz_heap_create();
+    let partial: Vec<u64> = Vec::new();
+    let best: Vec<u64> = Vec::new();
+    let z: i64 = 0;
+    while z < len(search.spaces) {
+        partial.push(fz_neg_bits());
+        best.push(fz_neg_bits());
+        z = z + 1;
+    }
+    let index: i64 = 0;
+    while index < len(keys) {
+        let target_keys: Vec<FzKeyOpt> = keys[index];
+        let prepared: Vec<FzPrepared> = Vec::new();
+        let prepared_has: Vec<bool> = Vec::new();
+        let bitflags: i64 = 0;
+        let k: i64 = 0;
+        while k < len(target_keys) {
+            if target_keys[k].has && fz_len(target_keys[k].key) > 0 {
+                let p: FzPrepared = fz_prepare(target_keys[k].key);
+                bitflags = bitflags | p.bitflags;
+                prepared.push(p);
+                prepared_has.push(true);
+            } else {
+                let empty: Vec<i64> = Vec::new();
+                let empty2: Vec<i64> = Vec::new();
+                prepared.push(FzPrepared { lower: empty, bitflags: 0, next: empty2 });
+                prepared_has.push(false);
+            };
+            k = k + 1;
+        }
+        if (search.bitflags & bitflags) == search.bitflags {
+            let b: i64 = 0;
+            while b < len(best) { best[b] = fz_neg_bits(); b = b + 1; }
+            let results: Vec<u64> = Vec::new();
+            let r: i64 = 0;
+            while r < len(prepared) { results.push(fz_neg_bits()); r = r + 1; }
+            let key_i: i64 = 0;
+            while key_i < len(prepared) {
+                if prepared_has[key_i] {
+                    let out: FzAlgoOut = fz_algorithm(&search, &prepared[key_i],
+                        false, search.contains_space, partial);
+                    partial = out.partial;
+                    if out.has {
+                        results[key_i] = out.score_bits;
+                        if search.contains_space {
+                            let i: i64 = 0;
+                            while i < len(best) {
+                                let partial_v: f64 = fz_from_bits(partial[i]);
+                                let best_v: f64 = fz_from_bits(best[i]);
+                                if partial_v > -1000.0 && best_v > fz_neg() {
+                                    let tmp: f64 = (best_v + partial_v) / 4.0;
+                                    if tmp > best_v { best[i] = fz_bits(tmp); };
+                                };
+                                if partial_v > fz_from_bits(best[i]) {
+                                    best[i] = partial[i];
+                                };
+                                i = i + 1;
+                            }
+                        };
+                    };
+                };
+                key_i = key_i + 1;
+            }
+            let matched: bool = false;
+            if search.contains_space {
+                matched = true;
+                let i: i64 = 0;
+                while i < len(best) {
+                    if best[i] == fz_neg_bits() { matched = false; };
+                    i = i + 1;
+                }
+            } else {
+                matched = false;
+                let i: i64 = 0;
+                while i < len(results) {
+                    if results[i] != fz_neg_bits() { matched = true; };
+                    i = i + 1;
+                }
+            };
+            if matched {
+                let combined: f64 = 0.0;
+                if search.contains_space {
+                    let i: i64 = 0;
+                    while i < len(best) {
+                        combined = combined + fz_from_bits(best[i]);
+                        i = i + 1;
+                    }
+                } else {
+                    combined = fz_neg();
+                    let i: i64 = 0;
+                    while i < len(results) {
+                        let result: f64 = fz_from_bits(results[i]);
+                        let bonus: f64 = combined;
+                        if result > -1000.0 && combined > fz_neg() {
+                            bonus = fz_max_f64((combined + result) / 4.0, combined);
+                        };
+                        combined = fz_max_f64(bonus, result);
+                        i = i + 1;
+                    }
+                };
+                let normalized: Vec<u64> = Vec::new();
+                let i: i64 = 0;
+                while i < len(results) {
+                    normalized.push(fz_bits(fz_normalize(fz_from_bits(results[i]))));
+                    i = i + 1;
+                }
+                let combined_norm: f64 = fz_normalize(combined);
+                calls.push(FzScoreCall {
+                    scores: fz_clone_u64s(&normalized),
+                    combined_bits: fz_bits(combined_norm),
+                    index: index
+                });
+                let total: f64 = fz_score_fn_apply(score_kind, score_param_bits,
+                    &normalized, combined_norm, index);
+                if total != 0.0 && !fz_is_nan(total) {
+                    let total_denorm: f64 = fz_denormalize(total);
+                    if total_denorm >= threshold_denorm {
+                        if heap.len < limit {
+                            heap = fz_heap_add(heap, fz_bits(total_denorm), index);
+                        } else if limit > 0
+                            && total_denorm > fz_from_bits(heap.scores[0]) {
+                            heap.scores[0] = fz_bits(total_denorm);
+                            heap.indexes[0] = index;
+                            heap = fz_heap_sift(heap);
+                        };
+                    };
+                };
+            };
+        };
+        index = index + 1;
+    }
+    let out: Vec<i64> = Vec::new();
+    let s: i64 = 0;
+    while s < heap.len { out.push(0); s = s + 1; }
+    let slot: i64 = len(out) - 1;
+    while slot >= 0 {
+        let polled: FzHeapPoll = fz_heap_poll(heap);
+        heap = polled.heap;
+        if polled.has { out[slot] = polled.index; };
+        slot = slot - 1;
+    }
+    return FzGoResult { indexes: out, calls: calls };
+}
+
+fn fz_go_default(keys: &Vec<Vec<FzKeyOpt>>, score_kind: i64,
+                 score_param_bits: u64, search_text: Str) -> FzGoResult {
+    // OCaml defaults: threshold 0.0, limit max_int (2^62 - 1).
+    return fz_go(0.0, 4611686018427387903, keys, score_kind, score_param_bits, search_text);
+}
+
+fn fz_single_score(search_text: Str, target: Str) -> FzFloatOpt {
+    if fz_len(search_text) == 0 || fz_len(target) == 0 {
+        return FzFloatOpt { has: false, bits: 0 };
+    };
+    let search: FzSearch = fz_prepare_search(search_text);
+    let partial: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(search.spaces) { partial.push(fz_neg_bits()); i = i + 1; }
+    let prepared: FzPrepared = fz_prepare(target);
+    let out: FzAlgoOut = fz_algorithm(&search, &prepared, false, false, partial);
+    if out.has {
+        return FzFloatOpt {
+            has: true,
+            bits: fz_bits(fz_normalize(fz_from_bits(out.score_bits)))
+        };
+    };
+    return FzFloatOpt { has: false, bits: 0 };
+}
+
+// ---------- localeCompare ----------
+
+fn fz_locale_symbols() -> Str {
+    return fz_s(" _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$");
+}
+
+struct FzPrimary {
+    group: i64,
+    value: i64,
+}
+
+fn fz_locale_primary(cp: i64) -> FzPrimary {
+    let symbols: Str = fz_locale_symbols();
+    let i: i64 = 0;
+    while i < fz_len(symbols) {
+        if fz_byte(symbols, i) == cp {
+            return FzPrimary { group: 0, value: i };
+        };
+        i = i + 1;
+    }
+    if cp >= 48 && cp <= 57 { return FzPrimary { group: 1, value: cp }; };
+    if cp >= 65 && cp <= 90 { return FzPrimary { group: 2, value: cp + 32 }; };
+    if cp >= 97 && cp <= 122 { return FzPrimary { group: 2, value: cp }; };
+    return FzPrimary { group: 3, value: cp };
+}
+
+fn fz_is_uppercase_cp(cp: i64) -> bool {
+    if cp >= 65 && cp <= 90 { return true; };
+    if cp >= 192 && cp <= 222 && cp != 215 { return true; };
+    if cp >= 913 && cp <= 939 && cp != 930 { return true; };
+    if cp >= 1040 && cp <= 1071 { return true; };
+    return false;
+}
+
+fn fz_compare_i64(a: i64, b: i64) -> i64 {
+    if a < b { return -1; };
+    if a > b { return 1; };
+    return 0;
+}
+
+fn fz_compare_primaries(a: &Vec<FzPrimary>, b: &Vec<FzPrimary>) -> i64 {
+    let i: i64 = 0;
+    while i < len(a) && i < len(b) {
+        let c: i64 = fz_compare_i64(a[i].group, b[i].group);
+        if c != 0 { return c; };
+        let c2: i64 = fz_compare_i64(a[i].value, b[i].value);
+        if c2 != 0 { return c2; };
+        i = i + 1;
+    }
+    if len(a) < len(b) { return -1; };
+    if len(a) > len(b) { return 1; };
+    return 0;
+}
+
+fn fz_string_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = fz_len(a);
+    if fz_len(b) < n { n = fz_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        if fz_byte(a, i) != fz_byte(b, i) {
+            return fz_compare_i64(fz_byte(a, i), fz_byte(b, i));
+        };
+        i = i + 1;
+    }
+    return fz_compare_i64(fz_len(a), fz_len(b));
+}
+
+fn fz_locale_compare(a: Str, b: Str) -> i64 {
+    let a_cps: Vec<i64> = fz_codepoints(a);
+    let b_cps: Vec<i64> = fz_codepoints(b);
+    let a_primary: Vec<FzPrimary> = Vec::new();
+    let b_primary: Vec<FzPrimary> = Vec::new();
+    let i: i64 = 0;
+    while i < len(a_cps) { a_primary.push(fz_locale_primary(a_cps[i])); i = i + 1; }
+    let j: i64 = 0;
+    while j < len(b_cps) { b_primary.push(fz_locale_primary(b_cps[j])); j = j + 1; }
+    let primary: i64 = fz_compare_primaries(&a_primary, &b_primary);
+    if primary != 0 { return primary; };
+    // case level: compare_lists compare on is_uppercase flags
+    // (false < true, so lowercase sorts first).
+    let k: i64 = 0;
+    while k < len(a_cps) && k < len(b_cps) {
+        let av: i64 = 0;
+        let bv: i64 = 0;
+        if fz_is_uppercase_cp(a_cps[k]) { av = 1; };
+        if fz_is_uppercase_cp(b_cps[k]) { bv = 1; };
+        let c: i64 = fz_compare_i64(av, bv);
+        if c != 0 { return c; };
+        k = k + 1;
+    }
+    if len(a_cps) < len(b_cps) { return -1; };
+    if len(a_cps) > len(b_cps) { return 1; };
+    return fz_string_compare(a, b);
+}
+
+fn fz_locale_compare_base(a: Str, b: Str) -> i64 {
+    let a_fold: Vec<FzPrimary> = fz_locale_base_fold(a);
+    let b_fold: Vec<FzPrimary> = fz_locale_base_fold(b);
+    return fz_compare_primaries(&a_fold, &b_fold);
+}
+
+fn fz_locale_base_fold(s: Str) -> Vec<FzPrimary> {
+    let cps: Vec<i64> = fz_codepoints(fz_remove_accents(s));
+    let out: Vec<FzPrimary> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cps) {
+        let parts: Vec<i64> = fz_lowercase_cp(cps[i]);
+        let j: i64 = 0;
+        while j < len(parts) {
+            out.push(fz_locale_primary(parts[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}

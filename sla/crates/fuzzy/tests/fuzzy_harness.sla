@@ -1,0 +1,1192 @@
+// Differential harness for the fuzzy crate. Mirrors
+// oracle_fuzzy.ml case for case over the shared corpus.
+// Floats print as signed i64 bit patterns (NaN -> "nan").
+@import "../src/fuzzy.sla";
+
+fn hb_i64s(v: i64) -> Str { return str_from_string(format("{}", v)); }
+fn hb_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn hb_lit(s: string) -> Str { return str_from_string(s); }
+
+fn hb_bits(f: f64) -> Str {
+    if f != f { return hb_lit("nan"); };
+    return str_from_string(format("{}", fz_bits(f) as i64));
+}
+
+fn hb_bits_u64(bits: u64) -> Str {
+    return hb_bits(fz_from_bits(bits));
+}
+
+// Normalized/denormalized scores: quantized to 1e-12, see
+// oracle_fuzzy.ml bits_norm and GAPS AE4-fuzzy-2.
+fn hb_bits_norm(f: f64) -> Str {
+    if f != f { return hb_lit("nan"); };
+    let af: f64 = f;
+    if af < 0.0 { af = 0.0 - af; };
+    if af <= 10.0 {
+        let scaled: f64 = f * 1e12;
+        let rounded: i64 = 0;
+        if scaled >= 0.0 {
+            rounded = (scaled + 0.5) as i64;
+        } else {
+            rounded = (scaled - 0.5) as i64;
+        };
+        return hb_cat(hb_lit("q"), hb_i64s(rounded));
+    };
+    if af > 1.7976931348623157e308 { return hb_bits(f); };
+    // relative quantization: mantissa in [1,2) scaled by 1e12
+    let e: i64 = (((fz_bits(af) >> 52) & 2047) as i64) - 1023;
+    let mantissa: f64 = af;
+    let steps: i64 = e;
+    while steps > 0 { mantissa = mantissa / 2.0; steps = steps - 1; }
+    while steps < 0 { mantissa = mantissa * 2.0; steps = steps + 1; }
+    let scaled: f64 = mantissa * 1e12;
+    let rounded: i64 = (scaled + 0.5) as i64;
+    let sign: Str = hb_lit("");
+    if f < 0.0 { sign = hb_lit("-"); };
+    let out: Str = hb_cat(hb_lit("q"), sign);
+    out = hb_cat(out, hb_i64s(rounded));
+    out = hb_cat(out, hb_lit("e"));
+    out = hb_cat(out, hb_i64s(e));
+    return out;
+}
+
+fn hb_bits_norm_u64(bits: u64) -> Str {
+    return hb_bits_norm(fz_from_bits(bits));
+}
+
+fn hb_join_i64s(xs: &Vec<i64>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { out = hb_cat(out, hb_lit(",")); };
+        out = hb_cat(out, hb_i64s(xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hb_bytes(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < fz_len(s) {
+        if i > 0 { out = hb_cat(out, hb_lit(",")); };
+        out = hb_cat(out, hb_i64s(fz_byte(s, i)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hb_bracket_bytes(s: Str) -> Str {
+    return hb_cat(hb_cat(hb_lit("["), hb_bytes(s)), hb_lit("]"));
+}
+
+fn hb_bracket_i64s(xs: &Vec<i64>) -> Str {
+    return hb_cat(hb_cat(hb_lit("["), hb_join_i64s(xs)), hb_lit("]"));
+}
+
+fn hb_strs(xs: &Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { out = hb_cat(out, hb_lit(";")); };
+        out = hb_cat(out, hb_bracket_bytes(xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn hb_of_bytes(bs: &Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bs) { out.push(bs[i] as u8); i = i + 1; }
+    return str_from_vec(out);
+}
+
+fn hb_bytes_of(a: i64, b: i64, c: i64, d: i64, e: i64, n: i64) -> Str {
+    let bs: Vec<i64> = Vec::new();
+    if n > 0 { bs.push(a); };
+    if n > 1 { bs.push(b); };
+    if n > 2 { bs.push(c); };
+    if n > 3 { bs.push(d); };
+    if n > 4 { bs.push(e); };
+    return hb_of_bytes(&bs);
+}
+
+fn hb_corpus_part1_1(c: Vec<Str>) -> Vec<Str> {
+    c.push(fz_s("")); c.push(fz_s("a")); c.push(fz_s("A"));
+    c.push(fz_s("abc")); c.push(fz_s("ABC")); c.push(fz_s("AbC"));
+    c.push(fz_s("fooBar")); c.push(fz_s("FooBarBaz"));
+    c.push(fz_s("foo bar baz")); c.push(fz_s("foo  bar"));
+    c.push(fz_s(" foo bar ")); c.push(fz_s("foobar"));
+    c.push(fz_s("fbr")); c.push(fz_s("src/main.ml"));
+    c.push(fz_s("src/lib/fuzzy.ml")); c.push(fz_s("README.md"));
+    c.push(fz_s("read-me")); c.push(fz_s("read_me"));
+    c.push(fz_s("ReadMe")); c.push(fz_s("a b c"));
+    c.push(fz_s("aa bb aa")); c.push(fz_s("hello world"));
+    c.push(fz_s("HelloWorld")); c.push(fz_s("hello-world"));
+    c.push(fz_s("h")); c.push(fz_s("xyz"));
+    c.push(fz_s("0123456789")); c.push(fz_s("a1b2c3"));
+    c.push(fz_s("1a")); c.push(fz_s("_private"));
+    c.push(fz_s(".hidden")); c.push(fz_s("a.b.c.d"));
+    c.push(fz_s("camelCaseString")); c.push(fz_s("PascalCaseString"));
+    c.push(fz_s("snake_case_string")); c.push(fz_s("kebab-case-string"));
+    c.push(fz_s("UPPER_SNAKE")); c.push(fz_s("mixedCASE123"));
+    return c;
+}
+
+fn hb_corpus_part1_2(c: Vec<Str>) -> Vec<Str> {
+    c.push(fz_s("café")); c.push(fz_s("naïve"));
+    c.push(fz_s("résumé")); c.push(fz_s("Æsop"));
+    c.push(fz_s("œuvre")); c.push(fz_s("Łódź"));
+    c.push(fz_s("İstanbul")); c.push(fz_s("ΑΒΓ"));
+    c.push(fz_s("αβγ")); c.push(fz_s("ПРИВЕТ"));
+    c.push(fz_s("привет")); c.push(fz_s("ＡＢＣ"));
+    c.push(fz_s("ａｂｃ")); c.push(fz_s("１２３"));
+    c.push(fz_s("Ÿ")); c.push(fz_s("K")); c.push(fz_s("Å"));
+    c.push(fz_s("ß")); c.push(fz_s("😀")); c.push(fz_s("a😀b"));
+    c.push(fz_s("🇺🇸"));
+    c.push(fz_s("abcdefghijklmnopqrstuvwxyz0123456789"));
+    c.push(fz_s("AaBbCcDdEeFfGgHhIiJjKkLlMmNnOoPpQqRrSsTtUuVvWwXxYyZz"));
+    c.push(fz_s("a b c d e f g h i j k l m n o p q r s t u v w x y z aa"));
+    c.push(fz_s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaab"));
+    c.push(fz_s("xabc abc")); c.push(fz_s("zabcYabc"));
+    c.push(fz_s("foobar foo bar")); c.push(fz_s("foo bar foo"));
+    c.push(fz_s("the quick brown fox jumps over the lazy dog"));
+    c.push(fz_s("TheQuickBrownFox")); c.push(fz_s("test"));
+    return c;
+}
+
+fn hb_corpus_part1_3(c: Vec<Str>) -> Vec<Str> {
+    c.push(fz_s("testing")); c.push(fz_s("tester"));
+    c.push(fz_s("contest")); c.push(fz_s("attest"));
+    c.push(fz_s("a\tb\nc")); c.push(fz_s("\t abc \n"));
+    c.push(fz_s("a b")); c.push(hb_bytes_of(239, 187, 191, 97, 98, 5));
+    // BOM + "abc" (6 bytes) built below via cat to keep helper small
+    c[len(c) - 1] = hb_cat(c[len(c) - 1], fz_s("c"));
+    c.push(fz_s("a　b")); c.push(hb_cat(hb_cat(fz_s("a"), hb_bytes_of(226, 128, 168, 0, 0, 3)), fz_s("b")));
+    c.push(fz_s("   ")); c.push(fz_s("\t\n"));
+    c.push(fz_s("a a a")); c.push(fz_s("ab ab ab"));
+    return c;
+}
+
+fn hb_corpus_part1(c: Vec<Str>) -> Vec<Str> {
+    c = hb_corpus_part1_1(c);
+    c = hb_corpus_part1_2(c);
+    c = hb_corpus_part1_3(c);
+    return c;
+}
+
+fn hb_corpus_part2_1(c: Vec<Str>) -> Vec<Str> {
+    c.push(fz_s("zz top")); c.push(fz_s("top zz"));
+    c.push(fz_s("file.txt")); c.push(fz_s("file1.txt"));
+    c.push(fz_s("file10.txt")); c.push(fz_s("file2.txt"));
+    c.push(fz_s("index.html")); c.push(fz_s("index.js"));
+    c.push(fz_s("main.rs")); c.push(fz_s("main.ml"));
+    c.push(fz_s("lib.rs")); c.push(fz_s("src/index.ts"));
+    c.push(fz_s("src/lib/index.ts")); c.push(fz_s("package.json"));
+    c.push(fz_s("tsconfig.json")); c.push(fz_s("node_modules"));
+    c.push(fz_s(".gitignore")); c.push(fz_s("LICENSE"));
+    c.push(fz_s("Cargo.toml")); c.push(fz_s("dune-project"));
+    c.push(fz_s("opam")); c.push(fz_s("Makefile"));
+    c.push(fz_s("foo/bar/baz/qux")); c.push(fz_s("aXbXcXdXe"));
+    c.push(fz_s("ace")); c.push(fz_s("abcde")); c.push(fz_s("edcba"));
+    c.push(fz_s("zyxwv")); c.push(fz_s("qwerty")); c.push(fz_s("asdfgh"));
+    c.push(fz_s("zxcvbn"));
+    c.push(hb_bytes_of(99, 97, 102, 101, 204, 5));
+    c[len(c) - 1] = hb_cat(c[len(c) - 1], hb_bytes_of(129, 0, 0, 0, 0, 1));
+    c.push(hb_bytes_of(255, 97, 128, 98, 0, 4));
+    return c;
+}
+
+fn hb_corpus_part2_2(c: Vec<Str>) -> Vec<Str> {
+    c.push(hb_bytes_of(97, 195, 0, 0, 0, 2));
+    c.push(hb_bytes_of(192, 175, 97, 0, 0, 3));
+    c.push(hb_bytes_of(237, 160, 128, 97, 0, 4));
+    c.push(hb_bytes_of(0, 97, 0, 98, 0, 4));
+    c.push(hb_bytes_of(240, 159, 152, 0, 0, 3));
+    c.push(hb_bytes_of(244, 144, 128, 128, 0, 4));
+    c.push(hb_bytes_of(224, 128, 128, 0, 0, 3));
+    c.push(hb_bytes_of(226, 130, 0, 0, 0, 2));
+    c.push(hb_cat(hb_bytes_of(101, 204, 129, 101, 204, 5), hb_bytes_of(128, 0, 0, 0, 0, 1))); c.push(fz_s("̀́̂"));
+    c.push(fz_s("Ångström")); c.push(fz_s("Zürich"));
+    c.push(fz_s("München")); c.push(fz_s("São Paulo"));
+    c.push(fz_s("Æthel")); c.push(fz_s("Œuvre"));
+    c.push(fz_s("ﬁle")); c.push(fz_s("ﬀ"));
+    c.push(fz_s("ﬀﬀ")); c.push(fz_s("ＡＢＣ"));
+    c.push(fz_s("ｱｲｳ")); c.push(fz_s("ｶﾀｶﾅ"));
+    c.push(fz_s("don't")); c.push(fz_s("it's"));
+    c.push(fz_s("\"quoted\"")); c.push(fz_s("(paren)"));
+    c.push(fz_s("[bracket]")); c.push(fz_s("{brace}"));
+    return c;
+}
+
+fn hb_corpus_part2_3(c: Vec<Str>) -> Vec<Str> {
+    c.push(fz_s("a+b")); c.push(fz_s("a=b")); c.push(fz_s("a<b>c"));
+    c.push(fz_s("a|b")); c.push(fz_s("a~b")); c.push(fz_s("a$b"));
+    c.push(fz_s("a#b")); c.push(fz_s("a@b")); c.push(fz_s("a%b"));
+    c.push(fz_s("a^b")); c.push(fz_s("a&b")); c.push(fz_s("a*b"));
+    c.push(fz_s("a(b)c")); c.push(fz_s("a,b;c:d"));
+    c.push(fz_s("a?b!c")); c.push(fz_s("a'b")); c.push(fz_s("a`b"));
+    c.push(fz_s("a\\b")); c.push(fz_s("a/b"));
+    c.push(fz_s(" space")); c.push(fz_s("space "));
+    c.push(fz_s("  both  ")); c.push(fz_s("-dash"));
+    return c;
+}
+
+fn hb_corpus_part2(c: Vec<Str>) -> Vec<Str> {
+    c = hb_corpus_part2_1(c);
+    c = hb_corpus_part2_2(c);
+    c = hb_corpus_part2_3(c);
+    return c;
+}
+
+fn hb_corpus_part3(c: Vec<Str>) -> Vec<Str> {
+    c.push(fz_s("_under")); c.push(fz_s(".dot"));
+    c.push(fz_s("9lives")); c.push(fz_s("42")); c.push(fz_s("3.14"));
+    c.push(fz_s("v1.2.3")); c.push(fz_s("1.0.0-alpha"));
+    return c;
+}
+
+fn hb_corpus() -> Vec<Str> {
+    let c: Vec<Str> = Vec::new();
+    c = hb_corpus_part1(c);
+    c = hb_corpus_part2(c);
+    c = hb_corpus_part3(c);
+    return c;
+}
+
+fn hb_searches_part1_1(c: Vec<Str>) -> Vec<Str> {
+    c.push(fz_s("")); c.push(fz_s("a")); c.push(fz_s("abc"));
+    c.push(fz_s("ABC")); c.push(fz_s("fb")); c.push(fz_s("fbr"));
+    c.push(fz_s("foo")); c.push(fz_s("foo bar"));
+    c.push(fz_s("bar foo")); c.push(fz_s("foo foo"));
+    c.push(fz_s("hello")); c.push(fz_s("hw")); c.push(fz_s("h w"));
+    c.push(fz_s("src")); c.push(fz_s("main")); c.push(fz_s("ml"));
+    c.push(fz_s("read")); c.push(fz_s("rm")); c.push(fz_s("test"));
+    c.push(fz_s("tst")); c.push(fz_s("xyz")); c.push(fz_s("z"));
+    c.push(fz_s("aa")); c.push(fz_s("aaa")); c.push(fz_s("a b"));
+    c.push(fz_s("b a")); c.push(fz_s("a b c")); c.push(fz_s("c b a"));
+    c.push(fz_s("quick fox")); c.push(fz_s("the fox"));
+    c.push(fz_s("café")); c.push(fz_s("cafe")); c.push(fz_s("resume"));
+    c.push(fz_s("aesop")); c.push(fz_s("oeuvre"));
+    c.push(fz_s("αβ")); c.push(fz_s("пр")); c.push(fz_s("istanbul"));
+    c.push(fz_s("İ")); c.push(fz_s("file")); c.push(fz_s("file.txt"));
+    c.push(fz_s("index")); c.push(fz_s("json")); c.push(fz_s("toml"));
+    c.push(fz_s("camel")); c.push(fz_s("ccs")); c.push(fz_s("snake"));
+    c.push(fz_s("kebab")); c.push(fz_s("upper")); c.push(fz_s("123"));
+    return c;
+}
+
+fn hb_searches_part1_2(c: Vec<Str>) -> Vec<Str> {
+    c.push(fz_s("a1")); c.push(fz_s("1")); c.push(fz_s("ace"));
+    c.push(fz_s("abcde")); c.push(fz_s("edc")); c.push(fz_s("qwerty"));
+    c.push(fz_s("asdf")); c.push(fz_s("top")); c.push(fz_s("zz"));
+    c.push(fz_s("  foo   bar  ")); c.push(fz_s("\tfoo\tbar\n"));
+    c.push(fz_s("foo\tbar")); c.push(fz_s("a b"));
+    c.push(fz_s("😀")); c.push(fz_s("angstrom"));
+    c.push(fz_s("zurich")); c.push(fz_s("munchen")); c.push(fz_s("sao"));
+    c.push(fz_s("don't")); c.push(fz_s("quoted")); c.push(fz_s("paren"));
+    c.push(fz_s("a+b")); c.push(fz_s("v1")); c.push(fz_s("3.14"));
+    c.push(fz_s("9")); c.push(fz_s("lives")); c.push(fz_s("space"));
+    c.push(fz_s("dash")); c.push(fz_s("under")); c.push(fz_s("dot"));
+    c.push(fz_s("git")); c.push(fz_s("license")); c.push(fz_s("cargo"));
+    c.push(fz_s("dune")); c.push(fz_s("make")); c.push(fz_s("node"));
+    c.push(fz_s("modules")); c.push(fz_s("tsconfig"));
+    c.push(fz_s("package")); c.push(fz_s("lib")); c.push(fz_s("fuzzy"));
+    c.push(fz_s("fzy")); c.push(fz_s("qux")); c.push(fz_s("baz"));
+    c.push(fz_s("over lazy")); c.push(fz_s("dog")); c.push(fz_s("AaBb"));
+    c.push(fz_s("abcdefghijklmnopqrstuvwxyz")); c.push(fz_s("aaaaab"));
+    return c;
+}
+
+fn hb_searches_part1_3(c: Vec<Str>) -> Vec<Str> {
+    c.push(fz_s("a a")); c.push(fz_s("ab ab")); c.push(fz_s("e"));
+    c.push(fz_s("é")); c.push(fz_s("ss")); c.push(fz_s("ß"));
+    return c;
+}
+
+fn hb_searches_part1(c: Vec<Str>) -> Vec<Str> {
+    c = hb_searches_part1_1(c);
+    c = hb_searches_part1_2(c);
+    c = hb_searches_part1_3(c);
+    return c;
+}
+
+fn hb_searches() -> Vec<Str> {
+    let c: Vec<Str> = Vec::new();
+    c = hb_searches_part1(c);
+    return c;
+}
+
+fn hb_line(parts: Vec<Str>) {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = hb_cat(out, hb_lit(" ")); };
+        out = hb_cat(out, parts[i]);
+        i = i + 1;
+    }
+    str_println(out);
+}
+
+fn hb_parts2(a: Str, b: Str) -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(a); p.push(b);
+    return p;
+}
+
+fn hb_parts3(a: Str, b: Str, c: Str) -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(a); p.push(b); p.push(c);
+    return p;
+}
+
+fn hb_parts4(a: Str, b: Str, c: Str, d: Str) -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(a); p.push(b); p.push(c); p.push(d);
+    return p;
+}
+
+fn hb_parts5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(a); p.push(b); p.push(c); p.push(d); p.push(e);
+    return p;
+}
+
+fn hb_parts6(a: Str, b: Str, c: Str, d: Str, e: Str, f: Str) -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(a); p.push(b); p.push(c); p.push(d); p.push(e); p.push(f);
+    return p;
+}
+
+fn hb_tag(prefix: string, i: i64) -> Str {
+    return hb_cat(hb_lit(prefix), hb_i64s(i));
+}
+
+fn hb_bool01(b: bool) -> Str {
+    if b { return hb_lit("1"); };
+    return hb_lit("0");
+}
+
+fn hb_partial_bits(partial: &Vec<u64>) -> Str {
+    let out: Str = hb_lit("[");
+    let i: i64 = 0;
+    while i < len(partial) {
+        if i > 0 { out = hb_cat(out, hb_lit(",")); };
+        out = hb_cat(out, hb_bits_u64(partial[i]));
+        i = i + 1;
+    }
+    return hb_cat(out, hb_lit("]"));
+}
+
+fn hb_heap_dump(label: Str, heap: &FzHeap) {
+    let items: Str = hb_lit("[");
+    let i: i64 = 0;
+    while i < heap.len {
+        if i > 0 { items = hb_cat(items, hb_lit(",")); };
+        items = hb_cat(items, hb_bits_u64(heap.scores[i]));
+        items = hb_cat(items, hb_lit(":"));
+        items = hb_cat(items, hb_i64s(heap.indexes[i]));
+        i = i + 1;
+    }
+    items = hb_cat(items, hb_lit("]"));
+    let p: Vec<Str> = Vec::new();
+    p.push(hb_lit("heap")); p.push(label); p.push(hb_lit("len"));
+    p.push(hb_i64s(heap.len)); p.push(hb_lit("cap"));
+    p.push(hb_i64s(heap.cap)); p.push(items);
+    hb_line(p);
+}
+
+fn hb_run_go(label: Str, keysets: &Vec<Vec<FzKeyOpt>>, search: Str,
+             threshold: f64, limit: i64, kind: i64, param: f64) {
+    let result: FzGoResult = fz_go(threshold, limit, keysets, kind,
+        fz_bits(param), search);
+    let p: Vec<Str> = Vec::new();
+    p.push(hb_lit("go")); p.push(label); p.push(hb_lit("search"));
+    p.push(hb_bracket_bytes(search)); p.push(hb_lit("threshold"));
+    p.push(hb_bits(threshold)); p.push(hb_lit("limit"));
+    p.push(hb_i64s(limit)); p.push(hb_lit("kind"));
+    p.push(hb_i64s(kind)); p.push(hb_lit("param"));
+    p.push(hb_bits(param)); p.push(hb_lit("->"));
+    p.push(hb_bracket_i64s(&result.indexes)); p.push(hb_lit("calls"));
+    p.push(hb_i64s(len(result.calls)));
+    hb_line(p);
+    let i: i64 = 0;
+    while i < len(result.calls) {
+        let call: FzScoreCall = result.calls[i];
+        let scores: Str = hb_lit("[");
+        let j: i64 = 0;
+        while j < len(call.scores) {
+            if j > 0 { scores = hb_cat(scores, hb_lit(",")); };
+            scores = hb_cat(scores, hb_bits_norm_u64(call.scores[j]));
+            j = j + 1;
+        }
+        scores = hb_cat(scores, hb_lit("]"));
+        let q: Vec<Str> = Vec::new();
+        q.push(hb_lit("go")); q.push(label); q.push(hb_lit("call"));
+        q.push(hb_i64s(i)); q.push(hb_lit("index"));
+        q.push(hb_i64s(call.index)); q.push(hb_lit("combined"));
+        q.push(hb_bits_norm_u64(call.combined_bits)); q.push(hb_lit("scores"));
+        q.push(scores);
+        hb_line(q);
+        i = i + 1;
+    }
+}
+
+fn hb_key1(a: Str) -> Vec<FzKeyOpt> {
+    let ks: Vec<FzKeyOpt> = Vec::new();
+    ks.push(fz_key(a));
+    return ks;
+}
+
+fn hb_main_part1(corpus: &Vec<Str>, searches: &Vec<Str>) {
+    hb_line(hb_parts4(hb_lit("corpus"), hb_i64s(len(corpus)),
+        hb_lit("searches"), hb_i64s(len(searches))));
+    let i: i64 = 0;
+    while i < len(corpus) {
+        let s: Str = corpus[i];
+        let tag: Str = hb_tag("s", i);
+        hb_line(hb_parts3(tag, hb_lit("bytes"), hb_bracket_bytes(s)));
+        let cps: Vec<i64> = fz_codepoints(s);
+        hb_line(hb_parts3(tag, hb_lit("codepoints"), hb_bracket_i64s(&cps)));
+        hb_line(hb_parts3(tag, hb_lit("remove_accents"),
+            hb_bracket_bytes(fz_remove_accents(s))));
+        let units: Vec<i64> = fz_lower_units(s);
+        hb_line(hb_parts3(tag, hb_lit("lower_units"), hb_bracket_i64s(&units)));
+        let info: FzLowerInfo = fz_lower_info(s);
+        hb_line(hb_parts5(tag, hb_lit("lower_info"),
+            hb_bracket_i64s(&info.lower), hb_i64s(info.bitflags),
+            hb_bool01(info.contains_space)));
+        hb_line(hb_parts3(tag, hb_lit("trim"), hb_bracket_bytes(fz_trim_js(s))));
+        let split: Vec<Str> = fz_split_js_whitespace(s);
+        hb_line(hb_parts3(tag, hb_lit("split"), hb_strs(&split)));
+        let search: FzSearch = fz_prepare_search(s);
+        let spaces_str: Str = str_empty();
+        let w: i64 = 0;
+        while w < len(search.spaces) {
+            if w > 0 { spaces_str = hb_cat(spaces_str, hb_lit(";")); };
+            spaces_str = hb_cat(spaces_str,
+                hb_bracket_i64s(&search.spaces[w].lower));
+            w = w + 1;
+        }
+        let p: Vec<Str> = Vec::new();
+        p.push(tag); p.push(hb_lit("prep_search"));
+        p.push(hb_bracket_i64s(&search.lower));
+        p.push(hb_i64s(search.bitflags));
+        p.push(hb_bool01(search.contains_space));
+        p.push(hb_lit("spaces")); p.push(spaces_str);
+        hb_line(p);
+        let prepared: FzPrepared = fz_prepare(s);
+        let q: Vec<Str> = Vec::new();
+        q.push(tag); q.push(hb_lit("prepare"));
+        q.push(hb_bracket_i64s(&prepared.lower));
+        q.push(hb_i64s(prepared.bitflags)); q.push(hb_lit("next"));
+        q.push(hb_bracket_i64s(&prepared.next));
+        hb_line(q);
+        let nb: Vec<i64> = fz_next_beginnings(s);
+        hb_line(hb_parts3(tag, hb_lit("next_beginnings"), hb_bracket_i64s(&nb)));
+        let decodes: Str = str_empty();
+        let j: i64 = 0;
+        while j < fz_len(s) {
+            if j > 0 { decodes = hb_cat(decodes, hb_lit(",")); };
+            let decoded: FzDecode = fz_decode(s, j);
+            decodes = hb_cat(decodes, hb_i64s(decoded.cp));
+            decodes = hb_cat(decodes, hb_lit("+"));
+            decodes = hb_cat(decodes, hb_i64s(decoded.step));
+            j = j + 1;
+        }
+        hb_line(hb_parts3(tag, hb_lit("decode"), decodes));
+        i = i + 1;
+    }
+}
+
+fn hb_main_part2a(corpus: &Vec<Str>, searches: &Vec<Str>) {
+    // lowercase_cp sweeps
+    let ranges_lo: Vec<i64> = Vec::new();
+    let ranges_hi: Vec<i64> = Vec::new();
+    ranges_lo.push(0); ranges_hi.push(600);
+    ranges_lo.push(880); ranges_hi.push(1024);
+    ranges_lo.push(1024); ranges_hi.push(1152);
+    ranges_lo.push(7680); ranges_hi.push(7936);
+    ranges_lo.push(8448); ranges_hi.push(8528);
+    ranges_lo.push(65280); ranges_hi.push(65408);
+    ranges_lo.push(131072); ranges_hi.push(131080);
+    let r: i64 = 0;
+    while r < len(ranges_lo) {
+        let cp: i64 = ranges_lo[r];
+        while cp <= ranges_hi[r] {
+            let lowered: Vec<i64> = fz_lowercase_cp(cp);
+            hb_line(hb_parts3(hb_lit("lower"), hb_i64s(cp),
+                hb_bracket_i64s(&lowered)));
+            cp = cp + 1;
+        }
+        r = r + 1;
+    }
+    let ws: Vec<i64> = Vec::new();
+    let upper: Vec<i64> = Vec::new();
+    let cp2: i64 = 0;
+    while cp2 <= 1114111 {
+        if fz_is_js_whitespace(cp2) { ws.push(cp2); };
+        if fz_is_uppercase_cp(cp2) { upper.push(cp2); };
+        cp2 = cp2 + 1;
+    }
+    hb_line(hb_parts2(hb_lit("js_whitespace"), hb_bracket_i64s(&ws)));
+    hb_line(hb_parts2(hb_lit("uppercase"), hb_bracket_i64s(&upper)));
+    let cp3: i64 = 0;
+    while cp3 <= 300 {
+        let primary: FzPrimary = fz_locale_primary(cp3);
+        hb_line(hb_parts4(hb_lit("primary"), hb_i64s(cp3),
+            hb_i64s(primary.group), hb_i64s(primary.value)));
+        cp3 = cp3 + 1;
+    }
+    let primary_extra: Vec<i64> = Vec::new();
+    primary_extra.push(913); primary_extra.push(945);
+    primary_extra.push(1040); primary_extra.push(1072);
+    primary_extra.push(65313); primary_extra.push(65345);
+    primary_extra.push(128512); primary_extra.push(1114111);
+    primary_extra.push(-1); primary_extra.push(55296);
+    let pe: i64 = 0;
+    while pe < len(primary_extra) {
+        let primary: FzPrimary = fz_locale_primary(primary_extra[pe]);
+        hb_line(hb_parts4(hb_lit("primary"), hb_i64s(primary_extra[pe]),
+            hb_i64s(primary.group), hb_i64s(primary.value)));
+        pe = pe + 1;
+    }
+    hb_line(hb_parts2(hb_lit("locale_symbols"),
+        hb_bracket_bytes(fz_locale_symbols())));
+}
+
+fn hb_main_part2b(corpus: &Vec<Str>, searches: &Vec<Str>) {
+    let encode_cps: Vec<i64> = Vec::new();
+    encode_cps.push(0); encode_cps.push(1); encode_cps.push(31);
+    encode_cps.push(32); encode_cps.push(65); encode_cps.push(127);
+    encode_cps.push(128); encode_cps.push(255); encode_cps.push(256);
+    encode_cps.push(2047); encode_cps.push(2048); encode_cps.push(4095);
+    encode_cps.push(65535); encode_cps.push(65536);
+    encode_cps.push(131072); encode_cps.push(1114111);
+    encode_cps.push(55296); encode_cps.push(57343);
+    encode_cps.push(65533); encode_cps.push(65536);
+    encode_cps.push(128512);
+    let ec: i64 = 0;
+    while ec < len(encode_cps) {
+        hb_line(hb_parts3(hb_lit("encode"), hb_i64s(encode_cps[ec]),
+            hb_bracket_bytes(fz_encode_cp(encode_cps[ec]))));
+        ec = ec + 1;
+    }
+    // utf16_units cases: (list encoded as parallel vecs via pushes)
+    let utf16_cases: Vec<Vec<i64>> = Vec::new();
+    let case0: Vec<i64> = Vec::new(); utf16_cases.push(case0);
+    let case1: Vec<i64> = Vec::new(); case1.push(97); utf16_cases.push(case1);
+    let case2: Vec<i64> = Vec::new(); case2.push(65535); utf16_cases.push(case2);
+    let case3: Vec<i64> = Vec::new(); case3.push(65536); utf16_cases.push(case3);
+    let case4: Vec<i64> = Vec::new(); case4.push(1114111); utf16_cases.push(case4);
+    let case5: Vec<i64> = Vec::new();
+    case5.push(97); case5.push(128512); case5.push(98);
+    utf16_cases.push(case5);
+    let case6: Vec<i64> = Vec::new();
+    case6.push(55296); case6.push(56320); utf16_cases.push(case6);
+    let case7: Vec<i64> = Vec::new();
+    case7.push(0); case7.push(0); case7.push(0); utf16_cases.push(case7);
+    let uc: i64 = 0;
+    while uc < len(utf16_cases) {
+        let units: Vec<i64> = fz_utf16_units(&utf16_cases[uc]);
+        hb_line(hb_parts4(hb_lit("utf16"),
+            hb_bracket_i64s(&utf16_cases[uc]), hb_lit("->"),
+            hb_bracket_i64s(&units)));
+        uc = uc + 1;
+    }
+    // find_sub cases
+    hb_find_sub_cases();
+}
+
+fn hb_main_part2(corpus: &Vec<Str>, searches: &Vec<Str>) {
+    hb_main_part2a(corpus, searches);
+    hb_main_part2b(corpus, searches);
+}
+
+fn hb_main_part3(corpus: &Vec<Str>, searches: &Vec<Str>) {
+    // normalize / denormalize
+    let values: Vec<u64> = Vec::new();
+    values.push(fz_bits(0.0)); values.push(fz_bits(-0.0));
+    values.push(fz_bits(1.0)); values.push(fz_bits(0.5));
+    values.push(fz_bits(0.25)); values.push(fz_bits(0.1));
+    values.push(fz_bits(0.9)); values.push(fz_bits(0.99));
+    values.push(fz_bits(0.999)); values.push(fz_bits(0.001));
+    values.push(fz_bits(1e-9)); values.push(fz_bits(2.0));
+    values.push(fz_bits(100.0)); values.push(fz_bits(-0.5));
+    values.push(fz_bits(-1.0)); values.push(fz_bits(-2.5));
+    values.push(fz_bits(-10.0)); values.push(fz_bits(-100.0));
+    values.push(fz_bits(-1000.0)); values.push(fz_bits(-12345.678));
+    values.push(fz_bits(-1e6)); values.push(fz_bits(-1e100));
+    values.push(fz_bits(1.0 / 0.0)); values.push(fz_neg_bits());
+    values.push(fz_bits(0.0 / 0.0)); values.push(fz_bits(0.04307));
+    values.push(fz_bits(1.0 / 0.04307));
+    values.push(1);
+    values.push(fz_bits(1.7976931348623157e308));
+    let vi: i64 = 0;
+    while vi < len(values) {
+        let v: f64 = fz_from_bits(values[vi]);
+        hb_line(hb_parts5(hb_lit("norm"), hb_i64s(vi), hb_bits(v),
+            hb_lit("->"), hb_bits_norm(fz_normalize(v))));
+        hb_line(hb_parts5(hb_lit("denorm"), hb_i64s(vi), hb_bits(v),
+            hb_lit("->"), hb_bits_norm(fz_denormalize(v))));
+        hb_line(hb_parts3(hb_lit("roundtrip"), hb_i64s(vi),
+            hb_bits_norm(fz_denormalize(fz_normalize(v)))));
+        vi = vi + 1;
+    }
+    let nk: i64 = 0;
+    while nk <= 2000 {
+        hb_line(hb_parts3(hb_lit("norm_int"), hb_i64s(nk),
+            hb_bits_norm(fz_normalize((0 - nk) as f64))));
+        nk = nk + 1;
+    }
+    let dk: i64 = 1;
+    while dk <= 999 {
+        let pv: f64 = (dk as f64) / 1000.0;
+        hb_line(hb_parts4(hb_lit("denorm_sweep"), hb_i64s(dk),
+            hb_bits_norm(fz_denormalize(pv)),
+            hb_bits_norm(fz_normalize(fz_denormalize(pv)))));
+        dk = dk + 1;
+    }
+    // single_score searches x corpus
+    let si: i64 = 0;
+    while si < len(searches) {
+        let ti: i64 = 0;
+        while ti < len(corpus) {
+            let result: FzFloatOpt = fz_single_score(searches[si], corpus[ti]);
+            let rendered: Str = hb_lit("none");
+            if result.has {
+                rendered = hb_cat(hb_lit("some "), hb_bits_norm_u64(result.bits));
+            };
+            hb_line(hb_parts4(hb_lit("single_score"), hb_i64s(si),
+                hb_i64s(ti), rendered));
+            ti = ti + 1;
+        }
+        si = si + 1;
+    }
+    // single direct first 40 x first 60
+    let si2: i64 = 0;
+    while si2 < 40 {
+        let search: FzSearch = fz_prepare_search(searches[si2]);
+        let ti2: i64 = 0;
+        while ti2 < 60 {
+            let target: FzPrepared = fz_prepare(corpus[ti2]);
+            let result: FzSingle = fz_single(&search.lower, &target.lower,
+                &target.next);
+            hb_line(hb_parts4(hb_lit("single"), hb_i64s(si2), hb_i64s(ti2),
+                hb_render_single(&result)));
+            ti2 = ti2 + 1;
+        }
+        si2 = si2 + 1;
+    }
+}
+
+fn hb_main_part4(corpus: &Vec<Str>, searches: &Vec<Str>) {
+    hb_single_raw_cases();
+    hb_spaces_cases(&corpus);
+    hb_heap_cases();
+    // locale pairs
+    let li: i64 = 0;
+    while li < len(corpus) {
+        let lj: i64 = 0;
+        while lj < len(corpus) {
+            hb_line(hb_parts5(hb_lit("locale"), hb_i64s(li), hb_i64s(lj),
+                hb_i64s(fz_locale_compare(corpus[li], corpus[lj])),
+                hb_i64s(fz_locale_compare_base(corpus[li], corpus[lj]))));
+            lj = lj + 1;
+        }
+        li = li + 1;
+    }
+    hb_sort_cases(&corpus);
+    // compare_lists direct equivalents
+    let cl1: Vec<i64> = Vec::new(); cl1.push(1); cl1.push(2);
+    let cl2: Vec<i64> = Vec::new(); cl2.push(1); cl2.push(3);
+    let cl3: Vec<i64> = Vec::new(); cl3.push(1);
+    let cl4: Vec<i64> = Vec::new(); cl4.push(1); cl4.push(0);
+    let cl5: Vec<i64> = Vec::new();
+    let cl6: Vec<i64> = Vec::new(); cl6.push(0); cl6.push(1);
+    let cl7: Vec<i64> = Vec::new(); cl7.push(0); cl7.push(0);
+    let p: Vec<Str> = Vec::new();
+    p.push(hb_lit("compare_lists"));
+    p.push(hb_i64s(hb_compare_i64_lists(&cl1, &cl2)));
+    p.push(hb_i64s(hb_compare_i64_lists(&cl3, &cl4)));
+    p.push(hb_i64s(hb_compare_i64_lists(&cl5, &cl5)));
+    p.push(hb_i64s(hb_compare_i64_lists(&cl6, &cl7)));
+    hb_line(p);
+    hb_go_cases(&corpus);
+    str_println(hb_lit("done"));
+}
+
+fn main() -> i64 {
+    let corpus: Vec<Str> = hb_corpus();
+    let searches: Vec<Str> = hb_searches();
+    hb_main_part1(&corpus, &searches);
+    hb_main_part2(&corpus, &searches);
+    hb_main_part3(&corpus, &searches);
+    hb_main_part4(&corpus, &searches);
+    return 0;
+}
+fn hb_compare_i64_lists(a: &Vec<i64>, b: &Vec<i64>) -> i64 {
+    let i: i64 = 0;
+    while i < len(a) && i < len(b) {
+        let c: i64 = fz_compare_i64(a[i], b[i]);
+        if c != 0 { return c; };
+        i = i + 1;
+    }
+    if len(a) < len(b) { return -1; };
+    if len(a) > len(b) { return 1; };
+    return 0;
+}
+
+fn hb_render_single(result: &FzSingle) -> Str {
+    if !result.has { return hb_lit("none"); };
+    let out: Str = hb_lit("some ");
+    out = hb_cat(out, hb_bits_u64(result.score_bits));
+    out = hb_cat(out, hb_lit(" "));
+    out = hb_cat(out, hb_bracket_i64s(&result.indexes));
+    return out;
+}
+
+fn hb_find_sub_one(idx: i64, haystack: Vec<i64>, needle: Vec<i64>,
+                   from: i64) {
+    let result: FzIntOpt = fz_find_sub(&haystack, &needle, from);
+    let rendered: Str = hb_lit("none");
+    if result.has {
+        rendered = hb_cat(hb_lit("some "), hb_i64s(result.value));
+    };
+    hb_line(hb_parts3(hb_lit("find_sub"), hb_i64s(idx), rendered));
+}
+
+fn hb_vec3(a: i64, b: i64, c: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c);
+    return v;
+}
+
+fn hb_vec2(a: i64, b: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b);
+    return v;
+}
+
+fn hb_vec1(a: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn hb_vec0() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    return v;
+}
+
+fn hb_vec6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c); v.push(d); v.push(e); v.push(f);
+    return v;
+}
+
+fn hb_find_sub_cases() {
+    hb_find_sub_one(0, hb_vec6(97, 98, 99, 97, 98, 99), hb_vec2(98, 99), 0);
+    hb_find_sub_one(1, hb_vec6(97, 98, 99, 97, 98, 99), hb_vec2(98, 99), 2);
+    hb_find_sub_one(2, hb_vec3(97, 98, 99), hb_vec0(), 0);
+    hb_find_sub_one(3, hb_vec3(97, 98, 99), hb_vec0(), 5);
+    hb_find_sub_one(4, hb_vec3(97, 98, 99), hb_vec0(), 3);
+    hb_find_sub_one(5, hb_vec0(), hb_vec1(97), 0);
+    hb_find_sub_one(6, hb_vec1(97), hb_vec2(97, 98), 0);
+    hb_find_sub_one(7, hb_vec3(97, 98, 99), hb_vec1(99), 3);
+    hb_find_sub_one(8, hb_vec3(97, 98, 99), hb_vec1(97), 1);
+    hb_find_sub_one(9, hb_vec3(0, 0, 0), hb_vec2(0, 0), 1);
+}
+
+fn hb_single_raw_one(idx: i64, search: Vec<i64>, codes: Vec<i64>,
+                     next: Vec<i64>) {
+    let result: FzSingle = fz_single(&search, &codes, &next);
+    hb_line(hb_parts3(hb_lit("single_raw"), hb_i64s(idx),
+        hb_render_single(&result)));
+}
+
+fn hb_single_raw_cases() {
+    hb_single_raw_one(0, hb_vec2(97, 98), hb_vec3(97, 120, 98),
+        hb_vec3(3, 3, 3));
+    hb_single_raw_one(1, hb_vec2(97, 98), hb_vec3(120, 97, 98),
+        hb_vec3(1, 3, 3));
+    hb_single_raw_one(2, hb_vec1(97), hb_vec1(97), hb_vec1(1));
+    hb_single_raw_one(3, hb_vec1(97), hb_vec2(98, 97), hb_vec2(2, 2));
+    hb_single_raw_one(4, hb_vec0(), hb_vec1(97), hb_vec1(1));
+    hb_single_raw_one(5, hb_vec1(97), hb_vec0(), hb_vec0());
+    let search6: Vec<i64> = Vec::new();
+    search6.push(97); search6.push(97); search6.push(97); search6.push(98);
+    let codes6: Vec<i64> = Vec::new();
+    let next6: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 40 { codes6.push(97); next6.push(i + 1); i = i + 1; }
+    hb_single_raw_one(6, search6, codes6, next6);
+    let codes7: Vec<i64> = Vec::new();
+    codes7.push(120); codes7.push(97); codes7.push(98); codes7.push(99);
+    codes7.push(32); codes7.push(97); codes7.push(98); codes7.push(99);
+    let next7: Vec<i64> = Vec::new();
+    next7.push(1); next7.push(5); next7.push(5); next7.push(5);
+    next7.push(5); next7.push(8); next7.push(8); next7.push(8);
+    hb_single_raw_one(7, hb_vec3(97, 98, 99), codes7, next7);
+    let codes8: Vec<i64> = Vec::new();
+    let next8: Vec<i64> = Vec::new();
+    let j: i64 = 0;
+    while j < 60 {
+        if j % 2 == 0 { codes8.push(97); } else { codes8.push(120); };
+        next8.push(j + 1);
+        j = j + 1;
+    }
+    hb_single_raw_one(8, hb_vec2(97, 98), codes8, next8);
+}
+
+fn hb_spaces_cases(corpus: &Vec<Str>) {
+    let space_searches: Vec<Str> = Vec::new();
+    space_searches.push(fz_s("foo bar")); space_searches.push(fz_s("bar foo"));
+    space_searches.push(fz_s("a b c")); space_searches.push(fz_s("quick fox"));
+    space_searches.push(fz_s("foo foo")); space_searches.push(fz_s("over lazy"));
+    space_searches.push(fz_s("a a")); space_searches.push(fz_s("ab ab"));
+    space_searches.push(fz_s("the fox")); space_searches.push(fz_s("h w"));
+    let si: i64 = 0;
+    while si < len(space_searches) {
+        let search: FzSearch = fz_prepare_search(space_searches[si]);
+        let ti: i64 = 0;
+        while ti < len(corpus) {
+            let target: FzPrepared = fz_prepare(corpus[ti]);
+            let pm: i64 = 0;
+            while pm < 2 {
+                let partial_match: bool = pm == 1;
+                let partial: Vec<u64> = Vec::new();
+                let j: i64 = 0;
+                while j < len(search.spaces) {
+                    partial.push(fz_bits(0.25 + (j as f64)));
+                    j = j + 1;
+                }
+                let out: FzAlgoOut = fz_spaces(&search, &target,
+                    partial_match, partial);
+                let rendered: Str = hb_lit("none");
+                if out.has {
+                    rendered = hb_cat(hb_lit("some "),
+                        hb_bits_u64(out.score_bits));
+                };
+                let p: Vec<Str> = Vec::new();
+                p.push(hb_lit("spaces")); p.push(hb_i64s(si));
+                p.push(hb_i64s(ti)); p.push(hb_bool01(partial_match));
+                p.push(rendered); p.push(hb_lit("partial"));
+                p.push(hb_partial_bits(&out.partial));
+                hb_line(p);
+                pm = pm + 1;
+            }
+            let allow_i: i64 = 0;
+            while allow_i < 2 {
+                let allow_spaces: bool = allow_i == 1;
+                let pm2: i64 = 0;
+                while pm2 < 2 {
+                    let partial_match: bool = pm2 == 1;
+                    let partial: Vec<u64> = Vec::new();
+                    let j: i64 = 0;
+                    while j < len(search.spaces) {
+                        partial.push(fz_bits(-7.5));
+                        j = j + 1;
+                    }
+                    let out: FzAlgoOut = fz_algorithm(&search, &target,
+                        allow_spaces, partial_match, partial);
+                    let rendered: Str = hb_lit("none");
+                    if out.has {
+                        rendered = hb_cat(hb_lit("some "),
+                            hb_bits_u64(out.score_bits));
+                    };
+                    let p: Vec<Str> = Vec::new();
+                    p.push(hb_lit("algorithm")); p.push(hb_i64s(si));
+                    p.push(hb_i64s(ti)); p.push(hb_bool01(allow_spaces));
+                    p.push(hb_bool01(partial_match)); p.push(rendered);
+                    p.push(hb_lit("partial"));
+                    p.push(hb_partial_bits(&out.partial));
+                    hb_line(p);
+                    pm2 = pm2 + 1;
+                }
+                allow_i = allow_i + 1;
+            }
+            ti = ti + 1;
+        }
+        si = si + 1;
+    }
+}
+
+fn hb_heap_cases() {
+    let heap: FzHeap = fz_heap_create();
+    hb_heap_dump(hb_lit("create"), &heap);
+    let polled: FzHeapPoll = fz_heap_poll(heap);
+    heap = polled.heap;
+    let rendered: Str = hb_lit("none");
+    if polled.has { rendered = hb_lit("some"); };
+    hb_line(hb_parts3(hb_lit("heap"), hb_lit("poll-empty"), rendered));
+    let i: i64 = 0;
+    while i < 50 {
+        let score: f64 = (((i * 37) % 23) as f64) - 11.0;
+        heap = fz_heap_add(heap, fz_bits(score), i);
+        if i % 7 == 3 {
+            let p2: FzHeapPoll = fz_heap_poll(heap);
+            heap = p2.heap;
+            if p2.has {
+                hb_line(hb_parts5(hb_lit("heap"), hb_lit("poll"),
+                    hb_i64s(i), hb_bits_u64(p2.score_bits),
+                    hb_i64s(p2.index)));
+            } else {
+                hb_line(hb_parts4(hb_lit("heap"), hb_lit("poll"),
+                    hb_i64s(i), hb_lit("none")));
+            };
+        };
+        if i % 10 == 9 {
+            hb_heap_dump(hb_tag("after", i), &heap);
+        };
+        i = i + 1;
+    }
+    hb_heap_dump(hb_lit("filled"), &heap);
+    let draining: bool = true;
+    while draining {
+        let p3: FzHeapPoll = fz_heap_poll(heap);
+        heap = p3.heap;
+        if p3.has {
+            let p: Vec<Str> = Vec::new();
+            p.push(hb_lit("heap")); p.push(hb_lit("drain"));
+            p.push(hb_bits_u64(p3.score_bits)); p.push(hb_i64s(p3.index));
+            p.push(hb_lit("len")); p.push(hb_i64s(heap.len));
+            hb_line(p);
+        } else {
+            hb_line(hb_parts3(hb_lit("heap"), hb_lit("drain"), hb_lit("none")));
+            draining = false;
+        };
+    }
+    hb_heap_dump(hb_lit("drained"), &heap);
+    let heap2: FzHeap = fz_heap_create();
+    let tie_scores: Vec<u64> = Vec::new();
+    tie_scores.push(fz_bits(5.0)); tie_scores.push(fz_bits(5.0));
+    tie_scores.push(fz_bits(5.0)); tie_scores.push(fz_bits(1.0));
+    tie_scores.push(fz_bits(9.0)); tie_scores.push(fz_bits(5.0));
+    tie_scores.push(fz_bits(1.0)); tie_scores.push(fz_bits(9.0));
+    tie_scores.push(fz_bits(5.0));
+    let t: i64 = 0;
+    while t < len(tie_scores) {
+        heap2 = fz_heap_add(heap2, tie_scores[t], t);
+        t = t + 1;
+    }
+    hb_heap_dump(hb_lit("ties"), &heap2);
+    heap2.scores[0] = fz_bits(7.0);
+    heap2.indexes[0] = 99;
+    heap2 = fz_heap_sift(heap2);
+    hb_heap_dump(hb_lit("sifted"), &heap2);
+    heap2.scores[0] = fz_bits(-100.0);
+    heap2.indexes[0] = 98;
+    heap2 = fz_heap_sift(heap2);
+    hb_heap_dump(hb_lit("sifted2"), &heap2);
+}
+
+fn hb_sort_cases(corpus: &Vec<Str>) {
+    let order: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(corpus) { order.push(i); i = i + 1; }
+    // stable insertion sort by locale_compare
+    let a: i64 = 1;
+    while a < len(order) {
+        let key: i64 = order[a];
+        let b: i64 = a - 1;
+        while b >= 0 && fz_locale_compare(corpus[order[b]], corpus[key]) > 0 {
+            order[b + 1] = order[b];
+            b = b - 1;
+        }
+        order[b + 1] = key;
+        a = a + 1;
+    }
+    hb_line(hb_parts2(hb_lit("locale_sort"), hb_join_i64s(&order)));
+    let order2: Vec<i64> = Vec::new();
+    let i2: i64 = 0;
+    while i2 < len(corpus) { order2.push(i2); i2 = i2 + 1; }
+    let a2: i64 = 1;
+    while a2 < len(order2) {
+        let key: i64 = order2[a2];
+        let b: i64 = a2 - 1;
+        while b >= 0
+            && fz_locale_compare_base(corpus[order2[b]], corpus[key]) > 0 {
+            order2[b + 1] = order2[b];
+            b = b - 1;
+        }
+        order2[b + 1] = key;
+        a2 = a2 + 1;
+    }
+    hb_line(hb_parts2(hb_lit("locale_sort_base"), hb_join_i64s(&order2)));
+}
+
+fn hb_keysets_a(corpus: &Vec<Str>) -> Vec<Vec<FzKeyOpt>> {
+    let keysets_a: Vec<Vec<FzKeyOpt>> = Vec::new();
+    let i: i64 = 0;
+    while i < 40 { keysets_a.push(hb_key1(corpus[i])); i = i + 1; }
+    return keysets_a;
+}
+
+fn hb_keysets_b(corpus: &Vec<Str>) -> Vec<Vec<FzKeyOpt>> {
+    let keysets_b: Vec<Vec<FzKeyOpt>> = Vec::new();
+    let i2: i64 = 0;
+    while i2 < 20 {
+        let ks: Vec<FzKeyOpt> = Vec::new();
+        ks.push(fz_key(corpus[i2]));
+        ks.push(fz_no_key());
+        ks.push(fz_key(corpus[i2 + 20]));
+        ks.push(fz_key(fz_s("")));
+        keysets_b.push(ks);
+        i2 = i2 + 1;
+    }
+    return keysets_b;
+}
+
+fn hb_keysets_c(corpus: &Vec<Str>) -> Vec<Vec<FzKeyOpt>> {
+    let keysets_c: Vec<Vec<FzKeyOpt>> = Vec::new();
+    let empty_ks: Vec<FzKeyOpt> = Vec::new();
+    keysets_c.push(empty_ks);
+    let ks1: Vec<FzKeyOpt> = Vec::new(); ks1.push(fz_no_key());
+    keysets_c.push(ks1);
+    keysets_c.push(hb_key1(fz_s("")));
+    let ks3: Vec<FzKeyOpt> = Vec::new();
+    ks3.push(fz_no_key()); ks3.push(fz_no_key());
+    keysets_c.push(ks3);
+    keysets_c.push(hb_key1(fz_s("abc")));
+    let ks5: Vec<FzKeyOpt> = Vec::new();
+    ks5.push(fz_key(fz_s(""))); ks5.push(fz_key(fz_s("abc")));
+    keysets_c.push(ks5);
+    let ks6: Vec<FzKeyOpt> = Vec::new();
+    ks6.push(fz_no_key()); ks6.push(fz_key(fz_s("xyz")));
+    keysets_c.push(ks6);
+    let empty_ks2: Vec<FzKeyOpt> = Vec::new();
+    keysets_c.push(empty_ks2);
+    keysets_c.push(hb_key1(fz_s("foo bar")));
+    let ks9: Vec<FzKeyOpt> = Vec::new();
+    ks9.push(fz_key(fz_s("a"))); ks9.push(fz_key(fz_s("b")));
+    ks9.push(fz_key(fz_s("c")));
+    keysets_c.push(ks9);
+    return keysets_c;
+}
+
+fn hb_keysets_d(corpus: &Vec<Str>) -> Vec<Vec<FzKeyOpt>> {
+    let keysets_d: Vec<Vec<FzKeyOpt>> = Vec::new();
+    let i3: i64 = 0;
+    while i3 < 60 {
+        let ks: Vec<FzKeyOpt> = Vec::new();
+        ks.push(fz_key(hb_cat(hb_cat(hb_lit("file"), hb_i64s(i3 % 17)),
+            hb_lit(".txt"))));
+        ks.push(fz_key(hb_cat(hb_lit("dir"), hb_i64s(i3 % 5))));
+        keysets_d.push(ks);
+        i3 = i3 + 1;
+    }
+    return keysets_d;
+}
+
+fn hb_keysets_e(corpus: &Vec<Str>) -> Vec<Vec<FzKeyOpt>> {
+    let keysets_e: Vec<Vec<FzKeyOpt>> = Vec::new();
+    let e_texts: Vec<Str> = Vec::new();
+    e_texts.push(fz_s("foo bar")); e_texts.push(fz_s("bar foo"));
+    e_texts.push(fz_s("foo baz bar")); e_texts.push(fz_s("quick brown fox"));
+    e_texts.push(fz_s("the lazy dog")); e_texts.push(fz_s("hello world"));
+    e_texts.push(fz_s("world hello")); e_texts.push(fz_s("a b c"));
+    e_texts.push(fz_s("c b a")); e_texts.push(fz_s("foo foo foo"));
+    e_texts.push(fz_s("over the lazy")); e_texts.push(fz_s("brown fox jumps"));
+    let i4: i64 = 0;
+    while i4 < len(e_texts) {
+        keysets_e.push(hb_key1(e_texts[i4]));
+        i4 = i4 + 1;
+    }
+    return keysets_e;
+}
+
+fn hb_go_cases(corpus: &Vec<Str>) {
+    let keysets_a: Vec<Vec<FzKeyOpt>> = hb_keysets_a(corpus);
+    let keysets_b: Vec<Vec<FzKeyOpt>> = hb_keysets_b(corpus);
+    let keysets_c: Vec<Vec<FzKeyOpt>> = hb_keysets_c(corpus);
+    let keysets_d: Vec<Vec<FzKeyOpt>> = hb_keysets_d(corpus);
+    let keysets_e: Vec<Vec<FzKeyOpt>> = hb_keysets_e(corpus);
+    let go_searches: Vec<Str> = Vec::new();
+    go_searches.push(fz_s("abc")); go_searches.push(fz_s("foo"));
+    go_searches.push(fz_s("foo bar")); go_searches.push(fz_s("bar"));
+    go_searches.push(fz_s("test")); go_searches.push(fz_s("a"));
+    go_searches.push(fz_s("")); go_searches.push(fz_s("xyz"));
+    go_searches.push(fz_s("hello")); go_searches.push(fz_s("file"));
+    go_searches.push(fz_s("index")); go_searches.push(fz_s("quick fox"));
+    go_searches.push(fz_s("the")); go_searches.push(fz_s("e"));
+    let thresholds: Vec<u64> = Vec::new();
+    thresholds.push(fz_bits(0.0)); thresholds.push(fz_bits(0.5));
+    thresholds.push(fz_bits(0.9)); thresholds.push(fz_bits(1.0));
+    thresholds.push(fz_bits(2.0)); thresholds.push(fz_bits(-1.0));
+    thresholds.push(fz_bits(0.0 / 0.0)); thresholds.push(fz_bits(1.0 / 0.0));
+    thresholds.push(fz_bits(0.99)); thresholds.push(fz_bits(1e-9));
+    let limits: Vec<i64> = Vec::new();
+    limits.push(0); limits.push(1); limits.push(2); limits.push(3);
+    limits.push(5); limits.push(10); limits.push(-1);
+    limits.push(4611686018427387903); limits.push(100);
+    let params: Vec<u64> = Vec::new();
+    params.push(fz_bits(0.0)); params.push(fz_bits(0.5));
+    params.push(fz_bits(2.0)); params.push(fz_bits(-1.0));
+    params.push(fz_bits(1.0)); params.push(fz_bits(0.0 / 0.0));
+    params.push(fz_bits(1.0 / 0.0)); params.push(fz_bits(0.25));
+    let set_labels: Vec<Str> = Vec::new();
+    set_labels.push(fz_s("a")); set_labels.push(fz_s("b"));
+    set_labels.push(fz_s("c")); set_labels.push(fz_s("d"));
+    set_labels.push(fz_s("e"));
+    let set_i: i64 = 0;
+    while set_i < 5 {
+        let search_i: i64 = 0;
+        while search_i < len(go_searches) {
+            let n: i64 = set_i * 14 + search_i;
+            let label: Str = hb_cat(hb_cat(set_labels[set_i], hb_lit("-")),
+                hb_i64s(search_i));
+            let threshold: f64 = fz_from_bits(thresholds[n % len(thresholds)]);
+            let limit: i64 = limits[(n / 3) % len(limits)];
+            let kind: i64 = n % 12;
+            let param: f64 = fz_from_bits(params[(n / 5) % len(params)]);
+            if set_i == 0 {
+                hb_run_go(label, &keysets_a, go_searches[search_i],
+                    threshold, limit, kind, param);
+            } else if set_i == 1 {
+                hb_run_go(label, &keysets_b, go_searches[search_i],
+                    threshold, limit, kind, param);
+            } else if set_i == 2 {
+                hb_run_go(label, &keysets_c, go_searches[search_i],
+                    threshold, limit, kind, param);
+            } else if set_i == 3 {
+                hb_run_go(label, &keysets_d, go_searches[search_i],
+                    threshold, limit, kind, param);
+            } else {
+                hb_run_go(label, &keysets_e, go_searches[search_i],
+                    threshold, limit, kind, param);
+            };
+            search_i = search_i + 1;
+        }
+        set_i = set_i + 1;
+    }
+    let default_result: FzGoResult = fz_go_default(&keysets_a, 0,
+        fz_bits(0.0), fz_s("abc"));
+    let p: Vec<Str> = Vec::new();
+    p.push(hb_lit("go")); p.push(hb_lit("default")); p.push(hb_lit("->"));
+    p.push(hb_bracket_i64s(&default_result.indexes));
+    p.push(hb_lit("calls")); p.push(hb_i64s(len(default_result.calls)));
+    hb_line(p);
+    let empty_sets: Vec<Vec<FzKeyOpt>> = Vec::new();
+    hb_run_go(hb_lit("edge-empty-targets"), &empty_sets, fz_s("abc"),
+        0.0, 10, 0, 0.0);
+    hb_run_go(hb_lit("edge-empty-search"), &keysets_a, fz_s(""),
+        0.0, 10, 0, 0.0);
+    hb_run_go(hb_lit("edge-space-search"), &keysets_e, fz_s("foo bar"),
+        0.0, 2, 0, 0.0);
+    hb_run_go(hb_lit("edge-space-dup"), &keysets_e, fz_s("foo foo"),
+        0.0, 10, 2, 0.0);
+    hb_run_go(hb_lit("edge-threshold-exact"), &keysets_c, fz_s("abc"),
+        1.0, 10, 0, 0.0);
+    hb_run_go(hb_lit("edge-limit1-ties"), &keysets_d, fz_s("file"),
+        0.0, 1, 0, 0.0);
+    hb_run_go(hb_lit("edge-limit3-ties"), &keysets_d, fz_s("file"),
+        0.0, 3, 0, 0.0);
+    hb_run_go(hb_lit("edge-kind7-inf"), &keysets_c, fz_s("abc"),
+        0.0, 10, 7, 1.0 / 0.0);
+    hb_run_go(hb_lit("edge-kind7-neg"), &keysets_c, fz_s("abc"),
+        0.0, 10, 7, -0.5);
+    hb_run_go(hb_lit("edge-kind3-zero"), &keysets_a, fz_s("abc"),
+        0.0, 10, 3, 0.0);
+}
