@@ -3743,3 +3743,72 @@ rounding goes through jsone_parse_number_bits, whose
 long-mantissa rounding is approximate. int_of_string_opt
 (63-bit) and Int64.of_string_opt mirror the OCaml literal
 grammars (sign, 0x/0o/0b prefixes, underscores, overflow).
+## G222. Host blob read injected as path-entry facts (AE2 media_lowering)
+
+read_file_base64 / attachment_paths host surface is modeled
+by injection: MlPathEntry carries hash, path and an optional
+data payload (has_data=false models a failed/missing read);
+the port base64-encodes the injected bytes exactly as
+read_file_base64 does. Real filesystem reads, permissions,
+races and directory-as-file errors are not modeled. The
+oracle reads a real blob file under $ML_BLOB_DIR; the harness
+injects the same bytes as a fact.
+
+## G223. Message/assistant projection (AE2 media_lowering)
+
+MlMessage is a projection carrying only the fields
+media_lowering reads or rewrites (kind, text, files, skills,
+assistant tool content kind/state/content). User agents/base,
+assistant identity/agent/model/native/cost/tokens/error/retry/
+times and tool input/metadata/error payloads are not carried;
+the differential prints the same projection on both sides, so
+pass-through of those uncarried fields is not differentially
+covered.
+
+## G224. Ai_core.Media local mirror scope (AE2 media_lowering)
+
+Only the Ai_core.Media / Content_part surface media_lowering
+uses is mirrored locally (constructors, of_source media-type
+resolution, inline, parse_data_url, from_tool_file, base64
+encode). Media JSON codecs, make, image, kind/expires and
+local-file rejection paths are not ported in this crate; the
+oracle ai_core.ml is a verbatim extract of those definitions,
+not the full module. Provider_bedrock is likewise mirrored
+only for sha256_raw.
+
+## G225. OCaml exceptions modeled as status values (AE2 media_lowering)
+
+Raised OCaml exceptions are represented as status/kind values
+rather than raised: Pdf parse/int-conversion failures, RC4
+empty-key Division_by_zero, negative Length and exponent
+indirect-reference raises in needs_password (status 2), and
+the unsupported_media / unsupported_parts / unsupported_tool /
+unsupported_history raise paths (kind/status 2, output may be
+partial on raise, matching the original's partial mutation).
+
+## G226. Float parsing exactness (AE2 media_lowering)
+
+The local float_of_string_opt implements the observed OCaml
+token grammar (underscores, inf/infinity/nan, hex floats,
+fraction/exponent forms) and int_of_string_opt the observed
+base-prefix/underscore/63-bit-range rules, and int_of_float
+the observed truncation/wrap behavior. Decimal/hex float
+conversion uses f64 accumulation and scaling, so adversarial
+exact rounding at extreme magnitudes or subnormals, and NaN
+payload/sign canonicalization through f64 bits, may differ
+from OCaml; the differential does not rely on NaN payload
+identity.
+
+## G227. PDF parser recursion depth (AE2 media_lowering)
+
+Dict/array parsing in the port is recursive (split into
+dict/hex/array/token helpers for the fn-size guard) rather
+than an iterative frame stack; the differential covers
+nesting depth 40. Extremely deep nesting may hit native
+stack limits at a different depth than OCaml.
+
+## G228. mime_to_modality covered indirectly (AE2 media_lowering)
+
+mime_to_modality has no direct differential cases; it is
+exercised indirectly through the unsupported_media matrix
+(text/zip/image/audio/video/pdf and capability/API gates).

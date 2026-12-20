@@ -1,0 +1,3224 @@
+// Media_lowering -- SLA port of lib/media_lowering.ml (media part
+// lowering into provider requests: FileAttachment decoding,
+// to-llm-message attachment content, pdf.ts needsPassword, and
+// unsupportedParts over parts / tool content / session history).
+// Behavior-equivalent: same accept/drop decisions, same label and
+// error texts, same dedup, same PDF password verdicts (including
+// the OCaml exception paths, reported as a raise status).
+//
+// Representation mappings (behavior identical, see GAPS.md):
+//   - OCaml string -> Str (str_util); string list -> Vec<Str>;
+//     Message.json -> Json (message crate); Mime.* -> mime crate
+//     (essence, audio_video membership, base64 decode/validate,
+//     detect_media_from_base64, extensions/aliases lookups).
+//   - Ai_core.Media.asset -> MlAsset { kind, data, provider,
+//     has_src_media_type/src_media_type, has_expires/expires_bits,
+//     media_type } with kind 0=Bytes 1=Base64 2=Url 3=Ref; data
+//     holds the bytes / base64 / url / id payload. The Media
+//     constructors used here (bytes/base64/url/ref_,
+//     parse_data_url, from_tool_file, base64_encode, inline) are
+//     mirrored locally. Ai_core.Content_part.t -> MlPart
+//     { is_media, text, asset, has_filename/filename,
+//     has_native/native }.
+//   - attachment -> MlAttachment with has_<field>/<field> pairs
+//     for the option fields. attachment_paths -> Vec<MlPathEntry>
+//     { hash, path, has_data, data }: read_file_base64's host
+//     file read is injected as the entry's data fact (has_data
+//     false = the read failed / file missing), and the port
+//     base64-encodes it exactly as the original does.
+//   - Message.t -> MlMessage projection { kind, text, has_files/
+//     files, has_skills/skills, content }: only the fields this
+//     module reads or rewrites (user text/files/skills, assistant
+//     tool content); identity/base/agent/model fields are not
+//     carried. Assistant content -> MlAssistantContent { kind,
+//     state_kind, has_content, content } where kind 1 is Tool
+//     (0 = any other content, passed through) and state_kind
+//     0=Streaming 1=Running 2=Completed 3=Error; tool input/
+//     metadata/error payloads are not carried. Tool content ->
+//     MlToolContent { is_file, text, uri, mime, has_name/name }.
+//   - Pdf.value -> MlPdfValue { kind, s, num_bits, b, entries,
+//     items, ref_num, ref_gen } (kind 0=VString 1=VNumber
+//     2=VBool 3=VBytes 4=VDict 5=VArray 6=VRef 7=VUndefined);
+//     VNumber carries the f64 bit pattern. Pdf parse /
+//     needs_password report OCaml exceptions (int_of_string
+//     Failure on a malformed indirect reference, Division_by_zero
+//     from RC4 with an empty key) as status 2 instead of raising.
+//   - Digest.string (MD5), Provider_bedrock.sha256_raw, SHA-512/
+//     SHA-384, AES-128 and RC4 are pure local implementations
+//     over Str bytes. float_of_string_opt (Pdf token numbers) is
+//     a local parser for the OCaml grammar (sign, underscores,
+//     inf/infinity/nan, hex floats, decimal exponent).
+//   - List-building entry points append into a caller-owned Vec
+//     (out parameter) so built aggregates are written at their
+//     destination index rather than push-copied through returns.
+@import "../../str_util/src/str_util.sla";
+@import "../../mime/src/mime.sla";
+@import "../../message/src/message.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+
+fn ml_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ml_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn ml_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn ml_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn ml_eq(a: Str, b: string) -> bool {
+    return str_equal(a, ml_s(b));
+}
+
+fn ml_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn ml_int_str(v: i64) -> Str {
+    if v == 0 { return ml_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Str = ml_s("0123456789");
+    let out: Str = ml_s("");
+    while n > 0 {
+        out = str_cat(ml_sub(digits, n % 10, 1), out);
+        n = n / 10;
+    }
+    if neg { return str_cat(ml_s("-"), out); };
+    return out;
+}
+
+
+// Printf %S / String.escaped quoting, with the surrounding
+// double quotes: \" \\ \n \r \t, other bytes outside 32..126 as
+// \ddd (three-digit decimal), the rest literal.
+fn ml_quote_s(s: Str) -> Str {
+    let out: Str = ml_s("\"");
+    let i: i64 = 0;
+    while i < ml_len(s) {
+        let c: i64 = ml_byte(s, i);
+        if c == 34 { out = str_cat(out, ml_s("\\\"")); }
+        else if c == 92 { out = str_cat(out, ml_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, ml_s("\\n")); }
+        else if c == 13 { out = str_cat(out, ml_s("\\r")); }
+        else if c == 9 { out = str_cat(out, ml_s("\\t")); }
+        else if c >= 32 && c <= 126 { out = str_cat(out, ml_sub(s, i, 1)); }
+        else {
+            let d: Str = ml_int_str(c);
+            if c < 10 { d = str_cat(ml_s("00"), d); }
+            else if c < 100 { d = str_cat(ml_s("0"), d); };
+            out = str_cat(out, str_cat(ml_s("\\"), d));
+        };
+        i = i + 1;
+    }
+    return str_cat(out, ml_s("\""));
+}
+
+fn ml_lower(s: Str) -> Str {
+    return mime_lowercase_ascii(s);
+}
+
+fn ml_starts(s: Str, prefix: string) -> bool {
+    let p: Str = ml_s(prefix);
+    if s.len < p.len { return false; };
+    return str_equal(ml_sub(s, 0, ml_len(p)), p);
+}
+
+fn ml_starts_str(s: Str, p: Str) -> bool {
+    if s.len < p.len { return false; };
+    return str_equal(ml_sub(s, 0, ml_len(p)), p);
+}
+
+// First index >= from where needle occurs, or -1.
+fn ml_find_sub(s: Str, needle: Str, from: i64) -> i64 {
+    let n: i64 = ml_len(s);
+    let m: i64 = ml_len(needle);
+    let i: i64 = from;
+    while i + m <= n {
+        if str_equal(ml_sub(s, i, m), needle) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ml_index_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = 0;
+    while i < ml_len(s) {
+        if ml_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ml_rindex_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = ml_len(s) - 1;
+    while i >= 0 {
+        if ml_byte(s, i) == byte { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn ml_contains_byte(s: Str, byte: i64) -> bool {
+    return ml_index_byte(s, byte) >= 0;
+}
+
+fn ml_opt_eq_str(has: bool, value: Str, lit: string) -> bool {
+    return has && ml_eq(value, lit);
+}
+
+// ---------- Ai_core.Media asset (local mirror) ----------
+
+struct MlAsset {
+    kind: i64,
+    data: Str,
+    provider: Str,
+    has_src_media_type: bool,
+    src_media_type: Str,
+    has_expires: bool,
+    expires_bits: u64,
+    media_type: Str,
+}
+
+fn ml_asset_empty() -> MlAsset {
+    return MlAsset {
+        kind: 1,
+        data: ml_s(""),
+        provider: ml_s(""),
+        has_src_media_type: false,
+        src_media_type: ml_s(""),
+        has_expires: false,
+        expires_bits: 0,
+        media_type: ml_s("application/octet-stream"),
+    };
+}
+
+// Media.of_source media_type resolution.
+fn ml_asset_finish(asset: MlAsset) -> MlAsset {
+    let out: MlAsset = asset;
+    if out.has_src_media_type {
+        out.media_type = out.src_media_type;
+    } else if out.kind == 0 {
+        match mime_detect_media_type(out.data) {
+            Some(t) => { out.media_type = t; },
+            None => { out.media_type = ml_s("application/octet-stream"); }
+        }
+    } else {
+        out.media_type = ml_s("application/octet-stream");
+    };
+    return out;
+}
+
+// Media.bytes ?media_type data
+fn ml_asset_bytes(has_media_type: bool, media_type: Str, data: Str) -> MlAsset {
+    let asset: MlAsset = ml_asset_empty();
+    asset.kind = 0;
+    asset.data = data;
+    if has_media_type {
+        asset.has_src_media_type = true;
+        asset.src_media_type = media_type;
+    } else {
+        asset.has_src_media_type = true;
+        match mime_detect_media_type(data) {
+            Some(t) => { asset.src_media_type = t; },
+            None => { asset.src_media_type = ml_s("application/octet-stream"); }
+        }
+    };
+    return ml_asset_finish(asset);
+}
+
+// Media.base64 data media_type
+fn ml_asset_base64(data: Str, media_type: Str) -> MlAsset {
+    let asset: MlAsset = ml_asset_empty();
+    asset.kind = 1;
+    asset.data = data;
+    asset.has_src_media_type = true;
+    asset.src_media_type = media_type;
+    return ml_asset_finish(asset);
+}
+
+// Media.url ?media_type ?expires_at value
+fn ml_asset_url(has_media_type: bool, media_type: Str, has_expires: bool, expires_bits: u64, value: Str) -> MlAsset {
+    let asset: MlAsset = ml_asset_empty();
+    asset.kind = 2;
+    asset.data = value;
+    asset.has_src_media_type = has_media_type;
+    asset.src_media_type = media_type;
+    asset.has_expires = has_expires;
+    asset.expires_bits = expires_bits;
+    return ml_asset_finish(asset);
+}
+
+// Media.ref_ ?media_type provider id
+fn ml_asset_ref(has_media_type: bool, media_type: Str, provider: Str, id: Str) -> MlAsset {
+    let asset: MlAsset = ml_asset_empty();
+    asset.kind = 3;
+    asset.data = id;
+    asset.provider = provider;
+    asset.has_src_media_type = has_media_type;
+    asset.src_media_type = media_type;
+    return ml_asset_finish(asset);
+}
+
+// Media.base64_encode
+fn ml_base64_encode(data: Str) -> Str {
+    let alphabet: Str = ml_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let n: i64 = ml_len(data);
+    let out: Str = ml_s("");
+    let i: i64 = 0;
+    while i < n {
+        let a: i64 = ml_byte(data, i);
+        let b: i64 = 0;
+        if i + 1 < n { b = ml_byte(data, i + 1); };
+        let c: i64 = 0;
+        if i + 2 < n { c = ml_byte(data, i + 2); };
+        out = str_cat(out, ml_sub(alphabet, a >> 2, 1));
+        out = str_cat(out, ml_sub(alphabet, ((a & 3) << 4) | (b >> 4), 1));
+        if i + 1 < n {
+            out = str_cat(out, ml_sub(alphabet, ((b & 15) << 2) | (c >> 6), 1));
+        } else {
+            out = str_cat(out, ml_s("="));
+        };
+        if i + 2 < n {
+            out = str_cat(out, ml_sub(alphabet, c & 63, 1));
+        } else {
+            out = str_cat(out, ml_s("="));
+        };
+        i = i + 3;
+    }
+    return out;
+}
+
+struct MlInline {
+    has: bool,
+    media_type: Str,
+    data: Str,
+    url: Str,
+}
+
+// Media.inline
+fn ml_media_inline(asset: &MlAsset) -> MlInline {
+    let out: MlInline = MlInline { has: false, media_type: ml_s(""), data: ml_s(""), url: ml_s("") };
+    if asset.kind == 0 || asset.kind == 1 {
+        let media_type: Str = ml_lower(asset.media_type);
+        let encoded: Str = asset.data;
+        if asset.kind == 0 { encoded = ml_base64_encode(asset.data); };
+        out.has = true;
+        out.media_type = media_type;
+        out.data = encoded;
+        out.url = str_cat(str_cat(str_cat(ml_s("data:"), media_type), ml_s(";base64,")), encoded);
+    };
+    return out;
+}
+
+// Media.parse_data_url: writes the asset into out[0] when true.
+fn ml_parse_data_url(value: Str, out: &Vec<MlAsset>) -> bool {
+    let n: i64 = ml_len(value);
+    if n < 5 || !ml_eq(ml_lower(ml_sub(value, 0, 5)), "data:") { return false; };
+    let comma: i64 = ml_index_byte(value, 44);
+    if comma < 0 { return false; };
+    let header: Str = ml_sub(value, 5, comma - 5);
+    // split header on ';'
+    let parts: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= ml_len(header) {
+        if i == ml_len(header) || ml_byte(header, i) == 59 {
+            parts.push(ml_sub(header, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    if len(parts) == 0 || ml_len(parts[0]) == 0 { return false; };
+    let has_base64: bool = false;
+    let all_nonempty: bool = true;
+    let j: i64 = 0;
+    while j < len(parts) {
+        if ml_len(parts[j]) == 0 { all_nonempty = false; };
+        if j >= 1 && ml_eq(ml_lower(parts[j]), "base64") { has_base64 = true; };
+        j = j + 1;
+    }
+    if !has_base64 || !all_nonempty { return false; };
+    out[0] = ml_asset_base64(ml_sub(value, comma + 1, n - comma - 1), parts[0]);
+    return true;
+}
+
+// Media.from_tool_file ~uri ~mime
+fn ml_from_tool_file(uri: Str, mime: Str) -> MlAsset {
+    let holder: Vec<MlAsset> = Vec::new();
+    holder.push(ml_asset_empty());
+    if ml_parse_data_url(uri, &holder) {
+        if holder[0].kind == 1 {
+            return ml_asset_base64(holder[0].data, mime);
+        };
+        return holder[0];
+    };
+    let contains_scheme: bool = ml_find_sub(uri, ml_s("://"), 0) >= 0;
+    if contains_scheme {
+        return ml_asset_url(true, mime, false, 0, uri);
+    };
+    return ml_asset_base64(uri, mime);
+}
+
+// ---------- Content part / attachment / message types ----------
+
+struct MlPart {
+    is_media: bool,
+    text: Str,
+    asset: MlAsset,
+    has_filename: bool,
+    filename: Str,
+    has_native: bool,
+    native: Json,
+}
+
+fn ml_part_empty() -> MlPart {
+    return MlPart {
+        is_media: false,
+        text: ml_s(""),
+        asset: ml_asset_empty(),
+        has_filename: false,
+        filename: ml_s(""),
+        has_native: false,
+        native: Json::Null,
+    };
+}
+
+// text_part
+fn ml_text_part(text: Str) -> MlPart {
+    let part: MlPart = ml_part_empty();
+    part.text = text;
+    return part;
+}
+
+// media_part ?filename ?native asset
+fn ml_media_part(has_filename: bool, filename: Str, has_native: bool, native: Json, asset: MlAsset) -> MlPart {
+    let part: MlPart = ml_part_empty();
+    part.is_media = true;
+    part.asset = asset;
+    part.has_filename = has_filename;
+    part.filename = filename;
+    part.has_native = has_native;
+    part.native = native;
+    return part;
+}
+
+// Slot-fill part pushes: a built MlPart (with its Json native)
+// deep-copies over the fn-size limit on push, so parts are
+// written into their destination slot field by field.
+fn ml_part_push_text(out: &Vec<MlPart>, text: Str) {
+    out.push(ml_part_empty());
+    out[len(out) - 1].text = text;
+}
+
+fn ml_part_push_copy(out: &Vec<MlPart>, part: &MlPart) {
+    out.push(ml_part_empty());
+    let i: i64 = len(out) - 1;
+    out[i].is_media = part.is_media;
+    out[i].text = part.text;
+    out[i].asset = part.asset;
+    out[i].has_filename = part.has_filename;
+    out[i].filename = part.filename;
+    out[i].has_native = part.has_native;
+    out[i].native = part.native;
+}
+
+fn ml_part_push_media(out: &Vec<MlPart>, has_filename: bool, filename: Str, has_native: bool, native: Json, asset: MlAsset) {
+    out.push(ml_part_empty());
+    let i: i64 = len(out) - 1;
+    out[i].is_media = true;
+    out[i].asset = asset;
+    out[i].has_filename = has_filename;
+    out[i].filename = filename;
+    out[i].has_native = has_native;
+    out[i].native = native;
+}
+
+struct MlAttachment {
+    data: Str,
+    mime: Str,
+    has_source_uri: bool,
+    source_uri: Str,
+    source_inline: bool,
+    has_stored_hash: bool,
+    stored_hash: Str,
+    has_name: bool,
+    name: Str,
+    has_description: bool,
+    description: Str,
+    has_mention: bool,
+    mention_text: Str,
+    has_native: bool,
+    native: Json,
+}
+
+fn ml_attachment_empty() -> MlAttachment {
+    return MlAttachment {
+        data: ml_s(""),
+        mime: ml_s(""),
+        has_source_uri: false,
+        source_uri: ml_s(""),
+        source_inline: false,
+        has_stored_hash: false,
+        stored_hash: ml_s(""),
+        has_name: false,
+        name: ml_s(""),
+        has_description: false,
+        description: ml_s(""),
+        has_mention: false,
+        mention_text: ml_s(""),
+        has_native: false,
+        native: Json::Null,
+    };
+}
+
+// attachment_paths entry; has_data/data inject the host file
+// read (read_file_base64) for the stored blob at path.
+struct MlPathEntry {
+    hash: Str,
+    path: Str,
+    has_data: bool,
+    data: Str,
+}
+
+struct MlToolContent {
+    is_file: bool,
+    text: Str,
+    uri: Str,
+    mime: Str,
+    has_name: bool,
+    name: Str,
+}
+
+fn ml_tool_content_empty() -> MlToolContent {
+    return MlToolContent {
+        is_file: false,
+        text: ml_s(""),
+        uri: ml_s(""),
+        mime: ml_s(""),
+        has_name: false,
+        name: ml_s(""),
+    };
+}
+
+struct MlAssistantContent {
+    kind: i64,
+    state_kind: i64,
+    has_content: bool,
+    content: Vec<MlToolContent>,
+}
+
+fn ml_assistant_content_empty() -> MlAssistantContent {
+    let empty: Vec<MlToolContent> = Vec::new();
+    return MlAssistantContent { kind: 0, state_kind: 0, has_content: false, content: empty };
+}
+
+struct MlMessage {
+    kind: i64,
+    text: Str,
+    has_files: bool,
+    files: Vec<Json>,
+    has_skills: bool,
+    skills: Vec<Json>,
+    content: Vec<MlAssistantContent>,
+}
+
+fn ml_message_empty() -> MlMessage {
+    let files: Vec<Json> = Vec::new();
+    let skills: Vec<Json> = Vec::new();
+    let content: Vec<MlAssistantContent> = Vec::new();
+    return MlMessage {
+        kind: 2,
+        text: ml_s(""),
+        has_files: false,
+        files: files,
+        has_skills: false,
+        skills: skills,
+        content: content,
+    };
+}
+
+// ---------- FileAttachment decoding ----------
+
+// List.assoc_opt over Json object fields (first match wins).
+// Writes the found value into out[0]; returns whether present.
+fn ml_json_assoc(name: string, fields: &Vec<JsonField>, out: &Vec<Json>) -> bool {
+    let key: Str = ml_s(name);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) {
+            out[0] = fields[i].value;
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+struct MlOptStr {
+    has: bool,
+    value: Str,
+}
+
+fn ml_opt_none() -> MlOptStr {
+    return MlOptStr { has: false, value: ml_s("") };
+}
+
+fn ml_opt_some(value: Str) -> MlOptStr {
+    return MlOptStr { has: true, value: value };
+}
+
+// string_field
+fn ml_string_field(name: string, fields: &Vec<JsonField>) -> MlOptStr {
+    let holder: Vec<Json> = Vec::new();
+    holder.push(Json::Null);
+    if ml_json_assoc(name, fields, &holder) {
+        return match holder[0] {
+            Json::Text(v) => { ml_opt_some(v) },
+            _ => { ml_opt_none() }
+        };
+    };
+    return ml_opt_none();
+}
+
+// Object fields of a Json value; empty Vec + false when not an
+// object. Fields are written into out (cleared by caller sizing:
+// out must be empty on entry).
+fn ml_json_object_fields(value: &Json, out: &Vec<JsonField>) -> bool {
+    return match value {
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            let i: i64 = 0;
+            while i < len(fs) {
+                out.push(fs[i]);
+                i = i + 1;
+            }
+            true
+        },
+        _ => { false }
+    };
+}
+
+fn ml_is_hash(value: Str) -> bool {
+    if ml_len(value) != 64 { return false; };
+    let i: i64 = 0;
+    while i < 64 {
+        let c: i64 = ml_byte(value, i);
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// stored_hash_of_uri
+fn ml_stored_hash_of_uri(uri: MlOptStr) -> MlOptStr {
+    if uri.has && ml_len(uri.value) > 6 && ml_eq(ml_sub(uri.value, 0, 6), "media:") {
+        let rest: Str = ml_sub(uri.value, 6, ml_len(uri.value) - 6);
+        if ml_is_hash(rest) { return ml_opt_some(rest); };
+    };
+    return ml_opt_none();
+}
+
+// read_file_base64 over the injected path facts.
+fn ml_read_file_base64(paths: &Vec<MlPathEntry>, hash: Str) -> MlOptStr {
+    let i: i64 = 0;
+    while i < len(paths) {
+        if str_equal(paths[i].hash, hash) {
+            if paths[i].has_data {
+                return ml_opt_some(ml_base64_encode(paths[i].data));
+            };
+            return ml_opt_none();
+        };
+        i = i + 1;
+    }
+    return ml_opt_none();
+}
+
+// List.assoc_opt over attachment_paths (hash -> path).
+fn ml_paths_assoc(paths: &Vec<MlPathEntry>, hash: Str) -> MlOptStr {
+    let i: i64 = 0;
+    while i < len(paths) {
+        if str_equal(paths[i].hash, hash) {
+            return ml_opt_some(paths[i].path);
+        };
+        i = i + 1;
+    }
+    return ml_opt_none();
+}
+
+struct MlSourceInfo {
+    has_uri: bool,
+    uri: Str,
+    source_inline: bool,
+}
+
+fn ml_mention_of_fields(fields: &Vec<JsonField>) -> MlOptStr {
+    let holder: Vec<Json> = Vec::new();
+    holder.push(Json::Null);
+    if ml_json_assoc("mention", fields, &holder) {
+        let mention_fields: Vec<JsonField> = Vec::new();
+        if ml_json_object_fields(&holder[0], &mention_fields) {
+            return ml_string_field("text", &mention_fields);
+        };
+    };
+    return ml_opt_none();
+}
+
+fn ml_source_of_fields(fields: &Vec<JsonField>, stored_hash: MlOptStr) -> MlSourceInfo {
+    let info: MlSourceInfo = MlSourceInfo {
+        has_uri: false, uri: ml_s(""), source_inline: stored_hash.has,
+    };
+    let holder: Vec<Json> = Vec::new();
+    holder.push(Json::Null);
+    if ml_json_assoc("source", fields, &holder) {
+        let source_fields: Vec<JsonField> = Vec::new();
+        if ml_json_object_fields(&holder[0], &source_fields) {
+            let uri: MlOptStr = ml_string_field("uri", &source_fields);
+            info.has_uri = uri.has;
+            info.uri = uri.value;
+            let type_field: MlOptStr = ml_string_field("type", &source_fields);
+            info.source_inline = type_field.has && ml_eq(type_field.value, "inline");
+        };
+    };
+    return info;
+}
+
+fn ml_attachment_common(fields: &Vec<JsonField>, att: MlAttachment) -> MlAttachment {
+    let name: MlOptStr = ml_string_field("name", fields);
+    let description: MlOptStr = ml_string_field("description", fields);
+    let mention: MlOptStr = ml_mention_of_fields(fields);
+    let native_holder: Vec<Json> = Vec::new();
+    native_holder.push(Json::Null);
+    att.has_name = name.has;
+    att.name = name.value;
+    att.has_description = description.has;
+    att.description = description.value;
+    att.has_mention = mention.has;
+    att.mention_text = mention.value;
+    att.has_native = ml_json_assoc("native", fields, &native_holder);
+    att.native = native_holder[0];
+    return att;
+}
+
+// attachment_of_json ?paths: writes into out[0] when true.
+fn ml_attachment_of_json(has_paths: bool, paths: &Vec<MlPathEntry>, json: &Json, out: &Vec<MlAttachment>) -> bool {
+    let fields: Vec<JsonField> = Vec::new();
+    if !ml_json_object_fields(json, &fields) { return false; };
+    let stored_hash: MlOptStr = ml_stored_hash_of_uri(ml_string_field("uri", &fields));
+    let data: MlOptStr = ml_string_field("data", &fields);
+    if !data.has && stored_hash.has && has_paths {
+        data = ml_read_file_base64(paths, stored_hash.value);
+    };
+    let mime: MlOptStr = ml_string_field("mime", &fields);
+    if data.has && mime.has {
+        let source: MlSourceInfo = ml_source_of_fields(&fields, stored_hash);
+        let att: MlAttachment = ml_attachment_empty();
+        att.data = data.value;
+        att.mime = mime.value;
+        att.has_source_uri = source.has_uri;
+        att.source_uri = source.uri;
+        att.source_inline = source.source_inline;
+        att.has_stored_hash = stored_hash.has;
+        att.stored_hash = stored_hash.value;
+        out[0] = ml_attachment_common(&fields, att);
+        return true;
+    };
+    if !data.has && mime.has && stored_hash.has {
+        let name: MlOptStr = ml_string_field("name", &fields);
+        let inner: Str = mime.value;
+        if name.has {
+            inner = str_cat(str_cat(str_cat(name.value, ml_s(" (")), mime.value), ml_s(")"));
+        };
+        let unavailable: Str = str_cat(str_cat(ml_s("[media unavailable: "), inner), ml_s("]"));
+        let att: MlAttachment = ml_attachment_empty();
+        att.data = ml_base64_encode(unavailable);
+        att.mime = ml_s("text/plain");
+        att.has_source_uri = false;
+        att.source_inline = true;
+        att.has_stored_hash = false;
+        out[0] = ml_attachment_common(&fields, att);
+        return true;
+    };
+    return false;
+}
+
+// attachments_of_files ?paths files (appended to out)
+fn ml_attachments_of_files(has_paths: bool, paths: &Vec<MlPathEntry>, has_files: bool, files: &Vec<Json>, out: &Vec<MlAttachment>) {
+    if !has_files { return; };
+    let i: i64 = 0;
+    while i < len(files) {
+        let holder: Vec<MlAttachment> = Vec::new();
+        holder.push(ml_attachment_empty());
+        if ml_attachment_of_json(has_paths, paths, &files[i], &holder) {
+            out.push(holder[0]);
+        };
+        i = i + 1;
+    }
+}
+
+// stored_hashes messages (appended to out)
+fn ml_stored_hashes(messages: &Vec<MlMessage>, out: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(messages) {
+        if messages[i].kind == 0 && messages[i].has_files {
+            let j: i64 = 0;
+            while j < len(messages[i].files) {
+                let fields: Vec<JsonField> = Vec::new();
+                if ml_json_object_fields(&messages[i].files[j], &fields) {
+                    let hash: MlOptStr = ml_stored_hash_of_uri(ml_string_field("uri", &fields));
+                    if hash.has { out.push(hash.value); };
+                };
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+}
+
+// ---------- to-llm-message attachment content ----------
+
+fn ml_is_image_mime(mime: Str) -> bool {
+    return ml_eq(mime, "image/png") || ml_eq(mime, "image/jpeg")
+        || ml_eq(mime, "image/gif") || ml_eq(mime, "image/webp");
+}
+
+// is_media_attachment
+fn ml_is_media_attachment(file: &MlAttachment) -> bool {
+    return ml_is_image_mime(file.mime) || ml_eq(file.mime, "application/pdf")
+        || mime_in_audio_video(file.mime);
+}
+
+// can_inline
+fn ml_can_inline(file: &MlAttachment) -> bool {
+    return ml_eq(file.mime, "text/plain")
+        || ml_eq(file.mime, "application/x-directory")
+        || ml_is_media_attachment(file);
+}
+
+// decode_text
+fn ml_decode_text(data: Str) -> Str {
+    return mime_base64_decode(data);
+}
+
+// attachment_location
+fn ml_attachment_location(file: &MlAttachment) -> MlOptStr {
+    if !file.has_source_uri { return ml_opt_none(); };
+    let uri: Str = file.source_uri;
+    if ml_len(uri) < 7 || !ml_eq(ml_lower(ml_sub(uri, 0, 7)), "file://") {
+        return ml_opt_none();
+    };
+    let rest: Str = ml_sub(uri, 7, ml_len(uri) - 7);
+    let path: MlOptStr = ml_opt_none();
+    if ml_len(rest) > 0 && ml_byte(rest, 0) == 47 {
+        path = ml_opt_some(rest);
+    } else {
+        let slash: i64 = ml_index_byte(rest, 47);
+        if slash >= 0 && ml_eq(ml_lower(ml_sub(rest, 0, slash)), "localhost") {
+            path = ml_opt_some(ml_sub(rest, slash, ml_len(rest) - slash));
+        };
+    };
+    if !path.has { return ml_opt_none(); };
+    // percent-decode
+    let p: Str = path.value;
+    let out: Str = ml_s("");
+    let i: i64 = 0;
+    while i < ml_len(p) {
+        let decoded: bool = false;
+        if ml_byte(p, i) == 37 && i + 2 < ml_len(p) {
+            let hi: i64 = mime_hex_digit(ml_byte(p, i + 1));
+            let lo: i64 = mime_hex_digit(ml_byte(p, i + 2));
+            if hi >= 0 && lo >= 0 {
+                out = str_cat(out, ml_byte_str(hi * 16 + lo));
+                i = i + 3;
+                decoded = true;
+            };
+        };
+        if !decoded {
+            out = str_cat(out, ml_sub(p, i, 1));
+            i = i + 1;
+        };
+    }
+    return ml_opt_some(out);
+}
+
+// text_attachment
+fn ml_text_attachment_text(file: &MlAttachment) -> Str {
+    let label: Str = ml_s("inline attachment");
+    if file.has_name { label = file.name; }
+    else if file.has_source_uri { label = file.source_uri; };
+    let lines: Str = str_cat(ml_s("Attached file: "), label);
+    if file.has_description {
+        lines = str_cat(str_cat(lines, ml_s("\nDescription: ")), file.description);
+    };
+    lines = str_cat(str_cat(lines, ml_s("\n\n")), ml_decode_text(file.data));
+    return str_cat(ml_s("\n\n"), lines);
+}
+
+fn ml_text_attachment(file: &MlAttachment) -> MlPart {
+    return ml_text_part(ml_text_attachment_text(file));
+}
+
+// directory_attachment
+fn ml_directory_attachment_text(file: &MlAttachment) -> Str {
+    let location: MlOptStr = ml_attachment_location(file);
+    let label: Str = ml_s("directory");
+    if location.has { label = location.value; }
+    else if file.has_name { label = file.name; }
+    else if file.has_source_uri { label = file.source_uri; };
+    let lines: Str = str_cat(ml_s("Attached directory: "), label);
+    if file.has_description {
+        lines = str_cat(str_cat(lines, ml_s("\nDescription: ")), file.description);
+    };
+    if ml_len(file.data) != 0 {
+        lines = str_cat(str_cat(lines, ml_s("\n\n")), ml_decode_text(file.data));
+    };
+    return str_cat(ml_s("\n\n"), lines);
+}
+
+fn ml_directory_attachment(file: &MlAttachment) -> MlPart {
+    return ml_text_part(ml_directory_attachment_text(file));
+}
+
+// media_of_attachment
+fn ml_media_of_attachment(file: &MlAttachment) -> MlPart {
+    return ml_media_part(file.has_name, file.name, file.has_native, file.native,
+        ml_asset_base64(file.data, file.mime));
+}
+
+fn ml_media_of_attachment_into(out: &Vec<MlPart>, file: &MlAttachment) {
+    ml_part_push_media(out, file.has_name, file.name, file.has_native,
+        file.native, ml_asset_base64(file.data, file.mime));
+}
+
+// get_filename
+fn ml_get_filename(path: Str) -> Str {
+    let slash: i64 = ml_rindex_byte(path, 47);
+    if slash >= 0 {
+        return ml_sub(path, slash + 1, ml_len(path) - slash - 1);
+    };
+    return path;
+}
+
+// media_label
+fn ml_media_label(file: &MlAttachment, label_all_inline: bool) -> MlOptStr {
+    if !file.source_inline { return ml_opt_none(); };
+    let mention_name: MlOptStr = ml_opt_none();
+    if file.has_mention && ml_len(file.mention_text) > 0 && ml_byte(file.mention_text, 0) == 64 {
+        mention_name = ml_opt_some(ml_sub(file.mention_text, 1, ml_len(file.mention_text) - 1));
+    };
+    if mention_name.has {
+        let mention: Str = file.mention_text;
+        if file.has_name && !str_equal(file.name, mention_name.value)
+            && !str_equal(ml_get_filename(file.name), mention_name.value) {
+            return ml_opt_some(str_cat(str_cat(str_cat(
+                ml_s("Attached file ("), mention), ml_s("): ")), file.name));
+        };
+        let fallback: Str = mention_name.value;
+        if file.has_name { fallback = file.name; };
+        return ml_opt_some(str_cat(ml_s("Attached file: "), fallback));
+    };
+    if !label_all_inline { return ml_opt_none(); };
+    if file.has_mention {
+        if file.has_name {
+            return ml_opt_some(str_cat(str_cat(str_cat(
+                ml_s("Attached file ("), file.mention_text), ml_s("): ")), file.name));
+        };
+        return ml_opt_some(str_cat(ml_s("Attached file: "), file.mention_text));
+    };
+    if file.has_name {
+        return ml_opt_some(str_cat(ml_s("Attached file: "), file.name));
+    };
+    return ml_opt_none();
+}
+
+// file_extension
+fn ml_file_extension(file: &MlAttachment) -> MlOptStr {
+    let from_name: Str = ml_s("");
+    if file.has_name {
+        let dot: i64 = ml_rindex_byte(file.name, 46);
+        if dot > 0 {
+            let slash: i64 = ml_rindex_byte(file.name, 47);
+            if slash < 0 || dot > slash + 1 {
+                from_name = ml_sub(file.name, dot, ml_len(file.name) - dot);
+            };
+        };
+    };
+    let valid: bool = ml_len(from_name) >= 2 && ml_len(from_name) <= 9;
+    if valid {
+        let i: i64 = 1;
+        while i < ml_len(from_name) {
+            let c: i64 = ml_byte(from_name, i);
+            if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)) {
+                valid = false;
+            };
+            i = i + 1;
+        }
+    };
+    if valid { return ml_opt_some(from_name); };
+    let mime: Str = mime_essence(file.mime);
+    let by_type: MlOptStr = match mime_extension_for_type(mime) {
+        Some(ext) => { ml_opt_some(str_cat(ml_s("."), ext)) },
+        None => { ml_opt_none() }
+    };
+    if by_type.has { return by_type; };
+    return match mime_alias_lookup(mime) {
+        Some(ext) => { ml_opt_some(str_cat(ml_s("."), ext)) },
+        None => { ml_opt_none() }
+    };
+}
+
+// stored_file
+fn ml_stored_file_text(file: &MlAttachment, saved_path: Str, viewable: bool) -> Str {
+    let label: Str = ml_s("File");
+    if viewable { label = ml_s("The attached file"); };
+    if file.has_name {
+        label = str_cat(str_cat(str_cat(label, ml_s(" \"")), file.name), ml_s("\""));
+    };
+    if file.has_mention {
+        label = str_cat(str_cat(str_cat(label, ml_s(" (")), file.mention_text), ml_s(")"));
+    };
+    let copy_hint: Str = ml_s("copy it");
+    let ext: MlOptStr = ml_file_extension(file);
+    if ext.has {
+        copy_hint = str_cat(ml_s("copy it to a path ending in "), ext.value);
+    };
+    let verb: Str = ml_s("is");
+    if viewable { verb = ml_s("is also"); };
+    let text: Str = str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+        label, ml_s(" ")), verb), ml_s(" saved, read-only, at \"")), saved_path),
+        ml_s("\" (")), file.mime), ml_s(")."));
+    if !viewable {
+        text = str_cat(text, ml_s(" Read it with your file tools when you need its contents."));
+    };
+    text = str_cat(str_cat(str_cat(text, ml_s(" To edit or move it, ")), copy_hint),
+        ml_s(" and make the copy writable."));
+    return text;
+}
+
+fn ml_stored_file(file: &MlAttachment, saved_path: Str, viewable: bool) -> MlPart {
+    return ml_text_part(ml_stored_file_text(file, saved_path, viewable));
+}
+
+// saved_path
+fn ml_saved_path(has_paths: bool, paths: &Vec<MlPathEntry>, file: &MlAttachment) -> MlOptStr {
+    if has_paths && file.has_stored_hash {
+        return ml_paths_assoc(paths, file.stored_hash);
+    };
+    return ml_opt_none();
+}
+
+// attachment_content ?label_all_inline ?paths (appended to out)
+fn ml_attachment_content(label_all_inline: bool, has_paths: bool, paths: &Vec<MlPathEntry>, file: &MlAttachment, out: &Vec<MlPart>) {
+    if ml_eq(file.mime, "text/plain") {
+        ml_part_push_text(out, ml_text_attachment_text(file));
+        return;
+    };
+    if ml_eq(file.mime, "application/x-directory") {
+        ml_part_push_text(out, ml_directory_attachment_text(file));
+        return;
+    };
+    if ml_is_media_attachment(file) {
+        let location: MlOptStr = ml_attachment_location(file);
+        if location.has {
+            ml_part_push_text(out, str_cat(ml_s("Attached file: "), location.value));
+            ml_media_of_attachment_into(out, file);
+            return;
+        };
+        let saved: MlOptStr = ml_saved_path(has_paths, paths, file);
+        if saved.has {
+            ml_part_push_text(out, ml_stored_file_text(file, saved.value, true));
+            ml_media_of_attachment_into(out, file);
+            return;
+        };
+        let label: MlOptStr = ml_media_label(file, label_all_inline);
+        if label.has { ml_part_push_text(out, label.value); };
+        ml_media_of_attachment_into(out, file);
+        return;
+    };
+    let saved: MlOptStr = ml_saved_path(has_paths, paths, file);
+    if saved.has {
+        ml_part_push_text(out, ml_stored_file_text(file, saved.value, false));
+    };
+}
+
+// user_attachment_content ?paths (appended to out)
+fn ml_user_attachment_content(has_paths: bool, paths: &Vec<MlPathEntry>, files: &Vec<MlAttachment>, out: &Vec<MlPart>) {
+    let label_all_inline: bool = false;
+    let eligible_count: i64 = 0;
+    let i: i64 = 0;
+    while i < len(files) {
+        if ml_is_media_attachment(&files[i]) && files[i].source_inline {
+            if files[i].has_mention {
+                eligible_count = eligible_count + 1;
+                if ml_len(files[i].mention_text) > 0 && ml_byte(files[i].mention_text, 0) == 64 {
+                    label_all_inline = true;
+                };
+            };
+        };
+        i = i + 1;
+    }
+    if eligible_count < 2 {
+        let j: i64 = 0;
+        while j < len(files) {
+            ml_attachment_content(label_all_inline, has_paths, paths, &files[j], out);
+            j = j + 1;
+        }
+        return;
+    };
+    // Dedup by (metadata, data): seen metadata list with a
+    // payload list per entry, in first-seen order.
+    let seen_meta: Vec<Str> = Vec::new();
+    let seen_payloads: Vec<Vec<Str>> = Vec::new();
+    let k: i64 = 0;
+    while k < len(files) {
+        let file: MlAttachment = files[k];
+        if !ml_is_media_attachment(&file) || !file.source_inline || !file.has_mention {
+            ml_attachment_content(label_all_inline, has_paths, paths, &file, out);
+        } else {
+            let name_or: Str = ml_s("");
+            if file.has_name { name_or = file.name; };
+            let desc_or: Str = ml_s("");
+            if file.has_description { desc_or = file.description; };
+            let nul: Str = ml_byte_str(0);
+            let metadata: Str = str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+                file.mime, nul), name_or), nul), desc_or), nul), file.mention_text);
+            let slot: i64 = -1;
+            let s: i64 = 0;
+            while s < len(seen_meta) {
+                if slot < 0 && str_equal(seen_meta[s], metadata) { slot = s; };
+                s = s + 1;
+            }
+            if slot < 0 {
+                let payloads: Vec<Str> = Vec::new();
+                seen_meta.push(metadata);
+                seen_payloads.push(payloads);
+                slot = len(seen_meta) - 1;
+            };
+            let duplicate: bool = false;
+            let p: i64 = 0;
+            while p < len(seen_payloads[slot]) {
+                if str_equal(seen_payloads[slot][p], file.data) { duplicate = true; };
+                p = p + 1;
+            }
+            if !duplicate {
+                seen_payloads[slot].push(file.data);
+                ml_attachment_content(label_all_inline, has_paths, paths, &file, out);
+            };
+        };
+        k = k + 1;
+    }
+}
+
+// user_content ?paths (appended to out)
+fn ml_user_content(has_paths: bool, paths: &Vec<MlPathEntry>, message: &MlMessage, out: &Vec<MlPart>) {
+    if message.kind != 0 { return; };
+    if message.has_skills {
+        let i: i64 = 0;
+        while i < len(message.skills) {
+            let fields: Vec<JsonField> = Vec::new();
+            if ml_json_object_fields(&message.skills[i], &fields) {
+                let holder: Vec<Json> = Vec::new();
+                holder.push(Json::Null);
+                if ml_json_assoc("text", &fields, &holder) {
+                    match holder[0] {
+                        Json::Text(t) => { ml_part_push_text(out, t); },
+                        _ => {}
+                    }
+                };
+            };
+            i = i + 1;
+        }
+    };
+    if ml_len(message.text) != 0 {
+        ml_part_push_text(out, message.text);
+    };
+    let files: Vec<MlAttachment> = Vec::new();
+    ml_attachments_of_files(has_paths, paths, message.has_files, &message.files, &files);
+    ml_user_attachment_content(has_paths, paths, &files, out);
+}
+
+// has_media
+fn ml_has_media(parts: &Vec<MlPart>) -> bool {
+    let i: i64 = 0;
+    while i < len(parts) {
+        if parts[i].is_media { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// tool_content_parts (appended to out)
+fn ml_tool_content_parts(content: &Vec<MlToolContent>, out: &Vec<MlPart>) {
+    let i: i64 = 0;
+    while i < len(content) {
+        if content[i].is_file {
+            ml_part_push_media(out, content[i].has_name, content[i].name, false, Json::Null,
+                ml_from_tool_file(content[i].uri, content[i].mime));
+        } else {
+            ml_part_push_text(out, content[i].text);
+        };
+        i = i + 1;
+    }
+}
+
+// ---------- pdf.ts needsPassword ----------
+
+struct MlPdfEntry {
+    key: Str,
+    value: MlPdfValue,
+}
+
+struct MlPdfValue {
+    kind: i64,
+    s: Str,
+    num_bits: u64,
+    b: bool,
+    entries: Vec<MlPdfEntry>,
+    items: Vec<MlPdfValue>,
+    ref_num: i64,
+    ref_gen: i64,
+}
+
+fn ml_pdf_value_empty() -> MlPdfValue {
+    let entries: Vec<MlPdfEntry> = Vec::new();
+    let items: Vec<MlPdfValue> = Vec::new();
+    return MlPdfValue {
+        kind: 7,
+        s: ml_s(""),
+        num_bits: 0,
+        b: false,
+        entries: entries,
+        items: items,
+        ref_num: 0,
+        ref_gen: 0,
+    };
+}
+
+fn ml_pdf_is_ws(c: i64) -> bool {
+    return c == 0 || c == 9 || c == 10 || c == 12 || c == 13 || c == 32;
+}
+
+fn ml_pdf_is_delimiter(c: i64) -> bool {
+    return ml_pdf_is_ws(c) || c == 40 || c == 41 || c == 60 || c == 62
+        || c == 91 || c == 93 || c == 123 || c == 125 || c == 47 || c == 37;
+}
+
+// Pdf.skip
+fn ml_pdf_skip(text: Str, at: i64) -> i64 {
+    let pos: i64 = at;
+    let done: bool = false;
+    while !done {
+        if pos >= ml_len(text) {
+            done = true;
+        } else if ml_pdf_is_ws(ml_byte(text, pos)) {
+            pos = pos + 1;
+        } else if ml_byte(text, pos) == 37 {
+            let eol: i64 = pos;
+            while eol < ml_len(text) && ml_byte(text, eol) != 10 && ml_byte(text, eol) != 13 {
+                eol = eol + 1;
+            }
+            pos = eol;
+        } else {
+            done = true;
+        };
+    }
+    return pos;
+}
+
+// Pdf.hex_decode
+fn ml_pdf_hex_decode(hex: Str) -> Str {
+    let clean: Str = ml_s("");
+    let i: i64 = 0;
+    while i < ml_len(hex) {
+        if mime_hex_digit(ml_byte(hex, i)) >= 0 {
+            clean = str_cat(clean, ml_sub(hex, i, 1));
+        };
+        i = i + 1;
+    }
+    if ml_len(clean) % 2 == 1 {
+        clean = str_cat(clean, ml_s("0"));
+    };
+    let out: Str = ml_s("");
+    let j: i64 = 0;
+    while j < ml_len(clean) / 2 {
+        let hi: i64 = mime_hex_digit(ml_byte(clean, 2 * j));
+        let lo: i64 = mime_hex_digit(ml_byte(clean, 2 * j + 1));
+        out = str_cat(out, ml_byte_str(hi * 16 + lo));
+        j = j + 1;
+    }
+    return out;
+}
+
+struct MlPdfParse {
+    status: i64,
+    value: MlPdfValue,
+    end_pos: i64,
+}
+
+fn ml_pdf_parse_none() -> MlPdfParse {
+    return MlPdfParse { status: 0, value: ml_pdf_value_empty(), end_pos: 0 };
+}
+
+fn ml_pdf_parse_raise() -> MlPdfParse {
+    return MlPdfParse { status: 2, value: ml_pdf_value_empty(), end_pos: 0 };
+}
+
+fn ml_pdf_parse_ok(value: MlPdfValue, end_pos: i64) -> MlPdfParse {
+    return MlPdfParse { status: 1, value: value, end_pos: end_pos };
+}
+
+// Pdf.literal
+fn ml_pdf_literal(text: Str, start: i64) -> MlPdfParse {
+    let buf: Str = ml_s("");
+    let depth: i64 = 1;
+    let at: i64 = start + 1;
+    let result_status: i64 = 0;
+    let result_end: i64 = 0;
+    while result_status == 0 && at < ml_len(text) {
+        let c: i64 = ml_byte(text, at);
+        if c == 41 {
+            depth = depth - 1;
+            if depth == 0 {
+                result_status = 1;
+                result_end = at + 1;
+            } else {
+                buf = str_cat(buf, ml_byte_str(c));
+                at = at + 1;
+            };
+        } else if c == 40 {
+            depth = depth + 1;
+            buf = str_cat(buf, ml_byte_str(c));
+            at = at + 1;
+        } else if c != 92 {
+            buf = str_cat(buf, ml_byte_str(c));
+            at = at + 1;
+        } else {
+            at = at + 1;
+            if at >= ml_len(text) {
+                result_status = 3;
+            } else {
+                let next: i64 = ml_byte(text, at);
+                if next >= 48 && next <= 55 {
+                    let octal: i64 = 0;
+                    let count: i64 = 0;
+                    while count < 3 && at < ml_len(text)
+                        && ml_byte(text, at) >= 48 && ml_byte(text, at) <= 55 {
+                        octal = octal * 8 + (ml_byte(text, at) - 48);
+                        at = at + 1;
+                        count = count + 1;
+                    }
+                    buf = str_cat(buf, ml_byte_str(octal & 255));
+                    at = at - 1;
+                } else if next == 13 || next == 10 {
+                    if next == 13 && at + 1 < ml_len(text) && ml_byte(text, at + 1) == 10 {
+                        at = at + 1;
+                    };
+                } else {
+                    let mapped: i64 = next;
+                    if next == 110 { mapped = 10; }
+                    else if next == 114 { mapped = 13; }
+                    else if next == 116 { mapped = 9; }
+                    else if next == 98 { mapped = 8; }
+                    else if next == 102 { mapped = 12; };
+                    buf = str_cat(buf, ml_byte_str(mapped));
+                };
+                at = at + 1;
+            };
+        };
+    }
+    if result_status != 1 { return ml_pdf_parse_none(); };
+    let value: MlPdfValue = ml_pdf_value_empty();
+    value.kind = 3;
+    value.s = buf;
+    return ml_pdf_parse_ok(value, result_end);
+}
+
+// OCaml int_of_float (63-bit int truncation; nan/inf/out of
+// int64 range convert to 0 on this platform).
+fn ml_int_of_float(f: f64) -> i64 {
+    if f != f { return 0; };
+    if f >= 9223372036854775808.0 { return 0; };
+    if f <= -9223372036854775808.0 { return 0; };
+    let v: i64 = f as i64;
+    if v >= 4611686018427387904 {
+        return v - 4611686018427387904 - 4611686018427387904;
+    };
+    if v < -4611686018427387904 {
+        return v + 4611686018427387904 + 4611686018427387904;
+    };
+    return v;
+}
+
+struct MlOptInt {
+    has: bool,
+    value: i64,
+}
+
+// OCaml int_of_string_opt.
+fn ml_int_of_string_opt(s: Str) -> MlOptInt {
+    let none: MlOptInt = MlOptInt { has: false, value: 0 };
+    let n: i64 = ml_len(s);
+    let i: i64 = 0;
+    let neg: bool = false;
+    if i < n && (ml_byte(s, i) == 43 || ml_byte(s, i) == 45) {
+        neg = ml_byte(s, i) == 45;
+        i = i + 1;
+    };
+    let base: i64 = 10;
+    if i + 1 < n && ml_byte(s, i) == 48 {
+        let p: i64 = ml_byte(s, i + 1);
+        if p == 120 || p == 88 { base = 16; i = i + 2; }
+        else if p == 111 || p == 79 { base = 8; i = i + 2; }
+        else if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    if i >= n { return none; };
+    // First digit must be a digit (no leading underscore, none
+    // right after a base prefix); underscores may follow.
+    let limit: u64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    let acc: u64 = 0;
+    let digits: i64 = 0;
+    while i < n {
+        let c: i64 = ml_byte(s, i);
+        if c == 95 && digits > 0 {
+            i = i + 1;
+        } else {
+            let d: i64 = mime_hex_digit(c);
+            if d < 0 || d >= base { return none; };
+            if acc > (limit - (d as u64)) / (base as u64) { return none; };
+            acc = acc * (base as u64) + (d as u64);
+            digits = digits + 1;
+            i = i + 1;
+        };
+    }
+    if digits == 0 { return none; };
+    if neg {
+        if acc == 4611686018427387904 { return MlOptInt { has: true, value: -4611686018427387904 }; };
+        return MlOptInt { has: true, value: 0 - (acc as i64) };
+    };
+    return MlOptInt { has: true, value: acc as i64 };
+}
+
+struct MlOptFloat {
+    has: bool,
+    bits: u64,
+}
+
+fn ml_opt_float(value: f64) -> MlOptFloat {
+    return MlOptFloat { has: true, bits: f64_to_bits(value) };
+}
+
+fn ml_pow10_f64(e: i64) -> f64 {
+    if e == 0 { return 1.0; };
+    if e == 1 { return 10.0; };
+    if e == 2 { return 100.0; };
+    if e == 3 { return 1000.0; };
+    if e == 4 { return 10000.0; };
+    if e == 5 { return 100000.0; };
+    if e == 6 { return 1000000.0; };
+    if e == 7 { return 10000000.0; };
+    if e == 8 { return 100000000.0; };
+    if e == 9 { return 1000000000.0; };
+    if e == 10 { return 10000000000.0; };
+    if e == 11 { return 100000000000.0; };
+    if e == 12 { return 1000000000000.0; };
+    if e == 13 { return 10000000000000.0; };
+    if e == 14 { return 100000000000000.0; };
+    if e == 15 { return 1000000000000000.0; };
+    if e == 16 { return 10000000000000000.0; };
+    if e == 17 { return 100000000000000000.0; };
+    if e == 18 { return 1000000000000000000.0; };
+    if e == 19 { return 10000000000000000000.0; };
+    if e == 20 { return 100000000000000000000.0; };
+    if e == 21 { return 1000000000000000000000.0; };
+    if e == 22 { return 10000000000000000000000.0; };
+    return 1.0;
+}
+
+fn ml_scale_pow10(value: f64, e: i64) -> f64 {
+    let v: f64 = value;
+    let rest: i64 = e;
+    while rest > 22 {
+        v = v * ml_pow10_f64(22);
+        rest = rest - 22;
+        if v > 1.7976931348623157e308 { return v; };
+    }
+    while rest < -22 {
+        v = v / ml_pow10_f64(22);
+        rest = rest + 22;
+        if v == 0.0 { return v; };
+    }
+    if rest > 0 { v = v * ml_pow10_f64(rest); };
+    if rest < 0 { v = v / ml_pow10_f64(0 - rest); };
+    return v;
+}
+
+// OCaml float_of_string_opt over a Pdf token (no whitespace can
+// occur: the token scan stops at delimiters). Underscores are
+// ignored anywhere, as in the original.
+fn ml_float_of_string_opt(s: Str) -> MlOptFloat {
+    let none: MlOptFloat = MlOptFloat { has: false, bits: 0 };
+    let t: Str = ml_s("");
+    let k: i64 = 0;
+    while k < ml_len(s) {
+        if ml_byte(s, k) != 95 {
+            t = str_cat(t, ml_sub(s, k, 1));
+        };
+        k = k + 1;
+    }
+    let n: i64 = ml_len(t);
+    let i: i64 = 0;
+    let neg: bool = false;
+    if i < n && (ml_byte(t, i) == 43 || ml_byte(t, i) == 45) {
+        neg = ml_byte(t, i) == 45;
+        i = i + 1;
+    };
+    let rest: Str = ml_lower(ml_sub(t, i, n - i));
+    let inf: f64 = 1.0 / 0.0;
+    if ml_eq(rest, "inf") || ml_eq(rest, "infinity") {
+        if neg { return ml_opt_float(0.0 - inf); };
+        return ml_opt_float(inf);
+    };
+    if ml_eq(rest, "nan") || (ml_starts(rest, "nan(") && ml_len(rest) >= 5 && ml_byte(rest, ml_len(rest) - 1) == 41) {
+        let nan: f64 = 0.0 / 0.0;
+        if neg { return ml_opt_float(0.0 - nan); };
+        return ml_opt_float(nan);
+    };
+    // Hex float: 0x hexdigits [. hexdigits] [p [sign] digits]
+    if i + 1 < n && ml_byte(t, i) == 48 && (ml_byte(t, i + 1) == 120 || ml_byte(t, i + 1) == 88) {
+        let j: i64 = i + 2;
+        let value: f64 = 0.0;
+        let digits: i64 = 0;
+        while j < n && mime_hex_digit(ml_byte(t, j)) >= 0 {
+            value = value * 16.0 + (mime_hex_digit(ml_byte(t, j)) as f64);
+            digits = digits + 1;
+            j = j + 1;
+        }
+        if j < n && ml_byte(t, j) == 46 {
+            j = j + 1;
+            let scale: f64 = 1.0;
+            while j < n && mime_hex_digit(ml_byte(t, j)) >= 0 {
+                scale = scale / 16.0;
+                value = value + (mime_hex_digit(ml_byte(t, j)) as f64) * scale;
+                digits = digits + 1;
+                j = j + 1;
+            }
+        };
+        if digits == 0 { return none; };
+        if j < n && (ml_byte(t, j) == 112 || ml_byte(t, j) == 80) {
+            j = j + 1;
+            let eneg: bool = false;
+            if j < n && (ml_byte(t, j) == 43 || ml_byte(t, j) == 45) {
+                eneg = ml_byte(t, j) == 45;
+                j = j + 1;
+            };
+            let exp: i64 = 0;
+            let edigits: i64 = 0;
+            while j < n && ml_byte(t, j) >= 48 && ml_byte(t, j) <= 57 {
+                if exp < 100000 { exp = exp * 10 + (ml_byte(t, j) - 48); };
+                edigits = edigits + 1;
+                j = j + 1;
+            }
+            if edigits == 0 { return none; };
+            let steps: i64 = exp;
+            if steps > 4000 { steps = 4000; };
+            let q: i64 = 0;
+            while q < steps {
+                if eneg { value = value / 2.0; } else { value = value * 2.0; };
+                q = q + 1;
+            }
+        };
+        if j != n { return none; };
+        if neg { value = 0.0 - value; };
+        return ml_opt_float(value);
+    };
+    // Decimal: digits [. digits] | . digits, optional exponent.
+    let j: i64 = i;
+    let mantissa: f64 = 0.0;
+    let digits: i64 = 0;
+    let frac_digits: i64 = 0;
+    while j < n && ml_byte(t, j) >= 48 && ml_byte(t, j) <= 57 {
+        mantissa = mantissa * 10.0 + ((ml_byte(t, j) - 48) as f64);
+        digits = digits + 1;
+        j = j + 1;
+    }
+    if j < n && ml_byte(t, j) == 46 {
+        j = j + 1;
+        while j < n && ml_byte(t, j) >= 48 && ml_byte(t, j) <= 57 {
+            mantissa = mantissa * 10.0 + ((ml_byte(t, j) - 48) as f64);
+            digits = digits + 1;
+            frac_digits = frac_digits + 1;
+            j = j + 1;
+        }
+    };
+    if digits == 0 { return none; };
+    let exp: i64 = 0 - frac_digits;
+    if j < n && (ml_byte(t, j) == 101 || ml_byte(t, j) == 69) {
+        j = j + 1;
+        let eneg: bool = false;
+        if j < n && (ml_byte(t, j) == 43 || ml_byte(t, j) == 45) {
+            eneg = ml_byte(t, j) == 45;
+            j = j + 1;
+        };
+        let evalue: i64 = 0;
+        let edigits: i64 = 0;
+        while j < n && ml_byte(t, j) >= 48 && ml_byte(t, j) <= 57 {
+            if evalue < 100000 { evalue = evalue * 10 + (ml_byte(t, j) - 48); };
+            edigits = edigits + 1;
+            j = j + 1;
+        }
+        if edigits == 0 { return none; };
+        if eneg { exp = exp - evalue; } else { exp = exp + evalue; };
+    };
+    if j != n { return none; };
+    let value: f64 = ml_scale_pow10(mantissa, exp);
+    if neg { value = 0.0 - value; };
+    return ml_opt_float(value);
+}
+
+// Pdf.parse (recursive; status 2 = the OCaml int_of_string
+// Failure from a malformed indirect reference propagates).
+fn ml_pdf_parse(text: Str, start: i64) -> MlPdfParse {
+    let index: i64 = ml_pdf_skip(text, start);
+    if index >= ml_len(text) { return ml_pdf_parse_none(); };
+    if index + 1 < ml_len(text) && ml_byte(text, index) == 60 && ml_byte(text, index + 1) == 60 {
+        return ml_pdf_parse_dict(text, index);
+    };
+    if ml_byte(text, index) == 60 {
+        return ml_pdf_parse_hex(text, index);
+    };
+    if ml_byte(text, index) == 40 {
+        return ml_pdf_literal(text, index);
+    };
+    if ml_byte(text, index) == 91 {
+        return ml_pdf_parse_array(text, index);
+    };
+    return ml_pdf_parse_token(text, index);
+}
+
+fn ml_pdf_parse_dict(text: Str, index: i64) -> MlPdfParse {
+    let entries: Vec<MlPdfEntry> = Vec::new();
+    let at: i64 = index + 2;
+    let done: bool = false;
+    let failed: bool = false;
+    let raise: bool = false;
+    while !done && !failed && !raise {
+        at = ml_pdf_skip(text, at);
+        if at + 1 < ml_len(text) && ml_byte(text, at) == 62 && ml_byte(text, at + 1) == 62 {
+            done = true;
+            at = at + 2;
+        } else if at >= ml_len(text) {
+            failed = true;
+        } else {
+            let key_parse: MlPdfParse = ml_pdf_parse(text, at);
+            if key_parse.status == 2 {
+                raise = true;
+            } else if key_parse.status == 1 && key_parse.value.kind == 0
+                && ml_len(key_parse.value.s) > 0 && ml_byte(key_parse.value.s, 0) == 47 {
+                let value_parse: MlPdfParse = ml_pdf_parse(text, key_parse.end_pos);
+                if value_parse.status == 2 {
+                    raise = true;
+                } else if value_parse.status == 1 {
+                    let entry: MlPdfEntry = MlPdfEntry {
+                        key: ml_sub(key_parse.value.s, 1, ml_len(key_parse.value.s) - 1),
+                        value: value_parse.value,
+                    };
+                    entries.push(entry);
+                    at = value_parse.end_pos;
+                } else {
+                    failed = true;
+                };
+            } else {
+                failed = true;
+            };
+        };
+    }
+    if raise { return ml_pdf_parse_raise(); };
+    if failed { return ml_pdf_parse_none(); };
+    let value: MlPdfValue = ml_pdf_value_empty();
+    value.kind = 4;
+    value.entries = entries;
+    return ml_pdf_parse_ok(value, at);
+
+}
+
+fn ml_pdf_parse_hex(text: Str, index: i64) -> MlPdfParse {
+    let end_pos: i64 = -1;
+    let i: i64 = index;
+    while i < ml_len(text) && end_pos < 0 {
+        if ml_byte(text, i) == 62 { end_pos = i; };
+        i = i + 1;
+    }
+    if end_pos < 0 { return ml_pdf_parse_none(); };
+    let value: MlPdfValue = ml_pdf_value_empty();
+    value.kind = 3;
+    value.s = ml_pdf_hex_decode(ml_sub(text, index + 1, end_pos - index - 1));
+    return ml_pdf_parse_ok(value, end_pos + 1);
+}
+
+fn ml_pdf_parse_array(text: Str, index: i64) -> MlPdfParse {
+    let items: Vec<MlPdfValue> = Vec::new();
+    let at: i64 = index + 1;
+    let done: bool = false;
+    let failed: bool = false;
+    let raise: bool = false;
+    while !done && !failed && !raise {
+        at = ml_pdf_skip(text, at);
+        if at < ml_len(text) && ml_byte(text, at) == 93 {
+            done = true;
+            at = at + 1;
+        } else if at >= ml_len(text) {
+            failed = true;
+        } else {
+            let item_parse: MlPdfParse = ml_pdf_parse(text, at);
+            if item_parse.status == 2 {
+                raise = true;
+            } else if item_parse.status == 1 {
+                items.push(item_parse.value);
+                at = item_parse.end_pos;
+            } else {
+                failed = true;
+            };
+        };
+    }
+    if raise { return ml_pdf_parse_raise(); };
+    if failed { return ml_pdf_parse_none(); };
+    let value: MlPdfValue = ml_pdf_value_empty();
+    value.kind = 5;
+    value.items = items;
+    return ml_pdf_parse_ok(value, at);
+
+}
+
+fn ml_pdf_parse_token(text: Str, index: i64) -> MlPdfParse {
+let stop: i64 = index;
+while (stop < ml_len(text) && stop - index < 256
+        && !ml_pdf_is_delimiter(ml_byte(text, stop)))
+    || (stop == index && ml_byte(text, index) == 47) {
+    stop = stop + 1;
+}
+let token: Str = ml_sub(text, index, stop - index);
+if ml_len(token) > 0 && ml_byte(token, 0) == 47 {
+    let value: MlPdfValue = ml_pdf_value_empty();
+    value.kind = 0;
+    value.s = token;
+    return ml_pdf_parse_ok(value, stop);
+};
+if ml_eq(token, "true") || ml_eq(token, "false") {
+    let value: MlPdfValue = ml_pdf_value_empty();
+    value.kind = 2;
+    value.b = ml_eq(token, "true");
+    return ml_pdf_parse_ok(value, stop);
+};
+let number: MlOptFloat = ml_float_of_string_opt(token);
+if !number.has {
+    if ml_len(token) == 0 { return ml_pdf_parse_none(); };
+    let value: MlPdfValue = ml_pdf_value_empty();
+    value.kind = 7;
+    return ml_pdf_parse_ok(value, stop);
+};
+// Indirect reference: <int> <int> R
+if !ml_contains_byte(token, 46) {
+    let at: i64 = ml_pdf_skip(text, stop);
+    let gen_stop: i64 = at;
+    while gen_stop < ml_len(text) && ml_byte(text, gen_stop) >= 48 && ml_byte(text, gen_stop) <= 57 {
+        gen_stop = gen_stop + 1;
+    }
+    if gen_stop != at {
+        let after: i64 = ml_pdf_skip(text, gen_stop);
+        if after < ml_len(text) && ml_byte(text, after) == 82
+            && (after + 1 >= ml_len(text) || ml_pdf_is_delimiter(ml_byte(text, after + 1))) {
+            let ref_num: MlOptInt = ml_int_of_string_opt(token);
+            let ref_gen: MlOptInt = ml_int_of_string_opt(ml_sub(text, at, gen_stop - at));
+            if !ref_num.has || !ref_gen.has {
+                return ml_pdf_parse_raise();
+            };
+            let value: MlPdfValue = ml_pdf_value_empty();
+            value.kind = 6;
+            value.ref_num = ref_num.value;
+            value.ref_gen = ref_gen.value;
+            return ml_pdf_parse_ok(value, after + 1);
+        };
+    };
+};
+let value: MlPdfValue = ml_pdf_value_empty();
+value.kind = 1;
+value.num_bits = number.bits;
+return ml_pdf_parse_ok(value, stop);
+}
+
+// Pdf.find_all (appended to out)
+fn ml_pdf_find_all(text: Str, needle: Str, out: &Vec<i64>) {
+    let from: i64 = 0;
+    let searching: bool = true;
+    while searching {
+        let found: i64 = ml_find_sub(text, needle, from);
+        if found < 0 {
+            searching = false;
+        } else {
+            out.push(found);
+            from = found + 1;
+        };
+    }
+}
+
+// Pdf.last_value with an optional accept predicate selected by
+// accept_kind: 0 = accept all, 1 = VArray (VBytes _ :: _).
+// Status mirrors ml_pdf_parse (2 = raise propagates).
+fn ml_pdf_last_value(text: Str, key: string, accept_kind: i64) -> MlPdfParse {
+    let needle: Str = str_cat(ml_s("/"), ml_s(key));
+    let indices: Vec<i64> = Vec::new();
+    ml_pdf_find_all(text, needle, &indices);
+    let k: i64 = len(indices) - 1;
+    while k >= 0 {
+        let index: i64 = indices[k];
+        let after: i64 = index + ml_len(needle);
+        let rejected: bool = false;
+        if after < ml_len(text) {
+            let c: i64 = ml_byte(text, after);
+            if (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                || (c >= 48 && c <= 57) || c == 35 {
+                rejected = true;
+            };
+        };
+        if !rejected {
+            let parsed: MlPdfParse = ml_pdf_parse(text, after);
+            if parsed.status == 2 { return parsed; };
+            if parsed.status == 1 {
+                let accepted: bool = true;
+                if accept_kind == 1 {
+                    accepted = parsed.value.kind == 5 && len(parsed.value.items) > 0
+                        && parsed.value.items[0].kind == 3;
+                };
+                if accepted { return parsed; };
+            };
+        };
+        k = k - 1;
+    }
+    return ml_pdf_parse_none();
+}
+
+// Pdf.encrypt_dictionary
+fn ml_pdf_encrypt_dictionary(text: Str) -> MlPdfParse {
+    let last: MlPdfParse = ml_pdf_last_value(text, "Encrypt", 0);
+    if last.status != 1 { return last; };
+    if last.value.kind == 4 { return last; };
+    if last.value.kind != 6 { return ml_pdf_parse_none(); };
+    let marker: Str = str_cat(str_cat(str_cat(
+        ml_int_str(last.value.ref_num), ml_s(" ")),
+        ml_int_str(last.value.ref_gen)), ml_s(" obj"));
+    let indices: Vec<i64> = Vec::new();
+    ml_pdf_find_all(text, marker, &indices);
+    let k: i64 = len(indices) - 1;
+    while k >= 0 {
+        let index: i64 = indices[k];
+        let before_ok: bool = index == 0
+            || !(ml_byte(text, index - 1) >= 48 && ml_byte(text, index - 1) <= 57);
+        let after: i64 = index + ml_len(marker);
+        let after_ok: bool = true;
+        if after < ml_len(text) {
+            let c: i64 = ml_byte(text, after);
+            if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+                after_ok = false;
+            };
+        };
+        if before_ok && after_ok {
+            let parsed: MlPdfParse = ml_pdf_parse(text, after);
+            if parsed.status == 2 { return parsed; };
+            if parsed.status == 1 && parsed.value.kind == 4 {
+                return parsed;
+            };
+        };
+        k = k - 1;
+    }
+    return ml_pdf_parse_none();
+}
+
+// Pdf.padding
+fn ml_pdf_padding() -> Str {
+    return ml_pdf_hex_decode(ml_s("28bf4e5e4e758a4164004e56fffa01082e2e00b6d0683e802f0ca9fe6453697a"));
+}
+
+struct MlBytesResult {
+    status: i64,
+    data: Str,
+}
+
+// Pdf.rc4 (status 2 = Division_by_zero on an empty key)
+fn ml_pdf_rc4(key: Str, data: Str) -> MlBytesResult {
+    if ml_len(key) == 0 && ml_len(data) >= 0 {
+        // The KSA loop runs 256 iterations regardless of data,
+        // indexing key.[i mod String.length key].
+        return MlBytesResult { status: 2, data: ml_s("") };
+    };
+    let state: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 256 {
+        state.push(i);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    let a: i64 = 0;
+    while a < 256 {
+        j = (j + state[a] + ml_byte(key, a % ml_len(key))) & 255;
+        let tmp: i64 = state[a];
+        state[a] = state[j];
+        state[j] = tmp;
+        a = a + 1;
+    }
+    let out: Str = ml_s("");
+    let x: i64 = 0;
+    let y: i64 = 0;
+    let n: i64 = 0;
+    while n < ml_len(data) {
+        x = (x + 1) & 255;
+        y = (y + state[x]) & 255;
+        let tmp: i64 = state[x];
+        state[x] = state[y];
+        state[y] = tmp;
+        out = str_cat(out, ml_byte_str(ml_byte(data, n) ^ state[(state[x] + state[y]) & 255]));
+        n = n + 1;
+    }
+    return MlBytesResult { status: 1, data: out };
+}
+
+// Pdf.sub
+fn ml_pdf_sub(bytes: Str, start: i64, length: i64) -> Str {
+    let n: i64 = length;
+    if n > ml_len(bytes) - start { n = ml_len(bytes) - start; };
+    if n <= 0 { return ml_s(""); };
+    return ml_sub(bytes, start, n);
+}
+// MD5 (Digest.string) round constants.
+fn ml_md5_k(i: i64) -> u64 {
+    if i == 0 { return 3614090360; };
+    if i == 1 { return 3905402710; };
+    if i == 2 { return 606105819; };
+    if i == 3 { return 3250441966; };
+    if i == 4 { return 4118548399; };
+    if i == 5 { return 1200080426; };
+    if i == 6 { return 2821735955; };
+    if i == 7 { return 4249261313; };
+    if i == 8 { return 1770035416; };
+    if i == 9 { return 2336552879; };
+    if i == 10 { return 4294925233; };
+    if i == 11 { return 2304563134; };
+    if i == 12 { return 1804603682; };
+    if i == 13 { return 4254626195; };
+    if i == 14 { return 2792965006; };
+    if i == 15 { return 1236535329; };
+    if i == 16 { return 4129170786; };
+    if i == 17 { return 3225465664; };
+    if i == 18 { return 643717713; };
+    if i == 19 { return 3921069994; };
+    if i == 20 { return 3593408605; };
+    if i == 21 { return 38016083; };
+    if i == 22 { return 3634488961; };
+    if i == 23 { return 3889429448; };
+    if i == 24 { return 568446438; };
+    if i == 25 { return 3275163606; };
+    if i == 26 { return 4107603335; };
+    if i == 27 { return 1163531501; };
+    if i == 28 { return 2850285829; };
+    if i == 29 { return 4243563512; };
+    if i == 30 { return 1735328473; };
+    if i == 31 { return 2368359562; };
+    if i == 32 { return 4294588738; };
+    if i == 33 { return 2272392833; };
+    if i == 34 { return 1839030562; };
+    if i == 35 { return 4259657740; };
+    if i == 36 { return 2763975236; };
+    if i == 37 { return 1272893353; };
+    if i == 38 { return 4139469664; };
+    if i == 39 { return 3200236656; };
+    if i == 40 { return 681279174; };
+    if i == 41 { return 3936430074; };
+    if i == 42 { return 3572445317; };
+    if i == 43 { return 76029189; };
+    if i == 44 { return 3654602809; };
+    if i == 45 { return 3873151461; };
+    if i == 46 { return 530742520; };
+    if i == 47 { return 3299628645; };
+    if i == 48 { return 4096336452; };
+    if i == 49 { return 1126891415; };
+    if i == 50 { return 2878612391; };
+    if i == 51 { return 4237533241; };
+    if i == 52 { return 1700485571; };
+    if i == 53 { return 2399980690; };
+    if i == 54 { return 4293915773; };
+    if i == 55 { return 2240044497; };
+    if i == 56 { return 1873313359; };
+    if i == 57 { return 4264355552; };
+    if i == 58 { return 2734768916; };
+    if i == 59 { return 1309151649; };
+    if i == 60 { return 4149444226; };
+    if i == 61 { return 3174756917; };
+    if i == 62 { return 718787259; };
+    if i == 63 { return 3951481745; };
+    return 0;
+}
+
+fn ml_md5_s(i: i64) -> u64 {
+    if i == 0 { return 7; };
+    if i == 1 { return 12; };
+    if i == 2 { return 17; };
+    if i == 3 { return 22; };
+    if i == 4 { return 7; };
+    if i == 5 { return 12; };
+    if i == 6 { return 17; };
+    if i == 7 { return 22; };
+    if i == 8 { return 7; };
+    if i == 9 { return 12; };
+    if i == 10 { return 17; };
+    if i == 11 { return 22; };
+    if i == 12 { return 7; };
+    if i == 13 { return 12; };
+    if i == 14 { return 17; };
+    if i == 15 { return 22; };
+    if i == 16 { return 5; };
+    if i == 17 { return 9; };
+    if i == 18 { return 14; };
+    if i == 19 { return 20; };
+    if i == 20 { return 5; };
+    if i == 21 { return 9; };
+    if i == 22 { return 14; };
+    if i == 23 { return 20; };
+    if i == 24 { return 5; };
+    if i == 25 { return 9; };
+    if i == 26 { return 14; };
+    if i == 27 { return 20; };
+    if i == 28 { return 5; };
+    if i == 29 { return 9; };
+    if i == 30 { return 14; };
+    if i == 31 { return 20; };
+    if i == 32 { return 4; };
+    if i == 33 { return 11; };
+    if i == 34 { return 16; };
+    if i == 35 { return 23; };
+    if i == 36 { return 4; };
+    if i == 37 { return 11; };
+    if i == 38 { return 16; };
+    if i == 39 { return 23; };
+    if i == 40 { return 4; };
+    if i == 41 { return 11; };
+    if i == 42 { return 16; };
+    if i == 43 { return 23; };
+    if i == 44 { return 4; };
+    if i == 45 { return 11; };
+    if i == 46 { return 16; };
+    if i == 47 { return 23; };
+    if i == 48 { return 6; };
+    if i == 49 { return 10; };
+    if i == 50 { return 15; };
+    if i == 51 { return 21; };
+    if i == 52 { return 6; };
+    if i == 53 { return 10; };
+    if i == 54 { return 15; };
+    if i == 55 { return 21; };
+    if i == 56 { return 6; };
+    if i == 57 { return 10; };
+    if i == 58 { return 15; };
+    if i == 59 { return 21; };
+    if i == 60 { return 6; };
+    if i == 61 { return 10; };
+    if i == 62 { return 15; };
+    if i == 63 { return 21; };
+    return 0;
+}
+
+// SHA-256 (Provider_bedrock.sha256_raw) constants.
+fn ml_sha256_k(i: i64) -> u64 {
+    if i == 0 { return 1116352408; };
+    if i == 1 { return 1899447441; };
+    if i == 2 { return 3049323471; };
+    if i == 3 { return 3921009573; };
+    if i == 4 { return 961987163; };
+    if i == 5 { return 1508970993; };
+    if i == 6 { return 2453635748; };
+    if i == 7 { return 2870763221; };
+    if i == 8 { return 3624381080; };
+    if i == 9 { return 310598401; };
+    if i == 10 { return 607225278; };
+    if i == 11 { return 1426881987; };
+    if i == 12 { return 1925078388; };
+    if i == 13 { return 2162078206; };
+    if i == 14 { return 2614888103; };
+    if i == 15 { return 3248222580; };
+    if i == 16 { return 3835390401; };
+    if i == 17 { return 4022224774; };
+    if i == 18 { return 264347078; };
+    if i == 19 { return 604807628; };
+    if i == 20 { return 770255983; };
+    if i == 21 { return 1249150122; };
+    if i == 22 { return 1555081692; };
+    if i == 23 { return 1996064986; };
+    if i == 24 { return 2554220882; };
+    if i == 25 { return 2821834349; };
+    if i == 26 { return 2952996808; };
+    if i == 27 { return 3210313671; };
+    if i == 28 { return 3336571891; };
+    if i == 29 { return 3584528711; };
+    if i == 30 { return 113926993; };
+    if i == 31 { return 338241895; };
+    if i == 32 { return 666307205; };
+    if i == 33 { return 773529912; };
+    if i == 34 { return 1294757372; };
+    if i == 35 { return 1396182291; };
+    if i == 36 { return 1695183700; };
+    if i == 37 { return 1986661051; };
+    if i == 38 { return 2177026350; };
+    if i == 39 { return 2456956037; };
+    if i == 40 { return 2730485921; };
+    if i == 41 { return 2820302411; };
+    if i == 42 { return 3259730800; };
+    if i == 43 { return 3345764771; };
+    if i == 44 { return 3516065817; };
+    if i == 45 { return 3600352804; };
+    if i == 46 { return 4094571909; };
+    if i == 47 { return 275423344; };
+    if i == 48 { return 430227734; };
+    if i == 49 { return 506948616; };
+    if i == 50 { return 659060556; };
+    if i == 51 { return 883997877; };
+    if i == 52 { return 958139571; };
+    if i == 53 { return 1322822218; };
+    if i == 54 { return 1537002063; };
+    if i == 55 { return 1747873779; };
+    if i == 56 { return 1955562222; };
+    if i == 57 { return 2024104815; };
+    if i == 58 { return 2227730452; };
+    if i == 59 { return 2361852424; };
+    if i == 60 { return 2428436474; };
+    if i == 61 { return 2756734187; };
+    if i == 62 { return 3204031479; };
+    if i == 63 { return 3329325298; };
+    return 0;
+}
+
+fn ml_sha256_h(i: i64) -> u64 {
+    if i == 0 { return 1779033703; };
+    if i == 1 { return 3144134277; };
+    if i == 2 { return 1013904242; };
+    if i == 3 { return 2773480762; };
+    if i == 4 { return 1359893119; };
+    if i == 5 { return 2600822924; };
+    if i == 6 { return 528734635; };
+    if i == 7 { return 1541459225; };
+    return 0;
+}
+
+fn ml_sha512_k(i: i64) -> u64 {
+    if i == 0 { return ((1116352408 as u64) << 32) | 3609767458; };
+    if i == 1 { return ((1899447441 as u64) << 32) | 602891725; };
+    if i == 2 { return ((3049323471 as u64) << 32) | 3964484399; };
+    if i == 3 { return ((3921009573 as u64) << 32) | 2173295548; };
+    if i == 4 { return ((961987163 as u64) << 32) | 4081628472; };
+    if i == 5 { return ((1508970993 as u64) << 32) | 3053834265; };
+    if i == 6 { return ((2453635748 as u64) << 32) | 2937671579; };
+    if i == 7 { return ((2870763221 as u64) << 32) | 3664609560; };
+    if i == 8 { return ((3624381080 as u64) << 32) | 2734883394; };
+    if i == 9 { return ((310598401 as u64) << 32) | 1164996542; };
+    if i == 10 { return ((607225278 as u64) << 32) | 1323610764; };
+    if i == 11 { return ((1426881987 as u64) << 32) | 3590304994; };
+    if i == 12 { return ((1925078388 as u64) << 32) | 4068182383; };
+    if i == 13 { return ((2162078206 as u64) << 32) | 991336113; };
+    if i == 14 { return ((2614888103 as u64) << 32) | 633803317; };
+    if i == 15 { return ((3248222580 as u64) << 32) | 3479774868; };
+    if i == 16 { return ((3835390401 as u64) << 32) | 2666613458; };
+    if i == 17 { return ((4022224774 as u64) << 32) | 944711139; };
+    if i == 18 { return ((264347078 as u64) << 32) | 2341262773; };
+    if i == 19 { return ((604807628 as u64) << 32) | 2007800933; };
+    if i == 20 { return ((770255983 as u64) << 32) | 1495990901; };
+    if i == 21 { return ((1249150122 as u64) << 32) | 1856431235; };
+    if i == 22 { return ((1555081692 as u64) << 32) | 3175218132; };
+    if i == 23 { return ((1996064986 as u64) << 32) | 2198950837; };
+    if i == 24 { return ((2554220882 as u64) << 32) | 3999719339; };
+    if i == 25 { return ((2821834349 as u64) << 32) | 766784016; };
+    if i == 26 { return ((2952996808 as u64) << 32) | 2566594879; };
+    if i == 27 { return ((3210313671 as u64) << 32) | 3203337956; };
+    if i == 28 { return ((3336571891 as u64) << 32) | 1034457026; };
+    if i == 29 { return ((3584528711 as u64) << 32) | 2466948901; };
+    if i == 30 { return ((113926993 as u64) << 32) | 3758326383; };
+    if i == 31 { return ((338241895 as u64) << 32) | 168717936; };
+    if i == 32 { return ((666307205 as u64) << 32) | 1188179964; };
+    if i == 33 { return ((773529912 as u64) << 32) | 1546045734; };
+    if i == 34 { return ((1294757372 as u64) << 32) | 1522805485; };
+    if i == 35 { return ((1396182291 as u64) << 32) | 2643833823; };
+    if i == 36 { return ((1695183700 as u64) << 32) | 2343527390; };
+    if i == 37 { return ((1986661051 as u64) << 32) | 1014477480; };
+    if i == 38 { return ((2177026350 as u64) << 32) | 1206759142; };
+    if i == 39 { return ((2456956037 as u64) << 32) | 344077627; };
+    if i == 40 { return ((2730485921 as u64) << 32) | 1290863460; };
+    if i == 41 { return ((2820302411 as u64) << 32) | 3158454273; };
+    if i == 42 { return ((3259730800 as u64) << 32) | 3505952657; };
+    if i == 43 { return ((3345764771 as u64) << 32) | 106217008; };
+    if i == 44 { return ((3516065817 as u64) << 32) | 3606008344; };
+    if i == 45 { return ((3600352804 as u64) << 32) | 1432725776; };
+    if i == 46 { return ((4094571909 as u64) << 32) | 1467031594; };
+    if i == 47 { return ((275423344 as u64) << 32) | 851169720; };
+    if i == 48 { return ((430227734 as u64) << 32) | 3100823752; };
+    if i == 49 { return ((506948616 as u64) << 32) | 1363258195; };
+    if i == 50 { return ((659060556 as u64) << 32) | 3750685593; };
+    if i == 51 { return ((883997877 as u64) << 32) | 3785050280; };
+    if i == 52 { return ((958139571 as u64) << 32) | 3318307427; };
+    if i == 53 { return ((1322822218 as u64) << 32) | 3812723403; };
+    if i == 54 { return ((1537002063 as u64) << 32) | 2003034995; };
+    if i == 55 { return ((1747873779 as u64) << 32) | 3602036899; };
+    if i == 56 { return ((1955562222 as u64) << 32) | 1575990012; };
+    if i == 57 { return ((2024104815 as u64) << 32) | 1125592928; };
+    if i == 58 { return ((2227730452 as u64) << 32) | 2716904306; };
+    if i == 59 { return ((2361852424 as u64) << 32) | 442776044; };
+    if i == 60 { return ((2428436474 as u64) << 32) | 593698344; };
+    if i == 61 { return ((2756734187 as u64) << 32) | 3733110249; };
+    if i == 62 { return ((3204031479 as u64) << 32) | 2999351573; };
+    if i == 63 { return ((3329325298 as u64) << 32) | 3815920427; };
+    if i == 64 { return ((3391569614 as u64) << 32) | 3928383900; };
+    if i == 65 { return ((3515267271 as u64) << 32) | 566280711; };
+    if i == 66 { return ((3940187606 as u64) << 32) | 3454069534; };
+    if i == 67 { return ((4118630271 as u64) << 32) | 4000239992; };
+    if i == 68 { return ((116418474 as u64) << 32) | 1914138554; };
+    if i == 69 { return ((174292421 as u64) << 32) | 2731055270; };
+    if i == 70 { return ((289380356 as u64) << 32) | 3203993006; };
+    if i == 71 { return ((460393269 as u64) << 32) | 320620315; };
+    if i == 72 { return ((685471733 as u64) << 32) | 587496836; };
+    if i == 73 { return ((852142971 as u64) << 32) | 1086792851; };
+    if i == 74 { return ((1017036298 as u64) << 32) | 365543100; };
+    if i == 75 { return ((1126000580 as u64) << 32) | 2618297676; };
+    if i == 76 { return ((1288033470 as u64) << 32) | 3409855158; };
+    if i == 77 { return ((1501505948 as u64) << 32) | 4234509866; };
+    if i == 78 { return ((1607167915 as u64) << 32) | 987167468; };
+    if i == 79 { return ((1816402316 as u64) << 32) | 1246189591; };
+    return 0;
+}
+
+fn ml_sha512_h(i: i64) -> u64 {
+    if i == 0 { return ((1779033703 as u64) << 32) | 4089235720; };
+    if i == 1 { return ((3144134277 as u64) << 32) | 2227873595; };
+    if i == 2 { return ((1013904242 as u64) << 32) | 4271175723; };
+    if i == 3 { return ((2773480762 as u64) << 32) | 1595750129; };
+    if i == 4 { return ((1359893119 as u64) << 32) | 2917565137; };
+    if i == 5 { return ((2600822924 as u64) << 32) | 725511199; };
+    if i == 6 { return ((528734635 as u64) << 32) | 4215389547; };
+    if i == 7 { return ((1541459225 as u64) << 32) | 327033209; };
+    return 0;
+}
+
+fn ml_sha384_h(i: i64) -> u64 {
+    if i == 0 { return ((3418070365 as u64) << 32) | 3238371032; };
+    if i == 1 { return ((1654270250 as u64) << 32) | 914150663; };
+    if i == 2 { return ((2438529370 as u64) << 32) | 812702999; };
+    if i == 3 { return ((355462360 as u64) << 32) | 4144912697; };
+    if i == 4 { return ((1731405415 as u64) << 32) | 4290775857; };
+    if i == 5 { return ((2394180231 as u64) << 32) | 1750603025; };
+    if i == 6 { return ((3675008525 as u64) << 32) | 1694076839; };
+    if i == 7 { return ((1203062813 as u64) << 32) | 3204075428; };
+    return 0;
+}
+
+fn ml_m32(x: u64) -> u64 {
+    return x & 4294967295;
+}
+
+fn ml_rotr32(x: u64, n: u64) -> u64 {
+    return ml_m32((x >> n) | (x << (32 - n)));
+}
+
+fn ml_rotl32(x: u64, n: u64) -> u64 {
+    return ml_m32((x << n) | (x >> (32 - n)));
+}
+
+// Byte at i of a Str as u64 (0 past the end is never read).
+fn ml_ubyte(s: Str, i: i64) -> u64 {
+    return ml_byte(s, i) as u64;
+}
+
+// MD5 raw digest (Digest.string), 16 bytes.
+fn ml_md5_raw(text: Str) -> Str {
+    let len: i64 = ml_len(text);
+    let padded_len: i64 = ((len + 9 + 63) / 64) * 64;
+    let padded: Str = text;
+    padded = str_cat(padded, ml_byte_str(128));
+    while ml_len(padded) < padded_len - 8 {
+        padded = str_cat(padded, ml_byte_str(0));
+    }
+    let bitlen: u64 = (len as u64) * 8;
+    let shift: i64 = 0;
+    while shift < 64 {
+        padded = str_cat(padded, ml_byte_str(((bitlen >> (shift as u64)) & 255) as i64));
+        shift = shift + 8;
+    }
+    let a0: u64 = 1732584193;
+    let b0: u64 = 4023233417;
+    let c0: u64 = 2562383102;
+    let d0: u64 = 271733878;
+    let block: i64 = 0;
+    while block < padded_len / 64 {
+        let a: u64 = a0;
+        let b: u64 = b0;
+        let c: u64 = c0;
+        let d: u64 = d0;
+        let i: i64 = 0;
+        while i < 64 {
+            let f: u64 = 0;
+            let g: i64 = 0;
+            if i < 16 {
+                f = (b & c) | ((4294967295 ^ b) & d);
+                g = i;
+            } else if i < 32 {
+                f = (d & b) | ((4294967295 ^ d) & c);
+                g = (5 * i + 1) % 16;
+            } else if i < 48 {
+                f = b ^ c ^ d;
+                g = (3 * i + 5) % 16;
+            } else {
+                f = c ^ (b | (4294967295 ^ d));
+                g = (7 * i) % 16;
+            };
+            let o: i64 = block * 64 + g * 4;
+            let word: u64 = ml_ubyte(padded, o) | (ml_ubyte(padded, o + 1) << 8)
+                | (ml_ubyte(padded, o + 2) << 16) | (ml_ubyte(padded, o + 3) << 24);
+            let sum: u64 = ml_m32(a + f + ml_md5_k(i) + word);
+            a = d;
+            d = c;
+            c = b;
+            b = ml_m32(b + ml_rotl32(sum, ml_md5_s(i)));
+            i = i + 1;
+        }
+        a0 = ml_m32(a0 + a);
+        b0 = ml_m32(b0 + b);
+        c0 = ml_m32(c0 + c);
+        d0 = ml_m32(d0 + d);
+        block = block + 1;
+    }
+    let out: Str = ml_s("");
+    let words: Vec<u64> = Vec::new();
+    words.push(a0);
+    words.push(b0);
+    words.push(c0);
+    words.push(d0);
+    let w: i64 = 0;
+    while w < 4 {
+        let j: i64 = 0;
+        while j < 4 {
+            out = str_cat(out, ml_byte_str(((words[w] >> ((8 * j) as u64)) & 255) as i64));
+            j = j + 1;
+        }
+        w = w + 1;
+    }
+    return out;
+}
+
+// SHA-256 raw digest (Provider_bedrock.sha256_raw), 32 bytes.
+fn ml_sha256_raw(text: Str) -> Str {
+    let len: i64 = ml_len(text);
+    let padded_len: i64 = ((len + 9 + 63) / 64) * 64;
+    let padded: Str = text;
+    padded = str_cat(padded, ml_byte_str(128));
+    while ml_len(padded) < padded_len - 8 {
+        padded = str_cat(padded, ml_byte_str(0));
+    }
+    let bitlen: u64 = (len as u64) * 8;
+    let shift: i64 = 56;
+    while shift >= 0 {
+        padded = str_cat(padded, ml_byte_str(((bitlen >> (shift as u64)) & 255) as i64));
+        shift = shift - 8;
+    }
+    let h: Vec<u64> = Vec::new();
+    let hi: i64 = 0;
+    while hi < 8 {
+        h.push(ml_sha256_h(hi));
+        hi = hi + 1;
+    }
+    let block: i64 = 0;
+    while block < padded_len / 64 {
+        let w: Vec<u64> = Vec::new();
+        let i: i64 = 0;
+        while i < 16 {
+            let o: i64 = block * 64 + i * 4;
+            w.push((ml_ubyte(padded, o) << 24) | (ml_ubyte(padded, o + 1) << 16)
+                | (ml_ubyte(padded, o + 2) << 8) | ml_ubyte(padded, o + 3));
+            i = i + 1;
+        }
+        while i < 64 {
+            let s0: u64 = ml_rotr32(w[i - 15], 7) ^ ml_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            let s1: u64 = ml_rotr32(w[i - 2], 17) ^ ml_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w.push(ml_m32(w[i - 16] + s0 + w[i - 7] + s1));
+            i = i + 1;
+        }
+        let a: u64 = h[0];
+        let b: u64 = h[1];
+        let c: u64 = h[2];
+        let d: u64 = h[3];
+        let e: u64 = h[4];
+        let f: u64 = h[5];
+        let g: u64 = h[6];
+        let hh: u64 = h[7];
+        let t: i64 = 0;
+        while t < 64 {
+            let s1: u64 = ml_rotr32(e, 6) ^ ml_rotr32(e, 11) ^ ml_rotr32(e, 25);
+            let ch: u64 = (e & f) ^ ((4294967295 ^ e) & g);
+            let temp1: u64 = ml_m32(hh + s1 + ch + ml_sha256_k(t) + w[t]);
+            let s0: u64 = ml_rotr32(a, 2) ^ ml_rotr32(a, 13) ^ ml_rotr32(a, 22);
+            let maj: u64 = (a & b) ^ (a & c) ^ (b & c);
+            let temp2: u64 = ml_m32(s0 + maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = ml_m32(d + temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = ml_m32(temp1 + temp2);
+            t = t + 1;
+        }
+        h[0] = ml_m32(h[0] + a);
+        h[1] = ml_m32(h[1] + b);
+        h[2] = ml_m32(h[2] + c);
+        h[3] = ml_m32(h[3] + d);
+        h[4] = ml_m32(h[4] + e);
+        h[5] = ml_m32(h[5] + f);
+        h[6] = ml_m32(h[6] + g);
+        h[7] = ml_m32(h[7] + hh);
+        block = block + 1;
+    }
+    let out: Str = ml_s("");
+    let w: i64 = 0;
+    while w < 8 {
+        let j: i64 = 3;
+        while j >= 0 {
+            out = str_cat(out, ml_byte_str(((h[w] >> ((8 * j) as u64)) & 255) as i64));
+            j = j - 1;
+        }
+        w = w + 1;
+    }
+    return out;
+}
+
+// Pdf.file_key; permissions is the raw /P value (kind 1 =
+// VNumber) or any other kind for the OCaml None/other case.
+fn ml_pdf_file_key(owner: Str, permissions: &MlPdfValue, id: Str, revision: i64, length: i64, metadata: bool) -> Str {
+    let perm_value: i64 = 0;
+    if permissions.kind == 1 {
+        perm_value = ml_int_of_float(f64_from_bits(permissions.num_bits));
+    };
+    let perm_bytes: Str = ml_s("");
+    let i: i64 = 0;
+    while i < 4 {
+        perm_bytes = str_cat(perm_bytes, ml_byte_str((perm_value >> (8 * i)) & 255));
+        i = i + 1;
+    }
+    let input: Str = str_cat(str_cat(str_cat(
+        ml_pdf_padding(), ml_pdf_sub(owner, 0, 32)), perm_bytes), id);
+    if revision >= 4 && !metadata {
+        input = str_cat(input, ml_pdf_hex_decode(ml_s("ffffffff")));
+    };
+    let key: Str = ml_pdf_sub(ml_md5_raw(input), 0, length);
+    if revision >= 3 {
+        let round: i64 = 0;
+        while round < 50 {
+            key = ml_pdf_sub(ml_md5_raw(key), 0, length);
+            round = round + 1;
+        }
+    };
+    return key;
+}
+
+fn ml_not64(x: u64) -> u64 {
+    return ((0 as u64) - 1) ^ x;
+}
+
+fn ml_rotr64(x: u64, n: u64) -> u64 {
+    return (x >> n) | (x << (64 - n));
+}
+
+// Pdf.sha512_family; which: 0 = SHA-512, 1 = SHA-384.
+fn ml_sha512_family(which: i64, output_len: i64, message: Str) -> Str {
+    let len: i64 = ml_len(message);
+    let padded_len: i64 = ((len + 17 + 127) / 128) * 128;
+    let padded: Str = message;
+    padded = str_cat(padded, ml_byte_str(128));
+    while ml_len(padded) < padded_len - 8 {
+        padded = str_cat(padded, ml_byte_str(0));
+    }
+    let bitlen: u64 = (len as u64) * 8;
+    let shift: i64 = 56;
+    while shift >= 0 {
+        padded = str_cat(padded, ml_byte_str(((bitlen >> (shift as u64)) & 255) as i64));
+        shift = shift - 8;
+    }
+    let h: Vec<u64> = Vec::new();
+    let hi: i64 = 0;
+    while hi < 8 {
+        if which == 0 { h.push(ml_sha512_h(hi)); } else { h.push(ml_sha384_h(hi)); };
+        hi = hi + 1;
+    }
+    let block: i64 = 0;
+    while block < padded_len / 128 {
+        let w: Vec<u64> = Vec::new();
+        let i: i64 = 0;
+        while i < 16 {
+            let word: u64 = 0;
+            let j: i64 = 0;
+            while j < 8 {
+                word = (word << 8) | ml_ubyte(padded, block * 128 + i * 8 + j);
+                j = j + 1;
+            }
+            w.push(word);
+            i = i + 1;
+        }
+        while i < 80 {
+            let s0: u64 = ml_rotr64(w[i - 15], 1) ^ ml_rotr64(w[i - 15], 8) ^ (w[i - 15] >> 7);
+            let s1: u64 = ml_rotr64(w[i - 2], 19) ^ ml_rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6);
+            w.push(w[i - 16] + s0 + w[i - 7] + s1);
+            i = i + 1;
+        }
+        let a: u64 = h[0];
+        let b: u64 = h[1];
+        let c: u64 = h[2];
+        let d: u64 = h[3];
+        let e: u64 = h[4];
+        let f: u64 = h[5];
+        let g: u64 = h[6];
+        let hh: u64 = h[7];
+        let t: i64 = 0;
+        while t < 80 {
+            let s1: u64 = ml_rotr64(e, 14) ^ ml_rotr64(e, 18) ^ ml_rotr64(e, 41);
+            let ch: u64 = (e & f) ^ (ml_not64(e) & g);
+            let temp1: u64 = hh + s1 + ch + ml_sha512_k(t) + w[t];
+            let s0: u64 = ml_rotr64(a, 28) ^ ml_rotr64(a, 34) ^ ml_rotr64(a, 39);
+            let maj: u64 = (a & b) ^ (a & c) ^ (b & c);
+            let temp2: u64 = s0 + maj;
+            hh = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+            t = t + 1;
+        }
+        h[0] = h[0] + a;
+        h[1] = h[1] + b;
+        h[2] = h[2] + c;
+        h[3] = h[3] + d;
+        h[4] = h[4] + e;
+        h[5] = h[5] + f;
+        h[6] = h[6] + g;
+        h[7] = h[7] + hh;
+        block = block + 1;
+    }
+    let out: Str = ml_s("");
+    let w: i64 = 0;
+    while w < 8 {
+        let j: i64 = 7;
+        while j >= 0 {
+            out = str_cat(out, ml_byte_str(((h[w] >> ((8 * j) as u64)) & 255) as i64));
+            j = j - 1;
+        }
+        w = w + 1;
+    }
+    return ml_pdf_sub(out, 0, output_len);
+}
+
+fn ml_sha512(message: Str) -> Str {
+    return ml_sha512_family(0, 64, message);
+}
+
+fn ml_sha384(message: Str) -> Str {
+    return ml_sha512_family(1, 48, message);
+}
+
+// Pdf.aes_sbox, derived as in the original.
+fn ml_aes_sbox() -> Vec<i64> {
+    let sbox: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 256 {
+        let inverse: i64 = 0;
+        if i != 0 {
+            // gf_pow i 254
+            let base: i64 = i;
+            let exponent: i64 = 254;
+            let acc: i64 = 1;
+            while exponent != 0 {
+                if exponent & 1 != 0 {
+                    acc = ml_gf_mul(acc, base);
+                };
+                base = ml_gf_mul(base, base);
+                exponent = exponent >> 1;
+            }
+            inverse = acc;
+        };
+        let value: i64 = inverse
+            ^ ml_rotl8(inverse, 1) ^ ml_rotl8(inverse, 2)
+            ^ ml_rotl8(inverse, 3) ^ ml_rotl8(inverse, 4) ^ 99;
+        sbox.push(value & 255);
+        i = i + 1;
+    }
+    return sbox;
+}
+
+fn ml_gf_mul(a_in: i64, b_in: i64) -> i64 {
+    let a: i64 = a_in;
+    let b: i64 = b_in;
+    let acc: i64 = 0;
+    while b != 0 {
+        if b & 1 != 0 { acc = acc ^ a; };
+        if a & 128 != 0 {
+            a = ((a << 1) ^ 283) & 255;
+        } else {
+            a = (a << 1) & 255;
+        };
+        b = b >> 1;
+    }
+    return acc;
+}
+
+fn ml_rotl8(x: i64, n: i64) -> i64 {
+    return ((x << n) | (x >> (8 - n))) & 255;
+}
+
+// Pdf.aes128_encrypt_block with a precomputed sbox.
+fn ml_aes128_encrypt_block(sbox: &Vec<i64>, key: Str, block: Str) -> Str {
+    let words: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 44 {
+        words.push(0);
+        i = i + 1;
+    }
+    let w: i64 = 0;
+    while w < 4 {
+        words[w] = (ml_byte(key, 4 * w) << 24) | (ml_byte(key, 4 * w + 1) << 16)
+            | (ml_byte(key, 4 * w + 2) << 8) | ml_byte(key, 4 * w + 3);
+        w = w + 1;
+    }
+    let rcon: Vec<i64> = Vec::new();
+    rcon.push(1); rcon.push(2); rcon.push(4); rcon.push(8); rcon.push(16);
+    rcon.push(32); rcon.push(64); rcon.push(128); rcon.push(27); rcon.push(54);
+    let k: i64 = 4;
+    while k < 44 {
+        let temp: i64 = words[k - 1];
+        if k % 4 == 0 {
+            let rotated: i64 = ((words[k - 1] << 8) | (words[k - 1] >> 24)) & 4294967295;
+            temp = (sbox[(rotated >> 24) & 255] << 24)
+                | (sbox[(rotated >> 16) & 255] << 16)
+                | (sbox[(rotated >> 8) & 255] << 8)
+                | sbox[rotated & 255];
+            temp = temp ^ (rcon[k / 4 - 1] << 24);
+        };
+        words[k] = (words[k - 4] ^ temp) & 4294967295;
+        k = k + 1;
+    }
+    let state: Vec<i64> = Vec::new();
+    let s: i64 = 0;
+    while s < 16 {
+        state.push(ml_byte(block, s));
+        s = s + 1;
+    }
+    ml_aes_add_round_key(&state, &words, 0);
+    let round: i64 = 1;
+    while round <= 10 {
+        let i2: i64 = 0;
+        while i2 < 16 {
+            state[i2] = sbox[state[i2]];
+            i2 = i2 + 1;
+        }
+        let shifted: Vec<i64> = Vec::new();
+        let c0: i64 = 0;
+        while c0 < 16 {
+            shifted.push(state[c0]);
+            c0 = c0 + 1;
+        }
+        let row: i64 = 0;
+        while row < 4 {
+            let column: i64 = 0;
+            while column < 4 {
+                shifted[column * 4 + row] = state[((column + row) % 4) * 4 + row];
+                column = column + 1;
+            }
+            row = row + 1;
+        }
+        let c1: i64 = 0;
+        while c1 < 16 {
+            state[c1] = shifted[c1];
+            c1 = c1 + 1;
+        }
+        if round < 10 {
+            let column: i64 = 0;
+            while column < 4 {
+                let a0: i64 = state[column * 4];
+                let a1: i64 = state[column * 4 + 1];
+                let a2: i64 = state[column * 4 + 2];
+                let a3: i64 = state[column * 4 + 3];
+                state[column * 4] = ml_xtime(a0) ^ (ml_xtime(a1) ^ a1) ^ a2 ^ a3;
+                state[column * 4 + 1] = a0 ^ ml_xtime(a1) ^ (ml_xtime(a2) ^ a2) ^ a3;
+                state[column * 4 + 2] = a0 ^ a1 ^ ml_xtime(a2) ^ (ml_xtime(a3) ^ a3);
+                state[column * 4 + 3] = (ml_xtime(a0) ^ a0) ^ a1 ^ a2 ^ ml_xtime(a3);
+                column = column + 1;
+            }
+        };
+        ml_aes_add_round_key(&state, &words, round);
+        round = round + 1;
+    }
+    let out: Str = ml_s("");
+    let o: i64 = 0;
+    while o < 16 {
+        out = str_cat(out, ml_byte_str(state[o] & 255));
+        o = o + 1;
+    }
+    return out;
+}
+
+fn ml_aes_add_round_key(state: &Vec<i64>, words: &Vec<i64>, round: i64) {
+    let column: i64 = 0;
+    while column < 4 {
+        let word: i64 = words[round * 4 + column];
+        let row: i64 = 0;
+        while row < 4 {
+            state[column * 4 + row] = state[column * 4 + row]
+                ^ ((word >> (24 - 8 * row)) & 255);
+            row = row + 1;
+        }
+        column = column + 1;
+    }
+}
+
+fn ml_xtime(x: i64) -> i64 {
+    if x & 128 != 0 {
+        return ((x << 1) ^ 283) & 255;
+    };
+    return (x << 1) & 255;
+}
+
+// Pdf.aes128_cbc_encrypt
+fn ml_aes128_cbc_encrypt(sbox: &Vec<i64>, key: Str, iv: Str, data: Str) -> Str {
+    let out: Str = ml_s("");
+    let previous: Str = iv;
+    let block: i64 = 0;
+    while block < ml_len(data) / 16 {
+        let chunk: Str = ml_s("");
+        let i: i64 = 0;
+        while i < 16 {
+            chunk = str_cat(chunk, ml_byte_str(
+                ml_byte(data, block * 16 + i) ^ ml_byte(previous, i)));
+            i = i + 1;
+        }
+        let encrypted: Str = ml_aes128_encrypt_block(sbox, key, chunk);
+        out = str_cat(out, encrypted);
+        previous = encrypted;
+        block = block + 1;
+    }
+    return out;
+}
+
+// Pdf.hardened
+fn ml_pdf_hardened(salt: Str, revision: i64) -> Str {
+    let key: Str = ml_sha256_raw(salt);
+    if revision == 5 { return key; };
+    let sbox: Vec<i64> = ml_aes_sbox();
+    let last: i64 = 0;
+    let round: i64 = 0;
+    while round < 64 || last > round - 32 {
+        let repeated: Str = ml_s("");
+        let r: i64 = 0;
+        while r < 64 {
+            repeated = str_cat(repeated, key);
+            r = r + 1;
+        }
+        let encrypted: Str = ml_aes128_cbc_encrypt(&sbox,
+            ml_pdf_sub(key, 0, 16), ml_pdf_sub(key, 16, 16), repeated);
+        let sum: i64 = 0;
+        let i: i64 = 0;
+        while i < 16 {
+            sum = sum + ml_byte(encrypted, i);
+            i = i + 1;
+        }
+        if sum % 3 == 0 {
+            key = ml_sha256_raw(encrypted);
+        } else if sum % 3 == 1 {
+            key = ml_sha384(encrypted);
+        } else {
+            key = ml_sha512(encrypted);
+        };
+        last = ml_byte(encrypted, ml_len(encrypted) - 1);
+        round = round + 1;
+    }
+    return ml_pdf_sub(key, 0, 32);
+}
+
+// Pdf.needs_password: 0 = false, 1 = true, 2 = OCaml exception.
+fn ml_pdf_needs_password(bytes: Str) -> i64 {
+    let indices: Vec<i64> = Vec::new();
+    ml_pdf_find_all(bytes, ml_s("/Encrypt"), &indices);
+    if len(indices) == 0 { return 0; };
+    let dict_parse: MlPdfParse = ml_pdf_encrypt_dictionary(bytes);
+    if dict_parse.status == 2 { return 2; };
+    if dict_parse.status != 1 { return 0; };
+    if dict_parse.value.kind != 4 { return 0; };
+    let encrypt: Vec<MlPdfEntry> = dict_parse.value.entries;
+    let filter: MlPdfParse = ml_pdf_dict_get(&encrypt, "Filter");
+    if filter.status == 1 && filter.value.kind == 0 && !ml_eq(filter.value.s, "/Standard") {
+        return 1;
+    };
+    let r_value: MlPdfParse = ml_pdf_dict_get(&encrypt, "R");
+    let o_value: MlPdfParse = ml_pdf_dict_get(&encrypt, "O");
+    let u_value: MlPdfParse = ml_pdf_dict_get(&encrypt, "U");
+    if r_value.status != 1 || r_value.value.kind != 1
+        || o_value.status != 1 || o_value.value.kind != 3
+        || u_value.status != 1 || u_value.value.kind != 3 {
+        return 0;
+    };
+    let revision: i64 = ml_int_of_float(f64_from_bits(r_value.value.num_bits));
+    let owner: Str = o_value.value.s;
+    let user: Str = u_value.value.s;
+    if revision >= 5 {
+        if str_equal(ml_pdf_hardened(ml_pdf_sub(user, 32, 8), revision), ml_pdf_sub(user, 0, 32)) {
+            return 0;
+        };
+        return 1;
+    };
+    return ml_pdf_needs_password_legacy(bytes, &encrypt, revision, owner, user);
+}
+
+fn ml_pdf_needs_password_legacy(bytes: Str, encrypt: &Vec<MlPdfEntry>, revision: i64, owner: Str, user: Str) -> i64 {
+    let id_parse: MlPdfParse = ml_pdf_last_value(bytes, "ID", 1);
+    if id_parse.status == 2 { return 2; };
+    let id: Str = ml_s("");
+    if id_parse.status == 1 {
+        id = id_parse.value.items[0].s;
+    };
+    let v_value: MlPdfParse = ml_pdf_dict_get(&encrypt, "V");
+    let length_value: MlPdfParse = ml_pdf_dict_get(&encrypt, "Length");
+    let length: i64 = 5;
+    if v_value.status == 1 && v_value.value.kind == 1
+        && f64_from_bits(v_value.value.num_bits) == 4.0 {
+        length = 16;
+    } else if revision == 2 {
+        length = 5;
+    } else if length_value.status == 1 && length_value.value.kind == 1 {
+        length = ml_int_of_float(f64_from_bits(length_value.value.num_bits)) / 8;
+    };
+    let p_value: MlPdfParse = ml_pdf_dict_get(&encrypt, "P");
+    let permissions: MlPdfValue = ml_pdf_value_empty();
+    if p_value.status == 1 { permissions = p_value.value; };
+    let metadata_value: MlPdfParse = ml_pdf_dict_get(&encrypt, "EncryptMetadata");
+    let metadata: bool = !(metadata_value.status == 1
+        && metadata_value.value.kind == 2 && !metadata_value.value.b);
+    let key: Str = ml_pdf_file_key(owner, &permissions, id, revision, length, metadata);
+    if revision == 2 {
+        let rc4: MlBytesResult = ml_pdf_rc4(key, ml_pdf_padding());
+        if rc4.status == 2 { return 2; };
+        if str_equal(rc4.data, ml_pdf_sub(user, 0, 32)) { return 0; };
+        return 1;
+    };
+    let check: Str = ml_md5_raw(str_cat(ml_pdf_padding(), id));
+    let round: i64 = 0;
+    while round <= 19 {
+        let round_key: Str = ml_s("");
+        let i: i64 = 0;
+        while i < ml_len(key) {
+            round_key = str_cat(round_key, ml_byte_str(ml_byte(key, i) ^ round));
+            i = i + 1;
+        }
+        let rc4: MlBytesResult = ml_pdf_rc4(round_key, check);
+        if rc4.status == 2 { return 2; };
+        check = rc4.data;
+        round = round + 1;
+    }
+    if str_equal(check, ml_pdf_sub(user, 0, 16)) { return 0; };
+    return 1;
+}
+
+// List.assoc_opt over a Pdf dict's entries.
+fn ml_pdf_dict_get(entries: &Vec<MlPdfEntry>, key: string) -> MlPdfParse {
+    let k: Str = ml_s(key);
+    let i: i64 = 0;
+    while i < len(entries) {
+        if str_equal(entries[i].key, k) {
+            return ml_pdf_parse_ok(entries[i].value, 0);
+        };
+        i = i + 1;
+    }
+    return ml_pdf_parse_none();
+}
+
+// ---------- unsupportedParts ----------
+
+// mime_to_modality
+fn ml_mime_to_modality(mime: Str) -> MlOptStr {
+    if ml_starts(mime, "image/") { return ml_opt_some(ml_s("image")); };
+    if ml_starts(mime, "audio/") { return ml_opt_some(ml_s("audio")); };
+    if ml_starts(mime, "video/") { return ml_opt_some(ml_s("video")); };
+    if ml_eq(mime, "application/pdf") { return ml_opt_some(ml_s("pdf")); };
+    return ml_opt_none();
+}
+
+struct MlMediaUpdate {
+    kind: i64,
+    text: Str,
+}
+
+fn ml_update_keep() -> MlMediaUpdate {
+    return MlMediaUpdate { kind: 0, text: ml_s("") };
+}
+
+// unsupported_media ~mime ~name ~inline ~capabilities_input
+// ~provider ~api. kind: 0=Keep 1=Replace_text 2=Repair_mime.
+fn ml_unsupported_media(mime: Str, has_name: bool, name: Str, has_inline: bool, inline_data: Str, capabilities_input: &Vec<Str>, has_provider: bool, provider: Str, has_api: bool, api: Str) -> MlMediaUpdate {
+    let declared: Str = mime_essence(mime);
+    let modality: MlOptStr = ml_mime_to_modality(declared);
+    if !modality.has { return ml_update_keep(); };
+    let label: Str = modality.value;
+    if has_name { label = ml_quote_s(name); };
+    let effective_mime: Str = declared;
+    if ml_eq(modality.value, "image") && has_inline {
+        if !mime_is_valid_base64(inline_data) {
+            return MlMediaUpdate { kind: 1, text: str_cat(str_cat(
+                ml_s("ERROR: Cannot read "), label),
+                ml_s(" (the image data is empty or not valid base64). Inform the user.")) };
+        };
+        match mime_detect_media_from_base64(inline_data) {
+            Some(detected) => {
+                if !ml_starts(detected, "image/") {
+                    return MlMediaUpdate { kind: 1, text: str_cat(str_cat(str_cat(str_cat(
+                        ml_s("ERROR: Cannot read "), label),
+                        ml_s(" (unsupported image format: ")), detected),
+                        ml_s("). Inform the user.")) };
+                };
+                effective_mime = detected;
+            },
+            None => {}
+        }
+    };
+    let unsupported: MlOptStr = ml_opt_none();
+    let capability_ok: bool = false;
+    let i: i64 = 0;
+    while i < len(capabilities_input) {
+        if ml_starts_str(capabilities_input[i], modality.value) {
+            capability_ok = true;
+        };
+        i = i + 1;
+    }
+    let api_unsupported: bool = false;
+    if has_api {
+        if ml_eq(modality.value, "audio") {
+            api_unsupported = !(ml_eq(api, "generate-content")
+                || ml_eq(api, "interactions") || ml_eq(api, "responses"));
+        } else if ml_eq(modality.value, "video") {
+            api_unsupported = !(ml_eq(api, "generate-content")
+                || ml_eq(api, "interactions"));
+        };
+    };
+    if !capability_ok || api_unsupported {
+        unsupported = ml_opt_some(modality.value);
+    } else if has_provider && ml_eq(provider, "xai")
+        && ml_eq(modality.value, "image")
+        && !(ml_eq(effective_mime, "image/png") || ml_eq(effective_mime, "image/jpeg")
+            || ml_eq(effective_mime, "image/webp")) {
+        unsupported = ml_opt_some(effective_mime);
+    };
+    if unsupported.has {
+        return MlMediaUpdate { kind: 1, text: str_cat(str_cat(str_cat(str_cat(
+            ml_s("ERROR: Cannot read "), label),
+            ml_s(" (this model does not support ")), unsupported.value),
+            ml_s(" input). Inform the user.")) };
+    };
+    let pdf_verdict: i64 = 0;
+    if ml_eq(modality.value, "pdf") && has_inline {
+        pdf_verdict = ml_pdf_needs_password(mime_base64_decode(inline_data));
+    };
+    if pdf_verdict == 2 {
+        return MlMediaUpdate { kind: 3, text: ml_s("") };
+    };
+    if pdf_verdict == 1 {
+        let pdf_label: Str = ml_s("pdf");
+        if has_name { pdf_label = ml_quote_s(name); };
+        return MlMediaUpdate { kind: 1, text: str_cat(str_cat(
+            ml_s("ERROR: Cannot read "), pdf_label),
+            ml_s(" (the PDF is password protected). Inform the user and ask for a copy without a password.")) };
+    };
+    if !str_equal(effective_mime, declared) {
+        return MlMediaUpdate { kind: 2, text: effective_mime };
+    };
+    return ml_update_keep();
+}
+
+// inline_base64
+fn ml_inline_base64(asset: &MlAsset) -> MlOptStr {
+    let inl: MlInline = ml_media_inline(asset);
+    if inl.has { return ml_opt_some(inl.data); };
+    return ml_opt_none();
+}
+
+// repair_asset
+fn ml_repair_asset(asset: &MlAsset, mime: Str) -> MlAsset {
+    if asset.kind == 1 {
+        return ml_asset_base64(asset.data, mime);
+    };
+    if asset.kind == 0 {
+        return ml_asset_bytes(true, mime, asset.data);
+    };
+    let out: MlAsset = asset;
+    return out;
+}
+
+// unsupported_parts_parts (appended to out)
+fn ml_unsupported_parts_parts(capabilities_input: &Vec<Str>, has_provider: bool, provider: Str, has_api: bool, api: Str, parts: &Vec<MlPart>, out: &Vec<MlPart>) -> i64 {
+    let i: i64 = 0;
+    while i < len(parts) {
+        if !parts[i].is_media {
+            ml_part_push_copy(out, &parts[i]);
+        } else {
+            let inl: MlOptStr = ml_inline_base64(&parts[i].asset);
+            let update: MlMediaUpdate = ml_unsupported_media(
+                parts[i].asset.media_type, parts[i].has_filename, parts[i].filename,
+                inl.has, inl.value, capabilities_input,
+                has_provider, provider, has_api, api);
+            if update.kind == 3 {
+                return 2;
+            } else if update.kind == 0 {
+                ml_part_push_copy(out, &parts[i]);
+            } else if update.kind == 1 {
+                ml_part_push_text(out, update.text);
+            } else {
+                ml_part_push_media(out, parts[i].has_filename, parts[i].filename,
+                    parts[i].has_native, parts[i].native,
+                    ml_repair_asset(&parts[i].asset, update.text));
+            };
+        };
+        i = i + 1;
+    }
+    return 0;
+}
+
+// unsupported_tool_content (appended to out)
+fn ml_unsupported_tool_content(capabilities_input: &Vec<Str>, has_provider: bool, provider: Str, has_api: bool, api: Str, content: &Vec<MlToolContent>, out: &Vec<MlToolContent>) -> i64 {
+    let i: i64 = 0;
+    while i < len(content) {
+        if !content[i].is_file {
+            ml_tool_content_push_copy(out, &content[i]);
+        } else {
+            let uri: Str = content[i].uri;
+            let base64: MlOptStr = ml_opt_none();
+            let lower: Str = ml_lower(uri);
+            if ml_len(lower) >= 5 && ml_eq(ml_sub(lower, 0, 5), "data:") {
+                let comma: i64 = ml_index_byte(uri, 44);
+                if comma >= 0 {
+                    let header: Str = ml_sub(lower, 5, comma - 5);
+                    if ml_len(header) >= 7
+                        && ml_eq(ml_sub(header, ml_len(header) - 7, 7), ";base64") {
+                        base64 = ml_opt_some(ml_sub(uri, comma + 1, ml_len(uri) - comma - 1));
+                    };
+                };
+            };
+            let update: MlMediaUpdate = ml_unsupported_media(
+                content[i].mime, content[i].has_name, content[i].name,
+                base64.has, base64.value, capabilities_input,
+                has_provider, provider, has_api, api);
+            if update.kind == 3 {
+                return 2;
+            } else if update.kind == 0 {
+                ml_tool_content_push_copy(out, &content[i]);
+            } else if update.kind == 1 {
+                out.push(ml_tool_content_empty());
+                out[len(out) - 1].text = update.text;
+            } else if !base64.has {
+                ml_tool_content_push_copy(out, &content[i]);
+                out[len(out) - 1].mime = update.text;
+            } else {
+                ml_tool_content_push_copy(out, &content[i]);
+                out[len(out) - 1].uri = str_cat(str_cat(str_cat(
+                    ml_s("data:"), update.text), ml_s(";base64,")), base64.value);
+                out[len(out) - 1].mime = update.text;
+            };
+        };
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ml_tool_content_push_copy(out: &Vec<MlToolContent>, item: &MlToolContent) {
+    out.push(ml_tool_content_empty());
+    let i: i64 = len(out) - 1;
+    out[i].is_file = item.is_file;
+    out[i].text = item.text;
+    out[i].uri = item.uri;
+    out[i].mime = item.mime;
+    out[i].has_name = item.has_name;
+    out[i].name = item.name;
+}
+
+fn ml_message_push_copy(out: &Vec<MlMessage>, message: &MlMessage) {
+    out.push(ml_message_empty());
+    let i: i64 = len(out) - 1;
+    out[i].kind = message.kind;
+    out[i].text = message.text;
+    out[i].has_files = message.has_files;
+    out[i].files = message.files;
+    out[i].has_skills = message.has_skills;
+    out[i].skills = message.skills;
+    out[i].content = message.content;
+}
+
+// unsupported_history (appended to out)
+fn ml_unsupported_history(capabilities_input: &Vec<Str>, has_provider: bool, provider: Str, has_api: bool, api: Str, history: &Vec<MlMessage>, out: &Vec<MlMessage>) -> i64 {
+    let i: i64 = 0;
+    while i < len(history) {
+        if history[i].kind == 0 {
+            if ml_unsupported_history_user(capabilities_input, has_provider,
+                provider, has_api, api, &history[i], out) == 2 {
+                return 2;
+            };
+        } else if history[i].kind == 1 {
+            if ml_unsupported_history_assistant(capabilities_input, has_provider,
+                provider, has_api, api, &history[i], out) == 2 {
+                return 2;
+            };
+        } else {
+            ml_message_push_copy(out, &history[i]);
+        };
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ml_unsupported_history_user(capabilities_input: &Vec<Str>, has_provider: bool, provider: Str, has_api: bool, api: Str, message: &MlMessage, out: &Vec<MlMessage>) -> i64 {
+    let files: Vec<Json> = Vec::new();
+    let error_texts: Str = ml_s("");
+    if message.has_files {
+        let j: i64 = 0;
+        while j < len(message.files) {
+            let status: i64 = ml_unsupported_history_file(capabilities_input,
+                has_provider, provider, has_api, api, &message.files[j],
+                &files);
+            if status == 2 { return 2; };
+            if status == 1 {
+                // Replace_text: error text appended after prompt.
+                error_texts = str_cat(error_texts,
+                    ml_unsupported_history_error(capabilities_input,
+                        has_provider, provider, has_api, api,
+                        &message.files[j]));
+            };
+            j = j + 1;
+        }
+    };
+    ml_message_push_copy(out, message);
+    let i: i64 = len(out) - 1;
+    out[i].text = str_cat(message.text, error_texts);
+    if len(files) == 0 {
+        out[i].has_files = false;
+        let empty: Vec<Json> = Vec::new();
+        out[i].files = empty;
+    } else {
+        out[i].has_files = true;
+        out[i].files = files;
+    };
+    return 0;
+}
+
+fn ml_json_push_copy(files: &Vec<Json>, json: &Json) {
+    files.push(json);
+}
+
+// Rewrite every "mime" field of an object JSON (Repair_mime).
+fn ml_json_rewrite_mime(json: &Json, mime: Str, files: &Vec<Json>) {
+    let fields: Vec<JsonField> = Vec::new();
+    if ml_json_object_fields(json, &fields) {
+        let new_fields: Vec<JsonField> = Vec::new();
+        let k: i64 = 0;
+        while k < len(fields) {
+            new_fields.push(JsonField { key: fields[k].key, value: fields[k].value });
+            if ml_eq(fields[k].key, "mime") {
+                new_fields[len(new_fields) - 1].value = Json::Text(mime);
+            };
+            k = k + 1;
+        }
+        files.push(Json::Obj(new_fields));
+    } else {
+        ml_json_push_copy(files, json);
+    };
+}
+
+// One user file: pushes the kept/rewritten JSON into files.
+// Returns 0 = kept or rewritten, 1 = replaced by error text
+// (nothing pushed), 2 = raise.
+fn ml_unsupported_history_file(capabilities_input: &Vec<Str>, has_provider: bool, provider: Str, has_api: bool, api: Str, json: &Json, files: &Vec<Json>) -> i64 {
+    let holder: Vec<MlAttachment> = Vec::new();
+    holder.push(ml_attachment_empty());
+    let no_paths: Vec<MlPathEntry> = Vec::new();
+    let decoded: bool = ml_attachment_of_json(false, &no_paths, json, &holder);
+    if !decoded || !ml_is_media_attachment(&holder[0]) {
+        ml_json_push_copy(files, json);
+        return 0;
+    };
+    let update: MlMediaUpdate = ml_unsupported_media(
+        holder[0].mime, holder[0].has_name, holder[0].name,
+        true, holder[0].data, capabilities_input,
+        has_provider, provider, has_api, api);
+    if update.kind == 3 { return 2; };
+    if update.kind == 0 {
+        ml_json_push_copy(files, json);
+        return 0;
+    };
+    if update.kind == 1 { return 1; };
+    ml_json_rewrite_mime(json, update.text, files);
+    return 0;
+}
+
+// The Replace_text error for one user file (the original's
+// second pass over the files).
+fn ml_unsupported_history_error(capabilities_input: &Vec<Str>, has_provider: bool, provider: Str, has_api: bool, api: Str, json: &Json) -> Str {
+    let holder: Vec<MlAttachment> = Vec::new();
+    holder.push(ml_attachment_empty());
+    let no_paths: Vec<MlPathEntry> = Vec::new();
+    let decoded: bool = ml_attachment_of_json(false, &no_paths, json, &holder);
+    if !decoded || !ml_is_media_attachment(&holder[0]) {
+        return ml_s("");
+    };
+    let update: MlMediaUpdate = ml_unsupported_media(
+        holder[0].mime, holder[0].has_name, holder[0].name,
+        true, holder[0].data, capabilities_input,
+        has_provider, provider, has_api, api);
+    if update.kind == 1 { return update.text; };
+    return ml_s("");
+}
+
+fn ml_unsupported_history_assistant(capabilities_input: &Vec<Str>, has_provider: bool, provider: Str, has_api: bool, api: Str, message: &MlMessage, out: &Vec<MlMessage>) -> i64 {
+    ml_message_push_copy(out, message);
+    let slot: i64 = len(out) - 1;
+    let new_content: Vec<MlAssistantContent> = Vec::new();
+    let j: i64 = 0;
+    while j < len(message.content) {
+        new_content.push(ml_assistant_content_empty());
+        let i: i64 = len(new_content) - 1;
+        new_content[i].kind = message.content[j].kind;
+        new_content[i].state_kind = message.content[j].state_kind;
+        new_content[i].has_content = message.content[j].has_content;
+        new_content[i].content = message.content[j].content;
+        if message.content[j].kind == 1
+            && (message.content[j].state_kind == 2
+                || (message.content[j].state_kind == 3
+                    && message.content[j].has_content)) {
+            let updated: Vec<MlToolContent> = Vec::new();
+            if ml_unsupported_tool_content(capabilities_input, has_provider,
+                provider, has_api, api, &message.content[j].content,
+                &updated) == 2 {
+                return 2;
+            };
+            new_content[i].content = updated;
+            new_content[i].has_content = true;
+        };
+        j = j + 1;
+    }
+    out[slot].content = new_content;
+    return 0;
+}

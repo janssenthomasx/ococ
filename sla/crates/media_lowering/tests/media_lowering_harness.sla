@@ -1,0 +1,2239 @@
+// Differential harness for media_lowering: mirrors
+// oracle_media_lowering.ml case for case.
+@import "../src/media_lowering.sla";
+@import "../../env_util/src/env_util.sla";
+
+fn h_s(s: string) -> Str { return ml_s(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < ml_len(s) {
+        let c: i64 = ml_byte(s, i);
+        if c == 92 { out = str_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, h_s("\\n")); }
+        else if c == 13 { out = str_cat(out, h_s("\\r")); }
+        else if c == 9 { out = str_cat(out, h_s("\\t")); }
+        else if c < 32 || c > 126 {
+            let hex: Str = h_s("0123456789abcdef");
+            out = str_cat(out, str_cat(str_cat(h_s("\\x"),
+                ml_sub(hex, c / 16, 1)), ml_sub(hex, c % 16, 1)));
+        }
+        else { out = str_cat(out, ml_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_opt(has: bool, value: Str) -> Str {
+    if has { return h_esc(value); };
+    return h_s("-");
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return h_s("1"); };
+    return h_s("0");
+}
+
+fn h_hex64(v: u64) -> Str {
+    let hex: Str = h_s("0123456789abcdef");
+    let out: Str = h_s("");
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let nibble: i64 = ((v >> (shift as u64)) & 15) as i64;
+        out = str_cat(out, ml_sub(hex, nibble, 1));
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn h_show_json(value: &Json) -> Str {
+    return match value {
+        Json::Null => { h_s("null") },
+        Json::Bool(b) => { if b { h_s("true") } else { h_s("false") } },
+        Json::Int(i) => { str_cat(h_s("i"), ml_int_str(i)) },
+        Json::Float(bits) => { str_cat(h_s("f"), h_hex64(bits)) },
+        Json::Text(s) => { str_cat(h_s("s:"), h_esc(s)) },
+        Json::Arr(items) => {
+            let out: Str = h_s("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, h_s(",")); };
+                out = str_cat(out, h_show_json(&items[i]));
+                i = i + 1;
+            }
+            str_cat(out, h_s("]"))
+        },
+        Json::Obj(fields) => {
+            let out: Str = h_s("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, h_s(";")); };
+                out = str_cat(out, str_cat(str_cat(h_esc(fields[i].key), h_s("=")),
+                    h_show_json(&fields[i].value)));
+                i = i + 1;
+            }
+            str_cat(out, h_s("}"))
+        }
+    };
+}
+
+fn h_opt_json(has: bool, value: Json) -> Str {
+    if has { return h_show_json(&value); };
+    return h_s("-");
+}
+
+fn h_show_asset(asset: &MlAsset) -> Str {
+    let kind: Str = h_s("base64");
+    if asset.kind == 0 { kind = h_s("bytes"); }
+    else if asset.kind == 2 { kind = h_s("url"); }
+    else if asset.kind == 3 { kind = h_s("ref"); };
+    let expires: Str = h_s("-");
+    if asset.has_expires { expires = h_hex64(asset.expires_bits); };
+    return str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+        kind, h_s(":")), h_esc(asset.data)), h_s(":")),
+        h_opt(asset.has_src_media_type, asset.src_media_type)), h_s(":")),
+        h_esc(asset.provider)), h_s(":")), expires), h_s(":")),
+        h_esc(asset.media_type));
+}
+
+fn h_show_part(part: &MlPart) -> Str {
+    if !part.is_media {
+        return str_cat(h_s("T:"), h_esc(part.text));
+    };
+    return str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("M:"), h_show_asset(&part.asset)), h_s("|")),
+        h_opt(part.has_filename, part.filename)), h_s("|")),
+        h_opt_json(part.has_native, part.native));
+}
+
+fn h_show_parts(parts: &Vec<MlPart>) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, h_s("\n")); };
+        out = str_cat(out, h_show_part(&parts[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_show_attachment(a: &MlAttachment) -> Str {
+    return str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_esc(a.data), h_s("|")), h_esc(a.mime)), h_s("|")),
+        h_opt(a.has_source_uri, a.source_uri)), h_s("|")),
+        h_bool(a.source_inline)), h_s("|")),
+        h_opt(a.has_stored_hash, a.stored_hash)), h_s("|")),
+        h_opt(a.has_name, a.name)), h_s("|")),
+        h_opt(a.has_description, a.description)), h_s("|")),
+        h_opt(a.has_mention, a.mention_text)), h_s("|")),
+        h_opt_json(a.has_native, a.native));
+}
+
+fn h_show_tool_content(item: &MlToolContent) -> Str {
+    if !item.is_file {
+        return str_cat(h_s("T:"), h_esc(item.text));
+    };
+    return str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("F:"), h_esc(item.uri)), h_s("|")), h_esc(item.mime)), h_s("|")),
+        h_opt(item.has_name, item.name));
+}
+
+fn h_show_json_list(items: &Vec<Json>) -> Str {
+    let out: Str = h_s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, h_s(",")); };
+        out = str_cat(out, h_show_json(&items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_show_message(message: &MlMessage) -> Str {
+    if message.kind == 0 {
+        let files: Str = h_s("-");
+        if message.has_files { files = h_show_json_list(&message.files); };
+        let skills: Str = h_s("-");
+        if message.has_skills { skills = h_show_json_list(&message.skills); };
+        return str_cat(str_cat(str_cat(str_cat(str_cat(
+            h_s("user:"), h_esc(message.text)), h_s("|")), files), h_s("|")), skills);
+    };
+    if message.kind == 1 {
+        let out: Str = h_s("assistant:");
+        let i: i64 = 0;
+        while i < len(message.content) {
+            if i > 0 { out = str_cat(out, h_s(",")); };
+            let item: MlAssistantContent = message.content[i];
+            if item.kind != 1 {
+                out = str_cat(out, h_s("other"));
+            } else if item.state_kind == 0 {
+                out = str_cat(out, h_s("tool:streaming"));
+            } else if item.state_kind == 1 {
+                out = str_cat(out, h_s("tool:running"));
+            } else if item.state_kind == 2 {
+                out = str_cat(out, h_s("tool:completed:["));
+                let j: i64 = 0;
+                while j < len(item.content) {
+                    if j > 0 { out = str_cat(out, h_s(",")); };
+                    out = str_cat(out, h_show_tool_content(&item.content[j]));
+                    j = j + 1;
+                }
+                out = str_cat(out, h_s("]"));
+            } else {
+                out = str_cat(out, h_s("tool:error:"));
+                if !item.has_content {
+                    out = str_cat(out, h_s("-"));
+                } else {
+                    out = str_cat(out, h_s("["));
+                    let j: i64 = 0;
+                    while j < len(item.content) {
+                        if j > 0 { out = str_cat(out, h_s(",")); };
+                        out = str_cat(out, h_show_tool_content(&item.content[j]));
+                        j = j + 1;
+                    }
+                    out = str_cat(out, h_s("]"));
+                };
+            };
+            i = i + 1;
+        }
+        return out;
+    };
+    return h_s("other");
+}
+
+fn h_show_update(update: MlMediaUpdate) -> Str {
+    if update.kind == 0 { return h_s("keep"); };
+    if update.kind == 1 { return str_cat(h_s("replace:"), h_esc(update.text)); };
+    if update.kind == 2 { return str_cat(h_s("repair:"), h_esc(update.text)); };
+    return h_s("raise");
+}
+
+fn h_line(s: Str) {
+    str_println(s);
+}
+
+fn h_hash64() -> Str {
+    return h_s("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+}
+
+fn h_hash64b() -> Str {
+    return h_s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+}
+
+// Json builders
+fn h_str(s: string) -> Json { return Json::Text(h_s(s)); }
+fn h_strs(s: Str) -> Json { return Json::Text(s); }
+fn h_int(i: i64) -> Json { return Json::Int(i); }
+fn h_bool_json(b: bool) -> Json { return Json::Bool(b); }
+
+fn h_field(key: string, value: Json) -> JsonField {
+    return JsonField { key: h_s(key), value: value };
+}
+
+fn h_obj(fields: Vec<JsonField>) -> Json {
+    return Json::Obj(fields);
+}
+
+fn h_fields0() -> Vec<JsonField> { return Vec::new(); }
+
+fn h_blob_dir() -> Str {
+    return match sys_getenv_opt(h_s("ML_BLOB_DIR")) {
+        Some(d) => { d },
+        None => { h_s("/nonexistent") }
+    };
+}
+
+fn h_paths() -> Vec<MlPathEntry> {
+    let paths: Vec<MlPathEntry> = Vec::new();
+    paths.push(MlPathEntry {
+        hash: h_hash64(),
+        path: str_cat(h_blob_dir(), h_s("/blob1")),
+        has_data: true,
+        data: h_s("blob-bytes-123"),
+    });
+    paths.push(MlPathEntry {
+        hash: h_hash64b(),
+        path: str_cat(h_blob_dir(), h_s("/missing-blob")),
+        has_data: false,
+        data: h_s(""),
+    });
+    return paths;
+}
+
+fn h_saved_paths() -> Vec<MlPathEntry> {
+    let paths: Vec<MlPathEntry> = Vec::new();
+    paths.push(MlPathEntry {
+        hash: h_hash64(), path: h_s("/blobs/blob1"),
+        has_data: true, data: h_s("blob-bytes-123"),
+    });
+    paths.push(MlPathEntry {
+        hash: h_hash64b(), path: h_s("/blobs/missing-blob"),
+        has_data: false, data: h_s(""),
+    });
+    return paths;
+}
+
+fn h_no_paths() -> Vec<MlPathEntry> { return Vec::new(); }
+
+// Slot-fill Json field pushes (a built Json deep-copies over
+// the fn-size limit when pushed by value).
+fn h_push_field(fields: &Vec<JsonField>, key: string) {
+    fields.push(JsonField { key: h_s(key), value: Json::Null });
+}
+
+fn h_push_str(fields: &Vec<JsonField>, key: string, value: string) {
+    h_push_field(fields, key);
+    fields[len(fields) - 1].value = Json::Text(h_s(value));
+}
+
+fn h_push_strs(fields: &Vec<JsonField>, key: string, value: Str) {
+    h_push_field(fields, key);
+    fields[len(fields) - 1].value = Json::Text(value);
+}
+
+fn h_push_int(fields: &Vec<JsonField>, key: string, value: i64) {
+    h_push_field(fields, key);
+    fields[len(fields) - 1].value = Json::Int(value);
+}
+
+fn h_push_bool(fields: &Vec<JsonField>, key: string, value: bool) {
+    h_push_field(fields, key);
+    fields[len(fields) - 1].value = Json::Bool(value);
+}
+
+fn h_push_null(fields: &Vec<JsonField>, key: string) {
+    h_push_field(fields, key);
+}
+
+fn h_push_obj(fields: &Vec<JsonField>, key: string, sub: Vec<JsonField>) {
+    h_push_field(fields, key);
+    fields[len(fields) - 1].value = Json::Obj(sub);
+}
+
+fn h_json_push_obj(items: &Vec<Json>, fields: Vec<JsonField>) {
+    items.push(Json::Null);
+    items[len(items) - 1] = Json::Obj(fields);
+}
+
+fn h_attachment_case_obj(label: string, has_paths: bool, paths: &Vec<MlPathEntry>, fields: Vec<JsonField>) {
+    let json: Json = Json::Obj(fields);
+    h_attachment_case(label, has_paths, paths, &json);
+}
+
+fn h_attachment_case(label: string, has_paths: bool, paths: &Vec<MlPathEntry>, json: &Json) {
+    let holder: Vec<MlAttachment> = Vec::new();
+    holder.push(ml_attachment_empty());
+    if ml_attachment_of_json(has_paths, paths, json, &holder) {
+        h_line(str_cat(str_cat(str_cat(h_s("A "), h_s(label)), h_s(" ")),
+            h_show_attachment(&holder[0])));
+    } else {
+        h_line(str_cat(str_cat(h_s("A "), h_s(label)), h_s(" none")));
+    };
+}
+
+fn h_section_attachments() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f: Vec<JsonField> = h_fields0();
+    // full
+    let source: Vec<JsonField> = h_fields0();
+    h_push_str(&source, "type", "inline");
+    h_push_str(&source, "uri", "file:///tmp/pic.png");
+    let mention: Vec<JsonField> = h_fields0();
+    h_push_str(&mention, "text", "@pic.png");
+    let detail: Vec<JsonField> = h_fields0();
+    h_push_str(&detail, "detail", "high");
+    let native: Vec<JsonField> = h_fields0();
+    h_push_obj(&native, "openai", detail);
+    h_push_str(&f, "data", "aGVsbG8=");
+    h_push_str(&f, "mime", "image/png");
+    h_push_str(&f, "name", "pic.png");
+    h_push_str(&f, "description", "a pic");
+    h_push_obj(&f, "source", source);
+    h_push_obj(&f, "mention", mention);
+    h_push_obj(&f, "native", native);
+    h_attachment_case_obj("full", false, &none, f);
+    h_att_case_1();
+    h_att_case_2();
+    h_att_case_3();
+    h_att_case_4();
+    h_att_case_5();
+    h_att_case_6();
+    h_att_case_7();
+    h_att_case_8();
+    h_att_case_9();
+    h_att_case_10();
+    h_att_case_11();
+    h_att_case_12();
+    h_att_case_13();
+    h_att_case_14();
+    h_att_case_15();
+    h_att_case_16();
+    h_att_case_17();
+    h_att_case_18();
+    h_att_case_19();
+    h_att_case_20();
+    h_att_case_21();
+    h_att_case_22();
+    h_att_case_23();
+    h_att_case_24();
+    h_att_case_26();
+}
+
+fn h_att_case_1() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f2: Vec<JsonField> = h_fields0();
+    h_push_str(&f2, "data", "AAAA");
+    h_push_str(&f2, "mime", "text/plain");
+    h_attachment_case_obj("minimal", false, &none, f2);
+}
+
+fn h_att_case_2() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f3: Vec<JsonField> = h_fields0();
+    h_push_str(&f3, "mime", "image/png");
+    h_attachment_case_obj("no-data", false, &none, f3);
+}
+
+fn h_att_case_3() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f4: Vec<JsonField> = h_fields0();
+    h_push_str(&f4, "data", "AAAA");
+    h_attachment_case_obj("no-mime", false, &none, f4);
+}
+
+fn h_att_case_4() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f5: Vec<JsonField> = h_fields0();
+    h_push_int(&f5, "data", 3);
+    h_push_str(&f5, "mime", "image/png");
+    h_attachment_case_obj("data-nonstring", false, &none, f5);
+}
+
+fn h_att_case_5() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f6: Vec<JsonField> = h_fields0();
+    h_push_str(&f6, "data", "AAAA");
+    h_push_bool(&f6, "mime", true);
+    h_attachment_case_obj("mime-nonstring", false, &none, f6);
+}
+
+fn h_att_case_6() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let non_object: Json = h_str("hello");
+    h_attachment_case("non-object", false, &none, &non_object);
+    let arr: Vec<Json> = Vec::new();
+    arr.push(h_str("x"));
+    let array_json: Json = Json::Arr(arr);
+    h_attachment_case("array", false, &none, &array_json);
+    let null_json: Json = Json::Null;
+    h_attachment_case("null", false, &none, &null_json);
+}
+
+fn h_att_case_7() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let src2: Vec<JsonField> = h_fields0();
+    h_push_str(&src2, "type", "uri");
+    h_push_str(&src2, "uri", "https://x/y.png");
+    let f7: Vec<JsonField> = h_fields0();
+    h_push_str(&f7, "data", "AAAA");
+    h_push_str(&f7, "mime", "image/png");
+    h_push_obj(&f7, "source", src2);
+    h_attachment_case_obj("source-uri-type", false, &none, f7);
+}
+
+fn h_att_case_8() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f8: Vec<JsonField> = h_fields0();
+    h_push_str(&f8, "data", "AAAA");
+    h_push_str(&f8, "mime", "image/png");
+    h_push_str(&f8, "source", "inline");
+    h_attachment_case_obj("source-nonobject", false, &none, f8);
+}
+
+fn h_att_case_9() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f9: Vec<JsonField> = h_fields0();
+    h_push_str(&f9, "data", "AAAA");
+    h_push_str(&f9, "mime", "image/png");
+    f9.push(h_field("source", h_obj(h_fields0())));
+    h_attachment_case_obj("source-empty", false, &none, f9);
+}
+
+fn h_att_case_10() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f10: Vec<JsonField> = h_fields0();
+    h_push_str(&f10, "data", "AAAA");
+    h_push_str(&f10, "mime", "image/png");
+    h_push_str(&f10, "mention", "@x");
+    h_attachment_case_obj("mention-nonobject", false, &none, f10);
+}
+
+fn h_att_case_11() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let men2: Vec<JsonField> = h_fields0();
+    h_push_str(&men2, "other", "x");
+    let f11: Vec<JsonField> = h_fields0();
+    h_push_str(&f11, "data", "AAAA");
+    h_push_str(&f11, "mime", "image/png");
+    h_push_obj(&f11, "mention", men2);
+    h_attachment_case_obj("mention-no-text", false, &none, f11);
+}
+
+fn h_att_case_12() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f12: Vec<JsonField> = h_fields0();
+    h_push_str(&f12, "data", "AAAA");
+    h_push_str(&f12, "data", "BBBB");
+    h_push_str(&f12, "mime", "image/png");
+    h_push_str(&f12, "mime", "image/gif");
+    h_push_str(&f12, "name", "first");
+    h_push_str(&f12, "name", "second");
+    h_attachment_case_obj("dup-keys", false, &none, f12);
+}
+
+fn h_att_case_13() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f13: Vec<JsonField> = h_fields0();
+    h_push_str(&f13, "data", "AAAA");
+    h_push_str(&f13, "mime", "image/png");
+    h_push_null(&f13, "native");
+    h_attachment_case_obj("native-null", false, &none, f13);
+}
+
+fn h_att_case_14() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f14: Vec<JsonField> = h_fields0();
+    h_push_strs(&f14, "uri", str_cat(h_s("media:"), h_hash64()));
+    h_push_str(&f14, "data", "AAAA");
+    h_push_str(&f14, "mime", "image/png");
+    h_attachment_case_obj("stored-with-data", false, &none, f14);
+}
+
+fn h_att_case_15() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f15: Vec<JsonField> = h_fields0();
+    h_push_strs(&f15, "uri", str_cat(h_s("media:"), h_hash64()));
+    h_push_str(&f15, "mime", "image/png");
+    h_push_str(&f15, "name", "stored.png");
+    h_attachment_case_obj("stored-hydrate", true, &paths, f15);
+}
+
+fn h_att_case_16() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f16: Vec<JsonField> = h_fields0();
+    h_push_strs(&f16, "uri", str_cat(h_s("media:"), h_hash64b()));
+    h_push_str(&f16, "mime", "image/png");
+    h_push_str(&f16, "name", "gone.png");
+    h_attachment_case_obj("stored-missing-blob", true, &paths, f16);
+}
+
+fn h_att_case_17() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f17: Vec<JsonField> = h_fields0();
+    h_push_strs(&f17, "uri", str_cat(h_s("media:"), h_hash64()));
+    h_push_str(&f17, "mime", "application/pdf");
+    h_attachment_case_obj("stored-no-paths", false, &none, f17);
+}
+
+fn h_att_case_18() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let men3: Vec<JsonField> = h_fields0();
+    h_push_str(&men3, "text", "@g.gif");
+    let f18: Vec<JsonField> = h_fields0();
+    h_push_strs(&f18, "uri", str_cat(h_s("media:"), h_hash64()));
+    h_push_str(&f18, "mime", "image/gif");
+    h_push_obj(&f18, "mention", men3);
+    h_push_str(&f18, "description", "desc");
+    h_push_int(&f18, "native", 7);
+    h_attachment_case_obj("stored-not-in-paths", true, &none, f18);
+}
+
+fn h_att_case_19() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f19: Vec<JsonField> = h_fields0();
+    h_push_str(&f19, "uri", "media:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF");
+    h_push_str(&f19, "mime", "image/png");
+    h_attachment_case_obj("stored-uppercase-hash", true, &paths, f19);
+}
+
+fn h_att_case_20() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f20: Vec<JsonField> = h_fields0();
+    h_push_str(&f20, "uri", "media:abc123");
+    h_push_str(&f20, "mime", "image/png");
+    h_attachment_case_obj("stored-short-hash", true, &paths, f20);
+}
+
+fn h_att_case_21() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f21: Vec<JsonField> = h_fields0();
+    h_push_strs(&f21, "uri", str_cat(str_cat(h_s("media:"), h_hash64()), h_s("a")));
+    h_push_str(&f21, "mime", "image/png");
+    h_attachment_case_obj("stored-long-hash", true, &paths, f21);
+}
+
+fn h_att_case_22() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f22: Vec<JsonField> = h_fields0();
+    h_push_str(&f22, "uri", "media:");
+    h_push_str(&f22, "mime", "image/png");
+    h_attachment_case_obj("stored-empty-suffix", true, &paths, f22);
+}
+
+fn h_att_case_23() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f23: Vec<JsonField> = h_fields0();
+    h_push_int(&f23, "uri", 1);
+    h_push_str(&f23, "data", "AAAA");
+    h_push_str(&f23, "mime", "image/png");
+    h_attachment_case_obj("uri-nonstring", false, &none, f23);
+}
+
+fn h_att_case_24() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    // attachments_of_files / stored_hashes
+    let files: Vec<Json> = Vec::new();
+    let g1: Vec<JsonField> = h_fields0();
+    h_push_str(&g1, "data", "AAAA");
+    h_push_str(&g1, "mime", "image/png");
+    h_json_push_obj(&files, g1);
+    let g2: Vec<JsonField> = h_fields0();
+    h_push_str(&g2, "mime", "image/png");
+    h_json_push_obj(&files, g2);
+    files.push(h_str("junk"));
+    let g3: Vec<JsonField> = h_fields0();
+    h_push_strs(&g3, "uri", str_cat(h_s("media:"), h_hash64()));
+    h_push_str(&g3, "mime", "image/png");
+    h_json_push_obj(&files, g3);
+    let out1: Vec<MlAttachment> = Vec::new();
+    ml_attachments_of_files(false, &none, true, &files, &out1);
+    h_line(str_cat(h_s("AF some "), h_show_attachments(&out1)));
+    let out2: Vec<MlAttachment> = Vec::new();
+    ml_attachments_of_files(true, &paths, true, &files, &out2);
+    h_line(str_cat(h_s("AF paths "), h_show_attachments(&out2)));
+    let out3: Vec<MlAttachment> = Vec::new();
+    ml_attachments_of_files(false, &none, false, &files, &out3);
+    h_line(str_cat(h_s("AF none "), ml_int_str(len(out3))));
+    let empty_files: Vec<Json> = Vec::new();
+    let out4: Vec<MlAttachment> = Vec::new();
+    ml_attachments_of_files(false, &none, true, &empty_files, &out4);
+    h_line(str_cat(h_s("AF empty "), ml_int_str(len(out4))));
+}
+
+
+fn h_att_case_26() {
+    let history: Vec<MlMessage> = Vec::new();
+    h_history_push_stored(&history);
+    history.push(ml_message_empty());
+    h_history_push_user(&history, "no files");
+    h_history_push_again(&history);
+    let hashes: Vec<Str> = Vec::new();
+    ml_stored_hashes(&history, &hashes);
+    h_line(str_cat(h_s("SH "), h_join_strs(&hashes, ",")));
+    let empty_history: Vec<MlMessage> = Vec::new();
+    let hashes2: Vec<Str> = Vec::new();
+    ml_stored_hashes(&empty_history, &hashes2);
+    h_line(str_cat(h_s("SH empty "), ml_int_str(len(hashes2))));
+}
+
+fn h_history_push_user(history: &Vec<MlMessage>, text: string) {
+    history.push(ml_message_empty());
+    history[len(history) - 1].kind = 0;
+    history[len(history) - 1].text = h_s(text);
+}
+
+fn h_history_push_stored(history: &Vec<MlMessage>) {
+    let user_files: Vec<Json> = Vec::new();
+    let u1: Vec<JsonField> = h_fields0();
+    h_push_strs(&u1, "uri", str_cat(h_s("media:"), h_hash64()));
+    h_json_push_obj(&user_files, u1);
+    let u2: Vec<JsonField> = h_fields0();
+    h_push_str(&u2, "uri", "media:nope");
+    h_json_push_obj(&user_files, u2);
+    user_files.push(h_str("x"));
+    let u3: Vec<JsonField> = h_fields0();
+    h_push_strs(&u3, "uri", str_cat(h_s("media:"), h_hash64b()));
+    h_json_push_obj(&user_files, u3);
+    history.push(ml_message_empty());
+    history[len(history) - 1].kind = 0;
+    history[len(history) - 1].text = h_s("hi");
+    history[len(history) - 1].has_files = true;
+    history[len(history) - 1].files = user_files;
+}
+
+fn h_history_push_again(history: &Vec<MlMessage>) {
+    let again_files: Vec<Json> = Vec::new();
+    let u4: Vec<JsonField> = h_fields0();
+    h_push_strs(&u4, "uri", str_cat(h_s("media:"), h_hash64()));
+    h_json_push_obj(&again_files, u4);
+    history.push(ml_message_empty());
+    history[len(history) - 1].kind = 0;
+    history[len(history) - 1].text = h_s("again");
+    history[len(history) - 1].has_files = true;
+    history[len(history) - 1].files = again_files;
+}
+
+
+
+
+fn h_show_attachments(items: &Vec<MlAttachment>) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, h_s("\n")); };
+        out = str_cat(out, h_show_attachment(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_join_strs(items: &Vec<Str>, sep: string) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, h_s(sep)); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_user(text: Str) -> MlMessage {
+    let message: MlMessage = ml_message_empty();
+    message.kind = 0;
+    message.text = text;
+    return message;
+}
+
+fn h_other() -> MlMessage {
+    return ml_message_empty();
+}
+
+fn h_att() -> MlAttachment {
+    let att: MlAttachment = ml_attachment_empty();
+    att.data = h_s("aGVsbG8=");
+    att.mime = h_s("image/png");
+    return att;
+}
+
+fn h_section_content() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let mimes: Vec<Str> = Vec::new();
+    mimes.push(h_s("image/png"));
+    mimes.push(h_s("image/jpeg"));
+    mimes.push(h_s("image/gif"));
+    mimes.push(h_s("image/webp"));
+    mimes.push(h_s("image/bmp"));
+    mimes.push(h_s("application/pdf"));
+    mimes.push(h_s("audio/wav"));
+    mimes.push(h_s("video/mp4"));
+    mimes.push(h_s("audio/x-custom"));
+    mimes.push(h_s("text/plain"));
+    mimes.push(h_s("application/x-directory"));
+    mimes.push(h_s("application/zip"));
+    mimes.push(h_s(""));
+    mimes.push(h_s("IMAGE/PNG"));
+    let i: i64 = 0;
+    while i < len(mimes) {
+        let att: MlAttachment = h_att();
+        att.mime = mimes[i];
+        h_line(str_cat(str_cat(str_cat(str_cat(str_cat(
+            h_s("PRED "), h_esc(mimes[i])), h_s(" media=")),
+            h_bool(ml_is_media_attachment(&att))), h_s(" inline=")),
+            h_bool(ml_can_inline(&att))));
+        i = i + 1;
+    }
+    let decs: Vec<Str> = Vec::new();
+    decs.push(h_s("aGVsbG8="));
+    decs.push(h_s("aGVsbG8"));
+    decs.push(h_s("####"));
+    decs.push(h_s(""));
+    decs.push(h_s("YWI="));
+    decs.push(h_s("YQ=="));
+    decs.push(h_s("YQ"));
+    decs.push(h_s("aGVs bG8="));
+    let d: i64 = 0;
+    while d < len(decs) {
+        h_line(str_cat(str_cat(str_cat(h_s("DEC "), h_esc(decs[d])), h_s(" -> ")),
+            h_esc(ml_decode_text(decs[d]))));
+        d = d + 1;
+    }
+    let uris: Vec<Str> = Vec::new();
+    uris.push(h_s("file:///tmp/a%20b.png"));
+    uris.push(h_s("file://localhost/tmp/x.png"));
+    uris.push(h_s("file://LOCALHOST/tmp/x.png"));
+    uris.push(h_s("FILE:///tmp/x.png"));
+    uris.push(h_s("file://example.com/tmp/x.png"));
+    uris.push(h_s("file:relative/path.png"));
+    uris.push(h_s("file://"));
+    uris.push(h_s("file:///"));
+    uris.push(h_s("file:/tmp/x.png"));
+    uris.push(h_s("https://x/y.png"));
+    uris.push(h_s("file:///tmp/%zz%2%41%4"));
+    uris.push(h_s("file:///tmp/%2fetc%5cwin"));
+    uris.push(h_s("file://localhost"));
+    uris.push(h_s("file://localhost/"));
+    uris.push(h_s("file://localhos/tmp"));
+    uris.push(h_s("file://a/b"));
+    let u: i64 = 0;
+    while u < len(uris) {
+        let att: MlAttachment = h_att();
+        att.has_source_uri = true;
+        att.source_uri = uris[u];
+        let loc: MlOptStr = ml_attachment_location(&att);
+        h_line(str_cat(str_cat(str_cat(h_s("LOC "), h_esc(uris[u])), h_s(" -> ")),
+            h_opt(loc.has, loc.value)));
+        u = u + 1;
+    }
+    h_section_content_p1();
+}
+
+fn h_section_content_p1() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let bare: MlAttachment = h_att();
+    let loc0: MlOptStr = ml_attachment_location(&bare);
+    h_line(str_cat(h_s("LOC none -> "), h_opt(loc0.has, loc0.value)));
+    h_section_content_1();
+    h_section_content_2();
+}
+
+
+fn h_section_content_1() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let ta1: MlAttachment = h_att();
+    ta1.mime = h_s("text/plain");
+    ta1.has_name = true;
+    ta1.name = h_s("notes.txt");
+    ta1.has_description = true;
+    ta1.description = h_s("desc");
+    h_show1("TA name", ml_text_attachment(&ta1));
+    let ta2: MlAttachment = h_att();
+    ta2.mime = h_s("text/plain");
+    ta2.has_source_uri = true;
+    ta2.source_uri = h_s("file:///tmp/notes.txt");
+    h_show1("TA uri", ml_text_attachment(&ta2));
+    let ta3: MlAttachment = h_att();
+    ta3.mime = h_s("text/plain");
+    h_show1("TA inline", ml_text_attachment(&ta3));
+    let ta4: MlAttachment = h_att();
+    ta4.mime = h_s("text/plain");
+    ta4.data = h_s("");
+    ta4.has_name = true;
+    ta4.name = h_s("e.txt");
+    h_show1("TA empty-data", ml_text_attachment(&ta4));
+}
+
+fn h_section_content_2() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let da1: MlAttachment = h_att();
+    da1.mime = h_s("application/x-directory");
+    da1.has_source_uri = true;
+    da1.source_uri = h_s("file:///tmp/dir%20one");
+    da1.has_description = true;
+    da1.description = h_s("d");
+    da1.data = h_s("bGluZTEKbGluZTI=");
+    h_show1("DA location", ml_directory_attachment(&da1));
+    let da2: MlAttachment = h_att();
+    da2.mime = h_s("application/x-directory");
+    da2.has_name = true;
+    da2.name = h_s("mydir");
+    da2.data = h_s("");
+    h_show1("DA name", ml_directory_attachment(&da2));
+    let da3: MlAttachment = h_att();
+    da3.mime = h_s("application/x-directory");
+    da3.has_source_uri = true;
+    da3.source_uri = h_s("https://x/dir");
+    h_show1("DA uri", ml_directory_attachment(&da3));
+    let da4: MlAttachment = h_att();
+    da4.mime = h_s("application/x-directory");
+    da4.data = h_s("");
+    h_show1("DA bare", ml_directory_attachment(&da4));
+}
+
+
+fn h_show1(label: string, part: MlPart) {
+    h_line(str_cat(str_cat(h_s(label), h_s(" ")), h_show_part(&part)));
+}
+
+fn h_label_case(label: string, att: MlAttachment, all: bool) {
+    let result: MlOptStr = ml_media_label(&att, all);
+    h_line(str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("ML "), h_s(label)), h_s(" all=")), h_bool(all)), h_s(" -> ")),
+        h_opt(result.has, result.value)));
+}
+
+fn h_section_labels() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let a1: MlAttachment = h_att();
+    a1.has_name = true; a1.name = h_s("a.png");
+    a1.has_mention = true; a1.mention_text = h_s("@a.png");
+    h_label_case("not-inline", a1, true);
+    let a2: MlAttachment = h_att();
+    a2.source_inline = true;
+    a2.has_name = true; a2.name = h_s("a.png");
+    a2.has_mention = true; a2.mention_text = h_s("@a.png");
+    h_label_case("mention-same", a2, false);
+    h_section_labels_p1();
+    h_section_labels_p2();
+    h_section_labels_p3();
+}
+
+fn h_section_labels_p1() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let a3: MlAttachment = h_att();
+    a3.source_inline = true;
+    a3.has_name = true; a3.name = h_s("dir/a.png");
+    a3.has_mention = true; a3.mention_text = h_s("@a.png");
+    h_label_case("mention-path-same", a3, false);
+    let a4: MlAttachment = h_att();
+    a4.source_inline = true;
+    a4.has_name = true; a4.name = h_s("b.png");
+    a4.has_mention = true; a4.mention_text = h_s("@a.png");
+    h_label_case("mention-diff", a4, false);
+    let a5: MlAttachment = h_att();
+    a5.source_inline = true;
+    a5.has_mention = true; a5.mention_text = h_s("@a.png");
+    h_label_case("mention-no-name", a5, false);
+}
+
+fn h_section_labels_p2() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let a6: MlAttachment = h_att();
+    a6.source_inline = true;
+    a6.has_name = true; a6.name = h_s("a.png");
+    a6.has_mention = true; a6.mention_text = h_s("@");
+    h_label_case("mention-at-only", a6, false);
+    let a7: MlAttachment = h_att();
+    a7.source_inline = true;
+    a7.has_name = true; a7.name = h_s("a.png");
+    a7.has_mention = true; a7.mention_text = h_s("a.png");
+    h_label_case("mention-no-at-all", a7, true);
+    h_label_case("mention-no-at", a7, false);
+    let a8: MlAttachment = h_att();
+    a8.source_inline = true;
+    a8.has_mention = true; a8.mention_text = h_s("hello");
+    h_label_case("mention-plain-no-name", a8, true);
+}
+
+fn h_section_labels_p3() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let a9: MlAttachment = h_att();
+    a9.source_inline = true;
+    a9.has_name = true; a9.name = h_s("a.png");
+    h_label_case("name-only-all", a9, true);
+    h_label_case("name-only", a9, false);
+    let a10: MlAttachment = h_att();
+    a10.source_inline = true;
+    h_label_case("bare-all", a10, true);
+    let a11: MlAttachment = h_att();
+    a11.source_inline = true;
+    a11.has_name = true; a11.name = h_s("a.png");
+    a11.has_mention = true; a11.mention_text = h_s("");
+    h_label_case("empty-mention", a11, true);
+    h_section_labels_1();
+    h_section_labels_2();
+}
+
+
+fn h_section_labels_1() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_ext_case(true, "a.png", "image/gif");
+    h_ext_case(true, "a.PNG", "image/gif");
+    h_ext_case(true, "archive.tar.gz", "application/zip");
+    h_ext_case(true, ".png", "image/jpeg");
+    h_ext_case(true, "dir/.png", "image/jpeg");
+    h_ext_case(true, "dir/a.png", "image/jpeg");
+    h_ext_case(true, "a.verylongext", "image/png");
+    h_ext_case(true, "a.p ng", "image/png");
+    h_ext_case(true, "a.", "image/png");
+    h_ext_case(true, "noext", "image/png");
+    h_ext_case(true, "a.12345678", "application/zip");
+    h_ext_case(true, "a.123456789", "application/zip");
+    h_ext_case(false, "", "image/jpeg");
+    h_ext_case(false, "", "audio/mp3");
+    h_ext_case(false, "", "audio/x-wav");
+    h_ext_case(false, "", "application/zip");
+    h_ext_case(false, "", "Image/PNG; charset=binary");
+    h_ext_case(false, "", "text/plain");
+    h_ext_case(true, "x.bin", "audio/flac");
+}
+
+fn h_section_labels_2() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let s1: MlAttachment = h_att();
+    s1.has_name = true; s1.name = h_s("a.png");
+    s1.has_mention = true; s1.mention_text = h_s("@a.png");
+    h_show1("SF viewable", ml_stored_file(&s1, h_s("/blobs/abc"), true));
+    let s2: MlAttachment = h_att();
+    s2.mime = h_s("application/zip");
+    s2.has_name = true; s2.name = h_s("a.zip");
+    h_show1("SF plain", ml_stored_file(&s2, h_s("/blobs/abc"), false));
+    let s3: MlAttachment = h_att();
+    s3.mime = h_s("application/zip");
+    h_show1("SF bare", ml_stored_file(&s3, h_s("/blobs/abc"), false));
+    let s4: MlAttachment = h_att();
+    s4.mime = h_s("audio/mp3");
+    s4.has_mention = true; s4.mention_text = h_s("@song");
+    h_show1("SF mention-only", ml_stored_file(&s4, h_s("/blobs/abc"), true));
+}
+
+
+fn h_ext_case(has_name: bool, name: string, mime: string) {
+    let name_str: Str = h_s(name);
+    let mime_str: Str = h_s(mime);
+    let att: MlAttachment = h_att();
+    att.has_name = has_name;
+    att.name = name_str;
+    att.mime = mime_str;
+    let result: MlOptStr = ml_file_extension(&att);
+    h_line(str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("EXT "), h_opt(has_name, name_str)), h_s(" ")),
+        h_esc(mime_str)), h_s(" -> ")), h_opt(result.has, result.value)));
+}
+
+fn h_content_case(label: string, all: bool, has_paths: bool, paths: &Vec<MlPathEntry>, att: MlAttachment) {
+    let out: Vec<MlPart> = Vec::new();
+    ml_attachment_content(all, has_paths, paths, &att, &out);
+    h_line(str_cat(str_cat(str_cat(h_s("AC "), h_s(label)), h_s("\n")),
+        h_show_parts(&out)));
+}
+
+fn h_section_attachment_content() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let a1: MlAttachment = h_att();
+    a1.mime = h_s("text/plain");
+    a1.has_name = true; a1.name = h_s("n.txt");
+    h_content_case("text", false, false, &none, a1);
+    let a2: MlAttachment = h_att();
+    a2.mime = h_s("application/x-directory");
+    a2.has_name = true; a2.name = h_s("d");
+    a2.data = h_s("");
+    h_content_case("directory", false, false, &none, a2);
+    h_section_attachment_content_p1();
+    h_section_attachment_content_p2();
+    h_section_attachment_content_p3();
+}
+
+fn h_section_attachment_content_p1() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let a3: MlAttachment = h_att();
+    a3.has_source_uri = true; a3.source_uri = h_s("file:///tmp/a.png");
+    a3.has_name = true; a3.name = h_s("a.png");
+    h_content_case("media-location", false, false, &none, a3);
+    let a4: MlAttachment = h_att();
+    a4.has_stored_hash = true; a4.stored_hash = h_hash64();
+    a4.has_name = true; a4.name = h_s("a.png");
+    h_content_case("media-saved", false, true, &saved, a4);
+    let a5: MlAttachment = h_att();
+    a5.has_source_uri = true; a5.source_uri = h_s("file:///tmp/a.png");
+    a5.has_stored_hash = true; a5.stored_hash = h_hash64();
+    h_content_case("media-location-beats-saved", false, true, &saved, a5);
+    let a6: MlAttachment = h_att();
+    a6.source_inline = true;
+    a6.has_name = true; a6.name = h_s("a.png");
+    a6.has_mention = true; a6.mention_text = h_s("@a.png");
+    h_content_case("media-label", false, false, &none, a6);
+}
+
+fn h_section_attachment_content_p2() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let a7: MlAttachment = h_att();
+    a7.has_name = true; a7.name = h_s("a.png");
+    h_content_case("media-no-label", false, false, &none, a7);
+    let a8: MlAttachment = h_att();
+    a8.source_inline = true;
+    a8.has_name = true; a8.name = h_s("a.png");
+    h_content_case("media-label-all", true, false, &none, a8);
+    let a9: MlAttachment = h_att();
+    a9.mime = h_s("application/zip");
+    a9.has_stored_hash = true; a9.stored_hash = h_hash64();
+    a9.has_name = true; a9.name = h_s("a.zip");
+    h_content_case("nonmedia-saved", false, true, &saved, a9);
+}
+
+fn h_section_attachment_content_p3() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let a10: MlAttachment = h_att();
+    a10.mime = h_s("application/zip");
+    h_content_case("nonmedia-none", false, false, &none, a10);
+    let a11: MlAttachment = h_att();
+    a11.mime = h_s("application/zip");
+    a11.has_stored_hash = true; a11.stored_hash = h_hash64b();
+    h_content_case("nonmedia-saved-miss", false, true, &saved, a11);
+    let detail: Vec<JsonField> = h_fields0();
+    h_push_str(&detail, "detail", "low");
+    let native: Vec<JsonField> = h_fields0();
+    h_push_obj(&native, "openai", detail);
+    let a12: MlAttachment = h_att();
+    a12.has_native = true;
+    a12.native = h_obj(native);
+    h_content_case("media-native", false, false, &none, a12);
+}
+
+
+fn h_push_att(files: &Vec<MlAttachment>, data: string, mime: string, name: string) {
+    files.push(ml_attachment_empty());
+    files[len(files) - 1].data = h_s(data);
+    files[len(files) - 1].mime = h_s(mime);
+    files[len(files) - 1].has_name = true;
+    files[len(files) - 1].name = h_s(name);
+}
+
+fn h_push_dup(files: &Vec<MlAttachment>, name: string, data: string) {
+    files.push(ml_attachment_empty());
+    files[len(files) - 1].data = h_s(data);
+    files[len(files) - 1].mime = h_s("image/png");
+    files[len(files) - 1].source_inline = true;
+    files[len(files) - 1].has_name = true;
+    let name_str: Str = h_s(name);
+    files[len(files) - 1].name = name_str;
+    files[len(files) - 1].has_mention = true;
+    files[len(files) - 1].mention_text = str_cat(h_s("@"), name_str);
+}
+
+fn h_dup(name: string, data: string) -> MlAttachment {
+    let att: MlAttachment = h_att();
+    att.data = h_s(data);
+    att.source_inline = true;
+    att.has_name = true;
+    att.name = h_s(name);
+    att.has_mention = true;
+    att.mention_text = str_cat(h_s("@"), att.name);
+    return att;
+}
+
+fn h_uac_case(label: string, files: &Vec<MlAttachment>) {
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let out: Vec<MlPart> = Vec::new();
+    ml_user_attachment_content(false, &none, files, &out);
+    h_line(str_cat(str_cat(str_cat(h_s("UAC "), h_s(label)), h_s("\n")),
+        h_show_parts(&out)));
+}
+
+fn h_section_dedup() {
+    let f1: Vec<MlAttachment> = Vec::new();
+    h_push_dup(&f1, "a.png", "AAAA");
+    h_uac_case("single", &f1);
+    h_section_dedup_c1();
+    h_section_dedup_c2();
+    h_section_dedup_p1();
+    h_section_dedup_p2();
+    h_section_dedup_p3();
+    h_section_dedup_p4();
+}
+
+fn h_section_dedup_c1() {
+    let f2: Vec<MlAttachment> = Vec::new();
+    h_push_dup(&f2, "a.png", "AAAA");
+    h_push_dup(&f2, "b.png", "BBBB");
+    h_uac_case("two-distinct", &f2);
+}
+
+fn h_section_dedup_c2() {
+    let f3: Vec<MlAttachment> = Vec::new();
+    h_push_dup(&f3, "a.png", "AAAA");
+    h_push_dup(&f3, "a.png", "AAAA");
+    h_uac_case("two-same", &f3);
+}
+
+
+fn h_section_dedup_p1() {
+    let f4: Vec<MlAttachment> = Vec::new();
+    h_push_dup(&f4, "a.png", "AAAA");
+    h_push_dup(&f4, "a.png", "BBBB");
+    h_uac_case("same-meta-diff-data", &f4);
+    h_section_dedup_p1_c1();
+    h_section_dedup_p1_c2();
+    h_section_dedup_p1_c3();
+}
+
+fn h_section_dedup_p1_c1() {
+    let f5: Vec<MlAttachment> = Vec::new();
+    h_push_dup(&f5, "a.png", "AAAA");
+    h_push_dup(&f5, "b.png", "AAAA");
+    h_uac_case("same-data-diff-meta", &f5);
+}
+
+fn h_section_dedup_p1_c2() {
+    let f6: Vec<MlAttachment> = Vec::new();
+    h_push_dup(&f6, "a.png", "AAAA");
+    h_push_dup(&f6, "b.png", "BBBB");
+    h_push_dup(&f6, "a.png", "AAAA");
+    h_uac_case("three-with-dup", &f6);
+}
+
+fn h_section_dedup_p1_c3() {
+    let f7: Vec<MlAttachment> = Vec::new();
+    h_push_dup(&f7, "a.png", "AAAA");
+    h_push_att(&f7, "aGVsbG8=", "text/plain", "n.txt");
+    h_push_dup(&f7, "a.png", "AAAA");
+    h_push_att(&f7, "aGVsbG8=", "image/png", "c.png");
+    h_uac_case("mixed-ineligible", &f7);
+}
+
+
+fn h_section_dedup_p2() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f8: Vec<MlAttachment> = Vec::new();
+    h_push_dup(&f8, "a.png", "AAAA");
+    f8[len(f8) - 1].has_description = true;
+    f8[len(f8) - 1].description = h_s("one");
+    h_push_dup(&f8, "a.png", "AAAA");
+    f8[len(f8) - 1].has_description = true;
+    f8[len(f8) - 1].description = h_s("two");
+    h_uac_case("desc-differs", &f8);
+}
+
+fn h_section_dedup_p3() {
+    let f9: Vec<MlAttachment> = Vec::new();
+    h_push_att(&f9, "aGVsbG8=", "image/png", "a.png");
+    f9[len(f9) - 1].source_inline = true;
+    f9[len(f9) - 1].has_mention = true;
+    f9[len(f9) - 1].mention_text = h_s("@a.png");
+    h_push_att(&f9, "aGVsbG8=", "image/png", "b.png");
+    f9[len(f9) - 1].source_inline = true;
+    h_uac_case("label-all-trigger", &f9);
+    h_section_dedup_p3_c1();
+}
+
+fn h_section_dedup_p3_c1() {
+    let f10: Vec<MlAttachment> = Vec::new();
+    h_push_att(&f10, "aGVsbG8=", "image/png", "a.png");
+    f10[len(f10) - 1].source_inline = true;
+    f10[len(f10) - 1].has_mention = true;
+    f10[len(f10) - 1].mention_text = h_s("plain");
+    h_push_att(&f10, "aGVsbG8=", "image/png", "b.png");
+    f10[len(f10) - 1].source_inline = true;
+    h_uac_case("no-label-trigger", &f10);
+}
+
+
+fn h_section_dedup_p4() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let f11: Vec<MlAttachment> = Vec::new();
+    h_uac_case("empty", &f11);
+}
+
+
+fn h_user_case(label: string, has_paths: bool, paths: &Vec<MlPathEntry>, message: MlMessage) {
+    let out: Vec<MlPart> = Vec::new();
+    ml_user_content(has_paths, paths, &message, &out);
+    h_line(str_cat(str_cat(str_cat(h_s("UC "), h_s(label)), h_s("\n")),
+        h_show_parts(&out)));
+}
+
+fn h_skills() -> Vec<Json> {
+    let skills: Vec<Json> = Vec::new();
+    let sk1: Vec<JsonField> = h_fields0();
+    h_push_str(&sk1, "text", "skill one");
+    h_json_push_obj(&skills, sk1);
+    let sk2: Vec<JsonField> = h_fields0();
+    h_push_str(&sk2, "other", "x");
+    h_json_push_obj(&skills, sk2);
+    skills.push(h_str("junk"));
+    let sk3: Vec<JsonField> = h_fields0();
+    h_push_int(&sk3, "text", 1);
+    h_json_push_obj(&skills, sk3);
+    let sk4: Vec<JsonField> = h_fields0();
+    h_push_str(&sk4, "text", "skill two");
+    h_json_push_obj(&skills, sk4);
+    return skills;
+}
+
+fn h_user_files() -> Vec<Json> {
+    let files: Vec<Json> = Vec::new();
+    let g1: Vec<JsonField> = h_fields0();
+    h_push_str(&g1, "data", "aGVsbG8=");
+    h_push_str(&g1, "mime", "text/plain");
+    h_push_str(&g1, "name", "n.txt");
+    h_json_push_obj(&files, g1);
+    let g2: Vec<JsonField> = h_fields0();
+    h_push_str(&g2, "data", "AAAA");
+    h_push_str(&g2, "mime", "image/png");
+    h_push_str(&g2, "name", "a.png");
+    h_json_push_obj(&files, g2);
+    return files;
+}
+
+fn h_section_user_tool() {
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let paths: Vec<MlPathEntry> = h_paths();
+    let m1: MlMessage = h_user(h_s("prompt text"));
+    m1.has_skills = true;
+    m1.skills = h_skills();
+    m1.has_files = true;
+    m1.files = h_user_files();
+    h_user_case("full", false, &none, m1);
+    h_user_case("empty-text", false, &none, h_user(h_s("")));
+    h_user_case("no-files", false, &none, h_user(h_s("hello")));
+    let stored_files: Vec<Json> = Vec::new();
+    let g3: Vec<JsonField> = h_fields0();
+    h_push_strs(&g3, "uri", str_cat(h_s("media:"), h_hash64()));
+    h_push_str(&g3, "mime", "image/png");
+    h_push_str(&g3, "name", "s.png");
+    h_json_push_obj(&stored_files, g3);
+    let m2: MlMessage = h_user(h_s("look"));
+    m2.has_files = true;
+    m2.files = stored_files;
+    h_user_case("stored", true, &paths, m2);
+    h_user_case("system", false, &none, h_other());
+    h_section_user_tool_hm();
+    h_section_user_tool_tcp();
+}
+
+fn h_section_user_tool_hm() {
+    let empty_parts: Vec<MlPart> = Vec::new();
+    h_line(str_cat(h_s("HM empty "), h_bool(ml_has_media(&empty_parts))));
+    h_hm_text();
+    h_hm_media();
+}
+
+fn h_hm_text() {
+    let text_parts: Vec<MlPart> = Vec::new();
+    ml_part_push_text(&text_parts, h_s("x"));
+    h_line(str_cat(h_s("HM text "), h_bool(ml_has_media(&text_parts))));
+}
+
+fn h_hm_media() {
+    let media_parts: Vec<MlPart> = Vec::new();
+    ml_part_push_text(&media_parts, h_s("x"));
+    ml_part_push_media(&media_parts, false, h_s(""), false, Json::Null,
+        ml_asset_base64(h_s("AAAA"), h_s("image/png")));
+    h_line(str_cat(h_s("HM media "), h_bool(ml_has_media(&media_parts))));
+}
+
+fn h_section_user_tool_tcp() {
+    let content: Vec<MlToolContent> = Vec::new();
+    content.push(h_tool_text("hello"));
+    content.push(h_tool_file("data:image/png;base64,iVBORw0KGgo=", "image/jpeg", true, "a.png"));
+    content.push(h_tool_file("https://example.com/a.png", "image/png", false, ""));
+    content.push(h_tool_file("aGVsbG8=", "text/plain", true, "n.txt"));
+    content.push(h_tool_file("data:text/plain,hello", "text/plain", false, ""));
+    content.push(h_tool_file("DATA:IMAGE/PNG;BASE64,AAAA", "image/gif", false, ""));
+    let out: Vec<MlPart> = Vec::new();
+    ml_tool_content_parts(&content, &out);
+    h_line(str_cat(h_s("TCP\n"), h_show_parts(&out)));
+}
+
+fn h_tool_text(text: string) -> MlToolContent {
+    let item: MlToolContent = ml_tool_content_empty();
+    item.text = h_s(text);
+    return item;
+}
+
+fn h_tool_file(uri: string, mime: string, has_name: bool, name: string) -> MlToolContent {
+    let item: MlToolContent = ml_tool_content_empty();
+    item.is_file = true;
+    item.uri = h_s(uri);
+    item.mime = h_s(mime);
+    item.has_name = has_name;
+    item.name = h_s(name);
+    return item;
+}
+
+fn h_asset_case(label: string, asset: MlAsset) {
+    h_line(str_cat(str_cat(str_cat(h_s("ASSET "), h_s(label)), h_s(" ")),
+        h_show_asset(&asset)));
+}
+
+fn h_hex_of(s: Str) -> Str {
+    let hex: Str = h_s("0123456789abcdef");
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < ml_len(s) {
+        let c: i64 = ml_byte(s, i);
+        out = str_cat(out, str_cat(ml_sub(hex, c / 16, 1), ml_sub(hex, c % 16, 1)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_section_assets() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_asset_case("bytes-png", ml_asset_bytes(false, h_s(""),
+        str_cat(ml_pdf_hex_decode(h_s("89504e470d0a1a0a")), h_s("rest"))));
+    h_asset_case("bytes-unknown", ml_asset_bytes(false, h_s(""), h_s("hello world")));
+    h_asset_case("bytes-typed", ml_asset_bytes(true, h_s("image/gif"), h_s("hello")));
+    h_asset_case("base64", ml_asset_base64(h_s("AAAA"), h_s("image/png")));
+    h_asset_case("url", ml_asset_url(false, h_s(""), false, 0, h_s("https://x/y.png")));
+    h_asset_case("url-typed", ml_asset_url(true, h_s("image/png"), true,
+        f64_to_bits(1234.5), h_s("https://x/y.png")));
+    h_asset_case("ref", ml_asset_ref(false, h_s(""), h_s("openai"), h_s("file-123")));
+    h_asset_case("ref-typed", ml_asset_ref(true, h_s("image/png"), h_s("openai"), h_s("file-123")));
+    h_section_assets_1();
+    h_section_assets_2();
+    h_section_assets_3();
+}
+
+fn h_section_assets_1() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_inline_case("bytes", ml_asset_bytes(true, h_s("IMAGE/PNG"), h_s("hello")));
+    h_inline_case("base64", ml_asset_base64(h_s("aGVsbG8="), h_s("Image/PNG")));
+    h_inline_case("url", ml_asset_url(true, h_s("image/png"), false, 0, h_s("https://x/y.png")));
+    h_inline_case("ref", ml_asset_ref(false, h_s(""), h_s("openai"), h_s("file-1")));
+}
+
+fn h_section_assets_2() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let encs: Vec<Str> = Vec::new();
+    encs.push(h_s(""));
+    encs.push(h_s("f"));
+    encs.push(h_s("fo"));
+    encs.push(h_s("foo"));
+    encs.push(h_s("foob"));
+    encs.push(h_s("fooba"));
+    encs.push(h_s("foobar"));
+    encs.push(ml_pdf_hex_decode(h_s("00ff80")));
+    let i: i64 = 0;
+    while i < len(encs) {
+        h_line(str_cat(str_cat(str_cat(h_s("B64ENC "), h_esc(encs[i])), h_s(" -> ")),
+            ml_base64_encode(encs[i])));
+        i = i + 1;
+    }
+    let urls: Vec<Str> = Vec::new();
+    urls.push(h_s("data:image/png;base64,AAAA"));
+    urls.push(h_s("data:image/png;charset=utf-8;base64,AAAA"));
+    urls.push(h_s("data:;base64,AAAA"));
+    urls.push(h_s("data:image/png,AAAA"));
+    urls.push(h_s("data:image/png;base64"));
+    urls.push(h_s("data:image/png;;base64,AAAA"));
+    urls.push(h_s("DATA:IMAGE/PNG;BASE64,AAAA"));
+    urls.push(h_s("data:image/png;BASE64,AAAA"));
+    urls.push(h_s("https://x/y.png"));
+    urls.push(h_s("data:,AAAA"));
+    let u: i64 = 0;
+    while u < len(urls) {
+        let holder: Vec<MlAsset> = Vec::new();
+        holder.push(ml_asset_empty());
+        let shown: Str = h_s("none");
+        if ml_parse_data_url(urls[u], &holder) {
+            shown = h_show_asset(&holder[0]);
+        };
+        h_line(str_cat(str_cat(str_cat(h_s("DATAURL "), h_esc(urls[u])), h_s(" -> ")),
+            shown));
+        u = u + 1;
+    }
+}
+
+fn h_section_assets_3() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_line(str_cat(h_s("RC4 key "), h_hex_of(ml_pdf_rc4(h_s("Key"), h_s("Plaintext")).data)));
+    h_line(str_cat(h_s("RC4 wiki "), h_hex_of(ml_pdf_rc4(h_s("Wiki"), h_s("pedia")).data)));
+    h_line(str_cat(h_s("SHA512 abc "), h_hex_of(ml_sha512(h_s("abc")))));
+    h_line(str_cat(h_s("SHA512 empty "), h_hex_of(ml_sha512(h_s("")))));
+    h_line(str_cat(h_s("SHA384 abc "), h_hex_of(ml_sha384(h_s("abc")))));
+    let aes_key: Str = ml_s("");
+    let aes_block: Str = ml_s("");
+    let b: i64 = 0;
+    while b < 16 {
+        aes_key = str_cat(aes_key, ml_byte_str(b));
+        aes_block = str_cat(aes_block, ml_byte_str(17 * b));
+        b = b + 1;
+    }
+    let sbox: Vec<i64> = ml_aes_sbox();
+    h_line(str_cat(h_s("AES "), h_hex_of(ml_aes128_encrypt_block(&sbox, aes_key, aes_block))));
+    h_line(str_cat(h_s("HARD5 "), h_hex_of(ml_pdf_hardened(h_s("saltsalt"), 5))));
+    h_line(str_cat(h_s("HARD6 "), h_hex_of(ml_pdf_hardened(h_s("saltsalt"), 6))));
+    h_line(str_cat(h_s("HARD6b "), h_hex_of(ml_pdf_hardened(h_s(""), 6))));
+}
+
+
+fn h_inline_case(label: string, asset: MlAsset) {
+    let inl: MlInline = ml_media_inline(&asset);
+    let shown: Str = h_s("none");
+    if inl.has {
+        shown = str_cat(str_cat(str_cat(str_cat(
+            h_esc(inl.media_type), h_s("|")), h_esc(inl.data)), h_s("|")),
+            h_esc(inl.url));
+    };
+    h_line(str_cat(str_cat(str_cat(h_s("INLINE "), h_s(label)), h_s(" ")), shown));
+}
+
+fn h_pdf_owner() -> Str {
+    return h_s("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+}
+
+fn h_pdf_id() -> Str {
+    return h_s("01020304010203040102030401020304");
+}
+
+fn h_pdf_case(label: string, bytes: Str) {
+    let verdict: i64 = ml_pdf_needs_password(bytes);
+    let shown: Str = h_s("false");
+    if verdict == 1 { shown = h_s("true"); }
+    else if verdict == 2 { shown = h_s("raise"); };
+    h_line(str_cat(str_cat(str_cat(h_s("PDF "), h_s(label)), h_s(" ")), shown));
+}
+
+fn h_encrypt_pdf(filter: string, r: string, u: string, extra: string) -> Str {
+    return str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("%PDF-1.7\ntrailer << /Encrypt << /Filter "), h_s(filter)),
+        h_s(" /R ")), h_s(r)), h_s(" /O <")), h_pdf_owner()), h_s("> /U <")),
+        h_s(u)), h_s("> /P -3904 ")), h_s(extra)), h_s(" >> /ID [<")),
+        h_pdf_id()), h_s("><")), h_pdf_id()), h_s(">] >>"));
+}
+
+fn h_section_pdf() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_pdf_case("empty", h_s(""));
+    h_pdf_case("no-encrypt", h_s("%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj"));
+    h_pdf_case("encrypt-word-only", h_s("the /Encrypt word"));
+    h_pdf_case("encrypt-x", h_s("/EncryptX << /R 2 >>"));
+    h_pdf_case("encrypt-number", h_s("/Encrypt 5"));
+    h_pdf_case("encrypt-name", h_s("/Encrypt /Standard"));
+    h_pdf_case("filter-other", h_encrypt_pdf("/PubSec", "2",
+        "c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972", ""));
+    h_pdf_case("filter-missing", str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("/Encrypt << /R 2 /O <"), h_pdf_owner()),
+        h_s("> /U <c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972> /P -3904 >> /ID [<")),
+        h_pdf_id()), h_s("> <")), h_pdf_id()), h_s(">]")));
+    h_pdf_case("rev2-ok", h_encrypt_pdf("/Standard", "2",
+        "c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972", ""));
+    h_section_pdf_p1();
+    h_section_pdf_p2();
+    h_section_pdf_p3();
+}
+
+fn h_section_pdf_p1() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_pdf_case("rev2-wrong", h_encrypt_pdf("/Standard", "2",
+        "c0b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972", ""));
+    h_pdf_case("rev3-ok", h_encrypt_pdf("/Standard", "3",
+        "50f4aefcd341494a48bcaa9689eed70b00000000000000000000000000000000", "/V 2 /Length 128"));
+    h_pdf_case("rev3-wrong", h_encrypt_pdf("/Standard", "3",
+        "51f4aefcd341494a48bcaa9689eed70b00000000000000000000000000000000", "/V 2 /Length 128"));
+    h_pdf_case("rev4-v4", h_encrypt_pdf("/Standard", "4",
+        "50f4aefcd341494a48bcaa9689eed70b00000000000000000000000000000000", "/V 4"));
+    h_pdf_case("rev4-nometa", h_encrypt_pdf("/Standard", "4",
+        "2b20087922efb61ba3b52b0c89c74b7300000000000000000000000000000000", "/V 4 /EncryptMetadata false"));
+    h_pdf_case("rev4-meta-true-wrong", h_encrypt_pdf("/Standard", "4",
+        "2b20087922efb61ba3b52b0c89c74b7300000000000000000000000000000000", "/V 4 /EncryptMetadata true"));
+    h_pdf_case("rev3-len40", h_encrypt_pdf("/Standard", "3",
+        "93a2f92c5831e01469d154e005cc91d00000000000000000000000000000000", "/V 2 /Length 40"));
+}
+
+fn h_section_pdf_p2() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_pdf_case("rev5-ok", h_encrypt_pdf("/Standard", "5",
+        "766edcd872bc061516ae2c8cd27773e4466e9961ccf7041db4e61118e86a657c73616c7473616c7431323334353637383930313233343536", ""));
+    h_pdf_case("rev5-wrong", h_encrypt_pdf("/Standard", "5",
+        "776edcd872bc061516ae2c8cd27773e4466e9961ccf7041db4e61118e86a657c73616c7473616c7431323334353637383930313233343536", ""));
+    h_pdf_case("rev6-ok", h_encrypt_pdf("/Standard", "6",
+        "f383e1cdcd8e7e67f45a599473d3f5a7bd181c381364391074cafe0713e3331d73616c7473616c7431323334353637383930313233343536", ""));
+    h_pdf_case("rev6-wrong", h_encrypt_pdf("/Standard", "6",
+        "f283e1cdcd8e7e67f45a599473d3f5a7bd181c381364391074cafe0713e3331d73616c7473616c7431323334353637383930313233343536", ""));
+    h_pdf_case("rev7-like-6", h_encrypt_pdf("/Standard", "7",
+        "f383e1cdcd8e7e67f45a599473d3f5a7bd181c381364391074cafe0713e3331d73616c7473616c7431323334353637383930313233343536", ""));
+    h_pdf_case("missing-u", str_cat(str_cat(
+        h_s("/Encrypt << /Filter /Standard /R 2 /O <"), h_pdf_owner()), h_s("> >>")));
+    h_pdf_case("missing-r", str_cat(str_cat(
+        h_s("/Encrypt << /Filter /Standard /O <"), h_pdf_owner()), h_s("> /U <00> >>")));
+}
+
+fn h_section_pdf_p3() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_pdf_case("r-name", h_encrypt_pdf("/Standard", "/Two", "00", ""));
+    h_pdf_case("o-not-bytes", h_s("/Encrypt << /Filter /Standard /R 2 /O /Name /U <00> >>"));
+    h_pdf_case("short-u", h_encrypt_pdf("/Standard", "2", "c1b0", ""));
+    h_pdf_case("empty-u", h_encrypt_pdf("/Standard", "5", "", ""));
+}
+
+
+fn h_owner_literal() -> Str {
+    let out: Str = h_s("(");
+    let i: i64 = 0;
+    while i < 32 {
+        out = str_cat(out, h_octal_escape(i));
+        i = i + 1;
+    }
+    return str_cat(out, h_s(")"));
+}
+
+fn h_u_literal() -> Str {
+    let u_bytes: Vec<i64> = Vec::new();
+    u_bytes.push(193); u_bytes.push(176); u_bytes.push(151); u_bytes.push(156);
+    u_bytes.push(1); u_bytes.push(67); u_bytes.push(77); u_bytes.push(114);
+    u_bytes.push(251); u_bytes.push(228); u_bytes.push(216); u_bytes.push(90);
+    u_bytes.push(179); u_bytes.push(111); u_bytes.push(66); u_bytes.push(94);
+    u_bytes.push(122); u_bytes.push(61); u_bytes.push(100); u_bytes.push(43);
+    u_bytes.push(189); u_bytes.push(146); u_bytes.push(193); u_bytes.push(29);
+    u_bytes.push(132); u_bytes.push(204); u_bytes.push(103); u_bytes.push(112);
+    u_bytes.push(54); u_bytes.push(29); u_bytes.push(89); u_bytes.push(114);
+    let out: Str = h_s("(");
+    let j: i64 = 0;
+    while j < len(u_bytes) {
+        out = str_cat(out, h_octal_escape(u_bytes[j]));
+        j = j + 1;
+    }
+    return str_cat(out, h_s(")"));
+}
+
+fn h_section_pdf2() {
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_pdf_case("ref-ok", str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("5 0 obj << /Filter /Standard /R 2 /O <"), h_pdf_owner()),
+        h_s("> /U <")), rev2u),
+        h_s("> /P -3904 >> endobj trailer << /Encrypt 5 0 R /ID [<")),
+        h_pdf_id()), h_s("><")), h_pdf_id()), h_s(">] >>")));
+    h_pdf_case("ref-missing", h_s("trailer << /Encrypt 9 0 R >>"));
+    h_pdf_case("ref-digit-before", str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("15 0 obj << /Filter /Standard /R 2 /O <"), h_pdf_owner()),
+        h_s("> /U <")), rev2u),
+        h_s("> /P -3904 >> endobj trailer << /Encrypt 5 0 R /ID [<")),
+        h_pdf_id()), h_s("><")), h_pdf_id()), h_s(">] >>")));
+    h_pdf_case("ref-two-objs-last-wins", str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("5 0 obj << /Filter /PubSec /R 2 /O <"), h_pdf_owner()),
+        h_s("> /U <00> >> endobj 5 0 obj << /Filter /Standard /R 2 /O <")),
+        h_pdf_owner()), h_s("> /U <")), rev2u),
+        h_s("> /P -3904 >> endobj trailer << /Encrypt 5 0 R /ID [<")),
+        h_pdf_id()), h_s("><")), h_pdf_id()), h_s(">] >>")));
+    h_pdf_case("last-encrypt-wins", str_cat(
+        h_encrypt_pdf("/Standard", "2",
+            "c0b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972", ""),
+        h_s(" /Encrypt << /Filter /PubSec >>")));
+    h_pdf_case("encrypt-in-comment-then-real", str_cat(
+        h_s("% /Encrypt << /Filter /PubSec >>\n"),
+        h_encrypt_pdf("/Standard", "2",
+            "c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972", "")));
+    h_section_pdf2_p2();
+    h_section_pdf2_p3();
+    h_section_pdf2_p4();
+    h_section_pdf2_p5();
+}
+
+fn h_section_pdf2_p2() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_pdf_case("literal-ou", str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("/Encrypt << /Filter /Standard /R 2 /O "), h_owner_literal()),
+        h_s(" /U ")), h_u_literal()), h_s(" /P -3904 >> /ID [<")),
+        h_pdf_id()), h_s("><")), h_pdf_id()), h_s(">]")));
+    h_pdf_case("literal-escapes",
+        h_s("/Encrypt << /Filter /Standard /R 2 /O (a\\(b\\)c\\\\d\\ne\\rf\\tg\\bh\\fi\\053j) /U (x) /P 0 >>"));
+    h_pdf_case("literal-nested",
+        h_s("/Encrypt << /Filter /Standard /R 2 /O ((nested) parens) /U (x) /P 0 >>"));
+    h_pdf_case("literal-unterminated", h_s("/Encrypt << /Filter /Standard /R 2 /O (abc"));
+    h_pdf_case("literal-backslash-eof", h_s("/Encrypt << /O (abc\\"));
+    h_pdf_case("literal-line-continuation",
+        h_s("/Encrypt << /Filter /Standard /R 2 /O (ab\\\r\ncd) /U (x) /P 0 >>"));
+    h_pdf_case("hex-spaces-odd", str_cat(str_cat(str_cat(str_cat(
+        h_s("/Encrypt << /Filter /Standard /R 2 /O <00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f> /U <c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972> /P -3904 >> /ID [<"),
+        h_pdf_id()), h_s("><")), h_pdf_id()), h_s(">]")));
+}
+
+fn h_section_pdf2_p3() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_pdf_case("hex-odd-digit", h_s("/Encrypt << /Filter /Standard /R 5 /U <abc> /O <00> >>"));
+    h_pdf_case("dict-nested-values", str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("/Encrypt << /Filter /Standard /R 2 /O <"), h_pdf_owner()),
+        h_s("> /U <")), rev2u),
+        h_s("> /P -3904 /CF << /StdCF << /AuthEvent /DocOpen /Length 16 >> >> /StmF /StdCF /Perms [1 2.5 true /Name (str) <abcd> null] >> /ID [<")),
+        h_pdf_id()), h_s("><")), h_pdf_id()), h_s(">]")));
+    h_pdf_case("id-second-array", str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("/Encrypt << /Filter /Standard /R 2 /O <"), h_pdf_owner()),
+        h_s("> /U <")), rev2u),
+        h_s("> /P -3904 >> /ID [123] /ID [<")),
+        h_pdf_id()), h_s("><")), h_pdf_id()), h_s(">]")));
+    h_pdf_case("id-missing", str_cat(str_cat(str_cat(str_cat(
+        h_s("/Encrypt << /Filter /Standard /R 2 /O <"), h_pdf_owner()),
+        h_s("> /U <")), rev2u), h_s("> /P -3904 >>")));
+}
+
+fn h_section_pdf2_p4() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_pdf_case("p-missing", str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("/Encrypt << /Filter /Standard /R 2 /O <"), h_pdf_owner()),
+        h_s("> /U <")), rev2u), h_s("> >> /ID [<")),
+        h_pdf_id()), h_s("><")), h_pdf_id()), h_s(">]")));
+    h_pdf_case("p-float", str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(
+        h_s("/Encrypt << /Filter /Standard /R 2 /O <"), h_pdf_owner()),
+        h_s("> /U <")), rev2u), h_s("> /P -3904.9 >> /ID [<")),
+        h_pdf_id()), h_s("><")), h_pdf_id()), h_s(">]")));
+    h_pdf_case("r-float", h_encrypt_pdf("/Standard", "2.9",
+        "c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972", ""));
+    h_pdf_case("r-hex-float", h_encrypt_pdf("/Standard", "0x2",
+        "c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972", ""));
+    h_pdf_case("r-underscore", h_encrypt_pdf("/Standard", "_2",
+        "c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972", ""));
+}
+
+fn h_section_pdf2_p5() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_pdf_case("length-negative-raise", h_encrypt_pdf("/Standard", "3", "00", "/V 2 /Length -16"));
+    h_pdf_case("ref-exponent-raise", h_s("/Encrypt 1e3 0 R"));
+    h_pdf_case("ref-plus", h_s("/Encrypt +5 0 R 5 0 obj << /Filter /PubSec >>"));
+    h_pdf_case("deep-nesting", h_deep_pdf());
+}
+
+fn h_deep_pdf() -> Str {
+    let deep: Str = str_cat(str_cat(
+        h_s("/Encrypt << /Filter /Standard /R 2 /O <"), h_pdf_owner()),
+        h_s("> /U <00> /X "));
+    let k: i64 = 0;
+    while k < 40 {
+        deep = str_cat(deep, h_s("["));
+        k = k + 1;
+    }
+    let k2: i64 = 0;
+    while k2 < 40 {
+        deep = str_cat(deep, h_s("]"));
+        k2 = k2 + 1;
+    }
+    return str_cat(deep, h_s(" >>"));
+}
+
+fn h_octal_escape(v: i64) -> Str {
+    let digits: Str = h_s("01234567");
+    return str_cat(str_cat(str_cat(h_s("\\"),
+        ml_sub(digits, v / 64, 1)), ml_sub(digits, (v / 8) % 8, 1)),
+        ml_sub(digits, v % 8, 1));
+}
+
+fn h_caps(items: Vec<Str>) -> Vec<Str> { return items; }
+
+fn h_all_caps() -> Vec<Str> {
+    let caps: Vec<Str> = Vec::new();
+    caps.push(h_s("image"));
+    caps.push(h_s("audio"));
+    caps.push(h_s("video"));
+    caps.push(h_s("pdf"));
+    return caps;
+}
+
+fn h_um_case(label: string, mime: string, has_name: bool, name: Str,
+               has_inline: bool, inline_data: Str, caps: Vec<Str>,
+               has_provider: bool, provider: string, has_api: bool, api: string) {
+    let update: MlMediaUpdate = ml_unsupported_media(h_s(mime), has_name, name,
+        has_inline, inline_data, &caps, has_provider, h_s(provider), has_api, h_s(api));
+    h_line(str_cat(str_cat(str_cat(h_s("UM "), h_s(label)), h_s(" ")),
+        h_show_update(update)));
+}
+
+fn h_section_unsupported_media() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_um_case("text", "text/plain", false, h_s(""), false, h_s(""), h_all_caps(), false, "", false, "");
+    h_um_case("zip", "application/zip", false, h_s(""), false, h_s(""), h_all_caps(), false, "", false, "");
+    h_um_case("image-ok", "image/png", false, h_s(""), true, h_s("iVBORw0KGgo="), h_all_caps(), false, "", false, "");
+    h_um_case("image-no-inline", "image/png", false, h_s(""), false, h_s(""), h_all_caps(), false, "", false, "");
+    h_um_case("image-invalid-b64", "image/png", true, h_s("a.png"), true, h_s("!!!"), h_all_caps(), false, "", false, "");
+    h_um_case("image-empty-b64", "image/png", false, h_s(""), true, h_s(""), h_all_caps(), false, "", false, "");
+    h_um_case("image-pdf-bytes", "image/png", true, h_s("a.png"), true, h_s("JVBERi0xLjQK"), h_all_caps(), false, "", false, "");
+    h_um_case("image-jpeg-repair", "image/png", false, h_s(""), true, h_s("/9j/4AAQ"), h_all_caps(), false, "", false, "");
+    h_um_case("image-gif-repair", "image/png", false, h_s(""), true, h_s("R0lGODlh"), h_all_caps(), false, "", false, "");
+    h_um_case("image-unknown-bytes", "image/png", false, h_s(""), true, h_s("aGVsbG8="), h_all_caps(), false, "", false, "");
+    h_um_case("image-essence", "Image/PNG; charset=binary", false, h_s(""), true, h_s("iVBORw0KGgo="), h_all_caps(), false, "", false, "");
+    let text_caps: Vec<Str> = Vec::new();
+    text_caps.push(h_s("text"));
+    h_um_case("image-no-cap", "image/png", false, h_s(""), true, h_s("iVBORw0KGgo="), text_caps, false, "", false, "");
+    h_section_unsupported_media_p1();
+    h_section_unsupported_media_p2();
+}
+
+fn h_section_unsupported_media_p1() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let prefix_caps: Vec<Str> = Vec::new();
+    prefix_caps.push(h_s("image-input"));
+    h_um_case("image-cap-prefix", "image/png", false, h_s(""), true, h_s("iVBORw0KGgo="), prefix_caps, false, "", false, "");
+    let short_caps: Vec<Str> = Vec::new();
+    short_caps.push(h_s("imag"));
+    h_um_case("image-cap-short", "image/png", false, h_s(""), true, h_s("iVBORw0KGgo="), short_caps, false, "", false, "");
+    h_um_case("audio-ok", "audio/wav", false, h_s(""), false, h_s(""), h_all_caps(), false, "", true, "responses");
+    h_um_case("audio-bad-api", "audio/wav", true, h_s("s.wav"), false, h_s(""), h_all_caps(), false, "", true, "chat");
+    h_um_case("audio-no-api", "audio/wav", false, h_s(""), false, h_s(""), h_all_caps(), false, "", false, "");
+    h_um_case("video-ok", "video/mp4", false, h_s(""), false, h_s(""), h_all_caps(), false, "", true, "interactions");
+    h_um_case("video-bad-api", "video/mp4", false, h_s(""), false, h_s(""), h_all_caps(), false, "", true, "responses");
+    h_um_case("xai-gif", "image/gif", false, h_s(""), true, h_s("R0lGODlh"), h_all_caps(), true, "xai", false, "");
+    h_um_case("xai-png", "image/png", false, h_s(""), true, h_s("iVBORw0KGgo="), h_all_caps(), true, "xai", false, "");
+    h_um_case("xai-repair-to-jpeg", "image/gif", false, h_s(""), true, h_s("/9j/4AAQ"), h_all_caps(), true, "xai", false, "");
+    h_um_case("other-gif", "image/gif", false, h_s(""), true, h_s("R0lGODlh"), h_all_caps(), true, "openai", false, "");
+    h_um_case("pdf-plain", "application/pdf", false, h_s(""), true, h_s("JVBERi0xLjQK"), h_all_caps(), false, "", false, "");
+}
+
+fn h_protected_pdf_b64() -> Str {
+    return ml_base64_encode(h_encrypt_pdf("/Standard", "2",
+        "c0b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972", ""));
+}
+
+fn h_section_unsupported_media_p2() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_um_case("pdf-protected", "application/pdf", true, h_s("doc.pdf"), true,
+        h_protected_pdf_b64(), h_all_caps(), false, "", false, "");
+    h_um_case("pdf-protected-noname", "application/pdf", false, h_s(""), true,
+        h_protected_pdf_b64(), h_all_caps(), false, "", false, "");
+    let no_caps: Vec<Str> = Vec::new();
+    h_um_case("pdf-no-cap", "application/pdf", false, h_s(""), false, h_s(""), no_caps, false, "", false, "");
+    let weird: Str = str_cat(str_cat(str_cat(
+        h_s("a\"b\\c\nd"), ml_byte_str(1)), h_s("e")), ml_byte_str(127));
+    weird = str_cat(weird, h_s("f"));
+    h_um_case("weird-name", "image/png", true, weird, true, h_s("!!!"), h_all_caps(), false, "", false, "");
+    let no_caps2: Vec<Str> = Vec::new();
+    h_um_case("audio-name-label", "audio/wav", true, h_s("song.wav"), false, h_s(""), no_caps2, false, "", false, "");
+}
+
+
+fn h_parts_case(label: string, caps: Vec<Str>, has_provider: bool, provider: string, parts: Vec<MlPart>) {
+    let out: Vec<MlPart> = Vec::new();
+    let status: i64 = ml_unsupported_parts_parts(&caps, has_provider, h_s(provider),
+        false, h_s(""), &parts, &out);
+    if status == 2 {
+        h_line(str_cat(str_cat(h_s("UP "), h_s(label)), h_s(" raise")));
+    } else {
+        h_line(str_cat(str_cat(str_cat(h_s("UP "), h_s(label)), h_s(" ok\n")),
+            h_show_parts(&out)));
+    };
+}
+
+fn h_section_unsupported_parts() {
+    let parts: Vec<MlPart> = Vec::new();
+    ml_part_push_text(&parts, h_s("hello"));
+    ml_part_push_media(&parts, true, h_s("a.png"), false, Json::Null,
+        ml_asset_base64(h_s("iVBORw0KGgo="), h_s("image/png")));
+    ml_part_push_media(&parts, true, h_s("b.png"), false, Json::Null,
+        ml_asset_base64(h_s("/9j/4AAQ"), h_s("image/png")));
+    ml_part_push_media(&parts, false, h_s(""), false, Json::Null,
+        ml_asset_url(true, h_s("image/gif"), false, 0, h_s("https://x/a.gif")));
+    ml_part_push_media(&parts, false, h_s(""), false, Json::Null,
+        ml_asset_ref(true, h_s("image/png"), h_s("openai"), h_s("file-1")));
+    ml_part_push_media(&parts, true, h_s("c.png"), false, Json::Null,
+        ml_asset_bytes(true, h_s("image/png"), ml_pdf_hex_decode(h_s("ffd8ffe0"))));
+    h_parts_case("mixed", h_all_caps(), false, "", parts);
+    h_section_unsupported_parts_1();
+    h_section_unsupported_parts_2();
+    h_section_unsupported_parts_3();
+}
+
+fn h_section_unsupported_parts_1() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let text_caps: Vec<Str> = Vec::new();
+    text_caps.push(h_s("text"));
+    let parts2: Vec<MlPart> = Vec::new();
+    ml_part_push_media(&parts2, true, h_s("a.png"), false, Json::Null,
+        ml_asset_base64(h_s("iVBORw0KGgo="), h_s("image/png")));
+    ml_part_push_media(&parts2, false, h_s(""), false, Json::Null,
+        ml_asset_url(true, h_s("image/png"), false, 0, h_s("https://x/a.png")));
+    ml_part_push_text(&parts2, h_s("keep"));
+    h_parts_case("no-image-cap", text_caps, false, "", parts2);
+}
+
+fn h_section_unsupported_parts_2() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let parts3: Vec<MlPart> = Vec::new();
+    ml_part_push_media(&parts3, true, h_s("a.gif"), false, Json::Null,
+        ml_asset_base64(h_s("R0lGODlh"), h_s("image/gif")));
+    h_parts_case("xai", h_all_caps(), true, "xai", parts3);
+}
+
+fn h_section_unsupported_parts_3() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let detail: Vec<JsonField> = h_fields0();
+    h_push_str(&detail, "detail", "high");
+    let native: Vec<JsonField> = h_fields0();
+    h_push_obj(&native, "openai", detail);
+    let parts4: Vec<MlPart> = Vec::new();
+    ml_part_push_media(&parts4, true, h_s("a.png"), true, h_obj(native),
+        ml_asset_base64(h_s("/9j/4AAQ"), h_s("image/png")));
+    h_parts_case("native-kept", h_all_caps(), false, "", parts4);
+}
+
+
+fn h_tool_case(label: string, caps: Vec<Str>, content: Vec<MlToolContent>) {
+    let out: Vec<MlToolContent> = Vec::new();
+    let status: i64 = ml_unsupported_tool_content(&caps, false, h_s(""),
+        false, h_s(""), &content, &out);
+    if status == 2 {
+        h_line(str_cat(str_cat(h_s("UT "), h_s(label)), h_s(" raise")));
+        return;
+    };
+    let shown: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(out) {
+        if i > 0 { shown = str_cat(shown, h_s("\n")); };
+        shown = str_cat(shown, h_show_tool_content(&out[i]));
+        i = i + 1;
+    }
+    h_line(str_cat(str_cat(str_cat(h_s("UT "), h_s(label)), h_s(" ok\n")), shown));
+}
+
+fn h_section_unsupported_tool() {
+    let content: Vec<MlToolContent> = Vec::new();
+    content.push(h_tool_text("hello"));
+    content.push(h_tool_file("data:image/png;base64,/9j/4AAQ", "image/png", true, "a.png"));
+    content.push(h_tool_file("data:image/png;base64,!!!", "image/png", true, "b.png"));
+    content.push(h_tool_file("https://x/a.png", "image/png", false, ""));
+    content.push(h_tool_file("DATA:IMAGE/PNG;BASE64,/9j/4AAQ", "image/png", false, ""));
+    content.push(h_tool_file("data:image/png;charset=utf-8;base64,/9j/4AAQ", "image/png", false, ""));
+    h_tool_case("mixed", h_all_caps(), content);
+    let no_caps: Vec<Str> = Vec::new();
+    let content2: Vec<MlToolContent> = Vec::new();
+    content2.push(h_tool_file("data:audio/wav;base64,AAAA", "audio/wav", true, "s.wav"));
+    h_tool_case("no-cap", no_caps, content2);
+}
+
+fn h_history_case_all(label: string, history: &Vec<MlMessage>) {
+    let caps: Vec<Str> = h_all_caps();
+    h_history_case(label, &caps, history);
+}
+
+fn h_history_case(label: string, caps: &Vec<Str>, history: &Vec<MlMessage>) {
+    let out: Vec<MlMessage> = Vec::new();
+    let status: i64 = ml_unsupported_history(caps, false, h_s(""),
+        false, h_s(""), history, &out);
+    if status == 2 {
+        h_line(str_cat(str_cat(h_s("UH "), h_s(label)), h_s(" raise")));
+        return;
+    };
+    let shown: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(out) {
+        if i > 0 { shown = str_cat(shown, h_s("\n")); };
+        shown = str_cat(shown, h_show_message(&out[i]));
+        i = i + 1;
+    }
+    h_line(str_cat(str_cat(str_cat(h_s("UH "), h_s(label)), h_s(" ok\n")), shown));
+}
+
+fn h_push_file_json(files: &Vec<Json>, data: string, mime: string, has_name: bool, name: string) {
+    let fields: Vec<JsonField> = h_fields0();
+    h_push_str(&fields, "data", data);
+    h_push_str(&fields, "mime", mime);
+    if has_name { h_push_str(&fields, "name", name); };
+    h_json_push_obj(files, fields);
+}
+
+fn h_file_json(data: string, mime: string, has_name: bool, name: string) -> Json {
+    let fields: Vec<JsonField> = h_fields0();
+    fields.push(h_field("data", h_str(data)));
+    fields.push(h_field("mime", h_str(mime)));
+    if has_name { fields.push(h_field("name", h_str(name))); };
+    return h_obj(fields);
+}
+
+fn h_section_history() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    h_section_history_p1();
+}
+
+fn h_section_history_p1() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let history1: Vec<MlMessage> = Vec::new();
+    let m1: MlMessage = h_user(h_s("look at these"));
+    m1.has_files = true;
+    let files: Vec<Json> = Vec::new();
+    h_push_file_json(&files, "iVBORw0KGgo=", "image/png", true, "a.png");
+    h_push_file_json(&files, "/9j/4AAQ", "image/png", true, "b.png");
+    h_push_file_json(&files, "aGVsbG8=", "text/plain", true, "n.txt");
+    h_push_file_json(&files, "AAAA", "application/zip", false, "");
+    files.push(h_str("junk"));
+    m1.files = files;
+    history1.push(m1);
+    h_history_case_all("user-mixed", &history1);
+    h_section_history_1();
+    h_section_history_2();
+    h_section_history_3();
+    h_section_history_4();
+}
+
+
+fn h_section_history_1() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let files2: Vec<Json> = Vec::new();
+    h_push_file_json(&files2, "iVBORw0KGgo=", "image/png", true, "a.png");
+    h_push_file_json(&files2, "AAAA", "audio/wav", true, "s.wav");
+    let m2: MlMessage = h_user(h_s("hi"));
+    m2.has_files = true;
+    m2.files = files2;
+    let history2: Vec<MlMessage> = Vec::new();
+    history2.push(m2);
+    let no_caps: Vec<Str> = Vec::new();
+    h_history_case("user-replace-all", &no_caps, &history2);
+}
+
+fn h_section_history_2() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let dup_fields: Vec<JsonField> = h_fields0();
+    h_push_str(&dup_fields, "data", "/9j/4AAQ");
+    h_push_str(&dup_fields, "mime", "image/png");
+    h_push_str(&dup_fields, "mime", "image/gif");
+    h_push_str(&dup_fields, "name", "b.png");
+    let files3: Vec<Json> = Vec::new();
+    h_json_push_obj(&files3, dup_fields);
+    let m3: MlMessage = h_user(h_s("hi"));
+    m3.has_files = true;
+    m3.files = files3;
+    let history3: Vec<MlMessage> = Vec::new();
+    history3.push(m3);
+    h_history_case_all("user-dup-mime-repair", &history3);
+}
+
+fn h_history_push_tool(content: &Vec<MlAssistantContent>, state_kind: i64, has_content: bool, tool_content: Vec<MlToolContent>) {
+    content.push(ml_assistant_content_empty());
+    content[len(content) - 1].kind = 1;
+    content[len(content) - 1].state_kind = state_kind;
+    content[len(content) - 1].has_content = has_content;
+    content[len(content) - 1].content = tool_content;
+}
+
+fn h_completed_content() -> Vec<MlToolContent> {
+    let out: Vec<MlToolContent> = Vec::new();
+    out.push(h_tool_file("data:image/png;base64,/9j/4AAQ", "image/png", true, "a.png"));
+    out.push(h_tool_text("done"));
+    return out;
+}
+
+fn h_error_content() -> Vec<MlToolContent> {
+    let out: Vec<MlToolContent> = Vec::new();
+    out.push(h_tool_file("data:image/png;base64,!!!", "image/png", true, "b.png"));
+    return out;
+}
+
+fn h_assistant_content() -> Vec<MlAssistantContent> {
+    let content: Vec<MlAssistantContent> = Vec::new();
+    content.push(ml_assistant_content_empty());
+    h_history_push_tool(&content, 2, true, h_completed_content());
+    h_history_push_tool(&content, 3, true, h_error_content());
+    h_history_push_tool(&content, 0, false, h_no_tool_content());
+    h_history_push_tool(&content, 1, false, h_no_tool_content());
+    h_history_push_tool(&content, 3, false, h_no_tool_content());
+    return content;
+}
+
+fn h_history_push_assistant(history: &Vec<MlMessage>, content: Vec<MlAssistantContent>) {
+    history.push(ml_message_empty());
+    history[len(history) - 1].kind = 1;
+    history[len(history) - 1].content = content;
+}
+
+fn h_history_push_kind(history: &Vec<MlMessage>, kind: i64, text: string) {
+    history.push(ml_message_empty());
+    history[len(history) - 1].kind = kind;
+    history[len(history) - 1].text = h_s(text);
+}
+
+fn h_section_history_3() {
+    let history4: Vec<MlMessage> = Vec::new();
+    h_history_push_assistant(&history4, h_assistant_content());
+    h_history_push_kind(&history4, 2, "");
+    h_history_push_kind(&history4, 0, "after");
+    h_history_case_all("assistant-tools", &history4);
+}
+
+fn h_no_tool_content() -> Vec<MlToolContent> {
+    let out: Vec<MlToolContent> = Vec::new();
+    return out;
+}
+
+fn h_section_history_4() {
+    let paths: Vec<MlPathEntry> = h_paths();
+    let none: Vec<MlPathEntry> = h_no_paths();
+    let saved: Vec<MlPathEntry> = h_saved_paths();
+    let rev2u: Str = h_s("c1b0979c01434d72fbe4d85ab36f425e7a3d642bbd92c11d84cc6770361d5972");
+    let history5: Vec<MlMessage> = Vec::new();
+    h_history_case_all("empty", &history5);
+}
+
+
+fn main() -> i64 {
+    h_section_attachments();
+    h_section_content();
+    h_section_labels();
+    h_section_attachment_content();
+    h_section_dedup();
+    h_section_user_tool();
+    h_section_assets();
+    h_section_pdf();
+    h_section_pdf2();
+    h_section_unsupported_media();
+    h_section_unsupported_parts();
+    h_section_unsupported_tool();
+    h_section_history();
+    return 0;
+}

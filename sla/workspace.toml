@@ -191,4 +191,5 @@ members = [
   "cli_wire",
   "skill_builtins",
   "session_search",
+  "media_lowering",
 ]
