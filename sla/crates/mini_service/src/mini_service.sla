@@ -1,0 +1,5184 @@
+// Mini_service -- SLA port of lib/mini_service.ml (mini frontend
+// transport wiring: session target resolution, replay data,
+// prompt queue, permission/form footer state machines, agent /
+// model / variant menus, @mention completion, theme mapping).
+// Behavior-equivalent: same decisions, state transitions, menu
+// contents and ORDER, labels, validation messages, fuzzy ranking
+// and paint output.
+//
+// Representation mappings (behavior identical):
+//   - OCaml string -> Str (str_util, GAPS G1); string list ->
+//     Vec<Str>; int64 -> i64; float in aggregates -> u64 f64
+//     bits (G6: form Num payload, catalog cost_input).
+//   - Model_ref.t -> ModelRef (model_ref crate); Tui_theme.color
+//     / .t / .mode / style -> TtColor / TtTheme / TtMode /
+//     tt_style (tui_theme crate); hue_get's List.assoc Not_found
+//     on a missing step maps to tt_hue_at's transparent color
+//     (the built-in themes always carry step 400; see GAPS).
+//   - Host surfaces are injected as data (GAPS, AE2
+//     mini_service): Permission.request -> MsPermRequest (id,
+//     session_id, save -- the only fields read); Agent.info ->
+//     MsAgent (id, name, description, mode, hidden);
+//     Tui_input.file_chip -> MsFileChip (verbatim fields);
+//     Message.model_ref -> MsMsgModel; Mini.entry/entry_kind ->
+//     MsEntry/MsEntryKind; the Mini.is_*_command predicates are
+//     mirrored verbatim (lib/mini.ml one-liners over trim/lower).
+//   - replay_data: Session.count / Mini.replay_entries /
+//     Mini.prompt_history_of_session are host computations over
+//     a live session; the port takes their results (count,
+//     entries, history) plus session.model as injected facts and
+//     performs replay_data's own logic (first flag, model
+//     conversion, variant projection) exactly.
+//   - Fuzzy.single_score / Fuzzy.go (fuzzysort 3.1.0) are
+//     mirrored locally at the bottom of this file (the
+//     worktree_wire fuzzysort mirror, renamed ms_fz_*), with the
+//     generic keys/score_fn=combined go loop mini_service uses
+//     and the Fuzzy_accents fold table.
+//   - float_of_string_opt (form_commit_input) is a local helper
+//     over the json crate's decimal number-bits parser, extended
+//     to the full OCaml grammar (underscores, leading space,
+//     inf/nan, hex floats), as in the config crate.
+//   - OCaml exceptions on out-of-range inputs (String.sub in
+//     mention_query/apply_mention with cursor outside
+//     [0, length], List.nth in permission_shift when
+//     index+dir+len < 0) map to panic(9201..9203); SLA panics
+//     carry no message (GAPS).
+@import "../../str_util/src/str_util.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../json/src/json.sla";
+@import "../../model_ref/src/model_ref.sla";
+@import "../../tui_theme/src/tui_theme.sla";
+// sa_std/math.sai is a shim whose nested import the frontend does
+// not chase; declare the libm externs directly (fuzzy normalize).
+extern "C" fn sa_math_exp(x: f64) -> f64;
+extern "C" fn sa_math_log(x: f64) -> f64;
+extern "C" fn sa_math_pow(base: f64, exp: f64) -> f64;
+
+fn ms_s(s: string) -> Str { return str_from_string(s); }
+fn ms_len(s: Str) -> i64 { return s.len as i64; }
+fn ms_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn ms_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn ms_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+fn ms_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+fn ms_int_str(v: i64) -> Str { return str_from_string(format("{}", v)); }
+
+// String.trim: strips ' ', '\t', '\n', '\r', '\012'.
+fn ms_is_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+fn ms_trim(s: Str) -> Str {
+    let n: i64 = ms_len(s);
+    let lo: i64 = 0;
+    while lo < n && ms_is_trim_byte(ms_byte(s, lo)) { lo = lo + 1; }
+    let hi: i64 = n;
+    while hi > lo && ms_is_trim_byte(ms_byte(s, hi - 1)) { hi = hi - 1; }
+    return ms_sub(s, lo, hi - lo);
+}
+
+// String.lowercase_ascii.
+fn ms_lower(s: Str) -> Str {
+    let out: Str = ms_s("");
+    let i: i64 = 0;
+    while i < ms_len(s) {
+        let c: i64 = ms_byte(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; };
+        out = str_cat(out, ms_byte_str(c));
+        i = i + 1;
+    }
+    return out;
+}
+
+// String.compare: byte lexicographic, prefix is smaller.
+fn ms_str_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = ms_len(a);
+    if ms_len(b) < n { n = ms_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        let d: i64 = ms_byte(a, i) - ms_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    return ms_len(a) - ms_len(b);
+}
+
+fn ms_opt_str_eq(a: Option<Str>, b: Option<Str>) -> bool {
+    return match a {
+        Some(x) => { match b { Some(y) => { ms_eq(x, y) }, None => { false } } },
+        None => { match b { Some(y) => { false }, None => { true } } }
+    };
+}
+
+fn ms_strs_contains(values: &Vec<Str>, needle: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(values) {
+        if ms_eq(values[i], needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ms_clone_strs(values: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) { out.push(values[i]); i = i + 1; }
+    return out;
+}
+
+// take_last for Str lists (history ring shape).
+fn ms_take_last_strs(limit: i64, list: &Vec<Str>) -> Vec<Str> {
+    let n: i64 = len(list);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        if n <= limit || i >= n - limit { out.push(list[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- session target (continue / session / fork) ----------
+
+struct MsSessionInfo {
+    id: Str,
+    title: Option<Str>,
+    directory: Str,
+    parent_id: Option<Str>,
+    archived: bool,
+    agent: Option<Str>,
+    model: Option<ModelRef>,
+    time_updated: i64,
+}
+
+struct MsTarget {
+    session_id: Option<Str>,
+    create_id: Option<Str>,
+    fork_from: Option<Str>,
+    resume: bool,
+    directory: Str,
+    model: Option<ModelRef>,
+    agent: Option<Str>,
+    title: Option<Str>,
+}
+
+fn ms_target_of_selected(selected: &MsSessionInfo, fork: bool,
+                         model: Option<ModelRef>,
+                         agent: Option<Str>) -> MsTarget {
+    let use_model: Option<ModelRef> = model;
+    match model { Some(m) => {}, None => { use_model = selected.model; } }
+    let use_agent: Option<Str> = agent;
+    match agent { Some(a) => {}, None => { use_agent = selected.agent; } }
+    let fork_from: Option<Str> = None;
+    if fork { fork_from = Some(selected.id); };
+    return MsTarget {
+        session_id: Some(selected.id), create_id: None,
+        fork_from: fork_from, resume: true,
+        directory: selected.directory, model: use_model,
+        agent: use_agent, title: selected.title,
+    };
+}
+
+fn ms_target_create(directory: Str, create_id: Option<Str>,
+                    model: Option<ModelRef>,
+                    agent: Option<Str>) -> MsTarget {
+    return MsTarget {
+        session_id: None, create_id: create_id, fork_from: None,
+        resume: false, directory: directory, model: model,
+        agent: agent, title: None,
+    };
+}
+
+// resolve_target: List.sort by time_updated desc is stable, so
+// equal timestamps keep list order (merge sort over indexes).
+fn ms_resolve_target(sessions: &Vec<MsSessionInfo>, directory: Str,
+                     continue_: bool, session_id: Option<Str>,
+                     fork: bool, model: Option<ModelRef>,
+                     agent: Option<Str>) -> Result<MsTarget, Str> {
+    match session_id {
+        Some(id) => {
+            let found: i64 = 0 - 1;
+            let i: i64 = 0;
+            while i < len(sessions) && found < 0 {
+                if ms_eq(sessions[i].id, id) { found = i; };
+                i = i + 1;
+            }
+            if found >= 0 {
+                return Ok(ms_target_of_selected(&sessions[found], fork, model, agent));
+            };
+            if fork { return Err(ms_s("Session not found")); };
+            return Ok(ms_target_create(directory, Some(id), model, agent));
+        },
+        None => {}
+    }
+    if !continue_ {
+        return Ok(ms_target_create(directory, None, model, agent));
+    };
+    let cand: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sessions) {
+        let s: MsSessionInfo = sessions[i];
+        let is_root: bool = match s.parent_id { Some(p) => { false }, None => { true } };
+        if is_root && !s.archived && ms_eq(s.directory, directory) {
+            cand.push(i);
+        };
+        i = i + 1;
+    }
+    if len(cand) == 0 {
+        return Ok(ms_target_create(directory, None, model, agent));
+    };
+    // Stable merge sort, time_updated descending.
+    let sorted: Vec<i64> = ms_sort_session_idx(sessions, cand);
+    return Ok(ms_target_of_selected(&sessions[sorted[0]], fork, model, agent));
+}
+
+fn ms_sort_session_idx(sessions: &Vec<MsSessionInfo>, idx: Vec<i64>) -> Vec<i64> {
+    let n: i64 = len(idx);
+    if n <= 1 { return idx; };
+    let mid: i64 = n / 2;
+    let left: Vec<i64> = Vec::new();
+    let right: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        if i < mid { left.push(idx[i]); } else { right.push(idx[i]); };
+        i = i + 1;
+    }
+    let l: Vec<i64> = ms_sort_session_idx(sessions, left);
+    let r: Vec<i64> = ms_sort_session_idx(sessions, right);
+    let out: Vec<i64> = Vec::new();
+    let a: i64 = 0;
+    let b: i64 = 0;
+    while a < len(l) && b < len(r) {
+        // Int64.compare b.time a.time <= 0 keeps left first (stable).
+        if sessions[r[b]].time_updated > sessions[l[a]].time_updated {
+            out.push(r[b]); b = b + 1;
+        } else {
+            out.push(l[a]); a = a + 1;
+        };
+    }
+    while a < len(l) { out.push(l[a]); a = a + 1; }
+    while b < len(r) { out.push(r[b]); b = b + 1; }
+    return out;
+}
+
+// ---------- replay / resume data ----------
+
+enum MsEntryKind {
+    User,
+    Assistant,
+    Reasoning,
+    Tool,
+    System,
+    ErrorEntry,
+    Summary,
+}
+
+struct MsEntry {
+    kind: MsEntryKind,
+    text: Str,
+}
+
+// Message.model_ref, the session.model shape.
+struct MsMsgModel {
+    id: Str,
+    provider_id: Str,
+    variant: Option<Str>,
+}
+
+struct MsReplayData {
+    first: bool,
+    entries: Vec<MsEntry>,
+    history: Vec<Str>,
+    model: Option<ModelRef>,
+    variant: Option<Str>,
+}
+
+fn ms_clone_entries(entries: &Vec<MsEntry>) -> Vec<MsEntry> {
+    let out: Vec<MsEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        out.push(MsEntry { kind: entries[i].kind, text: entries[i].text });
+        i = i + 1;
+    }
+    return out;
+}
+
+// replay_data with host facts injected: count = Session.count,
+// entries = Mini.replay_entries options session, history =
+// Mini.prompt_history_of_session session, session_model =
+// session.Session.model.
+fn ms_replay_data(count: i64, entries: &Vec<MsEntry>,
+                  history: &Vec<Str>,
+                  session_model: Option<MsMsgModel>) -> MsReplayData {
+    let model: Option<ModelRef> = None;
+    match session_model {
+        Some(r) => {
+            model = Some(model_ref_make(r.provider_id, r.id, r.variant));
+        },
+        None => {}
+    }
+    let variant: Option<Str> = None;
+    match model { Some(m) => { variant = m.variant; }, None => {} }
+    return MsReplayData {
+        first: count == 0,
+        entries: ms_clone_entries(entries),
+        history: ms_clone_strs(history),
+        model: model, variant: variant,
+    };
+}
+
+// ---------- queued prompts (runtime.queue.ts) ----------
+
+enum MsDelivery {
+    Queue,
+    Steer,
+}
+
+fn ms_delivery_to_string(d: MsDelivery) -> Str {
+    return match d {
+        MsDelivery::Queue => { ms_s("queue") },
+        MsDelivery::Steer => { ms_s("steer") }
+    };
+}
+
+fn ms_delivery_eq(a: MsDelivery, b: MsDelivery) -> bool {
+    return ms_eq(ms_delivery_to_string(a), ms_delivery_to_string(b));
+}
+
+// Tui_input.file_chip, verbatim fields.
+struct MsFileChip {
+    uri: Str,
+    name: Option<Str>,
+    path: Option<Str>,
+    label: Str,
+    start: i64,
+    stop: i64,
+}
+
+fn ms_clone_chips(files: &Vec<MsFileChip>) -> Vec<MsFileChip> {
+    let out: Vec<MsFileChip> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        out.push(MsFileChip {
+            uri: files[i].uri, name: files[i].name,
+            path: files[i].path, label: files[i].label,
+            start: files[i].start, stop: files[i].stop,
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+struct MsPrompt {
+    text: Str,
+    shell: bool,
+    has_file: bool,
+    files: Vec<MsFileChip>,
+    delivery: Option<MsDelivery>,
+    skill_command: bool,
+    message_id: Option<Str>,
+    admitted_at: Option<i64>,
+}
+
+fn ms_clone_prompt(p: &MsPrompt) -> MsPrompt {
+    return MsPrompt {
+        text: p.text, shell: p.shell, has_file: p.has_file,
+        files: ms_clone_chips(&p.files), delivery: p.delivery,
+        skill_command: p.skill_command, message_id: p.message_id,
+        admitted_at: p.admitted_at,
+    };
+}
+
+// prompt ?shell ?has_file ?files ?delivery ?skill_command
+// ?message_id ?admitted_at text.
+fn ms_prompt(text: Str, shell: bool, has_file: Option<bool>,
+             files: Vec<MsFileChip>, delivery: Option<MsDelivery>,
+             skill_command: bool, message_id: Option<Str>,
+             admitted_at: Option<i64>) -> MsPrompt {
+    let hf: bool = len(files) != 0;
+    match has_file { Some(v) => { hf = v; }, None => {} }
+    return MsPrompt {
+        text: text, shell: shell, has_file: hf, files: files,
+        delivery: delivery, skill_command: skill_command,
+        message_id: message_id, admitted_at: admitted_at,
+    };
+}
+
+struct MsQueueState {
+    active: Option<MsPrompt>,
+    queued: Vec<MsPrompt>,
+    closed: bool,
+}
+
+fn ms_clone_queue(state: &MsQueueState) -> MsQueueState {
+    let active: Option<MsPrompt> = None;
+    match state.active {
+        Some(p) => { active = Some(ms_clone_prompt(&p)); },
+        None => {}
+    }
+    let queued: Vec<MsPrompt> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.queued) {
+        queued.push(ms_clone_prompt(&state.queued[i]));
+        i = i + 1;
+    }
+    return MsQueueState { active: active, queued: queued, closed: state.closed };
+}
+
+fn ms_empty_queue() -> MsQueueState {
+    return MsQueueState { active: None, queued: Vec::new(), closed: false };
+}
+
+enum MsSubmitDecision {
+    Ignore,
+    Close,
+    Admit(MsDelivery),
+    Enqueue,
+}
+
+// Mini.is_*_command mirrors (lib/mini.ml).
+fn ms_is_exit_command(input: Str) -> bool {
+    let text: Str = ms_lower(ms_trim(input));
+    return ms_eq(text, ms_s(":q")) || ms_eq(text, ms_s("/exit"))
+        || ms_eq(text, ms_s("/quit")) || ms_eq(text, ms_s("/q"));
+}
+fn ms_is_new_command(input: Str) -> bool {
+    return ms_eq(ms_lower(ms_trim(input)), ms_s("/new"));
+}
+fn ms_is_compact_command(input: Str) -> bool {
+    return ms_eq(ms_lower(ms_trim(input)), ms_s("/compact"));
+}
+fn ms_is_settings_command(input: Str) -> bool {
+    return ms_eq(ms_lower(ms_trim(input)), ms_s("/settings"));
+}
+
+fn ms_is_local_command(text: Str) -> bool {
+    return ms_is_new_command(text) || ms_is_compact_command(text);
+}
+
+fn ms_submit_decision(state: &MsQueueState, prompt: &MsPrompt) -> MsSubmitDecision {
+    if state.closed
+        || (ms_len(ms_trim(prompt.text)) == 0 && (prompt.shell || !prompt.has_file)) {
+        return MsSubmitDecision::Ignore;
+    };
+    if !prompt.shell && ms_is_exit_command(prompt.text) {
+        return MsSubmitDecision::Close;
+    };
+    let admit: bool = false;
+    match state.active {
+        Some(active) => {
+            if !active.shell && !prompt.shell && !prompt.skill_command
+                && !ms_is_local_command(prompt.text) {
+                let local_ahead: bool = false;
+                let i: i64 = 0;
+                while i < len(state.queued) {
+                    if !state.queued[i].shell
+                        && ms_is_local_command(state.queued[i].text) {
+                        local_ahead = true;
+                    };
+                    i = i + 1;
+                }
+                if !local_ahead { admit = true; };
+            };
+        },
+        None => {}
+    }
+    if admit {
+        let d: MsDelivery = MsDelivery::Steer;
+        match prompt.delivery { Some(v) => { d = v; }, None => {} }
+        return MsSubmitDecision::Admit(d);
+    };
+    return MsSubmitDecision::Enqueue;
+}
+
+struct MsSubmitResult {
+    state: MsQueueState,
+    decision: MsSubmitDecision,
+}
+
+fn ms_submit(state: &MsQueueState, prompt: &MsPrompt) -> MsSubmitResult {
+    let decision: MsSubmitDecision = ms_submit_decision(state, prompt);
+    let next: MsQueueState = ms_clone_queue(state);
+    match decision {
+        MsSubmitDecision::Enqueue => {
+            next.queued.push(ms_clone_prompt(prompt));
+        },
+        _ => {}
+    }
+    return MsSubmitResult { state: next, decision: decision };
+}
+
+fn ms_can_queue(prompt: &MsPrompt) -> bool {
+    return !prompt.shell
+        && !ms_is_local_command(prompt.text)
+        && !ms_is_exit_command(prompt.text)
+        && !ms_is_settings_command(prompt.text);
+}
+
+fn ms_cannot_queue_status() -> Str { return ms_s("this prompt cannot be queued"); }
+
+fn ms_drain_status(prompt: &MsPrompt) -> Str {
+    if !prompt.shell && ms_is_new_command(prompt.text) {
+        return ms_s("starting new session");
+    };
+    if !prompt.shell && ms_is_compact_command(prompt.text) {
+        return ms_s("compacting session");
+    };
+    return ms_s("sending prompt");
+}
+
+struct MsDrainResult {
+    state: MsQueueState,
+    has_next: bool,
+    next: MsPrompt,
+    status: Str,
+}
+
+fn ms_drain_next(state: &MsQueueState) -> MsDrainResult {
+    let next_state: MsQueueState = ms_clone_queue(state);
+    if state.closed || len(state.queued) == 0 {
+        return MsDrainResult {
+            state: next_state, has_next: false,
+            next: ms_prompt(ms_s(""), false, None, Vec::new(), None, false, None, None),
+            status: ms_s(""),
+        };
+    };
+    let head: MsPrompt = ms_clone_prompt(&state.queued[0]);
+    let rest: Vec<MsPrompt> = Vec::new();
+    let i: i64 = 1;
+    while i < len(state.queued) {
+        rest.push(ms_clone_prompt(&state.queued[i]));
+        i = i + 1;
+    }
+    next_state.queued = rest;
+    next_state.active = Some(ms_clone_prompt(&head));
+    let status: Str = ms_drain_status(&head);
+    return MsDrainResult {
+        state: next_state, has_next: true, next: head, status: status,
+    };
+}
+
+fn ms_finish_active(state: &MsQueueState) -> MsQueueState {
+    let next: MsQueueState = ms_clone_queue(state);
+    next.active = None;
+    return next;
+}
+
+struct MsCloseResult {
+    state: MsQueueState,
+    abort_shell: bool,
+}
+
+fn ms_close_queue(state: &MsQueueState) -> MsCloseResult {
+    let abort_shell: bool = false;
+    match state.active { Some(a) => { abort_shell = a.shell; }, None => {} }
+    let next: MsQueueState = ms_clone_queue(state);
+    next.queued = Vec::new();
+    next.closed = true;
+    return MsCloseResult { state: next, abort_shell: abort_shell };
+}
+
+struct MsQueuedPrompt {
+    message_id: Str,
+    text: Str,
+    delivery: MsDelivery,
+    admitted_at: i64,
+    files: Vec<MsFileChip>,
+}
+
+fn ms_pending_label(queued: &Vec<MsQueuedPrompt>) -> Option<Str> {
+    if len(queued) == 0 { return None; };
+    return Some(str_cat(ms_int_str(len(queued)), ms_s(" pending")));
+}
+
+enum MsQueuedAction {
+    SteerPrompt,
+    QueuePrompt,
+    CancelPrompt,
+}
+
+fn ms_queued_action(queued: &Vec<MsQueuedPrompt>, action: MsQueuedAction,
+                    message_id: Str) -> Vec<MsQueuedPrompt> {
+    let out: Vec<MsQueuedPrompt> = Vec::new();
+    let i: i64 = 0;
+    while i < len(queued) {
+        let item: MsQueuedPrompt = MsQueuedPrompt {
+            message_id: queued[i].message_id, text: queued[i].text,
+            delivery: queued[i].delivery,
+            admitted_at: queued[i].admitted_at,
+            files: ms_clone_chips(&queued[i].files),
+        };
+        match action {
+            MsQueuedAction::CancelPrompt => {
+                if !ms_eq(item.message_id, message_id) { out.push(item); };
+            },
+            MsQueuedAction::SteerPrompt => {
+                if ms_eq(item.message_id, message_id) {
+                    item.delivery = MsDelivery::Steer;
+                };
+                out.push(item);
+            },
+            MsQueuedAction::QueuePrompt => {
+                if ms_eq(item.message_id, message_id) {
+                    item.delivery = MsDelivery::Queue;
+                };
+                out.push(item);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_undo_queued_shell_status() -> Str {
+    return ms_s("leave shell mode before undoing a queued prompt");
+}
+
+// ---------- permission footer (permission.shared.ts) ----------
+
+enum MsPermStage {
+    Permission,
+    Always,
+    RejectStage,
+}
+
+enum MsPermOption {
+    Once,
+    AlwaysOption,
+    RejectOption,
+    Confirm,
+    Cancel,
+}
+
+fn ms_perm_option_eq(a: MsPermOption, b: MsPermOption) -> bool {
+    return ms_perm_option_id(a) == ms_perm_option_id(b);
+}
+fn ms_perm_option_id(o: MsPermOption) -> i64 {
+    return match o {
+        MsPermOption::Once => { 0 },
+        MsPermOption::AlwaysOption => { 1 },
+        MsPermOption::RejectOption => { 2 },
+        MsPermOption::Confirm => { 3 },
+        MsPermOption::Cancel => { 4 }
+    };
+}
+fn ms_perm_stage_id(s: MsPermStage) -> i64 {
+    return match s {
+        MsPermStage::Permission => { 0 },
+        MsPermStage::Always => { 1 },
+        MsPermStage::RejectStage => { 2 }
+    };
+}
+
+// Permission.request, the fields permission_create reads.
+struct MsPermRequest {
+    id: Str,
+    session_id: Str,
+    save: Option<Vec<Str>>,
+}
+
+struct MsPermState {
+    request_id: Str,
+    session_id: Str,
+    stage: MsPermStage,
+    selected: MsPermOption,
+    message: Str,
+    submitting: bool,
+    can_always: bool,
+}
+
+fn ms_clone_perm_state(s: &MsPermState) -> MsPermState {
+    return MsPermState {
+        request_id: s.request_id, session_id: s.session_id,
+        stage: s.stage, selected: s.selected, message: s.message,
+        submitting: s.submitting, can_always: s.can_always,
+    };
+}
+
+fn ms_permission_create(request: &MsPermRequest) -> MsPermState {
+    let can_always: bool = false;
+    match request.save {
+        Some(save) => { if len(save) > 0 { can_always = true; }; },
+        None => {}
+    }
+    return MsPermState {
+        request_id: request.id, session_id: request.session_id,
+        stage: MsPermStage::Permission, selected: MsPermOption::Once,
+        message: ms_s(""), submitting: false, can_always: can_always,
+    };
+}
+
+fn ms_permission_options(stage: MsPermStage) -> Vec<MsPermOption> {
+    let out: Vec<MsPermOption> = Vec::new();
+    match stage {
+        MsPermStage::Permission => {
+            out.push(MsPermOption::Once);
+            out.push(MsPermOption::AlwaysOption);
+            out.push(MsPermOption::RejectOption);
+        },
+        MsPermStage::Always => {
+            out.push(MsPermOption::Confirm);
+            out.push(MsPermOption::Cancel);
+        },
+        MsPermStage::RejectStage => {}
+    }
+    return out;
+}
+
+fn ms_permission_options_of_state(state: &MsPermState) -> Vec<MsPermOption> {
+    let out: Vec<MsPermOption> = Vec::new();
+    match state.stage {
+        MsPermStage::Permission => {
+            out.push(MsPermOption::Once);
+            if state.can_always { out.push(MsPermOption::AlwaysOption); };
+            out.push(MsPermOption::RejectOption);
+        },
+        MsPermStage::Always => {
+            out.push(MsPermOption::Confirm);
+            out.push(MsPermOption::Cancel);
+        },
+        MsPermStage::RejectStage => {}
+    }
+    return out;
+}
+
+fn ms_permission_label(o: MsPermOption) -> Str {
+    return match o {
+        MsPermOption::Once => { ms_s("Allow once") },
+        MsPermOption::AlwaysOption => { ms_s("Always allow") },
+        MsPermOption::RejectOption => { ms_s("Reject") },
+        MsPermOption::Confirm => { ms_s("Confirm") },
+        MsPermOption::Cancel => { ms_s("Cancel") }
+    };
+}
+
+fn ms_permission_always_lines(action: Str, save: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if len(save) == 1 && ms_eq(save[0], ms_s("*")) {
+        out.push(str_cat(
+            str_cat(ms_s("This will always allow "), action),
+            ms_s(" for this project.")));
+        return out;
+    };
+    out.push(ms_s("This will always allow the following patterns for this project."));
+    let i: i64 = 0;
+    while i < len(save) {
+        out.push(str_cat(ms_s("- "), save[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_permission_shift(state: &MsPermState, dir: i64) -> MsPermState {
+    let options: Vec<MsPermOption> = ms_permission_options_of_state(state);
+    if len(options) == 0 { return ms_clone_perm_state(state); };
+    let index: i64 = 0;
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(options) && !found {
+        if ms_perm_option_eq(options[i], state.selected) {
+            index = i;
+            found = true;
+        };
+        i = i + 1;
+    }
+    let n: i64 = len(options);
+    // OCaml mod: sign follows the dividend; a negative result
+    // makes List.nth raise (panic here).
+    let raw: i64 = index + dir + n;
+    let at: i64 = raw % n;
+    if at < 0 { panic(9201); };
+    let next: MsPermState = ms_clone_perm_state(state);
+    next.selected = options[at];
+    return next;
+}
+
+// Permission.reply.
+enum MsPermDecision {
+    Once,
+    Always,
+    Reject,
+}
+
+struct MsPermReply {
+    session_id: Str,
+    request_id: Str,
+    decision: MsPermDecision,
+    message: Option<Str>,
+}
+
+fn ms_make_reply(state: &MsPermState, decision: MsPermDecision,
+                 message: Option<Str>) -> MsPermReply {
+    let msg: Option<Str> = None;
+    match message {
+        Some(text) => {
+            let trimmed: Str = ms_trim(text);
+            if ms_len(trimmed) != 0 { msg = Some(trimmed); };
+        },
+        None => {}
+    }
+    return MsPermReply {
+        session_id: state.session_id, request_id: state.request_id,
+        decision: decision, message: msg,
+    };
+}
+
+struct MsPermRunResult {
+    state: MsPermState,
+    has_reply: bool,
+    reply: MsPermReply,
+}
+
+fn ms_perm_no_reply(state: MsPermState) -> MsPermRunResult {
+    return MsPermRunResult {
+        state: state, has_reply: false,
+        reply: MsPermReply {
+            session_id: ms_s(""), request_id: ms_s(""),
+            decision: MsPermDecision::Once, message: None,
+        },
+    };
+}
+
+fn ms_permission_run(state: &MsPermState, option: MsPermOption) -> MsPermRunResult {
+    if state.submitting {
+        return ms_perm_no_reply(ms_clone_perm_state(state));
+    };
+    match state.stage {
+        MsPermStage::Permission => {
+            match option {
+                MsPermOption::AlwaysOption => {
+                    let next: MsPermState = ms_clone_perm_state(state);
+                    next.stage = MsPermStage::Always;
+                    next.selected = MsPermOption::Confirm;
+                    return ms_perm_no_reply(next);
+                },
+                MsPermOption::RejectOption => {
+                    let next: MsPermState = ms_clone_perm_state(state);
+                    next.stage = MsPermStage::RejectStage;
+                    next.selected = MsPermOption::RejectOption;
+                    return ms_perm_no_reply(next);
+                },
+                _ => {
+                    return MsPermRunResult {
+                        state: ms_clone_perm_state(state), has_reply: true,
+                        reply: ms_make_reply(state, MsPermDecision::Once, None),
+                    };
+                }
+            }
+        },
+        MsPermStage::Always => {
+            match option {
+                MsPermOption::Cancel => {
+                    let next: MsPermState = ms_clone_perm_state(state);
+                    next.stage = MsPermStage::Permission;
+                    next.selected = MsPermOption::AlwaysOption;
+                    return ms_perm_no_reply(next);
+                },
+                _ => {
+                    return MsPermRunResult {
+                        state: ms_clone_perm_state(state), has_reply: true,
+                        reply: ms_make_reply(state, MsPermDecision::Always, None),
+                    };
+                }
+            }
+        },
+        MsPermStage::RejectStage => {
+            return ms_perm_no_reply(ms_clone_perm_state(state));
+        }
+    }
+    return ms_perm_no_reply(ms_clone_perm_state(state));
+}
+
+fn ms_permission_reject(state: &MsPermState) -> Option<MsPermReply> {
+    if state.submitting { return None; };
+    return Some(ms_make_reply(state, MsPermDecision::Reject, Some(state.message)));
+}
+
+fn ms_permission_cancel(state: &MsPermState) -> MsPermState {
+    let next: MsPermState = ms_clone_perm_state(state);
+    next.stage = MsPermStage::Permission;
+    next.selected = MsPermOption::RejectOption;
+    return next;
+}
+
+fn ms_permission_escape(state: &MsPermState) -> MsPermState {
+    let next: MsPermState = ms_clone_perm_state(state);
+    match state.stage {
+        MsPermStage::Always => {
+            next.stage = MsPermStage::Permission;
+            next.selected = MsPermOption::AlwaysOption;
+        },
+        _ => {
+            next.stage = MsPermStage::RejectStage;
+            next.selected = MsPermOption::RejectOption;
+        }
+    }
+    return next;
+}
+
+// ---------- float_of_string_opt (local helper) ----------
+
+fn ms_remove_byte(s: Str, b: i64) -> Str {
+    let out: Str = ms_s("");
+    let run: i64 = 0;
+    let n: i64 = ms_len(s);
+    let i: i64 = 0;
+    while i < n {
+        if ms_byte(s, i) == b {
+            if i > run { out = str_cat(out, ms_sub(s, run, i - run)); };
+            run = i + 1;
+        };
+        i = i + 1;
+    }
+    if n > run { out = str_cat(out, ms_sub(s, run, n - run)); };
+    return out;
+}
+
+fn ms_eq_ci(s: Str, lower: string) -> bool {
+    return ms_eq(ms_lower(s), ms_s(lower));
+}
+
+fn ms_is_space(c: i64) -> bool { return c == 32 || (c >= 9 && c <= 13); }
+
+fn ms_hex_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 97 + 10; };
+    if c >= 65 && c <= 70 { return c - 65 + 10; };
+    return 0 - 1;
+}
+
+struct MsHexScan {
+    mantissa: u64,
+    digits: i64,
+    dropped: i64,
+    next: i64,
+}
+
+fn ms_scan_hex(s: Str, from: i64, mantissa: u64, dropped: i64) -> MsHexScan {
+    let i: i64 = from;
+    let m: u64 = mantissa;
+    let digits: i64 = 0;
+    let dr: i64 = dropped;
+    let scanning: bool = true;
+    while scanning && i < ms_len(s) {
+        let d: i64 = ms_hex_digit(ms_byte(s, i));
+        if d < 0 {
+            scanning = false;
+        } else {
+            if m <= 1152921504606846975 {
+                m = m * 16 + (d as u64);
+            } else {
+                dr = dr + 1;
+            };
+            digits = digits + 1;
+            i = i + 1;
+        };
+    }
+    return MsHexScan { mantissa: m, digits: digits, dropped: dr, next: i };
+}
+
+fn ms_scale_pow2(value: f64, exp: i64) -> f64 {
+    let v: f64 = value;
+    let e: i64 = exp;
+    while e > 0 {
+        let step: i64 = 22;
+        if e < 22 { step = e; };
+        let factor: f64 = 1.0;
+        let k: i64 = 0;
+        while k < step { factor = factor * 2.0; k = k + 1; }
+        v = v * factor;
+        e = e - step;
+        if v > 1.7976931348623157e308 { e = 0; };
+    }
+    while e < 0 {
+        let step: i64 = 22;
+        if e > 0 - 22 { step = 0 - e; };
+        let factor: f64 = 1.0;
+        let k: i64 = 0;
+        while k < step { factor = factor * 2.0; k = k + 1; }
+        v = v / factor;
+        e = e + step;
+        if v == 0.0 { e = 0; };
+    }
+    return v;
+}
+
+fn ms_hex_float_bits(s: Str, neg: bool) -> Option<u64> {
+    let int_scan: MsHexScan = ms_scan_hex(s, 2, 0, 0);
+    let mantissa: u64 = int_scan.mantissa;
+    let digits: i64 = int_scan.digits;
+    let dropped: i64 = int_scan.dropped;
+    let i: i64 = int_scan.next;
+    let frac_digits: i64 = 0;
+    if i < ms_len(s) && ms_byte(s, i) == 46 {
+        let frac_scan: MsHexScan = ms_scan_hex(s, i + 1, mantissa, dropped);
+        mantissa = frac_scan.mantissa;
+        digits = digits + frac_scan.digits;
+        dropped = frac_scan.dropped;
+        frac_digits = frac_scan.digits;
+        i = frac_scan.next;
+    };
+    if digits == 0 { return None; };
+    let p_exp: i64 = 0;
+    if i < ms_len(s) && (ms_byte(s, i) == 112 || ms_byte(s, i) == 80) {
+        i = i + 1;
+        let p_neg: bool = false;
+        if i < ms_len(s) && ms_byte(s, i) == 43 { i = i + 1; };
+        if i < ms_len(s) && ms_byte(s, i) == 45 { p_neg = true; i = i + 1; };
+        let exp_digits: i64 = 0;
+        let scanning: bool = true;
+        while scanning && i < ms_len(s) {
+            let c: i64 = ms_byte(s, i);
+            if c >= 48 && c <= 57 {
+                if p_exp < 100000 { p_exp = p_exp * 10 + (c - 48); };
+                exp_digits = exp_digits + 1;
+                i = i + 1;
+            } else {
+                scanning = false;
+            };
+        }
+        if exp_digits == 0 { return None; };
+        if p_neg { p_exp = 0 - p_exp; };
+    };
+    if i != ms_len(s) { return None; };
+    if mantissa == 0 {
+        if neg { return Some(f64_to_bits(0.0 - 0.0)); };
+        return Some(f64_to_bits(0.0));
+    };
+    let exp: i64 = p_exp - 4 * frac_digits + 4 * dropped;
+    let value: f64 = ms_scale_pow2(mantissa as f64, exp);
+    if neg { value = 0.0 - value; };
+    return Some(f64_to_bits(value));
+}
+
+fn ms_nan_tail_ok(s: Str) -> bool {
+    let n: i64 = ms_len(s);
+    if n == 0 { return true; };
+    if n < 2 { return false; };
+    if ms_byte(s, 0) != 40 { return false; };
+    if ms_byte(s, n - 1) != 41 { return false; };
+    let i: i64 = 1;
+    while i < n - 1 {
+        let c: i64 = ms_byte(s, i);
+        let ok: bool = (c >= 48 && c <= 57) || (c >= 97 && c <= 122)
+            || (c >= 65 && c <= 90);
+        if !ok { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// float_of_string_opt as f64 bits: underscores stripped anywhere,
+// leading isspace skipped, optional sign, inf/infinity/nan[(...)]
+// case-insensitive, hex float, or decimal float. No trailing
+// characters.
+fn ms_float_of_string_bits(raw: Str) -> Option<u64> {
+    let s: Str = ms_remove_byte(raw, 95);
+    let n: i64 = ms_len(s);
+    let i: i64 = 0;
+    while i < n && ms_is_space(ms_byte(s, i)) { i = i + 1; }
+    let neg: bool = false;
+    if i < n && ms_byte(s, i) == 43 { i = i + 1; };
+    if i < n && ms_byte(s, i) == 45 { neg = true; i = i + 1; };
+    if i >= n { return None; };
+    let rest: Str = ms_sub(s, i, n - i);
+    if ms_eq_ci(rest, "inf") || ms_eq_ci(rest, "infinity") {
+        let value: f64 = 1.0e308 * 10.0;
+        if neg { value = 0.0 - value; };
+        return Some(f64_to_bits(value));
+    };
+    if ms_len(rest) >= 3 && ms_eq_ci(ms_sub(rest, 0, 3), "nan") {
+        if ms_nan_tail_ok(ms_sub(rest, 3, ms_len(rest) - 3)) {
+            let value: f64 = 0.0 / 0.0;
+            if neg { value = 0.0 - value; };
+            return Some(f64_to_bits(value));
+        };
+        return None;
+    };
+    if ms_len(rest) >= 2 && ms_byte(rest, 0) == 48
+        && (ms_byte(rest, 1) == 120 || ms_byte(rest, 1) == 88) {
+        return ms_hex_float_bits(rest, neg);
+    };
+    let signed: Str = rest;
+    if neg { signed = str_cat(ms_s("-"), rest); };
+    return jsone_parse_number_bits(signed);
+}
+
+// ---------- form footer (form.shared.ts + util/form.ts) ----------
+
+enum MsFormValue {
+    Str(Str),
+    Num(u64),
+    Bool(bool),
+    StrList(Vec<Str>),
+}
+
+fn ms_clone_form_value(v: &MsFormValue) -> MsFormValue {
+    return match v {
+        MsFormValue::Str(s) => { MsFormValue::Str(s) },
+        MsFormValue::Num(bits) => { MsFormValue::Num(bits) },
+        MsFormValue::Bool(b) => { MsFormValue::Bool(b) },
+        MsFormValue::StrList(items) => {
+            let copy: Vec<Str> = items;
+            MsFormValue::StrList(ms_clone_strs(&copy))
+        }
+    };
+}
+
+// OCaml structural equality on form_value (float = inside Num:
+// nan <> nan, -0. = 0.).
+fn ms_form_value_eq(a: &MsFormValue, b: &MsFormValue) -> bool {
+    return match a {
+        MsFormValue::Str(x) => {
+            match b {
+                MsFormValue::Str(y) => { ms_eq(x, y) },
+                _ => { false }
+            }
+        },
+        MsFormValue::Num(x) => {
+            match b {
+                MsFormValue::Num(y) => {
+                    f64_from_bits(x) == f64_from_bits(y)
+                },
+                _ => { false }
+            }
+        },
+        MsFormValue::Bool(x) => {
+            match b {
+                MsFormValue::Bool(y) => { x == y },
+                _ => { false }
+            }
+        },
+        MsFormValue::StrList(x) => {
+            match b {
+                MsFormValue::StrList(y) => {
+                    let xs: Vec<Str> = x;
+                    let ys: Vec<Str> = y;
+                    let same: bool = len(xs) == len(ys);
+                    let i: i64 = 0;
+                    while same && i < len(xs) {
+                        if !ms_eq(xs[i], ys[i]) { same = false; };
+                        i = i + 1;
+                    }
+                    same
+                },
+                _ => { false }
+            }
+        }
+    };
+}
+
+enum MsFormFieldType {
+    FString,
+    FNumber,
+    FInteger,
+    FBoolean,
+    FMultiselect,
+    FExternal,
+    FUnknown(Str),
+}
+
+fn ms_field_type_id(t: &MsFormFieldType) -> i64 {
+    return match t {
+        MsFormFieldType::FString => { 0 },
+        MsFormFieldType::FNumber => { 1 },
+        MsFormFieldType::FInteger => { 2 },
+        MsFormFieldType::FBoolean => { 3 },
+        MsFormFieldType::FMultiselect => { 4 },
+        MsFormFieldType::FExternal => { 5 },
+        MsFormFieldType::FUnknown(name) => { 6 }
+    };
+}
+
+fn ms_field_type_eq(a: &MsFormFieldType, b: &MsFormFieldType) -> bool {
+    if ms_field_type_id(a) != ms_field_type_id(b) { return false; };
+    return match a {
+        MsFormFieldType::FUnknown(x) => {
+            match b {
+                MsFormFieldType::FUnknown(y) => { ms_eq(x, y) },
+                _ => { false }
+            }
+        },
+        _ => { true }
+    };
+}
+
+struct MsFormOption {
+    value: Str,
+    label: Str,
+    description: Option<Str>,
+}
+
+struct MsFormField {
+    key: Str,
+    title: Option<Str>,
+    field_type: MsFormFieldType,
+    required: bool,
+    default_value: Option<MsFormValue>,
+    options: Option<Vec<MsFormOption>>,
+    custom: bool,
+    placeholder: Option<Str>,
+    min_length: Option<i64>,
+    max_length: Option<i64>,
+    pattern: Option<Str>,
+    url: Option<Str>,
+    conditional: bool,
+}
+
+fn ms_clone_field(f: &MsFormField) -> MsFormField {
+    let default_value: Option<MsFormValue> = None;
+    match f.default_value {
+        Some(v) => { default_value = Some(ms_clone_form_value(&v)); },
+        None => {}
+    }
+    let options: Option<Vec<MsFormOption>> = None;
+    match f.options {
+        Some(opts) => {
+            let copy: Vec<MsFormOption> = Vec::new();
+            let i: i64 = 0;
+            while i < len(opts) {
+                copy.push(MsFormOption {
+                    value: opts[i].value, label: opts[i].label,
+                    description: opts[i].description,
+                });
+                i = i + 1;
+            }
+            options = Some(copy);
+        },
+        None => {}
+    }
+    return MsFormField {
+        key: f.key, title: f.title, field_type: f.field_type,
+        required: f.required, default_value: default_value,
+        options: options, custom: f.custom,
+        placeholder: f.placeholder, min_length: f.min_length,
+        max_length: f.max_length, pattern: f.pattern, url: f.url,
+        conditional: f.conditional,
+    };
+}
+
+// form_field constructor with OCaml defaults.
+fn ms_form_field(key: Str, field_type: MsFormFieldType,
+                 title: Option<Str>, required: bool,
+                 default_value: Option<MsFormValue>,
+                 options: Option<Vec<MsFormOption>>, custom: bool,
+                 placeholder: Option<Str>, min_length: Option<i64>,
+                 max_length: Option<i64>, pattern: Option<Str>,
+                 url: Option<Str>, conditional: bool) -> MsFormField {
+    return MsFormField {
+        key: key, title: title, field_type: field_type,
+        required: required, default_value: default_value,
+        options: options, custom: custom, placeholder: placeholder,
+        min_length: min_length, max_length: max_length,
+        pattern: pattern, url: url, conditional: conditional,
+    };
+}
+
+struct MsForm {
+    id: Str,
+    session_id: Str,
+    fields: Vec<MsFormField>,
+}
+
+fn ms_form_label(field: &MsFormField) -> Str {
+    match field.title {
+        Some(title) => { return title; },
+        None => {}
+    }
+    if ms_field_type_id(&field.field_type) == 5 {
+        match field.url {
+            Some(url) => { return url; },
+            None => {}
+        }
+    };
+    return field.key;
+}
+
+fn ms_form_textual(field: Option<MsFormField>) -> bool {
+    return match field {
+        None => { false },
+        Some(f) => {
+            let id: i64 = ms_field_type_id(&f.field_type);
+            if id == 1 || id == 2 { true }
+            else if id == 0 {
+                match f.options { Some(o) => { false }, None => { true } }
+            } else { false }
+        }
+    };
+}
+
+fn ms_form_custom(field: Option<MsFormField>) -> bool {
+    return match field {
+        None => { false },
+        Some(f) => {
+            let id: i64 = ms_field_type_id(&f.field_type);
+            if id == 0 {
+                match f.options {
+                    Some(o) => { f.custom },
+                    None => { false }
+                }
+            } else if id == 4 { f.custom } else { false }
+        }
+    };
+}
+
+struct MsFormRow {
+    value: MsFormValue,
+    label: Str,
+    description: Option<Str>,
+}
+
+fn ms_form_rows(field: Option<MsFormField>) -> Vec<MsFormRow> {
+    let out: Vec<MsFormRow> = Vec::new();
+    match field {
+        None => {},
+        Some(f) => {
+            let id: i64 = ms_field_type_id(&f.field_type);
+            if id == 3 {
+                out.push(MsFormRow {
+                    value: MsFormValue::Bool(true),
+                    label: ms_s("Yes"), description: None,
+                });
+                out.push(MsFormRow {
+                    value: MsFormValue::Bool(false),
+                    label: ms_s("No"), description: None,
+                });
+            } else if id == 0 || id == 4 {
+                match f.options {
+                    None => {},
+                    Some(opts) => {
+                        let i: i64 = 0;
+                        while i < len(opts) {
+                            out.push(MsFormRow {
+                                value: MsFormValue::Str(opts[i].value),
+                                label: opts[i].label,
+                                description: opts[i].description,
+                            });
+                            i = i + 1;
+                        }
+                    }
+                }
+            };
+        }
+    }
+    return out;
+}
+
+fn ms_form_selected(field: Option<MsFormField>,
+                    value: Option<MsFormValue>) -> i64 {
+    let f: MsFormField = match field {
+        None => { return 0; },
+        Some(x) => { x }
+    };
+    let v: MsFormValue = match value {
+        None => { return 0; },
+        Some(x) => { x }
+    };
+    match v {
+        MsFormValue::StrList(items) => { return 0; },
+        _ => {}
+    }
+    let rows: Vec<MsFormRow> = ms_form_rows(Some(ms_clone_field(&f)));
+    let i: i64 = 0;
+    while i < len(rows) {
+        if ms_form_value_eq(&rows[i].value, &v) { return i; };
+        i = i + 1;
+    }
+    match v {
+        MsFormValue::Str(s) => {
+            if ms_form_custom(Some(ms_clone_field(&f))) {
+                return len(rows);
+            };
+        },
+        _ => {}
+    }
+    return 0;
+}
+
+struct MsAnswer {
+    key: Str,
+    value: MsFormValue,
+}
+
+struct MsCustomText {
+    key: Str,
+    text: Str,
+}
+
+struct MsFormState {
+    form_id: Str,
+    field: i64,
+    answers: Vec<MsAnswer>,
+    custom_text: Vec<MsCustomText>,
+    selected: i64,
+    editing: bool,
+    external_ready: Vec<Str>,
+    submitting: bool,
+    error: Str,
+}
+
+fn ms_clone_answers(answers: &Vec<MsAnswer>) -> Vec<MsAnswer> {
+    let out: Vec<MsAnswer> = Vec::new();
+    let i: i64 = 0;
+    while i < len(answers) {
+        out.push(MsAnswer {
+            key: answers[i].key,
+            value: ms_clone_form_value(&answers[i].value),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_clone_form_state(s: &MsFormState) -> MsFormState {
+    let custom_text: Vec<MsCustomText> = Vec::new();
+    let i: i64 = 0;
+    while i < len(s.custom_text) {
+        custom_text.push(MsCustomText {
+            key: s.custom_text[i].key, text: s.custom_text[i].text,
+        });
+        i = i + 1;
+    }
+    return MsFormState {
+        form_id: s.form_id, field: s.field,
+        answers: ms_clone_answers(&s.answers),
+        custom_text: custom_text, selected: s.selected,
+        editing: s.editing,
+        external_ready: ms_clone_strs(&s.external_ready),
+        submitting: s.submitting, error: s.error,
+    };
+}
+
+fn ms_assoc_answer(answers: &Vec<MsAnswer>, key: Str) -> Option<MsFormValue> {
+    let i: i64 = 0;
+    while i < len(answers) {
+        if ms_eq(answers[i].key, key) {
+            return Some(ms_clone_form_value(&answers[i].value));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+// assoc_set: prepend, drop later duplicates of the key.
+fn ms_assoc_set_answer(key: Str, value: MsFormValue,
+                       list: &Vec<MsAnswer>) -> Vec<MsAnswer> {
+    let out: Vec<MsAnswer> = Vec::new();
+    out.push(MsAnswer { key: key, value: value });
+    let i: i64 = 0;
+    while i < len(list) {
+        if !ms_eq(list[i].key, key) {
+            out.push(MsAnswer {
+                key: list[i].key,
+                value: ms_clone_form_value(&list[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_assoc_set_text(key: Str, value: Str,
+                     list: &Vec<MsCustomText>) -> Vec<MsCustomText> {
+    let out: Vec<MsCustomText> = Vec::new();
+    out.push(MsCustomText { key: key, text: value });
+    let i: i64 = 0;
+    while i < len(list) {
+        if !ms_eq(list[i].key, key) {
+            out.push(MsCustomText { key: list[i].key, text: list[i].text });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_form_first(form: &MsForm) -> Option<MsFormField> {
+    if len(form.fields) == 0 { return None; };
+    return Some(ms_clone_field(&form.fields[0]));
+}
+
+fn ms_form_create(form: &MsForm) -> MsFormState {
+    let answers: Vec<MsAnswer> = Vec::new();
+    let custom_text: Vec<MsCustomText> = Vec::new();
+    let i: i64 = 0;
+    while i < len(form.fields) {
+        let field: MsFormField = ms_clone_field(&form.fields[i]);
+        match field.default_value {
+            Some(v) => {
+                answers.push(MsAnswer {
+                    key: field.key, value: ms_clone_form_value(&v),
+                });
+            },
+            None => {}
+        }
+        // custom_text: F_string with options, custom, Str default
+        // not among the option values.
+        if ms_field_type_id(&field.field_type) == 0 && field.custom {
+            match field.options {
+                Some(opts) => {
+                    match field.default_value {
+                        Some(dv) => { match dv {
+                        MsFormValue::Str(value) => {
+                            let listed: bool = false;
+                            let j: i64 = 0;
+                            while j < len(opts) {
+                                if ms_eq(opts[j].value, value) {
+                                    listed = true;
+                                };
+                                j = j + 1;
+                            }
+                            if !listed {
+                                custom_text.push(MsCustomText {
+                                    key: field.key, text: value,
+                                });
+                            };
+                        },
+                        _ => {}
+                        } },
+                        None => {}
+                    }
+                },
+                None => {}
+            }
+        };
+        i = i + 1;
+    }
+    let first: Option<MsFormField> = ms_form_first(form);
+    let first_answer: Option<MsFormValue> = None;
+    match first {
+        Some(f) => { first_answer = ms_assoc_answer(&answers, f.key); },
+        None => {}
+    }
+    return MsFormState {
+        form_id: form.id, field: 0, answers: answers,
+        custom_text: custom_text,
+        selected: ms_form_selected(first, first_answer),
+        editing: ms_form_textual(ms_form_first(form)),
+        external_ready: Vec::new(), submitting: false, error: ms_s(""),
+    };
+}
+
+fn ms_form_sync(state: &MsFormState, form: &MsForm) -> MsFormState {
+    if ms_eq(state.form_id, form.id) {
+        return ms_clone_form_state(state);
+    };
+    return ms_form_create(form);
+}
+
+fn ms_form_unsupported(form: &MsForm) -> Option<Str> {
+    if len(form.fields) == 0 {
+        return Some(ms_s("This form has no supported fields."));
+    };
+    let i: i64 = 0;
+    while i < len(form.fields) {
+        let field: MsFormField = ms_clone_field(&form.fields[i]);
+        if field.conditional {
+            return Some(ms_s("Conditional forms are not supported in Mini yet."));
+        };
+        if ms_field_type_id(&field.field_type) == 0 {
+            match field.pattern {
+                Some(p) => {
+                    return Some(ms_s("Pattern-constrained forms are not supported in Mini yet."));
+                },
+                None => {}
+            }
+        };
+        match field.field_type {
+            MsFormFieldType::FUnknown(name) => {
+                return Some(str_cat(
+                    str_cat(ms_s("Field type "), name),
+                    ms_s(" is not supported in Mini yet.")));
+            },
+            _ => {}
+        }
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ms_form_current(form: &MsForm, state: &MsFormState) -> Option<MsFormField> {
+    if state.field < 0 || state.field >= len(form.fields) { return None; };
+    return Some(ms_clone_field(&form.fields[state.field]));
+}
+
+fn ms_form_confirm(form: &MsForm, state: &MsFormState) -> bool {
+    return state.field >= len(form.fields);
+}
+
+fn ms_form_single(form: &MsForm) -> bool {
+    if len(form.fields) != 1 { return false; };
+    let id: i64 = ms_field_type_id(&form.fields[0].field_type);
+    return id == 3 || id == 1 || id == 2 || id == 5 || id == 0;
+}
+
+fn ms_form_placeholder(field: Option<MsFormField>) -> Str {
+    match field {
+        Some(f) => {
+            if ms_field_type_id(&f.field_type) == 0 {
+                match f.placeholder {
+                    Some(p) => { return p; },
+                    None => { return ms_s("Type your answer"); }
+                }
+            };
+        },
+        None => {}
+    }
+    return ms_s("Enter a number");
+}
+
+fn ms_form_move(state: &MsFormState, form: &MsForm, dir: i64) -> MsFormState {
+    let field: Option<MsFormField> = ms_form_current(form, state);
+    let total: i64 = len(ms_form_rows(field));
+    if ms_form_custom(ms_form_current(form, state)) { total = total + 1; };
+    if total == 0 { return ms_clone_form_state(state); };
+    let next: MsFormState = ms_clone_form_state(state);
+    let raw: i64 = (state.selected + dir) % total;
+    next.selected = (raw + total) % total;
+    next.error = ms_s("");
+    return next;
+}
+
+fn ms_form_set_field(state: &MsFormState, form: &MsForm,
+                     index: i64) -> MsFormState {
+    let bounded: i64 = index;
+    if bounded > len(form.fields) { bounded = len(form.fields); };
+    if bounded < 0 { bounded = 0; };
+    let field: Option<MsFormField> = None;
+    if bounded < len(form.fields) {
+        field = Some(ms_clone_field(&form.fields[bounded]));
+    };
+    let answer: Option<MsFormValue> = None;
+    match field {
+        Some(f) => { answer = ms_assoc_answer(&state.answers, f.key); },
+        None => {}
+    }
+    let next: MsFormState = ms_clone_form_state(state);
+    next.field = bounded;
+    next.selected = ms_form_selected(field, answer);
+    let field2: Option<MsFormField> = None;
+    if bounded < len(form.fields) {
+        field2 = Some(ms_clone_field(&form.fields[bounded]));
+    }
+    next.editing = ms_form_textual(field2);
+    next.error = ms_s("");
+    return next;
+}
+
+fn ms_toggle_multiselect(current: Option<MsFormValue>, value: Str) -> Vec<Str> {
+    let values: Vec<Str> = Vec::new();
+    match current {
+        Some(cv) => { match cv {
+            MsFormValue::StrList(items) => {
+                let copy: Vec<Str> = items;
+                values = ms_clone_strs(&copy);
+            },
+            _ => {}
+        } },
+        None => {}
+    }
+    if ms_strs_contains(&values, value) {
+        let out: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(values) {
+            if !ms_eq(values[i], value) { out.push(values[i]); };
+            i = i + 1;
+        }
+        return out;
+    };
+    values.push(value);
+    return values;
+}
+
+fn ms_form_pick(state: &MsFormState, form: &MsForm) -> MsFormState {
+    let current: Option<MsFormField> = ms_form_current(form, state);
+    let field: MsFormField = match current {
+        None => { return ms_clone_form_state(state); },
+        Some(f) => { f }
+    };
+    if ms_field_type_id(&field.field_type) == 5
+        || ms_form_textual(Some(ms_clone_field(&field))) {
+        return ms_clone_form_state(state);
+    };
+    let rows: Vec<MsFormRow> = ms_form_rows(Some(ms_clone_field(&field)));
+    if state.selected == len(rows)
+        && ms_form_custom(Some(ms_clone_field(&field))) {
+        let next: MsFormState = ms_clone_form_state(state);
+        next.editing = true;
+        next.error = ms_s("");
+        return next;
+    };
+    if state.selected < 0 || state.selected >= len(rows) {
+        return ms_clone_form_state(state);
+    };
+    let row: MsFormRow = rows[state.selected];
+    if ms_field_type_id(&field.field_type) == 4 {
+        let value: Str = ms_s("");
+        match row.value {
+            MsFormValue::Str(v) => { value = v; },
+            _ => {}
+        }
+        let next: MsFormState = ms_clone_form_state(state);
+        next.answers = ms_assoc_set_answer(
+            field.key,
+            MsFormValue::StrList(ms_toggle_multiselect(
+                ms_assoc_answer(&state.answers, field.key), value)),
+            &state.answers);
+        next.error = ms_s("");
+        return next;
+    };
+    let next: MsFormState = ms_clone_form_state(state);
+    next.answers = ms_assoc_set_answer(
+        field.key, ms_clone_form_value(&row.value), &state.answers);
+    next.error = ms_s("");
+    let target: i64 = state.field + 1;
+    if ms_form_single(form) { target = state.field; };
+    return ms_form_set_field(&next, form, target);
+}
+
+fn ms_form_validate_value(field: &MsFormField,
+                          value: Option<MsFormValue>) -> Option<Str> {
+    let v: MsFormValue = match value {
+        None => {
+            if field.required { return Some(ms_s("Answer required")); };
+            return None;
+        },
+        Some(x) => { x }
+    };
+    if field.required {
+        let empty: bool = false;
+        match v {
+            MsFormValue::Str(s) => { if ms_len(s) == 0 { empty = true; }; },
+            MsFormValue::StrList(items) => {
+                if len(items) == 0 { empty = true; };
+            },
+            _ => {}
+        }
+        if empty {
+            if ms_field_type_id(&field.field_type) == 4 {
+                return Some(ms_s("Select at least one option"));
+            };
+            return Some(ms_s("Answer required"));
+        };
+    };
+    let id: i64 = ms_field_type_id(&field.field_type);
+    if id == 0 {
+        match v {
+            MsFormValue::Str(text) => {
+                match field.min_length {
+                    Some(min) => {
+                        if ms_len(text) < min {
+                            return Some(str_cat(
+                                str_cat(ms_s("Must be at least "),
+                                        ms_int_str(min)),
+                                ms_s(" characters")));
+                        };
+                    },
+                    None => {}
+                }
+                match field.max_length {
+                    Some(max) => {
+                        if ms_len(text) > max {
+                            return Some(str_cat(
+                                str_cat(ms_s("Must be at most "),
+                                        ms_int_str(max)),
+                                ms_s(" characters")));
+                        };
+                    },
+                    None => {}
+                }
+                if !field.custom {
+                    match field.options {
+                        Some(opts) => {
+                            let listed: bool = false;
+                            let i: i64 = 0;
+                            while i < len(opts) {
+                                if ms_eq(opts[i].value, text) {
+                                    listed = true;
+                                };
+                                i = i + 1;
+                            }
+                            if !listed {
+                                return Some(ms_s("Select an available option"));
+                            };
+                        },
+                        None => {}
+                    }
+                };
+                return None;
+            },
+            _ => { return Some(ms_s("Expected text")); }
+        }
+    };
+    if id == 1 || id == 2 {
+        match v {
+            MsFormValue::Num(bits) => {
+                if id == 2 {
+                    // Float.trunc n <> n (nan counts as unequal).
+                    let n: f64 = f64_from_bits(bits);
+                    let integer_valued: bool = false;
+                    if n == n {
+                        if n > 1.7976931348623157e308
+                            || n < 0.0 - 1.7976931348623157e308 {
+                            integer_valued = true;
+                        } else if n >= 9007199254740992.0
+                            || n <= 0.0 - 9007199254740992.0 {
+                            integer_valued = true;
+                        } else {
+                            let t: i64 = n as i64;
+                            if (t as f64) == n { integer_valued = true; };
+                        };
+                    };
+                    if !integer_valued {
+                        return Some(ms_s("Expected an integer"));
+                    };
+                };
+                return None;
+            },
+            _ => { return Some(ms_s("Expected a number")); }
+        }
+    };
+    return None;
+}
+
+fn ms_form_validate(form: &MsForm, state: &MsFormState) -> Option<Str> {
+    match ms_form_unsupported(form) {
+        Some(u) => { return Some(u); },
+        None => {}
+    }
+    let i: i64 = 0;
+    while i < len(form.fields) {
+        let field: MsFormField = ms_clone_field(&form.fields[i]);
+        if ms_field_type_id(&field.field_type) == 5 {
+            let acked: bool = false;
+            match ms_assoc_answer(&state.answers, field.key) {
+                Some(av) => { match av {
+                    MsFormValue::Bool(b) => { if b { acked = true; }; },
+                    _ => {}
+                } },
+                None => {}
+            }
+            if !acked {
+                return Some(str_cat(ms_s("Acknowledge "),
+                                    ms_form_label(&field)));
+            };
+        } else {
+            match ms_form_validate_value(
+                &field, ms_assoc_answer(&state.answers, field.key)) {
+                Some(invalid) => {
+                    return Some(str_cat(
+                        str_cat(ms_form_label(&field), ms_s(": ")),
+                        invalid));
+                },
+                None => {}
+            }
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ms_form_answer(form: &MsForm, state: &MsFormState) -> Option<Vec<MsAnswer>> {
+    match ms_form_validate(form, state) {
+        Some(u) => { return None; },
+        None => {}
+    }
+    let out: Vec<MsAnswer> = Vec::new();
+    let i: i64 = 0;
+    while i < len(form.fields) {
+        match ms_assoc_answer(&state.answers, form.fields[i].key) {
+            Some(v) => {
+                out.push(MsAnswer { key: form.fields[i].key, value: v });
+            },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return Some(out);
+}
+
+struct MsFormReply {
+    session_id: Str,
+    form_id: Str,
+    answer: Vec<MsAnswer>,
+}
+
+fn ms_form_reply(form: &MsForm, state: &MsFormState) -> Option<MsFormReply> {
+    match ms_form_answer(form, state) {
+        None => { return None; },
+        Some(answer) => {
+            return Some(MsFormReply {
+                session_id: form.session_id, form_id: form.id,
+                answer: answer,
+            });
+        }
+    }
+    return None;
+}
+
+fn ms_form_commit_input(state: &MsFormState, form: &MsForm,
+                        text: Str) -> MsFormState {
+    let current: Option<MsFormField> = ms_form_current(form, state);
+    let field: MsFormField = match current {
+        None => { return ms_clone_form_state(state); },
+        Some(f) => { f }
+    };
+    let id: i64 = ms_field_type_id(&field.field_type);
+    if id == 5 || id == 3 { return ms_clone_form_state(state); };
+    let input: Str = ms_trim(text);
+    if id == 4 {
+        let values: Vec<Str> = Vec::new();
+        if ms_len(input) == 0 {
+            match ms_assoc_answer(&state.answers, field.key) {
+                Some(av) => { match av {
+                    MsFormValue::StrList(items) => {
+                        let copy: Vec<Str> = items;
+                        values = ms_clone_strs(&copy);
+                    },
+                    _ => {}
+                } },
+                None => {}
+            }
+        } else {
+            values = ms_toggle_multiselect(
+                ms_assoc_answer(&state.answers, field.key), input);
+        };
+        match ms_form_validate_value(
+            &field, Some(MsFormValue::StrList(ms_clone_strs(&values)))) {
+            Some(invalid) => {
+                let next: MsFormState = ms_clone_form_state(state);
+                next.error = invalid;
+                next.submitting = false;
+                return next;
+            },
+            None => {
+                let next: MsFormState = ms_clone_form_state(state);
+                next.answers = ms_assoc_set_answer(
+                    field.key, MsFormValue::StrList(values),
+                    &state.answers);
+                next.custom_text = ms_assoc_set_text(
+                    field.key, input, &state.custom_text);
+                next.editing = false;
+                next.error = ms_s("");
+                return next;
+            }
+        }
+    };
+    let value: Option<MsFormValue> = None;
+    if ms_len(input) != 0 {
+        if id == 1 || id == 2 {
+            match ms_float_of_string_bits(input) {
+                Some(bits) => { value = Some(MsFormValue::Num(bits)); },
+                None => {}
+            }
+        } else {
+            value = Some(MsFormValue::Str(input));
+        };
+    };
+    match ms_form_validate_value(&field, value) {
+        Some(invalid) => {
+            let next: MsFormState = ms_clone_form_state(state);
+            next.error = invalid;
+            next.submitting = false;
+            return next;
+        },
+        None => {
+            let next: MsFormState = ms_clone_form_state(state);
+            match value {
+                Some(v) => {
+                    next.answers = ms_assoc_set_answer(
+                        field.key, v, &state.answers);
+                },
+                None => {
+                    let kept: Vec<MsAnswer> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(state.answers) {
+                        if !ms_eq(state.answers[i].key, field.key) {
+                            kept.push(MsAnswer {
+                                key: state.answers[i].key,
+                                value: ms_clone_form_value(
+                                    &state.answers[i].value),
+                            });
+                        };
+                        i = i + 1;
+                    }
+                    next.answers = kept;
+                }
+            }
+            next.custom_text = ms_assoc_set_text(
+                field.key, input, &state.custom_text);
+            next.editing = false;
+            next.error = ms_s("");
+            return next;
+        }
+    }
+    return ms_clone_form_state(state);
+}
+
+fn ms_form_acknowledge(state: &MsFormState, form: &MsForm) -> MsFormState {
+    let current: Option<MsFormField> = ms_form_current(form, state);
+    match current {
+        Some(field) => {
+            if ms_field_type_id(&field.field_type) == 5
+                && ms_strs_contains(&state.external_ready, field.key) {
+                let next: MsFormState = ms_clone_form_state(state);
+                next.answers = ms_assoc_set_answer(
+                    field.key, MsFormValue::Bool(true), &state.answers);
+                next.error = ms_s("");
+                let target: i64 = state.field + 1;
+                if ms_form_single(form) { target = state.field; };
+                return ms_form_set_field(&next, form, target);
+            };
+        },
+        None => {}
+    }
+    return ms_clone_form_state(state);
+}
+
+// ---------- footer blocker view ----------
+
+enum MsFooterKind {
+    PromptView,
+    PermissionView,
+    FormView,
+}
+
+struct MsFooterView {
+    kind: MsFooterKind,
+    permission: MsPermState,
+    form: MsFormState,
+}
+
+fn ms_dummy_perm_state() -> MsPermState {
+    return MsPermState {
+        request_id: ms_s(""), session_id: ms_s(""),
+        stage: MsPermStage::Permission, selected: MsPermOption::Once,
+        message: ms_s(""), submitting: false, can_always: false,
+    };
+}
+
+fn ms_dummy_form_state() -> MsFormState {
+    return MsFormState {
+        form_id: ms_s(""), field: 0, answers: Vec::new(),
+        custom_text: Vec::new(), selected: 0, editing: false,
+        external_ready: Vec::new(), submitting: false, error: ms_s(""),
+    };
+}
+
+fn ms_pick_blocker_view(permission: Option<MsPermState>,
+                        form: Option<MsFormState>) -> MsFooterView {
+    match permission {
+        Some(p) => {
+            return MsFooterView {
+                kind: MsFooterKind::PermissionView, permission: p,
+                form: ms_dummy_form_state(),
+            };
+        },
+        None => {}
+    }
+    match form {
+        Some(f) => {
+            return MsFooterView {
+                kind: MsFooterKind::FormView,
+                permission: ms_dummy_perm_state(), form: f,
+            };
+        },
+        None => {}
+    }
+    return MsFooterView {
+        kind: MsFooterKind::PromptView,
+        permission: ms_dummy_perm_state(), form: ms_dummy_form_state(),
+    };
+}
+
+fn ms_blocker_status(view: &MsFooterView) -> Str {
+    return match view.kind {
+        MsFooterKind::PermissionView => { ms_s("awaiting permission") },
+        MsFooterKind::FormView => { ms_s("awaiting form") },
+        MsFooterKind::PromptView => { ms_s("") }
+    };
+}
+
+// ---------- model / agent / variant menus ----------
+
+struct MsMenuItem {
+    display: Str,
+    description: Option<Str>,
+    category: Str,
+    footer: Option<Str>,
+    current: bool,
+    keywords: Str,
+    value: Str,
+}
+
+fn ms_menu_item(display: Str, value: Str, description: Option<Str>,
+                category: Str, footer: Option<Str>, current: bool,
+                keywords: Str) -> MsMenuItem {
+    return MsMenuItem {
+        display: display, description: description, category: category,
+        footer: footer, current: current, keywords: keywords,
+        value: value,
+    };
+}
+
+enum MsAgentMode {
+    Subagent,
+    Primary,
+    All,
+}
+
+fn ms_agent_mode_id(m: MsAgentMode) -> i64 {
+    return match m {
+        MsAgentMode::Subagent => { 0 },
+        MsAgentMode::Primary => { 1 },
+        MsAgentMode::All => { 2 }
+    };
+}
+
+// Agent.info, the fields the menus/mentions read.
+struct MsAgent {
+    id: Str,
+    name: Str,
+    description: Option<Str>,
+    mode: MsAgentMode,
+    hidden: bool,
+}
+
+fn ms_agent_menu(current: Option<Str>, agents: &Vec<MsAgent>) -> Vec<MsMenuItem> {
+    let out: Vec<MsMenuItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(agents) {
+        let agent: MsAgent = agents[i];
+        if ms_agent_mode_id(agent.mode) != 0 && !agent.hidden {
+            let is_current: bool = ms_opt_str_eq(current, Some(agent.id));
+            let footer: Option<Str> = None;
+            if is_current { footer = Some(ms_s("current")); };
+            let desc: Str = ms_s("");
+            match agent.description { Some(d) => { desc = d; }, None => {} }
+            let keywords: Str = str_cat(
+                str_cat(str_cat(agent.id, ms_s(" ")),
+                        str_cat(agent.name, ms_s(" "))),
+                desc);
+            out.push(ms_menu_item(agent.id, agent.id, agent.description,
+                                  ms_s(""), footer, is_current, keywords));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct MsCatalogModel {
+    id: Str,
+    name: Str,
+    cost_input: Option<u64>,
+    status: Str,
+    variants: Vec<Str>,
+}
+
+struct MsCatalogProvider {
+    id: Str,
+    name: Str,
+    models: Vec<MsCatalogModel>,
+}
+
+struct MsMenuEntry {
+    provider_id: Str,
+    provider_name: Str,
+    item: MsMenuItem,
+}
+
+fn ms_menu_entry_compare(a: &MsMenuEntry, b: &MsMenuEntry) -> i64 {
+    let rank_a: i64 = 1;
+    if ms_eq(a.provider_id, ms_s("opencode")) { rank_a = 0; };
+    let rank_b: i64 = 1;
+    if ms_eq(b.provider_id, ms_s("opencode")) { rank_b = 0; };
+    if rank_a != rank_b { return rank_a - rank_b; };
+    let by_name: i64 = ms_str_compare(a.provider_name, b.provider_name);
+    if by_name != 0 { return by_name; };
+    return ms_str_compare(a.item.display, b.item.display);
+}
+
+// Stable merge sort (OCaml List.sort).
+fn ms_sort_menu_entries(entries: Vec<MsMenuEntry>) -> Vec<MsMenuEntry> {
+    let n: i64 = len(entries);
+    if n <= 1 { return entries; };
+    let mid: i64 = n / 2;
+    let left: Vec<MsMenuEntry> = Vec::new();
+    let right: Vec<MsMenuEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        if i < mid { left.push(entries[i]); } else { right.push(entries[i]); };
+        i = i + 1;
+    }
+    let l: Vec<MsMenuEntry> = ms_sort_menu_entries(left);
+    let r: Vec<MsMenuEntry> = ms_sort_menu_entries(right);
+    let out: Vec<MsMenuEntry> = Vec::new();
+    let a: i64 = 0;
+    let b: i64 = 0;
+    while a < len(l) && b < len(r) {
+        if ms_menu_entry_compare(&r[b], &l[a]) < 0 {
+            out.push(r[b]); b = b + 1;
+        } else {
+            out.push(l[a]); a = a + 1;
+        };
+    }
+    while a < len(l) { out.push(l[a]); a = a + 1; }
+    while b < len(r) { out.push(r[b]); b = b + 1; }
+    return out;
+}
+
+fn ms_model_menu(current: Option<ModelRef>,
+                 providers: &Vec<MsCatalogProvider>) -> Vec<MsMenuItem> {
+    let entries: Vec<MsMenuEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(providers) {
+        let provider: MsCatalogProvider = providers[i];
+        let j: i64 = 0;
+        while j < len(provider.models) {
+            let model: MsCatalogModel = provider.models[j];
+            if !ms_eq(model.status, ms_s("deprecated")) {
+                let is_current: bool = false;
+                match current {
+                    Some(r) => {
+                        if ms_eq(r.provider_id, provider.id)
+                            && ms_eq(r.model_id, model.id) {
+                            is_current = true;
+                        };
+                    },
+                    None => {}
+                }
+                let footer: Option<Str> = None;
+                if is_current {
+                    footer = Some(ms_s("current"));
+                } else {
+                    let free: bool = false;
+                    match model.cost_input {
+                        Some(bits) => {
+                            if f64_from_bits(bits) == 0.0
+                                && ms_eq(provider.id, ms_s("opencode")) {
+                                free = true;
+                            };
+                        },
+                        None => {}
+                    }
+                    if free {
+                        footer = Some(ms_s("Free"));
+                    } else if !ms_eq(model.name, model.id) {
+                        footer = Some(model.id);
+                    };
+                };
+                let footer_text: Str = ms_s("");
+                match footer { Some(f) => { footer_text = f; }, None => {} }
+                let keywords: Str = str_cat(
+                    str_cat(str_cat(provider.id, ms_s(" ")),
+                            str_cat(provider.name, ms_s(" "))),
+                    str_cat(str_cat(model.id, ms_s(" ")),
+                            str_cat(model.name,
+                                    str_cat(ms_s(" "), footer_text))));
+                entries.push(MsMenuEntry {
+                    provider_id: provider.id,
+                    provider_name: provider.name,
+                    item: ms_menu_item(
+                        model.name,
+                        str_cat(str_cat(provider.id, ms_s("/")), model.id),
+                        None, provider.name, footer, is_current, keywords),
+                });
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let sorted: Vec<MsMenuEntry> = ms_sort_menu_entries(entries);
+    let out: Vec<MsMenuItem> = Vec::new();
+    let k: i64 = 0;
+    while k < len(sorted) { out.push(sorted[k].item); k = k + 1; }
+    return out;
+}
+
+fn ms_model_menu_empty(loaded: bool) -> Str {
+    if loaded { return ms_s("No results found"); };
+    return ms_s("Models loading");
+}
+
+fn ms_variant_menu(current: Option<Str>, variants: &Vec<Str>) -> Vec<MsMenuItem> {
+    let out: Vec<MsMenuItem> = Vec::new();
+    let is_none: bool = match current { Some(v) => { false }, None => { true } };
+    let footer: Option<Str> = None;
+    if is_none { footer = Some(ms_s("current")); };
+    out.push(ms_menu_item(ms_s("Default"), ms_s(""), None, ms_s(""),
+                          footer, is_none, ms_s("default")));
+    let i: i64 = 0;
+    while i < len(variants) {
+        let variant: Str = variants[i];
+        let is_current: bool = ms_opt_str_eq(current, Some(variant));
+        let vfooter: Option<Str> = None;
+        if is_current { vfooter = Some(ms_s("current")); };
+        out.push(ms_menu_item(variant, variant, None, ms_s(""),
+                              vfooter, is_current, variant));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_normalize_variant(v: Option<Str>) -> Option<Str> {
+    match v {
+        Some(s) => {
+            if ms_eq(s, ms_s("default")) { return None; };
+            return Some(s);
+        },
+        None => { return None; }
+    }
+    return None;
+}
+
+fn ms_cycle_variant(current: Option<Str>, variants: &Vec<Str>) -> Option<Str> {
+    let named: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(variants) {
+        if !ms_eq(variants[i], ms_s("default")) {
+            named.push(variants[i]);
+        };
+        i = i + 1;
+    }
+    if len(named) == 0 { return None; };
+    match ms_normalize_variant(current) {
+        None => { return Some(named[0]); },
+        Some(value) => {
+            let j: i64 = 0;
+            while j < len(named) {
+                if ms_eq(named[j], value) {
+                    if j + 1 < len(named) { return Some(named[j + 1]); };
+                    return None;
+                };
+                j = j + 1;
+            }
+            return None;
+        }
+    }
+    return None;
+}
+
+fn ms_resolve_variant(input: Option<Str>, session: Option<Str>,
+                      saved: Option<Str>, variants: &Vec<Str>) -> Option<Str> {
+    match input {
+        Some(v) => { return ms_normalize_variant(input); },
+        None => {}
+    }
+    match ms_normalize_variant(session) {
+        Some(value) => {
+            if len(variants) == 0 || ms_strs_contains(variants, value) {
+                return Some(value);
+            };
+        },
+        None => {}
+    }
+    match ms_normalize_variant(saved) {
+        Some(value) => {
+            if len(variants) == 0 || ms_strs_contains(variants, value) {
+                return Some(value);
+            };
+        },
+        None => {}
+    }
+    return None;
+}
+
+fn ms_format_model_label(providers: &Vec<MsCatalogProvider>, r: ModelRef,
+                         variant: Option<Str>) -> Str {
+    let provider_name: Str = r.provider_id;
+    let model_name: Str = r.model_id;
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(providers) && !found {
+        if ms_eq(providers[i].id, r.provider_id) {
+            found = true;
+            provider_name = providers[i].name;
+            let j: i64 = 0;
+            let mfound: bool = false;
+            while j < len(providers[i].models) && !mfound {
+                if ms_eq(providers[i].models[j].id, r.model_id) {
+                    mfound = true;
+                    model_name = providers[i].models[j].name;
+                };
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+    let dot_bytes: Vec<u8> = Vec::new();
+    dot_bytes.push(32); dot_bytes.push(194); dot_bytes.push(183);
+    dot_bytes.push(32);
+    let dot: Str = str_from_vec(dot_bytes);
+    let out: Str = str_cat(str_cat(model_name, dot), provider_name);
+    match variant {
+        Some(v) => { out = str_cat(str_cat(out, dot), v); },
+        None => {}
+    }
+    return out;
+}
+
+fn ms_footer_menu_rows() -> i64 { return 8; }
+fn ms_footer_compact_width() -> i64 { return 40; }
+
+struct MsMenuState {
+    selected: i64,
+    offset: i64,
+    limit: i64,
+}
+
+fn ms_menu_create(limit: i64) -> MsMenuState {
+    let use_limit: i64 = limit;
+    if use_limit < 1 { use_limit = 1; };
+    return MsMenuState { selected: 0, offset: 0, limit: use_limit };
+}
+
+fn ms_menu_reconcile(state: &MsMenuState, count: i64) -> MsMenuState {
+    let selected: i64 = 0;
+    if count > 0 {
+        selected = state.selected;
+        if selected > count - 1 { selected = count - 1; };
+        if selected < 0 { selected = 0; };
+    };
+    let offset: i64 = state.offset;
+    if selected < state.offset {
+        offset = selected;
+    } else if selected >= state.offset + state.limit {
+        offset = selected - state.limit + 1;
+    };
+    if offset < 0 { offset = 0; };
+    return MsMenuState {
+        selected: selected, offset: offset, limit: state.limit,
+    };
+}
+
+fn ms_menu_move(state: &MsMenuState, count: i64, dir: i64) -> MsMenuState {
+    if count <= 0 { return ms_menu_reconcile(state, count); };
+    let selected: i64 = state.selected + dir;
+    if selected > count - 1 { selected = count - 1; };
+    if selected < 0 { selected = 0; };
+    let moved: MsMenuState = MsMenuState {
+        selected: selected, offset: state.offset, limit: state.limit,
+    };
+    return ms_menu_reconcile(&moved, count);
+}
+
+fn ms_menu_visible(state: &MsMenuState,
+                   items: &Vec<MsMenuItem>) -> Vec<MsMenuItem> {
+    let out: Vec<MsMenuItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        if i >= state.offset && i < state.offset + state.limit {
+            out.push(items[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- @file completion (footer.prompt.tsx) ----------
+
+struct MsMentionQuery {
+    has: bool,
+    index: i64,
+    query: Str,
+}
+
+fn ms_is_ws_byte(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+fn ms_mention_query(text: Str, cursor: i64) -> MsMentionQuery {
+    if cursor < 0 { panic(9202); };
+    let upto: i64 = cursor;
+    if upto > ms_len(text) { upto = ms_len(text); };
+    let before: Str = ms_sub(text, 0, upto);
+    let index: i64 = 0 - 1;
+    let i: i64 = ms_len(before) - 1;
+    while i >= 0 && index < 0 {
+        if ms_byte(before, i) == 64 { index = i; };
+        i = i - 1;
+    }
+    if index < 0 {
+        return MsMentionQuery { has: false, index: 0, query: ms_s("") };
+    };
+    let query: Str = ms_sub(before, index, ms_len(before) - index);
+    let preceded: bool = index == 0
+        || ms_is_ws_byte(ms_byte(before, index - 1));
+    let has_space: bool = false;
+    let j: i64 = 0;
+    while j < ms_len(query) {
+        if ms_is_ws_byte(ms_byte(query, j)) { has_space = true; };
+        j = j + 1;
+    }
+    if preceded && !has_space {
+        return MsMentionQuery {
+            has: true, index: index,
+            query: ms_sub(query, 1, ms_len(query) - 1),
+        };
+    };
+    return MsMentionQuery { has: false, index: 0, query: ms_s("") };
+}
+
+enum MsMentionKind {
+    MentionAgent,
+    MentionFile,
+    MentionReference,
+}
+
+struct MsMentionCandidate {
+    kind: MsMentionKind,
+    display: Str,
+    value: Str,
+    description: Option<Str>,
+    directory: bool,
+    mime: Option<Str>,
+}
+
+fn ms_clone_candidate(c: &MsMentionCandidate) -> MsMentionCandidate {
+    return MsMentionCandidate {
+        kind: c.kind, display: c.display, value: c.value,
+        description: c.description, directory: c.directory,
+        mime: c.mime,
+    };
+}
+
+fn ms_agent_mentions(agents: &Vec<MsAgent>) -> Vec<MsMentionCandidate> {
+    let out: Vec<MsMentionCandidate> = Vec::new();
+    let i: i64 = 0;
+    while i < len(agents) {
+        let agent: MsAgent = agents[i];
+        if !agent.hidden && ms_agent_mode_id(agent.mode) != 1 {
+            out.push(MsMentionCandidate {
+                kind: MsMentionKind::MentionAgent,
+                display: str_cat(ms_s("@"), agent.name),
+                value: agent.id, description: agent.description,
+                directory: false, mime: None,
+            });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_file_mentions(files: &Vec<Str>) -> Vec<MsMentionCandidate> {
+    let out: Vec<MsMentionCandidate> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        let path: Str = files[i];
+        let directory: bool = ms_len(path) > 0
+            && ms_byte(path, ms_len(path) - 1) == 47;
+        let mime: Str = ms_s("text/plain");
+        if directory { mime = ms_s("application/x-directory"); };
+        out.push(MsMentionCandidate {
+            kind: MsMentionKind::MentionFile,
+            display: str_cat(ms_s("@"), path), value: path,
+            description: None, directory: directory, mime: Some(mime),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+struct MsReference {
+    name: Str,
+    description: Option<Str>,
+    source: Str,
+}
+
+fn ms_reference_mentions(references: &Vec<MsReference>) -> Vec<MsMentionCandidate> {
+    let out: Vec<MsMentionCandidate> = Vec::new();
+    let i: i64 = 0;
+    while i < len(references) {
+        let reference: MsReference = references[i];
+        let description: Str = reference.source;
+        match reference.description {
+            Some(d) => { description = d; },
+            None => {}
+        }
+        out.push(MsMentionCandidate {
+            kind: MsMentionKind::MentionReference,
+            display: str_cat(ms_s("@"), reference.name),
+            value: reference.name, description: Some(description),
+            directory: true, mime: Some(ms_s("application/x-directory")),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_fuzzy_match(query: Str, text: Str) -> bool {
+    return ms_fz_single_score(query, text).has;
+}
+
+fn ms_fuzzy_rank(query: Str,
+                 items: &Vec<MsMentionCandidate>) -> Vec<MsMentionCandidate> {
+    let indexes: Vec<i64> = ms_fz_go_candidates(query, items);
+    let out: Vec<MsMentionCandidate> = Vec::new();
+    let i: i64 = 0;
+    while i < len(indexes) {
+        out.push(ms_clone_candidate(&items[indexes[i]]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_mention_candidates(query: Str, agents: &Vec<MsAgent>,
+                         files: &Vec<Str>,
+                         references: &Vec<MsReference>) -> Vec<MsMentionCandidate> {
+    let agent_items: Vec<MsMentionCandidate> = ms_agent_mentions(agents);
+    let file_items: Vec<MsMentionCandidate> = ms_file_mentions(files);
+    let reference_items: Vec<MsMentionCandidate> =
+        ms_reference_mentions(references);
+    let out: Vec<MsMentionCandidate> = Vec::new();
+    if ms_len(query) == 0 {
+        let i: i64 = 0;
+        while i < len(agent_items) { out.push(agent_items[i]); i = i + 1; }
+        i = 0;
+        while i < len(file_items) { out.push(file_items[i]); i = i + 1; }
+        i = 0;
+        while i < len(reference_items) {
+            out.push(reference_items[i]); i = i + 1;
+        }
+        return out;
+    };
+    let ranked_agents: Vec<MsMentionCandidate> =
+        ms_fuzzy_rank(query, &agent_items);
+    let i: i64 = 0;
+    while i < len(ranked_agents) { out.push(ranked_agents[i]); i = i + 1; }
+    i = 0;
+    while i < len(file_items) { out.push(file_items[i]); i = i + 1; }
+    let ranked_refs: Vec<MsMentionCandidate> =
+        ms_fuzzy_rank(query, &reference_items);
+    i = 0;
+    while i < len(ranked_refs) { out.push(ranked_refs[i]); i = i + 1; }
+    return out;
+}
+
+struct MsApplyMention {
+    text: Str,
+    cursor: i64,
+}
+
+fn ms_apply_mention(text: Str, cursor: i64,
+                    candidate: &MsMentionCandidate) -> MsApplyMention {
+    let found: MsMentionQuery = ms_mention_query(text, cursor);
+    if !found.has {
+        return MsApplyMention { text: text, cursor: cursor };
+    };
+    if cursor > ms_len(text) { panic(9203); };
+    let inserted: Str = str_cat(ms_s("@"), candidate.value);
+    let after: Str = ms_sub(text, cursor, ms_len(text) - cursor);
+    return MsApplyMention {
+        text: str_cat(str_cat(ms_sub(text, 0, found.index), inserted), after),
+        cursor: found.index + ms_len(inserted),
+    };
+}
+
+// ---------- theme application (mini/theme.ts map) ----------
+
+struct MsMiniTheme {
+    background: TtColor,
+    action_secondary_text: TtColor,
+    action_focused_bg: TtColor,
+    action_focused_text: TtColor,
+    formfield_text: TtColor,
+    formfield_focused_bg: TtColor,
+    formfield_focused_text: TtColor,
+    selection: TtColor,
+    running: TtColor,
+    question: TtColor,
+    permission_color: TtColor,
+    success: TtColor,
+    link: TtColor,
+    categorical: Vec<TtColor>,
+    warning: TtColor,
+    error_color: TtColor,
+    muted: TtColor,
+    text: TtColor,
+    shade: TtColor,
+    surface: TtColor,
+    pane: TtColor,
+    border: TtColor,
+    line: TtColor,
+    entry_system: TtColor,
+    entry_user: TtColor,
+    entry_assistant: TtColor,
+    entry_reasoning: TtColor,
+    entry_tool: TtColor,
+    entry_error: TtColor,
+    splash_left: TtColor,
+    splash_right: TtColor,
+    splash_left_shadow: TtColor,
+}
+
+fn ms_theme_of_tui(theme: &TtTheme) -> MsMiniTheme {
+    let categorical: Vec<TtColor> = Vec::new();
+    let i: i64 = 0;
+    while i < len(theme.categorical) {
+        let color: TtColor = tt_hue_at(&theme.categorical[i], 400);
+        let seen: bool = false;
+        let j: i64 = 0;
+        while j < len(categorical) {
+            if tt_color_eq(categorical[j], color) { seen = true; };
+            j = j + 1;
+        }
+        if !seen { categorical.push(color); };
+        i = i + 1;
+    }
+    return MsMiniTheme {
+        background: theme.background_base,
+        action_secondary_text: theme.text_action_secondary.base,
+        action_focused_bg: theme.background_action_primary.focused,
+        action_focused_text: theme.text_action_primary.focused,
+        formfield_text: theme.text_formfield.base,
+        formfield_focused_bg: theme.background_formfield.focused,
+        formfield_focused_text: theme.text_formfield.focused,
+        selection: theme.text_selection,
+        running: tt_hue_at(&theme.hue.interactive, 400),
+        question: tt_hue_at(&theme.hue.accent, 400),
+        permission_color: tt_hue_at(&theme.hue.accent, 400),
+        success: theme.text_feedback_success.base,
+        link: theme.markdown.link,
+        categorical: categorical,
+        warning: theme.text_feedback_warning.base,
+        error_color: theme.text_feedback_error.base,
+        muted: theme.text_muted,
+        text: theme.text_base,
+        shade: theme.background_raised_base,
+        surface: theme.background_raised_base,
+        pane: theme.background_raised_high,
+        border: theme.border_base,
+        line: theme.background_raised_high,
+        entry_system: theme.text_muted,
+        entry_user: theme.text_base,
+        entry_assistant: theme.markdown.text,
+        entry_reasoning: theme.text_muted,
+        entry_tool: theme.text_muted,
+        entry_error: theme.text_feedback_error.base,
+        splash_left: theme.text_muted,
+        splash_right: theme.text_base,
+        splash_left_shadow: theme.background_raised_base,
+    };
+}
+
+fn ms_mono_theme(mode: TtMode) -> MsMiniTheme {
+    let foreground: TtColor = tt_rgb(255, 255, 255);
+    let background: TtColor = tt_rgb(0, 0, 0);
+    match mode {
+        TtMode::Light => {
+            foreground = tt_rgb(0, 0, 0);
+            background = tt_rgb(255, 255, 255);
+        },
+        TtMode::Dark => {}
+    }
+    let categorical: Vec<TtColor> = Vec::new();
+    categorical.push(foreground);
+    return MsMiniTheme {
+        background: background,
+        action_secondary_text: foreground,
+        action_focused_bg: background,
+        action_focused_text: foreground,
+        formfield_text: foreground,
+        formfield_focused_bg: background,
+        formfield_focused_text: foreground,
+        selection: foreground, running: foreground,
+        question: foreground, permission_color: foreground,
+        success: foreground, link: foreground,
+        categorical: categorical, warning: foreground,
+        error_color: foreground, muted: foreground,
+        text: foreground, shade: background, surface: background,
+        pane: background, border: foreground, line: background,
+        entry_system: foreground, entry_user: foreground,
+        entry_assistant: foreground, entry_reasoning: foreground,
+        entry_tool: foreground, entry_error: foreground,
+        splash_left: foreground, splash_right: foreground,
+        splash_left_shadow: background,
+    };
+}
+
+fn ms_default_theme() -> MsMiniTheme {
+    let theme: TtTheme = tt_default();
+    return ms_theme_of_tui(&theme);
+}
+
+fn ms_entry_color(theme: &MsMiniTheme, kind: MsEntryKind) -> TtColor {
+    return match kind {
+        MsEntryKind::User => { theme.entry_user },
+        MsEntryKind::Assistant => { theme.entry_assistant },
+        MsEntryKind::Reasoning => { theme.entry_reasoning },
+        MsEntryKind::Tool => { theme.entry_tool },
+        MsEntryKind::System => { theme.entry_system },
+        MsEntryKind::Summary => { theme.entry_system },
+        MsEntryKind::ErrorEntry => { theme.entry_error }
+    };
+}
+
+fn ms_style(enabled: bool, fg: TtColor, has_bg: bool, bg: TtColor,
+            bold: bool, line: Str) -> Str {
+    let opts: TtStyleOpts = TtStyleOpts {
+        enabled: enabled, has_fg: true, fg: fg, has_bg: has_bg,
+        bg: bg, bold: bold, dim: false, italic: false,
+        underline: false,
+    };
+    return tt_style(&opts, line);
+}
+
+fn ms_paint_entry(enabled: bool, theme: &MsMiniTheme, entry: &MsEntry,
+                  line: Str) -> Str {
+    return ms_style(enabled, ms_entry_color(theme, entry.kind), false,
+                    tt_transparent(), false, line);
+}
+
+fn ms_paint_menu_item(enabled: bool, theme: &MsMiniTheme, selected: bool,
+                      line: Str) -> Str {
+    if selected {
+        return ms_style(enabled, theme.action_focused_text, true,
+                        theme.action_focused_bg, true, line);
+    };
+    return ms_style(enabled, theme.formfield_text, false,
+                    tt_transparent(), false, line);
+}
+
+fn ms_paint_status(enabled: bool, theme: &MsMiniTheme,
+                   view: &MsFooterView, line: Str) -> Str {
+    let fg: TtColor = match view.kind {
+        MsFooterKind::PermissionView => { theme.permission_color },
+        MsFooterKind::FormView => { theme.question },
+        MsFooterKind::PromptView => { theme.muted }
+    };
+    return ms_style(enabled, fg, false, tt_transparent(), false, line);
+}
+
+fn ms_paint_prompt_rail(enabled: bool, theme: &MsMiniTheme,
+                        rail: Str) -> Str {
+    return ms_style(enabled, theme.border, false, tt_transparent(),
+                    false, rail);
+}
+
+// ---------- Fuzzy (fuzzysort 3.1.0 mirror) ----------
+// Local mirror of lib/fuzzy.ml + lib/fuzzy_accents.ml (the
+// worktree_wire fuzzysort mirror renamed ms_fz_*), plus the
+// generic go loop with keys [value; display; description] and
+// score_fn = combined that fuzzy_rank uses, and single_score
+// for fuzzy_match.
+
+fn ms_lit(s: string) -> Str { return str_from_string(s); }
+
+struct MsDecode {
+    cp: i64,
+    step: i64,
+}
+
+// Tui_util.decode
+fn ms_fz_decode(s: Str, i: i64) -> MsDecode {
+    let n: i64 = ms_len(s);
+    let c: i64 = ms_byte(s, i);
+    if c < 128 { return MsDecode { cp: c, step: 1 }; };
+    if c >= 194 && c < 224 && ms_fz_cont(s, i + 1, n) {
+        return MsDecode { cp: ((c & 31) << 6) | (ms_byte(s, i + 1) & 63), step: 2 };
+    };
+    if c >= 224 && c < 240 && i + 2 < n && ms_fz_cont(s, i + 1, n) && ms_fz_cont(s, i + 2, n) && ms_fz_three_ok(c, ms_byte(s, i + 1)) {
+        return MsDecode { cp: ((c & 15) << 12) | ((ms_byte(s, i + 1) & 63) << 6) | (ms_byte(s, i + 2) & 63), step: 3 };
+    };
+    if c >= 240 && c <= 244 && i + 3 < n && ms_fz_cont(s, i + 1, n) && ms_fz_cont(s, i + 2, n) && ms_fz_cont(s, i + 3, n) && ms_fz_four_ok(c, ms_byte(s, i + 1)) {
+        return MsDecode { cp: ((c & 7) << 18) | ((ms_byte(s, i + 1) & 63) << 12) | ((ms_byte(s, i + 2) & 63) << 6) | (ms_byte(s, i + 3) & 63), step: 4 };
+    };
+    return MsDecode { cp: 65533, step: 1 };
+}
+
+fn ms_fz_cont(s: Str, j: i64, n: i64) -> bool {
+    if j >= n { return false; };
+    let b: i64 = ms_byte(s, j);
+    return b >= 128 && b < 192;
+}
+
+fn ms_fz_three_ok(c: i64, b1: i64) -> bool {
+    if c == 224 { return b1 >= 160; };
+    if c == 237 { return b1 < 160; };
+    return true;
+}
+
+fn ms_fz_four_ok(c: i64, b1: i64) -> bool {
+    if c == 240 { return b1 >= 144; };
+    if c == 244 { return b1 < 144; };
+    return true;
+}
+
+fn ms_fz_codepoints(s: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    let n: i64 = ms_len(s);
+    while i < n {
+        let decoded: MsDecode = ms_fz_decode(s, i);
+        out.push(decoded.cp);
+        i = i + decoded.step;
+    }
+    return out;
+}
+
+fn ms_fz_encode_cp(cp: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    if cp < 128 {
+        out.push(cp as u8);
+    } else {
+        if cp < 2048 {
+            out.push((192 | (cp >> 6)) as u8);
+            out.push((128 | (cp & 63)) as u8);
+        } else {
+            if cp < 65536 {
+                out.push((224 | (cp >> 12)) as u8);
+                out.push((128 | ((cp >> 6) & 63)) as u8);
+                out.push((128 | (cp & 63)) as u8);
+            } else {
+                out.push((240 | (cp >> 18)) as u8);
+                out.push((128 | ((cp >> 12) & 63)) as u8);
+                out.push((128 | ((cp >> 6) & 63)) as u8);
+                out.push((128 | (cp & 63)) as u8);
+            };
+        };
+    };
+    return str_from_vec(out);
+}
+
+fn ms_fz_is_js_whitespace(cp: i64) -> bool {
+    if cp >= 9 && cp <= 13 { return true; };
+    if cp == 32 || cp == 160 || cp == 5760 { return true; };
+    if cp >= 8192 && cp <= 8202 { return true; };
+    return cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288 || cp == 65279;
+}
+
+fn ms_fz_lowercase_cp(cp: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    if cp >= 65 && cp <= 90 { out.push(cp + 32); return out; };
+    if cp == 304 { out.push(105); out.push(775); return out; };
+    if cp >= 192 && cp <= 222 && cp != 215 { out.push(cp + 32); return out; };
+    if cp >= 256 && cp <= 303 && cp % 2 == 0 { out.push(cp + 1); return out; };
+    if cp >= 306 && cp <= 311 && cp % 2 == 0 { out.push(cp + 1); return out; };
+    if cp >= 313 && cp <= 328 && cp % 2 == 1 { out.push(cp + 1); return out; };
+    if cp >= 330 && cp <= 375 && cp % 2 == 0 { out.push(cp + 1); return out; };
+    if cp == 376 { out.push(255); return out; };
+    if cp >= 377 && cp <= 382 && cp % 2 == 1 { out.push(cp + 1); return out; };
+    if cp >= 913 && cp <= 929 { out.push(cp + 32); return out; };
+    if cp >= 931 && cp <= 939 { out.push(cp + 32); return out; };
+    if cp >= 1024 && cp <= 1039 { out.push(cp + 80); return out; };
+    if cp >= 1040 && cp <= 1071 { out.push(cp + 32); return out; };
+    if cp >= 65313 && cp <= 65338 { out.push(cp + 32); return out; };
+    if cp == 8490 { out.push(107); return out; };
+    if cp == 8491 { out.push(229); return out; };
+    out.push(cp);
+    return out;
+}
+
+fn ms_fz_accent_fold(table: &MsAccentTable, cp: i64) -> Option<Str> {
+    let lo: i64 = 0;
+    let hi: i64 = len(table.keys) - 1;
+    while lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        if table.keys[mid] == cp { return Some(table.values[mid]); };
+        if cp < table.keys[mid] { hi = mid - 1; } else { lo = mid + 1; };
+    }
+    return None;
+}
+
+fn ms_fz_remove_accents(table: &MsAccentTable, s: Str) -> Str {
+    let ascii: bool = true;
+    let i: i64 = 0;
+    let n: i64 = ms_len(s);
+    while i < n {
+        if ms_byte(s, i) >= 128 { ascii = false; };
+        i = i + 1;
+    }
+    if ascii { return s; };
+    let out: Str = ms_lit("");
+    let cps: Vec<i64> = ms_fz_codepoints(s);
+    i = 0;
+    while i < len(cps) {
+        match ms_fz_accent_fold(table, cps[i]) {
+            Some(folded) => { out = str_cat(out, folded); },
+            None => { out = str_cat(out, ms_fz_encode_cp(cps[i])); }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_fz_utf16_units(cps: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cps) {
+        let cp: i64 = cps[i];
+        if cp < 65536 {
+            out.push(cp);
+        } else {
+            let v: i64 = cp - 65536;
+            out.push(55296 | (v >> 10));
+            out.push(56320 | (v & 1023));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_fz_lower_units(table: &MsAccentTable, text: Str) -> Vec<i64> {
+    let folded: Str = ms_fz_remove_accents(table, text);
+    let cps: Vec<i64> = ms_fz_codepoints(folded);
+    let lowered: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cps) {
+        let parts: Vec<i64> = ms_fz_lowercase_cp(cps[i]);
+        let j: i64 = 0;
+        while j < len(parts) {
+            lowered.push(parts[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return ms_fz_utf16_units(&lowered);
+}
+
+struct MsFzLowerInfo {
+    lower: Vec<i64>,
+    bitflags: i64,
+    space: bool,
+}
+
+fn ms_fz_lower_info(table: &MsAccentTable, text: Str) -> MsFzLowerInfo {
+    let lower: Vec<i64> = ms_fz_lower_units(table, text);
+    let bitflags: i64 = 0;
+    let space: bool = false;
+    let i: i64 = 0;
+    while i < len(lower) {
+        let code: i64 = lower[i];
+        if code == 32 {
+            space = true;
+        } else {
+            let bit: i64 = 31;
+            if code >= 97 && code <= 122 { bit = code - 97; } else {
+                if code >= 48 && code <= 57 { bit = 26; } else {
+                    if code <= 127 { bit = 30; };
+                };
+            };
+            bitflags = bitflags | (1 << bit);
+        };
+        i = i + 1;
+    }
+    return MsFzLowerInfo { lower: lower, bitflags: bitflags, space: space };
+}
+
+fn ms_fz_trim_js(s: Str) -> Str {
+    let cps: Vec<i64> = ms_fz_codepoints(s);
+    let start: i64 = 0;
+    while start < len(cps) && ms_fz_is_js_whitespace(cps[start]) { start = start + 1; };
+    let stop: i64 = len(cps);
+    while stop > start && ms_fz_is_js_whitespace(cps[stop - 1]) { stop = stop - 1; };
+    let out: Str = ms_lit("");
+    let i: i64 = start;
+    while i < stop {
+        out = str_cat(out, ms_fz_encode_cp(cps[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ms_fz_split_js_whitespace(s: Str) -> Vec<Str> {
+    let words: Vec<Str> = Vec::new();
+    let current: Str = ms_lit("");
+    let cps: Vec<i64> = ms_fz_codepoints(s);
+    let i: i64 = 0;
+    while i < len(cps) {
+        if ms_fz_is_js_whitespace(cps[i]) {
+            if ms_len(current) > 0 {
+                words.push(current);
+                current = ms_lit("");
+            };
+        } else {
+            current = str_cat(current, ms_fz_encode_cp(cps[i]));
+        };
+        i = i + 1;
+    }
+    if ms_len(current) > 0 { words.push(current); };
+    return words;
+}
+
+struct MsFzWord {
+    lower: Vec<i64>,
+}
+
+struct MsFzSearch {
+    lower: Vec<i64>,
+    bitflags: i64,
+    contains_space: bool,
+    spaces: Vec<MsFzWord>,
+}
+
+fn ms_fz_prepare_search(table: &MsAccentTable, text: Str) -> MsFzSearch {
+    let trimmed: Str = ms_fz_trim_js(text);
+    let info: MsFzLowerInfo = ms_fz_lower_info(table, trimmed);
+    let spaces: Vec<MsFzWord> = Vec::new();
+    if info.space {
+        let seen: Vec<Str> = Vec::new();
+        let words: Vec<Str> = ms_fz_split_js_whitespace(trimmed);
+        let i: i64 = 0;
+        while i < len(words) {
+            if !ms_eq(words[i], ms_lit("")) && !ms_strs_contains(&seen, words[i]) {
+                seen.push(words[i]);
+                spaces.push(MsFzWord { lower: ms_fz_lower_units(table, words[i]) });
+            };
+            i = i + 1;
+        }
+    };
+    return MsFzSearch { lower: info.lower, bitflags: info.bitflags, contains_space: info.space, spaces: spaces };
+}
+
+fn ms_fz_next_beginnings(table: &MsAccentTable, target: Str) -> Vec<i64> {
+    let folded: Str = ms_fz_remove_accents(table, target);
+    let cps: Vec<i64> = ms_fz_codepoints(folded);
+    let codes: Vec<i64> = ms_fz_utf16_units(&cps);
+    let beginnings: Vec<i64> = Vec::new();
+    let was_upper: bool = false;
+    let was_alnum: bool = false;
+    let i: i64 = 0;
+    while i < len(codes) {
+        let code: i64 = codes[i];
+        let upper: bool = code >= 65 && code <= 90;
+        let alnum: bool = upper || (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+        if (upper && !was_upper) || !was_alnum || !alnum {
+            beginnings.push(i);
+        };
+        was_upper = upper;
+        was_alnum = alnum;
+        i = i + 1;
+    }
+    let next: Vec<i64> = Vec::new();
+    let n: i64 = len(codes);
+    let k: i64 = 0;
+    while k < n { next.push(0); k = k + 1; };
+    let last_i: i64 = 0;
+    let has_current: bool = len(beginnings) > 0;
+    let current: i64 = 0;
+    if has_current { current = beginnings[0]; };
+    i = 0;
+    while i < n {
+        if has_current && current > i {
+            next[i] = current;
+        } else {
+            last_i = last_i + 1;
+            if last_i < len(beginnings) {
+                has_current = true;
+                current = beginnings[last_i];
+                next[i] = current;
+            } else {
+                has_current = false;
+                next[i] = n;
+            };
+        };
+        i = i + 1;
+    }
+    return next;
+}
+
+struct MsFzPrepared {
+    lower: Vec<i64>,
+    bitflags: i64,
+    next: Vec<i64>,
+}
+
+fn ms_fz_prepare(table: &MsAccentTable, target: Str) -> MsFzPrepared {
+    let info: MsFzLowerInfo = ms_fz_lower_info(table, target);
+    return MsFzPrepared { lower: info.lower, bitflags: info.bitflags, next: ms_fz_next_beginnings(table, target) };
+}
+
+fn ms_fz_find_sub(haystack: &Vec<i64>, needle: &Vec<i64>, from: i64) -> i64 {
+    let h: i64 = len(haystack);
+    let n: i64 = len(needle);
+    if n == 0 {
+        if from < h { return from; };
+        return h;
+    };
+    let i: i64 = from;
+    while i <= h - n {
+        let eq: bool = true;
+        let j: i64 = 0;
+        while j < n {
+            if haystack[i + j] != needle[j] { eq = false; };
+            j = j + 1;
+        }
+        if eq { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+struct MsFzSingle {
+    found: bool,
+    score_bits: u64,
+    indexes: Vec<i64>,
+}
+
+fn ms_fz_single_fail() -> MsFzSingle {
+    return MsFzSingle { found: false, score_bits: 0, indexes: Vec::new() };
+}
+
+fn ms_fz_single_scan(search: &Vec<i64>, codes: &Vec<i64>, simple: Vec<i64>) -> MsFzScanOut {
+    let search_len: i64 = len(search);
+    let target_len: i64 = len(codes);
+    let search_i: i64 = 0;
+    let target_i: i64 = 0;
+    let done: bool = false;
+    while !done {
+        if target_i >= target_len {
+            return MsFzScanOut { ok: false, simple: simple };
+        };
+        if search[search_i] == codes[target_i] {
+            simple[search_i] = target_i;
+            if search_i + 1 == search_len {
+                return MsFzScanOut { ok: true, simple: simple };
+            };
+            search_i = search_i + 1;
+            target_i = target_i + 1;
+        } else {
+            target_i = target_i + 1;
+        };
+    }
+    return MsFzScanOut { ok: false, simple: simple };
+}
+
+struct MsFzScanOut {
+    ok: bool,
+    simple: Vec<i64>,
+}
+
+struct MsFzStrictOut {
+    success: bool,
+    strict: Vec<i64>,
+}
+
+fn ms_fz_single_strict(search: &Vec<i64>, codes: &Vec<i64>, next: &Vec<i64>, simple: &Vec<i64>) -> MsFzStrictOut {
+    let search_len: i64 = len(search);
+    let target_len: i64 = len(codes);
+    let strict: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < search_len { strict.push(0); k = k + 1; };
+    let success: bool = false;
+    let search_i: i64 = 0;
+    let target_i: i64 = 0;
+    if simple[0] != 0 { target_i = next[simple[0] - 1]; };
+    let backtracks: i64 = 0;
+    if target_i != target_len {
+        let stop: bool = false;
+        while !stop {
+            if target_i >= target_len {
+                if search_i == 0 {
+                    stop = true;
+                } else {
+                    backtracks = backtracks + 1;
+                    if backtracks > 200 {
+                        stop = true;
+                    } else {
+                        search_i = search_i - 1;
+                        target_i = next[strict[search_i]];
+                    };
+                };
+            } else {
+                if search[search_i] == codes[target_i] {
+                    strict[search_i] = target_i;
+                    search_i = search_i + 1;
+                    if search_i == search_len {
+                        success = true;
+                        stop = true;
+                    } else {
+                        target_i = target_i + 1;
+                    };
+                } else {
+                    target_i = next[target_i];
+                };
+            };
+        }
+    };
+    return MsFzStrictOut { success: success, strict: strict };
+}
+
+struct MsFzSubstringOut {
+    substring: i64,
+    beginning: bool,
+}
+
+fn ms_fz_single_substring(search: &Vec<i64>, codes: &Vec<i64>, next: &Vec<i64>, simple: &Vec<i64>) -> MsFzSubstringOut {
+    let search_len: i64 = len(search);
+    let target_len: i64 = len(codes);
+    let substring: i64 = -1;
+    if search_len > 1 { substring = ms_fz_find_sub(codes, search, simple[0]); };
+    let beginning: bool = false;
+    if substring >= 0 {
+        if substring == 0 || next[substring - 1] == substring { beginning = true; };
+    };
+    if substring >= 0 && !beginning {
+        let found: i64 = substring;
+        let i: i64 = 0;
+        let searching: bool = true;
+        while searching && i < len(next) {
+            if i > found && ms_fz_eq_at(codes, search, i, target_len, search_len) {
+                substring = i;
+                beginning = true;
+                searching = false;
+            } else {
+                i = next[i];
+            };
+        }
+    };
+    return MsFzSubstringOut { substring: substring, beginning: beginning };
+}
+
+fn ms_fz_eq_at(codes: &Vec<i64>, search: &Vec<i64>, at: i64, target_len: i64, search_len: i64) -> bool {
+    let s: i64 = 0;
+    while s < search_len {
+        if at + s >= target_len { return false; };
+        if codes[at + s] != search[s] { return false; };
+        s = s + 1;
+    }
+    return true;
+}
+
+fn ms_fz_score_of(matches: &Vec<i64>, search_len: i64, target_len: i64, next: &Vec<i64>, success: bool, is_substring: bool, substring_beginning: bool) -> f64 {
+    let score: f64 = 0.0;
+    let groups: f64 = 0.0;
+    let i: i64 = 1;
+    while i < search_len {
+        if matches[i] - matches[i - 1] != 1 {
+            score = score - (matches[i] as f64);
+            groups = groups + 1.0;
+        };
+        i = i + 1;
+    }
+    let unmatched: f64 = (matches[search_len - 1] - matches[0] - (search_len - 1)) as f64;
+    score = score - ((12.0 + unmatched) * groups);
+    if matches[0] != 0 {
+        score = score - ((matches[0] * matches[0]) as f64) * 0.2;
+    };
+    if !success {
+        score = score * 1000.0;
+    } else {
+        let unique: i64 = 1;
+        let u: i64 = next[0];
+        while u < target_len {
+            unique = unique + 1;
+            u = next[u];
+        }
+        if unique > 24 {
+            score = score * (((unique - 24) as f64) * 10.0);
+        };
+    };
+    let longer: f64 = ((target_len - search_len) as f64) / 2.0;
+    score = score - longer;
+    let bonus: f64 = 1.0 + ((search_len * search_len) as f64);
+    if is_substring { score = score / bonus; };
+    if substring_beginning { score = score / bonus; };
+    return score - longer;
+}
+
+fn ms_fz_single(search: &Vec<i64>, codes: &Vec<i64>, next: &Vec<i64>) -> MsFzSingle {
+    let search_len: i64 = len(search);
+    let target_len: i64 = len(codes);
+    if search_len == 0 || target_len == 0 { return ms_fz_single_fail(); };
+    let simple: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < search_len { simple.push(0); k = k + 1; };
+    let scanned: MsFzScanOut = ms_fz_single_scan(search, codes, simple);
+    if !scanned.ok { return ms_fz_single_fail(); };
+    simple = scanned.simple;
+    let strict_out: MsFzStrictOut = ms_fz_single_strict(search, codes, next, &simple);
+    let sub_out: MsFzSubstringOut = ms_fz_single_substring(search, codes, next, &simple);
+    let is_substring: bool = sub_out.substring >= 0;
+    let best: Vec<i64> = Vec::new();
+    let use_substring: bool = false;
+    if !strict_out.success && is_substring { use_substring = true; };
+    if strict_out.success && is_substring && sub_out.beginning { use_substring = true; };
+    if use_substring {
+        let i: i64 = 0;
+        while i < search_len { best.push(sub_out.substring + i); i = i + 1; };
+    } else {
+        if strict_out.success {
+            let i: i64 = 0;
+            while i < search_len { best.push(strict_out.strict[i]); i = i + 1; };
+        } else {
+            let i: i64 = 0;
+            while i < search_len { best.push(simple[i]); i = i + 1; };
+        };
+    };
+    let score: f64 = ms_fz_score_of(&best, search_len, target_len, next, strict_out.success, is_substring, sub_out.beginning);
+    return MsFzSingle { found: true, score_bits: f64_to_bits(score), indexes: best };
+}
+
+struct MsFzSpacesOut {
+    found: bool,
+    score_bits: u64,
+    partial: Vec<u64>,
+}
+
+fn ms_fz_neg_bits() -> u64 {
+    return 0xfff0000000000000;
+}
+
+fn ms_fz_bits(x: f64) -> u64 {
+    return f64_to_bits(x);
+}
+
+fn ms_fz_from_bits(bits: u64) -> f64 {
+    return f64_from_bits(bits);
+}
+
+fn ms_fz_is_neg(x: f64) -> bool {
+    return f64_to_bits(x) == ms_fz_neg_bits();
+}
+
+fn ms_fz_clone_i64s(values: &Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) { out.push(values[i]); i = i + 1; };
+    return out;
+}
+
+fn ms_fz_spaces(search: &MsFzSearch, target: &MsFzPrepared, partial_match: bool, partial: Vec<u64>) -> MsFzSpacesOut {
+    let count: i64 = len(search.spaces);
+    let moved_has: bool = false;
+    let moved: Vec<i64> = Vec::new();
+    let score: f64 = 0.0;
+    let first_seen: i64 = 0;
+    let any: bool = false;
+    let failed: bool = false;
+    let i: i64 = 0;
+    while i < count {
+        if !failed {
+            partial[i] = ms_fz_neg_bits();
+            let next: Vec<i64> = target.next;
+            if moved_has { next = moved; };
+            let result: MsFzSingle = ms_fz_single(&search.spaces[i].lower, &target.lower, &next);
+            if !result.found {
+                if !partial_match { failed = true; };
+            } else {
+                any = true;
+                if i != count - 1 && ms_fz_consecutive(&result.indexes) {
+                    let beginning: i64 = result.indexes[len(result.indexes) - 1] + 1;
+                    if !moved_has {
+                        moved = ms_fz_clone_i64s(&target.next);
+                        moved_has = true;
+                    };
+                    let replace: i64 = moved[beginning - 1];
+                    let at: i64 = beginning - 1;
+                    while at >= 0 && moved[at] == replace {
+                        moved[at] = beginning;
+                        at = at - 1;
+                    }
+                };
+                score = score + (f64_from_bits(result.score_bits) / (count as f64));
+                partial[i] = ms_fz_bits(f64_from_bits(result.score_bits) / (count as f64));
+                if result.indexes[0] < first_seen {
+                    score = score - (((first_seen - result.indexes[0]) as f64) * 2.0);
+                };
+                first_seen = result.indexes[0];
+            };
+        };
+        i = i + 1;
+    }
+    if failed { return MsFzSpacesOut { found: false, score_bits: 0, partial: partial }; };
+    if partial_match && !any { return MsFzSpacesOut { found: false, score_bits: 0, partial: partial }; };
+    let whole: MsFzSingle = ms_fz_single(&search.lower, &target.lower, &target.next);
+    if whole.found && f64_from_bits(whole.score_bits) > score {
+        if partial_match {
+            let j: i64 = 0;
+            while j < len(partial) {
+                partial[j] = ms_fz_bits(f64_from_bits(whole.score_bits) / (count as f64));
+                j = j + 1;
+            }
+        };
+        return MsFzSpacesOut { found: true, score_bits: whole.score_bits, partial: partial };
+    };
+    return MsFzSpacesOut { found: true, score_bits: ms_fz_bits(score), partial: partial };
+}
+
+fn ms_fz_consecutive(indexes: &Vec<i64>) -> bool {
+    let j: i64 = 1;
+    while j < len(indexes) {
+        if indexes[j] - indexes[j - 1] != 1 { return false; };
+        j = j + 1;
+    }
+    return true;
+}
+
+fn ms_fz_algorithm(search: &MsFzSearch, target: &MsFzPrepared, partial_match: bool, partial: Vec<u64>) -> MsFzSpacesOut {
+    if search.contains_space {
+        return ms_fz_spaces(search, target, partial_match, partial);
+    };
+    let result: MsFzSingle = ms_fz_single(&search.lower, &target.lower, &target.next);
+    if result.found {
+        return MsFzSpacesOut { found: true, score_bits: result.score_bits, partial: partial };
+    };
+    return MsFzSpacesOut { found: false, score_bits: 0, partial: partial };
+}
+
+fn ms_fz_normalize(score: f64) -> f64 {
+    if ms_fz_is_neg(score) { return 0.0; };
+    if score > 1.0 { return score; };
+    return sa_math_exp((sa_math_pow(0.0 - score + 1.0, 0.04307) - 1.0) * -2.0);
+}
+
+fn ms_fz_denormalize(score: f64) -> f64 {
+    if score == 0.0 { return ms_fz_from_bits(ms_fz_neg_bits()); };
+    if score > 1.0 { return score; };
+    return 1.0 - sa_math_pow((sa_math_log(score) / -2.0) + 1.0, 1.0 / 0.04307);
+}
+
+fn ms_fz_is_nan(x: f64) -> bool {
+    let bits: u64 = f64_to_bits(x);
+    let exponent: u64 = (bits >> 52) & 2047;
+    let mantissa: u64 = bits & 0xfffffffffffff;
+    return exponent == 2047 && mantissa != 0;
+}
+
+// fastpriorityqueue heap, exact sift/add/poll order.
+struct MsFzHeap {
+    scores: Vec<u64>,
+    indexes: Vec<i64>,
+    len: i64,
+}
+
+fn ms_fz_heap_create() -> MsFzHeap {
+    let scores: Vec<u64> = Vec::new();
+    let indexes: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 16 { scores.push(0); indexes.push(0); i = i + 1; };
+    return MsFzHeap { scores: scores, indexes: indexes, len: 0 };
+}
+
+fn ms_fz_heap_less(heap: &MsFzHeap, a: i64, b: i64) -> bool {
+    return ms_fz_from_bits(heap.scores[a]) < ms_fz_from_bits(heap.scores[b]);
+}
+
+fn ms_fz_heap_sift(heap: MsFzHeap) -> MsFzHeap {
+    let o: i64 = heap.len;
+    let a: i64 = 0;
+    let v_score: u64 = heap.scores[0];
+    let v_index: i64 = heap.indexes[0];
+    let c: i64 = 1;
+    while c < o {
+        let s: i64 = c + 1;
+        a = c;
+        if s < o && ms_fz_heap_less(&heap, s, c) { a = s; };
+        heap.scores[(a - 1) >> 1] = heap.scores[a];
+        heap.indexes[(a - 1) >> 1] = heap.indexes[a];
+        c = 1 + (a << 1);
+    }
+    let up: bool = true;
+    while up {
+        if a > 0 {
+            let f: i64 = (a - 1) >> 1;
+            if ms_fz_from_bits(v_score) < ms_fz_from_bits(heap.scores[f]) {
+                heap.scores[a] = heap.scores[f];
+                heap.indexes[a] = heap.indexes[f];
+                a = f;
+            } else {
+                up = false;
+            };
+        } else {
+            up = false;
+        };
+    }
+    heap.scores[a] = v_score;
+    heap.indexes[a] = v_index;
+    return heap;
+}
+
+fn ms_fz_heap_add(heap: MsFzHeap, score: f64, index: i64) -> MsFzHeap {
+    if len(heap.scores) <= heap.len {
+        let capacity: i64 = len(heap.scores) * 2;
+        if capacity < 16 { capacity = 16; };
+        while len(heap.scores) < capacity { heap.scores.push(0); heap.indexes.push(0); };
+    };
+    let a: i64 = heap.len;
+    heap.len = heap.len + 1;
+    let up: bool = true;
+    while up {
+        if a > 0 {
+            let parent: i64 = (a - 1) >> 1;
+            if score < ms_fz_from_bits(heap.scores[parent]) {
+                heap.scores[a] = heap.scores[parent];
+                heap.indexes[a] = heap.indexes[parent];
+                a = parent;
+            } else {
+                up = false;
+            };
+        } else {
+            up = false;
+        };
+    }
+    heap.scores[a] = ms_fz_bits(score);
+    heap.indexes[a] = index;
+    return heap;
+}
+
+struct MsFzPollOut {
+    heap: MsFzHeap,
+    found: bool,
+    score_bits: u64,
+    index: i64,
+}
+
+fn ms_fz_heap_poll(heap: MsFzHeap) -> MsFzPollOut {
+    if heap.len == 0 {
+        return MsFzPollOut { heap: heap, found: false, score_bits: 0, index: 0 };
+    };
+    let top_score: f64 = ms_fz_from_bits(heap.scores[0]);
+    let top_index: i64 = heap.indexes[0];
+    heap.len = heap.len - 1;
+    heap.scores[0] = heap.scores[heap.len];
+    heap.indexes[0] = heap.indexes[heap.len];
+    heap = ms_fz_heap_sift(heap);
+    return MsFzPollOut { heap: heap, found: true, score_bits: ms_fz_bits(top_score), index: top_index };
+}
+
+struct MsAccentTable { keys: Vec<i64>, values: Vec<Str> }
+
+fn ms_accent_chunk_0(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(192);
+    table.values.push(ms_lit("A"));
+    table.keys.push(193);
+    table.values.push(ms_lit("A"));
+    table.keys.push(194);
+    table.values.push(ms_lit("A"));
+    table.keys.push(195);
+    table.values.push(ms_lit("A"));
+    table.keys.push(196);
+    table.values.push(ms_lit("A"));
+    table.keys.push(197);
+    table.values.push(ms_lit("A"));
+    table.keys.push(199);
+    table.values.push(ms_lit("C"));
+    table.keys.push(200);
+    table.values.push(ms_lit("E"));
+    table.keys.push(201);
+    table.values.push(ms_lit("E"));
+    table.keys.push(202);
+    table.values.push(ms_lit("E"));
+    table.keys.push(203);
+    table.values.push(ms_lit("E"));
+    table.keys.push(204);
+    table.values.push(ms_lit("I"));
+    table.keys.push(205);
+    table.values.push(ms_lit("I"));
+    table.keys.push(206);
+    table.values.push(ms_lit("I"));
+    table.keys.push(207);
+    table.values.push(ms_lit("I"));
+    table.keys.push(209);
+    table.values.push(ms_lit("N"));
+    table.keys.push(210);
+    table.values.push(ms_lit("O"));
+    table.keys.push(211);
+    table.values.push(ms_lit("O"));
+    table.keys.push(212);
+    table.values.push(ms_lit("O"));
+    table.keys.push(213);
+    table.values.push(ms_lit("O"));
+    table.keys.push(214);
+    table.values.push(ms_lit("O"));
+    table.keys.push(217);
+    table.values.push(ms_lit("U"));
+    table.keys.push(218);
+    table.values.push(ms_lit("U"));
+    table.keys.push(219);
+    table.values.push(ms_lit("U"));
+    return table;
+}
+
+fn ms_accent_chunk_1(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(220);
+    table.values.push(ms_lit("U"));
+    table.keys.push(221);
+    table.values.push(ms_lit("Y"));
+    table.keys.push(224);
+    table.values.push(ms_lit("a"));
+    table.keys.push(225);
+    table.values.push(ms_lit("a"));
+    table.keys.push(226);
+    table.values.push(ms_lit("a"));
+    table.keys.push(227);
+    table.values.push(ms_lit("a"));
+    table.keys.push(228);
+    table.values.push(ms_lit("a"));
+    table.keys.push(229);
+    table.values.push(ms_lit("a"));
+    table.keys.push(231);
+    table.values.push(ms_lit("c"));
+    table.keys.push(232);
+    table.values.push(ms_lit("e"));
+    table.keys.push(233);
+    table.values.push(ms_lit("e"));
+    table.keys.push(234);
+    table.values.push(ms_lit("e"));
+    table.keys.push(235);
+    table.values.push(ms_lit("e"));
+    table.keys.push(236);
+    table.values.push(ms_lit("i"));
+    table.keys.push(237);
+    table.values.push(ms_lit("i"));
+    table.keys.push(238);
+    table.values.push(ms_lit("i"));
+    table.keys.push(239);
+    table.values.push(ms_lit("i"));
+    table.keys.push(241);
+    table.values.push(ms_lit("n"));
+    table.keys.push(242);
+    table.values.push(ms_lit("o"));
+    table.keys.push(243);
+    table.values.push(ms_lit("o"));
+    table.keys.push(244);
+    table.values.push(ms_lit("o"));
+    table.keys.push(245);
+    table.values.push(ms_lit("o"));
+    table.keys.push(246);
+    table.values.push(ms_lit("o"));
+    table.keys.push(249);
+    table.values.push(ms_lit("u"));
+    return table;
+}
+
+fn ms_accent_chunk_2(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(250);
+    table.values.push(ms_lit("u"));
+    table.keys.push(251);
+    table.values.push(ms_lit("u"));
+    table.keys.push(252);
+    table.values.push(ms_lit("u"));
+    table.keys.push(253);
+    table.values.push(ms_lit("y"));
+    table.keys.push(255);
+    table.values.push(ms_lit("y"));
+    table.keys.push(256);
+    table.values.push(ms_lit("A"));
+    table.keys.push(257);
+    table.values.push(ms_lit("a"));
+    table.keys.push(258);
+    table.values.push(ms_lit("A"));
+    table.keys.push(259);
+    table.values.push(ms_lit("a"));
+    table.keys.push(260);
+    table.values.push(ms_lit("A"));
+    table.keys.push(261);
+    table.values.push(ms_lit("a"));
+    table.keys.push(262);
+    table.values.push(ms_lit("C"));
+    table.keys.push(263);
+    table.values.push(ms_lit("c"));
+    table.keys.push(264);
+    table.values.push(ms_lit("C"));
+    table.keys.push(265);
+    table.values.push(ms_lit("c"));
+    table.keys.push(266);
+    table.values.push(ms_lit("C"));
+    table.keys.push(267);
+    table.values.push(ms_lit("c"));
+    table.keys.push(268);
+    table.values.push(ms_lit("C"));
+    table.keys.push(269);
+    table.values.push(ms_lit("c"));
+    table.keys.push(270);
+    table.values.push(ms_lit("D"));
+    table.keys.push(271);
+    table.values.push(ms_lit("d"));
+    table.keys.push(274);
+    table.values.push(ms_lit("E"));
+    table.keys.push(275);
+    table.values.push(ms_lit("e"));
+    table.keys.push(276);
+    table.values.push(ms_lit("E"));
+    return table;
+}
+
+fn ms_accent_chunk_3(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(277);
+    table.values.push(ms_lit("e"));
+    table.keys.push(278);
+    table.values.push(ms_lit("E"));
+    table.keys.push(279);
+    table.values.push(ms_lit("e"));
+    table.keys.push(280);
+    table.values.push(ms_lit("E"));
+    table.keys.push(281);
+    table.values.push(ms_lit("e"));
+    table.keys.push(282);
+    table.values.push(ms_lit("E"));
+    table.keys.push(283);
+    table.values.push(ms_lit("e"));
+    table.keys.push(284);
+    table.values.push(ms_lit("G"));
+    table.keys.push(285);
+    table.values.push(ms_lit("g"));
+    table.keys.push(286);
+    table.values.push(ms_lit("G"));
+    table.keys.push(287);
+    table.values.push(ms_lit("g"));
+    table.keys.push(288);
+    table.values.push(ms_lit("G"));
+    table.keys.push(289);
+    table.values.push(ms_lit("g"));
+    table.keys.push(290);
+    table.values.push(ms_lit("G"));
+    table.keys.push(291);
+    table.values.push(ms_lit("g"));
+    table.keys.push(292);
+    table.values.push(ms_lit("H"));
+    table.keys.push(293);
+    table.values.push(ms_lit("h"));
+    table.keys.push(296);
+    table.values.push(ms_lit("I"));
+    table.keys.push(297);
+    table.values.push(ms_lit("i"));
+    table.keys.push(298);
+    table.values.push(ms_lit("I"));
+    table.keys.push(299);
+    table.values.push(ms_lit("i"));
+    table.keys.push(300);
+    table.values.push(ms_lit("I"));
+    table.keys.push(301);
+    table.values.push(ms_lit("i"));
+    table.keys.push(302);
+    table.values.push(ms_lit("I"));
+    return table;
+}
+
+fn ms_accent_chunk_4(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(303);
+    table.values.push(ms_lit("i"));
+    table.keys.push(304);
+    table.values.push(ms_lit("I"));
+    table.keys.push(308);
+    table.values.push(ms_lit("J"));
+    table.keys.push(309);
+    table.values.push(ms_lit("j"));
+    table.keys.push(310);
+    table.values.push(ms_lit("K"));
+    table.keys.push(311);
+    table.values.push(ms_lit("k"));
+    table.keys.push(313);
+    table.values.push(ms_lit("L"));
+    table.keys.push(314);
+    table.values.push(ms_lit("l"));
+    table.keys.push(315);
+    table.values.push(ms_lit("L"));
+    table.keys.push(316);
+    table.values.push(ms_lit("l"));
+    table.keys.push(317);
+    table.values.push(ms_lit("L"));
+    table.keys.push(318);
+    table.values.push(ms_lit("l"));
+    table.keys.push(323);
+    table.values.push(ms_lit("N"));
+    table.keys.push(324);
+    table.values.push(ms_lit("n"));
+    table.keys.push(325);
+    table.values.push(ms_lit("N"));
+    table.keys.push(326);
+    table.values.push(ms_lit("n"));
+    table.keys.push(327);
+    table.values.push(ms_lit("N"));
+    table.keys.push(328);
+    table.values.push(ms_lit("n"));
+    table.keys.push(332);
+    table.values.push(ms_lit("O"));
+    table.keys.push(333);
+    table.values.push(ms_lit("o"));
+    table.keys.push(334);
+    table.values.push(ms_lit("O"));
+    table.keys.push(335);
+    table.values.push(ms_lit("o"));
+    table.keys.push(336);
+    table.values.push(ms_lit("O"));
+    table.keys.push(337);
+    table.values.push(ms_lit("o"));
+    return table;
+}
+
+fn ms_accent_chunk_5(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(340);
+    table.values.push(ms_lit("R"));
+    table.keys.push(341);
+    table.values.push(ms_lit("r"));
+    table.keys.push(342);
+    table.values.push(ms_lit("R"));
+    table.keys.push(343);
+    table.values.push(ms_lit("r"));
+    table.keys.push(344);
+    table.values.push(ms_lit("R"));
+    table.keys.push(345);
+    table.values.push(ms_lit("r"));
+    table.keys.push(346);
+    table.values.push(ms_lit("S"));
+    table.keys.push(347);
+    table.values.push(ms_lit("s"));
+    table.keys.push(348);
+    table.values.push(ms_lit("S"));
+    table.keys.push(349);
+    table.values.push(ms_lit("s"));
+    table.keys.push(350);
+    table.values.push(ms_lit("S"));
+    table.keys.push(351);
+    table.values.push(ms_lit("s"));
+    table.keys.push(352);
+    table.values.push(ms_lit("S"));
+    table.keys.push(353);
+    table.values.push(ms_lit("s"));
+    table.keys.push(354);
+    table.values.push(ms_lit("T"));
+    table.keys.push(355);
+    table.values.push(ms_lit("t"));
+    table.keys.push(356);
+    table.values.push(ms_lit("T"));
+    table.keys.push(357);
+    table.values.push(ms_lit("t"));
+    table.keys.push(360);
+    table.values.push(ms_lit("U"));
+    table.keys.push(361);
+    table.values.push(ms_lit("u"));
+    table.keys.push(362);
+    table.values.push(ms_lit("U"));
+    table.keys.push(363);
+    table.values.push(ms_lit("u"));
+    table.keys.push(364);
+    table.values.push(ms_lit("U"));
+    table.keys.push(365);
+    table.values.push(ms_lit("u"));
+    return table;
+}
+
+fn ms_accent_chunk_6(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(366);
+    table.values.push(ms_lit("U"));
+    table.keys.push(367);
+    table.values.push(ms_lit("u"));
+    table.keys.push(368);
+    table.values.push(ms_lit("U"));
+    table.keys.push(369);
+    table.values.push(ms_lit("u"));
+    table.keys.push(370);
+    table.values.push(ms_lit("U"));
+    table.keys.push(371);
+    table.values.push(ms_lit("u"));
+    table.keys.push(372);
+    table.values.push(ms_lit("W"));
+    table.keys.push(373);
+    table.values.push(ms_lit("w"));
+    table.keys.push(374);
+    table.values.push(ms_lit("Y"));
+    table.keys.push(375);
+    table.values.push(ms_lit("y"));
+    table.keys.push(376);
+    table.values.push(ms_lit("Y"));
+    table.keys.push(377);
+    table.values.push(ms_lit("Z"));
+    table.keys.push(378);
+    table.values.push(ms_lit("z"));
+    table.keys.push(379);
+    table.values.push(ms_lit("Z"));
+    table.keys.push(380);
+    table.values.push(ms_lit("z"));
+    table.keys.push(381);
+    table.values.push(ms_lit("Z"));
+    table.keys.push(382);
+    table.values.push(ms_lit("z"));
+    table.keys.push(416);
+    table.values.push(ms_lit("O"));
+    table.keys.push(417);
+    table.values.push(ms_lit("o"));
+    table.keys.push(431);
+    table.values.push(ms_lit("U"));
+    table.keys.push(432);
+    table.values.push(ms_lit("u"));
+    table.keys.push(461);
+    table.values.push(ms_lit("A"));
+    table.keys.push(462);
+    table.values.push(ms_lit("a"));
+    table.keys.push(463);
+    table.values.push(ms_lit("I"));
+    return table;
+}
+
+fn ms_accent_chunk_7(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(464);
+    table.values.push(ms_lit("i"));
+    table.keys.push(465);
+    table.values.push(ms_lit("O"));
+    table.keys.push(466);
+    table.values.push(ms_lit("o"));
+    table.keys.push(467);
+    table.values.push(ms_lit("U"));
+    table.keys.push(468);
+    table.values.push(ms_lit("u"));
+    table.keys.push(469);
+    table.values.push(ms_lit("U"));
+    table.keys.push(470);
+    table.values.push(ms_lit("u"));
+    table.keys.push(471);
+    table.values.push(ms_lit("U"));
+    table.keys.push(472);
+    table.values.push(ms_lit("u"));
+    table.keys.push(473);
+    table.values.push(ms_lit("U"));
+    table.keys.push(474);
+    table.values.push(ms_lit("u"));
+    table.keys.push(475);
+    table.values.push(ms_lit("U"));
+    table.keys.push(476);
+    table.values.push(ms_lit("u"));
+    table.keys.push(478);
+    table.values.push(ms_lit("A"));
+    table.keys.push(479);
+    table.values.push(ms_lit("a"));
+    table.keys.push(480);
+    table.values.push(ms_lit("A"));
+    table.keys.push(481);
+    table.values.push(ms_lit("a"));
+    table.keys.push(482);
+    table.values.push(ms_lit("Æ"));
+    table.keys.push(483);
+    table.values.push(ms_lit("æ"));
+    table.keys.push(486);
+    table.values.push(ms_lit("G"));
+    table.keys.push(487);
+    table.values.push(ms_lit("g"));
+    table.keys.push(488);
+    table.values.push(ms_lit("K"));
+    table.keys.push(489);
+    table.values.push(ms_lit("k"));
+    table.keys.push(490);
+    table.values.push(ms_lit("O"));
+    return table;
+}
+
+fn ms_accent_chunk_8(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(491);
+    table.values.push(ms_lit("o"));
+    table.keys.push(492);
+    table.values.push(ms_lit("O"));
+    table.keys.push(493);
+    table.values.push(ms_lit("o"));
+    table.keys.push(494);
+    table.values.push(ms_lit("Ʒ"));
+    table.keys.push(495);
+    table.values.push(ms_lit("ʒ"));
+    table.keys.push(496);
+    table.values.push(ms_lit("j"));
+    table.keys.push(500);
+    table.values.push(ms_lit("G"));
+    table.keys.push(501);
+    table.values.push(ms_lit("g"));
+    table.keys.push(504);
+    table.values.push(ms_lit("N"));
+    table.keys.push(505);
+    table.values.push(ms_lit("n"));
+    table.keys.push(506);
+    table.values.push(ms_lit("A"));
+    table.keys.push(507);
+    table.values.push(ms_lit("a"));
+    table.keys.push(508);
+    table.values.push(ms_lit("Æ"));
+    table.keys.push(509);
+    table.values.push(ms_lit("æ"));
+    table.keys.push(510);
+    table.values.push(ms_lit("Ø"));
+    table.keys.push(511);
+    table.values.push(ms_lit("ø"));
+    table.keys.push(512);
+    table.values.push(ms_lit("A"));
+    table.keys.push(513);
+    table.values.push(ms_lit("a"));
+    table.keys.push(514);
+    table.values.push(ms_lit("A"));
+    table.keys.push(515);
+    table.values.push(ms_lit("a"));
+    table.keys.push(516);
+    table.values.push(ms_lit("E"));
+    table.keys.push(517);
+    table.values.push(ms_lit("e"));
+    table.keys.push(518);
+    table.values.push(ms_lit("E"));
+    table.keys.push(519);
+    table.values.push(ms_lit("e"));
+    return table;
+}
+
+fn ms_accent_chunk_9(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(520);
+    table.values.push(ms_lit("I"));
+    table.keys.push(521);
+    table.values.push(ms_lit("i"));
+    table.keys.push(522);
+    table.values.push(ms_lit("I"));
+    table.keys.push(523);
+    table.values.push(ms_lit("i"));
+    table.keys.push(524);
+    table.values.push(ms_lit("O"));
+    table.keys.push(525);
+    table.values.push(ms_lit("o"));
+    table.keys.push(526);
+    table.values.push(ms_lit("O"));
+    table.keys.push(527);
+    table.values.push(ms_lit("o"));
+    table.keys.push(528);
+    table.values.push(ms_lit("R"));
+    table.keys.push(529);
+    table.values.push(ms_lit("r"));
+    table.keys.push(530);
+    table.values.push(ms_lit("R"));
+    table.keys.push(531);
+    table.values.push(ms_lit("r"));
+    table.keys.push(532);
+    table.values.push(ms_lit("U"));
+    table.keys.push(533);
+    table.values.push(ms_lit("u"));
+    table.keys.push(534);
+    table.values.push(ms_lit("U"));
+    table.keys.push(535);
+    table.values.push(ms_lit("u"));
+    table.keys.push(536);
+    table.values.push(ms_lit("S"));
+    table.keys.push(537);
+    table.values.push(ms_lit("s"));
+    table.keys.push(538);
+    table.values.push(ms_lit("T"));
+    table.keys.push(539);
+    table.values.push(ms_lit("t"));
+    table.keys.push(542);
+    table.values.push(ms_lit("H"));
+    table.keys.push(543);
+    table.values.push(ms_lit("h"));
+    table.keys.push(550);
+    table.values.push(ms_lit("A"));
+    table.keys.push(551);
+    table.values.push(ms_lit("a"));
+    return table;
+}
+
+fn ms_accent_chunk_10(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(552);
+    table.values.push(ms_lit("E"));
+    table.keys.push(553);
+    table.values.push(ms_lit("e"));
+    table.keys.push(554);
+    table.values.push(ms_lit("O"));
+    table.keys.push(555);
+    table.values.push(ms_lit("o"));
+    table.keys.push(556);
+    table.values.push(ms_lit("O"));
+    table.keys.push(557);
+    table.values.push(ms_lit("o"));
+    table.keys.push(558);
+    table.values.push(ms_lit("O"));
+    table.keys.push(559);
+    table.values.push(ms_lit("o"));
+    table.keys.push(560);
+    table.values.push(ms_lit("O"));
+    table.keys.push(561);
+    table.values.push(ms_lit("o"));
+    table.keys.push(562);
+    table.values.push(ms_lit("Y"));
+    table.keys.push(563);
+    table.values.push(ms_lit("y"));
+    table.keys.push(768);
+    table.values.push(ms_lit(""));
+    table.keys.push(769);
+    table.values.push(ms_lit(""));
+    table.keys.push(770);
+    table.values.push(ms_lit(""));
+    table.keys.push(771);
+    table.values.push(ms_lit(""));
+    table.keys.push(772);
+    table.values.push(ms_lit(""));
+    table.keys.push(773);
+    table.values.push(ms_lit(""));
+    table.keys.push(774);
+    table.values.push(ms_lit(""));
+    table.keys.push(775);
+    table.values.push(ms_lit(""));
+    table.keys.push(776);
+    table.values.push(ms_lit(""));
+    table.keys.push(777);
+    table.values.push(ms_lit(""));
+    table.keys.push(778);
+    table.values.push(ms_lit(""));
+    table.keys.push(779);
+    table.values.push(ms_lit(""));
+    return table;
+}
+
+fn ms_accent_chunk_11(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(780);
+    table.values.push(ms_lit(""));
+    table.keys.push(781);
+    table.values.push(ms_lit(""));
+    table.keys.push(782);
+    table.values.push(ms_lit(""));
+    table.keys.push(783);
+    table.values.push(ms_lit(""));
+    table.keys.push(784);
+    table.values.push(ms_lit(""));
+    table.keys.push(785);
+    table.values.push(ms_lit(""));
+    table.keys.push(786);
+    table.values.push(ms_lit(""));
+    table.keys.push(787);
+    table.values.push(ms_lit(""));
+    table.keys.push(788);
+    table.values.push(ms_lit(""));
+    table.keys.push(789);
+    table.values.push(ms_lit(""));
+    table.keys.push(790);
+    table.values.push(ms_lit(""));
+    table.keys.push(791);
+    table.values.push(ms_lit(""));
+    table.keys.push(792);
+    table.values.push(ms_lit(""));
+    table.keys.push(793);
+    table.values.push(ms_lit(""));
+    table.keys.push(794);
+    table.values.push(ms_lit(""));
+    table.keys.push(795);
+    table.values.push(ms_lit(""));
+    table.keys.push(796);
+    table.values.push(ms_lit(""));
+    table.keys.push(797);
+    table.values.push(ms_lit(""));
+    table.keys.push(798);
+    table.values.push(ms_lit(""));
+    table.keys.push(799);
+    table.values.push(ms_lit(""));
+    table.keys.push(800);
+    table.values.push(ms_lit(""));
+    table.keys.push(801);
+    table.values.push(ms_lit(""));
+    table.keys.push(802);
+    table.values.push(ms_lit(""));
+    table.keys.push(803);
+    table.values.push(ms_lit(""));
+    return table;
+}
+
+fn ms_accent_chunk_12(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(804);
+    table.values.push(ms_lit(""));
+    table.keys.push(805);
+    table.values.push(ms_lit(""));
+    table.keys.push(806);
+    table.values.push(ms_lit(""));
+    table.keys.push(807);
+    table.values.push(ms_lit(""));
+    table.keys.push(808);
+    table.values.push(ms_lit(""));
+    table.keys.push(809);
+    table.values.push(ms_lit(""));
+    table.keys.push(810);
+    table.values.push(ms_lit(""));
+    table.keys.push(811);
+    table.values.push(ms_lit(""));
+    table.keys.push(812);
+    table.values.push(ms_lit(""));
+    table.keys.push(813);
+    table.values.push(ms_lit(""));
+    table.keys.push(814);
+    table.values.push(ms_lit(""));
+    table.keys.push(815);
+    table.values.push(ms_lit(""));
+    table.keys.push(816);
+    table.values.push(ms_lit(""));
+    table.keys.push(817);
+    table.values.push(ms_lit(""));
+    table.keys.push(818);
+    table.values.push(ms_lit(""));
+    table.keys.push(819);
+    table.values.push(ms_lit(""));
+    table.keys.push(820);
+    table.values.push(ms_lit(""));
+    table.keys.push(821);
+    table.values.push(ms_lit(""));
+    table.keys.push(822);
+    table.values.push(ms_lit(""));
+    table.keys.push(823);
+    table.values.push(ms_lit(""));
+    table.keys.push(824);
+    table.values.push(ms_lit(""));
+    table.keys.push(825);
+    table.values.push(ms_lit(""));
+    table.keys.push(826);
+    table.values.push(ms_lit(""));
+    table.keys.push(827);
+    table.values.push(ms_lit(""));
+    return table;
+}
+
+fn ms_accent_chunk_13(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(828);
+    table.values.push(ms_lit(""));
+    table.keys.push(829);
+    table.values.push(ms_lit(""));
+    table.keys.push(830);
+    table.values.push(ms_lit(""));
+    table.keys.push(831);
+    table.values.push(ms_lit(""));
+    table.keys.push(832);
+    table.values.push(ms_lit(""));
+    table.keys.push(833);
+    table.values.push(ms_lit(""));
+    table.keys.push(834);
+    table.values.push(ms_lit(""));
+    table.keys.push(835);
+    table.values.push(ms_lit(""));
+    table.keys.push(836);
+    table.values.push(ms_lit(""));
+    table.keys.push(837);
+    table.values.push(ms_lit(""));
+    table.keys.push(838);
+    table.values.push(ms_lit(""));
+    table.keys.push(839);
+    table.values.push(ms_lit(""));
+    table.keys.push(840);
+    table.values.push(ms_lit(""));
+    table.keys.push(841);
+    table.values.push(ms_lit(""));
+    table.keys.push(842);
+    table.values.push(ms_lit(""));
+    table.keys.push(843);
+    table.values.push(ms_lit(""));
+    table.keys.push(844);
+    table.values.push(ms_lit(""));
+    table.keys.push(845);
+    table.values.push(ms_lit(""));
+    table.keys.push(846);
+    table.values.push(ms_lit(""));
+    table.keys.push(847);
+    table.values.push(ms_lit(""));
+    table.keys.push(848);
+    table.values.push(ms_lit(""));
+    table.keys.push(849);
+    table.values.push(ms_lit(""));
+    table.keys.push(850);
+    table.values.push(ms_lit(""));
+    table.keys.push(851);
+    table.values.push(ms_lit(""));
+    return table;
+}
+
+fn ms_accent_chunk_14(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(852);
+    table.values.push(ms_lit(""));
+    table.keys.push(853);
+    table.values.push(ms_lit(""));
+    table.keys.push(854);
+    table.values.push(ms_lit(""));
+    table.keys.push(855);
+    table.values.push(ms_lit(""));
+    table.keys.push(856);
+    table.values.push(ms_lit(""));
+    table.keys.push(857);
+    table.values.push(ms_lit(""));
+    table.keys.push(858);
+    table.values.push(ms_lit(""));
+    table.keys.push(859);
+    table.values.push(ms_lit(""));
+    table.keys.push(860);
+    table.values.push(ms_lit(""));
+    table.keys.push(861);
+    table.values.push(ms_lit(""));
+    table.keys.push(862);
+    table.values.push(ms_lit(""));
+    table.keys.push(863);
+    table.values.push(ms_lit(""));
+    table.keys.push(864);
+    table.values.push(ms_lit(""));
+    table.keys.push(865);
+    table.values.push(ms_lit(""));
+    table.keys.push(866);
+    table.values.push(ms_lit(""));
+    table.keys.push(867);
+    table.values.push(ms_lit(""));
+    table.keys.push(868);
+    table.values.push(ms_lit(""));
+    table.keys.push(869);
+    table.values.push(ms_lit(""));
+    table.keys.push(870);
+    table.values.push(ms_lit(""));
+    table.keys.push(871);
+    table.values.push(ms_lit(""));
+    table.keys.push(872);
+    table.values.push(ms_lit(""));
+    table.keys.push(873);
+    table.values.push(ms_lit(""));
+    table.keys.push(874);
+    table.values.push(ms_lit(""));
+    table.keys.push(875);
+    table.values.push(ms_lit(""));
+    return table;
+}
+
+fn ms_accent_chunk_15(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(876);
+    table.values.push(ms_lit(""));
+    table.keys.push(877);
+    table.values.push(ms_lit(""));
+    table.keys.push(878);
+    table.values.push(ms_lit(""));
+    table.keys.push(879);
+    table.values.push(ms_lit(""));
+    table.keys.push(7680);
+    table.values.push(ms_lit("A"));
+    table.keys.push(7681);
+    table.values.push(ms_lit("a"));
+    table.keys.push(7682);
+    table.values.push(ms_lit("B"));
+    table.keys.push(7683);
+    table.values.push(ms_lit("b"));
+    table.keys.push(7684);
+    table.values.push(ms_lit("B"));
+    table.keys.push(7685);
+    table.values.push(ms_lit("b"));
+    table.keys.push(7686);
+    table.values.push(ms_lit("B"));
+    table.keys.push(7687);
+    table.values.push(ms_lit("b"));
+    table.keys.push(7688);
+    table.values.push(ms_lit("C"));
+    table.keys.push(7689);
+    table.values.push(ms_lit("c"));
+    table.keys.push(7690);
+    table.values.push(ms_lit("D"));
+    table.keys.push(7691);
+    table.values.push(ms_lit("d"));
+    table.keys.push(7692);
+    table.values.push(ms_lit("D"));
+    table.keys.push(7693);
+    table.values.push(ms_lit("d"));
+    table.keys.push(7694);
+    table.values.push(ms_lit("D"));
+    table.keys.push(7695);
+    table.values.push(ms_lit("d"));
+    table.keys.push(7696);
+    table.values.push(ms_lit("D"));
+    table.keys.push(7697);
+    table.values.push(ms_lit("d"));
+    table.keys.push(7698);
+    table.values.push(ms_lit("D"));
+    table.keys.push(7699);
+    table.values.push(ms_lit("d"));
+    return table;
+}
+
+fn ms_accent_chunk_16(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(7700);
+    table.values.push(ms_lit("E"));
+    table.keys.push(7701);
+    table.values.push(ms_lit("e"));
+    table.keys.push(7702);
+    table.values.push(ms_lit("E"));
+    table.keys.push(7703);
+    table.values.push(ms_lit("e"));
+    table.keys.push(7704);
+    table.values.push(ms_lit("E"));
+    table.keys.push(7705);
+    table.values.push(ms_lit("e"));
+    table.keys.push(7706);
+    table.values.push(ms_lit("E"));
+    table.keys.push(7707);
+    table.values.push(ms_lit("e"));
+    table.keys.push(7708);
+    table.values.push(ms_lit("E"));
+    table.keys.push(7709);
+    table.values.push(ms_lit("e"));
+    table.keys.push(7710);
+    table.values.push(ms_lit("F"));
+    table.keys.push(7711);
+    table.values.push(ms_lit("f"));
+    table.keys.push(7712);
+    table.values.push(ms_lit("G"));
+    table.keys.push(7713);
+    table.values.push(ms_lit("g"));
+    table.keys.push(7714);
+    table.values.push(ms_lit("H"));
+    table.keys.push(7715);
+    table.values.push(ms_lit("h"));
+    table.keys.push(7716);
+    table.values.push(ms_lit("H"));
+    table.keys.push(7717);
+    table.values.push(ms_lit("h"));
+    table.keys.push(7718);
+    table.values.push(ms_lit("H"));
+    table.keys.push(7719);
+    table.values.push(ms_lit("h"));
+    table.keys.push(7720);
+    table.values.push(ms_lit("H"));
+    table.keys.push(7721);
+    table.values.push(ms_lit("h"));
+    table.keys.push(7722);
+    table.values.push(ms_lit("H"));
+    table.keys.push(7723);
+    table.values.push(ms_lit("h"));
+    return table;
+}
+
+fn ms_accent_chunk_17(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(7724);
+    table.values.push(ms_lit("I"));
+    table.keys.push(7725);
+    table.values.push(ms_lit("i"));
+    table.keys.push(7726);
+    table.values.push(ms_lit("I"));
+    table.keys.push(7727);
+    table.values.push(ms_lit("i"));
+    table.keys.push(7728);
+    table.values.push(ms_lit("K"));
+    table.keys.push(7729);
+    table.values.push(ms_lit("k"));
+    table.keys.push(7730);
+    table.values.push(ms_lit("K"));
+    table.keys.push(7731);
+    table.values.push(ms_lit("k"));
+    table.keys.push(7732);
+    table.values.push(ms_lit("K"));
+    table.keys.push(7733);
+    table.values.push(ms_lit("k"));
+    table.keys.push(7734);
+    table.values.push(ms_lit("L"));
+    table.keys.push(7735);
+    table.values.push(ms_lit("l"));
+    table.keys.push(7736);
+    table.values.push(ms_lit("L"));
+    table.keys.push(7737);
+    table.values.push(ms_lit("l"));
+    table.keys.push(7738);
+    table.values.push(ms_lit("L"));
+    table.keys.push(7739);
+    table.values.push(ms_lit("l"));
+    table.keys.push(7740);
+    table.values.push(ms_lit("L"));
+    table.keys.push(7741);
+    table.values.push(ms_lit("l"));
+    table.keys.push(7742);
+    table.values.push(ms_lit("M"));
+    table.keys.push(7743);
+    table.values.push(ms_lit("m"));
+    table.keys.push(7744);
+    table.values.push(ms_lit("M"));
+    table.keys.push(7745);
+    table.values.push(ms_lit("m"));
+    table.keys.push(7746);
+    table.values.push(ms_lit("M"));
+    table.keys.push(7747);
+    table.values.push(ms_lit("m"));
+    return table;
+}
+
+fn ms_accent_chunk_18(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(7748);
+    table.values.push(ms_lit("N"));
+    table.keys.push(7749);
+    table.values.push(ms_lit("n"));
+    table.keys.push(7750);
+    table.values.push(ms_lit("N"));
+    table.keys.push(7751);
+    table.values.push(ms_lit("n"));
+    table.keys.push(7752);
+    table.values.push(ms_lit("N"));
+    table.keys.push(7753);
+    table.values.push(ms_lit("n"));
+    table.keys.push(7754);
+    table.values.push(ms_lit("N"));
+    table.keys.push(7755);
+    table.values.push(ms_lit("n"));
+    table.keys.push(7756);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7757);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7758);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7759);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7760);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7761);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7762);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7763);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7764);
+    table.values.push(ms_lit("P"));
+    table.keys.push(7765);
+    table.values.push(ms_lit("p"));
+    table.keys.push(7766);
+    table.values.push(ms_lit("P"));
+    table.keys.push(7767);
+    table.values.push(ms_lit("p"));
+    table.keys.push(7768);
+    table.values.push(ms_lit("R"));
+    table.keys.push(7769);
+    table.values.push(ms_lit("r"));
+    table.keys.push(7770);
+    table.values.push(ms_lit("R"));
+    table.keys.push(7771);
+    table.values.push(ms_lit("r"));
+    return table;
+}
+
+fn ms_accent_chunk_19(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(7772);
+    table.values.push(ms_lit("R"));
+    table.keys.push(7773);
+    table.values.push(ms_lit("r"));
+    table.keys.push(7774);
+    table.values.push(ms_lit("R"));
+    table.keys.push(7775);
+    table.values.push(ms_lit("r"));
+    table.keys.push(7776);
+    table.values.push(ms_lit("S"));
+    table.keys.push(7777);
+    table.values.push(ms_lit("s"));
+    table.keys.push(7778);
+    table.values.push(ms_lit("S"));
+    table.keys.push(7779);
+    table.values.push(ms_lit("s"));
+    table.keys.push(7780);
+    table.values.push(ms_lit("S"));
+    table.keys.push(7781);
+    table.values.push(ms_lit("s"));
+    table.keys.push(7782);
+    table.values.push(ms_lit("S"));
+    table.keys.push(7783);
+    table.values.push(ms_lit("s"));
+    table.keys.push(7784);
+    table.values.push(ms_lit("S"));
+    table.keys.push(7785);
+    table.values.push(ms_lit("s"));
+    table.keys.push(7786);
+    table.values.push(ms_lit("T"));
+    table.keys.push(7787);
+    table.values.push(ms_lit("t"));
+    table.keys.push(7788);
+    table.values.push(ms_lit("T"));
+    table.keys.push(7789);
+    table.values.push(ms_lit("t"));
+    table.keys.push(7790);
+    table.values.push(ms_lit("T"));
+    table.keys.push(7791);
+    table.values.push(ms_lit("t"));
+    table.keys.push(7792);
+    table.values.push(ms_lit("T"));
+    table.keys.push(7793);
+    table.values.push(ms_lit("t"));
+    table.keys.push(7794);
+    table.values.push(ms_lit("U"));
+    table.keys.push(7795);
+    table.values.push(ms_lit("u"));
+    return table;
+}
+
+fn ms_accent_chunk_20(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(7796);
+    table.values.push(ms_lit("U"));
+    table.keys.push(7797);
+    table.values.push(ms_lit("u"));
+    table.keys.push(7798);
+    table.values.push(ms_lit("U"));
+    table.keys.push(7799);
+    table.values.push(ms_lit("u"));
+    table.keys.push(7800);
+    table.values.push(ms_lit("U"));
+    table.keys.push(7801);
+    table.values.push(ms_lit("u"));
+    table.keys.push(7802);
+    table.values.push(ms_lit("U"));
+    table.keys.push(7803);
+    table.values.push(ms_lit("u"));
+    table.keys.push(7804);
+    table.values.push(ms_lit("V"));
+    table.keys.push(7805);
+    table.values.push(ms_lit("v"));
+    table.keys.push(7806);
+    table.values.push(ms_lit("V"));
+    table.keys.push(7807);
+    table.values.push(ms_lit("v"));
+    table.keys.push(7808);
+    table.values.push(ms_lit("W"));
+    table.keys.push(7809);
+    table.values.push(ms_lit("w"));
+    table.keys.push(7810);
+    table.values.push(ms_lit("W"));
+    table.keys.push(7811);
+    table.values.push(ms_lit("w"));
+    table.keys.push(7812);
+    table.values.push(ms_lit("W"));
+    table.keys.push(7813);
+    table.values.push(ms_lit("w"));
+    table.keys.push(7814);
+    table.values.push(ms_lit("W"));
+    table.keys.push(7815);
+    table.values.push(ms_lit("w"));
+    table.keys.push(7816);
+    table.values.push(ms_lit("W"));
+    table.keys.push(7817);
+    table.values.push(ms_lit("w"));
+    table.keys.push(7818);
+    table.values.push(ms_lit("X"));
+    table.keys.push(7819);
+    table.values.push(ms_lit("x"));
+    return table;
+}
+
+fn ms_accent_chunk_21(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(7820);
+    table.values.push(ms_lit("X"));
+    table.keys.push(7821);
+    table.values.push(ms_lit("x"));
+    table.keys.push(7822);
+    table.values.push(ms_lit("Y"));
+    table.keys.push(7823);
+    table.values.push(ms_lit("y"));
+    table.keys.push(7824);
+    table.values.push(ms_lit("Z"));
+    table.keys.push(7825);
+    table.values.push(ms_lit("z"));
+    table.keys.push(7826);
+    table.values.push(ms_lit("Z"));
+    table.keys.push(7827);
+    table.values.push(ms_lit("z"));
+    table.keys.push(7828);
+    table.values.push(ms_lit("Z"));
+    table.keys.push(7829);
+    table.values.push(ms_lit("z"));
+    table.keys.push(7830);
+    table.values.push(ms_lit("h"));
+    table.keys.push(7831);
+    table.values.push(ms_lit("t"));
+    table.keys.push(7832);
+    table.values.push(ms_lit("w"));
+    table.keys.push(7833);
+    table.values.push(ms_lit("y"));
+    table.keys.push(7835);
+    table.values.push(ms_lit("ſ"));
+    table.keys.push(7840);
+    table.values.push(ms_lit("A"));
+    table.keys.push(7841);
+    table.values.push(ms_lit("a"));
+    table.keys.push(7842);
+    table.values.push(ms_lit("A"));
+    table.keys.push(7843);
+    table.values.push(ms_lit("a"));
+    table.keys.push(7844);
+    table.values.push(ms_lit("A"));
+    table.keys.push(7845);
+    table.values.push(ms_lit("a"));
+    table.keys.push(7846);
+    table.values.push(ms_lit("A"));
+    table.keys.push(7847);
+    table.values.push(ms_lit("a"));
+    table.keys.push(7848);
+    table.values.push(ms_lit("A"));
+    return table;
+}
+
+fn ms_accent_chunk_22(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(7849);
+    table.values.push(ms_lit("a"));
+    table.keys.push(7850);
+    table.values.push(ms_lit("A"));
+    table.keys.push(7851);
+    table.values.push(ms_lit("a"));
+    table.keys.push(7852);
+    table.values.push(ms_lit("A"));
+    table.keys.push(7853);
+    table.values.push(ms_lit("a"));
+    table.keys.push(7854);
+    table.values.push(ms_lit("A"));
+    table.keys.push(7855);
+    table.values.push(ms_lit("a"));
+    table.keys.push(7856);
+    table.values.push(ms_lit("A"));
+    table.keys.push(7857);
+    table.values.push(ms_lit("a"));
+    table.keys.push(7858);
+    table.values.push(ms_lit("A"));
+    table.keys.push(7859);
+    table.values.push(ms_lit("a"));
+    table.keys.push(7860);
+    table.values.push(ms_lit("A"));
+    table.keys.push(7861);
+    table.values.push(ms_lit("a"));
+    table.keys.push(7862);
+    table.values.push(ms_lit("A"));
+    table.keys.push(7863);
+    table.values.push(ms_lit("a"));
+    table.keys.push(7864);
+    table.values.push(ms_lit("E"));
+    table.keys.push(7865);
+    table.values.push(ms_lit("e"));
+    table.keys.push(7866);
+    table.values.push(ms_lit("E"));
+    table.keys.push(7867);
+    table.values.push(ms_lit("e"));
+    table.keys.push(7868);
+    table.values.push(ms_lit("E"));
+    table.keys.push(7869);
+    table.values.push(ms_lit("e"));
+    table.keys.push(7870);
+    table.values.push(ms_lit("E"));
+    table.keys.push(7871);
+    table.values.push(ms_lit("e"));
+    table.keys.push(7872);
+    table.values.push(ms_lit("E"));
+    return table;
+}
+
+fn ms_accent_chunk_23(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(7873);
+    table.values.push(ms_lit("e"));
+    table.keys.push(7874);
+    table.values.push(ms_lit("E"));
+    table.keys.push(7875);
+    table.values.push(ms_lit("e"));
+    table.keys.push(7876);
+    table.values.push(ms_lit("E"));
+    table.keys.push(7877);
+    table.values.push(ms_lit("e"));
+    table.keys.push(7878);
+    table.values.push(ms_lit("E"));
+    table.keys.push(7879);
+    table.values.push(ms_lit("e"));
+    table.keys.push(7880);
+    table.values.push(ms_lit("I"));
+    table.keys.push(7881);
+    table.values.push(ms_lit("i"));
+    table.keys.push(7882);
+    table.values.push(ms_lit("I"));
+    table.keys.push(7883);
+    table.values.push(ms_lit("i"));
+    table.keys.push(7884);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7885);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7886);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7887);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7888);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7889);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7890);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7891);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7892);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7893);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7894);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7895);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7896);
+    table.values.push(ms_lit("O"));
+    return table;
+}
+
+fn ms_accent_chunk_24(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(7897);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7898);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7899);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7900);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7901);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7902);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7903);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7904);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7905);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7906);
+    table.values.push(ms_lit("O"));
+    table.keys.push(7907);
+    table.values.push(ms_lit("o"));
+    table.keys.push(7908);
+    table.values.push(ms_lit("U"));
+    table.keys.push(7909);
+    table.values.push(ms_lit("u"));
+    table.keys.push(7910);
+    table.values.push(ms_lit("U"));
+    table.keys.push(7911);
+    table.values.push(ms_lit("u"));
+    table.keys.push(7912);
+    table.values.push(ms_lit("U"));
+    table.keys.push(7913);
+    table.values.push(ms_lit("u"));
+    table.keys.push(7914);
+    table.values.push(ms_lit("U"));
+    table.keys.push(7915);
+    table.values.push(ms_lit("u"));
+    table.keys.push(7916);
+    table.values.push(ms_lit("U"));
+    table.keys.push(7917);
+    table.values.push(ms_lit("u"));
+    table.keys.push(7918);
+    table.values.push(ms_lit("U"));
+    table.keys.push(7919);
+    table.values.push(ms_lit("u"));
+    table.keys.push(7920);
+    table.values.push(ms_lit("U"));
+    return table;
+}
+
+fn ms_accent_chunk_25(table: MsAccentTable) -> MsAccentTable {
+    table.keys.push(7921);
+    table.values.push(ms_lit("u"));
+    table.keys.push(7922);
+    table.values.push(ms_lit("Y"));
+    table.keys.push(7923);
+    table.values.push(ms_lit("y"));
+    table.keys.push(7924);
+    table.values.push(ms_lit("Y"));
+    table.keys.push(7925);
+    table.values.push(ms_lit("y"));
+    table.keys.push(7926);
+    table.values.push(ms_lit("Y"));
+    table.keys.push(7927);
+    table.values.push(ms_lit("y"));
+    table.keys.push(7928);
+    table.values.push(ms_lit("Y"));
+    table.keys.push(7929);
+    table.values.push(ms_lit("y"));
+    table.keys.push(8490);
+    table.values.push(ms_lit("K"));
+    table.keys.push(8491);
+    table.values.push(ms_lit("A"));
+    return table;
+}
+
+fn ms_accent_table() -> MsAccentTable {
+    let table: MsAccentTable = MsAccentTable { keys: Vec::new(), values: Vec::new() };
+    table = ms_accent_chunk_0(table);
+    table = ms_accent_chunk_1(table);
+    table = ms_accent_chunk_2(table);
+    table = ms_accent_chunk_3(table);
+    table = ms_accent_chunk_4(table);
+    table = ms_accent_chunk_5(table);
+    table = ms_accent_chunk_6(table);
+    table = ms_accent_chunk_7(table);
+    table = ms_accent_chunk_8(table);
+    table = ms_accent_chunk_9(table);
+    table = ms_accent_chunk_10(table);
+    table = ms_accent_chunk_11(table);
+    table = ms_accent_chunk_12(table);
+    table = ms_accent_chunk_13(table);
+    table = ms_accent_chunk_14(table);
+    table = ms_accent_chunk_15(table);
+    table = ms_accent_chunk_16(table);
+    table = ms_accent_chunk_17(table);
+    table = ms_accent_chunk_18(table);
+    table = ms_accent_chunk_19(table);
+    table = ms_accent_chunk_20(table);
+    table = ms_accent_chunk_21(table);
+    table = ms_accent_chunk_22(table);
+    table = ms_accent_chunk_23(table);
+    table = ms_accent_chunk_24(table);
+    table = ms_accent_chunk_25(table);
+    return table;
+}
+
+// Fuzzy.go with keys = [value; display; description] and
+// score_fn = combined (threshold 0, no limit), returning
+// matching indexes best-first; Fuzzy.single_score.
+struct MsFzScore {
+    has: bool,
+    bits: u64,
+}
+
+fn ms_fz_single_score(search: Str, target: Str) -> MsFzScore {
+    if ms_len(search) == 0 || ms_len(target) == 0 {
+        return MsFzScore { has: false, bits: 0 };
+    };
+    let table: MsAccentTable = ms_accent_table();
+    let prepared_search: MsFzSearch = ms_fz_prepare_search(&table, search);
+    let partial: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(prepared_search.spaces) {
+        partial.push(ms_fz_neg_bits());
+        i = i + 1;
+    }
+    let prepared: MsFzPrepared = ms_fz_prepare(&table, target);
+    let out: MsFzSpacesOut =
+        ms_fz_algorithm(&prepared_search, &prepared, false, partial);
+    if !out.found { return MsFzScore { has: false, bits: 0 }; };
+    return MsFzScore {
+        has: true,
+        bits: ms_fz_bits(ms_fz_normalize(ms_fz_from_bits(out.score_bits))),
+    };
+}
+
+fn ms_fz_go_candidates(search_text: Str,
+                       items: &Vec<MsMentionCandidate>) -> Vec<i64> {
+    if ms_len(search_text) == 0 { return Vec::new(); };
+    let table: MsAccentTable = ms_accent_table();
+    let search: MsFzSearch = ms_fz_prepare_search(&table, search_text);
+    let heap: MsFzHeap = ms_fz_heap_create();
+    let partial: Vec<u64> = Vec::new();
+    let s: i64 = 0;
+    while s < len(search.spaces) {
+        partial.push(ms_fz_neg_bits());
+        s = s + 1;
+    }
+    let index: i64 = 0;
+    while index < len(items) {
+        let item: MsMentionCandidate = ms_clone_candidate(&items[index]);
+        // keys target = [Some value; Some display; description];
+        // empty/missing keys match nothing.
+        let keys: Vec<MsFzKeyOut> = Vec::new();
+        keys.push(ms_fz_prepare_key(&table, Some(item.value)));
+        keys.push(ms_fz_prepare_key(&table, Some(item.display)));
+        keys.push(ms_fz_prepare_key(&table, item.description));
+        let bitflags: i64 = 0;
+        let k: i64 = 0;
+        while k < len(keys) {
+            if keys[k].has { bitflags = bitflags | keys[k].prepared.bitflags; };
+            k = k + 1;
+        }
+        if (search.bitflags & bitflags) == search.bitflags {
+            let best: Vec<u64> = Vec::new();
+            s = 0;
+            while s < len(search.spaces) {
+                best.push(ms_fz_neg_bits());
+                s = s + 1;
+            }
+            let results: Vec<u64> = Vec::new();
+            results.push(ms_fz_neg_bits());
+            results.push(ms_fz_neg_bits());
+            results.push(ms_fz_neg_bits());
+            k = 0;
+            while k < len(keys) {
+                if keys[k].has {
+                    let out: MsFzSpacesOut = ms_fz_algorithm(
+                        &search, &keys[k].prepared,
+                        search.contains_space, partial);
+                    partial = out.partial;
+                    if out.found {
+                        results[k] = out.score_bits;
+                        if search.contains_space {
+                            let i: i64 = 0;
+                            while i < len(best) {
+                                let p: f64 = ms_fz_from_bits(partial[i]);
+                                let b: f64 = ms_fz_from_bits(best[i]);
+                                if p > -1000.0
+                                    && b > ms_fz_from_bits(ms_fz_neg_bits()) {
+                                    let tmp: f64 = (b + p) / 4.0;
+                                    if tmp > b {
+                                        best[i] = ms_fz_bits(tmp);
+                                        b = tmp;
+                                    };
+                                };
+                                if p > b { best[i] = partial[i]; };
+                                i = i + 1;
+                            }
+                        };
+                    };
+                };
+                k = k + 1;
+            }
+            let matched: bool = false;
+            if search.contains_space {
+                matched = true;
+                let i: i64 = 0;
+                while i < len(best) {
+                    if best[i] == ms_fz_neg_bits() { matched = false; };
+                    i = i + 1;
+                }
+            } else {
+                let i: i64 = 0;
+                while i < len(results) {
+                    if results[i] != ms_fz_neg_bits() { matched = true; };
+                    i = i + 1;
+                }
+            };
+            if matched {
+                let combined: f64 = ms_fz_from_bits(ms_fz_neg_bits());
+                if search.contains_space {
+                    combined = 0.0;
+                    let i: i64 = 0;
+                    while i < len(best) {
+                        combined = combined + ms_fz_from_bits(best[i]);
+                        i = i + 1;
+                    }
+                } else {
+                    let i: i64 = 0;
+                    while i < len(results) {
+                        let result: f64 = ms_fz_from_bits(results[i]);
+                        let bonus: f64 = combined;
+                        if result > -1000.0
+                            && combined > ms_fz_from_bits(ms_fz_neg_bits()) {
+                            let candidate: f64 = (combined + result) / 4.0;
+                            if candidate > combined { bonus = candidate; };
+                        };
+                        if result > bonus { combined = result; }
+                        else { combined = bonus; };
+                        i = i + 1;
+                    }
+                };
+                let total: f64 = ms_fz_normalize(combined);
+                if total != 0.0 && !ms_fz_is_nan(total) {
+                    let denormalized: f64 = ms_fz_denormalize(total);
+                    if denormalized >= ms_fz_denormalize(0.0) {
+                        heap = ms_fz_heap_add(heap, denormalized, index);
+                    };
+                };
+            };
+        };
+        index = index + 1;
+    }
+    let out: Vec<i64> = Vec::new();
+    let slot: i64 = 0;
+    while slot < heap.len { out.push(0); slot = slot + 1; }
+    slot = len(out) - 1;
+    while slot >= 0 {
+        let polled: MsFzPollOut = ms_fz_heap_poll(heap);
+        heap = polled.heap;
+        if polled.found { out[slot] = polled.index; };
+        slot = slot - 1;
+    }
+    return out;
+}
+
+struct MsFzKeyOut {
+    has: bool,
+    prepared: MsFzPrepared,
+}
+
+fn ms_fz_prepare_key(table: &MsAccentTable, key: Option<Str>) -> MsFzKeyOut {
+    match key {
+        Some(k) => {
+            if ms_len(k) != 0 {
+                return MsFzKeyOut {
+                    has: true, prepared: ms_fz_prepare(table, k),
+                };
+            };
+        },
+        None => {}
+    }
+    return MsFzKeyOut {
+        has: false,
+        prepared: MsFzPrepared {
+            lower: Vec::new(), bitflags: 0, next: Vec::new(),
+        },
+    };
+}

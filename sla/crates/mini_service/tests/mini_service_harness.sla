@@ -1,0 +1,2197 @@
+// Differential harness for mini_service: mirrors
+// oracle_mini_service.ml case for case.
+@import "../src/mini_service.sla";
+
+fn h_s(s: string) -> Str { return ms_s(s); }
+fn h_bool(b: bool) -> Str { if b { return h_s("1"); }; return h_s("0"); }
+fn h_int(v: i64) -> Str { return ms_int_str(v); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < ms_len(s) {
+        let c: i64 = ms_byte(s, i);
+        if c == 92 { out = str_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, h_s("\\n")); }
+        else if c == 13 { out = str_cat(out, h_s("\\r")); }
+        else if c == 9 { out = str_cat(out, h_s("\\t")); }
+        else if c == 27 { out = str_cat(out, h_s("\\e")); }
+        else { out = str_cat(out, ms_byte_str(c)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_opt(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { h_esc(s) },
+        None => { h_s("-") }
+    };
+}
+
+fn h_strs(xs: &Vec<Str>) -> Str {
+    let out: Str = h_s("[");
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { out = str_cat(out, h_s(",")); };
+        out = str_cat(out, h_esc(xs[i]));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_model_opt(v: Option<ModelRef>) -> Str {
+    return match v {
+        Some(r) => {
+            let out: Str = str_cat(
+                str_cat(h_esc(r.provider_id), h_s("/")), h_esc(r.model_id));
+            match r.variant {
+                Some(x) => { out = str_cat(str_cat(out, h_s("#")), h_esc(x)); },
+                None => {}
+            }
+            out
+        },
+        None => { h_s("-") }
+    };
+}
+
+fn h_color(c: TtColor) -> Str {
+    let out: Str = h_int(c.r);
+    out = str_cat(str_cat(out, h_s(",")), h_int(c.g));
+    out = str_cat(str_cat(out, h_s(",")), h_int(c.b));
+    out = str_cat(str_cat(out, h_s(",")), h_int(c.a));
+    return out;
+}
+
+fn h_take_last_cases() {
+    str_println(h_s("== take_last/trim/lower =="));
+    let limits: Vec<i64> = Vec::new();
+    limits.push(0); limits.push(0); limits.push(1); limits.push(2);
+    limits.push(5); limits.push(0 - 1); limits.push(2);
+    let i: i64 = 0;
+    while i < len(limits) {
+        let xs: Vec<Str> = Vec::new();
+        if i == 1 { xs.push(h_s("a")); };
+        if i >= 2 && i <= 5 { xs.push(h_s("a")); xs.push(h_s("b")); };
+        if i == 6 {
+            xs.push(h_s("a")); xs.push(h_s("b"));
+            xs.push(h_s("c")); xs.push(h_s("d"));
+        };
+        let out: Str = str_cat(h_s("take_last "), h_int(limits[i]));
+        out = str_cat(str_cat(out, h_s(" ")), h_strs(&xs));
+        let taken: Vec<Str> = ms_take_last_strs(limits[i], &xs);
+        out = str_cat(str_cat(out, h_s(" = ")), h_strs(&taken));
+        str_println(out);
+        i = i + 1;
+    }
+    let texts: Vec<Str> = Vec::new();
+    texts.push(h_s(""));
+    texts.push(h_s("  x  "));
+    let ff: Vec<u8> = Vec::new();
+    ff.push(9); ff.push(10); ff.push(13); ff.push(12); ff.push(121);
+    ff.push(12); ff.push(32);
+    texts.push(str_from_vec(ff));
+    texts.push(h_s("AbC xYz"));
+    texts.push(h_s("no-trim"));
+    i = 0;
+    while i < len(texts) {
+        let out: Str = str_cat(h_s("trim "), h_esc(texts[i]));
+        out = str_cat(str_cat(out, h_s(" = ")), h_esc(ms_trim(texts[i])));
+        out = str_cat(str_cat(out, h_s(" lower = ")), h_esc(ms_lower(texts[i])));
+        str_println(out);
+        i = i + 1;
+    }
+}
+
+fn h_sessions() -> Vec<MsSessionInfo> {
+    let out: Vec<MsSessionInfo> = Vec::new();
+    out.push(MsSessionInfo {
+        id: h_s("s1"), title: Some(h_s("First")), directory: h_s("/a"),
+        parent_id: None, archived: false, agent: Some(h_s("build")),
+        model: Some(model_ref_make(h_s("p1"), h_s("m1"), Some(h_s("v1")))),
+        time_updated: 100,
+    });
+    out.push(MsSessionInfo {
+        id: h_s("s2"), title: None, directory: h_s("/a"),
+        parent_id: None, archived: false, agent: None, model: None,
+        time_updated: 300,
+    });
+    out.push(MsSessionInfo {
+        id: h_s("s3"), title: None, directory: h_s("/a"),
+        parent_id: Some(h_s("s1")), archived: false, agent: None,
+        model: None, time_updated: 400,
+    });
+    out.push(MsSessionInfo {
+        id: h_s("s4"), title: None, directory: h_s("/a"),
+        parent_id: None, archived: true, agent: None, model: None,
+        time_updated: 500,
+    });
+    h_sessions_b(&out);
+    return out;
+}
+
+fn h_sessions_b(out: &Vec<MsSessionInfo>) {
+    out.push(MsSessionInfo {
+        id: h_s("s5"), title: None, directory: h_s("/b"),
+        parent_id: None, archived: false, agent: None, model: None,
+        time_updated: 600,
+    });
+    out.push(MsSessionInfo {
+        id: h_s("s6"), title: Some(h_s("Six")), directory: h_s("/a"),
+        parent_id: None, archived: false, agent: None, model: None,
+        time_updated: 300,
+    });
+    out.push(MsSessionInfo {
+        id: h_s("s7"), title: None, directory: h_s("/a"),
+        parent_id: None, archived: false, agent: None,
+        model: Some(model_ref_make(h_s("p2"), h_s("m2"), None)),
+        time_updated: 200,
+    });
+}
+
+fn h_show_target(label: string, r: Result<MsTarget, Str>) {
+    let label_str: Str = h_s(label);
+    match r {
+        Err(e) => {
+            str_println(str_cat(
+                str_cat(h_s("target "), label_str),
+                str_cat(h_s(" error "), h_esc(e))));
+        },
+        Ok(t) => {
+            let out: Str = str_cat(h_s("target "), label_str);
+            out = str_cat(str_cat(out, h_s(" sid=")), h_opt(t.session_id));
+            out = str_cat(str_cat(out, h_s(" create=")), h_opt(t.create_id));
+            out = str_cat(str_cat(out, h_s(" fork=")), h_opt(t.fork_from));
+            out = str_cat(str_cat(out, h_s(" resume=")), h_bool(t.resume));
+            out = str_cat(str_cat(out, h_s(" dir=")), h_esc(t.directory));
+            out = str_cat(str_cat(out, h_s(" model=")), h_model_opt(t.model));
+            out = str_cat(str_cat(out, h_s(" agent=")), h_opt(t.agent));
+            out = str_cat(str_cat(out, h_s(" title=")), h_opt(t.title));
+            str_println(out);
+        }
+    }
+}
+
+fn h_target_cases() {
+    str_println(h_s("== resolve_target =="));
+    let sessions: Vec<MsSessionInfo> = h_sessions();
+    let req: ModelRef = model_ref_make(h_s("px"), h_s("mx"), Some(h_s("vx")));
+    h_show_target("plain", ms_resolve_target(&sessions, h_s("/a"), false, None, false, None, None));
+    h_show_target("plain-model-agent", ms_resolve_target(&sessions, h_s("/a"), false, None, false, Some(req), Some(h_s("plan"))));
+    h_show_target("continue", ms_resolve_target(&sessions, h_s("/a"), true, None, false, None, None));
+    h_show_target("continue-b", ms_resolve_target(&sessions, h_s("/b"), true, None, false, None, None));
+    h_show_target("continue-none", ms_resolve_target(&sessions, h_s("/zzz"), true, None, false, None, None));
+    let empty: Vec<MsSessionInfo> = Vec::new();
+    h_show_target("continue-empty", ms_resolve_target(&empty, h_s("/a"), true, None, false, None, None));
+    h_show_target("continue-fork", ms_resolve_target(&sessions, h_s("/a"), true, None, true, None, None));
+    h_show_target("continue-override", ms_resolve_target(&sessions, h_s("/a"), true, None, false, Some(req), Some(h_s("plan"))));
+    h_show_target("by-id", ms_resolve_target(&sessions, h_s("/x"), false, Some(h_s("s1")), false, None, None));
+    h_show_target("by-id-fork", ms_resolve_target(&sessions, h_s("/x"), false, Some(h_s("s1")), true, None, None));
+    h_show_target("by-id-override", ms_resolve_target(&sessions, h_s("/x"), false, Some(h_s("s7")), false, Some(req), Some(h_s("plan"))));
+    h_show_target("by-id-child", ms_resolve_target(&sessions, h_s("/x"), false, Some(h_s("s3")), false, None, None));
+    h_show_target("missing", ms_resolve_target(&sessions, h_s("/x"), false, Some(h_s("nope")), false, None, None));
+    h_show_target("missing-fork", ms_resolve_target(&sessions, h_s("/x"), false, Some(h_s("nope")), true, None, None));
+    h_show_target("missing-model", ms_resolve_target(&sessions, h_s("/x"), false, Some(h_s("nope")), false, Some(req), Some(h_s("plan"))));
+}
+
+fn h_kind_str(kind: MsEntryKind) -> Str {
+    return match kind {
+        MsEntryKind::User => { h_s("user") },
+        MsEntryKind::Assistant => { h_s("assistant") },
+        MsEntryKind::Reasoning => { h_s("reasoning") },
+        MsEntryKind::Tool => { h_s("tool") },
+        MsEntryKind::System => { h_s("system") },
+        MsEntryKind::ErrorEntry => { h_s("error") },
+        MsEntryKind::Summary => { h_s("summary") }
+    };
+}
+
+fn h_replay_entries(tag: i64) -> Vec<MsEntry> {
+    let out: Vec<MsEntry> = Vec::new();
+    if tag == 0 {
+        out.push(MsEntry { kind: MsEntryKind::User, text: h_s("u1") });
+        out.push(MsEntry { kind: MsEntryKind::Assistant, text: h_s("a1") });
+    };
+    if tag == 2 {
+        out.push(MsEntry { kind: MsEntryKind::Tool, text: h_s("t") });
+        out.push(MsEntry { kind: MsEntryKind::ErrorEntry, text: h_s("e") });
+        out.push(MsEntry { kind: MsEntryKind::Summary, text: h_s("s") });
+        out.push(MsEntry { kind: MsEntryKind::Reasoning, text: h_s("r") });
+        out.push(MsEntry { kind: MsEntryKind::System, text: h_s("sys") });
+    };
+    return out;
+}
+
+fn h_replay_history(tag: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if tag == 0 { out.push(h_s("h1")); out.push(h_s("h2")); };
+    if tag == 2 { out.push(h_s("only")); };
+    return out;
+}
+
+fn h_replay_case(i: i64, tag: i64, count: i64, hist_tag: i64,
+                 model: Option<MsMsgModel>) {
+    let entries: Vec<MsEntry> = h_replay_entries(tag);
+    let history: Vec<Str> = h_replay_history(hist_tag);
+    let data: MsReplayData = ms_replay_data(count, &entries, &history, model);
+    let out: Str = str_cat(h_s("replay "), h_int(i));
+    out = str_cat(str_cat(out, h_s(" first=")), h_bool(data.first));
+    out = str_cat(out, h_s(" entries=["));
+    let j: i64 = 0;
+    while j < len(data.entries) {
+        if j > 0 { out = str_cat(out, h_s(",")); };
+        out = str_cat(out, h_kind_str(data.entries[j].kind));
+        out = str_cat(str_cat(out, h_s(":")), h_esc(data.entries[j].text));
+        j = j + 1;
+    }
+    out = str_cat(str_cat(out, h_s("] history=")), h_strs(&data.history));
+    out = str_cat(str_cat(out, h_s(" model=")), h_model_opt(data.model));
+    out = str_cat(str_cat(out, h_s(" variant=")), h_opt(data.variant));
+    str_println(out);
+}
+
+fn h_replay_cases() {
+    str_println(h_s("== replay_data =="));
+    h_replay_case(0, 0, 0, 0, None);
+    h_replay_case(1, 0, 1, 1, Some(MsMsgModel {
+        id: h_s("m1"), provider_id: h_s("p1"), variant: Some(h_s("v1")),
+    }));
+    h_replay_case(2, 2, 2, 2, Some(MsMsgModel {
+        id: h_s("m2"), provider_id: h_s("p2"), variant: None,
+    }));
+    h_replay_case(3, 1, 0, 2, None);
+    h_replay_case(4, 0, 2, 0, Some(MsMsgModel {
+        id: h_s(""), provider_id: h_s(""), variant: Some(h_s("")),
+    }));
+}
+
+fn h_chip(uri: string) -> MsFileChip {
+    return MsFileChip {
+        uri: h_s(uri), name: Some(h_s("n")), path: None,
+        label: h_s("lab"), start: 1, stop: 5,
+    };
+}
+
+fn h_show_prompt(p: &MsPrompt) -> Str {
+    let out: Str = h_esc(p.text);
+    out = str_cat(str_cat(out, h_s("|shell=")), h_bool(p.shell));
+    out = str_cat(str_cat(out, h_s("|file=")), h_bool(p.has_file));
+    out = str_cat(out, h_s("|files=["));
+    let i: i64 = 0;
+    while i < len(p.files) {
+        if i > 0 { out = str_cat(out, h_s(",")); };
+        out = str_cat(out, h_esc(p.files[i].uri));
+        i = i + 1;
+    }
+    out = str_cat(out, h_s("]|del="));
+    match p.delivery {
+        Some(d) => { out = str_cat(out, ms_delivery_to_string(d)); },
+        None => { out = str_cat(out, h_s("-")); }
+    }
+    out = str_cat(str_cat(out, h_s("|skill=")), h_bool(p.skill_command));
+    out = str_cat(str_cat(out, h_s("|mid=")), h_opt(p.message_id));
+    out = str_cat(out, h_s("|at="));
+    match p.admitted_at {
+        Some(t) => { out = str_cat(out, h_int(t)); },
+        None => { out = str_cat(out, h_s("-")); }
+    }
+    return out;
+}
+
+fn h_decision_str(d: MsSubmitDecision) -> Str {
+    return match d {
+        MsSubmitDecision::Ignore => { h_s("ignore") },
+        MsSubmitDecision::Close => { h_s("close") },
+        MsSubmitDecision::Admit(x) => {
+            str_cat(h_s("admit:"), ms_delivery_to_string(x))
+        },
+        MsSubmitDecision::Enqueue => { h_s("enqueue") }
+    };
+}
+
+fn h_show_queue(label: Str, state: &MsQueueState) {
+    let out: Str = str_cat(h_s("queue "), label);
+    out = str_cat(out, h_s(" active="));
+    match state.active {
+        Some(p) => { out = str_cat(out, h_show_prompt(&p)); },
+        None => { out = str_cat(out, h_s("-")); }
+    }
+    out = str_cat(out, h_s(" queued=["));
+    let i: i64 = 0;
+    while i < len(state.queued) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_show_prompt(&state.queued[i]));
+        i = i + 1;
+    }
+    out = str_cat(str_cat(out, h_s("] closed=")), h_bool(state.closed));
+    str_println(out);
+}
+
+fn h_plain_prompt(text: string) -> MsPrompt {
+    return ms_prompt(h_s(text), false, None, Vec::new(), None, false, None, None);
+}
+
+struct HNamedPrompt {
+    label: Str,
+    prompt: MsPrompt,
+}
+
+fn h_prompts() -> Vec<HNamedPrompt> {
+    let out: Vec<HNamedPrompt> = Vec::new();
+    h_prompts_0(&out);
+    h_prompts_1(&out);
+    h_prompts_2(&out);
+    h_prompts_3(&out);
+    return out;
+}
+
+fn h_prompts_0(out: &Vec<HNamedPrompt>) {
+    h_prompts_0_a(out);
+    h_prompts_0_b(out);
+}
+
+fn h_prompts_0_a(out: &Vec<HNamedPrompt>) {
+    out.push(HNamedPrompt { label: h_s("plain"), prompt: h_plain_prompt("hello") });
+    out.push(HNamedPrompt { label: h_s("empty"), prompt: h_plain_prompt("") });
+    out.push(HNamedPrompt { label: h_s("spaces"), prompt: h_plain_prompt("   ") });
+}
+
+fn h_prompts_0_b(out: &Vec<HNamedPrompt>) {
+    let f1: Vec<MsFileChip> = Vec::new(); f1.push(h_chip("file:///a"));
+    out.push(HNamedPrompt { label: h_s("empty-file"),
+        prompt: ms_prompt(h_s(""), false, None, f1, None, false, None, None) });
+    out.push(HNamedPrompt { label: h_s("empty-hasfile"),
+        prompt: ms_prompt(h_s(""), false, Some(true), Vec::new(), None, false, None, None) });
+}
+
+fn h_prompts_1(out: &Vec<HNamedPrompt>) {
+    let f2: Vec<MsFileChip> = Vec::new(); f2.push(h_chip("f"));
+    out.push(HNamedPrompt { label: h_s("empty-nofile-flag"),
+        prompt: ms_prompt(h_s(""), false, Some(false), f2, None, false, None, None) });
+    out.push(HNamedPrompt { label: h_s("shell"),
+        prompt: ms_prompt(h_s("ls"), true, None, Vec::new(), None, false, None, None) });
+    out.push(HNamedPrompt { label: h_s("shell-empty"),
+        prompt: ms_prompt(h_s(""), true, None, Vec::new(), None, false, None, None) });
+    out.push(HNamedPrompt { label: h_s("shell-exit"),
+        prompt: ms_prompt(h_s("/exit"), true, None, Vec::new(), None, false, None, None) });
+}
+
+fn h_prompts_2(out: &Vec<HNamedPrompt>) {
+    h_prompts_2_a(out);
+    h_prompts_2_b(out);
+}
+
+fn h_prompts_2_a(out: &Vec<HNamedPrompt>) {
+    out.push(HNamedPrompt { label: h_s("exit"), prompt: h_plain_prompt("/exit") });
+    out.push(HNamedPrompt { label: h_s("quit-spaces"), prompt: h_plain_prompt("  /QUIT ") });
+    out.push(HNamedPrompt { label: h_s("colon-q"), prompt: h_plain_prompt(":q") });
+}
+
+fn h_prompts_2_b(out: &Vec<HNamedPrompt>) {
+    out.push(HNamedPrompt { label: h_s("new"), prompt: h_plain_prompt("/new") });
+    out.push(HNamedPrompt { label: h_s("compact"), prompt: h_plain_prompt(" /Compact\t") });
+    out.push(HNamedPrompt { label: h_s("settings"), prompt: h_plain_prompt("/settings") });
+}
+
+fn h_prompts_3(out: &Vec<HNamedPrompt>) {
+    out.push(HNamedPrompt { label: h_s("skill"),
+        prompt: ms_prompt(h_s("/skill x"), false, None, Vec::new(), None, true, None, None) });
+    out.push(HNamedPrompt { label: h_s("steer"),
+        prompt: ms_prompt(h_s("go"), false, None, Vec::new(), Some(MsDelivery::Steer), false, None, None) });
+    out.push(HNamedPrompt { label: h_s("queued-del"),
+        prompt: ms_prompt(h_s("go"), false, None, Vec::new(), Some(MsDelivery::Queue), false, None, None) });
+    let f3: Vec<MsFileChip> = Vec::new();
+    f3.push(h_chip("u1")); f3.push(h_chip("u2"));
+    out.push(HNamedPrompt { label: h_s("full"),
+        prompt: ms_prompt(h_s("with files"), false, None, f3, None, false,
+                          Some(h_s("msg1")), Some(42)) });
+}
+
+struct HNamedQueue {
+    label: Str,
+    state: MsQueueState,
+}
+
+fn h_queue_cases() {
+    str_println(h_s("== queue =="));
+    let out: Str = str_cat(h_s("delivery "),
+                           ms_delivery_to_string(MsDelivery::Queue));
+    out = str_cat(str_cat(out, h_s(" ")),
+                  ms_delivery_to_string(MsDelivery::Steer));
+    out = str_cat(str_cat(out, h_s(" cannot=")),
+                  h_esc(ms_cannot_queue_status()));
+    out = str_cat(str_cat(out, h_s(" undo=")),
+                  h_esc(ms_undo_queued_shell_status()));
+    str_println(out);
+    let prompts: Vec<HNamedPrompt> = h_prompts();
+    let i: i64 = 0;
+    while i < len(prompts) {
+        let p: MsPrompt = ms_clone_prompt(&prompts[i].prompt);
+        let line: Str = str_cat(h_s("prompt "), prompts[i].label);
+        line = str_cat(str_cat(line, h_s(" ")), h_show_prompt(&p));
+        line = str_cat(str_cat(line, h_s(" can_queue=")), h_bool(ms_can_queue(&p)));
+        line = str_cat(str_cat(line, h_s(" drain=")), h_esc(ms_drain_status(&p)));
+        line = str_cat(str_cat(line, h_s(" local=")),
+                       h_bool(ms_is_local_command(p.text)));
+        str_println(line);
+        i = i + 1;
+    }
+    h_queue_decisions(&prompts);
+    h_queue_sequence();
+}
+
+fn h_named_queue(which: i64) -> HNamedQueue {
+    if which == 0 { return h_named_queue_0(); };
+    if which == 1 { return h_named_queue_1(); };
+    if which == 2 { return h_named_queue_2(); };
+    if which == 3 { return h_named_queue_3(); };
+    if which == 4 { return h_named_queue_4(); };
+    return h_named_queue_5();
+}
+
+fn h_named_queue_0() -> HNamedQueue {
+    return HNamedQueue { label: h_s("empty"), state: ms_empty_queue() };
+}
+
+fn h_named_queue_1() -> HNamedQueue {
+    return HNamedQueue { label: h_s("active"), state: MsQueueState {
+        active: Some(h_plain_prompt("running")), queued: Vec::new(),
+        closed: false,
+    } };
+}
+
+fn h_named_queue_2() -> HNamedQueue {
+    return HNamedQueue { label: h_s("active-shell"), state: MsQueueState {
+        active: Some(ms_prompt(h_s("sh"), true, None, Vec::new(), None,
+                               false, None, None)),
+        queued: Vec::new(), closed: false,
+    } };
+}
+
+fn h_named_queue_3() -> HNamedQueue {
+    let ql: Vec<MsPrompt> = Vec::new();
+    ql.push(h_plain_prompt("/new")); ql.push(h_plain_prompt("later"));
+    return HNamedQueue { label: h_s("queued-local"), state: MsQueueState {
+        active: Some(h_plain_prompt("running")), queued: ql, closed: false,
+    } };
+}
+
+fn h_named_queue_4() -> HNamedQueue {
+    let qsl: Vec<MsPrompt> = Vec::new();
+    qsl.push(ms_prompt(h_s("/new"), true, None, Vec::new(), None, false,
+                       None, None));
+    return HNamedQueue {
+        label: h_s("queued-shell-local"),
+        state: MsQueueState {
+            active: Some(h_plain_prompt("running")), queued: qsl,
+            closed: false,
+        },
+    };
+}
+
+fn h_named_queue_5() -> HNamedQueue {
+    return HNamedQueue { label: h_s("closed"), state: MsQueueState {
+        active: Some(h_plain_prompt("running")), queued: Vec::new(),
+        closed: true,
+    } };
+}
+
+fn h_queue_decisions(prompts: &Vec<HNamedPrompt>) {
+    let si: i64 = 0;
+    while si < 6 {
+        let named: HNamedQueue = h_named_queue(si);
+        let pi: i64 = 0;
+        while pi < len(prompts) {
+            let line: Str = str_cat(h_s("decision "), named.label);
+            line = str_cat(str_cat(line, h_s("/")), prompts[pi].label);
+            line = str_cat(str_cat(line, h_s(" ")),
+                h_decision_str(ms_submit_decision(
+                    &named.state, &prompts[pi].prompt)));
+            str_println(line);
+            pi = pi + 1;
+        }
+        si = si + 1;
+    }
+}
+
+fn h_queue_sequence() {
+    let st: MsQueueState = ms_empty_queue();
+    st = h_submit_step("a", &st, h_plain_prompt("first"));
+    st = h_submit_step("b", &st, h_plain_prompt("second"));
+    st = h_submit_step("c", &st, h_plain_prompt("/exit"));
+    st = h_submit_step("d", &st, h_plain_prompt(""));
+    st = h_drain_step("1", &st);
+    st = h_submit_step("e", &st, h_plain_prompt("third"));
+    st = h_submit_step("f", &st, h_plain_prompt("/new"));
+    st = h_drain_step("2", &st);
+    st = h_drain_step("3", &st);
+    st = ms_finish_active(&st);
+    h_show_queue(h_s("finished"), &st);
+    st = h_queue_sequence_b(&st);
+}
+
+fn h_queue_sequence_b(st_in: &MsQueueState) -> MsQueueState {
+    let st: MsQueueState = ms_clone_queue(st_in);
+    st = h_drain_step("4", &st);
+    st = h_drain_step("5", &st);
+    let closed_r: MsCloseResult = ms_close_queue(&st);
+    str_println(str_cat(h_s("close abort="), h_bool(closed_r.abort_shell)));
+    h_show_queue(h_s("closed"), &closed_r.state);
+    let drain_closed: MsDrainResult = ms_drain_next(&closed_r.state);
+    let dc: Str = h_s("-");
+    if drain_closed.has_next { dc = h_s("some"); };
+    str_println(str_cat(h_s("drain-closed "), dc));
+    h_show_queue(h_s("closed2"), &drain_closed.state);
+    let sq: Vec<MsPrompt> = Vec::new();
+    sq.push(h_plain_prompt("x"));
+    let shell_state: MsQueueState = MsQueueState {
+        active: Some(ms_prompt(h_s("sh"), true, None, Vec::new(), None,
+                               false, None, None)),
+        queued: sq, closed: false,
+    };
+    let closed_shell: MsCloseResult = ms_close_queue(&shell_state);
+    str_println(str_cat(h_s("close-shell abort="),
+                        h_bool(closed_shell.abort_shell)));
+    h_show_queue(h_s("closed-shell"), &closed_shell.state);
+    let empty_state: MsQueueState = ms_empty_queue();
+    let closed_empty: MsCloseResult = ms_close_queue(&empty_state);
+    str_println(str_cat(h_s("close-empty abort="),
+                        h_bool(closed_empty.abort_shell)));
+    return st;
+}
+
+fn h_submit_step(label: string, state: &MsQueueState,
+                 prompt: MsPrompt) -> MsQueueState {
+    let label_str: Str = h_s(label);
+    let r: MsSubmitResult = ms_submit(state, &prompt);
+    let line: Str = str_cat(h_s("submit "), label_str);
+    line = str_cat(str_cat(line, h_s(" ")), h_decision_str(r.decision));
+    str_println(line);
+    h_show_queue(label_str, &r.state);
+    return r.state;
+}
+
+fn h_drain_step(label: string, state: &MsQueueState) -> MsQueueState {
+    let label_str: Str = h_s(label);
+    let r: MsDrainResult = ms_drain_next(state);
+    let line: Str = str_cat(h_s("drain "), label_str);
+    line = str_cat(line, h_s(" "));
+    if r.has_next {
+        line = str_cat(line, h_show_prompt(&r.next));
+        line = str_cat(str_cat(line, h_s(" status=")), h_esc(r.status));
+    } else {
+        line = str_cat(line, h_s("-"));
+    };
+    str_println(line);
+    h_show_queue(label_str, &r.state);
+    return r.state;
+}
+
+fn h_qp(id: string, text: string, delivery: MsDelivery) -> MsQueuedPrompt {
+    let files: Vec<MsFileChip> = Vec::new();
+    files.push(h_chip("x"));
+    let id_str: Str = h_s(id);
+    files[0].uri = str_cat(h_s("file://"), id_str);
+    return MsQueuedPrompt {
+        message_id: id_str, text: h_s(text), delivery: delivery,
+        admitted_at: 7, files: files,
+    };
+}
+
+fn h_show_qp(label: string, xs: Vec<MsQueuedPrompt>) {
+    let out: Str = str_cat(h_s("qp "), h_s(label));
+    out = str_cat(str_cat(out, h_s(" label=")), h_opt(ms_pending_label(&xs)));
+    out = str_cat(out, h_s(" ["));
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_esc(xs[i].message_id));
+        out = str_cat(str_cat(out, h_s(":")), h_esc(xs[i].text));
+        out = str_cat(str_cat(out, h_s(":")),
+                      ms_delivery_to_string(xs[i].delivery));
+        out = str_cat(str_cat(out, h_s(":")), h_int(xs[i].admitted_at));
+        out = str_cat(out, h_s(":["));
+        let j: i64 = 0;
+        while j < len(xs[i].files) {
+            if j > 0 { out = str_cat(out, h_s(",")); };
+            out = str_cat(out, h_esc(xs[i].files[j].uri));
+            j = j + 1;
+        }
+        out = str_cat(out, h_s("]"));
+        i = i + 1;
+    }
+    out = str_cat(out, h_s("]"));
+    str_println(out);
+}
+
+fn h_queued_cases() {
+    str_println(h_s("== queued prompts =="));
+    let queued: Vec<MsQueuedPrompt> = Vec::new();
+    queued.push(h_qp("a", "one", MsDelivery::Queue));
+    queued.push(h_qp("b", "two", MsDelivery::Steer));
+    queued.push(h_qp("a", "dup", MsDelivery::Queue));
+    h_show_qp("orig", queued);
+    let empty: Vec<MsQueuedPrompt> = Vec::new();
+    h_show_qp("empty", empty);
+    h_show_qp("cancel-a",
+              ms_queued_action(&queued, MsQueuedAction::CancelPrompt, h_s("a")));
+    h_show_qp("cancel-zzz",
+              ms_queued_action(&queued, MsQueuedAction::CancelPrompt, h_s("zzz")));
+    h_show_qp("steer-b",
+              ms_queued_action(&queued, MsQueuedAction::SteerPrompt, h_s("b")));
+    h_show_qp("queue-b",
+              ms_queued_action(&queued, MsQueuedAction::QueuePrompt, h_s("b")));
+    h_show_qp("steer-a",
+              ms_queued_action(&queued, MsQueuedAction::SteerPrompt, h_s("a")));
+    h_show_qp("steer-none",
+              ms_queued_action(&empty, MsQueuedAction::SteerPrompt, h_s("a")));
+}
+
+fn h_stage_str(s: MsPermStage) -> Str {
+    return match s {
+        MsPermStage::Permission => { h_s("permission") },
+        MsPermStage::Always => { h_s("always") },
+        MsPermStage::RejectStage => { h_s("reject") }
+    };
+}
+
+fn h_option_str(o: MsPermOption) -> Str {
+    return match o {
+        MsPermOption::Once => { h_s("once") },
+        MsPermOption::AlwaysOption => { h_s("always") },
+        MsPermOption::RejectOption => { h_s("reject") },
+        MsPermOption::Confirm => { h_s("confirm") },
+        MsPermOption::Cancel => { h_s("cancel") }
+    };
+}
+
+fn h_options_str(xs: Vec<MsPermOption>) -> Str {
+    let out: Str = h_s("[");
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { out = str_cat(out, h_s(",")); };
+        out = str_cat(out, h_option_str(xs[i]));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_show_perm(label: Str, s: MsPermState) {
+    let out: Str = str_cat(h_s("perm "), label);
+    out = str_cat(str_cat(out, h_s(" req=")), h_esc(s.request_id));
+    out = str_cat(str_cat(out, h_s(" sess=")), h_esc(s.session_id));
+    out = str_cat(str_cat(out, h_s(" stage=")), h_stage_str(s.stage));
+    out = str_cat(str_cat(out, h_s(" sel=")), h_option_str(s.selected));
+    out = str_cat(str_cat(out, h_s(" msg=")), h_esc(s.message));
+    out = str_cat(str_cat(out, h_s(" submitting=")), h_bool(s.submitting));
+    out = str_cat(str_cat(out, h_s(" can_always=")), h_bool(s.can_always));
+    out = str_cat(str_cat(out, h_s(" options=")),
+                  h_options_str(ms_permission_options_of_state(&s)));
+    str_println(out);
+}
+
+fn h_reply_str(r: Option<MsPermReply>) -> Str {
+    return match r {
+        None => { h_s("-") },
+        Some(x) => {
+            let decision: Str = match x.decision {
+                MsPermDecision::Once => { h_s("once") },
+                MsPermDecision::Always => { h_s("always") },
+                MsPermDecision::Reject => { h_s("reject") }
+            };
+            let out: Str = str_cat(h_esc(x.session_id), h_s("/"));
+            out = str_cat(str_cat(out, h_esc(x.request_id)), h_s(":"));
+            out = str_cat(str_cat(out, decision), h_s(":"));
+            out = str_cat(out, h_opt(x.message));
+            out
+        }
+    };
+}
+
+fn h_perm_mk(save: Option<Vec<Str>>) -> MsPermState {
+    let req: MsPermRequest = MsPermRequest {
+        id: h_s("per1"), session_id: h_s("ses1"), save: save,
+    };
+    return ms_permission_create(&req);
+}
+
+fn h_perm_run_case(label: Str, state: &MsPermState, option: MsPermOption) {
+    let r: MsPermRunResult = ms_permission_run(state, option);
+    h_show_perm(label, r.state);
+    let reply: Option<MsPermReply> = None;
+    if r.has_reply { reply = Some(r.reply); };
+    let out: Str = str_cat(h_s("perm-run "), label);
+    out = str_cat(str_cat(out, h_s(" reply=")), h_reply_str(reply));
+    str_println(out);
+}
+
+fn h_perm_cases() {
+    str_println(h_s("== permission =="));
+    let stages: Vec<MsPermStage> = Vec::new();
+    stages.push(MsPermStage::Permission);
+    stages.push(MsPermStage::Always);
+    stages.push(MsPermStage::RejectStage);
+    let i: i64 = 0;
+    while i < len(stages) {
+        let out: Str = str_cat(h_s("perm-options "), h_stage_str(stages[i]));
+        out = str_cat(str_cat(out, h_s(" ")),
+                      h_options_str(ms_permission_options(stages[i])));
+        str_println(out);
+        i = i + 1;
+    }
+    let options: Vec<MsPermOption> = Vec::new();
+    options.push(MsPermOption::Once);
+    options.push(MsPermOption::AlwaysOption);
+    options.push(MsPermOption::RejectOption);
+    options.push(MsPermOption::Confirm);
+    options.push(MsPermOption::Cancel);
+    i = 0;
+    while i < len(options) {
+        let out: Str = str_cat(h_s("perm-label "), h_option_str(options[i]));
+        out = str_cat(str_cat(out, h_s(" ")),
+                      h_esc(ms_permission_label(options[i])));
+        str_println(out);
+        i = i + 1;
+    }
+    h_always_lines_case("bash", 1);
+    h_always_lines_case("bash", 0);
+    h_always_lines_case("edit", 2);
+    h_always_lines_case("edit", 3);
+    h_always_lines_case("", 1);
+    let save_empty: Vec<Str> = Vec::new();
+    let save_one: Vec<Str> = Vec::new(); save_one.push(h_s("*"));
+    let save_many: Vec<Str> = Vec::new();
+    save_many.push(h_s("a")); save_many.push(h_s("b"));
+    h_show_perm(h_s("save-none"), h_perm_mk(None));
+    h_show_perm(h_s("save-empty"), h_perm_mk(Some(save_empty)));
+    h_show_perm(h_s("save-one"), h_perm_mk(Some(save_one)));
+    h_show_perm(h_s("save-many"), h_perm_mk(Some(save_many)));
+    let save_star: Vec<Str> = Vec::new(); save_star.push(h_s("*"));
+    let base: MsPermState = h_perm_mk(Some(save_star));
+    let no_always: MsPermState = h_perm_mk(None);
+    let dirs: Vec<i64> = Vec::new();
+    dirs.push(1); dirs.push(0 - 1); dirs.push(2); dirs.push(0 - 2);
+    dirs.push(3); dirs.push(0); dirs.push(5);
+    i = 0;
+    while i < len(dirs) {
+        let label: Str = str_cat(h_s("shift"), h_signed(dirs[i]));
+        h_show_perm(label, ms_permission_shift(&base, dirs[i]));
+        let label2: Str = str_cat(h_s("shift-na"), h_signed(dirs[i]));
+        h_show_perm(label2, ms_permission_shift(&no_always, dirs[i]));
+        i = i + 1;
+    }
+    let always_stage: MsPermState = ms_clone_perm_state(&base);
+    always_stage.stage = MsPermStage::Always;
+    always_stage.selected = MsPermOption::Confirm;
+    let adirs: Vec<i64> = Vec::new();
+    adirs.push(1); adirs.push(0 - 1); adirs.push(2);
+    i = 0;
+    while i < len(adirs) {
+        let label: Str = str_cat(h_s("shift-always"), h_signed(adirs[i]));
+        h_show_perm(label, ms_permission_shift(&always_stage, adirs[i]));
+        i = i + 1;
+    }
+    let reject_stage: MsPermState = ms_clone_perm_state(&base);
+    reject_stage.stage = MsPermStage::RejectStage;
+    reject_stage.selected = MsPermOption::RejectOption;
+    h_show_perm(h_s("shift-reject"), ms_permission_shift(&reject_stage, 1));
+    let weird: MsPermState = ms_clone_perm_state(&base);
+    weird.selected = MsPermOption::Cancel;
+    h_show_perm(h_s("shift-weird"), ms_permission_shift(&weird, 1));
+    h_show_perm(h_s("shift-weird-neg"), ms_permission_shift(&weird, 0 - 1));
+    i = 0;
+    while i < len(options) {
+        h_perm_run_case(str_cat(h_s("run-"), h_option_str(options[i])),
+                        &base, options[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(options) {
+        h_perm_run_case(str_cat(h_s("run-always-"), h_option_str(options[i])),
+                        &always_stage, options[i]);
+        i = i + 1;
+    }
+    h_perm_run_case(h_s("run-reject-once"), &reject_stage, MsPermOption::Once);
+    h_perm_run_case(h_s("run-reject-confirm"), &reject_stage, MsPermOption::Confirm);
+    h_perm_run_case(h_s("run-reject-cancel"), &reject_stage, MsPermOption::Cancel);
+    let submitting: MsPermState = ms_clone_perm_state(&base);
+    submitting.submitting = true;
+    h_perm_run_case(h_s("run-submitting"), &submitting, MsPermOption::Once);
+    let submitting_always: MsPermState = ms_clone_perm_state(&always_stage);
+    submitting_always.submitting = true;
+    h_perm_run_case(h_s("run-submitting-always"), &submitting_always,
+                    MsPermOption::Confirm);
+    h_perm_tail_case("base", base);
+    let msg_state: MsPermState = ms_clone_perm_state(&base);
+    msg_state.message = h_s("  no way  ");
+    h_perm_tail_case("msg", msg_state);
+    let msg_empty: MsPermState = ms_clone_perm_state(&base);
+    msg_empty.message = h_s("   ");
+    h_perm_tail_case("msg-empty", msg_empty);
+    h_perm_tail_case("always", always_stage);
+    h_perm_tail_case("reject", reject_stage);
+    let sub_msg: MsPermState = ms_clone_perm_state(&base);
+    sub_msg.submitting = true;
+    sub_msg.message = h_s("x");
+    h_perm_tail_case("submitting", sub_msg);
+    h_make_reply_case(&base, None);
+    h_make_reply_case(&base, Some(h_s("")));
+    h_make_reply_case(&base, Some(h_s("  ")));
+    h_make_reply_case(&base, Some(h_s(" hi ")));
+    h_make_reply_case(&base, Some(h_s("a b")));
+}
+
+fn h_signed(v: i64) -> Str {
+    if v >= 0 { return str_cat(h_s("+"), h_int(v)); };
+    return h_int(v);
+}
+
+fn h_always_lines_case(action: string, which: i64) {
+    let save: Vec<Str> = Vec::new();
+    if which == 1 { save.push(h_s("*")); };
+    if which == 2 { save.push(h_s("src/*")); save.push(h_s("docs/*")); };
+    if which == 3 { save.push(h_s("*")); save.push(h_s("x")); };
+    let action_str: Str = h_s(action);
+    let out: Str = str_cat(h_s("always-lines "), h_esc(action_str));
+    out = str_cat(str_cat(out, h_s(" ")), h_strs(&save));
+    let lines: Vec<Str> = ms_permission_always_lines(action_str, &save);
+    out = str_cat(str_cat(out, h_s(" = ")), h_strs(&lines));
+    str_println(out);
+}
+
+fn h_perm_tail_case(label: string, s: MsPermState) {
+    let label_str: Str = h_s(label);
+    let out: Str = str_cat(h_s("perm-reject "), label_str);
+    out = str_cat(str_cat(out, h_s(" ")),
+                  h_reply_str(ms_permission_reject(&s)));
+    str_println(out);
+    h_show_perm(str_cat(label_str, h_s("-cancel")),
+                ms_permission_cancel(&s));
+    h_show_perm(str_cat(label_str, h_s("-escape")),
+                ms_permission_escape(&s));
+}
+
+fn h_make_reply_case(base: &MsPermState, msg: Option<Str>) {
+    let out: Str = str_cat(h_s("make-reply "), h_opt(msg));
+    let reply: MsPermReply = ms_make_reply(base, MsPermDecision::Once, msg);
+    out = str_cat(str_cat(out, h_s(" ")), h_reply_str(Some(reply)));
+    str_println(out);
+}
+
+fn h_float_str(bits: u64) -> Str {
+    let f: f64 = f64_from_bits(bits);
+    if f != f { return h_s("nan"); };
+    if f > 1.7976931348623157e308 { return h_s("inf"); };
+    if f < 0.0 - 1.7976931348623157e308 { return h_s("-inf"); };
+    return h_int(bits as i64);
+}
+
+fn h_value_str(v: &MsFormValue) -> Str {
+    return match v {
+        MsFormValue::Str(s) => { str_cat(h_s("s:"), h_esc(s)) },
+        MsFormValue::Num(bits) => { str_cat(h_s("n:"), h_float_str(bits)) },
+        MsFormValue::Bool(b) => { str_cat(h_s("b:"), h_bool(b)) },
+        MsFormValue::StrList(xs) => {
+            let copy: Vec<Str> = xs;
+            str_cat(h_s("l:"), h_strs(&copy))
+        }
+    };
+}
+
+fn h_answers_str(xs: &Vec<MsAnswer>) -> Str {
+    let out: Str = h_s("[");
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_esc(xs[i].key));
+        out = str_cat(str_cat(out, h_s("=")), h_value_str(&xs[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_show_form_state(label: Str, s: MsFormState) {
+    let out: Str = str_cat(h_s("form-state "), label);
+    out = str_cat(str_cat(out, h_s(" id=")), h_esc(s.form_id));
+    out = str_cat(str_cat(out, h_s(" field=")), h_int(s.field));
+    out = str_cat(str_cat(out, h_s(" answers=")), h_answers_str(&s.answers));
+    out = str_cat(out, h_s(" custom=["));
+    let i: i64 = 0;
+    while i < len(s.custom_text) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_esc(s.custom_text[i].key));
+        out = str_cat(str_cat(out, h_s("=")), h_esc(s.custom_text[i].text));
+        i = i + 1;
+    }
+    out = str_cat(str_cat(out, h_s("] sel=")), h_int(s.selected));
+    out = str_cat(str_cat(out, h_s(" editing=")), h_bool(s.editing));
+    out = str_cat(str_cat(out, h_s(" ready=")), h_strs(&s.external_ready));
+    out = str_cat(str_cat(out, h_s(" submitting=")), h_bool(s.submitting));
+    out = str_cat(str_cat(out, h_s(" error=")), h_esc(s.error));
+    str_println(out);
+}
+
+fn h_opt_str(v: string) -> Option<Str> { return Some(h_s(v)); }
+
+fn h_field(key: string, ty: MsFormFieldType) -> MsFormField {
+    return ms_form_field(h_s(key), ty, None, false, None, None, false,
+                         None, None, None, None, None, false);
+}
+
+fn h_opts2(v1: string, l1: string, d1: Option<Str>,
+           v2: string, l2: string, d2: Option<Str>) -> Vec<MsFormOption> {
+    let out: Vec<MsFormOption> = Vec::new();
+    out.push(MsFormOption { value: h_s(v1), label: h_s(l1), description: d1 });
+    out.push(MsFormOption { value: h_s(v2), label: h_s(l2), description: d2 });
+    return out;
+}
+
+fn h_form1() -> MsForm {
+    let fields: Vec<MsFormField> = Vec::new();
+    h_form1_field_0(&fields);
+    h_form1_field_1(&fields);
+    h_form1_field_2(&fields);
+    h_form1_field_3(&fields);
+    h_form1_field_4(&fields);
+    h_form1_field_5(&fields);
+    h_form1_field_8(&fields);
+    return MsForm { id: h_s("form1"), session_id: h_s("ses1"), fields: fields };
+}
+
+fn h_form1_field_0(fields: &Vec<MsFormField>) {
+    fields.push(ms_form_field(
+        h_s("name"), MsFormFieldType::FString, h_opt_str("Name"), true,
+        None, None, false, h_opt_str("Your name"), Some(2), Some(5),
+        None, None, false));
+}
+
+fn h_form1_field_1(fields: &Vec<MsFormField>) {
+    fields.push(ms_form_field(
+        h_s("age"), MsFormFieldType::FInteger, h_opt_str("Age"), false,
+        None, None, false, None, None, None, None, None, false));
+}
+
+fn h_form1_field_2(fields: &Vec<MsFormField>) {
+    fields.push(h_field("score", MsFormFieldType::FNumber));
+}
+
+fn h_form1_field_3(fields: &Vec<MsFormField>) {
+    fields.push(ms_form_field(
+        h_s("ok"), MsFormFieldType::FBoolean, h_opt_str("OK?"), false,
+        Some(MsFormValue::Bool(true)), None, false, None, None, None,
+        None, None, false));
+}
+
+fn h_form1_field_4(fields: &Vec<MsFormField>) {
+    fields.push(ms_form_field(
+        h_s("color"), MsFormFieldType::FString, h_opt_str("Color"), false,
+        Some(MsFormValue::Str(h_s("blue"))),
+        Some(h_opts2("red", "Red", h_opt_str("warm"),
+                     "blue", "Blue", None)),
+        false, None, None, None, None, None, false));
+}
+
+fn h_form1_field_5(fields: &Vec<MsFormField>) {
+    let tag_opts: Vec<MsFormOption> = Vec::new();
+    tag_opts.push(MsFormOption { value: h_s("a"), label: h_s("A"), description: None });
+    tag_opts.push(MsFormOption { value: h_s("b"), label: h_s("B"), description: h_opt_str("bee") });
+    tag_opts.push(MsFormOption { value: h_s("c"), label: h_s("C"), description: None });
+    let tag_default: Vec<Str> = Vec::new();
+    tag_default.push(h_s("a"));
+    fields.push(ms_form_field(
+        h_s("tags"), MsFormFieldType::FMultiselect, h_opt_str("Tags"),
+        false, Some(MsFormValue::StrList(tag_default)), Some(tag_opts),
+        true, None, None, None, None, None, false));
+}
+
+fn h_form1_field_8(fields: &Vec<MsFormField>) {
+    fields.push(ms_form_field(
+        h_s("ext"), MsFormFieldType::FExternal, None, false, None, None,
+        false, None, None, None, None, h_opt_str("https://example.com"),
+        false));
+}
+
+fn h_form2() -> MsForm {
+    let fields: Vec<MsFormField> = Vec::new();
+    let opts: Vec<MsFormOption> = Vec::new();
+    opts.push(MsFormOption { value: h_s("x"), label: h_s("X"), description: None });
+    fields.push(ms_form_field(
+        h_s("pick"), MsFormFieldType::FString, None, false,
+        Some(MsFormValue::Str(h_s("mine"))), Some(opts), true, None,
+        None, None, None, None, false));
+    fields.push(ms_form_field(
+        h_s("plain"), MsFormFieldType::FString, None, false,
+        Some(MsFormValue::Str(h_s("dflt"))), None, false, None, None,
+        None, None, None, false));
+    return MsForm { id: h_s("form2"), session_id: h_s("ses2"), fields: fields };
+}
+
+fn h_form0() -> MsForm {
+    return MsForm { id: h_s("form0"), session_id: h_s("ses0"), fields: Vec::new() };
+}
+
+fn h_field_case(label: string, f: MsFormField) {
+    let out: Str = str_cat(h_s("field "), h_s(label));
+    out = str_cat(str_cat(out, h_s(" label=")), h_esc(ms_form_label(&f)));
+    let copy1: MsFormField = ms_clone_field(&f);
+    out = str_cat(str_cat(out, h_s(" textual=")),
+                  h_bool(ms_form_textual(Some(copy1))));
+    let copy2: MsFormField = ms_clone_field(&f);
+    out = str_cat(str_cat(out, h_s(" custom=")),
+                  h_bool(ms_form_custom(Some(copy2))));
+    let copy3: MsFormField = ms_clone_field(&f);
+    out = str_cat(str_cat(out, h_s(" placeholder=")),
+                  h_esc(ms_form_placeholder(Some(copy3))));
+    out = str_cat(out, h_s(" rows=["));
+    let copy4: MsFormField = ms_clone_field(&f);
+    let rows: Vec<MsFormRow> = ms_form_rows(Some(copy4));
+    let i: i64 = 0;
+    while i < len(rows) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_value_str(&rows[i].value));
+        out = str_cat(str_cat(out, h_s("|")), h_esc(rows[i].label));
+        out = str_cat(str_cat(out, h_s("|")), h_opt(rows[i].description));
+        i = i + 1;
+    }
+    out = str_cat(out, h_s("]"));
+    str_println(out);
+}
+
+fn h_selected_case(label: string, f: &MsFormField,
+                   v: Option<MsFormValue>) {
+    let copy: MsFormField = ms_clone_field(&f);
+    let out: Str = str_cat(h_s("selected "), h_s(label));
+    out = str_cat(str_cat(out, h_s(" ")),
+                  h_int(ms_form_selected(Some(copy), v)));
+    str_println(out);
+}
+
+fn h_num(x: f64) -> MsFormValue { return MsFormValue::Num(f64_to_bits(x)); }
+
+fn h_form_basics() {
+    str_println(h_s("== form basics =="));
+    let form1: MsForm = h_form1();
+    let form2: MsForm = h_form2();
+    h_field_case("name", form1.fields[0]);
+    h_field_case("age", form1.fields[1]);
+    h_field_case("score", form1.fields[2]);
+    h_field_case("ok", form1.fields[3]);
+    h_field_case("color", form1.fields[4]);
+    h_field_case("tags", form1.fields[5]);
+    h_field_case("ext", form1.fields[6]);
+    h_field_case("pick", form2.fields[0]);
+    h_field_case("unknown",
+                 h_field("u", MsFormFieldType::FUnknown(h_s("date"))));
+    h_field_case("ext-title", ms_form_field(
+        h_s("e"), MsFormFieldType::FExternal, h_opt_str("T"), false, None,
+        None, false, None, None, None, None, h_opt_str("http://x"), false));
+    h_field_case("ext-nourl", h_field("e2", MsFormFieldType::FExternal));
+    let out: Str = h_s("field none textual=");
+    out = str_cat(out, h_bool(ms_form_textual(None)));
+    out = str_cat(str_cat(out, h_s(" custom=")), h_bool(ms_form_custom(None)));
+    out = str_cat(str_cat(out, h_s(" placeholder=")),
+                  h_esc(ms_form_placeholder(None)));
+    out = str_cat(str_cat(out, h_s(" rows=")), h_int(len(ms_form_rows(None))));
+    out = str_cat(str_cat(out, h_s(" selected=")),
+                  h_int(ms_form_selected(None, Some(MsFormValue::Str(h_s("x"))))));
+    str_println(out);
+    h_selected_case("color-red", &form1.fields[4], Some(MsFormValue::Str(h_s("red"))));
+    h_selected_case("color-blue", &form1.fields[4], Some(MsFormValue::Str(h_s("blue"))));
+    h_selected_case("color-other", &form1.fields[4], Some(MsFormValue::Str(h_s("green"))));
+    h_selected_case("color-none", &form1.fields[4], None);
+    h_selected_case("color-num", &form1.fields[4], Some(h_num(1.0)));
+    h_selected_case("pick-custom", &form2.fields[0], Some(MsFormValue::Str(h_s("mine"))));
+    h_selected_case("pick-x", &form2.fields[0], Some(MsFormValue::Str(h_s("x"))));
+    h_selected_case("ok-true", &form1.fields[3], Some(MsFormValue::Bool(true)));
+    h_selected_case("ok-false", &form1.fields[3], Some(MsFormValue::Bool(false)));
+    h_selected_case("ok-str", &form1.fields[3], Some(MsFormValue::Str(h_s("yes"))));
+    let la: Vec<Str> = Vec::new(); la.push(h_s("a"));
+    h_selected_case("tags-list", &form1.fields[5], Some(MsFormValue::StrList(la)));
+    h_selected_case("tags-str", &form1.fields[5], Some(MsFormValue::Str(h_s("b"))));
+    h_selected_case("name-str", &form1.fields[0], Some(MsFormValue::Str(h_s("bob"))));
+    h_form_basics_b(&form1, &form2);
+}
+
+fn h_form_basics_b(form1_in: &MsForm, form2_in: &MsForm) {
+    let form1: MsForm = h_clone_form(form1_in);
+    let form2: MsForm = h_clone_form(form2_in);
+    h_show_form_state(h_s("create1"), ms_form_create(&form1));
+    h_show_form_state(h_s("create2"), ms_form_create(&form2));
+    let form0: MsForm = h_form0();
+    h_show_form_state(h_s("create0"), ms_form_create(&form0));
+    let st1: MsFormState = ms_form_create(&form1);
+    h_show_form_state(h_s("sync-same"), ms_form_sync(&st1, &form1));
+    h_show_form_state(h_s("sync-diff"), ms_form_sync(&st1, &form2));
+    h_unsupported_case("empty", form0);
+    h_unsupported_case("ok", form1);
+    h_form_basics_c(&form1, &form0);
+}
+
+fn h_form_basics_c(form1_in: &MsForm, form0_in: &MsForm) {
+    let form1: MsForm = h_clone_form(form1_in);
+    let form0: MsForm = h_clone_form(form0_in);
+    h_unsupported_case("conditional", h_one_field_form(
+        ms_form_field(h_s("a"), MsFormFieldType::FString, None, false,
+                      None, None, false, None, None, None, None, None,
+                      true)));
+    h_unsupported_case("pattern", h_one_field_form(
+        ms_form_field(h_s("a"), MsFormFieldType::FString, None, false,
+                      None, None, false, None, None, None,
+                      h_opt_str("^x"), None, false)));
+    h_unsupported_case("pattern-number", h_one_field_form(
+        ms_form_field(h_s("a"), MsFormFieldType::FNumber, None, false,
+                      None, None, false, None, None, None,
+                      h_opt_str("^x"), None, false)));
+    h_unsupported_case("unknown", h_one_field_form(
+        h_field("a", MsFormFieldType::FUnknown(h_s("date")))));
+    h_form_basics_c2();
+    h_form_basics_d(&form1);
+}
+
+fn h_form_basics_c2() {
+    let two: Vec<MsFormField> = Vec::new();
+    two.push(h_field("a", MsFormFieldType::FString));
+    two.push(h_field("b", MsFormFieldType::FUnknown(h_s("file"))));
+    h_unsupported_case("second-unknown",
+        MsForm { id: h_s("form0"), session_id: h_s("ses0"), fields: two });
+    h_form_basics_c3();
+}
+
+fn h_form_basics_c3() {
+    let two2: Vec<MsFormField> = Vec::new();
+    two2.push(h_field("a", MsFormFieldType::FUnknown(h_s("file"))));
+    two2.push(ms_form_field(h_s("b"), MsFormFieldType::FString, None,
+                            false, None, None, false, None, None, None,
+                            None, None, true));
+    h_unsupported_case("cond-after-unknown",
+        MsForm { id: h_s("form0"), session_id: h_s("ses0"), fields: two2 });
+}
+
+fn h_form_basics_d(form1_in: &MsForm) {
+    let form1: MsForm = h_clone_form(form1_in);
+    let types: Vec<MsFormFieldType> = Vec::new();
+    types.push(MsFormFieldType::FString);
+    types.push(MsFormFieldType::FNumber);
+    types.push(MsFormFieldType::FInteger);
+    types.push(MsFormFieldType::FBoolean);
+    types.push(MsFormFieldType::FMultiselect);
+    types.push(MsFormFieldType::FExternal);
+    types.push(MsFormFieldType::FUnknown(h_s("x")));
+    let i: i64 = 0;
+    while i < len(types) {
+        let f: MsForm = h_one_field_form(h_field("a", types[i]));
+        str_println(str_cat(h_s("single-one "), h_bool(ms_form_single(&f))));
+        i = i + 1;
+    }
+    let st1: MsFormState = ms_form_create(&form1);
+    let idxs: Vec<i64> = Vec::new();
+    idxs.push(0 - 1); idxs.push(0); idxs.push(3); idxs.push(6);
+    idxs.push(7); idxs.push(100);
+    i = 0;
+    while i < len(idxs) {
+        let s: MsFormState = ms_clone_form_state(&st1);
+        s.field = idxs[i];
+        let out2: Str = str_cat(h_s("current "), h_int(idxs[i]));
+        out2 = str_cat(out2, h_s(" "));
+        match ms_form_current(&form1, &s) {
+            Some(f) => { out2 = str_cat(out2, h_esc(f.key)); },
+            None => { out2 = str_cat(out2, h_s("-")); }
+        }
+        out2 = str_cat(str_cat(out2, h_s(" confirm=")),
+                       h_bool(ms_form_confirm(&form1, &s)));
+        str_println(out2);
+        i = i + 1;
+    }
+}
+
+fn h_clone_form(form: &MsForm) -> MsForm {
+    let fields: Vec<MsFormField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(form.fields) {
+        fields.push(ms_clone_field(&form.fields[i]));
+        i = i + 1;
+    }
+    return MsForm { id: form.id, session_id: form.session_id, fields: fields };
+}
+
+fn h_one_field_form(field: MsFormField) -> MsForm {
+    let fields: Vec<MsFormField> = Vec::new();
+    fields.push(field);
+    return MsForm { id: h_s("form0"), session_id: h_s("ses0"), fields: fields };
+}
+
+fn h_unsupported_case(label: string, form: MsForm) {
+    let out: Str = str_cat(h_s("unsupported "), h_s(label));
+    out = str_cat(str_cat(out, h_s(" ")), h_opt(ms_form_unsupported(&form)));
+    out = str_cat(str_cat(out, h_s(" single=")), h_bool(ms_form_single(&form)));
+    str_println(out);
+}
+
+fn h_at(st: &MsFormState, idx: i64, sel: i64) -> MsFormState {
+    let s: MsFormState = ms_clone_form_state(st);
+    s.field = idx;
+    s.selected = sel;
+    s.error = h_s("err");
+    return s;
+}
+
+fn h_move_case(form: &MsForm, st: &MsFormState, idx: i64, sel: i64,
+               dir: i64) {
+    let label: Str = str_cat(h_s("move-"), h_int(idx));
+    label = str_cat(str_cat(label, h_s("-")), h_int(sel));
+    label = str_cat(str_cat(label, h_s("-")), h_signed(dir));
+    let at_state: MsFormState = h_at(st, idx, sel);
+    h_show_form_state(label, ms_form_move(&at_state, form, dir));
+}
+
+fn h_pick_case(label: string, form: &MsForm, state: MsFormState) {
+    h_show_form_state(h_s(label), ms_form_pick(&state, form));
+}
+
+fn h_form_move_cases() {
+    str_println(h_s("== form move/set/pick =="));
+    let form1: MsForm = h_form1();
+    let st: MsFormState = ms_form_create(&form1);
+    h_move_case(&form1, &st, 4, 0, 1);
+    h_move_case(&form1, &st, 4, 1, 1);
+    h_move_case(&form1, &st, 4, 0, 0 - 1);
+    h_move_case(&form1, &st, 4, 1, 0 - 1);
+    h_move_case(&form1, &st, 4, 0, 5);
+    h_move_case(&form1, &st, 5, 0, 1);
+    h_move_case(&form1, &st, 5, 3, 1);
+    h_move_case(&form1, &st, 5, 0, 0 - 1);
+    h_move_case(&form1, &st, 5, 2, 2);
+    h_move_case(&form1, &st, 0, 0, 1);
+    h_move_case(&form1, &st, 3, 0, 1);
+    h_move_case(&form1, &st, 3, 1, 1);
+    h_move_case(&form1, &st, 6, 0, 1);
+    h_move_case(&form1, &st, 7, 0, 1);
+    h_move_case(&form1, &st, 4, 5, 1);
+    h_move_case(&form1, &st, 4, 0 - 3, 1);
+    let idxs: Vec<i64> = Vec::new();
+    idxs.push(0 - 5); idxs.push(0 - 1); idxs.push(0); idxs.push(1);
+    idxs.push(4); idxs.push(6); idxs.push(7); idxs.push(100);
+    let i: i64 = 0;
+    while i < len(idxs) {
+        let s: MsFormState = ms_clone_form_state(&st);
+        s.error = h_s("err");
+        let label: Str = str_cat(h_s("set-field-"), h_int(idxs[i]));
+        h_show_form_state(label, ms_form_set_field(&s, &form1, idxs[i]));
+        i = i + 1;
+    }
+    h_form_pick_cases(&form1, &st);
+}
+
+fn h_form_pick_cases(form1: &MsForm, st: &MsFormState) {
+    h_toggle_case("none", None, "a");
+    let e: Vec<Str> = Vec::new();
+    h_toggle_case("empty", Some(MsFormValue::StrList(e)), "a");
+    let la: Vec<Str> = Vec::new(); la.push(h_s("a"));
+    h_toggle_case("add", Some(MsFormValue::StrList(la)), "b");
+    let laba: Vec<Str> = Vec::new();
+    laba.push(h_s("a")); laba.push(h_s("b")); laba.push(h_s("a"));
+    h_toggle_case("remove", Some(MsFormValue::StrList(laba)), "a");
+    h_toggle_case("wrong-type", Some(MsFormValue::Str(h_s("a"))), "a");
+    h_toggle_case("bool", Some(MsFormValue::Bool(true)), "x");
+    h_pick_case("pick-color", &form1, h_at(&st, 4, 0));
+    h_pick_case("pick-color-blue", &form1, h_at(&st, 4, 1));
+    h_pick_case("pick-color-oob", &form1, h_at(&st, 4, 5));
+    h_pick_case("pick-color-neg", &form1, h_at(&st, 4, 0 - 1));
+    h_pick_case("pick-bool", &form1, h_at(&st, 3, 1));
+    h_pick_case("pick-tags-add", &form1, h_at(&st, 5, 1));
+    h_pick_case("pick-tags-remove", &form1, h_at(&st, 5, 0));
+    h_pick_case("pick-tags-custom", &form1, h_at(&st, 5, 3));
+    h_pick_case("pick-name-textual", &form1, h_at(&st, 0, 0));
+    h_pick_case("pick-age-textual", &form1, h_at(&st, 1, 0));
+    h_pick_case("pick-ext", &form1, h_at(&st, 6, 0));
+    h_pick_case("pick-confirm", &form1, h_at(&st, 7, 0));
+    let sb_fields: Vec<MsFormField> = Vec::new();
+    sb_fields.push(h_field("ok", MsFormFieldType::FBoolean));
+    let single_bool: MsForm = MsForm {
+        id: h_s("fs"), session_id: h_s("ss"), fields: sb_fields,
+    };
+    let sb_state: MsFormState = ms_form_create(&single_bool);
+    sb_state.selected = 1;
+    h_pick_case("pick-single-bool", &single_bool, sb_state);
+    let sp_opts: Vec<MsFormOption> = Vec::new();
+    sp_opts.push(MsFormOption { value: h_s("x"), label: h_s("X"), description: None });
+    let sp_fields: Vec<MsFormField> = Vec::new();
+    sp_fields.push(ms_form_field(
+        h_s("c"), MsFormFieldType::FString, None, false, None,
+        Some(sp_opts), true, None, None, None, None, None, false));
+    let single_pick: MsForm = MsForm {
+        id: h_s("fp"), session_id: h_s("sp"), fields: sp_fields,
+    };
+    let sp_state: MsFormState = ms_form_create(&single_pick);
+    sp_state.selected = 1;
+    h_pick_case("pick-single-custom-row", &single_pick, sp_state);
+    let sp_state0: MsFormState = ms_form_create(&single_pick);
+    sp_state0.selected = 0;
+    h_pick_case("pick-single-x", &single_pick, sp_state0);
+}
+
+fn h_toggle_case(label: string, cur: Option<MsFormValue>, v: string) {
+    let out: Str = str_cat(h_s("toggle "), h_s(label));
+    let toggled: Vec<Str> = ms_toggle_multiselect(cur, h_s(v));
+    out = str_cat(str_cat(out, h_s(" ")), h_strs(&toggled));
+    str_println(out);
+}
+
+fn h_validate_value_case(label: string, f: &MsFormField,
+                         v: Option<MsFormValue>) {
+    let out: Str = str_cat(h_s("validate-value "), h_s(label));
+    out = str_cat(str_cat(out, h_s(" ")),
+                  h_opt(ms_form_validate_value(f, v)));
+    str_println(out);
+}
+
+fn h_answer_opt(v: Option<Vec<MsAnswer>>) -> Str {
+    return match v {
+        Some(a) => { h_answers_str(&a) },
+        None => { h_s("-") }
+    };
+}
+
+fn h_form_validate_cases() {
+    str_println(h_s("== form validate =="));
+    let form1: MsForm = h_form1();
+    let name: MsFormField = ms_clone_field(&form1.fields[0]);
+    let age: MsFormField = ms_clone_field(&form1.fields[1]);
+    let score: MsFormField = ms_clone_field(&form1.fields[2]);
+    let color: MsFormField = ms_clone_field(&form1.fields[4]);
+    let tags: MsFormField = ms_clone_field(&form1.fields[5]);
+    let req_tags: MsFormField = ms_clone_field(&tags);
+    req_tags.required = true;
+    let opt_name: MsFormField = ms_clone_field(&name);
+    opt_name.required = false;
+    h_validate_value_case("name-none", &name, None);
+    h_validate_value_case("name-empty", &name, Some(MsFormValue::Str(h_s(""))));
+    h_validate_value_case("name-short", &name, Some(MsFormValue::Str(h_s("a"))));
+    h_validate_value_case("name-ok", &name, Some(MsFormValue::Str(h_s("bob"))));
+    h_validate_value_case("name-long", &name, Some(MsFormValue::Str(h_s("bobbyy"))));
+    h_validate_value_case("name-num", &name, Some(h_num(3.0)));
+    h_validate_value_case("name-bool", &name, Some(MsFormValue::Bool(true)));
+    let la: Vec<Str> = Vec::new(); la.push(h_s("a"));
+    h_validate_value_case("name-list", &name, Some(MsFormValue::StrList(la)));
+    h_validate_value_case("optname-none", &opt_name, None);
+    h_validate_value_case("optname-empty", &opt_name, Some(MsFormValue::Str(h_s(""))));
+    h_validate_value_case("age-int", &age, Some(h_num(42.0)));
+    h_validate_value_case("age-frac", &age, Some(h_num(4.5)));
+    h_validate_value_case("age-neg-frac", &age, Some(h_num(0.0 - 4.5)));
+    h_validate_value_case("age-nan", &age, Some(h_num(0.0 / 0.0)));
+    h_validate_value_case("age-inf", &age, Some(h_num(1.0e308 * 10.0)));
+    h_validate_value_case("age-neg-inf", &age, Some(h_num(0.0 - 1.0e308 * 10.0)));
+    h_validate_value_case("age-str", &age, Some(MsFormValue::Str(h_s("42"))));
+    h_validate_value_case("age-none", &age, None);
+    h_validate_value_case("score-frac", &score, Some(h_num(4.5)));
+    h_validate_value_case("score-nan", &score, Some(h_num(0.0 / 0.0)));
+    h_validate_value_case("score-str", &score, Some(MsFormValue::Str(h_s("x"))));
+    h_validate_value_case("color-red", &color, Some(MsFormValue::Str(h_s("red"))));
+    h_validate_value_case("color-green", &color, Some(MsFormValue::Str(h_s("green"))));
+    h_validate_value_case("color-empty", &color, Some(MsFormValue::Str(h_s(""))));
+    let empty_list: Vec<Str> = Vec::new();
+    h_validate_value_case("tags-empty", &tags,
+                          Some(MsFormValue::StrList(empty_list)));
+    let empty_list2: Vec<Str> = Vec::new();
+    h_validate_value_case("tags-req-empty", &req_tags,
+                          Some(MsFormValue::StrList(empty_list2)));
+    h_validate_value_case("tags-req-none", &req_tags, None);
+    let la2: Vec<Str> = Vec::new(); la2.push(h_s("a"));
+    h_validate_value_case("tags-req-one", &req_tags,
+                          Some(MsFormValue::StrList(la2)));
+    h_validate_value_case("bool-any", &form1.fields[3],
+                          Some(MsFormValue::Str(h_s("x"))));
+    h_validate_value_case("ext-any", &form1.fields[6], None);
+    let unknown_field: MsFormField =
+        h_field("u", MsFormFieldType::FUnknown(h_s("d")));
+    h_validate_value_case("unknown-any", &unknown_field, Some(h_num(1.0)));
+    h_form_validate_cases_b(&form1, &color);
+}
+
+fn h_form_validate_cases_b(form1_in: &MsForm, color_in: &MsFormField) {
+    let form1: MsForm = h_clone_form(form1_in);
+    let color: MsFormField = ms_clone_field(color_in);
+    let custom_color: MsFormField = ms_clone_field(&color);
+    custom_color.custom = true;
+    h_validate_value_case("color-custom-green", &custom_color,
+                          Some(MsFormValue::Str(h_s("green"))));
+    let st: MsFormState = ms_form_create(&form1);
+    let out: Str = str_cat(h_s("validate create1 "),
+                           h_opt(ms_form_validate(&form1, &st)));
+    out = str_cat(str_cat(out, h_s(" answer=")),
+                  h_answer_opt(ms_form_answer(&form1, &st)));
+    out = str_cat(out, h_s(" reply="));
+    match ms_form_reply(&form1, &st) {
+        Some(r) => {
+            out = str_cat(out, h_esc(r.session_id));
+            out = str_cat(str_cat(out, h_s("/")), h_esc(r.form_id));
+            out = str_cat(out, h_answers_str(&r.answer));
+        },
+        None => { out = str_cat(out, h_s("-")); }
+    }
+    str_println(out);
+    let filled: MsFormState = ms_clone_form_state(&st);
+    let fa: Vec<MsAnswer> = Vec::new();
+    fa.push(MsAnswer { key: h_s("name"), value: MsFormValue::Str(h_s("bob")) });
+    fa.push(MsAnswer { key: h_s("age"), value: h_num(42.0) });
+    fa.push(MsAnswer { key: h_s("ext"), value: MsFormValue::Bool(true) });
+    fa.push(MsAnswer { key: h_s("extra"), value: MsFormValue::Str(h_s("ignored")) });
+    filled.answers = fa;
+    h_validate_case("filled", &form1, filled, true);
+    h_form_validate_cases_c(&form1, &st, &filled);
+}
+
+fn h_form_validate_cases_c(form1_in: &MsForm, st_in: &MsFormState,
+                           filled_in: &MsFormState) {
+    let form1: MsForm = h_clone_form(form1_in);
+    let st: MsFormState = ms_clone_form_state(st_in);
+    let filled: MsFormState = ms_clone_form_state(filled_in);
+    let bad_name: MsFormState = ms_clone_form_state(&filled);
+    let ba: Vec<MsAnswer> = Vec::new();
+    ba.push(MsAnswer { key: h_s("name"), value: MsFormValue::Str(h_s("a")) });
+    ba.push(MsAnswer { key: h_s("ext"), value: MsFormValue::Bool(true) });
+    bad_name.answers = ba;
+    h_validate_case("bad-name", &form1, bad_name, false);
+    let no_ext: MsFormState = ms_clone_form_state(&filled);
+    let na: Vec<MsAnswer> = Vec::new();
+    na.push(MsAnswer { key: h_s("name"), value: MsFormValue::Str(h_s("bob")) });
+    no_ext.answers = na;
+    h_validate_case("no-ext", &form1, no_ext, false);
+    h_form_validate_cases_d(&form1, &st, &filled);
+}
+
+fn h_form_validate_cases_d(form1_in: &MsForm, st_in: &MsFormState,
+                           filled_in: &MsFormState) {
+    let form1: MsForm = h_clone_form(form1_in);
+    let st: MsFormState = ms_clone_form_state(st_in);
+    let filled: MsFormState = ms_clone_form_state(filled_in);
+    let ext_false: MsFormState = ms_clone_form_state(&filled);
+    let ea: Vec<MsAnswer> = Vec::new();
+    ea.push(MsAnswer { key: h_s("name"), value: MsFormValue::Str(h_s("bob")) });
+    ea.push(MsAnswer { key: h_s("ext"), value: MsFormValue::Bool(false) });
+    ext_false.answers = ea;
+    h_validate_case("ext-false", &form1, ext_false, false);
+    let ext_str: MsFormState = ms_clone_form_state(&filled);
+    let sa: Vec<MsAnswer> = Vec::new();
+    sa.push(MsAnswer { key: h_s("name"), value: MsFormValue::Str(h_s("bob")) });
+    sa.push(MsAnswer { key: h_s("ext"), value: MsFormValue::Str(h_s("yes")) });
+    ext_str.answers = sa;
+    h_validate_case("ext-str", &form1, ext_str, false);
+    let form0: MsForm = h_form0();
+    let st0: MsFormState = ms_form_create(&form0);
+    let out0: Str = str_cat(h_s("validate empty-form "),
+                            h_opt(ms_form_validate(&form0, &st0)));
+    out0 = str_cat(str_cat(out0, h_s(" answer=")),
+                   h_answer_opt(ms_form_answer(&form0, &st0)));
+    str_println(out0);
+    let dup: MsFormState = ms_clone_form_state(&st);
+    let da: Vec<MsAnswer> = Vec::new();
+    da.push(MsAnswer { key: h_s("name"), value: MsFormValue::Str(h_s("first")) });
+    da.push(MsAnswer { key: h_s("name"), value: MsFormValue::Str(h_s("second")) });
+    da.push(MsAnswer { key: h_s("ext"), value: MsFormValue::Bool(true) });
+    dup.answers = da;
+    h_validate_case("dup", &form1, dup, true);
+}
+
+fn h_validate_case(label: string, form: &MsForm, state: MsFormState,
+                   with_answer: bool) {
+    let out: Str = str_cat(h_s("validate "), h_s(label));
+    out = str_cat(str_cat(out, h_s(" ")),
+                  h_opt(ms_form_validate(form, &state)));
+    if with_answer {
+        out = str_cat(str_cat(out, h_s(" answer=")),
+                      h_answer_opt(ms_form_answer(form, &state)));
+    };
+    str_println(out);
+}
+
+fn h_commit_at(st: &MsFormState, idx: i64) -> MsFormState {
+    let s: MsFormState = ms_clone_form_state(st);
+    s.field = idx;
+    s.editing = true;
+    s.submitting = true;
+    return s;
+}
+
+fn h_commit_case(label: string, form: &MsForm, state: MsFormState,
+                 text: string) {
+    h_show_form_state(h_s(label),
+                      ms_form_commit_input(&state, form, h_s(text)));
+}
+
+fn h_form_commit_cases() {
+    str_println(h_s("== form commit/acknowledge =="));
+    let form1: MsForm = h_form1();
+    let st: MsFormState = ms_form_create(&form1);
+    h_commit_case("commit-name", &form1, h_commit_at(&st, 0), "  bob ");
+    h_commit_case("commit-name-short", &form1, h_commit_at(&st, 0), " a ");
+    h_commit_case("commit-name-empty", &form1, h_commit_at(&st, 0), "   ");
+    h_commit_case("commit-age", &form1, h_commit_at(&st, 1), "42");
+    h_commit_case("commit-age-frac", &form1, h_commit_at(&st, 1), "4.5");
+    h_commit_case("commit-age-text", &form1, h_commit_at(&st, 1), "abc");
+    h_commit_case("commit-age-empty", &form1, h_commit_at(&st, 1), "");
+    h_commit_case("commit-score", &form1, h_commit_at(&st, 2), "1.5e3");
+    h_commit_case("commit-score-hex", &form1, h_commit_at(&st, 2), "0x1p4");
+    h_commit_case("commit-score-inf", &form1, h_commit_at(&st, 2), "inf");
+    h_commit_case("commit-score-neg-inf", &form1, h_commit_at(&st, 2), "-Infinity");
+    h_commit_case("commit-score-nan", &form1, h_commit_at(&st, 2), "nan");
+    h_commit_case("commit-score-underscore", &form1, h_commit_at(&st, 2), "1_000.5");
+    h_commit_case("commit-score-plus", &form1, h_commit_at(&st, 2), "+2.5");
+    h_commit_case("commit-score-dot", &form1, h_commit_at(&st, 2), ".5");
+    h_commit_case("commit-score-trailing-dot", &form1, h_commit_at(&st, 2), "5.");
+    h_commit_case("commit-score-junk", &form1, h_commit_at(&st, 2), "5x");
+    h_commit_case("commit-score-hex-nop", &form1, h_commit_at(&st, 2), "0x10");
+    h_form_commit_cases_b(&form1, &st);
+}
+
+fn h_form_commit_cases_b(form1_in: &MsForm, st_in: &MsFormState) {
+    let form1: MsForm = h_clone_form(form1_in);
+    let st: MsFormState = ms_clone_form_state(st_in);
+    h_commit_case("commit-bool", &form1, h_commit_at(&st, 3), "yes");
+    h_commit_case("commit-color", &form1, h_commit_at(&st, 4), "red");
+    h_commit_case("commit-color-bad", &form1, h_commit_at(&st, 4), "green");
+    h_commit_case("commit-tags-add", &form1, h_commit_at(&st, 5), "b");
+    h_commit_case("commit-tags-remove", &form1, h_commit_at(&st, 5), "a");
+    h_commit_case("commit-tags-empty", &form1, h_commit_at(&st, 5), "");
+    h_commit_case("commit-tags-custom", &form1, h_commit_at(&st, 5), "mine");
+    h_commit_case("commit-ext", &form1, h_commit_at(&st, 6), "done");
+    h_commit_case("commit-confirm", &form1, h_commit_at(&st, 7), "x");
+    let rt_opts: Vec<MsFormOption> = Vec::new();
+    rt_opts.push(MsFormOption { value: h_s("a"), label: h_s("A"), description: None });
+    let rt_fields: Vec<MsFormField> = Vec::new();
+    rt_fields.push(ms_form_field(
+        h_s("tags"), MsFormFieldType::FMultiselect, None, true, None,
+        Some(rt_opts), true, None, None, None, None, None, false));
+    let req_tags_form: MsForm = MsForm {
+        id: h_s("ft"), session_id: h_s("st"), fields: rt_fields,
+    };
+    h_commit_case("commit-tags-req-empty", &req_tags_form,
+                  ms_form_create(&req_tags_form), "");
+    h_commit_case("commit-tags-req-add", &req_tags_form,
+                  ms_form_create(&req_tags_form), "a");
+    h_form_ack_cases(&form1, &st);
+}
+
+fn h_form_ack_cases(form1_in: &MsForm, st_in: &MsFormState) {
+    let form1: MsForm = h_clone_form(form1_in);
+    let st: MsFormState = ms_clone_form_state(st_in);
+    let ack_not_ready: MsFormState = h_commit_at(&st, 6);
+    h_show_form_state(h_s("ack-not-ready"),
+                      ms_form_acknowledge(&ack_not_ready, &form1));
+    let ack_ready: MsFormState = h_commit_at(&st, 6);
+    let ready: Vec<Str> = Vec::new(); ready.push(h_s("ext"));
+    ack_ready.external_ready = ready;
+    h_show_form_state(h_s("ack-ready"),
+                      ms_form_acknowledge(&ack_ready, &form1));
+    let ack_wrong: MsFormState = h_commit_at(&st, 0);
+    let ready2: Vec<Str> = Vec::new(); ready2.push(h_s("name"));
+    ack_wrong.external_ready = ready2;
+    h_show_form_state(h_s("ack-wrong-field"),
+                      ms_form_acknowledge(&ack_wrong, &form1));
+    let ack_confirm: MsFormState = h_commit_at(&st, 7);
+    let ready3: Vec<Str> = Vec::new(); ready3.push(h_s("ext"));
+    ack_confirm.external_ready = ready3;
+    h_show_form_state(h_s("ack-confirm"),
+                      ms_form_acknowledge(&ack_confirm, &form1));
+    let se_fields: Vec<MsFormField> = Vec::new();
+    se_fields.push(ms_form_field(
+        h_s("ext"), MsFormFieldType::FExternal, None, false, None,
+        None, false, None, None, None, None, h_opt_str("http://x"),
+        false));
+    let single_ext: MsForm = MsForm {
+        id: h_s("fe"), session_id: h_s("se"), fields: se_fields,
+    };
+    let ack_single: MsFormState = ms_form_create(&single_ext);
+    let ready4: Vec<Str> = Vec::new(); ready4.push(h_s("ext"));
+    ack_single.external_ready = ready4;
+    h_show_form_state(h_s("ack-single"),
+                      ms_form_acknowledge(&ack_single, &single_ext));
+    let perm: MsPermState = h_perm_mk(None);
+    h_blocker_case("none", ms_pick_blocker_view(None, None));
+    h_blocker_case("perm", ms_pick_blocker_view(Some(perm), None));
+    h_blocker_case("form",
+                   ms_pick_blocker_view(None, Some(ms_clone_form_state(&st))));
+    let perm2: MsPermState = h_perm_mk(None);
+    h_blocker_case("both", ms_pick_blocker_view(
+        Some(perm2), Some(ms_clone_form_state(&st))));
+}
+
+fn h_blocker_case(label: string, view: MsFooterView) {
+    let out: Str = str_cat(h_s("blocker "), h_s(label));
+    out = str_cat(str_cat(out, h_s(" status=")),
+                  h_esc(ms_blocker_status(&view)));
+    str_println(out);
+}
+
+fn h_show_menu(label: Str, items: Vec<MsMenuItem>) {
+    let out: Str = str_cat(h_s("menu "), label);
+    out = str_cat(out, h_s(" ["));
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_esc(items[i].display));
+        out = str_cat(str_cat(out, h_s("|")), h_opt(items[i].description));
+        out = str_cat(str_cat(out, h_s("|")), h_esc(items[i].category));
+        out = str_cat(str_cat(out, h_s("|")), h_opt(items[i].footer));
+        out = str_cat(str_cat(out, h_s("|")), h_bool(items[i].current));
+        out = str_cat(str_cat(out, h_s("|")), h_esc(items[i].keywords));
+        out = str_cat(str_cat(out, h_s("|")), h_esc(items[i].value));
+        i = i + 1;
+    }
+    out = str_cat(out, h_s("]"));
+    str_println(out);
+}
+
+fn h_agents() -> Vec<MsAgent> {
+    let out: Vec<MsAgent> = Vec::new();
+    out.push(MsAgent { id: h_s("build"), name: h_s("Build"),
+        description: h_opt_str("primary agent"),
+        mode: MsAgentMode::Primary, hidden: false });
+    out.push(MsAgent { id: h_s("plan"), name: h_s("Plan"),
+        description: None, mode: MsAgentMode::Primary, hidden: false });
+    out.push(MsAgent { id: h_s("explore"), name: h_s("Explore"),
+        description: h_opt_str("search"),
+        mode: MsAgentMode::Subagent, hidden: false });
+    out.push(MsAgent { id: h_s("general"), name: h_s("General"),
+        description: None, mode: MsAgentMode::All, hidden: false });
+    out.push(MsAgent { id: h_s("secret"), name: h_s("Secret"),
+        description: h_opt_str("hidden"),
+        mode: MsAgentMode::All, hidden: true });
+    out.push(MsAgent { id: h_s("hidden-sub"), name: h_s("HS"),
+        description: None, mode: MsAgentMode::Subagent, hidden: true });
+    return out;
+}
+
+fn h_model(id: string, name: string, cost: Option<u64>,
+           status: string) -> MsCatalogModel {
+    return MsCatalogModel {
+        id: h_s(id), name: h_s(name), cost_input: cost,
+        status: h_s(status), variants: Vec::new(),
+    };
+}
+
+fn h_providers() -> Vec<MsCatalogProvider> {
+    let out: Vec<MsCatalogProvider> = Vec::new();
+    h_providers_0(&out);
+    h_providers_1(&out);
+    h_providers_2(&out);
+    return out;
+}
+
+fn h_providers_0(out: &Vec<MsCatalogProvider>) {
+    let openai_models: Vec<MsCatalogModel> = Vec::new();
+    let m1: MsCatalogModel = h_model("gpt-x", "GPT X",
+                                     Some(f64_to_bits(1.5)), "active");
+    m1.variants.push(h_s("high"));
+    openai_models.push(m1);
+    openai_models.push(h_model("gpt-old", "GPT Old",
+                               Some(f64_to_bits(0.0)), "deprecated"));
+    openai_models.push(h_model("gpt-x2", "GPT X", None, "active"));
+    out.push(MsCatalogProvider {
+        id: h_s("openai"), name: h_s("OpenAI"), models: openai_models,
+    });
+}
+
+fn h_providers_1(out: &Vec<MsCatalogProvider>) {
+    let oc_models: Vec<MsCatalogModel> = Vec::new();
+    oc_models.push(h_model("free-1", "Free One",
+                           Some(f64_to_bits(0.0)), "active"));
+    oc_models.push(h_model("paid", "paid", Some(f64_to_bits(2.0)), "beta"));
+    oc_models.push(h_model("negzero", "Neg Zero",
+                           Some(f64_to_bits(0.0 - 0.0)), "active"));
+    out.push(MsCatalogProvider {
+        id: h_s("opencode"), name: h_s("OpenCode"), models: oc_models,
+    });
+}
+
+fn h_providers_2(out: &Vec<MsCatalogProvider>) {
+    let an_models: Vec<MsCatalogModel> = Vec::new();
+    let m2: MsCatalogModel = h_model("claude", "Claude",
+                                     Some(f64_to_bits(0.0)), "active");
+    m2.variants.push(h_s("max"));
+    an_models.push(m2);
+    out.push(MsCatalogProvider {
+        id: h_s("anthropic"), name: h_s("Anthropic"), models: an_models,
+    });
+    out.push(MsCatalogProvider {
+        id: h_s("empty"), name: h_s("Empty"), models: Vec::new(),
+    });
+}
+
+fn h_menu_cases() {
+    str_println(h_s("== menus =="));
+    let agents: Vec<MsAgent> = h_agents();
+    h_show_menu(h_s("agent-none"), ms_agent_menu(None, &agents));
+    h_show_menu(h_s("agent-build"), ms_agent_menu(h_opt_str("build"), &agents));
+    h_show_menu(h_s("agent-explore"), ms_agent_menu(h_opt_str("explore"), &agents));
+    let no_agents: Vec<MsAgent> = Vec::new();
+    h_show_menu(h_s("agent-empty"), ms_agent_menu(None, &no_agents));
+    let defaults: Vec<MsMenuItem> = Vec::new();
+    defaults.push(ms_menu_item(h_s("D"), h_s("v"), None, h_s(""), None,
+                               false, h_s("")));
+    h_show_menu(h_s("item-defaults"), defaults);
+    let full: Vec<MsMenuItem> = Vec::new();
+    full.push(ms_menu_item(h_s("D"), h_s("v"), h_opt_str("desc"),
+                           h_s("cat"), h_opt_str("foot"), true, h_s("kw")));
+    h_show_menu(h_s("item-full"), full);
+    let providers: Vec<MsCatalogProvider> = h_providers();
+    h_show_menu(h_s("model-none"), ms_model_menu(None, &providers));
+    h_show_menu(h_s("model-current"), ms_model_menu(
+        Some(model_ref_make(h_s("opencode"), h_s("free-1"), None)),
+        &providers));
+    h_show_menu(h_s("model-current-deprecated"), ms_model_menu(
+        Some(model_ref_make(h_s("openai"), h_s("gpt-old"), None)),
+        &providers));
+    let no_providers: Vec<MsCatalogProvider> = Vec::new();
+    h_show_menu(h_s("model-empty"), ms_model_menu(None, &no_providers));
+    let out: Str = str_cat(h_s("model-menu-empty "),
+                           h_esc(ms_model_menu_empty(true)));
+    out = str_cat(str_cat(out, h_s(" ")), h_esc(ms_model_menu_empty(false)));
+    str_println(out);
+    let lh: Vec<Str> = Vec::new();
+    lh.push(h_s("low")); lh.push(h_s("high"));
+    h_show_menu(h_s("variant-none"), ms_variant_menu(None, &lh));
+    h_show_menu(h_s("variant-high"), ms_variant_menu(h_opt_str("high"), &lh));
+    let no_variants: Vec<Str> = Vec::new();
+    h_show_menu(h_s("variant-empty"), ms_variant_menu(None, &no_variants));
+    let dl: Vec<Str> = Vec::new();
+    dl.push(h_s("default")); dl.push(h_s("low"));
+    h_show_menu(h_s("variant-default-name"),
+                ms_variant_menu(h_opt_str("default"), &dl));
+    let fout: Str = str_cat(h_s("footer rows="), h_int(ms_footer_menu_rows()));
+    fout = str_cat(str_cat(fout, h_s(" compact=")),
+                   h_int(ms_footer_compact_width()));
+    str_println(fout);
+    h_normalize_case(None);
+    h_normalize_case(h_opt_str("default"));
+    h_normalize_case(h_opt_str("Default"));
+    h_normalize_case(h_opt_str("high"));
+    h_normalize_case(h_opt_str(""));
+    h_cycle_case(None, &no_variants);
+    let only_default: Vec<Str> = Vec::new(); only_default.push(h_s("default"));
+    h_cycle_case(None, &only_default);
+    h_cycle_case(None, &lh);
+    h_cycle_case(h_opt_str("default"), &lh);
+    h_cycle_case(h_opt_str("low"), &lh);
+    h_cycle_case(h_opt_str("high"), &lh);
+    h_cycle_case(h_opt_str("mid"), &lh);
+    let dldh: Vec<Str> = Vec::new();
+    dldh.push(h_s("default")); dldh.push(h_s("low"));
+    dldh.push(h_s("default")); dldh.push(h_s("high"));
+    h_cycle_case(h_opt_str("low"), &dldh);
+    let only: Vec<Str> = Vec::new(); only.push(h_s("only"));
+    h_cycle_case(None, &only);
+    h_cycle_case(h_opt_str("only"), &only);
+    h_resolve_variant_case(h_opt_str("high"), h_opt_str("low"),
+                           h_opt_str("low"), &lh);
+    let low_only: Vec<Str> = Vec::new(); low_only.push(h_s("low"));
+    h_resolve_variant_case(h_opt_str("default"), h_opt_str("low"), None,
+                           &low_only);
+    h_resolve_variant_case(None, h_opt_str("low"), h_opt_str("high"), &lh);
+    h_resolve_variant_case(None, h_opt_str("mid"), h_opt_str("high"), &lh);
+    h_resolve_variant_case(None, None, h_opt_str("high"), &lh);
+    let high_only: Vec<Str> = Vec::new(); high_only.push(h_s("high"));
+    h_resolve_variant_case(None, h_opt_str("default"), h_opt_str("high"),
+                           &high_only);
+    h_resolve_variant_case(None, h_opt_str("anything"), None, &no_variants);
+    h_resolve_variant_case(None, None, h_opt_str("anything"), &no_variants);
+    h_resolve_variant_case(None, None, None, &low_only);
+    h_resolve_variant_case(h_opt_str("unlisted"), None, None, &low_only);
+    h_model_label_case(&providers,
+        model_ref_make(h_s("openai"), h_s("gpt-x"), None), None);
+    h_model_label_case(&providers,
+        model_ref_make(h_s("openai"), h_s("gpt-x"), None),
+        h_opt_str("high"));
+    h_model_label_case(&providers,
+        model_ref_make(h_s("openai"), h_s("unknown"), None), None);
+    h_model_label_case(&providers,
+        model_ref_make(h_s("nope"), h_s("m"), None), h_opt_str("v"));
+    h_model_label_case(&providers,
+        model_ref_make(h_s("empty"), h_s("m"), None), None);
+    h_menu_state_case(h_s("create"), ms_menu_create(8));
+    h_menu_state_case(h_s("create-3"), ms_menu_create(3));
+    h_menu_state_case(h_s("create-0"), ms_menu_create(0));
+    h_menu_state_case(h_s("create-neg"), ms_menu_create(0 - 2));
+    h_reconcile_case("empty", 0, 0, 8, 0);
+    h_reconcile_case("neg-count", 3, 2, 8, 0 - 1);
+    h_reconcile_case("clamp-high", 20, 0, 8, 10);
+    h_reconcile_case("clamp-neg", 0 - 3, 0, 8, 10);
+    h_reconcile_case("offset-up", 2, 5, 8, 20);
+    h_reconcile_case("offset-down", 15, 0, 8, 20);
+    h_reconcile_case("offset-same", 5, 2, 8, 20);
+    h_reconcile_case("offset-neg", 0, 0 - 4, 8, 20);
+    h_reconcile_case("exact-end", 7, 0, 8, 20);
+    h_reconcile_case("past-end", 8, 0, 8, 20);
+    h_menu_move_case("down", 0, 0, 8, 20, 1);
+    h_menu_move_case("up-at-top", 0, 0, 8, 20, 0 - 1);
+    h_menu_move_case("down-at-end", 19, 12, 8, 20, 1);
+    h_menu_move_case("jump", 0, 0, 8, 20, 15);
+    h_menu_move_case("jump-back", 15, 8, 8, 20, 0 - 20);
+    h_menu_move_case("empty", 0, 0, 8, 0, 1);
+    h_menu_move_case("scroll", 7, 0, 8, 20, 1);
+    h_menu_move_case("scroll-up", 8, 1, 8, 20, 0 - 1);
+    let letters: Vec<Str> = Vec::new();
+    letters.push(h_s("a")); letters.push(h_s("b")); letters.push(h_s("c"));
+    letters.push(h_s("d")); letters.push(h_s("e")); letters.push(h_s("f"));
+    letters.push(h_s("g")); letters.push(h_s("h")); letters.push(h_s("i"));
+    letters.push(h_s("j"));
+    let items: Vec<MsMenuItem> = ms_variant_menu(None, &letters);
+    h_visible_case("top", 0, 0, 8, &items);
+    h_visible_case("mid", 5, 3, 4, &items);
+    h_visible_case("past", 0, 20, 8, &items);
+    h_visible_case("neg-offset", 0, 0 - 2, 4, &items);
+    h_visible_case("all", 0, 0, 100, &items);
+}
+
+fn h_normalize_case(v: Option<Str>) {
+    let out: Str = str_cat(h_s("normalize "), h_opt(v));
+    out = str_cat(str_cat(out, h_s(" = ")),
+                  h_opt(ms_normalize_variant(v)));
+    str_println(out);
+}
+
+fn h_cycle_case(cur: Option<Str>, variants: &Vec<Str>) {
+    let out: Str = str_cat(h_s("cycle "), h_opt(cur));
+    out = str_cat(str_cat(out, h_s(" ")), h_strs(variants));
+    out = str_cat(str_cat(out, h_s(" = ")),
+                  h_opt(ms_cycle_variant(cur, variants)));
+    str_println(out);
+}
+
+fn h_resolve_variant_case(input: Option<Str>, session: Option<Str>,
+                          saved: Option<Str>, variants: &Vec<Str>) {
+    let out: Str = str_cat(h_s("resolve-variant "), h_opt(input));
+    out = str_cat(str_cat(out, h_s(" ")), h_opt(session));
+    out = str_cat(str_cat(out, h_s(" ")), h_opt(saved));
+    out = str_cat(str_cat(out, h_s(" ")), h_strs(variants));
+    out = str_cat(str_cat(out, h_s(" = ")),
+                  h_opt(ms_resolve_variant(input, session, saved, variants)));
+    str_println(out);
+}
+
+fn h_model_label_case(providers: &Vec<MsCatalogProvider>, r: ModelRef,
+                      variant: Option<Str>) {
+    let out: Str = str_cat(h_s("model-label "), h_model_opt(Some(r)));
+    out = str_cat(str_cat(out, h_s(" ")), h_opt(variant));
+    out = str_cat(str_cat(out, h_s(" = ")),
+                  h_esc(ms_format_model_label(providers, r, variant)));
+    str_println(out);
+}
+
+fn h_menu_state_case(label: Str, s: MsMenuState) {
+    let out: Str = str_cat(h_s("menu-state "), label);
+    out = str_cat(str_cat(out, h_s(" sel=")), h_int(s.selected));
+    out = str_cat(str_cat(out, h_s(" offset=")), h_int(s.offset));
+    out = str_cat(str_cat(out, h_s(" limit=")), h_int(s.limit));
+    str_println(out);
+}
+
+fn h_ms(sel: i64, offset: i64, limit: i64) -> MsMenuState {
+    return MsMenuState { selected: sel, offset: offset, limit: limit };
+}
+
+fn h_reconcile_case(label: string, sel: i64, offset: i64, limit: i64,
+                    count: i64) {
+    let state: MsMenuState = h_ms(sel, offset, limit);
+    h_menu_state_case(str_cat(h_s("reconcile-"), h_s(label)),
+                      ms_menu_reconcile(&state, count));
+}
+
+fn h_menu_move_case(label: string, sel: i64, offset: i64, limit: i64,
+                    count: i64, dir: i64) {
+    let state: MsMenuState = h_ms(sel, offset, limit);
+    h_menu_state_case(str_cat(h_s("move-"), h_s(label)),
+                      ms_menu_move(&state, count, dir));
+}
+
+fn h_visible_case(label: string, sel: i64, offset: i64, limit: i64,
+                  items: &Vec<MsMenuItem>) {
+    let state: MsMenuState = h_ms(sel, offset, limit);
+    h_show_menu(str_cat(h_s("visible-"), h_s(label)),
+                ms_menu_visible(&state, items));
+}
+
+fn h_show_candidates(label: Str, xs: Vec<MsMentionCandidate>) {
+    let out: Str = str_cat(h_s("candidates "), label);
+    out = str_cat(out, h_s(" ["));
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        let kind: Str = match xs[i].kind {
+            MsMentionKind::MentionAgent => { h_s("agent") },
+            MsMentionKind::MentionFile => { h_s("file") },
+            MsMentionKind::MentionReference => { h_s("ref") }
+        };
+        out = str_cat(out, kind);
+        out = str_cat(str_cat(out, h_s("|")), h_esc(xs[i].display));
+        out = str_cat(str_cat(out, h_s("|")), h_esc(xs[i].value));
+        out = str_cat(str_cat(out, h_s("|")), h_opt(xs[i].description));
+        out = str_cat(str_cat(out, h_s("|")), h_bool(xs[i].directory));
+        out = str_cat(str_cat(out, h_s("|")), h_opt(xs[i].mime));
+        i = i + 1;
+    }
+    out = str_cat(out, h_s("]"));
+    str_println(out);
+}
+
+fn h_mention_query_case(text: string, cursor: i64) {
+    let text_str: Str = h_s(text);
+    let r: MsMentionQuery = ms_mention_query(text_str, cursor);
+    let out: Str = str_cat(h_s("mention-query "), h_esc(text_str));
+    out = str_cat(str_cat(out, h_s(" ")), h_int(cursor));
+    out = str_cat(out, h_s(" = "));
+    if r.has {
+        out = str_cat(out, h_int(r.index));
+        out = str_cat(str_cat(out, h_s(":")), h_esc(r.query));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    str_println(out);
+}
+
+fn h_mention_cases() {
+    str_println(h_s("== mentions =="));
+    h_mention_query_case("", 0);
+    h_mention_query_case("hello", 5);
+    h_mention_query_case("@ag", 3);
+    h_mention_query_case("hi @ag", 6);
+    h_mention_query_case("hi @ag rest", 6);
+    h_mention_query_case("hi @ag rest", 11);
+    h_mention_query_case("a@b", 3);
+    h_mention_query_case("@a @b", 5);
+    h_mention_query_case("@a @b", 2);
+    h_mention_query_case("x\t@y", 4);
+    h_mention_query_case("x\n@y", 4);
+    h_mention_query_case("x\r@y", 4);
+    h_mention_query_case("@", 1);
+    h_mention_query_case("hi @", 4);
+    h_mention_query_case("@a b", 2);
+    h_mention_query_case("@a b", 4);
+    h_mention_query_case("@@x", 3);
+    h_mention_query_case(" @x", 3);
+    h_mention_query_case("@x", 100);
+    h_mention_query_case("hi @ag", 3);
+    h_mention_query_case("hi @ag", 4);
+    let agents: Vec<MsAgent> = h_agents();
+    h_show_candidates(h_s("agents"), ms_agent_mentions(&agents));
+    let files: Vec<Str> = Vec::new();
+    files.push(h_s("src/main.ml")); files.push(h_s("src/"));
+    files.push(h_s("README.md")); files.push(h_s(""));
+    files.push(h_s("a b.txt"));
+    h_show_candidates(h_s("files"), ms_file_mentions(&files));
+    let references: Vec<MsReference> = Vec::new();
+    references.push(MsReference { name: h_s("docs"),
+        description: h_opt_str("Documentation"), source: h_s("src1") });
+    references.push(MsReference { name: h_s("src"), description: None,
+        source: h_s("src2") });
+    references.push(MsReference { name: h_s("test"),
+        description: h_opt_str(""), source: h_s("src3") });
+    h_show_candidates(h_s("refs"), ms_reference_mentions(&references));
+    h_fuzzy_match_case("", "abc");
+    h_fuzzy_match_case("a", "");
+    h_fuzzy_match_case("abc", "abc");
+    h_fuzzy_match_case("ac", "abc");
+    h_fuzzy_match_case("ca", "abc");
+    h_fuzzy_match_case("ABC", "abc");
+    h_fuzzy_match_case("exp", "Explore");
+    h_fuzzy_match_case("xyz", "abc");
+    h_fuzzy_match_case("a b", "a x b");
+    h_fuzzy_match_case("ab", "a b");
+    let cafe: Str = h_cafe();
+    h_fuzzy_match_str_case(h_s("caf"), cafe);
+    h_fuzzy_match_str_case(h_s("cafe"), cafe);
+    let queries: Vec<Str> = Vec::new();
+    queries.push(h_s("")); queries.push(h_s("e")); queries.push(h_s("ex"));
+    queries.push(h_s("gen")); queries.push(h_s("doc")); queries.push(h_s("s"));
+    queries.push(h_s("xyz")); queries.push(h_s("a")); queries.push(h_s("te"));
+    queries.push(h_s("e x"));
+    let i: i64 = 0;
+    while i < len(queries) {
+        h_show_candidates(
+            str_cat(h_s("mention-candidates-"), queries[i]),
+            ms_mention_candidates(queries[i], &agents, &files, &references));
+        i = i + 1;
+    }
+    h_apply_case("hi @ag rest", 6, "agent1");
+    h_apply_case("@x", 2, "file.txt");
+    h_apply_case("no mention", 5, "x");
+    h_apply_case("hi @", 4, "y");
+    h_apply_case("a@b", 3, "z");
+    h_apply_case("@a @b end", 5, "second");
+}
+
+fn h_cafe() -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push(99); b.push(97); b.push(102); b.push(195); b.push(169);
+    return str_from_vec(b);
+}
+
+fn h_fuzzy_match_case(q: string, t: string) {
+    h_fuzzy_match_str_case(h_s(q), h_s(t));
+}
+
+fn h_fuzzy_match_str_case(q: Str, t: Str) {
+    let out: Str = str_cat(h_s("fuzzy-match "), h_esc(q));
+    out = str_cat(str_cat(out, h_s(" ")), h_esc(t));
+    out = str_cat(str_cat(out, h_s(" = ")), h_bool(ms_fuzzy_match(q, t)));
+    str_println(out);
+}
+
+fn h_apply_case(text: string, cursor: i64, value: string) {
+    let text_str: Str = h_s(text);
+    let value_str: Str = h_s(value);
+    let cand: MsMentionCandidate = MsMentionCandidate {
+        kind: MsMentionKind::MentionFile,
+        display: str_cat(h_s("@"), value_str), value: value_str,
+        description: None, directory: false,
+        mime: h_opt_str("text/plain"),
+    };
+    let r: MsApplyMention = ms_apply_mention(text_str, cursor, &cand);
+    let out: Str = str_cat(h_s("apply-mention "), h_esc(text_str));
+    out = str_cat(str_cat(out, h_s(" ")), h_int(cursor));
+    out = str_cat(str_cat(out, h_s(" ")), h_esc(value_str));
+    out = str_cat(str_cat(out, h_s(" = ")), h_esc(r.text));
+    out = str_cat(str_cat(out, h_s(" ")), h_int(r.cursor));
+    str_println(out);
+}
+
+fn h_show_theme(label: string, t: MsMiniTheme) {
+    let out: Str = str_cat(h_s("theme "), h_s(label));
+    out = str_cat(str_cat(out, h_s(" bg=")), h_color(t.background));
+    out = str_cat(str_cat(out, h_s(" ast=")), h_color(t.action_secondary_text));
+    out = str_cat(str_cat(out, h_s(" afbg=")), h_color(t.action_focused_bg));
+    out = str_cat(str_cat(out, h_s(" aft=")), h_color(t.action_focused_text));
+    out = str_cat(str_cat(out, h_s(" fft=")), h_color(t.formfield_text));
+    out = str_cat(str_cat(out, h_s(" fffbg=")), h_color(t.formfield_focused_bg));
+    out = str_cat(str_cat(out, h_s(" ffft=")), h_color(t.formfield_focused_text));
+    out = str_cat(str_cat(out, h_s(" sel=")), h_color(t.selection));
+    out = str_cat(str_cat(out, h_s(" run=")), h_color(t.running));
+    out = str_cat(str_cat(out, h_s(" q=")), h_color(t.question));
+    out = str_cat(str_cat(out, h_s(" perm=")), h_color(t.permission_color));
+    out = str_cat(str_cat(out, h_s(" ok=")), h_color(t.success));
+    out = str_cat(str_cat(out, h_s(" link=")), h_color(t.link));
+    out = str_cat(out, h_s(" cat=["));
+    let i: i64 = 0;
+    while i < len(t.categorical) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_color(t.categorical[i]));
+        i = i + 1;
+    }
+    out = str_cat(str_cat(out, h_s("] warn=")), h_color(t.warning));
+    out = str_cat(str_cat(out, h_s(" err=")), h_color(t.error_color));
+    out = str_cat(str_cat(out, h_s(" muted=")), h_color(t.muted));
+    out = str_cat(str_cat(out, h_s(" text=")), h_color(t.text));
+    out = str_cat(str_cat(out, h_s(" shade=")), h_color(t.shade));
+    out = str_cat(str_cat(out, h_s(" surface=")), h_color(t.surface));
+    out = str_cat(str_cat(out, h_s(" pane=")), h_color(t.pane));
+    out = str_cat(str_cat(out, h_s(" border=")), h_color(t.border));
+    out = str_cat(str_cat(out, h_s(" line=")), h_color(t.line));
+    out = str_cat(str_cat(out, h_s(" esys=")), h_color(t.entry_system));
+    out = str_cat(str_cat(out, h_s(" euser=")), h_color(t.entry_user));
+    out = str_cat(str_cat(out, h_s(" easst=")), h_color(t.entry_assistant));
+    out = str_cat(str_cat(out, h_s(" ereas=")), h_color(t.entry_reasoning));
+    out = str_cat(str_cat(out, h_s(" etool=")), h_color(t.entry_tool));
+    out = str_cat(str_cat(out, h_s(" eerr=")), h_color(t.entry_error));
+    out = str_cat(str_cat(out, h_s(" sl=")), h_color(t.splash_left));
+    out = str_cat(str_cat(out, h_s(" sr=")), h_color(t.splash_right));
+    out = str_cat(str_cat(out, h_s(" sls=")), h_color(t.splash_left_shadow));
+    str_println(out);
+}
+
+fn h_theme_cases() {
+    str_println(h_s("== theme =="));
+    h_show_theme("default", ms_default_theme());
+    let dark: TtTheme = tt_opencode_dark();
+    h_show_theme("dark", ms_theme_of_tui(&dark));
+    let light: TtTheme = tt_opencode_light();
+    h_show_theme("light", ms_theme_of_tui(&light));
+    h_show_theme("mono-light", ms_mono_theme(TtMode::Light));
+    h_show_theme("mono-dark", ms_mono_theme(TtMode::Dark));
+    let theme: MsMiniTheme = ms_default_theme();
+    let kinds: Vec<MsEntryKind> = Vec::new();
+    kinds.push(MsEntryKind::User);
+    kinds.push(MsEntryKind::Assistant);
+    kinds.push(MsEntryKind::Reasoning);
+    kinds.push(MsEntryKind::Tool);
+    kinds.push(MsEntryKind::System);
+    kinds.push(MsEntryKind::ErrorEntry);
+    kinds.push(MsEntryKind::Summary);
+    let i: i64 = 0;
+    while i < len(kinds) {
+        let out: Str = str_cat(h_s("entry-color "), h_kind_str(kinds[i]));
+        out = str_cat(str_cat(out, h_s(" ")),
+                      h_color(ms_entry_color(&theme, kinds[i])));
+        str_println(out);
+        i = i + 1;
+    }
+    h_paint_cases("enabled", true, &theme);
+    h_paint_cases("disabled", false, &theme);
+    let mono: MsMiniTheme = ms_mono_theme(TtMode::Dark);
+    let entry: MsEntry = MsEntry { kind: MsEntryKind::User, text: h_s("x") };
+    let out: Str = str_cat(h_s("paint-mono "),
+        h_esc(ms_paint_menu_item(true, &mono, true, h_s("row"))));
+    out = str_cat(str_cat(out, h_s(" ")),
+                  h_esc(ms_paint_entry(true, &mono, &entry, h_s("hi"))));
+    str_println(out);
+}
+
+fn h_paint_cases(label: string, enabled: bool, theme: &MsMiniTheme) {
+    let label_str: Str = h_s(label);
+    let kinds: Vec<MsEntryKind> = Vec::new();
+    kinds.push(MsEntryKind::User);
+    kinds.push(MsEntryKind::Assistant);
+    kinds.push(MsEntryKind::ErrorEntry);
+    let i: i64 = 0;
+    while i < len(kinds) {
+        let entry: MsEntry = MsEntry { kind: kinds[i], text: h_s("x") };
+        let out: Str = str_cat(h_s("paint-entry "), label_str);
+        out = str_cat(str_cat(out, h_s(" ")), h_kind_str(kinds[i]));
+        out = str_cat(str_cat(out, h_s(" ")),
+                      h_esc(ms_paint_entry(enabled, theme, &entry, h_s("line"))));
+        str_println(out);
+        i = i + 1;
+    }
+    let out: Str = str_cat(h_s("paint-menu "), label_str);
+    out = str_cat(str_cat(out, h_s(" sel=")),
+                  h_esc(ms_paint_menu_item(enabled, theme, true, h_s("row"))));
+    out = str_cat(str_cat(out, h_s(" unsel=")),
+                  h_esc(ms_paint_menu_item(enabled, theme, false, h_s("row"))));
+    str_println(out);
+    let perm: MsPermState = h_perm_mk(None);
+    let form1: MsForm = h_form1();
+    let form_state: MsFormState = ms_form_create(&form1);
+    let prompt_view: MsFooterView = ms_pick_blocker_view(None, None);
+    let perm_view: MsFooterView = ms_pick_blocker_view(Some(perm), None);
+    let form_view: MsFooterView =
+        ms_pick_blocker_view(None, Some(form_state));
+    let sout: Str = str_cat(h_s("paint-status "), label_str);
+    sout = str_cat(str_cat(sout, h_s(" prompt=")),
+                   h_esc(ms_paint_status(enabled, theme, &prompt_view, h_s("st"))));
+    sout = str_cat(str_cat(sout, h_s(" perm=")),
+                   h_esc(ms_paint_status(enabled, theme, &perm_view, h_s("st"))));
+    sout = str_cat(str_cat(sout, h_s(" form=")),
+                   h_esc(ms_paint_status(enabled, theme, &form_view, h_s("st"))));
+    str_println(sout);
+    let rout: Str = str_cat(h_s("paint-rail "), label_str);
+    rout = str_cat(str_cat(rout, h_s(" ")),
+                   h_esc(ms_paint_prompt_rail(enabled, theme, h_s("|"))));
+    rout = str_cat(str_cat(rout, h_s(" empty=")),
+                   h_esc(ms_paint_prompt_rail(enabled, theme, h_s(""))));
+    str_println(rout);
+}
+
+fn main() {
+    h_take_last_cases();
+    h_target_cases();
+    h_replay_cases();
+    h_queue_cases();
+    h_queued_cases();
+    h_perm_cases();
+    h_form_basics();
+    h_form_move_cases();
+    h_form_validate_cases();
+    h_form_commit_cases();
+    h_menu_cases();
+    h_mention_cases();
+    h_theme_cases();
+}

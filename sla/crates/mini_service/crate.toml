@@ -1,0 +1,2 @@
+name = "mini_service"
+entry = "src/mini_service.sla"
