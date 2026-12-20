@@ -1,0 +1,86 @@
+// Grapheme cluster tables for form_present, extracted mechanically
+// from lib/tui_util.ml (extend/spacing_mark/prepend/
+// extended_pictographic ranges, virama list) by
+// ococ-port-s-evidence/gen_fp_tables.py. Values are base36-packed
+// (lo,hi) pairs decoded at build time (unicode_norm pattern).
+@import "../../str_util/src/str_util.sla"
+
+fn fp_b36_digit(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    return b - 87;
+}
+
+fn fp_decode_table(s: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let cur: i64 = 0;
+    let have: bool = false;
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 44 {
+            out.push(cur);
+            cur = 0;
+            have = false;
+        } else {
+            cur = cur * 36 + fp_b36_digit(b);
+            have = true;
+        };
+        i = i + 1;
+    }
+    if have { out.push(cur); };
+    return out;
+}
+
+// OCaml in_ranges bisection over (lo,hi) pairs packed flat.
+fn fp_in_ranges(flat: &Vec<i64>, cp: i64) -> bool {
+    let lo: i64 = 0;
+    let hi: i64 = len(flat) / 2 - 1;
+    let found: bool = false;
+    while !found && lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        let a: i64 = flat[mid * 2];
+        let b: i64 = flat[mid * 2 + 1];
+        if cp < a { hi = mid - 1; } else if cp > b { lo = mid + 1; } else { found = true; };
+    }
+    return found;
+}
+
+fn fp_extend_ranges() -> Vec<i64> { return fp_decode_table(str_from_string("lc,of,w3,w9,13l,14t,14v,14v,14x,14y,150,153,174,17e,18r,19b,19s,19s,1cm,1cs,1cv,1d0,1d3,1d4,1d6,1d9,1e9,1e9,1f4,1fu,1ie,1io,1kb,1kj,1li,1ll,1ln,1lv,1lx,1lz,1m1,1m5,1nd,1nf,1qr,1s2,1tm,1tm,1to,1to,1tt,1u0,1u5,1u5,1u9,1uf,1uq,1ur,1vl,1vl,1x8,1x8,1xd,1xg,1xp,1xp,1ya,1yb,1z5,1z6,20s,20s,20x,20y,213,214,217,219,21d,21d,228,229,22d,22d,22p,22q,24c,24c,24h,24l,24n,24o,24t,24t,25e,25f,269,269,27w,27w,27z,27z,281,284,28d,28d,28m,28m,28y,28z,29u,29u,2bk,2bk,2bx,2bx,2dc,2dc,2f2,2f4,2fa,2fc,2fe,2fh,2fp,2fq,2g2,2g3,2gx,2gx,2ik,2ik,2in,2in,2iu,2iu,2j0,2j1,2jm,2jn,2kh,2kh,2m9,2mc,2ml,2ml,2n6,2n7,2q2,2q2,2qa,2qc,2qe,2qe,2sx,2sx,2t0,2t6,2tj,2tq,2wh,2wh,2wk,2wp,2wr,2ws,2x4,2x9,2zc,2zd,305,305,307,307,309,309,31t,326,328,32c,32e,32f,32l,32v,32x,33w,346,346,371,374,376,37b,37d,37e,37h,37i,388,389,38e,38g,38x,390,39e,39e,39h,39i,39p,39p,3a5,3a5,3fk,3jz,3tp,3tr,4k2,4k4,4ky,4l0,4lu,4lv,4mq,4mr,4ok,4ol,4on,4ot,4p2,4p2,4p5,4pf,4pp,4pp,4qz,4r2,4vd,4vd,4yo,4yq,4yv,4yw,4z6,4z6,4zd,4zf,55j,55k,55n,55n,57a,57a,57c,57i,57k,57k,57m,57m,57p,57w,583,58c,58f,58f,59s,5a6,5c0,5c3,5dg,5dg,5di,5dm,5do,5do,5du,5du,5ez,5f7,5fk,5fl,5gi,5gl,5go,5gp,5gr,5gt,5ie,5ie,5ig,5ih,5il,5il,5in,5ip,5kc,5kj,5km,5kn,5ow,5oy,5p0,5pc,5pe,5pk,5pp,5pp,5pw,5pw,5q0,5q1,5vk,5x1,5x8,5xb,6bw,6bw,6hc,6i8,8vj,8vl,8zj,8zj,928,933,9ii,9in,9ll,9lm,wvj,wvm,wvo,wvx,wwu,wwv,wz4,wz5,x6q,x6q,x6u,x6u,x6z,x6z,x7p,x7q,xc4,xc4,xcw,xdd,xeu,xf1,xfr,xg1,xhc,xhe,xir,xir,xiu,xix,xj0,xj0,xk5,xk5,xm1,xm6,xm9,xma,xmd,xme,xmr,xmr,xn0,xn0,xoc,xoc,xps,xps,xpu,xpw,xpz,xq0,xq6,xq7,xq9,xq9,xrg,xrh,xrq,xrq,xyd,xyd,xyg,xyg,xyl,xyl,1dlq,1dlq,1e68,1e6n,1e74,1e7j,1eyl,1eyl,1f4w,1f4w,1f92,1f96,1gjl,1gjn,1gjp,1gjq,1gjw,1gjz,1gl4,1gl6,1glb,1glb,1gpx,1gpy,1hq9,1hq9,1hrs,1hs6,1htc,1htc,1htf,1htg,1htr,1htt,1hv7,1hva,1hvd,1hve,1hxc,1hxe,1hyf,1hyj,1hyl,1hys,1i0j,1i0j,1i0w,1i0x,1i2e,1i2m,1i2y,1i30,1i5r,1i5t,1i5w,1i5w,1i5y,1i5z,1ian,1ian,1iar,1iay,1ibk,1ibl,1id8,1id8,1idc,1idc,1iee,1iek,1ieo,1ies,1ik8,1ikf,1iki,1ikk,1ikm,1ikm,1inn,1ins,1inu,1inu,1inz,1io0,1io2,1io3,1iuq,1iut,1iv0,1iv1,1iv3,1iv4,1ivw,1ivx,1iyb,1iyi,1iyl,1iyl,1iyn,1iyo,1j1n,1j1n,1j1p,1j1p,1j1s,1j1x,1j1z,1j1z,1j4t,1j4v,1j4y,1j51,1j53,1j57,1jpd,1jpm,1jqr,1jqw,1jqz,1jr2,1jrb,1jrb,1jrl,1jrq,1jrt,1jrv,1jt6,1jti,1jtk,1jtl,1k4w,1k52,1k54,1k59,1k5b,1k5b,1k7m,1k87,1k8a,1k8g,1k8i,1k8j,1k8l,1k8m,1zow,1zp0,1zqo,1zqu,20jz,20jz,20lr,20lu,20o4,20o4,2ftp,2ftq,2jxj,2jxl,2jy3,2jya,2jyd,2jyj,2jze,2jzh,2k3m,2k3o,2lmo,2lo6,2lob,2lpo,2lpx,2lpx,2lqc,2lqc,2lqz,2lr3,2lr5,2lrj,2ok0,2ok6,jo5c,jobz")); }
+fn fp_spacing_mark_ranges() -> Vec<i64> { return fp_decode_table(str_from_string("1s3,1s3,1tn,1tn,1tq,1ts,1u1,1u4,1u6,1u7,1vm,1vn,1xa,1xc,1xj,1xk,1xn,1xo,1xz,1xz,1z7,1z7,20u,20w,22r,22r,24e,24g,24p,24p,24r,24s,26a,26b,27y,27y,280,280,287,288,28b,28c,28n,28n,2bi,2bj,2bl,2bm,2bq,2bs,2bu,2bw,2c7,2c7,2dd,2df,2f5,2f8,2gy,2gz,2im,2im,2io,2is,2iv,2iw,2iy,2iz,2j9,2ja,2ki,2kj,2m6,2m8,2me,2mg,2mi,2mk,2mv,2mv,2o2,2o2,2q2,2q2,2q7,2q9,2qg,2qn,2r6,2r7,2sy,2sz,2th,2ti,2wi,2wj,2x1,2x2,30e,30e,30f,30f,327,327,36z,370,375,375,37c,37c,37f,37g,386,387,38i,38k,38n,38t,39f,39g,39j,39o,39r,39r,3a2,3a4,4om,4om,4ou,4p1,4p3,4p4,4yr,4yu,4yx,4yz,4z4,4z5,4z7,4zc,52o,534,53c,53d,55l,55m,579,579,57b,57b,57l,57l,57n,57o,57x,582,5c4,5c4,5dh,5dh,5dn,5dn,5dp,5dt,5dv,5dw,5fm,5fm,5gh,5gh,5gm,5gn,5gq,5gq,5if,5if,5ii,5ik,5im,5im,5iq,5ir,5k4,5kb,5kk,5kl,5pd,5pd,5pz,5pz,9im,9in,x3c,x3c,x7n,x7o,x7r,x7r,xa8,xa9,xbo,xc3,xg2,xg3,xhf,xhf,xis,xit,xiy,xiz,xj2,xj4,xk6,xk6,xm7,xm8,xmb,xmc,xmo,xmq,xob,xob,xpt,xpt,xpx,xpy,xq1,xq5,xq8,xq8,xqa,xqa,xqz,xr1,xyb,xyc,xye,xyf,xyh,xyi,xyk,xyk,1hqb,1hqb,1htu,1htu,1hv4,1hv6,1hvb,1hvc,1hxf,1hxf,1i0y,1i0y,1i2b,1i2d,1i2n,1i2o,1i2q,1i2r,1i2x,1i2x,1i32,1i33,1i5o,1i5q,1i5u,1i5v,1i5x,1i5x,1iao,1iaq,1ibm,1ibn,1id9,1ida,1idb,1idb,1idd,1idk,1idn,1ido,1idz,1idz,1ie5,1ie9,1ik5,1ik7,1ikg,1ikh,1ikl,1ikl,1inl,1inm,1int,1int,1inv,1iny,1io1,1io1,1iun,1iup,1iuw,1iuz,1iv2,1iv2,1iv5,1ivv,1iy8,1iya,1iyj,1iyk,1iym,1iym,1iyr,1iyr,1iz1,1iz1,1j1y,1j1y,1j40,1j41,1j44,1j44,1j4w,1j4x,1j52,1j52,1jpn,1jqq,1jqx,1jqy,1jr3,1jra,1jrc,1jre,1jrr,1jrs,1jrw,1jsz,1jt2,1jt5,1jtj,1jtj,1k4s,1k4v,1k5a,1k5a,1k5c,1k5h,1k5s,1k6k,1k7m,1k7m,1zqt,1zqt,20k1,20la,20lv,20m7,20o3,20o3,2ftr,2ftr,2jxh,2jxi,2jxp,2jxu")); }
+fn fp_prepend_ranges() -> Vec<i64> { return fp_decode_table(str_from_string("16o,16t,1ct,1ct,1e7,1e7,1ow,1ox,1r6,1r6,2mm,2mm,1gjq,1gjv,1gk5,1gk5,1gl4,1gl6,1glb,1glb,1gpx,1gpy,1hvh,1hvh,1hvx,1hvx,1i2o,1i2o,1i2q,1i2t,1i2x,1i2x,1i34,1i34,2fts,2ftv,2jxv,2jy2")); }
+fn fp_extended_pictographic_ranges() -> Vec<i64> { return fp_decode_table(str_from_string("4p,4p,4u,4u,6d8,6d8,6dl,6dl,6jm,6jm,6k9,6k9,6ms,6mx,6nd,6ne,6xm,6xn,6y0,6y0,70o,70o,72n,72n,73d,73n,73s,73u,79e,79e,7fu,7fv,7g6,7g6,7gg,7gg,7i3,7i6,7i8,7un,850,851,8hx,8hz,8ij,8ik,8k0,8k0,8k5,8k5,9io,9io,9j1,9j1,9zr,9zr,9zt,9zt,2pz4,2s5b")); }
+fn fp_virama_table() -> Vec<i64> { return fp_decode_table(str_from_string("1u5,1xp,219,24t,28d,2bx,2fh,2j1,2ml,2q2,37d,4pd,4pf,5dx,xhn,xj4,xrq,2wp,2wq,1hvd,1hyr,1i2o,1i69,1j4y,1jrb,1k5b,1zp1")); }
+
+fn fp_is_virama(virama: &Vec<i64>, cp: i64) -> bool {
+    let i: i64 = 0;
+    while i < len(virama) {
+        if virama[i] == cp { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn fp_is_control(cp: i64) -> bool {
+    if cp < 0x20 && cp != 0x0D && cp != 0x0A { return true; };
+    if cp >= 0x7F && cp <= 0x9F { return true; };
+    if cp == 0xAD || cp == 0x61C || cp == 0x180E { return true; };
+    if cp == 0x200B || (cp >= 0x200E && cp <= 0x200F) { return true; };
+    if cp >= 0x202A && cp <= 0x202E { return true; };
+    if cp >= 0x2060 && cp <= 0x2064 { return true; };
+    if cp >= 0x2066 && cp <= 0x206F { return true; };
+    if cp == 0xFEFF || (cp >= 0xFFF0 && cp <= 0xFFFB) { return true; };
+    return false;
+}
+
+// jamo classes: 0 Other, 1 L, 2 V, 3 T, 4 LV, 5 LVT
+fn fp_jamo_class(cp: i64) -> i64 {
+    if (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0xA960 && cp <= 0xA97C) { return 1; };
+    if (cp >= 0x1160 && cp <= 0x11FF) || (cp >= 0xD7B0 && cp <= 0xD7C6) { return 2; };
+    if (cp >= 0x11A8 && cp <= 0x11FF) || (cp >= 0xD7FB && cp <= 0xD7FF) { return 3; };
+    if cp >= 0xAC00 && cp <= 0xD7A3 {
+        if (cp - 0xAC00) % 28 == 0 { return 4; };
+        return 5;
+    };
+    return 0;
+}
+

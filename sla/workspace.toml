@@ -115,4 +115,5 @@ members = [
     "form_elicitation",
     "credential",
     "tool_glob",
+    "form_present",
 ]

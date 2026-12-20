@@ -1,0 +1,1212 @@
+// form_present: SLA port of ococ lib/form_present.ml (form
+// presentation seam + FormPrompt view state machine).
+//
+// The presenter callback (a mutable ref installed by the TUI) is
+// modelled as a scripted FpPresenter host fact: installed or not,
+// and the outcome it returns (TODO(G67)). The view state machine
+// is ported exactly: set_answer prepends, focus_tab wraps modulo
+// fields+1, commit_text commits in-progress text on tab switches,
+// number answers render through OCaml string_of_float (%.12g with
+// the trailing-dot rule) reproduced exactly on bignum digits.
+// Grapheme segmentation for drop_last is ported from
+// lib/tui_util.ml graphemes (tables in form_present_tables.sla).
+// drop_last on text whose last grapheme exceeds the byte length
+// (invalid UTF-8 tails) raises in the original; the port returns
+// the text unchanged (TODO(G66)); terminal text is valid UTF-8.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../form_elicitation/src/form_elicitation.sla"
+@import "form_present_tables.sla"
+
+fn fp_lit(s: string) -> Str { return str_from_string(s); }
+fn fp_len(s: Str) -> i64 { return s.len as i64; }
+
+// ---------- Json.t structural equality ----------
+
+fn fp_json_eq(a: &JsonT, b: &JsonT) -> bool {
+    return match a {
+        JsonT::JNull => {
+            match b {
+                JsonT::JNull => { true },
+                _ => { false }
+            }
+        },
+        JsonT::JBool(x) => {
+            match b {
+                JsonT::JBool(y) => { x == y },
+                _ => { false }
+            }
+        },
+        JsonT::JNumber(x) => {
+            match b {
+                JsonT::JNumber(y) => { str_equal(x, y) },
+                _ => { false }
+            }
+        },
+        JsonT::JString(x) => {
+            match b {
+                JsonT::JString(y) => { str_equal(x, y) },
+                _ => { false }
+            }
+        },
+        JsonT::JArray(xs) => {
+            match b {
+                JsonT::JArray(ys) => { fp_json_array_eq(&xs, &ys) },
+                _ => { false }
+            }
+        },
+        JsonT::JObject(xs) => {
+            match b {
+                JsonT::JObject(ys) => { fp_json_object_eq(&xs, &ys) },
+                _ => { false }
+            }
+        }
+    };
+}
+
+fn fp_json_array_eq(xs: &Vec<JsonT>, ys: &Vec<JsonT>) -> bool {
+    if len(xs) != len(ys) { return false; };
+    let i: i64 = 0;
+    while i < len(xs) {
+        if !fp_json_eq(&xs[i], &ys[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn fp_json_object_eq(xs: &Vec<JsonTField>, ys: &Vec<JsonTField>) -> bool {
+    if len(xs) != len(ys) { return false; };
+    let i: i64 = 0;
+    while i < len(xs) {
+        if !str_equal(xs[i].key, ys[i].key) { return false; };
+        if !fp_json_eq(&xs[i].value, &ys[i].value) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---------- graphemes (lib/tui_util.ml) ----------
+
+struct FpCp {
+    cp: i64,
+    start: i64,
+    step: i64,
+    invalid: bool, // cp = 0xFFFD, step 1, lead byte >= 0x80
+}
+
+fn fp_decode(s: Str, i: i64) -> FpCp {
+    let n: i64 = fp_len(s);
+    let c: i64 = str_byte(s, i as u64);
+    if c < 0x80 { return FpCp { cp: c, start: i, step: 1, invalid: false }; };
+    if c >= 0xC2 && c < 0xE0 && i + 1 < n {
+        let b1: i64 = str_byte(s, (i + 1) as u64);
+        if b1 >= 0x80 && b1 < 0xC0 {
+            return FpCp { cp: ((c & 0x1F) << 6) | (b1 & 0x3F), start: i, step: 2, invalid: false };
+        };
+    };
+    if c >= 0xE0 && c < 0xF0 && i + 2 < n {
+        let b1: i64 = str_byte(s, (i + 1) as u64);
+        let b2: i64 = str_byte(s, (i + 2) as u64);
+        let ok1: bool = true;
+        if c == 0xE0 { ok1 = b1 >= 0xA0; };
+        if c == 0xED { ok1 = b1 < 0xA0; };
+        if ok1 && b1 >= 0x80 && b1 < 0xC0 && b2 >= 0x80 && b2 < 0xC0 {
+            return FpCp { cp: ((c & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), start: i, step: 3, invalid: false };
+        };
+    };
+    if c >= 0xF0 && c <= 0xF4 && i + 3 < n {
+        let b1: i64 = str_byte(s, (i + 1) as u64);
+        let b2: i64 = str_byte(s, (i + 2) as u64);
+        let b3: i64 = str_byte(s, (i + 3) as u64);
+        let ok1: bool = true;
+        if c == 0xF0 { ok1 = b1 >= 0x90; };
+        if c == 0xF4 { ok1 = b1 < 0x90; };
+        if ok1 && b1 >= 0x80 && b1 < 0xC0 && b2 >= 0x80 && b2 < 0xC0 && b3 >= 0x80 && b3 < 0xC0 {
+            return FpCp { cp: ((c & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F), start: i, step: 4, invalid: false };
+        };
+    };
+    return FpCp { cp: 0xFFFD, start: i, step: 1, invalid: true };
+}
+
+fn fp_codepoints(s: Str) -> Vec<FpCp> {
+    let out: Vec<FpCp> = Vec::new();
+    let i: i64 = 0;
+    while i < fp_len(s) {
+        let d: FpCp = fp_decode(s, i);
+        out.push(d);
+        i = i + d.step;
+    }
+    return out;
+}
+
+fn fp_cp_text(s: Str, d: &FpCp) -> Str {
+    if d.invalid {
+        let v: Vec<u8> = Vec::new();
+        v.push(0xEF as u8);
+        v.push(0xBF as u8);
+        v.push(0xBD as u8);
+        return str_from_vec(v);
+    };
+    return str_sub(s, d.start as u64, d.step as u64);
+}
+
+struct FpTables {
+    extend: Vec<i64>,
+    spacing: Vec<i64>,
+    prepend: Vec<i64>,
+    pictographic: Vec<i64>,
+    virama: Vec<i64>,
+}
+
+fn fp_tables() -> FpTables {
+    return FpTables {
+        extend: fp_extend_ranges(),
+        spacing: fp_spacing_mark_ranges(),
+        prepend: fp_prepend_ranges(),
+        pictographic: fp_extended_pictographic_ranges(),
+        virama: fp_virama_table(),
+    };
+}
+
+fn fp_ri_run_before(cps: &Vec<FpCp>, i: i64) -> i64 {
+    let count: i64 = 0;
+    let j: i64 = i - 1;
+    while j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if cp >= 0x1F1E6 && cp <= 0x1F1FF {
+            count = count + 1;
+            j = j - 1;
+        } else {
+            return count;
+        };
+    }
+    return count;
+}
+
+fn fp_emoji_zwj_before(t: &FpTables, cps: &Vec<FpCp>, i: i64) -> bool {
+    if i < 2 { return false; };
+    if cps[i - 1].cp != 0x200D { return false; };
+    let j: i64 = i - 2;
+    while j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if fp_is_extend(t, cp) {
+            j = j - 1;
+        } else {
+            return fp_in_ranges(&t.pictographic, cp);
+        };
+    }
+    return false;
+}
+
+fn fp_jamo_break(prev: i64, cp: i64) -> bool {
+    let a: i64 = fp_jamo_class(prev);
+    let b: i64 = fp_jamo_class(cp);
+    if a == 1 && (b == 1 || b == 2 || b == 4 || b == 5) { return false; };
+    if (a == 4 || a == 2) && (b == 2 || b == 3) { return false; };
+    if (a == 5 || a == 3) && b == 3 { return false; };
+    return true;
+}
+
+fn fp_is_extend(t: &FpTables, cp: i64) -> bool {
+    if cp >= 0x1F3FB && cp <= 0x1F3FF { return true; };
+    return fp_in_ranges(&t.extend, cp);
+}
+
+fn fp_break_before(t: &FpTables, cps: &Vec<FpCp>, i: i64) -> bool {
+    if i == 0 { return true; };
+    let prev: i64 = cps[i - 1].cp;
+    let cp: i64 = cps[i].cp;
+    if prev == 0x0D && cp == 0x0A { return false; };
+    if prev == 0x0D || prev == 0x0A || fp_is_control(prev) { return true; };
+    if cp == 0x0D || cp == 0x0A || fp_is_control(cp) { return true; };
+    if !fp_jamo_break(prev, cp) { return false; };
+    if fp_is_extend(t, cp) || cp == 0x200D { return false; };
+    if fp_in_ranges(&t.spacing, cp) { return false; };
+    if fp_in_ranges(&t.prepend, prev) { return false; };
+    if fp_is_virama(&t.virama, prev) { return false; };
+    if fp_is_extend(t, prev) && i >= 2 && fp_is_virama(&t.virama, cps[i - 2].cp) { return false; };
+    if fp_emoji_zwj_before(t, cps, i) && fp_in_ranges(&t.pictographic, cp) { return false; };
+    if cp >= 0x1F1E6 && cp <= 0x1F1FF && prev >= 0x1F1E6 && prev <= 0x1F1FF && fp_ri_run_before(cps, i) % 2 == 1 { return false; };
+    return true;
+}
+
+fn fp_graphemes(s: Str) -> Vec<Str> {
+    let t: FpTables = fp_tables();
+    let cps: Vec<FpCp> = fp_codepoints(s);
+    let clusters: Vec<Str> = Vec::new();
+    let current: Str = fp_lit("");
+    let i: i64 = 0;
+    while i < len(cps) {
+        if fp_break_before(&t, &cps, i) && fp_len(current) > 0 {
+            clusters.push(current);
+            current = fp_lit("");
+        };
+        current = str_cat(current, fp_cp_text(s, &cps[i]));
+        i = i + 1;
+    }
+    if fp_len(current) > 0 { clusters.push(current); };
+    return clusters;
+}
+
+fn fp_drop_last(text: Str) -> Str {
+    let clusters: Vec<Str> = fp_graphemes(text);
+    if len(clusters) == 0 { return text; };
+    let last: Str = clusters[len(clusters) - 1];
+    if fp_len(last) > fp_len(text) { return text; }; // TODO(G66): original raises
+    return str_sub(text, 0, (fp_len(text) - fp_len(last)) as u64);
+}
+
+// ---------- OCaml string_of_float (%.12g + trailing dot) ----------
+
+struct FpDigits {
+    digits: Str, // up to 13 significant digits, first != '0' unless zero
+    exp10: i64,  // value = d.ddd * 10^exp10
+    sticky: bool,
+}
+
+fn fp_big_divmod_small(v: &Vec<u64>, d: u64) -> Vec<u64> {
+    // returns quotient limbs with remainder appended as last limb
+    let q: Vec<u64> = Vec::new();
+    let rem: u64 = 0;
+    let i: i64 = len(v) - 1;
+    while i >= 0 {
+        let cur: u64 = (rem << 32) | v[i];
+        q.push(cur / d);
+        rem = cur % d;
+        i = i - 1;
+    }
+    let out: Vec<u64> = Vec::new();
+    let j: i64 = len(q) - 1;
+    while j >= 0 {
+        out.push(q[j]);
+        j = j - 1;
+    }
+    out.push(rem);
+    return out;
+}
+
+fn fp_big_digits_pos(m: u64, e: i64) -> FpDigits {
+    let big: Vec<u64> = Vec::new();
+    big.push(m & 4294967295);
+    big.push(m >> 32);
+    big = fe_big_shl(&big, e);
+    let groups: Vec<i64> = Vec::new();
+    while !fe_big_is_zero(&big) {
+        let qr: Vec<u64> = fp_big_divmod_small(&big, 1000000000);
+        groups.push(qr[len(qr) - 1] as i64);
+        let q: Vec<u64> = Vec::new();
+        let i: i64 = 0;
+        while i < len(qr) - 1 {
+            q.push(qr[i]);
+            i = i + 1;
+        }
+        big = fe_big_norm(q);
+    }
+    let digits: Str = fp_lit("");
+    let gi: i64 = len(groups) - 1;
+    while gi >= 0 {
+        if gi == len(groups) - 1 {
+            digits = str_cat(digits, fe_i64_s(groups[gi]));
+        } else {
+            let g: Str = fe_i64_s(groups[gi]);
+            let pad: i64 = 9 - fp_len(g);
+            while pad > 0 {
+                digits = str_cat(digits, fp_lit("0"));
+                pad = pad - 1;
+            }
+            digits = str_cat(digits, g);
+        };
+        gi = gi - 1;
+    }
+    let exp10: i64 = fp_len(digits) - 1;
+    let sticky: bool = false;
+    if fp_len(digits) > 13 {
+        let i: i64 = 13;
+        while i < fp_len(digits) {
+            if str_byte(digits, i as u64) != 48 { sticky = true; };
+            i = i + 1;
+        }
+        digits = str_sub(digits, 0, 13);
+    };
+    return FpDigits { digits: digits, exp10: exp10, sticky: sticky };
+}
+
+fn fp_big_shr_digit(v: &Vec<u64>, k: i64) -> i64 {
+    let limb_shift: i64 = k / 32;
+    let bit_shift: u64 = (k % 32) as u64;
+    let lo: u64 = 0;
+    if limb_shift < len(v) { lo = v[limb_shift] >> bit_shift; };
+    let hi: u64 = 0;
+    if bit_shift != 0 && limb_shift + 1 < len(v) {
+        hi = v[limb_shift + 1] << (32 - bit_shift);
+    };
+    return (lo | hi) as i64;
+}
+
+fn fp_big_sub_digit(p: &Vec<u64>, digit: i64, k: i64) -> Vec<u64> {
+    if digit == 0 {
+        let out: Vec<u64> = Vec::new();
+        let i: i64 = 0;
+        while i < len(p) {
+            out.push(p[i]);
+            i = i + 1;
+        }
+        return out;
+    };
+    let dbig: Vec<u64> = Vec::new();
+    dbig.push(digit as u64);
+    let shifted: Vec<u64> = fe_big_shl(&dbig, k);
+    return fe_big_sub(p, &shifted);
+}
+
+fn fp_big_rem(m: u64, intpart: u64, k: i64) -> Vec<u64> {
+    let p: Vec<u64> = Vec::new();
+    p.push(m & 4294967295);
+    p.push(m >> 32);
+    p = fe_big_norm(p);
+    if intpart == 0 { return p; };
+    let ibig: Vec<u64> = Vec::new();
+    ibig.push(intpart & 4294967295);
+    ibig.push(intpart >> 32);
+    let inorm: Vec<u64> = fe_big_norm(ibig);
+    let shifted: Vec<u64> = fe_big_shl(&inorm, k);
+    return fe_big_sub(&p, &shifted);
+}
+
+fn fp_big_digits_neg(m: u64, e: i64) -> FpDigits {
+    let k: i64 = 0 - e;
+    let intpart: u64 = 0;
+    if k < 64 { intpart = m >> (k as u64); };
+    let p: Vec<u64> = fp_big_rem(m, intpart, k);
+    let digits: Str = fp_lit("");
+    let exp10: i64 = -1;
+    let started: bool = false;
+    let sticky0: bool = false;
+    if intpart != 0 {
+        digits = fe_i64_s(intpart as i64);
+        exp10 = fp_len(digits) - 1;
+        started = true;
+        if fp_len(digits) > 13 {
+            let i: i64 = 13;
+            while i < fp_len(digits) {
+                if str_byte(digits, i as u64) != 48 { sticky0 = true; };
+                i = i + 1;
+            }
+            digits = str_sub(digits, 0, 13);
+        };
+    };
+    while fp_len(digits) < 13 && !fe_big_is_zero(&p) {
+        p = fe_big_mul_small(&p, 10);
+        let digit: i64 = fp_big_shr_digit(&p, k);
+        p = fp_big_sub_digit(&p, digit, k);
+        if !started && digit == 0 {
+            exp10 = exp10 - 1;
+        } else {
+            started = true;
+            digits = str_cat(digits, str_sub(fp_lit("0123456789"), digit as u64, 1));
+        };
+    }
+    return FpDigits { digits: digits, exp10: exp10, sticky: sticky0 || !fe_big_is_zero(&p) };
+}
+
+fn fp_round12(d: FpDigits) -> FpDigits {
+    if fp_len(d.digits) <= 12 { return d; };
+    let rd: i64 = str_byte(d.digits, 12) - 48;
+    let up: bool = false;
+    if rd > 5 { up = true; };
+    if rd == 5 && (d.sticky || (str_byte(d.digits, 11) - 48) % 2 == 1) { up = true; };
+    let out: Str = str_sub(d.digits, 0, 12);
+    if !up { return FpDigits { digits: out, exp10: d.exp10, sticky: false }; };
+    let i: i64 = 11;
+    let carry: bool = true;
+    while i >= 0 && carry {
+        let c: i64 = str_byte(out, i as u64) - 48 + 1;
+        if c == 10 {
+            out = str_cat(str_cat(str_sub(out, 0, i as u64), fp_lit("0")), str_sub(out, (i + 1) as u64, (11 - i) as u64));
+        } else {
+            out = str_cat(str_cat(str_sub(out, 0, i as u64), str_sub(fp_lit("0123456789"), c as u64, 1)), str_sub(out, (i + 1) as u64, (11 - i) as u64));
+            carry = false;
+        };
+        i = i - 1;
+    }
+    if carry {
+        return FpDigits { digits: fp_lit("1"), exp10: d.exp10 + 1, sticky: false };
+    };
+    return FpDigits { digits: out, exp10: d.exp10, sticky: false };
+}
+
+fn fp_strip_zeros(s: Str) -> Str {
+    let n: i64 = fp_len(s);
+    while n > 0 && str_byte(s, (n - 1) as u64) == 48 { n = n - 1; }
+    return str_sub(s, 0, n as u64);
+}
+
+fn fp_g12_format(d: FpDigits) -> Str {
+    let x: i64 = d.exp10;
+    let digits: Str = d.digits;
+    if x < -4 || x >= 12 {
+        let frac: Str = fp_strip_zeros(str_sub(digits, 1, (fp_len(digits) - 1) as u64));
+        let mant: Str = str_sub(digits, 0, 1);
+        if fp_len(frac) > 0 { mant = str_cat(str_cat(mant, fp_lit(".")), frac); };
+        let esign: Str = fp_lit("+");
+        let ax: i64 = x;
+        if x < 0 { esign = fp_lit("-"); ax = 0 - x; };
+        let es: Str = fe_i64_s(ax);
+        if fp_len(es) < 2 { es = str_cat(fp_lit("0"), es); };
+        return str_cat(str_cat(str_cat(mant, fp_lit("e")), esign), es);
+    };
+    if x >= 0 {
+        let intpart: Str = fp_lit("");
+        let i: i64 = 0;
+        while i <= x {
+            if i < fp_len(digits) {
+                intpart = str_cat(intpart, str_sub(digits, i as u64, 1));
+            } else {
+                intpart = str_cat(intpart, fp_lit("0"));
+            };
+            i = i + 1;
+        }
+        let frac: Str = fp_lit("");
+        if fp_len(digits) > x + 1 {
+            frac = fp_strip_zeros(str_sub(digits, (x + 1) as u64, (fp_len(digits) - x - 1) as u64));
+        };
+        if fp_len(frac) == 0 { return str_cat(intpart, fp_lit(".")); };
+        return str_cat(str_cat(intpart, fp_lit(".")), frac);
+    };
+    let frac: Str = fp_lit("");
+    let zeros: i64 = 0 - x - 1;
+    while zeros > 0 {
+        frac = str_cat(frac, fp_lit("0"));
+        zeros = zeros - 1;
+    }
+    frac = str_cat(frac, fp_strip_zeros(digits));
+    return str_cat(fp_lit("0."), frac);
+}
+
+fn fp_string_of_float(bits: u64) -> Str {
+    let neg: bool = (bits >> 63) == 1;
+    let exp: i64 = ((bits >> 52) & 2047) as i64;
+    let frac: u64 = bits & 4503599627370495;
+    if exp == 2047 {
+        if frac != 0 {
+            if neg { return fp_lit("-nan"); };
+            return fp_lit("nan");
+        };
+        if neg { return fp_lit("-inf"); };
+        return fp_lit("inf");
+    };
+    if exp == 0 && frac == 0 {
+        if neg { return fp_lit("-0."); };
+        return fp_lit("0.");
+    };
+    let m: u64 = frac;
+    let e: i64 = -1074;
+    if exp != 0 {
+        m = frac + 4503599627370496;
+        e = exp - 1075;
+    };
+    let d: FpDigits = FpDigits { digits: fp_lit(""), exp10: 0, sticky: false };
+    if e >= 0 { d = fp_big_digits_pos(m, e); } else { d = fp_big_digits_neg(m, e); };
+    let body: Str = fp_g12_format(fp_round12(d));
+    if neg { return str_cat(fp_lit("-"), body); };
+    return body;
+}
+
+fn fp_number_text(bits: u64) -> Str {
+    if fe_is_integer(bits) { return fe_i64_s(fe_int_of_float(bits)); };
+    return fp_string_of_float(bits);
+}
+
+// ---------- form fields and view ----------
+
+struct FpOption {
+    value: Str,
+    label: Str,
+    has_description: bool,
+    description: Str,
+}
+
+struct FpField {
+    key: Str,
+    has_title: bool,
+    title: Str,
+    has_description: bool,
+    description: Str,
+    type_: Str,
+    required: bool,
+    custom: bool,
+    has_default: bool,
+    default: Str,
+    options: Vec<FpOption>,
+}
+
+struct FpView {
+    title: Str,
+    fields: Vec<FpField>,
+    tab: i64,
+    answers: Vec<JsonTField>,
+    selected: i64,
+    editing: bool,
+    text: Str,
+    error: Str,
+}
+
+struct FpStep {
+    view: FpView,
+    kind: i64, // 0 none, 1 answered, 2 cancelled
+    answers: Vec<JsonTField>,
+}
+
+struct FpKey {
+    kind: i64, // 0 Tab, 1 ShiftTab, 2 Up, 3 Down, 4 Enter, 5 Space, 6 Escape, 7 Backspace, 8 Char
+    text: Str,
+}
+
+fn fp_clone_answers(answers: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(answers) {
+        out.push(JsonTField { key: answers[i].key, value: json_t_clone(&answers[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fp_step_none(view: FpView) -> FpStep {
+    return FpStep { view: view, kind: 0, answers: Vec::new() };
+}
+
+fn fp_textual(field: &FpField) -> bool {
+    if str_equal(field.type_, fp_lit("number")) { return true; };
+    if str_equal(field.type_, fp_lit("integer")) { return true; };
+    return str_equal(field.type_, fp_lit("string")) && len(field.options) == 0;
+}
+
+struct FpRow {
+    value: JsonT,
+    label: Str,
+    has_description: bool,
+    description: Str,
+}
+
+fn fp_push_row(rows: Vec<FpRow>, value: JsonT, label: Str, has_description: bool, description: Str) -> Vec<FpRow> {
+    rows.push(FpRow { value: value, label: label, has_description: has_description, description: description });
+    return rows;
+}
+
+fn fp_rows_bool() -> Vec<FpRow> {
+    let rows: Vec<FpRow> = Vec::new();
+    rows = fp_push_row(rows, JsonT::JBool(true), fp_lit("Yes"), false, fp_lit(""));
+    rows = fp_push_row(rows, JsonT::JBool(false), fp_lit("No"), false, fp_lit(""));
+    return rows;
+}
+
+fn fp_rows(field: &FpField) -> Vec<FpRow> {
+    if str_equal(field.type_, fp_lit("boolean")) { return fp_rows_bool(); };
+    let rows: Vec<FpRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(field.options) {
+        rows = fp_push_row(rows, JsonT::JString(field.options[i].value), field.options[i].label, field.options[i].has_description, field.options[i].description);
+        i = i + 1;
+    }
+    return rows;
+}
+
+fn fp_has_custom(field: &FpField) -> bool {
+    if !field.custom { return false; };
+    if str_equal(field.type_, fp_lit("multiselect")) { return true; };
+    return str_equal(field.type_, fp_lit("string")) && len(field.options) > 0;
+}
+
+fn fp_single(view: &FpView) -> bool {
+    if len(view.fields) != 1 { return false; };
+    if str_equal(view.fields[0].type_, fp_lit("boolean")) { return true; };
+    return str_equal(view.fields[0].type_, fp_lit("string")) && len(view.fields[0].options) > 0;
+}
+
+fn fp_confirm(view: &FpView) -> bool {
+    return view.tab >= len(view.fields);
+}
+
+fn fp_current_idx(view: &FpView) -> i64 {
+    if view.tab < 0 || view.tab >= len(view.fields) { return -1; };
+    return view.tab;
+}
+
+fn fp_answer_idx(view: &FpView, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(view.answers) {
+        if str_equal(view.answers[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn fp_set_answer(view: FpView, key: Str, value: JsonT) -> FpView {
+    let answers: Vec<JsonTField> = Vec::new();
+    answers.push(JsonTField { key: key, value: value });
+    let i: i64 = 0;
+    while i < len(view.answers) {
+        if !str_equal(view.answers[i].key, key) {
+            answers.push(JsonTField { key: view.answers[i].key, value: json_t_clone(&view.answers[i].value) });
+        };
+        i = i + 1;
+    }
+    view.answers = answers;
+    view.error = fp_lit("");
+    return view;
+}
+
+fn fp_field_label(field: &FpField) -> Str {
+    if field.has_title { return field.title; };
+    return field.key;
+}
+
+fn fp_selected_for(view: &FpView, field: &FpField) -> i64 {
+    let ai: i64 = fp_answer_idx(view, field.key);
+    if ai < 0 { return 0; };
+    let rows: Vec<FpRow> = fp_rows(field);
+    let i: i64 = 0;
+    while i < len(rows) {
+        if fp_json_eq(&rows[i].value, &view.answers[ai].value) { return i; };
+        i = i + 1;
+    }
+    if fp_has_custom(field) { return len(rows); };
+    return 0;
+}
+
+fn fp_text_for(view: &FpView, field: &FpField) -> Str {
+    let ai: i64 = fp_answer_idx(view, field.key);
+    if ai >= 0 {
+        match view.answers[ai].value {
+            JsonT::JString(v) => {
+                if fp_textual(field) { return v; };
+                let rows: Vec<FpRow> = fp_rows(field);
+                let found: bool = false;
+                let i: i64 = 0;
+                while i < len(rows) {
+                    match rows[i].value {
+                        JsonT::JString(rv) => {
+                            if str_equal(rv, v) { found = true; };
+                        },
+                        _ => {}
+                    };
+                    i = i + 1;
+                }
+                if !found { return v; };
+            },
+            JsonT::JNumber(v) => { return v; },
+            _ => {}
+        };
+    };
+    if field.has_default { return field.default; };
+    return fp_lit("");
+}
+
+fn fp_focus_tab(view: FpView, tab: i64) -> FpView {
+    let count: i64 = len(view.fields);
+    let m: i64 = count + 1;
+    view.tab = ((tab % m) + m) % m;
+    view.editing = false;
+    view.error = fp_lit("");
+    let ci: i64 = fp_current_idx(&view);
+    if ci >= 0 {
+        view.selected = fp_selected_for(&view, &view.fields[ci]);
+        view.text = fp_text_for(&view, &view.fields[ci]);
+    };
+    return view;
+}
+
+fn fp_default_answer(field: &FpField) -> JsonT {
+    if str_equal(field.type_, fp_lit("boolean")) {
+        return JsonT::JBool(str_equal(field.default, fp_lit("true")));
+    };
+    if fp_textual(field) && !str_equal(field.type_, fp_lit("string")) {
+        return JsonT::JNumber(field.default);
+    };
+    return JsonT::JString(field.default);
+}
+
+fn fp_create_view(title: Str, fields: Vec<FpField>) -> FpView {
+    let answers: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if fields[i].has_default {
+            answers.push(JsonTField { key: fields[i].key, value: fp_default_answer(&fields[i]) });
+        };
+        i = i + 1;
+    }
+    let view: FpView = FpView {
+        title: title,
+        fields: fields,
+        tab: 0,
+        answers: answers,
+        selected: 0,
+        editing: false,
+        text: fp_lit(""),
+        error: fp_lit(""),
+    };
+    return fp_focus_tab(view, 0);
+}
+
+fn fp_answered_count(view: &FpView) -> i64 {
+    let count: i64 = 0;
+    let i: i64 = 0;
+    while i < len(view.fields) {
+        if fp_answer_idx(view, view.fields[i].key) >= 0 { count = count + 1; };
+        i = i + 1;
+    }
+    return count;
+}
+
+fn fp_validate(view: &FpView) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(view.fields) {
+        let field: FpField = view.fields[i];
+        let ai: i64 = fp_answer_idx(view, field.key);
+        if ai < 0 {
+            if field.required { return Some(fp_lit("Answer required")); };
+        } else {
+            match view.answers[ai].value {
+                JsonT::JString(s) => {
+                    if field.required && str_equal(s, fp_lit("")) { return Some(fp_lit("Answer required")); };
+                },
+                JsonT::JArray(items) => {
+                    if field.required && len(items) == 0 { return Some(fp_lit("Select at least one option")); };
+                },
+                _ => {}
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn fp_advance(view: FpView) -> FpStep {
+    if fp_single(&view) {
+        match fp_validate(&view) {
+            Some(e) => {
+                view.error = e;
+                return fp_step_none(view);
+            },
+            None => {
+                let answers: Vec<JsonTField> = fp_clone_answers(&view.answers);
+                return FpStep { view: view, kind: 1, answers: answers };
+            }
+        };
+    };
+    let next: i64 = view.tab + 1;
+    return fp_step_none(fp_focus_tab(view, next));
+}
+
+fn fp_current_values(view: &FpView, field: &FpField) -> Vec<JsonT> {
+    let values: Vec<JsonT> = Vec::new();
+    let ai: i64 = fp_answer_idx(view, field.key);
+    if ai >= 0 {
+        match view.answers[ai].value {
+            JsonT::JArray(items) => {
+                let i: i64 = 0;
+                while i < len(items) {
+                    values.push(json_t_clone(&items[i]));
+                    i = i + 1;
+                }
+            },
+            _ => {}
+        };
+    };
+    return values;
+}
+
+fn fp_values_contains(values: &Vec<JsonT>, value: &JsonT) -> bool {
+    let i: i64 = 0;
+    while i < len(values) {
+        if fp_json_eq(&values[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn fp_values_without(values: &Vec<JsonT>, value: &JsonT) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        if !fp_json_eq(&values[i], value) { out.push(json_t_clone(&values[i])); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fp_values_with(values: &Vec<JsonT>, value: JsonT) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        out.push(json_t_clone(&values[i]));
+        i = i + 1;
+    }
+    out.push(value);
+    return out;
+}
+
+fn fp_toggle_multi(view: FpView, field: &FpField, value: JsonT) -> FpView {
+    let values: Vec<JsonT> = fp_current_values(&view, field);
+    let key: Str = field.key;
+    if fp_values_contains(&values, &value) {
+        return fp_set_answer(view, key, JsonT::JArray(fp_values_without(&values, &value)));
+    };
+    return fp_set_answer(view, key, JsonT::JArray(fp_values_with(&values, value)));
+}
+
+fn fp_commit_number(view: FpView, field: &FpField) -> FpView {
+    let text: Str = fe_trim(view.text);
+    match fe_parse_f64_bits(text) {
+        Some(bits) => {
+            if str_equal(field.type_, fp_lit("integer")) && !fe_is_integer(bits) { return view; };
+            return fp_set_answer(view, field.key, JsonT::JNumber(fp_number_text(bits)));
+        },
+        None => { return view; }
+    };
+}
+
+fn fp_commit_text(view: FpView) -> FpView {
+    let ci: i64 = fp_current_idx(&view);
+    if ci < 0 { return view; };
+    if fp_textual(&view.fields[ci]) {
+        if str_equal(view.fields[ci].type_, fp_lit("number")) || str_equal(view.fields[ci].type_, fp_lit("integer")) {
+            return fp_commit_number(view, &view.fields[ci]);
+        };
+        let key: Str = view.fields[ci].key;
+        let text: Str = view.text;
+        return fp_set_answer(view, key, JsonT::JString(text));
+    };
+    if view.editing {
+        if str_equal(view.fields[ci].type_, fp_lit("multiselect")) {
+            let trimmed: Str = fe_trim(view.text);
+            if !str_equal(trimmed, fp_lit("")) {
+                let field: FpField = view.fields[ci];
+                view = fp_toggle_multi(view, &field, JsonT::JString(trimmed));
+            };
+            view.editing = false;
+            return view;
+        };
+        let key: Str = view.fields[ci].key;
+        let text: Str = view.text;
+        view = fp_set_answer(view, key, JsonT::JString(text));
+        view.editing = false;
+        return view;
+    };
+    return view;
+}
+
+fn fp_move(view: FpView, field: &FpField, delta: i64) -> FpView {
+    let rows: Vec<FpRow> = fp_rows(field);
+    let row_count: i64 = len(rows);
+    if fp_has_custom(field) { row_count = row_count + 1; };
+    if row_count == 0 { return view; };
+    view.selected = ((view.selected + delta) % row_count + row_count) % row_count;
+    return view;
+}
+
+fn fp_enter_number(view: FpView, field: &FpField) -> FpStep {
+    let text: Str = fe_trim(view.text);
+    match fe_parse_f64_bits(text) {
+        None => {
+            view.error = fp_lit("Expected a number");
+            return fp_step_none(view);
+        },
+        Some(bits) => {
+            if str_equal(field.type_, fp_lit("integer")) && !fe_is_integer(bits) {
+                view.error = fp_lit("Expected an integer");
+                return fp_step_none(view);
+            };
+            let key: Str = field.key;
+            return fp_advance(fp_set_answer(view, key, JsonT::JNumber(fp_number_text(bits))));
+        }
+    };
+}
+
+fn fp_enter_textual(view: FpView, field: &FpField) -> FpStep {
+    let text: Str = fe_trim(view.text);
+    if field.required && str_equal(text, fp_lit("")) {
+        view.error = fp_lit("Answer required");
+        return fp_step_none(view);
+    };
+    if str_equal(field.type_, fp_lit("number")) || str_equal(field.type_, fp_lit("integer")) {
+        return fp_enter_number(view, field);
+    };
+    let key: Str = field.key;
+    let raw: Str = view.text;
+    return fp_advance(fp_set_answer(view, key, JsonT::JString(raw)));
+}
+
+fn fp_enter_custom(view: FpView, field: &FpField) -> FpStep {
+    if !view.editing {
+        view.editing = true;
+        view.text = fp_text_for(&view, field);
+        return fp_step_none(view);
+    };
+    if str_equal(field.type_, fp_lit("multiselect")) {
+        let trimmed: Str = fe_trim(view.text);
+        if !str_equal(trimmed, fp_lit("")) {
+            view = fp_toggle_multi(view, field, JsonT::JString(trimmed));
+        };
+        view.editing = false;
+        return fp_step_none(view);
+    };
+    let key: Str = field.key;
+    let raw: Str = view.text;
+    view = fp_set_answer(view, key, JsonT::JString(raw));
+    view.editing = false;
+    return fp_advance(view);
+}
+
+fn fp_enter_rows(view: FpView, ci: i64, rows: Vec<FpRow>) -> FpStep {
+    if str_equal(view.fields[ci].type_, fp_lit("multiselect")) {
+        if view.selected >= 0 && view.selected < len(rows) {
+            let field: FpField = view.fields[ci];
+            let value: JsonT = json_t_clone(&rows[view.selected].value);
+            return fp_step_none(fp_toggle_multi(view, &field, value));
+        };
+        return fp_step_none(view);
+    };
+    if view.selected >= 0 && view.selected < len(rows) {
+        let key: Str = view.fields[ci].key;
+        let value: JsonT = json_t_clone(&rows[view.selected].value);
+        return fp_advance(fp_set_answer(view, key, value));
+    };
+    return fp_step_none(view);
+}
+
+fn fp_enter(view: FpView, ci: i64) -> FpStep {
+    if fp_textual(&view.fields[ci]) {
+        let field: FpField = view.fields[ci];
+        return fp_enter_textual(view, &field);
+    };
+    let rows: Vec<FpRow> = fp_rows(&view.fields[ci]);
+    if fp_has_custom(&view.fields[ci]) && view.selected == len(rows) {
+        let field: FpField = view.fields[ci];
+        return fp_enter_custom(view, &field);
+    };
+    return fp_enter_rows(view, ci, rows);
+}
+
+fn fp_step_digit(view: FpView, ci: i64, digit: Str) -> FpStep {
+    let rows: Vec<FpRow> = fp_rows(&view.fields[ci]);
+    let row_count: i64 = len(rows);
+    if fp_has_custom(&view.fields[ci]) { row_count = row_count + 1; };
+    let index: i64 = str_byte(digit, 0) - 49;
+    if index < row_count {
+        view.selected = index;
+        return fp_enter(view, ci);
+    };
+    return fp_step_none(view);
+}
+
+fn fp_move_at(view: FpView, ci: i64, delta: i64) -> FpStep {
+    let field: FpField = view.fields[ci];
+    return fp_step_none(fp_move(view, &field, delta));
+}
+
+fn fp_step_nav(view: FpView, ci: i64, key: FpKey) -> FpStep {
+    let delta: i64 = 0;
+    if key.kind == 2 || str_equal(key.text, fp_lit("k")) { delta = -1; };
+    if key.kind == 3 || str_equal(key.text, fp_lit("j")) { delta = 1; };
+    if delta != 0 { return fp_move_at(view, ci, delta); };
+    if fp_len(key.text) == 1 {
+        let b: i64 = str_byte(key.text, 0);
+        if b >= 49 && b <= 57 {
+            return fp_step_digit(view, ci, key.text);
+        };
+    };
+    return fp_step_none(view);
+}
+
+fn fp_step_text(view: FpView, key: FpKey) -> FpStep {
+    if key.kind == 7 {
+        view.text = fp_drop_last(view.text);
+        return fp_step_none(view);
+    };
+    if key.kind == 5 {
+        view.text = str_cat(view.text, fp_lit(" "));
+        return fp_step_none(view);
+    };
+    view.text = str_cat(view.text, key.text);
+    return fp_step_none(view);
+}
+
+fn fp_step_space_multi(view: FpView, ci: i64) -> FpStep {
+    let rows: Vec<FpRow> = fp_rows(&view.fields[ci]);
+    if view.selected >= 0 && view.selected < len(rows) {
+        let field: FpField = view.fields[ci];
+        let value: JsonT = json_t_clone(&rows[view.selected].value);
+        return fp_step_none(fp_toggle_multi(view, &field, value));
+    };
+    return fp_step_none(view);
+}
+
+fn fp_step_field_tail(view: FpView, ci: i64, key: FpKey) -> FpStep {
+    if key.kind == 5 && str_equal(view.fields[ci].type_, fp_lit("multiselect")) {
+        return fp_step_space_multi(view, ci);
+    };
+    if key.kind == 4 {
+        return fp_enter(view, ci);
+    };
+    return fp_step_none(view);
+}
+
+fn fp_step_field(view: FpView, ci: i64, key: FpKey) -> FpStep {
+    let textual: bool = fp_textual(&view.fields[ci]);
+    if key.kind == 2 || key.kind == 3 { return fp_step_nav(view, ci, key); };
+    if key.kind == 8 && !textual && !view.editing { return fp_step_nav(view, ci, key); };
+    if (key.kind == 7 || key.kind == 5 || key.kind == 8) && (textual || view.editing) {
+        return fp_step_text(view, key);
+    };
+    return fp_step_field_tail(view, ci, key);
+}
+
+fn fp_step_review(view: FpView, key: FpKey) -> FpStep {
+    if key.kind == 4 {
+        match fp_validate(&view) {
+            Some(e) => {
+                view.error = e;
+                return fp_step_none(view);
+            },
+            None => {
+                let answers: Vec<JsonTField> = fp_clone_answers(&view.answers);
+                return FpStep { view: view, kind: 1, answers: answers };
+            }
+        };
+    };
+    return fp_step_none(view);
+}
+
+fn fp_step_tab(view: FpView, delta: i64) -> FpStep {
+    if fp_single(&view) { return fp_step_none(view); };
+    view = fp_commit_text(view);
+    let next: i64 = view.tab + delta;
+    return fp_step_none(fp_focus_tab(view, next));
+}
+
+fn fp_step_escape(view: FpView) -> FpStep {
+    if view.editing {
+        view.editing = false;
+        return fp_step_none(view);
+    };
+    return FpStep { view: view, kind: 2, answers: Vec::new() };
+}
+
+fn fp_step_view(view: FpView, key: FpKey) -> FpStep {
+    if key.kind == 6 { return fp_step_escape(view); };
+    if key.kind == 0 { return fp_step_tab(view, 1); };
+    if key.kind == 1 { return fp_step_tab(view, -1); };
+    let ci: i64 = fp_current_idx(&view);
+    if ci < 0 { return fp_step_review(view, key); };
+    return fp_step_field(view, ci, key);
+}
+
+fn fp_action_label(view: &FpView) -> Str {
+    if fp_confirm(view) { return fp_lit("submit"); };
+    let ci: i64 = fp_current_idx(view);
+    if ci < 0 { return fp_lit("submit"); };
+    if str_equal(view.fields[ci].type_, fp_lit("multiselect")) {
+        if view.editing { return fp_lit("done"); };
+        let rows: Vec<FpRow> = fp_rows(&view.fields[ci]);
+        if fp_has_custom(&view.fields[ci]) && view.selected == len(rows) && str_equal(view.text, fp_lit("")) {
+            return fp_lit("edit");
+        };
+        return fp_lit("toggle");
+    };
+    if fp_single(view) { return fp_lit("submit"); };
+    return fp_lit("confirm");
+}
+
+fn fp_value_fallback(value: JsonT) -> Str {
+    return match value {
+        JsonT::JString(s) => { s },
+        JsonT::JBool(b) => {
+            if b { fp_lit("true") } else { fp_lit("false") }
+        },
+        JsonT::JNumber(n) => { n },
+        _ => { fp_lit("") }
+    };
+}
+
+fn fp_display_one(rows: &Vec<FpRow>, value: JsonT) -> Str {
+    let i: i64 = 0;
+    while i < len(rows) {
+        if fp_json_eq(&rows[i].value, &value) { return rows[i].label; };
+        i = i + 1;
+    }
+    return fp_value_fallback(value);
+}
+
+fn fp_display_value(view: &FpView, field: &FpField) -> Str {
+    let ai: i64 = fp_answer_idx(view, field.key);
+    if ai < 0 {
+        if field.required { return fp_lit("(required)"); };
+        return fp_lit("(not answered)");
+    };
+    let rows: Vec<FpRow> = fp_rows(field);
+    match view.answers[ai].value {
+        JsonT::JArray(items) => {
+            if len(items) == 0 { return fp_lit("(none)"); };
+            let out: Str = fp_lit("");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, fp_lit(", ")); };
+                out = str_cat(out, fp_display_one(&rows, json_t_clone(&items[i])));
+                i = i + 1;
+            }
+            return out;
+        },
+        _ => {
+            return fp_display_one(&rows, json_t_clone(&view.answers[ai].value));
+        }
+    };
+}
+
+fn fp_select_option(view: FpView, index: i64) -> FpView {
+    view.selected = index;
+    return view;
+}
+
+fn fp_select_tab(view: FpView, tab: i64) -> FpView {
+    return fp_focus_tab(view, tab);
+}
+
+fn fp_confirm_option(view: FpView) -> FpStep {
+    return fp_step_view(view, FpKey { kind: 4, text: fp_lit("") });
+}
+
+// ---------- presenter seam ----------
+
+struct FpPresenter {
+    installed: bool,
+    outcome_kind: i64, // 0 None, 1 Answered, 2 Cancelled
+    answers: Vec<JsonTField>,
+}
+
+struct FpPresentResult {
+    has: bool,
+    cancelled: bool,
+    answers: Vec<JsonTField>,
+}
+
+fn fp_present(presenter: &FpPresenter) -> FpPresentResult {
+    if !presenter.installed {
+        return FpPresentResult { has: false, cancelled: false, answers: Vec::new() };
+    };
+    if presenter.outcome_kind == 0 {
+        return FpPresentResult { has: false, cancelled: false, answers: Vec::new() };
+    };
+    if presenter.outcome_kind == 2 {
+        return FpPresentResult { has: true, cancelled: true, answers: Vec::new() };
+    };
+    let answers: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(presenter.answers) {
+        answers.push(JsonTField { key: presenter.answers[i].key, value: json_t_clone(&presenter.answers[i].value) });
+        i = i + 1;
+    }
+    return FpPresentResult { has: true, cancelled: false, answers: answers };
+}

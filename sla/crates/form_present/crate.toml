@@ -1,0 +1,4 @@
+name = "form_present"
+deps = ["str_util", "json", "form_elicitation"]
+entry = "src/form_present.sla"
+oracle = "lib/form_present.ml (+ lib/json.ml, lib/tui_util.ml)"

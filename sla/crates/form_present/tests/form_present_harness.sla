@@ -1,0 +1,1610 @@
+// form_present differential harness: mirrors form_present_oracle.ml.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../form_elicitation/src/form_elicitation.sla"
+@import "../src/form_present.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn fp_push_u64(v: Vec<u8>, a: u64, n: i64) -> Vec<u8> {
+    let i: i64 = 0;
+    while i < n { v.push(((a >> ((8 * i) as u64)) & 255) as u8); i = i + 1; }
+    return v;
+}
+
+fn fp_unpack1(a: u64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    return str_from_vec(fp_push_u64(v, a, n));
+}
+
+fn fp_unpack2(a: u64, b: u64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v = fp_push_u64(v, a, 8);
+    return str_from_vec(fp_push_u64(v, b, n - 8));
+}
+
+fn fp_unpack3(a: u64, b: u64, c: u64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v = fp_push_u64(v, a, 8);
+    v = fp_push_u64(v, b, 8);
+    return str_from_vec(fp_push_u64(v, c, n - 16));
+}
+
+fn fp_unpack4(a: u64, b: u64, c: u64, d: u64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v = fp_push_u64(v, a, 8);
+    v = fp_push_u64(v, b, 8);
+    v = fp_push_u64(v, c, 8);
+    return str_from_vec(fp_push_u64(v, d, n - 24));
+}
+
+fn fp_unpack5(a: u64, b: u64, c: u64, d: u64, e: u64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v = fp_push_u64(v, a, 8);
+    v = fp_push_u64(v, b, 8);
+    v = fp_push_u64(v, c, 8);
+    v = fp_push_u64(v, d, 8);
+    return str_from_vec(fp_push_u64(v, e, n - 32));
+}
+
+fn fp_unpack6(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v = fp_push_u64(v, a, 8);
+    v = fp_push_u64(v, b, 8);
+    v = fp_push_u64(v, c, 8);
+    v = fp_push_u64(v, d, 8);
+    v = fp_push_u64(v, e, 8);
+    return str_from_vec(fp_push_u64(v, f, n - 40));
+}
+
+fn hex2(n: i64) -> Str {
+    let d: Str = lit("0123456789abcdef");
+    return str_cat(str_sub(d, (n / 16) as u64, 1), str_sub(d, (n % 16) as u64, 1));
+}
+
+fn esc(s: Str) -> Str {
+    let out: Str = lit("");
+    let i: i64 = 0;
+    while i < fp_len(s) {
+        let b: i64 = str_byte(s, i as u64);
+        if b >= 32 && b <= 126 && b != 92 && b != 124 {
+            out = str_cat(out, str_sub(s, i as u64, 1));
+        } else {
+            out = str_cat(out, str_cat(lit("\\x"), hex2(b)));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn line3(tag: Str, label: Str, value: Str) {
+    str_println(str_cat(str_cat(str_cat(tag, lit("|")), str_cat(label, lit("|"))), value));
+}
+
+fn bstr(b: bool) -> Str { if b { return lit("true"); }; return lit("false"); }
+
+fn answers_s(answers: &Vec<JsonTField>) -> Str {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(answers) {
+        let pair: Vec<JsonT> = Vec::new();
+        pair.push(JsonT::JString(answers[i].key));
+        pair.push(json_t_clone(&answers[i].value));
+        items.push(JsonT::JArray(pair));
+        i = i + 1;
+    }
+    return json_t_to_string(JsonT::JArray(items));
+}
+
+fn outcome_s(step: &FpStep) -> Str {
+    if step.kind == 2 { return lit("cancelled"); };
+    if step.kind == 1 { return str_cat(lit("answered:"), answers_s(&step.answers)); };
+    return lit("-");
+}
+
+fn view_s(view: &FpView, outcome: Str) -> Str {
+    let out: Str = str_cat(lit("tab="), fe_i64_s(view.tab));
+    out = str_cat(out, str_cat(lit("|sel="), fe_i64_s(view.selected)));
+    out = str_cat(out, str_cat(lit("|ed="), bstr(view.editing)));
+    out = str_cat(out, str_cat(lit("|text="), esc(view.text)));
+    out = str_cat(out, str_cat(lit("|err="), esc(view.error)));
+    out = str_cat(out, str_cat(lit("|answers="), answers_s(&view.answers)));
+    out = str_cat(out, str_cat(lit("|outcome="), outcome));
+    return out;
+}
+
+fn fld(key: Str, type_: Str, required: bool, custom: bool, has_default: bool, default: Str) -> FpField {
+    return FpField {
+        key: key, has_title: false, title: lit(""), has_description: false, description: lit(""),
+        type_: type_, required: required, custom: custom,
+        has_default: has_default, default: default, options: Vec::new(),
+    };
+}
+
+fn opt(v: Str, l: Str) -> FpOption {
+    return FpOption { value: v, label: l, has_description: false, description: lit("") };
+}
+
+fn optd(v: Str, l: Str, d: Str) -> FpOption {
+    return FpOption { value: v, label: l, has_description: true, description: d };
+}
+
+fn run_script(label: Str, fields: Vec<FpField>, keys: Vec<FpKey>) {
+    let view: FpView = fp_create_view(lit("T"), fields);
+    line3(lit("script"), str_cat(label, lit("-create")), view_s(&view, lit("-")));
+    let i: i64 = 0;
+    while i < len(keys) {
+        let step: FpStep = fp_step_view(view, keys[i]);
+        let outcome: Str = outcome_s(&step);
+        view = step.view;
+        let suffix: Str = fe_i64_s(i);
+        if i < 10 { suffix = str_cat(lit("0"), suffix); };
+        line3(lit("script"), str_cat(str_cat(label, lit("-")), suffix), view_s(&view, outcome));
+        i = i + 1;
+    }
+}
+
+fn scripts_0() {
+    let fields_s01: Vec<FpField> = Vec::new();
+    let fs01_0: FpField = fld(lit("ok"), lit("boolean"), true, false, false, lit(""));
+    fields_s01.push(fs01_0);
+    let keys_s01: Vec<FpKey> = Vec::new();
+    keys_s01.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s01"), fields_s01, keys_s01);
+}
+
+fn scripts_1() {
+    let fields_s02: Vec<FpField> = Vec::new();
+    let fs02_0: FpField = fld(lit("ok"), lit("boolean"), true, false, false, lit(""));
+    fields_s02.push(fs02_0);
+    let keys_s02: Vec<FpKey> = Vec::new();
+    keys_s02.push(FpKey { kind: 3, text: lit("") });
+    keys_s02.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s02"), fields_s02, keys_s02);
+}
+
+fn scripts_2() {
+    let fields_s03: Vec<FpField> = Vec::new();
+    let fs03_0: FpField = fld(lit("ok"), lit("boolean"), true, false, false, lit(""));
+    fields_s03.push(fs03_0);
+    let keys_s03: Vec<FpKey> = Vec::new();
+    keys_s03.push(FpKey { kind: 2, text: lit("") });
+    keys_s03.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s03"), fields_s03, keys_s03);
+}
+
+fn scripts_3() {
+    let fields_s04: Vec<FpField> = Vec::new();
+    let fs04_0: FpField = fld(lit("ok"), lit("boolean"), true, false, false, lit(""));
+    fields_s04.push(fs04_0);
+    let keys_s04: Vec<FpKey> = Vec::new();
+    keys_s04.push(FpKey { kind: 6, text: lit("") });
+    run_script(lit("s04"), fields_s04, keys_s04);
+}
+
+fn scripts_4() {
+    let fields_s05: Vec<FpField> = Vec::new();
+    let fs05_0: FpField = fld(lit("ok"), lit("boolean"), true, false, false, lit(""));
+    fields_s05.push(fs05_0);
+    let keys_s05: Vec<FpKey> = Vec::new();
+    keys_s05.push(FpKey { kind: 8, text: lit("k") });
+    keys_s05.push(FpKey { kind: 8, text: lit("j") });
+    keys_s05.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s05"), fields_s05, keys_s05);
+}
+
+fn scripts_5() {
+    let fields_s06: Vec<FpField> = Vec::new();
+    let fs06_0: FpField = fld(lit("ok"), lit("boolean"), true, false, false, lit(""));
+    fields_s06.push(fs06_0);
+    let keys_s06: Vec<FpKey> = Vec::new();
+    keys_s06.push(FpKey { kind: 8, text: lit("2") });
+    run_script(lit("s06"), fields_s06, keys_s06);
+}
+
+fn scripts_6() {
+    let fields_s07: Vec<FpField> = Vec::new();
+    let fs07_0: FpField = fld(lit("ok"), lit("boolean"), true, false, false, lit(""));
+    fields_s07.push(fs07_0);
+    let keys_s07: Vec<FpKey> = Vec::new();
+    keys_s07.push(FpKey { kind: 8, text: lit("3") });
+    keys_s07.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s07"), fields_s07, keys_s07);
+}
+
+fn scripts_7() {
+    let fields_s08: Vec<FpField> = Vec::new();
+    let fs08_0: FpField = fld(lit("ok"), lit("boolean"), true, false, false, lit(""));
+    fields_s08.push(fs08_0);
+    let keys_s08: Vec<FpKey> = Vec::new();
+    keys_s08.push(FpKey { kind: 0, text: lit("") });
+    keys_s08.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s08"), fields_s08, keys_s08);
+}
+
+fn scripts_8() {
+    let fields_s09: Vec<FpField> = Vec::new();
+    let fs09_0: FpField = fld(lit("color"), lit("string"), false, false, false, lit(""));
+    fs09_0.options.push(optd(lit("red"), lit("Red"), lit("warm")));
+    fs09_0.options.push(opt(lit("green"), lit("Green")));
+    fs09_0.options.push(opt(lit("blue"), lit("Blue")));
+    fields_s09.push(fs09_0);
+    let keys_s09: Vec<FpKey> = Vec::new();
+    keys_s09.push(FpKey { kind: 3, text: lit("") });
+    keys_s09.push(FpKey { kind: 3, text: lit("") });
+    keys_s09.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s09"), fields_s09, keys_s09);
+}
+
+fn scripts_9() {
+    let fields_s10: Vec<FpField> = Vec::new();
+    let fs10_0: FpField = fld(lit("color"), lit("string"), false, false, false, lit(""));
+    fs10_0.options.push(optd(lit("red"), lit("Red"), lit("warm")));
+    fs10_0.options.push(opt(lit("green"), lit("Green")));
+    fs10_0.options.push(opt(lit("blue"), lit("Blue")));
+    fields_s10.push(fs10_0);
+    let keys_s10: Vec<FpKey> = Vec::new();
+    keys_s10.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s10"), fields_s10, keys_s10);
+}
+
+fn scripts_10() {
+    let fields_s11: Vec<FpField> = Vec::new();
+    let fs11_0: FpField = fld(lit("color"), lit("string"), false, false, false, lit(""));
+    fs11_0.options.push(optd(lit("red"), lit("Red"), lit("warm")));
+    fs11_0.options.push(opt(lit("green"), lit("Green")));
+    fs11_0.options.push(opt(lit("blue"), lit("Blue")));
+    fields_s11.push(fs11_0);
+    let keys_s11: Vec<FpKey> = Vec::new();
+    keys_s11.push(FpKey { kind: 8, text: lit("3") });
+    run_script(lit("s11"), fields_s11, keys_s11);
+}
+
+fn scripts_11() {
+    let fields_s12: Vec<FpField> = Vec::new();
+    let fs12_0: FpField = fld(lit("pick"), lit("string"), false, true, false, lit(""));
+    fs12_0.options.push(opt(lit("a"), lit("A")));
+    fs12_0.options.push(opt(lit("b"), lit("B")));
+    fields_s12.push(fs12_0);
+    let keys_s12: Vec<FpKey> = Vec::new();
+    keys_s12.push(FpKey { kind: 3, text: lit("") });
+    keys_s12.push(FpKey { kind: 3, text: lit("") });
+    keys_s12.push(FpKey { kind: 4, text: lit("") });
+    keys_s12.push(FpKey { kind: 8, text: lit("pink") });
+    keys_s12.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s12"), fields_s12, keys_s12);
+}
+
+fn scripts_12() {
+    let fields_s13: Vec<FpField> = Vec::new();
+    let fs13_0: FpField = fld(lit("pick"), lit("string"), false, true, false, lit(""));
+    fs13_0.options.push(opt(lit("a"), lit("A")));
+    fs13_0.options.push(opt(lit("b"), lit("B")));
+    fields_s13.push(fs13_0);
+    let keys_s13: Vec<FpKey> = Vec::new();
+    keys_s13.push(FpKey { kind: 3, text: lit("") });
+    keys_s13.push(FpKey { kind: 3, text: lit("") });
+    keys_s13.push(FpKey { kind: 4, text: lit("") });
+    keys_s13.push(FpKey { kind: 6, text: lit("") });
+    keys_s13.push(FpKey { kind: 4, text: lit("") });
+    keys_s13.push(FpKey { kind: 8, text: lit("x") });
+    keys_s13.push(FpKey { kind: 0, text: lit("") });
+    keys_s13.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s13"), fields_s13, keys_s13);
+}
+
+fn scripts_13() {
+    let fields_s14: Vec<FpField> = Vec::new();
+    let fs14_0: FpField = fld(lit("tags"), lit("multiselect"), false, true, false, lit(""));
+    fs14_0.options.push(opt(lit("x"), lit("X")));
+    fs14_0.options.push(opt(lit("y"), lit("Y")));
+    fs14_0.options.push(opt(lit("z"), lit("Z")));
+    fields_s14.push(fs14_0);
+    let keys_s14: Vec<FpKey> = Vec::new();
+    keys_s14.push(FpKey { kind: 4, text: lit("") });
+    keys_s14.push(FpKey { kind: 3, text: lit("") });
+    keys_s14.push(FpKey { kind: 4, text: lit("") });
+    keys_s14.push(FpKey { kind: 2, text: lit("") });
+    keys_s14.push(FpKey { kind: 4, text: lit("") });
+    keys_s14.push(FpKey { kind: 0, text: lit("") });
+    keys_s14.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s14"), fields_s14, keys_s14);
+}
+
+fn scripts_14() {
+    let fields_s15: Vec<FpField> = Vec::new();
+    let fs15_0: FpField = fld(lit("tags"), lit("multiselect"), false, true, false, lit(""));
+    fs15_0.options.push(opt(lit("x"), lit("X")));
+    fs15_0.options.push(opt(lit("y"), lit("Y")));
+    fs15_0.options.push(opt(lit("z"), lit("Z")));
+    fields_s15.push(fs15_0);
+    let keys_s15: Vec<FpKey> = Vec::new();
+    keys_s15.push(FpKey { kind: 5, text: lit("") });
+    keys_s15.push(FpKey { kind: 3, text: lit("") });
+    keys_s15.push(FpKey { kind: 5, text: lit("") });
+    keys_s15.push(FpKey { kind: 0, text: lit("") });
+    keys_s15.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s15"), fields_s15, keys_s15);
+}
+
+fn scripts_15() {
+    let fields_s16: Vec<FpField> = Vec::new();
+    let fs16_0: FpField = fld(lit("tags"), lit("multiselect"), false, true, false, lit(""));
+    fs16_0.options.push(opt(lit("x"), lit("X")));
+    fs16_0.options.push(opt(lit("y"), lit("Y")));
+    fs16_0.options.push(opt(lit("z"), lit("Z")));
+    fields_s16.push(fs16_0);
+    let keys_s16: Vec<FpKey> = Vec::new();
+    keys_s16.push(FpKey { kind: 3, text: lit("") });
+    keys_s16.push(FpKey { kind: 3, text: lit("") });
+    keys_s16.push(FpKey { kind: 3, text: lit("") });
+    keys_s16.push(FpKey { kind: 4, text: lit("") });
+    keys_s16.push(FpKey { kind: 8, text: lit("  custom1 ") });
+    keys_s16.push(FpKey { kind: 4, text: lit("") });
+    keys_s16.push(FpKey { kind: 0, text: lit("") });
+    keys_s16.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s16"), fields_s16, keys_s16);
+}
+
+fn scripts_16() {
+    let fields_s17: Vec<FpField> = Vec::new();
+    let fs17_0: FpField = fld(lit("tags"), lit("multiselect"), false, true, false, lit(""));
+    fs17_0.options.push(opt(lit("x"), lit("X")));
+    fs17_0.options.push(opt(lit("y"), lit("Y")));
+    fs17_0.options.push(opt(lit("z"), lit("Z")));
+    fields_s17.push(fs17_0);
+    let keys_s17: Vec<FpKey> = Vec::new();
+    keys_s17.push(FpKey { kind: 0, text: lit("") });
+    keys_s17.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s17"), fields_s17, keys_s17);
+}
+
+fn scripts_17() {
+    let fields_s18: Vec<FpField> = Vec::new();
+    let fs18_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s18.push(fs18_0);
+    let keys_s18: Vec<FpKey> = Vec::new();
+    keys_s18.push(FpKey { kind: 8, text: lit("42") });
+    keys_s18.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s18"), fields_s18, keys_s18);
+}
+
+fn scripts_18() {
+    let fields_s19: Vec<FpField> = Vec::new();
+    let fs19_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s19.push(fs19_0);
+    let keys_s19: Vec<FpKey> = Vec::new();
+    keys_s19.push(FpKey { kind: 8, text: lit("4.5") });
+    keys_s19.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s19"), fields_s19, keys_s19);
+}
+
+fn scripts_19() {
+    let fields_s20: Vec<FpField> = Vec::new();
+    let fs20_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s20.push(fs20_0);
+    let keys_s20: Vec<FpKey> = Vec::new();
+    keys_s20.push(FpKey { kind: 4, text: lit("") });
+    keys_s20.push(FpKey { kind: 8, text: lit("7") });
+    keys_s20.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s20"), fields_s20, keys_s20);
+}
+
+fn scripts_20() {
+    let fields_s21: Vec<FpField> = Vec::new();
+    let fs21_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s21.push(fs21_0);
+    let keys_s21: Vec<FpKey> = Vec::new();
+    keys_s21.push(FpKey { kind: 8, text: lit("abc") });
+    keys_s21.push(FpKey { kind: 4, text: lit("") });
+    keys_s21.push(FpKey { kind: 7, text: lit("") });
+    keys_s21.push(FpKey { kind: 7, text: lit("") });
+    keys_s21.push(FpKey { kind: 7, text: lit("") });
+    keys_s21.push(FpKey { kind: 8, text: lit("1e3") });
+    keys_s21.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s21"), fields_s21, keys_s21);
+}
+
+fn scripts_21() {
+    let fields_s22: Vec<FpField> = Vec::new();
+    let fs22_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s22.push(fs22_0);
+    let keys_s22: Vec<FpKey> = Vec::new();
+    keys_s22.push(FpKey { kind: 8, text: lit("0.30000000000000004") });
+    keys_s22.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s22"), fields_s22, keys_s22);
+}
+
+fn scripts_22() {
+    let fields_s23: Vec<FpField> = Vec::new();
+    let fs23_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s23.push(fs23_0);
+    let keys_s23: Vec<FpKey> = Vec::new();
+    keys_s23.push(FpKey { kind: 8, text: lit("1e20") });
+    keys_s23.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s23"), fields_s23, keys_s23);
+}
+
+fn scripts_23() {
+    let fields_s24: Vec<FpField> = Vec::new();
+    let fs24_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s24.push(fs24_0);
+    let keys_s24: Vec<FpKey> = Vec::new();
+    keys_s24.push(FpKey { kind: 8, text: lit("4611686018427387904") });
+    keys_s24.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s24"), fields_s24, keys_s24);
+}
+
+fn scripts_24() {
+    let fields_s25: Vec<FpField> = Vec::new();
+    let fs25_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s25.push(fs25_0);
+    let keys_s25: Vec<FpKey> = Vec::new();
+    keys_s25.push(FpKey { kind: 8, text: lit("9999999999999") });
+    keys_s25.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s25"), fields_s25, keys_s25);
+}
+
+fn scripts_25() {
+    let fields_s26: Vec<FpField> = Vec::new();
+    let fs26_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s26.push(fs26_0);
+    let keys_s26: Vec<FpKey> = Vec::new();
+    keys_s26.push(FpKey { kind: 8, text: lit("1.5e-10") });
+    keys_s26.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s26"), fields_s26, keys_s26);
+}
+
+fn scripts_26() {
+    let fields_s27: Vec<FpField> = Vec::new();
+    let fs27_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s27.push(fs27_0);
+    let keys_s27: Vec<FpKey> = Vec::new();
+    keys_s27.push(FpKey { kind: 8, text: lit("inf") });
+    keys_s27.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s27"), fields_s27, keys_s27);
+}
+
+fn scripts_27() {
+    let fields_s28: Vec<FpField> = Vec::new();
+    let fs28_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s28.push(fs28_0);
+    let keys_s28: Vec<FpKey> = Vec::new();
+    keys_s28.push(FpKey { kind: 8, text: lit("nan") });
+    keys_s28.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s28"), fields_s28, keys_s28);
+}
+
+fn scripts_28() {
+    let fields_s29: Vec<FpField> = Vec::new();
+    let fs29_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s29.push(fs29_0);
+    let keys_s29: Vec<FpKey> = Vec::new();
+    keys_s29.push(FpKey { kind: 8, text: lit("  2.50  ") });
+    keys_s29.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s29"), fields_s29, keys_s29);
+}
+
+fn scripts_29() {
+    let fields_s30: Vec<FpField> = Vec::new();
+    let fs30_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s30.push(fs30_0);
+    let keys_s30: Vec<FpKey> = Vec::new();
+    keys_s30.push(FpKey { kind: 8, text: lit("5e-324") });
+    keys_s30.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s30"), fields_s30, keys_s30);
+}
+
+fn scripts_30() {
+    let fields_s31: Vec<FpField> = Vec::new();
+    let fs31_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s31.push(fs31_0);
+    let keys_s31: Vec<FpKey> = Vec::new();
+    keys_s31.push(FpKey { kind: 8, text: lit("0.00001") });
+    keys_s31.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s31"), fields_s31, keys_s31);
+}
+
+fn scripts_31() {
+    let fields_s32: Vec<FpField> = Vec::new();
+    let fs32_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s32.push(fs32_0);
+    let keys_s32: Vec<FpKey> = Vec::new();
+    keys_s32.push(FpKey { kind: 8, text: lit("0.0001") });
+    keys_s32.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s32"), fields_s32, keys_s32);
+}
+
+fn scripts_32() {
+    let fields_s33: Vec<FpField> = Vec::new();
+    let fs33_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s33.push(fs33_0);
+    let keys_s33: Vec<FpKey> = Vec::new();
+    keys_s33.push(FpKey { kind: 8, text: lit("1234567890123.5") });
+    keys_s33.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s33"), fields_s33, keys_s33);
+}
+
+fn scripts_33() {
+    let fields_s34: Vec<FpField> = Vec::new();
+    let fs34_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s34.push(fs34_0);
+    let keys_s34: Vec<FpKey> = Vec::new();
+    keys_s34.push(FpKey { kind: 8, text: lit("-0") });
+    keys_s34.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s34"), fields_s34, keys_s34);
+}
+
+fn scripts_34() {
+    let fields_s35: Vec<FpField> = Vec::new();
+    let fs35_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s35.push(fs35_0);
+    let keys_s35: Vec<FpKey> = Vec::new();
+    keys_s35.push(FpKey { kind: 8, text: lit("2.675") });
+    keys_s35.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s35"), fields_s35, keys_s35);
+}
+
+fn scripts_35() {
+    let fields_s36: Vec<FpField> = Vec::new();
+    let fs36_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s36.push(fs36_0);
+    let keys_s36: Vec<FpKey> = Vec::new();
+    keys_s36.push(FpKey { kind: 8, text: lit("9999999999999.5") });
+    keys_s36.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s36"), fields_s36, keys_s36);
+}
+
+fn scripts_36() {
+    let fields_s37: Vec<FpField> = Vec::new();
+    let fs37_0: FpField = fld(lit("i"), lit("integer"), false, false, true, lit("3"));
+    fields_s37.push(fs37_0);
+    let keys_s37: Vec<FpKey> = Vec::new();
+    keys_s37.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s37"), fields_s37, keys_s37);
+}
+
+fn scripts_37() {
+    let fields_s38: Vec<FpField> = Vec::new();
+    let fs38_0: FpField = fld(lit("i"), lit("integer"), false, false, true, lit("3"));
+    fields_s38.push(fs38_0);
+    let keys_s38: Vec<FpKey> = Vec::new();
+    keys_s38.push(FpKey { kind: 8, text: lit("4.5") });
+    keys_s38.push(FpKey { kind: 4, text: lit("") });
+    keys_s38.push(FpKey { kind: 7, text: lit("") });
+    keys_s38.push(FpKey { kind: 7, text: lit("") });
+    keys_s38.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s38"), fields_s38, keys_s38);
+}
+
+fn scripts_38() {
+    let fields_s39: Vec<FpField> = Vec::new();
+    let fs39_0: FpField = fld(lit("i"), lit("integer"), false, false, true, lit("3"));
+    fields_s39.push(fs39_0);
+    let keys_s39: Vec<FpKey> = Vec::new();
+    keys_s39.push(FpKey { kind: 7, text: lit("") });
+    keys_s39.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s39"), fields_s39, keys_s39);
+}
+
+fn scripts_39() {
+    let fields_s40: Vec<FpField> = Vec::new();
+    let fs40_0: FpField = fld(lit("name"), lit("string"), true, false, true, lit("bob"));
+    fields_s40.push(fs40_0);
+    let keys_s40: Vec<FpKey> = Vec::new();
+    keys_s40.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s40"), fields_s40, keys_s40);
+}
+
+fn scripts_40() {
+    let fields_s41: Vec<FpField> = Vec::new();
+    let fs41_0: FpField = fld(lit("name"), lit("string"), true, false, true, lit("bob"));
+    fields_s41.push(fs41_0);
+    let keys_s41: Vec<FpKey> = Vec::new();
+    keys_s41.push(FpKey { kind: 8, text: lit("x") });
+    keys_s41.push(FpKey { kind: 7, text: lit("") });
+    keys_s41.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s41"), fields_s41, keys_s41);
+}
+
+fn scripts_41() {
+    let fields_s42: Vec<FpField> = Vec::new();
+    let fs42_0: FpField = fld(lit("name"), lit("string"), true, false, true, lit("bob"));
+    fields_s42.push(fs42_0);
+    let keys_s42: Vec<FpKey> = Vec::new();
+    keys_s42.push(FpKey { kind: 7, text: lit("") });
+    keys_s42.push(FpKey { kind: 7, text: lit("") });
+    keys_s42.push(FpKey { kind: 7, text: lit("") });
+    keys_s42.push(FpKey { kind: 4, text: lit("") });
+    keys_s42.push(FpKey { kind: 8, text: lit("al") });
+    keys_s42.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s42"), fields_s42, keys_s42);
+}
+
+fn scripts_42() {
+    let fields_s43: Vec<FpField> = Vec::new();
+    let fs43_0: FpField = fld(lit("b1"), lit("boolean"), false, false, false, lit(""));
+    fields_s43.push(fs43_0);
+    let fs43_1: FpField = fld(lit("n1"), lit("number"), true, false, false, lit(""));
+    fields_s43.push(fs43_1);
+    let fs43_2: FpField = fld(lit("m1"), lit("multiselect"), false, true, false, lit(""));
+    fs43_2.options.push(opt(lit("p"), lit("P")));
+    fs43_2.options.push(opt(lit("q"), lit("Q")));
+    fields_s43.push(fs43_2);
+    let fs43_3: FpField = fld(lit("s1"), lit("string"), false, false, false, lit(""));
+    fs43_3.options.push(opt(lit("u"), lit("U")));
+    fs43_3.options.push(opt(lit("v"), lit("V")));
+    fields_s43.push(fs43_3);
+    let keys_s43: Vec<FpKey> = Vec::new();
+    keys_s43.push(FpKey { kind: 4, text: lit("") });
+    keys_s43.push(FpKey { kind: 8, text: lit("5") });
+    keys_s43.push(FpKey { kind: 4, text: lit("") });
+    keys_s43.push(FpKey { kind: 4, text: lit("") });
+    keys_s43.push(FpKey { kind: 0, text: lit("") });
+    keys_s43.push(FpKey { kind: 3, text: lit("") });
+    keys_s43.push(FpKey { kind: 4, text: lit("") });
+    keys_s43.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s43"), fields_s43, keys_s43);
+}
+
+fn scripts_43() {
+    let fields_s44: Vec<FpField> = Vec::new();
+    let fs44_0: FpField = fld(lit("b1"), lit("boolean"), false, false, false, lit(""));
+    fields_s44.push(fs44_0);
+    let fs44_1: FpField = fld(lit("n1"), lit("number"), true, false, false, lit(""));
+    fields_s44.push(fs44_1);
+    let fs44_2: FpField = fld(lit("m1"), lit("multiselect"), false, true, false, lit(""));
+    fs44_2.options.push(opt(lit("p"), lit("P")));
+    fs44_2.options.push(opt(lit("q"), lit("Q")));
+    fields_s44.push(fs44_2);
+    let fs44_3: FpField = fld(lit("s1"), lit("string"), false, false, false, lit(""));
+    fs44_3.options.push(opt(lit("u"), lit("U")));
+    fs44_3.options.push(opt(lit("v"), lit("V")));
+    fields_s44.push(fs44_3);
+    let keys_s44: Vec<FpKey> = Vec::new();
+    keys_s44.push(FpKey { kind: 0, text: lit("") });
+    keys_s44.push(FpKey { kind: 0, text: lit("") });
+    keys_s44.push(FpKey { kind: 0, text: lit("") });
+    keys_s44.push(FpKey { kind: 4, text: lit("") });
+    keys_s44.push(FpKey { kind: 1, text: lit("") });
+    keys_s44.push(FpKey { kind: 1, text: lit("") });
+    keys_s44.push(FpKey { kind: 1, text: lit("") });
+    keys_s44.push(FpKey { kind: 8, text: lit("9") });
+    keys_s44.push(FpKey { kind: 0, text: lit("") });
+    keys_s44.push(FpKey { kind: 0, text: lit("") });
+    keys_s44.push(FpKey { kind: 0, text: lit("") });
+    keys_s44.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s44"), fields_s44, keys_s44);
+}
+
+fn scripts_44() {
+    let fields_s45: Vec<FpField> = Vec::new();
+    let fs45_0: FpField = fld(lit("b1"), lit("boolean"), false, false, false, lit(""));
+    fields_s45.push(fs45_0);
+    let fs45_1: FpField = fld(lit("n1"), lit("number"), true, false, false, lit(""));
+    fields_s45.push(fs45_1);
+    let fs45_2: FpField = fld(lit("m1"), lit("multiselect"), false, true, false, lit(""));
+    fs45_2.options.push(opt(lit("p"), lit("P")));
+    fs45_2.options.push(opt(lit("q"), lit("Q")));
+    fields_s45.push(fs45_2);
+    let fs45_3: FpField = fld(lit("s1"), lit("string"), false, false, false, lit(""));
+    fs45_3.options.push(opt(lit("u"), lit("U")));
+    fs45_3.options.push(opt(lit("v"), lit("V")));
+    fields_s45.push(fs45_3);
+    let keys_s45: Vec<FpKey> = Vec::new();
+    keys_s45.push(FpKey { kind: 6, text: lit("") });
+    run_script(lit("s45"), fields_s45, keys_s45);
+}
+
+fn scripts_45() {
+    let fields_s46: Vec<FpField> = Vec::new();
+    let fs46_0: FpField = fld(lit("b1"), lit("boolean"), false, false, false, lit(""));
+    fields_s46.push(fs46_0);
+    let fs46_1: FpField = fld(lit("n1"), lit("number"), true, false, false, lit(""));
+    fields_s46.push(fs46_1);
+    let fs46_2: FpField = fld(lit("m1"), lit("multiselect"), false, true, false, lit(""));
+    fs46_2.options.push(opt(lit("p"), lit("P")));
+    fs46_2.options.push(opt(lit("q"), lit("Q")));
+    fields_s46.push(fs46_2);
+    let fs46_3: FpField = fld(lit("s1"), lit("string"), false, false, false, lit(""));
+    fs46_3.options.push(opt(lit("u"), lit("U")));
+    fs46_3.options.push(opt(lit("v"), lit("V")));
+    fields_s46.push(fs46_3);
+    let keys_s46: Vec<FpKey> = Vec::new();
+    keys_s46.push(FpKey { kind: 3, text: lit("") });
+    keys_s46.push(FpKey { kind: 0, text: lit("") });
+    keys_s46.push(FpKey { kind: 0, text: lit("") });
+    keys_s46.push(FpKey { kind: 0, text: lit("") });
+    keys_s46.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s46"), fields_s46, keys_s46);
+}
+
+fn scripts_46() {
+    let fields_s47: Vec<FpField> = Vec::new();
+    let fs47_0: FpField = fld(lit("t1"), lit("string"), false, false, false, lit(""));
+    fields_s47.push(fs47_0);
+    let fs47_1: FpField = fld(lit("i1"), lit("integer"), false, false, true, lit("7"));
+    fields_s47.push(fs47_1);
+    let fs47_2: FpField = fld(lit("b2"), lit("boolean"), false, false, true, lit("true"));
+    fields_s47.push(fs47_2);
+    let keys_s47: Vec<FpKey> = Vec::new();
+    keys_s47.push(FpKey { kind: 8, text: lit("hello") });
+    keys_s47.push(FpKey { kind: 0, text: lit("") });
+    keys_s47.push(FpKey { kind: 4, text: lit("") });
+    keys_s47.push(FpKey { kind: 4, text: lit("") });
+    keys_s47.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s47"), fields_s47, keys_s47);
+}
+
+fn scripts_47() {
+    let fields_s48: Vec<FpField> = Vec::new();
+    let fs48_0: FpField = fld(lit("t1"), lit("string"), false, false, false, lit(""));
+    fields_s48.push(fs48_0);
+    let fs48_1: FpField = fld(lit("i1"), lit("integer"), false, false, true, lit("7"));
+    fields_s48.push(fs48_1);
+    let fs48_2: FpField = fld(lit("b2"), lit("boolean"), false, false, true, lit("true"));
+    fields_s48.push(fs48_2);
+    let keys_s48: Vec<FpKey> = Vec::new();
+    keys_s48.push(FpKey { kind: 0, text: lit("") });
+    keys_s48.push(FpKey { kind: 0, text: lit("") });
+    keys_s48.push(FpKey { kind: 0, text: lit("") });
+    keys_s48.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s48"), fields_s48, keys_s48);
+}
+
+fn scripts_48() {
+    let fields_s49: Vec<FpField> = Vec::new();
+    let keys_s49: Vec<FpKey> = Vec::new();
+    keys_s49.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s49"), fields_s49, keys_s49);
+}
+
+fn scripts_49() {
+    let fields_s50: Vec<FpField> = Vec::new();
+    let keys_s50: Vec<FpKey> = Vec::new();
+    keys_s50.push(FpKey { kind: 0, text: lit("") });
+    keys_s50.push(FpKey { kind: 6, text: lit("") });
+    run_script(lit("s50"), fields_s50, keys_s50);
+}
+
+fn scripts_50() {
+    let fields_s51: Vec<FpField> = Vec::new();
+    let fs51_0: FpField = fld(lit("tags"), lit("multiselect"), false, false, false, lit(""));
+    fs51_0.options.push(opt(lit("x"), lit("X")));
+    fs51_0.options.push(opt(lit("y"), lit("Y")));
+    fields_s51.push(fs51_0);
+    let keys_s51: Vec<FpKey> = Vec::new();
+    keys_s51.push(FpKey { kind: 3, text: lit("") });
+    keys_s51.push(FpKey { kind: 3, text: lit("") });
+    keys_s51.push(FpKey { kind: 4, text: lit("") });
+    keys_s51.push(FpKey { kind: 0, text: lit("") });
+    keys_s51.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s51"), fields_s51, keys_s51);
+}
+
+fn scripts_51() {
+    let fields_s52: Vec<FpField> = Vec::new();
+    let fs52_0: FpField = fld(lit("color"), lit("string"), false, false, true, lit("purple"));
+    fs52_0.options.push(opt(lit("red"), lit("Red")));
+    fs52_0.options.push(opt(lit("green"), lit("Green")));
+    fields_s52.push(fs52_0);
+    let keys_s52: Vec<FpKey> = Vec::new();
+    keys_s52.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s52"), fields_s52, keys_s52);
+}
+
+fn scripts_52() {
+    let fields_s53: Vec<FpField> = Vec::new();
+    let fs53_0: FpField = fld(lit("color"), lit("string"), false, false, true, lit("purple"));
+    fs53_0.options.push(opt(lit("red"), lit("Red")));
+    fs53_0.options.push(opt(lit("green"), lit("Green")));
+    fields_s53.push(fs53_0);
+    let keys_s53: Vec<FpKey> = Vec::new();
+    keys_s53.push(FpKey { kind: 3, text: lit("") });
+    keys_s53.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s53"), fields_s53, keys_s53);
+}
+
+fn scripts_53() {
+    let fields_s54: Vec<FpField> = Vec::new();
+    let fs54_0: FpField = fld(lit("n"), lit("number"), false, false, true, lit("2.5"));
+    fields_s54.push(fs54_0);
+    let keys_s54: Vec<FpKey> = Vec::new();
+    keys_s54.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s54"), fields_s54, keys_s54);
+}
+
+fn scripts_54() {
+    let fields_s55: Vec<FpField> = Vec::new();
+    let fs55_0: FpField = fld(lit("n"), lit("number"), false, false, true, lit("2.5"));
+    fields_s55.push(fs55_0);
+    let keys_s55: Vec<FpKey> = Vec::new();
+    keys_s55.push(FpKey { kind: 7, text: lit("") });
+    keys_s55.push(FpKey { kind: 7, text: lit("") });
+    keys_s55.push(FpKey { kind: 7, text: lit("") });
+    keys_s55.push(FpKey { kind: 8, text: lit("0.125") });
+    keys_s55.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s55"), fields_s55, keys_s55);
+}
+
+fn scripts_55() {
+    let fields_s56: Vec<FpField> = Vec::new();
+    let fs56_0: FpField = fld(lit("ok"), lit("boolean"), false, false, true, lit("yes"));
+    fields_s56.push(fs56_0);
+    let keys_s56: Vec<FpKey> = Vec::new();
+    keys_s56.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s56"), fields_s56, keys_s56);
+}
+
+fn scripts_56() {
+    let fields_s57: Vec<FpField> = Vec::new();
+    let fs57_0: FpField = fld(lit("w"), lit("weird"), false, false, false, lit(""));
+    fs57_0.has_title = true; fs57_0.title = lit("Weird Title");
+    fs57_0.has_description = true; fs57_0.description = lit("desc");
+    fs57_0.options.push(opt(lit("o1"), lit("One")));
+    fs57_0.options.push(opt(lit("o2"), lit("Two")));
+    fields_s57.push(fs57_0);
+    let keys_s57: Vec<FpKey> = Vec::new();
+    keys_s57.push(FpKey { kind: 4, text: lit("") });
+    keys_s57.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s57"), fields_s57, keys_s57);
+}
+
+fn scripts_57() {
+    let fields_s58: Vec<FpField> = Vec::new();
+    let fs58_0: FpField = fld(lit("pick"), lit("string"), false, true, false, lit(""));
+    fs58_0.options.push(opt(lit("a"), lit("A")));
+    fs58_0.options.push(opt(lit("b"), lit("B")));
+    fields_s58.push(fs58_0);
+    let keys_s58: Vec<FpKey> = Vec::new();
+    keys_s58.push(FpKey { kind: 8, text: lit("1") });
+    run_script(lit("s58"), fields_s58, keys_s58);
+}
+
+fn scripts_58() {
+    let fields_s59: Vec<FpField> = Vec::new();
+    let fs59_0: FpField = fld(lit("tags"), lit("multiselect"), false, true, false, lit(""));
+    fs59_0.options.push(opt(lit("x"), lit("X")));
+    fs59_0.options.push(opt(lit("y"), lit("Y")));
+    fs59_0.options.push(opt(lit("z"), lit("Z")));
+    fields_s59.push(fs59_0);
+    let keys_s59: Vec<FpKey> = Vec::new();
+    keys_s59.push(FpKey { kind: 8, text: lit("3") });
+    keys_s59.push(FpKey { kind: 0, text: lit("") });
+    keys_s59.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s59"), fields_s59, keys_s59);
+}
+
+fn scripts_59() {
+    let fields_s60: Vec<FpField> = Vec::new();
+    let fs60_0: FpField = fld(lit("tags"), lit("multiselect"), false, true, false, lit(""));
+    fs60_0.options.push(opt(lit("x"), lit("X")));
+    fs60_0.options.push(opt(lit("y"), lit("Y")));
+    fs60_0.options.push(opt(lit("z"), lit("Z")));
+    fields_s60.push(fs60_0);
+    let keys_s60: Vec<FpKey> = Vec::new();
+    keys_s60.push(FpKey { kind: 8, text: lit("4") });
+    keys_s60.push(FpKey { kind: 8, text: lit("zz") });
+    keys_s60.push(FpKey { kind: 5, text: lit("") });
+    keys_s60.push(FpKey { kind: 4, text: lit("") });
+    keys_s60.push(FpKey { kind: 0, text: lit("") });
+    keys_s60.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s60"), fields_s60, keys_s60);
+}
+
+fn scripts_60() {
+    let fields_s61: Vec<FpField> = Vec::new();
+    let fs61_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s61.push(fs61_0);
+    let keys_s61: Vec<FpKey> = Vec::new();
+    keys_s61.push(FpKey { kind: 8, text: lit("1_000") });
+    keys_s61.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s61"), fields_s61, keys_s61);
+}
+
+fn scripts_61() {
+    let fields_s62: Vec<FpField> = Vec::new();
+    let fs62_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s62.push(fs62_0);
+    let keys_s62: Vec<FpKey> = Vec::new();
+    keys_s62.push(FpKey { kind: 8, text: lit("0x1p4") });
+    keys_s62.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s62"), fields_s62, keys_s62);
+}
+
+fn scripts_62() {
+    let fields_s63: Vec<FpField> = Vec::new();
+    let fs63_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s63.push(fs63_0);
+    let keys_s63: Vec<FpKey> = Vec::new();
+    keys_s63.push(FpKey { kind: 8, text: lit("1e400") });
+    keys_s63.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s63"), fields_s63, keys_s63);
+}
+
+fn scripts_63() {
+    let fields_s64: Vec<FpField> = Vec::new();
+    let fs64_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s64.push(fs64_0);
+    let keys_s64: Vec<FpKey> = Vec::new();
+    keys_s64.push(FpKey { kind: 8, text: lit("-1e400") });
+    keys_s64.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s64"), fields_s64, keys_s64);
+}
+
+fn scripts_64() {
+    let fields_s65: Vec<FpField> = Vec::new();
+    let fs65_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s65.push(fs65_0);
+    let keys_s65: Vec<FpKey> = Vec::new();
+    keys_s65.push(FpKey { kind: 8, text: lit(".5") });
+    keys_s65.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s65"), fields_s65, keys_s65);
+}
+
+fn scripts_65() {
+    let fields_s66: Vec<FpField> = Vec::new();
+    let fs66_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s66.push(fs66_0);
+    let keys_s66: Vec<FpKey> = Vec::new();
+    keys_s66.push(FpKey { kind: 8, text: lit("5.") });
+    keys_s66.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s66"), fields_s66, keys_s66);
+}
+
+fn scripts_66() {
+    let fields_s68: Vec<FpField> = Vec::new();
+    let fs68_0: FpField = fld(lit("name"), lit("string"), true, false, true, lit("bob"));
+    fields_s68.push(fs68_0);
+    let keys_s68: Vec<FpKey> = Vec::new();
+    keys_s68.push(FpKey { kind: 7, text: lit("") });
+    keys_s68.push(FpKey { kind: 7, text: lit("") });
+    keys_s68.push(FpKey { kind: 7, text: lit("") });
+    keys_s68.push(FpKey { kind: 8, text: fp_unpack1(8506469, 3) });
+    keys_s68.push(FpKey { kind: 7, text: lit("") });
+    keys_s68.push(FpKey { kind: 8, text: fp_unpack1(13224714686815510512, 8) });
+    keys_s68.push(FpKey { kind: 7, text: lit("") });
+    keys_s68.push(FpKey { kind: 8, text: fp_unpack3(17333652251797987312, 11524867031139193247, 42897, 18) });
+    keys_s68.push(FpKey { kind: 7, text: lit("") });
+    keys_s68.push(FpKey { kind: 8, text: lit("x\r\n") });
+    keys_s68.push(FpKey { kind: 7, text: lit("") });
+    keys_s68.push(FpKey { kind: 8, text: fp_unpack1(13659312050354102256, 8) });
+    keys_s68.push(FpKey { kind: 7, text: lit("") });
+    keys_s68.push(FpKey { kind: 8, text: fp_unpack1(46025430300946225, 7) });
+    keys_s68.push(FpKey { kind: 7, text: lit("") });
+    keys_s68.push(FpKey { kind: 8, text: fp_unpack2(11880651560580392160, 183, 9) });
+    keys_s68.push(FpKey { kind: 7, text: lit("") });
+    keys_s68.push(FpKey { kind: 8, text: fp_unpack2(9719227067228259553, 168, 9) });
+    keys_s68.push(FpKey { kind: 7, text: lit("") });
+    keys_s68.push(FpKey { kind: 8, text: fp_unpack1(823622878049, 5) });
+    keys_s68.push(FpKey { kind: 7, text: lit("") });
+    keys_s68.push(FpKey { kind: 8, text: lit("ok") });
+    keys_s68.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s68"), fields_s68, keys_s68);
+}
+
+fn scripts_67() {
+    let fields_s69: Vec<FpField> = Vec::new();
+    let fs69_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s69.push(fs69_0);
+    let keys_s69: Vec<FpKey> = Vec::new();
+    keys_s69.push(FpKey { kind: 8, text: lit("3.14159265358979") });
+    keys_s69.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s69"), fields_s69, keys_s69);
+}
+
+fn scripts_68() {
+    let fields_s70: Vec<FpField> = Vec::new();
+    let fs70_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s70.push(fs70_0);
+    let keys_s70: Vec<FpKey> = Vec::new();
+    keys_s70.push(FpKey { kind: 8, text: lit("2e-324") });
+    keys_s70.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s70"), fields_s70, keys_s70);
+}
+
+fn scripts_69() {
+    let fields_s71: Vec<FpField> = Vec::new();
+    let fs71_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s71.push(fs71_0);
+    let keys_s71: Vec<FpKey> = Vec::new();
+    keys_s71.push(FpKey { kind: 8, text: lit("4.9406564584124654e-324") });
+    keys_s71.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s71"), fields_s71, keys_s71);
+}
+
+fn scripts_70() {
+    let fields_s72: Vec<FpField> = Vec::new();
+    let fs72_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s72.push(fs72_0);
+    let keys_s72: Vec<FpKey> = Vec::new();
+    keys_s72.push(FpKey { kind: 8, text: lit("1.7976931348623157e308") });
+    keys_s72.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s72"), fields_s72, keys_s72);
+}
+
+fn scripts_71() {
+    let fields_s73: Vec<FpField> = Vec::new();
+    let fs73_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s73.push(fs73_0);
+    let keys_s73: Vec<FpKey> = Vec::new();
+    keys_s73.push(FpKey { kind: 8, text: lit("0.1") });
+    keys_s73.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s73"), fields_s73, keys_s73);
+}
+
+fn scripts_72() {
+    let fields_s74: Vec<FpField> = Vec::new();
+    let fs74_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s74.push(fs74_0);
+    let keys_s74: Vec<FpKey> = Vec::new();
+    keys_s74.push(FpKey { kind: 8, text: lit("100000000000000000000") });
+    keys_s74.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s74"), fields_s74, keys_s74);
+}
+
+fn scripts_73() {
+    let fields_s75: Vec<FpField> = Vec::new();
+    let fs75_0: FpField = fld(lit("i"), lit("integer"), false, false, true, lit("3"));
+    fields_s75.push(fs75_0);
+    let keys_s75: Vec<FpKey> = Vec::new();
+    keys_s75.push(FpKey { kind: 8, text: lit("9223372036854775807") });
+    keys_s75.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s75"), fields_s75, keys_s75);
+}
+
+fn scripts_74() {
+    let fields_s76: Vec<FpField> = Vec::new();
+    let fs76_0: FpField = fld(lit("ok"), lit("boolean"), true, false, false, lit(""));
+    fields_s76.push(fs76_0);
+    let keys_s76: Vec<FpKey> = Vec::new();
+    keys_s76.push(FpKey { kind: 5, text: lit("") });
+    keys_s76.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s76"), fields_s76, keys_s76);
+}
+
+fn scripts_75() {
+    let fields_s77: Vec<FpField> = Vec::new();
+    let fs77_0: FpField = fld(lit("color"), lit("string"), false, false, false, lit(""));
+    fs77_0.options.push(optd(lit("red"), lit("Red"), lit("warm")));
+    fs77_0.options.push(opt(lit("green"), lit("Green")));
+    fs77_0.options.push(opt(lit("blue"), lit("Blue")));
+    fields_s77.push(fs77_0);
+    let keys_s77: Vec<FpKey> = Vec::new();
+    keys_s77.push(FpKey { kind: 5, text: lit("") });
+    keys_s77.push(FpKey { kind: 3, text: lit("") });
+    keys_s77.push(FpKey { kind: 5, text: lit("") });
+    keys_s77.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s77"), fields_s77, keys_s77);
+}
+
+fn scripts_76() {
+    let fields_s78: Vec<FpField> = Vec::new();
+    let fs78_0: FpField = fld(lit("tags"), lit("multiselect"), false, true, false, lit(""));
+    fs78_0.options.push(opt(lit("x"), lit("X")));
+    fs78_0.options.push(opt(lit("y"), lit("Y")));
+    fs78_0.options.push(opt(lit("z"), lit("Z")));
+    fields_s78.push(fs78_0);
+    let keys_s78: Vec<FpKey> = Vec::new();
+    keys_s78.push(FpKey { kind: 2, text: lit("") });
+    keys_s78.push(FpKey { kind: 4, text: lit("") });
+    keys_s78.push(FpKey { kind: 6, text: lit("") });
+    keys_s78.push(FpKey { kind: 4, text: lit("") });
+    keys_s78.push(FpKey { kind: 8, text: lit("q") });
+    keys_s78.push(FpKey { kind: 0, text: lit("") });
+    keys_s78.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s78"), fields_s78, keys_s78);
+}
+
+fn scripts_77() {
+    let fields_s79: Vec<FpField> = Vec::new();
+    let fs79_0: FpField = fld(lit("b1"), lit("boolean"), false, false, false, lit(""));
+    fields_s79.push(fs79_0);
+    let fs79_1: FpField = fld(lit("n1"), lit("number"), true, false, false, lit(""));
+    fields_s79.push(fs79_1);
+    let fs79_2: FpField = fld(lit("m1"), lit("multiselect"), false, true, false, lit(""));
+    fs79_2.options.push(opt(lit("p"), lit("P")));
+    fs79_2.options.push(opt(lit("q"), lit("Q")));
+    fields_s79.push(fs79_2);
+    let fs79_3: FpField = fld(lit("s1"), lit("string"), false, false, false, lit(""));
+    fs79_3.options.push(opt(lit("u"), lit("U")));
+    fs79_3.options.push(opt(lit("v"), lit("V")));
+    fields_s79.push(fs79_3);
+    let keys_s79: Vec<FpKey> = Vec::new();
+    keys_s79.push(FpKey { kind: 8, text: lit("j") });
+    keys_s79.push(FpKey { kind: 8, text: lit("k") });
+    keys_s79.push(FpKey { kind: 4, text: lit("") });
+    keys_s79.push(FpKey { kind: 8, text: lit("j") });
+    keys_s79.push(FpKey { kind: 4, text: lit("") });
+    keys_s79.push(FpKey { kind: 7, text: lit("") });
+    keys_s79.push(FpKey { kind: 8, text: lit("8") });
+    keys_s79.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s79"), fields_s79, keys_s79);
+}
+
+fn scripts_78() {
+    let fields_s80: Vec<FpField> = Vec::new();
+    let fs80_0: FpField = fld(lit("pick"), lit("string"), false, true, false, lit(""));
+    fs80_0.options.push(opt(lit("a"), lit("A")));
+    fs80_0.options.push(opt(lit("b"), lit("B")));
+    fields_s80.push(fs80_0);
+    let keys_s80: Vec<FpKey> = Vec::new();
+    keys_s80.push(FpKey { kind: 3, text: lit("") });
+    keys_s80.push(FpKey { kind: 3, text: lit("") });
+    keys_s80.push(FpKey { kind: 4, text: lit("") });
+    keys_s80.push(FpKey { kind: 8, text: lit("  spaced  ") });
+    keys_s80.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s80"), fields_s80, keys_s80);
+}
+
+fn scripts_79() {
+    let fields_s81: Vec<FpField> = Vec::new();
+    let fs81_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s81.push(fs81_0);
+    let keys_s81: Vec<FpKey> = Vec::new();
+    keys_s81.push(FpKey { kind: 8, text: lit("-nan") });
+    keys_s81.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s81"), fields_s81, keys_s81);
+}
+
+fn scripts_80() {
+    let fields_s82: Vec<FpField> = Vec::new();
+    let fs82_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s82.push(fs82_0);
+    let keys_s82: Vec<FpKey> = Vec::new();
+    keys_s82.push(FpKey { kind: 8, text: lit("123456789.123456789") });
+    keys_s82.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s82"), fields_s82, keys_s82);
+}
+
+fn scripts_81() {
+    let fields_s83: Vec<FpField> = Vec::new();
+    let fs83_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s83.push(fs83_0);
+    let keys_s83: Vec<FpKey> = Vec::new();
+    keys_s83.push(FpKey { kind: 8, text: lit("0.5") });
+    keys_s83.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s83"), fields_s83, keys_s83);
+}
+
+fn scripts_82() {
+    let fields_s84: Vec<FpField> = Vec::new();
+    let fs84_0: FpField = fld(lit("n"), lit("number"), true, false, false, lit(""));
+    fields_s84.push(fs84_0);
+    let keys_s84: Vec<FpKey> = Vec::new();
+    keys_s84.push(FpKey { kind: 8, text: lit("100") });
+    keys_s84.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s84"), fields_s84, keys_s84);
+}
+
+fn scripts_83() {
+    let fields_s85: Vec<FpField> = Vec::new();
+    let fs85_0: FpField = fld(lit("tags"), lit("multiselect"), false, true, false, lit(""));
+    fs85_0.options.push(opt(lit("x"), lit("X")));
+    fs85_0.options.push(opt(lit("y"), lit("Y")));
+    fs85_0.options.push(opt(lit("z"), lit("Z")));
+    fields_s85.push(fs85_0);
+    let keys_s85: Vec<FpKey> = Vec::new();
+    keys_s85.push(FpKey { kind: 4, text: lit("") });
+    keys_s85.push(FpKey { kind: 4, text: lit("") });
+    keys_s85.push(FpKey { kind: 0, text: lit("") });
+    keys_s85.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s85"), fields_s85, keys_s85);
+}
+
+fn scripts_84() {
+    let fields_s86: Vec<FpField> = Vec::new();
+    let fs86_0: FpField = fld(lit("b1"), lit("boolean"), false, false, false, lit(""));
+    fields_s86.push(fs86_0);
+    let fs86_1: FpField = fld(lit("n1"), lit("number"), true, false, false, lit(""));
+    fields_s86.push(fs86_1);
+    let fs86_2: FpField = fld(lit("m1"), lit("multiselect"), false, true, false, lit(""));
+    fs86_2.options.push(opt(lit("p"), lit("P")));
+    fs86_2.options.push(opt(lit("q"), lit("Q")));
+    fields_s86.push(fs86_2);
+    let fs86_3: FpField = fld(lit("s1"), lit("string"), false, false, false, lit(""));
+    fs86_3.options.push(opt(lit("u"), lit("U")));
+    fs86_3.options.push(opt(lit("v"), lit("V")));
+    fields_s86.push(fs86_3);
+    let keys_s86: Vec<FpKey> = Vec::new();
+    keys_s86.push(FpKey { kind: 0, text: lit("") });
+    keys_s86.push(FpKey { kind: 8, text: lit("3.7") });
+    keys_s86.push(FpKey { kind: 1, text: lit("") });
+    keys_s86.push(FpKey { kind: 0, text: lit("") });
+    keys_s86.push(FpKey { kind: 4, text: lit("") });
+    run_script(lit("s86"), fields_s86, keys_s86);
+}
+
+fn field_print(idx: i64, f: &FpField) {
+    let rows: Vec<FpRow> = fp_rows(f);
+    let rs: Str = lit("");
+    let i: i64 = 0;
+    while i < len(rows) {
+        if i > 0 { rs = str_cat(rs, lit(";")); };
+        let d: Str = lit("-");
+        if rows[i].has_description { d = esc(rows[i].description); };
+        rs = str_cat(rs, str_cat(str_cat(str_cat(json_t_to_string(json_t_clone(&rows[i].value)), lit(":")), esc(rows[i].label)), str_cat(lit(":"), d)));
+        i = i + 1;
+    }
+    let out: Str = str_cat(lit("textual="), bstr(fp_textual(f)));
+    out = str_cat(out, str_cat(lit("|custom="), bstr(fp_has_custom(f))));
+    out = str_cat(out, str_cat(lit("|label="), esc(fp_field_label(f))));
+    out = str_cat(out, str_cat(lit("|rows="), rs));
+    line3(lit("field"), str_cat(lit("f0"), fe_i64_s(idx)), out);
+}
+
+fn direct_fields() {
+    let boolf: FpField = fld(lit("ok"), lit("boolean"), true, false, false, lit(""));
+    let strf: FpField = fld(lit("s"), lit("string"), false, false, false, lit(""));
+    strf.options.push(opt(lit("a"), lit("A")));
+    let textf: FpField = fld(lit("t"), lit("string"), false, false, false, lit(""));
+    let numf: FpField = fld(lit("n"), lit("number"), false, false, false, lit(""));
+    let intf: FpField = fld(lit("i"), lit("integer"), false, false, false, lit(""));
+    let multf: FpField = fld(lit("m"), lit("multiselect"), false, true, false, lit(""));
+    multf.options.push(optd(lit("x"), lit("X"), lit("dx")));
+    let custf: FpField = fld(lit("c"), lit("string"), false, true, false, lit(""));
+    custf.options.push(opt(lit("a"), lit("A")));
+    let weirdf: FpField = fld(lit("w"), lit("weird"), false, false, false, lit(""));
+    weirdf.options.push(opt(lit("o"), lit("O")));
+    field_print(0, &boolf);
+    field_print(1, &strf);
+    field_print(2, &textf);
+    field_print(3, &numf);
+    field_print(4, &intf);
+    field_print(5, &multf);
+    field_print(6, &custf);
+    field_print(7, &weirdf);
+}
+
+fn direct_views() {
+    let boolf: FpField = fld(lit("ok"), lit("boolean"), true, false, false, lit(""));
+    let strf: FpField = fld(lit("s"), lit("string"), false, false, false, lit(""));
+    strf.options.push(opt(lit("a"), lit("A")));
+    let numf: FpField = fld(lit("n"), lit("number"), false, false, false, lit(""));
+    let multf: FpField = fld(lit("m"), lit("multiselect"), false, true, false, lit(""));
+    multf.options.push(optd(lit("x"), lit("X"), lit("dx")));
+    let fields1: Vec<FpField> = Vec::new();
+    fields1.push(boolf);
+    let v1: FpView = fp_create_view(lit("T"), fields1);
+    line3(lit("direct"), lit("d00"), str_cat(str_cat(str_cat(str_cat(lit("single="), bstr(fp_single(&v1))), str_cat(lit("|confirm="), bstr(fp_confirm(&v1)))), str_cat(lit("|action="), fp_action_label(&v1))), str_cat(lit("|count="), fe_i64_s(fp_answered_count(&v1)))));
+    let fields2: Vec<FpField> = Vec::new();
+    fields2.push(strf);
+    fields2.push(numf);
+    let v2: FpView = fp_create_view(lit("T"), fields2);
+    let valid: Str = lit("-");
+    match fp_validate(&v2) {
+        Some(e) => { valid = esc(e); },
+        None => {}
+    };
+    line3(lit("direct"), lit("d01"), str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(lit("single="), bstr(fp_single(&v2))), str_cat(lit("|confirm="), bstr(fp_confirm(&v2)))), str_cat(lit("|action="), fp_action_label(&v2))), str_cat(lit("|disp0="), esc(fp_display_value(&v2, &v2.fields[0])))), str_cat(lit("|disp1="), esc(fp_display_value(&v2, &v2.fields[1])))), str_cat(lit("|valid="), valid)));
+    let v3: FpView = fp_select_tab(v2, 2);
+    line3(lit("direct"), lit("d02"), view_s(&v3, lit("-")));
+    let v4: FpView = fp_select_option(v2, 7);
+    line3(lit("direct"), lit("d03"), view_s(&v4, lit("-")));
+    let s5: FpStep = fp_confirm_option(v2);
+    let o5: Str = outcome_s(&s5);
+    line3(lit("direct"), lit("d04"), view_s(&s5.view, o5));
+    let fields6: Vec<FpField> = Vec::new();
+    fields6.push(multf);
+    let v6: FpView = fp_create_view(lit("T"), fields6);
+    line3(lit("direct"), lit("d05"), str_cat(str_cat(lit("action="), fp_action_label(&v6)), str_cat(lit("|disp="), esc(fp_display_value(&v6, &v6.fields[0])))));
+    let s7: FpStep = fp_step_view(v6, FpKey { kind: 4, text: lit("") });
+    line3(lit("direct"), lit("d06"), str_cat(str_cat(lit("action="), fp_action_label(&s7.view)), str_cat(lit("|disp="), esc(fp_display_value(&s7.view, &s7.view.fields[0])))));
+    let v8: FpView = fp_select_option(v6, 1);
+    line3(lit("direct"), lit("d07"), str_cat(lit("action="), fp_action_label(&v8)));
+    let s9: FpStep = fp_step_view(v8, FpKey { kind: 4, text: lit("") });
+    line3(lit("direct"), lit("d08"), str_cat(str_cat(lit("action="), fp_action_label(&s9.view)), str_cat(lit("|text="), esc(s9.view.text))));
+}
+
+fn direct_present() {
+    let p0: FpPresenter = FpPresenter { installed: false, outcome_kind: 0, answers: Vec::new() };
+    line3(lit("present"), lit("p00"), present_s(fp_present(&p0)));
+    let pa: Vec<JsonTField> = Vec::new();
+    pa.push(JsonTField { key: lit("k"), value: JsonT::JString(lit("v")) });
+    let p1: FpPresenter = FpPresenter { installed: true, outcome_kind: 1, answers: pa };
+    line3(lit("present"), lit("p01"), present_s(fp_present(&p1)));
+    let p2: FpPresenter = FpPresenter { installed: true, outcome_kind: 2, answers: Vec::new() };
+    line3(lit("present"), lit("p02"), present_s(fp_present(&p2)));
+    let p3: FpPresenter = FpPresenter { installed: true, outcome_kind: 0, answers: Vec::new() };
+    line3(lit("present"), lit("p03"), present_s(fp_present(&p3)));
+}
+
+fn present_s(r: FpPresentResult) -> Str {
+    if !r.has { return lit("none"); };
+    if r.cancelled { return lit("cancelled"); };
+    return str_cat(lit("answered:"), answers_s(&r.answers));
+}
+
+fn grapheme_cases() {
+    let gs0: Vec<Str> = fp_graphemes(lit("hello"));
+    let joined0: Str = lit("");
+    let gi0: i64 = 0;
+    while gi0 < len(gs0) { if gi0 > 0 { joined0 = str_cat(joined0, lit("|")); }; joined0 = str_cat(joined0, esc(gs0[gi0])); gi0 = gi0 + 1; }
+    line3(lit("grapheme"), lit("g00"), joined0);
+    line3(lit("droplast"), lit("g00"), esc(fp_drop_last(lit("hello"))));
+    let gs1: Vec<Str> = fp_graphemes(fp_unpack1(2021772389, 4));
+    let joined1: Str = lit("");
+    let gi1: i64 = 0;
+    while gi1 < len(gs1) { if gi1 > 0 { joined1 = str_cat(joined1, lit("|")); }; joined1 = str_cat(joined1, esc(gs1[gi1])); gi1 = gi1 + 1; }
+    line3(lit("grapheme"), lit("g01"), joined1);
+    line3(lit("droplast"), lit("g01"), esc(fp_drop_last(fp_unpack1(2021772389, 4))));
+    let gs2: Vec<Str> = fp_graphemes(fp_unpack2(13224714686815510512, 12287965964288892912, 16));
+    let joined2: Str = lit("");
+    let gi2: i64 = 0;
+    while gi2 < len(gs2) { if gi2 > 0 { joined2 = str_cat(joined2, lit("|")); }; joined2 = str_cat(joined2, esc(gs2[gi2])); gi2 = gi2 + 1; }
+    line3(lit("grapheme"), lit("g02"), joined2);
+    line3(lit("droplast"), lit("g02"), esc(fp_drop_last(fp_unpack2(13224714686815510512, 12287965964288892912, 16))));
+    let gs3: Vec<Str> = fp_graphemes(fp_unpack2(12071793182124777456, 2827460592, 12));
+    let joined3: Str = lit("");
+    let gi3: i64 = 0;
+    while gi3 < len(gs3) { if gi3 > 0 { joined3 = str_cat(joined3, lit("|")); }; joined3 = str_cat(joined3, esc(gs3[gi3])); gi3 = gi3 + 1; }
+    line3(lit("grapheme"), lit("g03"), joined3);
+    line3(lit("droplast"), lit("g03"), esc(fp_drop_last(fp_unpack2(12071793182124777456, 2827460592, 12))));
+    let gs4: Vec<Str> = fp_graphemes(fp_unpack4(17333652251797987312, 11524867031139193247, 10493370147339937681, 166, 25));
+    let joined4: Str = lit("");
+    let gi4: i64 = 0;
+    while gi4 < len(gs4) { if gi4 > 0 { joined4 = str_cat(joined4, lit("|")); }; joined4 = str_cat(joined4, esc(gs4[gi4])); gi4 = gi4 + 1; }
+    line3(lit("grapheme"), lit("g04"), joined4);
+    line3(lit("droplast"), lit("g04"), esc(fp_drop_last(fp_unpack4(17333652251797987312, 11524867031139193247, 10493370147339937681, 166, 25))));
+    let gs5: Vec<Str> = fp_graphemes(fp_unpack2(16325470513890566128, 150137560141184, 14));
+    let joined5: Str = lit("");
+    let gi5: i64 = 0;
+    while gi5 < len(gs5) { if gi5 > 0 { joined5 = str_cat(joined5, lit("|")); }; joined5 = str_cat(joined5, esc(gs5[gi5])); gi5 = gi5 + 1; }
+    line3(lit("grapheme"), lit("g05"), joined5);
+    line3(lit("droplast"), lit("g05"), esc(fp_drop_last(fp_unpack2(16325470513890566128, 150137560141184, 14))));
+    let gs6: Vec<Str> = fp_graphemes(fp_unpack1(720690596961, 5));
+    let joined6: Str = lit("");
+    let gi6: i64 = 0;
+    while gi6 < len(gs6) { if gi6 > 0 { joined6 = str_cat(joined6, lit("|")); }; joined6 = str_cat(joined6, esc(gs6[gi6])); gi6 = gi6 + 1; }
+    line3(lit("grapheme"), lit("g06"), joined6);
+    line3(lit("droplast"), lit("g06"), esc(fp_drop_last(fp_unpack1(720690596961, 5))));
+    let gs7: Vec<Str> = fp_graphemes(fp_unpack2(11880651560580392160, 183, 9));
+    let joined7: Str = lit("");
+    let gi7: i64 = 0;
+    while gi7 < len(gs7) { if gi7 > 0 { joined7 = str_cat(joined7, lit("|")); }; joined7 = str_cat(joined7, esc(gs7[gi7])); gi7 = gi7 + 1; }
+    line3(lit("grapheme"), lit("g07"), joined7);
+    line3(lit("droplast"), lit("g07"), esc(fp_drop_last(fp_unpack2(11880651560580392160, 183, 9))));
+    let gs8: Vec<Str> = fp_graphemes(fp_unpack2(9719227067228259553, 168, 9));
+    let joined8: Str = lit("");
+    let gi8: i64 = 0;
+    while gi8 < len(gs8) { if gi8 > 0 { joined8 = str_cat(joined8, lit("|")); }; joined8 = str_cat(joined8, esc(gs8[gi8])); gi8 = gi8 + 1; }
+    line3(lit("grapheme"), lit("g08"), joined8);
+    line3(lit("droplast"), lit("g08"), esc(fp_drop_last(fp_unpack2(9719227067228259553, 168, 9))));
+    let gs9: Vec<Str> = fp_graphemes(fp_unpack1(8499434, 3));
+    let joined9: Str = lit("");
+    let gi9: i64 = 0;
+    while gi9 < len(gs9) { if gi9 > 0 { joined9 = str_cat(joined9, lit("|")); }; joined9 = str_cat(joined9, esc(gs9[gi9])); gi9 = gi9 + 1; }
+    line3(lit("grapheme"), lit("g09"), joined9);
+    line3(lit("droplast"), lit("g09"), esc(fp_drop_last(fp_unpack1(8499434, 3))));
+    let gs10: Vec<Str> = fp_graphemes(lit("\r\n"));
+    let joined10: Str = lit("");
+    let gi10: i64 = 0;
+    while gi10 < len(gs10) { if gi10 > 0 { joined10 = str_cat(joined10, lit("|")); }; joined10 = str_cat(joined10, esc(gs10[gi10])); gi10 = gi10 + 1; }
+    line3(lit("grapheme"), lit("g10"), joined10);
+    line3(lit("droplast"), lit("g10"), esc(fp_drop_last(lit("\r\n"))));
+    let gs11: Vec<Str> = fp_graphemes(lit("a\rb"));
+    let joined11: Str = lit("");
+    let gi11: i64 = 0;
+    while gi11 < len(gs11) { if gi11 > 0 { joined11 = str_cat(joined11, lit("|")); }; joined11 = str_cat(joined11, esc(gs11[gi11])); gi11 = gi11 + 1; }
+    line3(lit("grapheme"), lit("g11"), joined11);
+    line3(lit("droplast"), lit("g11"), esc(fp_drop_last(lit("a\rb"))));
+    let gs12: Vec<Str> = fp_graphemes(lit("a\nb"));
+    let joined12: Str = lit("");
+    let gi12: i64 = 0;
+    while gi12 < len(gs12) { if gi12 > 0 { joined12 = str_cat(joined12, lit("|")); }; joined12 = str_cat(joined12, esc(gs12[gi12])); gi12 = gi12 + 1; }
+    line3(lit("grapheme"), lit("g12"), joined12);
+    line3(lit("droplast"), lit("g12"), esc(fp_drop_last(lit("a\nb"))));
+    let gs13: Vec<Str> = fp_graphemes(fp_unpack1(6424417, 3));
+    let joined13: Str = lit("");
+    let gi13: i64 = 0;
+    while gi13 < len(gs13) { if gi13 > 0 { joined13 = str_cat(joined13, lit("|")); }; joined13 = str_cat(joined13, esc(gs13[gi13])); gi13 = gi13 + 1; }
+    line3(lit("grapheme"), lit("g13"), joined13);
+    line3(lit("droplast"), lit("g13"), esc(fp_drop_last(fp_unpack1(6424417, 3))));
+    let gs14: Vec<Str> = fp_graphemes(fp_unpack1(6389976, 3));
+    let joined14: Str = lit("");
+    let gi14: i64 = 0;
+    while gi14 < len(gs14) { if gi14 > 0 { joined14 = str_cat(joined14, lit("|")); }; joined14 = str_cat(joined14, esc(gs14[gi14])); gi14 = gi14 + 1; }
+    line3(lit("grapheme"), lit("g14"), joined14);
+    line3(lit("droplast"), lit("g14"), esc(fp_drop_last(fp_unpack1(6389976, 3))));
+    let gs15: Vec<Str> = fp_graphemes(fp_unpack1(3198476385, 4));
+    let joined15: Str = lit("");
+    let gi15: i64 = 0;
+    while gi15 < len(gs15) { if gi15 > 0 { joined15 = str_cat(joined15, lit("|")); }; joined15 = str_cat(joined15, esc(gs15[gi15])); gi15 = gi15 + 1; }
+    line3(lit("grapheme"), lit("g15"), joined15);
+    line3(lit("droplast"), lit("g15"), esc(fp_drop_last(fp_unpack1(3198476385, 4))));
+    let gs16: Vec<Str> = fp_graphemes(fp_unpack1(2374034040, 4));
+    let joined16: Str = lit("");
+    let gi16: i64 = 0;
+    while gi16 < len(gs16) { if gi16 > 0 { joined16 = str_cat(joined16, lit("|")); }; joined16 = str_cat(joined16, esc(gs16[gi16])); gi16 = gi16 + 1; }
+    line3(lit("grapheme"), lit("g16"), joined16);
+    line3(lit("droplast"), lit("g16"), esc(fp_drop_last(fp_unpack1(2374034040, 4))));
+    let gs17: Vec<Str> = fp_graphemes(fp_unpack1(2022539490, 4));
+    let joined17: Str = lit("");
+    let gi17: i64 = 0;
+    while gi17 < len(gs17) { if gi17 > 0 { joined17 = str_cat(joined17, lit("|")); }; joined17 = str_cat(joined17, esc(gs17[gi17])); gi17 = gi17 + 1; }
+    line3(lit("grapheme"), lit("g17"), joined17);
+    line3(lit("droplast"), lit("g17"), esc(fp_drop_last(fp_unpack1(2022539490, 4))));
+    let gs18: Vec<Str> = fp_graphemes(fp_unpack2(13659312050354102256, 2375131120, 12));
+    let joined18: Str = lit("");
+    let gi18: i64 = 0;
+    while gi18 < len(gs18) { if gi18 > 0 { joined18 = str_cat(joined18, lit("|")); }; joined18 = str_cat(joined18, esc(gs18[gi18])); gi18 = gi18 + 1; }
+    line3(lit("grapheme"), lit("g18"), joined18);
+    line3(lit("droplast"), lit("g18"), esc(fp_drop_last(fp_unpack2(13659312050354102256, 2375131120, 12))));
+    let gs19: Vec<Str> = fp_graphemes(fp_unpack1(3648905132197343025, 8));
+    let joined19: Str = lit("");
+    let gi19: i64 = 0;
+    while gi19 < len(gs19) { if gi19 > 0 { joined19 = str_cat(joined19, lit("|")); }; joined19 = str_cat(joined19, esc(gs19[gi19])); gi19 = gi19 + 1; }
+    line3(lit("grapheme"), lit("g19"), joined19);
+    line3(lit("droplast"), lit("g19"), esc(fp_drop_last(fp_unpack1(3648905132197343025, 8))));
+    let gs20: Vec<Str> = fp_graphemes(fp_unpack1(108575762400097, 6));
+    let joined20: Str = lit("");
+    let gi20: i64 = 0;
+    while gi20 < len(gs20) { if gi20 > 0 { joined20 = str_cat(joined20, lit("|")); }; joined20 = str_cat(joined20, esc(gs20[gi20])); gi20 = gi20 + 1; }
+    line3(lit("grapheme"), lit("g20"), joined20);
+    line3(lit("droplast"), lit("g20"), esc(fp_drop_last(fp_unpack1(108575762400097, 6))));
+    let gs21: Vec<Str> = fp_graphemes(fp_unpack1(12435439, 3));
+    let joined21: Str = lit("");
+    let gi21: i64 = 0;
+    while gi21 < len(gs21) { if gi21 > 0 { joined21 = str_cat(joined21, lit("|")); }; joined21 = str_cat(joined21, esc(gs21[gi21])); gi21 = gi21 + 1; }
+    line3(lit("grapheme"), lit("g21"), joined21);
+    line3(lit("droplast"), lit("g21"), esc(fp_drop_last(fp_unpack1(12435439, 3))));
+    let gs22: Vec<Str> = fp_graphemes(fp_unpack3(11880687840170386656, 16187244245032493240, 34725, 18));
+    let joined22: Str = lit("");
+    let gi22: i64 = 0;
+    while gi22 < len(gs22) { if gi22 > 0 { joined22 = str_cat(joined22, lit("|")); }; joined22 = str_cat(joined22, esc(gs22[gi22])); gi22 = gi22 + 1; }
+    line3(lit("grapheme"), lit("g22"), joined22);
+    line3(lit("droplast"), lit("g22"), esc(fp_drop_last(fp_unpack3(11880687840170386656, 16187244245032493240, 34725, 18))));
+    let gs23: Vec<Str> = fp_graphemes(fp_unpack1(9424225, 3));
+    let joined23: Str = lit("");
+    let gi23: i64 = 0;
+    while gi23 < len(gs23) { if gi23 > 0 { joined23 = str_cat(joined23, lit("|")); }; joined23 = str_cat(joined23, esc(gs23[gi23])); gi23 = gi23 + 1; }
+    line3(lit("grapheme"), lit("g23"), joined23);
+    line3(lit("droplast"), lit("g23"), esc(fp_drop_last(fp_unpack1(9424225, 3))));
+    let gs24: Vec<Str> = fp_graphemes(fp_unpack4(12070105444896448496, 11925990256517685491, 12070105444794867955, 3212943603, 28));
+    let joined24: Str = lit("");
+    let gi24: i64 = 0;
+    while gi24 < len(gs24) { if gi24 > 0 { joined24 = str_cat(joined24, lit("|")); }; joined24 = str_cat(joined24, esc(gs24[gi24])); gi24 = gi24 + 1; }
+    line3(lit("grapheme"), lit("g24"), joined24);
+    line3(lit("droplast"), lit("g24"), esc(fp_drop_last(fp_unpack4(12070105444896448496, 11925990256517685491, 12070105444794867955, 3212943603, 28))));
+    let gs25: Vec<Str> = fp_graphemes(lit(""));
+    let joined25: Str = lit("");
+    let gi25: i64 = 0;
+    while gi25 < len(gs25) { if gi25 > 0 { joined25 = str_cat(joined25, lit("|")); }; joined25 = str_cat(joined25, esc(gs25[gi25])); gi25 = gi25 + 1; }
+    line3(lit("grapheme"), lit("g25"), joined25);
+    line3(lit("droplast"), lit("g25"), esc(fp_drop_last(lit(""))));
+    let gs26: Vec<Str> = fp_graphemes(lit("a"));
+    let joined26: Str = lit("");
+    let gi26: i64 = 0;
+    while gi26 < len(gs26) { if gi26 > 0 { joined26 = str_cat(joined26, lit("|")); }; joined26 = str_cat(joined26, esc(gs26[gi26])); gi26 = gi26 + 1; }
+    line3(lit("grapheme"), lit("g26"), joined26);
+    line3(lit("droplast"), lit("g26"), esc(fp_drop_last(lit("a"))));
+    let gs27: Vec<Str> = fp_graphemes(fp_unpack1(33228, 2));
+    let joined27: Str = lit("");
+    let gi27: i64 = 0;
+    while gi27 < len(gs27) { if gi27 > 0 { joined27 = str_cat(joined27, lit("|")); }; joined27 = str_cat(joined27, esc(gs27[gi27])); gi27 = gi27 + 1; }
+    line3(lit("grapheme"), lit("g27"), joined27);
+    line3(lit("droplast"), lit("g27"), esc(fp_drop_last(fp_unpack1(33228, 2))));
+    let gs28: Vec<Str> = fp_graphemes(fp_unpack2(11952760827369858272, 3081035917, 12));
+    let joined28: Str = lit("");
+    let gi28: i64 = 0;
+    while gi28 < len(gs28) { if gi28 > 0 { joined28 = str_cat(joined28, lit("|")); }; joined28 = str_cat(joined28, esc(gs28[gi28])); gi28 = gi28 + 1; }
+    line3(lit("grapheme"), lit("g28"), joined28);
+    line3(lit("droplast"), lit("g28"), esc(fp_drop_last(fp_unpack2(11952760827369858272, 3081035917, 12))));
+    let gs29: Vec<Str> = fp_graphemes(fp_unpack1(9266332088613249008, 8));
+    let joined29: Str = lit("");
+    let gi29: i64 = 0;
+    while gi29 < len(gs29) { if gi29 > 0 { joined29 = str_cat(joined29, lit("|")); }; joined29 = str_cat(joined29, esc(gs29[gi29])); gi29 = gi29 + 1; }
+    line3(lit("grapheme"), lit("g29"), joined29);
+    line3(lit("droplast"), lit("g29"), esc(fp_drop_last(fp_unpack1(9266332088613249008, 8))));
+    let gs30: Vec<Str> = fp_graphemes(fp_unpack1(36817867546676325, 7));
+    let joined30: Str = lit("");
+    let gi30: i64 = 0;
+    while gi30 < len(gs30) { if gi30 > 0 { joined30 = str_cat(joined30, lit("|")); }; joined30 = str_cat(joined30, esc(gs30[gi30])); gi30 = gi30 + 1; }
+    line3(lit("grapheme"), lit("g30"), joined30);
+    line3(lit("droplast"), lit("g30"), esc(fp_drop_last(fp_unpack1(36817867546676325, 7))));
+    let gs31: Vec<Str> = fp_graphemes(fp_unpack1(198706133580000, 6));
+    let joined31: Str = lit("");
+    let gi31: i64 = 0;
+    while gi31 < len(gs31) { if gi31 > 0 { joined31 = str_cat(joined31, lit("|")); }; joined31 = str_cat(joined31, esc(gs31[gi31])); gi31 = gi31 + 1; }
+    line3(lit("grapheme"), lit("g31"), joined31);
+    line3(lit("droplast"), lit("g31"), esc(fp_drop_last(fp_unpack1(198706133580000, 6))));
+    let gs32: Vec<Str> = fp_graphemes(fp_unpack1(150331916925152, 6));
+    let joined32: Str = lit("");
+    let gi32: i64 = 0;
+    while gi32 < len(gs32) { if gi32 > 0 { joined32 = str_cat(joined32, lit("|")); }; joined32 = str_cat(joined32, esc(gs32[gi32])); gi32 = gi32 + 1; }
+    line3(lit("grapheme"), lit("g32"), joined32);
+    line3(lit("droplast"), lit("g32"), esc(fp_drop_last(fp_unpack1(150331916925152, 6))));
+}
+
+fn main() -> i64 {
+    scripts_0();
+    scripts_1();
+    scripts_2();
+    scripts_3();
+    scripts_4();
+    scripts_5();
+    scripts_6();
+    scripts_7();
+    scripts_8();
+    scripts_9();
+    scripts_10();
+    scripts_11();
+    scripts_12();
+    scripts_13();
+    scripts_14();
+    scripts_15();
+    scripts_16();
+    scripts_17();
+    scripts_18();
+    scripts_19();
+    scripts_20();
+    scripts_21();
+    scripts_22();
+    scripts_23();
+    scripts_24();
+    scripts_25();
+    scripts_26();
+    scripts_27();
+    scripts_28();
+    scripts_29();
+    scripts_30();
+    scripts_31();
+    scripts_32();
+    scripts_33();
+    scripts_34();
+    scripts_35();
+    scripts_36();
+    scripts_37();
+    scripts_38();
+    scripts_39();
+    scripts_40();
+    scripts_41();
+    scripts_42();
+    scripts_43();
+    scripts_44();
+    scripts_45();
+    scripts_46();
+    scripts_47();
+    scripts_48();
+    scripts_49();
+    scripts_50();
+    scripts_51();
+    scripts_52();
+    scripts_53();
+    scripts_54();
+    scripts_55();
+    scripts_56();
+    scripts_57();
+    scripts_58();
+    scripts_59();
+    scripts_60();
+    scripts_61();
+    scripts_62();
+    scripts_63();
+    scripts_64();
+    scripts_65();
+    scripts_66();
+    scripts_67();
+    scripts_68();
+    scripts_69();
+    scripts_70();
+    scripts_71();
+    scripts_72();
+    scripts_73();
+    scripts_74();
+    scripts_75();
+    scripts_76();
+    scripts_77();
+    scripts_78();
+    scripts_79();
+    scripts_80();
+    scripts_81();
+    scripts_82();
+    scripts_83();
+    scripts_84();
+    direct_fields();
+    direct_views();
+    direct_present();
+    grapheme_cases();
+    return 0;
+}
