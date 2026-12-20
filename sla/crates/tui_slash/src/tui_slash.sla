@@ -1,0 +1,625 @@
+// Tui_slash: port of lib/tui_slash.ml (301 lines): the TUI
+// slash-command registry (app/prompt/session/feature commands),
+// name resolution, autocomplete completion options (builtin +
+// plugin + server commands sorted by display and padded), and
+// the mini prompt slash options.
+//
+// Tui_input.completion_option is mirrored as a local face
+// (TsCompletionOption + constructor defaults); Tui_input itself
+// is not ported yet. GAPS.md G36.
+
+@import "../../str_util/src/str_util.sla"
+
+// --- contexts (OCaml: type context = App | Prompt | Session | Feature) ---
+
+fn ts_ctx_app() -> i64 { return 0; }
+fn ts_ctx_prompt(_t: i64) -> i64 { return 1; }
+fn ts_ctx_session(_t: i64, _u: i64) -> i64 { return 2; }
+fn ts_ctx_feature(_t: i64, _u: i64, _v: i64) -> i64 { return 3; }
+
+struct TsCommand {
+    id: Str,
+    title: Str,
+    description: Option<Str>,
+    group: Str,
+    name: Str,
+    aliases: Vec<Str>,
+    arguments: bool,
+    context: i64,
+    conditional: bool,
+}
+
+fn ts_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ts_aliases0() -> Vec<Str> {
+    return Vec::new();
+}
+
+fn ts_aliases1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ts_lit(a));
+    return out;
+}
+
+fn ts_aliases2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ts_lit(a));
+    out.push(ts_lit(b));
+    return out;
+}
+
+fn ts_aliases3(a: string, b: string, c: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ts_lit(a));
+    out.push(ts_lit(b));
+    out.push(ts_lit(c));
+    return out;
+}
+
+// cmd constructor: defaults description None, aliases [],
+// arguments false, conditional false.
+fn ts_cmd(context: i64, id: string, title: string, group: string, name: string, aliases: Vec<Str>, arguments: bool, conditional: bool, description: Option<Str>) -> TsCommand {
+    return TsCommand {
+        id: ts_lit(id),
+        title: ts_lit(title),
+        description: description,
+        group: ts_lit(group),
+        name: ts_lit(name),
+        aliases: aliases,
+        arguments: arguments,
+        context: context,
+        conditional: conditional,
+    };
+}
+
+fn ts_registry_part0(out: Vec<TsCommand>) -> Vec<TsCommand> {
+    let app: i64 = ts_ctx_app();
+    out.push(ts_cmd(app, "session.list", "Switch session", "Session", "sessions", ts_aliases3("resume", "continue", "session"), false, false, None));
+    out.push(ts_cmd(app, "session.new", "New session", "Session", "new", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(app, "session.clear", "Clear session", "Session", "clear", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(app, "open.menu", "Open session or project", "Session", "open", ts_aliases2("projects", "project"), false, false, None));
+    return ts_registry_part1(out);
+}
+
+fn ts_registry_part1(out: Vec<TsCommand>) -> Vec<TsCommand> {
+    let app: i64 = ts_ctx_app();
+    out.push(ts_cmd(app, "model.list", "Switch model", "Agent", "models", ts_aliases1("model"), false, false, None));
+    out.push(ts_cmd(app, "agent.list", "Switch agent", "Agent", "agents", ts_aliases1("agent"), false, false, None));
+    out.push(ts_cmd(app, "usage.show", "View usage", "Agent", "usage", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(app, "mcp.list", "MCP servers", "Agent", "mcps", ts_aliases0(), false, false, None));
+    return ts_registry_part2(out);
+}
+
+fn ts_registry_part2(out: Vec<TsCommand>) -> Vec<TsCommand> {
+    let app: i64 = ts_ctx_app();
+    out.push(ts_cmd(app, "variant.list", "Switch model variant", "Agent", "variants", ts_aliases2("thinking", "effort"), false, false, None));
+    out.push(ts_cmd(app, "provider.connect", "Connect an integration", "Integration", "connect", ts_aliases2("login", "auth"), false, false, None));
+    out.push(ts_cmd(app, "opencode.highlights", "Show release highlights", "System", "highlights", ts_aliases0(), false, true, None));
+    out.push(ts_cmd(app, "opencode.settings", "Open settings", "System", "settings", ts_aliases0(), false, false, None));
+    return ts_registry_part3(out);
+}
+
+fn ts_registry_part3(out: Vec<TsCommand>) -> Vec<TsCommand> {
+    let app: i64 = ts_ctx_app();
+    out.push(ts_cmd(app, "opencode.status", "View status", "System", "status", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(app, "opencode.update", "Update OpenCode", "System", "update", ts_aliases0(), false, true, None));
+    out.push(ts_cmd(app, "server.pair", "Pair device", "System", "pair", ts_aliases1("web"), false, false, None));
+    out.push(ts_cmd(app, "service.restart", "Restart service", "System", "restart", ts_aliases0(), false, true, None));
+    return ts_registry_part4(out);
+}
+
+fn ts_registry_part4(out: Vec<TsCommand>) -> Vec<TsCommand> {
+    let app: i64 = ts_ctx_app();
+    out.push(ts_cmd(app, "location.reload", "Reload configuration", "System", "reload", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(app, "opencode.debug", "View debug info", "System", "debug", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(app, "theme.switch", "Switch theme", "System", "themes", ts_aliases1("theme"), false, false, None));
+    out.push(ts_cmd(app, "help.show", "Help", "System", "help", ts_aliases0(), false, false, None));
+    return ts_registry_part5(out);
+}
+
+fn ts_registry_part5(out: Vec<TsCommand>) -> Vec<TsCommand> {
+    let app: i64 = ts_ctx_app();
+    out.push(ts_cmd(app, "app.exit", "Exit the app", "System", "exit", ts_aliases2("quit", "q"), false, false, None));
+    let prompt: i64 = ts_ctx_prompt(0);
+    out.push(ts_cmd(prompt, "session.cd", "Change working directory", "Session", "cd", ts_aliases0(), true, false, None));
+    out.push(ts_cmd(prompt, "prompt.editor", "Open editor", "Session", "editor", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(prompt, "prompt.skills", "Skills", "Prompt", "skills", ts_aliases0(), false, false, None));
+    return ts_registry_part6(out);
+}
+
+fn ts_registry_part6(out: Vec<TsCommand>) -> Vec<TsCommand> {
+    let prompt: i64 = ts_ctx_prompt(0);
+    out.push(ts_cmd(prompt, "session.move", "Manage workspaces", "Session", "worktrees", ts_aliases0(), false, false, Some(ts_lit("Manage workspaces"))));
+    let session: i64 = ts_ctx_session(0, 0);
+    out.push(ts_cmd(session, "session.rename", "Rename session", "Session", "rename", ts_aliases0(), true, false, None));
+    out.push(ts_cmd(session, "session.timeline", "Jump to message", "Session", "timeline", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(session, "session.find", "Find in session", "Session", "find", ts_aliases0(), false, false, None));
+    return ts_registry_part7(out);
+}
+
+fn ts_registry_part7(out: Vec<TsCommand>) -> Vec<TsCommand> {
+    let session: i64 = ts_ctx_session(0, 0);
+    out.push(ts_cmd(session, "session.fork", "Fork session", "Session", "fork", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(session, "session.compact", "Compact session", "Session", "compact", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(session, "session.undo", "Undo previous message", "Session", "undo", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(session, "session.redo", "Redo", "Session", "redo", ts_aliases0(), false, false, None));
+    return ts_registry_part8(out);
+}
+
+fn ts_registry_part8(out: Vec<TsCommand>) -> Vec<TsCommand> {
+    let session: i64 = ts_ctx_session(0, 0);
+    out.push(ts_cmd(session, "messages.copy", "Copy last assistant message", "Session", "copy", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(session, "session.export", "Export session transcript", "Session", "export", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(session, "session.terminal", "New terminal", "Session", "terminal", ts_aliases0(), false, false, None));
+    let feature: i64 = ts_ctx_feature(0, 0, 0);
+    out.push(ts_cmd(feature, "session.aside", "Ask a side question", "Session", "btw", ts_aliases0(), true, false, Some(ts_lit("One-shot answer from the session's context without adding to the conversation"))));
+    return ts_registry_part9(out);
+}
+
+fn ts_registry_part9(out: Vec<TsCommand>) -> Vec<TsCommand> {
+    let feature: i64 = ts_ctx_feature(0, 0, 0);
+    out.push(ts_cmd(feature, "diff.open", "Open diff viewer", "VCS", "diff", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(feature, "plugins.list", "Plugins", "System", "plugins", ts_aliases0(), false, false, None));
+    out.push(ts_cmd(feature, "stats.open", "Usage statistics", "System", "stats", ts_aliases0(), false, false, None));
+    return out;
+}
+
+fn ts_registry() -> Vec<TsCommand> {
+    let out: Vec<TsCommand> = Vec::new();
+    out = ts_registry_part0(out);
+    return out;
+}
+
+fn ts_aliases_contains(aliases: &Vec<Str>, name: Str) -> bool {
+    let i: u64 = 0;
+    while i < aliases.len() {
+        if str_equal(aliases[i], name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ts_resolve_in(registry: &Vec<TsCommand>, name: Str, i: u64) -> Option<TsCommand> {
+    if i >= registry.len() { return None; };
+    let c: TsCommand = registry[i];
+    if str_equal(c.name, name) || ts_aliases_contains(&c.aliases, name) {
+        return Some(c);
+    };
+    return ts_resolve_in(registry, name, i + 1);
+}
+
+fn ts_resolve(name: Str) -> Option<TsCommand> {
+    let registry: Vec<TsCommand> = ts_registry();
+    return ts_resolve_in(&registry, name, 0);
+}
+
+fn ts_is_slash_name(name: Str) -> bool {
+    match ts_resolve(name) {
+        Some(_c) => { return true; },
+        None => { return false; },
+    };
+    return false;
+}
+
+fn ts_is_session_command_name(name: Str) -> bool {
+    match ts_resolve(name) {
+        Some(c) => { return c.context == ts_ctx_session(0, 0); },
+        None => { return false; },
+    };
+    return false;
+}
+
+// --- Tui_input.completion_option face ---
+// kind: OFile=0 OAgent=1 OSkill=2 OReference=3 OCommand=4
+
+struct TsCompletionOption {
+    display: Str,
+    value: Str,
+    description: Option<Str>,
+    kind: i64,
+    is_directory: bool,
+    aliases: Vec<Str>,
+    queueable: bool,
+    takes_arguments: bool,
+    command_id: Option<Str>,
+}
+
+fn ts_kind_command() -> i64 { return 4; }
+
+// Constructor with the OCaml defaults (is_directory false,
+// aliases [], queueable false, takes_arguments false,
+// command_id None, description None unless given).
+fn ts_completion_option(kind: i64, display: Str, value: Str, description: Option<Str>, aliases: Vec<Str>, queueable: bool, takes_arguments: bool, command_id: Option<Str>) -> TsCompletionOption {
+    return TsCompletionOption {
+        display: display,
+        value: value,
+        description: description,
+        kind: kind,
+        is_directory: false,
+        aliases: aliases,
+        queueable: queueable,
+        takes_arguments: takes_arguments,
+        command_id: command_id,
+    };
+}
+
+struct TsServerCommand {
+    server_name: Str,
+    server_description: Option<Str>,
+}
+
+fn ts_goal_server_command() -> TsServerCommand {
+    return TsServerCommand {
+        server_name: ts_lit("goal"),
+        server_description: Some(ts_lit("keep working until an objective is met [pause|resume|clear]")),
+    };
+}
+
+struct TsPair {
+    first: Str,
+    second: Str,
+}
+
+fn ts_builtin_server_commands() -> Vec<TsPair> {
+    let out: Vec<TsPair> = Vec::new();
+    out.push(TsPair { first: ts_lit("goal"), second: ts_lit("keep working until an objective is met [pause|resume|clear]") });
+    out.push(TsPair { first: ts_lit("automation"), second: ts_lit("create an automation, or list, pause, resume and delete this project's automations") });
+    out.push(TsPair { first: ts_lit("review"), second: ts_lit("review changes [commit|branch|pr], defaults to uncommitted") });
+    out.push(TsPair { first: ts_lit("init"), second: ts_lit("guided AGENTS.md setup") });
+    return out;
+}
+
+fn ts_is_builtin_server_command(name: Str) -> bool {
+    let builtins: Vec<TsPair> = ts_builtin_server_commands();
+    let i: u64 = 0;
+    while i < builtins.len() {
+        if str_equal(builtins[i].first, name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+struct TsPluginCommand {
+    plugin_id: Str,
+    plugin_name: Str,
+    plugin_aliases: Vec<Str>,
+    plugin_description: Option<Str>,
+    plugin_arguments: bool,
+}
+
+// OCaml String.compare: byte-lexicographic, shorter first on prefix.
+fn ts_str_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let ba: i64 = str_byte(a, i);
+        let bb: i64 = str_byte(b, i);
+        if ba != bb {
+            if ba < bb { return -1; };
+            return 1;
+        };
+        i = i + 1;
+    }
+    if a.len == b.len { return 0; };
+    if a.len < b.len { return -1; };
+    return 1;
+}
+
+// Stable insertion sort by display (OCaml List.sort is stable).
+// Index-permutation form: Vec reassignment (out = next) corrupts the
+// buffer under the native object backend, so insertion shifts indices
+// in place and each option is copied exactly once into the result.
+fn ts_sort_options(options: Vec<TsCompletionOption>) -> Vec<TsCompletionOption> {
+    let ord: Vec<u64> = Vec::new();
+    let i: u64 = 0;
+    while i < options.len() {
+        let pos: u64 = ord.len();
+        let j: u64 = 0;
+        while j < ord.len() {
+            let oj: u64 = ord[j];
+            let ci: Str = options[i].display;
+            let cj: Str = options[oj].display;
+            if ts_str_compare(ci, cj) < 0 {
+                pos = j;
+                j = ord.len();
+            } else {
+                j = j + 1;
+            };
+        }
+        ord.push(i);
+        let k: u64 = ord.len() - 1;
+        while k > pos {
+            ord[k] = ord[k - 1];
+            k = k - 1;
+        }
+        ord[pos] = i;
+        i = i + 1;
+    }
+    let out: Vec<TsCompletionOption> = Vec::new();
+    let m: u64 = 0;
+    while m < ord.len() {
+        let om: u64 = ord[m];
+        out.push(options[om]);
+        m = m + 1;
+    }
+    return out;
+}
+
+fn ts_enabled(c: TsCommand, in_session: bool, highlights: bool, update: bool, restart: bool) -> bool {
+    if c.context == ts_ctx_session(0, 0) && !in_session { return false; };
+    if str_equal(c.name, ts_lit("highlights")) { return highlights; };
+    if str_equal(c.name, ts_lit("update")) { return update; };
+    if str_equal(c.name, ts_lit("restart")) { return restart; };
+    return true;
+}
+
+fn ts_builtin_options(in_session: bool, highlights: bool, update: bool, restart: bool) -> Vec<TsCompletionOption> {
+    let registry: Vec<TsCommand> = ts_registry();
+    let out: Vec<TsCompletionOption> = Vec::new();
+    let i: u64 = 0;
+    while i < registry.len() {
+        let c: TsCommand = registry[i];
+        if ts_enabled(c, in_session, highlights, update, restart) {
+            let description: Str = c.title;
+            match c.description {
+                Some(d) => { description = d; },
+                None => {},
+            };
+            out.push(ts_completion_option(
+                ts_kind_command(),
+                str_cat(ts_lit("/"), c.name),
+                c.name,
+                Some(description),
+                c.aliases,
+                false,
+                c.arguments,
+                None,
+            ));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ts_server_has(server: &Vec<TsServerCommand>, name: Str) -> bool {
+    let i: u64 = 0;
+    while i < server.len() {
+        if str_equal(server[i].server_name, name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// The fold_left that prepends each missing builtin onto the
+// server list (in builtin order, so missing builtins end up
+// reversed at the head).
+fn ts_server_with_builtins(server: Vec<TsServerCommand>, goal_enabled: bool) -> Vec<TsServerCommand> {
+    let builtins: Vec<TsPair> = ts_builtin_server_commands();
+    let acc: Vec<TsServerCommand> = server;
+    let i: u64 = 0;
+    while i < builtins.len() {
+        let pair: TsPair = builtins[i];
+        if goal_enabled || !str_equal(pair.first, ts_lit("goal")) {
+            if !ts_server_has(&acc, pair.first) {
+                // In-place prepend (Vec reassignment corrupts natively).
+                acc.push(TsServerCommand { server_name: pair.first, server_description: Some(pair.second) });
+                let k: u64 = acc.len() - 1;
+                while k > 0 {
+                    acc[k] = acc[k - 1];
+                    k = k - 1;
+                }
+                acc[0] = TsServerCommand { server_name: pair.first, server_description: Some(pair.second) };
+            };
+        };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn ts_server_options(server: Vec<TsServerCommand>) -> Vec<TsCompletionOption> {
+    let out: Vec<TsCompletionOption> = Vec::new();
+    let i: u64 = 0;
+    while i < server.len() {
+        let s: TsServerCommand = server[i];
+        out.push(ts_completion_option(
+            ts_kind_command(),
+            str_cat(ts_lit("/"), s.server_name),
+            s.server_name,
+            s.server_description,
+            ts_aliases0(),
+            true,
+            false,
+            None,
+        ));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ts_plugin_options(plugin: Vec<TsPluginCommand>) -> Vec<TsCompletionOption> {
+    let out: Vec<TsCompletionOption> = Vec::new();
+    let i: u64 = 0;
+    while i < plugin.len() {
+        let c: TsPluginCommand = plugin[i];
+        out.push(ts_completion_option(
+            ts_kind_command(),
+            str_cat(ts_lit("/"), c.plugin_name),
+            c.plugin_name,
+            c.plugin_description,
+            c.plugin_aliases,
+            false,
+            c.plugin_arguments,
+            Some(c.plugin_id),
+        ));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ts_concat_options(a: Vec<TsCompletionOption>, b: Vec<TsCompletionOption>, c: Vec<TsCompletionOption>) -> Vec<TsCompletionOption> {
+    let out: Vec<TsCompletionOption> = Vec::new();
+    let i: u64 = 0;
+    while i < a.len() { out.push(a[i]); i = i + 1; }
+    let j: u64 = 0;
+    while j < b.len() { out.push(b[j]); j = j + 1; }
+    let k: u64 = 0;
+    while k < c.len() { out.push(c[k]); k = k + 1; }
+    return out;
+}
+
+fn ts_max_len(options: &Vec<TsCompletionOption>) -> u64 {
+    let acc: u64 = 0;
+    let i: u64 = 0;
+    while i < options.len() {
+        if options[i].display.len > acc { acc = options[i].display.len; };
+        let aliases: Vec<Str> = options[i].aliases;
+        let j: u64 = 0;
+        while j < aliases.len() {
+            if aliases[j].len + 1 > acc { acc = aliases[j].len + 1; };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn ts_spaces(n: u64) -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < n {
+        bytes.push(32);
+        i = i + 1;
+    }
+    return str_from_vec(bytes);
+}
+
+fn ts_completion_options(server: Vec<TsServerCommand>, plugin: Vec<TsPluginCommand>, in_session: bool, goal_enabled: bool, highlights: bool, update: bool, restart: bool) -> Vec<TsCompletionOption> {
+    let builtin: Vec<TsCompletionOption> = ts_builtin_options(in_session, highlights, update, restart);
+    let server_full: Vec<TsServerCommand> = ts_server_with_builtins(server, goal_enabled);
+    let server_opts: Vec<TsCompletionOption> = ts_server_options(server_full);
+    let plugin_opts: Vec<TsCompletionOption> = ts_plugin_options(plugin);
+    let all: Vec<TsCompletionOption> = ts_sort_options(ts_concat_options(builtin, plugin_opts, server_opts));
+    let max_len: u64 = ts_max_len(&all);
+    let out: Vec<TsCompletionOption> = Vec::new();
+    let i: u64 = 0;
+    while i < all.len() {
+        let o: TsCompletionOption = all[i];
+        let padded: Str = str_cat(o.display, ts_spaces(max_len + 2 - o.display.len));
+        out.push(TsCompletionOption {
+            display: padded,
+            value: o.value,
+            description: o.description,
+            kind: o.kind,
+            is_directory: o.is_directory,
+            aliases: o.aliases,
+            queueable: o.queueable,
+            takes_arguments: o.takes_arguments,
+            command_id: o.command_id,
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+// --- mini options ---
+
+struct TsMiniOption {
+    mini_name: Str,
+    mini_display: Str,
+    mini_description: Str,
+}
+
+fn ts_mini_builtins() -> Vec<TsPair> {
+    let out: Vec<TsPair> = Vec::new();
+    out.push(TsPair { first: ts_lit("editor"), second: ts_lit("compose in your external editor") });
+    out.push(TsPair { first: ts_lit("settings"), second: ts_lit("configure Mini transcript output") });
+    out.push(TsPair { first: ts_lit("new"), second: ts_lit("start a new session") });
+    out.push(TsPair { first: ts_lit("compact"), second: ts_lit("compact older session context to free space") });
+    out.push(TsPair { first: ts_lit("exit"), second: ts_lit("close OpenCode") });
+    out.push(TsPair { first: ts_lit("quit"), second: ts_lit("close OpenCode") });
+    out.push(TsPair { first: ts_lit("q"), second: ts_lit("close OpenCode") });
+    return out;
+}
+
+struct TsMiniServer {
+    name: Str,
+    description: Str,
+    source: Str,
+}
+
+fn ts_mini_hidden(name: Str) -> bool {
+    let builtins: Vec<TsPair> = ts_mini_builtins();
+    let i: u64 = 0;
+    while i < builtins.len() {
+        if str_equal(builtins[i].first, name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ts_sort_mini(options: Vec<TsMiniOption>) -> Vec<TsMiniOption> {
+    // Index-permutation form (see ts_sort_options): no Vec reassignment.
+    let ord: Vec<u64> = Vec::new();
+    let i: u64 = 0;
+    while i < options.len() {
+        let pos: u64 = ord.len();
+        let j: u64 = 0;
+        while j < ord.len() {
+            let oj: u64 = ord[j];
+            let ci: Str = options[i].mini_display;
+            let cj: Str = options[oj].mini_display;
+            if ts_str_compare(ci, cj) < 0 {
+                pos = j;
+                j = ord.len();
+            } else {
+                j = j + 1;
+            };
+        }
+        ord.push(i);
+        let k: u64 = ord.len() - 1;
+        while k > pos {
+            ord[k] = ord[k - 1];
+            k = k - 1;
+        }
+        ord[pos] = i;
+        i = i + 1;
+    }
+    let out: Vec<TsMiniOption> = Vec::new();
+    let m: u64 = 0;
+    while m < ord.len() {
+        let om: u64 = ord[m];
+        out.push(options[om]);
+        m = m + 1;
+    }
+    return out;
+}
+
+fn ts_mini_options(server: Vec<TsMiniServer>) -> Vec<TsMiniOption> {
+    let out: Vec<TsMiniOption> = Vec::new();
+    let i: u64 = 0;
+    while i < server.len() {
+        let s: TsMiniServer = server[i];
+        if !ts_mini_hidden(s.name) {
+            let display: Str = str_cat(ts_lit("/"), s.name);
+            if str_equal(s.source, ts_lit("mcp")) {
+                display = str_cat(display, ts_lit(":mcp"));
+            };
+            out.push(TsMiniOption { mini_name: s.name, mini_display: display, mini_description: s.description });
+        };
+        i = i + 1;
+    }
+    let builtins: Vec<TsPair> = ts_mini_builtins();
+    let j: u64 = 0;
+    while j < builtins.len() {
+        out.push(TsMiniOption {
+            mini_name: builtins[j].first,
+            mini_display: str_cat(ts_lit("/"), builtins[j].first),
+            mini_description: builtins[j].second,
+        });
+        j = j + 1;
+    }
+    return ts_sort_mini(out);
+}

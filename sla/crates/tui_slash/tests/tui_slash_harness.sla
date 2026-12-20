@@ -1,0 +1,227 @@
+// Differential harness for tui_slash: same cases as the
+// OCaml oracle (real lib/tui_slash.ml over the Tui_input face).
+
+@import "../src/tui_slash.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: u8 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: u64 = (b >> 4) as u64;
+            let lo: u64 = (b & 15) as u64;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn line(label: Str, value: Str) {
+    str_print(label);
+    str_print(ts_lit("="));
+    str_println(esc(value));
+}
+
+fn bool_s(b: bool, _t: i64) -> Str {
+    if b { return ts_lit("true"); };
+    return ts_lit("false");
+}
+
+fn opt_s(o: Option<Str>, _t: i64, _u: i64) -> Str {
+    match o {
+        Some(s) => { return s; },
+        None => { return ts_lit("<none>"); },
+    };
+    return ts_lit("<none>");
+}
+
+fn i64_s(n: i64) -> Str {
+    if n == 0 { return ts_lit("0"); };
+    let neg: bool = n < 0;
+    let v: u64 = n as u64;
+    if neg { v = (0 - n) as u64; };
+    let digits: Vec<u8> = Vec::new();
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: u64 = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i]);
+    }
+    return str_from_vec(out);
+}
+
+fn context_s(context: i64, _t: i64) -> Str {
+    if context == 0 { return ts_lit("app"); };
+    if context == 1 { return ts_lit("prompt"); };
+    if context == 2 { return ts_lit("session"); };
+    return ts_lit("feature");
+}
+
+fn cat2(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+
+fn print_resolve(name: Str) {
+    let label: Str = cat2(ts_lit("resolve:"), name);
+    match ts_resolve(name) {
+        None => { line(label, ts_lit("<none>")); },
+        Some(c) => {
+            let value: Str = c.id;
+            value = cat3(value, ts_lit("|"), c.name);
+            value = cat3(value, ts_lit("|"), c.title);
+            value = cat3(value, ts_lit("|"), c.group);
+            value = cat3(value, ts_lit("|"), context_s(c.context, 0));
+            value = cat3(value, ts_lit("|args="), bool_s(c.arguments, 0));
+            value = cat3(value, ts_lit("|cond="), bool_s(c.conditional, 0));
+            value = cat3(value, ts_lit("|desc="), opt_s(c.description, 0, 0));
+            line(label, value);
+        },
+    };
+}
+
+fn join_aliases(aliases: Vec<Str>, _t: i64) -> Str {
+    let out: Str = ts_lit("");
+    let i: u64 = 0;
+    while i < aliases.len() {
+        if i > 0 { out = cat2(out, ts_lit(",")); };
+        out = cat2(out, aliases[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn print_options(label: string, options: Vec<TsCompletionOption>) {
+    line(cat2(ts_lit(label), ts_lit(":count")), i64_s(options.len() as i64));
+    let i: u64 = 0;
+    while i < options.len() {
+        let o: TsCompletionOption = options[i];
+        let value: Str = o.value;
+        value = cat3(value, ts_lit("|dlen="), i64_s(o.display.len as i64));
+        value = cat3(value, ts_lit("|disp="), o.display);
+        value = cat3(value, ts_lit("|desc="), opt_s(o.description, 0, 0));
+        value = cat3(value, ts_lit("|q="), bool_s(o.queueable, 0));
+        value = cat3(value, ts_lit("|args="), bool_s(o.takes_arguments, 0));
+        value = cat3(value, ts_lit("|alias="), join_aliases(o.aliases, 0));
+        value = cat3(value, ts_lit("|cid="), opt_s(o.command_id, 0, 0));
+        line(cat2(ts_lit("opt"), i64_s(i as i64)), value);
+        i = i + 1;
+    }
+}
+
+fn print_mini(label: string, options: Vec<TsMiniOption>) {
+    line(cat2(ts_lit(label), ts_lit(":count")), i64_s(options.len() as i64));
+    let i: u64 = 0;
+    while i < options.len() {
+        let o: TsMiniOption = options[i];
+        let value: Str = o.mini_name;
+        value = cat3(value, ts_lit("|"), o.mini_display);
+        value = cat3(value, ts_lit("|"), o.mini_description);
+        line(cat2(ts_lit("mini"), i64_s(i as i64)), value);
+        i = i + 1;
+    }
+}
+
+fn main() {
+    main1();
+    main2();
+    main3();
+    main4();
+}
+
+fn main1() {
+    print_resolve(ts_lit("sessions"));
+    print_resolve(ts_lit("resume"));
+    print_resolve(ts_lit("continue"));
+    print_resolve(ts_lit("session"));
+    print_resolve(ts_lit("model"));
+    print_resolve(ts_lit("models"));
+    print_resolve(ts_lit("agent"));
+    print_resolve(ts_lit("agents"));
+    print_resolve(ts_lit("q"));
+    print_resolve(ts_lit("quit"));
+    print_resolve(ts_lit("exit"));
+    print_resolve(ts_lit("worktree"));
+    print_resolve(ts_lit("worktrees"));
+}
+
+fn main2() {
+    print_resolve(ts_lit("theme"));
+    print_resolve(ts_lit("themes"));
+    print_resolve(ts_lit("btw"));
+    print_resolve(ts_lit("cd"));
+    print_resolve(ts_lit("login"));
+    print_resolve(ts_lit("auth"));
+    print_resolve(ts_lit("web"));
+    print_resolve(ts_lit("thinking"));
+    print_resolve(ts_lit("effort"));
+    print_resolve(ts_lit("projects"));
+    print_resolve(ts_lit("project"));
+    print_resolve(ts_lit("nope"));
+    print_resolve(ts_lit(""));
+    line(ts_lit("slash:new"), bool_s(ts_is_slash_name(ts_lit("new")), 0));
+    line(ts_lit("slash:rename"), bool_s(ts_is_slash_name(ts_lit("rename")), 0));
+    line(ts_lit("slash:model"), bool_s(ts_is_slash_name(ts_lit("model")), 0));
+    line(ts_lit("slash:nope"), bool_s(ts_is_slash_name(ts_lit("nope")), 0));
+    line(ts_lit("slash:q"), bool_s(ts_is_slash_name(ts_lit("q")), 0));
+    line(ts_lit("sesscmd:rename"), bool_s(ts_is_session_command_name(ts_lit("rename")), 0));
+    line(ts_lit("sesscmd:timeline"), bool_s(ts_is_session_command_name(ts_lit("timeline")), 0));
+    line(ts_lit("sesscmd:new"), bool_s(ts_is_session_command_name(ts_lit("new")), 0));
+    line(ts_lit("sesscmd:btw"), bool_s(ts_is_session_command_name(ts_lit("btw")), 0));
+    line(ts_lit("sesscmd:terminal"), bool_s(ts_is_session_command_name(ts_lit("terminal")), 0));
+    line(ts_lit("sesscmd:compact"), bool_s(ts_is_session_command_name(ts_lit("compact")), 0));
+    line(ts_lit("sesscmd:nope"), bool_s(ts_is_session_command_name(ts_lit("nope")), 0));
+    line(ts_lit("builtin:goal"), bool_s(ts_is_builtin_server_command(ts_lit("goal")), 0));
+    line(ts_lit("builtin:init"), bool_s(ts_is_builtin_server_command(ts_lit("init")), 0));
+    line(ts_lit("builtin:review"), bool_s(ts_is_builtin_server_command(ts_lit("review")), 0));
+    line(ts_lit("builtin:automation"), bool_s(ts_is_builtin_server_command(ts_lit("automation")), 0));
+    line(ts_lit("builtin:sessions"), bool_s(ts_is_builtin_server_command(ts_lit("sessions")), 0));
+    line(ts_lit("builtin:"), bool_s(ts_is_builtin_server_command(ts_lit("")), 0));
+    let goal: TsServerCommand = ts_goal_server_command();
+    line(ts_lit("goal:name"), goal.server_name);
+    line(ts_lit("goal:desc"), opt_s(goal.server_description, 0, 0));
+}
+
+fn main3() {
+    let no_server: Vec<TsServerCommand> = Vec::new();
+    let no_plugin: Vec<TsPluginCommand> = Vec::new();
+    print_options("A", ts_completion_options(no_server, no_plugin, true, true, false, false, false));
+    print_options("B", ts_completion_options(no_server, no_plugin, false, true, false, false, false));
+    print_options("C", ts_completion_options(no_server, no_plugin, true, true, true, true, true));
+}
+
+fn main4() {
+    let no_server: Vec<TsServerCommand> = Vec::new();
+    let no_plugin: Vec<TsPluginCommand> = Vec::new();
+    let server_d: Vec<TsServerCommand> = Vec::new();
+    server_d.push(TsServerCommand { server_name: ts_lit("custom"), server_description: Some(ts_lit("Custom cmd")) });
+    server_d.push(TsServerCommand { server_name: ts_lit("goal"), server_description: Some(ts_lit("override goal")) });
+    server_d.push(TsServerCommand { server_name: ts_lit("zeta"), server_description: None });
+    print_options("D", ts_completion_options(server_d, no_plugin, true, true, false, false, false));
+    print_options("E", ts_completion_options(no_server, no_plugin, true, false, false, false, false));
+    let plugin_f: Vec<TsPluginCommand> = Vec::new();
+    plugin_f.push(TsPluginCommand { plugin_id: ts_lit("plug.x"), plugin_name: ts_lit("xcmd"), plugin_aliases: ts_aliases1("x"), plugin_description: Some(ts_lit("X cmd")), plugin_arguments: true });
+    plugin_f.push(TsPluginCommand { plugin_id: ts_lit("plug.y"), plugin_name: ts_lit("acmd"), plugin_aliases: ts_aliases0(), plugin_description: None, plugin_arguments: false });
+    print_options("F", ts_completion_options(no_server, plugin_f, true, true, false, false, false));
+    let no_mini_server: Vec<TsMiniServer> = Vec::new();
+    print_mini("MA", ts_mini_options(no_mini_server));
+    let mini_server: Vec<TsMiniServer> = Vec::new();
+    mini_server.push(TsMiniServer { name: ts_lit("deploy"), description: ts_lit("Deploy it"), source: ts_lit("mcp") });
+    mini_server.push(TsMiniServer { name: ts_lit("editor"), description: ts_lit("shadow"), source: ts_lit("server") });
+    mini_server.push(TsMiniServer { name: ts_lit("alpha"), description: ts_lit("Alpha cmd"), source: ts_lit("server") });
+    mini_server.push(TsMiniServer { name: ts_lit("q"), description: ts_lit("shadow q"), source: ts_lit("mcp") });
+    print_mini("MB", ts_mini_options(mini_server));
+}

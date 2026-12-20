@@ -1,0 +1,4 @@
+name = "tui_slash"
+deps = ["str_util"]
+entry = "src/tui_slash.sla"
+oracle = "lib/tui_slash.ml (+ lib/tui_input.ml completion_option face)"

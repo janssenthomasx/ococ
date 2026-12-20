@@ -1,0 +1,5 @@
+@import "../src/tui_slash.sla"
+
+fn main() {
+    str_println(ts_lit("src-ok"));
+}
