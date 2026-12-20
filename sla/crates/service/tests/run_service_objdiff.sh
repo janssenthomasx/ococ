@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# service object-mode differential. The oracle compiles the real
+# service whole-mode differential (WHOLE=0 keeps the object+runtime
+# fallback). The oracle compiles the real
 # lib/service.ml (oracle_src/service.ml: verbatim except mechanical
 # host-seam substitutions) with lib/json.ml (verbatim copy) plus
 # scripted Host / Http_server / Http_engine / Global_paths stubs
@@ -48,6 +49,14 @@ step "oracle lines: $(wc -l < "$EVIDENCE/service_ocaml.txt")"
 step "dump-sa"
 timeout 120 "$TEST_SLA" --dump-sa "$CRATE/tests/service_harness.sla" > "$WORK/unit.sa" 2> "$EVIDENCE/service_dump.err" \
   || { echo "DUMP FAILED"; tail -5 "$EVIDENCE/service_dump.err"; exit 1; }
+if [ "${WHOLE:-1}" = "1" ]; then
+step "build-asm whole"
+timeout 120 "$SA" build-asm "$WORK/unit.sa" -o "$WORK/unit.s" 2> "$EVIDENCE/service_build.err" \
+  || { echo "BUILD FAILED"; tail -8 "$EVIDENCE/service_build.err"; exit 1; }
+sed -i 's/.equ SA_HEAP_BYTES, 268435456/.equ SA_HEAP_BYTES, 2000000000/' "$WORK/unit.s"
+as -o "$WORK/unit.o" "$WORK/unit.s" && ld -o "$WORK/unit.bin" "$WORK/unit.o" \
+  || { echo "LINK FAILED"; exit 1; }
+else
 python3 - "$WORK/unit.sa" "$WORK/runtime.sa" <<'PYEOF'
 import re, sys
 src = open(sys.argv[1]).read()
@@ -76,15 +85,16 @@ timeout 120 "$SA" build-asm "$WORK/unit.sa" --object -o "$WORK/unit.s" 2> "$EVID
 sed -i 's/.equ SA_HEAP_BYTES, 268435456/.equ SA_HEAP_BYTES, 2000000000/' "$WORK/unit.s"
 as -o "$WORK/unit.o" "$WORK/unit.s" && ld -o "$WORK/unit.bin" "$WORK/unit.o" "$EVIDENCE/runtime_${rkey}.o" \
   || { echo "LINK FAILED"; exit 1; }
+fi
 step "native run"
 (ulimit -s unlimited; timeout 120 "$WORK/unit.bin" > "$EVIDENCE/service_sla.txt" 2> "$EVIDENCE/service_run.err") \
   || { echo "RUN FAILED"; tail -5 "$EVIDENCE/service_run.err"; exit 1; }
 step "sla lines: $(wc -l < "$EVIDENCE/service_sla.txt")"
 
 if diff -u "$EVIDENCE/service_ocaml.txt" "$EVIDENCE/service_sla.txt" > "$EVIDENCE/service_diff.txt"; then
-  echo "PASS service object-mode differential: $(wc -l < "$EVIDENCE/service_ocaml.txt") lines, 0 diff" | tee "$EVIDENCE/service_verdict.txt"
+  echo "PASS service whole-mode differential: $(wc -l < "$EVIDENCE/service_ocaml.txt") lines, 0 diff" | tee "$EVIDENCE/service_verdict.txt"
 else
-  echo "FAIL service object-mode differential" | tee "$EVIDENCE/service_verdict.txt"
+  echo "FAIL service whole-mode differential" | tee "$EVIDENCE/service_verdict.txt"
   head -60 "$EVIDENCE/service_diff.txt"
   exit 1
 fi
