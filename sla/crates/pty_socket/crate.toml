@@ -1,0 +1,4 @@
+name = "pty_socket"
+deps = ["str_util", "json", "websocket"]
+entry = "src/pty_socket.sla"
+oracle = "lib/pty_socket.ml (stub Http_server/Pty surfaces)"

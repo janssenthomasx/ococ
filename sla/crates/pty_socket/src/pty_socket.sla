@@ -1,0 +1,1289 @@
+// PTY websocket connections, 1:1 semantic replica of opencode.
+// Port of lib/pty_socket.ml (495 lines).
+//
+// The connection state machine (ordered outbound queue,
+// fragmentation, keepalive, close) and both connect handlers
+// are ported exactly. The socket fd, clock and callbacks are
+// injected as facts (G67): reads are chunk/EAGAIN/error/EOF
+// scripts, writes accept a scripted byte count, the clock is
+// an injected f64, detach/on_message/tick are recorded calls
+// and scripted tick frames. Http_server and Pty surfaces are
+// mirrored locally (G66): header/query lookup,
+// cors_origin_allowed and unauthorized are ported; authorized
+// is a scripted credential fact; the Pty registry, tickets
+// and attach outcomes are scripted, with meta_frame, chunks
+// and decode_input ported from pty.ml.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../websocket/src/websocket.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+fn ps_int_to_string(n: i64) -> Str {
+    if n == 0 { return str_from_string("0"); };
+    let neg: bool = n < 0;
+    let v: i64 = n;
+    if neg { v = 0 - n; };
+    let digits: Vec<u8> = Vec::new();
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    };
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: u64 = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i]);
+    };
+    return str_from_vec(out);
+}
+
+struct PsPair {
+    key: Str,
+    value: Str,
+}
+
+struct PsRequest {
+    headers: Vec<PsPair>,
+    query: Vec<PsPair>,
+    auth_fact: bool,
+    cors_extra: Vec<Str>,
+}
+
+struct PsResponse {
+    status: i64,
+    headers: Vec<PsPair>,
+    body: Str,
+}
+
+fn ps_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 {
+            out.push((b + 32) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    };
+    return str_from_vec(out);
+}
+
+fn ps_assoc(pairs: Vec<PsPair>, name: Str) -> Option<Str> {
+    let i: u64 = 0;
+    while i < pairs.len() {
+        if str_equal(pairs[i].key, name) {
+            return Some(pairs[i].value);
+        };
+        i = i + 1;
+    };
+    return None;
+}
+
+// Http_server.header lowercases the lookup name only.
+fn ps_header(req: PsRequest, name: Str) -> Option<Str> {
+    return ps_assoc(req.headers, ps_lower(name));
+}
+
+fn ps_query_param(req: PsRequest, name: Str) -> Option<Str> {
+    return ps_assoc(req.query, name);
+}
+
+fn ps_starts(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    let i: u64 = 0;
+    while i < prefix.len {
+        if str_byte(s, i) != str_byte(prefix, i) { return false; };
+        i = i + 1;
+    };
+    return true;
+}
+
+fn ps_ends(s: Str, suffix: Str) -> bool {
+    if s.len < suffix.len { return false; };
+    let off: u64 = s.len - suffix.len;
+    let i: u64 = 0;
+    while i < suffix.len {
+        if str_byte(s, off + i) != str_byte(suffix, i) { return false; };
+        i = i + 1;
+    };
+    return true;
+}
+
+fn ps_cors_origin_allowed(req: PsRequest, origin: Str) -> bool {
+    if ps_starts(origin, str_from_string("http://localhost:")) { return true; };
+    if ps_starts(origin, str_from_string("http://127.0.0.1:")) { return true; };
+    if ps_starts(origin, str_from_string("oc://renderer")) { return true; };
+    if str_equal(origin, str_from_string("tauri://localhost")) { return true; };
+    if str_equal(origin, str_from_string("http://tauri.localhost")) { return true; };
+    if str_equal(origin, str_from_string("https://tauri.localhost")) { return true; };
+    let i: u64 = 0;
+    while i < req.cors_extra.len() {
+        if str_equal(req.cors_extra[i], origin) { return true; };
+        i = i + 1;
+    };
+    // ^https://([a-z0-9-]+\.)*opencode\.ai$
+    if ps_starts(origin, str_from_string("https://")) {
+        let host: Str = str_sub(origin, 8, origin.len - 8);
+        if str_equal(host, str_from_string("opencode.ai")) { return true; };
+        if host.len > 12 && ps_ends(host, str_from_string(".opencode.ai")) {
+            let labels: Str = str_sub(host, 0, host.len - 12);
+            // every label [a-z0-9-]+ separated by dots
+            let ok: bool = true;
+            let label_len: u64 = 0;
+            let j: u64 = 0;
+            while j < labels.len {
+                let b: i64 = str_byte(labels, j);
+                if b == 46 {
+                    if label_len == 0 { ok = false; };
+                    label_len = 0;
+                } else if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 {
+                    label_len = label_len + 1;
+                } else {
+                    ok = false;
+                };
+                j = j + 1;
+            };
+            if label_len == 0 { ok = false; };
+            if ok { return true; };
+        };
+    };
+    return false;
+}
+
+fn ps_origin_allowed(req: PsRequest) -> bool {
+    let origin: Option<Str> = ps_header(req, str_from_string("origin"));
+    match origin {
+        None => { return true; },
+        Some(o) => {
+            if ps_cors_origin_allowed(req, o) { return true; };
+            let host: Option<Str> = ps_header(req, str_from_string("host"));
+            match host {
+                None => { return false; },
+                Some(h) => {
+                    let authority: Str = ps_strip_scheme(o);
+                    let authority2: Str = ps_before_slash(authority);
+                    return str_equal(authority2, h);
+                }
+            };
+        }
+    };
+}
+
+fn ps_strip_scheme(value: Str) -> Str {
+    let idx: i64 = ps_index_of(value, 47);
+    if idx >= 0 {
+        let i: u64 = idx as u64;
+        if i + 2 < value.len
+            && str_byte(value, i + 1) == 47
+            && str_byte(value, i + 2) == 47 {
+            return str_sub(value, i + 3, value.len - i - 3);
+        };
+    };
+    return value;
+}
+
+fn ps_before_slash(value: Str) -> Str {
+    let idx: i64 = ps_index_of(value, 47);
+    if idx >= 0 {
+        return str_sub(value, 0, idx as u64);
+    };
+    return value;
+}
+
+fn ps_index_of(s: Str, byte: i64) -> i64 {
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == byte { return i as i64; };
+        i = i + 1;
+    };
+    return -1;
+}
+
+fn ps_empty_response(status: i64) -> PsResponse {
+    return PsResponse { status: status, headers: Vec::new(), body: str_empty() };
+}
+
+fn ps_unauthorized(req: PsRequest) -> PsResponse {
+    let challenge: bool = match ps_header(req, str_from_string("sec-fetch-mode")) {
+        None => { true },
+        Some(mode) => { str_equal(mode, str_from_string("navigate")) }
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: str_from_string("_tag"), value: JsonT::JString(str_from_string("UnauthorizedError")) });
+    fields.push(JsonTField { key: str_from_string("message"), value: JsonT::JString(str_from_string("Authentication required")) });
+    let body: Str = json_t_to_string(JsonT::JObject(fields));
+    let headers: Vec<PsPair> = Vec::new();
+    if challenge {
+        headers.push(PsPair { key: str_from_string("www-authenticate"), value: str_from_string("Basic realm=\"Secure Area\"") });
+    };
+    headers.push(PsPair { key: str_from_string("content-type"), value: str_from_string("application/json") });
+    return PsResponse { status: 401, headers: headers, body: body };
+}
+
+fn ps_authorized(has_password: bool, password: Str, req: PsRequest) -> bool {
+    if !has_password { return true; };
+    if password.len == 0 { return true; };
+    return req.auth_fact;
+}
+
+// OCaml int_of_string_opt: optional sign, 0x/0o/0b prefixes,
+// underscores between digits.
+fn ps_int_of_string_opt(text: Str) -> Option<i64> {
+    let len: u64 = text.len;
+    if len == 0 { return None; };
+    let i: u64 = 0;
+    let neg: bool = false;
+    let b0: i64 = str_byte(text, 0);
+    if b0 == 43 {
+        i = 1;
+    } else if b0 == 45 {
+        neg = true;
+        i = 1;
+    };
+    let base: i64 = 10;
+    if i + 1 < len && str_byte(text, i) == 48 {
+        let p: i64 = str_byte(text, i + 1);
+        if p == 120 || p == 88 {
+            base = 16;
+            i = i + 2;
+        } else if p == 111 || p == 79 {
+            base = 8;
+            i = i + 2;
+        } else if p == 98 || p == 66 {
+            base = 2;
+            i = i + 2;
+        };
+    };
+    let value: i64 = 0;
+    let digits: i64 = 0;
+    let prev_us: bool = false;
+    while i < len {
+        let b: i64 = str_byte(text, i);
+        if b == 95 {
+            if digits == 0 || prev_us { return None; };
+            prev_us = true;
+            i = i + 1;
+        } else {
+            let d: i64 = ps_digit_value(b);
+            if d < 0 || d >= base { return None; };
+            value = value * base + d;
+            digits = digits + 1;
+            prev_us = false;
+            i = i + 1;
+        };
+    };
+    if digits == 0 || prev_us { return None; };
+    if neg { return Some(0 - value); };
+    return Some(value);
+}
+
+fn ps_digit_value(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 87; };
+    if b >= 65 && b <= 70 { return b - 55; };
+    return -1;
+}
+
+// --- Pty mirrors (G66) ---
+
+fn ps_meta_frame(cursor: i64) -> Str {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: str_from_string("cursor"), value: JsonT::JNumber(ps_int_to_string(cursor)) });
+    let json: Str = json_t_to_string(JsonT::JObject(fields));
+    let zero: Vec<u8> = Vec::new();
+    zero.push(0);
+    return str_cat(str_from_vec(zero), json);
+}
+
+fn ps_chunks(data: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let offset: u64 = 0;
+    while offset < data.len {
+        let remaining: u64 = data.len - offset;
+        let take: u64 = remaining;
+        if take > 65536 { take = 65536; };
+        out.push(str_sub(data, offset, take));
+        offset = offset + take;
+    };
+    return out;
+}
+
+fn ps_valid_utf8(s: Str) -> bool {
+    let len: u64 = s.len;
+    let i: u64 = 0;
+    while i < len {
+        let c: i64 = str_byte(s, i);
+        if c < 128 {
+            i = i + 1;
+        } else {
+            let width: u64 = 0;
+            let min_value: i64 = 0;
+            if c >= 194 && c <= 223 {
+                width = 2;
+                min_value = 128;
+            } else if c >= 224 && c <= 239 {
+                width = 3;
+                min_value = 2048;
+            } else if c >= 240 && c <= 244 {
+                width = 4;
+                min_value = 65536;
+            };
+            if width == 0 || i + width > len { return false; };
+            let value: i64 = c & (127 >> width);
+            let ok: bool = true;
+            let j: u64 = 1;
+            while j < width {
+                let cc: i64 = str_byte(s, i + j);
+                if (cc & 192) != 128 { ok = false; };
+                value = (value << 6) | (cc & 63);
+                j = j + 1;
+            };
+            if !ok || value < min_value || value > 1114111
+                || (value >= 55296 && value <= 57343) {
+                return false;
+            };
+            i = i + width;
+        };
+    };
+    return true;
+}
+
+fn ps_decode_input(data: Str) -> Option<Str> {
+    if ps_valid_utf8(data) { return Some(data); };
+    return None;
+}
+
+// Json.as_int mirror over JsonT, integer arithmetic only:
+// value = digits * 10^(exp - frac_len); integer-valued iff
+// the scaled value is whole and |value| < 2^53.
+fn ps_json_as_int(value: JsonT) -> Option<i64> {
+    match value {
+        JsonT::JNumber(raw) => {
+            return ps_as_int_raw(raw);
+        },
+        _ => { return None; }
+    };
+}
+
+fn ps_as_int_raw(raw: Str) -> Option<i64> {
+    let len: u64 = raw.len;
+    let i: u64 = 0;
+    let neg: bool = false;
+    if i < len && str_byte(raw, i) == 45 {
+        neg = true;
+        i = i + 1;
+    } else if i < len && str_byte(raw, i) == 43 {
+        i = i + 1;
+    };
+    let digits: i64 = 0;
+    let ndigits: i64 = 0;
+    let frac_len: i64 = 0;
+    let seen_dot: bool = false;
+    let big: bool = false;
+    while i < len {
+        let b: i64 = str_byte(raw, i);
+        if b >= 48 && b <= 57 {
+            if digits > 900719925474099 {
+                big = true;
+            } else {
+                digits = digits * 10 + (b - 48);
+            };
+            ndigits = ndigits + 1;
+            if seen_dot { frac_len = frac_len + 1; };
+            i = i + 1;
+        } else if b == 46 && !seen_dot {
+            seen_dot = true;
+            i = i + 1;
+        } else {
+            break;
+        };
+    };
+    if ndigits == 0 { return None; };
+    let exp: i64 = 0;
+    if i < len && (str_byte(raw, i) == 101 || str_byte(raw, i) == 69) {
+        i = i + 1;
+        let eneg: bool = false;
+        if i < len && str_byte(raw, i) == 45 {
+            eneg = true;
+            i = i + 1;
+        } else if i < len && str_byte(raw, i) == 43 {
+            i = i + 1;
+        };
+        let edigits: i64 = 0;
+        while i < len {
+            let b: i64 = str_byte(raw, i);
+            if b >= 48 && b <= 57 {
+                exp = exp * 10 + (b - 48);
+                edigits = edigits + 1;
+                i = i + 1;
+            } else {
+                break;
+            };
+        };
+        if edigits == 0 { return None; };
+        if eneg { exp = 0 - exp; };
+    };
+    if i != len { return None; };
+    if big { return None; };
+    let shift: i64 = exp - frac_len;
+    let result: i64 = digits;
+    if shift >= 0 {
+        let k: i64 = 0;
+        while k < shift {
+            if result > 900719925474099 { return None; };
+            result = result * 10;
+            k = k + 1;
+        };
+    } else {
+        let need: i64 = 0 - shift;
+        let k: i64 = 0;
+        while k < need {
+            if result % 10 != 0 { return None; };
+            result = result / 10;
+            k = k + 1;
+        };
+    };
+    if result >= 9007199254740992 { return None; };
+    if neg { return Some(0 - result); };
+    return Some(result);
+}
+
+// --- connection ---
+
+struct PsInputCall {
+    cols: i64,
+    rows: i64,
+    data: Str,
+}
+
+struct PsControlCall {
+    cols: i64,
+    rows: i64,
+}
+
+struct PsConn {
+    parser: WsParser,
+    out: Str,
+    out_offset: u64,
+    closed: bool,
+    close_queued: bool,
+    detach_calls: i64,
+    messages: Vec<Str>,
+    tick_calls: i64,
+    tick_frames: Vec<Str>,
+    tick_pos: u64,
+    has_keepalive: bool,
+    keepalive_frame: Str,
+    keepalive_interval_bits: u64,
+    last_write_bits: u64,
+    now_bits: u64,
+    fragment_opcode: i64,
+    fragment_data: Str,
+    // fd script (G67)
+    read_kinds: Vec<i64>,
+    read_chunks: Vec<Str>,
+    read_pos: u64,
+    write_kind: i64,
+    write_accept: i64,
+    written: Str,
+    fd_closed: bool,
+    // connect-handler wiring
+    mode: i64,
+    has_attachment: bool,
+    written_inputs: Vec<Str>,
+    attachment_id: Str,
+    cols: i64,
+    rows: i64,
+    framed_input: bool,
+    inputs: Vec<PsInputCall>,
+    controls: Vec<PsControlCall>,
+}
+
+fn ps_make(now: f64) -> PsConn {
+    return PsConn {
+        parser: ws_make_parser(),
+        out: str_empty(),
+        out_offset: 0,
+        closed: false,
+        close_queued: false,
+        detach_calls: 0,
+        messages: Vec::new(),
+        tick_calls: 0,
+        tick_frames: Vec::new(),
+        tick_pos: 0,
+        has_keepalive: false,
+        keepalive_frame: str_empty(),
+        keepalive_interval_bits: f64_to_bits(0.0),
+        last_write_bits: f64_to_bits(now),
+        now_bits: f64_to_bits(now),
+        fragment_opcode: -1,
+        fragment_data: str_empty(),
+        read_kinds: Vec::new(),
+        read_chunks: Vec::new(),
+        read_pos: 0,
+        write_kind: 0,
+        write_accept: -1,
+        written: str_empty(),
+        fd_closed: false,
+        mode: 0,
+        has_attachment: false,
+        written_inputs: Vec::new(),
+        attachment_id: str_empty(),
+        cols: 0,
+        rows: 0,
+        framed_input: false,
+        inputs: Vec::new(),
+        controls: Vec::new(),
+    };
+}
+
+fn ps_queue(c: PsConn, text: Str) -> PsConn {
+    if c.out_offset > 0 {
+        let rest: Str = str_sub(c.out, c.out_offset, c.out.len - c.out_offset);
+        c.out = str_cat(rest, text);
+        c.out_offset = 0;
+    } else {
+        c.out = str_cat(c.out, text);
+    };
+    return c;
+}
+
+fn ps_queue_close(c: PsConn, code: i64, reason: Str) -> PsConn {
+    if !c.close_queued {
+        c.close_queued = true;
+        c = ps_queue(c, ws_close_frame(code, reason));
+    };
+    return c;
+}
+
+fn ps_is_closed(c: PsConn) -> bool {
+    return c.closed;
+}
+
+fn ps_wants_write(c: PsConn) -> bool {
+    return c.out_offset < c.out.len;
+}
+
+fn ps_flush(c: PsConn) -> PsConn {
+    let remaining: u64 = c.out.len - c.out_offset;
+    if remaining > 0 {
+        if c.write_kind == 1 {
+            // EAGAIN / EWOULDBLOCK: nothing happens.
+            return c;
+        };
+        if c.write_kind == 2 {
+            c.closed = true;
+            return c;
+        };
+        let n: u64 = remaining;
+        if c.write_accept >= 0 && (c.write_accept as u64) < remaining {
+            n = c.write_accept as u64;
+        };
+        c.written = str_cat(c.written, str_sub(c.out, c.out_offset, n));
+        c.out_offset = c.out_offset + n;
+        c.last_write_bits = c.now_bits;
+        if c.out_offset >= c.out.len {
+            c.out = str_empty();
+            c.out_offset = 0;
+            if c.close_queued { c.closed = true; };
+        };
+    };
+    return c;
+}
+
+fn ps_tick(c: PsConn) -> PsConn {
+    if !c.closed {
+        c.tick_calls = c.tick_calls + 1;
+        if c.tick_pos < c.tick_frames.len() {
+            let frame: Str = c.tick_frames[c.tick_pos];
+            c.tick_pos = c.tick_pos + 1;
+            c = ps_queue(c, frame);
+        };
+        if c.has_keepalive
+            && f64_from_bits(c.now_bits) - f64_from_bits(c.last_write_bits)
+                >= f64_from_bits(c.keepalive_interval_bits)
+            && !c.close_queued {
+            c = ps_queue(c, ws_text_frame(c.keepalive_frame));
+            c.last_write_bits = c.now_bits;
+        };
+        c = ps_flush(c);
+    };
+    return c;
+}
+
+fn ps_deliver_message(c: PsConn, message: Str) -> PsConn {
+    if c.mode == 1 {
+        if c.has_attachment {
+            let decoded: Option<Str> = ps_decode_input(message);
+            match decoded {
+                Some(data) => { c.written_inputs.push(data); },
+                None => {}
+            };
+        };
+        return c;
+    };
+    if c.mode == 2 {
+        if !c.has_attachment { return c; };
+        if !c.framed_input {
+            c.inputs.push(PsInputCall { cols: c.cols, rows: c.rows, data: message });
+            return c;
+        };
+        if message.len >= 5 {
+            let type_: i64 = str_byte(message, 0);
+            let cols: i64 = (str_byte(message, 1) << 8) | str_byte(message, 2);
+            let rows: i64 = (str_byte(message, 3) << 8) | str_byte(message, 4);
+            if (type_ == 0 || type_ == 1) && cols > 0 && rows > 0 {
+                if type_ == 0 {
+                    c.controls.push(PsControlCall { cols: cols, rows: rows });
+                } else {
+                    let payload: Str = str_sub(message, 5, message.len - 5);
+                    c.inputs.push(PsInputCall { cols: cols, rows: rows, data: payload });
+                };
+            };
+        };
+        return c;
+    };
+    c.messages.push(message);
+    return c;
+}
+
+fn ps_handle_frame(c: PsConn, frame: WsFrame) -> PsConn {
+    match frame.opcode {
+        WsOpcode::WsPing => {
+            return ps_queue(c, ws_pong_frame(frame.payload));
+        },
+        WsOpcode::WsPong => {
+            return c;
+        },
+        WsOpcode::WsClose => {
+            let code: i64 = 1000;
+            let parsed: Option<i64> = ws_close_code(frame.payload);
+            match parsed {
+                Some(v) => { code = v; },
+                None => {}
+            };
+            c = ps_queue_close(c, code, str_empty());
+            c.closed = c.out_offset >= c.out.len;
+            return c;
+        },
+        WsOpcode::WsText => {
+            return ps_handle_data(c, frame);
+        },
+        WsOpcode::WsBinary => {
+            return ps_handle_data(c, frame);
+        },
+        WsOpcode::WsContinuation => {
+            c.fragment_data = str_cat(c.fragment_data, frame.payload);
+            if frame.fin {
+                let data: Str = c.fragment_data;
+                c.fragment_opcode = -1;
+                c.fragment_data = str_empty();
+                return ps_deliver_message(c, data);
+            };
+            return c;
+        },
+        WsOpcode::WsOther(n) => {
+            return ps_queue_close(c, 1002, str_empty());
+        }
+    };
+}
+
+fn ps_handle_data(c: PsConn, frame: WsFrame) -> PsConn {
+    if frame.fin {
+        return ps_deliver_message(c, frame.payload);
+    };
+    c.fragment_opcode = ws_int_of_opcode(frame.opcode);
+    c.fragment_data = frame.payload;
+    return c;
+}
+
+fn ps_readable(c: PsConn) -> PsConn {
+    let kind: i64 = 1;
+    let chunk: Str = str_empty();
+    if c.read_pos < c.read_kinds.len() {
+        kind = c.read_kinds[c.read_pos];
+        if kind == 0 {
+            chunk = c.read_chunks[c.read_pos];
+        };
+        c.read_pos = c.read_pos + 1;
+    };
+    if kind == 3 {
+        c.closed = true;
+        return c;
+    };
+    if kind == 2 {
+        c.closed = true;
+        return c;
+    };
+    if kind == 1 {
+        return c;
+    };
+    let feed: WsFeed = ws_feed(c.parser, chunk);
+    c.parser = feed.parser;
+    match feed.result {
+        WsFeedResult::WsFrames(frames) => {
+            let i: u64 = 0;
+            while i < frames.len() {
+                let frame: WsFrame = frames[i];
+                c = ps_handle_frame(c, frame);
+                i = i + 1;
+            };
+            return c;
+        },
+        WsFeedResult::WsProtocolError(msg) => {
+            return ps_queue_close(c, 1002, str_empty());
+        }
+    };
+}
+
+fn ps_close(c: PsConn) -> PsConn {
+    c.detach_calls = c.detach_calls + 1;
+    c.fd_closed = true;
+    return c;
+}
+
+// --- connect handlers ---
+
+enum PsEvent {
+    PsData(Str),
+    PsEnd,
+}
+
+struct PsPtyScript {
+    exists: bool,
+    ticket_ok: bool,
+    attach_kind: i64,
+    replay: Str,
+    cursor: i64,
+    activate_events: Vec<PsEvent>,
+}
+
+struct PsConnectOutcome {
+    is_error: bool,
+    response: PsResponse,
+    conn: PsConn,
+    handshake: Str,
+    ticket_consumed: bool,
+    has_cursor: bool,
+    requested_cursor: i64,
+    activated: bool,
+    attachment_id: Str,
+    requested_observer: bool,
+    takeover: bool,
+}
+
+fn ps_outcome_error(response: PsResponse, now: f64) -> PsConnectOutcome {
+    return PsConnectOutcome {
+        is_error: true,
+        response: response,
+        conn: ps_make(now),
+        handshake: str_empty(),
+        ticket_consumed: false,
+        has_cursor: false,
+        requested_cursor: 0,
+        activated: false,
+        attachment_id: str_empty(),
+        requested_observer: false,
+        takeover: false,
+    };
+}
+
+fn ps_ticket_of(req: PsRequest) -> Option<Str> {
+    let t: Option<Str> = ps_query_param(req, str_from_string("ticket"));
+    match t {
+        Some(v) => {
+            if v.len == 0 { return None; };
+            return Some(v);
+        },
+        None => { return None; }
+    };
+}
+
+fn ps_connect_pty(
+    script: PsPtyScript,
+    has_password: bool,
+    password: Str,
+    directory: Str,
+    req: PsRequest,
+    pty_id: Str,
+    now: f64
+) -> PsConnectOutcome {
+    if !ps_origin_allowed(req) {
+        return ps_outcome_error(ps_empty_response(403), now);
+    };
+    let ticket: Option<Str> = ps_ticket_of(req);
+    let ticket_ok: bool = false;
+    let ticket_consumed: bool = false;
+    match ticket {
+        Some(t) => {
+            ticket_consumed = true;
+            ticket_ok = script.ticket_ok;
+        },
+        None => {}
+    };
+    if ticket_consumed && !ticket_ok {
+        let o: PsConnectOutcome = ps_outcome_error(ps_empty_response(403), now);
+        o.ticket_consumed = true;
+        return o;
+    };
+    if !ticket_consumed && !ps_authorized(has_password, password, req) {
+        return ps_outcome_error(ps_unauthorized(req), now);
+    };
+    if !script.exists {
+        let o: PsConnectOutcome = ps_outcome_error(ps_empty_response(404), now);
+        o.ticket_consumed = ticket_consumed;
+        return o;
+    };
+    let key: Option<Str> = ps_header(req, str_from_string("sec-websocket-key"));
+    match key {
+        None => {
+            let o: PsConnectOutcome = ps_outcome_error(ps_empty_response(400), now);
+            o.ticket_consumed = ticket_consumed;
+            return o;
+        },
+        Some(k) => {
+            return ps_connect_pty_ok(script, ticket_consumed, req, k, now);
+        }
+    };
+}
+
+fn ps_connect_pty_ok(
+    script: PsPtyScript,
+    ticket_consumed: bool,
+    req: PsRequest,
+    k: Str,
+    now: f64
+) -> PsConnectOutcome {
+    let has_cursor: bool = false;
+            let requested_cursor: i64 = 0;
+            let cursor_param: Option<Str> = ps_query_param(req, str_from_string("cursor"));
+            match cursor_param {
+                None => {},
+                Some(text) => {
+                    let v: Option<i64> = ps_int_of_string_opt(text);
+                    match v {
+                        Some(n) => {
+                            if n >= -1 {
+                                has_cursor = true;
+                                requested_cursor = n;
+                            };
+                        },
+                        None => {}
+                    };
+                }
+            };
+            let handshake: Str = ws_handshake_response(k);
+            let outbox: Vec<Str> = Vec::new();
+            if script.attach_kind == 0 {
+                let replay_chunks: Vec<Str> = ps_chunks(script.replay);
+                let i: u64 = 0;
+                while i < replay_chunks.len() {
+                    outbox.push(ws_text_frame(replay_chunks[i]));
+                    i = i + 1;
+                };
+                outbox.push(ws_binary_frame(ps_meta_frame(script.cursor)));
+            } else if script.attach_kind == 1 {
+                outbox.push(ws_close_frame(4404, str_from_string("session not found")));
+            } else {
+                outbox.push(ws_close_frame(4404, str_from_string("session exited")));
+            };
+            let conn: PsConn = ps_make(now);
+            conn.mode = 1;
+            conn.has_attachment = script.attach_kind == 0;
+            let j: u64 = 0;
+            while j < outbox.len() {
+                conn = ps_queue(conn, outbox[j]);
+                j = j + 1;
+            };
+            let activated: bool = false;
+            if script.attach_kind == 0 {
+                activated = true;
+                let e: u64 = 0;
+                while e < script.activate_events.len() {
+                    let ev: PsEvent = script.activate_events[e];
+                    match ev {
+                        PsEvent::PsData(chunk) => {
+                            conn = ps_queue(conn, ws_text_frame(chunk));
+                        },
+                        PsEvent::PsEnd => {
+                            conn = ps_queue_close(conn, 1000, str_empty());
+                        }
+                    };
+                    e = e + 1;
+                };
+            } else {
+                conn.close_queued = true;
+            };
+            return PsConnectOutcome {
+                is_error: false,
+                response: ps_empty_response(0),
+                conn: conn,
+                handshake: handshake,
+                ticket_consumed: ticket_consumed,
+                has_cursor: has_cursor,
+                requested_cursor: requested_cursor,
+                activated: activated,
+                attachment_id: str_empty(),
+                requested_observer: false,
+                takeover: false,
+            };
+}
+
+enum PsPersistentEvent {
+    PsOutput(Str),
+    PsResized(i64, i64, i64, Str),
+    PsExited(Option<i64>, i64),
+    PsControllerChanged(Option<Str>, i64),
+    PsTitleChanged(Str),
+    PsForegroundChanged(Option<Str>),
+}
+
+fn ps_push_str_field(fields: Vec<JsonTField>, key: Str, value: Str) -> Vec<JsonTField> {
+    fields.push(JsonTField { key: key, value: JsonT::JString(value) });
+    return fields;
+}
+
+fn ps_push_num_field(fields: Vec<JsonTField>, key: Str, value: i64) -> Vec<JsonTField> {
+    fields.push(JsonTField { key: key, value: JsonT::JNumber(ps_int_to_string(value)) });
+    return fields;
+}
+
+fn ps_persistent_event_frame(event: PsPersistentEvent) -> Str {
+    match event {
+        PsPersistentEvent::PsOutput(data) => {
+            return ws_binary_frame(data);
+        },
+        PsPersistentEvent::PsResized(cols, rows, generation, checkpoint) => {
+            return ps_event_resized(cols, rows, generation, checkpoint);
+        },
+        PsPersistentEvent::PsExited(exit_code, final_offset) => {
+            return ps_event_exited(exit_code, final_offset);
+        },
+        PsPersistentEvent::PsControllerChanged(attachment_id, generation) => {
+            return ps_event_controller(attachment_id, generation);
+        },
+        PsPersistentEvent::PsTitleChanged(title) => {
+            return ps_event_title(title);
+        },
+        PsPersistentEvent::PsForegroundChanged(process) => {
+            return ps_event_foreground(process);
+        }
+    };
+}
+
+fn ps_event_resized(cols: i64, rows: i64, generation: i64, checkpoint: Str) -> Str {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = ps_push_str_field(fields, str_from_string("type"), str_from_string("resized"));
+    fields = ps_push_num_field(fields, str_from_string("cols"), cols);
+    fields = ps_push_num_field(fields, str_from_string("rows"), rows);
+    fields = ps_push_num_field(fields, str_from_string("generation"), generation);
+    fields = ps_push_str_field(fields, str_from_string("checkpoint"), ws_base64_encode(checkpoint));
+    return ws_text_frame(json_t_to_string(JsonT::JObject(fields)));
+}
+
+fn ps_event_exited(exit_code: Option<i64>, final_offset: i64) -> Str {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = ps_push_str_field(fields, str_from_string("type"), str_from_string("exited"));
+    fields = ps_push_num_field(fields, str_from_string("finalOffset"), final_offset);
+    match exit_code {
+        Some(code) => {
+            fields = ps_push_num_field(fields, str_from_string("exitCode"), code);
+        },
+        None => {}
+    };
+    return ws_text_frame(json_t_to_string(JsonT::JObject(fields)));
+}
+
+fn ps_event_controller(attachment_id: Option<Str>, generation: i64) -> Str {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = ps_push_str_field(fields, str_from_string("type"), str_from_string("controller_changed"));
+    match attachment_id {
+        Some(id) => {
+            fields = ps_push_str_field(fields, str_from_string("attachmentID"), id);
+        },
+        None => {
+            fields.push(JsonTField { key: str_from_string("attachmentID"), value: JsonT::JNull });
+        }
+    };
+    fields = ps_push_num_field(fields, str_from_string("generation"), generation);
+    return ws_text_frame(json_t_to_string(JsonT::JObject(fields)));
+}
+
+fn ps_event_title(title: Str) -> Str {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = ps_push_str_field(fields, str_from_string("type"), str_from_string("title_changed"));
+    fields = ps_push_str_field(fields, str_from_string("title"), title);
+    return ws_text_frame(json_t_to_string(JsonT::JObject(fields)));
+}
+
+fn ps_event_foreground(process: Option<Str>) -> Str {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = ps_push_str_field(fields, str_from_string("type"), str_from_string("foreground_process_changed"));
+    match process {
+        Some(name) => {
+            fields = ps_push_str_field(fields, str_from_string("process"), name);
+        },
+        None => {
+            fields.push(JsonTField { key: str_from_string("process"), value: JsonT::JNull });
+        }
+    };
+    return ws_text_frame(json_t_to_string(JsonT::JObject(fields)));
+}
+
+struct PsPersistentScript {
+    ticket_ok: bool,
+    attach_ok: bool,
+    info: JsonT,
+    role_observer: bool,
+    generation: i64,
+    replay_requested: i64,
+    replay_available: i64,
+    replay_end: i64,
+    replay_truncated: bool,
+    replay_data: Str,
+    random_uuid: Str,
+    activate_events: Vec<PsPersistentEvent>,
+    activate_end: bool,
+}
+
+fn ps_size_of(info: JsonT) -> PsControlCall {
+    let size: Option<JsonT> = json_find(str_from_string("size"), &info);
+    match size {
+        None => { return PsControlCall { cols: 80, rows: 24 }; },
+        Some(sz) => {
+            let cols: i64 = 80;
+            let rows: i64 = 24;
+            let c: Option<JsonT> = json_find(str_from_string("cols"), &sz);
+            match c {
+                Some(cv) => {
+                    let ci: Option<i64> = ps_json_as_int(cv);
+                    match ci {
+                        Some(n) => { cols = n; },
+                        None => {}
+                    };
+                },
+                None => {}
+            };
+            let r: Option<JsonT> = json_find(str_from_string("rows"), &sz);
+            match r {
+                Some(rv) => {
+                    let ri: Option<i64> = ps_json_as_int(rv);
+                    match ri {
+                        Some(n) => { rows = n; },
+                        None => {}
+                    };
+                },
+                None => {}
+            };
+            return PsControlCall { cols: cols, rows: rows };
+        }
+    };
+}
+
+fn ps_query_is(req: PsRequest, name: Str, value: Str) -> bool {
+    let v: Option<Str> = ps_query_param(req, name);
+    match v {
+        Some(x) => { return str_equal(x, value); },
+        None => { return false; }
+    };
+}
+
+fn ps_keepalive_json() -> Str {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: str_from_string("type"), value: JsonT::JString(str_from_string("keepalive")) });
+    return json_t_to_string(JsonT::JObject(fields));
+}
+
+fn ps_replay_complete_json(replay_end: i64) -> Str {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = ps_push_str_field(fields, str_from_string("type"), str_from_string("replay_complete"));
+    fields = ps_push_num_field(fields, str_from_string("endOffset"), replay_end);
+    return json_t_to_string(JsonT::JObject(fields));
+}
+
+fn ps_attached_json(script: PsPersistentScript, attachment_id: Str, framed_input: bool) -> Str {
+    let role: Str = str_from_string("controller");
+    if script.role_observer { role = str_from_string("observer"); };
+    let generation: i64 = script.generation;
+    let replay_fields: Vec<JsonTField> = ps_replay_fields(script.replay_requested, script.replay_available, script.replay_end, script.replay_truncated);
+    let proto: i64 = 0;
+    if framed_input { proto = 1; };
+    let fields: Vec<JsonTField> = ps_attached_head(attachment_id, proto, script.info);
+    let fields2: Vec<JsonTField> = ps_attached_tail(fields, role, generation, replay_fields);
+    return json_t_to_string(JsonT::JObject(fields2));
+}
+
+fn ps_replay_fields(requested: i64, available: i64, end_offset: i64, truncated: bool) -> Vec<JsonTField> {
+    let replay_fields: Vec<JsonTField> = Vec::new();
+    replay_fields = ps_push_num_field(replay_fields, str_from_string("requestedOffset"), requested);
+    replay_fields = ps_push_num_field(replay_fields, str_from_string("availableOffset"), available);
+    replay_fields = ps_push_num_field(replay_fields, str_from_string("endOffset"), end_offset);
+    replay_fields.push(JsonTField { key: str_from_string("truncated"), value: JsonT::JBool(truncated) });
+    return replay_fields;
+}
+
+fn ps_attached_head(attachment_id: Str, proto: i64, info: JsonT) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = ps_push_str_field(fields, str_from_string("type"), str_from_string("attached"));
+    fields = ps_push_str_field(fields, str_from_string("attachmentID"), attachment_id);
+    fields = ps_push_num_field(fields, str_from_string("inputProtocol"), proto);
+    fields.push(JsonTField { key: str_from_string("info"), value: info });
+    return fields;
+}
+
+fn ps_attached_tail(fields: Vec<JsonTField>, role: Str, generation: i64, replay_fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    fields = ps_push_str_field(fields, str_from_string("role"), role);
+    fields = ps_push_num_field(fields, str_from_string("generation"), generation);
+    fields.push(JsonTField { key: str_from_string("replay"), value: JsonT::JObject(replay_fields) });
+    return fields;
+}
+
+fn ps_connect_persistent(
+    script: PsPersistentScript,
+    has_password: bool,
+    password: Str,
+    req: PsRequest,
+    pty_id: Str,
+    now: f64
+) -> PsConnectOutcome {
+    if !ps_origin_allowed(req) {
+        return ps_outcome_error(ps_empty_response(403), now);
+    };
+    let ticket: Option<Str> = ps_ticket_of(req);
+    let ticket_ok: bool = false;
+    let ticket_consumed: bool = false;
+    match ticket {
+        Some(t) => {
+            ticket_consumed = true;
+            ticket_ok = script.ticket_ok;
+        },
+        None => {}
+    };
+    if ticket_consumed && !ticket_ok {
+        let o: PsConnectOutcome = ps_outcome_error(ps_empty_response(403), now);
+        o.ticket_consumed = true;
+        return o;
+    };
+    if !ticket_consumed && !ps_authorized(has_password, password, req) {
+        return ps_outcome_error(ps_unauthorized(req), now);
+    };
+    let cursor: i64 = 0;
+    let cursor_ok: bool = true;
+    let cursor_param: Option<Str> = ps_query_param(req, str_from_string("cursor"));
+    match cursor_param {
+        None => {},
+        Some(text) => {
+            let v: Option<i64> = ps_int_of_string_opt(text);
+            match v {
+                Some(n) => {
+                    if n >= 0 {
+                        cursor = n;
+                    } else {
+                        cursor_ok = false;
+                    };
+                },
+                None => { cursor_ok = false; }
+            };
+        }
+    };
+    if !cursor_ok {
+        let o: PsConnectOutcome = ps_outcome_error(ps_empty_response(400), now);
+        o.ticket_consumed = ticket_consumed;
+        return o;
+    };
+    let key: Option<Str> = ps_header(req, str_from_string("sec-websocket-key"));
+    match key {
+        None => {
+            let o: PsConnectOutcome = ps_outcome_error(ps_empty_response(400), now);
+            o.ticket_consumed = ticket_consumed;
+            o.has_cursor = true;
+            o.requested_cursor = cursor;
+            return o;
+        },
+        Some(k) => {
+            return ps_connect_persistent_ok(script, ticket_consumed, cursor, req, k, now);
+        }
+    };
+}
+
+fn ps_connect_persistent_ok(
+    script: PsPersistentScript,
+    ticket_consumed: bool,
+    cursor: i64,
+    req: PsRequest,
+    k: Str,
+    now: f64
+) -> PsConnectOutcome {
+    let requested_observer: bool = ps_query_is(req, str_from_string("role"), str_from_string("observer"));
+    let framed_input: bool = ps_query_is(req, str_from_string("input_protocol"), str_from_string("1"));
+    let attachment_id: Str = script.random_uuid;
+    let aid_param: Option<Str> = ps_query_param(req, str_from_string("attachment_id"));
+    match aid_param {
+        Some(v) => { attachment_id = v; },
+        None => {}
+    };
+    let takeover: bool = ps_query_is(req, str_from_string("takeover"), str_from_string("true"));
+    let handshake: Str = ws_handshake_response(k);
+    let outbox: Vec<Str> = Vec::new();
+    let cols: i64 = 80;
+    let rows: i64 = 24;
+    if script.attach_ok {
+        outbox.push(ws_text_frame(ps_attached_json(script, attachment_id, framed_input)));
+        if script.replay_data.len > 0 {
+            outbox.push(ws_binary_frame(script.replay_data));
+        };
+        outbox.push(ws_text_frame(ps_replay_complete_json(script.replay_end)));
+        let sz: PsControlCall = ps_size_of(script.info);
+        cols = sz.cols;
+        rows = sz.rows;
+    } else {
+        outbox.push(ws_close_frame(4404, str_from_string("terminal unavailable")));
+    };
+    let conn: PsConn = ps_make(now);
+    conn.mode = 2;
+    conn.has_attachment = script.attach_ok;
+    conn.attachment_id = attachment_id;
+    conn.cols = cols;
+    conn.rows = rows;
+    conn.framed_input = framed_input;
+    conn.has_keepalive = true;
+    conn.keepalive_frame = ps_keepalive_json();
+    conn.keepalive_interval_bits = f64_to_bits(20.0);
+    let j: u64 = 0;
+    while j < outbox.len() {
+        conn = ps_queue(conn, outbox[j]);
+        j = j + 1;
+    };
+    let activated: bool = false;
+    if script.attach_ok {
+        activated = true;
+        let e: u64 = 0;
+        while e < script.activate_events.len() {
+            let ev: PsPersistentEvent = script.activate_events[e];
+            conn = ps_queue(conn, ps_persistent_event_frame(ev));
+            e = e + 1;
+        };
+        if script.activate_end {
+            conn = ps_queue_close(conn, 1000, str_empty());
+        };
+    } else {
+        conn.close_queued = true;
+    };
+    return PsConnectOutcome {
+        is_error: false,
+        response: ps_empty_response(0),
+        conn: conn,
+        handshake: handshake,
+        ticket_consumed: ticket_consumed,
+        has_cursor: true,
+        requested_cursor: cursor,
+        activated: activated,
+        attachment_id: attachment_id,
+        requested_observer: requested_observer,
+        takeover: takeover,
+    };
+}
