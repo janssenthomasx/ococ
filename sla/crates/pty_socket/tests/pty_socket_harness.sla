@@ -1,5 +1,5 @@
 // Differential harness for pty_socket. Mirrors
-// pty_socket_oracle.ml line for line. Injected facts (G67):
+// pty_socket_oracle.ml line for line. Injected facts (G75):
 // reads are chunk/EAGAIN/error/EOF scripts, writes accept a
 // scripted byte count or raise error, the clock is the
 // injected PsConn.now, callbacks are recorded calls. Peer

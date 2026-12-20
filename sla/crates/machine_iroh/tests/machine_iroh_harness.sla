@@ -1,6 +1,6 @@
 // Differential harness for the machine_iroh crate. Mirrors
 // machine_iroh_oracle.ml line for line over the same vectors.
-// Host facts (threads, clock, fd) are scripted per TODO G65.
+// Host facts (threads, clock, fd) are scripted per TODO G73.
 @import "../src/machine_iroh.sla"
 
 fn render(j: JsonT) -> Str {

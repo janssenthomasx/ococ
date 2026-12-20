@@ -1,5 +1,5 @@
 // Differential harness for tui_effects: mirrors
-// tui_effects_oracle.ml line for line. Host facts (G69): the
+// tui_effects_oracle.ml line for line. Host facts (G77): the
 // filesystem is a TeFs rooted at "TMP" (the oracle's temp dir,
 // normalized), env lookups are TeEnvPair lists, clipboard hooks are
 // TeClipboardFacts with recorded runs, open_url uses this machine's

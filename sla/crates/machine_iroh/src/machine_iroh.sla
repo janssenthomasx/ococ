@@ -21,11 +21,11 @@
 // binding.
 //
 // SLA port of lib/machine_iroh.ml. Machine_link is not ported
-// yet, so its surface is mirrored locally (TODO G64): identity,
+// yet, so its surface is mirrored locally (TODO G72): identity,
 // relay_mode, carrier shape, base64url_encode (ported from
 // machine_link.ml), and serve/configure_relays as scripted
 // outcomes. Threads, mutexes, the clock and fd IO are injected
-// facts (TODO G65): read/write/drop are chunk scripts, a stalled
+// facts (TODO G73): read/write/drop are chunk scripts, a stalled
 // write is a scripted fact, and the handshake counter is
 // threaded state. Json values are the json crate's JsonT face.
 
@@ -67,7 +67,7 @@ enum MiRelays {
     Some(Vec<Str>),
 }
 
-// Machine_link.relay_mode mirror (TODO G64).
+// Machine_link.relay_mode mirror (TODO G72).
 enum MiRelayMode {
     PublicRelays,
     CustomRelays,
@@ -141,14 +141,14 @@ fn mi_relay_mode_of(offline: bool, relays: MiRelays) -> MiRelayMode {
     return MiRelayMode::PublicRelays;
 }
 
-// Machine_link.identity mirror (TODO G64).
+// Machine_link.identity mirror (TODO G72).
 struct MiIdentity {
     seed: Str,
     public_key: Str,
 }
 
 // Machine_link.base64url_encode, ported from machine_link.ml
-// (TODO G64: move to the machine_link crate when it lands).
+// (TODO G72: move to the machine_link crate when it lands).
 fn mi_b64url_char(v: i64) -> i64 {
     if v < 26 { return 65 + v; };
     if v < 52 { return 97 + v - 26; };
@@ -390,7 +390,7 @@ fn mi_describe(paths: Vec<MiPath>) -> JsonT {
 // message being read. [drop] ends the connection, which the
 // reader then sees as the carrier closing. [read] returns the
 // next chunk (at most [chunk] bytes asked for), [""] at end of
-// stream. Scripted form (TODO G65): read_chunks/read_raises
+// stream. Scripted form (TODO G73): read_chunks/read_raises
 // script the stream, write_fails/write_stalls script the send
 // outcome, drop is recorded; use_fd models carrier_of_fd.
 struct MiCarrier {
@@ -545,7 +545,7 @@ fn mi_carrier_describe(c: MiCarrier) -> JsonT {
     return mi_describe(none);
 }
 
-// Machine_link.serve scripted outcome (TODO G64/G65): serve
+// Machine_link.serve scripted outcome (TODO G72/G73): serve
 // returns a connection id or raises; hello_refused records
 // whether the hello-refused callback fired during serve.
 struct MiServeScript {
@@ -587,7 +587,7 @@ enum MiOutcome {
     Err(Str),
 }
 
-// with_timeout, scripted (TODO G65): [completes] records
+// with_timeout, scripted (TODO G73): [completes] records
 // whether f finished within the budget.
 fn mi_with_timeout(completes: bool, outcome: MiOutcome) -> Option<MiOutcome> {
     if completes { return Some(outcome); };
@@ -608,7 +608,7 @@ fn mi_flush_stream(finish_raises: bool) -> MiFlushResult {
     return MiFlushResult { finish_called: true, stopped_called: true };
 }
 
-// One incoming connection, scripted (TODO G64/G65).
+// One incoming connection, scripted (TODO G72/G73).
 // accept_kind / stream_kind: 0 ok, 1 raises, 2 deadline.
 struct MiIncomingScript {
     accept_kind: i64,
@@ -675,7 +675,7 @@ fn mi_serve_incoming(admit: bool, in_progress: i64, script: MiIncomingScript) ->
 // before relayMode, secret key, ALPNs), bind, record the
 // relay mode, then serve every incoming on its own thread
 // until the endpoint closes. Returns the endpoint; closing
-// it ends the accept loop. Scripted form (TODO G65): the
+// it ends the accept loop. Scripted form (TODO G73): the
 // builder bind outcome and the incoming sequence are facts;
 // per-connection threads are modeled sequentially (each
 // serve_incoming releases its handshake slot before the next

@@ -2,12 +2,12 @@
 // effects, 1:1 opencode): settings persistence, MCP toggle decision,
 // debug clipboard, rename submit, usage lines.
 //
-// TODO(G68): Tui_dialogs is not ported yet; its surface used here
+// TODO(G76): Tui_dialogs is not ported yet; its surface used here
 // (setting/setting_value/mcp_server types, the settings registry,
 // setting_id, rename_confirm, usage_loading, usage_no_limits) is
 // mirrored locally below (TeSetting/TeSettingValue/TeMcpServer +
 // te_settings registry extracted from lib/tui_dialogs.ml).
-// TODO(G69): host surfaces are injected facts: the filesystem
+// TODO(G77): host surfaces are injected facts: the filesystem
 // (TeFs: read_file/mkdir_p/save temp+rename), environment lookups
 // (TeEnvPair lists: OPENCODE_CLI_CONFIG_CONTENT, TMUX/STY, SSH/mosh,
 // WSL, DISPLAY/WAYLAND_DISPLAY), clipboard emit/run/exists hooks
@@ -729,7 +729,7 @@ fn te_parse_hex_float(raw: Str, start: u64, neg: bool) -> Option<u64> {
     return Option::Some(te_apply_sign(value, neg));
 }
 
-// ---------- Tui_dialogs mirror (G68) ----------
+// ---------- Tui_dialogs mirror (G76) ----------
 
 enum TeSettingValue {
     TeSBool(bool),
@@ -987,7 +987,7 @@ fn te_set_path(json: JsonT, path: Vec<Str>, value: JsonT) -> JsonT {
     return te_set_path_from(json, path, 0, value);
 }
 
-// ---------- filesystem facts (G69) ----------
+// ---------- filesystem facts (G77) ----------
 
 struct TeFile {
     path: Str,

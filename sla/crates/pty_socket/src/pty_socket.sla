@@ -4,11 +4,11 @@
 // The connection state machine (ordered outbound queue,
 // fragmentation, keepalive, close) and both connect handlers
 // are ported exactly. The socket fd, clock and callbacks are
-// injected as facts (G67): reads are chunk/EAGAIN/error/EOF
+// injected as facts (G75): reads are chunk/EAGAIN/error/EOF
 // scripts, writes accept a scripted byte count, the clock is
 // an injected f64, detach/on_message/tick are recorded calls
 // and scripted tick frames. Http_server and Pty surfaces are
-// mirrored locally (G66): header/query lookup,
+// mirrored locally (G74): header/query lookup,
 // cors_origin_allowed and unauthorized are ported; authorized
 // is a scripted credential fact; the Pty registry, tickets
 // and attach outcomes are scripted, with meta_frame, chunks
@@ -288,7 +288,7 @@ fn ps_digit_value(b: i64) -> i64 {
     return -1;
 }
 
-// --- Pty mirrors (G66) ---
+// --- Pty mirrors (G74) ---
 
 fn ps_meta_frame(cursor: i64) -> Str {
     let fields: Vec<JsonTField> = Vec::new();
@@ -483,7 +483,7 @@ struct PsConn {
     now_bits: u64,
     fragment_opcode: i64,
     fragment_data: Str,
-    // fd script (G67)
+    // fd script (G75)
     read_kinds: Vec<i64>,
     read_chunks: Vec<Str>,
     read_pos: u64,
