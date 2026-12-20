@@ -233,6 +233,5 @@ members = [
   "provider_openai",
   "snapshot",
   "stats_debug",
-  "instructions",
   "media_limit",
 ]
