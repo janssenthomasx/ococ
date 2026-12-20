@@ -1,0 +1,250 @@
+// Differential harness for the tui_slot crate. Prints one
+// canonical block per generated case (inputs echoed, then
+// slotted buckets in order, suppressed, degraded, and
+// compose_lines / compose_inline over probe paths), then
+// probe sections for mounted_paths / valid_path /
+// contains / depth / surviving_ancestor / lines_of_claims.
+// tui_slot_oracle.ml prints the same lines from the OCaml
+// original. Case tables come from gen_tui_slot_cases.py.
+@import "../src/tui_slot.sla"
+@import "tui_slot_cases.sla"
+
+// Length-prefixed canonical form: "<len>:<escaped>" where
+// escaped keeps printable bytes (32..126) except backslash,
+// doubles backslash, and writes every other byte as \xNN.
+// Injective; the oracle uses the same form.
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_cat(idx_str(s.len as i64), str_cat(lit(":"), str_from_vec(out)));
+}
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn idx_str(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn bool_str(b: bool) -> Str {
+    if b { return lit("1"); };
+    return lit("0");
+}
+
+fn claim_canon(c: &TuiClaim) -> Str {
+    let out: Str = str_cat(lit("("), esc(c.placement));
+    out = str_cat(out, str_cat(lit(","), esc(c.path)));
+    out = str_cat(out, str_cat(lit(","), esc(c.text)));
+    return str_cat(out, lit(")"));
+}
+
+fn claims_canon(cs: &Vec<TuiClaim>) -> Str {
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(cs) {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, claim_canon(&cs[i]));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn strs_canon(ss: &Vec<Str>) -> Str {
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(ss) {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, esc(ss[i]));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn opt_claim_canon(o: Option<TuiClaim>) -> Str {
+    return match o {
+        Option::Some(c) => { claim_canon(&c) },
+        Option::None => { lit("-") }
+    };
+}
+
+fn slot_canon(entry: &TuiSlottedEntry) -> Str {
+    let out: Str = str_cat(lit("SLOT "), esc(entry.path));
+    out = str_cat(out, str_cat(lit(" B="), claims_canon(&entry.slot.before)));
+    out = str_cat(out, str_cat(lit(" P="), claims_canon(&entry.slot.prepend)));
+    out = str_cat(out, str_cat(lit(" A="), claims_canon(&entry.slot.append)));
+    out = str_cat(out, str_cat(lit(" F="), claims_canon(&entry.slot.after)));
+    out = str_cat(out, str_cat(lit(" R="), opt_claim_canon(entry.slot.replace)));
+    return out;
+}
+
+fn children() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(lit("HOST"));
+    v.push(lit(""));
+    v.push(lit("tail"));
+    return v;
+}
+
+fn print_case(idx: i64) {
+    let paths: Vec<Str> = ts_paths_of(idx);
+    let claims: Vec<TuiClaim> = ts_claims_of(idx);
+    str_println(str_cat(lit("CASE "), idx_str(idx)));
+    str_println(str_cat(lit("PATHS "), strs_canon(&paths)));
+    str_println(str_cat(lit("CLAIMS "), claims_canon(&claims)));
+    let resolved: TuiResolved = tui_resolve(paths, claims);
+    str_println(str_cat(lit("SLOTTED "), idx_str(len(resolved.slotted))));
+    let i: i64 = 0;
+    while i < len(resolved.slotted) {
+        str_println(slot_canon(&resolved.slotted[i]));
+        i = i + 1;
+    }
+    str_println(str_cat(lit("SUPPRESSED "), idx_str(len(resolved.suppressed))));
+    let j: i64 = 0;
+    while j < len(resolved.suppressed) {
+        let line: Str = str_cat(lit("SUP "), claim_canon(&resolved.suppressed[j].claim));
+        line = str_cat(line, str_cat(lit(" BY "), opt_claim_canon(resolved.suppressed[j].by)));
+        str_println(line);
+        j = j + 1;
+    }
+    str_println(str_cat(lit("DEGRADED "), idx_str(len(resolved.degraded))));
+    let k: i64 = 0;
+    while k < len(resolved.degraded) {
+        let line: Str = str_cat(lit("DEG "), claim_canon(&resolved.degraded[k].claim));
+        line = str_cat(line, str_cat(lit(" TO "), esc(resolved.degraded[k].to_path)));
+        str_println(line);
+        k = k + 1;
+    }
+    let probes: Vec<Str> = ts_probe_paths_of(idx);
+    let m: i64 = 0;
+    while m < len(probes) {
+        let lines: Vec<Str> = tui_compose_lines(&resolved, probes[m], children());
+        let line: Str = str_cat(lit("COMPOSE "), esc(probes[m]));
+        line = str_cat(line, str_cat(lit(" "), strs_canon(&lines)));
+        str_println(line);
+        let inline_str: Str = tui_compose_inline(&resolved, probes[m], children());
+        let line2: Str = str_cat(lit("INLINE "), esc(probes[m]));
+        line2 = str_cat(line2, str_cat(lit(" "), esc(inline_str)));
+        str_println(line2);
+        m = m + 1;
+    }
+}
+
+fn print_mounted() {
+    let h: i64 = 0;
+    while h < 2 {
+        let s: i64 = 0;
+        while s < 2 {
+            let paths: Vec<Str> = tui_mounted_paths(h == 1, s == 1);
+            let line: Str = str_cat(lit("MOUNTED "), idx_str(h));
+            line = str_cat(line, str_cat(lit(" "), idx_str(s)));
+            line = str_cat(line, str_cat(lit(" "), strs_canon(&paths)));
+            str_println(line);
+            s = s + 1;
+        }
+        h = h + 1;
+    }
+}
+
+fn print_valid() {
+    let i: i64 = 0;
+    while i < ts_valid_count() {
+        let p: Str = ts_valid_of(i);
+        let line: Str = str_cat(lit("VALID "), esc(p));
+        line = str_cat(line, str_cat(lit(" "), bool_str(tui_valid_path(p))));
+        str_println(line);
+        i = i + 1;
+    }
+}
+
+fn print_contains() {
+    let i: i64 = 0;
+    while i < ts_contains_count() {
+        let a: Str = ts_contains_a_of(i);
+        let p: Str = ts_contains_p_of(i);
+        let line: Str = str_cat(lit("CONTAINS "), esc(a));
+        line = str_cat(line, str_cat(lit(" "), esc(p)));
+        line = str_cat(line, str_cat(lit(" "), bool_str(tui_contains(a, p))));
+        str_println(line);
+        i = i + 1;
+    }
+}
+
+fn print_depth() {
+    let i: i64 = 0;
+    while i < ts_depth_count() {
+        let p: Str = ts_depth_of(i);
+        let line: Str = str_cat(lit("DEPTH "), esc(p));
+        line = str_cat(line, str_cat(lit(" "), idx_str(tui_depth(p))));
+        str_println(line);
+        i = i + 1;
+    }
+}
+
+fn print_ancestors() {
+    let i: i64 = 0;
+    while i < ts_ancestor_count() {
+        let p: Str = ts_ancestor_path_of(i);
+        let ps: Vec<Str> = ts_ancestor_paths_of(i);
+        let result: Option<Str> = tui_surviving_ancestor(p, &ps);
+        let result_str: Str = match result {
+            Option::Some(a) => { esc(a) },
+            Option::None => { lit("-") }
+        };
+        let line: Str = str_cat(lit("ANCESTOR "), esc(p));
+        line = str_cat(line, str_cat(lit(" "), strs_canon(&ps)));
+        line = str_cat(line, str_cat(lit(" -> "), result_str));
+        str_println(line);
+        i = i + 1;
+    }
+}
+
+fn print_lines() {
+    let i: i64 = 0;
+    while i < ts_lines_count() {
+        let texts: Vec<Str> = ts_lines_texts_of(i);
+        let claims: Vec<TuiClaim> = Vec::new();
+        let j: i64 = 0;
+        while j < len(texts) {
+            claims.push(TuiClaim { placement: lit(""), path: lit(""), text: texts[j] });
+            j = j + 1;
+        }
+        let lines: Vec<Str> = tui_lines_of_claims(&claims);
+        let line: Str = str_cat(lit("LINES "), strs_canon(&texts));
+        line = str_cat(line, str_cat(lit(" -> "), strs_canon(&lines)));
+        str_println(line);
+        i = i + 1;
+    }
+}
+
+fn main() -> i32 {
+    let i: i64 = 0;
+    while i < ts_case_count() {
+        print_case(i);
+        i = i + 1;
+    }
+    print_mounted();
+    print_valid();
+    print_contains();
+    print_depth();
+    print_ancestors();
+    print_lines();
+    return 0;
+}

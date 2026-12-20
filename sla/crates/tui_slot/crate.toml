@@ -1,0 +1,4 @@
+name = "tui_slot"
+deps = ["str_util"]
+entry = "src/tui_slot.sla"
+oracle = "lib/tui_slot.ml"

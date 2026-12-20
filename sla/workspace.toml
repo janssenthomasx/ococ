@@ -72,4 +72,5 @@ members = [
     "tool_wire",
     "repository",
     "jsonc_edit",
+    "tui_slot",
 ]

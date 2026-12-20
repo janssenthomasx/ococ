@@ -1,0 +1,674 @@
+// Tui_slot -- equivalent port of lib/tui_slot.ml: plugin
+// slot-tree resolution (resolveSlots). Mounted slot paths +
+// plugin claims in enable order in; per-path placement
+// buckets plus suppressed/degraded diagnostics out.
+//
+// Policy (the original's, unchanged):
+//   - replace: per target the last-enabled claim wins; an
+//     accepted boundary swallows every replacement strictly
+//     inside it (hierarchy beats timeline); a replacement
+//     whose target is not mounted is suppressed and never
+//     degrades.
+//   - additive claims inside a replaced boundary are
+//     suppressed (prepend/append on the boundary itself are
+//     its contents; before/after on it stay outside and
+//     survive).
+//   - an additive claim whose target is not mounted
+//     degrades to appending on the nearest surviving
+//     ancestor, or is suppressed when no ancestor is
+//     mounted.
+//   - invalid paths (empty, leading/trailing dot, "..")
+//     suppress.
+//
+// Representation mappings (behavior identical):
+//   - OCaml `string` is Str (str_util); `(string * slotted)
+//     list` is Vec<TuiSlottedEntry>; `claim option` is
+//     Option<TuiClaim> (GAPS.md G2 family: no tuples).
+//   - The original's refs and assoc lists become Vecs.
+//     Every observable order is reproduced exactly: winners
+//     are prepended on update, boundaries form shallow-
+//     first (stable depth sort), buckets keep first-touch
+//     order, the final slotted list is boundaries in
+//     reverse boundary order (the original's fold moves
+//     each boundary to the front in turn) ahead of plain
+//     buckets in first-touch order, and suppressed /
+//     degraded are in chronological event order (the
+//     original prepends then List.rev).
+//   - Pass 2 records bucket additions flat (TuiAdd: target
+//     path, kind, claim) and groups them at assembly; the
+//     grouping preserves per-bucket, per-kind claim order
+//     and first-touch bucket order exactly. Functions are
+//     kept small throughout (GAPS.md G9: aggregate copy
+//     glue is inlined per function).
+@import "../../str_util/src/str_util.sla"
+
+struct TuiClaim {
+    placement: Str,
+    path: Str,
+    text: Str,
+}
+
+struct TuiSlotted {
+    before: Vec<TuiClaim>,
+    prepend: Vec<TuiClaim>,
+    append: Vec<TuiClaim>,
+    after: Vec<TuiClaim>,
+    replace: Option<TuiClaim>,
+}
+
+struct TuiSlottedEntry {
+    path: Str,
+    slot: TuiSlotted,
+}
+
+struct TuiSuppressed {
+    claim: TuiClaim,
+    by: Option<TuiClaim>,
+}
+
+struct TuiDegraded {
+    claim: TuiClaim,
+    to_path: Str,
+}
+
+struct TuiResolved {
+    slotted: Vec<TuiSlottedEntry>,
+    suppressed: Vec<TuiSuppressed>,
+    degraded: Vec<TuiDegraded>,
+}
+
+// Internal: a (path, claim) winner/boundary pair, one
+// pass-2 decision, and one flat bucket addition.
+// TuiDecision.action: 0 = suppressed (by None),
+// 1 = suppressed (by Some), 2 = add to bucket at
+// claim.path, 3 = degraded append at to_path.
+// TuiAdd.kind: 0 = before, 1 = prepend, 2 = append,
+// 3 = after.
+struct TuiWinner {
+    path: Str,
+    claim: TuiClaim,
+}
+
+struct TuiDecision {
+    action: i64,
+    by: Option<TuiClaim>,
+    to_path: Str,
+}
+
+struct TuiAdd {
+    path: Str,
+    kind: i64,
+    claim: TuiClaim,
+}
+
+fn tui_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn tui_is(placement: Str, name: string) -> bool {
+    return str_equal(placement, tui_lit(name));
+}
+
+fn tui_empty_slotted() -> TuiSlotted {
+    return TuiSlotted {
+        before: Vec::new(),
+        prepend: Vec::new(),
+        append: Vec::new(),
+        after: Vec::new(),
+        replace: None,
+    };
+}
+
+// structure.ts contains: a path contains every path it
+// prefixes (strictly: the contained path is longer than
+// ancestor ^ ".").
+fn tui_contains(ancestor: Str, path: Str) -> bool {
+    let prefix: Str = str_cat(ancestor, tui_lit("."));
+    if path.len <= prefix.len { return false; };
+    return str_equal(str_sub(path, 0, prefix.len), prefix);
+}
+
+fn tui_valid_path(path: Str) -> bool {
+    let n: u64 = path.len;
+    if n == 0 { return false; };
+    if str_byte(path, 0) == 46 { return false; };
+    if str_byte(path, n - 1) == 46 { return false; };
+    let i: u64 = 0;
+    while i + 1 < n {
+        if str_byte(path, i) == 46 && str_byte(path, i + 1) == 46 {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// List.length (String.split_on_char '.' path): dots + 1.
+fn tui_depth(path: Str) -> i64 {
+    let d: i64 = 1;
+    let i: u64 = 0;
+    while i < path.len {
+        if str_byte(path, i) == 46 { d = d + 1; };
+        i = i + 1;
+    }
+    return d;
+}
+
+fn tui_mem(paths: &Vec<Str>, path: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(paths) {
+        if str_equal(paths[i], path) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Last '.' at index <= from, or -1 (String.rindex_from_opt
+// shape: -1 stands for None).
+fn tui_rindex_from(path: Str, from: i64) -> i64 {
+    let i: i64 = from;
+    while i >= 0 {
+        if str_byte(path, i as u64) == 46 { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+// Nearest proper ancestor of path present in paths. Mirrors
+// the original's recursion: go(index) stops at index <= 0,
+// checks sub path 0 index, else recurses to the previous
+// dot (or 0).
+fn tui_surviving_ancestor(path: Str, paths: &Vec<Str>) -> Option<Str> {
+    let index: i64 = tui_rindex_from(path, path.len as i64 - 1);
+    let result: Option<Str> = None;
+    let done: bool = false;
+    while !done {
+        if index <= 0 {
+            done = true;
+        } else {
+            let ancestor: Str = str_sub(path, 0, index as u64);
+            if tui_mem(paths, ancestor) {
+                result = Some(ancestor);
+                done = true;
+            } else {
+                index = tui_rindex_from(path, index - 1);
+                if index < 0 { index = 0; };
+            };
+        };
+    }
+    return result;
+}
+
+fn tui_winner_index(winners: &Vec<TuiWinner>, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(winners) {
+        if str_equal(winners[i].path, path) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+// First boundary (in boundary order) containing path.
+fn tui_containing(boundaries: &Vec<TuiWinner>, path: Str) -> Option<TuiClaim> {
+    let i: i64 = 0;
+    while i < len(boundaries) {
+        if tui_contains(boundaries[i].path, path) {
+            return Some(boundaries[i].claim);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+// The original's winner update: the new winner is
+// prepended, any prior entry for the path removed.
+fn tui_winners_update(winners: &Vec<TuiWinner>, claim: TuiClaim) -> Vec<TuiWinner> {
+    let next: Vec<TuiWinner> = Vec::new();
+    next.push(TuiWinner { path: claim.path, claim: claim });
+    let i: i64 = 0;
+    while i < len(winners) {
+        if !str_equal(winners[i].path, claim.path) {
+            next.push(winners[i]);
+        };
+        i = i + 1;
+    }
+    return next;
+}
+
+struct TuiPass1 {
+    winners: Vec<TuiWinner>,
+    suppressed: Vec<TuiSuppressed>,
+}
+
+// Pass 1: replacement boundaries. Per target the last claim
+// wins (the displaced prior is suppressed by the new
+// claim); invalid or unmounted replacements are suppressed
+// by None and never degrade.
+fn tui_pass1(paths: &Vec<Str>, claims: &Vec<TuiClaim>) -> TuiPass1 {
+    let winners: Vec<TuiWinner> = Vec::new();
+    let suppressed: Vec<TuiSuppressed> = Vec::new();
+    let ci: i64 = 0;
+    while ci < len(claims) {
+        let claim: TuiClaim = claims[ci];
+        if tui_is(claim.placement, "replace") {
+            if !tui_valid_path(claim.path) || !tui_mem(paths, claim.path) {
+                suppressed.push(TuiSuppressed { claim: claim, by: None });
+            } else {
+                let prior: i64 = tui_winner_index(&winners, claim.path);
+                if prior >= 0 {
+                    suppressed.push(TuiSuppressed {
+                        claim: winners[prior].claim,
+                        by: Some(claim),
+                    });
+                };
+                winners = tui_winners_update(&winners, claim);
+            };
+        };
+        ci = ci + 1;
+    }
+    return TuiPass1 { winners: winners, suppressed: suppressed };
+}
+
+// Stable sort by depth, shallow first (insertion sort with
+// strict > keeps the winners order among equal depths,
+// matching OCaml List.sort stability).
+fn tui_sort_winners(winners: &Vec<TuiWinner>) -> Vec<TuiWinner> {
+    let sorted: Vec<TuiWinner> = Vec::new();
+    let ci: i64 = 0;
+    while ci < len(winners) {
+        sorted.push(winners[ci]);
+        ci = ci + 1;
+    }
+    let i: i64 = 1;
+    while i < len(sorted) {
+        let j: i64 = i;
+        while j > 0 && tui_depth(sorted[j - 1].path) > tui_depth(sorted[j].path) {
+            let tmp: TuiWinner = sorted[j - 1];
+            sorted[j - 1] = sorted[j];
+            sorted[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    return sorted;
+}
+
+struct TuiBoundaryPass {
+    boundaries: Vec<TuiWinner>,
+    suppressed: Vec<TuiSuppressed>,
+}
+
+// Boundary formation: shallow boundaries first; a winner
+// contained by an already-accepted boundary is suppressed
+// by that boundary's winner.
+fn tui_make_boundaries(winners: &Vec<TuiWinner>) -> TuiBoundaryPass {
+    let sorted: Vec<TuiWinner> = tui_sort_winners(winners);
+    let boundaries: Vec<TuiWinner> = Vec::new();
+    let suppressed: Vec<TuiSuppressed> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sorted) {
+        let winner: TuiWinner = sorted[i];
+        let outer: Option<TuiClaim> = tui_containing(&boundaries, winner.path);
+        let swallowed: bool = match outer {
+            Option::Some(_) => { true },
+            Option::None => { false }
+        };
+        if swallowed {
+            suppressed.push(TuiSuppressed { claim: winner.claim, by: outer });
+        } else {
+            boundaries.push(winner);
+        };
+        i = i + 1;
+    }
+    return TuiBoundaryPass { boundaries: boundaries, suppressed: suppressed };
+}
+
+// The suppressing boundary winner for an additive claim, if
+// any: prepend/append on a boundary path are its contents
+// (exact boundary hit); any additive claim strictly inside
+// a boundary is contained by it. before/after on the
+// boundary itself hit neither (contains is strict).
+fn tui_outer_winner(boundaries: &Vec<TuiWinner>, claim: TuiClaim) -> Option<TuiClaim> {
+    if tui_is(claim.placement, "prepend") || tui_is(claim.placement, "append") {
+        let idx: i64 = tui_winner_index(boundaries, claim.path);
+        if idx >= 0 { return Some(boundaries[idx].claim); };
+    };
+    return tui_containing(boundaries, claim.path);
+}
+
+fn tui_decision(action: i64, by: Option<TuiClaim>, to_path: Str) -> TuiDecision {
+    return TuiDecision { action: action, by: by, to_path: to_path };
+}
+
+// One additive claim's fate (pass 2 policy).
+fn tui_decide(paths: &Vec<Str>, boundaries: &Vec<TuiWinner>, claim: TuiClaim) -> TuiDecision {
+    if !tui_valid_path(claim.path) {
+        return tui_decision(0, None, tui_lit(""));
+    };
+    let outer: Option<TuiClaim> = tui_outer_winner(boundaries, claim);
+    let blocked: bool = match outer {
+        Option::Some(_) => { true },
+        Option::None => { false }
+    };
+    if blocked {
+        return tui_decision(1, outer, tui_lit(""));
+    };
+    if tui_mem(paths, claim.path) {
+        return tui_decision(2, None, tui_lit(""));
+    };
+    let ancestor: Option<Str> = tui_surviving_ancestor(claim.path, paths);
+    return match ancestor {
+        Option::Some(a) => { tui_decision(3, None, a) },
+        Option::None => { tui_decision(0, None, tui_lit("")) }
+    };
+}
+
+// Decisions for every claim (replace claims get action 2
+// as a never-read placeholder; recorders skip them by
+// placement, as the original's pass 2 does).
+fn tui_decisions(paths: &Vec<Str>, claims: &Vec<TuiClaim>, boundaries: &Vec<TuiWinner>) -> Vec<TuiDecision> {
+    let out: Vec<TuiDecision> = Vec::new();
+    let i: i64 = 0;
+    while i < len(claims) {
+        out.push(tui_decide(paths, boundaries, claims[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+struct TuiPass2Diag {
+    suppressed: Vec<TuiSuppressed>,
+    degraded: Vec<TuiDegraded>,
+}
+
+// Pass-2 suppressed/degraded in claim order.
+fn tui_pass2_diag(claims: &Vec<TuiClaim>, decisions: &Vec<TuiDecision>) -> TuiPass2Diag {
+    let suppressed: Vec<TuiSuppressed> = Vec::new();
+    let degraded: Vec<TuiDegraded> = Vec::new();
+    let i: i64 = 0;
+    while i < len(claims) {
+        let claim: TuiClaim = claims[i];
+        if !tui_is(claim.placement, "replace") {
+            let d: TuiDecision = decisions[i];
+            if d.action == 0 || d.action == 1 {
+                suppressed.push(TuiSuppressed { claim: claim, by: d.by });
+            };
+            if d.action == 3 {
+                degraded.push(TuiDegraded { claim: claim, to_path: d.to_path });
+            };
+        };
+        i = i + 1;
+    }
+    return TuiPass2Diag { suppressed: suppressed, degraded: degraded };
+}
+
+// Bucket kind by placement: before/prepend/after by name,
+// anything else (including unknown placements) appends --
+// the original's match has append as the default arm.
+fn tui_kind_of(placement: Str) -> i64 {
+    if tui_is(placement, "before") { return 0; };
+    if tui_is(placement, "prepend") { return 1; };
+    if tui_is(placement, "after") { return 3; };
+    return 2;
+}
+
+// Flat bucket additions in claim order (degraded claims
+// append at their ancestor).
+fn tui_pass2_adds(claims: &Vec<TuiClaim>, decisions: &Vec<TuiDecision>) -> Vec<TuiAdd> {
+    let adds: Vec<TuiAdd> = Vec::new();
+    let i: i64 = 0;
+    while i < len(claims) {
+        let claim: TuiClaim = claims[i];
+        if !tui_is(claim.placement, "replace") {
+            let d: TuiDecision = decisions[i];
+            if d.action == 2 {
+                adds.push(TuiAdd {
+                    path: claim.path,
+                    kind: tui_kind_of(claim.placement),
+                    claim: claim,
+                });
+            };
+            if d.action == 3 {
+                adds.push(TuiAdd { path: d.to_path, kind: 2, claim: claim });
+            };
+        };
+        i = i + 1;
+    }
+    return adds;
+}
+
+// Distinct add paths in first-touch order (the original's
+// bucket creation order).
+fn tui_bucket_paths(adds: &Vec<TuiAdd>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(adds) {
+        if !tui_mem(&out, adds[i].path) {
+            out.push(adds[i].path);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tui_adds_of_kind(adds: &Vec<TuiAdd>, path: Str, kind: i64) -> Vec<TuiClaim> {
+    let out: Vec<TuiClaim> = Vec::new();
+    let i: i64 = 0;
+    while i < len(adds) {
+        if adds[i].kind == kind && str_equal(adds[i].path, path) {
+            out.push(adds[i].claim);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tui_slot_from_adds(adds: &Vec<TuiAdd>, path: Str, replace: Option<TuiClaim>) -> TuiSlotted {
+    return TuiSlotted {
+        before: tui_adds_of_kind(adds, path, 0),
+        prepend: tui_adds_of_kind(adds, path, 1),
+        append: tui_adds_of_kind(adds, path, 2),
+        after: tui_adds_of_kind(adds, path, 3),
+        replace: replace,
+    };
+}
+
+// Boundary entries in reverse boundary order (the
+// original's fold prepends each boundary in turn).
+fn tui_boundary_entries(adds: &Vec<TuiAdd>, boundaries: &Vec<TuiWinner>) -> Vec<TuiSlottedEntry> {
+    let out: Vec<TuiSlottedEntry> = Vec::new();
+    let i: i64 = len(boundaries) - 1;
+    while i >= 0 {
+        let winner: TuiWinner = boundaries[i];
+        out.push(TuiSlottedEntry {
+            path: winner.path,
+            slot: tui_slot_from_adds(adds, winner.path, Some(winner.claim)),
+        });
+        i = i - 1;
+    }
+    return out;
+}
+
+// Plain bucket entries (paths with no boundary) in
+// first-touch order.
+fn tui_plain_entries(adds: &Vec<TuiAdd>, boundaries: &Vec<TuiWinner>) -> Vec<TuiSlottedEntry> {
+    let paths: Vec<Str> = tui_bucket_paths(adds);
+    let out: Vec<TuiSlottedEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(paths) {
+        if tui_winner_index(boundaries, paths[i]) < 0 {
+            out.push(TuiSlottedEntry {
+                path: paths[i],
+                slot: tui_slot_from_adds(adds, paths[i], None),
+            });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tui_extend_entries(dst: Vec<TuiSlottedEntry>, src: &Vec<TuiSlottedEntry>) -> Vec<TuiSlottedEntry> {
+    let out: Vec<TuiSlottedEntry> = dst;
+    let i: i64 = 0;
+    while i < len(src) {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tui_extend_suppressed(dst: Vec<TuiSuppressed>, src: &Vec<TuiSuppressed>) -> Vec<TuiSuppressed> {
+    let out: Vec<TuiSuppressed> = dst;
+    let i: i64 = 0;
+    while i < len(src) {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tui_resolve(paths: Vec<Str>, claims: Vec<TuiClaim>) -> TuiResolved {
+    let p1: TuiPass1 = tui_pass1(&paths, &claims);
+    let bp: TuiBoundaryPass = tui_make_boundaries(&p1.winners);
+    let decisions: Vec<TuiDecision> = tui_decisions(&paths, &claims, &bp.boundaries);
+    let diag: TuiPass2Diag = tui_pass2_diag(&claims, &decisions);
+    let adds: Vec<TuiAdd> = tui_pass2_adds(&claims, &decisions);
+    let suppressed: Vec<TuiSuppressed> = tui_extend_suppressed(p1.suppressed, &bp.suppressed);
+    let suppressed_all: Vec<TuiSuppressed> = tui_extend_suppressed(suppressed, &diag.suppressed);
+    let entries: Vec<TuiSlottedEntry> = tui_boundary_entries(&adds, &bp.boundaries);
+    let plain: Vec<TuiSlottedEntry> = tui_plain_entries(&adds, &bp.boundaries);
+    let slotted: Vec<TuiSlottedEntry> = tui_extend_entries(entries, &plain);
+    return TuiResolved {
+        slotted: slotted,
+        suppressed: suppressed_all,
+        degraded: diag.degraded,
+    };
+}
+
+fn tui_slotted_for(resolved: &TuiResolved, path: Str) -> TuiSlotted {
+    let i: i64 = 0;
+    while i < len(resolved.slotted) {
+        if str_equal(resolved.slotted[i].path, path) {
+            return resolved.slotted[i].slot;
+        };
+        i = i + 1;
+    }
+    return tui_empty_slotted();
+}
+
+// String.split_on_char '\n': keeps empty pieces.
+fn tui_split_lines(text: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < text.len {
+        if str_byte(text, i) == 10 {
+            out.push(str_sub(text, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(text, start, text.len - start));
+    return out;
+}
+
+fn tui_extend(dst: Vec<Str>, src: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = dst;
+    let i: i64 = 0;
+    while i < len(src) {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tui_lines_of_claims(claims: &Vec<TuiClaim>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(claims) {
+        let pieces: Vec<Str> = tui_split_lines(claims[i].text);
+        out = tui_extend(out, &pieces);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tui_winner_lines(winner: TuiClaim) -> Vec<Str> {
+    let single: Vec<TuiClaim> = Vec::new();
+    single.push(winner);
+    return tui_lines_of_claims(&single);
+}
+
+// render.tsx Slot composition: before siblings, then
+// replace takeover or prepend + host children + append,
+// then after siblings.
+fn tui_compose_lines(resolved: &TuiResolved, path: Str, children: Vec<Str>) -> Vec<Str> {
+    let slot: TuiSlotted = tui_slotted_for(resolved, path);
+    let out: Vec<Str> = Vec::new();
+    let before_lines: Vec<Str> = tui_lines_of_claims(&slot.before);
+    out = tui_extend(out, &before_lines);
+    let has_replace: bool = match slot.replace {
+        Option::Some(_) => { true },
+        Option::None => { false }
+    };
+    if has_replace {
+        let winner: TuiClaim = match slot.replace {
+            Option::Some(w) => { w },
+            Option::None => { TuiClaim { placement: tui_lit(""), path: tui_lit(""), text: tui_lit("") } }
+        };
+        let winner_lines: Vec<Str> = tui_winner_lines(winner);
+        out = tui_extend(out, &winner_lines);
+    } else {
+        let prepend_lines: Vec<Str> = tui_lines_of_claims(&slot.prepend);
+        out = tui_extend(out, &prepend_lines);
+        out = tui_extend(out, &children);
+        let append_lines: Vec<Str> = tui_lines_of_claims(&slot.append);
+        out = tui_extend(out, &append_lines);
+    };
+    let after_lines: Vec<Str> = tui_lines_of_claims(&slot.after);
+    out = tui_extend(out, &after_lines);
+    return out;
+}
+
+fn tui_compose_inline(resolved: &TuiResolved, path: Str, children: Vec<Str>) -> Str {
+    let lines: Vec<Str> = tui_compose_lines(resolved, path, children);
+    let out: Str = tui_lit("");
+    let first: bool = true;
+    let i: i64 = 0;
+    while i < len(lines) {
+        if lines[i].len > 0 {
+            if first {
+                out = lines[i];
+                first = false;
+            } else {
+                out = str_cat(str_cat(out, tui_lit("  ")), lines[i]);
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// The mounted slot tree: app and the prompt footer trio
+// mount on both routes, home.footer(.status) on home,
+// session.composer.top / session.panel / sidebar.* in a
+// session (sidebar only while it is rendered).
+fn tui_mounted_paths(home: bool, sidebar: bool) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(tui_lit("app"));
+    out.push(tui_lit("prompt.footer"));
+    out.push(tui_lit("prompt.footer.status"));
+    out.push(tui_lit("prompt.footer.file"));
+    if home {
+        out.push(tui_lit("home.footer"));
+        out.push(tui_lit("home.footer.status"));
+    } else {
+        out.push(tui_lit("session.composer.top"));
+        out.push(tui_lit("session.panel"));
+        if sidebar {
+            out.push(tui_lit("sidebar.content"));
+            out.push(tui_lit("sidebar.footer"));
+        };
+    };
+    return out;
+}
