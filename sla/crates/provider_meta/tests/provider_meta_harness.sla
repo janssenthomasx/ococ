@@ -1,0 +1,2698 @@
+// Provider_meta differential harness: mirrors
+// provider_meta_oracle.ml case for case.
+
+@import "../src/provider_meta.sla"
+
+fn h_lit(s: string) -> Str { return str_from_string(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 92 { out = str_cat(out, h_lit("\\\\")); }
+        else if b == 10 { out = str_cat(out, h_lit("\\n")); }
+        else if b == 13 { out = str_cat(out, h_lit("\\r")); }
+        else if b == 9 { out = str_cat(out, h_lit("\\t")); }
+        else if b < 32 || b > 126 {
+            let hexd: Str = h_lit("0123456789abcdef");
+            out = str_cat(out, h_lit("\\x"));
+            out = str_cat(out, str_sub(hexd, (b >> 4) as u64, 1));
+            out = str_cat(out, str_sub(hexd, (b & 15) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(s, i as u64, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_case(id: Str) {
+    str_println(str_cat(h_lit("case "), id));
+}
+
+fn h_line(s: Str) {
+    str_println(s);
+}
+
+fn h_opt_str(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { str_cat(h_lit("+"), h_esc(s)) },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_opt_i64(v: Option<i64>) -> Str {
+    return match v {
+        Some(n) => { str_cat(h_lit("+"), pm_i64_s(n)) },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_opt_bool(v: Option<bool>) -> Str {
+    return match v {
+        Some(b) => { if b { h_lit("+true") } else { h_lit("+false") } },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_optf(v: PmOptF) -> Str {
+    if v.has { return str_cat(h_lit("+"), fe_g6(v.bits)); };
+    return h_lit("-");
+}
+
+fn h_json(v: &Json) -> Str {
+    return pm_json_to_string(v);
+}
+
+fn h_j(s: string) -> Json {
+    return match pm_sj_parse(h_lit(s)) {
+        Some(v) => { v },
+        None => { Json::Null }
+    };
+}
+
+fn h_error(e: &PmError) -> Str {
+    let out: Str = str_cat(h_lit("error problem="), h_esc(e.problem));
+    out = str_cat(out, str_cat(h_lit(" message="), h_esc(e.message)));
+    out = str_cat(out, str_cat(h_lit(" status="), h_opt_i64(h_status(e))));
+    out = str_cat(out, str_cat(h_lit(" code="), h_opt_str(h_code(e))));
+    out = str_cat(out, str_cat(h_lit(" retry="), h_opt_i64(h_retry(e))));
+    out = str_cat(out, str_cat(h_lit(" body="), h_opt_str(h_body(e))));
+    out = str_cat(out, str_cat(h_lit(" cause="), h_opt_str(h_cause(e))));
+    out = str_cat(out, h_lit(" http=none"));
+    return out;
+}
+
+fn h_status(e: &PmError) -> Option<i64> {
+    if e.has_status { return Some(e.status); };
+    return None;
+}
+
+fn h_code(e: &PmError) -> Option<Str> {
+    if e.has_code { return Some(e.code); };
+    return None;
+}
+
+fn h_retry(e: &PmError) -> Option<i64> {
+    if e.has_retry { return Some(e.retry); };
+    return None;
+}
+
+fn h_body(e: &PmError) -> Option<Str> {
+    if e.has_body { return Some(e.body); };
+    return None;
+}
+
+fn h_cause(e: &PmError) -> Option<Str> {
+    if e.has_cause { return Some(e.cause); };
+    return None;
+}
+
+fn h_res(r: &PmRes) -> Str {
+    if r.kind == 0 { return str_cat(h_lit("ok "), h_json(&r.json)); };
+    if r.kind == 1 { return str_cat(h_lit("failure "), h_esc(r.failure)); };
+    return h_error(&r.error);
+}
+
+fn h_format(f: &PmFormatOpt) -> Str {
+    if !f.has { return h_lit("-"); };
+    if f.fmt.kind == 1 {
+        return str_cat(str_cat(h_lit("lark("), h_esc(f.fmt.text)), str_cat(h_lit(","), str_cat(h_field_opt(f), h_lit(")"))));
+    };
+    if f.fmt.kind == 2 {
+        return str_cat(str_cat(h_lit("regex("), h_esc(f.fmt.text)), str_cat(h_lit(","), str_cat(h_field_opt(f), h_lit(")"))));
+    };
+    return str_cat(h_lit("text("), str_cat(h_field_opt(f), h_lit(")")));
+}
+
+fn h_field_opt(f: &PmFormatOpt) -> Str {
+    if f.fmt.has_field { return str_cat(h_lit("+"), h_esc(f.fmt.field)); };
+    return h_lit("-");
+}
+
+fn h_native_opt(has: bool, native: &Json) -> Str {
+    if has { return str_cat(h_lit("+"), h_json(native)); };
+    return h_lit("-");
+}
+
+fn h_async_opt(has: bool, val: bool) -> Str {
+    if !has { return h_lit("-"); };
+    if val { return h_lit("+true"); };
+    return h_lit("+false");
+}
+
+fn h_tool(t: &PmTool) -> Str {
+    let out: Str = str_cat(h_lit("tool name="), h_esc(t.name));
+    out = str_cat(out, str_cat(h_lit(" desc="), h_esc(t.description)));
+    out = str_cat(out, str_cat(h_lit(" schema="), h_json(&t.input_schema)));
+    out = str_cat(out, str_cat(h_lit(" native="), h_native_opt(t.has_native, &t.native)));
+    out = str_cat(out, str_cat(h_lit(" async="), h_async_opt(t.has_async, t.async_val)));
+    out = str_cat(out, str_cat(h_lit(" freeform="), h_format(&t.freeform)));
+    return out;
+}
+
+fn h_otool_show(t: &PmOpenAiTool) -> Str {
+    let out: Str = str_cat(h_lit("otool name="), h_esc(t.name));
+    out = str_cat(out, str_cat(h_lit(" desc="), h_esc(t.description)));
+    out = str_cat(out, str_cat(h_lit(" schema="), h_json(&t.input_schema)));
+    out = str_cat(out, str_cat(h_lit(" native="), h_native_opt(t.has_native, &t.native)));
+    out = str_cat(out, str_cat(h_lit(" async="), h_async_opt(t.has_async, t.async_val)));
+    out = str_cat(out, str_cat(h_lit(" freeform="), h_format(&t.freeform)));
+    return out;
+}
+
+fn h_usage(u: &PmUsage) -> Str {
+    let out: Str = str_cat(h_lit("usage context="), h_optf(u.context_tokens));
+    out = str_cat(out, str_cat(h_lit(" input="), h_optf(u.input_tokens)));
+    out = str_cat(out, str_cat(h_lit(" output="), h_optf(u.output_tokens)));
+    out = str_cat(out, str_cat(h_lit(" noncached="), h_optf(u.non_cached_input_tokens)));
+    out = str_cat(out, str_cat(h_lit(" cacheread="), h_optf(u.cache_read_tokens)));
+    out = str_cat(out, str_cat(h_lit(" cachewrite="), h_optf(u.cache_write_tokens)));
+    out = str_cat(out, str_cat(h_lit(" reasoning="), h_optf(u.reasoning_tokens)));
+    out = str_cat(out, str_cat(h_lit(" total="), h_optf(u.total_tokens)));
+    out = str_cat(out, h_usage_cost(u));
+    return out;
+}
+
+fn h_usage_cost(u: &PmUsage) -> Str {
+    if u.has_cost {
+        return str_cat(str_cat(h_lit(" cost=+"), fe_g6(u.cost_bits)), str_cat(h_lit(" source=+"), h_esc(u.cost_source)));
+    };
+    return h_lit(" cost=- source=-");
+}
+
+fn h_finish_name(reason: i64) -> Str {
+    if reason == 0 { return h_lit("stop"); };
+    if reason == 1 { return h_lit("length"); };
+    if reason == 2 { return h_lit("tool-calls"); };
+    if reason == 3 { return h_lit("content-filter"); };
+    if reason == 4 { return h_lit("error"); };
+    return h_lit("unknown");
+}
+
+fn h_finish(e: &PmEvent) -> Str {
+    let out: Str = str_cat(h_lit("finish reason="), h_finish_name(e.finish_reason));
+    out = str_cat(out, str_cat(h_lit(" detail="), h_flag_str(e.has_finish_detail, e.finish_detail)));
+    out = str_cat(out, str_cat(h_lit(" raw="), h_flag_str(e.has_finish_raw, e.finish_raw)));
+    return out;
+}
+
+fn h_flag_str(has: bool, s: Str) -> Str {
+    if has { return str_cat(h_lit("+"), h_esc(s)); };
+    return h_lit("-");
+}
+
+fn h_ev_native(e: &PmEvent) -> Str {
+    return h_native_opt(e.has_native, &e.native);
+}
+
+fn h_ev_finish_native(e: &PmEvent) -> Str {
+    return h_native_opt(e.has_finish_native, &e.native);
+}
+
+fn h_ev_usage(e: &PmEvent) -> Str {
+    if e.has_finish_usage { return str_cat(h_lit("+"), h_usage(&e.finish_usage)); };
+    return h_lit("-");
+}
+
+fn h_ev_text_opt(e: &PmEvent) -> Str {
+    return h_flag_str(e.has_text_opt, e.text_opt);
+}
+
+fn h_ev_ns(e: &PmEvent) -> Str {
+    return h_flag_str(e.has_namespace, e.namespace);
+}
+
+fn h_ev_pe(e: &PmEvent) -> Str {
+    return h_async_opt(e.has_provider_executed, e.provider_executed);
+}
+
+fn h_event(e: &PmEvent) -> Str {
+    if e.kind <= 4 { return h_event_a(e); };
+    if e.kind <= 10 { return h_event_b(e); };
+    return h_event_c(e);
+}
+
+fn h_event_a(e: &PmEvent) -> Str {
+    if e.kind == 0 {
+        return str_cat(h_lit("step-start index="), pm_i64_s(e.step_index));
+    };
+    if e.kind == 1 {
+        return h_event_step_finish(e);
+    };
+    if e.kind == 2 {
+        return str_cat(str_cat(h_lit("text-start id="), h_esc(e.id)), str_cat(h_lit(" native="), h_ev_native(e)));
+    };
+    if e.kind == 3 {
+        return h_event_text_delta(e);
+    };
+    return str_cat(str_cat(h_lit("text-end id="), h_esc(e.id)), str_cat(str_cat(h_lit(" text="), h_ev_text_opt(e)), str_cat(h_lit(" native="), h_ev_native(e))));
+}
+
+fn h_event_step_finish(e: &PmEvent) -> Str {
+    let out: Str = str_cat(h_lit("step-finish index="), pm_i64_s(e.step_index));
+    out = str_cat(out, str_cat(h_lit(" "), h_finish(e)));
+    out = str_cat(out, str_cat(h_lit(" usage="), h_ev_usage(e)));
+    out = str_cat(out, str_cat(h_lit(" native="), h_ev_finish_native(e)));
+    return out;
+}
+
+fn h_event_text_delta(e: &PmEvent) -> Str {
+    let out: Str = str_cat(h_lit("text-delta id="), h_esc(e.id));
+    out = str_cat(out, str_cat(h_lit(" text="), h_esc(e.text)));
+    out = str_cat(out, str_cat(h_lit(" native="), h_ev_native(e)));
+    return out;
+}
+
+fn h_event_b(e: &PmEvent) -> Str {
+    if e.kind == 5 {
+        return str_cat(str_cat(h_lit("reasoning-start id="), h_esc(e.id)), str_cat(h_lit(" native="), h_ev_native(e)));
+    };
+    if e.kind == 6 {
+        return h_event_reasoning_delta(e);
+    };
+    if e.kind == 7 {
+        return h_event_reasoning_end(e);
+    };
+    if e.kind == 8 {
+        return h_event_tool_start(e);
+    };
+    if e.kind == 9 {
+        return h_event_tool_delta(e);
+    };
+    return h_event_tool_end(e);
+}
+
+fn h_event_reasoning_delta(e: &PmEvent) -> Str {
+    let out: Str = str_cat(h_lit("reasoning-delta id="), h_esc(e.id));
+    out = str_cat(out, str_cat(h_lit(" text="), h_esc(e.text)));
+    out = str_cat(out, str_cat(h_lit(" native="), h_ev_native(e)));
+    return out;
+}
+
+fn h_event_reasoning_end(e: &PmEvent) -> Str {
+    let out: Str = str_cat(h_lit("reasoning-end id="), h_esc(e.id));
+    out = str_cat(out, str_cat(h_lit(" text="), h_ev_text_opt(e)));
+    out = str_cat(out, str_cat(h_lit(" native="), h_ev_native(e)));
+    return out;
+}
+
+fn h_event_tool_start(e: &PmEvent) -> Str {
+    let out: Str = str_cat(h_lit("tool-input-start id="), h_esc(e.id));
+    out = str_cat(out, str_cat(h_lit(" name="), h_esc(e.tool_name)));
+    out = str_cat(out, str_cat(h_lit(" ns="), h_ev_ns(e)));
+    out = str_cat(out, str_cat(h_lit(" pe="), h_ev_pe(e)));
+    out = str_cat(out, str_cat(h_lit(" native="), h_ev_native(e)));
+    return out;
+}
+
+fn h_event_tool_delta(e: &PmEvent) -> Str {
+    let out: Str = str_cat(h_lit("tool-input-delta id="), h_esc(e.id));
+    out = str_cat(out, str_cat(h_lit(" name="), h_esc(e.tool_name)));
+    out = str_cat(out, str_cat(h_lit(" ns="), h_ev_ns(e)));
+    out = str_cat(out, str_cat(h_lit(" text="), h_esc(e.text)));
+    return out;
+}
+
+fn h_event_tool_end(e: &PmEvent) -> Str {
+    let out: Str = str_cat(h_lit("tool-input-end id="), h_esc(e.id));
+    out = str_cat(out, str_cat(h_lit(" name="), h_esc(e.tool_name)));
+    out = str_cat(out, str_cat(h_lit(" ns="), h_ev_ns(e)));
+    out = str_cat(out, str_cat(h_lit(" native="), h_ev_native(e)));
+    return out;
+}
+
+fn h_event_c(e: &PmEvent) -> Str {
+    if e.kind == 11 { return h_event_tool_call(e); };
+    if e.kind == 12 { return h_event_tool_error(e); };
+    if e.kind == 13 { return h_event_tool_result(e); };
+    if e.kind == 14 { return h_event_compaction(e); };
+    if e.kind == 15 { return h_event_finish(e); };
+    if e.kind == 16 { return h_event_progress(e); };
+    return str_cat(h_lit("raw "), h_json(&e.input));
+}
+
+fn h_event_tool_call(e: &PmEvent) -> Str {
+    let out: Str = str_cat(h_lit("tool-call id="), h_esc(e.id));
+    out = str_cat(out, str_cat(h_lit(" name="), h_esc(e.tool_name)));
+    out = str_cat(out, str_cat(h_lit(" ns="), h_ev_ns(e)));
+    out = str_cat(out, str_cat(h_lit(" input="), h_json(&e.input)));
+    out = str_cat(out, str_cat(h_lit(" pe="), h_ev_pe(e)));
+    out = str_cat(out, str_cat(h_lit(" native="), h_ev_native(e)));
+    return out;
+}
+
+fn h_event_tool_error(e: &PmEvent) -> Str {
+    let out: Str = str_cat(h_lit("tool-input-error id="), h_esc(e.id));
+    out = str_cat(out, str_cat(h_lit(" name="), h_esc(e.tool_name)));
+    out = str_cat(out, str_cat(h_lit(" ns="), h_ev_ns(e)));
+    out = str_cat(out, str_cat(h_lit(" raw="), h_esc(e.text)));
+    return out;
+}
+
+fn h_event_tool_result(e: &PmEvent) -> Str {
+    let out: Str = str_cat(h_lit("tool-result id="), h_esc(e.id));
+    out = str_cat(out, str_cat(h_lit(" name="), h_esc(e.tool_name)));
+    out = str_cat(out, str_cat(h_lit(" ns="), h_ev_ns(e)));
+    out = str_cat(out, str_cat(h_lit(" result="), h_json(&e.input)));
+    out = str_cat(out, str_cat(h_lit(" pe="), h_ev_pe(e)));
+    out = str_cat(out, str_cat(h_lit(" native="), h_ev_native(e)));
+    out = str_cat(out, h_lit(" metadata=-"));
+    return out;
+}
+
+fn h_event_compaction(e: &PmEvent) -> Str {
+    let out: Str = str_cat(h_lit("compaction provider="), h_esc(e.compaction_provider));
+    out = str_cat(out, str_cat(h_lit(" id="), h_flag_str(e.has_compaction_id, e.compaction_id)));
+    out = str_cat(out, str_cat(h_lit(" repr="), h_compaction_repr(e)));
+    return out;
+}
+
+fn h_compaction_repr(e: &PmEvent) -> Str {
+    if e.compaction_repr == 0 {
+        return str_cat(h_lit("encrypted:"), h_esc(e.compaction_text));
+    };
+    return str_cat(h_lit("summary:"), h_flag_str(e.has_compaction_text, e.compaction_text));
+}
+
+fn h_event_finish(e: &PmEvent) -> Str {
+    let out: Str = str_cat(h_lit("finish-event "), h_finish(e));
+    out = str_cat(out, str_cat(h_lit(" usage="), h_ev_usage(e)));
+    out = str_cat(out, str_cat(h_lit(" native="), h_ev_finish_native(e)));
+    return out;
+}
+
+fn h_event_progress(e: &PmEvent) -> Str {
+    return str_cat(str_cat(h_lit("tool-progress id="), h_esc(e.id)), str_cat(h_lit(" metadata="), h_json(&e.input)));
+}
+
+fn h_step_print(step: &PmStepResult) {
+    if !step.ok {
+        h_line(h_error(&step.error));
+        return;
+    };
+    let i: i64 = 0;
+    while i < len(step.events) {
+        h_line(h_event(&step.events[i]));
+        i = i + 1;
+    }
+}
+
+// --- builders ---
+
+fn h_schema_weather() -> Json {
+    return h_j("{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false}");
+}
+
+fn h_otool(name: Str, desc: Str, schema: Json) -> PmOpenAiTool {
+    return PmOpenAiTool {
+        name: name, description: desc, input_schema: schema,
+        has_async: false, async_val: false,
+        has_native: false, native: Json::Null,
+        freeform: pm_format_none()
+    };
+}
+
+fn h_otool_weather() -> PmOpenAiTool {
+    return h_otool(h_lit("get_weather"), h_lit("Get weather"), h_schema_weather());
+}
+
+fn h_tool_weather() -> PmTool {
+    let o: PmOpenAiTool = h_otool_weather();
+    return pm_function_tool(&o);
+}
+
+fn h_schema_patch() -> Json {
+    return h_j("{\"type\":\"object\",\"properties\":{\"patch\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"}},\"required\":[\"patch\"]}");
+}
+
+fn h_format_lark(grammar: Str, field: Str) -> PmFormatOpt {
+    return PmFormatOpt {
+        has: true,
+        fmt: PmFormat { kind: 1, text: grammar, has_field: true, field: field }
+    };
+}
+
+fn h_otool_patch() -> PmOpenAiTool {
+    let t: PmOpenAiTool = h_otool(h_lit("apply_patch"), h_lit("Apply patch"), h_schema_patch());
+    t.freeform = h_format_lark(h_lit("start: /.+/"), h_lit("patch"));
+    return t;
+}
+
+fn h_tool_patch() -> PmTool {
+    let o: PmOpenAiTool = h_otool_patch();
+    return pm_function_tool(&o);
+}
+
+fn h_b(v: &Vec<u8>, n: i64) {
+    v.push(n as u8);
+}
+
+fn h_png_bytes() -> Str {
+    let v: Vec<u8> = Vec::new();
+    h_b(&v, 137); h_b(&v, 80); h_b(&v, 78); h_b(&v, 71);
+    h_b(&v, 13); h_b(&v, 10); h_b(&v, 26); h_b(&v, 10);
+    h_b(&v, 0); h_b(&v, 0); h_b(&v, 0); h_b(&v, 13);
+    h_b(&v, 73); h_b(&v, 72); h_b(&v, 68); h_b(&v, 82);
+    h_b(&v, 0); h_b(&v, 0); h_b(&v, 0); h_b(&v, 1);
+    return str_from_vec(v);
+}
+
+fn h_call(id: Str, name: Str, input: Json) -> PmToolCall {
+    return PmToolCall { id: id, name: name, input: input, native: Json::Null };
+}
+
+fn h_call_native(id: Str, name: Str, input: Json, native: Json) -> PmToolCall {
+    return PmToolCall { id: id, name: name, input: input, native: native };
+}
+
+fn h_call_part(id: Str, name: Str, input: Json) -> PmPart {
+    let c: PmToolCall = h_call(id, name, input);
+    return pm_part_tool_call(&c);
+}
+
+fn h_call_part_native(id: Str, name: Str, input: Json, native: Json) -> PmPart {
+    let c: PmToolCall = h_call_native(id, name, input, native);
+    return pm_part_tool_call(&c);
+}
+
+fn h_m_text(kind: i64, text: Str) -> PmMessage {
+    let m: PmMessage = pm_message_new(kind);
+    m.text = text;
+    return m;
+}
+
+fn h_m_parts(kind: i64, parts: Vec<PmPart>) -> PmMessage {
+    let m: PmMessage = pm_message_new(kind);
+    m.parts = parts;
+    return m;
+}
+
+fn h_m_asst(text: Str, reasoning: Option<Str>) -> PmMessage {
+    let m: PmMessage = pm_message_new(4);
+    m.text = text;
+    match reasoning {
+        Some(r) => { m.flags = pm_flag_set(m.flags, 1); m.reasoning = r; },
+        None => { }
+    };
+    return m;
+}
+
+fn h_m_asst_parts(text: Str, reasoning: Option<Str>, parts: Vec<PmPart>) -> PmMessage {
+    let m: PmMessage = h_m_asst(text, reasoning);
+    m.parts = parts;
+    return m;
+}
+
+fn h_m_tool_result(id: Str, content: Str) -> PmMessage {
+    let m: PmMessage = pm_message_new(5);
+    m.id = id;
+    m.text = content;
+    return m;
+}
+
+fn h_m_tool_result_content(id: Str, parts: Vec<PmPart>) -> PmMessage {
+    let m: PmMessage = pm_message_new(6);
+    m.id = id;
+    m.parts = parts;
+    return m;
+}
+
+fn h_m_compaction(provider: Str, id: Option<Str>, encrypted: Option<Str>, text: Option<Str>) -> PmMessage {
+    let m: PmMessage = pm_message_new(8);
+    m.provider = provider;
+    match id {
+        Some(v) => { m.flags = pm_flag_set(m.flags, 2); m.id = v; },
+        None => { }
+    };
+    match encrypted {
+        Some(v) => { m.flags = pm_flag_set(m.flags, 4); m.encrypted = v; },
+        None => { }
+    };
+    match text {
+        Some(v) => { m.flags = pm_flag_set(m.flags, 8); m.text = v; },
+        None => { }
+    };
+    return m;
+}
+
+fn h_m_effort(effort: Option<Str>) -> PmMessage {
+    let m: PmMessage = pm_message_new(9);
+    match effort {
+        Some(v) => { m.flags = pm_flag_set(m.flags, 16); m.reasoning = v; },
+        None => { }
+    };
+    return m;
+}
+
+fn h_msgs_push(v: &Vec<PmMessage>, a: &PmMessage) {
+    pm_message_push_clone(v, a);
+}
+
+fn h_msgs1(a: PmMessage) -> Vec<PmMessage> {
+    let v: Vec<PmMessage> = Vec::new();
+    h_msgs_push(&v, &a);
+    return v;
+}
+
+fn h_msgs2(a: PmMessage, b: PmMessage) -> Vec<PmMessage> {
+    let v: Vec<PmMessage> = h_msgs1(a);
+    h_msgs_push(&v, &b);
+    return v;
+}
+
+fn h_parts_push(v: &Vec<PmPart>, a: &PmPart) {
+    v.push(pm_part_clone(a));
+}
+
+fn h_parts1(a: PmPart) -> Vec<PmPart> {
+    let v: Vec<PmPart> = Vec::new();
+    h_parts_push(&v, &a);
+    return v;
+}
+
+fn h_parts2(a: PmPart, b: PmPart) -> Vec<PmPart> {
+    let v: Vec<PmPart> = h_parts1(a);
+    h_parts_push(&v, &b);
+    return v;
+}
+
+fn h_resp_req(messages: Vec<PmMessage>) -> PmRespRequest {
+    let req: PmRespRequest = pm_resp_default_request(h_lit("openai"), h_lit("meta-model"));
+    let i: i64 = 0;
+    while i < len(messages) {
+        pm_resp_push_message(&req, &messages[i]);
+        i = i + 1;
+    }
+    return req;
+}
+
+fn h_resp_body(req: &PmRespRequest, tools: &Vec<PmTool>, oa: &PmRespOptsA, ob: &PmRespOptsB, options: &PmRespOptions) {
+    let r: PmRes = pm_responses_body(req, tools, oa, ob, options);
+    h_line(h_res(&r));
+}
+
+fn h_resp_defaults(id: Str, req: PmRespRequest, tools: &Vec<PmTool>) {
+    h_case(id);
+    let oa: PmRespOptsA = pm_resp_opts_a_default();
+    let ob: PmRespOptsB = pm_resp_opts_b_for_provider(h_lit("openai"));
+    let options: PmRespOptions = pm_resp_default_options();
+    h_resp_body(&req, tools, &oa, &ob, &options);
+}
+
+fn h_tools0() -> Vec<PmTool> {
+    return Vec::new();
+}
+
+fn h_tool_clone(t: &PmTool) -> PmTool {
+    let out: PmTool = PmTool {
+        name: t.name, description: t.description,
+        input_schema: pm_json_clone(&t.input_schema),
+        has_native: t.has_native, native: Json::Null,
+        has_async: t.has_async, async_val: t.async_val,
+        freeform: pm_format_none()
+    };
+    h_tool_clone_fill(&out, t);
+    return out;
+}
+
+fn h_tool_clone_fill(out: &PmTool, t: &PmTool) {
+    out.native = pm_json_clone(&t.native);
+    out.freeform = pm_format_opt_clone(&t.freeform);
+}
+
+fn h_tools_push(v: &Vec<PmTool>, t: &PmTool) {
+    v.push(h_tool_clone(t));
+}
+
+fn h_tools1(t: PmTool) -> Vec<PmTool> {
+    let v: Vec<PmTool> = Vec::new();
+    h_tools_push(&v, &t);
+    return v;
+}
+
+fn h_chat_req(messages: Vec<PmMessage>) -> PmChatRequest {
+    let req: PmChatRequest = pm_chat_default_request(h_lit("openai"), h_lit("meta-model"));
+    let i: i64 = 0;
+    while i < len(messages) {
+        pm_chat_push_message(&req, &messages[i]);
+        i = i + 1;
+    }
+    return req;
+}
+
+fn h_chat_body(req: &PmChatRequest, tools: &Vec<PmOpenAiTool>, oa: &PmChatOptsA, ob: &PmChatOptsB, oc: &PmChatOptsC) {
+    let r: PmRes = pm_chat_body(req, tools, oa, ob, oc);
+    h_line(h_res(&r));
+}
+
+fn h_chat_defaults(id: Str, req: PmChatRequest, tools: &Vec<PmOpenAiTool>) {
+    h_case(id);
+    let oa: PmChatOptsA = pm_chat_opts_a_default();
+    let ob: PmChatOptsB = pm_chat_opts_b_default();
+    let oc: PmChatOptsC = pm_chat_opts_c_default();
+    h_chat_body(&req, tools, &oa, &ob, &oc);
+}
+
+fn h_otools0() -> Vec<PmOpenAiTool> {
+    return Vec::new();
+}
+
+fn h_otools_push(v: &Vec<PmOpenAiTool>, t: &PmOpenAiTool) {
+    v.push(pm_openai_tool_clone(t));
+}
+
+fn h_otools1(t: PmOpenAiTool) -> Vec<PmOpenAiTool> {
+    let v: Vec<PmOpenAiTool> = Vec::new();
+    h_otools_push(&v, &t);
+    return v;
+}
+
+fn h_a_text(kind: i64, text: Str) -> PmAnthMessage {
+    let m: PmAnthMessage = pm_anth_message_new(kind);
+    m.text = text;
+    return m;
+}
+
+fn h_a_parts(kind: i64, parts: Vec<PmPart>) -> PmAnthMessage {
+    let m: PmAnthMessage = pm_anth_message_new(kind);
+    m.parts = parts;
+    return m;
+}
+
+fn h_a_asst(text: Str, thinking: Option<Str>, signature: Option<Str>, parts: Vec<PmPart>) -> PmAnthMessage {
+    let m: PmAnthMessage = pm_anth_message_new(4);
+    m.text = text;
+    match thinking {
+        Some(v) => { m.flags = pm_flag_set(m.flags, 1); m.thinking = v; },
+        None => { }
+    };
+    match signature {
+        Some(v) => { m.flags = pm_flag_set(m.flags, 2); m.signature = v; },
+        None => { }
+    };
+    m.parts = parts;
+    return m;
+}
+
+fn h_a_tool_result(id: Str, content: Str, is_error: bool) -> PmAnthMessage {
+    let m: PmAnthMessage = pm_anth_message_new(5);
+    m.id = id;
+    m.content = content;
+    if is_error { m.flags = pm_flag_set(m.flags, 4); };
+    return m;
+}
+
+fn h_a_tool_result_content(id: Str, parts: Vec<PmPart>, is_error: bool) -> PmAnthMessage {
+    let m: PmAnthMessage = pm_anth_message_new(6);
+    m.id = id;
+    m.parts = parts;
+    if is_error { m.flags = pm_flag_set(m.flags, 4); };
+    return m;
+}
+
+fn h_a_tools_update(text: Option<Str>) -> PmAnthMessage {
+    let m: PmAnthMessage = pm_anth_message_new(1);
+    match text {
+        Some(v) => { m.flags = pm_flag_set(m.flags, 8); m.update_text = v; },
+        None => { }
+    };
+    return m;
+}
+
+fn h_a_compaction(provider: Str, text: Option<Str>) -> PmAnthMessage {
+    let m: PmAnthMessage = pm_anth_message_new(9);
+    m.provider = provider;
+    match text {
+        Some(v) => { m.flags = pm_flag_set(m.flags, 16); m.text = v; },
+        None => { }
+    };
+    return m;
+}
+
+fn h_a_effort(effort: Option<Str>) -> PmAnthMessage {
+    let m: PmAnthMessage = pm_anth_message_new(10);
+    match effort {
+        Some(v) => { m.flags = pm_flag_set(m.flags, 32); m.update_text = v; },
+        None => { }
+    };
+    return m;
+}
+
+fn h_amsgs_push(v: &Vec<PmAnthMessage>, a: &PmAnthMessage) {
+    pm_anth_message_push_clone(v, a);
+}
+
+fn h_amsgs1(a: PmAnthMessage) -> Vec<PmAnthMessage> {
+    let v: Vec<PmAnthMessage> = Vec::new();
+    h_amsgs_push(&v, &a);
+    return v;
+}
+
+fn h_amsgs2(a: PmAnthMessage, b: PmAnthMessage) -> Vec<PmAnthMessage> {
+    let v: Vec<PmAnthMessage> = h_amsgs1(a);
+    h_amsgs_push(&v, &b);
+    return v;
+}
+
+fn h_extras_push(v: &Vec<PmAnthExtra>) {
+    v.push(pm_anth_extra_new());
+}
+
+fn h_extras_fill(v: &Vec<PmAnthExtra>, n: i64) {
+    let i: i64 = 0;
+    while i < n {
+        h_extras_push(v);
+        i = i + 1;
+    }
+}
+
+fn h_extras(n: i64) -> Vec<PmAnthExtra> {
+    let v: Vec<PmAnthExtra> = Vec::new();
+    h_extras_fill(&v, n);
+    return v;
+}
+
+fn h_anth_req(messages: Vec<PmAnthMessage>) -> PmAnthRequest {
+    let req: PmAnthRequest = pm_anth_default_request(h_lit("anthropic"), h_lit("meta-model"));
+    let i: i64 = 0;
+    while i < len(messages) {
+        pm_anth_push_message(&req, &messages[i]);
+        i = i + 1;
+    }
+    return req;
+}
+
+fn h_anth_body(effort: Option<Str>, req: &PmAnthRequest, tools: &Vec<PmTool>, oa: &PmAnthOptsA, ob: &PmAnthOptsB, oc: &PmAnthOptsC, extras: Vec<PmAnthExtra>) {
+    let r: PmRes = pm_messages_body(effort, req, tools, oa, ob, oc, &extras);
+    h_line(h_res(&r));
+}
+
+fn h_anth_defaults(id: Str, req: PmAnthRequest, tools: &Vec<PmTool>, extras: Vec<PmAnthExtra>) {
+    h_case(id);
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    let oc: PmAnthOptsC = pm_anth_opts_c_default();
+    h_anth_body(None, &req, tools, &oa, &ob, &oc, extras);
+}
+
+fn h_policy_object(ttl: Option<Str>) -> PmPolicy {
+    let p: PmPolicy = pm_policy_absent();
+    p.kind = 3;
+    match ttl {
+        Some(v) => { p.has_ttl = true; p.ttl = v; },
+        None => { }
+    };
+    return p;
+}
+
+fn h_policy_kind(kind: i64) -> PmPolicy {
+    let p: PmPolicy = pm_policy_absent();
+    p.kind = kind;
+    return p;
+}
+
+fn h_manual_msg(msg: i64, part: i64, ttl: Option<Str>) -> PmManual {
+    let m: PmManual = pm_manual_empty();
+    let hint: PmHint = PmHint { has_ttl: false, ttl: str_empty() };
+    match ttl {
+        Some(v) => { hint.has_ttl = true; hint.ttl = v; },
+        None => { }
+    };
+    m.message_hints.push(PmHintAtMsg { msg: msg, part: part, hint: hint });
+    return m;
+}
+
+fn h_strs1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_strs2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = h_strs1(a);
+    v.push(b);
+    return v;
+}
+
+fn h_payloads1(a: Str) -> Vec<Str> {
+    return h_strs1(a);
+}
+
+fn h_run_meta(mint: &i64, payloads: Vec<Str>, include_raw: bool, customs: Vec<PmCustomEntry>) {
+    let parser: PmMetaParser = pm_meta_parser_new(mint, customs, include_raw);
+    let stop: bool = false;
+    let i: i64 = 0;
+    while i < len(payloads) {
+        if !stop {
+            let step: PmStepResult = pm_meta_step(&parser, payloads[i]);
+            h_step_print(&step);
+            if !step.ok { stop = true; };
+        };
+        i = i + 1;
+    }
+    mint = parser.inner.mint_counter;
+}
+
+fn h_run_meta_sse(mint: &i64, body: Str, include_raw: bool, customs: Vec<PmCustomEntry>) {
+    let parser: PmMetaParser = pm_meta_parser_new(mint, customs, include_raw);
+    let step: PmStepResult = pm_meta_parse_sse(&parser, body);
+    h_step_print(&step);
+    mint = parser.inner.mint_counter;
+}
+
+fn h_run_anth(payloads: Vec<Str>) {
+    let parser: PmAnthropicParser = pm_anth_parser_new(h_lit("meta"), false);
+    let stop: bool = false;
+    let i: i64 = 0;
+    while i < len(payloads) {
+        if !stop {
+            let step: PmStepResult = pm_anth_step(&parser, payloads[i]);
+            h_step_print(&step);
+            if !step.ok { stop = true; };
+        };
+        i = i + 1;
+    }
+    if pm_anth_messages_finished(&parser) {
+        h_line(h_lit("finished true"));
+    } else {
+        h_line(h_lit("finished false"));
+    };
+}
+
+fn h_run_anth_sse(body: Str, include_raw: bool) {
+    let parser: PmAnthropicParser = pm_anth_parser_new(h_lit("meta"), include_raw);
+    let step: PmStepResult = pm_anth_parse_sse(&parser, body);
+    h_step_print(&step);
+}
+
+fn h_customs_patch() -> Vec<PmCustomEntry> {
+    let tools: Vec<PmOpenAiTool> = h_otools1(h_otool_patch());
+    let formats: Vec<Str> = h_strs1(h_lit("lark"));
+    return pm_custom_tools(&tools, &formats);
+}
+
+fn h_custom_of(customs: &Vec<PmCustomEntry>, name: Str) -> Option<PmCustom> {
+    return pm_custom_assoc(customs, name);
+}
+
+// --- A: constants ---
+
+fn h_cases_a() {
+    h_case(h_lit("A01"));
+    h_line(str_cat(h_lit("provider_id "), h_esc(pm_provider_id())));
+    h_line(str_cat(h_lit("default_base_url "), h_esc(pm_default_base_url())));
+    h_line(str_cat(h_lit("env_var "), h_esc(pm_env_var())));
+    h_line(str_cat(h_lit("metadata_key "), h_esc(pm_metadata_key())));
+    h_line(str_cat(h_lit("responses_adapter "), h_esc(pm_responses_adapter())));
+    h_line(str_cat(h_lit("responses_name "), h_esc(pm_responses_name())));
+    h_line(str_cat(h_lit("responses_path "), h_esc(pm_responses_path())));
+    h_line(str_cat(h_lit("responses_transport "), h_esc(pm_responses_transport())));
+    h_line(str_cat(h_lit("messages_adapter "), h_esc(pm_messages_adapter())));
+    h_line(str_cat(h_lit("messages_path "), h_esc(pm_messages_path())));
+    h_line(str_cat(h_lit("chat_adapter "), h_esc(pm_chat_adapter())));
+    h_line(str_cat(h_lit("chat_path "), h_esc(pm_chat_path())));
+    h_line(str_cat(h_lit("chat_max_tokens_field "), h_esc(pm_meta_chat_max_tokens_field())));
+}
+
+// --- B: function_tool / openai_tool ---
+
+fn h_cases_b() {
+    h_case(h_lit("B01"));
+    let o: PmOpenAiTool = h_otool_weather();
+    let ft1: PmTool = pm_function_tool(&o);
+    h_line(h_tool(&ft1));
+    h_cases_b2();
+}
+
+fn h_cases_b2() {
+    h_case(h_lit("B02"));
+    let t: PmOpenAiTool = h_otool(h_lit("search"), h_lit("Search"), h_schema_weather());
+    t.has_native = true;
+    t.native = h_j("{\"meta\":{\"type\":\"web_search\"},\"other\":1}");
+    let ft2: PmTool = pm_function_tool(&t);
+    h_line(h_tool(&ft2));
+    h_case(h_lit("B03"));
+    let t3: PmOpenAiTool = h_otool(h_lit("x"), h_lit("X"), h_schema_weather());
+    t3.has_native = true;
+    t3.native = Json::Text(h_lit("nope"));
+    let ft3: PmTool = pm_function_tool(&t3);
+    h_line(h_tool(&ft3));
+    h_case(h_lit("B04"));
+    let t4: PmOpenAiTool = h_otool(h_lit("x"), h_lit("X"), h_schema_weather());
+    t4.has_native = true;
+    t4.native = h_j("{\"openai\":{\"type\":\"web_search\"}}");
+    let ft4: PmTool = pm_function_tool(&t4);
+    h_line(h_tool(&ft4));
+    h_cases_b3();
+}
+
+fn h_cases_b3() {
+    h_case(h_lit("B05"));
+    let t: PmOpenAiTool = h_otool(h_lit("edit"), h_lit("Edit"), h_schema_weather());
+    t.has_async = true;
+    t.async_val = true;
+    t.freeform = pm_format_text(Some(h_lit("input")));
+    let ft5: PmTool = pm_function_tool(&t);
+    h_line(h_tool(&ft5));
+    h_case(h_lit("B06"));
+    let t6: PmOpenAiTool = h_otool(h_lit("patch"), h_lit("Patch"), h_schema_weather());
+    t6.freeform = h_format_lark(h_lit("start: WORD+"), h_lit("patch"));
+    let ft6: PmTool = pm_function_tool(&t6);
+    h_line(h_tool(&ft6));
+    h_case(h_lit("B07"));
+    let w: PmTool = h_tool_weather();
+    let ot: PmOpenAiTool = pm_openai_tool(&w);
+    h_line(h_otool_show(&ot));
+    h_case(h_lit("B08"));
+    let schema: Json = pm_empty_input_schema();
+    h_line(h_json(&schema));
+}
+
+// --- C: hosted tool definitions ---
+
+fn h_location_none() -> PmUserLocation {
+    return PmUserLocation { has: false, city: None, region: None, country: None, timezone: None };
+}
+
+fn h_cases_c() {
+    h_case(h_lit("C01"));
+    let loc: PmUserLocation = h_location_none();
+    let wst: PmTool = pm_web_search(None, &loc);
+    h_line(h_tool(&wst));
+    h_case(h_lit("C02"));
+    let wst2: PmTool = pm_web_search(Some(h_lit("high")), &loc);
+    h_line(h_tool(&wst2));
+    h_case(h_lit("C03"));
+    let loc3: PmUserLocation = PmUserLocation {
+        has: true, city: Some(h_lit("San Francisco")), region: Some(h_lit("CA")),
+        country: Some(h_lit("US")), timezone: Some(h_lit("America/Los_Angeles"))
+    };
+    let wst3: PmTool = pm_web_search(None, &loc3);
+    h_line(h_tool(&wst3));
+    h_case(h_lit("C04"));
+    let loc4: PmUserLocation = PmUserLocation {
+        has: true, city: Some(h_lit("Berlin")), region: None, country: None, timezone: None
+    };
+    let wst4: PmTool = pm_web_search(None, &loc4);
+    h_line(h_tool(&wst4));
+    h_cases_c2();
+}
+
+fn h_cases_c2() {
+    h_case(h_lit("C05"));
+    let igt: PmTool = pm_image_generation(None, None, None, None, None, None);
+    h_line(h_tool(&igt));
+    h_case(h_lit("C06"));
+    let igt2: PmTool = pm_image_generation(Some(h_lit("1024x1024")), Some(h_lit("png")), Some(h_lit("high")), Some(true), Some(false), Some(true));
+    h_line(h_tool(&igt2));
+}
+
+// --- D: validate_native ---
+
+fn h_validate_case(id: Str, native: Json) {
+    h_case(id);
+    let r: PmRes = pm_validate_native(&native);
+    h_line(h_res(&r));
+}
+
+fn h_cases_d() {
+    h_validate_case(h_lit("D01"), h_j("{\"type\":\"web_search\"}"));
+    h_validate_case(h_lit("D02"), h_j("{\"type\":\"web_search\",\"search_context_size\":\"low\",\"user_location\":{\"type\":\"approximate\",\"city\":\"SF\",\"region\":\"CA\",\"country\":\"US\",\"timezone\":\"UTC\"}}"));
+    h_validate_case(h_lit("D03"), h_j("{\"type\":\"web_search\",\"search_context_size\":3}"));
+    h_validate_case(h_lit("D04"), h_j("{\"type\":\"web_search\",\"user_location\":{\"type\":\"exact\",\"city\":\"SF\"}}"));
+    h_validate_case(h_lit("D05"), h_j("{\"type\":\"web_search\",\"user_location\":{\"type\":\"approximate\",\"city\":5}}"));
+    h_validate_case(h_lit("D06"), h_j("{\"type\":\"web_search\",\"user_location\":\"SF\"}"));
+    h_cases_d2();
+}
+
+fn h_cases_d2() {
+    h_validate_case(h_lit("D07"), h_j("{\"type\":\"image_generation\",\"size\":\"512x512\",\"output_format\":\"jpeg\",\"reasoning_strength\":\"low\",\"enable_image_search\":true,\"enable_web_search\":false,\"enable_shell\":true}"));
+    h_validate_case(h_lit("D08"), h_j("{\"type\":\"image_generation\",\"size\":512}"));
+    h_validate_case(h_lit("D09"), h_j("{\"type\":\"image_generation\",\"enable_shell\":\"yes\"}"));
+    h_validate_case(h_lit("D10"), h_j("{\"type\":\"code_interpreter\"}"));
+    h_validate_case(h_lit("D11"), h_j("{\"size\":\"512x512\"}"));
+    h_validate_case(h_lit("D12"), Json::Text(h_lit("web_search")));
+}
+
+// --- E: lower_responses_tool ---
+
+fn h_lower_case(id: Str, custom: Option<PmCustom>, tool: &PmTool) {
+    h_case(id);
+    let r: PmRes = pm_lower_responses_tool(custom, tool);
+    h_line(h_res(&r));
+}
+
+fn h_cases_e() {
+    let w: PmTool = h_tool_weather();
+    h_lower_case(h_lit("E01"), None, &w);
+    h_case(h_lit("E02"));
+    let o: PmOpenAiTool = h_otool(h_lit("slow"), h_lit("Slow"), h_schema_weather());
+    o.has_async = true;
+    o.async_val = true;
+    let t: PmTool = pm_function_tool(&o);
+    let r: PmRes = pm_lower_responses_tool(None, &t);
+    h_line(h_res(&r));
+    h_cases_e2();
+}
+
+fn h_cases_e2() {
+    let customs: Vec<PmCustomEntry> = h_customs_patch();
+    let p: PmTool = h_tool_patch();
+    h_lower_case(h_lit("E03"), h_custom_of(&customs, h_lit("apply_patch")), &p);
+    h_case(h_lit("E04"));
+    let o: PmOpenAiTool = h_otool(h_lit("run_code"), h_lit("Run"), h_schema_weather());
+    o.freeform = pm_format_text(Some(h_lit("code")));
+    let tools: Vec<PmOpenAiTool> = h_otools1(o);
+    let formats: Vec<Str> = h_strs1(h_lit("text"));
+    let customs4: Vec<PmCustomEntry> = pm_custom_tools(&tools, &formats);
+    let o2: PmOpenAiTool = h_otool(h_lit("run_code"), h_lit("Run"), h_schema_weather());
+    o2.freeform = pm_format_text(Some(h_lit("code")));
+    let t4: PmTool = pm_function_tool(&o2);
+    let r4: PmRes = pm_lower_responses_tool(h_custom_of(&customs4, h_lit("run_code")), &t4);
+    h_line(h_res(&r4));
+    h_cases_e3();
+}
+
+fn h_cases_e3() {
+    h_case(h_lit("E05"));
+    let loc: PmUserLocation = h_location_none();
+    let ws: PmTool = pm_web_search(None, &loc);
+    let r: PmRes = pm_lower_responses_tool(None, &ws);
+    h_line(h_res(&r));
+    h_case(h_lit("E06"));
+    let t6: PmTool = h_tool_weather();
+    t6.has_native = true;
+    t6.native = h_j("{\"type\":\"image_generation\",\"size\":3}");
+    let r6: PmRes = pm_lower_responses_tool(None, &t6);
+    h_line(h_res(&r6));
+    h_case(h_lit("E07"));
+    let t7: PmTool = h_tool_weather();
+    t7.has_native = true;
+    t7.native = h_j("{\"type\":\"mystery\"}");
+    let r7: PmRes = pm_lower_responses_tool(None, &t7);
+    h_line(h_res(&r7));
+    let p: PmTool = h_tool_patch();
+    h_lower_case(h_lit("E08"), None, &p);
+}
+
+// --- F: responses_body ---
+
+fn h_user(text: Str) -> PmMessage {
+    return h_m_text(2, text);
+}
+
+fn h_cases_f1() {
+    let tools0: Vec<PmTool> = h_tools0();
+    h_resp_defaults(h_lit("F01"), h_resp_req(h_msgs1(h_user(h_lit("hi")))), &tools0);
+    h_case(h_lit("F02"));
+    let req2: PmRespRequest = h_resp_req(h_msgs1(h_user(h_lit("hi"))));
+    let oa2: PmRespOptsA = pm_resp_opts_a_default();
+    let ob2: PmRespOptsB = pm_resp_opts_b_for_provider(h_lit("openai"));
+    let opt2: PmRespOptions = pm_resp_default_options();
+    opt2.store = Some(true);
+    opt2.has_include = true;
+    h_resp_body(&req2, &tools0, &oa2, &ob2, &opt2);
+    h_case(h_lit("F03"));
+    let req3: PmRespRequest = h_resp_req(h_msgs1(h_user(h_lit("hi"))));
+    let oa3: PmRespOptsA = pm_resp_opts_a_default();
+    let ob3: PmRespOptsB = pm_resp_opts_b_for_provider(h_lit("openai"));
+    let opt3: PmRespOptions = pm_resp_default_options();
+    opt3.has_include = true;
+    opt3.include.push(h_lit("reasoning.encrypted_content"));
+    opt3.include.push(h_lit("file_search_call.results"));
+    h_resp_body(&req3, &tools0, &oa3, &ob3, &opt3);
+    h_cases_f2();
+}
+
+fn h_f04_ob() -> PmRespOptsB {
+    let ob: PmRespOptsB = pm_resp_opts_b_for_provider(h_lit("openai"));
+    ob.hosted_tools.push(h_j("{\"type\":\"file_search\"}"));
+    return ob;
+}
+
+fn h_f04_tools() -> Vec<PmTool> {
+    let tools: Vec<PmTool> = h_tools1(h_tool_weather());
+    let noloc: PmUserLocation = h_location_none();
+    let wst: PmTool = pm_web_search(None, &noloc);
+    h_tools_push(&tools, &wst);
+    return h_f04_tools_b(tools);
+}
+
+fn h_f04_tools_b(tools: Vec<PmTool>) -> Vec<PmTool> {
+    let igt: PmTool = pm_image_generation(None, None, None, None, None, None);
+    h_tools_push(&tools, &igt);
+    return tools;
+}
+
+fn h_cases_f2() {
+    h_case(h_lit("F04"));
+    let req: PmRespRequest = h_resp_req(h_msgs1(h_user(h_lit("hi"))));
+    let oa: PmRespOptsA = pm_resp_opts_a_default();
+    let ob: PmRespOptsB = h_f04_ob();
+    let options: PmRespOptions = pm_resp_default_options();
+    let tools: Vec<PmTool> = h_f04_tools();
+    h_resp_body(&req, &tools, &oa, &ob, &options);
+    h_cases_f2b();
+}
+
+fn h_resp_tc_case(id: Str, kind: i64, name: Str) {
+    h_case(id);
+    let req: PmRespRequest = h_resp_req(h_msgs1(h_user(h_lit("hi"))));
+    let oa: PmRespOptsA = pm_resp_opts_a_default();
+    oa.has_tool_choice = true;
+    oa.tool_choice = PmToolChoice { kind: kind, name: name };
+    let ob: PmRespOptsB = pm_resp_opts_b_for_provider(h_lit("openai"));
+    let options: PmRespOptions = pm_resp_default_options();
+    let tools: Vec<PmTool> = h_tools1(h_tool_weather());
+    h_resp_body(&req, &tools, &oa, &ob, &options);
+}
+
+fn h_cases_f2b() {
+    h_resp_tc_case(h_lit("F05"), 0, str_empty());
+    h_resp_tc_case(h_lit("F06"), 1, str_empty());
+    h_resp_tc_case(h_lit("F07"), 2, str_empty());
+    h_resp_tc_case(h_lit("F08"), 3, h_lit("get_weather"));
+    h_cases_f3();
+}
+
+fn h_f09a_messages() -> Vec<PmMessage> {
+    let msgs: Vec<PmMessage> = h_msgs1(h_m_text(0, h_lit("sysmsg")));
+    let m2: PmMessage = h_user(h_lit("hello"));
+    h_msgs_push(&msgs, &m2);
+    return h_f09a_b(msgs);
+}
+
+fn h_f09a_b(msgs: Vec<PmMessage>) -> Vec<PmMessage> {
+    let parts: Vec<PmPart> = h_parts1(h_call_part(h_lit("call_1"), h_lit("get_weather"), h_j("{\"city\":\"SF\"}")));
+    let m3: PmMessage = h_m_asst_parts(h_lit("answer"), Some(h_lit("thinking...")), parts);
+    h_msgs_push(&msgs, &m3);
+    return h_f09a_c(msgs);
+}
+
+fn h_f09a_c(msgs: Vec<PmMessage>) -> Vec<PmMessage> {
+    let m4: PmMessage = h_m_tool_result(h_lit("call_1"), h_lit("sunny"));
+    h_msgs_push(&msgs, &m4);
+    let m5: PmMessage = h_m_effort(Some(h_lit("high")));
+    h_msgs_push(&msgs, &m5);
+    return h_f09a_d(msgs);
+}
+
+fn h_f09a_d(msgs: Vec<PmMessage>) -> Vec<PmMessage> {
+    let m6: PmMessage = h_user(h_lit("again"));
+    h_msgs_push(&msgs, &m6);
+    let m7: PmMessage = h_m_effort(None);
+    h_msgs_push(&msgs, &m7);
+    return h_f09a_e(msgs);
+}
+
+fn h_f09a_e(msgs: Vec<PmMessage>) -> Vec<PmMessage> {
+    let m8: PmMessage = h_user(h_lit("last"));
+    h_msgs_push(&msgs, &m8);
+    return msgs;
+}
+
+fn h_cases_f3() {
+    h_case(h_lit("F09a"));
+    let req: PmRespRequest = h_resp_req(h_f09a_messages());
+    req.system.push(h_lit("You are helpful."));
+    req.system.push(h_lit("Second line"));
+    let oa: PmRespOptsA = pm_resp_opts_a_default();
+    let ob: PmRespOptsB = pm_resp_opts_b_for_provider(h_lit("openai"));
+    let options: PmRespOptions = pm_resp_default_options();
+    let tools: Vec<PmTool> = h_tools1(h_tool_weather());
+    h_resp_body(&req, &tools, &oa, &ob, &options);
+    h_cases_f4();
+}
+
+fn h_f09b_parts() -> Vec<PmPart> {
+    let v: Vec<PmPart> = h_parts1(pm_part_text(h_lit("look")));
+    return h_f09b_parts_b(v);
+}
+
+fn h_f09b_parts_b(v: Vec<PmPart>) -> Vec<PmPart> {
+    let q0: PmPart = pm_part_media(pm_asset_url(h_lit("https://x.test/a.png"), Some(h_lit("image/png"))), None, Some(h_j("{\"meta\":{\"detail\":\"low\"}}")));
+    h_parts_push(&v, &q0);
+    let q1: PmPart = pm_part_media(pm_asset_bytes(h_png_bytes(), Some(h_lit("image/png"))), None, None);
+    h_parts_push(&v, &q1);
+    return h_f09b_parts_c(v);
+}
+
+fn h_f09b_parts_c(v: Vec<PmPart>) -> Vec<PmPart> {
+    let q0: PmPart = pm_part_media(pm_asset_ref(h_lit("meta"), h_lit("vid_1"), Some(h_lit("video/mp4"))), None, None);
+    h_parts_push(&v, &q0);
+    let q1: PmPart = pm_part_media(pm_asset_bytes(h_lit("RIFF...."), Some(h_lit("audio/wav"))), None, None);
+    h_parts_push(&v, &q1);
+    return h_f09b_parts_d(v);
+}
+
+fn h_f09b_parts_d(v: Vec<PmPart>) -> Vec<PmPart> {
+    let q0: PmPart = pm_part_media(pm_asset_url(h_lit("https://x.test/d.pdf"), Some(h_lit("application/pdf"))), None, None);
+    h_parts_push(&v, &q0);
+    let q1: PmPart = pm_part_media(pm_asset_bytes(h_lit("plain file"), Some(h_lit("text/plain"))), Some(h_lit("notes.txt")), None);
+    h_parts_push(&v, &q1);
+    return v;
+}
+
+fn h_cases_f4() {
+    let tools0: Vec<PmTool> = h_tools0();
+    h_resp_defaults(h_lit("F09b"), h_resp_req(h_msgs1(h_m_parts(3, h_f09b_parts()))), &tools0);
+    let parts: Vec<PmPart> = h_parts1(pm_part_text(h_lit("a")));
+    let hp16: PmPart = pm_part_media(pm_asset_url(h_lit("https://x.test/b.png"), Some(h_lit("image/png"))), None, None);
+    h_parts_push(&parts, &hp16);
+    let hp17: PmPart = pm_part_text(h_lit("b"));
+    h_parts_push(&parts, &hp17);
+    let msgs: Vec<PmMessage> = h_msgs2(h_m_parts(7, parts), h_m_compaction(h_lit("meta"), Some(h_lit("cmp_1")), Some(h_lit("enc-data")), None));
+    h_resp_defaults(h_lit("F09c"), h_resp_req(msgs), &tools0);
+    h_cases_f5();
+}
+
+fn h_reasoning_native(item_id: Str, encrypted: Json) -> Json {
+    let inner: Json = pm_o2(h_lit("itemId"), Json::Text(item_id), h_lit("reasoningEncryptedContent"), encrypted);
+    return pm_o1(h_lit("meta"), inner);
+}
+
+fn h_reasoning_native_key(key: Str, item_id: Str, encrypted: Json) -> Json {
+    let inner: Json = pm_o2(h_lit("itemId"), Json::Text(item_id), h_lit("reasoningEncryptedContent"), encrypted);
+    return pm_o1(key, inner);
+}
+
+fn h_f10_parts() -> Vec<PmPart> {
+    let v: Vec<PmPart> = h_parts1(pm_part_reasoning(h_lit("part one"), h_reasoning_native(h_lit("rs_1"), Json::Text(h_lit("enc1")))));
+    return h_f10_parts_b(v);
+}
+
+fn h_f10_parts_b(v: Vec<PmPart>) -> Vec<PmPart> {
+    let q0: PmPart = pm_part_reasoning(str_empty(), h_reasoning_native(h_lit("rs_2"), Json::Null));
+    h_parts_push(&v, &q0);
+    let q1: PmPart = pm_part_reasoning(h_lit("kept"), h_reasoning_native(h_lit("rs_3"), Json::Null));
+    h_parts_push(&v, &q1);
+    return h_f10_parts_c(v);
+}
+
+fn h_f10_parts_c(v: Vec<PmPart>) -> Vec<PmPart> {
+    let q0: PmPart = pm_part_reasoning(h_lit("x"), h_reasoning_native(h_lit("nounderscore"), Json::Text(h_lit("e"))));
+    h_parts_push(&v, &q0);
+    let q1: PmPart = pm_part_reasoning(h_lit("y"), h_reasoning_native(h_lit("_lead"), Json::Text(h_lit("e"))));
+    h_parts_push(&v, &q1);
+    return h_f10_parts_d(v);
+}
+
+fn h_f10_parts_d(v: Vec<PmPart>) -> Vec<PmPart> {
+    let q0: PmPart = pm_part_reasoning(h_lit("a"), h_reasoning_native(h_lit("rs_9"), Json::Text(h_lit("e1"))));
+    h_parts_push(&v, &q0);
+    let q1: PmPart = pm_part_reasoning(h_lit("b"), h_reasoning_native(h_lit("rs_9"), Json::Text(h_lit("e2"))));
+    h_parts_push(&v, &q1);
+    return h_f10_parts_e(v);
+}
+
+fn h_f10_parts_e(v: Vec<PmPart>) -> Vec<PmPart> {
+    let q0: PmPart = pm_part_reasoning(h_lit("foreign"), h_reasoning_native_key(h_lit("openai"), h_lit("rs_10"), Json::Text(h_lit("e"))));
+    h_parts_push(&v, &q0);
+    return v;
+}
+
+fn h_cases_f5() {
+    let tools0: Vec<PmTool> = h_tools0();
+    let msg: PmMessage = h_m_asst_parts(h_lit("done"), None, h_f10_parts());
+    h_resp_defaults(h_lit("F10"), h_resp_req(h_msgs1(msg)), &tools0);
+    h_cases_f6();
+}
+
+fn h_cases_f6() {
+    h_case(h_lit("F11"));
+    let req: PmRespRequest = h_resp_req(h_msgs1(h_user(h_lit("hi"))));
+    let oa: PmRespOptsA = pm_resp_opts_a_default();
+    oa.max_output_tokens = Some(100);
+    oa.temperature = pm_some_f64(0.5);
+    oa.top_p = pm_some_f64(0.9);
+    oa.presence_penalty = pm_some_f64(0.1);
+    oa.frequency_penalty = pm_some_f64(0.0 - 0.2);
+    oa.prompt_cache_key = Some(h_lit("k1"));
+    oa.reasoning_mode = Some(h_lit("pro"));
+    oa.reasoning_context = Some(h_lit("all_turns"));
+    let ob: PmRespOptsB = pm_resp_opts_b_for_provider(h_lit("openai"));
+    let cm50000: Option<i64> = Some(50000);
+    ob.context_management.push(cm50000);
+    let no_cm: Option<i64> = None;
+    ob.context_management.push(no_cm);
+    let options: PmRespOptions = h_f11_options();
+    let tools: Vec<PmTool> = h_tools1(h_tool_weather());
+    h_resp_body(&req, &tools, &oa, &ob, &options);
+    h_cases_f7();
+}
+
+fn h_f11_options() -> PmRespOptions {
+    let options: PmRespOptions = pm_resp_default_options();
+    options.store = Some(true);
+    options.has_metadata = true;
+    options.metadata.push(pm_f(h_lit("k"), Json::Text(h_lit("v"))));
+    options.metadata.push(pm_f(h_lit("a"), Json::Text(h_lit("b"))));
+    options.safety_identifier = Some(h_lit("user-1"));
+    options.include_obfuscation = Some(true);
+    options.top_logprobs = Some(3);
+    options.reasoning_effort = Some(h_lit("high"));
+    options.reasoning_summary = Some(h_lit("auto"));
+    options.text_verbosity = Some(h_lit("low"));
+    options.service_tier = Some(h_lit("flex"));
+    options.truncation = Some(h_lit("auto"));
+    options.has_allowed_tools = true;
+    options.allowed_mode = h_lit("auto");
+    options.allowed_names.push(h_lit("get_weather"));
+    options.max_tool_calls = Some(5);
+    options.parallel_tool_calls = Some(false);
+    return options;
+}
+
+fn h_cases_f7() {
+    h_case(h_lit("F12"));
+    let req: PmRespRequest = h_resp_req(h_msgs1(h_user(h_lit("hi"))));
+    let oa: PmRespOptsA = pm_resp_opts_a_default();
+    oa.persistent_deadline = Some(h_lit("2026-01-01T00:00:00Z"));
+    let ob: PmRespOptsB = pm_resp_opts_b_for_provider(h_lit("openai"));
+    ob.hosted_items.push(h_j("{\"type\":\"clock_call\",\"id\":\"clk_1\"}"));
+    let options: PmRespOptions = pm_resp_default_options();
+    options.reasoning_effort = Some(h_lit("high"));
+    let tools: Vec<PmTool> = h_tools1(h_tool_weather());
+    h_resp_body(&req, &tools, &oa, &ob, &options);
+    h_cases_f8();
+}
+
+fn h_hosted_tool_case(id: Str, hosted: Json) {
+    h_case(id);
+    let req: PmRespRequest = h_resp_req(h_msgs1(h_user(h_lit("hi"))));
+    let oa: PmRespOptsA = pm_resp_opts_a_default();
+    let ob: PmRespOptsB = pm_resp_opts_b_for_provider(h_lit("openai"));
+    ob.hosted_tools.push(hosted);
+    let options: PmRespOptions = pm_resp_default_options();
+    let tools0: Vec<PmTool> = h_tools0();
+    h_resp_body(&req, &tools0, &oa, &ob, &options);
+}
+
+fn h_cases_f8() {
+    h_hosted_tool_case(h_lit("F13"), h_j("{\"type\":\"image_generation\",\"size\":\"0x10\"}"));
+    h_hosted_tool_case(h_lit("F14"), h_j("{\"type\":\"video_read\",\"execution\":\"client\"}"));
+    let tools0: Vec<PmTool> = h_tools0();
+    h_resp_defaults(h_lit("F15"), h_resp_req(h_msgs1(h_m_compaction(h_lit("openai"), Some(h_lit("cmp_1")), Some(h_lit("enc")), None))), &tools0);
+    let parts: Vec<PmPart> = h_parts1(pm_part_media(pm_asset_url(h_lit("https://x.test/a.png"), Some(h_lit("image/png"))), None, Some(h_j("{\"meta\":{\"detail\":3}}"))));
+    h_resp_defaults(h_lit("F16"), h_resp_req(h_msgs1(h_m_parts(3, parts))), &tools0);
+    h_cases_f9();
+}
+
+fn h_cases_f9() {
+    let tools0: Vec<PmTool> = h_tools0();
+    h_case(h_lit("F18"));
+    let req18: PmRespRequest = h_resp_req(h_msgs1(h_user(h_lit("hi"))));
+    req18.system.push(str_empty());
+    req18.system.push(h_lit("a"));
+    req18.system.push(str_empty());
+    let oa: PmRespOptsA = pm_resp_opts_a_default();
+    let ob: PmRespOptsB = pm_resp_opts_b_for_provider(h_lit("openai"));
+    let options: PmRespOptions = pm_resp_default_options();
+    h_resp_body(&req18, &tools0, &oa, &ob, &options);
+    h_case(h_lit("F19"));
+    let req19: PmRespRequest = h_resp_req(h_msgs1(h_user(h_lit("hi"))));
+    req19.system.push(str_empty());
+    h_resp_body(&req19, &tools0, &oa, &ob, &options);
+    h_resp_defaults(h_lit("F20"), h_resp_req(h_msgs1(h_user(str_empty()))), &tools0);
+    h_cases_f10();
+}
+
+fn h_cases_f10() {
+    h_case(h_lit("F21"));
+    let native: Json = pm_o1(h_lit("meta"), h_j("{\"itemId\":\"ctc_1\",\"custom\":true}"));
+    let parts: Vec<PmPart> = h_parts1(h_call_part_native(h_lit("call_9"), h_lit("apply_patch"), h_j("{\"patch\":\"*** Begin Patch\",\"timeout\":5000}"), native));
+    let hp25: PmPart = h_call_part(h_lit("call_10"), h_lit("apply_patch"), h_j("{\"patch\":\"second\"}"));
+    h_parts_push(&parts, &hp25);
+    let req: PmRespRequest = h_resp_req(h_msgs1(h_m_asst_parts(str_empty(), None, parts)));
+    let oa: PmRespOptsA = pm_resp_opts_a_default();
+    let ob: PmRespOptsB = pm_resp_opts_b_for_provider(h_lit("openai"));
+    ob.freeform_formats.push(h_lit("lark"));
+    let options: PmRespOptions = pm_resp_default_options();
+    let tools: Vec<PmTool> = h_tools1(h_tool_patch());
+    h_resp_body(&req, &tools, &oa, &ob, &options);
+    h_cases_f11();
+}
+
+fn h_tool_updates_case(id: Str, extension: bool) {
+    h_case(id);
+    let req: PmRespRequest = h_resp_req(h_msgs1(h_user(h_lit("hi"))));
+    let oa: PmRespOptsA = pm_resp_opts_a_default();
+    let ob: PmRespOptsB = pm_resp_opts_b_for_provider(h_lit("openai"));
+    ob.tool_updates.push(h_lit("add"));
+    ob.tool_update_extension = extension;
+    let options: PmRespOptions = pm_resp_default_options();
+    let tools: Vec<PmTool> = h_tools1(h_tool_weather());
+    h_resp_body(&req, &tools, &oa, &ob, &options);
+}
+
+fn h_cases_f11() {
+    h_tool_updates_case(h_lit("F22"), true);
+    h_tool_updates_case(h_lit("F23"), false);
+    h_case(h_lit("F24"));
+    let req: PmRespRequest = h_resp_req(h_msgs1(h_user(h_lit("hi"))));
+    let oa: PmRespOptsA = pm_resp_opts_a_default();
+    let ob: PmRespOptsB = pm_resp_opts_b_for_provider(h_lit("openai"));
+    let options: PmRespOptions = pm_resp_default_options();
+    options.has_allowed_tools = true;
+    options.allowed_mode = h_lit("required");
+    options.allowed_names.push(h_lit("get_weather"));
+    let tools: Vec<PmTool> = h_tools1(h_tool_weather());
+    h_resp_body(&req, &tools, &oa, &ob, &options);
+    h_cases_f12();
+}
+
+fn h_cases_f12() {
+    let tools0: Vec<PmTool> = h_tools0();
+    h_resp_defaults(h_lit("F26"), h_resp_req(h_msgs2(h_m_text(1, h_lit("new rule")), h_user(h_lit("hi")))), &tools0);
+    let parts: Vec<PmPart> = h_parts1(pm_part_text(h_lit("see this")));
+    let hp26: PmPart = pm_part_media(pm_asset_url(h_lit("https://x.test/c.png"), Some(h_lit("image/png"))), None, None);
+    h_parts_push(&parts, &hp26);
+    h_resp_defaults(h_lit("F27"), h_resp_req(h_msgs1(h_m_tool_result_content(h_lit("call_1"), parts))), &tools0);
+}
+
+// --- G: image replay ---
+
+fn h_is_image_case(id: Str, json: Json) {
+    h_case(id);
+    if pm_is_image_item(&json) {
+        h_line(h_lit("is_image true"));
+    } else {
+        h_line(h_lit("is_image false"));
+    };
+}
+
+fn h_cases_g() {
+    h_case(h_lit("G01"));
+    let item: Json = pm_image_replay_item(h_lit("img_1"));
+    h_line(h_json(&item));
+    h_is_image_case(h_lit("G02"), pm_image_replay_item(h_lit("img_1")));
+    h_is_image_case(h_lit("G03"), h_j("{\"type\":\"image_generation_call\"}"));
+    h_is_image_case(h_lit("G04"), h_j("{\"type\":\"message\",\"id\":\"m1\"}"));
+    h_is_image_case(h_lit("G05"), Json::Text(h_lit("image_generation_call")));
+}
+
+// --- H: lower_messages_tool ---
+
+fn h_messages_tool_case(id: Str, tool: &PmTool) {
+    h_case(id);
+    let r: PmRes = pm_lower_messages_tool(tool);
+    h_line(h_res(&r));
+}
+
+fn h_cases_h() {
+    let w: PmTool = h_tool_weather();
+    h_messages_tool_case(h_lit("H01"), &w);
+    let loc: PmUserLocation = h_location_none();
+    let ws: PmTool = pm_web_search(None, &loc);
+    h_messages_tool_case(h_lit("H02"), &ws);
+    let loc3: PmUserLocation = PmUserLocation {
+        has: true, city: Some(h_lit("SF")), region: None, country: Some(h_lit("US")), timezone: None
+    };
+    let ws3: PmTool = pm_web_search(None, &loc3);
+    h_messages_tool_case(h_lit("H03"), &ws3);
+    let ws4: PmTool = pm_web_search(Some(h_lit("low")), &loc);
+    h_messages_tool_case(h_lit("H04"), &ws4);
+    let ig: PmTool = pm_image_generation(None, None, None, None, None, None);
+    h_messages_tool_case(h_lit("H05"), &ig);
+    h_cases_h2();
+}
+
+fn h_cases_h2() {
+    let t6: PmTool = h_tool_weather();
+    t6.has_native = true;
+    t6.native = h_j("{\"type\":\"web_search\",\"user_location\":{\"type\":\"exact\"}}");
+    h_messages_tool_case(h_lit("H06"), &t6);
+    let t7: PmTool = h_tool_weather();
+    t7.has_native = true;
+    t7.native = h_j("{\"type\":\"mystery\"}");
+    h_messages_tool_case(h_lit("H07"), &t7);
+}
+
+// --- I: messages_body ---
+
+fn h_a_user(text: Str) -> PmAnthMessage {
+    return h_a_text(2, text);
+}
+
+fn h_i01_messages() -> Vec<PmAnthMessage> {
+    let msgs: Vec<PmAnthMessage> = h_amsgs1(h_a_user(h_lit("hi")));
+    return h_i01_b(msgs);
+}
+
+fn h_i01_b(msgs: Vec<PmAnthMessage>) -> Vec<PmAnthMessage> {
+    let parts: Vec<PmPart> = h_parts1(h_call_part(h_lit("call_1"), h_lit("get_weather"), h_j("{\"city\":\"SF\"}")));
+    let m2: PmAnthMessage = h_a_asst(h_lit("hello"), Some(h_lit("pondering")), Some(h_lit("sig1")), parts);
+    h_amsgs_push(&msgs, &m2);
+    return h_i01_c(msgs);
+}
+
+fn h_i01_c(msgs: Vec<PmAnthMessage>) -> Vec<PmAnthMessage> {
+    let m3: PmAnthMessage = h_a_tool_result(h_lit("call_1"), h_lit("sunny"), false);
+    h_amsgs_push(&msgs, &m3);
+    let m4: PmAnthMessage = h_a_user(h_lit("thanks"));
+    h_amsgs_push(&msgs, &m4);
+    return msgs;
+}
+
+fn h_cases_i1() {
+    h_case(h_lit("I01"));
+    let req: PmAnthRequest = h_anth_req(h_i01_messages());
+    req.system.push(h_lit("Be helpful"));
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    let oc: PmAnthOptsC = pm_anth_opts_c_default();
+    let extras: Vec<PmAnthExtra> = h_extras(4);
+    let tools: Vec<PmTool> = h_tools1(h_tool_weather());
+    h_anth_body(None, &req, &tools, &oa, &ob, &oc, extras);
+    h_cases_i2();
+}
+
+fn h_thinking_case(id: Str, kind: i64, budget: i64, max_tokens: Option<i64>) {
+    h_case(id);
+    let req: PmAnthRequest = h_anth_req(h_amsgs1(h_a_user(h_lit("hi"))));
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    oa.max_tokens = max_tokens;
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    ob.thinking_kind = kind;
+    ob.thinking_budget = budget;
+    let oc: PmAnthOptsC = pm_anth_opts_c_default();
+    let extras: Vec<PmAnthExtra> = h_extras(1);
+    let tools0: Vec<PmTool> = h_tools0();
+    h_anth_body(None, &req, &tools0, &oa, &ob, &oc, extras);
+}
+
+fn h_cases_i2() {
+    h_thinking_case(h_lit("I02"), 1, 5000, Some(4000));
+    h_thinking_case(h_lit("I03"), 2, 0, None);
+    h_case(h_lit("I04"));
+    let req: PmAnthRequest = h_anth_req(h_amsgs1(h_a_user(h_lit("hi"))));
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    oa.max_tokens = Some(4000);
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    ob.has_native_thinking = true;
+    ob.native_thinking = h_j("{\"type\":\"enabled\",\"budget_tokens\":3000,\"display\":\"summarized\"}");
+    let oc: PmAnthOptsC = pm_anth_opts_c_default();
+    let extras: Vec<PmAnthExtra> = h_extras(1);
+    let tools0: Vec<PmTool> = h_tools0();
+    h_anth_body(None, &req, &tools0, &oa, &ob, &oc, extras);
+    h_cases_i3();
+}
+
+fn h_cases_i3() {
+    h_case(h_lit("I05"));
+    let req: PmAnthRequest = h_anth_req(h_amsgs1(h_a_user(h_lit("hi"))));
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    let oc: PmAnthOptsC = pm_anth_opts_c_default();
+    oc.output_effort = Some(h_lit("low"));
+    let extras: Vec<PmAnthExtra> = h_extras(1);
+    let tools0: Vec<PmTool> = h_tools0();
+    h_anth_body(Some(h_lit("high")), &req, &tools0, &oa, &ob, &oc, extras);
+    h_case(h_lit("I06"));
+    let oc6: PmAnthOptsC = pm_anth_opts_c_default();
+    oc6.output_effort = Some(h_lit("medium"));
+    h_anth_body(None, &req, &tools0, &oa, &ob, &oc6, extras);
+    h_cases_i_tc();
+}
+
+fn h_anth_tc(id: Str, kind: i64, name: Str, with_tools: bool) {
+    h_case(id);
+    let req: PmAnthRequest = h_anth_req(h_amsgs1(h_a_user(h_lit("hi"))));
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    oa.has_tool_choice = true;
+    oa.tool_choice_kind = kind;
+    oa.tool_choice_name = name;
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    let oc: PmAnthOptsC = pm_anth_opts_c_default();
+    let extras: Vec<PmAnthExtra> = h_extras(1);
+    let tools: Vec<PmTool> = h_tools0();
+    if with_tools { tools.push(h_tool_weather()); };
+    h_anth_body(None, &req, &tools, &oa, &ob, &oc, extras);
+}
+
+fn h_cases_i_tc() {
+    h_anth_tc(h_lit("I07"), 0, str_empty(), true);
+    h_anth_tc(h_lit("I08"), 1, str_empty(), true);
+    h_anth_tc(h_lit("I09"), 2, str_empty(), true);
+    h_anth_tc(h_lit("I10"), 3, h_lit("get_weather"), true);
+    h_anth_tc(h_lit("I11"), 0, str_empty(), false);
+    h_cases_i4();
+}
+
+fn h_cache_req(system: Vec<Str>, messages: Vec<PmAnthMessage>) -> PmAnthRequest {
+    let req: PmAnthRequest = h_anth_req(messages);
+    let i: i64 = 0;
+    while i < len(system) {
+        req.system.push(system[i]);
+        i = i + 1;
+    }
+    return req;
+}
+
+fn h_cases_i4() {
+    let tools: Vec<PmTool> = h_tools1(h_tool_weather());
+    let req12: PmAnthRequest = h_cache_req(h_strs2(h_lit("sys one"), h_lit("sys two")), h_amsgs2(h_a_user(h_lit("first")), h_a_user(h_lit("second"))));
+    h_anth_defaults(h_lit("I12"), req12, &tools, h_extras(2));
+    h_case(h_lit("I13"));
+    let req13: PmAnthRequest = h_cache_req(h_strs1(h_lit("sys")), h_amsgs1(h_a_user(h_lit("hi"))));
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    let oc13: PmAnthOptsC = pm_anth_opts_c_default();
+    oc13.cache_auto = false;
+    h_anth_body(None, &req13, &tools, &oa, &ob, &oc13, h_extras(1));
+    h_cases_i5();
+}
+
+fn h_cases_i5() {
+    let tools: Vec<PmTool> = h_tools1(h_tool_weather());
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    h_case(h_lit("I14"));
+    let req14: PmAnthRequest = h_cache_req(h_strs1(h_lit("sys")), h_amsgs1(h_a_user(h_lit("hi"))));
+    let oc14: PmAnthOptsC = pm_anth_opts_c_default();
+    oc14.cache = h_policy_object(Some(h_lit("1h")));
+    h_anth_body(None, &req14, &tools, &oa, &ob, &oc14, h_extras(1));
+    h_case(h_lit("I15"));
+    let oc15: PmAnthOptsC = pm_anth_opts_c_default();
+    oc15.cache = h_policy_kind(2);
+    h_anth_body(None, &req14, &tools, &oa, &ob, &oc15, h_extras(1));
+    h_case(h_lit("I16"));
+    let oc16: PmAnthOptsC = pm_anth_opts_c_default();
+    oc16.has_cache_explicit = true;
+    oc16.cache_explicit = pm_explicit_none();
+    h_anth_body(None, &req14, &tools, &oa, &ob, &oc16, h_extras(1));
+    h_cases_i6();
+}
+
+fn h_sysupd_case(id: Str, model: Str) {
+    h_case(id);
+    let msgs: Vec<PmAnthMessage> = h_amsgs2(h_a_user(h_lit("a")), h_a_text(0, h_lit("new rule")));
+    let third: PmAnthMessage = h_a_user(h_lit("b"));
+    h_amsgs_push(&msgs, &third);
+    let req: PmAnthRequest = h_anth_req(msgs);
+    req.model = model;
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    let oc: PmAnthOptsC = pm_anth_opts_c_default();
+    let tools0: Vec<PmTool> = h_tools0();
+    h_anth_body(None, &req, &tools0, &oa, &ob, &oc, h_extras(3));
+}
+
+fn h_toolsupd_case(id: Str, model: Str) {
+    h_case(id);
+    let msgs: Vec<PmAnthMessage> = h_amsgs1(h_a_user(h_lit("a")));
+    let hp30: PmAnthMessage = h_a_tools_update(Some(h_lit("tools changed")));
+    h_amsgs_push(&msgs, &hp30);
+    let hp31: PmAnthMessage = h_a_asst(h_lit("ok"), None, None, Vec::new());
+    h_amsgs_push(&msgs, &hp31);
+    let req: PmAnthRequest = h_anth_req(msgs);
+    req.model = model;
+    let extras: Vec<PmAnthExtra> = h_extras(3);
+    let added: PmOpenAiTool = h_otool(h_lit("new_tool"), h_lit("New"), h_schema_weather());
+    extras[1].add.push(pm_openai_tool_clone(&added));
+    extras[1].remove.push(h_lit("old_tool"));
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    let oc: PmAnthOptsC = pm_anth_opts_c_default();
+    let tools: Vec<PmTool> = h_tools1(h_tool_weather());
+    h_anth_body(None, &req, &tools, &oa, &ob, &oc, extras);
+}
+
+fn h_cases_i6() {
+    h_sysupd_case(h_lit("I17"), h_lit("claude-opus-4-8"));
+    h_sysupd_case(h_lit("I18"), h_lit("meta-model"));
+    h_toolsupd_case(h_lit("I19"), h_lit("claude-opus-4-8"));
+    h_toolsupd_case(h_lit("I20"), h_lit("meta-model"));
+    let tools0: Vec<PmTool> = h_tools0();
+    h_anth_defaults(h_lit("I21"), h_anth_req(h_amsgs2(h_a_effort(Some(h_lit("high"))), h_a_user(h_lit("x")))), &tools0, h_extras(2));
+    h_anth_defaults(h_lit("I22"), h_anth_req(h_amsgs2(h_a_effort(None), h_a_user(h_lit("x")))), &tools0, h_extras(2));
+    h_cases_i7();
+}
+
+fn h_cases_i7() {
+    let tools0: Vec<PmTool> = h_tools0();
+    let call: PmToolCall = h_call(h_lit("srv_1"), h_lit("web_search"), h_j("{\"query\":\"cats\"}"));
+    let parts: Vec<PmPart> = h_parts1(pm_part_hosted_call(&call));
+    let hp32: PmPart = pm_part_hosted_result(h_lit("srv_1"), h_lit("web_search"), h_j("[{\"type\":\"web_search_result\",\"title\":\"Cats\",\"url\":\"https://x.test\"}]"));
+    h_parts_push(&parts, &hp32);
+    h_anth_defaults(h_lit("I23"), h_anth_req(h_amsgs1(h_a_parts(8, parts))), &tools0, h_extras(1));
+    let parts24: Vec<PmPart> = h_parts1(pm_part_hosted_result(h_lit("srv_1"), h_lit("mystery"), h_j("{\"x\":1}")));
+    h_anth_defaults(h_lit("I24"), h_anth_req(h_amsgs1(h_a_parts(8, parts24))), &tools0, h_extras(1));
+    h_anth_defaults(h_lit("I25"), h_anth_req(h_amsgs1(h_a_compaction(h_lit("anthropic"), Some(h_lit("summary text"))))), &tools0, h_extras(1));
+    h_anth_defaults(h_lit("I26"), h_anth_req(h_amsgs1(h_a_compaction(h_lit("meta"), Some(h_lit("summary text"))))), &tools0, h_extras(1));
+    h_cases_i8();
+}
+
+fn h_cm_case(id: Str, native: Json) {
+    h_case(id);
+    let req: PmAnthRequest = h_anth_req(h_amsgs1(h_a_user(h_lit("hi"))));
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    ob.has_native_context_management = true;
+    ob.native_context_management = native;
+    let oc: PmAnthOptsC = pm_anth_opts_c_default();
+    let tools0: Vec<PmTool> = h_tools0();
+    h_anth_body(None, &req, &tools0, &oa, &ob, &oc, h_extras(1));
+}
+
+fn h_cases_i8() {
+    h_cm_case(h_lit("I27"), h_j("{\"edits\":[{\"type\":\"compact_20260112\",\"trigger\":{\"type\":\"input_tokens\",\"value\":60000},\"pauseAfterCompaction\":true}]}"));
+    h_cm_case(h_lit("I28"), h_j("{\"edits\":[{\"type\":\"compact_20260112\",\"trigger\":{\"type\":\"input_tokens\",\"value\":100}}]}"));
+    h_cm_case(h_lit("I29"), h_j("{\"edits\":[{\"type\":\"compact_999\",\"trigger\":{\"type\":\"input_tokens\",\"value\":60000}}]}"));
+    h_cases_i9();
+}
+
+fn h_cases_i9() {
+    h_case(h_lit("I30"));
+    let req: PmAnthRequest = h_anth_req(h_amsgs1(h_a_user(h_lit("hi"))));
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    oa.max_tokens = Some(8000);
+    oa.temperature = pm_some_f64(0.3);
+    oa.top_p = pm_some_f64(0.8);
+    oa.top_k = Some(40);
+    oa.has_stop = true;
+    oa.stop_sequences.push(h_lit("STOP"));
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    let oc: PmAnthOptsC = h_i30_oc();
+    let tools: Vec<PmTool> = h_tools1(h_tool_weather());
+    h_anth_body(None, &req, &tools, &oa, &ob, &oc, h_extras(1));
+    h_cases_i10();
+}
+
+fn h_i30_oc() -> PmAnthOptsC {
+    let oc: PmAnthOptsC = pm_anth_opts_c_default();
+    oc.has_metadata = true;
+    oc.metadata = h_j("{\"user_id\":\"u1\"}");
+    oc.service_tier = Some(h_lit("standard_only"));
+    oc.speed = Some(h_lit("fast"));
+    oc.has_container = true;
+    oc.container = h_j("{\"id\":\"c1\"}");
+    oc.inference_geo = Some(h_lit("us"));
+    oc.has_cache_control = true;
+    oc.cache_control = h_j("{\"type\":\"ephemeral\"}");
+    oc.has_output_format = true;
+    oc.output_format = h_j("{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\"}}");
+    oc.has_system_updates = true;
+    oc.system_updates = true;
+    return oc;
+}
+
+fn h_binding_case(id: Str, model: Str) {
+    h_case(id);
+    let req: PmAnthRequest = h_anth_req(h_amsgs1(h_a_user(h_lit("hi"))));
+    req.model = model;
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    ob.thinking_kind = 1;
+    ob.thinking_budget = 5000;
+    let oc: PmAnthOptsC = pm_anth_opts_c_default();
+    let tools0: Vec<PmTool> = h_tools0();
+    h_anth_body(None, &req, &tools0, &oa, &ob, &oc, h_extras(1));
+}
+
+fn h_cases_i10() {
+    h_binding_case(h_lit("I31"), h_lit("claude-sonnet-5-1"));
+    h_binding_case(h_lit("I32"), h_lit("claude-opus-5"));
+    let tools0: Vec<PmTool> = h_tools0();
+    let parts33: Vec<PmPart> = h_parts1(h_call_part(h_lit("call:1/2"), h_lit("get_weather"), h_j("{}")));
+    h_anth_defaults(h_lit("I33"), h_anth_req(h_amsgs1(h_a_asst(str_empty(), None, None, parts33))), &tools0, h_extras(1));
+    let parts34: Vec<PmPart> = h_parts1(pm_part_media(pm_asset_url(h_lit("https://x.test/a.png"), Some(h_lit("image/png"))), None, None));
+    h_anth_defaults(h_lit("I34"), h_anth_req(h_amsgs1(h_a_parts(7, parts34))), &tools0, h_extras(1));
+    let parts35: Vec<PmPart> = h_parts1(pm_part_media(pm_asset_bytes(h_lit("RIFF...."), Some(h_lit("audio/wav"))), None, None));
+    h_anth_defaults(h_lit("I35"), h_anth_req(h_amsgs1(h_a_parts(3, parts35))), &tools0, h_extras(1));
+    let parts36: Vec<PmPart> = h_parts1(pm_part_media(pm_asset_url(h_lit("https://x.test/notes.txt"), Some(h_lit("text/plain"))), None, None));
+    h_anth_defaults(h_lit("I36"), h_anth_req(h_amsgs1(h_a_parts(3, parts36))), &tools0, h_extras(1));
+    h_cases_i11();
+}
+
+fn h_i37_parts() -> Vec<PmPart> {
+    let v: Vec<PmPart> = h_parts1(pm_part_text(h_lit("docs")));
+    return h_i37_parts_b(v);
+}
+
+fn h_i37_parts_b(v: Vec<PmPart>) -> Vec<PmPart> {
+    let q0: PmPart = pm_part_media(pm_asset_url(h_lit("https://x.test/a.png"), Some(h_lit("image/png"))), None, None);
+    h_parts_push(&v, &q0);
+    let q1: PmPart = pm_part_media(pm_asset_bytes(h_png_bytes(), Some(h_lit("image/png"))), None, None);
+    h_parts_push(&v, &q1);
+    return h_i37_parts_c(v);
+}
+
+fn h_i37_parts_c(v: Vec<PmPart>) -> Vec<PmPart> {
+    let q0: PmPart = pm_part_media(pm_asset_bytes(h_lit("%PDF-1.4 fake"), Some(h_lit("application/pdf"))), None, None);
+    h_parts_push(&v, &q0);
+    let q1: PmPart = pm_part_media(pm_asset_bytes(h_lit("hello doc"), Some(h_lit("text/plain"))), None, None);
+    h_parts_push(&v, &q1);
+    return h_i37_parts_d(v);
+}
+
+fn h_i37_parts_d(v: Vec<PmPart>) -> Vec<PmPart> {
+    let q0: PmPart = pm_part_media(pm_asset_url(h_lit("https://x.test/v.mp4"), Some(h_lit("video/mp4"))), None, None);
+    h_parts_push(&v, &q0);
+    return v;
+}
+
+fn h_cases_i11() {
+    let tools0: Vec<PmTool> = h_tools0();
+    h_anth_defaults(h_lit("I37"), h_anth_req(h_amsgs1(h_a_parts(3, h_i37_parts()))), &tools0, h_extras(1));
+    let parts38: Vec<PmPart> = h_parts1(pm_part_text(h_lit("see")));
+    let hp38: PmPart = pm_part_media(pm_asset_url(h_lit("https://x.test/v.mp4"), Some(h_lit("video/mp4"))), None, None);
+    h_parts_push(&parts38, &hp38);
+    let hp39: PmPart = pm_part_text(h_lit("after"));
+    h_parts_push(&parts38, &hp39);
+    let msgs38: Vec<PmAnthMessage> = h_amsgs2(h_a_tool_result_content(h_lit("call_1"), parts38, false), h_a_user(h_lit("next")));
+    h_anth_defaults(h_lit("I38"), h_anth_req(msgs38), &tools0, h_extras(2));
+    h_anth_defaults(h_lit("I39"), h_anth_req(h_amsgs1(h_a_tool_result(h_lit("call_1"), h_lit("failed"), true))), &tools0, h_extras(1));
+    h_cases_i12();
+}
+
+fn h_cases_i12() {
+    h_case(h_lit("I40"));
+    let req: PmAnthRequest = h_cache_req(h_strs1(h_lit("sys")), h_amsgs1(h_a_user(h_lit("hi"))));
+    let oa: PmAnthOptsA = pm_anth_opts_a_default();
+    let ob: PmAnthOptsB = pm_anth_opts_b_default();
+    let oc: PmAnthOptsC = pm_anth_opts_c_default();
+    oc.cache_manual = h_manual_msg(0, 0, Some(h_lit("5m")));
+    let tools: Vec<PmTool> = h_tools1(h_tool_weather());
+    h_anth_body(None, &req, &tools, &oa, &ob, &oc, h_extras(1));
+    h_thinking_case(h_lit("I41"), 3, 0, None);
+    h_case(h_lit("I42"));
+    let req42: PmAnthRequest = h_anth_req(h_amsgs1(h_a_user(h_lit("hi"))));
+    let oa42: PmAnthOptsA = pm_anth_opts_a_default();
+    oa42.max_tokens = Some(1000);
+    let ob42: PmAnthOptsB = pm_anth_opts_b_default();
+    let oc42: PmAnthOptsC = pm_anth_opts_c_default();
+    let tools0: Vec<PmTool> = h_tools0();
+    h_anth_body(None, &req42, &tools0, &oa42, &ob42, &oc42, h_extras(1));
+    let parts44: Vec<PmPart> = h_parts1(h_call_part(h_lit("call_2"), h_lit("get_weather"), h_j("{}")));
+    h_anth_defaults(h_lit("I44"), h_anth_req(h_amsgs1(h_a_asst(str_empty(), Some(h_lit("only thinking")), None, parts44))), &tools0, h_extras(1));
+}
+
+// --- J: chat_body ---
+
+fn h_cases_j1() {
+    let tools0: Vec<PmOpenAiTool> = h_otools0();
+    let msgs: Vec<PmMessage> = h_msgs2(h_m_text(0, h_lit("sys")), h_user(h_lit("hi")));
+    let third: PmMessage = h_m_asst(h_lit("hello"), None);
+    h_msgs_push(&msgs, &third);
+    h_chat_defaults(h_lit("J01"), h_chat_req(msgs), &tools0);
+    h_case(h_lit("J02"));
+    let req2: PmChatRequest = h_chat_req(h_msgs1(h_user(h_lit("hi"))));
+    let oa2: PmChatOptsA = pm_chat_opts_a_default();
+    oa2.max_tokens = Some(100);
+    let ob: PmChatOptsB = pm_chat_opts_b_default();
+    let oc: PmChatOptsC = pm_chat_opts_c_default();
+    h_chat_body(&req2, &tools0, &oa2, &ob, &oc);
+    h_cases_j2();
+}
+
+fn h_store_case(id: Str, base_url: Str) {
+    h_case(id);
+    let req: PmChatRequest = h_chat_req(h_msgs1(h_user(h_lit("hi"))));
+    req.base_url = base_url;
+    let oa: PmChatOptsA = pm_chat_opts_a_default();
+    oa.store = Some(true);
+    let ob: PmChatOptsB = pm_chat_opts_b_default();
+    let oc: PmChatOptsC = pm_chat_opts_c_default();
+    let tools0: Vec<PmOpenAiTool> = h_otools0();
+    h_chat_body(&req, &tools0, &oa, &ob, &oc);
+}
+
+fn h_cases_j2() {
+    h_store_case(h_lit("J03"), h_lit("https://api.openai.com/v1"));
+    h_store_case(h_lit("J04"), str_empty());
+    h_case(h_lit("J05"));
+    let req: PmChatRequest = h_chat_req(h_msgs1(h_user(h_lit("hi"))));
+    let tools: Vec<PmOpenAiTool> = h_otools1(h_otool_weather());
+    let hp40: PmOpenAiTool = h_otool_patch();
+    h_otools_push(&tools, &hp40);
+    let oa: PmChatOptsA = pm_chat_opts_a_default();
+    let ob: PmChatOptsB = pm_chat_opts_b_default();
+    let oc: PmChatOptsC = pm_chat_opts_c_default();
+    oc.freeform_formats.push(h_lit("lark"));
+    h_chat_body(&req, &tools, &oa, &ob, &oc);
+    h_cases_j_tc();
+}
+
+fn h_chat_tc(id: Str, kind: i64, name: Str) {
+    h_case(id);
+    let req: PmChatRequest = h_chat_req(h_msgs1(h_user(h_lit("hi"))));
+    let tools: Vec<PmOpenAiTool> = h_otools1(h_otool_weather());
+    let oa: PmChatOptsA = pm_chat_opts_a_default();
+    oa.has_tool_choice = true;
+    oa.tool_choice.kind = kind;
+    oa.tool_choice.name = name;
+    let ob: PmChatOptsB = pm_chat_opts_b_default();
+    let oc: PmChatOptsC = pm_chat_opts_c_default();
+    h_chat_body(&req, &tools, &oa, &ob, &oc);
+}
+
+fn h_cases_j_tc() {
+    h_chat_tc(h_lit("J06"), 0, str_empty());
+    h_chat_tc(h_lit("J07"), 1, str_empty());
+    h_chat_tc(h_lit("J08"), 2, str_empty());
+    h_chat_tc(h_lit("J09"), 3, h_lit("get_weather"));
+    let tools0: Vec<PmOpenAiTool> = h_otools0();
+    let parts: Vec<PmPart> = h_parts1(h_call_part(h_lit("call_1"), h_lit("get_weather"), h_j("{}")));
+    let msgs: Vec<PmMessage> = h_msgs2(h_m_asst_parts(str_empty(), None, parts), h_m_tool_result(h_lit("call_1"), h_lit("sunny")));
+    h_chat_defaults(h_lit("J10"), h_chat_req(msgs), &tools0);
+    h_chat_tc(h_lit("J11"), 3, h_lit("nope"));
+    h_cases_j3();
+}
+
+fn h_cases_j3() {
+    let tools0: Vec<PmOpenAiTool> = h_otools0();
+    let msgs12: Vec<PmMessage> = h_msgs2(h_user(h_lit("a")), h_m_text(1, h_lit("upd")));
+    let third12: PmMessage = h_user(h_lit("b"));
+    h_msgs_push(&msgs12, &third12);
+    h_chat_defaults(h_lit("J12"), h_chat_req(msgs12), &tools0);
+    h_chat_defaults(h_lit("J13"), h_chat_req(h_msgs2(h_m_text(1, h_lit("first")), h_user(h_lit("b")))), &tools0);
+    let parts14: Vec<PmPart> = h_parts2(pm_part_text(h_lit("one ")), pm_part_text(h_lit("two")));
+    h_chat_defaults(h_lit("J14"), h_chat_req(h_msgs1(h_m_parts(3, parts14))), &tools0);
+    h_cases_j4();
+}
+
+fn h_j15_parts() -> Vec<PmPart> {
+    let v: Vec<PmPart> = h_parts1(pm_part_text(h_lit("look")));
+    return h_j15_parts_b(v);
+}
+
+fn h_j15_parts_b(v: Vec<PmPart>) -> Vec<PmPart> {
+    let q0: PmPart = pm_part_media(pm_asset_url(h_lit("https://x.test/a.png"), Some(h_lit("image/png"))), None, None);
+    h_parts_push(&v, &q0);
+    let q1: PmPart = pm_part_media(pm_asset_bytes(h_png_bytes(), Some(h_lit("image/png"))), None, None);
+    h_parts_push(&v, &q1);
+    return h_j15_parts_c(v);
+}
+
+fn h_j15_parts_c(v: Vec<PmPart>) -> Vec<PmPart> {
+    let q0: PmPart = pm_part_media(pm_asset_bytes(h_lit("RIFF...."), Some(h_lit("audio/x-wav"))), None, None);
+    h_parts_push(&v, &q0);
+    let q1: PmPart = pm_part_media(pm_asset_bytes(h_lit("ID3...."), Some(h_lit("audio/mpeg"))), None, None);
+    h_parts_push(&v, &q1);
+    return h_j15_parts_d(v);
+}
+
+fn h_j15_parts_d(v: Vec<PmPart>) -> Vec<PmPart> {
+    let q0: PmPart = pm_part_media(pm_asset_bytes(h_lit("%PDF-1.4 fake"), Some(h_lit("application/pdf"))), Some(h_lit("doc.pdf")), None);
+    h_parts_push(&v, &q0);
+    let q1: PmPart = pm_part_media(pm_asset_url(h_lit("https://x.test/v.mp4"), Some(h_lit("video/mp4"))), None, None);
+    h_parts_push(&v, &q1);
+    return v;
+}
+
+fn h_cases_j4() {
+    let tools0: Vec<PmOpenAiTool> = h_otools0();
+    h_chat_defaults(h_lit("J15"), h_chat_req(h_msgs1(h_m_parts(3, h_j15_parts()))), &tools0);
+    let parts16: Vec<PmPart> = h_parts1(pm_part_media(pm_asset_ref(h_lit("meta"), h_lit("vid_1"), Some(h_lit("video/mp4"))), None, None));
+    h_chat_defaults(h_lit("J16"), h_chat_req(h_msgs1(h_m_parts(3, parts16))), &tools0);
+    let parts17: Vec<PmPart> = h_parts1(pm_part_media(pm_asset_url(h_lit("https://x.test/a.png"), Some(h_lit("image/png"))), None, None));
+    h_chat_defaults(h_lit("J17"), h_chat_req(h_msgs1(h_m_parts(7, parts17))), &tools0);
+    h_chat_defaults(h_lit("J18"), h_chat_req(h_msgs2(h_m_effort(Some(h_lit("high"))), h_user(h_lit("x")))), &tools0);
+    h_chat_defaults(h_lit("J19"), h_chat_req(h_msgs1(h_m_compaction(h_lit("meta"), Some(h_lit("cmp_1")), Some(h_lit("enc")), None))), &tools0);
+    h_cases_j5();
+}
+
+fn h_cases_j5() {
+    h_case(h_lit("J20"));
+    let req: PmChatRequest = h_chat_req(h_msgs1(h_user(h_lit("hi"))));
+    let oa: PmChatOptsA = h_j20_oa();
+    let ob: PmChatOptsB = h_j20_ob();
+    let oc: PmChatOptsC = pm_chat_opts_c_default();
+    oc.has_metadata = true;
+    oc.metadata.push(pm_f(h_lit("k"), Json::Text(h_lit("v"))));
+    let tools0: Vec<PmOpenAiTool> = h_otools0();
+    h_chat_body(&req, &tools0, &oa, &ob, &oc);
+    h_cases_j6();
+}
+
+fn h_j20_oa() -> PmChatOptsA {
+    let oa: PmChatOptsA = pm_chat_opts_a_default();
+    oa.temperature = pm_some_f64(0.5);
+    oa.top_p = pm_some_f64(0.9);
+    oa.frequency_penalty = pm_some_f64(0.1);
+    oa.presence_penalty = pm_some_f64(0.0 - 0.1);
+    oa.seed = Some(42);
+    oa.has_stop = true;
+    oa.stop.push(h_lit("END"));
+    oa.reasoning_effort = Some(h_lit("high"));
+    oa.stream_usage = false;
+    return oa;
+}
+
+fn h_j20_ob() -> PmChatOptsB {
+    let ob: PmChatOptsB = pm_chat_opts_b_default();
+    ob.prompt_cache_key = Some(h_lit("key1"));
+    ob.service_tier = Some(h_lit("flex"));
+    ob.parallel_tool_calls = Some(false);
+    ob.safety_identifier = Some(h_lit("user-1"));
+    ob.verbosity = Some(h_lit("low"));
+    return ob;
+}
+
+fn h_cache_case(id: Str, explicit_kind: i64, ttl: Str, marker_writer: Option<bool>) {
+    h_case(id);
+    let req: PmChatRequest = h_chat_req(h_msgs2(h_m_text(0, h_lit("sys")), h_user(h_lit("hi"))));
+    let tools: Vec<PmOpenAiTool> = h_otools1(h_otool_weather());
+    let oa: PmChatOptsA = pm_chat_opts_a_default();
+    let ob: PmChatOptsB = pm_chat_opts_b_default();
+    let oc: PmChatOptsC = pm_chat_opts_c_default();
+    oc.cache = h_policy_object(Some(ttl));
+    oc.has_cache_explicit = true;
+    if explicit_kind == 1 {
+        oc.cache_explicit = pm_explicit_all();
+    } else {
+        oc.cache_explicit = pm_explicit_none();
+    };
+    oc.cache_marker_writer = marker_writer;
+    h_chat_body(&req, &tools, &oa, &ob, &oc);
+}
+
+fn h_cases_j6() {
+    h_cache_case(h_lit("J21"), 1, h_lit("24h"), None);
+    h_cache_case(h_lit("J22"), 0, h_lit("24h"), None);
+    h_cache_case(h_lit("J23"), 1, h_lit("1h"), None);
+    h_cache_case(h_lit("J24"), 0, h_lit("1h"), Some(true));
+    h_case(h_lit("J25"));
+    let req25: PmChatRequest = h_chat_req(h_msgs2(h_m_text(0, h_lit("sys")), h_user(h_lit("hi"))));
+    let oa: PmChatOptsA = pm_chat_opts_a_default();
+    let ob: PmChatOptsB = pm_chat_opts_b_default();
+    let oc25: PmChatOptsC = pm_chat_opts_c_default();
+    oc25.cache_manual = h_manual_msg(0, 0, Some(h_lit("5m")));
+    let tools0: Vec<PmOpenAiTool> = h_otools0();
+    h_chat_body(&req25, &tools0, &oa, &ob, &oc25);
+    h_cases_j7();
+}
+
+fn h_groq_case(id: Str, model: Str, with_tools: bool) {
+    h_case(id);
+    let req: PmChatRequest = h_chat_req(h_msgs1(h_user(h_lit("hi"))));
+    req.model = model;
+    let tools: Vec<PmOpenAiTool> = h_otools0();
+    if with_tools { tools.push(h_otool_weather()); };
+    let oa: PmChatOptsA = pm_chat_opts_a_default();
+    let ob: PmChatOptsB = pm_chat_opts_b_default();
+    ob.groq = true;
+    let oc: PmChatOptsC = pm_chat_opts_c_default();
+    h_chat_body(&req, &tools, &oa, &ob, &oc);
+}
+
+fn h_cases_j7() {
+    h_groq_case(h_lit("J26"), h_lit("llama-3.3-70b"), true);
+    h_groq_case(h_lit("J27"), h_lit("gpt-oss-120b"), false);
+    h_case(h_lit("J28"));
+    let req28: PmChatRequest = h_chat_req(h_msgs1(h_m_asst(h_lit("ans"), Some(h_lit("deep")))));
+    let oa: PmChatOptsA = pm_chat_opts_a_default();
+    let ob28: PmChatOptsB = pm_chat_opts_b_default();
+    ob28.groq = true;
+    ob28.reasoning_format = Some(h_lit("parsed"));
+    ob28.include_reasoning = Some(true);
+    ob28.user = Some(h_lit("u1"));
+    let oc: PmChatOptsC = pm_chat_opts_c_default();
+    let tools0: Vec<PmOpenAiTool> = h_otools0();
+    h_chat_body(&req28, &tools0, &oa, &ob28, &oc);
+    h_chat_defaults(h_lit("J29"), h_chat_req(h_msgs1(h_m_asst(h_lit("ans"), Some(h_lit("deep thought"))))), &tools0);
+    let parts30: Vec<PmPart> = h_parts1(h_call_part(h_lit("call_1"), h_lit("get_weather"), h_j("{}")));
+    h_chat_defaults(h_lit("J30"), h_chat_req(h_msgs1(h_m_asst_parts(str_empty(), None, parts30))), &tools0);
+    h_cases_j8();
+}
+
+fn h_cases_j8() {
+    let tools0: Vec<PmOpenAiTool> = h_otools0();
+    let parts31: Vec<PmPart> = h_parts1(pm_part_text(h_lit("see")));
+    let hp47: PmPart = pm_part_media(pm_asset_url(h_lit("https://x.test/a.png"), Some(h_lit("image/png"))), None, None);
+    h_parts_push(&parts31, &hp47);
+    h_chat_defaults(h_lit("J31"), h_chat_req(h_msgs1(h_m_tool_result_content(h_lit("call_1"), parts31))), &tools0);
+    h_case(h_lit("J32"));
+    let req32: PmChatRequest = h_chat_req(h_msgs1(h_user(h_lit("hi"))));
+    req32.base_url = h_lit("https://api.deepseek.com/v1");
+    let oa32: PmChatOptsA = pm_chat_opts_a_default();
+    oa32.max_tokens = Some(100);
+    let ob: PmChatOptsB = pm_chat_opts_b_default();
+    let oc: PmChatOptsC = pm_chat_opts_c_default();
+    h_chat_body(&req32, &tools0, &oa32, &ob, &oc);
+    h_cases_j9();
+}
+
+fn h_custom_replay(id: Str, native: Json) {
+    h_case(id);
+    let parts: Vec<PmPart> = h_parts1(h_call_part_native(h_lit("call_9"), h_lit("apply_patch"), h_j("{\"patch\":\"*** Begin\",\"timeout\":5000}"), native));
+    let req: PmChatRequest = h_chat_req(h_msgs1(h_m_asst_parts(str_empty(), None, parts)));
+    let tools: Vec<PmOpenAiTool> = h_otools1(h_otool_patch());
+    let oa: PmChatOptsA = pm_chat_opts_a_default();
+    let ob: PmChatOptsB = pm_chat_opts_b_default();
+    let oc: PmChatOptsC = pm_chat_opts_c_default();
+    oc.freeform_formats.push(h_lit("lark"));
+    h_chat_body(&req, &tools, &oa, &ob, &oc);
+}
+
+fn h_cases_j9() {
+    h_custom_replay(h_lit("J33"), Json::Null);
+    h_custom_replay(h_lit("J34"), pm_o1(h_lit("meta"), h_j("{\"header\":\"// @options: { \\\"timeout\\\" : 5000 }\"}")));
+    h_custom_replay(h_lit("J35"), pm_o1(h_lit("meta"), h_j("{\"header\":\"// @options: {\\\"timeout\\\":9999}\"}")));
+    h_case(h_lit("J36"));
+    let req36: PmChatRequest = h_chat_req(h_msgs1(h_user(h_lit("hi"))));
+    let oa36: PmChatOptsA = pm_chat_opts_a_default();
+    oa36.has_stop = true;
+    let ob: PmChatOptsB = pm_chat_opts_b_default();
+    let oc: PmChatOptsC = pm_chat_opts_c_default();
+    let tools0: Vec<PmOpenAiTool> = h_otools0();
+    h_chat_body(&req36, &tools0, &oa36, &ob, &oc);
+    h_case(h_lit("J37"));
+    let oa37: PmChatOptsA = pm_chat_opts_a_default();
+    oa37.stream_usage = false;
+    h_chat_body(&req36, &tools0, &oa37, &ob, &oc);
+}
+
+// --- K: json_to_string ---
+
+fn h_json_case(label: Str, v: Json) {
+    h_line(str_cat(str_cat(label, h_lit(" ")), h_json(&v)));
+}
+
+fn h_cases_k() {
+    h_case(h_lit("K01"));
+    h_json_case(h_lit("f1.0"), json_float(1.0));
+    h_json_case(h_lit("f0.1"), json_float(0.1));
+    h_json_case(h_lit("f1e20"), json_float(100000000000000000000.0));
+    h_json_case(h_lit("f-0.0"), Json::Float(9223372036854775808));
+    h_json_case(h_lit("f2.5"), json_float(2.5));
+    h_json_case(h_lit("f1e-7"), json_float(0.0000001));
+    h_json_case(h_lit("f100"), json_float(100.0));
+    h_json_case(h_lit("f0.0001"), json_float(0.0001));
+    h_cases_k2();
+}
+
+fn h_cases_k2() {
+    h_json_case(h_lit("f123456789"), json_float(123456789.0));
+    h_json_case(h_lit("f1e21"), json_float(1000000000000000000000.0));
+    h_json_case(h_lit("int"), Json::Int(0 - 3));
+    h_json_case(h_lit("esc"), Json::Text(h_esc_source()));
+    h_json_case(h_lit("nested"), h_j("{\"a\":[1,2.5,\"x\",true,null],\"b\":{\"c\":[]}}"));
+    h_json_case(h_lit("bool"), Json::Bool(true));
+    h_json_case(h_lit("null"), Json::Null);
+}
+
+fn h_esc_source() -> Str {
+    let v: Vec<u8> = Vec::new();
+    h_push_str_bytes(&v, h_lit("quote"));
+    h_b(&v, 34);
+    h_push_str_bytes(&v, h_lit(" back"));
+    h_b(&v, 92);
+    h_push_str_bytes(&v, h_lit(" slash"));
+    h_b(&v, 10);
+    h_push_str_bytes(&v, h_lit(" tab"));
+    h_b(&v, 9);
+    h_push_str_bytes(&v, h_lit(" ctrl"));
+    h_b(&v, 1);
+    h_push_str_bytes(&v, h_lit(" uni"));
+    h_b(&v, 195);
+    h_b(&v, 169);
+    return str_from_vec(v);
+}
+
+fn h_push_str_bytes(v: &Vec<u8>, s: Str) {
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        v.push(str_byte(s, i as u64) as u8);
+        i = i + 1;
+    }
+}
+
+// --- L: decode_base64 ---
+
+fn h_b64_case(label: Str, s: Str) {
+    let out: Str = str_cat(label, h_lit(" "));
+    match pm_decode_base64(s) {
+        Some(bytes) => { out = str_cat(out, str_cat(h_lit("some:"), h_esc(bytes))); },
+        None => { out = str_cat(out, h_lit("none")); }
+    };
+    h_line(out);
+}
+
+fn h_cases_l() {
+    h_case(h_lit("L01"));
+    h_b64_case(h_lit("hello"), h_lit("aGVsbG8="));
+    h_b64_case(h_lit("nopad"), h_lit("aGVsbG8"));
+    h_b64_case(h_lit("badchar"), h_lit("aGVs*bG8="));
+    h_b64_case(h_lit("empty"), str_empty());
+    h_b64_case(h_lit("eq4"), h_lit("===="));
+    h_b64_case(h_lit("ab"), h_lit("YWI="));
+    h_b64_case(h_lit("a"), h_lit("YQ=="));
+    h_b64_case(h_lit("mid"), h_lit("Y=Q="));
+    h_b64_case(h_lit("short"), h_lit("YQ"));
+    h_b64_case(h_lit("hash"), h_lit("####"));
+}
+
+// --- M: hosted_result / hosted_events ---
+
+fn h_hosted_case(id: Str, item: Json) {
+    h_case(id);
+    let result: PmHostedResultOut = pm_meta_hosted_result(&item);
+    if result.ok {
+        h_line(str_cat(h_lit("result ok "), h_json(&result.result)));
+    } else {
+        let e: PmError = pm_event_error(result.message);
+        h_line(str_cat(h_lit("result "), h_error(&e)));
+    };
+    h_line(h_lit("events:"));
+    let step: PmStepResult = pm_meta_hosted_events(&item);
+    h_step_print(&step);
+}
+
+fn h_cases_m() {
+    h_hosted_case(h_lit("M01"), h_j("{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"action\":{\"query\":\"cats\"}}"));
+    h_hosted_case(h_lit("M02"), h_j("{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"error\":{\"code\":\"x\",\"message\":\"bad\"}}"));
+    h_hosted_case(h_lit("M03"), h_j("{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"error\":null,\"action\":{}}"));
+    h_hosted_case(h_lit("M04"), h_j("{\"type\":\"image_generation_call\",\"id\":\"ig_1\",\"result\":\"iVBORw0KGgo=\"}"));
+    h_hosted_case(h_lit("M05"), h_j("{\"type\":\"image_generation_call\",\"id\":\"ig_1\",\"result\":\"iVBORw0KGgo=\",\"output_format\":\"jpeg\"}"));
+    h_hosted_case(h_lit("M06"), h_j("{\"type\":\"image_generation_call\",\"id\":\"ig_1\",\"result\":\"aGVsbG8=\"}"));
+    h_cases_m2();
+}
+
+fn h_cases_m2() {
+    h_hosted_case(h_lit("M07"), h_j("{\"type\":\"image_generation_call\",\"id\":\"ig_1\",\"result\":\"\"}"));
+    h_hosted_case(h_lit("M08"), h_j("{\"type\":\"image_generation_call\",\"id\":\"ig_1\"}"));
+    h_hosted_case(h_lit("M09"), h_j("{\"type\":\"image_generation_call\",\"id\":\"ig_1\",\"result\":\"aGVsbG8\"}"));
+    h_hosted_case(h_lit("M10"), h_j("{\"type\":\"image_generation_call\",\"id\":\"ig_1\",\"result\":5}"));
+    h_hosted_case(h_lit("M11"), h_j("{\"type\":\"image_generation_call\",\"id\":\"ig_1\",\"error\":{\"code\":\"e\"},\"result\":\"iVBORw0KGgo=\"}"));
+    h_hosted_case(h_lit("M12"), h_j("{\"type\":\"file_search_call\",\"id\":\"fs_1\"}"));
+    h_hosted_case(h_lit("M13"), h_j("{\"id\":\"x_1\"}"));
+    h_hosted_case(h_lit("M14"), h_j("{\"type\":\"web_search_call\",\"action\":{\"query\":\"dogs\"}}"));
+}
+
+// --- N: Meta responses parser ---
+
+fn h_msg_added(id: Str) -> Str {
+    return str_cat(str_cat(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\""), id), h_lit("\",\"role\":\"assistant\",\"content\":[]}}"));
+}
+
+fn h_msg_done(id: Str, text: Str, annotations: Str) -> Str {
+    let out: Str = str_cat(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\""), id);
+    out = str_cat(out, str_cat(h_lit("\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\""), text));
+    out = str_cat(out, str_cat(h_lit("\",\"annotations\":"), annotations));
+    out = str_cat(out, h_lit("}]}}"));
+    return out;
+}
+
+fn h_completed(output: Str, usage: Str) -> Str {
+    return str_cat(str_cat(h_lit("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":"), output), str_cat(str_cat(h_lit(",\"usage\":"), usage), h_lit("}}")));
+}
+
+fn h_usage_basic() -> Str {
+    return h_lit("{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}");
+}
+
+fn h_meta_case(mint: &i64, id: Str, payloads: Vec<Str>) {
+    h_case(id);
+    h_run_meta(mint, payloads, false, Vec::new());
+}
+
+fn h_cases_n1(mint: &i64) {
+    let p: Vec<Str> = h_payloads1(h_msg_added(h_lit("msg_1")));
+    p.push(h_lit("{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"Hel\"}"));
+    p.push(h_lit("{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"lo\"}"));
+    p.push(h_lit("{\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"text\":\"Hello\"}"));
+    p.push(h_msg_done(h_lit("msg_1"), h_lit("Hello"), h_lit("[{\"type\":\"url_citation\",\"url\":\"https://x.test\",\"title\":\"X\"}]")));
+    p.push(h_completed(h_lit("[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\",\"annotations\":[]}]}]"), h_usage_basic()));
+    h_meta_case(mint, h_lit("N01"), p);
+    h_cases_n2(mint);
+}
+
+fn h_cases_n2(mint: &i64) {
+    let p: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"\"}}"));
+    p.push(h_lit("{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"ci\"}"));
+    p.push(h_lit("{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"ty\\\":\\\"SF\\\"}\"}"));
+    p.push(h_lit("{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_1\",\"arguments\":\"{\\\"city\\\":\\\"SF\\\"}\"}"));
+    p.push(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"SF\\\"}\"}}"));
+    p.push(h_completed(h_lit("[{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"SF\\\"}\"}]"), h_usage_basic()));
+    h_meta_case(mint, h_lit("N02"), p);
+    h_cases_n3(mint);
+}
+
+fn h_cases_n3(mint: &i64) {
+    let p: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"f\",\"arguments\":\"\"}}"));
+    p.push(h_lit("{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"a\\\":1}\"}"));
+    p.push(h_lit("{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_1\",\"arguments\":\"{\\\"b\\\":2}\"}"));
+    p.push(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"f\",\"arguments\":\"{\\\"b\\\":2}\"}}"));
+    h_meta_case(mint, h_lit("N03"), p);
+    let p4: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"f\",\"arguments\":\"\"}}"));
+    p4.push(h_lit("{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"not json\"}"));
+    p4.push(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"f\",\"arguments\":\"not json\"}}"));
+    h_meta_case(mint, h_lit("N04"), p4);
+    h_meta_case(mint, h_lit("N05"), h_payloads1(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"f\",\"arguments\":\"\"}}")));
+    h_meta_case(mint, h_lit("N06"), h_payloads1(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"f\",\"arguments\":\"{\\\"x\\\":1}\"}}")));
+    h_cases_n4(mint);
+}
+
+fn h_cases_n4(mint: &i64) {
+    let p: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]}}"));
+    p.push(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"thought\"}]}}"));
+    p.push(h_completed(h_lit("[{\"type\":\"reasoning\",\"id\":\"rs_2\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"thought\"}]},{\"type\":\"function_call\",\"id\":\"fc_9\",\"call_id\":\"call_9\",\"name\":\"f\",\"arguments\":\"{}\"}]"), h_usage_basic()));
+    h_meta_case(mint, h_lit("N07"), p);
+    let p8: Vec<Str> = h_payloads1(h_msg_added(h_lit("msg_1")));
+    p8.push(h_msg_done(h_lit("msg_1"), h_lit("hi"), h_lit("[]")));
+    p8.push(h_msg_done(h_lit("msg_1"), h_lit("hi"), h_lit("[]")));
+    h_meta_case(mint, h_lit("N08"), p8);
+    let p9: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"action\":{\"query\":\"cats\"}}}"));
+    p9.push(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"action\":{\"query\":\"cats\"}}}"));
+    h_meta_case(mint, h_lit("N09"), p9);
+    h_meta_case(mint, h_lit("N10"), h_payloads1(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"image_generation_call\",\"id\":\"ig_1\",\"result\":\"iVBORw0KGgo=\"}}")));
+    h_meta_case(mint, h_lit("N11"), h_payloads1(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"image_generation_call\",\"id\":\"ig_1\",\"result\":\"aGVsbG8\"}}")));
+    h_cases_n5(mint);
+}
+
+fn h_cases_n5(mint: &i64) {
+    let p: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]}}"));
+    p.push(h_lit("{\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"delta\":\"th\"}"));
+    p.push(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"a\"},{\"type\":\"summary_text\",\"text\":\"b\"}]}}"));
+    h_meta_case(mint, h_lit("N12"), p);
+    h_meta_case(mint, h_lit("N13"), h_payloads1(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"deep\"}]}}")));
+    h_meta_case(mint, h_lit("N14"), h_payloads1(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"solo\"}]}}")));
+    let p15: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]}}"));
+    p15.push(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_2\",\"summary\":[]}}"));
+    h_meta_case(mint, h_lit("N15"), p15);
+    h_cases_n6(mint);
+}
+
+fn h_cases_n6(mint: &i64) {
+    let p: Vec<Str> = h_payloads1(h_msg_added(h_lit("msg_1")));
+    p.push(h_lit("{\"type\":\"response.refusal.delta\",\"item_id\":\"msg_1\",\"delta\":\"I can't\"}"));
+    p.push(h_lit("{\"type\":\"response.refusal.done\",\"item_id\":\"msg_1\",\"refusal\":\"I can't\"}"));
+    p.push(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"I can't\"}]}}"));
+    p.push(h_completed(h_lit("[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"I can't\"}]}]"), h_usage_basic()));
+    h_meta_case(mint, h_lit("N16"), p);
+    let p17: Vec<Str> = h_payloads1(h_msg_added(h_lit("msg_1")));
+    p17.push(str_cat(h_lit("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":"), str_cat(h_usage_basic(), h_lit("}}"))));
+    h_meta_case(mint, h_lit("N17"), p17);
+    h_meta_case(mint, h_lit("N18"), h_payloads1(str_cat(h_lit("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"usage\":"), str_cat(h_usage_basic(), h_lit("}}")))));
+    let p19: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"f\",\"arguments\":\"{}\"}}"));
+    p19.push(str_cat(h_lit("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"usage\":"), str_cat(h_usage_basic(), h_lit("}}"))));
+    h_meta_case(mint, h_lit("N19"), p19);
+    h_cases_n7(mint);
+}
+
+fn h_cases_n7(mint: &i64) {
+    h_meta_case(mint, h_lit("N20"), h_payloads1(h_lit("{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}}")));
+    h_meta_case(mint, h_lit("N21"), h_payloads1(h_lit("{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"quota out\"}}}")));
+    h_meta_case(mint, h_lit("N22"), h_payloads1(h_lit("{\"type\":\"error\",\"status\":429,\"error\":{\"message\":\"slow down\"}}")));
+    h_meta_case(mint, h_lit("N23"), h_payloads1(h_lit("{\"type\":\"error\",\"message\":\"oops\"}")));
+    h_meta_case(mint, h_lit("N24"), h_payloads1(h_lit("{\"error\":{\"message\":\"x\"}}")));
+    h_meta_case(mint, h_lit("N25"), h_payloads1(h_lit("not json")));
+    h_meta_case(mint, h_lit("N26"), h_payloads1(h_lit("{\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}")));
+    h_meta_case(mint, h_lit("N27"), h_payloads1(h_lit("{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}")));
+    h_cases_n8(mint);
+}
+
+fn h_cases_n8(mint: &i64) {
+    h_case(h_lit("N28"));
+    let p28: Vec<Str> = h_payloads1(h_msg_added(h_lit("msg_1")));
+    p28.push(h_lit("{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"hi\"}"));
+    h_run_meta(mint, p28, true, Vec::new());
+    h_case(h_lit("N29"));
+    let p29: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"custom_tool_call\",\"id\":\"ctc_1\",\"call_id\":\"call_1\",\"name\":\"apply_patch\",\"input\":\"\"}}"));
+    p29.push(h_lit("{\"type\":\"response.custom_tool_call_input.delta\",\"item_id\":\"ctc_1\",\"delta\":\"*** Begin\"}"));
+    p29.push(h_lit("{\"type\":\"response.custom_tool_call_input.delta\",\"item_id\":\"ctc_1\",\"delta\":\" Patch\"}"));
+    p29.push(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"custom_tool_call\",\"id\":\"ctc_1\",\"call_id\":\"call_1\",\"name\":\"apply_patch\",\"input\":\"*** Begin Patch\"}}"));
+    h_run_meta(mint, p29, false, h_customs_patch());
+    h_cases_n9(mint);
+}
+
+fn h_cases_n9(mint: &i64) {
+    h_case(h_lit("N30"));
+    h_run_meta(mint, h_payloads1(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"custom_tool_call\",\"id\":\"ctc_1\",\"call_id\":\"call_1\",\"name\":\"apply_patch\",\"input\":\"// @options: {\\\"timeout\\\":5000}\\n*** Begin\"}}")), false, h_customs_patch());
+    h_case(h_lit("N31"));
+    let p31: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"custom_tool_call\",\"id\":\"ctc_1\",\"call_id\":\"call_1\",\"name\":\"apply_patch\",\"input\":\"abc\"}}"));
+    p31.push(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"custom_tool_call\",\"id\":\"ctc_1\",\"call_id\":\"call_1\",\"name\":\"apply_patch\",\"input\":\"xyz\"}}"));
+    h_run_meta(mint, p31, false, h_customs_patch());
+    h_cases_n10(mint);
+}
+
+fn h_cases_n10(mint: &i64) {
+    let p32: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[]}}"));
+    p32.push(h_lit("{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"working\"}"));
+    h_meta_case(mint, h_lit("N32"), p32);
+    let p33: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"phase\":\"weird\",\"content\":[]}}"));
+    p33.push(h_lit("{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"hi\"}"));
+    h_meta_case(mint, h_lit("N33"), p33);
+    let p34: Vec<Str> = h_payloads1(h_msg_added(h_lit("msg_1")));
+    p34.push(h_msg_done(h_lit("msg_1"), h_lit("full text"), h_lit("[]")));
+    h_meta_case(mint, h_lit("N34"), p34);
+    let p35: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"id\":\"cmp_1\",\"encrypted_content\":\"enc-data\"}}"));
+    p35.push(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"id\":\"cmp_1\",\"encrypted_content\":\"enc-data\"}}"));
+    h_meta_case(mint, h_lit("N35"), p35);
+    h_meta_case(mint, h_lit("N36"), h_payloads1(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"id\":\"cmp_1\"}}")));
+    h_cases_n11(mint);
+}
+
+fn h_cases_n11(mint: &i64) {
+    let p37: Vec<Str> = h_payloads1(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}"));
+    p37.push(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"reasoning\",\"summary\":[]}}"));
+    h_meta_case(mint, h_lit("N37"), p37);
+    h_case(h_lit("N38"));
+    let body38: Str = str_cat(h_lit(": comment\ndata: "), h_msg_added(h_lit("msg_1")));
+    let body38b: Str = str_cat(body38, h_lit("\n\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"hi\"}\n\ndata: [DONE]\n\n"));
+    h_run_meta_sse(mint, body38b, false, Vec::new());
+    h_case(h_lit("N39"));
+    let body39: Str = str_cat(h_lit("data: "), h_completed(h_lit("[]"), h_usage_basic()));
+    let body39b: Str = str_cat(body39, h_lit("\n\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"late\"}\n\n"));
+    h_run_meta_sse(mint, body39b, false, Vec::new());
+    h_cases_n12(mint);
+}
+
+fn h_cases_n12(mint: &i64) {
+    h_meta_case(mint, h_lit("N40"), h_payloads1(h_lit("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_9\",\"service_tier\":\"flex\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":50,\"total_tokens\":150,\"input_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":10},\"output_tokens_details\":{\"reasoning_tokens\":20},\"cost\":0.25,\"copilot_usage\":{\"total_nano_aiu\":5000000000}}}}")));
+    h_meta_case(mint, h_lit("N41"), h_payloads1(h_lit("{\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"copilot_usage\":{\"total_nano_aiu\":5000000000}}}}")));
+    h_meta_case(mint, h_lit("N42"), h_payloads1(h_lit("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"f\",\"namespace\":\"ns1\",\"arguments\":\"\"}}")));
+    let p43: Vec<Str> = h_payloads1(h_msg_added(h_lit("msg_1")));
+    p43.push(h_lit("{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_other\",\"delta\":\"hi\"}"));
+    h_meta_case(mint, h_lit("N43"), p43);
+    let p44: Vec<Str> = h_payloads1(h_msg_added(h_lit("msg_1")));
+    p44.push(h_lit("{\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"text\":\"hi\"}"));
+    h_meta_case(mint, h_lit("N44"), p44);
+    h_meta_case(mint, h_lit("N45"), h_payloads1(h_lit("{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_nope\",\"delta\":\"x\"}")));
+    h_meta_case(mint, h_lit("N47"), h_payloads1(h_lit("{\"type\":\"response.refusal.delta\",\"item_id\":\"msg_1\"}")));
+    h_meta_case(mint, h_lit("N48"), h_payloads1(h_lit("{\"type\":\"response.output_item.done\",\"output_index\":0}")));
+}
+
+// --- O: Messages parser ---
+
+fn h_anth_start() -> Str {
+    return h_lit("{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}");
+}
+
+fn h_anth_case(id: Str, payloads: Vec<Str>) {
+    h_case(id);
+    h_run_anth(payloads);
+}
+
+fn h_cases_o1() {
+    let p: Vec<Str> = h_payloads1(h_anth_start());
+    p.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"));
+    p.push(h_lit("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}"));
+    p.push(h_lit("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}"));
+    p.push(h_lit("{\"type\":\"content_block_stop\",\"index\":0}"));
+    p.push(h_lit("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}"));
+    p.push(h_lit("{\"type\":\"message_stop\"}"));
+    h_anth_case(h_lit("O01"), p);
+    h_cases_o2();
+}
+
+fn h_cases_o2() {
+    let p: Vec<Str> = h_payloads1(h_anth_start());
+    p.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"a\"}}"));
+    p.push(h_lit("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"b\"}}"));
+    p.push(h_lit("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"c\"}}"));
+    p.push(h_lit("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"thought\"}}"));
+    p.push(h_lit("{\"type\":\"content_block_stop\",\"index\":0}"));
+    p.push(h_lit("{\"type\":\"message_stop\"}"));
+    h_anth_case(h_lit("O02"), p);
+    h_cases_o3();
+}
+
+fn h_cases_o3() {
+    let p: Vec<Str> = h_payloads1(h_anth_start());
+    p.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_weather\",\"input\":{}}}"));
+    p.push(h_lit("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"ci\"}}"));
+    p.push(h_lit("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"ty\\\":\\\"SF\\\"}\"}}"));
+    p.push(h_lit("{\"type\":\"content_block_stop\",\"index\":0}"));
+    p.push(h_lit("{\"type\":\"message_stop\"}"));
+    h_anth_case(h_lit("O03"), p);
+    let p4: Vec<Str> = h_payloads1(h_anth_start());
+    p4.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"SF\"}}}"));
+    p4.push(h_lit("{\"type\":\"content_block_stop\",\"index\":0}"));
+    h_anth_case(h_lit("O04"), p4);
+    h_cases_o4();
+}
+
+fn h_cases_o4() {
+    let p: Vec<Str> = h_payloads1(h_anth_start());
+    p.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"f\",\"input\":{}}}"));
+    p.push(h_lit("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"not json\"}}"));
+    p.push(h_lit("{\"type\":\"content_block_stop\",\"index\":0}"));
+    h_anth_case(h_lit("O05"), p);
+    let p6: Vec<Str> = h_payloads1(h_anth_start());
+    p6.push(h_lit("{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"f\",\"input\":{}}}"));
+    p6.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"g\",\"input\":{}}}"));
+    p6.push(h_lit("{\"type\":\"message_stop\"}"));
+    h_anth_case(h_lit("O06"), p6);
+    h_cases_o5();
+}
+
+fn h_cases_o5() {
+    let p: Vec<Str> = h_payloads1(h_anth_start());
+    p.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srv_1\",\"name\":\"web_search\",\"input\":{\"query\":\"cats\"}}}"));
+    p.push(h_lit("{\"type\":\"content_block_stop\",\"index\":0}"));
+    p.push(h_lit("{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srv_1\",\"content\":[{\"type\":\"web_search_result\",\"title\":\"Cats\",\"url\":\"https://x.test\"}]}}"));
+    p.push(h_lit("{\"type\":\"message_stop\"}"));
+    h_anth_case(h_lit("O07"), p);
+    let p8: Vec<Str> = h_payloads1(h_anth_start());
+    p8.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srv_1\",\"content\":{\"type\":\"web_search_tool_result_error\",\"error_code\":\"unavailable\"}}}"));
+    h_anth_case(h_lit("O08"), p8);
+    h_cases_o6();
+}
+
+fn h_cases_o6() {
+    let p: Vec<Str> = h_payloads1(h_anth_start());
+    p.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\",\"content\":\"summary text\"}}"));
+    p.push(h_lit("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"more summary\"}}"));
+    p.push(h_lit("{\"type\":\"content_block_stop\",\"index\":0}"));
+    p.push(h_lit("{\"type\":\"message_stop\"}"));
+    h_anth_case(h_lit("O09"), p);
+    let p10: Vec<Str> = h_payloads1(h_anth_start());
+    p10.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\",\"content\":\"summary text\"}}"));
+    p10.push(h_lit("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":null}}"));
+    p10.push(h_lit("{\"type\":\"content_block_stop\",\"index\":0}"));
+    h_anth_case(h_lit("O10"), p10);
+    let p11: Vec<Str> = h_payloads1(h_anth_start());
+    p11.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"abc123\"}}"));
+    p11.push(h_lit("{\"type\":\"content_block_stop\",\"index\":0}"));
+    h_anth_case(h_lit("O11"), p11);
+    h_cases_o7();
+}
+
+fn h_cases_o7() {
+    h_anth_case(h_lit("O12"), h_payloads1(h_lit("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}")));
+    h_anth_case(h_lit("O13"), h_payloads1(h_lit("{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":5}}")));
+    h_anth_case(h_lit("O14"), h_payloads1(h_lit("{\"type\":\"error\",\"error\":{\"message\":\"plain failure\"}}")));
+    let p15: Vec<Str> = h_payloads1(h_lit("{\"type\":\"ping\"}"));
+    p15.push(h_lit("{\"type\":\"foo\"}"));
+    p15.push(h_lit("not json"));
+    h_anth_case(h_lit("O15"), p15);
+    let p16: Vec<Str> = h_payloads1(h_anth_start());
+    p16.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"name\":\"f\",\"input\":{}}}"));
+    h_anth_case(h_lit("O16"), p16);
+    h_cases_o8();
+}
+
+fn h_stop_case(id: Str, delta: Str) {
+    let p: Vec<Str> = h_payloads1(h_anth_start());
+    p.push(delta);
+    p.push(h_lit("{\"type\":\"message_stop\"}"));
+    h_anth_case(id, p);
+}
+
+fn h_cases_o8() {
+    h_stop_case(h_lit("O17"), h_lit("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}"));
+    h_stop_case(h_lit("O18"), h_lit("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":\"policy\",\"explanation\":\"refused\"}}}"));
+    h_stop_case(h_lit("O19"), h_lit("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}"));
+    h_stop_case(h_lit("O20"), h_lit("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"weird_reason\"}}"));
+    h_cases_o9();
+}
+
+fn h_cases_o9() {
+    let p: Vec<Str> = h_payloads1(h_lit("{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"iterations\":[{\"type\":\"message\",\"input_tokens\":5,\"cache_read_input_tokens\":2,\"cache_creation_input_tokens\":1,\"output_tokens\":3,\"output_tokens_details\":{\"thinking_tokens\":2}},{\"type\":\"fallback_message\",\"input_tokens\":4,\"output_tokens\":2}],\"cost\":0.5}}}"));
+    p.push(h_lit("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}"));
+    p.push(h_lit("{\"type\":\"message_stop\"}"));
+    h_anth_case(h_lit("O21"), p);
+    h_case(h_lit("O22"));
+    let body22: Str = str_cat(h_lit("event: foo\ndata: "), h_anth_start());
+    let body22b: Str = str_cat(body22, str_cat(h_lit("\n\nevent: message_start\ndata: "), h_anth_start()));
+    let body22c: Str = str_cat(body22b, h_lit("\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
+    h_run_anth_sse(body22c, false);
+    h_case(h_lit("O23"));
+    let body23: Str = str_cat(h_lit("event: foo\ndata: "), h_anth_start());
+    let body23b: Str = str_cat(body23, h_lit("\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
+    h_run_anth_sse(body23b, true);
+    h_cases_o10();
+}
+
+fn h_cases_o10() {
+    let p24: Vec<Str> = h_payloads1(h_anth_start());
+    p24.push(h_lit("{\"type\":\"content_block_delta\",\"index\":5,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}"));
+    h_anth_case(h_lit("O24"), p24);
+    let p25: Vec<Str> = h_payloads1(h_anth_start());
+    p25.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"));
+    p25.push(h_lit("{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"s1\"}}"));
+    p25.push(h_lit("{\"type\":\"message_stop\"}"));
+    h_anth_case(h_lit("O25"), p25);
+    let p27: Vec<Str> = h_payloads1(h_anth_start());
+    p27.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"initial thought\",\"signature\":\"sig9\"}}"));
+    p27.push(h_lit("{\"type\":\"content_block_stop\",\"index\":0}"));
+    h_anth_case(h_lit("O27"), p27);
+    let p28: Vec<Str> = h_payloads1(h_anth_start());
+    p28.push(h_lit("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"image\",\"source\":{}}}"));
+    p28.push(h_lit("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}"));
+    h_anth_case(h_lit("O28"), p28);
+    h_anth_case(h_lit("O29"), h_payloads1(h_lit("{\"error\":{\"type\":\"api_error\",\"message\":\"x\"}}")));
+    let p30: Vec<Str> = h_payloads1(h_anth_start());
+    p30.push(h_lit("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}"));
+    p30.push(h_lit("{\"type\":\"message_stop\"}"));
+    h_anth_case(h_lit("O30"), p30);
+}
+
+// --- P: SSE framing ---
+
+fn h_bom() -> Str {
+    let v: Vec<u8> = Vec::new();
+    h_b(&v, 239);
+    h_b(&v, 187);
+    h_b(&v, 191);
+    return str_from_vec(v);
+}
+
+fn h_cases_p(mint: &i64) {
+    h_case(h_lit("P01"));
+    h_run_meta_sse(mint, str_cat(str_cat(h_bom(), h_lit("data: ")), str_cat(h_msg_added(h_lit("msg_1")), h_lit("\n\n"))), false, Vec::new());
+    h_case(h_lit("P02"));
+    h_run_meta_sse(mint, str_cat(h_lit("data: null\n\n: keepalive\n\ndata: "), str_cat(h_msg_added(h_lit("msg_1")), h_lit("\n\n"))), false, Vec::new());
+    h_case(h_lit("P03"));
+    h_run_meta_sse(mint, h_lit("data: {\"type\":\"response.output_text.delta\",\ndata: \"item_id\":\"msg_1\",\"delta\":\"hi\"}\n\n"), false, Vec::new());
+    h_case(h_lit("P04"));
+    h_run_meta_sse(mint, str_cat(h_lit("data: "), h_msg_added(h_lit("msg_1"))), false, Vec::new());
+    h_cases_p2(mint);
+}
+
+fn h_cases_p2(mint: &i64) {
+    h_case(h_lit("P05"));
+    h_run_meta_sse(mint, str_cat(h_lit("data: "), str_cat(h_msg_added(h_lit("msg_1")), h_lit("\r\r"))), false, Vec::new());
+    h_case(h_lit("P06"));
+    h_run_meta_sse(mint, str_cat(h_lit("data: "), str_cat(h_msg_added(h_lit("msg_1")), h_lit("\r"))), false, Vec::new());
+    h_case(h_lit("P07"));
+    let body: Str = str_cat(h_lit("event: message_start\r\ndata: "), h_anth_start());
+    let body2: Str = str_cat(body, h_lit("\r\n\r\nevent: message_stop\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n"));
+    h_run_anth_sse(body2, false);
+}
+
+fn main() -> i64 {
+    h_cases_a();
+    h_cases_b();
+    h_cases_c();
+    h_cases_d();
+    h_cases_e();
+    h_cases_f1();
+    h_cases_g();
+    h_cases_h();
+    h_cases_i1();
+    h_cases_j1();
+    h_cases_k();
+    h_cases_l();
+    h_cases_m();
+    let mint: i64 = 0;
+    h_cases_n1(&mint);
+    h_cases_o1();
+    h_cases_p(&mint);
+    return 0;
+}

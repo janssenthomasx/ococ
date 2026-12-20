@@ -1,0 +1,7 @@
+@import "../src/provider_meta.sla"
+
+fn main() -> i64 {
+    let e: PmError = pm_classify(str_from_string("rate limit exceeded"), Some(429), None, None);
+    str_println(e.problem);
+    return 0;
+}

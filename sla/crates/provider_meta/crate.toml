@@ -1,0 +1,4 @@
+name = "provider_meta"
+deps = ["str_util", "float_bits_util", "message", "json", "mime", "effort_updates", "form_elicitation"]
+entry = "src/provider_meta.sla"
+oracle = "lib/provider_meta.ml"

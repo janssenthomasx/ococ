@@ -111,6 +111,7 @@ members = [
     "generation",
     "x25519",
     "provider_packages",
+    "provider_meta",
     "mcp_resilience",
     "reference",
     "identity_wire",
