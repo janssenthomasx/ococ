@@ -96,7 +96,7 @@ members = [
     "shell_registry",
     "runner_multistep",
     "file_access",
-    "config_update",
+    "config_update", "deps",
     "x25519",
     "provider_packages",
     "mcp_resilience",

@@ -1,0 +1,667 @@
+// Deps -- SLA port of lib/deps.ml (startup system-dependency
+// check: required/optional tool detection, install hints and
+// argv, first-run marker, interactive install gate).
+//
+// Representation mappings (behavior identical):
+//   - Which_util.which / is_executable -> which_which /
+//     which_is_executable (which_util crate, real stat/access
+//     approximation per GAPS.md G11).
+//   - The ?getenv callback -> DpGetenv: mode 0 is the
+//     original default rule (path given -> always None, else
+//     Sys.getenv_opt via sys_getenv_opt); mode 1 is an
+//     explicit assoc table (GAPS.md G10).
+//   - Sys.readdir -> sa_std_fs_read_dir_entries; entries are
+//     sorted with OCaml String.compare (byte lexicographic)
+//     exactly like the original.
+//   - Sys.file_exists / mkdir / open_out for the first-run
+//     marker -> fs_stat_follow / sa_fs_mkdir_p /
+//     sa_fs_write_file, failures swallowed like the original
+//     try/with.
+//   - gate's injected read_line / write / run_command ->
+//     DpGateIo: scripted answers, collected writes, and a
+//     run_command that records argv and creates the scripted
+//     tool files (the test seam the original exposes).
+//   - run_install (Unix.create_process + waitpid) has no
+//     subprocess surface in SLA (GAPS.md G66): it returns 1,
+//     matching the empty-argv and spawn-failure arms.
+//   - (int option * string) results -> DpCheck; string list
+//     option -> DpArgv (Option<Vec<_>> is unavailable).
+@import "../../str_util/src/str_util.sla"
+@import "../../env_util/src/env_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "../../fs_util/src/fs_util.sla"
+@import "../../which_util/src/which_util.sla"
+@import "sa_std/fs.sai"
+
+struct DpDep {
+    name: Str,
+    purpose: Str,
+    required: bool,
+}
+
+fn dp_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn dp_i64_str(v: i64) -> Str {
+    if v == 0 { return dp_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn dp_required_deps() -> Vec<DpDep> {
+    let deps: Vec<DpDep> = Vec::new();
+    deps.push(DpDep {
+        name: dp_s("sqlite3"),
+        purpose: dp_s("session and credential database"),
+        required: true,
+    });
+    return deps;
+}
+
+fn dp_optional_deps() -> Vec<DpDep> {
+    let deps: Vec<DpDep> = Vec::new();
+    deps.push(DpDep { name: dp_s("curl"), purpose: dp_s("HTTP fallback if sqrequest is missing"), required: false });
+    deps.push(DpDep { name: dp_s("zstd"), purpose: dp_s("request compression (falls back to plain)"), required: false });
+    deps.push(DpDep { name: dp_s("gzip"), purpose: dp_s("request compression (falls back to plain)"), required: false });
+    deps.push(DpDep { name: dp_s("ffmpeg"), purpose: dp_s("image resizing"), required: false });
+    deps.push(DpDep { name: dp_s("git"), purpose: dp_s("project, worktree and snapshot features"), required: false });
+    deps.push(DpDep { name: dp_s("openssl"), purpose: dp_s("cloud credential signing"), required: false });
+    deps.push(DpDep { name: dp_s("rg"), purpose: dp_s("fast grep tool"), required: false });
+    return deps;
+}
+
+struct DpGetenv {
+    mode: i64,
+    table: Vec<EnvPair>,
+}
+
+fn dp_getenv_default() -> DpGetenv {
+    return DpGetenv { mode: 0, table: Vec::new() };
+}
+
+fn dp_getenv(ge: &DpGetenv, path_given: bool, name: Str) -> Option<Str> {
+    if ge.mode == 1 {
+        return env_assoc_opt(ge.table, name);
+    };
+    if path_given { return None; };
+    return sys_getenv_opt(name);
+}
+
+fn dp_env_override(name: Str) -> Option<Str> {
+    if str_equal(name, dp_s("rg")) { return Some(dp_s("OPENCODE_RIPGREP_PATH")); };
+    if str_equal(name, dp_s("ffmpeg")) { return Some(dp_s("OPENCODE_FFMPEG_PATH")); };
+    return None;
+}
+
+// OCaml String.compare: unsigned byte lexicographic.
+fn dp_str_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let ca: i64 = str_byte(a, i);
+        let cb: i64 = str_byte(b, i);
+        if ca != cb { return ca - cb; };
+        i = i + 1;
+    }
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn dp_sort_strs(v: &Vec<Str>) {
+    let i: i64 = 1;
+    while i < len(v) {
+        let j: i64 = i;
+        while j > 0 && dp_str_compare(v[j - 1], v[j]) > 0 {
+            let tmp: Str = v[j - 1];
+            v[j - 1] = v[j];
+            v[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn dp_readdir(path: Str) -> Option<Vec<Str>> {
+    let handle: u64 = 0;
+    let rc: i32 = sa_std_fs_read_dir_entries(path.ptr as ptr, path.len, 100000, &handle);
+    if rc != 0 { return None; };
+    let count: u64 = sa_fs_dir_entries_len(handle);
+    let names: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < count {
+        let entry: u64 = 0;
+        let rc2: i32 = sa_std_fs_dir_entries_get(handle, i, &entry);
+        if rc2 == 0 {
+            let np: u64 = sa_fs_dir_entry_name_ptr(entry) as u64;
+            let nl: u64 = sa_fs_dir_entry_name_len(entry);
+            names.push(Str { ptr: np, len: nl });
+            sa_fs_dir_entry_free(entry);
+        };
+        i = i + 1;
+    }
+    sa_fs_dir_entries_free(handle);
+    return Some(names);
+}
+
+fn dp_rg_candidate(root: Str, dir: Str) -> Str {
+    return filename_concat(filename_concat(root, dir), dp_s("rg"));
+}
+
+fn dp_downloaded_rg(bin: Str) -> Option<Str> {
+    let root: Str = filename_concat(bin, dp_s("ripgrep"));
+    let pinned: Str = dp_rg_candidate(root, dp_s("16.0.0"));
+    if which_is_executable(pinned) { return Some(pinned); };
+    let result: Option<Str> = None;
+    match dp_readdir(root) {
+        Some(entries) => {
+            dp_sort_strs(&entries);
+            let i: i64 = 0;
+            while i < len(entries) {
+                let path: Str = dp_rg_candidate(root, entries[i]);
+                match result {
+                    Some(_) => {},
+                    None => {
+                        if which_is_executable(path) { result = Some(path); };
+                    }
+                }
+                i = i + 1;
+            }
+        },
+        None => {}
+    }
+    return result;
+}
+
+fn dp_find_tool(path: Option<Str>, bin: Option<Str>, ge: &DpGetenv, name: Str) -> Option<Str> {
+    let path_given: bool = false;
+    match path {
+        Some(_) => { path_given = true; },
+        None => {}
+    }
+    // OPENCODE_FFMPEG_PATH is authoritative when set.
+    if str_equal(name, dp_s("ffmpeg")) {
+        match dp_getenv(ge, path_given, dp_s("OPENCODE_FFMPEG_PATH")) {
+            Some(override) => {
+                if override.len > 0 {
+                    if which_is_executable(override) { return Some(override); };
+                    return None;
+                };
+            },
+            None => {}
+        }
+    };
+    let env: Option<Vec<EnvPair>> = None;
+    match path {
+        Some(p) => {
+            let pairs: Vec<EnvPair> = Vec::new();
+            pairs.push(EnvPair { key: dp_s("PATH"), value: p });
+            env = Some(pairs);
+        },
+        None => {}
+    }
+    let result: Option<Str> = None;
+    match which_which(env, bin, name) {
+        Some(found) => { result = Some(found); },
+        None => {}
+    }
+    match result {
+        Some(_) => {},
+        None => {
+            match dp_env_override(name) {
+                Some(varname) => {
+                    match dp_getenv(ge, path_given, varname) {
+                        Some(override) => {
+                            if override.len > 0 && which_is_executable(override) {
+                                result = Some(override);
+                            };
+                        },
+                        None => {}
+                    }
+                    match result {
+                        Some(_) => {},
+                        None => {
+                            if str_equal(name, dp_s("rg")) {
+                                match bin {
+                                    Some(b) => { result = dp_downloaded_rg(b); },
+                                    None => {}
+                                }
+                            };
+                        }
+                    }
+                },
+                None => {}
+            }
+        }
+    }
+    return result;
+}
+
+fn dp_find_in_path(path: Option<Str>, bin: Option<Str>, ge: &DpGetenv, name: Str) -> Option<Str> {
+    return dp_find_tool(path, bin, ge, name);
+}
+
+fn dp_present(path: Option<Str>, bin: Option<Str>, ge: &DpGetenv, name: Str) -> bool {
+    let found: bool = false;
+    match dp_find_tool(path, bin, ge, name) {
+        Some(_) => { found = true; },
+        None => {}
+    }
+    return found;
+}
+
+fn dp_missing(path: Option<Str>, bin: Option<Str>, ge: &DpGetenv, deps: &Vec<DpDep>) -> Vec<DpDep> {
+    let out: Vec<DpDep> = Vec::new();
+    let i: i64 = 0;
+    while i < len(deps) {
+        if !dp_present(path, bin, ge, deps[i].name) {
+            out.push(deps[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+enum DpManager {
+    DpApt,
+    DpBrew,
+    DpPacman,
+    DpDnf,
+}
+
+fn dp_detect_manager(path: Option<Str>) -> Option<DpManager> {
+    let ge: DpGetenv = dp_getenv_default();
+    if dp_present(path, None, &ge, dp_s("apt-get")) { return Some(DpManager::DpApt); };
+    if dp_present(path, None, &ge, dp_s("brew")) { return Some(DpManager::DpBrew); };
+    if dp_present(path, None, &ge, dp_s("pacman")) { return Some(DpManager::DpPacman); };
+    if dp_present(path, None, &ge, dp_s("dnf")) { return Some(DpManager::DpDnf); };
+    return None;
+}
+
+fn dp_package_name(manager: DpManager, name: Str) -> Str {
+    if str_equal(name, dp_s("rg")) { return dp_s("ripgrep"); };
+    if str_equal(name, dp_s("sqlite3")) {
+        match manager {
+            DpManager::DpApt => { return dp_s("sqlite3"); },
+            _ => { return dp_s("sqlite"); }
+        }
+    };
+    return name;
+}
+
+fn dp_join_strs(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dp_install_hint(path: Option<Str>, names: &Vec<Str>) -> Str {
+    let result: Str = str_cat(
+        dp_s("install with your system package manager: "),
+        dp_join_strs(names, dp_s(" ")));
+    match dp_detect_manager(path) {
+        Some(manager) => {
+            let pkgs: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(names) {
+                pkgs.push(dp_package_name(manager, names[i]));
+                i = i + 1;
+            }
+            let joined: Str = dp_join_strs(&pkgs, dp_s(" "));
+            match manager {
+                DpManager::DpApt => { result = str_cat(dp_s("sudo apt install "), joined); },
+                DpManager::DpBrew => { result = str_cat(dp_s("brew install "), joined); },
+                DpManager::DpPacman => { result = str_cat(dp_s("sudo pacman -S "), joined); },
+                DpManager::DpDnf => { result = str_cat(dp_s("sudo dnf install "), joined); }
+            }
+        },
+        None => {}
+    }
+    return result;
+}
+
+struct DpArgv {
+    has: bool,
+    argv: Vec<Str>,
+}
+
+fn dp_install_argv(path: Option<Str>, euid: i64, manager: DpManager, names: &Vec<Str>) -> DpArgv {
+    let base: Vec<Str> = Vec::new();
+    match manager {
+        DpManager::DpApt => {
+            base.push(dp_s("apt-get")); base.push(dp_s("install")); base.push(dp_s("-y"));
+        },
+        DpManager::DpBrew => {
+            base.push(dp_s("brew")); base.push(dp_s("install"));
+        },
+        DpManager::DpPacman => {
+            base.push(dp_s("pacman")); base.push(dp_s("-S")); base.push(dp_s("--noconfirm"));
+        },
+        DpManager::DpDnf => {
+            base.push(dp_s("dnf")); base.push(dp_s("install")); base.push(dp_s("-y"));
+        }
+    }
+    let i: i64 = 0;
+    while i < len(names) {
+        base.push(dp_package_name(manager, names[i]));
+        i = i + 1;
+    }
+    let is_brew: bool = false;
+    match manager {
+        DpManager::DpBrew => { is_brew = true; },
+        _ => {}
+    }
+    if is_brew || euid == 0 {
+        return DpArgv { has: true, argv: base };
+    };
+    let ge: DpGetenv = dp_getenv_default();
+    if dp_present(path, None, &ge, dp_s("sudo")) {
+        let argv: Vec<Str> = Vec::new();
+        argv.push(dp_s("sudo"));
+        let j: i64 = 0;
+        while j < len(base) {
+            argv.push(base[j]);
+            j = j + 1;
+        }
+        return DpArgv { has: true, argv: argv };
+    };
+    return DpArgv { has: false, argv: Vec::new() };
+}
+
+struct DpCheck {
+    has_code: bool,
+    code: i64,
+    message: Str,
+}
+
+fn dp_names_of(deps: &Vec<DpDep>) -> Vec<Str> {
+    let names: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(deps) {
+        names.push(deps[i].name);
+        i = i + 1;
+    }
+    return names;
+}
+
+fn dp_check(path: Option<Str>, bin: Option<Str>, ge: &DpGetenv) -> DpCheck {
+    let required: Vec<DpDep> = dp_required_deps();
+    let optional: Vec<DpDep> = dp_optional_deps();
+    let missing_required: Vec<DpDep> = dp_missing(path, bin, ge, &required);
+    let missing_optional: Vec<DpDep> = dp_missing(path, bin, ge, &optional);
+    let optional_names: Vec<Str> = dp_names_of(&missing_optional);
+    if len(missing_required) > 0 {
+        let out: Str = dp_s("opencode: missing required system dependencies:");
+        let i: i64 = 0;
+        while i < len(missing_required) {
+            out = str_cat(out, dp_s("\n  "));
+            out = str_cat(out, missing_required[i].name);
+            out = str_cat(out, dp_s(" - "));
+            out = str_cat(out, missing_required[i].purpose);
+            i = i + 1;
+        }
+        out = str_cat(out, dp_s("\nInstall them, then run opencode again:\n  "));
+        let req_names: Vec<Str> = dp_names_of(&missing_required);
+        out = str_cat(out, dp_install_hint(path, &req_names));
+        return DpCheck { has_code: true, code: 1, message: out };
+    };
+    if len(optional_names) > 0 {
+        let msg: Str = str_cat(
+            dp_s("opencode: optional tools not found (some features disabled): "),
+            dp_join_strs(&optional_names, dp_s(", ")));
+        return DpCheck { has_code: false, code: 0, message: msg };
+    };
+    return DpCheck { has_code: false, code: 0, message: str_empty() };
+}
+
+fn dp_marker_path(state_dir: Str) -> Str {
+    return filename_concat(state_dir, dp_s("deps-checked"));
+}
+
+fn dp_dep_line(path: Option<Str>, bin: Option<Str>, ge: &DpGetenv, dep: &DpDep) -> Str {
+    let status: Str = dp_s("missing");
+    if dp_present(path, bin, ge, dep.name) { status = dp_s("installed"); };
+    let req: Str = dp_s("optional");
+    if dep.required { req = dp_s("required"); };
+    let out: Str = str_cat(dp_s("  ["), status);
+    out = str_cat(out, dp_s("] "));
+    out = str_cat(out, dep.name);
+    out = str_cat(out, dp_s(" ("));
+    out = str_cat(out, req);
+    out = str_cat(out, dp_s(") - "));
+    out = str_cat(out, dep.purpose);
+    return out;
+}
+
+fn dp_first_run_message(path: Option<Str>, bin: Option<Str>, ge: &DpGetenv, hint: bool) -> Str {
+    let required: Vec<DpDep> = dp_required_deps();
+    let optional: Vec<DpDep> = dp_optional_deps();
+    let out: Str = dp_s("opencode: first run - system dependencies:");
+    let i: i64 = 0;
+    while i < len(required) {
+        out = str_cat(out, dp_s("\n"));
+        out = str_cat(out, dp_dep_line(path, bin, ge, &required[i]));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(optional) {
+        out = str_cat(out, dp_s("\n"));
+        out = str_cat(out, dp_dep_line(path, bin, ge, &optional[j]));
+        j = j + 1;
+    }
+    let all: Vec<DpDep> = Vec::new();
+    let k: i64 = 0;
+    while k < len(required) { all.push(required[k]); k = k + 1; }
+    let m: i64 = 0;
+    while m < len(optional) { all.push(optional[m]); m = m + 1; }
+    let missing_deps: Vec<DpDep> = dp_missing(path, bin, ge, &all);
+    let missing_names: Vec<Str> = dp_names_of(&missing_deps);
+    if len(missing_names) == 0 {
+        out = str_cat(out, dp_s("\nAll dependencies are installed."));
+    } else if hint {
+        out = str_cat(out, dp_s("\nInstall the missing ones with:\n  "));
+        out = str_cat(out, dp_install_hint(path, &missing_names));
+    };
+    return out;
+}
+
+fn dp_fs_exists(path: Str) -> bool {
+    let found: bool = false;
+    match fs_stat_follow(path) {
+        Some(_) => { found = true; },
+        None => {}
+    }
+    return found;
+}
+
+fn dp_first_run(path: Option<Str>, bin: Option<Str>, ge: &DpGetenv, state_dir: Str) -> Option<Str> {
+    let marker: Str = dp_marker_path(state_dir);
+    if dp_fs_exists(marker) { return None; };
+    sa_fs_mkdir_p(state_dir.ptr as ptr, state_dir.len);
+    let content: Str = dp_s("1\n");
+    sa_fs_write_file(marker.ptr as ptr, marker.len, content.ptr as ptr, content.len);
+    return Some(dp_first_run_message(path, bin, ge, true));
+}
+
+fn dp_missing_all(path: Option<Str>, bin: Option<Str>, ge: &DpGetenv) -> Vec<DpDep> {
+    let required: Vec<DpDep> = dp_required_deps();
+    let optional: Vec<DpDep> = dp_optional_deps();
+    let all: Vec<DpDep> = Vec::new();
+    let i: i64 = 0;
+    while i < len(required) { all.push(required[i]); i = i + 1; }
+    let j: i64 = 0;
+    while j < len(optional) { all.push(optional[j]); j = j + 1; }
+    return dp_missing(path, bin, ge, &all);
+}
+
+fn dp_missing_list_message(deps: &Vec<DpDep>) -> Str {
+    let out: Str = dp_s("Some system dependencies are missing:");
+    let i: i64 = 0;
+    while i < len(deps) {
+        let req: Str = dp_s("optional");
+        if deps[i].required { req = dp_s("required"); };
+        out = str_cat(out, dp_s("\n  "));
+        out = str_cat(out, deps[i].name);
+        out = str_cat(out, dp_s(" ("));
+        out = str_cat(out, req);
+        out = str_cat(out, dp_s(") - "));
+        out = str_cat(out, deps[i].purpose);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dp_trim(s: Str) -> Str {
+    let start: u64 = 0;
+    while start < s.len {
+        let c: i64 = str_byte(s, start);
+        if c == 32 || c == 12 || c == 10 || c == 13 || c == 9 {
+            start = start + 1;
+        } else {
+            break;
+        };
+    }
+    let stop: u64 = s.len;
+    while stop > start {
+        let c: i64 = str_byte(s, stop - 1);
+        if c == 32 || c == 12 || c == 10 || c == 13 || c == 9 {
+            stop = stop - 1;
+        } else {
+            break;
+        };
+    }
+    return str_sub(s, start, stop - start);
+}
+
+fn dp_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c >= 65 && c <= 90 {
+            out.push((c + 32) as u8);
+        } else {
+            out.push(c as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn dp_yes_answer(line: Option<Str>) -> bool {
+    let yes: bool = false;
+    match line {
+        Some(l) => {
+            let t: Str = dp_lowercase_ascii(dp_trim(l));
+            yes = str_equal(t, dp_s("y")) || str_equal(t, dp_s("yes"));
+        },
+        None => {}
+    }
+    return yes;
+}
+
+// Default install runner: no subprocess surface in SLA
+// (GAPS.md G66); returns 1 like the empty-argv and
+// spawn-failure arms of the original.
+fn dp_run_install(argv: &Vec<Str>) -> i64 {
+    return 1;
+}
+
+struct DpAnswer {
+    has: bool,
+    line: Str,
+}
+
+struct DpGateIo {
+    answers: Vec<DpAnswer>,
+    answer_idx: i64,
+    writes: Vec<Str>,
+    run_code: i64,
+    run_creates: Vec<Str>,
+    ran: Vec<Str>,
+}
+
+fn dp_io_read_line(io: &DpGateIo) -> Option<Str> {
+    if io.answer_idx >= len(io.answers) { return None; };
+    let a: DpAnswer = io.answers[io.answer_idx];
+    io.answer_idx = io.answer_idx + 1;
+    if a.has { return Some(a.line); };
+    return None;
+}
+
+fn dp_io_write(io: &DpGateIo, text: Str) {
+    io.writes.push(text);
+}
+
+fn dp_io_run_command(io: &DpGateIo, argv: &Vec<Str>) -> i64 {
+    io.ran.push(dp_join_strs(argv, dp_s(" ")));
+    let i: i64 = 0;
+    while i < len(io.run_creates) {
+        let path: Str = io.run_creates[i];
+        let content: Str = dp_s("x");
+        sa_fs_write_file(path.ptr as ptr, path.len, content.ptr as ptr, content.len);
+        sa_fs_set_permissions(path.ptr as ptr, path.len, 493);
+        i = i + 1;
+    }
+    return io.run_code;
+}
+
+fn dp_gate(path: Option<Str>, bin: Option<Str>, ge: &DpGetenv, state_dir: Str, interactive: bool, io: &DpGateIo, euid: i64) -> DpCheck {
+    let first: bool = !dp_fs_exists(dp_marker_path(state_dir));
+    let missing_deps: Vec<DpDep> = dp_missing_all(path, bin, ge);
+    let required_missing: bool = false;
+    let i: i64 = 0;
+    while i < len(missing_deps) {
+        if missing_deps[i].required { required_missing = true; };
+        i = i + 1;
+    }
+    let prompt: DpArgv = DpArgv { has: false, argv: Vec::new() };
+    if interactive && len(missing_deps) > 0 && (first || required_missing) {
+        match dp_detect_manager(path) {
+            Some(manager) => {
+                let names: Vec<Str> = dp_names_of(&missing_deps);
+                prompt = dp_install_argv(path, euid, manager, &names);
+            },
+            None => {}
+        }
+    };
+    if first {
+        dp_first_run(path, bin, ge, state_dir);
+        let msg: Str = str_cat(dp_first_run_message(path, bin, ge, !prompt.has), dp_s("\n"));
+        dp_io_write(io, msg);
+    };
+    if prompt.has {
+        dp_io_write(io, str_cat(dp_missing_list_message(&missing_deps), dp_s("\n")));
+        dp_io_write(io, dp_s("Install them now? (y/n) "));
+        if dp_yes_answer(dp_io_read_line(io)) {
+            dp_io_write(io, str_cat(str_cat(dp_s("Running: "), dp_join_strs(&prompt.argv, dp_s(" "))), dp_s("\n")));
+            let code: i64 = dp_io_run_command(io, &prompt.argv);
+            if code != 0 {
+                let fail: Str = str_cat(dp_s("opencode: dependency install failed (exit "), dp_i64_str(code));
+                dp_io_write(io, str_cat(fail, dp_s(").\n")));
+            };
+        };
+    };
+    return dp_check(path, bin, ge);
+}

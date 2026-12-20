@@ -1,0 +1,4 @@
+[crate]
+name = "deps"
+version = "0.1.0"
+entry = "src/deps.sla"

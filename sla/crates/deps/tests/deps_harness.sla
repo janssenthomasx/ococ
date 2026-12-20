@@ -1,0 +1,282 @@
+// Differential harness for the deps crate. Mirrors
+// deps_oracle.ml line for line. FIXDIR (env) prefixes the
+// fixture tree the runner built for this side; PATH and
+// OPENCODE_RIPGREP_PATH point into it for the real-env cases.
+@import "../src/deps.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 92 { out = str_cat(out, dp_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, dp_s("\\n")); }
+        else if c == 13 { out = str_cat(out, dp_s("\\r")); }
+        else if c == 9 { out = str_cat(out, dp_s("\\t")); }
+        else {
+            let b: Vec<u8> = Vec::new();
+            b.push(c as u8);
+            out = str_cat(out, str_from_vec(b));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn line(name: string, value: Str) {
+    let l: Str = str_cat(str_from_string(format("{}", name)), dp_s("="));
+    str_println(str_cat(l, value));
+}
+
+fn opt_str(v: Option<Str>) -> Str {
+    let out: Str = dp_s("-");
+    match v {
+        Some(s) => { out = s; },
+        None => {}
+    }
+    return out;
+}
+
+fn bstr(b: bool) -> Str {
+    if b { return dp_s("true"); };
+    return dp_s("false");
+}
+
+fn ge_table(pairs: Vec<EnvPair>) -> DpGetenv {
+    return DpGetenv { mode: 1, table: pairs };
+}
+
+fn ge_one(key: string, value: Str) -> DpGetenv {
+    let pairs: Vec<EnvPair> = Vec::new();
+    pairs.push(EnvPair { key: dp_s(key), value: value });
+    return ge_table(pairs);
+}
+
+fn show_check(name: string, r: &DpCheck) {
+    let code: Str = dp_s("-");
+    if r.has_code { code = dp_i64_str(r.code); };
+    line(name, str_cat(str_cat(code, dp_s("|")), esc(r.message)));
+}
+
+fn mgr_str(m: Option<DpManager>) -> Str {
+    let out: Str = dp_s("-");
+    match m {
+        Some(v) => {
+            match v {
+                DpManager::DpApt => { out = dp_s("apt"); },
+                DpManager::DpBrew => { out = dp_s("brew"); },
+                DpManager::DpPacman => { out = dp_s("pacman"); },
+                DpManager::DpDnf => { out = dp_s("dnf"); }
+            }
+        },
+        None => {}
+    }
+    return out;
+}
+
+fn argv_str(a: &DpArgv) -> Str {
+    if a.has { return dp_join_strs(&a.argv, dp_s(" ")); };
+    return dp_s("-");
+}
+
+fn names2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(dp_s(a));
+    v.push(dp_s(b));
+    return v;
+}
+
+fn names1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(dp_s(a));
+    return v;
+}
+
+fn gate_case(name: string, state_dir: Str, path: Str, interactive: bool, answers: Vec<DpAnswer>, creates: Vec<Str>, code: i64, euid: i64) {
+    let io: DpGateIo = DpGateIo {
+        answers: answers, answer_idx: 0, writes: Vec::new(),
+        run_code: code, run_creates: creates, ran: Vec::new(),
+    };
+    let ge: DpGetenv = dp_getenv_default();
+    let result: DpCheck = dp_gate(Some(path), None, &ge, state_dir, interactive, &io, euid);
+    let i: i64 = 0;
+    while i < len(io.writes) {
+        let wname: Str = str_cat(str_from_string(format("{}", name)), dp_s(".w"));
+        wname = str_cat(wname, dp_i64_str(i));
+        let l: Str = str_cat(wname, dp_s("="));
+        str_println(str_cat(l, esc(io.writes[i])));
+        i = i + 1;
+    }
+    let rname: Str = str_cat(str_from_string(format("{}", name)), dp_s(".ran"));
+    line2(rname, dp_join_strs(&io.ran, dp_s(";")));
+    let code_s: Str = dp_s("-");
+    if result.has_code { code_s = dp_i64_str(result.code); };
+    let resname: Str = str_cat(str_from_string(format("{}", name)), dp_s(".result"));
+    line2(resname, str_cat(str_cat(code_s, dp_s("|")), esc(result.message)));
+}
+
+fn line2(name: Str, value: Str) {
+    str_println(str_cat(str_cat(name, dp_s("=")), value));
+}
+
+fn ans_some(s: string) -> DpAnswer {
+    return DpAnswer { has: true, line: dp_s(s) };
+}
+
+fn main() {
+    let fix: Str = str_empty();
+    match sys_getenv_opt(dp_s("FIXDIR")) {
+        Some(v) => { fix = v; },
+        None => {}
+    }
+    let bin1: Str = str_cat(fix, dp_s("/bin1"));
+    let bin2: Str = str_cat(fix, dp_s("/bin2"));
+    let gbin: Str = str_cat(fix, dp_s("/gbin"));
+    let gbin2: Str = str_cat(fix, dp_s("/gbin2"));
+    let empty: Str = str_cat(fix, dp_s("/empty"));
+    let ge: DpGetenv = dp_getenv_default();
+    line("ft1", opt_str(dp_find_tool(Some(bin1), None, &ge, dp_s("sqlite3"))));
+    line("ft2", opt_str(dp_find_tool(Some(bin1), None, &ge, dp_s("rg"))));
+    line("ft3", opt_str(dp_find_tool(Some(bin1), None, &ge, dp_s("git"))));
+    line("ft4", opt_str(dp_find_tool(Some(bin1), None, &ge, dp_s("curl"))));
+    line("ft5", opt_str(dp_find_tool(Some(bin1), None, &ge, dp_s("nope"))));
+    line("ft6", opt_str(dp_find_tool(Some(bin1), None, &ge, dp_s("ffmpeg"))));
+    line("ft7", opt_str(dp_find_tool(Some(bin1), Some(gbin), &ge, dp_s("zstd"))));
+    line("ft8", opt_str(dp_find_tool(Some(bin1), Some(gbin), &ge, dp_s("rg"))));
+    line("ft9", opt_str(dp_find_tool(Some(empty), Some(gbin2), &ge, dp_s("rg"))));
+    line("ft10", opt_str(dp_find_tool(Some(empty), Some(gbin), &ge, dp_s("rg"))));
+    let ge11: DpGetenv = ge_one("OPENCODE_FFMPEG_PATH", str_cat(bin2, dp_s("/rg")));
+    line("ft11", opt_str(dp_find_tool(Some(bin1), None, &ge11, dp_s("ffmpeg"))));
+    let ge12: DpGetenv = ge_one("OPENCODE_FFMPEG_PATH", str_cat(bin1, dp_s("/rg")));
+    line("ft12", opt_str(dp_find_tool(Some(bin1), None, &ge12, dp_s("ffmpeg"))));
+    let ge13: DpGetenv = ge_one("OPENCODE_FFMPEG_PATH", str_empty());
+    line("ft13", opt_str(dp_find_tool(Some(bin1), None, &ge13, dp_s("ffmpeg"))));
+    let ge14: DpGetenv = ge_one("OPENCODE_RIPGREP_PATH", str_cat(bin2, dp_s("/rg")));
+    line("ft14", opt_str(dp_find_tool(Some(bin1), None, &ge14, dp_s("rg"))));
+    let ge15: DpGetenv = ge_one("OPENCODE_RIPGREP_PATH", str_cat(bin1, dp_s("/rg")));
+    line("ft15", opt_str(dp_find_tool(Some(bin1), None, &ge15, dp_s("rg"))));
+    line("ft16", opt_str(dp_find_tool(None, None, &ge, dp_s("sqlite3"))));
+    line("ft17", opt_str(dp_find_tool(None, None, &ge, dp_s("rg"))));
+    line("ft18", opt_str(dp_find_tool(Some(bin1), None, &ge, dp_s("rg"))));
+    line("ft19", opt_str(dp_find_in_path(Some(bin2), None, &ge, dp_s("brew"))));
+    line("ft20", opt_str(dp_find_tool(Some(bin1), None, &ge, str_cat(bin1, dp_s("/curl")))));
+    line("ft21", opt_str(dp_find_tool(Some(bin1), None, &ge, str_cat(bin1, dp_s("/rg")))));
+    line("pr1", bstr(dp_present(Some(bin1), None, &ge, dp_s("sqlite3"))));
+    line("pr2", bstr(dp_present(Some(bin1), None, &ge, dp_s("rg"))));
+    let all1: Vec<DpDep> = dp_missing_all(Some(bin1), None, &ge);
+    let mn1: Vec<Str> = dp_names_of(&all1);
+    line("miss1", dp_join_strs(&mn1, dp_s(",")));
+    let all2: Vec<DpDep> = dp_missing_all(Some(bin1), Some(gbin), &ge);
+    let mn2: Vec<Str> = dp_names_of(&all2);
+    line("miss2", dp_join_strs(&mn2, dp_s(",")));
+    line("mgr1", mgr_str(dp_detect_manager(Some(bin1))));
+    line("mgr2", mgr_str(dp_detect_manager(Some(bin2))));
+    line("mgr3", mgr_str(dp_detect_manager(Some(empty))));
+    line("mgr4", mgr_str(dp_detect_manager(Some(str_cat(str_cat(bin1, dp_s(":")), bin2)))));
+    line("pkg1", dp_package_name(DpManager::DpApt, dp_s("rg")));
+    line("pkg2", dp_package_name(DpManager::DpBrew, dp_s("sqlite3")));
+    line("pkg3", dp_package_name(DpManager::DpApt, dp_s("sqlite3")));
+    line("pkg4", dp_package_name(DpManager::DpDnf, dp_s("curl")));
+    let hn: Vec<Str> = names2("sqlite3", "rg");
+    line("hint1", dp_install_hint(Some(bin1), &hn));
+    let hn2: Vec<Str> = names2("sqlite3", "rg");
+    line("hint2", dp_install_hint(Some(bin2), &hn2));
+    let hn3: Vec<Str> = names2("sqlite3", "rg");
+    line("hint3", dp_install_hint(Some(empty), &hn3));
+    let an1: Vec<Str> = names1("sqlite3");
+    let an2: Vec<Str> = names1("sqlite3");
+    let an3: Vec<Str> = names1("sqlite3");
+    let an4: Vec<Str> = names1("sqlite3");
+    let an5: Vec<Str> = names1("rg");
+    let an6: Vec<Str> = names2("curl", "git");
+    let av1: DpArgv = dp_install_argv(Some(bin1), 1000, DpManager::DpApt, &an1);
+    line("argv1", argv_str(&av1));
+    let av2: DpArgv = dp_install_argv(Some(bin1), 0, DpManager::DpApt, &an2);
+    line("argv2", argv_str(&av2));
+    let av3: DpArgv = dp_install_argv(Some(bin2), 1000, DpManager::DpBrew, &an3);
+    line("argv3", argv_str(&av3));
+    let av4: DpArgv = dp_install_argv(Some(empty), 1000, DpManager::DpApt, &an4);
+    line("argv4", argv_str(&av4));
+    let av5: DpArgv = dp_install_argv(Some(bin1), 1000, DpManager::DpPacman, &an5);
+    line("argv5", argv_str(&av5));
+    let av6: DpArgv = dp_install_argv(Some(bin1), 1000, DpManager::DpDnf, &an6);
+    line("argv6", argv_str(&av6));
+    let chk1: DpCheck = dp_check(Some(bin1), None, &ge);
+    show_check("chk1", &chk1);
+    let chk2: DpCheck = dp_check(Some(empty), None, &ge);
+    show_check("chk2", &chk2);
+    let chk3: DpCheck = dp_check(Some(bin1), Some(gbin), &ge);
+    show_check("chk3", &chk3);
+    let bin5: Str = str_cat(fix, dp_s("/bin5"));
+    let chk4: DpCheck = dp_check(Some(bin5), None, &ge);
+    show_check("chk4", &chk4);
+    line("frm1", esc(dp_first_run_message(Some(bin1), None, &ge, true)));
+    line("frm2", esc(dp_first_run_message(Some(bin1), None, &ge, false)));
+    line("frm3", esc(dp_first_run_message(Some(bin5), None, &ge, true)));
+    let mlm: Vec<DpDep> = Vec::new();
+    mlm.push(DpDep { name: dp_s("sqlite3"), purpose: dp_s("db"), required: true });
+    mlm.push(DpDep { name: dp_s("rg"), purpose: dp_s("grep"), required: false });
+    line("mlm1", esc(dp_missing_list_message(&mlm)));
+    line("yes1", bstr(dp_yes_answer(None)));
+    line("yes2", bstr(dp_yes_answer(Some(dp_s("y")))));
+    line("yes3", bstr(dp_yes_answer(Some(dp_s(" YES ")))));
+    line("yes4", bstr(dp_yes_answer(Some(dp_s("n")))));
+    line("yes5", bstr(dp_yes_answer(Some(str_empty()))));
+    line("yes6", bstr(dp_yes_answer(Some(dp_s("yes please")))));
+    line("yes7", bstr(dp_yes_answer(Some(dp_s("\tYes\n")))));
+    let noargv: Vec<Str> = Vec::new();
+    line("ri1", dp_i64_str(dp_run_install(&noargv)));
+    let rin: Vec<Str> = names1("/nonexistent-prog-xyz");
+    line("ri2", dp_i64_str(dp_run_install(&rin)));
+    let state1: Str = str_cat(fix, dp_s("/state1"));
+    match dp_first_run(Some(bin1), None, &ge, state1) {
+        Some(m) => { line("fr1", str_cat(dp_s("some:"), esc(m))); },
+        None => { line("fr1", dp_s("none")); }
+    }
+    let marker: Str = str_cat(state1, dp_s("/deps-checked"));
+    if dp_fs_exists(marker) { line("fr1.marker", dp_s("yes")); } else { line("fr1.marker", dp_s("no")); };
+    match dp_first_run(Some(bin1), None, &ge, state1) {
+        Some(_) => { line("fr2", dp_s("some")); },
+        None => { line("fr2", dp_s("none")); }
+    }
+    match dp_first_run(Some(bin1), None, &ge, str_cat(fix, dp_s("/state2"))) {
+        Some(_) => { line("fr3", dp_s("some")); },
+        None => { line("fr3", dp_s("none")); }
+    }
+    let bin3: Str = str_cat(fix, dp_s("/bin3"));
+    let creates1: Vec<Str> = Vec::new();
+    creates1.push(str_cat(bin3, dp_s("/sqlite3")));
+    creates1.push(str_cat(bin3, dp_s("/curl")));
+    creates1.push(str_cat(bin3, dp_s("/zstd")));
+    creates1.push(str_cat(bin3, dp_s("/gzip")));
+    creates1.push(str_cat(bin3, dp_s("/ffmpeg")));
+    creates1.push(str_cat(bin3, dp_s("/git")));
+    creates1.push(str_cat(bin3, dp_s("/openssl")));
+    creates1.push(str_cat(bin3, dp_s("/rg")));
+    let ans1: Vec<DpAnswer> = Vec::new();
+    ans1.push(ans_some("y"));
+    gate_case("g1", str_cat(fix, dp_s("/state3")), bin3, true, ans1, creates1, 0, 1000);
+    let noans: Vec<DpAnswer> = Vec::new();
+    let nocreates: Vec<Str> = Vec::new();
+    gate_case("g2", str_cat(fix, dp_s("/state4")), str_cat(fix, dp_s("/bin4")), true, noans, nocreates, 0, 1000);
+    let noans2: Vec<DpAnswer> = Vec::new();
+    let nocreates2: Vec<Str> = Vec::new();
+    gate_case("g3", str_cat(fix, dp_s("/state2")), empty, true, noans2, nocreates2, 0, 1000);
+    let noans3: Vec<DpAnswer> = Vec::new();
+    let nocreates3: Vec<Str> = Vec::new();
+    gate_case("g4", str_cat(fix, dp_s("/state5")), bin5, true, noans3, nocreates3, 0, 1000);
+    let ans5: Vec<DpAnswer> = Vec::new();
+    ans5.push(ans_some("n"));
+    let nocreates5: Vec<Str> = Vec::new();
+    gate_case("g5", str_cat(fix, dp_s("/state6")), str_cat(fix, dp_s("/bin6")), true, ans5, nocreates5, 0, 0);
+    let noans6: Vec<DpAnswer> = Vec::new();
+    let nocreates6: Vec<Str> = Vec::new();
+    gate_case("g6", str_cat(fix, dp_s("/state2")), str_cat(fix, dp_s("/bin6")), true, noans6, nocreates6, 0, 0);
+    let noans7: Vec<DpAnswer> = Vec::new();
+    let nocreates7: Vec<Str> = Vec::new();
+    gate_case("g7", str_cat(fix, dp_s("/state7")), str_cat(fix, dp_s("/bin6")), false, noans7, nocreates7, 0, 0);
+    let ans8: Vec<DpAnswer> = Vec::new();
+    ans8.push(ans_some("yes"));
+    let nocreates8: Vec<Str> = Vec::new();
+    gate_case("g8", str_cat(fix, dp_s("/state8")), str_cat(fix, dp_s("/bin8")), true, ans8, nocreates8, 3, 1000);
+}

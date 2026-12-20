@@ -1277,3 +1277,4 @@ jsonm_object_fields. Differential: jsonm 71/71 lines, 0 diff
   patches; in the single-threaded model it is a no-op
   (G18). The EACCES-as-absent arm is modeled but not
   differentially reachable when tests run as root.
+- G66: no subprocess spawn/wait surface. deps.run_install (Unix.create_process + waitpid) returns 1, matching the empty-argv and spawn-failure arms; the differential covers those arms, the existing-program arm is unmodeled.
