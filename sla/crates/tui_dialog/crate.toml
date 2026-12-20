@@ -1,0 +1,4 @@
+name = "tui_dialog"
+deps = ["str_util", "float_bits_util"]
+entry = "src/tui_dialog.sla"
+oracle = "tests/tui_dialog_oracle.ml (real lib/tui_dialog.ml + real lib/tui_theme.ml, lib/tui_util.ml, lib/fuzzy.ml, lib/fuzzy_accents.ml, lib/tui_keybind.ml, lib/json.ml over tui/message stub faces)"
