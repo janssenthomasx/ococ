@@ -1,0 +1,1375 @@
+// Video_generation -- SLA port of lib/video_generation.ml
+// (video job service: kv records under video:<id>, leader
+// lease polling, blob downloads, 2h deadline, 24h retention).
+//
+// Host face TODO(G125): VgWorld carries the blob_store world,
+// the kv map, the leader lease, the checking set, scripted
+// provider callbacks (status/download queues; progress and
+// cancel recorded as canonical events), and the clock is the
+// explicit now argument every entry point already takes.
+// tick runs checks inline (the original forks a thread per
+// job; observable state after the tick is the same), and
+// start_polling's loop is modeled by polling/wake flags plus
+// explicit tick calls. retry_delay_s is accepted and ignored
+// (delays are unobservable in the record state).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../form_elicitation/src/form_elicitation.sla"
+@import "../../blob_store/src/blob_store.sla"
+
+fn vg_lit(s: string) -> Str { return str_from_string(s); }
+fn vg_len(s: Str) -> i64 { return s.len as i64; }
+fn vg_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn vg_i64_s(n: i64) -> Str { return str_from_string(format("{}", n)); }
+
+fn vg_deadline_ms() -> i64 { return 7200000; }
+fn vg_retention_ms() -> i64 { return 86400000; }
+fn vg_leader_ttl_ms() -> i64 { return 60000; }
+fn vg_unsupported() -> Str { return vg_lit("Video generation is not supported in this runtime"); }
+
+fn vg_retryable_reason(reason: Str) -> bool {
+    return str_equal(reason, vg_lit("provider")) || str_equal(reason, vg_lit("overloaded")) || str_equal(reason, vg_lit("rate_limit"));
+}
+
+// ---- records ----
+
+struct VgRecord {
+    kind: i64,
+    remote: Str,
+    has_session: bool,
+    session_id: Str,
+    has_name: bool,
+    name: Str,
+    blobs: Vec<Str>,
+    reason: Str,
+    error: Str,
+    finished: i64,
+    model: JsonT,
+    location: JsonT,
+    created: i64,
+}
+
+fn vg_empty_record() -> VgRecord {
+    return VgRecord { kind: 0, remote: vg_lit(""), has_session: false, session_id: vg_lit(""), has_name: false, name: vg_lit(""), blobs: Vec::new(), reason: vg_lit(""), error: vg_lit(""), finished: 0, model: JsonT::JNull, location: JsonT::JNull, created: 0 };
+}
+
+fn vg_expired(record: &VgRecord, now: i64) -> bool {
+    let finished: i64 = record.finished;
+    if record.kind == 0 { finished = record.created + vg_deadline_ms(); };
+    return finished + vg_retention_ms() <= now;
+}
+
+fn vg_f(key: Str, value: JsonT) -> JsonTField { return JsonTField { key: key, value: value }; }
+
+fn vg_encode_tail(fields: Vec<JsonTField>, record: &VgRecord) -> Vec<JsonTField> {
+    fields.push(vg_f(vg_lit("model"), record.model));
+    fields.push(vg_f(vg_lit("location"), record.location));
+    fields.push(vg_f(vg_lit("created"), JsonT::JNumber(vg_i64_s(record.created))));
+    return fields;
+}
+
+fn vg_encode_running(record: &VgRecord) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(vg_f(vg_lit("status"), JsonT::JString(vg_lit("running"))));
+    fields.push(vg_f(vg_lit("remote"), JsonT::JString(record.remote)));
+    if record.has_session { fields.push(vg_f(vg_lit("sessionID"), JsonT::JString(record.session_id))); };
+    if record.has_name { fields.push(vg_f(vg_lit("name"), JsonT::JString(record.name))); };
+    return JsonT::JObject(vg_encode_tail(fields, record));
+}
+
+fn vg_encode_completed(record: &VgRecord) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(vg_f(vg_lit("status"), JsonT::JString(vg_lit("completed"))));
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(record.blobs) { items.push(JsonT::JString(record.blobs[i])); i = i + 1; }
+    fields.push(vg_f(vg_lit("blobs"), JsonT::JArray(items)));
+    fields.push(vg_f(vg_lit("finished"), JsonT::JNumber(vg_i64_s(record.finished))));
+    return JsonT::JObject(vg_encode_tail(fields, record));
+}
+
+fn vg_encode_error(record: &VgRecord) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(vg_f(vg_lit("status"), JsonT::JString(vg_lit("error"))));
+    fields.push(vg_f(vg_lit("reason"), JsonT::JString(record.reason)));
+    fields.push(vg_f(vg_lit("error"), JsonT::JString(record.error)));
+    fields.push(vg_f(vg_lit("finished"), JsonT::JNumber(vg_i64_s(record.finished))));
+    return JsonT::JObject(vg_encode_tail(fields, record));
+}
+
+fn vg_encode(record: &VgRecord) -> JsonT {
+    if record.kind == 0 { return vg_encode_running(record); };
+    if record.kind == 1 { return vg_encode_completed(record); };
+    return vg_encode_error(record);
+}
+
+struct VgOptStr { found: bool, value: Str }
+struct VgOptI64 { found: bool, value: i64 }
+
+fn vg_json_string(json: &JsonT, name: Str) -> VgOptStr {
+    let found: Option<JsonT> = json_find(name, json);
+    return match found {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { VgOptStr { found: true, value: s } },
+                _ => { VgOptStr { found: false, value: vg_lit("") } }
+            }
+        },
+        None => { VgOptStr { found: false, value: vg_lit("") } }
+    };
+}
+
+fn vg_json_int(json: &JsonT, name: Str) -> VgOptI64 {
+    let found: Option<JsonT> = json_find(name, json);
+    return match found {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(raw) => {
+                    let bits: Option<u64> = fe_parse_f64_bits(raw);
+                    match bits {
+                        Some(b) => { VgOptI64 { found: true, value: f64_from_bits(b) as i64 } },
+                        None => { VgOptI64 { found: false, value: 0 } }
+                    }
+                },
+                _ => { VgOptI64 { found: false, value: 0 } }
+            }
+        },
+        None => { VgOptI64 { found: false, value: 0 } }
+    };
+}
+
+struct VgDecodeResult { found: bool, record: VgRecord }
+
+struct VgBlobsResult { found: bool, blobs: Vec<Str> }
+
+fn vg_blobs_of_items(items: &Vec<JsonT>) -> VgBlobsResult {
+    let blobs: Vec<Str> = Vec::new();
+    let all_str: bool = true;
+    let i: i64 = 0;
+    while i < len(items) {
+        match items[i] {
+            JsonT::JString(s) => { blobs.push(s); },
+            _ => { all_str = false; }
+        };
+        i = i + 1;
+    }
+    return VgBlobsResult { found: all_str, blobs: blobs };
+}
+
+fn vg_decode_blobs(json: &JsonT) -> VgBlobsResult {
+    let found: Option<JsonT> = json_find(vg_lit("blobs"), json);
+    return match found {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => { vg_blobs_of_items(&items) },
+                _ => { VgBlobsResult { found: false, blobs: Vec::new() } }
+            }
+        },
+        None => { VgBlobsResult { found: false, blobs: Vec::new() } }
+    };
+}
+
+fn vg_record_tail(record: VgRecord, head: &VgDecodeHead) -> VgRecord {
+    record.model = json_t_clone(&head.model);
+    record.location = json_t_clone(&head.location);
+    record.created = head.created;
+    return record;
+}
+
+fn vg_running_head(json: &JsonT) -> VgDecodeResult {
+    let remote: VgOptStr = vg_json_string(json, vg_lit("remote"));
+    let record: VgRecord = vg_empty_record();
+    record.kind = 0;
+    record.remote = remote.value;
+    return VgDecodeResult { found: remote.found, record: record };
+}
+
+fn vg_running_names(record: VgRecord, json: &JsonT) -> VgRecord {
+    let session: VgOptStr = vg_json_string(json, vg_lit("sessionID"));
+    let name: VgOptStr = vg_json_string(json, vg_lit("name"));
+    record.has_session = session.found;
+    record.session_id = session.value;
+    record.has_name = name.found;
+    record.name = name.value;
+    return record;
+}
+
+fn vg_decode_running(json: &JsonT, head: &VgDecodeHead) -> VgDecodeResult {
+    let result: VgDecodeResult = vg_running_head(json);
+    if result.found {
+        result.record = vg_running_names(result.record, json);
+        result.record = vg_record_tail(result.record, head);
+    };
+    return result;
+}
+
+fn vg_completed_head(json: &JsonT) -> VgDecodeResult {
+    let finished: VgOptI64 = vg_json_int(json, vg_lit("finished"));
+    let decoded: VgBlobsResult = vg_decode_blobs(json);
+    let record: VgRecord = vg_empty_record();
+    record.kind = 1;
+    record.blobs = decoded.blobs;
+    record.finished = finished.value;
+    return VgDecodeResult { found: finished.found && decoded.found, record: record };
+}
+
+fn vg_decode_completed(json: &JsonT, head: &VgDecodeHead) -> VgDecodeResult {
+    let result: VgDecodeResult = vg_completed_head(json);
+    if result.found {
+        result.record = vg_record_tail(result.record, head);
+    };
+    return result;
+}
+
+fn vg_error_head(json: &JsonT) -> VgDecodeResult {
+    let reason: VgOptStr = vg_json_string(json, vg_lit("reason"));
+    let error: VgOptStr = vg_json_string(json, vg_lit("error"));
+    let finished: VgOptI64 = vg_json_int(json, vg_lit("finished"));
+    let record: VgRecord = vg_empty_record();
+    record.kind = 2;
+    record.reason = reason.value;
+    record.error = error.value;
+    record.finished = finished.value;
+    return VgDecodeResult { found: reason.found && error.found && finished.found, record: record };
+}
+
+fn vg_decode_error(json: &JsonT, head: &VgDecodeHead) -> VgDecodeResult {
+    let result: VgDecodeResult = vg_error_head(json);
+    if result.found {
+        result.record = vg_record_tail(result.record, head);
+    };
+    return result;
+}
+
+struct VgDecodeHead { found: bool, status: Str, model: JsonT, location: JsonT, created: i64 }
+
+fn vg_decode_head(json: &JsonT) -> VgDecodeHead {
+    let status: VgOptStr = vg_json_string(json, vg_lit("status"));
+    let created: VgOptI64 = vg_json_int(json, vg_lit("created"));
+    let model: Option<JsonT> = json_find(vg_lit("model"), json);
+    let location: Option<JsonT> = json_find(vg_lit("location"), json);
+    let has_model: bool = match model { Some(_) => { true }, None => { false } };
+    let has_location: bool = match location { Some(_) => { true }, None => { false } };
+    let model_v: JsonT = match model { Some(v) => { v }, None => { JsonT::JNull } };
+    let location_v: JsonT = match location { Some(v) => { v }, None => { JsonT::JNull } };
+    return VgDecodeHead { found: status.found && created.found && has_model && has_location, status: status.value, model: model_v, location: location_v, created: created.value };
+}
+
+fn vg_decode_kind(status: Str) -> i64 {
+    if str_equal(status, vg_lit("running")) { return 0; };
+    if str_equal(status, vg_lit("completed")) { return 1; };
+    if str_equal(status, vg_lit("error")) { return 2; };
+    return -1;
+}
+
+fn vg_decode_dispatch(json: &JsonT, head: &VgDecodeHead, kind: i64) -> VgDecodeResult {
+    if kind == 0 { return vg_decode_running(json, head); };
+    if kind == 1 { return vg_decode_completed(json, head); };
+    return vg_decode_error(json, head);
+}
+
+fn vg_decode(json: &JsonT) -> VgDecodeResult {
+    let head: VgDecodeHead = vg_decode_head(json);
+    let kind: i64 = vg_decode_kind(head.status);
+    if !head.found || kind < 0 {
+        return VgDecodeResult { found: false, record: vg_empty_record() };
+    };
+    return vg_decode_dispatch(json, &head, kind);
+}
+
+// ---- video_path ----
+
+fn vg_is_alpha(b: i64) -> bool { return (b >= 65 && b <= 90) || (b >= 97 && b <= 122); }
+
+fn vg_windows_path(file: Str) -> bool {
+    let n: i64 = vg_len(file);
+    if n >= 3 && vg_is_alpha(vg_byte(file, 0)) && vg_byte(file, 1) == 58 && (vg_byte(file, 2) == 92 || vg_byte(file, 2) == 47) { return true; };
+    if n >= 2 && vg_byte(file, 0) == 92 && vg_byte(file, 1) == 92 { return true; };
+    if n >= 2 && vg_byte(file, 0) == 47 && vg_byte(file, 1) == 47 { return true; };
+    return false;
+}
+
+fn vg_win32_extension(file: Str) -> Str {
+    let sep: i64 = -1;
+    let i: i64 = vg_len(file) - 1;
+    while i >= 0 && sep < 0 {
+        if vg_byte(file, i) == 92 || vg_byte(file, i) == 47 { sep = i; };
+        i = i - 1;
+    }
+    let base: Str = str_sub(file, (sep + 1) as u64, (vg_len(file) - sep - 1) as u64);
+    if str_equal(base, vg_lit(".")) || str_equal(base, vg_lit("..")) { return vg_lit(""); };
+    let dot: i64 = -1;
+    let j: i64 = vg_len(base) - 1;
+    while j >= 0 && dot < 0 {
+        if vg_byte(base, j) == 46 { dot = j; };
+        j = j - 1;
+    }
+    if dot <= 0 { return vg_lit(""); };
+    return str_sub(base, dot as u64, (vg_len(base) - dot) as u64);
+}
+
+fn vg_posix_extension(file: Str) -> Str {
+    // Filename.extension: last dot in the last component; a dot
+    // starting the component does not count.
+    let comp_start: i64 = 0;
+    let i: i64 = vg_len(file) - 1;
+    while i >= 0 {
+        if vg_byte(file, i) == 47 { comp_start = i + 1; i = -1; }
+        else { i = i - 1; };
+    }
+    let base: Str = str_sub(file, comp_start as u64, (vg_len(file) - comp_start) as u64);
+    if str_equal(base, vg_lit(".")) || str_equal(base, vg_lit("..")) { return vg_lit(""); };
+    let dot: i64 = -1;
+    let j: i64 = vg_len(file) - 1;
+    while j >= comp_start && dot < 0 {
+        if vg_byte(file, j) == 46 { dot = j; };
+        j = j - 1;
+    }
+    if dot <= comp_start { return vg_lit(""); };
+    return str_sub(file, dot as u64, (vg_len(file) - dot) as u64);
+}
+
+fn vg_video_path(file: Str, index: i64) -> Str {
+    if index == 0 { return file; };
+    let extension: Str = vg_posix_extension(file);
+    if vg_windows_path(file) { extension = vg_win32_extension(file); };
+    let stem: Str = str_sub(file, 0, (vg_len(file) - vg_len(extension)) as u64);
+    return str_cat(str_cat(stem, str_cat(vg_lit("-"), vg_i64_s(index))), extension);
+}
+
+// ---- progress ----
+
+struct VgOptF { has: bool, bits: u64 }
+
+fn vg_no_f() -> VgOptF { return VgOptF { has: false, bits: 0 }; }
+fn vg_some_f(bits: u64) -> VgOptF { return VgOptF { has: true, bits: bits }; }
+
+struct VgProgress {
+    queue_position: VgOptF,
+    queue_wait_seconds: VgOptF,
+    has_phase: bool,
+    phase: Str,
+    refine_step: VgOptF,
+    refine_total: VgOptF,
+    rendered_seconds: VgOptF,
+    window: VgOptF,
+    total_windows: VgOptF,
+    step: VgOptF,
+    total_steps: VgOptF,
+    progress: VgOptF,
+    eta_seconds: VgOptF,
+    preview_urls: Vec<Str>,
+}
+
+fn vg_empty_progress() -> VgProgress {
+    return VgProgress { queue_position: vg_no_f(), queue_wait_seconds: vg_no_f(), has_phase: false, phase: vg_lit(""), refine_step: vg_no_f(), refine_total: vg_no_f(), rendered_seconds: vg_no_f(), window: vg_no_f(), total_windows: vg_no_f(), step: vg_no_f(), total_steps: vg_no_f(), progress: vg_no_f(), eta_seconds: vg_no_f(), preview_urls: Vec::new() };
+}
+
+fn vg_round(bits: u64) -> i64 {
+    let v: f64 = f64_from_bits(bits);
+    let n: i64 = v as i64;
+    let frac: f64 = v - (n as f64);
+    if frac >= 0.5 { return n + 1; };
+    if frac <= -0.5 { return n - 1; };
+    return n;
+}
+
+fn vg_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < vg_len(s) {
+        let b: i64 = vg_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn vg_join_parts(parts: &Vec<Str>) -> Str {
+    let sep: Vec<u8> = Vec::new();
+    sep.push(32); sep.push(194); sep.push(183); sep.push(32);
+    let sep_s: Str = str_from_vec(sep);
+    let out: Str = vg_lit("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep_s); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn vg_format_message_queued(status: &VgProgress) -> VgOptStr {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(str_cat(str_cat(vg_lit("Queued (#"), vg_i64_s(vg_round(status.queue_position.bits))), vg_lit(")")));
+    if status.queue_wait_seconds.has && f64_from_bits(status.queue_wait_seconds.bits) > 0.0 {
+        parts.push(str_cat(str_cat(vg_lit("~"), vg_i64_s(vg_round(status.queue_wait_seconds.bits))), vg_lit("s wait")));
+    };
+    return VgOptStr { found: true, value: vg_join_parts(&parts) };
+}
+
+fn vg_format_message_parts(status: &VgProgress) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    if status.rendered_seconds.has {
+        parts.push(str_cat(vg_i64_s(vg_round(status.rendered_seconds.bits)), vg_lit("s rendered")));
+    };
+    if status.window.has && status.total_windows.has {
+        parts.push(str_cat(str_cat(str_cat(vg_lit("Window "), vg_i64_s(vg_round(status.window.bits))), vg_lit("/")), vg_i64_s(vg_round(status.total_windows.bits))));
+    };
+    if status.step.has && status.total_steps.has && f64_from_bits(status.total_steps.bits) > 0.0 {
+        parts.push(str_cat(str_cat(str_cat(vg_lit("Step "), vg_i64_s(vg_round(status.step.bits))), vg_lit("/")), vg_i64_s(vg_round(status.total_steps.bits))));
+    };
+    return parts;
+}
+
+fn vg_format_video_message(status: &VgProgress) -> VgOptStr {
+    if status.queue_position.has && f64_from_bits(status.queue_position.bits) > 0.0 {
+        return vg_format_message_queued(status);
+    };
+    let refining: bool = status.has_phase && str_equal(vg_lower(status.phase), vg_lit("refining"));
+    if refining {
+        if status.refine_step.has && status.refine_total.has {
+            return VgOptStr { found: true, value: str_cat(str_cat(str_cat(vg_lit("Refining "), vg_i64_s(vg_round(status.refine_step.bits))), vg_lit(" of ")), vg_i64_s(vg_round(status.refine_total.bits))) };
+        };
+        return VgOptStr { found: true, value: vg_lit("Refining") };
+    };
+    let parts: Vec<Str> = vg_format_message_parts(status);
+    if len(parts) > 0 {
+        return VgOptStr { found: true, value: vg_join_parts(&parts) };
+    };
+    if status.has_phase && vg_len(status.phase) > 0 {
+        let first: i64 = vg_byte(status.phase, 0);
+        if first >= 97 && first <= 122 { first = first - 32; };
+        let head: Vec<u8> = Vec::new();
+        head.push(first as u8);
+        return VgOptStr { found: true, value: str_cat(str_from_vec(head), str_sub(status.phase, 1, (vg_len(status.phase) - 1) as u64)) };
+    };
+    return VgOptStr { found: false, value: vg_lit("") };
+}
+
+struct VgProgressPair { has_progress: bool, progress: u64, has_total: bool, total: u64 }
+
+fn vg_progress_pair(status: &VgProgress) -> VgProgressPair {
+    if status.progress.has {
+        return VgProgressPair { has_progress: true, progress: status.progress.bits, has_total: false, total: 0 };
+    };
+    let refining: bool = status.has_phase && str_equal(vg_lower(status.phase), vg_lit("refining"));
+    if refining {
+        if status.refine_step.has && status.refine_total.has && f64_from_bits(status.refine_total.bits) > 0.0 {
+            return VgProgressPair { has_progress: true, progress: status.refine_step.bits, has_total: true, total: status.refine_total.bits };
+        };
+        return VgProgressPair { has_progress: false, progress: 0, has_total: false, total: 0 };
+    };
+    if status.window.has && status.total_windows.has && f64_from_bits(status.total_windows.bits) > 0.0 {
+        return VgProgressPair { has_progress: true, progress: status.window.bits, has_total: true, total: status.total_windows.bits };
+    };
+    if status.step.has && status.total_steps.has && f64_from_bits(status.total_steps.bits) > 0.0 {
+        return VgProgressPair { has_progress: true, progress: status.step.bits, has_total: true, total: status.total_steps.bits };
+    };
+    return VgProgressPair { has_progress: false, progress: 0, has_total: false, total: 0 };
+}
+
+struct VgOptJson { found: bool, value: JsonT }
+
+fn vg_progress_numbers(fields: Vec<JsonTField>, status: &VgProgress) -> Vec<JsonTField> {
+    let pair: VgProgressPair = vg_progress_pair(status);
+    if pair.has_progress { fields.push(vg_f(vg_lit("progress"), JsonT::JNumber(fe_g6(pair.progress)))); };
+    if pair.has_total { fields.push(vg_f(vg_lit("total"), JsonT::JNumber(fe_g6(pair.total)))); };
+    return fields;
+}
+
+fn vg_progress_message(fields: Vec<JsonTField>, status: &VgProgress) -> Vec<JsonTField> {
+    let message: VgOptStr = vg_format_video_message(status);
+    if message.found { fields.push(vg_f(vg_lit("message"), JsonT::JString(message.value))); };
+    let queued: bool = status.queue_position.has && f64_from_bits(status.queue_position.bits) > 0.0;
+    if status.has_phase { fields.push(vg_f(vg_lit("phase"), JsonT::JString(status.phase))); }
+    else if queued { fields.push(vg_f(vg_lit("phase"), JsonT::JString(vg_lit("queued")))); };
+    return fields;
+}
+
+fn vg_progress_tail(fields: Vec<JsonTField>, status: &VgProgress) -> Vec<JsonTField> {
+    if status.eta_seconds.has { fields.push(vg_f(vg_lit("etaSeconds"), JsonT::JNumber(fe_g6(status.eta_seconds.bits)))); };
+    if len(status.preview_urls) > 0 {
+        let items: Vec<JsonT> = Vec::new();
+        let i: i64 = 0;
+        while i < len(status.preview_urls) { items.push(JsonT::JString(status.preview_urls[i])); i = i + 1; }
+        fields.push(vg_f(vg_lit("previews"), JsonT::JArray(items)));
+    };
+    return fields;
+}
+
+fn vg_to_job_progress(status: &VgProgress) -> VgOptJson {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = vg_progress_numbers(fields, status);
+    fields = vg_progress_message(fields, status);
+    fields = vg_progress_tail(fields, status);
+    if len(fields) == 0 { return VgOptJson { found: false, value: JsonT::JNull }; };
+    return VgOptJson { found: true, value: JsonT::JObject(fields) };
+}
+
+fn vg_blob_kind_of_mime(mime: Str) -> Str { return bs_kind_of_mime(mime); }
+
+// ---- world ----
+
+struct VgKvEntry { key: Str, value: JsonT }
+
+struct VgVideo { bytes: Str, mime: Str, has_duration: bool, duration: i64 }
+
+struct VgDownloadResult { ok: bool, videos: Vec<VgVideo>, reason: Str, message: Str }
+
+// status kind: 0 running, 1 completed, 2 failed, 3 other, 4 error
+struct VgStatus { kind: i64, fields: VgProgress, message: Str, for_id: Str }
+
+struct VgScratch {
+    last_finish_updated: bool,
+    last_blob_ok: bool,
+    last_blob_value: Str,
+    last_write_failed: bool,
+    last_write_error: Str,
+    last_outcome_completed: bool,
+    last_outcome_blobs: Vec<Str>,
+    last_outcome_reason: Str,
+    last_outcome_error: Str,
+    dl_done: bool,
+    dl_retries: i64,
+    status_pos: i64,
+    download_pos: i64,
+    last_cancelled: bool,
+    dl_reason: Str,
+    dl_message: Str,
+    poll_flags: i64,
+}
+
+struct VgWorld {
+    bs: BsWorld,
+    kv: Vec<VgKvEntry>,
+    owner: Str,
+    lease_owner: Str,
+    lease_until: i64,
+    checking: Str,
+    events: Str,
+    status_queue: Vec<VgStatus>,
+    download_queue: Vec<VgDownloadResult>,
+    cancel_during: bool,
+    sc: VgScratch,
+    keyed_statuses: Vec<VgStatus>,
+}
+
+fn vg_world_new(owner: Str) -> VgWorld {
+    return VgWorld { bs: bs_world_new(), kv: Vec::new(), owner: owner, lease_owner: vg_lit(""), lease_until: -1, checking: vg_lit(""), events: vg_lit(""), status_queue: Vec::new(), download_queue: Vec::new(), cancel_during: false, sc: VgScratch { last_finish_updated: false, last_blob_ok: false, last_blob_value: vg_lit(""), last_write_failed: false, last_write_error: vg_lit(""), last_outcome_completed: false, last_outcome_blobs: Vec::new(), last_outcome_reason: vg_lit(""), last_outcome_error: vg_lit(""), dl_done: false, dl_retries: 0, status_pos: 0, download_pos: 0, last_cancelled: false, dl_reason: vg_lit(""), dl_message: vg_lit(""), poll_flags: 0 }, keyed_statuses: Vec::new() };
+}
+
+fn vg_kv_index(world: &VgWorld, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(world.kv) {
+        if str_equal(world.kv[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn vg_kv_push(kv: &Vec<VgKvEntry>, key: Str, value: JsonT) {
+    kv.push(VgKvEntry { key: key, value: value });
+}
+
+fn vg_kv_set(world: VgWorld, key: Str, value: JsonT) -> VgWorld {
+    let i: i64 = vg_kv_index(&world, key);
+    if i >= 0 {
+        world.kv[i].value = value;
+    } else {
+        vg_kv_push(&world.kv, key, value);
+    };
+    return world;
+}
+
+fn vg_kv_remove_at(kv: &Vec<VgKvEntry>, i: i64) {
+    let j: i64 = i;
+    while j + 1 < len(kv) {
+        kv[j] = kv[j + 1];
+        j = j + 1;
+    }
+    let dropped: VgKvEntry = kv.pop().unwrap();
+}
+
+fn vg_kv_remove(world: VgWorld, key: Str) -> VgWorld {
+    let i: i64 = vg_kv_index(&world, key);
+    if i >= 0 { vg_kv_remove_at(&world.kv, i); };
+    return world;
+}
+
+fn vg_key_of(id: Str) -> Str { return str_cat(vg_lit("video:"), id); }
+
+fn vg_load(world: &VgWorld, id: Str) -> VgDecodeResult {
+    let i: i64 = vg_kv_index(world, vg_key_of(id));
+    if i < 0 { return VgDecodeResult { found: false, record: vg_empty_record() }; };
+    return vg_decode(&world.kv[i].value);
+}
+
+fn vg_store(world: VgWorld, id: Str, record: &VgRecord) -> VgWorld {
+    return vg_kv_set(world, vg_key_of(id), vg_encode(record));
+}
+
+fn vg_remove_record(world: VgWorld, id: Str) -> VgWorld {
+    return vg_kv_remove(world, vg_key_of(id));
+}
+
+// ---- blob face over BsWorld ----
+
+struct VgStrResult { world: VgWorld, ok: bool, value: Str }
+
+fn vg_write_blob(world: VgWorld, has_session: bool, session_id: Str, has_name: bool, name: Str, has_mime: bool, mime: Str, bytes: Str) -> VgWorld {
+    let r: BsInfoResult = bs_write(world.bs, has_session, session_id, has_name, name, has_mime, mime, bytes);
+    world.bs = r.world;
+    world.sc.last_blob_ok = false;
+    world.sc.last_blob_value = vg_lit("blob write returned no id");
+    if r.ok {
+        let id: VgOptStr = vg_json_string(&r.info, vg_lit("id"));
+        if id.found {
+            world.sc.last_blob_ok = true;
+            world.sc.last_blob_value = id.value;
+        };
+    } else {
+        world.sc.last_blob_value = bs_error_message(&r.error);
+    };
+    return world;
+}
+
+fn vg_blob_info(world: &VgWorld, id: Str) -> VgOptJson {
+    let i: i64 = bs_row_index(&world.bs, id);
+    if i < 0 { return VgOptJson { found: false, value: JsonT::JNull }; };
+    let row: BsRow = world.bs.rows[i];
+    if !bs_is_hash(row.hash) { return VgOptJson { found: false, value: JsonT::JNull }; };
+    if bs_file_index(&world.bs, row.hash) < 0 { return VgOptJson { found: false, value: JsonT::JNull }; };
+    return VgOptJson { found: true, value: bs_info_of_row(&row) };
+}
+
+fn vg_blob_bytes(world: VgWorld, id: Str) -> VgWorld {
+    let r: BsContentResult = bs_content(world.bs, id, false, 0, 0);
+    world.bs = r.world;
+    world.sc.last_blob_ok = r.ok;
+    world.sc.last_blob_value = r.bytes;
+    return world;
+}
+
+fn vg_remove_blob(world: VgWorld, id: Str) -> VgWorld {
+    let r: BsUnitResult = bs_remove(world.bs, id);
+    world.bs = r.world;
+    return world;
+}
+
+// ---- finish / public_job ----
+
+struct VgOutcome { completed: bool, blobs: Vec<Str>, reason: Str, error: Str }
+
+fn vg_outcome_record(job: &VgRecord, outcome: &VgOutcome, now: i64) -> VgRecord {
+    let record: VgRecord = vg_empty_record();
+    if outcome.completed {
+        record.kind = 1;
+        record.blobs = outcome.blobs;
+    } else {
+        record.kind = 2;
+        record.reason = outcome.reason;
+        record.error = outcome.error;
+    };
+    record.finished = now;
+    record.model = job.model;
+    record.location = job.location;
+    record.created = job.created;
+    return record;
+}
+
+struct VgFinishResult { world: VgWorld, updated: bool }
+
+fn vg_drop_blobs_bs(bs: BsWorld, blobs: &Vec<Str>) -> BsWorld {
+    let i: i64 = 0;
+    while i < len(blobs) {
+        let r: BsUnitResult = bs_remove(bs, blobs[i]);
+        bs = r.world;
+        i = i + 1;
+    }
+    return bs;
+}
+
+fn vg_drop_blobs(world: VgWorld, blobs: &Vec<Str>) -> VgWorld {
+    world.bs = vg_drop_blobs_bs(world.bs, blobs);
+    return world;
+}
+
+fn vg_kv_set_ref(kv: &Vec<VgKvEntry>, key: Str, value: JsonT) {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(kv) {
+        if str_equal(kv[i].key, key) { found = i; };
+        i = i + 1;
+    }
+    if found >= 0 {
+        kv[found].value = value;
+    } else {
+        kv.push(VgKvEntry { key: key, value: value });
+    };
+}
+
+
+fn vg_is_running(world: &VgWorld, id: Str) -> bool {
+    let current: VgDecodeResult = vg_load(world, id);
+    return current.found && current.record.kind == 0;
+}
+
+fn vg_finish_store(kv: &Vec<VgKvEntry>, id: Str, record: &VgRecord) {
+    vg_kv_set_ref(kv, vg_key_of(id), vg_encode(record));
+}
+
+fn vg_finish_decide(world: &VgWorld, id: Str, job: &VgRecord, outcome: &VgOutcome, now: i64) -> bool {
+    let record: VgRecord = vg_outcome_record(job, outcome, now);
+    let updated: bool = vg_is_running(world, id);
+    if updated {
+        vg_finish_store(&world.kv, id, &record);
+    };
+    return updated;
+}
+
+fn vg_finish_drop(world: VgWorld, outcome: &VgOutcome) -> VgWorld {
+    if !world.sc.last_finish_updated && outcome.completed {
+        world.bs = vg_drop_blobs_bs(world.bs, &outcome.blobs);
+    };
+    return world;
+}
+
+fn vg_finish(world: VgWorld, id: Str, job: &VgRecord, outcome: &VgOutcome, now: i64) -> VgWorld {
+    world.sc.last_finish_updated = vg_finish_decide(&world, id, job, outcome, now);
+    return vg_finish_drop(world, outcome);
+}
+
+fn vg_public_running(id: Str) -> VgOptJson {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(vg_f(vg_lit("id"), JsonT::JString(id)));
+    fields.push(vg_f(vg_lit("status"), JsonT::JString(vg_lit("running"))));
+    return VgOptJson { found: true, value: JsonT::JObject(fields) };
+}
+
+fn vg_public_error_tail(fields: Vec<JsonTField>, record: &VgRecord) -> Vec<JsonTField> {
+    fields.push(vg_f(vg_lit("reason"), JsonT::JString(record.reason)));
+    fields.push(vg_f(vg_lit("error"), JsonT::JString(record.error)));
+    return fields;
+}
+
+fn vg_public_error(id: Str, record: &VgRecord) -> VgOptJson {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(vg_f(vg_lit("id"), JsonT::JString(id)));
+    fields.push(vg_f(vg_lit("status"), JsonT::JString(vg_lit("error"))));
+    fields = vg_public_error_tail(fields, record);
+    return VgOptJson { found: true, value: JsonT::JObject(fields) };
+}
+
+fn vg_public_infos(world: &VgWorld, record: &VgRecord) -> Vec<JsonT> {
+    let infos: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(record.blobs) {
+        let info: VgOptJson = vg_blob_info(world, record.blobs[i]);
+        if info.found { infos.push(info.value); };
+        i = i + 1;
+    }
+    return infos;
+}
+
+fn vg_public_completed_fields(id: Str, infos: Vec<JsonT>) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(vg_f(vg_lit("id"), JsonT::JString(id)));
+    fields.push(vg_f(vg_lit("status"), JsonT::JString(vg_lit("completed"))));
+    fields.push(vg_f(vg_lit("blobs"), JsonT::JArray(infos)));
+    return fields;
+}
+
+fn vg_public_completed(world: &VgWorld, id: Str, record: &VgRecord) -> VgOptJson {
+    let infos: Vec<JsonT> = vg_public_infos(world, record);
+    if len(infos) == 0 { return VgOptJson { found: false, value: JsonT::JNull }; };
+    let fields: Vec<JsonTField> = vg_public_completed_fields(id, infos);
+    return VgOptJson { found: true, value: JsonT::JObject(fields) };
+}
+
+fn vg_public_job(world: &VgWorld, id: Str, now: i64) -> VgOptJson {
+    let loaded: VgDecodeResult = vg_load(world, id);
+    if !loaded.found { return VgOptJson { found: false, value: JsonT::JNull }; };
+    let record: VgRecord = loaded.record;
+    if vg_expired(&record, now) { return VgOptJson { found: false, value: JsonT::JNull }; };
+    if record.kind == 0 { return vg_public_running(id); };
+    if record.kind == 2 { return vg_public_error(id, &record); };
+    return vg_public_completed(world, id, &record);
+}
+
+// ---- check / tick / cancel ----
+
+fn vg_status_pop_front(queue: &Vec<VgStatus>) {
+    let j: i64 = 0;
+    while j + 1 < len(queue) {
+        queue[j] = queue[j + 1];
+        j = j + 1;
+    }
+    let dropped: VgStatus = queue.pop().unwrap();
+}
+
+fn vg_next_status(world: VgWorld) -> VgWorld {
+    if len(world.status_queue) > 0 { vg_status_pop_front(&world.status_queue); };
+    return world;
+}
+
+fn vg_download_pop_front(queue: &Vec<VgDownloadResult>) {
+    let j: i64 = 0;
+    while j + 1 < len(queue) {
+        queue[j] = queue[j + 1];
+        j = j + 1;
+    }
+    let dropped: VgDownloadResult = queue.pop().unwrap();
+}
+
+fn vg_next_download(world: VgWorld) -> VgWorld {
+    if len(world.download_queue) > 0 { vg_download_pop_front(&world.download_queue); };
+    return world;
+}
+
+fn vg_error_outcome(reason: Str, error: Str) -> VgOutcome {
+    return VgOutcome { completed: false, blobs: Vec::new(), reason: reason, error: error };
+}
+
+struct VgWriteResult { world: VgWorld, outcome: VgOutcome }
+
+struct VgWriteStep { world: VgWorld, failure: VgOptStr }
+
+struct BsWriteStep { bs: BsWorld, failed: bool, error: Str }
+
+fn vg_write_one_bs(bs: BsWorld, job: &VgRecord, video: &VgVideo, index: i64, written: &Vec<Str>) -> BsWriteStep {
+    if vg_len(video.bytes) == 0 {
+        return BsWriteStep { bs: bs, failed: true, error: vg_lit("The provider returned an empty video") };
+    };
+    let name: Str = vg_lit("");
+    if job.has_name { name = vg_video_path(job.name, index); };
+    let r: BsInfoResult = bs_write(bs, job.has_session, job.session_id, job.has_name, name, true, video.mime, video.bytes);
+    if !r.ok {
+        return BsWriteStep { bs: r.world, failed: true, error: bs_error_message(&r.error) };
+    };
+    let id: VgOptStr = vg_json_string(&r.info, vg_lit("id"));
+    if id.found {
+        written.push(id.value);
+        return BsWriteStep { bs: r.world, failed: false, error: vg_lit("") };
+    };
+    return BsWriteStep { bs: r.world, failed: true, error: vg_lit("blob write returned no id") };
+}
+
+fn vg_write_loop_bs(bs: BsWorld, job: &VgRecord, videos: &Vec<VgVideo>, written: &Vec<Str>) -> BsWriteStep {
+    let index: i64 = 0;
+    while index < len(videos) {
+        let step: BsWriteStep = vg_write_one_bs(bs, job, &videos[index], index, written);
+        let failed: bool = step.failed;
+        let error: Str = step.error;
+        bs = step.bs;
+        if failed { return BsWriteStep { bs: bs, failed: true, error: error }; };
+        index = index + 1;
+    }
+    return BsWriteStep { bs: bs, failed: false, error: vg_lit("") };
+}
+
+fn vg_write_videos_finish(world: VgWorld, written: Vec<Str>) -> VgWorld {
+    if world.sc.last_write_failed {
+        world.bs = vg_drop_blobs_bs(world.bs, &written);
+        world.sc.last_outcome_completed = false;
+        world.sc.last_outcome_reason = vg_lit("failed");
+        world.sc.last_outcome_error = world.sc.last_write_error;
+    } else {
+        world.sc.last_outcome_completed = true;
+        world.sc.last_outcome_blobs = written;
+    };
+    return world;
+}
+
+fn vg_write_videos(world: VgWorld, job: &VgRecord, videos: &Vec<VgVideo>) -> VgWorld {
+    let written: Vec<Str> = Vec::new();
+    let step: BsWriteStep = vg_write_loop_bs(world.bs, job, videos, &written);
+    world.sc.last_write_failed = step.failed;
+    world.sc.last_write_error = step.error;
+    world.bs = step.bs;
+    return vg_write_videos_finish(world, written);
+}
+
+fn vg_world_outcome(world: &VgWorld) -> VgOutcome {
+    return VgOutcome { completed: world.sc.last_outcome_completed, blobs: world.sc.last_outcome_blobs, reason: world.sc.last_outcome_reason, error: world.sc.last_outcome_error };
+}
+
+struct VgCheckResult { world: VgWorld }
+
+fn vg_dl_ok_apply(world: VgWorld, failed: bool, error: Str, written: Vec<Str>) -> VgWorld {
+    world.sc.last_write_failed = failed;
+    world.sc.last_write_error = error;
+    world.sc.dl_done = true;
+    return vg_write_videos_finish(world, written);
+}
+
+fn vg_dl_ok_step(world: VgWorld, job: &VgRecord) -> VgWorld {
+    let videos: Vec<VgVideo> = world.download_queue[world.sc.download_pos].videos;
+    world.sc.download_pos = world.sc.download_pos + 1;
+    let written: Vec<Str> = Vec::new();
+    let step: BsWriteStep = vg_write_loop_bs(world.bs, job, &videos, &written);
+    let failed: bool = step.failed;
+    let error: Str = step.error;
+    world.bs = step.bs;
+    return vg_dl_ok_apply(world, failed, error, written);
+}
+
+fn vg_dl_peek_ok(queue: &Vec<VgDownloadResult>, sc: &VgScratch) -> bool {
+    if sc.download_pos >= len(queue) { return false; };
+    return queue[sc.download_pos].ok;
+}
+
+fn vg_dl_take(queue: &Vec<VgDownloadResult>, sc: &VgScratch) {
+    sc.dl_reason = vg_lit("");
+    sc.dl_message = vg_lit("no scripted download");
+    if sc.download_pos < len(queue) {
+        sc.dl_reason = queue[sc.download_pos].reason;
+        sc.dl_message = queue[sc.download_pos].message;
+        sc.download_pos = sc.download_pos + 1;
+    };
+}
+
+fn vg_dl_fail_sc(sc: &VgScratch) {
+    if sc.dl_retries > 0 && vg_retryable_reason(sc.dl_reason) {
+        sc.dl_retries = sc.dl_retries - 1;
+    } else {
+        sc.last_outcome_completed = false;
+        sc.last_outcome_reason = vg_lit("failed");
+        sc.last_outcome_error = sc.dl_message;
+        sc.dl_done = true;
+    };
+}
+
+fn vg_dl_ok_finish(bs: BsWorld, sc: &VgScratch, written: Vec<Str>) -> BsWorld {
+    if sc.last_write_failed {
+        bs = vg_drop_blobs_bs(bs, &written);
+        sc.last_outcome_completed = false;
+        sc.last_outcome_reason = vg_lit("failed");
+        sc.last_outcome_error = sc.last_write_error;
+    } else {
+        sc.last_outcome_completed = true;
+        sc.last_outcome_blobs = written;
+    };
+    return bs;
+}
+
+fn vg_dl_ok_bs(bs: BsWorld, sc: &VgScratch, job: &VgRecord, queue: &Vec<VgDownloadResult>) -> BsWorld {
+    let videos: Vec<VgVideo> = queue[sc.download_pos].videos;
+    sc.download_pos = sc.download_pos + 1;
+    let written: Vec<Str> = Vec::new();
+    let step: BsWriteStep = vg_write_loop_bs(bs, job, &videos, &written);
+    sc.last_write_failed = step.failed;
+    sc.last_write_error = step.error;
+    bs = step.bs;
+    sc.dl_done = true;
+    return vg_dl_ok_finish(bs, sc, written);
+}
+
+fn vg_dl_loop_bs(bs: BsWorld, sc: &VgScratch, job: &VgRecord, queue: &Vec<VgDownloadResult>) -> BsWorld {
+    sc.dl_retries = 2;
+    sc.dl_done = false;
+    while !sc.dl_done {
+        if vg_dl_peek_ok(queue, sc) {
+            bs = vg_dl_ok_bs(bs, sc, job, queue);
+        } else {
+            vg_dl_take(queue, sc);
+            vg_dl_fail_sc(sc);
+        };
+    }
+    return bs;
+}
+
+fn vg_download_loop(world: VgWorld, job: &VgRecord) -> VgWorld {
+    world.bs = vg_dl_loop_bs(world.bs, &world.sc, job, &world.download_queue);
+    return world;
+}
+
+fn vg_finish_sc(world: VgWorld, id: Str, job: &VgRecord, now: i64) -> VgWorld {
+    let outcome: VgOutcome = vg_world_outcome(&world);
+    return vg_finish(world, id, job, &outcome, now);
+}
+
+fn vg_check_cancel_maybe(world: VgWorld, id: Str, now: i64) -> VgWorld {
+    let do_cancel: bool = world.cancel_during;
+    world.cancel_during = false;
+    if do_cancel {
+        world = vg_cancel(world, id, now);
+    };
+    return world;
+}
+
+fn vg_check_finish(world: VgWorld, id: Str, job: &VgRecord, now: i64) -> VgWorld {
+    world = vg_check_cancel_maybe(world, id, now);
+    return vg_finish_sc(world, id, job, now);
+}
+
+fn vg_check_completed(world: VgWorld, id: Str, job: &VgRecord, now: i64) -> VgWorld {
+    world = vg_download_loop(world, job);
+    return vg_check_finish(world, id, job, now);
+}
+
+fn vg_st_find_keyed(world: &VgWorld, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(world.keyed_statuses) {
+        if str_equal(world.keyed_statuses[i].for_id, id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn vg_st_find_unkeyed(world: &VgWorld) -> i64 {
+    let i: i64 = world.sc.status_pos;
+    while i < len(world.status_queue) {
+        if vg_len(world.status_queue[i].for_id) == 0 { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn vg_st_kind_at(world: &VgWorld, idx: i64) -> i64 {
+    if idx == -1 { return 0; };
+    let kind: i64 = 0;
+    if idx < -1 { kind = world.keyed_statuses[-idx - 2].kind; }
+    else { kind = world.status_queue[idx].kind; };
+    if kind == 4 { return 0; };
+    return kind;
+}
+
+fn vg_st_message(world: &VgWorld, idx: i64) -> Str {
+    if idx == -1 { return vg_lit(""); };
+    if idx < -1 { return world.keyed_statuses[-idx - 2].message; };
+    return world.status_queue[idx].message;
+}
+
+fn vg_check_running(world: VgWorld, id: Str, idx: i64) -> VgWorld {
+    let progress: VgOptJson = VgOptJson { found: false, value: JsonT::JNull };
+    if idx < -1 {
+        progress = vg_to_job_progress(&world.keyed_statuses[-idx - 2].fields);
+    } else if idx >= 0 {
+        progress = vg_to_job_progress(&world.status_queue[idx].fields);
+    };
+    if progress.found {
+        world.events = vg_id_list_add(world.events, str_cat(str_cat(vg_lit("progress:"), id), str_cat(vg_lit(":"), json_t_to_string(progress.value))));
+    };
+    return world;
+}
+
+fn vg_check_failed(world: VgWorld, id: Str, job: &VgRecord, now: i64, idx: i64) -> VgWorld {
+    let outcome: VgOutcome = vg_error_outcome(vg_lit("failed"), vg_st_message(&world, idx));
+    return vg_finish(world, id, job, &outcome, now);
+}
+
+fn vg_check_other(world: VgWorld, id: Str, job: &VgRecord, now: i64, idx: i64) -> VgWorld {
+    let message: Str = vg_st_message(&world, idx);
+    let outcome: VgOutcome = vg_error_outcome(message, str_cat(vg_lit("The provider reported the job as "), message));
+    return vg_finish(world, id, job, &outcome, now);
+}
+
+fn vg_check_dispatch3(world: VgWorld, id: Str, job: &VgRecord, now: i64, kind: i64, idx: i64) -> VgWorld {
+    if kind == 3 {
+        return vg_check_other(world, id, job, now, idx);
+    };
+    return vg_check_completed(world, id, job, now);
+}
+
+fn vg_check_dispatch2(world: VgWorld, id: Str, job: &VgRecord, now: i64, kind: i64, idx: i64) -> VgWorld {
+    if kind == 2 {
+        return vg_check_failed(world, id, job, now, idx);
+    };
+    return vg_check_dispatch3(world, id, job, now, kind, idx);
+}
+
+fn vg_check_dispatch(world: VgWorld, id: Str, job: &VgRecord, now: i64, kind: i64, idx: i64) -> VgWorld {
+    if kind == 0 {
+        return vg_check_running(world, id, idx);
+    };
+    return vg_check_dispatch2(world, id, job, now, kind, idx);
+}
+
+fn vg_check_deadline(world: VgWorld, id: Str, job: &VgRecord, now: i64) -> VgWorld {
+    let outcome: VgOutcome = vg_error_outcome(vg_lit("unknown"), vg_lit("The provider had no result 2h after submission"));
+    return vg_finish(world, id, job, &outcome, now);
+}
+
+fn vg_check_poll(world: VgWorld, id: Str, job: &VgRecord, now: i64) -> VgWorld {
+    let keyed: i64 = vg_st_find_keyed(&world, id);
+    let idx: i64 = -1;
+    if keyed >= 0 {
+        idx = -keyed - 2;
+    } else {
+        idx = vg_st_find_unkeyed(&world);
+        if idx >= 0 { world.sc.status_pos = idx + 1; };
+    };
+    let kind: i64 = vg_st_kind_at(&world, idx);
+    return vg_check_dispatch(world, id, job, now, kind, idx);
+}
+
+fn vg_check_loaded2(world: VgWorld, id: Str, now: i64, loaded: &VgDecodeResult) -> VgWorld {
+    if now >= loaded.record.created + vg_deadline_ms() {
+        return vg_check_deadline(world, id, &loaded.record, now);
+    };
+    return vg_check_poll(world, id, &loaded.record, now);
+}
+
+fn vg_check_loaded(world: VgWorld, id: Str, now: i64, loaded: &VgDecodeResult) -> VgWorld {
+    if !loaded.found || loaded.record.kind != 0 { return world; };
+    return vg_check_loaded2(world, id, now, loaded);
+}
+
+fn vg_check(world: VgWorld, id: Str, now: i64) -> VgWorld {
+    let loaded: VgDecodeResult = vg_load(&world, id);
+    return vg_check_loaded(world, id, now, &loaded);
+}
+
+fn vg_str_less(a: Str, b: Str) -> bool {
+    let n: i64 = vg_len(a);
+    if vg_len(b) < n { n = vg_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        if vg_byte(a, i) != vg_byte(b, i) { return vg_byte(a, i) < vg_byte(b, i); };
+        i = i + 1;
+    }
+    return vg_len(a) < vg_len(b);
+}
+
+fn vg_claim(world: VgWorld, now: i64) -> VgWorld {
+    let claimable: bool = world.lease_until < 0 || str_equal(world.lease_owner, world.owner) || world.lease_until <= now;
+    if claimable {
+        world.lease_owner = world.owner;
+        world.lease_until = now + vg_leader_ttl_ms();
+        world.events = vg_id_list_add(world.events, vg_lit("claim:true"));
+    } else {
+        world.events = vg_id_list_add(world.events, vg_lit("claim:false"));
+    };
+    return world;
+}
+
+fn vg_str_cmp(a: Str, b: Str) -> i64 {
+    let n: i64 = vg_len(a);
+    if vg_len(b) < n { n = vg_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        let d: i64 = str_byte(a, i) - str_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    return vg_len(a) - vg_len(b);
+}
+
+fn vg_scan_insert(entries: &Vec<VgKvEntry>, entry: VgKvEntry) {
+    entries.push(entry);
+    let j: i64 = len(entries) - 1;
+    while j > 0 && vg_str_cmp(entries[j - 1].key, entries[j].key) > 0 {
+        let tmp: VgKvEntry = entries[j - 1];
+        entries[j - 1] = entries[j];
+        entries[j] = tmp;
+        j = j - 1;
+    }
+}
+
+fn vg_kv_scan_sorted(kv: &Vec<VgKvEntry>, prefix: Str) -> Vec<VgKvEntry> {
+    let entries: Vec<VgKvEntry> = Vec::new();
+    let plen: i64 = vg_len(prefix);
+    let i: i64 = 0;
+    while i < len(kv) {
+        if vg_len(kv[i].key) >= plen && str_equal(str_sub(kv[i].key, 0, plen as u64), prefix) {
+            vg_scan_insert(&entries, kv[i]);
+        };
+        i = i + 1;
+    }
+    return entries;
+}
+
+fn vg_tick_classify3(world: VgWorld, running: &Vec<Str>, id: Str, decoded: &VgDecodeResult) -> VgWorld {
+    if decoded.record.kind == 0 {
+        running.push(id);
+    };
+    return world;
+}
+
+fn vg_tick_classify2(world: VgWorld, entry: &VgKvEntry, running: &Vec<Str>, id: Str, decoded: &VgDecodeResult, now: i64) -> VgWorld {
+    if !decoded.found || vg_expired(&decoded.record, now) {
+        return vg_kv_remove(world, entry.key);
+    };
+    return vg_tick_classify3(world, running, id, decoded);
+}
+
+fn vg_tick_classify(world: VgWorld, entry: &VgKvEntry, now: i64, running: &Vec<Str>, id: Str) -> VgWorld {
+    let decoded: VgDecodeResult = vg_decode(&entry.value);
+    return vg_tick_classify2(world, entry, running, id, &decoded, now);
+}
+
+fn vg_tick_entry(world: VgWorld, entry: &VgKvEntry, now: i64, running: &Vec<Str>) -> VgWorld {
+    if vg_len(entry.key) < 6 || !str_equal(str_sub(entry.key, 0, 6), vg_lit("video:")) { return world; };
+    let id: Str = str_sub(entry.key, 6, (vg_len(entry.key) - 6) as u64);
+    return vg_tick_classify(world, entry, now, running, id);
+}
+
+fn vg_tick_collect_loop(world: VgWorld, entries: &Vec<VgKvEntry>, now: i64) -> VgWorld {
+    let running: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        world = vg_tick_entry(world, &entries[i], now, &running);
+        i = i + 1;
+    }
+    return vg_tick_collect_done(world, &running);
+}
+
+fn vg_tick_collect_done(world: VgWorld, running: &Vec<Str>) -> VgWorld {
+    world.sc.last_outcome_blobs = running;
+    return world;
+}
+
+fn vg_tick_collect(world: VgWorld, now: i64) -> VgWorld {
+    let entries: Vec<VgKvEntry> = vg_kv_scan_sorted(&world.kv, vg_lit("video:"));
+    return vg_tick_collect_loop(world, &entries, now);
+}
+
+fn vg_id_list_contains(list: Str, id: Str) -> bool {
+    let needle: Str = str_cat(str_cat(vg_lit("\n"), id), vg_lit("\n"));
+    let hay: Str = str_cat(str_cat(vg_lit("\n"), list), vg_lit("\n"));
+    let n: i64 = vg_len(hay) - vg_len(needle);
+    let i: i64 = 0;
+    while i <= n {
+        if str_equal(str_sub(hay, i as u64, vg_len(needle) as u64), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn vg_id_list_add(list: Str, id: Str) -> Str {
+    if vg_len(list) == 0 { return id; };
+    return str_cat(str_cat(list, vg_lit("\n")), id);
+}
+
+fn vg_id_list_remove(list: Str, id: Str) -> Str {
+    let out: Str = vg_lit("");
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= vg_len(list) {
+        if i == vg_len(list) || vg_byte(list, i) == 10 {
+            let item: Str = str_sub(list, start as u64, (i - start) as u64);
+            if vg_len(item) > 0 && !str_equal(item, id) {
+                out = vg_id_list_add(out, item);
+            };
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn vg_remove_str(world: VgWorld, id: Str) -> VgWorld {
+    world.checking = vg_id_list_remove(world.checking, id);
+    return world;
+}
+
+fn vg_contains_str(items: &Vec<Str>, value: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        if str_equal(items[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn vg_tick_check_run(world: VgWorld, id: Str, now: i64) -> VgWorld {
+    world.checking = vg_id_list_add(world.checking, id);
+    world = vg_check(world, id, now);
+    return vg_remove_str(world, id);
+}
+
+fn vg_tick_check_one(world: VgWorld, id: Str, now: i64) -> VgWorld {
+    if vg_id_list_contains(world.checking, id) { return world; };
+    return vg_tick_check_run(world, id, now);
+}
+
+fn vg_tick_checks(world: VgWorld, now: i64) -> VgWorld {
+    let j: i64 = 0;
+    while j < len(world.sc.last_outcome_blobs) {
+        let id: Str = world.sc.last_outcome_blobs[j];
+        world = vg_tick_check_one(world, id, now);
+        j = j + 1;
+    }
+    return world;
+}
+
+fn vg_lease_claimable(world: &VgWorld, now: i64) -> bool {
+    if world.lease_until < 0 { return true; };
+    if str_equal(world.lease_owner, world.owner) { return true; };
+    return world.lease_until <= now;
+}
+
+fn vg_tick_lead(world: VgWorld, now: i64) -> VgWorld {
+    world.lease_owner = world.owner;
+    world.lease_until = now + vg_leader_ttl_ms();
+    return vg_tick_checks(world, now);
+}
+
+fn vg_tick_gate2(world: VgWorld, now: i64) -> VgWorld {
+    if !vg_lease_claimable(&world, now) { return world; };
+    return vg_tick_lead(world, now);
+}
+
+fn vg_tick_gate(world: VgWorld, now: i64) -> VgWorld {
+    if len(world.sc.last_outcome_blobs) == 0 { return world; };
+    return vg_tick_gate2(world, now);
+}
+
+fn vg_tick(world: VgWorld, now: i64) -> VgWorld {
+    world = vg_tick_collect(world, now);
+    return vg_tick_gate(world, now);
+}
+
+fn vg_wake(world: VgWorld) -> VgWorld {
+    world.sc.poll_flags = world.sc.poll_flags | 2;
+    return world;
+}
+
+fn vg_start_polling(world: VgWorld) -> VgWorld {
+    world.sc.poll_flags = world.sc.poll_flags | 1;
+    return world;
+}
+
+struct VgCancelResult { world: VgWorld, cancelled: bool }
+
+fn vg_cancel_event(world: VgWorld, id: Str) -> VgWorld {
+    world.events = vg_id_list_add(world.events, str_cat(vg_lit("cancel:"), id));
+    world.sc.last_cancelled = true;
+    return world;
+}
+
+fn vg_cancel_cleanup(world: VgWorld, id: Str) -> VgWorld {
+    world = vg_remove_str(world, id);
+    return vg_cancel_event(world, id);
+}
+
+fn vg_cancel_apply(world: VgWorld, id: Str, job: &VgRecord, now: i64) -> VgWorld {
+    let outcome: VgOutcome = vg_error_outcome(vg_lit("cancelled"), vg_lit("The video generation was cancelled"));
+    world = vg_finish(world, id, job, &outcome, now);
+    return vg_cancel_cleanup(world, id);
+}
+
+fn vg_cancel_loaded2(world: VgWorld, id: Str, now: i64, loaded: &VgDecodeResult) -> VgWorld {
+    if loaded.record.kind != 0 {
+        world.sc.last_cancelled = true;
+        return world;
+    };
+    return vg_cancel_apply(world, id, &loaded.record, now);
+}
+
+fn vg_cancel_loaded(world: VgWorld, id: Str, now: i64, loaded: &VgDecodeResult) -> VgWorld {
+    if !loaded.found {
+        world.sc.last_cancelled = false;
+        return world;
+    };
+    return vg_cancel_loaded2(world, id, now, loaded);
+}
+
+fn vg_cancel(world: VgWorld, id: Str, now: i64) -> VgWorld {
+    let loaded: VgDecodeResult = vg_load(&world, id);
+    return vg_cancel_loaded(world, id, now, &loaded);
+}
+

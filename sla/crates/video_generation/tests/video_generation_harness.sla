@@ -1,0 +1,670 @@
+// Video_generation differential harness: mirrors
+// video_generation_oracle.ml.
+
+@import "../src/video_generation.sla"
+
+fn h_lit(s: string) -> Str { return str_from_string(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 92 { out = str_cat(out, h_lit("\\\\")); }
+        else if b == 10 { out = str_cat(out, h_lit("\\n")); }
+        else if b == 13 { out = str_cat(out, h_lit("\\r")); }
+        else if b == 9 { out = str_cat(out, h_lit("\\t")); }
+        else if b < 32 || b > 126 {
+            let hexd: Str = h_lit("0123456789abcdef");
+            out = str_cat(out, h_lit("\\x"));
+            out = str_cat(out, str_sub(hexd, (b >> 4) as u64, 1));
+            out = str_cat(out, str_sub(hexd, (b & 15) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(s, i as u64, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_bool(b: bool) -> Str { if b { return h_lit("true"); }; return h_lit("false"); }
+
+fn h_print(label: string, value: Str) {
+    str_println(str_cat(str_cat(h_lit(label), h_lit(" ")), value));
+}
+
+fn h_opt_str(v: &VgOptStr) -> Str {
+    if v.found { return h_esc(v.value); };
+    return h_lit("-");
+}
+
+fn h_json_ref(v: &JsonT) -> Str {
+    return match v {
+        JsonT::JNull => { h_lit("null") },
+        JsonT::JBool(b) => { if b { h_lit("true") } else { h_lit("false") } },
+        JsonT::JNumber(raw) => { raw },
+        JsonT::JString(s) => { str_from_vec(json_t_escape_into(Vec::new(), s)) },
+        JsonT::JArray(items) => {
+            let out: Str = h_lit("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, h_lit(",")); };
+                out = str_cat(out, h_json_ref(&items[i]));
+                i = i + 1;
+            }
+            str_cat(out, h_lit("]"))
+        },
+        JsonT::JObject(fields) => {
+            let out: Str = h_lit("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, h_lit(",")); };
+                out = str_cat(out, str_from_vec(json_t_escape_into(Vec::new(), fields[i].key)));
+                out = str_cat(out, h_lit(":"));
+                out = str_cat(out, h_json_ref(&fields[i].value));
+                i = i + 1;
+            }
+            str_cat(out, h_lit("}"))
+        }
+    };
+}
+
+fn h_opt_json(v: &VgOptJson) -> Str {
+    if v.found { return h_esc(h_json_ref(&v.value)); };
+    return h_lit("-");
+}
+
+fn h_f(raw: string) -> VgOptF {
+    let bits: Option<u64> = fe_parse_f64_bits(h_lit(raw));
+    return match bits {
+        Some(b) => { vg_some_f(b) },
+        None => { vg_no_f() }
+    };
+}
+
+fn h_model() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: h_lit("providerID"), value: JsonT::JString(h_lit("p")) });
+    fields.push(JsonTField { key: h_lit("modelID"), value: JsonT::JString(h_lit("m")) });
+    return JsonT::JObject(fields);
+}
+
+fn h_location() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: h_lit("path"), value: JsonT::JString(h_lit("/tmp/x")) });
+    return JsonT::JObject(fields);
+}
+
+fn h_running(created: i64) -> VgRecord {
+    let record: VgRecord = vg_empty_record();
+    record.kind = 0;
+    record.remote = h_lit("remote-1");
+    record.has_session = true;
+    record.session_id = h_lit("ses1");
+    record.has_name = true;
+    record.name = h_lit("cat.mp4");
+    record.model = h_model();
+    record.location = h_location();
+    record.created = created;
+    return record;
+}
+
+fn h_status(kind: i64, message: string) -> VgStatus {
+    return VgStatus { kind: kind, fields: vg_empty_progress(), message: h_lit(message), for_id: h_lit("") };
+}
+
+fn h_dl_ok(videos: Vec<VgVideo>) -> VgDownloadResult {
+    return VgDownloadResult { ok: true, videos: videos, reason: h_lit(""), message: h_lit("") };
+}
+
+fn h_dl_err(reason: string, message: string) -> VgDownloadResult {
+    return VgDownloadResult { ok: false, videos: Vec::new(), reason: h_lit(reason), message: h_lit(message) };
+}
+
+fn h_video(bytes: string, mime: string) -> VgVideo {
+    return VgVideo { bytes: h_lit(bytes), mime: h_lit(mime), has_duration: false, duration: 0 };
+}
+
+fn h_pub(world: &VgWorld, label: string, id: string, now: i64) {
+    let job: VgOptJson = vg_public_job(world, h_lit(id), now);
+    h_print(label, h_opt_json(&job));
+}
+
+fn h_store_running(world: VgWorld, id: string) -> VgWorld {
+    let rec: VgRecord = h_running(1000);
+    return vg_store(world, h_lit(id), &rec);
+}
+
+fn part1(world: VgWorld) -> VgWorld {
+    str_println(str_cat(str_cat(str_cat(str_cat(h_lit("retryable "), h_bool(vg_retryable_reason(h_lit("provider")))), h_lit(" ")), h_bool(vg_retryable_reason(h_lit("overloaded")))), str_cat(str_cat(h_lit(" "), h_bool(vg_retryable_reason(h_lit("rate_limit")))), str_cat(h_lit(" "), h_bool(vg_retryable_reason(h_lit("auth")))))));
+    return part1a(world);
+}
+
+fn part1a(world: VgWorld) -> VgWorld {
+    let files: Vec<Str> = Vec::new();
+    files.push(h_lit("cat.mp4")); files.push(h_lit("cat.mp4")); files.push(h_lit("cat.mp4"));
+    files.push(h_lit("noext")); files.push(h_lit(".hidden")); files.push(h_lit("a/b.tar.gz"));
+    let win1: Vec<u8> = Vec::new();
+    win1.push(67); win1.push(58); win1.push(92); win1.push(118); win1.push(92);
+    files.push(str_cat(str_from_vec(win1), h_lit("cat.mp4")));
+    return part1a2(world, files);
+}
+
+fn part1a2(world: VgWorld, files: Vec<Str>) -> VgWorld {
+    files.push(h_lit("C:/v/cat"));
+    let unc: Vec<u8> = Vec::new();
+    unc.push(92); unc.push(92);
+    let bs1: Vec<u8> = Vec::new();
+    bs1.push(92);
+    files.push(str_cat(str_from_vec(unc), str_cat(h_lit("srv"), str_cat(str_from_vec(bs1), h_lit("x.mp4")))));
+    files.push(h_lit("//srv/x.mp4"));
+    files.push(h_lit("dir/."));
+    files.push(h_lit(".."));
+    files.push(h_lit("a."));
+    files.push(h_lit(""));
+    return part1b(world, files);
+}
+
+fn part1b(world: VgWorld, files: Vec<Str>) -> VgWorld {
+    let idxs: Vec<i64> = Vec::new();
+    idxs.push(0); idxs.push(1); idxs.push(2); idxs.push(1); idxs.push(1); idxs.push(3);
+    idxs.push(1); idxs.push(2); idxs.push(1); idxs.push(1); idxs.push(1); idxs.push(1);
+    idxs.push(1); idxs.push(1);
+    let i: i64 = 0;
+    while i < len(files) {
+        str_println(str_cat(str_cat(str_cat(str_cat(h_lit("vp "), h_esc(files[i])), h_lit(" ")), vg_i64_s(idxs[i])), str_cat(h_lit(" "), h_esc(vg_video_path(files[i], idxs[i])))));
+        i = i + 1;
+    }
+    return world;
+}
+
+fn h_show_progress(label: string, fields: &VgProgress) {
+    let msg: VgOptStr = vg_format_video_message(fields);
+    let job: VgOptJson = vg_to_job_progress(fields);
+    str_println(str_cat(str_cat(str_cat(str_cat(h_lit(label), h_lit(" msg=")), h_opt_str(&msg)), h_lit(" job=")), h_opt_json(&job)));
+}
+
+fn part2(world: VgWorld) -> VgWorld {
+    let p1: VgProgress = vg_empty_progress();
+    p1.queue_position = h_f("3.0");
+    p1.queue_wait_seconds = h_f("42.4");
+    h_show_progress("prog1", &p1);
+    let p2: VgProgress = vg_empty_progress();
+    p2.queue_position = h_f("1.0");
+    h_show_progress("prog2", &p2);
+    let p3: VgProgress = vg_empty_progress();
+    p3.has_phase = true;
+    p3.phase = h_lit("Refining");
+    p3.refine_step = h_f("2.0");
+    p3.refine_total = h_f("5.0");
+    h_show_progress("prog3", &p3);
+    let p4: VgProgress = vg_empty_progress();
+    p4.has_phase = true;
+    p4.phase = h_lit("refining");
+    h_show_progress("prog4", &p4);
+    let p5: VgProgress = vg_empty_progress();
+    p5.rendered_seconds = h_f("12.5");
+    p5.window = h_f("2.0");
+    p5.total_windows = h_f("4.0");
+    p5.step = h_f("7.0");
+    p5.total_steps = h_f("10.0");
+    h_show_progress("prog5", &p5);
+    let p6: VgProgress = vg_empty_progress();
+    p6.has_phase = true;
+    p6.phase = h_lit("warming up");
+    h_show_progress("prog6", &p6);
+    let p7: VgProgress = vg_empty_progress();
+    h_show_progress("prog7", &p7);
+    let p8: VgProgress = vg_empty_progress();
+    p8.progress = h_f("0.123456789");
+    p8.eta_seconds = h_f("65.0");
+    p8.preview_urls.push(h_lit("http://x/1"));
+    p8.preview_urls.push(h_lit("http://x/2"));
+    h_show_progress("prog8", &p8);
+    let p9: VgProgress = vg_empty_progress();
+    p9.queue_position = h_f("2.5");
+    p9.queue_wait_seconds = h_f("0.4");
+    h_show_progress("prog9", &p9);
+    let p10: VgProgress = vg_empty_progress();
+    p10.step = h_f("3.0");
+    p10.total_steps = h_f("0.0");
+    h_show_progress("prog10", &p10);
+    return world;
+}
+
+fn part3(world: VgWorld) -> VgWorld {
+    world = h_store_running(world, "job1");
+    h_pub(&world, "pub1", "job1", 2000);
+    h_pub(&world, "pubmissing", "nope", 2000);
+    return part3a1(world);
+}
+
+fn h_push_status(queue: &Vec<VgStatus>, status: VgStatus) {
+    queue.push(status);
+}
+
+fn h_status_prog() -> VgStatus {
+    let s1: VgStatus = h_status(0, "");
+    s1.fields.queue_position = h_f("2.0");
+    s1.fields.eta_seconds = h_f("30.0");
+    return s1;
+}
+
+fn part3a1(world: VgWorld) -> VgWorld {
+    h_push_status(&world.status_queue, h_status_prog());
+    world = vg_check(world, h_lit("job1"), 2000);
+    return part3a1b(world);
+}
+
+fn part3a1b(world: VgWorld) -> VgWorld {
+    h_pub(&world, "pub2", "job1", 2000);
+    return part3a2(world);
+}
+
+fn part3a2(world: VgWorld) -> VgWorld {
+    h_push_status(&world.status_queue, h_status(4, "boom"));
+    world = vg_check(world, h_lit("job1"), 2100);
+    return part3a2b(world);
+}
+
+fn part3a2b(world: VgWorld) -> VgWorld {
+    h_pub(&world, "pub3", "job1", 2100);
+    return part3b(world);
+}
+
+fn part3b(world: VgWorld) -> VgWorld {
+    h_push_status(&world.status_queue, h_status(1, ""));
+    let vids: Vec<VgVideo> = Vec::new();
+    let v1: VgVideo = h_video("video-bytes-1", "video/mp4");
+    v1.has_duration = true;
+    v1.duration = 5000;
+    vids.push(v1);
+    vids.push(h_video("video-bytes-2", "video/mp4"));
+    world.download_queue.push(h_dl_ok(vids));
+    return part3b2(world);
+}
+
+fn part3b2(world: VgWorld) -> VgWorld {
+    world = vg_check(world, h_lit("job1"), 3000);
+    h_pub(&world, "pub4", "job1", 3000);
+    return part3c(world);
+}
+
+fn h_show_blob(world: VgWorld, bid: Str) -> VgWorld {
+    world = vg_blob_bytes(world, bid);
+    let shown: Str = h_lit("-");
+    if world.sc.last_blob_ok { shown = h_esc(world.sc.last_blob_value); };
+    str_println(str_cat(str_cat(str_cat(h_lit("blob "), bid), h_lit(" bytes=")), shown));
+    return world;
+}
+
+fn h_show_blobs(world: VgWorld, loaded: &VgDecodeResult) -> VgWorld {
+    let i: i64 = 0;
+    while i < len(loaded.record.blobs) {
+        world = h_show_blob(world, loaded.record.blobs[i]);
+        i = i + 1;
+    }
+    return world;
+}
+
+fn h_show_blobs_or_none(world: VgWorld, loaded: &VgDecodeResult) -> VgWorld {
+    if loaded.found && loaded.record.kind == 1 {
+        return h_show_blobs(world, loaded);
+    };
+    str_println(h_lit("blob none"));
+    return world;
+}
+
+fn part3c(world: VgWorld) -> VgWorld {
+    let loaded: VgDecodeResult = vg_load(&world, h_lit("job1"));
+    world = h_show_blobs_or_none(world, &loaded);
+    return part3d(world);
+}
+
+fn part3d(world: VgWorld) -> VgWorld {
+    world = vg_cancel(world, h_lit("job1"), 3100);
+    h_print("cancelcompleted", h_bool(world.sc.last_cancelled));
+    return world;
+}
+
+fn part4(world: VgWorld) -> VgWorld {
+    world = h_store_running(world, "job2");
+    h_push_status(&world.status_queue, h_status(2, "provider exploded"));
+    return part4a1(world);
+}
+
+fn part4a1(world: VgWorld) -> VgWorld {
+    world = vg_check(world, h_lit("job2"), 2000);
+    return part4a2(world);
+}
+
+fn part4a2(world: VgWorld) -> VgWorld {
+    h_pub(&world, "pub5", "job2", 2000);
+    return part4b(world);
+}
+
+fn part4b(world: VgWorld) -> VgWorld {
+    world = h_store_running(world, "job3");
+    h_push_status(&world.status_queue, h_status(3, "mystery"));
+    return part4b2(world);
+}
+
+fn part4b2(world: VgWorld) -> VgWorld {
+    world = vg_check(world, h_lit("job3"), 2000);
+    h_pub(&world, "pub6", "job3", 2000);
+    return part4c(world);
+}
+
+fn part4c(world: VgWorld) -> VgWorld {
+    world = h_store_running(world, "job4");
+    return part4c9(world);
+}
+
+fn part4c9(world: VgWorld) -> VgWorld {
+    world = vg_check(world, h_lit("job4"), 1000 + vg_deadline_ms());
+    h_pub(&world, "pub7", "job4", 1000 + vg_deadline_ms());
+    return part4d(world);
+}
+
+fn part4d(world: VgWorld) -> VgWorld {
+    world = h_store_running(world, "job5");
+    return part4d9(world);
+}
+
+fn part4d9(world: VgWorld) -> VgWorld {
+    h_push_status(&world.status_queue, h_status(1, ""));
+    world.download_queue.push(h_dl_err("provider", "try again"));
+    let vids5: Vec<VgVideo> = Vec::new();
+    vids5.push(h_video("vid5", "video/webm"));
+    world.download_queue.push(h_dl_ok(vids5));
+    return part4d2(world);
+}
+
+fn part4d2(world: VgWorld) -> VgWorld {
+    world = vg_check(world, h_lit("job5"), 2000);
+    h_pub(&world, "pub8", "job5", 2000);
+    return part4e(world);
+}
+
+fn part4e(world: VgWorld) -> VgWorld {
+    world = h_store_running(world, "job6");
+    return part4e9(world);
+}
+
+fn part4e9(world: VgWorld) -> VgWorld {
+    h_push_status(&world.status_queue, h_status(1, ""));
+    world.download_queue.push(h_dl_err("rate_limit", "slow down"));
+    world.download_queue.push(h_dl_err("overloaded", "busy"));
+    world.download_queue.push(h_dl_err("provider", "still bad"));
+    return part4e2(world);
+}
+
+fn part4e2(world: VgWorld) -> VgWorld {
+    world = vg_check(world, h_lit("job6"), 2000);
+    h_pub(&world, "pub9", "job6", 2000);
+    return part4f(world);
+}
+
+fn part4f(world: VgWorld) -> VgWorld {
+    world = h_store_running(world, "job7");
+    return part4f9(world);
+}
+
+fn part4f9(world: VgWorld) -> VgWorld {
+    h_push_status(&world.status_queue, h_status(1, ""));
+    world.download_queue.push(h_dl_err("auth", "bad key"));
+    return part4f2(world);
+}
+
+fn part4f2(world: VgWorld) -> VgWorld {
+    world = vg_check(world, h_lit("job7"), 2000);
+    h_pub(&world, "pub10", "job7", 2000);
+    return world;
+}
+
+fn part5(world: VgWorld) -> VgWorld {
+    world = h_store_running(world, "job8");
+    h_push_status(&world.status_queue, h_status(1, ""));
+    return part5a2(world);
+}
+
+fn part5a2(world: VgWorld) -> VgWorld {
+    let vids8: Vec<VgVideo> = Vec::new();
+    vids8.push(h_video("vid8", "video/mp4"));
+    vids8.push(h_video("", "video/mp4"));
+    world.download_queue.push(h_dl_ok(vids8));
+    return part5b(world);
+}
+
+fn part5b(world: VgWorld) -> VgWorld {
+    world = vg_check(world, h_lit("job8"), 2000);
+    h_pub(&world, "pub11", "job8", 2000);
+    h_print("blobrows", vg_i64_s(len(world.bs.rows)));
+    return part5c(world);
+}
+
+fn part5c(world: VgWorld) -> VgWorld {
+    world = h_store_running(world, "job9");
+    return part5c2(world);
+}
+
+fn part5c2(world: VgWorld) -> VgWorld {
+    world = vg_cancel(world, h_lit("job9"), 2000);
+    let cr9cancelled: bool = world.sc.last_cancelled;
+    h_print("cancel9", h_bool(cr9cancelled));
+    h_pub(&world, "pub12", "job9", 2000);
+    return part5d(world);
+}
+
+fn part5d(world: VgWorld) -> VgWorld {
+    world = vg_cancel(world, h_lit("nope"), 2000);
+    let crmcancelled: bool = world.sc.last_cancelled;
+    return part5d1(world, crmcancelled);
+}
+
+fn part5d1(world: VgWorld, crmcancelled: bool) -> VgWorld {
+    h_print("cancelmissing", h_bool(crmcancelled));
+    world = h_store_running(world, "job10");
+    return part5d2(world);
+}
+
+fn part5d2(world: VgWorld) -> VgWorld {
+    h_push_status(&world.status_queue, h_status(1, ""));
+    let vids10: Vec<VgVideo> = Vec::new();
+    vids10.push(h_video("vid10", "video/mp4"));
+    world.download_queue.push(h_dl_ok(vids10));
+    world.cancel_during = true;
+    return part5e(world);
+}
+
+fn part5e(world: VgWorld) -> VgWorld {
+    world = vg_check(world, h_lit("job10"), 2000);
+    h_pub(&world, "pub13", "job10", 5000);
+    return world;
+}
+
+fn h_bad_object() -> JsonT {
+    let bad_fields: Vec<JsonTField> = Vec::new();
+    bad_fields.push(JsonTField { key: h_lit("status"), value: JsonT::JString(h_lit("weird")) });
+    return JsonT::JObject(bad_fields);
+}
+
+fn part6(world: VgWorld) -> VgWorld {
+    world = vg_kv_set(world, h_lit("video:bad"), h_bad_object());
+    return part6a2(world);
+}
+
+fn h_old_record() -> VgRecord {
+    let old: VgRecord = vg_empty_record();
+    old.kind = 1;
+    old.finished = 1000;
+    old.model = h_model();
+    old.location = h_location();
+    old.created = 900;
+    return old;
+}
+
+fn part6a2(world: VgWorld) -> VgWorld {
+    let old: VgRecord = h_old_record();
+    world = vg_store(world, h_lit("old1"), &old);
+    return part6b(world);
+}
+
+fn part6b(world: VgWorld) -> VgWorld {
+    world = h_store_running(world, "job11");
+    return part6b1(world);
+}
+
+fn part6b1(world: VgWorld) -> VgWorld {
+    world = h_store_running(world, "job12");
+    return part6b2(world);
+}
+
+fn part6b2(world: VgWorld) -> VgWorld {
+    let s11: VgStatus = h_status(0, "");
+    s11.fields.rendered_seconds = h_f("3.0");
+    s11.for_id = h_lit("job11");
+    h_push_status(&world.keyed_statuses, s11);
+    let s12: VgStatus = h_status(2, "tick fail");
+    s12.for_id = h_lit("job12");
+    h_push_status(&world.keyed_statuses, s12);
+    return part6c(world);
+}
+
+fn part6c(world: VgWorld) -> VgWorld {
+    world = vg_tick(world, 2000);
+    h_pub(&world, "pub14", "job11", 2000);
+    h_pub(&world, "pub15", "job12", 2000);
+    return part6c2(world);
+}
+
+fn part6c2(world: VgWorld) -> VgWorld {
+    let bad_gone: bool = !vg_load(&world, h_lit("bad")).found;
+    let old_gone: bool = !vg_load(&world, h_lit("old1")).found;
+    str_println(str_cat(str_cat(str_cat(h_lit("badgone "), h_bool(bad_gone)), h_lit(" oldgone ")), h_bool(old_gone)));
+    world.owner = h_lit("other-owner");
+    return part6d(world);
+}
+
+fn part6d(world: VgWorld) -> VgWorld {
+    world = h_store_running(world, "job13");
+    return part6d1(world);
+}
+
+fn part6d1(world: VgWorld) -> VgWorld {
+    world.status_queue = Vec::new();
+    world.sc.status_pos = 0;
+    h_push_status(&world.status_queue, h_status(2, "should not run"));
+    return part6d2(world);
+}
+
+fn part6d2(world: VgWorld) -> VgWorld {
+    world = vg_tick(world, 3000);
+    h_pub(&world, "pub16", "job13", 3000);
+    return part6d3(world);
+}
+
+fn part6d3(world: VgWorld) -> VgWorld {
+    world.status_queue = Vec::new();
+    world.sc.status_pos = 0;
+    h_push_status(&world.status_queue, h_status(2, "now it runs"));
+    return part6e(world);
+}
+
+fn part6e(world: VgWorld) -> VgWorld {
+    world = vg_tick(world, 2000 + vg_leader_ttl_ms() + 1);
+    h_pub(&world, "pub17", "job13", 2000 + vg_leader_ttl_ms() + 1);
+    h_pub(&world, "pub18", "job2", 2000 + vg_retention_ms());
+    return part6f(world);
+}
+
+fn h_sort_strs(items: &Vec<Str>) {
+    let a: i64 = 1;
+    while a < len(items) {
+        let key: Str = items[a];
+        let b: i64 = a - 1;
+        while b >= 0 && vg_str_less(key, items[b]) {
+            items[b + 1] = items[b];
+            b = b - 1;
+        }
+        items[b + 1] = key;
+        a = a + 1;
+    }
+}
+
+fn part6f(world: VgWorld) -> VgWorld {
+    let shown: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= vg_len(world.events) {
+        if i == vg_len(world.events) || vg_byte(world.events, i) == 10 {
+            let ev: Str = str_sub(world.events, start as u64, (i - start) as u64);
+            let is_progress: bool = vg_len(ev) >= 9 && str_equal(str_sub(ev, 0, 9), h_lit("progress:"));
+            let is_cancel: bool = vg_len(ev) >= 7 && str_equal(str_sub(ev, 0, 7), h_lit("cancel:"));
+            if is_progress || is_cancel {
+                shown.push(ev);
+            };
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    h_sort_strs(&shown);
+    let eidx: i64 = 0;
+    while eidx < len(shown) {
+        str_println(str_cat(h_lit("event "), h_esc(shown[eidx])));
+        eidx = eidx + 1;
+    }
+    let keys: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(world.kv) {
+        if vg_len(world.kv[j].key) >= 6 && str_equal(str_sub(world.kv[j].key, 0, 6), h_lit("video:")) {
+            keys.push(world.kv[j].key);
+        };
+        j = j + 1;
+    }
+    let a: i64 = 1;
+    while a < len(keys) {
+        let key: Str = keys[a];
+        let b: i64 = a - 1;
+        while b >= 0 && vg_str_less(key, keys[b]) {
+            keys[b + 1] = keys[b];
+            b = b - 1;
+        }
+        keys[b + 1] = key;
+        a = a + 1;
+    }
+    let k: i64 = 0;
+    while k < len(keys) {
+        let idx: i64 = vg_kv_index(&world, keys[k]);
+        str_println(str_cat(str_cat(str_cat(h_lit("kv "), keys[k]), h_lit(" ")), h_esc(h_json_ref(&world.kv[idx].value))));
+        k = k + 1;
+    }
+    str_println(h_lit("done"));
+    return world;
+}
+
+fn run_rest2(world: VgWorld) -> VgWorld {
+    world = part5(world);
+    return part6(world);
+}
+
+fn run_rest(world: VgWorld) -> VgWorld {
+    world = part4(world);
+    return run_rest2(world);
+}
+
+fn run_first2(world: VgWorld) -> VgWorld {
+    world = part2(world);
+    return part3(world);
+}
+
+fn run_first(world: VgWorld) -> VgWorld {
+    world = part1(world);
+    return run_first2(world);
+}
+
+fn main() {
+    let world: VgWorld = vg_world_new(h_lit("owner1"));
+    world = run_first(world);
+    world = run_rest(world);
+}

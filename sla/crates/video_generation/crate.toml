@@ -1,0 +1,4 @@
+name = "video_generation"
+deps = ["str_util", "json", "float_bits_util", "form_elicitation", "blob_store"]
+entry = "src/video_generation.sla"
+oracle = "lib/video_generation.ml"

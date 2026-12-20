@@ -81,6 +81,7 @@ members = [
     "config_observers",
     "session_blob",
     "blob_store",
+    "video_generation",
     "unicode_norm",
     "tool_wire",
     "repository",
