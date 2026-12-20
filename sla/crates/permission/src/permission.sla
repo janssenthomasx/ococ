@@ -1,0 +1,2974 @@
+// permission: permission rule engine aligned with opencode
+// (Rule/Request/Reply/Effect, Policy evaluate, service
+// semantics, Wildcard.match, external_directory, --auto /
+// autoaccept / noninteractive auto-reject, managed policy,
+// pending store, blocking ask registry).
+// Port of lib/permission.ml (1237 lines).
+//
+// Representation mappings (behavior identical, see GAPS.md):
+//   - effect / reply / mode are i64 codes with to_string /
+//     of_string faces (PermEffect: 0 Allow, 1 Deny, 2 Ask;
+//     PermReply: 0 Once, 1 Always, 2 Reject; PermMode:
+//     0 Prompt, 1 Autoaccept).
+//   - The recursive policy type (Rules / Override / Fallback)
+//     is an arena: Vec<PermPolicyNode> plus a root index
+//     (TODO(G240): no aggregate Box payloads for the direct
+//     recursive Override/Fallback arms).
+//   - evaluate_options.machine_case_insensitive (a closure)
+//     is the MpOptions machine_rules table seam from the
+//     managed_policy crate (TODO(G241)).
+//   - Module-level refs (publish_authorizer, leaf_authorizer,
+//     pending_tool_content, event_hook, waiters table,
+//     waiter_seq) are explicit state structs threaded by the
+//     caller: PermGlobals and PermRegistry. Authorizers and
+//     the event hook are dispatch-kind seams with scripted
+//     tables (TODO(G242)).
+//   - Mutex/Condition blocking (wait_reply) is modeled:
+//     perm_wait_reply returns answered=false when the ask is
+//     still pending (the caller would block), and the answer
+//     once resolved (TODO(G243)).
+//   - Message.Identifier.ascending (wall clock + Random) is
+//     injected: PermIdGen carries last_timestamp/counter and
+//     each create takes now_ms + the 14 random chars
+//     (TODO(G244)).
+//   - Sys.os_type Win32/Cygwin tests are the Unix constant
+//     false; platform_ignores_case keeps the real
+//     /System/Library/CoreServices probe via fs.sai
+//     (TODO(G245)).
+//   - Hashtbl iteration order in resolve_pending cascades is
+//     modeled as seq (insertion) order; the answered set and
+//     answers are exact, cascade event emission order follows
+//     the original's prepend structure over that scan
+//     (TODO(G246)).
+//   - Printf "%g" (json_of_message Float) is perm_g6: exact
+//     C %g (6 significant digits) via base-1e9 bignum
+//     expansion and half-to-even rounding (TODO(G247)).
+//   - float_of_string_opt (webfetch timeout check) is
+//     perm_float_parse: OCaml's full grammar (underscore
+//     skipping, leading whitespace, hex floats, inf/nan with
+//     payload) with exact round-to-nearest-even conversion
+//     via bignum (TODO(G248)).
+//
+// Wildcard matching and ignores_case reuse the managed_policy
+// crate's verified faces (mp_wildcard_match, mp_ignores_case)
+// ported from this same module.
+
+@import "../../message/src/message.sla";
+@import "../../json/src/json.sla";
+@import "../../managed_policy/src/managed_policy.sla";
+
+// ---------- small string helpers ----------
+
+fn perm_lit(s: string) -> Str { return str_from_string(s); }
+fn perm_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn perm_len(s: Str) -> i64 { return s.len as i64; }
+fn perm_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn perm_sub(s: Str, start: i64, n: i64) -> Str { return str_sub(s, start as u64, n as u64); }
+fn perm_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn perm_i64_str(n: i64) -> Str { return str_from_string(format("{}", n)); }
+
+fn perm_starts_with(s: Str, prefix: Str) -> bool {
+    if perm_len(s) < perm_len(prefix) { return false; };
+    return perm_eq(perm_sub(s, 0, perm_len(prefix)), prefix);
+}
+
+fn perm_index_of(s: Str, byte: i64) -> i64 {
+    return str_find_byte(s, 0, byte);
+}
+
+fn perm_contains_byte(s: Str, byte: i64) -> bool {
+    return perm_index_of(s, byte) >= 0;
+}
+
+// String.lowercase_ascii, byte-exact (only A-Z fold).
+fn perm_lower_ascii(s: Str) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < perm_len(s) {
+        let b: i64 = perm_byte(s, i);
+        if b >= 65 && b <= 90 { v.push((b + 32) as u8); }
+        else { v.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn perm_str_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = perm_len(a);
+    if perm_len(b) < n { n = perm_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        let d: i64 = perm_byte(a, i) - perm_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    return perm_len(a) - perm_len(b);
+}
+
+fn perm_strs_contains(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if perm_eq(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn perm_strs_equal(a: &Vec<Str>, b: &Vec<Str>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i: i64 = 0;
+    while i < len(a) {
+        if !perm_eq(a[i], b[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn perm_strs_join(v: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = perm_lit("");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = perm_cat(out, sep); };
+        out = perm_cat(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn perm_strs_concat(a: &Vec<Str>, b: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(a) { out.push(a[i]); i = i + 1; }
+    i = 0;
+    while i < len(b) { out.push(b[i]); i = i + 1; }
+    return out;
+}
+
+fn perm_strs_copy(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) { out.push(v[i]); i = i + 1; }
+    return out;
+}
+
+// ---------- effect / rule / reply ----------
+
+fn perm_effect_allow() -> i64 { return 0; }
+fn perm_effect_deny() -> i64 { return 1; }
+fn perm_effect_ask() -> i64 { return 2; }
+
+fn perm_effect_to_string(e: i64) -> Str {
+    if e == 0 { return perm_lit("allow"); };
+    if e == 1 { return perm_lit("deny"); };
+    return perm_lit("ask");
+}
+
+fn perm_effect_of_string(s: Str) -> Option<i64> {
+    if perm_eq(s, perm_lit("allow")) { return Some(0); };
+    if perm_eq(s, perm_lit("deny")) { return Some(1); };
+    if perm_eq(s, perm_lit("ask")) { return Some(2); };
+    return None;
+}
+
+struct PermRule {
+    action: Str,
+    resource: Str,
+    effect: i64,
+}
+
+fn perm_rule(action: Str, resource: Str, effect: i64) -> PermRule {
+    return PermRule { action: action, resource: resource, effect: effect };
+}
+
+fn perm_rules_copy(v: &Vec<PermRule>) -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) { out.push(v[i]); i = i + 1; }
+    return out;
+}
+
+fn perm_rules_concat(a: &Vec<PermRule>, b: &Vec<PermRule>) -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    let i: i64 = 0;
+    while i < len(a) { out.push(a[i]); i = i + 1; }
+    i = 0;
+    while i < len(b) { out.push(b[i]); i = i + 1; }
+    return out;
+}
+
+fn perm_reply_once() -> i64 { return 0; }
+fn perm_reply_always() -> i64 { return 1; }
+fn perm_reply_reject() -> i64 { return 2; }
+
+fn perm_reply_to_string(r: i64) -> Str {
+    if r == 0 { return perm_lit("once"); };
+    if r == 1 { return perm_lit("always"); };
+    return perm_lit("reject");
+}
+
+// ---------- identifier (Message.Identifier) ----------
+
+struct PermIdGen {
+    last_timestamp: i64,
+    counter: i64,
+}
+
+fn perm_id_gen_new() -> PermIdGen {
+    return PermIdGen { last_timestamp: 0, counter: 0 };
+}
+
+fn perm_hex_char(nibble: i64) -> Str {
+    let digits: Str = perm_lit("0123456789abcdef");
+    return perm_sub(digits, nibble, 1);
+}
+
+// Identifier.create: 12 hex chars of (timestamp<<12)|counter
+// (lognot for descending) then 14 random base62 chars. The
+// wall-clock millisecond timestamp and the random chars are
+// injected (TODO(G244)); the counter discipline is exact.
+fn perm_identifier_create(gen: &PermIdGen, descending: bool, now_ms: i64, random14: Str) -> Str {
+    if now_ms != gen.last_timestamp {
+        gen.last_timestamp = now_ms;
+        gen.counter = 0;
+    };
+    gen.counter = gen.counter + 1;
+    let current: u64 = ((now_ms as u64) << 12) + (gen.counter as u64);
+    let value: u64 = if descending { 0 - current - 1 } else { current };
+    let time: Str = perm_lit("");
+    let i: i64 = 0;
+    while i < 12 {
+        let byte_index: i64 = i / 2;
+        let shift: u64 = (40 - 8 * byte_index) as u64;
+        let byte: i64 = ((value >> shift) & 255) as i64;
+        let nibble: i64 = if i % 2 == 0 { byte >> 4 } else { byte & 15 };
+        time = perm_cat(time, perm_hex_char(nibble));
+        i = i + 1;
+    }
+    return perm_cat(time, random14);
+}
+
+// Permission.ID: "per_" ^ ascending()
+fn perm_create_id(gen: &PermIdGen, now_ms: i64, random14: Str) -> Str {
+    return perm_cat(perm_lit("per_"), perm_identifier_create(gen, false, now_ms, random14));
+}
+
+// ---------- request ----------
+
+struct PermSource {
+    message_id: Str,
+    id: Str,
+}
+
+struct PermMetaPair {
+    key: Str,
+    value: Str,
+}
+
+// Message.json payloads (metadata_json entries, tool_input,
+// files) are stored flattened in one node arena: recursive
+// Json fields make Vec<PermRequest> pushes exceed the
+// per-function instruction limit (GAPS G9/G31). Node kind:
+// 0 Null, 1 Bool, 2 Int, 3 Float(bits), 4 Text, 5 Arr,
+// 6 Obj. Obj children are value nodes carrying their key;
+// kids holds child node indices in order.
+struct PermJsonNode {
+    kind: i64,
+    b: bool,
+    i: i64,
+    f: u64,
+    s: Str,
+    key: Str,
+    kids: Vec<i64>,
+}
+
+fn perm_json_node_defaults() -> PermJsonNode {
+    return PermJsonNode { kind: 0, b: false, i: 0, f: 0, s: perm_lit(""), key: perm_lit(""), kids: Vec::new() };
+}
+
+struct PermJsonFieldRef {
+    key: Str,
+    root: i64,
+}
+
+struct PermRequest {
+    id: Str,
+    session_id: Str,
+    action: Str,
+    resources: Vec<Str>,
+    save: Option<Vec<Str>>,
+    source: Option<PermSource>,
+    message: Option<Str>,
+    required: bool,
+    metadata: Vec<PermMetaPair>,
+    has_metadata_json: bool,
+    metadata_refs: Vec<PermJsonFieldRef>,
+    json_arena: Vec<PermJsonNode>,
+    tool_name: Option<Str>,
+    tool_input_root: i64,
+    scope: Option<Str>,
+    files_root: i64,
+}
+
+fn perm_request_defaults() -> PermRequest {
+    return PermRequest {
+        id: perm_lit(""),
+        session_id: perm_lit(""),
+        action: perm_lit(""),
+        resources: Vec::new(),
+        save: None,
+        source: None,
+        message: None,
+        required: false,
+        metadata: Vec::new(),
+        has_metadata_json: false,
+        metadata_refs: Vec::new(),
+        json_arena: Vec::new(),
+        tool_name: None,
+        tool_input_root: 0 - 1,
+        scope: None,
+        files_root: 0 - 1,
+    };
+}
+
+// make_request: id defaults to create_id(); every other
+// optional defaults as in the original.
+fn perm_make_request(gen: &PermIdGen, now_ms: i64, random14: Str, id: Option<Str>, session_id: Str, action: Str, resources: Vec<Str>) -> PermRequest {
+    let r: PermRequest = perm_request_defaults();
+    r.id = match id {
+        Some(v) => { v },
+        None => { perm_create_id(gen, now_ms, random14) }
+    };
+    r.session_id = session_id;
+    r.action = action;
+    r.resources = resources;
+    return r;
+}
+
+fn perm_req_set_save(r: &PermRequest, v: Option<Vec<Str>>) { r.save = v; }
+fn perm_req_set_source(r: &PermRequest, v: Option<PermSource>) { r.source = v; }
+fn perm_req_set_message(r: &PermRequest, v: Option<Str>) { r.message = v; }
+fn perm_req_set_required(r: &PermRequest, v: bool) { r.required = v; }
+fn perm_req_set_metadata(r: &PermRequest, v: Vec<PermMetaPair>) { r.metadata = v; }
+fn perm_req_set_tool_name(r: &PermRequest, v: Option<Str>) { r.tool_name = v; }
+fn perm_req_set_scope(r: &PermRequest, v: Option<Str>) { r.scope = v; }
+fn perm_req_set_id(r: &PermRequest, v: Str) { r.id = v; }
+
+fn perm_json_flatten_kids(arena: &Vec<PermJsonNode>, items: &Vec<Json>) -> Vec<i64> {
+    let kids: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        kids.push(perm_json_flatten(arena, &items[i]));
+        i = i + 1;
+    }
+    return kids;
+}
+
+fn perm_json_flatten_fields(arena: &Vec<PermJsonNode>, fields: &Vec<JsonField>) -> Vec<i64> {
+    let kids: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let root: i64 = perm_json_flatten(arena, &fields[i].value);
+        arena[root].key = fields[i].key;
+        kids.push(root);
+        i = i + 1;
+    }
+    return kids;
+}
+
+fn perm_json_flatten(arena: &Vec<PermJsonNode>, j: &Json) -> i64 {
+    let node: PermJsonNode = perm_json_node_defaults();
+    match j {
+        Json::Null => { node.kind = 0; },
+        Json::Bool(b) => { node.kind = 1; node.b = b; },
+        Json::Int(v) => { node.kind = 2; node.i = v; },
+        Json::Float(bits) => { node.kind = 3; node.f = bits; },
+        Json::Text(t) => { node.kind = 4; node.s = t; },
+        Json::Arr(items) => { node.kind = 5; node.kids = perm_json_flatten_kids(arena, &items); },
+        Json::Obj(fields) => { node.kind = 6; node.kids = perm_json_flatten_fields(arena, &fields); }
+    };
+    arena.push(node);
+    return len(arena) - 1;
+}
+
+fn perm_json_unflatten_items(arena: &Vec<PermJsonNode>, kids: &Vec<i64>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(kids) {
+        out.push(perm_json_unflatten(arena, kids[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn perm_json_unflatten_fields(arena: &Vec<PermJsonNode>, kids: &Vec<i64>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(kids) {
+        out.push(JsonField { key: arena[kids[i]].key, value: perm_json_unflatten(arena, kids[i]) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn perm_json_unflatten(arena: &Vec<PermJsonNode>, idx: i64) -> Json {
+    if arena[idx].kind == 1 { return Json::Bool(arena[idx].b); };
+    if arena[idx].kind == 2 { return Json::Int(arena[idx].i); };
+    if arena[idx].kind == 3 { return Json::Float(arena[idx].f); };
+    if arena[idx].kind == 4 { return Json::Text(arena[idx].s); };
+    if arena[idx].kind == 5 { return Json::Arr(perm_json_unflatten_items(arena, &arena[idx].kids)); };
+    if arena[idx].kind == 6 { return Json::Obj(perm_json_unflatten_fields(arena, &arena[idx].kids)); };
+    return Json::Null;
+}
+
+fn perm_json_node_to_jsont_items(arena: &Vec<PermJsonNode>, kids: &Vec<i64>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(kids) {
+        out.push(perm_json_node_to_jsont(arena, kids[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn perm_json_node_to_jsont_fields(arena: &Vec<PermJsonNode>, kids: &Vec<i64>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(kids) {
+        out.push(JsonTField { key: arena[kids[i]].key, value: perm_json_node_to_jsont(arena, kids[i]) });
+        i = i + 1;
+    }
+    return out;
+}
+
+// json_of_message over a flattened node.
+fn perm_json_node_to_jsont(arena: &Vec<PermJsonNode>, idx: i64) -> JsonT {
+    if arena[idx].kind == 1 { return JsonT::JBool(arena[idx].b); };
+    if arena[idx].kind == 2 { return JsonT::JNumber(perm_i64_str(arena[idx].i)); };
+    if arena[idx].kind == 3 { return JsonT::JNumber(perm_g6(f64_from_bits(arena[idx].f))); };
+    if arena[idx].kind == 4 { return JsonT::JString(arena[idx].s); };
+    if arena[idx].kind == 5 { return JsonT::JArray(perm_json_node_to_jsont_items(arena, &arena[idx].kids)); };
+    if arena[idx].kind == 6 { return JsonT::JObject(perm_json_node_to_jsont_fields(arena, &arena[idx].kids)); };
+    return JsonT::JNull;
+}
+
+fn perm_req_set_metadata_json(r: &PermRequest, v: Option<Vec<JsonField>>) {
+    match v {
+        Some(fields) => {
+            r.has_metadata_json = true;
+            while len(r.metadata_refs) > 0 { let dropped: PermJsonFieldRef = r.metadata_refs.pop().unwrap(); }
+            let i: i64 = 0;
+            while i < len(fields) {
+                let root: i64 = perm_json_flatten(&r.json_arena, &fields[i].value);
+                r.metadata_refs.push(PermJsonFieldRef { key: fields[i].key, root: root });
+                i = i + 1;
+            }
+        },
+        None => {
+            r.has_metadata_json = false;
+            while len(r.metadata_refs) > 0 { let dropped: PermJsonFieldRef = r.metadata_refs.pop().unwrap(); }
+        }
+    };
+}
+
+fn perm_req_set_tool_input(r: &PermRequest, v: Option<Json>) {
+    match v {
+        Some(j) => { r.tool_input_root = perm_json_flatten(&r.json_arena, &j); },
+        None => { r.tool_input_root = 0 - 1; }
+    };
+}
+
+fn perm_req_set_files(r: &PermRequest, v: Option<Json>) {
+    match v {
+        Some(j) => { r.files_root = perm_json_flatten(&r.json_arena, &j); },
+        None => { r.files_root = 0 - 1; }
+    };
+}
+
+fn perm_req_tool_input(r: &PermRequest) -> Option<Json> {
+    if r.tool_input_root < 0 { return None; };
+    return Some(perm_json_unflatten(&r.json_arena, r.tool_input_root));
+}
+
+fn perm_req_files(r: &PermRequest) -> Option<Json> {
+    if r.files_root < 0 { return None; };
+    return Some(perm_json_unflatten(&r.json_arena, r.files_root));
+}
+
+fn perm_req_metadata_json(r: &PermRequest) -> Option<Vec<JsonField>> {
+    if !r.has_metadata_json { return None; };
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.metadata_refs) {
+        out.push(JsonField { key: r.metadata_refs[i].key, value: perm_json_unflatten(&r.json_arena, r.metadata_refs[i].root) });
+        i = i + 1;
+    }
+    return Some(out);
+}
+
+fn perm_meta_copy(v: &Vec<PermMetaPair>) -> Vec<PermMetaPair> {
+    let out: Vec<PermMetaPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) { out.push(v[i]); i = i + 1; }
+    return out;
+}
+
+fn perm_json_arena_copy(v: &Vec<PermJsonNode>) -> Vec<PermJsonNode> {
+    let out: Vec<PermJsonNode> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) { out.push(v[i]); i = i + 1; }
+    return out;
+}
+
+fn perm_json_refs_copy(v: &Vec<PermJsonFieldRef>) -> Vec<PermJsonFieldRef> {
+    let out: Vec<PermJsonFieldRef> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) { out.push(v[i]); i = i + 1; }
+    return out;
+}
+
+// Field-wise request copy (split so each fill stays under
+// the per-function instruction limit; see GAPS G9/G31).
+fn perm_request_fill_a(dst: &PermRequest, src: &PermRequest) {
+    dst.id = src.id;
+    dst.session_id = src.session_id;
+    dst.action = src.action;
+    dst.resources = perm_strs_copy(&src.resources);
+    match src.save {
+        Some(v) => { dst.save = Some(perm_strs_copy(&v)); },
+        None => { dst.save = None; }
+    };
+    match src.source {
+        Some(src2) => { dst.source = Some(PermSource { message_id: src2.message_id, id: src2.id }); },
+        None => { dst.source = None; }
+    };
+    dst.message = src.message;
+    dst.required = src.required;
+    dst.tool_name = src.tool_name;
+    dst.scope = src.scope;
+}
+
+fn perm_request_fill_b(dst: &PermRequest, src: &PermRequest) {
+    dst.metadata = perm_meta_copy(&src.metadata);
+    dst.has_metadata_json = src.has_metadata_json;
+    dst.metadata_refs = perm_json_refs_copy(&src.metadata_refs);
+    dst.json_arena = perm_json_arena_copy(&src.json_arena);
+    dst.tool_input_root = src.tool_input_root;
+    dst.files_root = src.files_root;
+}
+
+fn perm_request_fill(dst: &PermRequest, src: &PermRequest) {
+    perm_request_fill_a(dst, src);
+    perm_request_fill_b(dst, src);
+}
+
+fn perm_request_copy(r: &PermRequest) -> PermRequest {
+    let c: PermRequest = perm_request_defaults();
+    perm_request_fill(&c, r);
+    return c;
+}
+
+fn perm_requests_push_raw(v: &Vec<PermRequest>, r: PermRequest) {
+    v.push(r);
+}
+
+// Push a request without a by-value aggregate copy: push a
+// defaults element, then fill its fields in place.
+fn perm_requests_push(v: &Vec<PermRequest>, r: &PermRequest) {
+    perm_requests_push_raw(v, perm_request_defaults());
+    perm_request_fill(&v[len(v) - 1], r);
+}
+
+fn perm_meta_get(metadata: &Vec<PermMetaPair>, key: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(metadata) {
+        if perm_eq(metadata[i].key, key) { return Some(metadata[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn perm_meta_mem_assoc(metadata: &Vec<PermMetaPair>, key: Str) -> bool {
+    return match perm_meta_get(metadata, key) {
+        Some(v) => { true },
+        None => { false }
+    };
+}
+
+// ---------- authorizers / globals (module refs) ----------
+
+struct PermPublishTarget {
+    provider: Str,
+    destination: Str,
+    visibility: Str,
+    title: Str,
+}
+
+struct PermLeafRequest {
+    action: Str,
+    resources: Vec<Str>,
+    save: Option<Vec<Str>>,
+    metadata: Vec<JsonField>,
+}
+
+// Message.tool_content face (pending_tool_content cell).
+// kind: 0 ToolText, 1 ToolFile.
+struct PermToolContent {
+    kind: i64,
+    text: Str,
+    uri: Str,
+    mime: Str,
+    name: Option<Str>,
+}
+
+fn perm_tool_text(text: Str) -> PermToolContent {
+    return PermToolContent { kind: 0, text: text, uri: perm_lit(""), mime: perm_lit(""), name: None };
+}
+
+fn perm_tool_file(uri: Str, mime: Str, name: Option<Str>) -> PermToolContent {
+    return PermToolContent { kind: 1, text: perm_lit(""), uri: uri, mime: mime, name: name };
+}
+
+struct PermAuthResult {
+    ok: bool,
+    err: Str,
+}
+
+fn perm_auth_ok() -> PermAuthResult { return PermAuthResult { ok: true, err: perm_lit("") }; }
+fn perm_auth_err(e: Str) -> PermAuthResult { return PermAuthResult { ok: false, err: e }; }
+
+// Scripted authorizer tables (TODO(G242)): kind 0 = no
+// authorizer installed, 1 = always Ok, 2 = always Err(err),
+// 3 = table (first matching rule decides; no match = Ok).
+struct PermPublishRule {
+    provider: Str,
+    destination: Str,
+    visibility: Str,
+    title: Str,
+    ok: bool,
+    err: Str,
+}
+
+struct PermLeafRule {
+    action: Str,
+    resources: Vec<Str>,
+    ok: bool,
+    err: Str,
+}
+
+struct PermGlobals {
+    publish_kind: i64,
+    publish_err: Str,
+    publish_table: Vec<PermPublishRule>,
+    leaf_kind: i64,
+    leaf_err: Str,
+    leaf_table: Vec<PermLeafRule>,
+    pending_content: Option<Vec<PermToolContent>>,
+}
+
+fn perm_globals_new() -> PermGlobals {
+    return PermGlobals {
+        publish_kind: 0,
+        publish_err: perm_lit(""),
+        publish_table: Vec::new(),
+        leaf_kind: 0,
+        leaf_err: perm_lit(""),
+        leaf_table: Vec::new(),
+        pending_content: None,
+    };
+}
+
+fn perm_set_publish_authorizer(g: &PermGlobals, kind: i64, err: Str) {
+    g.publish_kind = kind;
+    g.publish_err = err;
+}
+
+fn perm_set_leaf_authorizer(g: &PermGlobals, kind: i64, err: Str) {
+    g.leaf_kind = kind;
+    g.leaf_err = err;
+}
+
+// The installed publish authorizer applied to a target
+// (the original ref's function; callers outside the module
+// read the ref and apply it).
+fn perm_publish_authorize(g: &PermGlobals, target: &PermPublishTarget) -> PermAuthResult {
+    if g.publish_kind == 0 { return perm_auth_ok(); };
+    if g.publish_kind == 1 { return perm_auth_ok(); };
+    if g.publish_kind == 2 { return perm_auth_err(g.publish_err); };
+    let i: i64 = 0;
+    while i < len(g.publish_table) {
+        let r: PermPublishRule = g.publish_table[i];
+        if perm_eq(r.provider, target.provider) && perm_eq(r.destination, target.destination)
+            && perm_eq(r.visibility, target.visibility) && perm_eq(r.title, target.title) {
+            if r.ok { return perm_auth_ok(); };
+            return perm_auth_err(r.err);
+        };
+        i = i + 1;
+    }
+    return perm_auth_ok();
+}
+
+fn perm_leaf_authorize(g: &PermGlobals, request: &PermLeafRequest) -> PermAuthResult {
+    if g.leaf_kind == 0 { return perm_auth_ok(); };
+    if g.leaf_kind == 1 { return perm_auth_ok(); };
+    if g.leaf_kind == 2 { return perm_auth_err(g.leaf_err); };
+    let i: i64 = 0;
+    while i < len(g.leaf_table) {
+        if perm_eq(g.leaf_table[i].action, request.action)
+            && perm_strs_equal(&g.leaf_table[i].resources, &request.resources) {
+            if g.leaf_table[i].ok { return perm_auth_ok(); };
+            return perm_auth_err(g.leaf_table[i].err);
+        };
+        i = i + 1;
+    }
+    return perm_auth_ok();
+}
+
+// assert_leaf: no authorizer -> Ok; else authorize request.
+fn perm_assert_leaf(g: &PermGlobals, request: &PermLeafRequest) -> PermAuthResult {
+    if g.leaf_kind == 0 { return perm_auth_ok(); };
+    return perm_leaf_authorize(g, request);
+}
+
+fn perm_set_pending_tool_content(g: &PermGlobals, v: Option<Vec<PermToolContent>>) {
+    g.pending_content = v;
+}
+
+// ---------- Printf "%g" (exact) ----------
+
+// C "%g" with default precision 6, computed exactly: the f64
+// is decomposed into m * 2^e and expanded to exact decimal
+// digits with a base-1e9 bignum, then rounded half-to-even
+// at 6 significant digits (TODO(G247)).
+fn perm_big_mul_small(limbs: &Vec<u64>, n: u64) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(limbs) {
+        let cur: u64 = limbs[i] * n + carry;
+        limbs[i] = cur % 1000000000;
+        carry = cur / 1000000000;
+        i = i + 1;
+    }
+    while carry > 0 {
+        limbs.push(carry % 1000000000);
+        carry = carry / 1000000000;
+    }
+}
+
+fn perm_big_digits(limbs: &Vec<u64>) -> Str {
+    let top: i64 = len(limbs) - 1;
+    while top > 0 && limbs[top] == 0 { top = top - 1; }
+    let out: Str = perm_i64_str(limbs[top] as i64);
+    let i: i64 = top - 1;
+    while i >= 0 {
+        let part: Str = perm_i64_str(limbs[i] as i64);
+        let pad: i64 = 9 - perm_len(part);
+        let j: i64 = 0;
+        while j < pad { out = perm_cat(out, perm_lit("0")); j = j + 1; }
+        out = perm_cat(out, part);
+        i = i - 1;
+    }
+    return out;
+}
+
+struct PermG6Digits {
+    digits: Str,
+    exp10: i64,
+    sign: bool,
+    special: Str,
+}
+
+fn perm_g6_digits(x: f64) -> PermG6Digits {
+    let bits: u64 = f64_to_bits(x);
+    let sign: bool = (bits >> 63) == 1;
+    let exp_bits: u64 = (bits >> 52) & 2047;
+    let mantissa: u64 = bits & 4503599627370495;
+    if exp_bits == 2047 {
+        if mantissa != 0 { return PermG6Digits { digits: perm_lit(""), exp10: 0, sign: sign, special: perm_lit("nan") }; };
+        if sign { return PermG6Digits { digits: perm_lit(""), exp10: 0, sign: sign, special: perm_lit("-inf") }; };
+        return PermG6Digits { digits: perm_lit(""), exp10: 0, sign: sign, special: perm_lit("inf") };
+    };
+    if exp_bits == 0 && mantissa == 0 {
+        if sign { return PermG6Digits { digits: perm_lit(""), exp10: 0, sign: sign, special: perm_lit("-0") }; };
+        return PermG6Digits { digits: perm_lit(""), exp10: 0, sign: sign, special: perm_lit("0") };
+    };
+    let m: u64 = mantissa;
+    let e: i64 = 0;
+    if exp_bits == 0 {
+        e = -1074;
+    } else {
+        m = mantissa | 4503599627370496;
+        e = (exp_bits as i64) - 1075;
+    };
+    let limbs: Vec<u64> = Vec::new();
+    limbs.push(m % 1000000000);
+    limbs.push((m / 1000000000) % 1000000000);
+    limbs.push(m / 1000000000000000000);
+    if e >= 0 {
+        let i: i64 = 0;
+        while i < e { perm_big_mul_small(&limbs, 2); i = i + 1; }
+    } else {
+        let i: i64 = 0;
+        while i < (0 - e) { perm_big_mul_small(&limbs, 5); i = i + 1; }
+    };
+    let digits: Str = perm_big_digits(&limbs);
+    let exp10: i64 = perm_len(digits) - 1;
+    if e < 0 { exp10 = exp10 + e; };
+    return PermG6Digits { digits: digits, exp10: exp10, sign: sign, special: perm_lit("") };
+}
+
+struct PermG6Round {
+    keep: Str,
+    exp10: i64,
+}
+
+fn perm_parse_small(s: Str) -> i64 {
+    let n: i64 = 0;
+    let i: i64 = 0;
+    while i < perm_len(s) {
+        n = n * 10 + (perm_byte(s, i) - 48);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn perm_g6_round(digits: Str, exp10: i64) -> PermG6Round {
+    if perm_len(digits) <= 6 {
+        let keep: Str = digits;
+        while perm_len(keep) < 6 { keep = perm_cat(keep, perm_lit("0")); }
+        return PermG6Round { keep: keep, exp10: exp10 };
+    };
+    let keep: Str = perm_sub(digits, 0, 6);
+    let first_rest: i64 = perm_byte(digits, 6);
+    let sticky: bool = false;
+    let i: i64 = 7;
+    while i < perm_len(digits) {
+        if perm_byte(digits, i) != 48 { sticky = true; };
+        i = i + 1;
+    }
+    let up: bool = false;
+    if first_rest > 53 { up = true; };
+    if first_rest == 53 && sticky { up = true; };
+    if first_rest == 53 && !sticky && (perm_byte(keep, 5) % 2) == 1 { up = true; };
+    if up {
+        let n: i64 = perm_parse_small(keep) + 1;
+        if n >= 1000000 {
+            return PermG6Round { keep: perm_lit("100000"), exp10: exp10 + 1 };
+        };
+        keep = perm_i64_str(n);
+        while perm_len(keep) < 6 { keep = perm_cat(perm_lit("0"), keep); }
+    };
+    return PermG6Round { keep: keep, exp10: exp10 };
+}
+
+fn perm_strip_trailing_zeros(s: Str) -> Str {
+    let hi: i64 = perm_len(s);
+    while hi > 0 && perm_byte(s, hi - 1) == 48 { hi = hi - 1; }
+    if hi > 0 && perm_byte(s, hi - 1) == 46 { hi = hi - 1; };
+    return perm_sub(s, 0, hi);
+}
+
+fn perm_g6_format(digits: Str, exp10: i64) -> Str {
+    if exp10 < -4 || exp10 >= 6 {
+        let mant: Str = perm_strip_trailing_zeros(perm_cat(perm_cat(perm_sub(digits, 0, 1), perm_lit(".")), perm_sub(digits, 1, perm_len(digits) - 1)));
+        let esign: Str = if exp10 < 0 { perm_lit("-") } else { perm_lit("+") };
+        let ea: i64 = if exp10 < 0 { 0 - exp10 } else { exp10 };
+        let edigits: Str = perm_i64_str(ea);
+        if perm_len(edigits) < 2 { edigits = perm_cat(perm_lit("0"), edigits); };
+        return perm_cat(perm_cat(mant, perm_lit("e")), perm_cat(esign, edigits));
+    };
+    if exp10 >= 0 {
+        let int_part: Str = perm_sub(digits, 0, exp10 + 1);
+        let frac_part: Str = perm_lit("");
+        if perm_len(digits) > exp10 + 1 {
+            frac_part = perm_strip_trailing_zeros(perm_sub(digits, exp10 + 1, perm_len(digits) - (exp10 + 1)));
+        };
+        if perm_len(frac_part) == 0 { return int_part; };
+        return perm_cat(perm_cat(int_part, perm_lit(".")), frac_part);
+    };
+    let zeros: Str = perm_lit("");
+    let i: i64 = 0;
+    while i < (0 - exp10 - 1) { zeros = perm_cat(zeros, perm_lit("0")); i = i + 1; }
+    let frac_part: Str = perm_strip_trailing_zeros(digits);
+    return perm_cat(perm_cat(perm_lit("0."), zeros), frac_part);
+}
+
+fn perm_g6(x: f64) -> Str {
+    let d: PermG6Digits = perm_g6_digits(x);
+    if perm_len(d.special) > 0 { return d.special; };
+    let r: PermG6Round = perm_g6_round(d.digits, d.exp10);
+    let body: Str = perm_g6_format(r.keep, r.exp10);
+    if d.sign { return perm_cat(perm_lit("-"), body); };
+    return body;
+}
+
+// ---------- float_of_string_opt (exact) ----------
+
+// Bignum over base-2^32 limbs (Vec<u64>, little-endian).
+fn perm_bn_zero() -> Vec<u64> {
+    let v: Vec<u64> = Vec::new();
+    v.push(0);
+    return v;
+}
+
+fn perm_bn_is_zero(bn: &Vec<u64>) -> bool {
+    let i: i64 = 0;
+    while i < len(bn) {
+        if bn[i] != 0 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn perm_bn_bitlen(bn: &Vec<u64>) -> i64 {
+    let top: i64 = len(bn) - 1;
+    while top > 0 && bn[top] == 0 { top = top - 1; }
+    if bn[top] == 0 { return 0; };
+    let bits: i64 = 0;
+    let v: u64 = bn[top];
+    while v > 0 { bits = bits + 1; v = v >> 1; }
+    return top * 32 + bits;
+}
+
+fn perm_bn_bit(bn: &Vec<u64>, i: i64) -> bool {
+    let limb: i64 = i / 32;
+    if limb >= len(bn) { return false; };
+    let off: u64 = (i % 32) as u64;
+    return ((bn[limb] >> off) & 1) == 1;
+}
+
+fn perm_bn_any_below(bn: &Vec<u64>, i: i64) -> bool {
+    let limb: i64 = i / 32;
+    let j: i64 = 0;
+    while j < limb && j < len(bn) {
+        if bn[j] != 0 { return true; };
+        j = j + 1;
+    }
+    if limb < len(bn) {
+        let off: u64 = (i % 32) as u64;
+        if off > 0 {
+            let mask: u64 = (1 << off) - 1;
+            if (bn[limb] & mask) != 0 { return true; };
+        };
+    };
+    return false;
+}
+
+// Bits [drop, drop+64) as a u64.
+fn perm_bn_shr_u64(bn: &Vec<u64>, drop: i64) -> u64 {
+    let out: u64 = 0;
+    let k: i64 = 0;
+    while k < 64 {
+        if perm_bn_bit(bn, drop + k) { out = out | (1 << (k as u64)); };
+        k = k + 1;
+    }
+    return out;
+}
+
+fn perm_bn_mul_small(bn: &Vec<u64>, n: u64) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(bn) {
+        let cur: u64 = bn[i] * n + carry;
+        bn[i] = cur & 4294967295;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        bn.push(carry & 4294967295);
+        carry = carry >> 32;
+    }
+}
+
+fn perm_bn_add_small(bn: &Vec<u64>, d: u64) {
+    let carry: u64 = d;
+    let i: i64 = 0;
+    while carry > 0 {
+        if i >= len(bn) { bn.push(0); };
+        let cur: u64 = bn[i] + carry;
+        bn[i] = cur & 4294967295;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn perm_bn_shl_bits(bn: &Vec<u64>, t: i64) {
+    if t <= 0 { return; };
+    let limb_shift: i64 = t / 32;
+    let bit_shift: u64 = (t % 32) as u64;
+    let n: i64 = len(bn);
+    let extra: i64 = limb_shift;
+    if bit_shift > 0 { extra = extra + 1; };
+    let i: i64 = 0;
+    while i < extra { bn.push(0); i = i + 1; }
+    i = len(bn) - 1;
+    while i >= 0 {
+        let src: i64 = i - limb_shift;
+        let v: u64 = 0;
+        if src >= 0 && src < n {
+            v = bn[src] << bit_shift;
+        };
+        if bit_shift > 0 && src > 0 && src <= n {
+            v = v | (bn[src - 1] >> (32 - bit_shift));
+        };
+        bn[i] = v & 4294967295;
+        i = i - 1;
+    }
+}
+
+fn perm_bn_cmp(a: &Vec<u64>, b: &Vec<u64>) -> i64 {
+    let la: i64 = perm_bn_bitlen(a);
+    let lb: i64 = perm_bn_bitlen(b);
+    if la != lb { return la - lb; };
+    let i: i64 = len(a) - 1;
+    while i >= 0 {
+        let bv: u64 = if i < len(b) { b[i] } else { 0 };
+        if a[i] != bv {
+            if a[i] > bv { return 1; };
+            return 0 - 1;
+        };
+        i = i - 1;
+    }
+    return 0;
+}
+
+// a -= b, requires a >= b.
+fn perm_bn_sub(a: &Vec<u64>, b: &Vec<u64>) {
+    let borrow: u64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: u64 = if i < len(b) { b[i] } else { 0 };
+        let cur: u64 = a[i] - bv - borrow;
+        if a[i] >= bv + borrow {
+            a[i] = a[i] - bv - borrow;
+            borrow = 0;
+        } else {
+            a[i] = (a[i] + 4294967296) - bv - borrow;
+            borrow = 1;
+        };
+        i = i + 1;
+    }
+}
+
+fn perm_bn_shl1(bn: &Vec<u64>) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(bn) {
+        let next_carry: u64 = bn[i] >> 31;
+        bn[i] = ((bn[i] << 1) | carry) & 4294967295;
+        carry = next_carry;
+        i = i + 1;
+    }
+    if carry > 0 { bn.push(carry); };
+}
+
+fn perm_bn_set_bit(bn: &Vec<u64>, i: i64) {
+    let limb: i64 = i / 32;
+    while len(bn) <= limb { bn.push(0); }
+    let off: u64 = (i % 32) as u64;
+    bn[limb] = bn[limb] | (1 << off);
+}
+
+struct PermBnDiv {
+    q: Vec<u64>,
+    r: Vec<u64>,
+}
+
+// Binary long division: q = num / den, r = num % den.
+fn perm_bn_divmod(num: &Vec<u64>, den: &Vec<u64>) -> PermBnDiv {
+    let q: Vec<u64> = perm_bn_zero();
+    let r: Vec<u64> = perm_bn_zero();
+    let i: i64 = perm_bn_bitlen(num) - 1;
+    while i >= 0 {
+        perm_bn_shl1(&r);
+        if perm_bn_bit(num, i) { r[0] = r[0] | 1; };
+        if perm_bn_cmp(&r, den) >= 0 {
+            perm_bn_sub(&r, den);
+            perm_bn_set_bit(&q, i);
+        };
+        i = i - 1;
+    }
+    return PermBnDiv { q: q, r: r };
+}
+
+fn perm_bn_from_decimal(digits: Str) -> Vec<u64> {
+    let bn: Vec<u64> = perm_bn_zero();
+    let i: i64 = 0;
+    while i < perm_len(digits) {
+        perm_bn_mul_small(&bn, 10);
+        perm_bn_add_small(&bn, (perm_byte(digits, i) - 48) as u64);
+        i = i + 1;
+    }
+    return bn;
+}
+
+fn perm_bn_pow5(k: i64) -> Vec<u64> {
+    let bn: Vec<u64> = perm_bn_zero();
+    bn[0] = 1;
+    let i: i64 = 0;
+    while i < k { perm_bn_mul_small(&bn, 5); i = i + 1; }
+    return bn;
+}
+
+// Round (Q + frac) * 2^s to f64 bits, round-to-nearest-even.
+// frac in [0,1); sticky_extra records frac > 0. Callers
+// guarantee bitlen(Q) >= 54 whenever sticky_extra matters
+// for the guard bit (decimal path scales Q to ~64 bits;
+// exact paths have frac = 0).
+fn perm_round_to_f64(q: &Vec<u64>, s: i64, sticky_extra: bool, sign: bool) -> u64 {
+    let sign_bits: u64 = if sign { 9223372036854775808 } else { 0 };
+    let l: i64 = perm_bn_bitlen(q);
+    if l == 0 { return sign_bits; };
+    let e: i64 = l - 1 + s;
+    if e > 1023 { return sign_bits | 9218868437227405312; };
+    let drop: i64 = l - 53;
+    if e < -1022 { drop = drop + (-1022 - e); };
+    let m: u64 = 0;
+    if drop <= 0 {
+        m = perm_bn_shr_u64(q, 0) << ((0 - drop) as u64);
+    } else {
+        let guard: bool = perm_bn_bit(q, drop - 1);
+        let sticky: bool = perm_bn_any_below(q, drop - 1) || sticky_extra;
+        m = perm_bn_shr_u64(q, drop);
+        if guard && (sticky || (m & 1) == 1) { m = m + 1; };
+    };
+    if e >= -1022 {
+        if m >= 9007199254740992 {
+            m = m >> 1;
+            e = e + 1;
+            if e > 1023 { return sign_bits | 9218868437227405312; };
+        };
+        return sign_bits | (((e + 1023) as u64) << 52) | (m & 4503599627370495);
+    };
+    return sign_bits | m;
+}
+
+fn perm_is_space(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13;
+}
+
+fn perm_is_digit(b: i64) -> bool { return b >= 48 && b <= 57; }
+
+fn perm_hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 87; };
+    if b >= 65 && b <= 70 { return b - 55; };
+    return 0 - 1;
+}
+
+fn perm_is_alnum(b: i64) -> bool {
+    return perm_is_digit(b) || (b >= 97 && b <= 122) || (b >= 65 && b <= 90);
+}
+
+fn perm_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+// Case-insensitive literal match at pos; returns new pos or -1.
+fn perm_match_word(s: Str, pos: i64, word: Str) -> i64 {
+    if pos + perm_len(word) > perm_len(s) { return 0 - 1; };
+    let i: i64 = 0;
+    while i < perm_len(word) {
+        if perm_lower_byte(perm_byte(s, pos + i)) != perm_byte(word, i) { return 0 - 1; };
+        i = i + 1;
+    }
+    return pos + perm_len(word);
+}
+
+fn perm_strip_underscores(s: Str) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < perm_len(s) {
+        let b: i64 = perm_byte(s, i);
+        if b != 95 { v.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+struct PermExpParse {
+    ok: bool,
+    value: i64,
+    pos: i64,
+}
+
+// [+-]? digits (at least one), clamped to +-1000000.
+fn perm_parse_exponent(s: Str, pos: i64) -> PermExpParse {
+    let neg: bool = false;
+    if pos < perm_len(s) && perm_byte(s, pos) == 45 { neg = true; pos = pos + 1; }
+    else if pos < perm_len(s) && perm_byte(s, pos) == 43 { pos = pos + 1; };
+    let start: i64 = pos;
+    let value: i64 = 0;
+    while pos < perm_len(s) && perm_is_digit(perm_byte(s, pos)) {
+        if value < 1000000 { value = value * 10 + (perm_byte(s, pos) - 48); };
+        pos = pos + 1;
+    }
+    if pos == start { return PermExpParse { ok: false, value: 0, pos: pos }; };
+    if neg { value = 0 - value; };
+    return PermExpParse { ok: true, value: value, pos: pos };
+}
+
+// nan payload: base-0 integer over the whole sequence, else
+// 0; saturates at 2^64-1.
+fn perm_nan_payload(seq: Str) -> u64 {
+    let n: i64 = perm_len(seq);
+    if n == 0 { return 0; };
+    let radix: i64 = 10;
+    let pos: i64 = 0;
+    if n >= 2 && perm_byte(seq, 0) == 48 && (perm_byte(seq, 1) == 120 || perm_byte(seq, 1) == 88) {
+        radix = 16;
+        pos = 2;
+        if pos >= n { return 0; };
+    } else if n > 1 && perm_byte(seq, 0) == 48 {
+        radix = 8;
+    };
+    let value: u64 = 0;
+    let saturated: bool = false;
+    while pos < n {
+        let d: i64 = perm_hex_val(perm_byte(seq, pos));
+        if d < 0 || d >= radix { return 0; };
+        if !saturated {
+            if value > (18446744073709551615 - (d as u64)) / (radix as u64) {
+                saturated = true;
+                value = 18446744073709551615;
+            } else {
+                value = value * (radix as u64) + (d as u64);
+            };
+        };
+        pos = pos + 1;
+    }
+    return value;
+}
+
+fn perm_float_hex(s: Str, pos: i64, sign: bool) -> Option<u64> {
+    let sign_bits: u64 = if sign { 9223372036854775808 } else { 0 };
+    let int_start: i64 = pos;
+    while pos < perm_len(s) && perm_hex_val(perm_byte(s, pos)) >= 0 { pos = pos + 1; }
+    let int_digits: Str = perm_sub(s, int_start, pos - int_start);
+    let frac_digits: Str = perm_lit("");
+    if pos < perm_len(s) && perm_byte(s, pos) == 46 {
+        pos = pos + 1;
+        let frac_start: i64 = pos;
+        while pos < perm_len(s) && perm_hex_val(perm_byte(s, pos)) >= 0 { pos = pos + 1; }
+        frac_digits = perm_sub(s, frac_start, pos - frac_start);
+    };
+    if perm_len(int_digits) + perm_len(frac_digits) == 0 { return None; };
+    let p_exp: i64 = 0;
+    if pos < perm_len(s) && (perm_byte(s, pos) == 112 || perm_byte(s, pos) == 80) {
+        let ep: PermExpParse = perm_parse_exponent(s, pos + 1);
+        if !ep.ok { return None; };
+        p_exp = ep.value;
+        pos = ep.pos;
+    };
+    if pos != perm_len(s) { return None; };
+    let all: Str = perm_cat(int_digits, frac_digits);
+    let q: Vec<u64> = perm_bn_zero();
+    let i: i64 = 0;
+    while i < perm_len(all) {
+        perm_bn_shl_bits(&q, 4);
+        perm_bn_add_small(&q, perm_hex_val(perm_byte(all, i)) as u64);
+        i = i + 1;
+    }
+    if perm_bn_is_zero(&q) { return Some(sign_bits); };
+    let s_exp: i64 = p_exp - 4 * perm_len(frac_digits);
+    return Some(perm_round_to_f64(&q, s_exp, false, sign));
+}
+
+fn perm_float_decimal(s: Str, pos: i64, sign: bool) -> Option<u64> {
+    let sign_bits: u64 = if sign { 9223372036854775808 } else { 0 };
+    let int_start: i64 = pos;
+    while pos < perm_len(s) && perm_is_digit(perm_byte(s, pos)) { pos = pos + 1; }
+    let int_digits: Str = perm_sub(s, int_start, pos - int_start);
+    let frac_digits: Str = perm_lit("");
+    if pos < perm_len(s) && perm_byte(s, pos) == 46 {
+        pos = pos + 1;
+        let frac_start: i64 = pos;
+        while pos < perm_len(s) && perm_is_digit(perm_byte(s, pos)) { pos = pos + 1; }
+        frac_digits = perm_sub(s, frac_start, pos - frac_start);
+    };
+    if perm_len(int_digits) + perm_len(frac_digits) == 0 { return None; };
+    let exp10: i64 = 0 - perm_len(frac_digits);
+    if pos < perm_len(s) && (perm_byte(s, pos) == 101 || perm_byte(s, pos) == 69) {
+        let ep: PermExpParse = perm_parse_exponent(s, pos + 1);
+        if !ep.ok { return None; };
+        exp10 = exp10 + ep.value;
+        pos = ep.pos;
+    };
+    if pos != perm_len(s) { return None; };
+    let digits: Str = perm_cat(int_digits, frac_digits);
+    let lo: i64 = 0;
+    while lo < perm_len(digits) && perm_byte(digits, lo) == 48 { lo = lo + 1; }
+    if lo >= perm_len(digits) { return Some(sign_bits); };
+    let hi: i64 = perm_len(digits);
+    while hi > lo && perm_byte(digits, hi - 1) == 48 { hi = hi - 1; }
+    exp10 = exp10 + (perm_len(digits) - hi);
+    let kept: Str = perm_sub(digits, lo, hi - lo);
+    let trunc_sticky: bool = false;
+    if perm_len(kept) > 800 {
+        let i: i64 = 800;
+        while i < perm_len(kept) {
+            if perm_byte(kept, i) != 48 { trunc_sticky = true; };
+            i = i + 1;
+        }
+        exp10 = exp10 + (perm_len(kept) - 800);
+        kept = perm_sub(kept, 0, 800);
+    };
+    if exp10 >= 309 { return Some(sign_bits | 9218868437227405312); };
+    if exp10 + perm_len(kept) <= -324 { return Some(sign_bits); };
+    let d: Vec<u64> = perm_bn_from_decimal(kept);
+    if exp10 >= 0 {
+        let i: i64 = 0;
+        while i < exp10 { perm_bn_mul_small(&d, 5); i = i + 1; }
+        return Some(perm_round_to_f64(&d, exp10, trunc_sticky, sign));
+    };
+    let k: i64 = 0 - exp10;
+    let p: Vec<u64> = perm_bn_pow5(k);
+    let t: i64 = perm_bn_bitlen(&p) - perm_bn_bitlen(&d) + 64;
+    if t < 0 { t = 0; };
+    perm_bn_shl_bits(&d, t);
+    let div: PermBnDiv = perm_bn_divmod(&d, &p);
+    let sticky: bool = trunc_sticky || !perm_bn_is_zero(&div.r);
+    return Some(perm_round_to_f64(&div.q, (0 - k) - t, sticky, sign));
+}
+
+// float_of_string_opt: OCaml grammar (underscores skipped
+// everywhere, leading whitespace skipped, hex floats,
+// inf/infinity, nan with optional payload) with exact
+// round-to-nearest-even conversion. Returns f64 bits.
+fn perm_float_parse(input: Str) -> Option<u64> {
+    let s: Str = perm_strip_underscores(input);
+    let pos: i64 = 0;
+    while pos < perm_len(s) && perm_is_space(perm_byte(s, pos)) { pos = pos + 1; }
+    let sign: bool = false;
+    if pos < perm_len(s) && perm_byte(s, pos) == 45 { sign = true; pos = pos + 1; }
+    else if pos < perm_len(s) && perm_byte(s, pos) == 43 { pos = pos + 1; };
+    let sign_bits: u64 = if sign { 9223372036854775808 } else { 0 };
+    let inf_end: i64 = perm_match_word(s, pos, perm_lit("inf"));
+    if inf_end >= 0 {
+        let full_end: i64 = perm_match_word(s, pos, perm_lit("infinity"));
+        if full_end == perm_len(s) { return Some(sign_bits | 9218868437227405312); };
+        if inf_end == perm_len(s) { return Some(sign_bits | 9218868437227405312); };
+        return None;
+    };
+    let nan_end: i64 = perm_match_word(s, pos, perm_lit("nan"));
+    if nan_end >= 0 {
+        if nan_end == perm_len(s) {
+            return Some(sign_bits | 9218868437227405312 | 2251799813685248);
+        };
+        if perm_byte(s, nan_end) == 40 {
+            let seq_start: i64 = nan_end + 1;
+            let p: i64 = seq_start;
+            while p < perm_len(s) && perm_is_alnum(perm_byte(s, p)) { p = p + 1; }
+            if p < perm_len(s) && perm_byte(s, p) == 41 && p + 1 == perm_len(s) {
+                let payload: u64 = perm_nan_payload(perm_sub(s, seq_start, p - seq_start));
+                return Some(sign_bits | 9218868437227405312 | 2251799813685248 | (payload & 4503599627370495));
+            };
+        };
+        return None;
+    };
+    if pos + 1 < perm_len(s) && perm_byte(s, pos) == 48
+        && (perm_byte(s, pos + 1) == 120 || perm_byte(s, pos + 1) == 88) {
+        return perm_float_hex(s, pos + 2, sign);
+    };
+    return perm_float_decimal(s, pos, sign);
+}
+
+fn perm_float_is_some(s: Str) -> bool {
+    return match perm_float_parse(s) {
+        Some(v) => { true },
+        None => { false }
+    };
+}
+
+// ---------- Message.json -> Json.t ----------
+
+fn perm_json_of_message_items(items: &Vec<Json>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(perm_json_of_message(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn perm_json_of_message_fields(fields: &Vec<JsonField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField { key: fields[i].key, value: perm_json_of_message(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn perm_json_of_message(j: &Json) -> JsonT {
+    return match j {
+        Json::Null => { JsonT::JNull },
+        Json::Bool(b) => { JsonT::JBool(b) },
+        Json::Int(v) => { JsonT::JNumber(perm_i64_str(v)) },
+        Json::Float(bits) => { JsonT::JNumber(perm_g6(f64_from_bits(bits))) },
+        Json::Text(t) => { JsonT::JString(t) },
+        Json::Arr(items) => { JsonT::JArray(perm_json_of_message_items(&items)) },
+        Json::Obj(fields) => { JsonT::JObject(perm_json_of_message_fields(&fields)) }
+    };
+}
+
+fn perm_metadata_json_fields(metadata: &Vec<JsonField>) -> Vec<JsonTField> {
+    return perm_json_of_message_fields(metadata);
+}
+
+fn perm_metadata_base_fields(request: &PermRequest) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    if request.has_metadata_json {
+        let i: i64 = 0;
+        while i < len(request.metadata_refs) {
+            fields.push(JsonTField {
+                key: request.metadata_refs[i].key,
+                value: perm_json_node_to_jsont(&request.json_arena, request.metadata_refs[i].root),
+            });
+            i = i + 1;
+        }
+        return fields;
+    };
+    let i: i64 = 0;
+    while i < len(request.metadata) {
+        let key: Str = request.metadata[i].key;
+        let value: Str = request.metadata[i].value;
+        let rendered: JsonT = JsonT::JString(value);
+        if perm_eq(request.action, perm_lit("webfetch")) && perm_eq(key, perm_lit("timeout"))
+            && perm_float_is_some(value) {
+            rendered = JsonT::JNumber(value);
+        };
+        fields.push(JsonTField { key: key, value: rendered });
+        i = i + 1;
+    }
+    return fields;
+}
+
+fn perm_metadata_json_of_request(request: &PermRequest) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = perm_metadata_base_fields(request);
+    if request.files_root >= 0 {
+        fields.push(JsonTField { key: perm_lit("files"), value: perm_json_node_to_jsont(&request.json_arena, request.files_root) });
+    };
+    return fields;
+}
+
+fn perm_metadata_json(request: &PermRequest) -> Option<JsonT> {
+    let fields: Vec<JsonTField> = perm_metadata_json_of_request(request);
+    if len(fields) == 0 { return None; };
+    return Some(JsonT::JObject(fields));
+}
+
+// ---------- Wildcard.match (managed_policy faces) ----------
+
+fn perm_normalize_slashes(s: Str) -> Str { return mp_normalize_slashes(s); }
+fn perm_code_units(s: Str) -> Vec<i64> { return mp_code_units(s); }
+fn perm_fold_unit(u: i64) -> i64 { return mp_fold_unit(u); }
+
+fn perm_wildcard_match(ignore_case: bool, input: Str, pattern: Str) -> bool {
+    return mp_wildcard_match(ignore_case, input, pattern);
+}
+
+// ---------- policy.ts ----------
+
+fn perm_is_path_action(action: Str) -> bool { return mp_is_path_action(action); }
+
+fn perm_is_explicit_action(action: Str) -> bool {
+    return perm_eq(action, perm_lit("artifact_publish"));
+}
+
+fn perm_is_universal_pattern(pattern: Str) -> bool {
+    let n: i64 = perm_len(pattern);
+    let stars_end: i64 = 0;
+    while stars_end < n && perm_byte(pattern, stars_end) == 42 { stars_end = stars_end + 1; }
+    if stars_end == 0 { return false; };
+    if stars_end == n { return true; };
+    return stars_end + 2 == n && perm_byte(pattern, stars_end) == 32 && perm_byte(pattern, stars_end + 1) == 42;
+}
+
+fn perm_is_windows_rest(s: Str) -> bool { return mp_is_windows_rest(s); }
+fn perm_is_workspace_id(s: Str) -> bool { return mp_is_workspace_id(s); }
+fn perm_is_machine_name(s: Str) -> bool { return mp_is_machine_name(s); }
+fn perm_is_machine_rest(s: Str) -> bool { return mp_is_machine_rest(s); }
+fn perm_platform_ignores_case() -> bool { return mp_platform_ignores_case(); }
+
+fn perm_default_options() -> MpOptions { return mp_default_options(); }
+
+fn perm_ignores_case(options: &MpOptions, action: Str, resource: Option<Str>) -> bool {
+    return mp_ignores_case(options, action, resource);
+}
+
+// Policy arena (TODO(G240)): kind 0 Rules, 1 Override
+// (base + rules), 2 Fallback (base + secondary).
+struct PermPolicyNode {
+    kind: i64,
+    rules: Vec<PermRule>,
+    base: i64,
+    secondary: i64,
+}
+
+fn perm_policy_node(kind: i64, rules: Vec<PermRule>, base: i64, secondary: i64) -> PermPolicyNode {
+    return PermPolicyNode { kind: kind, rules: rules, base: base, secondary: secondary };
+}
+
+fn perm_policy_push(nodes: &Vec<PermPolicyNode>, node: PermPolicyNode) -> i64 {
+    nodes.push(node);
+    return len(nodes) - 1;
+}
+
+fn perm_policy_empty(nodes: &Vec<PermPolicyNode>) -> i64 {
+    let empty: Vec<PermRule> = Vec::new();
+    return perm_policy_push(nodes, perm_policy_node(0, empty, 0 - 1, 0 - 1));
+}
+
+fn perm_concat_rulesets(rulesets: &Vec<Vec<PermRule>>) -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rulesets) {
+        let j: i64 = 0;
+        while j < len(rulesets[i]) { out.push(rulesets[i][j]); j = j + 1; }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn perm_from_rules(nodes: &Vec<PermPolicyNode>, rulesets: Vec<Vec<PermRule>>) -> i64 {
+    return perm_policy_push(nodes, perm_policy_node(0, perm_concat_rulesets(&rulesets), 0 - 1, 0 - 1));
+}
+
+fn perm_policy_rules(nodes: &Vec<PermPolicyNode>, rules: Vec<PermRule>) -> i64 {
+    return perm_policy_push(nodes, perm_policy_node(0, rules, 0 - 1, 0 - 1));
+}
+
+fn perm_rule_of_json_item(item: &JsonT) -> Option<PermRule> {
+    let action: Option<JsonT> = json_find(perm_lit("action"), item);
+    let resource: Option<JsonT> = json_find(perm_lit("resource"), item);
+    let effect: Option<JsonT> = json_find(perm_lit("effect"), item);
+    let a: Str = perm_lit("");
+    let r: Str = perm_lit("");
+    let e: Str = perm_lit("");
+    let ok: bool = true;
+    match action {
+        Some(v) => {
+            match json_as_string(&v) {
+                Some(s) => { a = s; },
+                None => { ok = false; }
+            };
+        },
+        None => { ok = false; }
+    };
+    match resource {
+        Some(v) => {
+            match json_as_string(&v) {
+                Some(s) => { r = s; },
+                None => { ok = false; }
+            };
+        },
+        None => { ok = false; }
+    };
+    match effect {
+        Some(v) => {
+            match json_as_string(&v) {
+                Some(s) => { e = s; },
+                None => { ok = false; }
+            };
+        },
+        None => { ok = false; }
+    };
+    if !ok { return None; };
+    return match perm_effect_of_string(e) {
+        Some(eff) => { Some(perm_rule(a, r, eff)) },
+        None => { None }
+    };
+}
+
+fn perm_rules_of_json_items(items: &Vec<JsonT>) -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        match perm_rule_of_json_item(&items[i]) {
+            Some(rule) => { out.push(rule); },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn perm_rules_of_json(value: Option<JsonT>) -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    match value {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => { return perm_rules_of_json_items(&items); },
+                _ => { return out; }
+            };
+        },
+        None => { return out; }
+    };
+    return out;
+}
+
+fn perm_policy_for(nodes: &Vec<PermPolicyNode>, agent_rules: Vec<PermRule>, session_permissions: Option<JsonT>) -> i64 {
+    let rulesets: Vec<Vec<PermRule>> = Vec::new();
+    rulesets.push(agent_rules);
+    rulesets.push(perm_rules_of_json(session_permissions));
+    return perm_from_rules(nodes, rulesets);
+}
+
+fn perm_is_empty(nodes: &Vec<PermPolicyNode>, idx: i64) -> bool {
+    return nodes[idx].kind == 0 && len(nodes[idx].rules) == 0;
+}
+
+fn perm_override(nodes: &Vec<PermPolicyNode>, base: i64, rulesets: Vec<Vec<PermRule>>) -> i64 {
+    let next: Vec<PermRule> = perm_concat_rulesets(&rulesets);
+    if len(next) == 0 { return base; };
+    if nodes[base].kind == 0 {
+        let merged: Vec<PermRule> = perm_rules_concat(&nodes[base].rules, &next);
+        return perm_policy_push(nodes, perm_policy_node(0, merged, 0 - 1, 0 - 1));
+    };
+    return perm_policy_push(nodes, perm_policy_node(1, next, base, 0 - 1));
+}
+
+fn perm_fallback(nodes: &Vec<PermPolicyNode>, base: i64, secondary: i64) -> i64 {
+    if perm_is_empty(nodes, base) { return secondary; };
+    if perm_is_empty(nodes, secondary) { return base; };
+    let empty: Vec<PermRule> = Vec::new();
+    return perm_policy_push(nodes, perm_policy_node(2, empty, base, secondary));
+}
+
+fn perm_matches_action(rule: &PermRule, action: Str) -> bool {
+    if rule.effect == 0 && !perm_eq(rule.action, action) && perm_is_explicit_action(action) {
+        return false;
+    };
+    return perm_wildcard_match(false, action, rule.action);
+}
+
+struct PermMatchRes {
+    found: bool,
+    rule: PermRule,
+}
+
+fn perm_no_match() -> PermMatchRes {
+    return PermMatchRes { found: false, rule: perm_rule(perm_lit(""), perm_lit(""), 2) };
+}
+
+fn perm_match_last(rules: &Vec<PermRule>, options: &MpOptions, action: Str, resource: Str) -> PermMatchRes {
+    let ignore_case: bool = perm_ignores_case(options, action, Some(resource));
+    let found: PermMatchRes = perm_no_match();
+    let i: i64 = 0;
+    while i < len(rules) {
+        if perm_matches_action(&rules[i], action)
+            && perm_wildcard_match(ignore_case, resource, rules[i].resource) {
+            found = PermMatchRes { found: true, rule: rules[i] };
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn perm_evaluate_rule(nodes: &Vec<PermPolicyNode>, idx: i64, options: &MpOptions, action: Str, resource: Str) -> PermMatchRes {
+    if nodes[idx].kind == 0 {
+        return perm_match_last(&nodes[idx].rules, options, action, resource);
+    };
+    if nodes[idx].kind == 1 {
+        let found: PermMatchRes = perm_match_last(&nodes[idx].rules, options, action, resource);
+        if found.found { return found; };
+        return perm_evaluate_rule(nodes, nodes[idx].base, options, action, resource);
+    };
+    let primary: PermMatchRes = perm_evaluate_rule(nodes, nodes[idx].base, options, action, resource);
+    if primary.found && primary.rule.effect != 2 { return primary; };
+    let secondary: PermMatchRes = perm_evaluate_rule(nodes, nodes[idx].secondary, options, action, resource);
+    if secondary.found { return secondary; };
+    return primary;
+}
+
+fn perm_evaluate(nodes: &Vec<PermPolicyNode>, idx: i64, options: &MpOptions, action: Str, resource: Str) -> PermRule {
+    let found: PermMatchRes = perm_evaluate_rule(nodes, idx, options, action, resource);
+    if found.found { return found.rule; };
+    return perm_rule(action, perm_lit("*"), 2);
+}
+
+fn perm_evaluate_all(nodes: &Vec<PermPolicyNode>, idx: i64, options: &MpOptions, action: Str, resources: &Vec<Str>) -> i64 {
+    let has_deny: bool = false;
+    let has_ask: bool = false;
+    let i: i64 = 0;
+    while i < len(resources) {
+        let e: i64 = perm_evaluate(nodes, idx, options, action, resources[i]).effect;
+        if e == 1 { has_deny = true; };
+        if e == 2 { has_ask = true; };
+        i = i + 1;
+    }
+    if has_deny { return 1; };
+    if has_ask { return 2; };
+    return 0;
+}
+
+fn perm_effects_contains(effects: &Vec<i64>, e: i64) -> bool {
+    let i: i64 = 0;
+    while i < len(effects) {
+        if effects[i] == e { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn perm_fold_reachable(initial: Vec<i64>, rules: &Vec<PermRule>, action: Str) -> Vec<i64> {
+    let reachable: Vec<i64> = initial;
+    let i: i64 = 0;
+    while i < len(rules) {
+        if perm_matches_action(&rules[i], action) {
+            if perm_is_universal_pattern(rules[i].resource) {
+                while len(reachable) > 0 { let dropped: i64 = reachable.pop().unwrap(); }
+                reachable.push(rules[i].effect);
+            } else if !perm_effects_contains(&reachable, rules[i].effect) {
+                reachable.push(rules[i].effect);
+            };
+        };
+        i = i + 1;
+    }
+    return reachable;
+}
+
+fn perm_reachable_effects(nodes: &Vec<PermPolicyNode>, idx: i64, action: Str) -> Vec<i64> {
+    if nodes[idx].kind == 0 {
+        let initial: Vec<i64> = Vec::new();
+        initial.push(2);
+        return perm_fold_reachable(initial, &nodes[idx].rules, action);
+    };
+    if nodes[idx].kind == 1 {
+        return perm_fold_reachable(perm_reachable_effects(nodes, nodes[idx].base, action), &nodes[idx].rules, action);
+    };
+    let base_effects: Vec<i64> = perm_reachable_effects(nodes, nodes[idx].base, action);
+    if !perm_effects_contains(&base_effects, 2) { return base_effects; };
+    let acc: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(base_effects) {
+        if base_effects[i] != 2 { acc.push(base_effects[i]); };
+        i = i + 1;
+    }
+    let secondary_effects: Vec<i64> = perm_reachable_effects(nodes, nodes[idx].secondary, action);
+    i = 0;
+    while i < len(secondary_effects) {
+        if !perm_effects_contains(&acc, secondary_effects[i]) { acc.push(secondary_effects[i]); };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn perm_is_action_denied(nodes: &Vec<PermPolicyNode>, idx: i64, action: Str) -> bool {
+    let effects: Vec<i64> = perm_reachable_effects(nodes, idx, action);
+    return len(effects) == 1 && effects[0] == 1;
+}
+
+fn perm_has_deny(nodes: &Vec<PermPolicyNode>, idx: i64, action: Str) -> bool {
+    let effects: Vec<i64> = perm_reachable_effects(nodes, idx, action);
+    return perm_effects_contains(&effects, 1);
+}
+
+fn perm_filter_matching(rules: &Vec<PermRule>, action: Str) -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rules) {
+        if perm_matches_action(&rules[i], action) { out.push(rules[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn perm_relevant(nodes: &Vec<PermPolicyNode>, idx: i64, action: Str) -> Vec<PermRule> {
+    if nodes[idx].kind == 0 {
+        return perm_filter_matching(&nodes[idx].rules, action);
+    };
+    if nodes[idx].kind == 1 {
+        let base_rel: Vec<PermRule> = perm_relevant(nodes, nodes[idx].base, action);
+        let next_rel: Vec<PermRule> = perm_filter_matching(&nodes[idx].rules, action);
+        return perm_rules_concat(&base_rel, &next_rel);
+    };
+    let base_rules: Vec<PermRule> = perm_relevant(nodes, nodes[idx].base, action);
+    let base_effects: Vec<i64> = perm_reachable_effects(nodes, nodes[idx].base, action);
+    if !perm_effects_contains(&base_effects, 2) {
+        return base_rules;
+    };
+    let secondary_rel: Vec<PermRule> = perm_relevant(nodes, nodes[idx].secondary, action);
+    return perm_rules_concat(&secondary_rel, &base_rules);
+}
+
+fn perm_live_scoped(initial: Vec<PermRule>, rules: &Vec<PermRule>, action: Str) -> Vec<PermRule> {
+    let acc: Vec<PermRule> = initial;
+    let i: i64 = 0;
+    while i < len(rules) {
+        if perm_matches_action(&rules[i], action) {
+            if perm_is_universal_pattern(rules[i].resource) {
+                while len(acc) > 0 { let dropped: PermRule = acc.pop().unwrap(); }
+            } else {
+                acc.push(rules[i]);
+            };
+        };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn perm_scoped_rules(nodes: &Vec<PermPolicyNode>, idx: i64, action: Str) -> Vec<PermRule> {
+    if nodes[idx].kind == 0 {
+        let empty: Vec<PermRule> = Vec::new();
+        return perm_live_scoped(empty, &nodes[idx].rules, action);
+    };
+    if nodes[idx].kind == 1 {
+        return perm_live_scoped(perm_scoped_rules(nodes, nodes[idx].base, action), &nodes[idx].rules, action);
+    };
+    let base_rules: Vec<PermRule> = perm_scoped_rules(nodes, nodes[idx].base, action);
+    let base_effects: Vec<i64> = perm_reachable_effects(nodes, nodes[idx].base, action);
+    if !perm_effects_contains(&base_effects, 2) {
+        return base_rules;
+    };
+    let secondary_rules: Vec<PermRule> = perm_scoped_rules(nodes, nodes[idx].secondary, action);
+    return perm_rules_concat(&secondary_rules, &base_rules);
+}
+
+// ---------- config / agent rules ----------
+
+fn perm_missing_agent_permissions() -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    out.push(perm_rule(perm_lit("*"), perm_lit("*"), 1));
+    return out;
+}
+
+fn perm_build_permissions() -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    out.push(perm_rule(perm_lit("question"), perm_lit("*"), 0));
+    return out;
+}
+
+fn perm_general_permissions() -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    out.push(perm_rule(perm_lit("question"), perm_lit("*"), 1));
+    return out;
+}
+
+fn perm_explore_permissions() -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    out.push(perm_rule(perm_lit("*"), perm_lit("*"), 1));
+    out.push(perm_rule(perm_lit("shell"), perm_lit("*"), 0));
+    out.push(perm_rule(perm_lit("grep"), perm_lit("*"), 0));
+    out.push(perm_rule(perm_lit("glob"), perm_lit("*"), 0));
+    out.push(perm_rule(perm_lit("webfetch"), perm_lit("*"), 0));
+    out.push(perm_rule(perm_lit("websearch"), perm_lit("*"), 0));
+    out.push(perm_rule(perm_lit("read"), perm_lit("*"), 0));
+    out.push(perm_rule(perm_lit("read"), perm_lit("*.env"), 2));
+    out.push(perm_rule(perm_lit("read"), perm_lit("*.env.*"), 2));
+    out.push(perm_rule(perm_lit("read"), perm_lit("*.env.example"), 0));
+    out.push(perm_rule(perm_lit("subagent"), perm_lit("*"), 1));
+    out.push(perm_rule(perm_lit("external_directory"), perm_lit("*"), 0));
+    return out;
+}
+
+fn perm_renamed_tool(action: Str) -> Str {
+    if perm_eq(action, perm_lit("experimental_image_generate")) { return perm_lit("generate_image"); };
+    if perm_eq(action, perm_lit("experimental_video_generate")) { return perm_lit("generate_video"); };
+    return action;
+}
+
+fn perm_normalize_action(action: Str) -> Str {
+    if perm_eq(action, perm_lit("write")) || perm_eq(action, perm_lit("patch")) || perm_eq(action, perm_lit("apply_patch")) {
+        return perm_lit("edit");
+    };
+    if perm_eq(action, perm_lit("task")) { return perm_lit("subagent"); };
+    if perm_eq(action, perm_lit("bash")) { return perm_lit("shell"); };
+    return perm_renamed_tool(action);
+}
+
+fn perm_split_segments(text: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= perm_len(text) {
+        if i == perm_len(text) || perm_byte(text, i) == sep {
+            let part: Str = perm_sub(text, start, i - start);
+            if perm_len(part) > 0 && !perm_eq(part, perm_lit(".")) {
+                out.push(part);
+            };
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn perm_replace_byte(s: Str, from: i64, to: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < perm_len(s) {
+        let b: i64 = perm_byte(s, i);
+        if b == from { v.push(to as u8); }
+        else { v.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn perm_join_home(home: Str, relative: Str) -> Str {
+    let windows: bool = !(perm_len(home) > 0 && perm_byte(home, 0) == 47);
+    let sep: i64 = if windows { 92 } else { 47 };
+    let sep_str: Str = perm_sub(perm_lit("/\\"), if windows { 1 } else { 0 }, 1);
+    let rel: Str = relative;
+    let hm: Str = home;
+    if windows {
+        rel = perm_replace_byte(rel, 47, 92);
+        hm = perm_replace_byte(hm, 47, 92);
+    };
+    let absolute: bool = perm_len(hm) > 0 && perm_byte(hm, 0) == sep;
+    let drive: Str = perm_lit("");
+    if windows && perm_len(hm) >= 2 && perm_byte(hm, 1) == 58 {
+        drive = perm_sub(hm, 0, 2);
+    };
+    let home_body: Str = hm;
+    if perm_len(drive) > 0 {
+        home_body = perm_sub(hm, 2, perm_len(hm) - 2);
+    };
+    let home_segments: Vec<Str> = perm_split_segments(home_body, sep);
+    let stack: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(home_segments) { stack.push(home_segments[i]); i = i + 1; }
+    let rel_segments: Vec<Str> = perm_split_segments(rel, sep);
+    i = 0;
+    while i < len(rel_segments) {
+        let part: Str = rel_segments[i];
+        if perm_eq(part, perm_lit("..")) {
+            if len(stack) == 0 {
+                if !(absolute || perm_len(drive) > 0) { stack.push(perm_lit("..")); };
+            } else if perm_eq(stack[len(stack) - 1], perm_lit("..")) {
+                stack.push(perm_lit(".."));
+            } else {
+                let dropped: Str = stack.pop().unwrap();
+            };
+        } else {
+            stack.push(part);
+        };
+        i = i + 1;
+    }
+    let body: Str = perm_lit("");
+    i = 0;
+    let first: bool = true;
+    while i < len(stack) {
+        if !first { body = perm_cat(body, sep_str); };
+        first = false;
+        body = perm_cat(body, stack[i]);
+        i = i + 1;
+    }
+    if perm_len(drive) > 0 {
+        if absolute || (perm_len(hm) > 2 && perm_byte(hm, 2) == sep) {
+            return perm_cat(perm_cat(drive, sep_str), body);
+        };
+        if perm_len(body) == 0 { return perm_cat(drive, perm_lit(".")); };
+        return perm_cat(drive, body);
+    };
+    if absolute { return perm_cat(sep_str, body); };
+    if perm_len(body) == 0 { return perm_lit("."); };
+    return body;
+}
+
+fn perm_expand_home(home: Str, resource: Str) -> Str {
+    if perm_eq(resource, perm_lit("~")) || perm_eq(resource, perm_lit("$HOME")) {
+        return home;
+    };
+    if perm_len(resource) >= 2 && perm_eq(perm_sub(resource, 0, 2), perm_lit("~/")) {
+        return perm_join_home(home, perm_sub(resource, 2, perm_len(resource) - 2));
+    };
+    if perm_len(resource) >= 6
+        && (perm_eq(perm_sub(resource, 0, 6), perm_lit("$HOME/")) || perm_eq(perm_sub(resource, 0, 6), perm_lit("$HOME\\"))) {
+        return perm_join_home(home, perm_sub(resource, 6, perm_len(resource) - 6));
+    };
+    return resource;
+}
+
+fn perm_expand_permissions(home: Str, rules: &Vec<PermRule>) -> Vec<PermRule> {
+    let out: Vec<PermRule> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rules) {
+        if perm_is_path_action(rules[i].action) {
+            out.push(perm_rule(rules[i].action, perm_expand_home(home, rules[i].resource), rules[i].effect));
+        } else {
+            out.push(rules[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct PermSavedPair {
+    action: Str,
+    resource: Str,
+}
+
+fn perm_saved_policy(nodes: &Vec<PermPolicyNode>, saved: &Vec<PermSavedPair>) -> i64 {
+    let rules: Vec<PermRule> = Vec::new();
+    let i: i64 = 0;
+    while i < len(saved) {
+        rules.push(perm_rule(saved[i].action, saved[i].resource, 0));
+        i = i + 1;
+    }
+    let rulesets: Vec<Vec<PermRule>> = Vec::new();
+    rulesets.push(rules);
+    return perm_from_rules(nodes, rulesets);
+}
+
+fn perm_site(url: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let lower: Str = perm_lower_ascii(url);
+    let scheme_len: i64 = 0 - 1;
+    if perm_len(lower) > 8 && perm_eq(perm_sub(lower, 0, 8), perm_lit("https://")) {
+        scheme_len = 8;
+    } else if perm_len(lower) > 7 && perm_eq(perm_sub(lower, 0, 7), perm_lit("http://")) {
+        scheme_len = 7;
+    };
+    if scheme_len < 0 {
+        if perm_contains_byte(url, 42) || perm_contains_byte(url, 63) { return out; };
+        out.push(url);
+        return out;
+    };
+    let stop: i64 = perm_len(url);
+    let i: i64 = scheme_len;
+    let bad: bool = false;
+    while i < perm_len(url) && !bad && stop == perm_len(url) {
+        let b: i64 = perm_byte(url, i);
+        if b == 47 || b == 92 || b == 63 || b == 35 {
+            stop = i;
+        } else if b == 64 || b == 42 || b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12 {
+            bad = true;
+            stop = 0 - 1;
+        };
+        i = i + 1;
+    }
+    if stop <= scheme_len {
+        if perm_contains_byte(url, 42) || perm_contains_byte(url, 63) { return out; };
+        out.push(url);
+        return out;
+    };
+    let origin: Str = perm_sub(url, 0, stop);
+    out.push(origin);
+    out.push(perm_cat(origin, perm_lit("/*")));
+    return out;
+}
+
+// ---------- errors ----------
+
+struct PermBlocked {
+    rules: Vec<PermRule>,
+    permission: Str,
+    resources: Vec<Str>,
+    reason: Option<Str>,
+}
+
+fn perm_blocked_defaults() -> PermBlocked {
+    return PermBlocked { rules: Vec::new(), permission: perm_lit(""), resources: Vec::new(), reason: None };
+}
+
+fn perm_blocked_message(blocked: &PermBlocked) -> Str {
+    return match blocked.reason {
+        Some(r) => { r },
+        None => { perm_cat(perm_lit("Permission denied: "), blocked.permission) }
+    };
+}
+
+// kind: 0 Blocked, 1 Declined, 2 Corrected, 3 Not_found,
+// 4 Already_exists.
+struct PermError {
+    kind: i64,
+    blocked: PermBlocked,
+    text: Str,
+}
+
+fn perm_error_blocked(blocked: PermBlocked) -> PermError {
+    return PermError { kind: 0, blocked: blocked, text: perm_lit("") };
+}
+
+fn perm_error_declined() -> PermError {
+    return PermError { kind: 1, blocked: perm_blocked_defaults(), text: perm_lit("") };
+}
+
+fn perm_error_corrected(feedback: Str) -> PermError {
+    return PermError { kind: 2, blocked: perm_blocked_defaults(), text: feedback };
+}
+
+fn perm_error_not_found(id: Str) -> PermError {
+    return PermError { kind: 3, blocked: perm_blocked_defaults(), text: id };
+}
+
+fn perm_error_already_exists(id: Str) -> PermError {
+    return PermError { kind: 4, blocked: perm_blocked_defaults(), text: id };
+}
+
+fn perm_error_message(e: &PermError) -> Str {
+    if e.kind == 0 { return perm_blocked_message(&e.blocked); };
+    if e.kind == 1 { return perm_lit("Permission declined"); };
+    if e.kind == 2 { return e.text; };
+    if e.kind == 3 { return perm_cat(perm_lit("Permission request not found: "), e.text); };
+    return perm_cat(perm_lit("Permission request already pending: "), e.text);
+}
+
+// ---------- --auto / autoaccept ----------
+
+fn perm_mode_prompt() -> i64 { return 0; }
+fn perm_mode_autoaccept() -> i64 { return 1; }
+
+fn perm_mode_of(auto: bool, config_mode: i64) -> i64 {
+    if auto { return 1; };
+    return config_mode;
+}
+
+fn perm_auto_reply(mode: i64, request: &PermRequest) -> Option<i64> {
+    if mode == 1 && !request.required { return Some(0); };
+    return None;
+}
+
+fn perm_permission_rejected_feedback() -> Str {
+    return perm_lit("This non-interactive run cannot ask the user for permission, so the request was rejected. Continue without this action.");
+}
+
+struct PermNoninteractive {
+    reply: i64,
+    feedback: Option<Str>,
+}
+
+fn perm_noninteractive_reply(auto: bool, request: &PermRequest) -> PermNoninteractive {
+    if auto && !request.required {
+        return PermNoninteractive { reply: 0, feedback: None };
+    };
+    return PermNoninteractive { reply: 2, feedback: Some(perm_permission_rejected_feedback()) };
+}
+
+fn perm_noninteractive_requested_message(request: &PermRequest) -> Str {
+    return perm_cat(
+        perm_cat(perm_cat(perm_lit("permission requested: "), request.action), perm_lit(" (")),
+        perm_cat(perm_strs_join(&request.resources, perm_lit(", ")), perm_lit("); auto-rejecting")));
+}
+
+// ---------- managed policy ----------
+
+struct PermManagedStatement {
+    action: Str,
+    resource: Str,
+    effect: Str,
+    message: Str,
+}
+
+fn perm_managed_statement(action: Str, resource: Str, effect: Str, message: Str) -> PermManagedStatement {
+    return PermManagedStatement { action: action, resource: resource, effect: effect, message: message };
+}
+
+fn perm_policy_blocked_message(organization: Option<Str>) -> Str {
+    return mp_policy_blocked_message(organization);
+}
+
+fn perm_managed_match(statements: &Vec<PermManagedStatement>, options: &MpOptions, tool_action: Option<Str>, tool_resource: Option<Str>, action: Str, resource: Str) -> i64 {
+    let effective_action: Str = match tool_action {
+        Some(a) => { a },
+        None => { action }
+    };
+    let ignore_case: bool = perm_ignores_case(options, effective_action, tool_resource);
+    let i: i64 = 0;
+    while i < len(statements) {
+        if perm_eq(statements[i].action, action)
+            && perm_wildcard_match(ignore_case, resource, statements[i].resource) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn perm_managed_decision(statements: &Vec<PermManagedStatement>, action: Str, resource: Str) -> Str {
+    let options: MpOptions = perm_default_options();
+    let idx: i64 = perm_managed_match(statements, &options, None, None, action, resource);
+    if idx < 0 { return perm_lit("allow"); };
+    return statements[idx].effect;
+}
+
+// kind: 0 none, 1 Managed_deny(message), 2 Managed_ask.
+struct PermManagedToolDecision {
+    kind: i64,
+    message: Str,
+}
+
+fn perm_opaque_shell_denied(statements: &Vec<PermManagedStatement>, action: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(statements) {
+        if perm_eq(statements[i].action, action) {
+            let relevant: bool = false;
+            if perm_eq(statements[i].effect, perm_lit("allow")) {
+                relevant = perm_eq(statements[i].resource, perm_lit("*"))
+                    || perm_eq(statements[i].resource, perm_lit("shell:*"));
+            } else {
+                relevant = perm_eq(statements[i].resource, perm_lit("*"))
+                    || perm_starts_with(statements[i].resource, perm_lit("shell:"));
+            };
+            if relevant {
+                return perm_eq(statements[i].effect, perm_lit("deny"));
+            };
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn perm_managed_tool_policy(options: &MpOptions, statements: &Vec<PermManagedStatement>, request: &PermRequest) -> PermManagedToolDecision {
+    let i: i64 = 0;
+    while i < len(request.resources) {
+        let idx: i64 = perm_managed_match(statements, options, Some(request.action), Some(request.resources[i]), perm_lit("tool.use"), perm_cat(perm_cat(request.action, perm_lit(":")), request.resources[i]));
+        if idx >= 0 && perm_eq(statements[idx].effect, perm_lit("deny")) {
+            return PermManagedToolDecision { kind: 1, message: statements[idx].message };
+        };
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(request.resources) {
+        let idx: i64 = perm_managed_match(statements, options, Some(request.action), Some(request.resources[i]), perm_lit("experimental.tool.auto"), perm_cat(perm_cat(request.action, perm_lit(":")), request.resources[i]));
+        if idx >= 0 && perm_eq(statements[idx].effect, perm_lit("deny")) {
+            return PermManagedToolDecision { kind: 2, message: perm_lit("") };
+        };
+        i = i + 1;
+    }
+    if perm_eq(request.action, perm_lit("shell")) && perm_meta_mem_assoc(&request.metadata, perm_lit("reason"))
+        && (perm_opaque_shell_denied(statements, perm_lit("tool.use"))
+            || perm_opaque_shell_denied(statements, perm_lit("experimental.tool.auto"))) {
+        return PermManagedToolDecision { kind: 2, message: perm_lit("") };
+    };
+    return PermManagedToolDecision { kind: 0, message: perm_lit("") };
+}
+
+fn perm_managed_save_denied(options: &MpOptions, statements: &Vec<PermManagedStatement>, request: &PermRequest) -> bool {
+    let targets: Vec<Str> = perm_strs_copy(&request.resources);
+    match request.save {
+        Some(save) => {
+            let i: i64 = 0;
+            while i < len(save) { targets.push(save[i]); i = i + 1; }
+        },
+        None => {}
+    };
+    let i: i64 = 0;
+    while i < len(targets) {
+        let idx: i64 = perm_managed_match(statements, options, Some(request.action), Some(targets[i]), perm_lit("experimental.permission.save"), perm_cat(perm_cat(request.action, perm_lit(":")), targets[i]));
+        if idx >= 0 && perm_eq(statements[idx].effect, perm_lit("deny")) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------- assert decision ----------
+
+// kind: 0 Allowed, 1 Denied(blocked), 2 Asking(request).
+struct PermDecision {
+    kind: i64,
+    blocked: PermBlocked,
+    request: PermRequest,
+}
+
+fn perm_decision_allowed() -> PermDecision {
+    return PermDecision {
+        kind: 0,
+        blocked: PermBlocked { rules: Vec::new(), permission: perm_lit(""), resources: Vec::new(), reason: None },
+        request: perm_request_defaults(),
+    };
+}
+
+fn perm_decision_denied(blocked: PermBlocked) -> PermDecision {
+    return PermDecision { kind: 1, blocked: blocked, request: perm_request_defaults() };
+}
+
+fn perm_decision_fill_asking(out: &PermDecision, request: PermRequest) {
+    out.kind = 2;
+    out.request = request;
+}
+
+fn perm_decision_asking(request: PermRequest) -> PermDecision {
+    let d: PermDecision = perm_decision_allowed();
+    perm_decision_fill_asking(&d, request);
+    return d;
+}
+
+fn perm_make_blocked(rules: Vec<PermRule>, permission: Str, resources: Vec<Str>, reason: Option<Str>) -> PermBlocked {
+    return PermBlocked { rules: rules, permission: permission, resources: resources, reason: reason };
+}
+
+fn perm_unattended_reason(action: Str) -> Str {
+    return perm_cat(perm_cat(perm_lit("Permission "), action), perm_lit(" needs approval, and nobody is present to give it"));
+}
+
+fn perm_decide_fill_denied(out: &PermDecision, nodes: &Vec<PermPolicyNode>, root: i64, request: &PermRequest, reason: Option<Str>) {
+    out.kind = 1;
+    out.blocked = perm_make_blocked(
+        perm_relevant(nodes, root, request.action),
+        request.action,
+        perm_strs_copy(&request.resources),
+        reason);
+}
+
+fn perm_decide_settled(out: &PermDecision, nodes: &Vec<PermPolicyNode>, effective: i64, options: &MpOptions, unattended: Vec<PermRule>, request: &PermRequest) {
+    let rulesets: Vec<Vec<PermRule>> = Vec::new();
+    rulesets.push(unattended);
+    let settled: i64 = perm_override(nodes, effective, rulesets);
+    if perm_evaluate_all(nodes, settled, options, request.action, &request.resources) == 0 {
+        out.kind = 0;
+        return;
+    };
+    perm_decide_fill_denied(out, nodes, effective, request, Some(perm_unattended_reason(request.action)));
+}
+
+fn perm_decide_ask(out: &PermDecision, nodes: &Vec<PermPolicyNode>, effective: i64, options: &MpOptions, has_unattended: bool, unattended: Vec<PermRule>, save_denied: bool, request: &PermRequest) {
+    if !has_unattended {
+        let asking: PermRequest = perm_request_copy(request);
+        if save_denied { asking.save = None; };
+        perm_decision_fill_asking(out, asking);
+        return;
+    };
+    perm_decide_settled(out, nodes, effective, options, unattended, request);
+}
+
+fn perm_effective_root(nodes: &Vec<PermPolicyNode>, root: i64, save_denied: bool, saved: &Vec<PermSavedPair>) -> i64 {
+    if save_denied { return root; };
+    return perm_fallback(nodes, root, perm_saved_policy(nodes, saved));
+}
+
+fn perm_decide_effective(out: &PermDecision, nodes: &Vec<PermPolicyNode>, root: i64, options: &MpOptions, has_unattended: bool, unattended: Vec<PermRule>, managed: &Vec<PermManagedStatement>, saved: &Vec<PermSavedPair>, request: &PermRequest) {
+    let save_denied: bool = perm_managed_save_denied(options, managed, request);
+    let effective: i64 = perm_effective_root(nodes, root, save_denied, saved);
+    let effect: i64 = perm_evaluate_all(nodes, effective, options, request.action, &request.resources);
+    if effect == 0 { out.kind = 0; return; };
+    if effect == 1 {
+        perm_decide_fill_denied(out, nodes, effective, request, request.message);
+        return;
+    };
+    perm_decide_ask(out, nodes, effective, options, has_unattended, unattended, save_denied, request);
+}
+
+fn perm_decide_managed(out: &PermDecision, nodes: &Vec<PermPolicyNode>, root: i64, options: &MpOptions, has_unattended: bool, unattended: Vec<PermRule>, managed: &Vec<PermManagedStatement>, saved: &Vec<PermSavedPair>, request: &PermRequest) {
+    let tool_decision: PermManagedToolDecision = perm_managed_tool_policy(options, managed, request);
+    if tool_decision.kind == 1 {
+        perm_decide_fill_denied(out, nodes, root, request, Some(tool_decision.message));
+        return;
+    };
+    if tool_decision.kind == 2 {
+        if !has_unattended {
+            let asking: PermRequest = perm_request_copy(request);
+            asking.required = true;
+            asking.save = None;
+            perm_decision_fill_asking(out, asking);
+            return;
+        };
+        perm_decide_fill_denied(out, nodes, root, request, Some(perm_unattended_reason(request.action)));
+        return;
+    };
+    perm_decide_effective(out, nodes, root, options, has_unattended, unattended, managed, saved, request);
+}
+
+// decide fills out (initialize with perm_decision_allowed()).
+fn perm_decide(out: &PermDecision, nodes: &Vec<PermPolicyNode>, root: i64, options: &MpOptions, has_unattended: bool, unattended: Vec<PermRule>, managed: &Vec<PermManagedStatement>, saved: &Vec<PermSavedPair>, request: &PermRequest) {
+    let base_effect: i64 = perm_evaluate_all(nodes, root, options, request.action, &request.resources);
+    if base_effect == 1 {
+        perm_decide_fill_denied(out, nodes, root, request, request.message);
+        return;
+    };
+    perm_decide_managed(out, nodes, root, options, has_unattended, unattended, managed, saved, request);
+}
+
+fn perm_decide_wrap(nodes: &Vec<PermPolicyNode>, root: i64, options: &MpOptions, has_unattended: bool, unattended: Vec<PermRule>, managed: &Vec<PermManagedStatement>, saved: &Vec<PermSavedPair>, request: &PermRequest) -> PermDecision {
+    let d: PermDecision = perm_decision_allowed();
+    perm_decide(&d, nodes, root, options, has_unattended, unattended, managed, saved, request);
+    return d;
+}
+
+fn perm_cascade_reaches(answered: &PermRequest, other: &PermRequest) -> bool {
+    let both_scoped: bool = false;
+    let a_scope: Str = perm_lit("");
+    let b_scope: Str = perm_lit("");
+    match answered.scope {
+        Some(a) => {
+            match other.scope {
+                Some(b) => { both_scoped = true; a_scope = a; b_scope = b; },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    if both_scoped {
+        return perm_len(a_scope) > 0 && perm_eq(a_scope, b_scope);
+    };
+    return perm_eq(other.session_id, answered.session_id);
+}
+
+// ---------- pending store ----------
+
+// outcome kind: 0 Pending, 1 Approved, 2 Rejected(msg).
+struct PermPending {
+    request: PermRequest,
+    outcome_kind: i64,
+    outcome_msg: Option<Str>,
+}
+
+struct PermStore {
+    pending: Vec<PermPending>,
+    saved: Vec<PermSavedPair>,
+    nodes: Vec<PermPolicyNode>,
+    root: i64,
+}
+
+fn perm_create_store(nodes: Vec<PermPolicyNode>, root: i64) -> PermStore {
+    return PermStore { pending: Vec::new(), saved: Vec::new(), nodes: nodes, root: root };
+}
+
+struct PermAskResult {
+    ok: bool,
+    effect: i64,
+    error: PermError,
+}
+
+fn perm_store_find(store: &PermStore, request_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(store.pending) {
+        if perm_eq(store.pending[i].request.id, request_id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn perm_pending_fill(dst: &PermPending, src: &PermPending) {
+    perm_request_fill(&dst.request, &src.request);
+    dst.outcome_kind = src.outcome_kind;
+    dst.outcome_msg = src.outcome_msg;
+}
+
+fn perm_store_remove_at(store: &PermStore, idx: i64) {
+    let i: i64 = idx;
+    while i + 1 < len(store.pending) {
+        perm_pending_fill(&store.pending[i], &store.pending[i + 1]);
+        i = i + 1;
+    }
+    if len(store.pending) > 0 {
+        let dropped: PermPending = store.pending.pop().unwrap();
+    };
+}
+
+fn perm_store_remove_id(store: &PermStore, request_id: Str) {
+    let idx: i64 = perm_store_find(store, request_id);
+    if idx >= 0 { perm_store_remove_at(store, idx); };
+}
+
+fn perm_ask_result_defaults() -> PermAskResult {
+    return PermAskResult { ok: false, effect: 2, error: perm_error_declined() };
+}
+
+fn perm_pending_push_raw(store: &PermStore, p: PermPending) {
+    store.pending.push(p);
+}
+
+fn perm_store_push_pending(store: &PermStore, request: &PermRequest) {
+    perm_pending_push_raw(store, PermPending { request: perm_request_defaults(), outcome_kind: 0, outcome_msg: None });
+    perm_request_fill(&store.pending[len(store.pending) - 1].request, request);
+}
+
+fn perm_ask_set_already_exists(out: &PermAskResult, id: Str) {
+    out.ok = false;
+    out.effect = 2;
+    out.error = perm_error_already_exists(id);
+}
+
+fn perm_store_ask_pending(store: &PermStore, decision: &PermDecision, out: &PermAskResult) {
+    if perm_store_find(store, decision.request.id) >= 0 {
+        perm_ask_set_already_exists(out, decision.request.id);
+        return;
+    };
+    perm_store_push_pending(store, &decision.request);
+    out.ok = true;
+    out.effect = 2;
+}
+
+fn perm_store_ask_into(store: &PermStore, request: PermRequest, out: &PermAskResult) {
+    let options: MpOptions = perm_default_options();
+    let empty_rules: Vec<PermRule> = Vec::new();
+    let empty_managed: Vec<PermManagedStatement> = Vec::new();
+    let decision: PermDecision = perm_decision_allowed();
+    perm_decide(&decision, &store.nodes, store.root, &options, false, empty_rules, &empty_managed, &store.saved, &request);
+    if decision.kind == 0 {
+        out.ok = true;
+        out.effect = 0;
+        return;
+    };
+    if decision.kind == 1 {
+        out.ok = true;
+        out.effect = 1;
+        return;
+    };
+    perm_store_ask_pending(store, &decision, out);
+}
+
+fn perm_store_ask(store: &PermStore, request: PermRequest) -> PermAskResult {
+    let out: PermAskResult = perm_ask_result_defaults();
+    perm_store_ask_into(store, request, &out);
+    return out;
+}
+
+fn perm_list_pending(store: &PermStore) -> Vec<PermRequest> {
+    let out: Vec<PermRequest> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.pending) { perm_requests_push(&out, &store.pending[i].request); i = i + 1; }
+    return out;
+}
+
+struct PermUnitResult {
+    ok: bool,
+    error: PermError,
+}
+
+fn perm_unit_result_defaults() -> PermUnitResult {
+    return PermUnitResult { ok: false, error: perm_error_declined() };
+}
+
+fn perm_source_cascade_match(a: Option<PermSource>, b: Option<PermSource>) -> bool {
+    let a_has: bool = false;
+    let b_has: bool = false;
+    let a_msg: Str = perm_lit("");
+    let b_msg: Str = perm_lit("");
+    match a {
+        Some(s) => { a_has = true; a_msg = s.message_id; },
+        None => {}
+    };
+    match b {
+        Some(s) => { b_has = true; b_msg = s.message_id; },
+        None => {}
+    };
+    if a_has && b_has { return perm_eq(a_msg, b_msg); };
+    if !a_has && !b_has { return true; };
+    return false;
+}
+
+fn perm_store_reply_reject(store: &PermStore, existing: &PermRequest, request_id: Str, message: Option<Str>) {
+    let idx: i64 = perm_store_find(store, request_id);
+    if idx >= 0 {
+        store.pending[idx].outcome_kind = 2;
+        store.pending[idx].outcome_msg = message;
+    };
+    perm_store_remove_id(store, request_id);
+    let cascaded: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.pending) {
+        if perm_eq(store.pending[i].request.session_id, existing.session_id)
+            && perm_source_cascade_match(store.pending[i].request.source, existing.source) {
+            cascaded.push(store.pending[i].request.id);
+        };
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(cascaded) {
+        let j: i64 = perm_store_find(store, cascaded[i]);
+        if j >= 0 {
+            store.pending[j].outcome_kind = 2;
+            store.pending[j].outcome_msg = message;
+            perm_store_remove_at(store, j);
+        };
+        i = i + 1;
+    }
+}
+
+fn perm_store_save_always(store: &PermStore, existing: &PermRequest) {
+    match existing.save {
+        Some(resources) => {
+            if !existing.required {
+                let i: i64 = 0;
+                while i < len(resources) {
+                    let known: bool = false;
+                    let j: i64 = 0;
+                    while j < len(store.saved) {
+                        if perm_eq(store.saved[j].action, existing.action) && perm_eq(store.saved[j].resource, resources[i]) {
+                            known = true;
+                        };
+                        j = j + 1;
+                    }
+                    if !known {
+                        store.saved.push(PermSavedPair { action: existing.action, resource: resources[i] });
+                    };
+                    i = i + 1;
+                }
+            };
+        },
+        None => {}
+    };
+}
+
+fn perm_store_cascade_always(store: &PermStore, existing: &PermRequest) {
+    let snapshot: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.pending) { snapshot.push(store.pending[i].request.id); i = i + 1; }
+    i = 0;
+    while i < len(snapshot) {
+        let j: i64 = perm_store_find(store, snapshot[i]);
+        if j >= 0 {
+            let other: PermRequest = perm_request_copy(&store.pending[j].request);
+            if !other.required && perm_cascade_reaches(existing, &other) {
+                let options: MpOptions = perm_default_options();
+                let empty_rules: Vec<PermRule> = Vec::new();
+                let empty_managed: Vec<PermManagedStatement> = Vec::new();
+                let decision: PermDecision = perm_decision_allowed();
+                perm_decide(&decision, &store.nodes, store.root, &options, false, empty_rules, &empty_managed, &store.saved, &other);
+                if decision.kind == 0 {
+                    let k: i64 = perm_store_find(store, snapshot[i]);
+                    if k >= 0 {
+                        store.pending[k].outcome_kind = 1;
+                        perm_store_remove_at(store, k);
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    }
+}
+
+fn perm_store_reply_always(store: &PermStore, existing: &PermRequest, request_id: Str) {
+    perm_store_save_always(store, existing);
+    let live_idx: i64 = perm_store_find(store, request_id);
+    if live_idx >= 0 { store.pending[live_idx].outcome_kind = 1; };
+    perm_store_remove_id(store, request_id);
+    let cascade: bool = false;
+    match existing.save {
+        Some(resources) => { cascade = len(resources) > 0; },
+        None => {}
+    };
+    if cascade {
+        perm_store_cascade_always(store, existing);
+    };
+}
+
+fn perm_store_reply_into(store: &PermStore, request_id: Str, reply: i64, message: Option<Str>, out: &PermUnitResult) {
+    let idx: i64 = perm_store_find(store, request_id);
+    if idx < 0 {
+        out.ok = false;
+        out.error = perm_error_not_found(request_id);
+        return;
+    };
+    let existing: PermRequest = perm_request_copy(&store.pending[idx].request);
+    if reply == 2 {
+        perm_store_reply_reject(store, &existing, request_id, message);
+    } else if reply == 0 {
+        store.pending[idx].outcome_kind = 1;
+        perm_store_remove_id(store, request_id);
+    } else {
+        perm_store_reply_always(store, &existing, request_id);
+    };
+    out.ok = true;
+}
+
+fn perm_store_reply(store: &PermStore, request_id: Str, reply: i64, message: Option<Str>) -> PermUnitResult {
+    let out: PermUnitResult = perm_unit_result_defaults();
+    perm_store_reply_into(store, request_id, reply, message, &out);
+    return out;
+}
+
+// ---------- blocking ask registry ----------
+
+struct PermWaiter {
+    request: PermRequest,
+    seq: i64,
+    has_answer: bool,
+    answer_reply: i64,
+    answer_msg: Option<Str>,
+}
+
+// kind: 0 Asked(request), 1 Replied(session, id, reply).
+struct PermEvent {
+    kind: i64,
+    request: PermRequest,
+    session_id: Str,
+    request_id: Str,
+    reply: i64,
+}
+
+fn perm_event_asked(request: PermRequest) -> PermEvent {
+    return PermEvent { kind: 0, request: request, session_id: perm_lit(""), request_id: perm_lit(""), reply: 0 };
+}
+
+fn perm_event_replied(session_id: Str, request_id: Str, reply: i64) -> PermEvent {
+    return PermEvent { kind: 1, request: perm_request_defaults(), session_id: session_id, request_id: request_id, reply: reply };
+}
+
+// hook_kind: 0 = default no-op hook, 1 = recording hook
+// (events appended for the caller to drain), 2 = raising
+// hook (emit_event swallows it, as in the original).
+struct PermRegistry {
+    waiters: Vec<PermWaiter>,
+    seq: i64,
+    hook_kind: i64,
+    events: Vec<PermEvent>,
+}
+
+fn perm_registry_new() -> PermRegistry {
+    return PermRegistry { waiters: Vec::new(), seq: 0, hook_kind: 0, events: Vec::new() };
+}
+
+fn perm_set_event_hook(reg: &PermRegistry, kind: i64) {
+    reg.hook_kind = kind;
+}
+
+fn perm_event_defaults() -> PermEvent {
+    return PermEvent { kind: 0, request: perm_request_defaults(), session_id: perm_lit(""), request_id: perm_lit(""), reply: 0 };
+}
+
+fn perm_event_fill(dst: &PermEvent, src: &PermEvent) {
+    dst.kind = src.kind;
+    perm_request_fill(&dst.request, &src.request);
+    dst.session_id = src.session_id;
+    dst.request_id = src.request_id;
+    dst.reply = src.reply;
+}
+
+fn perm_event_push_raw(reg: &PermRegistry, ev: PermEvent) {
+    reg.events.push(ev);
+}
+
+fn perm_emit_event(reg: &PermRegistry, event: &PermEvent) {
+    if reg.hook_kind == 1 {
+        perm_event_push_raw(reg, perm_event_defaults());
+        perm_event_fill(&reg.events[len(reg.events) - 1], event);
+    };
+}
+
+fn perm_emit_asked(reg: &PermRegistry, request: &PermRequest) {
+    let ev: PermEvent = perm_event_defaults();
+    ev.kind = 0;
+    perm_request_fill(&ev.request, request);
+    perm_emit_event(reg, &ev);
+}
+
+fn perm_emit_replied(reg: &PermRegistry, session_id: Str, request_id: Str, reply: i64) {
+    let ev: PermEvent = perm_event_defaults();
+    ev.kind = 1;
+    ev.session_id = session_id;
+    ev.request_id = request_id;
+    ev.reply = reply;
+    perm_emit_event(reg, &ev);
+}
+
+fn perm_registry_find(reg: &PermRegistry, request_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(reg.waiters) {
+        if perm_eq(reg.waiters[i].request.id, request_id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn perm_waiter_fill(dst: &PermWaiter, src: &PermWaiter) {
+    perm_request_fill(&dst.request, &src.request);
+    dst.seq = src.seq;
+    dst.has_answer = src.has_answer;
+    dst.answer_reply = src.answer_reply;
+    dst.answer_msg = src.answer_msg;
+}
+
+fn perm_registry_remove_at(reg: &PermRegistry, idx: i64) {
+    let i: i64 = idx;
+    while i + 1 < len(reg.waiters) {
+        perm_waiter_fill(&reg.waiters[i], &reg.waiters[i + 1]);
+        i = i + 1;
+    }
+    if len(reg.waiters) > 0 {
+        let dropped: PermWaiter = reg.waiters.pop().unwrap();
+    };
+}
+
+fn perm_pending_requests(reg: &PermRegistry) -> Vec<PermRequest> {
+    let picked: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(reg.waiters) {
+        if !reg.waiters[i].has_answer { picked.push(i); };
+        i = i + 1;
+    }
+    // Insertion sort of indices by seq (seqs are distinct).
+    i = 1;
+    while i < len(picked) {
+        let j: i64 = i;
+        while j > 0 && reg.waiters[picked[j - 1]].seq > reg.waiters[picked[j]].seq {
+            let tmp: i64 = picked[j - 1];
+            picked[j - 1] = picked[j];
+            picked[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    let out: Vec<PermRequest> = Vec::new();
+    i = 0;
+    while i < len(picked) { perm_requests_push(&out, &reg.waiters[picked[i]].request); i = i + 1; }
+    return out;
+}
+
+fn perm_find_pending(reg: &PermRegistry, request_id: Str) -> Option<PermRequest> {
+    let idx: i64 = perm_registry_find(reg, request_id);
+    if idx < 0 { return None; };
+    if reg.waiters[idx].has_answer { return None; };
+    return Some(reg.waiters[idx].request);
+}
+
+fn perm_waiter_push_raw(reg: &PermRegistry, w: PermWaiter) {
+    reg.waiters.push(w);
+}
+
+fn perm_registry_push_waiter(reg: &PermRegistry, request: &PermRequest) {
+    perm_waiter_push_raw(reg, PermWaiter { request: perm_request_defaults(), seq: reg.seq, has_answer: false, answer_reply: 0, answer_msg: None });
+    perm_request_fill(&reg.waiters[len(reg.waiters) - 1].request, request);
+}
+
+fn perm_register_pending(reg: &PermRegistry, request: PermRequest) -> bool {
+    if perm_registry_find(reg, request.id) >= 0 { return false; };
+    reg.seq = reg.seq + 1;
+    perm_emit_asked(reg, &request);
+    perm_registry_push_waiter(reg, &request);
+    return true;
+}
+
+fn perm_remove_pending(reg: &PermRegistry, request_id: Str) {
+    let idx: i64 = perm_registry_find(reg, request_id);
+    if idx >= 0 { perm_registry_remove_at(reg, idx); };
+}
+
+fn perm_for_session(reg: &PermRegistry, session_id: Str) -> Vec<PermRequest> {
+    let pending: Vec<PermRequest> = perm_pending_requests(reg);
+    let out: Vec<PermRequest> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pending) {
+        if perm_eq(pending[i].session_id, session_id) { perm_requests_push(&out, &pending[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn perm_reject_session(reg: &PermRegistry, session_id: Str) {
+    let i: i64 = 0;
+    while i < len(reg.waiters) {
+        if perm_eq(reg.waiters[i].request.session_id, session_id) {
+            if !reg.waiters[i].has_answer {
+                reg.waiters[i].has_answer = true;
+                reg.waiters[i].answer_reply = 2;
+                reg.waiters[i].answer_msg = None;
+            };
+            perm_registry_remove_at(reg, i);
+        } else {
+            i = i + 1;
+        };
+    }
+}
+
+fn perm_always_cascade_match(answered: &PermRequest, other: &PermRequest, save: &Vec<Str>) -> bool {
+    let options: MpOptions = perm_default_options();
+    let i: i64 = 0;
+    while i < len(other.resources) {
+        let resource: Str = other.resources[i];
+        let ignore_case: bool = perm_ignores_case(&options, other.action, Some(resource));
+        let matched: bool = false;
+        let j: i64 = 0;
+        while j < len(save) {
+            if perm_wildcard_match(ignore_case, resource, save[j]) { matched = true; };
+            j = j + 1;
+        }
+        if !matched { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn perm_answered_prepend(answered: &Vec<i64>, idx: i64) {
+    answered.push(idx);
+    let i: i64 = len(answered) - 1;
+    while i > 0 {
+        answered[i] = answered[i - 1];
+        i = i - 1;
+    }
+    answered[0] = idx;
+}
+
+fn perm_resolve_pending(reg: &PermRegistry, request_id: Str, reply: i64, message: Option<Str>) -> bool {
+    let idx: i64 = perm_registry_find(reg, request_id);
+    if idx < 0 { return false; };
+    if reg.waiters[idx].has_answer { return false; };
+    let answered_request: PermRequest = reg.waiters[idx].request;
+    reg.waiters[idx].has_answer = true;
+    reg.waiters[idx].answer_reply = reply;
+    reg.waiters[idx].answer_msg = message;
+    let answered: Vec<i64> = Vec::new();
+    answered.push(idx);
+    if reply == 1 && !answered_request.required {
+        match answered_request.save {
+            Some(save) => {
+                if len(save) > 0 {
+                    let i: i64 = 0;
+                    while i < len(reg.waiters) {
+                        if !reg.waiters[i].has_answer && !reg.waiters[i].request.required
+                            && perm_cascade_reaches(&answered_request, &reg.waiters[i].request)
+                            && perm_eq(reg.waiters[i].request.action, answered_request.action)
+                            && perm_always_cascade_match(&answered_request, &reg.waiters[i].request, &save) {
+                            reg.waiters[i].has_answer = true;
+                            reg.waiters[i].answer_reply = 1;
+                            reg.waiters[i].answer_msg = message;
+                            perm_answered_prepend(&answered, i);
+                        };
+                        i = i + 1;
+                    }
+                };
+            },
+            None => {}
+        };
+    };
+    if reply == 2 {
+        let i: i64 = 0;
+        while i < len(reg.waiters) {
+            if perm_eq(reg.waiters[i].request.session_id, answered_request.session_id)
+                && perm_source_cascade_match(reg.waiters[i].request.source, answered_request.source)
+                && !reg.waiters[i].has_answer {
+                reg.waiters[i].has_answer = true;
+                reg.waiters[i].answer_reply = 2;
+                reg.waiters[i].answer_msg = message;
+                perm_answered_prepend(&answered, i);
+            };
+            i = i + 1;
+        }
+    };
+    let i: i64 = 0;
+    while i < len(answered) {
+        let w: i64 = answered[i];
+        if reg.waiters[w].has_answer {
+            perm_emit_replied(reg, reg.waiters[w].request.session_id, reg.waiters[w].request.id, reg.waiters[w].answer_reply);
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+struct PermWaitResult {
+    answered: bool,
+    reply: i64,
+    msg: Option<Str>,
+}
+
+// wait_reply, modeled (TODO(G243)): registers the ask when
+// fresh (emitting Asked), then returns the answer when one
+// is present (removing the waiter, as the original does
+// after waking); answered=false models the blocked wait.
+fn perm_wait_reply(reg: &PermRegistry, request: PermRequest) -> PermWaitResult {
+    let idx: i64 = perm_registry_find(reg, request.id);
+    if idx < 0 {
+        reg.seq = reg.seq + 1;
+        perm_emit_asked(reg, &request);
+        perm_registry_push_waiter(reg, &request);
+        return PermWaitResult { answered: false, reply: 0, msg: None };
+    };
+    if !reg.waiters[idx].has_answer {
+        return PermWaitResult { answered: false, reply: 0, msg: None };
+    };
+    let result: PermWaitResult = PermWaitResult {
+        answered: true,
+        reply: reg.waiters[idx].answer_reply,
+        msg: reg.waiters[idx].answer_msg,
+    };
+    perm_registry_remove_at(reg, idx);
+    return result;
+}

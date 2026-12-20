@@ -1,0 +1,2127 @@
+@import "../src/permission.sla";
+
+fn l(s: string) -> Str { return str_from_string(s); }
+fn n_str(n: i64) -> Str { return str_from_string(format("{}", n)); }
+fn b_str(b: bool) -> Str { if b { return l("true"); }; return l("false"); }
+fn cat2(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+fn cat4(a: Str, b: Str, c: Str, d: Str) -> Str { return str_cat(str_cat(str_cat(a, b), c), d); }
+fn cat5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Str { return str_cat(str_cat(str_cat(str_cat(a, b), c), d), e); }
+
+fn esc(s: Str) -> Str {
+    let clean: bool = true;
+    let ci: i64 = 0;
+    while ci < perm_len(s) {
+        let c: i64 = perm_byte(s, ci);
+        if c < 32 || c >= 127 || c == 92 { clean = false; };
+        ci = ci + 1;
+    }
+    if clean { return s; };
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < perm_len(s) {
+        let c: i64 = perm_byte(s, i);
+        if c == 10 { out.push(92 as u8); out.push(110 as u8); }
+        else if c == 13 { out.push(92 as u8); out.push(114 as u8); }
+        else if c == 9 { out.push(92 as u8); out.push(116 as u8); }
+        else if c == 92 { out.push(92 as u8); out.push(92 as u8); }
+        else if c >= 32 && c < 127 { out.push(c as u8); }
+        else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            let hi: i64 = c / 16;
+            let lo: i64 = c % 16;
+            out.push((if hi < 10 { 48 + hi } else { 87 + hi }) as u8);
+            out.push((if lo < 10 { 48 + lo } else { 87 + lo }) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn out_line(s: Str) { str_println(s); }
+
+fn hex16(v: u64) -> Str {
+    let digits: Str = l("0123456789abcdef");
+    let out: Str = l("");
+    let i: i64 = 15;
+    while i >= 0 {
+        let nib: i64 = ((v >> ((i * 4) as u64)) & 15) as i64;
+        out = cat2(out, perm_sub(digits, nib, 1));
+        i = i - 1;
+    }
+    return out;
+}
+
+fn show_strs(tag: Str, items: &Vec<Str>) {
+    out_line(cat3(tag, l("|"), n_str(len(items))));
+    let i: i64 = 0;
+    while i < len(items) {
+        out_line(cat5(cat3(tag, l("."), n_str(i)), l("|"), n_str(perm_len(items[i])), l("|"), esc(items[i])));
+        i = i + 1;
+    }
+}
+
+fn rule_show(r: &PermRule) -> Str {
+    return cat5(esc(r.action), l("|"), esc(r.resource), l("|"), perm_effect_to_string(r.effect));
+}
+
+fn show_rules(tag: Str, rules: &Vec<PermRule>) {
+    out_line(cat3(tag, l("|"), n_str(len(rules))));
+    let i: i64 = 0;
+    while i < len(rules) {
+        out_line(cat4(cat3(tag, l("."), n_str(i)), l("|"), rule_show(&rules[i]), l("")));
+        i = i + 1;
+    }
+}
+
+fn json_msg_show_items(items: &Vec<Json>) -> Str {
+    let out: Str = l("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = cat2(out, l(",")); };
+        out = cat2(out, json_msg_show(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn json_msg_show_fields(fields: &Vec<JsonField>) -> Str {
+    let out: Str = l("");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = cat2(out, l(",")); };
+        out = cat4(out, esc(fields[i].key), l("="), json_msg_show(&fields[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn json_msg_show(j: &Json) -> Str {
+    return match j {
+        Json::Null => { l("null") },
+        Json::Bool(b) => { b_str(b) },
+        Json::Int(v) => { cat2(l("int:"), n_str(v)) },
+        Json::Float(bits) => { cat2(l("float:"), hex16(bits)) },
+        Json::Text(t) => { cat2(l("str:"), esc(t)) },
+        Json::Arr(items) => { cat3(l("arr["), json_msg_show_items(&items), l("]")) },
+        Json::Obj(fields) => { cat3(l("obj{"), json_msg_show_fields(&fields), l("}")) }
+    };
+}
+
+fn jsont_show_items(items: &Vec<JsonT>) -> Str {
+    let out: Str = l("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = cat2(out, l(",")); };
+        out = cat2(out, jsont_show(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jsont_show_fields(fields: &Vec<JsonTField>) -> Str {
+    let out: Str = l("");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = cat2(out, l(",")); };
+        out = cat4(out, esc(fields[i].key), l("="), jsont_show(&fields[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jsont_show(j: &JsonT) -> Str {
+    return match j {
+        JsonT::JNull => { l("null") },
+        JsonT::JBool(b) => { b_str(b) },
+        JsonT::JNumber(n) => { cat2(l("num:"), esc(n)) },
+        JsonT::JString(s) => { cat2(l("str:"), esc(s)) },
+        JsonT::JArray(items) => { cat3(l("arr["), jsont_show_items(&items), l("]")) },
+        JsonT::JObject(fields) => { cat3(l("obj{"), jsont_show_fields(&fields), l("}")) }
+    };
+}
+
+fn opt_str_show(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { l("none") }
+    };
+}
+
+fn show_request_a(tag: Str, r: &PermRequest) {
+    out_line(cat3(tag, l("|id|"), esc(r.id)));
+    out_line(cat3(tag, l("|session|"), esc(r.session_id)));
+    out_line(cat3(tag, l("|action|"), esc(r.action)));
+    show_strs(cat2(tag, l("|resources")), &r.resources);
+    match r.save {
+        Some(items) => { show_strs(cat2(tag, l("|save")), &items); },
+        None => { out_line(cat2(tag, l("|save|none"))); }
+    };
+    match r.source {
+        Some(s) => { out_line(cat5(tag, l("|source|"), esc(s.message_id), l("|"), esc(s.id))); },
+        None => { out_line(cat2(tag, l("|source|none"))); }
+    };
+    out_line(cat3(tag, l("|message|"), opt_str_show(r.message)));
+    out_line(cat3(tag, l("|required|"), b_str(r.required)));
+}
+
+fn show_request_b(tag: Str, r: &PermRequest) {
+    out_line(cat3(cat2(tag, l("|metadata")), l("|"), n_str(len(r.metadata))));
+    let i: i64 = 0;
+    while i < len(r.metadata) {
+        out_line(cat5(cat4(tag, l("|meta."), n_str(i), l("|")), esc(r.metadata[i].key), l("|"), esc(r.metadata[i].value), l("")));
+        i = i + 1;
+    }
+    match perm_req_metadata_json(r) {
+        Some(fields) => {
+            out_line(cat4(tag, l("|metadata_json|obj{"), json_msg_show_fields(&fields), l("}")));
+        },
+        None => { out_line(cat2(tag, l("|metadata_json|none"))); }
+    };
+    out_line(cat3(tag, l("|tool_name|"), opt_str_show(r.tool_name)));
+    match perm_req_tool_input(r) {
+        Some(j) => { out_line(cat3(tag, l("|tool_input|"), json_msg_show(&j))); },
+        None => { out_line(cat2(tag, l("|tool_input|none"))); }
+    };
+    out_line(cat3(tag, l("|scope|"), opt_str_show(r.scope)));
+    match perm_req_files(r) {
+        Some(j) => { out_line(cat3(tag, l("|files|"), json_msg_show(&j))); },
+        None => { out_line(cat2(tag, l("|files|none"))); }
+    };
+}
+
+fn show_request(tag: Str, r: &PermRequest) {
+    show_request_a(tag, r);
+    show_request_b(tag, r);
+}
+
+fn show_blocked(tag: Str, b: &PermBlocked) {
+    show_rules(cat2(tag, l("|rules")), &b.rules);
+    out_line(cat3(tag, l("|permission|"), esc(b.permission)));
+    show_strs(cat2(tag, l("|resources")), &b.resources);
+    out_line(cat3(tag, l("|reason|"), opt_str_show(b.reason)));
+    out_line(cat3(tag, l("|message|"), esc(perm_blocked_message(b))));
+}
+
+fn show_decision(tag: Str, d: &PermDecision) {
+    if d.kind == 0 { out_line(cat2(tag, l("|allowed"))); return; };
+    if d.kind == 1 {
+        out_line(cat2(tag, l("|denied")));
+        show_blocked(tag, &d.blocked);
+        return;
+    };
+    out_line(cat2(tag, l("|asking")));
+    show_request(tag, &d.request);
+}
+
+fn effects_show(effects: &Vec<i64>) -> Str {
+    let out: Str = l("");
+    let i: i64 = 0;
+    while i < len(effects) {
+        if i > 0 { out = cat2(out, l(",")); };
+        out = cat2(out, perm_effect_to_string(effects[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pr(a: string, r: string, e: i64) -> PermRule { return perm_rule(l(a), l(r), e); }
+
+fn byte_cat(b: i64, s: Str) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(b as u8);
+    let i: i64 = 0;
+    while i < perm_len(s) { v.push(perm_byte(s, i) as u8); i = i + 1; }
+    return str_from_vec(v);
+}
+
+fn cat_byte(s: Str, b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < perm_len(s) { v.push(perm_byte(s, i) as u8); i = i + 1; }
+    v.push(b as u8);
+    return str_from_vec(v);
+}
+
+fn bs1(a: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8);
+    return str_from_vec(v);
+}
+
+fn bs2(a: i64, b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8); v.push(b as u8);
+    return str_from_vec(v);
+}
+
+fn bs3(a: i64, b: i64, c: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8); v.push(b as u8); v.push(c as u8);
+    return str_from_vec(v);
+}
+
+fn bs4(a: i64, b: i64, c: i64, d: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8); v.push(b as u8); v.push(c as u8); v.push(d as u8);
+    return str_from_vec(v);
+}
+
+fn s_e9() -> Str { return bs2(195, 169); }
+fn s_emoji() -> Str { return bs4(240, 159, 152, 128); }
+fn s_euro() -> Str { return bs3(226, 130, 172); }
+
+// Request construction into an out slot (scalar params only,
+// so section functions stay under the instruction limit).
+fn req_into(out: &PermRequest, id: string, session: string, action: string, res_n: i64, res1: string, res2: string) {
+    out.id = l(id);
+    out.session_id = l(session);
+    out.action = l(action);
+    while len(out.resources) > 0 { let dropped: Str = out.resources.pop().unwrap(); }
+    if res_n >= 1 { out.resources.push(l(res1)); };
+    if res_n >= 2 { out.resources.push(l(res2)); };
+}
+
+fn req_save(out: &PermRequest, kind: i64, s1: string, s2: string) {
+    if kind == 0 { out.save = None; return; };
+    let v: Vec<Str> = Vec::new();
+    if kind == 1 { v.push(l(s1)); };
+    if kind == 2 { v.push(l(s1)); v.push(l(s2)); };
+    out.save = Some(v);
+}
+
+fn req_source(out: &PermRequest, msg: string, cid: string) {
+    let m: Str = l(msg);
+    if perm_len(m) == 0 { out.source = None; return; };
+    out.source = Some(PermSource { message_id: m, id: l(cid) });
+}
+
+fn req_scope(out: &PermRequest, scope: string) {
+    let s: Str = l(scope);
+    if perm_len(s) == 0 { out.scope = None; return; };
+    out.scope = Some(s);
+}
+
+fn req_msg(out: &PermRequest, has: bool, msg: string) {
+    if has { out.message = Some(l(msg)); } else { out.message = None; };
+}
+
+fn req_meta(out: &PermRequest, has: bool, k: string, v: string) {
+    while len(out.metadata) > 0 { let dropped: PermMetaPair = out.metadata.pop().unwrap(); }
+    if has { out.metadata.push(PermMetaPair { key: l(k), value: l(v) }); };
+}
+
+fn options_into(out: &MpOptions, kind: i64) {
+    if kind == 1 { out.case_insensitive = Some(true); out.machine_rules = None; return; };
+    if kind == 2 { out.case_insensitive = Some(false); out.machine_rules = None; return; };
+    if kind == 3 {
+        out.case_insensitive = None;
+        let rules: Vec<MpMachineRule> = Vec::new();
+        rules.push(MpMachineRule { prefix: l("buildbox"), value: Some(true) });
+        rules.push(MpMachineRule { prefix: l("quietbox"), value: Some(false) });
+        rules.push(MpMachineRule { prefix: l("nullbox"), value: None });
+        out.machine_rules = Some(rules);
+        return;
+    };
+    out.case_insensitive = None;
+    out.machine_rules = None;
+}
+
+fn stmt(a: string, r: string, e: string, m: string) -> PermManagedStatement {
+    return perm_managed_statement(l(a), l(r), l(e), l(m));
+}
+
+fn managed_into(out: &Vec<PermManagedStatement>, kind: i64) {
+    if kind == 1 {
+        out.push(stmt("tool.use", "shell:rm *", "deny", "no rm"));
+        out.push(stmt("tool.use", "read:*", "allow", ""));
+        out.push(stmt("tool.use", "read:/secret/*", "deny", "secret"));
+        out.push(stmt("experimental.tool.auto", "edit:*", "deny", ""));
+        out.push(stmt("experimental.permission.save", "read:/tmp/*", "deny", ""));
+        return;
+    };
+    if kind == 2 {
+        out.push(stmt("tool.use", "shell:*", "deny", "no shell"));
+        return;
+    };
+    if kind == 3 {
+        out.push(stmt("experimental.tool.auto", "*", "deny", ""));
+        return;
+    };
+    if kind == 4 {
+        out.push(stmt("tool.use", "shell:*", "allow", ""));
+        out.push(stmt("tool.use", "shell:rm *", "deny", "no rm"));
+        return;
+    };
+    if kind == 5 {
+        out.push(stmt("tool.use", "read:/X/.ENV", "deny", "case"));
+        return;
+    };
+}
+
+// ---------- sections ----------
+
+fn sec_effect() {
+    out_line(cat2(l("effect|"), perm_effect_to_string(0)));
+    out_line(cat2(l("effect|"), perm_effect_to_string(1)));
+    out_line(cat2(l("effect|"), perm_effect_to_string(2)));
+    effect_of_case("allow"); effect_of_case("deny"); effect_of_case("ask");
+    effect_of_case("Allow"); effect_of_case("ALLOW"); effect_of_case("");
+    effect_of_case("allows"); effect_of_case(" ask"); effect_of_case("ask ");
+    out_line(cat2(l("reply|"), perm_reply_to_string(0)));
+    out_line(cat2(l("reply|"), perm_reply_to_string(1)));
+    out_line(cat2(l("reply|"), perm_reply_to_string(2)));
+}
+
+fn effect_of_case(s: string) {
+    let ss: Str = l(s);
+    let shown: Str = match perm_effect_of_string(ss) {
+        Some(e) => { perm_effect_to_string(e) },
+        None => { l("none") }
+    };
+    out_line(cat4(l("effect_of|"), esc(ss), l("|"), shown));
+}
+
+fn id_case(tag: string, gen: &PermIdGen, descending: bool, now_ms: i64, random14: string) {
+    out_line(cat3(l(tag), l("|"), perm_identifier_create(gen, descending, now_ms, l(random14))));
+}
+
+fn sec_id() {
+    let gen: PermIdGen = perm_id_gen_new();
+    id_case("id1", &gen, false, 1700000000000, "Ab3dEf7hIjKlMn");
+    id_case("id2", &gen, false, 1700000000000, "00000000000000");
+    id_case("id3", &gen, false, 1700000000001, "zzzzzzzzzzzzzz");
+    id_case("id4", &gen, true, 1700000000001, "ABCDEFGHIJKLMN");
+    id_case("id5", &gen, true, 0, "0123456789abcd");
+    id_case("id6", &gen, false, 0, "0123456789abcd");
+    gen.last_timestamp = 0;
+    gen.counter = 4094;
+    id_case("id7", &gen, false, 0, "aaaaaaaaaaaaaa");
+    id_case("id8", &gen, false, 0, "aaaaaaaaaaaaaa");
+    id_case("id9", &gen, false, 0, "aaaaaaaaaaaaaa");
+    let gen2: PermIdGen = perm_id_gen_new();
+    let real_id: Str = perm_create_id(&gen2, 1700000000000, l("Ab3dEf7hIjKlMn"));
+    let charset_ok: bool = true;
+    let i: i64 = 4;
+    while i < perm_len(real_id) {
+        let c: i64 = perm_byte(real_id, i);
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 90) || (c >= 103 && c <= 122)) {
+            charset_ok = false;
+        };
+        i = i + 1;
+    }
+    out_line(cat5(l("idshape|"), perm_sub(real_id, 0, 4), l("|"), n_str(perm_len(real_id)), cat2(l("|"), b_str(charset_ok))));
+}
+
+fn sec_req1() {
+    let gen: PermIdGen = perm_id_gen_new();
+    let gen_id: Str = perm_create_id(&gen, 1700000000000, l("Ab3dEf7hIjKlMn"));
+    let r1: PermRequest = perm_request_defaults();
+    r1.id = gen_id;
+    r1.session_id = l("ses_1");
+    r1.action = l("read");
+    r1.resources.push(l("/a"));
+    r1.resources.push(l("/b"));
+    show_request(l("req1"), &r1);
+}
+
+fn sec_req2_a(r2: &PermRequest) {
+    req_into(r2, "per_x", "ses_2", "webfetch", 1, "https://x.test/a", "");
+    req_save(r2, 1, "/a/*", "");
+    req_source(r2, "msg_1", "call_1");
+    req_msg(r2, true, "need it");
+    req_scope(r2, "prj_1");
+    r2.required = true;
+    r2.metadata.push(PermMetaPair { key: l("k1"), value: l("v1") });
+    r2.metadata.push(PermMetaPair { key: l("timeout"), value: l("30") });
+    let mj: Vec<JsonField> = Vec::new();
+    mj.push(JsonField { key: l("n"), value: Json::Int(3) });
+    mj.push(JsonField { key: l("b"), value: Json::Bool(true) });
+    perm_req_set_metadata_json(r2, Some(mj));
+}
+
+fn sec_req2_b(r2: &PermRequest) {
+    r2.tool_name = Some(l("read"));
+    let ti_fields: Vec<JsonField> = Vec::new();
+    ti_fields.push(JsonField { key: l("path"), value: Json::Text(l("/a")) });
+    perm_req_set_tool_input(r2, Some(Json::Obj(ti_fields)));
+    let f_fields: Vec<JsonField> = Vec::new();
+    f_fields.push(JsonField { key: l("path"), value: Json::Text(l("/a")) });
+    let f_items: Vec<Json> = Vec::new();
+    f_items.push(Json::Obj(f_fields));
+    perm_req_set_files(r2, Some(Json::Arr(f_items)));
+}
+
+fn sec_req2() {
+    let r2: PermRequest = perm_request_defaults();
+    sec_req2_a(&r2);
+    sec_req2_b(&r2);
+    show_request(l("req2"), &r2);
+}
+
+fn g6_case(idx: i64, bits: u64) {
+    let f: f64 = f64_from_bits(bits);
+    let jf: Json = Json::Float(bits);
+    let j: JsonT = perm_json_of_message(&jf);
+    out_line(cat5(cat2(l("g6."), n_str(idx)), l("|"), perm_g6(f), l("|"), jsont_show(&j)));
+}
+
+fn sec_g6() {
+    g6_case(0, 0); g6_case(1, 9223372036854775808); g6_case(2, 4607182418800017408);
+    g6_case(3, 13830554455654793216); g6_case(4, 4611686018427387904); g6_case(5, 4591870180066957722);
+    g6_case(6, 4614256656552045848); g6_case(7, 9218868437227405312); g6_case(8, 18442240474082181120);
+    g6_case(9, 9221120237041090560); g6_case(10, 1); g6_case(11, 4503599627370495);
+    g6_case(12, 4503599627370496); g6_case(13, 9218868437227405311); g6_case(14, 4845873199050653696);
+    g6_case(15, 4950912855330343670); g6_case(16, 4487126258331716666); g6_case(17, 4636737291354636288);
+    g6_case(18, 4681608360884174848); g6_case(19, 4696837142389719040); g6_case(20, 4562254508917369340);
+    g6_case(21, 4806429608110282069); g6_case(22, 4609659398595071181); g6_case(23, 4841369599423283200);
+    g6_case(24, 4741671816366391296); g6_case(25, 4427486594234968593); g6_case(26, 6485183463413514240);
+    g6_case(27, 4503599627370497);
+}
+
+fn g6d_case(idx: i64, f: f64) {
+    out_line(cat3(cat2(l("g6d."), n_str(idx)), l("|"), perm_g6(f)));
+}
+
+fn sec_g6d() {
+    g6d_case(0, 1234565.0); g6d_case(1, 1234575.0); g6d_case(2, 1234564.0); g6d_case(3, 1234566.0);
+    g6d_case(4, 999999.5); g6d_case(5, 999999.4); g6d_case(6, 0.0001); g6d_case(7, 0.00001);
+    g6d_case(8, 0.000123456); g6d_case(9, 0.0000123456); g6d_case(10, 100000.0); g6d_case(11, 1000000.0);
+    g6d_case(12, 999999.0); g6d_case(13, 10000000.0); g6d_case(14, 1.5); g6d_case(15, 2.5);
+    g6d_case(16, 0.125); g6d_case(17, 123.456); g6d_case(18, 1234.5678); g6d_case(19, 1e20);
+    g6d_case(20, 1e21); g6d_case(21, 1e-7); g6d_case(22, 5e-324); g6d_case(23, 2.5e-324);
+    g6d_case(24, 4503599627370496.0); g6d_case(25, 9007199254740992.0); g6d_case(26, 0.1);
+    g6d_case(27, 0.2); g6d_case(28, 0.3); g6d_case(29, 0.7); g6d_case(30, 3.14159265358979);
+    g6d_case(31, 2.2250738585072014e-308);
+}
+
+fn jm_case(tag: string, j: Json) {
+    let jt: JsonT = perm_json_of_message(&j);
+    out_line(cat3(l(tag), l("|"), jsont_show(&jt)));
+}
+
+fn deep_json(n: i64) -> Json {
+    if n == 0 { return Json::Int(0); };
+    let items: Vec<Json> = Vec::new();
+    items.push(deep_json(n - 1));
+    return Json::Arr(items);
+}
+
+fn jm8() {
+    let a8: Vec<Json> = Vec::new();
+    a8.push(Json::Int(1)); a8.push(Json::Text(l("x")));
+    let empty_arr: Vec<Json> = Vec::new();
+    a8.push(Json::Arr(empty_arr));
+    jm_case("jm8", Json::Arr(a8));
+}
+
+fn jm9() {
+    let f9: Vec<JsonField> = Vec::new();
+    f9.push(JsonField { key: l("a"), value: Json::Int(1) });
+    f9.push(JsonField { key: l("a"), value: Json::Int(2) });
+    let empty_obj: Vec<JsonField> = Vec::new();
+    f9.push(JsonField { key: l("b"), value: Json::Obj(empty_obj) });
+    jm_case("jm9", Json::Obj(f9));
+}
+
+fn jm10() {
+    let inner: Vec<Json> = Vec::new();
+    inner.push(json_float(0.5)); inner.push(Json::Null);
+    let f10: Vec<JsonField> = Vec::new();
+    f10.push(JsonField { key: l("k"), value: Json::Arr(inner) });
+    let a10: Vec<Json> = Vec::new();
+    a10.push(Json::Obj(f10));
+    jm_case("jm10", Json::Arr(a10));
+}
+
+fn sec_jm() {
+    jm_case("jm1", Json::Null);
+    jm_case("jm2", Json::Bool(true));
+    jm_case("jm3", Json::Int(0));
+    jm_case("jm4", Json::Int(4611686018427387903));
+    jm_case("jm5", Json::Int(0 - 4611686018427387904));
+    jm_case("jm6", Json::Int(0 - 42));
+    let weird: Str = cat_byte(cat_byte(cat_byte(l("hi"), 10), 9), 1);
+    jm_case("jm7", Json::Text(cat_byte(weird, 255)));
+    jm8();
+    jm9();
+    jm10();
+    jm_case("jm11", deep_json(30));
+}
+
+fn mj_case(tag: string, r: &PermRequest) {
+    let tt: Str = l(tag);
+    let fields: Vec<JsonTField> = perm_metadata_json_of_request(r);
+    let obj: JsonT = JsonT::JObject(fields);
+    out_line(cat3(tt, l("|fields|"), jsont_show(&obj)));
+    match perm_metadata_json(r) {
+        Some(j) => { out_line(cat3(tt, l("|json|"), jsont_show(&j))); },
+        None => { out_line(cat2(tt, l("|json|none"))); }
+    };
+}
+
+fn mj1() {
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, "p1", "s", "read", 1, "/a", "");
+    mj_case("mj1", &r);
+}
+
+fn mj2() {
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, "p2", "s", "read", 1, "/a", "");
+    r.metadata.push(PermMetaPair { key: l("a"), value: l("1") });
+    r.metadata.push(PermMetaPair { key: l("b"), value: l("two") });
+    mj_case("mj2", &r);
+}
+
+fn mj3_meta_a(r: &PermRequest) {
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("30") });
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("30.5") });
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("abc") });
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("0x10") });
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("inf") });
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("1_000") });
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l(" 5") });
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("5 ") });
+}
+
+fn mj3_meta_b(r: &PermRequest) {
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("nan(9)") });
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("1e3") });
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l(".5") });
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("5.") });
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("+7") });
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("-0") });
+    r.metadata.push(PermMetaPair { key: l("other"), value: l("9") });
+}
+
+fn mj3() {
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, "p3", "s", "webfetch", 1, "https://x", "");
+    mj3_meta_a(&r);
+    mj3_meta_b(&r);
+    mj_case("mj3", &r);
+}
+
+fn mj4() {
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, "p4", "s", "shell", 1, "ls", "");
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("30") });
+    mj_case("mj4", &r);
+}
+
+fn mj5() {
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, "p5", "s", "webfetch", 1, "https://x", "");
+    r.metadata.push(PermMetaPair { key: l("timeout"), value: l("30") });
+    let mj: Vec<JsonField> = Vec::new();
+    mj.push(JsonField { key: l("timeout"), value: Json::Int(30) });
+    mj.push(JsonField { key: l("flag"), value: Json::Bool(false) });
+    perm_req_set_metadata_json(&r, Some(mj));
+    mj_case("mj5", &r);
+}
+
+fn mj6() {
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, "p6", "s", "edit", 1, "/a", "");
+    r.metadata.push(PermMetaPair { key: l("a"), value: l("1") });
+    let ff: Vec<JsonField> = Vec::new();
+    ff.push(JsonField { key: l("path"), value: Json::Text(l("/a")) });
+    let items: Vec<Json> = Vec::new();
+    items.push(Json::Obj(ff));
+    perm_req_set_files(&r, Some(Json::Arr(items)));
+    mj_case("mj6", &r);
+}
+
+fn mj7() {
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, "p7", "s", "edit", 1, "/a", "");
+    perm_req_set_files(&r, Some(Json::Null));
+    mj_case("mj7", &r);
+}
+
+fn mj8() {
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, "p8", "s", "glob", 1, "*", "");
+    let empty_mj: Vec<JsonField> = Vec::new();
+    perm_req_set_metadata_json(&r, Some(empty_mj));
+    let empty_f: Vec<Json> = Vec::new();
+    perm_req_set_files(&r, Some(Json::Arr(empty_f)));
+    mj_case("mj8", &r);
+}
+
+fn sec_mj() {
+    mj1(); mj2(); mj3(); mj4(); mj5(); mj6(); mj7(); mj8();
+}
+
+fn fos_case_str(idx: i64, s: Str) {
+    let shown: Str = match perm_float_parse(s) {
+        Some(b) => { hex16(b) },
+        None => { l("none") }
+    };
+    out_line(cat5(cat2(l("fos."), n_str(idx)), l("|"), esc(s), l("|"), shown));
+}
+
+fn fos_case(idx: i64, s: string) {
+    fos_case_str(idx, l(s));
+}
+
+fn sec_fos_a() {
+    fos_case(0, "0"); fos_case(1, "0.0"); fos_case(2, "1"); fos_case(3, "1.");
+    fos_case(4, ".5"); fos_case(5, "."); fos_case(6, "1e3"); fos_case(7, "1E3");
+    fos_case(8, "1e+3"); fos_case(9, "1e-3"); fos_case(10, "1e"); fos_case(11, "e3");
+    fos_case(12, "+1.5"); fos_case(13, "-1.5"); fos_case(14, " 1.5"); fos_case(15, "1.5 ");
+    fos_case(16, "1_000"); fos_case(17, "_1"); fos_case(18, "1_"); fos_case(19, "1__0");
+    fos_case(20, "1.5_5"); fos_case(21, "1e1_0"); fos_case(22, "0x10"); fos_case(23, "0x1p3");
+    fos_case(24, "0x1.8p1"); fos_case(25, "0x1.8"); fos_case(26, "0x"); fos_case(27, "0xg");
+    fos_case(28, "0X1P-2"); fos_case(29, "0x1p"); fos_case(30, "0x1.8p"); fos_case(31, "inf");
+    fos_case(32, "INF"); fos_case(33, "Infinity"); fos_case(34, "infinity"); fos_case(35, "infi");
+    fos_case(36, "nan"); fos_case(37, "NaN"); fos_case(38, "NAN"); fos_case(39, "nan(foo)");
+    fos_case(40, "nan()"); fos_case(41, "-inf"); fos_case(42, "+nan"); fos_case(43, "-nan");
+    fos_case(44, "1e9999"); fos_case(45, "1e-9999"); fos_case(46, "0b101"); fos_case(47, "0o17");
+    fos_case(48, "00.5"); fos_case(49, "1,5"); fos_case(50, ""); fos_case(51, "abc");
+    fos_case(52, "1a"); fos_case(53, "--1"); fos_case(54, "+-1"); fos_case(55, "1.5e3x");
+    fos_case(56, "0x1_0p1"); fos_case(57, "1_p3"); fos_case(58, "0x1p1_0"); fos_case(59, "5.");
+}
+
+fn sec_fos_b() {
+    fos_case(60, ".e3"); fos_case(61, "1.e3"); fos_case(62, "1.e"); fos_case(63, "0x.p1");
+    fos_case(64, "0x1p+"); fos_case(65, "infinit"); fos_case(66, "na"); fos_case(67, "nana");
+    fos_case(68, "1_000.000_001"); fos_case(69, "0xabcdef"); fos_case(70, "0xABCDEFP4");
+    fos_case(71, "123456789012345678901234567890"); fos_case(72, "1e+"); fos_case(73, "1e-");
+    fos_case(74, "+"); fos_case(75, "-"); fos_case(76, "0x1.fffffffffffffp1023");
+    fos_case(77, "2.5e-324"); fos_case(78, "4.9e-324"); fos_case(79, "1e-324");
+    fos_case(80, "0.1"); fos_case(81, "9007199254740993"); fos_case(82, "0x1p-1075");
+    fos_case(83, "0x1p-1074"); fos_case(84, "0x0.0000000000001p-1022"); fos_case(85, "1_2_3");
+    fos_case(86, "0_x1"); fos_case(87, "0x_1"); fos_case(88, "1e_3"); fos_case(89, "1e3_");
+    fos_case(90, ".5e2"); fos_case(91, "5.e2"); fos_case(92, "0x1.p3"); fos_case(93, "0x.8p1");
+    fos_case(94, "0x.p"); fos_case(95, "inf "); fos_case(96, " inf"); fos_case(97, "nan(123)");
+    fos_case(98, "nan(a_b)"); fos_case(99, "nan(a b)"); fos_case(100, "infinityy");
+    fos_case(101, "infx"); fos_case(102, "_"); fos_case(103, "__"); fos_case(104, "_.5");
+    fos_case(105, "1_.5"); fos_case(106, "1._5"); fos_case(107, "+_1"); fos_case(108, "-_1");
+    fos_case(109, " _1"); fos_case(110, "0x1p_3"); fos_case(111, "0x1_p3");
+    fos_case(112, "i_nf"); fos_case(113, "n_an"); fos_case(114, "nan(1a)");
+    fos_case(115, "nan(0x10)"); fos_case(116, "nan(99999999999999999999)");
+    fos_case(117, "nan(12_3)"); fos_case(118, "nan( 1)"); fos_case(119, "nan(1 )");
+}
+
+fn sec_fos_c() {
+    fos_case(120, "nan(18446744073709551615)"); fos_case(121, "nan(4503599627370495)");
+    fos_case(122, "nan(4503599627370496)"); fos_case(123, "nan(9007199254740991)");
+    fos_case_str(124, byte_cat(9, l("1.5"))); fos_case_str(125, byte_cat(10, l("1.5")));
+    fos_case_str(126, byte_cat(13, l("1.5"))); fos_case_str(127, byte_cat(11, l("1.5")));
+    fos_case_str(128, byte_cat(12, l("1.5"))); fos_case_str(129, cat_byte(l("1.5"), 9));
+    fos_case(130, "0x1p3 "); fos_case(131, "+ 1"); fos_case(132, "++1");
+    fos_case(133, "0xx1"); fos_case(134, "0x1.2.3"); fos_case(135, "1..5");
+    fos_case(136, "..5"); fos_case(137, "0x1e3"); fos_case(138, "0x1e3p1");
+    fos_case(139, "1e3p1"); fos_case(140, "0XABC"); fos_case(141, "0xABCp-1");
+    fos_case(142, "infinitY"); fos_case(143, "INFINITY"); fos_case(144, "Nan(5)");
+    fos_case(145, "nan(007)"); fos_case(146, "0x1p9999"); fos_case(147, "0x1p-9999");
+    fos_case(148, "0x0p9999"); fos_case(149, "0.0e9999"); fos_case(150, "0e-9999");
+    fos_case(151, "1e308"); fos_case(152, "1.7976931348623157e308");
+    fos_case(153, "1.7976931348623159e308"); fos_case(154, "2.2250738585072014e-308");
+    fos_case(155, "2.2250738585072009e-308"); fos_case(156, "5e-324");
+    fos_case(157, "2.4703282292062327e-324"); fos_case(158, "2.4703282292062328e-324");
+    fos_case(159, "0x1.fffffffffffff8p1023"); fos_case(160, "0x1.fffffffffffff7p1023");
+    fos_case(161, "9007199254740992"); fos_case(162, "9007199254740995");
+    fos_case(163, "0.5"); fos_case(164, "0.25"); fos_case(165, "0.3");
+    fos_case(166, "3.141592653589793238462643383279"); fos_case(167, "1e23");
+    fos_case(168, "12345678901234567890.5"); fos_case(169, "0x1.00000000000008p0");
+    fos_case(170, "0x1.00000000000007p0"); fos_case(171, "0x1.00000000000018p0");
+    fos_case(172, "nan(010)"); fos_case(173, "nan(08)"); fos_case(174, "nan(0x)");
+    fos_case(175, "nan(1e3)"); fos_case(176, "nan(0b1)"); fos_case(177, "0.30000000000000004");
+    fos_case(178, "123456789.123456789"); fos_case(179, "1e-320");
+}
+
+fn sec_fos_d() {
+    fos_case(180, "0x1p-1076"); fos_case(181, "0x3p-1075");
+    fos_case(182, "7.410984687618698e-324"); fos_case(183, "1.4821969375237396e-323");
+    fos_case(184, "2.225073858507201e-308"); fos_case(185, "0x1.0000000000001p-1022");
+    fos_case(186, "0x0.fffffffffffffp-1022"); fos_case(187, "17976931348623157e292");
+    fos_case(188, "0e999999999999999999"); fos_case(189, "1e-999999999999999999");
+    fos_case(190, "0x1p+0003"); fos_case(191, "000.000");
+    fos_case(192, "340282366920938463463374607431768211456"); fos_case(193, "1.5e310");
+    fos_case(194, "-0.0"); fos_case(195, "-0x0p5"); fos_case(196, "-0x1p-1075");
+}
+
+fn wc_case_str(idx: i64, ignore_case: bool, input: Str, pattern: Str) {
+    out_line(cat5(cat2(l("wc."), n_str(idx)), cat3(l("|"), b_str(ignore_case), l("|")), esc(input), l("|"), cat3(esc(pattern), l("|"), b_str(perm_wildcard_match(ignore_case, input, pattern)))));
+}
+
+fn wc_case(idx: i64, input: string, pattern: string) {
+    wc_case_str(idx, false, l(input), l(pattern));
+}
+
+fn sec_wc_a() {
+    wc_case(0, "", ""); wc_case(1, "", "*"); wc_case(2, "a", "");
+    wc_case(3, "a", "*"); wc_case(4, "a", "?"); wc_case(5, "ab", "?");
+    wc_case(6, "ab", "??"); wc_case(7, "hello", "h*");
+    wc_case(8, "hello", "h?llo"); wc_case(9, "hello", "*llo");
+    wc_case(10, "hello", "h*o"); wc_case(11, "hello", "h*x");
+    wc_case(12, "hello world", "hello *"); wc_case(13, "hello", "hello *");
+    wc_case(14, "hell", "hello *"); wc_case(15, "hello  ", "hello *");
+    wc_case(16, "foo", "foo *"); wc_case(17, "foo bar", "foo *");
+    wc_case(18, "foobar", "foo *"); wc_case(19, "foo bar baz", "foo *");
+    wc_case(20, "*", "*"); wc_case(21, "?", "?");
+    wc_case(22, "a*b", "a*b"); wc_case(23, "a?b", "a?b");
+    wc_case(24, "axb", "a?b"); wc_case(25, "a/b/c", "a/*/c");
+    wc_case(26, "a\\b\\c", "a/b/c"); wc_case(27, "a/b", "a\\b");
+    wc_case(28, "C:\\Users\\x", "c:/users/*"); wc_case(29, "file.txt", "*.txt");
+    wc_case(30, "file.txt", "*.TXT"); wc_case(31, ".env", "*.env");
+    wc_case(32, "prod.env", "*.env"); wc_case(33, "prod.env.local", "*.env.*");
+    wc_case(34, "prod.env.example", "*.env.example");
+    wc_case(35, "aaaaaaaaab", "*a*a*a*b");
+    wc_case(36, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaac", "*a*a*a*a*a*a*b");
+    wc_case(37, "", "?"); wc_case(38, "x", "**");
+    wc_case(39, "xyz", "***"); wc_case(40, "xyz", "*?*?*");
+    wc_case(41, "abc", "a**c"); wc_case(42, "abc", "a**d");
+    wc_case(43, "ab", "a*"); wc_case(44, "ba", "a*");
+    wc_case(45, "ab", "*a"); wc_case(46, "ba", "*a");
+    wc_case(47, "aab", "*ab"); wc_case(48, "aba", "*ab");
+    wc_case(49, "mississippi", "m*ss*pp*"); wc_case(50, "mississippi", "m*ss*pp");
+    wc_case(51, "abcabc", "a*c*c"); wc_case(52, "abcabc", "a*c*d");
+    wc_case(53, "a", " *"); wc_case(54, " a", " *");
+    wc_case(55, "a b", "* *"); wc_case(56, "ab", "* *");
+    wc_case(57, "", " *"); wc_case(58, " ", "*");
+    wc_case(59, "a b c", "a *");
+}
+
+fn sec_wc_b() {
+    wc_case(60, "a", "a *"); wc_case(61, "a ", "a *");
+    wc_case(62, "a  b", "a *");
+    wc_case_str(63, false, s_e9(), l("?")); wc_case_str(64, false, s_e9(), l("??"));
+    wc_case_str(65, false, s_emoji(), l("?")); wc_case_str(66, false, s_emoji(), l("??"));
+    wc_case_str(67, false, cat2(s_emoji(), l("x")), l("???"));
+    wc_case_str(68, false, cat3(l("a"), s_emoji(), l("b")), l("a?b"));
+    wc_case_str(69, false, cat3(l("a"), s_emoji(), l("b")), l("a??b"));
+    wc_case_str(70, false, bs1(255), l("?"));
+    wc_case_str(71, false, bs2(255, 254), l("??"));
+    wc_case_str(72, false, bs1(195), l("?"));
+    wc_case_str(73, false, bs2(195, 40), l("??"));
+    wc_case_str(74, false, bs2(226, 130), l("??"));
+    wc_case_str(75, false, s_euro(), l("?"));
+    wc_case_str(76, false, bs4(244, 144, 128, 128), l("??"));
+    wc_case_str(77, false, bs2(192, 128), l("??"));
+    wc_case_str(78, false, bs3(237, 160, 128), l("?"));
+    wc_case_str(79, false, bs3(237, 160, 128), l("???"));
+    wc_case(80, "shell:ls -la", "shell:*"); wc_case(81, "shell:", "shell:*");
+    wc_case(82, "shell", "shell:*"); wc_case(83, "tool:read:/a", "tool:*:/a");
+    wc_case(84, "/home/u/.env", "*/.env"); wc_case(85, "/home/u/.env", "~/.env");
+    wc_case(86, "read", "read"); wc_case(87, "read", "rea?");
+    wc_case(88, "read", "r*"); wc_case(89, "read", "*d");
+    wc_case(90, "read", "*x"); wc_case(91, "external_directory", "external_*");
+    wc_case(92, "artifact_publish", "*"); wc_case(93, "artifact_publish", "artifact_*");
+    wc_case(94, "a/b", "*"); wc_case(95, "a/b", "a*");
+    wc_case(96, "a/b", "*/b");
+}
+
+fn wci_case_str(idx: i64, input: Str, pattern: Str) {
+    out_line(cat5(cat2(l("wci."), n_str(idx)), l("|true|"), esc(input), l("|"), cat3(esc(pattern), l("|"), b_str(perm_wildcard_match(true, input, pattern)))));
+}
+
+fn wci_case(idx: i64, input: string, pattern: string) {
+    wci_case_str(idx, l(input), l(pattern));
+}
+
+fn sec_wci() {
+    wci_case(0, "Hello", "hello"); wci_case(1, "HELLO", "hello");
+    wci_case(2, "File.TXT", "*.txt"); wci_case(3, "file.txt", "*.TXT");
+    wci_case_str(4, bs2(195, 128), bs2(195, 160)); wci_case_str(5, bs2(195, 151), bs2(195, 183));
+    wci_case_str(6, bs2(195, 159), bs2(195, 191)); wci_case_str(7, bs2(197, 184), bs2(195, 191));
+    wci_case_str(8, bs2(197, 191), l("s")); wci_case_str(9, l("S"), bs2(197, 191));
+    wci_case_str(10, bs3(226, 132, 170), l("k")); wci_case_str(11, l("K"), bs3(226, 132, 170));
+    wci_case_str(12, bs2(206, 145), bs2(206, 177)); wci_case_str(13, bs2(206, 163), bs2(207, 131));
+    wci_case_str(14, bs2(206, 163), bs2(207, 130)); wci_case_str(15, bs2(206, 177), bs2(206, 145));
+    wci_case_str(16, bs2(208, 144), bs2(208, 176)); wci_case_str(17, bs2(208, 175), bs2(209, 143));
+    wci_case_str(18, bs2(208, 176), bs2(208, 144));
+    wci_case(19, "ABC", "abc"); wci_case(20, "AbC", "aBc");
+    wci_case(21, "K", "k"); wci_case_str(22, bs2(195, 169), bs2(195, 137));
+    wci_case(23, "file", "FILE"); wci_case(24, "file", "file");
+    wci_case_str(25, s_emoji(), l("?"));
+}
+
+fn cu_case_str(idx: i64, s: Str) {
+    let units: Vec<i64> = perm_code_units(s);
+    let joined: Str = l("");
+    let i: i64 = 0;
+    while i < len(units) {
+        if i > 0 { joined = cat2(joined, l(",")); };
+        joined = cat2(joined, n_str(units[i]));
+        i = i + 1;
+    }
+    out_line(cat5(cat2(l("cu."), n_str(idx)), l("|"), esc(s), l("|"), joined));
+}
+
+fn cu_case(idx: i64, s: string) { cu_case_str(idx, l(s)); }
+
+fn sec_cu() {
+    cu_case(0, ""); cu_case(1, "a"); cu_case(2, "ab"); cu_case_str(3, s_e9());
+    cu_case_str(4, s_emoji()); cu_case_str(5, bs1(255)); cu_case_str(6, bs1(195));
+    cu_case_str(7, bs2(195, 40)); cu_case_str(8, s_euro()); cu_case_str(9, bs4(244, 144, 128, 128));
+    cu_case_str(10, bs2(192, 128)); cu_case_str(11, bs3(237, 160, 128));
+    cu_case_str(12, cat3(l("a"), bs1(0), l("b")));
+    cu_case_str(13, bs3(240, 159, 152)); cu_case_str(14, bs3(224, 128, 128));
+    cu_case_str(15, bs4(245, 128, 128, 128)); cu_case_str(16, bs2(128, 128));
+    cu_case(17, "hello");
+}
+
+fn fold_case(idx: i64, u: i64) {
+    out_line(cat5(cat2(l("fold."), n_str(idx)), l("|"), n_str(u), l("|"), n_str(perm_fold_unit(u))));
+}
+
+fn sec_fold() {
+    fold_case(0, 0); fold_case(1, 64); fold_case(2, 65); fold_case(3, 90); fold_case(4, 91);
+    fold_case(5, 97); fold_case(6, 122); fold_case(7, 192); fold_case(8, 214); fold_case(9, 215);
+    fold_case(10, 216); fold_case(11, 222); fold_case(12, 223); fold_case(13, 913); fold_case(14, 929);
+    fold_case(15, 930); fold_case(16, 931); fold_case(17, 939); fold_case(18, 940); fold_case(19, 1040);
+    fold_case(20, 1071); fold_case(21, 1072); fold_case(22, 8490); fold_case(23, 376); fold_case(24, 383);
+    fold_case(25, 255); fold_case(26, 1114112); fold_case(27, 55296); fold_case(28, 42); fold_case(29, 63);
+}
+
+fn tok_case_str(idx: i64, pattern: Str) {
+    let toks: Vec<MpToken> = mp_tokens_of_pattern(pattern);
+    let joined: Str = l("");
+    let i: i64 = 0;
+    while i < len(toks) {
+        if i > 0 { joined = cat2(joined, l(",")); };
+        if toks[i].kind == 1 { joined = cat2(joined, l("S")); }
+        else if toks[i].kind == 2 { joined = cat2(joined, l("Q")); }
+        else { joined = cat3(joined, l("L"), n_str(toks[i].unit)); };
+        i = i + 1;
+    }
+    out_line(cat5(cat2(l("tok."), n_str(idx)), l("|"), esc(pattern), l("|"), joined));
+}
+
+fn tok_case(idx: i64, pattern: string) { tok_case_str(idx, l(pattern)); }
+
+fn sec_tok() {
+    tok_case(0, ""); tok_case(1, "*"); tok_case(2, "?"); tok_case(3, "a*b?c");
+    tok_case(4, "**??"); tok_case_str(5, cat2(s_e9(), l("*"))); tok_case_str(6, cat2(s_emoji(), l("?")));
+    tok_case(7, "a b");
+}
+
+fn univ_case(idx: i64, p: string) {
+    let pp: Str = l(p);
+    out_line(cat5(cat2(l("univ."), n_str(idx)), l("|"), esc(pp), l("|"), b_str(perm_is_universal_pattern(pp))));
+}
+
+fn winrest_case(idx: i64, s: string) {
+    let ss: Str = l(s);
+    out_line(cat5(cat2(l("winrest."), n_str(idx)), l("|"), esc(ss), l("|"), b_str(perm_is_windows_rest(ss))));
+}
+
+fn wsid_case_str(idx: i64, s: Str) {
+    out_line(cat5(cat2(l("wsid."), n_str(idx)), l("|"), esc(s), l("|"), b_str(perm_is_workspace_id(s))));
+}
+
+fn wsid_case(idx: i64, s: string) { wsid_case_str(idx, l(s)); }
+
+fn sec_pattern_helpers() {
+    univ_case(0, ""); univ_case(1, "*"); univ_case(2, "**"); univ_case(3, "***"); univ_case(4, "* ");
+    univ_case(5, " *"); univ_case(6, "** *"); univ_case(7, "* *"); univ_case(8, "a*"); univ_case(9, "*a");
+    univ_case(10, "*a*"); univ_case(11, "**a"); univ_case(12, " * *"); univ_case(13, "*** *");
+    winrest_case(0, ""); winrest_case(1, "C:/x"); winrest_case(2, "c:\\x"); winrest_case(3, "C:");
+    winrest_case(4, "C:x"); winrest_case(5, "1:/x"); winrest_case(6, "//srv"); winrest_case(7, "\\\\srv");
+    winrest_case(8, "/x"); winrest_case(9, "\\x"); winrest_case(10, "CC:/x"); winrest_case(11, "z:/");
+    winrest_case(12, ":/x"); winrest_case(13, "a:/"); winrest_case(14, "ab:/x");
+    wsid_case(0, "wrk_"); wsid_case(1, "wrk_a"); wsid_case(2, "wrk_A-1_2"); wsid_case(3, "wrk_a b");
+    wsid_case(4, "wrk_a.b"); wsid_case(5, "wrka"); wsid_case(6, "WRK_a");
+    wsid_case_str(7, cat2(l("wrk_"), s_e9()));
+    wsid_case(8, "wrk_-"); wsid_case(9, "wrk_a/b");
+}
+
+fn mname_case_str(idx: i64, s: Str) {
+    out_line(cat5(cat2(l("mname."), n_str(idx)), l("|"), esc(s), l("|"), b_str(perm_is_machine_name(s))));
+}
+
+fn mname_case(idx: i64, s: string) { mname_case_str(idx, l(s)); }
+
+fn mrest_case(idx: i64, s: string) {
+    let ss: Str = l(s);
+    out_line(cat5(cat2(l("mrest."), n_str(idx)), l("|"), esc(ss), l("|"), b_str(perm_is_machine_rest(ss))));
+}
+
+fn sec_pattern_helpers_b() {
+    mname_case(0, ""); mname_case(1, "a"); mname_case(2, "ab"); mname_case(3, "a-b");
+    mname_case(4, "local"); mname_case(5, "local1"); mname_case(6, "1ab"); mname_case(7, "Ab");
+    mname_case(8, "aB"); mname_case(9, "a_b"); mname_case(10, "a b"); mname_case(11, "a.b");
+    let a63: Str = l("");
+    let k: i64 = 0;
+    while k < 63 { a63 = cat2(a63, l("a")); k = k + 1; }
+    mname_case_str(12, a63);
+    mname_case_str(13, cat2(a63, l("a")));
+    mname_case(14, "z9-9"); mname_case(15, "-ab"); mname_case(16, "a-");
+    mrest_case(0, ""); mrest_case(1, "*"); mrest_case(2, "**"); mrest_case(3, "~");
+    mrest_case(4, "~/x"); mrest_case(5, "\\x"); mrest_case(6, "\\"); mrest_case(7, "/");
+    mrest_case(8, "/x"); mrest_case(9, "//x"); mrest_case(10, "C:/x"); mrest_case(11, "c:\\x");
+    mrest_case(12, "C:x"); mrest_case(13, "x"); mrest_case(14, "*/x"); mrest_case(15, " /x");
+    out_line(cat2(l("platform|"), b_str(perm_platform_ignores_case())));
+}
+
+fn ic_case(prefix: Str, idx: i64, options: &MpOptions, action: string, has_resource: bool, resource: string) {
+    let act: Str = l(action);
+    let res: Str = l(resource);
+    let res_opt: Option<Str> = None;
+    let shown: Str = l("none");
+    if has_resource { res_opt = Some(res); shown = esc(res); };
+    out_line(cat5(cat3(prefix, n_str(idx), l("|")), esc(act), l("|"), shown, cat2(l("|"), b_str(perm_ignores_case(options, act, res_opt)))));
+}
+
+fn ic_cases(prefix: string, options: &MpOptions) {
+    let pfx: Str = l(prefix);
+    ic_case(pfx, 0, options, "read", true, "/home/u/File.TXT");
+    ic_case(pfx, 1, options, "read", true, "C:/Users/File.TXT");
+    ic_case(pfx, 2, options, "read", true, "c:\\x");
+    ic_case(pfx, 3, options, "read", true, "//srv/share");
+    ic_case(pfx, 4, options, "read", true, "\\\\srv\\share");
+    ic_case(pfx, 5, options, "read", true, "wrk_abc:/path");
+    ic_case(pfx, 6, options, "read", true, "wrk_abc:C:/path");
+    ic_case(pfx, 7, options, "read", true, "local:/path");
+    ic_case(pfx, 8, options, "read", true, "local:C:/path");
+    ic_case(pfx, 9, options, "read", true, "buildbox:/path");
+    ic_case(pfx, 10, options, "read", true, "buildbox:~/path");
+    ic_case(pfx, 11, options, "read", true, "buildbox:*");
+    ic_case(pfx, 12, options, "read", true, "buildbox:C:/path");
+    ic_case(pfx, 13, options, "read", true, "quietbox:/path");
+    ic_case(pfx, 14, options, "read", true, "nullbox:/path");
+    ic_case(pfx, 15, options, "read", true, "otherbox:/path");
+    ic_case(pfx, 16, options, "read", true, "buildbox://double");
+    ic_case(pfx, 17, options, "read", true, "buildbox:\\win");
+    ic_case(pfx, 18, options, "read", true, "x:/path");
+    ic_case(pfx, 19, options, "read", true, "ab:/path");
+    ic_case(pfx, 20, options, "read", true, "a:/path");
+    ic_case(pfx, 21, options, "read", true, ":nocolon");
+    ic_case(pfx, 22, options, "read", true, "nocolon");
+    ic_case(pfx, 23, options, "read", false, "");
+    ic_case(pfx, 24, options, "edit", true, "/x");
+    ic_case(pfx, 25, options, "external_directory", true, "/x");
+    ic_case(pfx, 26, options, "shell", true, "/x");
+    ic_case(pfx, 27, options, "shell", true, "C:/x");
+    ic_case(pfx, 28, options, "webfetch", true, "https://x");
+    ic_case(pfx, 29, options, "read", true, "wrk_:/x");
+    ic_case(pfx, 30, options, "read", true, "wrk_a b:/x");
+    ic_case(pfx, 31, options, "read", true, "LOCAL:/x");
+    ic_case(pfx, 32, options, "read", true, "Local:C:/x");
+    ic_case(pfx, 33, options, "read", true, "buildbox:relative");
+    ic_case(pfx, 34, options, "read", true, "buildbox:");
+    ic_case(pfx, 35, options, "read", true, "buildbox:C:x");
+}
+
+fn sec_ignores_case() {
+    let def: MpOptions = perm_default_options();
+    ic_cases("ic.", &def);
+    let mach: MpOptions = perm_default_options();
+    options_into(&mach, 3);
+    ic_cases("icm.", &mach);
+    let t: MpOptions = perm_default_options();
+    options_into(&t, 1);
+    ic_cases("ict.", &t);
+    let f: MpOptions = perm_default_options();
+    options_into(&f, 2);
+    ic_cases("icf.", &f);
+}
+
+fn eval_case(tag: string, nodes: &Vec<PermPolicyNode>, root: i64, action: string, resource: string) {
+    let tt: Str = l(tag);
+    let opts: MpOptions = perm_default_options();
+    let act: Str = l(action);
+    let res: Str = l(resource);
+    let rule: PermRule = perm_evaluate(nodes, root, &opts, act, res);
+    out_line(cat3(tt, l("|eval|"), rule_show(&rule)));
+    let m: PermMatchRes = perm_evaluate_rule(nodes, root, &opts, act, res);
+    let rule_shown: Str = l("none");
+    if m.found { rule_shown = rule_show(&m.rule); };
+    out_line(cat3(tt, l("|rule|"), rule_shown));
+    let reachable: Vec<i64> = perm_reachable_effects(nodes, root, act);
+    out_line(cat3(tt, l("|reachable|"), effects_show(&reachable)));
+    out_line(cat3(tt, l("|denied|"), b_str(perm_is_action_denied(nodes, root, act))));
+    out_line(cat3(tt, l("|hasdeny|"), b_str(perm_has_deny(nodes, root, act))));
+    let relevant: Vec<PermRule> = perm_relevant(nodes, root, act);
+    show_rules(cat2(tt, l("|relevant")), &relevant);
+    let scoped: Vec<PermRule> = perm_scoped_rules(nodes, root, act);
+    show_rules(cat2(tt, l("|scoped")), &scoped);
+    out_line(cat3(tt, l("|empty|"), b_str(perm_is_empty(nodes, root))));
+}
+
+fn eval_all_case(tag: string, nodes: &Vec<PermPolicyNode>, root: i64, action: string, res_n: i64, r1: string, r2: string) {
+    let opts: MpOptions = perm_default_options();
+    let resources: Vec<Str> = Vec::new();
+    if res_n >= 1 { resources.push(l(r1)); };
+    if res_n >= 2 { resources.push(l(r2)); };
+    out_line(cat3(l(tag), l("|all|"), perm_effect_to_string(perm_evaluate_all(nodes, root, &opts, l(action), &resources))));
+}
+
+fn rulesets1(rules: Vec<PermRule>) -> Vec<Vec<PermRule>> {
+    let outer: Vec<Vec<PermRule>> = Vec::new();
+    outer.push(rules);
+    return outer;
+}
+
+fn pol_p1(nodes: &Vec<PermPolicyNode>) -> i64 {
+    let rules: Vec<PermRule> = Vec::new();
+    rules.push(pr("read", "*", 0));
+    rules.push(pr("read", "*.env", 2));
+    rules.push(pr("read", "*.env.example", 0));
+    rules.push(pr("shell", "*", 1));
+    return perm_from_rules(nodes, rulesets1(rules));
+}
+
+fn pol_p2(nodes: &Vec<PermPolicyNode>) -> i64 {
+    let set1: Vec<PermRule> = Vec::new();
+    set1.push(pr("*", "*", 1));
+    let set2: Vec<PermRule> = Vec::new();
+    set2.push(pr("read", "*", 0));
+    let outer: Vec<Vec<PermRule>> = Vec::new();
+    outer.push(set1);
+    outer.push(set2);
+    return perm_from_rules(nodes, outer);
+}
+
+fn pol_p3(nodes: &Vec<PermPolicyNode>) -> i64 {
+    let rules: Vec<PermRule> = Vec::new();
+    rules.push(pr("*", "*", 0));
+    rules.push(pr("artifact_publish", "*", 1));
+    return perm_from_rules(nodes, rulesets1(rules));
+}
+
+fn pol_p3b(nodes: &Vec<PermPolicyNode>) -> i64 {
+    let rules: Vec<PermRule> = Vec::new();
+    rules.push(pr("*", "*", 0));
+    return perm_from_rules(nodes, rulesets1(rules));
+}
+
+fn pol_p3c(nodes: &Vec<PermPolicyNode>) -> i64 {
+    let rules: Vec<PermRule> = Vec::new();
+    rules.push(pr("*", "*", 2));
+    return perm_from_rules(nodes, rulesets1(rules));
+}
+
+fn sec_policy_a() {
+    let nodes: Vec<PermPolicyNode> = Vec::new();
+    let p_empty: i64 = perm_policy_empty(&nodes);
+    eval_case("pol-empty", &nodes, p_empty, "read", "/a");
+    eval_all_case("pol-empty", &nodes, p_empty, "read", 2, "/a", "/b");
+    eval_all_case("pol-empty", &nodes, p_empty, "read", 0, "", "");
+    let p1: i64 = pol_p1(&nodes);
+    eval_case("pol1-a", &nodes, p1, "read", "/x/file.txt");
+    eval_case("pol1-b", &nodes, p1, "read", "/x/.env");
+    eval_case("pol1-c", &nodes, p1, "read", "prod.env");
+    eval_case("pol1-d", &nodes, p1, "read", "prod.env.example");
+    eval_case("pol1-e", &nodes, p1, "shell", "ls");
+    eval_case("pol1-f", &nodes, p1, "write", "/a");
+    eval_case("pol1-g", &nodes, p1, "read", "C:/X/.ENV");
+    eval_all_case("pol1", &nodes, p1, "read", 2, "/a", "x.env");
+    eval_all_case("pol1b", &nodes, p1, "read", 2, "/a", "/b");
+    eval_all_case("pol1c", &nodes, p1, "shell", 2, "ls", "pwd");
+    let p2: i64 = pol_p2(&nodes);
+    eval_case("pol2-a", &nodes, p2, "read", "/a");
+    eval_case("pol2-b", &nodes, p2, "shell", "ls");
+    eval_case("pol2-c", &nodes, p2, "artifact_publish", "x");
+    let p3: i64 = pol_p3(&nodes);
+    eval_case("pol3-a", &nodes, p3, "artifact_publish", "dest");
+    eval_case("pol3-b", &nodes, p3, "read", "/a");
+    let p3b: i64 = pol_p3b(&nodes);
+    eval_case("pol3b", &nodes, p3b, "artifact_publish", "dest");
+    let p3c: i64 = pol_p3c(&nodes);
+    eval_case("pol3c", &nodes, p3c, "artifact_publish", "dest");
+}
+
+fn pol_p4(nodes: &Vec<PermPolicyNode>, p1: i64) -> i64 {
+    let rules: Vec<PermRule> = Vec::new();
+    rules.push(pr("read", "/secret/*", 1));
+    return perm_override(nodes, p1, rulesets1(rules));
+}
+
+fn pol_p4b(nodes: &Vec<PermPolicyNode>, p1: i64) -> i64 {
+    let rules: Vec<PermRule> = Vec::new();
+    return perm_override(nodes, p1, rulesets1(rules));
+}
+
+fn pol_p8(nodes: &Vec<PermPolicyNode>, p5base: i64) -> i64 {
+    let rules: Vec<PermRule> = Vec::new();
+    rules.push(pr("write", "*", 0));
+    return perm_override(nodes, p5base, rulesets1(rules));
+}
+
+fn sec_policy_b() {
+    let nodes: Vec<PermPolicyNode> = Vec::new();
+    let p1: i64 = pol_p1(&nodes);
+    let p2: i64 = pol_p2(&nodes);
+    let p3: i64 = pol_p3(&nodes);
+    let empty: i64 = perm_policy_empty(&nodes);
+    let p4: i64 = pol_p4(&nodes, p1);
+    eval_case("pol4-a", &nodes, p4, "read", "/secret/x");
+    eval_case("pol4-b", &nodes, p4, "read", "/public/x");
+    let p4b: i64 = pol_p4b(&nodes, p1);
+    eval_case("pol4b", &nodes, p4b, "read", "/x/.env");
+    let p5base: i64 = perm_fallback(&nodes, p1, p2);
+    eval_case("pol5-a", &nodes, p5base, "read", "/x/.env");
+    eval_case("pol5-b", &nodes, p5base, "shell", "ls");
+    eval_case("pol5-c", &nodes, p5base, "write", "/a");
+    let p6: i64 = perm_fallback(&nodes, empty, p1);
+    eval_case("pol6", &nodes, p6, "read", "/a");
+    let p7: i64 = perm_fallback(&nodes, p1, empty);
+    eval_case("pol7", &nodes, p7, "read", "/a");
+    let p8: i64 = pol_p8(&nodes, p5base);
+    eval_case("pol8-a", &nodes, p8, "write", "/a");
+    eval_case("pol8-b", &nodes, p8, "read", "/x/.env");
+    let p9: i64 = perm_fallback(&nodes, p8, p3);
+    eval_case("pol9-a", &nodes, p9, "artifact_publish", "d");
+    eval_case("pol9-b", &nodes, p9, "shell", "ls");
+}
+
+fn pol_p10(nodes: &Vec<PermPolicyNode>) -> i64 {
+    let rules: Vec<PermRule> = Vec::new();
+    rules.push(pr("read", "/a", 0));
+    rules.push(pr("read", "*", 1));
+    rules.push(pr("read", "/b", 2));
+    return perm_from_rules(nodes, rulesets1(rules));
+}
+
+fn pol_single(nodes: &Vec<PermPolicyNode>, resource: string, effect: i64) -> i64 {
+    let rules: Vec<PermRule> = Vec::new();
+    rules.push(pr("read", resource, effect));
+    return perm_from_rules(nodes, rulesets1(rules));
+}
+
+fn pol_p13(nodes: &Vec<PermPolicyNode>) -> i64 {
+    let rules: Vec<PermRule> = Vec::new();
+    rules.push(pr("r*", "*", 0));
+    rules.push(pr("shell", "ls *", 2));
+    rules.push(pr("shell", "ls", 0));
+    return perm_from_rules(nodes, rulesets1(rules));
+}
+
+fn eval_opts_case(tag: string, opt_kind: i64, nodes: &Vec<PermPolicyNode>, root: i64, action: string, resource: string) {
+    let opts: MpOptions = perm_default_options();
+    options_into(&opts, opt_kind);
+    let act: Str = l(action);
+    let res: Str = l(resource);
+    let rule: PermRule = perm_evaluate(nodes, root, &opts, act, res);
+    out_line(cat3(l(tag), l("|"), rule_show(&rule)));
+}
+
+fn sec_policy_c() {
+    let nodes: Vec<PermPolicyNode> = Vec::new();
+    let p10: i64 = pol_p10(&nodes);
+    eval_case("pol10", &nodes, p10, "read", "/a");
+    let p11: i64 = perm_fallback(&nodes, pol_single(&nodes, "/a", 0), pol_single(&nodes, "/b", 1));
+    eval_case("pol11-a", &nodes, p11, "read", "/a");
+    eval_case("pol11-b", &nodes, p11, "read", "/b");
+    eval_case("pol11-c", &nodes, p11, "read", "/c");
+    let p12: i64 = perm_fallback(&nodes, pol_single(&nodes, "*", 1), pol_single(&nodes, "/b", 0));
+    eval_case("pol12", &nodes, p12, "read", "/b");
+    let p13: i64 = pol_p13(&nodes);
+    eval_case("pol13-a", &nodes, p13, "read", "/a");
+    eval_case("pol13-b", &nodes, p13, "run", "/a");
+    eval_case("pol13-c", &nodes, p13, "shell", "ls");
+    eval_case("pol13-d", &nodes, p13, "shell", "ls -la");
+    eval_case("pol13-e", &nodes, p13, "shell", "lsblk");
+    let p1: i64 = pol_p1(&nodes);
+    eval_opts_case("polopt1", 1, &nodes, p1, "read", "PROD.ENV");
+    eval_opts_case("polopt2", 2, &nodes, p1, "read", "C:/X/.ENV");
+    eval_opts_case("polopt3", 3, &nodes, p1, "read", "buildbox:/X/.ENV");
+    eval_opts_case("polopt4", 3, &nodes, p1, "read", "quietbox:/X/.ENV");
+}
+
+fn jf(k: string, v: JsonT) -> JsonTField {
+    return JsonTField { key: l(k), value: v };
+}
+
+fn rj_obj3(a: string, r: string, e: string) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(jf("action", JsonT::JString(l(a))));
+    f.push(jf("resource", JsonT::JString(l(r))));
+    f.push(jf("effect", JsonT::JString(l(e))));
+    return JsonT::JObject(f);
+}
+
+fn rj4_fields_a(f2: &Vec<JsonTField>) {
+    f2.push(jf("effect", JsonT::JString(l("deny"))));
+    f2.push(jf("resource", JsonT::JString(l("/x"))));
+}
+
+fn rj4_fields_b(f2: &Vec<JsonTField>) {
+    f2.push(jf("action", JsonT::JString(l("edit"))));
+    f2.push(jf("extra", JsonT::JNumber(l("1"))));
+}
+
+fn rj4_items_b(items: &Vec<JsonT>) {
+    let f2: Vec<JsonTField> = Vec::new();
+    rj4_fields_a(&f2);
+    rj4_fields_b(&f2);
+    items.push(JsonT::JObject(f2));
+}
+
+fn rj4() {
+    let items: Vec<JsonT> = Vec::new();
+    items.push(rj_obj3("read", "*", "allow"));
+    rj4_items_b(&items);
+    let r: Vec<PermRule> = perm_rules_of_json(Some(JsonT::JArray(items)));
+    show_rules(l("rj4"), &r);
+}
+
+fn rj5_item1(items: &Vec<JsonT>) {
+    let f1: Vec<JsonTField> = Vec::new();
+    f1.push(jf("action", JsonT::JString(l("read"))));
+    f1.push(jf("resource", JsonT::JString(l("*"))));
+    items.push(JsonT::JObject(f1));
+}
+
+fn rj5_item2_fields(f2: &Vec<JsonTField>) {
+    f2.push(jf("action", JsonT::JNumber(l("1"))));
+    f2.push(jf("resource", JsonT::JString(l("*"))));
+}
+
+fn rj5_item2(items: &Vec<JsonT>) {
+    let f2: Vec<JsonTField> = Vec::new();
+    rj5_item2_fields(&f2);
+    f2.push(jf("effect", JsonT::JString(l("allow"))));
+    items.push(JsonT::JObject(f2));
+}
+
+fn rj5_items_a(items: &Vec<JsonT>) {
+    rj5_item1(items);
+    rj5_item2(items);
+    items.push(rj_obj3("read", "*", "maybe"));
+    items.push(JsonT::JString(l("nope")));
+}
+
+fn rj5_item5_fields(f5: &Vec<JsonTField>) {
+    f5.push(jf("action", JsonT::JString(l("a"))));
+    f5.push(jf("action", JsonT::JString(l("b"))));
+}
+
+fn rj5_item5(items: &Vec<JsonT>) {
+    let f5: Vec<JsonTField> = Vec::new();
+    rj5_item5_fields(&f5);
+    f5.push(jf("resource", JsonT::JString(l("*"))));
+    f5.push(jf("effect", JsonT::JString(l("ask"))));
+    items.push(JsonT::JObject(f5));
+}
+
+fn rj5_items_b(items: &Vec<JsonT>) {
+    rj5_item5(items);
+    items.push(rj_obj3("read", "*", "ALLOW"));
+}
+
+fn rj5() {
+    let items: Vec<JsonT> = Vec::new();
+    rj5_items_a(&items);
+    rj5_items_b(&items);
+    let r: Vec<PermRule> = perm_rules_of_json(Some(JsonT::JArray(items)));
+    show_rules(l("rj5"), &r);
+}
+
+fn sec_rules_json() {
+    let r1: Vec<PermRule> = perm_rules_of_json(None);
+    show_rules(l("rj1"), &r1);
+    let r2: Vec<PermRule> = perm_rules_of_json(Some(JsonT::JNull));
+    show_rules(l("rj2"), &r2);
+    let empty_items: Vec<JsonT> = Vec::new();
+    let r3: Vec<PermRule> = perm_rules_of_json(Some(JsonT::JArray(empty_items)));
+    show_rules(l("rj3"), &r3);
+    rj4();
+    rj5();
+    let nodes: Vec<PermPolicyNode> = Vec::new();
+    let agent_rules: Vec<PermRule> = Vec::new();
+    agent_rules.push(pr("read", "*", 0));
+    let session_items: Vec<JsonT> = Vec::new();
+    session_items.push(rj_obj3("read", "*.env", "deny"));
+    let pf: i64 = perm_policy_for(&nodes, agent_rules, Some(JsonT::JArray(session_items)));
+    eval_case("polfor-a", &nodes, pf, "read", "/a");
+    eval_case("polfor-b", &nodes, pf, "read", "x.env");
+}
+
+fn norm_case(idx: i64, a: string) {
+    let aa: Str = l(a);
+    out_line(cat5(cat2(l("norm."), n_str(idx)), l("|"), esc(aa), l("|"), cat3(perm_renamed_tool(aa), l("|"), perm_normalize_action(aa))));
+}
+
+fn sec_builtin() {
+    let miss: Vec<PermRule> = perm_missing_agent_permissions();
+    show_rules(l("missing"), &miss);
+    let build: Vec<PermRule> = perm_build_permissions();
+    show_rules(l("build"), &build);
+    let gen: Vec<PermRule> = perm_general_permissions();
+    show_rules(l("general"), &gen);
+    let exp: Vec<PermRule> = perm_explore_permissions();
+    show_rules(l("explore"), &exp);
+    norm_case(0, "write"); norm_case(1, "patch"); norm_case(2, "apply_patch"); norm_case(3, "task");
+    norm_case(4, "bash"); norm_case(5, "experimental_image_generate"); norm_case(6, "experimental_video_generate");
+    norm_case(7, "read"); norm_case(8, "edit"); norm_case(9, "shell"); norm_case(10, "subagent");
+    norm_case(11, "generate_image"); norm_case(12, ""); norm_case(13, "Write"); norm_case(14, "BASH");
+    norm_case(15, "task2");
+}
+
+fn eh_case(idx: i64, home: string, resource: string) {
+    let h: Str = l(home);
+    let r: Str = l(resource);
+    out_line(cat5(cat2(l("eh."), n_str(idx)), l("|"), esc(h), l("|"), cat3(esc(r), l("|"), esc(perm_expand_home(h, r)))));
+}
+
+fn sec_expand_home() {
+    eh_case(0, "/home/u", "~"); eh_case(1, "/home/u", "$HOME"); eh_case(2, "/home/u", "~/x");
+    eh_case(3, "/home/u", "$HOME/x"); eh_case(4, "/home/u", "$HOME\\x"); eh_case(5, "/home/u", "~x");
+    eh_case(6, "/home/u", "~/"); eh_case(7, "/home/u", "$HOME/"); eh_case(8, "/home/u", "~/a/b/../c");
+    eh_case(9, "/home/u", "~/a/./b//c/"); eh_case(10, "/home/u", "~/../x"); eh_case(11, "/home/u", "~/../../x");
+    eh_case(12, "/home/u", "~/a/../../x"); eh_case(13, "/", "~/x"); eh_case(14, "/", "~/../x");
+    eh_case(15, "/home/u/", "~/x"); eh_case(16, "/home//u", "~/x"); eh_case(17, "/home/./u", "~/x");
+    eh_case(18, "/home/../home/u", "~/x"); eh_case(19, "relative/home", "~/x"); eh_case(20, "relative/home", "~/../x");
+    eh_case(21, "relative/home", "~/../../x"); eh_case(22, "", "~/x"); eh_case(23, "", "~");
+    eh_case(24, ".", "~/x"); eh_case(25, "..", "~/x"); eh_case(26, "a/b", "~/../../x");
+    eh_case(27, "C:\\Users\\u", "~/x"); eh_case(28, "C:\\Users\\u", "$HOME\\x"); eh_case(29, "C:\\Users\\u", "~/a/b");
+    eh_case(30, "C:\\Users\\u", "~/a\\b"); eh_case(31, "C:/Users/u", "~/x"); eh_case(32, "C:Users\\u", "~/x");
+    eh_case(33, "C:Users\\u", "~/../x"); eh_case(34, "C:", "~/x"); eh_case(35, "C:\\", "~/x");
+    eh_case(36, "\\\\srv\\share", "~/x"); eh_case(37, "\\Users\\u", "~/x"); eh_case(38, "C:\\Users\\u\\", "~/x");
+    eh_case(39, "C:\\Users\\..\\u", "~/x"); eh_case(40, "D:\\a\\b\\..\\..\\c", "~/x"); eh_case(41, "/home/u", "/abs/path");
+    eh_case(42, "/home/u", "rel/path"); eh_case(43, "/home/u", ""); eh_case(44, "/home/u", "~/a/..");
+    eh_case(45, "/home/u", "~/.."); eh_case(46, "/home/u", "~/a/../.."); eh_case(47, "home", "~/a/../..");
+    eh_case(48, "home", "~/.."); eh_case(49, "C:\\u", "~/.."); eh_case(50, "C:u", "~/..");
+    eh_case(51, "C:u", "~/a/../.."); eh_case(52, "/home/u", "$HOMEx"); eh_case(53, "/home/u", "$HOME");
+    eh_case(54, "/home/u", "~\\x"); eh_case(55, "/home/u", "~~/x"); eh_case(56, "/home/u", "~/a//../b");
+    eh_case(57, "//double", "~/x");
+    let rules1: Vec<PermRule> = Vec::new();
+    rules1.push(pr("read", "~/x", 0));
+    rules1.push(pr("shell", "~/x", 0));
+    rules1.push(pr("external_directory", "$HOME/y", 2));
+    rules1.push(pr("edit", "~", 1));
+    rules1.push(pr("webfetch", "~/x", 0));
+    let ex1: Vec<PermRule> = perm_expand_permissions(l("/home/u"), &rules1);
+    show_rules(l("expandp1"), &ex1);
+    let rules2: Vec<PermRule> = Vec::new();
+    rules2.push(pr("read", "~/x", 0));
+    rules2.push(pr("edit", "$HOME\\y", 2));
+    let ex2: Vec<PermRule> = perm_expand_permissions(l("C:\\Users\\u"), &rules2);
+    show_rules(l("expandp2"), &ex2);
+}
+
+fn site_case_str(idx: i64, url: Str) {
+    let v: Vec<Str> = perm_site(url);
+    show_strs(cat2(l("site."), n_str(idx)), &v);
+}
+
+fn site_case(idx: i64, url: string) { site_case_str(idx, l(url)); }
+
+fn sec_site() {
+    site_case(0, "https://example.com/path?q=1"); site_case(1, "http://example.com");
+    site_case(2, "https://example.com/"); site_case(3, "HTTPS://EXAMPLE.COM/Path");
+    site_case(4, "Http://Example.com:8080/a"); site_case(5, "https://user@example.com/");
+    site_case(6, "https://exa mple.com/"); site_case(7, "https://example.com/*");
+    site_case(8, "https://example.com/a*b"); site_case(9, "https://example.com/a?b");
+    site_case(10, "ftp://example.com/"); site_case(11, "example.com");
+    site_case(12, "example.com/*"); site_case(13, "example.com/a?b");
+    site_case(14, ""); site_case(15, "https://"); site_case(16, "http://");
+    site_case(17, "https:/x"); site_case(18, "https://x"); site_case(19, "https://x\\y");
+    site_case(20, "https://x#frag"); site_case(21, "https://x?y");
+    site_case_str(22, cat3(l("https://x"), bs1(9), l("y")));
+    site_case_str(23, cat3(l("https://x"), bs1(10), l("y")));
+    site_case_str(24, cat3(l("https://x"), bs1(13), l("y")));
+    site_case_str(25, cat3(l("https://x"), bs1(11), l("y")));
+    site_case_str(26, cat3(l("https://x"), bs1(12), l("y")));
+    site_case(27, "https://x@y"); site_case(28, "https://*"); site_case(29, "https://x*");
+    site_case(30, "https://x/*"); site_case(31, "http://a.b.c.d:443/p");
+    site_case(32, "https://[::1]:8080/p"); site_case(33, "https://[::1/p");
+    site_case(34, "http://x"); site_case(35, "https://x//double");
+    site_case(36, "https://x y/z"); site_case(37, "file:///etc/passwd");
+    site_case(38, "https://x.test/a b"); site_case(39, "https://x.test/%20");
+    site_case(40, "http://x.test"); site_case(41, "HTTP://X.TEST/A");
+}
+
+fn blocked1_make(reason_kind: i64) -> PermBlocked {
+    let rules: Vec<PermRule> = Vec::new();
+    rules.push(pr("read", "*", 1));
+    let resources: Vec<Str> = Vec::new();
+    resources.push(l("/a"));
+    let reason: Option<Str> = None;
+    if reason_kind == 1 { reason = Some(l("custom reason")); };
+    return perm_make_blocked(rules, l("read"), resources, reason);
+}
+
+fn mode_str(m: i64) -> Str {
+    if m == 1 { return l("autoaccept"); };
+    return l("prompt");
+}
+
+fn mode_case(idx: i64, auto: bool, config_mode: i64) {
+    out_line(cat5(cat2(l("mode."), n_str(idx)), l("|"), b_str(auto), l("|"), cat3(mode_str(config_mode), l("|"), mode_str(perm_mode_of(auto, config_mode)))));
+}
+
+fn mode_req_into(out: &PermRequest, action: string, res_n: i64, r1: string, r2: string, required: bool) {
+    req_into(out, "pm", "s", action, res_n, r1, r2);
+    out.required = required;
+}
+
+fn autoreply_case(idx: i64, mode: i64, required: bool) {
+    let r: PermRequest = perm_request_defaults();
+    mode_req_into(&r, "read", 1, "/a", "", required);
+    let shown: Str = match perm_auto_reply(mode, &r) {
+        Some(rep) => { perm_reply_to_string(rep) },
+        None => { l("none") }
+    };
+    out_line(cat3(cat2(l("autoreply."), n_str(idx)), l("|"), shown));
+}
+
+fn nonint_case(idx: i64, auto: bool, required: bool) {
+    let r: PermRequest = perm_request_defaults();
+    mode_req_into(&r, "read", 1, "/a", "", required);
+    let res: PermNoninteractive = perm_noninteractive_reply(auto, &r);
+    out_line(cat5(cat2(l("nonint."), n_str(idx)), l("|"), perm_reply_to_string(res.reply), l("|"), opt_str_show(res.feedback)));
+}
+
+fn nonintmsg_case(tag: string, action: string, res_n: i64, r1: string, r2: string) {
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, "p", "s", action, res_n, r1, r2);
+    out_line(cat3(l(tag), l("|"), esc(perm_noninteractive_requested_message(&r))));
+}
+
+fn err_case(tag: string, e: PermError) {
+    out_line(cat3(l(tag), l("|"), esc(perm_error_message(&e))));
+}
+
+fn sec_errors_mode() {
+    err_case("errmsg1", perm_error_blocked(blocked1_make(0)));
+    err_case("errmsg2", perm_error_blocked(blocked1_make(1)));
+    err_case("errmsg3", perm_error_declined());
+    err_case("errmsg4", perm_error_corrected(l("do it differently")));
+    err_case("errmsg5", perm_error_not_found(l("per_9")));
+    err_case("errmsg6", perm_error_already_exists(l("per_9")));
+    err_case("errmsg7", perm_error_corrected(l("")));
+    mode_case(0, true, 0); mode_case(1, true, 1); mode_case(2, false, 0); mode_case(3, false, 1);
+    autoreply_case(0, 1, false); autoreply_case(1, 1, true); autoreply_case(2, 0, false); autoreply_case(3, 0, true);
+    out_line(cat2(l("feedback|"), esc(perm_permission_rejected_feedback())));
+    nonint_case(0, true, false); nonint_case(1, true, true); nonint_case(2, false, false); nonint_case(3, false, true);
+    nonintmsg_case("nonintmsg1", "shell", 2, "ls", "pwd");
+    nonintmsg_case("nonintmsg2", "read", 0, "", "");
+    nonintmsg_case("nonintmsg3", "read", 2, "a,b", "c");
+}
+
+fn pbm_case(idx: i64, has_org: bool, org: string) {
+    let o: Option<Str> = None;
+    if has_org { o = Some(l(org)); };
+    out_line(cat3(cat2(l("pbm."), n_str(idx)), l("|"), esc(perm_policy_blocked_message(o))));
+}
+
+fn mm_case(tag: string, managed_kind: i64, action: string, resource: string) {
+    let tt: Str = l(tag);
+    let managed: Vec<PermManagedStatement> = Vec::new();
+    managed_into(&managed, managed_kind);
+    let opts: MpOptions = perm_default_options();
+    let act: Str = l(action);
+    let res: Str = l(resource);
+    let idx: i64 = perm_managed_match(&managed, &opts, None, None, act, res);
+    let shown: Str = l("none");
+    if idx >= 0 {
+        shown = cat5(esc(managed[idx].action), l("|"), esc(managed[idx].resource), l("|"), cat3(esc(managed[idx].effect), l("|"), esc(managed[idx].message)));
+    };
+    out_line(cat3(tt, l("|"), shown));
+    out_line(cat3(tt, l("|decision|"), esc(perm_managed_decision(&managed, act, res))));
+}
+
+fn mm_tool_case(tag: string, tool_action: string, tool_resource: string, action: string, resource: string) {
+    let managed: Vec<PermManagedStatement> = Vec::new();
+    managed_into(&managed, 5);
+    let opts: MpOptions = perm_default_options();
+    let idx: i64 = perm_managed_match(&managed, &opts, Some(l(tool_action)), Some(l(tool_resource)), l(action), l(resource));
+    let shown: Str = l("none");
+    if idx >= 0 { shown = esc(managed[idx].resource); };
+    out_line(cat3(l(tag), l("|"), shown));
+}
+
+fn sec_managed_a() {
+    pbm_case(0, true, "Acme"); pbm_case(1, true, ""); pbm_case(2, false, ""); pbm_case(3, true, "O'Reilly");
+    mm_case("mm1", 1, "tool.use", "shell:rm -rf /");
+    mm_case("mm2", 1, "tool.use", "shell:ls");
+    mm_case("mm3", 1, "tool.use", "read:/secret/x");
+    mm_case("mm4", 1, "tool.use", "read:/public/x");
+    mm_case("mm5", 1, "other", "read:/secret/x");
+    mm_case("mm6", 0, "tool.use", "shell:ls");
+    mm_tool_case("mmc1", "read", "/x/.env", "tool.use", "read:/x/.env");
+    mm_tool_case("mmc2", "read", "C:/x/.env", "tool.use", "read:C:/x/.env");
+    mm_tool_case("mmc3", "shell", "/x/.env", "tool.use", "read:/x/.env");
+}
+
+fn opaque_stmts(idx: i64, out: &Vec<PermManagedStatement>) {
+    if idx == 0 { out.push(stmt("tool.use", "*", "deny", "")); return; };
+    if idx == 1 { out.push(stmt("tool.use", "*", "allow", "")); return; };
+    if idx == 2 { out.push(stmt("tool.use", "shell:*", "allow", "")); return; };
+    if idx == 3 { out.push(stmt("tool.use", "shell:*", "deny", "")); return; };
+    if idx == 4 { out.push(stmt("tool.use", "shell:ls", "deny", "")); return; };
+    if idx == 5 { out.push(stmt("tool.use", "shell:ls", "allow", "")); return; };
+    if idx == 6 { out.push(stmt("tool.use", "read:*", "deny", "")); return; };
+    if idx == 7 { out.push(stmt("tool.use", "read:*", "deny", "")); out.push(stmt("tool.use", "shell:*", "deny", "")); return; };
+    if idx == 8 { out.push(stmt("tool.use", "shell:*", "allow", "")); out.push(stmt("tool.use", "*", "deny", "")); return; };
+    if idx == 9 { out.push(stmt("tool.use", "*", "maybe", "")); return; };
+    if idx == 10 { out.push(stmt("tool.use", "shell:x", "maybe", "")); return; };
+    if idx == 11 { out.push(stmt("experimental.tool.auto", "*", "deny", "")); return; };
+}
+
+fn opaque_case(idx: i64) {
+    let managed: Vec<PermManagedStatement> = Vec::new();
+    opaque_stmts(idx, &managed);
+    out_line(cat5(cat2(l("opaque."), n_str(idx)), l("|"), esc(l("tool.use")), l("|"), b_str(perm_opaque_shell_denied(&managed, l("tool.use")))));
+}
+
+fn sec_managed_b() {
+    opaque_case(0); opaque_case(1); opaque_case(2); opaque_case(3); opaque_case(4);
+    opaque_case(5); opaque_case(6); opaque_case(7); opaque_case(8); opaque_case(9);
+    opaque_case(10); opaque_case(11); opaque_case(12);
+}
+
+fn mtp_full(tag: string, managed_kind: i64, action: string, res_n: i64, r1: string, r2: string, save_kind: i64, save1: string, has_meta: bool, meta_k: string, meta_v: string) {
+    let tt: Str = l(tag);
+    let managed: Vec<PermManagedStatement> = Vec::new();
+    managed_into(&managed, managed_kind);
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, "p", "s", action, res_n, r1, r2);
+    req_save(&r, save_kind, save1, "");
+    req_meta(&r, has_meta, meta_k, meta_v);
+    let opts: MpOptions = perm_default_options();
+    let d: PermManagedToolDecision = perm_managed_tool_policy(&opts, &managed, &r);
+    let shown: Str = l("none");
+    if d.kind == 1 { shown = cat2(l("deny|"), esc(d.message)); };
+    if d.kind == 2 { shown = l("ask"); };
+    out_line(cat3(tt, l("|"), shown));
+    out_line(cat3(tt, l("|save_denied|"), b_str(perm_managed_save_denied(&opts, &managed, &r))));
+}
+
+fn sec_managed_c() {
+    mtp_full("mtp1", 1, "shell", 1, "rm -rf /", "", 0, "", false, "", "");
+    mtp_full("mtp2", 1, "shell", 1, "ls", "", 0, "", false, "", "");
+    mtp_full("mtp3", 1, "read", 2, "/public/x", "/secret/x", 0, "", false, "", "");
+    mtp_full("mtp4", 1, "read", 2, "/secret/x", "/public/x", 0, "", false, "", "");
+    mtp_full("mtp5", 1, "edit", 1, "/a", "", 0, "", false, "", "");
+    mtp_full("mtp6", 1, "read", 1, "/tmp/x", "", 1, "/tmp/*", false, "", "");
+    mtp_full("mtp7", 1, "read", 1, "/a", "", 1, "/tmp/*", false, "", "");
+    mtp_full("mtp8", 2, "shell", 1, "ls", "", 0, "", true, "reason", "opaque");
+    mtp_full("mtp9", 2, "shell", 1, "ls", "", 0, "", false, "", "");
+    mtp_full("mtp10", 2, "read", 1, "/a", "", 0, "", true, "reason", "opaque");
+    mtp_full("mtp11", 3, "shell", 1, "ls", "", 0, "", true, "reason", "x");
+    mtp_full("mtp12", 4, "shell", 1, "rm x", "", 0, "", false, "", "");
+    mtp_full("mtp13", 1, "shell", 0, "", "", 0, "", false, "", "");
+}
+
+fn decide_full(tag: string, nodes: &Vec<PermPolicyNode>, root: i64, opt_kind: i64, u_n: i64, u1a: string, u1r: string, u1e: i64, u2a: string, u2r: string, u2e: i64, managed_kind: i64, saved_n: i64, sa1: string, sr1: string, sa2: string, sr2: string, action: string, res_n: i64, r1: string, r2: string, has_msg: bool, msg: string, save_kind: i64, save1: string, has_meta: bool, meta_k: string, meta_v: string) {
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, "p", "s", action, res_n, r1, r2);
+    req_save(&r, save_kind, save1, "");
+    req_msg(&r, has_msg, msg);
+    req_meta(&r, has_meta, meta_k, meta_v);
+    let saved: Vec<PermSavedPair> = Vec::new();
+    if saved_n >= 1 { saved.push(PermSavedPair { action: l(sa1), resource: l(sr1) }); };
+    if saved_n >= 2 { saved.push(PermSavedPair { action: l(sa2), resource: l(sr2) }); };
+    let managed: Vec<PermManagedStatement> = Vec::new();
+    managed_into(&managed, managed_kind);
+    let opts: MpOptions = perm_default_options();
+    options_into(&opts, opt_kind);
+    let unattended: Vec<PermRule> = Vec::new();
+    if u_n >= 1 { unattended.push(pr(u1a, u1r, u1e)); };
+    if u_n >= 2 { unattended.push(pr(u2a, u2r, u2e)); };
+    let d: PermDecision = perm_decision_allowed();
+    perm_decide(&d, nodes, root, &opts, u_n >= 0, unattended, &managed, &saved, &r);
+    show_decision(l(tag), &d);
+}
+
+fn dpol_root(nodes: &Vec<PermPolicyNode>) -> i64 {
+    let rules: Vec<PermRule> = Vec::new();
+    rules.push(pr("read", "*", 0));
+    rules.push(pr("read", "*.env", 2));
+    rules.push(pr("shell", "*", 1));
+    rules.push(pr("edit", "*", 2));
+    return perm_from_rules(nodes, rulesets1(rules));
+}
+
+fn sec_decide_a() {
+    let nodes: Vec<PermPolicyNode> = Vec::new();
+    let dp: i64 = dpol_root(&nodes);
+    decide_full("dec1", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 0, 0, "", "", "", "", "read", 1, "/a", "", false, "", 0, "", false, "", "");
+    decide_full("dec2", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 0, 0, "", "", "", "", "shell", 1, "ls", "", false, "", 0, "", false, "", "");
+    decide_full("dec3", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 0, 0, "", "", "", "", "shell", 1, "ls", "", true, "because", 0, "", false, "", "");
+    decide_full("dec4", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 0, 0, "", "", "", "", "read", 1, "x.env", "", false, "", 0, "", false, "", "");
+    decide_full("dec5", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 0, 1, "read", "*.env", "", "", "read", 1, "x.env", "", false, "", 0, "", false, "", "");
+    decide_full("dec6", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 0, 1, "read", "/a", "", "", "read", 1, "x.env", "", false, "", 0, "", false, "", "");
+    decide_full("dec7", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 0, 1, "shell", "*", "", "", "shell", 1, "ls", "", false, "", 0, "", false, "", "");
+    decide_full("dec8", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 1, 0, "", "", "", "", "shell", 1, "rm x", "", false, "", 0, "", false, "", "");
+    decide_full("dec9", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 1, 0, "", "", "", "", "edit", 1, "/a", "", false, "", 1, "/a", false, "", "");
+    decide_full("dec10", &nodes, dp, 0, 1, "edit", "*", 0, "", "", 0, 1, 0, "", "", "", "", "edit", 1, "/a", "", false, "", 0, "", false, "", "");
+    decide_full("dec11", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 1, 0, "", "", "", "", "read", 1, "/tmp/x", "", false, "", 1, "/tmp/*", true, "k", "v");
+}
+
+fn sec_decide_b() {
+    let nodes: Vec<PermPolicyNode> = Vec::new();
+    let dp: i64 = dpol_root(&nodes);
+    decide_full("dec12", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 1, 1, "read", "/tmp/*", "", "", "read", 1, "/tmp/x.env", "", false, "", 1, "/tmp/*", false, "", "");
+    decide_full("dec13", &nodes, dp, 0, 1, "edit", "*", 0, "", "", 0, 0, 0, "", "", "", "", "edit", 1, "/a", "", false, "", 0, "", false, "", "");
+    decide_full("dec14", &nodes, dp, 0, 1, "edit", "*", 1, "", "", 0, 0, 0, "", "", "", "", "edit", 1, "/a", "", false, "", 0, "", false, "", "");
+    decide_full("dec15", &nodes, dp, 0, 0, "", "", 0, "", "", 0, 0, 0, "", "", "", "", "edit", 1, "/a", "", false, "", 0, "", false, "", "");
+    decide_full("dec16", &nodes, dp, 0, 2, "read", "*.env", 0, "edit", "*", 2, 0, 0, "", "", "", "", "edit", 1, "/a", "", false, "", 0, "", false, "", "");
+    decide_full("dec17", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 2, 0, "", "", "", "", "shell", 1, "ls", "", false, "", 1, "ls", true, "reason", "opaque");
+    decide_full("dec18", &nodes, dp, 1, 0 - 1, "", "", 0, "", "", 0, 0, 0, "", "", "", "", "read", 1, "X.ENV", "", false, "", 0, "", false, "", "");
+    decide_full("dec19", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 0, 2, "read", "*.env", "read", "/a", "read", 2, "x.env", "/a", false, "", 0, "", false, "", "");
+    decide_full("dec20", &nodes, dp, 0, 0 - 1, "", "", 0, "", "", 0, 0, 0, "", "", "", "", "read", 2, "/a", "x.env", false, "", 1, "*.env", false, "", "");
+    let dp_fb: i64 = perm_fallback(&nodes, pol_single(&nodes, "/a", 0), pol_single(&nodes, "/b", 1));
+    decide_full("dec21", &nodes, dp_fb, 0, 0 - 1, "", "", 0, "", "", 0, 0, 0, "", "", "", "", "read", 1, "/b", "", false, "", 0, "", false, "", "");
+    decide_full("dec22", &nodes, dp_fb, 0, 0 - 1, "", "", 0, "", "", 0, 0, 0, "", "", "", "", "read", 1, "/c", "", false, "", 0, "", false, "", "");
+}
+
+fn cr_case(tag: string, ans_session: string, ans_scope_kind: i64, ans_scope: string, oth_session: string, oth_scope_kind: i64, oth_scope: string) {
+    let ans: PermRequest = perm_request_defaults();
+    req_into(&ans, "p", ans_session, "read", 1, "/a", "");
+    if ans_scope_kind == 1 { ans.scope = Some(l(ans_scope)); };
+    let oth: PermRequest = perm_request_defaults();
+    req_into(&oth, "p", oth_session, "read", 1, "/a", "");
+    if oth_scope_kind == 1 { oth.scope = Some(l(oth_scope)); };
+    out_line(cat3(l(tag), l("|"), b_str(perm_cascade_reaches(&ans, &oth))));
+}
+
+fn sec_cascade() {
+    cr_case("cr1", "s1", 1, "prj", "s2", 1, "prj");
+    cr_case("cr2", "s1", 1, "prj", "s1", 1, "other");
+    cr_case("cr3", "s1", 1, "", "s1", 1, "");
+    cr_case("cr4", "s1", 1, "", "s2", 1, "");
+    cr_case("cr5", "s1", 0, "", "s1", 1, "prj");
+    cr_case("cr6", "s1", 1, "prj", "s1", 0, "");
+    cr_case("cr7", "s1", 0, "", "s2", 0, "");
+    cr_case("cr8", "s1", 0, "", "s1", 0, "");
+}
+
+fn ask_full(tag: string, store: &PermStore, id: string, session: string, action: string, res: string, save_kind: i64, save1: string, save2: string, src_msg: string, src_id: string, scope: string, required: bool) {
+    let tt: Str = l(tag);
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, id, session, action, 1, res, "");
+    req_save(&r, save_kind, save1, save2);
+    req_source(&r, src_msg, src_id);
+    req_scope(&r, scope);
+    r.required = required;
+    let res2: PermAskResult = perm_store_ask(store, r);
+    if res2.ok {
+        out_line(cat3(tt, l("|ok|"), perm_effect_to_string(res2.effect)));
+    } else {
+        out_line(cat3(tt, l("|error|"), esc(perm_error_message(&res2.error))));
+    };
+}
+
+fn reply_full(tag: string, store: &PermStore, id: string, reply: i64, has_msg: bool, msg: string) {
+    let tt: Str = l(tag);
+    let message: Option<Str> = None;
+    if has_msg { message = Some(l(msg)); };
+    let res: PermUnitResult = perm_store_reply(store, l(id), reply, message);
+    if res.ok {
+        out_line(cat2(tt, l("|ok")));
+    } else {
+        out_line(cat3(tt, l("|error|"), esc(perm_error_message(&res.error))));
+    };
+}
+
+fn store_pending_lines(tt: Str, store: &PermStore) {
+    let pending: Vec<PermRequest> = perm_list_pending(store);
+    out_line(cat3(tt, l("|pending|"), n_str(len(pending))));
+    let i: i64 = 0;
+    while i < len(pending) {
+        out_line(cat4(cat2(tt, l("|pending.")), n_str(i), l("|"), esc(pending[i].id)));
+        i = i + 1;
+    }
+    out_line(cat3(tt, l("|saved|"), n_str(len(store.saved))));
+    i = 0;
+    while i < len(store.saved) {
+        out_line(cat4(cat2(tt, l("|saved.")), n_str(i), l("|"), cat3(esc(store.saved[i].action), l("|"), esc(store.saved[i].resource))));
+        i = i + 1;
+    }
+}
+
+fn pending_case(tag: string, store: &PermStore) {
+    let tt: Str = l(tag);
+    store_pending_lines(tt, store);
+    let i: i64 = 0;
+    while i < len(store.pending) {
+        let shown: Str = l("pending");
+        if store.pending[i].outcome_kind == 1 { shown = l("approved"); };
+        if store.pending[i].outcome_kind == 2 { shown = cat2(l("rejected|"), opt_str_show(store.pending[i].outcome_msg)); };
+        out_line(cat4(cat2(tt, l("|outcome.")), n_str(i), l("|"), shown));
+        i = i + 1;
+    }
+}
+
+fn sec_store_a() {
+    let nodes: Vec<PermPolicyNode> = Vec::new();
+    let root: i64 = dpol_root(&nodes);
+    let store: PermStore = perm_create_store(nodes, root);
+    ask_full("st1", &store, "a1", "s1", "read", "/a", 0, "", "", "", "", "", false);
+    pending_case("st1", &store);
+    ask_full("st2", &store, "a2", "s1", "shell", "ls", 0, "", "", "", "", "", false);
+    ask_full("st3", &store, "a3", "s1", "read", "x.env", 1, "*.env", "", "m1", "c1", "", false);
+    ask_full("st4", &store, "a4", "s1", "edit", "/b", 0, "", "", "m1", "c2", "", false);
+    ask_full("st5", &store, "a5", "s2", "edit", "/c", 0, "", "", "m1", "c3", "", false);
+    ask_full("st6", &store, "a6", "s1", "edit", "/d", 0, "", "", "m2", "c4", "", false);
+    ask_full("st7", &store, "a3", "s1", "read", "y.env", 0, "", "", "", "", "", false);
+    pending_case("st7", &store);
+    reply_full("st8", &store, "nope", 0, false, "");
+    reply_full("st9", &store, "a4", 0, false, "");
+    pending_case("st9", &store);
+    reply_full("st10", &store, "a3", 1, false, "");
+    pending_case("st10", &store);
+    ask_full("st11", &store, "a7", "s9", "read", "z.env", 0, "", "", "", "", "", false);
+    ask_full("st12", &store, "a8", "s1", "read", "w.env", 1, "*.env", "", "", "", "prj", false);
+    ask_full("st13", &store, "a9", "s2", "read", "v.env", 1, "*.env", "", "", "", "prj", false);
+    pending_case("st13", &store);
+    reply_full("st14", &store, "a6", 2, true, "no way");
+    pending_case("st14", &store);
+    reply_full("st15", &store, "a5", 2, false, "");
+    pending_case("st15", &store);
+}
+
+fn sec_store_b() {
+    let nodes: Vec<PermPolicyNode> = Vec::new();
+    let root: i64 = dpol_root(&nodes);
+    let store: PermStore = perm_create_store(nodes, root);
+    ask_full("t1", &store, "b1", "s1", "edit", "/1", 0, "", "", "", "", "", false);
+    ask_full("t2", &store, "b2", "s1", "edit", "/2", 0, "", "", "", "", "", false);
+    ask_full("t3", &store, "b3", "s2", "edit", "/3", 0, "", "", "", "", "", false);
+    ask_full("t4", &store, "b4", "s1", "edit", "/4", 0, "", "", "m9", "c9", "", false);
+    store_pending_lines(l("t4"), &store);
+    reply_full("t5", &store, "b1", 2, false, "");
+    store_pending_lines(l("t5"), &store);
+    ask_full("t6", &store, "b5", "s1", "read", "q.env", 1, "*.env", "", "", "", "prj", false);
+    ask_full("t7", &store, "b6", "s2", "read", "q.env", 0, "", "", "", "", "prj", false);
+    ask_full("t8", &store, "b7", "s2", "read", "q.env", 0, "", "", "", "", "other", false);
+    ask_full("t9", &store, "b8", "s1", "read", "q.env", 0, "", "", "", "", "", false);
+    ask_full("t10", &store, "b9", "s1", "read", "q.env", 0, "", "", "", "", "", true);
+    ask_full("t11", &store, "b10", "s1", "edit", "/e", 0, "", "", "", "", "", false);
+    store_pending_lines(l("t11"), &store);
+    reply_full("t12", &store, "b5", 1, false, "");
+    store_pending_lines(l("t12"), &store);
+    ask_full("t13", &store, "b11", "s1", "edit", "/f", 3, "", "", "", "", "", false);
+    ask_full("t14", &store, "b12", "s1", "edit", "/g", 1, "/g", "", "", "", "", true);
+    reply_full("t15", &store, "b12", 1, false, "");
+    store_pending_lines(l("t15"), &store);
+    reply_full("t16", &store, "b11", 1, false, "");
+    store_pending_lines(l("t16"), &store);
+    ask_full("t17", &store, "b13", "s1", "edit", "/h", 2, "/h", "/h", "", "", "", false);
+    reply_full("t18", &store, "b13", 1, false, "");
+    store_pending_lines(l("t18"), &store);
+}
+
+fn strs1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(l(a));
+    return v;
+}
+
+fn leaf_case(tag: string, g: &PermGlobals, action: string, res: string, save_kind: i64, save1: string, has_meta: bool) {
+    let tt: Str = l(tag);
+    let r: PermLeafRequest = PermLeafRequest { action: l(action), resources: strs1(res), save: None, metadata: Vec::new() };
+    if save_kind == 1 { r.save = Some(strs1(save1)); };
+    if has_meta { r.metadata.push(JsonField { key: l("k"), value: Json::Int(1) }); };
+    let res2: PermAuthResult = perm_assert_leaf(g, &r);
+    if res2.ok {
+        out_line(cat2(tt, l("|ok")));
+    } else {
+        out_line(cat3(tt, l("|error|"), esc(res2.err)));
+    };
+}
+
+fn publish_case(tag: string, g: &PermGlobals, provider: string, destination: string, visibility: string, title: string) {
+    let tt: Str = l(tag);
+    if g.publish_kind == 0 {
+        out_line(cat2(tt, l("|none")));
+        return;
+    };
+    let t: PermPublishTarget = PermPublishTarget { provider: l(provider), destination: l(destination), visibility: l(visibility), title: l(title) };
+    let res: PermAuthResult = perm_publish_authorize(g, &t);
+    if res.ok {
+        out_line(cat2(tt, l("|ok")));
+    } else {
+        out_line(cat3(tt, l("|error|"), esc(res.err)));
+    };
+}
+
+fn content_case(tag: string, g: &PermGlobals) {
+    let tt: Str = l(tag);
+    match g.pending_content {
+        Some(items) => {
+            out_line(cat3(tt, l("|"), n_str(len(items))));
+            let i: i64 = 0;
+            while i < len(items) {
+                if items[i].kind == 0 {
+                    out_line(cat4(cat2(tt, l(".")), n_str(i), l("|text|"), esc(items[i].text)));
+                } else {
+                    out_line(cat4(cat2(tt, l(".")), n_str(i), l("|file|"), cat5(esc(items[i].uri), l("|"), esc(items[i].mime), l("|"), opt_str_show(items[i].name))));
+                };
+                i = i + 1;
+            }
+        },
+        None => { out_line(cat2(tt, l("|none"))); }
+    };
+}
+
+fn sec_globals() {
+    let g: PermGlobals = perm_globals_new();
+    leaf_case("leaf1", &g, "shell", "ls", 0, "", false);
+    perm_set_leaf_authorizer(&g, 3, l(""));
+    g.leaf_table.push(PermLeafRule { action: l("shell"), resources: strs1("/etc"), ok: false, err: l("no shell on /etc") });
+    g.leaf_table.push(PermLeafRule { action: l("read"), resources: strs1("/a"), ok: false, err: l("reads blocked") });
+    leaf_case("leaf2", &g, "shell", "/etc", 0, "", false);
+    leaf_case("leaf3", &g, "shell", "/tmp", 0, "", false);
+    leaf_case("leaf4", &g, "read", "/a", 1, "/a", true);
+    leaf_case("leaf5", &g, "edit", "/a", 0, "", false);
+    perm_set_leaf_authorizer(&g, 0, l(""));
+    leaf_case("leaf6", &g, "read", "/a", 0, "", false);
+    publish_case("pub1", &g, "gh", "repo", "public", "T");
+    perm_set_publish_authorizer(&g, 3, l(""));
+    g.publish_table.push(PermPublishRule { provider: l("gh"), destination: l("repo"), visibility: l("public"), title: l("T"), ok: false, err: l("public blocked") });
+    publish_case("pub2", &g, "gh", "repo", "public", "T");
+    publish_case("pub3", &g, "gh", "repo", "private", "T");
+    publish_case("pub4", &g, "other", "repo", "public", "T");
+    perm_set_publish_authorizer(&g, 0, l(""));
+    publish_case("pub5", &g, "gh", "repo", "public", "T");
+    content_case("content1", &g);
+    let items: Vec<PermToolContent> = Vec::new();
+    items.push(perm_tool_text(l("hello")));
+    items.push(perm_tool_file(l("file:///x.png"), l("image/png"), Some(l("x.png"))));
+    items.push(perm_tool_file(l("data:,"), l("text/plain"), None));
+    perm_set_pending_tool_content(&g, Some(items));
+    content_case("content2", &g);
+    let empty_items: Vec<PermToolContent> = Vec::new();
+    perm_set_pending_tool_content(&g, Some(empty_items));
+    content_case("content3", &g);
+    perm_set_pending_tool_content(&g, None);
+    content_case("content4", &g);
+}
+
+fn event_line(ev: &PermEvent) -> Str {
+    if ev.kind == 0 {
+        let joined: Str = l("");
+        let i: i64 = 0;
+        while i < len(ev.request.resources) {
+            if i > 0 { joined = cat2(joined, l(",")); };
+            joined = cat2(joined, esc(ev.request.resources[i]));
+            i = i + 1;
+        }
+        return cat5(l("asked|"), esc(ev.request.id), l("|"), esc(ev.request.session_id), cat3(l("|"), esc(ev.request.action), cat2(l("|"), joined)));
+    };
+    return cat5(l("replied|"), esc(ev.session_id), l("|"), esc(ev.request_id), cat2(l("|"), perm_reply_to_string(ev.reply)));
+}
+
+fn sort_strs(v: &Vec<Str>) {
+    let i: i64 = 1;
+    while i < len(v) {
+        let j: i64 = i;
+        while j > 0 && perm_str_compare(v[j - 1], v[j]) > 0 {
+            let tmp: Str = v[j - 1];
+            v[j - 1] = v[j];
+            v[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn drain_events(tag: string, reg: &PermRegistry) {
+    let tt: Str = l(tag);
+    let lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(reg.events) {
+        lines.push(event_line(&reg.events[i]));
+        i = i + 1;
+    }
+    while len(reg.events) > 0 { let dropped: PermEvent = reg.events.pop().unwrap(); }
+    sort_strs(&lines);
+    out_line(cat3(tt, l("|events|"), n_str(len(lines))));
+    i = 0;
+    while i < len(lines) {
+        out_line(cat4(cat2(tt, l("|event.")), n_str(i), l("|"), lines[i]));
+        i = i + 1;
+    }
+}
+
+fn pending_reg(tag: string, reg: &PermRegistry) {
+    let tt: Str = l(tag);
+    let pending: Vec<PermRequest> = perm_pending_requests(reg);
+    out_line(cat3(tt, l("|pending|"), n_str(len(pending))));
+    let i: i64 = 0;
+    while i < len(pending) {
+        out_line(cat4(cat2(tt, l("|pending.")), n_str(i), l("|"), esc(pending[i].id)));
+        i = i + 1;
+    }
+}
+
+fn reg_case(tag: string, reg: &PermRegistry, id: string, session: string, action: string, res: string, save_kind: i64, save1: string, src_msg: string, src_id: string, scope: string, required: bool) {
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, id, session, action, 1, res, "");
+    req_save(&r, save_kind, save1, "");
+    req_source(&r, src_msg, src_id);
+    req_scope(&r, scope);
+    r.required = required;
+    out_line(cat3(l(tag), l("|"), b_str(perm_register_pending(reg, r))));
+}
+
+fn resolve_case(tag: string, reg: &PermRegistry, id: string, reply: i64, has_msg: bool, msg: string) {
+    let message: Option<Str> = None;
+    if has_msg { message = Some(l(msg)); };
+    out_line(cat3(l(tag), l("|"), b_str(perm_resolve_pending(reg, l(id), reply, message))));
+}
+
+fn wait_case(tag: string, reg: &PermRegistry, id: string, session: string, action: string, res: string) {
+    let tt: Str = l(tag);
+    let r: PermRequest = perm_request_defaults();
+    req_into(&r, id, session, action, 1, res, "");
+    let w: PermWaitResult = perm_wait_reply(reg, r);
+    if w.answered {
+        out_line(cat5(tt, l("|"), perm_reply_to_string(w.reply), l("|"), opt_str_show(w.msg)));
+    } else {
+        out_line(cat2(tt, l("|unanswered")));
+    };
+}
+
+fn find_case_full(tag: string, reg: &PermRegistry, id: string) {
+    let tt: Str = l(tag);
+    match perm_find_pending(reg, l(id)) {
+        Some(r) => { out_line(cat5(tt, l("|"), esc(r.id), l("|"), esc(r.action))); },
+        None => { out_line(cat2(tt, l("|none"))); }
+    };
+}
+
+fn find_case_some(tag: string, reg: &PermRegistry, id: string) {
+    let tt: Str = l(tag);
+    match perm_find_pending(reg, l(id)) {
+        Some(r) => { out_line(cat2(tt, l("|some"))); },
+        None => { out_line(cat2(tt, l("|none"))); }
+    };
+}
+
+fn sec_registry_a(reg: &PermRegistry) {
+    reg_case("reg1", reg, "w1", "s1", "read", "x.env", 1, "*.env", "", "", "prj", false);
+    reg_case("reg2", reg, "w1", "s1", "read", "y.env", 0, "", "", "", "", false);
+    reg_case("reg3", reg, "w2", "s1", "edit", "/a", 0, "", "m1", "c1", "", false);
+    reg_case("reg4", reg, "w3", "s2", "edit", "/b", 0, "", "m1", "c2", "", false);
+    reg_case("reg5", reg, "w4", "s1", "edit", "/c", 0, "", "m2", "c3", "", false);
+    pending_reg("reg5", reg);
+    drain_events("reg5", reg);
+    find_case_full("find1", reg, "w2");
+    find_case_some("find2", reg, "nope");
+    let sess: Vec<PermRequest> = perm_for_session(reg, l("s1"));
+    out_line(cat3(l("forsess|"), n_str(len(sess)), l("")));
+    let i: i64 = 0;
+    while i < len(sess) {
+        out_line(cat5(l("forsess."), n_str(i), l("|"), esc(sess[i].id), l("")));
+        i = i + 1;
+    }
+    resolve_case("resolve1", reg, "nope", 0, false, "");
+    resolve_case("resolve2", reg, "w2", 0, false, "");
+    pending_reg("resolve2", reg);
+    drain_events("resolve2", reg);
+    resolve_case("resolve3", reg, "w2", 0, false, "");
+    find_case_some("find3", reg, "w2");
+    wait_case("wait1", reg, "w2", "s1", "edit", "/a");
+    pending_reg("wait1", reg);
+}
+
+fn sec_registry_b(reg: &PermRegistry) {
+    reg_case("reg6", reg, "w5", "s2", "read", "z.env", 0, "", "", "", "prj", false);
+    reg_case("reg7", reg, "w6", "s2", "read", "z.env", 0, "", "", "", "other", false);
+    reg_case("reg8", reg, "w7", "s1", "read", "a.txt", 0, "", "", "", "", false);
+    reg_case("reg9", reg, "w8", "s1", "read", "b.env", 0, "", "", "", "", true);
+    reg_case("reg10", reg, "w9", "s1", "edit", "b.env", 0, "", "", "", "", false);
+    drain_events("reg10", reg);
+    resolve_case("resolve4", reg, "w1", 1, false, "");
+    pending_reg("resolve4", reg);
+    drain_events("resolve4", reg);
+    wait_case("wait2", reg, "w5", "s2", "read", "z.env");
+    wait_case("wait3", reg, "w1", "s1", "read", "x.env");
+    pending_reg("wait3", reg);
+    resolve_case("resolve5", reg, "w4", 2, true, "no");
+    pending_reg("resolve5", reg);
+    drain_events("resolve5", reg);
+}
+
+fn sec_registry_c(reg: &PermRegistry) {
+    reg_case("reg11", reg, "w10", "s1", "edit", "/x", 0, "", "m5", "c5", "", false);
+    reg_case("reg12", reg, "w11", "s1", "edit", "/y", 0, "", "m5", "c6", "", false);
+    reg_case("reg13", reg, "w12", "s1", "edit", "/z", 0, "", "", "", "", false);
+    drain_events("reg13", reg);
+    resolve_case("resolve6", reg, "w10", 2, true, "stop");
+    pending_reg("resolve6", reg);
+    drain_events("resolve6", reg);
+    wait_case("wait4", reg, "w11", "s1", "edit", "/y");
+    wait_case("wait5", reg, "w10", "s1", "edit", "/x");
+    perm_remove_pending(reg, l("w12"));
+    pending_reg("remove1", reg);
+    perm_remove_pending(reg, l("w12"));
+    pending_reg("remove2", reg);
+}
+
+fn sec_registry_d(reg: &PermRegistry) {
+    reg_case("reg14", reg, "w13", "s7", "read", "/a", 0, "", "", "", "", false);
+    reg_case("reg15", reg, "w14", "s7", "read", "/b", 0, "", "", "", "", false);
+    reg_case("reg16", reg, "w15", "s8", "read", "/c", 0, "", "", "", "", false);
+    resolve_case("resolve7", reg, "w14", 0, false, "");
+    drain_events("resolve7", reg);
+    perm_reject_session(reg, l("s7"));
+    pending_reg("rejectsess", reg);
+    drain_events("rejectsess", reg);
+    find_case_some("find4", reg, "w13");
+    reg_case("reg17", reg, "w13", "s7", "read", "/a", 0, "", "", "", "", false);
+    pending_reg("reg17", reg);
+    drain_events("reg17", reg);
+    reg_case("waitfresh", reg, "w20", "s9", "read", "/q", 0, "", "", "", "", false);
+    pending_reg("waitfresh", reg);
+    drain_events("waitfresh", reg);
+    resolve_case("resolve8", reg, "w20", 2, true, "bye");
+    wait_case("wait6", reg, "w20", "s9", "read", "/q");
+    pending_reg("wait6", reg);
+    drain_events("wait6", reg);
+    perm_set_event_hook(reg, 2);
+    reg_case("hookraise", reg, "w21", "s9", "read", "/r", 0, "", "", "", "", false);
+    resolve_case("hookraise2", reg, "w21", 0, false, "");
+    perm_set_event_hook(reg, 0);
+    reg_case("hooknoop", reg, "w22", "s9", "read", "/s", 0, "", "", "", "", false);
+    pending_reg("final", reg);
+}
+
+fn main() {
+    sec_effect();
+    sec_id();
+    sec_req1();
+    sec_req2();
+    sec_g6();
+    sec_g6d();
+    sec_jm();
+    sec_mj();
+    sec_fos_a();
+    sec_fos_b();
+    sec_fos_c();
+    sec_fos_d();
+    sec_wc_a();
+    sec_wc_b();
+    sec_wci();
+    sec_cu();
+    sec_fold();
+    sec_tok();
+    sec_pattern_helpers();
+    sec_pattern_helpers_b();
+    sec_ignores_case();
+    sec_policy_a();
+    sec_policy_b();
+    sec_policy_c();
+    sec_rules_json();
+    sec_builtin();
+    sec_expand_home();
+    sec_site();
+    sec_errors_mode();
+    sec_managed_a();
+    sec_managed_b();
+    sec_managed_c();
+    sec_decide_a();
+    sec_decide_b();
+    sec_cascade();
+    sec_store_a();
+    sec_store_b();
+    sec_globals();
+    let reg: PermRegistry = perm_registry_new();
+    perm_set_event_hook(&reg, 1);
+    sec_registry_a(&reg);
+    sec_registry_b(&reg);
+    sec_registry_c(&reg);
+    sec_registry_d(&reg);
+}

@@ -1,0 +1,6 @@
+[crate]
+name = "permission"
+version = "0.1.0"
+entry = "src/permission.sla"
+deps = ["str_util", "message", "json", "managed_policy"]
+oracle = "lib/permission.ml"
