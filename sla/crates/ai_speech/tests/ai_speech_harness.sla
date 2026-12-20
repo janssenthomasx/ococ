@@ -1,0 +1,815 @@
+@import "../src/ai_speech.sla"
+
+// Differential harness for ai_speech: mirrors
+// ai_speech_oracle.ml case for case (same labels, same
+// input bytes, same canonical lines). Strings print via
+// h_quote (OCaml Printf %S); floats print as u64 bits in
+// 16-digit lowercase hex; long string payloads print as
+// length + FNV-1a hash + quoted 24-byte head.
+
+fn h_quote(s: Str) -> Str {
+    let printable: Str = asp_lit(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~");
+    let digits: Str = asp_lit("0123456789");
+    let out: Str = asp_lit("\"");
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 {
+            out = str_cat(out, asp_lit("\\\""));
+        } else if b == 92 {
+            out = str_cat(out, asp_lit("\\\\"));
+        } else if b == 10 {
+            out = str_cat(out, asp_lit("\\n"));
+        } else if b == 13 {
+            out = str_cat(out, asp_lit("\\r"));
+        } else if b == 9 {
+            out = str_cat(out, asp_lit("\\t"));
+        } else if b == 8 {
+            out = str_cat(out, asp_lit("\\b"));
+        } else if b < 32 || b >= 127 {
+            out = str_cat(out, asp_lit("\\"));
+            out = str_cat(out, str_sub(digits, (b / 100) as u64, 1));
+            out = str_cat(out, str_sub(digits, ((b / 10) % 10) as u64, 1));
+            out = str_cat(out, str_sub(digits, (b % 10) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(printable, (b - 32) as u64, 1));
+        };
+        i = i + 1;
+    }
+    return str_cat(out, asp_lit("\""));
+}
+
+fn h_hex64(v: u64) -> Str {
+    let hexd: Str = asp_lit("0123456789abcdef");
+    let out: Str = asp_lit("");
+    let sh: i64 = 60;
+    while sh >= 0 {
+        let d: u64 = (v >> (sh as u64)) & 15;
+        out = str_cat(out, str_sub(hexd, d, 1));
+        sh = sh - 4;
+    }
+    return out;
+}
+
+fn h_fnv(s: Str) -> u64 {
+    let h: u64 = 14695981039346656037;
+    let i: u64 = 0;
+    while i < s.len {
+        h = (h ^ (str_byte(s, i) as u64)) * 1099511628211;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn h_head(s: Str) -> Str {
+    let n: u64 = s.len;
+    if n > 24 { n = 24; };
+    return h_quote(str_sub(s, 0, n));
+}
+
+fn h_payload(s: Str) -> Str {
+    return str_cat(
+        str_cat(str_cat(asp_lit("len="), asp_i64_s(s.len as i64)),
+            str_cat(asp_lit(" hash="), h_hex64(h_fnv(s)))),
+        str_cat(asp_lit(" head="), h_head(s)));
+}
+
+fn line(tag: string, payload: Str) {
+    str_println(str_cat(str_cat(asp_lit(tag), asp_lit(" ")), payload));
+}
+
+fn so(s: string) -> Option<Str> {
+    return Some(asp_lit(s));
+}
+
+fn no() -> Option<Str> {
+    return None;
+}
+
+fn bytes_str(bs: Vec<i64>) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bs) {
+        v.push(bs[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn bv3(a: i64, b: i64, c: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn bv2(a: i64, b: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn bv1(a: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn b2s(b: bool) -> Str {
+    if b { return asp_lit("true"); };
+    return asp_lit("false");
+}
+
+fn opt_i64_s(o: Option<i64>) -> Str {
+    return match o {
+        Some(n) => { asp_i64_s(n) },
+        None => { asp_lit("none") }
+    };
+}
+
+fn opt_str_s(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { h_quote(s) },
+        None => { asp_lit("none") }
+    };
+}
+
+fn desc_s(d: AspDescribed) -> Str {
+    let out: Str = str_cat(asp_lit("mt="), h_quote(d.media_type));
+    return match d.info {
+        Some(info) => {
+            str_cat(out, str_cat(
+                str_cat(asp_lit(" fmt="), h_quote(info.format)),
+                str_cat(
+                    str_cat(asp_lit(" enc="), opt_str_s(info.encoding)),
+                    str_cat(
+                        str_cat(asp_lit(" rate="), opt_i64_s(info.sample_rate)),
+                        str_cat(asp_lit(" ch="), opt_i64_s(info.channels))))))
+        },
+        None => { str_cat(out, asp_lit(" info=none")) }
+    };
+}
+
+fn unsup_s(o: Option<AspUnsupported>) -> Str {
+    return match o {
+        Some(u) => {
+            str_cat(
+                str_cat(asp_lit("op="), h_quote(u.operation)),
+                str_cat(
+                    str_cat(asp_lit(" prov="), h_quote(u.provider)),
+                    str_cat(asp_lit(" route="), h_quote(u.route))))
+        },
+        None => { asp_lit("none") }
+    };
+}
+
+fn err_s(o: Option<AspStreamError>) -> Str {
+    return match o {
+        Some(e) => {
+            match e {
+                AspStreamError::ProviderIncomplete => { asp_lit("provider_incomplete") },
+                AspStreamError::InvalidOutput(s) => {
+                    str_cat(asp_lit("invalid_output "), h_payload(s))
+                },
+                AspStreamError::InvalidRequest(s) => {
+                    str_cat(asp_lit("invalid_request "), h_payload(s))
+                },
+                AspStreamError::ContentFilter(s) => {
+                    str_cat(asp_lit("content_filter "), h_payload(s))
+                }
+            }
+        },
+        None => { asp_lit("none") }
+    };
+}
+
+fn pm(tag: string, format: string) {
+    line(tag, h_quote(asp_mime_of_format(asp_lit(format))));
+}
+
+fn pd_o(tag: string, format: Option<Str>, native_format: Option<Str>) {
+    line(tag, desc_s(asp_describe_openai(format, native_format)));
+}
+
+fn pd_d(tag: string, encoding: Option<Str>, container: Option<Str>, sample_rate: Option<i64>) {
+    line(tag, desc_s(asp_describe_deepgram(encoding, container, sample_rate)));
+}
+
+fn ps(tag: string, mime: Option<Str>) {
+    line(tag, opt_i64_s(asp_sample_rate_of_mime(mime)));
+}
+
+fn pd_g(tag: string, mime: Option<Str>) {
+    line(tag, desc_s(asp_describe_google(mime)));
+}
+
+fn pp(tag: string, route: string) {
+    line(tag, h_quote(asp_provider_of_route(asp_lit(route))));
+}
+
+fn pg(tag: string, model: string) {
+    line(tag, b2s(asp_is_gemini_38_tts(asp_lit(model))));
+}
+
+fn pga(tag: string, model: string) {
+    line(tag, b2s(asp_is_gemini_38(asp_lit(model))));
+}
+
+fn sec_mime() {
+    pm("m01", "wav");
+    pm("m02", "pcm");
+    pm("m03", "opus");
+    pm("m04", "aac");
+    pm("m05", "flac");
+    pm("m06", "mp3");
+    pm("m07", "");
+    pm("m08", "WAV");
+    pm("m09", "mp4");
+    pm("m10", " wav");
+    pm("m11", "ogg");
+}
+
+fn sec_openai() {
+    pd_o("do01", no(), no());
+    pd_o("do02", so("wav"), no());
+    pd_o("do03", so("wav"), so("pcm"));
+    pd_o("do04", no(), so("pcm"));
+    pd_o("do05", so("pcm"), so("mp3"));
+    pd_o("do06", so(""), no());
+    pd_o("do07", so("opus"), so(""));
+    pd_o("do08", so("flac"), so("aac"));
+    pd_o("do09", no(), so(""));
+    pd_o("do10", so("PCM"), no());
+}
+
+fn sec_deepgram() {
+    pd_d("dd01", no(), no(), None);
+    pd_d("dd02", so("linear16"), no(), None);
+    pd_d("dd03", so("linear16"), so("none"), None);
+    pd_d("dd04", so("linear16"), so("none"), so_i(44100));
+    pd_d("dd05", so("mulaw"), so("none"), None);
+    pd_d("dd06", so("alaw"), so("none"), so_i(0));
+    pd_d("dd07", so("mulaw"), so("wav"), None);
+    pd_d("dd08", so("linear16"), so("mp3"), None);
+    pd_d("dd09", so("mp3"), no(), None);
+    pd_d("dd10", so("opus"), so("none"), None);
+    pd_d("dd11", no(), so("wav"), None);
+    pd_d("dd12", so(""), no(), None);
+    pd_d("dd13", so("alaw"), no(), so_i(16000));
+    pd_d("dd14", so("linear16"), so(""), None);
+    pd_d("dd15", so("pcm"), so("none"), None);
+    pd_d("dd16", so("mulaw"), so("none"), so_i(-1));
+    pd_d("dd17", no(), so("none"), None);
+    pd_d("dd18", so("LINEAR16"), so("none"), None);
+}
+
+fn so_i(n: i64) -> Option<i64> {
+    return Some(n);
+}
+
+fn sec_rate() {
+    ps("s01", no());
+    ps("s02", so(""));
+    ps("s03", so("audio/L16;codec=pcm;rate=16000"));
+    ps("s04", so("RATE=8000"));
+    ps("s05", so("rate="));
+    ps("s06", so("rate=abc"));
+    ps("s07", so("rate=12x34"));
+    ps("s08", so("xrate=5"));
+    ps("s09", so("rate=007"));
+    ps("s10", so("rate=99999999999999999999"));
+    ps("s11", so("rate=4611686018427387903"));
+    ps("s12", so("rate=4611686018427387904"));
+    ps("s13", so("rate=5;rate=9"));
+    ps("s14", so("rat=5"));
+    ps("s15", so("rate"));
+    ps("s16", so("abrate=42"));
+    ps("s17", so("rate= 5"));
+    ps("s18", so("rate=0000000000000000000000000000000000000000000000000000000000000000000000000000000005"));
+    ps("s19", so("audio/wav;rate=0"));
+    ps("s20", so("Rate=11025"));
+    ps("s21", so("rate==5"));
+    ps("s22", so("rrate=3"));
+}
+
+fn sec_google() {
+    pd_g("dg01", no());
+    pd_g("dg02", so("audio/wav"));
+    pd_g("dg03", so("audio/wav;rate=8000"));
+    pd_g("dg04", so("AUDIO/WAV"));
+    pd_g("dg05", so(" audio/wav ; x"));
+    pd_g("dg06", so("audio/L16;codec=pcm;rate=16000"));
+    pd_g("dg07", so("audio/L16"));
+    pd_g("dg08", so(""));
+    pd_g("dg09", so("audio/wavx"));
+    pd_g("dg10", so("text/plain;rate=abc"));
+    pd_g("dg11", so("audio/wav;rate=0"));
+    pd_g("dg12", so(";rate=5"));
+    pd_g("dg13", so("AUDIO/L16;RATE=11025"));
+    pd_g("dg14", so("audio/wav;"));
+    pd_g("dg15", so("  audio/wav"));
+    pd_g("dg16", so("audio/wav "));
+    pd_g("dg17", so("audio/L16;rate=99999999999999999999"));
+}
+
+fn sec_provider_gemini() {
+    pp("p01", "openai-speech");
+    pp("p02", "google-speech");
+    pp("p03", "elevenlabs-speech");
+    pp("p04", "cartesia-speech");
+    pp("p05", "deepgram-speech");
+    pp("p06", "xai-speech");
+    pp("p07", "other");
+    pp("p08", "");
+    pp("p09", "openai");
+    pp("p10", "OpenAI-Speech");
+    pg("g01", "gemini-3.8-foo-tts");
+    pg("g02", "gemini-3.8-foo-tts-preview");
+    pg("g03", "gemini-3.8-tts");
+    pg("g04", "gemini-3.8-tts-x");
+    pg("g05", "gemini-3.8-foo-ttsx");
+    pg("g06", "gemini-3.8-");
+    pg("g07", "gemini-3.8");
+    pg("g08", "gemini-3.9-foo-tts");
+    pg("g09", "xgemini-3.8-foo-tts");
+    pg("g10", "gemini-3.8-a-tts-b-tts");
+    pg("g11", "gemini-3.8--tts");
+    pg("g12", "gemini-3.8-foo-TTS");
+    pg("g13", "gemini-3.8-foo-tt");
+    pg("g14", "gemini-3.8-foo-tts-");
+    pg("g15", "GEMINI-3.8-foo-tts");
+    pg("g16", "gemini-3.8-ttts");
+    pg("g17", "gemini-3.8-x-tts");
+    pg("g18", "gemini-3.8-foo-tts2");
+    pga("ga01", "gemini-3.8-foo-tts");
+    pga("ga02", "gemini-3.8-foo");
+}
+
+fn pu(tag: string, route: string, model: string, format: Option<Str>, timestamps: bool, instructions: Option<Str>, voice: Option<Str>, stream: bool) {
+    line(tag, unsup_s(asp_check_unsupported(asp_lit(route), asp_lit(model), format, timestamps, instructions, voice, stream)));
+}
+
+fn puf(tag: string, speed: Option<u64>, language: Option<Str>, provider: Option<Str>, language_allowed: bool, route: string, model: string, format: Option<Str>, timestamps: bool, instructions: Option<Str>, voice: Option<Str>, stream: bool) {
+    line(tag, unsup_s(asp_check_unsupported_full(speed, language, provider, language_allowed, asp_lit(route), asp_lit(model), format, timestamps, instructions, voice, stream)));
+}
+
+fn sec_unsup_openai() {
+    pu("u01", "openai-speech", "tts-1", so("mp3"), false, no(), so("alloy"), false);
+    pu("u02", "openai-speech", "tts-1", so("ogg"), false, no(), no(), false);
+    pu("u03", "openai-speech", "tts-1", no(), false, no(), no(), false);
+    pu("u04", "openai-speech", "tts-1", so("mp3"), true, no(), no(), false);
+    pu("u05", "openai-speech", "tts-1", so("ogg"), true, no(), no(), false);
+    pu("u06", "openai-speech", "tts-1", so("pcm"), false, so("be cheerful"), no(), true);
+    pu("u07", "openai-speech", "tts-1", so(""), false, no(), no(), false);
+    pu("u08", "openai-speech", "tts-1", so("opus"), false, no(), no(), false);
+    pu("u09", "openai-speech", "tts-1", so("aac"), false, no(), no(), false);
+    pu("u10", "openai-speech", "tts-1", so("flac"), false, no(), no(), false);
+    pu("u11", "openai-speech", "tts-1", so("wav"), false, no(), no(), false);
+    puf("u12", None, so("en"), no(), false, "openai-speech", "tts-1", so("mp3"), false, no(), no(), false);
+    puf("u13", None, so("en"), no(), true, "openai-speech", "tts-1", so("mp3"), false, no(), no(), false);
+    puf("u14", None, so("en"), no(), false, "openai-speech", "tts-1", so("ogg"), true, no(), no(), false);
+    puf("u15", None, so(""), no(), false, "openai-speech", "tts-1", so("mp3"), false, no(), no(), false);
+    puf("u16", Some(4607182418800017408), no(), no(), false, "openai-speech", "tts-1", so("mp3"), false, no(), no(), false);
+}
+
+fn sec_unsup_google() {
+    pu("u20", "google-speech", "gemini-2.5-flash-tts", so("pcm"), false, no(), no(), false);
+    pu("u21", "google-speech", "gemini-3.8-flash-tts", so("pcm"), false, no(), no(), false);
+    pu("u22", "google-speech", "gemini-3.8-flash-tts", so("pcm"), false, no(), no(), true);
+    pu("u23", "google-speech", "gemini-3.8-flash-tts", so("wav"), false, no(), no(), true);
+    pu("u24", "google-speech", "gemini-2.5-flash-tts", so("mp3"), false, no(), no(), false);
+    pu("u25", "google-speech", "gemini-2.5-flash-tts", no(), false, no(), no(), false);
+    pu("u26", "google-speech", "gemini-2.5-flash-tts", so("pcm"), true, no(), no(), false);
+    pu("u27", "google-speech", "gemini-2.5-flash-tts", so("pcm"), false, so("whisper"), no(), false);
+    puf("u28", Some(4607182418800017408), no(), no(), false, "google-speech", "gemini-2.5-flash-tts", so("pcm"), false, no(), no(), false);
+    puf("u29", Some(4607182418800017408), no(), no(), false, "google-speech", "gemini-2.5-flash-tts", so("pcm"), true, so("x"), no(), false);
+    puf("u30", Some(4607182418800017408), no(), no(), false, "google-speech", "gemini-2.5-flash-tts", so("pcm"), true, no(), no(), false);
+    pu("u31", "google-speech", "gemini-3.8-flash-tts", so("pcm"), true, no(), no(), false);
+    pu("u32", "google-speech", "gemini-3.8-flash-tts-x", so("pcm"), false, no(), no(), false);
+    pu("u33", "google-speech", "gemini-3.8-flash-ttsx", so("pcm"), false, no(), no(), false);
+    pu("u34", "google-speech", "gemini-2.5-flash-tts", so(""), false, no(), no(), false);
+}
+
+fn sec_unsup_rest() {
+    pu("u40", "elevenlabs-speech", "eleven_v3", so("mp3"), false, no(), no(), false);
+    pu("u41", "elevenlabs-speech", "eleven_v3", so("wav"), false, no(), no(), true);
+    pu("u42", "elevenlabs-speech", "eleven_v3", so("wav"), false, no(), no(), false);
+    pu("u43", "elevenlabs-speech", "eleven_v3", so("mp3"), false, so("x"), no(), true);
+    pu("u44", "elevenlabs-speech", "eleven_v3", so("opus"), true, no(), no(), true);
+    pu("u45", "cartesia-speech", "sonic-3", so("pcm"), false, no(), no(), true);
+    pu("u46", "cartesia-speech", "sonic-3", so("wav"), false, no(), no(), true);
+    pu("u47", "cartesia-speech", "sonic-3", so("wav"), true, no(), no(), false);
+    pu("u48", "cartesia-speech", "sonic-3", so("wav"), false, no(), no(), false);
+    pu("u49", "cartesia-speech", "sonic-3", so("opus"), false, no(), no(), false);
+    pu("u50", "cartesia-speech", "sonic-3", no(), false, no(), no(), true);
+    pu("u51", "cartesia-speech", "sonic-3", so("mp3"), true, so("x"), no(), false);
+    pu("u52", "cartesia-speech", "sonic-3", so("opus"), true, no(), no(), false);
+    pu("u53", "deepgram-speech", "aura-2", so("mp3"), false, no(), no(), false);
+    pu("u54", "deepgram-speech", "aura-2", no(), false, no(), so("aura-asteria-en"), false);
+    puf("u55", None, so("en"), no(), false, "deepgram-speech", "aura-2", no(), false, no(), so("v"), false);
+    puf("u56", None, so("en"), no(), false, "deepgram-speech", "aura-2", no(), false, no(), no(), false);
+    pu("u57", "deepgram-speech", "aura-2", no(), true, so("x"), no(), false);
+    pu("u58", "deepgram-speech", "aura-2", no(), true, no(), no(), false);
+    pu("u59", "xai-speech", "grok-tts", so("mulaw"), false, no(), no(), false);
+    pu("u60", "xai-speech", "grok-tts", so("opus"), false, no(), no(), false);
+    pu("u61", "xai-speech", "grok-tts", no(), false, so("x"), no(), false);
+    pu("u62", "xai-speech", "grok-tts", so("alaw"), false, no(), no(), false);
+    pu("u63", "unknown-speech", "m", so("ogg"), true, so("x"), so("v"), true);
+    puf("u64", Some(4607182418800017408), so("en"), so("custom"), false, "openai-speech", "tts-1", so("mp3"), false, no(), no(), false);
+    puf("u65", None, no(), so("custom"), false, "deepgram-speech", "aura-2", no(), true, no(), no(), false);
+    puf("u66", None, no(), so("custom"), false, "unknown-speech", "m", no(), true, no(), no(), false);
+    puf("u67", None, no(), so(""), false, "xai-speech", "grok-tts", so("opus"), false, no(), no(), false);
+    puf("u68", None, no(), no(), false, "google-speech", "gemini-2.5-flash-tts", so("pcm"), false, no(), no(), false);
+    puf("u69", None, no(), no(), false, "openai-speech", "tts-1", so("mp3"), false, no(), no(), false);
+}
+
+fn pv(tag: string, bits: u64) {
+    line(tag, b2s(asp_valid_speed(Some(bits))));
+}
+
+fn sec_speed() {
+    line("v01", b2s(asp_valid_speed(None)));
+    pv("v02", 0);
+    pv("v03", 9223372036854775808);
+    pv("v04", 4607182418800017408);
+    pv("v05", 4602678819172646912);
+    pv("v06", 13830554455654793216);
+    pv("v07", 9218868437227405312);
+    pv("v08", 18442240474082181120);
+    pv("v09", 9221120237041090560);
+    pv("v10", 18444492273895866368);
+    pv("v11", 1);
+    pv("v12", 9218868437227405311);
+    pv("v13", 4607182418800017409);
+}
+
+fn ph(tag: string, value: Option<Str>) {
+    let out: Str = asp_lit("none");
+    match asp_parse_usage_header(value) {
+        Some(b) => { out = h_hex64(b); },
+        None => {}
+    };
+    line(tag, out);
+}
+
+fn phs(tag: string, value: string) {
+    ph(tag, Some(asp_lit(value)));
+}
+
+fn sec_usage1() {
+    ph("h01", None);
+    phs("h02", "");
+    phs("h03", " ");
+    phs("h04", "0");
+    phs("h05", "-0");
+    phs("h06", "1.5");
+    phs("h07", " 2.5 ");
+    phs("h08", "-1");
+    phs("h09", "abc");
+    phs("h10", "inf");
+    phs("h11", "nan");
+    phs("h12", "1e3");
+    phs("h13", "0x1p4");
+    phs("h14", "0x1.8");
+    phs("h15", "1_000.5");
+    phs("h16", ".5");
+    phs("h17", "5.");
+    phs("h18", "1e");
+    phs("h19", "1e10000");
+    phs("h20", "5e-324");
+    phs("h21", "2.4703282292062327e-324");
+    phs("h22", "2.4703282292062328e-324");
+    phs("h23", "0.1");
+    phs("h24", "1e23");
+    phs("h25", "9007199254740993");
+    phs("h26", "4503599627370496.5");
+    phs("h27", "4503599627370497.5");
+    phs("h28", "2.2250738585072011e-308");
+    phs("h29", "1.7976931348623157e308");
+    phs("h30", "1.7976931348623159e308");
+    phs("h31", "0x1.fffffffffffffp1023");
+    phs("h32", "0x1p-1074");
+    phs("h33", "0x1p-1075");
+    phs("h34", "0x1.8p-1075");
+    phs("h35", "0x1p1024");
+    phs("h36", " 1");
+    phs("h37", "1 ");
+    phs("h38", "+1.5");
+    phs("h39", "+.5");
+    phs("h40", "-.5");
+}
+
+fn sec_usage2() {
+    phs("h41", "007");
+    phs("h42", "0e999999");
+    phs("h43", "1e-400");
+    phs("h44", "3.141592653589793238462643383279");
+    phs("h45", "123456789012345678901234567890");
+    phs("h46", "0x0001p4");
+    phs("h47", "0X1P3");
+    phs("h48", "infinity");
+    phs("h49", "Infinity");
+    phs("h50", "-inf");
+    phs("h51", "1e5_0");
+    phs("h52", "0x1_0p3");
+    phs("h53", "2.5e-324");
+    phs("h54", "1e-323");
+    phs("h55", "0x0.fffffffffffffp-1022");
+    phs("h56", "0x1.fffffffffffff8p1023");
+    phs("h57", "9007199254740992.5");
+    phs("h58", "18446744073709551616");
+    phs("h59", "0.30000000000000004");
+    phs("h60", "1.0000000000000002");
+    phs("h61", "5e-3240");
+    phs("h62", "4.9406564584124654e-324");
+    phs("h63", "1e100000000000000000000");
+    phs("h64", "1e-100000000000000000000");
+    phs("h65", "0.0e-999");
+    phs("h66", "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368");
+    phs("h67", "0.179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368e309");
+    phs("h68", "1__0");
+    phs("h69", "_1");
+    phs("h70", "1_");
+    phs("h71", "1_.0");
+    phs("h72", "1._0");
+    phs("h73", "1e_3");
+    phs("h74", "1_e3");
+    phs("h75", "0x_10p3");
+    phs("h76", "0x1._8p1");
+    phs("h77", "0x");
+    phs("h78", "0xp3");
+    phs("h79", "0x1p");
+    phs("h80", ".");
+}
+
+fn sec_usage3() {
+    phs("h81", "-.");
+    phs("h82", "1.e3");
+    phs("h83", ".e3");
+    phs("h84", "0x1.00000000000008p0");
+    phs("h85", "0x1.0000000000000fp0");
+    phs("h86", "2.470328229206232720882e-324");
+    phs("h87", "9.881312916824931e-324");
+    phs("h88", "0x1p-1022");
+    phs("h89", "i_nf");
+    phs("h90", "_inf");
+    phs("h91", "n_an");
+    phs("h92", "0_x1p3");
+    phs("h93", "-_1");
+    phs("h94", "1_e_3");
+    phs("h95", "e3");
+    phs("h96", "_");
+    phs("h97", "0x.8");
+    phs("h98", "0x1.");
+    phs("h99", "0x1.p3");
+    phs("h100", "0x.8p");
+    phs("h101", "0b101");
+    phs("h102", "nan(123)");
+    phs("h103", "nan()");
+    phs("h104", "nan(abc)");
+    phs("h105", "nan(1");
+    phs("h106", "- 1");
+    phs("h107", "1e++3");
+    phs("h108", "0x1P-2");
+    phs("h109", "0xabcdefp0");
+    phs("h110", "infinit");
+    phs("h111", "nanx");
+    phs("h112", "0x1p+3");
+    phs("h113", "1_0e1_0");
+    phs("h114", "0x10.8");
+    phs("h115", "0x1p999999999999999999");
+    phs("h116", "0x1p-999999999999999999");
+    phs("h117", "-0.0");
+    phs("h118", "17976931348623158e292");
+    phs("h119", "4e-324");
+    phs("h120", "1e-324");
+    phs("h121", "1.5e-324");
+    phs("h122", "2.4e-324");
+    phs("h123", "7.4e-324");
+    phs("h124", "0x3p-1076");
+    phs("h125", "0x2p-1076");
+    phs("h126", "0x1.0000000000001p0");
+    phs("h127", "0x1.00000000000018p0");
+    ph("h128", Some(str_cat(bytes_str(bv1(11)), asp_lit("1"))));
+    ph("h129", Some(str_cat(asp_lit("1"), bytes_str(bv1(11)))));
+    ph("h130", Some(str_cat(str_cat(bytes_str(bv1(12)), asp_lit("1.5")), bytes_str(bv1(12)))));
+    ph("h131", Some(str_cat(bytes_str(bv2(9, 32)), asp_lit("2.5"))));
+    phs("h132", "2e308");
+    phs("h133", "0x0p0");
+    phs("h134", "-0x0");
+    phs("h135", "9007199254740993.5");
+    phs("h136", "0x1.00000000000004p0");
+}
+
+fn pc_o(tag: string, frame: string) {
+    line(tag, err_s(asp_classify_openai_frame(asp_lit(frame))));
+}
+
+fn pc_os(tag: string, frame: Str) {
+    line(tag, err_s(asp_classify_openai_frame(frame)));
+}
+
+fn pc_c(tag: string, frame: string) {
+    line(tag, err_s(asp_classify_cartesia_frame(asp_lit(frame))));
+}
+
+fn pc_g(tag: string, body: string) {
+    line(tag, err_s(asp_classify_google_body(asp_lit(body))));
+}
+
+fn sec_classify_openai() {
+    pc_o("co01", "{\"type\":\"speech.audio.delta\",\"audio\":\"SGVsbG8=\"}");
+    pc_o("co02", "{\"type\":\"speech.audio.delta\",\"audio\":\"SGVsbG8!\"}");
+    pc_o("co03", "{\"type\":\"speech.audio.delta\",\"audio\":\"\"}");
+    pc_o("co04", "{\"type\":\"speech.audio.delta\"}");
+    pc_o("co05", "{\"type\":\"speech.audio.delta\",\"audio\":42}");
+    pc_o("co06", "{\"type\":\"speech.audio.done\"}");
+    pc_o("co07", "{\"audio\":\"AA\"}");
+    pc_o("co08", "{\"type\":3,\"audio\":\"AA\"}");
+    pc_o("co09", "{");
+    pc_o("co10", "");
+    pc_o("co11", "null");
+    pc_o("co12", "[]");
+    pc_o("co13", "{\"type\":\"speech.audio.delta\",\"audio\":\"AB-_\"}");
+    pc_o("co14", "{\"type\":\"speech.audio.delta\",\"audio\":\"A\\nB\"}");
+    pc_o("co15", "{\"type\":\"x\",\"type\":\"speech.audio.delta\",\"audio\":\"AA\"}");
+    pc_o("co16", "{\"type\":\"speech.audio.delta\",\"type\":\"x\",\"audio\":\"AA\"}");
+    pc_o("co17", "{\"type\":\"speech.audio.delta\",/*c*/\"audio\":\"AA\"}");
+    pc_o("co18", "{\"type\":\"speech.audio.delta\",\"audio\":\"AA\",}");
+    pc_os("co19", str_cat(bytes_str(bv3(239, 187, 191)), asp_lit("{\"type\":\"speech.audio.delta\",\"audio\":\"AA\"}")));
+    pc_o("co20", "{\"type\":\"speech.audio.delta\",\"audio\":\"A=A=\"}");
+    pc_o("co21", "{\"type\":\"speech.audio.delta\",\"audio\":\"\\u0041\\u0042\"}");
+    pc_o("co22", "{\"type\":\"speech.audio.delta\",\"audio\":true}");
+    pc_o("co23", "42");
+    pc_o("co24", "\"speech.audio.delta\"");
+    pc_o("co25", "//x\n{\"type\":\"speech.audio.delta\",\"audio\":\"AA\"}");
+    pc_o("co26", "{\"type\":\"speech.audio.delta\",\"audio\":\"AA AA\"}");
+    pc_o("co27", "{\"type\":\"speech.audio.delta\",\"audio\":[\"AA\"]}");
+    pc_o("co28", " { \"type\" : \"speech.audio.delta\" , \"audio\" : \"QUJD\" } ");
+}
+
+fn sec_classify_rest() {
+    pc_c("cc01", "{\"type\":\"error\",\"title\":\"Bad\",\"message\":\"nope\"}");
+    pc_c("cc02", "{\"type\":\"error\"}");
+    pc_c("cc03", "{\"type\":\"error\",\"title\":3,\"message\":null}");
+    pc_c("cc04", "{\"type\":\"data\",\"data\":\"AA\"}");
+    pc_c("cc05", "{");
+    pc_c("cc06", "null");
+    pc_c("cc07", "{\"type\":\"error\",\"title\":\"T\\u00e9\",\"message\":\"m\\n\"}");
+    pc_c("cc08", "{\"type\":\"data\",\"type\":\"error\",\"message\":\"m\"}");
+    pc_c("cc09", "{\"type\":\"error\",\"title\":\"\",\"message\":\"\"}");
+    pc_c("cc10", "[]");
+    pc_c("cc11", "{\"type\":\"error\",\"message\":\"only\"}");
+    pc_c("cc12", "{\"type\":\"error\",\"title\":\"a\\\"b\",\"message\":\"c\"}");
+    pc_c("cc13", "{\"type\":\"error\",\"title\":\"T\",\"message\":\"m\",\"extra\":1}");
+    pc_g("cg01", "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}");
+    pc_g("cg02", "{\"promptFeedback\":{\"blockReason\":null}}");
+    pc_g("cg03", "{\"promptFeedback\":{}}");
+    pc_g("cg04", "{\"promptFeedback\":\"x\"}");
+    pc_g("cg05", "{\"candidates\":[]}");
+    pc_g("cg06", "{");
+    pc_g("cg07", "{\"promptFeedback\":{\"blockReason\":false}}");
+    pc_g("cg08", "{\"promptFeedback\":{\"blockReason\":0}}");
+    pc_g("cg09", "null");
+    pc_g("cg10", "{\"promptFeedback\":{\"blockReason\":\"X\",\"safetyRatings\":[]}}");
+    pc_g("cg11", "{\"promptFeedback\":null}");
+    pc_g("cg12", "{\"promptFeedback\":[]}");
+    pc_g("cg13", "");
+    pc_g("cg14", "{\"promptFeedback\":{\"blockReason\":\"\"}}");
+}
+
+fn cv1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(asp_lit(a));
+    return v;
+}
+
+fn cv2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(asp_lit(a));
+    v.push(asp_lit(b));
+    return v;
+}
+
+fn cv3(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(asp_lit(a));
+    v.push(asp_lit(b));
+    v.push(asp_lit(c));
+    return v;
+}
+
+fn cv0() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    return v;
+}
+
+fn join_comma(v: &Vec<Str>) -> Str {
+    let out: Str = asp_lit("");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, asp_lit(",")); };
+        out = str_cat(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn line_s(tag: Str, payload: Str) {
+    str_println(str_cat(str_cat(tag, asp_lit(" ")), payload));
+}
+
+fn pr(tag: string, chunks: Vec<Str>) {
+    let tag_s: Str = asp_lit(tag);
+    let recs: Vec<AspRecord> = asp_records_of_chunks(chunks);
+    let evs: Vec<Str> = asp_event_types_of_records(&recs);
+    line_s(tag_s, str_cat(
+        str_cat(asp_lit("n="), asp_i64_s(len(recs))),
+        str_cat(asp_lit(" ev="), join_comma(&evs))));
+    let i: i64 = 0;
+    while i < len(recs) {
+        let rtag: Str = str_cat(str_cat(tag_s, asp_lit("r")), asp_i64_s(i));
+        line_s(rtag, str_cat(
+            str_cat(asp_lit("audio "), h_payload(recs[i].audio_base64)),
+            str_cat(asp_lit(" items="), asp_i64_s(len(recs[i].items)))));
+        let j: i64 = 0;
+        while j < len(recs[i].items) {
+            let itag: Str = str_cat(str_cat(rtag, asp_lit("i")), asp_i64_s(j));
+            line_s(itag, str_cat(
+                str_cat(asp_lit("text="), h_quote(recs[i].items[j].text)),
+                str_cat(
+                    str_cat(asp_lit(" start="), h_hex64(recs[i].items[j].start_bits)),
+                    str_cat(asp_lit(" end="), h_hex64(recs[i].items[j].end_bits)))));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn sec_records1() {
+    pr("r01", cv1("{\"audio_base64\":\"QUJD\",\"alignment\":{\"characters\":[\"a\",\"b\",\"c\"],\"character_start_times_seconds\":[0.0,0.5,1.25],\"character_end_times_seconds\":[0.5,1.25,2.0]}}\n"));
+    pr("r02", cv1("{\"audio_base64\":\"QUJD\",\"alignment\":{\"characters\":[\"a\"],\"character_start_times_seconds\":[0.0],\"character_end_times_seconds\":[0.5]}}"));
+    pr("r03", cv1("{\"audio_base64\":\"QQ==\"}\n{\"audio_base64\":\"UQ==\"}\n"));
+    pr("r04", cv2("{\"audio_base64\":\"QU", "JD\"}\n"));
+    pr("r05", cv3("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[\"x\"],\"character_start_times_seconds\":[1.", "25],\"character_end_times_seconds\":[2", ".5]}}\n"));
+    pr("r06", cv1("{\"audio_base64\":\"QQ==\"}\r\n{\"audio_base64\":\"UQ==\"}\r\n"));
+    pr("r07", cv1("{\"audio_base64\":\"QQ==\"}\nnot json\n{\"audio_base64\":\"UQ==\"}\n"));
+    pr("r08", cv1("\n   \n{\"audio_base64\":\"QQ==\"}\n\n"));
+    pr("r09", cv1("{\"alignment\":{\"characters\":[\"a\"],\"character_start_times_seconds\":[0.1],\"character_end_times_seconds\":[0.2]}}\n"));
+    pr("r10", cv1("{\"audio_base64\":42,\"alignment\":{\"characters\":[\"a\"],\"character_start_times_seconds\":[0.1],\"character_end_times_seconds\":[0.2]}}\n"));
+    pr("r11", cv1("{\"audio_base64\":\"QQ==\"}\n"));
+    pr("r12", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":null}\n"));
+    pr("r13", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[\"a\",1,\"b\",null,\"c\"],\"character_start_times_seconds\":[0.1,\"x\",0.3],\"character_end_times_seconds\":[0.2,true,0.4,0.5]}}\n"));
+    pr("r14", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[\"a\"],\"character_start_times_seconds\":[0.1,0.2,0.3],\"character_end_times_seconds\":[0.9,1.9]}}\n"));
+    pr("r15", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[],\"character_start_times_seconds\":[0.1],\"character_end_times_seconds\":[0.2]}}\n"));
+    pr("r16", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":\"abc\",\"character_start_times_seconds\":[0.1],\"character_end_times_seconds\":[0.2]}}\n"));
+    pr("r17", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":[]}\n"));
+    pr("r18", cv1("42\n"));
+    pr("r19", cv1("null\n"));
+    pr("r20", cv1("\"str\"\n"));
+}
+
+fn sec_records2() {
+    pr("r21", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[\"a\",\"b\",\"c\"],\"character_start_times_seconds\":[0,1,2],\"character_end_times_seconds\":[1,2,3]}}\n"));
+    pr("r22", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[\"a\",\"b\",\"c\"],\"character_start_times_seconds\":[1e2,2.5e-1,-0.5],\"character_end_times_seconds\":[1e-3,0.30000000000000004,1e23]}}\n"));
+    pr("r23", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[\"\\u00e9\",\"\\u4e2d\",\"\\ud83d\\ude00\"],\"character_start_times_seconds\":[0,0.1,0.2],\"character_end_times_seconds\":[0.1,0.2,0.3]}}\n"));
+    pr("r24", cv1("{\"audio_base64\":\"QQ==\",\"audio_base64\":\"UQ==\"}\n"));
+    pr("r25", cv1("{\"audio_base64\":\"QQ==\"}\n{\"audio_base64\":\"UQ==\"}"));
+    pr("r26", cv0());
+    pr("r27", cv3("", "{\"audio_base64\":\"QQ==\"}\n", ""));
+    pr("r28", cv1("   {\"audio_base64\":\"QQ==\"}   \n"));
+    pr("r29", cv1("{\"audio_base64\":\"QQ==\",/*x*/\"alignment\":{\"characters\":[\"a\"],\"character_start_times_seconds\":[0],\"character_end_times_seconds\":[1]}}\n"));
+    pr("r30", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[\"a\",\"b\"],\"character_start_times_seconds\":[1e23,0.1],\"character_end_times_seconds\":[2.2250738585072011e-308,5e-324]}}\n"));
+    pr("r31", cv1("{\"audio_base64\":\"QQ==\"}\n{\"audio_base64\":\"UQ==\"}\n{\"audio_base64\":\"WQ==\"}\n"));
+    pr("r32", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[[\"a\"],\"b\"],\"character_start_times_seconds\":[0.7],\"character_end_times_seconds\":[0.8],\"extra\":true}}\n"));
+    pr("r33", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[\"a\",\"b\"],\"character_start_times_seconds\":[\"x\",null],\"character_end_times_seconds\":[{},[]]}}\n"));
+    pr("r34", cv1("{\"audio_base64\":\"Q\\nQ\",\"alignment\":{\"characters\":[\"a\"],\"character_start_times_seconds\":[0],\"character_end_times_seconds\":[1]}}\n"));
+    pr("r35", cv2("{\"audio_base64\":\"QQ==\"}", "\n"));
+    pr("r36", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[\"a\"],\"character_start_times_seconds\":[5e-324],\"character_end_times_seconds\":[1e-323]}}\n"));
+    pr("r37", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[\"a\"],\"character_start_times_seconds\":[1e999],\"character_end_times_seconds\":[-1e999]}}\n"));
+    pr("r38", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[\"a\",\"b\"],\"character_start_times_seconds\":[9007199254740993,4503599627370496.5],\"character_end_times_seconds\":[0,0]}}\n"));
+    pr("r39", cv2("{\"audio_base64\":\"QQ==\"}\n{\"audio_base64\":\"U", "Q==\"}\n"));
+    pr("r40", cv1("{\"audio_base64\":\"QQ==\",\"alignment\":{\"characters\":[\"\\u0041\\u0042\"],\"character_start_times_seconds\":[0],\"character_end_times_seconds\":[1]}}\n"));
+}
+
+fn main() {
+    sec_mime();
+    sec_openai();
+    sec_deepgram();
+    sec_rate();
+    sec_google();
+    sec_provider_gemini();
+    sec_unsup_openai();
+    sec_unsup_google();
+    sec_unsup_rest();
+    sec_speed();
+    sec_usage1();
+    sec_usage2();
+    sec_usage3();
+    sec_classify_openai();
+    sec_classify_rest();
+    sec_records1();
+    sec_records2();
+}

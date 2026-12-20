@@ -122,4 +122,5 @@ members = [
     "server9",
     "skill_discovery",
     "tool_schema_projection",
+    "ai_speech",
 ]

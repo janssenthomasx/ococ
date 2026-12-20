@@ -1,0 +1,1473 @@
+// Ai_speech -- SLA port of lib/ai_speech.ml (speech pure
+// layer: audio description by actual requested format,
+// unsupported pre-flight checks, speed validation,
+// usage-header parsing, stream-failure classification,
+// ElevenLabs timestamp records).
+//
+// Ported surface, behavior-equivalent to the OCaml
+// original:
+//   - mime_of_format / describe_openai / describe_deepgram
+//     / sample_rate_of_mime / describe_google: per-provider
+//     media type + audio info derivation.
+//   - provider_of_route / is_gemini_38_tts (alias
+//     is_gemini_38) / check_unsupported_full /
+//     check_unsupported: pre-flight unsupported checks in
+//     each protocol's field order.
+//   - valid_speed / parse_usage_header: speed validation
+//     and usage-header number parsing (floats travel as
+//     u64 bits, G6).
+//   - classify_openai_frame / classify_cartesia_frame /
+//     classify_google_body: stream failure classification
+//     over Json.parse (JsonT via jsonm_parse).
+//   - parse_record / records_of_chunks /
+//     event_types_of_records: ElevenLabs NDJSON
+//     timestamped records over chunk-split input.
+//
+// Dependency surface: Json.t reuses JsonT from the json
+// crate (jsonm_parse mirrors lib/json.ml's Json.parse:
+// JSONC comments, trailing commas, BOM, duplicate-key
+// first-position/last-value dedup, depth cap; json_find
+// first-match). Json.as_float is float_of_string_opt on
+// the Number raw; this crate implements that conversion
+// exactly (asp_fos: correctly-rounded decimal and hex
+// conversion, underscore stripping, inf/nan words) rather
+// than reusing the approximate jsone_parse_number_bits,
+// because parse_usage_header exposes exact result bits
+// for arbitrary header text (see GAPS.md batch Q).
+//
+// Modeled surface (see GAPS.md batch Q entries):
+//   - check_unsupported_full's ?speed / ?language take
+//     the request's own option values (Option.join in
+//     the original); the port takes those request
+//     options directly (Option<u64> / Option<Str>),
+//     preserving every presence verdict of the
+//     float/string instantiation lib callers use.
+//   - float_of_string_opt's NaN payload from nan(...)
+//     text is not reproduced (canonical quiet NaN bits);
+//     no function in this module can observe a NaN
+//     payload (parse_usage_header rejects non-finite
+//     values, Json.as_float only sees JSON number raws).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+fn asp_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+struct AspAudioInfo {
+    format: Str,
+    encoding: Option<Str>,
+    sample_rate: Option<i64>,
+    channels: Option<i64>,
+}
+
+struct AspDescribed {
+    media_type: Str,
+    info: Option<AspAudioInfo>,
+}
+
+struct AspUnsupported {
+    operation: Str,
+    provider: Str,
+    route: Str,
+}
+
+enum AspStreamError {
+    ProviderIncomplete,
+    InvalidOutput(Str),
+    InvalidRequest(Str),
+    ContentFilter(Str),
+}
+
+struct AspTimestampItem {
+    text: Str,
+    start_bits: u64,
+    end_bits: u64,
+}
+
+struct AspRecord {
+    audio_base64: Str,
+    items: Vec<AspTimestampItem>,
+}
+
+// ---- byte-string helpers (OCaml String surface) ----
+
+// String.trim trims ' ', '\t', '\n', '\r', '\012'.
+fn asp_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+fn asp_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && asp_is_trim_byte(str_byte(s, lo)) {
+        lo = lo + 1;
+    }
+    let hi: u64 = s.len;
+    while hi > lo && asp_is_trim_byte(str_byte(s, hi - 1)) {
+        hi = hi - 1;
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+fn asp_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+// String.lowercase_ascii.
+fn asp_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(asp_lower_byte(str_byte(s, i)) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// Printf %d for an i64.
+fn asp_i64_s(n: i64) -> Str {
+    if n == 0 { return asp_lit("0"); };
+    let digits: Str = asp_lit("0123456789");
+    let neg: bool = n < 0;
+    let v: u64 = n as u64;
+    if neg { v = (0 - n) as u64; };
+    let out: Str = asp_lit("");
+    while v > 0 {
+        out = str_cat(str_sub(digits, v % 10, 1), out);
+        v = v / 10;
+    }
+    if neg { return str_cat(asp_lit("-"), out); };
+    return out;
+}
+
+fn asp_present_str(o: Option<Str>) -> bool {
+    return match o {
+        Some(_) => { true },
+        None => { false }
+    };
+}
+
+fn asp_present_bits(o: Option<u64>) -> bool {
+    return match o {
+        Some(_) => { true },
+        None => { false }
+    };
+}
+
+fn asp_str_eq_lit(s: Str, lit: string) -> bool {
+    return str_equal(s, asp_lit(lit));
+}
+
+fn asp_opt_str_eq(o: Option<Str>, lit: string) -> bool {
+    return match o {
+        Some(s) => { asp_str_eq_lit(s, lit) },
+        None => { false }
+    };
+}
+
+// int_of_string_opt on a digits-only string (the
+// sample_rate_of_mime Buffer contents): empty is None,
+// overflow past max_int (2^62 - 1) is None.
+fn asp_ios_digits(s: Str) -> Option<i64> {
+    if s.len == 0 { return None; };
+    let maxv: u64 = 4611686018427387903;
+    let v: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        let d: u64 = (str_byte(s, i) - 48) as u64;
+        if v > (maxv - d) / 10 { return None; };
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    return Some(v as i64);
+}
+
+// ---- audio description ----
+
+fn asp_mime_of_format(format: Str) -> Str {
+    if asp_str_eq_lit(format, "wav") { return asp_lit("audio/wav"); };
+    if asp_str_eq_lit(format, "pcm") { return asp_lit("audio/pcm"); };
+    if asp_str_eq_lit(format, "opus") { return asp_lit("audio/ogg"); };
+    if asp_str_eq_lit(format, "aac") { return asp_lit("audio/aac"); };
+    if asp_str_eq_lit(format, "flac") { return asp_lit("audio/flac"); };
+    if asp_str_eq_lit(format, "mp3") { return asp_lit("audio/mpeg"); };
+    return asp_lit("application/octet-stream");
+}
+
+fn asp_info(format: Str, encoding: Option<Str>, sample_rate: Option<i64>, channels: Option<i64>) -> AspDescribed {
+    return AspDescribed {
+        media_type: asp_mime_of_format(format),
+        info: Some(AspAudioInfo {
+            format: format,
+            encoding: encoding,
+            sample_rate: sample_rate,
+            channels: channels,
+        }),
+    };
+}
+
+fn asp_describe_openai(format: Option<Str>, native_format: Option<Str>) -> AspDescribed {
+    let fmt: Str = asp_lit("mp3");
+    let have_fmt: bool = false;
+    match format {
+        Some(f) => { fmt = f; have_fmt = true; },
+        None => {}
+    };
+    match native_format {
+        Some(f) => { fmt = f; have_fmt = true; },
+        None => {}
+    };
+    if asp_str_eq_lit(fmt, "pcm") {
+        return AspDescribed {
+            media_type: asp_lit("audio/pcm"),
+            info: Some(AspAudioInfo {
+                format: asp_lit("pcm"),
+                encoding: Some(asp_lit("pcm_s16le")),
+                sample_rate: Some(24000),
+                channels: Some(1),
+            }),
+        };
+    };
+    return asp_info(fmt, None, None, None);
+}
+
+struct AspHeaderless {
+    codec: Str,
+    media_type: Str,
+    default_rate: i64,
+}
+
+fn asp_headerless_of(encoding: Option<Str>) -> Option<AspHeaderless> {
+    if asp_opt_str_eq(encoding, "linear16") {
+        return Some(AspHeaderless {
+            codec: asp_lit("pcm_s16le"),
+            media_type: asp_lit("audio/pcm"),
+            default_rate: 24000,
+        });
+    };
+    if asp_opt_str_eq(encoding, "mulaw") {
+        return Some(AspHeaderless {
+            codec: asp_lit("pcm_mulaw"),
+            media_type: asp_lit("audio/mulaw"),
+            default_rate: 8000,
+        });
+    };
+    if asp_opt_str_eq(encoding, "alaw") {
+        return Some(AspHeaderless {
+            codec: asp_lit("pcm_alaw"),
+            media_type: asp_lit("audio/alaw"),
+            default_rate: 8000,
+        });
+    };
+    return None;
+}
+
+fn asp_describe_deepgram(encoding: Option<Str>, container: Option<Str>, sample_rate: Option<i64>) -> AspDescribed {
+    let headerless: Option<AspHeaderless> = asp_headerless_of(encoding);
+    let cont: Option<Str> = container;
+    match cont {
+        Some(_) => {},
+        None => {
+            match headerless {
+                Some(_) => { cont = Some(asp_lit("wav")); },
+                None => {}
+            };
+        }
+    };
+    let raw: bool = false;
+    let codec: Str = asp_lit("");
+    let media_type: Str = asp_lit("");
+    let default_rate: i64 = 0;
+    match headerless {
+        Some(h) => {
+            if asp_opt_str_eq(cont, "none") {
+                raw = true;
+                codec = h.codec;
+                media_type = h.media_type;
+                default_rate = h.default_rate;
+            };
+        },
+        None => {}
+    };
+    if raw {
+        let rate: i64 = default_rate;
+        match sample_rate {
+            Some(r) => { rate = r; },
+            None => {}
+        };
+        return AspDescribed {
+            media_type: media_type,
+            info: Some(AspAudioInfo {
+                format: asp_lit("pcm"),
+                encoding: Some(codec),
+                sample_rate: Some(rate),
+                channels: Some(1),
+            }),
+        };
+    };
+    let format: Str = asp_lit("mp3");
+    if asp_opt_str_eq(cont, "wav") {
+        format = asp_lit("wav");
+    } else {
+        match encoding {
+            Some(e) => { format = e; },
+            None => {}
+        };
+    };
+    return asp_info(format, None, None, None);
+}
+
+// First "rate=" substring of the lowercased mime; the
+// digit run after it (possibly empty) goes through
+// int_of_string_opt. No later "rate=" is consulted.
+fn asp_sample_rate_of_mime(mime: Option<Str>) -> Option<i64> {
+    let m: Str = asp_lit("");
+    let have: bool = false;
+    match mime {
+        Some(x) => { m = x; have = true; },
+        None => {}
+    };
+    if !have { return None; };
+    let lower: Str = asp_lower(m);
+    let n: u64 = lower.len;
+    let i: u64 = 0;
+    while i + 5 <= n {
+        if str_equal(str_sub(lower, i, 5), asp_lit("rate=")) {
+            let j: u64 = i + 5;
+            while j < n {
+                let b: i64 = str_byte(lower, j);
+                if b < 48 || b > 57 { break; };
+                j = j + 1;
+            }
+            return asp_ios_digits(str_sub(lower, i + 5, j - (i + 5)));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn asp_describe_google(mime_type: Option<Str>) -> AspDescribed {
+    let sample_rate: i64 = 24000;
+    match asp_sample_rate_of_mime(mime_type) {
+        Some(r) => { sample_rate = r; },
+        None => {}
+    };
+    let base: Str = asp_lit("");
+    match mime_type {
+        Some(mime) => {
+            let semi: i64 = str_find_byte(mime, 0, 59);
+            let head: Str = mime;
+            if semi >= 0 { head = str_sub(mime, 0, semi as u64); };
+            base = asp_lower(asp_trim(head));
+        },
+        None => {}
+    };
+    if asp_str_eq_lit(base, "audio/wav") {
+        return AspDescribed {
+            media_type: asp_lit("audio/wav"),
+            info: Some(AspAudioInfo {
+                format: asp_lit("wav"),
+                encoding: None,
+                sample_rate: Some(sample_rate),
+                channels: None,
+            }),
+        };
+    };
+    let media_type: Str = asp_lit("");
+    let have_mime: bool = false;
+    match mime_type {
+        Some(mime) => { media_type = mime; have_mime = true; },
+        None => {}
+    };
+    if !have_mime {
+        media_type = str_cat(asp_lit("audio/L16;codec=pcm;rate="), asp_i64_s(sample_rate));
+    };
+    return AspDescribed {
+        media_type: media_type,
+        info: Some(AspAudioInfo {
+            format: asp_lit("pcm"),
+            encoding: Some(asp_lit("pcm_s16le")),
+            sample_rate: Some(sample_rate),
+            channels: Some(1),
+        }),
+    };
+}
+
+// ---- unsupported pre-flight ----
+
+fn asp_provider_of_route(route: Str) -> Str {
+    if asp_str_eq_lit(route, "openai-speech") { return asp_lit("openai"); };
+    if asp_str_eq_lit(route, "google-speech") { return asp_lit("google"); };
+    if asp_str_eq_lit(route, "elevenlabs-speech") { return asp_lit("elevenlabs"); };
+    if asp_str_eq_lit(route, "cartesia-speech") { return asp_lit("cartesia"); };
+    if asp_str_eq_lit(route, "deepgram-speech") { return asp_lit("deepgram"); };
+    if asp_str_eq_lit(route, "xai-speech") { return asp_lit("xai"); };
+    return route;
+}
+
+// /^gemini-3\.8-.*-tts(?:-|$)/
+fn asp_is_gemini_38_tts(model: Str) -> bool {
+    let prefix: Str = asp_lit("gemini-3.8-");
+    let n: u64 = model.len;
+    let p: u64 = prefix.len;
+    if n < p { return false; };
+    if !str_equal(str_sub(model, 0, p), prefix) { return false; };
+    let i: u64 = p;
+    while i + 4 <= n {
+        if str_equal(str_sub(model, i, 4), asp_lit("-tts")) {
+            if i + 4 == n { return true; };
+            if str_byte(model, i + 4) == 45 { return true; };
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn asp_is_gemini_38(model: Str) -> bool {
+    return asp_is_gemini_38_tts(model);
+}
+
+fn asp_mk_unsupported(operation: string, provider: Str, route: Str) -> Option<AspUnsupported> {
+    return Some(AspUnsupported {
+        operation: asp_lit(operation),
+        provider: provider,
+        route: route,
+    });
+}
+
+fn asp_format_bad_openai(format: Option<Str>) -> bool {
+    return match format {
+        Some(f) => {
+            !(asp_str_eq_lit(f, "mp3") || asp_str_eq_lit(f, "opus")
+                || asp_str_eq_lit(f, "aac") || asp_str_eq_lit(f, "flac")
+                || asp_str_eq_lit(f, "wav") || asp_str_eq_lit(f, "pcm"))
+        },
+        None => { false }
+    };
+}
+
+fn asp_format_bad_cartesia(format: Option<Str>) -> bool {
+    return match format {
+        Some(f) => {
+            !(asp_str_eq_lit(f, "pcm") || asp_str_eq_lit(f, "wav")
+                || asp_str_eq_lit(f, "mp3"))
+        },
+        None => { false }
+    };
+}
+
+fn asp_format_bad_xai(format: Option<Str>) -> bool {
+    return match format {
+        Some(f) => {
+            !(asp_str_eq_lit(f, "mp3") || asp_str_eq_lit(f, "wav")
+                || asp_str_eq_lit(f, "pcm") || asp_str_eq_lit(f, "mulaw")
+                || asp_str_eq_lit(f, "alaw"))
+        },
+        None => { false }
+    };
+}
+
+// speed / language are the request's own option values
+// (the original's ?speed / ?language payloads, joined
+// there); only their presence is observable.
+fn asp_check_unsupported_full(speed: Option<u64>, language: Option<Str>, provider: Option<Str>, language_allowed: bool, route: Str, model: Str, format: Option<Str>, timestamps: bool, instructions: Option<Str>, voice: Option<Str>, stream: bool) -> Option<AspUnsupported> {
+    let prov: Str = asp_provider_of_route(route);
+    match provider {
+        Some(p) => { prov = p; },
+        None => {}
+    };
+    if asp_str_eq_lit(route, "openai-speech") {
+        if asp_present_str(language) && !language_allowed {
+            return asp_mk_unsupported("media.language", prov, route);
+        };
+        if timestamps {
+            return asp_mk_unsupported("media.timestamps", prov, route);
+        };
+        if asp_format_bad_openai(format) {
+            return asp_mk_unsupported("media.format", prov, route);
+        };
+        return None;
+    };
+    if asp_str_eq_lit(route, "google-speech") {
+        if asp_present_str(instructions) {
+            return asp_mk_unsupported("media.instructions", prov, route);
+        };
+        if asp_present_bits(speed) {
+            return asp_mk_unsupported("media.speed", prov, route);
+        };
+        if timestamps {
+            return asp_mk_unsupported("media.timestamps", prov, route);
+        };
+        if asp_opt_str_eq(format, "pcm") && asp_is_gemini_38_tts(model) && !stream {
+            return asp_mk_unsupported("media.format", prov, route);
+        };
+        let bad: bool = match format {
+            Some(f) => { !asp_str_eq_lit(f, "pcm") },
+            None => { false }
+        };
+        if bad {
+            return asp_mk_unsupported("media.format", prov, route);
+        };
+        return None;
+    };
+    if asp_str_eq_lit(route, "elevenlabs-speech") {
+        if asp_present_str(instructions) {
+            return asp_mk_unsupported("media.instructions", prov, route);
+        };
+        if stream && asp_opt_str_eq(format, "wav") {
+            return asp_mk_unsupported("media.format", prov, route);
+        };
+        return None;
+    };
+    if asp_str_eq_lit(route, "cartesia-speech") {
+        if asp_present_str(instructions) {
+            return asp_mk_unsupported("media.instructions", prov, route);
+        };
+        if asp_format_bad_cartesia(format) {
+            return asp_mk_unsupported("media.format", prov, route);
+        };
+        if (stream || timestamps) && asp_present_str(format) && !asp_opt_str_eq(format, "pcm") {
+            return asp_mk_unsupported("media.format", prov, route);
+        };
+        return None;
+    };
+    if asp_str_eq_lit(route, "deepgram-speech") {
+        if asp_present_str(voice) {
+            return asp_mk_unsupported("media.voice", prov, route);
+        };
+        if asp_present_str(language) {
+            return asp_mk_unsupported("media.language", prov, route);
+        };
+        if asp_present_str(instructions) {
+            return asp_mk_unsupported("media.instructions", prov, route);
+        };
+        if timestamps {
+            return asp_mk_unsupported("media.timestamps", prov, route);
+        };
+        return None;
+    };
+    if asp_str_eq_lit(route, "xai-speech") {
+        if asp_present_str(instructions) {
+            return asp_mk_unsupported("media.instructions", prov, route);
+        };
+        if asp_format_bad_xai(format) {
+            return asp_mk_unsupported("media.format", prov, route);
+        };
+        return None;
+    };
+    return None;
+}
+
+fn asp_check_unsupported(route: Str, model: Str, format: Option<Str>, timestamps: bool, instructions: Option<Str>, voice: Option<Str>, stream: bool) -> Option<AspUnsupported> {
+    return asp_check_unsupported_full(None, None, None, false, route, model, format, timestamps, instructions, voice, stream);
+}
+
+// ---- exact float_of_string_opt (asp_fos) ----
+//
+// OCaml float_of_string_opt, probed against 4.14.1:
+// underscores are stripped everywhere first (keywords
+// included), leading isspace bytes are skipped, then an
+// optional sign, then inf / infinity / nan[(...)] words
+// (case-insensitive), a hex float (0x hexdigits with an
+// optional fraction and optional p exponent) or a
+// decimal float; the whole string must be consumed.
+// Conversion is correctly rounded (round-to-nearest-even)
+// via base-2^32 bignum arithmetic. NaN payloads from
+// nan(...) text are canonicalized to the quiet NaN:
+// unobservable in this module (see header note).
+
+fn asp_big_zero() -> Vec<u64> {
+    let v: Vec<u64> = Vec::new();
+    v.push(0);
+    return v;
+}
+
+fn asp_big_is_zero(v: &Vec<u64>) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if v[i] != 0 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn asp_big_clone(v: &Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// In-place v = v * n (n <= 1e9 keeps limb products in u64).
+fn asp_big_mul_small(v: Vec<u64>, n: u64) -> Vec<u64> {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(v) {
+        let cur: u64 = v[i] * n + carry;
+        v[i] = cur % 4294967296;
+        carry = cur / 4294967296;
+        i = i + 1;
+    }
+    while carry > 0 {
+        v.push(carry % 4294967296);
+        carry = carry / 4294967296;
+    }
+    return v;
+}
+
+// In-place v = v + n (n < 2^32).
+fn asp_big_add_small(v: Vec<u64>, n: u64) -> Vec<u64> {
+    let carry: u64 = n;
+    let i: i64 = 0;
+    while carry > 0 {
+        if i >= len(v) { v.push(0); };
+        let cur: u64 = v[i] + carry;
+        v[i] = cur % 4294967296;
+        carry = cur / 4294967296;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn asp_big_trim(v: Vec<u64>) -> Vec<u64> {
+    let n: i64 = len(v);
+    while n > 1 && v[n - 1] == 0 {
+        n = n - 1;
+    }
+    let out: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn asp_big_bitlen(v: &Vec<u64>) -> i64 {
+    let i: i64 = len(v) - 1;
+    while i > 0 && v[i] == 0 {
+        i = i - 1;
+    }
+    let top: u64 = v[i];
+    let bits: i64 = 0;
+    let t: u64 = top;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> (1 as u64);
+    }
+    return i * 32 + bits;
+}
+
+fn asp_big_bit(v: &Vec<u64>, i: i64) -> u64 {
+    if i < 0 { return 0; };
+    let limb: i64 = i / 32;
+    if limb >= len(v) { return 0; };
+    return (v[limb] >> ((i % 32) as u64)) & 1;
+}
+
+// Any set bit with index < i.
+fn asp_big_sticky_below(v: &Vec<u64>, i: i64) -> bool {
+    if i <= 0 { return false; };
+    let full: i64 = i / 32;
+    let j: i64 = 0;
+    while j < full && j < len(v) {
+        if v[j] != 0 { return true; };
+        j = j + 1;
+    }
+    let rem: i64 = i % 32;
+    if rem > 0 && full < len(v) {
+        let mask: u64 = ((1 as u64) << (rem as u64)) - 1;
+        if (v[full] & mask) != 0 { return true; };
+    };
+    return false;
+}
+
+// v >> shift as u64; caller guarantees the result fits.
+fn asp_big_shr_u64(v: &Vec<u64>, shift: i64) -> u64 {
+    let limb: i64 = shift / 32;
+    let off: i64 = shift % 32;
+    let w0: u64 = 0;
+    let w1: u64 = 0;
+    let w2: u64 = 0;
+    if limb < len(v) { w0 = v[limb]; };
+    if limb + 1 < len(v) { w1 = v[limb + 1]; };
+    if limb + 2 < len(v) { w2 = v[limb + 2]; };
+    if off == 0 {
+        return w0 | (w1 << (32 as u64));
+    };
+    let lo: u64 = (w0 >> (off as u64)) | (w1 << ((32 - off) as u64));
+    let hi: u64 = w2 << ((64 - off) as u64);
+    return lo | hi;
+}
+
+fn asp_big_cmp(a: &Vec<u64>, b: &Vec<u64>) -> i64 {
+    let la: i64 = asp_big_bitlen(a);
+    let lb: i64 = asp_big_bitlen(b);
+    if la < lb { return -1; };
+    if la > lb { return 1; };
+    let i: i64 = len(a) - 1;
+    while i >= 0 {
+        let bv: u64 = 0;
+        if i < len(b) { bv = b[i]; };
+        if a[i] < bv { return -1; };
+        if a[i] > bv { return 1; };
+        i = i - 1;
+    }
+    return 0;
+}
+
+// a - b for a >= b (fresh result).
+fn asp_big_sub(a: &Vec<u64>, b: &Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: i64 = 0;
+        if i < len(b) { bv = b[i] as i64; };
+        let cur: i64 = (a[i] as i64) - bv - borrow;
+        if cur < 0 {
+            out.push((cur + 4294967296) as u64);
+            borrow = 1;
+        } else {
+            out.push(cur as u64);
+            borrow = 0;
+        };
+        i = i + 1;
+    }
+    return asp_big_trim(out);
+}
+
+// v << bits (fresh result), bits >= 0.
+fn asp_big_shl(v: &Vec<u64>, bits: i64) -> Vec<u64> {
+    let limb_shift: i64 = bits / 32;
+    let off: i64 = bits % 32;
+    let out: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u64 = 0;
+    let j: i64 = 0;
+    while j < len(v) {
+        let cur: u64 = (v[j] << (off as u64)) | carry;
+        out.push(cur % 4294967296);
+        carry = cur / 4294967296;
+        j = j + 1;
+    }
+    if carry > 0 { out.push(carry); };
+    return asp_big_trim(out);
+}
+
+// In-place v = v * 2 + bit.
+fn asp_big_shl1_add(v: Vec<u64>, bit: u64) -> Vec<u64> {
+    let carry: u64 = bit;
+    let i: i64 = 0;
+    while i < len(v) {
+        let cur: u64 = v[i] * 2 + carry;
+        v[i] = cur % 4294967296;
+        carry = cur / 4294967296;
+        i = i + 1;
+    }
+    if carry > 0 { v.push(carry); };
+    return v;
+}
+
+fn asp_big_set_bit(v: Vec<u64>, i: i64) -> Vec<u64> {
+    let limb: i64 = i / 32;
+    while len(v) <= limb {
+        v.push(0);
+    }
+    v[limb] = v[limb] | ((1 as u64) << ((i % 32) as u64));
+    return v;
+}
+
+struct AspDivMod {
+    q: Vec<u64>,
+    r: Vec<u64>,
+}
+
+// Binary long division: q = num / den, r = num % den.
+fn asp_big_divmod(num: &Vec<u64>, den: &Vec<u64>) -> AspDivMod {
+    let q: Vec<u64> = asp_big_zero();
+    let r: Vec<u64> = asp_big_zero();
+    let i: i64 = asp_big_bitlen(num) - 1;
+    while i >= 0 {
+        r = asp_big_shl1_add(r, asp_big_bit(num, i));
+        if asp_big_cmp(&r, den) >= 0 {
+            r = asp_big_sub(&r, den);
+            q = asp_big_set_bit(q, i);
+        };
+        i = i - 1;
+    }
+    return AspDivMod { q: asp_big_trim(q), r: r };
+}
+
+// v >> 1 (fresh result).
+fn asp_big_shr1(v: &Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        let lo: u64 = v[i] >> (1 as u64);
+        let hi: u64 = 0;
+        if i + 1 < len(v) {
+            hi = (v[i + 1] & 1) << (31 as u64);
+        };
+        out.push(lo | hi);
+        i = i + 1;
+    }
+    return asp_big_trim(out);
+}
+
+// Round (m54 + f) * 2^(e-53) to binary64 bits, where
+// m54 is in [2^53, 2^54), f is in [0, 1) and f > 0 iff
+// sticky. Round-to-nearest-even, subnormals included.
+fn asp_finish_round(sign: u64, m54: u64, sticky: bool, e: i64) -> u64 {
+    let sign_bit: u64 = sign << (63 as u64);
+    if e > 1023 {
+        return sign_bit | ((2047 as u64) << (52 as u64));
+    };
+    if e < -1075 {
+        return sign_bit;
+    };
+    if e >= -1022 {
+        let sig: u64 = m54 >> (1 as u64);
+        let rb: u64 = m54 & 1;
+        if rb == 1 && (sticky || (sig & 1) == 1) {
+            sig = sig + 1;
+        };
+        if sig == 9007199254740992 {
+            sig = sig >> (1 as u64);
+            e = e + 1;
+            if e > 1023 {
+                return sign_bit | ((2047 as u64) << (52 as u64));
+            };
+        };
+        return sign_bit | (((e + 1023) as u64) << (52 as u64))
+            | (sig & 4503599627370495);
+    };
+    // Subnormal: m = round((m54 + f) / 2^(-1021-e)).
+    let shift: i64 = -1021 - e;
+    let m: u64 = 0;
+    let rb: u64 = 0;
+    let st: bool = sticky;
+    if shift < 64 {
+        m = m54 >> (shift as u64);
+        rb = (m54 >> ((shift - 1) as u64)) & 1;
+        if shift >= 2 {
+            let mask: u64 = ((1 as u64) << ((shift - 1) as u64)) - 1;
+            if (m54 & mask) != 0 { st = true; };
+        };
+    };
+    if rb == 1 && (st || (m & 1) == 1) {
+        m = m + 1;
+    };
+    return sign_bit | m;
+}
+
+// Round H * 2^k (H > 0) to binary64 bits.
+fn asp_round_pow2(sign: u64, h: &Vec<u64>, k: i64) -> u64 {
+    let l: i64 = asp_big_bitlen(h);
+    let e: i64 = l - 1 + k;
+    if e > 1023 {
+        return (sign << (63 as u64)) | ((2047 as u64) << (52 as u64));
+    };
+    if l <= 54 {
+        let m54: u64 = asp_big_shr_u64(h, 0) << ((54 - l) as u64);
+        return asp_finish_round(sign, m54, false, e);
+    };
+    let shift: i64 = l - 54;
+    let m54: u64 = asp_big_shr_u64(h, shift);
+    let sticky: bool = asp_big_sticky_below(h, shift);
+    return asp_finish_round(sign, m54, sticky, e);
+}
+
+// Round D / T (both > 0) to binary64 bits.
+fn asp_round_div(sign: u64, d: &Vec<u64>, t: &Vec<u64>) -> u64 {
+    let s: i64 = 54 - asp_big_bitlen(d) + asp_big_bitlen(t);
+    let dm: AspDivMod = asp_big_divmod(d, t);
+    let ss: i64 = 0;
+    if s >= 0 {
+        let shifted: Vec<u64> = asp_big_shl(d, s);
+        dm = asp_big_divmod(&shifted, t);
+        ss = s;
+    };
+    let q: Vec<u64> = dm.q;
+    let r: Vec<u64> = dm.r;
+    let sticky: bool = false;
+    while asp_big_bitlen(&q) > 54 {
+        if asp_big_bit(&q, 0) == 1 { sticky = true; };
+        q = asp_big_shr1(&q);
+        ss = ss - 1;
+    }
+    while asp_big_bitlen(&q) < 54 {
+        r = asp_big_shl1_add(r, 0);
+        let bit: u64 = 0;
+        if asp_big_cmp(&r, t) >= 0 {
+            r = asp_big_sub(&r, t);
+            bit = 1;
+        };
+        q = asp_big_shl1_add(q, bit);
+        ss = ss + 1;
+    }
+    if !asp_big_is_zero(&r) { sticky = true; };
+    let m54: u64 = asp_big_shr_u64(&q, 0);
+    return asp_finish_round(sign, m54, sticky, 53 - ss);
+}
+
+// Bignum from decimal digit values digits[start..start+count].
+fn asp_big_from_dec_digits(digits: &Vec<u64>, start: i64, count: i64) -> Vec<u64> {
+    let out: Vec<u64> = asp_big_zero();
+    let pos: i64 = start;
+    let first: i64 = count % 9;
+    if first > 0 {
+        let val: u64 = 0;
+        let i: i64 = 0;
+        while i < first {
+            val = val * 10 + digits[pos + i];
+            i = i + 1;
+        }
+        out = asp_big_add_small(out, val);
+        pos = pos + first;
+    };
+    while pos < start + count {
+        let val: u64 = 0;
+        let i: i64 = 0;
+        while i < 9 {
+            val = val * 10 + digits[pos + i];
+            i = i + 1;
+        }
+        out = asp_big_mul_small(out, 1000000000);
+        out = asp_big_add_small(out, val);
+        pos = pos + 9;
+    }
+    return out;
+}
+
+// Bignum from hex digit values digits[start..start+count].
+fn asp_big_from_hex_digits(digits: &Vec<u64>, start: i64, count: i64) -> Vec<u64> {
+    let out: Vec<u64> = asp_big_zero();
+    let pos: i64 = start;
+    let first: i64 = count % 7;
+    if first > 0 {
+        let val: u64 = 0;
+        let i: i64 = 0;
+        while i < first {
+            val = val * 16 + digits[pos + i];
+            i = i + 1;
+        }
+        out = asp_big_add_small(out, val);
+        pos = pos + first;
+    };
+    while pos < start + count {
+        let val: u64 = 0;
+        let i: i64 = 0;
+        while i < 7 {
+            val = val * 16 + digits[pos + i];
+            i = i + 1;
+        }
+        out = asp_big_mul_small(out, 268435456);
+        out = asp_big_add_small(out, val);
+        pos = pos + 7;
+    }
+    return out;
+}
+
+// v * 10^k for k >= 0 (fresh result via in-place steps).
+fn asp_big_mul_pow10(v: Vec<u64>, k: i64) -> Vec<u64> {
+    let out: Vec<u64> = v;
+    let e: i64 = k;
+    while e >= 9 {
+        out = asp_big_mul_small(out, 1000000000);
+        e = e - 9;
+    }
+    while e > 0 {
+        out = asp_big_mul_small(out, 10);
+        e = e - 1;
+    }
+    return out;
+}
+
+// Decimal digits (values 0..9) with value D * 10^E,
+// D the integer of all digits.
+fn asp_fos_decimal(sign: u64, digits: &Vec<u64>, frac_count: i64, exp10: i64) -> u64 {
+    let e: i64 = exp10 - frac_count;
+    let z: i64 = 0;
+    while z < len(digits) && digits[z] == 0 {
+        z = z + 1;
+    }
+    if z >= len(digits) {
+        return sign << (63 as u64);
+    };
+    let nd: i64 = len(digits) - z;
+    if nd - 1 + e >= 309 {
+        return (sign << (63 as u64)) | ((2047 as u64) << (52 as u64));
+    };
+    if nd + e <= -324 {
+        return sign << (63 as u64);
+    };
+    let d: Vec<u64> = asp_big_from_dec_digits(digits, z, nd);
+    if e >= 0 {
+        let n: Vec<u64> = asp_big_mul_pow10(d, e);
+        return asp_round_pow2(sign, &n, 0);
+    };
+    let t: Vec<u64> = asp_big_mul_pow10(asp_big_add_small(asp_big_zero(), 1), 0 - e);
+    return asp_round_div(sign, &d, &t);
+}
+
+fn asp_is_space_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13;
+}
+
+fn asp_is_digit_byte(b: i64) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn asp_hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 87; };
+    if b >= 65 && b <= 70 { return b - 55; };
+    return -1;
+}
+
+// Case-insensitive match of lowercase lit at s[i..].
+fn asp_word_at(s: Str, i: u64, lit: string) -> bool {
+    let w: Str = asp_lit(lit);
+    if i + w.len > s.len { return false; };
+    let j: u64 = 0;
+    while j < w.len {
+        if asp_lower_byte(str_byte(s, i + j)) != str_byte(w, j) {
+            return false;
+        };
+        j = j + 1;
+    }
+    return true;
+}
+
+struct AspExpScan {
+    ok: bool,
+    exp: i64,
+    next: u64,
+}
+
+// [sign] digits+ with saturation at 1000000; the caller
+// has consumed the e/E or p/P byte.
+fn asp_scan_exp(s: Str, from: u64) -> AspExpScan {
+    let i: u64 = from;
+    let neg: bool = false;
+    if i < s.len && str_byte(s, i) == 45 {
+        neg = true;
+        i = i + 1;
+    } else if i < s.len && str_byte(s, i) == 43 {
+        i = i + 1;
+    };
+    let val: i64 = 0;
+    let count: i64 = 0;
+    while i < s.len && asp_is_digit_byte(str_byte(s, i)) {
+        if val > 100000 {
+            val = 1000000;
+        } else {
+            val = val * 10 + (str_byte(s, i) - 48);
+        };
+        count = count + 1;
+        i = i + 1;
+    }
+    if count == 0 {
+        return AspExpScan { ok: false, exp: 0, next: i };
+    };
+    let exp: i64 = val;
+    if neg { exp = 0 - val; };
+    return AspExpScan { ok: true, exp: exp, next: i };
+}
+
+fn asp_fos_hex(sign: u64, s: Str, from: u64) -> Option<u64> {
+    let digits: Vec<u64> = Vec::new();
+    let i: u64 = from;
+    while i < s.len && asp_hex_val(str_byte(s, i)) >= 0 {
+        digits.push(asp_hex_val(str_byte(s, i)) as u64);
+        i = i + 1;
+    }
+    let frac_count: i64 = 0;
+    if i < s.len && str_byte(s, i) == 46 {
+        i = i + 1;
+        while i < s.len && asp_hex_val(str_byte(s, i)) >= 0 {
+            digits.push(asp_hex_val(str_byte(s, i)) as u64);
+            frac_count = frac_count + 1;
+            i = i + 1;
+        }
+    };
+    if len(digits) == 0 { return None; };
+    let pexp: i64 = 0;
+    if i < s.len && (str_byte(s, i) == 112 || str_byte(s, i) == 80) {
+        let es: AspExpScan = asp_scan_exp(s, i + 1);
+        if !es.ok { return None; };
+        pexp = es.exp;
+        i = es.next;
+    };
+    if i != s.len { return None; };
+    let h: Vec<u64> = asp_big_from_hex_digits(&digits, 0, len(digits));
+    if asp_big_is_zero(&h) {
+        return Some(sign << (63 as u64));
+    };
+    return Some(asp_round_pow2(sign, &h, pexp - 4 * frac_count));
+}
+
+fn asp_fos_dec(sign: u64, s: Str, from: u64) -> Option<u64> {
+    let digits: Vec<u64> = Vec::new();
+    let i: u64 = from;
+    while i < s.len && asp_is_digit_byte(str_byte(s, i)) {
+        digits.push((str_byte(s, i) - 48) as u64);
+        i = i + 1;
+    }
+    let frac_count: i64 = 0;
+    if i < s.len && str_byte(s, i) == 46 {
+        i = i + 1;
+        while i < s.len && asp_is_digit_byte(str_byte(s, i)) {
+            digits.push((str_byte(s, i) - 48) as u64);
+            frac_count = frac_count + 1;
+            i = i + 1;
+        }
+    };
+    if len(digits) == 0 { return None; };
+    let exp10: i64 = 0;
+    if i < s.len && (str_byte(s, i) == 101 || str_byte(s, i) == 69) {
+        let es: AspExpScan = asp_scan_exp(s, i + 1);
+        if !es.ok { return None; };
+        exp10 = es.exp;
+        i = es.next;
+    };
+    if i != s.len { return None; };
+    return Some(asp_fos_decimal(sign, &digits, frac_count, exp10));
+}
+
+// float_of_string_opt: bits of the parsed value.
+fn asp_fos(raw: Str) -> Option<u64> {
+    let cleaned: Vec<u8> = Vec::new();
+    let ci: u64 = 0;
+    while ci < raw.len {
+        let b: i64 = str_byte(raw, ci);
+        if b != 95 { cleaned.push(b as u8); };
+        ci = ci + 1;
+    }
+    let s: Str = str_from_vec(cleaned);
+    let i: u64 = 0;
+    while i < s.len && asp_is_space_byte(str_byte(s, i)) {
+        i = i + 1;
+    }
+    let sign: u64 = 0;
+    if i < s.len && str_byte(s, i) == 45 {
+        sign = 1;
+        i = i + 1;
+    } else if i < s.len && str_byte(s, i) == 43 {
+        i = i + 1;
+    };
+    if i >= s.len { return None; };
+    if asp_word_at(s, i, "inf") {
+        let j: u64 = i + 3;
+        if asp_word_at(s, j, "inity") { j = j + 5; };
+        if j != s.len { return None; };
+        return Some((sign << (63 as u64)) | ((2047 as u64) << (52 as u64)));
+    };
+    if asp_word_at(s, i, "nan") {
+        let j: u64 = i + 3;
+        if j < s.len && str_byte(s, j) == 40 {
+            j = j + 1;
+            while j < s.len {
+                let b: i64 = str_byte(s, j);
+                let alnum: bool = asp_is_digit_byte(b)
+                    || (b >= 97 && b <= 122) || (b >= 65 && b <= 90);
+                if !alnum { break; };
+                j = j + 1;
+            }
+            if j >= s.len || str_byte(s, j) != 41 { return None; };
+            j = j + 1;
+        };
+        if j != s.len { return None; };
+        return Some((sign << (63 as u64)) | 9221120237041090560);
+    };
+    if str_byte(s, i) == 48 && i + 1 < s.len
+        && (str_byte(s, i + 1) == 120 || str_byte(s, i + 1) == 88) {
+        return asp_fos_hex(sign, s, i + 2);
+    };
+    return asp_fos_dec(sign, s, i);
+}
+
+fn asp_bits_finite(bits: u64) -> bool {
+    return ((bits >> (52 as u64)) & 2047) != 2047;
+}
+
+fn asp_valid_speed(speed: Option<u64>) -> bool {
+    return match speed {
+        Some(b) => {
+            asp_bits_finite(b)
+                && (b >> (63 as u64)) == 0
+                && (b & 9223372036854775807) != 0
+        },
+        None => { true }
+    };
+}
+
+fn asp_parse_usage_header(value: Option<Str>) -> Option<u64> {
+    let raw: Str = asp_lit("");
+    let have: bool = false;
+    match value {
+        Some(r) => { raw = r; have = true; },
+        None => {}
+    };
+    if !have { return None; };
+    let trimmed: Str = asp_trim(raw);
+    if trimmed.len == 0 { return None; };
+    return match asp_fos(trimmed) {
+        Some(b) => {
+            if asp_bits_finite(b)
+                && ((b >> (63 as u64)) == 0 || (b & 9223372036854775807) == 0) {
+                Some(b)
+            } else {
+                None
+            }
+        },
+        None => { None }
+    };
+}
+
+// Json.as_float as bits.
+fn asp_as_float_bits(value: &JsonT) -> Option<u64> {
+    return match value {
+        JsonT::JNumber(raw) => { asp_fos(raw) },
+        _ => { None }
+    };
+}
+
+// ---- stream failure classification ----
+
+fn asp_find_string(json: &JsonT, key: string) -> Option<Str> {
+    return match json_find(asp_lit(key), json) {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { Some(s) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn asp_is_b64_char(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57) || b == 43 || b == 47 || b == 61;
+}
+
+fn asp_classify_openai_frame(frame: Str) -> Option<AspStreamError> {
+    let json: JsonT = JsonT::JNull;
+    let ok: bool = false;
+    match jsonm_parse(frame) {
+        Some(v) => { json = v; ok = true; },
+        None => {}
+    };
+    if !ok {
+        return Some(AspStreamError::InvalidOutput(frame));
+    };
+    if !asp_opt_str_eq(asp_find_string(&json, "type"), "speech.audio.delta") {
+        return None;
+    };
+    let audio: Str = asp_lit("");
+    let have_audio: bool = false;
+    match asp_find_string(&json, "audio") {
+        Some(a) => { audio = a; have_audio = true; },
+        None => {}
+    };
+    if !have_audio {
+        return Some(AspStreamError::InvalidOutput(frame));
+    };
+    let i: u64 = 0;
+    while i < audio.len {
+        if !asp_is_b64_char(str_byte(audio, i)) {
+            return Some(AspStreamError::InvalidOutput(frame));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn asp_classify_cartesia_frame(frame: Str) -> Option<AspStreamError> {
+    let json: JsonT = JsonT::JNull;
+    let ok: bool = false;
+    match jsonm_parse(frame) {
+        Some(v) => { json = v; ok = true; },
+        None => {}
+    };
+    if !ok { return None; };
+    if !asp_opt_str_eq(asp_find_string(&json, "type"), "error") {
+        return None;
+    };
+    let title: Str = asp_lit("error");
+    match asp_find_string(&json, "title") {
+        Some(t) => { title = t; },
+        None => {}
+    };
+    let message: Str = asp_lit("");
+    match asp_find_string(&json, "message") {
+        Some(m) => { message = m; },
+        None => {}
+    };
+    let body: Str = str_cat(
+        str_cat(asp_lit("Cartesia stream failed ("), title),
+        str_cat(asp_lit("): "), message));
+    return Some(AspStreamError::InvalidRequest(body));
+}
+
+fn asp_classify_google_body(body: Str) -> Option<AspStreamError> {
+    let json: JsonT = JsonT::JNull;
+    let ok: bool = false;
+    match jsonm_parse(body) {
+        Some(v) => { json = v; ok = true; },
+        None => {}
+    };
+    if !ok { return None; };
+    let feedback: JsonT = JsonT::JNull;
+    let have_fb: bool = false;
+    match json_find(asp_lit("promptFeedback"), &json) {
+        Some(v) => { feedback = v; have_fb = true; },
+        None => {}
+    };
+    if !have_fb { return None; };
+    return match json_find(asp_lit("blockReason"), &feedback) {
+        Some(_) => { Some(AspStreamError::ContentFilter(body)) },
+        None => { None }
+    };
+}
+
+// ---- ElevenLabs timestamped records ----
+
+fn asp_alignment_strings(alignment: &JsonT, name: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let values: Vec<JsonT> = Vec::new();
+    let have: bool = false;
+    match json_find(asp_lit(name), alignment) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => { values = items; have = true; },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    if !have { return out; };
+    let i: i64 = 0;
+    while i < len(values) {
+        match values[i] {
+            JsonT::JString(s) => { out.push(s); },
+            _ => {}
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn asp_alignment_floats(alignment: &JsonT, name: string) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let values: Vec<JsonT> = Vec::new();
+    let have: bool = false;
+    match json_find(asp_lit(name), alignment) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => { values = items; have = true; },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    if !have { return out; };
+    let i: i64 = 0;
+    while i < len(values) {
+        match asp_as_float_bits(&values[i]) {
+            Some(b) => { out.push(b); },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn asp_parse_record(line: Str) -> Option<AspRecord> {
+    let json: JsonT = JsonT::JNull;
+    let ok: bool = false;
+    match jsonm_parse(line) {
+        Some(v) => { json = v; ok = true; },
+        None => {}
+    };
+    if !ok { return None; };
+    let audio: Str = asp_lit("");
+    match asp_find_string(&json, "audio_base64") {
+        Some(a) => { audio = a; },
+        None => {}
+    };
+    let items: Vec<AspTimestampItem> = Vec::new();
+    let alignment: JsonT = JsonT::JNull;
+    let have_al: bool = false;
+    match json_find(asp_lit("alignment"), &json) {
+        Some(v) => { alignment = v; have_al = true; },
+        None => {}
+    };
+    if have_al {
+        let chars: Vec<Str> = asp_alignment_strings(&alignment, "characters");
+        let starts: Vec<u64> = asp_alignment_floats(&alignment, "character_start_times_seconds");
+        let ends: Vec<u64> = asp_alignment_floats(&alignment, "character_end_times_seconds");
+        let i: i64 = 0;
+        while i < len(chars) {
+            let start_bits: u64 = 0;
+            if i < len(starts) { start_bits = starts[i]; };
+            let end_bits: u64 = 0;
+            if i < len(ends) { end_bits = ends[i]; };
+            items.push(AspTimestampItem {
+                text: chars[i],
+                start_bits: start_bits,
+                end_bits: end_bits,
+            });
+            i = i + 1;
+        }
+    };
+    return Some(AspRecord { audio_base64: audio, items: items });
+}
+
+fn asp_records_of_chunks(chunks: Vec<Str>) -> Vec<AspRecord> {
+    let records: Vec<AspRecord> = Vec::new();
+    let buffer: Str = asp_lit("");
+    let ci: i64 = 0;
+    while ci < len(chunks) {
+        buffer = str_cat(buffer, chunks[ci]);
+        let draining: bool = true;
+        while draining {
+            let idx: i64 = str_find_byte(buffer, 0, 10);
+            if idx < 0 {
+                draining = false;
+            } else {
+                let line: Str = str_sub(buffer, 0, idx as u64);
+                buffer = str_sub(buffer, (idx + 1) as u64, buffer.len - (idx as u64) - 1);
+                match asp_parse_record(asp_trim(line)) {
+                    Some(rec) => { records.push(rec); },
+                    None => {}
+                };
+            };
+        }
+        ci = ci + 1;
+    }
+    return records;
+}
+
+fn asp_event_types_of_records(records: &Vec<AspRecord>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(records) {
+        out.push(asp_lit("audio-delta"));
+        out.push(asp_lit("timestamps"));
+        i = i + 1;
+    }
+    out.push(asp_lit("finish"));
+    return out;
+}

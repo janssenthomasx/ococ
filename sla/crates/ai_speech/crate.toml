@@ -1,0 +1,4 @@
+name = "ai_speech"
+deps = ["str_util", "json", "float_bits_util"]
+entry = "src/ai_speech.sla"
+oracle = "lib/ai_speech.ml (+ lib/json.ml)"
