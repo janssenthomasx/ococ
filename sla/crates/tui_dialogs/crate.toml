@@ -1,0 +1,4 @@
+name = "tui_dialogs"
+deps = ["str_util", "float_bits_util"]
+entry = "src/tui_dialogs.sla"
+oracle = "tests/tui_dialogs_oracle.ml"

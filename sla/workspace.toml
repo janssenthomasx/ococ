@@ -203,5 +203,6 @@ members = [
     "aisdk_native",
     "provider_alibaba",
     "catalog_fetch",
+    "tui_dialogs",
     "provider_zai_venice",
 ]
