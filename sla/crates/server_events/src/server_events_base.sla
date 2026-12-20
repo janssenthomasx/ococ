@@ -1,0 +1,1575 @@
+// Server_events -- SLA port of lib/server_events.ml (server
+// event producers: publish envelope with durable seq +
+// location stamping + push-watcher fan-out, direct publishers
+// for every event family, permission/form hook wiring,
+// runner/multistep/compaction adapters, the turn publisher
+// fold, the handler wrapper that publishes lifecycle events
+// for mutating operations, and the serve_fd accept loop).
+// Behavior-equivalent: same envelope fields and key order,
+// same durable/location rules, same event data shapes and
+// field order, same dedup/idempotency rules, same turn fold
+// state machine (fragment ordinals, pending-delta flushing,
+// tool settlement, step terminal deferral, retry rotation),
+// same handler-wrapper publish decisions, same serve branch
+// structure (socket connect, log follow, event subscribe,
+// long-blocking vs serialized handler).
+//
+// Representation mappings (behavior identical):
+//   - OCaml string -> Str; Json.t -> JsonT (json crate);
+//     Message.json -> Json (message crate, Float as bits);
+//     Message.model_ref/error/tokens -> SeModelRef/SeError/
+//     SeTokens (floats as u64 bits); Session.t -> SeSession
+//     (the fields this module reads); Permission.request ->
+//     SePermRequest; form entry -> SeFormEntry; Turn.event /
+//     Session_runner.event / Runner_multistep.event /
+//     Compaction_exec.event -> kind-tagged structs.
+//   - The host face is injected as SeHost (GAPS
+//     AE3-server_events-1): scripted queues plus one log
+//     line per host call, in call order -- Server_sse
+//     make_event/publish/subscribe/poll/close and event ids,
+//     Server_gap record_durable_event/push_watch/db_of/
+//     registries/drain/socket_connect/automation, Push_sender
+//     event rendering, Session_store.get, Session_deep
+//     inbox reads, Server_handlers.handler/session-log,
+//     Http_server read/parse/render/write/handle/auth/
+//     keep-alive/site/date/listen/stash, Protocol.match_route,
+//     Pty_socket, Sqlite_store.event_log_read, Worktree slug,
+//     Message.now_ms/create_id, and the Unix face
+//     (write/recv/select/accept/close/set_nonblock/time).
+//     Protocol.is_durable_event_type/durable_version and
+//     Session_usage.record are the real protocol /
+//     session_usage crates. Message_json error/model/tokens
+//     projections, Session_cmd.json_of_message_json,
+//     Permission.metadata_json_of_request and
+//     Session_deep.form_info_json are local helpers copied
+//     from their modules (the json crate is not modified).
+//   - make_event's eagerly evaluated default create_event_id
+//     and its created now_ms are consumed exactly as in the
+//     original, even when an id is supplied.
+//   - The process-global fallback seq table and the
+//     permission/form hook target live on SeHost (one host =
+//     one process); create installs the hooks on the newest
+//     producer, as the original ref seam does.
+//   - Mutexes are no-ops (single-threaded model); the turn
+//     delta timer and snapshot capture thread are modeled
+//     synchronously (se_turn_timer_tick / capture at fork),
+//     and serve_fd's per-connection threads run inline
+//     (AE3-server_events-2). Optional arguments are
+//     has_<field> + <field> pairs or Option<...> where the
+//     payload is small.
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../message/src/message.sla";
+@import "../../form_elicitation/src/form_elicitation.sla";
+@import "../../protocol/src/protocol.sla";
+@import "../../session_usage/src/session_usage.sla";
+
+fn se_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn se_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn se_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn se_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn se_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn se_i64_str(n: i64) -> Str {
+    return str_from_string(format("{}", n));
+}
+
+fn se_eq(a: Str, b: Str) -> bool {
+    return str_equal(a, b);
+}
+
+fn se_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn se_cat4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(se_cat3(a, b, c), d);
+}
+
+fn se_cat5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Str {
+    return str_cat(se_cat4(a, b, c, d), e);
+}
+
+fn se_has_prefix(s: Str, prefix: Str) -> bool {
+    if se_len(s) < se_len(prefix) { return false; };
+    return se_eq(se_sub(s, 0, se_len(prefix)), prefix);
+}
+
+fn se_mem_str(items: &Vec<Str>, value: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        if se_eq(items[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Host-log escaping, identical to the oracle stub's esc.
+fn se_esc(s: Str) -> Str {
+    let out: Str = se_s("");
+    let i: i64 = 0;
+    while i < se_len(s) {
+        let c: i64 = se_byte(s, i);
+        if c == 92 { out = str_cat(out, se_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, se_s("\\n")); }
+        else if c == 13 { out = str_cat(out, se_s("\\r")); }
+        else if c == 9 { out = str_cat(out, se_s("\\t")); }
+        else if c == 59 { out = str_cat(out, se_s("\\;")); }
+        else { out = str_cat(out, se_byte_str(c)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- exact float decimal digits (for Printf %.*g / %.0f) ----
+
+// Little-endian base-1e9 digits of a non-negative integer
+// held as mantissa * 2^exp2 (exp2 may be negative, in which
+// case the value is mantissa * 5^(-exp2) * 10^exp2).
+struct SeDigits {
+    digits: Str,   // significant decimal digits, no dot
+    exp10: i64,   // value = 0.digits * 10^exp10, digits[0] != 0
+    neg: bool,
+}
+
+fn se_big_mul_small(v: &Vec<u64>, m: u64) -> void {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(v) {
+        let cur: u64 = v[i] * m + carry;
+        v[i] = cur % 1000000000;
+        carry = cur / 1000000000;
+        i = i + 1;
+    }
+    while carry > 0 {
+        v.push(carry % 1000000000);
+        carry = carry / 1000000000;
+    }
+}
+
+fn se_float_digits(bits: u64) -> SeDigits {
+    let neg: bool = (bits >> 63) == 1;
+    let exp: i64 = ((bits >> 52) & 2047) as i64;
+    let frac: u64 = bits & 4503599627370495;
+    let mant: u64 = if exp == 0 { frac } else { frac + 4503599627370496 };
+    if mant == 0 {
+        return SeDigits { digits: se_s("0"), exp10: 1, neg: neg };
+    };
+    let exp2: i64 = if exp == 0 { -1074 } else { exp - 1075 };
+    let limbs: Vec<u64> = Vec::new();
+    let m: u64 = mant;
+    while m > 0 {
+        limbs.push(m % 1000000000);
+        m = m / 1000000000;
+    }
+    let scale10: i64 = 0;
+    if exp2 >= 0 {
+        let i: i64 = 0;
+        while i < exp2 {
+            se_big_mul_small(&limbs, 2);
+            i = i + 1;
+        }
+    } else {
+        let i: i64 = 0;
+        while i < 0 - exp2 {
+            se_big_mul_small(&limbs, 5);
+            i = i + 1;
+        }
+        scale10 = exp2;
+    };
+    // Render limbs most-significant first.
+    let digits: Str = se_s("");
+    let top: i64 = len(limbs) - 1;
+    digits = str_cat(digits, se_i64_str(limbs[top] as i64));
+    let i: i64 = top - 1;
+    while i >= 0 {
+        let part: Str = se_i64_str(limbs[i] as i64);
+        let pad: i64 = 9 - se_len(part);
+        while pad > 0 {
+            digits = str_cat(digits, se_s("0"));
+            pad = pad - 1;
+        }
+        digits = str_cat(digits, part);
+        i = i - 1;
+    }
+    let exp10: i64 = se_len(digits) + scale10;
+    // Strip trailing zeros (exact value, %g strips anyway).
+    let end: i64 = se_len(digits);
+    while end > 1 && se_byte(digits, end - 1) == 48 { end = end - 1; };
+    return SeDigits {
+        digits: se_sub(digits, 0, end),
+        exp10: exp10,
+        neg: neg
+    };
+}
+
+// Round significant digits to precision p (round-half-even
+// on the exact decimal expansion, as glibc printf does).
+fn se_round_digits(d: SeDigits, p: i64) -> SeDigits {
+    if se_len(d.digits) <= p { return d; };
+    let keep: Str = se_sub(d.digits, 0, p);
+    let next: i64 = se_byte(d.digits, p) - 48;
+    let rest_nonzero: bool = false;
+    let i: i64 = p + 1;
+    while i < se_len(d.digits) {
+        if se_byte(d.digits, i) != 48 { rest_nonzero = true; };
+        i = i + 1;
+    }
+    let round_up: bool = false;
+    if next > 5 { round_up = true; }
+    else if next == 5 {
+        if rest_nonzero { round_up = true; }
+        else if (se_byte(keep, p - 1) - 48) % 2 == 1 { round_up = true; };
+    };
+    if !round_up {
+        return SeDigits { digits: keep, exp10: d.exp10, neg: d.neg };
+    };
+    let out: Vec<u8> = Vec::new();
+    let j: i64 = 0;
+    while j < p {
+        out.push(se_byte(keep, j) as u8);
+        j = j + 1;
+    }
+    let k: i64 = p - 1;
+    let carry: bool = true;
+    while k >= 0 && carry {
+        if out[k] == 57 {
+            out[k] = 48;
+            k = k - 1;
+        } else {
+            out[k] = out[k] + 1;
+            carry = false;
+        };
+    }
+    if carry {
+        return SeDigits { digits: se_s("1"), exp10: d.exp10 + 1, neg: d.neg };
+    };
+    let end: i64 = p;
+    let text: Str = str_from_vec(out);
+    while end > 1 && se_byte(text, end - 1) == 48 { end = end - 1; };
+    return SeDigits {
+        digits: se_sub(text, 0, end),
+        exp10: d.exp10,
+        neg: d.neg
+    };
+}
+
+// Printf "%.*g" for finite values (glibc %g rules: exponent
+// X = exp10 - 1; fixed when -4 <= X < p, else scientific
+// with at least two exponent digits; trailing zeros cut).
+fn se_g_precision(bits: u64, p: i64) -> Str {
+    let exp: u64 = (bits >> 52) & 2047;
+    let mant: u64 = bits & 4503599627370495;
+    if exp == 2047 {
+        if mant != 0 {
+            if (bits >> 63) == 1 { return se_s("-nan"); };
+            return se_s("nan");
+        };
+        if (bits >> 63) == 1 { return se_s("-inf"); };
+        return se_s("inf");
+    };
+    let d: SeDigits = se_round_digits(se_float_digits(bits), p);
+    while se_len(d.digits) > 1
+        && se_eq(se_sub(d.digits, se_len(d.digits) - 1, 1), se_s("0")) {
+        d.digits = se_sub(d.digits, 0, se_len(d.digits) - 1);
+    }
+    let sign: Str = if d.neg { se_s("-") } else { se_s("") };
+    let x: i64 = d.exp10 - 1;
+    if x >= -4 && x < p {
+        // Fixed notation.
+        if d.exp10 <= 0 {
+            let zeros: Str = se_s("");
+            let i: i64 = 0;
+            while i < 0 - d.exp10 {
+                zeros = str_cat(zeros, se_s("0"));
+                i = i + 1;
+            }
+            return se_cat5(sign, se_s("0."), zeros, d.digits, se_s(""));
+        };
+        if se_len(d.digits) <= d.exp10 {
+            let zeros: Str = se_s("");
+            let i: i64 = se_len(d.digits);
+            while i < d.exp10 {
+                zeros = str_cat(zeros, se_s("0"));
+                i = i + 1;
+            }
+            return se_cat4(sign, d.digits, zeros, se_s(""));
+        };
+        return se_cat5(
+            sign,
+            se_sub(d.digits, 0, d.exp10),
+            se_s("."),
+            se_sub(d.digits, d.exp10, se_len(d.digits) - d.exp10),
+            se_s("")
+        );
+    };
+    // Scientific notation.
+    let mantissa: Str = se_sub(d.digits, 0, 1);
+    if se_len(d.digits) > 1 {
+        mantissa = se_cat3(
+            mantissa, se_s("."),
+            se_sub(d.digits, 1, se_len(d.digits) - 1)
+        );
+    };
+    let esign: Str = if x < 0 { se_s("-") } else { se_s("+") };
+    let eabs: i64 = if x < 0 { 0 - x } else { x };
+    let etext: Str = se_i64_str(eabs);
+    if se_len(etext) < 2 { etext = str_cat(se_s("0"), etext); };
+    return se_cat5(sign, mantissa, se_s("e"), esign, etext);
+}
+
+// Printf "%.0f" for integer-valued finite floats (the only
+// shape Session_cmd.json_of_message_json formats this way).
+fn se_f0(bits: u64) -> Str {
+    let d: SeDigits = se_float_digits(bits);
+    let sign: Str = if d.neg { se_s("-") } else { se_s("") };
+    if se_eq(d.digits, se_s("0")) { return str_cat(sign, se_s("0")); };
+    if se_len(d.digits) >= d.exp10 {
+        return str_cat(sign, se_sub(d.digits, 0, d.exp10));
+    };
+    let zeros: Str = se_s("");
+    let i: i64 = se_len(d.digits);
+    while i < d.exp10 {
+        zeros = str_cat(zeros, se_s("0"));
+        i = i + 1;
+    }
+    return se_cat3(sign, d.digits, zeros);
+}
+
+fn se_is_finite_bits(bits: u64) -> bool {
+    return ((bits >> 52) & 2047) != 2047;
+}
+
+// json_number_float: JS JSON.stringify number rendering,
+// shortest round-trip via %.*g from precision 15.
+// ---- JsonT helpers (local; json crate unmodified) ----
+
+fn se_find(key: string, value: &JsonT) -> Option<JsonT> {
+    return json_find(se_s(key), value);
+}
+
+fn se_find_string(key: string, value: &JsonT) -> Option<Str> {
+    let found: Option<JsonT> = se_find(key, value);
+    return match found {
+        Some(inner) => { json_as_string(&inner) },
+        None => { None }
+    };
+}
+
+// Json.as_int: integer-valued float below 2^53.
+fn se_as_int(value: &JsonT) -> Option<i64> {
+    let raw: Str = match value {
+        JsonT::JNumber(text) => { text },
+        _ => { return None; }
+    };
+    let parsed: Option<u64> = fe_parse_f64_bits(raw);
+    return match parsed {
+        Some(bits) => {
+            if fe_is_integer(bits) {
+                let f: f64 = f64_from_bits(bits);
+                let mag: f64 = if f < 0.0 { 0.0 - f } else { f };
+                if mag < 9007199254740992.0 {
+                    Some(fe_int_of_float(bits))
+                } else { None }
+            } else { None }
+        },
+        None => { None }
+    };
+}
+
+// Json.to_string over a borrowed value (no deep copy).
+fn se_json_escape(s: Str) -> Str {
+    let out: Str = se_s("\"");
+    let i: i64 = 0;
+    while i < se_len(s) {
+        let c: i64 = se_byte(s, i);
+        if c == 34 { out = str_cat(out, se_s("\\\"")); }
+        else if c == 92 { out = str_cat(out, se_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, se_s("\\n")); }
+        else if c == 13 { out = str_cat(out, se_s("\\r")); }
+        else if c == 9 { out = str_cat(out, se_s("\\t")); }
+        else if c == 8 { out = str_cat(out, se_s("\\b")); }
+        else if c == 12 { out = str_cat(out, se_s("\\f")); }
+        else if c < 32 {
+            let hex: Str = se_s("");
+            let shift: i64 = 12;
+            while shift >= 0 {
+                let d: i64 = (c >> shift) & 15;
+                hex = str_cat(hex, se_byte_str(
+                    if d < 10 { 48 + d } else { 87 + d }
+                ));
+                shift = shift - 4;
+            }
+            out = se_cat3(out, se_s("\\u"), hex);
+        }
+        else { out = str_cat(out, se_byte_str(c)); };
+        i = i + 1;
+    }
+    return str_cat(out, se_s("\""));
+}
+
+fn se_json_text(value: &JsonT) -> Str {
+    return match value {
+        JsonT::JNull => { se_s("null") },
+        JsonT::JBool(b) => {
+            if b { se_s("true") } else { se_s("false") }
+        },
+        JsonT::JNumber(raw) => { raw },
+        JsonT::JString(text) => { se_json_escape(text) },
+        JsonT::JArray(items) => { se_json_text_items(&items) },
+        JsonT::JObject(fields) => { se_json_text_fields(&fields) }
+    };
+}
+
+fn se_json_text_items(items: &Vec<JsonT>) -> Str {
+    let out: Str = se_s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, se_s(",")); };
+        out = str_cat(out, se_json_text(&items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, se_s("]"));
+}
+
+fn se_json_text_fields(fields: &Vec<JsonTField>) -> Str {
+    let out: Str = se_s("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, se_s(",")); };
+        out = se_cat4(
+            out, se_json_escape(fields[i].key), se_s(":"),
+            se_json_text(&fields[i].value)
+        );
+        i = i + 1;
+    }
+    return str_cat(out, se_s("}"));
+}
+
+fn se_opt_json_text(value: Option<JsonT>) -> Str {
+    return match value {
+        Some(inner) => { se_json_text(&inner) },
+        None => { se_s("-") }
+    };
+}
+
+fn se_opt_json_text_opt(value: Option<JsonT>) -> Option<Str> {
+    return match value {
+        Some(inner) => { Some(se_json_text(&inner)) },
+        None => { None }
+    };
+}
+
+fn se_opt_str_text(value: Option<Str>) -> Str {
+    return match value {
+        Some(inner) => { inner },
+        None => { se_s("-") }
+    };
+}
+
+fn se_join_strs(sep: Str, items: &Vec<Str>) -> Str {
+    let out: Str = se_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- Message.json (Json) conversion helpers ----
+
+// Session_cmd.json_of_message_json (Float: %.0f when
+// integer-valued, else %g).
+fn se_msg_field(key: Str, value: Json) -> JsonField {
+    return JsonField { key: key, value: value };
+}
+
+fn se_msg_find(key: Str, fields: &Vec<JsonField>) -> Option<Json> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if se_eq(fields[i].key, key) {
+            return Some(fields[i].value);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn se_msg_fields_of(value: &Json) -> Vec<JsonField> {
+    return match value {
+        Json::Obj(fields) => { fields },
+        _ => { Vec::new() }
+    };
+}
+
+fn se_msg_is_object(value: &Json) -> bool {
+    return match value {
+        Json::Obj(fields) => { true },
+        _ => { false }
+    };
+}
+
+struct SeOptJsonItems {
+    has: bool,
+    items: Vec<JsonT>,
+}
+
+struct SeOptJsonFields {
+    has: bool,
+    fields: Vec<JsonTField>,
+}
+
+struct SeOptMsgFields {
+    has: bool,
+    fields: Vec<JsonField>,
+}
+
+struct SeOptMsgItems {
+    has: bool,
+    items: Vec<Json>,
+}
+
+fn se_opt_array_items(value: Option<JsonT>) -> SeOptJsonItems {
+    return match value {
+        Some(inner) => {
+            match inner {
+                JsonT::JArray(items) => {
+                    SeOptJsonItems { has: true, items: items }
+                },
+                _ => { SeOptJsonItems { has: false, items: Vec::new() } }
+            }
+        },
+        None => { SeOptJsonItems { has: false, items: Vec::new() } }
+    };
+}
+
+fn se_opt_object_fields(value: Option<JsonT>) -> SeOptJsonFields {
+    return match value {
+        Some(inner) => {
+            match inner {
+                JsonT::JObject(fields) => {
+                    SeOptJsonFields { has: true, fields: fields }
+                },
+                _ => { SeOptJsonFields { has: false, fields: Vec::new() } }
+            }
+        },
+        None => { SeOptJsonFields { has: false, fields: Vec::new() } }
+    };
+}
+
+fn se_opt_is_string(value: Option<JsonT>, want: Str) -> bool {
+    return match value {
+        Some(inner) => {
+            match json_as_string(&inner) {
+                Some(text) => { se_eq(text, want) },
+                None => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn se_msg_opt_text(value: Option<Json>) -> Option<Str> {
+    return match value {
+        Some(inner) => {
+            match inner {
+                Json::Text(text) => { Some(text) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn se_msg_opt_fields(value: Option<Json>) -> SeOptMsgFields {
+    return match value {
+        Some(inner) => {
+            match inner {
+                Json::Obj(fields) => {
+                    SeOptMsgFields { has: true, fields: fields }
+                },
+                _ => { SeOptMsgFields { has: false, fields: Vec::new() } }
+            }
+        },
+        None => { SeOptMsgFields { has: false, fields: Vec::new() } }
+    };
+}
+
+fn se_msg_opt_items(value: Option<Json>) -> SeOptMsgItems {
+    return match value {
+        Some(inner) => {
+            match inner {
+                Json::Arr(items) => {
+                    SeOptMsgItems { has: true, items: items }
+                },
+                _ => { SeOptMsgItems { has: false, items: Vec::new() } }
+            }
+        },
+        None => { SeOptMsgItems { has: false, items: Vec::new() } }
+    };
+}
+
+// ---- value types ----
+
+struct SePair {
+    key: Str,
+    value: Str,
+}
+
+struct SeModelRef {
+    id: Str,
+    provider_id: Str,
+    has_variant: bool,
+    variant: Str,
+}
+
+fn se_model(id: Str, provider_id: Str) -> SeModelRef {
+    return SeModelRef {
+        id: id, provider_id: provider_id,
+        has_variant: false, variant: se_s("")
+    };
+}
+
+struct SeError {
+    type_: Str,
+    message: Str,
+    has_status: bool,
+    status: i64,
+    has_retry: bool,
+    retry_after_ms: i64,
+}
+
+fn se_error(type_: Str, message: Str) -> SeError {
+    return SeError {
+        type_: type_, message: message,
+        has_status: false, status: 0,
+        has_retry: false, retry_after_ms: 0
+    };
+}
+
+// Message.tokens: floats as bits.
+struct SeTokens {
+    input: u64,
+    output: u64,
+    reasoning: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+fn se_tokens_zero() -> SeTokens {
+    return SeTokens {
+        input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0
+    };
+}
+
+// Message_json.error_to_json / model_ref_to_json /
+// tokens_to_json, then Session_cmd.json_of_message_json.
+struct SeSession {
+    id: Str,
+    has_parent: bool,
+    parent_id: Str,
+    has_agent: bool,
+    agent: Str,
+    has_model: bool,
+    model: SeModelRef,
+    has_title: bool,
+    title: Str,
+    location_directory: Str,
+    has_subpath: bool,
+    subpath: Str,
+    has_revert: bool,
+    revert_message_id: Str,
+    has_archived: bool,
+    time_archived: i64,
+    message_ids: Vec<Str>,
+}
+
+fn se_session(id: Str) -> SeSession {
+    return SeSession {
+        id: id,
+        has_parent: false, parent_id: se_s(""),
+        has_agent: false, agent: se_s(""),
+        has_model: false, model: se_model(se_s(""), se_s("")),
+        has_title: false, title: se_s(""),
+        location_directory: se_s("/work"),
+        has_subpath: false, subpath: se_s(""),
+        has_revert: false, revert_message_id: se_s(""),
+        has_archived: false, time_archived: 0,
+        message_ids: Vec::new()
+    };
+}
+
+struct SePermSource {
+    message_id: Str,
+    id: Str,
+}
+
+struct SePermRequest {
+    id: Str,
+    session_id: Str,
+    action: Str,
+    resources: Vec<Str>,
+    has_save: bool,
+    save: Vec<Str>,
+    has_source: bool,
+    source: SePermSource,
+    has_message: bool,
+    message: Str,
+    metadata: Vec<SePair>,
+    has_metadata_json: bool,
+    metadata_json: Vec<JsonField>,
+    has_files: bool,
+    files: Json,
+}
+
+fn se_perm_request(id: Str, session_id: Str, action: Str) -> SePermRequest {
+    return SePermRequest {
+        id: id, session_id: session_id, action: action,
+        resources: Vec::new(),
+        has_save: false, save: Vec::new(),
+        has_source: false,
+        source: SePermSource { message_id: se_s(""), id: se_s("") },
+        has_message: false, message: se_s(""),
+        metadata: Vec::new(),
+        has_metadata_json: false, metadata_json: Vec::new(),
+        has_files: false, files: Json::Null
+    };
+}
+
+// Permission.metadata_json_of_request.
+fn se_perm_metadata_fields(request: &SePermRequest) -> Vec<SePair> {
+    let fields: Vec<SePair> = Vec::new();
+    if request.has_metadata_json {
+        let i: i64 = 0;
+        while i < len(request.metadata_json) {
+            fields.push(se_pair(
+                request.metadata_json[i].key,
+                se_perm_message_json_text(&request.metadata_json[i].value)
+            ));
+            i = i + 1;
+        }
+    } else {
+        let i: i64 = 0;
+        while i < len(request.metadata) {
+            let key: Str = request.metadata[i].key;
+            let value: Str = request.metadata[i].value;
+            let is_timeout: bool = se_eq(request.action, se_s("webfetch"))
+                && se_eq(key, se_s("timeout"))
+                && match fe_parse_f64_bits(value) {
+                    Some(bits) => { true },
+                    None => { false }
+                };
+            if is_timeout {
+                fields.push(se_pair(key, value));
+            } else {
+                fields.push(se_pair(key, se_json_escape(value)));
+            };
+            i = i + 1;
+        }
+    };
+    if request.has_files {
+        fields.push(se_pair(
+            se_s("files"), se_perm_message_json_text(&request.files)
+        ));
+    };
+    return fields;
+}
+
+// metadata/fields ride as JSON text (deep-copying JsonT
+// aggregates exceeds the fn-size limit, G9/G211 pattern);
+// fields_text is the JSON array text, re-parsed at use.
+struct SeFormEntry {
+    form_id: Str,
+    session_id: Str,
+    title: Str,
+    has_metadata: bool,
+    metadata_text: Str,
+    fields_text: Str,
+}
+
+fn se_parse_json_or_null(text: Str) -> JsonT {
+    match jsonm_parse(text) {
+        Some(value) => { return value; },
+        None => { return JsonT::JNull; }
+    };
+    return JsonT::JNull;
+}
+
+// Session_deep.form_info_json.
+fn se_form_info_json(entry: &SeFormEntry) -> Str {
+    let fields: Vec<SePair> = Vec::new();
+    fields.push(se_pair(se_s("id"), se_json_escape(entry.form_id)));
+    fields.push(se_pair(se_s("sessionID"), se_json_escape(entry.session_id)));
+    fields.push(se_pair(se_s("title"), se_json_escape(entry.title)));
+    if entry.has_metadata {
+        fields.push(se_pair(se_s("metadata"), entry.metadata_text));
+    };
+    fields.push(se_pair(se_s("fields"), entry.fields_text));
+    return se_fields_text(&fields);
+}
+
+struct SeDeepInbox {
+    id: Str,
+    session_id: Str,
+    kind: Str,
+}
+
+struct SeRequest {
+    method_: Str,
+    path: Str,
+    query: Vec<SePair>,
+    headers: Vec<SePair>,
+    body: Str,
+}
+
+fn se_request(method_: Str, path: Str, body: Str) -> SeRequest {
+    return SeRequest {
+        method_: method_, path: path,
+        query: Vec::new(), headers: Vec::new(), body: body
+    };
+}
+
+struct SeResponse {
+    status: i64,
+    headers: Vec<SePair>,
+    body: Str,
+}
+
+fn se_response(status: i64, body: Str) -> SeResponse {
+    return SeResponse { status: status, headers: Vec::new(), body: body };
+}
+
+struct SeRoute {
+    group: Str,
+    method_: Str,
+    operation: Str,
+    path: Str,
+    experimental: bool,
+}
+
+fn se_route(operation: Str) -> SeRoute {
+    return SeRoute {
+        group: se_s(""), method_: se_s(""), operation: operation,
+        path: se_s(""), experimental: false
+    };
+}
+
+struct SeDurableEvent {
+    event_id: Str,
+    aggregate_id: Str,
+    seq: i64,
+    created: i64,
+    type_: Str,
+    data: JsonT,
+}
+
+struct SePty {
+    conn_id: Str,
+    fd: i64,
+    closed: bool,
+    wants: bool,
+}
+
+// ---- host face ----
+
+struct SeSessionOpt {
+    has: bool,
+    session: SeSession,
+}
+
+struct SeResponseOpt {
+    has: bool,
+    response: SeResponse,
+}
+
+struct SeReplay {
+    events: Vec<SeDurableEvent>,
+    has_watermark: bool,
+    watermark: i64,
+}
+
+struct SeReadOutcome {
+    kind: i64, // 0 raw, 1 header_too_large, 2 eof, 3 other
+    text: Str,
+}
+
+struct SeParseOutcome {
+    ok: bool,
+    request: SeRequest,
+    err: Str,
+}
+
+struct SeHandleOutcome {
+    kind: i64, // 0 call handler, 1 direct
+    route: SeRoute,
+    params: Vec<SePair>,
+    response: SeResponse,
+}
+
+struct SePollOutcome {
+    kind: i64, // 0 none, 1 ok, 2 error
+    text: Str,
+}
+
+struct SeDrainItem {
+    type_: Str,
+    data: JsonT,
+    has_id: bool,
+    id: Str,
+}
+
+struct SeDrain {
+    items: Vec<SeDrainItem>,
+}
+
+struct SeSocketOutcome {
+    kind: i64, // 0 none, 1 ok, 2 error
+    conn: SePty,
+    response: SeResponse,
+}
+
+struct SeReadPage {
+    events: Vec<SeDurableEvent>,
+}
+
+struct SeMatchOutcome {
+    has: bool,
+    route: SeRoute,
+    params: Vec<SePair>,
+}
+
+struct SeIoOutcome {
+    kind: i64, // 0 value, 1 eagain, 2 ewouldblock, 3 error
+    value: i64,
+}
+
+struct SeSelectOutcome {
+    readable: Vec<i64>,
+}
+
+struct SeStrQ {
+    vals: Vec<Str>,
+    idx: i64,
+}
+
+struct SeBoolQ {
+    vals: Vec<bool>,
+    idx: i64,
+}
+
+struct SeI64Q {
+    vals: Vec<i64>,
+    idx: i64,
+}
+
+struct SeU64Q {
+    vals: Vec<u64>,
+    idx: i64,
+}
+
+// Scripted queues are arrays of uniform queue structs
+// (constructed in loops; an 80-field literal exceeds the
+// fn-size limit). Indices:
+//   strs: 0 event_ids, 1 create_ids, 2 slugs, 3 frames,
+//     4 synced, 5 http_renders, 6 http_dates, 7 sse_subs,
+//     8 sse_connected, 9 sse_heads, 10 gap_db_ids,
+//     11 fallback_keys
+//   bools: 0 record_has, 1 http_keep_alive,
+//     2 http_authorized, 3 http_site, 4 gap_db_has, 5 stops
+//   i64s: 0 now, 1 record_seqs, 2 fallback_vals,
+//     3 http_listens, 4 accepts
+//   u64s: 0 times
+// The host aggregate is split into six holders (deep-copy
+// fn-size limit, G9; auth_login's three-holder pattern).
+struct SeHostA {
+    log: Vec<Str>,
+    strs: Vec<SeStrQ>,
+    bools: Vec<SeBoolQ>,
+    i64s: Vec<SeI64Q>,
+    u64s: Vec<SeU64Q>,
+    hook_installed: bool,
+    hook_bus: Str,
+    hook_directory: Str,
+    hook_project: Str,
+    hook_version: Str,
+}
+
+struct SeHostB {
+    store_gets: Vec<SeSessionOpt>,
+    store_get_idx: i64,
+    handler_answers: Vec<SeResponseOpt>,
+    handler_idx: i64,
+}
+
+struct SeHostC {
+    replays: Vec<SeReplay>,
+    replay_idx: i64,
+    matches: Vec<SeMatchOutcome>,
+    match_idx: i64,
+}
+
+struct SeHostD {
+    http_reads: Vec<SeReadOutcome>,
+    http_read_idx: i64,
+    http_parses: Vec<SeParseOutcome>,
+    http_parse_idx: i64,
+    http_handles: Vec<SeHandleOutcome>,
+    http_handle_idx: i64,
+}
+
+struct SeHostE {
+    sse_polls: Vec<SePollOutcome>,
+    sse_poll_idx: i64,
+    sse_invalid: Vec<SeResponse>,
+    sse_invalid_idx: i64,
+    gap_drains: Vec<SeDrain>,
+    gap_drain_idx: i64,
+}
+
+struct SeHostF {
+    gap_sockets: Vec<SeSocketOutcome>,
+    gap_socket_idx: i64,
+    sqlite_reads: Vec<SeReadPage>,
+    sqlite_read_idx: i64,
+    io_writes: Vec<SeIoOutcome>,
+    io_write_idx: i64,
+    io_recvs: Vec<SeIoOutcome>,
+    io_recv_idx: i64,
+    selects: Vec<SeSelectOutcome>,
+    select_idx: i64,
+}
+
+struct SeHost {
+    a: Vec<SeHostA>,
+    b: Vec<SeHostB>,
+    c: Vec<SeHostC>,
+    d: Vec<SeHostD>,
+    e: Vec<SeHostE>,
+    f: Vec<SeHostF>,
+}
+
+fn se_host_init_a(holder: &Vec<SeHostA>) -> void {
+    let strs: Vec<SeStrQ> = Vec::new();
+    let i: i64 = 0;
+    while i < 12 {
+        strs.push(SeStrQ { vals: Vec::new(), idx: 0 });
+        i = i + 1;
+    }
+    let bools: Vec<SeBoolQ> = Vec::new();
+    let j: i64 = 0;
+    while j < 6 {
+        bools.push(SeBoolQ { vals: Vec::new(), idx: 0 });
+        j = j + 1;
+    }
+    let i64s: Vec<SeI64Q> = Vec::new();
+    let k: i64 = 0;
+    while k < 5 {
+        i64s.push(SeI64Q { vals: Vec::new(), idx: 0 });
+        k = k + 1;
+    }
+    let u64s: Vec<SeU64Q> = Vec::new();
+    u64s.push(SeU64Q { vals: Vec::new(), idx: 0 });
+    holder.push(SeHostA {
+        log: Vec::new(),
+        strs: strs,
+        bools: bools,
+        i64s: i64s,
+        u64s: u64s,
+        hook_installed: false,
+        hook_bus: se_s(""),
+        hook_directory: se_s(""),
+        hook_project: se_s(""),
+        hook_version: se_s("")
+    });
+}
+
+fn se_host_init_b(holder: &Vec<SeHostB>) -> void {
+    holder.push(SeHostB {
+        store_gets: Vec::new(), store_get_idx: 0,
+        handler_answers: Vec::new(), handler_idx: 0
+    });
+}
+
+fn se_host_init_c(holder: &Vec<SeHostC>) -> void {
+    holder.push(SeHostC {
+        replays: Vec::new(), replay_idx: 0,
+        matches: Vec::new(), match_idx: 0
+    });
+}
+
+fn se_host_init_d(holder: &Vec<SeHostD>) -> void {
+    holder.push(SeHostD {
+        http_reads: Vec::new(), http_read_idx: 0,
+        http_parses: Vec::new(), http_parse_idx: 0,
+        http_handles: Vec::new(), http_handle_idx: 0
+    });
+}
+
+fn se_host_init_e(holder: &Vec<SeHostE>) -> void {
+    holder.push(SeHostE {
+        sse_polls: Vec::new(), sse_poll_idx: 0,
+        sse_invalid: Vec::new(), sse_invalid_idx: 0,
+        gap_drains: Vec::new(), gap_drain_idx: 0
+    });
+}
+
+fn se_host_init_f(holder: &Vec<SeHostF>) -> void {
+    holder.push(SeHostF {
+        gap_sockets: Vec::new(), gap_socket_idx: 0,
+        sqlite_reads: Vec::new(), sqlite_read_idx: 0,
+        io_writes: Vec::new(), io_write_idx: 0,
+        io_recvs: Vec::new(), io_recv_idx: 0,
+        selects: Vec::new(), select_idx: 0
+    });
+}
+
+// Scripting helpers for the harness / embedder.
+fn se_script_str(host: &SeHost, queue: i64, value: Str) -> void {
+    host.a[0].strs[queue].vals.push(value);
+}
+
+fn se_script_bool(host: &SeHost, queue: i64, value: bool) -> void {
+    host.a[0].bools[queue].vals.push(value);
+}
+
+fn se_script_i64(host: &SeHost, queue: i64, value: i64) -> void {
+    host.a[0].i64s[queue].vals.push(value);
+}
+
+fn se_script_u64(host: &SeHost, queue: i64, value: u64) -> void {
+    host.a[0].u64s[queue].vals.push(value);
+}
+
+fn se_log(host: &SeHost, line: Str) -> void {
+    host.a[0].log.push(line);
+}
+
+fn se_host_now(host: &SeHost) -> i64 {
+    if host.a[0].i64s[0].idx < len(host.a[0].i64s[0].vals) {
+        let value: i64 = host.a[0].i64s[0].vals[host.a[0].i64s[0].idx];
+        host.a[0].i64s[0].idx = host.a[0].i64s[0].idx + 1;
+        return value;
+    };
+    return 0;
+}
+
+fn se_host_event_id(host: &SeHost) -> Str {
+    if host.a[0].strs[0].idx < len(host.a[0].strs[0].vals) {
+        let value: Str = host.a[0].strs[0].vals[host.a[0].strs[0].idx];
+        host.a[0].strs[0].idx = host.a[0].strs[0].idx + 1;
+        return value;
+    };
+    return se_s("evt_unscripted");
+}
+
+fn se_host_create_id(host: &SeHost) -> Str {
+    if host.a[0].strs[1].idx < len(host.a[0].strs[1].vals) {
+        let value: Str = host.a[0].strs[1].vals[host.a[0].strs[1].idx];
+        host.a[0].strs[1].idx = host.a[0].strs[1].idx + 1;
+        return value;
+    };
+    return se_s("msg_unscripted");
+}
+
+fn se_host_slug(host: &SeHost) -> Str {
+    let value: Str = se_s("slug-unscripted");
+    if host.a[0].strs[2].idx < len(host.a[0].strs[2].vals) {
+        value = host.a[0].strs[2].vals[host.a[0].strs[2].idx];
+        host.a[0].strs[2].idx = host.a[0].strs[2].idx + 1;
+    };
+    se_log(host, str_cat(se_s("worktree.slug_create -> "), value));
+    return value;
+}
+
+// Server_gap.record_durable_event: returns seq or -1.
+fn se_host_record(host: &SeHost, type_: Str, data_text: Str) -> i64 {
+    let result: i64 = -1;
+    if host.a[0].i64s[1].idx < len(host.a[0].bools[0].vals) {
+        if host.a[0].bools[0].vals[host.a[0].i64s[1].idx] {
+            result = host.a[0].i64s[1].vals[host.a[0].i64s[1].idx];
+        };
+        host.a[0].i64s[1].idx = host.a[0].i64s[1].idx + 1;
+    };
+    let shown: Str = if result < 0 { se_s("none") } else { se_i64_str(result) };
+    se_log(host, se_cat5(
+        se_s("gap.record gap0 type="), type_,
+        se_s(" data="), data_text,
+        str_cat(se_s(" -> "), shown)
+    ));
+    return result;
+}
+
+fn se_host_push_watch(host: &SeHost, rendered: Str) -> void {
+    se_log(host, se_cat3(se_s("gap.push_watch gap0 "), rendered, se_s("")));
+}
+
+// Server_sse.make_event + publish: consumes the eager
+// default event id and (except server.connected) a now_ms
+// for created, then logs the envelope exactly as built.
+// Components arrive as JSON text (deep-copying JsonT
+// aggregates exceeds the fn-size limit).
+fn se_host_bus_publish(
+    host: &SeHost,
+    bus_id: Str,
+    id: Str,
+    type_: Str,
+    data_text: Str,
+    metadata_text: Option<Str>,
+    durable_text: Option<Str>,
+    location_text: Option<Str>
+) -> void {
+    let discarded: Str = se_host_event_id(host);
+    let names: Vec<Str> = Vec::new();
+    let values: Vec<Str> = Vec::new();
+    names.push(se_s("id"));
+    values.push(se_json_escape(id));
+    if !se_eq(type_, se_s("server.connected")) {
+        names.push(se_s("created"));
+        values.push(se_i64_str(se_host_now(host)));
+    };
+    match metadata_text {
+        Some(text) => {
+            names.push(se_s("metadata"));
+            values.push(text);
+        },
+        None => {}
+    };
+    names.push(se_s("type"));
+    values.push(se_json_escape(type_));
+    match location_text {
+        Some(text) => {
+            names.push(se_s("location"));
+            values.push(text);
+        },
+        None => {}
+    };
+    names.push(se_s("data"));
+    values.push(data_text);
+    match durable_text {
+        Some(text) => {
+            names.push(se_s("durable"));
+            values.push(text);
+        },
+        None => {}
+    };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(names) {
+        parts.push(se_cat4(
+            se_s("\""), names[i], se_s("\":"), values[i]
+        ));
+        i = i + 1;
+    }
+    se_log(host, se_cat5(
+        se_s("bus.publish "), bus_id, se_s(" {"),
+        se_join_strs(se_s(","), &parts), se_s("}")
+    ));
+}
+
+// ---- producer ----
+
+struct SeProducer {
+    bus_id: Str,
+    directory: Str,
+    project_id: Str,
+    version: Str,
+    enqueued_seen: Vec<SePair>,
+}
+
+fn se_producer_new(
+    bus_id: Str, directory: Str, project_id: Str, version: Str
+) -> SeProducer {
+    return SeProducer {
+        bus_id: bus_id, directory: directory,
+        project_id: project_id, version: version,
+        enqueued_seen: Vec::new()
+    };
+}
+
+// create: installs the permission/form bus hooks on the
+// newest producer (the bus_hook_installer seam).
+fn se_create(host: &SeHost, producer: &SeProducer) -> void {
+    se_log(host, se_s("hook permission"));
+    se_log(host, se_s("hook form"));
+    host.a[0].hook_installed = true;
+    host.a[0].hook_bus = producer.bus_id;
+    host.a[0].hook_directory = producer.directory;
+    host.a[0].hook_project = producer.project_id;
+    host.a[0].hook_version = producer.version;
+}
+
+struct SeCtx {
+    store_id: Str,
+    directory: Str,
+    project_id: Str,
+    version: Str,
+    deep_id: Str,
+    deep_inbox: Vec<SeDeepInbox>,
+}
+
+fn se_of_context(host: &SeHost, ctx: &SeCtx, bus_id: Str) -> SeProducer {
+    let producer: SeProducer = se_producer_new(
+        bus_id, ctx.directory, ctx.project_id, ctx.version
+    );
+    se_create(host, &producer);
+    return producer;
+}
+
+fn se_hook_producer(host: &SeHost) -> SeProducer {
+    return se_producer_new(
+        host.a[0].hook_bus, host.a[0].hook_directory,
+        host.a[0].hook_project, host.a[0].hook_version
+    );
+}
+
+
+// ---- JSON text builders (fields ride as text; deep-copying
+// JsonT aggregates exceeds the fn-size limit) ----
+
+fn se_pair(key: Str, value_text: Str) -> SePair {
+    return SePair { key: key, value: value_text };
+}
+
+fn se_fields_text(fields: &Vec<SePair>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        parts.push(se_cat4(
+            se_json_escape(fields[i].key), se_s(":"),
+            fields[i].value, se_s("")
+        ));
+        i = i + 1;
+    }
+    return se_cat3(se_s("{"), se_join_strs(se_s(","), &parts), se_s("}"));
+}
+
+fn se_base_fields_text(session_id: Str) -> Vec<SePair> {
+    let fields: Vec<SePair> = Vec::new();
+    fields.push(se_pair(se_s("sessionID"), se_json_escape(session_id)));
+    return fields;
+}
+
+fn se_opt_text_field(
+    fields: &Vec<SePair>, name: Str, value: &Option<JsonT>
+) -> void {
+    match value {
+        Some(inner) => {
+            fields.push(se_pair(name, se_json_text(&inner)));
+        },
+        None => {}
+    };
+}
+
+fn se_opt_string_text_field(
+    fields: &Vec<SePair>, name: Str, has: bool, value: Str
+) -> void {
+    if has {
+        fields.push(se_pair(name, se_json_escape(value)));
+    };
+}
+
+fn se_strs_json_text(items: &Vec<Str>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        parts.push(se_json_escape(items[i]));
+        i = i + 1;
+    }
+    return se_cat3(se_s("["), se_join_strs(se_s(","), &parts), se_s("]"));
+}
+
+fn se_json_array_text(items: &Vec<JsonT>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        parts.push(se_json_text(&items[i]));
+        i = i + 1;
+    }
+    return se_cat3(se_s("["), se_join_strs(se_s(","), &parts), se_s("]"));
+}
+
+// Session_cmd.json_of_message_json as text.
+fn se_message_json_text(value: &Json) -> Str {
+    return match value {
+        Json::Null => { se_s("null") },
+        Json::Bool(b) => {
+            if b { se_s("true") } else { se_s("false") }
+        },
+        Json::Int(n) => { se_i64_str(n) },
+        Json::Float(bits) => {
+            if fe_is_integer(bits) {
+                se_f0(bits)
+            } else {
+                se_g_precision(bits, 6)
+            }
+        },
+        Json::Text(text) => { se_json_escape(text) },
+        Json::Arr(items) => { se_message_json_items_text(&items) },
+        Json::Obj(fields) => { se_message_json_fields_text(&fields) }
+    };
+}
+
+fn se_message_json_items_text(items: &Vec<Json>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        parts.push(se_message_json_text(&items[i]));
+        i = i + 1;
+    }
+    return se_cat3(se_s("["), se_join_strs(se_s(","), &parts), se_s("]"));
+}
+
+fn se_message_json_fields_text(fields: &Vec<JsonField>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        parts.push(se_cat4(
+            se_json_escape(fields[i].key), se_s(":"),
+            se_message_json_text(&fields[i].value), se_s("")
+        ));
+        i = i + 1;
+    }
+    return se_cat3(se_s("{"), se_join_strs(se_s(","), &parts), se_s("}"));
+}
+
+// Permission.json_of_message as text (Float: always %g).
+fn se_perm_message_json_text(value: &Json) -> Str {
+    return match value {
+        Json::Null => { se_s("null") },
+        Json::Bool(b) => {
+            if b { se_s("true") } else { se_s("false") }
+        },
+        Json::Int(n) => { se_i64_str(n) },
+        Json::Float(bits) => { se_g_precision(bits, 6) },
+        Json::Text(text) => { se_json_escape(text) },
+        Json::Arr(items) => { se_perm_message_items_text(&items) },
+        Json::Obj(fields) => { se_perm_message_fields_text(&fields) }
+    };
+}
+
+fn se_perm_message_items_text(items: &Vec<Json>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        parts.push(se_perm_message_json_text(&items[i]));
+        i = i + 1;
+    }
+    return se_cat3(se_s("["), se_join_strs(se_s(","), &parts), se_s("]"));
+}
+
+fn se_perm_message_fields_text(fields: &Vec<JsonField>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        parts.push(se_cat4(
+            se_json_escape(fields[i].key), se_s(":"),
+            se_perm_message_json_text(&fields[i].value), se_s("")
+        ));
+        i = i + 1;
+    }
+    return se_cat3(se_s("{"), se_join_strs(se_s(","), &parts), se_s("}"));
+}
+
+fn se_error_json_text(error: &SeError) -> Str {
+    let fields: Vec<SePair> = Vec::new();
+    fields.push(se_pair(se_s("type"), se_json_escape(error.type_)));
+    fields.push(se_pair(se_s("message"), se_json_escape(error.message)));
+    if error.has_status {
+        fields.push(se_pair(se_s("status"), se_i64_str(error.status)));
+    };
+    if error.has_retry {
+        fields.push(se_pair(
+            se_s("retryAfterMs"), se_i64_str(error.retry_after_ms)
+        ));
+    };
+    return se_fields_text(&fields);
+}
+
+fn se_model_json_text(model: &SeModelRef) -> Str {
+    let fields: Vec<SePair> = Vec::new();
+    fields.push(se_pair(se_s("id"), se_json_escape(model.id)));
+    fields.push(se_pair(
+        se_s("providerID"), se_json_escape(model.provider_id)
+    ));
+    if model.has_variant {
+        fields.push(se_pair(
+            se_s("variant"), se_json_escape(model.variant)
+        ));
+    };
+    return se_fields_text(&fields);
+}
+
+fn se_float_json_text(bits: u64) -> Str {
+    if fe_is_integer(bits) {
+        return se_f0(bits);
+    };
+    return se_g_precision(bits, 6);
+}
+
+fn se_tokens_json_text(tokens: &SeTokens) -> Str {
+    let names: Vec<Str> = Vec::new();
+    names.push(se_s("input"));
+    names.push(se_s("output"));
+    names.push(se_s("reasoning"));
+    let values: Vec<u64> = Vec::new();
+    values.push(tokens.input);
+    values.push(tokens.output);
+    values.push(tokens.reasoning);
+    let fields: Vec<SePair> = Vec::new();
+    let i: i64 = 0;
+    while i < 3 {
+        fields.push(se_pair(names[i], se_float_json_text(values[i])));
+        i = i + 1;
+    }
+    let cache: Vec<SePair> = Vec::new();
+    cache.push(se_pair(
+        se_s("read"), se_float_json_text(tokens.cache_read)
+    ));
+    cache.push(se_pair(
+        se_s("write"), se_float_json_text(tokens.cache_write)
+    ));
+    fields.push(se_pair(se_s("cache"), se_fields_text(&cache)));
+    return se_fields_text(&fields);
+}
+
+fn se_number_float_text(value: f64) -> Str {
+    let bits: u64 = f64_to_bits(value);
+    if !se_is_finite_bits(bits) {
+        return se_s("0");
+    };
+    let precision: i64 = 15;
+    let text: Str = se_g_precision(bits, precision);
+    while precision < 17 {
+        let parsed: Option<u64> = fe_parse_f64_bits(text);
+        let same: bool = match parsed {
+            Some(parsed_bits) => { parsed_bits == bits },
+            None => { false }
+        };
+        if same { return text; };
+        precision = precision + 1;
+        text = se_g_precision(bits, precision);
+    }
+    return text;
+}
+
+fn se_msg_obj_json(fields: Vec<JsonField>) -> JsonT {
+    return se_parse_json_or_null(se_message_json_fields_text(&fields));
+}

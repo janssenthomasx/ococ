@@ -1,0 +1,2 @@
+name = "server_events"
+entry = "src/server_events.sla"

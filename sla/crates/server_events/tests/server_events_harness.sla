@@ -1,0 +1,1523 @@
+// server_events harness: mirrors oracle_server_events.ml
+// case-for-case against the SLA port's scripted SeHost.
+@import "../src/server_events.sla";
+
+fn h_section(host: &SeHost, name: Str) -> void {
+    str_println(str_cat(se_s("== "), name));
+    let i: i64 = 0;
+    while i < len(host.a[0].log) {
+        str_println(host.a[0].log[i]);
+        i = i + 1;
+    }
+    let empty: Vec<Str> = Vec::new();
+    host.a[0].log = empty;
+}
+
+fn h_j(text: string) -> JsonT {
+    return se_parse_json_or_null(se_s(text));
+}
+
+fn h_model(id: Str, provider: Str, has_variant: bool, variant: Str) -> SeModelRef {
+    return SeModelRef {
+        id: id, provider_id: provider,
+        has_variant: has_variant, variant: variant
+    };
+}
+
+fn h_err_full() -> SeError {
+    return SeError {
+        type_: se_s("provider.x"),
+        message: se_s("boom \"q\"\nline"),
+        has_status: true, status: 429,
+        has_retry: true, retry_after_ms: 1500
+    };
+}
+
+fn h_tokens() -> SeTokens {
+    return SeTokens {
+        input: f64_to_bits(100.0), output: f64_to_bits(12.5),
+        reasoning: f64_to_bits(3.0), cache_read: f64_to_bits(40.0),
+        cache_write: f64_to_bits(0.25)
+    };
+}
+
+fn h_setup(host: &SeHost) -> void {
+    let i: i64 = 0;
+    while i < 3000 {
+        se_script_str(host, 0, str_cat(se_s("evt"), se_i64_str(i + 1)));
+        se_script_i64(host, 0, 1000 + i);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < 200 {
+        se_script_str(host, 1, str_cat(se_s("msg"), se_i64_str(j + 1)));
+        j = j + 1;
+    }
+}
+
+fn h_publish(host: &SeHost, producer: &SeProducer) -> void {
+    se_script_bool(host, 0, true);
+    se_script_i64(host, 1, 42);
+    se_script_bool(host, 0, false);
+    se_script_i64(host, 1, 0);
+    se_script_bool(host, 0, true);
+    se_script_i64(host, 1, 7);
+    se_publish_id(host, producer, None, false, false,
+        se_s("given1"), se_s("session.renamed"),
+        se_s("{\"sessionID\":\"sesA\",\"title\":\"t\"}"));
+    se_publish_id(host, producer, Some(se_s("{\"k\":1}")), true, true,
+        se_s("given2"), se_s("custom.event"),
+        se_s("{\"x\":[1,\"a;\\\\n\"]}"));
+    se_publish_id(host, producer, None, true, false,
+        se_s("given3"), se_s("session.deleted"),
+        se_s("{\"note\":\"no session\"}"));
+    let fields: Vec<SePair> = Vec::new();
+    fields.push(se_pair(se_s("sessionID"), se_json_escape(se_s("sesA"))));
+    se_publish(host, producer, se_s("server.connected"), &fields);
+    let viewed: Vec<SePair> = Vec::new();
+    viewed.push(se_pair(se_s("sessionID"), se_json_escape(se_s("sesA"))));
+    viewed.push(se_pair(se_s("time"), se_s("123")));
+    se_publish(host, producer, se_s("session.viewed"), &viewed);
+    se_publish(host, producer, se_s("session.viewed"), &fields);
+    let enq: Vec<SePair> = Vec::new();
+    enq.push(se_pair(se_s("sessionID"), se_json_escape(se_s("sesA"))));
+    enq.push(se_pair(se_s("kind"), se_json_escape(se_s("user"))));
+    se_publish(host, producer, se_s("session.inbox.enqueued"), &enq);
+    let enq2: Vec<SePair> = Vec::new();
+    enq2.push(se_pair(se_s("sessionID"), se_json_escape(se_s("sesA"))));
+    enq2.push(se_pair(se_s("kind"), se_json_escape(se_s("synthetic"))));
+    se_publish(host, producer, se_s("session.inbox.enqueued"), &enq2);
+    let succ: Vec<SePair> = Vec::new();
+    succ.push(se_pair(se_s("sessionID"), se_json_escape(se_s("sesA"))));
+    succ.push(se_pair(se_s("idleMessageID"), se_json_escape(se_s("m9"))));
+    se_publish(host, producer, se_s("session.execution.succeeded"), &succ);
+    let fail: Vec<SePair> = Vec::new();
+    fail.push(se_pair(se_s("sessionID"), se_json_escape(se_s("sesA"))));
+    fail.push(se_pair(se_s("error"), se_s("{\"type\":\"e\"}")));
+    se_publish(host, producer, se_s("session.execution.failed"), &fail);
+    let pty: Vec<SePair> = Vec::new();
+    pty.push(se_pair(se_s("sessionID"), se_json_escape(se_s("sesA"))));
+    pty.push(se_pair(se_s("location"), se_s("{\"directory\":\"/else\"}")));
+    se_publish_with(host, producer, Some(se_s("{\"m\":true}")),
+        true, false, se_s("pty.created"), &pty);
+    let shell: Vec<SePair> = Vec::new();
+    shell.push(se_pair(se_s("sessionID"), se_json_escape(se_s("sesA"))));
+    shell.push(se_pair(se_s("location"), se_s("{\"directory\":5}")));
+    se_publish(host, producer, se_s("shell.created"), &shell);
+    se_publish(host, producer, se_s("worktree.resolved"), &fields);
+    h_section(host, se_s("publish"));
+}
+
+fn h_float(host: &SeHost) -> void {
+    let values: Vec<u64> = Vec::new();
+    values.push(f64_to_bits(0.0));
+    values.push(f64_to_bits(-0.0));
+    values.push(f64_to_bits(1.5));
+    values.push(f64_to_bits(0.1));
+    values.push(f64_to_bits(0.30000000000000004));
+    values.push(f64_to_bits(100.0));
+    values.push(f64_to_bits(1e15));
+    values.push(f64_to_bits(1e16));
+    values.push(f64_to_bits(1e20));
+    values.push(f64_to_bits(1e-7));
+    values.push(f64_to_bits(2.5e-10));
+    values.push(f64_to_bits(123456789.123456789));
+    values.push(f64_to_bits(1.7976931348623157e308));
+    values.push(f64_to_bits(5e-324));
+    values.push(9218868437227405312);
+    values.push(18442240474082181120);
+    values.push(9221120237041090560);
+    values.push(f64_to_bits(3.141592653589793));
+    values.push(f64_to_bits(2.0));
+    values.push(f64_to_bits(-17.25));
+    let i: i64 = 0;
+    while i < len(values) {
+        str_println(str_cat(se_s("float "),
+            se_number_float_text(f64_from_bits(values[i]))));
+        i = i + 1;
+    }
+    h_section(host, se_s("float"));
+}
+
+fn h_lifecycle(host: &SeHost, producer: &SeProducer) -> void {
+    se_script_str(host, 2, se_s("slug-a"));
+    let session: SeSession = se_session(se_s("ses1"));
+    session.has_parent = true;
+    session.parent_id = se_s("parent1");
+    session.has_agent = true;
+    session.agent = se_s("build");
+    session.has_model = true;
+    session.model = h_model(se_s("gpt"), se_s("openai"), true, se_s("high"));
+    session.has_title = true;
+    session.title = se_s("Title");
+    session.location_directory = se_s("/repo");
+    session.has_subpath = true;
+    session.subpath = se_s("sub");
+    let metadata: Option<JsonT> = Some(h_j("{\"a\":1}"));
+    let permissions: Option<JsonT> = Some(h_j("[{\"action\":\"edit\"}]"));
+    se_session_created(host, producer, false, se_s(""),
+        &metadata, &permissions, &session);
+    let bare: SeSession = se_session(se_s("ses2"));
+    let no_metadata: Option<JsonT> = None;
+    let no_permissions: Option<JsonT> = None;
+    se_session_created(host, producer, true, se_s("given-slug"),
+        &no_metadata, &no_permissions, &bare);
+    se_session_agent_selected(host, producer, se_s("ses1"),
+        se_s("plan"), true, se_s("build"));
+    se_session_agent_selected(host, producer, se_s("ses1"),
+        se_s("plan"), false, se_s(""));
+    let claude: SeModelRef = h_model(se_s("claude"), se_s("anthropic"), false, se_s(""));
+    let gpt: SeModelRef = h_model(se_s("gpt"), se_s("openai"), true, se_s("high"));
+    se_session_model_selected(host, producer, se_s("ses1"),
+        &claude, true, &gpt);
+    se_session_model_selected(host, producer, se_s("ses1"),
+        &claude, false, &gpt);
+    se_session_renamed(host, producer, se_s("ses1"), se_s("New \"title\""));
+    se_session_deleted(host, producer, se_s("ses1"));
+    let delta1: JsonT = h_j("{\"added\":[\"a\"]}");
+    se_instructions_updated(host, producer, se_s("ses1"), &delta1,
+        se_s(""), true);
+    let delta2: JsonT = h_j("{\"added\":[\"b\"]}");
+    se_instructions_updated(host, producer, se_s("ses1"), &delta2,
+        se_s("rendered"), false);
+    let delta3: JsonT = h_j("{}");
+    se_instructions_updated(host, producer, se_s("ses1"), &delta3,
+        se_s(""), false);
+    let revert: JsonT = h_j("{\"messageID\":\"m1\",\"files\":[\"a.ts\"]}");
+    se_revert_staged(host, producer, se_s("ses1"), &revert);
+    se_revert_cleared(host, producer, se_s("ses1"));
+    se_revert_committed(host, producer, se_s("ses1"), se_s("m1"));
+    se_session_archived(host, producer, se_s("ses1"));
+    se_session_unarchived(host, producer, se_s("ses1"));
+    let meta: JsonT = h_j("{\"k\":\"v\",\"n\":2}");
+    se_session_metadata_updated(host, producer, se_s("ses1"), &meta);
+    let perms: JsonT = h_j("[]");
+    se_session_permissions(host, producer, se_s("ses1"), &perms);
+    h_section(host, se_s("lifecycle"));
+}
+
+fn h_inbox_execution(host: &SeHost, producer: &SeProducer) -> void {
+    let item1: JsonT = h_j("{\"id\":\"in1\",\"sessionID\":\"ses1\",\"type\":\"user\",\"payload\":{\"text\":\"hi\"},\"delivery\":\"steer\",\"time\":{\"created\":5}}");
+    se_inbox_enqueued(host, producer, true, se_s("ses1"), se_s("in1"), &item1);
+    let item2: JsonT = h_j("{\"type\":\"synthetic\",\"payload\":{\"text\":\"s\"},\"delivery\":\"queue\"}");
+    se_inbox_enqueued(host, producer, false, se_s("ses1"), se_s("in2"), &item2);
+    let item3: JsonT = h_j("{\"partial\":true}");
+    se_inbox_enqueued(host, producer, true, se_s("ses1"), se_s("in3"), &item3);
+    se_inbox_delivered(host, producer, se_s("ses1"), se_s("in1"));
+    se_inbox_cancelled(host, producer, se_s("ses1"), se_s("in2"));
+    se_inbox_delivery_changed(host, producer, se_s("ses1"), se_s("in3"), se_s("queue"));
+    se_execution_started(host, producer, se_s("ses1"));
+    se_execution_succeeded(host, producer, se_s("ses1"));
+    let error: SeError = h_err_full();
+    se_execution_failed(host, producer, se_s("ses1"), &error);
+    se_execution_interrupted(host, producer, se_s("ses1"), se_s("user"));
+    se_execution_interrupted(host, producer, se_s("ses1"), se_s("timeout"));
+    se_session_status(host, producer, se_s("ses1"),
+        se_s("{\"type\":\"busy\",\"attempt\":2}"));
+    se_status_idle(host, producer, se_s("ses1"));
+    se_status_busy(host, producer, se_s("ses1"));
+    h_section(host, se_s("inbox-execution"));
+}
+
+fn h_streaming(host: &SeHost, producer: &SeProducer) -> void {
+    let content: Vec<JsonT> = Vec::new();
+    content.push(h_j("{\"type\":\"text\",\"text\":\"hi\"}"));
+    content.push(h_j("42"));
+    se_message_content_updated(host, producer, se_s("ses1"), se_s("m1"), &content);
+    let gpt: SeModelRef = h_model(se_s("gpt"), se_s("openai"), true, se_s("high"));
+    se_step_started(host, producer, se_s("ses1"), se_s("am1"), se_s("build"),
+        &gpt, true, se_s("cred1"), true, se_s("snap0"), 777);
+    let gpt2: SeModelRef = h_model(se_s("gpt"), se_s("openai"), false, se_s(""));
+    se_step_started(host, producer, se_s("ses1"), se_s("am1"), se_s("build"),
+        &gpt2, false, se_s(""), false, se_s(""), 778);
+    se_step_first_token(host, producer, se_s("ses1"), se_s("am1"));
+    se_step_streamed(host, producer, se_s("ses1"), se_s("am1"));
+    let native: Option<JsonT> = Some(h_j("{\"sig\":\"abc\"}"));
+    let tokens_json: JsonT = h_j("{\"input\":100}");
+    let files: Vec<Str> = Vec::new();
+    files.push(se_s("a.ts"));
+    files.push(se_s("b.ts"));
+    se_step_ended(host, producer, se_s("ses1"), se_s("am1"), se_s("stop"),
+        true, se_s("end_turn"), &native, 0.0125, &tokens_json,
+        true, se_s("snap1"), true, &files);
+    let no_native: Option<JsonT> = None;
+    let empty_tokens: JsonT = h_j("{}");
+    let no_files: Vec<Str> = Vec::new();
+    se_step_ended(host, producer, se_s("ses1"), se_s("am1"),
+        se_s("tool-calls"), false, se_s(""), &no_native, 0.0,
+        &empty_tokens, false, se_s(""), false, &no_files);
+    let error: SeError = h_err_full();
+    let native2: Option<JsonT> = Some(h_j("{\"x\":1}"));
+    let tokens_opt: Option<JsonT> = Some(h_j("{\"input\":3}"));
+    se_step_failed(host, producer, se_s("ses1"), se_s("am1"), &error,
+        true, se_s("error"), true, se_s("raw"), &native2,
+        true, 1.5, &tokens_opt, true, se_s("snap2"), true, &no_files);
+    let error2: SeError = se_error(se_s("e"), se_s("m"));
+    let no_tokens: Option<JsonT> = None;
+    se_step_failed(host, producer, se_s("ses1"), se_s("am1"), &error2,
+        false, se_s(""), false, se_s(""), &no_native,
+        false, 0.0, &no_tokens, false, se_s(""), false, &no_files);
+    se_text_started(host, producer, se_s("ses1"), se_s("am1"), 0);
+    se_text_delta(host, producer, se_s("ses1"), se_s("am1"), 0, se_s("hel"));
+    let native3: Option<JsonT> = Some(h_j("{\"n\":1}"));
+    se_text_ended(host, producer, se_s("ses1"), se_s("am1"), 0,
+        se_s("hello"), &native3);
+    let native4: Option<JsonT> = Some(h_j("{\"r\":1}"));
+    se_reasoning_started(host, producer, se_s("ses1"), se_s("am1"), 0, &native4);
+    se_reasoning_delta(host, producer, se_s("ses1"), se_s("am1"), 0, se_s("think"));
+    se_reasoning_ended(host, producer, se_s("ses1"), se_s("am1"), 0,
+        se_s("thought"), &no_native);
+}
+
+fn h_streaming_tools(host: &SeHost, producer: &SeProducer) -> void {
+    let error: SeError = h_err_full();
+    let error2: SeError = se_error(se_s("e"), se_s("m"));
+    let no_native: Option<JsonT> = None;
+    se_tool_input_started(host, producer, se_s("ses1"), se_s("am1"),
+        se_s("t1"), se_s("bash"));
+    se_tool_input_delta(host, producer, se_s("ses1"), se_s("am1"),
+        se_s("t1"), se_s("{\"cmd\""));
+    se_tool_input_ended(host, producer, se_s("ses1"), se_s("am1"),
+        se_s("t1"), se_s("{\"cmd\":\"ls\"}"));
+    let input: JsonT = h_j("{\"cmd\":\"ls\"}");
+    let native5: Option<JsonT> = Some(h_j("{\"n\":2}"));
+    se_tool_called(host, producer, se_s("ses1"), se_s("am1"), se_s("t1"),
+        &input, true, &native5);
+    let progress: JsonT = h_j("{\"pct\":50}");
+    se_tool_progress(host, producer, se_s("ses1"), se_s("am1"), se_s("t1"), &progress);
+    let tool_content: Vec<JsonT> = Vec::new();
+    tool_content.push(h_j("{\"type\":\"text\",\"text\":\"out\"}"));
+    let metadata: Option<JsonT> = Some(h_j("{\"exit\":0}"));
+    let native6: Option<JsonT> = Some(h_j("{\"n\":3}"));
+    se_tool_success(host, producer, se_s("ses1"), se_s("am1"), se_s("t1"),
+        &tool_content, &metadata, false, &native6);
+    let bad_content: Vec<JsonT> = Vec::new();
+    bad_content.push(h_j("{\"type\":\"text\",\"text\":\"bad\"}"));
+    let metadata2: Option<JsonT> = Some(h_j("{\"exit\":1}"));
+    se_tool_failed(host, producer, se_s("ses1"), se_s("am1"), se_s("t2"),
+        &error, true, &bad_content, &metadata2, true, &no_native);
+    let no_metadata: Option<JsonT> = None;
+    se_tool_failed(host, producer, se_s("ses1"), se_s("am1"), se_s("t3"),
+        &error2, false, &bad_content, &no_metadata, false, &no_native);
+    se_retry_scheduled(host, producer, se_s("ses1"), se_s("am1"),
+        2, 9999, &error);
+    h_section(host, se_s("streaming"));
+}
+
+fn h_compaction_usage(host: &SeHost, producer: &SeProducer) -> void {
+    se_compaction_started(host, producer, se_s("ses1"), se_s("auto"),
+        true, se_s("in9"));
+    se_compaction_started(host, producer, se_s("ses1"), se_s("manual"),
+        false, se_s(""));
+    let error: SeError = h_err_full();
+    se_compaction_failed(host, producer, se_s("ses1"), se_s("auto"),
+        true, se_s("in9"), &error);
+    se_compaction_delta(host, producer, se_s("ses1"), se_s("sum"));
+    h_compaction_ended(host, producer);
+}
+
+fn h_native_message_obj(messages: &Vec<Json>) -> void {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: se_s("role"), value: Json::Text(se_s("user")) });
+    fields.push(JsonField { key: se_s("n"), value: Json::Float(f64_to_bits(2.5)) });
+    fields.push(JsonField { key: se_s("i"), value: Json::Float(f64_to_bits(100.0)) });
+    messages.push(Json::Obj(fields));
+}
+
+fn h_native_messages() -> Vec<Json> {
+    let messages: Vec<Json> = Vec::new();
+    h_native_message_obj(&messages);
+    messages.push(Json::Text(se_s("plain")));
+    return messages;
+}
+
+fn h_compaction_ended(host: &SeHost, producer: &SeProducer) -> void {
+    let gpt: SeModelRef = h_model(se_s("gpt"), se_s("openai"), false, se_s(""));
+    let messages: Vec<Json> = h_native_messages();
+    let tokens: SeTokens = h_tokens();
+    se_compaction_ended(host, producer, se_s("ses1"), se_s("summary"),
+        true, se_s("auto"), true, &gpt, true, se_s("cred1"),
+        true, &messages, true, 0.5, true, &tokens);
+    let no_messages: Vec<Json> = Vec::new();
+    se_compaction_ended(host, producer, se_s("ses1"), se_s("bare"),
+        false, se_s(""), false, &gpt, false, se_s(""),
+        false, &no_messages, false, 0.0, false, &tokens);
+    let usage_tokens: JsonT = h_j("{\"input\":10,\"output\":2}");
+    se_usage_updated(host, producer, se_s("ses1"), 1.25, &usage_tokens);
+    h_section(host, se_s("compaction-usage"));
+}
+
+fn h_request1() -> SePermRequest {
+    let request: SePermRequest = se_perm_request(
+        se_s("req1"), se_s("ses1"), se_s("webfetch"));
+    request.resources.push(se_s("https://x"));
+    request.resources.push(se_s("https://y"));
+    request.has_save = true;
+    request.save.push(se_s("https://x"));
+    request.has_source = true;
+    request.source = SePermSource {
+        message_id: se_s("m1"), id: se_s("t1")
+    };
+    request.has_message = true;
+    request.message = se_s("fetch?");
+    request.metadata.push(se_pair(se_s("timeout"), se_s("5000")));
+    request.metadata.push(se_pair(se_s("note"), se_s("hi")));
+    return request;
+}
+
+fn h_entry() -> SeFormEntry {
+    return SeFormEntry {
+        form_id: se_s("form1"), session_id: se_s("ses1"),
+        title: se_s("Pick"), has_metadata: true,
+        metadata_text: se_s("{\"kind\":\"q\"}"),
+        fields_text: se_s("[{\"name\":\"a\",\"type\":\"string\"},{\"name\":\"b\"}]")
+    };
+}
+
+fn h_request2_metadata(request2: &SePermRequest) -> void {
+    request2.metadata_json.push(JsonField {
+        key: se_s("count"), value: Json::Float(f64_to_bits(100.0))
+    });
+    request2.metadata_json.push(JsonField {
+        key: se_s("ratio"), value: Json::Float(f64_to_bits(0.25))
+    });
+}
+
+fn h_request2_nested(request2: &SePermRequest) -> void {
+    let nested: Vec<JsonField> = Vec::new();
+    nested.push(JsonField { key: se_s("a"), value: Json::Int(1) });
+    request2.metadata_json.push(JsonField {
+        key: se_s("nested"), value: Json::Obj(nested)
+    });
+    request2.has_files = true;
+    let file_items: Vec<Json> = Vec::new();
+    file_items.push(Json::Text(se_s("a.ts")));
+    request2.files = Json::Arr(file_items);
+}
+
+fn h_request2() -> SePermRequest {
+    let request2: SePermRequest = se_perm_request(
+        se_s("req2"), se_s("ses1"), se_s("edit"));
+    request2.has_metadata_json = true;
+    h_request2_metadata(&request2);
+    h_request2_nested(&request2);
+    return request2;
+}
+
+fn h_permission_form(host: &SeHost, producer: &SeProducer) -> void {
+    let request: SePermRequest = h_request1();
+    se_permission_asked(host, producer, &request);
+    let request2: SePermRequest = h_request2();
+    se_permission_asked(host, producer, &request2);
+    h_permission_form_b(host, producer);
+}
+
+fn h_permission_form_b(host: &SeHost, producer: &SeProducer) -> void {
+    let request3: SePermRequest = se_perm_request(
+        se_s("req3"), se_s("ses1"), se_s("bash"));
+    se_permission_asked(host, producer, &request3);
+    se_permission_replied(host, producer, se_s("ses1"), se_s("req1"), 0);
+    se_permission_replied(host, producer, se_s("ses1"), se_s("req2"), 1);
+    se_permission_replied(host, producer, se_s("ses1"), se_s("req3"), 2);
+    let entry: SeFormEntry = h_entry();
+    se_form_created(host, producer, &entry);
+    let answer: Vec<SePair> = Vec::new();
+    answer.push(se_pair(se_s("a"), se_json_escape(se_s("yes"))));
+    answer.push(se_pair(se_s("b"), se_s("3")));
+    se_form_replied(host, producer, &entry, &answer);
+    se_form_cancelled(host, producer, &entry);
+    let entry2: SeFormEntry = h_entry();
+    entry2.has_metadata = false;
+    se_form_created(host, producer, &entry2);
+    h_section(host, se_s("permission-form"));
+}
+
+fn h_hooks(host: &SeHost, producer2: &SeProducer) -> void {
+    let request3: SePermRequest = se_perm_request(
+        se_s("req3"), se_s("ses1"), se_s("bash"));
+    se_fire_permission_asked(host, &request3);
+    se_fire_permission_replied(host, se_s("ses1"), se_s("req9"), 0);
+    let entry: SeFormEntry = h_entry();
+    se_fire_form_created(host, &entry);
+    let answer: Vec<SePair> = Vec::new();
+    answer.push(se_pair(se_s("a"), se_s("true")));
+    se_fire_form_replied(host, &entry, &answer);
+    se_fire_form_cancelled(host, &entry);
+    se_create(host, producer2);
+    se_fire_permission_asked(host, &request3);
+    h_section(host, se_s("hooks"));
+}
+
+fn h_adapters(host: &SeHost, producer: &SeProducer) -> void {
+    let event0: SeCompactionEvent = se_compaction_event(0, se_s("ses1"));
+    event0.inbox_id = se_s("in1");
+    se_publish_compaction_event(host, producer, &event0);
+    let event1: SeCompactionEvent = se_compaction_event(1, se_s("ses1"));
+    event1.reason = se_s("auto");
+    event1.has_input_id = true;
+    event1.input_id = se_s("in9");
+    se_publish_compaction_event(host, producer, &event1);
+    let event2: SeCompactionEvent = se_compaction_event(2, se_s("ses1"));
+    event2.text = se_s("d");
+    se_publish_compaction_event(host, producer, &event2);
+    let event3: SeCompactionEvent = se_compaction_event(3, se_s("ses1"));
+    event3.reason = se_s("auto");
+    event3.summary = se_s("s");
+    event3.has_model = true;
+    event3.model = h_model(se_s("gpt"), se_s("openai"), false, se_s(""));
+    event3.has_credential = true;
+    event3.credential_id = se_s("cred1");
+    event3.has_native_messages = true;
+    event3.native_messages.push(Json::Text(se_s("x")));
+    event3.has_cost = true;
+    event3.cost_bits = f64_to_bits(0.25);
+    event3.has_tokens = true;
+    event3.tokens = h_tokens();
+    se_publish_compaction_event(host, producer, &event3);
+    let event4: SeCompactionEvent = se_compaction_event(4, se_s("ses1"));
+    event4.reason = se_s("auto");
+    event4.error = h_err_full();
+    se_publish_compaction_event(host, producer, &event4);
+    h_section(host, se_s("adapter-compaction"));
+}
+
+fn h_runner_inbox() -> SeRunnerInbox {
+    return SeRunnerInbox {
+        id: se_s("inR"), session_id: se_s("sesR"), text: se_s("hello"),
+        delivery: 0, seq: 1, time_created: 555
+    };
+}
+
+fn h_assistant_part(fields: &Vec<JsonField>) -> void {
+    fields.push(JsonField { key: se_s("type"), value: Json::Text(se_s("text")) });
+    fields.push(JsonField { key: se_s("text"), value: Json::Text(se_s("hi")) });
+    fields.push(JsonField { key: se_s("n"), value: Json::Float(f64_to_bits(2.5)) });
+}
+
+fn h_assistant_content() -> Json {
+    let part_fields: Vec<JsonField> = Vec::new();
+    h_assistant_part(&part_fields);
+    let parts: Vec<Json> = Vec::new();
+    parts.push(Json::Obj(part_fields));
+    return Json::Arr(parts);
+}
+
+fn h_adapters_runner(host: &SeHost, producer: &SeProducer) -> void {
+    let admitted: SeRunnerEvent = se_runner_event(0);
+    admitted.item = h_runner_inbox();
+    se_publish_runner_event(host, producer, se_s(""), &admitted);
+    let promoted: SeRunnerEvent = se_runner_event(1);
+    promoted.item = h_runner_inbox();
+    promoted.item.delivery = 1;
+    se_publish_runner_event(host, producer, se_s(""), &promoted);
+    let started: SeRunnerEvent = se_runner_event(2);
+    started.session_id = se_s("sesR");
+    started.step = 1;
+    started.attempt = 1;
+    se_publish_runner_event(host, producer, se_s(""), &started);
+    let retry: SeRunnerEvent = se_runner_event(3);
+    retry.session_id = se_s("sesR");
+    retry.attempt = 1;
+    retry.delay_ms = 250;
+    retry.error = h_err_full();
+    se_publish_runner_event(host, producer, se_s("amR"), &retry);
+    let assistant: SeRunnerEvent = se_runner_event(4);
+    assistant.session_id = se_s("sesR");
+    assistant.message_id = se_s("mR");
+    assistant.message_content = h_assistant_content();
+    se_publish_runner_event(host, producer, se_s(""), &assistant);
+    let assistant2: SeRunnerEvent = se_runner_event(4);
+    assistant2.session_id = se_s("sesR");
+    assistant2.message_id = se_s("mR2");
+    assistant2.message_content = Json::Text(se_s("x"));
+    se_publish_runner_event(host, producer, se_s(""), &assistant2);
+    h_adapters_runner_b(host, producer);
+}
+
+fn h_adapters_runner_b(host: &SeHost, producer: &SeProducer) -> void {
+    let title: SeRunnerEvent = se_runner_event(5);
+    title.session_id = se_s("sesR");
+    title.title = se_s("T");
+    se_publish_runner_event(host, producer, se_s(""), &title);
+    let outcomes: Vec<Str> = Vec::new();
+    outcomes.push(se_s("succeeded"));
+    outcomes.push(se_s("failed"));
+    outcomes.push(se_s("failed"));
+    outcomes.push(se_s("interrupted"));
+    outcomes.push(se_s("other"));
+    let i: i64 = 0;
+    while i < len(outcomes) {
+        let idle: SeRunnerEvent = se_runner_event(6);
+        idle.session_id = se_s("sesR");
+        idle.outcome = outcomes[i];
+        if i == 1 {
+            idle.has_error = true;
+            idle.error = h_err_full();
+        };
+        se_publish_runner_event(host, producer, se_s(""), &idle);
+        i = i + 1;
+    }
+    h_section(host, se_s("adapter-runner"));
+}
+
+fn h_adapters_multistep(host: &SeHost, producer: &SeProducer) -> void {
+    let runner: SeMultistepEvent = se_multistep_event(0);
+    runner.runner = se_runner_event(5);
+    runner.runner.session_id = se_s("sesR");
+    runner.runner.title = se_s("T2");
+    se_publish_multistep_event(host, producer, false, se_s(""), &runner);
+    let permission: SeMultistepEvent = se_multistep_event(1);
+    permission.request = se_perm_request(se_s("req3"), se_s("ses1"), se_s("bash"));
+    se_publish_multistep_event(host, producer, false, se_s(""), &permission);
+    let started: SeMultistepEvent = se_multistep_event(2);
+    started.session_id = se_s("sesR");
+    started.reason = se_s("auto");
+    se_publish_multistep_event(host, producer, false, se_s(""), &started);
+    let completed: SeMultistepEvent = se_multistep_event(3);
+    completed.session_id = se_s("sesR");
+    completed.summary = se_s("done");
+    se_publish_multistep_event(host, producer, false, se_s(""), &completed);
+    let skipped: SeMultistepEvent = se_multistep_event(4);
+    skipped.session_id = se_s("sesR");
+    se_publish_multistep_event(host, producer, false, se_s(""), &skipped);
+    h_section(host, se_s("adapter-multistep"));
+}
+
+fn h_native1(key: Str, value: Json) -> SeNative {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: key, value: value });
+    return SeNative { has: true, fields: fields };
+}
+
+fn h_turn_event(kind: i64, id: Str) -> SeTurnEvent {
+    let event: SeTurnEvent = se_turn_event(kind);
+    event.id = id;
+    return event;
+}
+
+fn h_costs() -> Vec<UsageCost> {
+    let costs: Vec<UsageCost> = Vec::new();
+    costs.push(UsageCost {
+        tier_context_size: None,
+        input: f64_to_bits(3.0), output: f64_to_bits(15.0),
+        cache_read: f64_to_bits(0.3), cache_write: f64_to_bits(3.75)
+    });
+    return costs;
+}
+
+fn h_turn_a(host: &SeHost, producer: &SeProducer) -> void {
+    let model: SeModelRef = h_model(se_s("gpt"), se_s("openai"), false, se_s(""));
+    let publisher: SeTurnPublisher = se_turn_publisher(
+        host, producer, se_s("sesT"), se_s("build"), &model,
+        se_s("amT"), true, se_s("cred1"), h_costs(), true, true);
+    publisher.captures.push(SeCaptureOutcome { kind: 1, value: se_s("snapA") });
+    publisher.captures.push(SeCaptureOutcome { kind: 1, value: se_s("snapB") });
+    let files: Vec<Str> = Vec::new();
+    files.push(se_s("a.ts"));
+    publisher.files_outcomes.push(SeFilesOutcome { kind: 1, files: files });
+    let inbox_ids: Vec<Str> = Vec::new();
+    inbox_ids.push(se_s("inT"));
+    se_turn_begin(host, &publisher, &inbox_ids);
+    se_turn_step_start(host, &publisher, 1);
+    h_turn_a_text(host, &publisher);
+    h_turn_a_tools(host, &publisher);
+    let finish: SeTurnEvent = h_turn_event(14, se_s(""));
+    finish.index = 1;
+    finish.finish = SeFinish {
+        reason: 0, has_detail: false, detail: se_s(""),
+        has_raw: true, raw: se_s("end_turn")
+    };
+    finish.has_usage = true;
+    finish.usage.has_context = true;
+    finish.usage.context_bits = f64_to_bits(1000.0);
+    finish.usage.has_non_cached = true;
+    finish.usage.non_cached_bits = f64_to_bits(800.0);
+    finish.usage.has_cache_read = true;
+    finish.usage.cache_read_bits = f64_to_bits(100.0);
+    finish.usage.has_cache_write = true;
+    finish.usage.cache_write_bits = f64_to_bits(50.0);
+    finish.usage.has_output = true;
+    finish.usage.output_bits = f64_to_bits(200.0);
+    finish.usage.has_reasoning = true;
+    finish.usage.reasoning_bits = f64_to_bits(50.0);
+    finish.native = h_native1(se_s("sig"), Json::Text(se_s("end")));
+    se_turn_publish_event(host, &publisher, &finish);
+    let no_error: SeError = se_error(se_s(""), se_s(""));
+    se_turn_finish(host, &publisher, true, &no_error);
+    se_turn_finish(host, &publisher, true, &no_error);
+    str_println(str_cat(se_s("turn-a assistant="),
+        se_turn_assistant_message_id(&publisher)));
+    h_section(host, se_s("turn-a"));
+}
+
+
+fn h_turn_a_text(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let start: SeTurnEvent = h_turn_event(1, se_s("tx1"));
+    start.native = h_native1(se_s("sig"), Json::Text(se_s("s1")));
+    se_turn_publish_event(host, &publisher, &start);
+    let delta1: SeTurnEvent = h_turn_event(2, se_s("tx1"));
+    delta1.text = se_s("hel");
+    se_turn_publish_event(host, &publisher, &delta1);
+    let delta2: SeTurnEvent = h_turn_event(2, se_s("tx1"));
+    delta2.text = se_s("lo");
+    delta2.native = h_native1(se_s("extra"), Json::Int(1));
+    se_turn_publish_event(host, &publisher, &delta2);
+    let rstart: SeTurnEvent = h_turn_event(4, se_s("rx1"));
+    rstart.native = h_native1(se_s("r"), Json::Int(1));
+    se_turn_publish_event(host, &publisher, &rstart);
+    let rdelta: SeTurnEvent = h_turn_event(5, se_s("rx1"));
+    rdelta.text = se_s("think");
+    se_turn_publish_event(host, &publisher, &rdelta);
+    let tend: SeTurnEvent = h_turn_event(3, se_s("tx1"));
+    se_turn_publish_event(host, &publisher, &tend);
+    let rend: SeTurnEvent = h_turn_event(6, se_s("rx1"));
+    rend.has_text = true;
+    rend.text = se_s("thought");
+    se_turn_publish_event(host, &publisher, &rend);
+    let delivered: Vec<Str> = Vec::new();
+    delivered.push(se_s("inT2"));
+    se_turn_inbox_delivered(host, &publisher, &delivered);
+}
+
+fn h_turn_a_tools(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    h_turn_a_tool_0(host, publisher);
+    h_turn_a_tool_1(host, publisher);
+    h_turn_a_tool_2(host, publisher);
+    h_turn_a_tool_3(host, publisher);
+    h_turn_a_tool_4(host, publisher);
+    h_turn_a_tool_5(host, publisher);
+    h_turn_a_tool_6(host, publisher);
+    h_turn_a_tool_7(host, publisher);
+    h_turn_a_tool_8(host, publisher);
+}
+
+fn h_turn_a_tool_0(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let tool_start: SeTurnEvent = h_turn_event(7, se_s("t1"));
+    tool_start.name = se_s("bash");
+    tool_start.provider_executed = 1;
+    se_turn_publish_event(host, &publisher, &tool_start);
+}
+
+fn h_turn_a_tool_1(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let tool_delta1: SeTurnEvent = h_turn_event(8, se_s("t1"));
+    tool_delta1.name = se_s("bash");
+    tool_delta1.text = se_s("{\"cmd\":");
+    se_turn_publish_event(host, &publisher, &tool_delta1);
+}
+
+fn h_turn_a_tool_2(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let tool_delta2: SeTurnEvent = h_turn_event(8, se_s("t1"));
+    tool_delta2.name = se_s("bash");
+    tool_delta2.text = se_s("\"ls\"}");
+    se_turn_publish_event(host, &publisher, &tool_delta2);
+}
+
+fn h_turn_a_tool_3(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let tool_end: SeTurnEvent = h_turn_event(9, se_s("t1"));
+    tool_end.name = se_s("bash");
+    se_turn_publish_event(host, &publisher, &tool_end);
+}
+
+fn h_turn_a_tool_4(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let call: SeTurnEvent = h_turn_event(11, se_s("t1"));
+    call.name = se_s("bash");
+    let input_fields: Vec<JsonField> = Vec::new();
+    input_fields.push(JsonField { key: se_s("cmd"), value: Json::Text(se_s("ls")) });
+    call.input = Json::Obj(input_fields);
+    call.provider_executed = 1;
+    call.native = h_native1(se_s("n"), Json::Int(2));
+    se_turn_publish_event(host, &publisher, &call);
+}
+
+fn h_turn_a_tool_5(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let progress: SeTurnEvent = h_turn_event(13, se_s("t1"));
+    progress.has_metadata = true;
+    progress.metadata.push(JsonField { key: se_s("pct"), value: Json::Int(50) });
+    progress.metadata.push(JsonField { key: se_s("keep"), value: Json::Text(se_s("k")) });
+    se_turn_publish_event(host, &publisher, &progress);
+}
+
+fn h_turn_a_tool_6(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let result: SeTurnEvent = h_turn_event(12, se_s("t1"));
+    result.name = se_s("bash");
+    let result_fields: Vec<JsonField> = Vec::new();
+    result_fields.push(JsonField { key: se_s("type"), value: Json::Text(se_s("text")) });
+    result_fields.push(JsonField { key: se_s("value"), value: Json::Text(se_s("done")) });
+    result.result = Json::Obj(result_fields);
+    result.has_metadata = true;
+    result.metadata.push(JsonField { key: se_s("pct"), value: Json::Int(100) });
+    se_turn_publish_event(host, &publisher, &result);
+}
+
+fn h_turn_a_tool_7(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let call2: SeTurnEvent = h_turn_event(11, se_s("t2"));
+    call2.name = se_s("read");
+    call2.input = Json::Text(se_s("raw"));
+    se_turn_publish_event(host, &publisher, &call2);
+}
+
+fn h_tool_error_value() -> Json {
+    let error_fields: Vec<JsonField> = Vec::new();
+    error_fields.push(JsonField { key: se_s("type"), value: Json::Text(se_s("tool.x")) });
+    error_fields.push(JsonField { key: se_s("message"), value: Json::Text(se_s("bad")) });
+    let value_fields: Vec<JsonField> = Vec::new();
+    value_fields.push(JsonField { key: se_s("error"), value: Json::Obj(error_fields) });
+    return Json::Obj(value_fields);
+}
+
+fn h_turn_a_tool_8(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let result2: SeTurnEvent = h_turn_event(12, se_s("t2"));
+    result2.name = se_s("read");
+    let result2_fields: Vec<JsonField> = Vec::new();
+    result2_fields.push(JsonField { key: se_s("type"), value: Json::Text(se_s("error")) });
+    result2_fields.push(JsonField { key: se_s("value"), value: h_tool_error_value() });
+    result2.result = Json::Obj(result2_fields);
+    result2.has_metadata = true;
+    result2.metadata.push(JsonField { key: se_s("own"), value: Json::Bool(true) });
+    se_turn_publish_event(host, &publisher, &result2);
+}
+
+fn h_turn_b(host: &SeHost, producer: &SeProducer) -> void {
+    let model: SeModelRef = h_model(se_s("gpt"), se_s("openai"), false, se_s(""));
+    let no_costs: Vec<UsageCost> = Vec::new();
+    let publisher: SeTurnPublisher = se_turn_publisher(
+        host, producer, se_s("sesT2"), se_s("build"), &model,
+        se_s("amT2"), false, se_s(""), no_costs, false, false);
+    let no_inbox: Vec<Str> = Vec::new();
+    se_turn_begin(host, &publisher, &no_inbox);
+    let error: SeError = h_err_full();
+    se_turn_retry_scheduled(host, &publisher, 1, 100, &error, false);
+    let start: SeTurnEvent = h_turn_event(1, se_s("tx1"));
+    se_turn_publish_event(host, &publisher, &start);
+    h_turn_bc_0(host, &publisher);
+    h_turn_bc_1(host, &publisher);
+    h_turn_bc_2(host, &publisher);
+    h_turn_bc_3(host, &publisher);
+    h_turn_bc_4(host, &publisher);
+}
+
+fn h_turn_d(host: &SeHost, producer: &SeProducer) -> void {
+    let model: SeModelRef = h_model(se_s("gpt"), se_s("openai"), false, se_s(""));
+    let no_costs: Vec<UsageCost> = Vec::new();
+    let publisher: SeTurnPublisher = se_turn_publisher(
+        host, producer, se_s("sesT4"), se_s("build"), &model,
+        se_s("amT4"), false, se_s(""), no_costs, false, false);
+    let no_inbox: Vec<Str> = Vec::new();
+    se_turn_begin(host, &publisher, &no_inbox);
+    let call: SeTurnEvent = h_turn_event(11, se_s("t1"));
+    call.name = se_s("bash");
+    let empty_fields: Vec<JsonField> = Vec::new();
+    call.input = Json::Obj(empty_fields);
+    se_turn_publish_event(host, &publisher, &call);
+    let tool_start: SeTurnEvent = h_turn_event(7, se_s("t2"));
+    tool_start.name = se_s("read");
+    se_turn_publish_event(host, &publisher, &tool_start);
+    let tool_delta: SeTurnEvent = h_turn_event(8, se_s("t2"));
+    tool_delta.name = se_s("read");
+    tool_delta.text = se_s("x");
+    se_turn_publish_event(host, &publisher, &tool_delta);
+    let error: SeError = h_err_full();
+    se_turn_finish(host, &publisher, false, &error);
+    h_section(host, se_s("turn-d"));
+}
+
+fn h_turn_e(host: &SeHost, producer: &SeProducer) -> void {
+    let model: SeModelRef = h_model(se_s("gpt"), se_s("openai"), false, se_s(""));
+    let no_costs: Vec<UsageCost> = Vec::new();
+    let publisher: SeTurnPublisher = se_turn_publisher(
+        host, producer, se_s("sesT5"), se_s("build"), &model,
+        se_s("amT5"), false, se_s(""), no_costs, false, false);
+    let no_inbox: Vec<Str> = Vec::new();
+    se_turn_begin(host, &publisher, &no_inbox);
+    h_turn_e_0(host, &publisher);
+    h_turn_e_1(host, &publisher);
+    h_turn_e_2(host, &publisher);
+    h_turn_e_3(host, &publisher);
+    h_turn_e_4(host, &publisher);
+    h_turn_e_5(host, &publisher);
+    h_turn_e_6(host, &publisher);
+    h_turn_e_7(host, &publisher);
+    h_turn_e_8(host, &publisher);
+    h_turn_e_9(host, &publisher);
+    h_turn_e_10(host, &publisher);
+    h_turn_e_11(host, &publisher);
+    h_turn_e_12(host, &publisher);
+    let no_error: SeError = se_error(se_s(""), se_s(""));
+    se_turn_finish(host, &publisher, true, &no_error);
+    h_section(host, se_s("turn-e"));
+}
+
+
+fn h_turn_bc_0(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let delta: SeTurnEvent = h_turn_event(2, se_s("tx1"));
+    delta.text = se_s("part");
+    se_turn_publish_event(host, &publisher, &delta);
+    let error2: SeError = se_error(se_s("retry"), se_s("again"));
+    se_turn_retry_scheduled(host, &publisher, 2, 200, &error2, true);
+    str_println(str_cat(se_s("turn-b assistant="),
+        se_turn_assistant_message_id(&publisher)));
+    se_turn_step_start(host, &publisher, 2);
+}
+
+fn h_turn_bc_1(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let start2: SeTurnEvent = h_turn_event(1, se_s("tx2"));
+    se_turn_publish_event(host, &publisher, &start2);
+}
+
+fn h_turn_bc_2(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let delta2: SeTurnEvent = h_turn_event(2, se_s("tx2"));
+    delta2.text = se_s("new");
+    se_turn_publish_event(host, &publisher, &delta2);
+}
+
+fn h_turn_bc_3(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let tool_error: SeTurnEvent = h_turn_event(10, se_s("t9"));
+    tool_error.name = se_s("bash");
+    tool_error.raw = se_s("{bad");
+    se_turn_publish_event(host, &publisher, &tool_error);
+}
+
+fn h_turn_bc_4(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let finish: SeTurnEvent = h_turn_event(14, se_s(""));
+    finish.index = 2;
+    finish.finish.reason = 1;
+    se_turn_publish_event(host, &publisher, &finish);
+    se_turn_step_start(host, &publisher, 3);
+    str_println(str_cat(se_s("turn-b assistant2="),
+        se_turn_assistant_message_id(&publisher)));
+    let aborted: SeError = se_error(se_s("aborted"), se_s("stop"));
+    se_turn_finish(host, &publisher, false, &aborted);
+    h_section(host, se_s("turn-b"));
+}
+
+fn h_turn_c(host: &SeHost, producer: &SeProducer) -> void {
+    let model: SeModelRef = h_model(se_s("gpt"), se_s("openai"), false, se_s(""));
+    let no_costs: Vec<UsageCost> = Vec::new();
+    let publisher: SeTurnPublisher = se_turn_publisher(
+        host, producer, se_s("sesT3"), se_s("build"), &model,
+        se_s("amT3"), false, se_s(""), no_costs, true, true);
+    publisher.captures.push(SeCaptureOutcome { kind: 1, value: se_s("snapC") });
+    publisher.captures.push(SeCaptureOutcome { kind: 2, value: se_s("") });
+    let no_inbox: Vec<Str> = Vec::new();
+    se_turn_begin(host, &publisher, &no_inbox);
+    h_turn_bc_5(host, &publisher);
+    h_turn_bc_6(host, &publisher);
+    h_turn_bc_7(host, &publisher);
+    let no_error: SeError = se_error(se_s(""), se_s(""));
+    se_turn_finish(host, &publisher, true, &no_error);
+    h_section(host, se_s("turn-c"));
+}
+
+fn h_turn_bc_5(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let tool_start: SeTurnEvent = h_turn_event(7, se_s("t1"));
+    tool_start.name = se_s("bash");
+    se_turn_publish_event(host, &publisher, &tool_start);
+}
+
+fn h_turn_bc_6(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let tool_delta: SeTurnEvent = h_turn_event(8, se_s("t1"));
+    tool_delta.name = se_s("bash");
+    tool_delta.text = se_s("partial");
+    se_turn_publish_event(host, &publisher, &tool_delta);
+}
+
+fn h_turn_bc_7(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let finish: SeTurnEvent = h_turn_event(15, se_s(""));
+    finish.finish = SeFinish {
+        reason: 3, has_detail: true, detail: se_s("blocked"),
+        has_raw: true, raw: se_s("cf")
+    };
+    finish.has_usage = true;
+    finish.usage.has_output = true;
+    finish.usage.output_bits = f64_to_bits(10.0);
+    finish.usage.has_cost = true;
+    finish.usage.cost_bits = f64_to_bits(2.5);
+    finish.usage.has_cost_source = true;
+    finish.usage.cost_source = se_s("provider");
+    se_turn_publish_event(host, &publisher, &finish);
+}
+
+
+fn h_turn_e_0(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let delta: SeTurnEvent = h_turn_event(2, se_s("nope"));
+    delta.text = se_s("x");
+    se_turn_publish_event(host, &publisher, &delta);
+}
+
+fn h_turn_e_1(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let end: SeTurnEvent = h_turn_event(3, se_s("nope"));
+    se_turn_publish_event(host, &publisher, &end);
+}
+
+fn h_turn_e_2(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let start: SeTurnEvent = h_turn_event(1, se_s("tx1"));
+    se_turn_publish_event(host, &publisher, &start);
+}
+
+fn h_turn_e_3(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let start_dup: SeTurnEvent = h_turn_event(1, se_s("tx1"));
+    se_turn_publish_event(host, &publisher, &start_dup);
+}
+
+fn h_turn_e_4(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let delta2: SeTurnEvent = h_turn_event(2, se_s("tx1"));
+    delta2.text = se_s("hi");
+    se_turn_publish_event(host, &publisher, &delta2);
+}
+
+fn h_turn_e_5(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let progress: SeTurnEvent = h_turn_event(13, se_s("nope"));
+    progress.has_metadata = true;
+    se_turn_publish_event(host, &publisher, &progress);
+}
+
+fn h_turn_e_6(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let call: SeTurnEvent = h_turn_event(11, se_s("t1"));
+    call.name = se_s("bash");
+    let empty_fields: Vec<JsonField> = Vec::new();
+    call.input = Json::Obj(empty_fields);
+    se_turn_publish_event(host, &publisher, &call);
+}
+
+fn h_turn_e_7(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let call_dup: SeTurnEvent = h_turn_event(11, se_s("t1"));
+    call_dup.name = se_s("bash");
+    let empty_fields2: Vec<JsonField> = Vec::new();
+    call_dup.input = Json::Obj(empty_fields2);
+    se_turn_publish_event(host, &publisher, &call_dup);
+}
+
+fn h_turn_e_8_part() -> Json {
+    let part_fields: Vec<JsonField> = Vec::new();
+    part_fields.push(JsonField { key: se_s("type"), value: Json::Text(se_s("text")) });
+    part_fields.push(JsonField { key: se_s("text"), value: Json::Text(se_s("out")) });
+    return Json::Obj(part_fields);
+}
+
+fn h_turn_e_8_items() -> Json {
+    let items: Vec<Json> = Vec::new();
+    items.push(h_turn_e_8_part());
+    items.push(Json::Int(42));
+    return Json::Arr(items);
+}
+
+fn h_turn_e_8(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let result: SeTurnEvent = h_turn_event(12, se_s("t1"));
+    result.name = se_s("bash");
+    let result_fields: Vec<JsonField> = Vec::new();
+    result_fields.push(JsonField { key: se_s("type"), value: Json::Text(se_s("content")) });
+    result_fields.push(JsonField { key: se_s("value"), value: h_turn_e_8_items() });
+    result.result = Json::Obj(result_fields);
+    result.provider_executed = 1;
+    se_turn_publish_event(host, &publisher, &result);
+}
+
+fn h_turn_e_9(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let result2: SeTurnEvent = h_turn_event(12, se_s("t1"));
+    result2.name = se_s("bash");
+    let result2_fields: Vec<JsonField> = Vec::new();
+    result2_fields.push(JsonField { key: se_s("type"), value: Json::Text(se_s("text")) });
+    result2_fields.push(JsonField { key: se_s("value"), value: Json::Text(se_s("again")) });
+    result2.result = Json::Obj(result2_fields);
+    se_turn_publish_event(host, &publisher, &result2);
+}
+
+fn h_turn_e_10(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let compaction: SeTurnEvent = h_turn_event(16, se_s(""));
+    se_turn_publish_event(host, &publisher, &compaction);
+}
+
+fn h_turn_e_11(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let raw: SeTurnEvent = h_turn_event(17, se_s(""));
+    se_turn_publish_event(host, &publisher, &raw);
+}
+
+fn h_turn_e_12(host: &SeHost, publisher: &SeTurnPublisher) -> void {
+    let step_start: SeTurnEvent = h_turn_event(0, se_s(""));
+    step_start.index = 1;
+    se_turn_publish_event(host, &publisher, &step_start);
+}
+
+fn h_ctx() -> SeCtx {
+    return SeCtx {
+        store_id: se_s("store0"), directory: se_s("/ctx"),
+        project_id: se_s("ctxproj"), version: se_s("3.0"),
+        deep_id: se_s("deep0"), deep_inbox: Vec::new()
+    };
+}
+
+fn h_script_get(host: &SeHost, session: &SeSession, has: bool) -> void {
+    host.b[0].store_gets.push(SeSessionOpt {
+        has: has,
+        session: SeSession {
+            id: session.id,
+            has_parent: session.has_parent, parent_id: session.parent_id,
+            has_agent: session.has_agent, agent: session.agent,
+            has_model: session.has_model,
+            model: h_model(session.model.id, session.model.provider_id,
+                session.model.has_variant, session.model.variant),
+            has_title: session.has_title, title: session.title,
+            location_directory: session.location_directory,
+            has_subpath: session.has_subpath, subpath: session.subpath,
+            has_revert: session.has_revert,
+            revert_message_id: session.revert_message_id,
+            has_archived: session.has_archived,
+            time_archived: session.time_archived,
+            message_ids: session.message_ids
+        }
+    });
+}
+
+fn h_script_answer(host: &SeHost, has: bool, status: i64, body: Str) -> void {
+    host.b[0].handler_answers.push(SeResponseOpt {
+        has: has, response: se_response(status, body)
+    });
+}
+
+fn h_run_handler(
+    host: &SeHost, ctx: &SeCtx, producer: &SeProducer,
+    label: Str, operation: Str, body: Str, has_session: bool,
+    session_id: Str
+) -> void {
+    let request: SeRequest = se_request(se_s("POST"), se_s("/x"), body);
+    let route: SeRoute = se_route(operation);
+    let params: Vec<SePair> = Vec::new();
+    if has_session {
+        params.push(se_pair(se_s("sessionID"), session_id));
+    };
+    let result: SeResponseOpt = se_handler(
+        host, ctx, producer, &request, &route, &params);
+    str_println(se_cat4(
+        se_s("handler "), label, se_s(" -> "),
+        if result.has {
+            se_i64_str(result.response.status)
+        } else {
+            se_s("none")
+        }
+    ));
+}
+
+fn h_handler_a(host: &SeHost, ctx: &SeCtx, producer: &SeProducer) -> void {
+    let ses_h: SeSession = se_session(se_s("sesH1"));
+    se_script_str(host, 2, se_s("slug-h"));
+    h_script_get(host, &ses_h, false);
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 201, se_s("{\"data\":{\"id\":\"sesH1\"}}"));
+    h_run_handler(host, ctx, producer, se_s("create"),
+        se_s("session.create"), se_s("{\"id\":\"sesH1\"}"), false, se_s(""));
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 201, se_s("{\"data\":{\"id\":\"sesH1\"}}"));
+    h_run_handler(host, ctx, producer, se_s("create-existing"),
+        se_s("session.create"), se_s("{\"id\":\"sesH1\"}"), false, se_s(""));
+    h_script_answer(host, true, 201, se_s("{}"));
+    h_run_handler(host, ctx, producer, se_s("create-nodata"),
+        se_s("session.create"), se_s("{}"), false, se_s(""));
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 200, se_s("{}"));
+    h_run_handler(host, ctx, producer, se_s("remove"),
+        se_s("session.remove"), se_s("{}"), true, se_s("sesH1"));
+    let ses_arch: SeSession = se_session(se_s("sesH1"));
+    ses_arch.has_archived = true;
+    ses_arch.time_archived = 123;
+    h_script_get(host, &ses_h, true);
+    h_script_get(host, &ses_arch, true);
+    h_script_answer(host, true, 200, se_s("{}"));
+    h_run_handler(host, ctx, producer, se_s("update"),
+        se_s("session.update"),
+        se_s("{\"title\":\"T\",\"metadata\":{\"k\":1},\"permissions\":[{\"a\":1}]}"),
+        true, se_s("sesH1"));
+    h_script_get(host, &ses_arch, true);
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 200, se_s("{}"));
+    h_run_handler(host, ctx, producer, se_s("update-unarchive"),
+        se_s("session.update"),
+        se_s("{\"title\":\"\",\"metadata\":\"x\",\"permissions\":{}}"),
+        true, se_s("sesH1"));
+    let ses_agent: SeSession = se_session(se_s("sesH1"));
+    ses_agent.has_agent = true;
+    ses_agent.agent = se_s("build");
+    let ses_agent2: SeSession = se_session(se_s("sesH1"));
+    ses_agent2.has_agent = true;
+    ses_agent2.agent = se_s("plan");
+    h_script_get(host, &ses_agent, true);
+    h_script_get(host, &ses_agent2, true);
+    h_script_answer(host, true, 200, se_s("{}"));
+    h_run_handler(host, ctx, producer, se_s("switch-agent"),
+        se_s("session.switchAgent"), se_s("{}"), true, se_s("sesH1"));
+    h_script_get(host, &ses_agent2, true);
+    h_script_get(host, &ses_agent2, true);
+    h_script_answer(host, true, 200, se_s("{}"));
+    h_run_handler(host, ctx, producer, se_s("switch-agent-same"),
+        se_s("session.switchAgent"), se_s("{}"), true, se_s("sesH1"));
+    let ses_model: SeSession = se_session(se_s("sesH1"));
+    ses_model.has_model = true;
+    ses_model.model = h_model(se_s("gpt"), se_s("openai"), false, se_s(""));
+    let ses_model2: SeSession = se_session(se_s("sesH1"));
+    ses_model2.has_model = true;
+    ses_model2.model = h_model(se_s("claude"), se_s("anthropic"), false, se_s(""));
+    h_script_get(host, &ses_model, true);
+    h_script_get(host, &ses_model2, true);
+    h_script_answer(host, true, 200, se_s("{}"));
+    h_run_handler(host, ctx, producer, se_s("switch-model"),
+        se_s("session.switchModel"), se_s("{}"), true, se_s("sesH1"));
+    let ses_revert: SeSession = se_session(se_s("sesH1"));
+    ses_revert.has_revert = true;
+    ses_revert.revert_message_id = se_s("m0");
+    h_script_get(host, &ses_revert, true);
+    h_script_answer(host, true, 200,
+        se_s("{\"data\":{\"messageID\":\"m1\"}}"));
+    h_run_handler(host, ctx, producer, se_s("revert-stage"),
+        se_s("session.revert.stage"), se_s("{}"), true, se_s("sesH1"));
+    h_script_get(host, &ses_revert, true);
+    h_script_answer(host, true, 200, se_s("{}"));
+    h_run_handler(host, ctx, producer, se_s("revert-clear"),
+        se_s("session.revert.clear"), se_s("{}"), true, se_s("sesH1"));
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 200, se_s("{}"));
+    h_run_handler(host, ctx, producer, se_s("revert-clear-none"),
+        se_s("session.revert.clear"), se_s("{}"), true, se_s("sesH1"));
+    h_script_get(host, &ses_revert, true);
+    h_script_answer(host, true, 200, se_s("{}"));
+    h_run_handler(host, ctx, producer, se_s("revert-commit"),
+        se_s("session.revert.commit"), se_s("{}"), true, se_s("sesH1"));
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 200, se_s("{}"));
+    h_run_handler(host, ctx, producer, se_s("revert-commit-none"),
+        se_s("session.revert.commit"), se_s("{}"), true, se_s("sesH1"));
+    h_section(host, se_s("handler-a"));
+}
+
+fn h_handler_b(host: &SeHost, ctx: &SeCtx, producer: &SeProducer) -> void {
+    let ses_h: SeSession = se_session(se_s("sesH1"));
+    let ses_revert: SeSession = se_session(se_s("sesH1"));
+    ses_revert.has_revert = true;
+    ses_revert.revert_message_id = se_s("m0");
+    let empty_deep: Vec<SeDeepInbox> = Vec::new();
+    ctx.deep_inbox = empty_deep;
+    h_script_get(host, &ses_revert, true);
+    h_script_get(host, &ses_h, true);
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 200,
+        se_s("{\"data\":{\"id\":\"inH\",\"type\":\"user\",\"payload\":{\"text\":\"hi\"},\"delivery\":\"steer\"}}"));
+    h_run_handler(host, ctx, producer, se_s("prompt"),
+        se_s("session.prompt"), se_s("{\"id\":\"inH\"}"),
+        true, se_s("sesH1"));
+    let seen_item: JsonT = h_j("{\"type\":\"user\",\"payload\":{\"text\":\"x\"},\"delivery\":\"steer\"}");
+    se_inbox_enqueued(host, producer, true, se_s("sesH1"),
+        se_s("inSeen"), &seen_item);
+    h_script_get(host, &ses_h, true);
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 200,
+        se_s("{\"data\":{\"id\":\"inSeen\",\"type\":\"user\",\"payload\":{\"text\":\"x\"},\"delivery\":\"steer\"}}"));
+    h_run_handler(host, ctx, producer, se_s("prompt-seen"),
+        se_s("session.prompt"), se_s("{\"id\":\"inSeen\"}"),
+        true, se_s("sesH1"));
+    h_script_get(host, &ses_h, true);
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 200,
+        se_s("{\"data\":{\"id\":\"inS\",\"type\":\"synthetic\",\"payload\":{\"text\":\"s\"},\"delivery\":\"queue\"}}"));
+    h_run_handler(host, ctx, producer, se_s("synthetic"),
+        se_s("session.synthetic"), se_s("{\"id\":\"inS\"}"),
+        true, se_s("sesH1"));
+    let pending_deep: Vec<SeDeepInbox> = Vec::new();
+    pending_deep.push(SeDeepInbox {
+        id: se_s("inC0"), session_id: se_s("sesH1"),
+        kind: se_s("compaction")
+    });
+    ctx.deep_inbox = pending_deep;
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 200,
+        se_s("{\"data\":{\"id\":\"inC\",\"type\":\"compaction\",\"payload\":{},\"delivery\":\"queue\"}}"));
+    h_run_handler(host, ctx, producer, se_s("compact-pending"),
+        se_s("session.compact"), se_s("{}"), true, se_s("sesH1"));
+    let empty_deep2: Vec<SeDeepInbox> = Vec::new();
+    ctx.deep_inbox = empty_deep2;
+    h_script_get(host, &ses_h, true);
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 200,
+        se_s("{\"data\":{\"id\":\"inC\",\"type\":\"compaction\",\"payload\":{},\"delivery\":\"queue\"}}"));
+    h_run_handler(host, ctx, producer, se_s("compact"),
+        se_s("session.compact"), se_s("{\"id\":\"inC\"}"),
+        true, se_s("sesH1"));
+    let ses_msg: SeSession = se_session(se_s("sesH1"));
+    ses_msg.message_ids.push(se_s("inDup"));
+    h_script_get(host, &ses_h, true);
+    h_script_get(host, &ses_msg, true);
+    h_script_answer(host, true, 200,
+        se_s("{\"data\":{\"id\":\"inDup\",\"type\":\"user\",\"payload\":{},\"delivery\":\"steer\"}}"));
+    h_run_handler(host, ctx, producer, se_s("prompt-dup-message"),
+        se_s("session.prompt"), se_s("{\"id\":\"inDup\"}"),
+        true, se_s("sesH1"));
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 500, se_s("{}"));
+    h_run_handler(host, ctx, producer, se_s("remove-500"),
+        se_s("session.remove"), se_s("{}"), true, se_s("sesH1"));
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, false, 0, se_s(""));
+    h_run_handler(host, ctx, producer, se_s("remove-none"),
+        se_s("session.remove"), se_s("{}"), true, se_s("sesH1"));
+    h_section(host, se_s("handler-b"));
+}
+
+fn h_overflow(
+    host: &SeHost, ctx: &SeCtx, producer2: &SeProducer
+) -> void {
+    let item: JsonT = h_j("{\"type\":\"user\",\"payload\":{},\"delivery\":\"queue\"}");
+    let i: i64 = 0;
+    while i < 1030 {
+        se_inbox_enqueued(host, producer2, false, se_s("sesO"),
+            str_cat(se_s("in"), se_i64_str(i)), &item);
+        i = i + 1;
+    }
+    str_println(str_cat(se_s("overflow log lines="),
+        se_i64_str(len(host.a[0].log))));
+    let empty_log: Vec<Str> = Vec::new();
+    host.a[0].log = empty_log;
+    let empty_deep: Vec<SeDeepInbox> = Vec::new();
+    ctx.deep_inbox = empty_deep;
+    let ses_h: SeSession = se_session(se_s("sesH1"));
+    h_script_get(host, &ses_h, true);
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 200,
+        se_s("{\"data\":{\"id\":\"in1029\",\"type\":\"user\",\"payload\":{},\"delivery\":\"queue\"}}"));
+    let request: SeRequest = se_request(
+        se_s("POST"), se_s("/x"), se_s("{\"id\":\"in1029\"}"));
+    let route: SeRoute = se_route(se_s("session.prompt"));
+    let params: Vec<SePair> = Vec::new();
+    params.push(se_pair(se_s("sessionID"), se_s("sesO")));
+    let result: SeResponseOpt = se_handler(
+        host, ctx, producer2, &request, &route, &params);
+    str_println(str_cat(se_s("overflow seen-late -> "),
+        if result.has {
+            se_i64_str(result.response.status)
+        } else {
+            se_s("none")
+        }));
+    h_script_get(host, &ses_h, true);
+    h_script_get(host, &ses_h, true);
+    h_script_answer(host, true, 200,
+        se_s("{\"data\":{\"id\":\"in0\",\"type\":\"user\",\"payload\":{},\"delivery\":\"queue\"}}"));
+    let request2: SeRequest = se_request(
+        se_s("POST"), se_s("/x"), se_s("{\"id\":\"in0\"}"));
+    let result2: SeResponseOpt = se_handler(
+        host, ctx, producer2, &request2, &route, &params);
+    str_println(str_cat(se_s("overflow seen-early -> "),
+        if result2.has {
+            se_i64_str(result2.response.status)
+        } else {
+            se_s("none")
+        }));
+    h_section(host, se_s("overflow"));
+}
+
+fn h_connection(host: &SeHost) -> void {
+    se_script_str(host, 7, se_s("subC"));
+    let no_types: Vec<Str> = Vec::new();
+    let sub_id: Str = se_host_sse_subscribe(
+        host, se_s("bus0"), false, &no_types);
+    let conn: SeConnection = SeConnection {
+        fd: 10, sub_id: sub_id, out: se_s(""), out_offset: 0,
+        next_heartbeat_bits: f64_to_bits(0.0), done_: false
+    };
+    se_queue_out(&conn, se_s("hello"));
+    host.f[0].io_writes.push(SeIoOutcome { kind: 0, value: 5 });
+    se_flush(host, &conn);
+    str_println(se_cat4(
+        se_s("conn after flush offset="), se_i64_str(conn.out_offset),
+        se_s(" done="),
+        if conn.done_ { se_s("true") } else { se_s("false") }
+    ));
+    se_queue_out(&conn, se_s(" world"));
+    str_println(se_cat4(
+        se_s("conn out="), se_esc(conn.out),
+        se_s(" offset="), se_i64_str(conn.out_offset)
+    ));
+    host.e[0].sse_polls.push(SePollOutcome {
+        kind: 1, text: se_s("frame1")
+    });
+    host.e[0].sse_polls.push(SePollOutcome {
+        kind: 0, text: se_s("")
+    });
+    se_pump(host, &conn);
+    str_println(str_cat(se_s("conn after pump out="), se_esc(conn.out)));
+    host.f[0].io_writes.push(SeIoOutcome {
+        kind: 0, value: se_len(conn.out) - conn.out_offset
+    });
+    se_flush(host, &conn);
+    str_println(se_cat4(
+        se_s("conn after flush2 offset="), se_i64_str(conn.out_offset),
+        se_s(" len="), se_i64_str(se_len(conn.out))
+    ));
+    host.e[0].sse_polls.push(SePollOutcome {
+        kind: 2, text: se_s("")
+    });
+    se_pump(host, &conn);
+    str_println(str_cat(se_s("conn after error done="),
+        if conn.done_ { se_s("true") } else { se_s("false") }));
+    host.f[0].io_recvs.push(SeIoOutcome { kind: 1, value: 0 });
+    str_println(str_cat(se_s("gone eagain="),
+        if se_client_gone_fd(host, 11) {
+            se_s("true")
+        } else {
+            se_s("false")
+        }));
+    host.f[0].io_recvs.push(SeIoOutcome { kind: 0, value: 1 });
+    str_println(str_cat(se_s("gone data="),
+        if se_client_gone_fd(host, 11) {
+            se_s("true")
+        } else {
+            se_s("false")
+        }));
+    h_section(host, se_s("connection"));
+}
+
+fn h_durable(seq: i64) -> SeDurableEvent {
+    return SeDurableEvent {
+        event_id: str_cat(se_s("d"), se_i64_str(seq)),
+        aggregate_id: se_s("sesL"), seq: seq, created: 0,
+        type_: se_s("session.renamed"), data: h_j("null")
+    };
+}
+
+fn h_log_conn_a(host: &SeHost, conn: &SeLogConnection) -> void {
+    se_log_queue(conn, se_s("head"));
+    host.f[0].io_writes.push(SeIoOutcome { kind: 0, value: 4 });
+    se_log_flush(host, conn);
+    str_println(str_cat(se_s("log after flush offset="),
+        se_i64_str(conn.out_offset)));
+    se_script_bool(host, 4, false);
+    se_script_str(host, 10, se_s(""));
+    se_log_poll(host, conn);
+    str_println(se_cat4(
+        se_s("log after nodb cursor="), se_i64_str(conn.cursor),
+        se_s(" offset="), se_i64_str(conn.out_offset)
+    ));
+}
+
+fn h_log_page_push(page: &SeReadPage, seq: i64) -> void {
+    page.events.push(h_durable(seq));
+}
+
+fn h_log_page(host: &SeHost) -> void {
+    let page: SeReadPage = SeReadPage { events: Vec::new() };
+    h_log_page_push(&page, 1);
+    h_log_page_push(&page, 2);
+    host.f[0].sqlite_reads.push(page);
+}
+
+fn h_log_conn_b(host: &SeHost, conn: &SeLogConnection) -> void {
+    se_script_bool(host, 4, true);
+    se_script_str(host, 10, se_s("db0"));
+    h_log_page(host);
+    se_script_str(host, 3, se_s("frame-a"));
+    se_script_str(host, 3, se_s("frame-b"));
+    host.f[0].io_writes.push(SeIoOutcome { kind: 0, value: 100 });
+    se_log_poll(host, conn);
+    str_println(se_cat5(
+        se_s("log after poll cursor="), se_i64_str(conn.cursor),
+        se_s(" out="), se_esc(conn.out),
+        str_cat(se_s(" offset="), se_i64_str(conn.out_offset))
+    ));
+}
+
+fn h_log_connection(host: &SeHost) -> void {
+    let conn: SeLogConnection = SeLogConnection {
+        fd: 12, session_id: se_s("sesL"), cursor: 0,
+        out: se_s(""), out_offset: 0, done_: false
+    };
+    h_log_conn_a(host, &conn);
+    h_log_conn_b(host, &conn);
+    h_section(host, se_s("log-connection"));
+}
+
+fn h_serve_drain_item1(drain1: &SeDrain) -> void {
+    drain1.items.push(SeDrainItem {
+        type_: se_s("session.renamed"),
+        data: h_j("{\"sessionID\":\"sesS\",\"title\":\"reg\"}"),
+        has_id: true, id: se_s("reg1")
+    });
+}
+
+fn h_serve_drain_item2(drain1: &SeDrain) -> void {
+    drain1.items.push(SeDrainItem {
+        type_: se_s("custom.reg"), data: h_j("{\"x\":1}"),
+        has_id: false, id: se_s("")
+    });
+}
+
+fn h_serve_drain_push(host: &SeHost, drain: SeDrain) -> void {
+    host.e[0].gap_drains.push(drain);
+}
+
+fn h_serve_script(host: &SeHost) -> void {
+    let drain1: SeDrain = SeDrain { items: Vec::new() };
+    h_serve_drain_item1(&drain1);
+    h_serve_drain_item2(&drain1);
+    h_serve_drain_push(host, drain1);
+    let drain2: SeDrain = SeDrain { items: Vec::new() };
+    h_serve_drain_push(host, drain2);
+}
+
+fn h_serve(host: &SeHost, ctx: &SeCtx, producer: &SeProducer) -> void {
+    h_serve_script(host);
+    se_script_bool(host, 5, false);
+    se_script_bool(host, 5, true);
+    let select1: SeSelectOutcome = SeSelectOutcome { readable: Vec::new() };
+    host.f[0].selects.push(select1);
+    se_script_u64(host, 0, f64_to_bits(1000.0));
+    se_serve_fd(host, ctx, producer, false, 15.0, true, 20);
+    h_section(host, se_s("serve-fd"));
+    se_script_i64(host, 3, 21);
+    se_script_bool(host, 5, true);
+    se_serve(host, ctx, producer, false, 15.0, true,
+        true, se_s("localhost"), 1234);
+    h_section(host, se_s("serve"));
+}
+
+fn main() -> i64 {
+    let host: SeHost = SeHost {
+        a: Vec::new(), b: Vec::new(), c: Vec::new(),
+        d: Vec::new(), e: Vec::new(), f: Vec::new()
+    };
+    se_host_init_a(&host.a);
+    se_host_init_b(&host.b);
+    se_host_init_c(&host.c);
+    se_host_init_d(&host.d);
+    se_host_init_e(&host.e);
+    se_host_init_f(&host.f);
+    h_setup(&host);
+    let producer: SeProducer = se_producer_new(
+        se_s("bus0"), se_s("/work"), se_s("proj"), se_s("1.0"));
+    se_create(&host, &producer);
+    h_section(&host, se_s("create"));
+    h_publish(&host, &producer);
+    h_float(&host);
+    h_lifecycle(&host, &producer);
+    h_inbox_execution(&host, &producer);
+    h_streaming(&host, &producer);
+    h_streaming_tools(&host, &producer);
+    h_compaction_usage(&host, &producer);
+    h_permission_form(&host, &producer);
+    let producer2: SeProducer = se_producer_new(
+        se_s("bus1"), se_s("/other"), se_s("proj2"), se_s("2.0"));
+    h_hooks(&host, &producer2);
+    let ctx: SeCtx = h_ctx();
+    let producer_ctx: SeProducer = se_of_context(&host, &ctx, se_s("bus2"));
+    se_session_renamed(&host, &producer_ctx, se_s("sesC"), se_s("ctx"));
+    h_section(&host, se_s("of-context"));
+    h_adapters(&host, &producer);
+    h_adapters_runner(&host, &producer);
+    h_adapters_multistep(&host, &producer);
+    h_turn_a(&host, &producer);
+    h_turn_b(&host, &producer);
+    h_turn_c(&host, &producer);
+    h_turn_d(&host, &producer);
+    h_turn_e(&host, &producer);
+    h_handler_a(&host, &ctx, &producer);
+    h_handler_b(&host, &ctx, &producer);
+    h_overflow(&host, &ctx, &producer2);
+    h_connection(&host);
+    h_log_connection(&host);
+    h_serve(&host, &ctx, &producer);
+    return 0;
+}

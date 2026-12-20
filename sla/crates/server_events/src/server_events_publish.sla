@@ -1,0 +1,140 @@
+// Publish core unit (see server_events.sla).
+@import "server_events_base.sla";
+@import "server_events_push.sla";
+
+// ---- publish core ----
+
+fn se_str_contains(haystack: Str, needle: Str) -> bool {
+    let n: i64 = se_len(needle);
+    let i: i64 = 0;
+    while i + n <= se_len(haystack) {
+        if se_eq(se_sub(haystack, i, n), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn se_with_location(type_: Str) -> bool {
+    let table: Str = se_s("|session.created|session.instructions.updated|session.inbox.enqueued|session.inbox.delivered|session.synthetic|session.skill.activated|session.revert.staged|session.revert.cleared|project.updated|integration.updated|provider.updated|model.updated|agent.updated|command.updated|skill.updated|artifact.updated|websearch.updated|reference.updated|plugin.updated|config.updated|worktree.updated|permission.asked|permission.replied|form.created|form.replied|form.cancelled|");
+    if se_str_contains(table, se_cat3(se_s("|"), type_, se_s("|"))) {
+        return true;
+    };
+    let prefixes: Str = se_s("|session.step.|session.text.|session.reasoning.|session.tool.|session.compaction.|session.shell.|session.retry.|session.message.|shell.|pty.|");
+    let i: i64 = 1;
+    while i < se_len(prefixes) {
+        let j: i64 = i;
+        while j < se_len(prefixes) && se_byte(prefixes, j) != 124 {
+            j = j + 1;
+        }
+        if se_has_prefix(type_, se_sub(prefixes, i, j - i)) {
+            return true;
+        };
+        i = j + 1;
+    }
+    return false;
+}
+
+fn se_fallback_seq(host: &SeHost, aggregate_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(host.a[0].strs[11].vals) {
+        if se_eq(host.a[0].strs[11].vals[i], aggregate_id) {
+            let seq: i64 = host.a[0].i64s[2].vals[i];
+            host.a[0].i64s[2].vals[i] = seq + 1;
+            return seq;
+        };
+        i = i + 1;
+    }
+    host.a[0].strs[11].vals.push(aggregate_id);
+    host.a[0].i64s[2].vals.push(1);
+    return 0;
+}
+
+fn se_publish_id(
+    host: &SeHost,
+    producer: &SeProducer,
+    metadata_text: Option<Str>,
+    has_location_override: bool,
+    location_override: bool,
+    id: Str,
+    type_: Str,
+    data_text: Str
+) -> void {
+    let recorded_seq: i64 = se_host_record(host, type_, data_text);
+    let data: JsonT = se_parse_json_or_null(data_text);
+    let durable_text: Option<Str> = None;
+    if pt_is_durable_event_type(type_) {
+        let aggregate_id: Str = match se_find_string("sessionID", &data) {
+            Some(session_id) => { session_id },
+            None => { producer.project_id }
+        };
+        let seq: i64 = if recorded_seq >= 0 {
+            recorded_seq
+        } else {
+            se_fallback_seq(host, aggregate_id)
+        };
+        durable_text = Some(se_cat5(
+            se_s("{\"aggregateID\":"),
+            se_json_escape(aggregate_id),
+            se_cat3(se_s(",\"seq\":"), se_i64_str(seq), se_s(",\"version\":")),
+            se_i64_str(pt_durable_version(type_)),
+            se_s("}")
+        ));
+    };
+    let with_location: bool = if has_location_override {
+        location_override
+    } else {
+        se_with_location(type_)
+    };
+    let location_text: Option<Str> = None;
+    if with_location {
+        let directory: Str = match se_find("location", &data) {
+            Some(loc) => {
+                match se_find_string("directory", &loc) {
+                    Some(dir) => { dir },
+                    None => { producer.directory }
+                }
+            },
+            None => { producer.directory }
+        };
+        location_text = Some(se_cat3(
+            se_s("{\"directory\":"),
+            se_json_escape(directory),
+            se_s("}")
+        ));
+    };
+    se_host_bus_publish(
+        host, producer.bus_id, id, type_, data_text,
+        metadata_text, durable_text, location_text
+    );
+    let rendered: Str = se_push_render(type_, &data);
+    if se_len(rendered) > 0 {
+        se_host_push_watch(host, rendered);
+    };
+}
+
+fn se_publish(
+    host: &SeHost, producer: &SeProducer, type_: Str,
+    fields: &Vec<SePair>
+) -> void {
+    se_publish_id(
+        host, producer, None, false, false,
+        se_host_event_id(host), type_, se_fields_text(fields)
+    );
+}
+
+fn se_publish_with(
+    host: &SeHost,
+    producer: &SeProducer,
+    metadata_text: Option<Str>,
+    has_location_override: bool,
+    location_override: bool,
+    type_: Str,
+    fields: &Vec<SePair>
+) -> void {
+    se_publish_id(
+        host, producer, metadata_text,
+        has_location_override, location_override,
+        se_host_event_id(host), type_, se_fields_text(fields)
+    );
+}
+

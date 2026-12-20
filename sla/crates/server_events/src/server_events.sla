@@ -1,0 +1,14 @@
+// Server_events -- SLA port of lib/server_events.ml.
+// Entry unit: the port is split into units under the
+// fn-size limit (base helpers/host, push rendering,
+// publish core, direct publishers, adapters, turn
+// publisher, handler wrapper, serve); see
+// server_events_base.sla for the full port notes.
+@import "server_events_base.sla";
+@import "server_events_push.sla";
+@import "server_events_publish.sla";
+@import "server_events_direct.sla";
+@import "server_events_adapters.sla";
+@import "server_events_turn.sla";
+@import "server_events_handler.sla";
+@import "server_events_serve.sla";

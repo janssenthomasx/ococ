@@ -1,0 +1,411 @@
+// Handler wrapper unit (see server_events.sla).
+@import "server_events_direct.sla";
+
+// ---- handler wrapper ----
+
+fn se_params_text(params: &Vec<SePair>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(params) {
+        parts.push(se_cat3(params[i].key, se_s("="), params[i].value));
+        i = i + 1;
+    }
+    return se_join_strs(se_s(","), &parts);
+}
+
+fn se_param_find(params: &Vec<SePair>, key: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(params) {
+        if se_eq(params[i].key, key) {
+            return Some(params[i].value);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+// Session_store.get (scripted queue).
+fn se_host_store_get(
+    host: &SeHost, ctx: &SeCtx, id: Str
+) -> SeSessionOpt {
+    let result: SeSessionOpt = SeSessionOpt {
+        has: false, session: se_session(se_s(""))
+    };
+    if host.b[0].store_get_idx < len(host.b[0].store_gets) {
+        result = host.b[0].store_gets[host.b[0].store_get_idx];
+        host.b[0].store_get_idx = host.b[0].store_get_idx + 1;
+    };
+    se_log(host, se_cat5(
+        se_s("store.get "), ctx.store_id, se_s(" "), id,
+        str_cat(se_s(" -> "),
+            if result.has { result.session.id } else { se_s("none") })
+    ));
+    return result;
+}
+
+// Session_deep.find_inbox / inbox_list over ctx.deep_inbox.
+fn se_host_find_inbox(
+    host: &SeHost, ctx: &SeCtx, id: Str
+) -> SeDeepInbox {
+    let found: SeDeepInbox = SeDeepInbox {
+        id: se_s(""), session_id: se_s(""), kind: se_s("")
+    };
+    let has: bool = false;
+    let i: i64 = 0;
+    while i < len(ctx.deep_inbox) && !has {
+        if se_eq(ctx.deep_inbox[i].id, id) {
+            found = ctx.deep_inbox[i];
+            has = true;
+        };
+        i = i + 1;
+    }
+    se_log(host, se_cat5(
+        se_s("deep.find_inbox "), ctx.deep_id, se_s(" "), id,
+        str_cat(se_s(" -> "),
+            if has { found.session_id } else { se_s("none") })
+    ));
+    if has {
+        return found;
+    };
+    return SeDeepInbox { id: se_s(""), session_id: se_s(""), kind: se_s("") };
+}
+
+fn se_host_inbox_list(
+    host: &SeHost, ctx: &SeCtx, session_id: Str
+) -> Vec<SeDeepInbox> {
+    let out: Vec<SeDeepInbox> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ctx.deep_inbox) {
+        if se_eq(ctx.deep_inbox[i].session_id, session_id) {
+            out.push(ctx.deep_inbox[i]);
+        };
+        i = i + 1;
+    }
+    se_log(host, se_cat5(
+        se_s("deep.inbox_list "), ctx.deep_id, se_s(" "), session_id,
+        str_cat(se_s(" -> "), se_i64_str(len(out)))
+    ));
+    return out;
+}
+
+// Server_handlers.handler (scripted answer queue).
+fn se_host_handlers_handler(
+    host: &SeHost, ctx: &SeCtx,
+    request: &SeRequest, route: &SeRoute, params: &Vec<SePair>
+) -> SeResponseOpt {
+    let result: SeResponseOpt = SeResponseOpt {
+        has: false, response: se_response(0, se_s(""))
+    };
+    if host.b[0].handler_idx < len(host.b[0].handler_answers) {
+        result = host.b[0].handler_answers[host.b[0].handler_idx];
+        host.b[0].handler_idx = host.b[0].handler_idx + 1;
+    };
+    se_log(host, se_cat5(
+        se_s("handlers.handler op="), route.operation,
+        se_cat3(se_s(" "), request.method_, se_s(" ")),
+        request.path,
+        se_cat5(
+            se_s(" params="), se_params_text(params),
+            se_s(" body="), se_esc(request.body),
+            str_cat(se_s(" -> "),
+                if result.has {
+                    se_i64_str(result.response.status)
+                } else {
+                    se_s("none")
+                })
+        )
+    ));
+    return result;
+}
+
+fn se_parse_json(body: Str) -> Option<JsonT> {
+    return jsonm_parse(body);
+}
+
+fn se_response_data(response: &SeResponse) -> Option<JsonT> {
+    match se_parse_json(response.body) {
+        Some(json) => { return se_find("data", &json); },
+        None => { return None; }
+    };
+    return None;
+}
+
+fn se_body_string_field(body: Str, name: string) -> Option<Str> {
+    match se_parse_json(body) {
+        Some(json) => { return se_find_string(name, &json); },
+        None => { return None; }
+    };
+    return None;
+}
+
+fn se_handler(
+    host: &SeHost, ctx: &SeCtx, producer: &SeProducer,
+    request: &SeRequest, route: &SeRoute, params: &Vec<SePair>
+) -> SeResponseOpt {
+    let session_id: Option<Str> = se_param_find(params, se_s("sessionID"));
+    let before: SeSessionOpt = SeSessionOpt {
+        has: false, session: se_session(se_s(""))
+    };
+    match session_id {
+        Some(id) => { before = se_host_store_get(host, ctx, id); },
+        None => {}
+    };
+    let body_id: Option<Str> = se_body_string_field(request.body, "id");
+    let already_existed: bool = false;
+    if se_eq(route.operation, se_s("session.create")) {
+        match body_id {
+            Some(id) => {
+                let existing: SeSessionOpt =
+                    se_host_store_get(host, ctx, id);
+                already_existed = existing.has;
+            },
+            None => {}
+        };
+    } else if (se_eq(route.operation, se_s("session.prompt"))
+        || se_eq(route.operation, se_s("session.synthetic"))
+        || se_eq(route.operation, se_s("session.compact")))
+        && match body_id {
+            Some(id) => { true },
+            None => { false }
+        }
+        && match session_id {
+            Some(id) => { true },
+            None => { false }
+        } {
+        let id: Str = match body_id {
+            Some(value) => { value },
+            None => { se_s("") }
+        };
+        let sid: Str = match session_id {
+            Some(value) => { value },
+            None => { se_s("") }
+        };
+        let found: SeSessionOpt = se_host_store_get(host, ctx, sid);
+        if found.has {
+            let in_messages: bool = se_mem_str(
+                &found.session.message_ids, id
+            );
+            if in_messages {
+                already_existed = true;
+            } else {
+                let item: SeDeepInbox = se_host_find_inbox(host, ctx, id);
+                already_existed = se_len(item.id) > 0
+                    && se_eq(item.session_id, sid);
+            };
+        };
+    } else if se_eq(route.operation, se_s("session.compact"))
+        && match body_id {
+            Some(id) => { false },
+            None => { true }
+        }
+        && match session_id {
+            Some(id) => { true },
+            None => { false }
+        } {
+        let sid: Str = match session_id {
+            Some(value) => { value },
+            None => { se_s("") }
+        };
+        let items: Vec<SeDeepInbox> = se_host_inbox_list(host, ctx, sid);
+        let i: i64 = 0;
+        while i < len(items) {
+            if se_eq(items[i].kind, se_s("compaction")) {
+                already_existed = true;
+            };
+            i = i + 1;
+        }
+    };
+    let response: SeResponseOpt = se_host_handlers_handler(
+        host, ctx, request, route, params
+    );
+    if response.has && response.response.status < 300 && !already_existed {
+        se_handler_publish(host, ctx, producer, request, route,
+            session_id, &before, &response.response);
+    };
+    return response;
+}
+
+fn se_handler_publish(
+    host: &SeHost, ctx: &SeCtx, producer: &SeProducer,
+    request: &SeRequest, route: &SeRoute,
+    session_id: Option<Str>,
+    before: &SeSessionOpt,
+    response: &SeResponse
+) -> void {
+    let op: Str = route.operation;
+    if se_eq(op, se_s("session.create")) {
+        match se_response_data(response) {
+            Some(data) => {
+                match se_find_string("id", &data) {
+                    Some(id) => {
+                        let found: SeSessionOpt = se_host_store_get(
+                            host, ctx, id
+                        );
+                        if found.has {
+                            let no_model: SeModelRef = se_model(
+                                se_s(""), se_s("")
+                            );
+                            let no_metadata: Option<JsonT> = None;
+                            let no_permissions: Option<JsonT> = None;
+                            se_session_created(host, producer,
+                                false, se_s(""), &no_metadata,
+                                &no_permissions, &found.session);
+                        };
+                    },
+                    None => {}
+                };
+            },
+            None => {}
+        };
+        return;
+    };
+    let id: Str = match session_id {
+        Some(value) => { value },
+        None => { return; }
+    };
+    if se_eq(op, se_s("session.remove")) {
+        se_session_deleted(host, producer, id);
+        return;
+    };
+    if se_eq(op, se_s("session.update")) {
+        match se_body_string_field(request.body, "title") {
+            Some(title) => {
+                if se_len(title) > 0 {
+                    se_session_renamed(host, producer, id, title);
+                };
+            },
+            None => {}
+        };
+        let payload: JsonT = match se_parse_json(request.body) {
+            Some(json) => { json },
+            None => { se_parse_json_or_null(se_s("{}")) }
+        };
+        let metadata_opt: SeOptJsonFields =
+            se_opt_object_fields(se_find("metadata", &payload));
+        if metadata_opt.has {
+            let metadata_json: JsonT =
+                JsonT::JObject(metadata_opt.fields);
+            se_session_metadata_updated(host, producer, id,
+                &metadata_json);
+        };
+        let permissions_opt: SeOptJsonItems =
+            se_opt_array_items(se_find("permissions", &payload));
+        if permissions_opt.has {
+            let permissions_json: JsonT =
+                JsonT::JArray(permissions_opt.items);
+            se_session_permissions(host, producer, id,
+                &permissions_json);
+        };
+        let found: SeSessionOpt = se_host_store_get(host, ctx, id);
+        if found.has {
+            let was_archived: bool = before.has
+                && before.session.has_archived;
+            let now_archived: bool = found.session.has_archived;
+            // previous_archived is None when there was no
+            // before session or it was unarchived.
+            if !was_archived && now_archived {
+                se_session_archived(host, producer, id);
+            } else if was_archived && !now_archived {
+                se_session_unarchived(host, producer, id);
+            };
+        };
+        return;
+    };
+    if se_eq(op, se_s("session.switchAgent")) {
+        let found: SeSessionOpt = se_host_store_get(host, ctx, id);
+        if found.has && found.session.has_agent {
+            let previous_same: bool = before.has
+                && before.session.has_agent
+                && se_eq(before.session.agent, found.session.agent);
+            if !previous_same {
+                se_session_agent_selected(host, producer, id,
+                    found.session.agent,
+                    before.has && before.session.has_agent,
+                    before.session.agent);
+            };
+        };
+        return;
+    };
+    if se_eq(op, se_s("session.switchModel")) {
+        let found: SeSessionOpt = se_host_store_get(host, ctx, id);
+        if found.has && found.session.has_model {
+            se_session_model_selected(host, producer, id,
+                &found.session.model,
+                before.has && before.session.has_model,
+                &before.session.model);
+        };
+        return;
+    };
+    if se_eq(op, se_s("session.revert.stage")) {
+        match se_response_data(response) {
+            Some(revert) => {
+                se_revert_staged(host, producer, id, &revert);
+            },
+            None => {}
+        };
+        return;
+    };
+    if se_eq(op, se_s("session.revert.clear")) {
+        if before.has && before.session.has_revert {
+            se_revert_cleared(host, producer, id);
+        };
+        return;
+    };
+    if se_eq(op, se_s("session.revert.commit")) {
+        if before.has && before.session.has_revert {
+            se_revert_committed(host, producer, id,
+                before.session.revert_message_id);
+        };
+        return;
+    };
+    if se_eq(op, se_s("session.prompt"))
+        || se_eq(op, se_s("session.synthetic"))
+        || se_eq(op, se_s("session.compact")) {
+        if before.has && before.session.has_revert {
+            let found: SeSessionOpt = se_host_store_get(host, ctx, id);
+            if found.has && !found.session.has_revert {
+                se_revert_committed(host, producer, id,
+                    before.session.revert_message_id);
+            };
+        };
+        match se_response_data(response) {
+            Some(item) => {
+                match se_find_string("id", &item) {
+                    Some(inbox_id) => {
+                        let seen_idx: i64 = -1;
+                        let i: i64 = 0;
+                        while i < len(producer.enqueued_seen) {
+                            if se_eq(producer.enqueued_seen[i].key, id)
+                                && se_eq(
+                                    producer.enqueued_seen[i].value,
+                                    inbox_id
+                                ) {
+                                seen_idx = i;
+                            };
+                            i = i + 1;
+                        }
+                        if seen_idx >= 0 {
+                            let rest: Vec<SePair> = Vec::new();
+                            let j: i64 = 0;
+                            while j < len(producer.enqueued_seen) {
+                                if j != seen_idx {
+                                    rest.push(producer.enqueued_seen[j]);
+                                };
+                                j = j + 1;
+                            }
+                            producer.enqueued_seen = rest;
+                        } else {
+                            se_inbox_enqueued(host, producer,
+                                se_eq(op, se_s("session.prompt")),
+                                id, inbox_id, &item);
+                        };
+                    },
+                    None => {}
+                };
+            },
+            None => {}
+        };
+        return;
+    };
+}
+

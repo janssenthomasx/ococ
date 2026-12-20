@@ -1,0 +1,241 @@
+// Runner/multistep/compaction adapters unit.
+@import "server_events_direct.sla";
+
+// ---- compaction_exec adapter ----
+
+// kind: 0 inbox_delivered, 1 started, 2 delta, 3 ended, 4 failed.
+struct SeCompactionEvent {
+    kind: i64,
+    session_id: Str,
+    inbox_id: Str,
+    reason: Str,
+    has_input_id: bool,
+    input_id: Str,
+    text: Str,
+    summary: Str,
+    has_model: bool,
+    model: SeModelRef,
+    has_credential: bool,
+    credential_id: Str,
+    has_native_messages: bool,
+    native_messages: Vec<Json>,
+    has_cost: bool,
+    cost_bits: u64,
+    has_tokens: bool,
+    tokens: SeTokens,
+    error: SeError,
+}
+
+fn se_compaction_event(kind: i64, session_id: Str) -> SeCompactionEvent {
+    return SeCompactionEvent {
+        kind: kind, session_id: session_id,
+        inbox_id: se_s(""), reason: se_s(""),
+        has_input_id: false, input_id: se_s(""),
+        text: se_s(""), summary: se_s(""),
+        has_model: false, model: se_model(se_s(""), se_s("")),
+        has_credential: false, credential_id: se_s(""),
+        has_native_messages: false, native_messages: Vec::new(),
+        has_cost: false, cost_bits: 0,
+        has_tokens: false, tokens: se_tokens_zero(),
+        error: se_error(se_s(""), se_s(""))
+    };
+}
+
+fn se_publish_compaction_event(
+    host: &SeHost, producer: &SeProducer, event: &SeCompactionEvent
+) -> void {
+    if event.kind == 0 {
+        se_inbox_delivered(host, producer, event.session_id, event.inbox_id);
+    } else if event.kind == 1 {
+        se_compaction_started(host, producer, event.session_id,
+            event.reason, event.has_input_id, event.input_id);
+    } else if event.kind == 2 {
+        se_compaction_delta(host, producer, event.session_id, event.text);
+    } else if event.kind == 3 {
+        se_compaction_ended(host, producer, event.session_id,
+            event.summary,
+            true, event.reason,
+            event.has_model, &event.model,
+            event.has_credential, event.credential_id,
+            event.has_native_messages, &event.native_messages,
+            event.has_cost, f64_from_bits(event.cost_bits),
+            event.has_tokens, &event.tokens);
+    } else {
+        se_compaction_failed(host, producer, event.session_id,
+            event.reason, event.has_input_id, event.input_id, &event.error);
+    };
+}
+
+// ---- runner / multistep adapters ----
+
+struct SeRunnerInbox {
+    id: Str,
+    session_id: Str,
+    text: Str,
+    delivery: i64, // 0 steer, 1 queue
+    seq: i64,
+    time_created: i64,
+}
+
+fn se_inbox_item_json(item: &SeRunnerInbox) -> Str {
+    let fields: Vec<SePair> = Vec::new();
+    fields.push(se_pair(se_s("id"), se_json_escape(item.id)));
+    fields.push(se_pair(se_s("sessionID"), se_json_escape(item.session_id)));
+    let time: Vec<SePair> = Vec::new();
+    time.push(se_pair(se_s("created"), se_i64_str(item.time_created)));
+    fields.push(se_pair(se_s("time"), se_fields_text(&time)));
+    fields.push(se_pair(se_s("type"), se_json_escape(se_s("user"))));
+    let payload: Vec<SePair> = Vec::new();
+    payload.push(se_pair(se_s("text"), se_json_escape(item.text)));
+    fields.push(se_pair(se_s("payload"), se_fields_text(&payload)));
+    fields.push(se_pair(
+        se_s("delivery"),
+        se_json_escape(if item.delivery == 0 {
+            se_s("steer")
+        } else {
+            se_s("queue")
+        })
+    ));
+    return se_fields_text(&fields);
+}
+
+// kind: 0 prompt_admitted, 1 prompt_promoted, 2 step_started,
+// 3 retry_scheduled, 4 assistant_message, 5 title_generated,
+// 6 idle.
+struct SeRunnerEvent {
+    kind: i64,
+    item: SeRunnerInbox,
+    session_id: Str,
+    step: i64,
+    attempt: i64,
+    delay_ms: i64,
+    error: SeError,
+    has_error: bool,
+    message_id: Str,
+    message_content: Json,
+    title: Str,
+    outcome: Str,
+}
+
+fn se_runner_event(kind: i64) -> SeRunnerEvent {
+    return SeRunnerEvent {
+        kind: kind,
+        item: SeRunnerInbox {
+            id: se_s(""), session_id: se_s(""), text: se_s(""),
+            delivery: 0, seq: 0, time_created: 0
+        },
+        session_id: se_s(""), step: 0, attempt: 0, delay_ms: 0,
+        error: se_error(se_s(""), se_s("")), has_error: false,
+        message_id: se_s(""), message_content: Json::Null,
+        title: se_s(""), outcome: se_s("")
+    };
+}
+
+fn se_publish_runner_event(
+    host: &SeHost, producer: &SeProducer,
+    assistant_message_id: Str, event: &SeRunnerEvent
+) -> void {
+    if event.kind == 0 {
+        let item_text: Str = se_inbox_item_json(&event.item);
+        let item_json: JsonT = se_parse_json_or_null(item_text);
+        se_inbox_enqueued(host, producer, true,
+            event.item.session_id, event.item.id, &item_json);
+    } else if event.kind == 1 {
+        se_inbox_delivered(host, producer,
+            event.item.session_id, event.item.id);
+        se_execution_started(host, producer, event.item.session_id);
+        se_status_busy(host, producer, event.item.session_id);
+    } else if event.kind == 2 {
+        // Step_started: no publish.
+    } else if event.kind == 3 {
+        se_retry_scheduled(host, producer, event.session_id,
+            assistant_message_id, event.attempt,
+            se_host_now(host) + event.delay_ms, &event.error);
+    } else if event.kind == 4 {
+        // Message_json.to_json content projection, then the
+        // content array (or [] when absent/not an array).
+        let content: Vec<JsonT> = Vec::new();
+        match event.message_content {
+            Json::Arr(items) => {
+                let i: i64 = 0;
+                while i < len(items) {
+                    content.push(se_parse_json_or_null(
+                        se_message_json_text(&items[i])));
+                    i = i + 1;
+                }
+            },
+            _ => {}
+        };
+        se_message_content_updated(host, producer, event.session_id,
+            event.message_id, &content);
+    } else if event.kind == 5 {
+        se_session_renamed(host, producer, event.session_id, event.title);
+    } else {
+        if se_eq(event.outcome, se_s("succeeded")) {
+            se_execution_succeeded(host, producer, event.session_id);
+        } else if se_eq(event.outcome, se_s("failed")) && event.has_error {
+            se_execution_failed(host, producer, event.session_id,
+                &event.error);
+        } else if se_eq(event.outcome, se_s("interrupted")) {
+            se_execution_interrupted(host, producer, event.session_id,
+                se_s("user"));
+        };
+        se_status_idle(host, producer, event.session_id);
+    };
+}
+
+// kind: 0 runner, 1 permission_asked, 2 compaction_started,
+// 3 compaction_completed, 4 compaction_skipped.
+struct SeMultistepEvent {
+    kind: i64,
+    runner: SeRunnerEvent,
+    request: SePermRequest,
+    session_id: Str,
+    reason: Str,
+    summary: Str,
+}
+
+fn se_multistep_event(kind: i64) -> SeMultistepEvent {
+    return SeMultistepEvent {
+        kind: kind,
+        runner: se_runner_event(2),
+        request: se_perm_request(se_s(""), se_s(""), se_s("")),
+        session_id: se_s(""), reason: se_s(""), summary: se_s("")
+    };
+}
+
+fn se_publish_multistep_event(
+    host: &SeHost, producer: &SeProducer,
+    has_assistant_message_id: bool, assistant_message_id: Str,
+    event: &SeMultistepEvent
+) -> void {
+    if event.kind == 0 {
+        se_publish_runner_event(host, producer,
+            if has_assistant_message_id {
+                assistant_message_id
+            } else {
+                se_s("")
+            },
+            &event.runner);
+    } else if event.kind == 1 {
+        se_permission_asked(host, producer, &event.request);
+    } else if event.kind == 2 {
+        se_compaction_started(host, producer, event.session_id,
+            event.reason, false, se_s(""));
+    } else if event.kind == 3 {
+        let no_messages: Vec<Json> = Vec::new();
+        let no_model: SeModelRef = se_model(se_s(""), se_s(""));
+        let no_tokens: SeTokens = se_tokens_zero();
+        se_compaction_ended(host, producer, event.session_id,
+            event.summary,
+            false, se_s(""),
+            false, &no_model,
+            false, se_s(""),
+            false, &no_messages,
+            false, 0.0,
+            false, &no_tokens);
+    } else {
+        // Compaction_skipped: no publish.
+    };
+}
+

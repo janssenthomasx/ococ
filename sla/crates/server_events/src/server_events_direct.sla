@@ -1,0 +1,867 @@
+// Direct publishers unit (see server_events.sla).
+@import "server_events_publish.sla";
+
+// ---- session lifecycle publishers ----
+
+fn se_session_created(
+    host: &SeHost,
+    producer: &SeProducer,
+    has_slug: bool,
+    slug: Str,
+    metadata: &Option<JsonT>,
+    permissions: &Option<JsonT>,
+    session: &SeSession
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session.id);
+    let generated_slug: Str = se_host_slug(host);
+    let slug_value: Str = if has_slug { slug } else { generated_slug };
+    fields.push(se_pair(se_s("slug"), se_json_escape(slug_value)));
+    fields.push(se_pair(se_s("version"), se_json_escape(producer.version)));
+    fields.push(se_pair(
+        se_s("projectID"), se_json_escape(producer.project_id)
+    ));
+    let loc: Vec<SePair> = Vec::new();
+    loc.push(se_pair(
+        se_s("directory"), se_json_escape(session.location_directory)
+    ));
+    fields.push(se_pair(se_s("location"), se_fields_text(&loc)));
+    fields.push(se_pair(
+        se_s("subpath"),
+        se_json_escape(if session.has_subpath {
+            session.subpath
+        } else {
+            se_s("")
+        })
+    ));
+    se_opt_string_text_field(&fields, se_s("parentID"),
+        session.has_parent, session.parent_id);
+    se_opt_string_text_field(&fields, se_s("title"),
+        session.has_title, session.title);
+    se_opt_string_text_field(&fields, se_s("agent"),
+        session.has_agent, session.agent);
+    if session.has_model {
+        fields.push(se_pair(
+            se_s("model"), se_model_json_text(&session.model)
+        ));
+    };
+    se_opt_text_field(&fields, se_s("metadata"), metadata);
+    se_opt_text_field(&fields, se_s("permissions"), permissions);
+    se_publish(host, producer, se_s("session.created"), &fields);
+}
+
+fn se_session_agent_selected(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, agent: Str, has_previous: bool, previous: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("agent"), se_json_escape(agent)));
+    se_opt_string_text_field(&fields, se_s("previous"), has_previous, previous);
+    se_publish(host, producer, se_s("session.agent.selected"), &fields);
+}
+
+fn se_session_model_selected(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, model: &SeModelRef,
+    has_previous: bool, previous: &SeModelRef
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("model"), se_model_json_text(model)));
+    if has_previous {
+        fields.push(se_pair(se_s("previous"), se_model_json_text(previous)));
+    };
+    se_publish(host, producer, se_s("session.model.selected"), &fields);
+}
+
+fn se_session_renamed(
+    host: &SeHost, producer: &SeProducer, session_id: Str, title: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("title"), se_json_escape(title)));
+    se_publish(host, producer, se_s("session.renamed"), &fields);
+}
+
+fn se_session_deleted(
+    host: &SeHost, producer: &SeProducer, session_id: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    se_publish(host, producer, se_s("session.deleted"), &fields);
+}
+
+fn se_instructions_updated(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, delta: &JsonT, text: Str, initial: bool
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("delta"), se_json_text(delta)));
+    if !initial && se_len(text) > 0 {
+        fields.push(se_pair(se_s("text"), se_json_escape(text)));
+    };
+    let metadata: Option<Str> = None;
+    if initial {
+        let inner: Vec<SePair> = Vec::new();
+        inner.push(se_pair(se_s("initial"), se_s("true")));
+        let outer: Vec<SePair> = Vec::new();
+        outer.push(se_pair(se_s("instructions"), se_fields_text(&inner)));
+        metadata = Some(se_fields_text(&outer));
+    };
+    se_publish_with(host, producer, metadata, false, false,
+        se_s("session.instructions.updated"), &fields);
+}
+
+fn se_revert_staged(
+    host: &SeHost, producer: &SeProducer, session_id: Str, revert: &JsonT
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("revert"), se_json_text(revert)));
+    se_publish(host, producer, se_s("session.revert.staged"), &fields);
+}
+
+fn se_revert_cleared(
+    host: &SeHost, producer: &SeProducer, session_id: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    se_publish(host, producer, se_s("session.revert.cleared"), &fields);
+}
+
+fn se_revert_committed(
+    host: &SeHost, producer: &SeProducer, session_id: Str, to: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("to"), se_json_escape(to)));
+    se_publish(host, producer, se_s("session.revert.committed"), &fields);
+}
+
+fn se_session_archived(
+    host: &SeHost, producer: &SeProducer, session_id: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    se_publish(host, producer, se_s("session.archived"), &fields);
+}
+
+fn se_session_unarchived(
+    host: &SeHost, producer: &SeProducer, session_id: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    se_publish(host, producer, se_s("session.unarchived"), &fields);
+}
+
+fn se_session_metadata_updated(
+    host: &SeHost, producer: &SeProducer, session_id: Str, metadata: &JsonT
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("metadata"), se_json_text(metadata)));
+    se_publish(host, producer, se_s("session.metadata.updated"), &fields);
+}
+
+fn se_session_permissions(
+    host: &SeHost, producer: &SeProducer, session_id: Str, permissions: &JsonT
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("permissions"), se_json_text(permissions)));
+    se_publish(host, producer, se_s("session.permissions"), &fields);
+}
+
+// ---- inbox ----
+
+fn se_enqueued_item_json(item: &JsonT) -> Str {
+    let type_value: Option<JsonT> = se_find("type", item);
+    let delivery: Option<JsonT> = se_find("delivery", item);
+    let payload: Option<JsonT> = se_find("payload", item);
+    let has_all: bool = match type_value {
+        Some(inner) => {
+            match delivery {
+                Some(d) => {
+                    match payload {
+                        Some(p) => { true },
+                        None => { false }
+                    }
+                },
+                None => { false }
+            }
+        },
+        None => { false }
+    };
+    if !has_all {
+        return se_json_text(item);
+    };
+    let is_synthetic: bool = se_opt_is_string(type_value, se_s("synthetic"));
+    let fields: Vec<SePair> = Vec::new();
+    match type_value {
+        Some(inner) => { fields.push(se_pair(se_s("type"), se_json_text(&inner))); },
+        None => {}
+    };
+    if is_synthetic {
+        match delivery {
+            Some(inner) => {
+                fields.push(se_pair(se_s("delivery"), se_json_text(&inner)));
+            },
+            None => {}
+        };
+        match payload {
+            Some(inner) => {
+                fields.push(se_pair(se_s("payload"), se_json_text(&inner)));
+            },
+            None => {}
+        };
+    } else {
+        match payload {
+            Some(inner) => {
+                fields.push(se_pair(se_s("payload"), se_json_text(&inner)));
+            },
+            None => {}
+        };
+        match delivery {
+            Some(inner) => {
+                fields.push(se_pair(se_s("delivery"), se_json_text(&inner)));
+            },
+            None => {}
+        };
+    };
+    return se_fields_text(&fields);
+}
+
+fn se_inbox_enqueued(
+    host: &SeHost, producer: &SeProducer,
+    location: bool, session_id: Str, inbox_id: Str, item: &JsonT
+) -> void {
+    if len(producer.enqueued_seen) > 1024 {
+        let empty: Vec<SePair> = Vec::new();
+        producer.enqueued_seen = empty;
+    };
+    let found: i64 = -1;
+    let i: i64 = 0;
+    while i < len(producer.enqueued_seen) {
+        if se_eq(producer.enqueued_seen[i].key, session_id)
+            && se_eq(producer.enqueued_seen[i].value, inbox_id) {
+            found = i;
+        };
+        i = i + 1;
+    }
+    if found < 0 {
+        producer.enqueued_seen.push(
+            SePair { key: session_id, value: inbox_id }
+        );
+    };
+    let fields: Vec<SePair> = Vec::new();
+    fields.push(se_pair(se_s("inboxID"), se_json_escape(inbox_id)));
+    fields.push(se_pair(se_s("sessionID"), se_json_escape(session_id)));
+    fields.push(se_pair(se_s("item"), se_enqueued_item_json(item)));
+    se_publish_with(host, producer, None, true, location,
+        se_s("session.inbox.enqueued"), &fields);
+}
+
+fn se_inbox_delivered(
+    host: &SeHost, producer: &SeProducer, session_id: Str, inbox_id: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("inboxID"), se_json_escape(inbox_id)));
+    se_publish(host, producer, se_s("session.inbox.delivered"), &fields);
+}
+
+fn se_inbox_cancelled(
+    host: &SeHost, producer: &SeProducer, session_id: Str, inbox_id: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("inboxID"), se_json_escape(inbox_id)));
+    se_publish(host, producer, se_s("session.inbox.cancelled"), &fields);
+}
+
+fn se_inbox_delivery_changed(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, inbox_id: Str, delivery: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("inboxID"), se_json_escape(inbox_id)));
+    fields.push(se_pair(se_s("delivery"), se_json_escape(delivery)));
+    se_publish(host, producer, se_s("session.inbox.delivery.changed"), &fields);
+}
+
+// ---- execution / status ----
+
+fn se_execution_started(
+    host: &SeHost, producer: &SeProducer, session_id: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    se_publish(host, producer, se_s("session.execution.started"), &fields);
+}
+
+fn se_execution_succeeded(
+    host: &SeHost, producer: &SeProducer, session_id: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    se_publish(host, producer, se_s("session.execution.succeeded"), &fields);
+}
+
+fn se_execution_failed(
+    host: &SeHost, producer: &SeProducer, session_id: Str, error: &SeError
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("error"), se_error_json_text(error)));
+    se_publish(host, producer, se_s("session.execution.failed"), &fields);
+}
+
+fn se_execution_interrupted(
+    host: &SeHost, producer: &SeProducer, session_id: Str, reason: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("reason"), se_json_escape(reason)));
+    se_publish(host, producer, se_s("session.execution.interrupted"), &fields);
+}
+
+fn se_session_status(
+    host: &SeHost, producer: &SeProducer, session_id: Str, status: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("status"), status));
+    se_publish(host, producer, se_s("session.status"), &fields);
+}
+
+fn se_status_idle(
+    host: &SeHost, producer: &SeProducer, session_id: Str
+) -> void {
+    let status: Vec<SePair> = Vec::new();
+    status.push(se_pair(se_s("type"), se_json_escape(se_s("idle"))));
+    se_session_status(host, producer, session_id, se_fields_text(&status));
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    se_publish(host, producer, se_s("session.idle"), &fields);
+}
+
+fn se_status_busy(
+    host: &SeHost, producer: &SeProducer, session_id: Str
+) -> void {
+    let status: Vec<SePair> = Vec::new();
+    status.push(se_pair(se_s("type"), se_json_escape(se_s("busy"))));
+    se_session_status(host, producer, session_id, se_fields_text(&status));
+}
+
+// ---- message / streaming ----
+
+fn se_message_content_updated(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, message_id: Str, content: &Vec<JsonT>
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("messageID"), se_json_escape(message_id)));
+    fields.push(se_pair(se_s("content"), se_json_array_text(content)));
+    se_publish(host, producer, se_s("session.message.content.updated"), &fields);
+}
+
+fn se_step_started(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, agent: Str,
+    model: &SeModelRef,
+    has_credential: bool, credential_id: Str,
+    has_snapshot: bool, snapshot: Str,
+    started: i64
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(
+        se_s("assistantMessageID"), se_json_escape(assistant_message_id)
+    ));
+    fields.push(se_pair(se_s("agent"), se_json_escape(agent)));
+    fields.push(se_pair(se_s("model"), se_model_json_text(model)));
+    se_opt_string_text_field(&fields, se_s("credentialID"),
+        has_credential, credential_id);
+    se_opt_string_text_field(&fields, se_s("snapshot"),
+        has_snapshot, snapshot);
+    fields.push(se_pair(se_s("started"), se_i64_str(started)));
+    se_publish(host, producer, se_s("session.step.started"), &fields);
+}
+
+fn se_step_first_token(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(
+        se_s("assistantMessageID"), se_json_escape(assistant_message_id)
+    ));
+    se_publish(host, producer, se_s("session.step.first-token"), &fields);
+}
+
+fn se_step_streamed(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(
+        se_s("assistantMessageID"), se_json_escape(assistant_message_id)
+    ));
+    se_publish(host, producer, se_s("session.step.streamed"), &fields);
+}
+
+fn se_files_field(
+    fields: &Vec<SePair>, has_files: bool, files: &Vec<Str>
+) -> void {
+    if has_files {
+        fields.push(se_pair(se_s("files"), se_strs_json_text(files)));
+    };
+}
+
+fn se_step_ended(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, finish: Str,
+    has_raw_finish: bool, raw_finish: Str,
+    native: &Option<JsonT>,
+    cost: f64, tokens: &JsonT,
+    has_snapshot: bool, snapshot: Str,
+    has_files: bool, files: &Vec<Str>
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(
+        se_s("assistantMessageID"), se_json_escape(assistant_message_id)
+    ));
+    fields.push(se_pair(se_s("finish"), se_json_escape(finish)));
+    se_opt_string_text_field(&fields, se_s("rawFinish"),
+        has_raw_finish, raw_finish);
+    se_opt_text_field(&fields, se_s("native"), native);
+    fields.push(se_pair(se_s("cost"), se_number_float_text(cost)));
+    fields.push(se_pair(se_s("tokens"), se_json_text(tokens)));
+    se_opt_string_text_field(&fields, se_s("snapshot"),
+        has_snapshot, snapshot);
+    se_files_field(&fields, has_files, files);
+    se_publish(host, producer, se_s("session.step.ended"), &fields);
+}
+
+fn se_step_failed(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, error: &SeError,
+    has_finish: bool, finish: Str,
+    has_raw_finish: bool, raw_finish: Str,
+    native: &Option<JsonT>,
+    has_cost: bool, cost: f64,
+    tokens: &Option<JsonT>,
+    has_snapshot: bool, snapshot: Str,
+    has_files: bool, files: &Vec<Str>
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(
+        se_s("assistantMessageID"), se_json_escape(assistant_message_id)
+    ));
+    fields.push(se_pair(se_s("error"), se_error_json_text(error)));
+    se_opt_string_text_field(&fields, se_s("finish"), has_finish, finish);
+    se_opt_string_text_field(&fields, se_s("rawFinish"),
+        has_raw_finish, raw_finish);
+    se_opt_text_field(&fields, se_s("native"), native);
+    if has_cost {
+        fields.push(se_pair(se_s("cost"), se_number_float_text(cost)));
+    };
+    se_opt_text_field(&fields, se_s("tokens"), tokens);
+    se_opt_string_text_field(&fields, se_s("snapshot"),
+        has_snapshot, snapshot);
+    se_files_field(&fields, has_files, files);
+    se_publish(host, producer, se_s("session.step.failed"), &fields);
+}
+
+fn se_text_started(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, ordinal: i64
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(
+        se_s("assistantMessageID"), se_json_escape(assistant_message_id)
+    ));
+    fields.push(se_pair(se_s("ordinal"), se_i64_str(ordinal)));
+    se_publish(host, producer, se_s("session.text.started"), &fields);
+}
+
+fn se_text_delta(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, ordinal: i64, delta: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(
+        se_s("assistantMessageID"), se_json_escape(assistant_message_id)
+    ));
+    fields.push(se_pair(se_s("ordinal"), se_i64_str(ordinal)));
+    fields.push(se_pair(se_s("delta"), se_json_escape(delta)));
+    se_publish(host, producer, se_s("session.text.delta"), &fields);
+}
+
+fn se_text_ended(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, ordinal: i64,
+    text: Str, native: &Option<JsonT>
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(
+        se_s("assistantMessageID"), se_json_escape(assistant_message_id)
+    ));
+    fields.push(se_pair(se_s("ordinal"), se_i64_str(ordinal)));
+    fields.push(se_pair(se_s("text"), se_json_escape(text)));
+    se_opt_text_field(&fields, se_s("native"), native);
+    se_publish(host, producer, se_s("session.text.ended"), &fields);
+}
+
+fn se_reasoning_started(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, ordinal: i64,
+    native: &Option<JsonT>
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(
+        se_s("assistantMessageID"), se_json_escape(assistant_message_id)
+    ));
+    fields.push(se_pair(se_s("ordinal"), se_i64_str(ordinal)));
+    se_opt_text_field(&fields, se_s("native"), native);
+    se_publish(host, producer, se_s("session.reasoning.started"), &fields);
+}
+
+fn se_reasoning_delta(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, ordinal: i64, delta: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(
+        se_s("assistantMessageID"), se_json_escape(assistant_message_id)
+    ));
+    fields.push(se_pair(se_s("ordinal"), se_i64_str(ordinal)));
+    fields.push(se_pair(se_s("delta"), se_json_escape(delta)));
+    se_publish(host, producer, se_s("session.reasoning.delta"), &fields);
+}
+
+fn se_reasoning_ended(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, ordinal: i64,
+    text: Str, native: &Option<JsonT>
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(
+        se_s("assistantMessageID"), se_json_escape(assistant_message_id)
+    ));
+    fields.push(se_pair(se_s("ordinal"), se_i64_str(ordinal)));
+    fields.push(se_pair(se_s("text"), se_json_escape(text)));
+    se_opt_text_field(&fields, se_s("native"), native);
+    se_publish(host, producer, se_s("session.reasoning.ended"), &fields);
+}
+
+fn se_tool_base(
+    session_id: Str, assistant_message_id: Str, id: Str
+) -> Vec<SePair> {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(
+        se_s("assistantMessageID"), se_json_escape(assistant_message_id)
+    ));
+    fields.push(se_pair(se_s("id"), se_json_escape(id)));
+    return fields;
+}
+
+fn se_tool_input_started(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, id: Str, name: Str
+) -> void {
+    let fields: Vec<SePair> = se_tool_base(
+        session_id, assistant_message_id, id
+    );
+    fields.push(se_pair(se_s("name"), se_json_escape(name)));
+    se_publish(host, producer, se_s("session.tool.input.started"), &fields);
+}
+
+fn se_tool_input_delta(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, id: Str, delta: Str
+) -> void {
+    let fields: Vec<SePair> = se_tool_base(
+        session_id, assistant_message_id, id
+    );
+    fields.push(se_pair(se_s("delta"), se_json_escape(delta)));
+    se_publish(host, producer, se_s("session.tool.input.delta"), &fields);
+}
+
+fn se_tool_input_ended(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, id: Str, text: Str
+) -> void {
+    let fields: Vec<SePair> = se_tool_base(
+        session_id, assistant_message_id, id
+    );
+    fields.push(se_pair(se_s("text"), se_json_escape(text)));
+    se_publish(host, producer, se_s("session.tool.input.ended"), &fields);
+}
+
+fn se_tool_called(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, id: Str,
+    input: &JsonT, executed: bool, native: &Option<JsonT>
+) -> void {
+    let fields: Vec<SePair> = se_tool_base(
+        session_id, assistant_message_id, id
+    );
+    fields.push(se_pair(se_s("input"), se_json_text(input)));
+    fields.push(se_pair(se_s("executed"),
+        if executed { se_s("true") } else { se_s("false") }));
+    se_opt_text_field(&fields, se_s("native"), native);
+    se_publish(host, producer, se_s("session.tool.called"), &fields);
+}
+
+fn se_tool_progress(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, id: Str, metadata: &JsonT
+) -> void {
+    let fields: Vec<SePair> = se_tool_base(
+        session_id, assistant_message_id, id
+    );
+    fields.push(se_pair(se_s("metadata"), se_json_text(metadata)));
+    se_publish(host, producer, se_s("session.tool.progress"), &fields);
+}
+
+fn se_tool_success(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, id: Str,
+    content: &Vec<JsonT>, metadata: &Option<JsonT>,
+    executed: bool, native: &Option<JsonT>
+) -> void {
+    let fields: Vec<SePair> = se_tool_base(
+        session_id, assistant_message_id, id
+    );
+    fields.push(se_pair(se_s("content"), se_json_array_text(content)));
+    se_opt_text_field(&fields, se_s("metadata"), metadata);
+    fields.push(se_pair(se_s("executed"),
+        if executed { se_s("true") } else { se_s("false") }));
+    se_opt_text_field(&fields, se_s("native"), native);
+    se_publish(host, producer, se_s("session.tool.success"), &fields);
+}
+
+fn se_tool_failed(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str, id: Str,
+    error: &SeError,
+    has_content: bool, content: &Vec<JsonT>,
+    metadata: &Option<JsonT>,
+    executed: bool, native: &Option<JsonT>
+) -> void {
+    let fields: Vec<SePair> = se_tool_base(
+        session_id, assistant_message_id, id
+    );
+    fields.push(se_pair(se_s("error"), se_error_json_text(error)));
+    if has_content {
+        fields.push(se_pair(se_s("content"), se_json_array_text(content)));
+    };
+    se_opt_text_field(&fields, se_s("metadata"), metadata);
+    fields.push(se_pair(se_s("executed"),
+        if executed { se_s("true") } else { se_s("false") }));
+    se_opt_text_field(&fields, se_s("native"), native);
+    se_publish(host, producer, se_s("session.tool.failed"), &fields);
+}
+
+fn se_retry_scheduled(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, assistant_message_id: Str,
+    attempt: i64, at: i64, error: &SeError
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(
+        se_s("assistantMessageID"), se_json_escape(assistant_message_id)
+    ));
+    fields.push(se_pair(se_s("attempt"), se_i64_str(attempt)));
+    fields.push(se_pair(se_s("at"), se_i64_str(at)));
+    fields.push(se_pair(se_s("error"), se_error_json_text(error)));
+    se_publish(host, producer, se_s("session.retry.scheduled"), &fields);
+}
+
+// ---- compaction / usage ----
+
+fn se_compaction_started(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, reason: Str, has_input_id: bool, input_id: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("reason"), se_json_escape(reason)));
+    se_opt_string_text_field(&fields, se_s("inputID"), has_input_id, input_id);
+    se_publish(host, producer, se_s("session.compaction.started"), &fields);
+}
+
+fn se_compaction_failed(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, reason: Str,
+    has_input_id: bool, input_id: Str, error: &SeError
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("reason"), se_json_escape(reason)));
+    se_opt_string_text_field(&fields, se_s("inputID"), has_input_id, input_id);
+    fields.push(se_pair(se_s("error"), se_error_json_text(error)));
+    se_publish(host, producer, se_s("session.compaction.failed"), &fields);
+}
+
+fn se_compaction_delta(
+    host: &SeHost, producer: &SeProducer, session_id: Str, text: Str
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("text"), se_json_escape(text)));
+    se_publish(host, producer, se_s("session.compaction.delta"), &fields);
+}
+
+fn se_compaction_ended(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, summary: Str,
+    has_reason: bool, reason: Str,
+    has_model: bool, model: &SeModelRef,
+    has_credential: bool, credential_id: Str,
+    has_native_messages: bool, native_messages: &Vec<Json>,
+    has_cost: bool, cost: f64,
+    has_tokens: bool, tokens: &SeTokens
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("text"), se_json_escape(summary)));
+    se_opt_string_text_field(&fields, se_s("reason"), has_reason, reason);
+    if has_model {
+        fields.push(se_pair(se_s("model"), se_model_json_text(model)));
+    };
+    se_opt_string_text_field(&fields, se_s("credentialID"),
+        has_credential, credential_id);
+    if has_native_messages {
+        let parts: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(native_messages) {
+            parts.push(se_message_json_text(&native_messages[i]));
+            i = i + 1;
+        }
+        let native: Vec<SePair> = Vec::new();
+        native.push(se_pair(se_s("messages"),
+            se_cat3(se_s("["), se_join_strs(se_s(","), &parts), se_s("]"))));
+        fields.push(se_pair(se_s("native"), se_fields_text(&native)));
+    };
+    if has_cost {
+        fields.push(se_pair(se_s("cost"), se_number_float_text(cost)));
+    };
+    if has_tokens {
+        fields.push(se_pair(se_s("tokens"), se_tokens_json_text(tokens)));
+    };
+    se_publish(host, producer, se_s("session.compaction.ended"), &fields);
+}
+
+fn se_usage_updated(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, cost: f64, tokens: &JsonT
+) -> void {
+    let fields: Vec<SePair> = se_base_fields_text(session_id);
+    fields.push(se_pair(se_s("cost"), se_number_float_text(cost)));
+    fields.push(se_pair(se_s("tokens"), se_json_text(tokens)));
+    se_publish(host, producer, se_s("session.usage.updated"), &fields);
+}
+
+// ---- permission / form ----
+
+fn se_permission_request_json(request: &SePermRequest) -> Vec<SePair> {
+    let fields: Vec<SePair> = Vec::new();
+    fields.push(se_pair(se_s("id"), se_json_escape(request.id)));
+    fields.push(se_pair(se_s("sessionID"), se_json_escape(request.session_id)));
+    fields.push(se_pair(se_s("action"), se_json_escape(request.action)));
+    fields.push(se_pair(
+        se_s("resources"), se_strs_json_text(&request.resources)
+    ));
+    if request.has_save {
+        fields.push(se_pair(se_s("save"), se_strs_json_text(&request.save)));
+    };
+    if request.has_source {
+        let source: Vec<SePair> = Vec::new();
+        source.push(se_pair(se_s("type"), se_json_escape(se_s("tool"))));
+        source.push(se_pair(
+            se_s("messageID"), se_json_escape(request.source.message_id)
+        ));
+        source.push(se_pair(se_s("id"), se_json_escape(request.source.id)));
+        fields.push(se_pair(se_s("source"), se_fields_text(&source)));
+    };
+    se_opt_string_text_field(&fields, se_s("message"),
+        request.has_message, request.message);
+    let metadata: Vec<SePair> = se_perm_metadata_fields(request);
+    if len(metadata) > 0 {
+        fields.push(se_pair(se_s("metadata"), se_fields_text(&metadata)));
+    };
+    return fields;
+}
+
+fn se_permission_asked(
+    host: &SeHost, producer: &SeProducer, request: &SePermRequest
+) -> void {
+    let fields: Vec<SePair> = se_permission_request_json(request);
+    se_publish(host, producer, se_s("permission.asked"), &fields);
+}
+
+// reply: 0 once, 1 always, 2 reject.
+fn se_reply_to_string(reply: i64) -> Str {
+    if reply == 0 { return se_s("once"); };
+    if reply == 1 { return se_s("always"); };
+    return se_s("reject");
+}
+
+fn se_permission_replied(
+    host: &SeHost, producer: &SeProducer,
+    session_id: Str, request_id: Str, reply: i64
+) -> void {
+    let fields: Vec<SePair> = Vec::new();
+    fields.push(se_pair(se_s("sessionID"), se_json_escape(session_id)));
+    fields.push(se_pair(se_s("requestID"), se_json_escape(request_id)));
+    fields.push(se_pair(se_s("reply"), se_json_escape(se_reply_to_string(reply))));
+    se_publish(host, producer, se_s("permission.replied"), &fields);
+}
+
+fn se_form_created(
+    host: &SeHost, producer: &SeProducer, entry: &SeFormEntry
+) -> void {
+    let fields: Vec<SePair> = Vec::new();
+    fields.push(se_pair(se_s("form"), se_form_info_json(entry)));
+    se_publish(host, producer, se_s("form.created"), &fields);
+}
+
+fn se_form_replied(
+    host: &SeHost, producer: &SeProducer,
+    entry: &SeFormEntry, answer: &Vec<SePair>
+) -> void {
+    let fields: Vec<SePair> = Vec::new();
+    fields.push(se_pair(se_s("id"), se_json_escape(entry.form_id)));
+    fields.push(se_pair(se_s("sessionID"), se_json_escape(entry.session_id)));
+    fields.push(se_pair(se_s("answer"), se_fields_text(answer)));
+    se_publish(host, producer, se_s("form.replied"), &fields);
+}
+
+fn se_form_cancelled(
+    host: &SeHost, producer: &SeProducer, entry: &SeFormEntry
+) -> void {
+    let fields: Vec<SePair> = Vec::new();
+    fields.push(se_pair(se_s("id"), se_json_escape(entry.form_id)));
+    fields.push(se_pair(se_s("sessionID"), se_json_escape(entry.session_id)));
+    se_publish(host, producer, se_s("form.cancelled"), &fields);
+}
+
+// Hook firing (Permission.emit_event /
+// Session_deep.emit_form_event against the installed seam).
+fn se_fire_permission_asked(host: &SeHost, request: &SePermRequest) -> void {
+    if host.a[0].hook_installed {
+        let producer: SeProducer = se_hook_producer(host);
+        se_permission_asked(host, &producer, request);
+    };
+}
+
+fn se_fire_permission_replied(
+    host: &SeHost, session_id: Str, request_id: Str, reply: i64
+) -> void {
+    if host.a[0].hook_installed {
+        let producer: SeProducer = se_hook_producer(host);
+        se_permission_replied(host, &producer, session_id, request_id, reply);
+    };
+}
+
+fn se_fire_form_created(host: &SeHost, entry: &SeFormEntry) -> void {
+    if host.a[0].hook_installed {
+        let producer: SeProducer = se_hook_producer(host);
+        se_form_created(host, &producer, entry);
+    };
+}
+
+fn se_fire_form_replied(
+    host: &SeHost, entry: &SeFormEntry, answer: &Vec<SePair>
+) -> void {
+    if host.a[0].hook_installed {
+        let producer: SeProducer = se_hook_producer(host);
+        se_form_replied(host, &producer, entry, answer);
+    };
+}
+
+fn se_fire_form_cancelled(host: &SeHost, entry: &SeFormEntry) -> void {
+    if host.a[0].hook_installed {
+        let producer: SeProducer = se_hook_producer(host);
+        se_form_cancelled(host, &producer, entry);
+    };
+}
+

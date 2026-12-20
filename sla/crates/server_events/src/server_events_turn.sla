@@ -1,0 +1,1499 @@
+// Turn publisher unit (see server_events.sla).
+@import "server_events_direct.sla";
+
+// ---- turn publisher ----
+
+struct SeNative {
+    has: bool,
+    fields: Vec<JsonField>,
+}
+
+fn se_native_none() -> SeNative {
+    return SeNative { has: false, fields: Vec::new() };
+}
+
+fn se_msg_fields_clone(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(fields[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn se_native_clone(native: &SeNative) -> SeNative {
+    let fields: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(native.fields) {
+        fields.push(native.fields[i]);
+        i = i + 1;
+    }
+    return SeNative { has: native.has, fields: fields };
+}
+
+fn se_json_of_native(native: &SeNative) -> Option<JsonT> {
+    if !native.has { return None; };
+    return Some(se_msg_obj_json(native.fields));
+}
+
+fn se_merge_native(old: &SeNative, fresh: &SeNative) -> SeNative {
+    if !old.has {
+        return SeNative { has: fresh.has, fields: fresh.fields };
+    };
+    if !fresh.has {
+        return SeNative { has: true, fields: old.fields };
+    };
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(old.fields) {
+        let in_fresh: bool = false;
+        let j: i64 = 0;
+        while j < len(fresh.fields) {
+            if se_eq(fresh.fields[j].key, old.fields[i].key) {
+                in_fresh = true;
+            };
+            j = j + 1;
+        }
+        if !in_fresh {
+            out.push(old.fields[i]);
+        };
+        i = i + 1;
+    }
+    let k: i64 = 0;
+    while k < len(fresh.fields) {
+        out.push(fresh.fields[k]);
+        k = k + 1;
+    }
+    return SeNative { has: true, fields: out };
+}
+
+// reason: 0 stop, 1 length, 2 tool-calls, 3 content-filter,
+// 4 error, 5 unknown.
+struct SeFinish {
+    reason: i64,
+    has_detail: bool,
+    detail: Str,
+    has_raw: bool,
+    raw: Str,
+}
+
+fn se_finish_reason_string(reason: i64) -> Str {
+    if reason == 0 { return se_s("stop"); };
+    if reason == 1 { return se_s("length"); };
+    if reason == 2 { return se_s("tool-calls"); };
+    if reason == 3 { return se_s("content-filter"); };
+    if reason == 4 { return se_s("error"); };
+    return se_s("unknown");
+}
+
+struct SeTurnUsage {
+    has_context: bool, context_bits: u64,
+    has_input: bool, input_bits: u64,
+    has_output: bool, output_bits: u64,
+    has_non_cached: bool, non_cached_bits: u64,
+    has_cache_read: bool, cache_read_bits: u64,
+    has_cache_write: bool, cache_write_bits: u64,
+    has_reasoning: bool, reasoning_bits: u64,
+    has_total: bool, total_bits: u64,
+    has_cost: bool, cost_bits: u64,
+    has_cost_source: bool, cost_source: Str,
+}
+
+fn se_turn_usage_empty() -> SeTurnUsage {
+    return SeTurnUsage {
+        has_context: false, context_bits: 0,
+        has_input: false, input_bits: 0,
+        has_output: false, output_bits: 0,
+        has_non_cached: false, non_cached_bits: 0,
+        has_cache_read: false, cache_read_bits: 0,
+        has_cache_write: false, cache_write_bits: 0,
+        has_reasoning: false, reasoning_bits: 0,
+        has_total: false, total_bits: 0,
+        has_cost: false, cost_bits: 0,
+        has_cost_source: false, cost_source: se_s("")
+    };
+}
+
+struct SeFragment {
+    id: Str,
+    ordinal: i64,
+    values: Vec<Str>,
+    pending: Str,
+    native: SeNative,
+}
+
+struct SeTurnTool {
+    id: Str,
+    name: Str,
+    called: bool,
+    settled: bool,
+    provider_executed: bool,
+    has_progress: bool,
+    progress: Vec<JsonField>,
+    input_text: Vec<Str>,
+    input_open: bool,
+    received: bool,
+    has_malformed: bool,
+    malformed_raw: Str,
+}
+
+struct SePendingFinish {
+    has: bool,
+    finish: SeFinish,
+    has_usage: bool,
+    usage: SeTurnUsage,
+    native: SeNative,
+}
+
+// Snapshot capture / files callbacks are scripted queues on
+// the publisher (kind: 0 none, 1 some, 2 raise for capture;
+// files kind: 0 none, 1 some list, 2 raise). Capture runs
+// synchronously at fork; every call logs like the oracle
+// stub callbacks.
+struct SeCaptureOutcome {
+    kind: i64,
+    value: Str,
+}
+
+struct SeFilesOutcome {
+    kind: i64,
+    files: Vec<Str>,
+}
+
+struct SeTurnPublisher {
+    producer: SeProducer,
+    session_id: Str,
+    agent: Str,
+    model: SeModelRef,
+    assistant_message_id: Str,
+    step_started: bool,
+    first_token: bool,
+    streamed: bool,
+    started_at: i64,
+    text_fragments: Vec<SeFragment>,
+    reasoning_fragments: Vec<SeFragment>,
+    next_text_ordinal: i64,
+    next_reasoning_ordinal: i64,
+    tools: Vec<SeTurnTool>,
+    pending_finish: SePendingFinish,
+    has_failure: bool,
+    failure: SeError,
+    closed: bool,
+    has_credential: bool,
+    credential_id: Str,
+    costs: Vec<UsageCost>,
+    has_capture: bool,
+    captures: Vec<SeCaptureOutcome>,
+    capture_idx: i64,
+    has_snapshot_files: bool,
+    files_outcomes: Vec<SeFilesOutcome>,
+    files_idx: i64,
+    has_start_snapshot: bool,
+    start_snapshot: Str,
+    has_start_result: bool,
+    start_result: Str,
+    start_thread_pending: bool,
+}
+
+fn se_turn_publisher(
+    host: &SeHost,
+    producer: &SeProducer,
+    session_id: Str,
+    agent: Str,
+    model: &SeModelRef,
+    assistant_message_id: Str,
+    has_credential: bool,
+    credential_id: Str,
+    costs: Vec<UsageCost>,
+    has_capture: bool,
+    has_snapshot_files: bool
+) -> SeTurnPublisher {
+    return SeTurnPublisher {
+        producer: SeProducer {
+            bus_id: producer.bus_id,
+            directory: producer.directory,
+            project_id: producer.project_id,
+            version: producer.version,
+            enqueued_seen: producer.enqueued_seen
+        },
+        session_id: session_id,
+        agent: agent,
+        model: SeModelRef {
+            id: model.id, provider_id: model.provider_id,
+            has_variant: model.has_variant, variant: model.variant
+        },
+        assistant_message_id: assistant_message_id,
+        step_started: false,
+        first_token: false,
+        streamed: false,
+        started_at: se_host_now(host),
+        text_fragments: Vec::new(),
+        reasoning_fragments: Vec::new(),
+        next_text_ordinal: 0,
+        next_reasoning_ordinal: 0,
+        tools: Vec::new(),
+        pending_finish: SePendingFinish {
+            has: false,
+            finish: SeFinish {
+                reason: 0, has_detail: false, detail: se_s(""),
+                has_raw: false, raw: se_s("")
+            },
+            has_usage: false,
+            usage: se_turn_usage_empty(),
+            native: se_native_none()
+        },
+        has_failure: false,
+        failure: se_error(se_s(""), se_s("")),
+        closed: false,
+        has_credential: has_credential,
+        credential_id: credential_id,
+        costs: costs,
+        has_capture: has_capture,
+        captures: Vec::new(),
+        capture_idx: 0,
+        has_snapshot_files: has_snapshot_files,
+        files_outcomes: Vec::new(),
+        files_idx: 0,
+        has_start_snapshot: false,
+        start_snapshot: se_s(""),
+        has_start_result: false,
+        start_result: se_s(""),
+        start_thread_pending: false
+    };
+}
+
+fn se_turn_assistant_message_id(publisher: &SeTurnPublisher) -> Str {
+    return publisher.assistant_message_id;
+}
+
+// One capture() call: logs and returns has/value (raise
+// becomes None at the call sites, as in the original).
+fn se_turn_capture(
+    host: &SeHost, publisher: &SeTurnPublisher
+) -> SeCaptureOutcome {
+    let outcome: SeCaptureOutcome = SeCaptureOutcome {
+        kind: 0, value: se_s("")
+    };
+    if publisher.capture_idx < len(publisher.captures) {
+        outcome = publisher.captures[publisher.capture_idx];
+        publisher.capture_idx = publisher.capture_idx + 1;
+    };
+    let shown: Str = se_s("none");
+    if outcome.kind == 1 { shown = outcome.value; }
+    else if outcome.kind == 2 { shown = se_s("raise"); };
+    se_log(host, str_cat(se_s("capture -> "), shown));
+    if outcome.kind == 2 {
+        return SeCaptureOutcome { kind: 0, value: se_s("") };
+    };
+    return outcome;
+}
+
+fn se_turn_fork_start_snapshot(
+    host: &SeHost, publisher: &SeTurnPublisher
+) -> void {
+    publisher.has_start_snapshot = false;
+    publisher.start_snapshot = se_s("");
+    publisher.has_start_result = false;
+    publisher.start_result = se_s("");
+    publisher.start_thread_pending = false;
+    if publisher.has_capture {
+        let outcome: SeCaptureOutcome = se_turn_capture(host, publisher);
+        publisher.has_start_result = outcome.kind == 1;
+        publisher.start_result = outcome.value;
+        publisher.start_thread_pending = true;
+    };
+}
+
+fn se_turn_join_start_snapshot(publisher: &SeTurnPublisher) -> void {
+    if publisher.start_thread_pending {
+        publisher.start_thread_pending = false;
+        publisher.has_start_snapshot = publisher.has_start_result;
+        publisher.start_snapshot = publisher.start_result;
+    };
+}
+
+fn se_turn_start_assistant(
+    host: &SeHost, publisher: &SeTurnPublisher
+) -> void {
+    if !publisher.step_started {
+        se_turn_join_start_snapshot(publisher);
+        publisher.step_started = true;
+        se_step_started(host, &publisher.producer,
+            publisher.session_id, publisher.assistant_message_id,
+            publisher.agent, &publisher.model,
+            publisher.has_credential, publisher.credential_id,
+            publisher.has_start_snapshot, publisher.start_snapshot,
+            publisher.started_at);
+    };
+}
+
+fn se_turn_first_token(
+    host: &SeHost, publisher: &SeTurnPublisher
+) -> void {
+    if !publisher.first_token {
+        publisher.first_token = true;
+        se_turn_start_assistant(host, publisher);
+        se_step_first_token(host, &publisher.producer,
+            publisher.session_id, publisher.assistant_message_id);
+    };
+}
+
+fn se_turn_flush_pending(
+    host: &SeHost, publisher: &SeTurnPublisher
+) -> void {
+    let i: i64 = 0;
+    while i < len(publisher.text_fragments) {
+        if se_len(publisher.text_fragments[i].pending) > 0 {
+            let delta: Str = publisher.text_fragments[i].pending;
+            let ordinal: i64 = publisher.text_fragments[i].ordinal;
+            publisher.text_fragments[i].pending = se_s("");
+            se_text_delta(host, &publisher.producer,
+                publisher.session_id,
+                publisher.assistant_message_id, ordinal, delta);
+        };
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(publisher.reasoning_fragments) {
+        if se_len(publisher.reasoning_fragments[j].pending) > 0 {
+            let delta: Str = publisher.reasoning_fragments[j].pending;
+            let ordinal: i64 = publisher.reasoning_fragments[j].ordinal;
+            publisher.reasoning_fragments[j].pending = se_s("");
+            se_reasoning_delta(host, &publisher.producer,
+                publisher.session_id,
+                publisher.assistant_message_id, ordinal, delta);
+        };
+        j = j + 1;
+    }
+}
+
+fn se_concat_values(values: &Vec<Str>) -> Str {
+    let out: Str = se_s("");
+    let i: i64 = 0;
+    while i < len(values) {
+        out = str_cat(out, values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn se_turn_flush_fragments(
+    host: &SeHost, publisher: &SeTurnPublisher
+) -> void {
+    se_turn_flush_pending(host, publisher);
+    // Hashtbl.fold order in the original is unspecified;
+    // the port ends fragments in insertion order (the
+    // differential scripts at most one open fragment per
+    // kind at a flush, and GAPS records the choice).
+    while len(publisher.text_fragments) > 0 {
+        let fragment: SeFragment = publisher.text_fragments[0];
+        let rest: Vec<SeFragment> = Vec::new();
+        let i: i64 = 1;
+        while i < len(publisher.text_fragments) {
+            rest.push(publisher.text_fragments[i]);
+            i = i + 1;
+        }
+        publisher.text_fragments = rest;
+        let native_opt: Option<JsonT> = se_json_of_native(&fragment.native);
+        se_text_ended(host, &publisher.producer,
+            publisher.session_id, publisher.assistant_message_id,
+            fragment.ordinal, se_concat_values(&fragment.values),
+            &native_opt);
+    }
+    while len(publisher.reasoning_fragments) > 0 {
+        let fragment: SeFragment = publisher.reasoning_fragments[0];
+        let rest: Vec<SeFragment> = Vec::new();
+        let i: i64 = 1;
+        while i < len(publisher.reasoning_fragments) {
+            rest.push(publisher.reasoning_fragments[i]);
+            i = i + 1;
+        }
+        publisher.reasoning_fragments = rest;
+        let native_opt: Option<JsonT> = se_json_of_native(&fragment.native);
+        se_reasoning_ended(host, &publisher.producer,
+            publisher.session_id, publisher.assistant_message_id,
+            fragment.ordinal, se_concat_values(&fragment.values),
+            &native_opt);
+    }
+    let i: i64 = 0;
+    while i < len(publisher.tools) {
+        if publisher.tools[i].input_open {
+            publisher.tools[i].input_open = false;
+            se_tool_input_ended(host, &publisher.producer,
+                publisher.session_id, publisher.assistant_message_id,
+                publisher.tools[i].id,
+                se_concat_values(&publisher.tools[i].input_text));
+        };
+        i = i + 1;
+    }
+}
+
+// SessionUsage.record over the real session_usage crate.
+fn se_turn_recorded(
+    publisher: &SeTurnPublisher,
+    has_usage: bool,
+    usage: &SeTurnUsage
+) -> Recorded {
+    let effective: SeTurnUsage = if has_usage {
+        SeTurnUsage {
+            has_context: usage.has_context,
+            context_bits: usage.context_bits,
+            has_input: usage.has_input, input_bits: usage.input_bits,
+            has_output: usage.has_output, output_bits: usage.output_bits,
+            has_non_cached: usage.has_non_cached,
+            non_cached_bits: usage.non_cached_bits,
+            has_cache_read: usage.has_cache_read,
+            cache_read_bits: usage.cache_read_bits,
+            has_cache_write: usage.has_cache_write,
+            cache_write_bits: usage.cache_write_bits,
+            has_reasoning: usage.has_reasoning,
+            reasoning_bits: usage.reasoning_bits,
+            has_total: usage.has_total, total_bits: usage.total_bits,
+            has_cost: usage.has_cost, cost_bits: usage.cost_bits,
+            has_cost_source: usage.has_cost_source,
+            cost_source: usage.cost_source
+        }
+    } else {
+        se_turn_usage_empty()
+    };
+    let native: Vec<NativePair> = Vec::new();
+    let record_input: Usage = Usage {
+        non_cached_input_tokens: if effective.has_non_cached {
+            Some(effective.non_cached_bits)
+        } else { None },
+        cache_read_input_tokens: if effective.has_cache_read {
+            Some(effective.cache_read_bits)
+        } else { None },
+        cache_write_input_tokens: if effective.has_cache_write {
+            Some(effective.cache_write_bits)
+        } else { None },
+        output_tokens: if effective.has_output {
+            Some(effective.output_bits)
+        } else { None },
+        reasoning_tokens: if effective.has_reasoning {
+            Some(effective.reasoning_bits)
+        } else { None },
+        context_tokens: if effective.has_context {
+            Some(effective.context_bits)
+        } else { None },
+        cost_usd: if effective.has_cost {
+            Some(effective.cost_bits)
+        } else { None },
+        cost_source: if effective.has_cost_source {
+            Some(effective.cost_source)
+        } else { None },
+        native: native
+    };
+    return usage_record(record_input, publisher.costs);
+}
+
+fn se_turn_tokens_json_of(recorded: &Recorded) -> JsonT {
+    let tokens: SeTokens = SeTokens {
+        input: recorded.tokens.input,
+        output: recorded.tokens.output,
+        reasoning: recorded.tokens.reasoning,
+        cache_read: recorded.tokens.cache_read,
+        cache_write: recorded.tokens.cache_write
+    };
+    return se_parse_json_or_null(se_tokens_json_text(&tokens));
+}
+
+struct SeEndSnapshot {
+    has_snapshot: bool,
+    snapshot: Str,
+    has_files: bool,
+    files: Vec<Str>,
+}
+
+fn se_turn_end_snapshot(
+    host: &SeHost, publisher: &SeTurnPublisher
+) -> SeEndSnapshot {
+    se_turn_join_start_snapshot(publisher);
+    let has_snapshot: bool = false;
+    let snapshot: Str = se_s("");
+    if publisher.has_capture {
+        let outcome: SeCaptureOutcome = se_turn_capture(host, publisher);
+        has_snapshot = outcome.kind == 1;
+        snapshot = outcome.value;
+    };
+    let has_files: bool = false;
+    let files: Vec<Str> = Vec::new();
+    if publisher.has_start_snapshot && has_snapshot
+        && publisher.has_snapshot_files {
+        if se_eq(publisher.start_snapshot, snapshot) {
+            has_files = true;
+        } else {
+            let outcome: SeFilesOutcome = SeFilesOutcome {
+                kind: 0, files: Vec::new()
+            };
+            if publisher.files_idx < len(publisher.files_outcomes) {
+                outcome = publisher.files_outcomes[publisher.files_idx];
+                publisher.files_idx = publisher.files_idx + 1;
+            };
+            let shown: Str = se_s("none");
+            if outcome.kind == 1 {
+                shown = se_join_strs(se_s(","), &outcome.files);
+            } else if outcome.kind == 2 {
+                shown = se_s("raise");
+            };
+            se_log(host, se_cat5(
+                se_s("snapshot_files from="), publisher.start_snapshot,
+                se_s(" to="), snapshot,
+                str_cat(se_s(" -> "), shown)
+            ));
+            if outcome.kind == 1 {
+                has_files = true;
+                files = outcome.files;
+            };
+        };
+    };
+    return SeEndSnapshot {
+        has_snapshot: has_snapshot, snapshot: snapshot,
+        has_files: has_files, files: files
+    };
+}
+
+fn se_turn_publish_step_terminal(
+    host: &SeHost, publisher: &SeTurnPublisher
+) -> void {
+    if publisher.has_failure {
+        let error: SeError = publisher.failure;
+        let pending: SePendingFinish = publisher.pending_finish;
+        publisher.has_failure = false;
+        publisher.pending_finish.has = false;
+        se_turn_start_assistant(host, publisher);
+        let end: SeEndSnapshot = se_turn_end_snapshot(host, publisher);
+        let has_finish: bool = false;
+        let finish: Str = se_s("");
+        let has_raw: bool = false;
+        let raw: Str = se_s("");
+        let native: Option<JsonT> = None;
+        let has_cost: bool = false;
+        let cost: f64 = 0.0;
+        let tokens: Option<JsonT> = None;
+        if pending.has {
+            let recorded: Recorded = se_turn_recorded(
+                publisher, pending.has_usage, &pending.usage
+            );
+            if pending.finish.reason == 3 {
+                has_finish = true;
+                finish = se_s("content-filter");
+            };
+            has_raw = pending.finish.has_raw;
+            raw = pending.finish.raw;
+            native = se_json_of_native(&pending.native);
+            has_cost = true;
+            cost = f64_from_bits(recorded.cost);
+            tokens = Some(se_turn_tokens_json_of(&recorded));
+        };
+        se_step_failed(host, &publisher.producer,
+            publisher.session_id, publisher.assistant_message_id, &error,
+            has_finish, finish, has_raw, raw, &native,
+            has_cost, cost, &tokens,
+            end.has_snapshot, end.snapshot,
+            end.has_files, &end.files);
+    } else if publisher.pending_finish.has {
+        let pending: SePendingFinish = publisher.pending_finish;
+        publisher.pending_finish.has = false;
+        se_turn_start_assistant(host, publisher);
+        let end: SeEndSnapshot = se_turn_end_snapshot(host, publisher);
+        let recorded: Recorded = se_turn_recorded(
+            publisher, pending.has_usage, &pending.usage
+        );
+        let native_opt: Option<JsonT> = se_json_of_native(&pending.native);
+        let tokens_json: JsonT = se_turn_tokens_json_of(&recorded);
+        se_step_ended(host, &publisher.producer,
+            publisher.session_id, publisher.assistant_message_id,
+            se_finish_reason_string(pending.finish.reason),
+            pending.finish.has_raw, pending.finish.raw,
+            &native_opt,
+            f64_from_bits(recorded.cost),
+            &tokens_json,
+            end.has_snapshot, end.snapshot,
+            end.has_files, &end.files);
+    };
+}
+
+fn se_find_tool(publisher: &SeTurnPublisher, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(publisher.tools) {
+        if se_eq(publisher.tools[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn se_turn_fail_tool(
+    host: &SeHost, publisher: &SeTurnPublisher,
+    id: Str, error: &SeError,
+    has_metadata: bool, metadata: &Vec<JsonField>
+) -> void {
+    let idx: i64 = se_find_tool(publisher, id);
+    if idx < 0 { return; };
+    if publisher.tools[idx].settled { return; };
+    publisher.tools[idx].settled = true;
+    let has_merged: bool = false;
+    let merged: Vec<JsonField> = Vec::new();
+    if !publisher.tools[idx].has_progress && has_metadata {
+        has_merged = true;
+        merged = metadata;
+    } else if publisher.tools[idx].has_progress && !has_metadata {
+        has_merged = true;
+        merged = publisher.tools[idx].progress;
+    } else if publisher.tools[idx].has_progress && has_metadata {
+        has_merged = true;
+        let progress: Vec<JsonField> = publisher.tools[idx].progress;
+        let i: i64 = 0;
+        while i < len(progress) {
+            let in_own: bool = false;
+            let j: i64 = 0;
+            while j < len(metadata) {
+                if se_eq(metadata[j].key, progress[i].key) {
+                    in_own = true;
+                };
+                j = j + 1;
+            }
+            if !in_own {
+                merged.push(progress[i]);
+            };
+            i = i + 1;
+        }
+        let k: i64 = 0;
+        while k < len(metadata) {
+            merged.push(metadata[k]);
+            k = k + 1;
+        }
+    };
+    let metadata_json: Option<JsonT> = None;
+    if has_merged {
+        metadata_json = Some(se_msg_obj_json(merged));
+    };
+    let no_content: Vec<JsonT> = Vec::new();
+    let no_native: Option<JsonT> = None;
+    se_tool_failed(host, &publisher.producer,
+        publisher.session_id, publisher.assistant_message_id, id,
+        error, false, &no_content, &metadata_json,
+        publisher.tools[idx].provider_executed, &no_native);
+}
+
+// reason: 0 malformed, 1 length, 2 incomplete.
+fn se_turn_input_failure(raw: Str, reason: i64) -> SeError {
+    let type_: Str = se_s("");
+    let message: Str = se_s("");
+    if reason == 0 {
+        type_ = se_s("tool.input-json");
+        message = se_s("The tool input could not be parsed as JSON, so the call was not executed. Reissue the call with valid JSON arguments.");
+    } else if reason == 1 {
+        type_ = se_s("tool.input-incomplete");
+        message = se_s("The tool call was not executed because the output token limit (stop reason: length) was reached before you could complete the arguments. Break large payloads into smaller tool calls and reissue the call with complete arguments.");
+    } else {
+        type_ = se_s("tool.input-incomplete");
+        message = se_s("Tool call arguments were not completed and were not executed. Reissue the call with complete arguments.");
+    };
+    if se_len(raw) > 0 {
+        let excerpt: Str = if se_len(raw) > 2048 {
+            se_sub(raw, 0, 2048)
+        } else {
+            raw
+        };
+        message = se_cat5(
+            message, se_s("\n\nInput excerpt (first "),
+            se_i64_str(se_len(excerpt)),
+            se_cat3(se_s(" of "), se_i64_str(se_len(raw)),
+                se_s(" characters):\n")),
+            str_cat(excerpt,
+                if se_len(raw) > se_len(excerpt) {
+                    se_s("\n[truncated]")
+                } else {
+                    se_s("")
+                })
+        );
+    };
+    return se_error(type_, message);
+}
+
+// Returns tool index or -1.
+fn se_turn_start_tool_input(
+    host: &SeHost, publisher: &SeTurnPublisher,
+    id: Str, name: Str, provider_executed: bool
+) -> i64 {
+    let idx: i64 = se_find_tool(publisher, id);
+    if idx >= 0 {
+        if se_eq(publisher.tools[idx].name, name) { return idx; };
+        return -1;
+    };
+    se_turn_start_assistant(host, publisher);
+    publisher.tools.push(SeTurnTool {
+        id: id, name: name,
+        called: false, settled: false,
+        provider_executed: provider_executed,
+        has_progress: false, progress: Vec::new(),
+        input_text: Vec::new(), input_open: true,
+        received: false,
+        has_malformed: false, malformed_raw: se_s("")
+    });
+    se_turn_flush_pending(host, publisher);
+    se_tool_input_started(host, &publisher.producer,
+        publisher.session_id, publisher.assistant_message_id, id, name);
+    return len(publisher.tools) - 1;
+}
+
+fn se_turn_end_tool_input(
+    host: &SeHost, publisher: &SeTurnPublisher,
+    id: Str, has_value: bool, value: Str
+) -> void {
+    let idx: i64 = se_find_tool(publisher, id);
+    if idx < 0 { return; };
+    if !publisher.tools[idx].input_open { return; };
+    publisher.tools[idx].input_open = false;
+    let text: Str = if has_value {
+        value
+    } else {
+        se_concat_values(&publisher.tools[idx].input_text)
+    };
+    se_tool_input_ended(host, &publisher.producer,
+        publisher.session_id, publisher.assistant_message_id, id, text);
+}
+
+// One 100ms delta-timer wakeup (the timer thread itself is
+// host-modeled; see header).
+fn se_turn_timer_tick(
+    host: &SeHost, publisher: &SeTurnPublisher
+) -> void {
+    if !publisher.closed {
+        se_turn_flush_pending(host, publisher);
+    };
+}
+
+fn se_turn_begin(
+    host: &SeHost, publisher: &SeTurnPublisher, inbox_ids: &Vec<Str>
+) -> void {
+    se_execution_started(host, &publisher.producer, publisher.session_id);
+    se_status_busy(host, &publisher.producer, publisher.session_id);
+    let i: i64 = 0;
+    while i < len(inbox_ids) {
+        se_inbox_delivered(host, &publisher.producer,
+            publisher.session_id, inbox_ids[i]);
+        i = i + 1;
+    }
+    se_turn_fork_start_snapshot(host, publisher);
+    // turn_arm_delta_timer: modeled by se_turn_timer_tick.
+}
+
+fn se_turn_inbox_delivered(
+    host: &SeHost, publisher: &SeTurnPublisher, inbox_ids: &Vec<Str>
+) -> void {
+    let i: i64 = 0;
+    while i < len(inbox_ids) {
+        se_inbox_delivered(host, &publisher.producer,
+            publisher.session_id, inbox_ids[i]);
+        i = i + 1;
+    }
+}
+
+fn se_turn_rotate_assistant(
+    host: &SeHost, publisher: &SeTurnPublisher
+) -> void {
+    publisher.assistant_message_id = se_host_create_id(host);
+    publisher.step_started = false;
+    publisher.first_token = false;
+    publisher.streamed = false;
+    publisher.started_at = se_host_now(host);
+    publisher.next_text_ordinal = 0;
+    publisher.next_reasoning_ordinal = 0;
+    let empty: Vec<SeTurnTool> = Vec::new();
+    publisher.tools = empty;
+    se_turn_fork_start_snapshot(host, publisher);
+}
+
+fn se_turn_retry_scheduled(
+    host: &SeHost, publisher: &SeTurnPublisher,
+    attempt: i64, delay_ms: i64, error: &SeError, fresh_assistant: bool
+) -> void {
+    let assistant_message_id: Str = publisher.assistant_message_id;
+    if fresh_assistant {
+        se_turn_flush_fragments(host, publisher);
+        if !publisher.has_failure {
+            publisher.has_failure = true;
+            publisher.failure = SeError {
+                type_: error.type_, message: error.message,
+                has_status: error.has_status, status: error.status,
+                has_retry: error.has_retry,
+                retry_after_ms: error.retry_after_ms
+            };
+        };
+        se_turn_publish_step_terminal(host, publisher);
+    } else {
+        se_turn_start_assistant(host, publisher);
+    };
+    se_retry_scheduled(host, &publisher.producer, publisher.session_id,
+        assistant_message_id, attempt,
+        se_host_now(host) + delay_ms, error);
+    if fresh_assistant {
+        se_turn_rotate_assistant(host, publisher);
+    };
+}
+
+fn se_turn_step_start(
+    host: &SeHost, publisher: &SeTurnPublisher, index: i64
+) -> void {
+    if index > 1 && publisher.step_started {
+        se_turn_flush_fragments(host, publisher);
+        let malformed_ids: Vec<Str> = Vec::new();
+        let malformed_raws: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(publisher.tools) {
+            if publisher.tools[i].has_malformed
+                && !publisher.tools[i].settled {
+                malformed_ids.push(publisher.tools[i].id);
+                malformed_raws.push(publisher.tools[i].malformed_raw);
+            };
+            i = i + 1;
+        }
+        let j: i64 = 0;
+        while j < len(malformed_ids) {
+            let error: SeError = se_turn_input_failure(
+                malformed_raws[j], 0
+            );
+            let no_metadata: Vec<JsonField> = Vec::new();
+            se_turn_fail_tool(host, publisher, malformed_ids[j],
+                &error, false, &no_metadata);
+            j = j + 1;
+        }
+        se_turn_publish_step_terminal(host, publisher);
+        se_turn_rotate_assistant(host, publisher);
+    };
+}
+
+// kind: 0 step_start, 1 text_start, 2 text_delta, 3 text_end,
+// 4 reasoning_start, 5 reasoning_delta, 6 reasoning_end,
+// 7 tool_input_start, 8 tool_input_delta, 9 tool_input_end,
+// 10 tool_input_error, 11 tool_call, 12 tool_result,
+// 13 tool_progress, 14 step_finish, 15 finish, 16 compaction,
+// 17 raw.
+struct SeTurnEvent {
+    kind: i64,
+    index: i64,
+    id: Str,
+    name: Str,
+    text: Str,
+    has_text: bool,
+    native: SeNative,
+    provider_executed: i64, // -1 none, 0 false, 1 true
+    raw: Str,
+    input: Json,
+    result: Json,
+    has_metadata: bool,
+    metadata: Vec<JsonField>,
+    finish: SeFinish,
+    has_usage: bool,
+    usage: SeTurnUsage,
+}
+
+fn se_turn_event(kind: i64) -> SeTurnEvent {
+    return SeTurnEvent {
+        kind: kind, index: 0,
+        id: se_s(""), name: se_s(""),
+        text: se_s(""), has_text: false,
+        native: se_native_none(),
+        provider_executed: -1,
+        raw: se_s(""),
+        input: Json::Null, result: Json::Null,
+        has_metadata: false, metadata: Vec::new(),
+        finish: SeFinish {
+            reason: 0, has_detail: false, detail: se_s(""),
+            has_raw: false, raw: se_s("")
+        },
+        has_usage: false, usage: se_turn_usage_empty()
+    };
+}
+
+fn se_find_fragment(fragments: &Vec<SeFragment>, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fragments) {
+        if se_eq(fragments[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn se_remove_fragment(
+    publisher: &SeTurnPublisher, is_text: bool, idx: i64
+) -> void {
+    let rest: Vec<SeFragment> = Vec::new();
+    let source: Vec<SeFragment> = if is_text {
+        publisher.text_fragments
+    } else {
+        publisher.reasoning_fragments
+    };
+    let i: i64 = 0;
+    while i < len(source) {
+        if i != idx {
+            rest.push(source[i]);
+        };
+        i = i + 1;
+    }
+    if is_text {
+        publisher.text_fragments = rest;
+    } else {
+        publisher.reasoning_fragments = rest;
+    };
+}
+
+fn se_turn_event_fragment_start(
+    host: &SeHost, publisher: &SeTurnPublisher, event: &SeTurnEvent
+) -> void {
+    if event.kind == 1 || event.kind == 4 {
+        let is_text: bool = event.kind == 1;
+        se_turn_first_token(host, publisher);
+        let fragments: Vec<SeFragment> = if is_text {
+            publisher.text_fragments
+        } else {
+            publisher.reasoning_fragments
+        };
+        if se_find_fragment(&fragments, event.id) < 0 {
+            let ordinal: i64 = if is_text {
+                publisher.next_text_ordinal
+            } else {
+                publisher.next_reasoning_ordinal
+            };
+            if is_text {
+                publisher.next_text_ordinal = ordinal + 1;
+                publisher.text_fragments.push(SeFragment {
+                    id: event.id, ordinal: ordinal,
+                    values: Vec::new(), pending: se_s(""),
+                    native: se_native_clone(&event.native)
+                });
+            } else {
+                publisher.next_reasoning_ordinal = ordinal + 1;
+                publisher.reasoning_fragments.push(SeFragment {
+                    id: event.id, ordinal: ordinal,
+                    values: Vec::new(), pending: se_s(""),
+                    native: se_native_clone(&event.native)
+                });
+            };
+            se_turn_flush_pending(host, publisher);
+            se_turn_start_assistant(host, publisher);
+            if is_text {
+                se_text_started(host, &publisher.producer,
+                    publisher.session_id,
+                    publisher.assistant_message_id, ordinal);
+            } else {
+                let native_opt: Option<JsonT> =
+                    se_json_of_native(&event.native);
+                se_reasoning_started(host, &publisher.producer,
+                    publisher.session_id,
+                    publisher.assistant_message_id, ordinal,
+                    &native_opt);
+            };
+        };
+        return;
+    };
+}
+
+fn se_turn_event_fragment_delta(
+    host: &SeHost, publisher: &SeTurnPublisher, event: &SeTurnEvent
+) -> void {
+    if event.kind == 2 || event.kind == 5 {
+        let is_text: bool = event.kind == 2;
+        let idx: i64 = if is_text {
+            se_find_fragment(&publisher.text_fragments, event.id)
+        } else {
+            se_find_fragment(&publisher.reasoning_fragments, event.id)
+        };
+        if idx >= 0 {
+            if is_text {
+                publisher.text_fragments[idx].values.push(event.text);
+                publisher.text_fragments[idx].pending = str_cat(
+                    publisher.text_fragments[idx].pending, event.text
+                );
+                publisher.text_fragments[idx].native = se_merge_native(
+                    &publisher.text_fragments[idx].native, &event.native
+                );
+            } else {
+                publisher.reasoning_fragments[idx].values.push(event.text);
+                publisher.reasoning_fragments[idx].pending = str_cat(
+                    publisher.reasoning_fragments[idx].pending, event.text
+                );
+                publisher.reasoning_fragments[idx].native =
+                    se_merge_native(
+                        &publisher.reasoning_fragments[idx].native,
+                        &event.native
+                    );
+            };
+        };
+        return;
+    };
+}
+
+fn se_turn_event_fragment_end(
+    host: &SeHost, publisher: &SeTurnPublisher, event: &SeTurnEvent
+) -> void {
+    if event.kind == 3 || event.kind == 6 {
+        let is_text: bool = event.kind == 3;
+        let idx: i64 = if is_text {
+            se_find_fragment(&publisher.text_fragments, event.id)
+        } else {
+            se_find_fragment(&publisher.reasoning_fragments, event.id)
+        };
+        if idx >= 0 {
+            se_turn_flush_pending(host, publisher);
+            let fragment: SeFragment = if is_text {
+                publisher.text_fragments[idx]
+            } else {
+                publisher.reasoning_fragments[idx]
+            };
+            se_remove_fragment(publisher, is_text, idx);
+            let text: Str = if event.has_text {
+                event.text
+            } else {
+                se_concat_values(&fragment.values)
+            };
+            let native: SeNative = se_merge_native(
+                &fragment.native, &event.native
+            );
+            let native_opt: Option<JsonT> = se_json_of_native(&native);
+            if is_text {
+                se_text_ended(host, &publisher.producer,
+                    publisher.session_id,
+                    publisher.assistant_message_id,
+                    fragment.ordinal, text, &native_opt);
+            } else {
+                se_reasoning_ended(host, &publisher.producer,
+                    publisher.session_id,
+                    publisher.assistant_message_id,
+                    fragment.ordinal, text, &native_opt);
+            };
+        };
+        return;
+    };
+}
+
+fn se_turn_event_tool_input(
+    host: &SeHost, publisher: &SeTurnPublisher, event: &SeTurnEvent
+) -> void {
+    if event.kind == 7 {
+        se_turn_first_token(host, publisher);
+        se_turn_start_tool_input(host, publisher, event.id, event.name,
+            event.provider_executed == 1);
+        return;
+    };
+    if event.kind == 8 {
+        let idx: i64 = se_find_tool(publisher, event.id);
+        if idx >= 0
+            && se_eq(publisher.tools[idx].name, event.name)
+            && publisher.tools[idx].input_open {
+            publisher.tools[idx].received = true;
+            publisher.tools[idx].input_text.push(event.text);
+            se_tool_input_delta(host, &publisher.producer,
+                publisher.session_id, publisher.assistant_message_id,
+                event.id, event.text);
+        };
+        return;
+    };
+    if event.kind == 9 {
+        se_turn_end_tool_input(host, publisher, event.id, false, se_s(""));
+        return;
+    };
+    if event.kind == 10 {
+        se_turn_first_token(host, publisher);
+        let idx: i64 = se_turn_start_tool_input(
+            host, publisher, event.id, event.name, false
+        );
+        if idx >= 0
+            && !publisher.tools[idx].called
+            && !publisher.tools[idx].settled {
+            if publisher.tools[idx].input_open {
+                se_turn_end_tool_input(host, publisher, event.id,
+                    true, event.raw);
+            };
+            publisher.tools[idx].has_malformed = true;
+            publisher.tools[idx].malformed_raw = event.raw;
+        };
+        return;
+    };
+}
+
+fn se_turn_event_tool_called(
+    host: &SeHost, publisher: &SeTurnPublisher, event: &SeTurnEvent
+) -> void {
+    if event.kind == 11 {
+        se_turn_first_token(host, publisher);
+        let idx: i64 = se_turn_start_tool_input(
+            host, publisher, event.id, event.name,
+            event.provider_executed == 1
+        );
+        if idx >= 0
+            && se_eq(publisher.tools[idx].name, event.name)
+            && !publisher.tools[idx].called {
+            if publisher.tools[idx].input_open {
+                se_turn_end_tool_input(host, publisher, event.id,
+                    false, se_s(""));
+            };
+            publisher.tools[idx].called = true;
+            publisher.tools[idx].provider_executed =
+                event.provider_executed == 1;
+            let input: JsonT = if se_msg_is_object(&event.input) {
+                se_parse_json_or_null(se_message_json_text(&event.input))
+            } else {
+                let fields: Vec<SePair> = Vec::new();
+                fields.push(se_pair(
+                    se_s("value"), se_message_json_text(&event.input)
+                ));
+                se_parse_json_or_null(se_fields_text(&fields))
+            };
+            let native_opt: Option<JsonT> = se_json_of_native(&event.native);
+            se_tool_called(host, &publisher.producer,
+                publisher.session_id, publisher.assistant_message_id,
+                event.id, &input,
+                publisher.tools[idx].provider_executed,
+                &native_opt);
+        };
+        return;
+    };
+    if event.kind == 13 {
+        let idx: i64 = se_find_tool(publisher, event.id);
+        if idx >= 0
+            && publisher.tools[idx].called
+            && !publisher.tools[idx].settled {
+            publisher.tools[idx].has_progress = true;
+            publisher.tools[idx].progress = se_msg_fields_clone(&event.metadata);
+            let progress_json: JsonT = se_msg_obj_json(event.metadata);
+            se_tool_progress(host, &publisher.producer,
+                publisher.session_id, publisher.assistant_message_id,
+                event.id, &progress_json);
+        };
+        return;
+    };
+}
+
+fn se_turn_tool_result_error(
+    host: &SeHost, publisher: &SeTurnPublisher, event: &SeTurnEvent,
+    idx: i64, executed: bool, fields: &Vec<JsonField>
+) -> void {
+            if !publisher.tools[idx].settled {
+                let value: Option<Json> = se_msg_find(se_s("value"), &fields);
+                let message: SeError = se_error(
+                    se_s("tool.execution"), se_s("")
+                );
+                let value_fields: SeOptMsgFields = se_msg_opt_fields(value);
+                if value_fields.has {
+                    let inner: Option<Json> = se_msg_find(
+                        se_s("error"), &value_fields.fields
+                    );
+                    let error_fields: SeOptMsgFields =
+                        se_msg_opt_fields(inner);
+                    if error_fields.has {
+                        let etype: Option<Str> = se_msg_opt_text(
+                            se_msg_find(se_s("type"), &error_fields.fields)
+                        );
+                        let emessage: Option<Str> = se_msg_opt_text(
+                            se_msg_find(
+                                se_s("message"), &error_fields.fields
+                            )
+                        );
+                        let parsed: bool = false;
+                        match etype {
+                            Some(t) => {
+                                match emessage {
+                                    Some(m) => {
+                                        message = se_error(t, m);
+                                        parsed = true;
+                                    },
+                                    None => {}
+                                };
+                            },
+                            None => {}
+                        };
+                        if !parsed {
+                            message = se_error(
+                                se_s("tool.execution"),
+                                se_message_json_text(&event.result)
+                            );
+                        };
+                    } else {
+                        match value {
+                            Some(other) => {
+                                message = se_error(
+                                    se_s("tool.execution"),
+                                    se_message_json_text(&other)
+                                );
+                            },
+                            None => {}
+                        };
+                    };
+                } else {
+                    match se_msg_opt_text(value) {
+                        Some(text) => {
+                            message = se_error(
+                                se_s("tool.execution"), text
+                            );
+                        },
+                        None => {}
+                    };
+                };
+                publisher.tools[idx].provider_executed = executed;
+                se_turn_fail_tool(host, publisher, event.id, &message,
+                    event.has_metadata, &event.metadata);
+            };
+}
+
+fn se_turn_result_content(
+    fields: &Vec<JsonField>, type_value: Option<Json>
+) -> Vec<JsonT> {
+            let value: Option<Json> = se_msg_find(se_s("value"), &fields);
+            let content: Vec<JsonT> = Vec::new();
+            let is_content: bool = match se_msg_opt_text(type_value) {
+                Some(text) => { se_eq(text, se_s("content")) },
+                None => { false }
+            };
+            let is_text: bool = match se_msg_opt_text(type_value) {
+                Some(text) => { se_eq(text, se_s("text")) },
+                None => { false }
+            };
+            let handled: bool = false;
+            if is_content {
+                let items_opt: SeOptMsgItems = se_msg_opt_items(value);
+                if items_opt.has {
+                    handled = true;
+                    let i: i64 = 0;
+                    while i < len(items_opt.items) {
+                        content.push(se_parse_json_or_null(
+                            se_message_json_text(&items_opt.items[i])
+                        ));
+                        i = i + 1;
+                    }
+                };
+            };
+            if !handled && is_text {
+                match se_msg_opt_text(value) {
+                    Some(text) => {
+                        handled = true;
+                        let part: Vec<SePair> = Vec::new();
+                        part.push(se_pair(
+                            se_s("type"), se_json_escape(se_s("text"))
+                        ));
+                        part.push(se_pair(
+                            se_s("text"), se_json_escape(text)
+                        ));
+                        content.push(se_parse_json_or_null(se_fields_text(&part)));
+                    },
+                    None => {}
+                };
+            };
+            if !handled {
+                match value {
+                    Some(other) => {
+                        let part: Vec<SePair> = Vec::new();
+                        part.push(se_pair(
+                            se_s("type"), se_json_escape(se_s("text"))
+                        ));
+                        part.push(se_pair(
+                            se_s("text"),
+                            se_json_escape(se_message_json_text(&other))
+                        ));
+                        content.push(se_parse_json_or_null(se_fields_text(&part)));
+                    },
+                    None => {}
+                };
+            };
+    return content;
+}
+
+fn se_turn_tool_result_success(
+    host: &SeHost, publisher: &SeTurnPublisher, event: &SeTurnEvent,
+    idx: i64, executed: bool, fields: &Vec<JsonField>,
+    type_value: Option<Json>
+) -> void {
+            if !publisher.tools[idx].settled {
+                publisher.tools[idx].settled = true;
+                let content: Vec<JsonT> = se_turn_result_content(fields, type_value);
+                let metadata_json: Option<JsonT> = None;
+                if event.has_metadata {
+                    metadata_json = Some(se_msg_obj_json(event.metadata));
+                };
+                let native_opt: Option<JsonT> =
+                    se_json_of_native(&event.native);
+                se_tool_success(host, &publisher.producer,
+                    publisher.session_id,
+                    publisher.assistant_message_id, event.id,
+                    &content, &metadata_json, executed, &native_opt);
+            };
+}
+
+fn se_turn_event_tool_result(
+    host: &SeHost, publisher: &SeTurnPublisher, event: &SeTurnEvent
+) -> void {
+    if event.kind == 12 {
+        let idx: i64 = se_find_tool(publisher, event.id);
+        if idx < 0 { return; };
+        if !publisher.tools[idx].called
+            || !se_eq(publisher.tools[idx].name, event.name) {
+            return;
+        };
+        let executed: bool = event.provider_executed == 1
+            || publisher.tools[idx].provider_executed;
+        let fields: Vec<JsonField> = se_msg_fields_of(&event.result);
+        let type_value: Option<Json> = se_msg_find(se_s("type"), &fields);
+        let is_error: bool = match se_msg_opt_text(type_value) {
+            Some(text) => { se_eq(text, se_s("error")) },
+            None => { false }
+        };
+        if is_error {
+            se_turn_tool_result_error(host, publisher, event,
+                idx, executed, &fields);
+        } else {
+            se_turn_tool_result_success(host, publisher, event,
+                idx, executed, &fields, type_value);
+        };
+        return;
+    };
+}
+
+fn se_turn_event_finish(
+    host: &SeHost, publisher: &SeTurnPublisher, event: &SeTurnEvent
+) -> void {
+    if event.kind == 14 || event.kind == 15 {
+        se_turn_start_assistant(host, publisher);
+        se_turn_flush_fragments(host, publisher);
+        if !publisher.pending_finish.has {
+            publisher.pending_finish = SePendingFinish {
+                has: true,
+                finish: event.finish,
+                has_usage: event.has_usage,
+                usage: event.usage,
+                native: event.native
+            };
+        };
+        if event.finish.reason == 3 {
+            publisher.has_failure = true;
+            publisher.failure = se_error(
+                se_s("provider.content-filter"),
+                if event.finish.has_detail {
+                    str_cat(
+                        se_s("Provider blocked the response: "),
+                        event.finish.detail
+                    )
+                } else {
+                    se_s("Provider blocked the response")
+                }
+            );
+        };
+        return;
+    };
+}
+
+fn se_turn_publish_event(
+    host: &SeHost, publisher: &SeTurnPublisher, event: &SeTurnEvent
+) -> void {
+    if event.kind == 0 {
+        // Step_start handled by se_turn_step_start.
+        return;
+    };
+    if event.kind == 1 || event.kind == 4 {
+        se_turn_event_fragment_start(host, publisher, event);
+    } else if event.kind == 2 || event.kind == 5 {
+        se_turn_event_fragment_delta(host, publisher, event);
+    } else if event.kind == 3 || event.kind == 6 {
+        se_turn_event_fragment_end(host, publisher, event);
+    } else if event.kind >= 7 && event.kind <= 10 {
+        se_turn_event_tool_input(host, publisher, event);
+    } else if event.kind == 11 || event.kind == 13 {
+        se_turn_event_tool_called(host, publisher, event);
+    } else if event.kind == 12 {
+        se_turn_event_tool_result(host, publisher, event);
+    } else if event.kind == 14 || event.kind == 15 {
+        se_turn_event_finish(host, publisher, event);
+    };
+    // Compaction / Raw: no publish.
+}
+
+
+// outcome: ok=true, or ok=false with error.
+fn se_turn_finish(
+    host: &SeHost, publisher: &SeTurnPublisher,
+    ok: bool, error: &SeError
+) -> void {
+    if publisher.closed { return; };
+    publisher.closed = true;
+    if publisher.step_started && !publisher.streamed {
+        publisher.streamed = true;
+        se_step_streamed(host, &publisher.producer,
+            publisher.session_id, publisher.assistant_message_id);
+    };
+    se_turn_flush_fragments(host, publisher);
+    if ok {
+        let pending_ids: Vec<Str> = Vec::new();
+        let pending_errors: Vec<SeError> = Vec::new();
+        let i: i64 = 0;
+        while i < len(publisher.tools) {
+            if !publisher.tools[i].settled {
+                if publisher.tools[i].has_malformed {
+                    pending_ids.push(publisher.tools[i].id);
+                    pending_errors.push(se_turn_input_failure(
+                        publisher.tools[i].malformed_raw, 0
+                    ));
+                } else if !publisher.tools[i].called {
+                    let raw: Str = se_concat_values(
+                        &publisher.tools[i].input_text
+                    );
+                    let reason: i64 = 2;
+                    if publisher.pending_finish.has
+                        && publisher.pending_finish.finish.reason == 1 {
+                        reason = 1;
+                    };
+                    pending_ids.push(publisher.tools[i].id);
+                    pending_errors.push(se_turn_input_failure(raw, reason));
+                };
+            };
+            i = i + 1;
+        }
+        let j: i64 = 0;
+        while j < len(pending_ids) {
+            let no_metadata: Vec<JsonField> = Vec::new();
+            se_turn_fail_tool(host, publisher, pending_ids[j],
+                &pending_errors[j], false, &no_metadata);
+            j = j + 1;
+        }
+    } else {
+        if !publisher.has_failure {
+            publisher.has_failure = true;
+            publisher.failure = SeError {
+                type_: error.type_, message: error.message,
+                has_status: error.has_status, status: error.status,
+                has_retry: error.has_retry,
+                retry_after_ms: error.retry_after_ms
+            };
+        };
+        let uncalled: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(publisher.tools) {
+            if !publisher.tools[i].settled
+                && !publisher.tools[i].called {
+                uncalled.push(publisher.tools[i].id);
+            };
+            i = i + 1;
+        }
+        let j: i64 = 0;
+        while j < len(uncalled) {
+            let no_metadata: Vec<JsonField> = Vec::new();
+            se_turn_fail_tool(host, publisher, uncalled[j],
+                error, false, &no_metadata);
+            j = j + 1;
+        }
+    };
+    se_turn_publish_step_terminal(host, publisher);
+    if ok {
+        se_execution_succeeded(host, &publisher.producer,
+            publisher.session_id);
+    } else if se_eq(error.type_, se_s("aborted")) {
+        se_execution_interrupted(host, &publisher.producer,
+            publisher.session_id, se_s("user"));
+    } else {
+        se_execution_failed(host, &publisher.producer,
+            publisher.session_id, error);
+    };
+    se_status_idle(host, &publisher.producer, publisher.session_id);
+}
+

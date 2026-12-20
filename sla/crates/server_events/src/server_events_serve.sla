@@ -1,0 +1,1190 @@
+// Serve unit (see server_events.sla).
+@import "server_events_handler.sla";
+
+// ---- serve ----
+
+struct SeConnection {
+    fd: i64,
+    sub_id: Str,
+    out: Str,
+    out_offset: i64,
+    next_heartbeat_bits: u64,
+    done_: bool,
+}
+
+fn se_queue_out(conn: &SeConnection, text: Str) -> void {
+    if conn.out_offset > 0 {
+        conn.out = str_cat(
+            se_sub(conn.out, conn.out_offset,
+                se_len(conn.out) - conn.out_offset),
+            text
+        );
+        conn.out_offset = 0;
+    } else {
+        conn.out = str_cat(conn.out, text);
+    };
+}
+
+// Unix.write outcome from the host queue.
+fn se_host_write(host: &SeHost, fd: i64, text: Str, offset: i64) -> SeIoOutcome {
+    let outcome: SeIoOutcome = SeIoOutcome { kind: 3, value: 0 };
+    if host.f[0].io_write_idx < len(host.f[0].io_writes) {
+        outcome = host.f[0].io_writes[host.f[0].io_write_idx];
+        host.f[0].io_write_idx = host.f[0].io_write_idx + 1;
+    };
+    return outcome;
+}
+
+fn se_flush(host: &SeHost, conn: &SeConnection) -> void {
+    let remaining: i64 = se_len(conn.out) - conn.out_offset;
+    if remaining > 0 {
+        let outcome: SeIoOutcome = se_host_write(
+            host, conn.fd, conn.out, conn.out_offset
+        );
+        if outcome.kind == 0 {
+            let written: i64 = outcome.value;
+            if written > remaining { written = remaining; };
+            conn.out_offset = conn.out_offset + written;
+        } else if outcome.kind == 1 || outcome.kind == 2 {
+            // EAGAIN / EWOULDBLOCK: keep buffering.
+        } else {
+            conn.done_ = true;
+        };
+    };
+}
+
+fn se_chunk_frame(text: Str) -> Str {
+    // Printf "%x\r\n%s\r\n" (String.length text) text.
+    let n: i64 = se_len(text);
+    let hex: Str = se_s("");
+    if n == 0 {
+        hex = se_s("0");
+    } else {
+        let digits: Vec<u8> = Vec::new();
+        let v: i64 = n;
+        while v > 0 {
+            let d: i64 = v % 16;
+            digits.push((if d < 10 { 48 + d } else { 87 + d }) as u8);
+            v = v / 16;
+        }
+        let i: i64 = len(digits) - 1;
+        while i >= 0 {
+            hex = str_cat(hex, se_byte_str(digits[i] as i64));
+            i = i - 1;
+        }
+    };
+    return se_cat4(hex, se_s("\r\n"), text, se_s("\r\n"));
+}
+
+fn se_host_sse_poll(host: &SeHost, sub_id: Str) -> SePollOutcome {
+    let outcome: SePollOutcome = SePollOutcome {
+        kind: 0, text: se_s("")
+    };
+    if host.e[0].sse_poll_idx < len(host.e[0].sse_polls) {
+        outcome = host.e[0].sse_polls[host.e[0].sse_poll_idx];
+        host.e[0].sse_poll_idx = host.e[0].sse_poll_idx + 1;
+    };
+    let shown: Str = se_s("none");
+    if outcome.kind == 1 {
+        shown = str_cat(se_s("ok:"), se_esc(outcome.text));
+    } else if outcome.kind == 2 {
+        shown = se_s("error");
+    };
+    se_log(host, se_cat4(
+        se_s("sse.poll "), sub_id, se_s(" -> "), shown
+    ));
+    return outcome;
+}
+
+fn se_pump(host: &SeHost, conn: &SeConnection) -> void {
+    let going: bool = true;
+    while going {
+        let outcome: SePollOutcome = se_host_sse_poll(host, conn.sub_id);
+        if outcome.kind == 1 {
+            se_queue_out(conn, se_chunk_frame(outcome.text));
+        } else if outcome.kind == 2 {
+            conn.done_ = true;
+            going = false;
+        } else {
+            going = false;
+        };
+    }
+}
+
+fn se_client_gone_fd(host: &SeHost, fd: i64) -> bool {
+    let outcome: SeIoOutcome = SeIoOutcome { kind: 3, value: 0 };
+    if host.f[0].io_recv_idx < len(host.f[0].io_recvs) {
+        outcome = host.f[0].io_recvs[host.f[0].io_recv_idx];
+        host.f[0].io_recv_idx = host.f[0].io_recv_idx + 1;
+    };
+    if outcome.kind == 0 {
+        return outcome.value == 0;
+    };
+    if outcome.kind == 1 || outcome.kind == 2 {
+        return false;
+    };
+    return true;
+}
+
+struct SeLogConnection {
+    fd: i64,
+    session_id: Str,
+    cursor: i64,
+    out: Str,
+    out_offset: i64,
+    done_: bool,
+}
+
+fn se_log_queue(conn: &SeLogConnection, text: Str) -> void {
+    if conn.out_offset > 0 {
+        conn.out = str_cat(
+            se_sub(conn.out, conn.out_offset,
+                se_len(conn.out) - conn.out_offset),
+            text
+        );
+        conn.out_offset = 0;
+    } else {
+        conn.out = str_cat(conn.out, text);
+    };
+}
+
+fn se_log_flush(host: &SeHost, conn: &SeLogConnection) -> void {
+    let remaining: i64 = se_len(conn.out) - conn.out_offset;
+    if remaining > 0 {
+        let outcome: SeIoOutcome = se_host_write(
+            host, conn.fd, conn.out, conn.out_offset
+        );
+        if outcome.kind == 0 {
+            let written: i64 = outcome.value;
+            if written > remaining { written = remaining; };
+            conn.out_offset = conn.out_offset + written;
+        } else if outcome.kind == 1 || outcome.kind == 2 {
+        } else {
+            conn.done_ = true;
+        };
+    };
+}
+
+// Server_gap.db_of (scripted): returns db id or "".
+fn se_host_gap_db(host: &SeHost) -> Str {
+    let result: Str = se_s("");
+    if host.a[0].bools[4].idx < len(host.a[0].bools[4].vals) {
+        if host.a[0].bools[4].vals[host.a[0].bools[4].idx] {
+            result = host.a[0].strs[10].vals[host.a[0].bools[4].idx];
+        };
+        host.a[0].bools[4].idx = host.a[0].bools[4].idx + 1;
+    };
+    se_log(host, str_cat(
+        se_s("gap.db_of gap0 -> "),
+        if se_len(result) > 0 { result } else { se_s("none") }
+    ));
+    return result;
+}
+
+fn se_host_sqlite_read(
+    host: &SeHost, db_id: Str, aggregate_id: Str, after: i64
+) -> Vec<SeDurableEvent> {
+    let page: Vec<SeDurableEvent> = Vec::new();
+    if host.f[0].sqlite_read_idx < len(host.f[0].sqlite_reads) {
+        page = host.f[0].sqlite_reads[host.f[0].sqlite_read_idx].events;
+        host.f[0].sqlite_read_idx = host.f[0].sqlite_read_idx + 1;
+    };
+    se_log(host, se_cat5(
+        se_s("sqlite.event_log_read "), db_id,
+        se_s(" aggregate="), aggregate_id,
+        se_cat5(
+            se_s(" after="), se_i64_str(after),
+            se_s(" limit=512 -> "), se_i64_str(len(page)), se_s("")
+        )
+    ));
+    return page;
+}
+
+fn se_host_log_frame(
+    host: &SeHost, session_id: Str, event: &SeDurableEvent
+) -> Str {
+    let result: Str = se_s("");
+    if host.a[0].strs[3].idx < len(host.a[0].strs[3].vals) {
+        result = host.a[0].strs[3].vals[host.a[0].strs[3].idx];
+        host.a[0].strs[3].idx = host.a[0].strs[3].idx + 1;
+    };
+    se_log(host, se_cat5(
+        se_s("handlers.session_log_frame "), session_id,
+        se_s(" seq="), se_i64_str(event.seq),
+        str_cat(se_s(" -> "), se_esc(result))
+    ));
+    return result;
+}
+
+fn se_log_poll(host: &SeHost, conn: &SeLogConnection) -> void {
+    let db_id: Str = se_host_gap_db(host);
+    if se_len(db_id) > 0 {
+        let reading: bool = true;
+        while reading {
+            let page: Vec<SeDurableEvent> = se_host_sqlite_read(
+                host, db_id, conn.session_id, conn.cursor
+            );
+            if len(page) == 0 {
+                reading = false;
+            } else {
+                let i: i64 = 0;
+                while i < len(page) {
+                    se_log_queue(conn, se_chunk_frame(
+                        se_host_log_frame(host, conn.session_id, &page[i])
+                    ));
+                    conn.cursor = page[i].seq;
+                    i = i + 1;
+                }
+                if len(page) != 512 {
+                    reading = false;
+                };
+            };
+        }
+    };
+    se_log_flush(host, conn);
+}
+
+// ---- serve_fd host face ----
+
+fn se_host_gap_automation(host: &SeHost) -> void {
+    se_log(host, se_s("gap.automation_start gap0"));
+}
+
+fn se_host_gap_poll_registries(host: &SeHost) -> void {
+    se_log(host, se_s("gap.poll_registries gap0"));
+}
+
+fn se_host_gap_drain(host: &SeHost) -> Vec<SeDrainItem> {
+    let items: Vec<SeDrainItem> = Vec::new();
+    if host.e[0].gap_drain_idx < len(host.e[0].gap_drains) {
+        items = host.e[0].gap_drains[host.e[0].gap_drain_idx].items;
+        host.e[0].gap_drain_idx = host.e[0].gap_drain_idx + 1;
+    };
+    se_log(host, str_cat(
+        se_s("gap.drain gap0 -> "), se_i64_str(len(items))
+    ));
+    return items;
+}
+
+fn se_publish_registry_events(
+    host: &SeHost, producer: &SeProducer
+) -> void {
+    se_host_gap_poll_registries(host);
+    let items: Vec<SeDrainItem> = se_host_gap_drain(host);
+    let i: i64 = 0;
+    while i < len(items) {
+        if items[i].has_id {
+            se_publish_id(host, producer, None, false, false,
+                items[i].id, items[i].type_,
+                se_json_text(&items[i].data));
+        } else {
+            se_publish_id(host, producer, None, false, false,
+                se_host_event_id(host), items[i].type_,
+                se_json_text(&items[i].data));
+        };
+        i = i + 1;
+    }
+}
+
+fn se_host_http_read(host: &SeHost) -> SeReadOutcome {
+    let outcome: SeReadOutcome = SeReadOutcome { kind: 2, text: se_s("") };
+    if host.d[0].http_read_idx < len(host.d[0].http_reads) {
+        outcome = host.d[0].http_reads[host.d[0].http_read_idx];
+        host.d[0].http_read_idx = host.d[0].http_read_idx + 1;
+    };
+    let shown: Str = se_s("eof");
+    if outcome.kind == 0 {
+        shown = str_cat(se_s("raw:"), se_esc(outcome.text));
+    } else if outcome.kind == 1 {
+        shown = se_s("header_too_large");
+    } else if outcome.kind == 3 {
+        shown = str_cat(se_s("other:"), outcome.text);
+    };
+    se_log(host, str_cat(se_s("http.read_request -> "), shown));
+    return outcome;
+}
+
+fn se_host_http_parse(host: &SeHost, raw: Str) -> SeParseOutcome {
+    let outcome: SeParseOutcome = SeParseOutcome {
+        ok: false, request: se_request(se_s(""), se_s(""), se_s("")),
+        err: se_s("unscripted")
+    };
+    if host.d[0].http_parse_idx < len(host.d[0].http_parses) {
+        outcome = host.d[0].http_parses[host.d[0].http_parse_idx];
+        host.d[0].http_parse_idx = host.d[0].http_parse_idx + 1;
+    };
+    se_log(host, se_cat4(
+        se_s("http.parse_request "), se_esc(raw), se_s(" -> "),
+        if outcome.ok {
+            se_cat3(se_s("ok "), outcome.request.method_,
+                str_cat(se_s(" "), outcome.request.path))
+        } else {
+            str_cat(se_s("error:"), outcome.err)
+        }
+    ));
+    return outcome;
+}
+
+fn se_host_http_write_all(host: &SeHost, text: Str) -> void {
+    se_log(host, str_cat(se_s("http.write_all "), se_esc(text)));
+}
+
+fn se_host_http_render(
+    host: &SeHost, keep_alive: bool, response: &SeResponse
+) -> Str {
+    let result: Str = se_s("");
+    if host.a[0].strs[5].idx < len(host.a[0].strs[5].vals) {
+        result = host.a[0].strs[5].vals[host.a[0].strs[5].idx];
+        host.a[0].strs[5].idx = host.a[0].strs[5].idx + 1;
+    };
+    se_log(host, se_cat5(
+        se_s("http.render_response status="),
+        se_i64_str(response.status),
+        se_s(" keep_alive="),
+        if keep_alive { se_s("true") } else { se_s("false") },
+        se_cat4(
+            se_s(" body="), se_esc(response.body),
+            se_s(" -> "), se_esc(result)
+        )
+    ));
+    return result;
+}
+
+fn se_host_http_keep_alive(host: &SeHost, request: &SeRequest) -> bool {
+    let result: bool = false;
+    if host.a[0].bools[1].idx < len(host.a[0].bools[1].vals) {
+        result = host.a[0].bools[1].vals[host.a[0].bools[1].idx];
+        host.a[0].bools[1].idx = host.a[0].bools[1].idx + 1;
+    };
+    se_log(host, se_cat5(
+        se_s("http.keep_alive "), request.method_, se_s(" "),
+        request.path,
+        str_cat(se_s(" -> "), if result { se_s("true") } else { se_s("false") })
+    ));
+    return result;
+}
+
+fn se_host_http_authorized(
+    host: &SeHost, has_password: bool, request: &SeRequest
+) -> bool {
+    let result: bool = false;
+    if host.a[0].bools[2].idx < len(host.a[0].bools[2].vals) {
+        result = host.a[0].bools[2].vals[host.a[0].bools[2].idx];
+        host.a[0].bools[2].idx = host.a[0].bools[2].idx + 1;
+    };
+    se_log(host, se_cat5(
+        se_s("http.authorized pw="),
+        if has_password { se_s("set") } else { se_s("-") },
+        se_cat3(se_s(" "), request.method_, se_s(" ")),
+        request.path,
+        str_cat(se_s(" -> "), if result { se_s("true") } else { se_s("false") })
+    ));
+    return result;
+}
+
+fn se_host_http_site_rejected(host: &SeHost, request: &SeRequest) -> bool {
+    let result: bool = false;
+    if host.a[0].bools[3].idx < len(host.a[0].bools[3].vals) {
+        result = host.a[0].bools[3].vals[host.a[0].bools[3].idx];
+        host.a[0].bools[3].idx = host.a[0].bools[3].idx + 1;
+    };
+    se_log(host, se_cat5(
+        se_s("http.site_rejected "), request.method_, se_s(" "),
+        request.path,
+        str_cat(se_s(" -> "), if result { se_s("true") } else { se_s("false") })
+    ));
+    return result;
+}
+
+fn se_query_param(request: &SeRequest, name: Str) -> Option<Str> {
+    return se_param_find(&request.query, name);
+}
+
+// Http_server.percent_decode (copied formula).
+fn se_percent_decode(s: Str) -> Str {
+    let out: Str = se_s("");
+    let i: i64 = 0;
+    while i < se_len(s) {
+        let c: i64 = se_byte(s, i);
+        if c == 37 && i + 2 < se_len(s) {
+            let hi: i64 = se_hex_value(se_byte(s, i + 1));
+            let lo: i64 = se_hex_value(se_byte(s, i + 2));
+            if hi >= 0 && lo >= 0 {
+                out = str_cat(out, se_byte_str(hi * 16 + lo));
+                i = i + 3;
+            } else {
+                out = str_cat(out, se_byte_str(c));
+                i = i + 1;
+            };
+        } else if c == 43 {
+            out = str_cat(out, se_s(" "));
+            i = i + 1;
+        } else {
+            out = str_cat(out, se_byte_str(c));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn se_hex_value(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return -1;
+}
+
+fn se_host_match_route(
+    host: &SeHost, method_: Str, path: Str
+) -> SeMatchOutcome {
+    let outcome: SeMatchOutcome = SeMatchOutcome {
+        has: false, route: se_route(se_s("")), params: Vec::new()
+    };
+    if host.c[0].match_idx < len(host.c[0].matches) {
+        outcome = host.c[0].matches[host.c[0].match_idx];
+        host.c[0].match_idx = host.c[0].match_idx + 1;
+    };
+    se_log(host, se_cat4(
+        se_s("protocol.match "), method_, se_s(" "), path
+    ));
+    return outcome;
+}
+
+fn se_host_gap_socket_connect(
+    host: &SeHost,
+    has_password: bool,
+    request: &SeRequest,
+    route: &SeRoute,
+    params: &Vec<SePair>
+) -> SeSocketOutcome {
+    let outcome: SeSocketOutcome = SeSocketOutcome {
+        kind: 0,
+        conn: SePty { conn_id: se_s(""), fd: 0, closed: false, wants: false },
+        response: se_response(0, se_s(""))
+    };
+    if host.f[0].gap_socket_idx < len(host.f[0].gap_sockets) {
+        outcome = host.f[0].gap_sockets[host.f[0].gap_socket_idx];
+        host.f[0].gap_socket_idx = host.f[0].gap_socket_idx + 1;
+    };
+    let shown: Str = se_s("none");
+    if outcome.kind == 1 {
+        shown = str_cat(se_s("ok:"), outcome.conn.conn_id);
+    } else if outcome.kind == 2 {
+        shown = str_cat(se_s("error:"), se_i64_str(outcome.response.status));
+    };
+    se_log(host, se_cat5(
+        se_s("gap.socket_connect gap0 pw="),
+        if has_password { se_s("set") } else { se_s("-") },
+        se_cat3(se_s(" "), request.method_, se_s(" ")),
+        request.path,
+        se_cat5(
+            se_s(" op="), route.operation,
+            se_s(" params="), se_params_text(params),
+            str_cat(se_s(" -> "), shown)
+        )
+    ));
+    return outcome;
+}
+
+fn se_host_http_date(host: &SeHost) -> Str {
+    let result: Str = se_s("Thu, 01 Jan 1970 00:00:00 GMT");
+    if host.a[0].strs[6].idx < len(host.a[0].strs[6].vals) {
+        result = host.a[0].strs[6].vals[host.a[0].strs[6].idx];
+        host.a[0].strs[6].idx = host.a[0].strs[6].idx + 1;
+    };
+    se_log(host, str_cat(se_s("http.date_now -> "), result));
+    return result;
+}
+
+fn se_host_replay(
+    host: &SeHost, session_id: Str, after: i64
+) -> SeReplay {
+    let replay: SeReplay = SeReplay {
+        events: Vec::new(), has_watermark: false, watermark: 0
+    };
+    if host.c[0].replay_idx < len(host.c[0].replays) {
+        replay = host.c[0].replays[host.c[0].replay_idx];
+        host.c[0].replay_idx = host.c[0].replay_idx + 1;
+    };
+    se_log(host, se_cat5(
+        se_s("handlers.session_log_replay "), session_id,
+        se_s(" after="), se_i64_str(after),
+        se_cat4(
+            se_s(" -> "), se_i64_str(len(replay.events)),
+            se_s(" watermark="),
+            if replay.has_watermark {
+                se_i64_str(replay.watermark)
+            } else {
+                se_s("-")
+            }
+        )
+    ));
+    return replay;
+}
+
+fn se_host_synced_frame(
+    host: &SeHost, session_id: Str,
+    has_watermark: bool, watermark: i64
+) -> Str {
+    let result: Str = se_s("");
+    if host.a[0].strs[4].idx < len(host.a[0].strs[4].vals) {
+        result = host.a[0].strs[4].vals[host.a[0].strs[4].idx];
+        host.a[0].strs[4].idx = host.a[0].strs[4].idx + 1;
+    };
+    se_log(host, se_cat5(
+        se_s("handlers.session_log_synced "), session_id,
+        se_s(" watermark="),
+        if has_watermark { se_i64_str(watermark) } else { se_s("-") },
+        str_cat(se_s(" -> "), se_esc(result))
+    ));
+    return result;
+}
+
+// Server_sse.types_of_request / invalid_types (real rules;
+// is_event_type from the protocol crate).
+fn se_types_of_request(request: &SeRequest) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(request.query) {
+        if se_eq(request.query[i].key, se_s("types")) {
+            out.push(request.query[i].value);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn se_invalid_types(types: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(types) {
+        if se_eq(types[i], se_s("server.connected"))
+            || !pt_is_event_type(types[i]) {
+            out.push(types[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn se_host_sse_invalid_response(
+    host: &SeHost, request: &SeRequest
+) -> SeResponse {
+    se_log(host, se_cat4(
+        se_s("sse.invalid_types_response "), request.method_,
+        se_s(" "), request.path
+    ));
+    if host.e[0].sse_invalid_idx < len(host.e[0].sse_invalid) {
+        let result: SeResponse = host.e[0].sse_invalid[host.e[0].sse_invalid_idx];
+        host.e[0].sse_invalid_idx = host.e[0].sse_invalid_idx + 1;
+        return result;
+    };
+    return se_response(400, se_s(""));
+}
+
+fn se_host_sse_subscribe(
+    host: &SeHost, bus_id: Str, has_types: bool, types: &Vec<Str>
+) -> Str {
+    let sub_id: Str = se_s("sub_unscripted");
+    if host.a[0].strs[7].idx < len(host.a[0].strs[7].vals) {
+        sub_id = host.a[0].strs[7].vals[host.a[0].strs[7].idx];
+        host.a[0].strs[7].idx = host.a[0].strs[7].idx + 1;
+    };
+    se_log(host, se_cat5(
+        se_s("sse.subscribe "), bus_id, se_s(" types="),
+        if has_types { se_join_strs(se_s(","), types) } else { se_s("-") },
+        str_cat(se_s(" -> "), sub_id)
+    ));
+    return sub_id;
+}
+
+fn se_host_sse_close(host: &SeHost, bus_id: Str, sub_id: Str) -> void {
+    se_log(host, se_cat4(se_s("sse.close "), bus_id, se_s(" "), sub_id));
+}
+
+fn se_host_sse_connected_frame(host: &SeHost, sub_id: Str) -> Str {
+    se_log(host, str_cat(se_s("sse.connected_frame "), sub_id));
+    if host.a[0].strs[8].idx < len(host.a[0].strs[8].vals) {
+        let result: Str = host.a[0].strs[8].vals[host.a[0].strs[8].idx];
+        host.a[0].strs[8].idx = host.a[0].strs[8].idx + 1;
+        return result;
+    };
+    return se_s("");
+}
+
+fn se_host_sse_response_head(host: &SeHost, request: &SeRequest) -> Str {
+    se_log(host, se_cat4(
+        se_s("sse.response_head_for "), request.method_,
+        se_s(" "), request.path
+    ));
+    if host.a[0].strs[9].idx < len(host.a[0].strs[9].vals) {
+        let result: Str = host.a[0].strs[9].vals[host.a[0].strs[9].idx];
+        host.a[0].strs[9].idx = host.a[0].strs[9].idx + 1;
+        return result;
+    };
+    return se_s("");
+}
+
+// Http_server.handle (scripted outcome; call-handler runs
+// se_handler with the scripted route/params).
+fn se_host_http_handle(
+    host: &SeHost, ctx: &SeCtx, producer: &SeProducer,
+    has_password: bool, request: &SeRequest
+) -> SeResponse {
+    let outcome: SeHandleOutcome = SeHandleOutcome {
+        kind: 1, route: se_route(se_s("")), params: Vec::new(),
+        response: se_response(500, se_s("unscripted"))
+    };
+    if host.d[0].http_handle_idx < len(host.d[0].http_handles) {
+        outcome = host.d[0].http_handles[host.d[0].http_handle_idx];
+        host.d[0].http_handle_idx = host.d[0].http_handle_idx + 1;
+    };
+    se_log(host, se_cat5(
+        se_s("http.handle pw="),
+        if has_password { se_s("set") } else { se_s("-") },
+        se_cat3(se_s(" "), request.method_, se_s(" ")),
+        request.path,
+        str_cat(se_s(" -> "),
+            if outcome.kind == 0 {
+                str_cat(se_s("handler:"), outcome.route.operation)
+            } else {
+                str_cat(se_s("direct:"),
+                    se_i64_str(outcome.response.status))
+            })
+    ));
+    if outcome.kind == 1 {
+        return outcome.response;
+    };
+    let answered: SeResponseOpt = se_handler(
+        host, ctx, producer, request, &outcome.route, &outcome.params
+    );
+    if answered.has {
+        return answered.response;
+    };
+    return outcome.response;
+}
+
+fn se_host_unix_close(host: &SeHost, fd: i64) -> void {
+    // Unix.close: no host log (real fd in the oracle).
+}
+
+fn se_host_unix_set_nonblock(host: &SeHost, fd: i64) -> void {
+    // Unix.set_nonblock: no host log.
+}
+
+fn se_host_time(host: &SeHost) -> f64 {
+    if host.a[0].u64s[0].idx < len(host.a[0].u64s[0].vals) {
+        let bits: u64 = host.a[0].u64s[0].vals[host.a[0].u64s[0].idx];
+        host.a[0].u64s[0].idx = host.a[0].u64s[0].idx + 1;
+        return f64_from_bits(bits);
+    };
+    return 0.0;
+}
+
+fn se_host_stopped(host: &SeHost, has_should_stop: bool) -> bool {
+    if !has_should_stop { return false; };
+    if host.a[0].bools[5].idx < len(host.a[0].bools[5].vals) {
+        let value: bool = host.a[0].bools[5].vals[host.a[0].bools[5].idx];
+        host.a[0].bools[5].idx = host.a[0].bools[5].idx + 1;
+        return value;
+    };
+    return true;
+}
+
+fn se_host_select(host: &SeHost, fds: &Vec<i64>) -> Vec<i64> {
+    let readable: Vec<i64> = Vec::new();
+    if host.f[0].select_idx < len(host.f[0].selects) {
+        readable = host.f[0].selects[host.f[0].select_idx].readable;
+        host.f[0].select_idx = host.f[0].select_idx + 1;
+    };
+    return readable;
+}
+
+fn se_host_accept(host: &SeHost) -> i64 {
+    let fd: i64 = -1;
+    if host.a[0].i64s[4].idx < len(host.a[0].i64s[4].vals) {
+        fd = host.a[0].i64s[4].vals[host.a[0].i64s[4].idx];
+        host.a[0].i64s[4].idx = host.a[0].i64s[4].idx + 1;
+    };
+    return fd;
+}
+
+fn se_fd_readable(readable: &Vec<i64>, fd: i64) -> bool {
+    let i: i64 = 0;
+    while i < len(readable) {
+        if readable[i] == fd { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+struct SeServeState {
+    connections: Vec<SeConnection>,
+    sockets: Vec<SePty>,
+    log_connections: Vec<SeLogConnection>,
+}
+
+fn se_serve_drop(
+    host: &SeHost, producer: &SeProducer,
+    state: &SeServeState, fd: i64
+) -> void {
+    let rest: Vec<SeConnection> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.connections) {
+        if state.connections[i].fd == fd {
+            se_host_sse_close(host, producer.bus_id,
+                state.connections[i].sub_id);
+            se_host_unix_close(host, fd);
+        } else {
+            rest.push(state.connections[i]);
+        };
+        i = i + 1;
+    }
+    state.connections = rest;
+}
+
+fn se_serve_drop_socket(
+    host: &SeHost, state: &SeServeState, conn_id: Str
+) -> void {
+    let rest: Vec<SePty> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.sockets) {
+        if se_eq(state.sockets[i].conn_id, conn_id) {
+            se_log(host, str_cat(se_s("pty.close "), conn_id));
+        } else {
+            rest.push(state.sockets[i]);
+        };
+        i = i + 1;
+    }
+    state.sockets = rest;
+}
+
+fn se_serve_drop_log(
+    host: &SeHost, state: &SeServeState, fd: i64
+) -> void {
+    let rest: Vec<SeLogConnection> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.log_connections) {
+        if state.log_connections[i].fd == fd {
+            se_host_unix_close(host, fd);
+        } else {
+            rest.push(state.log_connections[i]);
+        };
+        i = i + 1;
+    }
+    state.log_connections = rest;
+}
+
+// One accepted connection (thread in the original; inline
+// here). Returns true when ownership moved to the serve
+// loop lists (socket / log / event subscription).
+fn se_handle_accept(
+    host: &SeHost, ctx: &SeCtx, producer: &SeProducer,
+    has_password: bool, heartbeat: f64, client: i64,
+    state: &SeServeState
+) -> bool {
+    let owned: bool = false;
+    let looping: bool = true;
+    while looping {
+        let read: SeReadOutcome = se_host_http_read(host);
+        if read.kind == 1 {
+            let response: SeResponse = se_response(431, se_s(""));
+            se_host_http_write_all(host,
+                se_host_http_render(host, false, &response));
+            looping = false;
+        } else if read.kind != 0 {
+            looping = false;
+        } else {
+            let parsed: SeParseOutcome = se_host_http_parse(host, read.text);
+            if !parsed.ok {
+                let response: SeResponse = se_response(400, se_s(""));
+                se_host_http_write_all(host,
+                    se_host_http_render(host, false, &response));
+                looping = false;
+            } else {
+                let request: SeRequest = parsed.request;
+                let matched: SeMatchOutcome = se_host_match_route(
+                    host, request.method_, request.path
+                );
+                let is_event: bool = matched.has
+                    && se_eq(matched.route.operation,
+                        se_s("event.subscribe"));
+                let socket_outcome: SeSocketOutcome = SeSocketOutcome {
+                    kind: 0,
+                    conn: SePty {
+                        conn_id: se_s(""), fd: 0,
+                        closed: false, wants: false
+                    },
+                    response: se_response(0, se_s(""))
+                };
+                let socket_tried: bool = false;
+                if matched.has
+                    && (se_eq(matched.route.operation, se_s("pty.connect"))
+                        || se_eq(matched.route.operation,
+                            se_s("experimental.persistentPty.connect"))
+                        || se_eq(matched.route.operation,
+                            se_s("experimental.browser.tunnel"))
+                        || se_eq(matched.route.operation,
+                            se_s("experimental.mcp.client"))) {
+                    socket_tried = true;
+                    let decoded: Vec<SePair> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(matched.params) {
+                        decoded.push(SePair {
+                            key: matched.params[i].key,
+                            value: se_percent_decode(matched.params[i].value)
+                        });
+                        i = i + 1;
+                    }
+                    socket_outcome = se_host_gap_socket_connect(
+                        host, has_password, &request,
+                        &matched.route, &decoded
+                    );
+                };
+                if socket_tried && socket_outcome.kind == 1 {
+                    owned = true;
+                    state.sockets.push(socket_outcome.conn);
+                    looping = false;
+                } else if socket_tried && socket_outcome.kind == 2 {
+                    let keep_alive: bool = se_host_http_keep_alive(
+                        host, &request
+                    );
+                    se_host_http_write_all(host, se_host_http_render(
+                        host, keep_alive, &socket_outcome.response
+                    ));
+                    if !keep_alive { looping = false; };
+                } else {
+                    let log_follow: bool = false;
+                    if matched.has
+                        && se_eq(matched.route.operation,
+                            se_s("experimental.session.log"))
+                        && match se_query_param(&request, se_s("follow")) {
+                            Some(value) => { se_eq(value, se_s("true")) },
+                            None => { false }
+                        }
+                        && se_host_http_authorized(
+                            host, has_password, &request
+                        )
+                        && !se_host_http_site_rejected(host, &request) {
+                        let session_id: Str = se_percent_decode(
+                            match se_param_find(
+                                &matched.params, se_s("sessionID")
+                            ) {
+                                Some(value) => { value },
+                                None => { se_s("") }
+                            }
+                        );
+                        let found: SeSessionOpt = se_host_store_get(
+                            host, ctx, session_id
+                        );
+                        if found.has {
+                            let after: i64 = -1;
+                            match se_query_param(&request, se_s("after")) {
+                                Some(text) => {
+                                    match fe_parse_f64_bits(text) {
+                                        Some(bits) => {
+                                            if fe_is_integer(bits) {
+                                                after = fe_int_of_float(bits);
+                                            };
+                                        },
+                                        None => {}
+                                    };
+                                },
+                                None => {}
+                            };
+                            let replay: SeReplay = se_host_replay(
+                                host, session_id, after
+                            );
+                            se_host_unix_set_nonblock(host, client);
+                            let conn: SeLogConnection = SeLogConnection {
+                                fd: client,
+                                session_id: session_id,
+                                cursor: if replay.has_watermark {
+                                    replay.watermark
+                                } else {
+                                    after
+                                },
+                                out: se_s(""),
+                                out_offset: 0,
+                                done_: false
+                            };
+                            se_log_queue(&conn, se_cat5(
+                                se_s("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache, no-transform\r\ndate: "),
+                                se_host_http_date(host),
+                                se_s("\r\nconnection: keep-alive\r\ntransfer-encoding: chunked\r\n\r\n"),
+                                se_s(""), se_s("")
+                            ));
+                            let i: i64 = 0;
+                            while i < len(replay.events) {
+                                se_log_queue(&conn, se_chunk_frame(
+                                    se_host_log_frame(
+                                        host, session_id,
+                                        &replay.events[i]
+                                    )
+                                ));
+                                i = i + 1;
+                            }
+                            se_log_queue(&conn, se_chunk_frame(
+                                se_host_synced_frame(
+                                    host, session_id,
+                                    replay.has_watermark, replay.watermark
+                                )
+                            ));
+                            se_log_flush(host, &conn);
+                            state.log_connections.push(conn);
+                            log_follow = true;
+                        };
+                    };
+                    if log_follow {
+                        owned = true;
+                        looping = false;
+                    } else if is_event
+                        && se_host_http_authorized(
+                            host, has_password, &request
+                        )
+                        && !se_host_http_site_rejected(host, &request) {
+                        let types: Vec<Str> = se_types_of_request(&request);
+                        let has_types: bool = len(types) > 0;
+                        if has_types && len(se_invalid_types(&types)) > 0 {
+                            let keep_alive: bool =
+                                se_host_http_keep_alive(host, &request);
+                            let response: SeResponse =
+                                se_host_sse_invalid_response(host, &request);
+                            se_host_http_write_all(host,
+                                se_host_http_render(
+                                    host, keep_alive, &response
+                                ));
+                            if !keep_alive { looping = false; };
+                        } else {
+                            owned = true;
+                            let sub_id: Str = se_host_sse_subscribe(
+                                host, producer.bus_id, has_types, &types
+                            );
+                            se_host_unix_set_nonblock(host, client);
+                            let conn: SeConnection = SeConnection {
+                                fd: client,
+                                sub_id: sub_id,
+                                out: se_s(""),
+                                out_offset: 0,
+                                next_heartbeat_bits: f64_to_bits(
+                                    se_host_time(host) + heartbeat
+                                ),
+                                done_: false
+                            };
+                            se_queue_out(&conn,
+                                se_host_sse_response_head(host, &request));
+                            se_queue_out(&conn, se_chunk_frame(
+                                se_host_sse_connected_frame(host, sub_id)
+                            ));
+                            se_queue_out(&conn, se_chunk_frame(
+                                se_s(": heartbeat\n\n")
+                            ));
+                            state.connections.push(conn);
+                            looping = false;
+                        };
+                    } else {
+                        let keep_alive: bool = se_host_http_keep_alive(
+                            host, &request
+                        );
+                        let long_blocking: bool = matched.has
+                            && (se_eq(matched.route.operation,
+                                    se_s("session.shell"))
+                                || se_eq(matched.route.operation,
+                                    se_s("experimental.session.wait"))
+                                || se_eq(matched.route.operation,
+                                    se_s("session.generate")));
+                        let response: SeResponse = se_response(0, se_s(""));
+                        if long_blocking {
+                            response = se_host_http_handle(
+                                host, ctx, producer,
+                                has_password, &request
+                            );
+                        } else {
+                            se_log(host,
+                                se_s("handlers.with_mutation_lock enter"));
+                            response = se_host_http_handle(
+                                host, ctx, producer,
+                                has_password, &request
+                            );
+                            se_log(host,
+                                se_s("handlers.with_mutation_lock exit"));
+                        };
+                        se_host_http_write_all(host, se_host_http_render(
+                            host, keep_alive, &response
+                        ));
+                        if !keep_alive { looping = false; };
+                    };
+                };
+            };
+        };
+    }
+    se_log(host, se_s("http.stash_leftover "));
+    if !owned {
+        se_host_unix_close(host, client);
+    };
+    return owned;
+}
+
+fn se_serve_fd(
+    host: &SeHost, ctx: &SeCtx, producer: &SeProducer,
+    has_password: bool, heartbeat: f64,
+    has_should_stop: bool, fd: i64
+) -> void {
+    let state: SeServeState = SeServeState {
+        connections: Vec::new(),
+        sockets: Vec::new(),
+        log_connections: Vec::new()
+    };
+    se_host_gap_automation(host);
+    while !se_host_stopped(host, has_should_stop) {
+        let fds: Vec<i64> = Vec::new();
+        fds.push(fd);
+        let i: i64 = 0;
+        while i < len(state.connections) {
+            fds.push(state.connections[i].fd);
+            i = i + 1;
+        }
+        let j: i64 = 0;
+        while j < len(state.sockets) {
+            fds.push(state.sockets[j].fd);
+            j = j + 1;
+        }
+        let k: i64 = 0;
+        while k < len(state.log_connections) {
+            fds.push(state.log_connections[k].fd);
+            k = k + 1;
+        }
+        let readable: Vec<i64> = se_host_select(host, &fds);
+        if se_fd_readable(&readable, fd) {
+            let client: i64 = se_host_accept(host);
+            se_handle_accept(host, ctx, producer, has_password,
+                heartbeat, client, &state);
+        };
+        se_publish_registry_events(host, producer);
+        let s: i64 = 0;
+        while s < len(state.sockets) {
+            if se_fd_readable(&readable, state.sockets[s].fd) {
+                se_log(host, str_cat(
+                    se_s("pty.readable "), state.sockets[s].conn_id
+                ));
+            };
+            se_log(host, str_cat(
+                se_s("pty.tick "), state.sockets[s].conn_id
+            ));
+            s = s + 1;
+        }
+        // Drop closed sockets after ticking all (the
+        // original iterates the snapshot list).
+        let socket_ids: Vec<Str> = Vec::new();
+        let s2: i64 = 0;
+        while s2 < len(state.sockets) {
+            if state.sockets[s2].closed && !state.sockets[s2].wants {
+                socket_ids.push(state.sockets[s2].conn_id);
+            };
+            s2 = s2 + 1;
+        }
+        let s3: i64 = 0;
+        while s3 < len(socket_ids) {
+            se_serve_drop_socket(host, &state, socket_ids[s3]);
+            s3 = s3 + 1;
+        }
+        se_publish_registry_events(host, producer);
+        let now: f64 = se_host_time(host);
+        let log_fds: Vec<i64> = Vec::new();
+        let l: i64 = 0;
+        while l < len(state.log_connections) {
+            se_log_poll(host, &state.log_connections[l]);
+            let conn: SeLogConnection = state.log_connections[l];
+            if (conn.done_ && conn.out_offset >= se_len(conn.out))
+                || (se_fd_readable(&readable, conn.fd)
+                    && se_client_gone_fd(host, conn.fd)) {
+                log_fds.push(conn.fd);
+            };
+            l = l + 1;
+        }
+        let l2: i64 = 0;
+        while l2 < len(log_fds) {
+            se_serve_drop_log(host, &state, log_fds[l2]);
+            l2 = l2 + 1;
+        }
+        let conn_fds: Vec<i64> = Vec::new();
+        let c: i64 = 0;
+        while c < len(state.connections) {
+            if now >= f64_from_bits(
+                    state.connections[c].next_heartbeat_bits)
+                && !state.connections[c].done_ {
+                se_queue_out(&state.connections[c], se_chunk_frame(
+                    se_s(": heartbeat\n\n")
+                ));
+                state.connections[c].next_heartbeat_bits =
+                    f64_to_bits(now + heartbeat);
+            };
+            se_pump(host, &state.connections[c]);
+            se_flush(host, &state.connections[c]);
+            let conn: SeConnection = state.connections[c];
+            if (conn.done_ && conn.out_offset >= se_len(conn.out))
+                || (se_fd_readable(&readable, conn.fd)
+                    && se_client_gone_fd(host, conn.fd)) {
+                conn_fds.push(conn.fd);
+            };
+            c = c + 1;
+        }
+        let c2: i64 = 0;
+        while c2 < len(conn_fds) {
+            se_serve_drop(host, producer, &state, conn_fds[c2]);
+            c2 = c2 + 1;
+        }
+    }
+    let socket_ids: Vec<Str> = Vec::new();
+    let s: i64 = 0;
+    while s < len(state.sockets) {
+        socket_ids.push(state.sockets[s].conn_id);
+        s = s + 1;
+    }
+    let s2: i64 = 0;
+    while s2 < len(socket_ids) {
+        se_serve_drop_socket(host, &state, socket_ids[s2]);
+        s2 = s2 + 1;
+    }
+    let log_fds: Vec<i64> = Vec::new();
+    let l: i64 = 0;
+    while l < len(state.log_connections) {
+        log_fds.push(state.log_connections[l].fd);
+        l = l + 1;
+    }
+    let l2: i64 = 0;
+    while l2 < len(log_fds) {
+        se_serve_drop_log(host, &state, log_fds[l2]);
+        l2 = l2 + 1;
+    }
+    let conn_fds: Vec<i64> = Vec::new();
+    let c: i64 = 0;
+    while c < len(state.connections) {
+        conn_fds.push(state.connections[c].fd);
+        c = c + 1;
+    }
+    let c2: i64 = 0;
+    while c2 < len(conn_fds) {
+        se_serve_drop(host, producer, &state, conn_fds[c2]);
+        c2 = c2 + 1;
+    }
+}
+
+fn se_serve(
+    host: &SeHost, ctx: &SeCtx, producer: &SeProducer,
+    has_password: bool, heartbeat: f64, has_should_stop: bool,
+    has_host: bool, host_name: Str, port: i64
+) -> void {
+    let fd: i64 = -1;
+    if host.a[0].i64s[3].idx < len(host.a[0].i64s[3].vals) {
+        fd = host.a[0].i64s[3].vals[host.a[0].i64s[3].idx];
+        host.a[0].i64s[3].idx = host.a[0].i64s[3].idx + 1;
+    };
+    se_log(host, se_cat4(
+        se_s("http.listen host="),
+        if has_host { host_name } else { se_s("-") },
+        se_s(" port="), se_i64_str(port)
+    ));
+    se_serve_fd(host, ctx, producer, has_password, heartbeat,
+        has_should_stop, fd);
+}

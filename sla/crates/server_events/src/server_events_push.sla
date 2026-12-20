@@ -1,0 +1,158 @@
+// Push_sender event rendering unit (see server_events.sla).
+@import "server_events_base.sla";
+
+// Push_sender event construction + rendering (the variant
+// and fields the original builds from type_/data).
+fn se_push_render(type_: Str, data: &JsonT) -> Str {
+    let session_id: Str = match se_find_string("sessionID", data) {
+        Some(value) => { value },
+        None => { se_s("") }
+    };
+    if se_eq(type_, se_s("session.step.started")) {
+        return str_cat(se_s("push Step_started session="), session_id);
+    };
+    if se_eq(type_, se_s("session.execution.succeeded")) {
+        return se_cat4(
+            se_s("push Execution_succeeded session="), session_id,
+            se_s(" idle="),
+            se_opt_str_text(se_find_string("idleMessageID", data))
+        );
+    };
+    if se_eq(type_, se_s("session.execution.failed")) {
+        return se_cat5(
+            se_s("push Execution_failed session="), session_id,
+            se_s(" idle="),
+            se_opt_str_text(se_find_string("idleMessageID", data)),
+            str_cat(se_s(" error="), se_opt_json_text(se_find("error", data)))
+        );
+    };
+    if se_eq(type_, se_s("session.execution.interrupted")) {
+        return str_cat(
+            se_s("push Execution_interrupted session="), session_id
+        );
+    };
+    if se_eq(type_, se_s("permission.asked")) {
+        let resources_opt: SeOptJsonItems =
+            se_opt_array_items(se_find("resources", data));
+        let resources: JsonT = JsonT::JArray(resources_opt.items);
+        let save: Vec<Str> = Vec::new();
+        let save_opt: SeOptJsonItems =
+            se_opt_array_items(se_find("save", data));
+        let save_items: Vec<JsonT> = save_opt.items;
+        let si: i64 = 0;
+        while si < len(save_items) {
+            match json_as_string(&save_items[si]) {
+                Some(text) => { save.push(text); },
+                None => {}
+            };
+            si = si + 1;
+        }
+        return se_cat5(
+            se_s("push Permission_asked request="),
+            match se_find_string("id", data) {
+                Some(value) => { value },
+                None => { se_s("") }
+            },
+            se_cat3(se_s(" session="), session_id, se_s(" action=")),
+            match se_find_string("action", data) {
+                Some(value) => { value },
+                None => { se_s("") }
+            },
+            se_cat5(
+                se_s(" resources="), se_json_text(&resources),
+                se_s(" save="), se_join_strs(se_s(","), &save),
+                se_cat4(
+                    se_s(" message="),
+                    se_opt_str_text(se_find_string("message", data)),
+                    se_s(" source="),
+                    se_opt_json_text(se_find("source", data))
+                )
+            )
+        );
+    };
+    if se_eq(type_, se_s("permission.replied")) {
+        return se_cat4(
+            se_s("push Permission_replied request="),
+            match se_find_string("requestID", data) {
+                Some(value) => { value },
+                None => { se_s("") }
+            },
+            se_s(" session="), session_id
+        );
+    };
+    if se_eq(type_, se_s("form.created")) {
+        let fields_opt: SeOptJsonItems =
+            se_opt_array_items(se_find("fields", data));
+        let fields: JsonT = JsonT::JArray(fields_opt.items);
+        return se_cat5(
+            se_s("push Form_created form="),
+            match se_find_string("id", data) {
+                Some(value) => { value },
+                None => { se_s("") }
+            },
+            se_cat3(se_s(" session="), session_id, se_s(" title=")),
+            match se_find_string("title", data) {
+                Some(value) => { value },
+                None => { se_s("") }
+            },
+            se_cat4(
+                se_s(" fields="), se_json_text(&fields),
+                se_s(" metadata="),
+                se_opt_json_text(se_find("metadata", data))
+            )
+        );
+    };
+    if se_eq(type_, se_s("form.replied")) {
+        return str_cat(
+            se_s("push Form_replied form="),
+            match se_find_string("formID", data) {
+                Some(value) => { value },
+                None => { se_s("") }
+            }
+        );
+    };
+    if se_eq(type_, se_s("form.cancelled")) {
+        return str_cat(
+            se_s("push Form_cancelled form="),
+            match se_find_string("formID", data) {
+                Some(value) => { value },
+                None => { se_s("") }
+            }
+        );
+    };
+    if se_eq(type_, se_s("session.inbox.enqueued")) {
+        let is_user: bool = match se_find_string("kind", data) {
+            Some(kind) => { se_eq(kind, se_s("user")) },
+            None => { false }
+        };
+        if is_user {
+            return str_cat(
+                se_s("push Inbox_user_enqueued session="), session_id
+            );
+        };
+        return se_s("");
+    };
+    if se_eq(type_, se_s("session.deleted")) {
+        return str_cat(se_s("push Session_deleted session="), session_id);
+    };
+    if se_eq(type_, se_s("session.archived")) {
+        return str_cat(se_s("push Session_archived session="), session_id);
+    };
+    if se_eq(type_, se_s("session.viewed")) {
+        let created: i64 = match se_find("time", data) {
+            Some(time) => {
+                match se_as_int(&time) {
+                    Some(value) => { value },
+                    None => { 0 }
+                }
+            },
+            None => { 0 }
+        };
+        return se_cat4(
+            se_s("push Session_viewed session="), session_id,
+            se_s(" created="), se_i64_str(created)
+        );
+    };
+    return se_s("");
+}
+
