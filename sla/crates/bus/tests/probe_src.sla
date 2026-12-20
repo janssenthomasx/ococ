@@ -1,4 +1,0 @@
-@import "../src/bus.sla"
-fn main() {
-    str_println(bu_lit("ok"));
-}
