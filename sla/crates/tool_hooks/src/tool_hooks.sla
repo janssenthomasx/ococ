@@ -1,0 +1,4363 @@
+// Tool_hooks -- SLA port of lib/tool_hooks.ml (host-hook
+// built-in tools: skill, wait, cancel, env-secret
+// request_secret + redactor, websearch service + providers).
+// Behavior-equivalent: same names/descriptions, same leaf
+// wording, same permission requests, same wait rendering and
+// claim flow, same secret form settlement and redaction
+// variants, same provider selection / failover / cooldown
+// and provider HTTP request/response handling.
+//
+// Representation mappings (behavior identical, see GAPS.md
+// AE3-tool_hooks-*):
+//   - OCaml string -> Str; string list -> Vec<Str>;
+//     (string * string) list -> Vec<ThPair>; Json.t -> JsonT
+//     (json crate, jsonm_parse/jsonm_to_string are
+//     Json.parse/Json.to_string); (string * Json.t) list ->
+//     Vec<JsonTField>. float option -> has_<f> + <f>_bits
+//     (u64 bit pattern); other options are has_<f> + <f>
+//     pairs; variants are kind-tagged structs (see each
+//     constructor). int is i64; OCaml int_of_string /
+//     int_of_float / float_of_string keep their exact
+//     63-bit / grammar semantics (fe_parse_f64_bits /
+//     fe_int_of_float from form_elicitation, local
+//     th_int_of_string_opt).
+//   - Instructions.skill -> ThSkill (description/autoinvoke/
+//     origin_server as has/value; autoinvoke -1=None 0=false
+//     1=true). Instructions.origin_version_of (a global
+//     table) is injected as ThSkill.has_origin_version /
+//     origin_version, the host fact for that skill id.
+//     Skill.prepare_files' disk walk is injected as
+//     ThSkill.fs nodes {dir, name, kind} in readdir order
+//     (kind 0=regular 1=directory 2=other 3=lstat error)
+//     plus fs_unreadable dirs whose readdir fails; the
+//     walk, pruning, filtering, sorting and sampling are
+//     the port's own.
+//   - Tool_task.failure -> ThFailure {message, type_}.
+//     Tool_web.Websearch.search_result/response/search_error
+//     -> ThSearchResult / ThWsResponse fields / ThWsError
+//     (kind 0=Provider_required 1=Provider_not_found
+//     2=Disabled 3=Request). Credential.value ->
+//     ThCredential (kind 0=Key 1=OAuth 2=External);
+//     Connect.console_server / normalize_server are local
+//     exact copies of that leaf logic.
+//   - Injected callbacks become scripted hosts passed as
+//     &Vec<...> single-element holders (by-value Vec
+//     parameters do not propagate push/field mutation):
+//     ThSkillHost (authorize queue, resolve outcome),
+//     ThWaitHost (jobs/inbox/cancel/collect/get/now queues
+//     plus the save queue), ThCancelHost (outcome queue),
+//     ThEnvHost (authorize/list/ask queues) with
+//     ThEnvGlobals for the form_tool / last_error_metadata
+//     refs, ThService (kv state, execute/now/random
+//     queues, preferred/cooldown tables) and ThTransport
+//     (response queue). Every host appends to a calls log
+//     in call order; popping an empty queue yields the
+//     documented unscripted default, which the
+//     differential oracle's mocks produce identically.
+//     wait's collect check closure is evaluated by the
+//     host collect step collect_checks times (each check
+//     re-reads the inbox, as the original closure does).
+//   - Json.t values that would ride inside result
+//     aggregates (skill/env metadata, extract_result /
+//     mcp_call payloads, kv stored value, last_error
+//     metadata) ride as Json.to_string text and are
+//     re-parsed at use; the round trip is exact for
+//     parser-produced and constructor-built values here
+//     (no duplicate keys are ever constructed).
+//   - The redactor closure record becomes ThRedactor
+//     {active, max_needle_length, needles sorted by
+//     descending length}; th_redact_text / th_redact_value
+//     are its text/value functions. Equal-length needle
+//     order is unobservable (two distinct equal-length
+//     needles cannot both match at one position), so the
+//     original Hashtbl fold order is not reproduced.
+//   - A raise the original can produce (List.nth with a
+//     negative index from a negative random() in
+//     random_provider) is reported as raised=true on the
+//     result instead of raising.
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../form_elicitation/src/form_elicitation.sla";
+
+// ---------- small helpers ----------
+
+fn th_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn th_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn th_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn th_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn th_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn th_eq(a: Str, b: Str) -> bool {
+    return str_equal(a, b);
+}
+
+fn th_eq_lit(a: Str, b: string) -> bool {
+    return str_equal(a, th_s(b));
+}
+
+fn th_int_str(v: i64) -> Str {
+    return th_s(format("{}", v));
+}
+
+fn th_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+// String.trim: ' ', '\t', '\n', '\r', '\012'.
+fn th_is_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+fn th_trim(s: Str) -> Str {
+    let start: i64 = 0;
+    while start < th_len(s) && th_is_trim_byte(th_byte(s, start)) {
+        start = start + 1;
+    }
+    let stop: i64 = th_len(s);
+    while stop > start && th_is_trim_byte(th_byte(s, stop - 1)) {
+        stop = stop - 1;
+    }
+    return th_sub(s, start, stop - start);
+}
+
+// String.split_on_char '\n'.
+fn th_split_lines(text: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < th_len(text) {
+        if th_byte(text, i) == 10 {
+            out.push(th_sub(text, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(th_sub(text, start, th_len(text) - start));
+    return out;
+}
+
+fn th_join(items: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = th_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = th_cat(out, sep); };
+        out = th_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// String.compare (byte lexicographic).
+fn th_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = th_len(a);
+    if th_len(b) < n { n = th_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        let ca: i64 = th_byte(a, i);
+        let cb: i64 = th_byte(b, i);
+        if ca != cb { return ca - cb; };
+        i = i + 1;
+    }
+    return th_len(a) - th_len(b);
+}
+
+fn th_lower_ascii(s: Str) -> Str {
+    let out: Str = th_s("");
+    let i: i64 = 0;
+    while i < th_len(s) {
+        let c: i64 = th_byte(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; };
+        out = th_cat(out, th_byte_str(c));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn th_starts_with(s: Str, prefix: Str) -> bool {
+    if th_len(s) < th_len(prefix) { return false; };
+    return th_eq(th_sub(s, 0, th_len(prefix)), prefix);
+}
+
+fn th_ends_with(s: Str, suffix: Str) -> bool {
+    if th_len(s) < th_len(suffix) { return false; };
+    return th_eq(th_sub(s, th_len(s) - th_len(suffix), th_len(suffix)), suffix);
+}
+
+// First index >= from where needle occurs, or -1.
+fn th_find_sub(s: Str, needle: Str, from: i64) -> i64 {
+    let i: i64 = from;
+    let last: i64 = th_len(s) - th_len(needle);
+    while i <= last {
+        if th_eq(th_sub(s, i, th_len(needle)), needle) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn th_index_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = 0;
+    while i < th_len(s) {
+        if th_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn th_str_in(items: &Vec<Str>, value: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        if th_eq(items[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Stable insertion sort by String.compare (List.sort).
+fn th_sort_strs(items: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(items[i]);
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(out) {
+        let cur: Str = out[a];
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while b >= 0 && shifting {
+            if th_compare(out[b], cur) > 0 {
+                out[b + 1] = out[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        out[b + 1] = cur;
+        a = a + 1;
+    }
+    return out;
+}
+
+struct ThStrOpt {
+    has: bool,
+    value: Str,
+}
+
+struct ThIntOpt {
+    has: bool,
+    value: i64,
+}
+
+struct ThFloatOpt {
+    has: bool,
+    bits: u64,
+}
+
+fn th_no_str() -> ThStrOpt {
+    return ThStrOpt { has: false, value: th_s("") };
+}
+
+fn th_some_str(value: Str) -> ThStrOpt {
+    return ThStrOpt { has: true, value: value };
+}
+
+fn th_no_int() -> ThIntOpt {
+    return ThIntOpt { has: false, value: 0 };
+}
+
+fn th_some_int(value: i64) -> ThIntOpt {
+    return ThIntOpt { has: true, value: value };
+}
+
+fn th_no_float() -> ThFloatOpt {
+    return ThFloatOpt { has: false, bits: 0 };
+}
+
+fn th_some_float_bits(bits: u64) -> ThFloatOpt {
+    return ThFloatOpt { has: true, bits: bits };
+}
+
+// OCaml int_of_string_opt: optional sign, 0x/0o/0b prefixes,
+// '_' separators inside digit runs, whole string consumed,
+// 63-bit range (overflow is None). No leading whitespace.
+fn th_int_of_string_opt(text: Str) -> ThIntOpt {
+    let n: i64 = th_len(text);
+    if n == 0 { return th_no_int(); };
+    let pos: i64 = 0;
+    let neg: bool = false;
+    if th_byte(text, 0) == 45 { neg = true; pos = 1; }
+    else if th_byte(text, 0) == 43 { pos = 1; };
+    if pos >= n { return th_no_int(); };
+    let base: i64 = 10;
+    if th_byte(text, pos) == 48 && pos + 1 < n {
+        let c: i64 = th_byte(text, pos + 1);
+        if c == 120 || c == 88 { base = 16; pos = pos + 2; }
+        else if c == 111 || c == 79 { base = 8; pos = pos + 2; }
+        else if c == 98 || c == 66 { base = 2; pos = pos + 2; };
+    };
+    if pos >= n { return th_no_int(); };
+    // Accumulate as u64 magnitude; limit is 2^62 for positive
+    // (max_int = 2^62 - 1) and 2^62 for negative magnitude.
+    let limit: u64 = 4611686018427387904;
+    let acc: u64 = 0;
+    let digits: i64 = 0;
+    let prev_digit: bool = false;
+    let i: i64 = pos;
+    while i < n {
+        let c: i64 = th_byte(text, i);
+        if c == 95 {
+            // '_' only between digits (also right after a
+            // base prefix digit run start is rejected by
+            // prev_digit=false, matching caml_int_of_string
+            // which allows '_' after the prefix? It does
+            // not: "0x_1" is invalid, "_1" invalid, "1_"
+            // invalid.)
+            if !prev_digit { return th_no_int(); };
+            prev_digit = false;
+            i = i + 1;
+        } else {
+            let d: i64 = 0 - 1;
+            if c >= 48 && c <= 57 { d = c - 48; }
+            else if c >= 97 && c <= 102 { d = c - 87; }
+            else if c >= 65 && c <= 70 { d = c - 55; };
+            if d < 0 || d >= base { return th_no_int(); };
+            let du: u64 = d as u64;
+            let bu: u64 = base as u64;
+            if acc > (limit - du) / bu { return th_no_int(); };
+            acc = acc * bu + du;
+            digits = digits + 1;
+            prev_digit = true;
+            i = i + 1;
+        };
+    }
+    if digits == 0 || !prev_digit { return th_no_int(); };
+    if neg {
+        if acc == limit { return th_some_int(0 - 4611686018427387904); };
+        return th_some_int(0 - (acc as i64));
+    };
+    if acc >= limit { return th_no_int(); };
+    return th_some_int(acc as i64);
+}
+
+// float_of_string_opt, exact (form_elicitation's parser).
+fn th_float_of_string_opt(text: Str) -> ThFloatOpt {
+    let parsed: Option<u64> = fe_parse_f64_bits(text);
+    return match parsed {
+        Some(bits) => { th_some_float_bits(bits) },
+        None => { th_no_float() }
+    };
+}
+
+fn th_float_is_finite(bits: u64) -> bool {
+    return ((bits >> 52) & 2047) != 2047;
+}
+
+// Filename.dirname / basename / concat (Unix).
+fn th_dirname(name: Str) -> Str {
+    let n: i64 = th_len(name) - 1;
+    // find_non_slash: last non-'/' then the '/' before it.
+    let i: i64 = n;
+    let slash: i64 = 0 - 1;
+    let scanning: bool = true;
+    while i >= 0 && scanning {
+        if th_byte(name, i) != 47 {
+            let j: i64 = i;
+            while j >= 0 && slash < 0 {
+                if th_byte(name, j) == 47 { slash = j; };
+                j = j - 1;
+            }
+            scanning = false;
+        };
+        i = i - 1;
+    }
+    if slash < 0 {
+        if n >= 0 && th_byte(name, 0) == 47 { return th_s("/"); };
+        return th_s(".");
+    };
+    let stop: i64 = 0;
+    let k: i64 = slash - 1;
+    let found: bool = false;
+    while k >= 0 && !found {
+        if th_byte(name, k) != 47 {
+            stop = k + 1;
+            found = true;
+        };
+        k = k - 1;
+    }
+    if stop == 0 {
+        if th_byte(name, 0) == 47 { return th_s("/"); };
+        return th_s(".");
+    };
+    return th_sub(name, 0, stop);
+}
+
+fn th_basename(name: Str) -> Str {
+    let stop: i64 = th_len(name);
+    while stop > 0 && th_byte(name, stop - 1) == 47 {
+        stop = stop - 1;
+    }
+    if stop == 0 {
+        if th_len(name) > 0 && th_byte(name, 0) == 47 { return th_s("/"); };
+        return th_s(".");
+    };
+    let start: i64 = stop;
+    while start > 0 && th_byte(name, start - 1) != 47 {
+        start = start - 1;
+    }
+    return th_sub(name, start, stop - start);
+}
+
+fn th_concat(dir: Str, file: Str) -> Str {
+    if th_len(dir) == 0 { return file; };
+    if th_byte(dir, th_len(dir) - 1) == 47 { return th_cat(dir, file); };
+    return th_cat(th_cat(dir, th_s("/")), file);
+}
+
+struct ThPair {
+    key: Str,
+    value: Str,
+}
+
+fn th_pair(key: Str, value: Str) -> ThPair {
+    return ThPair { key: key, value: value };
+}
+
+struct ThPermReq {
+    action: Str,
+    resources: Vec<Str>,
+    has_save: bool,
+    save: Vec<Str>,
+}
+
+struct ThFailure {
+    message: Str,
+    type_: Str,
+}
+
+fn th_failure(message: Str) -> ThFailure {
+    return ThFailure { message: message, type_: th_s("tool.execution") };
+}
+
+// List.assoc_opt over (string * Json.t) list.
+fn th_assoc(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    return json_find_in_fields(key, fields);
+}
+
+fn th_assoc_str(fields: &Vec<JsonTField>, key: Str) -> ThStrOpt {
+    let found: Option<JsonT> = th_assoc(fields, key);
+    return match found {
+        Some(value) => {
+            let v: JsonT = value;
+            match v {
+                JsonT::JString(s) => { th_some_str(s) },
+                _ => { th_no_str() }
+            }
+        },
+        None => { th_no_str() }
+    };
+}
+
+fn th_json_as_str(value: &JsonT) -> ThStrOpt {
+    let found: Option<Str> = json_as_string(value);
+    return match found {
+        Some(s) => { th_some_str(s) },
+        None => { th_no_str() }
+    };
+}
+
+// ---------- skill ----------
+
+fn th_skill_name() -> Str { return th_s("skill"); }
+fn th_skill_id() -> Str { return th_s("opencode.tool.skill"); }
+fn th_skill_codemode() -> bool { return false; }
+
+fn th_skill_description() -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(th_s("Load a specialized skill's instructions and resources into the current conversation when the task at hand matches its description."));
+    lines.push(th_s(""));
+    lines.push(th_s("The skill ID must match an available skill or a skill explicitly referenced by the user."));
+    return th_join(&lines, th_s("\n"));
+}
+
+fn th_skill_input_description() -> Str {
+    return th_s("The ID of an available skill or a skill explicitly referenced by the user");
+}
+
+struct ThFsNode {
+    dir: Str,
+    name: Str,
+    kind: i64,
+}
+
+struct ThSkill {
+    id: Str,
+    name: Str,
+    has_description: bool,
+    description: Str,
+    autoinvoke: i64,
+    path: Str,
+    content: Str,
+    files: Vec<ThPair>,
+    has_origin_server: bool,
+    origin_server: Str,
+    has_origin_version: bool,
+    origin_version: Str,
+    fs: Vec<ThFsNode>,
+    fs_unreadable: Vec<Str>,
+}
+
+fn th_skill_new() -> ThSkill {
+    let files: Vec<ThPair> = Vec::new();
+    let fs: Vec<ThFsNode> = Vec::new();
+    let unreadable: Vec<Str> = Vec::new();
+    return ThSkill {
+        id: th_s(""), name: th_s(""),
+        has_description: false, description: th_s(""),
+        autoinvoke: 0 - 1, path: th_s(""), content: th_s(""),
+        files: files, has_origin_server: false,
+        origin_server: th_s(""), has_origin_version: false,
+        origin_version: th_s(""), fs: fs,
+        fs_unreadable: unreadable
+    };
+}
+
+struct ThSkillResult {
+    ok: bool,
+    err_message: Str,
+    err_type: Str,
+    directory: Str,
+    content: Str,
+    metadata_text: Str,
+}
+
+fn th_skill_unable(id: Str) -> Str {
+    return th_cat(th_s("Unable to load skill "), id);
+}
+
+fn th_skill_to_model_output(name: Str, content: Str, directory: Str,
+                            files: &Vec<Str>) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(th_cat(th_cat(th_s("<skill_content name=\""), name), th_s("\">")));
+    lines.push(th_cat(th_s("# Skill: "), name));
+    lines.push(th_s(""));
+    lines.push(th_trim(content));
+    lines.push(th_s(""));
+    lines.push(th_cat(th_s("Base directory for this skill: "), directory));
+    lines.push(th_s("Relative paths in this skill (e.g., scripts/, reference/) are relative to this base directory."));
+    lines.push(th_s("Note: file list is sampled."));
+    lines.push(th_s(""));
+    lines.push(th_s("<skill_files>"));
+    let i: i64 = 0;
+    while i < len(files) {
+        lines.push(th_cat(th_cat(th_s("<file>"), files[i]), th_s("</file>")));
+        i = i + 1;
+    }
+    lines.push(th_s("</skill_files>"));
+    lines.push(th_s("</skill_content>"));
+    return th_join(&lines, th_s("\n"));
+}
+
+fn th_skill_ignored_directories() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(th_s("node_modules"));
+    out.push(th_s(".git"));
+    out.push(th_s(".venv"));
+    out.push(th_s("venv"));
+    out.push(th_s("__pycache__"));
+    return out;
+}
+
+fn th_instructions_is_uri(value: Str) -> bool {
+    return th_len(value) >= 8 && th_eq_lit(th_sub(value, 0, 8), "skill://");
+}
+
+fn th_instructions_uri(id: Str, has_file: bool, file: Str) -> Str {
+    if has_file {
+        return th_cat(th_cat(th_cat(th_s("skill://"), id), th_s("/")), file);
+    };
+    return th_cat(th_s("skill://"), id);
+}
+
+fn th_instructions_text(skill: &ThSkill) -> Str {
+    if skill.has_origin_server {
+        return th_cat(
+            th_cat(th_cat(th_s("This skill comes from MCP server \""),
+                          skill.origin_server),
+                   th_s("\", not from this machine.\n\n")),
+            skill.content);
+    };
+    return skill.content;
+}
+
+// Take the first 10 (List.filteri index < 10).
+fn th_take10(items: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) && i < 10 {
+        out.push(items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn th_skill_prepare_files(skill: &ThSkill) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if th_instructions_is_uri(skill.path) {
+        let names: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(skill.files) {
+            if !th_eq_lit(skill.files[i].key, "SKILL.md") {
+                names.push(skill.files[i].key);
+            };
+            i = i + 1;
+        }
+        let sorted: Vec<Str> = th_sort_strs(&names);
+        let sampled: Vec<Str> = th_take10(&sorted);
+        let j: i64 = 0;
+        while j < len(sampled) {
+            out.push(th_instructions_uri(skill.id, true, sampled[j]));
+            j = j + 1;
+        }
+        return out;
+    };
+    if len(skill.files) > 0 {
+        let names: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(skill.files) {
+            names.push(skill.files[i].key);
+            i = i + 1;
+        }
+        let sorted: Vec<Str> = th_sort_strs(&names);
+        let sampled: Vec<Str> = th_take10(&sorted);
+        let dir: Str = th_dirname(skill.path);
+        let j: i64 = 0;
+        while j < len(sampled) {
+            out.push(th_cat(th_cat(dir, th_s("/")), sampled[j]));
+            j = j + 1;
+        }
+        return out;
+    };
+    if !th_eq_lit(th_basename(skill.path), "SKILL.md") {
+        return out;
+    };
+    let directory: Str = th_dirname(skill.path);
+    let ignored: Vec<Str> = th_skill_ignored_directories();
+    // Iterative walk with an explicit dir stack. The
+    // original folds readdir entries in order, recursing
+    // into subdirectories as met and consing regular
+    // files; the collected set is then filtered, sorted
+    // and sampled, so traversal order is unobservable.
+    let collected: Vec<Str> = Vec::new();
+    let stack: Vec<Str> = Vec::new();
+    stack.push(directory);
+    while len(stack) > 0 {
+        let dir: Str = stack.pop().unwrap();
+        if !th_str_in(&skill.fs_unreadable, dir) {
+            let i: i64 = 0;
+            while i < len(skill.fs) {
+                if th_eq(skill.fs[i].dir, dir) {
+                    let entry: Str = skill.fs[i].name;
+                    if !th_str_in(&ignored, entry) {
+                        let path: Str = th_concat(dir, entry);
+                        if skill.fs[i].kind == 1 {
+                            stack.push(path);
+                        } else if skill.fs[i].kind == 0 {
+                            collected.push(path);
+                        };
+                    };
+                };
+                i = i + 1;
+            }
+        };
+    }
+    let kept: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(collected) {
+        if !th_eq_lit(th_basename(collected[i]), "SKILL.md") {
+            kept.push(collected[i]);
+        };
+        i = i + 1;
+    }
+    let sorted: Vec<Str> = th_sort_strs(&kept);
+    return th_take10(&sorted);
+}
+
+fn th_skill_permission_request(skill: &ThSkill) -> ThPermReq {
+    let resources: Vec<Str> = Vec::new();
+    let save: Vec<Str> = Vec::new();
+    if skill.has_origin_server && skill.has_origin_version {
+        let versioned: Str = th_cat(th_cat(skill.id, th_s("@")),
+                                    skill.origin_version);
+        resources.push(skill.id);
+        resources.push(versioned);
+        save.push(versioned);
+    } else {
+        resources.push(skill.id);
+        save.push(skill.id);
+    };
+    return ThPermReq {
+        action: th_skill_name(), resources: resources,
+        has_save: true, save: save
+    };
+}
+
+struct ThSkillHost {
+    auth_queue: Vec<bool>,
+    auth_pos: i64,
+    resolve_kind: i64,
+    resolve_error: Str,
+    skill: ThSkill,
+    log: Vec<Str>,
+}
+
+fn th_skill_host_new() -> ThSkillHost {
+    let auth_queue: Vec<bool> = Vec::new();
+    let log: Vec<Str> = Vec::new();
+    return ThSkillHost {
+        auth_queue: auth_queue, auth_pos: 0,
+        resolve_kind: 1, resolve_error: th_s(""),
+        skill: th_skill_new(), log: log
+    };
+}
+
+fn th_perm_req_text(req: &ThPermReq) -> Str {
+    let save_text: Str = th_s("-");
+    if req.has_save {
+        save_text = th_join(&req.save, th_s(","));
+    };
+    return th_cat(th_cat(th_cat(th_cat(req.action, th_s("|")),
+                                th_join(&req.resources, th_s(","))),
+                         th_s("|")),
+                  save_text);
+}
+
+fn th_skill_execute_typed(host: &Vec<ThSkillHost>, id: Str) -> ThSkillResult {
+    host[0].log.push(th_cat(th_s("resolve:"), id));
+    if host[0].resolve_kind == 0 {
+        return ThSkillResult {
+            ok: false, err_message: th_skill_unable(id),
+            err_type: th_s("unknown"), directory: th_s(""),
+            content: th_s(""), metadata_text: th_s("")
+        };
+    };
+    if host[0].resolve_kind == 1 {
+        let failure: ThFailure = th_failure(th_skill_unable(id));
+        return ThSkillResult {
+            ok: false, err_message: failure.message,
+            err_type: failure.type_, directory: th_s(""),
+            content: th_s(""), metadata_text: th_s("")
+        };
+    };
+    let skill: ThSkill = host[0].skill;
+    let req: ThPermReq = th_skill_permission_request(&skill);
+    host[0].log.push(th_cat(th_s("authorize:"), th_perm_req_text(&req)));
+    let authorized: bool = false;
+    if host[0].auth_pos < len(host[0].auth_queue) {
+        authorized = host[0].auth_queue[host[0].auth_pos];
+        host[0].auth_pos = host[0].auth_pos + 1;
+    };
+    if !authorized {
+        return ThSkillResult {
+            ok: false, err_message: th_skill_unable(id),
+            err_type: th_s("permission.rejected"),
+            directory: th_s(""), content: th_s(""),
+            metadata_text: th_s("")
+        };
+    };
+    let directory: Str = th_s("");
+    if th_instructions_is_uri(skill.path) {
+        directory = th_instructions_uri(skill.id, false, th_s(""));
+    } else {
+        directory = th_dirname(skill.path);
+    };
+    let files: Vec<Str> = th_skill_prepare_files(&skill);
+    let content: Str = th_skill_to_model_output(
+        skill.name, th_instructions_text(&skill), directory, &files);
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: th_s("name"),
+                             value: JsonT::JString(skill.name) });
+    fields.push(JsonTField { key: th_s("directory"),
+                             value: JsonT::JString(directory) });
+    let metadata: JsonT = JsonT::JObject(fields);
+    return ThSkillResult {
+        ok: true, err_message: th_s(""), err_type: th_s(""),
+        directory: directory, content: content,
+        metadata_text: jsonm_to_string(&metadata)
+    };
+}
+
+// execute: errors map to the bare message.
+fn th_skill_execute(host: &Vec<ThSkillHost>, id: Str) -> ThSkillResult {
+    return th_skill_execute_typed(host, id);
+}
+
+// ---------- wait ----------
+
+fn th_wait_name() -> Str { return th_s("wait"); }
+fn th_wait_id() -> Str { return th_s("opencode.tool.wait"); }
+fn th_wait_codemode() -> bool { return false; }
+fn th_wait_max_wait_ms() -> i64 { return 270000; }
+fn th_wait_inline_max_chars() -> i64 { return 8000; }
+fn th_wait_inline_max_lines() -> i64 { return 150; }
+
+fn th_wait_description() -> Str {
+    return th_s("Pause until a background job you started finishes. Call it only when you have no other work. It returns as soon as a job finishes, with that job's result, when a user message or automation arrives, or right away if nothing is running. After about 4.5 minutes it returns with the jobs still running and how long each has run; call it again to keep waiting. A result returned here isn't sent again as a <background-result>.");
+}
+
+fn th_wait_offered(full_codemode: bool, codemode_wait: bool,
+                   subagent_join: bool) -> bool {
+    return full_codemode && codemode_wait && !subagent_join;
+}
+
+fn th_wait_format_elapsed(ms: i64) -> Str {
+    let x: f64 = (ms as f64) / 1000.0;
+    let rounded: f64 = 0.0;
+    if x >= 0.0 {
+        rounded = th_floor_f64(x + 0.5);
+    } else {
+        rounded = 0.0 - th_floor_f64((0.0 - x) + 0.5);
+    };
+    let sec: i64 = fe_int_of_float(f64_to_bits(rounded));
+    if sec < 0 { sec = 0; };
+    if sec < 60 {
+        return th_cat(th_int_str(sec), th_s("s"));
+    };
+    let min: i64 = sec / 60;
+    let rem: i64 = sec % 60;
+    if rem == 0 {
+        return th_cat(th_int_str(min), th_s("m"));
+    };
+    return th_cat(th_cat(th_cat(th_int_str(min), th_s("m ")),
+                         th_int_str(rem)), th_s("s"));
+}
+
+// floor for finite f64 within i64 range, via truncation.
+fn th_floor_f64(x: f64) -> f64 {
+    let t: i64 = x as i64;
+    let tf: f64 = t as f64;
+    if x < 0.0 && tf != x {
+        return tf - 1.0;
+    };
+    return tf;
+}
+
+struct ThJob {
+    id: Str,
+    session_id: Str,
+    kind: Str,
+    status: Str,
+    command: Str,
+    agent: Str,
+    description: Str,
+    path: Str,
+    started_ms: i64,
+    has_completed: bool,
+    completed_ms: i64,
+}
+
+fn th_job_new() -> ThJob {
+    return ThJob {
+        id: th_s(""), session_id: th_s(""), kind: th_s(""),
+        status: th_s(""), command: th_s(""), agent: th_s(""),
+        description: th_s(""), path: th_s(""), started_ms: 0,
+        has_completed: false, completed_ms: 0
+    };
+}
+
+fn th_wait_collapse_whitespace(text: Str) -> Str {
+    let out: Str = th_s("");
+    let pending_space: bool = false;
+    let i: i64 = 0;
+    while i < th_len(text) {
+        let c: i64 = th_byte(text, i);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            pending_space = th_len(out) > 0;
+        } else {
+            if pending_space { out = th_cat(out, th_s(" ")); };
+            pending_space = false;
+            out = th_cat(out, th_sub(text, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn th_wait_slice60(text: Str) -> Str {
+    if th_len(text) <= 60 { return text; };
+    return th_sub(text, 0, 60);
+}
+
+fn th_wait_job_label(item: &ThJob) -> Str {
+    if th_eq_lit(item.kind, "codemode") {
+        return th_s("Code Mode script");
+    };
+    if th_eq_lit(item.kind, "shell") {
+        return th_cat(th_s("shell: "),
+                      th_wait_slice60(th_wait_collapse_whitespace(item.command)));
+    };
+    if th_eq_lit(item.kind, "subagent") {
+        return th_cat(th_cat(th_cat(th_s("subagent ("), item.agent),
+                             th_s("): ")),
+                      th_wait_slice60(th_wait_collapse_whitespace(item.description)));
+    };
+    if th_eq_lit(item.kind, "image") {
+        return th_cat(th_s("image: "), item.path);
+    };
+    return th_cat(th_s("video: "), item.path);
+}
+
+struct ThInboxItem {
+    id: Str,
+    kind: Str,
+    delivery: Str,
+    text: Str,
+    metadata: Vec<JsonTField>,
+}
+
+fn th_inbox_item_new() -> ThInboxItem {
+    let metadata: Vec<JsonTField> = Vec::new();
+    return ThInboxItem {
+        id: th_s(""), kind: th_s(""), delivery: th_s(""),
+        text: th_s(""), metadata: metadata
+    };
+}
+
+// steer kind: 0 none, 1 User_message, 2 Automation.
+fn th_wait_interrupt(items: &Vec<ThInboxItem>) -> i64 {
+    let i: i64 = 0;
+    while i < len(items) {
+        if th_eq_lit(items[i].delivery, "steer") {
+            if th_eq_lit(items[i].kind, "user") { return 1; };
+            if th_eq_lit(items[i].kind, "synthetic") {
+                let source: ThStrOpt = th_assoc_str(&items[i].metadata,
+                                                    th_s("source"));
+                if source.has && th_eq_lit(source.value, "automation") {
+                    return 2;
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn th_wait_extract_background_body(text_in: Str) -> Str {
+    let text: Str = th_trim(text_in);
+    let prefix: Str = th_s("<background-result");
+    let suffix: Str = th_s("</background-result>");
+    let starts: bool = th_starts_with(text, prefix);
+    let ends: bool = th_ends_with(text, suffix);
+    if !(starts && ends) { return text; };
+    let open_end: i64 = th_index_byte(text, 62);
+    if open_end < 0 { return text; };
+    let body_start: i64 = open_end + 1;
+    let body_end: i64 = th_len(text) - th_len(suffix);
+    if body_end < body_start { return text; };
+    let body: Str = th_sub(text, body_start, body_end - body_start);
+    if th_len(body) > 0 && th_byte(body, 0) == 10 {
+        body = th_sub(body, 1, th_len(body) - 1);
+    };
+    if th_len(body) > 0 && th_byte(body, th_len(body) - 1) == 10 {
+        body = th_sub(body, 0, th_len(body) - 1);
+    };
+    return body;
+}
+
+struct ThSave {
+    queue: Vec<ThStrOpt>,
+    pos: i64,
+    log: Vec<Str>,
+}
+
+fn th_save_new() -> ThSave {
+    let queue: Vec<ThStrOpt> = Vec::new();
+    let log: Vec<Str> = Vec::new();
+    return ThSave { queue: queue, pos: 0, log: log };
+}
+
+struct ThJobList {
+    items: Vec<ThJob>,
+}
+
+struct ThInboxList {
+    items: Vec<ThInboxItem>,
+}
+
+struct ThFinished {
+    id: Str,
+    status: Str,
+    has_duration: bool,
+    duration_ms: i64,
+    has_body: bool,
+    body: Str,
+    has_output_length: bool,
+    output_length: i64,
+}
+
+fn th_finished_new() -> ThFinished {
+    return ThFinished {
+        id: th_s(""), status: th_s(""), has_duration: false,
+        duration_ms: 0, has_body: false, body: th_s(""),
+        has_output_length: false, output_length: 0
+    };
+}
+
+struct ThGetResp {
+    has: bool,
+    job: ThJob,
+}
+
+struct ThCollect {
+    woke_kind: i64,
+    finished: Vec<ThFinished>,
+}
+
+struct ThWaitHost {
+    jobs_queue: Vec<ThJobList>,
+    jobs_pos: i64,
+    inbox_queue: Vec<ThInboxList>,
+    inbox_pos: i64,
+    cancel_queue: Vec<bool>,
+    cancel_pos: i64,
+    collect_checks: i64,
+    collect: ThCollect,
+    get_queue: Vec<ThGetResp>,
+    get_pos: i64,
+    now_queue: Vec<i64>,
+    now_pos: i64,
+    save: ThSave,
+    log: Vec<Str>,
+}
+
+fn th_wait_host_new() -> ThWaitHost {
+    let jobs_queue: Vec<ThJobList> = Vec::new();
+    let inbox_queue: Vec<ThInboxList> = Vec::new();
+    let cancel_queue: Vec<bool> = Vec::new();
+    let finished: Vec<ThFinished> = Vec::new();
+    let get_queue: Vec<ThGetResp> = Vec::new();
+    let now_queue: Vec<i64> = Vec::new();
+    let log: Vec<Str> = Vec::new();
+    return ThWaitHost {
+        jobs_queue: jobs_queue, jobs_pos: 0,
+        inbox_queue: inbox_queue, inbox_pos: 0,
+        cancel_queue: cancel_queue, cancel_pos: 0,
+        collect_checks: 0,
+        collect: ThCollect { woke_kind: 0, finished: finished },
+        get_queue: get_queue, get_pos: 0,
+        now_queue: now_queue, now_pos: 0,
+        save: th_save_new(), log: log
+    };
+}
+
+fn th_wait_host_jobs(host: &Vec<ThWaitHost>) -> Vec<ThJob> {
+    host[0].log.push(th_s("jobs"));
+    let out: Vec<ThJob> = Vec::new();
+    if host[0].jobs_pos < len(host[0].jobs_queue) {
+        let items: Vec<ThJob> = host[0].jobs_queue[host[0].jobs_pos].items;
+        host[0].jobs_pos = host[0].jobs_pos + 1;
+        let i: i64 = 0;
+        while i < len(items) {
+            out.push(items[i]);
+            i = i + 1;
+        }
+    };
+    return out;
+}
+
+fn th_wait_host_inbox(host: &Vec<ThWaitHost>) -> Vec<ThInboxItem> {
+    host[0].log.push(th_s("inbox"));
+    let out: Vec<ThInboxItem> = Vec::new();
+    if host[0].inbox_pos < len(host[0].inbox_queue) {
+        let items: Vec<ThInboxItem> =
+            host[0].inbox_queue[host[0].inbox_pos].items;
+        host[0].inbox_pos = host[0].inbox_pos + 1;
+        let i: i64 = 0;
+        while i < len(items) {
+            out.push(items[i]);
+            i = i + 1;
+        }
+    };
+    return out;
+}
+
+fn th_wait_host_now(host: &Vec<ThWaitHost>) -> i64 {
+    host[0].log.push(th_s("now"));
+    if host[0].now_pos < len(host[0].now_queue) {
+        let value: i64 = host[0].now_queue[host[0].now_pos];
+        host[0].now_pos = host[0].now_pos + 1;
+        return value;
+    };
+    if len(host[0].now_queue) > 0 {
+        return host[0].now_queue[len(host[0].now_queue) - 1];
+    };
+    return 0;
+}
+
+fn th_wait_host_save(host: &Vec<ThWaitHost>, text: Str) -> ThStrOpt {
+    host[0].log.push(th_cat(th_s("save:"), th_int_str(th_len(text))));
+    host[0].save.log.push(text);
+    if host[0].save.pos < len(host[0].save.queue) {
+        let value: ThStrOpt = host[0].save.queue[host[0].save.pos];
+        host[0].save.pos = host[0].save.pos + 1;
+        return value;
+    };
+    return th_no_str();
+}
+
+fn th_wait_cap_inline_output(host: &Vec<ThWaitHost>, text: Str,
+                             has_output_length: bool,
+                             output_length: i64) -> Str {
+    let lines: Vec<Str> = th_split_lines(text);
+    if len(lines) <= th_wait_inline_max_lines()
+        && th_len(text) <= th_wait_inline_max_chars() {
+        return text;
+    };
+    let tail: Str = th_s("");
+    if has_output_length && output_length + 2 <= th_len(text)
+        && th_eq_lit(th_sub(text, output_length, 2), "\n\n") {
+        tail = th_sub(text, output_length, th_len(text) - output_length);
+    };
+    let extra: i64 = len(th_split_lines(tail)) - 1;
+    let keep: bool = th_len(tail) <= th_wait_inline_max_chars()
+        && extra < th_wait_inline_max_lines();
+    let notice: Str = th_s("");
+    if keep { notice = tail; };
+    let keep_lines: i64 = th_wait_inline_max_lines();
+    if keep { keep_lines = keep_lines - extra; };
+    let preview_lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) && i < keep_lines {
+        preview_lines.push(lines[i]);
+        i = i + 1;
+    }
+    let preview: Str = th_join(&preview_lines, th_s("\n"));
+    let limit: i64 = th_wait_inline_max_chars() - th_len(notice);
+    if th_len(preview) > limit {
+        let cut: i64 = limit;
+        if cut < 0 { cut = 0; };
+        preview = th_sub(preview, 0, cut);
+    };
+    let needle: Str = th_s("full output saved to ");
+    let existing: ThStrOpt = th_no_str();
+    let at: i64 = th_find_sub(text, needle, 0);
+    if at >= 0 {
+        let start: i64 = at + th_len(needle);
+        let stop: i64 = start;
+        let scanning: bool = true;
+        while stop < th_len(text) && scanning {
+            let c: i64 = th_byte(text, stop);
+            if c == 32 || c == 9 || c == 10 || c == 13 || c == 93 || c == 41 {
+                scanning = false;
+            } else {
+                stop = stop + 1;
+            };
+        }
+        existing = th_some_str(th_sub(text, start, stop - start));
+    };
+    let saved: ThStrOpt = existing;
+    if !existing.has {
+        saved = th_wait_host_save(host, text);
+    };
+    let suffix: Str = th_s("\n\n[output truncated to preview]");
+    if saved.has {
+        suffix = th_cat(th_cat(
+            th_s("\n\n[output truncated to preview; full output saved to "),
+            saved.value), th_s("]"));
+    };
+    return th_cat(th_cat(preview, suffix), notice);
+}
+
+fn th_wait_format_running_list(running: &Vec<ThJob>, now_ms: i64) -> ThStrOpt {
+    if len(running) == 0 { return th_no_str(); };
+    let lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(running) {
+        let item: ThJob = running[i];
+        lines.push(th_cat(th_cat(th_cat(th_cat(th_cat(th_cat(
+            th_s("- "), item.id), th_s(" (")),
+            th_wait_job_label(&item)), th_s(", running for ")),
+            th_wait_format_elapsed(now_ms - item.started_ms)), th_s(")")));
+        i = i + 1;
+    }
+    return th_some_str(th_cat(th_s("Still running:\n"),
+                              th_join(&lines, th_s("\n"))));
+}
+
+// woke_kind: 0 Job_wake, 1 Steer User_message,
+// 2 Steer Automation, 3 Timeout.
+fn th_wait_render(host: &Vec<ThWaitHost>, woke_kind: i64, timeout_ms: i64,
+                  finished: &Vec<ThFinished>,
+                  unclaimed: &Vec<ThFinished>,
+                  running: &Vec<ThJob>, now_ms: i64) -> Str {
+    let sections: Vec<Str> = Vec::new();
+    if woke_kind == 1 {
+        sections.push(th_s("Wait ended early because a user message arrived."));
+    } else if woke_kind == 2 {
+        sections.push(th_s("Wait ended early because an automation arrived."));
+    } else if woke_kind == 3 && len(finished) == 0 && len(unclaimed) == 0 {
+        sections.push(th_cat(th_cat(
+            th_s("Wait timed out after "),
+            th_wait_format_elapsed(timeout_ms)),
+            th_s(" with no jobs finished.")));
+    };
+    let i: i64 = 0;
+    while i < len(finished) {
+        let entry: ThFinished = finished[i];
+        let duration: Str = th_s("");
+        if entry.has_duration {
+            duration = th_cat(th_s(", took "),
+                              th_wait_format_elapsed(entry.duration_ms));
+        };
+        let body: Str = th_s("(no output)");
+        if entry.has_body && !th_eq_lit(th_trim(entry.body), "") {
+            body = th_wait_cap_inline_output(host, entry.body,
+                                             entry.has_output_length,
+                                             entry.output_length);
+        };
+        sections.push(th_cat(th_cat(th_cat(th_cat(th_cat(th_cat(
+            th_s("Job "), entry.id), th_s(" (")), entry.status),
+            duration), th_s("):\n")), body));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(unclaimed) {
+        let entry: ThFinished = unclaimed[j];
+        let duration: Str = th_s("");
+        if entry.has_duration {
+            duration = th_cat(th_s(", took "),
+                              th_wait_format_elapsed(entry.duration_ms));
+        };
+        sections.push(th_cat(th_cat(th_cat(th_cat(th_cat(
+            th_s("Job "), entry.id), th_s(" (")), entry.status),
+            duration),
+            th_s("): its result arrives as a <background-result> message.")));
+        j = j + 1;
+    }
+    let running_text: ThStrOpt = th_wait_format_running_list(running, now_ms);
+    if running_text.has {
+        sections.push(running_text.value);
+    };
+    if len(sections) == 0 {
+        return th_s("No background jobs are currently running.");
+    };
+    return th_join(&sections, th_s("\n\n"));
+}
+
+fn th_wait_inline_kinds() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(th_s("codemode"));
+    out.push(th_s("shell"));
+    out.push(th_s("image"));
+    out.push(th_s("video"));
+    return out;
+}
+
+fn th_wait_respond(host: &Vec<ThWaitHost>, woke_kind: i64, cap_ms: i64,
+                   finished: &Vec<ThFinished>,
+                   unclaimed: &Vec<ThFinished>) -> Str {
+    let jobs: Vec<ThJob> = th_wait_host_jobs(host);
+    let running: Vec<ThJob> = Vec::new();
+    let i: i64 = 0;
+    while i < len(jobs) {
+        if th_eq_lit(jobs[i].status, "running") {
+            running.push(jobs[i]);
+        };
+        i = i + 1;
+    }
+    let now: i64 = th_wait_host_now(host);
+    return th_wait_render(host, woke_kind, cap_ms, finished, unclaimed,
+                          &running, now);
+}
+
+fn th_wait_execute(host: &Vec<ThWaitHost>, session_id: Str,
+                   cap_ms: i64) -> Str {
+    let inbox_items: Vec<ThInboxItem> = th_wait_host_inbox(host);
+    let steer: i64 = th_wait_interrupt(&inbox_items);
+    if steer != 0 {
+        let empty: Vec<ThFinished> = Vec::new();
+        return th_wait_respond(host, steer, cap_ms, &empty, &empty);
+    };
+    let pending_ids: Vec<Str> = Vec::new();
+    let finished: Vec<ThFinished> = Vec::new();
+    let i: i64 = 0;
+    while i < len(inbox_items) {
+        let item: ThInboxItem = inbox_items[i];
+        if th_eq_lit(item.kind, "synthetic") {
+            let job_id: ThStrOpt = th_assoc_str(&item.metadata,
+                                                th_s("jobID"));
+            if !job_id.has {
+                job_id = th_assoc_str(&item.metadata, th_s("childID"));
+            };
+            if job_id.has {
+                pending_ids.push(job_id.value);
+                host[0].log.push(th_cat(th_s("cancel_inbox:"), item.id));
+                let cancelled: bool = false;
+                if host[0].cancel_pos < len(host[0].cancel_queue) {
+                    cancelled = host[0].cancel_queue[host[0].cancel_pos];
+                    host[0].cancel_pos = host[0].cancel_pos + 1;
+                };
+                if cancelled {
+                    let status: Str = th_s("completed");
+                    let state: ThStrOpt = th_assoc_str(&item.metadata,
+                                                       th_s("state"));
+                    if state.has { status = state.value; };
+                    let has_output_length: bool = false;
+                    let output_length: i64 = 0;
+                    let source: ThStrOpt = th_assoc_str(&item.metadata,
+                                                        th_s("source"));
+                    let raw: Option<JsonT> = th_assoc(&item.metadata,
+                                                      th_s("outputLength"));
+                    if source.has && th_eq_lit(source.value, "shell") {
+                        let parsed: ThIntOpt = match raw {
+                            Some(value) => {
+                                let v: JsonT = value;
+                                match v {
+                                    JsonT::JNumber(text) => {
+                                        th_int_of_string_opt(text)
+                                    },
+                                    _ => { th_no_int() }
+                                }
+                            },
+                            None => { th_no_int() }
+                        };
+                        if parsed.has {
+                            has_output_length = true;
+                            output_length = parsed.value;
+                        };
+                    };
+                    let entry: ThFinished = th_finished_new();
+                    entry.id = job_id.value;
+                    entry.status = status;
+                    entry.has_body = true;
+                    entry.body = th_wait_extract_background_body(item.text);
+                    entry.has_output_length = has_output_length;
+                    entry.output_length = output_length;
+                    finished.push(entry);
+                };
+            };
+        };
+        i = i + 1;
+    }
+    if len(finished) > 0 {
+        let empty: Vec<ThFinished> = Vec::new();
+        return th_wait_respond(host, 0, cap_ms, &finished, &empty);
+    };
+    let jobs: Vec<ThJob> = th_wait_host_jobs(host);
+    let watch: Vec<ThJob> = Vec::new();
+    let a: i64 = 0;
+    while a < len(jobs) {
+        if !th_str_in(&pending_ids, jobs[a].id) {
+            watch.push(jobs[a]);
+        };
+        a = a + 1;
+    }
+    let inline_kinds: Vec<Str> = th_wait_inline_kinds();
+    let claimable: Vec<Str> = Vec::new();
+    let running_ids: Vec<Str> = Vec::new();
+    let b: i64 = 0;
+    while b < len(watch) {
+        if th_str_in(&inline_kinds, watch[b].kind) {
+            claimable.push(watch[b].id);
+        };
+        if th_eq_lit(watch[b].status, "running") {
+            running_ids.push(watch[b].id);
+        };
+        b = b + 1;
+    }
+    if len(running_ids) == 0 {
+        return th_s("No background jobs are currently running.");
+    };
+    // collect: the host step evaluates the check closure
+    // collect_checks times, then returns the scripted
+    // (woke_by, collected).
+    host[0].log.push(th_cat(th_cat(th_cat(th_cat(th_cat(
+        th_s("collect:"), th_join(&claimable, th_s(","))),
+        th_s("|")), th_join(&running_ids, th_s(","))),
+        th_s("|")), th_int_str(cap_ms)));
+    let checks: i64 = 0;
+    while checks < host[0].collect_checks {
+        let fresh: Vec<ThInboxItem> = th_wait_host_inbox(host);
+        let reason: i64 = th_wait_interrupt(&fresh);
+        host[0].log.push(th_cat(th_s("check:"),
+                                th_int_str(reason)));
+        checks = checks + 1;
+    }
+    let woke_kind: i64 = host[0].collect.woke_kind;
+    let collected: Vec<ThFinished> = host[0].collect.finished;
+    let unclaimed: Vec<ThFinished> = Vec::new();
+    let c: i64 = 0;
+    while c < len(running_ids) {
+        let id: Str = running_ids[c];
+        if !th_str_in(&claimable, id) {
+            host[0].log.push(th_cat(th_s("get:"), id));
+            let info: ThGetResp = ThGetResp { has: false,
+                                              job: th_job_new() };
+            if host[0].get_pos < len(host[0].get_queue) {
+                info = host[0].get_queue[host[0].get_pos];
+                host[0].get_pos = host[0].get_pos + 1;
+            };
+            let still_running: bool = info.has
+                && th_eq_lit(info.job.status, "running");
+            if !still_running {
+                let entry: ThFinished = th_finished_new();
+                entry.id = id;
+                if info.has {
+                    entry.status = info.job.status;
+                    if info.job.has_completed {
+                        let duration: i64 =
+                            info.job.completed_ms - info.job.started_ms;
+                        if duration < 0 { duration = 0; };
+                        entry.has_duration = true;
+                        entry.duration_ms = duration;
+                    };
+                } else {
+                    entry.status = th_s("completed");
+                };
+                unclaimed.push(entry);
+            };
+        };
+        c = c + 1;
+    }
+    return th_wait_respond(host, woke_kind, cap_ms, &collected,
+                           &unclaimed);
+}
+
+// ---------- cancel ----------
+
+fn th_cancel_name() -> Str { return th_s("cancel"); }
+fn th_cancel_id() -> Str { return th_s("opencode.tool.cancel"); }
+fn th_cancel_codemode() -> bool { return false; }
+
+fn th_cancel_description() -> Str {
+    return th_s("Cancel background work by the id from its <background-result> tag or the call that started it. A cancelled job sends no <background-result>; this call's result is the last word on it.");
+}
+
+fn th_cancel_input_description() -> Str {
+    return th_s("Ids of the background work to cancel.");
+}
+
+// outcome kind: 0 Cancelled, 1 Finished, 2 Missing.
+fn th_cancel_line(outcome: i64, id: Str) -> Str {
+    if outcome == 0 {
+        return th_cat(th_cat(th_s("Cancelled "), id), th_s("."));
+    };
+    if outcome == 1 {
+        return th_cat(id, th_s(" had already finished."));
+    };
+    return th_cat(th_cat(th_s("No running background work with id "), id),
+                  th_s("."));
+}
+
+struct ThCancelHost {
+    outcome_queue: Vec<i64>,
+    outcome_pos: i64,
+    log: Vec<Str>,
+}
+
+fn th_cancel_host_new() -> ThCancelHost {
+    let queue: Vec<i64> = Vec::new();
+    let log: Vec<Str> = Vec::new();
+    return ThCancelHost { outcome_queue: queue, outcome_pos: 0, log: log };
+}
+
+fn th_cancel_execute(host: &Vec<ThCancelHost>, ids: &Vec<Str>) -> Str {
+    let seen: Vec<Str> = Vec::new();
+    let lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ids) {
+        if !th_str_in(&seen, ids[i]) {
+            seen.push(ids[i]);
+            host[0].log.push(th_cat(th_s("outcome:"), ids[i]));
+            let outcome: i64 = 2;
+            if host[0].outcome_pos < len(host[0].outcome_queue) {
+                outcome = host[0].outcome_queue[host[0].outcome_pos];
+                host[0].outcome_pos = host[0].outcome_pos + 1;
+            };
+            lines.push(th_cancel_line(outcome, ids[i]));
+        };
+        i = i + 1;
+    }
+    return th_join(&lines, th_s("\n"));
+}
+
+// ---------- env-secret (request_secret) ----------
+
+fn th_env_name() -> Str { return th_s("request_secret"); }
+fn th_env_id() -> Str { return th_s("opencode.tool.env-secret"); }
+fn th_env_codemode() -> bool { return false; }
+
+fn th_env_description() -> Str {
+    return th_s("Request a named environment secret (such as an API key) from the user via a masked, write-only UI prompt.\nUse this tool when a command or task requires an environment variable secret (e.g. ELEVENLABS_API_KEY) that is not currently configured.\nThe user enters the secret directly into OpenCode's local secret store; this tool returns only confirmation that it is set and injected into shell commands (outputs are best-effort scrubbed).");
+}
+
+fn th_env_name_description() -> Str {
+    return th_s("Environment variable name to request (uppercase POSIX identifier, e.g. ELEVENLABS_API_KEY)");
+}
+
+fn th_env_reason_description() -> Str {
+    return th_s("Short explanation shown to the user describing why this secret is needed");
+}
+
+fn th_env_scope_description() -> Str {
+    return th_s("Suggested scope for storing the secret: project (default) or global");
+}
+
+fn th_env_valid_name(value: Str) -> bool {
+    let length: i64 = th_len(value);
+    if length < 1 || length > 128 { return false; };
+    let first: i64 = th_byte(value, 0);
+    if !(first == 95 || (first >= 65 && first <= 90)) { return false; };
+    let i: i64 = 0;
+    while i < length {
+        let c: i64 = th_byte(value, i);
+        if !(c == 95 || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn th_env_reserved_names() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(th_s("PATH"));
+    out.push(th_s("HOME"));
+    out.push(th_s("USER"));
+    out.push(th_s("SHELL"));
+    out.push(th_s("IFS"));
+    out.push(th_s("LD_PRELOAD"));
+    out.push(th_s("LD_LIBRARY_PATH"));
+    out.push(th_s("DYLD_INSERT_LIBRARIES"));
+    out.push(th_s("DYLD_LIBRARY_PATH"));
+    out.push(th_s("NODE_OPTIONS"));
+    out.push(th_s("BUN_OPTIONS"));
+    out.push(th_s("OPENCODE_SESSION_ID"));
+    out.push(th_s("OPENCODE_PASSWORD"));
+    out.push(th_s("OPENCODE_FLAGS"));
+    out.push(th_s("OPENCODE_CONFIG"));
+    return out;
+}
+
+// scope kind: 0 Project, 1 Global.
+fn th_env_scope_to_string(scope: i64) -> Str {
+    if scope == 0 { return th_s("project"); };
+    return th_s("global");
+}
+
+// -1 = None.
+fn th_env_scope_of_string(text: Str) -> i64 {
+    if th_eq_lit(text, "project") { return 0; };
+    if th_eq_lit(text, "global") { return 1; };
+    return 0 - 1;
+}
+
+struct ThEnvSummary {
+    name: Str,
+    scope: i64,
+}
+
+struct ThEnvInput {
+    name: Str,
+    has_reason: bool,
+    reason: Str,
+    scope: i64,
+}
+
+struct ThEnvResult {
+    ok: bool,
+    err_message: Str,
+    has_err_metadata: bool,
+    err_metadata_text: Str,
+    output_name: Str,
+    output_status: Str,
+    output_scope: i64,
+    content: Str,
+    metadata_text: Str,
+}
+
+fn th_env_permission_request(input: &ThEnvInput) -> ThPermReq {
+    let resources: Vec<Str> = Vec::new();
+    resources.push(input.name);
+    let save: Vec<Str> = Vec::new();
+    save.push(th_s("*"));
+    return ThPermReq {
+        action: th_env_name(), resources: resources,
+        has_save: true, save: save
+    };
+}
+
+struct ThEnvSummaryOpt {
+    has: bool,
+    summary: ThEnvSummary,
+}
+
+fn th_env_find_effective(items: &Vec<ThEnvSummary>,
+                         target: Str) -> ThEnvSummaryOpt {
+    let scope: i64 = 0;
+    while scope <= 1 {
+        let i: i64 = 0;
+        while i < len(items) {
+            if th_eq(items[i].name, target) && items[i].scope == scope {
+                return ThEnvSummaryOpt { has: true, summary: items[i] };
+            };
+            i = i + 1;
+        }
+        scope = scope + 1;
+    }
+    return ThEnvSummaryOpt {
+        has: false,
+        summary: ThEnvSummary { name: th_s(""), scope: 0 }
+    };
+}
+
+fn th_env_fallback_message(name: Str, has_reason: bool,
+                           reason: Str) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    if has_reason { parts.push(reason); };
+    parts.push(th_cat(th_cat(th_cat(th_cat(
+        th_s("Add "), name),
+        th_s(" in OpenCode Secrets: in the desktop app, open Settings › Secrets or type /secret ")),
+        name),
+        th_s(" in the composer. Don't paste the value here.")));
+    return th_join(&parts, th_s("\n\n"));
+}
+
+struct ThEnvFormRequest {
+    title: Str,
+    message: Str,
+    name: Str,
+    has_reason: bool,
+    reason: Str,
+    default_scope: i64,
+}
+
+// form_state kind: 0 Answered {status, scope (-1=None)},
+// 1 Cancelled {has_message, message}.
+struct ThEnvFormState {
+    kind: i64,
+    status: Str,
+    scope: i64,
+    has_message: bool,
+    message: Str,
+}
+
+fn th_env_settled(summary: &ThEnvSummary, status: Str) -> ThEnvResult {
+    let content: Str = th_s("");
+    if th_eq_lit(status, "already_set") {
+        content = th_cat(th_cat(th_cat(summary.name,
+            th_s(" is already set (")),
+            th_env_scope_to_string(summary.scope)),
+            th_s(" scope) and available in shell commands."));
+    } else {
+        content = th_cat(th_cat(th_cat(summary.name,
+            th_s(" is now set (")),
+            th_env_scope_to_string(summary.scope)),
+            th_s(" scope) and available in shell commands."));
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: th_s("name"),
+                             value: JsonT::JString(summary.name) });
+    fields.push(JsonTField {
+        key: th_s("scope"),
+        value: JsonT::JString(th_env_scope_to_string(summary.scope)) });
+    fields.push(JsonTField { key: th_s("status"),
+                             value: JsonT::JString(status) });
+    let metadata: JsonT = JsonT::JObject(fields);
+    return ThEnvResult {
+        ok: true, err_message: th_s(""), has_err_metadata: false,
+        err_metadata_text: th_s(""), output_name: summary.name,
+        output_status: status, output_scope: summary.scope,
+        content: content, metadata_text: jsonm_to_string(&metadata)
+    };
+}
+
+fn th_env_error(message: Str, has_metadata: bool,
+                metadata_text: Str) -> ThEnvResult {
+    return ThEnvResult {
+        ok: false, err_message: message,
+        has_err_metadata: has_metadata,
+        err_metadata_text: metadata_text, output_name: th_s(""),
+        output_status: th_s(""), output_scope: 0,
+        content: th_s(""), metadata_text: th_s("")
+    };
+}
+
+struct ThEnvGlobals {
+    has_form_tool: bool,
+    form_tool_message: Str,
+    form_tool_id: Str,
+    has_last_error: bool,
+    last_error_text: Str,
+}
+
+fn th_env_globals_new() -> ThEnvGlobals {
+    return ThEnvGlobals {
+        has_form_tool: false, form_tool_message: th_s(""),
+        form_tool_id: th_s(""), has_last_error: false,
+        last_error_text: th_s("")
+    };
+}
+
+fn th_env_set_form_tool(globals: &Vec<ThEnvGlobals>, has: bool,
+                        message: Str, id: Str) {
+    globals[0].has_form_tool = has;
+    globals[0].form_tool_message = message;
+    globals[0].form_tool_id = id;
+}
+
+struct ThEnvSummaryList {
+    items: Vec<ThEnvSummary>,
+}
+
+struct ThEnvHost {
+    auth_queue: Vec<bool>,
+    auth_pos: i64,
+    list_queue: Vec<ThEnvSummaryList>,
+    list_pos: i64,
+    ask_queue: Vec<ThEnvFormState>,
+    ask_pos: i64,
+    log: Vec<Str>,
+}
+
+fn th_env_host_new() -> ThEnvHost {
+    let auth_queue: Vec<bool> = Vec::new();
+    let list_queue: Vec<ThEnvSummaryList> = Vec::new();
+    let ask_queue: Vec<ThEnvFormState> = Vec::new();
+    let log: Vec<Str> = Vec::new();
+    return ThEnvHost {
+        auth_queue: auth_queue, auth_pos: 0,
+        list_queue: list_queue, list_pos: 0,
+        ask_queue: ask_queue, ask_pos: 0, log: log
+    };
+}
+
+fn th_env_host_list(host: &Vec<ThEnvHost>) -> Vec<ThEnvSummary> {
+    host[0].log.push(th_s("list"));
+    let out: Vec<ThEnvSummary> = Vec::new();
+    if host[0].list_pos < len(host[0].list_queue) {
+        let items: Vec<ThEnvSummary> =
+            host[0].list_queue[host[0].list_pos].items;
+        host[0].list_pos = host[0].list_pos + 1;
+        let i: i64 = 0;
+        while i < len(items) {
+            out.push(items[i]);
+            i = i + 1;
+        }
+    };
+    return out;
+}
+
+fn th_env_execute_with_metadata(host: &Vec<ThEnvHost>,
+                                globals: &Vec<ThEnvGlobals>,
+                                input: &ThEnvInput) -> ThEnvResult {
+    globals[0].has_last_error = false;
+    globals[0].last_error_text = th_s("");
+    if !th_env_valid_name(input.name) {
+        return th_env_error(th_cat(th_s("Invalid secret name: "),
+                                   input.name), false, th_s(""));
+    };
+    let req: ThPermReq = th_env_permission_request(input);
+    host[0].log.push(th_cat(th_s("authorize:"), th_perm_req_text(&req)));
+    let authorized: bool = false;
+    if host[0].auth_pos < len(host[0].auth_queue) {
+        authorized = host[0].auth_queue[host[0].auth_pos];
+        host[0].auth_pos = host[0].auth_pos + 1;
+    };
+    if !authorized {
+        return th_env_error(th_cat(th_s("Permission denied: "),
+                                   th_env_name()), false, th_s(""));
+    };
+    let existing_list: Vec<ThEnvSummary> = th_env_host_list(host);
+    let existing: ThEnvSummaryOpt =
+        th_env_find_effective(&existing_list, input.name);
+    if existing.has {
+        return th_env_settled(&existing.summary, th_s("already_set"));
+    };
+    return th_env_execute_ask(host, globals, input);
+}
+
+fn th_env_execute_ask(host: &Vec<ThEnvHost>,
+                      globals: &Vec<ThEnvGlobals>,
+                      input: &ThEnvInput) -> ThEnvResult {
+    let default_scope: i64 = input.scope;
+    if default_scope < 0 { default_scope = 0; };
+    let request: ThEnvFormRequest = ThEnvFormRequest {
+        title: th_cat(th_s("Provide "), input.name),
+        message: th_env_fallback_message(input.name, input.has_reason,
+                                         input.reason),
+        name: input.name, has_reason: input.has_reason,
+        reason: input.reason, default_scope: default_scope
+    };
+    let reason_text: Str = th_s("-");
+    if request.has_reason { reason_text = request.reason; };
+    host[0].log.push(th_cat(th_cat(th_cat(th_cat(th_cat(th_cat(
+        th_s("ask:"), request.title), th_s("|")), request.message),
+        th_s("|")), request.name), th_s("|")));
+    host[0].log[len(host[0].log) - 1] = th_cat(th_cat(th_cat(
+        host[0].log[len(host[0].log) - 1], reason_text), th_s("|")),
+        th_env_scope_to_string(request.default_scope));
+    let state: ThEnvFormState = ThEnvFormState {
+        kind: 1, status: th_s(""), scope: 0 - 1,
+        has_message: false, message: th_s("")
+    };
+    if host[0].ask_pos < len(host[0].ask_queue) {
+        state = host[0].ask_queue[host[0].ask_pos];
+        host[0].ask_pos = host[0].ask_pos + 1;
+    };
+    return th_env_settle_state(host, globals, input, &state);
+}
+
+fn th_env_flag_error(globals: &Vec<ThEnvGlobals>, name: Str,
+                     flag: Str, message: Str) -> ThEnvResult {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: th_s("name"),
+                             value: JsonT::JString(name) });
+    fields.push(JsonTField { key: flag, value: JsonT::JBool(true) });
+    let metadata: JsonT = JsonT::JObject(fields);
+    let metadata_text: Str = jsonm_to_string(&metadata);
+    globals[0].has_last_error = true;
+    globals[0].last_error_text = metadata_text;
+    return th_env_error(message, true, metadata_text);
+}
+
+fn th_env_settle_state(host: &Vec<ThEnvHost>,
+                       globals: &Vec<ThEnvGlobals>,
+                       input: &ThEnvInput,
+                       state: &ThEnvFormState) -> ThEnvResult {
+    if state.kind == 1 {
+        let message: Str = th_cat(th_cat(
+            th_s("The secret request for "), input.name),
+            th_s(" was cancelled before a value was provided."));
+        if state.has_message { message = state.message; };
+        return th_env_flag_error(globals, input.name,
+                                 th_s("cancelled"), message);
+    };
+    if th_eq_lit(state.status, "skipped") {
+        return th_env_flag_error(globals, input.name, th_s("skipped"),
+            th_cat(th_cat(th_s("The user chose not to provide "),
+                          input.name), th_s(" now.")));
+    };
+    let saved_list: Vec<ThEnvSummary> = th_env_host_list(host);
+    let saved: ThEnvSummaryOpt =
+        th_env_find_effective(&saved_list, input.name);
+    if !saved.has {
+        return th_env_error(th_cat(th_cat(th_cat(input.name,
+            th_s(" is still not set. The user has to add it in OpenCode Secrets (the desktop app's Settings › Secrets, or /secret ")),
+            input.name),
+            th_s(" in its composer) before shell commands can use it.")),
+            false, th_s(""));
+    };
+    return th_env_settled(&saved.summary, th_s("set"));
+}
+
+// execute: errors map to the bare message (metadata still
+// lands in globals.last_error, as in the original).
+fn th_env_execute(host: &Vec<ThEnvHost>, globals: &Vec<ThEnvGlobals>,
+                  input: &ThEnvInput) -> ThEnvResult {
+    return th_env_execute_with_metadata(host, globals, input);
+}
+
+// ---------- redactor ----------
+
+fn th_env_min_secret_length() -> i64 { return 6; }
+
+fn th_env_base64(text: Str, url: bool) -> Str {
+    let alphabet: Str = th_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    if url {
+        alphabet = th_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+    };
+    let length: i64 = th_len(text);
+    let out: Str = th_s("");
+    let i: i64 = 0;
+    while i < length {
+        let a: i64 = th_byte(text, i);
+        let has_b: bool = i + 1 < length;
+        let has_c: bool = i + 2 < length;
+        let b: i64 = 0;
+        if has_b { b = th_byte(text, i + 1); };
+        let c: i64 = 0;
+        if has_c { c = th_byte(text, i + 2); };
+        out = th_cat(out, th_sub(alphabet, a >> 2, 1));
+        out = th_cat(out, th_sub(alphabet,
+                                 ((a & 3) << 4) | (b >> 4), 1));
+        if has_b {
+            out = th_cat(out, th_sub(alphabet,
+                                     ((b & 15) << 2) | (c >> 6), 1));
+        } else if !url {
+            out = th_cat(out, th_s("="));
+        };
+        if has_c {
+            out = th_cat(out, th_sub(alphabet, c & 63, 1));
+        } else if !url {
+            out = th_cat(out, th_s("="));
+        };
+        i = i + 3;
+    }
+    return out;
+}
+
+fn th_env_json_escaped(raw: Str) -> Str {
+    let value: JsonT = JsonT::JString(raw);
+    let quoted: Str = jsonm_to_string(&value);
+    return th_sub(quoted, 1, th_len(quoted) - 2);
+}
+
+fn th_env_uri_encoded(raw: Str) -> Str {
+    let hex: Str = th_s("0123456789ABCDEF");
+    let out: Str = th_s("");
+    let i: i64 = 0;
+    while i < th_len(raw) {
+        let c: i64 = th_byte(raw, i);
+        let unreserved: bool =
+            (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || (c >= 48 && c <= 57)
+            || c == 45 || c == 95 || c == 46 || c == 126
+            || c == 33 || c == 39 || c == 40 || c == 41 || c == 42;
+        if unreserved {
+            out = th_cat(out, th_sub(raw, i, 1));
+        } else {
+            out = th_cat(out, th_cat(th_cat(th_s("%"),
+                th_sub(hex, c / 16, 1)), th_sub(hex, c % 16, 1)));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn th_env_variants(raw: Str) -> Vec<Str> {
+    let result: Vec<Str> = Vec::new();
+    th_env_variants_add(&result, raw);
+    let trimmed: Str = th_trim(raw);
+    if !th_eq(trimmed, raw) {
+        th_env_variants_add(&result, trimmed);
+    };
+    th_env_variants_add(&result, th_env_base64(raw, false));
+    th_env_variants_add(&result, th_env_base64(raw, true));
+    th_env_variants_add(&result,
+                        th_env_base64(th_cat(raw, th_s("\n")), false));
+    let escaped: Str = th_env_json_escaped(raw);
+    if !th_eq(escaped, raw) {
+        th_env_variants_add(&result, escaped);
+    };
+    let encoded: Str = th_env_uri_encoded(raw);
+    if !th_eq(encoded, raw) {
+        th_env_variants_add(&result, encoded);
+        let lower: Str = th_s("");
+        let i: i64 = 0;
+        while i < th_len(encoded) {
+            if th_byte(encoded, i) == 37 && i + 2 < th_len(encoded) {
+                lower = th_cat(lower, th_s("%"));
+                lower = th_cat(lower, th_lower_ascii(
+                    th_sub(encoded, i + 1, 1)));
+                lower = th_cat(lower, th_lower_ascii(
+                    th_sub(encoded, i + 2, 1)));
+                i = i + 3;
+            } else {
+                lower = th_cat(lower, th_sub(encoded, i, 1));
+                i = i + 1;
+            };
+        }
+        if !th_eq(lower, encoded) {
+            th_env_variants_add(&result, lower);
+        };
+    };
+    return result;
+}
+
+fn th_env_variants_add(result: &Vec<Str>, candidate: Str) {
+    if th_len(candidate) >= th_env_min_secret_length()
+        && !th_str_in(result, candidate) {
+        result.push(candidate);
+    };
+}
+
+struct ThNeedle {
+    needle: Str,
+    replacement: Str,
+}
+
+struct ThRedactor {
+    active: bool,
+    max_needle_length: i64,
+    needles: Vec<ThNeedle>,
+}
+
+fn th_env_create_redactor(secrets: Vec<ThPair>,
+                          retired: Vec<ThPair>) -> ThRedactor {
+    let needles: Vec<ThNeedle> = Vec::new();
+    th_env_register(&needles, &secrets);
+    th_env_register(&needles, &retired);
+    if len(needles) == 0 {
+        return ThRedactor { active: false, max_needle_length: 0,
+                            needles: needles };
+    };
+    // Stable insertion sort by descending needle length.
+    let a: i64 = 1;
+    while a < len(needles) {
+        let cur: ThNeedle = needles[a];
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while b >= 0 && shifting {
+            if th_len(needles[b].needle) < th_len(cur.needle) {
+                needles[b + 1] = needles[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        needles[b + 1] = cur;
+        a = a + 1;
+    }
+    return ThRedactor {
+        active: true,
+        max_needle_length: th_len(needles[0].needle),
+        needles: needles
+    };
+}
+
+fn th_env_register(needles: &Vec<ThNeedle>, pairs: &Vec<ThPair>) {
+    let i: i64 = 0;
+    while i < len(pairs) {
+        let replacement: Str = th_cat(th_cat(th_s("[REDACTED:"),
+                                             pairs[i].key), th_s("]"));
+        let variants: Vec<Str> = th_env_variants(pairs[i].value);
+        let j: i64 = 0;
+        while j < len(variants) {
+            let seen: bool = false;
+            let k: i64 = 0;
+            while k < len(needles) {
+                if th_eq(needles[k].needle, variants[j]) {
+                    seen = true;
+                };
+                k = k + 1;
+            }
+            if !seen {
+                needles.push(ThNeedle { needle: variants[j],
+                                        replacement: replacement });
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn th_redact_text(redactor: &ThRedactor, input: Str) -> Str {
+    if !redactor.active { return input; };
+    if th_len(input) < th_env_min_secret_length() { return input; };
+    let out: Str = th_s("");
+    let i: i64 = 0;
+    while i < th_len(input) {
+        let matched: i64 = 0 - 1;
+        let j: i64 = 0;
+        while j < len(redactor.needles) && matched < 0 {
+            let needle: Str = redactor.needles[j].needle;
+            if i + th_len(needle) <= th_len(input)
+                && th_eq(th_sub(input, i, th_len(needle)), needle) {
+                matched = j;
+            };
+            j = j + 1;
+        }
+        if matched >= 0 {
+            out = th_cat(out, redactor.needles[matched].replacement);
+            i = i + th_len(redactor.needles[matched].needle);
+        } else {
+            out = th_cat(out, th_sub(input, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn th_redact_value(redactor: &ThRedactor, value: &JsonT) -> JsonT {
+    if !redactor.active {
+        return json_t_clone(value);
+    };
+    return match value {
+        JsonT::JString(s) => {
+            JsonT::JString(th_redact_text(redactor, s))
+        },
+        JsonT::JArray(items) => {
+            let its: Vec<JsonT> = items;
+            JsonT::JArray(th_redact_items(redactor, &its))
+        },
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            JsonT::JObject(th_redact_fields(redactor, &fs))
+        },
+        _ => { json_t_clone(value) }
+    };
+}
+
+fn th_redact_items(redactor: &ThRedactor,
+                   items: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(th_redact_value(redactor, &items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn th_redact_fields(redactor: &ThRedactor,
+                    fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField {
+            key: th_redact_text(redactor, fields[i].key),
+            value: th_redact_value(redactor, &fields[i].value)
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- websearch service + providers ----------
+
+struct ThProvider {
+    id: Str,
+    name: Str,
+    env: Str,
+}
+
+fn th_ws_providers() -> Vec<ThProvider> {
+    let out: Vec<ThProvider> = Vec::new();
+    out.push(ThProvider { id: th_s("exa"), name: th_s("Exa"),
+                          env: th_s("EXA_API_KEY") });
+    out.push(ThProvider { id: th_s("firecrawl"), name: th_s("Firecrawl"),
+                          env: th_s("FIRECRAWL_API_KEY") });
+    out.push(ThProvider { id: th_s("parallel"), name: th_s("Parallel"),
+                          env: th_s("PARALLEL_API_KEY") });
+    out.push(ThProvider { id: th_s("tavily"), name: th_s("Tavily"),
+                          env: th_s("TAVILY_API_KEY") });
+    out.push(ThProvider { id: th_s("tinyfish"), name: th_s("TinyFish"),
+                          env: th_s("TINYFISH_API_KEY") });
+    return out;
+}
+
+fn th_ws_hosted_provider() -> ThProvider {
+    return ThProvider { id: th_s("opencode"),
+                        name: th_s("OpenCode Web Search"),
+                        env: th_s("OPENCODE_API_KEY") };
+}
+
+// Stable sort by name (String.compare; the original's
+// localeCompare agrees on these ASCII names).
+fn th_ws_sort_providers(list: &Vec<ThProvider>) -> Vec<ThProvider> {
+    let out: Vec<ThProvider> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        out.push(list[i]);
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(out) {
+        let cur: ThProvider = out[a];
+        let b: i64 = a - 1;
+        let shifting: bool = true;
+        while b >= 0 && shifting {
+            if th_compare(out[b].name, cur.name) > 0 {
+                out[b + 1] = out[b];
+                b = b - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        out[b + 1] = cur;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn th_ws_providers_sorted() -> Vec<ThProvider> {
+    let providers: Vec<ThProvider> = th_ws_providers();
+    return th_ws_sort_providers(&providers);
+}
+
+fn th_ws_provider_key() -> Str { return th_s("websearch:provider"); }
+
+// selection kind: 0 Random, 1 Provider, 2 Disabled;
+// has=false is the option None.
+struct ThSelection {
+    has: bool,
+    kind: i64,
+    id: Str,
+}
+
+fn th_ws_no_selection() -> ThSelection {
+    return ThSelection { has: false, kind: 0, id: th_s("") };
+}
+
+fn th_ws_sel(kind: i64, id: Str) -> ThSelection {
+    return ThSelection { has: true, kind: kind, id: id };
+}
+
+fn th_ws_selection_equal(a: &ThSelection, b: &ThSelection) -> bool {
+    if a.has != b.has { return false; };
+    if !a.has { return true; };
+    if a.kind != b.kind { return false; };
+    if a.kind == 1 { return th_eq(a.id, b.id); };
+    return true;
+}
+
+fn th_ws_selection_to_json(selection: &ThSelection) -> JsonT {
+    if selection.kind == 0 { return JsonT::JString(th_s("random")); };
+    if selection.kind == 1 { return JsonT::JString(selection.id); };
+    return JsonT::JBool(false);
+}
+
+fn th_ws_selection_of_json(value: &JsonT) -> ThSelection {
+    return match value {
+        JsonT::JString(s) => {
+            if th_eq_lit(s, "random") {
+                th_ws_sel(0, th_s(""))
+            } else {
+                th_ws_sel(1, s)
+            }
+        },
+        JsonT::JBool(b) => {
+            if b { th_ws_no_selection() }
+            else { th_ws_sel(2, th_s("")) }
+        },
+        _ => { th_ws_no_selection() }
+    };
+}
+
+fn th_ws_selection_of_config(value: &JsonT) -> ThSelection {
+    return match value {
+        JsonT::JBool(b) => {
+            if b { th_ws_no_selection() }
+            else { th_ws_sel(2, th_s("")) }
+        },
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            let provider: ThStrOpt = th_assoc_str(&fs, th_s("provider"));
+            if !provider.has {
+                th_ws_no_selection()
+            } else if th_eq_lit(provider.value, "random") {
+                th_ws_sel(0, th_s(""))
+            } else {
+                th_ws_sel(1, provider.value)
+            }
+        },
+        _ => { th_ws_no_selection() }
+    };
+}
+
+struct ThSearchResult {
+    url: Str,
+    has_title: bool,
+    title: Str,
+    has_content: bool,
+    content: Str,
+    has_published: bool,
+    published_bits: u64,
+}
+
+fn th_ws_search_result_new() -> ThSearchResult {
+    return ThSearchResult {
+        url: th_s(""), has_title: false, title: th_s(""),
+        has_content: false, content: th_s(""),
+        has_published: false, published_bits: 0
+    };
+}
+
+// search_error kind: 0 Provider_required,
+// 1 Provider_not_found(id), 2 Disabled, 3 Request.
+struct ThWsError {
+    kind: i64,
+    provider_id: Str,
+    has_status: bool,
+    status: i64,
+    has_mcp_message: bool,
+    mcp_message: Str,
+}
+
+fn th_ws_error_new() -> ThWsError {
+    return ThWsError {
+        kind: 0, provider_id: th_s(""), has_status: false,
+        status: 0, has_mcp_message: false, mcp_message: th_s("")
+    };
+}
+
+struct ThExecError {
+    has_status: bool,
+    status: i64,
+    has_retry_after: bool,
+    retry_after: Str,
+    has_mcp_message: bool,
+    mcp_message: Str,
+    message: Str,
+}
+
+fn th_ws_execute_error_new() -> ThExecError {
+    return ThExecError {
+        has_status: false, status: 0, has_retry_after: false,
+        retry_after: th_s(""), has_mcp_message: false,
+        mcp_message: th_s(""), message: th_s("")
+    };
+}
+
+fn th_ws_execute_error(message: Str) -> ThExecError {
+    let error: ThExecError = th_ws_execute_error_new();
+    error.message = message;
+    return error;
+}
+
+struct ThExecResult {
+    ok: bool,
+    results: Vec<ThSearchResult>,
+    error: ThExecError,
+}
+
+fn th_ws_exec_ok(results: Vec<ThSearchResult>) -> ThExecResult {
+    return ThExecResult { ok: true, results: results,
+                          error: th_ws_execute_error_new() };
+}
+
+fn th_ws_exec_error(error: ThExecError) -> ThExecResult {
+    let results: Vec<ThSearchResult> = Vec::new();
+    return ThExecResult { ok: false, results: results, error: error };
+}
+
+struct ThPref {
+    has_session: bool,
+    session: Str,
+    has_id: bool,
+    id: Str,
+}
+
+struct ThCooldown {
+    id: Str,
+    until: i64,
+    error: ThWsError,
+}
+
+struct ThService {
+    providers: Vec<ThProvider>,
+    configured: ThSelection,
+    has_kv: bool,
+    kv_text: Str,
+    execute_queue: Vec<ThExecResult>,
+    execute_pos: i64,
+    now_queue: Vec<i64>,
+    now_pos: i64,
+    random_queue: Vec<u64>,
+    random_pos: i64,
+    preferred: Vec<ThPref>,
+    cooldowns: Vec<ThCooldown>,
+    log: Vec<Str>,
+}
+
+fn th_ws_service_new() -> ThService {
+    let execute_queue: Vec<ThExecResult> = Vec::new();
+    let now_queue: Vec<i64> = Vec::new();
+    let random_queue: Vec<u64> = Vec::new();
+    let preferred: Vec<ThPref> = Vec::new();
+    let cooldowns: Vec<ThCooldown> = Vec::new();
+    let log: Vec<Str> = Vec::new();
+    return ThService {
+        providers: th_ws_providers(),
+        configured: th_ws_no_selection(),
+        has_kv: false, kv_text: th_s(""),
+        execute_queue: execute_queue, execute_pos: 0,
+        now_queue: now_queue, now_pos: 0,
+        random_queue: random_queue, random_pos: 0,
+        preferred: preferred, cooldowns: cooldowns, log: log
+    };
+}
+
+fn th_ws_known_in(list: &Vec<ThProvider>, id: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if th_eq(list[i].id, id) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn th_ws_known(id: Str) -> bool {
+    let providers: Vec<ThProvider> = th_ws_providers();
+    return th_ws_known_in(&providers, id);
+}
+
+fn th_ws_find_provider(list: &Vec<ThProvider>, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(list) {
+        if th_eq(list[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn th_ws_service_now(service: &Vec<ThService>) -> i64 {
+    service[0].log.push(th_s("now"));
+    if service[0].now_pos < len(service[0].now_queue) {
+        let value: i64 = service[0].now_queue[service[0].now_pos];
+        service[0].now_pos = service[0].now_pos + 1;
+        return value;
+    };
+    if len(service[0].now_queue) > 0 {
+        return service[0].now_queue[len(service[0].now_queue) - 1];
+    };
+    return 0;
+}
+
+fn th_ws_service_random(service: &Vec<ThService>) -> f64 {
+    service[0].log.push(th_s("random"));
+    let bits: u64 = 0;
+    if service[0].random_pos < len(service[0].random_queue) {
+        bits = service[0].random_queue[service[0].random_pos];
+        service[0].random_pos = service[0].random_pos + 1;
+    } else if len(service[0].random_queue) > 0 {
+        bits = service[0].random_queue[len(service[0].random_queue) - 1];
+    };
+    return f64_from_bits(bits);
+}
+
+fn th_ws_selection(service: &Vec<ThService>) -> ThSelection {
+    let configured: ThSelection = service[0].configured;
+    if configured.has && (configured.kind == 2 || configured.kind == 0) {
+        return configured;
+    };
+    if configured.has && configured.kind == 1
+        && th_ws_known_in(&service[0].providers, configured.id) {
+        return configured;
+    };
+    service[0].log.push(th_s("kv_get"));
+    if !service[0].has_kv {
+        return th_ws_no_selection();
+    };
+    let stored: Option<JsonT> = jsonm_parse(service[0].kv_text);
+    let decoded: ThSelection = match stored {
+        Some(value) => {
+            let v: JsonT = value;
+            th_ws_selection_of_json(&v)
+        },
+        None => { th_ws_no_selection() }
+    };
+    if decoded.has {
+        return decoded;
+    };
+    service[0].log.push(th_s("kv_remove"));
+    service[0].has_kv = false;
+    service[0].kv_text = th_s("");
+    return th_ws_no_selection();
+}
+
+fn th_ws_available(service: &Vec<ThService>) -> bool {
+    let selection: ThSelection = th_ws_selection(service);
+    let disabled: ThSelection = th_ws_sel(2, th_s(""));
+    return !th_ws_selection_equal(&selection, &disabled);
+}
+
+fn th_ws_select(service: &Vec<ThService>, choice: ThSelection) {
+    let value: JsonT = th_ws_selection_to_json(&choice);
+    let text: Str = jsonm_to_string(&value);
+    service[0].log.push(th_cat(th_s("kv_set:"), text));
+    service[0].has_kv = true;
+    service[0].kv_text = text;
+}
+
+struct ThProviderOpt {
+    has: bool,
+    provider: ThProvider,
+    raised: bool,
+}
+
+fn th_ws_no_provider() -> ThProviderOpt {
+    return ThProviderOpt {
+        has: false,
+        provider: ThProvider { id: th_s(""), name: th_s(""),
+                               env: th_s("") },
+        raised: false
+    };
+}
+
+fn th_ws_some_provider(provider: ThProvider) -> ThProviderOpt {
+    return ThProviderOpt { has: true, provider: provider,
+                           raised: false };
+}
+
+struct ThDefaultProvider {
+    disabled: bool,
+    found: ThProviderOpt,
+}
+
+fn th_ws_default_provider(service: &Vec<ThService>) -> ThDefaultProvider {
+    let selection: ThSelection = th_ws_selection(service);
+    if selection.has && selection.kind == 2 {
+        return ThDefaultProvider { disabled: true,
+                                   found: th_ws_no_provider() };
+    };
+    if selection.has && selection.kind == 0 {
+        let active: ThStrOpt = th_no_str();
+        let i: i64 = 0;
+        while i < len(service[0].preferred) {
+            if !service[0].preferred[i].has_session
+                && service[0].preferred[i].has_id {
+                active = th_some_str(service[0].preferred[i].id);
+            };
+            i = i + 1;
+        }
+        if active.has {
+            let at: i64 = th_ws_find_provider(&service[0].providers,
+                                              active.value);
+            if at >= 0 {
+                return ThDefaultProvider {
+                    disabled: false,
+                    found: th_ws_some_provider(service[0].providers[at])
+                };
+            };
+        };
+        if len(service[0].providers) > 0 {
+            return ThDefaultProvider {
+                disabled: false,
+                found: th_ws_some_provider(service[0].providers[0])
+            };
+        };
+        return ThDefaultProvider { disabled: false,
+                                   found: th_ws_no_provider() };
+    };
+    if selection.has && selection.kind == 1 {
+        let at: i64 = th_ws_find_provider(&service[0].providers,
+                                          selection.id);
+        if at >= 0 {
+            return ThDefaultProvider {
+                disabled: false,
+                found: th_ws_some_provider(service[0].providers[at])
+            };
+        };
+        return ThDefaultProvider { disabled: false,
+                                   found: th_ws_no_provider() };
+    };
+    return ThDefaultProvider { disabled: false,
+                               found: th_ws_no_provider() };
+}
+
+// ISO-8601 / RFC-822 date to epoch ms (Date.parse subset).
+fn th_ws_parse_date_ms(text_in: Str) -> ThFloatOpt {
+    let text: Str = th_trim(text_in);
+    let year: ThIntOpt = th_ws_date_digits(text, 0, 4);
+    let month: ThIntOpt = th_ws_date_digits(text, 5, 2);
+    let day: ThIntOpt = th_ws_date_digits(text, 8, 2);
+    if !year.has || !month.has || !day.has { return th_no_float(); };
+    if th_len(text) < 10 { return th_no_float(); };
+    if th_byte(text, 4) != 45 || th_byte(text, 7) != 45 {
+        return th_no_float();
+    };
+    let hour: i64 = 0;
+    let minute: i64 = 0;
+    let second: i64 = 0;
+    let millis: i64 = 0;
+    let offset_minutes: i64 = 0;
+    if th_len(text) > 10 {
+        hour = th_ws_date_digits_or0(text, 11, 2);
+        minute = th_ws_date_digits_or0(text, 14, 2);
+        if th_len(text) > 16 && th_byte(text, 16) == 58 {
+            second = th_ws_date_digits_or0(text, 17, 2);
+        };
+        let start: i64 = 16;
+        if th_len(text) > 16 && th_byte(text, 16) == 58 {
+            start = 19;
+        };
+        let rest: i64 = start;
+        if start < th_len(text) && th_byte(text, start) == 46 {
+            let stop: i64 = start + 1;
+            while stop < th_len(text)
+                && th_byte(text, stop) >= 48
+                && th_byte(text, stop) <= 57 {
+                stop = stop + 1;
+            }
+            let fraction: Str = th_sub(text, start + 1,
+                                       stop - start - 1);
+            if th_len(fraction) >= 3 {
+                fraction = th_sub(fraction, 0, 3);
+            } else {
+                let pad: i64 = 3 - th_len(fraction);
+                while pad > 0 {
+                    fraction = th_cat(fraction, th_s("0"));
+                    pad = pad - 1;
+                }
+            };
+            let parsed: ThIntOpt = th_int_of_string_opt(fraction);
+            if parsed.has { millis = parsed.value; };
+            rest = stop;
+        };
+        if rest < th_len(text) {
+            let c: i64 = th_byte(text, rest);
+            if c == 43 || c == 45 {
+                let hours: i64 = th_ws_date_digits_or0(text, rest + 1, 2);
+                let min_start: i64 = rest + 3;
+                if rest + 3 < th_len(text)
+                    && th_byte(text, rest + 3) == 58 {
+                    min_start = rest + 4;
+                };
+                let minutes: i64 = th_ws_date_digits_or0(text, min_start, 2);
+                let total: i64 = hours * 60 + minutes;
+                if c == 43 { offset_minutes = total; }
+                else { offset_minutes = 0 - total; };
+            };
+        };
+    };
+    let y: i64 = year.value;
+    if month.value <= 2 { y = y - 1; };
+    let era: i64 = 0;
+    if y >= 0 { era = y / 400; } else { era = (y - 399) / 400; };
+    let yoe: i64 = y - era * 400;
+    let mp: i64 = 0;
+    if month.value > 2 { mp = month.value - 3; }
+    else { mp = month.value + 9; };
+    let doy: i64 = (153 * mp + 2) / 5 + day.value - 1;
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days: i64 = era * 146097 + doe - 719468;
+    let seconds: i64 = days * 86400 + hour * 3600 + minute * 60
+        + second - offset_minutes * 60;
+    let value: f64 = (seconds as f64) * 1000.0 + (millis as f64);
+    return th_some_float_bits(f64_to_bits(value));
+}
+
+fn th_ws_date_digits(text: Str, start: i64, length: i64) -> ThIntOpt {
+    if start + length > th_len(text) { return th_no_int(); };
+    let part: Str = th_sub(text, start, length);
+    let i: i64 = 0;
+    while i < th_len(part) {
+        let c: i64 = th_byte(part, i);
+        if c < 48 || c > 57 { return th_no_int(); };
+        i = i + 1;
+    }
+    return th_int_of_string_opt(part);
+}
+
+fn th_ws_date_digits_or0(text: Str, start: i64, length: i64) -> i64 {
+    let parsed: ThIntOpt = th_ws_date_digits(text, start, length);
+    if parsed.has { return parsed.value; };
+    return 0;
+}
+
+fn th_ws_quota_cooldown_ms() -> i64 { return 900000; }
+
+fn th_ws_cooldown_millis(has_value: bool, value: Str, now: i64) -> i64 {
+    if !has_value { return 60000; };
+    let text: Str = th_trim(value);
+    if th_eq_lit(text, "") { return 60000; };
+    let parsed: ThFloatOpt = th_float_of_string_opt(text);
+    if parsed.has {
+        let seconds: f64 = f64_from_bits(parsed.bits);
+        if seconds >= 0.0 {
+            return fe_int_of_float(f64_to_bits(seconds * 1000.0));
+        };
+        return 60000;
+    };
+    let date: ThFloatOpt = th_ws_parse_date_ms(text);
+    if date.has {
+        let diff: i64 = fe_int_of_float(date.bits) - now;
+        if diff < 0 { return 0; };
+        return diff;
+    };
+    return 60000;
+}
+
+fn th_ws_failover_until(error: &ThExecError, now: i64) -> ThIntOpt {
+    if error.has_mcp_message {
+        return th_some_int(now + th_ws_quota_cooldown_ms());
+    };
+    if error.has_status && error.status == 429 {
+        return th_some_int(now + th_ws_cooldown_millis(
+            error.has_retry_after, error.retry_after, now));
+    };
+    if error.has_status
+        && (error.status == 402 || error.status == 432) {
+        return th_some_int(now + th_ws_quota_cooldown_ms());
+    };
+    return th_no_int();
+}
+
+struct ThAffinity {
+    has_id: bool,
+    id: Str,
+    pref_index: i64,
+}
+
+fn th_ws_cooldown_index(service: &Vec<ThService>, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(service[0].cooldowns) {
+        if th_eq(service[0].cooldowns[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn th_ws_random_provider(service: &Vec<ThService>,
+                         affinity: &Vec<ThAffinity>,
+                         attempted: &Vec<Str>) -> ThProviderOpt {
+    let now: i64 = th_ws_service_now(service);
+    // Hashtbl.filter_map_inplace: drop expired / unknown.
+    let kept: Vec<ThCooldown> = Vec::new();
+    let i: i64 = 0;
+    while i < len(service[0].cooldowns) {
+        let entry: ThCooldown = service[0].cooldowns[i];
+        if entry.until > now
+            && th_ws_known_in(&service[0].providers, entry.id) {
+            kept.push(entry);
+        };
+        i = i + 1;
+    }
+    service[0].cooldowns = kept;
+    if affinity[0].has_id {
+        let at: i64 = th_ws_find_provider(&service[0].providers,
+                                          affinity[0].id);
+        if at >= 0 {
+            let provider: ThProvider = service[0].providers[at];
+            if th_ws_cooldown_index(service, provider.id) < 0
+                && !th_str_in(attempted, provider.id) {
+                return th_ws_some_provider(provider);
+            };
+        };
+    };
+    let available: Vec<ThProvider> = Vec::new();
+    let j: i64 = 0;
+    while j < len(service[0].providers) {
+        let provider: ThProvider = service[0].providers[j];
+        if th_ws_cooldown_index(service, provider.id) < 0
+            && !th_str_in(attempted, provider.id) {
+            available.push(provider);
+        };
+        j = j + 1;
+    }
+    if len(available) == 0 {
+        return th_ws_no_provider();
+    };
+    let roll: f64 = th_ws_service_random(service);
+    let index: i64 = fe_int_of_float(f64_to_bits(
+        roll * (len(available) as f64)));
+    if index > len(available) - 1 {
+        index = len(available) - 1;
+    };
+    if index < 0 {
+        let raised: ThProviderOpt = th_ws_no_provider();
+        raised.raised = true;
+        return raised;
+    };
+    let provider: ThProvider = available[index];
+    affinity[0].has_id = true;
+    affinity[0].id = provider.id;
+    if affinity[0].pref_index >= 0 {
+        service[0].preferred[affinity[0].pref_index].has_id = true;
+        service[0].preferred[affinity[0].pref_index].id = provider.id;
+    };
+    return th_ws_some_provider(provider);
+}
+
+struct ThQueryResult {
+    ok: bool,
+    raised: bool,
+    provider_id: Str,
+    results: Vec<ThSearchResult>,
+    error: ThWsError,
+}
+
+fn th_ws_query_error(error: ThWsError) -> ThQueryResult {
+    let results: Vec<ThSearchResult> = Vec::new();
+    return ThQueryResult {
+        ok: false, raised: false, provider_id: th_s(""),
+        results: results, error: error
+    };
+}
+
+fn th_ws_query(service: &Vec<ThService>, has_provider_id: bool,
+               provider_id: Str, has_session: bool, session_id: Str,
+               has_on_provider: bool, query: Str) -> ThQueryResult {
+    let choice: ThSelection = th_ws_no_selection();
+    if !has_provider_id {
+        choice = th_ws_selection(service);
+    };
+    let first: ThProviderOpt = th_ws_no_provider();
+    if has_provider_id {
+        let at: i64 = th_ws_find_provider(&service[0].providers,
+                                          provider_id);
+        if at < 0 {
+            let error: ThWsError = th_ws_error_new();
+            error.kind = 1;
+            error.provider_id = provider_id;
+            return th_ws_query_error(error);
+        };
+        first = th_ws_some_provider(service[0].providers[at]);
+    } else {
+        let initial: ThDefaultProvider = th_ws_default_provider(service);
+        if initial.disabled {
+            let error: ThWsError = th_ws_error_new();
+            error.kind = 2;
+            return th_ws_query_error(error);
+        };
+        if !initial.found.has {
+            return th_ws_query_error(th_ws_error_new());
+        };
+        first = initial.found;
+    };
+    // Affinity cell: existing preferred entry for the
+    // session, else a fresh cell stored only under Random.
+    let affinity: Vec<ThAffinity> = Vec::new();
+    affinity.push(ThAffinity { has_id: false, id: th_s(""),
+                               pref_index: 0 - 1 });
+    let i: i64 = 0;
+    let found_pref: bool = false;
+    while i < len(service[0].preferred) && !found_pref {
+        let same: bool = service[0].preferred[i].has_session == has_session
+            && (!has_session
+                || th_eq(service[0].preferred[i].session, session_id));
+        if same {
+            affinity[0].has_id = service[0].preferred[i].has_id;
+            affinity[0].id = service[0].preferred[i].id;
+            affinity[0].pref_index = i;
+            found_pref = true;
+        };
+        i = i + 1;
+    }
+    if !found_pref && choice.has && choice.kind == 0 {
+        service[0].preferred.push(ThPref {
+            has_session: has_session, session: session_id,
+            has_id: false, id: th_s("") });
+        affinity[0].pref_index = len(service[0].preferred) - 1;
+    };
+    let provider: ThProvider = first.provider;
+    if choice.has && choice.kind == 0 {
+        let no_attempts: Vec<Str> = th_empty_strs();
+        let picked: ThProviderOpt =
+            th_ws_random_provider(service, &affinity,
+                                  &no_attempts);
+        if picked.raised {
+            let result: ThQueryResult =
+                th_ws_query_error(th_ws_error_new());
+            result.raised = true;
+            return result;
+        };
+        if picked.has {
+            provider = picked.provider;
+        };
+    };
+    let attempted: Vec<Str> = Vec::new();
+    let looping: bool = true;
+    while looping {
+        if has_on_provider {
+            service[0].log.push(th_cat(th_s("on_provider:"),
+                                       provider.id));
+        };
+        let now: i64 = th_ws_service_now(service);
+        let cooling: bool = false;
+        if choice.has && choice.kind == 0 {
+            let at: i64 = th_ws_cooldown_index(service, provider.id);
+            if at >= 0 && service[0].cooldowns[at].until > now {
+                cooling = true;
+            };
+        };
+        if !cooling {
+            service[0].log.push(th_cat(th_cat(th_s("execute:"),
+                                              provider.id),
+                                       th_cat(th_s("|"), query)));
+            let outcome: ThExecResult = th_ws_exec_error(
+                th_ws_execute_error(th_s("unscripted execute")));
+            if service[0].execute_pos < len(service[0].execute_queue) {
+                outcome = service[0].execute_queue[service[0].execute_pos];
+                service[0].execute_pos = service[0].execute_pos + 1;
+            };
+            if outcome.ok {
+                return ThQueryResult {
+                    ok: true, raised: false,
+                    provider_id: provider.id,
+                    results: outcome.results,
+                    error: th_ws_error_new()
+                };
+            };
+            let error: ThWsError = th_ws_error_new();
+            error.kind = 3;
+            error.provider_id = provider.id;
+            error.has_status = outcome.error.has_status;
+            error.status = outcome.error.status;
+            error.has_mcp_message = outcome.error.has_mcp_message;
+            error.mcp_message = outcome.error.mcp_message;
+            let until: ThIntOpt = th_no_int();
+            if choice.has && choice.kind == 0 {
+                until = th_ws_failover_until(
+                    &outcome.error, th_ws_service_now(service));
+            };
+            if !until.has {
+                return th_ws_query_error(error);
+            };
+            let at: i64 = th_ws_cooldown_index(service, provider.id);
+            if at >= 0 {
+                service[0].cooldowns[at].until = until.value;
+                service[0].cooldowns[at].error = error;
+            } else {
+                service[0].cooldowns.push(ThCooldown {
+                    id: provider.id, until: until.value, error: error });
+            };
+            cooling = true;
+        };
+        // Cooling path (pre-cooled or just cooled).
+        attempted.push(provider.id);
+        let next: ThProviderOpt =
+            th_ws_random_provider(service, &affinity, &attempted);
+        if next.raised {
+            let result: ThQueryResult =
+                th_ws_query_error(th_ws_error_new());
+            result.raised = true;
+            return result;
+        };
+        if next.has {
+            provider = next.provider;
+        } else {
+            looping = false;
+            let at: i64 = th_ws_cooldown_index(service, provider.id);
+            if at >= 0 {
+                return th_ws_query_error(service[0].cooldowns[at].error);
+            };
+            let error: ThWsError = th_ws_error_new();
+            error.kind = 3;
+            error.provider_id = provider.id;
+            return th_ws_query_error(error);
+        };
+    }
+    return th_ws_query_error(th_ws_error_new());
+}
+
+fn th_empty_strs() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    return out;
+}
+
+// ---------- provider HTTP execution ----------
+
+struct ThTransportResp {
+    ok: bool,
+    status: i64,
+    headers: Vec<ThPair>,
+    body: Str,
+    error: Str,
+}
+
+struct ThTransport {
+    queue: Vec<ThTransportResp>,
+    pos: i64,
+    log: Vec<Str>,
+}
+
+fn th_transport_new() -> ThTransport {
+    let queue: Vec<ThTransportResp> = Vec::new();
+    let log: Vec<Str> = Vec::new();
+    return ThTransport { queue: queue, pos: 0, log: log };
+}
+
+fn th_ws_max_response_bytes() -> i64 { return 262144; }
+
+fn th_ws_header_value(headers: &Vec<ThPair>, name: Str) -> ThStrOpt {
+    let i: i64 = 0;
+    while i < len(headers) {
+        if th_eq(th_lower_ascii(headers[i].key), name) {
+            return th_some_str(headers[i].value);
+        };
+        i = i + 1;
+    }
+    return th_no_str();
+}
+
+fn th_ws_transport_call(transport: &Vec<ThTransport>, url: Str,
+                        accept: Str, headers: &Vec<ThPair>,
+                        body: &JsonT) -> ThTransportResp {
+    let header_parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        header_parts.push(th_cat(th_cat(headers[i].key, th_s("=")),
+                                 headers[i].value));
+        i = i + 1;
+    }
+    transport[0].log.push(th_cat(th_cat(th_cat(th_cat(th_cat(th_cat(
+        th_s("transport:"), url), th_s("|")), accept), th_s("|")),
+        th_join(&header_parts, th_s(";"))),
+        th_cat(th_s("|"), jsonm_to_string(body))));
+    if transport[0].pos < len(transport[0].queue) {
+        let resp: ThTransportResp = transport[0].queue[transport[0].pos];
+        transport[0].pos = transport[0].pos + 1;
+        return resp;
+    };
+    let empty_headers: Vec<ThPair> = Vec::new();
+    return ThTransportResp {
+        ok: false, status: 0, headers: empty_headers,
+        body: th_s(""), error: th_s("unscripted transport")
+    };
+}
+
+fn th_ws_non_empty(opt: ThStrOpt) -> ThStrOpt {
+    if opt.has && !th_eq_lit(opt.value, "") {
+        return th_some_str(opt.value);
+    };
+    return th_no_str();
+}
+
+// extract_result kind: 0 None, 1 Error(message),
+// 2 Ok(value as Json.to_string text).
+struct ThExtract {
+    kind: i64,
+    message: Str,
+    value_text: Str,
+}
+
+fn th_ws_extract_none() -> ThExtract {
+    return ThExtract { kind: 0, message: th_s(""), value_text: th_s("") };
+}
+
+fn th_ws_extract_parse(payload_in: Str) -> ThExtract {
+    let payload: Str = th_trim(payload_in);
+    if th_eq_lit(payload, "") || th_byte(payload, 0) != 123 {
+        return th_ws_extract_none();
+    };
+    let parsed: Option<JsonT> = jsonm_parse(payload);
+    let message: JsonT = match parsed {
+        Some(value) => { value },
+        None => { return th_ws_extract_none(); }
+    };
+    let fields: Vec<JsonTField> = match message {
+        JsonT::JObject(fs) => { fs },
+        _ => { return th_ws_extract_none(); }
+    };
+    let has_id: bool = false;
+    let has_method: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) {
+        if th_eq_lit(fields[i].key, "id") { has_id = true; };
+        if th_eq_lit(fields[i].key, "method") { has_method = true; };
+        i = i + 1;
+    }
+    if !has_id || has_method {
+        return th_ws_extract_none();
+    };
+    let error_value: Option<JsonT> = th_assoc(&fields, th_s("error"));
+    let error_fields: Vec<JsonTField> = Vec::new();
+    let has_error_object: bool = false;
+    let ev: JsonT = match error_value {
+        Some(value) => { value },
+        None => { JsonT::JNull }
+    };
+    let matched: bool = match ev {
+        JsonT::JObject(fs) => {
+            error_fields = fs;
+            true
+        },
+        _ => { false }
+    };
+    has_error_object = matched;
+    if has_error_object {
+        let text: ThStrOpt = th_assoc_str(&error_fields,
+                                          th_s("message"));
+        let message_text: Str = th_s("MCP request failed");
+        if text.has { message_text = text.value; };
+        return ThExtract { kind: 1, message: message_text,
+                           value_text: th_s("") };
+    };
+    let result: Option<JsonT> = json_find(th_s("result"), &message);
+    return match result {
+        Some(value) => {
+            let v: JsonT = value;
+            ThExtract { kind: 2, message: th_s(""),
+                        value_text: jsonm_to_string(&v) }
+        },
+        None => { th_ws_extract_none() }
+    };
+}
+
+fn th_ws_extract_result(body: Str) -> ThExtract {
+    let found: ThExtract = th_ws_extract_parse(body);
+    if found.kind != 0 { return found; };
+    let lines: Vec<Str> = th_split_lines(body);
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = th_trim(lines[i]);
+        if th_len(line) > 5 && th_eq_lit(th_sub(line, 0, 5), "data:") {
+            let parsed: ThExtract =
+                th_ws_extract_parse(th_sub(line, 5, th_len(line) - 5));
+            if parsed.kind != 0 { return parsed; };
+        };
+        i = i + 1;
+    }
+    return th_ws_extract_none();
+}
+
+// mcp_call result kind: 0 Ok None, 1 Ok Some(value text),
+// 2 Error(execute_error).
+struct ThMcpResult {
+    kind: i64,
+    value_text: Str,
+    error: ThExecError,
+}
+
+fn th_ws_mcp_error(error: ThExecError) -> ThMcpResult {
+    return ThMcpResult { kind: 2, value_text: th_s(""), error: error };
+}
+
+fn th_ws_mcp_call(transport: &Vec<ThTransport>, url: Str, tool: Str,
+                  arguments: JsonT,
+                  headers: &Vec<ThPair>) -> ThMcpResult {
+    let body: JsonT = th_ws_mcp_body(tool, arguments);
+    let resp: ThTransportResp = th_ws_transport_call(
+        transport, url, th_s("application/json, text/event-stream"),
+        headers, &body);
+    return th_ws_mcp_handle(&resp, tool);
+}
+
+fn th_json_string_text(value: Str) -> Str {
+    let wrapped: JsonT = JsonT::JString(value);
+    return jsonm_to_string(&wrapped);
+}
+
+fn th_ws_mcp_body(tool: Str, arguments: JsonT) -> JsonT {
+    let text: Str = th_cat(th_cat(th_cat(th_cat(
+        th_s("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":"),
+        th_json_string_text(tool)),
+        th_s(",\"arguments\":")),
+        jsonm_to_string(&arguments)), th_s("}}"));
+    return th_parse_json_or_null(text);
+}
+
+fn th_ws_http_error(prefix: Str, status: i64,
+                    headers: &Vec<ThPair>) -> ThExecError {
+    let error: ThExecError = th_ws_execute_error(th_cat(th_cat(
+        th_cat(prefix, th_s(" request failed (HTTP ")),
+        th_int_str(status)), th_s(")")));
+    error.has_status = true;
+    error.status = status;
+    let retry: ThStrOpt = th_ws_header_value(headers,
+                                             th_s("retry-after"));
+    if retry.has {
+        error.has_retry_after = true;
+        error.retry_after = retry.value;
+    };
+    return error;
+}
+
+fn th_ws_mcp_handle(resp: &ThTransportResp, tool: Str) -> ThMcpResult {
+    if !resp.ok {
+        return th_ws_mcp_error(th_ws_execute_error(resp.error));
+    };
+    if resp.status < 200 || resp.status >= 300 {
+        return th_ws_mcp_error(th_ws_http_error(tool, resp.status,
+                                                &resp.headers));
+    };
+    if th_len(resp.body) > th_ws_max_response_bytes() {
+        return th_ws_mcp_error(th_ws_execute_error(th_cat(th_cat(
+            th_cat(tool, th_s(" response exceeded ")),
+            th_int_str(th_ws_max_response_bytes())), th_s(" bytes"))));
+    };
+    let extracted: ThExtract = th_ws_extract_result(resp.body);
+    if extracted.kind == 0 {
+        return ThMcpResult { kind: 0, value_text: th_s(""),
+                             error: th_ws_execute_error_new() };
+    };
+    if extracted.kind == 1 {
+        return th_ws_mcp_error(th_ws_execute_error(extracted.message));
+    };
+    return th_ws_mcp_value(&extracted, tool);
+}
+
+fn th_ws_mcp_value(extracted: &ThExtract, tool: Str) -> ThMcpResult {
+    let result: JsonT = th_parse_json_or_null(extracted.value_text);
+    let flag: Option<JsonT> = json_find(th_s("isError"), &result);
+    let flag_value: JsonT = match flag {
+        Some(value) => { value },
+        None => { JsonT::JNull }
+    };
+    let is_error: bool = match flag_value {
+        JsonT::JBool(b) => { b },
+        _ => { false }
+    };
+    if is_error {
+        return th_ws_mcp_error(th_ws_mcp_is_error(&result, tool));
+    };
+    return ThMcpResult { kind: 1, value_text: extracted.value_text,
+                         error: th_ws_execute_error_new() };
+}
+
+fn th_ws_mcp_is_error(result: &JsonT, tool: Str) -> ThExecError {
+    let texts: Vec<Str> = Vec::new();
+    let content: Option<JsonT> = json_find(th_s("content"), result);
+    let content_value: JsonT = match content {
+        Some(value) => { value },
+        None => { JsonT::JNull }
+    };
+    let items: Vec<JsonT> = match content_value {
+        JsonT::JArray(its) => { its },
+        _ => {
+            let empty: Vec<JsonT> = Vec::new();
+            empty
+        }
+    };
+    let i: i64 = 0;
+    while i < len(items) {
+        let text: Option<JsonT> = json_find(th_s("text"), &items[i]);
+        let text_value: ThStrOpt = match text {
+            Some(value) => {
+                let v: JsonT = value;
+                th_json_as_str(&v)
+            },
+            None => { th_no_str() }
+        };
+        if text_value.has && !th_eq_lit(text_value.value, "") {
+            texts.push(text_value.value);
+        };
+        i = i + 1;
+    }
+    let message: Str = th_cat(tool, th_s(" returned an error"));
+    if len(texts) > 0 {
+        message = th_join(&texts, th_s("\n"));
+    };
+    let error: ThExecError = th_ws_execute_error(message);
+    error.has_mcp_message = true;
+    error.mcp_message = message;
+    return error;
+}
+
+fn th_parse_json_or_null(text: Str) -> JsonT {
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    return match parsed {
+        Some(value) => { value },
+        None => { JsonT::JNull }
+    };
+}
+
+fn th_ws_text_content(result: &JsonT) -> ThStrOpt {
+    let content: Option<JsonT> = json_find(th_s("content"), result);
+    let content_value: JsonT = match content {
+        Some(value) => { value },
+        None => { return th_no_str(); }
+    };
+    let items: Vec<JsonT> = match content_value {
+        JsonT::JArray(its) => { its },
+        _ => { return th_no_str(); }
+    };
+    let i: i64 = 0;
+    while i < len(items) {
+        let text: Option<JsonT> = json_find(th_s("text"), &items[i]);
+        let text_value: ThStrOpt = match text {
+            Some(value) => {
+                let v: JsonT = value;
+                th_json_as_str(&v)
+            },
+            None => { th_no_str() }
+        };
+        if text_value.has && !th_eq_lit(text_value.value, "") {
+            return text_value;
+        };
+        i = i + 1;
+    }
+    return th_no_str();
+}
+
+fn th_ws_field_line(block: Str, name: Str) -> ThStrOpt {
+    let prefix: Str = th_cat(name, th_s(":"));
+    let lines: Vec<Str> = th_split_lines(block);
+    let i: i64 = 0;
+    while i < len(lines) {
+        if th_starts_with(lines[i], prefix) {
+            return th_some_str(th_trim(th_sub(
+                lines[i], th_len(prefix),
+                th_len(lines[i]) - th_len(prefix))));
+        };
+        i = i + 1;
+    }
+    return th_no_str();
+}
+
+fn th_ws_parse_exa_results(text: Str) -> Vec<ThSearchResult> {
+    let blocks: Vec<Str> = Vec::new();
+    let needle: Str = th_s("\n\n---\n\n");
+    let rest: Str = text;
+    let splitting: bool = true;
+    while splitting {
+        let at: i64 = th_find_sub(rest, needle, 0);
+        if at < 0 {
+            blocks.push(rest);
+            splitting = false;
+        } else {
+            blocks.push(th_sub(rest, 0, at));
+            rest = th_sub(rest, at + th_len(needle),
+                          th_len(rest) - at - th_len(needle));
+        };
+    }
+    let out: Vec<ThSearchResult> = Vec::new();
+    let i: i64 = 0;
+    while i < len(blocks) {
+        let block: Str = blocks[i];
+        let url: ThStrOpt = th_ws_field_line(block, th_s("URL"));
+        if url.has && !th_eq_lit(url.value, "") {
+            let result: ThSearchResult = th_ws_search_result_new();
+            result.url = url.value;
+            let title: ThStrOpt = th_ws_field_line(block, th_s("Title"));
+            if title.has && !th_eq_lit(title.value, "N/A") {
+                let kept: ThStrOpt = th_ws_non_empty(title);
+                if kept.has {
+                    result.has_title = true;
+                    result.title = kept.value;
+                };
+            };
+            let published: ThStrOpt =
+                th_ws_field_line(block, th_s("Published"));
+            if published.has && !th_eq_lit(published.value, "N/A") {
+                let parsed: ThFloatOpt =
+                    th_ws_parse_date_ms(published.value);
+                if parsed.has {
+                    result.has_published = true;
+                    result.published_bits = parsed.bits;
+                };
+            };
+            let content: ThStrOpt = th_ws_exa_content(block);
+            let kept_content: ThStrOpt = th_ws_non_empty(content);
+            if kept_content.has {
+                result.has_content = true;
+                result.content = kept_content.value;
+            };
+            out.push(result);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn th_ws_exa_content(block: Str) -> ThStrOpt {
+    let lines: Vec<Str> = th_split_lines(block);
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = th_trim(lines[i]);
+        let rest_lines: Vec<Str> = Vec::new();
+        let j: i64 = i + 1;
+        while j < len(lines) {
+            rest_lines.push(lines[j]);
+            j = j + 1;
+        }
+        if th_eq_lit(line, "Highlights:") || th_eq_lit(line, "Text:") {
+            return th_some_str(th_trim(th_join(&rest_lines, th_s("\n"))));
+        };
+        if th_len(line) > 11
+            && th_eq_lit(th_sub(line, 0, 11), "Highlights:") {
+            return th_some_str(th_trim(th_cat(th_cat(
+                th_sub(line, 11, th_len(line) - 11), th_s("\n")),
+                th_join(&rest_lines, th_s("\n")))));
+        };
+        if th_len(line) > 5 && th_eq_lit(th_sub(line, 0, 5), "Text:") {
+            return th_some_str(th_trim(th_cat(th_cat(
+                th_sub(line, 5, th_len(line) - 5), th_s("\n")),
+                th_join(&rest_lines, th_s("\n")))));
+        };
+        i = i + 1;
+    }
+    return th_no_str();
+}
+
+fn th_ws_json_string_field(fields: &Vec<JsonTField>,
+                           name: Str) -> ThStrOpt {
+    return th_assoc_str(fields, name);
+}
+
+fn th_ws_strict_string(fields: &Vec<JsonTField>, name: Str) -> ThStrOpt {
+    return th_assoc_str(fields, name);
+}
+
+// Strict optional: valid=false is the outer None;
+// valid=true + has=false is Some None.
+struct ThStrictOpt {
+    valid: bool,
+    has: bool,
+    value: Str,
+}
+
+fn th_ws_strict_optional_string(fields: &Vec<JsonTField>,
+                                name: Str) -> ThStrictOpt {
+    let found: Option<JsonT> = th_assoc(fields, name);
+    return match found {
+        None => { ThStrictOpt { valid: true, has: false,
+                                value: th_s("") } },
+        Some(value) => {
+            let v: JsonT = value;
+            match v {
+                JsonT::JNull => {
+                    ThStrictOpt { valid: true, has: false,
+                                  value: th_s("") }
+                },
+                JsonT::JString(s) => {
+                    ThStrictOpt { valid: true, has: true, value: s }
+                },
+                _ => {
+                    ThStrictOpt { valid: false, has: false,
+                                  value: th_s("") }
+                }
+            }
+        }
+    };
+}
+
+// strict_text_content: valid=false is None; otherwise the
+// inner text_content option.
+fn th_ws_strict_text_content(result: &JsonT) -> ThStrictOpt {
+    let content: Option<JsonT> = json_find(th_s("content"), result);
+    let content_value: JsonT = match content {
+        Some(value) => { value },
+        None => {
+            return ThStrictOpt { valid: false, has: false,
+                                 value: th_s("") };
+        }
+    };
+    let items: Vec<JsonT> = match content_value {
+        JsonT::JArray(its) => { its },
+        _ => {
+            return ThStrictOpt { valid: false, has: false,
+                                 value: th_s("") };
+        }
+    };
+    let i: i64 = 0;
+    while i < len(items) {
+        let valid: bool = match items[i] {
+            JsonT::JObject(fs) => {
+                let fields: Vec<JsonTField> = fs;
+                let type_value: ThStrOpt =
+                    th_assoc_str(&fields, th_s("type"));
+                type_value.has && th_eq_lit(type_value.value, "text")
+                    && th_ws_strict_string(&fields, th_s("text")).has
+            },
+            _ => { false }
+        };
+        if !valid {
+            return ThStrictOpt { valid: false, has: false,
+                                 value: th_s("") };
+        };
+        i = i + 1;
+    }
+    let text: ThStrOpt = th_ws_text_content(result);
+    return ThStrictOpt { valid: true, has: text.has, value: text.value };
+}
+
+fn th_ws_bearer_headers(has_key: bool, key: Str) -> Vec<ThPair> {
+    let out: Vec<ThPair> = Vec::new();
+    if has_key {
+        out.push(th_pair(th_s("Authorization"),
+                         th_cat(th_s("Bearer "), key)));
+    };
+    return out;
+}
+
+fn th_ws_json_obj2(k1: string, v1: JsonT, k2: string,
+                   v2: JsonT) -> JsonT {
+    let text: Str = th_cat(th_cat(th_cat(th_cat(th_cat(th_cat(
+        th_s("{"), th_json_string_text(th_s(k1))), th_s(":")),
+        jsonm_to_string(&v1)), th_s(",")),
+        th_json_string_text(th_s(k2))), th_s(":"));
+    let full: Str = th_cat(th_cat(text, jsonm_to_string(&v2)),
+                           th_s("}"));
+    return th_parse_json_or_null(full);
+}
+
+fn th_ws_execute_provider(transport: &Vec<ThTransport>,
+                          user_agent: Str, has_credential: bool,
+                          credential: Str, provider: &ThProvider,
+                          query: Str) -> ThExecResult {
+    if th_eq_lit(provider.id, "exa") {
+        return th_ws_execute_exa(transport, user_agent,
+                                 has_credential, credential, query);
+    };
+    if th_eq_lit(provider.id, "tavily") {
+        return th_ws_execute_tavily(transport, user_agent,
+                                    has_credential, credential,
+                                    query);
+    };
+    if th_eq_lit(provider.id, "parallel") {
+        return th_ws_execute_parallel(transport, user_agent,
+                                      has_credential, credential,
+                                      query);
+    };
+    if th_eq_lit(provider.id, "firecrawl") {
+        return th_ws_execute_firecrawl(transport, user_agent,
+                                       has_credential, credential,
+                                       query);
+    };
+    if th_eq_lit(provider.id, "tinyfish") {
+        return th_ws_execute_tinyfish(transport, user_agent,
+                                      has_credential, credential,
+                                      query);
+    };
+    return th_ws_exec_error(th_ws_execute_error(th_cat(
+        th_s("Unknown web search provider: "), provider.id)));
+}
+
+fn th_ws_execute_exa(transport: &Vec<ThTransport>,
+                          user_agent: Str, has_credential: bool,
+                          credential: Str,
+                          query: Str) -> ThExecResult {
+
+        let url: Str = th_s("https://mcp.exa.ai/mcp");
+        if has_credential {
+            url = th_cat(th_s("https://mcp.exa.ai/mcp?exaApiKey="),
+                         th_env_uri_encoded(credential));
+        };
+        let arguments: JsonT = th_ws_json_obj2(
+            "query", JsonT::JString(query),
+            "numResults", JsonT::JNumber(th_s("8")));
+        let headers: Vec<ThPair> = Vec::new();
+        let called: ThMcpResult = th_ws_mcp_call(
+            transport, url, th_s("web_search_exa"), arguments, &headers);
+        if called.kind == 2 {
+            return th_ws_exec_error(called.error);
+        };
+        if called.kind == 0 {
+            let empty: Vec<ThSearchResult> = Vec::new();
+            return th_ws_exec_ok(empty);
+        };
+        let result: JsonT = th_parse_json_or_null(called.value_text);
+        let text: ThStrictOpt = th_ws_strict_text_content(&result);
+        if !text.valid {
+            return th_ws_exec_error(th_ws_execute_error(
+                th_s("Exa web search response was invalid")));
+        };
+        if !text.has {
+            let empty: Vec<ThSearchResult> = Vec::new();
+            return th_ws_exec_ok(empty);
+        };
+        return th_ws_exec_ok(th_ws_parse_exa_results(text.value));
+    
+}
+
+fn th_ws_execute_tavily(transport: &Vec<ThTransport>,
+                          user_agent: Str, has_credential: bool,
+                          credential: Str,
+                          query: Str) -> ThExecResult {
+    let headers: Vec<ThPair> = Vec::new();
+    headers.push(th_pair(th_s("User-Agent"), user_agent));
+    headers.push(th_pair(th_s("X-Client-Name"), th_s("opencode2")));
+    if has_credential {
+        headers.push(th_pair(th_s("Authorization"),
+                             th_cat(th_s("Bearer "), credential)));
+    } else {
+        headers.push(th_pair(th_s("X-Tavily-Access-Mode"),
+                             th_s("keyless")));
+    };
+    let body_text: Str = th_cat(th_cat(
+        th_s("{\"query\":"), th_json_string_text(query)),
+        th_s(",\"search_depth\":\"basic\",\"chunks_per_source\":3,\"max_results\":8}"));
+    let body: JsonT = th_parse_json_or_null(body_text);
+    let resp: ThTransportResp = th_ws_transport_call(
+        transport, th_s("https://api.tavily.com/search"),
+        th_s("application/json"), &headers, &body);
+    if !resp.ok {
+        return th_ws_exec_error(th_ws_execute_error(resp.error));
+    };
+    if resp.status < 200 || resp.status >= 300 {
+        return th_ws_exec_error(th_ws_http_error(
+            th_s("Tavily web search"), resp.status, &resp.headers));
+    };
+    return th_ws_tavily_results(resp.body);
+}
+
+fn th_ws_tavily_invalid() -> ThExecResult {
+    return th_ws_exec_error(th_ws_execute_error(
+        th_s("Tavily web search response was invalid")));
+}
+
+fn th_ws_tavily_results(body: Str) -> ThExecResult {
+    let parsed: Option<JsonT> = jsonm_parse(body);
+    let root: JsonT = match parsed {
+        Some(value) => { value },
+        None => { return th_ws_tavily_invalid(); }
+    };
+    let results_value: Option<JsonT> =
+        json_find(th_s("results"), &root);
+    let items: Vec<JsonT> = match results_value {
+        Some(value) => {
+            let v: JsonT = value;
+            match v {
+                JsonT::JArray(its) => { its },
+                _ => { return th_ws_tavily_invalid(); }
+            }
+        },
+        None => { return th_ws_tavily_invalid(); }
+    };
+    let out: Vec<ThSearchResult> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let fields: Vec<JsonTField> = match items[i] {
+            JsonT::JObject(fs) => { fs },
+            _ => { return th_ws_tavily_invalid(); }
+        };
+        let url: ThStrOpt = th_ws_strict_string(&fields, th_s("url"));
+        let title: ThStrOpt =
+            th_ws_strict_string(&fields, th_s("title"));
+        let content: ThStrOpt =
+            th_ws_strict_string(&fields, th_s("content"));
+        if !url.has || !title.has || !content.has {
+            return th_ws_tavily_invalid();
+        };
+        let result: ThSearchResult = th_ws_search_result_new();
+        result.url = url.value;
+        result.has_title = true;
+        result.title = title.value;
+        let kept: ThStrOpt = th_ws_non_empty(content);
+        if kept.has {
+            result.has_content = true;
+            result.content = kept.value;
+        };
+        out.push(result);
+        i = i + 1;
+    }
+    return th_ws_exec_ok(out);
+}
+
+fn th_ws_execute_parallel(transport: &Vec<ThTransport>,
+                          user_agent: Str, has_credential: bool,
+                          credential: Str,
+                          query: Str) -> ThExecResult {
+
+        let arguments: JsonT = th_ws_json_obj2(
+            "objective", JsonT::JString(query),
+            "search_queries",
+            JsonT::JArray(th_one_json_string(query)));
+        let headers: Vec<ThPair> = Vec::new();
+        headers.push(th_pair(th_s("User-Agent"), user_agent));
+        let bearer: Vec<ThPair> =
+            th_ws_bearer_headers(has_credential, credential);
+        let b: i64 = 0;
+        while b < len(bearer) {
+            headers.push(bearer[b]);
+            b = b + 1;
+        }
+        let called: ThMcpResult = th_ws_mcp_call(
+            transport, th_s("https://search.parallel.ai/mcp"),
+            th_s("web_search"), arguments, &headers);
+        if called.kind == 2 {
+            return th_ws_exec_error(called.error);
+        };
+        if called.kind == 0 {
+            let empty: Vec<ThSearchResult> = Vec::new();
+            return th_ws_exec_ok(empty);
+        };
+        let invalid: ThExecResult = th_ws_exec_error(
+            th_ws_execute_error(
+                th_s("Parallel web search response was invalid")));
+        let result: JsonT = th_parse_json_or_null(called.value_text);
+        let text: ThStrictOpt = th_ws_strict_text_content(&result);
+        if !text.valid {
+            return invalid;
+        };
+        let structured: Option<JsonT> =
+            json_find(th_s("structuredContent"), &result);
+        let structured_value: JsonT = match structured {
+            Some(value) => { value },
+            None => { return invalid; }
+        };
+        let results_value: Option<JsonT> =
+            json_find(th_s("results"), &structured_value);
+        let items: Vec<JsonT> = match results_value {
+            Some(value) => {
+                let v: JsonT = value;
+                match v {
+                    JsonT::JArray(its) => { its },
+                    _ => { return invalid; }
+                }
+            },
+            None => { return invalid; }
+        };
+        let out: Vec<ThSearchResult> = Vec::new();
+        let i: i64 = 0;
+        while i < len(items) {
+            let fields: Vec<JsonTField> = match items[i] {
+                JsonT::JObject(fs) => { fs },
+                _ => { return invalid; }
+            };
+            let url: ThStrOpt = th_ws_strict_string(&fields, th_s("url"));
+            let title: ThStrictOpt =
+                th_ws_strict_optional_string(&fields, th_s("title"));
+            let publish_date: ThStrictOpt =
+                th_ws_strict_optional_string(&fields,
+                                             th_s("publish_date"));
+            let excerpts: ThExcerpts =
+                th_ws_strict_excerpts(&fields);
+            if !url.has || !title.valid || !publish_date.valid
+                || !excerpts.valid {
+                return invalid;
+            };
+            let entry: ThSearchResult = th_ws_search_result_new();
+            entry.url = url.value;
+            let kept_title: ThStrOpt = th_ws_non_empty(
+                ThStrOpt { has: title.has, value: title.value });
+            if kept_title.has {
+                entry.has_title = true;
+                entry.title = kept_title.value;
+            };
+            if len(excerpts.texts) > 0 {
+                let joined: ThStrOpt = th_some_str(
+                    th_join(&excerpts.texts, th_s("\n\n")));
+                let kept: ThStrOpt = th_ws_non_empty(joined);
+                if kept.has {
+                    entry.has_content = true;
+                    entry.content = kept.value;
+                };
+            };
+            if publish_date.has {
+                let parsed: ThFloatOpt =
+                    th_ws_parse_date_ms(publish_date.value);
+                if parsed.has {
+                    entry.has_published = true;
+                    entry.published_bits = parsed.bits;
+                };
+            };
+            out.push(entry);
+            i = i + 1;
+        }
+        return th_ws_exec_ok(out);
+    
+}
+
+fn th_ws_execute_firecrawl(transport: &Vec<ThTransport>,
+                          user_agent: Str, has_credential: bool,
+                          credential: Str,
+                          query: Str) -> ThExecResult {
+
+        let arguments: JsonT = th_ws_json_obj2(
+            "query", JsonT::JString(query),
+            "limit", JsonT::JNumber(th_s("8")));
+        let headers: Vec<ThPair> = Vec::new();
+        headers.push(th_pair(th_s("User-Agent"), user_agent));
+        let bearer: Vec<ThPair> =
+            th_ws_bearer_headers(has_credential, credential);
+        let b: i64 = 0;
+        while b < len(bearer) {
+            headers.push(bearer[b]);
+            b = b + 1;
+        }
+        let called: ThMcpResult = th_ws_mcp_call(
+            transport, th_s("https://mcp.firecrawl.dev/v2/mcp"),
+            th_s("firecrawl_search"), arguments, &headers);
+        if called.kind == 2 {
+            return th_ws_exec_error(called.error);
+        };
+        let empty: Vec<ThSearchResult> = Vec::new();
+        if called.kind == 0 {
+            return th_ws_exec_ok(empty);
+        };
+        let result: JsonT = th_parse_json_or_null(called.value_text);
+        let text: ThStrictOpt = th_ws_strict_text_content(&result);
+        if !text.valid || !text.has {
+            return th_ws_exec_ok(empty);
+        };
+        let parsed: Option<JsonT> = jsonm_parse(text.value);
+        let root: JsonT = match parsed {
+            Some(value) => { value },
+            None => { return th_ws_exec_ok(empty); }
+        };
+        let data: Option<JsonT> = json_find(th_s("data"), &root);
+        let data_value: JsonT = match data {
+            Some(value) => { value },
+            None => { return th_ws_exec_ok(empty); }
+        };
+        let web: Option<JsonT> = json_find(th_s("web"), &data_value);
+        let items: Vec<JsonT> = match web {
+            Some(value) => {
+                let v: JsonT = value;
+                match v {
+                    JsonT::JArray(its) => { its },
+                    _ => { return th_ws_exec_ok(empty); }
+                }
+            },
+            None => { return th_ws_exec_ok(empty); }
+        };
+        let out: Vec<ThSearchResult> = Vec::new();
+        let i: i64 = 0;
+        while i < len(items) {
+            let fields: Vec<JsonTField> = match items[i] {
+                JsonT::JObject(fs) => { fs },
+                _ => { return th_ws_exec_ok(empty); }
+            };
+            let url: ThStrOpt = th_ws_strict_string(&fields, th_s("url"));
+            let title: ThStrictOpt =
+                th_ws_strict_optional_string(&fields, th_s("title"));
+            let description: ThStrictOpt =
+                th_ws_strict_optional_string(&fields,
+                                             th_s("description"));
+            if !url.has || !title.valid || !description.valid {
+                return th_ws_exec_ok(empty);
+            };
+            let entry: ThSearchResult = th_ws_search_result_new();
+            entry.url = url.value;
+            let kept_title: ThStrOpt = th_ws_non_empty(
+                ThStrOpt { has: title.has, value: title.value });
+            if kept_title.has {
+                entry.has_title = true;
+                entry.title = kept_title.value;
+            };
+            let kept: ThStrOpt = th_ws_non_empty(
+                ThStrOpt { has: description.has,
+                            value: description.value });
+            if kept.has {
+                entry.has_content = true;
+                entry.content = kept.value;
+            };
+            out.push(entry);
+            i = i + 1;
+        }
+        return th_ws_exec_ok(out);
+    
+}
+
+fn th_one_json_string(value: Str) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    out.push(JsonT::JString(value));
+    return out;
+}
+
+struct ThExcerpts {
+    valid: bool,
+    texts: Vec<Str>,
+}
+
+fn th_ws_strict_excerpts(fields: &Vec<JsonTField>) -> ThExcerpts {
+    let texts: Vec<Str> = Vec::new();
+    let found: Option<JsonT> = th_assoc(fields, th_s("excerpts"));
+    let value: JsonT = match found {
+        Some(v) => { v },
+        None => { return ThExcerpts { valid: false, texts: texts }; }
+    };
+    let items: Vec<JsonT> = match value {
+        JsonT::JArray(its) => { its },
+        _ => { return ThExcerpts { valid: false, texts: texts }; }
+    };
+    let i: i64 = 0;
+    while i < len(items) {
+        let text: ThStrOpt = th_json_as_str(&items[i]);
+        if !text.has {
+            let empty: Vec<Str> = Vec::new();
+            return ThExcerpts { valid: false, texts: empty };
+        };
+        texts.push(text.value);
+        i = i + 1;
+    }
+    return ThExcerpts { valid: true, texts: texts };
+}
+
+fn th_ws_execute_tinyfish(transport: &Vec<ThTransport>,
+                          user_agent: Str, has_credential: bool,
+                          credential: Str,
+                          query: Str) -> ThExecResult {
+    let headers: Vec<ThPair> = Vec::new();
+    headers.push(th_pair(th_s("User-Agent"), user_agent));
+    if has_credential {
+        headers.push(th_pair(th_s("X-API-Key"), credential));
+    } else {
+        headers.push(th_pair(th_s("X-TinyFish-Access-Mode"),
+                             th_s("keyless")));
+    };
+    if has_credential {
+        let session: ThTinyfishSession = th_ws_tinyfish_session(
+            transport, &headers);
+        if !session.has {
+            return th_ws_exec_error(session.error);
+        };
+        headers.push(th_pair(th_s("Mcp-Session-Id"), session.session));
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: th_s("query"),
+                             value: JsonT::JString(query) });
+    let arguments: JsonT = JsonT::JObject(fields);
+    let called: ThMcpResult = th_ws_mcp_call(
+        transport, th_s("https://agent.tinyfish.ai/mcp"),
+        th_s("search"), arguments, &headers);
+    if called.kind == 2 {
+        return th_ws_exec_error(called.error);
+    };
+    let empty: Vec<ThSearchResult> = Vec::new();
+    if called.kind == 0 {
+        return th_ws_exec_ok(empty);
+    };
+    return th_ws_tinyfish_results(called.value_text);
+}
+
+fn th_ws_tinyfish_results(value_text: Str) -> ThExecResult {
+    let empty: Vec<ThSearchResult> = Vec::new();
+    let result: JsonT = th_parse_json_or_null(value_text);
+    let text: ThStrictOpt = th_ws_strict_text_content(&result);
+    if !text.valid || !text.has {
+        return th_ws_exec_ok(empty);
+    };
+    let parsed: Option<JsonT> = jsonm_parse(text.value);
+    let root: JsonT = match parsed {
+        Some(value) => { value },
+        None => { return th_ws_exec_ok(empty); }
+    };
+    let results_value: Option<JsonT> =
+        json_find(th_s("results"), &root);
+    let items: Vec<JsonT> = match results_value {
+        Some(value) => {
+            let v: JsonT = value;
+            match v {
+                JsonT::JArray(its) => { its },
+                _ => { return th_ws_exec_ok(empty); }
+            }
+        },
+        None => { return th_ws_exec_ok(empty); }
+    };
+    let out: Vec<ThSearchResult> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let fields: Vec<JsonTField> = match items[i] {
+            JsonT::JObject(fs) => { fs },
+            _ => { return th_ws_exec_ok(empty); }
+        };
+        let url: ThStrOpt = th_ws_strict_string(&fields, th_s("url"));
+        let title: ThStrOpt =
+            th_ws_strict_string(&fields, th_s("title"));
+        let snippet: ThStrOpt =
+            th_ws_strict_string(&fields, th_s("snippet"));
+        if !url.has || !title.has || !snippet.has {
+            return th_ws_exec_ok(empty);
+        };
+        let entry: ThSearchResult = th_ws_search_result_new();
+        entry.url = url.value;
+        entry.has_title = true;
+        entry.title = title.value;
+        let kept: ThStrOpt = th_ws_non_empty(snippet);
+        if kept.has {
+            entry.has_content = true;
+            entry.content = kept.value;
+        };
+        out.push(entry);
+        i = i + 1;
+    }
+    return th_ws_exec_ok(out);
+}
+
+struct ThTinyfishSession {
+    has: bool,
+    session: Str,
+    error: ThExecError,
+}
+
+fn th_tinyfish_fail(error: ThExecError) -> ThTinyfishSession {
+    return ThTinyfishSession { has: false, session: th_s(""),
+                               error: error };
+}
+
+fn th_ws_tinyfish_session(transport: &Vec<ThTransport>,
+                          headers: &Vec<ThPair>) -> ThTinyfishSession {
+    let body: JsonT = th_parse_json_or_null(th_s(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"opencode\",\"version\":\"1.0\"}}}"));
+    let resp: ThTransportResp = th_ws_transport_call(
+        transport, th_s("https://agent.tinyfish.ai/mcp"),
+        th_s("application/json, text/event-stream"), headers, &body);
+    if !resp.ok {
+        return th_tinyfish_fail(th_ws_execute_error(resp.error));
+    };
+    if resp.status < 200 || resp.status >= 300 {
+        return th_tinyfish_fail(th_ws_http_error(
+            th_s("TinyFish initialize"), resp.status, &resp.headers));
+    };
+    let session: ThStrOpt = th_ws_header_value(
+        &resp.headers, th_s("mcp-session-id"));
+    if !session.has {
+        return th_tinyfish_fail(th_ws_execute_error(
+            th_s("TinyFish MCP initialize did not return an Mcp-Session-Id header")));
+    };
+    return th_ws_tinyfish_notify(transport, headers, session.value);
+}
+
+fn th_ws_tinyfish_notify(transport: &Vec<ThTransport>,
+                         headers: &Vec<ThPair>,
+                         session: Str) -> ThTinyfishSession {
+    let notify_headers: Vec<ThPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        notify_headers.push(headers[i]);
+        i = i + 1;
+    }
+    notify_headers.push(th_pair(th_s("Mcp-Session-Id"), session));
+    let body: JsonT = th_parse_json_or_null(th_s(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"));
+    let notify: ThTransportResp = th_ws_transport_call(
+        transport, th_s("https://agent.tinyfish.ai/mcp"),
+        th_s("application/json, text/event-stream"),
+        &notify_headers, &body);
+    if !notify.ok {
+        return th_tinyfish_fail(th_ws_execute_error(notify.error));
+    };
+    if notify.status < 200 || notify.status >= 300 {
+        return th_tinyfish_fail(th_ws_http_error(
+            th_s("TinyFish notifications/initialized"),
+            notify.status, &notify.headers));
+    };
+    return ThTinyfishSession { has: true, session: session,
+                               error: th_ws_execute_error_new() };
+}
+
+// Credential.value: kind 0 Key, 1 OAuth, 2 External.
+struct ThCredential {
+    kind: i64,
+    key: Str,
+    method_id: Str,
+    refresh: Str,
+    access: Str,
+    expires: i64,
+    has_metadata: bool,
+    metadata: Vec<JsonTField>,
+}
+
+fn th_credential_new() -> ThCredential {
+    let metadata: Vec<JsonTField> = Vec::new();
+    return ThCredential {
+        kind: 0, key: th_s(""), method_id: th_s(""),
+        refresh: th_s(""), access: th_s(""), expires: 0,
+        has_metadata: false, metadata: metadata
+    };
+}
+
+// Connect.console_default_server / console_server /
+// normalize_server (exact leaf copies).
+fn th_connect_console_default_server() -> Str {
+    return th_s("https://opencode.ai/console");
+}
+
+fn th_connect_console_server(metadata: &Vec<JsonTField>) -> Str {
+    let server: Str = th_connect_console_default_server();
+    let found: ThStrOpt = th_assoc_str(metadata, th_s("server"));
+    if found.has { server = found.value; };
+    let legacy: Str = th_s("https://console.opencode.ai");
+    if th_starts_with(server, legacy)
+        && (th_len(server) == th_len(legacy)
+            || th_byte(server, th_len(legacy)) == 47) {
+        return th_cat(th_connect_console_default_server(),
+                      th_sub(server, th_len(legacy),
+                             th_len(server) - th_len(legacy)));
+    };
+    return server;
+}
+
+struct ThNormalize {
+    ok: bool,
+    value: Str,
+    error: Str,
+}
+
+fn th_connect_normalize_server(input: Str) -> ThNormalize {
+    let scheme_end: i64 = th_find_sub(input, th_s("://"), 0);
+    if scheme_end < 0 {
+        return ThNormalize {
+            ok: false, value: th_s(""),
+            error: th_s("Invalid OpenCode server URL: Invalid URL") };
+    };
+    let scheme: Str = th_sub(input, 0, scheme_end);
+    if !th_eq_lit(scheme, "http") && !th_eq_lit(scheme, "https") {
+        return ThNormalize {
+            ok: false, value: th_s(""),
+            error: th_s("Invalid OpenCode server URL: expected HTTP(S)") };
+    };
+    let rest: Str = th_sub(input, scheme_end + 3,
+                           th_len(input) - scheme_end - 3);
+    let slash: i64 = th_index_byte(rest, 47);
+    let authority: Str = rest;
+    let path: Str = th_s("");
+    if slash >= 0 {
+        authority = th_sub(rest, 0, slash);
+        path = th_sub(rest, slash, th_len(rest) - slash);
+    };
+    if th_eq_lit(authority, "") {
+        return ThNormalize {
+            ok: false, value: th_s(""),
+            error: th_s("Invalid OpenCode server URL: Invalid URL") };
+    };
+    let path_len: i64 = th_len(path);
+    while path_len > 0 && th_byte(path, path_len - 1) == 47 {
+        path_len = path_len - 1;
+    }
+    let trimmed_path: Str = th_sub(path, 0, path_len);
+    return ThNormalize {
+        ok: true,
+        value: th_cat(th_cat(th_cat(scheme, th_s("://")), authority),
+                      trimmed_path),
+        error: th_s("") };
+}
+
+fn th_ws_execute_hosted(transport: &Vec<ThTransport>,
+                        has_credential: bool,
+                        credential: &ThCredential,
+                        query: Str) -> ThExecResult {
+    if !has_credential || credential.kind == 2 {
+        return th_ws_exec_error(th_ws_execute_error(
+            th_s("OpenCode Console is not connected")));
+    };
+    let token: Str = th_s("");
+    if credential.kind == 1 {
+        token = credential.access;
+    } else if credential.kind == 0 {
+        token = credential.key;
+    };
+    let metadata: Vec<JsonTField> = Vec::new();
+    if credential.has_metadata {
+        let i: i64 = 0;
+        while i < len(credential.metadata) {
+            metadata.push(credential.metadata[i]);
+            i = i + 1;
+        }
+    };
+    let server: Str = th_connect_console_server(&metadata);
+    let normalized: ThNormalize = th_connect_normalize_server(server);
+    if !normalized.ok {
+        return th_ws_exec_error(th_ws_execute_error(normalized.error));
+    };
+    let headers: Vec<ThPair> = Vec::new();
+    headers.push(th_pair(th_s("Authorization"),
+                         th_cat(th_s("Bearer "), token)));
+    let org: ThStrOpt = th_assoc_str(&metadata, th_s("orgID"));
+    if org.has {
+        headers.push(th_pair(th_s("x-org-id"), org.value));
+    };
+    let hosted: ThProvider = th_ws_hosted_provider();
+    let body: JsonT = th_ws_json_obj2(
+        "query", JsonT::JString(query),
+        "providerID", JsonT::JString(hosted.id));
+    let resp: ThTransportResp = th_ws_transport_call(
+        transport, th_cat(normalized.value, th_s("/api/websearch")),
+        th_s("application/json"), &headers, &body);
+    if !resp.ok {
+        return th_ws_exec_error(th_ws_execute_error(resp.error));
+    };
+    if resp.status < 200 || resp.status >= 300 {
+        let error: ThExecError = th_ws_execute_error(th_cat(th_cat(
+            th_s("OpenCode web search request failed (HTTP "),
+            th_int_str(resp.status)), th_s(")")));
+        error.has_status = true;
+        error.status = resp.status;
+        let retry: ThStrOpt = th_ws_header_value(
+            &resp.headers, th_s("retry-after"));
+        if retry.has {
+            error.has_retry_after = true;
+            error.retry_after = retry.value;
+        };
+        return th_ws_exec_error(error);
+    };
+    return th_ws_hosted_results(resp.body);
+}
+
+fn th_ws_hosted_invalid() -> ThExecResult {
+    return th_ws_exec_error(th_ws_execute_error(
+        th_s("OpenCode web search returned an invalid response")));
+}
+
+fn th_ws_hosted_results(body: Str) -> ThExecResult {
+    let hosted: ThProvider = th_ws_hosted_provider();
+    let invalid: ThExecResult = th_ws_hosted_invalid();
+
+    let parsed: Option<JsonT> = jsonm_parse(body);
+    let root: JsonT = match parsed {
+        Some(value) => { value },
+        None => { return invalid; }
+    };
+    let returned: Option<JsonT> = json_find(th_s("providerID"), &root);
+    let returned_str: ThStrOpt = match returned {
+        Some(value) => {
+            let v: JsonT = value;
+            th_json_as_str(&v)
+        },
+        None => { th_no_str() }
+    };
+    if !returned_str.has {
+        return invalid;
+    };
+    if !th_eq(returned_str.value, hosted.id) {
+        return th_ws_exec_error(th_ws_execute_error(th_cat(th_cat(
+            th_cat(th_s("OpenCode web search returned provider "),
+                   returned_str.value),
+            th_s(" instead of ")), hosted.id)));
+    };
+    let results_value: Option<JsonT> = json_find(th_s("results"), &root);
+    let items: Vec<JsonT> = match results_value {
+        Some(value) => {
+            let v: JsonT = value;
+            match v {
+                JsonT::JArray(its) => { its },
+                _ => { return invalid; }
+            }
+        },
+        None => { return invalid; }
+    };
+    let out: Vec<ThSearchResult> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let fields: Vec<JsonTField> = match items[i] {
+            JsonT::JObject(fs) => { fs },
+            _ => { return invalid; }
+        };
+        let published: ThHostedPublished =
+            th_ws_hosted_published(&fields);
+        let url: ThStrOpt = th_ws_strict_string(&fields, th_s("url"));
+        let title: ThStrictOpt =
+            th_ws_strict_optional_string(&fields, th_s("title"));
+        let content: ThStrictOpt =
+            th_ws_strict_optional_string(&fields, th_s("content"));
+        if !url.has || !title.valid || !content.valid
+            || !published.valid {
+            return invalid;
+        };
+        let entry: ThSearchResult = th_ws_search_result_new();
+        entry.url = url.value;
+        let kept_title: ThStrOpt = th_ws_non_empty(
+            ThStrOpt { has: title.has, value: title.value });
+        if kept_title.has {
+            entry.has_title = true;
+            entry.title = kept_title.value;
+        };
+        let kept: ThStrOpt = th_ws_non_empty(
+            ThStrOpt { has: content.has, value: content.value });
+        if kept.has {
+            entry.has_content = true;
+            entry.content = kept.value;
+        };
+        if published.has {
+            entry.has_published = true;
+            entry.published_bits = published.bits;
+        };
+        out.push(entry);
+        i = i + 1;
+    }
+    return th_ws_exec_ok(out);
+}
+
+struct ThHostedPublished {
+    valid: bool,
+    has: bool,
+    bits: u64,
+}
+
+fn th_ws_hosted_published(fields: &Vec<JsonTField>) -> ThHostedPublished {
+    let invalid: ThHostedPublished = ThHostedPublished {
+        valid: false, has: false, bits: 0 };
+    let time: Option<JsonT> = th_assoc(fields, th_s("time"));
+    let time_value: JsonT = match time {
+        Some(value) => { value },
+        None => { return invalid; }
+    };
+    let time_fields: Vec<JsonTField> = match time_value {
+        JsonT::JObject(fs) => { fs },
+        _ => { return invalid; }
+    };
+    let published: Option<JsonT> =
+        th_assoc(&time_fields, th_s("published"));
+    return match published {
+        None => {
+            ThHostedPublished { valid: true, has: false, bits: 0 }
+        },
+        Some(value) => {
+            let v: JsonT = value;
+            match v {
+                JsonT::JNumber(text) => {
+                    let parsed: ThFloatOpt =
+                        th_float_of_string_opt(text);
+                    if parsed.has && th_float_is_finite(parsed.bits) {
+                        ThHostedPublished { valid: true, has: true,
+                                            bits: parsed.bits }
+                    } else {
+                        ThHostedPublished { valid: false, has: false,
+                                            bits: 0 }
+                    }
+                },
+                _ => {
+                    ThHostedPublished { valid: false, has: false,
+                                        bits: 0 }
+                }
+            }
+        }
+    };
+}
+
+fn th_ws_execute_provider_credential(
+        transport: &Vec<ThTransport>, user_agent: Str,
+        has_credential: bool, credential: &ThCredential,
+        provider: &ThProvider, query: Str) -> ThExecResult {
+    let hosted: ThProvider = th_ws_hosted_provider();
+    if th_eq(provider.id, hosted.id) {
+        return th_ws_execute_hosted(transport, has_credential,
+                                    credential, query);
+    };
+    let has_key: bool = has_credential && credential.kind == 0;
+    let key: Str = th_s("");
+    if has_key { key = credential.key; };
+    return th_ws_execute_provider(transport, user_agent, has_key, key,
+                                  provider, query);
+}
+
+// Holder initializers: push the aggregate literal at its
+// destination index (a constructor call would inline a
+// deep copy at the push site).
+fn th_skill_host_init(host: &Vec<ThSkillHost>) {
+    host.push(ThSkillHost {
+        auth_queue: Vec::new(), auth_pos: 0, resolve_kind: 1,
+        resolve_error: th_s(""), skill: th_skill_new(),
+        log: Vec::new() });
+}
+
+fn th_wait_host_init(host: &Vec<ThWaitHost>) {
+    host.push(ThWaitHost {
+        jobs_queue: Vec::new(), jobs_pos: 0,
+        inbox_queue: Vec::new(), inbox_pos: 0,
+        cancel_queue: Vec::new(), cancel_pos: 0,
+        collect_checks: 0,
+        collect: ThCollect { woke_kind: 0, finished: Vec::new() },
+        get_queue: Vec::new(), get_pos: 0,
+        now_queue: Vec::new(), now_pos: 0,
+        save: ThSave { queue: Vec::new(), pos: 0, log: Vec::new() },
+        log: Vec::new() });
+}
+
+fn th_cancel_host_init(host: &Vec<ThCancelHost>) {
+    host.push(ThCancelHost { outcome_queue: Vec::new(),
+                             outcome_pos: 0, log: Vec::new() });
+}
+
+fn th_env_host_init(host: &Vec<ThEnvHost>) {
+    host.push(ThEnvHost {
+        auth_queue: Vec::new(), auth_pos: 0,
+        list_queue: Vec::new(), list_pos: 0,
+        ask_queue: Vec::new(), ask_pos: 0, log: Vec::new() });
+}
+
+fn th_env_globals_init(globals: &Vec<ThEnvGlobals>) {
+    globals.push(ThEnvGlobals {
+        has_form_tool: false, form_tool_message: th_s(""),
+        form_tool_id: th_s(""), has_last_error: false,
+        last_error_text: th_s("") });
+}
+
+fn th_transport_init(transport: &Vec<ThTransport>) {
+    transport.push(ThTransport { queue: Vec::new(), pos: 0,
+                                 log: Vec::new() });
+}
+
+fn th_service_init(service: &Vec<ThService>) {
+    service.push(ThService {
+        providers: th_ws_providers(),
+        configured: th_ws_no_selection(),
+        has_kv: false, kv_text: th_s(""),
+        execute_queue: Vec::new(), execute_pos: 0,
+        now_queue: Vec::new(), now_pos: 0,
+        random_queue: Vec::new(), random_pos: 0,
+        preferred: Vec::new(), cooldowns: Vec::new(),
+        log: Vec::new() });
+}

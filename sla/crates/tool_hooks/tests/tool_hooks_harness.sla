@@ -1,0 +1,3209 @@
+// Differential harness for tool_hooks: mirrors
+// oracle_tool_hooks.ml case for case.
+@import "../src/tool_hooks.sla";
+
+fn h_s(s: string) -> Str { return th_s(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < th_len(s) {
+        let c: i64 = th_byte(s, i);
+        if c == 92 { out = th_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = th_cat(out, h_s("\\n")); }
+        else if c == 13 { out = th_cat(out, h_s("\\r")); }
+        else if c == 9 { out = th_cat(out, h_s("\\t")); }
+        else if c < 32 || c > 126 {
+            let hex: Str = h_s("0123456789abcdef");
+            out = th_cat(out, th_cat(th_cat(h_s("\\x"),
+                th_sub(hex, c / 16, 1)), th_sub(hex, c % 16, 1)));
+        }
+        else { out = th_cat(out, th_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_line(label: string, value: Str) {
+    str_println(th_cat(th_cat(h_s(label), h_s("=")), h_esc(value)));
+}
+
+fn h_raw(label: string, value: Str) {
+    str_println(th_cat(th_cat(h_s(label), h_s("=")), value));
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return h_s("1"); };
+    return h_s("0");
+}
+
+fn h_opt(opt: ThStrOpt) -> Str {
+    if opt.has { return h_esc(opt.value); };
+    return h_s("-");
+}
+
+fn h_opt_i(opt: ThIntOpt) -> Str {
+    if opt.has { return th_int_str(opt.value); };
+    return h_s("-");
+}
+
+fn h_hex64(v: u64) -> Str {
+    let hex: Str = h_s("0123456789abcdef");
+    let out: Str = h_s("");
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let nibble: i64 = ((v >> (shift as u64)) & 15) as i64;
+        out = th_cat(out, th_sub(hex, nibble, 1));
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn h_opt_f(opt: ThFloatOpt) -> Str {
+    if opt.has { return h_hex64(opt.bits); };
+    return h_s("-");
+}
+
+fn h_join(fields: &Vec<Str>) -> Str {
+    return th_join(fields, h_s("|"));
+}
+
+fn h_strs(items: Vec<Str>) -> Str {
+    let escaped: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        escaped.push(h_esc(items[i]));
+        i = i + 1;
+    }
+    return th_join(&escaped, h_s(","));
+}
+
+fn h_show_perm(req: ThPermReq) -> Str {
+    let fields: Vec<Str> = Vec::new();
+    fields.push(h_esc(req.action));
+    fields.push(h_strs(req.resources));
+    if req.has_save {
+        fields.push(h_strs(req.save));
+    } else {
+        fields.push(h_s("-"));
+    };
+    return h_join(&fields);
+}
+
+fn h_show_log(log: Vec<Str>) {
+    let escaped: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(log) {
+        escaped.push(h_esc(log[i]));
+        i = i + 1;
+    }
+    h_raw("log", th_join(&escaped, h_s(";")));
+}
+
+fn h_show_results(results: Vec<ThSearchResult>) {
+    let i: i64 = 0;
+    while i < len(results) {
+        let r: ThSearchResult = results[i];
+        let fields: Vec<Str> = Vec::new();
+        fields.push(h_esc(r.url));
+        fields.push(h_opt(ThStrOpt { has: r.has_title, value: r.title }));
+        fields.push(h_opt(ThStrOpt { has: r.has_content,
+                                      value: r.content }));
+        fields.push(h_opt_f(ThFloatOpt { has: r.has_published,
+                                          bits: r.published_bits }));
+        h_raw("result", h_join(&fields));
+        i = i + 1;
+    }
+}
+
+fn h_show_exec_error(error: ThExecError) {
+    let fields: Vec<Str> = Vec::new();
+    fields.push(h_opt_i(ThIntOpt { has: error.has_status,
+                                    value: error.status }));
+    fields.push(h_opt(ThStrOpt { has: error.has_retry_after,
+                                  value: error.retry_after }));
+    fields.push(h_opt(ThStrOpt { has: error.has_mcp_message,
+                                  value: error.mcp_message }));
+    fields.push(h_esc(error.message));
+    h_raw("exec_error", h_join(&fields));
+}
+
+fn h_show_exec(label: string, result: ThExecResult) {
+    if result.ok {
+        h_raw(label, th_cat(h_s("ok "), th_int_str(len(result.results))));
+        h_show_results(result.results);
+    } else {
+        h_raw(label, h_s("error"));
+        h_show_exec_error(result.error);
+    };
+}
+
+fn h_show_ws_error(error: ThWsError) -> Str {
+    if error.kind == 0 { return h_s("required"); };
+    if error.kind == 1 {
+        return th_cat(h_s("not_found:"), h_esc(error.provider_id));
+    };
+    if error.kind == 2 { return h_s("disabled"); };
+    let fields: Vec<Str> = Vec::new();
+    fields.push(h_s("request"));
+    fields.push(h_esc(error.provider_id));
+    fields.push(h_opt_i(ThIntOpt { has: error.has_status,
+                                    value: error.status }));
+    fields.push(h_opt(ThStrOpt { has: error.has_mcp_message,
+                                  value: error.mcp_message }));
+    return h_join(&fields);
+}
+
+fn h_repeat(text: Str, count: i64) -> Str {
+    let out: Str = h_s("");
+    let chunk: Str = text;
+    let n: i64 = count;
+    while n > 0 {
+        if n % 2 == 1 { out = th_cat(out, chunk); };
+        n = n / 2;
+        if n > 0 { chunk = th_cat(chunk, chunk); };
+    }
+    return out;
+}
+
+fn h_repeat_lines(count: i64, text: string) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < count {
+        lines.push(h_s(text));
+        i = i + 1;
+    }
+    return th_join(&lines, h_s("\n"));
+}
+
+fn h_json(text: string) -> JsonT {
+    return th_parse_json_or_null(h_s(text));
+}
+
+fn h_str_list(items: Vec<Str>) -> Vec<Str> { return items; }
+
+fn h_mk_strs(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(h_s(a));
+    return out;
+}
+
+// ---------- constants ----------
+
+fn h_section_constants() {
+    h_section_constants_1();
+    h_section_constants_2();
+}
+
+fn h_section_constants_1() {
+    h_section_constants_1_1();
+    h_section_constants_1_2();
+}
+
+fn h_section_constants_1_1() {
+    h_section_constants_1_1_1();
+    h_section_constants_1_1_2();
+}
+
+fn h_section_constants_1_1_1() {
+    h_line("skill.name", th_skill_name());
+    h_line("skill.id", th_skill_id());
+    h_raw("skill.codemode", h_bool(th_skill_codemode()));
+    h_line("skill.description", th_skill_description());
+    h_line("skill.input_description", th_skill_input_description());
+    h_line("wait.name", th_wait_name());
+    h_line("wait.id", th_wait_id());
+    h_raw("wait.codemode", h_bool(th_wait_codemode()));
+}
+
+fn h_section_constants_1_1_2() {
+    h_raw("wait.max_wait_ms", th_int_str(th_wait_max_wait_ms()));
+    h_raw("wait.inline_max_chars", th_int_str(th_wait_inline_max_chars()));
+    h_raw("wait.inline_max_lines", th_int_str(th_wait_inline_max_lines()));
+    h_line("wait.description", th_wait_description());
+    h_line("cancel.name", th_cancel_name());
+    h_line("cancel.id", th_cancel_id());
+    h_raw("cancel.codemode", h_bool(th_cancel_codemode()));
+    h_line("cancel.description", th_cancel_description());
+}
+
+
+fn h_section_constants_1_2() {
+    h_section_constants_1_2_1();
+    h_section_constants_1_2_2();
+}
+
+fn h_section_constants_1_2_1() {
+    h_line("cancel.input_description", th_cancel_input_description());
+    h_line("env.name", th_env_name());
+    h_line("env.id", th_env_id());
+    h_raw("env.codemode", h_bool(th_env_codemode()));
+    h_line("env.description", th_env_description());
+    h_line("env.name_description", th_env_name_description());
+    h_line("env.reason_description", th_env_reason_description());
+    h_line("env.scope_description", th_env_scope_description());
+}
+
+fn h_section_constants_1_2_2() {
+    h_raw("env.min_secret_length", th_int_str(th_env_min_secret_length()));
+    h_raw("env.reserved", h_strs(th_env_reserved_names()));
+    h_raw("skill.ignored", h_strs(th_skill_ignored_directories()));
+    h_raw("wait.inline_kinds", h_strs(th_wait_inline_kinds()));
+    h_raw("ws.provider_key", h_esc(th_ws_provider_key()));
+    h_raw("ws.quota_cooldown_ms", th_int_str(th_ws_quota_cooldown_ms()));
+    h_raw("ws.max_response_bytes", th_int_str(th_ws_max_response_bytes()));
+    let providers: Vec<ThProvider> = th_ws_providers();
+    let i: i64 = 0;
+    while i < len(providers) {
+        let fields: Vec<Str> = Vec::new();
+        fields.push(h_esc(providers[i].id));
+        fields.push(h_esc(providers[i].name));
+        fields.push(h_esc(providers[i].env));
+        h_raw("ws.provider", h_join(&fields));
+        i = i + 1;
+    }
+}
+
+
+
+fn h_section_constants_2() {
+    h_section_constants_2_1();
+    h_section_constants_2_2();
+}
+
+fn h_section_constants_2_1() {
+    let sorted: Vec<ThProvider> = th_ws_providers_sorted();
+    let j: i64 = 0;
+    while j < len(sorted) {
+        h_raw("ws.sorted", h_esc(sorted[j].id));
+        j = j + 1;
+    }
+    let hosted: ThProvider = th_ws_hosted_provider();
+    let hfields: Vec<Str> = Vec::new();
+    hfields.push(h_esc(hosted.id));
+    hfields.push(h_esc(hosted.name));
+    hfields.push(h_esc(hosted.env));
+    h_raw("ws.hosted", h_join(&hfields));
+}
+
+fn h_section_constants_2_2() {
+    let custom: Vec<ThProvider> = Vec::new();
+    custom.push(ThProvider { id: h_s("b"), name: h_s("beta"),
+                             env: h_s("B") });
+    custom.push(ThProvider { id: h_s("a2"), name: h_s("alpha"),
+                             env: h_s("A2") });
+    custom.push(ThProvider { id: h_s("a1"), name: h_s("alpha"),
+                             env: h_s("A1") });
+    custom.push(ThProvider { id: h_s("c"), name: h_s("Alpha"),
+                             env: h_s("C") });
+    let sorted_custom: Vec<ThProvider> = th_ws_sort_providers(&custom);
+    let ids: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(sorted_custom) {
+        ids.push(sorted_custom[k].id);
+        k = k + 1;
+    }
+    h_raw("ws.sort_custom", th_join(&ids, h_s(",")));
+}
+
+
+
+// ---------- skill ----------
+
+fn h_mk_skill(id: string, name: string, path: string,
+              content: string) -> ThSkill {
+    let skill: ThSkill = th_skill_new();
+    skill.id = h_s(id);
+    skill.name = h_s(name);
+    skill.path = h_s(path);
+    skill.content = h_s(content);
+    return skill;
+}
+
+fn h_skill_case(label: string, host: Vec<ThSkillHost>, id: string) {
+    let result: ThSkillResult = th_skill_execute_typed(&host, h_s(id));
+    if result.ok {
+        let fields: Vec<Str> = Vec::new();
+        fields.push(h_s("ok"));
+        fields.push(h_esc(result.directory));
+        fields.push(h_esc(result.content));
+        fields.push(h_esc(result.metadata_text));
+        h_raw(label, h_join(&fields));
+    } else {
+        let fields: Vec<Str> = Vec::new();
+        fields.push(h_s("error"));
+        fields.push(h_esc(result.err_message));
+        fields.push(h_esc(result.err_type));
+        h_raw(label, h_join(&fields));
+    };
+    // The port logs raw perm text; oracle logs the same
+    // rendering. Rebuild the log lines in oracle shape:
+    // resolve:<id> is already identical; authorize lines
+    // carry the perm rendering after the prefix.
+    h_show_log(host[0].log);
+}
+
+fn h_skill_host(resolve_kind: i64, auth: Vec<bool>,
+                skill: ThSkill) -> Vec<ThSkillHost> {
+    let host: Vec<ThSkillHost> = Vec::new();
+    th_skill_host_init(&host);
+    host[0].resolve_kind = resolve_kind;
+    host[0].skill = skill;
+    let i: i64 = 0;
+    while i < len(auth) {
+        host[0].auth_queue.push(auth[i]);
+        i = i + 1;
+    }
+    return host;
+}
+
+fn h_bools1(a: bool) -> Vec<bool> {
+    let out: Vec<bool> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_bools0() -> Vec<bool> {
+    let out: Vec<bool> = Vec::new();
+    return out;
+}
+
+fn h_section_skill() {
+    h_section_skill_1();
+    h_section_skill_2();
+    h_section_skill_3();
+}
+
+fn h_section_skill_1() {
+    h_section_skill_1_1();
+    h_section_skill_1_2();
+}
+
+fn h_section_skill_1_1() {
+    h_line("skill.unable", th_skill_unable(h_s("xyz")));
+    let files1: Vec<Str> = Vec::new();
+    files1.push(h_s("a.txt"));
+    files1.push(h_s("sub/b.md"));
+    h_line("skill.model1", th_skill_to_model_output(
+        h_s("demo"), h_s("  body\n\n"), h_s("/skills/demo"), &files1));
+    let files0: Vec<Str> = Vec::new();
+    h_line("skill.model2", th_skill_to_model_output(
+        h_s("n\"q"), h_s(""), h_s("skill://n"), &files0));
+}
+
+fn h_section_skill_1_2() {
+    let uri_skill: ThSkill = h_mk_skill("virt", "Virt", "skill://virt", "c");
+    uri_skill.files.push(th_pair(h_s("SKILL.md"), h_s("x")));
+    uri_skill.files.push(th_pair(h_s("z.txt"), h_s("1")));
+    uri_skill.files.push(th_pair(h_s("a.txt"), h_s("2")));
+    let i: i64 = 0;
+    while i < 12 {
+        let name: Str = th_cat(h_s("f"), th_cat(
+            if i < 10 { h_s("0") } else { h_s("") },
+            th_cat(th_int_str(i), h_s(".txt"))));
+        uri_skill.files.push(th_pair(name, h_s("v")));
+        i = i + 1;
+    }
+    h_raw("skill.prepare_uri",
+          h_strs(th_skill_prepare_files(&uri_skill)));
+    let files_skill: ThSkill =
+        h_mk_skill("fs", "Fs", "/base/dir/SKILL.md", "c");
+    files_skill.files.push(th_pair(h_s("b.txt"), h_s("1")));
+    files_skill.files.push(th_pair(h_s("SKILL.md"), h_s("x")));
+    files_skill.files.push(th_pair(h_s("a/c.txt"), h_s("2")));
+    h_raw("skill.prepare_files",
+          h_strs(th_skill_prepare_files(&files_skill)));
+    let rel_skill: ThSkill = h_mk_skill("rel", "Rel", "SKILL.md", "c");
+    rel_skill.files.push(th_pair(h_s("only.txt"), h_s("1")));
+    h_raw("skill.prepare_rel",
+          h_strs(th_skill_prepare_files(&rel_skill)));
+    let other: ThSkill = h_mk_skill("o", "O", "/x/readme.md", "c");
+    h_raw("skill.prepare_other", h_strs(th_skill_prepare_files(&other)));
+    let trailing: ThSkill = h_mk_skill("t", "T", "/x/SKILL.md/", "c");
+    h_raw("skill.prepare_trailing",
+          h_strs(th_skill_prepare_files(&trailing)));
+    // Disk walk: fs facts mirror the oracle's real tree.
+    let disk: ThSkill = h_mk_skill("disk", "Disk", "sk/SKILL.md", "c");
+    h_fs_add(&disk, "sk", "SKILL.md", 0);
+    h_fs_add(&disk, "sk", "top.txt", 0);
+    h_fs_add(&disk, "sk", ".hidden", 0);
+    h_fs_add(&disk, "sk", "sub", 1);
+    h_fs_add(&disk, "sk/sub", "deep.md", 0);
+    h_fs_add(&disk, "sk/sub", "SKILL.md", 0);
+    h_fs_add(&disk, "sk", "node_modules", 1);
+    h_fs_add(&disk, "sk/node_modules", "pkg.js", 0);
+    h_fs_add(&disk, "sk", ".git", 1);
+    h_fs_add(&disk, "sk/.git", "config", 0);
+    h_fs_add(&disk, "sk/sub", "venv", 1);
+    h_fs_add(&disk, "sk/sub/venv", "lib.py", 0);
+    h_fs_add(&disk, "sk", "link.txt", 2);
+    h_fs_add(&disk, "sk", "pipe", 2);
+    let m: i64 = 0;
+    while m < 12 {
+        let name: Str = th_cat(h_s("m"), th_cat(
+            if m < 10 { h_s("0") } else { h_s("") },
+            th_cat(th_int_str(m), h_s(".txt"))));
+        disk.fs.push(ThFsNode { dir: h_s("sk"), name: name, kind: 0 });
+        m = m + 1;
+    }
+    h_raw("skill.prepare_disk", h_strs(th_skill_prepare_files(&disk)));
+}
+
+
+fn h_section_skill_2() {
+    h_section_skill_2_1();
+    h_section_skill_2_2();
+    h_section_skill_2_3();
+}
+
+fn h_section_skill_2_1() {
+    h_section_skill_2_1_1();
+    h_section_skill_2_1_2();
+}
+
+fn h_section_skill_2_1_1() {
+    let missing: ThSkill = h_mk_skill("miss", "Miss", "nope/SKILL.md", "c");
+    missing.fs_unreadable.push(h_s("nope"));
+    h_raw("skill.prepare_missing",
+          h_strs(th_skill_prepare_files(&missing)));
+    // permission_request
+    let orig1: ThSkill = h_mk_skill("orig1", "O", "skill://orig1", "");
+    orig1.has_origin_server = true;
+    orig1.origin_server = h_s("srv");
+    orig1.has_origin_version = true;
+    orig1.origin_version = h_s("2.0");
+    h_raw("skill.perm_origin",
+          h_show_perm(th_skill_permission_request(&orig1)));
+}
+
+fn h_section_skill_2_1_2() {
+    let orig2: ThSkill = h_mk_skill("orig2", "O", "skill://orig2", "");
+    orig2.has_origin_server = true;
+    orig2.origin_server = h_s("srv");
+    h_raw("skill.perm_origin_no_version",
+          h_show_perm(th_skill_permission_request(&orig2)));
+}
+
+
+fn h_section_skill_2_2() {
+    h_section_skill_2_2_1();
+    h_section_skill_2_2_2();
+}
+
+fn h_section_skill_2_2_1() {
+    let orig3: ThSkill = h_mk_skill("orig3", "O", "/o/SKILL.md", "");
+    orig3.has_origin_version = true;
+    orig3.origin_version = h_s("9");
+    h_raw("skill.perm_version_no_origin",
+          h_show_perm(th_skill_permission_request(&orig3)));
+    let plain_perm: ThSkill = h_mk_skill("plain", "P", "/p/SKILL.md", "");
+    h_raw("skill.perm_plain",
+          h_show_perm(th_skill_permission_request(&plain_perm)));
+}
+
+fn h_section_skill_2_2_2() {
+    // execute cases
+    h_skill_case("skill.exec_resolve_error", h_skill_host(0, h_bools1(true), th_skill_new()), "s1");
+    h_skill_case("skill.exec_none", h_skill_host(1, h_bools1(true), th_skill_new()), "s2");
+    let plain: ThSkill =
+        h_mk_skill("demo", "Demo", "/skills/demo/SKILL.md",
+                   "  Do things.\n");
+    plain.files.push(th_pair(h_s("ref.md"), h_s("r")));
+    h_skill_case("skill.exec_denied", h_skill_host(2, h_bools1(false), plain), "demo");
+}
+
+
+fn h_section_skill_2_3() {
+    let plain2: ThSkill =
+        h_mk_skill("demo", "Demo", "/skills/demo/SKILL.md",
+                   "  Do things.\n");
+    plain2.files.push(th_pair(h_s("ref.md"), h_s("r")));
+    h_skill_case("skill.exec_ok", h_skill_host(2, h_bools1(true), plain2), "demo");
+}
+
+
+fn h_section_skill_3() {
+    h_section_skill_3_1();
+    h_section_skill_3_2();
+}
+
+fn h_section_skill_3_1() {
+    let plain3: ThSkill =
+        h_mk_skill("demo", "Demo", "/skills/demo/SKILL.md",
+                   "  Do things.\n");
+    plain3.files.push(th_pair(h_s("ref.md"), h_s("r")));
+    h_skill_case("skill.exec_unscripted_auth", h_skill_host(2, h_bools0(), plain3), "demo");
+    let virtual_skill: ThSkill =
+        h_mk_skill("virt2", "Virt", "skill://virt2", "virtual body");
+    virtual_skill.files.push(th_pair(h_s("SKILL.md"), h_s("x")));
+    virtual_skill.files.push(th_pair(h_s("data.txt"), h_s("d")));
+    virtual_skill.has_origin_server = true;
+    virtual_skill.origin_server = h_s("mcp-srv");
+    virtual_skill.has_origin_version = true;
+    virtual_skill.origin_version = h_s("3.1");
+    h_skill_case("skill.exec_virtual", h_skill_host(2, h_bools1(true), virtual_skill), "virt2");
+}
+
+fn h_section_skill_3_2() {
+    let gone_host: Vec<ThSkillHost> =
+        h_skill_host(1, h_bools1(true), th_skill_new());
+    let gone: ThSkillResult = th_skill_execute(&gone_host, h_s("gone"));
+    if gone.ok {
+        h_raw("skill.execute_msg", h_s("ok"));
+    } else {
+        h_line("skill.execute_msg", gone.err_message);
+    };
+}
+
+
+
+fn h_fs_add(skill: &ThSkill, dir: string, name: string, kind: i64) {
+    skill.fs.push(ThFsNode { dir: h_s(dir), name: h_s(name), kind: kind });
+}
+
+// ---------- wait ----------
+
+fn h_mk_job(id: string, kind: string, started_ms: i64) -> ThJob {
+    let job: ThJob = th_job_new();
+    job.id = h_s(id);
+    job.session_id = h_s("sess");
+    job.kind = h_s(kind);
+    job.status = h_s("running");
+    job.started_ms = started_ms;
+    return job;
+}
+
+fn h_running_job(id: string, kind: string, started_ms: i64) -> ThJob {
+    let job: ThJob = h_mk_job(id, kind, started_ms);
+    job.command = h_s("make test");
+    job.agent = h_s("explore");
+    job.description = h_s("look");
+    job.path = h_s("/p.png");
+    return job;
+}
+
+fn h_inbox(id: string, kind: string, delivery: string,
+           text: string) -> ThInboxItem {
+    let item: ThInboxItem = th_inbox_item_new();
+    item.id = h_s(id);
+    item.kind = h_s(kind);
+    item.delivery = h_s(delivery);
+    item.text = h_s(text);
+    return item;
+}
+
+fn h_meta_str(item: &ThInboxItem, key: string, value: string) {
+    item.metadata.push(JsonTField { key: h_s(key),
+                                    value: JsonT::JString(h_s(value)) });
+}
+
+fn h_finished(id: string, status: string) -> ThFinished {
+    let entry: ThFinished = th_finished_new();
+    entry.id = h_s(id);
+    entry.status = h_s(status);
+    return entry;
+}
+
+fn h_section_wait_pure() {
+    h_section_wait_pure_1();
+    h_section_wait_pure_2();
+    h_section_wait_pure_3();
+    h_section_wait_pure_4();
+}
+
+fn h_section_wait_pure_1() {
+    let full: i64 = 0;
+    while full <= 1 {
+        let cw: i64 = 0;
+        while cw <= 1 {
+            let sj: i64 = 0;
+            while sj <= 1 {
+                let label: Str = th_cat(h_s("wait.offered"), th_cat(
+                    th_int_str(full), th_cat(th_int_str(cw),
+                                             th_int_str(sj))));
+                str_println(th_cat(th_cat(label, h_s("=")), h_bool(
+                    th_wait_offered(full == 1, cw == 1, sj == 1))));
+                sj = sj + 1;
+            }
+            cw = cw + 1;
+        }
+        full = full + 1;
+    }
+    let elapsed: Vec<i64> = Vec::new();
+    elapsed.push(0); elapsed.push(1); elapsed.push(499);
+    elapsed.push(500); elapsed.push(1499); elapsed.push(1500);
+    elapsed.push(59499); elapsed.push(59500); elapsed.push(59999);
+    elapsed.push(60000); elapsed.push(61000); elapsed.push(89999);
+    elapsed.push(90000); elapsed.push(269999); elapsed.push(270000);
+    elapsed.push(0 - 1); elapsed.push(0 - 499); elapsed.push(0 - 500);
+    elapsed.push(0 - 60000); elapsed.push(3600000);
+    elapsed.push(3661000);
+    let i: i64 = 0;
+    while i < len(elapsed) {
+        let label: Str = th_cat(h_s("wait.elapsed"),
+                                th_int_str(elapsed[i]));
+        str_println(th_cat(th_cat(label, h_s("=")),
+                           h_esc(th_wait_format_elapsed(elapsed[i]))));
+        i = i + 1;
+    }
+}
+
+fn h_section_wait_pure_2() {
+    h_section_wait_pure_2_1();
+    h_section_wait_pure_2_2();
+}
+
+fn h_section_wait_pure_2_1() {
+    h_section_wait_pure_2_1_1();
+    h_section_wait_pure_2_1_2();
+}
+
+fn h_section_wait_pure_2_1_1() {
+    h_line("wait.collapse", th_wait_collapse_whitespace(h_s("")));
+    h_line("wait.collapse",
+           th_wait_collapse_whitespace(h_s("  a  b\tc\nd\r\ne  ")));
+    h_line("wait.collapse", th_wait_collapse_whitespace(h_s("one")));
+    h_line("wait.collapse", th_wait_collapse_whitespace(h_s(" \t\n ")));
+    h_line("wait.collapse", th_wait_collapse_whitespace(h_s("a b")));
+    h_line("wait.slice60", th_wait_slice60(h_repeat(h_s("x"), 59)));
+    h_line("wait.slice60", th_wait_slice60(h_repeat(h_s("y"), 60)));
+}
+
+fn h_section_wait_pure_2_1_2() {
+    h_line("wait.slice60", th_wait_slice60(h_repeat(h_s("z"), 61)));
+    h_line("wait.slice60", th_wait_slice60(h_s("short")));
+    let codemode_job: ThJob = h_mk_job("j1", "codemode", 1000);
+    h_line("wait.label_codemode", th_wait_job_label(&codemode_job));
+    let shell: ThJob = h_mk_job("j1", "shell", 1000);
+    shell.command = h_s("  make   test\nnow  ");
+    h_line("wait.label_shell", th_wait_job_label(&shell));
+    let shell_long: ThJob = h_mk_job("j1", "shell", 1000);
+    shell_long.command = h_repeat(h_s("c"), 80);
+    h_line("wait.label_shell_long", th_wait_job_label(&shell_long));
+}
+
+
+fn h_section_wait_pure_2_2() {
+    h_section_wait_pure_2_2_1();
+    h_section_wait_pure_2_2_2();
+}
+
+fn h_section_wait_pure_2_2_1() {
+    let sub: ThJob = h_mk_job("j1", "subagent", 1000);
+    sub.agent = h_s("explore");
+    sub.description = h_s("find  the thing");
+    h_line("wait.label_subagent", th_wait_job_label(&sub));
+    let image: ThJob = h_mk_job("j1", "image", 1000);
+    image.path = h_s("/tmp/a.png");
+    h_line("wait.label_image", th_wait_job_label(&image));
+    let video: ThJob = h_mk_job("j1", "video", 1000);
+    video.path = h_s("/tmp/a.mp4");
+    h_line("wait.label_video", th_wait_job_label(&video));
+}
+
+fn h_section_wait_pure_2_2_2() {
+    let other: ThJob = h_mk_job("j1", "other", 1000);
+    other.path = h_s("/tmp/a.bin");
+    h_line("wait.label_unknown", th_wait_job_label(&other));
+    h_interrupt_case("wait.int_empty", h_no_inbox());
+    let q1: Vec<ThInboxItem> = Vec::new();
+    q1.push(h_inbox("1", "user", "queue", "hi"));
+    h_interrupt_case("wait.int_queue", q1);
+}
+
+
+
+fn h_section_wait_pure_3() {
+    h_section_wait_pure_3_1();
+    h_section_wait_pure_3_2();
+    h_section_wait_pure_3_3();
+}
+
+fn h_section_wait_pure_3_1() {
+    h_section_wait_pure_3_1_1();
+    h_section_wait_pure_3_1_2();
+}
+
+fn h_section_wait_pure_3_1_1() {
+    let q2: Vec<ThInboxItem> = Vec::new();
+    q2.push(h_inbox("1", "synthetic", "steer", "x"));
+    q2.push(h_inbox("2", "user", "steer", "hi"));
+    h_interrupt_case("wait.int_user", q2);
+    let q3: Vec<ThInboxItem> = Vec::new();
+    let auto_item: ThInboxItem = h_inbox("1", "synthetic", "steer", "x");
+    h_meta_str(&auto_item, "source", "automation");
+    q3.push(auto_item);
+    h_interrupt_case("wait.int_automation", q3);
+}
+
+fn h_section_wait_pure_3_1_2() {
+    let q4: Vec<ThInboxItem> = Vec::new();
+    let shell_item: ThInboxItem = h_inbox("1", "synthetic", "steer", "x");
+    h_meta_str(&shell_item, "source", "shell");
+    q4.push(shell_item);
+    h_interrupt_case("wait.int_synthetic_other", q4);
+    let q5: Vec<ThInboxItem> = Vec::new();
+    q5.push(h_inbox("1", "synthetic", "steer", "x"));
+    h_interrupt_case("wait.int_synthetic_no_meta", q5);
+}
+
+
+fn h_section_wait_pure_3_2() {
+    h_section_wait_pure_3_2_1();
+    h_section_wait_pure_3_2_2();
+}
+
+fn h_section_wait_pure_3_2_1() {
+    let q6: Vec<ThInboxItem> = Vec::new();
+    let auto2: ThInboxItem = h_inbox("1", "synthetic", "steer", "x");
+    h_meta_str(&auto2, "source", "automation");
+    q6.push(auto2);
+    q6.push(h_inbox("2", "user", "steer", "hi"));
+    h_interrupt_case("wait.int_first_wins", q6);
+    h_line("wait.extract",
+           th_wait_extract_background_body(h_s("plain text")));
+}
+
+fn h_section_wait_pure_3_2_2() {
+    h_line("wait.extract", th_wait_extract_background_body(h_s(
+        "  <background-result id=\"j1\">\nhello\n</background-result>  ")));
+    h_line("wait.extract", th_wait_extract_background_body(h_s(
+        "<background-result>hello</background-result>")));
+    h_line("wait.extract", th_wait_extract_background_body(h_s(
+        "<background-result>\n\nhello\n\n</background-result>")));
+    h_line("wait.extract", th_wait_extract_background_body(h_s(
+        "<background-result></background-result>")));
+}
+
+
+fn h_section_wait_pure_3_3() {
+    h_line("wait.extract", th_wait_extract_background_body(h_s(
+        "<background-result>\n</background-result>")));
+}
+
+
+fn h_section_wait_pure_4() {
+    h_line("wait.extract", th_wait_extract_background_body(h_s(
+        "<background-result>unclosed")));
+    h_line("wait.extract",
+           th_wait_extract_background_body(h_s("x</background-result>")));
+    h_line("wait.extract",
+           th_wait_extract_background_body(h_s("<background-result")));
+    h_line("wait.extract", th_wait_extract_background_body(h_s(
+        "<background-resultx>body</background-result>")));
+}
+
+
+fn h_no_inbox() -> Vec<ThInboxItem> {
+    let out: Vec<ThInboxItem> = Vec::new();
+    return out;
+}
+
+fn h_interrupt_case(label: string, items: Vec<ThInboxItem>) {
+    let reason: i64 = th_wait_interrupt(&items);
+    let text: Str = h_s("none");
+    if reason == 1 { text = h_s("user"); };
+    if reason == 2 { text = h_s("automation"); };
+    h_raw(label, text);
+}
+
+fn h_wait_host() -> Vec<ThWaitHost> {
+    let host: Vec<ThWaitHost> = Vec::new();
+    th_wait_host_init(&host);
+    return host;
+}
+
+fn h_save_case(label: string, has_save: bool, save_path: string,
+               text: Str, has_output_length: bool,
+               output_length: i64) {
+    let host: Vec<ThWaitHost> = h_wait_host();
+    host[0].save.queue.push(ThStrOpt { has: has_save,
+                                       value: h_s(save_path) });
+    h_line(label, th_wait_cap_inline_output(&host, text,
+                                            has_output_length,
+                                            output_length));
+    h_show_log(host[0].log);
+}
+
+fn h_section_wait_cap() {
+    h_section_wait_cap_1();
+    h_section_wait_cap_2();
+}
+
+fn h_section_wait_cap_1() {
+    h_section_wait_cap_1_1();
+    h_section_wait_cap_1_2();
+}
+
+fn h_section_wait_cap_1_1() {
+    h_save_case("wait.cap_small", true, "/tmp/x", h_s("hello"), false, 0);
+    h_save_case("wait.cap_exact_lines", false, "",
+                h_repeat_lines(150, "l"), false, 0);
+    h_save_case("wait.cap_many_lines", true, "/saved/out.txt",
+                h_repeat_lines(200, "line"), false, 0);
+    h_save_case("wait.cap_many_lines_nosave", false, "",
+                h_repeat_lines(200, "line"), false, 0);
+    h_save_case("wait.cap_long_chars", true, "/saved/big",
+                h_repeat(h_s("a"), 9000), false, 0);
+}
+
+fn h_section_wait_cap_1_2() {
+    h_save_case("wait.cap_existing_path", true, "/should/not/use",
+                th_cat(h_repeat_lines(200, "line"),
+                       h_s("\n[full output saved to /var/out-1.txt]")),
+                false, 0);
+    h_save_case("wait.cap_existing_path_paren", false, "",
+                th_cat(h_repeat(h_s("b"), 8500),
+                       h_s(" (full output saved to /var/o.txt) tail")),
+                false, 0);
+}
+
+
+fn h_section_wait_cap_2() {
+    let body: Str = h_repeat_lines(200, "out");
+    let notice: Str = h_s("\n\n[shell exited with code 0]");
+    h_save_case("wait.cap_tail", true, "/saved/t",
+                th_cat(body, notice), true, th_len(body));
+    h_save_case("wait.cap_tail_mispoint", true, "/saved/t2",
+                th_cat(body, notice), true, 10);
+    let big_notice: Str = th_cat(h_s("\n\n"), h_repeat(h_s("n"), 9000));
+    h_save_case("wait.cap_tail_big", false, "",
+                th_cat(body, big_notice), true, th_len(body));
+    let many_notice: Str = th_cat(h_s("\n\n"),
+                                  h_repeat_lines(200, "n"));
+    h_save_case("wait.cap_tail_lines", true, "/saved/t3",
+                th_cat(body, many_notice), true, th_len(body));
+}
+
+
+fn h_render_case(label: string, woke_kind: i64, timeout_ms: i64,
+                 finished: Vec<ThFinished>,
+                 unclaimed: Vec<ThFinished>,
+                 running: Vec<ThJob>, now_ms: i64) {
+    let host: Vec<ThWaitHost> = h_wait_host();
+    host[0].save.queue.push(th_some_str(h_s("/saved/render")));
+    h_line(label, th_wait_render(&host, woke_kind, timeout_ms, &finished,
+                                 &unclaimed, &running, now_ms));
+    h_show_log(host[0].log);
+}
+
+fn h_no_finished() -> Vec<ThFinished> {
+    let out: Vec<ThFinished> = Vec::new();
+    return out;
+}
+
+fn h_no_jobs() -> Vec<ThJob> {
+    let out: Vec<ThJob> = Vec::new();
+    return out;
+}
+
+fn h_section_wait_render() {
+    h_section_wait_render_1();
+    h_section_wait_render_2();
+}
+
+fn h_section_wait_render_1() {
+    h_section_wait_render_1_1();
+    h_section_wait_render_1_2();
+}
+
+fn h_section_wait_render_1_1() {
+    h_section_wait_render_1_1_1();
+    h_section_wait_render_1_1_2();
+}
+
+fn h_section_wait_render_1_1_1() {
+    h_render_case("wait.render_nothing", 0, 1000, h_no_finished(),
+                  h_no_finished(), h_no_jobs(), 5000);
+    h_render_case("wait.render_user", 1, 1000, h_no_finished(),
+                  h_no_finished(), h_no_jobs(), 5000);
+    let running1: Vec<ThJob> = Vec::new();
+    running1.push(h_running_job("r1", "shell", 1000));
+    h_render_case("wait.render_automation", 2, 1000, h_no_finished(),
+                  h_no_finished(), running1, 61000);
+}
+
+fn h_section_wait_render_1_1_2() {
+    h_render_case("wait.render_timeout", 3, 270000, h_no_finished(),
+                  h_no_finished(), h_no_jobs(), 5000);
+    let fin1: Vec<ThFinished> = Vec::new();
+    let e1: ThFinished = h_finished("j1", "completed");
+    e1.has_duration = true;
+    e1.duration_ms = 65000;
+    e1.has_body = true;
+    e1.body = h_s("done output");
+    fin1.push(e1);
+    h_render_case("wait.render_timeout_finished", 3, 270000, fin1,
+                  h_no_finished(), h_no_jobs(), 5000);
+}
+
+
+fn h_section_wait_render_1_2() {
+    let fin2: Vec<ThFinished> = Vec::new();
+    fin2.push(h_finished("a", "completed"));
+    let eb: ThFinished = h_finished("b", "error");
+    eb.has_body = true;
+    eb.body = h_s("   \n ");
+    fin2.push(eb);
+    let ec: ThFinished = h_finished("c", "cancelled");
+    ec.has_duration = true;
+    ec.duration_ms = 500;
+    ec.has_body = true;
+    ec.body = h_s("real");
+    fin2.push(ec);
+    let unclaimed: Vec<ThFinished> = Vec::new();
+    let eu: ThFinished = h_finished("u1", "completed");
+    eu.has_duration = true;
+    eu.duration_ms = 120000;
+    unclaimed.push(eu);
+    let running2: Vec<ThJob> = Vec::new();
+    running2.push(h_running_job("r1", "codemode", 0));
+    running2.push(h_running_job("r2", "subagent", 30000));
+    h_render_case("wait.render_bodies", 0, 1000, fin2, unclaimed,
+                  running2, 90000);
+}
+
+
+fn h_section_wait_render_2() {
+    let no_jobs_list: Vec<ThJob> = h_no_jobs();
+    h_raw("wait.running_list_none",
+          h_opt(th_wait_format_running_list(&no_jobs_list, 1000)));
+    let running3: Vec<ThJob> = Vec::new();
+    running3.push(h_running_job("x", "image", 0));
+    let listed: ThStrOpt = th_wait_format_running_list(&running3, 45000);
+    if listed.has {
+        h_line("wait.running_list", listed.value);
+    } else {
+        h_line("wait.running_list", h_s("-"));
+    };
+}
+
+
+fn h_wait_case(label: string, host: Vec<ThWaitHost>) {
+    h_line(label, th_wait_execute(&host, h_s("sess"), 270000));
+    h_show_log(host[0].log);
+}
+
+fn h_base_wait_host() -> Vec<ThWaitHost> {
+    let host: Vec<ThWaitHost> = h_wait_host();
+    host[0].now_queue.push(100000);
+    host[0].collect.woke_kind = 3;
+    return host;
+}
+
+fn h_push_jobs(host: &Vec<ThWaitHost>, jobs: Vec<ThJob>) {
+    host[0].jobs_queue.push(ThJobList { items: jobs });
+}
+
+fn h_push_inbox(host: &Vec<ThWaitHost>, items: Vec<ThInboxItem>) {
+    host[0].inbox_queue.push(ThInboxList { items: items });
+}
+
+fn h_section_wait_execute() {
+    h_section_wait_execute_1();
+    h_section_wait_execute_2();
+    h_section_wait_execute_3();
+}
+
+fn h_section_wait_execute_1() {
+    h_section_wait_execute_1_1();
+    h_section_wait_execute_1_2();
+}
+
+fn h_section_wait_execute_1_1() {
+    h_section_wait_execute_1_1_1();
+    h_section_wait_execute_1_1_2();
+}
+
+fn h_section_wait_execute_1_1_1() {
+    let host1: Vec<ThWaitHost> = h_base_wait_host();
+    let inbox1: Vec<ThInboxItem> = Vec::new();
+    inbox1.push(h_inbox("1", "user", "steer", "hi"));
+    h_push_inbox(&host1, inbox1);
+    let jobs1: Vec<ThJob> = Vec::new();
+    jobs1.push(h_running_job("r1", "shell", 0));
+    h_push_jobs(&host1, jobs1);
+    h_wait_case("wait.exec_steer_user", host1);
+}
+
+fn h_section_wait_execute_1_1_2() {
+    let host2: Vec<ThWaitHost> = h_base_wait_host();
+    let inbox2: Vec<ThInboxItem> = Vec::new();
+    let auto_item: ThInboxItem = h_inbox("1", "synthetic", "steer", "x");
+    h_meta_str(&auto_item, "source", "automation");
+    inbox2.push(auto_item);
+    h_push_inbox(&host2, inbox2);
+    h_wait_case("wait.exec_steer_automation", host2);
+    let host3: Vec<ThWaitHost> = h_base_wait_host();
+    let inbox3: Vec<ThInboxItem> = Vec::new();
+    let claim: ThInboxItem = h_inbox(
+        "m1", "synthetic", "queue",
+        "<background-result id=\"j1\">\nall done\n</background-result>");
+    h_meta_str(&claim, "jobID", "j1");
+    h_meta_str(&claim, "state", "completed");
+    h_meta_str(&claim, "source", "shell");
+    claim.metadata.push(JsonTField { key: h_s("outputLength"),
+                                     value: JsonT::JNumber(h_s("42")) });
+    inbox3.push(claim);
+    h_push_inbox(&host3, inbox3);
+    host3[0].cancel_queue.push(true);
+    let jobs3: Vec<ThJob> = Vec::new();
+    jobs3.push(h_running_job("r9", "shell", 0));
+    h_push_jobs(&host3, jobs3);
+    h_wait_case("wait.exec_claim_job", host3);
+}
+
+
+fn h_section_wait_execute_1_2() {
+    let host4: Vec<ThWaitHost> = h_base_wait_host();
+    let inbox4: Vec<ThInboxItem> = Vec::new();
+    let child: ThInboxItem =
+        h_inbox("m1", "synthetic", "queue", "child result");
+    h_meta_str(&child, "childID", "c1");
+    inbox4.push(child);
+    h_push_inbox(&host4, inbox4);
+    host4[0].cancel_queue.push(true);
+    h_wait_case("wait.exec_claim_child", host4);
+}
+
+
+fn h_section_wait_execute_2() {
+    h_section_wait_execute_2_1();
+    h_section_wait_execute_2_2();
+}
+
+fn h_section_wait_execute_2_1() {
+    let host5: Vec<ThWaitHost> = h_base_wait_host();
+    let inbox5: Vec<ThInboxItem> = Vec::new();
+    let lost: ThInboxItem = h_inbox("m1", "synthetic", "queue", "body");
+    h_meta_str(&lost, "jobID", "j1");
+    inbox5.push(lost);
+    h_push_inbox(&host5, inbox5);
+    host5[0].cancel_queue.push(false);
+    let jobs5a: Vec<ThJob> = Vec::new();
+    jobs5a.push(h_running_job("j1", "shell", 0));
+    jobs5a.push(h_running_job("j2", "shell", 0));
+    h_push_jobs(&host5, jobs5a);
+    let jobs5b: Vec<ThJob> = Vec::new();
+    jobs5b.push(h_running_job("j2", "shell", 0));
+    h_push_jobs(&host5, jobs5b);
+    host5[0].collect.woke_kind = 0;
+    let done5: ThFinished = h_finished("j2", "completed");
+    done5.has_body = true;
+    done5.body = h_s("j2 done");
+    host5[0].collect.finished.push(done5);
+    h_wait_case("wait.exec_claim_lost_race", host5);
+}
+
+fn h_section_wait_execute_2_2() {
+    let host6: Vec<ThWaitHost> = h_base_wait_host();
+    let jobs6: Vec<ThJob> = Vec::new();
+    let done_job: ThJob = h_running_job("d1", "shell", 0);
+    done_job.status = h_s("completed");
+    jobs6.push(done_job);
+    h_push_jobs(&host6, jobs6);
+    h_wait_case("wait.exec_no_running", host6);
+    let host7: Vec<ThWaitHost> = h_base_wait_host();
+    let jobs7a: Vec<ThJob> = Vec::new();
+    jobs7a.push(h_running_job("s1", "shell", 0));
+    jobs7a.push(h_running_job("sub1", "subagent", 10000));
+    jobs7a.push(h_running_job("sub2", "subagent", 20000));
+    jobs7a.push(h_running_job("sub3", "subagent", 30000));
+    h_push_jobs(&host7, jobs7a);
+    let jobs7b: Vec<ThJob> = Vec::new();
+    jobs7b.push(h_running_job("s1", "shell", 0));
+    h_push_jobs(&host7, jobs7b);
+    host7[0].collect.woke_kind = 0;
+    let done7: ThFinished = h_finished("s1", "completed");
+    done7.has_duration = true;
+    done7.duration_ms = 30000;
+    done7.has_body = true;
+    done7.body = h_s("shell out");
+    host7[0].collect.finished.push(done7);
+    let get1: ThJob = h_running_job("sub1", "subagent", 10000);
+    get1.status = h_s("completed");
+    get1.has_completed = true;
+    get1.completed_ms = 80000;
+    host7[0].get_queue.push(ThGetResp { has: true, job: get1 });
+    host7[0].get_queue.push(ThGetResp {
+        has: true, job: h_running_job("sub2", "subagent", 20000) });
+    host7[0].get_queue.push(ThGetResp { has: false, job: th_job_new() });
+    h_wait_case("wait.exec_collect_unclaimed", host7);
+}
+
+
+fn h_section_wait_execute_3() {
+    h_section_wait_execute_3_1();
+    h_section_wait_execute_3_2();
+}
+
+fn h_section_wait_execute_3_1() {
+    h_section_wait_execute_3_1_1();
+    h_section_wait_execute_3_1_2();
+}
+
+fn h_section_wait_execute_3_1_1() {
+    let host8: Vec<ThWaitHost> = h_base_wait_host();
+    let jobs8a: Vec<ThJob> = Vec::new();
+    jobs8a.push(h_running_job("s1", "shell", 40000));
+    h_push_jobs(&host8, jobs8a);
+    let jobs8b: Vec<ThJob> = Vec::new();
+    jobs8b.push(h_running_job("s1", "shell", 40000));
+    h_push_jobs(&host8, jobs8b);
+    h_wait_case("wait.exec_collect_timeout", host8);
+}
+
+fn h_section_wait_execute_3_1_2() {
+    let host9: Vec<ThWaitHost> = h_base_wait_host();
+    h_push_inbox(&host9, h_no_inbox());
+    let inbox9: Vec<ThInboxItem> = Vec::new();
+    inbox9.push(h_inbox("1", "user", "steer", "interrupt"));
+    h_push_inbox(&host9, inbox9);
+    let jobs9a: Vec<ThJob> = Vec::new();
+    jobs9a.push(h_running_job("s1", "shell", 0));
+    h_push_jobs(&host9, jobs9a);
+    h_push_jobs(&host9, h_no_jobs());
+    host9[0].collect_checks = 1;
+    host9[0].collect.woke_kind = 1;
+    h_wait_case("wait.exec_collect_steer_check", host9);
+}
+
+
+fn h_section_wait_execute_3_2() {
+    let host10: Vec<ThWaitHost> = h_base_wait_host();
+    let jobs10a: Vec<ThJob> = Vec::new();
+    jobs10a.push(h_running_job("sub1", "subagent", 50000));
+    h_push_jobs(&host10, jobs10a);
+    h_push_jobs(&host10, h_no_jobs());
+    host10[0].collect.woke_kind = 0;
+    let get10: ThJob = h_running_job("sub1", "subagent", 50000);
+    get10.status = h_s("error");
+    get10.has_completed = true;
+    get10.completed_ms = 40000;
+    host10[0].get_queue.push(ThGetResp { has: true, job: get10 });
+    h_wait_case("wait.exec_duration_clamp", host10);
+}
+
+
+
+// ---------- cancel ----------
+
+fn h_cancel_case(label: string, outcomes: Vec<i64>, ids: Vec<Str>) {
+    let host: Vec<ThCancelHost> = Vec::new();
+    th_cancel_host_init(&host);
+    let i: i64 = 0;
+    while i < len(outcomes) {
+        host[0].outcome_queue.push(outcomes[i]);
+        i = i + 1;
+    }
+    h_line(label, th_cancel_execute(&host, &ids));
+    h_show_log(host[0].log);
+}
+
+fn h_section_cancel() {
+    h_section_cancel_1();
+    h_section_cancel_2();
+}
+
+fn h_section_cancel_1() {
+    h_line("cancel.line_cancelled", th_cancel_line(0, h_s("j1")));
+    h_line("cancel.line_finished", th_cancel_line(1, h_s("j2")));
+    h_line("cancel.line_missing", th_cancel_line(2, h_s("j3")));
+    let no_outcomes: Vec<i64> = Vec::new();
+    let no_ids: Vec<Str> = Vec::new();
+    h_cancel_case("cancel.exec_empty", no_outcomes, no_ids);
+    let outcomes: Vec<i64> = Vec::new();
+    outcomes.push(0);
+    outcomes.push(1);
+    outcomes.push(2);
+    let ids: Vec<Str> = Vec::new();
+    ids.push(h_s("a"));
+    ids.push(h_s("b"));
+    ids.push(h_s("a"));
+    ids.push(h_s("c"));
+    ids.push(h_s("b"));
+    h_cancel_case("cancel.exec_dedup", outcomes, ids);
+}
+
+fn h_section_cancel_2() {
+    let no_outcomes2: Vec<i64> = Vec::new();
+    let ids2: Vec<Str> = Vec::new();
+    ids2.push(h_s("x"));
+    h_cancel_case("cancel.exec_unscripted", no_outcomes2, ids2);
+}
+
+
+// ---------- env-secret ----------
+
+fn h_env_input(name: string) -> ThEnvInput {
+    return ThEnvInput { name: h_s(name), has_reason: false,
+                        reason: h_s(""), scope: 0 - 1 };
+}
+
+fn h_section_env_pure() {
+    h_section_env_pure_1();
+    h_section_env_pure_2();
+}
+
+fn h_section_env_pure_1() {
+    let names: Vec<Str> = Vec::new();
+    names.push(h_s(""));
+    names.push(h_s("A"));
+    names.push(h_s("_"));
+    names.push(h_s("_A1"));
+    names.push(h_s("ELEVENLABS_API_KEY"));
+    names.push(h_s("a"));
+    names.push(h_s("1A"));
+    names.push(h_s("A-B"));
+    names.push(h_s("A B"));
+    names.push(h_s("A.B"));
+    names.push(h_repeat(h_s("A"), 128));
+    names.push(h_repeat(h_s("A"), 129));
+    names.push(h_s("Z9_"));
+    let i: i64 = 0;
+    while i < len(names) {
+        let label: Str = th_cat(h_s("env.valid:"), h_esc(names[i]));
+        str_println(th_cat(th_cat(label, h_s("=")),
+                           h_bool(th_env_valid_name(names[i]))));
+        i = i + 1;
+    }
+    h_line("env.scope_project", th_env_scope_to_string(0));
+    h_line("env.scope_global", th_env_scope_to_string(1));
+    let scopes: Vec<Str> = Vec::new();
+    scopes.push(h_s("project"));
+    scopes.push(h_s("global"));
+    scopes.push(h_s("Project"));
+    scopes.push(h_s(""));
+    scopes.push(h_s("local"));
+    let j: i64 = 0;
+    while j < len(scopes) {
+        let label: Str = th_cat(h_s("env.scope_of:"), h_esc(scopes[j]));
+        str_println(th_cat(th_cat(label, h_s("=")),
+                           th_int_str(th_env_scope_of_string(scopes[j]))));
+        j = j + 1;
+    }
+}
+
+fn h_section_env_pure_2() {
+    h_section_env_pure_2_1();
+    h_section_env_pure_2_2();
+}
+
+fn h_section_env_pure_2_1() {
+    let perm_input: ThEnvInput = h_env_input("MY_KEY");
+    h_raw("env.perm",
+          h_show_perm(th_env_permission_request(&perm_input)));
+    let summaries: Vec<ThEnvSummary> = Vec::new();
+    summaries.push(ThEnvSummary { name: h_s("K"), scope: 1 });
+    summaries.push(ThEnvSummary { name: h_s("K"), scope: 0 });
+    summaries.push(ThEnvSummary { name: h_s("J"), scope: 1 });
+    h_find_case("env.find_project_first", summaries, "K");
+    h_find_case("env.find_global", summaries, "J");
+    h_find_case("env.find_missing", summaries, "Z");
+}
+
+fn h_section_env_pure_2_2() {
+    h_line("env.fallback_reason",
+           th_env_fallback_message(h_s("MY_KEY"), true, h_s("need it")));
+    h_line("env.fallback_plain",
+           th_env_fallback_message(h_s("MY_KEY"), false, h_s("")));
+    h_settled_case("env.settled_already", "K", 0, "already_set");
+    h_settled_case("env.settled_set", "K", 1, "set");
+    h_settled_case("env.settled_other", "K", 0, "weird");
+}
+
+
+
+fn h_find_case(label: string, items: Vec<ThEnvSummary>, target: string) {
+    let found: ThEnvSummaryOpt = th_env_find_effective(&items, h_s(target));
+    if found.has {
+        h_raw(label, th_cat(th_cat(h_esc(found.summary.name), h_s(":")),
+                            th_env_scope_to_string(found.summary.scope)));
+    } else {
+        h_raw(label, h_s("-"));
+    };
+}
+
+fn h_settled_case(label: string, name: string, scope: i64,
+                  status: string) {
+    let summary: ThEnvSummary = ThEnvSummary { name: h_s(name),
+                                               scope: scope };
+    let result: ThEnvResult = th_env_settled(&summary, h_s(status));
+    let fields: Vec<Str> = Vec::new();
+    fields.push(h_esc(result.output_name));
+    fields.push(h_esc(result.output_status));
+    fields.push(th_env_scope_to_string(result.output_scope));
+    fields.push(h_esc(result.content));
+    fields.push(h_esc(result.metadata_text));
+    h_raw(label, h_join(&fields));
+}
+
+fn h_env_case(label: string, host: Vec<ThEnvHost>,
+              globals: Vec<ThEnvGlobals>, input: ThEnvInput) {
+    globals[0].has_last_error = true;
+    globals[0].last_error_text = h_s("\"stale\"");
+    let result: ThEnvResult =
+        th_env_execute_with_metadata(&host, &globals, &input);
+    if result.ok {
+        let fields: Vec<Str> = Vec::new();
+        fields.push(h_s("ok"));
+        fields.push(h_esc(result.output_name));
+        fields.push(h_esc(result.output_status));
+        fields.push(th_env_scope_to_string(result.output_scope));
+        fields.push(h_esc(result.content));
+        fields.push(h_esc(result.metadata_text));
+        h_raw(label, h_join(&fields));
+    } else {
+        let fields: Vec<Str> = Vec::new();
+        fields.push(h_s("error"));
+        fields.push(h_esc(result.err_message));
+        if result.has_err_metadata {
+            fields.push(h_esc(result.err_metadata_text));
+        } else {
+            fields.push(h_s("-"));
+        };
+        h_raw(label, h_join(&fields));
+    };
+    if globals[0].has_last_error {
+        h_raw("env.last_error", h_esc(globals[0].last_error_text));
+    } else {
+        h_raw("env.last_error", h_s("-"));
+    };
+    h_show_log(host[0].log);
+}
+
+fn h_env_host(auth: Vec<bool>) -> Vec<ThEnvHost> {
+    let host: Vec<ThEnvHost> = Vec::new();
+    th_env_host_init(&host);
+    let i: i64 = 0;
+    while i < len(auth) {
+        host[0].auth_queue.push(auth[i]);
+        i = i + 1;
+    }
+    return host;
+}
+
+fn h_env_globals() -> Vec<ThEnvGlobals> {
+    let globals: Vec<ThEnvGlobals> = Vec::new();
+    th_env_globals_init(&globals);
+    return globals;
+}
+
+fn h_env_list(host: &Vec<ThEnvHost>, items: Vec<ThEnvSummary>) {
+    host[0].list_queue.push(ThEnvSummaryList { items: items });
+}
+
+fn h_no_summaries() -> Vec<ThEnvSummary> {
+    let out: Vec<ThEnvSummary> = Vec::new();
+    return out;
+}
+
+fn h_section_env_execute() {
+    h_section_env_execute_1();
+    h_section_env_execute_2();
+}
+
+fn h_section_env_execute_1() {
+    h_section_env_execute_1_1();
+    h_section_env_execute_1_2();
+}
+
+fn h_section_env_execute_1_1() {
+    h_section_env_execute_1_1_1();
+    h_section_env_execute_1_1_2();
+}
+
+fn h_section_env_execute_1_1_1() {
+    h_env_case("env.exec_invalid", h_env_host(h_bools1(true)),
+               h_env_globals(), h_env_input("lower"));
+    h_env_case("env.exec_denied", h_env_host(h_bools1(false)),
+               h_env_globals(), h_env_input("MY_KEY"));
+    let host3: Vec<ThEnvHost> = h_env_host(h_bools1(true));
+    let list3: Vec<ThEnvSummary> = Vec::new();
+    list3.push(ThEnvSummary { name: h_s("MY_KEY"), scope: 1 });
+    list3.push(ThEnvSummary { name: h_s("MY_KEY"), scope: 0 });
+    h_env_list(&host3, list3);
+    h_env_case("env.exec_already_project", host3, h_env_globals(),
+               h_env_input("MY_KEY"));
+}
+
+fn h_section_env_execute_1_1_2() {
+    let host4: Vec<ThEnvHost> = h_env_host(h_bools1(true));
+    let list4: Vec<ThEnvSummary> = Vec::new();
+    list4.push(ThEnvSummary { name: h_s("MY_KEY"), scope: 1 });
+    h_env_list(&host4, list4);
+    let input4: ThEnvInput = h_env_input("MY_KEY");
+    input4.scope = 0;
+    h_env_case("env.exec_already_global", host4, h_env_globals(),
+               input4);
+}
+
+
+fn h_section_env_execute_1_2() {
+    h_section_env_execute_1_2_1();
+    h_section_env_execute_1_2_2();
+}
+
+fn h_section_env_execute_1_2_1() {
+    let host5: Vec<ThEnvHost> = h_env_host(h_bools1(true));
+    h_env_list(&host5, h_no_summaries());
+    host5[0].ask_queue.push(ThEnvFormState {
+        kind: 1, status: h_s(""), scope: 0 - 1,
+        has_message: true, message: h_s("not now") });
+    let input5: ThEnvInput = h_env_input("MY_KEY");
+    input5.has_reason = true;
+    input5.reason = h_s("for the API");
+    input5.scope = 1;
+    h_env_case("env.exec_cancelled_msg", host5, h_env_globals(),
+               input5);
+}
+
+fn h_section_env_execute_1_2_2() {
+    let host6: Vec<ThEnvHost> = h_env_host(h_bools1(true));
+    h_env_list(&host6, h_no_summaries());
+    host6[0].ask_queue.push(ThEnvFormState {
+        kind: 1, status: h_s(""), scope: 0 - 1,
+        has_message: false, message: h_s("") });
+    h_env_case("env.exec_cancelled_plain", host6, h_env_globals(),
+               h_env_input("MY_KEY"));
+}
+
+
+
+fn h_section_env_execute_2() {
+    h_section_env_execute_2_1();
+    h_section_env_execute_2_2();
+}
+
+fn h_section_env_execute_2_1() {
+    let host7: Vec<ThEnvHost> = h_env_host(h_bools1(true));
+    h_env_list(&host7, h_no_summaries());
+    host7[0].ask_queue.push(ThEnvFormState {
+        kind: 0, status: h_s("skipped"), scope: 1,
+        has_message: false, message: h_s("") });
+    h_env_case("env.exec_skipped", host7, h_env_globals(),
+               h_env_input("MY_KEY"));
+    let host8: Vec<ThEnvHost> = h_env_host(h_bools1(true));
+    h_env_list(&host8, h_no_summaries());
+    let list8: Vec<ThEnvSummary> = Vec::new();
+    list8.push(ThEnvSummary { name: h_s("MY_KEY"), scope: 1 });
+    h_env_list(&host8, list8);
+    host8[0].ask_queue.push(ThEnvFormState {
+        kind: 0, status: h_s("saved"), scope: 1,
+        has_message: false, message: h_s("") });
+    h_env_case("env.exec_saved", host8, h_env_globals(),
+               h_env_input("MY_KEY"));
+}
+
+fn h_section_env_execute_2_2() {
+    h_section_env_execute_2_2_1();
+    h_section_env_execute_2_2_2();
+}
+
+fn h_section_env_execute_2_2_1() {
+    let host9: Vec<ThEnvHost> = h_env_host(h_bools1(true));
+    h_env_list(&host9, h_no_summaries());
+    h_env_list(&host9, h_no_summaries());
+    host9[0].ask_queue.push(ThEnvFormState {
+        kind: 0, status: h_s("saved"), scope: 0 - 1,
+        has_message: false, message: h_s("") });
+    h_env_case("env.exec_not_saved", host9, h_env_globals(),
+               h_env_input("MY_KEY"));
+}
+
+fn h_section_env_execute_2_2_2() {
+    let host10: Vec<ThEnvHost> = h_env_host(h_bools1(true));
+    h_env_list(&host10, h_no_summaries());
+    h_env_case("env.exec_unscripted_ask", host10, h_env_globals(),
+               h_env_input("MY_KEY"));
+    let globals: Vec<ThEnvGlobals> = h_env_globals();
+    th_env_set_form_tool(&globals, true, h_s("msg-1"), h_s("call-2"));
+    if globals[0].has_form_tool {
+        h_raw("env.form_tool", th_cat(th_cat(
+            h_esc(globals[0].form_tool_message), h_s("|")),
+            h_esc(globals[0].form_tool_id)));
+    } else {
+        h_raw("env.form_tool", h_s("-"));
+    };
+    th_env_set_form_tool(&globals, false, h_s(""), h_s(""));
+    if globals[0].has_form_tool {
+        h_raw("env.form_tool_none", h_s("some"));
+    } else {
+        h_raw("env.form_tool_none", h_s("-"));
+    };
+}
+
+
+
+
+// ---------- redactor ----------
+
+fn h_bytes(codes: Vec<i64>) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(codes) {
+        out = th_cat(out, th_byte_str(codes[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_section_redactor() {
+    h_section_redactor_1();
+    h_section_redactor_2();
+}
+
+fn h_section_redactor_1() {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(h_s(""));
+    texts.push(h_s("a"));
+    texts.push(h_s("ab"));
+    texts.push(h_s("abc"));
+    texts.push(h_s("abcd"));
+    texts.push(h_s("hello world"));
+    let raw_bytes: Vec<i64> = Vec::new();
+    raw_bytes.push(251);
+    raw_bytes.push(255);
+    raw_bytes.push(254);
+    texts.push(h_bytes(raw_bytes));
+    texts.push(h_s("secret-value-123"));
+    let i: i64 = 0;
+    while i < len(texts) {
+        let label: Str = th_cat(h_s("env.b64:"), h_esc(texts[i]));
+        str_println(th_cat(th_cat(label, h_s("=")),
+                           h_esc(th_env_base64(texts[i], false))));
+        let label2: Str = th_cat(h_s("env.b64url:"), h_esc(texts[i]));
+        str_println(th_cat(th_cat(label2, h_s("=")),
+                           h_esc(th_env_base64(texts[i], true))));
+        i = i + 1;
+    }
+    let escaped_texts: Vec<Str> = Vec::new();
+    escaped_texts.push(h_s("plain"));
+    escaped_texts.push(h_s("with \"quote\""));
+    escaped_texts.push(h_s("back\\slash"));
+    escaped_texts.push(h_s("new\nline"));
+    escaped_texts.push(h_s("tab\there"));
+    let ctrl: Vec<i64> = Vec::new();
+    ctrl.push(99); ctrl.push(116); ctrl.push(114); ctrl.push(108);
+    ctrl.push(1); ctrl.push(31);
+    escaped_texts.push(h_bytes(ctrl));
+    let utf8: Vec<i64> = Vec::new();
+    utf8.push(117); utf8.push(116); utf8.push(102); utf8.push(56);
+    utf8.push(32); utf8.push(195); utf8.push(169);
+    escaped_texts.push(h_bytes(utf8));
+    let j: i64 = 0;
+    while j < len(escaped_texts) {
+        let label: Str = th_cat(h_s("env.json_escaped:"),
+                                h_esc(escaped_texts[j]));
+        str_println(th_cat(th_cat(label, h_s("=")),
+                           h_esc(th_env_json_escaped(escaped_texts[j]))));
+        j = j + 1;
+    }
+    let uri_texts: Vec<Str> = Vec::new();
+    uri_texts.push(h_s("plain-_.~!'()*"));
+    uri_texts.push(h_s("a b"));
+    uri_texts.push(h_s("a+b=c&d"));
+    uri_texts.push(h_s("100%"));
+    let cafe: Vec<i64> = Vec::new();
+    cafe.push(99); cafe.push(97); cafe.push(102);
+    cafe.push(195); cafe.push(169);
+    uri_texts.push(h_bytes(cafe));
+    uri_texts.push(h_s("a/b?c#d"));
+    let k: i64 = 0;
+    while k < len(uri_texts) {
+        let label: Str = th_cat(h_s("env.uri:"), h_esc(uri_texts[k]));
+        str_println(th_cat(th_cat(label, h_s("=")),
+                           h_esc(th_env_uri_encoded(uri_texts[k]))));
+        k = k + 1;
+    }
+    let variant_texts: Vec<Str> = Vec::new();
+    variant_texts.push(h_s("short"));
+    variant_texts.push(h_s("secret1"));
+    variant_texts.push(h_s("  padded secret  "));
+    variant_texts.push(h_s("with space and \"quote\""));
+    variant_texts.push(h_s("a+b=c/d?e"));
+    variant_texts.push(h_s("line1\nline2secret"));
+    variant_texts.push(h_s("exactly6"));
+    let v: i64 = 0;
+    while v < len(variant_texts) {
+        let label: Str = th_cat(h_s("env.variants:"),
+                                h_esc(variant_texts[v]));
+        str_println(th_cat(th_cat(label, h_s("=")),
+                           h_strs(th_env_variants(variant_texts[v]))));
+        v = v + 1;
+    }
+}
+
+fn h_section_redactor_2() {
+    h_redactor_empty();
+    h_redactor_short();
+    h_redactor_basic();
+    h_redactor_retired();
+    h_redactor_dup();
+    h_redactor_overlap();
+    h_redactor_key();
+}
+
+
+fn h_no_pairs() -> Vec<ThPair> {
+    let out: Vec<ThPair> = Vec::new();
+    return out;
+}
+
+fn h_redactor_head(label: string, redactor: ThRedactor) {
+    let fields: Vec<Str> = Vec::new();
+    fields.push(h_bool(redactor.active));
+    fields.push(th_int_str(redactor.max_needle_length));
+    h_raw(label, h_join(&fields));
+}
+
+fn h_redactor_empty() {
+    let redactor: ThRedactor =
+        th_env_create_redactor(h_no_pairs(), h_no_pairs());
+    h_redactor_head("env.redactor_empty", redactor);
+    h_line("env.redact_text",
+           th_redact_text(&redactor, h_s("anything here")));
+    let value: JsonT = JsonT::JString(h_s("keep"));
+    let redacted: JsonT = th_redact_value(&redactor, &value);
+    h_line("env.redact_value", jsonm_to_string(&redacted));
+}
+
+fn h_redactor_short() {
+    let secrets: Vec<ThPair> = Vec::new();
+    secrets.push(th_pair(h_s("K"), h_s("abc")));
+    let redactor: ThRedactor =
+        th_env_create_redactor(secrets, h_no_pairs());
+    h_redactor_head("env.redactor_short", redactor);
+    h_line("env.redact_text", th_redact_text(&redactor, h_s("abc abc")));
+}
+
+fn h_redactor_basic() {
+    let secrets: Vec<ThPair> = Vec::new();
+    secrets.push(th_pair(h_s("API_KEY"), h_s("sk-live-123456")));
+    let redactor: ThRedactor =
+        th_env_create_redactor(secrets, h_no_pairs());
+    h_redactor_head("env.redactor_basic", redactor);
+    h_line("env.redact_text", th_redact_text(
+        &redactor, h_s("key is sk-live-123456 ok")));
+    h_line("env.redact_text", th_redact_text(
+        &redactor, h_s("encoded c2stbGl2ZS0xMjM0NTY= end")));
+    h_line("env.redact_text",
+           th_redact_text(&redactor, h_s("nothing to hide")));
+    h_line("env.redact_text",
+           th_redact_text(&redactor, h_s("sk-live-12345")));
+    h_line("env.redact_text", th_redact_text(&redactor, h_s("x")));
+    let value1: JsonT = h_json(
+        "{\"auth\":\"Bearer sk-live-123456\",\"nested\":[\"sk-live-123456\",3,true,null]}");
+    let redacted1: JsonT = th_redact_value(&redactor, &value1);
+    h_line("env.redact_value", jsonm_to_string(&redacted1));
+    let value2: JsonT = JsonT::JString(h_s("sk-live-123456"));
+    let redacted2: JsonT = th_redact_value(&redactor, &value2);
+    h_line("env.redact_value", jsonm_to_string(&redacted2));
+}
+
+fn h_redactor_retired() {
+    let secrets: Vec<ThPair> = Vec::new();
+    secrets.push(th_pair(h_s("NEW"), h_s("new-secret-99")));
+    let retired: Vec<ThPair> = Vec::new();
+    retired.push(th_pair(h_s("OLD"), h_s("old-secret-11")));
+    let redactor: ThRedactor =
+        th_env_create_redactor(secrets, retired);
+    h_redactor_head("env.redactor_retired", redactor);
+    h_line("env.redact_text", th_redact_text(
+        &redactor, h_s("old-secret-11 and new-secret-99")));
+}
+
+fn h_redactor_dup() {
+    let secrets: Vec<ThPair> = Vec::new();
+    secrets.push(th_pair(h_s("FIRST"), h_s("shared-secret")));
+    secrets.push(th_pair(h_s("SECOND"), h_s("shared-secret")));
+    let redactor: ThRedactor =
+        th_env_create_redactor(secrets, h_no_pairs());
+    h_redactor_head("env.redactor_dup", redactor);
+    h_line("env.redact_text",
+           th_redact_text(&redactor, h_s("shared-secret")));
+}
+
+fn h_redactor_overlap() {
+    let secrets: Vec<ThPair> = Vec::new();
+    secrets.push(th_pair(h_s("LONG"), h_s("abcdefghij")));
+    secrets.push(th_pair(h_s("SHORT"), h_s("cdefgh")));
+    let redactor: ThRedactor =
+        th_env_create_redactor(secrets, h_no_pairs());
+    h_redactor_head("env.redactor_overlap", redactor);
+    h_line("env.redact_text",
+           th_redact_text(&redactor, h_s("xabcdefghijy")));
+    h_line("env.redact_text",
+           th_redact_text(&redactor, h_s("xcdefghy")));
+}
+
+fn h_redactor_key() {
+    let secrets: Vec<ThPair> = Vec::new();
+    secrets.push(th_pair(h_s("K"), h_s("key-secret-1")));
+    let redactor: ThRedactor =
+        th_env_create_redactor(secrets, h_no_pairs());
+    h_redactor_head("env.redactor_key", redactor);
+    let value: JsonT = h_json("{\"key-secret-1\":\"v\"}");
+    let redacted: JsonT = th_redact_value(&redactor, &value);
+    h_line("env.redact_value", jsonm_to_string(&redacted));
+}
+
+// ---------- websearch pure ----------
+
+fn h_show_selection(selection: ThSelection) -> Str {
+    if !selection.has { return h_s("-"); };
+    if selection.kind == 0 { return h_s("random"); };
+    if selection.kind == 1 {
+        return th_cat(h_s("provider:"), h_esc(selection.id));
+    };
+    return h_s("disabled");
+}
+
+fn h_section_ws_pure() {
+    h_section_ws_pure_1();
+    h_section_ws_pure_2();
+}
+
+fn h_section_ws_pure_1() {
+    h_section_ws_pure_1_1();
+    h_section_ws_pure_1_2();
+}
+
+fn h_section_ws_pure_1_1() {
+    let sel1: ThSelection = th_ws_sel(0, h_s(""));
+    let json1: JsonT = th_ws_selection_to_json(&sel1);
+    h_line("ws.sel_to_json", jsonm_to_string(&json1));
+    let sel2: ThSelection = th_ws_sel(1, h_s("exa"));
+    let json2: JsonT = th_ws_selection_to_json(&sel2);
+    h_line("ws.sel_to_json", jsonm_to_string(&json2));
+    let sel3: ThSelection = th_ws_sel(2, h_s(""));
+    let json3: JsonT = th_ws_selection_to_json(&sel3);
+    h_line("ws.sel_to_json", jsonm_to_string(&json3));
+}
+
+fn h_section_ws_pure_1_2() {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(h_s("\"random\""));
+    texts.push(h_s("\"exa\""));
+    texts.push(h_s("false"));
+    texts.push(h_s("true"));
+    texts.push(h_s("null"));
+    texts.push(h_s("3"));
+    texts.push(h_s("{\"provider\":\"random\"}"));
+    texts.push(h_s("{\"provider\":\"tavily\"}"));
+    texts.push(h_s("{\"provider\":3}"));
+    texts.push(h_s("{}"));
+    texts.push(h_s("[]"));
+    let i: i64 = 0;
+    while i < len(texts) {
+        let value: JsonT = th_parse_json_or_null(texts[i]);
+        let label: Str = th_cat(h_s("ws.sel_of_json:"), h_esc(texts[i]));
+        str_println(th_cat(th_cat(label, h_s("=")),
+                           h_show_selection(th_ws_selection_of_json(&value))));
+        let label2: Str = th_cat(h_s("ws.sel_of_config:"),
+                                 h_esc(texts[i]));
+        str_println(th_cat(th_cat(label2, h_s("=")),
+                           h_show_selection(th_ws_selection_of_config(&value))));
+        i = i + 1;
+    }
+    let ids: Vec<Str> = Vec::new();
+    ids.push(h_s("exa"));
+    ids.push(h_s("opencode"));
+    ids.push(h_s(""));
+    ids.push(h_s("EXA"));
+    let j: i64 = 0;
+    while j < len(ids) {
+        let label: Str = th_cat(h_s("ws.known:"), h_esc(ids[j]));
+        str_println(th_cat(th_cat(label, h_s("=")),
+                           h_bool(th_ws_known(ids[j]))));
+        j = j + 1;
+    }
+}
+
+
+fn h_section_ws_pure_2() {
+    let hosted_list: Vec<ThProvider> = Vec::new();
+    hosted_list.push(th_ws_hosted_provider());
+    h_raw("ws.known_in",
+          h_bool(th_ws_known_in(&hosted_list, h_s("opencode"))));
+    h_ws_dates();
+    h_ws_cooldowns();
+    h_ws_failovers();
+    h_ws_headers();
+}
+
+
+fn h_ws_dates() {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(h_s("2026-01-15"));
+    texts.push(h_s("2026-01-15T10:30:00Z"));
+    texts.push(h_s("2026-01-15T10:30Z"));
+    texts.push(h_s("2026-01-15 10:30:00"));
+    texts.push(h_s("2026-01-15T10:30:00.5Z"));
+    texts.push(h_s("2026-01-15T10:30:00.25Z"));
+    texts.push(h_s("2026-01-15T10:30:00.1234Z"));
+    texts.push(h_s("2026-01-15T10:30:00+02:00"));
+    texts.push(h_s("2026-01-15T10:30:00-05:30"));
+    texts.push(h_s("2026-01-15T10:30:00+0200"));
+    texts.push(h_s("2026-01-15T10:30:00.123+01:00"));
+    texts.push(h_s("1970-01-01T00:00:00Z"));
+    texts.push(h_s("1969-12-31"));
+    texts.push(h_s("2026-13-01"));
+    texts.push(h_s("2026-02-30"));
+    texts.push(h_s("2026-1-15"));
+    texts.push(h_s("15-01-2026"));
+    texts.push(h_s(""));
+    texts.push(h_s("garbage"));
+    texts.push(h_s(" 2026-01-15 "));
+    texts.push(h_s("2026-01-15T25:00:00Z"));
+    texts.push(h_s("2026-01-15T10:30:00."));
+    texts.push(h_s("2026-01-15T10:30:00+"));
+    texts.push(h_s("0001-01-01"));
+    texts.push(h_s("9999-12-31T23:59:59Z"));
+    let i: i64 = 0;
+    while i < len(texts) {
+        let label: Str = th_cat(h_s("ws.date:"), h_esc(texts[i]));
+        str_println(th_cat(th_cat(label, h_s("=")),
+                           h_opt_f(th_ws_parse_date_ms(texts[i]))));
+        i = i + 1;
+    }
+}
+
+fn h_cooldown_case(has: bool, value: string, now: i64) {
+    let label: Str = th_cat(h_s("ws.cooldown:"), th_cat(
+        h_opt(ThStrOpt { has: has, value: h_s(format("{}", value)) }),
+        th_cat(h_s(":"), th_int_str(now))));
+    str_println(th_cat(th_cat(label, h_s("=")),
+                       th_int_str(th_ws_cooldown_millis(
+                           has, h_s(value), now))));
+}
+
+fn h_ws_cooldowns() {
+    h_cooldown_case(false, "", 0);
+    h_cooldown_case(true, "", 0);
+    h_cooldown_case(true, "  ", 0);
+    h_cooldown_case(true, "5", 0);
+    h_cooldown_case(true, "0", 0);
+    h_cooldown_case(true, "-1", 0);
+    h_cooldown_case(true, "1.5", 0);
+    h_cooldown_case(true, "inf", 0);
+    h_cooldown_case(true, "nan", 0);
+    h_cooldown_case(true, " 30 ", 0);
+    h_cooldown_case(true, "0x1p4", 0);
+    h_cooldown_case(true, "2026-01-15T10:30:00Z", 0);
+    h_cooldown_case(true, "1970-01-01T00:01:00Z", 30000);
+    h_cooldown_case(true, "1970-01-01T00:00:30Z", 60000);
+    h_cooldown_case(true, "garbage", 0);
+    h_cooldown_case(true, "1e3", 0);
+}
+
+fn h_failover_case(label: string, error: ThExecError, now: i64) {
+    h_raw(label, h_opt_i(th_ws_failover_until(&error, now)));
+}
+
+fn h_ws_failovers() {
+    let e1: ThExecError = th_ws_execute_error(h_s("m"));
+    e1.has_mcp_message = true;
+    e1.mcp_message = h_s("tool error");
+    h_failover_case("ws.failover_mcp", e1, 1000);
+    let e2: ThExecError = th_ws_execute_error(h_s("m"));
+    e2.has_status = true;
+    e2.status = 500;
+    e2.has_mcp_message = true;
+    e2.mcp_message = h_s("tool error");
+    h_failover_case("ws.failover_mcp_status", e2, 1000);
+    let e3: ThExecError = th_ws_execute_error(h_s("m"));
+    e3.has_status = true;
+    e3.status = 429;
+    e3.has_retry_after = true;
+    e3.retry_after = h_s("10");
+    h_failover_case("ws.failover_429", e3, 1000);
+    let e4: ThExecError = th_ws_execute_error(h_s("m"));
+    e4.has_status = true;
+    e4.status = 429;
+    h_failover_case("ws.failover_429_none", e4, 1000);
+    let e5: ThExecError = th_ws_execute_error(h_s("m"));
+    e5.has_status = true;
+    e5.status = 402;
+    h_failover_case("ws.failover_402", e5, 1000);
+    let e6: ThExecError = th_ws_execute_error(h_s("m"));
+    e6.has_status = true;
+    e6.status = 432;
+    h_failover_case("ws.failover_432", e6, 1000);
+    let e7: ThExecError = th_ws_execute_error(h_s("m"));
+    e7.has_status = true;
+    e7.status = 500;
+    h_failover_case("ws.failover_500", e7, 1000);
+    h_failover_case("ws.failover_none",
+                    th_ws_execute_error(h_s("m")), 1000);
+}
+
+fn h_ws_headers() {
+    let headers1: Vec<ThPair> = Vec::new();
+    headers1.push(th_pair(h_s("Retry-After"), h_s("10")));
+    headers1.push(th_pair(h_s("x-a"), h_s("1")));
+    h_raw("ws.header",
+          h_opt(th_ws_header_value(&headers1, h_s("retry-after"))));
+    let headers2: Vec<ThPair> = Vec::new();
+    headers2.push(th_pair(h_s("retry-after"), h_s("5")));
+    h_raw("ws.header",
+          h_opt(th_ws_header_value(&headers2, h_s("retry-after"))));
+    let headers3: Vec<ThPair> = Vec::new();
+    headers3.push(th_pair(h_s("X"), h_s("1")));
+    h_raw("ws.header",
+          h_opt(th_ws_header_value(&headers3, h_s("retry-after"))));
+    let headers4: Vec<ThPair> = Vec::new();
+    h_raw("ws.header",
+          h_opt(th_ws_header_value(&headers4, h_s("retry-after"))));
+    h_raw("ws.non_empty", h_opt(th_ws_non_empty(th_no_str())));
+    h_raw("ws.non_empty",
+          h_opt(th_ws_non_empty(th_some_str(h_s("")))));
+    h_raw("ws.non_empty",
+          h_opt(th_ws_non_empty(th_some_str(h_s("x")))));
+    let result: ThSearchResult = th_ws_search_result_new();
+    result.url = h_s("https://a");
+    let fields: Vec<Str> = Vec::new();
+    fields.push(h_esc(result.url));
+    fields.push(h_opt(ThStrOpt { has: result.has_title,
+                                  value: result.title }));
+    fields.push(h_opt(ThStrOpt { has: result.has_content,
+                                  value: result.content }));
+    fields.push(h_opt_f(ThFloatOpt { has: result.has_published,
+                                      bits: result.published_bits }));
+    h_raw("ws.make_result", h_join(&fields));
+}
+
+fn h_section_ws_extract() {
+    h_section_ws_extract_1();
+    h_section_ws_extract_2();
+}
+
+fn h_section_ws_extract_1() {
+    h_section_ws_extract_1_1();
+    h_section_ws_extract_1_2();
+}
+
+fn h_section_ws_extract_1_1() {
+    let bodies: Vec<Str> = Vec::new();
+    bodies.push(h_s("{\"id\":1,\"result\":{\"a\":1}}"));
+    bodies.push(h_s("{\"id\":1,\"method\":\"x\",\"result\":{}}"));
+    bodies.push(h_s("{\"result\":{}}"));
+    bodies.push(h_s("{\"id\":1,\"error\":{\"message\":\"boom\"}}"));
+    bodies.push(h_s("{\"id\":1,\"error\":{\"code\":3}}"));
+    bodies.push(h_s("{\"id\":1,\"error\":\"text\"}"));
+    bodies.push(h_s("{\"id\":null,\"result\":[1,2]}"));
+    bodies.push(h_s("not json"));
+    bodies.push(h_s(""));
+    bodies.push(h_s("[]"));
+    bodies.push(h_s("  {\"id\":1,\"result\":true}  "));
+    bodies.push(h_s(
+        "event: message\ndata: {\"id\":1,\"result\":{\"sse\":1}}\n\n"));
+    bodies.push(h_s(
+        "data: {\"method\":\"note\"}\ndata: {\"id\":2,\"result\":2}\n"));
+    bodies.push(h_s(
+        "data:garbage\ndata: {\"id\":1,\"error\":{\"message\":\"sse err\"}}"));
+    let i: i64 = 0;
+    while i < len(bodies) {
+        let extracted: ThExtract = th_ws_extract_result(bodies[i]);
+        if extracted.kind == 0 {
+            h_raw("ws.extract", h_s("none"));
+        } else if extracted.kind == 1 {
+            h_raw("ws.extract",
+                  th_cat(h_s("error:"), h_esc(extracted.message)));
+        } else {
+            h_raw("ws.extract",
+                  th_cat(h_s("ok:"), h_esc(extracted.value_text)));
+        };
+        i = i + 1;
+    }
+}
+
+fn h_section_ws_extract_1_2() {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(h_s(
+        "{\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}"));
+    texts.push(h_s(
+        "{\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"text\",\"text\":\"second\"}]}"));
+    texts.push(h_s("{\"content\":[]}"));
+    texts.push(h_s(
+        "{\"content\":[{\"type\":\"image\",\"text\":\"x\"}]}"));
+    texts.push(h_s("{\"content\":[{\"type\":\"text\"}]}"));
+    texts.push(h_s(
+        "{\"content\":[{\"type\":\"text\",\"text\":3}]}"));
+    texts.push(h_s("{\"content\":\"nope\"}"));
+    texts.push(h_s("{}"));
+    texts.push(h_s("{\"content\":[\"str\"]}"));
+    let j: i64 = 0;
+    while j < len(texts) {
+        let value: JsonT = th_parse_json_or_null(texts[j]);
+        h_raw("ws.text_content", h_opt(th_ws_text_content(&value)));
+        let strict: ThStrictOpt = th_ws_strict_text_content(&value);
+        if !strict.valid {
+            h_raw("ws.strict_text", h_s("invalid"));
+        } else {
+            h_raw("ws.strict_text", th_cat(h_s("ok:"), h_opt(
+                ThStrOpt { has: strict.has, value: strict.value })));
+        };
+        j = j + 1;
+    }
+    h_section_ws_extract_fields();
+}
+
+fn h_section_ws_extract_fields() {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: h_s("a"),
+                             value: JsonT::JString(h_s("va")) });
+    fields.push(JsonTField { key: h_s("b"), value: JsonT::JNull });
+    fields.push(JsonTField { key: h_s("c"),
+                             value: JsonT::JNumber(h_s("3")) });
+    let names: Vec<Str> = Vec::new();
+    names.push(h_s("a"));
+    names.push(h_s("b"));
+    names.push(h_s("c"));
+    names.push(h_s("missing"));
+    let k: i64 = 0;
+    while k < len(names) {
+        let label1: Str = th_cat(h_s("ws.strict_string:"), names[k]);
+        str_println(th_cat(th_cat(label1, h_s("=")),
+                           h_opt(th_ws_strict_string(&fields,
+                                                      names[k]))));
+        let optional: ThStrictOpt =
+            th_ws_strict_optional_string(&fields, names[k]);
+        let label2: Str = th_cat(h_s("ws.strict_optional:"), names[k]);
+        if !optional.valid {
+            str_println(th_cat(th_cat(label2, h_s("=")), h_s("invalid")));
+        } else {
+            str_println(th_cat(th_cat(label2, h_s("=")), th_cat(
+                h_s("ok:"), h_opt(ThStrOpt { has: optional.has,
+                                              value: optional.value }))));
+        };
+        let label3: Str = th_cat(h_s("ws.json_string_field:"), names[k]);
+        str_println(th_cat(th_cat(label3, h_s("=")),
+                           h_opt(th_ws_json_string_field(&fields,
+                                                          names[k]))));
+        k = k + 1;
+    }
+}
+
+
+fn h_section_ws_extract_2() {
+    h_section_ws_extract_2_1();
+    h_section_ws_extract_2_2();
+}
+
+fn h_section_ws_extract_2_1() {
+    h_raw("ws.field_line", h_opt(th_ws_field_line(
+        h_s("URL: https://a\nTitle: Hi"), h_s("URL"))));
+    h_raw("ws.field_line",
+          h_opt(th_ws_field_line(h_s("Title:Hi"), h_s("Title"))));
+    h_raw("ws.field_line",
+          h_opt(th_ws_field_line(h_s("URLx: nope"), h_s("URL"))));
+    h_raw("ws.field_line",
+          h_opt(th_ws_field_line(h_s(""), h_s("URL"))));
+}
+
+fn h_section_ws_extract_2_2() {
+    let exa_text: Str = h_s("Title: First\nURL: https://a.example\nPublished: 2026-01-15T10:30:00Z\nHighlights:\nfirst body\nmore\n\n---\n\nTitle: N/A\nURL: https://b.example\nPublished: N/A\nText: second body\n\n---\n\nTitle: No URL\nHighlights: orphan\n\n---\n\nURL: \nTitle: Empty URL\n\n---\n\nURL: https://c.example\nHighlights: inline start\nrest");
+    let exa_results: Vec<ThSearchResult> =
+        th_ws_parse_exa_results(exa_text);
+    h_raw("ws.exa_count", th_int_str(len(exa_results)));
+    h_show_results(exa_results);
+    h_show_results(th_ws_parse_exa_results(h_s("")));
+    h_show_results(th_ws_parse_exa_results(
+        h_s("URL: https://only.example\nText:\n  \n")));
+}
+
+
+
+// ---------- transport / mcp / providers ----------
+
+fn h_transport() -> Vec<ThTransport> {
+    let transport: Vec<ThTransport> = Vec::new();
+    th_transport_init(&transport);
+    return transport;
+}
+
+fn h_resp_ok(status: i64, headers: Vec<ThPair>,
+             body: Str) -> ThTransportResp {
+    return ThTransportResp { ok: true, status: status,
+                             headers: headers, body: body,
+                             error: h_s("") };
+}
+
+fn h_resp_err(message: string) -> ThTransportResp {
+    let headers: Vec<ThPair> = Vec::new();
+    return ThTransportResp { ok: false, status: 0, headers: headers,
+                             body: h_s(""), error: h_s(message) };
+}
+
+fn h_no_headers() -> Vec<ThPair> {
+    let out: Vec<ThPair> = Vec::new();
+    return out;
+}
+
+fn h_headers1(key: string, value: string) -> Vec<ThPair> {
+    let out: Vec<ThPair> = Vec::new();
+    out.push(th_pair(h_s(key), h_s(value)));
+    return out;
+}
+
+fn h_mcp_body(result: JsonT) -> Str {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: h_s("jsonrpc"),
+                             value: JsonT::JString(h_s("2.0")) });
+    fields.push(JsonTField { key: h_s("id"),
+                             value: JsonT::JNumber(h_s("1")) });
+    fields.push(JsonTField { key: h_s("result"), value: result });
+    let body: JsonT = JsonT::JObject(fields);
+    return jsonm_to_string(&body);
+}
+
+fn h_text_result(text: string) -> JsonT {
+    let wrapped: JsonT = JsonT::JString(h_s(text));
+    let text_json: Str = jsonm_to_string(&wrapped);
+    return th_parse_json_or_null(th_cat(th_cat(
+        h_s("{\"content\":[{\"type\":\"text\",\"text\":"),
+        text_json), h_s("}]}")));
+}
+
+fn h_mcp_case(label: string, transport: Vec<ThTransport>) {
+    let arg_fields: Vec<JsonTField> = Vec::new();
+    arg_fields.push(JsonTField { key: h_s("query"),
+                                 value: JsonT::JString(h_s("q")) });
+    let arguments: JsonT = JsonT::JObject(arg_fields);
+    let headers: Vec<ThPair> = h_headers1("X-Test", "1");
+    let called: ThMcpResult = th_ws_mcp_call(
+        &transport, h_s("https://mcp.example"), h_s("search"),
+        arguments, &headers);
+    if called.kind == 0 {
+        h_raw(label, h_s("ok-none"));
+    } else if called.kind == 1 {
+        h_line(label, th_cat(h_s("ok:"), called.value_text));
+    } else {
+        h_raw(label, h_s("error"));
+        h_show_exec_error(called.error);
+    };
+    h_show_log(transport[0].log);
+}
+
+fn h_section_mcp() {
+    h_section_mcp_1();
+    h_section_mcp_2();
+    h_section_mcp_3();
+}
+
+fn h_section_mcp_1() {
+    h_section_mcp_1_1();
+    h_section_mcp_1_2();
+}
+
+fn h_section_mcp_1_1() {
+    let t1: Vec<ThTransport> = h_transport();
+    t1[0].queue.push(h_resp_err("conn refused"));
+    h_mcp_case("ws.mcp_transport_error", t1);
+    let t2: Vec<ThTransport> = h_transport();
+    t2[0].queue.push(h_resp_ok(503, h_headers1("Retry-After", "7"),
+                               h_s("down")));
+    h_mcp_case("ws.mcp_http_error", t2);
+    let t3: Vec<ThTransport> = h_transport();
+    t3[0].queue.push(h_resp_ok(404, h_no_headers(), h_s("nope")));
+    h_mcp_case("ws.mcp_http_error_no_retry", t3);
+}
+
+fn h_section_mcp_1_2() {
+    let t4: Vec<ThTransport> = h_transport();
+    t4[0].queue.push(h_resp_ok(
+        200, h_no_headers(),
+        h_repeat(h_s("x"), th_ws_max_response_bytes() + 1)));
+    h_mcp_case("ws.mcp_too_big", t4);
+    let t5: Vec<ThTransport> = h_transport();
+    t5[0].queue.push(h_resp_ok(200, h_no_headers(),
+                               h_s("{\"id\":1}")));
+    h_mcp_case("ws.mcp_none", t5);
+}
+
+
+fn h_section_mcp_2() {
+    h_section_mcp_2_1();
+    h_section_mcp_2_2();
+}
+
+fn h_section_mcp_2_1() {
+    let t6: Vec<ThTransport> = h_transport();
+    t6[0].queue.push(h_resp_ok(
+        200, h_no_headers(),
+        h_s("{\"id\":1,\"error\":{\"message\":\"rpc boom\"}}")));
+    h_mcp_case("ws.mcp_rpc_error", t6);
+    let t7: Vec<ThTransport> = h_transport();
+    t7[0].queue.push(h_resp_ok(200, h_no_headers(), h_mcp_body(
+        h_json("{\"isError\":true,\"content\":[{\"text\":\"first\"},{\"text\":\"\"},{\"text\":\"second\"}]}"))));
+    h_mcp_case("ws.mcp_is_error", t7);
+}
+
+fn h_section_mcp_2_2() {
+    let t8: Vec<ThTransport> = h_transport();
+    t8[0].queue.push(h_resp_ok(200, h_no_headers(), h_mcp_body(
+        h_json("{\"isError\":true,\"content\":[]}"))));
+    h_mcp_case("ws.mcp_is_error_empty", t8);
+    let t9: Vec<ThTransport> = h_transport();
+    t9[0].queue.push(h_resp_ok(200, h_no_headers(),
+                               h_mcp_body(h_text_result("hello"))));
+    h_mcp_case("ws.mcp_ok", t9);
+}
+
+
+fn h_section_mcp_3() {
+    let t10: Vec<ThTransport> = h_transport();
+    h_mcp_case("ws.mcp_unscripted", t10);
+}
+
+
+fn h_provider_by_id(id: string) -> ThProvider {
+    let providers: Vec<ThProvider> = th_ws_providers();
+    let at: i64 = th_ws_find_provider(&providers, h_s(format("{}", id)));
+    if at >= 0 { return providers[at]; };
+    return ThProvider { id: h_s(format("{}", id)), name: h_s(id),
+                        env: h_s("") };
+}
+
+fn h_provider_case(label: string, has_credential: bool,
+                   credential: string, provider_id: string,
+                   transport: Vec<ThTransport>) {
+    let provider: ThProvider = h_provider_by_id(provider_id);
+    let result: ThExecResult = th_ws_execute_provider(
+        &transport, h_s("ua-test"), has_credential, h_s(credential),
+        &provider, h_s("find things"));
+    h_show_exec(label, result);
+    h_show_log(transport[0].log);
+}
+
+fn h_section_providers() {
+    h_section_providers_1();
+    h_section_providers_2();
+    h_section_providers_3();
+}
+
+fn h_section_providers_1() {
+    h_section_providers_1_1();
+    h_section_providers_1_2();
+}
+
+fn h_section_providers_1_1() {
+    let t1: Vec<ThTransport> = h_transport();
+    t1[0].queue.push(h_resp_ok(200, h_no_headers(), h_mcp_body(
+        h_text_result(
+            "Title: T\nURL: https://a.example\nHighlights: body"))));
+    h_provider_case("ws.exa_key", true, "key/with+special", "exa", t1);
+    let t2: Vec<ThTransport> = h_transport();
+    t2[0].queue.push(h_resp_ok(200, h_no_headers(),
+                               h_mcp_body(h_text_result(""))));
+    h_provider_case("ws.exa_no_key", false, "", "exa", t2);
+}
+
+fn h_section_providers_1_2() {
+    let t3: Vec<ThTransport> = h_transport();
+    t3[0].queue.push(h_resp_ok(200, h_no_headers(), h_mcp_body(
+        h_json("{\"content\":[{\"type\":\"image\"}]}"))));
+    h_provider_case("ws.exa_invalid", false, "", "exa", t3);
+    let t4: Vec<ThTransport> = h_transport();
+    t4[0].queue.push(h_resp_ok(200, h_no_headers(),
+                               h_s("{\"id\":1}")));
+    h_provider_case("ws.exa_none", false, "", "exa", t4);
+}
+
+
+fn h_section_providers_2() {
+    h_section_providers_2_1();
+    h_section_providers_2_2();
+}
+
+fn h_section_providers_2_1() {
+    let t5: Vec<ThTransport> = h_transport();
+    t5[0].queue.push(h_resp_ok(200, h_no_headers(), h_s(
+        "{\"results\":[{\"url\":\"https://a\",\"title\":\"A\",\"content\":\"body\"},{\"url\":\"https://b\",\"title\":\"\",\"content\":\"\"}]}")));
+    h_provider_case("ws.tavily_key", true, "tv-key", "tavily", t5);
+    let t6: Vec<ThTransport> = h_transport();
+    t6[0].queue.push(h_resp_ok(200, h_no_headers(),
+                               h_s("{\"results\":[]}")));
+    h_provider_case("ws.tavily_keyless", false, "", "tavily", t6);
+}
+
+fn h_section_providers_2_2() {
+    let t7: Vec<ThTransport> = h_transport();
+    t7[0].queue.push(h_resp_ok(429, h_headers1("retry-after", "3"),
+                               h_s("slow")));
+    h_provider_case("ws.tavily_http", false, "", "tavily", t7);
+    let t8: Vec<ThTransport> = h_transport();
+    t8[0].queue.push(h_resp_ok(200, h_no_headers(), h_s(
+        "{\"results\":[{\"url\":\"https://a\",\"title\":\"A\"}]}")));
+    h_provider_case("ws.tavily_invalid_item", false, "", "tavily", t8);
+}
+
+
+fn h_section_providers_3() {
+    let t9: Vec<ThTransport> = h_transport();
+    t9[0].queue.push(h_resp_ok(200, h_no_headers(), h_s("not json")));
+    h_provider_case("ws.tavily_invalid_json", false, "", "tavily", t9);
+    let t10: Vec<ThTransport> = h_transport();
+    t10[0].queue.push(h_resp_err("dns fail"));
+    h_provider_case("ws.tavily_transport", false, "", "tavily", t10);
+    h_section_providers2();
+}
+
+
+fn h_parallel_result(items: JsonT) -> JsonT {
+    return th_parse_json_or_null(th_cat(th_cat(
+        h_s("{\"content\":[{\"type\":\"text\",\"text\":\"summary\"}],\"structuredContent\":{\"results\":"),
+        jsonm_to_string(&items)), h_s("}}")));
+}
+
+fn h_section_providers2() {
+    h_section_providers2_1();
+    h_section_providers2_2();
+    h_section_providers2_3();
+}
+
+fn h_section_providers2_1() {
+    h_section_providers2_1_1();
+    h_section_providers2_1_2();
+}
+
+fn h_section_providers2_1_1() {
+    let t1: Vec<ThTransport> = h_transport();
+    t1[0].queue.push(h_resp_ok(200, h_no_headers(), h_mcp_body(
+        h_parallel_result(h_json(
+            "[{\"url\":\"https://a\",\"title\":\"A\",\"publish_date\":\"2026-01-15\",\"excerpts\":[\"one\",\"two\"]},{\"url\":\"https://b\",\"title\":null,\"publish_date\":null,\"excerpts\":[]}]")))));
+    h_provider_case("ws.parallel_ok", true, "p-key", "parallel", t1);
+    let t2: Vec<ThTransport> = h_transport();
+    t2[0].queue.push(h_resp_ok(200, h_no_headers(), h_mcp_body(
+        h_parallel_result(h_json(
+            "[{\"url\":\"https://a\",\"excerpts\":[1]}]")))));
+    h_provider_case("ws.parallel_invalid_excerpt", false, "",
+                    "parallel", t2);
+}
+
+fn h_section_providers2_1_2() {
+    let t3: Vec<ThTransport> = h_transport();
+    t3[0].queue.push(h_resp_ok(200, h_no_headers(),
+                               h_mcp_body(h_text_result("only text"))));
+    h_provider_case("ws.parallel_no_structured", false, "",
+                    "parallel", t3);
+}
+
+
+fn h_section_providers2_2() {
+    h_section_providers2_2_1();
+    h_section_providers2_2_2();
+}
+
+fn h_section_providers2_2_1() {
+    let t4: Vec<ThTransport> = h_transport();
+    t4[0].queue.push(h_resp_ok(200, h_no_headers(), h_mcp_body(
+        h_text_result(
+            "{\"data\":{\"web\":[{\"url\":\"https://a\",\"title\":\"A\",\"description\":\"desc\"},{\"url\":\"https://b\",\"title\":null,\"description\":null}]}}"))));
+    h_provider_case("ws.firecrawl_ok", true, "fc-key", "firecrawl", t4);
+    let t5: Vec<ThTransport> = h_transport();
+    t5[0].queue.push(h_resp_ok(200, h_no_headers(), h_mcp_body(
+        h_text_result(
+            "{\"data\":{\"web\":[{\"url\":\"https://a\"},{\"title\":\"no url\"}]}}"))));
+    h_provider_case("ws.firecrawl_bad_item", false, "", "firecrawl", t5);
+}
+
+fn h_section_providers2_2_2() {
+    let t6: Vec<ThTransport> = h_transport();
+    t6[0].queue.push(h_resp_ok(200, h_no_headers(),
+                               h_mcp_body(h_text_result(""))));
+    h_provider_case("ws.firecrawl_no_text", false, "", "firecrawl", t6);
+    let t7: Vec<ThTransport> = h_transport();
+    h_provider_case("ws.unknown_provider", false, "", "nope", t7);
+}
+
+
+fn h_section_providers2_3() {
+    h_section_tinyfish();
+}
+
+
+fn h_tinyfish_body() -> Str {
+    return h_mcp_body(h_text_result(
+        "{\"results\":[{\"url\":\"https://a\",\"title\":\"A\",\"snippet\":\"snip\"},{\"url\":\"https://b\",\"title\":\"B\",\"snippet\":\"\"}]}"));
+}
+
+fn h_section_tinyfish() {
+    h_section_tinyfish_1();
+    h_section_tinyfish_2();
+}
+
+fn h_section_tinyfish_1() {
+    h_section_tinyfish_1_1();
+    h_section_tinyfish_1_2();
+}
+
+fn h_section_tinyfish_1_1() {
+    let t1: Vec<ThTransport> = h_transport();
+    t1[0].queue.push(h_resp_ok(200, h_no_headers(), h_tinyfish_body()));
+    h_provider_case("ws.tinyfish_keyless", false, "", "tinyfish", t1);
+    let t2: Vec<ThTransport> = h_transport();
+    t2[0].queue.push(h_resp_ok(200, h_no_headers(), h_mcp_body(
+        h_text_result(
+            "{\"results\":[{\"url\":\"https://a\",\"title\":\"A\"}]}"))));
+    h_provider_case("ws.tinyfish_bad_item", false, "", "tinyfish", t2);
+}
+
+fn h_section_tinyfish_1_2() {
+    let t3: Vec<ThTransport> = h_transport();
+    t3[0].queue.push(h_resp_ok(200, h_headers1("Mcp-Session-Id",
+                                               "sess-9"), h_s("{}")));
+    t3[0].queue.push(h_resp_ok(202, h_no_headers(), h_s("")));
+    t3[0].queue.push(h_resp_ok(200, h_no_headers(), h_tinyfish_body()));
+    h_provider_case("ws.tinyfish_keyed", true, "tf-key", "tinyfish", t3);
+    let t4: Vec<ThTransport> = h_transport();
+    t4[0].queue.push(h_resp_ok(401, h_headers1("retry-after", "9"),
+                               h_s("no")));
+    h_provider_case("ws.tinyfish_init_http", true, "tf-key",
+                    "tinyfish", t4);
+}
+
+
+fn h_section_tinyfish_2() {
+    h_section_tinyfish_2_1();
+    h_section_tinyfish_2_2();
+}
+
+fn h_section_tinyfish_2_1() {
+    let t5: Vec<ThTransport> = h_transport();
+    t5[0].queue.push(h_resp_ok(200, h_no_headers(), h_s("{}")));
+    h_provider_case("ws.tinyfish_no_session", true, "tf-key",
+                    "tinyfish", t5);
+    let t6: Vec<ThTransport> = h_transport();
+    t6[0].queue.push(h_resp_ok(200, h_headers1("mcp-session-id", "s1"),
+                               h_s("{}")));
+    t6[0].queue.push(h_resp_ok(500, h_no_headers(), h_s("bad")));
+    h_provider_case("ws.tinyfish_notify_http", true, "tf-key",
+                    "tinyfish", t6);
+}
+
+fn h_section_tinyfish_2_2() {
+    let t7: Vec<ThTransport> = h_transport();
+    t7[0].queue.push(h_resp_err("tls fail"));
+    h_provider_case("ws.tinyfish_init_transport", true, "tf-key",
+                    "tinyfish", t7);
+}
+
+
+
+// ---------- hosted / credential ----------
+
+fn h_hosted_body() -> Str {
+    return h_s("{\"providerID\":\"opencode\",\"results\":[{\"url\":\"https://a\",\"title\":\"A\",\"content\":\"body\",\"time\":{\"published\":1768473000000}},{\"url\":\"https://b\",\"title\":null,\"content\":null,\"time\":{}}]}");
+}
+
+fn h_cred_key(key: string) -> ThCredential {
+    let credential: ThCredential = th_credential_new();
+    credential.kind = 0;
+    credential.key = h_s(key);
+    return credential;
+}
+
+fn h_cred_meta(credential: &ThCredential, key: string, value: string) {
+    credential.has_metadata = true;
+    credential.metadata.push(JsonTField {
+        key: h_s(key), value: JsonT::JString(h_s(value)) });
+}
+
+fn h_hosted_case(label: string, has_credential: bool,
+                 credential: ThCredential,
+                 transport: Vec<ThTransport>) {
+    let result: ThExecResult = th_ws_execute_hosted(
+        &transport, has_credential, &credential, h_s("hosted q"));
+    h_show_exec(label, result);
+    h_show_log(transport[0].log);
+}
+
+fn h_section_hosted() {
+    h_section_hosted_1();
+    h_section_hosted_2();
+}
+
+fn h_section_hosted_1() {
+    h_section_hosted_1_1();
+    h_section_hosted_1_2();
+}
+
+fn h_section_hosted_1_1() {
+    h_section_hosted_1_1_1();
+    h_section_hosted_1_1_2();
+}
+
+fn h_section_hosted_1_1_1() {
+    let empty_cred: ThCredential = th_credential_new();
+    h_hosted_case("ws.hosted_none", false, empty_cred, h_transport());
+    let external: ThCredential = th_credential_new();
+    external.kind = 2;
+    external.method_id = h_s("ext");
+    h_hosted_case("ws.hosted_external", true, external, h_transport());
+    let t3: Vec<ThTransport> = h_transport();
+    t3[0].queue.push(h_resp_ok(200, h_no_headers(), h_hosted_body()));
+    h_hosted_case("ws.hosted_key", true, h_cred_key("k1"), t3);
+}
+
+fn h_section_hosted_1_1_2() {
+    let oauth: ThCredential = th_credential_new();
+    oauth.kind = 1;
+    oauth.method_id = h_s("m");
+    oauth.refresh = h_s("r");
+    oauth.access = h_s("tok");
+    oauth.expires = 0;
+    h_cred_meta(&oauth, "orgID", "org-1");
+    h_cred_meta(&oauth, "server", "https://console.example.com/base/");
+    let t4: Vec<ThTransport> = h_transport();
+    t4[0].queue.push(h_resp_ok(200, h_no_headers(), h_hosted_body()));
+    h_hosted_case("ws.hosted_oauth_org", true, oauth, t4);
+}
+
+
+fn h_section_hosted_1_2() {
+    h_section_hosted_1_2_1();
+    h_section_hosted_1_2_2();
+}
+
+fn h_section_hosted_1_2_1() {
+    let legacy: ThCredential = h_cred_key("k");
+    h_cred_meta(&legacy, "server", "https://console.opencode.ai/team");
+    let t5: Vec<ThTransport> = h_transport();
+    t5[0].queue.push(h_resp_ok(200, h_no_headers(), h_hosted_body()));
+    h_hosted_case("ws.hosted_legacy_server", true, legacy, t5);
+    let bad1: ThCredential = h_cred_key("k");
+    h_cred_meta(&bad1, "server", "ftp://x");
+    h_hosted_case("ws.hosted_bad_server", true, bad1, h_transport());
+}
+
+fn h_section_hosted_1_2_2() {
+    let bad2: ThCredential = h_cred_key("k");
+    h_cred_meta(&bad2, "server", "not a url");
+    h_hosted_case("ws.hosted_bad_server2", true, bad2, h_transport());
+    let t8: Vec<ThTransport> = h_transport();
+    t8[0].queue.push(h_resp_ok(502, h_headers1("retry-after", "4"),
+                               h_s("bad gw")));
+    h_hosted_case("ws.hosted_http", true, h_cred_key("k"), t8);
+}
+
+
+
+fn h_section_hosted_2() {
+    h_section_hosted_2_1();
+    h_section_hosted_2_2();
+    h_section_hosted_2_3();
+}
+
+fn h_section_hosted_2_1() {
+    let t9: Vec<ThTransport> = h_transport();
+    t9[0].queue.push(h_resp_ok(200, h_no_headers(), h_s(
+        "{\"providerID\":\"exa\",\"results\":[]}")));
+    h_hosted_case("ws.hosted_mismatch", true, h_cred_key("k"), t9);
+    let t10: Vec<ThTransport> = h_transport();
+    t10[0].queue.push(h_resp_ok(200, h_no_headers(),
+                                h_s("{\"results\":[]}")));
+    h_hosted_case("ws.hosted_invalid", true, h_cred_key("k"), t10);
+}
+
+fn h_section_hosted_2_2() {
+    let t11: Vec<ThTransport> = h_transport();
+    t11[0].queue.push(h_resp_ok(200, h_no_headers(), h_s(
+        "{\"providerID\":\"opencode\",\"results\":[{\"url\":\"https://a\"}]}")));
+    h_hosted_case("ws.hosted_no_time", true, h_cred_key("k"), t11);
+    let t12: Vec<ThTransport> = h_transport();
+    t12[0].queue.push(h_resp_ok(200, h_no_headers(), h_s(
+        "{\"providerID\":\"opencode\",\"results\":[{\"url\":\"https://a\",\"time\":{\"published\":\"soon\"}}]}")));
+    h_hosted_case("ws.hosted_time_text", true, h_cred_key("k"), t12);
+}
+
+fn h_section_hosted_2_3() {
+    let t13: Vec<ThTransport> = h_transport();
+    t13[0].queue.push(h_resp_err("reset"));
+    h_hosted_case("ws.hosted_transport", true, h_cred_key("k"), t13);
+    h_section_credential();
+}
+
+
+
+fn h_credential_case(label: string, has_credential: bool,
+                     credential: ThCredential, provider_id: string,
+                     transport: Vec<ThTransport>) {
+    let provider: ThProvider = h_provider_or_hosted(provider_id);
+    let result: ThExecResult = th_ws_execute_provider_credential(
+        &transport, h_s("ua"), has_credential, &credential, &provider,
+        h_s("q"));
+    h_show_exec(label, result);
+    h_show_log(transport[0].log);
+}
+
+fn h_provider_or_hosted(id: string) -> ThProvider {
+    if th_eq_lit(h_s(format("{}", id)), "opencode") { return th_ws_hosted_provider(); };
+    return h_provider_by_id(id);
+}
+
+fn h_section_credential() {
+    h_section_credential_1();
+    h_section_credential_2();
+}
+
+fn h_section_credential_1() {
+    h_section_credential_1_1();
+    h_section_credential_1_2();
+}
+
+fn h_section_credential_1_1() {
+    let t1: Vec<ThTransport> = h_transport();
+    t1[0].queue.push(h_resp_ok(200, h_no_headers(), h_hosted_body()));
+    h_credential_case("ws.cred_hosted_key", true, h_cred_key("k"),
+                      "opencode", t1);
+    let oauth: ThCredential = th_credential_new();
+    oauth.kind = 1;
+    oauth.method_id = h_s("m");
+    oauth.refresh = h_s("r");
+    oauth.access = h_s("tok");
+    let t2: Vec<ThTransport> = h_transport();
+    t2[0].queue.push(h_resp_ok(200, h_no_headers(),
+                               h_mcp_body(h_text_result(""))));
+    h_credential_case("ws.cred_exa_oauth", true, oauth, "exa", t2);
+}
+
+fn h_section_credential_1_2() {
+    let t3: Vec<ThTransport> = h_transport();
+    t3[0].queue.push(h_resp_ok(200, h_no_headers(),
+                               h_mcp_body(h_text_result(""))));
+    h_credential_case("ws.cred_exa_key", true, h_cred_key("exakey"),
+                      "exa", t3);
+}
+
+
+fn h_section_credential_2() {
+    h_section_credential_2_1();
+    h_section_credential_2_2();
+}
+
+fn h_section_credential_2_1() {
+    let external: ThCredential = th_credential_new();
+    external.kind = 2;
+    external.method_id = h_s("e");
+    let t4: Vec<ThTransport> = h_transport();
+    t4[0].queue.push(h_resp_ok(200, h_no_headers(),
+                               h_mcp_body(h_text_result(""))));
+    h_credential_case("ws.cred_exa_external", true, external,
+                      "exa", t4);
+}
+
+fn h_section_credential_2_2() {
+    let t5: Vec<ThTransport> = h_transport();
+    t5[0].queue.push(h_resp_ok(200, h_no_headers(),
+                               h_mcp_body(h_text_result(""))));
+    let empty_cred: ThCredential = th_credential_new();
+    h_credential_case("ws.cred_exa_none", false, empty_cred,
+                      "exa", t5);
+}
+
+
+
+// ---------- service ----------
+
+fn h_service() -> Vec<ThService> {
+    let service: Vec<ThService> = Vec::new();
+    th_service_init(&service);
+    service[0].now_queue.push(100000);
+    service[0].random_queue.push(f64_to_bits(0.0));
+    return service;
+}
+
+fn h_selection_case(label: string, service: Vec<ThService>) {
+    h_raw(label, h_show_selection(th_ws_selection(&service)));
+    h_raw("ws.available", h_bool(th_ws_available(&service)));
+    h_show_log(service[0].log);
+}
+
+fn h_section_service_selection() {
+    h_section_service_selection_1();
+    h_section_service_selection_2();
+}
+
+fn h_section_service_selection_1() {
+    h_section_service_selection_1_1();
+    h_section_service_selection_1_2();
+}
+
+fn h_section_service_selection_1_1() {
+    let s1: Vec<ThService> = h_service();
+    s1[0].configured = th_ws_sel(2, h_s(""));
+    s1[0].has_kv = true;
+    s1[0].kv_text = h_s("\"exa\"");
+    h_selection_case("ws.sel_configured_disabled", s1);
+    let s2: Vec<ThService> = h_service();
+    s2[0].configured = th_ws_sel(0, h_s(""));
+    h_selection_case("ws.sel_configured_random", s2);
+}
+
+fn h_section_service_selection_1_2() {
+    let s3: Vec<ThService> = h_service();
+    s3[0].configured = th_ws_sel(1, h_s("tavily"));
+    h_selection_case("ws.sel_configured_known", s3);
+    let s4: Vec<ThService> = h_service();
+    s4[0].configured = th_ws_sel(1, h_s("nope"));
+    s4[0].has_kv = true;
+    s4[0].kv_text = h_s("\"exa\"");
+    h_selection_case("ws.sel_configured_unknown_kv", s4);
+}
+
+
+fn h_section_service_selection_2() {
+    h_section_service_selection_2_1();
+    h_section_service_selection_2_2();
+}
+
+fn h_section_service_selection_2_1() {
+    let s5: Vec<ThService> = h_service();
+    s5[0].has_kv = true;
+    s5[0].kv_text = h_s("\"random\"");
+    h_selection_case("ws.sel_kv_random", s5);
+    let s6: Vec<ThService> = h_service();
+    s6[0].has_kv = true;
+    s6[0].kv_text = h_s("false");
+    h_selection_case("ws.sel_kv_disabled", s6);
+}
+
+fn h_section_service_selection_2_2() {
+    let s7: Vec<ThService> = h_service();
+    s7[0].has_kv = true;
+    s7[0].kv_text = h_s("true");
+    h_selection_case("ws.sel_kv_invalid", s7);
+    h_selection_case("ws.sel_kv_none", h_service());
+    let s9: Vec<ThService> = h_service();
+    th_ws_select(&s9, th_ws_sel(1, h_s("exa")));
+    h_raw("ws.select_then", h_show_selection(th_ws_selection(&s9)));
+    th_ws_select(&s9, th_ws_sel(2, h_s("")));
+    h_raw("ws.select_disabled",
+          h_show_selection(th_ws_selection(&s9)));
+    h_show_log(s9[0].log);
+}
+
+
+
+fn h_default_case(label: string, service: Vec<ThService>) {
+    let result: ThDefaultProvider = th_ws_default_provider(&service);
+    if result.disabled {
+        let error: ThWsError = th_ws_error_new();
+        error.kind = 2;
+        h_raw(label, th_cat(h_s("error:"), h_show_ws_error(error)));
+    } else if !result.found.has {
+        h_raw(label, h_s("none"));
+    } else {
+        h_raw(label, th_cat(h_s("some:"),
+                            h_esc(result.found.provider.id)));
+    };
+    h_show_log(service[0].log);
+}
+
+fn h_section_service_default() {
+    h_section_service_default_1();
+    h_section_service_default_2();
+}
+
+fn h_section_service_default_1() {
+    h_section_service_default_1_1();
+    h_section_service_default_1_2();
+}
+
+fn h_section_service_default_1_1() {
+    let s1: Vec<ThService> = h_service();
+    s1[0].configured = th_ws_sel(2, h_s(""));
+    h_default_case("ws.default_disabled", s1);
+    h_default_case("ws.default_none", h_service());
+    let s3: Vec<ThService> = h_service();
+    s3[0].configured = th_ws_sel(1, h_s("parallel"));
+    h_default_case("ws.default_provider", s3);
+    let s4: Vec<ThService> = h_service();
+    s4[0].configured = th_ws_sel(0, h_s(""));
+    h_default_case("ws.default_random_first", s4);
+}
+
+fn h_section_service_default_1_2() {
+    let s5: Vec<ThService> = h_service();
+    s5[0].configured = th_ws_sel(0, h_s(""));
+    s5[0].preferred.push(ThPref { has_session: false, session: h_s(""),
+                                  has_id: true, id: h_s("tavily") });
+    h_default_case("ws.default_random_preferred", s5);
+    let s6: Vec<ThService> = h_service();
+    s6[0].configured = th_ws_sel(0, h_s(""));
+    s6[0].preferred.push(ThPref { has_session: false, session: h_s(""),
+                                  has_id: true, id: h_s("gone") });
+    h_default_case("ws.default_random_preferred_gone", s6);
+}
+
+
+fn h_section_service_default_2() {
+    let s7: Vec<ThService> = h_service();
+    s7[0].configured = th_ws_sel(0, h_s(""));
+    let no_providers: Vec<ThProvider> = Vec::new();
+    s7[0].providers = no_providers;
+    h_default_case("ws.default_random_empty", s7);
+}
+
+
+fn h_random_case(label: string, service: Vec<ThService>,
+                 has_affinity: bool, affinity_id: string,
+                 attempted: Vec<Str>) {
+    let affinity: Vec<ThAffinity> = Vec::new();
+    affinity.push(ThAffinity { has_id: has_affinity,
+                               id: h_s(affinity_id),
+                               pref_index: 0 - 1 });
+    let result: ThProviderOpt =
+        th_ws_random_provider(&service, &affinity, &attempted);
+    if result.raised {
+        h_raw(label, h_s("raised"));
+    } else if !result.has {
+        h_raw(label, h_s("none"));
+    } else {
+        h_raw(label, th_cat(h_s("some:"), h_esc(result.provider.id)));
+    };
+    if affinity[0].has_id {
+        h_raw("ws.affinity", h_esc(affinity[0].id));
+    } else {
+        h_raw("ws.affinity", h_s("-"));
+    };
+    h_show_log(service[0].log);
+}
+
+fn h_no_strs() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    return out;
+}
+
+fn h_cooldown_entry(id: string, until: i64,
+                    has_status: bool, status: i64) -> ThCooldown {
+    let error: ThWsError = th_ws_error_new();
+    error.kind = 3;
+    error.provider_id = h_s(format("{}", id));
+    error.has_status = has_status;
+    error.status = status;
+    return ThCooldown { id: h_s(id), until: until, error: error };
+}
+
+fn h_section_service_random() {
+    h_section_service_random_1();
+    h_section_service_random_2();
+    h_section_service_random_3();
+}
+
+fn h_section_service_random_1() {
+    h_section_service_random_1_1();
+    h_section_service_random_1_2();
+}
+
+fn h_section_service_random_1_1() {
+    let s1: Vec<ThService> = h_service();
+    s1[0].configured = th_ws_sel(0, h_s(""));
+    h_random_case("ws.random_affinity_hit", s1, true, "tavily",
+                  h_no_strs());
+    let s2: Vec<ThService> = h_service();
+    s2[0].configured = th_ws_sel(0, h_s(""));
+    s2[0].cooldowns.push(h_cooldown_entry("exa", 200000, true, 429));
+    h_random_case("ws.random_affinity_cooled", s2, true, "exa",
+                  h_no_strs());
+}
+
+fn h_section_service_random_1_2() {
+    let s3: Vec<ThService> = h_service();
+    s3[0].random_queue[0] = f64_to_bits(0.99);
+    let attempted: Vec<Str> = Vec::new();
+    attempted.push(h_s("exa"));
+    attempted.push(h_s("firecrawl"));
+    attempted.push(h_s("parallel"));
+    attempted.push(h_s("tavily"));
+    h_random_case("ws.random_attempted", s3, false, "", attempted);
+}
+
+
+fn h_section_service_random_2() {
+    let s4: Vec<ThService> = h_service();
+    s4[0].random_queue[0] = f64_to_bits(1.5);
+    h_random_case("ws.random_clamp", s4, false, "", h_no_strs());
+    let s5: Vec<ThService> = h_service();
+    s5[0].random_queue[0] = f64_to_bits(0.0 - 0.5);
+    h_random_case("ws.random_negative", s5, false, "", h_no_strs());
+    let s6: Vec<ThService> = h_service();
+    s6[0].now_queue[0] = 1000;
+    let providers: Vec<ThProvider> = th_ws_providers();
+    let i: i64 = 0;
+    while i < len(providers) {
+        s6[0].cooldowns.push(ThCooldown {
+            id: providers[i].id, until: 2000,
+            error: h_request_error(providers[i].id, false, 0) });
+        i = i + 1;
+    }
+    h_random_case("ws.random_all_cooled", s6, false, "", h_no_strs());
+}
+
+fn h_section_service_random_3() {
+    let s7: Vec<ThService> = h_service();
+    s7[0].now_queue[0] = 5000;
+    s7[0].cooldowns.push(h_cooldown_entry("exa", 4000, false, 0));
+    s7[0].cooldowns.push(h_cooldown_entry("ghost", 9000, false, 0));
+    h_random_case("ws.random_purge", s7, false, "", h_no_strs());
+}
+
+
+fn h_request_error(id: Str, has_status: bool, status: i64) -> ThWsError {
+    let error: ThWsError = th_ws_error_new();
+    error.kind = 3;
+    error.provider_id = id;
+    error.has_status = has_status;
+    error.status = status;
+    return error;
+}
+
+fn h_exec_ok_url(url: string) -> ThExecResult {
+    let results: Vec<ThSearchResult> = Vec::new();
+    let result: ThSearchResult = th_ws_search_result_new();
+    result.url = h_s(url);
+    result.has_title = true;
+    result.title = h_s("T");
+    results.push(result);
+    return th_ws_exec_ok(results);
+}
+
+fn h_query_case(label: string, service: Vec<ThService>,
+                has_provider_id: bool, provider_id: string,
+                has_session: bool, session_id: string,
+                on_provider: bool) {
+    let result: ThQueryResult = th_ws_query(
+        &service, has_provider_id, h_s(provider_id), has_session,
+        h_s(session_id), on_provider, h_s("search q"));
+    if result.raised {
+        h_raw(label, h_s("raised"));
+    } else if result.ok {
+        h_raw(label, th_cat(h_s("ok:"), h_esc(result.provider_id)));
+        h_show_results(result.results);
+    } else {
+        h_raw(label, th_cat(h_s("error:"),
+                            h_show_ws_error(result.error)));
+    };
+    h_show_log(service[0].log);
+}
+
+fn h_section_service_query() {
+    h_section_service_query_1();
+    h_section_service_query_2();
+    h_section_service_query_3();
+}
+
+fn h_section_service_query_1() {
+    h_section_service_query_1_1();
+    h_section_service_query_1_2();
+}
+
+fn h_section_service_query_1_1() {
+    h_section_service_query_1_1_1();
+    h_section_service_query_1_1_2();
+}
+
+fn h_section_service_query_1_1_1() {
+    let s1: Vec<ThService> = h_service();
+    s1[0].execute_queue.push(h_exec_ok_url("https://a"));
+    h_query_case("ws.query_provider_id", s1, true, "tavily",
+                 false, "", false);
+    h_query_case("ws.query_provider_not_found", h_service(),
+                 true, "nope", false, "", false);
+    let s3: Vec<ThService> = h_service();
+    s3[0].configured = th_ws_sel(2, h_s(""));
+    h_query_case("ws.query_disabled", s3, false, "", false, "", false);
+}
+
+fn h_section_service_query_1_1_2() {
+    h_query_case("ws.query_required", h_service(), false, "",
+                 false, "", false);
+    let s5: Vec<ThService> = h_service();
+    s5[0].configured = th_ws_sel(1, h_s("exa"));
+    s5[0].execute_queue.push(h_exec_ok_url("https://a"));
+    h_query_case("ws.query_configured_provider", s5, false, "",
+                 false, "", false);
+}
+
+
+fn h_section_service_query_1_2() {
+    h_section_service_query_1_2_1();
+    h_section_service_query_1_2_2();
+}
+
+fn h_section_service_query_1_2_1() {
+    let s6: Vec<ThService> = h_service();
+    s6[0].configured = th_ws_sel(1, h_s("exa"));
+    let e6: ThExecError = th_ws_execute_error(h_s("slow"));
+    e6.has_status = true;
+    e6.status = 429;
+    e6.has_retry_after = true;
+    e6.retry_after = h_s("5");
+    s6[0].execute_queue.push(th_ws_exec_error(e6));
+    h_query_case("ws.query_provider_error_no_failover", s6, false, "",
+                 false, "", false);
+}
+
+fn h_section_service_query_1_2_2() {
+    let s7: Vec<ThService> = h_service();
+    s7[0].configured = th_ws_sel(0, h_s(""));
+    s7[0].execute_queue.push(h_exec_ok_url("https://a"));
+    h_query_case("ws.query_random_success", s7, false, "",
+                 false, "", true);
+    let s8: Vec<ThService> = h_service();
+    s8[0].configured = th_ws_sel(0, h_s(""));
+    s8[0].random_queue.push(f64_to_bits(0.0));
+    s8[0].now_queue.push(100000);
+    s8[0].now_queue.push(100000);
+    s8[0].now_queue.push(100000);
+    let e8: ThExecError = th_ws_execute_error(h_s("slow"));
+    e8.has_status = true;
+    e8.status = 429;
+    e8.has_retry_after = true;
+    e8.retry_after = h_s("10");
+    s8[0].execute_queue.push(th_ws_exec_error(e8));
+    s8[0].execute_queue.push(h_exec_ok_url("https://b"));
+    h_query_case("ws.query_random_failover_429", s8, false, "",
+                 false, "", true);
+}
+
+
+
+fn h_section_service_query_2() {
+    h_section_service_query_2_1();
+    h_section_service_query_2_2();
+}
+
+fn h_section_service_query_2_1() {
+    h_section_service_query_2_1_1();
+    h_section_service_query_2_1_2();
+}
+
+fn h_section_service_query_2_1_1() {
+    let s9: Vec<ThService> = h_service();
+    s9[0].configured = th_ws_sel(0, h_s(""));
+    s9[0].random_queue.push(f64_to_bits(0.0));
+    let e9: ThExecError = th_ws_execute_error(h_s("quota"));
+    e9.has_status = true;
+    e9.status = 402;
+    s9[0].execute_queue.push(th_ws_exec_error(e9));
+    s9[0].execute_queue.push(h_exec_ok_url("https://b"));
+    h_query_case("ws.query_random_failover_quota", s9, false, "",
+                 false, "", false);
+}
+
+fn h_section_service_query_2_1_2() {
+    let s10: Vec<ThService> = h_service();
+    s10[0].configured = th_ws_sel(0, h_s(""));
+    s10[0].random_queue.push(f64_to_bits(0.0));
+    let e10: ThExecError = th_ws_execute_error(h_s("tool err"));
+    e10.has_mcp_message = true;
+    e10.mcp_message = h_s("tool err");
+    s10[0].execute_queue.push(th_ws_exec_error(e10));
+    s10[0].execute_queue.push(h_exec_ok_url("https://b"));
+    h_query_case("ws.query_random_mcp_cooldown", s10, false, "",
+                 false, "", false);
+}
+
+
+fn h_section_service_query_2_2() {
+    h_section_service_query_2_2_1();
+    h_section_service_query_2_2_2();
+}
+
+fn h_section_service_query_2_2_1() {
+    let s11: Vec<ThService> = h_service();
+    s11[0].configured = th_ws_sel(0, h_s(""));
+    let e11: ThExecError = th_ws_execute_error(h_s("boom"));
+    e11.has_status = true;
+    e11.status = 500;
+    s11[0].execute_queue.push(th_ws_exec_error(e11));
+    h_query_case("ws.query_random_hard_error", s11, false, "",
+                 false, "", false);
+}
+
+fn h_section_service_query_2_2_2() {
+    let s12: Vec<ThService> = h_service();
+    s12[0].configured = th_ws_sel(0, h_s(""));
+    s12[0].execute_queue.push(h_exec_ok_url("https://b"));
+    s12[0].preferred.push(ThPref { has_session: false, session: h_s(""),
+                                   has_id: true, id: h_s("exa") });
+    s12[0].cooldowns.push(h_cooldown_entry("exa", 200000, true, 429));
+    h_query_case("ws.query_random_precooled", s12, false, "",
+                 false, "", false);
+}
+
+
+
+fn h_section_service_query_3() {
+    h_section_service_query_3_1();
+    h_section_service_query_3_2();
+}
+
+fn h_section_service_query_3_1() {
+    h_section_service_query_3_1_1();
+    h_section_service_query_3_1_2();
+}
+
+fn h_section_service_query_3_1_1() {
+    let s13: Vec<ThService> = h_service();
+    s13[0].configured = th_ws_sel(0, h_s(""));
+    let providers: Vec<ThProvider> = th_ws_providers();
+    let i: i64 = 0;
+    while i < len(providers) {
+        s13[0].cooldowns.push(ThCooldown {
+            id: providers[i].id, until: 200000,
+            error: h_request_error(providers[i].id, true, 402) });
+        i = i + 1;
+    }
+    h_query_case("ws.query_random_all_cooled", s13, false, "",
+                 false, "", false);
+}
+
+fn h_section_service_query_3_1_2() {
+    let s14: Vec<ThService> = h_service();
+    s14[0].configured = th_ws_sel(0, h_s(""));
+    s14[0].execute_queue.push(h_exec_ok_url("https://a"));
+    s14[0].preferred.push(ThPref { has_session: true,
+                                   session: h_s("sess-1"),
+                                   has_id: true,
+                                   id: h_s("parallel") });
+    h_query_case("ws.query_session_affinity", s14, false, "",
+                 true, "sess-1", false);
+}
+
+
+fn h_section_service_query_3_2() {
+    let s15: Vec<ThService> = h_service();
+    s15[0].configured = th_ws_sel(0, h_s(""));
+    s15[0].random_queue[0] = f64_to_bits(0.0 - 1.0);
+    h_query_case("ws.query_random_negative", s15, false, "",
+                 false, "", false);
+}
+
+
+
+fn main() -> i64 {
+    h_section_constants();
+    h_section_skill();
+    h_section_wait_pure();
+    h_section_wait_cap();
+    h_section_wait_render();
+    h_section_wait_execute();
+    h_section_cancel();
+    h_section_env_pure();
+    h_section_env_execute();
+    h_section_redactor();
+    h_section_ws_pure();
+    h_section_ws_extract();
+    h_section_mcp();
+    h_section_providers();
+    h_section_hosted();
+    h_section_service_selection();
+    h_section_service_default();
+    h_section_service_random();
+    h_section_service_query();
+    return 0;
+}
