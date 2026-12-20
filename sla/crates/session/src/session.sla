@@ -1,0 +1,956 @@
+// Port of lib/session.ml (Session.Info / session state).
+//
+// Host face TODO(G68): Message.now_ms (wall clock), Sys.getcwd and
+// Identifier id generation are injected through SeHost { now, cwd,
+// counter }: now is the harness-supplied millisecond clock (touch /
+// time_idle advance semantics are preserved against it), generated
+// message/session ids are counter-derived ("msg_gen<n>" /
+// "ses_gen<n>", same observable shape class; differentials normalize
+// generated ids). Message.t is mirrored by SeMessage with the fields
+// session.ml observes (id, kind, assistant tokens, error, text).
+// history_cache physical-identity caching is unobservable; history
+// recomputes the reversed list (same values).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../form_elicitation/src/form_elicitation.sla"
+@import "../../shell_result/src/shell_result.sla"
+
+fn se_lit(s: string) -> Str { return str_from_string(s); }
+fn se_len(s: Str) -> i64 { return s.len as i64; }
+fn se_wrap63(x: i64) -> i64 { return (x << 1) >> 1; }
+
+struct SeHost {
+    now: i64,
+    cwd: Str,
+}
+
+// Generated message ids derive from the live message count
+// (unique among live messages; differentials normalize them).
+fn se_gen_id(session: &SeSession) -> Str {
+    return str_cat(se_lit("msg_gen"), fe_i64_s(len(session.messages_rev)));
+}
+
+struct SeModelRef {
+    id: Str,
+    provider_id: Str,
+    has_variant: bool,
+    variant: Str,
+}
+
+struct SeError {
+    type_: Str,
+    message: Str,
+    has_status: bool,
+    status: i64,
+    has_retry: bool,
+    retry_after_ms: i64,
+}
+
+struct SeTokensF {
+    input: u64,
+    output: u64,
+    reasoning: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+struct SeMessage {
+    kind: i64,
+    id: Str,
+    time_created: i64,
+    text: Str,
+    agent: Str,
+    has_model: bool,
+    model: SeModelRef,
+    has_previous: bool,
+    previous: SeModelRef,
+    has_finish: bool,
+    finish: Str,
+    has_error: bool,
+    error: SeError,
+    outcome: Str,
+    has_tokens: bool,
+    tokens: SeTokensF,
+}
+
+fn se_empty_model() -> SeModelRef {
+    return SeModelRef { id: se_lit(""), provider_id: se_lit(""), has_variant: false, variant: se_lit("") };
+}
+
+fn se_empty_error() -> SeError {
+    return SeError { type_: se_lit(""), message: se_lit(""), has_status: false, status: 0, has_retry: false, retry_after_ms: 0 };
+}
+
+fn se_zero_tokens_f() -> SeTokensF {
+    return SeTokensF { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 };
+}
+
+fn se_base_message(kind: i64, id: Str, time_created: i64) -> SeMessage {
+    return SeMessage {
+        kind: kind, id: id, time_created: time_created, text: se_lit(""),
+        agent: se_lit(""), has_model: false, model: se_empty_model(),
+        has_previous: false, previous: se_empty_model(),
+        has_finish: false, finish: se_lit(""),
+        has_error: false, error: se_empty_error(), outcome: se_lit(""),
+        has_tokens: false, tokens: se_zero_tokens_f(),
+    };
+}
+
+// Message.error_of_message classification.
+fn se_contains(hay: Str, needle: Str) -> bool {
+    let n: i64 = se_len(hay);
+    let m: i64 = se_len(needle);
+    let i: i64 = 0;
+    while i + m <= n {
+        if str_equal(str_sub(hay, i as u64, m as u64), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn se_error_of_message(message: Str) -> SeError {
+    let type_: Str = se_lit("unknown");
+    if se_contains(message, se_lit("FreeUsageLimitError")) || se_contains(message, se_lit("Free usage limit reached")) {
+        type_ = se_lit("provider.free-limit");
+    };
+    return SeError { type_: type_, message: message, has_status: false, status: 0, has_retry: false, retry_after_ms: 0 };
+}
+
+// Message constructors (the subset session.ml builds).
+fn se_msg_user(id: Str, time_created: i64, text: Str) -> SeMessage {
+    let m: SeMessage = se_base_message(0, id, time_created);
+    m.text = text;
+    return m;
+}
+
+fn se_msg_system(id: Str, now: i64, text: Str) -> SeMessage {
+    let m: SeMessage = se_base_message(2, id, now);
+    m.text = text;
+    return m;
+}
+
+fn se_msg_model_selected(id: Str, now: i64, has_previous: bool, previous: SeModelRef, model: SeModelRef) -> SeMessage {
+    let m: SeMessage = se_base_message(5, id, now);
+    m.has_model = true;
+    m.model = model;
+    m.has_previous = has_previous;
+    m.previous = previous;
+    return m;
+}
+
+fn se_msg_assistant_error(id: Str, now: i64, agent: Str, model: SeModelRef, error: SeError) -> SeMessage {
+    let m: SeMessage = se_base_message(1, id, now);
+    m.agent = agent;
+    m.has_model = true;
+    m.model = model;
+    m.has_finish = true;
+    m.finish = se_lit("error");
+    m.has_error = true;
+    m.error = error;
+    return m;
+}
+
+fn se_msg_assistant_text(id: Str, now: i64, agent: Str, model: SeModelRef, text: Str) -> SeMessage {
+    let m: SeMessage = se_base_message(1, id, now);
+    m.agent = agent;
+    m.has_model = true;
+    m.model = model;
+    m.text = text;
+    return m;
+}
+
+fn se_msg_idle(id: Str, now: i64, has_error: bool, error: SeError, outcome: Str) -> SeMessage {
+    let m: SeMessage = se_base_message(6, id, now);
+    m.has_error = has_error;
+    m.error = error;
+    m.outcome = outcome;
+    return m;
+}
+
+fn se_msg_kind_name(kind: i64) -> Str {
+    if kind == 0 { return se_lit("user"); };
+    if kind == 1 { return se_lit("assistant"); };
+    if kind == 2 { return se_lit("system"); };
+    if kind == 3 { return se_lit("synthetic"); };
+    if kind == 4 { return se_lit("agent-switched"); };
+    if kind == 5 { return se_lit("model-switched"); };
+    if kind == 6 { return se_lit("idle"); };
+    if kind == 7 { return se_lit("compaction"); };
+    if kind == 8 { return se_lit("location-switched"); };
+    if kind == 9 { return se_lit("skill"); };
+    return se_lit("shell");
+}
+
+struct SeLocation {
+    directory: Str,
+    has_workspace: bool,
+    workspace_id: Str,
+}
+
+struct SeFork {
+    session_id: Str,
+    boundary_type: Str,
+    boundary_message_id: Str,
+}
+
+struct SeRevert {
+    message_id: Str,
+    has_part: bool,
+    part_id: Str,
+    has_snapshot: bool,
+    snapshot: Str,
+    has_files: bool,
+    files: Vec<JsonT>,
+}
+
+struct SeTokens {
+    input: i64,
+    output: i64,
+    reasoning: i64,
+    cache_read: i64,
+    cache_write: i64,
+}
+
+fn se_zero_tokens() -> SeTokens {
+    return SeTokens { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 };
+}
+
+struct SeSession {
+    id: Str,
+    has_parent: bool,
+    parent_id: Str,
+    has_fork: bool,
+    fork: SeFork,
+    project_id: Str,
+    has_agent: bool,
+    agent: Str,
+    has_model: bool,
+    model: SeModelRef,
+    cost_bits: u64,
+    tokens: SeTokens,
+    has_outcome: bool,
+    outcome: Str,
+    has_title: bool,
+    title: Str,
+    location: SeLocation,
+    has_subpath: bool,
+    subpath: Str,
+    has_metadata: bool,
+    metadata: Vec<JsonTField>,
+    has_permissions: bool,
+    permissions: JsonT,
+    has_revert: bool,
+    revert: SeRevert,
+    time_created: i64,
+    time_updated: i64,
+    has_busy: bool,
+    time_busy: i64,
+    has_idle: bool,
+    time_idle: i64,
+    has_viewed: bool,
+    time_viewed: i64,
+    has_archived: bool,
+    time_archived: i64,
+    messages_rev: Vec<SeMessage>,
+}
+
+struct SeCreateParams {
+    id: Str,
+    has_parent: bool,
+    parent_id: Str,
+    has_fork: bool,
+    fork: SeFork,
+    project_id: Str,
+    has_agent: bool,
+    agent: Str,
+    has_model: bool,
+    model: SeModelRef,
+    cost_bits: u64,
+    tokens: SeTokens,
+    has_outcome: bool,
+    outcome: Str,
+    has_title: bool,
+    title: Str,
+    has_location: bool,
+    location: SeLocation,
+    has_subpath: bool,
+    subpath: Str,
+    has_metadata: bool,
+    metadata: Vec<JsonTField>,
+    has_permissions: bool,
+    permissions: JsonT,
+    has_revert: bool,
+    revert: SeRevert,
+    has_created: bool,
+    time_created: i64,
+    has_updated: bool,
+    time_updated: i64,
+    has_busy: bool,
+    time_busy: i64,
+    has_idle: bool,
+    time_idle: i64,
+    has_viewed: bool,
+    time_viewed: i64,
+    has_archived: bool,
+    time_archived: i64,
+}
+
+fn se_create(host: &SeHost, p: SeCreateParams) -> SeSession {
+    let location: SeLocation = p.location;
+    if !p.has_location {
+        location = SeLocation { directory: host.cwd, has_workspace: false, workspace_id: se_lit("") };
+    };
+    let created: i64 = host.now;
+    if p.has_created { created = p.time_created; };
+    let updated: i64 = host.now;
+    if p.has_updated { updated = p.time_updated; };
+    return SeSession {
+        id: p.id, has_parent: p.has_parent, parent_id: p.parent_id,
+        has_fork: p.has_fork, fork: p.fork, project_id: p.project_id,
+        has_agent: p.has_agent, agent: p.agent,
+        has_model: p.has_model, model: p.model,
+        cost_bits: p.cost_bits, tokens: p.tokens,
+        has_outcome: p.has_outcome, outcome: p.outcome,
+        has_title: p.has_title, title: p.title,
+        location: location,
+        has_subpath: p.has_subpath, subpath: p.subpath,
+        has_metadata: p.has_metadata, metadata: p.metadata,
+        has_permissions: p.has_permissions, permissions: p.permissions,
+        has_revert: p.has_revert, revert: p.revert,
+        time_created: created, time_updated: updated,
+        has_busy: p.has_busy, time_busy: p.time_busy,
+        has_idle: p.has_idle, time_idle: p.time_idle,
+        has_viewed: p.has_viewed, time_viewed: p.time_viewed,
+        has_archived: p.has_archived, time_archived: p.time_archived,
+        messages_rev: Vec::new(),
+    };
+}
+
+fn se_cwd_key() -> Str { return se_lit("$opencode_experimental_cwd"); }
+
+fn se_clone_fields(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField { key: fields[i].key, value: json_t_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+struct SeCwd {
+    found: bool,
+    absolute: Str,
+    environment_id: Str,
+}
+
+fn se_cwd(session: &SeSession) -> SeCwd {
+    let none: SeCwd = SeCwd { found: false, absolute: se_lit(""), environment_id: se_lit("") };
+    if !session.has_metadata { return none; };
+    let i: i64 = 0;
+    while i < len(session.metadata) {
+        if str_equal(session.metadata[i].key, se_cwd_key()) {
+            let place: JsonT = json_t_clone(&session.metadata[i].value);
+            return se_cwd_of_place(&place);
+        };
+        i = i + 1;
+    }
+    return none;
+}
+
+fn se_cwd_of_place(place: &JsonT) -> SeCwd {
+    let none: SeCwd = SeCwd { found: false, absolute: se_lit(""), environment_id: se_lit("") };
+    match place {
+        JsonT::JObject(fields) => {
+            let ai: i64 = se_field_idx(&fields, se_lit("absolute"));
+            let ei: i64 = se_field_idx(&fields, se_lit("environment"));
+            if ai < 0 || ei < 0 { return none; };
+            let absolute: Str = se_lit("");
+            let got_a: bool = false;
+            match fields[ai].value {
+                JsonT::JString(s) => { absolute = s; got_a = true; },
+                _ => {}
+            };
+            if !got_a { return none; };
+            match fields[ei].value {
+                JsonT::JObject(env) => {
+                    let ii: i64 = se_field_idx(&env, se_lit("id"));
+                    if ii < 0 { return none; };
+                    match env[ii].value {
+                        JsonT::JString(id) => {
+                            return SeCwd { found: true, absolute: absolute, environment_id: id };
+                        },
+                        _ => { return none; }
+                    };
+                },
+                _ => { return none; }
+            };
+        },
+        _ => { return none; }
+    };
+}
+
+fn se_field_idx(fields: &Vec<JsonTField>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn se_filtered_metadata(session: &SeSession) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    if !session.has_metadata { return out; };
+    let i: i64 = 0;
+    while i < len(session.metadata) {
+        if !str_equal(session.metadata[i].key, se_cwd_key()) {
+            out.push(JsonTField { key: session.metadata[i].key, value: json_t_clone(&session.metadata[i].value) });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn se_cwd_place_json(absolute: Str, environment_id: Str) -> JsonT {
+    let env: Vec<JsonTField> = Vec::new();
+    env.push(JsonTField { key: se_lit("id"), value: JsonT::JString(environment_id) });
+    let place: Vec<JsonTField> = Vec::new();
+    place.push(JsonTField { key: se_lit("absolute"), value: JsonT::JString(absolute) });
+    place.push(JsonTField { key: se_lit("environment"), value: JsonT::JObject(env) });
+    return JsonT::JObject(place);
+}
+
+fn se_set_cwd(session: SeSession, has_place: bool, absolute: Str, environment_id: Str) -> SeSession {
+    let fields: Vec<JsonTField> = se_filtered_metadata(&session);
+    if has_place {
+        fields.push(JsonTField { key: se_cwd_key(), value: se_cwd_place_json(absolute, environment_id) });
+    };
+    session.has_metadata = len(fields) > 0;
+    session.metadata = fields;
+    return session;
+}
+
+struct SePublicMetadata {
+    found: bool,
+    fields: Vec<JsonTField>,
+}
+
+fn se_public_metadata(session: &SeSession) -> SePublicMetadata {
+    let fields: Vec<JsonTField> = se_filtered_metadata(session);
+    return SePublicMetadata { found: len(fields) > 0, fields: fields };
+}
+
+// Unix.gmtime civil conversion (Hinnant days->civil).
+fn se_floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b;
+    if (a % b != 0) && ((a < 0) != (b < 0)) { return q - 1; };
+    return q;
+}
+
+struct SeCivil {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+}
+
+fn se_civil_from_ms(ms: i64) -> SeCivil {
+    let secs: i64 = ms / 1000;
+    let days: i64 = se_floor_div(secs, 86400);
+    let tod: i64 = secs - days * 86400;
+    let z: i64 = days + 719468;
+    let era: i64 = se_floor_div(z, 146097);
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    let m: i64 = mp + 3;
+    if mp >= 10 { m = mp - 9; };
+    let year: i64 = y;
+    if m <= 2 { year = y + 1; };
+    return SeCivil {
+        year: year, month: m, day: d,
+        hour: tod / 3600, minute: (tod % 3600) / 60, second: tod % 60,
+    };
+}
+
+fn se_pad(n: i64, width: i64) -> Str {
+    let neg: bool = n < 0;
+    let a: i64 = n;
+    if neg { a = 0 - n; };
+    let s: Str = fe_i64_s(a);
+    let target: i64 = width;
+    if neg { target = width - 1; };
+    while se_len(s) < target { s = str_cat(se_lit("0"), s); };
+    if neg { return str_cat(se_lit("-"), s); };
+    return s;
+}
+
+fn se_is_exact_root_fallback(session: &SeSession) -> bool {
+    if !session.has_title { return true; };
+    let c: SeCivil = se_civil_from_ms(session.time_created);
+    let ms: i64 = session.time_created % 1000;
+    let fallback: Str = se_lit("New session - ");
+    fallback = str_cat(fallback, se_pad(c.year, 4));
+    fallback = str_cat(fallback, se_lit("-"));
+    fallback = str_cat(fallback, se_pad(c.month, 2));
+    fallback = str_cat(fallback, se_lit("-"));
+    fallback = str_cat(fallback, se_pad(c.day, 2));
+    fallback = str_cat(fallback, se_lit("T"));
+    fallback = str_cat(fallback, se_pad(c.hour, 2));
+    fallback = str_cat(fallback, se_lit(":"));
+    fallback = str_cat(fallback, se_pad(c.minute, 2));
+    fallback = str_cat(fallback, se_lit(":"));
+    fallback = str_cat(fallback, se_pad(c.second, 2));
+    fallback = str_cat(fallback, se_lit("."));
+    fallback = str_cat(fallback, se_pad(ms, 3));
+    fallback = str_cat(fallback, se_lit("Z"));
+    return str_equal(session.title, fallback);
+}
+
+fn se_touch(now: i64, session: SeSession) -> SeSession {
+    session.time_updated = now;
+    return session;
+}
+
+fn se_message_idx(session: &SeSession, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(session.messages_rev) {
+        if str_equal(session.messages_rev[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn se_add_message(now: i64, session: SeSession, message: SeMessage) -> SeSession {
+    let idx: i64 = se_message_idx(&session, message.id);
+    if idx >= 0 {
+        session.messages_rev[idx] = message;
+    } else {
+        let out: Vec<SeMessage> = Vec::new();
+        out.push(message);
+        let i: i64 = 0;
+        while i < len(session.messages_rev) {
+            out.push(session.messages_rev[i]);
+            i = i + 1;
+        }
+        session.messages_rev = out;
+    };
+    session.time_updated = now;
+    return session;
+}
+
+fn se_replace_message(now: i64, session: SeSession, message: SeMessage) -> SeSession {
+    let idx: i64 = se_message_idx(&session, message.id);
+    if idx >= 0 {
+        session.messages_rev[idx] = message;
+    };
+    session.time_updated = now;
+    return session;
+}
+
+fn se_norm_variant(has: bool, v: Str) -> Str {
+    if has { return v; };
+    return se_lit("default");
+}
+
+fn se_switch_unchanged(session: &SeSession, model: &SeModelRef) -> bool {
+    if !session.has_model { return false; };
+    if !str_equal(session.model.provider_id, model.provider_id) { return false; };
+    if !str_equal(session.model.id, model.id) { return false; };
+    return str_equal(se_norm_variant(session.model.has_variant, session.model.variant), se_norm_variant(model.has_variant, model.variant));
+}
+
+fn se_switch_with_prev(now: i64, session: SeSession, model: SeModelRef, prev: SeModelRef) -> SeSession {
+    let msg: SeMessage = se_msg_model_selected(se_gen_id(&session), now, true, prev, model);
+    session.has_model = true;
+    session.model = model;
+    return se_add_message(now, session, msg);
+}
+
+fn se_switch_first(now: i64, session: SeSession, model: SeModelRef) -> SeSession {
+    session.has_model = true;
+    session.model = model;
+    session.time_updated = now;
+    return session;
+}
+
+fn se_switch_changed(now: i64, session: SeSession, model: SeModelRef) -> SeSession {
+    if session.has_model {
+        let prev: SeModelRef = session.model;
+        return se_switch_with_prev(now, session, model, prev);
+    };
+    return se_switch_first(now, session, model);
+}
+
+fn se_switch_model(now: i64, session: SeSession, model: SeModelRef) -> SeSession {
+    if se_switch_unchanged(&session, &model) {
+        return session;
+    };
+    return se_switch_changed(now, session, model);
+}
+
+fn se_add_user(now: i64, session: SeSession, id: Str, time_created: i64, text: Str) -> SeSession {
+    return se_add_message(now, session, se_msg_user(id, time_created, text));
+}
+
+fn se_add_system(now: i64, session: SeSession, text: Str) -> SeSession {
+    let msg: SeMessage = se_msg_system(se_gen_id(&session), now, text);
+    return se_add_message(now, session, msg);
+}
+
+fn se_default_agent() -> Str { return se_lit("build"); }
+
+struct SeFailureParams {
+    has_agent: bool,
+    agent: Str,
+    has_model: bool,
+    model: SeModelRef,
+    has_error: bool,
+    error: SeError,
+    message: Str,
+}
+
+fn se_failure_agent(session: &SeSession, p: &SeFailureParams) -> Str {
+    if p.has_agent { return p.agent; };
+    if session.has_agent { return session.agent; };
+    return se_default_agent();
+}
+
+fn se_failure_model(session: &SeSession, p: &SeFailureParams) -> SeModelRef {
+    if p.has_model { return p.model; };
+    if session.has_model { return session.model; };
+    return se_empty_model();
+}
+
+fn se_failure_error(p: &SeFailureParams) -> SeError {
+    if p.has_error { return p.error; };
+    return se_error_of_message(p.message);
+}
+
+fn se_failure_idle(now: i64, session: SeSession, error: SeError) -> SeSession {
+    let outcome: Str = se_lit("failed");
+    if str_equal(error.type_, se_lit("aborted")) { outcome = se_lit("interrupted"); };
+    let i_msg: SeMessage = se_msg_idle(se_gen_id(&session), now, true, error, outcome);
+    session = se_add_message(now, session, i_msg);
+    let idle: i64 = now;
+    if session.has_idle && session.time_idle >= now {
+        idle = session.time_idle + 1;
+    };
+    session.has_idle = true;
+    session.time_idle = idle;
+    session.has_outcome = true;
+    session.outcome = outcome;
+    return session;
+}
+
+fn se_record_turn_failure(now: i64, session: SeSession, p: SeFailureParams) -> SeSession {
+    let agent: Str = se_failure_agent(&session, &p);
+    let model: SeModelRef = se_failure_model(&session, &p);
+    let error: SeError = se_failure_error(&p);
+    let a_msg: SeMessage = se_msg_assistant_error(se_gen_id(&session), now, agent, model, error);
+    session = se_add_message(now, session, a_msg);
+    return se_failure_idle(now, session, error);
+}
+
+fn se_add_assistant(now: i64, session: SeSession, has_agent: bool, agent: Str, has_model: bool, model: SeModelRef, text: Str) -> SeSession {
+    let agent_v: Str = agent;
+    if !has_agent {
+        agent_v = se_default_agent();
+        if session.has_agent { agent_v = session.agent; };
+    };
+    let model_v: SeModelRef = model;
+    if !has_model {
+        model_v = se_empty_model();
+        if session.has_model { model_v = session.model; };
+    };
+    let msg: SeMessage = se_msg_assistant_text(se_gen_id(&session), now, agent_v, model_v, text);
+    return se_add_message(now, session, msg);
+}
+
+fn se_history(session: &SeSession) -> Vec<SeMessage> {
+    let out: Vec<SeMessage> = Vec::new();
+    let i: i64 = len(session.messages_rev) - 1;
+    while i >= 0 {
+        out.push(session.messages_rev[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn se_count(session: &SeSession) -> i64 { return len(session.messages_rev); }
+
+fn se_clear(now: i64, session: SeSession) -> SeSession {
+    session.messages_rev = Vec::new();
+    session.time_updated = now;
+    return session;
+}
+
+// --- Session.Info JSON ---
+
+fn se_push_field(fields: Vec<JsonTField>, key: Str, value: JsonT) -> Vec<JsonTField> {
+    fields.push(JsonTField { key: key, value: value });
+    return fields;
+}
+
+fn se_model_json(ref: &SeModelRef) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = se_push_field(fields, se_lit("id"), JsonT::JString(ref.id));
+    fields = se_push_field(fields, se_lit("providerID"), JsonT::JString(ref.provider_id));
+    fields = se_push_field(fields, se_lit("variant"), JsonT::JString(se_norm_variant(ref.has_variant, ref.variant)));
+    return JsonT::JObject(fields);
+}
+
+fn se_fork_json(fork: &SeFork) -> JsonT {
+    let boundary: Vec<JsonTField> = Vec::new();
+    boundary = se_push_field(boundary, se_lit("type"), JsonT::JString(fork.boundary_type));
+    boundary = se_push_field(boundary, se_lit("messageID"), JsonT::JString(fork.boundary_message_id));
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = se_push_field(fields, se_lit("sessionID"), JsonT::JString(fork.session_id));
+    fields = se_push_field(fields, se_lit("boundary"), JsonT::JObject(boundary));
+    return JsonT::JObject(fields);
+}
+
+fn se_revert_json(revert: &SeRevert) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = se_push_field(fields, se_lit("messageID"), JsonT::JString(revert.message_id));
+    if revert.has_part {
+        fields = se_push_field(fields, se_lit("partID"), JsonT::JString(revert.part_id));
+    };
+    if revert.has_snapshot {
+        fields = se_push_field(fields, se_lit("snapshot"), JsonT::JString(revert.snapshot));
+    };
+    if revert.has_files {
+        fields = se_push_field(fields, se_lit("files"), JsonT::JArray(se_clone_jsons(&revert.files)));
+    };
+    return JsonT::JObject(fields);
+}
+
+fn se_clone_jsons(values: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        out.push(json_t_clone(&values[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn se_tokens_json(tokens: &SeTokens) -> JsonT {
+    let cache: Vec<JsonTField> = Vec::new();
+    cache = se_push_field(cache, se_lit("read"), JsonT::JNumber(fe_i64_s(tokens.cache_read)));
+    cache = se_push_field(cache, se_lit("write"), JsonT::JNumber(fe_i64_s(tokens.cache_write)));
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = se_push_field(fields, se_lit("input"), JsonT::JNumber(fe_i64_s(tokens.input)));
+    fields = se_push_field(fields, se_lit("output"), JsonT::JNumber(fe_i64_s(tokens.output)));
+    fields = se_push_field(fields, se_lit("reasoning"), JsonT::JNumber(fe_i64_s(tokens.reasoning)));
+    fields = se_push_field(fields, se_lit("cache"), JsonT::JObject(cache));
+    return JsonT::JObject(fields);
+}
+
+fn se_big_divmod_small(v: &Vec<u64>, d: u64) -> Vec<u64> {
+    let q: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        q.push(0);
+        i = i + 1;
+    }
+    let rem: u64 = 0;
+    let j: i64 = len(v) - 1;
+    while j >= 0 {
+        let cur: u64 = (rem << 32) | v[j];
+        q[j] = cur / d;
+        rem = cur % d;
+        j = j - 1;
+    }
+    let out: Vec<u64> = fe_big_norm(q);
+    out.push(rem);
+    return out;
+}
+
+fn se_fmt0f(bits: u64) -> Str {
+    let sign: bool = (bits >> 63) == 1;
+    let biased: i64 = ((bits >> 52) & 2047) as i64;
+    let frac: u64 = bits & 4503599627370495;
+    let digits: Str = se_lit("0");
+    if biased != 0 {
+        let m: u64 = frac | 4503599627370496;
+        let e: i64 = biased - 1023 - 52;
+        if e >= 0 {
+            let big: Vec<u64> = Vec::new();
+            big.push(m & 4294967295);
+            big.push(m >> 32);
+            let bnorm: Vec<u64> = fe_big_norm(big);
+            big = fe_big_shl(&bnorm, e);
+            let groups: Vec<i64> = Vec::new();
+            while !fe_big_is_zero(&big) {
+                let qr: Vec<u64> = se_big_divmod_small(&big, 1000000000);
+                groups.push(qr[len(qr) - 1] as i64);
+                let q: Vec<u64> = Vec::new();
+                let i: i64 = 0;
+                while i < len(qr) - 1 {
+                    q.push(qr[i]);
+                    i = i + 1;
+                }
+                big = fe_big_norm(q);
+            }
+            digits = se_lit("");
+            let gi: i64 = len(groups) - 1;
+            while gi >= 0 {
+                if gi == len(groups) - 1 {
+                    digits = str_cat(digits, fe_i64_s(groups[gi]));
+                } else {
+                    let g: Str = fe_i64_s(groups[gi]);
+                    let pad: i64 = 9 - se_len(g);
+                    while pad > 0 {
+                        digits = str_cat(digits, se_lit("0"));
+                        pad = pad - 1;
+                    }
+                    digits = str_cat(digits, g);
+                };
+                gi = gi - 1;
+            }
+        } else {
+            digits = fe_i64_s((m >> ((0 - e) as u64)) as i64);
+        };
+    };
+    if sign { return str_cat(se_lit("-"), digits); };
+    return digits;
+}
+
+fn se_cost_json(bits: u64) -> JsonT {
+    if fe_is_integer(bits) {
+        return JsonT::JNumber(se_fmt0f(bits));
+    };
+    let s: Str = sr_g6(f64_from_bits(bits));
+    if (bits >> 63) == 1 && str_equal(s, se_lit("nan")) {
+        s = se_lit("-nan");
+    };
+    return JsonT::JNumber(s);
+}
+
+fn se_aggregate_tokens(session: &SeSession) -> SeTokens {
+    let acc: SeTokens = se_zero_tokens();
+    let i: i64 = 0;
+    while i < len(session.messages_rev) {
+        if session.messages_rev[i].kind == 1 && session.messages_rev[i].has_tokens {
+            let t: SeTokensF = session.messages_rev[i].tokens;
+            acc.input = se_wrap63(acc.input + fe_int_of_float(t.input));
+            acc.output = se_wrap63(acc.output + fe_int_of_float(t.output));
+            acc.reasoning = se_wrap63(acc.reasoning + fe_int_of_float(t.reasoning));
+            acc.cache_read = se_wrap63(acc.cache_read + fe_int_of_float(t.cache_read));
+            acc.cache_write = se_wrap63(acc.cache_write + fe_int_of_float(t.cache_write));
+        };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn se_tokens_equal(a: &SeTokens, b: &SeTokens) -> bool {
+    return a.input == b.input && a.output == b.output && a.reasoning == b.reasoning
+        && a.cache_read == b.cache_read && a.cache_write == b.cache_write;
+}
+
+struct SeInfoParams {
+    has_project: bool,
+    project_id: Str,
+    has_directory: bool,
+    directory: Str,
+}
+
+fn se_info_head(session: &SeSession, p: &SeInfoParams) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = se_push_field(fields, se_lit("id"), JsonT::JString(session.id));
+    if session.has_parent {
+        fields = se_push_field(fields, se_lit("parentID"), JsonT::JString(session.parent_id));
+    };
+    if session.has_fork {
+        let fork_v: SeFork = session.fork;
+        fields = se_push_field(fields, se_lit("fork"), se_fork_json(&fork_v));
+    };
+    let project: Str = session.project_id;
+    if p.has_project { project = p.project_id; };
+    fields = se_push_field(fields, se_lit("projectID"), JsonT::JString(project));
+    if session.has_agent {
+        fields = se_push_field(fields, se_lit("agent"), JsonT::JString(session.agent));
+    };
+    if session.has_model {
+        let model_v: SeModelRef = session.model;
+        fields = se_push_field(fields, se_lit("model"), se_model_json(&model_v));
+    };
+    return fields;
+}
+
+fn se_info_tokens(session: &SeSession) -> SeTokens {
+    let aggregated: SeTokens = se_aggregate_tokens(session);
+    let zero: SeTokens = se_zero_tokens();
+    if se_tokens_equal(&aggregated, &zero) { return session.tokens; };
+    return aggregated;
+}
+
+fn se_info_time(session: &SeSession) -> JsonT {
+    let time: Vec<JsonTField> = Vec::new();
+    time = se_push_field(time, se_lit("created"), JsonT::JNumber(fe_i64_s(session.time_created)));
+    time = se_push_field(time, se_lit("updated"), JsonT::JNumber(fe_i64_s(session.time_updated)));
+    if session.has_busy {
+        time = se_push_field(time, se_lit("busy"), JsonT::JNumber(fe_i64_s(session.time_busy)));
+    };
+    if session.has_idle {
+        time = se_push_field(time, se_lit("idle"), JsonT::JNumber(fe_i64_s(session.time_idle)));
+    };
+    if session.has_viewed {
+        time = se_push_field(time, se_lit("viewed"), JsonT::JNumber(fe_i64_s(session.time_viewed)));
+    };
+    if session.has_archived {
+        time = se_push_field(time, se_lit("archived"), JsonT::JNumber(fe_i64_s(session.time_archived)));
+    };
+    return JsonT::JObject(time);
+}
+
+fn se_info_tail(fields: Vec<JsonTField>, session: &SeSession, p: &SeInfoParams) -> Vec<JsonTField> {
+    if session.has_title {
+        fields = se_push_field(fields, se_lit("title"), JsonT::JString(session.title));
+    };
+    if session.has_subpath && !str_equal(session.subpath, se_lit("")) {
+        fields = se_push_field(fields, se_lit("subpath"), JsonT::JString(session.subpath));
+    };
+    let public: SePublicMetadata = se_public_metadata(session);
+    if public.found {
+        fields = se_push_field(fields, se_lit("metadata"), JsonT::JObject(public.fields));
+    };
+    if session.has_permissions {
+        fields = se_push_field(fields, se_lit("permissions"), json_t_clone(&session.permissions));
+    };
+    if session.has_revert {
+        let revert_v: SeRevert = session.revert;
+        fields = se_push_field(fields, se_lit("revert"), se_revert_json(&revert_v));
+    };
+    let directory: Str = session.location.directory;
+    if p.has_directory { directory = p.directory; };
+    let location: Vec<JsonTField> = Vec::new();
+    location = se_push_field(location, se_lit("directory"), JsonT::JString(directory));
+    if session.location.has_workspace {
+        location = se_push_field(location, se_lit("workspaceID"), JsonT::JString(session.location.workspace_id));
+    };
+    fields = se_push_field(fields, se_lit("location"), JsonT::JObject(location));
+    return fields;
+}
+
+fn se_info_json(session: &SeSession, p: &SeInfoParams) -> JsonT {
+    let fields: Vec<JsonTField> = se_info_head(session, p);
+    let tokens: SeTokens = se_info_tokens(session);
+    fields = se_push_field(fields, se_lit("cost"), se_cost_json(session.cost_bits));
+    fields = se_push_field(fields, se_lit("tokens"), se_tokens_json(&tokens));
+    if session.has_outcome {
+        fields = se_push_field(fields, se_lit("outcome"), JsonT::JString(session.outcome));
+    };
+    fields = se_push_field(fields, se_lit("time"), se_info_time(session));
+    fields = se_info_tail(fields, session, p);
+    return JsonT::JObject(fields);
+}

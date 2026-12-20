@@ -116,4 +116,5 @@ members = [
     "credential",
     "tool_glob",
     "form_present",
+    "session",
 ]

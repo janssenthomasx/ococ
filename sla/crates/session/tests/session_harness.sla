@@ -1,0 +1,1521 @@
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../form_elicitation/src/form_elicitation.sla"
+@import "../../shell_result/src/shell_result.sla"
+@import "../src/session.sla"
+
+const NOW: i64 = 1700000000000;
+fn lit(s: string) -> Str { return str_from_string(s); }
+fn bstr(b: bool) -> Str { if b { return lit("true"); }; return lit("false"); }
+fn line3(tag: Str, v: Str) -> i64 {
+    str_println(str_cat(str_cat(str_cat(lit("session|"), tag), lit("|")), v));
+    return 0;
+}
+fn pj(s: Str) -> JsonT {
+    match jsonm_parse(s) {
+        Some(v) => { return v; },
+        None => { return JsonT::JNull; }
+    };
+}
+fn fbits(s: Str) -> u64 {
+    match fe_parse_f64_bits(s) {
+        Some(b) => { return b; },
+        None => { return 0; }
+    };
+}
+fn push_field(fields: Vec<JsonTField>, key: Str, value: JsonT) -> Vec<JsonTField> {
+    fields.push(JsonTField { key: key, value: value });
+    return fields;
+}
+fn push_json(values: Vec<JsonT>, value: JsonT) -> Vec<JsonT> {
+    values.push(value);
+    return values;
+}
+fn default_params() -> SeCreateParams {
+    return SeCreateParams {
+        id: lit(""), has_parent: false, parent_id: lit(""),
+        has_fork: false, fork: SeFork { session_id: lit(""), boundary_type: lit(""), boundary_message_id: lit("") },
+        project_id: lit("global"), has_agent: false, agent: lit(""),
+        has_model: false, model: se_empty_model(), cost_bits: 0, tokens: se_zero_tokens(),
+        has_outcome: false, outcome: lit(""), has_title: false, title: lit(""),
+        has_location: false, location: SeLocation { directory: lit(""), has_workspace: false, workspace_id: lit("") },
+        has_subpath: false, subpath: lit(""), has_metadata: false, metadata: Vec::new(),
+        has_permissions: false, permissions: JsonT::JNull,
+        has_revert: false, revert: SeRevert { message_id: lit(""), has_part: false, part_id: lit(""), has_snapshot: false, snapshot: lit(""), has_files: false, files: Vec::new() },
+        has_created: false, time_created: 0, has_updated: false, time_updated: 0,
+        has_busy: false, time_busy: 0, has_idle: false, time_idle: 0,
+        has_viewed: false, time_viewed: 0, has_archived: false, time_archived: 0,
+    };
+}
+fn no_params() -> SeInfoParams {
+    return SeInfoParams { has_project: false, project_id: lit(""), has_directory: false, directory: lit("") };
+}
+fn cwd_s(s: &SeSession) -> Str {
+    let c: SeCwd = se_cwd(s);
+    if !c.found { return lit("-"); };
+    return str_cat(str_cat(c.absolute, lit("|")), c.environment_id);
+}
+fn public_s(s: &SeSession) -> Str {
+    let p: SePublicMetadata = se_public_metadata(s);
+    if !p.found { return lit("-"); };
+    return json_t_to_string(JsonT::JObject(p.fields));
+}
+fn idle_s(s: &SeSession) -> Str {
+    if !s.has_idle { return lit("-"); };
+    if s.time_idle > 0 { return lit("set"); };
+    return lit("zero");
+}
+fn msg_s(m: &SeMessage) -> Str {
+    let base: Str = str_cat(str_cat(se_msg_kind_name(m.kind), lit(":")), m.id);
+    if m.kind == 0 || m.kind == 2 {
+        return str_cat(str_cat(base, lit(":")), m.text);
+    };
+    if m.kind == 1 {
+        let err: Str = lit("-");
+        if m.has_error { err = m.error.type_; };
+        return str_cat(str_cat(str_cat(str_cat(str_cat(base, lit(":")), m.agent), lit(":")), err), str_cat(lit(":"), m.text));
+    };
+    if m.kind == 6 {
+        return str_cat(str_cat(base, lit(":")), m.outcome);
+    };
+    if m.kind == 5 {
+        let out: Str = str_cat(str_cat(str_cat(base, lit(":")), str_cat(str_cat(m.model.provider_id, lit("/")), m.model.id)), lit(""));
+        if m.has_previous {
+            return str_cat(out, str_cat(str_cat(lit("<-"), str_cat(m.previous.provider_id, lit("/"))), m.previous.id));
+        };
+        return out;
+    };
+    return base;
+}
+fn hist_s(s: &SeSession) -> Str {
+    let hist: Vec<SeMessage> = se_history(s);
+    let out: Str = lit("");
+    let i: i64 = 0;
+    while i < len(hist) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        out = str_cat(out, msg_s(&hist[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn assistant_tokens_msg(id: Str, a: u64, b: u64, c: u64, d: u64, e: u64) -> SeMessage {
+    let m: SeMessage = se_base_message(1, id, 0);
+    m.agent = lit("build");
+    m.has_model = true;
+    m.has_tokens = true;
+    m.tokens = SeTokensF { input: a, output: b, reasoning: c, cache_read: d, cache_write: e };
+    return m;
+}
+
+fn params_c01_0() -> SeCreateParams {
+    let p1: SeCreateParams = default_params();
+    p1.id = lit("ses_c01");
+    return p1;
+}
+fn params_c02_0() -> SeCreateParams {
+    let p2: SeCreateParams = default_params();
+    p2.id = lit("ses_c02");
+    p2.has_parent = true; p2.parent_id = lit("ses_parent");
+    p2.has_fork = true; p2.fork = SeFork { session_id: lit("ses_src"), boundary_type: lit("through"), boundary_message_id: lit("msg_9") };
+    p2.has_agent = true; p2.agent = lit("plan");
+    p2.has_model = true; p2.model = SeModelRef { id: lit("claude-x"), provider_id: lit("anthropic"), has_variant: false, variant: lit("") };
+    p2.cost_bits = fbits(lit("1.5"));
+    p2.tokens = SeTokens { input: 10, output: 20, reasoning: 3, cache_read: 4, cache_write: 5 };
+    p2.has_outcome = true; p2.outcome = lit("succeeded");
+    p2.has_title = true; p2.title = lit("Hello");
+    p2.has_location = true; p2.location = SeLocation { directory: lit("/work/dir"), has_workspace: true, workspace_id: lit("ws_1") };
+    p2.has_subpath = true; p2.subpath = lit("sub/dir");
+    p2.has_metadata = true;
+    p2.metadata = push_field(p2.metadata, lit("k1"), pj(lit("\"v1\"")));
+    p2.metadata = push_field(p2.metadata, lit("n"), pj(lit("42")));
+    p2.has_permissions = true; p2.permissions = pj(lit("{\"edit\":\"allow\"}"));
+    p2.has_revert = true;
+    p2.revert.message_id = lit("msg_7");
+    p2.revert.has_part = true; p2.revert.part_id = lit("part_1");
+    p2.revert.has_snapshot = true; p2.revert.snapshot = lit("snap1");
+    p2.revert.has_files = true;
+    p2.revert.files = push_json(p2.revert.files, JsonT::JString(lit("a.txt")));
+    p2.revert.files = push_json(p2.revert.files, JsonT::JString(lit("b.txt")));
+    p2.has_created = true; p2.time_created = 1700000000123;
+    p2.has_updated = true; p2.time_updated = 1700000000456;
+    p2.has_busy = true; p2.time_busy = 1700000000500;
+    p2.has_idle = true; p2.time_idle = 1700000000600;
+    p2.has_viewed = true; p2.time_viewed = 1700000000700;
+    p2.has_archived = true; p2.time_archived = 1700000000800;
+    return p2;
+}
+fn params_c03_0() -> SeCreateParams {
+    let p3: SeCreateParams = default_params();
+    p3.id = lit("ses_c03");
+    p3.has_subpath = true; p3.subpath = lit("");
+    p3.has_metadata = true;
+    p3.metadata = push_field(p3.metadata, lit("$opencode_experimental_cwd"), pj(lit("{\"absolute\":\"/home/u/proj\",\"environment\":{\"id\":\"env1\"}}")));
+    return p3;
+}
+fn params_c04_0() -> SeCreateParams {
+    let p4: SeCreateParams = default_params();
+    p4.id = lit("ses_c04");
+    p4.has_metadata = true;
+    p4.metadata = push_field(p4.metadata, lit("a"), pj(lit("1")));
+    p4.metadata = push_field(p4.metadata, lit("$opencode_experimental_cwd"), pj(lit("\"notobject\"")));
+    p4.metadata = push_field(p4.metadata, lit("b"), pj(lit("2")));
+    return p4;
+}
+fn params_c05_0() -> SeCreateParams {
+    let p5: SeCreateParams = default_params();
+    p5.id = lit("ses_c05");
+    p5.has_metadata = true;
+    p5.metadata = push_field(p5.metadata, lit("$opencode_experimental_cwd"), pj(lit("{\"absolute\":5,\"environment\":{\"id\":\"e\"}}")));
+    return p5;
+}
+fn params_c05_2() -> SeCreateParams {
+    let p6: SeCreateParams = default_params();
+    p6.id = lit("ses_c05");
+    p6.has_metadata = true;
+    p6.metadata = push_field(p6.metadata, lit("$opencode_experimental_cwd"), pj(lit("{\"absolute\":\"/a\",\"environment\":{\"id\":7}}")));
+    return p6;
+}
+fn params_c05_4() -> SeCreateParams {
+    let p7: SeCreateParams = default_params();
+    p7.id = lit("ses_c05");
+    p7.has_metadata = true;
+    p7.metadata = push_field(p7.metadata, lit("$opencode_experimental_cwd"), pj(lit("{\"absolute\":\"/a\"}")));
+    return p7;
+}
+fn params_f01_0() -> SeCreateParams {
+    let p8: SeCreateParams = default_params();
+    p8.id = lit("ses_f01");
+    p8.has_title = true; p8.title = lit("New session - 1970-01-01T00:00:00.000Z");
+    p8.has_created = true; p8.time_created = 0;
+    return p8;
+}
+fn params_f02_0() -> SeCreateParams {
+    let p9: SeCreateParams = default_params();
+    p9.id = lit("ses_f02");
+    p9.has_title = true; p9.title = lit("New session - 2023-11-14T22:13:20.123Z");
+    p9.has_created = true; p9.time_created = 1700000000123;
+    return p9;
+}
+fn params_f03_0() -> SeCreateParams {
+    let p10: SeCreateParams = default_params();
+    p10.id = lit("ses_f03");
+    p10.has_title = true; p10.title = lit("New session - 2023-11-14T22:13:20.124Z");
+    p10.has_created = true; p10.time_created = 1700000000123;
+    return p10;
+}
+fn params_f04_0() -> SeCreateParams {
+    let p11: SeCreateParams = default_params();
+    p11.id = lit("ses_f04");
+    p11.has_title = true; p11.title = lit("New session - 2023-11-14T22:13:20.123Z extra");
+    p11.has_created = true; p11.time_created = 1700000000123;
+    return p11;
+}
+fn params_f05_0() -> SeCreateParams {
+    let p12: SeCreateParams = default_params();
+    p12.id = lit("ses_f05");
+    p12.has_title = true; p12.title = lit("New session - 2000-02-29T00:00:00.000Z");
+    p12.has_created = true; p12.time_created = 951782400000;
+    return p12;
+}
+fn params_f06_0() -> SeCreateParams {
+    let p13: SeCreateParams = default_params();
+    p13.id = lit("ses_f06");
+    p13.has_title = true; p13.title = lit("New session - 1969-12-31T23:59:59.999Z");
+    p13.has_created = true; p13.time_created = -1;
+    return p13;
+}
+fn params_f07_0() -> SeCreateParams {
+    let p14: SeCreateParams = default_params();
+    p14.id = lit("ses_f07");
+    p14.has_title = true; p14.title = lit("New session - 1969-12-30T23:59:59.999Z");
+    p14.has_created = true; p14.time_created = -86400001;
+    return p14;
+}
+fn params_f08_0() -> SeCreateParams {
+    let p15: SeCreateParams = default_params();
+    p15.id = lit("ses_f08");
+    p15.has_title = true; p15.title = lit("New session - 2100-01-01T00:00:00.000Z");
+    p15.has_created = true; p15.time_created = 4102444800000;
+    return p15;
+}
+fn params_f09_0() -> SeCreateParams {
+    let p16: SeCreateParams = default_params();
+    p16.id = lit("ses_f09");
+    p16.has_created = true; p16.time_created = 1700000000123;
+    return p16;
+}
+fn params_m01_0() -> SeCreateParams {
+    let p17: SeCreateParams = default_params();
+    p17.id = lit("ses_m01");
+    return p17;
+}
+fn params_m02_0() -> SeCreateParams {
+    let p18: SeCreateParams = default_params();
+    p18.id = lit("ses_m02");
+    return p18;
+}
+fn params_m03_0() -> SeCreateParams {
+    let p19: SeCreateParams = default_params();
+    p19.id = lit("ses_m03");
+    p19.has_agent = true; p19.agent = lit("coder");
+    p19.has_model = true; p19.model = SeModelRef { id: lit("gpt-y"), provider_id: lit("openai"), has_variant: true, variant: lit("high") };
+    return p19;
+}
+fn params_s01_0() -> SeCreateParams {
+    let p20: SeCreateParams = default_params();
+    p20.id = lit("ses_s01");
+    return p20;
+}
+fn params_s02_0() -> SeCreateParams {
+    let p21: SeCreateParams = default_params();
+    p21.id = lit("ses_s02");
+    p21.has_model = true; p21.model = SeModelRef { id: lit("m"), provider_id: lit("p"), has_variant: false, variant: lit("") };
+    return p21;
+}
+fn params_t01_0() -> SeCreateParams {
+    let p22: SeCreateParams = default_params();
+    p22.id = lit("ses_t01");
+    p22.tokens = SeTokens { input: 1, output: 2, reasoning: 3, cache_read: 4, cache_write: 5 };
+    return p22;
+}
+fn params_t02_0() -> SeCreateParams {
+    let p23: SeCreateParams = default_params();
+    p23.id = lit("ses_t02");
+    p23.tokens = SeTokens { input: 7, output: 8, reasoning: 9, cache_read: 10, cache_write: 11 };
+    return p23;
+}
+fn params_t03_0() -> SeCreateParams {
+    let p24: SeCreateParams = default_params();
+    p24.id = lit("ses_t03");
+    return p24;
+}
+fn params_e01_0() -> SeCreateParams {
+    let p25: SeCreateParams = default_params();
+    p25.id = lit("ses_e01");
+    return p25;
+}
+fn params_e02_0() -> SeCreateParams {
+    let p26: SeCreateParams = default_params();
+    p26.id = lit("ses_e02");
+    return p26;
+}
+fn params_e03_0() -> SeCreateParams {
+    let p27: SeCreateParams = default_params();
+    p27.id = lit("ses_e03");
+    return p27;
+}
+fn params_e04_0() -> SeCreateParams {
+    let p28: SeCreateParams = default_params();
+    p28.id = lit("ses_e04");
+    return p28;
+}
+fn params_e05_0() -> SeCreateParams {
+    let p29: SeCreateParams = default_params();
+    p29.id = lit("ses_e05");
+    p29.has_agent = true; p29.agent = lit("plan");
+    p29.has_model = true; p29.model = SeModelRef { id: lit("m"), provider_id: lit("p"), has_variant: true, variant: lit("v1") };
+    p29.has_idle = true; p29.time_idle = 9999999999999;
+    return p29;
+}
+fn params_e06_0() -> SeCreateParams {
+    let p30: SeCreateParams = default_params();
+    p30.id = lit("ses_e06");
+    return p30;
+}
+fn params_k01_0() -> SeCreateParams {
+    let p31: SeCreateParams = default_params();
+    p31.id = lit("ses_k01");
+    p31.cost_bits = fbits(lit("0.0"));
+    return p31;
+}
+fn params_k02_0() -> SeCreateParams {
+    let p32: SeCreateParams = default_params();
+    p32.id = lit("ses_k02");
+    p32.cost_bits = fbits(lit("-0.0"));
+    return p32;
+}
+fn params_k03_0() -> SeCreateParams {
+    let p33: SeCreateParams = default_params();
+    p33.id = lit("ses_k03");
+    p33.cost_bits = fbits(lit("0.1"));
+    return p33;
+}
+fn params_k04_0() -> SeCreateParams {
+    let p34: SeCreateParams = default_params();
+    p34.id = lit("ses_k04");
+    p34.cost_bits = fbits(lit("123456789.25"));
+    return p34;
+}
+fn params_k05_0() -> SeCreateParams {
+    let p35: SeCreateParams = default_params();
+    p35.id = lit("ses_k05");
+    p35.cost_bits = fbits(lit("1e20"));
+    return p35;
+}
+fn params_k06_0() -> SeCreateParams {
+    let p36: SeCreateParams = default_params();
+    p36.id = lit("ses_k06");
+    p36.cost_bits = fbits(lit("2.5"));
+    return p36;
+}
+fn params_k07_0() -> SeCreateParams {
+    let p37: SeCreateParams = default_params();
+    p37.id = lit("ses_k07");
+    p37.cost_bits = fbits(lit("1e-5"));
+    return p37;
+}
+fn params_k08_0() -> SeCreateParams {
+    let p38: SeCreateParams = default_params();
+    p38.id = lit("ses_k08");
+    p38.cost_bits = fbits(lit("9007199254740992.0"));
+    return p38;
+}
+fn params_k09_0() -> SeCreateParams {
+    let p39: SeCreateParams = default_params();
+    p39.id = lit("ses_k09");
+    p39.cost_bits = fbits(lit("123.456e7"));
+    return p39;
+}
+fn params_k10_0() -> SeCreateParams {
+    let p40: SeCreateParams = default_params();
+    p40.id = lit("ses_k10");
+    p40.cost_bits = fbits(lit("0.000123456"));
+    return p40;
+}
+fn scen_c01_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_c01_0());
+    line3(lit("create"), lit("c01"));
+    return s;
+}
+fn scen_c01_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np1: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np1)));
+    return s;
+}
+fn scen_c01_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("cwd"), cwd_s(&s));
+    return s;
+}
+fn scen_c01_3(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("public"), public_s(&s));
+    return s;
+}
+fn scen_c01_4(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("fallback"), bstr(se_is_exact_root_fallback(&s)));
+    return s;
+}
+fn scen_c01_5(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_c01_6(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("count"), fe_i64_s(se_count(&s)));
+    return 0;
+}
+fn scen_c01() -> i64 {
+    let st0: SeSession = scen_c01_0();
+    let st1: SeSession = scen_c01_1(st0);
+    let st2: SeSession = scen_c01_2(st1);
+    let st3: SeSession = scen_c01_3(st2);
+    let st4: SeSession = scen_c01_4(st3);
+    let st5: SeSession = scen_c01_5(st4);
+    return scen_c01_6(st5);
+}
+fn scen_c02_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_c02_0());
+    line3(lit("create"), lit("c02"));
+    return s;
+}
+fn scen_c02_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np7: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np7)));
+    return s;
+}
+fn scen_c02_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let ip8: SeInfoParams = SeInfoParams { has_project: true, project_id: lit("proj_x"), has_directory: true, directory: lit("/other") }; line3(lit("info2"), json_t_to_string(se_info_json(&s, &ip8)));
+    return s;
+}
+fn scen_c02_3(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("cwd"), cwd_s(&s));
+    return s;
+}
+fn scen_c02_4(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("public"), public_s(&s));
+    return s;
+}
+fn scen_c02_5(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("fallback"), bstr(se_is_exact_root_fallback(&s)));
+    return 0;
+}
+fn scen_c02() -> i64 {
+    let st0: SeSession = scen_c02_0();
+    let st1: SeSession = scen_c02_1(st0);
+    let st2: SeSession = scen_c02_2(st1);
+    let st3: SeSession = scen_c02_3(st2);
+    let st4: SeSession = scen_c02_4(st3);
+    return scen_c02_5(st4);
+}
+fn scen_c03_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_c03_0());
+    line3(lit("create"), lit("c03"));
+    return s;
+}
+fn scen_c03_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np12: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np12)));
+    return s;
+}
+fn scen_c03_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("cwd"), cwd_s(&s));
+    return s;
+}
+fn scen_c03_3(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("public"), public_s(&s));
+    return s;
+}
+fn scen_c03_4(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_set_cwd(s, true, lit("/tmp/x"), lit("env2"));
+    return s;
+}
+fn scen_c03_5(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("cwd"), cwd_s(&s));
+    return s;
+}
+fn scen_c03_6(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np17: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np17)));
+    return s;
+}
+fn scen_c03_7(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_set_cwd(s, false, lit(""), lit(""));
+    return s;
+}
+fn scen_c03_8(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("cwd"), cwd_s(&s));
+    return s;
+}
+fn scen_c03_9(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np20: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np20)));
+    return 0;
+}
+fn scen_c03() -> i64 {
+    let st0: SeSession = scen_c03_0();
+    let st1: SeSession = scen_c03_1(st0);
+    let st2: SeSession = scen_c03_2(st1);
+    let st3: SeSession = scen_c03_3(st2);
+    let st4: SeSession = scen_c03_4(st3);
+    let st5: SeSession = scen_c03_5(st4);
+    let st6: SeSession = scen_c03_6(st5);
+    let st7: SeSession = scen_c03_7(st6);
+    let st8: SeSession = scen_c03_8(st7);
+    return scen_c03_9(st8);
+}
+fn scen_c04_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_c04_0());
+    line3(lit("create"), lit("c04"));
+    return s;
+}
+fn scen_c04_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("cwd"), cwd_s(&s));
+    return s;
+}
+fn scen_c04_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("public"), public_s(&s));
+    return s;
+}
+fn scen_c04_3(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np23: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np23)));
+    return s;
+}
+fn scen_c04_4(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_set_cwd(s, true, lit("/p"), lit("e"));
+    return s;
+}
+fn scen_c04_5(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("cwd"), cwd_s(&s));
+    return s;
+}
+fn scen_c04_6(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("public"), public_s(&s));
+    return s;
+}
+fn scen_c04_7(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np27: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np27)));
+    return 0;
+}
+fn scen_c04() -> i64 {
+    let st0: SeSession = scen_c04_0();
+    let st1: SeSession = scen_c04_1(st0);
+    let st2: SeSession = scen_c04_2(st1);
+    let st3: SeSession = scen_c04_3(st2);
+    let st4: SeSession = scen_c04_4(st3);
+    let st5: SeSession = scen_c04_5(st4);
+    let st6: SeSession = scen_c04_6(st5);
+    return scen_c04_7(st6);
+}
+fn scen_c05_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_c05_0());
+    line3(lit("create"), lit("c05"));
+    return s;
+}
+fn scen_c05_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("cwd"), cwd_s(&s));
+    return s;
+}
+fn scen_c05_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_create(&host, params_c05_2());
+    line3(lit("create"), lit("c05"));
+    return s;
+}
+fn scen_c05_3(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("cwd"), cwd_s(&s));
+    return s;
+}
+fn scen_c05_4(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_create(&host, params_c05_4());
+    line3(lit("create"), lit("c05"));
+    return s;
+}
+fn scen_c05_5(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("cwd"), cwd_s(&s));
+    return 0;
+}
+fn scen_c05() -> i64 {
+    let st0: SeSession = scen_c05_0();
+    let st1: SeSession = scen_c05_1(st0);
+    let st2: SeSession = scen_c05_2(st1);
+    let st3: SeSession = scen_c05_3(st2);
+    let st4: SeSession = scen_c05_4(st3);
+    return scen_c05_5(st4);
+}
+fn scen_f01_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_f01_0());
+    line3(lit("create"), lit("f01"));
+    return s;
+}
+fn scen_f01_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("fallback"), bstr(se_is_exact_root_fallback(&s)));
+    return 0;
+}
+fn scen_f01() -> i64 {
+    let st0: SeSession = scen_f01_0();
+    return scen_f01_1(st0);
+}
+fn scen_f02_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_f02_0());
+    line3(lit("create"), lit("f02"));
+    return s;
+}
+fn scen_f02_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("fallback"), bstr(se_is_exact_root_fallback(&s)));
+    return 0;
+}
+fn scen_f02() -> i64 {
+    let st0: SeSession = scen_f02_0();
+    return scen_f02_1(st0);
+}
+fn scen_f03_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_f03_0());
+    line3(lit("create"), lit("f03"));
+    return s;
+}
+fn scen_f03_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("fallback"), bstr(se_is_exact_root_fallback(&s)));
+    return 0;
+}
+fn scen_f03() -> i64 {
+    let st0: SeSession = scen_f03_0();
+    return scen_f03_1(st0);
+}
+fn scen_f04_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_f04_0());
+    line3(lit("create"), lit("f04"));
+    return s;
+}
+fn scen_f04_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("fallback"), bstr(se_is_exact_root_fallback(&s)));
+    return 0;
+}
+fn scen_f04() -> i64 {
+    let st0: SeSession = scen_f04_0();
+    return scen_f04_1(st0);
+}
+fn scen_f05_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_f05_0());
+    line3(lit("create"), lit("f05"));
+    return s;
+}
+fn scen_f05_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("fallback"), bstr(se_is_exact_root_fallback(&s)));
+    return 0;
+}
+fn scen_f05() -> i64 {
+    let st0: SeSession = scen_f05_0();
+    return scen_f05_1(st0);
+}
+fn scen_f06_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_f06_0());
+    line3(lit("create"), lit("f06"));
+    return s;
+}
+fn scen_f06_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("fallback"), bstr(se_is_exact_root_fallback(&s)));
+    return 0;
+}
+fn scen_f06() -> i64 {
+    let st0: SeSession = scen_f06_0();
+    return scen_f06_1(st0);
+}
+fn scen_f07_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_f07_0());
+    line3(lit("create"), lit("f07"));
+    return s;
+}
+fn scen_f07_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("fallback"), bstr(se_is_exact_root_fallback(&s)));
+    return 0;
+}
+fn scen_f07() -> i64 {
+    let st0: SeSession = scen_f07_0();
+    return scen_f07_1(st0);
+}
+fn scen_f08_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_f08_0());
+    line3(lit("create"), lit("f08"));
+    return s;
+}
+fn scen_f08_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("fallback"), bstr(se_is_exact_root_fallback(&s)));
+    return 0;
+}
+fn scen_f08() -> i64 {
+    let st0: SeSession = scen_f08_0();
+    return scen_f08_1(st0);
+}
+fn scen_f09_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_f09_0());
+    line3(lit("create"), lit("f09"));
+    return s;
+}
+fn scen_f09_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("fallback"), bstr(se_is_exact_root_fallback(&s)));
+    return 0;
+}
+fn scen_f09() -> i64 {
+    let st0: SeSession = scen_f09_0();
+    return scen_f09_1(st0);
+}
+fn scen_m01_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_m01_0());
+    line3(lit("create"), lit("m01"));
+    return s;
+}
+fn scen_m01_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_add_message(NOW, s, se_msg_user(lit("m1"), 1000, lit("hello")));
+    return s;
+}
+fn scen_m01_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_add_message(NOW, s, se_msg_user(lit("m2"), 2000, lit("world")));
+    return s;
+}
+fn scen_m01_3(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_m01_4(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("count"), fe_i64_s(se_count(&s)));
+    return s;
+}
+fn scen_m01_5(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_add_message(NOW, s, se_msg_user(lit("m1"), 3000, lit("hello again")));
+    return s;
+}
+fn scen_m01_6(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_m01_7(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("count"), fe_i64_s(se_count(&s)));
+    return s;
+}
+fn scen_m01_8(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_replace_message(NOW, s, se_msg_user(lit("m2"), 4000, lit("WORLD")));
+    return s;
+}
+fn scen_m01_9(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_m01_10(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_replace_message(NOW, s, se_msg_user(lit("mX"), 5000, lit("ghost")));
+    return s;
+}
+fn scen_m01_11(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_m01_12(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("count"), fe_i64_s(se_count(&s)));
+    return s;
+}
+fn scen_m01_13(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_clear(NOW, s);
+    return s;
+}
+fn scen_m01_14(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_m01_15(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("count"), fe_i64_s(se_count(&s)));
+    return 0;
+}
+fn scen_m01() -> i64 {
+    let st0: SeSession = scen_m01_0();
+    let st1: SeSession = scen_m01_1(st0);
+    let st2: SeSession = scen_m01_2(st1);
+    let st3: SeSession = scen_m01_3(st2);
+    let st4: SeSession = scen_m01_4(st3);
+    let st5: SeSession = scen_m01_5(st4);
+    let st6: SeSession = scen_m01_6(st5);
+    let st7: SeSession = scen_m01_7(st6);
+    let st8: SeSession = scen_m01_8(st7);
+    let st9: SeSession = scen_m01_9(st8);
+    let st10: SeSession = scen_m01_10(st9);
+    let st11: SeSession = scen_m01_11(st10);
+    let st12: SeSession = scen_m01_12(st11);
+    let st13: SeSession = scen_m01_13(st12);
+    let st14: SeSession = scen_m01_14(st13);
+    return scen_m01_15(st14);
+}
+fn scen_m02_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_m02_0());
+    line3(lit("create"), lit("m02"));
+    return s;
+}
+fn scen_m02_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_add_system(NOW, s, lit("sys prompt"));
+    return s;
+}
+fn scen_m02_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_add_assistant(NOW, s, false, lit(""), false, se_empty_model(), lit("answer"));
+    return s;
+}
+fn scen_m02_3(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_add_message(NOW, s, se_msg_user(lit("u1"), 100, lit("q")));
+    return s;
+}
+fn scen_m02_4(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_m02_5(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np59: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np59)));
+    return 0;
+}
+fn scen_m02() -> i64 {
+    let st0: SeSession = scen_m02_0();
+    let st1: SeSession = scen_m02_1(st0);
+    let st2: SeSession = scen_m02_2(st1);
+    let st3: SeSession = scen_m02_3(st2);
+    let st4: SeSession = scen_m02_4(st3);
+    return scen_m02_5(st4);
+}
+fn scen_m03_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_m03_0());
+    line3(lit("create"), lit("m03"));
+    return s;
+}
+fn scen_m03_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_add_assistant(NOW, s, false, lit(""), false, se_empty_model(), lit("hi"));
+    return s;
+}
+fn scen_m03_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_m03_3(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np62: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np62)));
+    return 0;
+}
+fn scen_m03() -> i64 {
+    let st0: SeSession = scen_m03_0();
+    let st1: SeSession = scen_m03_1(st0);
+    let st2: SeSession = scen_m03_2(st1);
+    return scen_m03_3(st2);
+}
+fn scen_s01_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_s01_0());
+    line3(lit("create"), lit("s01"));
+    return s;
+}
+fn scen_s01_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let m63: SeModelRef = SeModelRef { id: lit("claude-x"), provider_id: lit("anthropic"), has_variant: false, variant: lit("") }; let ch63: bool = !se_switch_unchanged(&s, &m63); s = se_switch_model(NOW, s, m63); line3(lit("switch"), bstr(ch63));
+    return s;
+}
+fn scen_s01_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_s01_3(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np65: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np65)));
+    return s;
+}
+fn scen_s01_4(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let m66: SeModelRef = SeModelRef { id: lit("claude-x"), provider_id: lit("anthropic"), has_variant: true, variant: lit("default") }; let ch66: bool = !se_switch_unchanged(&s, &m66); s = se_switch_model(NOW, s, m66); line3(lit("switch"), bstr(ch66));
+    return s;
+}
+fn scen_s01_5(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_s01_6(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let m68: SeModelRef = SeModelRef { id: lit("claude-x"), provider_id: lit("anthropic"), has_variant: true, variant: lit("fast") }; let ch68: bool = !se_switch_unchanged(&s, &m68); s = se_switch_model(NOW, s, m68); line3(lit("switch"), bstr(ch68));
+    return s;
+}
+fn scen_s01_7(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_s01_8(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np70: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np70)));
+    return s;
+}
+fn scen_s01_9(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let m71: SeModelRef = SeModelRef { id: lit("gpt-y"), provider_id: lit("openai"), has_variant: false, variant: lit("") }; let ch71: bool = !se_switch_unchanged(&s, &m71); s = se_switch_model(NOW, s, m71); line3(lit("switch"), bstr(ch71));
+    return s;
+}
+fn scen_s01_10(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_s01_11(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np73: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np73)));
+    return 0;
+}
+fn scen_s01() -> i64 {
+    let st0: SeSession = scen_s01_0();
+    let st1: SeSession = scen_s01_1(st0);
+    let st2: SeSession = scen_s01_2(st1);
+    let st3: SeSession = scen_s01_3(st2);
+    let st4: SeSession = scen_s01_4(st3);
+    let st5: SeSession = scen_s01_5(st4);
+    let st6: SeSession = scen_s01_6(st5);
+    let st7: SeSession = scen_s01_7(st6);
+    let st8: SeSession = scen_s01_8(st7);
+    let st9: SeSession = scen_s01_9(st8);
+    let st10: SeSession = scen_s01_10(st9);
+    return scen_s01_11(st10);
+}
+fn scen_s02_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_s02_0());
+    line3(lit("create"), lit("s02"));
+    return s;
+}
+fn scen_s02_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let m74: SeModelRef = SeModelRef { id: lit("m"), provider_id: lit("p"), has_variant: true, variant: lit("default") }; let ch74: bool = !se_switch_unchanged(&s, &m74); s = se_switch_model(NOW, s, m74); line3(lit("switch"), bstr(ch74));
+    return s;
+}
+fn scen_s02_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_s02_3(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let m76: SeModelRef = SeModelRef { id: lit("m2"), provider_id: lit("p"), has_variant: false, variant: lit("") }; let ch76: bool = !se_switch_unchanged(&s, &m76); s = se_switch_model(NOW, s, m76); line3(lit("switch"), bstr(ch76));
+    return s;
+}
+fn scen_s02_4(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_s02_5(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np78: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np78)));
+    return 0;
+}
+fn scen_s02() -> i64 {
+    let st0: SeSession = scen_s02_0();
+    let st1: SeSession = scen_s02_1(st0);
+    let st2: SeSession = scen_s02_2(st1);
+    let st3: SeSession = scen_s02_3(st2);
+    let st4: SeSession = scen_s02_4(st3);
+    return scen_s02_5(st4);
+}
+fn scen_t01_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_t01_0());
+    line3(lit("create"), lit("t01"));
+    return s;
+}
+fn scen_t01_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_add_message(NOW, s, assistant_tokens_msg(lit("a1"), fbits(lit("10.9")), fbits(lit("20.1")), fbits(lit("3.5")), fbits(lit("4.9")), fbits(lit("5.0"))));
+    return s;
+}
+fn scen_t01_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_add_message(NOW, s, assistant_tokens_msg(lit("a2"), fbits(lit("1.5")), fbits(lit("2.5")), fbits(lit("0.5")), fbits(lit("100.25")), fbits(lit("7.75"))));
+    return s;
+}
+fn scen_t01_3(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np81: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np81)));
+    return 0;
+}
+fn scen_t01() -> i64 {
+    let st0: SeSession = scen_t01_0();
+    let st1: SeSession = scen_t01_1(st0);
+    let st2: SeSession = scen_t01_2(st1);
+    return scen_t01_3(st2);
+}
+fn scen_t02_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_t02_0());
+    line3(lit("create"), lit("t02"));
+    return s;
+}
+fn scen_t02_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_add_message(NOW, s, assistant_tokens_msg(lit("a1"), fbits(lit("0.0")), fbits(lit("0.0")), fbits(lit("0.0")), fbits(lit("0.0")), fbits(lit("0.0"))));
+    return s;
+}
+fn scen_t02_2(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np83: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np83)));
+    return 0;
+}
+fn scen_t02() -> i64 {
+    let st0: SeSession = scen_t02_0();
+    let st1: SeSession = scen_t02_1(st0);
+    return scen_t02_2(st1);
+}
+fn scen_t03_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_t03_0());
+    line3(lit("create"), lit("t03"));
+    return s;
+}
+fn scen_t03_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_add_message(NOW, s, assistant_tokens_msg(lit("a1"), fbits(lit("1e20")), fbits(lit("4611686018427387904.0")), fbits(lit("-3.7")), fbits(lit("9007199254740992.0")), fbits(lit("5e-324"))));
+    return s;
+}
+fn scen_t03_2(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np85: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np85)));
+    return 0;
+}
+fn scen_t03() -> i64 {
+    let st0: SeSession = scen_t03_0();
+    let st1: SeSession = scen_t03_1(st0);
+    return scen_t03_2(st1);
+}
+fn scen_e01_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_e01_0());
+    line3(lit("create"), lit("e01"));
+    return s;
+}
+fn scen_e01_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_record_turn_failure(NOW, s, SeFailureParams { has_agent: false, agent: lit(""), has_model: false, model: se_empty_model(), has_error: false, error: se_empty_error(), message: lit("boom happened") });
+    return s;
+}
+fn scen_e01_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_e01_3(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np88: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np88)));
+    return s;
+}
+fn scen_e01_4(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("idle"), idle_s(&s));
+    return 0;
+}
+fn scen_e01() -> i64 {
+    let st0: SeSession = scen_e01_0();
+    let st1: SeSession = scen_e01_1(st0);
+    let st2: SeSession = scen_e01_2(st1);
+    let st3: SeSession = scen_e01_3(st2);
+    return scen_e01_4(st3);
+}
+fn scen_e02_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_e02_0());
+    line3(lit("create"), lit("e02"));
+    return s;
+}
+fn scen_e02_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_record_turn_failure(NOW, s, SeFailureParams { has_agent: false, agent: lit(""), has_model: false, model: se_empty_model(), has_error: false, error: se_empty_error(), message: lit("FreeUsageLimitError: slow down") });
+    return s;
+}
+fn scen_e02_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_e02_3(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np92: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np92)));
+    return 0;
+}
+fn scen_e02() -> i64 {
+    let st0: SeSession = scen_e02_0();
+    let st1: SeSession = scen_e02_1(st0);
+    let st2: SeSession = scen_e02_2(st1);
+    return scen_e02_3(st2);
+}
+fn scen_e03_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_e03_0());
+    line3(lit("create"), lit("e03"));
+    return s;
+}
+fn scen_e03_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_record_turn_failure(NOW, s, SeFailureParams { has_agent: false, agent: lit(""), has_model: false, model: se_empty_model(), has_error: false, error: se_empty_error(), message: lit("Free usage limit reached for today") });
+    return s;
+}
+fn scen_e03_2(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return 0;
+}
+fn scen_e03() -> i64 {
+    let st0: SeSession = scen_e03_0();
+    let st1: SeSession = scen_e03_1(st0);
+    return scen_e03_2(st1);
+}
+fn scen_e04_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_e04_0());
+    line3(lit("create"), lit("e04"));
+    return s;
+}
+fn scen_e04_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_record_turn_failure(NOW, s, SeFailureParams { has_agent: false, agent: lit(""), has_model: false, model: se_empty_model(), has_error: true, error: SeError { type_: lit("aborted"), message: lit("user stopped"), has_status: false, status: 0, has_retry: false, retry_after_ms: 0 }, message: lit("user stopped") });
+    return s;
+}
+fn scen_e04_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_e04_3(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np97: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np97)));
+    return s;
+}
+fn scen_e04_4(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("idle"), idle_s(&s));
+    return 0;
+}
+fn scen_e04() -> i64 {
+    let st0: SeSession = scen_e04_0();
+    let st1: SeSession = scen_e04_1(st0);
+    let st2: SeSession = scen_e04_2(st1);
+    let st3: SeSession = scen_e04_3(st2);
+    return scen_e04_4(st3);
+}
+fn scen_e05_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_e05_0());
+    line3(lit("create"), lit("e05"));
+    return s;
+}
+fn scen_e05_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_record_turn_failure(NOW, s, SeFailureParams { has_agent: false, agent: lit(""), has_model: false, model: se_empty_model(), has_error: false, error: se_empty_error(), message: lit("x") });
+    return s;
+}
+fn scen_e05_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_e05_3(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np101: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np101)));
+    return s;
+}
+fn scen_e05_4(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("idle"), idle_s(&s));
+    return 0;
+}
+fn scen_e05() -> i64 {
+    let st0: SeSession = scen_e05_0();
+    let st1: SeSession = scen_e05_1(st0);
+    let st2: SeSession = scen_e05_2(st1);
+    let st3: SeSession = scen_e05_3(st2);
+    return scen_e05_4(st3);
+}
+fn scen_e06_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_e06_0());
+    line3(lit("create"), lit("e06"));
+    return s;
+}
+fn scen_e06_1(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_record_turn_failure(NOW, s, SeFailureParams { has_agent: false, agent: lit(""), has_model: false, model: se_empty_model(), has_error: false, error: se_empty_error(), message: lit("first") });
+    return s;
+}
+fn scen_e06_2(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    s = se_record_turn_failure(NOW, s, SeFailureParams { has_agent: false, agent: lit(""), has_model: false, model: se_empty_model(), has_error: false, error: se_empty_error(), message: lit("second") });
+    return s;
+}
+fn scen_e06_3(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("history"), hist_s(&s));
+    return s;
+}
+fn scen_e06_4(s: SeSession) -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    line3(lit("idle"), idle_s(&s));
+    return s;
+}
+fn scen_e06_5(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np107: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np107)));
+    return 0;
+}
+fn scen_e06() -> i64 {
+    let st0: SeSession = scen_e06_0();
+    let st1: SeSession = scen_e06_1(st0);
+    let st2: SeSession = scen_e06_2(st1);
+    let st3: SeSession = scen_e06_3(st2);
+    let st4: SeSession = scen_e06_4(st3);
+    return scen_e06_5(st4);
+}
+fn scen_k01_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_k01_0());
+    line3(lit("create"), lit("k01"));
+    return s;
+}
+fn scen_k01_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np108: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np108)));
+    return 0;
+}
+fn scen_k01() -> i64 {
+    let st0: SeSession = scen_k01_0();
+    return scen_k01_1(st0);
+}
+fn scen_k02_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_k02_0());
+    line3(lit("create"), lit("k02"));
+    return s;
+}
+fn scen_k02_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np109: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np109)));
+    return 0;
+}
+fn scen_k02() -> i64 {
+    let st0: SeSession = scen_k02_0();
+    return scen_k02_1(st0);
+}
+fn scen_k03_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_k03_0());
+    line3(lit("create"), lit("k03"));
+    return s;
+}
+fn scen_k03_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np110: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np110)));
+    return 0;
+}
+fn scen_k03() -> i64 {
+    let st0: SeSession = scen_k03_0();
+    return scen_k03_1(st0);
+}
+fn scen_k04_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_k04_0());
+    line3(lit("create"), lit("k04"));
+    return s;
+}
+fn scen_k04_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np111: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np111)));
+    return 0;
+}
+fn scen_k04() -> i64 {
+    let st0: SeSession = scen_k04_0();
+    return scen_k04_1(st0);
+}
+fn scen_k05_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_k05_0());
+    line3(lit("create"), lit("k05"));
+    return s;
+}
+fn scen_k05_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np112: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np112)));
+    return 0;
+}
+fn scen_k05() -> i64 {
+    let st0: SeSession = scen_k05_0();
+    return scen_k05_1(st0);
+}
+fn scen_k06_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_k06_0());
+    line3(lit("create"), lit("k06"));
+    return s;
+}
+fn scen_k06_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np113: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np113)));
+    return 0;
+}
+fn scen_k06() -> i64 {
+    let st0: SeSession = scen_k06_0();
+    return scen_k06_1(st0);
+}
+fn scen_k07_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_k07_0());
+    line3(lit("create"), lit("k07"));
+    return s;
+}
+fn scen_k07_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np114: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np114)));
+    return 0;
+}
+fn scen_k07() -> i64 {
+    let st0: SeSession = scen_k07_0();
+    return scen_k07_1(st0);
+}
+fn scen_k08_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_k08_0());
+    line3(lit("create"), lit("k08"));
+    return s;
+}
+fn scen_k08_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np115: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np115)));
+    return 0;
+}
+fn scen_k08() -> i64 {
+    let st0: SeSession = scen_k08_0();
+    return scen_k08_1(st0);
+}
+fn scen_k09_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_k09_0());
+    line3(lit("create"), lit("k09"));
+    return s;
+}
+fn scen_k09_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np116: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np116)));
+    return 0;
+}
+fn scen_k09() -> i64 {
+    let st0: SeSession = scen_k09_0();
+    return scen_k09_1(st0);
+}
+fn scen_k10_0() -> SeSession {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let s: SeSession = se_create(&host, default_params());
+    s = se_create(&host, params_k10_0());
+    line3(lit("create"), lit("k10"));
+    return s;
+}
+fn scen_k10_1(s: SeSession) -> i64 {
+    let host: SeHost = SeHost { now: NOW, cwd: lit("/host/cwd") };
+    let np117: SeInfoParams = no_params(); line3(lit("info"), json_t_to_string(se_info_json(&s, &np117)));
+    return 0;
+}
+fn scen_k10() -> i64 {
+    let st0: SeSession = scen_k10_0();
+    return scen_k10_1(st0);
+}
+fn main() -> i64 {
+    scen_c01();
+    scen_c02();
+    scen_c03();
+    scen_c04();
+    scen_c05();
+    scen_f01();
+    scen_f02();
+    scen_f03();
+    scen_f04();
+    scen_f05();
+    scen_f06();
+    scen_f07();
+    scen_f08();
+    scen_f09();
+    scen_m01();
+    scen_m02();
+    scen_m03();
+    scen_s01();
+    scen_s02();
+    scen_t01();
+    scen_t02();
+    scen_t03();
+    scen_e01();
+    scen_e02();
+    scen_e03();
+    scen_e04();
+    scen_e05();
+    scen_e06();
+    scen_k01();
+    scen_k02();
+    scen_k03();
+    scen_k04();
+    scen_k05();
+    scen_k06();
+    scen_k07();
+    scen_k08();
+    scen_k09();
+    scen_k10();
+    return 0;
+}

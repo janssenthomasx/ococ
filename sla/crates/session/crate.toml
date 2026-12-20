@@ -1,0 +1,4 @@
+name = "session"
+deps = ["str_util", "json", "form_elicitation", "shell_result"]
+entry = "src/session.sla"
+oracle = "lib/session.ml (+ lib/json.ml, lib/message.ml)"
