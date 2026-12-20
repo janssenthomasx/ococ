@@ -1,0 +1,4 @@
+name = "mcp_remote"
+deps = ["str_util", "json", "form_elicitation", "credential", "auth_login", "stream"]
+entry = "src/mcp_remote.sla"
+oracle = "lib/mcp_remote.ml"
