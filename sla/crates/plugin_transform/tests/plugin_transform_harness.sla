@@ -1,0 +1,1954 @@
+@import "../src/plugin_transform.sla";
+
+// Differential harness for plugin_transform. Every line is
+// tag|payload; JSON payloads print through json_t_to_string,
+// raised outcomes as tag|RAISED|<Printexc text>.
+
+fn l(s: string) -> Str { return str_from_string(s); }
+fn n_str(n: i64) -> Str { return str_from_string(format("{}", n)); }
+fn b_str(b: bool) -> Str { if b { return l("true"); }; return l("false"); }
+
+fn esc(s: Str) -> Str {
+    let clean: bool = true;
+    let ci: i64 = 0;
+    while ci < (s.len as i64) {
+        let c: i64 = str_byte(s, ci as u64);
+        if c < 32 || c >= 127 || c == 92 { clean = false; };
+        ci = ci + 1;
+    }
+    if clean { return s; };
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < (s.len as i64) {
+        let c: i64 = str_byte(s, i as u64);
+        if c == 10 { out.push(92 as u8); out.push(110 as u8); }
+        else if c == 13 { out.push(92 as u8); out.push(114 as u8); }
+        else if c == 9 { out.push(92 as u8); out.push(116 as u8); }
+        else if c == 92 { out.push(92 as u8); out.push(92 as u8); }
+        else if c >= 32 && c < 127 { out.push(c as u8); }
+        else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            let hi: i64 = c / 16;
+            let lo: i64 = c % 16;
+            out.push((if hi < 10 { 48 + hi } else { 87 + hi }) as u8);
+            out.push((if lo < 10 { 48 + lo } else { 87 + lo }) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn out_line(s: Str) { str_println(s); }
+fn out2(tag: Str, payload: Str) { out_line(str_cat(str_cat(tag, l("|")), payload)); }
+fn out3(tag: Str, mid: Str, payload: Str) { out_line(str_cat(str_cat(str_cat(str_cat(tag, l("|")), mid), l("|")), payload)); }
+
+fn js(v: &JsonT) -> Str { return json_t_to_string(json_t_clone(v)); }
+
+fn show_json(tag: Str, v: &JsonT) { out2(tag, js(v)); }
+
+fn show_opt_json(tag: Str, v: &Option<JsonT>) {
+    match v {
+        Some(x) => { out3(tag, l("some"), js(&x)); },
+        None => { out2(tag, l("none")); }
+    }
+}
+
+fn show_opt_str(tag: Str, v: &Option<Str>) {
+    match v {
+        Some(x) => { out3(tag, l("some"), esc(x)); },
+        None => { out2(tag, l("none")); }
+    }
+}
+
+fn show_raised(tag: Str, r: &PtRaised) {
+    if r.raised { out3(tag, l("RAISED"), esc(r.text)); }
+    else { out2(tag, l("OK")); };
+}
+
+fn show_result(tag: Str, r: &PtResult) {
+    if r.ok { out3(tag, l("OK"), js(&r.value)); }
+    else { out3(tag, l("ERR"), esc(r.error)); };
+}
+
+fn show_fields(tag: Str, fields: &Vec<JsonTField>) {
+    let v: JsonT = JsonT::JObject(json_t_clone_fields(fields));
+    show_json(tag, &v);
+}
+
+fn show_list(tag: Str, items: &Vec<JsonT>) {
+    let v: JsonT = JsonT::JArray(json_t_clone_items(items));
+    show_json(tag, &v);
+}
+
+fn show_strs(tag: Str, items: &Vec<Str>) {
+    out2(tag, n_str(len(items)));
+    let i: i64 = 0;
+    while i < len(items) {
+        out_line(str_cat(str_cat(str_cat(str_cat(tag, l(".")), n_str(i)), l("|")), esc(items[i])));
+        i = i + 1;
+    }
+}
+
+fn show_ints(tag: Str, items: &Vec<i64>) {
+    let acc: Str = l("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { acc = str_cat(acc, l(",")); };
+        acc = str_cat(acc, n_str(items[i]));
+        i = i + 1;
+    }
+    out2(tag, acc);
+}
+
+fn show_agent_state(tag: Str, state: &PtAgentState) {
+    let v: JsonT = pt_agent_state_to_json(state);
+    show_json(tag, &v);
+}
+
+fn show_provider_state(tag: Str, state: &PtProviderState) {
+    let v: JsonT = pt_providers_json(state);
+    show_json(tag, &v);
+}
+
+fn show_model_state(tag: Str, state: &PtModelState) {
+    let v: JsonT = pt_model_state_to_json(state);
+    show_json(tag, &v);
+}
+
+fn show_record(tag: Str, record: &PtProviderRecord) {
+    let v: JsonT = pt_provider_json(record);
+    show_json(tag, &v);
+}
+
+fn show_opt_record(tag: Str, record: &Option<PtProviderRecord>) {
+    match record {
+        Some(r) => {
+            let v: JsonT = pt_provider_json(&r);
+            out3(tag, l("some"), js(&v));
+        },
+        None => { out2(tag, l("none")); }
+    }
+}
+
+fn empty_agent_text() -> Str {
+    let state: PtAgentState = pt_empty_agents();
+    return pt_agent_state_text(&state);
+}
+
+fn empty_provider_text() -> Str {
+    let state: PtProviderState = pt_empty_provider_state();
+    return pt_provider_state_text(&state);
+}
+
+fn show_records(tag: Str, records: &Vec<PtProviderRecord>) {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(records) {
+        items.push(pt_provider_json(&records[i]));
+        i = i + 1;
+    }
+    show_list(tag, &items);
+}
+
+fn jt(ja: &PtJsonArena, s: string) -> i64 {
+    let parsed: Option<JsonT> = jsonm_parse(l(s));
+    let v: JsonT = match parsed {
+        Some(x) => { x },
+        None => { JsonT::JNull }
+    };
+    return pt_json_arena_add(ja, &v);
+}
+
+fn u_set(key: string, json_idx: i64) -> PtUpdateOp {
+    return PtUpdateOp { kind: 0, key: l(key), json: json_idx };
+}
+fn u_rm(key: string) -> PtUpdateOp {
+    return PtUpdateOp { kind: 1, key: l(key), json: 0 - 1 };
+}
+fn u_replace(json_idx: i64) -> PtUpdateOp {
+    return PtUpdateOp { kind: 2, key: l(""), json: json_idx };
+}
+fn u_raise(msg: string) -> PtUpdateOp {
+    return PtUpdateOp { kind: 3, key: l(msg), json: 0 - 1 };
+}
+fn upd1(ua: &PtUpdateArena, a: PtUpdateOp) -> i64 {
+    let v: Vec<PtUpdateOp> = Vec::new();
+    v.push(a);
+    return pt_update_arena_add(ua, v);
+}
+fn upd2(ua: &PtUpdateArena, a: PtUpdateOp, b: PtUpdateOp) -> i64 {
+    let v: Vec<PtUpdateOp> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return pt_update_arena_add(ua, v);
+}
+fn upd3(ua: &PtUpdateArena, a: PtUpdateOp, b: PtUpdateOp, c: PtUpdateOp) -> i64 {
+    let v: Vec<PtUpdateOp> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return pt_update_arena_add(ua, v);
+}
+fn upd0(ua: &PtUpdateArena) -> i64 {
+    let v: Vec<PtUpdateOp> = Vec::new();
+    return pt_update_arena_add(ua, v);
+}
+
+fn op_agent_update(id: string, upd: i64) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(0);
+    op.a = l(id);
+    op.upd = upd;
+    return op;
+}
+fn op_agent_default(has: bool, id: string) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(1);
+    op.has_a = has;
+    op.a = l(id);
+    return op;
+}
+fn op_agent_remove(id: string) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(2);
+    op.a = l(id);
+    return op;
+}
+fn op_command_add(json_idx: i64) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(3);
+    op.json = json_idx;
+    return op;
+}
+fn op_skill_add(json_idx: i64) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(4);
+    op.json = json_idx;
+    return op;
+}
+fn op_skill_update(id: string, upd: i64) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(5);
+    op.a = l(id);
+    op.upd = upd;
+    return op;
+}
+fn op_skill_remove(id: string) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(6);
+    op.a = l(id);
+    return op;
+}
+fn op_provider_add_from(ja: &PtJsonArena, fa: &PtFieldArena, record_idx: i64) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(7);
+    let record: Option<PtProviderRecord> = pt_provider_record_of_json(&ja.items[record_idx]);
+    match record {
+        Some(r) => {
+            op.json = pt_json_arena_add(ja, &r.provider);
+            op.fields = pt_field_arena_add(fa, json_t_clone_fields(&r.models));
+            let has: bool = match r.source_connection {
+                Some(_x) => { true },
+                None => { false }
+            };
+            op.has_a = has;
+            if has {
+                let src: JsonT = match r.source_connection {
+                    Some(x) => { x },
+                    None => { JsonT::JNull }
+                };
+                op.json2 = pt_json_arena_add(ja, &src);
+            };
+        },
+        None => {
+            let null_v: JsonT = JsonT::JNull;
+            op.json = pt_json_arena_add(ja, &null_v);
+            op.fields = pt_field_arena_add(fa, Vec::new());
+        }
+    }
+    return op;
+}
+fn op_provider_update(id: string, upd: i64) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(8);
+    op.a = l(id);
+    op.upd = upd;
+    return op;
+}
+fn op_provider_remove(id: string) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(9);
+    op.a = l(id);
+    return op;
+}
+fn models_add(ja: &PtJsonArena, ma2: &PtModelArena, array_idx: i64) -> i64 {
+    let items: Vec<JsonT> = match ja.items[array_idx] {
+        JsonT::JArray(xs) => { json_t_clone_items(&xs) },
+        _ => { Vec::new() }
+    };
+    return pt_model_arena_add(ma2, items);
+}
+fn op_models_set(id: string, models_idx: i64) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(10);
+    op.a = l(id);
+    op.models = models_idx;
+    return op;
+}
+fn op_models_update(pid: string, mid: string, upd: i64) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(11);
+    op.a = l(pid);
+    op.b = l(mid);
+    op.upd = upd;
+    return op;
+}
+fn op_models_remove(pid: string, mid: string) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(12);
+    op.a = l(pid);
+    op.b = l(mid);
+    return op;
+}
+fn op_model_update(pid: string, mid: string, upd: i64) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(13);
+    op.a = l(pid);
+    op.b = l(mid);
+    op.upd = upd;
+    return op;
+}
+fn op_model_remove(pid: string, mid: string) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(14);
+    op.a = l(pid);
+    op.b = l(mid);
+    return op;
+}
+fn op_model_default(pid: string, mid: string) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(15);
+    op.a = l(pid);
+    op.b = l(mid);
+    return op;
+}
+fn op_raise(msg: string) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(16);
+    op.a = l(msg);
+    return op;
+}
+fn op_register(op_set: i64) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(17);
+    op.n = op_set;
+    return op;
+}
+fn op_register_on(state: i64, op_set: i64) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(18);
+    op.n = state;
+    op.upd = op_set;
+    return op;
+}
+fn op_dispose(n: i64) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(19);
+    op.n = n;
+    return op;
+}
+fn op_reload_self() -> PtEditorOp { return pt_editor_op_new(20); }
+fn op_reload_on(state: i64) -> PtEditorOp {
+    let op: PtEditorOp = pt_editor_op_new(21);
+    op.n = state;
+    return op;
+}
+
+fn ops1(a: PtEditorOp) -> Vec<PtEditorOp> {
+    let v: Vec<PtEditorOp> = Vec::new();
+    v.push(a);
+    return v;
+}
+fn ops2(a: PtEditorOp, b: PtEditorOp) -> Vec<PtEditorOp> {
+    let v: Vec<PtEditorOp> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+fn ops3(a: PtEditorOp, b: PtEditorOp, c: PtEditorOp) -> Vec<PtEditorOp> {
+    let v: Vec<PtEditorOp> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+fn ops0() -> Vec<PtEditorOp> { return Vec::new(); }
+
+fn act_transform(state: i64, op_set: i64) -> PtWorldAction {
+    let a: PtWorldAction = pt_world_action_new(0);
+    a.state = state;
+    a.ops = op_set;
+    return a;
+}
+fn act_dispose(slot: i64) -> PtWorldAction {
+    let a: PtWorldAction = pt_world_action_new(1);
+    a.n = slot;
+    return a;
+}
+fn act_reload(state: i64) -> PtWorldAction {
+    let a: PtWorldAction = pt_world_action_new(3);
+    a.state = state;
+    return a;
+}
+fn act_raise(msg: string) -> PtWorldAction {
+    let a: PtWorldAction = pt_world_action_new(4);
+    a.msg = l(msg);
+    return a;
+}
+fn act_batch(shutdown: bool, action_set: i64) -> PtWorldAction {
+    let a: PtWorldAction = pt_world_action_new(5);
+    a.shutdown = shutdown;
+    a.n = action_set;
+    return a;
+}
+fn act_with_group(gid: i64, action_set: i64) -> PtWorldAction {
+    let a: PtWorldAction = pt_world_action_new(6);
+    a.state = gid;
+    a.ops = action_set;
+    return a;
+}
+fn act_get(state: i64) -> PtWorldAction {
+    let a: PtWorldAction = pt_world_action_new(7);
+    a.state = state;
+    return a;
+}
+fn act_set_notify_raise(state: i64, msg: string) -> PtWorldAction {
+    let a: PtWorldAction = pt_world_action_new(8);
+    a.state = state;
+    a.msg = l(msg);
+    return a;
+}
+fn act_create_group(report_kind: i64, report_raise: string) -> PtWorldAction {
+    let a: PtWorldAction = pt_world_action_new(9);
+    a.report_kind = report_kind;
+    a.msg = l(report_raise);
+    return a;
+}
+fn act_snapshot(json_idx: i64) -> PtWorldAction {
+    let a: PtWorldAction = pt_world_action_new(10);
+    a.json = json_idx;
+    return a;
+}
+fn act_dispose_snapshot(handle: i64) -> PtWorldAction {
+    let a: PtWorldAction = pt_world_action_new(11);
+    a.n = handle;
+    return a;
+}
+fn acts1(a: PtWorldAction) -> Vec<PtWorldAction> {
+    let v: Vec<PtWorldAction> = Vec::new();
+    v.push(a);
+    return v;
+}
+fn acts2(a: PtWorldAction, b: PtWorldAction) -> Vec<PtWorldAction> {
+    let v: Vec<PtWorldAction> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+fn acts3(a: PtWorldAction, b: PtWorldAction, c: PtWorldAction) -> Vec<PtWorldAction> {
+    let v: Vec<PtWorldAction> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+fn acts4(a: PtWorldAction, b: PtWorldAction, c: PtWorldAction, d: PtWorldAction) -> Vec<PtWorldAction> {
+    let v: Vec<PtWorldAction> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    return v;
+}
+fn acts5(a: PtWorldAction, b: PtWorldAction, c: PtWorldAction, d: PtWorldAction, e: PtWorldAction) -> Vec<PtWorldAction> {
+    let v: Vec<PtWorldAction> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    v.push(e);
+    return v;
+}
+fn acts6(a: PtWorldAction, b: PtWorldAction, c: PtWorldAction, d: PtWorldAction, e: PtWorldAction, f: PtWorldAction) -> Vec<PtWorldAction> {
+    let v: Vec<PtWorldAction> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    v.push(e);
+    v.push(f);
+    return v;
+}
+
+fn run_acts(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, actions: Vec<PtWorldAction>) -> PtRaised {
+    return pt_run_actions(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, &actions);
+}
+
+fn world_new(ja: &PtJsonArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, seed_idx: i64) -> i64 {
+    let w: i64 = pt_world_create(sa, ma, mb, ra, rb, rc);
+    pt_create_registry(sa, ma, mb, w, &ja.items[seed_idx]);
+    return w;
+}
+
+fn world_show(tag: Str, ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64) {
+    let seed: PtSeedRes = pt_registry_seed_json(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    if seed.raised.raised { out3(str_cat(tag, l(".seed")), l("RAISED"), esc(seed.raised.text)); }
+    else { out2(str_cat(tag, l(".seed")), js(&seed.json)); };
+    show_strs(str_cat(tag, l(".events")), &ra.events[w]);
+    show_strs(str_cat(tag, l(".reports")), &rb.report_log[w]);
+    let revs: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(mb.versions[w]) {
+        revs.push(mb.versions[w][i]);
+        i = i + 1;
+    }
+    show_ints(str_cat(tag, l(".rev")), &revs);
+    let calls: Vec<i64> = Vec::new();
+    let j: i64 = 0;
+    while j < len(mb.notify_calls[w]) {
+        calls.push(mb.notify_calls[w][j]);
+        j = j + 1;
+    }
+    show_ints(str_cat(tag, l(".notify")), &calls);
+    show_ints(str_cat(tag, l(".scratch")), &rb.scratch[w]);
+}
+
+fn show_agent(tag: Str, ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64) {
+    let r: PtAgentRes = pt_get_agent_state(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, 0);
+    if r.raised.raised { show_raised(tag, &r.raised); return; };
+    show_agent_state(str_cat(tag, l(".state")), &r.state);
+    let sorted: Vec<JsonT> = pt_agent_list_sorted(&r.state);
+    show_list(str_cat(tag, l(".sorted")), &sorted);
+    let selected: Option<JsonT> = pt_agent_selected_default(&r.state);
+    show_opt_json(str_cat(tag, l(".selected")), &selected);
+}
+
+fn show_fields_state(tag: Str, ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) {
+    let r: PtFieldsRes = pt_get_fields_state(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    if r.raised.raised { show_raised(tag, &r.raised); return; };
+    show_fields(str_cat(tag, l(".state")), &r.fields);
+    let values: Vec<JsonT> = pt_values(&r.fields);
+    show_list(str_cat(tag, l(".list")), &values);
+}
+
+fn show_provider(tag: Str, ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64) {
+    let r: PtProviderRes = pt_get_provider_state(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, 3);
+    if r.raised.raised { show_raised(tag, &r.raised); return; };
+    show_provider_state(str_cat(tag, l(".state")), &r.state);
+}
+
+fn show_model(tag: Str, ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64) {
+    let r: PtModelRes = pt_get_model_state(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, 4);
+    if r.raised.raised { show_raised(tag, &r.raised); return; };
+    show_model_state(str_cat(tag, l(".state")), &r.state);
+    let editor: PtModelEditor = pt_model_editor_new(pt_clone_model_state(&r.state));
+    let list: Vec<JsonT> = pt_model_list(&editor, None);
+    show_list(str_cat(tag, l(".list")), &list);
+    let dflt: Option<PtModelDefault> = pt_model_default_get(&editor);
+    match dflt {
+        Some(d) => { out3(str_cat(tag, l(".default")), l("some"), str_cat(str_cat(esc(d.provider_id), l(",")), esc(d.model_id))); },
+        None => { out2(str_cat(tag, l(".default")), l("none")); }
+    }
+}
+
+// ---------- A: Json helpers ----------
+
+fn deep_text(depth: i64) -> Str {
+    let acc: Str = l("");
+    let i: i64 = 0;
+    while i < depth {
+        acc = str_cat(acc, l("["));
+        i = i + 1;
+    }
+    acc = str_cat(acc, l("1"));
+    let j: i64 = 0;
+    while j < depth {
+        acc = str_cat(acc, l("]"));
+        j = j + 1;
+    }
+    return acc;
+}
+
+fn sec_a(ja: &PtJsonArena) {
+    let v1: i64 = jt(ja, "{\"a\":1,\"a\":2,\"b\":3}");
+    let f1: Option<JsonT> = pt_field(l("a"), &ja.items[v1]);
+    show_opt_json(l("a01.field"), &f1);
+    let s1: Option<Str> = pt_string_field(l("a"), &ja.items[v1]);
+    show_opt_str(l("a01.strfield"), &s1);
+    let v2: i64 = jt(ja, "{\"s\":\"x\",\"n\":7}");
+    let s2: Option<Str> = pt_string_field(l("s"), &ja.items[v2]);
+    show_opt_str(l("a01.strfield2"), &s2);
+    let s3: Option<Str> = pt_string_field(l("n"), &ja.items[v2]);
+    show_opt_str(l("a01.strfield3"), &s3);
+    let f2: Option<JsonT> = pt_field(l("zzz"), &ja.items[v2]);
+    show_opt_json(l("a01.missing"), &f2);
+    let v3: i64 = jt(ja, "[1,2]");
+    let f3: Option<JsonT> = pt_field(l("a"), &ja.items[v3]);
+    show_opt_json(l("a01.nonobj"), &f3);
+}
+
+fn sec_a2(ja: &PtJsonArena) {
+    let v1: i64 = jt(ja, "{\"a\":1,\"b\":2,\"a\":3}");
+    let nine: i64 = jt(ja, "9");
+    let set1: JsonT = pt_set_field(l("a"), json_t_clone(&ja.items[nine]), json_t_clone(&ja.items[v1]));
+    show_json(l("a02.set"), &set1);
+    let v2: i64 = jt(ja, "[1,2]");
+    let set2: JsonT = pt_set_field(l("a"), json_t_clone(&ja.items[nine]), json_t_clone(&ja.items[v2]));
+    show_json(l("a02.setarr"), &set2);
+    let v3: i64 = jt(ja, "null");
+    let set3: JsonT = pt_set_field(l("a"), json_t_clone(&ja.items[nine]), json_t_clone(&ja.items[v3]));
+    show_json(l("a02.setnull"), &set3);
+    let v4: i64 = jt(ja, "{\"b\":2}");
+    let set4: JsonT = pt_set_field(l("a"), json_t_clone(&ja.items[nine]), json_t_clone(&ja.items[v4]));
+    show_json(l("a02.setnew"), &set4);
+    let v5: i64 = jt(ja, "\"str\"");
+    let set5: JsonT = pt_set_field(l("a"), json_t_clone(&ja.items[nine]), json_t_clone(&ja.items[v5]));
+    show_json(l("a02.setstr"), &set5);
+}
+
+fn sec_a3(ja: &PtJsonArena) {
+    let v1: i64 = jt(ja, "{\"a\":1,\"a\":2}");
+    let c1: JsonT = pt_clone(&ja.items[v1]);
+    show_json(l("a03.clone"), &c1);
+    let v2: i64 = jt(ja, "{\"n\":2.50,\"m\":1e2,\"k\":-0,\"big\":123456789012345678}");
+    let c2: JsonT = pt_clone(&ja.items[v2]);
+    show_json(l("a03.numbers"), &c2);
+    let v3: i64 = jt(ja, "{\"s\":\"a\\nb\\u0041\\\\\"}");
+    let c3: JsonT = pt_clone(&ja.items[v3]);
+    show_json(l("a03.escapes"), &c3);
+    let v4: i64 = jt(ja, "[true,false,null,{\"x\":[]}]");
+    let c4: JsonT = pt_clone(&ja.items[v4]);
+    show_json(l("a03.mixed"), &c4);
+}
+
+fn sec_a4(ja: &PtJsonArena) {
+    let text: Str = deep_text(600);
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    let v: JsonT = match parsed {
+        Some(x) => { x },
+        None => { JsonT::JNull }
+    };
+    let idx: i64 = pt_json_arena_add(ja, &v);
+    let c: JsonT = pt_clone(&ja.items[idx]);
+    let out: Str = js(&c);
+    out2(l("a04.deeplen"), n_str(out.len as i64));
+    show_json(l("a04.deep"), &c);
+    let text2: Str = deep_text(3);
+    let parsed2: Option<JsonT> = jsonm_parse(text2);
+    let v2: JsonT = match parsed2 {
+        Some(x) => { x },
+        None => { JsonT::JNull }
+    };
+    show_json(l("a04.shallow"), &v2);
+}
+
+// ---------- B: agent editor ----------
+
+fn agent_state_from(ja: &PtJsonArena, idx: i64) -> PtAgentState {
+    return pt_agent_state_of_json(&ja.items[idx]);
+}
+
+fn sec_b1(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let editor: PtAgentEditor = pt_agent_editor_new(pt_empty_agents());
+    let mode_v: i64 = jt(ja, "\"primary\"");
+    let name_v: i64 = jt(ja, "\"Build\"");
+    let u: i64 = upd2(ua, u_set("mode", mode_v), u_set("name", name_v));
+    let r: PtRaised = pt_agent_update(&editor, l("build"), ja, ua, u);
+    show_raised(l("b01.update"), &r);
+    let st: PtAgentState = pt_agent_editor_state(&editor);
+    show_agent_state(l("b01.state"), &st);
+    let list: Vec<JsonT> = pt_agent_list(&editor);
+    show_list(l("b01.list"), &list);
+    let got: Option<JsonT> = pt_agent_get(&editor, l("build"));
+    show_opt_json(l("b01.get"), &got);
+    let missing: Option<JsonT> = pt_agent_get(&editor, l("nope"));
+    show_opt_json(l("b01.getmissing"), &missing);
+}
+
+fn sec_b2(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let seed: i64 = jt(ja, "{\"agents\":[{\"id\":\"a\",\"x\":1},{\"id\":\"b\",\"x\":2}]}");
+    let editor: PtAgentEditor = pt_agent_editor_new(agent_state_from(ja, seed));
+    let repl: i64 = jt(ja, "{\"id\":\"zzz\",\"y\":3}");
+    let u: i64 = upd1(ua, u_replace(repl));
+    let r: PtRaised = pt_agent_update(&editor, l("a"), ja, ua, u);
+    show_raised(l("b02.update"), &r);
+    let st: PtAgentState = pt_agent_editor_state(&editor);
+    show_agent_state(l("b02.state"), &st);
+    let u2: i64 = upd2(ua, u_rm("x"), u_set("id", repl));
+    let r2: PtRaised = pt_agent_update(&editor, l("b"), ja, ua, u2);
+    show_raised(l("b02.update2"), &r2);
+    let st2: PtAgentState = pt_agent_editor_state(&editor);
+    show_agent_state(l("b02.state2"), &st2);
+}
+
+fn sec_b3(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let seed: i64 = jt(ja, "{\"agents\":[{\"id\":\"a\",\"x\":1}]}");
+    let editor: PtAgentEditor = pt_agent_editor_new(agent_state_from(ja, seed));
+    let str_v: i64 = jt(ja, "\"plain\"");
+    let u: i64 = upd1(ua, u_replace(str_v));
+    let r: PtRaised = pt_agent_update(&editor, l("a"), ja, ua, u);
+    show_raised(l("b03.update"), &r);
+    let st: PtAgentState = pt_agent_editor_state(&editor);
+    show_agent_state(l("b03.state"), &st);
+    let list: Vec<JsonT> = pt_agent_list(&editor);
+    show_list(l("b03.list"), &list);
+    let got: Option<JsonT> = pt_agent_get(&editor, l("a"));
+    show_opt_json(l("b03.get"), &got);
+}
+
+fn sec_b4(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let editor: PtAgentEditor = pt_agent_editor_new(pt_empty_agents());
+    let u: i64 = upd1(ua, u_raise("boom1"));
+    let r: PtRaised = pt_agent_update(&editor, l("new"), ja, ua, u);
+    show_raised(l("b04.update"), &r);
+    let st: PtAgentState = pt_agent_editor_state(&editor);
+    show_agent_state(l("b04.state"), &st);
+    let seed: i64 = jt(ja, "{\"agents\":[{\"id\":\"a\",\"x\":1}]}");
+    let editor2: PtAgentEditor = pt_agent_editor_new(agent_state_from(ja, seed));
+    let nine: i64 = jt(ja, "9");
+    let u2: i64 = upd2(ua, u_set("x", nine), u_raise("boom2"));
+    let r2: PtRaised = pt_agent_update(&editor2, l("a"), ja, ua, u2);
+    show_raised(l("b04.update2"), &r2);
+    let st2: PtAgentState = pt_agent_editor_state(&editor2);
+    show_agent_state(l("b04.state2"), &st2);
+}
+
+fn sec_b5(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let seed: i64 = jt(ja, "{\"agents\":[{\"id\":\"a\"},{\"id\":\"b\"},{\"id\":\"a\",\"v\":2}]}");
+    let editor: PtAgentEditor = pt_agent_editor_new(agent_state_from(ja, seed));
+    pt_agent_default_set(&editor, Some(l("b")));
+    let st: PtAgentState = pt_agent_editor_state(&editor);
+    show_agent_state(l("b05.default"), &st);
+    pt_agent_remove(&editor, l("a"));
+    let st2: PtAgentState = pt_agent_editor_state(&editor);
+    show_agent_state(l("b05.removed"), &st2);
+    pt_agent_default_set(&editor, None);
+    let st3: PtAgentState = pt_agent_editor_state(&editor);
+    show_agent_state(l("b05.cleared"), &st3);
+    pt_agent_remove(&editor, l("ghost"));
+    let st4: PtAgentState = pt_agent_editor_state(&editor);
+    show_agent_state(l("b05.removeghost"), &st4);
+}
+
+fn selected_case(ja: &PtJsonArena, tag: Str, seed_idx: i64) {
+    let state: PtAgentState = agent_state_from(ja, seed_idx);
+    let selected: Option<JsonT> = pt_agent_selected_default(&state);
+    show_opt_json(str_cat(tag, l(".selected")), &selected);
+    let sorted: Vec<JsonT> = pt_agent_list_sorted(&state);
+    show_list(str_cat(tag, l(".sorted")), &sorted);
+}
+
+fn sec_b6(ja: &PtJsonArena) {
+    let s1: i64 = jt(ja, "{\"agents\":[{\"id\":\"plan\",\"mode\":\"subagent\"},{\"id\":\"build\"}],\"default\":\"plan\"}");
+    selected_case(ja, l("b06.subdefault"), s1);
+    let s2: i64 = jt(ja, "{\"agents\":[{\"id\":\"plan\",\"hidden\":true},{\"id\":\"build\"}],\"default\":\"plan\"}");
+    selected_case(ja, l("b06.hiddendefault"), s2);
+    let s3: i64 = jt(ja, "{\"agents\":[{\"id\":\"plan\",\"mode\":\"subagent\"},{\"id\":\"ask\"}]}");
+    selected_case(ja, l("b06.first"), s3);
+    let s4: i64 = jt(ja, "{\"agents\":[{\"id\":\"plan\",\"mode\":\"subagent\"},{\"id\":\"ask\",\"hidden\":true}]}");
+    selected_case(ja, l("b06.none"), s4);
+    let s5: i64 = jt(ja, "{\"agents\":[{\"id\":\"build\",\"hidden\":false},{\"id\":\"plan\"}],\"default\":\"ghost\"}");
+    selected_case(ja, l("b06.ghostdefault"), s5);
+}
+
+fn sec_b7(ja: &PtJsonArena) {
+    let s1: i64 = jt(ja, "{\"agents\":{\"a\":{\"id\":\"a\",\"v\":1},\"b\":{\"id\":\"b\"},\"a\":{\"id\":\"a\",\"v\":2}},\"default\":\"a\"}");
+    selected_case(ja, l("b07.dup"), s1);
+    let s2: i64 = jt(ja, "{\"agents\":{\"x\":{\"v\":1},\"y\":{\"id\":\"y\"}}}");
+    selected_case(ja, l("b07.noid"), s2);
+    let s3: i64 = jt(ja, "{\"agents\":[{\"id\":\"z\"},{\"id\":\"build\"},{\"id\":\"a\"}]}");
+    selected_case(ja, l("b07.buildfirst"), s3);
+    let s4: i64 = jt(ja, "{\"agents\":[{\"id\":\"build\",\"mode\":\"subagent\"},{\"id\":\"plan\"}]}");
+    selected_case(ja, l("b07.buildsub"), s4);
+    let s5: i64 = jt(ja, "{\"agents\":[{\"id\":\"a\",\"hidden\":\"yes\"},{\"id\":\"b\"}]}");
+    selected_case(ja, l("b07.hiddenstr"), s5);
+}
+
+// ---------- C: command editor ----------
+
+fn sec_c1(ja: &PtJsonArena) {
+    let empty: Vec<JsonTField> = Vec::new();
+    let editor: PtCommandEditor = pt_command_editor_new(empty);
+    let d1: i64 = jt(ja, "{\"name\":\"run\",\"description\":\"Run it\",\"extra\":1}");
+    pt_command_add(&editor, &ja.items[d1]);
+    let st: Vec<JsonTField> = pt_command_editor_state(&editor);
+    show_fields(l("c01.add"), &st);
+    let d2: i64 = jt(ja, "{\"name\":\"test\"}");
+    pt_command_add(&editor, &ja.items[d2]);
+    let st2: Vec<JsonTField> = pt_command_editor_state(&editor);
+    show_fields(l("c01.nodesc"), &st2);
+    let d3: i64 = jt(ja, "{\"name\":\"num\",\"description\":42}");
+    pt_command_add(&editor, &ja.items[d3]);
+    let st3: Vec<JsonTField> = pt_command_editor_state(&editor);
+    show_fields(l("c01.numdesc"), &st3);
+}
+
+fn sec_c2(ja: &PtJsonArena) {
+    let empty: Vec<JsonTField> = Vec::new();
+    let editor: PtCommandEditor = pt_command_editor_new(empty);
+    let d1: i64 = jt(ja, "{\"name\":\"run\",\"description\":\"one\"}");
+    pt_command_add(&editor, &ja.items[d1]);
+    let d2: i64 = jt(ja, "{\"description\":\"noname\"}");
+    pt_command_add(&editor, &ja.items[d2]);
+    let d3: i64 = jt(ja, "{\"name\":7,\"description\":\"bad\"}");
+    pt_command_add(&editor, &ja.items[d3]);
+    let d4: i64 = jt(ja, "\"str\"");
+    pt_command_add(&editor, &ja.items[d4]);
+    let st: Vec<JsonTField> = pt_command_editor_state(&editor);
+    show_fields(l("c02.noops"), &st);
+    let d5: i64 = jt(ja, "{\"name\":\"run\",\"description\":\"two\"}");
+    pt_command_add(&editor, &ja.items[d5]);
+    let d6: i64 = jt(ja, "{\"name\":\"lint\"}");
+    pt_command_add(&editor, &ja.items[d6]);
+    let st2: Vec<JsonTField> = pt_command_editor_state(&editor);
+    show_fields(l("c02.replace"), &st2);
+    out2(l("c02.notfound"), esc(pt_command_not_found(l("run"))));
+    out2(l("c02.notfound2"), esc(pt_command_not_found(l(""))));
+}
+
+// ---------- D: skill editor ----------
+
+fn sec_d1(ja: &PtJsonArena) {
+    let empty: Vec<JsonTField> = Vec::new();
+    let editor: PtSkillEditor = pt_skill_editor_new(empty);
+    let s1: i64 = jt(ja, "{\"id\":\"s1\",\"title\":\"One\"}");
+    pt_skill_add(&editor, &ja.items[s1]);
+    let st: Vec<JsonTField> = pt_skill_editor_state(&editor);
+    show_fields(l("d01.nocontent"), &st);
+    let s2: i64 = jt(ja, "{\"id\":\"s2\",\"content\":42}");
+    pt_skill_add(&editor, &ja.items[s2]);
+    let st2: Vec<JsonTField> = pt_skill_editor_state(&editor);
+    show_fields(l("d01.numcontent"), &st2);
+    let s3: i64 = jt(ja, "{\"id\":\"s3\",\"content\":\"body\"}");
+    pt_skill_add(&editor, &ja.items[s3]);
+    let s4: i64 = jt(ja, "{\"title\":\"noid\"}");
+    pt_skill_add(&editor, &ja.items[s4]);
+    let st3: Vec<JsonTField> = pt_skill_editor_state(&editor);
+    show_fields(l("d01.adds"), &st3);
+    let list: Vec<JsonT> = pt_skill_list(&editor);
+    show_list(l("d01.list"), &list);
+    let got: Option<JsonT> = pt_skill_get(&editor, l("s2"));
+    show_opt_json(l("d01.get"), &got);
+}
+
+fn sec_d2(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let empty: Vec<JsonTField> = Vec::new();
+    let editor: PtSkillEditor = pt_skill_editor_new(empty);
+    let u: i64 = upd1(ua, u_raise("boom3"));
+    let r: PtRaised = pt_skill_update(&editor, l("ghost"), ja, ua, u);
+    show_raised(l("d02.absent"), &r);
+    let s1: i64 = jt(ja, "{\"id\":\"s1\",\"content\":\"old\"}");
+    pt_skill_add(&editor, &ja.items[s1]);
+    let new_v: i64 = jt(ja, "\"new\"");
+    let u2: i64 = upd2(ua, u_set("content", new_v), u_set("id", new_v));
+    let r2: PtRaised = pt_skill_update(&editor, l("s1"), ja, ua, u2);
+    show_raised(l("d02.update"), &r2);
+    let st: Vec<JsonTField> = pt_skill_editor_state(&editor);
+    show_fields(l("d02.state"), &st);
+    let u3: i64 = upd1(ua, u_raise("boom4"));
+    let r3: PtRaised = pt_skill_update(&editor, l("s1"), ja, ua, u3);
+    show_raised(l("d02.raise"), &r3);
+    let st2: Vec<JsonTField> = pt_skill_editor_state(&editor);
+    show_fields(l("d02.state2"), &st2);
+    pt_skill_remove(&editor, l("s1"));
+    let st3: Vec<JsonTField> = pt_skill_editor_state(&editor);
+    show_fields(l("d02.removed"), &st3);
+}
+
+fn sec_d3(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let seed: i64 = jt(ja, "[{\"id\":\"s1\",\"content\":\"a\"},{\"id\":\"s1\",\"content\":\"b\"},{\"id\":\"s2\"}]");
+    let state: Vec<JsonTField> = pt_skill_state_of_json(&ja.items[seed]);
+    let editor: PtSkillEditor = pt_skill_editor_new(state);
+    let s1: i64 = jt(ja, "{\"id\":\"s1\",\"content\":\"c\"}");
+    pt_skill_add(&editor, &ja.items[s1]);
+    let st: Vec<JsonTField> = pt_skill_editor_state(&editor);
+    show_fields(l("d03.replaceall"), &st);
+    let v: i64 = jt(ja, "\"z\"");
+    let u: i64 = upd1(ua, u_set("content", v));
+    let r: PtRaised = pt_skill_update(&editor, l("s1"), ja, ua, u);
+    show_raised(l("d03.update"), &r);
+    let st2: Vec<JsonTField> = pt_skill_editor_state(&editor);
+    show_fields(l("d03.state"), &st2);
+    pt_skill_remove(&editor, l("s1"));
+    let st3: Vec<JsonTField> = pt_skill_editor_state(&editor);
+    show_fields(l("d03.removed"), &st3);
+}
+
+// ---------- E: provider editor ----------
+
+fn add_record_from(editor: &PtProviderEditor, ja: &PtJsonArena, idx: i64) {
+    let record: Option<PtProviderRecord> = pt_provider_record_of_json(&ja.items[idx]);
+    match record {
+        Some(r) => { pt_provider_add(editor, &r); },
+        None => { editor = editor; }
+    }
+}
+
+fn sec_e1(ja: &PtJsonArena) {
+    let editor: PtProviderEditor = pt_provider_editor_new(pt_empty_provider_state());
+    let r1: i64 = jt(ja, "{\"provider\":{\"id\":\"p1\",\"name\":\"P1\"},\"models\":{\"m1\":{\"id\":\"m1\"}},\"sourceConnection\":{\"kind\":\"env\"}}");
+    add_record_from(&editor, ja, r1);
+    let st: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e01.add"), &st);
+    let r2: i64 = jt(ja, "{\"provider\":{\"name\":\"noid\"},\"models\":{}}");
+    add_record_from(&editor, ja, r2);
+    let st2: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e01.noid"), &st2);
+    let r3: i64 = jt(ja, "{\"provider\":{\"id\":\"p1\",\"name\":\"P1b\"},\"models\":{}}");
+    add_record_from(&editor, ja, r3);
+    let st3: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e01.replace"), &st3);
+    let list: Vec<PtProviderRecord> = pt_provider_list(&editor);
+    show_records(l("e01.list"), &list);
+    let got: Option<PtProviderRecord> = pt_provider_get(&editor, l("p1"));
+    show_opt_record(l("e01.get"), &got);
+    let missing: Option<PtProviderRecord> = pt_provider_get(&editor, l("ghost"));
+    show_opt_record(l("e01.getmissing"), &missing);
+}
+
+fn sec_e2(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let editor: PtProviderEditor = pt_provider_editor_new(pt_empty_provider_state());
+    let name_v: i64 = jt(ja, "\"Made\"");
+    let u: i64 = upd1(ua, u_set("name", name_v));
+    let r: PtRaised = pt_provider_update(&editor, l("p9"), ja, ua, u);
+    show_raised(l("e02.create"), &r);
+    let st: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e02.state"), &st);
+    let u2: i64 = upd1(ua, u_raise("boom5"));
+    let r2: PtRaised = pt_provider_update(&editor, l("p10"), ja, ua, u2);
+    show_raised(l("e02.raise"), &r2);
+    let st2: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e02.entrypersists"), &st2);
+    let u3: i64 = upd2(ua, u_set("name", name_v), u_raise("boom6"));
+    let r3: PtRaised = pt_provider_update(&editor, l("p9"), ja, ua, u3);
+    show_raised(l("e02.raise2"), &r3);
+    let st3: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e02.state3"), &st3);
+}
+
+fn sec_e3(ja: &PtJsonArena, ma2: &PtModelArena) {
+    let editor: PtProviderEditor = pt_provider_editor_new(pt_empty_provider_state());
+    let models_idx: i64 = jt(ja, "[{\"id\":\"m1\",\"v\":1},{\"name\":\"noid\"},{\"id\":\"m1\",\"v\":2},\"str\",{\"id\":\"m2\"}]");
+    let set_idx: i64 = models_add(ja, ma2, models_idx);
+    pt_provider_models_set(&editor, l("p1"), &ma2.sets[set_idx]);
+    let st: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e03.set"), &st);
+    let empty_idx: i64 = jt(ja, "[]");
+    let empty_set: i64 = models_add(ja, ma2, empty_idx);
+    pt_provider_models_set(&editor, l("p1"), &ma2.sets[empty_set]);
+    let st2: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e03.clear"), &st2);
+    let obj_idx: i64 = jt(ja, "{\"id\":\"solo\"}");
+    let obj_set: i64 = models_add(ja, ma2, obj_idx);
+    pt_provider_models_set(&editor, l("p2"), &ma2.sets[obj_set]);
+    let st3: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e03.nonarray"), &st3);
+}
+
+fn sec_e4(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let editor: PtProviderEditor = pt_provider_editor_new(pt_empty_provider_state());
+    let u0: i64 = upd0(ua);
+    let r: PtRaised = pt_provider_models_update(&editor, l("p1"), l("m1"), ja, ua, u0);
+    show_raised(l("e04.create"), &r);
+    let st: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e04.state"), &st);
+    let other: i64 = jt(ja, "\"other\"");
+    let u: i64 = upd2(ua, u_set("providerID", other), u_set("id", other));
+    let r2: PtRaised = pt_provider_models_update(&editor, l("p1"), l("m1"), ja, ua, u);
+    show_raised(l("e04.update"), &r2);
+    let st2: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e04.pidnotforced"), &st2);
+    let str_v: i64 = jt(ja, "\"plain\"");
+    let u3: i64 = upd1(ua, u_replace(str_v));
+    let r3: PtRaised = pt_provider_models_update(&editor, l("p1"), l("m2"), ja, ua, u3);
+    show_raised(l("e04.nonobj"), &r3);
+    let st3: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e04.state3"), &st3);
+}
+
+fn sec_e5(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let editor: PtProviderEditor = pt_provider_editor_new(pt_empty_provider_state());
+    pt_provider_models_remove(&editor, l("ghost"), l("m1"));
+    let st: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e05.absent"), &st);
+    let u: i64 = upd1(ua, u_raise("boom7"));
+    let r: PtRaised = pt_provider_models_update(&editor, l("p7"), l("m1"), ja, ua, u);
+    show_raised(l("e05.raise"), &r);
+    let st2: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e05.entrypersists"), &st2);
+    let u0: i64 = upd0(ua);
+    let r2: PtRaised = pt_provider_models_update(&editor, l("p7"), l("m1"), ja, ua, u0);
+    show_raised(l("e05.addmodel"), &r2);
+    pt_provider_models_remove(&editor, l("p7"), l("m1"));
+    let st3: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e05.removed"), &st3);
+    pt_provider_remove(&editor, l("p7"));
+    let st4: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e05.providerremoved"), &st4);
+}
+
+fn sec_e6(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let seed: i64 = jt(ja, "{\"p1\":{\"provider\":{\"id\":\"p1\"},\"models\":{}},\"p1\":{\"provider\":{\"id\":\"p1\",\"v\":2},\"models\":{}}}");
+    let state: PtProviderState = pt_provider_state_of_json(&ja.items[seed]);
+    let editor: PtProviderEditor = pt_provider_editor_new(state);
+    let name_v: i64 = jt(ja, "\"Both\"");
+    let u: i64 = upd1(ua, u_set("name", name_v));
+    let r: PtRaised = pt_provider_update(&editor, l("p1"), ja, ua, u);
+    show_raised(l("e06.update"), &r);
+    let st: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e06.replaceall"), &st);
+    let got: Option<PtProviderRecord> = pt_provider_get(&editor, l("p1"));
+    show_opt_record(l("e06.getfirst"), &got);
+    pt_provider_remove(&editor, l("p1"));
+    let st2: PtProviderState = pt_provider_editor_state(&editor);
+    show_provider_state(l("e06.removed"), &st2);
+}
+
+// ---------- F: model editor ----------
+
+fn model_state_from(ja: &PtJsonArena, providers_idx: i64, model_idx: i64) -> PtModelState {
+    let providers: PtProviderState = pt_provider_state_of_json(&ja.items[providers_idx]);
+    return pt_model_state_of_json(providers, &ja.items[model_idx]);
+}
+
+fn sec_f1(ja: &PtJsonArena) {
+    let providers: i64 = jt(ja, "{\"p1\":{\"provider\":{\"id\":\"p1\"},\"models\":{}},\"p2\":{\"provider\":{\"id\":\"p2\"},\"models\":{}}}");
+    let model: i64 = jt(ja, "{\"models\":{\"p1\":{\"m1\":{\"id\":\"m1\"},\"m2\":{\"id\":\"m2\"}},\"p1\":{\"m9\":{\"id\":\"m9\"}},\"p2\":[{\"id\":\"m3\"},{\"name\":\"x\"}]},\"defaultModel\":{\"providerID\":\"p2\",\"modelID\":\"m3\"}}");
+    let editor: PtModelEditor = pt_model_editor_new(model_state_from(ja, providers, model));
+    let st: PtModelState = pt_model_editor_state(&editor);
+    show_model_state(l("f01.state"), &st);
+    let list_all: Vec<JsonT> = pt_model_list(&editor, None);
+    show_list(l("f01.listall"), &list_all);
+    let list_p1: Vec<JsonT> = pt_model_list(&editor, Some(l("p1")));
+    show_list(l("f01.listp1"), &list_p1);
+    let list_ghost: Vec<JsonT> = pt_model_list(&editor, Some(l("ghost")));
+    show_list(l("f01.listghost"), &list_ghost);
+    let got: Option<JsonT> = pt_model_get(&editor, l("p1"), l("m9"));
+    show_opt_json(l("f01.getdup"), &got);
+    let got2: Option<JsonT> = pt_model_get(&editor, l("p2"), l("m3"));
+    show_opt_json(l("f01.get"), &got2);
+    let dflt: Option<PtModelDefault> = pt_model_default_get(&editor);
+    match dflt {
+        Some(d) => { out3(l("f01.default"), l("some"), str_cat(str_cat(esc(d.provider_id), l(",")), esc(d.model_id))); },
+        None => { out2(l("f01.default"), l("none")); }
+    }
+}
+
+fn sec_f2(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let providers: i64 = jt(ja, "{}");
+    let model: i64 = jt(ja, "{\"models\":{\"p1\":{\"m1\":{\"id\":\"m1\",\"providerID\":\"p1\",\"v\":1}}}}");
+    let editor: PtModelEditor = pt_model_editor_new(model_state_from(ja, providers, model));
+    let u_raise_set: i64 = upd1(ua, u_raise("boom8"));
+    let r: PtRaised = pt_model_update(&editor, l("ghost"), l("m1"), ja, ua, u_raise_set);
+    show_raised(l("f02.absentprovider"), &r);
+    let other: i64 = jt(ja, "\"other\"");
+    let u: i64 = upd3(ua, u_set("providerID", other), u_set("id", other), u_set("v", other));
+    let r2: PtRaised = pt_model_update(&editor, l("p1"), l("m1"), ja, ua, u);
+    show_raised(l("f02.update"), &r2);
+    let st: PtModelState = pt_model_editor_state(&editor);
+    show_model_state(l("f02.forced"), &st);
+    let repl: i64 = jt(ja, "{\"id\":\"z\",\"extra\":true}");
+    let u3: i64 = upd1(ua, u_replace(repl));
+    let r3: PtRaised = pt_model_update(&editor, l("p1"), l("m2"), ja, ua, u3);
+    show_raised(l("f02.create"), &r3);
+    let st2: PtModelState = pt_model_editor_state(&editor);
+    show_model_state(l("f02.state"), &st2);
+}
+
+fn sec_f3(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let providers: i64 = jt(ja, "{\"p1\":{\"provider\":{\"id\":\"p1\",\"name\":\"P\"},\"models\":{\"m1\":{\"id\":\"m1\"}},\"sourceConnection\":null}}");
+    let model: i64 = jt(ja, "{\"models\":{\"p1\":{\"m1\":{\"id\":\"m1\"},\"m2\":{\"id\":\"m2\"}}}}");
+    let editor: PtModelEditor = pt_model_editor_new(model_state_from(ja, providers, model));
+    pt_model_remove(&editor, l("ghost"), l("m1"));
+    pt_model_remove(&editor, l("p1"), l("m1"));
+    let st: PtModelState = pt_model_editor_state(&editor);
+    show_model_state(l("f03.removed"), &st);
+    pt_model_default_set(&editor, l("p1"), l("m2"));
+    let st2: PtModelState = pt_model_editor_state(&editor);
+    show_model_state(l("f03.default"), &st2);
+    let plist: Vec<PtProviderRecord> = pt_model_provider_list(&editor);
+    show_records(l("f03.providers"), &plist);
+    let pgot: Option<PtProviderRecord> = pt_model_provider_get(&editor, l("p1"));
+    show_opt_record(l("f03.providerget"), &pgot);
+    let u: i64 = upd1(ua, u_raise("boom9"));
+    let r: PtRaised = pt_model_update(&editor, l("p1"), l("m2"), ja, ua, u);
+    show_raised(l("f03.raise"), &r);
+    let st3: PtModelState = pt_model_editor_state(&editor);
+    show_model_state(l("f03.state3"), &st3);
+}
+
+fn sec_f4(ja: &PtJsonArena, ua: &PtUpdateArena) {
+    let providers: i64 = jt(ja, "{}");
+    let model: i64 = jt(ja, "{\"models\":{\"p1\":{\"m1\":{\"id\":\"m1\"}},\"p1\":{\"m2\":{\"id\":\"m2\"}}}}");
+    let editor: PtModelEditor = pt_model_editor_new(model_state_from(ja, providers, model));
+    let v: i64 = jt(ja, "5");
+    let u: i64 = upd1(ua, u_set("v", v));
+    let r: PtRaised = pt_model_update(&editor, l("p1"), l("m3"), ja, ua, u);
+    show_raised(l("f04.update"), &r);
+    let st: PtModelState = pt_model_editor_state(&editor);
+    show_model_state(l("f04.replaceall"), &st);
+    let list: Vec<JsonT> = pt_model_list(&editor, None);
+    show_list(l("f04.list"), &list);
+}
+
+// ---------- G: simple registry ----------
+
+fn simple_show_agent(tag: Str, registry: &PtSimpleRegistry) {
+    let state: PtAgentState = pt_agent_state_of_text(registry.result_text);
+    show_agent_state(tag, &state);
+}
+fn simple_show_fields(tag: Str, registry: &PtSimpleRegistry) {
+    let fields: Vec<JsonTField> = pt_fields_of_text(registry.result_text);
+    show_fields(tag, &fields);
+}
+fn simple_show_provider(tag: Str, registry: &PtSimpleRegistry) {
+    let state: PtProviderState = pt_provider_state_of_text(registry.result_text);
+    show_provider_state(tag, &state);
+}
+fn simple_show_model(tag: Str, registry: &PtSimpleRegistry) {
+    let state: PtModelState = pt_model_state_of_text(registry.result_text);
+    show_model_state(tag, &state);
+}
+
+fn sec_g1(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena) {
+    let registry: PtSimpleRegistry = pt_simple_registry_new(0, empty_agent_text());
+    let name_v: i64 = jt(ja, "\"Build\"");
+    let u: i64 = upd1(ua, u_set("name", name_v));
+    let id1: i64 = pt_simple_register(&registry, ops1(op_agent_update("build", u)));
+    out2(l("g01.id1"), n_str(id1));
+    let id2: i64 = pt_simple_register(&registry, ops1(op_agent_default(true, "build")));
+    out2(l("g01.id2"), n_str(id2));
+    let r: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry);
+    show_raised(l("g01.rebuild"), &r);
+    simple_show_agent(l("g01.state"), &registry);
+    pt_simple_dispose(&registry, id1);
+    let r2: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry);
+    show_raised(l("g01.rebuild2"), &r2);
+    simple_show_agent(l("g01.state2"), &registry);
+    let r3: PtRaised = pt_simple_reload(ja, ua, ma2, fa, &registry);
+    show_raised(l("g01.reload"), &r3);
+    simple_show_agent(l("g01.state3"), &registry);
+}
+
+fn sec_g2(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena) {
+    let registry: PtSimpleRegistry = pt_simple_registry_new(0, empty_agent_text());
+    let one: i64 = jt(ja, "1");
+    let two: i64 = jt(ja, "2");
+    let three: i64 = jt(ja, "3");
+    let u1: i64 = upd1(ua, u_set("x", one));
+    let u2: i64 = upd1(ua, u_set("x", two));
+    let u3: i64 = upd1(ua, u_set("x", three));
+    let id1: i64 = pt_simple_register(&registry, ops1(op_agent_update("a", u1)));
+    let id2: i64 = pt_simple_register(&registry, ops1(op_agent_update("a", u2)));
+    let id3: i64 = pt_simple_register(&registry, ops1(op_agent_update("a", u3)));
+    let ids: Vec<i64> = Vec::new();
+    ids.push(id1);
+    ids.push(id2);
+    ids.push(id3);
+    show_ints(l("g02.ids"), &ids);
+    let r: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry);
+    show_raised(l("g02.rebuild"), &r);
+    simple_show_agent(l("g02.state"), &registry);
+    pt_simple_dispose(&registry, id2);
+    pt_simple_dispose(&registry, id2);
+    let r2: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry);
+    show_raised(l("g02.rebuild2"), &r2);
+    simple_show_agent(l("g02.state2"), &registry);
+    let id4: i64 = pt_simple_register(&registry, ops1(op_agent_update("a", u2)));
+    out2(l("g02.id4"), n_str(id4));
+    let r3: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry);
+    show_raised(l("g02.rebuild3"), &r3);
+    simple_show_agent(l("g02.state3"), &registry);
+}
+
+fn sec_g3(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena) {
+    let registry: PtSimpleRegistry = pt_simple_registry_new(0, empty_agent_text());
+    let v: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v));
+    let _id1: i64 = pt_simple_register(&registry, ops1(op_agent_update("a", u)));
+    let r: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry);
+    show_raised(l("g03.rebuild"), &r);
+    simple_show_agent(l("g03.state"), &registry);
+    let _id2: i64 = pt_simple_register(&registry, ops1(op_raise("boom10")));
+    let r2: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry);
+    show_raised(l("g03.raise"), &r2);
+    simple_show_agent(l("g03.state2"), &registry);
+    let registry2: PtSimpleRegistry = pt_simple_registry_new(0, empty_agent_text());
+    let r3: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry2);
+    show_raised(l("g03.empty"), &r3);
+    simple_show_agent(l("g03.state3"), &registry2);
+}
+
+fn sec_g4(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena) {
+    let registry: PtSimpleRegistry = pt_simple_registry_new(0, empty_agent_text());
+    let one: i64 = jt(ja, "1");
+    let two: i64 = jt(ja, "2");
+    let u1: i64 = upd1(ua, u_set("v", one));
+    let u2: i64 = upd1(ua, u_set("v", two));
+    let inner: i64 = pt_simple_add_op_set(&registry, ops1(op_agent_update("b", u2)));
+    let _id1: i64 = pt_simple_register(&registry, ops2(op_agent_update("a", u1), op_register(inner)));
+    let r: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry);
+    show_raised(l("g04.rebuild"), &r);
+    simple_show_agent(l("g04.state"), &registry);
+    let r2: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry);
+    show_raised(l("g04.rebuild2"), &r2);
+    simple_show_agent(l("g04.state2"), &registry);
+}
+
+fn sec_g5(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena) {
+    let registry: PtSimpleRegistry = pt_simple_registry_new(0, empty_agent_text());
+    let one: i64 = jt(ja, "1");
+    let two: i64 = jt(ja, "2");
+    let u1: i64 = upd1(ua, u_set("v", one));
+    let u2: i64 = upd1(ua, u_set("v", two));
+    let _id1: i64 = pt_simple_register(&registry, ops2(op_dispose(2), op_agent_update("a", u1)));
+    let _id2: i64 = pt_simple_register(&registry, ops1(op_agent_update("b", u2)));
+    let r: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry);
+    show_raised(l("g05.rebuild"), &r);
+    simple_show_agent(l("g05.state"), &registry);
+    let r2: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry);
+    show_raised(l("g05.rebuild2"), &r2);
+    simple_show_agent(l("g05.state2"), &registry);
+}
+
+fn sec_g6(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena) {
+    let empty_fields: Vec<JsonTField> = Vec::new();
+    let registry: PtSimpleRegistry = pt_simple_registry_new(1, pt_fields_text(&empty_fields));
+    let d1: i64 = jt(ja, "{\"name\":\"run\",\"description\":\"R\"}");
+    let d2: i64 = jt(ja, "{\"name\":\"test\"}");
+    let _id1: i64 = pt_simple_register(&registry, ops2(op_command_add(d1), op_command_add(d2)));
+    let r: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry);
+    show_raised(l("g06.rebuild"), &r);
+    simple_show_fields(l("g06.state"), &registry);
+    let registry2: PtSimpleRegistry = pt_simple_registry_new(3, empty_provider_text());
+    let models_idx: i64 = jt(ja, "[{\"id\":\"m1\"},{\"id\":\"m2\"}]");
+    let set_idx: i64 = models_add(ja, ma2, models_idx);
+    let _id2: i64 = pt_simple_register(&registry2, ops1(op_models_set("p1", set_idx)));
+    let r2: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry2);
+    show_raised(l("g06.rebuild2"), &r2);
+    simple_show_provider(l("g06.state2"), &registry2);
+}
+
+fn sec_g7(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena) {
+    let seed_model: i64 = jt(ja, "{\"models\":{\"p1\":{}},\"providers\":{}}");
+    let model_state: PtModelState = pt_model_state_of_json(pt_empty_provider_state(), &ja.items[seed_model]);
+    let registry: PtSimpleRegistry = pt_simple_registry_new(4, pt_model_state_text(&model_state));
+    let u0: i64 = upd0(ua);
+    let _id1: i64 = pt_simple_register(&registry, ops2(op_model_update("p1", "m1", u0), op_model_default("p1", "m1")));
+    let r: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry);
+    show_raised(l("g07.rebuild"), &r);
+    simple_show_model(l("g07.state"), &registry);
+    let empty_fields: Vec<JsonTField> = Vec::new();
+    let registry2: PtSimpleRegistry = pt_simple_registry_new(2, pt_fields_text(&empty_fields));
+    let s1: i64 = jt(ja, "{\"id\":\"s1\"}");
+    let _id2: i64 = pt_simple_register(&registry2, ops2(op_skill_add(s1), op_reload_self()));
+    let r2: PtRaised = pt_simple_rebuild(ja, ua, ma2, fa, &registry2);
+    show_raised(l("g07.rebuild2"), &r2);
+    simple_show_fields(l("g07.state2"), &registry2);
+}
+
+// ---------- H: reverse_handler ----------
+
+fn client_case(ja: &PtJsonArena, client: &PtClient, tag: Str, method: string, params_idx: i64) {
+    let r: PtResult = pt_reverse_handler(client, l(method), &ja.items[params_idx]);
+    show_result(tag, &r);
+}
+
+fn client_log(tag: Str, client: &PtClient) {
+    show_strs(str_cat(tag, l(".log")), &client.log);
+    let empty: Vec<Str> = Vec::new();
+    client.log = empty;
+}
+
+fn sec_h1(ja: &PtJsonArena) {
+    let client: PtClient = pt_client_new();
+    let p1: i64 = jt(ja, "{\"x\":1}");
+    client_case(ja, &client, l("h01.list"), "session.list", p1);
+    client_case(ja, &client, l("h01.create"), "session.create", p1);
+    client_case(ja, &client, l("h01.wait"), "session.wait", p1);
+    client_case(ja, &client, l("h01.unknown"), "session.frobnicate", p1);
+    client_log(l("h01"), &client);
+}
+
+fn sec_h2(ja: &PtJsonArena) {
+    let client: PtClient = pt_client_new();
+    let p1: i64 = jt(ja, "{\"name\":\"run\",\"args\":[1]}");
+    client_case(ja, &client, l("h02.rename"), "session.command", p1);
+    let p2: i64 = jt(ja, "{\"command\":\"x\"}");
+    client_case(ja, &client, l("h02.noname"), "session.command", p2);
+    let p3: i64 = jt(ja, "{\"name\":123}");
+    client_case(ja, &client, l("h02.numnname"), "session.command", p3);
+    let p4: i64 = jt(ja, "\"str\"");
+    client_case(ja, &client, l("h02.strparams"), "session.command", p4);
+    let p5: i64 = jt(ja, "{\"name\":\"a\",\"command\":\"b\"}");
+    client_case(ja, &client, l("h02.both"), "session.command", p5);
+    client_log(l("h02"), &client);
+}
+
+fn sec_h3(ja: &PtJsonArena) {
+    let client: PtClient = pt_client_new();
+    let p1: i64 = jt(ja, "{}");
+    client_case(ja, &client, l("h03.formlist"), "session.form.list", p1);
+    client_case(ja, &client, l("h03.formreply"), "session.form.reply", p1);
+    client_case(ja, &client, l("h03.formbogus"), "session.form.bogus", p1);
+    client_case(ja, &client, l("h03.form2"), "session.form", p1);
+    client_case(ja, &client, l("h03.entryput"), "session.instructions.entry.put", p1);
+    client_case(ja, &client, l("h03.entrybogus"), "session.instructions.entry.bogus", p1);
+    client_case(ja, &client, l("h03.entry3"), "session.instructions.entry", p1);
+    client_case(ja, &client, l("h03.instructions2"), "session.instructions", p1);
+    client_log(l("h03"), &client);
+}
+
+fn sec_h4(ja: &PtJsonArena) {
+    let client: PtClient = pt_client_new();
+    let p1: i64 = jt(ja, "{\"token\":\"t\"}");
+    client_case(ja, &client, l("h04.activate"), "credential.activate", p1);
+    client_case(ja, &client, l("h04.deactivate"), "credential.deactivate", p1);
+    let p2: i64 = jt(ja, "{\"agentID\":\"build\"}");
+    client_case(ja, &client, l("h04.agentlist"), "agent.list", p2);
+    client_case(ja, &client, l("h04.agentget"), "agent.get", p2);
+    let p3: i64 = jt(ja, "{}");
+    client_case(ja, &client, l("h04.agentgetmissing"), "agent.get", p3);
+    let p4: i64 = jt(ja, "{\"agentID\":5}");
+    client_case(ja, &client, l("h04.agentgetnum"), "agent.get", p4);
+    client_log(l("h04"), &client);
+}
+
+fn sec_h5(ja: &PtJsonArena) {
+    let client: PtClient = pt_client_new();
+    let p1: i64 = jt(ja, "{\"providerID\":\"p1\"}");
+    client_case(ja, &client, l("h05.providerlist"), "provider.list", p1);
+    client_case(ja, &client, l("h05.providerget"), "provider.get", p1);
+    let p2: i64 = jt(ja, "{}");
+    client_case(ja, &client, l("h05.providergetmissing"), "provider.get", p2);
+    client_case(ja, &client, l("h05.modellist"), "model.list", p1);
+    client_case(ja, &client, l("h05.modeldefault"), "model.default", p1);
+    client_case(ja, &client, l("h05.commandlist"), "command.list", p1);
+    client_log(l("h05"), &client);
+}
+
+fn sec_h6(ja: &PtJsonArena) {
+    let client: PtClient = pt_client_new();
+    let p1: i64 = jt(ja, "{}");
+    client_case(ja, &client, l("h06.agentreload"), "agent.reload", p1);
+    client_case(ja, &client, l("h06.commandreload"), "command.reload", p1);
+    client_case(ja, &client, l("h06.providerreload"), "provider.reload", p1);
+    client_case(ja, &client, l("h06.modelreload"), "model.reload", p1);
+    client_case(ja, &client, l("h06.skillreload"), "skill.reload", p1);
+    client_case(ja, &client, l("h06.sessionreload"), "session.reload", p1);
+    client_case(ja, &client, l("h06.credentialreload"), "credential.reload", p1);
+    client_log(l("h06"), &client);
+}
+
+fn sec_h7(ja: &PtJsonArena) {
+    let client: PtClient = pt_client_new();
+    let p1: i64 = jt(ja, "{}");
+    client_case(ja, &client, l("h07.foobar"), "foo.bar", p1);
+    client_case(ja, &client, l("h07.agentgetx"), "agent.get.x", p1);
+    client_case(ja, &client, l("h07.empty"), "", p1);
+    client_case(ja, &client, l("h07.dots"), "a..b", p1);
+    client_case(ja, &client, l("h07.sessiondot"), "session..list", p1);
+    client_case(ja, &client, l("h07.single"), "agent", p1);
+    client_case(ja, &client, l("h07.trailing"), "agent.list.", p1);
+    client_case(ja, &client, l("h07.leading"), ".agent.list", p1);
+    client_log(l("h07"), &client);
+}
+
+fn add_rule(client: &PtClient, label: Str, kind: i64, error: Str) {
+    let rule: PtClientRule = PtClientRule { label: label, kind: kind, value: JsonT::JNull, error: error };
+    client.rules.push(rule);
+}
+
+fn add_rule_value(client: &PtClient, label: Str, ja: &PtJsonArena, idx: i64) {
+    let rule: PtClientRule = PtClientRule { label: label, kind: 1, value: json_t_clone(&ja.items[idx]), error: l("") };
+    client.rules.push(rule);
+}
+
+fn sec_h8(ja: &PtJsonArena) {
+    let client: PtClient = pt_client_new();
+    add_rule(&client, l("session:list"), 2, l("net down"));
+    let ok_v: i64 = jt(ja, "{\"agents\":[]}");
+    add_rule_value(&client, l("agent.list"), ja, ok_v);
+    add_rule(&client, l("model.list"), 3, l(""));
+    add_rule(&client, l("provider.list"), 0, l(""));
+    let p1: i64 = jt(ja, "{\"q\":1}");
+    client_case(ja, &client, l("h08.sessionerr"), "session.list", p1);
+    client_case(ja, &client, l("h08.agentok"), "agent.list", p1);
+    client_case(ja, &client, l("h08.modelparams"), "model.list", p1);
+    client_case(ja, &client, l("h08.providerdefault"), "provider.list", p1);
+    client_case(ja, &client, l("h08.commanddefault"), "command.list", p1);
+    client_log(l("h08"), &client);
+}
+
+fn sec_h9(ja: &PtJsonArena) {
+    let methods: Vec<Str> = pt_session_methods();
+    show_strs(l("h09.sessionmethods"), &methods);
+    let form: Vec<Str> = pt_session_form_methods();
+    show_strs(l("h09.formmethods"), &form);
+    let instr: Vec<Str> = pt_session_instruction_methods();
+    show_strs(l("h09.instrmethods"), &instr);
+    let cred: Vec<Str> = pt_credential_methods();
+    show_strs(l("h09.credmethods"), &cred);
+    let nf: PtResult = pt_not_found(l("Agent"), l("x1"));
+    show_result(l("h09.notfound"), &nf);
+}
+
+// ---------- I: State / domain registry ----------
+
+fn sec_i1(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{\"agent\":{\"agents\":[{\"id\":\"a\",\"v\":1},{\"name\":\"noid\"},{\"id\":\"a\",\"v\":2}],\"default\":\"a\"},\"command\":[{\"name\":\"run\"},{\"x\":1}],\"skill\":[{\"id\":\"s1\"}],\"provider\":[{\"provider\":{\"id\":\"p1\"},\"models\":[{\"id\":\"m1\"}]},{\"provider\":{\"name\":\"noid\"}},{\"models\":{}}],\"model\":{\"models\":{\"p1\":[{\"id\":\"m1\"}],\"p2\":{\"m2\":{\"id\":\"m2\"}},\"p3\":7},\"defaultModel\":{\"providerID\":\"p1\"}}}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    world_show(l("i01"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_agent(l("i01.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_provider(l("i01.provider"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_model(l("i01.model"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i2(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{\"agent\":{\"agents\":{\"a\":{\"id\":\"a\",\"v\":1},\"a\":{\"id\":\"a\",\"v\":2}}},\"command\":{\"run\":{\"name\":\"run\"}},\"skill\":{\"s1\":{\"id\":\"s1\",\"content\":\"c\"}},\"provider\":{\"key1\":{\"provider\":{\"id\":\"other\"},\"models\":{\"m1\":{\"id\":\"m1\"}},\"sourceConnection\":null},\"bad\":{\"models\":{}}},\"model\":{\"models\":{\"key1\":{\"m1\":{\"id\":\"m1\"}}},\"defaultModel\":{\"providerID\":\"key1\",\"modelID\":\"m1\"}}}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    world_show(l("i02"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_fields_state(l("i02.command"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, 1);
+    show_fields_state(l("i02.skill"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, 2);
+}
+
+fn sec_i3(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("x", u)));
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_transform(0, os1)));
+    show_raised(l("i03.t1"), &r1);
+    world_show(l("i03.after1"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let os2: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("x", u)));
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_transform(0, os2)));
+    show_raised(l("i03.t2"), &r2);
+    world_show(l("i03.after2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let os3: i64 = pt_world_add_op_set(rc, w, ops1(op_provider_update("p1", upd0(ua))));
+    let r3: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_transform(3, os3)));
+    show_raised(l("i03.t3"), &r3);
+    world_show(l("i03.after3"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let os4: i64 = pt_world_add_op_set(rc, w, ops1(op_provider_update("p1", upd0(ua))));
+    let r4: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_transform(3, os4)));
+    show_raised(l("i03.t4"), &r4);
+    world_show(l("i03.after4"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i4(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("x", u)));
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_transform(0, os1)));
+    show_raised(l("i04.t1"), &r1);
+    world_show(l("i04.after1"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_dispose(0)));
+    show_raised(l("i04.dispose"), &r2);
+    world_show(l("i04.after2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let r3: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_dispose(0)));
+    show_raised(l("i04.dispose2"), &r3);
+    world_show(l("i04.after3"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let r4: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_reload(0)));
+    show_raised(l("i04.reload"), &r4);
+    world_show(l("i04.after4"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i5(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("a", u)));
+    let os2: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("b", u)));
+    let inner: Vec<PtWorldAction> = acts5(act_transform(0, os1), act_transform(0, os2), act_get(0), act_reload(1), act_transform(0, os1));
+    let aset: i64 = pt_world_add_action_set(rc, w, inner);
+    let r: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_batch(false, aset)));
+    show_raised(l("i05.batch"), &r);
+    world_show(l("i05.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_agent(l("i05.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i6(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("a", u)));
+    let s1: i64 = jt(ja, "{\"id\":\"s1\"}");
+    let os2: i64 = pt_world_add_op_set(rc, w, ops1(op_skill_add(s1)));
+    let inner_set: i64 = pt_world_add_action_set(rc, w, acts1(act_transform(0, os1)));
+    let outer: Vec<PtWorldAction> = acts2(act_batch(false, inner_set), act_transform(2, os2));
+    let outer_set: i64 = pt_world_add_action_set(rc, w, outer);
+    let r: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_batch(false, outer_set)));
+    show_raised(l("i06.batch"), &r);
+    world_show(l("i06.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i7(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("a", u)));
+    let inner: Vec<PtWorldAction> = acts2(act_transform(0, os1), act_raise("runboom"));
+    let aset: i64 = pt_world_add_action_set(rc, w, inner);
+    let r: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_batch(false, aset)));
+    show_raised(l("i07.batch"), &r);
+    world_show(l("i07.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_agent(l("i07.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i8(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("a", u)));
+    let acts: Vec<PtWorldAction> = acts2(act_set_notify_raise(0, "pubfail"), act_transform(0, os1));
+    let r: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts);
+    show_raised(l("i08.transform"), &r);
+    world_show(l("i08.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_agent(l("i08.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let acts2v: Vec<PtWorldAction> = acts2(act_set_notify_raise(0, ""), act_reload(0));
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts2v);
+    show_raised(l("i08.reload"), &r2);
+    world_show(l("i08.after2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i9(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("a", u)));
+    let os2: i64 = pt_world_add_op_set(rc, w, ops1(op_provider_update("p1", upd0(ua))));
+    let inner: Vec<PtWorldAction> = acts2(act_transform(0, os1), act_transform(3, os2));
+    let aset: i64 = pt_world_add_action_set(rc, w, inner);
+    let acts: Vec<PtWorldAction> = acts2(act_set_notify_raise(0, "pubfail"), act_batch(false, aset));
+    let r: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts);
+    show_raised(l("i09.batch"), &r);
+    world_show(l("i09.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i9b(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("a", u)));
+    let inner: Vec<PtWorldAction> = acts2(act_transform(0, os1), act_raise("runboom"));
+    let aset: i64 = pt_world_add_action_set(rc, w, inner);
+    let acts: Vec<PtWorldAction> = acts2(act_set_notify_raise(0, "pubfail"), act_batch(false, aset));
+    let r: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts);
+    show_raised(l("i09b.batch"), &r);
+    world_show(l("i09b.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i10(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{\"agent\":{\"agents\":[{\"id\":\"seed\"}]}}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    show_agent(l("i10.before"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("a", u)));
+    let inner: Vec<PtWorldAction> = acts2(act_transform(0, os1), act_reload(3));
+    let aset: i64 = pt_world_add_action_set(rc, w, inner);
+    let r: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_batch(true, aset)));
+    show_raised(l("i10.shutdown"), &r);
+    world_show(l("i10.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_agent(l("i10.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let os2: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("b", u)));
+    let acts: Vec<PtWorldAction> = acts3(act_transform(0, os2), act_reload(0), act_get(0));
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts);
+    show_raised(l("i10.afterclose"), &r2);
+    world_show(l("i10.after2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_agent(l("i10.agent2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i11(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let r0: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_create_group(1, "")));
+    show_raised(l("i11.group"), &r0);
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_raise("boom11")));
+    let inner: Vec<PtWorldAction> = acts1(act_transform(0, os1));
+    let aset: i64 = pt_world_add_action_set(rc, w, inner);
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_with_group(0, aset)));
+    show_raised(l("i11.transform"), &r1);
+    out2(l("i11.failed"), b_str(pt_group_failed(ra, w, 0)));
+    world_show(l("i11.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_agent(l("i11.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os2: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("x", u)));
+    let inner2: Vec<PtWorldAction> = acts1(act_transform(0, os2));
+    let aset2: i64 = pt_world_add_action_set(rc, w, inner2);
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_with_group(0, aset2)));
+    show_raised(l("i11.failedregister"), &r2);
+    world_show(l("i11.after2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let r3: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_dispose(1)));
+    show_raised(l("i11.disposefailed"), &r3);
+    world_show(l("i11.after3"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i12(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let _r0: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_create_group(1, "")));
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("a1", u)));
+    let d1: i64 = jt(ja, "{\"name\":\"c1\"}");
+    let os2: i64 = pt_world_add_op_set(rc, w, ops1(op_command_add(d1)));
+    let inner: Vec<PtWorldAction> = acts2(act_transform(0, os1), act_transform(1, os2));
+    let aset: i64 = pt_world_add_action_set(rc, w, inner);
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_with_group(0, aset)));
+    show_raised(l("i12.register"), &r1);
+    world_show(l("i12.after1"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let os3: i64 = pt_world_add_op_set(rc, w, ops1(op_raise("boom12")));
+    let inner2: Vec<PtWorldAction> = acts1(act_transform(2, os3));
+    let aset2: i64 = pt_world_add_action_set(rc, w, inner2);
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_with_group(0, aset2)));
+    show_raised(l("i12.throw"), &r2);
+    out2(l("i12.failed"), b_str(pt_group_failed(ra, w, 0)));
+    world_show(l("i12.after2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_agent(l("i12.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_fields_state(l("i12.command"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, 1);
+}
+
+fn sec_i13(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_raise("boom13")));
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_transform(0, os1)));
+    show_raised(l("i13.transform"), &r1);
+    world_show(l("i13.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_get(0)));
+    show_raised(l("i13.get"), &r2);
+    show_agent(l("i13.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i14(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let u: i64 = upd1(ua, u_raise("boom14"));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_provider_update("p7", u)));
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_transform(3, os1)));
+    show_raised(l("i14.transform"), &r1);
+    world_show(l("i14.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_provider(l("i14.provider"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i15(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let acts: Vec<PtWorldAction> = acts4(act_reload(1), act_reload(1), act_reload(3), act_reload(3));
+    let r: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts);
+    show_raised(l("i15.reloads"), &r);
+    world_show(l("i15.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let acts2v: Vec<PtWorldAction> = acts2(act_reload(0), act_reload(4));
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts2v);
+    show_raised(l("i15.reloads2"), &r2);
+    world_show(l("i15.after2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i16(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    out2(l("i16.rev0"), n_str(pt_state_revision(mb, w, 0)));
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("a", u)));
+    let _r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_transform(0, os1)));
+    out2(l("i16.rev1"), n_str(pt_state_revision(mb, w, 0)));
+    let _r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_get(0)));
+    out2(l("i16.rev2"), n_str(pt_state_revision(mb, w, 0)));
+    let _r3: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_reload(0)));
+    out2(l("i16.rev3"), n_str(pt_state_revision(mb, w, 0)));
+    let _r4: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_dispose(0)));
+    out2(l("i16.rev4"), n_str(pt_state_revision(mb, w, 0)));
+    world_show(l("i16.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i17(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let d1: i64 = jt(ja, "{\"name\":\"c1\"}");
+    let cmd_set: i64 = pt_world_add_op_set(rc, w, ops1(op_command_add(d1)));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops2(op_register_on(1, cmd_set), op_reload_on(3)));
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_transform(0, os1)));
+    show_raised(l("i17.transform"), &r1);
+    world_show(l("i17.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_fields_state(l("i17.command"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, 1);
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_get(0)));
+    show_raised(l("i17.get"), &r2);
+    world_show(l("i17.after2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i18(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let _r0: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_create_group(0, "")));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_raise("boom18")));
+    let inner: Vec<PtWorldAction> = acts1(act_transform(0, os1));
+    let aset: i64 = pt_world_add_action_set(rc, w, inner);
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_with_group(0, aset)));
+    show_raised(l("i18.transform"), &r1);
+    out2(l("i18.failed"), b_str(pt_group_failed(ra, w, 0)));
+    world_show(l("i18.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_agent(l("i18.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i19(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let _r0: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_create_group(1, "reportboom")));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_raise("boom19")));
+    let inner: Vec<PtWorldAction> = acts1(act_transform(0, os1));
+    let aset: i64 = pt_world_add_action_set(rc, w, inner);
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_with_group(0, aset)));
+    show_raised(l("i19.transform"), &r1);
+    out2(l("i19.failed"), b_str(pt_group_failed(ra, w, 0)));
+    world_show(l("i19.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_agent(l("i19.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i20(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let snap: i64 = jt(ja, "{\"agent\":{\"agents\":[{\"id\":\"a\"}]}}");
+    let inner: Vec<PtWorldAction> = acts2(act_snapshot(snap), act_raise("batchboom"));
+    let aset: i64 = pt_world_add_action_set(rc, w, inner);
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_batch(false, aset)));
+    show_raised(l("i20.batch"), &r1);
+    world_show(l("i20.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_agent(l("i20.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_i21(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let w: i64 = pt_world_create(sa, ma, mb, ra, rb, rc);
+    let idx: i64 = pt_state_create(sa, ma, mb, w, l("anon"), 0, empty_agent_text(), 0);
+    out2(l("i21.idx"), n_str(idx));
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("a", u)));
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_transform(idx, os1)));
+    show_raised(l("i21.transform"), &r1);
+    let got: PtAgentRes = pt_get_agent_state(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    show_raised(l("i21.get"), &got.raised);
+    show_agent_state(l("i21.state"), &got.state);
+    out2(l("i21.rev"), n_str(pt_state_revision(mb, w, idx)));
+    let _r0: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_create_group(1, "")));
+    let os2: i64 = pt_world_add_op_set(rc, w, ops1(op_raise("boom21")));
+    let inner: Vec<PtWorldAction> = acts1(act_transform(idx, os2));
+    let aset: i64 = pt_world_add_action_set(rc, w, inner);
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_with_group(0, aset)));
+    show_raised(l("i21.throw"), &r2);
+    show_strs(l("i21.reports"), &rb.report_log[w]);
+    show_strs(l("i21.events"), &ra.events[w]);
+    let got2: PtAgentRes = pt_get_agent_state(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    show_raised(l("i21.get2"), &got2.raised);
+    show_agent_state(l("i21.state2"), &got2.state);
+}
+
+fn sec_i22(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{\"agent\":{\"agents\":[{\"id\":\"build\"}]},\"provider\":{\"p1\":{\"provider\":{\"id\":\"p1\"},\"models\":{}}},\"model\":{\"models\":{\"p1\":{}}}}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let s1: PtSeedRes = pt_registry_seed_json(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_raised(l("i22.seed1r"), &s1.raised);
+    show_json(l("i22.seed1"), &s1.json);
+    let idx2: i64 = pt_json_arena_add(ja, &s1.json);
+    let w2: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, idx2);
+    let s2: PtSeedRes = pt_registry_seed_json(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w2);
+    show_raised(l("i22.seed2r"), &s2.raised);
+    show_json(l("i22.seed2"), &s2.json);
+    out2(l("i22.equal"), b_str(pt_eq(js(&s1.json), js(&s2.json))));
+}
+
+// ---------- J: apply_snapshot ----------
+
+fn sec_j1(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{\"agent\":{\"agents\":[{\"id\":\"build\",\"name\":\"Old\"}],\"default\":\"build\"},\"provider\":{\"p1\":{\"provider\":{\"id\":\"p1\"},\"models\":{\"m1\":{\"id\":\"m1\"}}}},\"model\":{\"models\":{\"p1\":{\"m1\":{\"id\":\"m1\"}}}}}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    world_show(l("j01.before"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let snap: i64 = jt(ja, "{\"agent\":{\"agents\":[{\"id\":\"build\",\"name\":\"New\"},{\"id\":\"plan\"}],\"default\":\"plan\"},\"command\":[{\"name\":\"run\",\"description\":\"d\"}],\"skill\":[{\"id\":\"s1\"}],\"provider\":{\"p2\":{\"provider\":{\"id\":\"p2\"},\"models\":{\"m9\":{\"id\":\"m9\"}}}},\"model\":{\"models\":{\"p1\":{\"m2\":{\"id\":\"m2\"}}},\"defaultModel\":{\"providerID\":\"p1\",\"modelID\":\"m2\"}}}");
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_snapshot(snap)));
+    show_raised(l("j01.apply"), &r1);
+    world_show(l("j01.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_dispose_snapshot(0)));
+    show_raised(l("j01.dispose"), &r2);
+    world_show(l("j01.after2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let r3: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_dispose_snapshot(0)));
+    show_raised(l("j01.dispose2"), &r3);
+    world_show(l("j01.after3"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_j2(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{\"agent\":{\"agents\":[{\"id\":\"build\"}],\"default\":\"build\"}}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let snap: i64 = jt(ja, "{\"agent\":{\"agents\":[{\"id\":\"plan\"}]}}");
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_snapshot(snap)));
+    show_raised(l("j02.apply"), &r1);
+    show_agent(l("j02.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let snap2: i64 = jt(ja, "{\"agent\":{\"agents\":[],\"default\":\"plan\"}}");
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_snapshot(snap2)));
+    show_raised(l("j02.apply2"), &r2);
+    show_agent(l("j02.agent2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    world_show(l("j02.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_j3(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{\"model\":{\"models\":{\"p1\":{}}}}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let snap: i64 = jt(ja, "{\"model\":{\"models\":{\"ghost\":{\"m\":{\"id\":\"m\"}},\"p1\":{\"m1\":{\"id\":\"m1\"}}},\"defaultModel\":{\"providerID\":\"ghost\",\"modelID\":\"m\"}}}");
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_snapshot(snap)));
+    show_raised(l("j03.apply"), &r1);
+    show_model(l("j03.model"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    world_show(l("j03.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_j4(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let snap: i64 = jt(ja, "{\"agent\":{\"agents\":[{\"id\":\"a\"}]},\"command\":[{\"name\":\"run\"}]}");
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("z", u)));
+    let inner: Vec<PtWorldAction> = acts2(act_snapshot(snap), act_transform(0, os1));
+    let aset: i64 = pt_world_add_action_set(rc, w, inner);
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_batch(false, aset)));
+    show_raised(l("j04.batch"), &r1);
+    world_show(l("j04.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_agent(l("j04.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_j5(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let snap: i64 = jt(ja, "{}");
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_snapshot(snap)));
+    show_raised(l("j05.empty"), &r1);
+    world_show(l("j05.after"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let snap2: i64 = jt(ja, "{\"skill\":{\"s1\":{\"id\":\"s1\",\"content\":\"x\"}},\"provider\":[{\"provider\":{\"id\":\"p1\"},\"models\":[]}]}");
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_snapshot(snap2)));
+    show_raised(l("j05.apply2"), &r2);
+    world_show(l("j05.after2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let r3: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_dispose_snapshot(1)));
+    show_raised(l("j05.dispose"), &r3);
+    world_show(l("j05.after3"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+// ---------- L: version restart ----------
+
+fn sec_l1(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let one: i64 = jt(ja, "1");
+    let two: i64 = jt(ja, "2");
+    let u1: i64 = upd1(ua, u_set("v", one));
+    let u2: i64 = upd1(ua, u_set("v", two));
+    let os2: i64 = pt_world_add_op_set(rc, w, ops1(op_agent_update("b", u2)));
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_transform(0, os2)));
+    show_raised(l("l01.t1"), &r1);
+    world_show(l("l01.after1"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let os1: i64 = pt_world_add_op_set(rc, w, ops2(op_agent_update("a", u1), op_dispose(0)));
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_transform(0, os1)));
+    show_raised(l("l01.t2"), &r2);
+    world_show(l("l01.after2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    show_agent(l("l01.agent"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let r3: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_get(0)));
+    show_raised(l("l01.get"), &r3);
+    world_show(l("l01.after3"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn sec_l2(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) {
+    let seed: i64 = jt(ja, "{}");
+    let w: i64 = world_new(ja, sa, ma, mb, ra, rb, rc, seed);
+    let v1: i64 = jt(ja, "1");
+    let u: i64 = upd1(ua, u_set("v", v1));
+    let os1: i64 = pt_world_add_op_set(rc, w, ops2(op_agent_update("a", u), op_reload_on(1)));
+    let r1: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_transform(0, os1)));
+    show_raised(l("l02.t1"), &r1);
+    world_show(l("l02.after1"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+    let r2: PtRaised = run_acts(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, acts1(act_get(0)));
+    show_raised(l("l02.get"), &r2);
+    world_show(l("l02.after2"), ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w);
+}
+
+fn main() {
+    let ja: PtJsonArena = pt_json_arena_new();
+    let ua: PtUpdateArena = pt_update_arena_new();
+    let ma2: PtModelArena = pt_model_arena_new();
+    let fa: PtFieldArena = pt_field_arena_new();
+    let sa: PtSeedArena = pt_seed_arena_new();
+    let ma: PtMetaArenaA = pt_meta_arena_a_new();
+    let mb: PtMetaArenaB = pt_meta_arena_b_new();
+    let ra: PtRtArenaA = pt_rt_arena_a_new();
+    let rb: PtRtArenaB = pt_rt_arena_b_new();
+    let rc: PtRtArenaC = pt_rt_arena_c_new();
+    sec_a(&ja);
+    sec_a2(&ja);
+    sec_a3(&ja);
+    sec_a4(&ja);
+    sec_b1(&ja, &ua);
+    sec_b2(&ja, &ua);
+    sec_b3(&ja, &ua);
+    sec_b4(&ja, &ua);
+    sec_b5(&ja, &ua);
+    sec_b6(&ja);
+    sec_b7(&ja);
+    sec_c1(&ja);
+    sec_c2(&ja);
+    sec_d1(&ja);
+    sec_d2(&ja, &ua);
+    sec_d3(&ja, &ua);
+    sec_e1(&ja);
+    sec_e2(&ja, &ua);
+    sec_e3(&ja, &ma2);
+    sec_e4(&ja, &ua);
+    sec_e5(&ja, &ua);
+    sec_e6(&ja, &ua);
+    sec_f1(&ja);
+    sec_f2(&ja, &ua);
+    sec_f3(&ja, &ua);
+    sec_f4(&ja, &ua);
+    sec_g1(&ja, &ua, &ma2, &fa);
+    sec_g2(&ja, &ua, &ma2, &fa);
+    sec_g3(&ja, &ua, &ma2, &fa);
+    sec_g4(&ja, &ua, &ma2, &fa);
+    sec_g5(&ja, &ua, &ma2, &fa);
+    sec_g6(&ja, &ua, &ma2, &fa);
+    sec_g7(&ja, &ua, &ma2, &fa);
+    sec_h1(&ja);
+    sec_h2(&ja);
+    sec_h3(&ja);
+    sec_h4(&ja);
+    sec_h5(&ja);
+    sec_h6(&ja);
+    sec_h7(&ja);
+    sec_h8(&ja);
+    sec_h9(&ja);
+    sec_i1(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i2(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i3(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i4(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i5(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i6(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i7(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i8(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i9(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i9b(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i10(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i11(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i12(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i13(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i14(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i15(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i16(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i17(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i18(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i19(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i20(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i21(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_i22(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_j1(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_j2(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_j3(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_j4(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_j5(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_l1(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+    sec_l2(&ja, &ua, &ma2, &fa, &sa, &ma, &mb, &ra, &rb, &rc);
+}

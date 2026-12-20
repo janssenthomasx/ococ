@@ -1,0 +1,3701 @@
+// plugin_transform: plugin context transform editors
+// (agent/command/skill/provider/model), the replayable transform
+// registry, the session/credential client API surface
+// (reverse_handler), the State group/batch/notify machine
+// (core/src/state.ts transcription), the domain registries over
+// State, and apply_snapshot. Port of lib/plugin_transform.ml.
+//
+// TODO(G210): State specialized to five domain pairs; codec-text
+//   state storage in arenas (see GAPS.md G210).
+// TODO(G211): editor/transform/batch callbacks data-coded as
+//   op lists in arenas (see GAPS.md G211).
+// TODO(G212): client scripted as rule table + call log
+//   (see GAPS.md G212).
+// TODO(G213): raised outcomes as PtRaised text (see GAPS.md G213).
+// Modeling (GAPS.md G210-G213): editor update callbacks and
+// transform callbacks are data-coded op lists (G12); the generic
+// State machine is specialized to the five domain state/editor
+// pairs and driven through an explicit PtWorld carrying the
+// module-level batch/group refs; raised exceptions travel as
+// PtRaised results carrying the Printexc.to_string text; the
+// client record is a scripted rule table with a call log.
+
+@import "../../json/src/json.sla";
+
+fn pt_lit(s: string) -> Str { return str_from_string(s); }
+fn pt_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn pt_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+
+// ---------- raised outcomes ----------
+
+struct PtRaised {
+    raised: bool,
+    text: Str,
+}
+
+fn pt_ok() -> PtRaised {
+    return PtRaised { raised: false, text: pt_lit("") };
+}
+
+// Printexc.to_string (Failure msg) for the simple messages the
+// scripted raise ops carry (no quotes/backslashes; see G213).
+fn pt_failure_text(msg: Str) -> Str {
+    return pt_cat(pt_cat(pt_lit("Failure(\""), msg), pt_lit("\")"));
+}
+
+fn pt_raise(msg: Str) -> PtRaised {
+    return PtRaised { raised: true, text: pt_failure_text(msg) };
+}
+
+// ---------- Json helpers (field / string_field / set_field / clone) ----------
+
+fn pt_field(name: Str, value: &JsonT) -> Option<JsonT> {
+    return json_find(name, value);
+}
+
+fn pt_string_field(name: Str, value: &JsonT) -> Option<Str> {
+    let found: Option<JsonT> = pt_field(name, value);
+    return match found {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+}
+
+fn pt_push_field_clone(out: &Vec<JsonTField>, field: &JsonTField) {
+    out.push(JsonTField { key: field.key, value: json_t_clone(&field.value) });
+}
+
+fn pt_set_field_fields(name: Str, replacement: JsonT, fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    out.push(JsonTField { key: name, value: replacement });
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !pt_eq(fields[i].key, name) {
+            pt_push_field_clone(&out, &fields[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_set_field(name: Str, replacement: JsonT, value: JsonT) -> JsonT {
+    return match value {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            JsonT::JObject(pt_set_field_fields(name, replacement, &fs))
+        },
+        _ => { value }
+    };
+}
+
+fn pt_remove_field(name: Str, value: JsonT) -> JsonT {
+    return match value {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            JsonT::JObject(pt_filter_key_ne(&fs, name))
+        },
+        _ => { value }
+    };
+}
+
+// clone: parse(to_string value), falling back to the value.
+fn pt_clone(value: &JsonT) -> JsonT {
+    let text: Str = json_t_to_string(json_t_clone(value));
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    return match parsed {
+        Some(copy) => { copy },
+        None => { json_t_clone(value) }
+    };
+}
+
+fn pt_str_json(s: Str) -> JsonT { return JsonT::JString(s); }
+
+fn pt_obj_id(id: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: pt_lit("id"), value: pt_str_json(id) });
+    return JsonT::JObject(fields);
+}
+
+fn pt_obj_id_provider(id: Str, provider_id: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: pt_lit("id"), value: pt_str_json(id) });
+    fields.push(JsonTField { key: pt_lit("providerID"), value: pt_str_json(provider_id) });
+    return JsonT::JObject(fields);
+}
+
+// ---------- assoc-list helpers over Vec<JsonTField> ----------
+
+fn pt_assoc_index(fields: &Vec<JsonTField>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if pt_eq(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pt_assoc_opt(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    let i: i64 = pt_assoc_index(fields, key);
+    if i < 0 { return None; };
+    return Some(json_t_clone(&fields[i].value));
+}
+
+fn pt_mem_assoc(fields: &Vec<JsonTField>, key: Str) -> bool {
+    return pt_assoc_index(fields, key) >= 0;
+}
+
+// List.map replace of every matching key, else append (the
+// editors' upsert shape). In-place index writes on the local vec.
+fn pt_upsert_all(fields: Vec<JsonTField>, key: Str, value: JsonT) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = fields;
+    let found: bool = false;
+    let i: i64 = 0;
+    while i < len(out) {
+        if pt_eq(out[i].key, key) {
+            out[i].value = json_t_clone(&value);
+            found = true;
+        };
+        i = i + 1;
+    }
+    if !found {
+        out.push(JsonTField { key: key, value: value });
+    };
+    return out;
+}
+
+fn pt_filter_key_ne(fields: &Vec<JsonTField>, key: Str) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !pt_eq(fields[i].key, key) {
+            pt_push_field_clone(&out, &fields[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_values(fields: &Vec<JsonTField>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(json_t_clone(&fields[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- scripted editor update callbacks ----------
+
+// Op payloads ride in arenas (JsonT/update-set/model-set/
+// field-set indices): enum payloads carrying JsonT aggregates
+// inline past the fn-size limit (G38 pattern).
+struct PtJsonArena {
+    items: Vec<JsonT>,
+}
+
+struct PtUpdateArena {
+    sets: Vec<Vec<PtUpdateOp>>,
+}
+
+struct PtModelArena {
+    sets: Vec<Vec<JsonT>>,
+}
+
+struct PtFieldArena {
+    sets: Vec<Vec<JsonTField>>,
+}
+
+fn pt_json_arena_new() -> PtJsonArena {
+    return PtJsonArena { items: Vec::new() };
+}
+
+fn pt_update_arena_new() -> PtUpdateArena {
+    return PtUpdateArena { sets: Vec::new() };
+}
+
+fn pt_model_arena_new() -> PtModelArena {
+    return PtModelArena { sets: Vec::new() };
+}
+
+fn pt_field_arena_new() -> PtFieldArena {
+    return PtFieldArena { sets: Vec::new() };
+}
+
+fn pt_json_arena_add(ja: &PtJsonArena, value: &JsonT) -> i64 {
+    ja.items.push(json_t_clone(value));
+    return len(ja.items) - 1;
+}
+
+fn pt_update_arena_add(ua: &PtUpdateArena, ops: Vec<PtUpdateOp>) -> i64 {
+    ua.sets.push(ops);
+    return len(ua.sets) - 1;
+}
+
+fn pt_model_arena_add(ma2: &PtModelArena, models: Vec<JsonT>) -> i64 {
+    ma2.sets.push(models);
+    return len(ma2.sets) - 1;
+}
+
+fn pt_field_arena_add(fa: &PtFieldArena, fields: Vec<JsonTField>) -> i64 {
+    fa.sets.push(fields);
+    return len(fa.sets) - 1;
+}
+
+// kind: 0 set_field(key, jsons[json]), 1 remove_field(key),
+// 2 replace with jsons[json], 3 raise Failure(key).
+struct PtUpdateOp {
+    kind: i64,
+    key: Str,
+    json: i64,
+}
+
+struct PtUpdateRes {
+    raised: PtRaised,
+    value: JsonT,
+}
+
+fn pt_apply_update(value: JsonT, ja: &PtJsonArena, ua: &PtUpdateArena, upd_set: i64) -> PtUpdateRes {
+    let current: JsonT = value;
+    let ops: Vec<PtUpdateOp> = ua.sets[upd_set];
+    let i: i64 = 0;
+    while i < len(ops) {
+        let op: PtUpdateOp = ops[i];
+        if op.kind == 3 {
+            return PtUpdateRes { raised: pt_raise(op.key), value: current };
+        };
+        if op.kind == 0 {
+            current = pt_set_field(op.key, json_t_clone(&ja.items[op.json]), current);
+        } else if op.kind == 1 {
+            current = pt_remove_field(op.key, current);
+        } else if op.kind == 2 {
+            current = json_t_clone(&ja.items[op.json]);
+        };
+        i = i + 1;
+    }
+    return PtUpdateRes { raised: pt_ok(), value: current };
+}
+
+// ---------- agent editor ----------
+
+struct PtAgentState {
+    agents: Vec<JsonTField>,
+    default: Option<Str>,
+}
+
+fn pt_empty_agents() -> PtAgentState {
+    let agents: Vec<JsonTField> = Vec::new();
+    return PtAgentState { agents: agents, default: None };
+}
+
+fn pt_clone_agent_state(state: &PtAgentState) -> PtAgentState {
+    return PtAgentState {
+        agents: json_t_clone_fields(&state.agents),
+        default: state.default,
+    };
+}
+
+struct PtAgentEditor {
+    state: PtAgentState,
+}
+
+fn pt_agent_editor_new(state: PtAgentState) -> PtAgentEditor {
+    return PtAgentEditor { state: state };
+}
+
+fn pt_agent_editor_state(editor: &PtAgentEditor) -> PtAgentState {
+    return pt_clone_agent_state(&editor.state);
+}
+
+fn pt_agent_list(editor: &PtAgentEditor) -> Vec<JsonT> {
+    return pt_values(&editor.state.agents);
+}
+
+fn pt_agent_get(editor: &PtAgentEditor, id: Str) -> Option<JsonT> {
+    return pt_assoc_opt(&editor.state.agents, id);
+}
+
+fn pt_agent_default_set(editor: &PtAgentEditor, id: Option<Str>) {
+    editor.state.default = id;
+}
+
+fn pt_agent_update(editor: &PtAgentEditor, id: Str, ja: &PtJsonArena, ua: &PtUpdateArena, upd_set: i64) -> PtRaised {
+    let existing: JsonT = match pt_assoc_opt(&editor.state.agents, id) {
+        Some(agent) => { agent },
+        None => { pt_obj_id(id) }
+    };
+    let res: PtUpdateRes = pt_apply_update(pt_clone(&existing), ja, ua, upd_set);
+    if res.raised.raised { return res.raised; };
+    let updated: JsonT = pt_set_field(pt_lit("id"), pt_str_json(id), res.value);
+    editor.state.agents = pt_upsert_all(json_t_clone_fields(&editor.state.agents), id, updated);
+    return pt_ok();
+}
+
+fn pt_agent_remove(editor: &PtAgentEditor, id: Str) {
+    editor.state.agents = pt_filter_key_ne(&editor.state.agents, id);
+}
+
+fn pt_selectable(agent: &JsonT) -> bool {
+    let mode: Option<Str> = pt_string_field(pt_lit("mode"), agent);
+    let mode_ok: bool = match mode {
+        Some(m) => { !pt_eq(m, pt_lit("subagent")) },
+        None => { true }
+    };
+    if !mode_ok { return false; };
+    let hidden: Option<JsonT> = pt_field(pt_lit("hidden"), agent);
+    return match hidden {
+        Some(v) => {
+            match v {
+                JsonT::JBool(b) => { !b },
+                _ => { true }
+            }
+        },
+        None => { true }
+    };
+}
+
+fn pt_agent_pick(state: &PtAgentState, id: Str) -> Option<JsonT> {
+    let found: Option<JsonT> = pt_assoc_opt(&state.agents, id);
+    return match found {
+        Some(agent) => {
+            if pt_selectable(&agent) { Some(agent) } else { None }
+        },
+        None => { None }
+    };
+}
+
+fn pt_agent_selected_default(state: &PtAgentState) -> Option<JsonT> {
+    let by_default: Option<JsonT> = match state.default {
+        Some(id) => { pt_agent_pick(state, id) },
+        None => { None }
+    };
+    let found_default: bool = match by_default {
+        Some(_a) => { true },
+        None => { false }
+    };
+    if found_default { return by_default; };
+    let by_build: Option<JsonT> = pt_agent_pick(state, pt_lit("build"));
+    let found_build: bool = match by_build {
+        Some(_a) => { true },
+        None => { false }
+    };
+    if found_build { return by_build; };
+    let i: i64 = 0;
+    while i < len(state.agents) {
+        let agent: JsonT = json_t_clone(&state.agents[i].value);
+        if pt_selectable(&agent) { return Some(agent); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn pt_opt_str_eq(a: Option<Str>, b: Option<Str>) -> bool {
+    return match a {
+        Some(x) => {
+            match b {
+                Some(y) => { pt_eq(x, y) },
+                None => { false }
+            }
+        },
+        None => {
+            match b {
+                Some(_y) => { false },
+                None => { true }
+            }
+        }
+    };
+}
+
+fn pt_agent_list_sorted(state: &PtAgentState) -> Vec<JsonT> {
+    let agents: Vec<JsonT> = pt_values(&state.agents);
+    let selected: Option<JsonT> = pt_agent_selected_default(state);
+    return match selected {
+        None => { agents },
+        Some(sel) => {
+            let selected_id: Option<Str> = pt_string_field(pt_lit("id"), &sel);
+            let out: Vec<JsonT> = Vec::new();
+            out.push(json_t_clone(&sel));
+            let i: i64 = 0;
+            while i < len(agents) {
+                let aid: Option<Str> = pt_string_field(pt_lit("id"), &agents[i]);
+                if !pt_opt_str_eq(aid, selected_id) {
+                    out.push(json_t_clone(&agents[i]));
+                };
+                i = i + 1;
+            }
+            out
+        }
+    };
+}
+
+// ---------- command editor ----------
+
+struct PtCommandEditor {
+    state: Vec<JsonTField>,
+}
+
+fn pt_command_editor_new(state: Vec<JsonTField>) -> PtCommandEditor {
+    return PtCommandEditor { state: state };
+}
+
+fn pt_command_editor_state(editor: &PtCommandEditor) -> Vec<JsonTField> {
+    return json_t_clone_fields(&editor.state);
+}
+
+fn pt_command_info(cmd_name: Str, definition: &JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: pt_lit("name"), value: pt_str_json(cmd_name) });
+    let description: Option<JsonT> = pt_field(pt_lit("description"), definition);
+    let has_desc: bool = match description {
+        Some(_d) => { true },
+        None => { false }
+    };
+    if has_desc {
+        let desc: JsonT = match description {
+            Some(d) => { d },
+            None => { JsonT::JNull }
+        };
+        fields.push(JsonTField { key: pt_lit("description"), value: desc });
+    };
+    return JsonT::JObject(fields);
+}
+
+fn pt_command_add(editor: &PtCommandEditor, definition: &JsonT) {
+    let name: Option<Str> = pt_string_field(pt_lit("name"), definition);
+    let found: bool = match name {
+        Some(_n) => { true },
+        None => { false }
+    };
+    if !found { return; };
+    let cmd_name: Str = match name {
+        Some(n) => { n },
+        None => { pt_lit("") }
+    };
+    let info: JsonT = pt_command_info(cmd_name, definition);
+    editor.state = pt_upsert_all(json_t_clone_fields(&editor.state), cmd_name, info);
+}
+
+fn pt_command_not_found(name: Str) -> Str {
+    return pt_cat(pt_lit("Command not found: "), name);
+}
+
+// ---------- skill editor ----------
+
+struct PtSkillEditor {
+    state: Vec<JsonTField>,
+}
+
+fn pt_skill_editor_new(state: Vec<JsonTField>) -> PtSkillEditor {
+    return PtSkillEditor { state: state };
+}
+
+fn pt_skill_editor_state(editor: &PtSkillEditor) -> Vec<JsonTField> {
+    return json_t_clone_fields(&editor.state);
+}
+
+fn pt_skill_list(editor: &PtSkillEditor) -> Vec<JsonT> {
+    return pt_values(&editor.state);
+}
+
+fn pt_skill_get(editor: &PtSkillEditor, id: Str) -> Option<JsonT> {
+    return pt_assoc_opt(&editor.state, id);
+}
+
+fn pt_skill_add(editor: &PtSkillEditor, skill: &JsonT) {
+    let id: Option<Str> = pt_string_field(pt_lit("id"), skill);
+    let found: bool = match id {
+        Some(_i) => { true },
+        None => { false }
+    };
+    if !found { return; };
+    let skill_id: Str = match id {
+        Some(i) => { i },
+        None => { pt_lit("") }
+    };
+    let content: Option<JsonT> = pt_field(pt_lit("content"), skill);
+    let has_string_content: bool = match content {
+        Some(v) => {
+            match v {
+                JsonT::JString(_s) => { true },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+    let normalized: JsonT = if has_string_content {
+        json_t_clone(skill)
+    } else {
+        pt_set_field(pt_lit("content"), pt_str_json(pt_lit("")), json_t_clone(skill))
+    };
+    editor.state = pt_upsert_all(json_t_clone_fields(&editor.state), skill_id, normalized);
+}
+
+fn pt_skill_update(editor: &PtSkillEditor, id: Str, ja: &PtJsonArena, ua: &PtUpdateArena, upd_set: i64) -> PtRaised {
+    let existing: Option<JsonT> = pt_assoc_opt(&editor.state, id);
+    let found: bool = match existing {
+        Some(_e) => { true },
+        None => { false }
+    };
+    if !found { return pt_ok(); };
+    let current: JsonT = match existing {
+        Some(e) => { e },
+        None => { JsonT::JNull }
+    };
+    let res: PtUpdateRes = pt_apply_update(pt_clone(&current), ja, ua, upd_set);
+    if res.raised.raised { return res.raised; };
+    let updated: JsonT = pt_set_field(pt_lit("id"), pt_str_json(id), res.value);
+    editor.state = pt_upsert_all(json_t_clone_fields(&editor.state), id, updated);
+    return pt_ok();
+}
+
+fn pt_skill_remove(editor: &PtSkillEditor, id: Str) {
+    editor.state = pt_filter_key_ne(&editor.state, id);
+}
+
+// ---------- provider editor ----------
+
+struct PtProviderRecord {
+    provider: JsonT,
+    models: Vec<JsonTField>,
+    source_connection: Option<JsonT>,
+}
+
+// Provider state as parallel vecs (struct-of-arrays): copying a
+// PtProviderPair aggregate (JsonT + models + Option<JsonT>)
+// inlines past the fn-size limit (G38 pattern); parallel vecs
+// keep every push/assign a single-field copy.
+struct PtProviderState {
+    keys: Vec<Str>,
+    providers: Vec<JsonT>,
+    models: Vec<Vec<JsonTField>>,
+    has_sources: Vec<bool>,
+    sources: Vec<JsonT>,
+}
+
+fn pt_empty_provider_state() -> PtProviderState {
+    return PtProviderState {
+        keys: Vec::new(),
+        providers: Vec::new(),
+        models: Vec::new(),
+        has_sources: Vec::new(),
+        sources: Vec::new(),
+    };
+}
+
+fn pt_clone_opt_json(value: &Option<JsonT>) -> Option<JsonT> {
+    return match value {
+        Some(v) => { Some(json_t_clone(&v)) },
+        None => { None }
+    };
+}
+
+fn pt_empty_provider_record() -> PtProviderRecord {
+    return PtProviderRecord {
+        provider: JsonT::JNull,
+        models: Vec::new(),
+        source_connection: None,
+    };
+}
+
+fn pt_copy_record_into(dst: &PtProviderRecord, src: &PtProviderRecord) {
+    dst.provider = json_t_clone(&src.provider);
+    dst.models = json_t_clone_fields(&src.models);
+    dst.source_connection = pt_clone_opt_json(&src.source_connection);
+}
+
+fn pt_clone_provider_record(record: &PtProviderRecord) -> PtProviderRecord {
+    let out: PtProviderRecord = pt_empty_provider_record();
+    pt_copy_record_into(&out, record);
+    return out;
+}
+
+fn pt_record_with_provider(base: &PtProviderRecord, provider: JsonT) -> PtProviderRecord {
+    let out: PtProviderRecord = pt_empty_provider_record();
+    pt_copy_record_into(&out, base);
+    out.provider = provider;
+    return out;
+}
+
+fn pt_record_with_models(base: &PtProviderRecord, models: Vec<JsonTField>) -> PtProviderRecord {
+    let out: PtProviderRecord = pt_empty_provider_record();
+    pt_copy_record_into(&out, base);
+    out.models = models;
+    return out;
+}
+
+fn pt_ps_len(state: &PtProviderState) -> i64 {
+    return len(state.keys);
+}
+
+fn pt_ps_index(state: &PtProviderState, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.keys) {
+        if pt_eq(state.keys[i], id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pt_ps_push_provider(state: &PtProviderState, record: &PtProviderRecord) {
+    state.providers.push(json_t_clone(&record.provider));
+}
+
+fn pt_ps_push_models(state: &PtProviderState, record: &PtProviderRecord) {
+    state.models.push(json_t_clone_fields(&record.models));
+}
+
+fn pt_ps_push_source(state: &PtProviderState, record: &PtProviderRecord) {
+    let has: bool = match record.source_connection {
+        Some(_v) => { true },
+        None => { false }
+    };
+    state.has_sources.push(has);
+    let source: JsonT = match record.source_connection {
+        Some(v) => { json_t_clone(&v) },
+        None => { JsonT::JNull }
+    };
+    state.sources.push(source);
+}
+
+fn pt_ps_push(state: &PtProviderState, key: Str, record: &PtProviderRecord) {
+    state.keys.push(key);
+    pt_ps_push_provider(state, record);
+    pt_ps_push_models(state, record);
+    pt_ps_push_source(state, record);
+}
+
+fn pt_ps_set_provider(state: &PtProviderState, idx: i64, record: &PtProviderRecord) {
+    state.providers[idx] = json_t_clone(&record.provider);
+}
+
+fn pt_ps_set_models(state: &PtProviderState, idx: i64, record: &PtProviderRecord) {
+    state.models[idx] = json_t_clone_fields(&record.models);
+}
+
+fn pt_ps_set_source(state: &PtProviderState, idx: i64, record: &PtProviderRecord) {
+    let has: bool = match record.source_connection {
+        Some(_v) => { true },
+        None => { false }
+    };
+    state.has_sources[idx] = has;
+    let source: JsonT = match record.source_connection {
+        Some(v) => { json_t_clone(&v) },
+        None => { JsonT::JNull }
+    };
+    state.sources[idx] = source;
+}
+
+fn pt_ps_set(state: &PtProviderState, idx: i64, record: &PtProviderRecord) {
+    pt_ps_set_provider(state, idx, record);
+    pt_ps_set_models(state, idx, record);
+    pt_ps_set_source(state, idx, record);
+}
+
+fn pt_record_fill(record: &PtProviderRecord, state: &PtProviderState, idx: i64) {
+    record.provider = json_t_clone(&state.providers[idx]);
+    record.models = json_t_clone_fields(&state.models[idx]);
+    record.source_connection = if state.has_sources[idx] {
+        Some(json_t_clone(&state.sources[idx]))
+    } else {
+        None
+    };
+}
+
+fn pt_record_at(state: &PtProviderState, idx: i64) -> PtProviderRecord {
+    let out: PtProviderRecord = pt_empty_provider_record();
+    pt_record_fill(&out, state, idx);
+    return out;
+}
+
+fn pt_ps_push_at(out: &PtProviderState, state: &PtProviderState, idx: i64) {
+    out.keys.push(state.keys[idx]);
+    out.providers.push(json_t_clone(&state.providers[idx]));
+    out.models.push(json_t_clone_fields(&state.models[idx]));
+    out.has_sources.push(state.has_sources[idx]);
+    out.sources.push(json_t_clone(&state.sources[idx]));
+}
+
+fn pt_clone_provider_state(state: &PtProviderState) -> PtProviderState {
+    let out: PtProviderState = pt_empty_provider_state();
+    let i: i64 = 0;
+    while i < len(state.keys) {
+        pt_ps_push_at(&out, state, i);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_empty_provider(id: Str) -> JsonT { return pt_obj_id(id); }
+
+fn pt_index_models(models: &Vec<JsonT>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(models) {
+        let id: Option<Str> = pt_string_field(pt_lit("id"), &models[i]);
+        let found: bool = match id {
+            Some(_x) => { true },
+            None => { false }
+        };
+        if found {
+            let mid: Str = match id {
+                Some(x) => { x },
+                None => { pt_lit("") }
+            };
+            out.push(JsonTField { key: mid, value: pt_clone(&models[i]) });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct PtProviderEditor {
+    state: PtProviderState,
+}
+
+fn pt_provider_editor_new(state: PtProviderState) -> PtProviderEditor {
+    return PtProviderEditor { state: state };
+}
+
+fn pt_provider_editor_state(editor: &PtProviderEditor) -> PtProviderState {
+    return pt_clone_provider_state(&editor.state);
+}
+
+// entry: append an empty record when absent (the append persists
+// even when a later update raises, as in the original).
+fn pt_provider_entry(editor: &PtProviderEditor, id: Str) -> i64 {
+    let idx: i64 = pt_ps_index(&editor.state, id);
+    if idx >= 0 { return idx; };
+    let record: PtProviderRecord = pt_empty_provider_record();
+    record.provider = pt_empty_provider(id);
+    pt_ps_push(&editor.state, id, &record);
+    return len(editor.state.keys) - 1;
+}
+
+// replace: List.map over every matching key.
+fn pt_provider_replace(editor: &PtProviderEditor, id: Str, record: &PtProviderRecord) {
+    let i: i64 = 0;
+    while i < len(editor.state.keys) {
+        if pt_eq(editor.state.keys[i], id) {
+            pt_ps_set(&editor.state, i, record);
+        };
+        i = i + 1;
+    }
+}
+
+fn pt_push_empty_record(out: &Vec<PtProviderRecord>) {
+    out.push(pt_empty_provider_record());
+}
+
+fn pt_push_record_at(out: &Vec<PtProviderRecord>, state: &PtProviderState, idx: i64) {
+    pt_push_empty_record(out);
+    let last: i64 = len(out) - 1;
+    pt_record_fill(&out[last], state, idx);
+}
+
+fn pt_provider_list(editor: &PtProviderEditor) -> Vec<PtProviderRecord> {
+    let out: Vec<PtProviderRecord> = Vec::new();
+    let i: i64 = 0;
+    while i < len(editor.state.keys) {
+        pt_push_record_at(&out, &editor.state, i);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_provider_get(editor: &PtProviderEditor, id: Str) -> Option<PtProviderRecord> {
+    let idx: i64 = pt_ps_index(&editor.state, id);
+    if idx < 0 { return None; };
+    return Some(pt_record_at(&editor.state, idx));
+}
+
+fn pt_provider_add(editor: &PtProviderEditor, record: &PtProviderRecord) {
+    let id: Option<Str> = pt_string_field(pt_lit("id"), &record.provider);
+    let found: bool = match id {
+        Some(_x) => { true },
+        None => { false }
+    };
+    if !found { return; };
+    let pid: Str = match id {
+        Some(x) => { x },
+        None => { pt_lit("") }
+    };
+    let stored: PtProviderRecord = pt_empty_provider_record();
+    pt_copy_record_into(&stored, record);
+    stored.provider = pt_clone(&record.provider);
+    if pt_ps_index(&editor.state, pid) >= 0 {
+        pt_provider_replace(editor, pid, &stored);
+    } else {
+        pt_ps_push(&editor.state, pid, &stored);
+    };
+}
+
+fn pt_provider_update(editor: &PtProviderEditor, id: Str, ja: &PtJsonArena, ua: &PtUpdateArena, upd_set: i64) -> PtRaised {
+    let idx: i64 = pt_provider_entry(editor, id);
+    let base: PtProviderRecord = pt_record_at(&editor.state, idx);
+    let res: PtUpdateRes = pt_apply_update(pt_clone(&base.provider), ja, ua, upd_set);
+    if res.raised.raised { return res.raised; };
+    let updated: PtProviderRecord = pt_record_with_provider(&base, pt_set_field(pt_lit("id"), pt_str_json(id), res.value));
+    pt_provider_replace(editor, id, &updated);
+    return pt_ok();
+}
+
+fn pt_provider_remove(editor: &PtProviderEditor, id: Str) {
+    let out: PtProviderState = pt_empty_provider_state();
+    let i: i64 = 0;
+    while i < len(editor.state.keys) {
+        if !pt_eq(editor.state.keys[i], id) {
+            pt_ps_push_at(&out, &editor.state, i);
+        };
+        i = i + 1;
+    }
+    editor.state = out;
+}
+
+fn pt_provider_models_set(editor: &PtProviderEditor, id: Str, models: &Vec<JsonT>) {
+    let idx: i64 = pt_provider_entry(editor, id);
+    let base: PtProviderRecord = pt_record_at(&editor.state, idx);
+    let updated: PtProviderRecord = pt_record_with_models(&base, pt_index_models(models));
+    pt_provider_replace(editor, id, &updated);
+}
+
+fn pt_provider_models_update(editor: &PtProviderEditor, provider_id: Str, model_id: Str, ja: &PtJsonArena, ua: &PtUpdateArena, upd_set: i64) -> PtRaised {
+    let idx: i64 = pt_provider_entry(editor, provider_id);
+    let base: PtProviderRecord = pt_record_at(&editor.state, idx);
+    let existing: JsonT = match pt_assoc_opt(&base.models, model_id) {
+        Some(model) => { pt_clone(&model) },
+        None => { pt_obj_id_provider(model_id, provider_id) }
+    };
+    let res: PtUpdateRes = pt_apply_update(existing, ja, ua, upd_set);
+    if res.raised.raised { return res.raised; };
+    let model: JsonT = pt_set_field(pt_lit("id"), pt_str_json(model_id), res.value);
+    let updated: PtProviderRecord = pt_record_with_models(&base, pt_upsert_all(json_t_clone_fields(&base.models), model_id, model));
+    pt_provider_replace(editor, provider_id, &updated);
+    return pt_ok();
+}
+
+fn pt_provider_models_remove(editor: &PtProviderEditor, provider_id: Str, model_id: Str) {
+    let idx: i64 = pt_ps_index(&editor.state, provider_id);
+    if idx < 0 { return; };
+    let base: PtProviderRecord = pt_record_at(&editor.state, idx);
+    let updated: PtProviderRecord = pt_record_with_models(&base, pt_filter_key_ne(&base.models, model_id));
+    pt_provider_replace(editor, provider_id, &updated);
+}
+
+// ---------- model editor ----------
+
+struct PtModelPair {
+    key: Str,
+    models: Vec<JsonTField>,
+}
+
+struct PtModelDefault {
+    provider_id: Str,
+    model_id: Str,
+}
+
+struct PtModelState {
+    models: Vec<PtModelPair>,
+    default_model: Option<PtModelDefault>,
+    providers: PtProviderState,
+}
+
+fn pt_empty_model_state() -> PtModelState {
+    let models: Vec<PtModelPair> = Vec::new();
+    return PtModelState { models: models, default_model: None, providers: pt_empty_provider_state() };
+}
+
+fn pt_push_model_pair_clone(out: &Vec<PtModelPair>, pair: &PtModelPair) {
+    out.push(PtModelPair { key: pair.key, models: json_t_clone_fields(&pair.models) });
+}
+
+fn pt_clone_model_pairs(pairs: &Vec<PtModelPair>) -> Vec<PtModelPair> {
+    let out: Vec<PtModelPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        pt_push_model_pair_clone(&out, &pairs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_clone_opt_model_default(value: &Option<PtModelDefault>) -> Option<PtModelDefault> {
+    return match value {
+        Some(d) => { Some(PtModelDefault { provider_id: d.provider_id, model_id: d.model_id }) },
+        None => { None }
+    };
+}
+
+fn pt_clone_model_state(state: &PtModelState) -> PtModelState {
+    let out: PtModelState = pt_empty_model_state();
+    out.models = pt_clone_model_pairs(&state.models);
+    out.default_model = pt_clone_opt_model_default(&state.default_model);
+    out.providers = pt_clone_provider_state(&state.providers);
+    return out;
+}
+
+struct PtModelEditor {
+    state: PtModelState,
+}
+
+fn pt_model_editor_new(state: PtModelState) -> PtModelEditor {
+    return PtModelEditor { state: state };
+}
+
+fn pt_model_editor_state(editor: &PtModelEditor) -> PtModelState {
+    return pt_clone_model_state(&editor.state);
+}
+
+fn pt_model_pair_index(pairs: &Vec<PtModelPair>, provider_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if pt_eq(pairs[i].key, provider_id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pt_model_list(editor: &PtModelEditor, provider_id: Option<Str>) -> Vec<JsonT> {
+    let ids: Vec<Str> = Vec::new();
+    let has_id: bool = match provider_id {
+        Some(_x) => { true },
+        None => { false }
+    };
+    if has_id {
+        let pid: Str = match provider_id {
+            Some(x) => { x },
+            None => { pt_lit("") }
+        };
+        ids.push(pid);
+    } else {
+        let i: i64 = 0;
+        while i < len(editor.state.models) {
+            ids.push(editor.state.models[i].key);
+            i = i + 1;
+        }
+    };
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ids) {
+        let idx: i64 = pt_model_pair_index(&editor.state.models, ids[i]);
+        if idx >= 0 {
+            let j: i64 = 0;
+            while j < len(editor.state.models[idx].models) {
+                out.push(pt_clone(&editor.state.models[idx].models[j].value));
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_model_get(editor: &PtModelEditor, provider_id: Str, model_id: Str) -> Option<JsonT> {
+    let idx: i64 = pt_model_pair_index(&editor.state.models, provider_id);
+    if idx < 0 { return None; };
+    let found: Option<JsonT> = pt_assoc_opt(&editor.state.models[idx].models, model_id);
+    return match found {
+        Some(model) => { Some(pt_clone(&model)) },
+        None => { None }
+    };
+}
+
+// replace_models: List.map over every matching provider key.
+fn pt_model_replace_models(editor: &PtModelEditor, provider_id: Str, models: Vec<JsonTField>) {
+    let i: i64 = 0;
+    while i < len(editor.state.models) {
+        if pt_eq(editor.state.models[i].key, provider_id) {
+            editor.state.models[i].models = json_t_clone_fields(&models);
+        };
+        i = i + 1;
+    }
+}
+
+fn pt_model_update(editor: &PtModelEditor, provider_id: Str, model_id: Str, ja: &PtJsonArena, ua: &PtUpdateArena, upd_set: i64) -> PtRaised {
+    let idx: i64 = pt_model_pair_index(&editor.state.models, provider_id);
+    if idx < 0 { return pt_ok(); };
+    let models: Vec<JsonTField> = json_t_clone_fields(&editor.state.models[idx].models);
+    let existing: JsonT = match pt_assoc_opt(&models, model_id) {
+        Some(model) => { pt_clone(&model) },
+        None => { pt_obj_id_provider(model_id, provider_id) }
+    };
+    let res: PtUpdateRes = pt_apply_update(existing, ja, ua, upd_set);
+    if res.raised.raised { return res.raised; };
+    let with_id: JsonT = pt_set_field(pt_lit("id"), pt_str_json(model_id), res.value);
+    let model: JsonT = pt_set_field(pt_lit("providerID"), pt_str_json(provider_id), with_id);
+    pt_model_replace_models(editor, provider_id, pt_upsert_all(models, model_id, model));
+    return pt_ok();
+}
+
+fn pt_model_remove(editor: &PtModelEditor, provider_id: Str, model_id: Str) {
+    let idx: i64 = pt_model_pair_index(&editor.state.models, provider_id);
+    if idx < 0 { return; };
+    let models: Vec<JsonTField> = json_t_clone_fields(&editor.state.models[idx].models);
+    pt_model_replace_models(editor, provider_id, pt_filter_key_ne(&models, model_id));
+}
+
+fn pt_model_default_get(editor: &PtModelEditor) -> Option<PtModelDefault> {
+    return match editor.state.default_model {
+        Some(d) => { Some(PtModelDefault { provider_id: d.provider_id, model_id: d.model_id }) },
+        None => { None }
+    };
+}
+
+fn pt_model_default_set(editor: &PtModelEditor, provider_id: Str, model_id: Str) {
+    editor.state.default_model = Some(PtModelDefault { provider_id: provider_id, model_id: model_id });
+}
+
+fn pt_model_provider_list(editor: &PtModelEditor) -> Vec<PtProviderRecord> {
+    let out: Vec<PtProviderRecord> = Vec::new();
+    let i: i64 = 0;
+    while i < len(editor.state.providers.keys) {
+        pt_push_record_at(&out, &editor.state.providers, i);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_model_provider_get(editor: &PtModelEditor, id: Str) -> Option<PtProviderRecord> {
+    let idx: i64 = pt_ps_index(&editor.state.providers, id);
+    if idx < 0 { return None; };
+    return Some(pt_record_at(&editor.state.providers, idx));
+}
+
+// ---------- data-coded transform callbacks (editor ops) ----------
+
+// kind: 0 AgentUpdate(a=id, upd), 1 AgentDefault(has_a, a),
+// 2 AgentRemove(a), 3 CommandAdd(json), 4 SkillAdd(json),
+// 5 SkillUpdate(a, upd), 6 SkillRemove(a),
+// 7 ProviderAdd(json=provider, fields=models, json2=source,
+// has_a=has_source), 8 ProviderUpdate(a, upd),
+// 9 ProviderRemove(a), 10 ProviderModelsSet(a, models),
+// 11 ProviderModelsUpdate(a=pid, b=mid, upd),
+// 12 ProviderModelsRemove(a, b), 13 ModelUpdate(a, b, upd),
+// 14 ModelRemove(a, b), 15 ModelDefaultSet(a, b),
+// 16 Raise(a=msg), 17 RegisterTransform(n=op_set),
+// 18 RegisterOn(n=state, upd=op_set), 19 DisposeTransform(n),
+// 20 ReloadSelf, 21 ReloadOn(n=state).
+struct PtEditorOp {
+    kind: i64,
+    a: Str,
+    b: Str,
+    has_a: bool,
+    json: i64,
+    json2: i64,
+    upd: i64,
+    models: i64,
+    fields: i64,
+    n: i64,
+}
+
+fn pt_editor_op_new(kind: i64) -> PtEditorOp {
+    return PtEditorOp {
+        kind: kind,
+        a: pt_lit(""),
+        b: pt_lit(""),
+        has_a: false,
+        json: 0 - 1,
+        json2: 0 - 1,
+        upd: 0 - 1,
+        models: 0 - 1,
+        fields: 0 - 1,
+        n: 0 - 1,
+    };
+}
+
+fn pt_editor_op_kind(op: &PtEditorOp) -> i64 {
+    return op.kind;
+}
+
+// Per-domain editor-op application. Kinds outside the domain
+// (and control kinds 17-21) are no-ops here; Raise (16) raises
+// in every domain, as a throwing callback would.
+fn pt_apply_op_agent(ja: &PtJsonArena, ua: &PtUpdateArena, editor: &PtAgentEditor, op: &PtEditorOp) -> PtRaised {
+    if op.kind == 16 { return pt_raise(op.a); };
+    if op.kind == 0 { return pt_agent_update(editor, op.a, ja, ua, op.upd); };
+    if op.kind == 1 {
+        pt_agent_default_set(editor, if op.has_a { Some(op.a) } else { None });
+        return pt_ok();
+    };
+    if op.kind == 2 { pt_agent_remove(editor, op.a); return pt_ok(); };
+    return pt_ok();
+}
+
+fn pt_apply_op_command(ja: &PtJsonArena, editor: &PtCommandEditor, op: &PtEditorOp) -> PtRaised {
+    if op.kind == 16 { return pt_raise(op.a); };
+    if op.kind == 3 { pt_command_add(editor, &ja.items[op.json]); return pt_ok(); };
+    return pt_ok();
+}
+
+fn pt_apply_op_skill(ja: &PtJsonArena, ua: &PtUpdateArena, editor: &PtSkillEditor, op: &PtEditorOp) -> PtRaised {
+    if op.kind == 16 { return pt_raise(op.a); };
+    if op.kind == 4 { pt_skill_add(editor, &ja.items[op.json]); return pt_ok(); };
+    if op.kind == 5 { return pt_skill_update(editor, op.a, ja, ua, op.upd); };
+    if op.kind == 6 { pt_skill_remove(editor, op.a); return pt_ok(); };
+    return pt_ok();
+}
+
+fn pt_record_from_op(ja: &PtJsonArena, fa: &PtFieldArena, op: &PtEditorOp) -> PtProviderRecord {
+    let record: PtProviderRecord = pt_empty_provider_record();
+    record.provider = json_t_clone(&ja.items[op.json]);
+    record.models = json_t_clone_fields(&fa.sets[op.fields]);
+    record.source_connection = if op.has_a {
+        Some(json_t_clone(&ja.items[op.json2]))
+    } else {
+        None
+    };
+    return record;
+}
+
+fn pt_apply_op_provider(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, editor: &PtProviderEditor, op: &PtEditorOp) -> PtRaised {
+    if op.kind == 16 { return pt_raise(op.a); };
+    if op.kind == 7 {
+        let record: PtProviderRecord = pt_record_from_op(ja, fa, op);
+        pt_provider_add(editor, &record);
+        return pt_ok();
+    };
+    if op.kind == 8 { return pt_provider_update(editor, op.a, ja, ua, op.upd); };
+    if op.kind == 9 { pt_provider_remove(editor, op.a); return pt_ok(); };
+    if op.kind == 10 { pt_provider_models_set(editor, op.a, &ma2.sets[op.models]); return pt_ok(); };
+    if op.kind == 11 { return pt_provider_models_update(editor, op.a, op.b, ja, ua, op.upd); };
+    if op.kind == 12 { pt_provider_models_remove(editor, op.a, op.b); return pt_ok(); };
+    return pt_ok();
+}
+
+fn pt_apply_op_model(ja: &PtJsonArena, ua: &PtUpdateArena, editor: &PtModelEditor, op: &PtEditorOp) -> PtRaised {
+    if op.kind == 16 { return pt_raise(op.a); };
+    if op.kind == 13 { return pt_model_update(editor, op.a, op.b, ja, ua, op.upd); };
+    if op.kind == 14 { pt_model_remove(editor, op.a, op.b); return pt_ok(); };
+    if op.kind == 15 { pt_model_default_set(editor, op.a, op.b); return pt_ok(); };
+    return pt_ok();
+}
+
+// ---------- replayable transform registry (core/state.ts simple form) ----------
+
+// States travel as codec texts (see the Json codec below):
+// aggregate copies of the state structs inline past the
+// fn-size limit, Str copies do not.
+struct PtSimpleCb {
+    id: i64,
+    ops: Vec<PtEditorOp>,
+}
+
+struct PtSimpleRegistry {
+    domain: i64,
+    seed_text: Str,
+    result_text: Str,
+    callbacks: Vec<PtSimpleCb>,
+    op_sets: Vec<Vec<PtEditorOp>>,
+    next_id: i64,
+}
+
+fn pt_simple_registry_new(domain: i64, seed_text: Str) -> PtSimpleRegistry {
+    let callbacks: Vec<PtSimpleCb> = Vec::new();
+    let op_sets: Vec<Vec<PtEditorOp>> = Vec::new();
+    return PtSimpleRegistry {
+        domain: domain,
+        seed_text: seed_text,
+        result_text: seed_text,
+        callbacks: callbacks,
+        op_sets: op_sets,
+        next_id: 1,
+    };
+}
+
+fn pt_simple_add_op_set(registry: &PtSimpleRegistry, ops: Vec<PtEditorOp>) -> i64 {
+    registry.op_sets.push(ops);
+    return len(registry.op_sets) - 1;
+}
+
+fn pt_simple_register(registry: &PtSimpleRegistry, ops: Vec<PtEditorOp>) -> i64 {
+    let id: i64 = registry.next_id;
+    registry.next_id = id + 1;
+    registry.callbacks.push(PtSimpleCb { id: id, ops: ops });
+    return id;
+}
+
+fn pt_push_simple_cb(out: &Vec<PtSimpleCb>, cb: &PtSimpleCb) {
+    let ops: Vec<PtEditorOp> = cb.ops;
+    out.push(PtSimpleCb { id: cb.id, ops: ops });
+}
+
+fn pt_simple_dispose(registry: &PtSimpleRegistry, id: i64) {
+    let out: Vec<PtSimpleCb> = Vec::new();
+    let i: i64 = 0;
+    while i < len(registry.callbacks) {
+        if registry.callbacks[i].id != id {
+            pt_push_simple_cb(&out, &registry.callbacks[i]);
+        };
+        i = i + 1;
+    }
+    registry.callbacks = out;
+}
+
+// Run one callback's ops in the simple registry: editor ops and
+// Raise apply; RegisterTransform appends a callback (not applied
+// in this rebuild, matching List.iter over the captured list);
+// DisposeTransform removes by id; ReloadSelf/RegisterOn/
+// ReloadOn have no simple-registry meaning and are no-ops.
+fn pt_simple_run_ops_agent(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, registry: &PtSimpleRegistry, editor: &PtAgentEditor, ops: &Vec<PtEditorOp>) -> PtRaised {
+    let i: i64 = 0;
+    while i < len(ops) {
+        let kind: i64 = pt_editor_op_kind(&ops[i]);
+        if kind == 17 {
+            let inner: Vec<PtEditorOp> = registry.op_sets[ops[i].n];
+            let _new_id: i64 = pt_simple_register(registry, inner);
+        } else if kind == 19 {
+            pt_simple_dispose(registry, ops[i].n);
+        } else {
+            let r: PtRaised = pt_apply_op_agent(ja, ua, editor, &ops[i]);
+            if r.raised { return r; };
+        };
+        i = i + 1;
+    }
+    return pt_ok();
+}
+
+fn pt_simple_run_ops_command(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, registry: &PtSimpleRegistry, editor: &PtCommandEditor, ops: &Vec<PtEditorOp>) -> PtRaised {
+    let i: i64 = 0;
+    while i < len(ops) {
+        let kind: i64 = pt_editor_op_kind(&ops[i]);
+        if kind == 17 {
+            let inner: Vec<PtEditorOp> = registry.op_sets[ops[i].n];
+            let _new_id: i64 = pt_simple_register(registry, inner);
+        } else if kind == 19 {
+            pt_simple_dispose(registry, ops[i].n);
+        } else {
+            let r: PtRaised = pt_apply_op_command(ja, editor, &ops[i]);
+            if r.raised { return r; };
+        };
+        i = i + 1;
+    }
+    return pt_ok();
+}
+
+fn pt_simple_run_ops_skill(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, registry: &PtSimpleRegistry, editor: &PtSkillEditor, ops: &Vec<PtEditorOp>) -> PtRaised {
+    let i: i64 = 0;
+    while i < len(ops) {
+        let kind: i64 = pt_editor_op_kind(&ops[i]);
+        if kind == 17 {
+            let inner: Vec<PtEditorOp> = registry.op_sets[ops[i].n];
+            let _new_id: i64 = pt_simple_register(registry, inner);
+        } else if kind == 19 {
+            pt_simple_dispose(registry, ops[i].n);
+        } else {
+            let r: PtRaised = pt_apply_op_skill(ja, ua, editor, &ops[i]);
+            if r.raised { return r; };
+        };
+        i = i + 1;
+    }
+    return pt_ok();
+}
+
+fn pt_simple_run_ops_provider(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, registry: &PtSimpleRegistry, editor: &PtProviderEditor, ops: &Vec<PtEditorOp>) -> PtRaised {
+    let i: i64 = 0;
+    while i < len(ops) {
+        let kind: i64 = pt_editor_op_kind(&ops[i]);
+        if kind == 17 {
+            let inner: Vec<PtEditorOp> = registry.op_sets[ops[i].n];
+            let _new_id: i64 = pt_simple_register(registry, inner);
+        } else if kind == 19 {
+            pt_simple_dispose(registry, ops[i].n);
+        } else {
+            let r: PtRaised = pt_apply_op_provider(ja, ua, ma2, fa, editor, &ops[i]);
+            if r.raised { return r; };
+        };
+        i = i + 1;
+    }
+    return pt_ok();
+}
+
+fn pt_simple_run_ops_model(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, registry: &PtSimpleRegistry, editor: &PtModelEditor, ops: &Vec<PtEditorOp>) -> PtRaised {
+    let i: i64 = 0;
+    while i < len(ops) {
+        let kind: i64 = pt_editor_op_kind(&ops[i]);
+        if kind == 17 {
+            let inner: Vec<PtEditorOp> = registry.op_sets[ops[i].n];
+            let _new_id: i64 = pt_simple_register(registry, inner);
+        } else if kind == 19 {
+            pt_simple_dispose(registry, ops[i].n);
+        } else {
+            let r: PtRaised = pt_apply_op_model(ja, ua, editor, &ops[i]);
+            if r.raised { return r; };
+        };
+        i = i + 1;
+    }
+    return pt_ok();
+}
+
+fn pt_simple_snapshot(registry: &PtSimpleRegistry) -> Vec<PtSimpleCb> {
+    let snapshot: Vec<PtSimpleCb> = Vec::new();
+    let s: i64 = 0;
+    while s < len(registry.callbacks) {
+        pt_push_simple_cb(&snapshot, &registry.callbacks[s]);
+        s = s + 1;
+    }
+    return snapshot;
+}
+
+fn pt_simple_rebuild_agent(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, registry: &PtSimpleRegistry) -> PtRaised {
+    let editor: PtAgentEditor = pt_agent_editor_of_text(registry.seed_text);
+    let snapshot: Vec<PtSimpleCb> = pt_simple_snapshot(registry);
+    let i: i64 = 0;
+    while i < len(snapshot) {
+        let r: PtRaised = pt_simple_run_ops_agent(ja, ua, ma2, fa, registry, &editor, &snapshot[i].ops);
+        if r.raised { return r; };
+        i = i + 1;
+    }
+    registry.result_text = pt_agent_editor_text(&editor);
+    return pt_ok();
+}
+
+fn pt_simple_rebuild_command(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, registry: &PtSimpleRegistry) -> PtRaised {
+    let editor: PtCommandEditor = pt_command_editor_of_text(registry.seed_text);
+    let snapshot: Vec<PtSimpleCb> = pt_simple_snapshot(registry);
+    let i: i64 = 0;
+    while i < len(snapshot) {
+        let r: PtRaised = pt_simple_run_ops_command(ja, ua, ma2, fa, registry, &editor, &snapshot[i].ops);
+        if r.raised { return r; };
+        i = i + 1;
+    }
+    registry.result_text = pt_command_editor_text(&editor);
+    return pt_ok();
+}
+
+fn pt_simple_rebuild_skill(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, registry: &PtSimpleRegistry) -> PtRaised {
+    let editor: PtSkillEditor = pt_skill_editor_of_text(registry.seed_text);
+    let snapshot: Vec<PtSimpleCb> = pt_simple_snapshot(registry);
+    let i: i64 = 0;
+    while i < len(snapshot) {
+        let r: PtRaised = pt_simple_run_ops_skill(ja, ua, ma2, fa, registry, &editor, &snapshot[i].ops);
+        if r.raised { return r; };
+        i = i + 1;
+    }
+    registry.result_text = pt_skill_editor_text(&editor);
+    return pt_ok();
+}
+
+fn pt_simple_rebuild_provider(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, registry: &PtSimpleRegistry) -> PtRaised {
+    let editor: PtProviderEditor = pt_provider_editor_of_text(registry.seed_text);
+    let snapshot: Vec<PtSimpleCb> = pt_simple_snapshot(registry);
+    let i: i64 = 0;
+    while i < len(snapshot) {
+        let r: PtRaised = pt_simple_run_ops_provider(ja, ua, ma2, fa, registry, &editor, &snapshot[i].ops);
+        if r.raised { return r; };
+        i = i + 1;
+    }
+    registry.result_text = pt_provider_editor_text(&editor);
+    return pt_ok();
+}
+
+fn pt_simple_rebuild_model(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, registry: &PtSimpleRegistry) -> PtRaised {
+    let editor: PtModelEditor = pt_model_editor_of_text(registry.seed_text);
+    let snapshot: Vec<PtSimpleCb> = pt_simple_snapshot(registry);
+    let i: i64 = 0;
+    while i < len(snapshot) {
+        let r: PtRaised = pt_simple_run_ops_model(ja, ua, ma2, fa, registry, &editor, &snapshot[i].ops);
+        if r.raised { return r; };
+        i = i + 1;
+    }
+    registry.result_text = pt_model_editor_text(&editor);
+    return pt_ok();
+}
+
+fn pt_simple_rebuild(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, registry: &PtSimpleRegistry) -> PtRaised {
+    if registry.domain == 0 { return pt_simple_rebuild_agent(ja, ua, ma2, fa, registry); };
+    if registry.domain == 1 { return pt_simple_rebuild_command(ja, ua, ma2, fa, registry); };
+    if registry.domain == 2 { return pt_simple_rebuild_skill(ja, ua, ma2, fa, registry); };
+    if registry.domain == 3 { return pt_simple_rebuild_provider(ja, ua, ma2, fa, registry); };
+    return pt_simple_rebuild_model(ja, ua, ma2, fa, registry);
+}
+
+fn pt_simple_reload(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, registry: &PtSimpleRegistry) -> PtRaised {
+    return pt_simple_rebuild(ja, ua, ma2, fa, registry);
+}
+
+// ---------- session / credential client API ----------
+
+fn pt_mem_str(list: &Vec<Str>, value: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if pt_eq(list[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pt_session_methods() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pt_lit("list"));
+    out.push(pt_lit("create"));
+    out.push(pt_lit("get"));
+    out.push(pt_lit("remove"));
+    out.push(pt_lit("switchAgent"));
+    out.push(pt_lit("switchModel"));
+    out.push(pt_lit("prompt"));
+    out.push(pt_lit("generate"));
+    out.push(pt_lit("command"));
+    out.push(pt_lit("compact"));
+    out.push(pt_lit("synthetic"));
+    out.push(pt_lit("interrupt"));
+    out.push(pt_lit("update"));
+    out.push(pt_lit("move"));
+    out.push(pt_lit("context"));
+    out.push(pt_lit("wait"));
+    return out;
+}
+
+fn pt_session_form_methods() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pt_lit("list"));
+    out.push(pt_lit("create"));
+    out.push(pt_lit("get"));
+    out.push(pt_lit("reply"));
+    out.push(pt_lit("cancel"));
+    return out;
+}
+
+fn pt_session_instruction_methods() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pt_lit("list"));
+    out.push(pt_lit("put"));
+    out.push(pt_lit("remove"));
+    return out;
+}
+
+fn pt_credential_methods() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pt_lit("activate"));
+    return out;
+}
+
+struct PtResult {
+    ok: bool,
+    value: JsonT,
+    error: Str,
+}
+
+fn pt_result_ok(value: JsonT) -> PtResult {
+    return PtResult { ok: true, value: value, error: pt_lit("") };
+}
+
+fn pt_result_error(error: Str) -> PtResult {
+    return PtResult { ok: false, value: JsonT::JNull, error: error };
+}
+
+fn pt_not_found(kind: Str, id: Str) -> PtResult {
+    return pt_result_error(pt_cat(pt_cat(kind, pt_lit(" not found: ")), id));
+}
+
+// Scripted client: rules keyed by call label; kind 0 default
+// (Ok {method, params}), 1 Ok(value), 2 Error(error), 3 Ok(params).
+struct PtClientRule {
+    label: Str,
+    kind: i64,
+    value: JsonT,
+    error: Str,
+}
+
+struct PtClient {
+    rules: Vec<PtClientRule>,
+    log: Vec<Str>,
+}
+
+fn pt_client_new() -> PtClient {
+    let rules: Vec<PtClientRule> = Vec::new();
+    let log: Vec<Str> = Vec::new();
+    return PtClient { rules: rules, log: log };
+}
+
+fn pt_client_log(client: &PtClient, label: Str, params: &JsonT) {
+    let params_text: Str = json_t_to_string(json_t_clone(params));
+    client.log.push(pt_cat(pt_cat(label, pt_lit("|")), params_text));
+}
+
+fn pt_client_find_rule(client: &PtClient, label: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(client.rules) {
+        if pt_eq(client.rules[i].label, label) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pt_client_rule_result(client: &PtClient, idx: i64, params: &JsonT) -> PtResult {
+    if client.rules[idx].kind == 1 {
+        return pt_result_ok(json_t_clone(&client.rules[idx].value));
+    };
+    if client.rules[idx].kind == 2 {
+        return pt_result_error(client.rules[idx].error);
+    };
+    return pt_result_ok(json_t_clone(params));
+}
+
+fn pt_client_default_result(label: Str, params: JsonT) -> PtResult {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: pt_lit("method"), value: pt_str_json(label) });
+    fields.push(JsonTField { key: pt_lit("params"), value: params });
+    return pt_result_ok(JsonT::JObject(fields));
+}
+
+fn pt_client_call(client: &PtClient, label: Str, params: JsonT) -> PtResult {
+    pt_client_log(client, label, &params);
+    let idx: i64 = pt_client_find_rule(client, label);
+    if idx >= 0 && client.rules[idx].kind != 0 {
+        return pt_client_rule_result(client, idx, &params);
+    };
+    return pt_client_default_result(label, params);
+}
+
+// String.split_on_char '.': empty segments kept, "" -> [""].
+fn pt_split_dot(s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let n: i64 = s.len as i64;
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if str_byte(s, i as u64) == 46 {
+            out.push(str_sub(s, start as u64, (i - start) as u64));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start as u64, (n - start) as u64));
+    return out;
+}
+
+fn pt_reverse_unavailable(method_name: Str) -> PtResult {
+    return pt_result_error(pt_cat(pt_lit("Reverse RPC is not available: "), method_name));
+}
+
+fn pt_session_call(client: &PtClient, name: Str, params: &JsonT) -> PtResult {
+    let methods: Vec<Str> = pt_session_methods();
+    if !pt_mem_str(&methods, name) {
+        return pt_result_error(pt_cat(pt_lit("Reverse RPC is not available: session."), name));
+    };
+    let effective: JsonT = if pt_eq(name, pt_lit("command")) {
+        let renamed: Option<JsonT> = pt_field(pt_lit("name"), params);
+        match renamed {
+            Some(command) => { pt_set_field(pt_lit("command"), command, json_t_clone(params)) },
+            None => { json_t_clone(params) }
+        }
+    } else {
+        json_t_clone(params)
+    };
+    return pt_client_call(client, pt_cat(pt_lit("session:"), name), effective);
+}
+
+struct PtRouteRes {
+    handled: bool,
+    result: PtResult,
+}
+
+fn pt_route_some(result: PtResult) -> PtRouteRes {
+    return PtRouteRes { handled: true, result: result };
+}
+
+fn pt_route_none() -> PtRouteRes {
+    return PtRouteRes { handled: false, result: pt_result_error(pt_lit("")) };
+}
+
+fn pt_reverse_session(client: &PtClient, parts: &Vec<Str>, count: i64, method_name: Str, params: &JsonT) -> PtRouteRes {
+    if count == 2 {
+        return pt_route_some(pt_session_call(client, parts[1], params));
+    };
+    if count == 3 && pt_eq(parts[1], pt_lit("form")) {
+        let methods: Vec<Str> = pt_session_form_methods();
+        if pt_mem_str(&methods, parts[2]) {
+            return pt_route_some(pt_client_call(client, pt_cat(pt_lit("session:form."), parts[2]), json_t_clone(params)));
+        };
+        return pt_route_some(pt_reverse_unavailable(method_name));
+    };
+    if count == 4 && pt_eq(parts[1], pt_lit("instructions")) && pt_eq(parts[2], pt_lit("entry")) {
+        let methods: Vec<Str> = pt_session_instruction_methods();
+        if pt_mem_str(&methods, parts[3]) {
+            return pt_route_some(pt_client_call(client, pt_cat(pt_lit("session:instructions.entry."), parts[3]), json_t_clone(params)));
+        };
+        return pt_route_some(pt_reverse_unavailable(method_name));
+    };
+    return pt_route_none();
+}
+
+fn pt_reverse_agent(client: &PtClient, parts: &Vec<Str>, count: i64, params: &JsonT) -> PtRouteRes {
+    if count == 2 && pt_eq(parts[1], pt_lit("list")) {
+        return pt_route_some(pt_client_call(client, pt_lit("agent.list"), json_t_clone(params)));
+    };
+    if count == 2 && pt_eq(parts[1], pt_lit("get")) {
+        let id: Option<Str> = pt_string_field(pt_lit("agentID"), params);
+        return pt_route_some(match id {
+            Some(agent_id) => { pt_client_call(client, pt_lit("agent.get"), pt_str_json(agent_id)) },
+            None => { pt_result_error(pt_lit("Agent not found: ")) }
+        });
+    };
+    return pt_route_none();
+}
+
+fn pt_reverse_provider(client: &PtClient, parts: &Vec<Str>, count: i64, params: &JsonT) -> PtRouteRes {
+    if count == 2 && pt_eq(parts[1], pt_lit("list")) {
+        return pt_route_some(pt_client_call(client, pt_lit("provider.list"), JsonT::JNull));
+    };
+    if count == 2 && pt_eq(parts[1], pt_lit("get")) {
+        let id: Option<Str> = pt_string_field(pt_lit("providerID"), params);
+        return pt_route_some(match id {
+            Some(provider_id) => { pt_client_call(client, pt_lit("provider.get"), pt_str_json(provider_id)) },
+            None => { pt_result_error(pt_lit("Provider not found: ")) }
+        });
+    };
+    return pt_route_none();
+}
+
+fn pt_reverse_model(client: &PtClient, parts: &Vec<Str>, count: i64, params: &JsonT) -> PtRouteRes {
+    if count == 2 && pt_eq(parts[1], pt_lit("list")) {
+        return pt_route_some(pt_client_call(client, pt_lit("model.list"), json_t_clone(params)));
+    };
+    if count == 2 && pt_eq(parts[1], pt_lit("default")) {
+        return pt_route_some(pt_client_call(client, pt_lit("model.default"), JsonT::JNull));
+    };
+    return pt_route_none();
+}
+
+fn pt_reverse_reload_domain(domain: Str) -> bool {
+    let domains: Vec<Str> = Vec::new();
+    domains.push(pt_lit("agent"));
+    domains.push(pt_lit("command"));
+    domains.push(pt_lit("provider"));
+    domains.push(pt_lit("model"));
+    return pt_mem_str(&domains, domain);
+}
+
+fn pt_reverse_domains(client: &PtClient, parts: &Vec<Str>, count: i64, params: &JsonT) -> PtRouteRes {
+    if pt_eq(parts[0], pt_lit("agent")) {
+        return pt_reverse_agent(client, parts, count, params);
+    };
+    if pt_eq(parts[0], pt_lit("provider")) {
+        return pt_reverse_provider(client, parts, count, params);
+    };
+    if pt_eq(parts[0], pt_lit("model")) {
+        return pt_reverse_model(client, parts, count, params);
+    };
+    return pt_route_none();
+}
+
+fn pt_reverse_tail(client: &PtClient, parts: &Vec<Str>, count: i64, params: &JsonT) -> PtRouteRes {
+    if count == 2 && pt_eq(parts[0], pt_lit("credential")) && pt_eq(parts[1], pt_lit("activate")) {
+        return pt_route_some(pt_client_call(client, pt_lit("credential.activate"), json_t_clone(params)));
+    };
+    if count == 2 && pt_eq(parts[0], pt_lit("command")) && pt_eq(parts[1], pt_lit("list")) {
+        return pt_route_some(pt_client_call(client, pt_lit("command.list"), JsonT::JNull));
+    };
+    if count == 2 && pt_eq(parts[1], pt_lit("reload")) && pt_reverse_reload_domain(parts[0]) {
+        return pt_route_some(pt_client_call(client, pt_lit("reload"), pt_str_json(parts[0])));
+    };
+    return pt_route_none();
+}
+
+fn pt_reverse_handler(client: &PtClient, method_name: Str, params: &JsonT) -> PtResult {
+    let parts: Vec<Str> = pt_split_dot(method_name);
+    let count: i64 = len(parts);
+    if pt_eq(parts[0], pt_lit("session")) {
+        let r: PtRouteRes = pt_reverse_session(client, &parts, count, method_name, params);
+        if r.handled { return r.result; };
+    };
+    let d: PtRouteRes = pt_reverse_domains(client, &parts, count, params);
+    if d.handled { return d.result; };
+    let t: PtRouteRes = pt_reverse_tail(client, &parts, count, params);
+    if t.handled { return t.result; };
+    return pt_reverse_unavailable(method_name);
+}
+
+// ---------- State: group / batch / notify (core/src/state.ts) ----------
+
+struct PtTransform {
+    id: i64,
+    group_id: i64,
+    ops: Vec<PtEditorOp>,
+}
+
+struct PtGroupReg {
+    state: i64,
+    transform_id: i64,
+}
+
+struct PtGroup {
+    failed: bool,
+    registrations: Vec<PtGroupReg>,
+    report_kind: i64,
+    report_raise: Str,
+}
+
+struct PtDisposer {
+    state: i64,
+    transform_id: i64,
+}
+
+struct PtSnapshot {
+    disposers: Vec<PtDisposer>,
+}
+
+// World storage as arenas of cheap vecs (aggregate copies of a
+// monolithic world struct inline past the fn-size limit, G38
+// pattern). A world is an index w into every arena; per-State
+// data is indexed by the State index inside the per-world vecs.
+// State seed/value are codec texts (see the Json codec below):
+// texts[w][idx*2] is the seed, texts[w][idx*2+1] the value.
+// rc.scalars[w] = [batch_present, batch_active, batch_shutdown,
+// current_group, next_transform_id] (booleans as 0/1).
+struct PtSeedArena {
+    texts: Vec<Vec<Str>>,
+}
+
+struct PtMetaArenaA {
+    names: Vec<Vec<Str>>,
+    domains: Vec<Vec<i64>>,
+    transforms: Vec<Vec<Vec<PtTransform>>>,
+    dirty: Vec<Vec<bool>>,
+    closed: Vec<Vec<bool>>,
+}
+
+struct PtMetaArenaB {
+    versions: Vec<Vec<i64>>,
+    notify_kinds: Vec<Vec<i64>>,
+    published: Vec<Vec<Option<Str>>>,
+    notify_raises: Vec<Vec<Str>>,
+    notify_calls: Vec<Vec<i64>>,
+}
+
+struct PtRtArenaA {
+    groups: Vec<Vec<PtGroup>>,
+    disposers: Vec<Vec<PtDisposer>>,
+    snapshots: Vec<Vec<PtSnapshot>>,
+    events: Vec<Vec<Str>>,
+}
+
+struct PtRtArenaB {
+    on_event_log: Vec<Vec<Str>>,
+    report_log: Vec<Vec<Str>>,
+    scratch: Vec<Vec<i64>>,
+    batch_notifications: Vec<Vec<i64>>,
+}
+
+struct PtRtArenaC {
+    op_sets: Vec<Vec<Vec<PtEditorOp>>>,
+    action_sets: Vec<Vec<Vec<PtWorldAction>>>,
+    scalars: Vec<Vec<i64>>,
+    last_get: Vec<Str>,
+    last_get_raised: Vec<PtRaised>,
+}
+
+fn pt_seed_arena_new() -> PtSeedArena {
+    return PtSeedArena { texts: Vec::new() };
+}
+
+fn pt_meta_arena_a_new() -> PtMetaArenaA {
+    return PtMetaArenaA {
+        names: Vec::new(),
+        domains: Vec::new(),
+        transforms: Vec::new(),
+        dirty: Vec::new(),
+        closed: Vec::new(),
+    };
+}
+
+fn pt_meta_arena_b_new() -> PtMetaArenaB {
+    return PtMetaArenaB {
+        versions: Vec::new(),
+        notify_kinds: Vec::new(),
+        published: Vec::new(),
+        notify_raises: Vec::new(),
+        notify_calls: Vec::new(),
+    };
+}
+
+fn pt_rt_arena_a_new() -> PtRtArenaA {
+    return PtRtArenaA {
+        groups: Vec::new(),
+        disposers: Vec::new(),
+        snapshots: Vec::new(),
+        events: Vec::new(),
+    };
+}
+
+fn pt_rt_arena_b_new() -> PtRtArenaB {
+    return PtRtArenaB {
+        on_event_log: Vec::new(),
+        report_log: Vec::new(),
+        scratch: Vec::new(),
+        batch_notifications: Vec::new(),
+    };
+}
+
+fn pt_rt_arena_c_new() -> PtRtArenaC {
+    return PtRtArenaC {
+        op_sets: Vec::new(),
+        action_sets: Vec::new(),
+        scalars: Vec::new(),
+        last_get: Vec::new(),
+        last_get_raised: Vec::new(),
+    };
+}
+
+fn pt_world_create_seed(sa: &PtSeedArena) {
+    sa.texts.push(Vec::new());
+}
+
+fn pt_world_create_meta_a(ma: &PtMetaArenaA) {
+    ma.names.push(Vec::new());
+    ma.domains.push(Vec::new());
+    ma.transforms.push(Vec::new());
+    ma.dirty.push(Vec::new());
+    ma.closed.push(Vec::new());
+}
+
+fn pt_world_create_meta_b(mb: &PtMetaArenaB) {
+    mb.versions.push(Vec::new());
+    mb.notify_kinds.push(Vec::new());
+    mb.published.push(Vec::new());
+    mb.notify_raises.push(Vec::new());
+    mb.notify_calls.push(Vec::new());
+}
+
+fn pt_world_create_rt_a(ra: &PtRtArenaA) {
+    ra.groups.push(Vec::new());
+    ra.disposers.push(Vec::new());
+    ra.snapshots.push(Vec::new());
+    ra.events.push(Vec::new());
+}
+
+fn pt_world_create_rt_b(rb: &PtRtArenaB) {
+    rb.on_event_log.push(Vec::new());
+    rb.report_log.push(Vec::new());
+    rb.scratch.push(Vec::new());
+    rb.batch_notifications.push(Vec::new());
+}
+
+fn pt_world_create_rt_c(rc: &PtRtArenaC) {
+    rc.op_sets.push(Vec::new());
+    rc.action_sets.push(Vec::new());
+    let scalars: Vec<i64> = Vec::new();
+    scalars.push(0);
+    scalars.push(0);
+    scalars.push(0);
+    scalars.push(0 - 1);
+    scalars.push(1);
+    rc.scalars.push(scalars);
+    rc.last_get.push(pt_lit(""));
+    rc.last_get_raised.push(pt_ok());
+}
+
+fn pt_world_create(sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC) -> i64 {
+    pt_world_create_seed(sa);
+    pt_world_create_meta_a(ma);
+    pt_world_create_meta_b(mb);
+    pt_world_create_rt_a(ra);
+    pt_world_create_rt_b(rb);
+    pt_world_create_rt_c(rc);
+    return len(sa.texts) - 1;
+}
+
+fn pt_world_add_op_set(rc: &PtRtArenaC, w: i64, ops: Vec<PtEditorOp>) -> i64 {
+    rc.op_sets[w].push(ops);
+    return len(rc.op_sets[w]) - 1;
+}
+
+fn pt_world_add_action_set(rc: &PtRtArenaC, w: i64, actions: Vec<PtWorldAction>) -> i64 {
+    rc.action_sets[w].push(actions);
+    return len(rc.action_sets[w]) - 1;
+}
+
+fn pt_batch_present(rc: &PtRtArenaC, w: i64) -> bool { return rc.scalars[w][0] != 0; }
+fn pt_batch_active(rc: &PtRtArenaC, w: i64) -> bool { return rc.scalars[w][1] != 0; }
+fn pt_batch_shutdown(rc: &PtRtArenaC, w: i64) -> bool { return rc.scalars[w][2] != 0; }
+fn pt_current_group(rc: &PtRtArenaC, w: i64) -> i64 { return rc.scalars[w][3]; }
+
+fn pt_state_create_meta_a(ma: &PtMetaArenaA, w: i64, name: Str, domain: i64) {
+    ma.names[w].push(name);
+    ma.domains[w].push(domain);
+    ma.transforms[w].push(Vec::new());
+    ma.dirty[w].push(false);
+    ma.closed[w].push(false);
+}
+
+fn pt_state_create_meta_b(mb: &PtMetaArenaB, w: i64, notify_kind: i64) {
+    mb.versions[w].push(0);
+    mb.notify_kinds[w].push(notify_kind);
+    let no_published: Option<Str> = None;
+    mb.published[w].push(no_published);
+    mb.notify_raises[w].push(pt_lit(""));
+    mb.notify_calls[w].push(0);
+}
+
+fn pt_state_create(sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, w: i64, name: Str, domain: i64, seed_text: Str, notify_kind: i64) -> i64 {
+    sa.texts[w].push(seed_text);
+    sa.texts[w].push(seed_text);
+    pt_state_create_meta_a(ma, w, name, domain);
+    pt_state_create_meta_b(mb, w, notify_kind);
+    return len(ma.names[w]) - 1;
+}
+
+fn pt_state_invalidate(ma: &PtMetaArenaA, mb: &PtMetaArenaB, w: i64, idx: i64) {
+    ma.dirty[w][idx] = true;
+    mb.versions[w][idx] = mb.versions[w][idx] + 1;
+}
+
+fn pt_state_revision(mb: &PtMetaArenaB, w: i64, idx: i64) -> i64 {
+    return mb.versions[w][idx];
+}
+
+fn pt_group_create(ra: &PtRtArenaA, w: i64, report_kind: i64, report_raise: Str) -> i64 {
+    let registrations: Vec<PtGroupReg> = Vec::new();
+    ra.groups[w].push(PtGroup {
+        failed: false,
+        registrations: registrations,
+        report_kind: report_kind,
+        report_raise: report_raise,
+    });
+    return len(ra.groups[w]) - 1;
+}
+
+fn pt_group_failed(ra: &PtRtArenaA, w: i64, gid: i64) -> bool {
+    return ra.groups[w][gid].failed;
+}
+
+fn pt_push_transform_shallow(out: &Vec<PtTransform>, transform: &PtTransform) {
+    let ops: Vec<PtEditorOp> = transform.ops;
+    out.push(PtTransform { id: transform.id, group_id: transform.group_id, ops: ops });
+}
+
+fn pt_transform_index(ma: &PtMetaArenaA, w: i64, idx: i64, transform_id: i64) -> i64 {
+    let i: i64 = 0;
+    while i < len(ma.transforms[w][idx]) {
+        if ma.transforms[w][idx][i].id == transform_id { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// registration.remove: detach the transform (and its group
+// registration) and invalidate; false when already gone.
+fn pt_reg_remove(ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, w: i64, idx: i64, transform_id: i64) -> bool {
+    let ti: i64 = pt_transform_index(ma, w, idx, transform_id);
+    if ti < 0 { return false; };
+    let gid: i64 = ma.transforms[w][idx][ti].group_id;
+    let kept: Vec<PtTransform> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ma.transforms[w][idx]) {
+        if i != ti {
+            pt_push_transform_shallow(&kept, &ma.transforms[w][idx][i]);
+        };
+        i = i + 1;
+    }
+    ma.transforms[w][idx] = kept;
+    if gid >= 0 {
+        let regs: Vec<PtGroupReg> = Vec::new();
+        let j: i64 = 0;
+        while j < len(ra.groups[w][gid].registrations) {
+            let reg: PtGroupReg = ra.groups[w][gid].registrations[j];
+            if !(reg.state == idx && reg.transform_id == transform_id) {
+                regs.push(reg);
+            };
+            j = j + 1;
+        }
+        ra.groups[w][gid].registrations = regs;
+    };
+    pt_state_invalidate(ma, mb, w, idx);
+    return true;
+}
+
+fn pt_publish(ra: &PtRtArenaA, rb: &PtRtArenaB, mb: &PtMetaArenaB, w: i64, idx: i64, event: Str) -> PtRaised {
+    ra.events[w].push(event);
+    rb.on_event_log[w].push(event);
+    let msg: Str = mb.notify_raises[w][idx];
+    if msg.len > 0 { return pt_raise(msg); };
+    return pt_ok();
+}
+
+fn pt_notify_event(kind: i64) -> Str {
+    if kind == 1 { return pt_lit("agent.updated"); };
+    if kind == 2 { return pt_lit("command.updated"); };
+    if kind == 3 { return pt_lit("skill.updated"); };
+    if kind == 4 { return pt_lit("provider.updated"); };
+    return pt_lit("model.updated");
+}
+
+fn pt_projection_agent(text: Str) -> Str {
+    let state: PtAgentState = pt_agent_state_of_text(text);
+    return json_t_to_string(JsonT::JArray(pt_agent_list_sorted(&state)));
+}
+
+fn pt_projection_fields(text: Str) -> Str {
+    let fields: Vec<JsonTField> = pt_fields_of_text(text);
+    return json_t_to_string(JsonT::JArray(pt_values(&fields)));
+}
+
+fn pt_projection(kind: i64, text: Str) -> Str {
+    if kind == 1 { return pt_projection_agent(text); };
+    return pt_projection_fields(text);
+}
+
+// The per-State notify thunk: notify(get state) when not closed.
+fn pt_state_notify(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) -> PtRaised {
+    let kind: i64 = mb.notify_kinds[w][idx];
+    if kind == 0 { return pt_ok(); };
+    if ma.closed[w][idx] { return pt_ok(); };
+    let got: PtRaised = pt_state_get(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    if got.raised { return got; };
+    mb.notify_calls[w][idx] = mb.notify_calls[w][idx] + 1;
+    if kind == 4 || kind == 5 {
+        return pt_publish(ra, rb, mb, w, idx, pt_notify_event(kind));
+    };
+    let next: Str = pt_projection(kind, rc.last_get[w]);
+    let same: bool = match mb.published[w][idx] {
+        Some(prev) => { pt_eq(prev, next) },
+        None => { false }
+    };
+    if same { return pt_ok(); };
+    mb.published[w][idx] = Some(next);
+    return pt_publish(ra, rb, mb, w, idx, pt_notify_event(kind));
+}
+
+fn pt_state_changed(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) -> PtRaised {
+    if ma.closed[w][idx] { return pt_ok(); };
+    pt_state_invalidate(ma, mb, w, idx);
+    if pt_batch_present(rc, w) && pt_batch_active(rc, w) {
+        if pt_batch_shutdown(rc, w) {
+            ma.closed[w][idx] = true;
+        } else {
+            let queued: bool = false;
+            let i: i64 = 0;
+            while i < len(rb.batch_notifications[w]) {
+                if rb.batch_notifications[w][i] == idx { queued = true; };
+                i = i + 1;
+            }
+            if !queued { rb.batch_notifications[w].push(idx); };
+        };
+        return pt_ok();
+    };
+    return pt_state_notify(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+}
+
+fn pt_disable_group(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, gid: i64, state_name: Str, cause_text: Str) -> PtRaised {
+    if ra.groups[w][gid].failed { return pt_ok(); };
+    ra.groups[w][gid].failed = true;
+    let regs: Vec<PtGroupReg> = Vec::new();
+    let s: i64 = 0;
+    while s < len(ra.groups[w][gid].registrations) {
+        regs.push(ra.groups[w][gid].registrations[s]);
+        s = s + 1;
+    }
+    let owners: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(regs) {
+        let _removed: bool = pt_reg_remove(ma, mb, ra, w, regs[i].state, regs[i].transform_id);
+        let seen: bool = false;
+        let j: i64 = 0;
+        while j < len(owners) {
+            if owners[j] == regs[i].state { seen = true; };
+            j = j + 1;
+        }
+        if !seen { owners.push(regs[i].state); };
+        i = i + 1;
+    }
+    rb.report_log[w].push(pt_cat(pt_cat(state_name, pt_lit("|")), cause_text));
+    let report_raise: Str = ra.groups[w][gid].report_raise;
+    if report_raise.len > 0 { return pt_raise(report_raise); };
+    if ra.groups[w][gid].report_kind == 1 {
+        let k: i64 = 0;
+        while k < len(owners) {
+            let r: PtRaised = pt_state_changed(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, owners[k]);
+            if r.raised { return r; };
+            k = k + 1;
+        }
+    };
+    return pt_ok();
+}
+
+// Run one transform's ops against the rebuild editor. Control
+// ops act on the world (register/dispose/reload), mirroring a
+// callback closing over State.transform and friends.
+fn pt_run_control_op(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64, op: &PtEditorOp) -> PtRaised {
+    let kind: i64 = pt_editor_op_kind(op);
+    if kind == 17 {
+        let inner: Vec<PtEditorOp> = rc.op_sets[w][op.n];
+        let res: PtTransformRes = pt_state_transform(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, inner, true);
+        return res.raised;
+    };
+    if kind == 18 {
+        let inner: Vec<PtEditorOp> = rc.op_sets[w][op.upd];
+        let res: PtTransformRes = pt_state_transform(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, op.n, inner, true);
+        return res.raised;
+    };
+    if kind == 19 {
+        return pt_dispose_slot(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, op.n);
+    };
+    if kind == 20 {
+        return pt_state_changed(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    };
+    if kind == 21 {
+        return pt_state_changed(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, op.n);
+    };
+    return pt_ok();
+}
+
+fn pt_run_ops_agent(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64, editor: &PtAgentEditor, ops: &Vec<PtEditorOp>) -> PtRaised {
+    let i: i64 = 0;
+    while i < len(ops) {
+        let kind: i64 = pt_editor_op_kind(&ops[i]);
+        let r: PtRaised = if kind >= 17 {
+            pt_run_control_op(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &ops[i])
+        } else {
+            pt_apply_op_agent(ja, ua, editor, &ops[i])
+        };
+        if r.raised { return r; };
+        i = i + 1;
+    }
+    return pt_ok();
+}
+
+fn pt_run_ops_command(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64, editor: &PtCommandEditor, ops: &Vec<PtEditorOp>) -> PtRaised {
+    let i: i64 = 0;
+    while i < len(ops) {
+        let kind: i64 = pt_editor_op_kind(&ops[i]);
+        let r: PtRaised = if kind >= 17 {
+            pt_run_control_op(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &ops[i])
+        } else {
+            pt_apply_op_command(ja, editor, &ops[i])
+        };
+        if r.raised { return r; };
+        i = i + 1;
+    }
+    return pt_ok();
+}
+
+fn pt_run_ops_skill(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64, editor: &PtSkillEditor, ops: &Vec<PtEditorOp>) -> PtRaised {
+    let i: i64 = 0;
+    while i < len(ops) {
+        let kind: i64 = pt_editor_op_kind(&ops[i]);
+        let r: PtRaised = if kind >= 17 {
+            pt_run_control_op(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &ops[i])
+        } else {
+            pt_apply_op_skill(ja, ua, editor, &ops[i])
+        };
+        if r.raised { return r; };
+        i = i + 1;
+    }
+    return pt_ok();
+}
+
+fn pt_run_ops_provider(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64, editor: &PtProviderEditor, ops: &Vec<PtEditorOp>) -> PtRaised {
+    let i: i64 = 0;
+    while i < len(ops) {
+        let kind: i64 = pt_editor_op_kind(&ops[i]);
+        let r: PtRaised = if kind >= 17 {
+            pt_run_control_op(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &ops[i])
+        } else {
+            pt_apply_op_provider(ja, ua, ma2, fa, editor, &ops[i])
+        };
+        if r.raised { return r; };
+        i = i + 1;
+    }
+    return pt_ok();
+}
+
+fn pt_run_ops_model(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64, editor: &PtModelEditor, ops: &Vec<PtEditorOp>) -> PtRaised {
+    let i: i64 = 0;
+    while i < len(ops) {
+        let kind: i64 = pt_editor_op_kind(&ops[i]);
+        let r: PtRaised = if kind >= 17 {
+            pt_run_control_op(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &ops[i])
+        } else {
+            pt_apply_op_model(ja, ua, editor, &ops[i])
+        };
+        if r.raised { return r; };
+        i = i + 1;
+    }
+    return pt_ok();
+}
+
+fn pt_snapshot_transforms(ma: &PtMetaArenaA, w: i64, idx: i64) -> Vec<PtTransform> {
+    let snapshot: Vec<PtTransform> = Vec::new();
+    let s: i64 = 0;
+    while s < len(ma.transforms[w][idx]) {
+        pt_push_transform_shallow(&snapshot, &ma.transforms[w][idx][s]);
+        s = s + 1;
+    }
+    return snapshot;
+}
+
+// One transform step of a rebuild: returns the raised outcome
+// to propagate, or ok to continue (grouped throws disable the
+// group and the caller stops on the version check).
+fn pt_rebuild_step_raised(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64, transform: &PtTransform, r: PtRaised) -> PtRaised {
+    if !r.raised { return pt_ok(); };
+    if transform.group_id < 0 { return r; };
+    return pt_disable_group(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, transform.group_id, ma.names[w][idx], r.text);
+}
+
+fn pt_rebuild_agent(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) -> PtRaised {
+    let started: i64 = mb.versions[w][idx];
+    let editor: PtAgentEditor = pt_agent_editor_of_text(sa.texts[w][idx * 2]);
+    let snapshot: Vec<PtTransform> = pt_snapshot_transforms(ma, w, idx);
+    let i: i64 = 0;
+    while i < len(snapshot) {
+        let r: PtRaised = pt_run_ops_agent(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &editor, &snapshot[i].ops);
+        let step: PtRaised = pt_rebuild_step_raised(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &snapshot[i], r);
+        if step.raised { return step; };
+        if mb.versions[w][idx] != started {
+            i = len(snapshot);
+        } else {
+            i = i + 1;
+        };
+    }
+    if mb.versions[w][idx] != started {
+        return pt_state_get(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    };
+    sa.texts[w][idx * 2 + 1] = pt_agent_editor_text(&editor);
+    ma.dirty[w][idx] = false;
+    rc.last_get[w] = sa.texts[w][idx * 2 + 1];
+    return pt_ok();
+}
+
+fn pt_rebuild_command(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) -> PtRaised {
+    let started: i64 = mb.versions[w][idx];
+    let editor: PtCommandEditor = pt_command_editor_of_text(sa.texts[w][idx * 2]);
+    let snapshot: Vec<PtTransform> = pt_snapshot_transforms(ma, w, idx);
+    let i: i64 = 0;
+    while i < len(snapshot) {
+        let r: PtRaised = pt_run_ops_command(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &editor, &snapshot[i].ops);
+        let step: PtRaised = pt_rebuild_step_raised(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &snapshot[i], r);
+        if step.raised { return step; };
+        if mb.versions[w][idx] != started {
+            i = len(snapshot);
+        } else {
+            i = i + 1;
+        };
+    }
+    if mb.versions[w][idx] != started {
+        return pt_state_get(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    };
+    sa.texts[w][idx * 2 + 1] = pt_command_editor_text(&editor);
+    ma.dirty[w][idx] = false;
+    rc.last_get[w] = sa.texts[w][idx * 2 + 1];
+    return pt_ok();
+}
+
+fn pt_rebuild_skill(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) -> PtRaised {
+    let started: i64 = mb.versions[w][idx];
+    let editor: PtSkillEditor = pt_skill_editor_of_text(sa.texts[w][idx * 2]);
+    let snapshot: Vec<PtTransform> = pt_snapshot_transforms(ma, w, idx);
+    let i: i64 = 0;
+    while i < len(snapshot) {
+        let r: PtRaised = pt_run_ops_skill(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &editor, &snapshot[i].ops);
+        let step: PtRaised = pt_rebuild_step_raised(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &snapshot[i], r);
+        if step.raised { return step; };
+        if mb.versions[w][idx] != started {
+            i = len(snapshot);
+        } else {
+            i = i + 1;
+        };
+    }
+    if mb.versions[w][idx] != started {
+        return pt_state_get(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    };
+    sa.texts[w][idx * 2 + 1] = pt_skill_editor_text(&editor);
+    ma.dirty[w][idx] = false;
+    rc.last_get[w] = sa.texts[w][idx * 2 + 1];
+    return pt_ok();
+}
+
+fn pt_rebuild_provider(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) -> PtRaised {
+    let started: i64 = mb.versions[w][idx];
+    let editor: PtProviderEditor = pt_provider_editor_of_text(sa.texts[w][idx * 2]);
+    let snapshot: Vec<PtTransform> = pt_snapshot_transforms(ma, w, idx);
+    let i: i64 = 0;
+    while i < len(snapshot) {
+        let r: PtRaised = pt_run_ops_provider(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &editor, &snapshot[i].ops);
+        let step: PtRaised = pt_rebuild_step_raised(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &snapshot[i], r);
+        if step.raised { return step; };
+        if mb.versions[w][idx] != started {
+            i = len(snapshot);
+        } else {
+            i = i + 1;
+        };
+    }
+    if mb.versions[w][idx] != started {
+        return pt_state_get(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    };
+    sa.texts[w][idx * 2 + 1] = pt_provider_editor_text(&editor);
+    ma.dirty[w][idx] = false;
+    rc.last_get[w] = sa.texts[w][idx * 2 + 1];
+    return pt_ok();
+}
+
+fn pt_rebuild_model(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) -> PtRaised {
+    let started: i64 = mb.versions[w][idx];
+    let editor: PtModelEditor = pt_model_editor_of_text(sa.texts[w][idx * 2]);
+    let snapshot: Vec<PtTransform> = pt_snapshot_transforms(ma, w, idx);
+    let i: i64 = 0;
+    while i < len(snapshot) {
+        let r: PtRaised = pt_run_ops_model(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &editor, &snapshot[i].ops);
+        let step: PtRaised = pt_rebuild_step_raised(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, &snapshot[i], r);
+        if step.raised { return step; };
+        if mb.versions[w][idx] != started {
+            i = len(snapshot);
+        } else {
+            i = i + 1;
+        };
+    }
+    if mb.versions[w][idx] != started {
+        return pt_state_get(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    };
+    sa.texts[w][idx * 2 + 1] = pt_model_editor_text(&editor);
+    ma.dirty[w][idx] = false;
+    rc.last_get[w] = sa.texts[w][idx * 2 + 1];
+    return pt_ok();
+}
+
+fn pt_state_get(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) -> PtRaised {
+    if ma.closed[w][idx] || !ma.dirty[w][idx] {
+        rc.last_get[w] = sa.texts[w][idx * 2 + 1];
+        return pt_ok();
+    };
+    let domain: i64 = ma.domains[w][idx];
+    if domain == 0 { return pt_rebuild_agent(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx); };
+    if domain == 1 { return pt_rebuild_command(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx); };
+    if domain == 2 { return pt_rebuild_skill(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx); };
+    if domain == 3 { return pt_rebuild_provider(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx); };
+    return pt_rebuild_model(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+}
+
+struct PtTransformRes {
+    slot: i64,
+    raised: PtRaised,
+}
+
+fn pt_push_transform(ma: &PtMetaArenaA, w: i64, idx: i64, tid: i64, gid: i64, ops: Vec<PtEditorOp>) {
+    ma.transforms[w][idx].push(PtTransform { id: tid, group_id: gid, ops: ops });
+}
+
+fn pt_group_prepend_reg(ra: &PtRtArenaA, w: i64, gid: i64, idx: i64, tid: i64) {
+    let regs: Vec<PtGroupReg> = Vec::new();
+    regs.push(PtGroupReg { state: idx, transform_id: tid });
+    let i: i64 = 0;
+    while i < len(ra.groups[w][gid].registrations) {
+        regs.push(ra.groups[w][gid].registrations[i]);
+        i = i + 1;
+    }
+    ra.groups[w][gid].registrations = regs;
+}
+
+fn pt_state_transform(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64, ops: Vec<PtEditorOp>, record_slot: bool) -> PtTransformRes {
+    let gid: i64 = pt_current_group(rc, w);
+    if gid >= 0 && ra.groups[w][gid].failed {
+        let slot: i64 = 0 - 1;
+        if record_slot {
+            ra.disposers[w].push(PtDisposer { state: idx, transform_id: 0 - 1 });
+            slot = len(ra.disposers[w]) - 1;
+        };
+        return PtTransformRes { slot: slot, raised: pt_ok() };
+    };
+    let tid: i64 = rc.scalars[w][4];
+    rc.scalars[w][4] = tid + 1;
+    pt_push_transform(ma, w, idx, tid, gid, ops);
+    if gid >= 0 {
+        pt_group_prepend_reg(ra, w, gid, idx, tid);
+    };
+    let r: PtRaised = pt_state_changed(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    if r.raised {
+        return PtTransformRes { slot: 0 - 1, raised: r };
+    };
+    let slot: i64 = 0 - 1;
+    if record_slot {
+        ra.disposers[w].push(PtDisposer { state: idx, transform_id: tid });
+        slot = len(ra.disposers[w]) - 1;
+    };
+    return PtTransformRes { slot: slot, raised: pt_ok() };
+}
+
+fn pt_dispose_pair(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, disposer: PtDisposer) -> PtRaised {
+    if disposer.transform_id < 0 { return pt_ok(); };
+    if pt_reg_remove(ma, mb, ra, w, disposer.state, disposer.transform_id) {
+        return pt_state_changed(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, disposer.state);
+    };
+    return pt_ok();
+}
+
+fn pt_dispose_slot(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, slot: i64) -> PtRaised {
+    if slot < 0 || slot >= len(ra.disposers[w]) { return pt_ok(); };
+    return pt_dispose_pair(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, ra.disposers[w][slot]);
+}
+
+fn pt_state_reload(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) -> PtRaised {
+    return pt_state_changed(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+}
+
+// ---------- scripted world actions (batch/group bodies) ----------
+
+// kind: 0 Transform(state, ops=op_set), 1 Dispose(n=slot),
+// 2 DisposePair(state, n=transform_id), 3 Reload(state),
+// 4 Raise(msg), 5 Batch(shutdown, n=action_set),
+// 6 WithGroup(state=group, ops=action_set), 7 Get(state),
+// 8 SetNotifyRaise(state, msg), 9 CreateGroup(report_kind,
+// msg=report_raise), 10 ApplySnapshot(json), 11
+// DisposeSnapshot(n=handle).
+struct PtWorldAction {
+    kind: i64,
+    state: i64,
+    ops: i64,
+    n: i64,
+    shutdown: bool,
+    msg: Str,
+    json: i64,
+    report_kind: i64,
+}
+
+fn pt_world_action_new(kind: i64) -> PtWorldAction {
+    return PtWorldAction {
+        kind: kind,
+        state: 0 - 1,
+        ops: 0 - 1,
+        n: 0 - 1,
+        shutdown: false,
+        msg: pt_lit(""),
+        json: 0 - 1,
+        report_kind: 0,
+    };
+}
+
+fn pt_run_actions(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, actions: &Vec<PtWorldAction>) -> PtRaised {
+    let i: i64 = 0;
+    while i < len(actions) {
+        let r: PtRaised = pt_run_action(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, &actions[i]);
+        if r.raised { return r; };
+        i = i + 1;
+    }
+    return pt_ok();
+}
+
+fn pt_run_batch(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, shutdown: bool, actions: &Vec<PtWorldAction>) -> PtRaised {
+    if pt_batch_present(rc, w) && pt_batch_active(rc, w) && !shutdown {
+        return pt_run_actions(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, actions);
+    };
+    let prev_present: i64 = rc.scalars[w][0];
+    let prev_active: i64 = rc.scalars[w][1];
+    let prev_shutdown: i64 = rc.scalars[w][2];
+    let prev_notifications: Vec<i64> = Vec::new();
+    let p: i64 = 0;
+    while p < len(rb.batch_notifications[w]) {
+        prev_notifications.push(rb.batch_notifications[w][p]);
+        p = p + 1;
+    }
+    rc.scalars[w][0] = 1;
+    rc.scalars[w][1] = 1;
+    rc.scalars[w][2] = if shutdown { 1 } else { 0 };
+    let empty: Vec<i64> = Vec::new();
+    rb.batch_notifications[w] = empty;
+    let exit: PtRaised = pt_run_actions(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, actions);
+    let finished: Vec<i64> = Vec::new();
+    let f: i64 = 0;
+    while f < len(rb.batch_notifications[w]) {
+        finished.push(rb.batch_notifications[w][f]);
+        f = f + 1;
+    }
+    rc.scalars[w][0] = prev_present;
+    rc.scalars[w][1] = prev_active;
+    rc.scalars[w][2] = prev_shutdown;
+    rb.batch_notifications[w] = prev_notifications;
+    let first_error: PtRaised = pt_ok();
+    let i: i64 = 0;
+    while i < len(finished) {
+        let r: PtRaised = pt_state_notify(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, finished[i]);
+        if r.raised && !first_error.raised {
+            first_error = r;
+        };
+        i = i + 1;
+    }
+    if exit.raised { return exit; };
+    return first_error;
+}
+
+fn pt_with_group(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, gid: i64, actions: &Vec<PtWorldAction>) -> PtRaised {
+    let previous: i64 = rc.scalars[w][3];
+    rc.scalars[w][3] = gid;
+    let r: PtRaised = pt_run_actions(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, actions);
+    rc.scalars[w][3] = previous;
+    return r;
+}
+
+fn pt_run_action_transform(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, action: &PtWorldAction) -> PtRaised {
+    let ops: Vec<PtEditorOp> = rc.op_sets[w][action.ops];
+    let res: PtTransformRes = pt_state_transform(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, action.state, ops, true);
+    if res.raised.raised { return res.raised; };
+    rb.scratch[w].push(res.slot);
+    return pt_ok();
+}
+
+fn pt_run_action_get(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, action: &PtWorldAction) -> PtRaised {
+    let got: PtRaised = pt_state_get(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, action.state);
+    rc.last_get_raised[w] = got;
+    return got;
+}
+
+fn pt_run_action_batch(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, action: &PtWorldAction) -> PtRaised {
+    let actions: Vec<PtWorldAction> = rc.action_sets[w][action.n];
+    return pt_run_batch(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, action.shutdown, &actions);
+}
+
+fn pt_run_action_with_group(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, action: &PtWorldAction) -> PtRaised {
+    let actions: Vec<PtWorldAction> = rc.action_sets[w][action.ops];
+    return pt_with_group(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, action.state, &actions);
+}
+
+fn pt_run_action_apply_snapshot(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, action: &PtWorldAction) -> PtRaised {
+    let res: PtSnapshotRes = pt_apply_snapshot(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, &ja.items[action.json]);
+    if res.raised.raised { return res.raised; };
+    rb.scratch[w].push(res.handle);
+    return pt_ok();
+}
+
+fn pt_run_action_create_group(ra: &PtRtArenaA, rb: &PtRtArenaB, w: i64, action: &PtWorldAction) -> PtRaised {
+    let gid: i64 = pt_group_create(ra, w, action.report_kind, action.msg);
+    rb.scratch[w].push(gid);
+    return pt_ok();
+}
+
+fn pt_run_action(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, action: &PtWorldAction) -> PtRaised {
+    if action.kind == 0 { return pt_run_action_transform(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, action); };
+    if action.kind == 1 { return pt_dispose_slot(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, action.n); };
+    if action.kind == 2 {
+        return pt_dispose_pair(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, PtDisposer { state: action.state, transform_id: action.n });
+    };
+    if action.kind == 3 { return pt_state_changed(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, action.state); };
+    if action.kind == 4 { return pt_raise(action.msg); };
+    if action.kind == 5 { return pt_run_action_batch(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, action); };
+    if action.kind == 6 { return pt_run_action_with_group(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, action); };
+    if action.kind == 7 { return pt_run_action_get(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, action); };
+    if action.kind == 8 {
+        mb.notify_raises[w][action.state] = action.msg;
+        return pt_ok();
+    };
+    if action.kind == 9 { return pt_run_action_create_group(ra, rb, w, action); };
+    if action.kind == 10 { return pt_run_action_apply_snapshot(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, action); };
+    return pt_dispose_snapshot(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, action.n);
+}
+
+// ---------- seed decoding (domain registries over State) ----------
+
+fn pt_push_agent_json(agents: &Vec<JsonTField>, item: &JsonT) {
+    let id: Option<Str> = pt_string_field(pt_lit("id"), item);
+    let found: bool = match id {
+        Some(_x) => { true },
+        None => { false }
+    };
+    if found {
+        let aid: Str = match id {
+            Some(x) => { x },
+            None => { pt_lit("") }
+        };
+        agents.push(JsonTField { key: aid, value: json_t_clone(item) });
+    };
+}
+
+fn pt_agents_from_array(agents: &Vec<JsonTField>, items: &Vec<JsonT>) {
+    let i: i64 = 0;
+    while i < len(items) {
+        pt_push_agent_json(agents, &items[i]);
+        i = i + 1;
+    }
+}
+
+fn pt_agents_from_object(agents: &Vec<JsonTField>, fields: &Vec<JsonTField>) {
+    let i: i64 = 0;
+    while i < len(fields) {
+        agents.push(JsonTField { key: fields[i].key, value: json_t_clone(&fields[i].value) });
+        i = i + 1;
+    }
+}
+
+fn pt_agents_fill(agents: &Vec<JsonTField>, inner: &JsonT) {
+    match inner {
+        JsonT::JArray(items) => { pt_agents_from_array(agents, &items); },
+        JsonT::JObject(fields) => { pt_agents_from_object(agents, &fields); },
+        _ => { agents = agents; }
+    }
+}
+
+fn pt_agent_state_of_json(value: &JsonT) -> PtAgentState {
+    let agents: Vec<JsonTField> = Vec::new();
+    let agents_field: Option<JsonT> = pt_field(pt_lit("agents"), value);
+    let has: bool = match agents_field {
+        Some(_v) => { true },
+        None => { false }
+    };
+    if has {
+        let inner: JsonT = match agents_field {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        pt_agents_fill(&agents, &inner);
+    };
+    return PtAgentState { agents: agents, default: pt_string_field(pt_lit("default"), value) };
+}
+
+fn pt_named_state_of_json(value: &JsonT, key_name: Str) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    match value {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                let key: Option<Str> = pt_string_field(key_name, &items[i]);
+                let found: bool = match key {
+                    Some(_x) => { true },
+                    None => { false }
+                };
+                if found {
+                    let k: Str = match key {
+                        Some(x) => { x },
+                        None => { pt_lit("") }
+                    };
+                    out.push(JsonTField { key: k, value: json_t_clone(&items[i]) });
+                };
+                i = i + 1;
+            }
+        },
+        JsonT::JObject(fields) => {
+            let i: i64 = 0;
+            while i < len(fields) {
+                out.push(JsonTField { key: fields[i].key, value: json_t_clone(&fields[i].value) });
+                i = i + 1;
+            }
+        },
+        _ => { out = out; }
+    }
+    return out;
+}
+
+fn pt_command_state_of_json(value: &JsonT) -> Vec<JsonTField> {
+    return pt_named_state_of_json(value, pt_lit("name"));
+}
+
+fn pt_skill_state_of_json(value: &JsonT) -> Vec<JsonTField> {
+    return pt_named_state_of_json(value, pt_lit("id"));
+}
+
+fn pt_record_fill_provider(record: &PtProviderRecord, value: &JsonT) -> bool {
+    let provider: Option<JsonT> = pt_field(pt_lit("provider"), value);
+    let has: bool = match provider {
+        Some(_v) => { true },
+        None => { false }
+    };
+    if !has { return false; };
+    record.provider = match provider {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+    return true;
+}
+
+fn pt_record_fill_models_from(record: &PtProviderRecord, inner: &JsonT) {
+    match inner {
+        JsonT::JArray(items) => { record.models = pt_index_models(&items); },
+        JsonT::JObject(fields) => { record.models = json_t_clone_fields(&fields); },
+        _ => { record = record; }
+    }
+}
+
+fn pt_record_fill_models(record: &PtProviderRecord, value: &JsonT) {
+    let models_field: Option<JsonT> = pt_field(pt_lit("models"), value);
+    let has_models: bool = match models_field {
+        Some(_v) => { true },
+        None => { false }
+    };
+    if has_models {
+        let inner: JsonT = match models_field {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        pt_record_fill_models_from(record, &inner);
+    };
+}
+
+fn pt_record_fill_source(record: &PtProviderRecord, value: &JsonT) {
+    let source: Option<JsonT> = pt_field(pt_lit("sourceConnection"), value);
+    record.source_connection = match source {
+        Some(v) => {
+            match v {
+                JsonT::JNull => { None },
+                _ => { Some(v) }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn pt_provider_record_of_json(value: &JsonT) -> Option<PtProviderRecord> {
+    let record: PtProviderRecord = pt_empty_provider_record();
+    if !pt_record_fill_provider(&record, value) { return None; };
+    pt_record_fill_models(&record, value);
+    pt_record_fill_source(&record, value);
+    return Some(record);
+}
+
+fn pt_provider_push_record(out: &PtProviderState, key: Str, rec: &PtProviderRecord, require_id: bool) {
+    if require_id {
+        let id: Option<Str> = pt_string_field(pt_lit("id"), &rec.provider);
+        let found: bool = match id {
+            Some(_x) => { true },
+            None => { false }
+        };
+        if !found { return; };
+        let pid: Str = match id {
+            Some(x) => { x },
+            None => { pt_lit("") }
+        };
+        pt_ps_push(out, pid, rec);
+    } else {
+        pt_ps_push(out, key, rec);
+    };
+}
+
+fn pt_provider_state_push_json(out: &PtProviderState, key: Str, item: &JsonT, require_id: bool) {
+    let record: Option<PtProviderRecord> = pt_provider_record_of_json(item);
+    match record {
+        Some(r) => { pt_provider_push_record(out, key, &r, require_id); },
+        None => { out = out; }
+    }
+}
+
+fn pt_provider_state_of_json(value: &JsonT) -> PtProviderState {
+    let out: PtProviderState = pt_empty_provider_state();
+    match value {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                pt_provider_state_push_json(&out, pt_lit(""), &items[i], true);
+                i = i + 1;
+            }
+        },
+        JsonT::JObject(fields) => {
+            let i: i64 = 0;
+            while i < len(fields) {
+                pt_provider_state_push_json(&out, fields[i].key, &fields[i].value, false);
+                i = i + 1;
+            }
+        },
+        _ => { out = out; }
+    }
+    return out;
+}
+
+fn pt_model_pair_models(value: &JsonT) -> Vec<JsonTField> {
+    return match value {
+        JsonT::JArray(items) => { pt_index_models(&items) },
+        JsonT::JObject(inner_fields) => { json_t_clone_fields(&inner_fields) },
+        _ => { Vec::new() }
+    };
+}
+
+fn pt_model_pairs_fill(models: &Vec<PtModelPair>, fields: &Vec<JsonTField>) {
+    let i: i64 = 0;
+    while i < len(fields) {
+        let pair_models: Vec<JsonTField> = pt_model_pair_models(&fields[i].value);
+        models.push(PtModelPair { key: fields[i].key, models: pair_models });
+        i = i + 1;
+    }
+}
+
+fn pt_model_pairs_from(models: &Vec<PtModelPair>, inner: &JsonT) {
+    match inner {
+        JsonT::JObject(fields) => { pt_model_pairs_fill(models, &fields); },
+        _ => { models = models; }
+    }
+}
+
+fn pt_model_pairs_of_json(value: &JsonT) -> Vec<PtModelPair> {
+    let models: Vec<PtModelPair> = Vec::new();
+    let models_field: Option<JsonT> = pt_field(pt_lit("models"), value);
+    let has: bool = match models_field {
+        Some(_v) => { true },
+        None => { false }
+    };
+    if has {
+        let inner: JsonT = match models_field {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        pt_model_pairs_from(&models, &inner);
+    };
+    return models;
+}
+
+fn pt_model_default_of_json(value: &JsonT) -> Option<PtModelDefault> {
+    let default_field: Option<JsonT> = pt_field(pt_lit("defaultModel"), value);
+    return match default_field {
+        Some(d) => {
+            let pid: Option<Str> = pt_string_field(pt_lit("providerID"), &d);
+            let mid: Option<Str> = pt_string_field(pt_lit("modelID"), &d);
+            let both: bool = match pid {
+                Some(_p) => {
+                    match mid {
+                        Some(_m) => { true },
+                        None => { false }
+                    }
+                },
+                None => { false }
+            };
+            if both {
+                let p: Str = match pid {
+                    Some(x) => { x },
+                    None => { pt_lit("") }
+                };
+                let m: Str = match mid {
+                    Some(x) => { x },
+                    None => { pt_lit("") }
+                };
+                Some(PtModelDefault { provider_id: p, model_id: m })
+            } else {
+                None
+            }
+        },
+        None => { None }
+    };
+}
+
+fn pt_model_state_of_json(providers: PtProviderState, value: &JsonT) -> PtModelState {
+    let state: PtModelState = pt_empty_model_state();
+    state.models = pt_model_pairs_of_json(value);
+    state.default_model = pt_model_default_of_json(value);
+    state.providers = providers;
+    return state;
+}
+
+fn pt_seed_field(seed: &JsonT, name: Str) -> JsonT {
+    let found: Option<JsonT> = pt_field(name, seed);
+    return match found {
+        Some(v) => { v },
+        None => {
+            let fields: Vec<JsonTField> = Vec::new();
+            JsonT::JObject(fields)
+        }
+    };
+}
+
+fn pt_create_registry(sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, w: i64, seed: &JsonT) {
+    let agent_json: JsonT = pt_seed_field(seed, pt_lit("agent"));
+    let agent_seed: PtAgentState = pt_agent_state_of_json(&agent_json);
+    let _a: i64 = pt_state_create(sa, ma, mb, w, pt_lit("agent"), 0, pt_agent_state_text(&agent_seed), 1);
+    let command_json: JsonT = pt_seed_field(seed, pt_lit("command"));
+    let command_seed: Vec<JsonTField> = pt_command_state_of_json(&command_json);
+    let _c: i64 = pt_state_create(sa, ma, mb, w, pt_lit("command"), 1, pt_fields_text(&command_seed), 2);
+    let skill_json: JsonT = pt_seed_field(seed, pt_lit("skill"));
+    let skill_seed: Vec<JsonTField> = pt_skill_state_of_json(&skill_json);
+    let _s: i64 = pt_state_create(sa, ma, mb, w, pt_lit("skill"), 2, pt_fields_text(&skill_seed), 3);
+    let provider_json: JsonT = pt_seed_field(seed, pt_lit("provider"));
+    let provider_seed: PtProviderState = pt_provider_state_of_json(&provider_json);
+    let _p: i64 = pt_state_create(sa, ma, mb, w, pt_lit("provider"), 3, pt_provider_state_text(&provider_seed), 4);
+    let model_json: JsonT = pt_seed_field(seed, pt_lit("model"));
+    let model_seed: PtModelState = pt_model_state_of_json(pt_clone_provider_state(&provider_seed), &model_json);
+    let _m: i64 = pt_state_create(sa, ma, mb, w, pt_lit("model"), 4, pt_model_state_text(&model_seed), 5);
+}
+
+fn pt_registry_events(ra: &PtRtArenaA, w: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ra.events[w]) {
+        out.push(ra.events[w][i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_push_provider_source(fields: &Vec<JsonTField>, record: &PtProviderRecord) {
+    let has_source: bool = match record.source_connection {
+        Some(_v) => { true },
+        None => { false }
+    };
+    if has_source {
+        let source: JsonT = match record.source_connection {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        fields.push(JsonTField { key: pt_lit("sourceConnection"), value: source });
+    };
+}
+
+fn pt_provider_json(record: &PtProviderRecord) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: pt_lit("provider"), value: json_t_clone(&record.provider) });
+    fields.push(JsonTField { key: pt_lit("models"), value: JsonT::JObject(json_t_clone_fields(&record.models)) });
+    pt_push_provider_source(&fields, record);
+    return JsonT::JObject(fields);
+}
+
+fn pt_push_provider_json(fields: &Vec<JsonTField>, state: &PtProviderState, idx: i64) {
+    let record: PtProviderRecord = pt_record_at(state, idx);
+    fields.push(JsonTField { key: state.keys[idx], value: pt_provider_json(&record) });
+}
+
+fn pt_providers_json(state: &PtProviderState) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.keys) {
+        pt_push_provider_json(&fields, state, i);
+        i = i + 1;
+    }
+    return JsonT::JObject(fields);
+}
+
+struct PtSeedRes {
+    raised: PtRaised,
+    json: JsonT,
+}
+
+fn pt_seed_json_agent(agent_text: Str) -> JsonT {
+    let agents: PtAgentState = pt_agent_state_of_text(agent_text);
+    let agent_fields: Vec<JsonTField> = Vec::new();
+    agent_fields.push(JsonTField { key: pt_lit("agents"), value: JsonT::JObject(json_t_clone_fields(&agents.agents)) });
+    let has_default: bool = match agents.default {
+        Some(_d) => { true },
+        None => { false }
+    };
+    if has_default {
+        let d: Str = match agents.default {
+            Some(x) => { x },
+            None => { pt_lit("") }
+        };
+        agent_fields.push(JsonTField { key: pt_lit("default"), value: pt_str_json(d) });
+    };
+    return JsonT::JObject(agent_fields);
+}
+
+fn pt_model_pair_fields(models: &PtModelState) -> Vec<JsonTField> {
+    let model_pair_fields: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(models.models) {
+        model_pair_fields.push(JsonTField { key: models.models[i].key, value: JsonT::JObject(json_t_clone_fields(&models.models[i].models)) });
+        i = i + 1;
+    }
+    return model_pair_fields;
+}
+
+fn pt_push_model_default(fields: &Vec<JsonTField>, models: &PtModelState) {
+    let has_model_default: bool = match models.default_model {
+        Some(_d) => { true },
+        None => { false }
+    };
+    if has_model_default {
+        let d: PtModelDefault = match models.default_model {
+            Some(x) => { x },
+            None => { PtModelDefault { provider_id: pt_lit(""), model_id: pt_lit("") } }
+        };
+        let default_fields: Vec<JsonTField> = Vec::new();
+        default_fields.push(JsonTField { key: pt_lit("providerID"), value: pt_str_json(d.provider_id) });
+        default_fields.push(JsonTField { key: pt_lit("modelID"), value: pt_str_json(d.model_id) });
+        fields.push(JsonTField { key: pt_lit("defaultModel"), value: JsonT::JObject(default_fields) });
+    };
+}
+
+fn pt_seed_json_model(model_text: Str, provider_text: Str) -> JsonT {
+    let models: PtModelState = pt_model_state_of_text(model_text);
+    let providers: PtProviderState = pt_provider_state_of_text(provider_text);
+    let model_fields: Vec<JsonTField> = Vec::new();
+    model_fields.push(JsonTField { key: pt_lit("models"), value: JsonT::JObject(pt_model_pair_fields(&models)) });
+    model_fields.push(JsonTField { key: pt_lit("providers"), value: pt_providers_json(&providers) });
+    pt_push_model_default(&model_fields, &models);
+    return JsonT::JObject(model_fields);
+}
+
+fn pt_seed_collect_one(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64, texts: &Vec<Str>) -> PtRaised {
+    let r: PtRaised = pt_state_get(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    if r.raised { return r; };
+    texts.push(rc.last_get[w]);
+    return pt_ok();
+}
+
+// Evaluation order mirrors the OCaml record construction:
+// agents, providers, models, commands, skills. texts becomes
+// [agent, provider, model, command, skill].
+fn pt_seed_collect(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, texts: &Vec<Str>) -> PtRaised {
+    let r: PtRaised = pt_seed_collect_one(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, 0, texts);
+    if r.raised { return r; };
+    let r2: PtRaised = pt_seed_collect_one(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, 3, texts);
+    if r2.raised { return r2; };
+    let r3: PtRaised = pt_seed_collect_one(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, 4, texts);
+    if r3.raised { return r3; };
+    let r4: PtRaised = pt_seed_collect_one(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, 1, texts);
+    if r4.raised { return r4; };
+    return pt_seed_collect_one(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, 2, texts);
+}
+
+fn pt_push_seed_agent(fields: &Vec<JsonTField>, text: Str) {
+    fields.push(JsonTField { key: pt_lit("agent"), value: pt_seed_json_agent(text) });
+}
+
+fn pt_push_seed_command(fields: &Vec<JsonTField>, text: Str) {
+    fields.push(JsonTField { key: pt_lit("command"), value: JsonT::JObject(pt_fields_of_text(text)) });
+}
+
+fn pt_push_seed_skill(fields: &Vec<JsonTField>, text: Str) {
+    fields.push(JsonTField { key: pt_lit("skill"), value: JsonT::JObject(pt_fields_of_text(text)) });
+}
+
+fn pt_push_seed_provider(fields: &Vec<JsonTField>, text: Str) {
+    let providers_state: PtProviderState = pt_provider_state_of_text(text);
+    fields.push(JsonTField { key: pt_lit("provider"), value: pt_providers_json(&providers_state) });
+}
+
+fn pt_push_seed_model(fields: &Vec<JsonTField>, model_text: Str, provider_text: Str) {
+    fields.push(JsonTField { key: pt_lit("model"), value: pt_seed_json_model(model_text, provider_text) });
+}
+
+fn pt_seed_build_json(texts: &Vec<Str>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    pt_push_seed_agent(&fields, texts[0]);
+    pt_push_seed_command(&fields, texts[3]);
+    pt_push_seed_skill(&fields, texts[4]);
+    pt_push_seed_provider(&fields, texts[1]);
+    pt_push_seed_model(&fields, texts[2], texts[1]);
+    return JsonT::JObject(fields);
+}
+
+fn pt_registry_seed_json(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64) -> PtSeedRes {
+    let texts: Vec<Str> = Vec::new();
+    let r: PtRaised = pt_seed_collect(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, &texts);
+    if r.raised {
+        return PtSeedRes { raised: r, json: JsonT::JNull };
+    };
+    return PtSeedRes { raised: pt_ok(), json: pt_seed_build_json(&texts) };
+}
+
+// ---------- apply_snapshot ----------
+
+struct PtSnapshotRes {
+    raised: PtRaised,
+    handle: i64,
+}
+
+fn pt_replace_upd_set(ja: &PtJsonArena, ua: &PtUpdateArena, value: &JsonT) -> i64 {
+    let ops: Vec<PtUpdateOp> = Vec::new();
+    ops.push(PtUpdateOp { kind: 2, key: pt_lit(""), json: pt_json_arena_add(ja, value) });
+    return pt_update_arena_add(ua, ops);
+}
+
+fn pt_push_agent_update_op(ja: &PtJsonArena, ua: &PtUpdateArena, ops: &Vec<PtEditorOp>, id: Str, value: &JsonT) {
+    let cloned: JsonT = pt_clone(value);
+    let op: PtEditorOp = pt_editor_op_new(0);
+    op.a = id;
+    op.upd = pt_replace_upd_set(ja, ua, &cloned);
+    ops.push(op);
+}
+
+fn pt_snapshot_agent_ops(ja: &PtJsonArena, ua: &PtUpdateArena, agent: &JsonT) -> Vec<PtEditorOp> {
+    let state: PtAgentState = pt_agent_state_of_json(agent);
+    let ops: Vec<PtEditorOp> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.agents) {
+        pt_push_agent_update_op(ja, ua, &ops, state.agents[i].key, &state.agents[i].value);
+        i = i + 1;
+    }
+    let has_default: bool = match state.default {
+        Some(_d) => { true },
+        None => { false }
+    };
+    if has_default {
+        let op: PtEditorOp = pt_editor_op_new(1);
+        op.has_a = true;
+        op.a = match state.default {
+            Some(x) => { x },
+            None => { pt_lit("") }
+        };
+        ops.push(op);
+    };
+    return ops;
+}
+
+fn pt_push_command_add_op(ja: &PtJsonArena, ops: &Vec<PtEditorOp>, value: &JsonT) {
+    let cloned: JsonT = pt_clone(value);
+    let op: PtEditorOp = pt_editor_op_new(3);
+    op.json = pt_json_arena_add(ja, &cloned);
+    ops.push(op);
+}
+
+fn pt_snapshot_command_ops(ja: &PtJsonArena, command: &JsonT) -> Vec<PtEditorOp> {
+    let state: Vec<JsonTField> = pt_command_state_of_json(command);
+    let ops: Vec<PtEditorOp> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state) {
+        pt_push_command_add_op(ja, &ops, &state[i].value);
+        i = i + 1;
+    }
+    return ops;
+}
+
+fn pt_push_skill_add_op(ja: &PtJsonArena, ops: &Vec<PtEditorOp>, value: &JsonT) {
+    let cloned: JsonT = pt_clone(value);
+    let op: PtEditorOp = pt_editor_op_new(4);
+    op.json = pt_json_arena_add(ja, &cloned);
+    ops.push(op);
+}
+
+fn pt_snapshot_skill_ops(ja: &PtJsonArena, skill: &JsonT) -> Vec<PtEditorOp> {
+    let state: Vec<JsonTField> = pt_skill_state_of_json(skill);
+    let ops: Vec<PtEditorOp> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state) {
+        pt_push_skill_add_op(ja, &ops, &state[i].value);
+        i = i + 1;
+    }
+    return ops;
+}
+
+fn pt_push_provider_add_op(ja: &PtJsonArena, fa: &PtFieldArena, ops: &Vec<PtEditorOp>, state: &PtProviderState, idx: i64) {
+    let op: PtEditorOp = pt_editor_op_new(7);
+    op.json = pt_json_arena_add(ja, &state.providers[idx]);
+    op.fields = pt_field_arena_add(fa, json_t_clone_fields(&state.models[idx]));
+    op.has_a = state.has_sources[idx];
+    if state.has_sources[idx] {
+        op.json2 = pt_json_arena_add(ja, &state.sources[idx]);
+    };
+    ops.push(op);
+}
+
+fn pt_snapshot_provider_ops(ja: &PtJsonArena, fa: &PtFieldArena, provider: &JsonT) -> Vec<PtEditorOp> {
+    let state: PtProviderState = pt_provider_state_of_json(provider);
+    let ops: Vec<PtEditorOp> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.keys) {
+        pt_push_provider_add_op(ja, fa, &ops, &state, i);
+        i = i + 1;
+    }
+    return ops;
+}
+
+fn pt_push_model_update_op(ja: &PtJsonArena, ua: &PtUpdateArena, ops: &Vec<PtEditorOp>, provider_id: Str, model_id: Str, value: &JsonT) {
+    let cloned: JsonT = pt_clone(value);
+    let op: PtEditorOp = pt_editor_op_new(13);
+    op.a = provider_id;
+    op.b = model_id;
+    op.upd = pt_replace_upd_set(ja, ua, &cloned);
+    ops.push(op);
+}
+
+fn pt_snapshot_model_ops(ja: &PtJsonArena, ua: &PtUpdateArena, model: &JsonT) -> Vec<PtEditorOp> {
+    let state: PtModelState = pt_model_state_of_json(pt_empty_provider_state(), model);
+    let ops: Vec<PtEditorOp> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.models) {
+        let j: i64 = 0;
+        while j < len(state.models[i].models) {
+            pt_push_model_update_op(ja, ua, &ops, state.models[i].key, state.models[i].models[j].key, &state.models[i].models[j].value);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let has_default: bool = match state.default_model {
+        Some(_d) => { true },
+        None => { false }
+    };
+    if has_default {
+        let d: PtModelDefault = match state.default_model {
+            Some(x) => { x },
+            None => { PtModelDefault { provider_id: pt_lit(""), model_id: pt_lit("") } }
+        };
+        let op: PtEditorOp = pt_editor_op_new(15);
+        op.a = d.provider_id;
+        op.b = d.model_id;
+        ops.push(op);
+    };
+    return ops;
+}
+
+fn pt_snapshot_transform(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64, ops: Vec<PtEditorOp>, disposers: &Vec<PtDisposer>) -> PtRaised {
+    let tid_before: i64 = rc.scalars[w][4];
+    let res: PtTransformRes = pt_state_transform(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx, ops, false);
+    if res.raised.raised { return res.raised; };
+    let present: i64 = pt_transform_index(ma, w, idx, tid_before);
+    let tid: i64 = if present >= 0 { tid_before } else { 0 - 1 };
+    disposers.push(PtDisposer { state: idx, transform_id: tid });
+    return pt_ok();
+}
+
+fn pt_snapshot_push_agent(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, rc: &PtRtArenaC, w: i64, actions: &Vec<PtWorldAction>, snapshot: &JsonT) {
+    let found: Option<JsonT> = pt_field(pt_lit("agent"), snapshot);
+    let has: bool = match found {
+        Some(_v) => { true },
+        None => { false }
+    };
+    if has {
+        let value: JsonT = match found {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        let action: PtWorldAction = pt_world_action_new(0);
+        action.state = 0;
+        action.ops = pt_world_add_op_set(rc, w, pt_snapshot_agent_ops(ja, ua, &value));
+        actions.push(action);
+    };
+}
+
+fn pt_snapshot_push_command(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, rc: &PtRtArenaC, w: i64, actions: &Vec<PtWorldAction>, snapshot: &JsonT) {
+    let found: Option<JsonT> = pt_field(pt_lit("command"), snapshot);
+    let has: bool = match found {
+        Some(_v) => { true },
+        None => { false }
+    };
+    if has {
+        let value: JsonT = match found {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        let action: PtWorldAction = pt_world_action_new(0);
+        action.state = 1;
+        action.ops = pt_world_add_op_set(rc, w, pt_snapshot_command_ops(ja, &value));
+        actions.push(action);
+    };
+}
+
+fn pt_snapshot_push_skill(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, rc: &PtRtArenaC, w: i64, actions: &Vec<PtWorldAction>, snapshot: &JsonT) {
+    let found: Option<JsonT> = pt_field(pt_lit("skill"), snapshot);
+    let has: bool = match found {
+        Some(_v) => { true },
+        None => { false }
+    };
+    if has {
+        let value: JsonT = match found {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        let action: PtWorldAction = pt_world_action_new(0);
+        action.state = 2;
+        action.ops = pt_world_add_op_set(rc, w, pt_snapshot_skill_ops(ja, &value));
+        actions.push(action);
+    };
+}
+
+fn pt_snapshot_push_provider(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, rc: &PtRtArenaC, w: i64, actions: &Vec<PtWorldAction>, snapshot: &JsonT) {
+    let found: Option<JsonT> = pt_field(pt_lit("provider"), snapshot);
+    let has: bool = match found {
+        Some(_v) => { true },
+        None => { false }
+    };
+    if has {
+        let value: JsonT = match found {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        let action: PtWorldAction = pt_world_action_new(0);
+        action.state = 3;
+        action.ops = pt_world_add_op_set(rc, w, pt_snapshot_provider_ops(ja, fa, &value));
+        actions.push(action);
+    };
+}
+
+fn pt_snapshot_push_model(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, rc: &PtRtArenaC, w: i64, actions: &Vec<PtWorldAction>, snapshot: &JsonT) {
+    let found: Option<JsonT> = pt_field(pt_lit("model"), snapshot);
+    let has: bool = match found {
+        Some(_v) => { true },
+        None => { false }
+    };
+    if has {
+        let value: JsonT = match found {
+            Some(v) => { v },
+            None => { JsonT::JNull }
+        };
+        let action: PtWorldAction = pt_world_action_new(0);
+        action.state = 4;
+        action.ops = pt_world_add_op_set(rc, w, pt_snapshot_model_ops(ja, ua, &value));
+        actions.push(action);
+    };
+}
+
+fn pt_snapshot_actions(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, actions: &Vec<PtWorldAction>, disposers: &Vec<PtDisposer>) -> PtRaised {
+    let i: i64 = 0;
+    while i < len(actions) {
+        if actions[i].kind == 0 {
+            let ops: Vec<PtEditorOp> = rc.op_sets[w][actions[i].ops];
+            let r: PtRaised = pt_snapshot_transform(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, actions[i].state, ops, disposers);
+            if r.raised { return r; };
+        };
+        i = i + 1;
+    }
+    return pt_ok();
+}
+
+fn pt_snapshot_group_id(ra: &PtRtArenaA, w: i64) -> i64 {
+    return pt_group_create(ra, w, 1, pt_lit(""));
+}
+
+fn pt_reverse_disposers(disposers: &Vec<PtDisposer>) -> Vec<PtDisposer> {
+    let out: Vec<PtDisposer> = Vec::new();
+    let i: i64 = len(disposers) - 1;
+    while i >= 0 {
+        out.push(disposers[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn pt_fire_batch_notifications(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, finished: &Vec<i64>) -> PtRaised {
+    let first_error: PtRaised = pt_ok();
+    let i: i64 = 0;
+    while i < len(finished) {
+        let r: PtRaised = pt_state_notify(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, finished[i]);
+        if r.raised && !first_error.raised {
+            first_error = r;
+        };
+        i = i + 1;
+    }
+    return first_error;
+}
+
+fn pt_snapshot_batch(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, batch_actions: &Vec<PtWorldAction>, disposers: &Vec<PtDisposer>) -> PtRaised {
+    if pt_batch_present(rc, w) && pt_batch_active(rc, w) {
+        return pt_snapshot_actions(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, batch_actions, disposers);
+    };
+    let prev_present: i64 = rc.scalars[w][0];
+    let prev_active: i64 = rc.scalars[w][1];
+    let prev_shutdown: i64 = rc.scalars[w][2];
+    let prev_notifications: Vec<i64> = Vec::new();
+    let p: i64 = 0;
+    while p < len(rb.batch_notifications[w]) {
+        prev_notifications.push(rb.batch_notifications[w][p]);
+        p = p + 1;
+    }
+    rc.scalars[w][0] = 1;
+    rc.scalars[w][1] = 1;
+    rc.scalars[w][2] = 0;
+    let empty: Vec<i64> = Vec::new();
+    rb.batch_notifications[w] = empty;
+    let exit: PtRaised = pt_snapshot_actions(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, batch_actions, disposers);
+    let finished: Vec<i64> = Vec::new();
+    let f: i64 = 0;
+    while f < len(rb.batch_notifications[w]) {
+        finished.push(rb.batch_notifications[w][f]);
+        f = f + 1;
+    }
+    rc.scalars[w][0] = prev_present;
+    rc.scalars[w][1] = prev_active;
+    rc.scalars[w][2] = prev_shutdown;
+    rb.batch_notifications[w] = prev_notifications;
+    let notify_raised: PtRaised = pt_fire_batch_notifications(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, &finished);
+    if exit.raised { return exit; };
+    return notify_raised;
+}
+
+fn pt_apply_snapshot(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, snapshot: &JsonT) -> PtSnapshotRes {
+    let batch_actions: Vec<PtWorldAction> = Vec::new();
+    pt_snapshot_push_agent(ja, ua, ma2, fa, rc, w, &batch_actions, snapshot);
+    pt_snapshot_push_command(ja, ua, ma2, fa, rc, w, &batch_actions, snapshot);
+    pt_snapshot_push_skill(ja, ua, ma2, fa, rc, w, &batch_actions, snapshot);
+    pt_snapshot_push_provider(ja, ua, ma2, fa, rc, w, &batch_actions, snapshot);
+    pt_snapshot_push_model(ja, ua, ma2, fa, rc, w, &batch_actions, snapshot);
+    let disposers: Vec<PtDisposer> = Vec::new();
+    let saved_group: i64 = rc.scalars[w][3];
+    rc.scalars[w][3] = pt_snapshot_group_id(ra, w);
+    let r: PtRaised = pt_snapshot_batch(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, &batch_actions, &disposers);
+    rc.scalars[w][3] = saved_group;
+    if r.raised {
+        return PtSnapshotRes { raised: r, handle: 0 - 1 };
+    };
+    let reversed: Vec<PtDisposer> = pt_reverse_disposers(&disposers);
+    ra.snapshots[w].push(PtSnapshot { disposers: reversed });
+    return PtSnapshotRes { raised: pt_ok(), handle: len(ra.snapshots[w]) - 1 };
+}
+
+fn pt_dispose_snapshot(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, handle: i64) -> PtRaised {
+    let actions: Vec<PtWorldAction> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ra.snapshots[w][handle].disposers) {
+        let action: PtWorldAction = pt_world_action_new(2);
+        action.state = ra.snapshots[w][handle].disposers[i].state;
+        action.n = ra.snapshots[w][handle].disposers[i].transform_id;
+        actions.push(action);
+        i = i + 1;
+    }
+    return pt_run_batch(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, false, &actions);
+}
+
+// ---------- Json codec (exact state text encoding) ----------
+
+// Length-prefixed encoding of JsonT values, bijective on
+// values (duplicate object keys and Number source text
+// preserved), used to store domain states as Str texts:
+//   Null "n", Bool "t"/"f", Number "N<len>:<raw>",
+//   String "S<len>:<bytes>", Array "A<count>:" items,
+//   Object "O<count>:" (key "K<len>:<bytes>", value) pairs.
+fn pt_num_text(n: i64) -> Str {
+    return str_from_string(format("{}", n));
+}
+
+fn pt_encode_len_payload(tag: Str, payload: Str) -> Str {
+    let len_text: Str = pt_num_text(payload.len as i64);
+    return pt_cat(pt_cat(pt_cat(tag, len_text), pt_lit(":")), payload);
+}
+
+fn pt_encode_count(tag: Str, count: i64) -> Str {
+    return pt_cat(pt_cat(tag, pt_num_text(count)), pt_lit(":"));
+}
+
+fn pt_encode_items(out: Str, items: &Vec<JsonT>) -> Str {
+    let acc: Str = out;
+    let i: i64 = 0;
+    while i < len(items) {
+        acc = pt_encode_json_into(acc, &items[i]);
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn pt_encode_fields(out: Str, fields: &Vec<JsonTField>) -> Str {
+    let acc: Str = out;
+    let i: i64 = 0;
+    while i < len(fields) {
+        acc = pt_cat(acc, pt_encode_len_payload(pt_lit("K"), fields[i].key));
+        acc = pt_encode_json_into(acc, &fields[i].value);
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn pt_encode_json_into(out: Str, value: &JsonT) -> Str {
+    return match value {
+        JsonT::JNull => { pt_cat(out, pt_lit("n")) },
+        JsonT::JBool(b) => { pt_cat(out, if b { pt_lit("t") } else { pt_lit("f") }) },
+        JsonT::JNumber(s) => { pt_cat(out, pt_encode_len_payload(pt_lit("N"), s)) },
+        JsonT::JString(s) => { pt_cat(out, pt_encode_len_payload(pt_lit("S"), s)) },
+        JsonT::JArray(items) => {
+            let its: Vec<JsonT> = items;
+            pt_encode_items(pt_cat(out, pt_encode_count(pt_lit("A"), len(its))), &its)
+        },
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            pt_encode_fields(pt_cat(out, pt_encode_count(pt_lit("O"), len(fs))), &fs)
+        }
+    };
+}
+
+fn pt_encode_json(value: &JsonT) -> Str {
+    return pt_encode_json_into(pt_lit(""), value);
+}
+
+fn pt_decode_count(text: Str, pos: &Vec<i64>) -> i64 {
+    let acc: i64 = 0;
+    while pos[0] < (text.len as i64) {
+        let b: i64 = str_byte(text, pos[0] as u64);
+        if b == 58 {
+            pos[0] = pos[0] + 1;
+            return acc;
+        };
+        acc = acc * 10 + (b - 48);
+        pos[0] = pos[0] + 1;
+    }
+    return acc;
+}
+
+fn pt_decode_payload(text: Str, pos: &Vec<i64>) -> Str {
+    let n: i64 = pt_decode_count(text, pos);
+    let payload: Str = str_sub(text, pos[0] as u64, n as u64);
+    pos[0] = pos[0] + n;
+    return payload;
+}
+
+fn pt_decode_items(text: Str, pos: &Vec<i64>, count: i64) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < count {
+        out.push(pt_decode_at(text, pos));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_decode_fields(text: Str, pos: &Vec<i64>, count: i64) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < count {
+        pos[0] = pos[0] + 1;
+        let key: Str = pt_decode_payload(text, pos);
+        let value: JsonT = pt_decode_at(text, pos);
+        out.push(JsonTField { key: key, value: value });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_decode_at(text: Str, pos: &Vec<i64>) -> JsonT {
+    if pos[0] >= (text.len as i64) { return JsonT::JNull; };
+    let tag: i64 = str_byte(text, pos[0] as u64);
+    pos[0] = pos[0] + 1;
+    if tag == 110 { return JsonT::JNull; };
+    if tag == 116 { return JsonT::JBool(true); };
+    if tag == 102 { return JsonT::JBool(false); };
+    if tag == 78 { return JsonT::JNumber(pt_decode_payload(text, pos)); };
+    if tag == 83 { return JsonT::JString(pt_decode_payload(text, pos)); };
+    if tag == 65 {
+        let count: i64 = pt_decode_count(text, pos);
+        return JsonT::JArray(pt_decode_items(text, pos, count));
+    };
+    if tag == 79 {
+        let count: i64 = pt_decode_count(text, pos);
+        return JsonT::JObject(pt_decode_fields(text, pos, count));
+    };
+    return JsonT::JNull;
+}
+
+fn pt_decode_json(text: Str) -> JsonT {
+    let pos: Vec<i64> = Vec::new();
+    pos.push(0);
+    return pt_decode_at(text, &pos);
+}
+
+// ---------- domain state texts ----------
+
+fn pt_agent_state_to_json(state: &PtAgentState) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: pt_lit("agents"), value: JsonT::JObject(json_t_clone_fields(&state.agents)) });
+    let has_default: bool = match state.default {
+        Some(_d) => { true },
+        None => { false }
+    };
+    if has_default {
+        let d: Str = match state.default {
+            Some(x) => { x },
+            None => { pt_lit("") }
+        };
+        fields.push(JsonTField { key: pt_lit("default"), value: pt_str_json(d) });
+    };
+    return JsonT::JObject(fields);
+}
+
+fn pt_agent_state_text(state: &PtAgentState) -> Str {
+    let json: JsonT = pt_agent_state_to_json(state);
+    return pt_encode_json(&json);
+}
+
+fn pt_agent_state_of_text(text: Str) -> PtAgentState {
+    let json: JsonT = pt_decode_json(text);
+    return pt_agent_state_of_json(&json);
+}
+
+fn pt_fields_text(fields: &Vec<JsonTField>) -> Str {
+    let json: JsonT = JsonT::JObject(json_t_clone_fields(fields));
+    return pt_encode_json(&json);
+}
+
+fn pt_fields_of_text(text: Str) -> Vec<JsonTField> {
+    let json: JsonT = pt_decode_json(text);
+    return match json {
+        JsonT::JObject(fields) => { json_t_clone_fields(&fields) },
+        _ => { Vec::new() }
+    };
+}
+
+fn pt_provider_state_text(state: &PtProviderState) -> Str {
+    let json: JsonT = pt_providers_json(state);
+    return pt_encode_json(&json);
+}
+
+fn pt_provider_state_of_text(text: Str) -> PtProviderState {
+    let json: JsonT = pt_decode_json(text);
+    return pt_provider_state_of_json(&json);
+}
+
+fn pt_model_state_to_json(state: &PtModelState) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: pt_lit("models"), value: JsonT::JObject(pt_model_pair_fields(state)) });
+    fields.push(JsonTField { key: pt_lit("providers"), value: pt_providers_json(&state.providers) });
+    pt_push_model_default(&fields, state);
+    return JsonT::JObject(fields);
+}
+
+fn pt_model_state_text(state: &PtModelState) -> Str {
+    let json: JsonT = pt_model_state_to_json(state);
+    return pt_encode_json(&json);
+}
+
+fn pt_model_state_of_text(text: Str) -> PtModelState {
+    let json: JsonT = pt_decode_json(text);
+    let providers_json: JsonT = pt_seed_field(&json, pt_lit("providers"));
+    let providers: PtProviderState = pt_provider_state_of_json(&providers_json);
+    return pt_model_state_of_json(providers, &json);
+}
+
+fn pt_agent_editor_of_text(text: Str) -> PtAgentEditor {
+    return pt_agent_editor_new(pt_agent_state_of_text(text));
+}
+
+fn pt_command_editor_of_text(text: Str) -> PtCommandEditor {
+    return pt_command_editor_new(pt_fields_of_text(text));
+}
+
+fn pt_skill_editor_of_text(text: Str) -> PtSkillEditor {
+    return pt_skill_editor_new(pt_fields_of_text(text));
+}
+
+fn pt_provider_editor_of_text(text: Str) -> PtProviderEditor {
+    return pt_provider_editor_new(pt_provider_state_of_text(text));
+}
+
+fn pt_model_editor_of_text(text: Str) -> PtModelEditor {
+    return pt_model_editor_new(pt_model_state_of_text(text));
+}
+
+fn pt_agent_editor_text(editor: &PtAgentEditor) -> Str {
+    return pt_agent_state_text(&editor.state);
+}
+
+fn pt_command_editor_text(editor: &PtCommandEditor) -> Str {
+    return pt_fields_text(&editor.state);
+}
+
+fn pt_skill_editor_text(editor: &PtSkillEditor) -> Str {
+    return pt_fields_text(&editor.state);
+}
+
+fn pt_provider_editor_text(editor: &PtProviderEditor) -> Str {
+    return pt_provider_state_text(&editor.state);
+}
+
+fn pt_model_editor_text(editor: &PtModelEditor) -> Str {
+    return pt_model_state_text(&editor.state);
+}
+
+// Convenience getters for harness/registry reads: get plus
+// decode of the resulting value text.
+struct PtAgentRes {
+    raised: PtRaised,
+    state: PtAgentState,
+}
+
+fn pt_get_agent_state(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) -> PtAgentRes {
+    let r: PtRaised = pt_state_get(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    return PtAgentRes { raised: r, state: pt_agent_state_of_text(rc.last_get[w]) };
+}
+
+struct PtFieldsRes {
+    raised: PtRaised,
+    fields: Vec<JsonTField>,
+}
+
+fn pt_get_fields_state(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) -> PtFieldsRes {
+    let r: PtRaised = pt_state_get(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    return PtFieldsRes { raised: r, fields: pt_fields_of_text(rc.last_get[w]) };
+}
+
+struct PtProviderRes {
+    raised: PtRaised,
+    state: PtProviderState,
+}
+
+fn pt_get_provider_state(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) -> PtProviderRes {
+    let r: PtRaised = pt_state_get(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    return PtProviderRes { raised: r, state: pt_provider_state_of_text(rc.last_get[w]) };
+}
+
+struct PtModelRes {
+    raised: PtRaised,
+    state: PtModelState,
+}
+
+fn pt_get_model_state(ja: &PtJsonArena, ua: &PtUpdateArena, ma2: &PtModelArena, fa: &PtFieldArena, sa: &PtSeedArena, ma: &PtMetaArenaA, mb: &PtMetaArenaB, ra: &PtRtArenaA, rb: &PtRtArenaB, rc: &PtRtArenaC, w: i64, idx: i64) -> PtModelRes {
+    let r: PtRaised = pt_state_get(ja, ua, ma2, fa, sa, ma, mb, ra, rb, rc, w, idx);
+    return PtModelRes { raised: r, state: pt_model_state_of_text(rc.last_get[w]) };
+}

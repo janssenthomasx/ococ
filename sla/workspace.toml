@@ -187,4 +187,5 @@ members = [
     "subscription_models",
     "tool_patch",
     "permission",
+    "plugin_transform",
 ]
