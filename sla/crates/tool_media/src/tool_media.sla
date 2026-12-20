@@ -1,0 +1,798 @@
+// Tool_media -- SLA port of lib/tool_media.ml (generate_image /
+// generate_video leaves: names, descriptions, input field
+// descriptions, model resolution with configured-default fallback
+// notes, aspect validation, started-job wording and
+// background-result notices). Pure leaf: execution is the host
+// handler the CLI wires.
+//
+// Json.as_int is reproduced locally (tm_as_int) on JsonT via
+// generation's exact float_of_string_opt mirror, matching
+// lib/json.ml: Some (int_of_float f) when f is integer-valued
+// and |f| < 2^53. Config_model.decode comes from the
+// config_model crate.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../config_model/src/config_model.sla"
+@import "../../generation/src/generation.sla"
+
+fn tm_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn tm_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn tm_cat4(a: Str, b: Str, c: Str, d: Str) -> Str {
+    return str_cat(str_cat(str_cat(a, b), c), d);
+}
+
+fn tm_cat5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Str {
+    return str_cat(tm_cat4(a, b, c, d), e);
+}
+
+fn tm_join(sep: Str, parts: &Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tm_of_i64(n: i64) -> Str {
+    if n == 0 { return tm_s("0"); };
+    let neg: bool = n < 0;
+    let v: i64 = n;
+    if neg { v = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while v > 0 {
+        digits.push((48 + v % 10) as u8);
+        v = v / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tm_strs_copy(src: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(src) {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tm_str_mem(list: &Vec<Str>, value: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Json.as_int on JsonT (lib/json.ml): as_float then integer and
+// |f| < 9007199254740992.0 (2^53).
+fn tm_as_int(value: &JsonT) -> Option<i64> {
+    let raw: Str = str_empty();
+    let is_number: bool = false;
+    match value {
+        JsonT::JNumber(r) => { raw = r; is_number = true; },
+        _ => {}
+    }
+    if !is_number { return None; };
+    let parsed: GnParse = gn_float_of_string(raw);
+    if !parsed.ok { return None; };
+    let f: f64 = f64_from_bits(parsed.bits);
+    let bound: f64 = 9007199254740992.0;
+    if f < bound && f > (0.0 - bound) {
+        let i: i64 = f as i64;
+        if (i as f64) == f { return Some(i); };
+        return None;
+    }
+    return None;
+}
+
+fn tm_started_hint(offered: bool) -> Str {
+    if offered {
+        return tm_s("Keep working on other tasks, or call `wait` when you have nothing else to do.");
+    }
+    return tm_s("Work on other tasks, or briefly tell the user what you started and end your response.");
+}
+
+fn tm_background_notice(kind: Str, id: Str, state: Str, body: Str) -> Str {
+    let out: Str = tm_cat5(tm_s("<background-result kind=\""), kind, tm_s("\" id=\""), id, tm_s("\" state=\""));
+    out = tm_cat5(out, state, tm_s("\">\n"), body, tm_s("\n</background-result>"));
+    return out;
+}
+
+// ---------- model resolution ----------
+
+struct TmModel {
+    provider_id: Str,
+    id: Str,
+    variants: Vec<Str>,
+    input: Vec<Str>,
+}
+
+struct TmConfigured {
+    provider_id: Str,
+    model: Str,
+    variant: Option<Str>,
+    duration: Option<i64>,
+}
+
+fn tm_model_copy(m: &TmModel) -> TmModel {
+    return TmModel {
+        provider_id: m.provider_id,
+        id: m.id,
+        variants: tm_strs_copy(&m.variants),
+        input: tm_strs_copy(&m.input),
+    };
+}
+
+fn tm_configured_copy(c: &TmConfigured) -> TmConfigured {
+    return TmConfigured {
+        provider_id: c.provider_id,
+        model: c.model,
+        variant: c.variant,
+        duration: c.duration,
+    };
+}
+
+// setting = Disabled | Enabled of configured option, flattened:
+// disabled=true is Disabled; otherwise Enabled(configured).
+struct TmSetting {
+    disabled: bool,
+    configured: Option<TmConfigured>,
+}
+
+fn tm_setting_enabled_none() -> TmSetting {
+    return TmSetting { disabled: false, configured: None };
+}
+
+fn tm_setting_configured_from_object(value: &JsonT) -> Option<TmConfigured> {
+    let selection_value: Option<JsonT> = json_find(tm_s("model"), value);
+    let selection: Selection = Selection { provider_id: str_empty(), model: str_empty(), variant: None };
+    let decoded_ok: bool = false;
+    match selection_value {
+        Some(sel) => {
+            let decoded: Result<Selection, Str> = config_model_decode(sel);
+            match decoded {
+                Ok(s) => { selection = s; decoded_ok = true; },
+                Err(_) => {}
+            }
+        },
+        None => {}
+    }
+    if !decoded_ok { return None; };
+    let duration: Option<i64> = None;
+    let duration_value: Option<JsonT> = json_find(tm_s("duration"), value);
+    match duration_value {
+        Some(dv) => { duration = tm_as_int(&dv); },
+        None => {}
+    }
+    return Some(TmConfigured {
+        provider_id: selection.provider_id,
+        model: selection.model,
+        variant: selection.variant,
+        duration: duration,
+    });
+}
+
+fn tm_setting_of_json(has_value: bool, value: JsonT) -> TmSetting {
+    if !has_value { return tm_setting_enabled_none(); };
+    let is_false: bool = false;
+    let is_object: bool = false;
+    match value {
+        JsonT::JBool(b) => { if !b { is_false = true; }; },
+        JsonT::JObject(_) => { is_object = true; },
+        _ => {}
+    }
+    if is_false {
+        return TmSetting { disabled: true, configured: None };
+    }
+    if is_object {
+        return TmSetting { disabled: false, configured: tm_setting_configured_from_object(&value) };
+    }
+    return tm_setting_enabled_none();
+}
+
+struct TmRef {
+    provider_id: Str,
+    id: Str,
+    variant: Option<Str>,
+}
+
+fn tm_index_of(s: Str, byte: i64, from: i64) -> i64 {
+    let i: i64 = from;
+    while i < (s.len as i64) {
+        if str_byte(s, i as u64) == byte { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn tm_parse_ref(input: Str) -> Option<TmRef> {
+    let slash: i64 = tm_index_of(input, 47, 0);
+    if slash < 0 { return None; };
+    let provider_id: Str = str_sub(input, 0, slash as u64);
+    let rest: Str = str_sub(input, (slash + 1) as u64, (input.len - (slash as u64) - 1));
+    if provider_id.len == 0 || rest.len == 0 || str_contains_byte(provider_id, 35) {
+        return None;
+    };
+    let hash: i64 = tm_index_of(rest, 35, 0);
+    if hash < 0 {
+        return Some(TmRef { provider_id: provider_id, id: rest, variant: None });
+    };
+    let id: Str = str_sub(rest, 0, hash as u64);
+    let variant: Str = str_sub(rest, (hash + 1) as u64, (rest.len - (hash as u64) - 1));
+    if id.len == 0 || variant.len == 0 || str_contains_byte(variant, 35) {
+        return None;
+    };
+    return Some(TmRef { provider_id: provider_id, id: id, variant: Some(variant) });
+}
+
+fn tm_ref_string(model: &TmModel, variant: Option<Str>) -> Str {
+    let out: Str = tm_cat3(model.provider_id, tm_s("/"), model.id);
+    match variant {
+        Some(v) => { out = str_cat(out, str_cat(tm_s("#"), v)); },
+        None => {}
+    }
+    return out;
+}
+
+fn tm_accepts_images(model: &TmModel) -> bool {
+    let i: i64 = 0;
+    while i < len(model.input) {
+        let item: Str = model.input[i];
+        if item.len >= 5 && str_equal(str_sub(item, 0, 5), tm_s("image")) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+struct TmResolved {
+    model: TmModel,
+    variant: Option<Str>,
+    note: Str,
+}
+
+fn tm_find_model(available: &Vec<TmModel>, provider_id: Str, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(available) {
+        if str_equal(available[i].provider_id, provider_id) && str_equal(available[i].id, id) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn tm_err_invalid_model(input: Str) -> Str {
+    return tm_cat3(tm_s("Invalid model \""), input, tm_s("\". Use \"providerID/modelID\" or \"providerID/modelID#variant\"."));
+}
+
+fn tm_err_not_available(provider_id: Str, id: Str, kind: Str) -> Str {
+    let out: Str = tm_cat5(tm_s("Model \""), provider_id, tm_s("/"), id, tm_s("\" is not an available "));
+    out = tm_cat5(out, kind, tm_s(" model. Use the models tool with type: \""), kind, tm_s("\" to see what is available."));
+    return out;
+}
+
+fn tm_err_variant(model: &TmModel, provider_id: Str, id: Str, variant: Str) -> Str {
+    if len(model.variants) == 0 {
+        return tm_cat5(tm_s("Model \""), provider_id, tm_s("/"), id, tm_s("\" has no variants. Omit the variant."));
+    };
+    let out: Str = tm_cat5(tm_s("Variant \""), variant, tm_s("\" is not available for \""), provider_id, tm_s("/"));
+    out = tm_cat4(out, id, tm_s("\". Available: "), tm_join(tm_s(", "), &model.variants));
+    out = str_cat(out, tm_s("."));
+    return out;
+}
+
+fn tm_capable_refs(available: &Vec<TmModel>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(available) && len(out) < 3 {
+        if tm_accepts_images(&available[i]) {
+            out.push(tm_cat3(available[i].provider_id, tm_s("/"), available[i].id));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tm_err_no_image_input(available: &Vec<TmModel>, provider_id: Str, id: Str) -> Str {
+    let capable: Vec<Str> = tm_capable_refs(available);
+    if len(capable) == 0 {
+        return tm_cat5(tm_s("Model \""), provider_id, tm_s("/"), id, tm_s("\" does not accept input images, and no available image model does."));
+    };
+    let out: Str = tm_cat5(tm_s("Model \""), provider_id, tm_s("/"), id, tm_s("\" does not accept input images. Image models that do: "));
+    out = str_cat(out, tm_join(tm_s(", "), &capable));
+    out = str_cat(out, tm_s("."));
+    return out;
+}
+
+fn tm_resolve_explicit(kind: Str, available: &Vec<TmModel>, images: bool, input: Str) -> Result<TmResolved, Str> {
+    let parsed: Option<TmRef> = tm_parse_ref(input);
+    let r: TmRef = TmRef { provider_id: str_empty(), id: str_empty(), variant: None };
+    let parsed_ok: bool = false;
+    match parsed {
+        Some(p) => { r = p; parsed_ok = true; },
+        None => {}
+    }
+    if !parsed_ok { return Err(tm_err_invalid_model(input)); };
+    let idx: i64 = tm_find_model(available, r.provider_id, r.id);
+    if idx < 0 { return Err(tm_err_not_available(r.provider_id, r.id, kind)); };
+    let model: TmModel = tm_model_copy(&available[idx]);
+    let has_variant: bool = false;
+    let variant: Str = str_empty();
+    match r.variant {
+        Some(v) => { has_variant = true; variant = v; },
+        None => {}
+    }
+    if has_variant && !tm_str_mem(&model.variants, variant) {
+        return Err(tm_err_variant(&model, r.provider_id, r.id, variant));
+    };
+    if str_equal(kind, tm_s("image")) && images && !tm_accepts_images(&model) {
+        return Err(tm_err_no_image_input(available, r.provider_id, r.id));
+    };
+    return Ok(TmResolved { model: model, variant: r.variant, note: str_empty() });
+}
+
+fn tm_fallback_note(kind: Str, configured: &Option<TmConfigured>, pref_idx: i64, variant_missing: bool, chosen: &TmModel) -> Str {
+    if !str_equal(kind, tm_s("image")) { return str_empty(); };
+    let cfg: TmConfigured = TmConfigured { provider_id: str_empty(), model: str_empty(), variant: None, duration: None };
+    let has_cfg: bool = false;
+    match configured {
+        Some(c) => { let cc: TmConfigured = c; cfg = tm_configured_copy(&cc); has_cfg = true; },
+        None => {}
+    }
+    if !has_cfg { return str_empty(); };
+    let ref: Str = tm_cat3(cfg.provider_id, tm_s("/"), cfg.model);
+    match cfg.variant {
+        Some(v) => { ref = str_cat(ref, str_cat(tm_s("#"), v)); },
+        None => {}
+    }
+    let reason: Str = str_empty();
+    if pref_idx < 0 {
+        reason = tm_s("isn't available");
+    } else if variant_missing {
+        let v: Str = str_empty();
+        match cfg.variant {
+            Some(x) => { v = x; },
+            None => {}
+        }
+        reason = tm_cat3(tm_s("has no variant \""), v, tm_s("\""));
+    } else {
+        reason = tm_s("doesn't accept input images");
+    };
+    let out: Str = tm_cat5(tm_s(" "), ref, tm_s(" "), reason, tm_s("; used "));
+    out = tm_cat5(out, chosen.provider_id, tm_s("/"), chosen.id, tm_s("."));
+    return out;
+}
+
+fn tm_resolve_default(kind: Str, available: &Vec<TmModel>, configured: &Option<TmConfigured>, session_provider: &Option<Str>, images: bool) -> Result<TmResolved, Str> {
+    let is_image: bool = str_equal(kind, tm_s("image"));
+    let pref_idx: i64 = -1;
+    let cfg_variant: Option<Str> = None;
+    match configured {
+        Some(cfg) => {
+            pref_idx = tm_find_model(available, cfg.provider_id, cfg.model);
+            cfg_variant = cfg.variant;
+        },
+        None => {}
+    }
+    let variant_missing: bool = false;
+    if pref_idx >= 0 {
+        match cfg_variant {
+            Some(v) => {
+                if !tm_str_mem(&available[pref_idx].variants, v) { variant_missing = true; };
+            },
+            None => {}
+        }
+    };
+    let preferred_serves: bool = false;
+    if pref_idx >= 0 && !variant_missing {
+        if !is_image || !images || tm_accepts_images(&available[pref_idx]) {
+            preferred_serves = true;
+        };
+    };
+    if preferred_serves {
+        return Ok(TmResolved { model: tm_model_copy(&available[pref_idx]), variant: cfg_variant, note: str_empty() });
+    };
+    let chosen_idx: i64 = -1;
+    let session: Str = str_empty();
+    let has_session: bool = false;
+    match session_provider {
+        Some(s) => { session = s; has_session = true; },
+        None => {}
+    }
+    let i: i64 = 0;
+    while i < len(available) {
+        let candidate: bool = true;
+        if is_image && images && !tm_accepts_images(&available[i]) { candidate = false; };
+        if candidate {
+            if chosen_idx < 0 { chosen_idx = i; };
+            if has_session && str_equal(available[i].provider_id, session) {
+                chosen_idx = i;
+                i = len(available);
+            };
+        };
+        i = i + 1;
+    }
+    if chosen_idx < 0 {
+        if is_image && images {
+            return Err(tm_s("None of the available image models accept input images."));
+        };
+        return Err(tm_cat3(tm_s("No "), kind, tm_s(" model is available.")));
+    };
+    let model: TmModel = tm_model_copy(&available[chosen_idx]);
+    let note: Str = tm_fallback_note(kind, configured, pref_idx, variant_missing, &model);
+    return Ok(TmResolved { model: model, variant: None, note: note });
+}
+
+fn tm_resolve(kind: Str, available: Vec<TmModel>, configured: Option<TmConfigured>, session_provider: Option<Str>, images: bool, input: Option<Str>) -> Result<TmResolved, Str> {
+    let explicit: Str = str_empty();
+    let has_explicit: bool = false;
+    match input {
+        Some(s) => {
+            if s.len != 0 { explicit = s; has_explicit = true; };
+        },
+        None => {}
+    }
+    if has_explicit {
+        return tm_resolve_explicit(kind, &available, images, explicit);
+    };
+    return tm_resolve_default(kind, &available, &configured, &session_provider, images);
+}
+
+fn tm_configured_duration(configured: Option<TmConfigured>, model: &TmModel) -> Option<i64> {
+    let out: Option<i64> = None;
+    match configured {
+        Some(cfg) => {
+            if str_equal(cfg.provider_id, model.provider_id) && str_equal(cfg.model, model.id) {
+                out = cfg.duration;
+            };
+        },
+        None => {}
+    }
+    return out;
+}
+
+fn tm_digits_only(s: Str) -> bool {
+    if s.len == 0 { return false; };
+    let i: i64 = 0;
+    while i < (s.len as i64) {
+        let b: i64 = str_byte(s, i as u64);
+        if b < 48 || b > 57 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tm_aspect_number(text: Str) -> bool {
+    let dot: i64 = tm_index_of(text, 46, 0);
+    if dot < 0 { return tm_digits_only(text); };
+    if tm_index_of(text, 46, dot + 1) >= 0 { return false; };
+    let whole: Str = str_sub(text, 0, dot as u64);
+    let frac: Str = str_sub(text, (dot + 1) as u64, (text.len - (dot as u64) - 1));
+    return tm_digits_only(whole) && tm_digits_only(frac);
+}
+
+fn tm_valid_aspect(value: Str) -> bool {
+    let colon: i64 = tm_index_of(value, 58, 0);
+    if colon < 0 { return false; };
+    if tm_index_of(value, 58, colon + 1) >= 0 { return false; };
+    let width: Str = str_sub(value, 0, colon as u64);
+    let height: Str = str_sub(value, (colon + 1) as u64, (value.len - (colon as u64) - 1));
+    return tm_aspect_number(width) && tm_aspect_number(height);
+}
+
+fn tm_valid_video_aspect(value: Str) -> bool {
+    return str_equal(value, tm_s("auto")) || tm_valid_aspect(value);
+}
+
+// ---------- shared field-description shape ----------
+
+struct TmFieldDesc {
+    field: Str,
+    text: Str,
+}
+
+fn tm_fd_push(list: Vec<TmFieldDesc>, field: Str, text: Str) -> Vec<TmFieldDesc> {
+    list.push(TmFieldDesc { field: field, text: text });
+    return list;
+}
+
+fn tm_lines_push(list: Vec<Str>, line: Str) -> Vec<Str> {
+    list.push(line);
+    return list;
+}
+
+// ---------- generate_image ----------
+
+fn tm_image_name() -> Str { return tm_s("generate_image"); }
+
+fn tm_image_id() -> Str { return tm_s("opencode.tool.image-generate"); }
+
+fn tm_image_max_input_bytes() -> i64 { return 20971520; }
+
+fn tm_image_input_types() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out = tm_lines_push(out, tm_s("image/png"));
+    out = tm_lines_push(out, tm_s("image/jpeg"));
+    out = tm_lines_push(out, tm_s("image/webp"));
+    out = tm_lines_push(out, tm_s("image/gif"));
+    return out;
+}
+
+struct TmExt {
+    mime: Str,
+    ext: Str,
+}
+
+fn tm_ext_push(list: Vec<TmExt>, mime: Str, ext: Str) -> Vec<TmExt> {
+    list.push(TmExt { mime: mime, ext: ext });
+    return list;
+}
+
+fn tm_image_extensions() -> Vec<TmExt> {
+    let out: Vec<TmExt> = Vec::new();
+    out = tm_ext_push(out, tm_s("image/png"), tm_s(".png"));
+    out = tm_ext_push(out, tm_s("image/jpeg"), tm_s(".jpg"));
+    out = tm_ext_push(out, tm_s("image/webp"), tm_s(".webp"));
+    out = tm_ext_push(out, tm_s("image/gif"), tm_s(".gif"));
+    out = tm_ext_push(out, tm_s("image/svg+xml"), tm_s(".svg"));
+    out = tm_ext_push(out, tm_s("image/avif"), tm_s(".avif"));
+    out = tm_ext_push(out, tm_s("image/heic"), tm_s(".heic"));
+    out = tm_ext_push(out, tm_s("image/heif"), tm_s(".heif"));
+    out = tm_ext_push(out, tm_s("image/bmp"), tm_s(".bmp"));
+    out = tm_ext_push(out, tm_s("image/tiff"), tm_s(".tiff"));
+    return out;
+}
+
+fn tm_image_format_list() -> Str {
+    let extensions: Vec<TmExt> = tm_image_extensions();
+    let unique: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(extensions) {
+        if !tm_str_mem(&unique, extensions[i].ext) {
+            unique.push(extensions[i].ext);
+        };
+        i = i + 1;
+    }
+    if len(unique) == 0 { return str_empty(); };
+    if len(unique) == 1 { return unique[0]; };
+    let head: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(unique) - 1 {
+        head.push(unique[j]);
+        j = j + 1;
+    }
+    return tm_cat3(tm_join(tm_s(", "), &head), tm_s(" or "), unique[len(unique) - 1]);
+}
+
+fn tm_image_description() -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines = tm_lines_push(lines, tm_s("Generates a new image, or edits existing ones."));
+    lines = tm_lines_push(lines, tm_s("Only call this when the user asks you to create or edit an image. If you think an image would help but the user didn't ask for one, ask them first instead of generating it."));
+    lines = tm_lines_push(lines, tm_s("Images you pass are used as the source to edit, or as references for style and subject."));
+    lines = tm_lines_push(lines, tm_s("Each call makes one image. For several images, call it once per image."));
+    lines = tm_lines_push(lines, tm_s("It runs in the background: the call starts a job and returns right away, and you are notified automatically when the image is saved, with its path. Never poll, sleep, or check for the file while you wait."));
+    lines = tm_lines_push(lines, tm_s("Don't repeat a request unless the user asks."));
+    return tm_join(tm_s("\n"), &lines);
+}
+
+fn tm_image_field_descriptions() -> Vec<TmFieldDesc> {
+    let out: Vec<TmFieldDesc> = Vec::new();
+    out = tm_fd_push(out, tm_s("prompt"), tm_s("What to create, or for edits, what to change. Be specific about subject, style, composition and any text that should appear in the image."));
+    out = tm_fd_push(out, tm_s("images"), tm_s("Images to edit, or to use as references for style and subject when creating a new image, in order (up to 16). Local file paths (relative to the session directory or absolute) or http(s) URLs."));
+    out = tm_fd_push(out, tm_s("aspect"), tm_s("Aspect ratio as \"width:height\", such as \"16:9\" or \"1:1\"."));
+    out = tm_fd_push(out, tm_s("resolution"), tm_s("Output size tier, such as \"1K\", \"2K\", or \"4K\"."));
+    out = tm_fd_push(out, tm_s("model"), tm_s("NEVER set this unless the user explicitly asks for a particular image model or variant. The value is written as \"providerID/modelID\", or \"providerID/modelID#variant\" to include a variant. Do not guess the ID: look it up with the models tool using type: \"image\", filtering to your own provider first."));
+    out = tm_fd_push(out, tm_s("path"), tm_s("Where to save the image, relative to the session directory or absolute. The extension is replaced with the image's real format, and existing files are overwritten. Further images from the same request go next to it with -1, -2, … before the extension. Defaults to a new file in the session's temp folder."));
+    return out;
+}
+
+fn tm_image_notice(id: Str, state: Str, body: Str) -> Str {
+    return tm_background_notice(tm_s("image"), id, state, body);
+}
+
+fn tm_image_started_output(id: Str, ref: Str, stem: Str, note: Str, wait: bool) -> Str {
+    let first: Str = tm_cat5(tm_s("Image job "), id, tm_s(" started in the background with "), ref, tm_s(". It will be saved as "));
+    first = tm_cat5(first, stem, tm_s(" with the extension of its real format ("), tm_image_format_list(), tm_s("); the notice gives the exact path."));
+    first = str_cat(first, note);
+    let lines: Vec<Str> = Vec::new();
+    lines = tm_lines_push(lines, first);
+    lines = tm_lines_push(lines, tm_s("You will be notified automatically when it finishes or fails."));
+    lines = tm_lines_push(lines, tm_s("DO NOT sleep, poll, check whether the file exists, or request the same image again while it runs."));
+    lines = tm_lines_push(lines, tm_started_hint(wait));
+    return tm_join(tm_s("\n"), &lines);
+}
+
+struct TmFailed {
+    file: Str,
+    reason: Str,
+}
+
+fn tm_image_finished_head(written: &Vec<Str>, total: i64, ref: Str, failed: &Option<TmFailed>) -> Str {
+    let count: i64 = len(written);
+    let out: Str = str_empty();
+    match failed {
+        Some(f) => {
+            out = tm_cat5(tm_s("Saved "), tm_of_i64(count), tm_s(" of "), tm_of_i64(total), tm_s(" images: "));
+            out = tm_cat5(out, tm_join(tm_s(", "), written), tm_s(" ("), ref, tm_s("); stopped at "));
+            out = tm_cat5(out, f.file, tm_s(": "), f.reason, tm_s("."));
+        },
+        None => {
+            if count == 1 {
+                out = tm_cat5(tm_s("Image request finished. Saved image: "), written[0], tm_s(" ("), ref, tm_s(")."));
+            } else {
+                out = tm_cat5(tm_s("Image request finished. Saved "), tm_of_i64(count), tm_s(" images: "), tm_join(tm_s(", "), written), tm_s(" ("));
+                out = str_cat(out, str_cat(ref, tm_s(").")));
+            };
+        }
+    }
+    return out;
+}
+
+fn tm_image_finished_tail(count: i64, has_failed: bool) -> Str {
+    if has_failed {
+        if count == 1 { return tm_s("Use the read tool on the saved path to view the image."); };
+        return tm_s("Use the read tool on the saved paths to view the images.");
+    };
+    if count == 1 { return tm_s("Use the read tool on this path to view the image."); };
+    return tm_s("Use the read tool on these paths to view the images.");
+}
+
+fn tm_image_finished_output(written: Vec<Str>, total: i64, ref: Str, warnings: Vec<Str>, failed: Option<TmFailed>) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines = tm_lines_push(lines, tm_image_finished_head(&written, total, ref, &failed));
+    let i: i64 = 0;
+    while i < len(warnings) {
+        lines.push(tm_cat3(tm_s("Note: "), warnings[i], tm_s(".")));
+        i = i + 1;
+    }
+    let has_failed: bool = false;
+    match failed {
+        Some(_) => { has_failed = true; },
+        None => {}
+    }
+    lines = tm_lines_push(lines, tm_image_finished_tail(len(written), has_failed));
+    return tm_join(tm_s("\n"), &lines);
+}
+
+// ---------- generate_video ----------
+
+fn tm_video_name() -> Str { return tm_s("generate_video"); }
+
+fn tm_video_id() -> Str { return tm_s("opencode.tool.video-generate"); }
+
+fn tm_video_max_input_bytes() -> i64 { return 104857600; }
+
+fn tm_video_url_types() -> Vec<TmExt> {
+    let out: Vec<TmExt> = Vec::new();
+    out = tm_ext_push(out, tm_s("mp4"), tm_s("video/mp4"));
+    out = tm_ext_push(out, tm_s("mov"), tm_s("video/quicktime"));
+    out = tm_ext_push(out, tm_s("webm"), tm_s("video/webm"));
+    out = tm_ext_push(out, tm_s("mp3"), tm_s("audio/mpeg"));
+    out = tm_ext_push(out, tm_s("wav"), tm_s("audio/wav"));
+    out = tm_ext_push(out, tm_s("m4a"), tm_s("audio/mp4"));
+    out = tm_ext_push(out, tm_s("ogg"), tm_s("audio/ogg"));
+    out = tm_ext_push(out, tm_s("flac"), tm_s("audio/flac"));
+    return out;
+}
+
+fn tm_is_alnum(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57);
+}
+
+fn tm_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < (s.len as i64) {
+        let b: i64 = str_byte(s, i as u64);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tm_url_type_assoc(extension: Str) -> Option<Str> {
+    let types: Vec<TmExt> = tm_video_url_types();
+    let i: i64 = 0;
+    while i < len(types) {
+        if str_equal(types[i].mime, extension) { return Some(types[i].ext); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tm_video_url_type(url: Str) -> Option<Str> {
+    let n: i64 = url.len as i64;
+    let i: i64 = 0;
+    while i < n {
+        if str_byte(url, i as u64) != 46 {
+            i = i + 1;
+        } else {
+            let j: i64 = i + 1;
+            while j < n && tm_is_alnum(str_byte(url, j as u64)) {
+                j = j + 1;
+            }
+            if j == i + 1 {
+                i = i + 1;
+            } else if j < n && str_byte(url, j as u64) != 63 && str_byte(url, j as u64) != 35 {
+                i = i + 1;
+            } else {
+                let extension: Str = tm_lowercase_ascii(str_sub(url, (i + 1) as u64, ((j - i - 1) as u64)));
+                let hit: Option<Str> = tm_url_type_assoc(extension);
+                match hit {
+                    Some(_) => { return hit; },
+                    None => { i = i + 1; }
+                }
+            };
+        };
+    }
+    return None;
+}
+
+fn tm_video_description() -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines = tm_lines_push(lines, tm_s("Generates a video from a prompt, optionally starting or ending on given images and guided by reference images, videos or audio."));
+    lines = tm_lines_push(lines, tm_s("Only call this when the user asks for a video: videos are slow and expensive."));
+    lines = tm_lines_push(lines, tm_s("It runs in the background, and you are notified with every saved file when it finishes. Never poll, sleep, or check for the file while you wait."));
+    return tm_join(tm_s("\n"), &lines);
+}
+
+fn tm_video_field_descriptions() -> Vec<TmFieldDesc> {
+    let out: Vec<TmFieldDesc> = Vec::new();
+    out = tm_fd_push(out, tm_s("prompt"), tm_s("What happens in the video. Describe the subject, action, camera movement, style and, when sound is on, any dialogue or sound."));
+    out = tm_fd_push(out, tm_s("start"), tm_s("Image the video starts on exactly. A local file path (relative to the session directory or absolute) or an http(s) URL."));
+    out = tm_fd_push(out, tm_s("end"), tm_s("Image the video ends on exactly. A local file path or an http(s) URL."));
+    out = tm_fd_push(out, tm_s("references"), tm_s("Images, videos or audio that guide the subject, style, motion or voice without being shown as-is. Local file paths or http(s) URLs."));
+    out = tm_fd_push(out, tm_s("duration"), tm_s("Length in seconds."));
+    out = tm_fd_push(out, tm_s("aspect"), tm_s("Aspect ratio as \"width:height\", such as \"16:9\" or \"9:16\", or \"auto\" to follow the start image."));
+    out = tm_fd_push(out, tm_s("resolution"), tm_s("Output resolution, such as \"480p\", \"720p\", \"1080p\" or \"4k\"."));
+    out = tm_fd_push(out, tm_s("sound"), tm_s("Whether the video has generated sound. Unset uses the model's default."));
+    out = tm_fd_push(out, tm_s("model"), tm_s("NEVER set this unless the user explicitly asks for a particular video model or variant. The value is written as \"providerID/modelID\", or \"providerID/modelID#variant\" to include a variant. Do not guess the ID: look it up with the models tool using type: \"video\", filtering to your own provider first."));
+    out = tm_fd_push(out, tm_s("path"), tm_s("Where to save the video, relative to the session directory or absolute, usually ending in .mp4. An existing file is overwritten. Further videos from the same job go next to it with -1, -2, … before the extension. Defaults to a new file in the session's temp folder."));
+    return out;
+}
+
+fn tm_video_notice(id: Str, state: Str, body: Str) -> Str {
+    return tm_background_notice(tm_s("video"), id, state, body);
+}
+
+fn tm_video_started_output(id: Str, ref: Str, model_given: bool, file: Str, wait: bool) -> Str {
+    let with_ref: Str = str_empty();
+    if !model_given { with_ref = str_cat(tm_s(" with "), ref); };
+    let first: Str = tm_cat5(tm_s("Video job "), id, tm_s(" started in the background"), with_ref, tm_s(". It will be saved to "));
+    first = tm_cat3(first, file, tm_s("; if the model returns more than one video, the others are saved next to it with -1, -2, … added to the name."));
+    let lines: Vec<Str> = Vec::new();
+    lines = tm_lines_push(lines, first);
+    lines = tm_lines_push(lines, tm_s("You will be notified automatically when it finishes or fails. Videos usually take a few minutes."));
+    lines = tm_lines_push(lines, tm_s("DO NOT sleep, poll, check whether the file exists, or request the same video again while it runs."));
+    lines = tm_lines_push(lines, tm_started_hint(wait));
+    return tm_join(tm_s("\n"), &lines);
+}
+
+fn tm_video_finished_output(files: Vec<Str>) -> Str {
+    if len(files) == 1 {
+        return tm_cat3(tm_s("Video request finished. Saved video: "), files[0], tm_s("."));
+    };
+    let out: Str = tm_cat5(tm_s("Video request finished. Saved "), tm_of_i64(len(files)), tm_s(" videos: "), tm_join(tm_s(", "), &files), tm_s("."));
+    return out;
+}

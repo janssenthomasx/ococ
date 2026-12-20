@@ -20,7 +20,7 @@ export OCAMLLIB="${OCAMLLIB:-$HOME_TC/lib/ocaml}"
 export CAML_LD_LIBRARY_PATH="${CAML_LD_LIBRARY_PATH:-$OCAMLLIB/stublibs:$OCAMLLIB}"
 export SA_STD_PATH="${SA_STD_PATH:-$HOME/workspace/goals/goal/hidden_files/hark-3heads-20261216/sci-local}"
 mkdir -p "$EVIDENCE"
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d "$EVIDENCE/work.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 t0=$(date +%s)
 step() { echo "[$(date +%T)] $1 (elapsed $(( $(date +%s) - t0 ))s)"; }

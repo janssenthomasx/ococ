@@ -1,0 +1,416 @@
+// Differential harness for tool_media: mirrors
+// tool_media_oracle.ml case for case. Settings are parsed with
+// jsonm_parse (the JsonT parser face) and fed to
+// tm_setting_of_json; the oracle parses with the real Json.parse.
+// Image.finished_output with no written files and no failure is
+// excluded: the OCaml raises Failure "hd" there.
+@import "../src/tool_media.sla"
+
+fn h_show(label: Str, value: Str) {
+    str_println(str_cat(str_cat(tm_s("== "), label), tm_s(" ==")));
+    str_println(value);
+    str_println(tm_s("--"));
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return tm_s("true"); };
+    return tm_s("false");
+}
+
+fn h_opt_str(v: &Option<Str>) -> Str {
+    return match v {
+        Some(s) => { str_cat(tm_s("some:"), s) },
+        None => { tm_s("none") }
+    };
+}
+
+fn h_show_setting(label: Str, has_value: bool, value: JsonT) {
+    let setting: TmSetting = tm_setting_of_json(has_value, value);
+    let text: Str = str_empty();
+    if setting.disabled {
+        text = tm_s("disabled");
+    } else {
+        match setting.configured {
+            Some(c) => {
+                let v: Str = tm_s("-");
+                match c.variant {
+                    Some(x) => { v = x; },
+                    None => {}
+                }
+                let d: Str = tm_s("none");
+                match c.duration {
+                    Some(n) => { d = tm_of_i64(n); },
+                    None => {}
+                }
+                text = tm_cat5(tm_s("enabled:"), c.provider_id, tm_s("/"), c.model, tm_s("#"));
+                text = tm_cat5(text, v, tm_s(" dur="), d, tm_s(""));
+            },
+            None => { text = tm_s("enabled-none"); }
+        }
+    };
+    h_show(label, text);
+}
+
+fn h_setting_json(label: Str, text: Str) {
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    match parsed {
+        Some(v) => { h_show_setting(label, true, v); },
+        None => { h_show(label, tm_s("parse-failed")); }
+    }
+}
+
+fn h_part_settings() {
+    h_show_setting(tm_s("setting-none"), false, JsonT::JNull);
+    h_setting_json(tm_s("setting-false"), tm_s("false"));
+    h_setting_json(tm_s("setting-true"), tm_s("true"));
+    h_setting_json(tm_s("setting-null"), tm_s("null"));
+    h_setting_json(tm_s("setting-num"), tm_s("3"));
+    h_setting_json(tm_s("setting-str"), tm_s("\"x\""));
+    h_setting_json(tm_s("setting-arr"), tm_s("[]"));
+    h_setting_json(tm_s("setting-empty-obj"), tm_s("{}"));
+    h_setting_json(tm_s("setting-short"), tm_s("{\"model\":\"p/m\"}"));
+    h_setting_json(tm_s("setting-short-variant"), tm_s("{\"model\":\"p/m#v\"}"));
+    h_setting_json(tm_s("setting-bad-short"), tm_s("{\"model\":\"bad\"}"));
+    h_setting_json(tm_s("setting-obj"), tm_s("{\"model\":{\"providerID\":\"p\",\"model\":\"m\"}}"));
+    h_setting_json(tm_s("setting-obj-full"), tm_s("{\"model\":{\"providerID\":\"p\",\"model\":\"m\",\"variant\":\"v\"},\"duration\":12}"));
+    h_setting_json(tm_s("setting-dur-float"), tm_s("{\"model\":\"p/m\",\"duration\":12.0}"));
+    h_setting_json(tm_s("setting-dur-frac"), tm_s("{\"model\":\"p/m\",\"duration\":12.5}"));
+    h_setting_json(tm_s("setting-dur-str"), tm_s("{\"model\":\"p/m\",\"duration\":\"12\"}"));
+    h_setting_json(tm_s("setting-dur-neg"), tm_s("{\"model\":\"p/m\",\"duration\":-3}"));
+    h_setting_json(tm_s("setting-dur-exp"), tm_s("{\"model\":\"p/m\",\"duration\":1e3}"));
+    h_setting_json(tm_s("setting-dur-big"), tm_s("{\"model\":\"p/m\",\"duration\":9007199254740993}"));
+    h_setting_json(tm_s("setting-dur-round"), tm_s("{\"model\":\"p/m\",\"duration\":4503599627370496.5}"));
+    h_setting_json(tm_s("setting-dur-bool"), tm_s("{\"model\":\"p/m\",\"duration\":true}"));
+    h_setting_json(tm_s("setting-dur-only"), tm_s("{\"duration\":12}"));
+    h_setting_json(tm_s("setting-model-num"), tm_s("{\"model\":123}"));
+    h_setting_json(tm_s("setting-obj-missing"), tm_s("{\"model\":{\"providerID\":\"p\"}}"));
+    h_setting_json(tm_s("setting-obj-empty-provider"), tm_s("{\"model\":{\"providerID\":\"\",\"model\":\"m\"}}"));
+    h_setting_json(tm_s("setting-hash-end"), tm_s("{\"model\":\"p/m#\"}"));
+    h_setting_json(tm_s("setting-slash-first"), tm_s("{\"model\":\"/m\"}"));
+    h_setting_json(tm_s("setting-slash-end"), tm_s("{\"model\":\"p/\"}"));
+    h_setting_json(tm_s("setting-deep"), tm_s("{\"model\":\"a/b/c#v\"}"));
+    h_setting_json(tm_s("setting-two-hash"), tm_s("{\"model\":\"a/b#c#d\"}"));
+}
+
+fn h_show_ref(label: Str, input: Str) {
+    let parsed: Option<TmRef> = tm_parse_ref(input);
+    let text: Str = tm_s("none");
+    match parsed {
+        Some(r) => {
+            let v: Str = tm_s("-");
+            match r.variant {
+                Some(x) => { v = x; },
+                None => {}
+            }
+            text = tm_cat5(r.provider_id, tm_s("|"), r.id, tm_s("|"), v);
+        },
+        None => {}
+    }
+    h_show(label, text);
+}
+
+fn h_strs0() -> Vec<Str> {
+    return Vec::new();
+}
+
+fn h_strs1(a: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_strs2(a: Str, b: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+fn h_strs3(a: Str, b: Str, c: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    return out;
+}
+
+fn h_model(provider_id: Str, id: Str, variants: Vec<Str>, input: Vec<Str>) -> TmModel {
+    return TmModel { provider_id: provider_id, id: id, variants: variants, input: input };
+}
+
+fn h_model_a() -> TmModel {
+    return h_model(tm_s("provA"), tm_s("img1"), h_strs2(tm_s("fast"), tm_s("hq")), h_strs2(tm_s("text"), tm_s("image")));
+}
+
+fn h_model_b() -> TmModel {
+    return h_model(tm_s("provB"), tm_s("img2"), h_strs0(), h_strs1(tm_s("text")));
+}
+
+fn h_model_c() -> TmModel {
+    return h_model(tm_s("provA"), tm_s("img3"), h_strs1(tm_s("v1")), h_strs1(tm_s("image")));
+}
+
+fn h_model_d() -> TmModel {
+    return h_model(tm_s("provC"), tm_s("vid1"), h_strs0(), h_strs1(tm_s("text")));
+}
+
+fn h_models_all() -> Vec<TmModel> {
+    let out: Vec<TmModel> = Vec::new();
+    out.push(h_model_a());
+    out.push(h_model_b());
+    out.push(h_model_c());
+    out.push(h_model_d());
+    return out;
+}
+
+fn h_accepts(input: Vec<Str>) -> bool {
+    let m: TmModel = h_model(tm_s("p"), tm_s("m"), h_strs0(), input);
+    return tm_accepts_images(&m);
+}
+
+fn h_part_refs() {
+    h_show_ref(tm_s("ref-1"), tm_s("p/m"));
+    h_show_ref(tm_s("ref-2"), tm_s("p/m#v"));
+    h_show_ref(tm_s("ref-3"), tm_s("p/a/b"));
+    h_show_ref(tm_s("ref-4"), tm_s("p/a/b#v"));
+    h_show_ref(tm_s("ref-5"), tm_s("p"));
+    h_show_ref(tm_s("ref-6"), tm_s("p/"));
+    h_show_ref(tm_s("ref-7"), tm_s("/m"));
+    h_show_ref(tm_s("ref-8"), tm_s("p/m#"));
+    h_show_ref(tm_s("ref-9"), tm_s("p/#v"));
+    h_show_ref(tm_s("ref-10"), tm_s("p/m#v#w"));
+    h_show_ref(tm_s("ref-11"), tm_s("p#x/m"));
+    h_show_ref(tm_s("ref-12"), tm_s(""));
+    h_show_ref(tm_s("ref-13"), tm_s("p/m#v/w"));
+    h_show_ref(tm_s("ref-14"), tm_s("a/b#c/d"));
+    let a: TmModel = h_model_a();
+    h_show(tm_s("ref-string-none"), tm_ref_string(&a, None));
+    h_show(tm_s("ref-string-some"), tm_ref_string(&a, Some(tm_s("hq"))));
+    h_show(tm_s("accepts-1"), h_bool(h_accepts(h_strs1(tm_s("image")))));
+    h_show(tm_s("accepts-2"), h_bool(h_accepts(h_strs1(tm_s("images")))));
+    h_show(tm_s("accepts-3"), h_bool(h_accepts(h_strs1(tm_s("image/png")))));
+    h_show(tm_s("accepts-4"), h_bool(h_accepts(h_strs1(tm_s("imag")))));
+    h_show(tm_s("accepts-5"), h_bool(h_accepts(h_strs2(tm_s("text"), tm_s("imagex")))));
+    h_show(tm_s("accepts-6"), h_bool(h_accepts(h_strs0())));
+    h_show(tm_s("accepts-7"), h_bool(h_accepts(h_strs1(tm_s("IMAGE")))));
+}
+
+fn h_cfg(provider_id: Str, model: Str, variant: Option<Str>, duration: Option<i64>) -> Option<TmConfigured> {
+    return Some(TmConfigured { provider_id: provider_id, model: model, variant: variant, duration: duration });
+}
+
+fn h_show_resolve(label: Str, kind: Str, available: Vec<TmModel>, configured: Option<TmConfigured>, session_provider: Option<Str>, images: bool, input: Option<Str>) {
+    let result: Result<TmResolved, Str> = tm_resolve(kind, available, configured, session_provider, images, input);
+    let text: Str = str_empty();
+    match result {
+        Ok(r) => {
+            let v: Str = tm_s("-");
+            match r.variant {
+                Some(x) => { v = x; },
+                None => {}
+            }
+            text = tm_cat5(tm_s("ok:"), r.model.provider_id, tm_s("/"), r.model.id, tm_s(" variant="));
+            text = tm_cat5(text, v, tm_s(" note=["), r.note, tm_s("]"));
+        },
+        Err(e) => { text = str_cat(tm_s("error:"), e); }
+    }
+    h_show(label, text);
+}
+
+fn h_models5() -> Vec<TmModel> {
+    let out: Vec<TmModel> = Vec::new();
+    out.push(h_model_a());
+    out.push(h_model_b());
+    out.push(h_model_c());
+    out.push(h_model(tm_s("provD"), tm_s("img4"), h_strs0(), h_strs1(tm_s("image"))));
+    out.push(h_model(tm_s("provE"), tm_s("img5"), h_strs0(), h_strs1(tm_s("image"))));
+    return out;
+}
+
+fn h_models_b() -> Vec<TmModel> {
+    let out: Vec<TmModel> = Vec::new();
+    out.push(h_model_b());
+    return out;
+}
+
+fn h_part_resolve_explicit() {
+    h_show_resolve(tm_s("res-explicit"), tm_s("image"), h_models_all(), None, None, false, Some(tm_s("provA/img1")));
+    h_show_resolve(tm_s("res-explicit-variant"), tm_s("image"), h_models_all(), None, None, false, Some(tm_s("provA/img1#hq")));
+    h_show_resolve(tm_s("res-bad-variant"), tm_s("image"), h_models_all(), None, None, false, Some(tm_s("provA/img1#nope")));
+    h_show_resolve(tm_s("res-no-variants"), tm_s("image"), h_models_all(), None, None, false, Some(tm_s("provB/img2#x")));
+    h_show_resolve(tm_s("res-not-available"), tm_s("image"), h_models_all(), None, None, false, Some(tm_s("provX/img9")));
+    h_show_resolve(tm_s("res-not-available-video"), tm_s("video"), h_models_all(), None, None, false, Some(tm_s("provX/img9")));
+    h_show_resolve(tm_s("res-invalid"), tm_s("image"), h_models_all(), None, None, false, Some(tm_s("bad")));
+    h_show_resolve(tm_s("res-empty-input"), tm_s("image"), h_models_all(), None, None, false, Some(tm_s("")));
+    h_show_resolve(tm_s("res-no-accept"), tm_s("image"), h_models_all(), None, None, true, Some(tm_s("provB/img2")));
+    h_show_resolve(tm_s("res-no-accept-3"), tm_s("image"), h_models5(), None, None, true, Some(tm_s("provB/img2")));
+    h_show_resolve(tm_s("res-no-accept-none"), tm_s("image"), h_models_b(), None, None, true, Some(tm_s("provB/img2")));
+    h_show_resolve(tm_s("res-video-images"), tm_s("video"), h_models_all(), None, None, true, Some(tm_s("provB/img2")));
+}
+
+fn h_part_resolve_default() {
+    h_show_resolve(tm_s("res-default"), tm_s("image"), h_models_all(), None, None, false, None);
+    h_show_resolve(tm_s("res-default-session"), tm_s("image"), h_models_all(), None, Some(tm_s("provB")), false, None);
+    h_show_resolve(tm_s("res-default-session-video"), tm_s("video"), h_models_all(), None, Some(tm_s("provC")), false, None);
+    h_show_resolve(tm_s("res-configured"), tm_s("image"), h_models_all(), h_cfg(tm_s("provB"), tm_s("img2"), None, None), None, false, None);
+    h_show_resolve(tm_s("res-configured-variant"), tm_s("image"), h_models_all(), h_cfg(tm_s("provA"), tm_s("img1"), Some(tm_s("fast")), None), None, true, None);
+    h_show_resolve(tm_s("res-configured-missing-variant"), tm_s("image"), h_models_all(), h_cfg(tm_s("provB"), tm_s("img2"), Some(tm_s("x")), None), None, false, None);
+    h_show_resolve(tm_s("res-configured-unavailable"), tm_s("image"), h_models_all(), h_cfg(tm_s("provZ"), tm_s("img9"), None, None), None, false, None);
+    h_show_resolve(tm_s("res-configured-no-accept"), tm_s("image"), h_models_all(), h_cfg(tm_s("provB"), tm_s("img2"), None, None), Some(tm_s("provA")), true, None);
+    h_show_resolve(tm_s("res-configured-no-accept-session"), tm_s("image"), h_models_all(), h_cfg(tm_s("provB"), tm_s("img2"), None, None), Some(tm_s("provB")), true, None);
+    h_show_resolve(tm_s("res-configured-video-silent"), tm_s("video"), h_models_all(), h_cfg(tm_s("provZ"), tm_s("img9"), None, None), None, false, None);
+    h_show_resolve(tm_s("res-configured-video-variant"), tm_s("video"), h_models_all(), h_cfg(tm_s("provB"), tm_s("img2"), Some(tm_s("x")), None), None, false, None);
+    h_show_resolve(tm_s("res-empty-image"), tm_s("image"), h_models_b_empty(), None, None, false, None);
+    h_show_resolve(tm_s("res-empty-video"), tm_s("video"), h_models_b_empty(), None, None, false, None);
+    h_show_resolve(tm_s("res-none-accept"), tm_s("image"), h_models_b(), None, None, true, None);
+    h_show_resolve(tm_s("res-images-session-pick"), tm_s("image"), h_models_all(), None, Some(tm_s("provA")), true, None);
+}
+
+fn h_models_b_empty() -> Vec<TmModel> {
+    return Vec::new();
+}
+
+fn h_show_dur(label: Str, configured: Option<TmConfigured>, model: &TmModel) {
+    let d: Option<i64> = tm_configured_duration(configured, model);
+    let text: Str = tm_s("none");
+    match d {
+        Some(n) => { text = tm_of_i64(n); },
+        None => {}
+    }
+    h_show(label, text);
+}
+
+fn h_show_aspect(idx: i64, a: Str) {
+    let label: Str = str_cat(tm_s("aspect-"), tm_of_i64(idx));
+    h_show(label, tm_cat3(h_bool(tm_valid_aspect(a)), tm_s("/"), h_bool(tm_valid_video_aspect(a))));
+}
+
+fn h_part_duration_aspect() {
+    let a: TmModel = h_model_a();
+    h_show_dur(tm_s("dur-match"), h_cfg(tm_s("provA"), tm_s("img1"), None, Some(8)), &a);
+    h_show_dur(tm_s("dur-model-mismatch"), h_cfg(tm_s("provA"), tm_s("img3"), None, Some(8)), &a);
+    h_show_dur(tm_s("dur-provider-mismatch"), h_cfg(tm_s("provB"), tm_s("img1"), None, Some(8)), &a);
+    h_show_dur(tm_s("dur-none-configured"), None, &a);
+    h_show_dur(tm_s("dur-none-duration"), h_cfg(tm_s("provA"), tm_s("img1"), None, None), &a);
+    h_show_aspect(0, tm_s("16:9"));
+    h_show_aspect(1, tm_s("1:1"));
+    h_show_aspect(2, tm_s("1.5:2.25"));
+    h_show_aspect(3, tm_s("0:0"));
+    h_show_aspect(4, tm_s("16:"));
+    h_show_aspect(5, tm_s(":9"));
+    h_show_aspect(6, tm_s("16"));
+    h_show_aspect(7, tm_s("16:9:3"));
+    h_show_aspect(8, tm_s("a:b"));
+    h_show_aspect(9, tm_s("1.:2"));
+    h_show_aspect(10, tm_s(".5:2"));
+    h_show_aspect(11, tm_s("1.2.3:4"));
+    h_show_aspect(12, tm_s(""));
+    h_show_aspect(13, tm_s(" 16:9"));
+    h_show_aspect(14, tm_s("16:9 "));
+    h_show_aspect(15, tm_s("007:009"));
+    h_show_aspect(16, tm_s("1e2:3"));
+    h_show_aspect(17, tm_s("auto"));
+    h_show_aspect(18, tm_s("Auto"));
+    h_show_aspect(19, tm_s("auto:1"));
+}
+
+fn h_show_fields(prefix: Str, fields: &Vec<TmFieldDesc>) {
+    let i: i64 = 0;
+    while i < len(fields) {
+        h_show(str_cat(prefix, fields[i].field), fields[i].text);
+        i = i + 1;
+    }
+}
+
+fn h_part_image() {
+    h_show(tm_s("image-name"), tm_image_name());
+    h_show(tm_s("image-id"), tm_image_id());
+    h_show(tm_s("image-max"), tm_of_i64(tm_image_max_input_bytes()));
+    let types: Vec<Str> = tm_image_input_types();
+    h_show(tm_s("image-input-types"), tm_join(tm_s(","), &types));
+    let extensions: Vec<TmExt> = tm_image_extensions();
+    let pairs: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(extensions) {
+        pairs.push(tm_cat3(extensions[i].mime, tm_s("="), extensions[i].ext));
+        i = i + 1;
+    }
+    h_show(tm_s("image-extensions"), tm_join(tm_s(","), &pairs));
+    h_show(tm_s("image-format-list"), tm_image_format_list());
+    h_show(tm_s("image-description"), tm_image_description());
+    let fields: Vec<TmFieldDesc> = tm_image_field_descriptions();
+    h_show_fields(tm_s("image-field-"), &fields);
+    h_show(tm_s("image-started-wait"), tm_image_started_output(tm_s("job1"), tm_s("provA/img1"), tm_s("out/pic"), tm_s(""), true));
+    h_show(tm_s("image-started-nowait"), tm_image_started_output(tm_s("job2"), tm_s("provB/img2"), tm_s("pic"), tm_s(" provZ/img9 isn't available; used provB/img2."), false));
+    h_show(tm_s("image-finished-1"), tm_image_finished_output(h_strs1(tm_s("a.png")), 1, tm_s("provA/img1"), h_strs0(), None));
+    h_show(tm_s("image-finished-3"), tm_image_finished_output(h_strs3(tm_s("a.png"), tm_s("b.png"), tm_s("c.png")), 3, tm_s("provA/img1"), h_strs0(), None));
+    h_show(tm_s("image-finished-failed-1"), tm_image_finished_output(h_strs1(tm_s("a.png")), 3, tm_s("provA/img1"), h_strs0(), Some(TmFailed { file: tm_s("b.png"), reason: tm_s("disk full") })));
+    h_show(tm_s("image-finished-failed-0"), tm_image_finished_output(h_strs0(), 2, tm_s("provA/img1"), h_strs0(), Some(TmFailed { file: tm_s("a.png"), reason: tm_s("boom") })));
+    h_show(tm_s("image-finished-failed-2"), tm_image_finished_output(h_strs2(tm_s("a.png"), tm_s("b.png")), 4, tm_s("provA/img1"), h_strs2(tm_s("first"), tm_s("second")), Some(TmFailed { file: tm_s("c.png"), reason: tm_s("nope") })));
+    h_show(tm_s("image-finished-warnings"), tm_image_finished_output(h_strs1(tm_s("a.png")), 1, tm_s("provA/img1"), h_strs1(tm_s("clamped")), None));
+}
+
+fn h_show_url(idx: i64, u: Str) {
+    let hit: Option<Str> = tm_video_url_type(u);
+    h_show(str_cat(tm_s("url-"), tm_of_i64(idx)), h_opt_str(&hit));
+}
+
+fn h_part_video() {
+    h_show(tm_s("video-name"), tm_video_name());
+    h_show(tm_s("video-id"), tm_video_id());
+    h_show(tm_s("video-max"), tm_of_i64(tm_video_max_input_bytes()));
+    let types: Vec<TmExt> = tm_video_url_types();
+    let pairs: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(types) {
+        pairs.push(tm_cat3(types[i].mime, tm_s("="), types[i].ext));
+        i = i + 1;
+    }
+    h_show(tm_s("video-url-types"), tm_join(tm_s(","), &pairs));
+    h_show(tm_s("video-description"), tm_video_description());
+    let fields: Vec<TmFieldDesc> = tm_video_field_descriptions();
+    h_show_fields(tm_s("video-field-"), &fields);
+    h_show_url(0, tm_s("http://x/v.mp4"));
+    h_show_url(1, tm_s("v.MP4"));
+    h_show_url(2, tm_s("v.mp4?x=1"));
+    h_show_url(3, tm_s("v.mp4#frag"));
+    h_show_url(4, tm_s("v.mp4x"));
+    h_show_url(5, tm_s("a.b/v.mp4"));
+    h_show_url(6, tm_s("v.mov?"));
+    h_show_url(7, tm_s("v."));
+    h_show_url(8, tm_s("v..mp4"));
+    h_show_url(9, tm_s("x.mp3"));
+    h_show_url(10, tm_s("x.wav#"));
+    h_show_url(11, tm_s("noext"));
+    h_show_url(12, tm_s("v.mp4/"));
+    h_show_url(13, tm_s("v.MoV"));
+    h_show_url(14, tm_s("a.mp4.bak"));
+    h_show_url(15, tm_s("a.bak.mp4"));
+    h_show_url(16, tm_s(""));
+    h_show_url(17, tm_s(".mp4"));
+    h_show_url(18, tm_s("v.webm"));
+    h_show_url(19, tm_s("v.flac?dl=1"));
+    h_show_url(20, tm_s("v.m4a"));
+    h_show_url(21, tm_s("v.ogg#t=3"));
+    h_show_url(22, tm_s("a.b.c/d.e.mp4"));
+    h_show(tm_s("video-started-given"), tm_video_started_output(tm_s("vjob1"), tm_s("provC/vid1"), true, tm_s("out/v.mp4"), true));
+    h_show(tm_s("video-started-default"), tm_video_started_output(tm_s("vjob2"), tm_s("provC/vid1"), false, tm_s("v.mp4"), false));
+    h_show(tm_s("video-finished-1"), tm_video_finished_output(h_strs1(tm_s("a.mp4"))));
+    h_show(tm_s("video-finished-2"), tm_video_finished_output(h_strs2(tm_s("a.mp4"), tm_s("b.mp4"))));
+    h_show(tm_s("video-finished-0"), tm_video_finished_output(h_strs0()));
+}
+
+fn main() {
+    h_show(tm_s("hint-true"), tm_started_hint(true));
+    h_show(tm_s("hint-false"), tm_started_hint(false));
+    h_show(tm_s("notice"), tm_background_notice(tm_s("image"), tm_s("j1"), tm_s("done"), tm_s("body text")));
+    h_show(tm_s("image-notice"), tm_image_notice(tm_s("j2"), tm_s("failed"), tm_s("oops")));
+    h_show(tm_s("video-notice"), tm_video_notice(tm_s("j3"), tm_s("done"), tm_s("multi\nline")));
+    h_part_settings();
+    h_part_refs();
+    h_part_resolve_explicit();
+    h_part_resolve_default();
+    h_part_duration_aspect();
+    h_part_image();
+    h_part_video();
+}

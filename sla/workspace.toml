@@ -137,4 +137,5 @@ members = [
     "store_wiring",
     "free_models",
     "artifact_provider",
+    "tool_media",
 ]

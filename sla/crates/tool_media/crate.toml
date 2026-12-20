@@ -1,0 +1,3 @@
+name = "tool_media"
+deps = ["str_util", "json", "config_model", "generation"]
+entry = "src/tool_media.sla"
