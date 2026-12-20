@@ -194,4 +194,5 @@ members = [
     "media_lowering",
     "auth_login",
     "worktree",
+    "plugin",
 ]

@@ -1,0 +1,1450 @@
+// Differential harness for the plugin crate. Mirrors
+// plugin_oracle.ml line for line: same scenarios, same
+// canonical prints. The oracle runs the real lib/plugin.ml
+// against the fixture tree under ./fix; this harness runs
+// the SLA port against the same tree (sa_std fs surface).
+
+@import "../src/plugin.sla"
+
+// ---- canonical printing (mirrored in the oracle) ----
+
+fn hs(s: string) -> Str {
+    return pl_s(s);
+}
+
+fn i64_str(v: i64) -> Str {
+    if v == 0 { return hs("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pline3(a: Str, b: Str, c: Str) {
+    str_println(pl_cat3(pl_cat3(a, hs(" "), b), hs(" "), c));
+}
+
+fn find_sub(s: Str, from: u64, needle: Str) -> i64 {
+    if needle.len == 0 { return from as i64; };
+    let i: u64 = from;
+    while i + needle.len <= s.len {
+        let eq: bool = true;
+        let j: u64 = 0;
+        while j < needle.len && eq {
+            if str_byte(s, i + j) != str_byte(needle, j) { eq = false; };
+            j = j + 1;
+        }
+        if eq { return i as i64; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn replace_all(s: Str, needle: Str, repl: Str) -> Str {
+    if needle.len == 0 { return s; };
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < s.len {
+        let at: i64 = find_sub(s, i, needle);
+        if at < 0 {
+            out = str_cat(out, pl_sub_from(s, i));
+            i = s.len;
+        } else {
+            out = str_cat(out, str_sub(s, i, (at as u64) - i));
+            out = str_cat(out, repl);
+            i = (at as u64) + needle.len;
+        };
+    }
+    return out;
+}
+
+fn strip_cwd(s: Str) -> Str {
+    return replace_all(s, str_cat(pl_host_cwd(), hs("/")), hs("@/"));
+}
+
+fn esc(s: Str) -> Str {
+    let hexd: Str = hs("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 92 {
+            out.push(92 as u8);
+            out.push(92 as u8);
+        } else if b >= 32 && b < 127 {
+            out.push(b as u8);
+        } else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            out.push(str_byte(hexd, (b / 16) as u64) as u8);
+            out.push(str_byte(hexd, (b % 16) as u64) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn hash_str(s: Str) -> i64 {
+    let h: i64 = 5381;
+    let i: u64 = 0;
+    while i < s.len {
+        h = ((h * 33) + str_byte(s, i)) % 1000000007;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn canon(s: Str) -> Str {
+    let stripped: Str = strip_cwd(s);
+    if stripped.len <= 160 { return esc(stripped); };
+    let out: Str = pl_cat3(hs("len="), i64_str(stripped.len as i64), hs(" h="));
+    out = str_cat(out, i64_str(hash_str(stripped)));
+    out = pl_cat3(out, hs(" head="), esc(str_sub(stripped, 0, 40)));
+    out = pl_cat3(out, hs(" tail="), esc(str_sub(stripped, stripped.len - 40, 40)));
+    return out;
+}
+
+fn jprint(j: JsonT) -> Str {
+    return canon(json_t_to_string(j));
+}
+
+fn bool_str(b: bool) -> Str {
+    if b { return hs("true"); };
+    return hs("false");
+}
+
+fn opt_c(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { canon(s) },
+        None => { hs("-") }
+    };
+}
+
+fn jp(text: Str) -> JsonT {
+    return match jsonm_parse(text) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn nasty() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(97 as u8);
+    v.push(34 as u8);
+    v.push(98 as u8);
+    v.push(92 as u8);
+    v.push(99 as u8);
+    v.push(10 as u8);
+    v.push(100 as u8);
+    v.push(13 as u8);
+    v.push(101 as u8);
+    v.push(9 as u8);
+    v.push(102 as u8);
+    v.push(8 as u8);
+    v.push(103 as u8);
+    v.push(1 as u8);
+    v.push(104 as u8);
+    v.push(31 as u8);
+    v.push(105 as u8);
+    v.push(127 as u8);
+    v.push(106 as u8);
+    v.push(128 as u8);
+    v.push(107 as u8);
+    v.push(255 as u8);
+    v.push(108 as u8);
+    v.push(32 as u8);
+    v.push(109 as u8);
+    v.push(126 as u8);
+    v.push(110 as u8);
+    v.push(11 as u8);
+    v.push(111 as u8);
+    v.push(12 as u8);
+    v.push(112 as u8);
+    return str_from_vec(v);
+}
+
+fn entry_c(r: PlDecodeRes) -> Str {
+    return match r {
+        PlDecodeRes::DEntry(e) => {
+            let out: Str = pl_cat3(hs("ok:"), canon(pl_entry_target(&e)), hs(":"));
+            str_cat(out, jprint(pl_entry_to_json(&e)))
+        },
+        PlDecodeRes::DError(e) => { str_cat(hs("err:"), canon(e)) }
+    };
+}
+
+fn op_c(op: &PlOp) -> Str {
+    return match op {
+        PlOp::Add(a) => {
+            let out: Str = pl_cat3(hs("add:"), canon(a.target), hs(":"));
+            str_cat(out, jprint(JsonT::JObject(json_t_clone_fields(&a.options))))
+        },
+        PlOp::Remove(t) => { str_cat(hs("remove:"), canon(t)) }
+    };
+}
+
+fn op_res_c(r: PlOpRes) -> Str {
+    return match r {
+        PlOpRes::OOp(op) => { op_c(&op) },
+        PlOpRes::OError(e) => { str_cat(hs("err:"), canon(e)) }
+    };
+}
+
+fn ops_c(ops: &Vec<PlOp>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ops) {
+        parts.push(op_c(&ops[i]));
+        i = i + 1;
+    }
+    let out: Str = pl_cat3(hs("n="), i64_str(len(ops)), hs(" ["));
+    out = str_cat(out, pl_join_strs(&parts, hs("|")));
+    return str_cat(out, hs("]"));
+}
+
+fn strs_c(strs: Vec<Str>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(strs) {
+        parts.push(canon(strs[i]));
+        i = i + 1;
+    }
+    let out: Str = pl_cat3(hs("n="), i64_str(len(strs)), hs(" ["));
+    out = str_cat(out, pl_join_strs(&parts, hs("|")));
+    return str_cat(out, hs("]"));
+}
+
+fn entries_c(res: &PlEntriesRes) -> Str {
+    let eparts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(res.entries) {
+        eparts.push(jprint(pl_entry_to_json(&res.entries[i])));
+        i = i + 1;
+    }
+    let dparts: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(res.diagnostics) {
+        dparts.push(canon(res.diagnostics[j]));
+        j = j + 1;
+    }
+    let out: Str = pl_cat3(hs("entries=["), pl_join_strs(&eparts, hs("|")), hs("] diags=["));
+    out = str_cat(out, pl_join_strs(&dparts, hs("|")));
+    return str_cat(out, hs("]"));
+}
+
+fn pres_c(r: PlRes) -> Str {
+    return match r {
+        PlRes::PSome(s) => { canon(s) },
+        PlRes::PNone => { hs("-") },
+        PlRes::PRaised => { hs("RAISED") }
+    };
+}
+
+fn optstr_c(r: PlOptStr) -> Str {
+    return match r {
+        PlOptStr::OSome(s) => { canon(s) },
+        PlOptStr::ONone => { hs("-") },
+        PlOptStr::ORaised => { hs("RAISED") }
+    };
+}
+
+fn manifest_c(dir: Str) -> Str {
+    return match pl_package_manifest(dir) {
+        PlManifest::MNone => { hs("none") },
+        PlManifest::MSome(v) => { str_cat(hs("some:"), jprint(v)) },
+        PlManifest::MRaised => { hs("RAISED") }
+    };
+}
+
+fn manifest_string_c(dir: Str, key: Str) -> Str {
+    let m: PlManifest = pl_package_manifest(dir);
+    return optstr_c(pl_manifest_string(&m, key));
+}
+
+fn entrypoints_c(r: PlEntrypointsRes) -> Str {
+    return match r {
+        PlEntrypointsRes::ERaised => { hs("RAISED") },
+        PlEntrypointsRes::EOk(e) => {
+            let out: Str = pl_cat3(hs("server="), opt_c(e.server), hs(" tui="));
+            out = str_cat(out, opt_c(e.tui));
+            out = pl_cat3(out, hs(" rpc="), opt_c(e.rpc));
+            out = pl_cat3(out, hs(" gui="), opt_c(e.gui));
+            out = pl_cat3(out, hs(" gui_error="), opt_c(e.gui_error));
+            out
+        }
+    };
+}
+
+fn infos_c(infos: &PlBuiltinInfos) -> Str {
+    let pre_ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(infos.pre) {
+        match infos.pre[i].id {
+            Some(id) => { pre_ids.push(id); },
+            None => { pre_ids.push(hs("-")); }
+        };
+        i = i + 1;
+    }
+    let post_ids: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(infos.post) {
+        match infos.post[j].id {
+            Some(id) => { post_ids.push(id); },
+            None => { post_ids.push(hs("-")); }
+        };
+        j = j + 1;
+    }
+    let out: Str = pl_cat3(hs("pre="), i64_str(len(infos.pre)), hs(" post="));
+    out = str_cat(out, i64_str(len(infos.post)));
+    out = pl_cat3(out, hs(" pre_ids="), canon(pl_join_strs(&pre_ids, hs(","))));
+    out = pl_cat3(out, hs(" post_ids="), canon(pl_join_strs(&post_ids, hs(","))));
+    return out;
+}
+
+// ---- builders ----
+
+fn strs0() -> Vec<Str> {
+    return Vec::new();
+}
+
+fn strs1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn strs2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn jtexts(texts: &Vec<Str>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(texts) {
+        out.push(jp(texts[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mk_info(id: Option<Str>, source: PlSource) -> PlInfo {
+    return PlInfo { id: id, source: source, features: pl_no_features(), state: PlState::Active };
+}
+
+fn pkg_source(target: Str, version: Option<Str>, outdated: bool, updating: bool) -> PlSource {
+    return PlSource::Package(PlPkgSource { target: target, version: version, outdated: outdated, updating: updating });
+}
+
+fn add_op(target: Str) -> PlOp {
+    return PlOp::Add(PlAdd { target: target, options: Vec::new() });
+}
+
+// ---- pure scenarios ----
+
+fn p01() {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(hs("\"hello\""));
+    texts.push(hs("{\"package\":\"pkg\"}"));
+    texts.push(hs("{\"package\":\"pkg\",\"options\":{\"a\":1,\"b\":\"x\"}}"));
+    texts.push(hs("{\"package\":\"pkg\",\"options\":[1]}"));
+    texts.push(hs("{\"package\":\"pkg\",\"options\":\"s\"}"));
+    texts.push(hs("{\"package\":\"pkg\",\"options\":null}"));
+    texts.push(hs("{\"package\":42}"));
+    texts.push(hs("{\"options\":{}}"));
+    texts.push(hs("42"));
+    texts.push(hs("true"));
+    texts.push(hs("null"));
+    texts.push(hs("[\"x\"]"));
+    texts.push(hs("{\"package\":\"\"}"));
+    texts.push(hs("{\"package\":\"p\",\"package\":\"q\"}"));
+    texts.push(hs("{\"package\":\"p\",\"options\":{},\"extra\":[1,2]}"));
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = jp(texts[i]);
+        pline3(hs("P01"), i64_str(i), entry_c(pl_decode_entry(&v)));
+        i = i + 1;
+    }
+}
+
+fn p02() {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(hs("\"hello\""));
+    texts.push(hs("{\"package\":\"pkg\",\"options\":[1]}"));
+    texts.push(hs("{\"package\":\"pkg\"}"));
+    texts.push(hs("42"));
+    texts.push(hs("{\"package\":\"pkg\",\"options\":{\"a\":1}}"));
+    let values: Vec<JsonT> = jtexts(&texts);
+    let res: PlEntriesRes = pl_decode_entries(&values);
+    pline3(hs("P02"), hs("mixed"), entries_c(&res));
+    let empty: Vec<JsonT> = Vec::new();
+    let res2: PlEntriesRes = pl_decode_entries(&empty);
+    pline3(hs("P02"), hs("empty"), entries_c(&res2));
+}
+
+fn p03() {
+    let res: PlEntriesRes = pl_entries_of_config(None);
+    pline3(hs("P03"), hs("none"), entries_c(&res));
+    let texts: Vec<Str> = Vec::new();
+    texts.push(hs("{\"package\":\"pkg\"}"));
+    texts.push(hs("42"));
+    texts.push(hs("\"x\""));
+    let res2: PlEntriesRes = pl_entries_of_config(Some(jtexts(&texts)));
+    pline3(hs("P03"), hs("some"), entries_c(&res2));
+    let spec_entry: PlEntry = PlEntry::Spec(hs("s"));
+    pline3(hs("P03"), hs("spec-json"), jprint(pl_entry_to_json(&spec_entry)));
+    p03b();
+}
+
+fn p03_opts_arr() -> JsonT {
+    let arr: Vec<JsonT> = Vec::new();
+    arr.push(JsonT::JBool(true));
+    arr.push(JsonT::JNull);
+    return JsonT::JArray(arr);
+}
+
+fn p03_opts() -> Vec<JsonTField> {
+    let opts: Vec<JsonTField> = Vec::new();
+    opts.push(JsonTField { key: hs("a"), value: JsonT::JNumber(hs("1.50")) });
+    opts.push(JsonTField { key: hs("b"), value: p03_opts_arr() });
+    return opts;
+}
+
+fn p03b() {
+    let entry: PlEntry = PlEntry::Entry(PlEntryObj { package: hs("pkg"), options: p03_opts() });
+    pline3(hs("P03"), hs("entry-json"), jprint(pl_entry_to_json(&entry)));
+    let entry2: PlEntry = PlEntry::Entry(PlEntryObj { package: hs("pkg"), options: Vec::new() });
+    pline3(hs("P03"), hs("entry-empty-opts"), jprint(pl_entry_to_json(&entry2)));
+}
+
+fn push_spec(cases: &Vec<PlEntry>, s: Str) {
+    cases.push(PlEntry::Spec(s));
+}
+
+fn p04() {
+    let cases: Vec<PlEntry> = Vec::new();
+    push_spec(&cases, hs("pkg"));
+    push_spec(&cases, hs("-pkg"));
+    push_spec(&cases, hs("-"));
+    push_spec(&cases, hs("--x"));
+    push_spec(&cases, hs("-./rel"));
+    push_spec(&cases, hs(""));
+    push_spec(&cases, hs("-*"));
+    let opts: Vec<JsonTField> = Vec::new();
+    opts.push(JsonTField { key: hs("k"), value: JsonT::JString(hs("v")) });
+    cases.push(PlEntry::Entry(PlEntryObj { package: hs("pkg"), options: opts }));
+    let i: i64 = 0;
+    while i < len(cases) {
+        pline3(hs("P04"), i64_str(i), op_res_c(pl_operation_of_entry(&cases[i])));
+        i = i + 1;
+    }
+}
+
+fn p05() {
+    let targets: Vec<Str> = Vec::new();
+    targets.push(hs("file:///abs/p"));
+    targets.push(hs("file://rel/p"));
+    targets.push(hs("file://"));
+    targets.push(hs("./x"));
+    targets.push(hs("../x"));
+    targets.push(hs("./"));
+    targets.push(hs("../"));
+    targets.push(hs("pkg"));
+    targets.push(hs("/abs"));
+    targets.push(hs(""));
+    targets.push(hs("filex://y"));
+    targets.push(hs(".x"));
+    targets.push(hs("..x"));
+    let i: i64 = 0;
+    while i < len(targets) {
+        pline3(hs("P05"), i64_str(i), canon(pl_resolve_target(hs("/cfg/dir"), targets[i])));
+        i = i + 1;
+    }
+    pline3(hs("P05"), hs("empty-dir"), canon(pl_resolve_target(hs(""), hs("./x"))));
+    pline3(hs("P05"), hs("rel-dir"), canon(pl_resolve_target(hs("rel/dir"), hs("../x"))));
+}
+
+fn p06() {
+    let opts: Vec<JsonTField> = Vec::new();
+    opts.push(JsonTField { key: hs("k"), value: JsonT::JNumber(hs("1")) });
+    let op1: PlOp = PlOp::Add(PlAdd { target: hs("./x"), options: opts });
+    let r1: PlOp = pl_operation_resolved(hs("/cfg"), &op1);
+    pline3(hs("P06"), hs("add"), op_c(&r1));
+    let op2: PlOp = PlOp::Remove(hs("./x"));
+    let r2: PlOp = pl_operation_resolved(hs("/cfg"), &op2);
+    pline3(hs("P06"), hs("remove"), op_c(&r2));
+    let op3: PlOp = PlOp::Add(PlAdd { target: hs("file:///a"), options: Vec::new() });
+    let r3: PlOp = pl_operation_resolved(hs("/cfg"), &op3);
+    pline3(hs("P06"), hs("file"), op_c(&r3));
+}
+
+fn push_add(ops: &Vec<PlOp>, target: Str) {
+    ops.push(add_op(target));
+}
+
+fn push_remove(ops: &Vec<PlOp>, target: Str) {
+    ops.push(PlOp::Remove(target));
+}
+
+fn p07_case(idx: Str, ops: &Vec<PlOp>) {
+    let applied: Vec<PlOp> = pl_apply_operations(ops);
+    pline3(hs("P07"), idx, ops_c(&applied));
+}
+
+fn p07() {
+    let c1: Vec<PlOp> = Vec::new();
+    push_add(&c1, hs("a"));
+    push_add(&c1, hs("b"));
+    push_remove(&c1, hs("a"));
+    let opts: Vec<JsonTField> = Vec::new();
+    opts.push(JsonTField { key: hs("k"), value: JsonT::JNumber(hs("2")) });
+    c1.push(PlOp::Add(PlAdd { target: hs("a"), options: opts }));
+    push_remove(&c1, hs("c"));
+    p07_case(hs("0"), &c1);
+    p07b();
+}
+
+fn p07b() {
+    let c2: Vec<PlOp> = Vec::new();
+    push_remove(&c2, hs("a"));
+    push_add(&c2, hs("a"));
+    p07_case(hs("1"), &c2);
+    let c3: Vec<PlOp> = Vec::new();
+    push_add(&c3, hs("a"));
+    push_add(&c3, hs("a"));
+    push_remove(&c3, hs("a"));
+    p07_case(hs("2"), &c3);
+    let c4: Vec<PlOp> = Vec::new();
+    p07_case(hs("3"), &c4);
+    let c5: Vec<PlOp> = Vec::new();
+    push_add(&c5, hs("a"));
+    push_remove(&c5, hs("a"));
+    push_remove(&c5, hs("a"));
+    push_add(&c5, hs("b"));
+    p07_case(hs("4"), &c5);
+}
+
+fn p08() {
+    let targets: Vec<Str> = Vec::new();
+    targets.push(hs("-x"));
+    targets.push(hs("*"));
+    targets.push(hs("foo.*"));
+    targets.push(hs("opencode.x"));
+    targets.push(hs("opencode"));
+    targets.push(hs("foo.*x"));
+    targets.push(hs(".*"));
+    targets.push(hs("-"));
+    targets.push(hs("opencode."));
+    targets.push(hs("x"));
+    targets.push(hs("**"));
+    targets.push(hs("a.*b"));
+    targets.push(hs(".*x"));
+    let i: i64 = 0;
+    while i < len(targets) {
+        pline3(hs("P08"), i64_str(i), bool_str(pl_is_skipped_target(targets[i])));
+        i = i + 1;
+    }
+}
+
+fn p09() {
+    let paths: Vec<Str> = Vec::new();
+    paths.push(hs(""));
+    paths.push(hs("/"));
+    paths.push(hs("a"));
+    paths.push(hs("a/b"));
+    paths.push(hs("a//b"));
+    paths.push(hs("./a"));
+    paths.push(hs("a/./b"));
+    paths.push(hs("a/../b"));
+    paths.push(hs("../a"));
+    paths.push(hs("../../a"));
+    paths.push(hs("/../a"));
+    paths.push(hs("/a/../../b"));
+    paths.push(hs("a/b/../../.."));
+    paths.push(hs("."));
+    paths.push(hs(".."));
+    paths.push(hs("a/"));
+    paths.push(hs("/a/"));
+    paths.push(hs("..a"));
+    paths.push(hs("a/..b"));
+    paths.push(hs("///"));
+    paths.push(hs("a///../..//b"));
+    paths.push(hs("a/b/c/../../d"));
+    paths.push(hs("/a/b/../../../c"));
+    paths.push(hs("./"));
+    paths.push(hs("../"));
+    paths.push(hs("a/."));
+    paths.push(hs("a/.."));
+    paths.push(hs("x//..//y"));
+    let i: i64 = 0;
+    while i < len(paths) {
+        pline3(hs("P09"), i64_str(i), canon(pl_normalize_path(paths[i])));
+        i = i + 1;
+    }
+}
+
+fn p10() {
+    let paths: Vec<Str> = Vec::new();
+    paths.push(hs("a/b"));
+    paths.push(hs("/a/b"));
+    paths.push(hs("."));
+    paths.push(hs(".."));
+    paths.push(hs("a/../b"));
+    let i: i64 = 0;
+    while i < len(paths) {
+        pline3(hs("P10"), i64_str(i), canon(pl_absolutize(paths[i])));
+        i = i + 1;
+    }
+}
+
+fn p11() {
+    let specs: Vec<Str> = Vec::new();
+    specs.push(hs("name"));
+    specs.push(hs("name/sub"));
+    specs.push(hs("name/a/b"));
+    specs.push(hs("@scope/name"));
+    specs.push(hs("@scope/name/sub/deep"));
+    specs.push(hs("@scope"));
+    specs.push(hs("@/name"));
+    specs.push(hs("@s/"));
+    specs.push(hs(""));
+    specs.push(hs("/abs"));
+    specs.push(hs("./rel"));
+    specs.push(hs("@scope/"));
+    specs.push(hs("name/"));
+    specs.push(hs("//"));
+    specs.push(hs("@a/b/c"));
+    specs.push(hs("a//b"));
+    specs.push(hs("@scope//x"));
+    let i: i64 = 0;
+    while i < len(specs) {
+        let split: PlBareSplit = pl_split_bare_specifier(specs[i]);
+        let r: Str = hs("none");
+        if split.ok {
+            r = pl_cat3(hs("some:"), canon(split.package), hs(":"));
+            r = str_cat(r, canon(split.subpath));
+        };
+        pline3(hs("P11"), i64_str(i), r);
+        i = i + 1;
+    }
+}
+
+fn p12() {
+    pline3(hs("P12"), hs("0"), canon(pl_substitute_capture(None, hs("./x/*.js"))));
+    pline3(hs("P12"), hs("1"), canon(pl_substitute_capture(Some(hs("mid")), hs("./x/*.js"))));
+    pline3(hs("P12"), hs("2"), canon(pl_substitute_capture(Some(hs("m")), hs("*/*"))));
+    pline3(hs("P12"), hs("3"), canon(pl_substitute_capture(Some(hs("")), hs("a*b"))));
+    pline3(hs("P12"), hs("4"), canon(pl_substitute_capture(Some(hs("long-middle")), hs("no-star"))));
+    pline3(hs("P12"), hs("5"), canon(pl_substitute_capture(Some(hs("a/b")), hs("./*"))));
+}
+
+fn fields_of(text: Str) -> Vec<JsonTField> {
+    return match jp(text) {
+        JsonT::JObject(fields) => { fields },
+        _ => { Vec::new() }
+    };
+}
+
+fn map_match_c(fields: &Vec<JsonTField>, key: Str) -> Str {
+    let m: PlMapMatch = pl_match_map_key(fields, key);
+    if !m.found { return hs("none"); };
+    let out: Str = pl_cat3(hs("some cap="), opt_c(pl_capture_option(&m)), hs(" target="));
+    return str_cat(out, jprint(json_t_clone(&m.target)));
+}
+
+fn p13() {
+    let f1: Vec<JsonTField> = fields_of(hs("{\"./server\":\"./srv.js\",\"./*\":\"./lib/*.js\"}"));
+    pline3(hs("P13"), hs("exact"), map_match_c(&f1, hs("./server")));
+    pline3(hs("P13"), hs("pattern"), map_match_c(&f1, hs("./tui")));
+    let f2: Vec<JsonTField> = fields_of(hs("{\"./features/*.js\":\"./a/*.js\",\"./features/special/*.js\":\"./b/*.js\"}"));
+    pline3(hs("P13"), hs("longest-prefix"), map_match_c(&f2, hs("./features/special/x.js")));
+    let f3: Vec<JsonTField> = fields_of(hs("{\"./a/*.js\":\"./x/*.js\",\"./a/*\":\"./y/*\"}"));
+    pline3(hs("P13"), hs("longest-key"), map_match_c(&f3, hs("./a/b.js")));
+    let f4: Vec<JsonTField> = Vec::new();
+    f4.push(JsonTField { key: hs("./a/*x"), value: JsonT::JString(hs("./1/*")) });
+    f4.push(JsonTField { key: hs("./a/*x"), value: JsonT::JString(hs("./2/*")) });
+    pline3(hs("P13"), hs("stable"), map_match_c(&f4, hs("./a/bx")));
+    let f5: Vec<JsonTField> = fields_of(hs("{\"./a/*.js\":\"./x/*.js\"}"));
+    pline3(hs("P13"), hs("empty-middle"), map_match_c(&f5, hs("./a/.js")));
+    let f6: Vec<JsonTField> = fields_of(hs("{\"./a\":\"./x\"}"));
+    pline3(hs("P13"), hs("nomatch"), map_match_c(&f6, hs("./b")));
+    let f7: Vec<JsonTField> = fields_of(hs("{\"./ab*cd\":\"./x\"}"));
+    pline3(hs("P13"), hs("short"), map_match_c(&f7, hs("./ab")));
+    pline3(hs("P13"), hs("exact-middle"), map_match_c(&f7, hs("./abcd")));
+    let f9: Vec<JsonTField> = fields_of(hs("{\"./a/*.*\":\"./x/*\"}"));
+    pline3(hs("P13"), hs("multi-star"), map_match_c(&f9, hs("./a/b.*")));
+    pline3(hs("P13"), hs("multi-star-nomatch"), map_match_c(&f9, hs("./a/b.js")));
+    let f8: Vec<JsonTField> = fields_of(hs("{\"./*\":\"./p/*\",\"./server\":\"./srv.js\"}"));
+    pline3(hs("P13"), hs("exact-beats"), map_match_c(&f8, hs("./server")));
+}
+
+fn p14() {
+    let dup_fields: Vec<JsonTField> = Vec::new();
+    dup_fields.push(JsonTField { key: hs("./gui-experimental"), value: JsonT::JNull });
+    dup_fields.push(JsonTField { key: hs("./gui-experimental"), value: JsonT::JString(hs("./g.js")) });
+    let dup_exports: JsonT = JsonT::JObject(dup_fields);
+    pline3(hs("P14"), hs("dup-fields"), bool_str(pl_exports_declares(&dup_exports, hs("gui-experimental"))));
+    let texts: Vec<Str> = Vec::new();
+    texts.push(hs("{\"./gui-experimental\":\"./g.js\"}"));
+    texts.push(hs("{\"./gui-experimental\":null}"));
+    texts.push(hs("{\"./server\":\"./s.js\"}"));
+    texts.push(hs("\"str\""));
+    texts.push(hs("[1]"));
+    texts.push(hs("{\"./gui-experimental\":0}"));
+    texts.push(hs("{\"./gui-experimental\":false}"));
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = jp(texts[i]);
+        pline3(hs("P14"), i64_str(i), bool_str(pl_exports_declares(&v, hs("gui-experimental"))));
+        i = i + 1;
+    }
+}
+
+fn p15() {
+    let hex40: Str = hs("0123456789abcdef0123456789abcdef01234567");
+    let hex64: Str = str_cat(hex40, hs("0123456789abcdef01234567"));
+    let cases: Vec<Str> = Vec::new();
+    cases.push(hex40);
+    cases.push(hex64);
+    cases.push(str_sub(hex40, 0, 39));
+    cases.push(hs("0123456789abcdefg123456789abcdef01234567"));
+    cases.push(hs("0123456789ABCDEF0123456789ABCDEF01234567"));
+    cases.push(hs("1.2.3"));
+    cases.push(hs(""));
+    cases.push(str_cat(hex40, hs("0")));
+    let i: i64 = 0;
+    while i < len(cases) {
+        pline3(hs("P15"), i64_str(i), canon(pl_display_version(cases[i])));
+        i = i + 1;
+    }
+}
+
+fn p16() {
+    let hex40: Str = hs("0123456789abcdef0123456789abcdef01234567");
+    let hex64: Str = str_cat(hex40, hs("0123456789abcdef01234567"));
+    let no_plugins: Vec<PlInfo> = Vec::new();
+    let no_tui: Vec<PlTuiTarget> = Vec::new();
+    pline3(hs("P16"), hs("empty"), canon(pl_list_output(false, &no_plugins, &no_tui)));
+    let plugins: Vec<PlInfo> = Vec::new();
+    plugins.push(mk_info(Some(hs("zeta")), pkg_source(hs("zeta@1"), Some(hex40), false, false)));
+    plugins.push(mk_info(None, PlSource::Local(hs("/path/to/plug"))));
+    plugins.push(mk_info(Some(hs("sdkp")), PlSource::Sdk));
+    plugins.push(mk_info(Some(hs("opencode.x")), PlSource::Builtin));
+    pline3(hs("P16"), hs("mixed"), canon(pl_format_list(false, &plugins, &no_tui)));
+    pline3(hs("P16"), hs("builtin"), canon(pl_format_list(true, &plugins, &no_tui)));
+    p16b();
+}
+
+fn p16b() {
+    let hex64: Str = str_cat(hs("0123456789abcdef0123456789abcdef01234567"), hs("0123456789abcdef01234567"));
+    let no_tui: Vec<PlTuiTarget> = Vec::new();
+    let plugins2: Vec<PlInfo> = Vec::new();
+    plugins2.push(mk_info(Some(hs("p1")), pkg_source(hs("t1"), None, false, false)));
+    let tui: Vec<PlTuiTarget> = Vec::new();
+    tui.push(PlTuiTarget { target: hs("t1"), version: Some(hs("1")) });
+    tui.push(PlTuiTarget { target: hs("t2"), version: None });
+    tui.push(PlTuiTarget { target: hs("t2"), version: Some(hs("2")) });
+    tui.push(PlTuiTarget { target: hs("t3"), version: Some(hex64) });
+    pline3(hs("P16"), hs("tui-dedup"), canon(pl_format_list(false, &plugins2, &tui)));
+    let plugins3: Vec<PlInfo> = Vec::new();
+    plugins3.push(mk_info(Some(hs("b")), PlSource::Local(hs("z"))));
+    plugins3.push(mk_info(Some(hs("a")), PlSource::Local(hs("y"))));
+    plugins3.push(mk_info(Some(hs("a")), PlSource::Local(hs("x"))));
+    let tui3: Vec<PlTuiTarget> = Vec::new();
+    tui3.push(PlTuiTarget { target: hs("aaa"), version: None });
+    pline3(hs("P16"), hs("sort"), canon(pl_format_list(false, &plugins3, &tui3)));
+    let plugins4: Vec<PlInfo> = Vec::new();
+    plugins4.push(mk_info(Some(hs("verylongpluginid")), PlSource::Local(hs("/some/path"))));
+    pline3(hs("P16"), hs("pad"), canon(pl_format_list(false, &plugins4, &no_tui)));
+}
+
+fn p17() {
+    let empty: Vec<PlInventoryItem> = Vec::new();
+    pline3(hs("P17"), hs("empty"), canon(pl_check_output(&empty)));
+    let items: Vec<PlInventoryItem> = Vec::new();
+    items.push(PlInventoryItem { runtime: PlRuntime::Server, target: hs("a"), name: hs("a"), version: Some(hs("1.0")), outdated: false, error: None });
+    items.push(PlInventoryItem { runtime: PlRuntime::Server, target: hs("b"), name: hs("b"), version: None, outdated: true, error: None });
+    items.push(PlInventoryItem { runtime: PlRuntime::Tui, target: hs("c"), name: hs("c"), version: Some(hs("2")), outdated: false, error: Some(hs("boom")) });
+    items.push(PlInventoryItem { runtime: PlRuntime::Tui, target: hs("d"), name: hs("d"), version: None, outdated: false, error: None });
+    pline3(hs("P17"), hs("mixed"), canon(pl_format_inventory(&items)));
+    let tui_items: Vec<PlInventoryItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        if !pl_runtime_is_server(items[i].runtime) { tui_items.push(items[i]); };
+        i = i + 1;
+    }
+    pline3(hs("P17"), hs("tui-only"), canon(pl_format_inventory(&tui_items)));
+}
+
+fn p18() {
+    let item: PlInventoryItem = PlInventoryItem { runtime: PlRuntime::Server, target: hs("t"), name: nasty(), version: None, outdated: false, error: None };
+    pline3(hs("P18"), hs("added-true"), canon(pl_added_message(nasty(), hs("/cfg/opencode.json"), true)));
+    pline3(hs("P18"), hs("added-false"), canon(pl_added_message(nasty(), hs("/cfg/opencode.json"), false)));
+    pline3(hs("P18"), hs("tui-added"), canon(pl_tui_added_message(nasty(), hs("/cfg/tui.json"))));
+    let no_paths: Vec<Str> = Vec::new();
+    pline3(hs("P18"), hs("removed-none"), canon(pl_removed_message(nasty(), &no_paths)));
+    let two_paths: Vec<Str> = strs2(hs("/a"), hs("/b c"));
+    pline3(hs("P18"), hs("removed"), canon(pl_removed_message(nasty(), &two_paths)));
+    pline3(hs("P18"), hs("updated"), canon(pl_updated_message(&item)));
+    pline3(hs("P18"), hs("check-failed"), canon(pl_check_failed_message(&item, hs("net down"))));
+    let tui_item: PlInventoryItem = PlInventoryItem { runtime: PlRuntime::Tui, target: hs("t"), name: nasty(), version: None, outdated: false, error: None };
+    pline3(hs("P18"), hs("update-failed"), canon(pl_update_failed_message(&tui_item, nasty())));
+    pline3(hs("P18"), hs("legacy-gui"), canon(pl_legacy_gui_warning(nasty())));
+    pline3(hs("P18"), hs("not-configured"), canon(pl_not_configured(hs("pkg"))));
+    pline3(hs("P18"), hs("invalid-global"), canon(pl_invalid_global_configuration(hs("/x"))));
+    pline3(hs("P18"), hs("invalid-plugins"), canon(pl_invalid_plugins_configuration(hs("/y"))));
+    pline3(hs("P18"), hs("add-target-error"), canon(pl_add_target_error()));
+    pline3(hs("P18"), hs("no-updates"), canon(pl_no_updates_available()));
+    pline3(hs("P18"), hs("entrypoint-not-found"), canon(pl_entrypoint_not_found(hs("tgt"))));
+    pline3(hs("P18"), hs("invalid-definition"), canon(pl_invalid_definition()));
+    pline3(hs("P18"), hs("configured-dir"), canon(pl_configured_path_must_be_directory()));
+    pline3(hs("P18"), hs("options-json"), canon(pl_options_must_be_json()));
+    pline3(hs("P18"), hs("no-entrypoint"), canon(pl_no_entrypoint_package(hs("pkg"))));
+    pline3(hs("P18"), hs("updated-event"), canon(pl_updated_event_type()));
+}
+
+fn p19() {
+    let binfo: PlInfo = pl_builtin_info(hs("opencode.x"));
+    pline3(hs("P19"), hs("builtin"), jprint(pl_info_to_json(&binfo)));
+    let full: PlInfo = PlInfo {
+        id: Some(hs("i")),
+        source: pkg_source(hs("t"), Some(hs("1")), true, true),
+        features: PlFeatures { server: true, tui: true, rpc: true, gui: true },
+        state: PlState::Failed(PlFailed { error: hs("e"), ref_: Some(hs("r")) }),
+    };
+    pline3(hs("P19"), hs("package-full"), jprint(pl_info_to_json(&full)));
+    let min: PlInfo = PlInfo {
+        id: None,
+        source: pkg_source(hs("t"), None, false, false),
+        features: pl_no_features(),
+        state: PlState::Active,
+    };
+    pline3(hs("P19"), hs("package-min"), jprint(pl_info_to_json(&min)));
+    let local: PlInfo = PlInfo {
+        id: Some(hs("l")),
+        source: PlSource::Local(hs("/p")),
+        features: PlFeatures { server: false, tui: true, rpc: false, gui: false },
+        state: pl_failed_state(hs("boom")),
+    };
+    pline3(hs("P19"), hs("local-failed"), jprint(pl_info_to_json(&local)));
+    let sdk_info: PlInfo = mk_info(Some(hs("s")), PlSource::Sdk);
+    pline3(hs("P19"), hs("sdk"), jprint(pl_info_to_json(&sdk_info)));
+    let eps: PlEntrypoints = PlEntrypoints { server: Some(hs("s")), tui: None, rpc: None, gui: Some(hs("g")), gui_error: Some(hs("e")) };
+    let feats: PlFeatures = pl_features_of_entrypoints(&eps);
+    pline3(hs("P19"), hs("features-of"), jprint(pl_features_to_json(&feats)));
+    let fstate: PlState = pl_failed_state(nasty());
+    pline3(hs("P19"), hs("state-failed"), jprint(pl_state_to_json(&fstate)));
+}
+
+fn p20() {
+    let pre: Vec<Str> = pl_builtin_pre_ids();
+    let post: Vec<Str> = pl_builtin_post_ids();
+    let all: Vec<Str> = pl_builtin_ids();
+    let counts: Str = pl_cat3(hs("pre="), i64_str(len(pre)), hs(" post="));
+    counts = str_cat(counts, i64_str(len(post)));
+    counts = pl_cat3(counts, hs(" all="), i64_str(len(all)));
+    pline3(hs("P20"), hs("counts"), counts);
+    let ends: Str = pl_cat3(pre[0], hs("|"), pre[len(pre) - 1]);
+    ends = pl_cat3(ends, hs("|"), post[0]);
+    ends = pl_cat3(ends, hs("|"), post[len(post) - 1]);
+    pline3(hs("P20"), hs("ends"), ends);
+    pline3(hs("P20"), hs("0"), bool_str(pl_remove_matches(hs("*"), hs("opencode.agent"))));
+    pline3(hs("P20"), hs("1"), bool_str(pl_remove_matches(hs("*"), hs("opencode.provider.opencode"))));
+    pline3(hs("P20"), hs("2"), bool_str(pl_remove_matches(hs("*"), hs("opencode.config.policy"))));
+    pline3(hs("P20"), hs("3"), bool_str(pl_remove_matches(hs("opencode.provider.*"), hs("opencode.provider.opencode"))));
+    pline3(hs("P20"), hs("4"), bool_str(pl_remove_matches(hs("opencode.provider.*"), hs("opencode.provider.openai"))));
+    pline3(hs("P20"), hs("5"), bool_str(pl_remove_matches(hs("opencode.agent"), hs("opencode.agent"))));
+    pline3(hs("P20"), hs("6"), bool_str(pl_remove_matches(hs("opencode.agent"), hs("opencode.agents"))));
+    pline3(hs("P20"), hs("7"), bool_str(pl_remove_matches(hs("opencode.*"), hs("opencode.agent"))));
+    pline3(hs("P20"), hs("8"), bool_str(pl_remove_matches(hs(""), hs("opencode.agent"))));
+    pline3(hs("P20"), hs("9"), bool_str(pl_remove_matches(hs(".*"), hs("opencode.agent"))));
+    pline3(hs("P20"), hs("10"), bool_str(pl_remove_matches(hs("opencode.provider.*"), hs("opencode.provider"))));
+}
+
+fn p21() {
+    let rm0: Vec<Str> = strs0();
+    let i1: PlBuiltinInfos = pl_builtin_infos(&rm0);
+    pline3(hs("P21"), hs("none"), infos_c(&i1));
+    let rm1: Vec<Str> = strs1(hs("*"));
+    let i2: PlBuiltinInfos = pl_builtin_infos(&rm1);
+    pline3(hs("P21"), hs("star"), infos_c(&i2));
+    let rm2: Vec<Str> = strs2(hs("opencode.provider.*"), hs("opencode.tool.*"));
+    let i3: PlBuiltinInfos = pl_builtin_infos(&rm2);
+    pline3(hs("P21"), hs("wildcards"), infos_c(&i3));
+    let rm3: Vec<Str> = strs1(hs("opencode.agent"));
+    let i4: PlBuiltinInfos = pl_builtin_infos(&rm3);
+    pline3(hs("P21"), hs("one"), infos_c(&i4));
+}
+
+fn p22() {
+    let o0: Vec<PlOp> = Vec::new();
+    pline3(hs("P22"), hs("0"), bool_str(pl_builtin_enabled(&o0, hs("opencode.agent"))));
+    let o1: Vec<PlOp> = Vec::new();
+    push_remove(&o1, hs("*"));
+    pline3(hs("P22"), hs("1"), bool_str(pl_builtin_enabled(&o1, hs("opencode.agent"))));
+    let o2: Vec<PlOp> = Vec::new();
+    push_remove(&o2, hs("*"));
+    push_add(&o2, hs("opencode.agent"));
+    pline3(hs("P22"), hs("2"), bool_str(pl_builtin_enabled(&o2, hs("opencode.agent"))));
+    p22b();
+}
+
+fn p22b() {
+    let o1: Vec<PlOp> = Vec::new();
+    push_remove(&o1, hs("*"));
+    let o3: Vec<PlOp> = Vec::new();
+    push_remove(&o3, hs("opencode.*"));
+    push_add(&o3, hs("opencode.provider.*"));
+    pline3(hs("P22"), hs("3"), bool_str(pl_builtin_enabled(&o3, hs("opencode.provider.openai"))));
+    pline3(hs("P22"), hs("4"), bool_str(pl_builtin_enabled(&o3, hs("opencode.agent"))));
+    pline3(hs("P22"), hs("5"), bool_str(pl_builtin_enabled(&o1, hs("opencode.provider.opencode"))));
+    let o6: Vec<PlOp> = Vec::new();
+    push_add(&o6, hs("opencode.agent"));
+    push_remove(&o6, hs("opencode.agent"));
+    pline3(hs("P22"), hs("6"), bool_str(pl_builtin_enabled(&o6, hs("opencode.agent"))));
+    let o7: Vec<PlOp> = Vec::new();
+    push_remove(&o7, hs("opencode.provider.*"));
+    pline3(hs("P22"), hs("7"), bool_str(pl_builtin_enabled(&o7, hs("opencode.provider.opencode"))));
+}
+
+fn p23() {
+    let t0: Vec<Str> = strs1(hs("-opencode.agent"));
+    pline3(hs("P23"), hs("0"), bool_str(pl_tui_enabled_of_targets(&t0, hs("opencode.agent"))));
+    let t1: Vec<Str> = strs2(hs("-opencode.agent"), hs("opencode.agent"));
+    pline3(hs("P23"), hs("1"), bool_str(pl_tui_enabled_of_targets(&t1, hs("opencode.agent"))));
+    let t2: Vec<Str> = strs1(hs("-*"));
+    pline3(hs("P23"), hs("2"), bool_str(pl_tui_enabled_of_targets(&t2, hs("opencode.agent"))));
+    pline3(hs("P23"), hs("3"), bool_str(pl_tui_enabled_of_targets(&t2, hs("opencode.config.policy"))));
+    let t4: Vec<Str> = strs1(hs("-"));
+    pline3(hs("P23"), hs("4"), bool_str(pl_tui_enabled_of_targets(&t4, hs("opencode.agent"))));
+    let t5: Vec<Str> = strs2(hs("opencode.*"), hs("-opencode.tool.*"));
+    pline3(hs("P23"), hs("5"), bool_str(pl_tui_enabled_of_targets(&t5, hs("opencode.tool.shell"))));
+    pline3(hs("P23"), hs("6"), bool_str(pl_tui_enabled_of_targets(&t5, hs("opencode.agent"))));
+    let t7: Vec<Str> = strs2(hs("-opencode.*"), hs("opencode.agent"));
+    pline3(hs("P23"), hs("7"), bool_str(pl_tui_enabled_of_targets(&t7, hs("opencode.agent"))));
+}
+
+fn push_jstr_val(v: &Vec<JsonT>, s: Str) {
+    v.push(JsonT::JString(s));
+}
+
+fn p24() {
+    let v1: Vec<JsonT> = Vec::new();
+    push_jstr_val(&v1, hs("-opencode.agent"));
+    pline3(hs("P24"), hs("remove"), bool_str(pl_builtin_enabled_of_config(Some(v1), hs("opencode.agent"))));
+    let v2: Vec<JsonT> = Vec::new();
+    push_jstr_val(&v2, hs("-opencode.agent"));
+    push_jstr_val(&v2, hs("opencode.agent"));
+    pline3(hs("P24"), hs("readd"), bool_str(pl_builtin_enabled_of_config(Some(v2), hs("opencode.agent"))));
+    pline3(hs("P24"), hs("none"), bool_str(pl_builtin_enabled_of_config(None, hs("opencode.agent"))));
+    p24b();
+}
+
+fn p24b() {
+    let v4: Vec<JsonT> = Vec::new();
+    push_jstr_val(&v4, hs("-"));
+    pline3(hs("P24"), hs("bad-op"), bool_str(pl_builtin_enabled_of_config(Some(v4), hs("opencode.agent"))));
+    let v5: Vec<JsonT> = Vec::new();
+    push_jstr_val(&v5, hs("-opencode.agent"));
+    v5.push(jp(hs("{\"package\":\"opencode.agent\"}")));
+    pline3(hs("P24"), hs("object-readd"), bool_str(pl_builtin_enabled_of_config(Some(v5), hs("opencode.agent"))));
+    let ops: Vec<PlOp> = Vec::new();
+    push_remove(&ops, hs("*"));
+    push_add(&ops, hs("opencode.agent"));
+    let infos: PlBuiltinInfos = pl_builtin_infos_of_operations(&ops);
+    pline3(hs("P24"), hs("infos-of-ops"), infos_c(&infos));
+}
+
+fn p25() {
+    let points: Vec<PlHookPoint> = pl_hook_points();
+    let ok: i64 = 0;
+    let i: i64 = 0;
+    while i < len(points) {
+        if pl_is_hook_point(points[i].domain, points[i].name) { ok = ok + 1; };
+        i = i + 1;
+    }
+    pline3(hs("P25"), hs("all"), pl_cat3(i64_str(ok), hs("/"), i64_str(len(points))));
+    pline3(hs("P25"), hs("neg0"), bool_str(pl_is_hook_point(hs("tool"), hs("execute"))));
+    pline3(hs("P25"), hs("neg1"), bool_str(pl_is_hook_point(hs("Tool"), hs("execute.before"))));
+    pline3(hs("P25"), hs("neg2"), bool_str(pl_is_hook_point(hs(""), hs(""))));
+    pline3(hs("P25"), hs("neg3"), bool_str(pl_is_hook_point(hs("session"), hs("prompt "))));
+    pline3(hs("P25"), hs("may-fail-1"), bool_str(pl_hook_may_fail(hs("tool"), hs("execute.before"))));
+    pline3(hs("P25"), hs("may-fail-2"), bool_str(pl_hook_may_fail(hs("tool"), hs("execute.after"))));
+    pline3(hs("P25"), hs("may-fail-3"), bool_str(pl_hook_may_fail(hs("session"), hs("prompt"))));
+}
+
+fn trig_c(reg: &PlRegistry, domain: Str, name: Str, provider: Option<Str>) -> Str {
+    let ev: PlEvent = PlEvent { trace: str_empty() };
+    return match pl_trigger(reg, domain, name, provider, &ev) {
+        PlTrigRes::TOk => { str_cat(hs("ok trace="), canon(ev.trace)) },
+        PlTrigRes::TErr(e) => {
+            let out: Str = pl_cat3(hs("err:"), canon(e), hs(" trace="));
+            str_cat(out, canon(ev.trace))
+        }
+    };
+}
+
+fn p26() {
+    let reg: PlRegistry = pl_create_registry();
+    let da: i64 = pl_register(&reg, hs("tool"), hs("execute.before"), None, hs("a"), None);
+    let db: i64 = pl_register(&reg, hs("tool"), hs("execute.before"), None, hs("b"), Some(hs("nope")));
+    let dc: i64 = pl_register(&reg, hs("session"), hs("prompt"), None, hs("c"), None);
+    let dd: i64 = pl_register(&reg, hs("tool"), hs("execute.before"), None, hs("d"), None);
+    pline3(hs("P26"), hs("has-tool"), bool_str(pl_has(&reg, hs("tool"), hs("execute.before"), None)));
+    pline3(hs("P26"), hs("has-session"), bool_str(pl_has(&reg, hs("session"), hs("prompt"), None)));
+    pline3(hs("P26"), hs("has-shell"), bool_str(pl_has(&reg, hs("shell"), hs("create.before"), None)));
+    pline3(hs("P26"), hs("trig-tool"), trig_c(&reg, hs("tool"), hs("execute.before"), None));
+    pline3(hs("P26"), hs("trig-session"), trig_c(&reg, hs("session"), hs("prompt"), None));
+    pl_dispose(&reg, db);
+    pline3(hs("P26"), hs("trig-after-dispose"), trig_c(&reg, hs("tool"), hs("execute.before"), None));
+    pl_dispose(&reg, db);
+    pline3(hs("P26"), hs("trig-double-dispose"), trig_c(&reg, hs("tool"), hs("execute.before"), None));
+    pl_dispose(&reg, dc);
+    pline3(hs("P26"), hs("has-after-dispose"), bool_str(pl_has(&reg, hs("session"), hs("prompt"), None)));
+    pline3(hs("P26"), hs("trig-after-dc"), trig_c(&reg, hs("session"), hs("prompt"), None));
+    let reg2: PlRegistry = pl_create_registry();
+    let e1: i64 = pl_register(&reg2, hs("session"), hs("model.request"), Some(hs("openai")), hs("o"), None);
+    let e2: i64 = pl_register(&reg2, hs("session"), hs("model.request"), None, hs("u"), None);
+    let e3: i64 = pl_register(&reg2, hs("session"), hs("model.request"), Some(hs("anthropic")), hs("a"), None);
+    pline3(hs("P26"), hs("trig-openai"), trig_c(&reg2, hs("session"), hs("model.request"), Some(hs("openai"))));
+    pline3(hs("P26"), hs("trig-none"), trig_c(&reg2, hs("session"), hs("model.request"), None));
+    pline3(hs("P26"), hs("trig-anthropic"), trig_c(&reg2, hs("session"), hs("model.request"), Some(hs("anthropic"))));
+    pline3(hs("P26"), hs("has-openai"), bool_str(pl_has(&reg2, hs("session"), hs("model.request"), Some(hs("openai")))));
+    pline3(hs("P26"), hs("has-x"), bool_str(pl_has(&reg2, hs("session"), hs("model.request"), Some(hs("x")))));
+    pline3(hs("P26"), hs("has-none"), bool_str(pl_has(&reg2, hs("session"), hs("model.request"), None)));
+    let reg3: PlRegistry = pl_create_registry();
+    let d1: i64 = pl_register(&reg3, hs("push"), hs("send"), None, hs("x"), None);
+    let d2: i64 = pl_register(&reg3, hs("push"), hs("send"), None, hs("x"), None);
+    pl_dispose(&reg3, d1);
+    pline3(hs("P26"), hs("trig-one-left"), trig_c(&reg3, hs("push"), hs("send"), None));
+    let d3: i64 = pl_register(&reg3, hs("push"), hs("send"), None, hs("y"), None);
+    pline3(hs("P26"), hs("trig-readded"), trig_c(&reg3, hs("push"), hs("send"), None));
+    let reg4: PlRegistry = pl_create_registry();
+    pline3(hs("P26"), hs("trig-empty"), trig_c(&reg4, hs("push"), hs("send"), None));
+}
+
+fn ct_c(e: &PlEntrypoints) -> Str {
+    return match pl_configuration_target(e) {
+        Some(t) => {
+            match t {
+                PlConfigTarget::ServerConfig => { hs("server") },
+                PlConfigTarget::TuiConfig => { hs("tui") }
+            }
+        },
+        None => { hs("none") }
+    };
+}
+
+fn p27() {
+    let e1: PlEntrypoints = PlEntrypoints { server: Some(hs("s")), tui: None, rpc: None, gui: None, gui_error: None };
+    pline3(hs("P27"), hs("server"), ct_c(&e1));
+    let e2: PlEntrypoints = PlEntrypoints { server: None, tui: None, rpc: None, gui: Some(hs("g")), gui_error: None };
+    pline3(hs("P27"), hs("gui"), ct_c(&e2));
+    let e3: PlEntrypoints = PlEntrypoints { server: None, tui: Some(hs("t")), rpc: None, gui: None, gui_error: None };
+    pline3(hs("P27"), hs("tui"), ct_c(&e3));
+    let e4: PlEntrypoints = PlEntrypoints { server: None, tui: None, rpc: Some(hs("r")), gui: None, gui_error: None };
+    pline3(hs("P27"), hs("rpc"), ct_c(&e4));
+    let no_eps: PlEntrypoints = pl_no_entrypoints();
+    pline3(hs("P27"), hs("none"), ct_c(&no_eps));
+}
+
+// ---- filesystem scenarios ----
+
+fn f01() {
+    pline3(hs("F01"), hs("disc1"), strs_c(pl_discover_in(hs("fix/disc1"))));
+    pline3(hs("F01"), hs("disc1-abs"), strs_c(pl_discover_in(str_cat(pl_host_cwd(), hs("/fix/disc1")))));
+    pline3(hs("F01"), hs("disc2"), strs_c(pl_discover_in(hs("fix/disc2"))));
+    pline3(hs("F01"), hs("disc3"), strs_c(pl_discover_in(hs("fix/disc3"))));
+    pline3(hs("F01"), hs("disc4"), strs_c(pl_discover_in(hs("fix/disc4"))));
+    pline3(hs("F01"), hs("missing"), strs_c(pl_discover_in(hs("fix/missing"))));
+    pline3(hs("F01"), hs("file"), strs_c(pl_discover_in(hs("fix/files/f.txt"))));
+    pline3(hs("F01"), hs("trailing"), strs_c(pl_discover_in(hs("fix/disc1/"))));
+}
+
+fn f02() {
+    let paths: Vec<Str> = Vec::new();
+    paths.push(hs("disc1/plugin/a.ts"));
+    paths.push(hs("disc1/plugin/c.txt"));
+    paths.push(hs("disc1/plugin/f"));
+    paths.push(hs("disc1/plugin/e"));
+    paths.push(hs("disc1/plugin/UPPER.TS"));
+    paths.push(hs("disc1/plugin/linkexec"));
+    paths.push(hs("disc1/plugin/linktxt"));
+    paths.push(hs("disc1/plugin/x.mjs"));
+    paths.push(hs("disc1/plugin/d.ml"));
+    paths.push(hs("files/noexec1"));
+    paths.push(hs("files/exec1"));
+    paths.push(hs("missing.ts"));
+    let i: i64 = 0;
+    while i < len(paths) {
+        pline3(hs("F02"), i64_str(i), bool_str(pl_has_source_extension(str_cat(hs("fix/"), paths[i]))));
+        i = i + 1;
+    }
+}
+
+fn f03() {
+    let files: Vec<Str> = Vec::new();
+    files.push(hs("files/f.txt"));
+    files.push(hs("files/dir1"));
+    files.push(hs("files/linkf"));
+    files.push(hs("files/linkd"));
+    files.push(hs("files/broken"));
+    files.push(hs("files/fifo1"));
+    files.push(hs("files/missing"));
+    files.push(hs("files/f.txt/sub"));
+    let i: i64 = 0;
+    while i < len(files) {
+        pline3(hs("F03"), str_cat(hs("isfile"), i64_str(i)), bool_str(pl_is_file(str_cat(hs("fix/"), files[i]))));
+        i = i + 1;
+    }
+    let dirs: Vec<Str> = Vec::new();
+    dirs.push(hs("files/dir1"));
+    dirs.push(hs("files/linkd"));
+    dirs.push(hs("files/f.txt"));
+    dirs.push(hs("files/broken"));
+    let j: i64 = 0;
+    while j < len(dirs) {
+        pline3(hs("F03"), str_cat(hs("isdir"), i64_str(j)), bool_str(pl_is_directory(str_cat(hs("fix/"), dirs[j]))));
+        j = j + 1;
+    }
+    let guis: Vec<Str> = Vec::new();
+    guis.push(hs("gui/plugin.toml"));
+    guis.push(hs("gui/x.js"));
+    guis.push(hs("gui/x.cjs"));
+    guis.push(hs("gui/x.ts"));
+    guis.push(hs("gui/tomldir/plugin.toml"));
+    guis.push(hs("gui/link.js"));
+    guis.push(hs("gui/linkplain"));
+    guis.push(hs("gui/fifo.js"));
+    guis.push(hs("gui/missing.js"));
+    let k: i64 = 0;
+    while k < len(guis) {
+        pline3(hs("F03"), str_cat(hs("gui"), i64_str(k)), opt_c(pl_classify_gui(str_cat(hs("fix/"), guis[k]))));
+        k = k + 1;
+    }
+}
+
+fn f04() {
+    pline3(hs("F04"), hs("rf:fix/files/x"), opt_c(pl_resolve_file(hs("fix/files/x"))));
+    pline3(hs("F04"), hs("rf:fix/files/only"), opt_c(pl_resolve_file(hs("fix/files/only"))));
+    pline3(hs("F04"), hs("rf:fix/files/only.js"), opt_c(pl_resolve_file(hs("fix/files/only.js"))));
+    pline3(hs("F04"), hs("rf:fix/files/only.txt"), opt_c(pl_resolve_file(hs("fix/files/only.txt"))));
+    pline3(hs("F04"), hs("rf:fix/files/nothere"), opt_c(pl_resolve_file(hs("fix/files/nothere"))));
+    pline3(hs("F04"), hs("rf:fix/files/a/../only"), opt_c(pl_resolve_file(hs("fix/files/a/../only"))));
+    pline3(hs("F04"), hs("rp:fix/files/idx"), opt_c(pl_resolve_path(hs("fix/files/idx"))));
+    pline3(hs("F04"), hs("rp:fix/files/idx2"), opt_c(pl_resolve_path(hs("fix/files/idx2"))));
+    pline3(hs("F04"), hs("rp:fix/files/idx3"), opt_c(pl_resolve_path(hs("fix/files/idx3"))));
+    pline3(hs("F04"), hs("rp:fix/files/f.txt"), opt_c(pl_resolve_path(hs("fix/files/f.txt"))));
+    pline3(hs("F04"), hs("rp:fix/files/dir1"), opt_c(pl_resolve_path(hs("fix/files/dir1"))));
+    pline3(hs("F04"), hs("rf:fix/files"), opt_c(pl_resolve_file(hs("fix/files"))));
+    let absx: Str = str_cat(pl_host_cwd(), hs("/fix/files/x"));
+    pline3(hs("F04"), str_cat(hs("rp:"), absx), opt_c(pl_resolve_path(absx)));
+}
+
+fn f05() {
+    let dirs: Vec<Str> = Vec::new();
+    dirs.push(hs("m1"));
+    dirs.push(hs("m2"));
+    dirs.push(hs("m3"));
+    dirs.push(hs("m4"));
+    dirs.push(hs("m5"));
+    dirs.push(hs("m6"));
+    dirs.push(hs("m7"));
+    dirs.push(hs("m8"));
+    dirs.push(hs("m9"));
+    dirs.push(hs("m10"));
+    dirs.push(hs("m11"));
+    dirs.push(hs("m12"));
+    dirs.push(hs("m13"));
+    dirs.push(hs("m14"));
+    dirs.push(hs("m15"));
+    dirs.push(hs("m23"));
+    let i: i64 = 0;
+    while i < len(dirs) {
+        let dir: Str = str_cat(hs("fix/man/"), dirs[i]);
+        pline3(hs("F05"), dirs[i], manifest_c(dir));
+        pline3(hs("F05"), str_cat(dirs[i], hs("-name")), manifest_string_c(dir, hs("name")));
+        i = i + 1;
+    }
+    let mains: Vec<Str> = Vec::new();
+    mains.push(hs("m16"));
+    mains.push(hs("m17"));
+    mains.push(hs("m18"));
+    mains.push(hs("m19"));
+    mains.push(hs("m20"));
+    mains.push(hs("m21"));
+    mains.push(hs("m22"));
+    let j: i64 = 0;
+    while j < len(mains) {
+        pline3(hs("F05"), str_cat(mains[j], hs("-main")), manifest_string_c(str_cat(hs("fix/man/"), mains[j]), hs("main")));
+        j = j + 1;
+    }
+}
+
+fn f06() {
+    pline3(hs("F06"), hs("m1-name"), optstr_c(pl_package_name(hs("fix/man/m1"))));
+    pline3(hs("F06"), hs("m12-name"), optstr_c(pl_package_name(hs("fix/man/m12"))));
+    pline3(hs("F06"), hs("m12-id"), optstr_c(pl_package_id(None, hs("fix/man/m12"))));
+    pline3(hs("F06"), hs("m13-name"), optstr_c(pl_package_name(hs("fix/man/m13"))));
+    pline3(hs("F06"), hs("m14-name"), optstr_c(pl_package_name(hs("fix/man/m14"))));
+    pline3(hs("F06"), hs("m15-id"), optstr_c(pl_package_id(None, hs("fix/man/m15"))));
+    pline3(hs("F06"), hs("m5-name"), optstr_c(pl_package_name(hs("fix/man/m5"))));
+    pline3(hs("F06"), hs("m5-id"), optstr_c(pl_package_id(None, hs("fix/man/m5"))));
+    pline3(hs("F06"), hs("given"), optstr_c(pl_package_id(Some(hs("given")), hs("fix/man/m1"))));
+    pline3(hs("F06"), hs("given-empty"), optstr_c(pl_package_id(Some(hs("")), hs("fix/man/m1"))));
+    pline3(hs("F06"), hs("root-id"), optstr_c(pl_package_id(None, hs("/"))));
+    pline3(hs("F06"), hs("trailing-id"), optstr_c(pl_package_id(None, hs("fix/man/m1/"))));
+}
+
+fn f07() {
+    pline3(hs("F07"), hs("deep-none"), opt_c(pl_package_scope(hs("fix/nm/root/sub/deep"))));
+    pline3(hs("F07"), hs("imp"), opt_c(pl_package_scope(hs("fix/nm/imp/sub/deep"))));
+    pline3(hs("F07"), hs("dep1-lib"), opt_c(pl_package_scope(hs("fix/nm/root/node_modules/dep1/lib"))));
+    pline3(hs("F07"), hs("nm-itself"), opt_c(pl_package_scope(hs("fix/nm/root/node_modules"))));
+    pline3(hs("F07"), hs("nested-nm"), opt_c(pl_package_scope(hs("fix/nm/root/node_modules/dep1/node_modules/x"))));
+    pline3(hs("F07"), hs("manifest-dir"), opt_c(pl_package_scope(hs("fix/man/m5/sub"))));
+    pline3(hs("F07"), hs("slash"), opt_c(pl_package_scope(hs("/"))));
+    pline3(hs("F07"), hs("pkg1"), opt_c(pl_package_scope(hs("fix/pkgs/pkg1"))));
+}
+
+fn re_c(pkg: Str, sub: Str) -> Str {
+    let dir: Str = str_cat(hs("fix/pkgs/"), pkg);
+    let m: PlManifest = pl_package_manifest(dir);
+    return match m {
+        PlManifest::MSome(v) => {
+            match json_find(hs("exports"), &v) {
+                Some(e) => { pres_c(pl_res_of_option(pl_resolve_exports(dir, &e, sub))) },
+                None => { hs("-") }
+            }
+        },
+        PlManifest::MRaised => { hs("RAISED") },
+        PlManifest::MNone => { hs("-") }
+    };
+}
+
+fn f08() {
+    pline3(hs("F08"), hs("pkg2:"), re_c(hs("pkg2"), hs("")));
+    pline3(hs("F08"), hs("pkg2b:"), re_c(hs("pkg2b"), hs("")));
+    pline3(hs("F08"), hs("pkg2c:"), re_c(hs("pkg2c"), hs("")));
+    pline3(hs("F08"), hs("pkg3:"), re_c(hs("pkg3"), hs("")));
+    pline3(hs("F08"), hs("pkg3:server"), re_c(hs("pkg3"), hs("server")));
+    pline3(hs("F08"), hs("pkg4:"), re_c(hs("pkg4"), hs("")));
+    pline3(hs("F08"), hs("pkg4:server"), re_c(hs("pkg4"), hs("server")));
+    pline3(hs("F08"), hs("pkg4b:"), re_c(hs("pkg4b"), hs("")));
+    pline3(hs("F08"), hs("pkg5:server"), re_c(hs("pkg5"), hs("server")));
+    pline3(hs("F08"), hs("pkg5b:features/special/x.js"), re_c(hs("pkg5b"), hs("features/special/x.js")));
+    pline3(hs("F08"), hs("pkg5b:features/y.js"), re_c(hs("pkg5b"), hs("features/y.js")));
+    pline3(hs("F08"), hs("pkg6:server"), re_c(hs("pkg6"), hs("server")));
+    pline3(hs("F08"), hs("pkg14:"), re_c(hs("pkg14"), hs("")));
+    pline3(hs("F08"), hs("pkg14:server"), re_c(hs("pkg14"), hs("server")));
+    pline3(hs("F08"), hs("pkg15:server"), re_c(hs("pkg15"), hs("server")));
+    pline3(hs("F08"), hs("pkg15:"), re_c(hs("pkg15"), hs("")));
+    pline3(hs("F08"), hs("pkg16:server"), re_c(hs("pkg16"), hs("server")));
+}
+
+fn f09() {
+    let mains: Vec<Str> = Vec::new();
+    mains.push(hs("m16"));
+    mains.push(hs("m17"));
+    mains.push(hs("m18"));
+    mains.push(hs("m19"));
+    mains.push(hs("m20"));
+    mains.push(hs("m21"));
+    mains.push(hs("m22"));
+    let i: i64 = 0;
+    while i < len(mains) {
+        pline3(hs("F09"), str_cat(hs("main-"), mains[i]), pres_c(pl_main_entrypoint(str_cat(hs("fix/man/"), mains[i]))));
+        i = i + 1;
+    }
+    pline3(hs("F09"), hs("rpd:fix/nm/root/node_modules/dep1:"), pres_c(pl_resolve_package_directory(hs("fix/nm/root/node_modules/dep1"), hs(""))));
+    pline3(hs("F09"), hs("rpd:fix/nm/root/node_modules/dep1:server"), pres_c(pl_resolve_package_directory(hs("fix/nm/root/node_modules/dep1"), hs("server"))));
+    pline3(hs("F09"), hs("rpd:fix/nm/root/node_modules/dep1:extra"), pres_c(pl_resolve_package_directory(hs("fix/nm/root/node_modules/dep1"), hs("extra"))));
+    pline3(hs("F09"), hs("rpd:fix/nm/root/node_modules/dep2:"), pres_c(pl_resolve_package_directory(hs("fix/nm/root/node_modules/dep2"), hs(""))));
+    pline3(hs("F09"), hs("rpd:fix/nm/root/node_modules/dep2:sub"), pres_c(pl_resolve_package_directory(hs("fix/nm/root/node_modules/dep2"), hs("sub"))));
+    pline3(hs("F09"), hs("rpd:fix/nm/root/node_modules/dep2:subdir"), pres_c(pl_resolve_package_directory(hs("fix/nm/root/node_modules/dep2"), hs("subdir"))));
+    pline3(hs("F09"), hs("rpd:fix/nm/root/node_modules/dep2:missing"), pres_c(pl_resolve_package_directory(hs("fix/nm/root/node_modules/dep2"), hs("missing"))));
+    pline3(hs("F09"), hs("rpd:fix/pkgs/pkg12:"), pres_c(pl_resolve_package_directory(hs("fix/pkgs/pkg12"), hs(""))));
+}
+
+fn rm_c(from: Str, spec: Str) {
+    pline3(hs("F10"), pl_cat3(from, hs(" :: "), spec), pres_c(pl_resolve_module(from, spec)));
+}
+
+fn f10() {
+    let deep: Str = hs("fix/nm/root/sub/deep");
+    rm_c(deep, hs("dep1"));
+    rm_c(deep, hs("dep1/server"));
+    rm_c(deep, hs("dep1/extra"));
+    rm_c(deep, hs("dep2"));
+    rm_c(deep, hs("dep2/server"));
+    rm_c(deep, hs("@scope/spkg"));
+    rm_c(deep, hs("@scope/spkg/sub"));
+    rm_c(deep, hs("missing-pkg"));
+    rm_c(deep, hs("dep3"));
+    rm_c(deep, hs("dep1/server.js"));
+    rm_c(hs("fix/nm/self"), hs("self/server"));
+    rm_c(hs("fix/nm/self"), hs("self"));
+    rm_c(hs("fix/nm/self2"), hs("self2"));
+    rm_c(hs("fix/pkgs/pkg17"), hs("pkg17/server"));
+    rm_c(hs("fix/pkgs/pkg17"), hs("pkg17/server.js"));
+    let sub: Str = hs("fix/files/sub");
+    rm_c(sub, hs(""));
+    rm_c(sub, hs("#"));
+    rm_c(sub, hs("#/"));
+    rm_c(sub, hs("node:fs"));
+    rm_c(sub, str_cat(hs("file://"), str_cat(pl_host_cwd(), hs("/fix/files/f.txt"))));
+    rm_c(sub, hs("file://fix/files/f.txt"));
+    rm_c(sub, hs("."));
+    rm_c(sub, hs(".."));
+    rm_c(sub, hs("./f2.js"));
+    rm_c(sub, hs("../only"));
+    rm_c(sub, hs("/nonexistent/abs"));
+    rm_c(sub, str_cat(pl_host_cwd(), hs("/fix/files/only")));
+    rm_c(sub, hs("only"));
+    rm_c(sub, hs("./missing"));
+    rm_c(sub, hs("../idx"));
+    rm_c(sub, str_cat(hs("file://"), str_cat(pl_host_cwd(), hs("/fix/files/idx"))));
+    rm_c(deep, hs("filepkg"));
+    rm_c(deep, hs("linkpkg/server"));
+}
+
+fn ri_c(from: Str, spec: Str) {
+    pline3(hs("F11"), pl_cat3(from, hs(" :: "), spec), pres_c(pl_resolve_imports(from, spec)));
+}
+
+fn f11() {
+    let deep: Str = hs("fix/nm/imp/sub/deep");
+    ri_c(deep, hs("#util"));
+    ri_c(deep, hs("#cfg/x"));
+    ri_c(deep, hs("#cond"));
+    ri_c(deep, hs("#bare"));
+    ri_c(deep, hs("#nested"));
+    ri_c(deep, hs("#node"));
+    ri_c(deep, hs("#up"));
+    ri_c(deep, hs("#arr"));
+    ri_c(deep, hs("#missing"));
+    ri_c(deep, hs("#cfg"));
+    ri_c(deep, hs("#abs"));
+    ri_c(hs("fix/nm/imp2"), hs("#foo"));
+    pline3(hs("F11"), hs("module-#util"), pres_c(pl_resolve_module(deep, hs("#util"))));
+}
+
+fn f12() {
+    let pkgs: Vec<Str> = Vec::new();
+    pkgs.push(hs("pkg1"));
+    pkgs.push(hs("pkg2"));
+    pkgs.push(hs("pkg2b"));
+    pkgs.push(hs("pkg2c"));
+    pkgs.push(hs("pkg3"));
+    pkgs.push(hs("pkg4"));
+    pkgs.push(hs("pkg4b"));
+    pkgs.push(hs("pkg5"));
+    pkgs.push(hs("pkg6"));
+    pkgs.push(hs("pkg7"));
+    pkgs.push(hs("pkg7b"));
+    pkgs.push(hs("pkg7c"));
+    pkgs.push(hs("pkg7d"));
+    pkgs.push(hs("pkg7e"));
+    pkgs.push(hs("pkg8"));
+    pkgs.push(hs("pkg9"));
+    pkgs.push(hs("pkg10"));
+    pkgs.push(hs("pkg11"));
+    pkgs.push(hs("pkg12"));
+    pkgs.push(hs("pkg13"));
+    pkgs.push(hs("pkg14"));
+    pkgs.push(hs("pkg15"));
+    pkgs.push(hs("pkg16"));
+    pkgs.push(hs("pkg17"));
+    pkgs.push(hs("pkg7f"));
+    let i: i64 = 0;
+    while i < len(pkgs) {
+        pline3(hs("F12"), pkgs[i], entrypoints_c(pl_resolve_entrypoints(None, str_cat(hs("fix/pkgs/"), pkgs[i]))));
+        i = i + 1;
+    }
+    pline3(hs("F12"), hs("pkg1-other"), entrypoints_c(pl_resolve_entrypoints(Some(hs("other")), hs("fix/pkgs/pkg1"))));
+    pline3(hs("F12"), hs("pkg1-named"), entrypoints_c(pl_resolve_entrypoints(Some(hs("pkg1")), hs("fix/pkgs/pkg1"))));
+    pline3(hs("F12"), hs("missing"), entrypoints_c(pl_resolve_entrypoints(None, hs("fix/nope"))));
+    pline3(hs("F12"), hs("file"), entrypoints_c(pl_resolve_entrypoints(None, hs("fix/files/f.txt"))));
+}
+
+fn f13() {
+    let convs: Vec<Str> = Vec::new();
+    convs.push(hs("conv1"));
+    convs.push(hs("conv2"));
+    convs.push(hs("conv3"));
+    convs.push(hs("conv4"));
+    convs.push(hs("conv5"));
+    convs.push(hs("conv6"));
+    convs.push(hs("conv7"));
+    convs.push(hs("conv8"));
+    convs.push(hs("conv9"));
+    convs.push(hs("conv10"));
+    let i: i64 = 0;
+    while i < len(convs) {
+        pline3(hs("F13"), convs[i], entrypoints_c(pl_resolve_entrypoints(None, str_cat(hs("fix/conv/"), convs[i]))));
+        i = i + 1;
+    }
+}
+
+fn f14() {
+    pline3(hs("F14"), hs("imports-manifest-dir-scope"), pres_c(pl_resolve_module(hs("fix/man/m5/sub"), hs("#x"))));
+    pline3(hs("F14"), hs("bare-manifest-dir"), pres_c(pl_resolve_module(hs("fix/nm/root/node_modules/dep3/sub"), hs("dep3"))));
+}
+
+fn main() {
+    p01();
+    p02();
+    p03();
+    p04();
+    p05();
+    p06();
+    p07();
+    p08();
+    p09();
+    p10();
+    p11();
+    p12();
+    p13();
+    p14();
+    p15();
+    p16();
+    p17();
+    p18();
+    p19();
+    p20();
+    p21();
+    p22();
+    p23();
+    p24();
+    p25();
+    p26();
+    p27();
+    f01();
+    f02();
+    f03();
+    f04();
+    f05();
+    f06();
+    f07();
+    f08();
+    f09();
+    f10();
+    f11();
+    f12();
+    f13();
+    f14();
+}

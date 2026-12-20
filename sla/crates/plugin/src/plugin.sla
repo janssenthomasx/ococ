@@ -1,0 +1,2437 @@
+// Plugin -- SLA port of lib/plugin.ml (plugin system aligned
+// with opencode: configured entries, operations, discovery,
+// entrypoint/module resolution, plugin info, builtins, CLI
+// list/inventory wording, hook registry).
+//
+// Representation mappings (behavior identical):
+//   - Json.t -> the json crate's JsonT face; Json.parse ->
+//     jsonm_parse (None mirrors Error), Json.find ->
+//     json_find / json_find_in_fields, Json.to_string ->
+//     json_t_to_string.
+//   - Config.t -> its plugins field only (Option<Vec<JsonT>>);
+//     config_model does not model Config.t yet (TODO G225).
+//   - Plugin_ocaml.is_executable_file -> pl_is_executable_file
+//     over fs_util stat-follow + exec bits (the plugin_ocaml
+//     crate's sa_fs_metadata form is lstat-based and diverges
+//     on symlinks; access(2) class selection unmodeled,
+//     TODO G226).
+//   - Host filesystem (Sys/Unix/Filename) -> sa_std fs
+//     metadata/read_dir/read_link + fs_util stat-follow +
+//     filename_util concat/dirname; Filename.basename /
+//     extension / is_relative reproduced locally against
+//     OCaml 4.14.1 semantics. Sys.getcwd -> sa_env_current_dir.
+//   - package.json reads that open but fail to read (a
+//     directory) raise Sys_error in OCaml; the port carries
+//     that as MRaised / ORaised / PRaised / ERaised through
+//     the resolution graph instead of collapsing to None.
+//   - The polymorphic hook registry ('event callbacks) ->
+//     scripted callbacks (tag + optional failure) over a
+//     trace-accumulating PlEvent; register returns a
+//     registration id and pl_dispose removes it (the OCaml
+//     dispose closure + active ref). Mid-trigger registry
+//     mutation by a callback is unmodeled (TODO G227).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "../../fs_util/src/fs_util.sla"
+@import "sa_std/fs.sai"
+@import "sa_std/env.sai"
+
+// ---- small helpers ----
+
+fn pl_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn pl_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn pl_starts_with(s: Str, prefix: Str) -> bool {
+    if prefix.len > s.len { return false; };
+    let i: u64 = 0;
+    while i < prefix.len {
+        if str_byte(s, i) != str_byte(prefix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pl_ends_with(s: Str, suffix: Str) -> bool {
+    if suffix.len > s.len { return false; };
+    let start: u64 = s.len - suffix.len;
+    let i: u64 = 0;
+    while i < suffix.len {
+        if str_byte(s, start + i) != str_byte(suffix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// OCaml String.compare: lexicographic over unsigned bytes.
+fn pl_str_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let x: i64 = str_byte(a, i);
+        let y: i64 = str_byte(b, i);
+        if x < y { return 0 - 1; };
+        if x > y { return 1; };
+        i = i + 1;
+    }
+    if a.len < b.len { return 0 - 1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn pl_sub_from(s: Str, start: u64) -> Str {
+    return str_sub(s, start, s.len - start);
+}
+
+fn pl_opt_str_equal(a: Option<Str>, b: Option<Str>) -> bool {
+    return match a {
+        Some(x) => {
+            match b {
+                Some(y) => { str_equal(x, y) },
+                None => { false }
+            }
+        },
+        None => {
+            match b {
+                Some(_) => { false },
+                None => { true }
+            }
+        }
+    };
+}
+
+fn pl_vec_contains_str(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Stable insertion sort (OCaml List.sort is stable).
+fn pl_sort_strs(v: &Vec<Str>) {
+    let i: i64 = 1;
+    while i < len(v) {
+        let j: i64 = i;
+        while j > 0 && pl_str_compare(v[j - 1], v[j]) > 0 {
+            let tmp: Str = v[j - 1];
+            v[j - 1] = v[j];
+            v[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn pl_join_strs(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// OCaml Printf %S: quoted, String.escaped-style.
+fn pl_s_quote(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34 as u8);
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 {
+            out.push(92 as u8);
+            out.push(34 as u8);
+        } else if b == 92 {
+            out.push(92 as u8);
+            out.push(92 as u8);
+        } else if b == 10 {
+            out.push(92 as u8);
+            out.push(110 as u8);
+        } else if b == 13 {
+            out.push(92 as u8);
+            out.push(114 as u8);
+        } else if b == 9 {
+            out.push(92 as u8);
+            out.push(116 as u8);
+        } else if b == 8 {
+            out.push(92 as u8);
+            out.push(98 as u8);
+        } else if b >= 32 && b < 127 {
+            out.push(b as u8);
+        } else {
+            out.push(92 as u8);
+            out.push((48 + b / 100) as u8);
+            out.push((48 + (b / 10) % 10) as u8);
+            out.push((48 + b % 10) as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34 as u8);
+    return str_from_vec(out);
+}
+
+// ---- Filename (Unix) pieces filename_util does not carry ----
+
+fn pl_is_relative(s: Str) -> bool {
+    if s.len == 0 { return true; };
+    return str_byte(s, 0) != 47;
+}
+
+fn pl_basename(s: Str) -> Str {
+    let end: u64 = s.len;
+    while end > 0 && str_byte(s, end - 1) == 47 {
+        end = end - 1;
+    }
+    if end == 0 {
+        if s.len == 0 { return pl_s("."); };
+        return pl_s("/");
+    };
+    let slash: i64 = 0 - 1;
+    let i: u64 = 0;
+    while i < end {
+        if str_byte(s, i) == 47 { slash = i as i64; };
+        i = i + 1;
+    }
+    if slash < 0 { return str_sub(s, 0, end); };
+    return str_sub(s, (slash + 1) as u64, end - (slash + 1) as u64);
+}
+
+// OCaml Filename.extension: suffix from the last '.' of the
+// basename, but "" when the stem before that dot is empty or
+// all dots ("." / ".." / ".foo" have no extension).
+fn pl_extension(s: Str) -> Str {
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == 47 { start = i + 1; };
+        i = i + 1;
+    }
+    let dot: i64 = 0 - 1;
+    let j: u64 = start;
+    while j < s.len {
+        if str_byte(s, j) == 46 { dot = j as i64; };
+        j = j + 1;
+    }
+    if dot < 0 { return str_empty(); };
+    let has_non_dot: bool = false;
+    let k: u64 = start;
+    while k < (dot as u64) {
+        if str_byte(s, k) != 46 { has_non_dot = true; };
+        k = k + 1;
+    }
+    if !has_non_dot { return str_empty(); };
+    return pl_sub_from(s, dot as u64);
+}
+
+// ---- host filesystem surface ----
+
+enum PlKind {
+    KReg,
+    KDir,
+    KLnk,
+    KOther,
+    KErr,
+}
+
+fn pl_lstat_kind(path: Str) -> PlKind {
+    let handle: u64 = 0;
+    let rc: i32 = sa_std_fs_metadata(path.ptr as ptr, path.len, &handle);
+    if rc != 0 { return PlKind::KErr; };
+    let is_file: u8 = sa_fs_metadata_is_file(handle);
+    let is_dir: u8 = sa_fs_metadata_is_directory(handle);
+    let is_link: u8 = sa_fs_metadata_is_symlink(handle);
+    sa_std_fs_metadata_free(handle);
+    if is_link != 0 { return PlKind::KLnk; };
+    if is_file != 0 { return PlKind::KReg; };
+    if is_dir != 0 { return PlKind::KDir; };
+    return PlKind::KOther;
+}
+
+// Unix.stat via fs_util's manual symlink chain (depth 40,
+// matching the kernel's ELOOP bound) instead of one stat
+// syscall; readdir is capped at 100000 entries and the cwd
+// falls back to "/" when sa_env_current_dir fails, where
+// Sys.getcwd would raise (TODO G229).
+fn pl_stat_kind(path: Str) -> PlKind {
+    return match fs_stat_follow(path) {
+        Some(st) => {
+            if st.is_dir { PlKind::KDir } else if st.is_file { PlKind::KReg } else { PlKind::KOther }
+        },
+        None => { PlKind::KErr }
+    };
+}
+
+fn pl_file_exists(path: Str) -> bool {
+    return match pl_stat_kind(path) {
+        PlKind::KErr => { false },
+        _ => { true }
+    };
+}
+
+fn pl_is_directory(path: Str) -> bool {
+    return match pl_stat_kind(path) {
+        PlKind::KDir => { true },
+        _ => { false }
+    };
+}
+
+fn pl_is_file(path: Str) -> bool {
+    return match pl_stat_kind(path) {
+        PlKind::KErr => { false },
+        PlKind::KDir => { false },
+        _ => { true }
+    };
+}
+
+// Plugin_ocaml.is_executable_file: stat S_REG && access X_OK,
+// Unix_error -> false. access(2) euid/egid class selection
+// has no surface; any exec bit counts (TODO G226).
+fn pl_is_executable_file(path: Str) -> bool {
+    return match fs_stat_follow(path) {
+        Some(st) => { st.is_file && (st.mode & 73) != 0 },
+        None => { false }
+    };
+}
+
+fn pl_readdir(path: Str) -> Option<Vec<Str>> {
+    let handle: u64 = 0;
+    let rc: i32 = sa_std_fs_read_dir_entries(path.ptr as ptr, path.len, 100000, &handle);
+    if rc != 0 { return None; };
+    let count: u64 = sa_fs_dir_entries_len(handle);
+    let names: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < count {
+        let entry: u64 = 0;
+        let rc2: i32 = sa_std_fs_dir_entries_get(handle, i, &entry);
+        if rc2 == 0 {
+            let np: u64 = sa_fs_dir_entry_name_ptr(entry) as u64;
+            let nl: u64 = sa_fs_dir_entry_name_len(entry);
+            names.push(str_sub(Str { ptr: np, len: nl }, 0, nl));
+            sa_fs_dir_entry_free(entry);
+        };
+        i = i + 1;
+    }
+    sa_fs_dir_entries_free(handle);
+    return Some(names);
+}
+
+enum PlRead {
+    RMissing,
+    RText(Str),
+    RRaised,
+}
+
+// open_in_bin + In_channel.input_all: open failure is
+// RMissing (OCaml None), a read failure after a successful
+// open (a directory) is RRaised (OCaml Sys_error escapes).
+// The read is capped at 256 MiB (TODO G228).
+fn pl_read_file_outcome(path: Str) -> PlRead {
+    let fh: u64 = 0;
+    let rco: i32 = sa_std_fs_open_read(path.ptr as ptr, path.len, &fh);
+    if rco != 0 { return PlRead::RMissing; };
+    sa_std_close(fh);
+    let rh: u64 = 0;
+    let rcr: i32 = sa_std_fs_read_file(path.ptr as ptr, path.len, 268435456, &rh);
+    if rcr != 0 { return PlRead::RRaised; };
+    let raw: Str = Str { ptr: sa_fs_read_buffer_data(rh) as u64, len: sa_fs_read_buffer_len(rh) };
+    let text: Str = str_sub(raw, 0, raw.len);
+    sa_fs_read_buffer_free(rh);
+    return PlRead::RText(text);
+}
+
+fn pl_host_cwd() -> Str {
+    let h: u64 = sa_env_current_dir();
+    if h == 0 { return pl_s("/"); };
+    return Str { ptr: sa_fmt_buffer_data(h) as u64, len: sa_fmt_buffer_len(h) };
+}
+
+// ---- configured entries (schema/config/plugin.ts) ----
+
+struct PlEntryObj {
+    package: Str,
+    options: Vec<JsonTField>,
+}
+
+enum PlEntry {
+    Spec(Str),
+    Entry(PlEntryObj),
+}
+
+enum PlDecodeRes {
+    DEntry(PlEntry),
+    DError(Str),
+}
+
+struct PlEntriesRes {
+    entries: Vec<PlEntry>,
+    diagnostics: Vec<Str>,
+}
+
+fn pl_entry_target(entry: &PlEntry) -> Str {
+    return match entry {
+        PlEntry::Spec(s) => { s },
+        PlEntry::Entry(e) => { e.package }
+    };
+}
+
+fn pl_entry_clone(entry: &PlEntry) -> PlEntry {
+    return match entry {
+        PlEntry::Spec(s) => { PlEntry::Spec(s) },
+        PlEntry::Entry(e) => {
+            PlEntry::Entry(PlEntryObj { package: e.package, options: json_t_clone_fields(&e.options) })
+        }
+    };
+}
+
+fn pl_decode_entry_object(fs: &Vec<JsonTField>, package: Str) -> PlDecodeRes {
+    return match json_find_in_fields(pl_s("options"), fs) {
+        None => {
+            PlDecodeRes::DEntry(PlEntry::Entry(PlEntryObj { package: package, options: Vec::new() }))
+        },
+        Some(opt_value) => {
+            match opt_value {
+                JsonT::JObject(options) => {
+                    PlDecodeRes::DEntry(PlEntry::Entry(PlEntryObj { package: package, options: json_t_clone_fields(&options) }))
+                },
+                _ => { PlDecodeRes::DError(pl_s("options must be an object")) }
+            }
+        }
+    };
+}
+
+fn pl_decode_entry(value: &JsonT) -> PlDecodeRes {
+    return match value {
+        JsonT::JString(s) => { PlDecodeRes::DEntry(PlEntry::Spec(s)) },
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            match json_find_in_fields(pl_s("package"), &fs) {
+                Some(pkg_value) => {
+                    match pkg_value {
+                        JsonT::JString(package) => { pl_decode_entry_object(&fs, package) },
+                        _ => { PlDecodeRes::DError(pl_s("package must be a string")) }
+                    }
+                },
+                None => { PlDecodeRes::DError(pl_s("package must be a string")) }
+            }
+        },
+        _ => { PlDecodeRes::DError(pl_s("plugin entry must be a string or an object")) }
+    };
+}
+
+fn pl_decode_entries(values: &Vec<JsonT>) -> PlEntriesRes {
+    let entries: Vec<PlEntry> = Vec::new();
+    let diagnostics: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        match pl_decode_entry(&values[i]) {
+            PlDecodeRes::DEntry(entry) => { entries.push(entry); },
+            PlDecodeRes::DError(message) => { diagnostics.push(message); }
+        };
+        i = i + 1;
+    }
+    return PlEntriesRes { entries: entries, diagnostics: diagnostics };
+}
+
+// Config.t is mirrored by its plugins field (TODO G225).
+fn pl_entries_of_config(plugins: Option<Vec<JsonT>>) -> PlEntriesRes {
+    return match plugins {
+        None => { PlEntriesRes { entries: Vec::new(), diagnostics: Vec::new() } },
+        Some(values) => { pl_decode_entries(&values) }
+    };
+}
+
+fn pl_entry_to_json(entry: &PlEntry) -> JsonT {
+    return match entry {
+        PlEntry::Spec(s) => { JsonT::JString(s) },
+        PlEntry::Entry(e) => {
+            let fields: Vec<JsonTField> = Vec::new();
+            fields.push(JsonTField { key: pl_s("package"), value: JsonT::JString(e.package) });
+            if len(e.options) > 0 {
+                fields.push(JsonTField { key: pl_s("options"), value: JsonT::JObject(json_t_clone_fields(&e.options)) });
+            };
+            JsonT::JObject(fields)
+        }
+    };
+}
+
+// ---- operations (core/config/plugin/source.ts parse) ----
+
+struct PlAdd {
+    target: Str,
+    options: Vec<JsonTField>,
+}
+
+enum PlOp {
+    Add(PlAdd),
+    Remove(Str),
+}
+
+enum PlOpRes {
+    OOp(PlOp),
+    OError(Str),
+}
+
+fn pl_op_clone(op: &PlOp) -> PlOp {
+    return match op {
+        PlOp::Add(a) => {
+            PlOp::Add(PlAdd { target: a.target, options: json_t_clone_fields(&a.options) })
+        },
+        PlOp::Remove(t) => { PlOp::Remove(t) }
+    };
+}
+
+fn pl_operation_of_entry(entry: &PlEntry) -> PlOpRes {
+    return match entry {
+        PlEntry::Entry(e) => {
+            PlOpRes::OOp(PlOp::Add(PlAdd { target: e.package, options: json_t_clone_fields(&e.options) }))
+        },
+        PlEntry::Spec(s) => {
+            if !pl_starts_with(s, pl_s("-")) {
+                PlOpRes::OOp(PlOp::Add(PlAdd { target: s, options: Vec::new() }))
+            } else if s.len == 1 {
+                PlOpRes::OError(pl_s("Plugin remove operation requires a target"))
+            } else {
+                PlOpRes::OOp(PlOp::Remove(pl_sub_from(s, 1)))
+            }
+        }
+    };
+}
+
+fn pl_resolve_target(config_directory: Str, target: Str) -> Str {
+    if pl_starts_with(target, pl_s("file://")) {
+        return pl_sub_from(target, 7);
+    };
+    if pl_starts_with(target, pl_s("./")) || pl_starts_with(target, pl_s("../")) {
+        return filename_concat(config_directory, target);
+    };
+    return target;
+}
+
+fn pl_operation_resolved(config_directory: Str, op: &PlOp) -> PlOp {
+    return match op {
+        PlOp::Remove(_) => { pl_op_clone(op) },
+        PlOp::Add(a) => {
+            PlOp::Add(PlAdd {
+                target: pl_resolve_target(config_directory, a.target),
+                options: json_t_clone_fields(&a.options),
+            })
+        }
+    };
+}
+
+fn pl_apply_operations(operations: &Vec<PlOp>) -> Vec<PlOp> {
+    let kept: Vec<PlOp> = Vec::new();
+    let i: i64 = 0;
+    while i < len(operations) {
+        let op_i: PlOp = operations[i];
+        match op_i {
+            PlOp::Add(_) => { kept.push(pl_op_clone(&operations[i])); },
+            PlOp::Remove(target) => {
+                let w: i64 = 0;
+                let r: i64 = 0;
+                while r < len(kept) {
+                    let kept_r: PlOp = kept[r];
+                    let keep: bool = match kept_r {
+                        PlOp::Add(a) => { !str_equal(a.target, target) },
+                        PlOp::Remove(_) => { true }
+                    };
+                    if keep {
+                        kept[w] = pl_op_clone(&kept[r]);
+                        w = w + 1;
+                    };
+                    r = r + 1;
+                }
+                while len(kept) > w {
+                    let dropped: PlOp = kept.pop().unwrap();
+                }
+            }
+        };
+        i = i + 1;
+    }
+    return kept;
+}
+
+fn pl_is_skipped_target(target: Str) -> bool {
+    if pl_starts_with(target, pl_s("-")) { return true; };
+    if str_equal(target, pl_s("*")) { return true; };
+    if pl_ends_with(target, pl_s(".*")) { return true; };
+    return pl_starts_with(target, pl_s("opencode."));
+}
+
+// ---- discovery (core/plugin/source-directory.ts) ----
+
+fn pl_source_directory_name_at(i: i64) -> Str {
+    if i == 0 { return pl_s("plugin"); };
+    return pl_s("plugins");
+}
+
+fn pl_has_source_extension(name: Str) -> bool {
+    if pl_ends_with(name, pl_s(".ts")) { return true; };
+    if pl_ends_with(name, pl_s(".js")) { return true; };
+    if pl_ends_with(name, pl_s(".ml")) { return true; };
+    return pl_is_executable_file(name);
+}
+
+fn pl_discover_in(directory: Str) -> Vec<Str> {
+    let children: Vec<Str> = Vec::new();
+    let s: i64 = 0;
+    while s < 2 {
+        let dir: Str = filename_concat(directory, pl_source_directory_name_at(s));
+        match pl_readdir(dir) {
+            Some(names) => {
+                let i: i64 = 0;
+                while i < len(names) {
+                    children.push(filename_concat(dir, names[i]));
+                    i = i + 1;
+                }
+            },
+            None => {}
+        };
+        s = s + 1;
+    }
+    pl_sort_strs(&children);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(children) {
+        let target: Str = children[i];
+        let keep: bool = match pl_lstat_kind(target) {
+            PlKind::KReg => { pl_has_source_extension(target) },
+            PlKind::KDir => { true },
+            PlKind::KLnk => {
+                match pl_stat_kind(target) {
+                    PlKind::KReg => { pl_has_source_extension(target) },
+                    PlKind::KDir => { true },
+                    _ => { false }
+                }
+            },
+            _ => { false }
+        };
+        if keep { out.push(target); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- entrypoints (plugin/host.ts, conventional local layout) ----
+
+struct PlEntrypoints {
+    server: Option<Str>,
+    tui: Option<Str>,
+    rpc: Option<Str>,
+    gui: Option<Str>,
+    gui_error: Option<Str>,
+}
+
+enum PlEntrypointsRes {
+    EOk(PlEntrypoints),
+    ERaised,
+}
+
+fn pl_no_entrypoints() -> PlEntrypoints {
+    return PlEntrypoints { server: None, tui: None, rpc: None, gui: None, gui_error: None };
+}
+
+fn pl_module_extension_at(i: i64) -> Str {
+    if i == 0 { return pl_s(".ts"); };
+    if i == 1 { return pl_s(".tsx"); };
+    if i == 2 { return pl_s(".js"); };
+    if i == 3 { return pl_s(".jsx"); };
+    if i == 4 { return pl_s(".mts"); };
+    if i == 5 { return pl_s(".mjs"); };
+    if i == 6 { return pl_s(".cts"); };
+    return pl_s(".cjs");
+}
+
+fn pl_normalize_path(path: Str) -> Str {
+    let absolute: bool = !pl_is_relative(path);
+    let parts: Vec<Str> = str_split_on_char(47, path);
+    let stack: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if part.len == 0 || str_equal(part, pl_s(".")) {
+        } else if str_equal(part, pl_s("..")) {
+            if len(stack) > 0 && str_equal(stack[len(stack) - 1], pl_s("..")) {
+                stack.push(part);
+            } else if len(stack) > 0 {
+                let dropped: Str = stack.pop().unwrap();
+            } else if !absolute {
+                stack.push(part);
+            };
+        } else {
+            stack.push(part);
+        };
+        i = i + 1;
+    }
+    let joined: Str = pl_join_strs(&stack, pl_s("/"));
+    if absolute { return str_cat(pl_s("/"), joined); };
+    if joined.len == 0 { return pl_s("."); };
+    return joined;
+}
+
+fn pl_absolutize(path: Str) -> Str {
+    if pl_is_relative(path) {
+        return pl_normalize_path(filename_concat(pl_host_cwd(), path));
+    };
+    return pl_normalize_path(path);
+}
+
+fn pl_resolve_file(path: Str) -> Option<Str> {
+    let normalized: Str = pl_normalize_path(path);
+    if pl_is_file(normalized) { return Some(normalized); };
+    if pl_extension(normalized).len == 0 {
+        let i: i64 = 0;
+        while i < 8 {
+            let candidate: Str = str_cat(normalized, pl_module_extension_at(i));
+            if pl_is_file(candidate) { return Some(candidate); };
+            i = i + 1;
+        }
+    };
+    return None;
+}
+
+fn pl_resolve_path(path: Str) -> Option<Str> {
+    match pl_resolve_file(path) {
+        Some(found) => { return Some(found); },
+        None => {}
+    };
+    if pl_is_directory(path) {
+        return pl_resolve_file(filename_concat(path, pl_s("index")));
+    };
+    return None;
+}
+
+// ---- package manifest ----
+
+enum PlManifest {
+    MNone,
+    MSome(JsonT),
+    MRaised,
+}
+
+enum PlOptStr {
+    ONone,
+    OSome(Str),
+    ORaised,
+}
+
+enum PlRes {
+    PNone,
+    PSome(Str),
+    PRaised,
+}
+
+fn pl_res_of_option(o: Option<Str>) -> PlRes {
+    return match o {
+        Some(s) => { PlRes::PSome(s) },
+        None => { PlRes::PNone }
+    };
+}
+
+fn pl_manifest_of_text(text: Str) -> PlManifest {
+    return match jsonm_parse(text) {
+        Some(v) => {
+            match v {
+                JsonT::JObject(_) => { PlManifest::MSome(json_t_clone(&v)) },
+                _ => { PlManifest::MNone }
+            }
+        },
+        None => { PlManifest::MNone }
+    };
+}
+
+fn pl_package_manifest(directory: Str) -> PlManifest {
+    let file: Str = filename_concat(directory, pl_s("package.json"));
+    return match pl_read_file_outcome(file) {
+        PlRead::RMissing => { PlManifest::MNone },
+        PlRead::RRaised => { PlManifest::MRaised },
+        PlRead::RText(text) => { pl_manifest_of_text(text) }
+    };
+}
+
+fn pl_manifest_string(manifest: &PlManifest, key: Str) -> PlOptStr {
+    return match manifest {
+        PlManifest::MRaised => { PlOptStr::ORaised },
+        PlManifest::MNone => { PlOptStr::ONone },
+        PlManifest::MSome(v) => {
+            match json_find(key, &v) {
+                Some(found) => {
+                    match found {
+                        JsonT::JString(s) => {
+                            if s.len > 0 { PlOptStr::OSome(s) } else { PlOptStr::ONone }
+                        },
+                        _ => { PlOptStr::ONone }
+                    }
+                },
+                None => { PlOptStr::ONone }
+            }
+        }
+    };
+}
+
+// ---- exports map resolution ----
+
+fn pl_is_export_condition(condition: Str) -> bool {
+    if str_equal(condition, pl_s("bun")) { return true; };
+    if str_equal(condition, pl_s("node")) { return true; };
+    if str_equal(condition, pl_s("import")) { return true; };
+    return str_equal(condition, pl_s("default"));
+}
+
+fn pl_substitute_capture(capture: Option<Str>, target: Str) -> Str {
+    return match capture {
+        None => { target },
+        Some(middle) => {
+            let out: Vec<u8> = Vec::new();
+            let i: u64 = 0;
+            while i < target.len {
+                let b: i64 = str_byte(target, i);
+                if b == 42 {
+                    let j: u64 = 0;
+                    while j < middle.len {
+                        out.push(str_byte(middle, j) as u8);
+                        j = j + 1;
+                    }
+                } else {
+                    out.push(b as u8);
+                };
+                i = i + 1;
+            }
+            str_from_vec(out)
+        }
+    };
+}
+
+fn pl_resolve_export_target(directory: Str, capture: Option<Str>, target: &JsonT) -> Option<Str> {
+    return match target {
+        JsonT::JString(t) => {
+            if !pl_starts_with(t, pl_s("./")) {
+                None
+            } else {
+                let substituted: Str = pl_substitute_capture(capture, t);
+                let path: Str = filename_concat(directory, pl_sub_from(substituted, 2));
+                if pl_is_file(path) { Some(path) } else { None }
+            }
+        },
+        JsonT::JArray(items) => {
+            let its: Vec<JsonT> = items;
+            let found: Option<Str> = None;
+            let i: i64 = 0;
+            while i < len(its) && match found { Some(_) => { false }, None => { true } } {
+                found = pl_resolve_export_target(directory, capture, &its[i]);
+                i = i + 1;
+            }
+            found
+        },
+        JsonT::JObject(conditions) => {
+            let fs: Vec<JsonTField> = conditions;
+            let found: Option<Str> = None;
+            let i: i64 = 0;
+            while i < len(fs) && match found { Some(_) => { false }, None => { true } } {
+                if pl_is_export_condition(fs[i].key) {
+                    found = pl_resolve_export_target(directory, capture, &fs[i].value);
+                };
+                i = i + 1;
+            }
+            found
+        },
+        _ => { None }
+    };
+}
+
+struct PlPattern {
+    prefix: Str,
+    pattern: Str,
+    middle: Str,
+    target: JsonT,
+}
+
+struct PlMapMatch {
+    found: bool,
+    has_capture: bool,
+    capture: Str,
+    target: JsonT,
+}
+
+// Longest literal prefix wins, then longest key; stable.
+fn pl_pattern_before(a: &PlPattern, b: &PlPattern) -> bool {
+    if a.prefix.len > b.prefix.len { return true; };
+    if a.prefix.len < b.prefix.len { return false; };
+    return a.pattern.len > b.pattern.len;
+}
+
+fn pl_sort_patterns(v: &Vec<PlPattern>) {
+    let i: i64 = 1;
+    while i < len(v) {
+        let j: i64 = i;
+        while j > 0 && pl_pattern_before(&v[j], &v[j - 1]) {
+            let tmp: PlPattern = v[j - 1];
+            v[j - 1] = v[j];
+            v[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn pl_collect_patterns(fields: &Vec<JsonTField>, key: Str, patterns: &Vec<PlPattern>) {
+    let i: i64 = 0;
+    while i < len(fields) {
+        let pattern: Str = fields[i].key;
+        let star: i64 = str_find_byte(pattern, 0, 42);
+        if star >= 0 {
+            let prefix: Str = str_sub(pattern, 0, star as u64);
+            let suffix: Str = pl_sub_from(pattern, (star + 1) as u64);
+            if pl_starts_with(key, prefix) && pl_ends_with(key, suffix)
+                && key.len >= prefix.len + suffix.len {
+                let middle: Str = str_sub(key, prefix.len, key.len - prefix.len - suffix.len);
+                patterns.push(PlPattern {
+                    prefix: prefix,
+                    pattern: pattern,
+                    middle: middle,
+                    target: json_t_clone(&fields[i].value),
+                });
+            };
+        };
+        i = i + 1;
+    }
+}
+
+fn pl_match_map_key(fields: &Vec<JsonTField>, key: Str) -> PlMapMatch {
+    match json_find_in_fields(key, fields) {
+        Some(target) => {
+            return PlMapMatch { found: true, has_capture: false, capture: str_empty(), target: target };
+        },
+        None => {}
+    };
+    let patterns: Vec<PlPattern> = Vec::new();
+    pl_collect_patterns(fields, key, &patterns);
+    pl_sort_patterns(&patterns);
+    if len(patterns) > 0 {
+        return PlMapMatch {
+            found: true,
+            has_capture: true,
+            capture: patterns[0].middle,
+            target: json_t_clone(&patterns[0].target),
+        };
+    };
+    return PlMapMatch { found: false, has_capture: false, capture: str_empty(), target: JsonT::JNull };
+}
+
+fn pl_capture_option(m: &PlMapMatch) -> Option<Str> {
+    if m.has_capture { return Some(m.capture); };
+    return None;
+}
+
+fn pl_resolve_exports(directory: Str, exports: &JsonT, subpath: Str) -> Option<Str> {
+    let key: Str = pl_s(".");
+    if subpath.len > 0 { key = str_cat(pl_s("./"), subpath); };
+    return match exports {
+        JsonT::JString(_) => {
+            if str_equal(key, pl_s(".")) {
+                pl_resolve_export_target(directory, None, exports)
+            } else {
+                None
+            }
+        },
+        JsonT::JArray(_) => {
+            if str_equal(key, pl_s(".")) {
+                pl_resolve_export_target(directory, None, exports)
+            } else {
+                None
+            }
+        },
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            let subpath_map: bool = false;
+            let i: i64 = 0;
+            while i < len(fs) && !subpath_map {
+                if pl_starts_with(fs[i].key, pl_s("./")) || str_equal(fs[i].key, pl_s(".")) {
+                    subpath_map = true;
+                };
+                i = i + 1;
+            }
+            if subpath_map {
+                let m: PlMapMatch = pl_match_map_key(&fs, key);
+                if m.found {
+                    pl_resolve_export_target(directory, pl_capture_option(&m), &m.target)
+                } else {
+                    None
+                }
+            } else if str_equal(key, pl_s(".")) {
+                pl_resolve_export_target(directory, None, exports)
+            } else {
+                None
+            }
+        },
+        _ => { None }
+    };
+}
+
+fn pl_exports_declares(exports: &JsonT, subpath: Str) -> bool {
+    return match exports {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            let want: Str = str_cat(pl_s("./"), subpath);
+            let declared: bool = false;
+            let i: i64 = 0;
+            while i < len(fs) && !declared {
+                if str_equal(fs[i].key, want) {
+                    let fv: JsonT = fs[i].value;
+                    match fv {
+                        JsonT::JNull => {},
+                        _ => { declared = true; }
+                    };
+                };
+                i = i + 1;
+            }
+            declared
+        },
+        _ => { false }
+    };
+}
+
+fn pl_exports_declares_opt(exports: &Option<JsonT>, subpath: Str) -> bool {
+    return match exports {
+        Some(e) => {
+            let ev: JsonT = e;
+            pl_exports_declares(&ev, subpath)
+        },
+        None => { false }
+    };
+}
+
+// ---- installed-package module resolution (resolveModule) ----
+
+fn pl_package_scope(directory: Str) -> Option<Str> {
+    let cur: Str = pl_absolutize(directory);
+    while true {
+        if str_equal(pl_basename(cur), pl_s("node_modules")) { return None; };
+        if pl_is_file(filename_concat(cur, pl_s("package.json"))) { return Some(cur); };
+        let parent: Str = filename_dirname(cur);
+        if str_equal(parent, cur) { return None; };
+        cur = parent;
+    }
+    return None;
+}
+
+fn pl_main_entrypoint(directory: Str) -> PlRes {
+    let manifest: PlManifest = pl_package_manifest(directory);
+    return match pl_manifest_string(&manifest, pl_s("main")) {
+        PlOptStr::ORaised => { PlRes::PRaised },
+        PlOptStr::OSome(main) => {
+            let path: Str = main;
+            if pl_is_relative(main) { path = filename_concat(directory, main); };
+            pl_res_of_option(pl_resolve_path(path))
+        },
+        PlOptStr::ONone => {
+            pl_res_of_option(pl_resolve_file(filename_concat(directory, pl_s("index"))))
+        }
+    };
+}
+
+fn pl_resolve_package_directory(directory: Str, subpath: Str) -> PlRes {
+    let manifest: PlManifest = pl_package_manifest(directory);
+    return match manifest {
+        PlManifest::MRaised => { PlRes::PRaised },
+        PlManifest::MSome(v) => {
+            match json_find(pl_s("exports"), &v) {
+                Some(exports) => {
+                    pl_res_of_option(pl_resolve_exports(directory, &exports, subpath))
+                },
+                None => {
+                    if subpath.len == 0 {
+                        pl_main_entrypoint(directory)
+                    } else {
+                        pl_res_of_option(pl_resolve_path(filename_concat(directory, subpath)))
+                    }
+                }
+            }
+        },
+        PlManifest::MNone => {
+            if subpath.len == 0 {
+                pl_main_entrypoint(directory)
+            } else {
+                pl_res_of_option(pl_resolve_path(filename_concat(directory, subpath)))
+            }
+        }
+    };
+}
+
+struct PlBareSplit {
+    ok: bool,
+    package: Str,
+    subpath: Str,
+}
+
+fn pl_join_from(parts: &Vec<Str>, from: i64) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = from;
+    while i < len(parts) {
+        if i > from { out = str_cat(out, pl_s("/")); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pl_split_bare_specifier(specifier: Str) -> PlBareSplit {
+    let parts: Vec<Str> = str_split_on_char(47, specifier);
+    if len(parts) >= 2 && pl_starts_with(parts[0], pl_s("@")) && parts[0].len > 1
+        && parts[1].len > 0 {
+        return PlBareSplit {
+            ok: true,
+            package: pl_cat3(parts[0], pl_s("/"), parts[1]),
+            subpath: pl_join_from(&parts, 2),
+        };
+    };
+    if len(parts) >= 1 && parts[0].len > 0 && !pl_starts_with(parts[0], pl_s("@")) {
+        return PlBareSplit {
+            ok: true,
+            package: parts[0],
+            subpath: pl_join_from(&parts, 1),
+        };
+    };
+    return PlBareSplit { ok: false, package: str_empty(), subpath: str_empty() };
+}
+
+fn pl_resolve_import_target(package_directory: Str, capture: Option<Str>, target: &JsonT) -> PlRes {
+    return match target {
+        JsonT::JString(t0) => {
+            let t: Str = pl_substitute_capture(capture, t0);
+            if pl_starts_with(t, pl_s("./")) || pl_starts_with(t, pl_s("../")) {
+                pl_res_of_option(pl_resolve_path(filename_concat(package_directory, t)))
+            } else if !pl_is_relative(t) {
+                pl_res_of_option(pl_resolve_path(t))
+            } else if pl_starts_with(t, pl_s("#")) || pl_starts_with(t, pl_s("node:")) {
+                PlRes::PNone
+            } else {
+                pl_resolve_module(package_directory, t)
+            }
+        },
+        JsonT::JArray(items) => {
+            let its: Vec<JsonT> = items;
+            let result: PlRes = PlRes::PNone;
+            let i: i64 = 0;
+            while i < len(its) {
+                match result {
+                    PlRes::PNone => {
+                        result = pl_resolve_import_target(package_directory, capture, &its[i]);
+                    },
+                    _ => {}
+                };
+                i = i + 1;
+            }
+            result
+        },
+        JsonT::JObject(conditions) => {
+            let fs: Vec<JsonTField> = conditions;
+            let result: PlRes = PlRes::PNone;
+            let i: i64 = 0;
+            while i < len(fs) {
+                match result {
+                    PlRes::PNone => {
+                        if pl_is_export_condition(fs[i].key) {
+                            result = pl_resolve_import_target(package_directory, capture, &fs[i].value);
+                        };
+                    },
+                    _ => {}
+                };
+                i = i + 1;
+            }
+            result
+        },
+        _ => { PlRes::PNone }
+    };
+}
+
+fn pl_resolve_imports(from_directory: Str, specifier: Str) -> PlRes {
+    return match pl_package_scope(from_directory) {
+        None => { PlRes::PNone },
+        Some(package_directory) => {
+            let manifest: PlManifest = pl_package_manifest(package_directory);
+            match manifest {
+                PlManifest::MRaised => { PlRes::PRaised },
+                PlManifest::MNone => { PlRes::PNone },
+                PlManifest::MSome(v) => {
+                    match json_find(pl_s("imports"), &v) {
+                        Some(imports_value) => {
+                            match imports_value {
+                                JsonT::JObject(fields) => {
+                                    let m: PlMapMatch = pl_match_map_key(&fields, specifier);
+                                    if m.found {
+                                        pl_resolve_import_target(package_directory, pl_capture_option(&m), &m.target)
+                                    } else {
+                                        PlRes::PNone
+                                    }
+                                },
+                                _ => { PlRes::PNone }
+                            }
+                        },
+                        None => { PlRes::PNone }
+                    }
+                }
+            }
+        }
+    };
+}
+
+fn pl_resolve_bare(from_directory: Str, specifier: Str) -> PlRes {
+    let split: PlBareSplit = pl_split_bare_specifier(specifier);
+    if !split.ok { return PlRes::PNone; };
+    // Self-reference through the enclosing package's exports.
+    match pl_package_scope(from_directory) {
+        Some(scope) => {
+            let manifest: PlManifest = pl_package_manifest(scope);
+            match pl_manifest_string(&manifest, pl_s("name")) {
+                PlOptStr::ORaised => { return PlRes::PRaised; },
+                PlOptStr::OSome(name) => {
+                    if str_equal(name, split.package) {
+                        match manifest {
+                            PlManifest::MSome(v) => {
+                                match json_find(pl_s("exports"), &v) {
+                                    Some(exports) => {
+                                        return pl_res_of_option(pl_resolve_exports(scope, &exports, split.subpath));
+                                    },
+                                    None => {}
+                                };
+                            },
+                            _ => {}
+                        };
+                    };
+                },
+                PlOptStr::ONone => {}
+            };
+        },
+        None => {}
+    };
+    // node_modules upward; the first package directory found
+    // decides, even when the subpath is missing inside it.
+    let cur: Str = pl_absolutize(from_directory);
+    while true {
+        if !str_equal(pl_basename(cur), pl_s("node_modules")) {
+            let candidate: Str = filename_concat(filename_concat(cur, pl_s("node_modules")), split.package);
+            if pl_is_directory(candidate) {
+                return pl_resolve_package_directory(candidate, split.subpath);
+            };
+        };
+        let parent: Str = filename_dirname(cur);
+        if str_equal(parent, cur) { return PlRes::PNone; };
+        cur = parent;
+    }
+    return PlRes::PNone;
+}
+
+fn pl_resolve_module_once(from_directory: Str, specifier: Str) -> PlRes {
+    if specifier.len == 0 { return PlRes::PNone; };
+    if pl_starts_with(specifier, pl_s("#")) {
+        if str_equal(specifier, pl_s("#")) || pl_starts_with(specifier, pl_s("#/")) {
+            return PlRes::PNone;
+        };
+        return pl_resolve_imports(from_directory, specifier);
+    };
+    if pl_starts_with(specifier, pl_s("node:")) { return PlRes::PNone; };
+    if pl_starts_with(specifier, pl_s("file://")) {
+        return pl_res_of_option(pl_resolve_path(pl_sub_from(specifier, 7)));
+    };
+    if str_equal(specifier, pl_s(".")) || str_equal(specifier, pl_s(".."))
+        || pl_starts_with(specifier, pl_s("./")) || pl_starts_with(specifier, pl_s("../")) {
+        return pl_res_of_option(pl_resolve_path(filename_concat(pl_absolutize(from_directory), specifier)));
+    };
+    if !pl_is_relative(specifier) {
+        return pl_res_of_option(pl_resolve_path(specifier));
+    };
+    return pl_resolve_bare(from_directory, specifier);
+}
+
+fn pl_resolve_module(from_directory: Str, specifier: Str) -> PlRes {
+    match pl_resolve_module_once(from_directory, specifier) {
+        PlRes::PSome(found) => { return PlRes::PSome(found); },
+        PlRes::PRaised => { return PlRes::PRaised; },
+        PlRes::PNone => {}
+    };
+    if pl_extension(specifier).len == 0 {
+        let i: i64 = 0;
+        while i < 8 {
+            match pl_resolve_module_once(from_directory, str_cat(specifier, pl_module_extension_at(i))) {
+                PlRes::PSome(found) => { return PlRes::PSome(found); },
+                PlRes::PRaised => { return PlRes::PRaised; },
+                PlRes::PNone => {}
+            };
+            i = i + 1;
+        }
+    };
+    return PlRes::PNone;
+}
+
+fn pl_classify_gui(path: Str) -> Option<Str> {
+    if pl_file_exists(path) && !pl_is_directory(path) {
+        if str_equal(pl_basename(path), pl_s("plugin.toml")) { return Some(path); };
+        if pl_ends_with(path, pl_s(".js")) || pl_ends_with(path, pl_s(".cjs")) {
+            return Some(path);
+        };
+        return None;
+    };
+    return None;
+}
+
+fn pl_entry_named(directory: Str, package: Str, subpaths: &Vec<Str>) -> PlRes {
+    let result: PlRes = PlRes::PNone;
+    let i: i64 = 0;
+    while i < len(subpaths) {
+        match result {
+            PlRes::PNone => {
+                let spec: Str = package;
+                if subpaths[i].len > 0 {
+                    spec = pl_cat3(package, pl_s("/"), subpaths[i]);
+                };
+                result = pl_resolve_module(directory, spec);
+            },
+            _ => {}
+        };
+        i = i + 1;
+    }
+    return result;
+}
+
+fn pl_entry_conventional(directory: Str, bases: &Vec<Str>) -> PlRes {
+    let result: PlRes = PlRes::PNone;
+    let abs_dir: Str = pl_absolutize(directory);
+    let i: i64 = 0;
+    while i < len(bases) {
+        match result {
+            PlRes::PNone => {
+                result = pl_resolve_module(directory, filename_concat(abs_dir, bases[i]));
+            },
+            _ => {}
+        };
+        i = i + 1;
+    }
+    return result;
+}
+
+fn pl_opt_of_res(r: PlRes) -> Option<Str> {
+    return match r {
+        PlRes::PSome(s) => { Some(s) },
+        _ => { None }
+    };
+}
+
+fn pl_res_is_raised(r: PlRes) -> bool {
+    return match r {
+        PlRes::PRaised => { true },
+        _ => { false }
+    };
+}
+
+fn pl_resolve_entrypoints(name: Option<Str>, directory: Str) -> PlEntrypointsRes {
+    let manifest: PlManifest = pl_package_manifest(directory);
+    match manifest {
+        PlManifest::MRaised => { return PlEntrypointsRes::ERaised; },
+        _ => {}
+    };
+    let manifest_name: Option<Str> = None;
+    let exports_opt: Option<JsonT> = None;
+    match manifest {
+        PlManifest::MSome(v) => {
+            match json_find(pl_s("name"), &v) {
+                Some(name_value) => {
+                    match name_value {
+                        JsonT::JString(n) => { manifest_name = Some(n); },
+                        _ => {}
+                    };
+                },
+                None => {}
+            };
+            match json_find(pl_s("exports"), &v) {
+                Some(e) => { exports_opt = Some(e); },
+                None => {}
+            };
+        },
+        _ => {}
+    };
+    let package: Option<Str> = None;
+    match name {
+        Some(_) => { package = name; },
+        None => {
+            match manifest_name {
+                Some(_) => {
+                    match exports_opt {
+                        Some(_) => { package = manifest_name; },
+                        None => {}
+                    };
+                },
+                None => {}
+            };
+        }
+    };
+    match package {
+        Some(pkg) => {
+            let server_subs: Vec<Str> = Vec::new();
+            server_subs.push(pl_s("server"));
+            server_subs.push(str_empty());
+            let server_r: PlRes = pl_entry_named(directory, pkg, &server_subs);
+            if pl_res_is_raised(server_r) { return PlEntrypointsRes::ERaised; };
+            let tui_subs: Vec<Str> = Vec::new();
+            tui_subs.push(pl_s("tui"));
+            let tui_r: PlRes = pl_entry_named(directory, pkg, &tui_subs);
+            if pl_res_is_raised(tui_r) { return PlEntrypointsRes::ERaised; };
+            let rpc_subs: Vec<Str> = Vec::new();
+            rpc_subs.push(pl_s("rpc"));
+            let rpc_r: PlRes = pl_entry_named(directory, pkg, &rpc_subs);
+            if pl_res_is_raised(rpc_r) { return PlEntrypointsRes::ERaised; };
+            let gui_subs: Vec<Str> = Vec::new();
+            gui_subs.push(pl_s("gui-experimental"));
+            let gui_r: PlRes = pl_entry_named(directory, pkg, &gui_subs);
+            if pl_res_is_raised(gui_r) { return PlEntrypointsRes::ERaised; };
+            let gui: Option<Str> = None;
+            let gui_error: Option<Str> = None;
+            match gui_r {
+                PlRes::PSome(file) => {
+                    match pl_classify_gui(file) {
+                        Some(g) => { gui = Some(g); },
+                        None => {
+                            gui_error = Some(str_cat(pl_s("Unsupported ./gui-experimental target: "), file));
+                        }
+                    };
+                },
+                _ => {
+                    let declared: bool = pl_exports_declares_opt(&exports_opt, pl_s("gui-experimental"));
+                    if declared {
+                        gui_error = Some(pl_cat3(pl_s("Cannot find module '"), pkg, pl_s("/gui-experimental'")));
+                    };
+                }
+            };
+            return PlEntrypointsRes::EOk(PlEntrypoints {
+                server: pl_opt_of_res(server_r),
+                tui: pl_opt_of_res(tui_r),
+                rpc: pl_opt_of_res(rpc_r),
+                gui: gui,
+                gui_error: gui_error,
+            });
+        },
+        None => {
+            let server_bases: Vec<Str> = Vec::new();
+            server_bases.push(pl_s("server"));
+            server_bases.push(pl_s("index"));
+            let server_r: PlRes = pl_entry_conventional(directory, &server_bases);
+            if pl_res_is_raised(server_r) { return PlEntrypointsRes::ERaised; };
+            let tui_bases: Vec<Str> = Vec::new();
+            tui_bases.push(pl_s("tui"));
+            let tui_r: PlRes = pl_entry_conventional(directory, &tui_bases);
+            if pl_res_is_raised(tui_r) { return PlEntrypointsRes::ERaised; };
+            let rpc_bases: Vec<Str> = Vec::new();
+            rpc_bases.push(pl_s("rpc"));
+            let rpc_r: PlRes = pl_entry_conventional(directory, &rpc_bases);
+            if pl_res_is_raised(rpc_r) { return PlEntrypointsRes::ERaised; };
+            let gui_bases: Vec<Str> = Vec::new();
+            gui_bases.push(pl_s("plugin.toml"));
+            gui_bases.push(pl_s("gui-experimental.cjs"));
+            gui_bases.push(pl_s("gui-experimental.js"));
+            let gui_file: Option<Str> = None;
+            let i: i64 = 0;
+            while i < len(gui_bases) {
+                match gui_file {
+                    None => {
+                        let candidate: Str = filename_concat(directory, gui_bases[i]);
+                        if pl_is_file(candidate) { gui_file = Some(candidate); };
+                    },
+                    Some(_) => {}
+                };
+                i = i + 1;
+            }
+            let gui: Option<Str> = None;
+            let gui_error: Option<Str> = None;
+            match gui_file {
+                Some(file) => {
+                    match pl_classify_gui(file) {
+                        Some(g) => { gui = Some(g); },
+                        None => {
+                            gui_error = Some(str_cat(pl_s("Invalid GUI entrypoint: "), file));
+                        }
+                    };
+                },
+                None => {
+                    let manifest_file: Str = filename_concat(directory, pl_s("plugin.toml"));
+                    if pl_file_exists(manifest_file) {
+                        gui_error = Some(str_cat(pl_s("plugin.toml is not a file: "), manifest_file));
+                    };
+                }
+            };
+            return PlEntrypointsRes::EOk(PlEntrypoints {
+                server: pl_opt_of_res(server_r),
+                tui: pl_opt_of_res(tui_r),
+                rpc: pl_opt_of_res(rpc_r),
+                gui: gui,
+                gui_error: gui_error,
+            });
+        }
+    };
+}
+
+fn pl_package_name(directory: Str) -> PlOptStr {
+    let file: Str = filename_concat(directory, pl_s("package.json"));
+    return match pl_read_file_outcome(file) {
+        PlRead::RMissing => { PlOptStr::ONone },
+        PlRead::RRaised => { PlOptStr::ORaised },
+        PlRead::RText(text) => {
+            match jsonm_parse(text) {
+                Some(v) => {
+                    match json_find(pl_s("name"), &v) {
+                        Some(name_value) => {
+                            match name_value {
+                                JsonT::JString(n) => {
+                                    if n.len > 0 { PlOptStr::OSome(n) } else { PlOptStr::ONone }
+                                },
+                                _ => { PlOptStr::ONone }
+                            }
+                        },
+                        None => { PlOptStr::ONone }
+                    }
+                },
+                None => { PlOptStr::ONone }
+            }
+        }
+    };
+}
+
+fn pl_package_id(name: Option<Str>, directory: Str) -> PlOptStr {
+    return match name {
+        Some(n) => { PlOptStr::OSome(n) },
+        None => {
+            match pl_package_name(directory) {
+                PlOptStr::OSome(n) => { PlOptStr::OSome(n) },
+                PlOptStr::ORaised => { PlOptStr::ORaised },
+                PlOptStr::ONone => { PlOptStr::OSome(pl_basename(directory)) }
+            }
+        }
+    };
+}
+fn pl_builtin_pre_ids_0(out: &Vec<Str>) {
+    out.push(pl_s("opencode.tool.input.repair"));
+    out.push(pl_s("opencode.config.worktree"));
+    out.push(pl_s("opencode.config.mcp"));
+    out.push(pl_s("opencode.mcp.codemode.defaults"));
+    out.push(pl_s("opencode.wellknown"));
+    out.push(pl_s("opencode.vcs.git"));
+    out.push(pl_s("opencode.agent"));
+    out.push(pl_s("opencode.fork-notice"));
+    out.push(pl_s("opencode.home-memory"));
+    out.push(pl_s("opencode.plan"));
+    out.push(pl_s("opencode.command"));
+    out.push(pl_s("opencode.goal"));
+    out.push(pl_s("opencode.skill"));
+    out.push(pl_s("opencode.vcs.hg"));
+    out.push(pl_s("opencode.models.dev"));
+    out.push(pl_s("opencode.provider.amazon.bedrock"));
+    out.push(pl_s("opencode.provider.azure"));
+    out.push(pl_s("opencode.provider.cerebras"));
+    out.push(pl_s("opencode.provider.chatgpt"));
+    out.push(pl_s("opencode.provider.cloudflare.ai.gateway"));
+    out.push(pl_s("opencode.provider.cloudflare.workers.ai"));
+    out.push(pl_s("opencode.provider.databricks"));
+    out.push(pl_s("opencode.provider.digitalocean"));
+    out.push(pl_s("opencode.provider.github.copilot"));
+    out.push(pl_s("opencode.provider.gitlab"));
+    out.push(pl_s("opencode.provider.google-ai-plan"));
+    out.push(pl_s("opencode.provider.google.vertex"));
+    out.push(pl_s("opencode.provider.kilo"));
+    out.push(pl_s("opencode.provider.litellm"));
+    out.push(pl_s("opencode.provider.llmgateway"));
+    out.push(pl_s("opencode.provider.lmstudio"));
+    out.push(pl_s("opencode.provider.modal"));
+    out.push(pl_s("opencode.provider.neon"));
+    out.push(pl_s("opencode.provider.nvidia"));
+    out.push(pl_s("opencode.provider.ollama"));
+    out.push(pl_s("opencode.provider.opencode"));
+    out.push(pl_s("opencode.provider.snowflake.cortex"));
+    out.push(pl_s("opencode.provider.openai"));
+    out.push(pl_s("opencode.provider.openai-context-caps"));
+    out.push(pl_s("opencode.provider.openrouter"));
+    out.push(pl_s("opencode.provider.poe"));
+    out.push(pl_s("opencode.provider.prompt-cache-key"));
+    out.push(pl_s("opencode.provider.sap.ai.core"));
+    out.push(pl_s("opencode.provider.vllm"));
+}
+
+fn pl_builtin_pre_ids_1(out: &Vec<Str>) {
+    out.push(pl_s("opencode.provider.xai"));
+    out.push(pl_s("opencode.provider.zenmux"));
+    out.push(pl_s("opencode.provider.claude-agent"));
+    out.push(pl_s("opencode.websearch.exa"));
+    out.push(pl_s("opencode.websearch.firecrawl"));
+    out.push(pl_s("opencode.websearch.parallel"));
+    out.push(pl_s("opencode.websearch.tavily"));
+    out.push(pl_s("opencode.websearch.tinyfish"));
+    out.push(pl_s("opencode.tool.patch"));
+    out.push(pl_s("opencode.prompt.openai"));
+    out.push(pl_s("opencode.prompt.anthropic"));
+    out.push(pl_s("opencode.prompt.arcee"));
+    out.push(pl_s("opencode.prompt.meta"));
+    out.push(pl_s("opencode.prompt.verbosity"));
+    out.push(pl_s("opencode.prompt.identity"));
+    out.push(pl_s("opencode.tool.edit"));
+    out.push(pl_s("opencode.tool.env-secret"));
+    out.push(pl_s("opencode.tool.glob"));
+    out.push(pl_s("opencode.tool.grep"));
+    out.push(pl_s("opencode.tool.image-generate"));
+    out.push(pl_s("opencode.tool.video-generate"));
+    out.push(pl_s("opencode.tool.classify"));
+    out.push(pl_s("opencode.tools"));
+    out.push(pl_s("opencode.tools.mcp-events"));
+    out.push(pl_s("opencode.tools.mcp-resources"));
+    out.push(pl_s("opencode.tool.question"));
+    out.push(pl_s("opencode.tool.read"));
+    out.push(pl_s("opencode.tool.artifact"));
+    out.push(pl_s("opencode.tool.automation"));
+    out.push(pl_s("opencode.tool.cancel"));
+    out.push(pl_s("opencode.tool.cd"));
+    out.push(pl_s("opencode.tool.machine"));
+    out.push(pl_s("opencode.tool.session-interrupt"));
+    out.push(pl_s("opencode.tool.session-search"));
+    out.push(pl_s("opencode.tool.shell"));
+    out.push(pl_s("opencode.tool.skill"));
+    out.push(pl_s("opencode.tool.subagent"));
+    out.push(pl_s("opencode.tool.codemode-agents"));
+    out.push(pl_s("opencode.tool.todo"));
+    out.push(pl_s("opencode.tool.webfetch"));
+    out.push(pl_s("opencode.tool.websearch"));
+    out.push(pl_s("opencode.tool.write"));
+    out.push(pl_s("opencode.warming"));
+}
+
+fn pl_builtin_pre_ids() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    pl_builtin_pre_ids_0(&out);
+    pl_builtin_pre_ids_1(&out);
+    return out;
+}
+
+fn pl_builtin_post_ids_0(out: &Vec<Str>) {
+    out.push(pl_s("opencode.config.instruction"));
+    out.push(pl_s("opencode.config.reference"));
+    out.push(pl_s("opencode.config.agent"));
+    out.push(pl_s("opencode.browser"));
+    out.push(pl_s("opencode.config.command"));
+    out.push(pl_s("opencode.config.compaction"));
+    out.push(pl_s("opencode.config.formatter"));
+    out.push(pl_s("opencode.config.image"));
+    out.push(pl_s("opencode.config.location-watcher"));
+    out.push(pl_s("opencode.config.shell"));
+    out.push(pl_s("opencode.config.session-search"));
+}
+
+fn pl_builtin_post_ids_1(out: &Vec<Str>) {
+    out.push(pl_s("opencode.config.snapshot"));
+    out.push(pl_s("opencode.config.tool-output"));
+    out.push(pl_s("opencode.config.compatibility"));
+    out.push(pl_s("opencode.config.skill"));
+    out.push(pl_s("opencode.mcp.skill"));
+    out.push(pl_s("opencode.config.identity"));
+    out.push(pl_s("opencode.config.provider"));
+    out.push(pl_s("opencode.provider.dynamic"));
+    out.push(pl_s("opencode.config.websearch"));
+    out.push(pl_s("opencode.config.policy"));
+}
+
+fn pl_builtin_post_ids() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    pl_builtin_post_ids_0(&out);
+    pl_builtin_post_ids_1(&out);
+    return out;
+}
+
+fn pl_hook_points() -> Vec<PlHookPoint> {
+    let out: Vec<PlHookPoint> = Vec::new();
+    out.push(PlHookPoint { domain: pl_s("aisdk"), name: pl_s("sdk") });
+    out.push(PlHookPoint { domain: pl_s("aisdk"), name: pl_s("language") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("fork") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("prompt") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("context") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("compaction") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("generate") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("title") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("experimental.model.resolve") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("model.request") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("http.request") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("http.response") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("experimental.ws.handshake") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("experimental.ws.send") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("experimental.ws.receive") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("retry") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("experimental.step") });
+    out.push(PlHookPoint { domain: pl_s("session"), name: pl_s("experimental.idle") });
+    out.push(PlHookPoint { domain: pl_s("permission"), name: pl_s("evaluate") });
+    out.push(PlHookPoint { domain: pl_s("push"), name: pl_s("send") });
+    out.push(PlHookPoint { domain: pl_s("shell"), name: pl_s("create.before") });
+    out.push(PlHookPoint { domain: pl_s("tool"), name: pl_s("execute.before") });
+    out.push(PlHookPoint { domain: pl_s("tool"), name: pl_s("execute.after") });
+    return out;
+}
+
+// ---- plugin info (schema/plugin.ts) ----
+
+struct PlPkgSource {
+    target: Str,
+    version: Option<Str>,
+    outdated: bool,
+    updating: bool,
+}
+
+enum PlSource {
+    Builtin,
+    Package(PlPkgSource),
+    Local(Str),
+    Sdk,
+}
+
+struct PlFeatures {
+    server: bool,
+    tui: bool,
+    rpc: bool,
+    gui: bool,
+}
+
+fn pl_no_features() -> PlFeatures {
+    return PlFeatures { server: false, tui: false, rpc: false, gui: false };
+}
+
+fn pl_opt_is_some(o: Option<Str>) -> bool {
+    return match o {
+        Some(_) => { true },
+        None => { false }
+    };
+}
+
+fn pl_features_of_entrypoints(entrypoints: &PlEntrypoints) -> PlFeatures {
+    return PlFeatures {
+        server: pl_opt_is_some(entrypoints.server),
+        tui: pl_opt_is_some(entrypoints.tui),
+        rpc: pl_opt_is_some(entrypoints.rpc),
+        gui: pl_opt_is_some(entrypoints.gui),
+    };
+}
+
+struct PlFailed {
+    error: Str,
+    ref_: Option<Str>,
+}
+
+enum PlState {
+    Active,
+    Failed(PlFailed),
+}
+
+struct PlInfo {
+    id: Option<Str>,
+    source: PlSource,
+    features: PlFeatures,
+    state: PlState,
+}
+
+fn pl_push_jstr(fields: &Vec<JsonTField>, key: Str, value: Str) {
+    fields.push(JsonTField { key: key, value: JsonT::JString(value) });
+}
+
+fn pl_source_package_json(p: &PlPkgSource) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    pl_push_jstr(&fields, pl_s("type"), pl_s("package"));
+    pl_push_jstr(&fields, pl_s("target"), p.target);
+    match p.version {
+        Some(version) => { pl_push_jstr(&fields, pl_s("version"), version); },
+        None => {}
+    };
+    if p.outdated {
+        fields.push(JsonTField { key: pl_s("outdated"), value: JsonT::JBool(true) });
+    };
+    if p.updating {
+        fields.push(JsonTField { key: pl_s("updating"), value: JsonT::JBool(true) });
+    };
+    return JsonT::JObject(fields);
+}
+
+fn pl_source_to_json(source: &PlSource) -> JsonT {
+    return match source {
+        PlSource::Builtin => {
+            let fields: Vec<JsonTField> = Vec::new();
+            pl_push_jstr(&fields, pl_s("type"), pl_s("builtin"));
+            JsonT::JObject(fields)
+        },
+        PlSource::Sdk => {
+            let fields: Vec<JsonTField> = Vec::new();
+            pl_push_jstr(&fields, pl_s("type"), pl_s("sdk"));
+            JsonT::JObject(fields)
+        },
+        PlSource::Local(path) => {
+            let fields: Vec<JsonTField> = Vec::new();
+            pl_push_jstr(&fields, pl_s("type"), pl_s("local"));
+            pl_push_jstr(&fields, pl_s("path"), path);
+            JsonT::JObject(fields)
+        },
+        PlSource::Package(p) => {
+            let pp: PlPkgSource = p;
+            pl_source_package_json(&pp)
+        }
+    };
+}
+
+fn pl_push_feature(fields: &Vec<JsonTField>, name: Str, present: bool) {
+    if present {
+        fields.push(JsonTField { key: name, value: JsonT::JBool(true) });
+    };
+}
+
+fn pl_features_to_json(features: &PlFeatures) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    pl_push_feature(&fields, pl_s("server"), features.server);
+    pl_push_feature(&fields, pl_s("tui"), features.tui);
+    pl_push_feature(&fields, pl_s("rpc"), features.rpc);
+    pl_push_feature(&fields, pl_s("gui"), features.gui);
+    return JsonT::JObject(fields);
+}
+
+fn pl_state_to_json(state: &PlState) -> JsonT {
+    return match state {
+        PlState::Active => {
+            let fields: Vec<JsonTField> = Vec::new();
+            pl_push_jstr(&fields, pl_s("status"), pl_s("active"));
+            JsonT::JObject(fields)
+        },
+        PlState::Failed(f) => {
+            let fields: Vec<JsonTField> = Vec::new();
+            pl_push_jstr(&fields, pl_s("status"), pl_s("failed"));
+            pl_push_jstr(&fields, pl_s("error"), f.error);
+            match f.ref_ {
+                Some(r) => { pl_push_jstr(&fields, pl_s("ref"), r); },
+                None => {}
+            };
+            JsonT::JObject(fields)
+        }
+    };
+}
+
+fn pl_info_to_json(info: &PlInfo) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    match info.id {
+        Some(id) => { pl_push_jstr(&fields, pl_s("id"), id); },
+        None => {}
+    };
+    fields.push(JsonTField { key: pl_s("source"), value: pl_source_to_json(&info.source) });
+    fields.push(JsonTField { key: pl_s("features"), value: pl_features_to_json(&info.features) });
+    fields.push(JsonTField { key: pl_s("state"), value: pl_state_to_json(&info.state) });
+    return JsonT::JObject(fields);
+}
+
+// ---- builtins ----
+
+fn pl_builtin_ids() -> Vec<Str> {
+    let out: Vec<Str> = pl_builtin_pre_ids();
+    let post: Vec<Str> = pl_builtin_post_ids();
+    let i: i64 = 0;
+    while i < len(post) {
+        out.push(post[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pl_is_guarded_builtin(id: Str) -> bool {
+    if str_equal(id, pl_s("opencode.provider.opencode")) { return true; };
+    return str_equal(id, pl_s("opencode.config.policy"));
+}
+
+fn pl_builtin_info(id: Str) -> PlInfo {
+    return PlInfo {
+        id: Some(id),
+        source: PlSource::Builtin,
+        features: PlFeatures { server: true, tui: false, rpc: false, gui: false },
+        state: PlState::Active,
+    };
+}
+
+fn pl_remove_matches(target: Str, id: Str) -> bool {
+    if pl_is_guarded_builtin(id) { return false; };
+    if str_equal(target, pl_s("*")) { return true; };
+    if pl_ends_with(target, pl_s(".*")) {
+        let prefix: Str = str_sub(target, 0, target.len - 1);
+        return pl_starts_with(id, prefix);
+    };
+    return str_equal(target, id);
+}
+
+struct PlBuiltinInfos {
+    pre: Vec<PlInfo>,
+    post: Vec<PlInfo>,
+}
+
+fn pl_builtin_infos(removes: &Vec<Str>) -> PlBuiltinInfos {
+    let pre: Vec<PlInfo> = Vec::new();
+    let pre_ids: Vec<Str> = pl_builtin_pre_ids();
+    let i: i64 = 0;
+    while i < len(pre_ids) {
+        let removed: bool = false;
+        let j: i64 = 0;
+        while j < len(removes) && !removed {
+            if pl_remove_matches(removes[j], pre_ids[i]) { removed = true; };
+            j = j + 1;
+        }
+        if !removed { pre.push(pl_builtin_info(pre_ids[i])); };
+        i = i + 1;
+    }
+    let post: Vec<PlInfo> = Vec::new();
+    let post_ids: Vec<Str> = pl_builtin_post_ids();
+    let i2: i64 = 0;
+    while i2 < len(post_ids) {
+        let removed2: bool = false;
+        let j2: i64 = 0;
+        while j2 < len(removes) && !removed2 {
+            if pl_remove_matches(removes[j2], post_ids[i2]) { removed2 = true; };
+            j2 = j2 + 1;
+        }
+        if !removed2 { post.push(pl_builtin_info(post_ids[i2])); };
+        i2 = i2 + 1;
+    }
+    return PlBuiltinInfos { pre: pre, post: post };
+}
+
+fn pl_builtin_enabled(operations: &Vec<PlOp>, id: Str) -> bool {
+    if pl_is_guarded_builtin(id) { return true; };
+    let enabled: bool = true;
+    let i: i64 = 0;
+    while i < len(operations) {
+        let op_i: PlOp = operations[i];
+        match op_i {
+            PlOp::Remove(target) => {
+                if pl_remove_matches(target, id) { enabled = false; };
+            },
+            PlOp::Add(a) => {
+                if pl_remove_matches(a.target, id) { enabled = true; };
+            }
+        };
+        i = i + 1;
+    }
+    return enabled;
+}
+
+fn pl_tui_enabled_of_targets(targets: &Vec<Str>, id: Str) -> bool {
+    let enabled: bool = true;
+    let i: i64 = 0;
+    while i < len(targets) {
+        let target: Str = targets[i];
+        if pl_starts_with(target, pl_s("-")) {
+            let name: Str = pl_sub_from(target, 1);
+            if pl_remove_matches(name, id) { enabled = false; };
+        } else if pl_remove_matches(target, id) {
+            enabled = true;
+        };
+        i = i + 1;
+    }
+    return enabled;
+}
+
+fn pl_builtin_enabled_of_config(plugins: Option<Vec<JsonT>>, id: Str) -> bool {
+    let res: PlEntriesRes = pl_entries_of_config(plugins);
+    let operations: Vec<PlOp> = Vec::new();
+    let i: i64 = 0;
+    while i < len(res.entries) {
+        match pl_operation_of_entry(&res.entries[i]) {
+            PlOpRes::OOp(op) => { operations.push(op); },
+            PlOpRes::OError(_) => {}
+        };
+        i = i + 1;
+    }
+    return pl_builtin_enabled(&operations, id);
+}
+
+fn pl_builtin_infos_of_operations(operations: &Vec<PlOp>) -> PlBuiltinInfos {
+    let pre: Vec<PlInfo> = Vec::new();
+    let pre_ids: Vec<Str> = pl_builtin_pre_ids();
+    let i: i64 = 0;
+    while i < len(pre_ids) {
+        if pl_builtin_enabled(operations, pre_ids[i]) {
+            pre.push(pl_builtin_info(pre_ids[i]));
+        };
+        i = i + 1;
+    }
+    let post: Vec<PlInfo> = Vec::new();
+    let post_ids: Vec<Str> = pl_builtin_post_ids();
+    let i2: i64 = 0;
+    while i2 < len(post_ids) {
+        if pl_builtin_enabled(operations, post_ids[i2]) {
+            post.push(pl_builtin_info(post_ids[i2]));
+        };
+        i2 = i2 + 1;
+    }
+    return PlBuiltinInfos { pre: pre, post: post };
+}
+
+fn pl_updated_event_type() -> Str {
+    return pl_s("plugin.updated");
+}
+
+// ---- load diagnostics (core/plugin/module.ts) ----
+
+fn pl_entrypoint_not_found(target: Str) -> Str {
+    return str_cat(pl_s("Plugin entrypoint not found: "), target);
+}
+
+fn pl_invalid_definition() -> Str {
+    return pl_s("Plugin must export a default definition with an id and an effect or setup function.");
+}
+
+fn pl_configured_path_must_be_directory() -> Str {
+    return pl_s("configured plugin path must be a directory");
+}
+
+fn pl_options_must_be_json() -> Str {
+    return pl_s("Plugin options must be JSON to reach its ./gui-experimental");
+}
+
+fn pl_no_entrypoint_package(package: Str) -> Str {
+    return str_cat(pl_s("Plugin package has no server, GUI, or TUI entrypoint: "), package);
+}
+
+fn pl_legacy_gui_warning(spec: Str) -> Str {
+    let out: Str = str_cat(pl_s("Warning: plugin "), pl_s_quote(spec));
+    out = str_cat(out, pl_s(" exports a legacy CommonJS ./gui-experimental bundle that is no longer supported by OpenCode Desktop; export a Psychoscript plugin.toml manifest from ./gui-experimental instead."));
+    return out;
+}
+
+fn pl_failed_state(error: Str) -> PlState {
+    return PlState::Failed(PlFailed { error: error, ref_: None });
+}
+
+// ---- list output (cli plugin list format) ----
+
+fn pl_is_hex_byte(b: i64) -> bool {
+    if b >= 48 && b <= 57 { return true; };
+    if b >= 97 && b <= 102 { return true; };
+    return b >= 65 && b <= 70;
+}
+
+fn pl_display_version(version: Str) -> Str {
+    if version.len == 40 || version.len == 64 {
+        let all_hex: bool = true;
+        let i: u64 = 0;
+        while i < version.len && all_hex {
+            if !pl_is_hex_byte(str_byte(version, i)) { all_hex = false; };
+            i = i + 1;
+        }
+        if all_hex { return str_sub(version, 0, 7); };
+    };
+    return version;
+}
+
+struct PlTuiTarget {
+    target: Str,
+    version: Option<Str>,
+}
+
+struct PlRow {
+    id: Str,
+    version: Str,
+    target: Str,
+}
+
+fn pl_source_is_builtin(source: &PlSource) -> bool {
+    return match source {
+        PlSource::Builtin => { true },
+        _ => { false }
+    };
+}
+
+fn pl_row_before(a: &PlRow, b: &PlRow) -> bool {
+    let by_id: i64 = pl_str_compare(a.id, b.id);
+    if by_id < 0 { return true; };
+    if by_id > 0 { return false; };
+    return pl_str_compare(a.target, b.target) < 0;
+}
+
+fn pl_sort_rows(v: &Vec<PlRow>) {
+    let i: i64 = 1;
+    while i < len(v) {
+        let j: i64 = i;
+        while j > 0 && pl_row_before(&v[j], &v[j - 1]) {
+            let tmp: PlRow = v[j - 1];
+            v[j - 1] = v[j];
+            v[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn pl_pad(text: Str, width: u64) -> Str {
+    let out: Str = text;
+    while out.len < width {
+        out = str_cat(out, pl_s(" "));
+    }
+    return out;
+}
+
+fn pl_format_list(builtin: bool, plugins: &Vec<PlInfo>, tui: &Vec<PlTuiTarget>) -> Str {
+    let rows: Vec<PlRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(plugins) {
+        let plugin: PlInfo = plugins[i];
+        if builtin || !pl_source_is_builtin(&plugin.source) {
+            let id: Str = pl_s("-");
+            match plugin.id {
+                Some(v) => { id = v; },
+                None => {}
+            };
+            let version: Str = pl_s("-");
+            let target: Str = pl_s("-");
+            match plugin.source {
+                PlSource::Package(p) => {
+                    match p.version {
+                        Some(v) => { version = v; },
+                        None => {}
+                    };
+                    target = p.target;
+                },
+                PlSource::Local(path) => {
+                    version = pl_s("local");
+                    target = path;
+                },
+                PlSource::Builtin => { target = pl_s("builtin"); },
+                PlSource::Sdk => { target = pl_s("sdk"); }
+            };
+            rows.push(PlRow { id: id, version: version, target: target });
+        };
+        i = i + 1;
+    }
+    let seen: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(tui) {
+        let item: PlTuiTarget = tui[j];
+        let already: bool = false;
+        let k: i64 = 0;
+        while k < len(plugins) && !already {
+            match plugins[k].source {
+                PlSource::Package(p) => {
+                    if str_equal(p.target, item.target) { already = true; };
+                },
+                PlSource::Local(path) => {
+                    if str_equal(path, item.target) { already = true; };
+                },
+                _ => {}
+            };
+            k = k + 1;
+        }
+        if !already && !pl_vec_contains_str(&seen, item.target) {
+            seen.push(item.target);
+            let version: Str = pl_s("-");
+            match item.version {
+                Some(v) => { version = v; },
+                None => {}
+            };
+            rows.push(PlRow { id: pl_s("-"), version: version, target: item.target });
+        };
+        j = j + 1;
+    }
+    pl_sort_rows(&rows);
+    if len(rows) == 0 { return str_empty(); };
+    let width_id: u64 = 2;
+    let width_version: u64 = 7;
+    let m: i64 = 0;
+    while m < len(rows) {
+        if rows[m].id.len > width_id { width_id = rows[m].id.len; };
+        let dv: Str = pl_display_version(rows[m].version);
+        if dv.len > width_version { width_version = dv.len; };
+        m = m + 1;
+    }
+    let lines: Vec<Str> = Vec::new();
+    lines.push(pl_cat3(pl_pad(pl_s("ID"), width_id), pl_s("  "), pl_cat3(pl_pad(pl_s("VERSION"), width_version), pl_s("  "), pl_s("SOURCE"))));
+    let n: i64 = 0;
+    while n < len(rows) {
+        let line: Str = pl_cat3(pl_pad(rows[n].id, width_id), pl_s("  "), pl_pad(pl_display_version(rows[n].version), width_version));
+        lines.push(pl_cat3(line, pl_s("  "), rows[n].target));
+        n = n + 1;
+    }
+    return pl_join_strs(&lines, pl_s("\n"));
+}
+
+fn pl_list_output(builtin: bool, plugins: &Vec<PlInfo>, tui: &Vec<PlTuiTarget>) -> Str {
+    let output: Str = pl_format_list(builtin, plugins, tui);
+    if output.len == 0 { return pl_s("No plugins found"); };
+    return output;
+}
+
+// ---- check/update inventory (cli plugin inventory) ----
+
+enum PlRuntime {
+    Server,
+    Tui,
+}
+
+fn pl_runtime_name(runtime: PlRuntime) -> Str {
+    return match runtime {
+        PlRuntime::Server => { pl_s("Server") },
+        PlRuntime::Tui => { pl_s("TUI") }
+    };
+}
+
+struct PlInventoryItem {
+    runtime: PlRuntime,
+    target: Str,
+    name: Str,
+    version: Option<Str>,
+    outdated: bool,
+    error: Option<Str>,
+}
+
+fn pl_runtime_is_server(runtime: PlRuntime) -> bool {
+    return match runtime {
+        PlRuntime::Server => { true },
+        PlRuntime::Tui => { false }
+    };
+}
+
+fn pl_format_inventory(items: &Vec<PlInventoryItem>) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    let r: i64 = 0;
+    while r < 2 {
+        let want_server: bool = r == 0;
+        let any: bool = false;
+        let i: i64 = 0;
+        while i < len(items) {
+            if pl_runtime_is_server(items[i].runtime) == want_server { any = true; };
+            i = i + 1;
+        }
+        if any {
+            if want_server {
+                lines.push(pl_runtime_name(PlRuntime::Server));
+            } else {
+                lines.push(pl_runtime_name(PlRuntime::Tui));
+            };
+            let j: i64 = 0;
+            while j < len(items) {
+                let item: PlInventoryItem = items[j];
+                if pl_runtime_is_server(item.runtime) == want_server {
+                    let status: Str = pl_s("current");
+                    match item.error {
+                        Some(_) => { status = pl_s("check failed"); },
+                        None => {
+                            if item.outdated { status = pl_s("update available"); };
+                        }
+                    };
+                    let line: Str = str_cat(pl_s("  "), item.name);
+                    match item.version {
+                        Some(v) => { line = pl_cat3(line, pl_s(" "), v); },
+                        None => {}
+                    };
+                    line = pl_cat3(line, pl_s(" ("), status);
+                    line = str_cat(line, pl_s(")"));
+                    lines.push(line);
+                };
+                j = j + 1;
+            }
+        };
+        r = r + 1;
+    }
+    return pl_join_strs(&lines, pl_s("\n"));
+}
+
+fn pl_check_output(items: &Vec<PlInventoryItem>) -> Str {
+    let output: Str = pl_format_inventory(items);
+    if output.len == 0 { return pl_s("No package plugins found"); };
+    return output;
+}
+
+fn pl_not_configured(target: Str) -> Str {
+    return str_cat(pl_s("Plugin is not configured: "), target);
+}
+
+// ---- add/remove/update wording (cli plugin handlers) ----
+
+fn pl_add_target_error() -> Str {
+    return pl_s("Plugin target must be an npm registry package or Git package specifier");
+}
+
+fn pl_added_message(package: Str, config_path: Str, changed: bool) -> Str {
+    if changed {
+        return pl_cat3(pl_cat3(pl_s("Plugin "), pl_s_quote(package), pl_s(" installed and added to ")), config_path, str_empty());
+    };
+    return pl_cat3(pl_cat3(pl_s("Plugin "), pl_s_quote(package), pl_s(" is already configured in ")), config_path, str_empty());
+}
+
+fn pl_tui_added_message(package: Str, config_path: Str) -> Str {
+    return pl_cat3(pl_cat3(pl_s("TUI plugin "), pl_s_quote(package), pl_s(" installed and added to ")), config_path, str_empty());
+}
+
+fn pl_removed_message(package: Str, paths: &Vec<Str>) -> Str {
+    if len(paths) == 0 {
+        return pl_cat3(pl_s("Plugin "), pl_s_quote(package), pl_s(" is not configured"));
+    };
+    return pl_cat3(pl_cat3(pl_s("Plugin "), pl_s_quote(package), pl_s(" removed from ")), pl_join_strs(paths, pl_s(", ")), str_empty());
+}
+
+fn pl_invalid_global_configuration(path: Str) -> Str {
+    return str_cat(pl_s("Invalid global configuration: "), path);
+}
+
+fn pl_invalid_plugins_configuration(path: Str) -> Str {
+    return str_cat(pl_s("Invalid plugins configuration: "), path);
+}
+
+fn pl_no_updates_available() -> Str {
+    return pl_s("No plugin updates available");
+}
+
+fn pl_updated_message(item: &PlInventoryItem) -> Str {
+    return pl_cat3(pl_cat3(pl_s("Updated "), pl_runtime_name(item.runtime), pl_s(" plugin ")), pl_s_quote(item.name), str_empty());
+}
+
+fn pl_check_failed_message(item: &PlInventoryItem, error: Str) -> Str {
+    let out: Str = pl_cat3(pl_s("Failed to check "), pl_runtime_name(item.runtime), pl_s(" plugin "));
+    out = pl_cat3(out, pl_s_quote(item.name), pl_s(": "));
+    return str_cat(out, error);
+}
+
+fn pl_update_failed_message(item: &PlInventoryItem, error: Str) -> Str {
+    let out: Str = pl_cat3(pl_s("Failed to update "), pl_runtime_name(item.runtime), pl_s(" plugin "));
+    out = pl_cat3(out, pl_s_quote(item.name), pl_s(": "));
+    return str_cat(out, error);
+}
+
+enum PlConfigTarget {
+    ServerConfig,
+    TuiConfig,
+}
+
+fn pl_configuration_target(entrypoints: &PlEntrypoints) -> Option<PlConfigTarget> {
+    if pl_opt_is_some(entrypoints.server) || pl_opt_is_some(entrypoints.gui) {
+        return Some(PlConfigTarget::ServerConfig);
+    };
+    if pl_opt_is_some(entrypoints.tui) {
+        return Some(PlConfigTarget::TuiConfig);
+    };
+    return None;
+}
+
+// ---- hooks (core/plugin/hooks.ts) ----
+
+struct PlHookPoint {
+    domain: Str,
+    name: Str,
+}
+
+fn pl_is_hook_point(domain: Str, name: Str) -> bool {
+    let points: Vec<PlHookPoint> = pl_hook_points();
+    let i: i64 = 0;
+    while i < len(points) {
+        if str_equal(points[i].domain, domain) && str_equal(points[i].name, name) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pl_hook_may_fail(domain: Str, name: Str) -> bool {
+    return str_equal(domain, pl_s("tool")) && str_equal(name, pl_s("execute.before"));
+}
+
+struct PlEvent {
+    trace: Str,
+}
+
+struct PlRegEntry {
+    id: i64,
+    domain: Str,
+    name: Str,
+    provider: Option<Str>,
+    tag: Str,
+    fail: Option<Str>,
+}
+
+struct PlRegistry {
+    entries: Vec<PlRegEntry>,
+    next_id: i64,
+}
+
+enum PlTrigRes {
+    TOk,
+    TErr(Str),
+}
+
+fn pl_create_registry() -> PlRegistry {
+    return PlRegistry { entries: Vec::new(), next_id: 0 };
+}
+
+// Returns the registration id; pl_dispose(reg, id) is the
+// OCaml dispose closure (second call is a no-op).
+fn pl_register(reg: &PlRegistry, domain: Str, name: Str, provider: Option<Str>, tag: Str, fail: Option<Str>) -> i64 {
+    let id: i64 = reg.next_id;
+    reg.next_id = reg.next_id + 1;
+    reg.entries.push(PlRegEntry { id: id, domain: domain, name: name, provider: provider, tag: tag, fail: fail });
+    return id;
+}
+
+fn pl_dispose(reg: &PlRegistry, id: i64) {
+    let w: i64 = 0;
+    let r: i64 = 0;
+    while r < len(reg.entries) {
+        if reg.entries[r].id != id {
+            reg.entries[w] = reg.entries[r];
+            w = w + 1;
+        };
+        r = r + 1;
+    }
+    while len(reg.entries) > w {
+        let dropped: PlRegEntry = reg.entries.pop().unwrap();
+    }
+}
+
+fn pl_has(reg: &PlRegistry, domain: Str, name: Str, provider: Option<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(reg.entries) {
+        let e: PlRegEntry = reg.entries[i];
+        if str_equal(e.domain, domain) && str_equal(e.name, name) {
+            match e.provider {
+                None => { return true; },
+                Some(_) => {
+                    if pl_opt_str_equal(e.provider, provider) { return true; };
+                }
+            };
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pl_trigger(reg: &PlRegistry, domain: Str, name: Str, provider: Option<Str>, event: &PlEvent) -> PlTrigRes {
+    let i: i64 = 0;
+    while i < len(reg.entries) {
+        let e: PlRegEntry = reg.entries[i];
+        if str_equal(e.domain, domain) && str_equal(e.name, name) {
+            let scoped_out: bool = false;
+            match e.provider {
+                Some(_) => {
+                    if !pl_opt_str_equal(e.provider, provider) { scoped_out = true; };
+                },
+                None => {}
+            };
+            if !scoped_out {
+                event.trace = pl_cat3(event.trace, e.tag, pl_s(";"));
+                match e.fail {
+                    Some(err) => { return PlTrigRes::TErr(err); },
+                    None => {}
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return PlTrigRes::TOk;
+}
