@@ -1,0 +1,7 @@
+name = "session_cmd"
+deps = ["str_util", "json", "message", "shell_result"]
+entry = "src/session_cmd.sla"
+oracle = "lib/session_cmd.ml (+ lib/json.ml, lib/message.ml, lib/message_json.ml, lib/session.ml; lib/session_store.ml via minimal in-memory stub in the oracle)"
+# Message.t/Session.t carried as handle/store model;
+# Message_json to_json/of_json and Session_store are host
+# two-phase faces, localtime offset and now/cwd injected.

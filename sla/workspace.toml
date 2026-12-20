@@ -160,4 +160,5 @@ members = [
     "codemode",
     "decision",
     "simulated_provider",
+    "session_cmd",
 ]

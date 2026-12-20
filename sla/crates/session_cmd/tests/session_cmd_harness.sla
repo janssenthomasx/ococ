@@ -1,0 +1,1285 @@
+// Differential harness for the session_cmd SLA draft. Mirrors
+// session_cmd_oracle.ml scenario for scenario and prints the
+// same canonical lines (label|esc(payload)).
+// Host simulation, noted where it occurs:
+//   - Message_json.to_json (no SLA crate yet) is simulated by
+//     host_message_json below, transcribing lib/message_json.ml
+//     field order for the message shapes exercised, so export
+//     prepare/finish can be differentially checked end to end.
+//   - Message_json.of_json decode for import is simulated by
+//     constructing the decoded ScMsgRef handles directly; the
+//     decode-failure case passes decode_ok=false to
+//     sc_import_parse_finish.
+//   - Unix.localtime offsets are injected in minutes matching
+//     the oracle's TZ settings; Message.now_ms is injected as a
+//     fixed value and time.updated normalized to NOW both sides.
+@import "../src/session_cmd.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+fn num(n: i64) -> Str { return str_from_string(format("{}", n)); }
+fn cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 { out.push(b as u8); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); }
+            else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); }
+            else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn line(label: Str, payload: Str) {
+    str_println(cat3(label, lit("|"), esc(payload)));
+}
+
+fn bool_s(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn normalize_updated(text: Str) -> Str {
+    let needle: Str = lit("\"updated\":");
+    let n: u64 = text.len;
+    let m: u64 = needle.len;
+    let start: i64 = -1;
+    let i: u64 = 0;
+    while i + m <= n && start < 0 {
+        if str_equal(str_sub(text, i, m), needle) {
+            start = (i + m) as i64;
+        };
+        i = i + 1;
+    }
+    if start < 0 { return text; };
+    let stop: u64 = start as u64;
+    while stop < n {
+        let b: i64 = str_byte(text, stop);
+        if (b >= 48 && b <= 57) || b == 45 { stop = stop + 1; }
+        else { break; };
+    }
+    return cat3(str_sub(text, 0, start as u64), lit("NOW"),
+        str_sub(text, stop, n - stop));
+}
+
+// ---- builders ----
+
+fn base(id: string, created: i64) -> ScBase {
+    return ScBase {
+        id: lit(id), has_metadata: false, metadata_text: lit("{}"),
+        time_created: created };
+}
+
+fn model_ref(variant: Option<Str>) -> ScModelRef {
+    return ScModelRef {
+        id: lit("claude"), provider_id: lit("anthropic"), variant: variant };
+}
+
+fn tokens_f(
+    input: f64, output: f64, reasoning: f64, cache_read: f64, cache_write: f64
+) -> ScTokensF {
+    return ScTokensF {
+        input: f64_to_bits(input), output: f64_to_bits(output),
+        reasoning: f64_to_bits(reasoning),
+        cache_read: f64_to_bits(cache_read),
+        cache_write: f64_to_bits(cache_write) };
+}
+
+fn add_text_part(
+    store: &ScMsgStore, kind: i64, text: string,
+    has_native: bool, native_text: string,
+    time_created: Option<i64>, time_completed: Option<i64>
+) -> ScContentRef {
+    store.parts.texts.push(ScTextPart {
+        text: lit(text), has_native: has_native, native_text: lit(native_text),
+        time_created: time_created, time_completed: time_completed });
+    return ScContentRef { kind: kind, index: len(store.parts.texts) - 1 };
+}
+
+fn add_compaction_part(store: &ScMsgStore) -> ScContentRef {
+    store.parts.compaction_parts.push(ScCompactionPart {
+        provider: lit("anthropic"), id: Some(lit("cp1")),
+        encrypted: Some(lit("enc")), text: None });
+    return ScContentRef {
+        kind: 2, index: len(store.parts.compaction_parts) - 1 };
+}
+
+fn add_completed_state(store: &ScMsgStore) -> ScToolStateRef {
+    let content: Vec<ScToolContent> = Vec::new();
+    content.push(sc_tool_text(lit("tool out")));
+    content.push(sc_tool_file(
+        lit("file:///tmp/x"), lit("text/plain"), Some(lit("x.txt"))));
+    store.states.completeds.push(ScCompleted {
+        input_text: lit("{\"q\":\"hi\",\"n\":2}"),
+        content: content,
+        has_metadata: true, metadata_text: lit("{\"m\":1}") });
+    return ScToolStateRef { kind: 2, index: len(store.states.completeds) - 1 };
+}
+
+fn add_tool_part(store: &ScMsgStore, state: ScToolStateRef) -> ScContentRef {
+    store.parts.tools.push(ScToolPart {
+        id: lit("call_1"), name: lit("echo"), executed: Some(true),
+        has_native: true, native_text: lit("{\"t\":3}"),
+        state: state, time_created: 1700000002300,
+        time_ran: Some(1700000002400), time_completed: Some(1700000002500) });
+    return ScContentRef { kind: 3, index: len(store.parts.tools) - 1 };
+}
+
+fn rich_user(store: &ScMsgStore) -> ScMsgRef {
+    store.a.users.push(ScUser {
+        base: ScBase {
+            id: lit("msg_u1"), has_metadata: true,
+            metadata_text: lit("{\"k\":\"v\"}"),
+            time_created: 1700000001000 },
+        text: lit("hello secret"),
+        has_files: true,
+        files_text: lit("[{\"name\":\"f.txt\",\"description\":\"desc\",\"data\":\"DATA\",\"source\":{\"type\":\"file\",\"path\":\"/x\"},\"mention\":{\"text\":\"@f.txt\",\"start\":0}},{\"name\":\"g.txt\"}]"),
+        has_agents: true,
+        agents_text: lit("[{\"name\":\"agent1\",\"mention\":{\"text\":\"@agent1\"}}]"),
+        has_skills: true,
+        skills_text: lit("[{\"name\":\"skill1\",\"text\":\"skill body\",\"mention\":{\"text\":\"@skill1\"}}]"),
+    });
+    return ScMsgRef { kind: 0, index: len(store.a.users) - 1 };
+}
+
+fn rich_assistant(store: &ScMsgStore) -> ScMsgRef {
+    let content: Vec<ScContentRef> = Vec::new();
+    content.push(add_text_part(store, 0, "answer text", true, "{\"n\":1}",
+        None, None));
+    content.push(add_text_part(store, 1, "thinking text", true, "{\"r\":2}",
+        Some(1700000002100), Some(1700000002200)));
+    content.push(add_compaction_part(store));
+    content.push(add_tool_part(store, add_completed_state(store)));
+    store.a.assistants.push(sc_empty_assistant());
+    let i: i64 = len(store.a.assistants) - 1;
+    store.a.assistants[i].base = base("msg_a1", 1700000002000);
+    store.a.assistants[i].agent = lit("build");
+    store.a.assistants[i].model = model_ref(Some(lit("high")));
+    store.a.assistants[i].credential_id = Some(lit("cred1"));
+    store.a.assistants[i].content = content;
+    let snap_files: Vec<Str> = Vec::new();
+    snap_files.push(lit("a.txt"));
+    store.a.assistants[i].snapshot = Some(ScSnapshot {
+        start: Some(lit("s1")), end_: Some(lit("e1")),
+        files: Some(snap_files) });
+    store.a.assistants[i].finish = Some(lit("stop"));
+    store.a.assistants[i].raw_finish = Some(lit("end_turn"));
+    store.a.assistants[i].has_native = true;
+    store.a.assistants[i].native_text = lit("{\"nat\":true}");
+    store.a.assistants[i].cost = Some(f64_to_bits(0.25));
+    store.a.assistants[i].tokens =
+        Some(tokens_f(100.7, 50.2, 10.0, 5.0, 2.0));
+    store.a.assistants[i].first_token_time = Some(1700000002050);
+    store.a.assistants[i].time_streamed = Some(1700000002600);
+    store.a.assistants[i].time_completed = Some(1700000002700);
+    return ScMsgRef { kind: 1, index: i };
+}
+
+fn unsettled_assistant(store: &ScMsgStore) -> ScMsgRef {
+    let content: Vec<ScContentRef> = Vec::new();
+    content.push(add_text_part(store, 0, "streaming", false, "{}",
+        None, None));
+    store.a.assistants.push(sc_empty_assistant());
+    let i: i64 = len(store.a.assistants) - 1;
+    store.a.assistants[i].base = base("msg_a2", 1700000003000);
+    store.a.assistants[i].agent = lit("build");
+    store.a.assistants[i].model = model_ref(None);
+    store.a.assistants[i].content = content;
+    store.a.assistants[i].tokens =
+        Some(tokens_f(999.0, 888.0, 777.0, 666.0, 555.0));
+    return ScMsgRef { kind: 1, index: i };
+}
+
+fn rich_shells(store: &ScMsgStore, refs: &Vec<ScMsgRef>) {
+    store.b.shells.push(ScShell {
+        base: base("msg_s1", 1700000004000),
+        shell_id: lit("sh1"), command: lit("ls -la"), status: lit("exited"),
+        exit: Some(f64_to_bits(0.0)),
+        output: Some(ScShellOutput {
+            output: lit("file list"), cursor: 9, size: 9, truncated: false }),
+        time_completed: Some(1700000004100) });
+    refs.push(ScMsgRef { kind: 10, index: len(store.b.shells) - 1 });
+    store.b.shells.push(ScShell {
+        base: base("msg_s2", 1700000005000),
+        shell_id: lit("sh2"), command: lit("sleep 9"), status: lit("running"),
+        exit: None, output: None, time_completed: None });
+    refs.push(ScMsgRef { kind: 10, index: len(store.b.shells) - 1 });
+}
+
+fn rich_compaction(store: &ScMsgStore) -> ScMsgRef {
+    store.b.compactions.push(ScCompaction {
+        base: base("msg_c1", 1700000006000),
+        reason: lit("auto"), status_kind: 1, summary: lit(""),
+        completed: ScCompactionCompleted {
+            model: Some(model_ref(None)),
+            credential_id: Some(lit("cred2")),
+            has_native_messages: true,
+            native_messages_text: lit("[{\"role\":\"user\"}]"),
+            native_extra_text: lit("{\"extra\":1}"),
+            native_extra_count: 1,
+            summary: lit("summary text"),
+            cost: Some(f64_to_bits(0.5)),
+            tokens: Some(tokens_f(10.0, 5.0, 1.0, 0.0, 0.0)) },
+        failed: ScCompactionFailed {
+            error: sc_empty_error(), cost: None, tokens: None } });
+    return ScMsgRef { kind: 7, index: len(store.b.compactions) - 1 };
+}
+
+fn rich_messages(store: &ScMsgStore) -> Vec<ScMsgRef> {
+    let refs: Vec<ScMsgRef> = Vec::new();
+    refs.push(rich_user(store));
+    refs.push(rich_assistant(store));
+    refs.push(unsettled_assistant(store));
+    rich_shells(store, &refs);
+    refs.push(rich_compaction(store));
+    store.a.systems.push(ScSystem {
+        base: base("msg_y1", 1700000007000),
+        text: lit("synthetic note"), description: Some(lit("desc y")) });
+    refs.push(ScMsgRef { kind: 3, index: len(store.a.systems) - 1 });
+    store.a.systems.push(ScSystem {
+        base: base("msg_sys1", 1700000008000),
+        text: lit("system prompt"), description: None });
+    refs.push(ScMsgRef { kind: 2, index: len(store.a.systems) - 1 });
+    return refs;
+}
+
+fn rich_session(store: &ScMsgStore) -> ScSession {
+    let session: ScSession = sc_session_new(lit("ses_rich"));
+    session.has_parent = true;
+    session.parent_id = lit("ses_parent");
+    session.has_fork = true;
+    session.fork = ScFork {
+        session_id: lit("ses_src"), boundary_type: lit("through"),
+        boundary_message_id: lit("msg_1") };
+    session.project_id = lit("proj_1");
+    session.has_agent = true;
+    session.agent = lit("build");
+    session.has_model = true;
+    session.model = model_ref(None);
+    session.cost_bits = f64_to_bits(1.5);
+    session.tokens = ScTokens {
+        input: 10, output: 20, reasoning: 3, cache_read: 4, cache_write: 5 };
+    session.has_outcome = true;
+    session.outcome = lit("succeeded");
+    session.has_title = true;
+    session.title = lit("Rich\nTitle");
+    session.location = ScLocationRef {
+        directory: lit("/tmp/proj"), workspace_id: Some(lit("ws_1")) };
+    session.has_subpath = true;
+    session.subpath = lit("sub/dir");
+    session.has_metadata = true;
+    session.metadata_text = lit("{\"keep\":1,\"$opencode_experimental_cwd\":{\"absolute\":\"/secret\",\"environment\":{\"id\":\"env1\"}},\"also\":\"x\"}");
+    session.has_permissions = true;
+    session.permissions_text = lit("{\"edit\":\"allow\"}");
+    session.has_revert = true;
+    session.revert = ScRevert {
+        message_id: lit("msg_9"), has_part: true, part_id: lit("part_1"),
+        has_snapshot: true, snapshot: lit("snap1"),
+        has_files: true,
+        files_text: lit("[{\"file\":\"a.txt\",\"patch\":\"diff\",\"other\":1},\"plain\"]") };
+    session.time_created = 1700000000000;
+    session.time_updated = 1700000100000;
+    session.has_busy = true;
+    session.time_busy = 1700000050000;
+    session.has_idle = true;
+    session.time_idle = 1700000060000;
+    session.has_viewed = true;
+    session.time_viewed = 1700000070000;
+    session.has_archived = true;
+    session.time_archived = 1700000080000;
+    let refs: Vec<ScMsgRef> = rich_messages(store);
+    let i: i64 = len(refs) - 1;
+    while i >= 0 {
+        session.messages_rev.push(ScMsgRef {
+            kind: refs[i].kind, index: refs[i].index });
+        i = i - 1;
+    }
+    return session;
+}
+
+// ---- host simulation of Message_json.to_json ----
+
+fn host_float_json(bits: u64) -> JsonT {
+    let value: Json = Json::Float(bits);
+    return sc_json_of_message_json(&value);
+}
+
+fn host_opt_str(fields: &Vec<JsonTField>, key: string, value: Option<Str>) {
+    match value {
+        Some(v) => { sc_push_field(fields, key, JsonT::JString(v)); },
+        None => {}
+    };
+}
+
+fn host_model_json(model: &ScModelRef) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    sc_push_field(&fields, "id", JsonT::JString(model.id));
+    sc_push_field(&fields, "providerID", JsonT::JString(model.provider_id));
+    host_opt_str(&fields, "variant", model.variant);
+    return JsonT::JObject(fields);
+}
+
+fn host_error_json(error: &ScError) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    sc_push_field(&fields, "type", JsonT::JString(error.type_));
+    sc_push_field(&fields, "message", JsonT::JString(error.message));
+    match error.status {
+        Some(v) => { sc_push_field(&fields, "status", sc_int64_json(v)); },
+        None => {}
+    };
+    match error.retry_after_ms {
+        Some(v) => {
+            sc_push_field(&fields, "retryAfterMs", sc_int64_json(v));
+        },
+        None => {}
+    };
+    return JsonT::JObject(fields);
+}
+
+fn host_tokens_json(tokens: &ScTokensF) -> JsonT {
+    let cache: Vec<JsonTField> = Vec::new();
+    sc_push_field(&cache, "read", host_float_json(tokens.cache_read));
+    sc_push_field(&cache, "write", host_float_json(tokens.cache_write));
+    let fields: Vec<JsonTField> = Vec::new();
+    sc_push_field(&fields, "input", host_float_json(tokens.input));
+    sc_push_field(&fields, "output", host_float_json(tokens.output));
+    sc_push_field(&fields, "reasoning", host_float_json(tokens.reasoning));
+    sc_push_field(&fields, "cache", JsonT::JObject(cache));
+    return JsonT::JObject(fields);
+}
+
+fn host_tool_content_json(content: &ScToolContent) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    if content.is_file {
+        sc_push_field(&fields, "type", lit_js("file"));
+        sc_push_field(&fields, "uri", JsonT::JString(content.uri));
+        sc_push_field(&fields, "mime", JsonT::JString(content.mime));
+        host_opt_str(&fields, "name", content.name);
+    } else {
+        sc_push_field(&fields, "type", lit_js("text"));
+        sc_push_field(&fields, "text", JsonT::JString(content.text));
+    };
+    return JsonT::JObject(fields);
+}
+
+fn lit_js(s: string) -> JsonT { return JsonT::JString(lit(s)); }
+
+fn host_tool_contents_json(contents: &Vec<ScToolContent>) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(contents) {
+        sc_push_json(&items, host_tool_content_json(&contents[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn host_tool_state_json(store: &ScMsgStore, state: ScToolStateRef) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    if state.kind == 0 {
+        sc_push_field(&fields, "status", lit_js("streaming"));
+        sc_push_field(&fields, "input",
+            JsonT::JString(store.states.streamings[state.index]));
+    } else if state.kind == 1 {
+        sc_push_field(&fields, "status", lit_js("running"));
+        sc_push_field(&fields, "input",
+            sc_parse_jsont_or_null(store.states.runnings[state.index].input_text));
+        sc_push_field(&fields, "metadata",
+            sc_parse_jsont_or_null(store.states.runnings[state.index].metadata_text));
+        if store.states.runnings[state.index].has_data {
+            sc_push_field(&fields, "data",
+                sc_parse_jsont_or_null(store.states.runnings[state.index].data_text));
+        };
+    } else if state.kind == 2 {
+        sc_push_field(&fields, "status", lit_js("completed"));
+        sc_push_field(&fields, "input",
+            sc_parse_jsont_or_null(store.states.completeds[state.index].input_text));
+        sc_push_field(&fields, "content", host_tool_contents_json(
+            &store.states.completeds[state.index].content));
+        if store.states.completeds[state.index].has_metadata {
+            sc_push_field(&fields, "metadata", sc_parse_jsont_or_null(
+                store.states.completeds[state.index].metadata_text));
+        };
+    } else {
+        sc_push_field(&fields, "status", lit_js("error"));
+        sc_push_field(&fields, "input",
+            sc_parse_jsont_or_null(store.states.tool_errors[state.index].input_text));
+        sc_push_field(&fields, "error",
+            host_error_json(&store.states.tool_errors[state.index].error));
+        if store.states.tool_errors[state.index].has_content {
+            sc_push_field(&fields, "content", host_tool_contents_json(
+                &store.states.tool_errors[state.index].content));
+        };
+        if store.states.tool_errors[state.index].has_metadata {
+            sc_push_field(&fields, "metadata", sc_parse_jsont_or_null(
+                store.states.tool_errors[state.index].metadata_text));
+        };
+    };
+    return JsonT::JObject(fields);
+}
+
+fn host_content_json(store: &ScMsgStore, part: ScContentRef) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    if part.kind == 0 || part.kind == 1 {
+        if part.kind == 0 {
+            sc_push_field(&fields, "type", lit_js("text"));
+        } else {
+            sc_push_field(&fields, "type", lit_js("reasoning"));
+        };
+        sc_push_field(&fields, "text",
+            JsonT::JString(store.parts.texts[part.index].text));
+        if store.parts.texts[part.index].has_native {
+            sc_push_field(&fields, "native", sc_parse_jsont_or_null(
+                store.parts.texts[part.index].native_text));
+        };
+        if part.kind == 1 {
+            let has_time: bool = match store.parts.texts[part.index].time_created {
+                Some(v) => { true },
+                None => {
+                    match store.parts.texts[part.index].time_completed {
+                        Some(v2) => { true },
+                        None => { false }
+                    }
+                }
+            };
+            if has_time {
+                let time: Vec<JsonTField> = Vec::new();
+                match store.parts.texts[part.index].time_created {
+                    Some(v) => {
+                        sc_push_field(&time, "created", sc_int64_json(v));
+                    },
+                    None => {}
+                };
+                match store.parts.texts[part.index].time_completed {
+                    Some(v) => {
+                        sc_push_field(&time, "completed", sc_int64_json(v));
+                    },
+                    None => {}
+                };
+                sc_push_field(&fields, "time", JsonT::JObject(time));
+            };
+        };
+    } else if part.kind == 2 {
+        sc_push_field(&fields, "type", lit_js("compaction"));
+        sc_push_field(&fields, "provider",
+            JsonT::JString(store.parts.compaction_parts[part.index].provider));
+        host_opt_str(&fields, "id",
+            store.parts.compaction_parts[part.index].id);
+        match store.parts.compaction_parts[part.index].encrypted {
+            Some(enc) => {
+                sc_push_field(&fields, "encrypted", JsonT::JString(enc));
+            },
+            None => {
+                match store.parts.compaction_parts[part.index].text {
+                    Some(text) => {
+                        sc_push_field(&fields, "text", JsonT::JString(text));
+                    },
+                    None => { sc_push_field(&fields, "text", JsonT::JNull); }
+                };
+            }
+        };
+    } else {
+        sc_push_field(&fields, "type", lit_js("tool"));
+        sc_push_field(&fields, "id",
+            JsonT::JString(store.parts.tools[part.index].id));
+        sc_push_field(&fields, "name",
+            JsonT::JString(store.parts.tools[part.index].name));
+        match store.parts.tools[part.index].executed {
+            Some(v) => {
+                sc_push_field(&fields, "executed", JsonT::JBool(v));
+            },
+            None => {}
+        };
+        if store.parts.tools[part.index].has_native {
+            sc_push_field(&fields, "native", sc_parse_jsont_or_null(
+                store.parts.tools[part.index].native_text));
+        };
+        sc_push_field(&fields, "state", host_tool_state_json(
+            store, store.parts.tools[part.index].state));
+        let time: Vec<JsonTField> = Vec::new();
+        sc_push_field(&time, "created",
+            sc_int64_json(store.parts.tools[part.index].time_created));
+        match store.parts.tools[part.index].time_ran {
+            Some(v) => { sc_push_field(&time, "ran", sc_int64_json(v)); },
+            None => {}
+        };
+        match store.parts.tools[part.index].time_completed {
+            Some(v) => {
+                sc_push_field(&time, "completed", sc_int64_json(v));
+            },
+            None => {}
+        };
+        sc_push_field(&fields, "time", JsonT::JObject(time));
+    };
+    return JsonT::JObject(fields);
+}
+
+fn host_base_fields(
+    store: &ScMsgStore, msg: ScMsgRef, time: JsonT
+) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    sc_push_field(&fields, "id", JsonT::JString(sc_message_id(store, msg)));
+    let metadata: ScOptText = sc_base_metadata(store, msg);
+    if metadata.has {
+        sc_push_field(&fields, "metadata",
+            sc_parse_jsont_or_null(metadata.text));
+    };
+    sc_push_field(&fields, "time", time);
+    return fields;
+}
+
+fn host_time_created(store: &ScMsgStore, msg: ScMsgRef) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    sc_push_field(&fields, "created",
+        sc_int64_json(sc_message_time_created(store, msg)));
+    return JsonT::JObject(fields);
+}
+
+fn sc_message_time_created(store: &ScMsgStore, msg: ScMsgRef) -> i64 {
+    if msg.kind == 0 { return store.a.users[msg.index].base.time_created; };
+    if msg.kind == 1 { return store.a.assistants[msg.index].base.time_created; };
+    if msg.kind == 2 || msg.kind == 3 {
+        return store.a.systems[msg.index].base.time_created;
+    };
+    if msg.kind == 4 {
+        return store.a.agent_selecteds[msg.index].base.time_created;
+    };
+    if msg.kind == 5 {
+        return store.a.model_selecteds[msg.index].base.time_created;
+    };
+    if msg.kind == 6 { return store.a.idles[msg.index].base.time_created; };
+    if msg.kind == 7 {
+        return store.b.compactions[msg.index].base.time_created;
+    };
+    if msg.kind == 8 {
+        return store.b.location_switcheds[msg.index].base.time_created;
+    };
+    if msg.kind == 9 { return store.b.skills[msg.index].base.time_created; };
+    return store.b.shells[msg.index].base.time_created;
+}
+
+fn host_user_json(store: &ScMsgStore, msg: ScMsgRef) -> JsonT {
+    let fields: Vec<JsonTField> =
+        host_base_fields(store, msg, host_time_created(store, msg));
+    sc_push_field(&fields, "text",
+        JsonT::JString(store.a.users[msg.index].text));
+    if store.a.users[msg.index].has_files {
+        sc_push_field(&fields, "files",
+            sc_parse_jsont_or_null(store.a.users[msg.index].files_text));
+    };
+    if store.a.users[msg.index].has_agents {
+        sc_push_field(&fields, "agents",
+            sc_parse_jsont_or_null(store.a.users[msg.index].agents_text));
+    };
+    if store.a.users[msg.index].has_skills {
+        sc_push_field(&fields, "skills",
+            sc_parse_jsont_or_null(store.a.users[msg.index].skills_text));
+    };
+    sc_push_field(&fields, "type", lit_js("user"));
+    return JsonT::JObject(fields);
+}
+
+fn host_assistant_json(store: &ScMsgStore, msg: ScMsgRef) -> JsonT {
+    let time: Vec<JsonTField> = Vec::new();
+    sc_push_field(&time, "created", sc_int64_json(
+        store.a.assistants[msg.index].base.time_created));
+    match store.a.assistants[msg.index].first_token_time {
+        Some(v) => { sc_push_field(&time, "firstToken", sc_int64_json(v)); },
+        None => {}
+    };
+    match store.a.assistants[msg.index].time_streamed {
+        Some(v) => { sc_push_field(&time, "streamed", sc_int64_json(v)); },
+        None => {}
+    };
+    match store.a.assistants[msg.index].time_completed {
+        Some(v) => { sc_push_field(&time, "completed", sc_int64_json(v)); },
+        None => {}
+    };
+    let fields: Vec<JsonTField> =
+        host_base_fields(store, msg, JsonT::JObject(time));
+    sc_push_field(&fields, "type", lit_js("assistant"));
+    sc_push_field(&fields, "agent",
+        JsonT::JString(store.a.assistants[msg.index].agent));
+    sc_push_field(&fields, "model",
+        host_model_json(&store.a.assistants[msg.index].model));
+    host_opt_str(&fields, "credentialID",
+        store.a.assistants[msg.index].credential_id);
+    let content: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.a.assistants[msg.index].content) {
+        sc_push_json(&content, host_content_json(
+            store, store.a.assistants[msg.index].content[i]));
+        i = i + 1;
+    }
+    sc_push_field(&fields, "content", JsonT::JArray(content));
+    match store.a.assistants[msg.index].snapshot {
+        Some(snap) => {
+            let snap_fields: Vec<JsonTField> = Vec::new();
+            host_opt_str(&snap_fields, "start", snap.start);
+            host_opt_str(&snap_fields, "end", snap.end_);
+            match snap.files {
+                Some(files) => {
+                    let items: Vec<JsonT> = Vec::new();
+                    let j: i64 = 0;
+                    while j < len(files) {
+                        sc_push_json(&items, JsonT::JString(files[j]));
+                        j = j + 1;
+                    }
+                    sc_push_field(&snap_fields, "files", JsonT::JArray(items));
+                },
+                None => {}
+            };
+            sc_push_field(&fields, "snapshot", JsonT::JObject(snap_fields));
+        },
+        None => {}
+    };
+    host_opt_str(&fields, "finish", store.a.assistants[msg.index].finish);
+    host_opt_str(&fields, "rawFinish",
+        store.a.assistants[msg.index].raw_finish);
+    if store.a.assistants[msg.index].has_native {
+        sc_push_field(&fields, "native", sc_parse_jsont_or_null(
+            store.a.assistants[msg.index].native_text));
+    };
+    match store.a.assistants[msg.index].cost {
+        Some(bits) => { sc_push_field(&fields, "cost", host_float_json(bits)); },
+        None => {}
+    };
+    match store.a.assistants[msg.index].tokens {
+        Some(tokens) => {
+            sc_push_field(&fields, "tokens", host_tokens_json(&tokens));
+        },
+        None => {}
+    };
+    match store.a.assistants[msg.index].error {
+        Some(error) => {
+            sc_push_field(&fields, "error", host_error_json(&error));
+        },
+        None => {}
+    };
+    match store.a.assistants[msg.index].retry {
+        Some(retry) => {
+            let retry_fields: Vec<JsonTField> = Vec::new();
+            sc_push_field(&retry_fields, "attempt", sc_int64_json(retry.attempt));
+            sc_push_field(&retry_fields, "at",
+                host_float_json(f64_to_bits(retry.at as f64)));
+            sc_push_field(&retry_fields, "error", host_error_json(&retry.error));
+            sc_push_field(&fields, "retry", JsonT::JObject(retry_fields));
+        },
+        None => {}
+    };
+    return JsonT::JObject(fields);
+}
+
+fn host_simple_json(store: &ScMsgStore, msg: ScMsgRef) -> JsonT {
+    let fields: Vec<JsonTField> =
+        host_base_fields(store, msg, host_time_created(store, msg));
+    if msg.kind == 2 {
+        sc_push_field(&fields, "type", lit_js("system"));
+        sc_push_field(&fields, "text",
+            JsonT::JString(store.a.systems[msg.index].text));
+        host_opt_str(&fields, "description",
+            store.a.systems[msg.index].description);
+    } else if msg.kind == 3 {
+        sc_push_field(&fields, "text",
+            JsonT::JString(store.a.systems[msg.index].text));
+        host_opt_str(&fields, "description",
+            store.a.systems[msg.index].description);
+        sc_push_field(&fields, "type", lit_js("synthetic"));
+    } else if msg.kind == 4 {
+        sc_push_field(&fields, "type", lit_js("agent-switched"));
+        sc_push_field(&fields, "agent",
+            JsonT::JString(store.a.agent_selecteds[msg.index].agent));
+        host_opt_str(&fields, "previous",
+            store.a.agent_selecteds[msg.index].previous);
+    } else if msg.kind == 5 {
+        sc_push_field(&fields, "type", lit_js("model-switched"));
+        sc_push_field(&fields, "model",
+            host_model_json(&store.a.model_selecteds[msg.index].model));
+        match store.a.model_selecteds[msg.index].previous {
+            Some(prev) => {
+                sc_push_field(&fields, "previous", host_model_json(&prev));
+            },
+            None => {}
+        };
+    } else if msg.kind == 6 {
+        sc_push_field(&fields, "type", lit_js("idle"));
+        sc_push_field(&fields, "outcome",
+            JsonT::JString(store.a.idles[msg.index].outcome));
+        match store.a.idles[msg.index].error {
+            Some(error) => {
+                sc_push_field(&fields, "error", host_error_json(&error));
+            },
+            None => {}
+        };
+    } else if msg.kind == 9 {
+        sc_push_field(&fields, "type", lit_js("skill"));
+        sc_push_field(&fields, "skill",
+            JsonT::JString(store.b.skills[msg.index].skill));
+        sc_push_field(&fields, "name",
+            JsonT::JString(store.b.skills[msg.index].name));
+        sc_push_field(&fields, "text",
+            JsonT::JString(store.b.skills[msg.index].text));
+    };
+    return JsonT::JObject(fields);
+}
+
+fn host_compaction_json(store: &ScMsgStore, msg: ScMsgRef) -> JsonT {
+    let fields: Vec<JsonTField> =
+        host_base_fields(store, msg, host_time_created(store, msg));
+    sc_push_field(&fields, "type", lit_js("compaction"));
+    let status_kind: i64 = store.b.compactions[msg.index].status_kind;
+    if status_kind == 0 {
+        sc_push_field(&fields, "status", lit_js("running"));
+    } else if status_kind == 1 {
+        sc_push_field(&fields, "status", lit_js("completed"));
+    } else {
+        sc_push_field(&fields, "status", lit_js("failed"));
+    };
+    sc_push_field(&fields, "reason",
+        JsonT::JString(store.b.compactions[msg.index].reason));
+    if status_kind == 0 {
+        sc_push_field(&fields, "summary",
+            JsonT::JString(store.b.compactions[msg.index].summary));
+    } else if status_kind == 1 {
+        match store.b.compactions[msg.index].completed.model {
+            Some(model) => {
+                sc_push_field(&fields, "model", host_model_json(&model));
+            },
+            None => {}
+        };
+        host_opt_str(&fields, "credentialID",
+            store.b.compactions[msg.index].completed.credential_id);
+        let has_native: bool =
+            store.b.compactions[msg.index].completed.has_native_messages
+            || store.b.compactions[msg.index].completed.native_extra_count > 0;
+        if has_native {
+            let native: Vec<JsonTField> = Vec::new();
+            if store.b.compactions[msg.index].completed.has_native_messages {
+                sc_push_field(&native, "messages", sc_parse_jsont_or_null(
+                    store.b.compactions[msg.index].completed.native_messages_text));
+            };
+            let extra: Vec<JsonTField> = sc_parse_jsont_fields(
+                store.b.compactions[msg.index].completed.native_extra_text);
+            let i: i64 = 0;
+            while i < len(extra) {
+                sc_push_field_value(&native, JsonTField {
+                    key: extra[i].key, value: json_t_clone(&extra[i].value) });
+                i = i + 1;
+            }
+            sc_push_field(&fields, "native", JsonT::JObject(native));
+        };
+        sc_push_field(&fields, "summary", JsonT::JString(
+            store.b.compactions[msg.index].completed.summary));
+        match store.b.compactions[msg.index].completed.cost {
+            Some(bits) => {
+                sc_push_field(&fields, "cost", host_float_json(bits));
+            },
+            None => {}
+        };
+        match store.b.compactions[msg.index].completed.tokens {
+            Some(tokens) => {
+                sc_push_field(&fields, "tokens", host_tokens_json(&tokens));
+            },
+            None => {}
+        };
+    } else {
+        sc_push_field(&fields, "error", host_error_json(
+            &store.b.compactions[msg.index].failed.error));
+        match store.b.compactions[msg.index].failed.cost {
+            Some(bits) => {
+                sc_push_field(&fields, "cost", host_float_json(bits));
+            },
+            None => {}
+        };
+        match store.b.compactions[msg.index].failed.tokens {
+            Some(tokens) => {
+                sc_push_field(&fields, "tokens", host_tokens_json(&tokens));
+            },
+            None => {}
+        };
+    };
+    return JsonT::JObject(fields);
+}
+
+fn host_location_json(loc: &ScLocationRef) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    sc_push_field(&fields, "directory", JsonT::JString(loc.directory));
+    host_opt_str(&fields, "workspaceID", loc.workspace_id);
+    return JsonT::JObject(fields);
+}
+
+fn host_location_switched_json(store: &ScMsgStore, msg: ScMsgRef) -> JsonT {
+    let fields: Vec<JsonTField> =
+        host_base_fields(store, msg, host_time_created(store, msg));
+    sc_push_field(&fields, "type", lit_js("location-switched"));
+    sc_push_field(&fields, "location", host_location_json(
+        &store.b.location_switcheds[msg.index].location));
+    host_opt_str(&fields, "projectID",
+        store.b.location_switcheds[msg.index].project_id);
+    host_opt_str(&fields, "subpath",
+        store.b.location_switcheds[msg.index].subpath);
+    match store.b.location_switcheds[msg.index].previous {
+        Some(prev) => {
+            let prev_fields: Vec<JsonTField> = Vec::new();
+            sc_push_field(&prev_fields, "location",
+                host_location_json(&prev.location));
+            host_opt_str(&prev_fields, "projectID", prev.project_id);
+            host_opt_str(&prev_fields, "subpath", prev.subpath);
+            sc_push_field(&fields, "previous", JsonT::JObject(prev_fields));
+        },
+        None => {}
+    };
+    return JsonT::JObject(fields);
+}
+
+fn host_shell_json(store: &ScMsgStore, msg: ScMsgRef) -> JsonT {
+    let time: Vec<JsonTField> = Vec::new();
+    sc_push_field(&time, "created", sc_int64_json(
+        store.b.shells[msg.index].base.time_created));
+    match store.b.shells[msg.index].time_completed {
+        Some(v) => { sc_push_field(&time, "completed", sc_int64_json(v)); },
+        None => {}
+    };
+    let fields: Vec<JsonTField> =
+        host_base_fields(store, msg, JsonT::JObject(time));
+    sc_push_field(&fields, "type", lit_js("shell"));
+    sc_push_field(&fields, "shellID",
+        JsonT::JString(store.b.shells[msg.index].shell_id));
+    sc_push_field(&fields, "command",
+        JsonT::JString(store.b.shells[msg.index].command));
+    sc_push_field(&fields, "status",
+        JsonT::JString(store.b.shells[msg.index].status));
+    match store.b.shells[msg.index].exit {
+        Some(bits) => { sc_push_field(&fields, "exit", host_float_json(bits)); },
+        None => {}
+    };
+    match store.b.shells[msg.index].output {
+        Some(output) => {
+            let out_fields: Vec<JsonTField> = Vec::new();
+            sc_push_field(&out_fields, "output", JsonT::JString(output.output));
+            sc_push_field(&out_fields, "cursor", sc_int64_json(output.cursor));
+            sc_push_field(&out_fields, "size", sc_int64_json(output.size));
+            sc_push_field(&out_fields, "truncated", JsonT::JBool(output.truncated));
+            sc_push_field(&fields, "output", JsonT::JObject(out_fields));
+        },
+        None => {}
+    };
+    return JsonT::JObject(fields);
+}
+
+fn host_message_json(store: &ScMsgStore, msg: ScMsgRef) -> JsonT {
+    if msg.kind == 0 { return host_user_json(store, msg); };
+    if msg.kind == 1 { return host_assistant_json(store, msg); };
+    if msg.kind == 7 { return host_compaction_json(store, msg); };
+    if msg.kind == 8 { return host_location_switched_json(store, msg); };
+    if msg.kind == 10 { return host_shell_json(store, msg); };
+    return host_simple_json(store, msg);
+}
+
+fn export_text(
+    store: &ScMsgStore, entry: &ScEntry, sanitize: bool
+) -> Str {
+    let prepare: ScExportPrepare = sc_export_prepare(store, entry, sanitize);
+    let message_jsons: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(prepare.messages) {
+        sc_push_json(&message_jsons,
+            host_message_json(store, prepare.messages[i]));
+        i = i + 1;
+    }
+    return sc_export_finish(prepare.info, message_jsons);
+}
+
+// ---- scenarios ----
+
+fn conv_part() {
+    let cases: Vec<Json> = Vec::new();
+    sc_push_msg_json(&cases, Json::Null);
+    sc_push_msg_json(&cases, Json::Bool(true));
+    sc_push_msg_json(&cases, Json::Int(0 - 42));
+    sc_push_msg_json(&cases, json_float(2.0));
+    sc_push_msg_json(&cases, Json::Float(9223372036854775808));
+    sc_push_msg_json(&cases, json_float(1.5));
+    sc_push_msg_json(&cases, json_float(1.0e20));
+    sc_push_msg_json(&cases, json_float(0.000012345));
+    sc_push_msg_json(&cases, json_float(123456789.0));
+    sc_push_msg_json(&cases, Json::Text(lit("hi\n")));
+    let arr: Vec<Json> = Vec::new();
+    sc_push_msg_json(&arr, Json::Int(1));
+    sc_push_msg_json(&arr, json_float(2.5));
+    sc_push_msg_json(&cases, Json::Arr(arr));
+    let obj: Vec<JsonField> = Vec::new();
+    sc_push_msg_field(&obj, lit("b"), Json::Int(1));
+    sc_push_msg_field(&obj, lit("a"), Json::Null);
+    sc_push_msg_json(&cases, Json::Obj(obj));
+    let i: i64 = 0;
+    while i < len(cases) {
+        let converted: JsonT = sc_json_of_message_json(&cases[i]);
+        line(cat3(lit("conv_out_"), num(i), lit("")),
+            sc_jsont_to_string(&converted));
+        i = i + 1;
+    }
+}
+
+fn conv_in_part() {
+    let raws: Vec<Str> = Vec::new();
+    raws.push(lit("42"));
+    raws.push(lit("-7"));
+    raws.push(lit("1.5"));
+    raws.push(lit("1e3"));
+    raws.push(lit("0x10"));
+    raws.push(lit("1_000"));
+    raws.push(lit("+5"));
+    raws.push(lit("9999999999999999999"));
+    raws.push(lit("abc"));
+    raws.push(lit("inf"));
+    raws.push(lit("-0.0"));
+    let i: i64 = 0;
+    while i < len(raws) {
+        let input: JsonT = JsonT::JNumber(raws[i]);
+        let out: ScMsgJsonOut = sc_message_json_of_json(&input);
+        let payload: Str = lit("other");
+        if !out.ok {
+            payload = str_cat(lit("err:"), out.error);
+        } else {
+            match out.value {
+                Json::Int(n) => {
+                    payload = cat3(lit("ok:int:"), num(n), lit(""));
+                },
+                Json::Float(bits) => {
+                    let value: Json = Json::Float(bits);
+                    let converted: JsonT = sc_json_of_message_json(&value);
+                    payload = str_cat(lit("ok:float:"),
+                        sc_jsont_to_string(&converted));
+                },
+                _ => { payload = lit("ok:other"); }
+            };
+        };
+        line(str_cat(lit("conv_in:"), raws[i]), payload);
+        i = i + 1;
+    }
+}
+
+fn format_part() {
+    line(lit("format_updated:0:UTC0"), sc_format_updated(0, 0));
+    line(lit("format_updated:1700000000000:UTC0"),
+        sc_format_updated(1700000000000, 0));
+    line(lit("format_updated:1700000000000:UTC-8"),
+        sc_format_updated(1700000000000, 480));
+    line(lit("format_updated:1700000000000:UTC+5"),
+        sc_format_updated(1700000000000, 0 - 300));
+    line(lit("format_updated:1689000000000:America/New_York"),
+        sc_format_updated(1689000000000, 0 - 240));
+    line(lit("format_updated:1700000000000:America/New_York"),
+        sc_format_updated(1700000000000, 0 - 300));
+    line(lit("format_updated:-86400000:UTC0"),
+        sc_format_updated(0 - 86400000, 0));
+    line(lit("format_updated:951782400000:UTC0"),
+        sc_format_updated(951782400000, 0));
+    line(lit("clean_title"), sc_clean_title(lit("a\rb\nc\td")));
+    let variant_model: ScModelRef = model_ref(Some(lit("high")));
+    let variant_json: JsonT = sc_model_json(&variant_model);
+    line(lit("model_json_variant"), sc_jsont_to_string(&variant_json));
+    let plain_model: ScModelRef = model_ref(None);
+    let plain_json: JsonT = sc_model_json(&plain_model);
+    line(lit("model_json_plain"), sc_jsont_to_string(&plain_json));
+    line(lit("export_no_id_error"), sc_export_no_id_error());
+    line(lit("import_output_imported"), sc_import_output(0, lit("ses_x")));
+    line(lit("import_output_exists"), sc_import_output(1, lit("")));
+}
+
+fn rich_part(store: &ScMsgStore) {
+    let rich: ScSession = rich_session(store);
+    let entry: ScEntry = ScEntry {
+        session: sc_clone_session(&rich),
+        project_id: lit("proj_1"), directory: lit("/tmp/proj") };
+    let info: JsonT = sc_info_json(store, &entry);
+    line(lit("info_rich"), sc_jsont_to_string(&info));
+    let plain: ScSession = sc_session_new(lit("ses_plain"));
+    plain.project_id = lit("proj_2");
+    plain.has_model = true;
+    plain.model = model_ref(Some(lit("low")));
+    plain.tokens = ScTokens {
+        input: 1, output: 2, reasoning: 3, cache_read: 4, cache_write: 5 };
+    plain.location = ScLocationRef {
+        directory: lit("/plain"), workspace_id: None };
+    plain.has_subpath = true;
+    plain.subpath = lit("");
+    plain.has_metadata = true;
+    plain.metadata_text = lit("{\"$opencode_experimental_cwd\":{\"absolute\":\"/secret\",\"environment\":{\"id\":\"env1\"}}}");
+    plain.time_created = 1700000000000;
+    plain.time_updated = 1700000100000;
+    let plain_entry: ScEntry = ScEntry {
+        session: plain, project_id: lit("proj_2"), directory: lit("/plain") };
+    let plain_info: JsonT = sc_info_json(store, &plain_entry);
+    line(lit("info_plain"), sc_jsont_to_string(&plain_info));
+    let history: Vec<ScMsgRef> = sc_history(&rich);
+    let i: i64 = 0;
+    while i < len(history) {
+        line(str_cat(lit("settled:"), sc_message_id(store, history[i])),
+            bool_s(sc_is_settled(store, history[i])));
+        i = i + 1;
+    }
+    line(lit("export_rich"), export_text(store, &entry, false));
+    line(lit("export_rich_sanitized"), export_text(store, &entry, true));
+    let snapshot: ScStore = ScStore { sessions: Vec::new() };
+    snapshot.sessions.push(sc_clone_session(&rich));
+    let by_id: ScExportById = sc_export_by_id_prepare(
+        store, &snapshot, lit("proj_1"), lit("/tmp/proj"), false,
+        lit("ses_nope"));
+    if by_id.ok {
+        line(lit("export_by_id_missing"), lit("ok:"));
+    } else {
+        line(lit("export_by_id_missing"), str_cat(lit("err:"), by_id.error));
+    };
+    line(lit("transcript_rich"),
+        sc_format_session_transcript(store, &rich, &history, true, true, 0));
+    line(lit("transcript_plain"),
+        sc_format_session_transcript(store, &rich, &history, false, false, 0));
+    let root: ScSession = sc_session_new(lit("ses_root"));
+    root.location = ScLocationRef { directory: lit("/x"), workspace_id: None };
+    root.time_created = 1700000000123;
+    root.time_updated = 1700000000456;
+    let empty_refs: Vec<ScMsgRef> = Vec::new();
+    line(lit("transcript_fallback_root"),
+        sc_format_session_transcript(store, &root, &empty_refs, true, true, 0));
+    let kid: ScSession = sc_session_new(lit("ses_kid"));
+    kid.has_parent = true;
+    kid.parent_id = lit("ses_root");
+    kid.location = ScLocationRef { directory: lit("/x"), workspace_id: None };
+    kid.time_created = 1700000000123;
+    kid.time_updated = 1700000000456;
+    line(lit("transcript_fallback_child"),
+        sc_format_session_transcript(store, &kid, &empty_refs, true, true, 0));
+}
+
+fn add_list_session(
+    store: &ScStore, id: string, has_parent: bool, parent: string,
+    has_title: bool, title: string, updated: i64
+) {
+    let session: ScSession = sc_session_new(lit(id));
+    session.has_parent = has_parent;
+    session.parent_id = lit(parent);
+    session.has_title = has_title;
+    session.title = lit(title);
+    session.project_id = lit("proj_1");
+    session.location = ScLocationRef {
+        directory: lit("/tmp/proj"), workspace_id: None };
+    session.time_created = 1700000000000;
+    session.time_updated = updated;
+    store.sessions.push(session);
+}
+
+fn list_part() {
+    let store: ScStore = ScStore { sessions: Vec::new() };
+    add_list_session(&store, "ses_b", false, "", true, "B\nline", 1700000003000);
+    add_list_session(&store, "ses_a", false, "", false, "", 1700000003000);
+    add_list_session(&store, "ses_c", false, "", true, "C", 1700000005000);
+    add_list_session(&store, "ses_child", true, "ses_c", true, "Child",
+        1700000009000);
+    add_list_session(&store, "ses_grand", true, "ses_child", true, "Grand",
+        1700000008000);
+    add_list_session(&store, "ses_child2", true, "ses_c", true, "Child2",
+        1700000007000);
+    line(lit("list_table"), sc_list(
+        &store, lit("proj_1"), lit("/tmp/proj"), false, 0, 0, 0));
+    line(lit("list_json"), sc_list(
+        &store, lit("proj_1"), lit("/tmp/proj"), false, 0, 1, 0));
+    line(lit("list_max2"), sc_list(
+        &store, lit("proj_1"), lit("/tmp/proj"), true, 2, 0, 0));
+    line(lit("list_max0"), sc_list(
+        &store, lit("proj_1"), lit("/tmp/proj"), true, 0, 0, 0));
+    let empty: ScStore = ScStore { sessions: Vec::new() };
+    line(lit("list_empty_table"),
+        sc_list(&empty, lit("p"), lit("/d"), false, 0, 0, 0));
+    line(lit("list_empty_json"),
+        sc_list(&empty, lit("p"), lit("/d"), false, 0, 1, 0));
+    let plan: ScDeletePlan = sc_delete_plan(&store, lit("ses_c"));
+    if plan.ok {
+        line(lit("delete_c"), str_cat(lit("ok:"), plan.output));
+    } else {
+        line(lit("delete_c"), str_cat(lit("err:"), plan.output));
+    };
+    let joined: Str = plan.remove_ids[0];
+    let i: i64 = 1;
+    while i < len(plan.remove_ids) {
+        joined = cat3(joined, lit(","), plan.remove_ids[i]);
+        i = i + 1;
+    }
+    line(lit("delete_remove_ids"), joined);
+    sc_apply_delete(&store, &plan.remove_ids);
+    line(lit("list_after_delete"), sc_list(
+        &store, lit("proj_1"), lit("/tmp/proj"), false, 0, 0, 0));
+    let missing: ScDeletePlan = sc_delete_plan(&store, lit("ses_c"));
+    if missing.ok {
+        line(lit("delete_missing"), str_cat(lit("ok:"), missing.output));
+    } else {
+        line(lit("delete_missing"), str_cat(lit("err:"), missing.output));
+    };
+}
+
+// Host decode simulation: construct the decoded message handles
+// Message_json.of_json would produce for the import texts.
+fn decoded_user(store: &ScMsgStore, id: string, text: string) -> ScMsgRef {
+    store.a.users.push(ScUser {
+        base: base(id, 1700000001000), text: lit(text),
+        has_files: false, files_text: lit("[]"),
+        has_agents: false, agents_text: lit("[]"),
+        has_skills: false, skills_text: lit("[]") });
+    return ScMsgRef { kind: 0, index: len(store.a.users) - 1 };
+}
+
+fn decoded_assistant(
+    store: &ScMsgStore, id: string, text: string, settled: bool
+) -> ScMsgRef {
+    let content: Vec<ScContentRef> = Vec::new();
+    content.push(add_text_part(store, 0, text, false, "{}", None, None));
+    store.a.assistants.push(sc_empty_assistant());
+    let i: i64 = len(store.a.assistants) - 1;
+    store.a.assistants[i].base = base(id, 1700000002000);
+    store.a.assistants[i].agent = lit("build");
+    store.a.assistants[i].model = model_ref(None);
+    store.a.assistants[i].content = content;
+    if settled {
+        store.a.assistants[i].time_completed = Some(1700000003000);
+    };
+    return ScMsgRef { kind: 1, index: i };
+}
+
+fn run_import_attempt(
+    label: string, msg_store: &ScMsgStore, store: &ScStore,
+    has_directory: bool, directory: string,
+    has_project: bool, project: string,
+    text: string, decoded: &Vec<ScMsgRef>, decode_ok: bool
+) {
+    let parsed: ScImportParse = sc_import_parse(lit(text));
+    if !parsed.ok {
+        line(lit(label), str_cat(lit("err:"), parsed.error));
+        return;
+    };
+    let finished: ScImportDecoded =
+        sc_import_parse_finish(msg_store, decoded, decode_ok);
+    if !finished.ok {
+        line(lit(label), str_cat(lit("err:"), finished.error));
+        return;
+    };
+    let plan: ScImportPlan = sc_import_into_plan(
+        msg_store, store, has_directory, lit(directory),
+        has_project, lit(project), &parsed.info, parsed.session_id,
+        &finished.messages, 1700000400000, lit("/cwd-default"));
+    if !plan.ok {
+        line(lit(label), str_cat(lit("err:"), plan.error));
+        return;
+    };
+    if plan.result_kind == 1 {
+        line(lit(label), lit("already_exists"));
+        return;
+    };
+    sc_apply_put(store, &plan.session);
+    line(lit(label), str_cat(lit("imported:"), parsed.session_id));
+}
+
+fn run_import_info_line(
+    label: string, msg_store: &ScMsgStore, store: &ScStore,
+    session_id: string, project: string, directory: string
+) {
+    let index: i64 = sc_store_index(store, lit(session_id));
+    if index < 0 {
+        line(lit(label), lit("missing"));
+        return;
+    };
+    let entry: ScEntry = ScEntry {
+        session: sc_clone_session(&store.sessions[index]),
+        project_id: lit(project), directory: lit(directory) };
+    let info: JsonT = sc_info_json(msg_store, &entry);
+    line(lit(label), normalize_updated(sc_jsont_to_string(&info)));
+}
+
+fn run_import_part(msg_store: &ScMsgStore) {
+    let store: ScStore = ScStore { sessions: Vec::new() };
+    let parent: ScSession = sc_session_new(lit("ses_parent"));
+    parent.project_id = lit("proj_9");
+    parent.location = ScLocationRef {
+        directory: lit("/imp"), workspace_id: None };
+    parent.time_created = 1700000000000;
+    parent.time_updated = 1700000000000;
+    store.sessions.push(parent);
+    let import_text: string =
+        "{\"info\":{\"id\":\"ses_imp\",\"parentID\":\"ses_parent\",\"projectID\":\"proj_9\",\"agent\":\"build\",\"model\":{\"id\":\"claude\",\"providerID\":\"anthropic\",\"variant\":\"high\"},\"cost\":2.5,\"tokens\":{\"input\":10.9,\"output\":20,\"reasoning\":3,\"cache\":{\"read\":4,\"write\":5}},\"outcome\":\"succeeded\",\"title\":\"Imported title\",\"subpath\":\"imp/sub\",\"metadata\":{\"k\":\"v\"},\"permissions\":{\"edit\":\"deny\"},\"time\":{\"created\":1700000000000,\"updated\":1700000100000,\"busy\":1700000200000,\"idle\":1700000150000,\"viewed\":1700000120000,\"archived\":1700000300000},\"location\":{\"directory\":\"/imp/dir\",\"workspaceID\":\"ws_imp\"}},\"messages\":[{\"id\":\"msg_iu1\",\"time\":{\"created\":1700000001000},\"text\":\"imported hello\",\"type\":\"user\"},{\"id\":\"msg_ia1\",\"time\":{\"created\":1700000002000,\"completed\":1700000003000},\"type\":\"assistant\",\"agent\":\"build\",\"model\":{\"id\":\"claude\",\"providerID\":\"anthropic\"},\"content\":[{\"type\":\"text\",\"text\":\"imported answer\"}]},{\"id\":\"msg_ia2\",\"time\":{\"created\":1700000004000},\"type\":\"assistant\",\"agent\":\"build\",\"model\":{\"id\":\"claude\",\"providerID\":\"anthropic\"},\"content\":[{\"type\":\"text\",\"text\":\"unsettled\"}]}]}";
+    let decoded: Vec<ScMsgRef> = Vec::new();
+    decoded.push(decoded_user(msg_store, "msg_iu1", "imported hello"));
+    decoded.push(decoded_assistant(msg_store, "msg_ia1", "imported answer", true));
+    decoded.push(decoded_assistant(msg_store, "msg_ia2", "unsettled", false));
+    run_import_attempt("import_rich", msg_store, &store, false, "", false, "",
+        import_text, &decoded, true);
+    run_import_info_line("import_info", msg_store, &store, "ses_imp",
+        "proj_9", "/imp/dir");
+    let index: i64 = sc_store_index(&store, lit("ses_imp"));
+    let history: Vec<ScMsgRef> = sc_history(&store.sessions[index]);
+    let joined: Str = sc_message_id(msg_store, history[0]);
+    let i: i64 = 1;
+    while i < len(history) {
+        joined = cat3(joined, lit(","), sc_message_id(msg_store, history[i]));
+        i = i + 1;
+    }
+    line(lit("import_message_ids"), joined);
+    run_import_attempt("import_again", msg_store, &store, false, "", false, "",
+        import_text, &decoded, true);
+    let dup_decoded: Vec<ScMsgRef> = Vec::new();
+    dup_decoded.push(decoded_user(msg_store, "msg_dup", "one"));
+    dup_decoded.push(decoded_user(msg_store, "msg_dup", "two"));
+    run_import_attempt("import_dup", msg_store, &store, false, "", false, "",
+        "{\"info\":{\"id\":\"ses_dup\",\"projectID\":\"proj_9\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1700000000000,\"updated\":1700000000000},\"location\":{\"directory\":\"/imp/dir\"}},\"messages\":[{\"id\":\"msg_dup\",\"time\":{\"created\":1700000001000},\"text\":\"one\",\"type\":\"user\"},{\"id\":\"msg_dup\",\"time\":{\"created\":1700000002000},\"text\":\"two\",\"type\":\"user\"}]}",
+        &dup_decoded, true);
+    let owned_decoded: Vec<ScMsgRef> = Vec::new();
+    owned_decoded.push(decoded_user(msg_store, "msg_iu1", "stolen"));
+    run_import_attempt("import_owned", msg_store, &store, false, "", false, "",
+        "{\"info\":{\"id\":\"ses_other\",\"projectID\":\"proj_9\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1700000000000,\"updated\":1700000000000},\"location\":{\"directory\":\"/imp/dir\"}},\"messages\":[{\"id\":\"msg_iu1\",\"time\":{\"created\":1700000001000},\"text\":\"stolen\",\"type\":\"user\"}]}",
+        &owned_decoded, true);
+    let empty_decoded: Vec<ScMsgRef> = Vec::new();
+    run_import_attempt("import_orphan", msg_store, &store, false, "", false, "",
+        "{\"info\":{\"id\":\"ses_orphan\",\"parentID\":\"ses_missing\",\"projectID\":\"proj_9\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1700000000000,\"updated\":1700000000000},\"location\":{\"directory\":\"/imp/dir\"}},\"messages\":[]}",
+        &empty_decoded, true);
+    run_import_attempt("import_bad_json", msg_store, &store, false, "", false, "",
+        "{bad", &empty_decoded, true);
+    run_import_attempt("import_non_object", msg_store, &store, false, "", false, "",
+        "[1]", &empty_decoded, true);
+    run_import_attempt("import_no_messages", msg_store, &store, false, "", false, "",
+        "{\"info\":{\"id\":\"ses_x\"}}", &empty_decoded, true);
+    run_import_attempt("import_bad_id", msg_store, &store, false, "", false, "",
+        "{\"info\":{\"id\":\"xyz\",\"projectID\":\"p\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1,\"updated\":2},\"location\":{\"directory\":\"/d\"}},\"messages\":[]}",
+        &empty_decoded, true);
+    run_import_attempt("import_invalid_info", msg_store, &store, false, "", false, "",
+        "{\"info\":{\"id\":\"ses_x\",\"projectID\":\"p\",\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1,\"updated\":2},\"location\":{\"directory\":\"/d\"}},\"messages\":[]}",
+        &empty_decoded, true);
+    run_import_attempt("import_decode_bad", msg_store, &store, false, "", false, "",
+        "{\"info\":{\"id\":\"ses_x\",\"projectID\":\"p\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1,\"updated\":2},\"location\":{\"directory\":\"/d\"}},\"messages\":[{\"type\":\"user\"}]}",
+        &empty_decoded, false);
+    run_import_attempt("import_override", msg_store, &store,
+        true, "/override", true, "proj_override",
+        "{\"info\":{\"id\":\"ses_imp2\",\"projectID\":\"proj_9\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"outcome\":\"failed\",\"time\":{\"created\":1700000000000,\"updated\":1700000100000,\"busy\":1700000200000},\"location\":{\"directory\":\"/imp/dir\",\"workspaceID\":\"ws_imp\"}},\"messages\":[]}",
+        &empty_decoded, true);
+    run_import_info_line("import_override_info", msg_store, &store, "ses_imp2",
+        "proj_override", "/override");
+}
+
+fn main() -> i32 {
+    conv_part();
+    conv_in_part();
+    format_part();
+    let store: ScMsgStore = sc_msg_store_new();
+    rich_part(&store);
+    list_part();
+    run_import_part(&store);
+    return 0;
+}

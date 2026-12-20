@@ -1,0 +1,3550 @@
+// Session_cmd -- SLA port of lib/session_cmd.ml (opencode cli
+// session list/delete/export/import + transfer sanitize and the
+// markdown transcript share).
+//
+// Pure logic is ported in full: Message.json <-> Json.t
+// conversion, list table/JSON rendering, delete/export/import
+// decisions, settled filtering, sanitize redaction, transcript
+// formatting, import schema validation and session construction.
+//
+// Representation mappings (GAPS.md G10/G11/G14):
+//   - Message.t is carried as ScMsgRef handles (kind + index)
+//     into per-variant stores in ScMsgStore, mirroring
+//     live_overlay's MsgMessage model; a by-value 11-variant
+//     enum exceeds the SA fn-size limit. Kinds follow
+//     lib/message.ml variant order. Floats ride as u64 bits.
+//   - Json/Json.t payloads inside message/session elements
+//     (metadata, native, tool input, user attachments,
+//     permissions, revert files) are stored as JSON text with
+//     has_* presence flags and parsed at the use site; by-value
+//     recursive fields there inline deep-copy glue past the
+//     fn-size limit (G9/G31). Number text/field order round-trip.
+//   - Session.t is ScSession (messages_rev of handles; history
+//     is its reverse, the history_cache identity shortcut is
+//     unobservable). Session.info_json, which export composes,
+//     is carried here as sc_info_json over ScSession, including
+//     public-metadata cwd stripping and assistant token
+//     aggregation, exactly as lib/session.ml computes it.
+//   - Session_store is host state: callers pass a snapshot
+//     (ScStore sessions). Root listing order/limit, recursive
+//     delete order, message-owner lookup, and put are decided
+//     purely over the snapshot; backend merge/persistence and
+//     remove side effects (interrupt/notify/...) stay host.
+// Host faces, two-phase, never fabricated:
+//   - Message_json.to_json/of_json (lib/message_json.ml, no SLA
+//     crate yet): export is sc_export_prepare (info + settled /
+//     sanitized message handles) then sc_export_finish over the
+//     host-serialized message JsonT values; import decode is
+//     sc_import_parse then sc_import_parse_finish over the
+//     host-decoded handles (decode failure maps to bad_request).
+//   - Unix.localtime: format_updated/transcript take the host
+//     local offset in minutes at that instant and convert
+//     civilly here; gmtime (title fallback) is pure UTC.
+//   - Message.now_ms / Sys.getcwd defaults are injected
+//     (now_ms / cwd parameters of sc_import_into_plan).
+//   Direct host entry points trap loudly (panic 9531..9534).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../message/src/message.sla"
+@import "../../shell_result/src/shell_result.sla"
+
+fn sc_lit(s: string) -> Str { return str_from_string(s); }
+fn sc_i64_s(n: i64) -> Str { return str_from_string(format("{}", n)); }
+fn sc_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+fn sc_eol() -> Str { return sc_lit("\n"); }
+
+// format: 0 Table, 1 Json.
+fn sc_format_table() -> i64 { return 0; }
+fn sc_format_json() -> i64 { return 1; }
+
+// ---- float / integer text helpers ----
+
+// Float.is_integer: finite and integer-valued.
+fn sc_is_integer_bits(bits: u64) -> bool {
+    let exp: u64 = (bits >> 52) & 2047;
+    if exp == 2047 { return false; };
+    let f: f64 = f64_from_bits(bits);
+    let mag: f64 = if f < 0.0 { 0.0 - f } else { f };
+    if mag >= 4503599627370496.0 { return true; };
+    let n: i64 = f as i64;
+    return (n as f64) == f;
+}
+
+// Printf "%g" (sr_g6), with glibc's signed NaN.
+fn sc_g6_bits(bits: u64) -> Str {
+    let exp: u64 = (bits >> 52) & 2047;
+    let mant: u64 = bits & 4503599627370495;
+    if exp == 2047 && mant != 0 && (bits >> 63) == 1 {
+        return sc_lit("-nan");
+    };
+    return sr_g6(f64_from_bits(bits));
+}
+
+// Printf "%.0f" for integer-valued floats (the only callers
+// guard with Float.is_integer): exact decimal digits from
+// sr_g6_digits, integer part only, sign preserved (-0 -> "-0").
+fn sc_fmt0f_bits(bits: u64) -> Str {
+    let d: SrG6Digits = sr_g6_digits(f64_from_bits(bits));
+    if d.special.len > 0 { return d.special; };
+    let body: Str = sc_lit("0");
+    if d.exp10 >= 0 {
+        let want: i64 = d.exp10 + 1;
+        if (d.digits.len as i64) >= want {
+            body = str_sub(d.digits, 0, want as u64);
+        } else {
+            body = d.digits;
+            let pad: i64 = want - (d.digits.len as i64);
+            let i: i64 = 0;
+            while i < pad {
+                body = str_cat(body, sc_lit("0"));
+                i = i + 1;
+            }
+        };
+    };
+    if d.sign { return str_cat(sc_lit("-"), body); };
+    return body;
+}
+
+// OCaml int_of_float (63-bit): trunc toward zero, wrap modulo
+// 2^63; NaN or |f| >= 2^63 yields 0.
+fn sc_int_of_float_bits(bits: u64) -> i64 {
+    let f: f64 = f64_from_bits(bits);
+    let lim: f64 = 9223372036854775808.0;
+    if !(f >= (0.0 - lim) && f < lim) { return 0; };
+    let t: i64 = f as i64;
+    return (t << 1) >> 1;
+}
+
+fn sc_digit_value(b: i64, base: i64) -> i64 {
+    let v: i64 = -1;
+    if b >= 48 && b <= 57 { v = b - 48; }
+    else if b >= 97 && b <= 122 { v = b - 87; }
+    else if b >= 65 && b <= 90 { v = b - 55; };
+    if v >= base { return -1; };
+    return v;
+}
+
+// int_of_string_opt / Int64.of_string_opt shared core: sign,
+// 0x/0o/0b prefixes, '_' between digits; magnitude bounded by
+// pos_limit (positive) / neg_limit (negative magnitude).
+struct ScIntParse {
+    ok: bool,
+    neg: bool,
+    magnitude: u64,
+}
+
+fn sc_parse_int_magnitude(text: Str, pos_limit: u64, neg_limit: u64) -> ScIntParse {
+    let fail: ScIntParse = ScIntParse { ok: false, neg: false, magnitude: 0 };
+    let n: u64 = text.len;
+    if n == 0 { return fail; };
+    let i: u64 = 0;
+    let neg: bool = false;
+    if str_byte(text, 0) == 45 { neg = true; i = 1; }
+    else if str_byte(text, 0) == 43 { i = 1; };
+    if i >= n { return fail; };
+    let base: i64 = 10;
+    if i + 1 < n && str_byte(text, i) == 48 {
+        let p: i64 = str_byte(text, i + 1);
+        if p == 120 || p == 88 { base = 16; i = i + 2; }
+        else if p == 111 || p == 79 { base = 8; i = i + 2; }
+        else if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    if i >= n { return fail; };
+    let limit: u64 = pos_limit;
+    if neg { limit = neg_limit; };
+    let acc: u64 = 0;
+    let digits: i64 = 0;
+    let prev_underscore: bool = true;
+    while i < n {
+        let b: i64 = str_byte(text, i);
+        if b == 95 {
+            if prev_underscore { return fail; };
+            prev_underscore = true;
+            i = i + 1;
+        } else {
+            let d: i64 = sc_digit_value(b, base);
+            if d < 0 { return fail; };
+            if acc > (limit - (d as u64)) / (base as u64) { return fail; };
+            acc = acc * (base as u64) + (d as u64);
+            digits = digits + 1;
+            prev_underscore = false;
+            i = i + 1;
+        };
+    }
+    if digits == 0 || prev_underscore { return fail; };
+    return ScIntParse { ok: true, neg: neg, magnitude: acc };
+}
+
+fn sc_int_of_string_opt(text: Str) -> Option<i64> {
+    let p: ScIntParse = sc_parse_int_magnitude(
+        text, 4611686018427387903, 4611686018427387904);
+    if !p.ok { return None; };
+    if p.neg {
+        if p.magnitude == 4611686018427387904 {
+            return Some(0 - 4611686018427387904);
+        };
+        return Some(0 - (p.magnitude as i64));
+    }
+    return Some(p.magnitude as i64);
+}
+
+fn sc_int64_of_string_opt(text: Str) -> Option<i64> {
+    let p: ScIntParse = sc_parse_int_magnitude(
+        text, 9223372036854775807, (9223372036854775807 as u64) + 1);
+    if !p.ok { return None; };
+    if p.neg {
+        if p.magnitude == (9223372036854775807 as u64) + 1 {
+            return Some(0 - 9223372036854775807 - 1);
+        };
+        return Some(0 - (p.magnitude as i64));
+    }
+    return Some(p.magnitude as i64);
+}
+
+fn sc_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len {
+        let b: i64 = str_byte(s, lo);
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 { lo = lo + 1; }
+        else { break; };
+    }
+    let hi: u64 = s.len;
+    while hi > lo {
+        let b: i64 = str_byte(s, hi - 1);
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 { hi = hi - 1; }
+        else { break; };
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+// ---- JsonT helpers ----
+
+fn sc_field(key: string, value: &JsonT) -> Option<JsonT> {
+    return json_find(sc_lit(key), value);
+}
+
+fn sc_string_field(value: &JsonT, name: string) -> Option<Str> {
+    return match sc_field(name, value) {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+}
+
+fn sc_f(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: sc_lit(key), value: value };
+}
+
+fn sc_js(s: string) -> JsonT { return JsonT::JString(sc_lit(s)); }
+fn sc_jstr(s: Str) -> JsonT { return JsonT::JString(s); }
+fn sc_int64_json(value: i64) -> JsonT { return JsonT::JNumber(sc_i64_s(value)); }
+
+// One-push helpers (GAPS.md G9: Vec push glue inlines per site).
+fn sc_push_field(fields: &Vec<JsonTField>, key: string, value: JsonT) {
+    fields.push(JsonTField { key: sc_lit(key), value: value });
+}
+
+fn sc_push_field_value(fields: &Vec<JsonTField>, field: JsonTField) {
+    fields.push(field);
+}
+
+fn sc_push_json(items: &Vec<JsonT>, value: JsonT) {
+    items.push(value);
+}
+
+fn sc_push_msg_field(fields: &Vec<JsonField>, key: Str, value: Json) {
+    fields.push(JsonField { key: key, value: value });
+}
+
+fn sc_push_msg_field_value(fields: &Vec<JsonField>, field: JsonField) {
+    fields.push(field);
+}
+
+fn sc_push_msg_json(items: &Vec<Json>, value: Json) {
+    items.push(value);
+}
+
+fn sc_clone_jsont(value: &JsonT) -> JsonT { return json_t_clone(value); }
+
+fn sc_clone_jsonts(values: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        sc_push_json(&out, json_t_clone(&values[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sc_clone_jsont_fields(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        sc_push_field_value(&out, JsonTField {
+            key: fields[i].key, value: json_t_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- Message.json <-> Json.t conversion ----
+
+fn sc_json_of_message_json(value: &Json) -> JsonT {
+    return match value {
+        Json::Null => { JsonT::JNull },
+        Json::Bool(b) => { JsonT::JBool(b) },
+        Json::Int(n) => { JsonT::JNumber(sc_i64_s(n)) },
+        Json::Float(bits) => {
+            if sc_is_integer_bits(bits) {
+                JsonT::JNumber(sc_fmt0f_bits(bits))
+            } else {
+                JsonT::JNumber(sc_g6_bits(bits))
+            }
+        },
+        Json::Text(s) => { JsonT::JString(s) },
+        Json::Arr(items) => {
+            let out: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                sc_push_json(&out, sc_json_of_message_json(&items[i]));
+                i = i + 1;
+            }
+            JsonT::JArray(out)
+        },
+        Json::Obj(fields) => {
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                sc_push_field_value(&out, JsonTField {
+                    key: fields[i].key,
+                    value: sc_json_of_message_json(&fields[i].value) });
+                i = i + 1;
+            }
+            JsonT::JObject(out)
+        }
+    };
+}
+
+struct ScMsgJsonOut {
+    // ok=false mirrors float_of_string raising Failure on a
+    // Number text that is neither an int nor a float literal.
+    ok: bool,
+    value: Json,
+    error: Str,
+}
+
+fn sc_msg_json_ok(value: Json) -> ScMsgJsonOut {
+    return ScMsgJsonOut { ok: true, value: value, error: sc_lit("") };
+}
+
+fn sc_msg_json_fail() -> ScMsgJsonOut {
+    return ScMsgJsonOut {
+        ok: false, value: Json::Null, error: sc_lit("float_of_string") };
+}
+
+// float_of_string over Number text: jsone_parse_number_bits
+// covers JSON number syntax but drops the sign of a zero
+// result and rejects the inf/nan spellings float_of_string
+// accepts; both are restored here.
+fn sc_float_of_string_bits(raw: Str) -> Option<u64> {
+    let lower: Str = sc_lower_ascii(raw);
+    if str_equal(lower, sc_lit("inf"))
+        || str_equal(lower, sc_lit("+inf"))
+        || str_equal(lower, sc_lit("infinity"))
+        || str_equal(lower, sc_lit("+infinity")) {
+        return Some(9218868437227405312);
+    };
+    if str_equal(lower, sc_lit("-inf"))
+        || str_equal(lower, sc_lit("-infinity")) {
+        return Some(18442240474082181120);
+    };
+    if str_equal(lower, sc_lit("nan"))
+        || str_equal(lower, sc_lit("+nan")) {
+        return Some(9221120237041090560);
+    };
+    if str_equal(lower, sc_lit("-nan")) {
+        return Some(18444492273895866368);
+    };
+    return match jsone_parse_number_bits(raw) {
+        Some(bits) => {
+            if bits == 0 && raw.len > 0 && str_byte(raw, 0) == 45 {
+                Some(9223372036854775808)
+            } else {
+                Some(bits)
+            }
+        },
+        None => { None }
+    };
+}
+
+fn sc_lower_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); }
+        else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn sc_message_json_of_number(raw: Str) -> ScMsgJsonOut {
+    match sc_int_of_string_opt(raw) {
+        Some(n) => { return sc_msg_json_ok(Json::Int(n)); },
+        None => {}
+    };
+    match sc_float_of_string_bits(raw) {
+        Some(bits) => { return sc_msg_json_ok(Json::Float(bits)); },
+        None => { return sc_msg_json_fail(); }
+    };
+}
+
+fn sc_message_json_of_array(items: &Vec<JsonT>) -> ScMsgJsonOut {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let one: ScMsgJsonOut = sc_message_json_of_json(&items[i]);
+        if !one.ok { return sc_msg_json_fail(); };
+        sc_push_msg_json(&out, one.value);
+        i = i + 1;
+    }
+    return sc_msg_json_ok(Json::Arr(out));
+}
+
+fn sc_message_json_of_object(fields: &Vec<JsonTField>) -> ScMsgJsonOut {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let one: ScMsgJsonOut = sc_message_json_of_json(&fields[i].value);
+        if !one.ok { return sc_msg_json_fail(); };
+        sc_push_msg_field(&out, fields[i].key, one.value);
+        i = i + 1;
+    }
+    return sc_msg_json_ok(Json::Obj(out));
+}
+
+fn sc_message_json_of_json(value: &JsonT) -> ScMsgJsonOut {
+    return match value {
+        JsonT::JNull => { sc_msg_json_ok(Json::Null) },
+        JsonT::JBool(b) => { sc_msg_json_ok(Json::Bool(b)) },
+        JsonT::JNumber(raw) => { sc_message_json_of_number(raw) },
+        JsonT::JString(s) => { sc_msg_json_ok(Json::Text(s)) },
+        JsonT::JArray(items) => { sc_message_json_of_array(&items) },
+        JsonT::JObject(fields) => { sc_message_json_of_object(&fields) }
+    };
+}
+
+// ---- JsonT serialization (borrow-push) ----
+// Byte-identical to json crate jsonm_to_string /
+// json_t_to_string_pretty, but writes through &Vec<u8> pushes.
+// The json crate writers thread Vec<u8> by value, which deep
+// copies the buffer per byte and exhausts the 256 MiB SA arena
+// on export-sized documents (measured: ~19 MiB per 786-byte
+// info_json serialization). json.sla itself is not modified.
+
+fn sc_write_byte(out: &Vec<u8>, b: i64) {
+    out.push(b as u8);
+}
+
+fn sc_write_str(out: &Vec<u8>, s: Str) {
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+}
+
+fn sc_write_lit(out: &Vec<u8>, s: string) {
+    sc_write_str(out, str_from_string(s));
+}
+
+fn sc_write_escaped(out: &Vec<u8>, s: Str) {
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 { out.push(92); out.push(34); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else if b == 10 { out.push(92); out.push(110); }
+        else if b == 13 { out.push(92); out.push(114); }
+        else if b == 9 { out.push(92); out.push(116); }
+        else if b == 8 { out.push(92); out.push(98); }
+        else if b == 12 { out.push(92); out.push(102); }
+        else if b < 32 {
+            out.push(92);
+            out.push(117);
+            out.push(48);
+            out.push(48);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); }
+            else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); }
+            else { out.push((87 + lo) as u8); };
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+}
+
+fn sc_write_jsont(out: &Vec<u8>, value: &JsonT) {
+    match value {
+        JsonT::JNull => { sc_write_lit(out, "null"); },
+        JsonT::JBool(b) => {
+            if b { sc_write_lit(out, "true"); }
+            else { sc_write_lit(out, "false"); };
+        },
+        JsonT::JNumber(raw) => { sc_write_str(out, raw); },
+        JsonT::JString(text) => { sc_write_escaped(out, text); },
+        JsonT::JArray(items) => {
+            out.push(91);
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out.push(44); };
+                sc_write_jsont(out, &items[i]);
+                i = i + 1;
+            }
+            out.push(93);
+        },
+        JsonT::JObject(fields) => {
+            out.push(123);
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out.push(44); };
+                sc_write_escaped(out, fields[i].key);
+                out.push(58);
+                sc_write_jsont(out, &fields[i].value);
+                i = i + 1;
+            }
+            out.push(125);
+        }
+    };
+}
+
+fn sc_jsont_to_string(value: &JsonT) -> Str {
+    let out: Vec<u8> = Vec::new();
+    sc_write_jsont(&out, value);
+    return str_from_vec(out);
+}
+
+fn sc_write_spaces(out: &Vec<u8>, n: i64) {
+    let i: i64 = 0;
+    while i < n {
+        out.push(32);
+        i = i + 1;
+    }
+}
+
+fn sc_write_jsont_pretty(out: &Vec<u8>, indent: i64, value: &JsonT) {
+    match value {
+        JsonT::JArray(items) => {
+            if len(items) == 0 {
+                sc_write_lit(out, "[]");
+            } else {
+                sc_write_lit(out, "[\n");
+                let i: i64 = 0;
+                while i < len(items) {
+                    sc_write_spaces(out, indent + 2);
+                    sc_write_jsont_pretty(out, indent + 2, &items[i]);
+                    if i < len(items) - 1 { out.push(44); };
+                    out.push(10);
+                    i = i + 1;
+                }
+                sc_write_spaces(out, indent);
+                out.push(93);
+            };
+        },
+        JsonT::JObject(fields) => {
+            if len(fields) == 0 {
+                sc_write_lit(out, "{}");
+            } else {
+                sc_write_lit(out, "{\n");
+                let i: i64 = 0;
+                while i < len(fields) {
+                    sc_write_spaces(out, indent + 2);
+                    sc_write_escaped(out, fields[i].key);
+                    sc_write_lit(out, ": ");
+                    sc_write_jsont_pretty(out, indent + 2, &fields[i].value);
+                    if i < len(fields) - 1 { out.push(44); };
+                    out.push(10);
+                    i = i + 1;
+                }
+                sc_write_spaces(out, indent);
+                out.push(125);
+            };
+        },
+        _ => { sc_write_jsont(out, value); }
+    };
+}
+
+fn sc_jsont_pretty(value: &JsonT) -> Str {
+    let out: Vec<u8> = Vec::new();
+    sc_write_jsont_pretty(&out, 0, value);
+    return str_from_vec(out);
+}
+
+// ---- JSON text storage helpers ----
+
+fn sc_msg_fields_text(fields: &Vec<JsonField>) -> Str {
+    let value: Json = Json::Obj(sc_clone_msg_fields(fields));
+    let converted: JsonT = sc_json_of_message_json(&value);
+    return sc_jsont_to_string(&converted);
+}
+
+fn sc_parse_msg_fields(text: Str) -> Vec<JsonField> {
+    let empty: Vec<JsonField> = Vec::new();
+    return match jsonm_parse(text) {
+        Some(value) => {
+            let decoded: ScMsgJsonOut = sc_message_json_of_json(&value);
+            if !decoded.ok { return empty; };
+            match decoded.value {
+                Json::Obj(fields) => { fields },
+                _ => { empty }
+            }
+        },
+        None => { empty }
+    };
+}
+
+fn sc_msg_jsons_text(items: &Vec<Json>) -> Str {
+    let value: Json = Json::Arr(sc_clone_msg_jsons(items));
+    let converted: JsonT = sc_json_of_message_json(&value);
+    return sc_jsont_to_string(&converted);
+}
+
+fn sc_parse_msg_jsons(text: Str) -> Vec<Json> {
+    let empty: Vec<Json> = Vec::new();
+    return match jsonm_parse(text) {
+        Some(value) => {
+            let decoded: ScMsgJsonOut = sc_message_json_of_json(&value);
+            if !decoded.ok { return empty; };
+            match decoded.value {
+                Json::Arr(items) => { items },
+                _ => { empty }
+            }
+        },
+        None => { empty }
+    };
+}
+
+fn sc_clone_msg_jsons(items: &Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        sc_push_msg_json(&out, sc_clone_msg_json(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sc_parse_jsont_or_null(text: Str) -> JsonT {
+    return match jsonm_parse(text) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn sc_pretty_text(text: Str) -> Str {
+    let value: JsonT = sc_parse_jsont_or_null(text);
+    return sc_jsont_pretty(&value);
+}
+
+fn sc_jsont_fields_text(fields: &Vec<JsonTField>) -> Str {
+    let value: JsonT = JsonT::JObject(sc_clone_jsont_fields(fields));
+    return sc_jsont_to_string(&value);
+}
+
+fn sc_parse_jsont_fields(text: Str) -> Vec<JsonTField> {
+    let empty: Vec<JsonTField> = Vec::new();
+    return match jsonm_parse(text) {
+        Some(value) => {
+            match value {
+                JsonT::JObject(fields) => { fields },
+                _ => { empty }
+            }
+        },
+        None => { empty }
+    };
+}
+
+fn sc_jsonts_text(items: &Vec<JsonT>) -> Str {
+    let value: JsonT = JsonT::JArray(sc_clone_jsonts(items));
+    return sc_jsont_to_string(&value);
+}
+
+fn sc_parse_jsonts(text: Str) -> Vec<JsonT> {
+    let empty: Vec<JsonT> = Vec::new();
+    return match jsonm_parse(text) {
+        Some(value) => {
+            match value {
+                JsonT::JArray(items) => { items },
+                _ => { empty }
+            }
+        },
+        None => { empty }
+    };
+}
+
+// ---- Message.t / Session.t carried model ----
+
+struct ScModelRef {
+    id: Str,
+    provider_id: Str,
+    variant: Option<Str>,
+}
+
+struct ScError {
+    type_: Str,
+    message: Str,
+    status: Option<i64>,
+    retry_after_ms: Option<i64>,
+}
+
+// Message.tokens: float fields as u64 bit patterns.
+struct ScTokensF {
+    input: u64,
+    output: u64,
+    reasoning: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+// Session.tokens: int fields.
+struct ScTokens {
+    input: i64,
+    output: i64,
+    reasoning: i64,
+    cache_read: i64,
+    cache_write: i64,
+}
+
+fn sc_zero_tokens() -> ScTokens {
+    return ScTokens {
+        input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 };
+}
+
+struct ScToolContent {
+    is_file: bool,
+    text: Str,
+    uri: Str,
+    mime: Str,
+    name: Option<Str>,
+}
+
+fn sc_tool_text(text: Str) -> ScToolContent {
+    return ScToolContent {
+        is_file: false, text: text, uri: sc_lit(""), mime: sc_lit(""),
+        name: None };
+}
+
+fn sc_tool_file(uri: Str, mime: Str, name: Option<Str>) -> ScToolContent {
+    return ScToolContent {
+        is_file: true, text: sc_lit(""), uri: uri, mime: mime, name: name };
+}
+
+struct ScRunning {
+    input_text: Str,
+    metadata_text: Str,
+    has_data: bool,
+    data_text: Str,
+}
+
+struct ScCompleted {
+    input_text: Str,
+    content: Vec<ScToolContent>,
+    has_metadata: bool,
+    metadata_text: Str,
+}
+
+struct ScToolError {
+    input_text: Str,
+    error: ScError,
+    has_content: bool,
+    content: Vec<ScToolContent>,
+    has_metadata: bool,
+    metadata_text: Str,
+}
+
+// Tool state handle: kind 0 Streaming (streamings store of input
+// strings), 1 Running, 2 Completed, 3 Error.
+struct ScToolStateRef {
+    kind: i64,
+    index: i64,
+}
+
+// Text and reasoning parts share one store Vec (kind separates);
+// reasoning uses the time fields, text leaves them None.
+struct ScTextPart {
+    text: Str,
+    has_native: bool,
+    native_text: Str,
+    time_created: Option<i64>,
+    time_completed: Option<i64>,
+}
+
+
+struct ScCompactionPart {
+    provider: Str,
+    id: Option<Str>,
+    encrypted: Option<Str>,
+    text: Option<Str>,
+}
+
+struct ScToolPart {
+    id: Str,
+    name: Str,
+    executed: Option<bool>,
+    has_native: bool,
+    native_text: Str,
+    state: ScToolStateRef,
+    time_created: i64,
+    time_ran: Option<i64>,
+    time_completed: Option<i64>,
+}
+
+// Content handle: kind 0 Text, 1 Reasoning, 2 Compaction_part,
+// 3 Tool.
+struct ScContentRef {
+    kind: i64,
+    index: i64,
+}
+
+struct ScBase {
+    id: Str,
+    has_metadata: bool,
+    metadata_text: Str,
+    time_created: i64,
+}
+
+struct ScSnapshot {
+    start: Option<Str>,
+    end_: Option<Str>,
+    files: Option<Vec<Str>>,
+}
+
+struct ScRetry {
+    attempt: i64,
+    at: i64,
+    error: ScError,
+}
+
+struct ScUser {
+    base: ScBase,
+    text: Str,
+    has_files: bool,
+    files_text: Str,
+    has_agents: bool,
+    agents_text: Str,
+    has_skills: bool,
+    skills_text: Str,
+}
+
+struct ScAssistant {
+    base: ScBase,
+    agent: Str,
+    model: ScModelRef,
+    credential_id: Option<Str>,
+    content: Vec<ScContentRef>,
+    snapshot: Option<ScSnapshot>,
+    finish: Option<Str>,
+    raw_finish: Option<Str>,
+    has_native: bool,
+    native_text: Str,
+    cost: Option<u64>,
+    tokens: Option<ScTokensF>,
+    error: Option<ScError>,
+    retry: Option<ScRetry>,
+    first_token_time: Option<i64>,
+    time_streamed: Option<i64>,
+    time_completed: Option<i64>,
+}
+
+struct ScSystem {
+    base: ScBase,
+    text: Str,
+    description: Option<Str>,
+}
+
+
+struct ScAgentSelected {
+    base: ScBase,
+    agent: Str,
+    previous: Option<Str>,
+}
+
+struct ScModelSelected {
+    base: ScBase,
+    model: ScModelRef,
+    previous: Option<ScModelRef>,
+}
+
+struct ScIdle {
+    base: ScBase,
+    outcome: Str,
+    error: Option<ScError>,
+}
+
+struct ScCompactionCompleted {
+    model: Option<ScModelRef>,
+    credential_id: Option<Str>,
+    has_native_messages: bool,
+    native_messages_text: Str,
+    native_extra_text: Str,
+    native_extra_count: i64,
+    summary: Str,
+    cost: Option<u64>,
+    tokens: Option<ScTokensF>,
+}
+
+struct ScCompactionFailed {
+    error: ScError,
+    cost: Option<u64>,
+    tokens: Option<ScTokensF>,
+}
+
+// status_kind: 0 running (summary), 1 completed, 2 failed.
+struct ScCompaction {
+    base: ScBase,
+    reason: Str,
+    status_kind: i64,
+    summary: Str,
+    completed: ScCompactionCompleted,
+    failed: ScCompactionFailed,
+}
+
+struct ScLocationRef {
+    directory: Str,
+    workspace_id: Option<Str>,
+}
+
+struct ScPrevLocation {
+    location: ScLocationRef,
+    project_id: Option<Str>,
+    subpath: Option<Str>,
+}
+
+struct ScLocationSwitched {
+    base: ScBase,
+    location: ScLocationRef,
+    project_id: Option<Str>,
+    subpath: Option<Str>,
+    previous: Option<ScPrevLocation>,
+}
+
+struct ScSkill {
+    base: ScBase,
+    skill: Str,
+    name: Str,
+    text: Str,
+}
+
+struct ScShellOutput {
+    output: Str,
+    cursor: i64,
+    size: i64,
+    truncated: bool,
+}
+
+struct ScShell {
+    base: ScBase,
+    shell_id: Str,
+    command: Str,
+    status: Str,
+    exit: Option<u64>,
+    output: Option<ScShellOutput>,
+    time_completed: Option<i64>,
+}
+
+// Message handle: kind follows lib/message.ml variant order
+// (0 User, 1 Assistant, 2 System, 3 Synthetic, 4 AgentSelected,
+// 5 ModelSelected, 6 Idle, 7 Compaction, 8 LocationSwitched,
+// 9 Skill, 10 Shell).
+struct ScMsgRef {
+    kind: i64,
+    index: i64,
+}
+
+struct ScMsgStoresA {
+    users: Vec<ScUser>,
+    assistants: Vec<ScAssistant>,
+    systems: Vec<ScSystem>,
+    agent_selecteds: Vec<ScAgentSelected>,
+    model_selecteds: Vec<ScModelSelected>,
+    idles: Vec<ScIdle>,
+}
+
+struct ScMsgStoresB {
+    compactions: Vec<ScCompaction>,
+    location_switcheds: Vec<ScLocationSwitched>,
+    skills: Vec<ScSkill>,
+    shells: Vec<ScShell>,
+}
+
+struct ScPartStoresA {
+    texts: Vec<ScTextPart>,
+    compaction_parts: Vec<ScCompactionPart>,
+    tools: Vec<ScToolPart>,
+}
+
+struct ScPartStoresB {
+    streamings: Vec<Str>,
+    runnings: Vec<ScRunning>,
+    completeds: Vec<ScCompleted>,
+    tool_errors: Vec<ScToolError>,
+}
+
+struct ScMsgStore {
+    a: ScMsgStoresA,
+    b: ScMsgStoresB,
+    parts: ScPartStoresA,
+    states: ScPartStoresB,
+}
+
+fn sc_msg_stores_a_new() -> ScMsgStoresA {
+    return ScMsgStoresA {
+        users: Vec::new(), assistants: Vec::new(), systems: Vec::new(),
+        agent_selecteds: Vec::new(),
+        model_selecteds: Vec::new(), idles: Vec::new(),
+    };
+}
+
+fn sc_msg_stores_b_new() -> ScMsgStoresB {
+    return ScMsgStoresB {
+        compactions: Vec::new(), location_switcheds: Vec::new(),
+        skills: Vec::new(), shells: Vec::new(),
+    };
+}
+
+fn sc_part_stores_a_new() -> ScPartStoresA {
+    return ScPartStoresA {
+        texts: Vec::new(),
+        compaction_parts: Vec::new(), tools: Vec::new(),
+    };
+}
+
+fn sc_part_stores_b_new() -> ScPartStoresB {
+    return ScPartStoresB {
+        streamings: Vec::new(), runnings: Vec::new(),
+        completeds: Vec::new(), tool_errors: Vec::new(),
+    };
+}
+
+fn sc_msg_store_new() -> ScMsgStore {
+    return ScMsgStore {
+        a: sc_msg_stores_a_new(),
+        b: sc_msg_stores_b_new(),
+        parts: sc_part_stores_a_new(),
+        states: sc_part_stores_b_new(),
+    };
+}
+
+struct ScFork {
+    session_id: Str,
+    boundary_type: Str,
+    boundary_message_id: Str,
+}
+
+struct ScRevert {
+    message_id: Str,
+    has_part: bool,
+    part_id: Str,
+    has_snapshot: bool,
+    snapshot: Str,
+    has_files: bool,
+    files_text: Str,
+}
+
+struct ScSession {
+    id: Str,
+    has_parent: bool,
+    parent_id: Str,
+    has_fork: bool,
+    fork: ScFork,
+    project_id: Str,
+    has_agent: bool,
+    agent: Str,
+    has_model: bool,
+    model: ScModelRef,
+    cost_bits: u64,
+    tokens: ScTokens,
+    has_outcome: bool,
+    outcome: Str,
+    has_title: bool,
+    title: Str,
+    location: ScLocationRef,
+    has_subpath: bool,
+    subpath: Str,
+    has_metadata: bool,
+    metadata_text: Str,
+    has_permissions: bool,
+    permissions_text: Str,
+    has_revert: bool,
+    revert: ScRevert,
+    time_created: i64,
+    time_updated: i64,
+    has_busy: bool,
+    time_busy: i64,
+    has_idle: bool,
+    time_idle: i64,
+    has_viewed: bool,
+    time_viewed: i64,
+    has_archived: bool,
+    time_archived: i64,
+    messages_rev: Vec<ScMsgRef>,
+}
+
+struct ScEntry {
+    session: ScSession,
+    project_id: Str,
+    directory: Str,
+}
+
+struct ScStore {
+    sessions: Vec<ScSession>,
+}
+
+fn sc_empty_model() -> ScModelRef {
+    return ScModelRef { id: sc_lit(""), provider_id: sc_lit(""), variant: None };
+}
+
+fn sc_empty_error() -> ScError {
+    return ScError {
+        type_: sc_lit(""), message: sc_lit(""), status: None,
+        retry_after_ms: None };
+}
+
+fn sc_empty_fork() -> ScFork {
+    return ScFork {
+        session_id: sc_lit(""), boundary_type: sc_lit(""),
+        boundary_message_id: sc_lit("") };
+}
+
+fn sc_empty_revert() -> ScRevert {
+    return ScRevert {
+        message_id: sc_lit(""), has_part: false, part_id: sc_lit(""),
+        has_snapshot: false, snapshot: sc_lit(""),
+        has_files: false, files_text: sc_lit("[]") };
+}
+
+fn sc_session_new(id: Str) -> ScSession {
+    return ScSession {
+        id: id, has_parent: false, parent_id: sc_lit(""),
+        has_fork: false, fork: sc_empty_fork(),
+        project_id: sc_lit("global"),
+        has_agent: false, agent: sc_lit(""),
+        has_model: false, model: sc_empty_model(),
+        cost_bits: 0, tokens: sc_zero_tokens(),
+        has_outcome: false, outcome: sc_lit(""),
+        has_title: false, title: sc_lit(""),
+        location: ScLocationRef { directory: sc_lit(""), workspace_id: None },
+        has_subpath: false, subpath: sc_lit(""),
+        has_metadata: false, metadata_text: sc_lit("{}"),
+        has_permissions: false, permissions_text: sc_lit("null"),
+        has_revert: false, revert: sc_empty_revert(),
+        time_created: 0, time_updated: 0,
+        has_busy: false, time_busy: 0,
+        has_idle: false, time_idle: 0,
+        has_viewed: false, time_viewed: 0,
+        has_archived: false, time_archived: 0,
+        messages_rev: Vec::new(),
+    };
+}
+
+fn sc_history(session: &ScSession) -> Vec<ScMsgRef> {
+    let out: Vec<ScMsgRef> = Vec::new();
+    let i: i64 = len(session.messages_rev) - 1;
+    while i >= 0 {
+        out.push(ScMsgRef {
+            kind: session.messages_rev[i].kind,
+            index: session.messages_rev[i].index });
+        i = i - 1;
+    }
+    return out;
+}
+
+// ---- borrow clone helpers (sanitize clones before mutating) ----
+
+fn sc_clone_msg_json(value: &Json) -> Json {
+    return match value {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(n) => { Json::Int(n) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(s) => { Json::Text(s) },
+        Json::Arr(items) => {
+            let out: Vec<Json> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                sc_push_msg_json(&out, sc_clone_msg_json(&items[i]));
+                i = i + 1;
+            }
+            Json::Arr(out)
+        },
+        Json::Obj(fields) => { Json::Obj(sc_clone_msg_fields(&fields)) }
+    };
+}
+
+fn sc_clone_msg_fields(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        sc_push_msg_field(&out, fields[i].key, sc_clone_msg_json(&fields[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sc_clone_opt_fields(v: &Option<Vec<JsonField>>) -> Option<Vec<JsonField>> {
+    return match v {
+        Some(f) => { Some(sc_clone_msg_fields(&f)) },
+        None => { None }
+    };
+}
+
+fn sc_clone_opt_jsons(v: &Option<Vec<Json>>) -> Option<Vec<Json>> {
+    return match v {
+        Some(items) => {
+            let out: Vec<Json> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                sc_push_msg_json(&out, sc_clone_msg_json(&items[i]));
+                i = i + 1;
+            }
+            Some(out)
+        },
+        None => { None }
+    };
+}
+
+fn sc_clone_opt_str(v: &Option<Str>) -> Option<Str> {
+    return match v {
+        Some(s) => { Some(s) },
+        None => { None }
+    };
+}
+
+fn sc_clone_opt_i64(v: &Option<i64>) -> Option<i64> {
+    return match v {
+        Some(n) => { Some(n) },
+        None => { None }
+    };
+}
+
+fn sc_clone_opt_bool(v: &Option<bool>) -> Option<bool> {
+    return match v {
+        Some(b) => { Some(b) },
+        None => { None }
+    };
+}
+
+fn sc_clone_opt_bits(v: &Option<u64>) -> Option<u64> {
+    return match v {
+        Some(b) => { Some(b) },
+        None => { None }
+    };
+}
+
+fn sc_clone_model(m: &ScModelRef) -> ScModelRef {
+    return ScModelRef {
+        id: m.id, provider_id: m.provider_id,
+        variant: sc_clone_opt_str(&m.variant) };
+}
+
+fn sc_clone_opt_model(v: &Option<ScModelRef>) -> Option<ScModelRef> {
+    return match v {
+        Some(m) => { Some(sc_clone_model(&m)) },
+        None => { None }
+    };
+}
+
+fn sc_clone_error(e: &ScError) -> ScError {
+    return ScError {
+        type_: e.type_, message: e.message,
+        status: sc_clone_opt_i64(&e.status),
+        retry_after_ms: sc_clone_opt_i64(&e.retry_after_ms) };
+}
+
+fn sc_clone_opt_error(v: &Option<ScError>) -> Option<ScError> {
+    return match v {
+        Some(e) => { Some(sc_clone_error(&e)) },
+        None => { None }
+    };
+}
+
+fn sc_clone_tokens_f(t: &ScTokensF) -> ScTokensF {
+    return ScTokensF {
+        input: t.input, output: t.output, reasoning: t.reasoning,
+        cache_read: t.cache_read, cache_write: t.cache_write };
+}
+
+fn sc_clone_opt_tokens_f(v: &Option<ScTokensF>) -> Option<ScTokensF> {
+    return match v {
+        Some(t) => { Some(sc_clone_tokens_f(&t)) },
+        None => { None }
+    };
+}
+
+fn sc_clone_base(b: &ScBase) -> ScBase {
+    return ScBase {
+        id: b.id, has_metadata: b.has_metadata,
+        metadata_text: b.metadata_text, time_created: b.time_created };
+}
+
+fn sc_clone_tool_content(c: &ScToolContent) -> ScToolContent {
+    return ScToolContent {
+        is_file: c.is_file, text: c.text, uri: c.uri, mime: c.mime,
+        name: sc_clone_opt_str(&c.name) };
+}
+
+fn sc_clone_tool_contents(v: &Vec<ScToolContent>) -> Vec<ScToolContent> {
+    let out: Vec<ScToolContent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(sc_clone_tool_content(&v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sc_clone_opt_tool_contents(
+    v: &Option<Vec<ScToolContent>>
+) -> Option<Vec<ScToolContent>> {
+    return match v {
+        Some(cs) => { Some(sc_clone_tool_contents(&cs)) },
+        None => { None }
+    };
+}
+
+fn sc_clone_snapshot(v: &Option<ScSnapshot>) -> Option<ScSnapshot> {
+    return match v {
+        Some(sn) => {
+            Some(ScSnapshot {
+                start: sc_clone_opt_str(&sn.start),
+                end_: sc_clone_opt_str(&sn.end_),
+                files: match sn.files {
+                    Some(fs) => {
+                        let out: Vec<Str> = Vec::new();
+                        let i: i64 = 0;
+                        while i < len(fs) {
+                            out.push(fs[i]);
+                            i = i + 1;
+                        }
+                        Some(out)
+                    },
+                    None => { None }
+                },
+            })
+        },
+        None => { None }
+    };
+}
+
+fn sc_clone_retry(v: &Option<ScRetry>) -> Option<ScRetry> {
+    return match v {
+        Some(r) => {
+            Some(ScRetry {
+                attempt: r.attempt, at: r.at, error: sc_clone_error(&r.error) })
+        },
+        None => { None }
+    };
+}
+
+fn sc_clone_location(v: &ScLocationRef) -> ScLocationRef {
+    return ScLocationRef {
+        directory: v.directory,
+        workspace_id: sc_clone_opt_str(&v.workspace_id) };
+}
+
+fn sc_clone_prev_location(v: &Option<ScPrevLocation>) -> Option<ScPrevLocation> {
+    return match v {
+        Some(p) => {
+            Some(ScPrevLocation {
+                location: sc_clone_location(&p.location),
+                project_id: sc_clone_opt_str(&p.project_id),
+                subpath: sc_clone_opt_str(&p.subpath) })
+        },
+        None => { None }
+    };
+}
+
+fn sc_clone_shell_output(v: &Option<ScShellOutput>) -> Option<ScShellOutput> {
+    return match v {
+        Some(o) => {
+            Some(ScShellOutput {
+                output: o.output, cursor: o.cursor, size: o.size,
+                truncated: o.truncated })
+        },
+        None => { None }
+    };
+}
+
+fn sc_clone_content_refs(v: &Vec<ScContentRef>) -> Vec<ScContentRef> {
+    let out: Vec<ScContentRef> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(ScContentRef { kind: v[i].kind, index: v[i].index });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sc_message_id(store: &ScMsgStore, msg: ScMsgRef) -> Str {
+    if msg.kind == 0 { return store.a.users[msg.index].base.id; };
+    if msg.kind == 1 { return store.a.assistants[msg.index].base.id; };
+    if msg.kind == 2 { return store.a.systems[msg.index].base.id; };
+    if msg.kind == 3 { return store.a.systems[msg.index].base.id; };
+    if msg.kind == 4 { return store.a.agent_selecteds[msg.index].base.id; };
+    if msg.kind == 5 { return store.a.model_selecteds[msg.index].base.id; };
+    if msg.kind == 6 { return store.a.idles[msg.index].base.id; };
+    if msg.kind == 7 { return store.b.compactions[msg.index].base.id; };
+    if msg.kind == 8 { return store.b.location_switcheds[msg.index].base.id; };
+    if msg.kind == 9 { return store.b.skills[msg.index].base.id; };
+    return store.b.shells[msg.index].base.id;
+}
+
+fn sc_message_type_name(kind: i64) -> Str {
+    if kind == 0 { return sc_lit("user"); };
+    if kind == 1 { return sc_lit("assistant"); };
+    if kind == 2 { return sc_lit("system"); };
+    if kind == 3 { return sc_lit("synthetic"); };
+    if kind == 4 { return sc_lit("agent-switched"); };
+    if kind == 5 { return sc_lit("model-switched"); };
+    if kind == 6 { return sc_lit("idle"); };
+    if kind == 7 { return sc_lit("compaction"); };
+    if kind == 8 { return sc_lit("location-switched"); };
+    if kind == 9 { return sc_lit("skill"); };
+    return sc_lit("shell");
+}
+
+// Clone one message entry into a fresh store slot (content and
+// tool-state handles are shared until sanitize replaces them;
+// parts are immutable values in the original).
+fn sc_clone_user(store: &ScMsgStore, index: i64) -> ScMsgRef {
+    store.a.users.push(ScUser {
+        base: sc_clone_base(&store.a.users[index].base),
+        text: store.a.users[index].text,
+        has_files: store.a.users[index].has_files,
+        files_text: store.a.users[index].files_text,
+        has_agents: store.a.users[index].has_agents,
+        agents_text: store.a.users[index].agents_text,
+        has_skills: store.a.users[index].has_skills,
+        skills_text: store.a.users[index].skills_text,
+    });
+    return ScMsgRef { kind: 0, index: len(store.a.users) - 1 };
+}
+
+fn sc_empty_assistant() -> ScAssistant {
+    return ScAssistant {
+        base: ScBase {
+            id: sc_lit(""), has_metadata: false,
+            metadata_text: sc_lit("{}"), time_created: 0 },
+        agent: sc_lit(""), model: sc_empty_model(), credential_id: None,
+        content: Vec::new(), snapshot: None, finish: None,
+        raw_finish: None, has_native: false, native_text: sc_lit("{}"),
+        cost: None, tokens: None,
+        error: None, retry: None, first_token_time: None,
+        time_streamed: None, time_completed: None,
+    };
+}
+
+fn sc_clone_assistant_head(store: &ScMsgStore, src: i64, dst: i64) {
+    store.a.assistants[dst].base = sc_clone_base(&store.a.assistants[src].base);
+    store.a.assistants[dst].agent = store.a.assistants[src].agent;
+    store.a.assistants[dst].model = sc_clone_model(&store.a.assistants[src].model);
+    store.a.assistants[dst].credential_id =
+        sc_clone_opt_str(&store.a.assistants[src].credential_id);
+    store.a.assistants[dst].content =
+        sc_clone_content_refs(&store.a.assistants[src].content);
+    store.a.assistants[dst].snapshot =
+        sc_clone_snapshot(&store.a.assistants[src].snapshot);
+    store.a.assistants[dst].finish =
+        sc_clone_opt_str(&store.a.assistants[src].finish);
+    store.a.assistants[dst].raw_finish =
+        sc_clone_opt_str(&store.a.assistants[src].raw_finish);
+    store.a.assistants[dst].has_native = store.a.assistants[src].has_native;
+    store.a.assistants[dst].native_text = store.a.assistants[src].native_text;
+}
+
+fn sc_clone_assistant_tail(store: &ScMsgStore, src: i64, dst: i64) {
+    store.a.assistants[dst].cost = sc_clone_opt_bits(&store.a.assistants[src].cost);
+    store.a.assistants[dst].tokens =
+        sc_clone_opt_tokens_f(&store.a.assistants[src].tokens);
+    store.a.assistants[dst].error =
+        sc_clone_opt_error(&store.a.assistants[src].error);
+    store.a.assistants[dst].retry = sc_clone_retry(&store.a.assistants[src].retry);
+    store.a.assistants[dst].first_token_time =
+        sc_clone_opt_i64(&store.a.assistants[src].first_token_time);
+    store.a.assistants[dst].time_streamed =
+        sc_clone_opt_i64(&store.a.assistants[src].time_streamed);
+    store.a.assistants[dst].time_completed =
+        sc_clone_opt_i64(&store.a.assistants[src].time_completed);
+}
+
+fn sc_clone_assistant(store: &ScMsgStore, index: i64) -> ScMsgRef {
+    store.a.assistants.push(sc_empty_assistant());
+    let dst: i64 = len(store.a.assistants) - 1;
+    sc_clone_assistant_head(store, index, dst);
+    sc_clone_assistant_tail(store, index, dst);
+    return ScMsgRef { kind: 1, index: dst };
+}
+
+fn sc_clone_simple(store: &ScMsgStore, msg: ScMsgRef) -> ScMsgRef {
+    if msg.kind == 2 {
+        store.a.systems.push(ScSystem {
+            base: sc_clone_base(&store.a.systems[msg.index].base),
+            text: store.a.systems[msg.index].text,
+            description: sc_clone_opt_str(&store.a.systems[msg.index].description),
+        });
+        return ScMsgRef { kind: 2, index: len(store.a.systems) - 1 };
+    };
+    if msg.kind == 3 {
+        store.a.systems.push(ScSystem {
+            base: sc_clone_base(&store.a.systems[msg.index].base),
+            text: store.a.systems[msg.index].text,
+            description: sc_clone_opt_str(&store.a.systems[msg.index].description),
+        });
+        return ScMsgRef { kind: 3, index: len(store.a.systems) - 1 };
+    };
+    if msg.kind == 4 {
+        store.a.agent_selecteds.push(ScAgentSelected {
+            base: sc_clone_base(&store.a.agent_selecteds[msg.index].base),
+            agent: store.a.agent_selecteds[msg.index].agent,
+            previous: sc_clone_opt_str(&store.a.agent_selecteds[msg.index].previous),
+        });
+        return ScMsgRef { kind: 4, index: len(store.a.agent_selecteds) - 1 };
+    };
+    if msg.kind == 5 {
+        store.a.model_selecteds.push(ScModelSelected {
+            base: sc_clone_base(&store.a.model_selecteds[msg.index].base),
+            model: sc_clone_model(&store.a.model_selecteds[msg.index].model),
+            previous: sc_clone_opt_model(&store.a.model_selecteds[msg.index].previous),
+        });
+        return ScMsgRef { kind: 5, index: len(store.a.model_selecteds) - 1 };
+    };
+    if msg.kind == 6 {
+        store.a.idles.push(ScIdle {
+            base: sc_clone_base(&store.a.idles[msg.index].base),
+            outcome: store.a.idles[msg.index].outcome,
+            error: sc_clone_opt_error(&store.a.idles[msg.index].error),
+        });
+        return ScMsgRef { kind: 6, index: len(store.a.idles) - 1 };
+    };
+    if msg.kind == 8 {
+        store.b.location_switcheds.push(ScLocationSwitched {
+            base: sc_clone_base(&store.b.location_switcheds[msg.index].base),
+            location: sc_clone_location(&store.b.location_switcheds[msg.index].location),
+            project_id: sc_clone_opt_str(&store.b.location_switcheds[msg.index].project_id),
+            subpath: sc_clone_opt_str(&store.b.location_switcheds[msg.index].subpath),
+            previous: sc_clone_prev_location(&store.b.location_switcheds[msg.index].previous),
+        });
+        return ScMsgRef { kind: 8, index: len(store.b.location_switcheds) - 1 };
+    };
+    if msg.kind == 9 {
+        store.b.skills.push(ScSkill {
+            base: sc_clone_base(&store.b.skills[msg.index].base),
+            skill: store.b.skills[msg.index].skill,
+            name: store.b.skills[msg.index].name,
+            text: store.b.skills[msg.index].text,
+        });
+        return ScMsgRef { kind: 9, index: len(store.b.skills) - 1 };
+    };
+    store.b.shells.push(ScShell {
+        base: sc_clone_base(&store.b.shells[msg.index].base),
+        shell_id: store.b.shells[msg.index].shell_id,
+        command: store.b.shells[msg.index].command,
+        status: store.b.shells[msg.index].status,
+        exit: sc_clone_opt_bits(&store.b.shells[msg.index].exit),
+        output: sc_clone_shell_output(&store.b.shells[msg.index].output),
+        time_completed: sc_clone_opt_i64(&store.b.shells[msg.index].time_completed),
+    });
+    return ScMsgRef { kind: 10, index: len(store.b.shells) - 1 };
+}
+
+fn sc_clone_compaction(store: &ScMsgStore, index: i64) -> ScMsgRef {
+    let src: i64 = index;
+    store.b.compactions.push(ScCompaction {
+        base: sc_clone_base(&store.b.compactions[src].base),
+        reason: store.b.compactions[src].reason,
+        status_kind: store.b.compactions[src].status_kind,
+        summary: store.b.compactions[src].summary,
+        completed: ScCompactionCompleted {
+            model: sc_clone_opt_model(&store.b.compactions[src].completed.model),
+            credential_id: sc_clone_opt_str(&store.b.compactions[src].completed.credential_id),
+            has_native_messages: store.b.compactions[src].completed.has_native_messages,
+            native_messages_text: store.b.compactions[src].completed.native_messages_text,
+            native_extra_text: store.b.compactions[src].completed.native_extra_text,
+            native_extra_count: store.b.compactions[src].completed.native_extra_count,
+            summary: store.b.compactions[src].completed.summary,
+            cost: sc_clone_opt_bits(&store.b.compactions[src].completed.cost),
+            tokens: sc_clone_opt_tokens_f(&store.b.compactions[src].completed.tokens),
+        },
+        failed: ScCompactionFailed {
+            error: sc_clone_error(&store.b.compactions[src].failed.error),
+            cost: sc_clone_opt_bits(&store.b.compactions[src].failed.cost),
+            tokens: sc_clone_opt_tokens_f(&store.b.compactions[src].failed.tokens),
+        },
+    });
+    return ScMsgRef { kind: 7, index: len(store.b.compactions) - 1 };
+}
+
+fn sc_clone_message(store: &ScMsgStore, msg: ScMsgRef) -> ScMsgRef {
+    if msg.kind == 0 { return sc_clone_user(store, msg.index); };
+    if msg.kind == 1 { return sc_clone_assistant(store, msg.index); };
+    if msg.kind == 7 { return sc_clone_compaction(store, msg.index); };
+    return sc_clone_simple(store, msg);
+}
+
+// Base metadata as (has, JSON object text) on a message entry.
+struct ScOptText {
+    has: bool,
+    text: Str,
+}
+
+fn sc_set_base_metadata(store: &ScMsgStore, msg: ScMsgRef, metadata: ScOptText) {
+    if msg.kind == 0 {
+        store.a.users[msg.index].base.has_metadata = metadata.has;
+        store.a.users[msg.index].base.metadata_text = metadata.text;
+    } else if msg.kind == 1 {
+        store.a.assistants[msg.index].base.has_metadata = metadata.has;
+        store.a.assistants[msg.index].base.metadata_text = metadata.text;
+    } else if msg.kind == 2 {
+        store.a.systems[msg.index].base.has_metadata = metadata.has;
+        store.a.systems[msg.index].base.metadata_text = metadata.text;
+    } else if msg.kind == 3 {
+        store.a.systems[msg.index].base.has_metadata = metadata.has;
+        store.a.systems[msg.index].base.metadata_text = metadata.text;
+    } else if msg.kind == 4 {
+        store.a.agent_selecteds[msg.index].base.has_metadata = metadata.has;
+        store.a.agent_selecteds[msg.index].base.metadata_text = metadata.text;
+    } else if msg.kind == 5 {
+        store.a.model_selecteds[msg.index].base.has_metadata = metadata.has;
+        store.a.model_selecteds[msg.index].base.metadata_text = metadata.text;
+    } else if msg.kind == 6 {
+        store.a.idles[msg.index].base.has_metadata = metadata.has;
+        store.a.idles[msg.index].base.metadata_text = metadata.text;
+    } else if msg.kind == 7 {
+        store.b.compactions[msg.index].base.has_metadata = metadata.has;
+        store.b.compactions[msg.index].base.metadata_text = metadata.text;
+    } else if msg.kind == 8 {
+        store.b.location_switcheds[msg.index].base.has_metadata = metadata.has;
+        store.b.location_switcheds[msg.index].base.metadata_text = metadata.text;
+    } else if msg.kind == 9 {
+        store.b.skills[msg.index].base.has_metadata = metadata.has;
+        store.b.skills[msg.index].base.metadata_text = metadata.text;
+    } else {
+        store.b.shells[msg.index].base.has_metadata = metadata.has;
+        store.b.shells[msg.index].base.metadata_text = metadata.text;
+    };
+}
+
+fn sc_base_metadata(store: &ScMsgStore, msg: ScMsgRef) -> ScOptText {
+    if msg.kind == 0 {
+        return ScOptText {
+            has: store.a.users[msg.index].base.has_metadata,
+            text: store.a.users[msg.index].base.metadata_text };
+    };
+    if msg.kind == 1 {
+        return ScOptText {
+            has: store.a.assistants[msg.index].base.has_metadata,
+            text: store.a.assistants[msg.index].base.metadata_text };
+    };
+    if msg.kind == 2 {
+        return ScOptText {
+            has: store.a.systems[msg.index].base.has_metadata,
+            text: store.a.systems[msg.index].base.metadata_text };
+    };
+    if msg.kind == 3 {
+        return ScOptText {
+            has: store.a.systems[msg.index].base.has_metadata,
+            text: store.a.systems[msg.index].base.metadata_text };
+    };
+    if msg.kind == 4 {
+        return ScOptText {
+            has: store.a.agent_selecteds[msg.index].base.has_metadata,
+            text: store.a.agent_selecteds[msg.index].base.metadata_text };
+    };
+    if msg.kind == 5 {
+        return ScOptText {
+            has: store.a.model_selecteds[msg.index].base.has_metadata,
+            text: store.a.model_selecteds[msg.index].base.metadata_text };
+    };
+    if msg.kind == 6 {
+        return ScOptText {
+            has: store.a.idles[msg.index].base.has_metadata,
+            text: store.a.idles[msg.index].base.metadata_text };
+    };
+    if msg.kind == 7 {
+        return ScOptText {
+            has: store.b.compactions[msg.index].base.has_metadata,
+            text: store.b.compactions[msg.index].base.metadata_text };
+    };
+    if msg.kind == 8 {
+        return ScOptText {
+            has: store.b.location_switcheds[msg.index].base.has_metadata,
+            text: store.b.location_switcheds[msg.index].base.metadata_text };
+    };
+    if msg.kind == 9 {
+        return ScOptText {
+            has: store.b.skills[msg.index].base.has_metadata,
+            text: store.b.skills[msg.index].base.metadata_text };
+    };
+    return ScOptText {
+        has: store.b.shells[msg.index].base.has_metadata,
+        text: store.b.shells[msg.index].base.metadata_text };
+}
+
+// ---- civil time (Unix.gmtime pure; localtime offset injected) ----
+
+fn sc_floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b;
+    if a % b != 0 && ((a < 0) != (b < 0)) { q = q - 1; };
+    return q;
+}
+
+struct ScCivil {
+    year: i64,
+    mon: i64,
+    mday: i64,
+    hour: i64,
+    min: i64,
+    sec: i64,
+}
+
+// Broken-down time of ms since epoch shifted by offset_min
+// minutes (0 = gmtime; host local offset = localtime).
+fn sc_civil_from_ms(ms: i64, offset_min: i64) -> ScCivil {
+    let shifted: i64 = ms + offset_min * 60000;
+    let secs: i64 = sc_floor_div(shifted, 1000);
+    let days: i64 = sc_floor_div(secs, 86400);
+    let day_secs: i64 = secs - days * 86400;
+    // civil_from_days (Howard Hinnant's algorithm).
+    let z: i64 = days + 719468;
+    let era: i64 = sc_floor_div(z, 146097);
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    let m: i64 = mp + 3;
+    if mp >= 10 { m = mp - 9; };
+    let year: i64 = y;
+    if m <= 2 { year = y + 1; };
+    return ScCivil {
+        year: year, mon: m, mday: d,
+        hour: day_secs / 3600, min: (day_secs % 3600) / 60,
+        sec: day_secs % 60,
+    };
+}
+
+fn sc_pad2(n: i64) -> Str {
+    if n >= 0 && n < 10 { return str_cat(sc_lit("0"), sc_i64_s(n)); };
+    return sc_i64_s(n);
+}
+
+fn sc_pad(n: i64, width: i64) -> Str {
+    let neg: bool = n < 0;
+    let digits: Str = sc_i64_s(if neg { 0 - n } else { n });
+    let out: Str = digits;
+    let i: i64 = digits.len as i64;
+    if neg { i = i + 1; };
+    while i < width {
+        out = str_cat(sc_lit("0"), out);
+        i = i + 1;
+    }
+    if neg { return str_cat(sc_lit("-"), out); };
+    return out;
+}
+
+// new Date(ms).toLocaleString() in the default en-US locale,
+// with the host local offset injected (see file header).
+fn sc_format_updated(ms: i64, offset_min: i64) -> Str {
+    let tm: ScCivil = sc_civil_from_ms(ms, offset_min);
+    let hour12: i64 = tm.hour % 12;
+    if hour12 == 0 { hour12 = 12; };
+    let ampm: Str = sc_lit("AM");
+    if tm.hour >= 12 { ampm = sc_lit("PM"); };
+    let out: Str = sc_i64_s(tm.mon);
+    out = sc_cat3(out, sc_lit("/"), sc_i64_s(tm.mday));
+    out = sc_cat3(out, sc_lit("/"), sc_i64_s(tm.year));
+    out = sc_cat3(out, sc_lit(", "), sc_i64_s(hour12));
+    out = sc_cat3(out, sc_lit(":"), sc_pad2(tm.min));
+    out = sc_cat3(out, sc_lit(":"), sc_pad2(tm.sec));
+    out = sc_cat3(out, sc_lit(" "), ampm);
+    return out;
+}
+
+fn sc_clean_title(title: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < title.len {
+        let b: i64 = str_byte(title, i);
+        if b == 13 || b == 10 || b == 9 { out.push(32); }
+        else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// ---- list ----
+
+fn sc_list_output(format: i64, entries: &Vec<ScEntry>, offset_min: i64) -> Str {
+    if format == 0 {
+        if len(entries) == 0 { return sc_lit(""); };
+        let out: Str = sc_lit("");
+        let i: i64 = 0;
+        while i < len(entries) {
+            if i > 0 { out = str_cat(out, sc_eol()); };
+            let title: Str = sc_lit("Untitled session");
+            if entries[i].session.has_title { title = entries[i].session.title; };
+            out = str_cat(out, entries[i].session.id);
+            out = sc_cat3(out, sc_lit("\t"), sc_clean_title(title));
+            out = sc_cat3(out, sc_lit("\t"),
+                sc_format_updated(entries[i].session.time_updated, offset_min));
+            i = i + 1;
+        }
+        return str_cat(out, sc_eol());
+    };
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        let title: JsonT = JsonT::JNull;
+        if entries[i].session.has_title {
+            title = sc_jstr(entries[i].session.title);
+        };
+        let fields: Vec<JsonTField> = Vec::new();
+        sc_push_field(&fields, "id", sc_jstr(entries[i].session.id));
+        sc_push_field(&fields, "title", title);
+        sc_push_field(&fields, "updated", sc_int64_json(entries[i].session.time_updated));
+        sc_push_field(&fields, "created", sc_int64_json(entries[i].session.time_created));
+        sc_push_field(&fields, "projectId", sc_jstr(entries[i].project_id));
+        sc_push_field(&fields, "directory", sc_jstr(entries[i].directory));
+        sc_push_json(&items, JsonT::JObject(fields));
+        i = i + 1;
+    }
+    let doc: JsonT = JsonT::JArray(items);
+    return str_cat(sc_jsont_pretty(&doc), sc_eol());
+}
+
+fn sc_clone_session(session: &ScSession) -> ScSession {
+    let out: ScSession = sc_session_new(session.id);
+    out.has_parent = session.has_parent;
+    out.parent_id = session.parent_id;
+    out.has_fork = session.has_fork;
+    out.fork = ScFork {
+        session_id: session.fork.session_id,
+        boundary_type: session.fork.boundary_type,
+        boundary_message_id: session.fork.boundary_message_id };
+    out.project_id = session.project_id;
+    out.has_agent = session.has_agent;
+    out.agent = session.agent;
+    out.has_model = session.has_model;
+    out.model = sc_clone_model(&session.model);
+    out.cost_bits = session.cost_bits;
+    out.tokens = ScTokens {
+        input: session.tokens.input, output: session.tokens.output,
+        reasoning: session.tokens.reasoning,
+        cache_read: session.tokens.cache_read,
+        cache_write: session.tokens.cache_write };
+    out.has_outcome = session.has_outcome;
+    out.outcome = session.outcome;
+    out.has_title = session.has_title;
+    out.title = session.title;
+    out.location = sc_clone_location(&session.location);
+    out.has_subpath = session.has_subpath;
+    out.subpath = session.subpath;
+    out.has_metadata = session.has_metadata;
+    out.metadata_text = session.metadata_text;
+    out.has_permissions = session.has_permissions;
+    out.permissions_text = session.permissions_text;
+    out.has_revert = session.has_revert;
+    out.revert = ScRevert {
+        message_id: session.revert.message_id,
+        has_part: session.revert.has_part, part_id: session.revert.part_id,
+        has_snapshot: session.revert.has_snapshot,
+        snapshot: session.revert.snapshot,
+        has_files: session.revert.has_files,
+        files_text: session.revert.files_text };
+    out.time_created = session.time_created;
+    out.time_updated = session.time_updated;
+    out.has_busy = session.has_busy;
+    out.time_busy = session.time_busy;
+    out.has_idle = session.has_idle;
+    out.time_idle = session.time_idle;
+    out.has_viewed = session.has_viewed;
+    out.time_viewed = session.time_viewed;
+    out.has_archived = session.has_archived;
+    out.time_archived = session.time_archived;
+    let i: i64 = 0;
+    while i < len(session.messages_rev) {
+        out.messages_rev.push(ScMsgRef {
+            kind: session.messages_rev[i].kind,
+            index: session.messages_rev[i].index });
+        i = i + 1;
+    }
+    return out;
+}
+
+// Session_store.list ~parent:Root order Desc over the snapshot:
+// root sessions only, time_updated desc, id desc tie-break,
+// take limit (limit <= 0 yields []). Backend merge stays host.
+fn sc_root_sessions_sorted(store: &ScStore) -> Vec<ScSession> {
+    let sorted: Vec<ScSession> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.sessions) {
+        if !store.sessions[i].has_parent {
+            let session: ScSession = sc_clone_session(&store.sessions[i]);
+            let pos: i64 = len(sorted);
+            let j: i64 = 0;
+            let placed: bool = false;
+            while j < len(sorted) && !placed {
+                let before: bool = false;
+                if session.time_updated > sorted[j].time_updated { before = true; }
+                else if session.time_updated == sorted[j].time_updated {
+                    // String.compare id desc.
+                    let a: Str = session.id;
+                    let b: Str = sorted[j].id;
+                    let n: u64 = a.len;
+                    if b.len < n { n = b.len; };
+                    let k: u64 = 0;
+                    let cmp: i64 = 0;
+                    while k < n && cmp == 0 {
+                        cmp = str_byte(a, k) - str_byte(b, k);
+                        k = k + 1;
+                    }
+                    if cmp == 0 {
+                        if a.len > b.len { cmp = 1; }
+                        else if a.len < b.len { cmp = -1; };
+                    };
+                    if cmp > 0 { before = true; };
+                };
+                if before { pos = j; placed = true; };
+                j = j + 1;
+            }
+            sorted.push(session);
+            let k: i64 = len(sorted) - 1;
+            while k > pos {
+                let tmp: ScSession = sc_clone_session(&sorted[k - 1]);
+                sorted[k - 1] = sc_clone_session(&sorted[k]);
+                sorted[k] = tmp;
+                k = k - 1;
+            }
+        };
+        i = i + 1;
+    }
+    return sorted;
+}
+
+fn sc_list(
+    store: &ScStore, project_id: Str, directory: Str,
+    has_max_count: bool, max_count: i64, format: i64, offset_min: i64
+) -> Str {
+    let limit: i64 = 100;
+    if has_max_count { limit = max_count; };
+    let entries: Vec<ScEntry> = Vec::new();
+    if limit > 0 {
+        let sorted: Vec<ScSession> = sc_root_sessions_sorted(store);
+        let i: i64 = 0;
+        while i < len(sorted) && i < limit {
+            entries.push(ScEntry {
+                session: sc_clone_session(&sorted[i]),
+                project_id: project_id, directory: directory });
+            i = i + 1;
+        }
+    };
+    return sc_list_output(format, &entries, offset_min);
+}
+
+fn sc_store_index(store: &ScStore, session_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(store.sessions) {
+        if str_equal(store.sessions[i].id, session_id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+// ---- delete ----
+
+struct ScDeletePlan {
+    ok: bool,
+    output: Str,
+    // Preorder descendant ids (parent before children, children
+    // in Session_store.children order) for the host remove.
+    remove_ids: Vec<Str>,
+}
+
+fn sc_children_ids(store: &ScStore, parent_id: Str) -> Vec<Str> {
+    // children = list ~parent:(Parent id) ~limit:max_int:
+    // same Desc ordering as the root list.
+    let kids: Vec<ScSession> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.sessions) {
+        if store.sessions[i].has_parent
+            && str_equal(store.sessions[i].parent_id, parent_id) {
+            kids.push(sc_clone_session(&store.sessions[i]));
+        };
+        i = i + 1;
+    }
+    let sub: ScStore = ScStore { sessions: Vec::new() };
+    i = 0;
+    while i < len(kids) {
+        let session: ScSession = sc_clone_session(&kids[i]);
+        session.has_parent = false;
+        sub.sessions.push(session);
+        i = i + 1;
+    }
+    let sorted: Vec<ScSession> = sc_root_sessions_sorted(&sub);
+    let out: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(sorted) {
+        out.push(sorted[i].id);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sc_collect_delete_ids(store: &ScStore, id: Str, seen: &Vec<Str>, out: &Vec<Str>) {
+    let i: i64 = 0;
+    let already: bool = false;
+    while i < len(seen) {
+        if str_equal(seen[i], id) { already = true; };
+        i = i + 1;
+    }
+    if already { return; };
+    seen.push(id);
+    out.push(id);
+    let kids: Vec<Str> = sc_children_ids(store, id);
+    i = 0;
+    while i < len(kids) {
+        sc_collect_delete_ids(store, kids[i], seen, out);
+        i = i + 1;
+    }
+}
+
+fn sc_delete_plan(store: &ScStore, session_id: Str) -> ScDeletePlan {
+    if sc_store_index(store, session_id) < 0 {
+        return ScDeletePlan {
+            ok: false,
+            output: str_cat(sc_lit("Session not found: "), session_id),
+            remove_ids: Vec::new(),
+        };
+    };
+    let seen: Vec<Str> = Vec::new();
+    let ids: Vec<Str> = Vec::new();
+    sc_collect_delete_ids(store, session_id, &seen, &ids);
+    return ScDeletePlan {
+        ok: true,
+        output: sc_cat3(sc_lit("Session "), session_id,
+            str_cat(sc_lit(" deleted"), sc_eol())),
+        remove_ids: ids,
+    };
+}
+
+// Snapshot-side apply of a delete plan (host performs the real
+// recursive remove with its side effects).
+fn sc_apply_delete(store: &ScStore, remove_ids: &Vec<Str>) {
+    let kept: Vec<ScSession> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.sessions) {
+        let drop_it: bool = false;
+        let j: i64 = 0;
+        while j < len(remove_ids) {
+            if str_equal(remove_ids[j], store.sessions[i].id) { drop_it = true; };
+            j = j + 1;
+        }
+        if !drop_it { kept.push(sc_clone_session(&store.sessions[i])); };
+        i = i + 1;
+    }
+    store.sessions = kept;
+}
+
+// ---- export: model/info JSON (Session.info_json carried) ----
+
+// session_cmd.model_json: opt_field prepends variant, then the
+// list is reversed, so field order is providerID, id, variant.
+fn sc_model_json(ref: &ScModelRef) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    sc_push_field(&fields, "providerID", sc_jstr(ref.provider_id));
+    sc_push_field(&fields, "id", sc_jstr(ref.id));
+    match ref.variant {
+        Some(v) => { sc_push_field(&fields, "variant", sc_jstr(v)); },
+        None => {}
+    };
+    return JsonT::JObject(fields);
+}
+
+// Session.model_json: variant defaults to "default".
+fn sc_session_model_json(ref: &ScModelRef) -> JsonT {
+    let variant: Str = sc_lit("default");
+    match ref.variant {
+        Some(v) => { variant = v; },
+        None => {}
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    sc_push_field(&fields, "id", sc_jstr(ref.id));
+    sc_push_field(&fields, "providerID", sc_jstr(ref.provider_id));
+    sc_push_field(&fields, "variant", sc_jstr(variant));
+    return JsonT::JObject(fields);
+}
+
+fn sc_fork_json(fork: &ScFork) -> JsonT {
+    let boundary: Vec<JsonTField> = Vec::new();
+    sc_push_field(&boundary, "type", sc_jstr(fork.boundary_type));
+    sc_push_field(&boundary, "messageID", sc_jstr(fork.boundary_message_id));
+    let fields: Vec<JsonTField> = Vec::new();
+    sc_push_field(&fields, "sessionID", sc_jstr(fork.session_id));
+    sc_push_field(&fields, "boundary", JsonT::JObject(boundary));
+    return JsonT::JObject(fields);
+}
+
+fn sc_revert_json(revert: &ScRevert) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    sc_push_field(&fields, "messageID", sc_jstr(revert.message_id));
+    if revert.has_part { sc_push_field(&fields, "partID", sc_jstr(revert.part_id)); };
+    if revert.has_snapshot {
+        sc_push_field(&fields, "snapshot", sc_jstr(revert.snapshot));
+    };
+    if revert.has_files {
+        sc_push_field(&fields, "files",
+            JsonT::JArray(sc_parse_jsonts(revert.files_text)));
+    };
+    return JsonT::JObject(fields);
+}
+
+fn sc_tokens_json(tokens: &ScTokens) -> JsonT {
+    let cache: Vec<JsonTField> = Vec::new();
+    sc_push_field(&cache, "read", JsonT::JNumber(sc_i64_s(tokens.cache_read)));
+    sc_push_field(&cache, "write", JsonT::JNumber(sc_i64_s(tokens.cache_write)));
+    let fields: Vec<JsonTField> = Vec::new();
+    sc_push_field(&fields, "input", JsonT::JNumber(sc_i64_s(tokens.input)));
+    sc_push_field(&fields, "output", JsonT::JNumber(sc_i64_s(tokens.output)));
+    sc_push_field(&fields, "reasoning", JsonT::JNumber(sc_i64_s(tokens.reasoning)));
+    sc_push_field(&fields, "cache", JsonT::JObject(cache));
+    return JsonT::JObject(fields);
+}
+
+fn sc_cost_json(cost_bits: u64) -> JsonT {
+    if sc_is_integer_bits(cost_bits) {
+        return JsonT::JNumber(sc_fmt0f_bits(cost_bits));
+    };
+    return JsonT::JNumber(sc_g6_bits(cost_bits));
+}
+
+fn sc_cwd_metadata_key() -> Str { return sc_lit("$opencode_experimental_cwd"); }
+
+// Session.public_metadata: strip the cwd key; empty reads None.
+struct ScPublicMetadata {
+    present: bool,
+    fields: Vec<JsonTField>,
+}
+
+fn sc_public_metadata(session: &ScSession) -> ScPublicMetadata {
+    if !session.has_metadata {
+        return ScPublicMetadata { present: false, fields: Vec::new() };
+    };
+    let all_fields: Vec<JsonTField> = sc_parse_jsont_fields(session.metadata_text);
+    let kept: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(all_fields) {
+        if !str_equal(all_fields[i].key, sc_cwd_metadata_key()) {
+            sc_push_field_value(&kept, JsonTField {
+                key: all_fields[i].key,
+                value: json_t_clone(&all_fields[i].value) });
+        };
+        i = i + 1;
+    }
+    if len(kept) == 0 {
+        return ScPublicMetadata { present: false, fields: Vec::new() };
+    };
+    return ScPublicMetadata { present: true, fields: kept };
+}
+
+fn sc_aggregate_tokens(store: &ScMsgStore, session: &ScSession) -> ScTokens {
+    let acc: ScTokens = sc_zero_tokens();
+    let i: i64 = 0;
+    while i < len(session.messages_rev) {
+        let msg: ScMsgRef = ScMsgRef {
+            kind: session.messages_rev[i].kind,
+            index: session.messages_rev[i].index };
+        if msg.kind == 1 {
+            match store.a.assistants[msg.index].tokens {
+                Some(t) => {
+                    acc.input = acc.input + sc_int_of_float_bits(t.input);
+                    acc.output = acc.output + sc_int_of_float_bits(t.output);
+                    acc.reasoning = acc.reasoning + sc_int_of_float_bits(t.reasoning);
+                    acc.cache_read = acc.cache_read + sc_int_of_float_bits(t.cache_read);
+                    acc.cache_write = acc.cache_write + sc_int_of_float_bits(t.cache_write);
+                },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn sc_tokens_equal(a: &ScTokens, b: &ScTokens) -> bool {
+    return a.input == b.input && a.output == b.output
+        && a.reasoning == b.reasoning && a.cache_read == b.cache_read
+        && a.cache_write == b.cache_write;
+}
+
+// Session.info_json ~project_id ~directory (entry overrides).
+fn sc_info_json(store: &ScMsgStore, entry: &ScEntry) -> JsonT {
+    let session: &ScSession = &entry.session;
+    let fields: Vec<JsonTField> = Vec::new();
+    sc_push_field(&fields, "id", sc_jstr(session.id));
+    if session.has_parent {
+        sc_push_field(&fields, "parentID", sc_jstr(session.parent_id));
+    };
+    if session.has_fork {
+        sc_push_field(&fields, "fork", sc_fork_json(&session.fork));
+    };
+    sc_push_field(&fields, "projectID", sc_jstr(entry.project_id));
+    if session.has_agent {
+        sc_push_field(&fields, "agent", sc_jstr(session.agent));
+    };
+    if session.has_model {
+        sc_push_field(&fields, "model", sc_session_model_json(&session.model));
+    };
+    let aggregated: ScTokens = sc_aggregate_tokens(store, session);
+    let zero: ScTokens = sc_zero_tokens();
+    let tokens: ScTokens = aggregated;
+    if sc_tokens_equal(&aggregated, &zero) {
+        tokens = ScTokens {
+            input: session.tokens.input, output: session.tokens.output,
+            reasoning: session.tokens.reasoning,
+            cache_read: session.tokens.cache_read,
+            cache_write: session.tokens.cache_write };
+    };
+    sc_push_field(&fields, "cost", sc_cost_json(session.cost_bits));
+    sc_push_field(&fields, "tokens", sc_tokens_json(&tokens));
+    if session.has_outcome {
+        sc_push_field(&fields, "outcome", sc_jstr(session.outcome));
+    };
+    let time: Vec<JsonTField> = Vec::new();
+    sc_push_field(&time, "created", sc_int64_json(session.time_created));
+    sc_push_field(&time, "updated", sc_int64_json(session.time_updated));
+    if session.has_busy { sc_push_field(&time, "busy", sc_int64_json(session.time_busy)); };
+    if session.has_idle { sc_push_field(&time, "idle", sc_int64_json(session.time_idle)); };
+    if session.has_viewed {
+        sc_push_field(&time, "viewed", sc_int64_json(session.time_viewed));
+    };
+    if session.has_archived {
+        sc_push_field(&time, "archived", sc_int64_json(session.time_archived));
+    };
+    sc_push_field(&fields, "time", JsonT::JObject(time));
+    if session.has_title {
+        sc_push_field(&fields, "title", sc_jstr(session.title));
+    };
+    if session.has_subpath && !str_equal(session.subpath, sc_lit("")) {
+        sc_push_field(&fields, "subpath", sc_jstr(session.subpath));
+    };
+    let public: ScPublicMetadata = sc_public_metadata(session);
+    if public.present {
+        sc_push_field(&fields, "metadata", JsonT::JObject(public.fields));
+    };
+    if session.has_permissions {
+        sc_push_field(&fields, "permissions",
+            sc_parse_jsont_or_null(session.permissions_text));
+    };
+    if session.has_revert {
+        sc_push_field(&fields, "revert", sc_revert_json(&session.revert));
+    };
+    let location: Vec<JsonTField> = Vec::new();
+    sc_push_field(&location, "directory", sc_jstr(entry.directory));
+    let workspace_id: Option<Str> = session.location.workspace_id;
+    match workspace_id {
+        Some(ws) => { sc_push_field(&location, "workspaceID", sc_jstr(ws)); },
+        None => {}
+    };
+    sc_push_field(&fields, "location", JsonT::JObject(location));
+    return JsonT::JObject(fields);
+}
+
+// transfer.ts isSettled.
+fn sc_is_settled(store: &ScMsgStore, msg: ScMsgRef) -> bool {
+    if msg.kind == 1 {
+        return match store.a.assistants[msg.index].time_completed {
+            Some(t) => { true },
+            None => { false }
+        };
+    };
+    if msg.kind == 10 {
+        return !str_equal(store.b.shells[msg.index].status, sc_lit("running"));
+    };
+    if msg.kind == 7 {
+        return store.b.compactions[msg.index].status_kind != 0;
+    };
+    return true;
+}
+
+fn sc_redact(kind: Str, id: Str, value: Str) -> Str {
+    if sc_trim(value).len == 0 { return value; };
+    return str_cat(sc_cat3(sc_lit("[redacted:"), kind, sc_lit(":")),
+        str_cat(id, sc_lit("]")));
+}
+
+fn sc_redacted_fields(kind: string, id: Str) -> Vec<JsonField> {
+    let fields: Vec<JsonField> = Vec::new();
+    sc_push_msg_field(&fields, sc_lit("redacted"),
+        Json::Text(sc_cat3(sc_lit(kind), sc_lit(":"), id)));
+    return fields;
+}
+
+fn sc_redacted_fields_text(kind: string, id: Str) -> Str {
+    let fields: Vec<JsonField> = sc_redacted_fields(kind, id);
+    return sc_msg_fields_text(&fields);
+}
+
+fn sc_sanitize_metadata(
+    kind: string, id: Str, metadata: ScOptText
+) -> ScOptText {
+    if metadata.has && len(sc_parse_msg_fields(metadata.text)) > 0 {
+        return ScOptText {
+            has: true, text: sc_redacted_fields_text(kind, id) };
+    };
+    return metadata;
+}
+
+fn sc_sanitize_tool_content(id: Str, content: &ScToolContent) -> ScToolContent {
+    if !content.is_file {
+        return sc_tool_text(sc_redact(sc_lit("tool-output"), id, content.text));
+    };
+    let name: Option<Str> = match content.name {
+        Some(n) => { Some(sc_redact(sc_lit("tool-file-name"), id, n)) },
+        None => { None }
+    };
+    return sc_tool_file(
+        sc_redact(sc_lit("tool-file-uri"), id, content.uri),
+        content.mime, name);
+}
+
+fn sc_sanitize_tool_contents(
+    id: Str, contents: &Vec<ScToolContent>
+) -> Vec<ScToolContent> {
+    let out: Vec<ScToolContent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(contents) {
+        out.push(sc_sanitize_tool_content(id, &contents[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// sanitize_tool_state: builds a fresh state entry in the store.
+fn sc_sanitize_tool_state(
+    store: &ScMsgStore, id: Str, state: ScToolStateRef
+) -> ScToolStateRef {
+    if state.kind == 0 {
+        store.states.streamings.push(
+            sc_redact(sc_lit("tool-input"), id, store.states.streamings[state.index]));
+        return ScToolStateRef { kind: 0, index: len(store.states.streamings) - 1 };
+    };
+    if state.kind == 1 {
+        store.states.runnings.push(ScRunning {
+            input_text: sc_redacted_fields_text("tool-input", id),
+            metadata_text: sc_redacted_fields_text("tool-metadata", id),
+            has_data: false,
+            data_text: sc_lit("null"),
+        });
+        return ScToolStateRef { kind: 1, index: len(store.states.runnings) - 1 };
+    };
+    if state.kind == 2 {
+        let has_metadata: bool = store.states.completeds[state.index].has_metadata;
+        let metadata_text: Str = sc_lit("{}");
+        if has_metadata {
+            metadata_text = sc_redacted_fields_text("tool-metadata", id);
+        };
+        store.states.completeds.push(ScCompleted {
+            input_text: sc_redacted_fields_text("tool-input", id),
+            content: sc_sanitize_tool_contents(
+                id, &store.states.completeds[state.index].content),
+            has_metadata: has_metadata,
+            metadata_text: metadata_text,
+        });
+        return ScToolStateRef { kind: 2, index: len(store.states.completeds) - 1 };
+    };
+    let has_content: bool = store.states.tool_errors[state.index].has_content;
+    let content: Vec<ScToolContent> = sc_sanitize_tool_contents(
+        id, &store.states.tool_errors[state.index].content);
+    let has_metadata2: bool = store.states.tool_errors[state.index].has_metadata;
+    let metadata_text2: Str = sc_lit("{}");
+    if has_metadata2 {
+        metadata_text2 = sc_redacted_fields_text("tool-metadata", id);
+    };
+    store.states.tool_errors.push(ScToolError {
+        input_text: sc_redacted_fields_text("tool-input", id),
+        error: sc_clone_error(&store.states.tool_errors[state.index].error),
+        has_content: has_content,
+        content: content,
+        has_metadata: has_metadata2,
+        metadata_text: metadata_text2,
+    });
+    return ScToolStateRef { kind: 3, index: len(store.states.tool_errors) - 1 };
+}
+
+// User attachment item sanitization (files/agents/skills).
+// item_kind: 0 file, 1 agent, 2 skill.
+fn sc_redact_field(
+    kind: string, index: i64, name: string, fields: &Vec<JsonField>
+) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, sc_lit(name)) {
+            match fields[i].value {
+                Json::Text(text) => {
+                    sc_push_msg_field(&out, fields[i].key, Json::Text(sc_redact(
+                            sc_lit(kind), sc_i64_s(index), text)));
+                },
+                _ => {
+                    sc_push_msg_field(&out, fields[i].key,
+                        sc_clone_msg_json(&fields[i].value));
+                }
+            };
+        } else {
+            sc_push_msg_field(&out, fields[i].key,
+                sc_clone_msg_json(&fields[i].value));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sc_redact_mention(
+    kind: string, index: i64, fields: &Vec<JsonField>
+) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, sc_lit("mention")) {
+            match fields[i].value {
+                Json::Obj(mention) => {
+                    sc_push_msg_field(&out, fields[i].key,
+                        Json::Obj(sc_redact_field(kind, index, "text", &mention)));
+                },
+                _ => {
+                    sc_push_msg_field(&out, fields[i].key,
+                        sc_clone_msg_json(&fields[i].value));
+                }
+            };
+        } else {
+            sc_push_msg_field(&out, fields[i].key,
+                sc_clone_msg_json(&fields[i].value));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sc_sanitize_file_fields(index: i64, fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let stage: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, sc_lit("data")) {
+            sc_push_msg_field(&stage, fields[i].key, Json::Text(sc_lit("")));
+        } else if str_equal(fields[i].key, sc_lit("source")) {
+            let src: Vec<JsonField> = Vec::new();
+            sc_push_msg_field(&src, sc_lit("type"), Json::Text(sc_lit("inline")));
+            sc_push_msg_field(&stage, fields[i].key, Json::Obj(src));
+        } else {
+            sc_push_msg_field(&stage, fields[i].key,
+                sc_clone_msg_json(&fields[i].value));
+        };
+        i = i + 1;
+    }
+    let stage2: Vec<JsonField> = sc_redact_field("file-name", index, "name", &stage);
+    let stage3: Vec<JsonField> =
+        sc_redact_field("file-description", index, "description", &stage2);
+    let out: Vec<JsonField> = sc_redact_mention("file-mention", index, &stage3);
+    // Original always sets data/source on files.
+    let has_data: bool = false;
+    let has_source: bool = false;
+    i = 0;
+    while i < len(out) {
+        if str_equal(out[i].key, sc_lit("data")) { has_data = true; };
+        if str_equal(out[i].key, sc_lit("source")) { has_source = true; };
+        i = i + 1;
+    }
+    if !has_data {
+        sc_push_msg_field(&out, sc_lit("data"), Json::Text(sc_lit("")));
+    };
+    if !has_source {
+        let src2: Vec<JsonField> = Vec::new();
+        sc_push_msg_field(&src2, sc_lit("type"), Json::Text(sc_lit("inline")));
+        sc_push_msg_field(&out, sc_lit("source"), Json::Obj(src2));
+    };
+    return out;
+}
+
+fn sc_sanitize_items_list(item_kind: i64, list: &Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let index: i64 = 0;
+    while index < len(list) {
+        match list[index] {
+            Json::Obj(fields) => {
+                let done: Vec<JsonField> = if item_kind == 0 {
+                    sc_sanitize_file_fields(index, &fields)
+                } else if item_kind == 1 {
+                    let a: Vec<JsonField> =
+                        sc_redact_field("agent-name", index, "name", &fields);
+                    sc_redact_mention("agent-mention", index, &a)
+                } else {
+                    let a2: Vec<JsonField> =
+                        sc_redact_field("skill-name", index, "name", &fields);
+                    let b2: Vec<JsonField> =
+                        sc_redact_field("skill", index, "text", &a2);
+                    sc_redact_mention("skill-mention", index, &b2)
+                };
+                sc_push_msg_json(&out, Json::Obj(done));
+            },
+            _ => { sc_push_msg_json(&out, sc_clone_msg_json(&list[index])); }
+        };
+        index = index + 1;
+    }
+    return out;
+}
+
+fn sc_sanitize_content(
+    store: &ScMsgStore, id: Str, content: &Vec<ScContentRef>
+) -> Vec<ScContentRef> {
+    let out: Vec<ScContentRef> = Vec::new();
+    let i: i64 = 0;
+    while i < len(content) {
+        let part: ScContentRef = ScContentRef {
+            kind: content[i].kind, index: content[i].index };
+        if part.kind == 0 {
+            let has_native: bool = store.parts.texts[part.index].has_native;
+            let native_text: Str = sc_lit("{}");
+            if has_native {
+                native_text = sc_redacted_fields_text("text-native", id);
+            };
+            store.parts.texts.push(ScTextPart {
+                text: sc_redact(sc_lit("text"), id, store.parts.texts[part.index].text),
+                has_native: has_native,
+                native_text: native_text,
+                time_created: None,
+                time_completed: None,
+            });
+            out.push(ScContentRef { kind: 0, index: len(store.parts.texts) - 1 });
+        } else if part.kind == 1 {
+            let has_native2: bool = store.parts.texts[part.index].has_native;
+            let native_text2: Str = sc_lit("{}");
+            if has_native2 {
+                native_text2 = sc_redacted_fields_text("reasoning-native", id);
+            };
+            store.parts.texts.push(ScTextPart {
+                text: sc_redact(
+                    sc_lit("reasoning"), id, store.parts.texts[part.index].text),
+                has_native: has_native2,
+                native_text: native_text2,
+                time_created: sc_clone_opt_i64(&store.parts.texts[part.index].time_created),
+                time_completed: sc_clone_opt_i64(&store.parts.texts[part.index].time_completed),
+            });
+            out.push(ScContentRef { kind: 1, index: len(store.parts.texts) - 1 });
+        } else if part.kind == 2 {
+            let encrypted: Option<Str> =
+                match store.parts.compaction_parts[part.index].encrypted {
+                    Some(enc) => { Some(str_cat(sc_lit("redacted:"), id)) },
+                    None => { None }
+                };
+            let text: Option<Str> =
+                match store.parts.compaction_parts[part.index].text {
+                    Some(t) => { Some(sc_redact(sc_lit("compaction"), id, t)) },
+                    None => { None }
+                };
+            store.parts.compaction_parts.push(ScCompactionPart {
+                provider: store.parts.compaction_parts[part.index].provider,
+                id: sc_clone_opt_str(&store.parts.compaction_parts[part.index].id),
+                encrypted: encrypted,
+                text: text,
+            });
+            out.push(ScContentRef {
+                kind: 2, index: len(store.parts.compaction_parts) - 1 });
+        } else {
+            let has_native3: bool = store.parts.tools[part.index].has_native;
+            let native_text3: Str = sc_lit("{}");
+            if has_native3 {
+                native_text3 = sc_redacted_fields_text("tool-native", id);
+            };
+            let state: ScToolStateRef = sc_sanitize_tool_state(
+                store, id, store.parts.tools[part.index].state);
+            store.parts.tools.push(ScToolPart {
+                id: store.parts.tools[part.index].id,
+                name: store.parts.tools[part.index].name,
+                executed: sc_clone_opt_bool(&store.parts.tools[part.index].executed),
+                has_native: has_native3,
+                native_text: native_text3,
+                state: state,
+                time_created: store.parts.tools[part.index].time_created,
+                time_ran: sc_clone_opt_i64(&store.parts.tools[part.index].time_ran),
+                time_completed: sc_clone_opt_i64(&store.parts.tools[part.index].time_completed),
+            });
+            out.push(ScContentRef { kind: 3, index: len(store.parts.tools) - 1 });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sc_sanitize_message(store: &ScMsgStore, msg: ScMsgRef) -> ScMsgRef {
+    let id: Str = sc_message_id(store, msg);
+    let out: ScMsgRef = sc_clone_message(store, msg);
+    sc_set_base_metadata(store, out,
+        sc_sanitize_metadata("message-metadata", id, sc_base_metadata(store, out)));
+    if out.kind == 0 {
+        store.a.users[out.index].text =
+            sc_redact(sc_lit("text"), id, store.a.users[out.index].text);
+        if store.a.users[out.index].has_files {
+            let parsed_files: Vec<Json> =
+                sc_parse_msg_jsons(store.a.users[out.index].files_text);
+            let sanitized_files: Vec<Json> =
+                sc_sanitize_items_list(0, &parsed_files);
+            store.a.users[out.index].files_text = sc_msg_jsons_text(&sanitized_files);
+        };
+        if store.a.users[out.index].has_agents {
+            let parsed_agents: Vec<Json> =
+                sc_parse_msg_jsons(store.a.users[out.index].agents_text);
+            let sanitized_agents: Vec<Json> =
+                sc_sanitize_items_list(1, &parsed_agents);
+            store.a.users[out.index].agents_text = sc_msg_jsons_text(&sanitized_agents);
+        };
+        if store.a.users[out.index].has_skills {
+            let parsed_skills: Vec<Json> =
+                sc_parse_msg_jsons(store.a.users[out.index].skills_text);
+            let sanitized_skills: Vec<Json> =
+                sc_sanitize_items_list(2, &parsed_skills);
+            store.a.users[out.index].skills_text = sc_msg_jsons_text(&sanitized_skills);
+        };
+    } else if out.kind == 3 {
+        store.a.systems[out.index].text =
+            sc_redact(sc_lit("synthetic"), id, store.a.systems[out.index].text);
+        match store.a.systems[out.index].description {
+            Some(d) => {
+                store.a.systems[out.index].description =
+                    Some(sc_redact(sc_lit("synthetic-description"), id, d));
+            },
+            None => {}
+        };
+    } else if out.kind == 2 {
+        store.a.systems[out.index].text =
+            sc_redact(sc_lit("system"), id, store.a.systems[out.index].text);
+    } else if out.kind == 1 {
+        let content: Vec<ScContentRef> = sc_clone_content_refs(
+            &store.a.assistants[out.index].content);
+        store.a.assistants[out.index].content =
+            sc_sanitize_content(store, id, &content);
+    } else if out.kind == 7 {
+        if store.b.compactions[out.index].status_kind == 0 {
+            store.b.compactions[out.index].summary = sc_redact(
+                sc_lit("compaction-summary"), id,
+                store.b.compactions[out.index].summary);
+        } else if store.b.compactions[out.index].status_kind == 1 {
+            store.b.compactions[out.index].completed.summary = sc_redact(
+                sc_lit("compaction-summary"), id,
+                store.b.compactions[out.index].completed.summary);
+            let had_native: bool =
+                store.b.compactions[out.index].completed.has_native_messages
+                || store.b.compactions[out.index].completed.native_extra_count > 0;
+            store.b.compactions[out.index].completed.has_native_messages = false;
+            store.b.compactions[out.index].completed.native_messages_text =
+                sc_lit("[]");
+            if had_native {
+                store.b.compactions[out.index].completed.native_extra_text =
+                    sc_redacted_fields_text("compaction-native", id);
+                store.b.compactions[out.index].completed.native_extra_count = 1;
+            } else {
+                store.b.compactions[out.index].completed.native_extra_text =
+                    sc_lit("{}");
+                store.b.compactions[out.index].completed.native_extra_count = 0;
+            };
+        };
+    } else if out.kind == 9 {
+        store.b.skills[out.index].text =
+            sc_redact(sc_lit("skill"), id, store.b.skills[out.index].text);
+    } else if out.kind == 10 {
+        store.b.shells[out.index].command = sc_redact(
+            sc_lit("shell-command"), id, store.b.shells[out.index].command);
+        match store.b.shells[out.index].output {
+            Some(o) => {
+                store.b.shells[out.index].output = Some(ScShellOutput {
+                    output: sc_redact(sc_lit("shell-output"), id, o.output),
+                    cursor: o.cursor, size: o.size, truncated: o.truncated });
+            },
+            None => {}
+        };
+    };
+    return out;
+}
+
+// ---- export (two-phase over Message_json.to_json) ----
+
+struct ScExportPrepare {
+    info: JsonT,
+    messages: Vec<ScMsgRef>,
+}
+
+fn sc_sanitize_revert_file_fields(
+    index: i64, fields: &Vec<JsonTField>
+) -> Vec<JsonTField> {
+    let out_fields: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let replaced: bool = false;
+        match fields[i].value {
+            JsonT::JString(text) => {
+                if str_equal(fields[i].key, sc_lit("file")) {
+                    sc_push_field_value(&out_fields, JsonTField {
+                        key: fields[i].key,
+                        value: JsonT::JString(sc_redact(
+                            sc_lit("revert-file"), sc_i64_s(index), text)) });
+                    replaced = true;
+                } else if str_equal(fields[i].key, sc_lit("patch")) {
+                    sc_push_field_value(&out_fields, JsonTField {
+                        key: fields[i].key,
+                        value: JsonT::JString(sc_redact(
+                            sc_lit("revert-patch"), sc_i64_s(index), text)) });
+                    replaced = true;
+                };
+            },
+            _ => {}
+        };
+        if !replaced {
+            sc_push_field_value(&out_fields, JsonTField {
+                key: fields[i].key,
+                value: json_t_clone(&fields[i].value) });
+        };
+        i = i + 1;
+    }
+    return out_fields;
+}
+
+fn sc_sanitize_revert_files(revert_files: &Vec<JsonT>) -> Vec<JsonT> {
+    let files: Vec<JsonT> = Vec::new();
+    let index: i64 = 0;
+    while index < len(revert_files) {
+        match revert_files[index] {
+            JsonT::JObject(fields) => {
+                sc_push_json(&files, JsonT::JObject(
+                    sc_sanitize_revert_file_fields(index, &fields)));
+            },
+            _ => { sc_push_json(&files, json_t_clone(&revert_files[index])); }
+        };
+        index = index + 1;
+    }
+    return files;
+}
+
+fn sc_sanitized_entry(entry: &ScEntry) -> ScEntry {
+    let session: ScSession = sc_clone_session(&entry.session);
+    if session.has_title {
+        session.title = sc_redact(
+            sc_lit("session-title"), session.id, session.title);
+    };
+    let directory: Str = str_cat(sc_lit("/"),
+        sc_redact(sc_lit("session-directory"), session.id, entry.directory));
+    if session.has_metadata
+        && len(sc_parse_jsont_fields(session.metadata_text)) > 0 {
+        let fields: Vec<JsonTField> = Vec::new();
+        sc_push_field(&fields, "redacted", JsonT::JString(sc_cat3(
+            sc_lit("session-metadata:"), session.id, sc_lit(""))));
+        session.metadata_text = sc_jsont_fields_text(&fields);
+        session.has_metadata = true;
+    };
+    if session.has_revert && session.revert.has_files {
+        let revert_files: Vec<JsonT> = sc_parse_jsonts(session.revert.files_text);
+        let files: Vec<JsonT> = sc_sanitize_revert_files(&revert_files);
+        session.revert.files_text = sc_jsonts_text(&files);
+    };
+    return ScEntry {
+        session: session, project_id: entry.project_id, directory: directory };
+}
+
+fn sc_export_prepare(
+    store: &ScMsgStore, entry: &ScEntry, sanitize: bool
+) -> ScExportPrepare {
+    let history: Vec<ScMsgRef> = sc_history(&entry.session);
+    let messages: Vec<ScMsgRef> = Vec::new();
+    let i: i64 = 0;
+    while i < len(history) {
+        if sc_is_settled(store, history[i]) {
+            if sanitize {
+                messages.push(sc_sanitize_message(store, history[i]));
+            } else {
+                messages.push(history[i]);
+            };
+        };
+        i = i + 1;
+    }
+    let info: JsonT = if sanitize {
+        let sanitized: ScEntry = sc_sanitized_entry(entry);
+        sc_info_json(store, &sanitized)
+    } else {
+        sc_info_json(store, entry)
+    };
+    return ScExportPrepare { info: info, messages: messages };
+}
+
+// Phase 2: host supplies Message_json.to_json converted through
+// sc_json_of_message_json for each prepared message, in order.
+// info/message_jsons are consumed by value (no deep clone).
+fn sc_export_finish(info: JsonT, message_jsons: Vec<JsonT>) -> Str {
+    let fields: Vec<JsonTField> = Vec::new();
+    sc_push_field(&fields, "info", info);
+    sc_push_field(&fields, "messages", JsonT::JArray(message_jsons));
+    let doc: JsonT = JsonT::JObject(fields);
+    return str_cat(
+        sc_jsont_pretty(&doc), sc_eol());
+}
+
+struct ScExportById {
+    ok: bool,
+    error: Str,
+    prepare: ScExportPrepare,
+}
+
+fn sc_export_by_id_prepare(
+    msg_store: &ScMsgStore, store: &ScStore, project_id: Str,
+    directory: Str, sanitize: bool, session_id: Str
+) -> ScExportById {
+    let index: i64 = sc_store_index(store, session_id);
+    if index < 0 {
+        return ScExportById {
+            ok: false,
+            error: str_cat(sc_lit("Session not found: "), session_id),
+            prepare: ScExportPrepare { info: JsonT::JNull, messages: Vec::new() },
+        };
+    };
+    let entry: ScEntry = ScEntry {
+        session: sc_clone_session(&store.sessions[index]),
+        project_id: project_id, directory: directory };
+    return ScExportById {
+        ok: true, error: sc_lit(""),
+        prepare: sc_export_prepare(msg_store, &entry, sanitize) };
+}
+
+fn sc_export_no_id_error() -> Str {
+    return sc_lit("Pass a session ID when running without an interactive terminal");
+}
+
+// ---- markdown transcript ----
+
+fn sc_session_title_fallback(session: &ScSession) -> Str {
+    if session.has_title { return session.title; };
+    let tm: ScCivil = sc_civil_from_ms(session.time_created, 0);
+    let kind: Str = sc_lit("Child");
+    if !session.has_parent { kind = sc_lit("New"); };
+    let out: Str = str_cat(kind, sc_lit(" session - "));
+    out = str_cat(out, sc_pad(tm.year, 4));
+    out = sc_cat3(out, sc_lit("-"), sc_pad2(tm.mon));
+    out = sc_cat3(out, sc_lit("-"), sc_pad2(tm.mday));
+    out = sc_cat3(out, sc_lit("T"), sc_pad2(tm.hour));
+    out = sc_cat3(out, sc_lit(":"), sc_pad2(tm.min));
+    out = sc_cat3(out, sc_lit(":"), sc_pad2(tm.sec));
+    // Int64.rem: sign follows the dividend.
+    let rem: i64 = session.time_created % 1000;
+    out = sc_cat3(out, sc_lit("."), sc_pad(rem, 3));
+    out = str_cat(out, sc_lit("Z"));
+    return out;
+}
+
+fn sc_tool_block(store: &ScMsgStore, name: Str, state: ScToolStateRef) -> Str {
+    let input: Str = sc_lit("");
+    let output: Str = sc_lit("");
+    if state.kind == 0 {
+        input = store.states.streamings[state.index];
+        output = sc_lit("");
+    } else if state.kind == 1 {
+        input = sc_pretty_text(store.states.runnings[state.index].input_text);
+        output = sc_lit("");
+    } else if state.kind == 2 {
+        input = sc_pretty_text(store.states.completeds[state.index].input_text);
+        let parts: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(store.states.completeds[state.index].content) {
+            let c: &ScToolContent = &store.states.completeds[state.index].content[i];
+            if c.is_file {
+                let c_name: Option<Str> = c.name;
+                match c_name {
+                    Some(n) => { parts.push(n); },
+                    None => { parts.push(c.uri); }
+                };
+            } else {
+                parts.push(c.text);
+            };
+            i = i + 1;
+        }
+        output = sc_lit("");
+        i = 0;
+        while i < len(parts) {
+            if i > 0 { output = str_cat(output, sc_lit("\n")); };
+            output = str_cat(output, parts[i]);
+            i = i + 1;
+        }
+    } else {
+        input = sc_pretty_text(store.states.tool_errors[state.index].input_text);
+        output = store.states.tool_errors[state.index].error.message;
+    };
+    let out: Str = sc_cat3(sc_lit("**Tool: "), name, sc_lit("**\n\n**Input:**\n```json\n"));
+    out = str_cat(out, input);
+    out = str_cat(out, sc_lit("\n```\n\n"));
+    out = str_cat(out, output);
+    return out;
+}
+
+fn sc_transcript_body(
+    store: &ScMsgStore, messages: &Vec<ScMsgRef>, thinking: bool, tools: bool
+) -> Vec<Str> {
+    let body: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        let msg: ScMsgRef = ScMsgRef {
+            kind: messages[i].kind, index: messages[i].index };
+        if msg.kind == 0 {
+            body.push(str_cat(sc_lit("## User\n\n"), store.a.users[msg.index].text));
+        } else if msg.kind == 10 {
+            let out_text: Str = sc_lit("");
+            match store.b.shells[msg.index].output {
+                Some(o) => { out_text = o.output; },
+                None => {}
+            };
+            let block: Str = sc_cat3(
+                sc_lit("## Shell\n\n```\n$ "),
+                store.b.shells[msg.index].command, sc_lit("\n"));
+            block = str_cat(block, out_text);
+            block = str_cat(block, sc_lit("\n```"));
+            body.push(block);
+        } else if msg.kind == 1 {
+            let content: Vec<Str> = Vec::new();
+            let j: i64 = 0;
+            while j < len(store.a.assistants[msg.index].content) {
+                let part: ScContentRef = ScContentRef {
+                    kind: store.a.assistants[msg.index].content[j].kind,
+                    index: store.a.assistants[msg.index].content[j].index };
+                if part.kind == 0 {
+                    content.push(store.parts.texts[part.index].text);
+                } else if part.kind == 1 {
+                    if thinking {
+                        content.push(str_cat(
+                            sc_lit("_Thinking:_\n\n"),
+                            store.parts.texts[part.index].text));
+                    };
+                } else if part.kind == 3 {
+                    if tools {
+                        content.push(sc_tool_block(
+                            store, store.parts.tools[part.index].name,
+                            store.parts.tools[part.index].state));
+                    };
+                };
+                j = j + 1;
+            }
+            if len(content) > 0 {
+                let joined: Str = content[0];
+                j = 1;
+                while j < len(content) {
+                    joined = sc_cat3(joined, sc_lit("\n\n"), content[j]);
+                    j = j + 1;
+                }
+                body.push(str_cat(sc_lit("## Assistant\n\n"), joined));
+            };
+        };
+        i = i + 1;
+    }
+    return body;
+}
+
+fn sc_format_session_transcript(
+    store: &ScMsgStore, session: &ScSession, messages: &Vec<ScMsgRef>,
+    thinking: bool, tools: bool, offset_min: i64
+) -> Str {
+    let body: Vec<Str> = sc_transcript_body(store, messages, thinking, tools);
+    let joined: Str = sc_lit("");
+    let i: i64 = 0;
+    while i < len(body) {
+        if i > 0 { joined = str_cat(joined, sc_lit("\n\n---\n\n")); };
+        joined = str_cat(joined, body[i]);
+        i = i + 1;
+    }
+    let out: Str = sc_cat3(sc_lit("# "), sc_session_title_fallback(session), sc_lit("\n\n**Session ID:** "));
+    out = str_cat(out, session.id);
+    out = sc_cat3(out, sc_lit("\n**Created:** "),
+        sc_format_updated(session.time_created, offset_min));
+    out = sc_cat3(out, sc_lit("\n**Updated:** "),
+        sc_format_updated(session.time_updated, offset_min));
+    out = str_cat(out, sc_lit("\n\n---\n\n"));
+    out = str_cat(out, joined);
+    out = str_cat(out, sc_lit("\n"));
+    return out;
+}
+
+// ---- import ----
+
+// result_kind: 0 Imported(session_id), 1 Already_exists.
+fn sc_import_already_exists_output() -> Str {
+    return str_cat(sc_lit("Session already exists"), sc_eol());
+}
+
+fn sc_import_output(result_kind: i64, session_id: Str) -> Str {
+    if result_kind == 1 { return sc_import_already_exists_output(); };
+    return sc_cat3(sc_lit("Imported session: "), session_id, sc_eol());
+}
+
+fn sc_bad_request() -> Str {
+    return sc_lit("Error: Failed to import session: Bad Request");
+}
+
+fn sc_int64_field(name: string, value: &JsonT) -> Option<i64> {
+    return match sc_field(name, value) {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(raw) => { sc_int64_of_string_opt(raw) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn sc_model_of_json(value: &JsonT) -> Option<ScModelRef> {
+    return match value {
+        JsonT::JObject(fields) => {
+            match sc_string_field(value, "id") {
+                Some(id) => {
+                    match sc_string_field(value, "providerID") {
+                        Some(provider) => {
+                            Some(ScModelRef {
+                                id: id, provider_id: provider,
+                                variant: sc_string_field(value, "variant") })
+                        },
+                        None => { None }
+                    }
+                },
+                None => { None }
+            }
+        },
+        _ => { None }
+    };
+}
+
+fn sc_is_number_field(name: string, value: &JsonT) -> bool {
+    return match sc_field(name, value) {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(raw) => { true },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn sc_valid_info(info: &JsonT) -> bool {
+    let tokens_ok: bool = false;
+    match sc_field("tokens", info) {
+        Some(tokens) => {
+            let cache_ok: bool = false;
+            match sc_field("cache", &tokens) {
+                Some(cache) => {
+                    cache_ok = sc_is_number_field("read", &cache)
+                        && sc_is_number_field("write", &cache);
+                },
+                None => {}
+            };
+            tokens_ok = sc_is_number_field("input", &tokens)
+                && sc_is_number_field("output", &tokens)
+                && sc_is_number_field("reasoning", &tokens)
+                && cache_ok;
+        },
+        None => {}
+    };
+    let time_ok: bool = false;
+    match sc_field("time", info) {
+        Some(time) => {
+            time_ok = sc_is_number_field("created", &time)
+                && sc_is_number_field("updated", &time);
+        },
+        None => {}
+    };
+    let location_ok: bool = false;
+    match sc_field("location", info) {
+        Some(loc) => {
+            location_ok = match sc_string_field(&loc, "directory") {
+                Some(d) => { true },
+                None => { false }
+            };
+        },
+        None => {}
+    };
+    let has_project: bool = match sc_string_field(info, "projectID") {
+        Some(p) => { true },
+        None => { false }
+    };
+    return has_project && sc_is_number_field("cost", info)
+        && tokens_ok && time_ok && location_ok;
+}
+
+struct ScImportParse {
+    ok: bool,
+    error: Str,
+    info: JsonT,
+    session_id: Str,
+    raw_messages: Vec<JsonT>,
+}
+
+// import_parse, phase 1: JSON parse + schema validation. The
+// host decodes raw_messages (Message_json.of_json over
+// sc_message_json_of_json) and calls sc_import_parse_finish.
+fn sc_import_parse_fail(error: Str) -> ScImportParse {
+    return ScImportParse {
+        ok: false, error: error, info: JsonT::JNull,
+        session_id: sc_lit(""), raw_messages: Vec::new() };
+}
+
+struct ScImportParts {
+    ok: bool,
+    error: Str,
+    info: JsonT,
+    raw_messages: Vec<JsonT>,
+}
+
+fn sc_import_parts_fail(error: Str) -> ScImportParts {
+    return ScImportParts {
+        ok: false, error: error, info: JsonT::JNull, raw_messages: Vec::new() };
+}
+
+struct ScImportMessages {
+    ok: bool,
+    raw_messages: Vec<JsonT>,
+}
+
+fn sc_import_extract_messages(data: &JsonT) -> ScImportMessages {
+    let messages_value: JsonT = match sc_field("messages", data) {
+        Some(v) => { v },
+        None => {
+            return ScImportMessages { ok: false, raw_messages: Vec::new() };
+        }
+    };
+    return match messages_value {
+        JsonT::JArray(items) => {
+            ScImportMessages { ok: true, raw_messages: items }
+        },
+        _ => { ScImportMessages { ok: false, raw_messages: Vec::new() } }
+    };
+}
+
+fn sc_import_extract(data: &JsonT) -> ScImportParts {
+    let info: JsonT = match sc_field("info", data) {
+        Some(v) => { v },
+        None => { return sc_import_parts_fail(sc_bad_request()); }
+    };
+    let messages: ScImportMessages = sc_import_extract_messages(data);
+    if !messages.ok { return sc_import_parts_fail(sc_bad_request()); };
+    return ScImportParts {
+        ok: true, error: sc_lit(""), info: info,
+        raw_messages: messages.raw_messages };
+}
+
+fn sc_import_validate(parts: ScImportParts) -> ScImportParse {
+    let session_id: Str = match sc_string_field(&parts.info, "id") {
+        Some(v) => { v },
+        None => { return sc_import_parse_fail(sc_bad_request()); }
+    };
+    if session_id.len < 3
+        || !str_equal(str_sub(session_id, 0, 3), sc_lit("ses"))
+        || !sc_valid_info(&parts.info) {
+        return sc_import_parse_fail(sc_bad_request());
+    };
+    return ScImportParse {
+        ok: true, error: sc_lit(""), info: parts.info,
+        session_id: session_id, raw_messages: parts.raw_messages };
+}
+
+fn sc_import_parse(text: Str) -> ScImportParse {
+    let data: JsonT = match jsonm_parse(text) {
+        Some(v) => { v },
+        None => {
+            return sc_import_parse_fail(
+                sc_lit("SchemaError: Expected a valid JSON string"));
+        }
+    };
+    let is_object: bool = match data {
+        JsonT::JObject(fields) => { true },
+        _ => { false }
+    };
+    if !is_object {
+        return sc_import_parse_fail(sc_lit("SchemaError: Expected object"));
+    };
+    let parts: ScImportParts = sc_import_extract(&data);
+    if !parts.ok { return sc_import_parse_fail(parts.error); };
+    return sc_import_validate(parts);
+}
+
+struct ScImportDecoded {
+    ok: bool,
+    error: Str,
+    messages: Vec<ScMsgRef>,
+}
+
+// import_parse, phase 2: decode failure is bad_request; decoded
+// messages are settled-filtered, as in the original.
+fn sc_import_parse_finish(
+    store: &ScMsgStore, decoded: &Vec<ScMsgRef>, decode_ok: bool
+) -> ScImportDecoded {
+    if !decode_ok {
+        return ScImportDecoded {
+            ok: false, error: sc_bad_request(), messages: Vec::new() };
+    };
+    let messages: Vec<ScMsgRef> = Vec::new();
+    let i: i64 = 0;
+    while i < len(decoded) {
+        if sc_is_settled(store, decoded[i]) {
+            messages.push(ScMsgRef {
+                kind: decoded[i].kind, index: decoded[i].index });
+        };
+        i = i + 1;
+    }
+    return ScImportDecoded { ok: true, error: sc_lit(""), messages: messages };
+}
+
+fn sc_find_message_owner(
+    msg_store: &ScMsgStore, store: &ScStore, message_id: Str
+) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(store.sessions) {
+        let history: Vec<ScMsgRef> = sc_history(&store.sessions[i]);
+        let j: i64 = 0;
+        while j < len(history) {
+            if str_equal(sc_message_id(msg_store, history[j]), message_id) {
+                return Some(store.sessions[i].id);
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return None;
+}
+
+// float_of_string_opt on a Number field, as bits. Number text
+// here comes from Json.parse (JSON number syntax), which
+// jsone_parse_number_bits covers.
+fn sc_number_field_bits(name: string, value: &JsonT) -> Option<u64> {
+    return match sc_field(name, value) {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(raw) => { sc_float_of_string_bits(raw) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+struct ScImportPlan {
+    ok: bool,
+    error: Str,
+    result_kind: i64,
+    has_session: bool,
+    session: ScSession,
+}
+
+fn sc_import_fill_identity(
+    session: &ScSession, info: &JsonT,
+    has_project_id: bool, project_id: Str
+) {
+    match sc_string_field(info, "parentID") {
+        Some(parent_id) => {
+            session.has_parent = true;
+            session.parent_id = parent_id;
+        },
+        None => {}
+    };
+    if has_project_id {
+        session.project_id = project_id;
+    } else {
+        match sc_string_field(info, "projectID") {
+            Some(p) => { session.project_id = p; },
+            None => {}
+        };
+    };
+    match sc_string_field(info, "agent") {
+        Some(agent) => { session.has_agent = true; session.agent = agent; },
+        None => {}
+    };
+    match sc_field("model", info) {
+        Some(model_value) => {
+            match sc_model_of_json(&model_value) {
+                Some(model) => {
+                    session.has_model = true;
+                    session.model = model;
+                },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    match sc_number_field_bits("cost", info) {
+        Some(bits) => { session.cost_bits = bits; },
+        None => {}
+    };
+    match sc_field("tokens", info) {
+        Some(tokens) => {
+            session.tokens = ScTokens {
+                input: sc_import_token(&tokens, "input"),
+                output: sc_import_token(&tokens, "output"),
+                reasoning: sc_import_token(&tokens, "reasoning"),
+                cache_read: sc_import_cache_token(&tokens, "read"),
+                cache_write: sc_import_cache_token(&tokens, "write"),
+            };
+        },
+        None => {}
+    };
+}
+
+fn sc_import_fill_times(session: &ScSession, info: &JsonT, time: &Option<JsonT>) {
+    let idle: Option<i64> = match time {
+        Some(t) => { sc_int64_field("idle", &t) },
+        None => { None }
+    };
+    match idle {
+        Some(idle_value) => {
+            session.has_idle = true;
+            session.time_idle = idle_value;
+            match sc_string_field(info, "outcome") {
+                Some(outcome) => {
+                    session.has_outcome = true;
+                    session.outcome = outcome;
+                },
+                None => {}
+            };
+            match time {
+                Some(t) => {
+                    match sc_int64_field("busy", &t) {
+                        Some(busy) => {
+                            session.has_busy = true;
+                            session.time_busy = if busy < idle_value {
+                                busy
+                            } else { idle_value };
+                        },
+                        None => {}
+                    };
+                    match sc_int64_field("viewed", &t) {
+                        Some(viewed) => {
+                            session.has_viewed = true;
+                            session.time_viewed = if viewed < idle_value {
+                                viewed
+                            } else { idle_value };
+                        },
+                        None => {}
+                    };
+                },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    match sc_string_field(info, "title") {
+        Some(title) => { session.has_title = true; session.title = title; },
+        None => {}
+    };
+}
+
+fn sc_import_fill_location(
+    session: &ScSession, info: &JsonT,
+    has_directory: bool, directory: Str, cwd: Str,
+    time: &Option<JsonT>, now_ms: i64
+) {
+    if has_directory {
+        session.location = ScLocationRef {
+            directory: directory, workspace_id: None };
+    } else {
+        match sc_field("location", info) {
+            Some(loc) => {
+                match sc_string_field(&loc, "directory") {
+                    Some(dir) => {
+                        session.location = ScLocationRef {
+                            directory: dir,
+                            workspace_id: sc_string_field(&loc, "workspaceID") };
+                    },
+                    None => {
+                        session.location = ScLocationRef {
+                            directory: cwd, workspace_id: None };
+                    }
+                };
+            },
+            None => {
+                session.location = ScLocationRef {
+                    directory: cwd, workspace_id: None };
+            }
+        };
+    };
+    match sc_string_field(info, "subpath") {
+        Some(subpath) => {
+            session.has_subpath = true;
+            session.subpath = subpath;
+        },
+        None => {}
+    };
+    match sc_field("metadata", info) {
+        Some(metadata_value) => {
+            match metadata_value {
+                JsonT::JObject(fields) => {
+                    session.has_metadata = true;
+                    session.metadata_text = sc_jsont_fields_text(&fields);
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    match sc_field("permissions", info) {
+        Some(permissions) => {
+            session.has_permissions = true;
+            session.permissions_text = sc_jsont_to_string(&permissions);
+        },
+        None => {}
+    };
+    session.time_created = now_ms;
+    match time {
+        Some(t) => {
+            match sc_int64_field("created", &t) {
+                Some(created) => { session.time_created = created; },
+                None => {}
+            };
+            match sc_int64_field("archived", &t) {
+                Some(archived) => {
+                    session.has_archived = true;
+                    session.time_archived = archived;
+                },
+                None => {}
+            };
+        },
+        None => {}
+    };
+}
+
+// import_into decision + Session.create construction over the
+// snapshot. now_ms is Message.now_ms (called twice in the
+// original for created-default and updated; one injected value
+// is the host clock reading), cwd the Sys.getcwd default
+// location directory. The host puts plan.session on Imported.
+fn sc_import_into_plan(
+    msg_store: &ScMsgStore, store: &ScStore,
+    has_directory: bool, directory: Str,
+    has_project_id: bool, project_id: Str,
+    info: &JsonT, session_id: Str, messages: &Vec<ScMsgRef>,
+    now_ms: i64, cwd: Str
+) -> ScImportPlan {
+    let fail: ScImportPlan = ScImportPlan {
+        ok: false, error: sc_lit(""), result_kind: 0,
+        has_session: false, session: sc_session_new(session_id) };
+    if sc_store_index(store, session_id) >= 0 {
+        return ScImportPlan {
+            ok: true, error: sc_lit(""), result_kind: 1,
+            has_session: false, session: sc_session_new(session_id) };
+    };
+    let ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        ids.push(sc_message_id(msg_store, messages[i]));
+        i = i + 1;
+    }
+    let has_dup: bool = false;
+    i = 0;
+    while i < len(ids) {
+        let j: i64 = 0;
+        while j < i {
+            if str_equal(ids[j], ids[i]) { has_dup = true; };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let owned_elsewhere: bool = false;
+    i = 0;
+    while i < len(ids) {
+        match sc_find_message_owner(msg_store, store, ids[i]) {
+            Some(owner) => { owned_elsewhere = true; },
+            None => {}
+        };
+        i = i + 1;
+    }
+    if has_dup || owned_elsewhere {
+        fail.error = str_cat(
+            sc_lit("Session messages already exist: "), session_id);
+        return fail;
+    };
+    match sc_string_field(info, "parentID") {
+        Some(parent_id) => {
+            if sc_store_index(store, parent_id) < 0 {
+                fail.error = str_cat(sc_lit("Session not found: "), parent_id);
+                return fail;
+            };
+        },
+        None => {}
+    };
+    let session: ScSession = sc_session_new(session_id);
+    sc_import_fill_identity(&session, info, has_project_id, project_id);
+    let time: Option<JsonT> = sc_field("time", info);
+    sc_import_fill_times(&session, info, &time);
+    sc_import_fill_location(
+        &session, info, has_directory, directory, cwd, &time, now_ms);
+    session.time_updated = now_ms;
+    i = len(messages) - 1;
+    while i >= 0 {
+        session.messages_rev.push(ScMsgRef {
+            kind: messages[i].kind, index: messages[i].index });
+        i = i - 1;
+    }
+    return ScImportPlan {
+        ok: true, error: sc_lit(""), result_kind: 0,
+        has_session: true, session: session };
+}
+
+fn sc_import_token(tokens: &JsonT, name: string) -> i64 {
+    return match sc_number_field_bits(name, tokens) {
+        Some(bits) => { sc_int_of_float_bits(bits) },
+        None => { 0 }
+    };
+}
+
+fn sc_import_cache_token(tokens: &JsonT, name: string) -> i64 {
+    return match sc_field("cache", tokens) {
+        Some(cache) => { sc_import_token(&cache, name) },
+        None => { 0 }
+    };
+}
+
+// Snapshot-side put (Session_store.put insert/replace).
+fn sc_apply_put(store: &ScStore, session: &ScSession) {
+    let index: i64 = sc_store_index(store, session.id);
+    if index >= 0 {
+        store.sessions[index] = sc_clone_session(session);
+    } else {
+        store.sessions.push(sc_clone_session(session));
+    };
+}
+
+// Host entry points with no SLA surface: loud traps, never
+// fabricated results.
+fn sc_host_localtime_stub(ms: i64) -> Str {
+    panic(9531);
+    return sc_i64_s(ms);
+}
+
+fn sc_host_message_json_stub(store: &ScMsgStore, msg: ScMsgRef) -> JsonT {
+    panic(9532);
+    return JsonT::JNull;
+}
+
+fn sc_host_store_stub(session_id: Str) -> Str {
+    panic(9533);
+    return session_id;
+}
+
+fn sc_host_now_stub() -> i64 {
+    panic(9534);
+    return 0;
+}
