@@ -1,0 +1,1647 @@
+@import "../src/cli_wire.sla";
+
+fn l(s: string) -> Str { return str_from_string(s); }
+fn ns(n: i64) -> Str { return cw_i64_s(n); }
+fn bs(b: bool) -> Str { if b { return l("true"); }; return l("false"); }
+fn out(s: Str) { str_println(s); }
+fn cat2(a: Str, b: Str) -> Str { return cw_cat(a, b); }
+fn cat3(a: Str, b: Str, c: Str) -> Str { return cw_cat(cw_cat(a, b), c); }
+fn cat4(a: Str, b: Str, c: Str, d: Str) -> Str { return cw_cat(cw_cat(cw_cat(a, b), c), d); }
+fn cat5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Str { return cw_cat(cw_cat(cw_cat(cw_cat(a, b), c), d), e); }
+
+fn esc(s: Str) -> Str {
+    let clean: bool = true;
+    let ci: i64 = 0;
+    while ci < cw_len(s) {
+        let c: i64 = cw_byte(s, ci);
+        if c < 32 || c >= 127 || c == 92 { clean = false; };
+        ci = ci + 1;
+    }
+    if clean { return s; };
+    let outv: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < cw_len(s) {
+        let c: i64 = cw_byte(s, i);
+        if c == 10 { outv.push(92 as u8); outv.push(110 as u8); }
+        else if c == 13 { outv.push(92 as u8); outv.push(114 as u8); }
+        else if c == 9 { outv.push(92 as u8); outv.push(116 as u8); }
+        else if c == 92 { outv.push(92 as u8); outv.push(92 as u8); }
+        else if c >= 32 && c < 127 { outv.push(c as u8); }
+        else {
+            outv.push(92 as u8);
+            outv.push(120 as u8);
+            let hi: i64 = c / 16;
+            let lo: i64 = c % 16;
+            outv.push((if hi < 10 { 48 + hi } else { 87 + hi }) as u8);
+            outv.push((if lo < 10 { 48 + lo } else { 87 + lo }) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(outv);
+}
+
+fn show_trace(w: CwWorld, from: i64) -> CwWorld {
+    let i: i64 = from;
+    while i < len(w.trace) {
+        out(esc(w.trace[i]));
+        i = i + 1;
+    }
+    return w;
+}
+
+fn pj(text: string) -> JsonT {
+    match cw_parse(l(text)) {
+        Some(v) => { return v; },
+        None => { return JsonT::JNull; }
+    };
+}
+
+fn fld(key: string, value: JsonT) -> CwField { return cw_field(l(key), value); }
+fn js(s: string) -> JsonT { return JsonT::JString(l(s)); }
+fn jb(b: bool) -> JsonT { return JsonT::JBool(b); }
+fn jn(s: string) -> JsonT { return JsonT::JNumber(l(s)); }
+fn jobj(fields: Vec<CwField>) -> JsonT { return cw_obj(fields); }
+fn jarr(items: Vec<JsonT>) -> JsonT { return JsonT::JArray(items); }
+fn nof() -> Vec<CwField> { return Vec::new(); }
+fn nop() -> Vec<CwStrPair> { return Vec::new(); }
+fn hp(key: string, value: string) -> CwStrPair { return CwStrPair { key: l(key), value: l(value) }; }
+fn hdr_text(pairs: Vec<CwStrPair>) -> Str {
+    let outv: Str = l("{");
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if i > 0 { outv = cw_cat(outv, l(",")); };
+        outv = cw_cat(outv, cw_json_s(JsonT::JString(pairs[i].key)));
+        outv = cw_cat(outv, l(":"));
+        outv = cw_cat(outv, cw_json_s(JsonT::JString(pairs[i].value)));
+        i = i + 1;
+    }
+    return cw_cat(outv, l("}"));
+}
+fn noj() -> Vec<JsonT> { return Vec::new(); }
+
+fn cfg(tag: string, extra: Vec<CwField>, identities: Vec<CwField>, providers: Vec<CwProviderCfg>) -> CwConfig {
+    return CwConfig { tag: l(tag), extra_text: cw_json_s(cw_obj(extra)), identities_text: cw_json_s(cw_obj(identities)), providers: providers };
+}
+fn prov(id: string, has_name: bool, name: string, has_idn: bool, idn: string) -> CwProviderCfg {
+    return CwProviderCfg { id: l(id), has_name: has_name, name: l(name), has_identity: has_idn, identity: l(idn) };
+}
+fn noprov() -> Vec<CwProviderCfg> { return Vec::new(); }
+
+fn show_config(tag: Str, c: &CwConfig) {
+    out(cat4(tag, l("|cfg|"), c.tag, cat3(l("|extra="), c.extra_text, l(""))));
+    out(cat4(tag, l("|cfg|"), c.tag, cat3(l("|identities="), c.identities_text, l(""))));
+    let i: i64 = 0;
+    while i < len(c.providers) {
+        out(cat5(tag, l("|cfg|"), c.tag, l("|provider|"), cat5(c.providers[i].id, l("|"), if c.providers[i].has_name { c.providers[i].name } else { l("-") }, l("|"), if c.providers[i].has_identity { c.providers[i].identity } else { l("-") })));
+        i = i + 1;
+    }
+}
+
+fn key_cred(key: string) -> CwCredValue {
+    return CwCredValue { kind: 0, key: l(key), method_id: l(""), refresh: l(""), access: l(""), expires: 0, has_meta: false, meta_text: l("") };
+}
+fn oauth_cred(method: string, access: string, expires: i64, meta: Vec<CwField>) -> CwCredValue {
+    return CwCredValue { kind: 1, key: l(""), method_id: l(method), refresh: l("r1"), access: l(access), expires: expires, has_meta: true, meta_text: cw_json_s(cw_obj(meta)) };
+}
+fn ext_cred(method: string) -> CwCredValue {
+    return CwCredValue { kind: 2, key: l(""), method_id: l(method), refresh: l(""), access: l(""), expires: 0, has_meta: false, meta_text: l("") };
+}
+fn cred_entry(id: string, iid: string, label: string, v: CwCredValue) -> CwCredEntry {
+    return CwCredEntry { id: l(id), integration_id: l(iid), label: l(label), active: true, value: v };
+}
+fn mk_cmdf() -> Vec<CwField> {
+    let v: JsonT = pj("{\"type\":\"command\",\"name\":\"Cmd Id\",\"command\":[\"get-token\",\"--fast\"]}");
+    return cw_fields_of(&v);
+}
+
+fn mk_argv_cmd() -> Vec<Str> {
+    return vec_str2(l("get-token"), l("--fast"));
+}
+
+fn mk_argv_key() -> Str {
+    let argv_cmd: Vec<Str> = mk_argv_cmd();
+    return cw_argv_key(&argv_cmd);
+}
+
+fn mk_meta_owned() -> Vec<CwField> {
+    let v: JsonT = pj("{\"issuer\":\"https://issuer.example\",\"client_id\":\"client1\",\"idToken\":\"h.eyJlbWFpbCI6ImFAYi5jIiwibmFtZSI6IkEiLCJleHAiOjE5MDAwMDAwMDB9.s\"}");
+    return cw_fields_of(&v);
+}
+
+
+fn cred_s(v: &CwCredValue) -> Str {
+    if v.kind == 0 { return cat3(l("key:"), v.key, l("")); };
+    if v.kind == 2 { return cat3(l("external:"), v.method_id, l("")); };
+    let meta_s: Str = if v.has_meta { v.meta_text } else { l("-") };
+    return cat5(l("oauth:"), v.method_id, l(":"), v.access, cat5(l(":"), ns(v.expires), l(":"), meta_s, l("")));
+}
+
+fn jwt(payload: string) -> Str {
+    // header.payload.sig with base64url payload built by the
+    // harness table below (fixed strings, mirrored in oracle)
+    return l(payload);
+}
+
+fn oidc_json(name: string, issuer: string, client: string, token: string) -> JsonT {
+    let out: Str = cat5(l("{\"type\":\"oidc\",\"name\":"), cw_json_str_s(l(name)), l(",\"issuer\":"), cw_json_str_s(l(issuer)), l(""));
+    out = cat5(out, l(",\"client_id\":"), cw_json_str_s(l(client)), l(""), l(""));
+    let tok: Str = l(token);
+    if cw_len(tok) > 0 {
+        out = cat5(out, l(",\"token\":"), cw_json_str_s(tok), l(""), l(""));
+    };
+    return pj2(cw_cat(out, l("}")));
+}
+
+
+fn show_integration(tag: Str, v: &CwIntegration) {
+    out(cat5(tag, l("|int|"), v.id, l("|"), cat5(v.name, l("|"), if v.has_meta_src { v.meta_src } else { l("-") }, l("|"), if v.has_status { v.status.message } else { l("-") })));
+    let i: i64 = 0;
+    while i < len(v.methods) {
+        let m: CwMethod = v.methods[i];
+        let kind_s: Str = l("?");
+        if m.kind == 0 { kind_s = l("key"); }
+        else if m.kind == 1 { kind_s = l("oauth"); }
+        else if m.kind == 2 { kind_s = l("command"); }
+        else if m.kind == 3 { kind_s = l("external"); }
+        else if m.kind == 4 { kind_s = l("env"); };
+        out(cat5(tag, l("|method|"), v.id, l("|"), cat5(kind_s, l("|"), m.id, l("|"), if m.has_label { m.label } else { l("-") })));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(v.connections) {
+        let c: CwConn = v.connections[i];
+        if c.kind == 0 {
+            out(cat5(tag, l("|conn|"), v.id, l("|cred|"), cat5(c.id, l("|"), c.label, l("|"), cat5(c.method_name, l("|"), if c.has_status { c.status.message } else { l("-") }, l("|"), if c.has_identity { c.identity } else { l("-") }))));
+        } else {
+            out(cat5(tag, l("|conn|"), v.id, l("|env|"), c.env_name));
+        };
+        i = i + 1;
+    }
+}
+
+fn mk_integration(id: string, name: string) -> CwIntegration {
+    let methods: Vec<CwMethod> = Vec::new();
+    methods.push(CwMethod { kind: 0, id: l("key"), label: l(""), has_label: false, argv: Vec::new(), names: Vec::new(), has_form: false, form_text: l("") });
+    let conns: Vec<CwConn> = Vec::new();
+    conns.push(CwConn { kind: 1, id: l(""), label: l(""), method_name: l(""), has_status: false, status: CwStatus { message: l(""), has_url: false, url: l("") }, has_identity: false, identity: l(""), env_name: l("API_KEY") });
+    return CwIntegration {
+        id: l(id), name: l(name), has_meta_src: false, meta_src: l(""),
+        methods: methods, connections: conns, has_status: false,
+        status: CwStatus { message: l(""), has_url: false, url: l("") },
+    };
+}
+
+fn show_agent(tag: Str, a: &CwAgent) {
+    let model_s: Str = l("-");
+    if a.has_model {
+        model_s = cat5(a.model.provider_id, l("/"), a.model.model_id, l("#"), if a.model.has_variant { a.model.variant } else { l("-") });
+    };
+    out(cat5(tag, l("|agent|"), a.id, l("|"), cat5(a.name, l("|"), cw_mode_s(a.mode), l("|"), cat5(bs(a.hidden), l("|"), if a.has_desc { a.desc } else { l("-") }, l("|"), cat5(if a.has_system { a.system } else { l("-") }, l("|"), model_s, l("|"), a.rest_text)))));
+}
+
+fn show_registry(tag: Str, r: &CwRegistry, catalog: &Vec<CwSnapshot>, commands: &Vec<CwCommand>, has_dm: bool, dm: &CwModelRef) {
+    let i: i64 = 0;
+    while i < len(r.agents) { show_agent(tag, &r.agents[i]); i = i + 1; }
+    out(cat4(tag, l("|default|"), if r.has_default { r.default } else { l("-") }, l("")));
+    i = 0;
+    while i < len(catalog) {
+        out(cat5(tag, l("|provider|"), catalog[i].provider.id, l("|"), cat5(catalog[i].provider.name, l("|"), catalog[i].provider.json_text, l("|env="), ns(len(catalog[i].environment)))));
+        let j: i64 = 0;
+        while j < len(catalog[i].models) {
+            out(cat5(tag, l("|model|"), catalog[i].provider.id, l("|"), cat5(catalog[i].models[j].id, l("|"), catalog[i].models[j].name, l("|"), catalog[i].models[j].json_text)));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(commands) {
+        out(cat5(tag, l("|command|"), commands[i].name, l("|"), if commands[i].has_desc { commands[i].desc } else { l("-") }));
+        i = i + 1;
+    }
+    if has_dm {
+        out(cat5(tag, l("|default_model|"), dm.provider_id, l("/"), dm.model_id));
+    } else {
+        out(cat3(tag, l("|default_model|-"), l("")));
+    };
+}
+
+fn mk_idn1() -> Vec<CwField> {
+    let v: JsonT = pj("{\"corp\":{\"type\":\"oidc\",\"name\":\"Corp SSO\",\"issuer\":\"https://issuer.example/\",\"client_id\":\"client1\"},\"idtok\":{\"type\":\"oidc\",\"name\":\"ID Tok\",\"issuer\":\"https://issuer.example\",\"client_id\":\"client1\",\"token\":\"id\"},\"cmdid\":{\"type\":\"command\",\"name\":\"Cmd Id\",\"command\":[\"get-token\",\"--fast\"]},\"broken\":{\"type\":\"oidc\",\"name\":\"X\"}}");
+    return cw_fields_of(&v);
+}
+
+fn mk_provs() -> Vec<CwProviderCfg> {
+    let provs: Vec<CwProviderCfg> = Vec::new();
+    provs.push(prov("prov1", true, "Provider One", true, "corp"));
+    provs.push(prov("prov2", false, "", true, "cmdid"));
+    provs.push(prov("prov3", false, "", true, "ghost"));
+    provs.push(prov("prov4", false, "", false, ""));
+    return provs;
+}
+
+fn mk_meta_bad() -> Vec<CwField> {
+    let v: JsonT = pj("{\"issuer\":\"https://other.example\",\"client_id\":\"client1\"}");
+    return cw_fields_of(&v);
+}
+
+fn mk_meta1() -> Vec<CwMsgField> {
+    let v: JsonT = pj("{\"goalID\":\"g1\",\"n\":42,\"f\":1.5,\"big\":1234567.0,\"small\":0.0000123456789}");
+    match v {
+        JsonT::JObject(fields) => {
+            return cw_mj_of_json_fields(&fields);
+        },
+        _ => {
+            return Vec::new();
+        }
+    };
+}
+
+fn mk_files1() -> Vec<JsonT> {
+    let files1: Vec<JsonT> = Vec::new();
+    files1.push(pj("{\"path\":\"a.txt\"}"));
+    return files1;
+}
+
+fn mk_agents1() -> Vec<JsonT> {
+    let agents1: Vec<JsonT> = Vec::new();
+    agents1.push(pj("{\"name\":\"build\"}"));
+    return agents1;
+}
+
+fn mk_digits_text() -> Str {
+    let digits_text: Str = l("");
+    let di: i64 = 0;
+    while di < 40 { digits_text = cw_cat(digits_text, cw_sub(l("0123456789abcdef"), (di * 7 + 3) % 16, 1)); di = di + 1; }
+    return digits_text;
+}
+
+fn clone_registry(r: &CwRegistry) -> CwRegistry {
+    let agents: Vec<CwAgent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.agents) { agents.push(cw_agent_clone(&r.agents[i])); i = i + 1; }
+    return CwRegistry { agents: agents, has_default: r.has_default, default: r.default };
+}
+
+fn clone_catalog(c: &Vec<CwSnapshot>) -> Vec<CwSnapshot> {
+    let out: Vec<CwSnapshot> = Vec::new();
+    let i: i64 = 0;
+    while i < len(c) { out.push(cw_snapshot_clone(&c[i])); i = i + 1; }
+    return out;
+}
+
+fn clone_commands(c: &Vec<CwCommand>) -> Vec<CwCommand> {
+    let out: Vec<CwCommand> = Vec::new();
+    let i: i64 = 0;
+    while i < len(c) { out.push(cw_command_clone(&c[i])); i = i + 1; }
+    return out;
+}
+
+fn mk_keys() -> Vec<Str> {
+    let keys: Vec<Str> = Vec::new();
+    keys.push(l("todo")); keys.push(l("identity_status")); keys.push(l("opencode_api"));
+    keys.push(l("full_codemode")); keys.push(l("env_secrets")); keys.push(l("nope"));
+    return keys;
+}
+
+fn show_flag_channels(w: &CwWorld, keys: &Vec<Str>) {
+    let ki: i64 = 0;
+    while ki < len(keys) {
+        out(cat5(l("flag|latest|"), keys[ki], l("|"), bs(cw_flag_enabled(false, l(""), l("latest"), &w.entries, keys[ki])), l("")));
+        out(cat5(l("flag|dev|"), keys[ki], l("|"), bs(cw_flag_enabled(false, l(""), l("dev"), &w.entries, keys[ki])), l("")));
+        out(cat5(l("flag|local|"), keys[ki], l("|"), bs(cw_flag_enabled(false, l(""), l("local"), &w.entries, keys[ki])), l("")));
+        ki = ki + 1;
+    }
+}
+
+fn show_flag_env(w: &CwWorld, keys: &Vec<Str>, tag: Str, channel: Str) {
+    let ki: i64 = 0;
+    while ki < len(keys) {
+        out(cat5(tag, keys[ki], l("|"), bs(cw_flag_enabled(true, w.flags_env, channel, &w.entries, keys[ki])), l("")));
+        ki = ki + 1;
+    }
+}
+
+fn extra_of(text: string) -> Vec<CwField> {
+    let v: JsonT = pj(text);
+    return cw_fields_of(&v);
+}
+
+fn push_entry(w: CwWorld, kind: i64, config: CwConfig) -> CwWorld {
+    let cur: CwWorld = w;
+    cur.entries.push(CwEntry { kind: kind, config: config });
+    return cur;
+}
+
+fn scene_flags_world2(w: CwWorld, c2: CwConfig, c3: CwConfig) -> CwWorld {
+    let w2: CwWorld = push_entry(w, 2, c2);
+    return push_entry(w2, 3, c3);
+}
+
+fn scene_flags_world() -> CwWorld {
+    let w: CwWorld = cw_world_new();
+    w.now_bits = f64_to_bits(1700000000.0);
+    let c1: CwConfig = cfg("c1", extra_of("{\"experimental\":{\"todo\":true,\"identity_status\":true,\"all_flags\":false}}"), nof(), noprov());
+    let c2: CwConfig = cfg("c2", extra_of("{\"experimental\":{\"todo\":false}}"), nof(), noprov());
+    let c3: CwConfig = cfg("c3", nof(), nof(), noprov());
+    w.entries.push(CwEntry { kind: 0, config: c1 });
+    w.entries.push(CwEntry { kind: 1, config: cw_config_clone(&c3) });
+    return scene_flags_world2(w, c2, c3);
+}
+
+fn scene_flags_entries(w: &CwWorld) {
+    let configs: Vec<CwConfig> = cw_entries_configs(&w.entries);
+    out(cat3(l("entries|"), ns(len(configs)), l("")));
+    let ci: i64 = 0;
+    while ci < len(configs) { show_config(l("entries"), &configs[ci]); ci = ci + 1; }
+}
+
+fn scene_flags_states(w: &CwWorld) {
+    let states: Vec<CwFlagState> = cw_resolve_flags(true, w.flags_env, l("dev"), &w.entries);
+    let ki: i64 = 0;
+    while ki < len(states) {
+        out(cat5(l("flagstate|"), states[ki].key, l("|"), bs(states[ki].enabled), cat3(l("|"), states[ki].source, l(""))));
+        ki = ki + 1;
+    }
+}
+
+fn scene_flags_allflags(keys: &Vec<Str>) {
+    let w2: CwWorld = cw_world_new();
+    w2.entries.push(CwEntry { kind: 0, config: cfg("cx", extra_of("{\"experimental\":{\"all_flags\":true,\"todo\":true}}"), nof(), noprov()) });
+    let ki: i64 = 0;
+    while ki < len(keys) {
+        out(cat5(l("flag|allflags|"), keys[ki], l("|"), bs(cw_flag_enabled(false, l(""), l("latest"), &w2.entries, keys[ki])), l("")));
+        ki = ki + 1;
+    }
+}
+
+fn scene_flags_b(w: CwWorld, keys: Vec<Str>) {
+    w.has_flags_env = true;
+    w.flags_env = l(" todo , -identity_status, all, todo ");
+    show_flag_env(&w, &keys, l("flag|env|"), l("latest"));
+    w.flags_env = l("-all,todo");
+    show_flag_env(&w, &keys, l("flag|env2|"), l("dev"));
+    scene_flags_states(&w);
+    w.has_flags_env = false;
+    scene_flags_allflags(&keys);
+}
+
+fn scene_flags() {
+    let w: CwWorld = scene_flags_world();
+    scene_flags_entries(&w);
+    let keys: Vec<Str> = mk_keys();
+    show_flag_channels(&w, &keys);
+    scene_flags_b(w, keys);
+}
+
+fn scene_credentials() {
+    // ---------- credentials ----------
+    let w3: CwWorld = cw_world_new();
+    w3.now_bits = f64_to_bits(1700000000.0);
+    w3.creds.push(cred_entry("c1", "prov1", "one", key_cred("k1")));
+    w3.creds.push(cred_entry("c2", "prov1", "two", oauth_cred("oidc", "acc2", 0, nof())));
+    w3.creds.push(cred_entry("c3", "prov2", "three", ext_cred("ext1")));
+    let latest: CwOptCred = cw_latest_credential_value(&w3.creds, l("prov1"));
+    out(cat4(l("latest|prov1|"), bs(latest.has), l("|"), cred_s(&latest.value)));
+    let latest2: CwOptCred = cw_latest_credential_value(&w3.creds, l("nope"));
+    out(cat3(l("latest|nope|"), bs(latest2.has), l("")));
+    let latest3: CwOptCred = cw_latest_credential_value(&w3.creds, l("prov2"));
+    out(cat4(l("latest|prov2|"), bs(latest3.has), l("|"), cred_s(&latest3.value)));
+
+}
+
+fn mk_meta_id() -> Vec<CwField> {
+    let v: JsonT = pj("{\"issuer\":\"https://issuer.example/\",\"client_id\":\"client1\",\"idToken\":\"h.eyJlbWFpbCI6ImFAYi5jIiwibmFtZSI6IkEiLCJleHAiOjE5MDAwMDAwMDB9.s\"}");
+    return cw_fields_of(&v);
+}
+
+fn show_token(w: CwWorld, tag: Str, id: Str, use_token: bool) -> CwWorld {
+    let tok: CwTokenOut = cw_service_token(w, id);
+    let cur: CwWorld = tok.world;
+    let val: Str = if use_token && tok.res.ok { tok.res.token } else { cw_error_message(&tok.res.error) };
+    out(cat4(tag, bs(tok.res.ok), l("|"), val));
+    return cur;
+}
+
+fn scene_identity_a_setup() -> CwWorld {
+    let wid: CwWorld = cw_world_new();
+    wid.now_bits = f64_to_bits(1700000000.0);
+    wid.entries.push(CwEntry { kind: 0, config: cfg("idcfg", nof(), mk_idn1(), mk_provs()) });
+    wid.creds.push(cred_entry("s1", "identity:corp", "saved", oauth_cred("oidc", "access-1", 1900000000000, mk_meta_owned())));
+    wid.creds.push(cred_entry("s2", "identity:idtok", "saved2", oauth_cred("oidc", "access-2", 1900000000000, mk_meta_id())));
+    return wid;
+}
+
+fn scene_identity_a_tokens(wid: CwWorld) -> CwWorld {
+    let w: CwWorld = show_token(wid, l("token|corp|"), l("corp"), true);
+    return show_token(w, l("token|idtok|"), l("idtok"), true);
+}
+
+fn scene_identity_a_tokens2(wid: CwWorld) -> CwWorld {
+    let w: CwWorld = show_token(wid, l("token|ghost|"), l("ghost"), false);
+    return show_token(w, l("token|broken|"), l("broken"), false);
+}
+
+fn scene_identity_a_service(wid: CwWorld) -> CwWorld {
+    let t0: i64 = len(wid.trace);
+    let w: CwWorld = cw_identity_service(wid);
+    return show_trace(w, t0);
+}
+
+fn scene_identity_a() -> CwWorld {
+    let wid: CwWorld = scene_identity_a_setup();
+    wid = scene_identity_a_service(wid);
+    wid = scene_identity_a_tokens(wid);
+    return scene_identity_a_tokens2(wid);
+}
+
+fn show_pheaders(w: CwWorld, tag: Str, hdrs: Vec<CwStrPair>) -> CwWorld {
+    let hout: CwHeadersOut = cw_provider_headers(w, l("corp"), true, hdrs);
+    let cur: CwWorld = hout.world;
+    out(cat4(tag, bs(hout.ok), l("|"), hdr_text(hout.headers)));
+    return cur;
+}
+
+fn scene_identity_headers_a(wid: CwWorld) -> CwWorld {
+    let hdrs: Vec<CwStrPair> = Vec::new();
+    hdrs.push(hp("X-Auth", "tok {identity:corp} end"));
+    hdrs.push(hp("Authorization", "Bearer old"));
+    let w: CwWorld = show_pheaders(wid, l("pheaders|corp|"), hdrs);
+    let hdrs2: Vec<CwStrPair> = Vec::new();
+    hdrs2.push(hp("Authorization", "Bearer old"));
+    hdrs2.push(hp("X-Other", "v"));
+    return show_pheaders(w, l("pheaders|bearer|"), hdrs2);
+}
+
+fn scene_identity_headers_none(wid: CwWorld) -> CwWorld {
+    let hout3: CwHeadersOut = cw_service_headers(wid, false, nop());
+    let w: CwWorld = hout3.world;
+    out(cat5(l("headers|none|"), bs(hout3.ok), l("|"), bs(hout3.has), l("")));
+    return w;
+}
+
+fn scene_identity_headers_ghost(wid: CwWorld) -> CwWorld {
+    let hdrs4: Vec<CwStrPair> = Vec::new();
+    hdrs4.push(hp("X", "{identity:ghost}"));
+    let hout4: CwHeadersOut = cw_service_headers(wid, true, hdrs4);
+    let cur: CwWorld = hout4.world;
+    out(cat4(l("headers|ghost|"), bs(hout4.ok), l("|"), cw_error_message(&hout4.error)));
+    return cur;
+}
+
+fn scene_identity_headers_b(wid: CwWorld) -> CwWorld {
+    let w: CwWorld = scene_identity_headers_none(wid);
+    return scene_identity_headers_ghost(w);
+}
+
+fn show_cmd_token(w: CwWorld, tag: Str, use_token: bool) -> CwWorld {
+    let t: i64 = len(w.trace);
+    let tok: CwTokenOut = cw_service_token(w, l("cmdid"));
+    let cur: CwWorld = show_trace(tok.world, t);
+    let val: Str = if use_token { tok.res.token } else if tok.res.ok { tok.res.token } else { cw_error_message(&tok.res.error) };
+    out(cat4(tag, bs(tok.res.ok), l("|"), val));
+    return cur;
+}
+
+fn scene_identity_cmd(wid: CwWorld) -> CwWorld {
+    wid.script.push(script_row(2, mk_argv_key(), l("cmd-token-1\n"), l(""), 0, true, false));
+    let w: CwWorld = show_cmd_token(wid, l("token|cmd|"), false);
+    return show_cmd_token(w, l("token|cmd-cache|"), true);
+}
+
+fn show_mcp(w: CwWorld, identity: Str, tag: Str, unauth_tag: Str, show_token: bool) -> CwWorld {
+    let mt: CwMcpTokenOut = cw_mcp_token(w, l("srv1"), identity);
+    let cur: CwWorld = mt.world;
+    if show_token {
+        out(cat4(tag, bs(mt.has), l("|"), mt.token));
+    } else {
+        out(cat3(tag, bs(mt.has), l("")));
+    };
+    out(cat3(unauth_tag, cw_mcp_on_unauthorized(&cur, l("srv1"), identity), l("")));
+    return cur;
+}
+
+fn scene_identity_mcp(wid: CwWorld) -> CwWorld {
+    let w: CwWorld = show_mcp(wid, l("corp"), l("mcp|token|"), l("mcp|unauth|"), true);
+    return show_mcp(w, l("ghost"), l("mcp|token-ghost|"), l("mcp|unauth-ghost|"), false);
+}
+
+fn scene_identity_b2(wid: CwWorld) -> CwWorld {
+    let w: CwWorld = scene_identity_cmd(wid);
+    return scene_identity_mcp(w);
+}
+
+fn scene_identity_b(wid: CwWorld) -> CwWorld {
+    let w: CwWorld = scene_identity_headers_a(wid);
+    w = scene_identity_headers_b(w);
+    return scene_identity_b2(w);
+}
+
+fn mk_idn2() -> Vec<CwField> {
+    let v: JsonT = pj("{\"corp\":{\"type\":\"oidc\",\"name\":\"Corp SSO\",\"issuer\":\"https://issuer.example\",\"client_id\":\"client1\"}}");
+    return cw_fields_of(&v);
+}
+
+fn mk_idn3() -> Vec<CwField> {
+    let v: JsonT = pj("{\"idtok\":{\"type\":\"oidc\",\"name\":\"ID Tok\",\"issuer\":\"https://issuer.example\",\"client_id\":\"client1\",\"token\":\"id\"}}");
+    return cw_fields_of(&v);
+}
+
+fn mk_idn4() -> Vec<CwField> {
+    let v: JsonT = pj("{\"cmdid\":{\"type\":\"command\",\"name\":\"Cmd Id\",\"command\":[\"get-token\",\"--fast\"]}}");
+    return cw_fields_of(&v);
+}
+
+fn mk_meta_exp() -> Vec<CwField> {
+    let v: JsonT = pj("{\"issuer\":\"https://issuer.example\",\"client_id\":\"client1\",\"idToken\":\"h.eyJleHAiOjEwMDAwMDAwMDB9.s\"}");
+    return cw_fields_of(&v);
+}
+
+fn refresh_world() -> CwWorld {
+    let wr: CwWorld = cw_world_new();
+    wr.now_bits = f64_to_bits(1700000000.0);
+    wr.entries.push(CwEntry { kind: 0, config: cfg("rcfg", nof(), mk_idn2(), noprov()) });
+    wr.creds.push(cred_entry("r1", "identity:corp", "old", oauth_cred("oidc", "old-acc", 1700000010000, mk_meta_owned())));
+    return wr;
+}
+
+fn show_refresh_token(w: CwWorld, tag: Str, use_token: bool) {
+    let w1: CwWorld = cw_identity_service(w);
+    let t: i64 = len(w1.trace);
+    let tok: CwTokenOut = cw_service_token(w1, l("corp"));
+    let cur: CwWorld = show_trace(tok.world, t);
+    let val: Str = if use_token { tok.res.token } else { cw_error_message(&tok.res.error) };
+    out(cat4(tag, bs(tok.res.ok), l("|"), val));
+}
+
+fn scene_refresh_ok() {
+    let wr: CwWorld = refresh_world();
+    wr.script.push(CwScriptRow { kind: 0, key: l(""), text: l(""), text2: l(""), err: l(""), n1: 0, b1: false, b2: false, value: oauth_cred("oidc", "new-acc", 1900000000000, mk_meta_owned()) });
+    show_refresh_token(wr, l("token|refresh|"), true);
+}
+
+fn scene_refresh_rejected() {
+    let wr: CwWorld = refresh_world();
+    wr.script.push(script_row(0, l(""), l(""), l(""), 1, false, false));
+    show_refresh_token(wr, l("token|rejected|"), false);
+}
+
+fn scene_not_owned() {
+    let wr: CwWorld = cw_world_new();
+    wr.now_bits = f64_to_bits(1700000000.0);
+    wr.entries.push(CwEntry { kind: 0, config: cfg("rcfg", nof(), mk_idn2(), noprov()) });
+    wr.creds.push(cred_entry("r1", "identity:corp", "bad", oauth_cred("oidc", "acc", 1900000000000, mk_meta_bad())));
+    let w1: CwWorld = cw_identity_service(wr);
+    let tok: CwTokenOut = cw_service_token(w1, l("corp"));
+    out(cat4(l("token|notowned|"), bs(tok.res.ok), l("|"), cw_error_message(&tok.res.error)));
+}
+
+fn scene_id_expired() {
+    let wr: CwWorld = cw_world_new();
+    wr.now_bits = f64_to_bits(1700000000.0);
+    wr.entries.push(CwEntry { kind: 0, config: cfg("rcfg", nof(), mk_idn3(), noprov()) });
+    wr.creds.push(cred_entry("r1", "identity:idtok", "exp", oauth_cred("oidc", "acc", 1900000000000, mk_meta_exp())));
+    let w1: CwWorld = cw_identity_service(wr);
+    let tok: CwTokenOut = cw_service_token(w1, l("idtok"));
+    out(cat4(l("token|idexpired|"), bs(tok.res.ok), l("|"), cw_error_message(&tok.res.error)));
+}
+
+fn cmd_world(stdout: Str, exit_code: i64) -> CwWorld {
+    let wc: CwWorld = cw_world_new();
+    wc.now_bits = f64_to_bits(1700000000.0);
+    wc.entries.push(CwEntry { kind: 0, config: cfg("ccfg", nof(), mk_idn4(), noprov()) });
+    wc.script.push(script_row(2, mk_argv_key(), stdout, l(""), exit_code, true, false));
+    return cw_identity_service(wc);
+}
+
+fn show_cmd_case(stdout: Str, exit_code: i64, tag: Str, use_token: bool) -> CwWorld {
+    let wc: CwWorld = cmd_world(stdout, exit_code);
+    let tok: CwTokenOut = cw_service_token(wc, l("cmdid"));
+    let cur: CwWorld = tok.world;
+    let val: Str = if use_token { tok.res.token } else { cw_error_message(&tok.res.error) };
+    out(cat4(tag, bs(tok.res.ok), l("|"), val));
+    return cur;
+}
+
+fn scene_cmd_failures_a() {
+    let w1: CwWorld = show_cmd_case(l(""), 3, l("token|cmdexit|"), false);
+    let w2: CwWorld = show_cmd_case(l("{\"token\":\"jtok\",\"expires_at\":1900000000}"), 0, l("token|cmdjson|"), true);
+}
+
+fn scene_cmd_failures_b() {
+    let w3: CwWorld = show_cmd_case(l("{\"token\":\"jtok\",\"expires_at\":\"2030-01-02T03:04:05.250+01:30\"}"), 0, l("token|cmdiso|"), true);
+    out(cat3(l("cmdiso|expires|"), ns(cw_svc_cache_expires(&w3, l("cmdid"))), l("")));
+    let w4: CwWorld = show_cmd_case(l("{\"token\":\"jtok\",\"expires_at\":\"junk\"}"), 0, l("token|cmdbadexp|"), false);
+}
+
+fn scene_identity_c() {
+    scene_refresh_ok();
+    scene_refresh_rejected();
+    scene_not_owned();
+    scene_id_expired();
+    scene_cmd_failures_a();
+    scene_cmd_failures_b();
+}
+
+fn connect_world(with_creds: bool) -> CwWorld {
+    let w: CwWorld = cw_world_new();
+    w.now_bits = f64_to_bits(1700000000.0);
+    w.entries.push(CwEntry { kind: 0, config: cfg("cncfg", extra_of("{\"experimental\":{\"identity_status\":true}}"), mk_idn1(), mk_provs()) });
+    if with_creds {
+        w.creds.push(cred_entry("s1", "identity:corp", "saved", oauth_cred("oidc", "access-1", 1900000000000, mk_meta_owned())));
+        w.creds.push(cred_entry("s0", "identity:corp", "older", oauth_cred("oidc", "access-0", 1900000000000, mk_meta_bad())));
+    };
+    return w;
+}
+
+fn show_registered(tag: Str, registered: &Vec<CwIntegration>) {
+    let ii: i64 = 0;
+    while ii < len(registered) { show_integration(tag, &registered[ii]); ii = ii + 1; }
+}
+
+fn push_int(ints: Vec<CwIntegration>, id: string, name: string) -> Vec<CwIntegration> {
+    let out: Vec<CwIntegration> = ints;
+    out.push(mk_integration(id, name));
+    return out;
+}
+
+fn mk_ints() -> Vec<CwIntegration> {
+    let ints: Vec<CwIntegration> = Vec::new();
+    ints = push_int(ints, "prov1", "P1");
+    ints = push_int(ints, "prov2", "P2");
+    ints = push_int(ints, "prov3", "P3");
+    ints = push_int(ints, "prov4", "P4");
+    return push_int(ints, "other", "Other");
+}
+
+fn scene_connect_a() {
+    let w: CwWorld = connect_world(true);
+    let registered: Vec<CwIntegration> = cw_connect_integrations(&w, mk_ints());
+    show_registered(l("connect"), &registered);
+}
+
+fn scene_connect_b() {
+    let w: CwWorld = connect_world(false);
+    let ints: Vec<CwIntegration> = Vec::new();
+    ints.push(mk_integration("prov1", "P1"));
+    let registered: Vec<CwIntegration> = cw_connect_integrations(&w, ints);
+    show_registered(l("connect2"), &registered);
+}
+
+fn scene_connect() {
+    scene_connect_a();
+    scene_connect_b();
+}
+
+fn show_attach(w: CwWorld) -> CwWorld {
+    let t: i64 = len(w.trace);
+    let w2: CwWorld = cw_attach_serve_db(w, l("/dir"), l("proj1"));
+    return show_trace(w2, t);
+}
+
+fn scene_attach_b(wa: CwWorld) {
+    let w: CwWorld = show_attach(wa);
+    let w2: CwWorld = show_attach(w);
+}
+
+fn scene_attach() {
+    let wa: CwWorld = cw_world_new();
+    wa = show_attach(wa);
+    wa.has_db = true;
+    wa.db_token = 7;
+    scene_attach_b(wa);
+}
+
+fn compact_world() -> CwWorld {
+    let wc: CwWorld = cw_world_new();
+    wc.now_bits = f64_to_bits(1700000000.0);
+    wc.has_deep = true;
+    wc.sessions.push(CwSession { id: l("ses1"), has_title: false, title: l(""), has_revert: false, revert_msg: l(""), messages: Vec::new() });
+    return wc;
+}
+
+fn show_compact(w: CwWorld, session: Str) -> CwWorld {
+    let t: i64 = len(w.trace);
+    let w2: CwWorld = cw_compact_admission(w, session);
+    return show_trace(w2, t);
+}
+
+fn show_compact_inbox(w: &CwWorld) {
+    out(cat3(l("compact|inbox|"), ns(len(w.inbox)), l("")));
+    let ii: i64 = 0;
+    while ii < len(w.inbox) {
+        out(cat5(l("compact|item|"), w.inbox[ii].id, l("|"), w.inbox[ii].kind, cat5(l("|"), w.inbox[ii].delivery, l("|"), ns(w.inbox[ii].admitted_after), l(""))));
+        ii = ii + 1;
+    }
+}
+
+fn scene_compact_a() {
+    let wc: CwWorld = compact_world();
+    wc = show_compact(wc, l("ses1"));
+    wc = show_compact(wc, l("ses1"));
+    wc = show_compact(wc, l("ghost"));
+    show_compact_inbox(&wc);
+}
+
+fn compact_conflict_world() -> CwWorld {
+    let wc: CwWorld = cw_world_new();
+    wc.now_bits = f64_to_bits(1700000000.0);
+    wc.has_deep = true;
+    let msgs: Vec<CwMsg> = Vec::new();
+    msgs.push(CwMsg { id: l("msg_1"), kind: 0, text: l("hi"), has_desc: false, desc: l(""), has_meta: false, meta_text: l(""), has_files: false, files_text: l(""), has_agents: false, agents_text: l(""), has_skills: false, skills_text: l("") });
+    wc.sessions.push(CwSession { id: l("ses1"), has_title: false, title: l(""), has_revert: false, revert_msg: l(""), messages: msgs });
+    return wc;
+}
+
+fn scene_compact_b() {
+    let wc: CwWorld = compact_conflict_world();
+    let w2: CwWorld = show_compact(wc, l("ses1"));
+}
+
+fn scene_compact() {
+    scene_compact_a();
+    scene_compact_b();
+}
+
+fn show_namespace() {
+    out(cat3(l("namespace|"), cw_plugin_storage_namespace(l("opencode.goal")), l("")));
+    out(cat3(l("namespace|empty|"), cw_plugin_storage_namespace(l("")), l("")));
+    out(cat3(l("namespace|utf|"), cw_plugin_storage_namespace(l("aB09")), l("")));
+}
+
+fn st_set(w: CwWorld, key: Str, json: string) -> CwWorld {
+    let v: JsonT = pj(json);
+    return cw_goal_storage_set(w, key, v);
+}
+
+fn scene_storage_mem_a(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = st_set(w, l("session:ses1"), "{\"id\":\"g1\"}");
+    let w2: CwWorld = st_set(w1, l("session:ses2"), "{\"id\":\"g2\"}");
+    return st_set(w2, l("other"), "[1,2]");
+}
+
+fn scene_storage_mem_b(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_goal_storage_get(w, l("session:ses1"));
+    let w2: CwWorld = cw_goal_storage_get(w1, l("missing"));
+    return cw_goal_storage_scan(w2, l("session:"));
+}
+
+fn scene_storage_mem_c(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_goal_storage_remove(w, l("session:ses1"));
+    let w2: CwWorld = cw_goal_storage_get(w1, l("session:ses1"));
+    return cw_goal_storage_scan(w2, l(""));
+}
+
+fn scene_storage_mem_tail(w: CwWorld, t: i64) {
+    let w2: CwWorld = scene_storage_mem_c(w);
+    let w3: CwWorld = show_trace(w2, t);
+}
+
+fn scene_storage_mem() {
+    let ws: CwWorld = cw_world_new();
+    ws.now_bits = f64_to_bits(1700000000.0);
+    let t: i64 = len(ws.trace);
+    ws = cw_goal_storage_init(ws);
+    ws = scene_storage_mem_a(ws);
+    ws = scene_storage_mem_b(ws);
+    scene_storage_mem_tail(ws, t);
+}
+
+fn scene_storage_db_a(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = st_set(w, l("session:ses1"), "{\"id\":\"g1\"}");
+    w1.now_bits = f64_to_bits(1700000005.0);
+    let w2: CwWorld = st_set(w1, l("session:ses1"), "{\"id\":\"g1b\"}");
+    return st_set(w2, l("session:ses2"), "{\"id\":\"g2\"}");
+}
+
+fn scene_storage_db_b(w: CwWorld) -> CwWorld {
+    w.db_rows.push(CwDbRow { kind: 0, key: cat3(cw_plugin_storage_namespace(l("opencode.goal")), l("session:bad"), l("")), text: l("not json"), n1: 1, n2: 1, b1: false });
+    let w1: CwWorld = cw_goal_storage_get(w, l("session:ses1"));
+    return cw_goal_storage_get(w1, l("session:bad"));
+}
+
+fn scene_storage_db_c(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_goal_storage_scan(w, l("session:"));
+    let w2: CwWorld = cw_goal_storage_remove(w1, l("session:ses2"));
+    return cw_goal_storage_scan(w2, l("session:"));
+}
+
+fn scene_storage_db_tail(w: CwWorld, t: i64) {
+    let w2: CwWorld = scene_storage_db_c(w);
+    let w3: CwWorld = show_trace(w2, t);
+}
+
+fn scene_storage_db() {
+    let wd: CwWorld = cw_world_new();
+    wd.now_bits = f64_to_bits(1700000000.0);
+    wd.has_db = true;
+    wd.db_token = 7;
+    let t: i64 = len(wd.trace);
+    wd = cw_goal_storage_init(wd);
+    wd = scene_storage_db_a(wd);
+    wd = scene_storage_db_b(wd);
+    scene_storage_db_tail(wd, t);
+}
+
+fn scene_storage() {
+    show_namespace();
+    scene_storage_mem();
+    scene_storage_db();
+}
+
+fn timers_arm_a(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_arm_timer(w, l("ses1"), 2000, 1, 2);
+    let w2: CwWorld = cw_arm_timer(w1, l("ses2"), 1000, 2, 1);
+    let w3: CwWorld = cw_arm_timer(w2, l("ses1"), 5000, 3, 0);
+    out(cat4(l("timer|has|ses1|"), bs(cw_has_timer(&w3, l("ses1"))), l("|"), bs(cw_has_timer(&w3, l("ghost")))));
+    return w3;
+}
+
+fn timers_fire_a(w: CwWorld) -> CwWorld {
+    w.now_bits = f64_to_bits(1001.0);
+    let w1: CwWorld = cw_fire_due(w);
+    w1.now_bits = f64_to_bits(1006.0);
+    return cw_fire_due(w1);
+}
+
+fn timers_fire_b(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_arm_timer(w, l("ses3"), 0 - 1000, 1, 2);
+    return cw_fire_due(w1);
+}
+
+fn timers_disarm(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_arm_timer(w, l("ses4"), 3000, 1, 2);
+    let w2: CwWorld = cw_disarm_timer(w1, l("ses4"));
+    let w3: CwWorld = cw_arm_timer(w2, l("ses5"), 3000, 1, 2);
+    return cw_disarm_all_timers(w3);
+}
+
+fn scene_timers_a_tail(w: CwWorld, t: i64) {
+    let w2: CwWorld = timers_fire_b(w);
+    let w3: CwWorld = timers_disarm(w2);
+    let w4: CwWorld = show_trace(w3, t);
+}
+
+fn scene_timers_a() {
+    let wt: CwWorld = cw_world_new();
+    wt.now_bits = f64_to_bits(1000.0);
+    let t: i64 = len(wt.trace);
+    wt = timers_arm_a(wt);
+    wt = timers_fire_a(wt);
+    scene_timers_a_tail(wt, t);
+}
+
+fn scene_timers_b() {
+    let wt: CwWorld = cw_world_new();
+    wt.now_bits = f64_to_bits(1000.0);
+    let t: i64 = len(wt.trace);
+    wt = cw_disarm_timer(wt, l("x"));
+    wt = cw_disarm_all_timers(wt);
+    wt = show_trace(wt, t);
+}
+
+fn scene_timers() {
+    scene_timers_a();
+    scene_timers_b();
+}
+
+fn scene_boot() {
+    // ---------- boot id ----------
+    let wb: CwWorld = cw_world_new();
+    let digits_text: Str = l("");
+    let di: i64 = 0;
+    while di < 40 { digits_text = cw_cat(digits_text, cw_sub(l("0123456789abcdef"), (di * 7 + 3) % 16, 1)); di = di + 1; }
+    wb.rand_text = digits_text;
+    wb = cw_boot_id(wb);
+    out(cat3(l("boot|"), wb.boot, l("")));
+    out(cat3(l("bootfmt|"), bs(boot_shape_ok(wb.boot)), l("")));
+    let wb2: CwWorld = cw_boot_id(wb);
+    out(cat3(l("boot|again|"), wb2.boot, l("")));
+
+}
+
+fn goal_world() -> CwWorld {
+    let wg: CwWorld = cw_world_new();
+    wg.now_bits = f64_to_bits(1700000000.0);
+    wg.has_deep = true;
+    wg.has_wake = true;
+    wg.has_on_enqueued = true;
+    wg.has_on_title = true;
+    let gmsgs: Vec<CwMsg> = Vec::new();
+    gmsgs.push(CwMsg { id: l("m0"), kind: 0, text: l("first"), has_desc: false, desc: l(""), has_meta: false, meta_text: l(""), has_files: false, files_text: l(""), has_agents: false, agents_text: l(""), has_skills: false, skills_text: l("") });
+    wg.sessions.push(CwSession { id: l("ses1"), has_title: false, title: l(""), has_revert: false, revert_msg: l(""), messages: gmsgs });
+    return wg;
+}
+
+fn show_goal_inbox(w: &CwWorld) {
+    out(cat3(l("goal|inbox|"), ns(len(w.inbox)), l("")));
+    let gi: i64 = 0;
+    while gi < len(w.inbox) {
+        if !cw_eq(w.inbox[gi].id, l("")) {
+            out(cat5(l("goal|item|"), w.inbox[gi].id, l("|"), w.inbox[gi].kind, cat5(l("|"), bs(w.inbox[gi].wake), l("|"), cw_inbox_item_json(&w.inbox[gi]), l(""))));
+        };
+        gi = gi + 1;
+    }
+}
+
+fn scene_goal_a_synth(wg: CwWorld) -> CwWorld {
+    let t: i64 = len(wg.trace);
+    let w1: CwWorld = cw_ops_synthetic(wg, l("ses1"), l("syn text"), true, l("desc1"), mk_meta1(), 0);
+    let w2: CwWorld = cw_ops_synthetic(w1, l("ses1"), l("syn2"), false, l(""), mk_meta1(), 1);
+    return show_trace(w2, t);
+}
+
+fn scene_goal_a() -> CwWorld {
+    let wg: CwWorld = goal_world();
+    wg = scene_goal_a_synth(wg);
+    show_goal_inbox(&wg);
+    return wg;
+}
+
+fn goal_b_staged(wg: CwWorld) -> CwWorld {
+    wg.script.push(script_row(8, l("ses1"), l("r"), l(""), 0, false, false));
+    wg.sessions[0].has_revert = true;
+    wg.sessions[0].revert_msg = l("m0");
+    let t: i64 = len(wg.trace);
+    let w1: CwWorld = cw_ops_synthetic(wg, l("ses1"), l("syn3"), false, l(""), mk_meta1(), 0);
+    return show_trace(w1, t);
+}
+
+fn count_msgs(w: &CwWorld, sidx: i64) -> i64 {
+    let n: i64 = 0;
+    let i: i64 = 0;
+    while i < len(w.sessions[sidx].messages) {
+        if !cw_eq(w.sessions[sidx].messages[i].id, l("")) { n = n + 1; };
+        i = i + 1;
+    }
+    return n;
+}
+
+fn goal_b_prompt(wg: CwWorld) -> CwWorld {
+    let input: CwPromptInput = CwPromptInput { files_text: cw_json_s(JsonT::JArray(mk_files1())), agents_text: cw_json_s(JsonT::JArray(mk_agents1())), skills_text: l("[]"), delivery: 1 };
+    let t: i64 = len(wg.trace);
+    let w1: CwWorld = cw_ops_prompt(wg, l("ses1"), input, l("do it"), mk_meta1());
+    let w2: CwWorld = show_trace(w1, t);
+    out(cat3(l("goal|msgs|"), ns(count_msgs(&w2, 0)), l("")));
+    return w2;
+}
+
+fn goal_b_title(wg: CwWorld) -> CwWorld {
+    let t: i64 = len(wg.trace);
+    let w1: CwWorld = cw_ops_update_title(wg, l("ses1"), l("New Title"));
+    let w2: CwWorld = cw_ops_update_title(w1, l("ghost"), l("Nope"));
+    let w3: CwWorld = cw_ops_history(w2, l("ses1"));
+    let w4: CwWorld = cw_ops_history(w3, l("ghost"));
+    return show_trace(w4, t);
+}
+
+fn goal_b_fallback_a(wg: CwWorld) -> CwWorld {
+    let t: i64 = len(wg.trace);
+    let w1: CwWorld = cw_ops_synthetic(wg, l("ses1"), l("fallback syn"), true, l("d"), mk_meta1(), 0);
+    let input: CwPromptInput = CwPromptInput { files_text: cw_json_s(JsonT::JArray(mk_files1())), agents_text: l("[]"), skills_text: cw_json_s(JsonT::JArray(mk_agents1())), delivery: 0 };
+    return cw_ops_prompt(w1, l("ses1"), input, l("fallback prompt"), mk_meta1());
+}
+
+fn goal_b_fallback_b(wg: CwWorld) {
+    let input: CwPromptInput = CwPromptInput { files_text: cw_json_s(JsonT::JArray(mk_files1())), agents_text: l("[]"), skills_text: cw_json_s(JsonT::JArray(mk_agents1())), delivery: 0 };
+    let w1: CwWorld = cw_ops_prompt(wg, l("ghost"), input, l("lost"), mk_meta1());
+    let w2: CwWorld = cw_ops_history(w1, l("ses1"));
+    let w3: CwWorld = show_trace(w2, 0);
+}
+
+fn scene_goal_b_fallback() {
+    let wg: CwWorld = cw_world_new();
+    wg.now_bits = f64_to_bits(1700000000.0);
+    wg.sessions.push(CwSession { id: l("ses1"), has_title: false, title: l(""), has_revert: false, revert_msg: l(""), messages: Vec::new() });
+    let w1: CwWorld = goal_b_fallback_a(wg);
+    goal_b_fallback_b(w1);
+}
+
+fn scene_goal_b_main(wg: CwWorld) {
+    let w1: CwWorld = goal_b_staged(wg);
+    let w2: CwWorld = goal_b_prompt(w1);
+    let w3: CwWorld = goal_b_title(w2);
+}
+
+fn scene_goal_b(wg: CwWorld) {
+    scene_goal_b_main(wg);
+    scene_goal_b_fallback();
+}
+
+fn push_session(w: CwWorld, id: string) -> CwWorld {
+    let cur: CwWorld = w;
+    cur.sessions.push(CwSession { id: l(id), has_title: false, title: l(""), has_revert: false, revert_msg: l(""), messages: Vec::new() });
+    return cur;
+}
+
+fn goal_c_seed_a(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = st_set(w, l("session:ses1"), "{\"id\":\"g1\",\"objective\":\"obj\",\"status\":\"active\",\"rounds\":2,\"maxRounds\":50,\"boot\":\"other-boot\",\"updatedAt\":1699999000000}");
+    return st_set(w1, l("session:ses2"), "{\"id\":\"g2\",\"objective\":\"obj2\",\"status\":\"paused\",\"reason\":\"r\",\"rounds\":1,\"maxRounds\":50,\"boot\":\"other-boot\",\"updatedAt\":1699999000000}");
+}
+
+fn goal_c_seed_b(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = st_set(w, l("session:gone"), "{\"id\":\"g3\",\"objective\":\"obj3\",\"status\":\"active\",\"rounds\":0,\"maxRounds\":50,\"boot\":\"other-boot\",\"updatedAt\":1699999000000}");
+    return st_set(w1, l("session:bad"), "{\"id\":\"g4\"}");
+}
+
+fn goal_c_mem_run(w: CwWorld, t: i64) {
+    let w1: CwWorld = cw_goal_create(w);
+    let w2: CwWorld = cw_goal_storage_scan(w1, l("session:"));
+    let w3: CwWorld = show_trace(w2, t);
+}
+
+fn goal_c_mem_setup() -> CwWorld {
+    let wg: CwWorld = cw_world_new();
+    wg.now_bits = f64_to_bits(1700000000.0);
+    wg.rand_text = mk_digits_text();
+    wg = push_session(wg, "ses1");
+    return push_session(wg, "ses2");
+}
+
+fn scene_goal_c_mem() {
+    let wg: CwWorld = goal_c_mem_setup();
+    let t: i64 = len(wg.trace);
+    wg = goal_c_seed_a(wg);
+    wg = goal_c_seed_b(wg);
+    goal_c_mem_run(wg, t);
+}
+
+fn goal_c_db_setup() -> CwWorld {
+    let wg: CwWorld = cw_world_new();
+    wg.now_bits = f64_to_bits(1700000000.0);
+    wg.rand_text = mk_digits_text();
+    wg.has_db = true;
+    wg.db_token = 7;
+    return push_session(wg, "ses1");
+}
+
+fn scene_goal_c_db_run(wg: CwWorld, t: i64) {
+    let w1: CwWorld = cw_goal_create(wg);
+    let w2: CwWorld = show_trace(w1, t);
+}
+
+fn scene_goal_c_db() {
+    let wg: CwWorld = goal_c_db_setup();
+    let t: i64 = len(wg.trace);
+    wg = st_set(wg, l("session:ses1"), "{\"id\":\"g1\",\"objective\":\"obj\",\"status\":\"active\",\"rounds\":2,\"maxRounds\":50,\"boot\":\"other-boot\",\"updatedAt\":1699999000000}");
+    scene_goal_c_db_run(wg, t);
+}
+
+fn scene_goal_c() {
+    scene_goal_c_mem();
+    scene_goal_c_db();
+}
+
+struct SeedState { reg: CwRegistry, catalog: Vec<CwSnapshot>, commands: Vec<CwCommand> }
+
+fn scene_seed() -> SeedState {
+    // ---------- seed / merge ----------
+    let reg: CwRegistry = CwRegistry { agents: Vec::new(), has_default: true, default: l("build") };
+    let a1: CwAgent = cw_default_agent(l("build"));
+    a1.has_desc = true; a1.desc = l("main agent");
+    a1.has_system = true; a1.system = l("sys");
+    a1.has_model = true;
+    a1.model = CwModelRef { provider_id: l("p1"), model_id: l("m1"), has_variant: true, variant: l("high") };
+    a1.rest_text = l("{\"color\":\"red\",\"steps\":5,\"instructions\":\"ins\",\"permissions\":[\"*:*:allow\"]}");
+    reg.agents.push(a1);
+    let a2: CwAgent = cw_default_agent(l("explore"));
+    a2.mode = 0;
+    a2.hidden = true;
+    reg.agents.push(a2);
+    let catalog: Vec<CwSnapshot> = Vec::new();
+    let models1: Vec<CwModel> = Vec::new();
+    models1.push(CwModel { id: l("m1"), name: l("Model 1"), json_text: l("{\"id\":\"m1\",\"providerID\":\"p1\",\"name\":\"Model 1\",\"limit\":{\"context\":1000}}") });
+    models1.push(CwModel { id: l("m2"), name: l("Model 2"), json_text: l("{\"id\":\"m2\",\"providerID\":\"p1\",\"name\":\"Model 2\"}") });
+    catalog.push(CwSnapshot { provider: CwProvider { id: l("p1"), name: l("Provider 1"), json_text: l("{\"id\":\"p1\",\"name\":\"Provider 1\"}") }, models: models1, environment: vec_str1(l("P1_KEY")) });
+    let commands: Vec<CwCommand> = Vec::new();
+    commands.push(CwCommand { name: l("goal"), has_desc: true, desc: l("goal cmd") });
+    commands.push(CwCommand { name: l("help"), has_desc: false, desc: l("") });
+    out(cat3(l("seed|"), cw_json_s(cw_plugin_seed_state(&reg, &catalog, &commands)), l("")));
+    out(cat3(l("seed|agent|"), cw_json_s(cw_agent_seed_json(&a1)), l("")));
+    let transforms: JsonT = pj("{\"agent\":{\"agents\":[{\"id\":\"build\",\"name\":\"Build2\",\"mode\":\"all\",\"hidden\":true,\"description\":\"new desc\",\"model\":{\"providerID\":\"p2\",\"id\":\"mx\"}},{\"id\":\"newagent\",\"system\":\"s2\"},{\"name\":\"noid\"}],\"default\":\"newagent\"},\"provider\":[{\"provider\":{\"id\":\"p2\",\"name\":\"Provider 2\"},\"models\":[{\"id\":\"mx\",\"providerID\":\"p2\",\"name\":\"MX\"},{\"id\":\"bad\"}]}],\"model\":{\"models\":{\"p2\":[{\"id\":\"my\",\"providerID\":\"p2\",\"name\":\"MY\"}]},\"defaultModel\":{\"providerID\":\"p2\",\"modelID\":\"my\"}},\"command\":[{\"name\":\"goal\",\"description\":\"goal v2\"},{\"name\":\"extra\"},{\"description\":\"noname\"}]}");
+    let merged: CwMergeOut = cw_merge_transforms(reg, catalog, commands, &transforms);
+    show_registry(l("merge"), &merged.agents, &merged.catalog, &merged.commands, merged.has_default_model, &merged.default_model);
+    let empty_t: JsonT = pj("{}");
+    let merged2: CwMergeOut = cw_merge_transforms(merged.agents, merged.catalog, merged.commands, &empty_t);
+    show_registry(l("merge2"), &merged2.agents, &merged2.catalog, &merged2.commands, merged2.has_default_model, &merged2.default_model);
+    let weird_t: JsonT = pj("{\"agent\":{\"agents\":\"nope\"},\"provider\":[],\"command\":\"x\",\"model\":{\"models\":[]}}");
+    let merged3: CwMergeOut = cw_merge_transforms(merged2.agents, merged2.catalog, merged2.commands, &weird_t);
+    show_registry(l("merge3"), &merged3.agents, &merged3.catalog, &merged3.commands, merged3.has_default_model, &merged3.default_model);
+
+    return SeedState { reg: reg, catalog: catalog, commands: commands };
+}
+
+struct LoadState { wp: CwWorld, notif: CwNotification, catalog: Vec<CwSnapshot>, commands: Vec<CwCommand> }
+
+fn load_a_empty(wp: CwWorld, seed: &SeedState) -> CwWorld {
+    let t: i64 = len(wp.trace);
+    let lo: CwLoadOut = cw_load_plugins(wp, false, clone_registry(&seed.reg), clone_catalog(&seed.catalog), clone_commands(&seed.commands));
+    let w: CwWorld = show_trace(lo.world, t);
+    out(cat3(l("load0|wiring|"), ns(lo.wiring), l("")));
+    return w;
+}
+
+fn load_a_plan(wp: CwWorld) -> CwWorld {
+    wp.plan_items.push(CwPlanItem { target: l("./localplug"), options_text: l("{}"), kind: 0, has_name: false, name: l("") });
+    wp.plan_items.push(CwPlanItem { target: l("pkg-a"), options_text: l("{\"k\":1}"), kind: 1, has_name: false, name: l("") });
+    wp.plan_items.push(CwPlanItem { target: l("pkg-b"), options_text: l("{}"), kind: 1, has_name: false, name: l("") });
+    return wp;
+}
+
+fn load_a_scripts(wp: CwWorld) -> CwWorld {
+    wp.script.push(script_row(5, l("pkg-a"), l("/installed/pkg-a"), l("pkg-a-name"), 0, true, false));
+    wp.script.push(script_row(5, l("pkg-b"), l(""), l(""), 0, false, false));
+    wp.script.push(CwScriptRow { kind: 6, key: l("./localplug"), text: l("{\"command\":[{\"name\":\"localcmd\",\"description\":\"lc\"}]}"), text2: l(""), err: l(""), n1: 0, b1: true, b2: false, value: key_cred("") });
+    wp.script.push(CwScriptRow { kind: 6, key: l("/installed/pkg-a"), text: l("{\"agent\":{\"agents\":[{\"id\":\"build\",\"name\":\"Build3\"}]}}"), text2: l("{\"title\":\"Edited\",\"skip\":false,\"attention\":false,\"data\":{\"x\":1}}"), err: l(""), n1: 0, b1: true, b2: true, value: key_cred("") });
+    return wp;
+}
+
+fn load_a_first(wp: CwWorld, seed: &SeedState) -> CwWorld {
+    let t: i64 = len(wp.trace);
+    let lo: CwLoadOut = cw_load_plugins(wp, true, clone_registry(&seed.reg), clone_catalog(&seed.catalog), clone_commands(&seed.commands));
+    let w: CwWorld = show_trace(lo.world, t);
+    out(cat3(l("load1|wiring|"), ns(lo.wiring), l("")));
+    show_registry(l("load1"), &lo.agents, &lo.catalog, &lo.commands, lo.has_default_model, &lo.default_model);
+    return w;
+}
+
+fn load_a_push(wp: CwWorld, notif: CwNotification) -> CwWorld {
+    let t: i64 = len(wp.trace);
+    let po: CwPushOut = cw_push_invoke(wp, notif);
+    let w: CwWorld = show_trace(po.world, t);
+    out(cat5(l("push|res|"), ns(po.kind), l("|"), po.notification.title, cat5(l("|"), po.notification.body, l("|"), bs(po.notification.attention), cat3(l("|"), po.notification.data_text, l("")))));
+    return w;
+}
+
+fn load_a_reload(wp: CwWorld, seed: &SeedState) -> CwWorld {
+    let t: i64 = len(wp.trace);
+    let lo: CwLoadOut = cw_load_plugins(wp, true, clone_registry(&seed.reg), clone_catalog(&seed.catalog), clone_commands(&seed.commands));
+    let w: CwWorld = show_trace(lo.world, t);
+    out(cat3(l("load2|wiring|"), ns(lo.wiring), l("")));
+    return w;
+}
+
+fn mk_load_state(wp: CwWorld, notif: CwNotification, catalog: Vec<CwSnapshot>, commands: Vec<CwCommand>) -> LoadState {
+    return LoadState { wp: wp, notif: notif, catalog: catalog, commands: commands };
+}
+
+fn scene_load_a_tail3(wp: CwWorld, seed: SeedState, notif: CwNotification) -> LoadState {
+    let w3: CwWorld = load_a_reload(wp, &seed);
+    return mk_load_state(w3, notif, seed.catalog, seed.commands);
+}
+
+fn scene_load_a_tail2(wp: CwWorld, seed: SeedState, notif: CwNotification) -> LoadState {
+    let w2: CwWorld = load_a_push(wp, notif);
+    return scene_load_a_tail3(w2, seed, notif);
+}
+
+fn scene_load_a_tail(wp: CwWorld, seed: SeedState, notif: CwNotification) -> LoadState {
+    let w1: CwWorld = load_a_first(wp, &seed);
+    return scene_load_a_tail2(w1, seed, notif);
+}
+
+fn load_a_setup(wp: CwWorld, seed: &SeedState) -> CwWorld {
+    let w1: CwWorld = load_a_empty(wp, seed);
+    let w2: CwWorld = load_a_plan(w1);
+    return load_a_scripts(w2);
+}
+
+fn mk_notif() -> CwNotification {
+    return CwNotification { id: l("n1"), type_: l("turn"), session_id: l("ses1"), directory: l("/dir"), time: 1700000000, title: l("Orig"), body: l("Body"), data_text: l("{\"a\":1}"), attention: true };
+}
+
+fn scene_load_a(seed: SeedState) -> LoadState {
+    let wp: CwWorld = cw_world_new();
+    wp.now_bits = f64_to_bits(1700000000.0);
+    wp = load_a_setup(wp, &seed);
+    return scene_load_a_tail(wp, seed, mk_notif());
+}
+
+fn mk_reg2() -> CwRegistry {
+    let reg: CwRegistry = CwRegistry { agents: Vec::new(), has_default: false, default: l("") };
+    reg.agents.push(cw_default_agent(l("solo")));
+    return reg;
+}
+
+fn load_b_load(wp: CwWorld, catalog: Vec<CwSnapshot>, commands: Vec<CwCommand>, has_prev: bool, tag: Str, show_wiring: bool) -> CwWorld {
+    let t: i64 = len(wp.trace);
+    let lo: CwLoadOut = cw_load_plugins(wp, has_prev, mk_reg2(), catalog, commands);
+    let w: CwWorld = show_trace(lo.world, t);
+    if show_wiring { out(cat3(tag, ns(lo.wiring), l(""))); };
+    return w;
+}
+
+fn load_b_push_err(wp: CwWorld, notif: CwNotification) -> CwWorld {
+    let t: i64 = len(wp.trace);
+    let po: CwPushOut = cw_push_invoke(wp, notif);
+    let w: CwWorld = show_trace(po.world, t);
+    out(cat4(l("push|err|"), ns(po.kind), l("|"), po.error));
+    return w;
+}
+
+fn load_b_push_kind(wp: CwWorld, notif: CwNotification, tag: Str) -> CwWorld {
+    let t: i64 = len(wp.trace);
+    let po: CwPushOut = cw_push_invoke(wp, notif);
+    let w: CwWorld = show_trace(po.world, t);
+    out(cat3(tag, ns(po.kind), l("")));
+    return w;
+}
+
+fn load_b_changed_load(state: &LoadState) -> CwWorld {
+    let wp: CwWorld = set_load_trig(state.wp, 1, l("hook failed"), l(""));
+    return load_b_load(wp, clone_catalog(&state.catalog), clone_commands(&state.commands), true, l("load3|wiring|"), true);
+}
+
+fn load_b_changed(state: LoadState) -> CwWorld {
+    let w1: CwWorld = load_b_changed_load(&state);
+    return load_b_push_err(w1, state.notif);
+}
+
+fn load_b_skip(wp: CwWorld, state: &LoadState) -> CwWorld {
+    let w1: CwWorld = set_load_trig(wp, 0, l(""), l("{\"skip\":true}"));
+    let w2: CwWorld = load_b_load(w1, clone_catalog(&state.catalog), clone_commands(&state.commands), true, l(""), false);
+    return load_b_push_kind(w2, state.notif, l("push|skip|"));
+}
+
+fn load_b_inline(wp: CwWorld, state: &LoadState) -> CwWorld {
+    wp.plan_items = Vec::new();
+    let w1: CwWorld = load_b_load(wp, clone_catalog(&state.catalog), clone_commands(&state.commands), false, l(""), false);
+    return load_b_push_kind(w1, state.notif, l("push|inline|"));
+}
+
+fn load_b_tail(wp: CwWorld, state: LoadState) {
+    let w1: CwWorld = load_b_skip(wp, &state);
+    let w2: CwWorld = load_b_inline(w1, &state);
+}
+
+fn scene_load_b(state: LoadState) {
+    let wp: CwWorld = load_b_changed(state);
+    load_b_tail(wp, state);
+}
+
+fn worktree_seed(w: CwWorld) -> CwWorld {
+    w.has_db = true;
+    w.db_token = 7;
+    w.db_rows.push(CwDbRow { kind: 1, key: l("proj1"), text: l("{\"start\":\"make run\"}"), n1: 0, n2: 0, b1: true });
+    w.db_rows.push(CwDbRow { kind: 1, key: l("proj2"), text: l("not json"), n1: 0, n2: 0, b1: true });
+    w.db_rows.push(CwDbRow { kind: 1, key: l("proj3"), text: l("{\"other\":1}"), n1: 0, n2: 0, b1: true });
+    return w;
+}
+
+fn worktree_calls_a(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_worktree_project(w, l("proj1"), l("/wt"));
+    return cw_worktree_project(w1, l("proj2"), l("/wt2"));
+}
+
+fn worktree_calls_b(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_worktree_project(w, l("proj3"), l("/wt3"));
+    return cw_worktree_project(w1, l("ghost"), l("/wt4"));
+}
+
+fn scene_worktree_tail(w: CwWorld, t: i64) {
+    let w1: CwWorld = worktree_calls_a(w);
+    let w2: CwWorld = worktree_calls_b(w1);
+    let w3: CwWorld = show_trace(w2, t);
+}
+
+fn scene_worktree() {
+    let ww: CwWorld = cw_world_new();
+    let t: i64 = len(ww.trace);
+    ww = cw_worktree_project(ww, l("proj1"), l("/wt"));
+    ww = worktree_seed(ww);
+    scene_worktree_tail(ww, t);
+}
+
+fn v1_setup() -> CwWorld {
+    let wv: CwWorld = cw_world_new();
+    wv.fs_maps.push(CwFsMap { dir: l("/data/opencode.db"), kind: l("f"), has_top: false, top: l(""), has_pid: false, pid: l("") });
+    wv.fs_maps.push(CwFsMap { dir: l("/repo"), kind: l("d"), has_top: true, top: l("/repo-top"), has_pid: true, pid: l("pid-repo") });
+    wv.fs_maps.push(CwFsMap { dir: l("/plain"), kind: l("d"), has_top: false, top: l(""), has_pid: true, pid: l("pid-plain") });
+    return wv;
+}
+
+fn v1_resolve(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_resolve_directory(w, l("/repo"));
+    let w2: CwWorld = cw_resolve_directory(w1, l("/plain"));
+    return cw_resolve_directory(w2, l("/missing"));
+}
+
+fn v1_run_a(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_run_v1_migration(w, l(":memory:"), l("/data"));
+    return cw_run_v1_migration(w1, l("/data/opencode.db"), l("/data"));
+}
+
+fn v1_run_b(w: CwWorld) -> CwWorld {
+    w.v1_run_ok = false;
+    w.v1_run_err = l("disk full");
+    let w1: CwWorld = cw_run_v1_migration(w, l("/data/opencode.db"), l("/data"));
+    w1.script.push(script_row(4, l("/data/bad.db"), l(""), l("cannot open"), 0, false, false));
+    return cw_run_v1_migration(w1, l("/data/bad.db"), l("/data"));
+}
+
+fn v1_start(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_start_v1_migration(w, l(":memory:"), l("/data"));
+    let w2: CwWorld = cw_start_v1_migration(w1, l("/data/absent.db"), l("/data"));
+    w2.v1_run_ok = true;
+    return cw_start_v1_migration(w2, l("/data/opencode.db"), l("/data"));
+}
+
+fn v1_status_a(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_v1_status(w, l(":memory:"));
+    let w2: CwWorld = cw_v1_status(w1, l("/data/absent.db"));
+    w2.v1_status_kind = 0;
+    return cw_v1_status(w2, l("/data/opencode.db"));
+}
+
+fn v1_status_b(w: CwWorld) -> CwWorld {
+    w.v1_status_kind = 2;
+    w.v1_status_err = l("Importing sessions");
+    let w1: CwWorld = cw_v1_status(w, l("/data/opencode.db"));
+    w1.v1_status_kind = 3;
+    w1.v1_status_err = l("boom");
+    let w2: CwWorld = cw_v1_status(w1, l("/data/opencode.db"));
+    return cw_v1_status(w2, l("/data/bad.db"));
+}
+
+fn scene_v1_mid(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = v1_run_a(w);
+    let w2: CwWorld = v1_run_b(w1);
+    return v1_start(w2);
+}
+
+fn scene_v1_tail(w: CwWorld, t: i64) {
+    let w1: CwWorld = v1_status_a(w);
+    let w2: CwWorld = v1_status_b(w1);
+    let w3: CwWorld = show_trace(w2, t);
+}
+
+fn scene_v1() {
+    let wv: CwWorld = v1_setup();
+    let t: i64 = len(wv.trace);
+    wv = v1_resolve(wv);
+    wv = scene_v1_mid(wv);
+    scene_v1_tail(wv, t);
+}
+
+fn scene_relays_a() {
+    // ---------- relays ----------
+    let urls: Vec<Str> = Vec::new();
+    urls.push(l("https://relay.example.com"));
+    urls.push(l("http://relay.example.com:8080/path?q=1#frag"));
+    urls.push(l("https://relay.example.com:0"));
+    urls.push(l("https://relay.example.com:65536"));
+    urls.push(l("https://relay.example.com:65535"));
+    urls.push(l("ftp://relay.example.com"));
+    urls.push(l("https://user@relay.example.com"));
+    urls.push(l("https://-bad.example.com"));
+    urls.push(l("https://bad-.example.com"));
+    urls.push(l("https://a..b.com"));
+    urls.push(l("https://192.168.0.1"));
+    urls.push(l("https://192.168.0.256"));
+    urls.push(l("https://123.456"));
+    urls.push(l("https://example.123"));
+    urls.push(l("https://[::1]:8443"));
+    urls.push(l("https://[::1]"));
+    urls.push(l("https://[::1"));
+    urls.push(l("https://[::1]:abc"));
+    urls.push(l("https://exa mple.com"));
+    urls.push(l("https://example.com\\path"));
+    urls.push(l("https://"));
+    urls.push(l("http://a"));
+    urls.push(l("https://example.com."));
+    urls.push(l("https://example.com:080"));
+    urls.push(l("https://exam_ple.com"));
+    urls.push(l("HTTPS://example.com"));
+    urls.push(l("https://example.com:99999999999999999999"));
+    let ui: i64 = 0;
+    while ui < len(urls) {
+        out(cat5(l("relay|"), esc(urls[ui]), l("|"), bs(cw_relay_url_valid(urls[ui])), l("")));
+        ui = ui + 1;
+    }
+}
+
+fn relays_push(w: CwWorld, kind: i64, id: string, exp: string) -> CwWorld {
+    let cur: CwWorld = w;
+    cur.entries.push(CwEntry { kind: kind, config: cfg(id, extra_of(exp), nof(), noprov()) });
+    return cur;
+}
+
+fn show_relays(w: &CwWorld, tag: Str, show_len: bool) {
+    let r: CwRelays = cw_machine_relays(&w.entries);
+    if show_len {
+        out(cat4(tag, bs(r.has), l("|"), ns(len(r.urls))));
+    } else {
+        out(cat3(tag, bs(r.has), l("")));
+    };
+}
+
+fn show_relay_urls(w: &CwWorld) {
+    let r: CwRelays = cw_machine_relays(&w.entries);
+    let ui: i64 = 0;
+    while ui < len(r.urls) { out(cat3(l("relays|url|"), r.urls[ui], l(""))); ui = ui + 1; }
+}
+
+fn relays_b_a(w: CwWorld) -> CwWorld {
+    show_relays(&w, l("relays|none|"), false);
+    let w1: CwWorld = relays_push(w, 0, "r1", "{\"experimental\":{\"machine_relays\":false}}");
+    show_relays(&w1, l("relays|false|"), true);
+    return w1;
+}
+
+fn relays_b_b(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = relays_push(w, 1, "rd", "{\"experimental\":{\"machine_relays\":[\"https://a.example.com\",\"http://b.example.com:9000\"]}}");
+    let w2: CwWorld = relays_push(w1, 2, "r2", "{\"experimental\":{\"machine_relays\":[\"https://a.example.com\",\"http://b.example.com:9000\"]}}");
+    show_relays(&w2, l("relays|list|"), true);
+    show_relay_urls(&w2);
+    return w2;
+}
+
+fn relays_b_c(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = relays_push(w, 3, "r3", "{\"experimental\":{\"machine_relays\":[\"https://a.example.com\",\"bad\"]}}");
+    show_relays(&w1, l("relays|badlist|"), false);
+    let w2: CwWorld = relays_push(w1, 0, "r4", "{\"experimental\":{\"machine_relays\":[]}}");
+    show_relays(&w2, l("relays|empty|"), true);
+    return w2;
+}
+
+fn relays_b_d(w: CwWorld) {
+    let w1: CwWorld = relays_push(w, 0, "r5", "{\"experimental\":{\"machine_relays\":\"x\"}}");
+    show_relays(&w1, l("relays|str|"), false);
+}
+
+fn scene_relays_b() {
+    let w: CwWorld = cw_world_new();
+    w = relays_b_a(w);
+    w = relays_b_b(w);
+    w = relays_b_c(w);
+    relays_b_d(w);
+}
+
+fn scene_pty() {
+    // ---------- pty handoff ----------
+    let ptys: Vec<Str> = Vec::new();
+    ptys.push(l("{\"directory\":\"/d\",\"instanceID\":\"i1\",\"ticket\":\"t1\",\"expiresAt\":123}"));
+    ptys.push(l("{\"directory\":\"/d\",\"instanceID\":\"i1\",\"ticket\":\"t1\",\"expiresAt\":\"123\"}"));
+    ptys.push(l("{\"directory\":\"/d\",\"instanceID\":\"i1\"}"));
+    ptys.push(l("[1]"));
+    ptys.push(l("junk"));
+    ptys.push(l("{\"directory\":\"/d\",\"instanceID\":\"i1\",\"ticket\":\"t1\",\"expiresAt\":1.5,\"extra\":true}"));
+    let ui: i64 = 0;
+    while ui < len(ptys) {
+        let h: CwOptJson = cw_pty_handoff(ptys[ui]);
+        out(cat4(l("pty|"), ns(ui), l("|"), if h.has { cw_json_s(h.value) } else { l("none") }));
+        ui = ui + 1;
+    }
+    out(cat3(l("pty|warning|"), cw_pty_handoff_warning(), l("")));
+
+}
+
+fn scene_release() {
+    // ---------- release identity ----------
+    rel_case(l("r1"), false, l(""), false, l(""), l("latest"), false, l(""), false, l(""), l(""));
+    rel_case(l("r2"), true, l("beta"), false, l(""), l("main"), false, l(""), false, l(""), l("2026-12-20T22:13:07Z"));
+    rel_case(l("r3"), false, l(""), true, l("3.0.0"), l("feat/x"), false, l(""), false, l(""), l(""));
+    rel_case(l("r4"), false, l(""), true, l("0.0.0-dev-1"), l("feat/x y"), true, l("42"), true, l("2"), l(""));
+    rel_case(l("r5"), false, l(""), false, l(""), l(""), false, l(""), false, l(""), l("2026-01-02T03:04:05"));
+    rel_case(l("r6"), false, l(""), false, l(""), l("-weird"), true, l("7"), true, l("1"), l(""));
+    rel_case(l("r7"), true, l(""), false, l(""), l("  spaced  "), false, l(""), false, l(""), l("short"));
+    rel_case(l("r8"), false, l(""), true, l(""), l("dev"), false, l(""), false, l(""), l(""));
+
+}
+
+fn scene_handler() {
+    // ---------- handler error pretty ----------
+    out(cat3(l("pretty|1|"), esc(cw_handler_error_pretty(0, l("boom"), l("Raised at Foo.bar\nCalled from Baz.qux\n"))), l("")));
+    out(cat3(l("pretty|2|"), esc(cw_handler_error_pretty(1, l("bad arg"), l(""))), l("")));
+    out(cat3(l("pretty|3|"), esc(cw_handler_error_pretty(2, l("Failure(\"x\")"), l("  \n  frame one  \n\nframe two\n"))), l("")));
+
+}
+
+fn runners_a(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_formatter_of_config(w, l("/dir"), l("c1"));
+    let w2: CwWorld = cw_session_runner(w1, l("/cwd"), true, true, false, true, false, true, false);
+    return cw_session_runner(w2, l("/cwd"), false, false, false, false, false, false, false);
+}
+
+fn runners_b(w: CwWorld) -> CwWorld {
+    let w1: CwWorld = cw_multistep_runner(w, l("tui"), l("/cwd"), l("auto"), true, false);
+    return cw_multistep_runner(w1, l("serve"), l("/cwd2"), l("ask"), false, true);
+}
+
+fn scene_runners_fmt() {
+    let wf: CwWorld = cw_world_new();
+    let t: i64 = len(wf.trace);
+    wf = runners_a(wf);
+    wf = runners_b(wf);
+    wf = show_trace(wf, t);
+}
+
+fn mk_convs() -> Vec<Str> {
+    let convs: Vec<Str> = Vec::new();
+    convs.push(l("123"));
+    convs.push(l("-9223372036854775807"));
+    convs.push(l("1.5"));
+    convs.push(l("1e3"));
+    convs.push(l("0x10"));
+    convs.push(l("\"s\""));
+    convs.push(l("[1,2.5,null,true]"));
+    convs.push(l("{\"a\":1e20,\"b\":0.00001,\"c\":1000000.0}"));
+    return convs;
+}
+
+fn show_convs(convs: &Vec<Str>) {
+    let ui: i64 = 0;
+    while ui < len(convs) {
+        let parsed: JsonT = pj2(convs[ui]);
+        let mj: CwMsgJson = cw_mj_of_json(&parsed);
+        out(cat5(l("conv|"), ns(ui), l("|"), cw_mj_s(&mj), l("")));
+        ui = ui + 1;
+    }
+}
+
+fn scene_runners() {
+    scene_runners_fmt();
+    let convs: Vec<Str> = mk_convs();
+    show_convs(&convs);
+}
+
+fn main() {
+    scene_flags();
+    scene_credentials();
+    let wid: CwWorld = scene_identity_a();
+    wid = scene_identity_b(wid);
+    scene_identity_c();
+    scene_connect();
+    scene_attach();
+    scene_compact();
+    scene_storage();
+    scene_timers();
+    scene_boot();
+    let wg: CwWorld = scene_goal_a();
+    scene_goal_b(wg);
+    scene_goal_c();
+    let seed: SeedState = scene_seed();
+    let load_state: LoadState = scene_load_a(seed);
+    scene_load_b(load_state);
+    scene_worktree();
+    scene_v1();
+    scene_relays_a();
+    scene_relays_b();
+    scene_pty();
+    scene_release();
+    scene_handler();
+    scene_runners();
+    out(l("done"));
+}
+
+
+fn set_load_trig(w: CwWorld, trig_kind: i64, trig_err: Str, trig_text: Str) -> CwWorld {
+    let cur: CwWorld = w;
+    let i: i64 = 0;
+    while i < len(cur.script) {
+        if cur.script[i].kind == 6 && cw_eq(cur.script[i].key, l("/installed/pkg-a")) {
+            cur.script[i].n1 = trig_kind;
+            cur.script[i].err = trig_err;
+            cur.script[i].text2 = trig_text;
+        };
+        i = i + 1;
+    }
+    return cur;
+}
+
+fn script_row(kind: i64, key: Str, text: Str, err: Str, n1: i64, b1: bool, b2: bool) -> CwScriptRow {
+    return CwScriptRow { kind: kind, key: key, text: text, text2: l(""), err: err, n1: n1, b1: b1, b2: b2, value: key_cred("") };
+}
+
+fn pj2(text: Str) -> JsonT {
+    match cw_parse(text) {
+        Some(v) => { return v; },
+        None => { return JsonT::JNull; }
+    };
+}
+
+fn vec_str1(a: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); return v; }
+fn vec_str2(a: Str, b: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); return v; }
+fn vec_fld1(a: CwField) -> Vec<CwField> { let v: Vec<CwField> = Vec::new(); v.push(a); return v; }
+
+fn boot_shape_ok(boot: Str) -> bool {
+    if cw_len(boot) != 36 { return false; };
+    if cw_byte(boot, 8) != 45 || cw_byte(boot, 13) != 45 || cw_byte(boot, 18) != 45 || cw_byte(boot, 23) != 45 { return false; };
+    if cw_byte(boot, 14) != 52 { return false; };
+    let v: i64 = cw_byte(boot, 19);
+    if v != 56 && v != 57 && v != 97 && v != 98 { return false; };
+    let i: i64 = 0;
+    while i < 36 {
+        if i != 8 && i != 13 && i != 18 && i != 23 {
+            let c: i64 = cw_byte(boot, i);
+            let ok: bool = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+            if !ok { return false; };
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rel_case(tag: Str, hec: bool, ec: Str, hev: bool, ev: Str, branch: Str, hr: bool, run: Str, ha: bool, attempt: Str, now_iso: Str) {
+    let r: CwReleaseId = cw_release_identity(hec, ec, hev, ev, branch, hr, run, ha, attempt, now_iso);
+    out(cat5(l("release|"), tag, l("|"), r.channel, cat3(l("|"), r.version, l(""))));
+}

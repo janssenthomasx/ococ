@@ -188,4 +188,5 @@ members = [
     "tool_patch",
     "permission",
     "plugin_transform",
+    "cli_wire",
 ]

@@ -1,0 +1,4 @@
+name = "cli_wire"
+deps = ["str_util", "json", "float_bits_util", "form_elicitation"]
+entry = "src/cli_wire.sla"
+oracle = "lib/cli_wire.ml"
