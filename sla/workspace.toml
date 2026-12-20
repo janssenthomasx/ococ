@@ -251,4 +251,8 @@ members = [
   "tui_util",
   "provider_media",
   "tool_web",
+  "mcp_wiring",
+  "pty",
+  "server_handlers",
+  "tui_pixel",
 ]
