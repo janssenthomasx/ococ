@@ -1,0 +1,2499 @@
+// Ai_media_jobs -- SLA port of lib/ai_media_jobs.ml:
+// transcription route pre-flight + OpenAI transcription stream
+// decoding, xAI / Google Interactions / Seedance / MiniMax /
+// OpenRouter video request mapping, status and result decoding,
+// video cancel specs, image/media job route checks, and the
+// Promise client dispose/abort lifecycle. Behavior-equivalent
+// port; see sla/GAPS.md G290-G293 for the modeled host surfaces
+// (wall clock, Provider_media route/merge mirror, mutable
+// promise client, float formatting substrate).
+//
+// Representation mappings (behavior identical):
+//   - Json.t -> json crate JsonT (Number keeps source text).
+//   - float option -> AmOptF { has, bits } (G6); float fields
+//     -> u64 bit patterns.
+//   - (unit, ai_error) result -> AmUnitResult { ok, err };
+//     (Json.t, ai_error) result -> AmJsonResult.
+//   - Unix.gettimeofday -> AmHost.now_bits injected by caller
+//     (G290).
+//   - Provider_media.route -> AmRoute mirror { id, name,
+//     provider, queued }; Provider_media.merge is the same
+//     recursive merge as this module's merge_json (G291).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../generation/src/generation.sla"
+
+fn am_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+struct AmOptS {
+    has: bool,
+    value: Str,
+}
+
+struct AmOptI {
+    has: bool,
+    value: i64,
+}
+
+struct AmOptF {
+    has: bool,
+    bits: u64,
+}
+
+struct AmOptB {
+    has: bool,
+    value: bool,
+}
+
+struct AmOptJson {
+    has: bool,
+    value: JsonT,
+}
+
+fn am_none_s() -> AmOptS {
+    return AmOptS { has: false, value: am_s("") };
+}
+
+fn am_some_s(v: Str) -> AmOptS {
+    return AmOptS { has: true, value: v };
+}
+
+fn am_none_f() -> AmOptF {
+    return AmOptF { has: false, bits: 0 };
+}
+
+fn am_some_f(bits: u64) -> AmOptF {
+    return AmOptF { has: true, bits: bits };
+}
+
+fn am_none_json() -> AmOptJson {
+    return AmOptJson { has: false, value: JsonT::JNull };
+}
+
+fn am_some_json(v: JsonT) -> AmOptJson {
+    return AmOptJson { has: true, value: v };
+}
+
+fn am_opt_s_value(o: AmOptS, dflt: Str) -> Str {
+    if o.has { return o.value; };
+    return dflt;
+}
+
+// ---------- string helpers ----------
+
+fn am_lower(s: Str) -> Str {
+    let out: Str = am_s("");
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c >= 65 && c <= 90 {
+            out = str_cat(out, str_sub(am_s("abcdefghijklmnopqrstuvwxyz"), (c - 65) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn am_upper(s: Str) -> Str {
+    let out: Str = am_s("");
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c >= 97 && c <= 122 {
+            out = str_cat(out, str_sub(am_s("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), (c - 97) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn am_is_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 12 || c == 10 || c == 13 || c == 9;
+}
+
+fn am_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && am_is_trim_byte(str_byte(s, lo)) {
+        lo = lo + 1;
+    }
+    let hi: u64 = s.len;
+    while hi > lo && am_is_trim_byte(str_byte(s, hi - 1)) {
+        hi = hi - 1;
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+fn am_contains(haystack: Str, needle: Str) -> bool {
+    if needle.len == 0 { return true; };
+    if needle.len > haystack.len { return false; };
+    let limit: u64 = haystack.len - needle.len;
+    let i: u64 = 0;
+    let found: bool = false;
+    while i <= limit && !found {
+        if str_equal(str_sub(haystack, i, needle.len), needle) {
+            found = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn am_starts(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+
+fn am_ends(s: Str, suffix: Str) -> bool {
+    if s.len < suffix.len { return false; };
+    return str_equal(str_sub(s, s.len - suffix.len, suffix.len), suffix);
+}
+
+fn am_index_of(s: Str, byte: i64) -> i64 {
+    return str_find_byte(s, 0, byte);
+}
+
+fn am_rindex_of(s: Str, byte: i64) -> i64 {
+    let found: i64 = 0 - 1;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == byte { found = i as i64; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn am_sub_from(s: Str, start: u64) -> Str {
+    if start >= s.len { return am_s(""); };
+    return str_sub(s, start, s.len - start);
+}
+
+fn am_replace_byte(s: Str, from: i64, to: Str) -> Str {
+    let out: Str = am_s("");
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == from {
+            out = str_cat(out, to);
+        } else {
+            out = str_cat(out, str_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- errors ----------
+
+struct AmError {
+    tag: Str,
+    has_op: bool,
+    op: Str,
+    message: Str,
+}
+
+fn am_err(tag: Str, has_op: bool, op: Str, message: Str) -> AmError {
+    return AmError { tag: tag, has_op: has_op, op: op, message: message };
+}
+
+fn am_unsupported_err(operation: Str, message: Str) -> AmError {
+    return am_err(am_s("Unsupported"), true, operation, message);
+}
+
+fn am_invalid_err(message: Str) -> AmError {
+    return am_err(am_s("InvalidRequest"), false, am_s(""), message);
+}
+
+fn am_job_err(tag: Str, message: Str) -> AmError {
+    return am_err(tag, false, am_s(""), message);
+}
+
+struct AmUnitResult {
+    ok: bool,
+    err: AmError,
+}
+
+fn am_unit_ok() -> AmUnitResult {
+    return AmUnitResult { ok: true, err: am_job_err(am_s(""), am_s("")) };
+}
+
+fn am_unit_err(e: AmError) -> AmUnitResult {
+    return AmUnitResult { ok: false, err: e };
+}
+
+struct AmJsonResult {
+    ok: bool,
+    value: JsonT,
+    err: AmError,
+}
+
+fn am_json_ok(v: JsonT) -> AmJsonResult {
+    return AmJsonResult { ok: true, value: v, err: am_job_err(am_s(""), am_s("")) };
+}
+
+fn am_json_err(e: AmError) -> AmJsonResult {
+    return AmJsonResult { ok: false, value: JsonT::JNull, err: e };
+}
+
+// ---------- JsonT helpers ----------
+
+fn am_clone(j: &JsonT) -> JsonT {
+    return json_t_clone(j);
+}
+
+fn am_find(key: Str, j: &JsonT) -> AmOptJson {
+    let r: Option<JsonT> = json_find(key, j);
+    return match r {
+        Some(v) => { am_some_json(v) },
+        None => { am_none_json() }
+    };
+}
+
+fn am_as_float(j: &JsonT) -> AmOptF {
+    return match j {
+        JsonT::JNumber(raw) => {
+            let r: Option<u64> = jsone_parse_number_bits(raw);
+            match r {
+                Some(b) => { am_some_f(b) },
+                None => { am_none_f() }
+            }
+        },
+        _ => { am_none_f() }
+    };
+}
+
+
+fn am_as_string(j: &JsonT) -> AmOptS {
+    let r: Option<Str> = json_as_string(j);
+    return match r {
+        Some(v) => { am_some_s(v) },
+        None => { am_none_s() }
+    };
+}
+
+fn am_as_bool(j: &JsonT) -> AmOptB {
+    return match j {
+        JsonT::JBool(b) => { AmOptB { has: true, value: b } },
+        _ => { AmOptB { has: false, value: false } }
+    };
+}
+
+fn am_as_number_raw(j: &JsonT) -> AmOptS {
+    return match j {
+        JsonT::JNumber(raw) => { am_some_s(raw) },
+        _ => { am_none_s() }
+    };
+}
+
+struct AmOptArr {
+    has: bool,
+    items: Vec<JsonT>,
+}
+
+fn am_as_array(j: &JsonT) -> AmOptArr {
+    return match j {
+        JsonT::JArray(items) => { AmOptArr { has: true, items: items } },
+        _ => { AmOptArr { has: false, items: Vec::new() } }
+    };
+}
+
+fn am_vstr(j: &JsonT, key: Str) -> AmOptS {
+    let f: AmOptJson = am_find(key, j);
+    if !f.has { return am_none_s(); };
+    return am_as_string(&f.value);
+}
+
+fn am_vnum(j: &JsonT, key: Str) -> AmOptF {
+    let f: AmOptJson = am_find(key, j);
+    if !f.has { return am_none_f(); };
+    return am_as_float(&f.value);
+}
+
+fn am_fields_of(j: &JsonT) -> Vec<JsonTField> {
+    return match j {
+        JsonT::JObject(fields) => { json_t_clone_fields(&fields) },
+        _ => { Vec::new() }
+    };
+}
+
+fn am_is_object(j: &JsonT) -> bool {
+    return match j {
+        JsonT::JObject(_) => { true },
+        _ => { false }
+    };
+}
+
+fn am_num_json(bits: u64) -> JsonT {
+    return JsonT::JNumber(gn_format_g(f64_from_bits(bits)));
+}
+
+fn am_field(key: Str, value: JsonT) -> JsonTField {
+    return JsonTField { key: key, value: value };
+}
+
+fn am_str_field(fields: &Vec<JsonTField>, key: Str, v: AmOptS) {
+    if v.has {
+        fields.push(am_field(key, JsonT::JString(v.value)));
+    };
+}
+
+fn am_num_field(fields: &Vec<JsonTField>, key: Str, v: AmOptF) {
+    if v.has {
+        fields.push(am_field(key, am_num_json(v.bits)));
+    };
+}
+
+fn am_opt_field(fields: &Vec<JsonTField>, key: Str, v: AmOptJson) {
+    if v.has {
+        fields.push(am_field(key, am_clone(&v.value)));
+    };
+}
+
+fn am_assoc(fields: &Vec<JsonTField>, key: Str) -> AmOptJson {
+    let found: AmOptJson = am_none_json();
+    let done: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) && !done {
+        if str_equal(fields[i].key, key) {
+            found = am_some_json(am_clone(&fields[i].value));
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+// merge_json / Provider_media.merge (G291): nested records merge
+// recursively; a non-object overlay keeps the base; a non-object
+// base takes an object overlay whole. Duplicate keys in the
+// accumulator are all rewritten by List.map (bug-for-bug).
+fn am_merge_json(base: &JsonT, overlay: &JsonT) -> JsonT {
+    if !am_is_object(overlay) { return am_clone(base); };
+    if !am_is_object(base) { return am_clone(overlay); };
+    let acc: Vec<JsonTField> = am_fields_of(base);
+    let ys: Vec<JsonTField> = am_fields_of(overlay);
+    let yi: i64 = 0;
+    while yi < len(ys) {
+        let k: Str = ys[yi].key;
+        let existing: AmOptJson = am_assoc(&acc, k);
+        if !existing.has {
+            acc.push(am_field(k, am_clone(&ys[yi].value)));
+        } else {
+            let newv: JsonT = am_clone(&ys[yi].value);
+            if am_is_object(&existing.value) && am_is_object(&newv) {
+                newv = am_merge_json(&existing.value, &newv);
+            };
+            let ai: i64 = 0;
+            while ai < len(acc) {
+                if str_equal(acc[ai].key, k) {
+                    acc[ai] = am_field(k, am_clone(&newv));
+                };
+                ai = ai + 1;
+            }
+        };
+        yi = yi + 1;
+    }
+    return JsonT::JObject(acc);
+}
+
+fn am_merge_native_fields(fields: Vec<JsonTField>, native: AmOptJson) -> Vec<JsonTField> {
+    let overlay: JsonT = JsonT::JObject(Vec::new());
+    if native.has { overlay = am_clone(&native.value); };
+    let base: JsonT = JsonT::JObject(fields);
+    let merged: JsonT = am_merge_json(&base, &overlay);
+    if am_is_object(&merged) { return am_fields_of(&merged); };
+    return am_fields_of(&base);
+}
+
+// ---------- transcription pre-flight ----------
+
+struct AmTranscriptionOptions {
+    route: Str,
+    model: Str,
+    diarize: bool,
+    timestamps: AmOptS,
+    prompt: AmOptS,
+    has_speakers: bool,
+    speakers: i64,
+    start_job: bool,
+    audio_kind: Str,
+    audio_media_type: AmOptS,
+    http_body: bool,
+}
+
+fn am_known_audio_type(t: Str) -> bool {
+    let lowered: Str = am_lower(t);
+    if str_equal(lowered, am_s("audio/mpeg")) { return true; };
+    if str_equal(lowered, am_s("audio/mp3")) { return true; };
+    if str_equal(lowered, am_s("audio/wav")) { return true; };
+    if str_equal(lowered, am_s("audio/x-wav")) { return true; };
+    if str_equal(lowered, am_s("audio/ogg")) { return true; };
+    if str_equal(lowered, am_s("audio/flac")) { return true; };
+    if str_equal(lowered, am_s("audio/mp4")) { return true; };
+    if str_equal(lowered, am_s("audio/m4a")) { return true; };
+    if str_equal(lowered, am_s("audio/webm")) { return true; };
+    if str_equal(lowered, am_s("audio/aac")) { return true; };
+    if str_equal(lowered, am_s("audio/aiff")) { return true; };
+    return false;
+}
+
+fn am_validate_transcription(o: &AmTranscriptionOptions) -> AmUnitResult {
+    if o.has_speakers && o.speakers <= 0 {
+        return am_unit_err(am_invalid_err(am_s("speakers must be a positive count")));
+    };
+    if str_equal(o.route, am_s("openai-transcription")) {
+        let diarize_model: bool = am_contains(o.model, am_s("diarize"));
+        if o.diarize && !diarize_model {
+            return am_unit_err(am_unsupported_err(am_s("media.diarize"), am_s("this model does not support diarization")));
+        };
+        if o.timestamps.has && str_equal(o.timestamps.value, am_s("word")) && !str_equal(o.model, am_s("whisper-1")) {
+            return am_unit_err(am_unsupported_err(am_s("media.timestamps"), am_s("word timestamps need whisper-1")));
+        };
+        if o.prompt.has && diarize_model {
+            return am_unit_err(am_unsupported_err(am_s("media.prompt"), am_s("the diarization model takes no prompt")));
+        };
+        if str_equal(o.audio_kind, am_s("url")) {
+            return am_unit_err(am_invalid_err(am_s("OpenAI transcription needs inline audio; download the URL first")));
+        };
+        if o.audio_media_type.has && !am_known_audio_type(o.audio_media_type.value) {
+            return am_unit_err(am_invalid_err(am_s("unsupported audio media type")));
+        };
+        return am_unit_ok();
+    };
+    if str_equal(o.route, am_s("deepgram-transcription")) {
+        if o.start_job {
+            return am_unit_err(am_unsupported_err(am_s("transcription.start"), am_s("Deepgram transcription has no job start")));
+        };
+        if o.prompt.has {
+            return am_unit_err(am_unsupported_err(am_s("media.prompt"), am_s("Deepgram takes no prompt")));
+        };
+        if o.http_body {
+            return am_unit_err(am_invalid_err(am_s("Deepgram transcription takes no http body")));
+        };
+        return am_unit_ok();
+    };
+    if str_equal(o.route, am_s("google-transcription")) {
+        if !am_contains(o.model, am_s("transcribe")) {
+            return am_unit_err(am_unsupported_err(am_s("transcription.model"), am_s("this Google model is not a transcription model")));
+        };
+        if o.has_speakers {
+            return am_unit_err(am_unsupported_err(am_s("media.speakers"), am_s("Google takes no speaker count")));
+        };
+        return am_unit_ok();
+    };
+    if str_equal(o.route, am_s("assemblyai-transcription")) {
+        if str_equal(o.audio_kind, am_s("ref")) {
+            return am_unit_err(am_invalid_err(am_s("AssemblyAI cannot read another provider's file reference")));
+        };
+        return am_unit_ok();
+    };
+    if str_equal(o.route, am_s("elevenlabs-transcription")) {
+        if o.prompt.has {
+            return am_unit_err(am_unsupported_err(am_s("media.prompt"), am_s("ElevenLabs takes no prompt")));
+        };
+        return am_unit_ok();
+    };
+    return am_unit_ok();
+}
+
+fn am_transcription_cancel(route: Str) -> AmUnitResult {
+    if str_equal(route, am_s("assemblyai-transcription")) {
+        return am_unit_err(am_unsupported_err(am_s("transcription.cancel"), am_s("AssemblyAI has no cancel endpoint")));
+    };
+    return am_unit_ok();
+}
+
+fn am_assemblyai_speaker_labels(diarize: bool, has_speakers: bool) -> bool {
+    return diarize || has_speakers;
+}
+
+// ---------- transcription stream events ----------
+
+struct AmSegment {
+    text: Str,
+    start_bits: u64,
+    end_bits: u64,
+    speaker: AmOptS,
+}
+
+struct AmFinish {
+    text: Str,
+    segments: Vec<AmSegment>,
+    duration: AmOptF,
+}
+
+enum AmEvent {
+    Delta(Str),
+    Segment(AmSegment),
+    Finish(AmFinish),
+    Ignored,
+}
+
+struct AmEventResult {
+    ok: bool,
+    event: AmEvent,
+    err: AmError,
+}
+
+fn am_event_ok(e: AmEvent) -> AmEventResult {
+    return AmEventResult { ok: true, event: e, err: am_job_err(am_s(""), am_s("")) };
+}
+
+fn am_event_err(e: AmError) -> AmEventResult {
+    return AmEventResult { ok: false, event: AmEvent::Ignored, err: e };
+}
+
+struct AmOptSegment {
+    has: bool,
+    segment: AmSegment,
+}
+
+fn am_segment_none() -> AmSegment {
+    return AmSegment { text: am_s(""), start_bits: 0, end_bits: 0, speaker: am_none_s() };
+}
+
+fn am_segment_of_json(j: &JsonT) -> AmOptSegment {
+    let text: AmOptS = am_vstr(j, am_s("text"));
+    let start: AmOptF = am_vnum(j, am_s("start"));
+    let stop: AmOptF = am_vnum(j, am_s("end"));
+    if text.has && start.has && stop.has {
+        let seg: AmSegment = AmSegment {
+            text: am_trim(text.value),
+            start_bits: start.bits,
+            end_bits: stop.bits,
+            speaker: am_vstr(j, am_s("speaker")),
+        };
+        return AmOptSegment { has: true, segment: seg };
+    };
+    return AmOptSegment { has: false, segment: am_segment_none() };
+}
+
+fn am_decode_transcription_event(frame: Str) -> AmEventResult {
+    if str_equal(am_trim(frame), am_s("[DONE]")) {
+        return am_event_ok(AmEvent::Ignored);
+    };
+    let parsed: Option<JsonT> = jsonm_parse(frame);
+    return match parsed {
+        None => { am_event_ok(AmEvent::Ignored) },
+        Some(json) => { am_decode_transcription_json(&json) }
+    };
+}
+
+fn am_decode_transcription_json(json: &JsonT) -> AmEventResult {
+    let ty: AmOptS = am_vstr(json, am_s("type"));
+    if !ty.has { return am_event_ok(AmEvent::Ignored); };
+    if str_equal(ty.value, am_s("transcript.text.delta")) {
+        let delta: AmOptS = am_vstr(json, am_s("delta"));
+        if delta.has { return am_event_ok(AmEvent::Delta(delta.value)); };
+        return am_event_ok(AmEvent::Ignored);
+    };
+    if str_equal(ty.value, am_s("transcript.text.segment")) {
+        let seg: AmOptSegment = am_segment_of_json(json);
+        if seg.has { return am_event_ok(AmEvent::Segment(seg.segment)); };
+        return am_event_ok(AmEvent::Ignored);
+    };
+    if str_equal(ty.value, am_s("transcript.text.done")) {
+        let text: Str = am_opt_s_value(am_vstr(json, am_s("text")), am_s(""));
+        let duration: AmOptF = am_none_f();
+        let usage: AmOptJson = am_find(am_s("usage"), json);
+        if usage.has { duration = am_vnum(&usage.value, am_s("seconds")); };
+        let fin: AmFinish = AmFinish { text: text, segments: Vec::new(), duration: duration };
+        return am_event_ok(AmEvent::Finish(fin));
+    };
+    if str_equal(ty.value, am_s("error")) {
+        let message: Str = am_s("transcription stream error");
+        let error: AmOptJson = am_find(am_s("error"), json);
+        if error.has {
+            let m: AmOptS = am_vstr(&error.value, am_s("message"));
+            if m.has { message = m.value; };
+        };
+        return am_event_err(am_job_err(am_s("Provider"), message));
+    };
+    return am_event_ok(AmEvent::Ignored);
+}
+
+struct AmCollectResult {
+    ok: bool,
+    events: Vec<AmEvent>,
+    err: AmError,
+}
+
+fn am_collect_transcription(frames: &Vec<Str>) -> AmCollectResult {
+    let segments: Vec<AmSegment> = Vec::new();
+    let events: Vec<AmEvent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(frames) {
+        let r: AmEventResult = am_decode_transcription_event(frames[i]);
+        if !r.ok {
+            return AmCollectResult { ok: false, events: Vec::new(), err: r.err };
+        };
+        let is_finish: bool = false;
+        let finish: AmFinish = AmFinish { text: am_s(""), segments: Vec::new(), duration: am_none_f() };
+        match r.event {
+            AmEvent::Ignored => { },
+            AmEvent::Segment(seg) => {
+                let seg2: AmSegment = seg;
+                segments.push(seg2);
+                events.push(AmEvent::Segment(seg2));
+            },
+            AmEvent::Finish(fin) => {
+                finish = fin;
+                is_finish = true;
+            },
+            AmEvent::Delta(d) => { events.push(AmEvent::Delta(d)); }
+        };
+        if is_finish {
+            let merged: Vec<AmSegment> = finish.segments;
+            let si: i64 = 0;
+            while si < len(segments) {
+                merged.push(segments[si]);
+                si = si + 1;
+            }
+            let out_fin: AmFinish = AmFinish { text: finish.text, segments: merged, duration: finish.duration };
+            events.push(AmEvent::Finish(out_fin));
+            return AmCollectResult { ok: true, events: events, err: am_job_err(am_s(""), am_s("")) };
+        };
+        i = i + 1;
+    }
+    return AmCollectResult {
+        ok: false,
+        events: Vec::new(),
+        err: am_job_err(am_s("Provider"), am_s("transcription stream ended without transcript.text.done")),
+    };
+}
+
+struct AmVerbose {
+    segments: Vec<AmSegment>,
+    language: AmOptS,
+}
+
+fn am_decode_verbose_transcription(j: &JsonT) -> AmVerbose {
+    let segments: Vec<AmSegment> = Vec::new();
+    let segs: AmOptJson = am_find(am_s("segments"), j);
+    if segs.has {
+        let arr: AmOptArr = am_as_array(&segs.value);
+        if arr.has {
+            let i: i64 = 0;
+            while i < len(arr.items) {
+                let seg: AmOptSegment = am_segment_of_json(&arr.items[i]);
+                if seg.has { segments.push(seg.segment); };
+                i = i + 1;
+            }
+        };
+    };
+    let language: AmOptS = am_none_s();
+    let lang: AmOptS = am_vstr(j, am_s("language"));
+    if lang.has { language = am_some_s(am_lower(lang.value)); };
+    return AmVerbose { segments: segments, language: language };
+}
+
+// ---------- frames and video options ----------
+
+struct AmFrame {
+    url: AmOptS,
+    file_id: AmOptS,
+    media_type: AmOptS,
+    provider: AmOptS,
+}
+
+struct AmOptFrame {
+    has: bool,
+    frame: AmFrame,
+}
+
+fn am_frame_none() -> AmFrame {
+    return AmFrame { url: am_none_s(), file_id: am_none_s(), media_type: am_none_s(), provider: am_none_s() };
+}
+
+fn am_opt_frame_none() -> AmOptFrame {
+    return AmOptFrame { has: false, frame: am_frame_none() };
+}
+
+fn am_opt_frame_some(f: AmFrame) -> AmOptFrame {
+    return AmOptFrame { has: true, frame: f };
+}
+
+fn am_frame_url(url: Str, media_type: AmOptS, provider: AmOptS) -> AmFrame {
+    return AmFrame { url: am_some_s(url), file_id: am_none_s(), media_type: media_type, provider: provider };
+}
+
+fn am_frame_ref(file_id: Str, media_type: AmOptS, provider: AmOptS) -> AmFrame {
+    return AmFrame { url: am_none_s(), file_id: am_some_s(file_id), media_type: media_type, provider: provider };
+}
+
+fn am_frame_json(f: &AmFrame) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    if f.file_id.has {
+        fields.push(am_field(am_s("file_id"), JsonT::JString(f.file_id.value)));
+    } else if f.url.has {
+        fields.push(am_field(am_s("url"), JsonT::JString(f.url.value)));
+    };
+    return JsonT::JObject(fields);
+}
+
+fn am_media_prefix(t: Str, prefix: Str) -> bool {
+    if t.len < 6 { return false; };
+    return str_equal(str_sub(am_lower(t), 0, 6), prefix);
+}
+
+fn am_validate_frame(f: &AmFrame) -> AmUnitResult {
+    if f.media_type.has && !am_media_prefix(f.media_type.value, am_s("image/")) {
+        let msg: Str = str_cat(am_s("expected an image, got "), f.media_type.value);
+        return am_unit_err(am_invalid_err(msg));
+    };
+    return am_unit_ok();
+}
+
+struct AmVideoOptions {
+    provider: Str,
+    model: Str,
+    prompt: Str,
+    start_frame: AmOptFrame,
+    end_frame: AmOptFrame,
+    references: Vec<AmFrame>,
+    duration: AmOptF,
+    aspect: AmOptS,
+    resolution: AmOptS,
+    sound: AmOptB,
+    native: AmOptJson,
+}
+
+fn am_is_finite_bits(bits: u64) -> bool {
+    return ((bits >> 52) & 2047) != 2047;
+}
+
+fn am_xai_video_path(native: AmOptJson) -> Str {
+    if native.has {
+        let mode: AmOptS = am_vstr(&native.value, am_s("mode"));
+        if mode.has && str_equal(mode.value, am_s("edit")) { return am_s("/videos/edits"); };
+        if mode.has && str_equal(mode.value, am_s("extend")) { return am_s("/videos/extensions"); };
+    };
+    return am_s("/videos/generations");
+}
+
+fn am_xai_check(o: &AmVideoOptions) -> AmUnitResult {
+    if o.duration.has {
+        let d: f64 = f64_from_bits(o.duration.bits);
+        if !(d > 0.0 && am_is_finite_bits(o.duration.bits)) {
+            return am_unit_err(am_invalid_err(am_s("duration must be positive seconds")));
+        };
+    };
+    if o.start_frame.has {
+        let v: AmUnitResult = am_validate_frame(&o.start_frame.frame);
+        if !v.ok { return v; };
+    };
+    if o.end_frame.has {
+        let v: AmUnitResult = am_validate_frame(&o.end_frame.frame);
+        if !v.ok { return v; };
+    };
+    let ri: i64 = 0;
+    while ri < len(o.references) {
+        let f: AmFrame = o.references[ri];
+        if f.media_type.has && am_media_prefix(f.media_type.value, am_s("video/")) {
+            return am_unit_err(am_unsupported_err(am_s("video.references"), am_s("xAI Video has no reference video input")));
+        };
+        ri = ri + 1;
+    }
+    return am_unit_ok();
+}
+
+struct AmXaiRefs {
+    images: Vec<JsonT>,
+    audios: Vec<JsonT>,
+}
+
+fn am_xai_refs(o: &AmVideoOptions) -> AmXaiRefs {
+    let images: Vec<JsonT> = Vec::new();
+    let audios: Vec<JsonT> = Vec::new();
+    let pi: i64 = 0;
+    while pi < len(o.references) {
+        let f: AmFrame = o.references[pi];
+        let is_audio: bool = false;
+        if f.media_type.has && am_media_prefix(f.media_type.value, am_s("audio/")) {
+            is_audio = true;
+        };
+        if is_audio {
+            let af: Vec<JsonTField> = Vec::new();
+            let u: Str = am_opt_s_value(f.url, am_opt_s_value(f.file_id, am_s("")));
+            af.push(am_field(am_s("url"), JsonT::JString(u)));
+            audios.push(JsonT::JObject(af));
+        } else {
+            images.push(am_frame_json(&f));
+        };
+        pi = pi + 1;
+    }
+    return AmXaiRefs { images: images, audios: audios };
+}
+
+fn am_xai_base_fields(o: &AmVideoOptions) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(am_field(am_s("model"), JsonT::JString(o.model)));
+    fields.push(am_field(am_s("prompt"), JsonT::JString(o.prompt)));
+    if o.start_frame.has {
+        fields.push(am_field(am_s("image"), am_frame_json(&o.start_frame.frame)));
+    };
+    if o.end_frame.has {
+        fields.push(am_field(am_s("last_frame"), am_frame_json(&o.end_frame.frame)));
+    };
+    return fields;
+}
+
+fn am_xai_ref_fields(fields: Vec<JsonTField>, refs: AmXaiRefs) -> Vec<JsonTField> {
+    if len(refs.images) > 0 {
+        fields.push(am_field(am_s("reference_images"), JsonT::JArray(refs.images)));
+    };
+    if len(refs.audios) > 0 {
+        fields.push(am_field(am_s("reference_audios"), JsonT::JArray(refs.audios)));
+    };
+    return fields;
+}
+
+fn am_xai_tail_fields(fields: Vec<JsonTField>, o: &AmVideoOptions) -> Vec<JsonTField> {
+    if o.duration.has {
+        fields.push(am_field(am_s("duration"), am_num_json(o.duration.bits)));
+    };
+    let aspect: AmOptS = o.aspect;
+    if aspect.has && str_equal(aspect.value, am_s("auto")) && o.start_frame.has {
+        aspect = am_none_s();
+    };
+    if aspect.has {
+        fields.push(am_field(am_s("aspect_ratio"), JsonT::JString(aspect.value)));
+    };
+    if o.resolution.has {
+        fields.push(am_field(am_s("resolution"), JsonT::JString(o.resolution.value)));
+    };
+    if o.sound.has {
+        fields.push(am_field(am_s("generate_audio"), JsonT::JBool(o.sound.value)));
+    };
+    return fields;
+}
+
+fn am_fields_except(fields: &Vec<JsonTField>, exclude: Str) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !str_equal(fields[i].key, exclude) {
+            out.push(am_field(fields[i].key, am_clone(&fields[i].value)));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn am_xai_video_body(o: &AmVideoOptions) -> AmJsonResult {
+    let check: AmUnitResult = am_xai_check(o);
+    if !check.ok { return am_json_err(check.err); };
+    let refs: AmXaiRefs = am_xai_refs(o);
+    let fields: Vec<JsonTField> = am_xai_tail_fields(am_xai_ref_fields(am_xai_base_fields(o), refs), o);
+    let native_fields: Vec<JsonTField> = Vec::new();
+    if o.native.has {
+        let all: Vec<JsonTField> = am_fields_of(&o.native.value);
+        native_fields = am_fields_except(&all, am_s("mode"));
+    };
+    let base: JsonT = JsonT::JObject(fields);
+    let overlay: JsonT = JsonT::JObject(native_fields);
+    return am_json_ok(am_merge_json(&base, &overlay));
+}
+
+// ---------- xAI video status / result ----------
+
+struct AmVideoStatus {
+    status: Str,
+    progress: AmOptF,
+    window: AmOptI,
+    total_windows: AmOptI,
+    rendered_seconds: AmOptF,
+    eta_seconds: AmOptF,
+    phase: AmOptS,
+    refine_step: AmOptI,
+    refine_total: AmOptI,
+    preview_urls: Vec<Str>,
+}
+
+fn am_int_of_float_bits(bits: u64) -> i64 {
+    let f: f64 = f64_from_bits(bits);
+    return f as i64;
+}
+
+fn am_vint(j: &JsonT, key: Str) -> AmOptI {
+    let n: AmOptF = am_vnum(j, key);
+    if n.has {
+        return AmOptI { has: true, value: am_int_of_float_bits(n.bits) };
+    };
+    return AmOptI { has: false, value: 0 };
+}
+
+fn am_parse_video_status(j: &JsonT) -> AmVideoStatus {
+    let raw: Str = am_opt_s_value(am_vstr(j, am_s("status")), am_s(""));
+    let status: Str = am_s("running");
+    if str_equal(raw, am_s("done")) || str_equal(raw, am_s("completed")) {
+        status = am_s("completed");
+    } else if str_equal(raw, am_s("failed")) || str_equal(raw, am_s("error")) {
+        status = am_s("failed");
+    } else if str_equal(raw, am_s("cancelled")) || str_equal(raw, am_s("canceled")) {
+        status = am_s("cancelled");
+    } else if str_equal(raw, am_s("expired")) {
+        let phase: AmOptS = am_vstr(j, am_s("phase"));
+        if phase.has {
+            let p: Str = am_lower(phase.value);
+            if str_equal(p, am_s("cancelled")) || str_equal(p, am_s("canceled")) {
+                status = am_s("cancelled");
+            };
+        };
+    };
+    let progress: AmOptF = am_none_f();
+    let p: AmOptF = am_vnum(j, am_s("progress"));
+    if p.has {
+        let pv: f64 = f64_from_bits(p.bits);
+        if pv >= 0.0 && pv <= 100.0 {
+            progress = am_some_f(f64_to_bits(pv / 100.0));
+        };
+    };
+    let preview_urls: Vec<Str> = Vec::new();
+    let previews: AmOptJson = am_find(am_s("preview_urls"), j);
+    if previews.has {
+        let arr: AmOptArr = am_as_array(&previews.value);
+        if arr.has {
+            let i: i64 = 0;
+            while i < len(arr.items) {
+                let sv: AmOptS = am_as_string(&arr.items[i]);
+                if sv.has { preview_urls.push(sv.value); };
+                i = i + 1;
+            }
+        };
+    };
+    return AmVideoStatus {
+        status: status,
+        progress: progress,
+        window: am_vint(j, am_s("window")),
+        total_windows: am_vint(j, am_s("total_windows")),
+        rendered_seconds: am_vnum(j, am_s("rendered_s")),
+        eta_seconds: am_vnum(j, am_s("eta_s")),
+        phase: am_vstr(j, am_s("phase")),
+        refine_step: am_vint(j, am_s("refine_step")),
+        refine_total: am_vint(j, am_s("refine_total")),
+        preview_urls: preview_urls,
+    };
+}
+
+fn am_xai_source_obj(url: Str) -> JsonT {
+    let source: Vec<JsonTField> = Vec::new();
+    source.push(am_field(am_s("type"), JsonT::JString(am_s("url"))));
+    source.push(am_field(am_s("url"), JsonT::JString(url)));
+    source.push(am_field(am_s("mediaType"), JsonT::JString(am_s("video/mp4"))));
+    return JsonT::JObject(source);
+}
+
+fn am_xai_info_obj(duration: AmOptF) -> JsonT {
+    let info: Vec<JsonTField> = Vec::new();
+    info.push(am_field(am_s("durationSeconds"), am_num_json(duration.bits)));
+    return JsonT::JObject(info);
+}
+
+fn am_xai_result_video_obj(url: Str, duration: AmOptF) -> JsonT {
+    let vfields: Vec<JsonTField> = Vec::new();
+    vfields.push(am_field(am_s("source"), am_xai_source_obj(url)));
+    if duration.has {
+        vfields.push(am_field(am_s("info"), am_xai_info_obj(duration)));
+    };
+    return JsonT::JObject(vfields);
+}
+
+fn am_xai_native_obj(id: Str, model: Str, moderation: AmOptB) -> JsonT {
+    let xai: Vec<JsonTField> = Vec::new();
+    xai.push(am_field(am_s("requestId"), JsonT::JString(id)));
+    xai.push(am_field(am_s("model"), JsonT::JString(model)));
+    if moderation.has {
+        xai.push(am_field(am_s("respectModeration"), JsonT::JBool(moderation.value)));
+    };
+    let native: Vec<JsonTField> = Vec::new();
+    native.push(am_field(am_s("xai"), JsonT::JObject(xai)));
+    return JsonT::JObject(native);
+}
+
+fn am_xai_result_json(id: Str, model: Str, url: Str, duration: AmOptF, moderation: AmOptB) -> JsonT {
+    let videos: Vec<JsonT> = Vec::new();
+    videos.push(am_xai_result_video_obj(url, duration));
+    let out: Vec<JsonTField> = Vec::new();
+    out.push(am_field(am_s("videos"), JsonT::JArray(videos)));
+    out.push(am_field(am_s("native"), am_xai_native_obj(id, model, moderation)));
+    return JsonT::JObject(out);
+}
+
+fn am_parse_video_result(id: Str, model: Str, j: &JsonT) -> AmJsonResult {
+    let status: AmVideoStatus = am_parse_video_status(j);
+    if !str_equal(status.status, am_s("completed")) {
+        let msg: Str = str_cat(am_s("xAI Video generation "), str_cat(id, am_s(" has not finished; await it before reading the result")));
+        return am_json_err(am_job_err(am_s("JobIncomplete"), msg));
+    };
+    let video: AmOptJson = am_find(am_s("video"), j);
+    if video.has {
+        let url: AmOptS = am_vstr(&video.value, am_s("url"));
+        if url.has {
+            let duration: AmOptF = am_vnum(&video.value, am_s("duration"));
+            let moderation: AmOptB = AmOptB { has: false, value: false };
+            let rm: AmOptJson = am_find(am_s("respect_moderation"), &video.value);
+            if rm.has { moderation = am_as_bool(&rm.value); };
+            return am_json_ok(am_xai_result_json(id, model, url.value, duration, moderation));
+        };
+    };
+    return am_json_err(am_job_err(am_s("ContentFilter"), am_s("xAI withheld the generated video")));
+}
+
+fn am_hex2(c: i64) -> Str {
+    let digits: Str = am_s("0123456789ABCDEF");
+    let hi: Str = str_sub(digits, (c / 16) as u64, 1);
+    let lo: Str = str_sub(digits, (c % 16) as u64, 1);
+    return str_cat(hi, lo);
+}
+
+fn am_encode_job_id(id: Str) -> Str {
+    let out: Str = am_s("");
+    let i: u64 = 0;
+    while i < id.len {
+        let c: i64 = str_byte(id, i);
+        let unreserved: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46 || c == 126;
+        if unreserved {
+            out = str_cat(out, str_sub(id, i, 1));
+        } else {
+            out = str_cat(out, str_cat(am_s("%"), am_hex2(c)));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- frame classification ----------
+
+fn am_kind_of_type(t: Str) -> Str {
+    let lowered: Str = am_lower(t);
+    if lowered.len >= 6 && str_equal(str_sub(lowered, 0, 6), am_s("video/")) { return am_s("video"); };
+    if lowered.len >= 6 && str_equal(str_sub(lowered, 0, 6), am_s("audio/")) { return am_s("audio"); };
+    return am_s("image");
+}
+
+fn am_is_data_url(url: Str) -> bool {
+    return url.len > 5 && str_equal(str_sub(url, 0, 5), am_s("data:"));
+}
+
+fn am_frame_kind(f: &AmFrame) -> Str {
+    if f.media_type.has { return am_kind_of_type(f.media_type.value); };
+    if f.url.has {
+        let url: Str = f.url.value;
+        if am_is_data_url(url) {
+            let semi: i64 = am_index_of(url, 59);
+            if semi >= 0 {
+                return am_kind_of_type(str_sub(url, 5, (semi - 5) as u64));
+            };
+            return am_s("image");
+        };
+        let lower: Str = am_lower(url);
+        if am_ends(lower, am_s(".mp4")) || am_ends(lower, am_s(".mov")) || am_ends(lower, am_s(".webm")) {
+            return am_s("video");
+        };
+        if am_ends(lower, am_s(".mp3")) || am_ends(lower, am_s(".wav")) || am_ends(lower, am_s(".m4a")) {
+            return am_s("audio");
+        };
+        return am_s("image");
+    };
+    return am_s("image");
+}
+
+fn am_frame_media_type(f: &AmFrame) -> AmOptS {
+    if f.media_type.has { return f.media_type; };
+    if f.url.has && am_is_data_url(f.url.value) {
+        let semi: i64 = am_index_of(f.url.value, 59);
+        if semi >= 0 {
+            return am_some_s(str_sub(f.url.value, 5, (semi - 5) as u64));
+        };
+    };
+    return am_none_s();
+}
+
+struct AmDataParts {
+    has: bool,
+    mime: Str,
+    data: Str,
+}
+
+fn am_data_url_parts(url: Str) -> AmDataParts {
+    let comma: i64 = am_index_of(url, 44);
+    if comma < 0 {
+        return AmDataParts { has: false, mime: am_s(""), data: am_s("") };
+    };
+    let meta: Str = str_sub(url, 5, (comma - 5) as u64);
+    let mime: Str = meta;
+    let semi: i64 = am_index_of(meta, 59);
+    if semi >= 0 { mime = str_sub(meta, 0, semi as u64); };
+    return AmDataParts { has: true, mime: mime, data: am_sub_from(url, (comma + 1) as u64) };
+}
+
+fn am_is_http_url(url: Str) -> bool {
+    if url.len > 7 && str_equal(str_sub(url, 0, 7), am_s("http://")) { return true; };
+    if url.len > 8 && str_equal(str_sub(url, 0, 8), am_s("https://")) { return true; };
+    return false;
+}
+
+// ---------- Google Interactions video ----------
+
+fn am_google_uri_part(kind: Str, uri: Str, mime: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(am_field(am_s("type"), JsonT::JString(kind)));
+    fields.push(am_field(am_s("uri"), JsonT::JString(uri)));
+    fields.push(am_field(am_s("mime_type"), JsonT::JString(mime)));
+    return JsonT::JObject(fields);
+}
+
+fn am_google_data_part(kind: Str, data: Str, mime: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(am_field(am_s("type"), JsonT::JString(kind)));
+    fields.push(am_field(am_s("data"), JsonT::JString(data)));
+    fields.push(am_field(am_s("mime_type"), JsonT::JString(mime)));
+    return JsonT::JObject(fields);
+}
+
+fn am_google_part(f: &AmFrame) -> AmJsonResult {
+    let kind: Str = am_frame_kind(f);
+    let mime: Str = am_opt_s_value(am_frame_media_type(f), am_s("image/png"));
+    if str_equal(kind, am_s("video")) && !am_frame_media_type(f).has {
+        mime = am_s("video/mp4");
+    };
+    if f.url.has && am_is_data_url(f.url.value) {
+        let parts: AmDataParts = am_data_url_parts(f.url.value);
+        if parts.has {
+            let out_mime: Str = parts.mime;
+            if f.media_type.has { out_mime = f.media_type.value; };
+            return am_json_ok(am_google_data_part(kind, parts.data, out_mime));
+        };
+        return am_json_err(am_invalid_err(am_s("Google Interactions requires inline media (bytes or                  base64); url sources must be materialized first")));
+    };
+    if f.url.has && str_equal(kind, am_s("video")) && am_is_http_url(f.url.value) {
+        return am_json_ok(am_google_uri_part(kind, f.url.value, mime));
+    };
+    if f.file_id.has && (!f.provider.has || str_equal(f.provider.value, am_s("google"))) {
+        return am_json_ok(am_google_uri_part(kind, f.file_id.value, mime));
+    };
+    if f.url.has {
+        return am_json_err(am_invalid_err(am_s("Google Interactions requires inline media (bytes or base64);              url sources must be materialized first")));
+    };
+    if f.file_id.has && f.provider.has {
+        let msg: Str = str_cat(am_s("Google Interactions requires inline media (bytes or                 base64); ref sources must be materialized first ("), str_cat(f.provider.value, str_cat(am_s(":"), str_cat(f.file_id.value, am_s(")")))));
+        return am_json_err(am_invalid_err(msg));
+    };
+    return am_json_err(am_invalid_err(am_s("Google Interactions requires inline media (bytes or base64);              ref sources must be materialized first")));
+}
+
+struct AmGoogleParts {
+    ok: bool,
+    parts: Vec<JsonT>,
+    err: AmError,
+    frames_count: i64,
+}
+
+fn am_google_text_part(prompt: Str) -> JsonT {
+    let tf: Vec<JsonTField> = Vec::new();
+    tf.push(am_field(am_s("type"), JsonT::JString(am_s("text"))));
+    tf.push(am_field(am_s("text"), JsonT::JString(prompt)));
+    return JsonT::JObject(tf);
+}
+
+struct AmPartsAcc {
+    ok: bool,
+    parts: Vec<JsonT>,
+    err: AmError,
+}
+
+fn am_google_collect(parts: Vec<JsonT>, frames: &Vec<AmFrame>) -> AmPartsAcc {
+    let i: i64 = 0;
+    while i < len(frames) {
+        let r: AmJsonResult = am_google_part(&frames[i]);
+        if !r.ok {
+            return AmPartsAcc { ok: false, parts: Vec::new(), err: r.err };
+        };
+        parts.push(r.value);
+        i = i + 1;
+    }
+    return AmPartsAcc { ok: true, parts: parts, err: am_job_err(am_s(""), am_s("")) };
+}
+
+fn am_google_parts(o: &AmVideoOptions) -> AmGoogleParts {
+    let frames: Vec<AmFrame> = Vec::new();
+    if o.start_frame.has { frames.push(o.start_frame.frame); };
+    if o.end_frame.has { frames.push(o.end_frame.frame); };
+    let acc: AmPartsAcc = am_google_collect(Vec::new(), &frames);
+    if !acc.ok {
+        return AmGoogleParts { ok: false, parts: Vec::new(), err: acc.err, frames_count: 0 };
+    };
+    let acc2: AmPartsAcc = am_google_collect(acc.parts, &o.references);
+    if !acc2.ok {
+        return AmGoogleParts { ok: false, parts: Vec::new(), err: acc2.err, frames_count: 0 };
+    };
+    let parts: Vec<JsonT> = acc2.parts;
+    parts.push(am_google_text_part(o.prompt));
+    return AmGoogleParts { ok: true, parts: parts, err: am_job_err(am_s(""), am_s("")), frames_count: len(frames) };
+}
+
+fn am_google_format_fields(o: &AmVideoOptions) -> Vec<JsonTField> {
+    let format_fields: Vec<JsonTField> = Vec::new();
+    if o.aspect.has && !str_equal(o.aspect.value, am_s("auto")) {
+        format_fields.push(am_field(am_s("aspect_ratio"), JsonT::JString(o.aspect.value)));
+    };
+    if o.resolution.has {
+        format_fields.push(am_field(am_s("resolution"), JsonT::JString(am_lower(o.resolution.value))));
+    };
+    if o.duration.has {
+        let ds: Str = str_cat(gn_format_g(f64_from_bits(o.duration.bits)), am_s("s"));
+        format_fields.push(am_field(am_s("duration"), JsonT::JString(ds)));
+    };
+    return format_fields;
+}
+
+fn am_google_rf_field(o: &AmVideoOptions, native: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let native_format: AmOptJson = am_assoc(native, am_s("response_format"));
+    let format_fields: Vec<JsonTField> = am_google_format_fields(o);
+    if len(format_fields) > 0 || native_format.has {
+        let rf: Vec<JsonTField> = Vec::new();
+        rf.push(am_field(am_s("type"), JsonT::JString(am_s("video"))));
+        let gi: i64 = 0;
+        while gi < len(format_fields) {
+            rf.push(am_field(format_fields[gi].key, am_clone(&format_fields[gi].value)));
+            gi = gi + 1;
+        }
+        let merged_rf: Vec<JsonTField> = rf;
+        if native_format.has {
+            merged_rf = am_merge_native_fields(rf, am_some_json(am_clone(&native_format.value)));
+        };
+        out.push(am_field(am_s("response_format"), JsonT::JObject(merged_rf)));
+    };
+    return out;
+}
+
+fn am_google_gc_field(o: &AmVideoOptions, frames_count: i64) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let task: AmOptS = am_none_s();
+    if frames_count > 0 && len(o.references) == 0 {
+        task = am_some_s(am_s("image_to_video"));
+    } else if frames_count == 0 && len(o.references) > 0 {
+        task = am_some_s(am_s("reference_to_video"));
+    };
+    if task.has {
+        let vc: Vec<JsonTField> = Vec::new();
+        vc.push(am_field(am_s("task"), JsonT::JString(task.value)));
+        let gc: Vec<JsonTField> = Vec::new();
+        gc.push(am_field(am_s("video_config"), JsonT::JObject(vc)));
+        out.push(am_field(am_s("generation_config"), JsonT::JObject(gc)));
+    };
+    return out;
+}
+
+fn am_append_fields(fields: Vec<JsonTField>, extra: Vec<JsonTField>) -> Vec<JsonTField> {
+    let i: i64 = 0;
+    while i < len(extra) {
+        fields.push(extra[i]);
+        i = i + 1;
+    }
+    return fields;
+}
+
+fn am_google_tail(fields: Vec<JsonTField>, o: &AmVideoOptions, native: &Vec<JsonTField>, frames_count: i64) -> Vec<JsonTField> {
+    fields = am_append_fields(fields, am_google_rf_field(o, native));
+    fields = am_append_fields(fields, am_google_gc_field(o, frames_count));
+    return fields;
+}
+
+fn am_google_head_fields(o: &AmVideoOptions, parts: Vec<JsonT>) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(am_field(am_s("model"), JsonT::JString(o.model)));
+    fields.push(am_field(am_s("input"), JsonT::JArray(parts)));
+    fields.push(am_field(am_s("background"), JsonT::JBool(true)));
+    return fields;
+}
+
+fn am_google_video_body(o: &AmVideoOptions) -> AmJsonResult {
+    if !o.start_frame.has && o.end_frame.has {
+        return am_json_err(am_unsupported_err(am_s("video.end"), am_s("Google Interactions Video has no way to send an end frame without a start frame")));
+    };
+    let pr: AmGoogleParts = am_google_parts(o);
+    if !pr.ok { return am_json_err(pr.err); };
+    let native: Vec<JsonTField> = Vec::new();
+    if o.native.has { native = am_fields_of(&o.native.value); };
+    let fields: Vec<JsonTField> = am_google_tail(am_google_head_fields(o, pr.parts), o, &native, pr.frames_count);
+    let rest: Vec<JsonTField> = am_fields_except(&native, am_s("response_format"));
+    return am_json_ok(JsonT::JObject(am_merge_native_fields(fields, am_some_json(JsonT::JObject(rest)))));
+}
+
+// ---------- Ark content (Seedance / MiniMax) ----------
+
+fn am_ark_url(provider: Str, f: &AmFrame) -> Str {
+    if f.file_id.has && str_equal(provider, am_s("minimax")) {
+        return str_cat(am_s("mm_file://"), f.file_id.value);
+    };
+    if f.file_id.has { return str_cat(am_s("asset://"), f.file_id.value); };
+    if f.url.has { return f.url.value; };
+    return am_s("");
+}
+
+fn am_ark_item(provider: Str, role: Str, f: &AmFrame) -> JsonT {
+    let kind: Str = am_frame_kind(f);
+    let url_obj: Vec<JsonTField> = Vec::new();
+    url_obj.push(am_field(am_s("url"), JsonT::JString(am_ark_url(provider, f))));
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(am_field(am_s("type"), JsonT::JString(str_cat(kind, am_s("_url")))));
+    fields.push(am_field(str_cat(kind, am_s("_url")), JsonT::JObject(url_obj)));
+    fields.push(am_field(am_s("role"), JsonT::JString(role)));
+    return JsonT::JObject(fields);
+}
+
+fn am_ark_text_item(prompt: Str) -> JsonT {
+    let tf: Vec<JsonTField> = Vec::new();
+    tf.push(am_field(am_s("type"), JsonT::JString(am_s("text"))));
+    tf.push(am_field(am_s("text"), JsonT::JString(prompt)));
+    return JsonT::JObject(tf);
+}
+
+fn am_ark_refs(content: Vec<JsonT>, provider: Str, o: &AmVideoOptions) -> Vec<JsonT> {
+    let ri: i64 = 0;
+    while ri < len(o.references) {
+        let f: AmFrame = o.references[ri];
+        let role: Str = str_cat(am_s("reference_"), am_frame_kind(&f));
+        content.push(am_ark_item(provider, role, &f));
+        ri = ri + 1;
+    }
+    return content;
+}
+
+fn am_ark_content(always_text: bool, provider: Str, o: &AmVideoOptions) -> Vec<JsonT> {
+    let content: Vec<JsonT> = Vec::new();
+    if o.prompt.len > 0 || always_text {
+        content.push(am_ark_text_item(o.prompt));
+    };
+    if o.start_frame.has {
+        content.push(am_ark_item(provider, am_s("first_frame"), &o.start_frame.frame));
+    };
+    if o.end_frame.has {
+        content.push(am_ark_item(provider, am_s("last_frame"), &o.end_frame.frame));
+    };
+    return am_ark_refs(content, provider, o);
+}
+
+fn am_seedance_check(o: &AmVideoOptions) -> AmUnitResult {
+    let all: Vec<AmFrame> = Vec::new();
+    if o.start_frame.has { all.push(o.start_frame.frame); };
+    if o.end_frame.has { all.push(o.end_frame.frame); };
+    let ai: i64 = 0;
+    while ai < len(o.references) {
+        all.push(o.references[ai]);
+        ai = ai + 1;
+    }
+    let fi: i64 = 0;
+    while fi < len(all) {
+        let f: AmFrame = all[fi];
+        if f.provider.has && !str_equal(f.provider.value, o.provider) {
+            let msg: Str = str_cat(am_s("Seedance Video only takes "), str_cat(o.provider, str_cat(am_s(" references; got a "), str_cat(f.provider.value, am_s(" reference")))));
+            return am_unit_err(am_invalid_err(msg));
+        };
+        fi = fi + 1;
+    }
+    return am_unit_ok();
+}
+
+fn am_seedance_head(o: &AmVideoOptions, content: Vec<JsonT>) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(am_field(am_s("model"), JsonT::JString(o.model)));
+    fields.push(am_field(am_s("content"), JsonT::JArray(content)));
+    if o.duration.has {
+        fields.push(am_field(am_s("duration"), am_num_json(o.duration.bits)));
+    };
+    return fields;
+}
+
+fn am_seedance_tail(fields: Vec<JsonTField>, o: &AmVideoOptions) -> Vec<JsonTField> {
+    if o.aspect.has {
+        if str_equal(o.aspect.value, am_s("auto")) {
+            fields.push(am_field(am_s("ratio"), JsonT::JString(am_s("adaptive"))));
+        } else {
+            fields.push(am_field(am_s("ratio"), JsonT::JString(o.aspect.value)));
+        };
+    };
+    if o.resolution.has {
+        fields.push(am_field(am_s("resolution"), JsonT::JString(o.resolution.value)));
+    };
+    if o.sound.has {
+        fields.push(am_field(am_s("generate_audio"), JsonT::JBool(o.sound.value)));
+    };
+    return fields;
+}
+
+fn am_seedance_fields(o: &AmVideoOptions, content: Vec<JsonT>) -> Vec<JsonTField> {
+    return am_seedance_tail(am_seedance_head(o, content), o);
+}
+
+fn am_seedance_draft_item(draft: JsonT) -> JsonT {
+    let df: Vec<JsonTField> = Vec::new();
+    df.push(am_field(am_s("type"), JsonT::JString(am_s("draft_task"))));
+    df.push(am_field(am_s("draft_task"), draft));
+    return JsonT::JObject(df);
+}
+
+fn am_seedance_content(o: &AmVideoOptions, native: &Vec<JsonTField>) -> Vec<JsonT> {
+    let content: Vec<JsonT> = am_ark_content(false, o.provider, o);
+    let draft: AmOptJson = am_assoc(native, am_s("draft_task"));
+    if draft.has {
+        content.push(am_seedance_draft_item(am_clone(&draft.value)));
+    };
+    return content;
+}
+
+fn am_seedance_video_body(o: &AmVideoOptions) -> AmJsonResult {
+    let check: AmUnitResult = am_seedance_check(o);
+    if !check.ok { return am_json_err(check.err); };
+    let native: Vec<JsonTField> = Vec::new();
+    if o.native.has { native = am_fields_of(&o.native.value); };
+    let fields: Vec<JsonTField> = am_seedance_fields(o, am_seedance_content(o, &native));
+    let rest: Vec<JsonTField> = am_fields_except(&native, am_s("draft_task"));
+    return am_json_ok(JsonT::JObject(am_merge_native_fields(fields, am_some_json(JsonT::JObject(rest)))));
+}
+
+fn am_minimax_ratio(o: &AmVideoOptions) -> AmOptS {
+    let text_only: bool = !o.start_frame.has && !o.end_frame.has && len(o.references) == 0;
+    if o.aspect.has && str_equal(o.aspect.value, am_s("auto")) {
+        if text_only { return am_some_s(am_s("16:9")); };
+        return am_some_s(am_s("adaptive"));
+    };
+    if o.aspect.has { return o.aspect; };
+    if text_only { return am_some_s(am_s("16:9")); };
+    return am_none_s();
+}
+
+fn am_minimax_head(o: &AmVideoOptions) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(am_field(am_s("model"), JsonT::JString(o.model)));
+    fields.push(am_field(am_s("content"), JsonT::JArray(am_ark_content(true, am_s("minimax"), o))));
+    if o.duration.has {
+        fields.push(am_field(am_s("duration"), am_num_json(o.duration.bits)));
+    };
+    return fields;
+}
+
+fn am_minimax_tail(fields: Vec<JsonTField>, o: &AmVideoOptions, ratio: AmOptS) -> Vec<JsonTField> {
+    if ratio.has {
+        fields.push(am_field(am_s("ratio"), JsonT::JString(ratio.value)));
+    };
+    if o.resolution.has {
+        fields.push(am_field(am_s("resolution"), JsonT::JString(am_upper(o.resolution.value))));
+    };
+    return fields;
+}
+
+fn am_minimax_video_body(o: &AmVideoOptions) -> AmJsonResult {
+    let fields: Vec<JsonTField> = am_minimax_tail(am_minimax_head(o), o, am_minimax_ratio(o));
+    return am_json_ok(JsonT::JObject(am_merge_native_fields(fields, o.native)));
+}
+
+fn am_minimax_video_base(base: Str) -> Str {
+    let trimmed: Str = base;
+    while trimmed.len > 0 && str_byte(trimmed, trimmed.len - 1) == 47 {
+        trimmed = str_sub(trimmed, 0, trimmed.len - 1);
+    }
+    if trimmed.len >= 3 && str_equal(str_sub(trimmed, trimmed.len - 3, 3), am_s("/v1")) {
+        return str_sub(trimmed, 0, trimmed.len - 3);
+    };
+    return trimmed;
+}
+
+fn am_openrouter_item(frame_type: AmOptS, f: &AmFrame) -> JsonT {
+    let kind: Str = am_frame_kind(f);
+    let url_obj: Vec<JsonTField> = Vec::new();
+    url_obj.push(am_field(am_s("url"), JsonT::JString(am_opt_s_value(f.url, am_s("")))));
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(am_field(am_s("type"), JsonT::JString(str_cat(kind, am_s("_url")))));
+    fields.push(am_field(str_cat(kind, am_s("_url")), JsonT::JObject(url_obj)));
+    if frame_type.has {
+        fields.push(am_field(am_s("frame_type"), JsonT::JString(frame_type.value)));
+    };
+    return JsonT::JObject(fields);
+}
+
+fn am_openrouter_check(o: &AmVideoOptions) -> AmUnitResult {
+    let ri: i64 = 0;
+    while ri < len(o.references) {
+        let f: AmFrame = o.references[ri];
+        let kind: Str = am_frame_kind(&f);
+        if str_equal(kind, am_s("video")) || str_equal(kind, am_s("audio")) {
+            let bad: bool = true;
+            if f.url.has && am_is_http_url(f.url.value) { bad = false; };
+            if bad {
+                let msg: Str = str_cat(am_s("OpenRouter Video only takes reference "), str_cat(kind, am_s(" as http(s) URLs")));
+                return am_unit_err(am_unsupported_err(am_s("video.references"), msg));
+            };
+        };
+        ri = ri + 1;
+    }
+    return am_unit_ok();
+}
+
+fn am_openrouter_frame_images(o: &AmVideoOptions) -> Vec<JsonT> {
+    let frame_images: Vec<JsonT> = Vec::new();
+    if o.start_frame.has {
+        frame_images.push(am_openrouter_item(am_some_s(am_s("first_frame")), &o.start_frame.frame));
+    };
+    if o.end_frame.has {
+        frame_images.push(am_openrouter_item(am_some_s(am_s("last_frame")), &o.end_frame.frame));
+    };
+    return frame_images;
+}
+
+fn am_openrouter_refs(o: &AmVideoOptions) -> Vec<JsonT> {
+    let refs: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(o.references) {
+        refs.push(am_openrouter_item(am_none_s(), &o.references[i]));
+        i = i + 1;
+    }
+    return refs;
+}
+
+fn am_openrouter_head(o: &AmVideoOptions) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(am_field(am_s("model"), JsonT::JString(o.model)));
+    fields.push(am_field(am_s("prompt"), JsonT::JString(o.prompt)));
+    let frame_images: Vec<JsonT> = am_openrouter_frame_images(o);
+    if len(frame_images) > 0 {
+        fields.push(am_field(am_s("frame_images"), JsonT::JArray(frame_images)));
+    };
+    if len(o.references) > 0 {
+        fields.push(am_field(am_s("input_references"), JsonT::JArray(am_openrouter_refs(o))));
+    };
+    return fields;
+}
+
+fn am_openrouter_tail(fields: Vec<JsonTField>, o: &AmVideoOptions) -> Vec<JsonTField> {
+    if o.duration.has {
+        fields.push(am_field(am_s("duration"), am_num_json(o.duration.bits)));
+    };
+    if o.aspect.has && !str_equal(o.aspect.value, am_s("auto")) {
+        fields.push(am_field(am_s("aspect_ratio"), JsonT::JString(o.aspect.value)));
+    };
+    if o.resolution.has {
+        let res: Str = o.resolution.value;
+        if res.len == 2 {
+            let c0: i64 = str_byte(res, 0);
+            if c0 >= 48 && c0 <= 57 && str_byte(res, 1) == 107 {
+                res = am_upper(res);
+            };
+        };
+        fields.push(am_field(am_s("resolution"), JsonT::JString(res)));
+    };
+    if o.sound.has {
+        fields.push(am_field(am_s("generate_audio"), JsonT::JBool(o.sound.value)));
+    };
+    return fields;
+}
+
+fn am_openrouter_video_body(o: &AmVideoOptions) -> AmJsonResult {
+    let check: AmUnitResult = am_openrouter_check(o);
+    if !check.ok { return am_json_err(check.err); };
+    let fields: Vec<JsonTField> = am_openrouter_tail(am_openrouter_head(o), o);
+    return am_json_ok(JsonT::JObject(am_merge_native_fields(fields, o.native)));
+}
+
+fn am_video_body(o: &AmVideoOptions) -> AmJsonResult {
+    if str_equal(o.provider, am_s("google")) { return am_google_video_body(o); };
+    if str_equal(o.provider, am_s("byteplus")) || str_equal(o.provider, am_s("volcengine")) { return am_seedance_video_body(o); };
+    if str_equal(o.provider, am_s("minimax")) { return am_minimax_video_body(o); };
+    if str_equal(o.provider, am_s("openrouter")) { return am_openrouter_video_body(o); };
+    return am_xai_video_body(o);
+}
+
+// ---------- video result decoding ----------
+
+fn am_status_lookup(raw: Str, k1: Str, v1: Str) -> AmOptS {
+    if str_equal(raw, k1) { return am_some_s(v1); };
+    return am_none_s();
+}
+
+fn am_video_status_of(provider: Str, raw_in: Str) -> AmOptS {
+    let raw: Str = am_lower(raw_in);
+    if str_equal(provider, am_s("google")) {
+        if str_equal(raw, am_s("in_progress")) { return am_some_s(am_s("running")); };
+        if str_equal(raw, am_s("queued")) { return am_some_s(am_s("running")); };
+        if str_equal(raw, am_s("requires_continuation")) { return am_some_s(am_s("running")); };
+        if str_equal(raw, am_s("completed")) { return am_some_s(am_s("completed")); };
+        if str_equal(raw, am_s("incomplete")) { return am_some_s(am_s("completed")); };
+        if str_equal(raw, am_s("requires_action")) { return am_some_s(am_s("completed")); };
+        if str_equal(raw, am_s("idle")) { return am_some_s(am_s("completed")); };
+        if str_equal(raw, am_s("budget_exceeded")) { return am_some_s(am_s("completed")); };
+        if str_equal(raw, am_s("failed")) { return am_some_s(am_s("failed")); };
+        if str_equal(raw, am_s("cancelled")) { return am_some_s(am_s("cancelled")); };
+        return am_none_s();
+    };
+    if str_equal(provider, am_s("byteplus")) || str_equal(provider, am_s("volcengine")) || str_equal(provider, am_s("minimax")) {
+        if str_equal(raw, am_s("queued")) { return am_some_s(am_s("running")); };
+        if str_equal(raw, am_s("running")) { return am_some_s(am_s("running")); };
+        if str_equal(raw, am_s("succeeded")) { return am_some_s(am_s("completed")); };
+        if str_equal(raw, am_s("failed")) { return am_some_s(am_s("failed")); };
+        if str_equal(raw, am_s("cancelled")) { return am_some_s(am_s("cancelled")); };
+        if str_equal(raw, am_s("expired")) { return am_some_s(am_s("expired")); };
+        return am_none_s();
+    };
+    if str_equal(provider, am_s("openrouter")) {
+        if str_equal(raw, am_s("pending")) { return am_some_s(am_s("running")); };
+        if str_equal(raw, am_s("in_progress")) { return am_some_s(am_s("running")); };
+        if str_equal(raw, am_s("completed")) { return am_some_s(am_s("completed")); };
+        if str_equal(raw, am_s("failed")) { return am_some_s(am_s("failed")); };
+        if str_equal(raw, am_s("cancelled")) { return am_some_s(am_s("cancelled")); };
+        if str_equal(raw, am_s("expired")) { return am_some_s(am_s("expired")); };
+        return am_none_s();
+    };
+    if str_equal(raw, am_s("pending")) { return am_some_s(am_s("running")); };
+    if str_equal(raw, am_s("queued")) { return am_some_s(am_s("running")); };
+    if str_equal(raw, am_s("running")) { return am_some_s(am_s("running")); };
+    if str_equal(raw, am_s("processing")) { return am_some_s(am_s("running")); };
+    if str_equal(raw, am_s("in_progress")) { return am_some_s(am_s("running")); };
+    if str_equal(raw, am_s("done")) { return am_some_s(am_s("completed")); };
+    if str_equal(raw, am_s("completed")) { return am_some_s(am_s("completed")); };
+    if str_equal(raw, am_s("failed")) { return am_some_s(am_s("failed")); };
+    if str_equal(raw, am_s("cancelled")) { return am_some_s(am_s("cancelled")); };
+    if str_equal(raw, am_s("canceled")) { return am_some_s(am_s("cancelled")); };
+    if str_equal(raw, am_s("expired")) { return am_some_s(am_s("expired")); };
+    return am_none_s();
+}
+
+fn am_video_name(provider: Str) -> Str {
+    if str_equal(provider, am_s("google")) { return am_s("Google Interactions Video"); };
+    if str_equal(provider, am_s("byteplus")) || str_equal(provider, am_s("volcengine")) { return am_s("Seedance Video"); };
+    if str_equal(provider, am_s("minimax")) { return am_s("MiniMax Video"); };
+    if str_equal(provider, am_s("openrouter")) { return am_s("OpenRouter Video"); };
+    if str_equal(provider, am_s("xai")) { return am_s("xAI Video"); };
+    return str_cat(provider, am_s(" Video"));
+}
+
+fn am_normalize_code(code: Str) -> Str {
+    let tail: Str = code;
+    let slash: i64 = am_rindex_of(code, 47);
+    if slash >= 0 { tail = am_sub_from(code, (slash + 1) as u64); };
+    return am_upper(am_replace_byte(tail, 45, am_s("_")));
+}
+
+fn am_google_failure_tag(code: Str) -> Str {
+    let n: Str = am_normalize_code(code);
+    if str_equal(n, am_s("INVALID_ARGUMENT")) { return am_s("InvalidRequest"); };
+    if str_equal(n, am_s("RESOURCE_EXHAUSTED")) { return am_s("RateLimit"); };
+    if str_equal(n, am_s("SAFETY")) || str_equal(n, am_s("PROHIBITED_CONTENT")) { return am_s("ContentFilter"); };
+    if str_equal(n, am_s("PERMISSION_DENIED")) || str_equal(n, am_s("UNAUTHENTICATED")) { return am_s("Authentication"); };
+    return am_s("Provider");
+}
+
+fn am_seedance_failure_tag(code: Str) -> Str {
+    if am_contains(code, am_s("SensitiveContentDetected")) { return am_s("ContentFilter"); };
+    if am_contains(code, am_s("Authentication")) { return am_s("Authentication"); };
+    if am_contains(code, am_s("Quota")) { return am_s("RateLimit"); };
+    if am_contains(code, am_s("InvalidParameter")) { return am_s("InvalidRequest"); };
+    return am_s("Provider");
+}
+
+fn am_minimax_failure_tag(code: Str) -> Str {
+    if str_equal(code, am_s("1026")) || str_equal(code, am_s("1027")) { return am_s("ContentFilter"); };
+    if str_equal(code, am_s("2013")) { return am_s("InvalidRequest"); };
+    if str_equal(code, am_s("1008")) { return am_s("QuotaExceeded"); };
+    if str_equal(code, am_s("1002")) || str_equal(code, am_s("1039")) { return am_s("RateLimit"); };
+    if str_equal(code, am_s("1004")) || str_equal(code, am_s("2049")) { return am_s("Authentication"); };
+    return am_s("Provider");
+}
+
+struct AmVideoResult {
+    url: AmOptS,
+    data: AmOptS,
+    mime: Str,
+    expires_at_ms: AmOptF,
+    duration_seconds: AmOptF,
+    usage: AmOptJson,
+    native: AmOptJson,
+}
+
+struct AmVideoResultRes {
+    ok: bool,
+    value: AmVideoResult,
+    err: AmError,
+}
+
+fn am_vr_none() -> AmVideoResult {
+    return AmVideoResult {
+        url: am_none_s(),
+        data: am_none_s(),
+        mime: am_s(""),
+        expires_at_ms: am_none_f(),
+        duration_seconds: am_none_f(),
+        usage: am_none_json(),
+        native: am_none_json(),
+    };
+}
+
+fn am_vr_ok(v: AmVideoResult) -> AmVideoResultRes {
+    return AmVideoResultRes { ok: true, value: v, err: am_job_err(am_s(""), am_s("")) };
+}
+
+fn am_vr_err(e: AmError) -> AmVideoResultRes {
+    return AmVideoResultRes { ok: false, value: am_vr_none(), err: e };
+}
+
+struct AmHost {
+    now_bits: u64,
+}
+
+fn am_first_error(doc: &JsonT) -> AmOptJson {
+    let errors: AmOptJson = am_find(am_s("errors"), doc);
+    if errors.has {
+        let arr: AmOptArr = am_as_array(&errors.value);
+        if arr.has && len(arr.items) > 0 { return am_some_json(am_clone(&arr.items[0])); };
+    };
+    return am_none_json();
+}
+
+fn am_failed_google(name: Str, doc: &JsonT) -> AmVideoResultRes {
+    let first: AmOptJson = am_first_error(doc);
+    if first.has {
+        let code: Str = am_opt_s_value(am_vstr(&first.value, am_s("code")), am_s(""));
+        let message: Str = am_opt_s_value(am_vstr(&first.value, am_s("message")), am_s(""));
+        let msg: Str = str_cat(name, str_cat(am_s(" generation failed ("), str_cat(am_normalize_code(code), str_cat(am_s("): "), message))));
+        return am_vr_err(am_job_err(am_google_failure_tag(code), msg));
+    };
+    let error: AmOptJson = am_find(am_s("error"), doc);
+    let code: AmOptS = am_none_s();
+    let detail: AmOptS = am_none_s();
+    if error.has {
+        code = am_vstr(&error.value, am_s("code"));
+        detail = am_vstr(&error.value, am_s("message"));
+    };
+    let tag: Str = am_s("Provider");
+    if code.has && (str_equal(code.value, am_s("invalid_argument")) || str_equal(code.value, am_s("failed_precondition"))) {
+        tag = am_s("InvalidRequest");
+    } else if code.has && str_equal(code.value, am_s("permission_denied")) {
+        tag = am_s("Authentication");
+    } else if code.has && str_equal(code.value, am_s("imagine:content-moderated")) {
+        tag = am_s("ContentFilter");
+    };
+    let msg: Str = str_cat(name, am_s(" generation failed"));
+    if code.has { msg = str_cat(msg, str_cat(am_s(" ("), str_cat(code.value, am_s(")")))); };
+    if detail.has { msg = str_cat(msg, str_cat(am_s(": "), detail.value)); };
+    return am_vr_err(am_job_err(tag, msg));
+}
+
+fn am_failed_seedance(name: Str, doc: &JsonT) -> AmVideoResultRes {
+    let error: AmOptJson = am_find(am_s("error"), doc);
+    if error.has {
+        let code: Str = am_opt_s_value(am_vstr(&error.value, am_s("code")), am_s(""));
+        let message: Str = am_opt_s_value(am_vstr(&error.value, am_s("message")), am_s(""));
+        let msg: Str = str_cat(name, str_cat(am_s(" generation failed ("), str_cat(code, str_cat(am_s("): "), message))));
+        return am_vr_err(am_job_err(am_seedance_failure_tag(code), msg));
+    };
+    return am_vr_err(am_job_err(am_s("Provider"), str_cat(name, am_s(" generation failed"))));
+}
+
+fn am_failed_minimax(name: Str, doc: &JsonT) -> AmVideoResultRes {
+    let error: AmOptJson = am_find(am_s("error"), doc);
+    if error.has {
+        let code: Str = am_s("");
+        let codej: AmOptJson = am_find(am_s("code"), &error.value);
+        if codej.has {
+            let cs: AmOptS = am_as_string(&codej.value);
+            if cs.has { code = cs.value; } else {
+                let cn: AmOptS = am_as_number_raw(&codej.value);
+                if cn.has { code = cn.value; };
+            };
+        };
+        let message: Str = am_opt_s_value(am_vstr(&error.value, am_s("message")), am_s(""));
+        let msg: Str = str_cat(name, str_cat(am_s(" generation failed ("), str_cat(code, str_cat(am_s("): "), message))));
+        return am_vr_err(am_job_err(am_minimax_failure_tag(code), msg));
+    };
+    return am_vr_err(am_job_err(am_s("Provider"), str_cat(name, am_s(" generation failed"))));
+}
+
+fn am_failed_openrouter(name: Str, doc: &JsonT) -> AmVideoResultRes {
+    let detail: AmOptS = am_vstr(doc, am_s("error"));
+    let msg: Str = str_cat(name, am_s(" generation failed"));
+    if detail.has && detail.value.len > 0 {
+        msg = str_cat(msg, str_cat(am_s(": "), detail.value));
+    };
+    let lower: Str = am_lower(am_opt_s_value(detail, am_s("")));
+    let tag: Str = am_s("Provider");
+    if am_contains(lower, am_s("content policy")) || am_contains(lower, am_s("moderat")) {
+        tag = am_s("ContentFilter");
+    };
+    return am_vr_err(am_job_err(tag, msg));
+}
+
+fn am_failed_result_a(name: Str, provider: Str, doc: &JsonT) -> AmVideoResultRes {
+    if str_equal(provider, am_s("google")) { return am_failed_google(name, doc); };
+    return am_failed_seedance(name, doc);
+}
+
+fn am_failed_result_b(name: Str, provider: Str, doc: &JsonT) -> AmVideoResultRes {
+    if str_equal(provider, am_s("minimax")) { return am_failed_minimax(name, doc); };
+    if str_equal(provider, am_s("openrouter")) { return am_failed_openrouter(name, doc); };
+    return am_vr_err(am_job_err(am_s("Provider"), str_cat(name, am_s(" generation failed"))));
+}
+
+fn am_failed_result(name: Str, provider: Str, doc: &JsonT) -> AmVideoResultRes {
+    if str_equal(provider, am_s("google")) || str_equal(provider, am_s("byteplus")) || str_equal(provider, am_s("volcengine")) {
+        return am_failed_result_a(name, provider, doc);
+    };
+    return am_failed_result_b(name, provider, doc);
+}
+
+fn am_google_find_video(doc: &JsonT) -> AmOptJson {
+    let video: AmOptJson = am_none_json();
+    let steps: AmOptJson = am_find(am_s("steps"), doc);
+    if steps.has {
+        let step_arr: AmOptArr = am_as_array(&steps.value);
+        if step_arr.has {
+            let si: i64 = 0;
+            while si < len(step_arr.items) && !video.has {
+                let step: JsonT = am_clone(&step_arr.items[si]);
+                let st: AmOptS = am_vstr(&step, am_s("type"));
+                if st.has && str_equal(st.value, am_s("model_output")) {
+                    video = am_google_video_in_step(&step);
+                };
+                si = si + 1;
+            }
+        };
+    };
+    return video;
+}
+
+fn am_google_video_in_step(step: &JsonT) -> AmOptJson {
+    let content: AmOptJson = am_find(am_s("content"), step);
+    if content.has {
+        let part_arr: AmOptArr = am_as_array(&content.value);
+        if part_arr.has {
+            let pi: i64 = 0;
+            while pi < len(part_arr.items) {
+                let pt: AmOptS = am_vstr(&part_arr.items[pi], am_s("type"));
+                if pt.has && str_equal(pt.value, am_s("video")) {
+                    return am_some_json(am_clone(&part_arr.items[pi]));
+                };
+                pi = pi + 1;
+            }
+        };
+    };
+    return am_none_json();
+}
+
+fn am_google_video_tokens(u: &JsonT) -> AmOptF {
+    let by_mod: AmOptJson = am_find(am_s("output_tokens_by_modality"), u);
+    if by_mod.has {
+        let arr: AmOptArr = am_as_array(&by_mod.value);
+        if arr.has {
+            let i: i64 = 0;
+            while i < len(arr.items) {
+                let m: AmOptS = am_vstr(&arr.items[i], am_s("modality"));
+                if m.has && str_equal(m.value, am_s("video")) {
+                    return am_vnum(&arr.items[i], am_s("tokens"));
+                };
+                i = i + 1;
+            }
+        };
+    };
+    return am_none_f();
+}
+
+fn am_video_tokens_field(uf: &Vec<JsonTField>, video_tokens: AmOptF) {
+    if video_tokens.has {
+        let outf: Vec<JsonTField> = Vec::new();
+        outf.push(am_field(am_s("tokens"), am_num_json(video_tokens.bits)));
+        let vf: Vec<JsonTField> = Vec::new();
+        vf.push(am_field(am_s("output"), JsonT::JObject(outf)));
+        uf.push(am_field(am_s("video"), JsonT::JObject(vf)));
+    };
+}
+
+fn am_google_usage(doc: &JsonT) -> AmOptJson {
+    let usage_doc: AmOptJson = am_find(am_s("usage"), doc);
+    if !usage_doc.has { return am_none_json(); };
+    let u: JsonT = am_clone(&usage_doc.value);
+    let output: AmOptF = am_vnum(&u, am_s("total_output_tokens"));
+    let thought: AmOptF = am_vnum(&u, am_s("total_thought_tokens"));
+    let out_sum: AmOptF = am_none_f();
+    if output.has && thought.has {
+        out_sum = am_some_f(f64_to_bits(f64_from_bits(output.bits) + f64_from_bits(thought.bits)));
+    } else if output.has {
+        out_sum = output;
+    } else if thought.has {
+        out_sum = thought;
+    };
+    let uf: Vec<JsonTField> = Vec::new();
+    am_num_field(&uf, am_s("inputTokens"), am_vnum(&u, am_s("total_input_tokens")));
+    am_num_field(&uf, am_s("outputTokens"), out_sum);
+    am_num_field(&uf, am_s("reasoningTokens"), thought);
+    am_num_field(&uf, am_s("totalTokens"), am_vnum(&u, am_s("total_tokens")));
+    am_video_tokens_field(&uf, am_google_video_tokens(&u));
+    return am_some_json(JsonT::JObject(uf));
+}
+
+fn am_google_native(doc: &JsonT, raw_status: Str) -> AmOptJson {
+    let gf: Vec<JsonTField> = Vec::new();
+    am_str_field(&gf, am_s("interactionId"), am_vstr(doc, am_s("id")));
+    am_str_field(&gf, am_s("model"), am_vstr(doc, am_s("model")));
+    gf.push(am_field(am_s("status"), JsonT::JString(raw_status)));
+    let nf: Vec<JsonTField> = Vec::new();
+    nf.push(am_field(am_s("google"), JsonT::JObject(gf)));
+    return am_some_json(JsonT::JObject(nf));
+}
+
+fn am_google_no_video(name: Str, raw_status: Str, doc: &JsonT) -> AmVideoResultRes {
+    let first: AmOptJson = am_first_error(doc);
+    if first.has {
+        let code: Str = am_opt_s_value(am_vstr(&first.value, am_s("code")), am_s(""));
+        let message: Str = am_opt_s_value(am_vstr(&first.value, am_s("message")), am_s(""));
+        let msg: Str = str_cat(name, str_cat(am_s(" withheld the video: "), message));
+        return am_vr_err(am_job_err(am_google_failure_tag(code), msg));
+    };
+    let msg: Str = str_cat(name, str_cat(am_s(" "), str_cat(am_lower(raw_status), am_s(" without a video"))));
+    return am_vr_err(am_job_err(am_s("InvalidOutput"), msg));
+}
+
+fn am_completed_google(name: Str, raw_status: Str, doc: &JsonT) -> AmVideoResultRes {
+    let video: AmOptJson = am_google_find_video(doc);
+    if !video.has {
+        return am_google_no_video(name, raw_status, doc);
+    };
+    let part: JsonT = am_clone(&video.value);
+    return am_vr_ok(AmVideoResult {
+        url: am_vstr(&part, am_s("uri")),
+        data: am_vstr(&part, am_s("data")),
+        mime: am_opt_s_value(am_vstr(&part, am_s("mime_type")), am_s("video/mp4")),
+        expires_at_ms: am_none_f(),
+        duration_seconds: am_none_f(),
+        usage: am_google_usage(doc),
+        native: am_google_native(doc, raw_status),
+    });
+}
+
+fn am_seedance_usage(doc: &JsonT) -> AmOptJson {
+    let usage_doc: AmOptJson = am_find(am_s("usage"), doc);
+    if !usage_doc.has { return am_none_json(); };
+    let completion: AmOptF = am_vnum(&usage_doc.value, am_s("completion_tokens"));
+    let uf: Vec<JsonTField> = Vec::new();
+    am_num_field(&uf, am_s("outputTokens"), completion);
+    am_num_field(&uf, am_s("totalTokens"), am_vnum(&usage_doc.value, am_s("total_tokens")));
+    am_video_tokens_field(&uf, completion);
+    return am_some_json(JsonT::JObject(uf));
+}
+
+fn am_seedance_native_a(pf: &Vec<JsonTField>, doc: &JsonT) {
+    am_str_field(pf, am_s("taskId"), am_vstr(doc, am_s("id")));
+    am_str_field(pf, am_s("model"), am_vstr(doc, am_s("model")));
+    am_num_field(pf, am_s("seed"), am_vnum(doc, am_s("seed")));
+    am_str_field(pf, am_s("ratio"), am_vstr(doc, am_s("ratio")));
+    am_str_field(pf, am_s("resolution"), am_vstr(doc, am_s("resolution")));
+    am_num_field(pf, am_s("duration"), am_vnum(doc, am_s("duration")));
+    am_num_field(pf, am_s("framesPerSecond"), am_vnum(doc, am_s("framespersecond")));
+}
+
+fn am_seedance_native_b(pf: &Vec<JsonTField>, doc: &JsonT, content: &JsonT, format: AmOptS) {
+    am_opt_field(pf, am_s("generateAudio"), am_find(am_s("generate_audio"), doc));
+    am_opt_field(pf, am_s("draft"), am_find(am_s("draft"), doc));
+    am_str_field(pf, am_s("serviceTier"), am_vstr(doc, am_s("service_tier")));
+    am_num_field(pf, am_s("frames"), am_vnum(doc, am_s("frames")));
+    am_str_field(pf, am_s("outputFormat"), format);
+    am_str_field(pf, am_s("lastFrameUrl"), am_vstr(content, am_s("last_frame_url")));
+}
+
+fn am_seedance_native(provider: Str, doc: &JsonT, content: &JsonT, format: AmOptS) -> AmOptJson {
+    let pf: Vec<JsonTField> = Vec::new();
+    am_seedance_native_a(&pf, doc);
+    am_seedance_native_b(&pf, doc, content, format);
+    let nf: Vec<JsonTField> = Vec::new();
+    nf.push(am_field(provider, JsonT::JObject(pf)));
+    return am_some_json(JsonT::JObject(nf));
+}
+
+fn am_seedance_duration(doc: &JsonT) -> AmOptF {
+    let frames: AmOptF = am_vnum(doc, am_s("frames"));
+    let fps: AmOptF = am_vnum(doc, am_s("framespersecond"));
+    if frames.has && fps.has && f64_from_bits(fps.bits) != 0.0 {
+        return am_some_f(f64_to_bits(f64_from_bits(frames.bits) / f64_from_bits(fps.bits)));
+    };
+    return am_vnum(doc, am_s("duration"));
+}
+
+fn am_seedance_expires(host: AmHost, doc: &JsonT) -> AmOptF {
+    let updated: AmOptF = am_vnum(doc, am_s("updated_at"));
+    if updated.has {
+        return am_some_f(f64_to_bits((f64_from_bits(updated.bits) + 86400.0) * 1000.0));
+    };
+    return am_some_f(f64_to_bits((f64_from_bits(host.now_bits) + 86400.0) * 1000.0));
+}
+
+fn am_completed_seedance(host: AmHost, name: Str, provider: Str, doc: &JsonT) -> AmVideoResultRes {
+    let content: JsonT = JsonT::JNull;
+    let cj: AmOptJson = am_find(am_s("content"), doc);
+    if cj.has { content = am_clone(&cj.value); };
+    let url: AmOptS = am_vstr(&content, am_s("video_url"));
+    if !url.has {
+        return am_vr_err(am_job_err(am_s("InvalidOutput"), str_cat(name, am_s(" completed without a video URL"))));
+    };
+    let format: AmOptS = am_vstr(doc, am_s("output_format"));
+    let mime: Str = am_s("video/mp4");
+    if format.has && str_equal(format.value, am_s("mov")) { mime = am_s("video/quicktime"); };
+    return am_vr_ok(AmVideoResult {
+        url: url,
+        data: am_none_s(),
+        mime: mime,
+        expires_at_ms: am_seedance_expires(host, doc),
+        duration_seconds: am_seedance_duration(doc),
+        usage: am_seedance_usage(doc),
+        native: am_seedance_native(provider, doc, &content, format),
+    });
+}
+
+fn am_positive(v: AmOptF) -> AmOptF {
+    if v.has && f64_from_bits(v.bits) > 0.0 { return v; };
+    return am_none_f();
+}
+
+struct AmMmUsageNums {
+    prompt_t: AmOptF,
+    completion_t: AmOptF,
+    total_t: AmOptF,
+    input_seconds: AmOptF,
+    output_seconds: AmOptF,
+    video_tokens: AmOptF,
+    images: AmOptF,
+}
+
+fn am_mm_usage_nums(usage_doc: AmOptJson) -> AmMmUsageNums {
+    let n: AmMmUsageNums = AmMmUsageNums {
+        prompt_t: am_none_f(),
+        completion_t: am_none_f(),
+        total_t: am_none_f(),
+        input_seconds: am_none_f(),
+        output_seconds: am_none_f(),
+        video_tokens: am_none_f(),
+        images: am_none_f(),
+    };
+    if usage_doc.has {
+        n = AmMmUsageNums {
+            prompt_t: am_vnum(&usage_doc.value, am_s("prompt_tokens")),
+            completion_t: am_vnum(&usage_doc.value, am_s("completion_tokens")),
+            total_t: am_vnum(&usage_doc.value, am_s("total_tokens")),
+            input_seconds: am_positive(am_vnum(&usage_doc.value, am_s("input_seconds"))),
+            output_seconds: am_positive(am_vnum(&usage_doc.value, am_s("output_seconds"))),
+            video_tokens: am_positive(am_vnum(&usage_doc.value, am_s("completion_tokens"))),
+            images: am_positive(am_vnum(&usage_doc.value, am_s("input_image_count"))),
+        };
+    };
+    return n;
+}
+
+fn am_mm_video_field(uf: &Vec<JsonTField>, n: &AmMmUsageNums) {
+    if n.input_seconds.has || n.output_seconds.has || n.video_tokens.has {
+        let vf: Vec<JsonTField> = Vec::new();
+        if n.input_seconds.has {
+            let inf: Vec<JsonTField> = Vec::new();
+            inf.push(am_field(am_s("seconds"), am_num_json(n.input_seconds.bits)));
+            vf.push(am_field(am_s("input"), JsonT::JObject(inf)));
+        };
+        if n.output_seconds.has || n.video_tokens.has {
+            let outf: Vec<JsonTField> = Vec::new();
+            am_num_field(&outf, am_s("seconds"), n.output_seconds);
+            am_num_field(&outf, am_s("tokens"), n.video_tokens);
+            vf.push(am_field(am_s("output"), JsonT::JObject(outf)));
+        };
+        uf.push(am_field(am_s("video"), JsonT::JObject(vf)));
+    };
+}
+
+fn am_mm_image_field(uf: &Vec<JsonTField>, n: &AmMmUsageNums) {
+    if n.images.has {
+        let inf: Vec<JsonTField> = Vec::new();
+        inf.push(am_field(am_s("images"), am_num_json(n.images.bits)));
+        let imf: Vec<JsonTField> = Vec::new();
+        imf.push(am_field(am_s("input"), JsonT::JObject(inf)));
+        uf.push(am_field(am_s("image"), JsonT::JObject(imf)));
+    };
+}
+
+fn am_mm_usage(n: &AmMmUsageNums) -> AmOptJson {
+    if !n.prompt_t.has && !n.completion_t.has && !n.total_t.has && !n.input_seconds.has && !n.output_seconds.has && !n.images.has {
+        return am_none_json();
+    };
+    let uf: Vec<JsonTField> = Vec::new();
+    am_num_field(&uf, am_s("inputTokens"), n.prompt_t);
+    am_num_field(&uf, am_s("outputTokens"), n.completion_t);
+    am_num_field(&uf, am_s("totalTokens"), n.total_t);
+    am_mm_video_field(&uf, n);
+    am_mm_image_field(&uf, n);
+    return am_some_json(JsonT::JObject(uf));
+}
+
+fn am_mm_native(doc: &JsonT, usage_doc: AmOptJson) -> AmOptJson {
+    let mf: Vec<JsonTField> = Vec::new();
+    am_str_field(&mf, am_s("taskId"), am_vstr(doc, am_s("id")));
+    am_str_field(&mf, am_s("model"), am_vstr(doc, am_s("model")));
+    am_str_field(&mf, am_s("resolution"), am_vstr(doc, am_s("resolution")));
+    am_str_field(&mf, am_s("ratio"), am_vstr(doc, am_s("ratio")));
+    am_opt_field(&mf, am_s("usage"), usage_doc);
+    let nf: Vec<JsonTField> = Vec::new();
+    nf.push(am_field(am_s("minimax"), JsonT::JObject(mf)));
+    return am_some_json(JsonT::JObject(nf));
+}
+
+fn am_completed_minimax(name: Str, doc: &JsonT) -> AmVideoResultRes {
+    let content: JsonT = JsonT::JNull;
+    let cj: AmOptJson = am_find(am_s("content"), doc);
+    if cj.has { content = am_clone(&cj.value); };
+    let url: AmOptS = am_vstr(&content, am_s("url"));
+    if !url.has {
+        return am_vr_err(am_job_err(am_s("InvalidOutput"), str_cat(name, am_s(" completed without a video URL"))));
+    };
+    let usage_doc: AmOptJson = am_find(am_s("usage"), doc);
+    let nums: AmMmUsageNums = am_mm_usage_nums(usage_doc);
+    return am_vr_ok(AmVideoResult {
+        url: url,
+        data: am_none_s(),
+        mime: am_s("video/mp4"),
+        expires_at_ms: am_none_f(),
+        duration_seconds: am_vnum(doc, am_s("duration")),
+        usage: am_mm_usage(&nums),
+        native: am_mm_native(doc, usage_doc),
+    });
+}
+
+fn am_cost_usage(usd: AmOptF) -> AmOptJson {
+    if !usd.has { return am_none_json(); };
+    let cf: Vec<JsonTField> = Vec::new();
+    cf.push(am_field(am_s("usd"), am_num_json(usd.bits)));
+    cf.push(am_field(am_s("source"), JsonT::JString(am_s("provider"))));
+    let uf: Vec<JsonTField> = Vec::new();
+    uf.push(am_field(am_s("cost"), JsonT::JObject(cf)));
+    return am_some_json(JsonT::JObject(uf));
+}
+
+fn am_or_native(doc: &JsonT, cost: AmOptF, usage_doc: AmOptJson) -> AmOptJson {
+    let of: Vec<JsonTField> = Vec::new();
+    am_str_field(&of, am_s("id"), am_vstr(doc, am_s("id")));
+    am_str_field(&of, am_s("generationId"), am_vstr(doc, am_s("generation_id")));
+    am_num_field(&of, am_s("cost"), cost);
+    let byok: AmOptJson = am_none_json();
+    if usage_doc.has { byok = am_find(am_s("is_byok"), &usage_doc.value); };
+    am_opt_field(&of, am_s("isByok"), byok);
+    let nf: Vec<JsonTField> = Vec::new();
+    nf.push(am_field(am_s("openrouter"), JsonT::JObject(of)));
+    return am_some_json(JsonT::JObject(nf));
+}
+
+fn am_or_url(doc: &JsonT) -> AmOptS {
+    let urls: AmOptJson = am_find(am_s("unsigned_urls"), doc);
+    if urls.has {
+        let arr: AmOptArr = am_as_array(&urls.value);
+        if arr.has && len(arr.items) > 0 {
+            return am_as_string(&arr.items[0]);
+        };
+    };
+    return am_none_s();
+}
+
+fn am_completed_openrouter(name: Str, doc: &JsonT) -> AmVideoResultRes {
+    let url: AmOptS = am_or_url(doc);
+    if !url.has {
+        return am_vr_err(am_job_err(am_s("InvalidOutput"), str_cat(name, am_s(" completed without a video URL"))));
+    };
+    let usage_doc: AmOptJson = am_find(am_s("usage"), doc);
+    let cost: AmOptF = am_none_f();
+    if usage_doc.has { cost = am_vnum(&usage_doc.value, am_s("cost")); };
+    let expires: AmOptF = am_none_f();
+    let exp: AmOptF = am_vnum(doc, am_s("expires_at"));
+    if exp.has { expires = am_some_f(f64_to_bits(f64_from_bits(exp.bits) * 1000.0)); };
+    return am_vr_ok(AmVideoResult {
+        url: url,
+        data: am_none_s(),
+        mime: am_s("video/mp4"),
+        expires_at_ms: expires,
+        duration_seconds: am_none_f(),
+        usage: am_cost_usage(cost),
+        native: am_or_native(doc, cost, usage_doc),
+    });
+}
+
+fn am_xai_native(id: Str, doc: &JsonT, rm: AmOptJson, usage_doc: AmOptJson) -> AmOptJson {
+    let xf: Vec<JsonTField> = Vec::new();
+    xf.push(am_field(am_s("requestId"), JsonT::JString(id)));
+    am_str_field(&xf, am_s("model"), am_vstr(doc, am_s("model")));
+    am_opt_field(&xf, am_s("respectModeration"), rm);
+    am_opt_field(&xf, am_s("usage"), usage_doc);
+    let nf: Vec<JsonTField> = Vec::new();
+    nf.push(am_field(am_s("xai"), JsonT::JObject(xf)));
+    return am_some_json(JsonT::JObject(nf));
+}
+
+struct AmXaiVideoInfo {
+    url: AmOptS,
+    moderated: bool,
+    duration: AmOptF,
+    rm: AmOptJson,
+}
+
+fn am_xai_video_info(doc: &JsonT) -> AmXaiVideoInfo {
+    let info: AmXaiVideoInfo = AmXaiVideoInfo { url: am_none_s(), moderated: false, duration: am_none_f(), rm: am_none_json() };
+    let video: AmOptJson = am_find(am_s("video"), doc);
+    if video.has {
+        let u: AmOptS = am_vstr(&video.value, am_s("url"));
+        if u.has && u.value.len > 0 { info.url = u; };
+        info.rm = am_find(am_s("respect_moderation"), &video.value);
+        if info.rm.has {
+            let rb: AmOptB = am_as_bool(&info.rm.value);
+            if rb.has && !rb.value { info.moderated = true; };
+        };
+        info.duration = am_vnum(&video.value, am_s("duration"));
+    };
+    return info;
+}
+
+fn am_xai_usd(usage_doc: AmOptJson) -> AmOptF {
+    if usage_doc.has {
+        let ticks: AmOptF = am_vnum(&usage_doc.value, am_s("cost_in_usd_ticks"));
+        if ticks.has {
+            return am_some_f(f64_to_bits(f64_from_bits(ticks.bits) / 10000000000.0));
+        };
+    };
+    return am_none_f();
+}
+
+fn am_xai_no_url(name: Str, moderated: bool) -> AmVideoResultRes {
+    if moderated {
+        return am_vr_err(am_job_err(am_s("ContentFilter"), str_cat(name, am_s(" withheld the video for moderation"))));
+    };
+    return am_vr_err(am_job_err(am_s("InvalidOutput"), str_cat(name, am_s(" completed without a video URL"))));
+}
+
+fn am_completed_xai(name: Str, id: Str, doc: &JsonT) -> AmVideoResultRes {
+    let info: AmXaiVideoInfo = am_xai_video_info(doc);
+    if !info.url.has {
+        return am_xai_no_url(name, info.moderated);
+    };
+    let usage_doc: AmOptJson = am_find(am_s("usage"), doc);
+    let usd: AmOptF = am_xai_usd(usage_doc);
+    return am_vr_ok(AmVideoResult {
+        url: info.url,
+        data: am_none_s(),
+        mime: am_s("video/mp4"),
+        expires_at_ms: am_none_f(),
+        duration_seconds: info.duration,
+        usage: am_cost_usage(usd),
+        native: am_xai_native(id, doc, info.rm, usage_doc),
+    });
+}
+
+fn am_vr_doc(provider: Str, json: &JsonT) -> JsonT {
+    if str_equal(provider, am_s("minimax")) {
+        let task: AmOptJson = am_find(am_s("task"), json);
+        if task.has && am_is_object(&task.value) { return am_clone(&task.value); };
+    };
+    return am_clone(json);
+}
+
+fn am_vr_unknown(name: Str, provider: Str, raw_status: Str) -> AmVideoResultRes {
+    if str_equal(provider, am_s("minimax")) && raw_status.len == 0 {
+        return am_vr_err(am_job_err(am_s("InvalidOutput"), str_cat(name, am_s(" returned a task without a status"))));
+    };
+    let quoted: Str = json_t_to_string(JsonT::JString(raw_status));
+    let msg: Str = str_cat(name, str_cat(am_s(" reported an unknown job status: "), quoted));
+    return am_vr_err(am_job_err(am_s("InvalidOutput"), msg));
+}
+
+fn am_vr_incomplete(name: Str, id: Str) -> AmVideoResultRes {
+    let msg: Str = str_cat(name, str_cat(am_s(" generation "), str_cat(id, am_s(" has not finished; await it before reading the result"))));
+    return am_vr_err(am_job_err(am_s("JobIncomplete"), msg));
+}
+
+fn am_vr_cancelled(name: Str, provider: Str, id: Str, status: Str, doc: &JsonT) -> AmVideoResultRes {
+    let detail: Str = am_s("");
+    if str_equal(provider, am_s("openrouter")) {
+        let e: AmOptS = am_vstr(doc, am_s("error"));
+        if e.has && e.value.len > 0 { detail = str_cat(am_s(": "), e.value); };
+    };
+    let verb: Str = am_s(" was cancelled");
+    if str_equal(status, am_s("expired")) { verb = am_s(" expired"); };
+    let msg: Str = str_cat(name, str_cat(am_s(" generation "), str_cat(id, str_cat(verb, detail))));
+    return am_vr_err(am_job_err(am_s("JobIncomplete"), msg));
+}
+
+fn am_vr_completed_a(host: AmHost, name: Str, provider: Str, raw_status: Str, doc: &JsonT) -> AmVideoResultRes {
+    if str_equal(provider, am_s("google")) {
+        return am_completed_google(name, raw_status, doc);
+    };
+    return am_completed_seedance(host, name, provider, doc);
+}
+
+fn am_vr_completed_b(name: Str, provider: Str, id: Str, doc: &JsonT) -> AmVideoResultRes {
+    if str_equal(provider, am_s("minimax")) {
+        return am_completed_minimax(name, doc);
+    };
+    if str_equal(provider, am_s("openrouter")) {
+        return am_completed_openrouter(name, doc);
+    };
+    return am_completed_xai(name, id, doc);
+}
+
+fn am_vr_completed(host: AmHost, name: Str, provider: Str, id: Str, raw_status: Str, doc: &JsonT) -> AmVideoResultRes {
+    if str_equal(provider, am_s("google")) || str_equal(provider, am_s("byteplus")) || str_equal(provider, am_s("volcengine")) {
+        return am_vr_completed_a(host, name, provider, raw_status, doc);
+    };
+    return am_vr_completed_b(name, provider, id, doc);
+}
+
+fn am_vr_dispatch_a(name: Str, provider: Str, id: Str, status: AmOptS, raw_status: Str, doc: &JsonT) -> AmVideoResultRes {
+    if !status.has {
+        return am_vr_unknown(name, provider, raw_status);
+    };
+    if str_equal(status.value, am_s("running")) {
+        return am_vr_incomplete(name, id);
+    };
+    return am_vr_cancelled(name, provider, id, status.value, doc);
+}
+
+fn am_vr_dispatch_b(host: AmHost, name: Str, provider: Str, id: Str, status: Str, raw_status: Str, doc: &JsonT) -> AmVideoResultRes {
+    if str_equal(status, am_s("failed")) {
+        return am_failed_result(name, provider, doc);
+    };
+    return am_vr_completed(host, name, provider, id, raw_status, doc);
+}
+
+fn am_video_result_of(host: AmHost, provider: Str, id: Str, json: &JsonT) -> AmVideoResultRes {
+    let name: Str = am_video_name(provider);
+    let doc: JsonT = am_vr_doc(provider, json);
+    let raw_status: Str = am_opt_s_value(am_vstr(&doc, am_s("status")), am_s(""));
+    let status: AmOptS = am_video_status_of(provider, raw_status);
+    if !status.has || str_equal(status.value, am_s("running")) || str_equal(status.value, am_s("cancelled")) || str_equal(status.value, am_s("expired")) {
+        return am_vr_dispatch_a(name, provider, id, status, raw_status, &doc);
+    };
+    return am_vr_dispatch_b(host, name, provider, id, status.value, raw_status, &doc);
+}
+
+// ---------- cancel specs and job route checks ----------
+
+struct AmCancelResult {
+    ok: bool,
+    method: Str,
+    path: Str,
+    err: AmError,
+}
+
+fn am_cancel_ok(method: Str, path: Str) -> AmCancelResult {
+    return AmCancelResult { ok: true, method: method, path: path, err: am_job_err(am_s(""), am_s("")) };
+}
+
+fn am_cancel_err(e: AmError) -> AmCancelResult {
+    return AmCancelResult { ok: false, method: am_s(""), path: am_s(""), err: e };
+}
+
+fn am_video_cancel_spec(provider: Str, id: Str) -> AmCancelResult {
+    let enc: Str = am_encode_job_id(id);
+    if str_equal(provider, am_s("google")) {
+        return am_cancel_ok(am_s("POST"), str_cat(am_s("/interactions/"), str_cat(enc, am_s("/cancel"))));
+    };
+    if str_equal(provider, am_s("byteplus")) || str_equal(provider, am_s("volcengine")) {
+        return am_cancel_ok(am_s("DELETE"), str_cat(am_s("/contents/generations/tasks/"), enc));
+    };
+    if str_equal(provider, am_s("minimax")) {
+        return am_cancel_ok(am_s("DELETE"), str_cat(am_s("/v2/video_generation/"), enc));
+    };
+    if str_equal(provider, am_s("xai")) {
+        return am_cancel_ok(am_s("DELETE"), str_cat(am_s("/videos/"), enc));
+    };
+    if str_equal(provider, am_s("openrouter")) {
+        return am_cancel_err(am_unsupported_err(am_s("video.cancel"), am_s("openrouter/openrouter-video has no way to cancel a video generation")));
+    };
+    let msg: Str = str_cat(provider, str_cat(am_s("/"), str_cat(provider, am_s("-video has no way to cancel a video generation"))));
+    return am_cancel_err(am_unsupported_err(am_s("video.cancel"), msg));
+}
+
+// AmRoute mirrors Provider_media.route's fields this module
+// reads (G291).
+struct AmRoute {
+    id: Str,
+    name: Str,
+    provider: Str,
+    queued: bool,
+}
+
+fn am_image_job_check(route: &AmRoute, operation: Str) -> AmUnitResult {
+    if route.queued { return am_unit_ok(); };
+    let op: Str = str_cat(am_s("image."), operation);
+    let msg: Str = str_cat(route.name, str_cat(am_s(" does not support image."), operation));
+    return am_unit_err(am_unsupported_err(op, msg));
+}
+
+fn am_media_job_check(modality: Str, route: &AmRoute, operation: Str) -> AmUnitResult {
+    if route.queued { return am_unit_ok(); };
+    let op: Str = str_cat(modality, str_cat(am_s("."), operation));
+    let msg: Str = str_cat(route.provider, str_cat(am_s("/"), str_cat(route.id, am_s(" is not a queued route; use generate or stream"))));
+    return am_unit_err(am_unsupported_err(op, msg));
+}
+
+fn am_interactions_job_path(id: Str) -> Str {
+    return str_cat(am_s("/interactions/"), am_encode_job_id(id));
+}
+
+fn am_interactions_cancel_path(id: Str) -> Str {
+    return str_cat(am_interactions_job_path(id), am_s("/cancel"));
+}
+
+// ---------- Promise client lifecycle ----------
+
+// AmPromise mirrors promise_client; dispose returns the updated
+// client beside the result because SLA aggregates are values
+// (G292). The OCaml default client is a shared singleton whose
+// dispose always errors, so value semantics match observably.
+struct AmPromise {
+    disposed: bool,
+    is_default: bool,
+}
+
+fn am_promise_client() -> AmPromise {
+    return AmPromise { disposed: false, is_default: false };
+}
+
+fn am_default_promise_client() -> AmPromise {
+    return AmPromise { disposed: false, is_default: true };
+}
+
+struct AmDisposeResult {
+    client: AmPromise,
+    res: AmUnitResult,
+}
+
+fn am_promise_dispose(client: AmPromise) -> AmDisposeResult {
+    if client.is_default {
+        return AmDisposeResult {
+            client: client,
+            res: am_unit_err(am_invalid_err(am_s("the default client cannot be disposed"))),
+        };
+    };
+    let updated: AmPromise = AmPromise { disposed: true, is_default: client.is_default };
+    return AmDisposeResult { client: updated, res: am_unit_ok() };
+}
+
+fn am_promise_check(aborted: bool, abort_reason: Str, client: &AmPromise) -> AmUnitResult {
+    if client.disposed {
+        return am_unit_err(am_invalid_err(am_s("this AI client has been disposed")));
+    };
+    if aborted {
+        return am_unit_err(am_job_err(am_s("Aborted"), abort_reason));
+    };
+    return am_unit_ok();
+}
+
+fn am_promise_text_input(built_request: bool, has_tools: bool, has_tool_choice: bool) -> AmUnitResult {
+    if built_request || has_tools || has_tool_choice {
+        return am_unit_err(am_invalid_err(am_s("ai.text takes a plain prompt; use ai.generate for tools or built requests")));
+    };
+    return am_unit_ok();
+}

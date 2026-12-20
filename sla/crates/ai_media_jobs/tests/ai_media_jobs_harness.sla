@@ -1,0 +1,733 @@
+// Differential harness for ai_media_jobs: mirrors
+// tests/oracle_ai_media_jobs.ml case-for-case.
+
+@import "../src/ai_media_jobs.sla"
+
+fn h_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn h_print(s: Str) {
+    str_println(s);
+}
+
+fn h_q(s: Str) -> Str {
+    return json_t_to_string(JsonT::JString(s));
+}
+
+fn h_f(bits: u64) -> Str {
+    return gn_format_g(f64_from_bits(bits));
+}
+
+fn h_opt_f(v: AmOptF) -> Str {
+    if v.has { return h_f(v.bits); };
+    return h_s("-");
+}
+
+fn h_opt_i(v: AmOptI) -> Str {
+    if v.has { return gn_i64_str(v.value); };
+    return h_s("-");
+}
+
+fn h_opt_s(v: AmOptS) -> Str {
+    if v.has { return h_q(v.value); };
+    return h_s("-");
+}
+
+fn h_opt_json(v: AmOptJson) -> Str {
+    if v.has { return json_t_to_string(am_clone(&v.value)); };
+    return h_s("-");
+}
+
+fn h_err(e: AmError) -> Str {
+    let op: Str = h_s("-");
+    if e.has_op { op = e.op; };
+    return str_cat(h_s("ERR "), str_cat(e.tag, str_cat(h_s(" "), str_cat(op, str_cat(h_s(" "), h_q(e.message))))));
+}
+
+fn h_unit(r: AmUnitResult) -> Str {
+    if r.ok { return h_s("OK"); };
+    return h_err(r.err);
+}
+
+fn h_jsonres(r: AmJsonResult) -> Str {
+    if r.ok { return str_cat(h_s("OK "), json_t_to_string(am_clone(&r.value))); };
+    return h_err(r.err);
+}
+
+fn h_line(label: string, body: Str) {
+    h_print(str_cat(h_s(label), str_cat(h_s(" => "), body)));
+}
+
+fn h_j(s: string) -> JsonT {
+    let r: Option<JsonT> = jsonm_parse(h_s(s));
+    return match r {
+        Some(v) => { v },
+        None => { JsonT::JString(h_s("PARSEFAIL")) }
+    };
+}
+
+fn h_seg(seg: AmSegment) -> Str {
+    return str_cat(h_s("seg("), str_cat(h_q(seg.text), str_cat(h_s(","), str_cat(h_f(seg.start_bits), str_cat(h_s(","), str_cat(h_f(seg.end_bits), str_cat(h_s(","), str_cat(h_opt_s(seg.speaker), h_s(")")))))))));
+}
+
+fn h_segs(segs: &Vec<AmSegment>) -> Str {
+    let out: Str = h_s("[");
+    let i: i64 = 0;
+    while i < len(segs) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_seg(segs[i]));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_event(e: AmEvent) -> Str {
+    return match e {
+        AmEvent::Delta(d) => { str_cat(h_s("delta("), str_cat(h_q(d), h_s(")"))) },
+        AmEvent::Segment(seg) => { h_seg(seg) },
+        AmEvent::Finish(fin) => {
+            str_cat(h_s("finish("), str_cat(h_q(fin.text), str_cat(h_s(","), str_cat(h_segs(&fin.segments), str_cat(h_s(","), str_cat(h_opt_f(fin.duration), h_s(")")))))))
+        },
+        AmEvent::Ignored => { h_s("ignored") }
+    };
+}
+
+fn h_event_res(r: AmEventResult) -> Str {
+    if r.ok { return str_cat(h_s("OK "), h_event(r.event)); };
+    return h_err(r.err);
+}
+
+fn h_collect_res(r: AmCollectResult) -> Str {
+    if !r.ok { return h_err(r.err); };
+    let out: Str = h_s("OK [");
+    let i: i64 = 0;
+    while i < len(r.events) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_event(r.events[i]));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_frames(list: &Vec<Str>) -> Vec<Str> {
+    return list;
+}
+
+fn h_to(route: string, model: string, diarize: bool, timestamps: AmOptS, prompt: AmOptS, has_speakers: bool, speakers: i64, start_job: bool, audio_kind: string, media_type: AmOptS, http_body: bool) -> AmTranscriptionOptions {
+    return AmTranscriptionOptions {
+        route: h_s(route),
+        model: h_s(model),
+        diarize: diarize,
+        timestamps: timestamps,
+        prompt: prompt,
+        has_speakers: has_speakers,
+        speakers: speakers,
+        start_job: start_job,
+        audio_kind: h_s(audio_kind),
+        audio_media_type: media_type,
+        http_body: http_body,
+    };
+}
+
+fn h_vo(provider: string, model: string, prompt: string, start_frame: AmOptFrame, end_frame: AmOptFrame, references: Vec<AmFrame>, duration: AmOptF, aspect: AmOptS, resolution: AmOptS, sound: AmOptB, native: AmOptJson) -> AmVideoOptions {
+    return AmVideoOptions {
+        provider: h_s(provider),
+        model: h_s(model),
+        prompt: h_s(prompt),
+        start_frame: start_frame,
+        end_frame: end_frame,
+        references: references,
+        duration: duration,
+        aspect: aspect,
+        resolution: resolution,
+        sound: sound,
+        native: native,
+    };
+}
+
+fn h_no_refs() -> Vec<AmFrame> {
+    return Vec::new();
+}
+
+fn h_refs1(f: AmFrame) -> Vec<AmFrame> {
+    let v: Vec<AmFrame> = Vec::new();
+    v.push(f);
+    return v;
+}
+
+fn h_refs2(a: AmFrame, b: AmFrame) -> Vec<AmFrame> {
+    let v: Vec<AmFrame> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_refs3(a: AmFrame, b: AmFrame, c: AmFrame) -> Vec<AmFrame> {
+    let v: Vec<AmFrame> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn h_dur(x: f64) -> AmOptF {
+    return am_some_f(f64_to_bits(x));
+}
+
+fn h_status_str(st: AmVideoStatus) -> Str {
+    let out: Str = str_cat(h_s("status="), st.status);
+    out = str_cat(out, str_cat(h_s(" progress="), h_opt_f(st.progress)));
+    out = str_cat(out, str_cat(h_s(" window="), h_opt_i(st.window)));
+    out = str_cat(out, str_cat(h_s(" total_windows="), h_opt_i(st.total_windows)));
+    out = str_cat(out, str_cat(h_s(" rendered="), h_opt_f(st.rendered_seconds)));
+    out = str_cat(out, str_cat(h_s(" eta="), h_opt_f(st.eta_seconds)));
+    out = str_cat(out, str_cat(h_s(" phase="), h_opt_s(st.phase)));
+    out = str_cat(out, str_cat(h_s(" refine="), str_cat(h_opt_i(st.refine_step), str_cat(h_s("/"), h_opt_i(st.refine_total)))));
+    out = str_cat(out, h_s(" previews=["));
+    let i: i64 = 0;
+    while i < len(st.preview_urls) {
+        if i > 0 { out = str_cat(out, h_s(",")); };
+        out = str_cat(out, h_q(st.preview_urls[i]));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_vr(r: AmVideoResultRes, mask_expires: bool) -> Str {
+    if !r.ok { return h_err(r.err); };
+    let v: AmVideoResult = r.value;
+    let exp: Str = h_opt_f(v.expires_at_ms);
+    if mask_expires {
+        if v.expires_at_ms.has { exp = h_s("some"); } else { exp = h_s("-"); };
+    };
+    let out: Str = str_cat(h_s("OK url="), h_opt_s(v.url));
+    out = str_cat(out, str_cat(h_s(" data="), h_opt_s(v.data)));
+    out = str_cat(out, str_cat(h_s(" mime="), v.mime));
+    out = str_cat(out, str_cat(h_s(" exp="), exp));
+    out = str_cat(out, str_cat(h_s(" dur="), h_opt_f(v.duration_seconds)));
+    out = str_cat(out, str_cat(h_s(" usage="), h_opt_json(v.usage)));
+    out = str_cat(out, str_cat(h_s(" native="), h_opt_json(v.native)));
+    return out;
+}
+
+fn h_cancel(r: AmCancelResult) -> Str {
+    if r.ok { return str_cat(h_s("OK "), str_cat(r.method, str_cat(h_s(" "), r.path))); };
+    return h_err(r.err);
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return h_s("true"); };
+    return h_s("false");
+}
+
+fn h_opt_str_plain(v: AmOptS) -> Str {
+    if v.has { return v.value; };
+    return h_s("-");
+}
+
+fn h_vt(o: AmTranscriptionOptions) -> Str {
+    return h_unit(am_validate_transcription(&o));
+}
+
+fn h_xb(o: AmVideoOptions) -> Str {
+    return h_jsonres(am_xai_video_body(&o));
+}
+
+fn h_gb(o: AmVideoOptions) -> Str {
+    return h_jsonres(am_google_video_body(&o));
+}
+
+fn h_sb(o: AmVideoOptions) -> Str {
+    return h_jsonres(am_seedance_video_body(&o));
+}
+
+fn h_mb(o: AmVideoOptions) -> Str {
+    return h_jsonres(am_minimax_video_body(&o));
+}
+
+fn h_ob(o: AmVideoOptions) -> Str {
+    return h_jsonres(am_openrouter_video_body(&o));
+}
+
+fn h_vb(o: AmVideoOptions) -> Str {
+    return h_jsonres(am_video_body(&o));
+}
+
+fn h_fj(f: AmFrame) -> Str {
+    return json_t_to_string(am_frame_json(&f));
+}
+
+fn h_vf(f: AmFrame) -> Str {
+    return h_unit(am_validate_frame(&f));
+}
+
+fn h_fk(f: AmFrame) -> Str {
+    return am_frame_kind(&f);
+}
+
+fn h_fmt(f: AmFrame) -> Str {
+    return h_opt_str_plain(am_frame_media_type(&f));
+}
+
+fn h_ps(j: JsonT) -> Str {
+    return h_status_str(am_parse_video_status(&j));
+}
+
+fn h_pr(j: JsonT) -> Str {
+    return h_jsonres(am_parse_video_result(h_s("job1"), h_s("m"), &j));
+}
+
+fn h_merge(a: JsonT, b: JsonT) -> Str {
+    return json_t_to_string(am_merge_json(&a, &b));
+}
+
+fn h_vv(j: JsonT) -> AmVerbose {
+    return am_decode_verbose_transcription(&j);
+}
+
+fn h_vr2(provider: Str, id: Str, j: JsonT, mask_expires: bool) -> Str {
+    let host: AmHost = AmHost { now_bits: f64_to_bits(1000.0) };
+    return h_vr(am_video_result_of(host, provider, id, &j), mask_expires);
+}
+
+fn h_main_a() {
+    // ---- contains ----
+    h_line("contains-empty", h_bool(am_contains(h_s("abc"), h_s(""))));
+    h_line("contains-hit", h_bool(am_contains(h_s("abc"), h_s("bc"))));
+    h_line("contains-miss", h_bool(am_contains(h_s("abc"), h_s("d"))));
+    h_line("contains-longer", h_bool(am_contains(h_s("ab"), h_s("abc"))));
+    h_line("contains-empty-hay", h_bool(am_contains(h_s(""), h_s("a"))));
+
+    // ---- validate_transcription ----
+    h_line("vt-openai-ok", h_vt(h_to("openai-transcription", "whisper-1", false, am_none_s(), am_none_s(), false, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-openai-diarize-bad", h_vt(h_to("openai-transcription", "whisper-1", true, am_none_s(), am_none_s(), false, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-openai-diarize-ok", h_vt(h_to("openai-transcription", "gpt-4o-transcribe-diarize", true, am_none_s(), am_none_s(), false, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-openai-word-bad", h_vt(h_to("openai-transcription", "gpt-4o-transcribe", false, am_some_s(h_s("word")), am_none_s(), false, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-openai-word-ok", h_vt(h_to("openai-transcription", "whisper-1", false, am_some_s(h_s("word")), am_none_s(), false, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-openai-segment-ts", h_vt(h_to("openai-transcription", "gpt-4o-transcribe", false, am_some_s(h_s("segment")), am_none_s(), false, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-openai-prompt-diarize", h_vt(h_to("openai-transcription", "gpt-4o-transcribe-diarize", false, am_none_s(), am_some_s(h_s("hi")), false, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-openai-prompt-ok", h_vt(h_to("openai-transcription", "whisper-1", false, am_none_s(), am_some_s(h_s("hi")), false, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-openai-url", h_vt(h_to("openai-transcription", "whisper-1", false, am_none_s(), am_none_s(), false, 0, false, "url", am_none_s(), false)));
+    h_line("vt-openai-badtype", h_vt(h_to("openai-transcription", "whisper-1", false, am_none_s(), am_none_s(), false, 0, false, "bytes", am_some_s(h_s("audio/xyz")), false)));
+    h_line("vt-openai-type-upper", h_vt(h_to("openai-transcription", "whisper-1", false, am_none_s(), am_none_s(), false, 0, false, "bytes", am_some_s(h_s("AUDIO/WAV")), false)));
+    h_line("vt-openai-ref-kind", h_vt(h_to("openai-transcription", "whisper-1", false, am_none_s(), am_none_s(), false, 0, false, "ref", am_none_s(), false)));
+    h_line("vt-speakers-zero", h_vt(h_to("openai-transcription", "whisper-1", true, am_none_s(), am_none_s(), true, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-speakers-neg", h_vt(h_to("unknown-route", "m", false, am_none_s(), am_none_s(), true, 0 - 3, false, "bytes", am_none_s(), false)));
+    h_line("vt-speakers-pos", h_vt(h_to("unknown-route", "m", false, am_none_s(), am_none_s(), true, 2, false, "bytes", am_none_s(), false)));
+    h_line("vt-deepgram-start", h_vt(h_to("deepgram-transcription", "nova", false, am_none_s(), am_none_s(), false, 0, true, "bytes", am_none_s(), false)));
+    h_line("vt-deepgram-prompt", h_vt(h_to("deepgram-transcription", "nova", false, am_none_s(), am_some_s(h_s("p")), false, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-deepgram-body", h_vt(h_to("deepgram-transcription", "nova", false, am_none_s(), am_none_s(), false, 0, false, "bytes", am_none_s(), true)));
+    h_line("vt-deepgram-ok", h_vt(h_to("deepgram-transcription", "nova", true, am_some_s(h_s("word")), am_none_s(), true, 3, false, "url", am_some_s(h_s("audio/xyz")), false)));
+    h_line("vt-google-model", h_vt(h_to("google-transcription", "gemini-flash", false, am_none_s(), am_none_s(), false, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-google-speakers", h_vt(h_to("google-transcription", "gemini-transcribe", false, am_none_s(), am_none_s(), true, 2, false, "bytes", am_none_s(), false)));
+    h_line("vt-google-ok", h_vt(h_to("google-transcription", "gemini-transcribe", false, am_none_s(), am_some_s(h_s("p")), false, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-assembly-ref", h_vt(h_to("assemblyai-transcription", "best", false, am_none_s(), am_none_s(), false, 0, false, "ref", am_none_s(), false)));
+    h_line("vt-assembly-ok", h_vt(h_to("assemblyai-transcription", "best", false, am_none_s(), am_some_s(h_s("p")), false, 0, false, "url", am_none_s(), false)));
+    h_line("vt-eleven-prompt", h_vt(h_to("elevenlabs-transcription", "scribe", false, am_none_s(), am_some_s(h_s("p")), false, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-eleven-ok", h_vt(h_to("elevenlabs-transcription", "scribe", false, am_none_s(), am_none_s(), false, 0, false, "bytes", am_none_s(), false)));
+    h_line("vt-unknown-ok", h_vt(h_to("", "", false, am_none_s(), am_none_s(), false, 0, false, "bytes", am_none_s(), false)));
+
+    h_line("tc-assembly", h_unit(am_transcription_cancel(h_s("assemblyai-transcription"))));
+    h_line("tc-openai", h_unit(am_transcription_cancel(h_s("openai-transcription"))));
+    h_line("tc-empty", h_unit(am_transcription_cancel(h_s(""))));
+    h_line("labels-ff", h_bool(am_assemblyai_speaker_labels(false, false)));
+    h_line("labels-ft", h_bool(am_assemblyai_speaker_labels(false, true)));
+    h_line("labels-tf", h_bool(am_assemblyai_speaker_labels(true, false)));
+    h_line("labels-tt", h_bool(am_assemblyai_speaker_labels(true, true)));
+
+    // ---- decode_transcription_event ----
+    h_line("ev-done", h_event_res(am_decode_transcription_event(h_s("  [DONE]  "))));
+    h_line("ev-badjson", h_event_res(am_decode_transcription_event(h_s("{oops"))));
+    h_line("ev-empty", h_event_res(am_decode_transcription_event(h_s(""))));
+    h_line("ev-delta", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"transcript.text.delta\",\"delta\":\"hel\"}"))));
+    h_line("ev-delta-missing", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"transcript.text.delta\"}"))));
+    h_line("ev-delta-num", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"transcript.text.delta\",\"delta\":5}"))));
+    h_line("ev-segment", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"transcript.text.segment\",\"text\":\" hi there \",\"start\":0.5,\"end\":2,\"speaker\":\"A\"}"))));
+    h_line("ev-segment-noend", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"transcript.text.segment\",\"text\":\"x\",\"start\":0}"))));
+    h_line("ev-segment-strnum", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"transcript.text.segment\",\"text\":\"x\",\"start\":\"0\",\"end\":1}"))));
+    h_line("ev-segment-nospeaker", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"transcript.text.segment\",\"text\":\"x\",\"start\":1.25,\"end\":1.5,\"speaker\":7}"))));
+    h_line("ev-done-full", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"transcript.text.done\",\"text\":\"all\",\"usage\":{\"seconds\":12.5}}"))));
+    h_line("ev-done-bare", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"transcript.text.done\"}"))));
+    h_line("ev-done-usage-str", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"transcript.text.done\",\"text\":9,\"usage\":{\"seconds\":\"3\"}}"))));
+    h_line("ev-error", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"error\",\"error\":{\"message\":\"boom\"}}"))));
+    h_line("ev-error-bare", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"error\"}"))));
+    h_line("ev-error-nummsg", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"error\",\"error\":{\"message\":3}}"))));
+    h_line("ev-unknown", h_event_res(am_decode_transcription_event(h_s("{\"type\":\"ping\"}"))));
+    h_line("ev-notype", h_event_res(am_decode_transcription_event(h_s("{\"delta\":\"x\"}"))));
+    h_line("ev-array", h_event_res(am_decode_transcription_event(h_s("[1,2]"))));
+    h_line("ev-jsonc", h_event_res(am_decode_transcription_event(h_s("// c\n{\"type\":\"transcript.text.delta\",\"delta\":\"y\",}"))));
+    h_line("ev-blockcomment", h_event_res(am_decode_transcription_event(h_s("/*x*/{\"type\":\"transcript.text.delta\",\"delta\":\"z\"}"))));
+
+    // ---- collect_transcription ----
+    let c1: Vec<Str> = Vec::new();
+    c1.push(h_s("{\"type\":\"transcript.text.delta\",\"delta\":\"a\"}"));
+    c1.push(h_s("{\"type\":\"transcript.text.segment\",\"text\":\"s1\",\"start\":0,\"end\":1}"));
+    c1.push(h_s("{\"type\":\"transcript.text.segment\",\"text\":\"s2\",\"start\":1,\"end\":2,\"speaker\":\"B\"}"));
+    c1.push(h_s("{\"type\":\"transcript.text.done\",\"text\":\"s1s2\",\"usage\":{\"seconds\":2}}"));
+    c1.push(h_s("{\"type\":\"transcript.text.delta\",\"delta\":\"late\"}"));
+    h_line("collect-full", h_collect_res(am_collect_transcription(&c1)));
+    let c2: Vec<Str> = Vec::new();
+    c2.push(h_s("{\"type\":\"transcript.text.delta\",\"delta\":\"a\"}"));
+    h_line("collect-incomplete", h_collect_res(am_collect_transcription(&c2)));
+    let c3: Vec<Str> = Vec::new();
+    h_line("collect-empty", h_collect_res(am_collect_transcription(&c3)));
+    let c4: Vec<Str> = Vec::new();
+    c4.push(h_s("{\"type\":\"transcript.text.delta\",\"delta\":\"a\"}"));
+    c4.push(h_s("{\"type\":\"error\",\"error\":{\"message\":\"mid\"}}"));
+    c4.push(h_s("{\"type\":\"transcript.text.done\",\"text\":\"t\"}"));
+    h_line("collect-error", h_collect_res(am_collect_transcription(&c4)));
+    let c5: Vec<Str> = Vec::new();
+    c5.push(h_s("[DONE]"));
+    c5.push(h_s("garbage"));
+    c5.push(h_s("{\"type\":\"transcript.text.done\",\"text\":\"t\"}"));
+    h_line("collect-ignored", h_collect_res(am_collect_transcription(&c5)));
+    let c6: Vec<Str> = Vec::new();
+    c6.push(h_s("{\"type\":\"transcript.text.done\",\"text\":\"first\"}"));
+    c6.push(h_s("{\"type\":\"error\",\"error\":{\"message\":\"never\"}}"));
+    h_line("collect-done-first", h_collect_res(am_collect_transcription(&c6)));
+
+}
+
+fn h_main_b() {
+    // ---- decode_verbose ----
+    let v1: AmVerbose = h_vv(h_j("{\"segments\":[{\"text\":\" a \",\"start\":0,\"end\":1},{\"text\":\"b\",\"start\":1},{\"text\":\"c\",\"start\":2,\"end\":3,\"speaker\":\"S\"}],\"language\":\"EN\"}"));
+    h_line("verbose-full", str_cat(h_segs(&v1.segments), str_cat(h_s(" lang="), h_opt_s(v1.language))));
+    let v2: AmVerbose = h_vv(h_j("{\"language\":5}"));
+    h_line("verbose-bare", str_cat(h_segs(&v2.segments), str_cat(h_s(" lang="), h_opt_s(v2.language))));
+    let v3: AmVerbose = h_vv(h_j("{\"segments\":\"no\",\"language\":\"fr\"}"));
+    h_line("verbose-strsegs", str_cat(h_segs(&v3.segments), str_cat(h_s(" lang="), h_opt_s(v3.language))));
+
+    // ---- frame_json / validate_frame ----
+    h_line("fj-url", h_fj(am_frame_url(h_s("http://x/y.png"), am_none_s(), am_none_s())));
+    h_line("fj-ref", h_fj(am_frame_ref(h_s("f1"), am_none_s(), am_none_s())));
+    let both: AmFrame = AmFrame { url: am_some_s(h_s("u")), file_id: am_some_s(h_s("f")), media_type: am_none_s(), provider: am_none_s() };
+    h_line("fj-both", h_fj(both));
+    h_line("fj-none", h_fj(am_frame_none()));
+    h_line("vf-image", h_vf(am_frame_url(h_s("u"), am_some_s(h_s("image/png")), am_none_s())));
+    h_line("vf-upper", h_vf(am_frame_url(h_s("u"), am_some_s(h_s("IMAGE/JPEG")), am_none_s())));
+    h_line("vf-video", h_vf(am_frame_url(h_s("u"), am_some_s(h_s("video/mp4")), am_none_s())));
+    h_line("vf-short", h_vf(am_frame_url(h_s("u"), am_some_s(h_s("img")), am_none_s())));
+    h_line("vf-none", h_vf(am_frame_url(h_s("u"), am_none_s(), am_none_s())));
+    h_line("vf-exact6", h_vf(am_frame_url(h_s("u"), am_some_s(h_s("image/")), am_none_s())));
+
+    // ---- xai path ----
+    h_line("xp-edit", am_xai_video_path(am_some_json(h_j("{\"mode\":\"edit\"}"))));
+    h_line("xp-extend", am_xai_video_path(am_some_json(h_j("{\"mode\":\"extend\"}"))));
+    h_line("xp-other", am_xai_video_path(am_some_json(h_j("{\"mode\":\"gen\"}"))));
+    h_line("xp-none", am_xai_video_path(am_none_json()));
+    h_line("xp-nonobj", am_xai_video_path(am_some_json(h_j("\"edit\""))));
+    h_line("xp-modenum", am_xai_video_path(am_some_json(h_j("{\"mode\":3}"))));
+
+    // ---- xai body ----
+    h_line("xb-basic", h_xb(h_vo("xai", "grok-video", "a cat", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("xb-full", h_xb(h_vo("xai", "m", "p", am_opt_frame_some(am_frame_url(h_s("http://i/1.png"), am_some_s(h_s("image/png")), am_none_s())), am_opt_frame_some(am_frame_ref(h_s("end1"), am_none_s(), am_none_s())), h_refs2(am_frame_url(h_s("http://i/r.png"), am_none_s(), am_none_s()), am_frame_ref(h_s("aud1"), am_some_s(h_s("audio/mp3")), am_none_s())), h_dur(5.5), am_some_s(h_s("16:9")), am_some_s(h_s("720p")), AmOptB { has: true, value: true }, am_none_json())));
+    h_line("xb-dur0", h_xb(h_vo("xai", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), h_dur(0.0), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("xb-durneg", h_xb(h_vo("xai", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), h_dur(0.0 - 2.0), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("xb-durnan", h_xb(h_vo("xai", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_some_f(9221120237041090560), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("xb-durinf", h_xb(h_vo("xai", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_some_f(9218868437227405312), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("xb-startbad", h_xb(h_vo("xai", "m", "p", am_opt_frame_some(am_frame_url(h_s("u"), am_some_s(h_s("video/mp4")), am_none_s())), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("xb-endbad", h_xb(h_vo("xai", "m", "p", am_opt_frame_none(), am_opt_frame_some(am_frame_url(h_s("u"), am_some_s(h_s("audio/mp3")), am_none_s())), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("xb-refvideo", h_xb(h_vo("xai", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_refs1(am_frame_url(h_s("u"), am_some_s(h_s("video/mp4")), am_none_s())), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("xb-auto-start", h_xb(h_vo("xai", "m", "p", am_opt_frame_some(am_frame_url(h_s("u"), am_none_s(), am_none_s())), am_opt_frame_none(), h_no_refs(), am_none_f(), am_some_s(h_s("auto")), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("xb-auto-nostart", h_xb(h_vo("xai", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_some_s(h_s("auto")), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("xb-audio-upper", h_xb(h_vo("xai", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_refs1(am_frame_url(h_s("http://a/x"), am_some_s(h_s("AUDIO/MP3")), am_none_s())), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("xb-audio-none", h_xb(h_vo("xai", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_refs1(am_frame_none()), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("xb-native", h_xb(h_vo("xai", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_some_json(h_j("{\"mode\":\"edit\",\"model\":\"override\",\"extra\":{\"a\":1},\"video\":\"v\"}")))));
+    h_line("xb-native-nonobj", h_xb(h_vo("xai", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_some_json(h_j("[1]")))));
+    h_line("xb-sound-false", h_xb(h_vo("xai", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), h_dur(10.0), am_none_s(), am_none_s(), AmOptB { has: true, value: false }, am_none_json())));
+
+}
+
+fn h_main_c() {
+    // ---- parse_video_status ----
+    h_line("ps-done", h_ps(h_j("{\"status\":\"done\",\"progress\":50,\"window\":3.7,\"total_windows\":10,\"rendered_s\":12.5,\"eta_s\":30,\"phase\":\"render\",\"refine_step\":1,\"refine_total\":4,\"preview_urls\":[\"a\",5,\"b\"]}")));
+    h_line("ps-completed", h_ps(h_j("{\"status\":\"completed\",\"progress\":100}")));
+    h_line("ps-failed", h_ps(h_j("{\"status\":\"failed\"}")));
+    h_line("ps-error", h_ps(h_j("{\"status\":\"error\"}")));
+    h_line("ps-cancelled", h_ps(h_j("{\"status\":\"cancelled\"}")));
+    h_line("ps-canceled", h_ps(h_j("{\"status\":\"canceled\"}")));
+    h_line("ps-expired-cancel", h_ps(h_j("{\"status\":\"expired\",\"phase\":\"Cancelled\"}")));
+    h_line("ps-expired-run", h_ps(h_j("{\"status\":\"expired\",\"phase\":\"render\"}")));
+    h_line("ps-unknown", h_ps(h_j("{\"status\":\"queued\",\"progress\":101}")));
+    h_line("ps-bare", h_ps(h_j("{}")));
+    h_line("ps-negprogress", h_ps(h_j("{\"status\":\"running\",\"progress\":-5,\"window\":-2.9}")));
+    h_line("ps-strprogress", h_ps(h_j("{\"status\":\"running\",\"progress\":\"50\"}")));
+
+    // ---- parse_video_result ----
+    h_line("pr-running", h_pr(h_j("{\"status\":\"running\"}")));
+    h_line("pr-full", h_pr(h_j("{\"status\":\"done\",\"video\":{\"url\":\"http://v/x.mp4\",\"duration\":8.5,\"respect_moderation\":true}}")));
+    h_line("pr-nomod", h_pr(h_j("{\"status\":\"completed\",\"video\":{\"url\":\"u\"}}")));
+    h_line("pr-modfalse", h_pr(h_j("{\"status\":\"done\",\"video\":{\"url\":\"u\",\"respect_moderation\":false}}")));
+    h_line("pr-novideo", h_pr(h_j("{\"status\":\"done\"}")));
+    h_line("pr-urlnum", h_pr(h_j("{\"status\":\"done\",\"video\":{\"url\":7}}")));
+    h_line("pr-failed", h_pr(h_j("{\"status\":\"failed\"}")));
+
+    // ---- encode_job_id ----
+    h_line("enc-mixed", am_encode_job_id(h_s("a/b c+d~e.f_g-h")));
+    h_line("enc-utf8", am_encode_job_id(h_s("é")));
+    h_line("enc-empty", am_encode_job_id(h_s("")));
+    h_line("enc-pct", am_encode_job_id(h_s("100%")));
+    h_line("enc-query", am_encode_job_id(h_s("id?x=1&y=2")));
+
+    // ---- frame kind / media type / data parts / http ----
+    h_line("fk-video", h_fk(am_frame_url(h_s("u"), am_some_s(h_s("video/mp4")), am_none_s())));
+    h_line("fk-audio", h_fk(am_frame_url(h_s("u"), am_some_s(h_s("AUDIO/MPEG")), am_none_s())));
+    h_line("fk-text", h_fk(am_frame_url(h_s("u"), am_some_s(h_s("text/plain")), am_none_s())));
+    h_line("fk-data-png", h_fk(am_frame_url(h_s("data:image/png;base64,AAAA"), am_none_s(), am_none_s())));
+    h_line("fk-data-video", h_fk(am_frame_url(h_s("data:video/mp4;base64,AAAA"), am_none_s(), am_none_s())));
+    h_line("fk-data-nosemi", h_fk(am_frame_url(h_s("data:video/mp4"), am_none_s(), am_none_s())));
+    h_line("fk-data-empty", h_fk(am_frame_url(h_s("data:;base64,AA"), am_none_s(), am_none_s())));
+    h_line("fk-ext-mp4", h_fk(am_frame_url(h_s("http://x/V.MP4"), am_none_s(), am_none_s())));
+    h_line("fk-ext-query", h_fk(am_frame_url(h_s("http://x/v.mp4?tok=1"), am_none_s(), am_none_s())));
+    h_line("fk-ext-mp3", h_fk(am_frame_url(h_s("http://x/a.mp3"), am_none_s(), am_none_s())));
+    h_line("fk-ext-webm", h_fk(am_frame_url(h_s("http://x/a.webm"), am_none_s(), am_none_s())));
+    h_line("fk-file", h_fk(am_frame_ref(h_s("f"), am_none_s(), am_none_s())));
+    h_line("fk-short", h_fk(am_frame_url(h_s("data:"), am_none_s(), am_none_s())));
+    h_line("fmt-media", h_fmt(am_frame_url(h_s("u"), am_some_s(h_s("image/gif")), am_none_s())));
+    h_line("fmt-data", h_fmt(am_frame_url(h_s("data:image/jpeg;base64,AA"), am_none_s(), am_none_s())));
+    h_line("fmt-data-nosemi", h_fmt(am_frame_url(h_s("data:image/jpeg"), am_none_s(), am_none_s())));
+    h_line("fmt-plain", h_fmt(am_frame_url(h_s("http://x/a.png"), am_none_s(), am_none_s())));
+    let dp1: AmDataParts = am_data_url_parts(h_s("data:image/png;base64,AAAA"));
+    h_line("dp-full", str_cat(dp1.mime, str_cat(h_s("|"), dp1.data)));
+    let dp2: AmDataParts = am_data_url_parts(h_s("data:,xyz"));
+    h_line("dp-empty-mime", str_cat(dp2.mime, str_cat(h_s("|"), dp2.data)));
+    let dp3: AmDataParts = am_data_url_parts(h_s("data:text/plain,hello,world"));
+    h_line("dp-comma-data", str_cat(dp3.mime, str_cat(h_s("|"), dp3.data)));
+    let dp4: AmDataParts = am_data_url_parts(h_s("data:image/png;base64"));
+    h_line("dp-none", h_bool(dp4.has));
+    h_line("http-yes", h_bool(am_is_http_url(h_s("http://x"))));
+    h_line("http-bare", h_bool(am_is_http_url(h_s("http://"))));
+    h_line("https-yes", h_bool(am_is_http_url(h_s("https://a"))));
+    h_line("https-bare", h_bool(am_is_http_url(h_s("https://"))));
+    h_line("http-ftp", h_bool(am_is_http_url(h_s("ftp://x"))));
+    h_line("http-upper", h_bool(am_is_http_url(h_s("HTTP://x"))));
+
+    // ---- merge_json ----
+    h_line("merge-nested", h_merge(h_j("{\"a\":{\"x\":1,\"y\":2},\"b\":[1]}"), h_j("{\"a\":{\"y\":3,\"z\":4},\"b\":[2],\"c\":null}")));
+    h_line("merge-overlay-scalar", h_merge(h_j("{\"a\":1}"), h_j("5")));
+    h_line("merge-base-scalar", h_merge(h_j("5"), h_j("{\"a\":1}")));
+    h_line("merge-dup-base", h_merge(h_j("{\"a\":{\"x\":1},\"a\":{\"y\":2}}"), h_j("{\"a\":{\"z\":3}}")));
+    h_line("merge-dup-overlay", h_merge(h_j("{\"a\":1}"), h_j("{\"a\":2,\"a\":3}")));
+    h_line("merge-obj-to-scalar", h_merge(h_j("{\"a\":{\"x\":1}}"), h_j("{\"a\":7}")));
+    let mf1: Vec<JsonTField> = Vec::new();
+    mf1.push(am_field(h_s("a"), JsonT::JNumber(h_s("1"))));
+    h_line("merge-native-nonobj", json_t_to_string(JsonT::JObject(am_merge_native_fields(mf1, am_some_json(h_j("\"x\""))))));
+    let mf2: Vec<JsonTField> = Vec::new();
+    mf2.push(am_field(h_s("a"), JsonT::JNumber(h_s("1"))));
+    h_line("merge-native-none", json_t_to_string(JsonT::JObject(am_merge_native_fields(mf2, am_none_json()))));
+
+}
+
+fn h_main_d() {
+    // ---- google body ----
+    h_line("gb-text", h_gb(h_vo("google", "veo", "waves", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-endonly", h_gb(h_vo("google", "veo", "p", am_opt_frame_none(), am_opt_frame_some(am_frame_url(h_s("data:image/png;base64,AA"), am_none_s(), am_none_s())), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-data", h_gb(h_vo("google", "veo", "p", am_opt_frame_some(am_frame_url(h_s("data:image/png;base64,AAAA"), am_none_s(), am_none_s())), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-data-override", h_gb(h_vo("google", "veo", "p", am_opt_frame_some(am_frame_url(h_s("data:image/png;base64,AAAA"), am_some_s(h_s("image/jpeg")), am_none_s())), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-data-nocomma", h_gb(h_vo("google", "veo", "p", am_opt_frame_some(am_frame_url(h_s("data:image/png;base64"), am_none_s(), am_none_s())), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-http-image", h_gb(h_vo("google", "veo", "p", am_opt_frame_some(am_frame_url(h_s("http://x/a.png"), am_none_s(), am_none_s())), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-http-video", h_gb(h_vo("google", "veo", "p", am_opt_frame_some(am_frame_url(h_s("https://x/v.mp4"), am_none_s(), am_none_s())), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-ref-google", h_gb(h_vo("google", "veo", "p", am_opt_frame_some(am_frame_ref(h_s("files/1"), am_none_s(), am_some_s(h_s("google")))), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-ref-noprovider", h_gb(h_vo("google", "veo", "p", am_opt_frame_some(am_frame_ref(h_s("files/2"), am_some_s(h_s("video/mp4")), am_none_s())), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-ref-foreign", h_gb(h_vo("google", "veo", "p", am_opt_frame_some(am_frame_ref(h_s("f9"), am_none_s(), am_some_s(h_s("openai")))), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-empty-frame", h_gb(h_vo("google", "veo", "p", am_opt_frame_some(am_frame_none()), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-refs-only", h_gb(h_vo("google", "veo", "p", am_opt_frame_none(), am_opt_frame_none(), h_refs1(am_frame_url(h_s("data:image/png;base64,BB"), am_none_s(), am_none_s())), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-frames-refs", h_gb(h_vo("google", "veo", "p", am_opt_frame_some(am_frame_url(h_s("data:image/png;base64,AA"), am_none_s(), am_none_s())), am_opt_frame_none(), h_refs1(am_frame_url(h_s("data:audio/mp3;base64,CC"), am_none_s(), am_none_s())), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-format", h_gb(h_vo("google", "veo", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), h_dur(8.0), am_some_s(h_s("9:16")), am_some_s(h_s("720P")), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-format-auto", h_gb(h_vo("google", "veo", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), h_dur(2.5), am_some_s(h_s("auto")), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("gb-native-format", h_gb(h_vo("google", "veo", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_some_s(h_s("16:9")), am_none_s(), AmOptB { has: false, value: false }, am_some_json(h_j("{\"response_format\":{\"resolution\":\"1080p\",\"extra\":1},\"temperature\":0.5}")))));
+    h_line("gb-native-format-only", h_gb(h_vo("google", "veo", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_some_json(h_j("{\"response_format\":{\"resolution\":\"480p\"}}")))));
+    h_line("gb-native-format-scalar", h_gb(h_vo("google", "veo", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_some_s(h_s("4:3")), am_none_s(), AmOptB { has: false, value: false }, am_some_json(h_j("{\"response_format\":\"x\"}")))));
+    h_line("gb-native-model", h_gb(h_vo("google", "veo", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_some_json(h_j("{\"model\":\"veo-3\",\"background\":false}")))));
+    h_line("gb-http-with-ref", h_gb(h_vo("google", "veo", "p", am_opt_frame_some(AmFrame { url: am_some_s(h_s("http://x/a.png")), file_id: am_some_s(h_s("files/3")), media_type: am_none_s(), provider: am_none_s() }), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+
+    // ---- seedance body ----
+    h_line("sb-basic", h_sb(h_vo("byteplus", "seed", "run", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("sb-empty-prompt", h_sb(h_vo("byteplus", "seed", "", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("sb-frames", h_sb(h_vo("volcengine", "seed", "go", am_opt_frame_some(am_frame_ref(h_s("a1"), am_none_s(), am_none_s())), am_opt_frame_some(am_frame_url(h_s("http://x/end.png"), am_none_s(), am_none_s())), h_refs3(am_frame_url(h_s("http://x/v.mp4"), am_none_s(), am_none_s()), am_frame_url(h_s("http://x/a.mp3"), am_none_s(), am_none_s()), am_frame_url(h_s("http://x/i.png"), am_some_s(h_s("image/png")), am_none_s())), h_dur(6.0), am_some_s(h_s("auto")), am_some_s(h_s("1080p")), AmOptB { has: true, value: false }, am_none_json())));
+    h_line("sb-foreign", h_sb(h_vo("byteplus", "seed", "p", am_opt_frame_none(), am_opt_frame_none(), h_refs1(am_frame_ref(h_s("z"), am_none_s(), am_some_s(h_s("google")))), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("sb-same-provider", h_sb(h_vo("byteplus", "seed", "p", am_opt_frame_some(am_frame_ref(h_s("z"), am_none_s(), am_some_s(h_s("byteplus")))), am_opt_frame_none(), h_no_refs(), am_none_f(), am_some_s(h_s("1:1")), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("sb-draft", h_sb(h_vo("byteplus", "seed", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_some_json(h_j("{\"draft_task\":{\"id\":\"d1\"},\"seed\":42}")))));
+    h_line("sb-native-merge", h_sb(h_vo("byteplus", "seed", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), h_dur(4.0), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_some_json(h_j("{\"duration\":9,\"watermark\":true}")))));
+
+    // ---- minimax body / base ----
+    h_line("mb-text", h_mb(h_vo("minimax", "hailuo", "dance", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("mb-empty", h_mb(h_vo("minimax", "hailuo", "", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), h_dur(6.0), am_some_s(h_s("auto")), am_some_s(h_s("720p")), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("mb-frame-auto", h_mb(h_vo("minimax", "hailuo", "p", am_opt_frame_some(am_frame_ref(h_s("mf1"), am_none_s(), am_none_s())), am_opt_frame_none(), h_no_refs(), am_none_f(), am_some_s(h_s("auto")), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("mb-frame-noaspect", h_mb(h_vo("minimax", "hailuo", "p", am_opt_frame_some(am_frame_url(h_s("http://x/i.png"), am_none_s(), am_none_s())), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("mb-aspect", h_mb(h_vo("minimax", "hailuo", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_some_s(h_s("4:3")), am_some_s(h_s("1080p")), AmOptB { has: false, value: false }, am_some_json(h_j("{\"prompt_optimizer\":true}")))));
+    h_line("mbase-v1", am_minimax_video_base(h_s("https://api.minimax.io/v1")));
+    h_line("mbase-v1-slash", am_minimax_video_base(h_s("https://api.minimax.io/v1/")));
+    h_line("mbase-v1-2slash", am_minimax_video_base(h_s("https://api.minimax.io/v1//")));
+    h_line("mbase-v2", am_minimax_video_base(h_s("https://api.minimax.io/v2")));
+    h_line("mbase-root", am_minimax_video_base(h_s("https://api.minimax.io/")));
+    h_line("mbase-slash", am_minimax_video_base(h_s("/")));
+    h_line("mbase-empty", am_minimax_video_base(h_s("")));
+    h_line("mbase-v1beta", am_minimax_video_base(h_s("https://x/v1beta")));
+    h_line("mbase-bare-v1", am_minimax_video_base(h_s("v1")));
+
+    // ---- openrouter body ----
+    h_line("ob-basic", h_ob(h_vo("openrouter", "m", "fly", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("ob-frames", h_ob(h_vo("openrouter", "m", "p", am_opt_frame_some(am_frame_url(h_s("http://x/s.png"), am_none_s(), am_none_s())), am_opt_frame_some(am_frame_ref(h_s("e1"), am_none_s(), am_none_s())), h_refs2(am_frame_url(h_s("data:image/png;base64,AA"), am_none_s(), am_none_s()), am_frame_url(h_s("https://x/v.mp4"), am_none_s(), am_none_s())), h_dur(3.0), am_some_s(h_s("auto")), am_some_s(h_s("1k")), AmOptB { has: true, value: true }, am_none_json())));
+    h_line("ob-bad-video", h_ob(h_vo("openrouter", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_refs1(am_frame_url(h_s("data:video/mp4;base64,AA"), am_none_s(), am_none_s())), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("ob-bad-audio-ref", h_ob(h_vo("openrouter", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_refs1(am_frame_ref(h_s("a1"), am_some_s(h_s("audio/mp3")), am_none_s())), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("ob-res-720p", h_ob(h_vo("openrouter", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_some_s(h_s("21:9")), am_some_s(h_s("720p")), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("ob-res-2K", h_ob(h_vo("openrouter", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_some_s(h_s("2K")), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("ob-res-10k", h_ob(h_vo("openrouter", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_some_s(h_s("10k")), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("ob-native", h_ob(h_vo("openrouter", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_some_json(h_j("{\"provider\":{\"order\":[\"a\"]}}")))));
+
+}
+
+fn h_main_e() {
+    // ---- video_body dispatch ----
+    h_line("vb-google", h_vb(h_vo("google", "veo", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("vb-byteplus", h_vb(h_vo("byteplus", "seed", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("vb-volcengine", h_vb(h_vo("volcengine", "seed", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("vb-minimax", h_vb(h_vo("minimax", "hailuo", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("vb-openrouter", h_vb(h_vo("openrouter", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("vb-xai", h_vb(h_vo("xai", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("vb-unknown", h_vb(h_vo("acme", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+    h_line("vb-empty-provider", h_vb(h_vo("", "m", "p", am_opt_frame_none(), am_opt_frame_none(), h_no_refs(), am_none_f(), am_none_s(), am_none_s(), AmOptB { has: false, value: false }, am_none_json())));
+
+    // ---- status tables / names / failure tags ----
+    h_line("vso-google-idle", h_opt_str_plain(am_video_status_of(h_s("google"), h_s("idle"))));
+    h_line("vso-google-upper", h_opt_str_plain(am_video_status_of(h_s("google"), h_s("COMPLETED"))));
+    h_line("vso-google-budget", h_opt_str_plain(am_video_status_of(h_s("google"), h_s("budget_exceeded"))));
+    h_line("vso-google-unknown", h_opt_str_plain(am_video_status_of(h_s("google"), h_s("succeeded"))));
+    h_line("vso-seedance-succeeded", h_opt_str_plain(am_video_status_of(h_s("byteplus"), h_s("succeeded"))));
+    h_line("vso-minimax-expired", h_opt_str_plain(am_video_status_of(h_s("minimax"), h_s("expired"))));
+    h_line("vso-or-pending", h_opt_str_plain(am_video_status_of(h_s("openrouter"), h_s("pending"))));
+    h_line("vso-or-queued", h_opt_str_plain(am_video_status_of(h_s("openrouter"), h_s("queued"))));
+    h_line("vso-default-processing", h_opt_str_plain(am_video_status_of(h_s("xai"), h_s("processing"))));
+    h_line("vso-default-done", h_opt_str_plain(am_video_status_of(h_s("acme"), h_s("done"))));
+    h_line("vso-empty", h_opt_str_plain(am_video_status_of(h_s("xai"), h_s(""))));
+    h_line("name-google", am_video_name(h_s("google")));
+    h_line("name-acme", am_video_name(h_s("acme")));
+    h_line("name-empty", am_video_name(h_s("")));
+    h_line("norm-slash", am_normalize_code(h_s("errors/invalid-argument")));
+    h_line("norm-plain", am_normalize_code(h_s("resource-exhausted")));
+    h_line("norm-multi", am_normalize_code(h_s("a/b/c-d")));
+    h_line("norm-trailing", am_normalize_code(h_s("x/")));
+    h_line("gtag-invalid", am_google_failure_tag(h_s("INVALID_ARGUMENT")));
+    h_line("gtag-quota", am_google_failure_tag(h_s("RESOURCE_EXHAUSTED")));
+    h_line("gtag-safety", am_google_failure_tag(h_s("SAFETY")));
+    h_line("gtag-prohibited", am_google_failure_tag(h_s("PROHIBITED_CONTENT")));
+    h_line("gtag-perm", am_google_failure_tag(h_s("PERMISSION_DENIED")));
+    h_line("gtag-unauth", am_google_failure_tag(h_s("UNAUTHENTICATED")));
+    h_line("gtag-other", am_google_failure_tag(h_s("INTERNAL")));
+    h_line("stag-sensitive", am_seedance_failure_tag(h_s("SensitiveContentDetected.Policy")));
+    h_line("stag-auth", am_seedance_failure_tag(h_s("AuthenticationError")));
+    h_line("stag-quota", am_seedance_failure_tag(h_s("QuotaExceeded")));
+    h_line("stag-invalid", am_seedance_failure_tag(h_s("InvalidParameter.Duration")));
+    h_line("stag-lower", am_seedance_failure_tag(h_s("sensitivecontentdetected")));
+    h_line("mtag-1026", am_minimax_failure_tag(h_s("1026")));
+    h_line("mtag-2013", am_minimax_failure_tag(h_s("2013")));
+    h_line("mtag-1008", am_minimax_failure_tag(h_s("1008")));
+    h_line("mtag-1039", am_minimax_failure_tag(h_s("1039")));
+    h_line("mtag-2049", am_minimax_failure_tag(h_s("2049")));
+    h_line("mtag-other", am_minimax_failure_tag(h_s("9999")));
+
+    // ---- video_result_of ----
+    let host: AmHost = AmHost { now_bits: f64_to_bits(1000.0) };
+    h_line("vr-google-running", h_vr2(h_s("google"), h_s("i1"), h_j("{\"status\":\"in_progress\"}"), false));
+    h_line("vr-google-unknown", h_vr2(h_s("google"), h_s("i1"), h_j("{\"status\":\"weird\"}"), false));
+    h_line("vr-google-cancelled", h_vr2(h_s("google"), h_s("i1"), h_j("{\"status\":\"cancelled\"}"), false));
+    h_line("vr-google-failed", h_vr2(h_s("google"), h_s("i1"), h_j("{\"status\":\"failed\",\"errors\":[{\"code\":\"RESOURCE_EXHAUSTED\",\"message\":\"slow down\"}]}"), false));
+    h_line("vr-google-failed-fallback", h_vr2(h_s("google"), h_s("i1"), h_j("{\"status\":\"failed\",\"errors\":[],\"error\":{\"code\":\"permission_denied\",\"message\":\"nope\"}}"), false));
+    h_line("vr-google-failed-moderated", h_vr2(h_s("google"), h_s("i1"), h_j("{\"status\":\"failed\",\"error\":{\"code\":\"imagine:content-moderated\"}}"), false));
+    h_line("vr-google-failed-bare", h_vr2(h_s("google"), h_s("i1"), h_j("{\"status\":\"failed\"}"), false));
+    h_line("vr-google-full", h_vr2(h_s("google"), h_s("i1"), h_j("{\"status\":\"completed\",\"id\":\"int1\",\"model\":\"veo\",\"steps\":[{\"type\":\"thought\",\"content\":[{\"type\":\"text\",\"text\":\"t\"}]},{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"x\"},{\"type\":\"video\",\"uri\":\"http://v/g.mp4\",\"mime_type\":\"video/mp4\"}]}],\"usage\":{\"total_input_tokens\":10,\"total_output_tokens\":100,\"total_thought_tokens\":5,\"total_tokens\":115,\"output_tokens_by_modality\":[{\"modality\":\"text\",\"tokens\":3},{\"modality\":\"video\",\"tokens\":97}]}}"), false));
+    h_line("vr-google-data", h_vr2(h_s("google"), h_s("i1"), h_j("{\"status\":\"idle\",\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"video\",\"data\":\"QUJD\"}]}]}"), false));
+    h_line("vr-google-thought-only", h_vr2(h_s("google"), h_s("i1"), h_j("{\"status\":\"completed\",\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"video\",\"uri\":\"u\"}]}],\"usage\":{\"total_thought_tokens\":7}}"), false));
+    h_line("vr-google-withheld", h_vr2(h_s("google"), h_s("i1"), h_j("{\"status\":\"completed\",\"steps\":[],\"errors\":[{\"code\":\"SAFETY\",\"message\":\"blocked\"}]}"), false));
+    h_line("vr-google-novideo", h_vr2(h_s("google"), h_s("i1"), h_j("{\"status\":\"COMPLETED\"}"), false));
+    h_line("vr-seedance-running", h_vr2(h_s("byteplus"), h_s("t1"), h_j("{\"status\":\"queued\"}"), false));
+    h_line("vr-seedance-full", h_vr2(h_s("byteplus"), h_s("t1"), h_j("{\"status\":\"succeeded\",\"id\":\"t1\",\"model\":\"seed\",\"content\":{\"video_url\":\"http://v/s.mp4\",\"last_frame_url\":\"http://v/l.png\"},\"output_format\":\"mov\",\"frames\":240,\"framespersecond\":24,\"updated_at\":1000,\"seed\":42,\"ratio\":\"16:9\",\"resolution\":\"1080p\",\"duration\":10,\"generate_audio\":true,\"draft\":false,\"service_tier\":\"default\",\"usage\":{\"completion_tokens\":500,\"total_tokens\":500}}"), false));
+    h_line("vr-seedance-fps0", h_vr2(h_s("volcengine"), h_s("t1"), h_j("{\"status\":\"succeeded\",\"content\":{\"video_url\":\"u\"},\"frames\":240,\"framespersecond\":0,\"duration\":7.5,\"updated_at\":2000}"), false));
+    h_line("vr-seedance-noupdated", h_vr2(h_s("byteplus"), h_s("t1"), h_j("{\"status\":\"succeeded\",\"content\":{\"video_url\":\"u\"}}"), true));
+    h_line("vr-seedance-nourl", h_vr2(h_s("byteplus"), h_s("t1"), h_j("{\"status\":\"succeeded\",\"content\":{}}"), false));
+    h_line("vr-seedance-failed", h_vr2(h_s("byteplus"), h_s("t1"), h_j("{\"status\":\"failed\",\"error\":{\"code\":\"SensitiveContentDetected\",\"message\":\"no\"}}"), false));
+    h_line("vr-seedance-failed-bare", h_vr2(h_s("byteplus"), h_s("t1"), h_j("{\"status\":\"failed\"}"), false));
+    h_line("vr-seedance-expired", h_vr2(h_s("byteplus"), h_s("t1"), h_j("{\"status\":\"expired\"}"), false));
+    h_line("vr-minimax-full", h_vr2(h_s("minimax"), h_s("m1"), h_j("{\"task\":{\"status\":\"succeeded\",\"id\":\"m1\",\"model\":\"hailuo\",\"content\":{\"url\":\"http://v/m.mp4\"},\"duration\":6,\"resolution\":\"720P\",\"ratio\":\"16:9\",\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":200,\"total_tokens\":210,\"input_seconds\":2,\"output_seconds\":6,\"input_image_count\":1}}}"), false));
+    h_line("vr-minimax-usage-filter", h_vr2(h_s("minimax"), h_s("m1"), h_j("{\"status\":\"succeeded\",\"content\":{\"url\":\"u\"},\"usage\":{\"prompt_tokens\":0,\"input_seconds\":0,\"output_seconds\":-1,\"input_image_count\":0}}"), false));
+    h_line("vr-minimax-usage-none", h_vr2(h_s("minimax"), h_s("m1"), h_j("{\"status\":\"succeeded\",\"content\":{\"url\":\"u\"}}"), false));
+    h_line("vr-minimax-usage-tokens-only", h_vr2(h_s("minimax"), h_s("m1"), h_j("{\"status\":\"succeeded\",\"content\":{\"url\":\"u\"},\"usage\":{\"completion_tokens\":50}}"), false));
+    h_line("vr-minimax-nostatus", h_vr2(h_s("minimax"), h_s("m1"), h_j("{\"task\":{}}"), false));
+    h_line("vr-minimax-task-scalar", h_vr2(h_s("minimax"), h_s("m1"), h_j("{\"task\":\"x\",\"status\":\"running\"}"), false));
+    h_line("vr-minimax-failed-num", h_vr2(h_s("minimax"), h_s("m1"), h_j("{\"status\":\"failed\",\"error\":{\"code\":1026,\"message\":\"blocked\"}}"), false));
+    h_line("vr-minimax-failed-str", h_vr2(h_s("minimax"), h_s("m1"), h_j("{\"status\":\"failed\",\"error\":{\"code\":\"1008\",\"message\":\"quota\"}}"), false));
+    h_line("vr-minimax-failed-bare", h_vr2(h_s("minimax"), h_s("m1"), h_j("{\"status\":\"failed\"}"), false));
+    h_line("vr-or-full", h_vr2(h_s("openrouter"), h_s("o1"), h_j("{\"status\":\"completed\",\"id\":\"o1\",\"generation_id\":\"g1\",\"unsigned_urls\":[\"http://v/o.mp4\",\"http://v/o2.mp4\"],\"expires_at\":5000,\"usage\":{\"cost\":0.25,\"is_byok\":true}}"), false));
+    h_line("vr-or-nourl", h_vr2(h_s("openrouter"), h_s("o1"), h_j("{\"status\":\"completed\",\"unsigned_urls\":[]}"), false));
+    h_line("vr-or-urlnum", h_vr2(h_s("openrouter"), h_s("o1"), h_j("{\"status\":\"completed\",\"unsigned_urls\":[7]}"), false));
+    h_line("vr-or-cancelled", h_vr2(h_s("openrouter"), h_s("o1"), h_j("{\"status\":\"cancelled\",\"error\":\"user stop\"}"), false));
+    h_line("vr-or-expired", h_vr2(h_s("openrouter"), h_s("o1"), h_j("{\"status\":\"expired\"}"), false));
+    h_line("vr-or-failed-policy", h_vr2(h_s("openrouter"), h_s("o1"), h_j("{\"status\":\"failed\",\"error\":\"Content policy violation\"}"), false));
+    h_line("vr-or-failed-mod", h_vr2(h_s("openrouter"), h_s("o1"), h_j("{\"status\":\"failed\",\"error\":\"MODERATION\"}"), false));
+    h_line("vr-or-failed-plain", h_vr2(h_s("openrouter"), h_s("o1"), h_j("{\"status\":\"failed\",\"error\":\"gpu melted\"}"), false));
+    h_line("vr-or-failed-empty", h_vr2(h_s("openrouter"), h_s("o1"), h_j("{\"status\":\"failed\",\"error\":\"\"}"), false));
+    h_line("vr-xai-full", h_vr2(h_s("xai"), h_s("x1"), h_j("{\"status\":\"done\",\"model\":\"grok\",\"video\":{\"url\":\"http://v/x.mp4\",\"duration\":5,\"respect_moderation\":true},\"usage\":{\"cost_in_usd_ticks\":12345678901}}"), false));
+    h_line("vr-xai-moderated", h_vr2(h_s("xai"), h_s("x1"), h_j("{\"status\":\"completed\",\"video\":{\"respect_moderation\":false}}"), false));
+    h_line("vr-xai-emptyurl", h_vr2(h_s("xai"), h_s("x1"), h_j("{\"status\":\"completed\",\"video\":{\"url\":\"\",\"respect_moderation\":true}}"), false));
+    h_line("vr-xai-novideo", h_vr2(h_s("xai"), h_s("x1"), h_j("{\"status\":\"completed\"}"), false));
+    h_line("vr-xai-running", h_vr2(h_s("xai"), h_s("x1"), h_j("{\"status\":\"processing\"}"), false));
+    h_line("vr-xai-failed", h_vr2(h_s("xai"), h_s("x1"), h_j("{\"status\":\"failed\",\"error\":{\"code\":\"invalid_argument\",\"message\":\"bad\"}}"), false));
+    h_line("vr-acme-full", h_vr2(h_s("acme"), h_s("a1"), h_j("{\"status\":\"done\",\"video\":{\"url\":\"u\"}}"), false));
+    h_line("vr-acme-unknown", h_vr2(h_s("acme"), h_s("a1"), h_j("{\"status\":\"succeeded\"}"), false));
+    h_line("vr-status-num", h_vr2(h_s("xai"), h_s("x1"), h_j("{\"status\":5}"), false));
+
+}
+
+fn h_main_f() {
+    // ---- cancel specs ----
+    h_line("cancel-google", h_cancel(am_video_cancel_spec(h_s("google"), h_s("a/b"))));
+    h_line("cancel-byteplus", h_cancel(am_video_cancel_spec(h_s("byteplus"), h_s("t 1"))));
+    h_line("cancel-volcengine", h_cancel(am_video_cancel_spec(h_s("volcengine"), h_s("t1"))));
+    h_line("cancel-minimax", h_cancel(am_video_cancel_spec(h_s("minimax"), h_s("m1"))));
+    h_line("cancel-xai", h_cancel(am_video_cancel_spec(h_s("xai"), h_s("x1"))));
+    h_line("cancel-openrouter", h_cancel(am_video_cancel_spec(h_s("openrouter"), h_s("o1"))));
+    h_line("cancel-acme", h_cancel(am_video_cancel_spec(h_s("acme"), h_s("a1"))));
+    h_line("cancel-empty", h_cancel(am_video_cancel_spec(h_s(""), h_s("a1"))));
+
+    // ---- job route checks ----
+    let queued_route: AmRoute = AmRoute { id: h_s("interactions-images"), name: h_s("Google Interactions Images"), provider: h_s("google"), queued: true };
+    let inline_route: AmRoute = AmRoute { id: h_s("openai-images"), name: h_s("OpenAI Images"), provider: h_s("openai"), queued: false };
+    h_line("ijc-queued", h_unit(am_image_job_check(&queued_route, h_s("start"))));
+    h_line("ijc-inline", h_unit(am_image_job_check(&inline_route, h_s("cancel"))));
+    h_line("mjc-queued", h_unit(am_media_job_check(h_s("speech"), &queued_route, h_s("status"))));
+    h_line("mjc-inline", h_unit(am_media_job_check(h_s("speech"), &inline_route, h_s("result"))));
+    h_line("mjc-transcription", h_unit(am_media_job_check(h_s("transcription"), &inline_route, h_s("start"))));
+    h_line("ijob-path", am_interactions_job_path(h_s("a b")));
+    h_line("ijob-cancel", am_interactions_cancel_path(h_s("a b")));
+
+    // ---- promise lifecycle ----
+    let client: AmPromise = am_promise_client();
+    h_line("promise-check-new", h_unit(am_promise_check(false, h_s("aborted"), &client)));
+    let d1: AmDisposeResult = am_promise_dispose(client);
+    h_line("promise-dispose", h_unit(d1.res));
+    h_line("promise-check-disposed", h_unit(am_promise_check(false, h_s("aborted"), &d1.client)));
+    let d2: AmDisposeResult = am_promise_dispose(d1.client);
+    h_line("promise-dispose-again", h_unit(d2.res));
+    h_line("promise-disposed-aborted", h_unit(am_promise_check(true, h_s("stop"), &d2.client)));
+    let defc: AmPromise = am_default_promise_client();
+    let d3: AmDisposeResult = am_promise_dispose(defc);
+    h_line("promise-default-dispose", h_unit(d3.res));
+    h_line("promise-default-check", h_unit(am_promise_check(false, h_s("aborted"), &d3.client)));
+    h_line("promise-aborted", h_unit(am_promise_check(true, h_s("aborted"), &client)));
+    h_line("promise-aborted-custom", h_unit(am_promise_check(true, h_s("user cancelled"), &client)));
+    h_line("text-plain", h_unit(am_promise_text_input(false, false, false)));
+    h_line("text-built", h_unit(am_promise_text_input(true, false, false)));
+    h_line("text-tools", h_unit(am_promise_text_input(false, true, false)));
+    h_line("text-choice", h_unit(am_promise_text_input(false, false, true)));
+}
+
+fn main() {
+    h_main_a();
+    h_main_b();
+    h_main_c();
+    h_main_d();
+    h_main_e();
+    h_main_f();
+}
