@@ -1,0 +1,2261 @@
+// Aisdk_native -- SLA port of lib/aisdk_native.ml (whole module).
+//
+// Pure-function port: aisdk: prefix helpers, merge_overlay /
+// merge_headers, package/host replacement tables, native(),
+// rewrite() (AI SDK package specifier -> native @opencode/ai
+// package, Bedrock/OpenRouter settings translated into
+// settings/headers/body overlays), sdk_settings and
+// native_options().
+//
+// Representation mappings (behavior identical):
+//   - string -> Str (str_util, GAPS.md G1); string list ->
+//     Vec<Str>; (string * string) list -> Vec<AisdkPair> /
+//     Vec<AisdkHeader>; Json.t -> JsonT (json crate), object
+//     fields Vec<JsonTField> with order and duplicates kept.
+//   - shape: Option<i64> (0 = Responses, 1 = Completions).
+//   - option_mapping: AisdkOptionMapping { kind: 0 Rename,
+//     1 Map, 2 Wire, 3 Sdk_only; rename } with the Map/Wire
+//     closures dispatched by key in aisdk_option_map.
+//   - Json.to_string (openrouter api_keys) is the local
+//     aisdk_json_to_string: shared &Vec<u8> writer, escape rules
+//     verbatim from lib/json.ml (jsonm_to_string's by-value
+//     threading is avoided, cf. G127). The json crate is
+//     unchanged.
+// Tables (packages/hosts/legacy_vertex/option_table) are
+// transcribed verbatim from the original.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+fn aisdk_lit(s: string) -> Str { return str_from_string(s); }
+
+struct AisdkPair {
+    key: Str,
+    value: Str,
+}
+
+struct AisdkHeader {
+    key: Str,
+    value: Str,
+}
+
+struct AisdkHost {
+    provider: Str,
+    table: Vec<AisdkPair>,
+}
+
+struct AisdkContext {
+    provider_id: Str,
+    canonical: Option<Str>,
+    model_id: Option<Str>,
+    shape: Option<i64>,
+}
+
+// Flat has_* representation: Option<JsonT> fields in a struct
+// make every by-value copy/construction inline a deep copy per
+// field and exceed the per-function instruction limit (cf.
+// G9). has_* = false is OCaml None; the value slot then holds
+// JNull / empty Vec / empty Str and is never observed.
+struct AisdkVariant {
+    id: Str,
+    settings: JsonT,
+    has_settings: bool,
+    headers: Vec<AisdkHeader>,
+    has_headers: bool,
+    body: JsonT,
+    has_body: bool,
+}
+
+// Variants as parallel Vecs (a Vec<AisdkVariant> push inlines
+// a deep copy per JsonT field; parallel stacks copy each
+// field once through its own helper).
+struct AisdkVariants {
+    ids: Vec<Str>,
+    settings: Vec<JsonT>,
+    has_settings: Vec<bool>,
+    headers: Vec<Vec<AisdkHeader>>,
+    has_headers: Vec<bool>,
+    body: Vec<JsonT>,
+    has_body: Vec<bool>,
+}
+
+struct AisdkTarget {
+    package: Str,
+    has_package: bool,
+    settings: JsonT,
+    has_settings: bool,
+    headers: Vec<AisdkHeader>,
+    has_headers: bool,
+    body: JsonT,
+    has_body: bool,
+    variants: AisdkVariants,
+    has_variants: bool,
+}
+
+struct AisdkRewriteInput {
+    context: AisdkContext,
+    specifier: Option<Str>,
+    builtins: Vec<Str>,
+}
+
+struct AisdkOverlay {
+    overlay_settings: Vec<JsonTField>,
+    overlay_headers: Vec<AisdkHeader>,
+    has_overlay_headers: bool,
+    overlay_body: JsonT,
+    has_overlay_body: bool,
+}
+
+fn aisdk_opt_json(value: JsonT, has: bool) -> Option<JsonT> {
+    if has { return Some(value); };
+    return None;
+}
+
+fn aisdk_opt_headers(headers: Vec<AisdkHeader>,
+        has: bool) -> Option<Vec<AisdkHeader>> {
+    if has { return Some(headers); };
+    return None;
+}
+
+fn aisdk_opt_str(value: Str, has: bool) -> Option<Str> {
+    if has { return Some(value); };
+    return None;
+}
+
+struct AisdkOptionMapping {
+    key: Str,
+    kind: i64,
+    rename: Str,
+}
+
+// --- string helpers ---
+
+fn aisdk_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+
+fn aisdk_contains(haystack: Str, needle: Str) -> bool {
+    if needle.len == 0 { return true; };
+    if haystack.len < needle.len { return false; };
+    let i: u64 = 0;
+    while i + needle.len <= haystack.len {
+        if str_equal(str_sub(haystack, i, needle.len), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn aisdk_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c >= 65 && c <= 90 { out.push((c + 32) as u8); } else { out.push(c as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn aisdk_replace_all(text: Str, needle: Str, replacement: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        if i + needle.len <= text.len && needle.len > 0
+            && str_equal(str_sub(text, i, needle.len), needle) {
+            let k: u64 = 0;
+            while k < replacement.len {
+                out.push(str_byte(replacement, k) as u8);
+                k = k + 1;
+            }
+            i = i + needle.len;
+        } else {
+            out.push(str_byte(text, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn aisdk_mem_strs(list: &Vec<Str>, value: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// --- prefix helpers ---
+
+fn aisdk_prefix() -> Str { return aisdk_lit("aisdk:"); }
+
+fn aisdk_sap_ai_core_packages() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(aisdk_lit("@jerome-benoit/sap-ai-provider-v2"));
+    out.push(aisdk_lit("@jerome-benoit/sap-ai-provider"));
+    return out;
+}
+
+fn aisdk_is_aisdk(value: Option<Str>) -> bool {
+    let result: bool = false;
+    match value {
+        Some(v) => { result = aisdk_starts_with(v, aisdk_prefix()); },
+        None => { result = false; }
+    }
+    return result;
+}
+
+fn aisdk_aisdk(value: Str) -> Str {
+    if aisdk_is_aisdk(Some(value)) { return value; };
+    return str_cat(aisdk_prefix(), value);
+}
+
+fn aisdk_package_name(value: Option<Str>) -> Option<Str> {
+    let result: Option<Str> = None;
+    match value {
+        Some(v) => {
+            if aisdk_starts_with(v, aisdk_lit("@opencode-ai/ai/")) {
+                let p: Str = aisdk_lit("@opencode-ai/");
+                result = Some(str_cat(aisdk_lit("@opencode/"),
+                    str_sub(v, p.len, v.len - p.len)));
+            } else if aisdk_is_aisdk(Some(v)) {
+                let p: Str = aisdk_prefix();
+                result = Some(str_sub(v, p.len, v.len - p.len));
+            } else {
+                result = Some(v);
+            };
+        },
+        None => { result = None; }
+    }
+    return result;
+}
+
+// --- record helpers (JS object semantics over assoc lists) ---
+
+fn aisdk_clone_fields(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    return json_t_clone_fields(fields);
+}
+
+fn aisdk_field_index(fields: &Vec<JsonTField>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn aisdk_assoc(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    let i: i64 = aisdk_field_index(fields, key);
+    if i < 0 { return None; };
+    return Some(json_t_clone(&fields[i].value));
+}
+
+fn aisdk_mem_assoc(fields: &Vec<JsonTField>, key: Str) -> bool {
+    return aisdk_field_index(fields, key) >= 0;
+}
+
+// Object.fromEntries: repeated key keeps first position, last value.
+fn aisdk_dedupe(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let idx: i64 = aisdk_field_index(&out, fields[i].key);
+        if idx >= 0 {
+            out[idx] = JsonTField { key: fields[i].key, value: json_t_clone(&fields[i].value) };
+        } else {
+            out.push(JsonTField { key: fields[i].key, value: json_t_clone(&fields[i].value) });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aisdk_fields_of(value: &JsonT) -> Vec<JsonTField> {
+    let result: Vec<JsonTField> = Vec::new();
+    match value {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            result = aisdk_dedupe(&fs);
+        },
+        _ => { result = Vec::new(); }
+    }
+    return result;
+}
+
+fn aisdk_set_field(fields: &Vec<JsonTField>, key: Str, value: JsonT) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = aisdk_clone_fields(fields);
+    let idx: i64 = aisdk_field_index(&out, key);
+    if idx >= 0 {
+        out[idx] = JsonTField { key: key, value: value };
+    } else {
+        out.push(JsonTField { key: key, value: value });
+    };
+    return out;
+}
+
+fn aisdk_omit_fields(fields: &Vec<JsonTField>, keys: &Vec<Str>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !aisdk_mem_strs(keys, fields[i].key) {
+            out.push(JsonTField { key: fields[i].key, value: json_t_clone(&fields[i].value) });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aisdk_string_field(fields: &Vec<JsonTField>, key: Str) -> Option<Str> {
+    let result: Option<Str> = None;
+    match aisdk_assoc(fields, key) {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { result = Some(s); },
+                _ => { result = None; }
+            }
+        },
+        None => { result = None; }
+    }
+    return result;
+}
+
+fn aisdk_is_object(value: &JsonT) -> bool {
+    let result: bool = false;
+    match value {
+        JsonT::JObject(_) => { result = true; },
+        _ => { result = false; }
+    }
+    return result;
+}
+
+fn aisdk_object_fields(value: &JsonT) -> Vec<JsonTField> {
+    let result: Vec<JsonTField> = Vec::new();
+    match value {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            result = aisdk_clone_fields(&fs);
+        },
+        _ => { result = Vec::new(); }
+    }
+    return result;
+}
+
+// --- merge_overlay / merge_headers ---
+
+fn aisdk_merge_objects(left: &JsonT, right: &JsonT) -> JsonT {
+    let lf: Vec<JsonTField> = aisdk_object_fields(left);
+    let rf: Vec<JsonTField> = aisdk_object_fields(right);
+    let ld: Vec<JsonTField> = aisdk_dedupe(&lf);
+    let rd: Vec<JsonTField> = aisdk_dedupe(&rf);
+    return JsonT::JObject(aisdk_merge_record(&ld, &rd));
+}
+
+fn aisdk_merge_entry_right(left: Option<JsonT>, rv: JsonT,
+        key: Str) -> JsonTField {
+    let result: JsonTField = JsonTField { key: key, value: JsonT::JNull };
+    let handled: bool = false;
+    if aisdk_is_object(&rv) {
+        match left {
+            Some(lv) => {
+                if aisdk_is_object(&lv) {
+                    result = JsonTField { key: key,
+                        value: aisdk_merge_objects(&lv, &rv) };
+                    handled = true;
+                };
+            },
+            None => { handled = false; }
+        }
+    };
+    if !handled {
+        result = JsonTField { key: key, value: rv };
+    };
+    return result;
+}
+
+fn aisdk_merge_record_entry(base: &Vec<JsonTField>, overlay: &Vec<JsonTField>,
+        key: Str) -> Option<JsonTField> {
+    let left: Option<JsonT> = aisdk_assoc(base, key);
+    let right: Option<JsonT> = aisdk_assoc(overlay, key);
+    let result: Option<JsonTField> = None;
+    match right {
+        Some(rv) => {
+            result = Some(aisdk_merge_entry_right(left, rv, key));
+        },
+        None => {
+            match left {
+                Some(lv) => { result = Some(JsonTField { key: key, value: lv }); },
+                None => { }
+            }
+        }
+    }
+    return result;
+}
+
+fn aisdk_merge_record(base: &Vec<JsonTField>, overlay: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(base) { keys.push(base[i].key); i = i + 1; }
+    let j: i64 = 0;
+    while j < len(overlay) {
+        if !aisdk_mem_assoc(base, overlay[j].key) { keys.push(overlay[j].key); };
+        j = j + 1;
+    }
+    let out: Vec<JsonTField> = Vec::new();
+    let k: i64 = 0;
+    while k < len(keys) {
+        match aisdk_merge_record_entry(base, overlay, keys[k]) {
+            Some(entry) => { out.push(entry); },
+            None => { }
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+fn aisdk_merge_overlay_some(bv: JsonT, ov: JsonT) -> JsonT {
+    if aisdk_is_object(&bv) && aisdk_is_object(&ov) {
+        return aisdk_merge_objects(&bv, &ov);
+    };
+    return ov;
+}
+
+fn aisdk_merge_overlay(base: Option<JsonT>, overlay: Option<JsonT>) -> Option<JsonT> {
+    let result: Option<JsonT> = None;
+    match base {
+        None => { result = overlay; },
+        Some(bv) => {
+            match overlay {
+                None => { result = Some(bv); },
+                Some(ov) => { result = Some(aisdk_merge_overlay_some(bv, ov)); }
+            }
+        }
+    }
+    return result;
+}
+
+fn aisdk_clone_headers(headers: &Vec<AisdkHeader>) -> Vec<AisdkHeader> {
+    let out: Vec<AisdkHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        out.push(AisdkHeader { key: headers[i].key, value: headers[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+// Case-insensitive keys, overlay wins; surviving entry keeps the
+// position of its first occurrence, casing/value of its last.
+fn aisdk_merge_headers(base: Option<Vec<AisdkHeader>>,
+        overlay: Option<Vec<AisdkHeader>>) -> Option<Vec<AisdkHeader>> {
+    let result: Option<Vec<AisdkHeader>> = None;
+    match base {
+        None => { result = overlay; },
+        Some(bv) => {
+            match overlay {
+                None => { result = Some(bv); },
+                Some(ov) => {
+                    let all: Vec<AisdkHeader> = aisdk_clone_headers(&bv);
+                    let j: i64 = 0;
+                    while j < len(ov) {
+                        all.push(AisdkHeader { key: ov[j].key, value: ov[j].value });
+                        j = j + 1;
+                    }
+                    let merged: Vec<AisdkHeader> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(all) {
+                        let lower: Str = aisdk_lowercase(all[i].key);
+                        let idx: i64 = -1;
+                        let m: i64 = 0;
+                        while m < len(merged) && idx < 0 {
+                            if str_equal(aisdk_lowercase(merged[m].key), lower) { idx = m; };
+                            m = m + 1;
+                        }
+                        if idx >= 0 {
+                            merged[idx] = AisdkHeader { key: all[i].key, value: all[i].value };
+                        } else {
+                            merged.push(AisdkHeader { key: all[i].key, value: all[i].value });
+                        };
+                        i = i + 1;
+                    }
+                    result = Some(merged);
+                }
+            }
+        }
+    }
+    return result;
+}
+
+// --- replacement tables (verbatim) ---
+
+fn aisdk_packages() -> Vec<AisdkPair> {
+    let out: Vec<AisdkPair> = Vec::new();
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/amazon-bedrock"), value: aisdk_lit("@opencode/ai/providers/amazon-bedrock") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/alibaba"), value: aisdk_lit("@opencode/ai/providers/alibaba/chat") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/anthropic"), value: aisdk_lit("@opencode/ai/providers/anthropic") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/azure"), value: aisdk_lit("@opencode/ai/providers/azure/responses") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/cerebras"), value: aisdk_lit("@opencode/ai/providers/cerebras") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/cohere"), value: aisdk_lit("@opencode/ai/providers/cohere") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/deepinfra"), value: aisdk_lit("@opencode/ai/providers/deepinfra") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/google"), value: aisdk_lit("@opencode/ai/providers/google") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/google-vertex"), value: aisdk_lit("@opencode/ai/providers/google-vertex") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/google-vertex/anthropic"), value: aisdk_lit("@opencode/ai/providers/google-vertex/messages") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/groq"), value: aisdk_lit("@opencode/ai/providers/groq") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/mistral"), value: aisdk_lit("@opencode/ai/providers/mistral") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai"), value: aisdk_lit("@opencode/ai/providers/openai") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai-compatible"), value: aisdk_lit("@opencode/ai/providers/openai-compatible") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/togetherai"), value: aisdk_lit("@opencode/ai/providers/togetherai") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/xai"), value: aisdk_lit("@opencode/ai/providers/xai") });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/gateway"), value: aisdk_lit("@opencode/ai/providers/vercel-ai-gateway") });
+    out.push(AisdkPair { key: aisdk_lit("@openrouter/ai-sdk-provider"), value: aisdk_lit("@opencode/ai/providers/openrouter") });
+    out.push(AisdkPair { key: aisdk_lit("ai-gateway-provider"), value: aisdk_lit("@opencode/ai/providers/cloudflare-ai-gateway") });
+    out.push(AisdkPair { key: aisdk_lit("venice-ai-sdk-provider"), value: aisdk_lit("@opencode/ai/providers/venice") });
+    return out;
+}
+
+fn aisdk_protocols(name: Str) -> Vec<AisdkPair> {
+    let out: Vec<AisdkPair> = Vec::new();
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai-compatible"),
+        value: str_cat(str_cat(aisdk_lit("@opencode/ai/providers/"), name), aisdk_lit("/chat")) });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/anthropic"),
+        value: str_cat(str_cat(aisdk_lit("@opencode/ai/providers/"), name), aisdk_lit("/messages")) });
+    out.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai"),
+        value: str_cat(str_cat(aisdk_lit("@opencode/ai/providers/"), name), aisdk_lit("/responses")) });
+    return out;
+}
+
+fn aisdk_hosts_0() -> Vec<AisdkHost> {
+    let out: Vec<AisdkHost> = Vec::new();
+    let t: Vec<AisdkPair> = Vec::new();
+    out.push(AisdkHost { provider: aisdk_lit("alibaba"), table: aisdk_protocols(aisdk_lit("alibaba")) });
+    out.push(AisdkHost { provider: aisdk_lit("alibaba-cn"), table: aisdk_protocols(aisdk_lit("alibaba")) });
+    out.push(AisdkHost { provider: aisdk_lit("alibaba-coding-plan"), table: aisdk_protocols(aisdk_lit("alibaba")) });
+    out.push(AisdkHost { provider: aisdk_lit("alibaba-coding-plan-cn"), table: aisdk_protocols(aisdk_lit("alibaba")) });
+    out.push(AisdkHost { provider: aisdk_lit("alibaba-token-plan"), table: aisdk_protocols(aisdk_lit("alibaba")) });
+    out.push(AisdkHost { provider: aisdk_lit("alibaba-token-plan-cn"), table: aisdk_protocols(aisdk_lit("alibaba")) });
+    t = Vec::new();
+    t.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai-compatible"), value: aisdk_lit("@opencode/ai/providers/baseten") });
+    out.push(AisdkHost { provider: aisdk_lit("baseten"), table: t });
+    return out;
+}
+
+fn aisdk_hosts_1() -> Vec<AisdkHost> {
+    let out: Vec<AisdkHost> = Vec::new();
+    let t: Vec<AisdkPair> = Vec::new();
+    t = Vec::new();
+    t.push(AisdkPair { key: aisdk_lit("@ai-sdk/anthropic"), value: aisdk_lit("@opencode/ai/providers/cloudflare-ai-gateway") });
+    t.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai"), value: aisdk_lit("@opencode/ai/providers/cloudflare-ai-gateway") });
+    t.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai-compatible"), value: aisdk_lit("@opencode/ai/providers/cloudflare-ai-gateway") });
+    t.push(AisdkPair { key: aisdk_lit("ai-gateway-provider"), value: aisdk_lit("@opencode/ai/providers/cloudflare-ai-gateway") });
+    out.push(AisdkHost { provider: aisdk_lit("cloudflare-ai-gateway"), table: t });
+    t = Vec::new();
+    t.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai-compatible"), value: aisdk_lit("@opencode/ai/providers/cohere/chat") });
+    out.push(AisdkHost { provider: aisdk_lit("cohere"), table: t });
+    t = Vec::new();
+    t.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai-compatible"), value: aisdk_lit("@opencode/ai/providers/cloudflare-workers-ai") });
+    out.push(AisdkHost { provider: aisdk_lit("cloudflare-workers-ai"), table: t });
+    t = Vec::new();
+    t.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai-compatible"), value: aisdk_lit("@opencode/ai/providers/deepseek") });
+    out.push(AisdkHost { provider: aisdk_lit("deepseek"), table: t });
+    t = Vec::new();
+    t.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai-compatible"), value: aisdk_lit("@opencode/ai/providers/digitalocean") });
+    out.push(AisdkHost { provider: aisdk_lit("digitalocean"), table: t });
+    t = Vec::new();
+    t.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai-compatible"), value: aisdk_lit("@opencode/ai/providers/fireworks") });
+    out.push(AisdkHost { provider: aisdk_lit("fireworks-ai"), table: t });
+    t = Vec::new();
+    t.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai-compatible"), value: aisdk_lit("@opencode/ai/providers/google-vertex/chat") });
+    t.push(AisdkPair { key: aisdk_lit("@ai-sdk/mistral"), value: aisdk_lit("@opencode/ai/providers/google-vertex/mistral") });
+    out.push(AisdkHost { provider: aisdk_lit("google-vertex"), table: t });
+    return out;
+}
+
+fn aisdk_hosts_2() -> Vec<AisdkHost> {
+    let out: Vec<AisdkHost> = Vec::new();
+    let t: Vec<AisdkPair> = Vec::new();
+    out.push(AisdkHost { provider: aisdk_lit("kimi-for-coding"), table: aisdk_protocols(aisdk_lit("moonshot")) });
+    out.push(AisdkHost { provider: aisdk_lit("meta"), table: aisdk_protocols(aisdk_lit("meta")) });
+    out.push(AisdkHost { provider: aisdk_lit("minimax"), table: aisdk_protocols(aisdk_lit("minimax")) });
+    out.push(AisdkHost { provider: aisdk_lit("minimax-cn"), table: aisdk_protocols(aisdk_lit("minimax")) });
+    out.push(AisdkHost { provider: aisdk_lit("minimax-coding-plan"), table: aisdk_protocols(aisdk_lit("minimax")) });
+    out.push(AisdkHost { provider: aisdk_lit("minimax-cn-coding-plan"), table: aisdk_protocols(aisdk_lit("minimax")) });
+    out.push(AisdkHost { provider: aisdk_lit("moonshotai"), table: aisdk_protocols(aisdk_lit("moonshot")) });
+    return out;
+}
+
+fn aisdk_hosts_3() -> Vec<AisdkHost> {
+    let out: Vec<AisdkHost> = Vec::new();
+    let t: Vec<AisdkPair> = Vec::new();
+    out.push(AisdkHost { provider: aisdk_lit("moonshotai-cn"), table: aisdk_protocols(aisdk_lit("moonshot")) });
+    t = Vec::new();
+    t.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai-compatible"), value: aisdk_lit("@opencode/ai/providers/zai/chat") });
+    out.push(AisdkHost { provider: aisdk_lit("zai"), table: t });
+    out.push(AisdkHost { provider: aisdk_lit("zai-coding-plan"), table: aisdk_protocols(aisdk_lit("zai-coding-plan")) });
+    t = Vec::new();
+    t.push(AisdkPair { key: aisdk_lit("@ai-sdk/openai-compatible"), value: aisdk_lit("@opencode/ai/providers/zai/chat") });
+    out.push(AisdkHost { provider: aisdk_lit("zhipuai"), table: t });
+    out.push(AisdkHost { provider: aisdk_lit("zhipuai-coding-plan"), table: aisdk_protocols(aisdk_lit("zai-coding-plan")) });
+    return out;
+}
+
+fn aisdk_hosts() -> Vec<AisdkHost> {
+    let out: Vec<AisdkHost> = Vec::new();
+    let part0: Vec<AisdkHost> = aisdk_hosts_0();
+    let i0: i64 = 0;
+    while i0 < len(part0) { out.push(part0[i0]); i0 = i0 + 1; }
+    let part1: Vec<AisdkHost> = aisdk_hosts_1();
+    let i1: i64 = 0;
+    while i1 < len(part1) { out.push(part1[i1]); i1 = i1 + 1; }
+    let part2: Vec<AisdkHost> = aisdk_hosts_2();
+    let i2: i64 = 0;
+    while i2 < len(part2) { out.push(part2[i2]); i2 = i2 + 1; }
+    let part3: Vec<AisdkHost> = aisdk_hosts_3();
+    let i3: i64 = 0;
+    while i3 < len(part3) { out.push(part3[i3]); i3 = i3 + 1; }
+    return out;
+}
+fn aisdk_legacy_vertex() -> Vec<AisdkPair> {
+    let out: Vec<AisdkPair> = Vec::new();
+    out.push(AisdkPair { key: aisdk_lit("@opencode/ai/providers/google-vertex-chat"), value: aisdk_lit("@opencode/ai/providers/google-vertex/chat") });
+    out.push(AisdkPair { key: aisdk_lit("@opencode/ai/providers/google-vertex-responses"), value: aisdk_lit("@opencode/ai/providers/google-vertex/responses") });
+    out.push(AisdkPair { key: aisdk_lit("@opencode/ai/providers/google-vertex-interactions"), value: aisdk_lit("@opencode/ai/providers/google-vertex/interactions") });
+    out.push(AisdkPair { key: aisdk_lit("@opencode/ai/providers/google-vertex-mistral"), value: aisdk_lit("@opencode/ai/providers/google-vertex/mistral") });
+    return out;
+}
+
+fn aisdk_pair_assoc(table: &Vec<AisdkPair>, key: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(table) {
+        if str_equal(table[i].key, key) { return Some(table[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn aisdk_host_table(provider_id: Str) -> Option<Vec<AisdkPair>> {
+    let hosts: Vec<AisdkHost> = aisdk_hosts();
+    let result: Option<Vec<AisdkPair>> = None;
+    let i: i64 = 0;
+    let done: bool = false;
+    while i < len(hosts) && !done {
+        if str_equal(hosts[i].provider, provider_id) {
+            let t: Vec<AisdkPair> = hosts[i].table;
+            result = Some(t);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return result;
+}
+
+fn aisdk_azure_chat(context: AisdkContext, settings: Option<JsonT>) -> bool {
+    let shape_chat: bool = false;
+    match context.shape {
+        Some(s) => { shape_chat = s == 1; },
+        None => { shape_chat = false; }
+    }
+    if shape_chat { return true; };
+    let result: bool = false;
+    match settings {
+        Some(sv) => {
+            match json_find(aisdk_lit("useCompletionUrls"), &sv) {
+                Some(v) => {
+                    match v {
+                        JsonT::JBool(b) => { result = b; },
+                        _ => { result = false; }
+                    }
+                },
+                None => { result = false; }
+            }
+        },
+        None => { result = false; }
+    }
+    return result;
+}
+
+fn aisdk_mantle(model_id: Option<Str>) -> Str {
+    let result: Str = aisdk_lit("@opencode/ai/providers/amazon-bedrock/mantle");
+    match model_id {
+        None => { result = aisdk_lit("@opencode/ai/providers/amazon-bedrock/mantle"); },
+        Some(m) => {
+            if aisdk_contains(m, aisdk_lit("anthropic.")) {
+                result = aisdk_lit("@opencode/ai/providers/amazon-bedrock/mantle/messages");
+            } else if aisdk_contains(m, aisdk_lit("gpt-oss")) {
+                result = aisdk_lit("@opencode/ai/providers/amazon-bedrock/mantle/chat");
+            } else {
+                result = aisdk_lit("@opencode/ai/providers/amazon-bedrock/mantle/responses");
+            };
+        }
+    }
+    return result;
+}
+
+fn aisdk_native(settings: Option<JsonT>, context: AisdkContext, npm: Str) -> Option<Str> {
+    let host: Option<Str> = None;
+    match aisdk_host_table(context.provider_id) {
+        Some(table) => { host = aisdk_pair_assoc(&table, npm); },
+        None => { host = None; }
+    }
+    let result: Option<Str> = None;
+    match host {
+        Some(h) => { result = Some(h); },
+        None => {
+            if str_equal(npm, aisdk_lit("@ai-sdk/amazon-bedrock/mantle")) {
+                result = Some(aisdk_mantle(context.model_id));
+            } else if str_equal(npm, aisdk_lit("@ai-sdk/azure"))
+                && aisdk_azure_chat(context, settings) {
+                result = Some(aisdk_lit("@opencode/ai/providers/azure/chat"));
+            } else {
+                let pkgs: Vec<AisdkPair> = aisdk_packages();
+                result = aisdk_pair_assoc(&pkgs, npm);
+            };
+        }
+    }
+    return result;
+}
+
+fn aisdk_resolve(specifier: Str, input: AisdkRewriteInput,
+        settings: Option<JsonT>) -> Option<Str> {
+    let npm: Str = specifier;
+    match aisdk_package_name(Some(specifier)) {
+        Some(n) => { npm = n; },
+        None => { npm = specifier; }
+    }
+    let context: AisdkContext = input.context;
+    let pkgs: Vec<AisdkPair> = aisdk_packages();
+    let in_packages: bool = false;
+    match aisdk_pair_assoc(&pkgs, npm) {
+        Some(_) => { in_packages = true; },
+        None => { in_packages = false; }
+    }
+    let in_host: bool = false;
+    match aisdk_host_table(context.provider_id) {
+        Some(table) => {
+            match aisdk_pair_assoc(&table, npm) {
+                Some(_) => { in_host = true; },
+                None => { in_host = false; }
+            }
+        },
+        None => { in_host = false; }
+    }
+    if aisdk_is_aisdk(Some(specifier)) || in_packages || in_host {
+        return aisdk_native(settings, context, npm);
+    };
+    if str_equal(npm, aisdk_lit("@opencode/ai/providers/amazon-bedrock/mantle"))
+        || str_equal(npm, aisdk_lit("@opencode/ai/providers/amazon-bedrock-mantle")) {
+        return Some(aisdk_mantle(context.model_id));
+    };
+    let legacy: Vec<AisdkPair> = aisdk_legacy_vertex();
+    let legacy_hit: Option<Str> = aisdk_pair_assoc(&legacy, npm);
+    match legacy_hit {
+        Some(_) => { return legacy_hit; },
+        None => { }
+    }
+    if (str_equal(npm, aisdk_lit("@opencode/ai/providers/azure"))
+        || str_equal(npm, aisdk_lit("@opencode/ai/providers/azure/responses")))
+        && aisdk_azure_chat(context, settings) {
+        return Some(aisdk_lit("@opencode/ai/providers/azure/chat"));
+    };
+    if aisdk_mem_strs(&input.builtins, npm) { return Some(npm); };
+    return None;
+}
+
+// --- legacy settings decoding (lenient schema) ---
+
+fn aisdk_lenient_string(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    let result: Option<JsonT> = None;
+    match aisdk_assoc(fields, key) {
+        Some(v) => {
+            match v {
+                JsonT::JString(_) => { result = Some(v); },
+                _ => { result = None; }
+            }
+        },
+        None => { result = None; }
+    }
+    return result;
+}
+
+fn aisdk_lenient_bool(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    let result: Option<JsonT> = None;
+    match aisdk_assoc(fields, key) {
+        Some(v) => {
+            match v {
+                JsonT::JBool(_) => { result = Some(v); },
+                _ => { result = None; }
+            }
+        },
+        None => { result = None; }
+    }
+    return result;
+}
+
+fn aisdk_all_strings(items: &Vec<JsonT>) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        let ok: bool = false;
+        match items[i] {
+            JsonT::JString(_) => { ok = true; },
+            _ => { ok = false; }
+        }
+        if !ok { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn aisdk_lenient_string_record(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    let result: Option<JsonT> = None;
+    match aisdk_assoc(fields, key) {
+        Some(v) => {
+            if aisdk_is_object(&v) {
+                let entries: Vec<JsonTField> = aisdk_object_fields(&v);
+                let all: bool = true;
+                let i: i64 = 0;
+                while i < len(entries) {
+                    let ok: bool = false;
+                    match entries[i].value {
+                        JsonT::JString(_) => { ok = true; },
+                        _ => { ok = false; }
+                    }
+                    if !ok { all = false; };
+                    i = i + 1;
+                }
+                if all { result = Some(JsonT::JObject(aisdk_dedupe(&entries))); };
+            };
+        },
+        None => { result = None; }
+    }
+    return result;
+}
+
+fn aisdk_lenient_record(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    let result: Option<JsonT> = None;
+    match aisdk_assoc(fields, key) {
+        Some(v) => {
+            if aisdk_is_object(&v) {
+                let entries: Vec<JsonTField> = aisdk_object_fields(&v);
+                result = Some(JsonT::JObject(aisdk_dedupe(&entries)));
+            };
+        },
+        None => { result = None; }
+    }
+    return result;
+}
+
+fn aisdk_lenient_string_array(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    let result: Option<JsonT> = None;
+    match aisdk_assoc(fields, key) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => {
+                    let its: Vec<JsonT> = items;
+                    if aisdk_all_strings(&its) {
+                        result = Some(JsonT::JArray(json_t_clone_items(&its)));
+                    };
+                },
+                _ => { result = None; }
+            }
+        },
+        None => { result = None; }
+    }
+    return result;
+}
+
+fn aisdk_decode_credentials(value: &JsonT) -> Option<JsonT> {
+    let result: Option<JsonT> = None;
+    if aisdk_is_object(value) {
+        let raw: Vec<JsonTField> = aisdk_object_fields(value);
+        let fields: Vec<JsonTField> = aisdk_dedupe(&raw);
+        let has_access: bool = false;
+        match aisdk_lenient_string(&fields, aisdk_lit("accessKeyId")) {
+            Some(_) => { has_access = true; },
+            None => { has_access = false; }
+        }
+        let has_secret: bool = false;
+        match aisdk_lenient_string(&fields, aisdk_lit("secretAccessKey")) {
+            Some(_) => { has_secret = true; },
+            None => { has_secret = false; }
+        }
+        if has_access && has_secret {
+            let keys: Vec<Str> = Vec::new();
+            keys.push(aisdk_lit("accessKeyId"));
+            keys.push(aisdk_lit("secretAccessKey"));
+            keys.push(aisdk_lit("sessionToken"));
+            keys.push(aisdk_lit("region"));
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                if aisdk_mem_strs(&keys, fields[i].key) {
+                    match aisdk_lenient_string(&fields, fields[i].key) {
+                        Some(v) => {
+                            out.push(JsonTField { key: fields[i].key, value: v });
+                        },
+                        None => { }
+                    }
+                };
+                i = i + 1;
+            }
+            result = Some(JsonT::JObject(out));
+        };
+    };
+    return result;
+}
+
+fn aisdk_reasoning_entry(fields: &Vec<JsonTField>, key: Str) -> Option<JsonTField> {
+    let result: Option<JsonTField> = None;
+    if str_equal(key, aisdk_lit("type")) || str_equal(key, aisdk_lit("display"))
+        || str_equal(key, aisdk_lit("maxReasoningEffort")) {
+        match aisdk_lenient_string(fields, key) {
+            Some(v) => { result = Some(JsonTField { key: key, value: v }); },
+            None => { }
+        }
+    } else if str_equal(key, aisdk_lit("budgetTokens")) {
+        match aisdk_assoc(fields, key) {
+            Some(v) => {
+                match v {
+                    JsonT::JNumber(_) => {
+                        result = Some(JsonTField { key: key, value: v });
+                    },
+                    _ => { }
+                }
+            },
+            None => { }
+        }
+    };
+    return result;
+}
+
+fn aisdk_decode_reasoning_config(value: &JsonT) -> Option<JsonT> {
+    let result: Option<JsonT> = None;
+    if aisdk_is_object(value) {
+        let raw: Vec<JsonTField> = aisdk_object_fields(value);
+        let fields: Vec<JsonTField> = aisdk_dedupe(&raw);
+        let out: Vec<JsonTField> = Vec::new();
+        let i: i64 = 0;
+        while i < len(fields) {
+            match aisdk_reasoning_entry(&fields, fields[i].key) {
+                Some(entry) => { out.push(entry); },
+                None => { }
+            }
+            i = i + 1;
+        }
+        result = Some(JsonT::JObject(out));
+    };
+    return result;
+}
+
+fn aisdk_additional_entry(fields: &Vec<JsonTField>, index: i64) -> Option<JsonTField> {
+    let key: Str = fields[index].key;
+    let result: Option<JsonTField> = None;
+    if str_equal(key, aisdk_lit("anthropic_beta")) {
+        match aisdk_lenient_string_array(fields, key) {
+            Some(v) => { result = Some(JsonTField { key: key, value: v }); },
+            None => { }
+        }
+    } else if str_equal(key, aisdk_lit("output_config"))
+        || str_equal(key, aisdk_lit("reasoning")) {
+        match aisdk_lenient_record(fields, key) {
+            Some(v) => { result = Some(JsonTField { key: key, value: v }); },
+            None => { }
+        }
+    } else {
+        result = Some(JsonTField { key: key,
+            value: json_t_clone(&fields[index].value) });
+    };
+    return result;
+}
+
+fn aisdk_decode_additional_fields(value: &JsonT) -> Option<JsonT> {
+    let result: Option<JsonT> = None;
+    if aisdk_is_object(value) {
+        let raw: Vec<JsonTField> = aisdk_object_fields(value);
+        let fields: Vec<JsonTField> = aisdk_dedupe(&raw);
+        let out: Vec<JsonTField> = Vec::new();
+        let i: i64 = 0;
+        while i < len(fields) {
+            match aisdk_additional_entry(&fields, i) {
+                Some(entry) => { out.push(entry); },
+                None => { }
+            }
+            i = i + 1;
+        }
+        result = Some(JsonT::JObject(out));
+    };
+    return result;
+}
+
+fn aisdk_is_string_key(key: Str) -> bool {
+    let keys: Vec<Str> = Vec::new();
+    keys.push(aisdk_lit("apiKey"));
+    keys.push(aisdk_lit("baseURL"));
+    keys.push(aisdk_lit("bearerToken"));
+    keys.push(aisdk_lit("endpoint"));
+    keys.push(aisdk_lit("region"));
+    keys.push(aisdk_lit("accessKeyId"));
+    keys.push(aisdk_lit("secretAccessKey"));
+    keys.push(aisdk_lit("sessionToken"));
+    keys.push(aisdk_lit("serviceTier"));
+    keys.push(aisdk_lit("appName"));
+    keys.push(aisdk_lit("appUrl"));
+    return aisdk_mem_strs(&keys, key);
+}
+
+fn aisdk_entry_of(key: Str, decoded: Option<JsonT>) -> Option<JsonTField> {
+    let result: Option<JsonTField> = None;
+    match decoded {
+        Some(v) => { result = Some(JsonTField { key: key, value: v }); },
+        None => { }
+    }
+    return result;
+}
+
+fn aisdk_decode_entry_a1(fields: &Vec<JsonTField>, index: i64) -> Option<JsonTField> {
+    let key: Str = fields[index].key;
+    if aisdk_is_string_key(key) {
+        return aisdk_entry_of(key, aisdk_lenient_string(fields, key));
+    };
+    return aisdk_entry_of(key, aisdk_lenient_string_record(fields, key));
+}
+
+fn aisdk_decode_entry_a2(fields: &Vec<JsonTField>, index: i64) -> Option<JsonTField> {
+    let key: Str = fields[index].key;
+    if str_equal(key, aisdk_lit("extraBody")) {
+        return aisdk_entry_of(key, aisdk_lenient_record(fields, key));
+    };
+    if str_equal(key, aisdk_lit("useCompletionUrls")) {
+        return aisdk_entry_of(key, aisdk_lenient_bool(fields, key));
+    };
+    if str_equal(key, aisdk_lit("auth")) {
+        let decoded: Option<JsonT> = None;
+        match fields[index].value {
+            JsonT::JString(v) => {
+                if str_equal(v, aisdk_lit("bearer")) || str_equal(v, aisdk_lit("sigv4")) {
+                    decoded = Some(JsonT::JString(v));
+                };
+            },
+            _ => { decoded = None; }
+        }
+        return aisdk_entry_of(key, decoded);
+    };
+    return Some(JsonTField { key: key,
+        value: json_t_clone(&fields[index].value) });
+}
+
+fn aisdk_decode_entry_a(fields: &Vec<JsonTField>, index: i64) -> Option<JsonTField> {
+    let key: Str = fields[index].key;
+    if aisdk_is_string_key(key) || str_equal(key, aisdk_lit("headers"))
+        || str_equal(key, aisdk_lit("api_keys")) {
+        return aisdk_decode_entry_a1(fields, index);
+    };
+    return aisdk_decode_entry_a2(fields, index);
+}
+
+fn aisdk_decode_entry_b(fields: &Vec<JsonTField>, index: i64) -> Option<JsonTField> {
+    let key: Str = fields[index].key;
+    let decoded: Option<JsonT> = None;
+    if str_equal(key, aisdk_lit("credentials")) {
+        decoded = aisdk_decode_credentials(&fields[index].value);
+    } else if str_equal(key, aisdk_lit("anthropicBeta")) {
+        decoded = aisdk_lenient_string_array(fields, key);
+    } else if str_equal(key, aisdk_lit("reasoningConfig")) {
+        decoded = aisdk_decode_reasoning_config(&fields[index].value);
+    } else if str_equal(key, aisdk_lit("additionalModelRequestFields")) {
+        decoded = aisdk_decode_additional_fields(&fields[index].value);
+    };
+    let result: Option<JsonTField> = None;
+    match decoded {
+        Some(v) => { result = Some(JsonTField { key: key, value: v }); },
+        None => { }
+    }
+    return result;
+}
+
+fn aisdk_is_decode_b_key(key: Str) -> bool {
+    return str_equal(key, aisdk_lit("credentials"))
+        || str_equal(key, aisdk_lit("anthropicBeta"))
+        || str_equal(key, aisdk_lit("reasoningConfig"))
+        || str_equal(key, aisdk_lit("additionalModelRequestFields"));
+}
+
+// Decoded settings; non-object decodes as the empty record.
+fn aisdk_decode_settings(settings: &JsonT) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = aisdk_fields_of(settings);
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let entry: Option<JsonTField> = None;
+        if aisdk_is_decode_b_key(fields[i].key) {
+            entry = aisdk_decode_entry_b(&fields, i);
+        } else {
+            entry = aisdk_decode_entry_a(&fields, i);
+        };
+        match entry {
+            Some(e) => { out.push(e); },
+            None => { }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aisdk_headers_of_settings(fields: &Vec<JsonTField>) -> Option<Vec<AisdkHeader>> {
+    let result: Option<Vec<AisdkHeader>> = None;
+    match aisdk_assoc(fields, aisdk_lit("headers")) {
+        Some(v) => {
+            if aisdk_is_object(&v) {
+                let entries: Vec<JsonTField> = aisdk_object_fields(&v);
+                let out: Vec<AisdkHeader> = Vec::new();
+                let i: i64 = 0;
+                while i < len(entries) {
+                    match entries[i].value {
+                        JsonT::JString(s) => {
+                            out.push(AisdkHeader { key: entries[i].key, value: s });
+                        },
+                        _ => { }
+                    }
+                    i = i + 1;
+                }
+                result = Some(out);
+            };
+        },
+        None => { result = None; }
+    }
+    return result;
+}
+
+// --- Json.to_string (local writer, escape verbatim) ---
+
+fn aisdk_jw_lit(out: &Vec<u8>, lit: string) {
+    let s: Str = aisdk_lit(lit);
+    let i: u64 = 0;
+    while i < s.len { out.push(str_byte(s, i) as u8); i = i + 1; }
+}
+
+fn aisdk_jw_str(out: &Vec<u8>, s: Str) {
+    let i: u64 = 0;
+    while i < s.len { out.push(str_byte(s, i) as u8); i = i + 1; }
+}
+
+fn aisdk_jw_escape_byte(out: &Vec<u8>, c: i64) {
+    if c == 34 { out.push(92); out.push(34); return; };
+    if c == 92 { out.push(92); out.push(92); return; };
+    if c == 10 { out.push(92); out.push(110); return; };
+    if c == 13 { out.push(92); out.push(114); return; };
+    if c == 9 { out.push(92); out.push(116); return; };
+    if c == 8 { out.push(92); out.push(98); return; };
+    if c == 12 { out.push(92); out.push(102); return; };
+    if c < 32 {
+        out.push(92);
+        out.push(117);
+        out.push(48);
+        out.push(48);
+        let hi: i64 = c >> 4;
+        let lo: i64 = c & 15;
+        if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+        if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        return;
+    };
+    out.push(c as u8);
+}
+
+fn aisdk_jw_escape(out: &Vec<u8>, s: Str) {
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len { aisdk_jw_escape_byte(out, str_byte(s, i)); i = i + 1; }
+    out.push(34);
+}
+
+fn aisdk_jw(value: &JsonT, out: &Vec<u8>) {
+    match value {
+        JsonT::JNull => { aisdk_jw_lit(out, "null"); },
+        JsonT::JBool(b) => {
+            if b { aisdk_jw_lit(out, "true"); } else { aisdk_jw_lit(out, "false"); };
+        },
+        JsonT::JNumber(raw) => { aisdk_jw_str(out, raw); },
+        JsonT::JString(s) => { aisdk_jw_escape(out, s); },
+        JsonT::JArray(items) => {
+            let its: Vec<JsonT> = items;
+            out.push(91);
+            let i: i64 = 0;
+            while i < len(its) {
+                if i > 0 { out.push(44); };
+                aisdk_jw(&its[i], out);
+                i = i + 1;
+            }
+            out.push(93);
+        },
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            out.push(123);
+            let i: i64 = 0;
+            while i < len(fs) {
+                if i > 0 { out.push(44); };
+                aisdk_jw_escape(out, fs[i].key);
+                out.push(58);
+                aisdk_jw(&fs[i].value, out);
+                i = i + 1;
+            }
+            out.push(125);
+        }
+    }
+}
+
+fn aisdk_json_to_string(value: &JsonT) -> Str {
+    let out: Vec<u8> = Vec::new();
+    aisdk_jw(value, &out);
+    return str_from_vec(out);
+}
+
+// --- options translation (Bedrock / OpenRouter) ---
+
+fn aisdk_bedrock_keys() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(aisdk_lit("bearerToken"));
+    out.push(aisdk_lit("endpoint"));
+    out.push(aisdk_lit("credentials"));
+    out.push(aisdk_lit("credentialProvider"));
+    out.push(aisdk_lit("accessKeyId"));
+    out.push(aisdk_lit("secretAccessKey"));
+    out.push(aisdk_lit("sessionToken"));
+    return out;
+}
+
+fn aisdk_converse_keys() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(aisdk_lit("additionalModelRequestFields"));
+    out.push(aisdk_lit("reasoningConfig"));
+    out.push(aisdk_lit("anthropicBeta"));
+    out.push(aisdk_lit("serviceTier"));
+    return out;
+}
+
+fn aisdk_bedrock_apply_base(kept: Vec<JsonTField>, base_url: Option<Str>,
+        region: Option<Str>) -> Vec<JsonTField> {
+    let result: Vec<JsonTField> = kept;
+    match base_url {
+        Some(url) => {
+            let resolved: Str = url;
+            match region {
+                Some(r) => {
+                    resolved = aisdk_replace_all(url, aisdk_lit("${AWS_REGION}"), r);
+                },
+                None => { }
+            }
+            result = aisdk_set_field(&result, aisdk_lit("baseURL"),
+                JsonT::JString(resolved));
+        },
+        None => { }
+    }
+    return result;
+}
+
+fn aisdk_bedrock_credentials(access_id: Str, secret_key: Str,
+        region: Option<Str>, session: Option<Str>) -> JsonT {
+    let credentials: Vec<JsonTField> = Vec::new();
+    match region {
+        Some(r) => {
+            credentials = aisdk_set_field(&credentials, aisdk_lit("region"),
+                JsonT::JString(r));
+        },
+        None => { }
+    }
+    credentials = aisdk_set_field(&credentials, aisdk_lit("accessKeyId"),
+        JsonT::JString(access_id));
+    credentials = aisdk_set_field(&credentials, aisdk_lit("secretAccessKey"),
+        JsonT::JString(secret_key));
+    match session {
+        Some(token) => {
+            credentials = aisdk_set_field(&credentials, aisdk_lit("sessionToken"),
+                JsonT::JString(token));
+        },
+        None => { }
+    }
+    return JsonT::JObject(credentials);
+}
+
+fn aisdk_bedrock_apply_auth(kept: Vec<JsonTField>, settings: &Vec<JsonTField>,
+        credentials_fields: &Vec<JsonTField>,
+        region: Option<Str>) -> Vec<JsonTField> {
+    let result: Vec<JsonTField> = kept;
+    let api_key: Option<Str> = aisdk_string_field(settings, aisdk_lit("apiKey"));
+    let bearer: Option<Str> = aisdk_string_field(settings, aisdk_lit("bearerToken"));
+    match api_key {
+        Some(_) => { },
+        None => {
+            match bearer {
+                Some(b) => {
+                    result = aisdk_set_field(&result, aisdk_lit("apiKey"),
+                        JsonT::JString(b));
+                },
+                None => { }
+            }
+        }
+    }
+    let access: Option<Str> =
+        aisdk_string_field(credentials_fields, aisdk_lit("accessKeyId"));
+    let secret: Option<Str> =
+        aisdk_string_field(credentials_fields, aisdk_lit("secretAccessKey"));
+    match access {
+        Some(access_id) => {
+            match secret {
+                Some(secret_key) => {
+                    let session: Option<Str> = aisdk_string_field(
+                        credentials_fields, aisdk_lit("sessionToken"));
+                    result = aisdk_set_field(&result, aisdk_lit("credentials"),
+                        aisdk_bedrock_credentials(access_id, secret_key, region,
+                            session));
+                },
+                None => { }
+            }
+        },
+        None => { }
+    }
+    return result;
+}
+
+fn aisdk_bedrock_settings(settings: &Vec<JsonTField>, converse: bool) -> Vec<JsonTField> {
+    let credentials_fields: Vec<JsonTField> = aisdk_clone_fields(settings);
+    match aisdk_assoc(settings, aisdk_lit("credentials")) {
+        Some(v) => {
+            if aisdk_is_object(&v) { credentials_fields = aisdk_object_fields(&v); };
+        },
+        None => { }
+    }
+    let region: Option<Str> = aisdk_string_field(settings, aisdk_lit("region"));
+    match region {
+        Some(_) => { },
+        None => { region = aisdk_string_field(&credentials_fields, aisdk_lit("region")); }
+    }
+    let base_url: Option<Str> = aisdk_string_field(settings, aisdk_lit("baseURL"));
+    match base_url {
+        Some(_) => { },
+        None => { base_url = aisdk_string_field(settings, aisdk_lit("endpoint")); }
+    }
+    let omit: Vec<Str> = aisdk_bedrock_keys();
+    if converse {
+        let ck: Vec<Str> = aisdk_converse_keys();
+        let i: i64 = 0;
+        while i < len(ck) { omit.push(ck[i]); i = i + 1; }
+    };
+    let kept: Vec<JsonTField> = aisdk_omit_fields(settings, &omit);
+    kept = aisdk_bedrock_apply_base(kept, base_url, region);
+    kept = aisdk_bedrock_apply_auth(kept, settings, &credentials_fields, region);
+    return kept;
+}
+
+fn aisdk_bedrock_thinking(model_id: Option<Str>,
+        settings: &Vec<JsonTField>) -> Option<JsonT> {
+    let result: Option<JsonT> = None;
+    match model_id {
+        Some(m) => {
+            if aisdk_contains(m, aisdk_lit("anthropic")) {
+                match aisdk_assoc(settings, aisdk_lit("reasoningConfig")) {
+                    Some(v) => {
+                        if aisdk_is_object(&v) {
+                            let reasoning: Vec<JsonTField> = aisdk_object_fields(&v);
+                            let is_enabled: bool = false;
+                            match aisdk_string_field(&reasoning, aisdk_lit("type")) {
+                                Some(t) => { is_enabled = str_equal(t, aisdk_lit("enabled")); },
+                                None => { is_enabled = false; }
+                            }
+                            if is_enabled {
+                                match aisdk_assoc(&reasoning, aisdk_lit("budgetTokens")) {
+                                    Some(budget) => {
+                                        let fields: Vec<JsonTField> = Vec::new();
+                                        fields.push(JsonTField { key: aisdk_lit("type"),
+                                            value: JsonT::JString(aisdk_lit("enabled")) });
+                                        fields.push(JsonTField { key: aisdk_lit("budgetTokens"),
+                                            value: budget });
+                                        result = Some(JsonT::JObject(fields));
+                                    },
+                                    None => { }
+                                }
+                            };
+                        };
+                    },
+                    None => { }
+                }
+            };
+        },
+        None => { }
+    }
+    return result;
+}
+
+fn aisdk_record_fields(settings: &Vec<JsonTField>, key: Str) -> Vec<JsonTField> {
+    let result: Vec<JsonTField> = Vec::new();
+    match aisdk_assoc(settings, key) {
+        Some(v) => {
+            if aisdk_is_object(&v) { result = aisdk_object_fields(&v); };
+        },
+        None => { }
+    }
+    return result;
+}
+
+fn aisdk_push_opt_field(out: Vec<JsonTField>,
+        entry: Option<JsonTField>) -> Vec<JsonTField> {
+    match entry {
+        Some(e) => { out.push(e); },
+        None => { }
+    }
+    return out;
+}
+
+fn aisdk_betas_of(settings: &Vec<JsonTField>) -> Vec<Str> {
+    let betas: Vec<Str> = Vec::new();
+    match aisdk_assoc(settings, aisdk_lit("anthropicBeta")) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => {
+                    let its: Vec<JsonT> = items;
+                    let i: i64 = 0;
+                    while i < len(its) {
+                        match its[i] {
+                            JsonT::JString(beta) => { betas.push(beta); },
+                            _ => { }
+                        }
+                        i = i + 1;
+                    }
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    return betas;
+}
+
+fn aisdk_beta_entry(additional: &Vec<JsonTField>,
+        betas: &Vec<Str>) -> Option<JsonTField> {
+    if len(betas) == 0 { return None; };
+    let arr: Vec<JsonT> = Vec::new();
+    match aisdk_assoc(additional, aisdk_lit("anthropic_beta")) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => {
+                    let its: Vec<JsonT> = items;
+                    let i: i64 = 0;
+                    while i < len(its) {
+                        arr.push(json_t_clone(&its[i]));
+                        i = i + 1;
+                    }
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    let j: i64 = 0;
+    while j < len(betas) {
+        arr.push(JsonT::JString(betas[j]));
+        j = j + 1;
+    }
+    return Some(JsonTField { key: aisdk_lit("anthropic_beta"),
+        value: JsonT::JArray(arr) });
+}
+
+fn aisdk_adaptive_entry(anthropic: bool, reasoning_type: Option<Str>,
+        display: Option<Str>) -> Option<JsonTField> {
+    let is_adaptive: bool = false;
+    match reasoning_type {
+        Some(t) => { is_adaptive = str_equal(t, aisdk_lit("adaptive")); },
+        None => { }
+    }
+    if !anthropic || !is_adaptive { return None; };
+    let thinking: Vec<JsonTField> = Vec::new();
+    thinking = aisdk_set_field(&thinking, aisdk_lit("type"),
+        JsonT::JString(aisdk_lit("adaptive")));
+    match display {
+        Some(d) => {
+            thinking = aisdk_set_field(&thinking, aisdk_lit("display"),
+                JsonT::JString(d));
+        },
+        None => { }
+    }
+    return Some(JsonTField { key: aisdk_lit("thinking"),
+        value: JsonT::JObject(thinking) });
+}
+
+fn aisdk_effort_entry_anthropic(additional: &Vec<JsonTField>,
+        effort: Str) -> JsonTField {
+    let rec: Vec<JsonTField> = aisdk_record_fields(additional,
+        aisdk_lit("output_config"));
+    return JsonTField { key: aisdk_lit("output_config"),
+        value: JsonT::JObject(aisdk_set_field(&rec, aisdk_lit("effort"),
+            JsonT::JString(effort))) };
+}
+
+fn aisdk_effort_entry_openai(additional: &Vec<JsonTField>, harmony: bool,
+        effort: Str) -> JsonTField {
+    if harmony {
+        return JsonTField { key: aisdk_lit("reasoning_effort"),
+            value: JsonT::JString(effort) };
+    };
+    let rec: Vec<JsonTField> = aisdk_record_fields(additional,
+        aisdk_lit("reasoning"));
+    return JsonTField { key: aisdk_lit("reasoning"),
+        value: JsonT::JObject(aisdk_set_field(&rec, aisdk_lit("effort"),
+            JsonT::JString(effort))) };
+}
+
+fn aisdk_effort_entry_other(reasoning_type: Option<Str>,
+        budget: Option<JsonT>, effort: Str) -> JsonTField {
+    let rc: Vec<JsonTField> = Vec::new();
+    match reasoning_type {
+        Some(t) => {
+            if !str_equal(t, aisdk_lit("adaptive")) {
+                rc = aisdk_set_field(&rc, aisdk_lit("type"), JsonT::JString(t));
+            };
+        },
+        None => { }
+    }
+    match budget {
+        Some(b) => {
+            rc = aisdk_set_field(&rc, aisdk_lit("budgetTokens"), b);
+        },
+        None => { }
+    }
+    rc = aisdk_set_field(&rc, aisdk_lit("maxReasoningEffort"),
+        JsonT::JString(effort));
+    return JsonTField { key: aisdk_lit("reasoningConfig"),
+        value: JsonT::JObject(rc) };
+}
+
+fn aisdk_effort_entry(additional: &Vec<JsonTField>, anthropic: bool,
+        openai: bool, harmony: bool, reasoning_type: Option<Str>,
+        budget: Option<JsonT>, effort: Option<Str>) -> Option<JsonTField> {
+    let result: Option<JsonTField> = None;
+    match effort {
+        Some(e) => {
+            if anthropic {
+                result = Some(aisdk_effort_entry_anthropic(additional, e));
+            } else if openai {
+                result = Some(aisdk_effort_entry_openai(additional, harmony, e));
+            } else {
+                result = Some(aisdk_effort_entry_other(reasoning_type, budget, e));
+            };
+        },
+        None => { }
+    }
+    return result;
+}
+
+fn aisdk_bedrock_body(fields: Vec<JsonTField>,
+        settings: &Vec<JsonTField>) -> Option<JsonT> {
+    let body: Vec<JsonTField> = Vec::new();
+    if len(fields) > 0 {
+        body = aisdk_set_field(&body, aisdk_lit("additionalModelRequestFields"),
+            JsonT::JObject(fields));
+    };
+    match aisdk_string_field(settings, aisdk_lit("serviceTier")) {
+        Some(tier) => {
+            let tier_obj: Vec<JsonTField> = Vec::new();
+            tier_obj = aisdk_set_field(&tier_obj, aisdk_lit("type"),
+                JsonT::JString(tier));
+            body = aisdk_set_field(&body, aisdk_lit("serviceTier"),
+                JsonT::JObject(tier_obj));
+        },
+        None => { }
+    }
+    if len(body) == 0 { return None; };
+    return Some(JsonT::JObject(body));
+}
+
+fn aisdk_bedrock_request(model_id: Option<Str>,
+        settings: &Vec<JsonTField>) -> Option<JsonT> {
+    let additional: Vec<JsonTField> =
+        aisdk_record_fields(settings, aisdk_lit("additionalModelRequestFields"));
+    let reasoning: Vec<JsonTField> =
+        aisdk_record_fields(settings, aisdk_lit("reasoningConfig"));
+    let mid: Str = aisdk_lit("");
+    match model_id {
+        Some(m) => { mid = m; },
+        None => { }
+    }
+    let anthropic: bool = aisdk_contains(mid, aisdk_lit("anthropic"));
+    let openai: bool = aisdk_contains(mid, aisdk_lit("openai."));
+    let harmony: bool = aisdk_contains(mid, aisdk_lit("openai.gpt-oss"));
+    let effort: Option<Str> = aisdk_string_field(&reasoning, aisdk_lit("maxReasoningEffort"));
+    let reasoning_type: Option<Str> = aisdk_string_field(&reasoning, aisdk_lit("type"));
+    let budget: Option<JsonT> = aisdk_assoc(&reasoning, aisdk_lit("budgetTokens"));
+    let display: Option<Str> = aisdk_string_field(&reasoning, aisdk_lit("display"));
+    let betas: Vec<Str> = aisdk_betas_of(settings);
+    let overlay: Vec<JsonTField> = Vec::new();
+    overlay = aisdk_push_opt_field(overlay, aisdk_beta_entry(&additional, &betas));
+    overlay = aisdk_push_opt_field(overlay,
+        aisdk_adaptive_entry(anthropic, reasoning_type, display));
+    overlay = aisdk_push_opt_field(overlay,
+        aisdk_effort_entry(&additional, anthropic, openai, harmony,
+            reasoning_type, budget, effort));
+    let additional_obj: JsonT = JsonT::JObject(aisdk_clone_fields(&additional));
+    let overlay_obj: JsonT = JsonT::JObject(overlay);
+    let merged: Option<JsonT> = aisdk_merge_overlay(
+        Some(additional_obj), Some(overlay_obj));
+    let fields: Vec<JsonTField> = Vec::new();
+    match merged {
+        Some(v) => {
+            if aisdk_is_object(&v) { fields = aisdk_object_fields(&v); };
+        },
+        None => { }
+    }
+    return aisdk_bedrock_body(fields, settings);
+}
+
+fn aisdk_openrouter_keys() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(aisdk_lit("appName"));
+    out.push(aisdk_lit("appUrl"));
+    out.push(aisdk_lit("api_keys"));
+    out.push(aisdk_lit("compatibility"));
+    return out;
+}
+
+fn aisdk_openrouter_request(settings: &Vec<JsonTField>) -> Option<Vec<AisdkHeader>> {
+    let api_keys: Option<Str> = None;
+    match aisdk_assoc(settings, aisdk_lit("api_keys")) {
+        Some(v) => {
+            if aisdk_is_object(&v) {
+                let entries: Vec<JsonTField> = aisdk_object_fields(&v);
+                if len(entries) > 0 {
+                    let entries_obj: JsonT = JsonT::JObject(entries);
+                    api_keys = Some(aisdk_json_to_string(&entries_obj));
+                };
+            };
+        },
+        None => { }
+    }
+    let base: Vec<AisdkHeader> = Vec::new();
+    match aisdk_string_field(settings, aisdk_lit("appName")) {
+        Some(name) => {
+            base.push(AisdkHeader { key: aisdk_lit("X-OpenRouter-Title"), value: name });
+        },
+        None => { }
+    }
+    match aisdk_string_field(settings, aisdk_lit("appUrl")) {
+        Some(url) => {
+            base.push(AisdkHeader { key: aisdk_lit("HTTP-Referer"), value: url });
+        },
+        None => { }
+    }
+    match api_keys {
+        Some(keys) => {
+            base.push(AisdkHeader { key: aisdk_lit("X-Provider-API-Keys"), value: keys });
+        },
+        None => { }
+    }
+    let result: Option<Vec<AisdkHeader>> = None;
+    match aisdk_merge_headers(Some(base), aisdk_headers_of_settings(settings)) {
+        Some(headers) => {
+            if len(headers) > 0 { result = Some(headers); };
+        },
+        None => { }
+    }
+    return result;
+}
+
+fn aisdk_options_settings(replacement: Str, model_id: Option<Str>,
+        settings: &Vec<JsonTField>, converse: bool) -> Vec<JsonTField> {
+    let omit: Vec<Str> = Vec::new();
+    omit.push(aisdk_lit("headers"));
+    omit.push(aisdk_lit("extraBody"));
+    omit.push(aisdk_lit("useCompletionUrls"));
+    let ork: Vec<Str> = aisdk_openrouter_keys();
+    let i: i64 = 0;
+    while i < len(ork) { omit.push(ork[i]); i = i + 1; }
+    let kept: Vec<JsonTField> = aisdk_omit_fields(settings, &omit);
+    let thinking: Option<JsonT> = None;
+    if converse { thinking = aisdk_bedrock_thinking(model_id, settings); };
+    let translated: Vec<JsonTField> = kept;
+    if aisdk_starts_with(replacement,
+            aisdk_lit("@opencode/ai/providers/amazon-bedrock")) {
+        translated = aisdk_bedrock_settings(&kept, converse);
+    };
+    match thinking {
+        Some(t) => {
+            translated = aisdk_set_field(&translated, aisdk_lit("thinking"), t);
+        },
+        None => { }
+    }
+    return translated;
+}
+
+fn aisdk_overlay_of(settings: Vec<JsonTField>,
+        headers: Option<Vec<AisdkHeader>>,
+        body: Option<JsonT>) -> AisdkOverlay {
+    let flat_headers: Vec<AisdkHeader> = Vec::new();
+    let has_headers: bool = false;
+    match headers {
+        Some(h) => { flat_headers = h; has_headers = true; },
+        None => { }
+    }
+    let flat_body: JsonT = JsonT::JNull;
+    let has_body: bool = false;
+    match body {
+        Some(b) => { flat_body = b; has_body = true; },
+        None => { }
+    }
+    return AisdkOverlay {
+        overlay_settings: settings,
+        overlay_headers: flat_headers,
+        has_overlay_headers: has_headers,
+        overlay_body: flat_body,
+        has_overlay_body: has_body,
+    };
+}
+
+fn aisdk_options(replacement: Str, model_id: Option<Str>,
+        settings: &Vec<JsonTField>) -> AisdkOverlay {
+    let has_model: bool = false;
+    match model_id {
+        Some(_) => { has_model = true; },
+        None => { }
+    }
+    let converse: bool = str_equal(replacement,
+        aisdk_lit("@opencode/ai/providers/amazon-bedrock")) && has_model;
+    let translated: Vec<JsonTField> =
+        aisdk_options_settings(replacement, model_id, settings, converse);
+    let headers: Option<Vec<AisdkHeader>> = aisdk_headers_of_settings(settings);
+    let body: Option<JsonT> = aisdk_assoc(settings, aisdk_lit("extraBody"));
+    if converse {
+        match aisdk_bedrock_request(model_id, settings) {
+            Some(b) => { body = Some(b); },
+            None => { }
+        }
+    };
+    if str_equal(replacement, aisdk_lit("@opencode/ai/providers/openrouter")) {
+        match aisdk_openrouter_request(settings) {
+            Some(h) => { headers = Some(h); },
+            None => { }
+        }
+    };
+    return aisdk_overlay_of(translated, headers, body);
+}
+
+// --- rewrite ---
+
+fn aisdk_variant_settings(variant: AisdkVariant,
+        overlay: AisdkOverlay) -> JsonT {
+    if variant.has_settings {
+        return JsonT::JObject(overlay.overlay_settings);
+    };
+    return JsonT::JNull;
+}
+
+fn aisdk_flat_headers(headers: Option<Vec<AisdkHeader>>) -> Vec<AisdkHeader> {
+    let result: Vec<AisdkHeader> = Vec::new();
+    match headers {
+        Some(h) => { result = h; },
+        None => { }
+    }
+    return result;
+}
+
+fn aisdk_has_opt_headers(headers: Option<Vec<AisdkHeader>>) -> bool {
+    let result: bool = false;
+    match headers {
+        Some(_) => { result = true; },
+        None => { result = false; }
+    }
+    return result;
+}
+
+fn aisdk_flat_json(value: Option<JsonT>) -> JsonT {
+    let result: JsonT = JsonT::JNull;
+    match value {
+        Some(v) => { result = v; },
+        None => { }
+    }
+    return result;
+}
+
+fn aisdk_has_opt_json(value: Option<JsonT>) -> bool {
+    let result: bool = false;
+    match value {
+        Some(_) => { result = true; },
+        None => { result = false; }
+    }
+    return result;
+}
+
+fn aisdk_rewrite_variant(variant: AisdkVariant, replacement: Str,
+        model_id: Option<Str>) -> AisdkVariant {
+    let id: Str = variant.id;
+    let has_settings: bool = variant.has_settings;
+    let v_settings: Vec<JsonTField> = aisdk_decode_settings(&variant.settings);
+    let overlay: AisdkOverlay = aisdk_options(replacement, model_id, &v_settings);
+    let new_settings: JsonT = aisdk_variant_settings(variant, overlay);
+    let headers: Option<Vec<AisdkHeader>> = aisdk_merge_headers(
+        aisdk_opt_headers(overlay.overlay_headers, overlay.has_overlay_headers),
+        aisdk_opt_headers(variant.headers, variant.has_headers));
+    let body: Option<JsonT> = aisdk_merge_overlay(
+        aisdk_opt_json(overlay.overlay_body, overlay.has_overlay_body),
+        aisdk_opt_json(variant.body, variant.has_body));
+    return AisdkVariant {
+        id: id,
+        settings: new_settings,
+        has_settings: has_settings,
+        headers: aisdk_flat_headers(headers),
+        has_headers: aisdk_has_opt_headers(headers),
+        body: aisdk_flat_json(body),
+        has_body: aisdk_has_opt_json(body),
+    };
+}
+
+fn aisdk_push_json(list: &Vec<JsonT>, value: JsonT) {
+    list.push(value);
+}
+
+fn aisdk_push_bool(list: &Vec<bool>, value: bool) {
+    list.push(value);
+}
+
+fn aisdk_push_headers_vec(list: &Vec<Vec<AisdkHeader>>,
+        value: Vec<AisdkHeader>) {
+    list.push(value);
+}
+
+fn aisdk_push_str(list: &Vec<Str>, value: Str) {
+    list.push(value);
+}
+
+fn aisdk_variants_empty() -> AisdkVariants {
+    return AisdkVariants {
+        ids: Vec::new(),
+        settings: Vec::new(),
+        has_settings: Vec::new(),
+        headers: Vec::new(),
+        has_headers: Vec::new(),
+        body: Vec::new(),
+        has_body: Vec::new(),
+    };
+}
+
+fn aisdk_variants_push(out: AisdkVariants,
+        variant: AisdkVariant) -> AisdkVariants {
+    aisdk_push_str(&out.ids, variant.id);
+    aisdk_push_json(&out.settings, variant.settings);
+    aisdk_push_bool(&out.has_settings, variant.has_settings);
+    aisdk_push_headers_vec(&out.headers, variant.headers);
+    aisdk_push_bool(&out.has_headers, variant.has_headers);
+    aisdk_push_json(&out.body, variant.body);
+    aisdk_push_bool(&out.has_body, variant.has_body);
+    return out;
+}
+
+fn aisdk_variant_at(variants: &AisdkVariants, index: i64) -> AisdkVariant {
+    return AisdkVariant {
+        id: variants.ids[index],
+        settings: variants.settings[index],
+        has_settings: variants.has_settings[index],
+        headers: variants.headers[index],
+        has_headers: variants.has_headers[index],
+        body: variants.body[index],
+        has_body: variants.has_body[index],
+    };
+}
+
+fn aisdk_rewrite_variant_list(list: AisdkVariants, replacement: Str,
+        model_id: Option<Str>) -> AisdkVariants {
+    let out: AisdkVariants = aisdk_variants_empty();
+    let i: i64 = 0;
+    while i < len(list.ids) {
+        out = aisdk_variants_push(out,
+            aisdk_rewrite_variant(aisdk_variant_at(&list, i), replacement,
+                model_id));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aisdk_rewrite_variants(list: AisdkVariants, has_variants: bool,
+        replacement: Str, model_id: Option<Str>) -> AisdkVariants {
+    if !has_variants { return list; };
+    return aisdk_rewrite_variant_list(list, replacement, model_id);
+}
+
+fn aisdk_rewrite_identity(replacement: Str, specifier: Str,
+        input: AisdkRewriteInput) -> Option<Str> {
+    let identity: Option<Str> = None;
+    if str_equal(replacement,
+            aisdk_lit("@opencode/ai/providers/openai-compatible"))
+        && !aisdk_mem_strs(&input.builtins, specifier) {
+        match input.context.canonical {
+            Some(c) => { identity = Some(c); },
+            None => { identity = Some(input.context.provider_id); }
+        }
+    };
+    return identity;
+}
+
+fn aisdk_rewrite_settings(has_settings: bool,
+        overlay_settings: Vec<JsonTField>,
+        identity: Option<Str>) -> JsonT {
+    if !has_settings { return JsonT::JNull; };
+    let fields: Vec<JsonTField> = overlay_settings;
+    match identity {
+        Some(provider) => {
+            fields = aisdk_set_field(&fields, aisdk_lit("provider"),
+                JsonT::JString(provider));
+        },
+        None => { }
+    }
+    return JsonT::JObject(fields);
+}
+
+fn aisdk_make_target(package: Str, has_package: bool, settings: JsonT,
+        has_settings: bool, headers: Vec<AisdkHeader>, has_headers: bool,
+        body: JsonT, has_body: bool, variants: AisdkVariants,
+        has_variants: bool) -> AisdkTarget {
+    return AisdkTarget {
+        package: package,
+        has_package: has_package,
+        settings: settings,
+        has_settings: has_settings,
+        headers: headers,
+        has_headers: has_headers,
+        body: body,
+        has_body: has_body,
+        variants: variants,
+        has_variants: has_variants,
+    };
+}
+
+fn aisdk_rewrite_apply(target: &AisdkTarget, input: AisdkRewriteInput,
+        specifier: Str, replacement: Str,
+        settings: &Vec<JsonTField>) -> AisdkTarget {
+    let translated: AisdkOverlay = aisdk_options(replacement,
+        input.context.model_id, settings);
+    let identity: Option<Str> = aisdk_rewrite_identity(replacement, specifier,
+        input);
+    let has_package: bool = target.has_package
+        || !str_equal(replacement, specifier);
+    let package: Str = target.package;
+    if has_package { package = replacement; };
+    let new_settings: JsonT = aisdk_rewrite_settings(target.has_settings,
+        translated.overlay_settings, identity);
+    let headers: Option<Vec<AisdkHeader>> = aisdk_merge_headers(
+        aisdk_opt_headers(translated.overlay_headers,
+            translated.has_overlay_headers),
+        aisdk_opt_headers(target.headers, target.has_headers));
+    let body: Option<JsonT> = aisdk_merge_overlay(
+        aisdk_opt_json(translated.overlay_body, translated.has_overlay_body),
+        aisdk_opt_json(target.body, target.has_body));
+    let variants: AisdkVariants = aisdk_rewrite_variants(target.variants,
+        target.has_variants, replacement, input.context.model_id);
+    return aisdk_make_target(package, has_package, new_settings,
+        target.has_settings, aisdk_flat_headers(headers),
+        aisdk_has_opt_headers(headers), aisdk_flat_json(body),
+        aisdk_has_opt_json(body), variants, target.has_variants);
+}
+
+fn aisdk_rewrite_replacement(target: &AisdkTarget, input: AisdkRewriteInput,
+        specifier: Str) -> Option<Str> {
+    let settings: Vec<JsonTField> = aisdk_decode_settings(&target.settings);
+    let resolve_settings: JsonT = JsonT::JObject(aisdk_clone_fields(&settings));
+    return aisdk_resolve(specifier, input, Some(resolve_settings));
+}
+
+fn aisdk_clone_target(target: &AisdkTarget) -> AisdkTarget {
+    return aisdk_make_target(target.package, target.has_package,
+        target.settings, target.has_settings, target.headers,
+        target.has_headers, target.body, target.has_body, target.variants,
+        target.has_variants);
+}
+
+fn aisdk_rewrite_some(target: &AisdkTarget, input: AisdkRewriteInput,
+        specifier: Str) -> AisdkTarget {
+    let replacement: Option<Str> = aisdk_rewrite_replacement(target, input,
+        specifier);
+    let result: AisdkTarget = aisdk_clone_target(target);
+    match replacement {
+        None => { },
+        Some(repl) => {
+            let settings: Vec<JsonTField> =
+                aisdk_decode_settings(&target.settings);
+            result = aisdk_rewrite_apply(target, input, specifier, repl,
+                &settings);
+        }
+    }
+    return result;
+}
+
+fn aisdk_rewrite(target: &AisdkTarget,
+        input: AisdkRewriteInput) -> AisdkTarget {
+    let specifier: Option<Str> = input.specifier;
+    let result: AisdkTarget = aisdk_clone_target(target);
+    match specifier {
+        None => { },
+        Some(spec) => {
+            result = aisdk_rewrite_some(target, input, spec);
+        }
+    }
+    return result;
+}
+
+// --- native_options / sdk_settings ---
+
+fn aisdk_option_table_0() -> Vec<AisdkOptionMapping> {
+    let out: Vec<AisdkOptionMapping> = Vec::new();
+    out.push(AisdkOptionMapping { key: aisdk_lit("reasoningEffort"), kind: 0, rename: aisdk_lit("reasoningEffort") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("reasoningSummary"), kind: 0, rename: aisdk_lit("reasoningSummary") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("textVerbosity"), kind: 0, rename: aisdk_lit("textVerbosity") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("parallelToolCalls"), kind: 0, rename: aisdk_lit("parallelToolCalls") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("promptCacheKey"), kind: 0, rename: aisdk_lit("promptCacheKey") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("promptCacheRetention"), kind: 0, rename: aisdk_lit("promptCacheRetention") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("safetyIdentifier"), kind: 0, rename: aisdk_lit("safetyIdentifier") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("maxToolCalls"), kind: 0, rename: aisdk_lit("maxToolCalls") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("topLogprobs"), kind: 0, rename: aisdk_lit("topLogprobs") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("previousResponseId"), kind: 0, rename: aisdk_lit("previousResponseId") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("maxCompletionTokens"), kind: 0, rename: aisdk_lit("maxCompletionTokens") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("logprobs"), kind: 2, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("logitBias"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("systemMessageMode"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("forceReasoning"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("effort"), kind: 0, rename: aisdk_lit("effort") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("cacheControl"), kind: 0, rename: aisdk_lit("cacheControl") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("contextManagement"), kind: 0, rename: aisdk_lit("contextManagement") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("disableParallelToolUse"), kind: 1, rename: aisdk_lit("") });
+    return out;
+}
+
+fn aisdk_option_table_1() -> Vec<AisdkOptionMapping> {
+    let out: Vec<AisdkOptionMapping> = Vec::new();
+    out.push(AisdkOptionMapping { key: aisdk_lit("sendReasoning"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("structuredOutputMode"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("toolStreaming"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("thinkingConfig"), kind: 2, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("threshold"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("retrievalConfig"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("safePrompt"), kind: 0, rename: aisdk_lit("safePrompt") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("documentImageLimit"), kind: 0, rename: aisdk_lit("documentImageLimit") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("documentPageLimit"), kind: 0, rename: aisdk_lit("documentPageLimit") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("reasoningFormat"), kind: 1, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("enableThinking"), kind: 0, rename: aisdk_lit("enableThinking") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("thinkingBudget"), kind: 0, rename: aisdk_lit("thinkingBudget") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("searchParameters"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("extraBody"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("includeUsage"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("name"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("strictJsonSchema"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("structuredOutputs"), kind: 3, rename: aisdk_lit("") });
+    out.push(AisdkOptionMapping { key: aisdk_lit("supportsStructuredOutputs"), kind: 3, rename: aisdk_lit("") });
+    return out;
+}
+
+fn aisdk_option_table() -> Vec<AisdkOptionMapping> {
+    let out: Vec<AisdkOptionMapping> = aisdk_option_table_0();
+    let rest: Vec<AisdkOptionMapping> = aisdk_option_table_1();
+    let i: i64 = 0;
+    while i < len(rest) { out.push(rest[i]); i = i + 1; }
+    return out;
+}
+fn aisdk_sdk_settings() -> Vec<Str> {
+    let table: Vec<AisdkOptionMapping> = aisdk_option_table();
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(table) {
+        if table[i].kind == 3 { out.push(table[i].key); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aisdk_mapping_of(key: Str) -> Option<AisdkOptionMapping> {
+    let table: Vec<AisdkOptionMapping> = aisdk_option_table();
+    let result: Option<AisdkOptionMapping> = None;
+    let i: i64 = 0;
+    let done: bool = false;
+    while i < len(table) && !done {
+        if str_equal(table[i].key, key) {
+            result = Some(table[i]);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return result;
+}
+
+// Map/Wire closures, dispatched by key.
+fn aisdk_map_logprobs(value: &JsonT) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    match value {
+        JsonT::JNumber(_) => {
+            out = aisdk_push_opt_field(out, Some(JsonTField {
+                key: aisdk_lit("topLogprobs"), value: json_t_clone(value) }));
+        },
+        _ => { }
+    }
+    return out;
+}
+
+fn aisdk_map_disable_parallel(value: &JsonT) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    match value {
+        JsonT::JBool(b) => {
+            out = aisdk_push_opt_field(out, Some(JsonTField {
+                key: aisdk_lit("parallelToolCalls"),
+                value: JsonT::JBool(!b) }));
+        },
+        _ => { }
+    }
+    return out;
+}
+
+fn aisdk_map_thinking_level(fields: &Vec<JsonTField>) -> Option<JsonTField> {
+    let result: Option<JsonTField> = None;
+    match aisdk_assoc(fields, aisdk_lit("thinkingLevel")) {
+        Some(level) => {
+            result = Some(JsonTField { key: aisdk_lit("thinkingLevel"),
+                value: level });
+        },
+        None => { }
+    }
+    return result;
+}
+
+fn aisdk_map_thinking_summaries(fields: &Vec<JsonTField>) -> Option<JsonTField> {
+    let result: Option<JsonTField> = None;
+    match aisdk_assoc(fields, aisdk_lit("includeThoughts")) {
+        Some(v) => {
+            match v {
+                JsonT::JBool(included) => {
+                    let word: Str = aisdk_lit("none");
+                    if included { word = aisdk_lit("auto"); };
+                    result = Some(JsonTField {
+                        key: aisdk_lit("thinkingSummaries"),
+                        value: JsonT::JString(word) });
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    return result;
+}
+
+fn aisdk_map_thinking_config(value: &JsonT) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    out = aisdk_push_opt_field(out, Some(JsonTField {
+        key: aisdk_lit("thinkingConfig"), value: json_t_clone(value) }));
+    if aisdk_is_object(value) {
+        let fields: Vec<JsonTField> = aisdk_object_fields(value);
+        out = aisdk_push_opt_field(out, aisdk_map_thinking_level(&fields));
+        out = aisdk_push_opt_field(out, aisdk_map_thinking_summaries(&fields));
+    };
+    return out;
+}
+
+fn aisdk_map_reasoning_format(value: &JsonT) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    match value {
+        JsonT::JString(v) => {
+            if str_equal(v, aisdk_lit("parsed")) {
+                out = aisdk_push_opt_field(out, Some(JsonTField {
+                    key: aisdk_lit("includeReasoning"),
+                    value: JsonT::JBool(true) }));
+            } else if str_equal(v, aisdk_lit("hidden")) {
+                out = aisdk_push_opt_field(out, Some(JsonTField {
+                    key: aisdk_lit("includeReasoning"),
+                    value: JsonT::JBool(false) }));
+            };
+        },
+        _ => { }
+    }
+    return out;
+}
+
+fn aisdk_option_map(key: Str, value: &JsonT) -> Vec<JsonTField> {
+    if str_equal(key, aisdk_lit("logprobs")) {
+        return aisdk_map_logprobs(value);
+    };
+    if str_equal(key, aisdk_lit("disableParallelToolUse")) {
+        return aisdk_map_disable_parallel(value);
+    };
+    if str_equal(key, aisdk_lit("thinkingConfig")) {
+        return aisdk_map_thinking_config(value);
+    };
+    if str_equal(key, aisdk_lit("reasoningFormat")) {
+        return aisdk_map_reasoning_format(value);
+    };
+    let out: Vec<JsonTField> = Vec::new();
+    return out;
+}
+
+fn aisdk_typed_options(entry: JsonTField, typed: &Vec<Str>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    match aisdk_mapping_of(entry.key) {
+        None => { },
+        Some(mapping) => {
+            if mapping.kind == 0 {
+                if aisdk_mem_strs(typed, mapping.rename) {
+                    out.push(JsonTField { key: mapping.rename,
+                        value: json_t_clone(&entry.value) });
+                };
+            } else if mapping.kind == 1 || mapping.kind == 2 {
+                let mapped: Vec<JsonTField> = aisdk_option_map(entry.key, &entry.value);
+                let i: i64 = 0;
+                while i < len(mapped) {
+                    if aisdk_mem_strs(typed, mapped[i].key) {
+                        out.push(JsonTField { key: mapped[i].key,
+                            value: json_t_clone(&mapped[i].value) });
+                    };
+                    i = i + 1;
+                }
+            };
+        }
+    }
+    return out;
+}
+
+fn aisdk_native_options(native: &Vec<JsonTField>, typed: &Vec<Str>) -> Vec<JsonTField> {
+    let as_written: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(native) {
+        let entry: JsonTField = native[i];
+        let keep: bool = false;
+        match aisdk_mapping_of(entry.key) {
+            None => { keep = true; },
+            Some(mapping) => {
+                if mapping.kind == 2 {
+                    keep = len(aisdk_typed_options(entry, typed)) == 0;
+                };
+            }
+        }
+        if keep {
+            as_written.push(JsonTField { key: entry.key,
+                value: json_t_clone(&entry.value) });
+        };
+        i = i + 1;
+    }
+    let combined: Vec<JsonTField> = Vec::new();
+    let pass: i64 = 0;
+    while pass < 2 {
+        let j: i64 = 0;
+        while j < len(native) {
+            let entry: JsonTField = native[j];
+            let direct: bool = false;
+            match aisdk_mapping_of(entry.key) {
+                Some(mapping) => { direct = mapping.kind == 0; },
+                None => { direct = false; }
+            }
+            if (pass == 0 && !direct) || (pass == 1 && direct) {
+                let mapped: Vec<JsonTField> = aisdk_typed_options(entry, typed);
+                let k: i64 = 0;
+                while k < len(mapped) {
+                    combined.push(mapped[k]);
+                    k = k + 1;
+                }
+            };
+            j = j + 1;
+        }
+        pass = pass + 1;
+    }
+    let m: i64 = 0;
+    while m < len(as_written) {
+        combined.push(as_written[m]);
+        m = m + 1;
+    }
+    return aisdk_dedupe(&combined);
+}

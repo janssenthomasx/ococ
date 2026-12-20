@@ -1,0 +1,4 @@
+name = "aisdk_native"
+deps = ["str_util", "json"]
+entry = "src/aisdk_native.sla"
+oracle = "tests/aisdk_native_oracle.ml"

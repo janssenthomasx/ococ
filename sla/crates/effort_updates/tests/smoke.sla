@@ -1,0 +1,7 @@
+@import "../src/effort_updates.sla";
+
+fn main() -> i64 {
+    let r: EuRequest = eu_request(eu_s("claude-opus-5"), EuProtocol::AnthropicMessages, Vec::new());
+    if eu_supports(&r) { return 0; };
+    return 1;
+}

@@ -1,0 +1,1054 @@
+// Differential harness for aisdk_native. Mirrors
+// aisdk_native_oracle.ml case for case; both drive the whole
+// module surface and print canonical lines.
+@import "../src/aisdk_native.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+fn out(line: Str) { str_println(line); }
+fn cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn bool_str(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+fn opt_str(o: Option<Str>) -> Str {
+    let result: Str = lit("none");
+    match o {
+        Some(s) => { result = cat(lit("some:"), s); },
+        None => { result = lit("none"); }
+    }
+    return result;
+}
+fn parse(text: string) -> JsonT {
+    let result: JsonT = JsonT::JNull;
+    match jsonm_parse(lit(text)) {
+        Some(v) => { result = v; },
+        None => { result = JsonT::JNull; }
+    }
+    return result;
+}
+fn json_str(v: &JsonT) -> Str { return aisdk_json_to_string(v); }
+fn opt_json(o: Option<JsonT>) -> Str {
+    let result: Str = lit("none");
+    match o {
+        Some(v) => { result = cat(lit("some:"), json_str(&v)); },
+        None => { result = lit("none"); }
+    }
+    return result;
+}
+fn headers_str(headers: Vec<AisdkHeader>) -> Str {
+    let result: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(headers) {
+        if i > 0 { result = cat(result, lit(";")); };
+        result = cat(result, headers[i].key);
+        result = cat(result, lit("="));
+        result = cat(result, headers[i].value);
+        i = i + 1;
+    }
+    return cat(result, lit("]"));
+}
+fn opt_headers(o: Option<Vec<AisdkHeader>>) -> Str {
+    let result: Str = lit("none");
+    match o {
+        Some(h) => { result = cat(lit("some:"), headers_str(h)); },
+        None => { result = lit("none"); }
+    }
+    return result;
+}
+fn fields_str(fields: Vec<JsonTField>) -> Str {
+    let obj: JsonT = JsonT::JObject(aisdk_clone_fields(&fields));
+    return json_str(&obj);
+}
+fn strs_str(list: Vec<Str>) -> Str {
+    let result: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(list) {
+        if i > 0 { result = cat(result, lit(",")); };
+        result = cat(result, list[i]);
+        i = i + 1;
+    }
+    return cat(result, lit("]"));
+}
+fn pairs_str(table: Vec<AisdkPair>) -> Str {
+    let result: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(table) {
+        if i > 0 { result = cat(result, lit(";")); };
+        result = cat(result, table[i].key);
+        result = cat(result, lit("->"));
+        result = cat(result, table[i].value);
+        i = i + 1;
+    }
+    return cat(result, lit("]"));
+}
+// spec converters: absent field = None
+fn spec_opt_str(spec: &JsonT, key: string) -> Option<Str> {
+    let result: Option<Str> = None;
+    match json_find(lit(key), spec) {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { result = Some(s); },
+                _ => { result = None; }
+            }
+        },
+        None => { result = None; }
+    }
+    return result;
+}
+fn spec_opt_json(spec: &JsonT, key: string) -> Option<JsonT> {
+    return json_find(lit(key), spec);
+}
+fn headers_of_json(v: &JsonT) -> Vec<AisdkHeader> {
+    let result: Vec<AisdkHeader> = Vec::new();
+    if aisdk_is_object(v) {
+        let fields: Vec<JsonTField> = aisdk_object_fields(v);
+        let i: i64 = 0;
+        while i < len(fields) {
+            match fields[i].value {
+                JsonT::JString(s) => {
+                    result.push(AisdkHeader { key: fields[i].key, value: s });
+                },
+                _ => { }
+            }
+            i = i + 1;
+        }
+    };
+    return result;
+}
+fn spec_opt_headers(spec: &JsonT, key: string) -> Option<Vec<AisdkHeader>> {
+    let result: Option<Vec<AisdkHeader>> = None;
+    match json_find(lit(key), spec) {
+        Some(v) => { result = Some(headers_of_json(&v)); },
+        None => { result = None; }
+    }
+    return result;
+}
+fn spec_context(spec: &JsonT) -> AisdkContext {
+    let provider: Str = lit("");
+    match spec_opt_str(spec, "provider_id") {
+        Some(p) => { provider = p; },
+        None => { }
+    }
+    let shape: Option<i64> = None;
+    match spec_opt_str(spec, "shape") {
+        Some(s) => {
+            if str_equal(s, lit("completions")) { shape = Some(1); } else { shape = Some(0); };
+        },
+        None => { }
+    }
+    return AisdkContext {
+        provider_id: provider,
+        canonical: spec_opt_str(spec, "canonical"),
+        model_id: spec_opt_str(spec, "model_id"),
+        shape: shape,
+    };
+}
+fn spec_variant(spec: &JsonT) -> AisdkVariant {
+    let id: Str = lit("");
+    match spec_opt_str(spec, "id") {
+        Some(v) => { id = v; },
+        None => { }
+    }
+    let settings: Option<JsonT> = spec_opt_json(spec, "settings");
+    let headers: Option<Vec<AisdkHeader>> = spec_opt_headers(spec, "headers");
+    let body: Option<JsonT> = spec_opt_json(spec, "body");
+    return AisdkVariant {
+        id: id,
+        settings: aisdk_flat_json(settings),
+        has_settings: aisdk_has_opt_json(settings),
+        headers: aisdk_flat_headers(headers),
+        has_headers: aisdk_has_opt_headers(headers),
+        body: aisdk_flat_json(body),
+        has_body: aisdk_has_opt_json(body),
+    };
+}
+fn spec_target(spec: &JsonT) -> AisdkTarget {
+    let variants: AisdkVariants = aisdk_variants_empty();
+    let has_variants: bool = false;
+    match json_find(lit("variants"), spec) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => {
+                    let its: Vec<JsonT> = items;
+                    let outv: AisdkVariants = aisdk_variants_empty();
+                    let i: i64 = 0;
+                    while i < len(its) {
+                        outv = aisdk_variants_push(outv, spec_variant(&its[i]));
+                        i = i + 1;
+                    }
+                    variants = outv;
+                    has_variants = true;
+                },
+                _ => { has_variants = false; }
+            }
+        },
+        None => { }
+    }
+    let package: Option<Str> = spec_opt_str(spec, "package");
+    let settings: Option<JsonT> = spec_opt_json(spec, "settings");
+    let headers: Option<Vec<AisdkHeader>> = spec_opt_headers(spec, "headers");
+    let body: Option<JsonT> = spec_opt_json(spec, "body");
+    let flat_package: Str = lit("");
+    let has_package: bool = false;
+    match package {
+        Some(v) => { flat_package = v; has_package = true; },
+        None => { }
+    }
+    return aisdk_make_target(flat_package, has_package,
+        aisdk_flat_json(settings), aisdk_has_opt_json(settings),
+        aisdk_flat_headers(headers), aisdk_has_opt_headers(headers),
+        aisdk_flat_json(body), aisdk_has_opt_json(body),
+        variants, has_variants);
+}
+fn variant_str(v: AisdkVariant) -> Str {
+    let result: Str = v.id;
+    result = cat(result, lit("|settings="));
+    result = cat(result, opt_json(aisdk_opt_json(v.settings, v.has_settings)));
+    result = cat(result, lit("|headers="));
+    result = cat(result, opt_headers(aisdk_opt_headers(v.headers, v.has_headers)));
+    result = cat(result, lit("|body="));
+    result = cat(result, opt_json(aisdk_opt_json(v.body, v.has_body)));
+    return result;
+}
+fn target_str(t: AisdkTarget) -> Str {
+    let result: Str = cat(lit("package="),
+        opt_str(aisdk_opt_str(t.package, t.has_package)));
+    result = cat(result, lit(" settings="));
+    result = cat(result, opt_json(aisdk_opt_json(t.settings, t.has_settings)));
+    result = cat(result, lit(" headers="));
+    result = cat(result, opt_headers(aisdk_opt_headers(t.headers, t.has_headers)));
+    result = cat(result, lit(" body="));
+    result = cat(result, opt_json(aisdk_opt_json(t.body, t.has_body)));
+    result = cat(result, lit(" variants="));
+    if t.has_variants {
+        let variants: AisdkVariants = t.variants;
+        result = cat(result, lit("some:["));
+        let i: i64 = 0;
+        while i < len(variants.ids) {
+            if i > 0 { result = cat(result, lit(";")); };
+            result = cat(result, variant_str(aisdk_variant_at(&variants, i)));
+            i = i + 1;
+        }
+        result = cat(result, lit("]"));
+    } else {
+        result = cat(result, lit("none"));
+    };
+    return result;
+}
+fn opt_json_text(text: string, present: bool) -> Option<JsonT> {
+    if present { return Some(parse(text)); };
+    return None;
+}
+fn opt_headers_text(text: string, present: bool) -> Option<Vec<AisdkHeader>> {
+    if present {
+        let v: JsonT = parse(text);
+        return Some(headers_of_json(&v));
+    };
+    return None;
+}
+fn strs_of_json(text: string) -> Vec<Str> {
+    let result: Vec<Str> = Vec::new();
+    let v: JsonT = parse(text);
+    match v {
+        JsonT::JArray(items) => {
+            let its: Vec<JsonT> = items;
+            let i: i64 = 0;
+            while i < len(its) {
+                match its[i] {
+                    JsonT::JString(s) => { result.push(s); },
+                    _ => { }
+                }
+                i = i + 1;
+            }
+        },
+        _ => { }
+    }
+    return result;
+}
+fn parse_str(text: Str) -> JsonT {
+    let result: JsonT = JsonT::JNull;
+    match jsonm_parse(text) {
+        Some(v) => { result = v; },
+        None => { result = JsonT::JNull; }
+    }
+    return result;
+}
+fn dup_inner() -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = aisdk_push_opt_field(fields, Some(JsonTField { key: lit("x"), value: JsonT::JNumber(lit("1")) }));
+    fields = aisdk_push_opt_field(fields, Some(JsonTField { key: lit("x"), value: JsonT::JNumber(lit("2")) }));
+    fields = aisdk_push_opt_field(fields, Some(JsonTField { key: lit("y"), value: JsonT::JNumber(lit("3")) }));
+    return fields;
+}
+fn dup_headers() -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = aisdk_push_opt_field(fields, Some(JsonTField { key: lit("A"), value: JsonT::JString(lit("1")) }));
+    fields = aisdk_push_opt_field(fields, Some(JsonTField { key: lit("A"), value: JsonT::JString(lit("2")) }));
+    return fields;
+}
+
+fn decode_of(text: string) -> Vec<JsonTField> {
+    let v: JsonT = parse(text);
+    return aisdk_decode_settings(&v);
+}
+fn decode_value(v: JsonT) -> Vec<JsonTField> { return aisdk_decode_settings(&v); }
+fn fields_of_text(text: string) -> Vec<JsonTField> {
+    let v: JsonT = parse(text);
+    return aisdk_fields_of(&v);
+}
+fn fields_of_value(v: JsonT) -> Vec<JsonTField> { return aisdk_fields_of(&v); }
+fn headers_of_settings_of(text: string) -> Option<Vec<AisdkHeader>> {
+    let fields: Vec<JsonTField> = decode_of(text);
+    return aisdk_headers_of_settings(&fields);
+}
+fn bedrock_settings_of(text: string, converse: bool) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = decode_of(text);
+    return aisdk_bedrock_settings(&fields, converse);
+}
+fn thinking_of(model: Option<Str>, text: string) -> Option<JsonT> {
+    let fields: Vec<JsonTField> = decode_of(text);
+    return aisdk_bedrock_thinking(model, &fields);
+}
+fn bedrock_request_of(model: Option<Str>, text: string) -> Option<JsonT> {
+    let fields: Vec<JsonTField> = decode_of(text);
+    return aisdk_bedrock_request(model, &fields);
+}
+fn openrouter_of(text: string) -> Option<Vec<AisdkHeader>> {
+    let fields: Vec<JsonTField> = decode_of(text);
+    return aisdk_openrouter_request(&fields);
+}
+fn options_of(replacement: Str, model: Option<Str>, text: string) -> AisdkOverlay {
+    let fields: Vec<JsonTField> = decode_of(text);
+    return aisdk_options(replacement, model, &fields);
+}
+fn context_of(text: string) -> AisdkContext {
+    let v: JsonT = parse(text);
+    return spec_context(&v);
+}
+fn context_of_str(text: Str) -> AisdkContext {
+    let v: JsonT = parse_str(text);
+    return spec_context(&v);
+}
+fn target_of(text: string) -> AisdkTarget {
+    let v: JsonT = parse(text);
+    return spec_target(&v);
+}
+fn resolve_input(context: AisdkContext, specifier: Option<Str>,
+        builtins_text: string) -> AisdkRewriteInput {
+    return AisdkRewriteInput {
+        context: context,
+        specifier: specifier,
+        builtins: strs_of_json(builtins_text),
+    };
+}
+fn native_options_of(text: string, typed_text: string) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = fields_of_text(text);
+    let typed: Vec<Str> = strs_of_json(typed_text);
+    return aisdk_native_options(&fields, &typed);
+}
+fn native_options_dup_of(fields: &Vec<JsonTField>, typed_text: string) -> Vec<JsonTField> {
+    let typed: Vec<Str> = strs_of_json(typed_text);
+    return aisdk_native_options(fields, &typed);
+}
+fn omit_of(fields: &Vec<JsonTField>, keys_text: string) -> Vec<JsonTField> {
+    let keys: Vec<Str> = strs_of_json(keys_text);
+    return aisdk_omit_fields(fields, &keys);
+}
+fn json_str_value(v: JsonT) -> Str { return aisdk_json_to_string(&v); }
+fn rewrite_of(target_text: string, input: AisdkRewriteInput) -> AisdkTarget {
+    let target: AisdkTarget = target_of(target_text);
+    return aisdk_rewrite(&target, input);
+}
+fn dup_fields_of() -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = aisdk_push_opt_field(fields, Some(JsonTField { key: lit("a"), value: JsonT::JNumber(lit("1")) }));
+    fields = aisdk_push_opt_field(fields, Some(JsonTField { key: lit("b"), value: JsonT::JObject(dup_inner()) }));
+    fields = aisdk_push_opt_field(fields, Some(JsonTField { key: lit("a"), value: JsonT::JNumber(lit("2")) }));
+    return fields;
+}
+fn dup_native_of() -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = aisdk_push_opt_field(fields, Some(JsonTField { key: lit("reasoningEffort"), value: JsonT::JString(lit("low")) }));
+    fields = aisdk_push_opt_field(fields, Some(JsonTField { key: lit("custom"), value: JsonT::JNumber(lit("1")) }));
+    fields = aisdk_push_opt_field(fields, Some(JsonTField { key: lit("reasoningEffort"), value: JsonT::JString(lit("high")) }));
+    fields = aisdk_push_opt_field(fields, Some(JsonTField { key: lit("custom"), value: JsonT::JNumber(lit("2")) }));
+    return fields;
+}
+fn main_part_0() {
+    out(cat(lit("prefix none is="), cat(bool_str(aisdk_is_aisdk(None)), cat(lit(" pkg="), opt_str(aisdk_package_name(None))))));
+    out(cat(lit("prefix  is="), cat(bool_str(aisdk_is_aisdk(Some(lit("")))), cat(lit(" aisdk="), cat(aisdk_aisdk(lit("")), cat(lit(" pkg="), opt_str(aisdk_package_name(Some(lit(""))))))))));
+    out(cat(lit("prefix aisdk: is="), cat(bool_str(aisdk_is_aisdk(Some(lit("aisdk:")))), cat(lit(" aisdk="), cat(aisdk_aisdk(lit("aisdk:")), cat(lit(" pkg="), opt_str(aisdk_package_name(Some(lit("aisdk:"))))))))));
+    out(cat(lit("prefix aisdk:@ai-sdk/openai is="), cat(bool_str(aisdk_is_aisdk(Some(lit("aisdk:@ai-sdk/openai")))), cat(lit(" aisdk="), cat(aisdk_aisdk(lit("aisdk:@ai-sdk/openai")), cat(lit(" pkg="), opt_str(aisdk_package_name(Some(lit("aisdk:@ai-sdk/openai"))))))))));
+    out(cat(lit("prefix @ai-sdk/openai is="), cat(bool_str(aisdk_is_aisdk(Some(lit("@ai-sdk/openai")))), cat(lit(" aisdk="), cat(aisdk_aisdk(lit("@ai-sdk/openai")), cat(lit(" pkg="), opt_str(aisdk_package_name(Some(lit("@ai-sdk/openai"))))))))));
+    out(cat(lit("prefix @opencode-ai/ai/providers/openai is="), cat(bool_str(aisdk_is_aisdk(Some(lit("@opencode-ai/ai/providers/openai")))), cat(lit(" aisdk="), cat(aisdk_aisdk(lit("@opencode-ai/ai/providers/openai")), cat(lit(" pkg="), opt_str(aisdk_package_name(Some(lit("@opencode-ai/ai/providers/openai"))))))))));
+    out(cat(lit("prefix @opencode-ai/ai/ is="), cat(bool_str(aisdk_is_aisdk(Some(lit("@opencode-ai/ai/")))), cat(lit(" aisdk="), cat(aisdk_aisdk(lit("@opencode-ai/ai/")), cat(lit(" pkg="), opt_str(aisdk_package_name(Some(lit("@opencode-ai/ai/"))))))))));
+    out(cat(lit("prefix @opencode-ai/ai is="), cat(bool_str(aisdk_is_aisdk(Some(lit("@opencode-ai/ai")))), cat(lit(" aisdk="), cat(aisdk_aisdk(lit("@opencode-ai/ai")), cat(lit(" pkg="), opt_str(aisdk_package_name(Some(lit("@opencode-ai/ai"))))))))));
+    out(cat(lit("prefix @opencode-ai/other/x is="), cat(bool_str(aisdk_is_aisdk(Some(lit("@opencode-ai/other/x")))), cat(lit(" aisdk="), cat(aisdk_aisdk(lit("@opencode-ai/other/x")), cat(lit(" pkg="), opt_str(aisdk_package_name(Some(lit("@opencode-ai/other/x"))))))))));
+    out(cat(lit("prefix aisdk:aisdk:x is="), cat(bool_str(aisdk_is_aisdk(Some(lit("aisdk:aisdk:x")))), cat(lit(" aisdk="), cat(aisdk_aisdk(lit("aisdk:aisdk:x")), cat(lit(" pkg="), opt_str(aisdk_package_name(Some(lit("aisdk:aisdk:x"))))))))));
+    out(cat(lit("prefix AISDK:x is="), cat(bool_str(aisdk_is_aisdk(Some(lit("AISDK:x")))), cat(lit(" aisdk="), cat(aisdk_aisdk(lit("AISDK:x")), cat(lit(" pkg="), opt_str(aisdk_package_name(Some(lit("AISDK:x"))))))))));
+    out(cat(lit("prefix aisdk is="), cat(bool_str(aisdk_is_aisdk(Some(lit("aisdk")))), cat(lit(" aisdk="), cat(aisdk_aisdk(lit("aisdk")), cat(lit(" pkg="), opt_str(aisdk_package_name(Some(lit("aisdk"))))))))));
+}
+
+fn main_part_1() {
+    out(cat(lit("sap "), strs_str(aisdk_sap_ai_core_packages())));
+    out(cat(lit("packages "), pairs_str(aisdk_packages())));
+    let hosts: Vec<AisdkHost> = aisdk_hosts();
+    let hi: i64 = 0;
+    while hi < len(hosts) {
+        out(cat(cat(lit("host "), hosts[hi].provider), cat(lit(" "), pairs_str(hosts[hi].table))));
+        hi = hi + 1;
+    }
+    out(cat(lit("legacy "), pairs_str(aisdk_legacy_vertex())));
+    out(cat(lit("protocols "), pairs_str(aisdk_protocols(lit("demo")))));
+    out(cat(lit("bedrock_keys "), strs_str(aisdk_bedrock_keys())));
+    out(cat(lit("converse_keys "), strs_str(aisdk_converse_keys())));
+}
+
+fn main_part_2() {
+    out(cat(lit("openrouter_keys "), strs_str(aisdk_openrouter_keys())));
+    out(cat(lit("sdk_settings "), strs_str(aisdk_sdk_settings())));
+    let otable: Vec<AisdkOptionMapping> = aisdk_option_table();
+    let oi: i64 = 0;
+    while oi < len(otable) {
+        let line: Str = cat(lit("option "), otable[oi].key);
+        line = cat(line, lit(" kind="));
+        line = cat(line, lit(format("{}", otable[oi].kind)));
+        line = cat(line, lit(" rename="));
+        line = cat(line, otable[oi].rename);
+        out(line);
+        oi = oi + 1;
+    }
+}
+
+fn main_part_3() {
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("", false), opt_json_text("", false)))));
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("", false), opt_json_text("{\"a\":1}", true)))));
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("{\"a\":1}", true), opt_json_text("", false)))));
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("{\"a\":1,\"b\":{\"x\":1,\"y\":2},\"c\":[1,2]}", true), opt_json_text("{\"b\":{\"y\":3,\"z\":4},\"d\":null,\"c\":[3]}", true)))));
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("{\"a\":{\"deep\":{\"p\":1,\"q\":2}}}", true), opt_json_text("{\"a\":{\"deep\":{\"q\":9,\"r\":3},\"s\":4}}", true)))));
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("{\"a\":1}", true), opt_json_text("{\"a\":{\"b\":2}}", true)))));
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("{\"a\":{\"b\":2}}", true), opt_json_text("{\"a\":1}", true)))));
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("[1,2]", true), opt_json_text("{\"a\":1}", true)))));
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("{\"a\":1}", true), opt_json_text("[1]", true)))));
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("\"str\"", true), opt_json_text("42", true)))));
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("null", true), opt_json_text("{\"a\":1}", true)))));
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("{}", true), opt_json_text("{}", true)))));
+}
+
+fn main_part_4() {
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("{\"a\":null}", true), opt_json_text("{\"a\":null}", true)))));
+    out(cat(lit("merge "), opt_json(aisdk_merge_overlay(opt_json_text("{\"a\":{\"b\":1},\"z\":0}", true), opt_json_text("{\"a\":null}", true)))));
+    let dup_fields: Vec<JsonTField> = dup_fields_of();
+    out(cat(lit("dedupe "), fields_str(aisdk_dedupe(&dup_fields))));
+}
+fn main_part_4b() {
+    let dup_fields: Vec<JsonTField> = dup_fields_of();
+    out(cat(lit("merge_dup "), opt_json(aisdk_merge_overlay(
+        Some(JsonT::JObject(dup_fields)), Some(parse("{\"b\":{\"y\":9},\"c\":3}"))))));
+    out(cat(lit("fields_of_obj "), fields_str(fields_of_value(JsonT::JObject(dup_fields)))));
+}
+fn main_part_4c() {
+    let dup_fields: Vec<JsonTField> = dup_fields_of();
+    out(cat(lit("fields_of_arr "), fields_str(fields_of_text("[1]"))));
+    let sf: Vec<JsonTField> = aisdk_set_field(&dup_fields, lit("b"), JsonT::JNull);
+    out(cat(lit("set_field_existing "), fields_str(sf)));
+}
+
+fn main_part_5() {
+    let dup_fields: Vec<JsonTField> = dup_fields_of();
+    let sf: Vec<JsonTField> = aisdk_set_field(&dup_fields, lit("b"), JsonT::JNull);
+    out(cat(lit("set_field_new "), fields_str(aisdk_set_field(&sf, lit("z"), JsonT::JBool(true)))));
+    out(cat(lit("omit "), fields_str(omit_of(&dup_fields, "[\"a\",\"nope\"]"))));
+    out(cat(lit("string_field "), opt_str(aisdk_string_field(&dup_fields, lit("a")))));
+    let contains_line: Str = cat(lit("contains "), bool_str(aisdk_contains(lit("anthropic.claude"), lit("anthropic."))));
+    contains_line = cat(contains_line, lit(" "));
+    contains_line = cat(contains_line, bool_str(aisdk_contains(lit("abc"), lit(""))));
+    contains_line = cat(contains_line, lit(" "));
+    contains_line = cat(contains_line, bool_str(aisdk_contains(lit("abc"), lit("abcd"))));
+    out(contains_line);
+    out(cat(lit("headers "), opt_headers(aisdk_merge_headers(opt_headers_text("", false), opt_headers_text("", false)))));
+    out(cat(lit("headers "), opt_headers(aisdk_merge_headers(opt_headers_text("", false), opt_headers_text("{\"A\":\"1\"}", true)))));
+    out(cat(lit("headers "), opt_headers(aisdk_merge_headers(opt_headers_text("{\"A\":\"1\"}", true), opt_headers_text("", false)))));
+}
+
+fn main_part_6() {
+    out(cat(lit("headers "), opt_headers(aisdk_merge_headers(opt_headers_text("{\"Content-Type\":\"a\",\"x-one\":\"1\"}", true), opt_headers_text("{\"content-type\":\"b\",\"X-Two\":\"2\"}", true)))));
+    out(cat(lit("headers "), opt_headers(aisdk_merge_headers(opt_headers_text("{}", true), opt_headers_text("{}", true)))));
+    out(cat(lit("headers "), opt_headers(aisdk_merge_headers(opt_headers_text("{\"a\":\"1\",\"A\":\"2\"}", true), opt_headers_text("{\"a\":\"3\"}", true)))));
+    out(cat(lit("headers "), opt_headers(aisdk_merge_headers(opt_headers_text("{\"B\":\"1\"}", true), opt_headers_text("{\"b\":\"2\",\"B\":\"3\"}", true)))));
+    out(cat(lit("decode "), fields_str(decode_of("{}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"apiKey\":\"k\",\"baseURL\":\"u\",\"unknown\":[1,{\"x\":true}],\"region\":5}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"headers\":{\"A\":\"1\",\"B\":2},\"api_keys\":{\"p\":\"k\"},\"extraBody\":{\"a\":1},\"useCompletionUrls\":true}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"headers\":{\"A\":\"1\"},\"api_keys\":{},\"extraBody\":[1],\"useCompletionUrls\":\"yes\"}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"auth\":\"bearer\"}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"auth\":\"sigv4\"}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"auth\":\"oauth\"}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"auth\":1}"))));
+}
+
+fn main_part_7() {
+    out(cat(lit("decode "), fields_str(decode_of("{\"credentials\":{\"accessKeyId\":\"AK\",\"secretAccessKey\":\"SK\",\"sessionToken\":\"ST\",\"region\":\"r1\",\"extra\":\"e\"}}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"credentials\":{\"region\":\"r1\",\"secretAccessKey\":\"SK\",\"accessKeyId\":\"AK\"}}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"credentials\":{\"accessKeyId\":\"AK\"}}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"credentials\":{\"accessKeyId\":1,\"secretAccessKey\":\"SK\"}}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"credentials\":\"nope\"}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"anthropicBeta\":[\"a\",\"b\"],\"reasoningConfig\":{\"type\":\"enabled\",\"budgetTokens\":100,\"display\":\"d\",\"maxReasoningEffort\":\"high\",\"junk\":1}}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"anthropicBeta\":[\"a\",1],\"reasoningConfig\":{\"type\":2,\"budgetTokens\":\"100\"}}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"reasoningConfig\":\"x\",\"additionalModelRequestFields\":{\"anthropic_beta\":[\"b\"],\"output_config\":{\"effort\":\"low\"},\"reasoning\":{\"effort\":\"x\"},\"custom\":{\"deep\":1},\"plain\":2}}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"additionalModelRequestFields\":{\"anthropic_beta\":\"no\",\"output_config\":[1],\"reasoning\":null}}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"additionalModelRequestFields\":[1]}"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"accessKeyId\":\"AK\",\"secretAccessKey\":\"SK\",\"sessionToken\":\"ST\",\"serviceTier\":\"priority\",\"appName\":\"app\",\"appUrl\":\"url\",\"bearerToken\":\"bt\",\"endpoint\":\"ep\"}"))));
+    out(cat(lit("decode "), fields_str(decode_of("[1,2]"))));
+}
+
+fn main_part_8() {
+    out(cat(lit("decode "), fields_str(decode_of("\"str\""))));
+    out(cat(lit("decode "), fields_str(decode_of("null"))));
+    out(cat(lit("decode "), fields_str(decode_of("42"))));
+    out(cat(lit("decode "), fields_str(decode_of("true"))));
+    out(cat(lit("decode "), fields_str(decode_of("{\"headers\":{},\"extraBody\":{},\"anthropicBeta\":[],\"reasoningConfig\":{}}"))));
+    let dup_settings: Vec<JsonTField> = Vec::new();
+    dup_settings.push(JsonTField { key: lit("apiKey"), value: JsonT::JString(lit("first")) });
+    dup_settings.push(JsonTField { key: lit("apiKey"), value: JsonT::JString(lit("last")) });
+    dup_settings.push(JsonTField { key: lit("headers"), value: JsonT::JObject(dup_headers()) });
+    out(cat(lit("decode_dup "), fields_str(decode_value(JsonT::JObject(dup_settings)))));
+    out(cat(lit("headers_of_settings "), opt_headers(headers_of_settings_of("{\"headers\":{\"A\":\"1\"}}"))));
+    out(cat(lit("headers_of_settings_none "), opt_headers(headers_of_settings_of("{}"))));
+}
+
+fn main_part_9() {
+    let hosts: Vec<AisdkHost> = aisdk_hosts();
+    let pkgs: Vec<AisdkPair> = aisdk_packages();
+    let pi: i64 = 0;
+    while pi < len(pkgs) {
+        let context: AisdkContext = context_of("{\"provider_id\":\"generic\"}");
+        out(cat(cat(lit("native_pkg "), pkgs[pi].key), cat(lit(" -> "), opt_str(aisdk_native(None, context, pkgs[pi].key)))));
+        pi = pi + 1;
+    }
+    let hj: i64 = 0;
+    while hj < len(hosts) {
+        let table: Vec<AisdkPair> = hosts[hj].table;
+        let ti: i64 = 0;
+        while ti < len(table) {
+            let spec: Str = cat(lit("{\"provider_id\":"), cat(json_str_value(JsonT::JString(hosts[hj].provider)), lit("}")));
+            let context: AisdkContext = context_of_str(spec);
+            out(cat(cat(cat(lit("native_host "), hosts[hj].provider), cat(lit(" "), table[ti].key)), cat(lit(" -> "), opt_str(aisdk_native(None, context, table[ti].key)))));
+            ti = ti + 1;
+        }
+        hj = hj + 1;
+    }
+}
+
+fn main_part_10() {
+    out(cat(lit("native anthropic @ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"anthropic\"}"), lit("@ai-sdk/openai")))));
+    out(cat(lit("native anthropic @ai-sdk/anthropic -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"anthropic\"}"), lit("@ai-sdk/anthropic")))));
+    out(cat(lit("native anthropic @ai-sdk/openai-compatible -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"anthropic\"}"), lit("@ai-sdk/openai-compatible")))));
+    out(cat(lit("native anthropic @ai-sdk/amazon-bedrock -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"anthropic\"}"), lit("@ai-sdk/amazon-bedrock")))));
+    out(cat(lit("native anthropic @ai-sdk/amazon-bedrock/mantle -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"anthropic\"}"), lit("@ai-sdk/amazon-bedrock/mantle")))));
+    out(cat(lit("native anthropic @ai-sdk/azure -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"anthropic\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native anthropic @ai-sdk/mistral -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"anthropic\"}"), lit("@ai-sdk/mistral")))));
+    out(cat(lit("native anthropic ai-gateway-provider -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"anthropic\"}"), lit("ai-gateway-provider")))));
+    out(cat(lit("native anthropic @ai-sdk/unknown -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"anthropic\"}"), lit("@ai-sdk/unknown")))));
+    out(cat(lit("native anthropic aisdk:@ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"anthropic\"}"), lit("aisdk:@ai-sdk/openai")))));
+    out(cat(lit("native_azure_settings anthropic -> "), opt_str(aisdk_native(opt_json_text("", false), context_of("{\"provider_id\":\"anthropic\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings anthropic -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":true}", true), context_of("{\"provider_id\":\"anthropic\"}"), lit("@ai-sdk/azure")))));
+}
+
+fn main_part_11() {
+    out(cat(lit("native_azure_settings anthropic -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":false}", true), context_of("{\"provider_id\":\"anthropic\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings anthropic -> "), opt_str(aisdk_native(opt_json_text("{}", true), context_of("{\"provider_id\":\"anthropic\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native alibaba @ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"alibaba\"}"), lit("@ai-sdk/openai")))));
+    out(cat(lit("native alibaba @ai-sdk/anthropic -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"alibaba\"}"), lit("@ai-sdk/anthropic")))));
+    out(cat(lit("native alibaba @ai-sdk/openai-compatible -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"alibaba\"}"), lit("@ai-sdk/openai-compatible")))));
+    out(cat(lit("native alibaba @ai-sdk/amazon-bedrock -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"alibaba\"}"), lit("@ai-sdk/amazon-bedrock")))));
+    out(cat(lit("native alibaba @ai-sdk/amazon-bedrock/mantle -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"alibaba\"}"), lit("@ai-sdk/amazon-bedrock/mantle")))));
+    out(cat(lit("native alibaba @ai-sdk/azure -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"alibaba\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native alibaba @ai-sdk/mistral -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"alibaba\"}"), lit("@ai-sdk/mistral")))));
+    out(cat(lit("native alibaba ai-gateway-provider -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"alibaba\"}"), lit("ai-gateway-provider")))));
+    out(cat(lit("native alibaba @ai-sdk/unknown -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"alibaba\"}"), lit("@ai-sdk/unknown")))));
+    out(cat(lit("native alibaba aisdk:@ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"alibaba\"}"), lit("aisdk:@ai-sdk/openai")))));
+}
+
+fn main_part_12() {
+    out(cat(lit("native_azure_settings alibaba -> "), opt_str(aisdk_native(opt_json_text("", false), context_of("{\"provider_id\":\"alibaba\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings alibaba -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":true}", true), context_of("{\"provider_id\":\"alibaba\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings alibaba -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":false}", true), context_of("{\"provider_id\":\"alibaba\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings alibaba -> "), opt_str(aisdk_native(opt_json_text("{}", true), context_of("{\"provider_id\":\"alibaba\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native cloudflare-ai-gateway @ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("@ai-sdk/openai")))));
+    out(cat(lit("native cloudflare-ai-gateway @ai-sdk/anthropic -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("@ai-sdk/anthropic")))));
+    out(cat(lit("native cloudflare-ai-gateway @ai-sdk/openai-compatible -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("@ai-sdk/openai-compatible")))));
+    out(cat(lit("native cloudflare-ai-gateway @ai-sdk/amazon-bedrock -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("@ai-sdk/amazon-bedrock")))));
+    out(cat(lit("native cloudflare-ai-gateway @ai-sdk/amazon-bedrock/mantle -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("@ai-sdk/amazon-bedrock/mantle")))));
+    out(cat(lit("native cloudflare-ai-gateway @ai-sdk/azure -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native cloudflare-ai-gateway @ai-sdk/mistral -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("@ai-sdk/mistral")))));
+    out(cat(lit("native cloudflare-ai-gateway ai-gateway-provider -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("ai-gateway-provider")))));
+}
+
+fn main_part_13() {
+    out(cat(lit("native cloudflare-ai-gateway @ai-sdk/unknown -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("@ai-sdk/unknown")))));
+    out(cat(lit("native cloudflare-ai-gateway aisdk:@ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("aisdk:@ai-sdk/openai")))));
+    out(cat(lit("native_azure_settings cloudflare-ai-gateway -> "), opt_str(aisdk_native(opt_json_text("", false), context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings cloudflare-ai-gateway -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":true}", true), context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings cloudflare-ai-gateway -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":false}", true), context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings cloudflare-ai-gateway -> "), opt_str(aisdk_native(opt_json_text("{}", true), context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native google-vertex @ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"google-vertex\"}"), lit("@ai-sdk/openai")))));
+    out(cat(lit("native google-vertex @ai-sdk/anthropic -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"google-vertex\"}"), lit("@ai-sdk/anthropic")))));
+    out(cat(lit("native google-vertex @ai-sdk/openai-compatible -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"google-vertex\"}"), lit("@ai-sdk/openai-compatible")))));
+    out(cat(lit("native google-vertex @ai-sdk/amazon-bedrock -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"google-vertex\"}"), lit("@ai-sdk/amazon-bedrock")))));
+    out(cat(lit("native google-vertex @ai-sdk/amazon-bedrock/mantle -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"google-vertex\"}"), lit("@ai-sdk/amazon-bedrock/mantle")))));
+    out(cat(lit("native google-vertex @ai-sdk/azure -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"google-vertex\"}"), lit("@ai-sdk/azure")))));
+}
+
+fn main_part_14() {
+    out(cat(lit("native google-vertex @ai-sdk/mistral -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"google-vertex\"}"), lit("@ai-sdk/mistral")))));
+    out(cat(lit("native google-vertex ai-gateway-provider -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"google-vertex\"}"), lit("ai-gateway-provider")))));
+    out(cat(lit("native google-vertex @ai-sdk/unknown -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"google-vertex\"}"), lit("@ai-sdk/unknown")))));
+    out(cat(lit("native google-vertex aisdk:@ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"google-vertex\"}"), lit("aisdk:@ai-sdk/openai")))));
+    out(cat(lit("native_azure_settings google-vertex -> "), opt_str(aisdk_native(opt_json_text("", false), context_of("{\"provider_id\":\"google-vertex\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings google-vertex -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":true}", true), context_of("{\"provider_id\":\"google-vertex\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings google-vertex -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":false}", true), context_of("{\"provider_id\":\"google-vertex\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings google-vertex -> "), opt_str(aisdk_native(opt_json_text("{}", true), context_of("{\"provider_id\":\"google-vertex\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native zai-coding-plan @ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("@ai-sdk/openai")))));
+    out(cat(lit("native zai-coding-plan @ai-sdk/anthropic -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("@ai-sdk/anthropic")))));
+    out(cat(lit("native zai-coding-plan @ai-sdk/openai-compatible -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("@ai-sdk/openai-compatible")))));
+    out(cat(lit("native zai-coding-plan @ai-sdk/amazon-bedrock -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("@ai-sdk/amazon-bedrock")))));
+}
+
+fn main_part_15() {
+    out(cat(lit("native zai-coding-plan @ai-sdk/amazon-bedrock/mantle -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("@ai-sdk/amazon-bedrock/mantle")))));
+    out(cat(lit("native zai-coding-plan @ai-sdk/azure -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native zai-coding-plan @ai-sdk/mistral -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("@ai-sdk/mistral")))));
+    out(cat(lit("native zai-coding-plan ai-gateway-provider -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("ai-gateway-provider")))));
+    out(cat(lit("native zai-coding-plan @ai-sdk/unknown -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("@ai-sdk/unknown")))));
+    out(cat(lit("native zai-coding-plan aisdk:@ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("aisdk:@ai-sdk/openai")))));
+    out(cat(lit("native_azure_settings zai-coding-plan -> "), opt_str(aisdk_native(opt_json_text("", false), context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings zai-coding-plan -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":true}", true), context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings zai-coding-plan -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":false}", true), context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings zai-coding-plan -> "), opt_str(aisdk_native(opt_json_text("{}", true), context_of("{\"provider_id\":\"zai-coding-plan\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native unknown-host @ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"unknown-host\"}"), lit("@ai-sdk/openai")))));
+    out(cat(lit("native unknown-host @ai-sdk/anthropic -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"unknown-host\"}"), lit("@ai-sdk/anthropic")))));
+}
+
+fn main_part_16() {
+    out(cat(lit("native unknown-host @ai-sdk/openai-compatible -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"unknown-host\"}"), lit("@ai-sdk/openai-compatible")))));
+    out(cat(lit("native unknown-host @ai-sdk/amazon-bedrock -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"unknown-host\"}"), lit("@ai-sdk/amazon-bedrock")))));
+    out(cat(lit("native unknown-host @ai-sdk/amazon-bedrock/mantle -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"unknown-host\"}"), lit("@ai-sdk/amazon-bedrock/mantle")))));
+    out(cat(lit("native unknown-host @ai-sdk/azure -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"unknown-host\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native unknown-host @ai-sdk/mistral -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"unknown-host\"}"), lit("@ai-sdk/mistral")))));
+    out(cat(lit("native unknown-host ai-gateway-provider -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"unknown-host\"}"), lit("ai-gateway-provider")))));
+    out(cat(lit("native unknown-host @ai-sdk/unknown -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"unknown-host\"}"), lit("@ai-sdk/unknown")))));
+    out(cat(lit("native unknown-host aisdk:@ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"unknown-host\"}"), lit("aisdk:@ai-sdk/openai")))));
+    out(cat(lit("native_azure_settings unknown-host -> "), opt_str(aisdk_native(opt_json_text("", false), context_of("{\"provider_id\":\"unknown-host\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings unknown-host -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":true}", true), context_of("{\"provider_id\":\"unknown-host\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings unknown-host -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":false}", true), context_of("{\"provider_id\":\"unknown-host\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings unknown-host -> "), opt_str(aisdk_native(opt_json_text("{}", true), context_of("{\"provider_id\":\"unknown-host\"}"), lit("@ai-sdk/azure")))));
+}
+
+fn main_part_17() {
+    out(cat(lit("native amazon-bedrock @ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("@ai-sdk/openai")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/anthropic -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("@ai-sdk/anthropic")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/openai-compatible -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("@ai-sdk/openai-compatible")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/amazon-bedrock -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("@ai-sdk/amazon-bedrock")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/amazon-bedrock/mantle -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("@ai-sdk/amazon-bedrock/mantle")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/azure -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/mistral -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("@ai-sdk/mistral")))));
+    out(cat(lit("native amazon-bedrock ai-gateway-provider -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("ai-gateway-provider")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/unknown -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("@ai-sdk/unknown")))));
+    out(cat(lit("native amazon-bedrock aisdk:@ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("aisdk:@ai-sdk/openai")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("", false), context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":true}", true), context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("@ai-sdk/azure")))));
+}
+
+fn main_part_18() {
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":false}", true), context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("{}", true), context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("@ai-sdk/openai")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/anthropic -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("@ai-sdk/anthropic")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/openai-compatible -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("@ai-sdk/openai-compatible")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/amazon-bedrock -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("@ai-sdk/amazon-bedrock")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/amazon-bedrock/mantle -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("@ai-sdk/amazon-bedrock/mantle")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/azure -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/mistral -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("@ai-sdk/mistral")))));
+    out(cat(lit("native amazon-bedrock ai-gateway-provider -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("ai-gateway-provider")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/unknown -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("@ai-sdk/unknown")))));
+    out(cat(lit("native amazon-bedrock aisdk:@ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("aisdk:@ai-sdk/openai")))));
+}
+
+fn main_part_19() {
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("", false), context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":true}", true), context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":false}", true), context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("{}", true), context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-120b\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("@ai-sdk/openai")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/anthropic -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("@ai-sdk/anthropic")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/openai-compatible -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("@ai-sdk/openai-compatible")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/amazon-bedrock -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("@ai-sdk/amazon-bedrock")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/amazon-bedrock/mantle -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("@ai-sdk/amazon-bedrock/mantle")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/azure -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/mistral -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("@ai-sdk/mistral")))));
+    out(cat(lit("native amazon-bedrock ai-gateway-provider -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("ai-gateway-provider")))));
+}
+
+fn main_part_20() {
+    out(cat(lit("native amazon-bedrock @ai-sdk/unknown -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("@ai-sdk/unknown")))));
+    out(cat(lit("native amazon-bedrock aisdk:@ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("aisdk:@ai-sdk/openai")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("", false), context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":true}", true), context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":false}", true), context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("{}", true), context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"meta.llama\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("@ai-sdk/openai")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/anthropic -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("@ai-sdk/anthropic")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/openai-compatible -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("@ai-sdk/openai-compatible")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/amazon-bedrock -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("@ai-sdk/amazon-bedrock")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/amazon-bedrock/mantle -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("@ai-sdk/amazon-bedrock/mantle")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/azure -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("@ai-sdk/azure")))));
+}
+
+fn main_part_21() {
+    out(cat(lit("native amazon-bedrock @ai-sdk/mistral -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("@ai-sdk/mistral")))));
+    out(cat(lit("native amazon-bedrock ai-gateway-provider -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("ai-gateway-provider")))));
+    out(cat(lit("native amazon-bedrock @ai-sdk/unknown -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("@ai-sdk/unknown")))));
+    out(cat(lit("native amazon-bedrock aisdk:@ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("aisdk:@ai-sdk/openai")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("", false), context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":true}", true), context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":false}", true), context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings amazon-bedrock -> "), opt_str(aisdk_native(opt_json_text("{}", true), context_of("{\"provider_id\":\"amazon-bedrock\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native azure @ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("@ai-sdk/openai")))));
+    out(cat(lit("native azure @ai-sdk/anthropic -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("@ai-sdk/anthropic")))));
+    out(cat(lit("native azure @ai-sdk/openai-compatible -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("@ai-sdk/openai-compatible")))));
+    out(cat(lit("native azure @ai-sdk/amazon-bedrock -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("@ai-sdk/amazon-bedrock")))));
+}
+
+fn main_part_22() {
+    out(cat(lit("native azure @ai-sdk/amazon-bedrock/mantle -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("@ai-sdk/amazon-bedrock/mantle")))));
+    out(cat(lit("native azure @ai-sdk/azure -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native azure @ai-sdk/mistral -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("@ai-sdk/mistral")))));
+    out(cat(lit("native azure ai-gateway-provider -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("ai-gateway-provider")))));
+    out(cat(lit("native azure @ai-sdk/unknown -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("@ai-sdk/unknown")))));
+    out(cat(lit("native azure aisdk:@ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("aisdk:@ai-sdk/openai")))));
+    out(cat(lit("native_azure_settings azure -> "), opt_str(aisdk_native(opt_json_text("", false), context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings azure -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":true}", true), context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings azure -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":false}", true), context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings azure -> "), opt_str(aisdk_native(opt_json_text("{}", true), context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native azure @ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("@ai-sdk/openai")))));
+    out(cat(lit("native azure @ai-sdk/anthropic -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("@ai-sdk/anthropic")))));
+}
+
+fn main_part_23() {
+    out(cat(lit("native azure @ai-sdk/openai-compatible -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("@ai-sdk/openai-compatible")))));
+    out(cat(lit("native azure @ai-sdk/amazon-bedrock -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("@ai-sdk/amazon-bedrock")))));
+    out(cat(lit("native azure @ai-sdk/amazon-bedrock/mantle -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("@ai-sdk/amazon-bedrock/mantle")))));
+    out(cat(lit("native azure @ai-sdk/azure -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native azure @ai-sdk/mistral -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("@ai-sdk/mistral")))));
+    out(cat(lit("native azure ai-gateway-provider -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("ai-gateway-provider")))));
+    out(cat(lit("native azure @ai-sdk/unknown -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("@ai-sdk/unknown")))));
+    out(cat(lit("native azure aisdk:@ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("aisdk:@ai-sdk/openai")))));
+    out(cat(lit("native_azure_settings azure -> "), opt_str(aisdk_native(opt_json_text("", false), context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings azure -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":true}", true), context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings azure -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":false}", true), context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings azure -> "), opt_str(aisdk_native(opt_json_text("{}", true), context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), lit("@ai-sdk/azure")))));
+}
+
+fn main_part_24() {
+    out(cat(lit("native azure @ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\"}"), lit("@ai-sdk/openai")))));
+    out(cat(lit("native azure @ai-sdk/anthropic -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\"}"), lit("@ai-sdk/anthropic")))));
+    out(cat(lit("native azure @ai-sdk/openai-compatible -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\"}"), lit("@ai-sdk/openai-compatible")))));
+    out(cat(lit("native azure @ai-sdk/amazon-bedrock -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\"}"), lit("@ai-sdk/amazon-bedrock")))));
+    out(cat(lit("native azure @ai-sdk/amazon-bedrock/mantle -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\"}"), lit("@ai-sdk/amazon-bedrock/mantle")))));
+    out(cat(lit("native azure @ai-sdk/azure -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native azure @ai-sdk/mistral -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\"}"), lit("@ai-sdk/mistral")))));
+    out(cat(lit("native azure ai-gateway-provider -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\"}"), lit("ai-gateway-provider")))));
+    out(cat(lit("native azure @ai-sdk/unknown -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\"}"), lit("@ai-sdk/unknown")))));
+    out(cat(lit("native azure aisdk:@ai-sdk/openai -> "), opt_str(aisdk_native(None, context_of("{\"provider_id\":\"azure\"}"), lit("aisdk:@ai-sdk/openai")))));
+    out(cat(lit("native_azure_settings azure -> "), opt_str(aisdk_native(opt_json_text("", false), context_of("{\"provider_id\":\"azure\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings azure -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":true}", true), context_of("{\"provider_id\":\"azure\"}"), lit("@ai-sdk/azure")))));
+}
+
+fn main_part_25() {
+    out(cat(lit("native_azure_settings azure -> "), opt_str(aisdk_native(opt_json_text("{\"useCompletionUrls\":false}", true), context_of("{\"provider_id\":\"azure\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("native_azure_settings azure -> "), opt_str(aisdk_native(opt_json_text("{}", true), context_of("{\"provider_id\":\"azure\"}"), lit("@ai-sdk/azure")))));
+    out(cat(lit("mantle none -> "), aisdk_mantle(None)));
+    out(cat(lit("mantle anthropic.claude -> "), aisdk_mantle(Some(lit("anthropic.claude")))));
+    out(cat(lit("mantle openai.gpt-oss -> "), aisdk_mantle(Some(lit("openai.gpt-oss")))));
+    out(cat(lit("mantle xanthropic.y -> "), aisdk_mantle(Some(lit("xanthropic.y")))));
+    out(cat(lit("mantle gpt-oss -> "), aisdk_mantle(Some(lit("gpt-oss")))));
+    out(cat(lit("mantle  -> "), aisdk_mantle(Some(lit("")))));
+    out(cat(lit("resolve @ai-sdk/openai anthropic -> "), opt_str(aisdk_resolve(lit("@ai-sdk/openai"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@ai-sdk/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/openai azure -> "), opt_str(aisdk_resolve(lit("@ai-sdk/openai"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("@ai-sdk/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/openai amazon-bedrock -> "), opt_str(aisdk_resolve(lit("@ai-sdk/openai"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("@ai-sdk/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/openai alibaba -> "), opt_str(aisdk_resolve(lit("@ai-sdk/openai"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("@ai-sdk/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+}
+
+fn main_part_26() {
+    out(cat(lit("resolve @ai-sdk/openai google-vertex -> "), opt_str(aisdk_resolve(lit("@ai-sdk/openai"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("@ai-sdk/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve aisdk:@ai-sdk/openai anthropic -> "), opt_str(aisdk_resolve(lit("aisdk:@ai-sdk/openai"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("aisdk:@ai-sdk/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve aisdk:@ai-sdk/openai azure -> "), opt_str(aisdk_resolve(lit("aisdk:@ai-sdk/openai"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("aisdk:@ai-sdk/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve aisdk:@ai-sdk/openai amazon-bedrock -> "), opt_str(aisdk_resolve(lit("aisdk:@ai-sdk/openai"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("aisdk:@ai-sdk/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve aisdk:@ai-sdk/openai alibaba -> "), opt_str(aisdk_resolve(lit("aisdk:@ai-sdk/openai"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("aisdk:@ai-sdk/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve aisdk:@ai-sdk/openai google-vertex -> "), opt_str(aisdk_resolve(lit("aisdk:@ai-sdk/openai"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("aisdk:@ai-sdk/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve aisdk:custom-pkg anthropic -> "), opt_str(aisdk_resolve(lit("aisdk:custom-pkg"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("aisdk:custom-pkg")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve aisdk:custom-pkg azure -> "), opt_str(aisdk_resolve(lit("aisdk:custom-pkg"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("aisdk:custom-pkg")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve aisdk:custom-pkg amazon-bedrock -> "), opt_str(aisdk_resolve(lit("aisdk:custom-pkg"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("aisdk:custom-pkg")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve aisdk:custom-pkg alibaba -> "), opt_str(aisdk_resolve(lit("aisdk:custom-pkg"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("aisdk:custom-pkg")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve aisdk:custom-pkg google-vertex -> "), opt_str(aisdk_resolve(lit("aisdk:custom-pkg"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("aisdk:custom-pkg")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/amazon-bedrock/mantle anthropic -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/amazon-bedrock/mantle"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@opencode/ai/providers/amazon-bedrock/mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+}
+
+fn main_part_27() {
+    out(cat(lit("resolve @opencode/ai/providers/amazon-bedrock/mantle azure -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/amazon-bedrock/mantle"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("@opencode/ai/providers/amazon-bedrock/mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/amazon-bedrock/mantle amazon-bedrock -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/amazon-bedrock/mantle"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("@opencode/ai/providers/amazon-bedrock/mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/amazon-bedrock/mantle alibaba -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/amazon-bedrock/mantle"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("@opencode/ai/providers/amazon-bedrock/mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/amazon-bedrock/mantle google-vertex -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/amazon-bedrock/mantle"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("@opencode/ai/providers/amazon-bedrock/mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/amazon-bedrock-mantle anthropic -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/amazon-bedrock-mantle"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@opencode/ai/providers/amazon-bedrock-mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/amazon-bedrock-mantle azure -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/amazon-bedrock-mantle"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("@opencode/ai/providers/amazon-bedrock-mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/amazon-bedrock-mantle amazon-bedrock -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/amazon-bedrock-mantle"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("@opencode/ai/providers/amazon-bedrock-mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/amazon-bedrock-mantle alibaba -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/amazon-bedrock-mantle"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("@opencode/ai/providers/amazon-bedrock-mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/amazon-bedrock-mantle google-vertex -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/amazon-bedrock-mantle"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("@opencode/ai/providers/amazon-bedrock-mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/google-vertex-chat anthropic -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/google-vertex-chat"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@opencode/ai/providers/google-vertex-chat")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/google-vertex-chat azure -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/google-vertex-chat"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("@opencode/ai/providers/google-vertex-chat")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/google-vertex-chat amazon-bedrock -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/google-vertex-chat"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("@opencode/ai/providers/google-vertex-chat")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+}
+
+fn main_part_28() {
+    out(cat(lit("resolve @opencode/ai/providers/google-vertex-chat alibaba -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/google-vertex-chat"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("@opencode/ai/providers/google-vertex-chat")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/google-vertex-chat google-vertex -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/google-vertex-chat"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("@opencode/ai/providers/google-vertex-chat")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/google-vertex-mistral anthropic -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/google-vertex-mistral"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@opencode/ai/providers/google-vertex-mistral")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/google-vertex-mistral azure -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/google-vertex-mistral"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("@opencode/ai/providers/google-vertex-mistral")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/google-vertex-mistral amazon-bedrock -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/google-vertex-mistral"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("@opencode/ai/providers/google-vertex-mistral")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/google-vertex-mistral alibaba -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/google-vertex-mistral"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("@opencode/ai/providers/google-vertex-mistral")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/google-vertex-mistral google-vertex -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/google-vertex-mistral"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("@opencode/ai/providers/google-vertex-mistral")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure anthropic -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@opencode/ai/providers/azure")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure azure -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("@opencode/ai/providers/azure")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure amazon-bedrock -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("@opencode/ai/providers/azure")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure alibaba -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("@opencode/ai/providers/azure")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure google-vertex -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("@opencode/ai/providers/azure")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+}
+
+fn main_part_29() {
+    out(cat(lit("resolve @opencode/ai/providers/azure/responses anthropic -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure/responses"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@opencode/ai/providers/azure/responses")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure/responses azure -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure/responses"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("@opencode/ai/providers/azure/responses")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure/responses amazon-bedrock -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure/responses"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("@opencode/ai/providers/azure/responses")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure/responses alibaba -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure/responses"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("@opencode/ai/providers/azure/responses")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure/responses google-vertex -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure/responses"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("@opencode/ai/providers/azure/responses")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure/chat anthropic -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure/chat"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@opencode/ai/providers/azure/chat")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure/chat azure -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure/chat"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("@opencode/ai/providers/azure/chat")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure/chat amazon-bedrock -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure/chat"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("@opencode/ai/providers/azure/chat")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure/chat alibaba -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure/chat"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("@opencode/ai/providers/azure/chat")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode/ai/providers/azure/chat google-vertex -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure/chat"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("@opencode/ai/providers/azure/chat")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode-ai/ai/providers/openai anthropic -> "), opt_str(aisdk_resolve(lit("@opencode-ai/ai/providers/openai"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@opencode-ai/ai/providers/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode-ai/ai/providers/openai azure -> "), opt_str(aisdk_resolve(lit("@opencode-ai/ai/providers/openai"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("@opencode-ai/ai/providers/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+}
+
+fn main_part_30() {
+    out(cat(lit("resolve @opencode-ai/ai/providers/openai amazon-bedrock -> "), opt_str(aisdk_resolve(lit("@opencode-ai/ai/providers/openai"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("@opencode-ai/ai/providers/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode-ai/ai/providers/openai alibaba -> "), opt_str(aisdk_resolve(lit("@opencode-ai/ai/providers/openai"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("@opencode-ai/ai/providers/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @opencode-ai/ai/providers/openai google-vertex -> "), opt_str(aisdk_resolve(lit("@opencode-ai/ai/providers/openai"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("@opencode-ai/ai/providers/openai")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve my-builtin anthropic -> "), opt_str(aisdk_resolve(lit("my-builtin"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("my-builtin")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve my-builtin azure -> "), opt_str(aisdk_resolve(lit("my-builtin"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("my-builtin")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve my-builtin amazon-bedrock -> "), opt_str(aisdk_resolve(lit("my-builtin"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("my-builtin")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve my-builtin alibaba -> "), opt_str(aisdk_resolve(lit("my-builtin"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("my-builtin")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve my-builtin google-vertex -> "), opt_str(aisdk_resolve(lit("my-builtin"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("my-builtin")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve unknown-pkg anthropic -> "), opt_str(aisdk_resolve(lit("unknown-pkg"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("unknown-pkg")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve unknown-pkg azure -> "), opt_str(aisdk_resolve(lit("unknown-pkg"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("unknown-pkg")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve unknown-pkg amazon-bedrock -> "), opt_str(aisdk_resolve(lit("unknown-pkg"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("unknown-pkg")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve unknown-pkg alibaba -> "), opt_str(aisdk_resolve(lit("unknown-pkg"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("unknown-pkg")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+}
+
+fn main_part_31() {
+    out(cat(lit("resolve unknown-pkg google-vertex -> "), opt_str(aisdk_resolve(lit("unknown-pkg"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("unknown-pkg")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/azure anthropic -> "), opt_str(aisdk_resolve(lit("@ai-sdk/azure"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@ai-sdk/azure")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/azure azure -> "), opt_str(aisdk_resolve(lit("@ai-sdk/azure"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("@ai-sdk/azure")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/azure amazon-bedrock -> "), opt_str(aisdk_resolve(lit("@ai-sdk/azure"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("@ai-sdk/azure")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/azure alibaba -> "), opt_str(aisdk_resolve(lit("@ai-sdk/azure"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("@ai-sdk/azure")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/azure google-vertex -> "), opt_str(aisdk_resolve(lit("@ai-sdk/azure"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("@ai-sdk/azure")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/amazon-bedrock/mantle anthropic -> "), opt_str(aisdk_resolve(lit("@ai-sdk/amazon-bedrock/mantle"), resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@ai-sdk/amazon-bedrock/mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/amazon-bedrock/mantle azure -> "), opt_str(aisdk_resolve(lit("@ai-sdk/amazon-bedrock/mantle"), resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("@ai-sdk/amazon-bedrock/mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/amazon-bedrock/mantle amazon-bedrock -> "), opt_str(aisdk_resolve(lit("@ai-sdk/amazon-bedrock/mantle"), resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("@ai-sdk/amazon-bedrock/mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/amazon-bedrock/mantle alibaba -> "), opt_str(aisdk_resolve(lit("@ai-sdk/amazon-bedrock/mantle"), resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("@ai-sdk/amazon-bedrock/mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/amazon-bedrock/mantle google-vertex -> "), opt_str(aisdk_resolve(lit("@ai-sdk/amazon-bedrock/mantle"), resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("@ai-sdk/amazon-bedrock/mantle")), "[\"my-builtin\",\"@ai-sdk/openai\"]"), opt_json_text("", false)))));
+    out(cat(lit("resolve @ai-sdk/azure azure -> "), opt_str(aisdk_resolve(lit("@ai-sdk/azure"), resolve_input(context_of("{\"provider_id\":\"azure\"}"), Some(lit("@ai-sdk/azure")), "[]"), opt_json_text("{\"useCompletionUrls\":true}", true)))));
+}
+
+fn main_part_32() {
+    out(cat(lit("resolve @opencode/ai/providers/azure azure -> "), opt_str(aisdk_resolve(lit("@opencode/ai/providers/azure"), resolve_input(context_of("{\"provider_id\":\"azure\"}"), Some(lit("@opencode/ai/providers/azure")), "[]"), opt_json_text("{\"useCompletionUrls\":true}", true)))));
+    out(cat(lit("resolve aisdk:@ai-sdk/azure azure -> "), opt_str(aisdk_resolve(lit("aisdk:@ai-sdk/azure"), resolve_input(context_of("{\"provider_id\":\"azure\"}"), Some(lit("aisdk:@ai-sdk/azure")), "[]"), opt_json_text("{\"useCompletionUrls\":true}", true)))));
+    out(cat(lit("bedrock_settings "), fields_str(bedrock_settings_of("{\"apiKey\":\"k\",\"baseURL\":\"https://bedrock.${AWS_REGION}.amazonaws.com\",\"region\":\"us-east-1\",\"bearerToken\":\"bt\",\"endpoint\":\"ep\",\"credentials\":{\"accessKeyId\":\"AK\",\"secretAccessKey\":\"SK\",\"sessionToken\":\"ST\",\"region\":\"eu-1\"},\"headers\":{\"A\":\"1\"},\"custom\":1}", false))));
+    out(cat(lit("bedrock_settings "), fields_str(bedrock_settings_of("{\"baseURL\":\"https://${AWS_REGION}/${AWS_REGION}\",\"credentials\":{\"accessKeyId\":\"AK\",\"secretAccessKey\":\"SK\",\"region\":\"ap-1\"}}", true))));
+    out(cat(lit("bedrock_settings "), fields_str(bedrock_settings_of("{\"endpoint\":\"https://ep.${AWS_REGION}\",\"region\":\"r2\",\"bearerToken\":\"bt\"}", false))));
+    out(cat(lit("bedrock_settings "), fields_str(bedrock_settings_of("{\"accessKeyId\":\"AK\",\"secretAccessKey\":\"SK\",\"sessionToken\":\"ST\",\"region\":\"r3\",\"additionalModelRequestFields\":{\"x\":1},\"reasoningConfig\":{\"type\":\"enabled\"},\"anthropicBeta\":[\"b\"],\"serviceTier\":\"priority\"}", true))));
+    out(cat(lit("bedrock_settings "), fields_str(bedrock_settings_of("{\"accessKeyId\":\"AK\",\"secretAccessKey\":\"SK\",\"region\":\"r3\"}", false))));
+    out(cat(lit("bedrock_settings "), fields_str(bedrock_settings_of("{}", false))));
+    out(cat(lit("bedrock_settings "), fields_str(bedrock_settings_of("{\"apiKey\":\"k\",\"bearerToken\":\"bt\"}", true))));
+    out(cat(lit("bedrock_settings "), fields_str(bedrock_settings_of("{\"credentials\":{\"accessKeyId\":\"AK\"},\"region\":\"r4\",\"baseURL\":\"u\"}", false))));
+    out(cat(lit("bedrock_thinking "), opt_json(thinking_of(Some(lit("anthropic.claude-x")), "{\"reasoningConfig\":{\"type\":\"adaptive\",\"display\":\"summarized\",\"maxReasoningEffort\":\"high\",\"budgetTokens\":50},\"anthropicBeta\":[\"beta1\"],\"additionalModelRequestFields\":{\"anthropic_beta\":[\"beta0\"],\"output_config\":{\"format\":\"json\"},\"custom\":1},\"serviceTier\":\"priority\"}"))));
+    out(cat(lit("bedrock_request "), opt_json(bedrock_request_of(Some(lit("anthropic.claude-x")), "{\"reasoningConfig\":{\"type\":\"adaptive\",\"display\":\"summarized\",\"maxReasoningEffort\":\"high\",\"budgetTokens\":50},\"anthropicBeta\":[\"beta1\"],\"additionalModelRequestFields\":{\"anthropic_beta\":[\"beta0\"],\"output_config\":{\"format\":\"json\"},\"custom\":1},\"serviceTier\":\"priority\"}"))));
+}
+
+fn main_part_33() {
+    out(cat(lit("bedrock_thinking "), opt_json(thinking_of(Some(lit("anthropic.claude-x")), "{\"reasoningConfig\":{\"type\":\"enabled\",\"budgetTokens\":100}}"))));
+    out(cat(lit("bedrock_request "), opt_json(bedrock_request_of(Some(lit("anthropic.claude-x")), "{\"reasoningConfig\":{\"type\":\"enabled\",\"budgetTokens\":100}}"))));
+    out(cat(lit("bedrock_thinking "), opt_json(thinking_of(Some(lit("openai.gpt-oss-120b")), "{\"reasoningConfig\":{\"type\":\"enabled\",\"maxReasoningEffort\":\"low\",\"budgetTokens\":10},\"additionalModelRequestFields\":{\"reasoning\":{\"x\":1}}}"))));
+    out(cat(lit("bedrock_request "), opt_json(bedrock_request_of(Some(lit("openai.gpt-oss-120b")), "{\"reasoningConfig\":{\"type\":\"enabled\",\"maxReasoningEffort\":\"low\",\"budgetTokens\":10},\"additionalModelRequestFields\":{\"reasoning\":{\"x\":1}}}"))));
+    out(cat(lit("bedrock_thinking "), opt_json(thinking_of(Some(lit("openai.gpt-5")), "{\"reasoningConfig\":{\"maxReasoningEffort\":\"medium\"},\"additionalModelRequestFields\":{\"reasoning\":{\"summary\":\"auto\"}}}"))));
+    out(cat(lit("bedrock_request "), opt_json(bedrock_request_of(Some(lit("openai.gpt-5")), "{\"reasoningConfig\":{\"maxReasoningEffort\":\"medium\"},\"additionalModelRequestFields\":{\"reasoning\":{\"summary\":\"auto\"}}}"))));
+    out(cat(lit("bedrock_thinking "), opt_json(thinking_of(Some(lit("meta.llama")), "{\"reasoningConfig\":{\"type\":\"enabled\",\"maxReasoningEffort\":\"high\",\"budgetTokens\":7}}"))));
+    out(cat(lit("bedrock_request "), opt_json(bedrock_request_of(Some(lit("meta.llama")), "{\"reasoningConfig\":{\"type\":\"enabled\",\"maxReasoningEffort\":\"high\",\"budgetTokens\":7}}"))));
+    out(cat(lit("bedrock_thinking "), opt_json(thinking_of(Some(lit("meta.llama")), "{\"reasoningConfig\":{\"type\":\"adaptive\",\"maxReasoningEffort\":\"high\"}}"))));
+    out(cat(lit("bedrock_request "), opt_json(bedrock_request_of(Some(lit("meta.llama")), "{\"reasoningConfig\":{\"type\":\"adaptive\",\"maxReasoningEffort\":\"high\"}}"))));
+    out(cat(lit("bedrock_thinking "), opt_json(thinking_of(Some(lit("meta.llama")), "{\"reasoningConfig\":{\"maxReasoningEffort\":\"high\"}}"))));
+    out(cat(lit("bedrock_request "), opt_json(bedrock_request_of(Some(lit("meta.llama")), "{\"reasoningConfig\":{\"maxReasoningEffort\":\"high\"}}"))));
+}
+
+fn main_part_34() {
+    out(cat(lit("bedrock_thinking "), opt_json(thinking_of(None, "{\"serviceTier\":\"flex\"}"))));
+    out(cat(lit("bedrock_request "), opt_json(bedrock_request_of(None, "{\"serviceTier\":\"flex\"}"))));
+    out(cat(lit("bedrock_thinking "), opt_json(thinking_of(Some(lit("anthropic.claude")), "{}"))));
+    out(cat(lit("bedrock_request "), opt_json(bedrock_request_of(Some(lit("anthropic.claude")), "{}"))));
+    out(cat(lit("bedrock_thinking "), opt_json(thinking_of(Some(lit("x")), "{\"anthropicBeta\":[],\"additionalModelRequestFields\":{}}"))));
+    out(cat(lit("bedrock_request "), opt_json(bedrock_request_of(Some(lit("x")), "{\"anthropicBeta\":[],\"additionalModelRequestFields\":{}}"))));
+    out(cat(lit("bedrock_thinking "), opt_json(thinking_of(Some(lit("anthropic.claude")), "{\"anthropicBeta\":[\"b1\",\"b2\"],\"additionalModelRequestFields\":{\"anthropic_beta\":\"notarray\"}}"))));
+    out(cat(lit("bedrock_request "), opt_json(bedrock_request_of(Some(lit("anthropic.claude")), "{\"anthropicBeta\":[\"b1\",\"b2\"],\"additionalModelRequestFields\":{\"anthropic_beta\":\"notarray\"}}"))));
+    out(cat(lit("openrouter "), opt_headers(openrouter_of("{\"appName\":\"My App\",\"appUrl\":\"https://app.example\",\"api_keys\":{\"openai\":\"k1\",\"anthropic\":\"k2\"},\"headers\":{\"x-custom\":\"v\",\"X-OpenRouter-Title\":\"override\"}}"))));
+    out(cat(lit("openrouter "), opt_headers(openrouter_of("{\"api_keys\":{}}"))));
+    out(cat(lit("openrouter "), opt_headers(openrouter_of("{}"))));
+    out(cat(lit("openrouter "), opt_headers(openrouter_of("{\"appName\":\"A\"}"))));
+}
+
+fn main_part_35() {
+    out(cat(lit("openrouter "), opt_headers(openrouter_of("{\"headers\":{\"A\":\"1\"}}"))));
+    out(cat(lit("openrouter "), opt_headers(openrouter_of("{\"api_keys\":{\"a\":\"quote\\\"back\\\\slash\\nline\\u0001ctl\"}}"))));
+    let ov1: AisdkOverlay = options_of(lit("@opencode/ai/providers/amazon-bedrock"), Some(lit("anthropic.claude-x")), "{\"apiKey\":\"k\",\"region\":\"us\",\"headers\":{\"A\":\"1\"},\"extraBody\":{\"x\":1},\"useCompletionUrls\":true,\"appName\":\"app\",\"compatibility\":{\"a\":1},\"reasoningConfig\":{\"type\":\"enabled\",\"budgetTokens\":99},\"anthropicBeta\":[\"b\"],\"serviceTier\":\"priority\"}");
+    out(cat(lit("options settings="), cat(fields_str(ov1.overlay_settings), cat(lit(" headers="), cat(opt_headers(aisdk_opt_headers(ov1.overlay_headers, ov1.has_overlay_headers)), cat(lit(" body="), opt_json(aisdk_opt_json(ov1.overlay_body, ov1.has_overlay_body))))))));
+    let ov2: AisdkOverlay = options_of(lit("@opencode/ai/providers/amazon-bedrock"), None, "{\"region\":\"us\",\"reasoningConfig\":{\"type\":\"enabled\",\"budgetTokens\":99},\"extraBody\":{\"x\":1}}");
+    out(cat(lit("options settings="), cat(fields_str(ov2.overlay_settings), cat(lit(" headers="), cat(opt_headers(aisdk_opt_headers(ov2.overlay_headers, ov2.has_overlay_headers)), cat(lit(" body="), opt_json(aisdk_opt_json(ov2.overlay_body, ov2.has_overlay_body))))))));
+    let ov3: AisdkOverlay = options_of(lit("@opencode/ai/providers/amazon-bedrock/mantle/messages"), Some(lit("anthropic.claude")), "{\"bearerToken\":\"bt\",\"endpoint\":\"https://ep.${AWS_REGION}\",\"region\":\"eu\",\"reasoningConfig\":{\"type\":\"enabled\",\"budgetTokens\":5}}");
+    out(cat(lit("options settings="), cat(fields_str(ov3.overlay_settings), cat(lit(" headers="), cat(opt_headers(aisdk_opt_headers(ov3.overlay_headers, ov3.has_overlay_headers)), cat(lit(" body="), opt_json(aisdk_opt_json(ov3.overlay_body, ov3.has_overlay_body))))))));
+    let ov4: AisdkOverlay = options_of(lit("@opencode/ai/providers/openrouter"), Some(lit("some/model")), "{\"apiKey\":\"k\",\"appName\":\"App\",\"appUrl\":\"u\",\"api_keys\":{\"p\":\"k\"},\"compatibility\":true,\"headers\":{\"B\":\"2\"},\"extraBody\":{\"y\":2}}");
+    out(cat(lit("options settings="), cat(fields_str(ov4.overlay_settings), cat(lit(" headers="), cat(opt_headers(aisdk_opt_headers(ov4.overlay_headers, ov4.has_overlay_headers)), cat(lit(" body="), opt_json(aisdk_opt_json(ov4.overlay_body, ov4.has_overlay_body))))))));
+    let ov5: AisdkOverlay = options_of(lit("@opencode/ai/providers/openai"), Some(lit("gpt-x")), "{\"apiKey\":\"k\",\"headers\":{\"A\":\"1\"},\"extraBody\":{\"z\":3},\"unknown\":true}");
+    out(cat(lit("options settings="), cat(fields_str(ov5.overlay_settings), cat(lit(" headers="), cat(opt_headers(aisdk_opt_headers(ov5.overlay_headers, ov5.has_overlay_headers)), cat(lit(" body="), opt_json(aisdk_opt_json(ov5.overlay_body, ov5.has_overlay_body))))))));
+}
+
+fn main_part_36() {
+    let ov6: AisdkOverlay = options_of(lit("@opencode/ai/providers/openrouter"), None, "{\"apiKey\":\"k\"}");
+    out(cat(lit("options settings="), cat(fields_str(ov6.overlay_settings), cat(lit(" headers="), cat(opt_headers(aisdk_opt_headers(ov6.overlay_headers, ov6.has_overlay_headers)), cat(lit(" body="), opt_json(aisdk_opt_json(ov6.overlay_body, ov6.has_overlay_body))))))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{}", resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@ai-sdk/anthropic")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"package\":\"old\"}", resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@ai-sdk/anthropic")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"package\":\"@opencode/ai/providers/anthropic\"}", resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@opencode/ai/providers/anthropic")), "[\"@opencode/ai/providers/anthropic\"]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"apiKey\":\"k\",\"headers\":{\"A\":\"1\"},\"extraBody\":{\"x\":1}},\"headers\":{\"a\":\"override\",\"B\":\"2\"},\"body\":{\"x\":9,\"y\":2}}", resolve_input(context_of("{\"provider_id\":\"openai\"}"), Some(lit("@ai-sdk/openai")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"apiKey\":\"k\"}}", resolve_input(context_of("{\"provider_id\":\"my-host\",\"canonical\":\"canon-host\"}"), Some(lit("@ai-sdk/openai-compatible")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"apiKey\":\"k\",\"provider\":\"preset\"}}", resolve_input(context_of("{\"provider_id\":\"my-host\"}"), Some(lit("@ai-sdk/openai-compatible")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{}", resolve_input(context_of("{\"provider_id\":\"my-host\",\"canonical\":\"canon\"}"), Some(lit("@ai-sdk/openai-compatible")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"apiKey\":\"k\"}}", resolve_input(context_of("{\"provider_id\":\"my-host\"}"), Some(lit("@ai-sdk/openai-compatible")), "[\"@ai-sdk/openai-compatible\"]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"region\":\"us-east-1\",\"bearerToken\":\"bt\",\"endpoint\":\"https://bedrock.${AWS_REGION}.x\",\"reasoningConfig\":{\"type\":\"enabled\",\"budgetTokens\":42},\"anthropicBeta\":[\"b\"],\"serviceTier\":\"priority\",\"extraBody\":{\"old\":1}},\"body\":{\"keep\":true}}", resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), Some(lit("@ai-sdk/amazon-bedrock")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"credentials\":{\"accessKeyId\":\"AK\",\"secretAccessKey\":\"SK\",\"region\":\"eu\"},\"reasoningConfig\":{\"type\":\"adaptive\",\"display\":\"d\",\"maxReasoningEffort\":\"high\"}}}", resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude-x\"}"), Some(lit("@ai-sdk/amazon-bedrock")), "[]")))));
+}
+
+fn main_part_37() {
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"reasoningConfig\":{\"maxReasoningEffort\":\"low\"}}}", resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss-20b\"}"), Some(lit("@ai-sdk/amazon-bedrock")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"reasoningConfig\":{\"maxReasoningEffort\":\"low\"}}}", resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-5\"}"), Some(lit("@ai-sdk/amazon-bedrock")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"apiKey\":\"k\",\"appName\":\"App\",\"appUrl\":\"https://a\",\"api_keys\":{\"p\":\"k\"},\"compatibility\":{\"x\":1},\"headers\":{\"H\":\"1\"}},\"headers\":{\"h\":\"2\"}}", resolve_input(context_of("{\"provider_id\":\"openrouter\",\"model_id\":\"m\"}"), Some(lit("@openrouter/ai-sdk-provider")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"useCompletionUrls\":true,\"apiKey\":\"k\"}}", resolve_input(context_of("{\"provider_id\":\"azure\"}"), Some(lit("@ai-sdk/azure")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"apiKey\":\"k\"}}", resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"completions\"}"), Some(lit("@ai-sdk/azure")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"apiKey\":\"k\"}}", resolve_input(context_of("{\"provider_id\":\"azure\",\"shape\":\"responses\"}"), Some(lit("@ai-sdk/azure")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"apiKey\":\"k\"},\"variants\":[{\"id\":\"v1\",\"settings\":{\"apiKey\":\"vk\",\"headers\":{\"V\":\"1\"},\"extraBody\":{\"a\":1}},\"headers\":{\"v\":\"2\"},\"body\":{\"a\":9,\"b\":1}},{\"id\":\"v2\"},{\"id\":\"v3\",\"settings\":null,\"headers\":{},\"body\":null}]}", resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@ai-sdk/anthropic")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"appName\":\"App\",\"api_keys\":{\"p\":\"k\"}},\"variants\":[{\"id\":\"v1\",\"settings\":{\"appName\":\"VApp\"},\"headers\":{\"X-OpenRouter-Title\":\"vt\"}}]}", resolve_input(context_of("{\"provider_id\":\"openrouter\"}"), Some(lit("@openrouter/ai-sdk-provider")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"region\":\"us\",\"reasoningConfig\":{\"type\":\"enabled\",\"budgetTokens\":1}},\"variants\":[{\"id\":\"v1\",\"settings\":{\"region\":\"eu\",\"reasoningConfig\":{\"type\":\"adaptive\",\"maxReasoningEffort\":\"high\"}}}]}", resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("@ai-sdk/amazon-bedrock")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"package\":\"keep\",\"settings\":{\"apiKey\":\"k\"}}", resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), None, "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"package\":\"keep\",\"settings\":{\"apiKey\":\"k\"}}", resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("unknown-pkg")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":[1,2]}", resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@ai-sdk/anthropic")), "[]")))));
+}
+
+fn main_part_38() {
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":null}", resolve_input(context_of("{\"provider_id\":\"anthropic\"}"), Some(lit("@ai-sdk/anthropic")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"apiKey\":123,\"auth\":\"oauth\",\"unknown\":{\"deep\":[true,null]}}}", resolve_input(context_of("{\"provider_id\":\"google\"}"), Some(lit("aisdk:@ai-sdk/google")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{}", resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("@ai-sdk/anthropic")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{}", resolve_input(context_of("{\"provider_id\":\"alibaba\"}"), Some(lit("@ai-sdk/openai")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{}", resolve_input(context_of("{\"provider_id\":\"cloudflare-ai-gateway\"}"), Some(lit("ai-gateway-provider")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{}", resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("@ai-sdk/mistral")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{}", resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"anthropic.claude\"}"), Some(lit("@ai-sdk/amazon-bedrock/mantle")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{}", resolve_input(context_of("{\"provider_id\":\"amazon-bedrock\",\"model_id\":\"openai.gpt-oss\"}"), Some(lit("@opencode/ai/providers/amazon-bedrock-mantle")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{}", resolve_input(context_of("{\"provider_id\":\"google-vertex\"}"), Some(lit("@opencode/ai/providers/google-vertex-responses")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"settings\":{\"useCompletionUrls\":true}}", resolve_input(context_of("{\"provider_id\":\"azure\"}"), Some(lit("@opencode/ai/providers/azure/responses")), "[]")))));
+    out(cat(lit("rewrite "), target_str(rewrite_of("{\"package\":\"@opencode/ai/providers/openai\"}", resolve_input(context_of("{\"provider_id\":\"openai\"}"), Some(lit("@opencode-ai/ai/providers/openai")), "[\"@opencode/ai/providers/openai\"]")))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"reasoningEffort\":\"high\",\"logitBias\":{\"1\":1},\"customKey\":42,\"store\":true}", "[\"reasoningEffort\",\"store\"]"))));
+}
+
+fn main_part_39() {
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"reasoningEffort\":\"high\"}", "[]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"disableParallelToolUse\":true,\"parallelToolCalls\":true}", "[\"parallelToolCalls\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"parallelToolCalls\":false,\"disableParallelToolUse\":false}", "[\"parallelToolCalls\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"disableParallelToolUse\":\"yes\"}", "[\"parallelToolCalls\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"logprobs\":5,\"topLogprobs\":3}", "[\"topLogprobs\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"logprobs\":5}", "[]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"logprobs\":\"many\"}", "[\"topLogprobs\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"thinkingConfig\":{\"thinkingLevel\":\"high\",\"includeThoughts\":true,\"temperature\":1}}", "[\"thinkingConfig\",\"thinkingLevel\",\"thinkingSummaries\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"thinkingConfig\":{\"includeThoughts\":false}}", "[\"thinkingSummaries\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"thinkingConfig\":{\"thinkingLevel\":\"low\"}}", "[\"thinkingConfig\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"thinkingConfig\":\"raw\"}", "[\"thinkingConfig\",\"thinkingLevel\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"thinkingConfig\":\"raw\"}", "[]"))));
+}
+
+fn main_part_40() {
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"reasoningFormat\":\"parsed\"}", "[\"includeReasoning\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"reasoningFormat\":\"hidden\"}", "[\"includeReasoning\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"reasoningFormat\":\"raw\",\"includeReasoning\":true}", "[\"includeReasoning\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"effort\":\"max\",\"cacheControl\":{\"type\":\"ephemeral\"},\"sendReasoning\":true,\"name\":\"x\",\"extraBody\":{\"a\":1},\"includeUsage\":false}", "[\"effort\",\"cacheControl\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"unknownA\":1,\"unknownB\":[2],\"reasoningEffort\":\"low\"}", "[\"reasoningEffort\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{}", "[\"reasoningEffort\"]"))));
+    out(cat(lit("native_options "), fields_str(native_options_of("{\"topLogprobs\":2,\"logprobs\":7}", "[\"topLogprobs\"]"))));
+    let dup_native: Vec<JsonTField> = dup_native_of();
+}
+
+fn main_part_41() {
+    let dup_native: Vec<JsonTField> = dup_native_of();
+    out(cat(lit("native_options_dup "), fields_str(native_options_dup_of(&dup_native, "[\"reasoningEffort\"]"))));
+    out(lit("done"));
+}
+
+fn main() {
+    main_part_0();
+    main_part_1();
+    main_part_2();
+    main_part_3();
+    main_part_4();
+    main_part_4b();
+    main_part_4c();
+    main_part_5();
+    main_part_6();
+    main_part_7();
+    main_part_8();
+    main_part_9();
+    main_part_10();
+    main_part_11();
+    main_part_12();
+    main_part_13();
+    main_part_14();
+    main_part_15();
+    main_part_16();
+    main_part_17();
+    main_part_18();
+    main_part_19();
+    main_part_20();
+    main_part_21();
+    main_part_22();
+    main_part_23();
+    main_part_24();
+    main_part_25();
+    main_part_26();
+    main_part_27();
+    main_part_28();
+    main_part_29();
+    main_part_30();
+    main_part_31();
+    main_part_32();
+    main_part_33();
+    main_part_34();
+    main_part_35();
+    main_part_36();
+    main_part_37();
+    main_part_38();
+    main_part_39();
+    main_part_40();
+    main_part_41();
+}

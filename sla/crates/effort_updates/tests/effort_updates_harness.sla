@@ -1,0 +1,1487 @@
+// Differential harness for effort_updates: mirrors
+// oracle_effort_updates.ml case for case.
+@import "../src/effort_updates.sla";
+
+fn h_s(s: string) -> Str { return eu_s(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < eu_len(s) {
+        let c: i64 = eu_byte(s, i);
+        if c == 92 { out = str_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, h_s("\\n")); }
+        else if c == 13 { out = str_cat(out, h_s("\\r")); }
+        else if c == 9 { out = str_cat(out, h_s("\\t")); }
+        else if c < 32 || c > 126 {
+            let hex: Str = h_s("0123456789abcdef");
+            out = str_cat(out, str_cat(str_cat(h_s("\\x"),
+                eu_sub(hex, c / 16, 1)), eu_sub(hex, c % 16, 1)));
+        }
+        else { out = str_cat(out, eu_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return h_s("1"); };
+    return h_s("0");
+}
+
+fn h_opt(o: Option<Str>) -> Str {
+    return match o {
+        Some(v) => { h_esc(v) },
+        None => { h_s("-") }
+    };
+}
+
+fn h_hex64(v: u64) -> Str {
+    let hex: Str = h_s("0123456789abcdef");
+    let out: Str = h_s("");
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let nibble: i64 = ((v >> (shift as u64)) & 15) as i64;
+        out = str_cat(out, eu_sub(hex, nibble, 1));
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn h_show_json(value: &Json) -> Str {
+    return match value {
+        Json::Null => { h_s("null") },
+        Json::Bool(b) => { if b { h_s("true") } else { h_s("false") } },
+        Json::Int(i) => { str_cat(h_s("i"), eu_int_str(i)) },
+        Json::Float(bits) => { str_cat(h_s("f"), h_hex64(bits)) },
+        Json::Text(s) => { str_cat(h_s("s:"), h_esc(s)) },
+        Json::Arr(items) => {
+            let out: Str = h_s("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, h_s(",")); };
+                out = str_cat(out, h_show_json(&items[i]));
+                i = i + 1;
+            }
+            str_cat(out, h_s("]"))
+        },
+        Json::Obj(fields) => {
+            let out: Str = h_s("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, h_s(";")); };
+                out = str_cat(out, str_cat(str_cat(h_esc(fields[i].key), h_s("=")),
+                    h_show_json(&fields[i].value)));
+                i = i + 1;
+            }
+            str_cat(out, h_s("}"))
+        }
+    };
+}
+
+fn h_opt_json(has: bool, value: &Json) -> Str {
+    if has { return h_show_json(value); };
+    return h_s("-");
+}
+
+fn h_enc_msg(m: &EuMessage) -> Str {
+    return match m {
+        EuMessage::User(t) => { str_cat(str_cat(h_s("U("), h_esc(t)), h_s(")")) },
+        EuMessage::Assistant(t) => {
+            str_cat(str_cat(h_s("A("), h_esc(t)), h_s(")"))
+        },
+        EuMessage::ToolCall(tc) => {
+            str_cat(str_cat(str_cat(str_cat(h_s("TC("), h_esc(tc.id)),
+                h_s(",")), h_esc(tc.name)), h_s(")"))
+        },
+        EuMessage::ToolResult(tr) => {
+            str_cat(str_cat(str_cat(str_cat(str_cat(h_s("TR("), h_esc(tr.id)),
+                h_s(",")), h_esc(tr.name)), h_s(",")),
+                str_cat(h_show_json(&tr.result), h_s(")")))
+        },
+        EuMessage::System(t) => { str_cat(str_cat(h_s("S("), h_esc(t)), h_s(")")) },
+        EuMessage::Effort(e) => {
+            str_cat(str_cat(str_cat(str_cat(h_s("E("), h_opt(e.effort)),
+                h_s("|")), h_opt(e.previous)), h_s(")"))
+        }
+    };
+}
+
+fn h_enc_msgs(msgs: &Vec<EuMessage>) -> Str {
+    let out: Str = h_s("[");
+    let i: i64 = 0;
+    while i < len(msgs) {
+        if i > 0 { out = str_cat(out, h_s(" ~ ")); };
+        out = str_cat(out, h_enc_msg(&msgs[i]));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_u(t: string) -> EuMessage { return EuMessage::User(h_s(t)); }
+fn h_a(t: string) -> EuMessage { return EuMessage::Assistant(h_s(t)); }
+fn h_sys(t: string) -> EuMessage { return EuMessage::System(h_s(t)); }
+
+fn h_tc(id: string, name: string) -> EuMessage {
+    return EuMessage::ToolCall(EuToolCall { id: h_s(id), name: h_s(name) });
+}
+
+fn h_tr(id: string, name: string, result: Json) -> EuMessage {
+    return EuMessage::ToolResult(EuToolResult {
+        id: h_s(id), name: h_s(name), result: result });
+}
+
+fn h_eff(e: Option<Str>, p: Option<Str>) -> EuMessage {
+    return EuMessage::Effort(EuEffort { effort: e, previous: p });
+}
+
+fn h_some(s: string) -> Option<Str> { return Some(h_s(s)); }
+
+fn h_conv() -> Vec<EuMessage> {
+    let msgs: Vec<EuMessage> = Vec::new();
+    let eu_tmp_1: EuMessage = h_u("Before.");
+    eu_msg_push(&msgs, &eu_tmp_1);
+    let eu_tmp_2: EuMessage = h_eff(h_some("low"), h_some("high"));
+    eu_msg_push(&msgs, &eu_tmp_2);
+    let eu_tmp_3: EuMessage = h_u("After.");
+    eu_msg_push(&msgs, &eu_tmp_3);
+    return msgs;
+}
+
+fn h_req(id: string, protocol: EuProtocol, msgs: Vec<EuMessage>) -> EuRequest {
+    return eu_request(h_s(id), protocol, msgs);
+}
+
+fn h_proto_name(p: EuProtocol) -> Str {
+    return match p {
+        EuProtocol::AnthropicMessages => { h_s("anthropic") },
+        EuProtocol::MantleMessages => { h_s("mantle") },
+        EuProtocol::WrappedMessages => { h_s("wrapped") },
+        EuProtocol::OpenaiResponses => { h_s("openai") },
+        EuProtocol::OpenResponses => { h_s("open") },
+        EuProtocol::Other => { h_s("other") }
+    };
+}
+
+fn h_ov_name(ov: Option<bool>) -> Str {
+    return match ov {
+        Some(v) => { if v { h_s("t") } else { h_s("f") } },
+        None => { h_s("n") }
+    };
+}
+
+fn h_ids_a1(out: &Vec<Str>) {
+    out.push(h_s("claude-opus-5"));
+    out.push(h_s("claude-opus-5-20260901"));
+    out.push(h_s("anthropic/claude-opus-5"));
+    out.push(h_s("claude-fable-5-1"));
+    out.push(h_s("claude-mythos-5-1"));
+    out.push(h_s("claude-opus-5-5"));
+    out.push(h_s("claude-sonnet-5-5"));
+    out.push(h_s("anthropic/claude-sonnet-5-5"));
+    out.push(h_s("claude-sonnet-6"));
+    out.push(h_s("claude-haiku-6"));
+    out.push(h_s("claude-fable-5"));
+    out.push(h_s("claude-opus-4-8"));
+    out.push(h_s("claude-sonnet-5"));
+    out.push(h_s("claude-sonnet-5-20260801"));
+    out.push(h_s("kimi-k2.5"));
+}
+
+fn h_ids_a2(out: &Vec<Str>) {
+    out.push(h_s("claude-opus-4-7"));
+    out.push(h_s("claude-opus-4-8-20260101"));
+    out.push(h_s("us.anthropic.claude-sonnet-4-5-20250929-v1:0"));
+    out.push(h_s("anthropic.claude-opus-5"));
+    out.push(h_s("claude-opus-10-2"));
+    out.push(h_s("CLAUDE-OPUS-5-5"));
+    out.push(h_s("claude-haiku-4-5"));
+    out.push(h_s("claude-opus-5.1"));
+    out.push(h_s("claude-opus-5.12"));
+    out.push(h_s("claude-opus-5.123"));
+    out.push(h_s("claude-opus-5-123"));
+    out.push(h_s("claude-opus-5x"));
+    out.push(h_s("xclaude-opus-5"));
+    out.push(h_s("x.claude-opus-5"));
+    out.push(h_s("claude-opus-5@vertex"));
+}
+
+fn h_ids_a3(out: &Vec<Str>) {
+    out.push(h_s("claude-opus-5:foo"));
+    out.push(h_s("claude-opus-"));
+    out.push(h_s("claude--5"));
+    out.push(h_s("claude-5"));
+    out.push(h_s("test-model"));
+    out.push(h_s(""));
+    out.push(h_s("claude-opus-05"));
+    out.push(h_s("claude-opus-5-01"));
+    out.push(h_s("claude-opus-5-"));
+    out.push(h_s("claude-opus-5."));
+    out.push(h_s("claude-opus-5.x"));
+    out.push(h_s("claude-opus-5.1x"));
+    out.push(h_s("claude-opus-5-1x"));
+    out.push(h_s("a/claude-opus-5/b"));
+    out.push(h_s("claude-opus-5-5-20260101"));
+}
+
+fn h_anthropic_ids() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    h_ids_a1(&out);
+    h_ids_a2(&out);
+    h_ids_a3(&out);
+    return out;
+}
+
+fn h_ids_r1(out: &Vec<Str>) {
+    out.push(h_s("gpt-6-astra"));
+    out.push(h_s("openai/gpt-6-astra"));
+    out.push(h_s("gpt-6-sol"));
+    out.push(h_s("gpt-6-luna"));
+    out.push(h_s("gpt-6"));
+    out.push(h_s("gpt-6.1-sol"));
+    out.push(h_s("GPT-6.1-SOL"));
+    out.push(h_s("gpt-6-astra-2026-09-01"));
+    out.push(h_s("gpt-6-sol-pro"));
+    out.push(h_s("gpt-7"));
+    out.push(h_s("openai/gpt-7.2-new-family"));
+    out.push(h_s("gpt-10.1"));
+    out.push(h_s("gpt-5"));
+    out.push(h_s("gpt-5.6-sol"));
+    out.push(h_s("gpt-5.10"));
+    out.push(h_s("not-gpt-6-sol"));
+}
+
+fn h_ids_r2(out: &Vec<Str>) {
+    out.push(h_s("gpt-6foo"));
+    out.push(h_s("gpt-6.x-sol"));
+    out.push(h_s("future-model"));
+    out.push(h_s("gpt-6."));
+    out.push(h_s("gpt-6.1.2"));
+    out.push(h_s("gpt-06"));
+    out.push(h_s("gpt-6-"));
+    out.push(h_s("/gpt-6"));
+    out.push(h_s("a/gpt-6"));
+    out.push(h_s("agpt-6"));
+    out.push(h_s("gpt-"));
+    out.push(h_s("gpt-100"));
+    out.push(h_s("gpt-6.10"));
+    out.push(h_s("gpt-5.6"));
+    out.push(h_s("x/gpt-5/y/gpt-7"));
+    out.push(h_s("gpt-5/gpt-7"));
+}
+
+fn h_responses_ids() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    h_ids_r1(&out);
+    h_ids_r2(&out);
+    return out;
+}
+
+fn h_section_claude_version() {
+    let ids: Vec<Str> = h_anthropic_ids();
+    let i: i64 = 0;
+    while i < len(ids) {
+        let v: Str = match eu_claude_version(ids[i]) {
+            Some(cv) => {
+                str_cat(str_cat(str_cat(str_cat(h_esc(cv.family), h_s(",")),
+                    eu_int_str(cv.major)), h_s(",")), eu_int_str(cv.minor))
+            },
+            None => { h_s("-") }
+        };
+        str_println(str_cat(str_cat(str_cat(h_s("cv "), h_esc(ids[i])),
+            h_s(" = ")), v));
+        i = i + 1;
+    }
+}
+
+fn h_sa_line(id: Str, ov: Option<bool>, th: Option<Str>) {
+    let r: EuRequest = eu_request(id, EuProtocol::AnthropicMessages, h_conv());
+    r.updates_override = ov;
+    r.thinking = th;
+    let line: Str = h_s("sa ");
+    line = str_cat(line, h_esc(id));
+    line = str_cat(line, str_cat(h_s(" ov="), h_ov_name(ov)));
+    line = str_cat(line, str_cat(h_s(" th="), h_opt(th)));
+    line = str_cat(line, str_cat(h_s(" sup="), h_bool(eu_supports(&r))));
+    line = str_cat(line, str_cat(h_s(" anth="), h_bool(eu_supports_anthropic(&r))));
+    line = str_cat(line, str_cat(h_s(" mantle="), h_bool(eu_supports_mantle(&r))));
+    line = str_cat(line, str_cat(h_s(" native="),
+        h_bool(eu_supports_native_system_updates(&r))));
+    str_println(line);
+}
+
+fn h_section_supports_anthropic() {
+    let ids: Vec<Str> = h_anthropic_ids();
+    let i: i64 = 0;
+    while i < len(ids) {
+        let ovs: i64 = 0;
+        while ovs < 3 {
+            let ov: Option<bool> = None;
+            if ovs == 1 { ov = Some(true); };
+            if ovs == 2 { ov = Some(false); };
+            let ths: i64 = 0;
+            while ths < 5 {
+                let th: Option<Str> = None;
+                if ths == 1 { th = h_some("disabled"); };
+                if ths == 2 { th = h_some("between_tools"); };
+                if ths == 3 { th = h_some("enabled"); };
+                if ths == 4 { th = h_some("adaptive"); };
+                h_sa_line(ids[i], ov, th);
+                ths = ths + 1;
+            }
+            ovs = ovs + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn h_section_supports_responses() {
+    let ids: Vec<Str> = h_responses_ids();
+    let i: i64 = 0;
+    while i < len(ids) {
+        let ovs: i64 = 0;
+        while ovs < 3 {
+            let ov: Option<bool> = None;
+            if ovs == 1 { ov = Some(true); };
+            if ovs == 2 { ov = Some(false); };
+            let r: EuRequest = eu_request(ids[i], EuProtocol::OpenaiResponses, h_conv());
+            r.updates_override = ov;
+            let line: Str = h_s("sr ");
+            line = str_cat(line, h_esc(ids[i]));
+            line = str_cat(line, str_cat(h_s(" ov="), h_ov_name(ov)));
+            line = str_cat(line, str_cat(h_s(" sup="), h_bool(eu_supports(&r))));
+            line = str_cat(line, str_cat(h_s(" oai="),
+                h_bool(eu_supports_openai_responses(&r))));
+            str_println(line);
+            ovs = ovs + 1;
+        }
+        i = i + 1;
+    }
+    h_section_supports_blockers();
+}
+
+fn h_srb_line(id: Str, cm: i64, per: i64, rm: i64, brm: i64) {
+    let r: EuRequest = eu_request(id, EuProtocol::OpenaiResponses, h_conv());
+    if cm == 1 {
+        r.has_context_management = true;
+        r.context_management = eu_arr1(eu_obj1("type", eu_str(h_s("compaction"))));
+    };
+    if per == 1 { r.persistent_reasoning = true; };
+    if rm == 1 { r.reasoning_mode = h_some("pro"); };
+    if rm == 2 { r.reasoning_mode = h_some("auto"); };
+    if brm == 1 { r.body_reasoning_mode = h_some("pro"); };
+    let line: Str = h_s("srb ");
+    line = str_cat(line, h_esc(id));
+    line = str_cat(line, str_cat(h_s(" cm="), h_bool(cm == 1)));
+    line = str_cat(line, str_cat(h_s(" per="), h_bool(per == 1)));
+    line = str_cat(line, str_cat(h_s(" rm="), h_opt(r.reasoning_mode)));
+    line = str_cat(line, str_cat(h_s(" brm="), h_opt(r.body_reasoning_mode)));
+    line = str_cat(line, str_cat(h_s(" sup="), h_bool(eu_supports(&r))));
+    str_println(line);
+}
+
+fn h_section_supports_blockers() {
+    let ids: Vec<Str> = Vec::new();
+    ids.push(h_s("gpt-6-astra"));
+    ids.push(h_s("gpt-5"));
+    ids.push(h_s("gpt-7"));
+    let i: i64 = 0;
+    while i < len(ids) {
+        let cm: i64 = 0;
+        while cm < 2 {
+            let per: i64 = 0;
+            while per < 2 {
+                let rm: i64 = 0;
+                while rm < 3 {
+                    let brm: i64 = 0;
+                    while brm < 2 {
+                        h_srb_line(ids[i], cm, per, rm, brm);
+                        brm = brm + 1;
+                    }
+                    rm = rm + 1;
+                }
+                per = per + 1;
+            }
+            cm = cm + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn h_section_supports_wrapped() {
+    let protos: Vec<EuProtocol> = Vec::new();
+    protos.push(EuProtocol::WrappedMessages);
+    protos.push(EuProtocol::OpenResponses);
+    protos.push(EuProtocol::Other);
+    protos.push(EuProtocol::MantleMessages);
+    let ids: Vec<Str> = Vec::new();
+    ids.push(h_s("claude-opus-5"));
+    ids.push(h_s("claude-opus-5-5"));
+    ids.push(h_s("gpt-6"));
+    ids.push(h_s("test-model"));
+    let p: i64 = 0;
+    while p < len(protos) {
+        let ovs: i64 = 0;
+        while ovs < 3 {
+            let ov: Option<bool> = None;
+            if ovs == 1 { ov = Some(true); };
+            if ovs == 2 { ov = Some(false); };
+            let i: i64 = 0;
+            while i < len(ids) {
+                let r: EuRequest = eu_request(ids[i], protos[p], h_conv());
+                r.updates_override = ov;
+                let line: Str = h_s("sw ");
+                line = str_cat(line, h_proto_name(protos[p]));
+                line = str_cat(line, str_cat(h_s(" "), h_esc(ids[i])));
+                line = str_cat(line, str_cat(h_s(" ov="), h_ov_name(ov)));
+                line = str_cat(line, str_cat(h_s(" sup="), h_bool(eu_supports(&r))));
+                str_println(line);
+                i = i + 1;
+            }
+            ovs = ovs + 1;
+        }
+        p = p + 1;
+    }
+}
+
+fn h_case_empty() -> Vec<EuMessage> { return Vec::new(); }
+
+fn h_case_plain() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_4: EuMessage = h_u("a");
+    eu_msg_push(&m, &eu_tmp_4);
+    let eu_tmp_5: EuMessage = h_a("b");
+    eu_msg_push(&m, &eu_tmp_5);
+    return m;
+}
+
+fn h_case_markers() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_6: EuMessage = h_eff(h_some("low"), None);
+    eu_msg_push(&m, &eu_tmp_6);
+    let eu_tmp_7: EuMessage = h_eff(None, h_some("low"));
+    eu_msg_push(&m, &eu_tmp_7);
+    return m;
+}
+
+fn h_case_toolhold() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_8: EuMessage = h_u("q");
+    eu_msg_push(&m, &eu_tmp_8);
+    let eu_tmp_9: EuMessage = h_tc("c1", "lookup");
+    eu_msg_push(&m, &eu_tmp_9);
+    let eu_tmp_10: EuMessage = h_eff(h_some("low"), h_some("high"));
+    eu_msg_push(&m, &eu_tmp_10);
+    let eu_tmp_11: EuMessage = h_tr("c1", "lookup", eu_obj1("temp", Json::Int(72)));
+    eu_msg_push(&m, &eu_tmp_11);
+    let eu_tmp_12: EuMessage = h_u("next");
+    eu_msg_push(&m, &eu_tmp_12);
+    return m;
+}
+
+fn h_case_syshold() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_13: EuMessage = h_tc("c1", "n");
+    eu_msg_push(&m, &eu_tmp_13);
+    let eu_tmp_14: EuMessage = h_sys("s1");
+    eu_msg_push(&m, &eu_tmp_14);
+    let eu_tmp_15: EuMessage = h_tr("c1", "n", eu_str(h_s("ok")));
+    eu_msg_push(&m, &eu_tmp_15);
+    let eu_tmp_16: EuMessage = h_sys("after");
+    eu_msg_push(&m, &eu_tmp_16);
+    return m;
+}
+
+fn h_case_twopending() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_17: EuMessage = h_tc("c1", "n");
+    eu_msg_push(&m, &eu_tmp_17);
+    let eu_tmp_18: EuMessage = h_tc("c2", "n");
+    eu_msg_push(&m, &eu_tmp_18);
+    let eu_tmp_19: EuMessage = h_sys("s");
+    eu_msg_push(&m, &eu_tmp_19);
+    let eu_tmp_20: EuMessage = h_tr("c2", "n", eu_str(h_s("r2")));
+    eu_msg_push(&m, &eu_tmp_20);
+    let eu_tmp_21: EuMessage = h_eff(h_some("low"), None);
+    eu_msg_push(&m, &eu_tmp_21);
+    let eu_tmp_22: EuMessage = h_tr("c1", "n", eu_str(h_s("r1")));
+    eu_msg_push(&m, &eu_tmp_22);
+    let eu_tmp_23: EuMessage = h_u("end");
+    eu_msg_push(&m, &eu_tmp_23);
+    return m;
+}
+
+fn h_case_unknownresult() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_24: EuMessage = h_tr("cx", "n", eu_str(h_s("r")));
+    eu_msg_push(&m, &eu_tmp_24);
+    let eu_tmp_25: EuMessage = h_sys("s");
+    eu_msg_push(&m, &eu_tmp_25);
+    return m;
+}
+
+fn h_case_dupcalls() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_26: EuMessage = h_tc("c1", "n");
+    eu_msg_push(&m, &eu_tmp_26);
+    let eu_tmp_27: EuMessage = h_tc("c1", "n");
+    eu_msg_push(&m, &eu_tmp_27);
+    let eu_tmp_28: EuMessage = h_sys("s");
+    eu_msg_push(&m, &eu_tmp_28);
+    let eu_tmp_29: EuMessage = h_tr("c1", "n", eu_str(h_s("r")));
+    eu_msg_push(&m, &eu_tmp_29);
+    let eu_tmp_30: EuMessage = h_u("x");
+    eu_msg_push(&m, &eu_tmp_30);
+    return m;
+}
+
+fn h_case_resultfirst() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_31: EuMessage = h_tr("c1", "n", eu_str(h_s("r")));
+    eu_msg_push(&m, &eu_tmp_31);
+    let eu_tmp_32: EuMessage = h_tc("c1", "n");
+    eu_msg_push(&m, &eu_tmp_32);
+    let eu_tmp_33: EuMessage = h_sys("s");
+    eu_msg_push(&m, &eu_tmp_33);
+    return m;
+}
+
+fn h_case_nested() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_34: EuMessage = h_u("a");
+    eu_msg_push(&m, &eu_tmp_34);
+    let eu_tmp_35: EuMessage = h_tc("c1", "n");
+    eu_msg_push(&m, &eu_tmp_35);
+    let eu_tmp_36: EuMessage = h_a("mid");
+    eu_msg_push(&m, &eu_tmp_36);
+    let eu_tmp_37: EuMessage = h_sys("s");
+    eu_msg_push(&m, &eu_tmp_37);
+    let eu_tmp_38: EuMessage = h_tr("c1", "n", eu_str(h_s("r")));
+    eu_msg_push(&m, &eu_tmp_38);
+    let eu_tmp_39: EuMessage = h_eff(h_some("high"), h_some("low"));
+    eu_msg_push(&m, &eu_tmp_39);
+    let eu_tmp_40: EuMessage = h_tc("c2", "n");
+    eu_msg_push(&m, &eu_tmp_40);
+    let eu_tmp_41: EuMessage = h_tr("c2", "n", eu_str(h_s("r2")));
+    eu_msg_push(&m, &eu_tmp_41);
+    return m;
+}
+
+fn h_case_heldend() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_42: EuMessage = h_tc("c1", "n");
+    eu_msg_push(&m, &eu_tmp_42);
+    let eu_tmp_43: EuMessage = h_sys("s1");
+    eu_msg_push(&m, &eu_tmp_43);
+    let eu_tmp_44: EuMessage = h_eff(h_some("low"), None);
+    eu_msg_push(&m, &eu_tmp_44);
+    let eu_tmp_45: EuMessage = h_sys("s2");
+    eu_msg_push(&m, &eu_tmp_45);
+    return m;
+}
+
+fn h_case_effvariants() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_46: EuMessage = h_eff(None, None);
+    eu_msg_push(&m, &eu_tmp_46);
+    let eu_tmp_47: EuMessage = h_u("x");
+    eu_msg_push(&m, &eu_tmp_47);
+    let eu_tmp_48: EuMessage = h_eff(h_some("low"), None);
+    eu_msg_push(&m, &eu_tmp_48);
+    return m;
+}
+
+fn h_case_driftmulti() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_49: EuMessage = h_eff(h_some("low"), h_some("high"));
+    eu_msg_push(&m, &eu_tmp_49);
+    let eu_tmp_50: EuMessage = h_u("x");
+    eu_msg_push(&m, &eu_tmp_50);
+    let eu_tmp_51: EuMessage = h_eff(h_some("med"), h_some("low"));
+    eu_msg_push(&m, &eu_tmp_51);
+    return m;
+}
+
+fn h_case_sysmix() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_52: EuMessage = h_tc("c1", "n");
+    eu_msg_push(&m, &eu_tmp_52);
+    let eu_tmp_53: EuMessage = h_eff(h_some("low"), None);
+    eu_msg_push(&m, &eu_tmp_53);
+    let eu_tmp_54: EuMessage = h_sys("s");
+    eu_msg_push(&m, &eu_tmp_54);
+    let eu_tmp_55: EuMessage = h_tr("c1", "n", eu_str(h_s("r")));
+    eu_msg_push(&m, &eu_tmp_55);
+    return m;
+}
+
+fn h_run_case(name: string, msgs: Vec<EuMessage>) {
+    str_println(str_cat(str_cat(str_cat(h_s("case "), h_s(name)), h_s(" in=")),
+        h_enc_msgs(&msgs)));
+    let base: EuRequest = eu_request(h_s("claude-opus-5"),
+        EuProtocol::AnthropicMessages, eu_copy_messages(&msgs));
+    let stripped: EuRequest = eu_strip_effort_updates(eu_request_copy(&base));
+    str_println(str_cat(h_s(" strip="), h_enc_msgs(&stripped.messages)));
+    let applied_a: EuRequest = eu_apply_effort_updates(eu_request_copy(&base));
+    str_println(str_cat(h_s(" applyA="), h_enc_msgs(&applied_a.messages)));
+    let other: EuRequest = eu_request(h_s("gemini-3.5-flash"),
+        EuProtocol::Other, eu_copy_messages(&msgs));
+    let applied_o: EuRequest = eu_apply_effort_updates(other);
+    str_println(str_cat(h_s(" applyO="), h_enc_msgs(&applied_o.messages)));
+    let normed: Vec<EuMessage> = eu_normalize_tool_history(&msgs);
+    str_println(str_cat(h_s(" norm="), h_enc_msgs(&normed)));
+    let c: i64 = 0;
+    while c < 4 {
+        let cur: Option<Str> = None;
+        if c == 1 { cur = h_some("low"); };
+        if c == 2 { cur = h_some("high"); };
+        if c == 3 { cur = h_some("med"); };
+        let resolved: EuResolved = eu_resolve_effort_updates(&base, cur);
+        let line: Str = h_s(" resolve cur=");
+        line = str_cat(line, h_opt(cur));
+        line = str_cat(line, str_cat(h_s(" frozen="), h_opt(resolved.frozen)));
+        line = str_cat(line, str_cat(h_s(" msgs="),
+            h_enc_msgs(&resolved.request.messages)));
+        str_println(line);
+        c = c + 1;
+    }
+}
+
+fn h_section_messages() {
+    h_run_case("empty", h_case_empty());
+    h_run_case("plain", h_case_plain());
+    h_run_case("conv", h_conv());
+    h_run_case("markers", h_case_markers());
+    h_run_case("toolhold", h_case_toolhold());
+    h_run_case("syshold", h_case_syshold());
+    h_run_case("twopending", h_case_twopending());
+    h_run_case("unknownresult", h_case_unknownresult());
+    h_run_case("dupcalls", h_case_dupcalls());
+    h_run_case("resultfirst", h_case_resultfirst());
+    h_run_case("nested", h_case_nested());
+    h_run_case("heldend", h_case_heldend());
+    h_run_case("effvariants", h_case_effvariants());
+    h_run_case("driftmulti", h_case_driftmulti());
+    h_run_case("sysmix", h_case_sysmix());
+}
+
+fn h_print_anthropic(name: string, request: EuRequest) {
+    let out: EuAnthropicOut = eu_compile_anthropic(request);
+    let line: Str = h_s("anth ");
+    line = str_cat(line, h_s(format("{}", name)));
+    line = str_cat(line, str_cat(h_s(" msgs="), h_show_json(&out.messages)));
+    line = str_cat(line, str_cat(h_s(" oc="),
+        h_opt_json(out.has_output_config, &out.output_config)));
+    str_println(line);
+    str_println(str_cat(str_cat(str_cat(h_s("anthj "), h_s(name)), h_s(" ")),
+        h_esc(eu_json_to_string(&out.messages))));
+}
+
+fn h_format() -> Json {
+    return eu_obj2("type", eu_str(h_s("json_schema")),
+        "schema", eu_obj1("type", eu_str(h_s("object"))));
+}
+
+fn h_msgs_a3() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_56: EuMessage = h_u("One.");
+    eu_msg_push(&m, &eu_tmp_56);
+    let eu_tmp_57: EuMessage = h_eff(h_some("low"), None);
+    eu_msg_push(&m, &eu_tmp_57);
+    let eu_tmp_58: EuMessage = h_u("Two.");
+    eu_msg_push(&m, &eu_tmp_58);
+    let eu_tmp_59: EuMessage = h_eff(None, h_some("low"));
+    eu_msg_push(&m, &eu_tmp_59);
+    let eu_tmp_60: EuMessage = h_u("Three.");
+    eu_msg_push(&m, &eu_tmp_60);
+    return m;
+}
+
+fn h_msgs_a5() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_61: EuMessage = h_u("first");
+    eu_msg_push(&m, &eu_tmp_61);
+    let eu_tmp_62: EuMessage = h_a("reply");
+    eu_msg_push(&m, &eu_tmp_62);
+    let eu_tmp_63: EuMessage = h_u("latest");
+    eu_msg_push(&m, &eu_tmp_63);
+    let eu_tmp_64: EuMessage = h_eff(h_some("low"), h_some("high"));
+    eu_msg_push(&m, &eu_tmp_64);
+    return m;
+}
+
+fn h_msgs_a8() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_65: EuMessage = h_u("a");
+    eu_msg_push(&m, &eu_tmp_65);
+    let eu_tmp_66: EuMessage = h_tc("c1", "n");
+    eu_msg_push(&m, &eu_tmp_66);
+    let eu_tmp_67: EuMessage = h_tr("c1", "n", eu_str(h_s("r")));
+    eu_msg_push(&m, &eu_tmp_67);
+    return m;
+}
+
+fn h_msgs_a10() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_68: EuMessage = h_u("Weather?");
+    eu_msg_push(&m, &eu_tmp_68);
+    let eu_tmp_69: EuMessage = h_tc("call_1", "lookup");
+    eu_msg_push(&m, &eu_tmp_69);
+    let eu_tmp_70: EuMessage = h_eff(h_some("low"), h_some("high"));
+    eu_msg_push(&m, &eu_tmp_70);
+    let eu_tmp_71: EuMessage = h_tr("call_1", "lookup", eu_obj1("temp", Json::Int(72)));
+    eu_msg_push(&m, &eu_tmp_71);
+    return m;
+}
+
+fn h_msgs_a11() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_72: EuMessage = h_u("Fix it.");
+    eu_msg_push(&m, &eu_tmp_72);
+    let eu_tmp_73: EuMessage = h_a("Done.");
+    eu_msg_push(&m, &eu_tmp_73);
+    let eu_tmp_74: EuMessage = h_eff(h_some("low"), h_some("high"));
+    eu_msg_push(&m, &eu_tmp_74);
+    let eu_tmp_75: EuMessage = h_sys("Update.");
+    eu_msg_push(&m, &eu_tmp_75);
+    let eu_tmp_76: EuMessage = h_u("Next.");
+    eu_msg_push(&m, &eu_tmp_76);
+    return m;
+}
+
+fn h_anthropic_1() {
+    let r1: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_conv());
+    r1.native_effort = h_some("low");
+    h_print_anthropic("a1", r1);
+    h_print_anthropic("a2", h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_conv()));
+    let r3: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_msgs_a3());
+    r3.has_format = true;
+    r3.format = h_format();
+    h_print_anthropic("a3", r3);
+    let r4: EuRequest = h_req("claude-sonnet-5", EuProtocol::AnthropicMessages, h_conv());
+    r4.native_effort = h_some("low");
+    h_print_anthropic("a4", r4);
+    let r5: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_msgs_a5());
+    r5.native_effort = h_some("low");
+    r5.cache_auto = true;
+    h_print_anthropic("a5", r5);
+}
+
+fn h_msgs_pair(first: EuMessage, second: EuMessage) -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_77: EuMessage = first;
+    eu_msg_push(&m, &eu_tmp_77);
+    let eu_tmp_78: EuMessage = second;
+    eu_msg_push(&m, &eu_tmp_78);
+    return m;
+}
+
+fn h_msgs_single(msg: EuMessage) -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_79: EuMessage = msg;
+    eu_msg_push(&m, &eu_tmp_79);
+    return m;
+}
+
+fn h_anthropic_2() {
+    let r6: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages,
+        h_msgs_pair(h_u("a"), h_a("b")));
+    r6.cache_auto = true;
+    h_print_anthropic("a6", r6);
+    let r7: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages,
+        h_msgs_single(h_eff(h_some("low"), h_some("high"))));
+    r7.native_effort = h_some("low");
+    r7.cache_auto = true;
+    h_print_anthropic("a7", r7);
+    let r8: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_msgs_a8());
+    r8.cache_auto = true;
+    h_print_anthropic("a8", r8);
+    let r9: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_conv());
+    r9.native_effort = h_some("low");
+    h_print_anthropic("a9", r9);
+    let r10: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_msgs_a10());
+    r10.native_effort = h_some("low");
+    h_print_anthropic("a10", r10);
+}
+
+fn h_msgs_a15() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_80: EuMessage = h_u("a");
+    eu_msg_push(&m, &eu_tmp_80);
+    let eu_tmp_81: EuMessage = h_sys("s1");
+    eu_msg_push(&m, &eu_tmp_81);
+    let eu_tmp_82: EuMessage = h_sys("s2");
+    eu_msg_push(&m, &eu_tmp_82);
+    let eu_tmp_83: EuMessage = h_a("b");
+    eu_msg_push(&m, &eu_tmp_83);
+    return m;
+}
+
+fn h_msgs_a16() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_84: EuMessage = h_u("a");
+    eu_msg_push(&m, &eu_tmp_84);
+    let eu_tmp_85: EuMessage = h_eff(h_some("low"), h_some("high"));
+    eu_msg_push(&m, &eu_tmp_85);
+    let eu_tmp_86: EuMessage = h_sys("s");
+    eu_msg_push(&m, &eu_tmp_86);
+    let eu_tmp_87: EuMessage = h_u("b");
+    eu_msg_push(&m, &eu_tmp_87);
+    return m;
+}
+
+fn h_msgs_a17() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_88: EuMessage = h_u("a");
+    eu_msg_push(&m, &eu_tmp_88);
+    let eu_tmp_89: EuMessage = h_sys("s");
+    eu_msg_push(&m, &eu_tmp_89);
+    let eu_tmp_90: EuMessage = h_eff(h_some("low"), h_some("high"));
+    eu_msg_push(&m, &eu_tmp_90);
+    return m;
+}
+
+fn h_anthropic_3() {
+    let r11: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_msgs_a11());
+    r11.native_effort = h_some("low");
+    h_print_anthropic("a11", r11);
+    h_print_anthropic("a12", h_req("claude-opus-4-7", EuProtocol::AnthropicMessages,
+        h_msgs_pair(h_sys("s"), h_u("a"))));
+    let m13: Vec<EuMessage> = Vec::new();
+    let eu_tmp_91: EuMessage = h_u("a");
+    eu_msg_push(&m13, &eu_tmp_91);
+    let eu_tmp_92: EuMessage = h_a("b");
+    eu_msg_push(&m13, &eu_tmp_92);
+    let eu_tmp_93: EuMessage = h_sys("s");
+    eu_msg_push(&m13, &eu_tmp_93);
+    h_print_anthropic("a13", h_req("claude-opus-4-7", EuProtocol::AnthropicMessages, m13));
+    h_print_anthropic("a14", h_req("claude-opus-4-7", EuProtocol::AnthropicMessages,
+        h_msgs_pair(h_u("a"), h_sys("s"))));
+    h_print_anthropic("a15", h_req("claude-opus-4-7", EuProtocol::AnthropicMessages, h_msgs_a15()));
+}
+
+fn h_anthropic_4() {
+    let r16: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_msgs_a16());
+    r16.native_effort = h_some("low");
+    h_print_anthropic("a16", r16);
+    let r17: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_msgs_a17());
+    r17.native_effort = h_some("low");
+    h_print_anthropic("a17", r17);
+    h_print_anthropic("a18", h_req("claude-opus-5", EuProtocol::AnthropicMessages,
+        h_msgs_single(h_sys("s"))));
+    h_print_anthropic("a19", h_req("claude-opus-5", EuProtocol::AnthropicMessages,
+        h_msgs_pair(h_sys("s"), h_a("b"))));
+    let m20: Vec<EuMessage> = Vec::new();
+    let eu_tmp_94: EuMessage = h_tc("c1", "n");
+    eu_msg_push(&m20, &eu_tmp_94);
+    let eu_tmp_95: EuMessage = h_tc("c2", "n");
+    eu_msg_push(&m20, &eu_tmp_95);
+    let eu_tmp_96: EuMessage = h_tr("c1", "n", eu_str(h_s("r1")));
+    eu_msg_push(&m20, &eu_tmp_96);
+    let eu_tmp_97: EuMessage = h_tr("c2", "n", eu_obj1("x", Json::Int(1)));
+    eu_msg_push(&m20, &eu_tmp_97);
+    h_print_anthropic("a20", h_req("claude-opus-5", EuProtocol::AnthropicMessages, m20));
+}
+
+fn h_anthropic_5() {
+    h_print_anthropic("a21", h_req("claude-opus-5", EuProtocol::AnthropicMessages,
+        h_msgs_pair(h_u("a"), h_tr("c1", "n", eu_str(h_s("r"))))));
+    h_print_anthropic("a22a", h_req("claude-opus-5", EuProtocol::AnthropicMessages,
+        h_msgs_pair(h_tc("c1", "n"), h_tr("c1", "n", Json::Float(4609434218613702656)))));
+    h_print_anthropic("a22b", h_req("claude-opus-5", EuProtocol::AnthropicMessages,
+        h_msgs_pair(h_tc("c1", "n"), h_tr("c1", "n", Json::Bool(true)))));
+    h_print_anthropic("a22c", h_req("claude-opus-5", EuProtocol::AnthropicMessages,
+        h_msgs_pair(h_tc("c1", "n"), h_tr("c1", "n", Json::Null))));
+    let arr22: Vec<Json> = Vec::new();
+    arr22.push(Json::Int(1));
+    arr22.push(eu_str(h_s("a\"b\nc")));
+    h_print_anthropic("a22d", h_req("claude-opus-5", EuProtocol::AnthropicMessages,
+        h_msgs_pair(h_tc("c1", "n"), h_tr("c1", "n", Json::Arr(arr22)))));
+    let nested: Json = eu_obj2("k\"y", eu_str(h_s("v\\x")),
+        "n", eu_obj1("f", Json::Float(4591870180066957722)));
+    h_print_anthropic("a22e", h_req("claude-opus-5", EuProtocol::AnthropicMessages,
+        h_msgs_pair(h_tc("c1", "n"), h_tr("c1", "n", nested))));
+}
+
+fn h_anthropic_6() {
+    let r23: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_conv());
+    r23.native_effort = h_some("medium");
+    h_print_anthropic("a23", r23);
+    let r24: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages,
+        h_msgs_single(h_u("a")));
+    r24.has_format = true;
+    r24.format = h_format();
+    h_print_anthropic("a24", r24);
+    let r25: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_conv());
+    r25.native_effort = h_some("low");
+    r25.has_format = true;
+    r25.format = h_format();
+    h_print_anthropic("a25", r25);
+    let r26: EuRequest = h_req("anthropic.claude-opus-5", EuProtocol::MantleMessages, h_conv());
+    r26.native_effort = h_some("low");
+    h_print_anthropic("a26", r26);
+    let r27: EuRequest = h_req("anthropic.claude-opus-5-5", EuProtocol::MantleMessages, h_conv());
+    r27.native_effort = h_some("low");
+    h_print_anthropic("a27", r27);
+}
+
+fn h_msgs_a28() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_98: EuMessage = h_u("a");
+    eu_msg_push(&m, &eu_tmp_98);
+    let eu_tmp_99: EuMessage = h_sys("s");
+    eu_msg_push(&m, &eu_tmp_99);
+    let eu_tmp_100: EuMessage = h_eff(h_some("low"), h_some("high"));
+    eu_msg_push(&m, &eu_tmp_100);
+    return m;
+}
+
+fn h_msgs_a33() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_101: EuMessage = h_u("a");
+    eu_msg_push(&m, &eu_tmp_101);
+    let eu_tmp_102: EuMessage = h_sys("s");
+    eu_msg_push(&m, &eu_tmp_102);
+    let eu_tmp_103: EuMessage = h_tc("c1", "n");
+    eu_msg_push(&m, &eu_tmp_103);
+    let eu_tmp_104: EuMessage = h_tr("c1", "n", eu_str(h_s("r")));
+    eu_msg_push(&m, &eu_tmp_104);
+    return m;
+}
+
+fn h_msgs_a34() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_105: EuMessage = h_u("a");
+    eu_msg_push(&m, &eu_tmp_105);
+    let eu_tmp_106: EuMessage = h_sys("s");
+    eu_msg_push(&m, &eu_tmp_106);
+    let eu_tmp_107: EuMessage = h_u("b");
+    eu_msg_push(&m, &eu_tmp_107);
+    let eu_tmp_108: EuMessage = h_eff(h_some("low"), h_some("high"));
+    eu_msg_push(&m, &eu_tmp_108);
+    return m;
+}
+
+fn h_msgs_a38() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_109: EuMessage = h_tc("c1", "n");
+    eu_msg_push(&m, &eu_tmp_109);
+    let eu_tmp_110: EuMessage = h_tr("c1", "n", eu_str(h_s("r1")));
+    eu_msg_push(&m, &eu_tmp_110);
+    let eu_tmp_111: EuMessage = h_eff(h_some("low"), h_some("high"));
+    eu_msg_push(&m, &eu_tmp_111);
+    let eu_tmp_112: EuMessage = h_tr("c2", "n", eu_str(h_s("r2")));
+    eu_msg_push(&m, &eu_tmp_112);
+    return m;
+}
+
+fn h_anthropic_7() {
+    let r28: EuRequest = h_req("test-model", EuProtocol::WrappedMessages, h_msgs_a28());
+    r28.updates_override = Some(true);
+    r28.native_effort = h_some("low");
+    h_print_anthropic("a28", r28);
+    let r29: EuRequest = h_req("claude-sonnet-5-5", EuProtocol::AnthropicMessages, h_conv());
+    r29.native_effort = h_some("low");
+    r29.thinking = h_some("disabled");
+    h_print_anthropic("a29", r29);
+    let r30a: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_conv());
+    r30a.updates_override = Some(false);
+    r30a.native_effort = h_some("low");
+    h_print_anthropic("a30a", r30a);
+    let r30b: EuRequest = h_req("claude-sonnet-5", EuProtocol::AnthropicMessages, h_conv());
+    r30b.updates_override = Some(true);
+    r30b.native_effort = h_some("low");
+    h_print_anthropic("a30b", r30b);
+    let r31: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, Vec::new());
+    r31.native_effort = h_some("low");
+    h_print_anthropic("a31", r31);
+}
+
+fn h_anthropic_8() {
+    let r32: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages,
+        h_msgs_single(h_eff(h_some("low"), h_some("high"))));
+    r32.native_effort = h_some("low");
+    h_print_anthropic("a32", r32);
+    h_print_anthropic("a33", h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_msgs_a33()));
+    let r34: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_msgs_a34());
+    r34.native_effort = h_some("low");
+    r34.cache_auto = true;
+    h_print_anthropic("a34", r34);
+    let m35: Vec<EuMessage> = Vec::new();
+    let eu_tmp_113: EuMessage = h_u("a");
+    eu_msg_push(&m35, &eu_tmp_113);
+    let eu_tmp_114: EuMessage = h_sys("s");
+    eu_msg_push(&m35, &eu_tmp_114);
+    let eu_tmp_115: EuMessage = h_a("b");
+    eu_msg_push(&m35, &eu_tmp_115);
+    h_print_anthropic("a35", h_req("claude-opus-4-8", EuProtocol::AnthropicMessages, m35));
+    h_print_anthropic("a36", h_req("claude-fable-5", EuProtocol::AnthropicMessages,
+        h_msgs_pair(h_sys("s"), h_u("a"))));
+    let esc_bytes: Vec<u8> = Vec::new();
+    esc_bytes.push(115);
+    esc_bytes.push(97);
+    esc_bytes.push(121);
+    esc_bytes.push(32);
+    esc_bytes.push(34);
+    esc_bytes.push(104);
+    esc_bytes.push(105);
+    esc_bytes.push(34);
+    esc_bytes.push(10);
+    esc_bytes.push(92);
+    esc_bytes.push(100);
+    esc_bytes.push(111);
+    esc_bytes.push(110);
+    esc_bytes.push(101);
+    esc_bytes.push(9);
+    esc_bytes.push(1);
+    let m37: Vec<EuMessage> = Vec::new();
+    let eu_tmp_116: EuMessage = EuMessage::Assistant(str_from_vec(esc_bytes));
+    eu_msg_push(&m37, &eu_tmp_116);
+    h_print_anthropic("a37", h_req("claude-opus-5", EuProtocol::AnthropicMessages, m37));
+    let r38: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_msgs_a38());
+    r38.native_effort = h_some("low");
+    h_print_anthropic("a38", r38);
+}
+
+fn h_section_anthropic() {
+    h_anthropic_1();
+    h_anthropic_2();
+    h_anthropic_3();
+    h_anthropic_4();
+    h_anthropic_5();
+    h_anthropic_6();
+    h_anthropic_7();
+    h_anthropic_8();
+}
+
+fn h_print_betas(name: string, msgs: &Json, existing: Option<Str>) {
+    let betas: Vec<Str> = eu_anthropic_betas(msgs, existing);
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(betas) {
+        if i > 0 { out = str_cat(out, h_s("|")); };
+        out = str_cat(out, h_esc(betas[i]));
+        i = i + 1;
+    }
+    str_println(str_cat(str_cat(str_cat(h_s("beta "), h_s(name)), h_s(" = ")), out));
+}
+
+fn h_section_betas() {
+    let r1: EuRequest = h_req("claude-opus-5", EuProtocol::AnthropicMessages, h_conv());
+    r1.native_effort = h_some("low");
+    let marker_msgs: EuAnthropicOut = eu_compile_anthropic(r1);
+    let r2: EuRequest = h_req("claude-sonnet-5", EuProtocol::AnthropicMessages, h_conv());
+    r2.native_effort = h_some("low");
+    let plain_msgs: EuAnthropicOut = eu_compile_anthropic(r2);
+    h_print_betas("b1", &marker_msgs.messages, h_some("existing-beta"));
+    h_print_betas("b2", &plain_msgs.messages, h_some("existing-beta"));
+    h_print_betas("b3", &marker_msgs.messages, None);
+    h_print_betas("b4", &marker_msgs.messages, h_some(""));
+    h_print_betas("b5", &marker_msgs.messages, h_some("a, b ,a"));
+    h_print_betas("b6", &marker_msgs.messages, h_some("interleaved-thinking-2025-05-14"));
+    h_print_betas("b7", &marker_msgs.messages, h_some("mid-conversation-output-config-2026-07-01, x"));
+    h_print_betas("b8", &marker_msgs.messages, h_some("  spaced  ,\t tabbed \n"));
+    h_print_betas("b9", &marker_msgs.messages, h_some(",,,"));
+    let eu_j_b10a: Json = Json::Null;
+    h_print_betas("b10a", &eu_j_b10a, h_some("x"));
+    let eu_j_b10b: Json = Json::Int(3);
+    h_print_betas("b10b", &eu_j_b10b, h_some("x"));
+    let eu_j_b10c: Json = eu_obj1("role", eu_str(h_s("system")));
+    h_print_betas("b10c", &eu_j_b10c, h_some("x"));
+    let eu_j_b11a: Json = eu_arr1(eu_obj1("role", eu_str(h_s("system"))));
+    h_print_betas("b11a", &eu_j_b11a, h_some("x"));
+    let eu_j_b11b: Json = eu_arr1(eu_obj2("role", eu_str(h_s("user")),
+        "output_config", eu_obj0()));
+    h_print_betas("b11b", &eu_j_b11b, h_some("x"));
+    let eu_j_b11c: Json = eu_arr1(eu_obj2("role", eu_str(h_s("system")),
+        "content", eu_arr1(eu_obj1("output_config", eu_obj0()))));
+    h_print_betas("b11c", &eu_j_b11c, h_some("x"));
+    let ff_bytes: Vec<u8> = Vec::new();
+    ff_bytes.push(32);
+    ff_bytes.push(12);
+    ff_bytes.push(32);
+    ff_bytes.push(120);
+    ff_bytes.push(32);
+    ff_bytes.push(12);
+    ff_bytes.push(32);
+    ff_bytes.push(44);
+    ff_bytes.push(121);
+    h_print_betas("b12", &marker_msgs.messages, Some(str_from_vec(ff_bytes)));
+    h_print_betas("b13", &marker_msgs.messages,
+        h_some("interleaved-thinking-2025-05-14,interleaved-thinking-2025-05-14"));
+}
+
+fn h_print_responses(name: string, request: EuRequest) {
+    let out: EuResponsesOut = eu_compile_responses(request);
+    let line: Str = h_s("resp ");
+    line = str_cat(line, h_s(format("{}", name)));
+    line = str_cat(line, str_cat(h_s(" in="), h_show_json(&out.input)));
+    line = str_cat(line, str_cat(h_s(" r="),
+        h_opt_json(out.has_reasoning, &out.reasoning)));
+    str_println(line);
+    str_println(str_cat(str_cat(str_cat(h_s("respj "), h_s(name)), h_s(" ")),
+        h_esc(eu_json_to_string(&out.input))));
+}
+
+fn h_msgs_r2() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_117: EuMessage = h_u("Before.");
+    eu_msg_push(&m, &eu_tmp_117);
+    let eu_tmp_118: EuMessage = h_eff(h_some("low"), h_some("medium"));
+    eu_msg_push(&m, &eu_tmp_118);
+    let eu_tmp_119: EuMessage = h_eff(h_some("xhigh"), h_some("low"));
+    eu_msg_push(&m, &eu_tmp_119);
+    let eu_tmp_120: EuMessage = h_u("After.");
+    eu_msg_push(&m, &eu_tmp_120);
+    return m;
+}
+
+fn h_msgs_r3() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_121: EuMessage = h_eff(h_some("low"), h_some("max"));
+    eu_msg_push(&m, &eu_tmp_121);
+    let eu_tmp_122: EuMessage = h_eff(h_some("med"), h_some("low"));
+    eu_msg_push(&m, &eu_tmp_122);
+    let eu_tmp_123: EuMessage = h_eff(h_some("high"), h_some("med"));
+    eu_msg_push(&m, &eu_tmp_123);
+    return m;
+}
+
+fn h_msgs_r4() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_124: EuMessage = h_u("One.");
+    eu_msg_push(&m, &eu_tmp_124);
+    let eu_tmp_125: EuMessage = h_eff(h_some("low"), None);
+    eu_msg_push(&m, &eu_tmp_125);
+    let eu_tmp_126: EuMessage = h_u("Two.");
+    eu_msg_push(&m, &eu_tmp_126);
+    let eu_tmp_127: EuMessage = h_eff(None, h_some("low"));
+    eu_msg_push(&m, &eu_tmp_127);
+    let eu_tmp_128: EuMessage = h_u("Three.");
+    eu_msg_push(&m, &eu_tmp_128);
+    return m;
+}
+
+fn h_responses_1() {
+    let r1: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses, h_conv());
+    r1.native_effort = h_some("low");
+    h_print_responses("r1", r1);
+    let r2: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses, h_msgs_r2());
+    r2.native_effort = h_some("xhigh");
+    h_print_responses("r2", r2);
+    let r3: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses, h_msgs_r3());
+    r3.native_effort = h_some("high");
+    h_print_responses("r3", r3);
+    h_print_responses("r4", h_req("gpt-6-astra", EuProtocol::OpenaiResponses, h_msgs_r4()));
+    let r5: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses, h_conv());
+    r5.native_effort = h_some("xhigh");
+    h_print_responses("r5", r5);
+}
+
+fn h_responses_2() {
+    let r6: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses, h_conv());
+    r6.native_effort = h_some("low");
+    r6.has_context_management = true;
+    r6.context_management = eu_arr1(eu_obj1("type", eu_str(h_s("compaction"))));
+    h_print_responses("r6", r6);
+    let r7a: EuRequest = h_req("gpt-6-sol", EuProtocol::OpenaiResponses, h_conv());
+    r7a.native_effort = h_some("low");
+    r7a.body_reasoning_mode = h_some("pro");
+    h_print_responses("r7a", r7a);
+    let r7b: EuRequest = h_req("gpt-6-sol", EuProtocol::OpenaiResponses, h_conv());
+    r7b.native_effort = h_some("low");
+    r7b.reasoning_mode = h_some("pro");
+    h_print_responses("r7b", r7b);
+    let r8: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses,
+        h_msgs_single(h_u("a")));
+    r8.reasoning_mode = h_some("auto");
+    h_print_responses("r8", r8);
+    let r9: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses, h_conv());
+    r9.native_effort = h_some("low");
+    r9.reasoning_mode = h_some("auto");
+    h_print_responses("r9", r9);
+}
+
+fn h_msgs_r11() -> Vec<EuMessage> {
+    let m: Vec<EuMessage> = Vec::new();
+    let eu_tmp_129: EuMessage = h_tc("c1", "n");
+    eu_msg_push(&m, &eu_tmp_129);
+    eu_msg_push(&m, &h_tr("c1", "n", eu_obj2("f", Json::Float(4611686018427387904),
+        "s", eu_str(h_s("x\ny")))));
+    let eu_tmp_130: EuMessage = h_tr("c2", "n", eu_str(h_s("plain")));
+    eu_msg_push(&m, &eu_tmp_130);
+    return m;
+}
+
+fn h_responses_3() {
+    h_print_responses("r10", h_req("gpt-6-astra", EuProtocol::OpenaiResponses,
+        h_msgs_pair(h_sys("be nice"), h_u("a"))));
+    h_print_responses("r11", h_req("gpt-6-astra", EuProtocol::OpenaiResponses, h_msgs_r11()));
+    let r12: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses,
+        h_msgs_pair(h_eff(h_some("low"), None), h_u("a")));
+    r12.native_effort = h_some("low");
+    h_print_responses("r12", r12);
+    let r13: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses,
+        h_msgs_pair(h_sys("s"), h_eff(h_some("low"), h_some("high"))));
+    r13.native_effort = h_some("low");
+    h_print_responses("r13", r13);
+    let r14a: EuRequest = h_req("gpt-6.2-sol", EuProtocol::OpenResponses, h_conv());
+    r14a.updates_override = Some(true);
+    r14a.native_effort = h_some("low");
+    h_print_responses("r14a", r14a);
+    let r14b: EuRequest = h_req("gpt-6.2-sol", EuProtocol::OpenResponses, h_conv());
+    r14b.native_effort = h_some("low");
+    h_print_responses("r14b", r14b);
+    let r14c: EuRequest = h_req("gpt-6.2-sol", EuProtocol::OpenResponses, h_conv());
+    r14c.updates_override = Some(false);
+    r14c.native_effort = h_some("low");
+    h_print_responses("r14c", r14c);
+}
+
+fn h_responses_4() {
+    let r15: EuRequest = h_req("test-model", EuProtocol::OpenResponses, h_conv());
+    r15.updates_override = Some(true);
+    r15.native_effort = h_some("low");
+    h_print_responses("r15", r15);
+    let r16: EuRequest = h_req("gemini-3.5-flash", EuProtocol::Other, h_conv());
+    r16.native_effort = h_some("low");
+    h_print_responses("r16", r16);
+    let r17a: EuRequest = h_req("anthropic.claude-opus-5", EuProtocol::MantleMessages, h_conv());
+    r17a.native_effort = h_some("low");
+    h_print_responses("r17a", r17a);
+    let r17b: EuRequest = h_req("anthropic.claude-opus-5-5", EuProtocol::MantleMessages, h_conv());
+    r17b.native_effort = h_some("low");
+    h_print_responses("r17b", r17b);
+    let r18: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses, Vec::new());
+    r18.native_effort = h_some("low");
+    r18.reasoning_mode = h_some("pro");
+    h_print_responses("r18", r18);
+    let r19: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses, h_conv());
+    r19.native_effort = h_some("low");
+    r19.persistent_reasoning = true;
+    h_print_responses("r19", r19);
+    let r20a: EuRequest = h_req("gpt-5.5", EuProtocol::OpenaiResponses, h_conv());
+    r20a.updates_override = Some(true);
+    r20a.native_effort = h_some("low");
+    h_print_responses("r20a", r20a);
+    let r20b: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses, h_conv());
+    r20b.updates_override = Some(false);
+    r20b.native_effort = h_some("low");
+    h_print_responses("r20b", r20b);
+}
+
+fn h_print_compact(name: string, request: EuRequest) {
+    let trig: EuResponsesOut = eu_compact_trigger_input(eu_request_copy(&request));
+    let line: Str = h_s("trig ");
+    line = str_cat(line, h_s(format("{}", name)));
+    line = str_cat(line, str_cat(h_s(" in="), h_show_json(&trig.input)));
+    line = str_cat(line, str_cat(h_s(" r="),
+        h_opt_json(trig.has_reasoning, &trig.reasoning)));
+    str_println(line);
+    let endp: EuResponsesOut = eu_compact_endpoint_input(request);
+    let line2: Str = h_s("endp ");
+    line2 = str_cat(line2, h_s(name));
+    line2 = str_cat(line2, str_cat(h_s(" in="), h_show_json(&endp.input)));
+    line2 = str_cat(line2, str_cat(h_s(" r="),
+        h_opt_json(endp.has_reasoning, &endp.reasoning)));
+    str_println(line2);
+}
+
+fn h_section_responses() {
+    h_responses_1();
+    h_responses_2();
+    h_responses_3();
+    h_responses_4();
+    let c1: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses, h_conv());
+    c1.native_effort = h_some("low");
+    h_print_compact("c1", c1);
+    let m2: Vec<EuMessage> = Vec::new();
+    let eu_tmp_131: EuMessage = h_eff(h_some("low"), h_some("max"));
+    eu_msg_push(&m2, &eu_tmp_131);
+    let eu_tmp_132: EuMessage = h_eff(h_some("high"), h_some("low"));
+    eu_msg_push(&m2, &eu_tmp_132);
+    let c2: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses, m2);
+    c2.native_effort = h_some("high");
+    h_print_compact("c2", c2);
+    let c3: EuRequest = h_req("gpt-6-astra", EuProtocol::OpenaiResponses, h_conv());
+    c3.native_effort = h_some("low");
+    c3.has_context_management = true;
+    c3.context_management = eu_arr0();
+    h_print_compact("c3", c3);
+}
+
+fn h_all_bytes() -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 256 {
+        bytes.push(i as u8);
+        i = i + 1;
+    }
+    return str_from_vec(bytes);
+}
+
+fn h_bytes_str(b1: i64, b2: i64, b3: i64, b4: i64) -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    bytes.push(b1 as u8);
+    bytes.push(b2 as u8);
+    bytes.push(b3 as u8);
+    bytes.push(b4 as u8);
+    return str_from_vec(bytes);
+}
+
+fn h_json_values_1(out: &Vec<Json>) {
+    out.push(Json::Null);
+    out.push(Json::Bool(true));
+    out.push(Json::Bool(false));
+    out.push(Json::Int(0));
+    out.push(Json::Int(0 - 1));
+    out.push(Json::Int(4611686018427387903));
+    out.push(Json::Int(0 - 4611686018427387904));
+    out.push(Json::Int(42));
+    out.push(eu_str(h_s("")));
+    out.push(eu_str(h_s("plain")));
+    out.push(eu_str(h_s("quote\"back\\slash")));
+    let bs_vec: Vec<u8> = Vec::new();
+    bs_vec.push(8 as u8);
+    out.push(eu_str(str_cat(h_s("nl\n cr\r tab\t bs"), str_from_vec(bs_vec))));
+}
+
+fn h_json_values_2(out: &Vec<Json>) {
+    out.push(eu_str(h_all_bytes()));
+    out.push(eu_str(h_bytes_str(100, 101, 108, 127)));
+    let cafe: Vec<u8> = Vec::new();
+    cafe.push(99);
+    cafe.push(97);
+    cafe.push(102);
+    cafe.push(195);
+    cafe.push(169);
+    out.push(eu_str(str_from_vec(cafe)));
+    out.push(eu_str(h_bytes_str(1, 31, 11, 12)));
+    out.push(eu_arr0());
+    let mixed: Vec<Json> = Vec::new();
+    mixed.push(Json::Int(1));
+    mixed.push(eu_str(h_s("a")));
+    mixed.push(Json::Bool(true));
+    mixed.push(Json::Null);
+    out.push(Json::Arr(mixed));
+    out.push(eu_arr1(eu_arr1(eu_arr0())));
+    out.push(eu_obj0());
+}
+
+fn h_json_values_3(out: &Vec<Json>) {
+    out.push(eu_obj2("a", Json::Int(1), "b", eu_arr1(Json::Bool(true))));
+    let dup: Vec<JsonField> = Vec::new();
+    eu_add_field(&dup, "a", Json::Int(1));
+    eu_add_field(&dup, "a", Json::Int(2));
+    out.push(Json::Obj(dup));
+    out.push(eu_obj1("k\"y", eu_str(h_s("v\n"))));
+    out.push(eu_obj1("deep", eu_obj1("x", eu_arr1(eu_obj1("y", eu_str(h_s("z")))))));
+}
+
+fn h_floats_1(out: &Vec<Json>) {
+    out.push(Json::Float(0x3ff8000000000000));
+    out.push(Json::Float(0x3fb999999999999a));
+    out.push(Json::Float(0x4415af1d78b58c40));
+    out.push(Json::Float(0x3ee4f8b588e368f1));
+    out.push(Json::Float(0x40f86a0000000000));
+    out.push(Json::Float(0x412e848000000000));
+    out.push(Json::Float(0x400921fb54442d11));
+    out.push(Json::Float(0x430c6bf526340000));
+    out.push(Json::Float(0x4132d68700000000));
+    out.push(Json::Float(0x3f202e7ef70994dd));
+    out.push(Json::Float(0x3df12e0be826d695));
+    out.push(Json::Float(0x412e847f00000000));
+    out.push(Json::Float(0x416312cff0000000));
+}
+
+fn h_floats_2(out: &Vec<Json>) {
+    out.push(Json::Float(0x3f1a36e2eb1c432d));
+    out.push(Json::Float(0x419d6f3454000000));
+    out.push(Json::Float(0x3e7ad7f29abcaf48));
+    out.push(Json::Float(0x405edd2f1a9fbe77));
+    out.push(Json::Float(0x444b1ae4d6e2ef50));
+    out.push(Json::Float(0x0000000000000001));
+    out.push(Json::Float(0x7fefffffffffffff));
+    out.push(Json::Float(0x3fe0000000000000));
+    out.push(Json::Float(0x4000000000000000));
+    out.push(Json::Float(0x4059000000000000));
+    out.push(Json::Float(0x416312d000000000));
+    out.push(Json::Float(0x3f50624cc010eb79));
+    out.push(Json::Float(0x412e847ecccccccd));
+}
+
+fn h_floats_3(out: &Vec<Json>) {
+    out.push(Json::Float(0x412e847f33333333));
+    out.push(Json::Float(0x40fe240b33333333));
+    out.push(Json::Float(0x4132d687cccccccd));
+    out.push(Json::Float(0x3f1a36e2bf21436a));
+    out.push(Json::Float(0x3f1a36e4a2ea40ca));
+    out.push(Json::Float(0x7ff0000000000000));
+    out.push(Json::Float(0xfff0000000000000));
+    out.push(Json::Float(0x7ff8000000000000));
+    out.push(Json::Float(0xfff8000000000000));
+    out.push(Json::Float(0x8000000000000000));
+    out.push(Json::Float(0x0000000000000000));
+    out.push(Json::Float(0xbff8000000000000));
+    out.push(Json::Float(0x7ff0000000000001));
+}
+
+fn h_section_json() {
+    let values: Vec<Json> = Vec::new();
+    h_json_values_1(&values);
+    h_json_values_2(&values);
+    h_json_values_3(&values);
+    h_floats_1(&values);
+    h_floats_2(&values);
+    h_floats_3(&values);
+    let i: i64 = 0;
+    while i < len(values) {
+        str_println(str_cat(str_cat(str_cat(h_s("jsj "), eu_int_str(i)), h_s(" = ")),
+            h_show_json(&values[i])));
+        str_println(str_cat(str_cat(str_cat(h_s("jts "), eu_int_str(i)), h_s(" = ")),
+            h_esc(eu_json_to_string(&values[i]))));
+        i = i + 1;
+    }
+}
+
+fn h_section_wrapped() {
+    let apis: Vec<EuWrappedApi> = eu_wrapped_apis();
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(apis) {
+        if i > 0 { out = str_cat(out, h_s(",")); };
+        out = str_cat(out, str_cat(str_cat(h_esc(apis[i].provider), h_s("/")),
+            h_esc(apis[i].api_name)));
+        i = i + 1;
+    }
+    str_println(str_cat(h_s("wrap = "), out));
+    let names: Vec<Str> = Vec::new();
+    names.push(h_s("messages"));
+    names.push(h_s("responses"));
+    names.push(h_s(""));
+    names.push(h_s("Messages"));
+    names.push(h_s("x"));
+    names.push(h_s("message"));
+    let j: i64 = 0;
+    while j < len(names) {
+        str_println(str_cat(str_cat(str_cat(h_s("wproto "), h_esc(names[j])),
+            h_s(" = ")), h_proto_name(eu_wrapped_protocol(names[j]))));
+        j = j + 1;
+    }
+    str_println(str_cat(str_cat(str_cat(h_s("defaults = "),
+        eu_anthropic_default_effort()), h_s(" ")), eu_responses_default_effort()));
+}
+
+fn main() -> i64 {
+    h_section_claude_version();
+    h_section_supports_anthropic();
+    h_section_supports_responses();
+    h_section_supports_wrapped();
+    h_section_messages();
+    h_section_anthropic();
+    h_section_betas();
+    h_section_responses();
+    h_section_json();
+    h_section_wrapped();
+    return 0;
+}
