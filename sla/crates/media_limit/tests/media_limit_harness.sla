@@ -1,0 +1,943 @@
+// Differential harness for the media_limit crate. Mirrors
+// oracle_media_limit.ml line for line over the same cases.
+@import "../src/media_limit.sla"
+
+fn h_hex_digit(v: i64) -> Str {
+    if v < 10 {
+        let out: Vec<u8> = Vec::new();
+        out.push((48 + v) as u8);
+        return str_from_vec(out);
+    };
+    let out: Vec<u8> = Vec::new();
+    out.push((87 + v) as u8);
+    return str_from_vec(out);
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < ml_len(s) {
+        let code: i64 = ml_byte(s, i);
+        if code == 92 {
+            out = ml_cat(out, ml_s("\\\\"));
+        } else if code >= 32 && code <= 126 {
+            let one: Vec<u8> = Vec::new();
+            one.push(code as u8);
+            out = ml_cat(out, str_from_vec(one));
+        } else {
+            out = ml_cat(out, ml_s("\\x"));
+            out = ml_cat(out, h_hex_digit(code >> 4));
+            out = ml_cat(out, h_hex_digit(code & 15));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_line(name: Str, value: Str) {
+    let out: Str = ml_cat(name, ml_s(" "));
+    out = ml_cat(out, value);
+    str_println(out);
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return ml_s("true"); };
+    return ml_s("false");
+}
+
+fn h_opt_int(has: bool, v: i64) -> Str {
+    if has { return ml_int_str(v); };
+    return ml_s("none");
+}
+
+fn h_kind_opt(kind: i64) -> Str {
+    if kind < 0 { return ml_s("none"); };
+    return ml_kind_name(kind);
+}
+
+fn h_kinds_str(kinds: &Vec<i64>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(kinds) {
+        if i > 0 { out = ml_cat(out, ml_s(",")); };
+        out = ml_cat(out, ml_kind_name(kinds[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_kw_str(counts: &Vec<MlKindWindow>) -> Str {
+    let out: Str = ml_s("[");
+    let i: i64 = 0;
+    while i < len(counts) {
+        if i > 0 { out = ml_cat(out, ml_s(",")); };
+        out = ml_cat(out, ml_kind_name(counts[i].kind));
+        out = ml_cat(out, ml_s(":"));
+        out = ml_cat(out, ml_int_str(counts[i].trigger));
+        out = ml_cat(out, ml_s("/"));
+        out = ml_cat(out, ml_int_str(counts[i].target));
+        i = i + 1;
+    }
+    out = ml_cat(out, ml_s("]"));
+    return out;
+}
+
+fn h_bounds_str(bounds: MlBounds) -> Str {
+    if !bounds.has { return ml_s("none"); };
+    let out: Str = ml_cat(ml_s("counts="), h_kw_str(&bounds.counts));
+    out = ml_cat(out, ml_s(" total="));
+    if bounds.has_total {
+        out = ml_cat(out, ml_int_str(bounds.total_trigger));
+        out = ml_cat(out, ml_s("/"));
+        out = ml_cat(out, ml_int_str(bounds.total_target));
+    } else {
+        out = ml_cat(out, ml_s("none"));
+    };
+    return out;
+}
+
+fn h_counts_str(c: MlCounts) -> Str {
+    let out: Str = ml_cat(ml_s("image="), ml_int_str(c.image));
+    out = ml_cat(out, ml_s(" pdf="));
+    out = ml_cat(out, ml_int_str(c.pdf));
+    out = ml_cat(out, ml_s(" video="));
+    out = ml_cat(out, ml_int_str(c.video));
+    out = ml_cat(out, ml_s(" audio="));
+    out = ml_cat(out, ml_int_str(c.audio));
+    return out;
+}
+
+fn h_name_str(has_name: bool, name: Str) -> Str {
+    if has_name { return h_esc(name); };
+    return ml_s("-");
+}
+
+fn h_source_str(source_kind: i64, data: Str) -> Str {
+    if source_kind == 0 {
+        return ml_cat(ml_s("base64:"), ml_int_str(ml_len(data)));
+    };
+    if source_kind == 1 {
+        return ml_cat(ml_s("bytes:"), ml_int_str(ml_len(data)));
+    };
+    return ml_s("remote");
+}
+
+fn h_tool_content_str(item: MlToolContent) -> Str {
+    if item.kind == 0 {
+        let out: Str = ml_cat(ml_s("ttext("), h_esc(item.text));
+        return ml_cat(out, ml_s(")"));
+    };
+    let out: Str = ml_cat(ml_s("tfile("), h_esc(item.uri));
+    out = ml_cat(out, ml_s(","));
+    out = ml_cat(out, h_esc(item.mime));
+    out = ml_cat(out, ml_s(","));
+    out = ml_cat(out, h_name_str(item.has_name, item.name));
+    out = ml_cat(out, ml_s(")"));
+    return out;
+}
+
+fn h_part_str(part: MlPart) -> Str {
+    if part.kind == 0 {
+        let out: Str = ml_cat(ml_s("text("), h_esc(part.text));
+        return ml_cat(out, ml_s(")"));
+    };
+    if part.kind == 1 {
+        let out: Str = ml_cat(ml_s("media("), h_esc(part.mime));
+        out = ml_cat(out, ml_s(","));
+        out = ml_cat(out, h_name_str(part.has_name, part.name));
+        out = ml_cat(out, ml_s(","));
+        out = ml_cat(out, h_source_str(part.source_kind, part.source_data));
+        out = ml_cat(out, ml_s(")"));
+        return out;
+    };
+    let out: Str = ml_s("tool(");
+    let i: i64 = 0;
+    while i < len(part.tool_content) {
+        if i > 0 { out = ml_cat(out, ml_s(",")); };
+        out = ml_cat(out, h_tool_content_str(part.tool_content[i]));
+        i = i + 1;
+    }
+    out = ml_cat(out, ml_s(")"));
+    return out;
+}
+
+fn h_dump_messages(name: string, messages: &Vec<MlMessage>) {
+    if len(messages) == 0 {
+        h_line(ml_s(name), ml_s("empty"));
+        return;
+    };
+    let i: i64 = 0;
+    while i < len(messages) {
+        let label: Str = ml_cat(ml_s(name), ml_s("["));
+        label = ml_cat(label, ml_int_str(i));
+        label = ml_cat(label, ml_s("]"));
+        let out: Str = ml_cat(ml_s("role="), h_esc(messages[i].role));
+        out = ml_cat(out, ml_s(" "));
+        let j: i64 = 0;
+        while j < len(messages[i].content) {
+            if j > 0 { out = ml_cat(out, ml_s(" | ")); };
+            out = ml_cat(out, h_part_str(messages[i].content[j]));
+            j = j + 1;
+        }
+        h_line(label, out);
+        i = i + 1;
+    }
+}
+
+fn h_repeat(c: i64, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n { out.push(c as u8); i = i + 1; }
+    return str_from_vec(out);
+}
+
+fn h_msg(role: string, content: Vec<MlPart>) -> MlMessage {
+    return MlMessage { role: ml_s(role), content: content };
+}
+
+fn h_set_a_system() -> MlMessage {
+    let system: Vec<MlPart> = Vec::new();
+    system.push(ml_part_media(ml_s("image/png"), true, ml_s("sys"),
+                              0, h_repeat(115, 100)));
+    return h_msg("system", system);
+}
+
+fn h_set_a_user() -> MlMessage {
+    let user: Vec<MlPart> = Vec::new();
+    user.push(ml_part_text(ml_s("hello")));
+    user.push(ml_part_media(ml_s("image/png"), true, ml_s("a.png"),
+                            0, h_repeat(97, 10)));
+    user.push(ml_part_media(ml_s("image/jpeg"), false, str_empty(),
+                            1, h_repeat(98, 9)));
+    user.push(ml_part_media(ml_s("application/pdf"), true, ml_s("doc.pdf"),
+                            2, str_empty()));
+    let tool: Vec<MlToolContent> = Vec::new();
+    tool.push(ml_tc_text(ml_s("tool out")));
+    tool.push(ml_tc_file(ml_s("data:image/png;base64,XXXX"),
+                         ml_s("image/png"), true, ml_s("t.png")));
+    tool.push(ml_tc_file(ml_s("https://example.com/x.gif"),
+                         ml_s("image/gif"), false, str_empty()));
+    tool.push(ml_tc_file(ml_s("data:application/pdf;base64,YY"),
+                         ml_s("application/pdf"), false, str_empty()));
+    user.push(ml_part_tool_result(tool));
+    return h_msg("user", user);
+}
+
+fn h_set_a_assistant() -> MlMessage {
+    let assistant: Vec<MlPart> = Vec::new();
+    assistant.push(ml_part_media(ml_s("audio/mpeg"), true, ml_s("song.mp3"),
+                                 0, h_repeat(99, 8)));
+    assistant.push(ml_part_media(ml_s("video/mp4"), false, str_empty(),
+                                 1, h_repeat(100, 30)));
+    assistant.push(ml_part_media(ml_s("text/plain"), false, str_empty(),
+                                 0, h_repeat(101, 5)));
+    assistant.push(ml_part_text(ml_s("done")));
+    return h_msg("assistant", assistant);
+}
+
+fn h_set_a() -> Vec<MlMessage> {
+    let messages: Vec<MlMessage> = Vec::new();
+    messages.push(h_set_a_system());
+    messages.push(h_set_a_user());
+    messages.push(h_set_a_assistant());
+    let empty: Vec<MlPart> = Vec::new();
+    messages.push(h_msg("user", empty));
+    return messages;
+}
+
+fn h_set_remote() -> Vec<MlMessage> {
+    let content: Vec<MlPart> = Vec::new();
+    content.push(ml_part_media(ml_s("image/png"), true, ml_s("r1"),
+                               2, str_empty()));
+    content.push(ml_part_media(ml_s("image/png"), true, ml_s("r2"),
+                               2, str_empty()));
+    content.push(ml_part_media(ml_s("image/png"), true, ml_s("r3"),
+                               2, str_empty()));
+    content.push(ml_part_media(ml_s("image/png"), true, ml_s("local"),
+                               0, h_repeat(120, 10)));
+    let messages: Vec<MlMessage> = Vec::new();
+    messages.push(h_msg("user", content));
+    return messages;
+}
+
+fn h_set_av() -> Vec<MlMessage> {
+    let content: Vec<MlPart> = Vec::new();
+    content.push(ml_part_media(ml_s("audio/mpeg"), true, ml_s("a1"),
+                               0, h_repeat(97, 4)));
+    content.push(ml_part_media(ml_s("video/mp4"), true, ml_s("v1"),
+                               0, h_repeat(118, 6)));
+    content.push(ml_part_media(ml_s("application/pdf"), false, str_empty(),
+                               0, h_repeat(112, 100)));
+    content.push(ml_part_media(ml_s("audio/ogg"), true, ml_s("a2"),
+                               2, str_empty()));
+    content.push(ml_part_media(ml_s("video/webm"), true, ml_s("v2"),
+                               1, h_repeat(119, 3)));
+    content.push(ml_part_media(ml_s("audio/wav"), true, ml_s("a3"),
+                               0, h_repeat(97, 2)));
+    let messages: Vec<MlMessage> = Vec::new();
+    messages.push(h_msg("user", content));
+    return messages;
+}
+
+fn h_set_big_images() -> Vec<MlMessage> {
+    let content: Vec<MlPart> = Vec::new();
+    content.push(ml_part_media(ml_s("image/png"), true, ml_s("big1"),
+                               0, h_repeat(97, 10 * 1024 * 1024)));
+    content.push(ml_part_media(ml_s("image/png"), true, ml_s("big2"),
+                               0, h_repeat(98, 10 * 1024 * 1024)));
+    content.push(ml_part_media(ml_s("image/png"), true, ml_s("big3"),
+                               0, h_repeat(99, 10 * 1024 * 1024)));
+    content.push(ml_part_text(ml_s("after")));
+    let messages: Vec<MlMessage> = Vec::new();
+    messages.push(h_msg("user", content));
+    return messages;
+}
+
+fn h_set_many_av() -> Vec<MlMessage> {
+    let content: Vec<MlPart> = Vec::new();
+    let i: i64 = 0;
+    while i < 6 {
+        let name: Str = ml_cat(ml_s("a"), ml_int_str(i));
+        content.push(ml_part_media(ml_s("audio/mpeg"), true, name,
+                                   0, h_repeat(97, 4)));
+        i = i + 1;
+    }
+    let messages: Vec<MlMessage> = Vec::new();
+    messages.push(h_msg("user", content));
+    return messages;
+}
+
+fn h_empty_messages() -> Vec<MlMessage> {
+    let messages: Vec<MlMessage> = Vec::new();
+    return messages;
+}
+
+fn h_parse_case(name: string, message: Str) {
+    let parsed: MlParse = ml_parse_media_count_limit(message);
+    let label: Str = ml_cat(ml_s("parse_"), ml_s(name));
+    if parsed.raised {
+        h_line(label, ml_s("raised:int_of_string"));
+        return;
+    };
+    let out: Str = ml_cat(ml_s("kinds="), h_kinds_str(&parsed.kinds));
+    out = ml_cat(out, ml_s(" max="));
+    out = ml_cat(out, h_opt_int(parsed.has_max, parsed.max));
+    h_line(label, out);
+}
+
+fn h_search_str(hit: MlSearch) -> Str {
+    if !hit.found { return ml_s("none"); };
+    let out: Str = ml_s("found cap=");
+    if hit.has_cap {
+        out = ml_cat(out, h_esc(hit.cap));
+    } else {
+        out = ml_cat(out, ml_s("none"));
+    };
+    return out;
+}
+
+fn h_dump_visits(name: string, messages: &Vec<MlMessage>) {
+    let visits: Vec<MlVisit> = ml_for_each_media(messages);
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(visits) {
+        if i > 0 { out = ml_cat(out, ml_s(",")); };
+        out = ml_cat(out, h_esc(visits[i].mime));
+        out = ml_cat(out, ml_s(":"));
+        out = ml_cat(out, ml_int_str(visits[i].size));
+        i = i + 1;
+    }
+    h_line(ml_s(name), out);
+}
+
+fn h_dump_measure(name: string, messages: &Vec<MlMessage>) {
+    let measured: MlMeasure = ml_measure_media(messages);
+    let out: Str = ml_cat(h_counts_str(measured.counts), ml_s(" bytes="));
+    out = ml_cat(out, ml_int_str(measured.bytes));
+    h_line(ml_s(name), out);
+}
+
+fn h_budget(bytes: i64, has_count: bool, count: i64) -> MlBudget {
+    return MlBudget { bytes: bytes, has_count: has_count, count: count };
+}
+
+fn h_kw(kind: i64, trigger: i64, target: i64) -> MlKindWindow {
+    return MlKindWindow { kind: kind, trigger: trigger, target: target };
+}
+
+fn h_bounds_of(counts: Vec<MlKindWindow>, has_total: bool,
+               total_trigger: i64, total_target: i64) -> MlBounds {
+    return MlBounds { has: true, counts: counts, has_total: has_total,
+                      total_trigger: total_trigger,
+                      total_target: total_target };
+}
+
+fn h_dump_merge(name: string, route: MlKwOpt, session: MlKwOpt) {
+    let merged: MlKwOpt = ml_merge_counts(route, session);
+    if merged.has {
+        h_line(ml_s(name), h_kw_str(&merged.counts));
+    } else {
+        h_line(ml_s(name), ml_s("none"));
+    };
+}
+
+fn h_kw_opt(counts: Vec<MlKindWindow>) -> MlKwOpt {
+    return MlKwOpt { has: true, counts: counts };
+}
+
+fn h_sent(image: i64, pdf: i64, video: i64, audio: i64) -> MlCounts {
+    return MlCounts { image: image, pdf: pdf, video: video, audio: audio };
+}
+
+fn h_main_1() {
+    let kinds: Vec<i64> = ml_kinds();
+    h_line(ml_s("kinds"), h_kinds_str(&kinds));
+    let ki: i64 = 0;
+    while ki < len(kinds) {
+        let label: Str = ml_cat(ml_s("kind_name_"), ml_kind_name(kinds[ki]));
+        h_line(label, ml_kind_name(kinds[ki]));
+        ki = ki + 1;
+    }
+    h_line(ml_s("zero_counts"), h_counts_str(ml_zero_counts()));
+    let sample: MlCounts = h_sent(1, 2, 3, 4);
+    ki = 0;
+    while ki < len(kinds) {
+        let label: Str = ml_cat(ml_s("count_of_"), ml_kind_name(kinds[ki]));
+        h_line(label, ml_int_str(ml_count_of(sample, kinds[ki])));
+        ki = ki + 1;
+    }
+    let probe: Vec<i64> = Vec::new();
+    probe.push(0); probe.push(9); probe.push(10); probe.push(11);
+    probe.push(12); probe.push(13); probe.push(31); probe.push(32);
+    probe.push(47); probe.push(48); probe.push(57); probe.push(58);
+    probe.push(64); probe.push(65); probe.push(90); probe.push(91);
+    probe.push(95); probe.push(96); probe.push(97); probe.push(122);
+    probe.push(123); probe.push(127); probe.push(128); probe.push(255);
+    let pi: i64 = 0;
+    while pi < len(probe) {
+        let label: Str = ml_cat(ml_s("is_word_char_"), ml_int_str(probe[pi]));
+        h_line(label, h_bool(ml_is_word_char(probe[pi])));
+        label = ml_cat(ml_s("is_space_"), ml_int_str(probe[pi]));
+        h_line(label, h_bool(ml_is_space(probe[pi])));
+        pi = pi + 1;
+    }
+    h_parse_case("empty", ml_s(""));
+    h_parse_case("plain_error", ml_s("something went wrong"));
+    h_parse_case("too_many_images", ml_s("too many images in request"));
+    h_parse_case("max_images_colon", ml_s("Max images: 3"));
+    h_parse_case("maximum_allowed", ml_s("maximum allowed images: 10"));
+    h_parse_case("max_number_of", ml_s("max number of images 4"));
+    h_parse_case("maximum_number_of_pdfs", ml_s("maximum allowed number of pdfs is 2"));
+    h_parse_case("max_for_model", ml_s("max for model gpt-4o 7"));
+    h_parse_case("max_for_model_of", ml_s("max for model xyz of 7 images"));
+    h_parse_case("max_paren", ml_s("max (5)"));
+    h_parse_case("max_colon_tight", ml_s("max:5"));
+    h_parse_case("maximum_paren_spaces", ml_s("MAXIMUM IMAGES ( 12 )"));
+    h_parse_case("at_most", ml_s("at most 3 images"));
+    h_parse_case("at_most_new", ml_s("at most 3 new images"));
+    h_parse_case("at_most_paren_s", ml_s("at most 1 image(s)"));
+    h_parse_case("at_most_documents", ml_s("at most 2 documents"));
+    h_parse_case("images_gt", ml_s("images > 4"));
+    h_parse_case("digits_gt", ml_s("10 > 3 images"));
+    h_parse_case("pages_gt", ml_s("pages > 9"));
+    h_parse_case("page_gt_tight", ml_s("page>9"));
+    h_parse_case("limit_of", ml_s("limit of 6"));
+    h_parse_case("limit_paren", ml_s("limit (6)"));
+    h_parse_case("limit_paren_tight", ml_s("limit( 6 )"));
+    h_parse_case("may_include_one", ml_s("may include one image"));
+    h_parse_case("may_include_digits", ml_s("may include 2 pdfs"));
+    h_parse_case("may_include_one_doc", ml_s("may include one document"));
+    h_parse_case("too_many_images_code", ml_s("too_many_images"));
+    h_parse_case("too_many_multi", ml_s("too_many_pdfs and too_many_videos"));
+    h_parse_case("doc_limit_per_turn", ml_s("document limit of 3 per turn"));
+    h_parse_case("per_message_max", ml_s("images per message max 2"));
+    h_parse_case("per_turn_only", ml_s("per turn"));
+    h_parse_case("per_message_only", ml_s("per message"));
+    h_parse_case("perturn", ml_s("perturn"));
+    h_parse_case("image_word", ml_s("image"));
+    h_parse_case("images_word", ml_s("images"));
+    h_parse_case("imagess", ml_s("imagess"));
+    h_parse_case("ximage", ml_s("ximage"));
+    h_parse_case("imagex", ml_s("imagex"));
+    h_parse_case("underscore_image", ml_s("_image_"));
+    h_parse_case("pdf_upper", ml_s("PDF"));
+    h_parse_case("pdfs_mixed", ml_s("PdfS"));
+    h_parse_case("audio_video", ml_s("audio and video"));
+    h_parse_case("all_kinds", ml_s("video audio image pdf document"));
+    h_parse_case("max_zero", ml_s("max 0 images"));
+    h_parse_case("max_leading_zeros", ml_s("max 007"));
+    h_parse_case("max_overflow", ml_s("maximum of 99999999999999999999999 images"));
+    h_parse_case("at_most_overflow", ml_s("at most 9999999999999999999 images"));
+    h_parse_case("max_before_at_most", ml_s("max images: 3 and at most 5 pdfs"));
+    h_parse_case("at_most_before_max", ml_s("at most 5 pdfs, max images: 3"));
+    h_parse_case("limit_per_message", ml_s("limit of 6 images per message"));
+    h_parse_case("may_include_per_turn", ml_s("may include one image per turn"));
+    h_parse_case("provider_style", ml_s("error 429: too many images, maximum is 20"));
+    h_parse_case("maximum_is", ml_s("maximum is 20"));
+    h_parse_case("max_is", ml_s("max is 20"));
+    h_parse_case("max_of", ml_s("max of 20"));
+    h_parse_case("maximum_allowed_is", ml_s("maximum allowed is 20"));
+    h_parse_case("max_allowed_bare", ml_s("max allowed 20"));
+    h_parse_case("max_whitespace", ml_s("max\timages\n:\r3"));
+    h_parse_case("max_digit_word_suffix", ml_s("max images : 3x"));
+    h_parse_case("max_digit_period", ml_s("max images: 3."));
+    h_parse_case("dash_max", ml_s("x-max: 3"));
+    h_parse_case("underscore_max", ml_s("_max: 3"));
+    h_parse_case("maximums", ml_s("maximums: 3"));
+    h_parse_case("at_most_singular", ml_s("at most 3 image"));
+    h_parse_case("at_most_word_suffix", ml_s("at most 3 imagesx"));
+    h_parse_case("at_most_new_doc_paren", ml_s("at most 3 new document(s)"));
+    h_parse_case("digits_gt_digits", ml_s("3 > 2"));
+    h_parse_case("images_gt_tight", ml_s("images>2"));
+    h_parse_case("documents_gt", ml_s("documents > 11"));
+    h_parse_case("audio_gt_video_gt", ml_s("audio > 1 video > 2"));
+    h_parse_case("limit_of_tight", ml_s("limit of6"));
+    h_parse_case("limit_bare", ml_s("limit 6"));
+    h_parse_case("may_include_12", ml_s("may include 12 videos"));
+    h_parse_case("may_include_onex", ml_s("may include onex image"));
+    h_parse_case("may_include_one_plural", ml_s("may include one images"));
+    h_parse_case("max_videos", ml_s("maximum number of videos is 4"));
+    h_parse_case("max_audio", ml_s("max audio: 2"));
+    h_parse_case("max_documents", ml_s("max documents: 8"));
+    h_parse_case("max_kind_missing_sep", ml_s("max images 3"));
+    h_parse_case("max_model_nonws", ml_s("max for model a/b-c:d 9"));
+    h_parse_case("gt_no_space_left", ml_s("pdfs> 2"));
+    h_parse_case("limit_of_images", ml_s("limit of 6 images"));
+    h_parse_case("at_most_audio", ml_s("at most 4 audios"));
+    h_parse_case("too_many_audios", ml_s("too_many_audios"));
+    h_parse_case("case_mixed_max", ml_s("MaXiMuM AlLoWeD ImAgEs Is 6"));
+    h_parse_case("newline_per_message", ml_s("too many pdfs\nper message"));
+    h_parse_case("max_int_exact", ml_s("max 4611686018427387903"));
+    h_parse_case("max_int_plus_one", ml_s("max 4611686018427387904"));
+    h_parse_case("may_include_one_upper", ml_s("may include ONE image"));
+}
+
+fn h_main_1b() {
+    let kinds: Vec<i64> = ml_kinds();
+    let ki: i64 = 0;
+    let search_msgs: Vec<Str> = Vec::new();
+    search_msgs.push(ml_s("max images: 3"));
+    search_msgs.push(ml_s("at most 2 pdfs"));
+    search_msgs.push(ml_s("images > 4"));
+    search_msgs.push(ml_s("limit of 6"));
+    search_msgs.push(ml_s("may include one video"));
+    search_msgs.push(ml_s("too_many_audios per turn"));
+    search_msgs.push(ml_s("nothing here"));
+    search_msgs.push(ml_s("document per message"));
+    let mi: i64 = 0;
+    while mi < len(search_msgs) {
+        ki = 0;
+        while ki < len(kinds) {
+            let label: Str = ml_cat(ml_s("search_kind_"), ml_int_str(mi));
+            label = ml_cat(label, ml_s("_"));
+            label = ml_cat(label, ml_kind_name(kinds[ki]));
+            h_line(label, h_search_str(
+                ml_search_kind_pattern(kinds[ki], search_msgs[mi])));
+            ki = ki + 1;
+        }
+        let ppi: i64 = 0;
+        while ppi < 5 {
+            let label: Str = ml_cat(ml_s("search_max_"), ml_int_str(mi));
+            label = ml_cat(label, ml_s("_"));
+            label = ml_cat(label, ml_int_str(ppi));
+            h_line(label, h_search_str(
+                ml_search_max_pattern(ppi, search_msgs[mi])));
+            ppi = ppi + 1;
+        }
+        let label: Str = ml_cat(ml_s("search_scoped_"), ml_int_str(mi));
+        h_line(label, h_search_str(ml_search_scoped_cap(search_msgs[mi])));
+        mi = mi + 1;
+    }
+    let mimes: Vec<Str> = Vec::new();
+    mimes.push(ml_s("image/png"));
+    mimes.push(ml_s("image/"));
+    mimes.push(ml_s("images/png"));
+    mimes.push(ml_s("IMAGE/PNG"));
+    mimes.push(ml_s("audio/mpeg"));
+    mimes.push(ml_s("video/mp4"));
+    mimes.push(ml_s("application/pdf"));
+    mimes.push(ml_s("application/pdf; name=x"));
+    mimes.push(ml_s(" application/pdf "));
+    mimes.push(ml_s("Image/Png; charset=binary"));
+    mimes.push(ml_s("text/plain"));
+    mimes.push(ml_s(""));
+    mimes.push(ml_s("image"));
+    mimes.push(ml_s("audio"));
+    mimes.push(ml_s("application/pdfx"));
+    mimes.push(ml_s("\tvideo/webm\r\n"));
+    mimes.push(ml_s("image/png;charset=utf-8"));
+    mi = 0;
+    while mi < len(mimes) {
+        let label: Str = ml_cat(ml_s("mime_to_modality_"), ml_int_str(mi));
+        h_line(label, h_kind_opt(ml_mime_to_modality(mimes[mi])));
+        label = ml_cat(ml_s("media_kind_"), ml_int_str(mi));
+        h_line(label, h_kind_opt(ml_media_kind(mimes[mi])));
+        mi = mi + 1;
+    }
+    h_line(ml_s("image_removed"), h_esc(ml_image_removed()));
+    h_note_case(0, "image/png", true, "a.png");
+    h_note_case(1, "image/png", false, "");
+    h_note_case(2, "application/pdf", true, "d.pdf");
+    h_note_case(3, "application/pdf", false, "");
+    h_note_case(4, "video/mp4", true, "v.mp4");
+    h_note_case(5, "audio/mpeg", false, "");
+    h_note_case(6, "text/plain", true, "t.txt");
+    h_note_case(7, "text/plain", false, "");
+    h_note_case(8, "application/octet-stream", true, "weird name.bin");
+    h_note_case(9, "IMAGE/PNG; x=1", true, "up.png");
+    let sizes: Vec<i64> = Vec::new();
+    sizes.push(0); sizes.push(1); sizes.push(2); sizes.push(3);
+    sizes.push(4); sizes.push(5); sizes.push(6); sizes.push(7);
+    sizes.push(100);
+    let si: i64 = 0;
+    while si < len(sizes) {
+        let label: Str = ml_cat(ml_s("media_bytes_base64_"),
+                                ml_int_str(sizes[si]));
+        h_line(label, ml_int_str(ml_media_bytes(0, h_repeat(97, sizes[si]))));
+        label = ml_cat(ml_s("media_bytes_bytes_"), ml_int_str(sizes[si]));
+        h_line(label, ml_int_str(ml_media_bytes(1, h_repeat(97, sizes[si]))));
+        si = si + 1;
+    }
+    h_line(ml_s("media_bytes_remote"),
+           ml_int_str(ml_media_bytes(2, str_empty())));
+}
+
+fn h_main_2() {
+    let set_a: Vec<MlMessage> = h_set_a();
+    let set_remote: Vec<MlMessage> = h_set_remote();
+    let set_av: Vec<MlMessage> = h_set_av();
+    let empty: Vec<MlMessage> = h_empty_messages();
+    h_dump_visits("for_each_a", &set_a);
+    h_dump_visits("for_each_remote", &set_remote);
+    h_dump_visits("for_each_empty", &empty);
+    h_dump_measure("measure_a", &set_a);
+    h_dump_measure("measure_remote", &set_remote);
+    h_dump_measure("measure_av", &set_av);
+    h_dump_measure("measure_empty", &empty);
+    let set_big: Vec<MlMessage> = h_set_big_images();
+    h_dump_measure("measure_big", &set_big);
+    h_dump_replace("replace_mode0_a", 0, 0, &set_a);
+    h_dump_replace("replace_mode1_a", 1, 0, &set_a);
+    h_dump_replace("replace_mode2_a", 2, 0, &set_a);
+    h_dump_replace("replace_mode3_10_a", 3, 10, &set_a);
+    h_dump_replace("replace_mode3_0_remote", 3, 0, &set_remote);
+    h_dump_replace("replace_mode0_empty", 0, 0, &empty);
+    h_dump_bound("bound_image_bytes_a", &set_a, 0, 0,
+                 h_budget(15, false, 0), h_budget(10, false, 0));
+    h_dump_bound("bound_image_count_a", &set_a, 0, 0,
+                 h_budget(ml_max_int(), true, 2),
+                 h_budget(ml_max_int(), true, 1));
+    h_dump_bound("bound_av_count", &set_av, 1, 0,
+                 h_budget(1000, true, 2), h_budget(1000, true, 1));
+    h_dump_bound("bound_av_bytes", &set_av, 1, 0,
+                 h_budget(10, false, 0), h_budget(5, false, 0));
+    h_dump_bound("bound_pdf_a", &set_a, 2, 1,
+                 h_budget(0, false, 0), h_budget(0, false, 0));
+    h_dump_bound("bound_all_a", &set_a, 3, 0,
+                 h_budget(50, false, 0), h_budget(20, false, 0));
+    h_dump_bound("bound_remote_bytes", &set_remote, 0, 0,
+                 h_budget(5, false, 0), h_budget(5, false, 0));
+    h_dump_bound("bound_remote_count", &set_remote, 0, 0,
+                 h_budget(ml_max_int(), true, 2),
+                 h_budget(ml_max_int(), true, 1));
+    h_dump_bound("bound_no_match", &set_av, 2, 0,
+                 h_budget(0, true, 0), h_budget(0, true, 0));
+    h_dump_bound("bound_empty", &empty, 0, 0,
+                 h_budget(0, false, 0), h_budget(0, false, 0));
+    h_dump_bound("bound_no_cut", &set_a, 0, 0,
+                 h_budget(100000, false, 0), h_budget(10, false, 0));
+    h_dump_bound("bound_negative_trigger", &set_remote, 0, 0,
+                 h_budget(-1, false, 0), h_budget(0, false, 0));
+    h_dump_bound("bound_target_above_trigger", &set_a, 0, 0,
+                 h_budget(15, false, 0), h_budget(100, false, 0));
+    h_dump_bound("bound_count_zero", &set_av, 1, 0,
+                 h_budget(ml_max_int(), true, 0),
+                 h_budget(ml_max_int(), true, 0));
+    h_line(ml_s("image_bytes_trigger"), ml_int_str(ml_image_bytes_trigger()));
+    h_line(ml_s("image_bytes_target"), ml_int_str(ml_image_bytes_target()));
+    h_line(ml_s("audio_video_trigger"), h_budget_str(ml_audio_video_trigger()));
+    h_line(ml_s("audio_video_target"), h_budget_str(ml_audio_video_target()));
+    h_dump_bound_media("bound_media_none_a", &set_a, ml_bounds_none());
+    h_dump_bound_media("bound_media_big", &set_big, ml_bounds_none());
+    let set_many_av: Vec<MlMessage> = h_set_many_av();
+    h_dump_bound_media("bound_media_many_av", &set_many_av, ml_bounds_none());
+    let override_counts: Vec<MlKindWindow> = Vec::new();
+    override_counts.push(h_kw(0, 2, 1));
+    override_counts.push(h_kw(1, 1, 1));
+    h_dump_bound_media("bound_media_overrides", &set_a,
+                                    h_bounds_of(override_counts, true, 20, 10));
+    let dup_counts: Vec<MlKindWindow> = Vec::new();
+    dup_counts.push(h_kw(0, 1, 0));
+    dup_counts.push(h_kw(0, 100, 100));
+    h_dump_bound_media("bound_media_overrides_dup", &set_a,
+                                    h_bounds_of(dup_counts, false, 0, 0));
+    let no_counts: Vec<MlKindWindow> = Vec::new();
+    h_dump_bound_media("bound_media_overrides_empty", &set_a,
+                                    h_bounds_of(no_counts, false, 0, 0));
+    let no_counts2: Vec<MlKindWindow> = Vec::new();
+    h_dump_bound_media("bound_media_overrides_total_only", &set_av,
+                                    h_bounds_of(no_counts2, true, 10, 4));
+    h_dump_bound_media("bound_media_empty", &empty, ml_bounds_none());
+}
+
+fn h_main_3() {
+    let triggers: Vec<i64> = Vec::new();
+    triggers.push(-5); triggers.push(-1); triggers.push(0);
+    triggers.push(1); triggers.push(2); triggers.push(3);
+    triggers.push(4); triggers.push(5); triggers.push(7);
+    triggers.push(8); triggers.push(100); triggers.push(101);
+    triggers.push(1000000); triggers.push(1000000000000000000);
+    triggers.push(3074457345618258602);
+    triggers.push(4611686018427387903);
+    let ti: i64 = 0;
+    while ti < len(triggers) {
+        let window: MlWindow = ml_to_window(triggers[ti]);
+        let label: Str = ml_cat(ml_s("to_window_"), ml_int_str(triggers[ti]));
+        let out: Str = ml_cat(ml_int_str(window.trigger), ml_s("/"));
+        out = ml_cat(out, ml_int_str(window.target));
+        h_line(label, out);
+        ti = ti + 1;
+    }
+    h_dump_merge("merge_none_none", ml_kw_opt_none(), ml_kw_opt_none());
+    let merge_r1: Vec<MlKindWindow> = Vec::new();
+    merge_r1.push(h_kw(0, 5, 3));
+    h_dump_merge("merge_route_only", h_kw_opt(merge_r1), ml_kw_opt_none());
+    let merge_s1: Vec<MlKindWindow> = Vec::new();
+    merge_s1.push(h_kw(1, 2, 1));
+    h_dump_merge("merge_session_only", ml_kw_opt_none(), h_kw_opt(merge_s1));
+    let merge_r2: Vec<MlKindWindow> = Vec::new();
+    merge_r2.push(h_kw(0, 5, 3));
+    merge_r2.push(h_kw(1, 4, 3));
+    let merge_s2: Vec<MlKindWindow> = Vec::new();
+    merge_s2.push(h_kw(0, 3, 2));
+    merge_s2.push(h_kw(2, 2, 1));
+    h_dump_merge("merge_session_tighter", h_kw_opt(merge_r2),
+                 h_kw_opt(merge_s2));
+    let merge_r3: Vec<MlKindWindow> = Vec::new();
+    merge_r3.push(h_kw(0, 3, 2));
+    let merge_s3: Vec<MlKindWindow> = Vec::new();
+    merge_s3.push(h_kw(0, 5, 3));
+    h_dump_merge("merge_session_looser", h_kw_opt(merge_r3),
+                 h_kw_opt(merge_s3));
+    let merge_r4: Vec<MlKindWindow> = Vec::new();
+    merge_r4.push(h_kw(0, 3, 2));
+    let merge_s4: Vec<MlKindWindow> = Vec::new();
+    merge_s4.push(h_kw(0, 3, 1));
+    h_dump_merge("merge_equal_trigger", h_kw_opt(merge_r4),
+                 h_kw_opt(merge_s4));
+    let merge_r5: Vec<MlKindWindow> = Vec::new();
+    merge_r5.push(h_kw(0, 9, 6));
+    merge_r5.push(h_kw(0, 5, 3));
+    let merge_s5: Vec<MlKindWindow> = Vec::new();
+    merge_s5.push(h_kw(0, 7, 5));
+    merge_s5.push(h_kw(3, 1, 1));
+    h_dump_merge("merge_duplicates", h_kw_opt(merge_r5), h_kw_opt(merge_s5));
+    let merge_r6: Vec<MlKindWindow> = Vec::new();
+    merge_r6.push(h_kw(3, 8, 6));
+    let merge_s6: Vec<MlKindWindow> = Vec::new();
+    merge_s6.push(h_kw(0, 4, 3));
+    merge_s6.push(h_kw(1, 4, 3));
+    merge_s6.push(h_kw(2, 4, 3));
+    merge_s6.push(h_kw(3, 4, 3));
+    h_dump_merge("merge_all_kinds", h_kw_opt(merge_r6), h_kw_opt(merge_s6));
+    let cap_counts: Vec<i64> = Vec::new();
+    cap_counts.push(-1); cap_counts.push(0); cap_counts.push(1);
+    cap_counts.push(2); cap_counts.push(3); cap_counts.push(5);
+    cap_counts.push(10);
+    let cap_maxes: Vec<i64> = Vec::new();
+    cap_maxes.push(-1); cap_maxes.push(0); cap_maxes.push(1);
+    cap_maxes.push(2); cap_maxes.push(4); cap_maxes.push(10);
+    let cap_prevs: Vec<i64> = Vec::new();
+    cap_prevs.push(0); cap_prevs.push(1); cap_prevs.push(2);
+    cap_prevs.push(3); cap_prevs.push(5); cap_prevs.push(10);
+    cap_prevs.push(ml_max_int());
+    let ci: i64 = 0;
+    while ci < len(cap_counts) {
+        let mai: i64 = 0;
+        while mai < len(cap_maxes) {
+            let pri: i64 = 0;
+            while pri < len(cap_prevs) {
+                let has_max: bool = cap_maxes[mai] >= 0;
+                let update: MlCapUpdate = ml_next_cap(
+                    cap_counts[ci], has_max, cap_maxes[mai], cap_prevs[pri]);
+                let label: Str = ml_cat(ml_s("next_cap_c"),
+                                        ml_int_str(cap_counts[ci]));
+                label = ml_cat(label, ml_s("_m"));
+                label = ml_cat(label, h_opt_int(has_max, cap_maxes[mai]));
+                label = ml_cat(label, ml_s("_p"));
+                label = ml_cat(label, ml_int_str(cap_prevs[pri]));
+                h_line(label, h_cap_str(update));
+                pri = pri + 1;
+            }
+            mai = mai + 1;
+        }
+        ci = ci + 1;
+    }
+    h_line(ml_s("route_key_base"),
+           h_esc(ml_route_key(ml_s("prov"), ml_s("model"), true,
+                              ml_s("https://x.example/v1"))));
+    h_line(ml_s("route_key_no_base"),
+           h_esc(ml_route_key(ml_s("prov"), ml_s("model"), false,
+                              str_empty())));
+    h_line(ml_s("route_key_empty_base"),
+           h_esc(ml_route_key(ml_s(""), ml_s(""), true, ml_s(""))));
+}
+
+fn h_main_3b() {
+    let service: MlService = ml_make_service();
+    let route1: Str = ml_route_key(ml_s("p1"), ml_s("m1"), false, str_empty());
+    let route2: Str = ml_route_key(ml_s("p2"), ml_s("m2"), true,
+                                   ml_s("https://api.example"));
+    h_dump_bounds("svc_initial", &service, "s1", route1);
+    h_record("svc_explicit_shared", &service, "s1", route1,
+             "max images: 3", h_sent(5, 0, 0, 0));
+    h_dump_bounds("svc_shared_other_session", &service, "s2", route1);
+    h_record("svc_explicit_tighter", &service, "s2", route1,
+             "maximum images is 2", h_sent(4, 0, 0, 0));
+    h_dump_bounds("svc_tighter_seen_s1", &service, "s1", route1);
+    h_record("svc_reuse", &service, "s1", route1,
+             "too many images", h_sent(5, 0, 0, 0));
+    h_record("svc_halved_pdf", &service, "s1", route1,
+             "too many pdfs", h_sent(0, 8, 0, 0));
+    h_dump_bounds("svc_halved_pdf_other", &service, "s2", route1);
+    h_record("svc_reuse_pdf", &service, "s1", route1,
+             "too many pdfs", h_sent(0, 8, 0, 0));
+    h_record("svc_halved_pdf_again", &service, "s1", route1,
+             "too many pdfs", h_sent(0, 3, 0, 0));
+    h_record("svc_scoped_per_turn", &service, "s1", route1,
+             "max images: 1 per turn", h_sent(3, 0, 0, 0));
+    h_dump_bounds("svc_scoped_other_session", &service, "s2", route1);
+    h_record("svc_no_shrink_single", &service, "s1", route2,
+             "too many images", h_sent(1, 0, 0, 0));
+    h_record("svc_zero_sent", &service, "s1", route2,
+             "max images: 3", h_sent(0, 0, 0, 0));
+    h_record("svc_multi_kind", &service, "s1", route2,
+             "too_many_pdfs and too_many_videos, limit of 2",
+             h_sent(0, 6, 6, 0));
+    h_record("svc_explicit_zero", &service, "s3", route2,
+             "max images: 0", h_sent(2, 0, 0, 0));
+    h_record("svc_halved_to_zero", &service, "s3", route2,
+             "max images: 0", h_sent(1, 0, 0, 0));
+    h_record("svc_overflow_raise", &service, "s3", route2,
+             "maximum of 99999999999999999999999 images", h_sent(5, 0, 0, 0));
+    h_payload("svc_payload_first", &service, "s1", route1, 1000);
+    h_payload("svc_payload_tighten", &service, "s1", route1, 500);
+    h_payload("svc_payload_looser", &service, "s1", route1, 10000);
+    h_payload("svc_payload_zero", &service, "s1", route1, 0);
+    h_payload("svc_payload_negative", &service, "s1", route1, -5);
+    h_payload("svc_payload_one", &service, "s9", route2, 1);
+    h_payload("svc_payload_one_again", &service, "s9", route2, 1);
+    let set_counts1: Vec<MlKindWindow> = Vec::new();
+    set_counts1.push(h_kw(2, 3, 2));
+    ml_set_session(&service, ml_s("s4"), route1,
+                   h_bounds_of(set_counts1, true, 100, 50));
+    h_dump_bounds("svc_set_full", &service, "s4", route1);
+    h_line(ml_s("svc_session_bounds_s4"),
+           h_bounds_str(ml_session_bounds(&service, ml_s("s4"), route1)));
+    let set_counts2: Vec<MlKindWindow> = Vec::new();
+    ml_set_session(&service, ml_s("s4"), route1,
+                   h_bounds_of(set_counts2, true, 80, 40));
+    h_dump_bounds("svc_set_total_only", &service, "s4", route1);
+    let set_counts3: Vec<MlKindWindow> = Vec::new();
+    set_counts3.push(h_kw(3, 2, 1));
+    ml_set_session(&service, ml_s("s4"), route1,
+                   h_bounds_of(set_counts3, false, 0, 0));
+    h_dump_bounds("svc_set_counts_only", &service, "s4", route1);
+    let set_counts4: Vec<MlKindWindow> = Vec::new();
+    ml_set_session(&service, ml_s("s4"), route1,
+                   h_bounds_of(set_counts4, false, 0, 0));
+    h_dump_bounds("svc_set_empty_patch", &service, "s4", route1);
+    h_line(ml_s("svc_session_bounds_missing"),
+           h_bounds_str(ml_session_bounds(&service, ml_s("nobody"), route1)));
+    h_line(ml_s("svc_session_bounds_wrong_route"),
+           h_bounds_str(ml_session_bounds(&service, ml_s("s4"), route2)));
+    ml_clear_session(&service, ml_s("s1"));
+    h_dump_bounds("svc_cleared_s1", &service, "s1", route1);
+    h_dump_bounds("svc_cleared_route_kept_s2", &service, "s2", route1);
+    ml_clear_session(&service, ml_s("nobody"));
+    h_dump_bounds("svc_clear_missing", &service, "s2", route1);
+    let service2: MlService = ml_make_service();
+    h_line(ml_s("svc_fresh_isolated"),
+           h_bounds_str(ml_bounds(&service2, ml_s("s2"), route1)));
+}
+
+fn main() {
+    h_main_1();
+    h_main_1b();
+    h_main_2();
+    h_main_3();
+    h_main_3b();
+}
+
+fn h_note_case(index: i64, mime: string, has_name: bool, name: string) {
+    let label: Str = ml_cat(ml_s("removed_note_"), ml_int_str(index));
+    h_line(label, h_esc(ml_removed_note(ml_s(mime), has_name, ml_s(name))));
+}
+
+fn h_dump_replace(name: string, mode: i64, param: i64,
+                  messages: &Vec<MlMessage>) {
+    let state: MlReplaceState = ml_replace_state(mode, param);
+    let result: Vec<MlMessage> = ml_replace_media(messages, &state);
+    h_dump_messages(name, &result);
+}
+
+fn h_dump_bound(name: string, messages: &Vec<MlMessage>,
+                match_kind: i64, match_param: i64,
+                trigger: MlBudget, target: MlBudget) {
+    let result: Vec<MlMessage> = ml_bound(messages, match_kind,
+                                          match_param, trigger, target);
+    h_dump_messages(name, &result);
+}
+
+fn h_budget_str(budget: MlBudget) -> Str {
+    let out: Str = ml_cat(ml_int_str(budget.bytes), ml_s("/"));
+    out = ml_cat(out, h_opt_int(budget.has_count, budget.count));
+    return out;
+}
+
+fn h_cap_str(update: MlCapUpdate) -> Str {
+    if update.kind == 0 { return ml_s("none"); };
+    if update.kind == 1 { return ml_s("reuse"); };
+    if update.kind == 2 {
+        return ml_cat(ml_s("explicit:"), ml_int_str(update.cap));
+    };
+    return ml_cat(ml_s("halved:"), ml_int_str(update.cap));
+}
+
+fn h_dump_bounds(name: string, service: &MlService,
+                 session_id: string, route: Str) {
+    h_line(ml_s(name),
+           h_bounds_str(ml_bounds(service, ml_s(session_id), route)));
+}
+
+fn h_record(name: string, service: &MlService, session_id: string,
+            route: Str, message: string, sent: MlCounts) {
+    let session_str: Str = ml_s(session_id);
+    let result: MlRecordResult = ml_record_count_failure(
+        service, session_str, route, ml_s(message), sent);
+    let name_str: Str = ml_s(name);
+    if result.raised {
+        h_line(name_str, ml_s("raised:int_of_string"));
+    } else {
+        h_line(name_str, h_bool(result.shrunk));
+    };
+    let label: Str = ml_cat(name_str, ml_s("_bounds"));
+    h_line(label, h_bounds_str(ml_bounds(service, session_str, route)));
+}
+
+fn h_payload(name: string, service: &MlService, session_id: string,
+             route: Str, sent_bytes: i64) {
+    let session_str: Str = ml_s(session_id);
+    let shrunk: bool = ml_record_payload_failure(
+        service, session_str, route, sent_bytes);
+    let name_str: Str = ml_s(name);
+    h_line(name_str, h_bool(shrunk));
+    let label: Str = ml_cat(name_str, ml_s("_bounds"));
+    h_line(label, h_bounds_str(ml_bounds(service, session_str, route)));
+}
+
+fn h_dump_bound_media(name: string, messages: &Vec<MlMessage>,
+                      overrides: MlBounds) {
+    let result: Vec<MlMessage> = ml_bound_media(messages, overrides);
+    h_dump_messages(name, &result);
+}

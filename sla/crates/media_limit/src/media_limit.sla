@@ -1,0 +1,1459 @@
+// Media_limit -- SLA port of lib/media_limit.ml (media
+// count/byte limits aligned with opencode
+// packages/core/src/session/media-limit.ts and the boundMedia /
+// measureMedia half of session/model-request.ts).
+// Behavior-equivalent: same backtracking matcher semantics for
+// parseMediaCountLimit (result order, greedy quantifiers,
+// case-insensitive literals, word boundaries), same
+// measure/replace/bound trimming, same learned-caps service
+// (route-shared explicit caps, session-scoped halving /
+// per-turn caps / byte caps).
+//
+// Representation mappings (see GAPS.md AE5-media_limit-*):
+//   - kind -> i64 tag (0 image, 1 pdf, 2 video, 3 audio);
+//     kinds list order [image; pdf; video; audio] preserved.
+//   - OCaml string -> Str (str_util); Mime.essence ->
+//     mime_essence (mime crate).
+//   - (kind * window) list -> Vec<MlKindWindow> in list order
+//     (assoc_opt = first match, filter removes every match,
+//     updates prepend, exactly as the original).
+//   - options -> has_<f> + <f> pairs; variants -> kind-tagged
+//     structs (part / tool_content / media_source / cap_update).
+//   - matcher closures -> MlNode AST arena evaluated by
+//     ml_match, which returns every (end, capture) in the same
+//     order the OCaml combinators produce them.
+//   - callbacks (for_each_media visit, replace_media replace,
+//     bound matches) -> collected visit list / dispatch modes
+//     on MlReplaceState / match-kind dispatch in ml_bound.
+//   - Hashtbl service state -> MlService keyed Vec tables
+//     (only keyed lookup is observable in the original).
+//   - int_of_string overflow in parse_media_count_limit ->
+//     raised flag on MlParse (Failure "int_of_string").
+
+@import "../../str_util/src/str_util.sla"
+@import "../../mime/src/mime.sla"
+
+// ---------- small helpers ----------
+
+fn ml_s(s: string) -> Str { return str_from_string(s); }
+fn ml_len(s: Str) -> i64 { return s.len as i64; }
+fn ml_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn ml_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+fn ml_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn ml_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn ml_eq_lit(a: Str, b: string) -> bool { return str_equal(a, ml_s(b)); }
+fn ml_int_str(v: i64) -> Str { return ml_s(format("{}", v)); }
+
+// OCaml max_int (63-bit), used as the no-cap sentinel.
+fn ml_max_int() -> i64 { return 4611686018427387903; }
+
+fn ml_lower_byte(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; };
+    return c;
+}
+
+// String.lowercase_ascii
+fn ml_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < ml_len(s) {
+        out.push(ml_lower_byte(ml_byte(s, i)) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+struct MlStrOpt { has: bool, value: Str }
+fn ml_none_str() -> MlStrOpt { return MlStrOpt { has: false, value: str_empty() }; }
+fn ml_some_str(v: Str) -> MlStrOpt { return MlStrOpt { has: true, value: v }; }
+
+// ---------- kinds / counts / windows ----------
+
+// kind tags: 0 image, 1 pdf, 2 video, 3 audio.
+fn ml_kinds() -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(0); out.push(1); out.push(2); out.push(3);
+    return out;
+}
+
+fn ml_kind_name(kind: i64) -> Str {
+    if kind == 0 { return ml_s("image"); };
+    if kind == 1 { return ml_s("pdf"); };
+    if kind == 2 { return ml_s("video"); };
+    return ml_s("audio");
+}
+
+struct MlCounts { image: i64, pdf: i64, video: i64, audio: i64 }
+
+fn ml_zero_counts() -> MlCounts {
+    return MlCounts { image: 0, pdf: 0, video: 0, audio: 0 };
+}
+
+fn ml_count_of(counts: MlCounts, kind: i64) -> i64 {
+    if kind == 0 { return counts.image; };
+    if kind == 1 { return counts.pdf; };
+    if kind == 2 { return counts.video; };
+    return counts.audio;
+}
+
+struct MlWindow { trigger: i64, target: i64 }
+struct MlKindWindow { kind: i64, trigger: i64, target: i64 }
+
+// bounds option: has=false is None. Also used as the plain
+// bounds record (has=true) for overrides / set_session patches.
+struct MlBounds {
+    has: bool,
+    counts: Vec<MlKindWindow>,
+    has_total: bool,
+    total_trigger: i64,
+    total_target: i64,
+}
+
+fn ml_bounds_none() -> MlBounds {
+    let counts: Vec<MlKindWindow> = Vec::new();
+    return MlBounds { has: false, counts: counts, has_total: false,
+                      total_trigger: 0, total_target: 0 };
+}
+
+fn ml_kw_copy(items: &Vec<MlKindWindow>) -> Vec<MlKindWindow> {
+    let out: Vec<MlKindWindow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(items[i]); i = i + 1; }
+    return out;
+}
+
+// List.assoc_opt kind counts -> index or -1 (first match).
+fn ml_kw_assoc(items: &Vec<MlKindWindow>, kind: i64) -> i64 {
+    let i: i64 = 0;
+    while i < len(items) {
+        if items[i].kind == kind { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+// List.filter (fun (key, _) -> key <> kind) items
+fn ml_kw_filter_out(items: &Vec<MlKindWindow>, kind: i64) -> Vec<MlKindWindow> {
+    let out: Vec<MlKindWindow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        if items[i].kind != kind { out.push(items[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// (kind, window) :: filtered, as one fresh list.
+fn ml_kw_prepend(items: &Vec<MlKindWindow>, kind: i64,
+                 trigger: i64, target: i64) -> Vec<MlKindWindow> {
+    let out: Vec<MlKindWindow> = Vec::new();
+    out.push(MlKindWindow { kind: kind, trigger: trigger, target: target });
+    let rest: Vec<MlKindWindow> = ml_kw_filter_out(items, kind);
+    let i: i64 = 0;
+    while i < len(rest) { out.push(rest[i]); i = i + 1; }
+    return out;
+}
+
+// Structural equality of (kind * window) list options, the
+// original's <> on next_route / current_route etc.
+fn ml_kw_opt_equal(a_has: bool, a: &Vec<MlKindWindow>,
+                   b_has: bool, b: &Vec<MlKindWindow>) -> bool {
+    if a_has != b_has { return false; };
+    if !a_has { return true; };
+    if len(a) != len(b) { return false; };
+    let i: i64 = 0;
+    while i < len(a) {
+        if a[i].kind != b[i].kind || a[i].trigger != b[i].trigger
+            || a[i].target != b[i].target { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---------- matcher combinators (AST form) ----------
+
+fn ml_is_word_char(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+        || (c >= 48 && c <= 57) || c == 95;
+}
+
+fn ml_is_space(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+
+// Node kinds: 0 lit(text), 1 boundary, 2 seq(children),
+// 3 alt(children), 4 opt(children[0]), 5 plus(pred),
+// 6 capture_digits, 7 capture_word(text), 8 ws_star.
+// pred: 0 is_space, 1 not is_space, 2 digit.
+struct MlNode { kind: i64, text: Str, pred: i64, children: Vec<i64> }
+struct MlArena { nodes: Vec<MlNode> }
+
+fn ml_arena_new() -> MlArena {
+    let nodes: Vec<MlNode> = Vec::new();
+    return MlArena { nodes: nodes };
+}
+
+fn ml_node(arena: &MlArena, kind: i64, text: Str, pred: i64,
+           children: Vec<i64>) -> i64 {
+    arena.nodes.push(MlNode { kind: kind, text: text, pred: pred,
+                              children: children });
+    return len(arena.nodes) - 1;
+}
+
+fn ml_no_kids() -> Vec<i64> { let v: Vec<i64> = Vec::new(); return v; }
+fn ml_kid1(a: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new(); v.push(a); return v;
+}
+
+fn ml_b_lit(arena: &MlArena, text: string) -> i64 {
+    return ml_node(arena, 0, ml_s(text), 0, ml_no_kids());
+}
+fn ml_b_boundary(arena: &MlArena) -> i64 {
+    return ml_node(arena, 1, str_empty(), 0, ml_no_kids());
+}
+fn ml_b_seq(arena: &MlArena, children: Vec<i64>) -> i64 {
+    return ml_node(arena, 2, str_empty(), 0, children);
+}
+fn ml_b_alt(arena: &MlArena, children: Vec<i64>) -> i64 {
+    return ml_node(arena, 3, str_empty(), 0, children);
+}
+fn ml_b_opt(arena: &MlArena, child: i64) -> i64 {
+    return ml_node(arena, 4, str_empty(), 0, ml_kid1(child));
+}
+fn ml_b_plus(arena: &MlArena, pred: i64) -> i64 {
+    return ml_node(arena, 5, str_empty(), pred, ml_no_kids());
+}
+fn ml_b_ws_plus(arena: &MlArena) -> i64 { return ml_b_plus(arena, 0); }
+fn ml_b_ws_star(arena: &MlArena) -> i64 {
+    return ml_node(arena, 8, str_empty(), 0, ml_no_kids());
+}
+fn ml_b_non_ws_plus(arena: &MlArena) -> i64 { return ml_b_plus(arena, 1); }
+fn ml_b_capture_digits(arena: &MlArena) -> i64 {
+    return ml_node(arena, 6, str_empty(), 0, ml_no_kids());
+}
+fn ml_b_capture_word(arena: &MlArena, word: string) -> i64 {
+    return ml_node(arena, 7, ml_s(word), 0, ml_no_kids());
+}
+
+// seq [lit word; opt (lit "s")]
+fn ml_b_word_opt_s(arena: &MlArena, word: string) -> i64 {
+    let kids: Vec<i64> = Vec::new();
+    kids.push(ml_b_lit(arena, word));
+    kids.push(ml_b_opt(arena, ml_b_lit(arena, "s")));
+    return ml_b_seq(arena, kids);
+}
+
+fn ml_b_kind_word(arena: &MlArena) -> i64 {
+    let kids: Vec<i64> = Vec::new();
+    kids.push(ml_b_word_opt_s(arena, "image"));
+    kids.push(ml_b_word_opt_s(arena, "pdf"));
+    kids.push(ml_b_word_opt_s(arena, "document"));
+    kids.push(ml_b_word_opt_s(arena, "video"));
+    kids.push(ml_b_word_opt_s(arena, "audio"));
+    return ml_b_alt(arena, kids);
+}
+
+// kind_patterns entry for a kind, in the original's table
+// order pdf, video, audio, image (see ml_parse below).
+fn ml_b_kind_pattern(arena: &MlArena, kind: i64) -> i64 {
+    let alts: Vec<i64> = Vec::new();
+    if kind == 1 {
+        alts.push(ml_b_bounded_word(arena, "pdf"));
+        alts.push(ml_b_bounded_word(arena, "document"));
+        alts.push(ml_b_bounded_lit(arena, "too_many_pdfs"));
+    } else if kind == 2 {
+        alts.push(ml_b_bounded_word(arena, "video"));
+        alts.push(ml_b_bounded_lit(arena, "too_many_videos"));
+    } else if kind == 3 {
+        alts.push(ml_b_bounded_word(arena, "audio"));
+        alts.push(ml_b_bounded_lit(arena, "too_many_audios"));
+    } else {
+        alts.push(ml_b_bounded_word(arena, "image"));
+        alts.push(ml_b_bounded_lit(arena, "too_many_images"));
+    };
+    return ml_b_alt(arena, alts);
+}
+
+// seq [boundary; lit word; opt (lit "s"); boundary]
+fn ml_b_bounded_word(arena: &MlArena, word: string) -> i64 {
+    let kids: Vec<i64> = Vec::new();
+    kids.push(ml_b_boundary(arena));
+    kids.push(ml_b_lit(arena, word));
+    kids.push(ml_b_opt(arena, ml_b_lit(arena, "s")));
+    kids.push(ml_b_boundary(arena));
+    return ml_b_seq(arena, kids);
+}
+
+// seq [boundary; lit text; boundary]
+fn ml_b_bounded_lit(arena: &MlArena, text: string) -> i64 {
+    let kids: Vec<i64> = Vec::new();
+    kids.push(ml_b_boundary(arena));
+    kids.push(ml_b_lit(arena, text));
+    kids.push(ml_b_boundary(arena));
+    return ml_b_seq(arena, kids);
+}
+
+fn ml_b_max_pattern_0(arena: &MlArena) -> i64 {
+    if true {
+        let kids: Vec<i64> = Vec::new();
+        kids.push(ml_b_boundary(arena));
+        kids.push(ml_b_lit(arena, "max"));
+        kids.push(ml_b_opt(arena, ml_b_lit(arena, "imum")));
+        let allowed: Vec<i64> = Vec::new();
+        allowed.push(ml_b_ws_plus(arena));
+        allowed.push(ml_b_lit(arena, "allowed"));
+        kids.push(ml_b_opt(arena, ml_b_seq(arena, allowed)));
+        // opt (seq [ws_plus; opt (seq [lit "number"; ws_plus;
+        //   lit "of"; ws_plus]); kind_word])
+        let number_of: Vec<i64> = Vec::new();
+        number_of.push(ml_b_lit(arena, "number"));
+        number_of.push(ml_b_ws_plus(arena));
+        number_of.push(ml_b_lit(arena, "of"));
+        number_of.push(ml_b_ws_plus(arena));
+        let kind_part: Vec<i64> = Vec::new();
+        kind_part.push(ml_b_ws_plus(arena));
+        kind_part.push(ml_b_opt(arena, ml_b_seq(arena, number_of)));
+        kind_part.push(ml_b_kind_word(arena));
+        kids.push(ml_b_opt(arena, ml_b_seq(arena, kind_part)));
+        // opt (seq [ws_plus; lit "for"; ws_plus; lit "model";
+        //   ws_plus; non_ws_plus])
+        let for_model: Vec<i64> = Vec::new();
+        for_model.push(ml_b_ws_plus(arena));
+        for_model.push(ml_b_lit(arena, "for"));
+        for_model.push(ml_b_ws_plus(arena));
+        for_model.push(ml_b_lit(arena, "model"));
+        for_model.push(ml_b_ws_plus(arena));
+        for_model.push(ml_b_non_ws_plus(arena));
+        kids.push(ml_b_opt(arena, ml_b_seq(arena, for_model)));
+        // opt (seq [ws_plus; alt [lit "of"; lit "is"]])
+        let of_is: Vec<i64> = Vec::new();
+        of_is.push(ml_b_lit(arena, "of"));
+        of_is.push(ml_b_lit(arena, "is"));
+        let of_is_part: Vec<i64> = Vec::new();
+        of_is_part.push(ml_b_ws_plus(arena));
+        of_is_part.push(ml_b_alt(arena, of_is));
+        kids.push(ml_b_opt(arena, ml_b_seq(arena, of_is_part)));
+        // alt [seq [ws_star; lit ":"; ws_star];
+        //      seq [ws_star; lit "("; ws_star]; ws_plus]
+        let colon: Vec<i64> = Vec::new();
+        colon.push(ml_b_ws_star(arena));
+        colon.push(ml_b_lit(arena, ":"));
+        colon.push(ml_b_ws_star(arena));
+        let paren: Vec<i64> = Vec::new();
+        paren.push(ml_b_ws_star(arena));
+        paren.push(ml_b_lit(arena, "("));
+        paren.push(ml_b_ws_star(arena));
+        let sep: Vec<i64> = Vec::new();
+        sep.push(ml_b_seq(arena, colon));
+        sep.push(ml_b_seq(arena, paren));
+        sep.push(ml_b_ws_plus(arena));
+        kids.push(ml_b_alt(arena, sep));
+        kids.push(ml_b_capture_digits(arena));
+        kids.push(ml_b_boundary(arena));
+        return ml_b_seq(arena, kids);
+    };
+}
+
+fn ml_b_max_pattern_1(arena: &MlArena) -> i64 {
+    if true {
+        let kids: Vec<i64> = Vec::new();
+        kids.push(ml_b_boundary(arena));
+        kids.push(ml_b_lit(arena, "at most "));
+        kids.push(ml_b_capture_digits(arena));
+        kids.push(ml_b_lit(arena, " "));
+        kids.push(ml_b_opt(arena, ml_b_lit(arena, "new ")));
+        let words: Vec<i64> = Vec::new();
+        words.push(ml_b_lit(arena, "image"));
+        words.push(ml_b_lit(arena, "pdf"));
+        words.push(ml_b_lit(arena, "document"));
+        words.push(ml_b_lit(arena, "video"));
+        words.push(ml_b_lit(arena, "audio"));
+        kids.push(ml_b_alt(arena, words));
+        let suffix: Vec<i64> = Vec::new();
+        suffix.push(ml_b_lit(arena, "s"));
+        suffix.push(ml_b_lit(arena, "(s)"));
+        kids.push(ml_b_opt(arena, ml_b_alt(arena, suffix)));
+        kids.push(ml_b_boundary(arena));
+        return ml_b_seq(arena, kids);
+    };
+}
+
+fn ml_b_max_pattern_2(arena: &MlArena) -> i64 {
+    if true {
+        let kids: Vec<i64> = Vec::new();
+        kids.push(ml_b_boundary(arena));
+        let heads: Vec<i64> = Vec::new();
+        heads.push(ml_b_plus(arena, 2));
+        heads.push(ml_b_kind_word(arena));
+        heads.push(ml_b_word_opt_s(arena, "page"));
+        kids.push(ml_b_alt(arena, heads));
+        kids.push(ml_b_ws_star(arena));
+        kids.push(ml_b_lit(arena, ">"));
+        kids.push(ml_b_ws_star(arena));
+        kids.push(ml_b_capture_digits(arena));
+        kids.push(ml_b_boundary(arena));
+        return ml_b_seq(arena, kids);
+    };
+}
+
+fn ml_b_max_pattern_3(arena: &MlArena) -> i64 {
+    if true {
+        let kids: Vec<i64> = Vec::new();
+        kids.push(ml_b_boundary(arena));
+        kids.push(ml_b_lit(arena, "limit"));
+        kids.push(ml_b_ws_star(arena));
+        let of_part: Vec<i64> = Vec::new();
+        of_part.push(ml_b_lit(arena, "of"));
+        of_part.push(ml_b_ws_plus(arena));
+        let paren_part: Vec<i64> = Vec::new();
+        paren_part.push(ml_b_lit(arena, "("));
+        paren_part.push(ml_b_ws_star(arena));
+        let alts: Vec<i64> = Vec::new();
+        alts.push(ml_b_seq(arena, of_part));
+        alts.push(ml_b_seq(arena, paren_part));
+        kids.push(ml_b_alt(arena, alts));
+        kids.push(ml_b_capture_digits(arena));
+        kids.push(ml_b_boundary(arena));
+        return ml_b_seq(arena, kids);
+    };
+}
+
+fn ml_b_max_pattern_4(arena: &MlArena) -> i64 {
+    let kids: Vec<i64> = Vec::new();
+    kids.push(ml_b_boundary(arena));
+    kids.push(ml_b_lit(arena, "may include "));
+    let alts: Vec<i64> = Vec::new();
+    alts.push(ml_b_capture_word(arena, "one"));
+    alts.push(ml_b_capture_digits(arena));
+    kids.push(ml_b_alt(arena, alts));
+    kids.push(ml_b_lit(arena, " "));
+    kids.push(ml_b_kind_word(arena));
+    kids.push(ml_b_boundary(arena));
+    return ml_b_seq(arena, kids);
+}
+
+fn ml_b_max_pattern(arena: &MlArena, index: i64) -> i64 {
+    if index == 0 { return ml_b_max_pattern_0(arena); };
+    if index == 1 { return ml_b_max_pattern_1(arena); };
+    if index == 2 { return ml_b_max_pattern_2(arena); };
+    if index == 3 { return ml_b_max_pattern_3(arena); };
+    return ml_b_max_pattern_4(arena);
+}
+
+fn ml_b_scoped_cap_pattern(arena: &MlArena) -> i64 {
+    let kids: Vec<i64> = Vec::new();
+    kids.push(ml_b_boundary(arena));
+    kids.push(ml_b_lit(arena, "per "));
+    let alts: Vec<i64> = Vec::new();
+    alts.push(ml_b_lit(arena, "turn"));
+    alts.push(ml_b_lit(arena, "message"));
+    kids.push(ml_b_alt(arena, alts));
+    kids.push(ml_b_boundary(arena));
+    return ml_b_seq(arena, kids);
+}
+
+struct MlMatch { pos: i64, has_cap: bool, cap: Str }
+
+fn ml_pred_ok(pred: i64, c: i64) -> bool {
+    if pred == 0 { return ml_is_space(c); };
+    if pred == 1 { return !ml_is_space(c); };
+    return c >= 48 && c <= 57;
+}
+
+// plus predicate: greedy first (longest end first).
+fn ml_match_plus(pred: i64, input: Str, pos: i64) -> Vec<MlMatch> {
+    let run: i64 = 0;
+    while pos + run < ml_len(input)
+        && ml_pred_ok(pred, ml_byte(input, pos + run)) {
+        run = run + 1;
+    }
+    let out: Vec<MlMatch> = Vec::new();
+    let k: i64 = run;
+    while k >= 1 {
+        out.push(MlMatch { pos: pos + k, has_cap: false, cap: str_empty() });
+        k = k - 1;
+    }
+    return out;
+}
+
+fn ml_match_lit(text: Str, input: Str, pos: i64) -> Vec<MlMatch> {
+    let out: Vec<MlMatch> = Vec::new();
+    let n: i64 = ml_len(text);
+    if pos + n <= ml_len(input)
+        && ml_eq(ml_lowercase(ml_sub(input, pos, n)), ml_lowercase(text)) {
+        out.push(MlMatch { pos: pos + n, has_cap: false, cap: str_empty() });
+    };
+    return out;
+}
+
+// Evaluate a matcher node: every (end, capture) it can reach,
+// in the original combinators' order.
+fn ml_match(arena: &MlArena, node: i64, input: Str, pos: i64) -> Vec<MlMatch> {
+    let kind: i64 = arena.nodes[node].kind;
+    if kind == 0 {
+        return ml_match_lit(arena.nodes[node].text, input, pos);
+    };
+    if kind == 1 {
+        let out: Vec<MlMatch> = Vec::new();
+        let before: bool = pos > 0 && ml_is_word_char(ml_byte(input, pos - 1));
+        let after: bool = pos < ml_len(input)
+            && ml_is_word_char(ml_byte(input, pos));
+        if before != after {
+            out.push(MlMatch { pos: pos, has_cap: false, cap: str_empty() });
+        };
+        return out;
+    };
+    if kind == 5 {
+        return ml_match_plus(arena.nodes[node].pred, input, pos);
+    };
+    if kind == 8 {
+        // ws_star: (pos, None) :: plus is_space
+        let out: Vec<MlMatch> = Vec::new();
+        out.push(MlMatch { pos: pos, has_cap: false, cap: str_empty() });
+        let rest: Vec<MlMatch> = ml_match_plus(0, input, pos);
+        let i: i64 = 0;
+        while i < len(rest) { out.push(rest[i]); i = i + 1; }
+        return out;
+    };
+    if kind == 6 {
+        let ends: Vec<MlMatch> = ml_match_plus(2, input, pos);
+        let out: Vec<MlMatch> = Vec::new();
+        let i: i64 = 0;
+        while i < len(ends) {
+            out.push(MlMatch { pos: ends[i].pos, has_cap: true,
+                               cap: ml_sub(input, pos, ends[i].pos - pos) });
+            i = i + 1;
+        }
+        return out;
+    };
+    if kind == 7 {
+        let ends: Vec<MlMatch> = ml_match_lit(arena.nodes[node].text, input, pos);
+        let out: Vec<MlMatch> = Vec::new();
+        let i: i64 = 0;
+        while i < len(ends) {
+            out.push(MlMatch { pos: ends[i].pos, has_cap: true,
+                               cap: arena.nodes[node].text });
+            i = i + 1;
+        }
+        return out;
+    };
+    if kind == 4 {
+        // opt: (pos, None) :: matcher results
+        let out: Vec<MlMatch> = Vec::new();
+        out.push(MlMatch { pos: pos, has_cap: false, cap: str_empty() });
+        let rest: Vec<MlMatch> = ml_match(arena, arena.nodes[node].children[0],
+                                           input, pos);
+        let i: i64 = 0;
+        while i < len(rest) { out.push(rest[i]); i = i + 1; }
+        return out;
+    };
+    if kind == 3 {
+        let out: Vec<MlMatch> = Vec::new();
+        let ci: i64 = 0;
+        while ci < len(arena.nodes[node].children) {
+            let rest: Vec<MlMatch> = ml_match(
+                arena, arena.nodes[node].children[ci], input, pos);
+            let i: i64 = 0;
+            while i < len(rest) { out.push(rest[i]); i = i + 1; }
+            ci = ci + 1;
+        }
+        return out;
+    };
+    // seq: fold states, later Some capture wins.
+    let states: Vec<MlMatch> = Vec::new();
+    states.push(MlMatch { pos: pos, has_cap: false, cap: str_empty() });
+    let ci: i64 = 0;
+    while ci < len(arena.nodes[node].children) {
+        let next: Vec<MlMatch> = Vec::new();
+        let si: i64 = 0;
+        while si < len(states) {
+            let rest: Vec<MlMatch> = ml_match(
+                arena, arena.nodes[node].children[ci], input, states[si].pos);
+            let i: i64 = 0;
+            while i < len(rest) {
+                if rest[i].has_cap {
+                    next.push(rest[i]);
+                } else {
+                    next.push(MlMatch { pos: rest[i].pos,
+                                        has_cap: states[si].has_cap,
+                                        cap: states[si].cap });
+                };
+                i = i + 1;
+            }
+            si = si + 1;
+        }
+        states = next;
+        ci = ci + 1;
+    }
+    return states;
+}
+
+struct MlSearch { found: bool, has_cap: bool, cap: Str }
+
+// search matcher input: first position with a match, its first
+// result's capture.
+fn ml_search(arena: &MlArena, node: i64, input: Str) -> MlSearch {
+    let pos: i64 = 0;
+    while pos <= ml_len(input) {
+        let results: Vec<MlMatch> = ml_match(arena, node, input, pos);
+        if len(results) > 0 {
+            return MlSearch { found: true, has_cap: results[0].has_cap,
+                              cap: results[0].cap };
+        };
+        pos = pos + 1;
+    }
+    return MlSearch { found: false, has_cap: false, cap: str_empty() };
+}
+
+fn ml_search_kind_pattern(kind: i64, input: Str) -> MlSearch {
+    let arena: MlArena = ml_arena_new();
+    let node: i64 = ml_b_kind_pattern(&arena, kind);
+    return ml_search(&arena, node, input);
+}
+
+fn ml_search_max_pattern(index: i64, input: Str) -> MlSearch {
+    let arena: MlArena = ml_arena_new();
+    let node: i64 = ml_b_max_pattern(&arena, index);
+    return ml_search(&arena, node, input);
+}
+
+fn ml_search_scoped_cap(input: Str) -> MlSearch {
+    let arena: MlArena = ml_arena_new();
+    let node: i64 = ml_b_scoped_cap_pattern(&arena);
+    return ml_search(&arena, node, input);
+}
+
+struct MlParse {
+    kinds: Vec<i64>,
+    has_max: bool,
+    max: i64,
+    raised: bool,
+}
+
+// parse_media_count_limit. raised = int_of_string Failure on a
+// digit capture past max_int.
+fn ml_parse_media_count_limit(message: Str) -> MlParse {
+    let arena: MlArena = ml_arena_new();
+    // kind_patterns order: pdf, video, audio, image.
+    let order: Vec<i64> = Vec::new();
+    order.push(1); order.push(2); order.push(3); order.push(0);
+    let matched: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(order) {
+        let node: i64 = ml_b_kind_pattern(&arena, order[i]);
+        let hit: MlSearch = ml_search(&arena, node, message);
+        if hit.found { matched.push(order[i]); };
+        i = i + 1;
+    }
+    let found_kinds: Vec<i64> = matched;
+    if len(matched) == 0 { found_kinds = ml_kinds(); };
+    let raw: MlStrOpt = ml_none_str();
+    let pi: i64 = 0;
+    while pi < 5 && !raw.has {
+        let node: i64 = ml_b_max_pattern(&arena, pi);
+        let hit: MlSearch = ml_search(&arena, node, message);
+        if hit.found && hit.has_cap { raw = ml_some_str(hit.cap); };
+        pi = pi + 1;
+    }
+    if !raw.has {
+        return MlParse { kinds: found_kinds, has_max: false, max: 0,
+                         raised: false };
+    };
+    if ml_eq(ml_lowercase(raw.value), ml_s("one")) {
+        return MlParse { kinds: found_kinds, has_max: true, max: 1,
+                         raised: false };
+    };
+    // int_of_string over a digit capture.
+    let value: i64 = 0;
+    let j: i64 = 0;
+    while j < ml_len(raw.value) {
+        let digit: i64 = ml_byte(raw.value, j) - 48;
+        if value > (ml_max_int() - digit) / 10 {
+            return MlParse { kinds: found_kinds, has_max: false, max: 0,
+                             raised: true };
+        };
+        value = value * 10 + digit;
+        j = j + 1;
+    }
+    return MlParse { kinds: found_kinds, has_max: true, max: value,
+                     raised: false };
+}
+
+// ---------- parts / messages ----------
+
+// media_source kind: 0 base64(data), 1 bytes(data), 2 remote.
+// tool_content kind: 0 text(text), 1 file(uri/mime/name).
+struct MlToolContent {
+    kind: i64,
+    text: Str,
+    uri: Str,
+    mime: Str,
+    has_name: bool,
+    name: Str,
+}
+
+// part kind: 0 text(text), 1 media(mime/name/source),
+// 2 tool_result(tool_content).
+struct MlPart {
+    kind: i64,
+    text: Str,
+    mime: Str,
+    has_name: bool,
+    name: Str,
+    source_kind: i64,
+    source_data: Str,
+    tool_content: Vec<MlToolContent>,
+}
+
+struct MlMessage { role: Str, content: Vec<MlPart> }
+
+fn ml_part_text(text: Str) -> MlPart {
+    let tc: Vec<MlToolContent> = Vec::new();
+    return MlPart { kind: 0, text: text, mime: str_empty(),
+                    has_name: false, name: str_empty(),
+                    source_kind: 2, source_data: str_empty(),
+                    tool_content: tc };
+}
+
+fn ml_part_media(mime: Str, has_name: bool, name: Str,
+                 source_kind: i64, source_data: Str) -> MlPart {
+    let tc: Vec<MlToolContent> = Vec::new();
+    return MlPart { kind: 1, text: str_empty(), mime: mime,
+                    has_name: has_name, name: name,
+                    source_kind: source_kind, source_data: source_data,
+                    tool_content: tc };
+}
+
+fn ml_part_tool_result(content: Vec<MlToolContent>) -> MlPart {
+    return MlPart { kind: 2, text: str_empty(), mime: str_empty(),
+                    has_name: false, name: str_empty(),
+                    source_kind: 2, source_data: str_empty(),
+                    tool_content: content };
+}
+
+fn ml_tc_text(text: Str) -> MlToolContent {
+    return MlToolContent { kind: 0, text: text, uri: str_empty(),
+                           mime: str_empty(), has_name: false,
+                           name: str_empty() };
+}
+
+fn ml_tc_file(uri: Str, mime: Str, has_name: bool,
+              name: Str) -> MlToolContent {
+    return MlToolContent { kind: 1, text: str_empty(), uri: uri,
+                           mime: mime, has_name: has_name, name: name };
+}
+
+fn ml_part_copy(part: MlPart) -> MlPart {
+    let tc: Vec<MlToolContent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(part.tool_content) {
+        tc.push(part.tool_content[i]);
+        i = i + 1;
+    }
+    return MlPart { kind: part.kind, text: part.text, mime: part.mime,
+                    has_name: part.has_name, name: part.name,
+                    source_kind: part.source_kind,
+                    source_data: part.source_data, tool_content: tc };
+}
+
+fn ml_messages_copy(messages: &Vec<MlMessage>) -> Vec<MlMessage> {
+    let out: Vec<MlMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        let content: Vec<MlPart> = Vec::new();
+        let j: i64 = 0;
+        while j < len(messages[i].content) {
+            content.push(ml_part_copy(messages[i].content[j]));
+            j = j + 1;
+        }
+        out.push(MlMessage { role: messages[i].role, content: content });
+        i = i + 1;
+    }
+    return out;
+}
+
+// mime_to_modality: kind tag or -1. Case-sensitive prefixes on
+// the argument as given.
+fn ml_mime_to_modality(mime: Str) -> i64 {
+    if ml_len(mime) >= 6 && ml_eq_lit(ml_sub(mime, 0, 6), "image/") {
+        return 0;
+    };
+    if ml_len(mime) >= 6 && ml_eq_lit(ml_sub(mime, 0, 6), "audio/") {
+        return 3;
+    };
+    if ml_len(mime) >= 6 && ml_eq_lit(ml_sub(mime, 0, 6), "video/") {
+        return 2;
+    };
+    if ml_eq_lit(mime, "application/pdf") { return 1; };
+    return -1;
+}
+
+fn ml_media_kind(mime: Str) -> i64 {
+    return ml_mime_to_modality(mime_essence(mime));
+}
+
+fn ml_image_removed() -> Str {
+    return ml_s("[This image was removed to reduce the request size and is no longer visible. Do not make claims about its contents from memory. If needed, retrieve it again with an available tool or ask the user to attach it again.]");
+}
+
+fn ml_removed_note(mime: Str, has_name: bool, name: Str) -> Str {
+    let kind: i64 = ml_media_kind(mime);
+    if kind == 0 { return ml_image_removed(); };
+    let label: Str = ml_s("attachment");
+    if kind == 1 { label = ml_s("PDF"); }
+    else if kind >= 0 { label = ml_kind_name(kind); };
+    let file: Str = ml_s("the file");
+    if has_name { file = name; };
+    let out: Str = ml_cat(ml_s("[This "), label);
+    out = ml_cat(out, ml_s(" was removed to reduce the request size and is no longer available. Do not make claims about its contents from memory. If needed, read "));
+    out = ml_cat(out, file);
+    out = ml_cat(out, ml_s(" again or ask the user to attach it again.]"));
+    return out;
+}
+
+fn ml_media_bytes(source_kind: i64, data: Str) -> i64 {
+    if source_kind == 0 { return ml_len(data); };
+    if source_kind == 1 { return ((ml_len(data) + 2) / 3) * 4; };
+    return 0;
+}
+
+fn ml_uri_bytes(uri: Str) -> i64 {
+    if ml_len(uri) >= 5 && ml_eq_lit(ml_sub(uri, 0, 5), "data:") {
+        return ml_len(uri);
+    };
+    return 0;
+}
+
+struct MlVisit { mime: Str, size: i64 }
+
+// for_each_media, collecting the (mime, size) visits in order.
+fn ml_for_each_media(messages: &Vec<MlMessage>) -> Vec<MlVisit> {
+    let out: Vec<MlVisit> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        let j: i64 = 0;
+        while j < len(messages[i].content) {
+            let part: MlPart = messages[i].content[j];
+            if part.kind == 1 {
+                out.push(MlVisit { mime: part.mime,
+                                   size: ml_media_bytes(part.source_kind,
+                                                        part.source_data) });
+            } else if part.kind == 2 {
+                let k: i64 = 0;
+                while k < len(part.tool_content) {
+                    let item: MlToolContent = part.tool_content[k];
+                    if item.kind == 1 {
+                        out.push(MlVisit { mime: item.mime,
+                                           size: ml_uri_bytes(item.uri) });
+                    };
+                    k = k + 1;
+                }
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+struct MlMeasure { counts: MlCounts, bytes: i64 }
+
+fn ml_measure_media(messages: &Vec<MlMessage>) -> MlMeasure {
+    let counts: MlCounts = ml_zero_counts();
+    let bytes: i64 = 0;
+    let visits: Vec<MlVisit> = ml_for_each_media(messages);
+    let i: i64 = 0;
+    while i < len(visits) {
+        let kind: i64 = ml_media_kind(visits[i].mime);
+        if kind == 0 { counts.image = counts.image + 1; }
+        else if kind == 1 { counts.pdf = counts.pdf + 1; }
+        else if kind == 2 { counts.video = counts.video + 1; }
+        else if kind == 3 { counts.audio = counts.audio + 1; };
+        if kind >= 0 { bytes = bytes + visits[i].size; };
+        i = i + 1;
+    }
+    return MlMeasure { counts: counts, bytes: bytes };
+}
+
+// replace_media callback dispatch. mode:
+//   0 always Some(removed_note ~mime ~name)
+//   1 always None
+//   2 Some("note:" ^ mime ^ ":" ^ (name or "-") ^ ":" ^ size)
+//   3 Some(removed_note) iff size > param, else None
+//   4 bound's closure: index/cut/sizes/match fields below.
+struct MlReplaceState {
+    mode: i64,
+    param: i64,
+    index: i64,
+    cut: i64,
+    sizes: Vec<i64>,
+    match_kind: i64,
+    match_param: i64,
+    trigger_has_count: bool,
+}
+
+fn ml_replace_state(mode: i64, param: i64) -> MlReplaceState {
+    let sizes: Vec<i64> = Vec::new();
+    return MlReplaceState { mode: mode, param: param, index: 0, cut: 0,
+                            sizes: sizes, match_kind: 0, match_param: 0,
+                            trigger_has_count: false };
+}
+
+// bound matches dispatch: 0 image, 1 audio|video,
+// 2 media_kind == match_param, 3 media_kind <> None.
+fn ml_matches(match_kind: i64, match_param: i64, mime: Str) -> bool {
+    let kind: i64 = ml_media_kind(mime);
+    if match_kind == 0 { return kind == 0; };
+    if match_kind == 1 { return kind == 3 || kind == 2; };
+    if match_kind == 2 { return kind == match_param; };
+    return kind >= 0;
+}
+
+fn ml_replace_cb(state: &MlReplaceState, mime: Str, has_name: bool,
+                 name: Str, size: i64) -> MlStrOpt {
+    if state.mode == 0 {
+        return ml_some_str(ml_removed_note(mime, has_name, name));
+    };
+    if state.mode == 1 { return ml_none_str(); };
+    if state.mode == 2 {
+        let shown: Str = ml_s("-");
+        if has_name { shown = name; };
+        let out: Str = ml_cat(ml_s("note:"), mime);
+        out = ml_cat(out, ml_s(":"));
+        out = ml_cat(out, shown);
+        out = ml_cat(out, ml_s(":"));
+        out = ml_cat(out, ml_int_str(size));
+        return ml_some_str(out);
+    };
+    if state.mode == 3 {
+        if size > state.param {
+            return ml_some_str(ml_removed_note(mime, has_name, name));
+        };
+        return ml_none_str();
+    };
+    // mode 4: bound's replace closure.
+    if !ml_matches(state.match_kind, state.match_param, mime) {
+        return ml_none_str();
+    };
+    let position: i64 = state.index;
+    state.index = state.index + 1;
+    if position >= state.cut { return ml_none_str(); };
+    if !state.trigger_has_count && state.sizes[position] == 0 {
+        return ml_none_str();
+    };
+    return ml_some_str(ml_removed_note(mime, has_name, name));
+}
+
+// replace_media: system messages left alone.
+fn ml_replace_tool_content(content: &Vec<MlToolContent>,
+                           state: &MlReplaceState) -> Vec<MlToolContent> {
+    let items: Vec<MlToolContent> = Vec::new();
+    let k: i64 = 0;
+    while k < len(content) {
+        let item: MlToolContent = content[k];
+        if item.kind == 1 {
+            let note: MlStrOpt = ml_replace_cb(
+                state, item.mime, item.has_name, item.name,
+                ml_uri_bytes(item.uri));
+            if note.has {
+                items.push(ml_tc_text(note.value));
+            } else {
+                items.push(item);
+            };
+        } else {
+            items.push(item);
+        };
+        k = k + 1;
+    }
+    return items;
+}
+
+fn ml_replace_part(part: MlPart, state: &MlReplaceState) -> MlPart {
+    if part.kind == 1 {
+        let note: MlStrOpt = ml_replace_cb(
+            state, part.mime, part.has_name, part.name,
+            ml_media_bytes(part.source_kind, part.source_data));
+        if note.has { return ml_part_text(note.value); };
+        return ml_part_copy(part);
+    };
+    if part.kind == 2 {
+        return ml_part_tool_result(
+            ml_replace_tool_content(&part.tool_content, state));
+    };
+    return ml_part_copy(part);
+}
+
+fn ml_replace_message(message: MlMessage,
+                      state: &MlReplaceState) -> MlMessage {
+    let content: Vec<MlPart> = Vec::new();
+    let j: i64 = 0;
+    if ml_eq_lit(message.role, "system") {
+        while j < len(message.content) {
+            content.push(ml_part_copy(message.content[j]));
+            j = j + 1;
+        }
+    } else {
+        while j < len(message.content) {
+            content.push(ml_replace_part(message.content[j], state));
+            j = j + 1;
+        }
+    };
+    return MlMessage { role: message.role, content: content };
+}
+
+fn ml_replace_media(messages: &Vec<MlMessage>,
+                    state: &MlReplaceState) -> Vec<MlMessage> {
+    let out: Vec<MlMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        out.push(ml_replace_message(messages[i], state));
+        i = i + 1;
+    }
+    return out;
+}
+
+struct MlBudget { bytes: i64, has_count: bool, count: i64 }
+
+// bound: drop the oldest matching media down to target
+// whenever the kept payload passes trigger.
+fn ml_bound(messages: &Vec<MlMessage>, match_kind: i64, match_param: i64,
+            trigger: MlBudget, target: MlBudget) -> Vec<MlMessage> {
+    let visits: Vec<MlVisit> = ml_for_each_media(messages);
+    let sizes: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(visits) {
+        if ml_matches(match_kind, match_param, visits[i].mime) {
+            sizes.push(visits[i].size);
+        };
+        i = i + 1;
+    }
+    if len(sizes) == 0 { return ml_messages_copy(messages); };
+    let cut: i64 = 0;
+    let kept: i64 = 0;
+    let index: i64 = 0;
+    while index < len(sizes) {
+        kept = kept + sizes[index];
+        if ml_over(kept, cut, trigger, index) {
+            while ml_over(kept, cut, target, index) {
+                kept = kept - sizes[cut];
+                cut = cut + 1;
+            }
+        };
+        index = index + 1;
+    }
+    if cut == 0 { return ml_messages_copy(messages); };
+    let state: MlReplaceState = ml_replace_state(4, 0);
+    state.cut = cut;
+    state.sizes = sizes;
+    state.match_kind = match_kind;
+    state.match_param = match_param;
+    state.trigger_has_count = trigger.has_count;
+    return ml_replace_media(messages, &state);
+}
+
+fn ml_over(kept: i64, cut: i64, budget: MlBudget, index: i64) -> bool {
+    if kept > budget.bytes { return true; };
+    if budget.has_count { return index + 1 - cut > budget.count; };
+    return false;
+}
+
+fn ml_image_bytes_trigger() -> i64 { return 25 * 1024 * 1024; }
+fn ml_image_bytes_target() -> i64 { return 15 * 1024 * 1024; }
+fn ml_audio_video_trigger() -> MlBudget {
+    return MlBudget { bytes: 60 * 1024 * 1024, has_count: true, count: 4 };
+}
+fn ml_audio_video_target() -> MlBudget {
+    return MlBudget { bytes: 30 * 1024 * 1024, has_count: true, count: 2 };
+}
+
+// bound_media messages overrides (overrides.has=false is None).
+fn ml_bound_media(messages: &Vec<MlMessage>,
+                  overrides: MlBounds) -> Vec<MlMessage> {
+    let img_trigger: MlBudget = MlBudget {
+        bytes: ml_image_bytes_trigger(), has_count: false, count: 0 };
+    let img_target: MlBudget = MlBudget {
+        bytes: ml_image_bytes_target(), has_count: false, count: 0 };
+    let step1: Vec<MlMessage> = ml_bound(messages, 0, 0,
+                                          img_trigger, img_target);
+    let base: Vec<MlMessage> = ml_bound(&step1, 1, 0,
+                                         ml_audio_video_trigger(),
+                                         ml_audio_video_target());
+    if !overrides.has { return base; };
+    let current: Vec<MlMessage> = base;
+    let kinds: Vec<i64> = ml_kinds();
+    let i: i64 = 0;
+    while i < len(kinds) {
+        let at: i64 = ml_kw_assoc(&overrides.counts, kinds[i]);
+        if at >= 0 {
+            let trig: MlBudget = MlBudget {
+                bytes: ml_max_int(), has_count: true,
+                count: overrides.counts[at].trigger };
+            let tgt: MlBudget = MlBudget {
+                bytes: ml_max_int(), has_count: true,
+                count: overrides.counts[at].target };
+            current = ml_bound(&current, 2, kinds[i], trig, tgt);
+        };
+        i = i + 1;
+    }
+    if !overrides.has_total { return current; };
+    let trig: MlBudget = MlBudget { bytes: overrides.total_trigger,
+                                    has_count: false, count: 0 };
+    let tgt: MlBudget = MlBudget { bytes: overrides.total_target,
+                                   has_count: false, count: 0 };
+    return ml_bound(&current, 3, 0, trig, tgt);
+}
+
+// ---------- learned caps service ----------
+
+fn ml_to_window(trigger: i64) -> MlWindow {
+    if trigger <= 1 {
+        return MlWindow { trigger: trigger, target: trigger };
+    };
+    // max 1 (int_of_float (floor (float_of_int trigger *. 0.75)))
+    let scaled: f64 = (trigger as f64) * 0.75;
+    let target: i64 = scaled as i64;
+    if target < 1 { target = 1; };
+    return MlWindow { trigger: trigger, target: target };
+}
+
+struct MlKwOpt { has: bool, counts: Vec<MlKindWindow> }
+
+fn ml_kw_opt_none() -> MlKwOpt {
+    let counts: Vec<MlKindWindow> = Vec::new();
+    return MlKwOpt { has: false, counts: counts };
+}
+
+// merge_counts route session
+fn ml_merge_counts(route: MlKwOpt, session: MlKwOpt) -> MlKwOpt {
+    if !route.has { return session; };
+    if !session.has { return route; };
+    let merged: Vec<MlKindWindow> = ml_kw_copy(&route.counts);
+    let kinds: Vec<i64> = ml_kinds();
+    let i: i64 = 0;
+    while i < len(kinds) {
+        let at: i64 = ml_kw_assoc(&session.counts, kinds[i]);
+        if at >= 0 {
+            let existing: i64 = ml_kw_assoc(&merged, kinds[i]);
+            if existing < 0
+                || session.counts[at].trigger < merged[existing].trigger {
+                merged = ml_kw_prepend(&merged, kinds[i],
+                                       session.counts[at].trigger,
+                                       session.counts[at].target);
+            };
+        };
+        i = i + 1;
+    }
+    return MlKwOpt { has: true, counts: merged };
+}
+
+// cap_update: kind 0 none, 1 Reuse, 2 Explicit(cap),
+// 3 Halved(cap).
+struct MlCapUpdate { kind: i64, cap: i64 }
+
+// next_cap ~count ~max:max_cap ~prev
+fn ml_next_cap(count: i64, has_max: bool, max_cap: i64,
+               prev: i64) -> MlCapUpdate {
+    if prev < count && (!has_max || max_cap >= prev) {
+        return MlCapUpdate { kind: 1, cap: 0 };
+    };
+    if has_max && max_cap < count && max_cap < prev {
+        return MlCapUpdate { kind: 2, cap: max_cap };
+    };
+    let has_halved: bool = false;
+    let halved: i64 = 0;
+    if count <= 1 {
+        if has_max && max_cap == 0 && prev > 0 {
+            has_halved = true;
+            halved = 0;
+        };
+    } else {
+        let smaller: i64 = count;
+        if prev < smaller { smaller = prev; };
+        halved = smaller / 2;
+        if halved < 1 { halved = 1; };
+        has_halved = true;
+    };
+    if !has_halved { return MlCapUpdate { kind: 0, cap: 0 }; };
+    if halved >= prev { return MlCapUpdate { kind: 0, cap: 0 }; };
+    return MlCapUpdate { kind: 3, cap: halved };
+}
+
+struct MlRouteEntry { key: Str, counts: Vec<MlKindWindow> }
+struct MlSessionRoute { key: Str, bounds: MlBounds }
+struct MlSessionEntry { session_id: Str, routes: Vec<MlSessionRoute> }
+
+struct MlService {
+    route_counts: Vec<MlRouteEntry>,
+    sessions: Vec<MlSessionEntry>,
+}
+
+fn ml_make_service() -> MlService {
+    let route_counts: Vec<MlRouteEntry> = Vec::new();
+    let sessions: Vec<MlSessionEntry> = Vec::new();
+    return MlService { route_counts: route_counts, sessions: sessions };
+}
+
+fn ml_route_key(provider_id: Str, model_id: Str,
+                has_base_url: bool, base_url: Str) -> Str {
+    let base: Str = str_empty();
+    if has_base_url { base = base_url; };
+    let out: Str = ml_cat(provider_id, ml_s("/"));
+    out = ml_cat(out, model_id);
+    out = ml_cat(out, ml_s("/"));
+    out = ml_cat(out, base);
+    return out;
+}
+
+fn ml_route_index(service: &MlService, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(service.route_counts) {
+        if ml_eq(service.route_counts[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ml_session_index(service: &MlService, session_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(service.sessions) {
+        if ml_eq(service.sessions[i].session_id, session_id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ml_session_route_index(service: &MlService, session_at: i64,
+                          key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(service.sessions[session_at].routes) {
+        if ml_eq(service.sessions[session_at].routes[i].key, key) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+// session_bounds service session_id key
+fn ml_session_bounds(service: &MlService, session_id: Str,
+                     key: Str) -> MlBounds {
+    let at: i64 = ml_session_index(service, session_id);
+    if at < 0 { return ml_bounds_none(); };
+    let route_at: i64 = ml_session_route_index(service, at, key);
+    if route_at < 0 { return ml_bounds_none(); };
+    let found: MlBounds = service.sessions[at].routes[route_at].bounds;
+    return MlBounds { has: true, counts: ml_kw_copy(&found.counts),
+                      has_total: found.has_total,
+                      total_trigger: found.total_trigger,
+                      total_target: found.total_target };
+}
+
+fn ml_set_session(service: &MlService, session_id: Str, key: Str,
+                  patch: MlBounds) {
+    let at: i64 = ml_session_index(service, session_id);
+    if at < 0 {
+        let routes: Vec<MlSessionRoute> = Vec::new();
+        service.sessions.push(MlSessionEntry { session_id: session_id,
+                                               routes: routes });
+        at = len(service.sessions) - 1;
+    };
+    let route_at: i64 = ml_session_route_index(service, at, key);
+    let existing: MlBounds = ml_bounds_none();
+    if route_at >= 0 {
+        existing = service.sessions[at].routes[route_at].bounds;
+    };
+    let counts: Vec<MlKindWindow> = Vec::new();
+    if len(patch.counts) == 0 {
+        if existing.has { counts = ml_kw_copy(&existing.counts); };
+    } else {
+        counts = ml_kw_copy(&patch.counts);
+    };
+    let has_total: bool = false;
+    let total_trigger: i64 = 0;
+    let total_target: i64 = 0;
+    if patch.has_total {
+        has_total = true;
+        total_trigger = patch.total_trigger;
+        total_target = patch.total_target;
+    } else if existing.has && existing.has_total {
+        has_total = true;
+        total_trigger = existing.total_trigger;
+        total_target = existing.total_target;
+    };
+    let stored: MlBounds = MlBounds { has: true, counts: counts,
+                                      has_total: has_total,
+                                      total_trigger: total_trigger,
+                                      total_target: total_target };
+    if route_at >= 0 {
+        service.sessions[at].routes[route_at].bounds = stored;
+    } else {
+        service.sessions[at].routes.push(
+            MlSessionRoute { key: key, bounds: stored });
+    };
+}
+
+// bounds service ~session_id ~route
+fn ml_bounds(service: &MlService, session_id: Str,
+             route: Str) -> MlBounds {
+    let session: MlBounds = ml_session_bounds(service, session_id, route);
+    let route_opt: MlKwOpt = ml_kw_opt_none();
+    let route_at: i64 = ml_route_index(service, route);
+    if route_at >= 0 {
+        let stored_counts: Vec<MlKindWindow> =
+            service.route_counts[route_at].counts;
+        route_opt = MlKwOpt { has: true,
+                              counts: ml_kw_copy(&stored_counts) };
+    };
+    let session_opt: MlKwOpt = ml_kw_opt_none();
+    if session.has {
+        session_opt = MlKwOpt { has: true,
+                                counts: ml_kw_copy(&session.counts) };
+    };
+    let counts: MlKwOpt = ml_merge_counts(route_opt, session_opt);
+    let has_total: bool = session.has && session.has_total;
+    if !counts.has && !has_total { return ml_bounds_none(); };
+    let out_counts: Vec<MlKindWindow> = Vec::new();
+    if counts.has { out_counts = counts.counts; };
+    return MlBounds { has: true, counts: out_counts,
+                      has_total: has_total,
+                      total_trigger: session.total_trigger,
+                      total_target: session.total_target };
+}
+
+struct MlRecordResult { shrunk: bool, raised: bool }
+
+// record_count_failure service ~session_id ~route ~message
+// ~sent. raised = parse int_of_string Failure (no state change
+// before the raise in the original either).
+fn ml_record_count_failure(service: &MlService, session_id: Str,
+                           route: Str, message: Str,
+                           sent: MlCounts) -> MlRecordResult {
+    let parsed: MlParse = ml_parse_media_count_limit(message);
+    if parsed.raised {
+        return MlRecordResult { shrunk: false, raised: true };
+    };
+    let current_route: MlKwOpt = ml_kw_opt_none();
+    let route_at: i64 = ml_route_index(service, route);
+    if route_at >= 0 {
+        let stored_counts: Vec<MlKindWindow> =
+            service.route_counts[route_at].counts;
+        current_route = MlKwOpt { has: true,
+                                  counts: ml_kw_copy(&stored_counts) };
+    };
+    let session: MlBounds = ml_session_bounds(service, session_id, route);
+    let current_session: MlKwOpt = ml_kw_opt_none();
+    if session.has {
+        current_session = MlKwOpt { has: true,
+                                    counts: ml_kw_copy(&session.counts) };
+    };
+    let scoped: MlSearch = ml_search_scoped_cap(message);
+    let share_across_route: bool = parsed.has_max && !scoped.found;
+    let next_route: MlKwOpt = MlKwOpt {
+        has: current_route.has, counts: ml_kw_copy(&current_route.counts) };
+    let next_session: MlKwOpt = MlKwOpt {
+        has: current_session.has,
+        counts: ml_kw_copy(&current_session.counts) };
+    let will_shrink: bool = false;
+    let i: i64 = 0;
+    while i < len(parsed.kinds) {
+        let kind: i64 = parsed.kinds[i];
+        let sent_count: i64 = ml_count_of(sent, kind);
+        if sent_count != 0 {
+            let prev: i64 = ml_trigger_of(&current_route, kind);
+            let session_trigger: i64 = ml_trigger_of(&current_session, kind);
+            if session_trigger < prev { prev = session_trigger; };
+            let update: MlCapUpdate = ml_next_cap(sent_count, parsed.has_max,
+                                                  parsed.max, prev);
+            if update.kind == 1 {
+                will_shrink = true;
+            } else if update.kind == 2 {
+                will_shrink = true;
+                let window: MlWindow = ml_to_window(update.cap);
+                if share_across_route {
+                    next_route = MlKwOpt {
+                        has: true,
+                        counts: ml_kw_prepend(&next_route.counts, kind,
+                                              window.trigger,
+                                              window.target) };
+                } else {
+                    next_session = MlKwOpt {
+                        has: true,
+                        counts: ml_kw_prepend(&next_session.counts, kind,
+                                              window.trigger,
+                                              window.target) };
+                };
+            } else if update.kind == 3 {
+                will_shrink = true;
+                let window: MlWindow = ml_to_window(update.cap);
+                next_session = MlKwOpt {
+                    has: true,
+                    counts: ml_kw_prepend(&next_session.counts, kind,
+                                          window.trigger, window.target) };
+            };
+        };
+        i = i + 1;
+    }
+    if !will_shrink {
+        return MlRecordResult { shrunk: false, raised: false };
+    };
+    if next_route.has
+        && !ml_kw_opt_equal(next_route.has, &next_route.counts,
+                            current_route.has, &current_route.counts) {
+        if route_at >= 0 {
+            service.route_counts[route_at].counts = next_route.counts;
+        } else {
+            service.route_counts.push(MlRouteEntry {
+                key: route, counts: next_route.counts });
+        };
+    };
+    if next_session.has
+        && !ml_kw_opt_equal(next_session.has, &next_session.counts,
+                            current_session.has, &current_session.counts) {
+        let patch_counts: Vec<MlKindWindow> = next_session.counts;
+        ml_set_session(service, session_id, route,
+                       MlBounds { has: true, counts: patch_counts,
+                                  has_total: false, total_trigger: 0,
+                                  total_target: 0 });
+    };
+    return MlRecordResult { shrunk: true, raised: false };
+}
+
+fn ml_trigger_of(counts: &MlKwOpt, kind: i64) -> i64 {
+    if !counts.has { return ml_max_int(); };
+    let at: i64 = ml_kw_assoc(&counts.counts, kind);
+    if at < 0 { return ml_max_int(); };
+    return counts.counts[at].trigger;
+}
+
+// record_payload_failure service ~session_id ~route ~sent_bytes
+fn ml_record_payload_failure(service: &MlService, session_id: Str,
+                             route: Str, sent_bytes: i64) -> bool {
+    if sent_bytes <= 0 { return false; };
+    let session: MlBounds = ml_session_bounds(service, session_id, route);
+    let trigger: i64 = sent_bytes - 1;
+    if session.has && session.has_total {
+        let prev_minus: i64 = session.total_trigger - 1;
+        if prev_minus < trigger { trigger = prev_minus; };
+    };
+    if trigger < 0 { return false; };
+    let counts: Vec<MlKindWindow> = Vec::new();
+    ml_set_session(service, session_id, route,
+                   MlBounds { has: true, counts: counts,
+                              has_total: true, total_trigger: trigger,
+                              total_target: trigger / 2 });
+    return true;
+}
+
+fn ml_clear_session(service: &MlService, session_id: Str) {
+    let at: i64 = ml_session_index(service, session_id);
+    if at < 0 { return; };
+    let kept: Vec<MlSessionEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(service.sessions) {
+        if i != at { kept.push(service.sessions[i]); };
+        i = i + 1;
+    }
+    service.sessions = kept;
+}

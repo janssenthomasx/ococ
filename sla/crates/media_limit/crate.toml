@@ -1,0 +1,4 @@
+name = "media_limit"
+deps = ["mime"]
+entry = "src/media_limit.sla"
+oracle = "lib/media_limit.ml"
