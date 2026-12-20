@@ -159,11 +159,10 @@ fn dup_status_body() -> JVal {
 
 fn mm_task_body(raw: string, code: JVal, with_code: bool) -> JVal {
     let t: Vec<JField> = push_f(fields0(), "status", jstr(raw));
-    let t2: Vec<JField> = t;
     if with_code {
-        t2 = push_f(t, "error", obj1("code", code));
+        return obj1("task", JVal::JObject(push_f(t, "error", obj1("code", code))));
     };
-    return obj1("task", JVal::JObject(t2));
+    return obj1("task", JVal::JObject(t));
 }
 
 fn weird_table() -> Vec<JobPair> {

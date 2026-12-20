@@ -67,7 +67,7 @@ fn json_find_in_fields(key: Str, fields: &Vec<JsonTField>) -> Option<JsonT> {
     let i: i64 = 0;
     while i < len(fields) && !done {
         if str_equal(fields[i].key, key) {
-            found = Some(fields[i].value);
+            found = Some(json_t_clone(&fields[i].value));
             done = true;
         };
         i = i + 1;
@@ -1524,4 +1524,171 @@ fn jsonm_write_object(fields: &Vec<JsonTField>, out: Vec<u8>) -> Vec<u8> {
 
 fn jsonm_to_string(j: &JsonT) -> Str {
     return str_from_vec(jsonm_write(j, Vec::new()));
+}
+
+fn jval_some_field(f: &JField) -> Option<JVal> {
+    return Some(jval_clone(&f.value));
+}
+
+fn json_value_some_field(f: &JsonValueField) -> Option<JsonValue> {
+    return Some(json_value_clone(&f.value));
+}
+
+fn jsonb_some_field(f: &JsonBField) -> Option<JsonB> {
+    return Some(jsonb_clone(&f.value));
+}
+
+fn jsone_some_field(f: &JsonEPair) -> Option<JsonE> {
+    return Some(jsone_clone(&f.value));
+}
+
+// Deep copies for the find faces: find returns an owned value, so
+// the borrowed field payload is cloned (native shallow copies of
+// borrowed aggregates alias their Vec payloads; see G38/G42).
+fn json_t_clone_items(items: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(json_t_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn json_t_clone_fields(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField { key: fields[i].key, value: json_t_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn json_t_clone(j: &JsonT) -> JsonT {
+    return match j {
+        JsonT::JNull => { JsonT::JNull },
+        JsonT::JBool(b) => { JsonT::JBool(b) },
+        JsonT::JNumber(s) => { JsonT::JNumber(s) },
+        JsonT::JString(s) => { JsonT::JString(s) },
+        JsonT::JArray(items) => {
+            let its: Vec<JsonT> = items;
+            JsonT::JArray(json_t_clone_items(&its))
+        },
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            JsonT::JObject(json_t_clone_fields(&fs))
+        }
+    };
+}
+
+fn json_value_clone_items(items: &Vec<JsonValue>) -> Vec<JsonValue> {
+    let out: Vec<JsonValue> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(json_value_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn json_value_clone_fields(fields: &Vec<JsonValueField>) -> Vec<JsonValueField> {
+    let out: Vec<JsonValueField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonValueField { key: fields[i].key, value: json_value_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn json_value_clone(j: &JsonValue) -> JsonValue {
+    return match j {
+        JsonValue::Null => { JsonValue::Null },
+        JsonValue::Bool(b) => { JsonValue::Bool(b) },
+        JsonValue::Number(s) => { JsonValue::Number(s) },
+        JsonValue::Text(s) => { JsonValue::Text(s) },
+        JsonValue::Array(items) => {
+            let its: Vec<JsonValue> = items;
+            JsonValue::Array(json_value_clone_items(&its))
+        },
+        JsonValue::Object(fields) => {
+            let fs: Vec<JsonValueField> = fields;
+            JsonValue::Object(json_value_clone_fields(&fs))
+        }
+    };
+}
+
+fn jsonb_clone_items(items: &Vec<JsonB>) -> Vec<JsonB> {
+    let out: Vec<JsonB> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(jsonb_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jsonb_clone_fields(fields: &Vec<JsonBField>) -> Vec<JsonBField> {
+    let out: Vec<JsonBField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonBField { key: fields[i].key, value: jsonb_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jsonb_clone(j: &JsonB) -> JsonB {
+    return match j {
+        JsonB::Null => { JsonB::Null },
+        JsonB::Bool(b) => { JsonB::Bool(b) },
+        JsonB::Number(s) => { JsonB::Number(s) },
+        JsonB::Text(s) => { JsonB::Text(s) },
+        JsonB::Arr(items) => {
+            let its: Vec<JsonB> = items;
+            JsonB::Arr(jsonb_clone_items(&its))
+        },
+        JsonB::Obj(fields) => {
+            let fs: Vec<JsonBField> = fields;
+            JsonB::Obj(jsonb_clone_fields(&fs))
+        }
+    };
+}
+
+fn jsone_clone_items(items: &Vec<JsonE>) -> Vec<JsonE> {
+    let out: Vec<JsonE> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(jsone_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jsone_clone_fields(fields: &Vec<JsonEPair>) -> Vec<JsonEPair> {
+    let out: Vec<JsonEPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonEPair { key: fields[i].key, value: jsone_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jsone_clone(j: &JsonE) -> JsonE {
+    return match j {
+        JsonE::Null => { JsonE::Null },
+        JsonE::Bool(b) => { JsonE::Bool(b) },
+        JsonE::Number(s) => { JsonE::Number(s) },
+        JsonE::Text(s) => { JsonE::Text(s) },
+        JsonE::Arr(items) => {
+            let its: Vec<JsonE> = items;
+            JsonE::Arr(jsone_clone_items(&its))
+        },
+        JsonE::Obj(fields) => {
+            let fs: Vec<JsonEPair> = fields;
+            JsonE::Obj(jsone_clone_fields(&fs))
+        }
+    };
 }

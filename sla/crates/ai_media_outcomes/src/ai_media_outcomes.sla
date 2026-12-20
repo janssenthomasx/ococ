@@ -352,17 +352,7 @@ fn amo_dedup_fields(fields: Vec<JsonEPair>) -> Vec<JsonEPair> {
             j = j + 1;
         }
         if found >= 0 {
-            let rebuilt: Vec<JsonEPair> = Vec::new();
-            let k: i64 = 0;
-            while k < len(out) {
-                if k == found {
-                    rebuilt.push(JsonEPair { key: out[k].key, value: fields[i].value });
-                } else {
-                    rebuilt.push(out[k]);
-                };
-                k = k + 1;
-            }
-            out = rebuilt;
+            out[found] = JsonEPair { key: out[found].key, value: fields[i].value };
         } else {
             out.push(fields[i]);
         };
