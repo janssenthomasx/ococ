@@ -5,17 +5,17 @@
 // SLA port of ococ lib/ai_executor.ml (complete behavior equivalence).
 // The OCaml module delegates classification to Provider_error and
 // retry/message shaping to Provider_transport, plus Tui_util.utf8_prefix;
-// those surfaces are mirrored locally here (TODO G77): the reason record
+// those surfaces are mirrored locally here (TODO G170): the reason record
 // and classify logic, the mini regex engine provider_error embeds
 // (case-insensitive byte matching with captures and lookaround), the
 // retry-after/header/utf16 helpers, and the UTF-8 prefix walker.
 // Host surface: handler/middleware/driver/connect are function values in
-// OCaml and become scripted descriptors here (TODO G78); the wall clock
+// OCaml and become scripted descriptors here (TODO G171); the wall clock
 // behind retry_after_ms's default `now` is an injected now_ms; raised
 // exceptions become raised results carrying the Printexc.to_string text;
 // the module-level refs (current_tls, in_scoped, pool state, commit
 // counter) thread as explicit state values. OCaml's mktime-based HTTP
-// date parse is replaced by exact civil-date arithmetic (TODO G79).
+// date parse is replaced by exact civil-date arithmetic (TODO G172).
 
 // ---------- small helpers ----------
 

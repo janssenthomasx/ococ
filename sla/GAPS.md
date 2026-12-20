@@ -2447,3 +2447,38 @@ and cannot be raised). free_models writes its own fm_jw*
 (shared &Vec<u8> direct push) with escape rules mirrored
 verbatim from lib/json.ml to_string; differentially covered.
 The json crate itself is unchanged.
+- G165: artifact provider function fields are descriptors, not closures. ApProvider carries a kind tag (0 = console); the console destination/create/update/read/delete closures take an explicit ApConsole state (transport, storage, credential, wakes) threaded functionally, and the registry's mutable fields are threaded the same way (add/remove/set_default return the new registry; lookup returns an index). Registry-observable behavior (order, default fallback, prompts, create-description rendering) is differentially pinned.
+- G166: the Console host surfaces are injected in artifact_provider. The transport is a scripted response queue with a request log (method/path/body compared byte for byte); credential values use the ApCredValue mirror pending the credential crate merge (G69 pattern); Connect.console_server is mirrored locally (metadata server or default, retired console.opencode.ai host maps onto the default) pending the connect crate; slug storage is an ApStorage KV table. The oracle compiles the real artifact_provider.ml with stub Credential/Connect/Provider_bedrock modules carrying only the used surface verbatim (value types, console_server, sha256), since the real modules pull in the whole CLI chain.
+- G167: Json.as_int has no JsonT-face equivalent in the json crate (only the JsonE face carries one). tool_media reproduces it locally as tm_as_int over generation's exact float_of_string_opt mirror (integer-valued and |f| < 2^53), differentially pinned including the f64-rounding edge (4503599627370496.5 reads as Some). Image.finished_output with no written files and no failure raises Failure "hd" in the original; the SLA port has no exception mirror for that arm and the differential excludes it (the host only calls it with at least one written file or a failure).
+- G168: http_engine's process surface is an injected host model. HeHost carries the Sqrequest.resolve facts (OPENCODE_TRANSPORT value, discovery result; Sqrequest.find's filesystem search and Debug_log side effects are host facts), config/head fd numbers, the curl argv template ("{config}"/"{head}" tokens), the create_process failure message, and the pid. HeIo scripts the byte arrival (select ready/empty/EINTR, read data/EOF/EAGAIN/error in <=65536 slices with pending remainders), gettimeofday readings for deadline arithmetic, the waitpid status (OCaml abstract signal numbers, SIGKILL = -7), and stderr file content. The differential runs the oracle against real /bin/sh children; EINTR/EAGAIN/read-error steps are implemented in the model but not differentially pinned (not producible deterministically). read_chunk with a negative max raises Invalid_argument in the original (Bytes.create); the port clamps to 0 and the differential excludes it.
+- G169: Http_engine.split_head has a closure bug, replicated exactly: find_header_end scans the ORIGINAL raw on every go() round, so after a 1xx / proxy-CONNECT skip the head/body substrings are taken at the original offsets from the shortened body. Short bodies raise Invalid_argument ("String.sub / Bytes.sub"); long bodies return a mis-sliced head/body. he_split_head mirrors this with a raised outcome kind; parse_head (single pass) does not have the bug. Callers in cli.ml match on the result without catching, so the raise is live behavior in the original.
+- G170: ai_executor mirrors the Provider_error/Provider_transport/Tui_util surfaces locally pending those crates' merge: the reason record (18 fields), is_retryable, classify_provider_failure with the full media/payload/overflow/thinking/content/quota/auth/rate/server/invalid branch order and pattern tables, provider_error_message, problem_of_reason, provider_codes JSON extraction, aws_error_type, reported_code; header_value, retry_after_ms, parse_http_date, provider_message, request_target, utf16_length/slice; utf8_prefix + UTF-8 decode. The embedded provider_error regex engine is reproduced as a node-arena backtracking matcher (case-insensitive byte classes, captures, lookahead/lookbehind, \b, {n,m}, lazy markers ignored as in the original's greedy-only semantics pinned by the differential).
+- G171: ai_executor's handler/middleware/driver/connect surfaces are scripted descriptors, not closures. Handler kinds (respond/error/raise/echo-tls/echo-url), middleware kinds (pass/short-ok/short-err/mutate-url/raise/nested-execute/call-twice), driver create/observe rule tables (match key and observation frame text stored separately), and connect outcome sequences (last outcome repeats) are injected; raised exceptions carry the Printexc.to_string text. The wall clock behind retry_after_ms is injected (now_ms), and current_tls/in_scoped/pool/commit counters are explicit state threaded functionally, including the original's non-clearing of current_tls when a handler raises.
+- G172: parse_http_date replaces OCaml's mktime local-time correction dance with exact days-from-civil arithmetic. Under a UTC host the results are identical (differentially pinned); in a non-UTC timezone the original's DST-edge behavior can differ by one hour, which the port does not reproduce.
+
+## G80 本地镜像面：provider3_wire 依赖的 projection / effort 谓词未等本 crate 落地
+
+`provider3_wire.sla` 移植时，`Tool_schema_projection.model_compatibility`
+（object_root 强制、gemini 改写 + $ref 环切、moonshot 改写）与
+`Effort_updates.supports`（claude 版本扫描、gpt 版本扫描、三路协议谓词）
+所依赖的模块尚未作为独立 crate 落地（tool_schema_projection 与
+effort_updates 在批次顺序中排在本模块之后/他批），故 provider3_wire 内
+以本地镜像函数逐行复刻其逻辑，并本地镜像了 `int_of_string_opt`
+（OCaml 整数解析：十进制溢出→None、0x/0o/0b 幅值回绕、下划线须前有
+数字）与 float `%g`/float_of_string（复用 generation crate 的
+gn_format_g/gn_float_bits_of_string，G40 同源）。tool_schema_projection /
+effort_updates 落地后须把本 crate 的镜像面与原 crate 差分对齐并删除
+重复实现。oracle 侧编译真实 tool_schema_projection.ml /
+effort_updates.ml 差分覆盖镜像逻辑。TODO 引用：pw_*_mirror 段落注释。
+
+## G81 failwith 异常面以 {ok,raised} 结果镜像
+
+`provider3_wire.ml` 的三处 `failwith`（hosted_of_tools 的 native
+payload 缺失/非对象、validate_hosted 各协议类型校验、
+project_namespace 的 namespace 校验）原版以 Failure 异常上抛，宿主
+捕获点在调用方。SLA 子集无异常控制流，故本 crate 以
+PwToolsOut/PwJsonOut{ok,raised} 结果类型镜像：ok=false 时 raised 为
+Failure 消息逐字。语义差异：原版 failwith 中途丢弃已产出部分结果且
+堆栈展开顺序由宿主决定；SLA 侧在同一检查点返回，差分口径只覆盖
+消息文本与成功/失败判定。宿主异常面统一后（同 G169 形态）复核。
+TODO 引用：PwToolsOut/PwJsonOut 注释。

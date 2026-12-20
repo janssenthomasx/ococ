@@ -11,7 +11,7 @@
 //     read/delete closures) -> ApProvider descriptor with a
 //     kind tag (0 = console); the console closures take an
 //     explicit ApConsole state threading the transport,
-//     storage, credential and wakes flag (GAPS.md G72).
+//     storage, credential and wakes flag (GAPS.md G165).
 //   - registry mutable fields -> ApRegistry threaded
 //     functionally (add/remove/set_default return the new
 //     registry); provider lookup returns an index
@@ -19,14 +19,14 @@
 //   - console transport (method/path/body callback) ->
 //     ApTransport: a scripted response queue consumed in
 //     order plus a request log (method/path/body) the
-//     differential compares (GAPS.md G73).
+//     differential compares (GAPS.md G166).
 //   - Credential.value -> ApCredValue mirror (kind 0 Key,
 //     1 OAuth, 2 External; metadata as Vec<JsonTField>),
-//     pending the credential crate merge (GAPS.md G73).
+//     pending the credential crate merge (GAPS.md G166).
 //   - Connect.console_server -> ap_console_server local
 //     mirror (metadata server or default, retired
 //     console.opencode.ai host maps onto the default),
-//     pending the connect crate (GAPS.md G73).
+//     pending the connect crate (GAPS.md G166).
 //   - storage get/set/remove callbacks -> ApStorage KV
 //     table threaded through the console operations.
 //   - Json.t -> JsonT (json crate); Json.parse ->
