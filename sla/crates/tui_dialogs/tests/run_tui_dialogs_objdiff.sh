@@ -11,7 +11,7 @@ set -u
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
 CRATE="$REPO_ROOT/sla/crates/tui_dialogs"
 EVIDENCE="${EVIDENCE:-$HOME/workspace/v_extends/ococ-ad/tui_dialogs}"
-HOME_TC="$HOME/workspace/toolchain/root/usr"
+HOME_TC="$HOME/workspace/toolchain-ocaml-4.14.1/root/usr"
 OCAMLC="${OCAMLC:-$HOME_TC/bin/ocamlc.opt}"
 OCAMLRUN="${OCAMLRUN:-$HOME_TC/bin/ocamlrun}"
 TEST_SLA="${TEST_SLA:-$HOME/workspace/ocaml-sci-merge/_build/default/test/test_sla.exe}"
