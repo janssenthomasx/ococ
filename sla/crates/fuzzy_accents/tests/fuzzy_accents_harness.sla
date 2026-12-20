@@ -1,0 +1,96 @@
+// Differential harness for the fuzzy_accents crate. Mirrors
+// fuzzy_accents_oracle.ml: dump the whole table, probe
+// lookups. Values print as byte lists.
+@import "../src/fuzzy_accents.sla"
+
+fn i64s(v: i64) -> Str {
+    if v == 0 { return str_from_string("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn bytes(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < s.len {
+        if i > 0 { out = str_cat(out, str_from_string(",")); };
+        out = str_cat(out, i64s(str_byte(s, i)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn probe(keys: &Vec<i64>, vals: &Vec<i64>, cp: i64) {
+    let l: Str = str_cat(str_from_string("p "), i64s(cp));
+    match fa_lookup(keys, cp) {
+        Some(i) => {
+            l = str_cat(l, str_from_string(" some "));
+            l = str_cat(l, i64s(i));
+            l = str_cat(l, str_from_string(" ["));
+            l = str_cat(l, bytes(fa_fold_value(vals, i)));
+            l = str_cat(l, str_from_string("]"));
+        },
+        None => {
+            l = str_cat(l, str_from_string(" none"));
+        }
+    }
+    str_println(l);
+}
+
+fn main() -> i64 {
+    let keys: Vec<i64> = fa_fold_keys();
+    let vals: Vec<i64> = fa_fold_vals();
+    str_println(str_cat(str_from_string("count "), i64s(fa_fold_count(&keys))));
+    let i: i64 = 0;
+    while i < fa_fold_count(&keys) {
+        let l: Str = str_from_string("e ");
+        l = str_cat(l, i64s(i));
+        l = str_cat(l, str_from_string(" "));
+        l = str_cat(l, i64s(fa_fold_key(&keys, i)));
+        l = str_cat(l, str_from_string(" ["));
+        l = str_cat(l, bytes(fa_fold_value(&vals, i)));
+        l = str_cat(l, str_from_string("]"));
+        str_println(l);
+        i = i + 1;
+    }
+    probe(&keys, &vals, 0);
+    probe(&keys, &vals, 65);
+    probe(&keys, &vals, 192);
+    probe(&keys, &vals, 198);
+    probe(&keys, &vals, 208);
+    probe(&keys, &vals, 223);
+    probe(&keys, &vals, 230);
+    probe(&keys, &vals, 255);
+    probe(&keys, &vals, 256);
+    probe(&keys, &vals, 305);
+    probe(&keys, &vals, 383);
+    probe(&keys, &vals, 482);
+    probe(&keys, &vals, 494);
+    probe(&keys, &vals, 768);
+    probe(&keys, &vals, 879);
+    probe(&keys, &vals, 880);
+    probe(&keys, &vals, 7680);
+    probe(&keys, &vals, 7835);
+    probe(&keys, &vals, 7929);
+    probe(&keys, &vals, 7930);
+    probe(&keys, &vals, 8490);
+    probe(&keys, &vals, 8491);
+    probe(&keys, &vals, 8492);
+    probe(&keys, &vals, 1114111);
+    probe(&keys, &vals, 0 - 1);
+    return 0;
+}

@@ -1,0 +1,4 @@
+name = "fuzzy_accents"
+deps = ["str_util"]
+entry = "src/fuzzy_accents.sla"
+oracle = "lib/fuzzy_accents.ml"
