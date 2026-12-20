@@ -1,0 +1,4 @@
+name = "tool_wire"
+deps = ["message"]
+entry = "src/tool_wire.sla"
+oracle = "lib/tool_wire.ml"

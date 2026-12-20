@@ -69,4 +69,6 @@ members = [
     "ai_media_outcomes",
     "session_blob",
     "unicode_norm",
+    "tool_wire",
+    "jsonc_edit",
 ]

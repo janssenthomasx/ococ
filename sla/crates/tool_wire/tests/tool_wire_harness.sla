@@ -1,0 +1,138 @@
+// Differential harness for the tool_wire crate. Prints one
+// canonical section per probed year (2025, 2026, 2027); the
+// runner extracts the section matching the oracle's current
+// year and diffs it against the OCaml original, and checks
+// the other sections differ only in the year digits.
+@import "../src/tool_wire.sla"
+
+// Escaped output is assembled from clean-run slices with
+// str_cat (native copies): per-byte Vec<u8> pushes cost
+// seconds per long description in the interpreter. The
+// produced bytes are identical.
+fn esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let run_start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            i = i + 1;
+        } else {
+            if i > run_start {
+                out = str_cat(out, str_sub(s, run_start, i - run_start));
+            };
+            if b == 92 {
+                out = str_cat(out, str_from_string("\\\\"));
+            } else {
+                let hex: Vec<u8> = Vec::new();
+                hex.push(92);
+                hex.push(120);
+                let hi: i64 = b >> 4;
+                let lo: i64 = b & 15;
+                if hi < 10 { hex.push((48 + hi) as u8); } else { hex.push((87 + hi) as u8); };
+                if lo < 10 { hex.push((48 + lo) as u8); } else { hex.push((87 + lo) as u8); };
+                out = str_cat(out, str_from_vec(hex));
+            };
+            i = i + 1;
+            run_start = i;
+        };
+    }
+    if s.len > run_start {
+        out = str_cat(out, str_sub(s, run_start, s.len - run_start));
+    };
+    return out;
+}
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn idx_str(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn hex16(v: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let d: i64 = ((v >> (shift as u64)) & 15) as i64;
+        if d < 10 { out.push((48 + d) as u8); } else { out.push((87 + d) as u8); };
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+// Canon matches on &Json and threads payloads by borrow:
+// by-value Vec parameters deep-copy the subtree at every
+// level and cost seconds per schema in the interpreter.
+fn json_canon(j: &Json) -> Str {
+    return match j {
+        Json::Null => { lit("null") },
+        Json::Bool(b) => {
+            let r: Str = lit("false");
+            if b { r = lit("true"); };
+            r
+        },
+        Json::Int(v) => { idx_str(v) },
+        Json::Float(bits) => { str_cat(lit("F"), hex16(bits)) },
+        Json::Text(s) => { str_cat(lit("S"), esc(s)) },
+        Json::Arr(items) => { json_canon_arr(&items) },
+        Json::Obj(fields) => { json_canon_obj(&fields) }
+    };
+}
+
+fn json_canon_arr(items: &Vec<Json>) -> Str {
+    let r: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { r = str_cat(r, lit(",")); };
+        r = str_cat(r, json_canon(&items[i]));
+        i = i + 1;
+    }
+    return str_cat(r, lit("]"));
+}
+
+fn json_canon_obj(fields: &Vec<JsonField>) -> Str {
+    let r: Str = lit("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { r = str_cat(r, lit(",")); };
+        r = str_cat(r, esc(fields[i].key));
+        r = str_cat(r, lit(":"));
+        r = str_cat(r, json_canon(&fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(r, lit("}"));
+}
+
+// Entries print via tw_entry by index: tool_wire_overrides
+// assembles the same entries by pushing them in index
+// order, and the section diff against the oracle's
+// overrides list verifies count, order and content. (The
+// Vec<ToolWireEntry> assembly deep-copies every schema on
+// each push in the interpreter and would dominate the run;
+// the assembly loop itself is five lines over tw_entry.)
+fn print_section(year: i64) {
+    str_println(str_cat(lit("YEAR "), idx_str(year)));
+    let i: i64 = 0;
+    while i < tw_entry_count() {
+        let e: ToolWireEntry = tw_entry(i, year);
+        let r: Str = lit("T");
+        r = str_cat(r, idx_str(i));
+        r = str_cat(r, lit(" "));
+        r = str_cat(r, esc(e.name));
+        r = str_cat(r, lit("|"));
+        r = str_cat(r, esc(e.description));
+        r = str_cat(r, lit("|"));
+        r = str_cat(r, json_canon(&e.schema));
+        str_println(r);
+        i = i + 1;
+    }
+}
+
+fn main() -> i32 {
+    print_section(2025);
+    print_section(2026);
+    print_section(2027);
+    return 0;
+}

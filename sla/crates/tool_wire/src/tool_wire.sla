@@ -1,0 +1,192 @@
+// Tool_wire -- equivalent port of lib/tool_wire.ml: the
+// `overrides` table of (name, description, input schema) per
+// tool, transcribed from the original v2.5.1 request body.
+//
+// The table is static data. It is embedded as mechanically
+// generated encoded blobs (tool_wire_data.sla, produced by
+// tests/gen_tool_wire.py from lib/tool_wire.ml) and decoded
+// into Message.Json values here: building the schemas with
+// constructor code would need hundreds of Vec<JsonField>
+// pushes, each inlining ~1400 SA instructions (GAPS.md G9),
+// while the decoded values are identical. The differential
+// runner proves byte equality against the OCaml original.
+//
+// The websearch description embeds the current year
+// (string_of_int ((Unix.localtime (Unix.time ())).tm_year +
+// 1900)). The SLA subset has no localtime surface (GAPS.md
+// G26), so the year is a parameter: the host supplies
+// tm_year + 1900 exactly as the original computes it, and
+// the concatenation below is the original's.
+@import "../../message/src/message.sla"
+@import "tool_wire_data.sla"
+
+struct ToolWireEntry {
+    name: Str,
+    description: Str,
+    schema: Json,
+}
+
+struct TwNum {
+    v: i64,
+    next: u64,
+}
+
+struct TwStr {
+    s: Str,
+    next: u64,
+}
+
+struct TwVal {
+    v: Json,
+    next: u64,
+}
+
+// Decimal digits at pos (at least one); stops at the first
+// non-digit byte.
+fn tw_digits(data: Str, pos: u64) -> TwNum {
+    let v: i64 = 0;
+    let i: u64 = pos;
+    let b: i64 = str_byte(data, i);
+    while b >= 48 && b <= 57 {
+        v = v * 10 + (b - 48);
+        i = i + 1;
+        b = str_byte(data, i);
+    }
+    return TwNum { v: v, next: i };
+}
+
+// <len> ':' <bytes> at pos.
+fn tw_string(data: Str, pos: u64) -> TwStr {
+    let n: TwNum = tw_digits(data, pos);
+    let start: u64 = n.next + 1;
+    return TwStr { s: str_sub(data, start, n.v as u64), next: start + (n.v as u64) };
+}
+
+// Single TwVal construction site: by-value Json returns
+// inline recursive copy glue at every construction site
+// (GAPS.md G9/G21), so all parser returns funnel here.
+fn tw_mk(v: Json, next: u64) -> TwVal {
+    return TwVal { v: v, next: next };
+}
+
+// 'i' ['-'] <digits> ';' at pos (pos at 'i').
+fn tw_int(data: Str, pos: u64) -> TwVal {
+    let i: u64 = pos + 1;
+    let neg: bool = false;
+    if str_byte(data, i) == 45 {
+        neg = true;
+        i = i + 1;
+    };
+    let n: TwNum = tw_digits(data, i);
+    let v: i64 = n.v;
+    if neg { v = 0 - v; };
+    return tw_mk(Json::Int(v), n.next + 1);
+}
+
+// 'a' <count> ':' value* at pos (pos at 'a').
+fn tw_array(data: Str, pos: u64) -> TwVal {
+    let n: TwNum = tw_digits(data, pos + 1);
+    let items: Vec<Json> = Vec::new();
+    let i: u64 = n.next + 1;
+    let k: i64 = 0;
+    while k < n.v {
+        let item: TwVal = tw_value(data, i);
+        items.push(item.v);
+        i = item.next;
+        k = k + 1;
+    }
+    return tw_mk(Json::Arr(items), i);
+}
+
+// 'o' <count> ':' (str value)* at pos (pos at 'o').
+fn tw_object(data: Str, pos: u64) -> TwVal {
+    let n: TwNum = tw_digits(data, pos + 1);
+    let fields: Vec<JsonField> = Vec::new();
+    let i: u64 = n.next + 1;
+    let k: i64 = 0;
+    while k < n.v {
+        let key: TwStr = tw_string(data, i);
+        let val: TwVal = tw_value(data, key.next);
+        fields.push(JsonField { key: key.s, value: val.v });
+        i = val.next;
+        k = k + 1;
+    }
+    return tw_mk(Json::Obj(fields), i);
+}
+
+fn tw_value_scalar(data: Str, pos: u64, tag: i64) -> TwVal {
+    if tag == 110 { return tw_mk(Json::Null, pos + 1); };
+    if tag == 116 { return tw_mk(Json::Bool(true), pos + 1); };
+    if tag == 102 { return tw_mk(Json::Bool(false), pos + 1); };
+    if tag == 105 { return tw_int(data, pos); };
+    let s: TwStr = tw_string(data, pos + 1);
+    return tw_mk(Json::Text(s.s), s.next);
+}
+
+fn tw_value(data: Str, pos: u64) -> TwVal {
+    let tag: i64 = str_byte(data, pos);
+    if tag == 97 { return tw_array(data, pos); };
+    if tag == 111 { return tw_object(data, pos); };
+    return tw_value_scalar(data, pos, tag);
+}
+
+// OCaml string_of_int for the year (host years are far from
+// i64 extremes; the magnitude path is exact for every year
+// Unix.localtime can produce).
+fn tw_year_str(year: i64) -> Str {
+    if year == 0 { return str_from_string("0"); };
+    let mag: u64 = year as u64;
+    if year < 0 { mag = (0 - year) as u64; };
+    let rev: Vec<u8> = Vec::new();
+    let m: u64 = mag;
+    while m > 0 {
+        rev.push((48 + ((m % 10) as i64)) as u8);
+        m = m / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if year < 0 { out.push(45); };
+    let i: i64 = len(rev) - 1;
+    while i >= 0 {
+        out.push(rev[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tw_entry(idx: i64, year: i64) -> ToolWireEntry {
+    let data: Str = tw_data(idx);
+    let name: TwStr = tw_string(data, 0);
+    let tag: i64 = str_byte(data, name.next);
+    let desc: Str = str_empty();
+    let pos: u64 = name.next + 1;
+    if tag == 100 {
+        let d: TwStr = tw_string(data, pos);
+        desc = d.s;
+        pos = d.next;
+    } else {
+        let pre: TwStr = tw_string(data, pos);
+        let suf: TwStr = tw_string(data, pre.next);
+        desc = str_cat(str_cat(pre.s, tw_year_str(year)), suf.s);
+        pos = suf.next;
+    };
+    let schema: TwVal = tw_value(data, pos);
+    return ToolWireEntry { name: name.s, description: desc, schema: schema.v };
+}
+
+// Tool_wire.overrides with the current year supplied by the
+// host (see header note on G26).
+fn tool_wire_overrides(year: i64) -> Vec<ToolWireEntry> {
+    let out: Vec<ToolWireEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < tw_entry_count() {
+        out.push(tw_entry(i, year));
+        i = i + 1;
+    }
+    return out;
+}
+
+// The websearch entry's description for a given year
+// (entry index 8 in the generated table).
+fn tool_wire_websearch_description(year: i64) -> Str {
+    return tw_entry(8, year).description;
+}
