@@ -1,0 +1,3732 @@
+// SLA port of ococ lib/provider_mistral.ml (complete behavior
+// equivalence): Mistral Chat protocol adapter -- request
+// lowering (media, native thinking replay, tool-id projection,
+// prompt cache key), stream parser state machine, finish/usage
+// mapping and error events.
+//
+// Mirrored dependency surfaces:
+//   - Provider_openai (TODO G240): tool/tool_call/tool_choice,
+//     the Message.json helpers (obj/str/field/string_field/
+//     float_field/int_field/opt_field/json_to_string) and the
+//     error record + classify. classify delegates to the
+//     provider_error crate (pe_classify_provider_failure /
+//     pe_problem_of_reason), exactly like the original
+//     delegates to Provider_error.
+//   - Ai_core.Media / Ai_core.Content_part (TODO G241): asset
+//     sources, inline (base64 encoding) and canonical parts.
+//   - Turn (TODO G242): finish reasons/details, usage and the
+//     event constructors provider_mistral builds, plus
+//     with_raw/raw_of_payload.
+//   - Stream.Json.parse_opt (TODO G243): mirrored locally
+//     (pm_json_parse_opt) over the generation crate's exact
+//     float parser; the stream crate cannot be imported
+//     alongside generation (duplicate u64_bitlen).
+// Floats travel as f64 bit patterns (u64) in Json::Float and
+// in every float option; json_to_string's %.1f / %g rendering
+// is exact (TODO G244).
+
+@import "../../str_util/src/str_util.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../message/src/message.sla";
+@import "../../generation/src/generation.sla";
+@import "../../provider_error/src/provider_error.sla";
+
+// ---------- small string helpers ----------
+
+fn pm_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn pm_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn pm_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64) as i64;
+}
+
+fn pm_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn pm_eq(a: Str, b: Str) -> bool {
+    return str_equal(a, b);
+}
+
+fn pm_byte_str(b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(b as u8);
+    return str_from_vec(v);
+}
+
+fn pm_i64_str(v: i64) -> Str {
+    if v == 0 { return pm_s("0"); };
+    let neg: bool = v < 0;
+    let mag: u64 = 0;
+    if neg { mag = (0 as u64) - (v as u64); } else { mag = v as u64; };
+    let rev: Vec<u8> = Vec::new();
+    while mag > 0 {
+        rev.push((48 + (mag % 10) as i64) as u8);
+        mag = mag / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(rev) - 1;
+    while i >= 0 {
+        out.push(rev[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pm_starts_with(prefix: Str, s: Str) -> bool {
+    let pn: i64 = pm_len(prefix);
+    if pm_len(s) < pn { return false; };
+    return pm_eq(pm_sub(s, 0, pn), prefix);
+}
+
+fn pm_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < pm_len(s) {
+        let b: i64 = pm_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// OCaml String.trim: strips space, \t, \n, \r and \x0c.
+fn pm_trim_std(s: Str) -> Str {
+    let n: i64 = pm_len(s);
+    let lo: i64 = 0;
+    let i: i64 = 0;
+    let scanning: bool = true;
+    while i < n && scanning {
+        let b: i64 = pm_byte(s, i);
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 { i = i + 1; } else { scanning = false; };
+    }
+    lo = i;
+    let hi: i64 = n;
+    scanning = true;
+    while hi > lo && scanning {
+        let b: i64 = pm_byte(s, hi - 1);
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 { hi = hi - 1; } else { scanning = false; };
+    }
+    if hi <= lo { return pm_s(""); };
+    return pm_sub(s, lo, hi - lo);
+}
+
+// provider_mistral's own trim: space, \t, \n, \r only.
+fn pm_trim(s: Str) -> Str {
+    let n: i64 = pm_len(s);
+    let lo: i64 = 0;
+    let scanning: bool = true;
+    while lo < n && scanning {
+        let b: i64 = pm_byte(s, lo);
+        if b == 32 || b == 9 || b == 10 || b == 13 { lo = lo + 1; } else { scanning = false; };
+    }
+    let hi: i64 = n;
+    scanning = true;
+    while hi > lo && scanning {
+        let b: i64 = pm_byte(s, hi - 1);
+        if b == 32 || b == 9 || b == 10 || b == 13 { hi = hi - 1; } else { scanning = false; };
+    }
+    if hi <= lo { return pm_s(""); };
+    return pm_sub(s, lo, hi - lo);
+}
+
+fn pm_index_of(s: Str, byte: i64) -> i64 {
+    let i: i64 = 0;
+    while i < pm_len(s) {
+        if pm_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// String.split_on_char: keeps empty pieces.
+fn pm_split_char(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < pm_len(s) {
+        if pm_byte(s, i) == sep {
+            out.push(pm_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(pm_sub(s, start, pm_len(s) - start));
+    return out;
+}
+
+// ---------- constants ----------
+
+fn pm_adapter() -> Str { return pm_s("mistral-chat"); }
+fn pm_api_name() -> Str { return pm_s("mistral-chat"); }
+fn pm_provider_id() -> Str { return pm_s("mistral"); }
+fn pm_metadata_key() -> Str { return pm_s("mistral"); }
+fn pm_env_var() -> Str { return pm_s("MISTRAL_API_KEY"); }
+fn pm_default_base_url() -> Str { return pm_s("https://api.mistral.ai/v1"); }
+fn pm_path() -> Str { return pm_s("/chat/completions"); }
+
+fn pm_native_keys() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pm_s("safePrompt"));
+    out.push(pm_s("documentImageLimit"));
+    out.push(pm_s("documentPageLimit"));
+    out.push(pm_s("parallelToolCalls"));
+    out.push(pm_s("reasoningEffort"));
+    out.push(pm_s("promptMode"));
+    out.push(pm_s("promptCacheKey"));
+    return out;
+}
+
+// ---------- Provider_openai mirrors (TODO G240) ----------
+
+enum PmFreeform {
+    FfText(Option<Str>),
+    FfLark(PmLark),
+    FfRegex(PmRegex),
+}
+
+struct PmLark {
+    grammar: Str,
+    field: Option<Str>,
+}
+
+struct PmRegex {
+    pattern: Str,
+    field: Option<Str>,
+}
+
+struct PmTool {
+    name: Str,
+    description: Str,
+    input_schema: Vec<Json>,
+    async_: Option<bool>,
+    native: Vec<Json>,
+    freeform: Option<PmFreeform>,
+}
+
+struct PmToolCall {
+    id: Str,
+    name: Str,
+    // Serialized input JSON (lowering only stringifies it).
+    input: Str,
+    native: Option<Vec<JsonField>>,
+}
+
+enum PmToolChoice {
+    TcAuto,
+    TcNone,
+    TcRequired,
+    TcFunction(Str),
+}
+
+struct PmError {
+    message: Str,
+    problem: Str,
+    status: Option<i64>,
+    code: Option<Str>,
+    retry_after_ms: Option<i64>,
+    body: Option<Str>,
+    http: Option<PeHttp>,
+    cause: Option<Str>,
+}
+
+fn pm_error_dummy() -> PmError {
+    return PmError {
+        message: pm_s(""),
+        problem: pm_s(""),
+        status: None,
+        code: None,
+        retry_after_ms: None,
+        body: None,
+        http: None,
+        cause: None,
+    };
+}
+
+fn pm_make_error(message: Str, problem: Str, body: Option<Str>) -> PmError {
+    return PmError {
+        message: message,
+        problem: problem,
+        status: None,
+        code: None,
+        retry_after_ms: None,
+        body: body,
+        http: None,
+        cause: None,
+    };
+}
+
+fn pm_invalid_request(message: Str) -> PmError {
+    return pm_make_error(message, pm_s("invalid-request"), None);
+}
+
+fn pm_event_error(message: Str) -> PmError {
+    return pm_make_error(message, pm_s("invalid-output"), None);
+}
+
+// Provider_openai.classify with the argument shape
+// provider_mistral uses (~message ?status ~raw_body ()):
+// http is None (no headers), data is None, code falls back to
+// the reason's code, body keeps the raw payload.
+fn pm_classify(message: Str, status: Option<i64>, raw_body: Str) -> PmError {
+    let reason: PeReason = pe_classify_provider_failure(message, status, Some(raw_body), None, None, None, None);
+    return PmError {
+        message: message,
+        problem: pe_problem_of_reason(reason),
+        status: status,
+        code: reason.code,
+        retry_after_ms: reason.retry_after_ms,
+        body: Some(raw_body),
+        http: None,
+        cause: None,
+    };
+}
+
+// ---------- Message.json helpers (TODO G240) ----------
+
+fn pm_json_clone_arr(items: &Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(pm_json_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pm_json_clone_obj(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: pm_json_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+// Json payloads ride in 0/1-element Vecs inside the big
+// message/tool/event aggregates: copying those aggregates
+// then copies Vec headers instead of deep-copying Json
+// inline (native fn-size guard).
+fn pm_json_box(j: Json) -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v.push(j);
+    return v;
+}
+
+fn pm_json_unbox(v: &Vec<Json>) -> Json {
+    return pm_json_clone(&v[0]);
+}
+
+fn pm_opt_json_box(o: Option<Json>) -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    match o {
+        Some(j) => { v.push(j); },
+        None => { },
+    }
+    return v;
+}
+
+fn pm_opt_json_unbox(v: &Vec<Json>) -> Option<Json> {
+    if len(v) > 0 { return Some(pm_json_clone(&v[0])); };
+    return None;
+}
+
+fn pm_box_media(m: PmMedia) -> Vec<PmMedia> {
+    let v: Vec<PmMedia> = Vec::new();
+    v.push(m);
+    return v;
+}
+
+fn pm_box_reasoning(r: PmReasoning) -> Vec<PmReasoning> {
+    let v: Vec<PmReasoning> = Vec::new();
+    v.push(r);
+    return v;
+}
+
+fn pm_box_tool_call(c: PmToolCall) -> Vec<PmToolCall> {
+    let v: Vec<PmToolCall> = Vec::new();
+    v.push(c);
+    return v;
+}
+
+fn pm_json_clone(j: &Json) -> Json {
+    let result: Json = Json::Null;
+    match j {
+        Json::Null => { result = Json::Null; },
+        Json::Bool(b) => { result = Json::Bool(b); },
+        Json::Int(i) => { result = Json::Int(i); },
+        Json::Float(bits) => { result = Json::Float(bits); },
+        Json::Text(s) => { result = Json::Text(s); },
+        Json::Arr(items) => { result = Json::Arr(pm_json_clone_arr(&items)); },
+        Json::Obj(fields) => { result = Json::Obj(pm_json_clone_obj(&fields)); },
+    }
+    return result;
+}
+
+fn pm_obj(fields: Vec<JsonField>) -> Json {
+    return Json::Obj(fields);
+}
+
+fn pm_str(s: Str) -> Json {
+    return Json::Text(s);
+}
+
+fn pm_field(name: Str, j: &Json) -> Option<Json> {
+    let found: Option<Json> = None;
+    match j {
+        Json::Obj(fields) => {
+            let i: i64 = 0;
+            let done: bool = false;
+            while i < len(fields) && !done {
+                if pm_eq(fields[i].key, name) {
+                    found = Some(pm_json_clone(&fields[i].value));
+                    done = true;
+                };
+                i = i + 1;
+            }
+        },
+        _ => { },
+    }
+    return found;
+}
+
+fn pm_string_field(name: Str, j: &Json) -> Option<Str> {
+    let found: Option<Str> = None;
+    match j {
+        Json::Obj(fields) => {
+            let i: i64 = 0;
+            let done: bool = false;
+            while i < len(fields) && !done {
+                if pm_eq(fields[i].key, name) {
+                    done = true;
+                    match fields[i].value {
+                        Json::Text(s) => { found = Some(s); },
+                        _ => { },
+                    }
+                };
+                i = i + 1;
+            }
+        },
+        _ => { },
+    }
+    return found;
+}
+
+fn pm_float_field(name: Str, j: &Json) -> Option<u64> {
+    let found: Option<u64> = None;
+    match j {
+        Json::Obj(fields) => {
+            let i: i64 = 0;
+            let done: bool = false;
+            while i < len(fields) && !done {
+                if pm_eq(fields[i].key, name) {
+                    done = true;
+                    match fields[i].value {
+                        Json::Int(v) => { found = Some(f64_to_bits(v as f64)); },
+                        Json::Float(bits) => { found = Some(bits); },
+                        _ => { },
+                    }
+                };
+                i = i + 1;
+            }
+        },
+        _ => { },
+    }
+    return found;
+}
+
+// OCaml int_of_float: truncation toward zero into the 63-bit
+// int range; out-of-range and NaN inputs land on the wrapped
+// value the (intnat) cast produces (verified against OCaml
+// 4.14: 1e30 -> 0, 2^62 -> min_int, -2^63 -> 0, nan -> 0).
+fn pm_int_of_float(f: f64) -> i64 {
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    if exp_field >= 1086 { return 0; };
+    let r: i64 = f as i64;
+    if r >= 4611686018427387904 {
+        return r - 4611686018427387904 - 4611686018427387904;
+    };
+    if r < 0 - 4611686018427387904 {
+        return r + 4611686018427387904 + 4611686018427387904;
+    };
+    return r;
+}
+
+fn pm_int_field(name: Str, j: &Json) -> Option<i64> {
+    let found: Option<i64> = None;
+    match j {
+        Json::Obj(fields) => {
+            let i: i64 = 0;
+            let done: bool = false;
+            while i < len(fields) && !done {
+                if pm_eq(fields[i].key, name) {
+                    done = true;
+                    match fields[i].value {
+                        Json::Int(v) => { found = Some(v); },
+                        Json::Float(bits) => { found = Some(pm_int_of_float(f64_from_bits(bits))); },
+                        _ => { },
+                    }
+                };
+                i = i + 1;
+            }
+        },
+        _ => { },
+    }
+    return found;
+}
+
+fn pm_opt_field(name: Str, value: Option<Json>, fields: &Vec<JsonField>) {
+    match value {
+        Some(v) => { fields.push(JsonField { key: name, value: v }); },
+        None => { },
+    }
+}
+
+// lib/json.ml Json.escape_into, byte for byte.
+fn pm_json_escape(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34 as u8);
+    let i: i64 = 0;
+    while i < pm_len(s) {
+        let b: i64 = pm_byte(s, i);
+        if b == 34 {
+            out.push(92 as u8);
+            out.push(34 as u8);
+        } else {
+            if b == 92 {
+                out.push(92 as u8);
+                out.push(92 as u8);
+            } else {
+                if b == 10 {
+                    out.push(92 as u8);
+                    out.push(110 as u8);
+                } else {
+                    if b == 13 {
+                        out.push(92 as u8);
+                        out.push(114 as u8);
+                    } else {
+                        if b == 9 {
+                            out.push(92 as u8);
+                            out.push(116 as u8);
+                        } else {
+                            if b == 8 {
+                                out.push(92 as u8);
+                                out.push(98 as u8);
+                            } else {
+                                if b == 12 {
+                                    out.push(92 as u8);
+                                    out.push(102 as u8);
+                                } else {
+                                    if b < 32 {
+                                        out.push(92 as u8);
+                                        out.push(117 as u8);
+                                        out.push(48 as u8);
+                                        out.push(48 as u8);
+                                        let hi: i64 = b / 16;
+                                        let lo: i64 = b % 16;
+                                        if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+                                        if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+                                    } else {
+                                        out.push(b as u8);
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    }
+    out.push(34 as u8);
+    return str_from_vec(out);
+}
+
+// Float.is_integer.
+fn pm_is_integer(bits: u64) -> bool {
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 2047 { return false; };
+    if exp_field == 0 { return frac == 0; };
+    let e: i64 = (exp_field as i64) - 1023;
+    if e >= 52 { return true; };
+    if e < 0 { return false; };
+    let m: u64 = frac | 4503599627370496;
+    let shift: u64 = (52 - e) as u64;
+    let mask: u64 = ((1 as u64) << shift) - 1;
+    return (m & mask) == 0;
+}
+
+fn pm_digits_of_u64(v: u64) -> Vec<u8> {
+    let rev: Vec<u8> = Vec::new();
+    let mag: u64 = v;
+    if mag == 0 {
+        rev.push(0 as u8);
+        return rev;
+    };
+    while mag > 0 {
+        rev.push((mag % 10) as u8);
+        mag = mag / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = len(rev) - 1;
+    while i >= 0 {
+        out.push(rev[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+// Printf "%.1f" for integer-valued floats (the only inputs
+// json_to_string routes here): exact decimal digits of the
+// integer value followed by ".0".
+fn pm_format_f1(bits: u64) -> Str {
+    let neg: bool = (bits >> 63) == 1;
+    let mag_bits: u64 = bits & 9223372036854775807;
+    if mag_bits == 0 {
+        if neg { return pm_s("-0.0"); };
+        return pm_s("0.0");
+    };
+    let parts: GnParts = gn_f64_parts(f64_from_bits(mag_bits));
+    let digits: Vec<u8> = Vec::new();
+    if parts.e >= 0 {
+        digits = pm_digits_of_u64(parts.m);
+        let k: i64 = 0;
+        while k < parts.e {
+            let carry: i64 = 0;
+            let i: i64 = len(digits) - 1;
+            while i >= 0 {
+                let v: i64 = (digits[i] as i64) * 2 + carry;
+                digits[i] = (v % 10) as u8;
+                carry = v / 10;
+                i = i - 1;
+            }
+            if carry > 0 {
+                let nd: Vec<u8> = Vec::new();
+                nd.push(carry as u8);
+                let j: i64 = 0;
+                while j < len(digits) {
+                    nd.push(digits[j]);
+                    j = j + 1;
+                }
+                digits = nd;
+            };
+            k = k + 1;
+        }
+    } else {
+        let shift: u64 = (0 - parts.e) as u64;
+        digits = pm_digits_of_u64(parts.m >> shift);
+    };
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = 0;
+    while i < len(digits) {
+        out.push((48 + (digits[i] as i64)) as u8);
+        i = i + 1;
+    }
+    out.push(46 as u8);
+    out.push(48 as u8);
+    return str_from_vec(out);
+}
+
+fn pm_format_json_float(bits: u64) -> Str {
+    if pm_is_integer(bits) { return pm_format_f1(bits); };
+    let exp: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp == 2047 && frac != 0 {
+        // OCaml %g (glibc) prints "-nan" for negative NaN.
+        if (bits >> 63) == 1 { return pm_s("-nan"); };
+        return pm_s("nan");
+    };
+    return gn_format_g(f64_from_bits(bits));
+}
+
+// Provider_openai.json_to_string.
+fn pm_json_to_string(j: &Json) -> Str {
+    let result: Str = pm_s("");
+    match j {
+        Json::Null => { result = pm_s("null"); },
+        Json::Bool(b) => {
+            if b { result = pm_s("true"); } else { result = pm_s("false"); };
+        },
+        Json::Int(v) => { result = pm_i64_str(v); },
+        Json::Float(bits) => { result = pm_format_json_float(bits); },
+        Json::Text(s) => { result = pm_json_escape(s); },
+        Json::Arr(items) => {
+            let out: Str = pm_s("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, pm_s(",")); };
+                out = str_cat(out, pm_json_to_string(&items[i]));
+                i = i + 1;
+            }
+            result = str_cat(out, pm_s("]"));
+        },
+        Json::Obj(fields) => {
+            let out: Str = pm_s("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, pm_s(",")); };
+                out = str_cat(out, pm_json_escape(fields[i].key));
+                out = str_cat(out, pm_s(":"));
+                out = str_cat(out, pm_json_to_string(&fields[i].value));
+                i = i + 1;
+            }
+            result = str_cat(out, pm_s("}"));
+        },
+    }
+    return result;
+}
+
+// ---------- result carriers ----------
+
+struct PmResJson {
+    ok: bool,
+    value: Json,
+    error: PmError,
+}
+
+struct PmResJsonList {
+    ok: bool,
+    values: Vec<Json>,
+    error: PmError,
+}
+
+fn pm_res_ok(value: Json) -> PmResJson {
+    return PmResJson { ok: true, value: value, error: pm_error_dummy() };
+}
+
+fn pm_res_err(error: PmError) -> PmResJson {
+    return PmResJson { ok: false, value: Json::Null, error: error };
+}
+
+fn pm_res_list_ok(values: Vec<Json>) -> PmResJsonList {
+    return PmResJsonList { ok: true, values: values, error: pm_error_dummy() };
+}
+
+fn pm_res_list_err(error: PmError) -> PmResJsonList {
+    return PmResJsonList { ok: false, values: Vec::new(), error: error };
+}
+
+// ---------- mistral types ----------
+
+enum PmMediaSource {
+    MsBase64(Str),
+    MsUrl(Str),
+}
+
+struct PmMedia {
+    media_type: Str,
+    source: PmMediaSource,
+}
+
+enum PmUserPart {
+    UpText(Str),
+    UpMedia(Vec<PmMedia>),
+}
+
+struct PmReasoning {
+    text: Str,
+    native_thinking: Vec<Json>,
+}
+
+enum PmAssistantPart {
+    ApText(Str),
+    ApReasoning(Vec<PmReasoning>),
+    ApToolCall(Vec<PmToolCall>),
+    ApMedia(Vec<PmMedia>),
+}
+
+struct PmFile {
+    mime: Str,
+    uri: Str,
+    name: Option<Str>,
+}
+
+enum PmToolContentItem {
+    TcText(Str),
+    TcFile(PmFile),
+}
+
+enum PmToolResultKind {
+    TrJson(Str),
+    TrContent(Vec<PmToolContentItem>),
+}
+
+struct PmToolResult {
+    id: Str,
+    name: Str,
+    result: PmToolResultKind,
+}
+
+enum PmMessage {
+    MsgSystem(Str),
+    MsgUser(Vec<PmUserPart>),
+    MsgAssistant(Vec<PmAssistantPart>),
+    MsgToolResults(Vec<PmToolResult>),
+}
+
+struct PmOptions {
+    safe_prompt: Option<bool>,
+    document_image_limit: Option<u64>,
+    document_page_limit: Option<u64>,
+    parallel_tool_calls: Option<bool>,
+    reasoning_effort: Option<Str>,
+    prompt_mode_reasoning: bool,
+    prompt_cache_key: Option<Str>,
+}
+
+fn pm_default_options() -> PmOptions {
+    return PmOptions {
+        safe_prompt: None,
+        document_image_limit: None,
+        document_page_limit: None,
+        parallel_tool_calls: None,
+        reasoning_effort: None,
+        prompt_mode_reasoning: false,
+        prompt_cache_key: None,
+    };
+}
+
+// PmRequest is split into core/opts nests: a flat 18-field
+// literal exceeds the native fn-size guard.
+struct PmReqCore {
+    provider: Str,
+    model: Str,
+    system: Vec<Str>,
+    tool_choice: Option<PmToolChoice>,
+    disable_parallel_tool_use: bool,
+}
+
+struct PmReqOptsA {
+    affinity: Option<Str>,
+    cache_none: bool,
+    cache_affinity: Option<bool>,
+    max_tokens: Option<i64>,
+    temperature: Option<u64>,
+}
+
+struct PmReqOptsB {
+    top_p: Option<u64>,
+    frequency_penalty: Option<u64>,
+    presence_penalty: Option<u64>,
+    seed: Option<i64>,
+    stop: Option<Vec<Str>>,
+    options: PmOptions,
+}
+
+struct PmReqOpts {
+    a: PmReqOptsA,
+    b: PmReqOptsB,
+}
+
+struct PmReqMsgs {
+    messages: Vec<PmMessage>,
+}
+
+struct PmReqTools {
+    tools: Vec<PmTool>,
+}
+
+struct PmReqVecs {
+    m: PmReqMsgs,
+    t: PmReqTools,
+}
+
+struct PmRequest {
+    core: PmReqCore,
+    opts: PmReqOpts,
+    vecs: PmReqVecs,
+}
+
+fn pm_req_core_shell() -> PmReqCore {
+    let empty: Str = pm_s("");
+    let system: Vec<Str> = Vec::new();
+    return PmReqCore {
+        provider: empty,
+        model: empty,
+        system: system,
+        tool_choice: None,
+        disable_parallel_tool_use: false,
+    };
+}
+
+fn pm_req_opts_a_shell() -> PmReqOptsA {
+    return PmReqOptsA {
+        affinity: None,
+        cache_none: false,
+        cache_affinity: None,
+        max_tokens: None,
+        temperature: None,
+    };
+}
+
+fn pm_req_opts_b_shell() -> PmReqOptsB {
+    return PmReqOptsB {
+        top_p: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+        seed: None,
+        stop: None,
+        options: pm_default_options(),
+    };
+}
+
+fn pm_req_opts_shell() -> PmReqOpts {
+    return PmReqOpts {
+        a: pm_req_opts_a_shell(),
+        b: pm_req_opts_b_shell(),
+    };
+}
+
+fn pm_req_msgs_shell() -> PmReqMsgs {
+    return PmReqMsgs { messages: Vec::new() };
+}
+
+fn pm_req_vecs_shell() -> PmReqVecs {
+    let v: PmReqVecs = PmReqVecs {
+        m: pm_req_msgs_shell(),
+        t: PmReqTools { tools: Vec::new() },
+    };
+    return v;
+}
+
+fn pm_req_shell() -> PmRequest {
+    return PmRequest {
+        core: pm_req_core_shell(),
+        opts: pm_req_opts_shell(),
+        vecs: pm_req_vecs_shell(),
+    };
+}
+
+fn pm_req_set_messages(r: &PmRequest, messages: Vec<PmMessage>) {
+    let i: i64 = 0;
+    while i < len(messages) {
+        r.vecs.m.messages.push(messages[i]);
+        i = i + 1;
+    }
+}
+
+fn pm_default_request(provider: Str, model: Str, messages: Vec<PmMessage>) -> PmRequest {
+    let r: PmRequest = pm_req_shell();
+    r.core.provider = provider;
+    r.core.model = model;
+    pm_req_set_messages(&r, messages);
+    return r;
+}
+
+// ---------- tool id projection ----------
+
+fn pm_valid_tool_id(id: Str) -> bool {
+    if pm_len(id) != 9 { return false; };
+    let i: i64 = 0;
+    while i < 9 {
+        let b: i64 = pm_byte(id, i);
+        let ok: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57);
+        if !ok { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pm_fnv36(seed: u64, value: Str) -> Str {
+    let r: u64 = seed;
+    let i: i64 = 0;
+    while i < pm_len(value) {
+        let c: u64 = pm_byte(value, i) as u64;
+        r = ((r ^ c) * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    let digits: Str = pm_s("0123456789abcdefghijklmnopqrstuvwxyz");
+    let rev: Vec<u8> = Vec::new();
+    let n: u64 = r;
+    if n == 0 {
+        rev.push(48 as u8);
+    } else {
+        while n > 0 {
+            rev.push(pm_byte(digits, (n % 36) as i64) as u8);
+            n = n / 36;
+        }
+    };
+    let out: Vec<u8> = Vec::new();
+    let total: i64 = len(rev);
+    if total < 7 {
+        let k: i64 = 0;
+        while k < 7 - total {
+            out.push(48 as u8);
+            k = k + 1;
+        }
+    };
+    let j: i64 = total - 1;
+    while j >= 0 {
+        out.push(rev[j]);
+        j = j - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pm_hash_tool_id(value: Str) -> Str {
+    let joined: Str = str_cat(pm_fnv36(2166136261, value), pm_fnv36(2246822519, value));
+    return pm_sub(joined, pm_len(joined) - 9, 9);
+}
+
+struct PmNormalizer {
+    used: Vec<Str>,
+    map_keys: Vec<Str>,
+    map_vals: Vec<Str>,
+}
+
+fn pm_str_in(list: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if pm_eq(list[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pm_normalizer_new(ids: &Vec<Str>) -> PmNormalizer {
+    let used: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ids) {
+        if pm_valid_tool_id(ids[i]) { used.push(ids[i]); };
+        i = i + 1;
+    }
+    return PmNormalizer { used: used, map_keys: Vec::new(), map_vals: Vec::new() };
+}
+
+fn pm_normalize(norm: &PmNormalizer, id: Str) -> Str {
+    if pm_valid_tool_id(id) { return id; };
+    let i: i64 = 0;
+    while i < len(norm.map_keys) {
+        if pm_eq(norm.map_keys[i], id) { return norm.map_vals[i]; };
+        i = i + 1;
+    }
+    let attempt: i64 = 0;
+    let candidate: Str = pm_hash_tool_id(id);
+    while pm_str_in(&norm.used, candidate) {
+        attempt = attempt + 1;
+        candidate = pm_hash_tool_id(str_cat(str_cat(id, pm_s(":")), pm_i64_str(attempt)));
+    }
+    norm.used.push(candidate);
+    norm.map_keys.push(id);
+    norm.map_vals.push(candidate);
+    return candidate;
+}
+
+fn pm_history_tool_ids(messages: &Vec<PmMessage>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        match messages[i] {
+            PmMessage::MsgAssistant(parts) => {
+                let j: i64 = 0;
+                while j < len(parts) {
+                    match parts[j] {
+                        PmAssistantPart::ApToolCall(calls) => { out.push(calls[0].id); },
+                        _ => { },
+                    }
+                    j = j + 1;
+                }
+            },
+            PmMessage::MsgToolResults(results) => {
+                let j: i64 = 0;
+                while j < len(results) {
+                    out.push(results[j].id);
+                    j = j + 1;
+                }
+            },
+            _ => { },
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- request lowering ----------
+
+fn pm_media_type_obj(kind: Str, url: Str) -> PmResJson {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: pm_s("type"), value: pm_str(kind) });
+    fields.push(JsonField { key: kind, value: pm_str(url) });
+    return pm_res_ok(pm_obj(fields));
+}
+
+fn pm_lower_media_audio(media: &PmMedia) -> PmResJson {
+    let result: PmResJson = pm_res_err(pm_invalid_request(pm_s("Mistral Chat requires inline media (bytes or base64); url sources must be materialized first")));
+    match media.source {
+        PmMediaSource::MsBase64(data) => {
+            result = pm_media_type_obj(pm_s("input_audio"), data);
+        },
+        PmMediaSource::MsUrl(u) => { },
+    }
+    return result;
+}
+
+fn pm_media_url(media: &PmMedia) -> Str {
+    let url: Str = pm_s("");
+    match media.source {
+        PmMediaSource::MsUrl(u) => { url = u; },
+        PmMediaSource::MsBase64(data) => {
+            url = str_cat(str_cat(str_cat(pm_s("data:"), media.media_type), pm_s(";base64,")), data);
+        },
+    }
+    return url;
+}
+
+fn pm_lower_media(media: &PmMedia) -> PmResJson {
+    let mime: Str = pm_lowercase(media.media_type);
+    if pm_starts_with(pm_s("audio/"), mime) {
+        return pm_lower_media_audio(media);
+    };
+    let url: Str = pm_media_url(media);
+    if pm_starts_with(pm_s("image/"), mime) {
+        return pm_media_type_obj(pm_s("image_url"), url);
+    };
+    if pm_eq(mime, pm_s("application/pdf")) {
+        return pm_media_type_obj(pm_s("document_url"), url);
+    };
+    return pm_res_err(pm_invalid_request(str_cat(pm_s("Mistral Chat does not support media type "), media.media_type)));
+}
+
+fn pm_media_of_tool_file(mime: Str, uri: Str) -> PmMedia {
+    if pm_starts_with(pm_s("data:"), uri) {
+        let idx: i64 = pm_index_of(uri, 44);
+        if idx >= 0 {
+            return PmMedia { media_type: mime, source: PmMediaSource::MsBase64(pm_sub(uri, idx + 1, pm_len(uri) - idx - 1)) };
+        };
+        return PmMedia { media_type: mime, source: PmMediaSource::MsBase64(uri) };
+    };
+    if pm_starts_with(pm_s("http://"), uri) || pm_starts_with(pm_s("https://"), uri) {
+        return PmMedia { media_type: mime, source: PmMediaSource::MsUrl(uri) };
+    };
+    return PmMedia { media_type: mime, source: PmMediaSource::MsBase64(uri) };
+}
+
+// Ai_core mirrors (TODO G241).
+
+enum PmAssetSource {
+    AsBytes(Str),
+    AsBase64(Str),
+    AsUrl(Str),
+    AsRef,
+}
+
+struct PmAsset {
+    source: PmAssetSource,
+    media_type: Str,
+}
+
+enum PmContentPart {
+    CpText(Str),
+    CpMedia(PmAsset),
+}
+
+fn pm_base64_encode(data: Str) -> Str {
+    let alphabet: Str = pm_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let n: i64 = pm_len(data);
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let a: i64 = pm_byte(data, i);
+        let b: i64 = 0;
+        if i + 1 < n { b = pm_byte(data, i + 1); };
+        let c: i64 = 0;
+        if i + 2 < n { c = pm_byte(data, i + 2); };
+        out.push(pm_byte(alphabet, a / 4) as u8);
+        out.push(pm_byte(alphabet, ((a % 4) * 16) + b / 16) as u8);
+        if i + 1 < n {
+            out.push(pm_byte(alphabet, ((b % 16) * 4) + c / 64) as u8);
+        } else {
+            out.push(61 as u8);
+        };
+        if i + 2 < n {
+            out.push(pm_byte(alphabet, c % 64) as u8);
+        } else {
+            out.push(61 as u8);
+        };
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+fn pm_media_of_asset(asset: &PmAsset) -> PmMedia {
+    let result: PmMedia = PmMedia { media_type: asset.media_type, source: PmMediaSource::MsUrl(pm_s("")) };
+    match asset.source {
+        PmAssetSource::AsUrl(u) => {
+            result = PmMedia { media_type: asset.media_type, source: PmMediaSource::MsUrl(u) };
+        },
+        PmAssetSource::AsRef => { },
+        PmAssetSource::AsBytes(d) => {
+            result = PmMedia { media_type: asset.media_type, source: PmMediaSource::MsBase64(pm_base64_encode(d)) };
+        },
+        PmAssetSource::AsBase64(d) => {
+            result = PmMedia { media_type: asset.media_type, source: PmMediaSource::MsBase64(d) };
+        },
+    }
+    return result;
+}
+
+fn pm_user_part_of_canonical(part: &PmContentPart) -> PmUserPart {
+    let result: PmUserPart = PmUserPart::UpText(pm_s(""));
+    match part {
+        PmContentPart::CpText(t) => { result = PmUserPart::UpText(t); },
+        PmContentPart::CpMedia(asset) => { result = PmUserPart::UpMedia(pm_box_media(pm_media_of_asset(&asset))); },
+    }
+    return result;
+}
+
+fn pm_user_of_canonical(parts: &Vec<PmContentPart>) -> PmMessage {
+    let out: Vec<PmUserPart> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        out.push(pm_user_part_of_canonical(&parts[i]));
+        i = i + 1;
+    }
+    return PmMessage::MsgUser(out);
+}
+
+fn pm_assistant_part_of_canonical(part: &PmContentPart) -> PmAssistantPart {
+    let result: PmAssistantPart = PmAssistantPart::ApText(pm_s(""));
+    match part {
+        PmContentPart::CpText(t) => { result = PmAssistantPart::ApText(t); },
+        PmContentPart::CpMedia(asset) => { result = PmAssistantPart::ApMedia(pm_box_media(pm_media_of_asset(&asset))); },
+    }
+    return result;
+}
+
+fn pm_assistant_parts_of_canonical(parts: &Vec<PmContentPart>) -> Vec<PmAssistantPart> {
+    let out: Vec<PmAssistantPart> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        out.push(pm_assistant_part_of_canonical(&parts[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pm_assistant_of_canonical(parts: &Vec<PmContentPart>) -> PmMessage {
+    return PmMessage::MsgAssistant(pm_assistant_parts_of_canonical(parts));
+}
+
+fn pm_text_obj(text: Str) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: pm_s("type"), value: pm_str(pm_s("text")) });
+    fields.push(JsonField { key: pm_s("text"), value: pm_str(text) });
+    return pm_obj(fields);
+}
+
+fn pm_role_content(role: Str, content: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: pm_s("role"), value: pm_str(role) });
+    fields.push(JsonField { key: pm_s("content"), value: content });
+    return pm_obj(fields);
+}
+
+fn pm_lower_user(parts: &Vec<PmUserPart>) -> PmResJson {
+    let content: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        match parts[i] {
+            PmUserPart::UpText(t) => { content.push(pm_text_obj(t)); },
+            PmUserPart::UpMedia(medias) => {
+                let media: PmMedia = medias[0];
+                let r: PmResJson = pm_lower_media(&media);
+                if !r.ok { return r; };
+                content.push(r.value);
+            },
+        }
+        i = i + 1;
+    }
+    let all_text: bool = true;
+    let j: i64 = 0;
+    while j < len(parts) {
+        match parts[j] {
+            PmUserPart::UpText(t) => { },
+            PmUserPart::UpMedia(m) => { all_text = false; },
+        }
+        j = j + 1;
+    }
+    if all_text {
+        let text: Str = pm_s("");
+        let k: i64 = 0;
+        while k < len(parts) {
+            match parts[k] {
+                PmUserPart::UpText(t) => { text = str_cat(text, t); },
+                PmUserPart::UpMedia(m) => { },
+            }
+            k = k + 1;
+        }
+        return pm_res_ok(pm_role_content(pm_s("user"), pm_str(text)));
+    };
+    return pm_res_ok(pm_role_content(pm_s("user"), Json::Arr(content)));
+}
+
+fn pm_thinking_unit_valid(unit: &Json) -> bool {
+    let valid: bool = false;
+    match unit {
+        Json::Obj(fields) => {
+            let type_ok: bool = true;
+            match pm_field(pm_s("type"), unit) {
+                None => { },
+                Some(v) => {
+                    match v {
+                        Json::Text(s) => { },
+                        _ => { type_ok = false; },
+                    }
+                },
+            }
+            let text_ok: bool = true;
+            match pm_field(pm_s("text"), unit) {
+                None => { },
+                Some(v) => {
+                    match v {
+                        Json::Text(s) => { },
+                        _ => { text_ok = false; },
+                    }
+                },
+            }
+            valid = type_ok && text_ok;
+        },
+        _ => { },
+    }
+    return valid;
+}
+
+fn pm_is_thinking_content(j: &Option<Json>) -> bool {
+    let result: bool = false;
+    match j {
+        Some(v) => {
+            match v {
+                Json::Obj(fields) => {
+                    let type_ok: bool = false;
+                    match pm_string_field(pm_s("type"), &v) {
+                        Some(t) => { type_ok = pm_eq(t, pm_s("thinking")); },
+                        None => { },
+                    }
+                    let units_ok: bool = false;
+                    match pm_field(pm_s("thinking"), &v) {
+                        Some(tv) => {
+                            match tv {
+                                Json::Arr(units) => {
+                                    units_ok = true;
+                                    let i: i64 = 0;
+                                    while i < len(units) {
+                                        if !pm_thinking_unit_valid(&units[i]) { units_ok = false; };
+                                        i = i + 1;
+                                    }
+                                },
+                                _ => { },
+                            }
+                        },
+                        None => { },
+                    }
+                    result = type_ok && units_ok && len(fields) > 0;
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return result;
+}
+
+fn pm_tool_call_fn_obj(call: &PmToolCall) -> Json {
+    let fn_fields: Vec<JsonField> = Vec::new();
+    fn_fields.push(JsonField { key: pm_s("name"), value: pm_str(call.name) });
+    fn_fields.push(JsonField { key: pm_s("arguments"), value: pm_str(call.input) });
+    return pm_obj(fn_fields);
+}
+
+fn pm_lower_tool_call(norm: &PmNormalizer, call: &PmToolCall) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: pm_s("id"), value: pm_str(pm_normalize(norm, call.id)) });
+    fields.push(JsonField { key: pm_s("type"), value: pm_str(pm_s("function")) });
+    fields.push(JsonField { key: pm_s("function"), value: pm_tool_call_fn_obj(call) });
+    return pm_obj(fields);
+}
+
+fn pm_assistant_has_media(parts: &Vec<PmAssistantPart>) -> bool {
+    let i: i64 = 0;
+    while i < len(parts) {
+        match parts[i] {
+            PmAssistantPart::ApMedia(m) => { return true; },
+            _ => { },
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pm_assistant_is_structured(parts: &Vec<PmAssistantPart>) -> bool {
+    let j: i64 = 0;
+    while j < len(parts) {
+        match parts[j] {
+            PmAssistantPart::ApReasoning(rs) => {
+                let nt: Option<Json> = pm_opt_json_unbox(&rs[0].native_thinking);
+                if pm_is_thinking_content(&nt) { return true; };
+            },
+            _ => { },
+        }
+        j = j + 1;
+    }
+    return false;
+}
+
+struct PmAssistantAcc {
+    content: Vec<Json>,
+    text: Str,
+    tool_calls: Vec<Json>,
+}
+
+fn pm_assistant_acc_part(norm: &PmNormalizer, structured: bool, part: &PmAssistantPart, acc: &PmAssistantAcc) {
+    match part {
+        PmAssistantPart::ApText(t) => {
+            if structured { acc.content.push(pm_text_obj(t)); } else { acc.text = str_cat(acc.text, t); };
+        },
+        PmAssistantPart::ApReasoning(rs) => {
+            let nt: Option<Json> = pm_opt_json_unbox(&rs[0].native_thinking);
+            if structured && pm_is_thinking_content(&nt) {
+                acc.content.push(pm_json_unbox(&rs[0].native_thinking));
+            };
+        },
+        PmAssistantPart::ApToolCall(calls) => {
+            let call: PmToolCall = calls[0];
+            acc.tool_calls.push(pm_lower_tool_call(norm, &call));
+        },
+        PmAssistantPart::ApMedia(m) => { },
+    }
+}
+
+fn pm_assistant_content_field(structured: bool, acc: &PmAssistantAcc, fields: &Vec<JsonField>) {
+    if structured {
+        fields.push(JsonField { key: pm_s("content"), value: Json::Arr(acc.content) });
+    } else {
+        fields.push(JsonField { key: pm_s("content"), value: pm_str(acc.text) });
+    };
+    if len(acc.tool_calls) > 0 {
+        fields.push(JsonField { key: pm_s("tool_calls"), value: Json::Arr(acc.tool_calls) });
+    };
+}
+
+fn pm_assistant_finish(structured: bool, acc: &PmAssistantAcc) -> PmResJson {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: pm_s("role"), value: pm_str(pm_s("assistant")) });
+    pm_assistant_content_field(structured, acc, &fields);
+    return pm_res_ok(pm_obj(fields));
+}
+
+fn pm_lower_assistant(norm: &PmNormalizer, parts: &Vec<PmAssistantPart>) -> PmResJson {
+    if pm_assistant_has_media(parts) {
+        return pm_res_err(pm_invalid_request(pm_s("Mistral Chat assistant messages only support text, reasoning, and tool-call content for now")));
+    };
+    let structured: bool = pm_assistant_is_structured(parts);
+    let acc: PmAssistantAcc = PmAssistantAcc { content: Vec::new(), text: pm_s(""), tool_calls: Vec::new() };
+    let k: i64 = 0;
+    while k < len(parts) {
+        pm_assistant_acc_part(norm, structured, &parts[k], &acc);
+        k = k + 1;
+    }
+    return pm_assistant_finish(structured, &acc);
+}
+
+fn pm_tool_result_head(id: Str, fields: &Vec<JsonField>) {
+    fields.push(JsonField { key: pm_s("role"), value: pm_str(pm_s("tool")) });
+    fields.push(JsonField { key: pm_s("tool_call_id"), value: pm_str(id) });
+}
+
+fn pm_tool_result_base(id: Str, name: Str, content: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    pm_tool_result_head(id, &fields);
+    fields.push(JsonField { key: pm_s("name"), value: pm_str(name) });
+    fields.push(JsonField { key: pm_s("content"), value: content });
+    return pm_obj(fields);
+}
+
+struct PmToolContentAcc {
+    content: Vec<Json>,
+    has_media: bool,
+    text: Str,
+}
+
+fn pm_tool_content_item(item: &PmToolContentItem, acc: &PmToolContentAcc) -> PmResJson {
+    let result: PmResJson = pm_res_ok(Json::Null);
+    match item {
+        PmToolContentItem::TcText(t) => {
+            acc.content.push(pm_text_obj(t));
+            acc.text = str_cat(acc.text, t);
+        },
+        PmToolContentItem::TcFile(f) => {
+            acc.has_media = true;
+            let media: PmMedia = pm_media_of_tool_file(f.mime, f.uri);
+            let r: PmResJson = pm_lower_media(&media);
+            if !r.ok { result = r; } else { acc.content.push(r.value); };
+        },
+    }
+    return result;
+}
+
+fn pm_lower_tool_content(norm: &PmNormalizer, result: &PmToolResult, items: &Vec<PmToolContentItem>) -> PmResJson {
+    let acc: PmToolContentAcc = PmToolContentAcc { content: Vec::new(), has_media: false, text: pm_s("") };
+    let j: i64 = 0;
+    while j < len(items) {
+        let r: PmResJson = pm_tool_content_item(&items[j], &acc);
+        if !r.ok { return r; };
+        j = j + 1;
+    }
+    if acc.has_media {
+        return pm_res_ok(pm_tool_result_base(pm_normalize(norm, result.id), result.name, Json::Arr(acc.content)));
+    };
+    return pm_res_ok(pm_tool_result_base(pm_normalize(norm, result.id), result.name, pm_str(acc.text)));
+}
+
+fn pm_lower_tool_result_one(norm: &PmNormalizer, result: &PmToolResult) -> PmResJson {
+    match result.result {
+        PmToolResultKind::TrJson(v) => {
+            return pm_res_ok(pm_tool_result_base(pm_normalize(norm, result.id), result.name, pm_str(v)));
+        },
+        PmToolResultKind::TrContent(items) => {
+            return pm_lower_tool_content(norm, result, &items);
+        },
+    }
+    return pm_res_ok(Json::Null);
+}
+
+fn pm_lower_tool_results(norm: &PmNormalizer, results: &Vec<PmToolResult>) -> PmResJsonList {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(results) {
+        let r: PmResJson = pm_lower_tool_result_one(norm, &results[i]);
+        if !r.ok { return pm_res_list_err(r.error); };
+        out.push(r.value);
+        i = i + 1;
+    }
+    return pm_res_list_ok(out);
+}
+
+fn pm_wrap_system_update(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < pm_len(text) {
+        let b: i64 = pm_byte(text, i);
+        if b == 38 {
+            out.push(38 as u8);
+            out.push(97 as u8);
+            out.push(109 as u8);
+            out.push(112 as u8);
+            out.push(59 as u8);
+        } else {
+            if b == 60 {
+                out.push(38 as u8);
+                out.push(108 as u8);
+                out.push(116 as u8);
+                out.push(59 as u8);
+            } else {
+                if b == 62 {
+                    out.push(38 as u8);
+                    out.push(103 as u8);
+                    out.push(116 as u8);
+                    out.push(59 as u8);
+                } else {
+                    out.push(b as u8);
+                };
+            };
+        };
+        i = i + 1;
+    }
+    let escaped: Str = str_from_vec(out);
+    return str_cat(str_cat(str_cat(pm_s("<system-update>"), pm_byte_str(10)), escaped), str_cat(pm_byte_str(10), pm_s("</system-update>")));
+}
+
+fn pm_push_system(request: &PmRequest, out: &Vec<Json>) {
+    if len(request.core.system) == 1 {
+        out.push(pm_role_content(pm_s("system"), pm_str(request.core.system[0])));
+    } else {
+        if len(request.core.system) > 1 {
+            let parts: Vec<Json> = Vec::new();
+            let i: i64 = 0;
+            while i < len(request.core.system) {
+                parts.push(pm_text_obj(request.core.system[i]));
+                i = i + 1;
+            }
+            out.push(pm_role_content(pm_s("system"), Json::Arr(parts)));
+        };
+    };
+}
+
+struct PmAssistantScan {
+    has_tool_calls: bool,
+    has_native_thinking: bool,
+    has_media: bool,
+    text: Str,
+}
+
+fn pm_scan_assistant_part(part: &PmAssistantPart, scan: &PmAssistantScan) {
+    match part {
+        PmAssistantPart::ApText(t) => { scan.text = str_cat(scan.text, t); },
+        PmAssistantPart::ApReasoning(rs) => {
+            let nt: Option<Json> = pm_opt_json_unbox(&rs[0].native_thinking);
+            if pm_is_thinking_content(&nt) { scan.has_native_thinking = true; };
+        },
+        PmAssistantPart::ApToolCall(c) => { scan.has_tool_calls = true; },
+        PmAssistantPart::ApMedia(m) => { scan.has_media = true; },
+    }
+}
+
+fn pm_assistant_skipped(parts: &Vec<PmAssistantPart>) -> bool {
+    let scan: PmAssistantScan = PmAssistantScan { has_tool_calls: false, has_native_thinking: false, has_media: false, text: pm_s("") };
+    let j: i64 = 0;
+    while j < len(parts) {
+        pm_scan_assistant_part(&parts[j], &scan);
+        j = j + 1;
+    }
+    return !scan.has_tool_calls && !scan.has_native_thinking && pm_eq(pm_trim_std(scan.text), pm_s("")) && !scan.has_media;
+}
+
+fn pm_lower_assistant_msg(norm: &PmNormalizer, parts: &Vec<PmAssistantPart>, out: &Vec<Json>) -> PmResJsonList {
+    let result: PmResJsonList = pm_res_list_ok(Vec::new());
+    if !pm_assistant_skipped(parts) {
+        let r: PmResJson = pm_lower_assistant(norm, parts);
+        if !r.ok { result = pm_res_list_err(r.error); } else { out.push(r.value); };
+    };
+    return result;
+}
+
+fn pm_lower_tool_results_msg(norm: &PmNormalizer, results: &Vec<PmToolResult>, out: &Vec<Json>) -> PmResJsonList {
+    let r: PmResJsonList = pm_lower_tool_results(norm, results);
+    if !r.ok { return r; };
+    let j: i64 = 0;
+    while j < len(r.values) {
+        out.push(r.values[j]);
+        j = j + 1;
+    }
+    return pm_res_list_ok(Vec::new());
+}
+
+fn pm_lower_one_message(norm: &PmNormalizer, message: &PmMessage, out: &Vec<Json>) -> PmResJsonList {
+    let result: PmResJsonList = pm_res_list_ok(Vec::new());
+    match message {
+        PmMessage::MsgSystem(t) => {
+            out.push(pm_role_content(pm_s("user"), pm_str(pm_wrap_system_update(t))));
+        },
+        PmMessage::MsgUser(parts) => {
+            let r: PmResJson = pm_lower_user(&parts);
+            if !r.ok { result = pm_res_list_err(r.error); } else { out.push(r.value); };
+        },
+        PmMessage::MsgAssistant(parts) => {
+            result = pm_lower_assistant_msg(norm, &parts, out);
+        },
+        PmMessage::MsgToolResults(results) => {
+            result = pm_lower_tool_results_msg(norm, &results, out);
+        },
+    }
+    return result;
+}
+
+fn pm_mark_prefix(out: &Vec<Json>) {
+    if len(out) > 0 {
+        let last_idx: i64 = len(out) - 1;
+        let is_assistant: bool = false;
+        let has_tc: bool = true;
+        match out[last_idx] {
+            Json::Obj(fields) => {
+                match pm_string_field(pm_s("role"), &out[last_idx]) {
+                    Some(role) => { is_assistant = pm_eq(role, pm_s("assistant")); },
+                    None => { },
+                }
+                match pm_field(pm_s("tool_calls"), &out[last_idx]) {
+                    Some(v) => { has_tc = true; },
+                    None => { has_tc = false; },
+                }
+            },
+            _ => { },
+        }
+        if is_assistant && !has_tc {
+            match out[last_idx] {
+                Json::Obj(fields) => {
+                    let nf: Vec<JsonField> = Vec::new();
+                    let j: i64 = 0;
+                    while j < len(fields) {
+                        nf.push(fields[j]);
+                        j = j + 1;
+                    }
+                    nf.push(JsonField { key: pm_s("prefix"), value: Json::Bool(true) });
+                    out[last_idx] = Json::Obj(nf);
+                },
+                _ => { },
+            }
+        };
+    };
+}
+
+fn pm_lower_messages(request: &PmRequest) -> PmResJsonList {
+    let ids: Vec<Str> = pm_history_tool_ids(&request.vecs.m.messages);
+    let norm: PmNormalizer = pm_normalizer_new(&ids);
+    let out: Vec<Json> = Vec::new();
+    pm_push_system(request, &out);
+    let i: i64 = 0;
+    while i < len(request.vecs.m.messages) {
+        let r: PmResJsonList = pm_lower_one_message(&norm, &request.vecs.m.messages[i], &out);
+        if !r.ok { return r; };
+        i = i + 1;
+    }
+    pm_mark_prefix(&out);
+    return pm_res_list_ok(out);
+}
+
+fn pm_tool_fn_head(tool: &PmTool, fn_fields: &Vec<JsonField>) {
+    fn_fields.push(JsonField { key: pm_s("name"), value: pm_str(tool.name) });
+    fn_fields.push(JsonField { key: pm_s("description"), value: pm_str(tool.description) });
+}
+
+fn pm_tool_fn_obj(tool: &PmTool) -> Json {
+    let fn_fields: Vec<JsonField> = Vec::new();
+    pm_tool_fn_head(tool, &fn_fields);
+    fn_fields.push(JsonField { key: pm_s("parameters"), value: pm_json_unbox(&tool.input_schema) });
+    fn_fields.push(JsonField { key: pm_s("strict"), value: Json::Bool(false) });
+    return pm_obj(fn_fields);
+}
+
+fn pm_lower_tool(tool: &PmTool) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: pm_s("type"), value: pm_str(pm_s("function")) });
+    fields.push(JsonField { key: pm_s("function"), value: pm_tool_fn_obj(tool) });
+    return pm_obj(fields);
+}
+
+fn pm_opt_int_field(name: Str, value: Option<i64>, fields: &Vec<JsonField>) {
+    match value {
+        Some(v) => { fields.push(JsonField { key: name, value: Json::Int(v) }); },
+        None => { },
+    }
+}
+
+fn pm_opt_float_field(name: Str, value: Option<u64>, fields: &Vec<JsonField>) {
+    match value {
+        Some(v) => { fields.push(JsonField { key: name, value: Json::Float(v) }); },
+        None => { },
+    }
+}
+
+fn pm_opt_bool_field(name: Str, value: Option<bool>, fields: &Vec<JsonField>) {
+    match value {
+        Some(v) => { fields.push(JsonField { key: name, value: Json::Bool(v) }); },
+        None => { },
+    }
+}
+
+fn pm_opt_str_field(name: Str, value: Option<Str>, fields: &Vec<JsonField>) {
+    match value {
+        Some(v) => { fields.push(JsonField { key: name, value: pm_str(v) }); },
+        None => { },
+    }
+}
+
+fn pm_body_check(request: &PmRequest) -> bool {
+    let has_effort: bool = false;
+    match request.opts.b.options.reasoning_effort {
+        Some(s) => { has_effort = true; },
+        None => { },
+    }
+    return has_effort && request.opts.b.options.prompt_mode_reasoning;
+}
+
+fn pm_tool_choice_function(name: Str) -> Json {
+    let inner: Vec<JsonField> = Vec::new();
+    inner.push(JsonField { key: pm_s("name"), value: pm_str(name) });
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: pm_s("type"), value: pm_str(pm_s("function")) });
+    fields.push(JsonField { key: pm_s("function"), value: pm_obj(inner) });
+    return pm_obj(fields);
+}
+
+fn pm_tool_choice_json(request: &PmRequest) -> Option<Json> {
+    let tool_choice: Option<Json> = None;
+    match request.core.tool_choice {
+        Some(tc) => {
+            match tc {
+                PmToolChoice::TcAuto => { tool_choice = Some(pm_str(pm_s("auto"))); },
+                PmToolChoice::TcNone => { tool_choice = Some(pm_str(pm_s("none"))); },
+                PmToolChoice::TcRequired => { tool_choice = Some(pm_str(pm_s("any"))); },
+                PmToolChoice::TcFunction(name) => { tool_choice = Some(pm_tool_choice_function(name)); },
+            }
+        },
+        None => { },
+    }
+    return tool_choice;
+}
+
+fn pm_prompt_cache_key(request: &PmRequest) -> Option<Str> {
+    let sends_cache_key: bool = !request.opts.a.cache_none;
+    match request.opts.a.cache_affinity {
+        Some(v) => { if !v { sends_cache_key = false; }; },
+        None => { },
+    }
+    let prompt_cache_key: Option<Str> = None;
+    if sends_cache_key {
+        match request.opts.b.options.prompt_cache_key {
+            Some(k) => { prompt_cache_key = Some(k); },
+            None => { prompt_cache_key = request.opts.a.affinity; },
+        }
+    };
+    return prompt_cache_key;
+}
+
+fn pm_parallel_calls(request: &PmRequest) -> Option<bool> {
+    let parallel: Option<bool> = None;
+    match request.opts.b.options.parallel_tool_calls {
+        Some(v) => { parallel = Some(v); },
+        None => {
+            if request.core.disable_parallel_tool_use { parallel = Some(false); };
+        },
+    }
+    return parallel;
+}
+
+fn pm_body_head(request: &PmRequest, lowered: &PmResJsonList, fields: &Vec<JsonField>) {
+    fields.push(JsonField { key: pm_s("model"), value: pm_str(request.core.model) });
+    fields.push(JsonField { key: pm_s("messages"), value: Json::Arr(lowered.values) });
+    if len(request.vecs.t.tools) > 0 {
+        let tools: Vec<Json> = Vec::new();
+        let i: i64 = 0;
+        while i < len(request.vecs.t.tools) {
+            tools.push(pm_lower_tool(&request.vecs.t.tools[i]));
+            i = i + 1;
+        }
+        fields.push(JsonField { key: pm_s("tools"), value: Json::Arr(tools) });
+    };
+}
+
+fn pm_body_sampling(request: &PmRequest, fields: &Vec<JsonField>) {
+    pm_opt_int_field(pm_s("max_tokens"), request.opts.a.max_tokens, fields);
+    pm_opt_int_field(pm_s("random_seed"), request.opts.b.seed, fields);
+    pm_opt_float_field(pm_s("temperature"), request.opts.a.temperature, fields);
+    pm_opt_float_field(pm_s("top_p"), request.opts.b.top_p, fields);
+    pm_opt_float_field(pm_s("frequency_penalty"), request.opts.b.frequency_penalty, fields);
+    pm_opt_float_field(pm_s("presence_penalty"), request.opts.b.presence_penalty, fields);
+    match request.opts.b.stop {
+        Some(stops) => {
+            let arr: Vec<Json> = Vec::new();
+            let i: i64 = 0;
+            while i < len(stops) {
+                arr.push(pm_str(stops[i]));
+                i = i + 1;
+            }
+            fields.push(JsonField { key: pm_s("stop"), value: Json::Arr(arr) });
+        },
+        None => { },
+    }
+}
+
+fn pm_body_options(request: &PmRequest, fields: &Vec<JsonField>) {
+    pm_opt_str_field(pm_s("prompt_cache_key"), pm_prompt_cache_key(request), fields);
+    pm_opt_bool_field(pm_s("safe_prompt"), request.opts.b.options.safe_prompt, fields);
+    pm_opt_float_field(pm_s("document_image_limit"), request.opts.b.options.document_image_limit, fields);
+    pm_opt_float_field(pm_s("document_page_limit"), request.opts.b.options.document_page_limit, fields);
+    pm_opt_bool_field(pm_s("parallel_tool_calls"), pm_parallel_calls(request), fields);
+    pm_opt_str_field(pm_s("reasoning_effort"), request.opts.b.options.reasoning_effort, fields);
+    if request.opts.b.options.prompt_mode_reasoning {
+        fields.push(JsonField { key: pm_s("prompt_mode"), value: pm_str(pm_s("reasoning")) });
+    };
+}
+
+fn pm_body(request: &PmRequest) -> PmResJson {
+    if pm_body_check(request) {
+        return pm_res_err(pm_invalid_request(pm_s("Mistral Chat reasoningEffort and promptMode provider options are mutually exclusive")));
+    };
+    let lowered: PmResJsonList = pm_lower_messages(request);
+    if !lowered.ok { return pm_res_err(lowered.error); };
+    let fields: Vec<JsonField> = Vec::new();
+    pm_body_head(request, &lowered, &fields);
+    pm_opt_field(pm_s("tool_choice"), pm_tool_choice_json(request), &fields);
+    fields.push(JsonField { key: pm_s("stream"), value: Json::Bool(true) });
+    pm_body_sampling(request, &fields);
+    pm_body_options(request, &fields);
+    return pm_res_ok(pm_obj(fields));
+}
+
+// ---------- Turn mirrors (TODO G242) ----------
+
+enum PmFinishReason {
+    FrStop,
+    FrLength,
+    FrToolCalls,
+    FrContentFilter,
+    FrError,
+    FrUnknown,
+}
+
+fn pm_reason_kind(r: PmFinishReason) -> i64 {
+    let k: i64 = 5;
+    match r {
+        PmFinishReason::FrStop => { k = 0; },
+        PmFinishReason::FrLength => { k = 1; },
+        PmFinishReason::FrToolCalls => { k = 2; },
+        PmFinishReason::FrContentFilter => { k = 3; },
+        PmFinishReason::FrError => { k = 4; },
+        PmFinishReason::FrUnknown => { k = 5; },
+    }
+    return k;
+}
+
+fn pm_reason_name(r: PmFinishReason) -> Str {
+    let s: Str = pm_s("unknown");
+    match r {
+        PmFinishReason::FrStop => { s = pm_s("stop"); },
+        PmFinishReason::FrLength => { s = pm_s("length"); },
+        PmFinishReason::FrToolCalls => { s = pm_s("tool-calls"); },
+        PmFinishReason::FrContentFilter => { s = pm_s("content-filter"); },
+        PmFinishReason::FrError => { s = pm_s("error"); },
+        PmFinishReason::FrUnknown => { s = pm_s("unknown"); },
+    }
+    return s;
+}
+
+struct PmFinishDetails {
+    reason: PmFinishReason,
+    detail: Option<Str>,
+    raw: Option<Str>,
+}
+
+fn pm_finish_dummy() -> PmFinishDetails {
+    return PmFinishDetails { reason: PmFinishReason::FrUnknown, detail: None, raw: None };
+}
+
+struct PmUsage {
+    context_tokens: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    non_cached_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_write_input_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    cost_usd: Option<u64>,
+    cost_source: Option<Str>,
+}
+
+fn pm_empty_usage() -> PmUsage {
+    return PmUsage {
+        context_tokens: None,
+        input_tokens: None,
+        output_tokens: None,
+        non_cached_input_tokens: None,
+        cache_read_input_tokens: None,
+        cache_write_input_tokens: None,
+        reasoning_tokens: None,
+        total_tokens: None,
+        cost_usd: None,
+        cost_source: None,
+    };
+}
+
+// Turn.event, flattened: kind tags the constructor, the other
+// fields carry its payload (unused fields hold dummies).
+struct PmEvent {
+    kind: i64,
+    id: Str,
+    name: Str,
+    text: Str,
+    text_opt: Option<Str>,
+    input: Vec<Json>,
+    native: Option<Vec<JsonField>>,
+    finish: PmFinishDetails,
+    usage: Option<PmUsage>,
+}
+
+fn pm_event(kind: i64, id: Str) -> PmEvent {
+    return PmEvent {
+        kind: kind,
+        id: id,
+        name: pm_s(""),
+        text: pm_s(""),
+        text_opt: None,
+        input: pm_json_box(Json::Null),
+        native: None,
+        finish: pm_finish_dummy(),
+        usage: None,
+    };
+}
+
+fn pm_ev_text_start(id: Str) -> PmEvent { return pm_event(0, id); }
+fn pm_ev_text_delta(id: Str, text: Str) -> PmEvent {
+    let e: PmEvent = pm_event(1, id);
+    e.text = text;
+    return e;
+}
+fn pm_ev_text_end(id: Str) -> PmEvent { return pm_event(2, id); }
+fn pm_ev_reasoning_start(id: Str) -> PmEvent { return pm_event(3, id); }
+fn pm_ev_reasoning_delta(id: Str, text: Str) -> PmEvent {
+    let e: PmEvent = pm_event(4, id);
+    e.text = text;
+    return e;
+}
+fn pm_ev_reasoning_end(id: Str, text: Str, native: Vec<JsonField>) -> PmEvent {
+    let e: PmEvent = pm_event(5, id);
+    e.text_opt = Some(text);
+    e.native = Some(native);
+    return e;
+}
+fn pm_ev_tool_input_start(id: Str, name: Str) -> PmEvent {
+    let e: PmEvent = pm_event(6, id);
+    e.name = name;
+    return e;
+}
+fn pm_ev_tool_input_delta(id: Str, name: Str, text: Str) -> PmEvent {
+    let e: PmEvent = pm_event(7, id);
+    e.name = name;
+    e.text = text;
+    return e;
+}
+fn pm_ev_tool_input_end(id: Str, name: Str) -> PmEvent {
+    let e: PmEvent = pm_event(8, id);
+    e.name = name;
+    return e;
+}
+fn pm_ev_tool_input_error(id: Str, name: Str, raw: Str) -> PmEvent {
+    let e: PmEvent = pm_event(9, id);
+    e.name = name;
+    e.text = raw;
+    return e;
+}
+fn pm_ev_tool_call(id: Str, name: Str, input: Json) -> PmEvent {
+    let e: PmEvent = pm_event(10, id);
+    e.name = name;
+    e.input = pm_json_box(input);
+    return e;
+}
+fn pm_ev_finish(finish: PmFinishDetails, usage: Option<PmUsage>) -> PmEvent {
+    let e: PmEvent = pm_event(11, pm_s(""));
+    e.finish = finish;
+    e.usage = usage;
+    return e;
+}
+fn pm_ev_raw(json: Json) -> PmEvent {
+    let e: PmEvent = pm_event(12, pm_s(""));
+    e.input = pm_json_box(json);
+    return e;
+}
+
+struct PmResEvents {
+    ok: bool,
+    events: Vec<PmEvent>,
+    error: PmError,
+}
+
+fn pm_res_events_ok(events: Vec<PmEvent>) -> PmResEvents {
+    return PmResEvents { ok: true, events: events, error: pm_error_dummy() };
+}
+
+fn pm_res_events_err(error: PmError) -> PmResEvents {
+    return PmResEvents { ok: false, events: Vec::new(), error: error };
+}
+
+// ---------- Stream.Json mirror (TODO G243) ----------
+
+struct PmJsonRes {
+    ok: bool,
+    value: Json,
+}
+
+struct PmJsonOpt {
+    has: bool,
+    value: Json,
+}
+
+fn pm_json_fail() -> PmJsonRes {
+    return PmJsonRes { ok: false, value: Json::Null };
+}
+
+fn pm_json_peek(s: Str, pos: &Vec<i64>) -> i64 {
+    if pos[0] < pm_len(s) { return pm_byte(s, pos[0]); };
+    return 0 - 1;
+}
+
+fn pm_json_skip_ws(s: Str, pos: &Vec<i64>) {
+    let scanning: bool = true;
+    while pos[0] < pm_len(s) && scanning {
+        let b: i64 = pm_byte(s, pos[0]);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            pos[0] = pos[0] + 1;
+        } else {
+            scanning = false;
+        };
+    }
+}
+
+fn pm_json_expect(s: Str, pos: &Vec<i64>, c: i64) -> bool {
+    pm_json_skip_ws(s, pos);
+    if pm_json_peek(s, pos) == c {
+        pos[0] = pos[0] + 1;
+        return true;
+    };
+    return false;
+}
+
+fn pm_json_literal(s: Str, pos: &Vec<i64>, word: Str, result: Json) -> PmJsonRes {
+    let m: i64 = pm_len(word);
+    if pos[0] + m <= pm_len(s) && pm_eq(pm_sub(s, pos[0], m), word) {
+        pos[0] = pos[0] + m;
+        return PmJsonRes { ok: true, value: result };
+    };
+    return pm_json_fail();
+}
+
+fn pm_push_utf8(buf: &Vec<u8>, code: i64) {
+    if code < 128 {
+        buf.push(code as u8);
+    } else {
+        if code < 2048 {
+            let b0: i64 = 192 + code / 64;
+            let b1: i64 = 128 + code % 64;
+            buf.push(b0 as u8);
+            buf.push(b1 as u8);
+        } else {
+            if code < 65536 {
+                let b0: i64 = 224 + code / 4096;
+                let b1: i64 = 128 + (code / 64) % 64;
+                let b2: i64 = 128 + code % 64;
+                buf.push(b0 as u8);
+                buf.push(b1 as u8);
+                buf.push(b2 as u8);
+            } else {
+                let b0: i64 = 240 + code / 262144;
+                let b1: i64 = 128 + (code / 4096) % 64;
+                let b2: i64 = 128 + (code / 64) % 64;
+                let b3: i64 = 128 + code % 64;
+                buf.push(b0 as u8);
+                buf.push(b1 as u8);
+                buf.push(b2 as u8);
+                buf.push(b3 as u8);
+            };
+        };
+    };
+}
+
+struct PmHexRes {
+    ok: bool,
+    value: i64,
+}
+
+// int_of_string ("0x" ^ hex) for the 4 chars after \u: first
+// char must be a hex digit, later chars hex digits or
+// underscores (OCaml int_of_string rules).
+fn pm_hex4(s: Str, start: i64) -> PmHexRes {
+    let value: i64 = 0;
+    let i: i64 = 0;
+    while i < 4 {
+        let b: i64 = pm_byte(s, start + i);
+        let d: i64 = 0 - 1;
+        if b >= 48 && b <= 57 { d = b - 48; };
+        if b >= 97 && b <= 102 { d = b - 87; };
+        if b >= 65 && b <= 70 { d = b - 55; };
+        if d >= 0 {
+            value = value * 16 + d;
+        } else {
+            if b == 95 && i > 0 {
+                // underscore after a digit: ignored
+            } else {
+                return PmHexRes { ok: false, value: 0 };
+            };
+        };
+        i = i + 1;
+    }
+    return PmHexRes { ok: true, value: value };
+}
+
+struct PmStrRes {
+    ok: bool,
+    value: Str,
+}
+
+fn pm_json_string(s: Str, pos: &Vec<i64>) -> PmStrRes {
+    pos[0] = pos[0] + 1;
+    let buf: Vec<u8> = Vec::new();
+    let scanning: bool = true;
+    while scanning {
+        let c: i64 = pm_json_peek(s, pos);
+        if c < 0 {
+            return PmStrRes { ok: false, value: pm_s("") };
+        };
+        if c == 34 {
+            pos[0] = pos[0] + 1;
+            return PmStrRes { ok: true, value: str_from_vec(buf) };
+        };
+        if c == 92 {
+            pos[0] = pos[0] + 1;
+            let e: i64 = pm_json_peek(s, pos);
+            if e == 34 {
+                buf.push(34 as u8);
+            } else {
+                if e == 92 {
+                    buf.push(92 as u8);
+                } else {
+                    if e == 47 {
+                        buf.push(47 as u8);
+                    } else {
+                        if e == 98 {
+                            buf.push(8 as u8);
+                        } else {
+                            if e == 102 {
+                                buf.push(12 as u8);
+                            } else {
+                                if e == 110 {
+                                    buf.push(10 as u8);
+                                } else {
+                                    if e == 114 {
+                                        buf.push(13 as u8);
+                                    } else {
+                                        if e == 116 {
+                                            buf.push(9 as u8);
+                                        } else {
+                                            if e == 117 {
+                                                if pos[0] + 4 < pm_len(s) {
+                                                    let hex: PmHexRes = pm_hex4(s, pos[0] + 1);
+                                                    if !hex.ok {
+                                                        return PmStrRes { ok: false, value: pm_s("") };
+                                                    };
+                                                    pos[0] = pos[0] + 4;
+                                                    let code: i64 = hex.value;
+                                                    if code >= 55296 && code <= 56319 {
+                                                        let combined: bool = false;
+                                                        if pos[0] + 6 < pm_len(s) && pm_byte(s, pos[0] + 1) == 92 && pm_byte(s, pos[0] + 2) == 117 {
+                                                            let low: PmHexRes = pm_hex4(s, pos[0] + 3);
+                                                            if !low.ok {
+                                                                return PmStrRes { ok: false, value: pm_s("") };
+                                                            };
+                                                            if low.value >= 56320 && low.value <= 57343 {
+                                                                pos[0] = pos[0] + 6;
+                                                                code = 65536 + (code - 55296) * 1024 + (low.value - 56320);
+                                                                combined = true;
+                                                            };
+                                                        };
+                                                        if !combined { code = 65533; };
+                                                    } else {
+                                                        if code >= 56320 && code <= 57343 { code = 65533; };
+                                                    };
+                                                    pm_push_utf8(&buf, code);
+                                                } else {
+                                                    return PmStrRes { ok: false, value: pm_s("") };
+                                                };
+                                            } else {
+                                                return PmStrRes { ok: false, value: pm_s("") };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+            pos[0] = pos[0] + 1;
+        } else {
+            buf.push(c as u8);
+            pos[0] = pos[0] + 1;
+        };
+    }
+    return PmStrRes { ok: false, value: pm_s("") };
+}
+
+struct PmIntRes {
+    ok: bool,
+    value: i64,
+}
+
+// int_of_string_opt restricted to the number scanner's
+// charset ([0-9+-.eE]): optional sign, then digits only,
+// 63-bit range.
+fn pm_int_of_string_opt(s: Str) -> PmIntRes {
+    let n: i64 = pm_len(s);
+    if n == 0 { return PmIntRes { ok: false, value: 0 }; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    if pm_byte(s, 0) == 45 {
+        neg = true;
+        i = 1;
+    } else {
+        if pm_byte(s, 0) == 43 { i = 1; };
+    };
+    if i >= n { return PmIntRes { ok: false, value: 0 }; };
+    let acc: u64 = 0;
+    let overflow: bool = false;
+    while i < n {
+        let b: i64 = pm_byte(s, i);
+        if b < 48 || b > 57 { return PmIntRes { ok: false, value: 0 }; };
+        let d: u64 = (b - 48) as u64;
+        if acc > (18446744073709551615 - d) / 10 {
+            overflow = true;
+        } else {
+            if !overflow { acc = acc * 10 + d; };
+        };
+        i = i + 1;
+    }
+    if overflow { return PmIntRes { ok: false, value: 0 }; };
+    if neg {
+        if acc > 4611686018427387904 { return PmIntRes { ok: false, value: 0 }; };
+        return PmIntRes { ok: true, value: 0 - (acc as i64) };
+    };
+    if acc > 4611686018427387903 { return PmIntRes { ok: false, value: 0 }; };
+    return PmIntRes { ok: true, value: acc as i64 };
+}
+
+fn pm_json_number(s: Str, pos: &Vec<i64>) -> PmJsonRes {
+    let start: i64 = pos[0];
+    let scanning: bool = true;
+    while pos[0] < pm_len(s) && scanning {
+        let b: i64 = pm_byte(s, pos[0]);
+        let ok: bool = (b >= 48 && b <= 57) || b == 45 || b == 43 || b == 46 || b == 101 || b == 69;
+        if ok {
+            pos[0] = pos[0] + 1;
+        } else {
+            scanning = false;
+        };
+    }
+    let text: Str = pm_sub(s, start, pos[0] - start);
+    let iv: PmIntRes = pm_int_of_string_opt(text);
+    if iv.ok {
+        return PmJsonRes { ok: true, value: Json::Int(iv.value) };
+    };
+    let fv: GnParse = gn_float_bits_of_string(text);
+    if fv.ok {
+        return PmJsonRes { ok: true, value: Json::Float(fv.bits) };
+    };
+    return pm_json_fail();
+}
+
+fn pm_json_obj_member(s: Str, pos: &Vec<i64>, fields: &Vec<JsonField>) -> bool {
+    let key_res: PmJsonRes = pm_json_value(s, pos);
+    if !key_res.ok { return false; };
+    let key: Str = pm_s("");
+    let key_ok: bool = false;
+    match key_res.value {
+        Json::Text(t) => { key = t; key_ok = true; },
+        _ => { },
+    }
+    if !key_ok { return false; };
+    if !pm_json_expect(s, pos, 58) { return false; };
+    let v: PmJsonRes = pm_json_value(s, pos);
+    if !v.ok { return false; };
+    fields.push(JsonField { key: key, value: v.value });
+    return true;
+}
+
+fn pm_json_obj(s: Str, pos: &Vec<i64>) -> PmJsonRes {
+    pos[0] = pos[0] + 1;
+    pm_json_skip_ws(s, pos);
+    if pm_json_peek(s, pos) == 125 {
+        pos[0] = pos[0] + 1;
+        return PmJsonRes { ok: true, value: Json::Obj(Vec::new()) };
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    let scanning: bool = true;
+    while scanning {
+        if !pm_json_obj_member(s, pos, &fields) { return pm_json_fail(); };
+        pm_json_skip_ws(s, pos);
+        let sep: i64 = pm_json_peek(s, pos);
+        if sep == 44 {
+            pos[0] = pos[0] + 1;
+        } else {
+            if sep == 125 {
+                pos[0] = pos[0] + 1;
+                return PmJsonRes { ok: true, value: Json::Obj(fields) };
+            };
+            return pm_json_fail();
+        };
+    }
+    return pm_json_fail();
+}
+
+fn pm_json_arr(s: Str, pos: &Vec<i64>) -> PmJsonRes {
+    pos[0] = pos[0] + 1;
+    pm_json_skip_ws(s, pos);
+    if pm_json_peek(s, pos) == 93 {
+        pos[0] = pos[0] + 1;
+        return PmJsonRes { ok: true, value: Json::Arr(Vec::new()) };
+    };
+    let items: Vec<Json> = Vec::new();
+    let scanning: bool = true;
+    while scanning {
+        let v: PmJsonRes = pm_json_value(s, pos);
+        if !v.ok { return pm_json_fail(); };
+        items.push(v.value);
+        pm_json_skip_ws(s, pos);
+        let sep: i64 = pm_json_peek(s, pos);
+        if sep == 44 {
+            pos[0] = pos[0] + 1;
+        } else {
+            if sep == 93 {
+                pos[0] = pos[0] + 1;
+                return PmJsonRes { ok: true, value: Json::Arr(items) };
+            };
+            return pm_json_fail();
+        };
+    }
+    return pm_json_fail();
+}
+
+fn pm_json_atom(s: Str, pos: &Vec<i64>, c: i64) -> PmJsonRes {
+    if c == 34 {
+        let r: PmStrRes = pm_json_string(s, pos);
+        if !r.ok { return pm_json_fail(); };
+        return PmJsonRes { ok: true, value: Json::Text(r.value) };
+    };
+    if c == 116 { return pm_json_literal(s, pos, pm_s("true"), Json::Bool(true)); };
+    if c == 102 { return pm_json_literal(s, pos, pm_s("false"), Json::Bool(false)); };
+    if c == 110 { return pm_json_literal(s, pos, pm_s("null"), Json::Null); };
+    if c == 45 || (c >= 48 && c <= 57) { return pm_json_number(s, pos); };
+    return pm_json_fail();
+}
+
+fn pm_json_value(s: Str, pos: &Vec<i64>) -> PmJsonRes {
+    pm_json_skip_ws(s, pos);
+    let c: i64 = pm_json_peek(s, pos);
+    if c == 123 { return pm_json_obj(s, pos); };
+    if c == 91 { return pm_json_arr(s, pos); };
+    return pm_json_atom(s, pos, c);
+}
+
+fn pm_json_parse_opt(input: Str) -> PmJsonOpt {
+    let pos: Vec<i64> = Vec::new();
+    pos.push(0);
+    let r: PmJsonRes = pm_json_value(input, &pos);
+    if !r.ok {
+        return PmJsonOpt { has: false, value: Json::Null };
+    };
+    pm_json_skip_ws(input, &pos);
+    if pos[0] != pm_len(input) {
+        return PmJsonOpt { has: false, value: Json::Null };
+    };
+    return PmJsonOpt { has: true, value: r.value };
+}
+
+// ---------- finish / usage mapping ----------
+
+fn pm_map_finish_reason(raw: Str) -> PmFinishReason {
+    if pm_eq(raw, pm_s("stop")) { return PmFinishReason::FrStop; };
+    if pm_eq(raw, pm_s("length")) { return PmFinishReason::FrLength; };
+    if pm_eq(raw, pm_s("model_length")) { return PmFinishReason::FrLength; };
+    if pm_eq(raw, pm_s("tool_calls")) { return PmFinishReason::FrToolCalls; };
+    if pm_eq(raw, pm_s("content_filter")) { return PmFinishReason::FrContentFilter; };
+    if pm_eq(raw, pm_s("error")) { return PmFinishReason::FrError; };
+    if pm_eq(raw, pm_s("network_error")) { return PmFinishReason::FrError; };
+    return PmFinishReason::FrUnknown;
+}
+
+// OCaml polymorphic compare on floats: NaN is greatest,
+// -0.0 compares equal to 0.0. Stdlib max/min follow it.
+fn pm_fcompare(a: f64, b: f64) -> i64 {
+    let a_nan: bool = a != a;
+    let b_nan: bool = b != b;
+    if a_nan && b_nan { return 0; };
+    if a_nan { return 1; };
+    if b_nan { return 0 - 1; };
+    if a < b { return 0 - 1; };
+    if a > b { return 1; };
+    return 0;
+}
+
+fn pm_fmax(a: f64, b: f64) -> f64 {
+    if pm_fcompare(a, b) >= 0 { return a; };
+    return b;
+}
+
+fn pm_fmin(a: f64, b: f64) -> f64 {
+    if pm_fcompare(a, b) <= 0 { return a; };
+    return b;
+}
+
+fn pm_opt_f64(v: Option<u64>) -> f64 {
+    let out: f64 = 0.0;
+    match v {
+        Some(bits) => { out = f64_from_bits(bits); },
+        None => { },
+    }
+    return out;
+}
+
+fn pm_cached_from_details(usage: &Json, details_name: Str) -> Option<u64> {
+    let found: Option<u64> = None;
+    match pm_field(details_name, usage) {
+        Some(details) => { found = pm_float_field(pm_s("cached_tokens"), &details); },
+        None => { },
+    }
+    return found;
+}
+
+fn pm_map_usage(usage_json: &Option<Json>) -> Option<PmUsage> {
+    let result: Option<PmUsage> = None;
+    match usage_json {
+        None => { },
+        Some(u) => {
+            let is_null: bool = false;
+            match u {
+                Json::Null => { is_null = true; },
+                _ => { },
+            }
+            if !is_null {
+                let input: Option<u64> = pm_float_field(pm_s("prompt_tokens"), &u);
+                let reported: Option<u64> = pm_float_field(pm_s("num_cached_tokens"), &u);
+                match reported {
+                    Some(v) => { },
+                    None => {
+                        reported = pm_cached_from_details(&u, pm_s("prompt_tokens_details"));
+                        match reported {
+                            Some(v) => { },
+                            None => { reported = pm_cached_from_details(&u, pm_s("prompt_token_details")); },
+                        }
+                    },
+                }
+                let cached: Option<u64> = None;
+                let has_input: bool = false;
+                let has_reported: bool = false;
+                match input {
+                    Some(v) => { has_input = true; },
+                    None => { },
+                }
+                match reported {
+                    Some(v) => { has_reported = true; },
+                    None => { },
+                }
+                if has_input && has_reported {
+                    cached = Some(f64_to_bits(pm_fmax(0.0, pm_fmin(pm_opt_f64(input), pm_opt_f64(reported)))));
+                };
+                let output: Option<u64> = pm_float_field(pm_s("completion_tokens"), &u);
+                let total: Option<u64> = pm_float_field(pm_s("total_tokens"), &u);
+                match total {
+                    Some(v) => { },
+                    None => {
+                        let has_output: bool = false;
+                        match output {
+                            Some(v) => { has_output = true; },
+                            None => { },
+                        }
+                        if has_input || has_output {
+                            total = Some(f64_to_bits(pm_opt_f64(input) + pm_opt_f64(output)));
+                        };
+                    },
+                }
+                let usage: PmUsage = pm_empty_usage();
+                usage.input_tokens = input;
+                usage.output_tokens = output;
+                if has_input {
+                    usage.non_cached_input_tokens = Some(f64_to_bits(pm_fmax(0.0, pm_opt_f64(input) - pm_opt_f64(cached))));
+                };
+                usage.cache_read_input_tokens = cached;
+                usage.total_tokens = total;
+                result = Some(usage);
+            };
+        },
+    }
+    return result;
+}
+
+// ---------- stream parser ----------
+
+enum PmToolKey {
+    TkIndex(i64),
+    TkKey(Str),
+}
+
+fn pm_tool_key_eq(a: PmToolKey, b: PmToolKey) -> bool {
+    let eq: bool = false;
+    match a {
+        PmToolKey::TkIndex(x) => {
+            match b {
+                PmToolKey::TkIndex(y) => { eq = x == y; },
+                PmToolKey::TkKey(k) => { },
+            }
+        },
+        PmToolKey::TkKey(x) => {
+            match b {
+                PmToolKey::TkKey(y) => { eq = pm_eq(x, y); },
+                PmToolKey::TkIndex(y) => { },
+            }
+        },
+    }
+    return eq;
+}
+
+fn pm_tool_key_copy(k: PmToolKey) -> PmToolKey {
+    let out: PmToolKey = PmToolKey::TkIndex(0);
+    match k {
+        PmToolKey::TkIndex(x) => { out = PmToolKey::TkIndex(x); },
+        PmToolKey::TkKey(s) => { out = PmToolKey::TkKey(s); },
+    }
+    return out;
+}
+
+struct PmPendingTool {
+    id: Str,
+    name: Option<Str>,
+    input: Str,
+    started: bool,
+}
+
+struct PmToolEntry {
+    key: PmToolKey,
+    tool: PmPendingTool,
+}
+
+struct PmActive {
+    kind: i64,
+    id: Str,
+    thinking_fields: Vec<JsonField>,
+    thinking_units: Vec<Json>,
+}
+
+struct PmParser {
+    include_raw: bool,
+    tools: Vec<PmToolEntry>,
+    pending_tools: Vec<PmToolEntry>,
+    tool_ids_keys: Vec<Str>,
+    tool_ids_vals: Vec<Str>,
+    used_tool_ids: Vec<Str>,
+    completed_tools: Vec<PmEvent>,
+    latest_tool_key: Option<PmToolKey>,
+    generated_tools: i64,
+    active: Option<PmActive>,
+    next_content: i64,
+    usage: Option<PmUsage>,
+    finish: Option<PmFinishDetails>,
+    finished: bool,
+}
+
+fn pm_create_parser(include_raw: bool) -> PmParser {
+    return PmParser {
+        include_raw: include_raw,
+        tools: Vec::new(),
+        pending_tools: Vec::new(),
+        tool_ids_keys: Vec::new(),
+        tool_ids_vals: Vec::new(),
+        used_tool_ids: Vec::new(),
+        completed_tools: Vec::new(),
+        latest_tool_key: None,
+        generated_tools: 0,
+        active: None,
+        next_content: 0,
+        usage: None,
+        finish: None,
+        finished: false,
+    };
+}
+
+fn pm_thinking_units(value: &Option<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    match value {
+        Some(v) => {
+            match v {
+                Json::Text(t) => { out.push(pm_text_obj(t)); },
+                Json::Arr(units) => {
+                    let i: i64 = 0;
+                    while i < len(units) {
+                        if pm_thinking_unit_valid(&units[i]) {
+                            out.push(pm_json_clone(&units[i]));
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn pm_thinking_text(units: &Vec<Json>) -> Str {
+    let out: Str = pm_s("");
+    let i: i64 = 0;
+    while i < len(units) {
+        match pm_string_field(pm_s("text"), &units[i]) {
+            Some(t) => { out = str_cat(out, t); },
+            None => { },
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pm_active_kind(parser: &PmParser) -> i64 {
+    let k: i64 = 0 - 1;
+    match parser.active {
+        Some(a) => { k = a.kind; },
+        None => { },
+    }
+    return k;
+}
+
+fn pm_close_thinking_fields(active: &PmActive) -> Vec<JsonField> {
+    let fields: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(active.thinking_fields) {
+        let name: Str = active.thinking_fields[i].key;
+        if !pm_eq(name, pm_s("type")) && !pm_eq(name, pm_s("thinking")) {
+            fields.push(active.thinking_fields[i]);
+        };
+        i = i + 1;
+    }
+    fields.push(JsonField { key: pm_s("type"), value: pm_str(pm_s("thinking")) });
+    fields.push(JsonField { key: pm_s("thinking"), value: Json::Arr(active.thinking_units) });
+    return fields;
+}
+
+fn pm_close_thinking_native(active: &PmActive) -> Vec<JsonField> {
+    let thinking: Json = pm_obj(pm_close_thinking_fields(active));
+    let inner: Vec<JsonField> = Vec::new();
+    inner.push(JsonField { key: pm_s("thinking"), value: thinking });
+    let native: Vec<JsonField> = Vec::new();
+    native.push(JsonField { key: pm_s("mistral"), value: pm_obj(inner) });
+    return native;
+}
+
+fn pm_close_reasoning(active: &PmActive, events: &Vec<PmEvent>) {
+    let text: Str = pm_thinking_text(&active.thinking_units);
+    let native: Vec<JsonField> = pm_close_thinking_native(active);
+    events.push(pm_ev_reasoning_end(active.id, text, native));
+}
+
+fn pm_close_active(parser: &PmParser, events: &Vec<PmEvent>) {
+    match parser.active {
+        Some(active) => {
+            parser.active = None;
+            if active.kind == 0 {
+                events.push(pm_ev_text_end(active.id));
+            } else {
+                pm_close_reasoning(&active, events);
+            };
+        },
+        None => { },
+    }
+}
+
+fn pm_ensure_text_active(parser: &PmParser, events: &Vec<PmEvent>) -> Str {
+    let id: Str = pm_s("");
+    match parser.active {
+        Some(a) => { id = a.id; },
+        None => {
+            id = str_cat(pm_s("text-"), pm_i64_str(parser.next_content));
+            parser.next_content = parser.next_content + 1;
+            parser.active = Some(PmActive { kind: 0, id: id, thinking_fields: Vec::new(), thinking_units: Vec::new() });
+            events.push(pm_ev_text_start(id));
+        },
+    }
+    return id;
+}
+
+fn pm_append_text(parser: &PmParser, events: &Vec<PmEvent>, text: Str) {
+    if pm_len(text) == 0 { return; };
+    if pm_active_kind(parser) != 0 {
+        pm_close_active(parser, events);
+    };
+    let id: Str = pm_ensure_text_active(parser, events);
+    events.push(pm_ev_text_delta(id, text));
+}
+
+fn pm_fields_remove_assoc(fields: &Vec<JsonField>, name: Str) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let removed: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !removed && pm_eq(fields[i].key, name) {
+            removed = true;
+        } else {
+            out.push(fields[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pm_fields_cons(field: JsonField, fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    out.push(field);
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(fields[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pm_ensure_reasoning_active(parser: &PmParser) -> PmActive {
+    let active: PmActive = PmActive { kind: 1, id: pm_s(""), thinking_fields: Vec::new(), thinking_units: Vec::new() };
+    match parser.active {
+        Some(a) => { active = a; },
+        None => {
+            active.id = str_cat(pm_s("reasoning-"), pm_i64_str(parser.next_content));
+            parser.next_content = parser.next_content + 1;
+        },
+    }
+    return active;
+}
+
+fn pm_fold_thinking_fields(part: &Json, active: &PmActive) {
+    let part_fields: Vec<JsonField> = Vec::new();
+    match part {
+        Json::Obj(fields) => { part_fields = fields; },
+        _ => { },
+    }
+    let thinking_fields: Vec<JsonField> = active.thinking_fields;
+    let i: i64 = 0;
+    while i < len(part_fields) {
+        let name: Str = part_fields[i].key;
+        if !pm_eq(name, pm_s("thinking")) {
+            let removed: Vec<JsonField> = pm_fields_remove_assoc(&thinking_fields, name);
+            thinking_fields = pm_fields_cons(part_fields[i], &removed);
+        };
+        i = i + 1;
+    }
+    active.thinking_fields = thinking_fields;
+}
+
+fn pm_thinking_store(parser: &PmParser, active: PmActive, units: &Vec<Json>) -> Str {
+    let j: i64 = 0;
+    while j < len(units) {
+        active.thinking_units.push(units[j]);
+        j = j + 1;
+    }
+    let active_id: Str = active.id;
+    parser.active = Some(active);
+    return active_id;
+}
+
+fn pm_thinking_delta(events: &Vec<PmEvent>, active_id: Str, units: &Vec<Json>) {
+    let text: Str = pm_thinking_text(units);
+    if pm_len(text) > 0 {
+        events.push(pm_ev_reasoning_delta(active_id, text));
+    };
+}
+
+fn pm_thinking_emit(parser: &PmParser, events: &Vec<PmEvent>, active: PmActive, units: &Vec<Json>, is_new: bool) {
+    let active_id: Str = pm_thinking_store(parser, active, units);
+    if is_new {
+        events.push(pm_ev_reasoning_start(active_id));
+    };
+    pm_thinking_delta(events, active_id, units);
+}
+
+fn pm_append_thinking(parser: &PmParser, events: &Vec<PmEvent>, part: &Json) {
+    if pm_active_kind(parser) != 1 {
+        pm_close_active(parser, events);
+    };
+    let thinking_value: Option<Json> = pm_field(pm_s("thinking"), part);
+    let units: Vec<Json> = pm_thinking_units(&thinking_value);
+    let is_new: bool = pm_active_kind(parser) < 0;
+    let active: PmActive = pm_ensure_reasoning_active(parser);
+    pm_fold_thinking_fields(part, &active);
+    pm_thinking_emit(parser, events, active, &units, is_new);
+}
+
+fn pm_append_content(parser: &PmParser, events: &Vec<PmEvent>, content: &Json) {
+    match content {
+        Json::Text(t) => { pm_append_text(parser, events, t); },
+        Json::Arr(parts) => {
+            let i: i64 = 0;
+            while i < len(parts) {
+                let part_type: Option<Str> = pm_string_field(pm_s("type"), &parts[i]);
+                let handled: bool = false;
+                match part_type {
+                    Some(t) => {
+                        if pm_eq(t, pm_s("text")) {
+                            let text: Str = pm_s("");
+                            match pm_string_field(pm_s("text"), &parts[i]) {
+                                Some(tx) => { text = tx; },
+                                None => { },
+                            }
+                            pm_append_text(parser, events, text);
+                            handled = true;
+                        } else {
+                            if pm_eq(t, pm_s("thinking")) {
+                                pm_append_thinking(parser, events, &parts[i]);
+                                handled = true;
+                            };
+                        };
+                    },
+                    None => { },
+                }
+                if !handled {
+                    pm_close_active(parser, events);
+                };
+                i = i + 1;
+            }
+        },
+        _ => { },
+    }
+}
+
+fn pm_normalize_stream_tool_id(parser: &PmParser, source: Str) -> Str {
+    if pm_valid_tool_id(source) {
+        parser.used_tool_ids.push(source);
+        return source;
+    };
+    let i: i64 = 0;
+    while i < len(parser.tool_ids_keys) {
+        if pm_eq(parser.tool_ids_keys[i], source) { return parser.tool_ids_vals[i]; };
+        i = i + 1;
+    }
+    let attempt: i64 = 0;
+    let id: Str = pm_hash_tool_id(source);
+    while pm_str_in(&parser.used_tool_ids, id) {
+        attempt = attempt + 1;
+        id = pm_hash_tool_id(str_cat(str_cat(source, pm_s(":")), pm_i64_str(attempt)));
+    }
+    parser.tool_ids_keys.push(source);
+    parser.tool_ids_vals.push(id);
+    parser.used_tool_ids.push(id);
+    return id;
+}
+
+fn pm_tool_delta_text(delta: &Json) -> Str {
+    let out: Str = pm_s("");
+    match pm_field(pm_s("function"), delta) {
+        Some(fn_json) => {
+            match pm_field(pm_s("arguments"), &fn_json) {
+                Some(v) => {
+                    match v {
+                        Json::Text(t) => { out = t; },
+                        Json::Obj(fields) => { out = pm_json_to_string(&v); },
+                        _ => { },
+                    }
+                },
+                None => { },
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+struct PmToolLookup {
+    found: bool,
+    tool: PmPendingTool,
+}
+
+fn pm_tool_dummy() -> PmPendingTool {
+    return PmPendingTool { id: pm_s(""), name: None, input: pm_s(""), started: false };
+}
+
+fn pm_tools_assoc(list: &Vec<PmToolEntry>, key: PmToolKey) -> PmToolLookup {
+    let i: i64 = 0;
+    while i < len(list) {
+        if pm_tool_key_eq(list[i].key, key) {
+            return PmToolLookup { found: true, tool: list[i].tool };
+        };
+        i = i + 1;
+    }
+    return PmToolLookup { found: false, tool: pm_tool_dummy() };
+}
+
+fn pm_tools_remove(list: &Vec<PmToolEntry>, key: PmToolKey) -> Vec<PmToolEntry> {
+    let out: Vec<PmToolEntry> = Vec::new();
+    let removed: bool = false;
+    let i: i64 = 0;
+    while i < len(list) {
+        if !removed && pm_tool_key_eq(list[i].key, key) {
+            removed = true;
+        } else {
+            out.push(list[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pm_tools_put(list: &Vec<PmToolEntry>, key: PmToolKey, tool: PmPendingTool) -> Vec<PmToolEntry> {
+    let rest: Vec<PmToolEntry> = pm_tools_remove(list, key);
+    let out: Vec<PmToolEntry> = Vec::new();
+    out.push(PmToolEntry { key: pm_tool_key_copy(key), tool: tool });
+    let i: i64 = 0;
+    while i < len(rest) {
+        out.push(rest[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pm_tool_wire_id(delta: &Json) -> Option<Str> {
+    let wire_id: Option<Str> = None;
+    match pm_string_field(pm_s("id"), delta) {
+        Some(raw_id) => {
+            let trimmed: Str = pm_trim(raw_id);
+            if pm_len(trimmed) > 0 && !pm_eq(trimmed, pm_s("null")) {
+                wire_id = Some(trimmed);
+            };
+        },
+        None => { },
+    }
+    return wire_id;
+}
+
+fn pm_tool_key_for(parser: &PmParser, delta: &Json, wire_id: Option<Str>, multi: bool, position: i64) -> PmToolKey {
+    let key: PmToolKey = PmToolKey::TkIndex(0);
+    match pm_int_field(pm_s("index"), delta) {
+        Some(idx) => { key = PmToolKey::TkIndex(idx); },
+        None => {
+            match wire_id {
+                Some(wid) => { key = PmToolKey::TkKey(str_cat(pm_s("id:"), wid)); },
+                None => {
+                    if multi {
+                        key = PmToolKey::TkKey(str_cat(pm_s("position:"), pm_i64_str(position)));
+                    } else {
+                        match parser.latest_tool_key {
+                            Some(k) => { key = pm_tool_key_copy(k); },
+                            None => { key = PmToolKey::TkKey(str_cat(pm_s("missing:"), pm_i64_str(parser.generated_tools))); },
+                        }
+                    };
+                },
+            }
+        },
+    }
+    return key;
+}
+
+fn pm_tool_resolve_id(parser: &PmParser, key: PmToolKey, wire_id: Option<Str>, existing: &PmToolLookup, pending: &PmToolLookup) -> Str {
+    if existing.found { return existing.tool.id; };
+    if pending.found { return pending.tool.id; };
+    let source: Str = pm_s("");
+    match wire_id {
+        Some(wid) => { source = wid; },
+        None => {
+            match key {
+                PmToolKey::TkIndex(idx) => { source = str_cat(pm_s("generated:"), pm_i64_str(idx)); },
+                PmToolKey::TkKey(k) => { source = str_cat(pm_s("generated:"), k); },
+            }
+        },
+    }
+    return pm_normalize_stream_tool_id(parser, source);
+}
+
+fn pm_tool_delta_name(delta: &Json) -> Option<Str> {
+    let delta_name: Option<Str> = None;
+    match pm_field(pm_s("function"), delta) {
+        Some(fn_json) => {
+            match pm_string_field(pm_s("name"), &fn_json) {
+                Some(raw_name) => {
+                    let trimmed: Str = pm_trim(raw_name);
+                    if pm_len(trimmed) > 0 { delta_name = Some(trimmed); };
+                },
+                None => { },
+            }
+        },
+        None => { },
+    }
+    return delta_name;
+}
+
+fn pm_tool_resolve_name(delta: &Json, existing: &PmToolLookup, pending: &PmToolLookup) -> Option<Str> {
+    let name: Option<Str> = None;
+    if existing.found {
+        name = existing.tool.name;
+    };
+    match name {
+        Some(v) => { },
+        None => {
+            if pending.found { name = pending.tool.name; };
+        },
+    }
+    match name {
+        Some(v) => { },
+        None => { name = pm_tool_delta_name(delta); },
+    }
+    return name;
+}
+
+fn pm_tool_has_wire(wire_id: Option<Str>) -> bool {
+    match wire_id {
+        Some(w) => { return true; },
+        None => { },
+    }
+    return false;
+}
+
+fn pm_tool_apply_pending(parser: &PmParser, key: PmToolKey, id: Str, text: Str, wire_id: Option<Str>, pending_found: bool) {
+    parser.pending_tools = pm_tools_put(&parser.pending_tools, key, PmPendingTool { id: id, name: None, input: text, started: false });
+    parser.latest_tool_key = Some(pm_tool_key_copy(key));
+    if !pm_tool_has_wire(wire_id) && !pending_found {
+        parser.generated_tools = parser.generated_tools + 1;
+    };
+}
+
+fn pm_tool_named_start(events: &Vec<PmEvent>, id: Str, tool_name: Str, existing_found: bool) {
+    if !existing_found {
+        events.push(pm_ev_tool_input_start(id, tool_name));
+    };
+}
+
+fn pm_tool_named_delta(events: &Vec<PmEvent>, id: Str, tool_name: Str, text: Str) {
+    if pm_len(text) > 0 {
+        events.push(pm_ev_tool_input_delta(id, tool_name, text));
+    };
+}
+
+fn pm_tool_named_events(events: &Vec<PmEvent>, id: Str, tool_name: Str, text: Str, existing_found: bool) {
+    pm_tool_named_start(events, id, tool_name, existing_found);
+    pm_tool_named_delta(events, id, tool_name, text);
+}
+
+fn pm_tool_named_store(parser: &PmParser, key: PmToolKey, id: Str, tool_name: Str, full_input: Str, wire_id: Option<Str>, existing_found: bool, pending_found: bool) {
+    parser.tools = pm_tools_put(&parser.tools, key, PmPendingTool { id: id, name: Some(tool_name), input: full_input, started: true });
+    parser.pending_tools = pm_tools_remove(&parser.pending_tools, key);
+    parser.latest_tool_key = Some(pm_tool_key_copy(key));
+    if !pm_tool_has_wire(wire_id) && !existing_found && !pending_found {
+        parser.generated_tools = parser.generated_tools + 1;
+    };
+}
+
+fn pm_tool_apply_named(parser: &PmParser, events: &Vec<PmEvent>, key: PmToolKey, id: Str, tool_name: Str, text: Str, wire_id: Option<Str>, existing: &PmToolLookup, pending_found: bool) {
+    let previous_input: Str = pm_s("");
+    if existing.found { previous_input = existing.tool.input; };
+    let full_input: Str = str_cat(previous_input, text);
+    pm_tool_named_events(events, id, tool_name, text, existing.found);
+    pm_tool_named_store(parser, key, id, tool_name, full_input, wire_id, existing.found, pending_found);
+}
+
+fn pm_append_tool_one(parser: &PmParser, events: &Vec<PmEvent>, delta: &Json, multi: bool, position: i64) {
+    let wire_id: Option<Str> = pm_tool_wire_id(delta);
+    let key: PmToolKey = pm_tool_key_for(parser, delta, wire_id, multi, position);
+    let existing: PmToolLookup = pm_tools_assoc(&parser.tools, key);
+    let pending: PmToolLookup = pm_tools_assoc(&parser.pending_tools, key);
+    let id: Str = pm_tool_resolve_id(parser, key, wire_id, &existing, &pending);
+    let name: Option<Str> = pm_tool_resolve_name(delta, &existing, &pending);
+    let pending_input: Str = pm_s("");
+    if pending.found { pending_input = pending.tool.input; };
+    let text: Str = str_cat(pending_input, pm_tool_delta_text(delta));
+    match name {
+        None => {
+            pm_tool_apply_pending(parser, key, id, text, wire_id, pending.found);
+        },
+        Some(tool_name) => {
+            pm_tool_apply_named(parser, events, key, id, tool_name, text, wire_id, &existing, pending.found);
+        },
+    }
+}
+
+fn pm_append_tools(parser: &PmParser, events: &Vec<PmEvent>, deltas: &Vec<Json>) {
+    if len(deltas) == 0 { return; };
+    pm_close_active(parser, events);
+    let position: i64 = 0;
+    while position < len(deltas) {
+        pm_append_tool_one(parser, events, &deltas[position], len(deltas) > 1, position);
+        position = position + 1;
+    }
+}
+
+fn pm_finish_tool_call_event(tool: &PmPendingTool, name: Str) -> PmEvent {
+    if pm_eq(pm_trim_std(tool.input), pm_s("")) {
+        return pm_ev_tool_call(tool.id, name, pm_obj(Vec::new()));
+    };
+    let parsed: PmJsonOpt = pm_json_parse_opt(tool.input);
+    if parsed.has {
+        return pm_ev_tool_call(tool.id, name, parsed.value);
+    };
+    return pm_ev_tool_input_error(tool.id, name, tool.input);
+}
+
+fn pm_push_tool_input_end(out: &Vec<PmEvent>, tool: &PmPendingTool, name: Str) {
+    out.push(pm_ev_tool_input_end(tool.id, name));
+}
+
+fn pm_push_tool_call_event(out: &Vec<PmEvent>, tool: &PmPendingTool, name: Str) {
+    out.push(pm_finish_tool_call_event(tool, name));
+}
+
+fn pm_finish_tool_events(tool: &PmPendingTool) -> Vec<PmEvent> {
+    let out: Vec<PmEvent> = Vec::new();
+    let name: Str = pm_s("");
+    match tool.name {
+        Some(n) => { name = n; },
+        None => { },
+    }
+    pm_push_tool_input_end(&out, tool, name);
+    pm_push_tool_call_event(&out, tool, name);
+    return out;
+}
+
+fn pm_has_late_content(json: &Json) -> bool {
+    let delta: Option<Json> = None;
+    match pm_field(pm_s("choices"), json) {
+        Some(choices) => {
+            match choices {
+                Json::Arr(items) => {
+                    if len(items) > 0 { delta = pm_field(pm_s("delta"), &items[0]); };
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    let late: bool = false;
+    match delta {
+        Some(d) => {
+            match pm_field(pm_s("content"), &d) {
+                Some(c) => {
+                    match c {
+                        Json::Text(t) => { if pm_len(t) > 0 { late = true; }; },
+                        Json::Arr(parts) => { if len(parts) > 0 { late = true; }; },
+                        _ => { },
+                    }
+                },
+                None => { },
+            }
+            match pm_field(pm_s("tool_calls"), &d) {
+                Some(tc) => {
+                    match tc {
+                        Json::Arr(calls) => {
+                            let i: i64 = 0;
+                            while i < len(calls) {
+                                match pm_string_field(pm_s("id"), &calls[i]) {
+                                    Some(cid) => { if pm_len(cid) > 0 { late = true; }; },
+                                    None => { },
+                                }
+                                match pm_field(pm_s("function"), &calls[i]) {
+                                    Some(fn_json) => {
+                                        match pm_string_field(pm_s("name"), &fn_json) {
+                                            Some(nm) => { if pm_len(nm) > 0 { late = true; }; },
+                                            None => { },
+                                        }
+                                        match pm_field(pm_s("arguments"), &fn_json) {
+                                            Some(av) => {
+                                                match av {
+                                                    Json::Null => { },
+                                                    _ => { late = true; },
+                                                }
+                                            },
+                                            None => { },
+                                        }
+                                    },
+                                    None => { },
+                                }
+                                i = i + 1;
+                            }
+                        },
+                        _ => { },
+                    }
+                },
+                None => { },
+            }
+        },
+        None => { },
+    }
+    return late;
+}
+
+// OCaml List.sort/stable_sort replicated exactly (n=2 and n=3
+// sorting networks, rev_merge / rev_merge_rev merges), since
+// the mistral comparator returns 0 for non-Index pairs and
+// the result then depends on the algorithm's exact shape.
+fn pm_tool_cmp(a: PmToolKey, b: PmToolKey) -> i64 {
+    let c: i64 = 0;
+    match a {
+        PmToolKey::TkIndex(x) => {
+            match b {
+                PmToolKey::TkIndex(y) => {
+                    if x < y { c = 0 - 1; } else { if x > y { c = 1; }; };
+                },
+                PmToolKey::TkKey(k) => { },
+            }
+        },
+        PmToolKey::TkKey(k) => { },
+    }
+    return c;
+}
+
+fn pm_tool_le(a: PmToolKey, b: PmToolKey) -> bool {
+    return pm_tool_cmp(a, b) <= 0;
+}
+
+fn pm_rev_merge(l1: &Vec<PmToolEntry>, l2: &Vec<PmToolEntry>, rev: bool) -> Vec<PmToolEntry> {
+    let acc: Vec<PmToolEntry> = Vec::new();
+    let i: i64 = 0;
+    let j: i64 = 0;
+    while i < len(l1) && j < len(l2) {
+        let take1: bool = false;
+        if rev {
+            take1 = !pm_tool_le(l1[i].key, l2[j].key);
+        } else {
+            take1 = pm_tool_le(l1[i].key, l2[j].key);
+        };
+        if take1 {
+            acc.push(l1[i]);
+            i = i + 1;
+        } else {
+            acc.push(l2[j]);
+            j = j + 1;
+        };
+    }
+    let out: Vec<PmToolEntry> = Vec::new();
+    if j >= len(l2) {
+        let k: i64 = len(l1) - 1;
+        while k >= i {
+            out.push(l1[k]);
+            k = k - 1;
+        }
+    } else {
+        let k: i64 = len(l2) - 1;
+        while k >= j {
+            out.push(l2[k]);
+            k = k - 1;
+        }
+    };
+    let k: i64 = len(acc) - 1;
+    while k >= 0 {
+        out.push(acc[k]);
+        k = k - 1;
+    }
+    return out;
+}
+
+fn pm_sort2(entries: &Vec<PmToolEntry>, start: i64) -> Vec<PmToolEntry> {
+    let out: Vec<PmToolEntry> = Vec::new();
+    if pm_tool_le(entries[start].key, entries[start + 1].key) {
+        out.push(entries[start]);
+        out.push(entries[start + 1]);
+    } else {
+        out.push(entries[start + 1]);
+        out.push(entries[start]);
+    };
+    return out;
+}
+
+struct PmOrder3 {
+    a: i64,
+    b: i64,
+    c: i64,
+}
+
+fn pm_push3(entries: &Vec<PmToolEntry>, start: i64, order: PmOrder3) -> Vec<PmToolEntry> {
+    let out: Vec<PmToolEntry> = Vec::new();
+    out.push(entries[start + order.a]);
+    out.push(entries[start + order.b]);
+    out.push(entries[start + order.c]);
+    return out;
+}
+
+fn pm_sort3_order(entries: &Vec<PmToolEntry>, start: i64) -> PmOrder3 {
+    let k1: PmToolKey = entries[start].key;
+    let k2: PmToolKey = entries[start + 1].key;
+    let k3: PmToolKey = entries[start + 2].key;
+    if pm_tool_le(k1, k2) {
+        if pm_tool_le(k2, k3) { return PmOrder3 { a: 0, b: 1, c: 2 }; };
+        if pm_tool_le(k1, k3) { return PmOrder3 { a: 0, b: 2, c: 1 }; };
+        return PmOrder3 { a: 2, b: 0, c: 1 };
+    };
+    if pm_tool_le(k1, k3) { return PmOrder3 { a: 1, b: 0, c: 2 }; };
+    if pm_tool_le(k2, k3) { return PmOrder3 { a: 1, b: 2, c: 0 }; };
+    return PmOrder3 { a: 2, b: 1, c: 0 };
+}
+
+fn pm_sort3(entries: &Vec<PmToolEntry>, start: i64) -> Vec<PmToolEntry> {
+    return pm_push3(entries, start, pm_sort3_order(entries, start));
+}
+
+fn pm_sort_n(entries: &Vec<PmToolEntry>, start: i64, n: i64) -> Vec<PmToolEntry> {
+    if n == 2 { return pm_sort2(entries, start); };
+    if n == 3 { return pm_sort3(entries, start); };
+    let n1: i64 = n / 2;
+    let s1: Vec<PmToolEntry> = pm_rev_sort_n(entries, start, n1);
+    let s2: Vec<PmToolEntry> = pm_rev_sort_n(entries, start + n1, n - n1);
+    return pm_rev_merge(&s1, &s2, true);
+}
+
+fn pm_rev_sort2(entries: &Vec<PmToolEntry>, start: i64) -> Vec<PmToolEntry> {
+    let out: Vec<PmToolEntry> = Vec::new();
+    if !pm_tool_le(entries[start].key, entries[start + 1].key) {
+        out.push(entries[start]);
+        out.push(entries[start + 1]);
+    } else {
+        out.push(entries[start + 1]);
+        out.push(entries[start]);
+    };
+    return out;
+}
+
+fn pm_rev_sort3_order(entries: &Vec<PmToolEntry>, start: i64) -> PmOrder3 {
+    let k1: PmToolKey = entries[start].key;
+    let k2: PmToolKey = entries[start + 1].key;
+    let k3: PmToolKey = entries[start + 2].key;
+    if !pm_tool_le(k1, k2) {
+        if !pm_tool_le(k2, k3) { return PmOrder3 { a: 0, b: 1, c: 2 }; };
+        if !pm_tool_le(k1, k3) { return PmOrder3 { a: 0, b: 2, c: 1 }; };
+        return PmOrder3 { a: 2, b: 0, c: 1 };
+    };
+    if !pm_tool_le(k1, k3) { return PmOrder3 { a: 1, b: 0, c: 2 }; };
+    if !pm_tool_le(k2, k3) { return PmOrder3 { a: 1, b: 2, c: 0 }; };
+    return PmOrder3 { a: 2, b: 1, c: 0 };
+}
+
+fn pm_rev_sort3(entries: &Vec<PmToolEntry>, start: i64) -> Vec<PmToolEntry> {
+    return pm_push3(entries, start, pm_rev_sort3_order(entries, start));
+}
+
+fn pm_rev_sort_n(entries: &Vec<PmToolEntry>, start: i64, n: i64) -> Vec<PmToolEntry> {
+    if n == 2 { return pm_rev_sort2(entries, start); };
+    if n == 3 { return pm_rev_sort3(entries, start); };
+    let n1: i64 = n / 2;
+    let s1: Vec<PmToolEntry> = pm_sort_n(entries, start, n1);
+    let s2: Vec<PmToolEntry> = pm_sort_n(entries, start + n1, n - n1);
+    return pm_rev_merge(&s1, &s2, false);
+}
+
+fn pm_sort_entries(entries: &Vec<PmToolEntry>) -> Vec<PmToolEntry> {
+    let n: i64 = len(entries);
+    if n < 2 {
+        let out: Vec<PmToolEntry> = Vec::new();
+        let i: i64 = 0;
+        while i < n {
+            out.push(entries[i]);
+            i = i + 1;
+        }
+        return out;
+    };
+    return pm_sort_n(entries, 0, n);
+}
+
+fn pm_invalid_event_error(body: Option<Str>, problem: Str) -> PmError {
+    return pm_make_error(pm_s("Invalid mistral-chat stream event"), problem, body);
+}
+
+fn pm_error_kind(error_field: &Option<Json>) -> i64 {
+    let error_kind: i64 = 0;
+    match error_field {
+        None => { },
+        Some(ev) => {
+            match ev {
+                Json::Null => { },
+                Json::Obj(fields) => { error_kind = 1; },
+                _ => { error_kind = 2; },
+            }
+        },
+    }
+    return error_kind;
+}
+
+fn pm_error_status(error_json: &Json) -> Option<i64> {
+    let status: Option<i64> = None;
+    match pm_field(pm_s("code"), error_json) {
+        Some(cv) => {
+            match cv {
+                Json::Int(c) => { status = Some(c); },
+                Json::Float(bits) => { status = Some(pm_int_of_float(f64_from_bits(bits))); },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return status;
+}
+
+fn pm_step_error_frame(payload: Str, error_field: &Option<Json>) -> PmResEvents {
+    let error_json: Json = Json::Null;
+    match error_field {
+        Some(ev) => { error_json = ev; },
+        None => { },
+    }
+    let message: Str = pm_s("");
+    match pm_string_field(pm_s("message"), &error_json) {
+        Some(m) => { message = m; },
+        None => { },
+    }
+    return pm_res_events_err(pm_classify(message, pm_error_status(&error_json), payload));
+}
+
+fn pm_first_choice(json: &Json) -> Option<Json> {
+    let choice: Option<Json> = None;
+    match pm_field(pm_s("choices"), json) {
+        Some(choices) => {
+            match choices {
+                Json::Arr(items) => {
+                    if len(items) > 0 { choice = Some(items[0]); };
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return choice;
+}
+
+fn pm_step_delta(parser: &PmParser, events: &Vec<PmEvent>, delta: Json) {
+    match pm_field(pm_s("content"), &delta) {
+        Some(content) => {
+            match content {
+                Json::Null => { },
+                _ => { pm_append_content(parser, events, &content); },
+            }
+        },
+        None => { },
+    }
+    match pm_field(pm_s("tool_calls"), &delta) {
+        Some(tc) => {
+            match tc {
+                Json::Arr(deltas) => { pm_append_tools(parser, events, &deltas); },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+}
+
+fn pm_step_choice(parser: &PmParser, events: &Vec<PmEvent>, choice: &Option<Json>) {
+    match choice {
+        Some(ch) => {
+            match pm_field(pm_s("delta"), &ch) {
+                Some(delta) => { pm_step_delta(parser, events, delta); },
+                None => { },
+            }
+        },
+        None => { },
+    }
+}
+
+fn pm_complete_tools(parser: &PmParser) {
+    let reversed: Vec<PmToolEntry> = Vec::new();
+    let i: i64 = len(parser.tools) - 1;
+    while i >= 0 {
+        reversed.push(parser.tools[i]);
+        i = i - 1;
+    }
+    let ordered: Vec<PmToolEntry> = pm_sort_entries(&reversed);
+    let completed: Vec<PmEvent> = Vec::new();
+    let j: i64 = 0;
+    while j < len(ordered) {
+        let evs: Vec<PmEvent> = pm_finish_tool_events(&ordered[j].tool);
+        let k: i64 = 0;
+        while k < len(evs) {
+            completed.push(evs[k]);
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    parser.completed_tools = completed;
+    parser.tools = Vec::new();
+}
+
+fn pm_step_finish(parser: &PmParser, events: Vec<PmEvent>, raw: Str) -> PmResEvents {
+    let reason: PmFinishReason = pm_map_finish_reason(raw);
+    if pm_reason_kind(reason) == 4 {
+        let problem: Str = pm_s("unknown");
+        if pm_eq(raw, pm_s("network_error")) { problem = pm_s("internal"); };
+        return pm_res_events_err(pm_make_error(str_cat(pm_s("Mistral Chat stopped with "), raw), problem, None));
+    };
+    let incomplete: bool = pm_reason_kind(reason) == 1 || pm_reason_kind(reason) == 3;
+    if !incomplete && len(parser.pending_tools) > 0 {
+        return pm_res_events_err(pm_event_error(pm_s("Mistral Chat tool call delta is missing a name")));
+    };
+    if !incomplete && len(parser.tools) > 0 {
+        pm_complete_tools(parser);
+    };
+    parser.finish = Some(PmFinishDetails { reason: reason, detail: None, raw: Some(raw) });
+    return pm_res_events_ok(events);
+}
+
+fn pm_step_update_usage(parser: &PmParser, json: &Json) {
+    let usage_field: Option<Json> = pm_field(pm_s("usage"), json);
+    let usage: Option<PmUsage> = pm_map_usage(&usage_field);
+    match usage {
+        Some(u) => { parser.usage = Some(u); },
+        None => { },
+    }
+}
+
+fn pm_step_late(parser: &PmParser, json: &Json) -> PmResEvents {
+    let has_finish: bool = false;
+    match parser.finish {
+        Some(f) => { has_finish = true; },
+        None => { },
+    }
+    if has_finish {
+        if pm_has_late_content(json) {
+            return pm_res_events_err(pm_event_error(pm_s("Mistral Chat received content after the finish reason")));
+        };
+        return pm_res_events_ok(Vec::new());
+    };
+    return pm_res_events_err(pm_event_error(pm_s("")));
+}
+
+fn pm_step_has_finish(parser: &PmParser) -> bool {
+    match parser.finish {
+        Some(f) => { return true; },
+        None => { },
+    }
+    return false;
+}
+
+fn pm_step_choice_finish(parser: &PmParser, json: &Json) -> PmResEvents {
+    let choice: Option<Json> = pm_first_choice(json);
+    let events: Vec<PmEvent> = Vec::new();
+    pm_step_choice(parser, &events, &choice);
+    let raw_finish: Option<Str> = None;
+    match choice {
+        Some(ch) => { raw_finish = pm_string_field(pm_s("finish_reason"), &ch); },
+        None => { },
+    }
+    match raw_finish {
+        None => { return pm_res_events_ok(events); },
+        Some(raw) => {
+            return pm_step_finish(parser, events, raw);
+        },
+    }
+    return pm_res_events_ok(events);
+}
+
+fn pm_step_invalid_json() -> PmResEvents {
+    return pm_res_events_err(pm_invalid_event_error(None, pm_s("unknown")));
+}
+
+fn pm_step_error_result(payload: Str, json: &Json, error_kind: i64) -> PmResEvents {
+    if error_kind == 1 {
+        let error_field: Option<Json> = pm_field(pm_s("error"), json);
+        return pm_step_error_frame(payload, &error_field);
+    };
+    return pm_res_events_err(pm_invalid_event_error(Some(payload), pm_s("invalid-output")));
+}
+
+fn pm_step_error_kind(json: &Json) -> i64 {
+    let error_field: Option<Json> = pm_field(pm_s("error"), json);
+    return pm_error_kind(&error_field);
+}
+
+fn pm_step_inner(parser: &PmParser, payload: Str) -> PmResEvents {
+    if pm_eq(payload, pm_s("[DONE]")) {
+        return pm_res_events_ok(Vec::new());
+    };
+    let parsed: PmJsonOpt = pm_json_parse_opt(payload);
+    if !parsed.has {
+        return pm_step_invalid_json();
+    };
+    let json: Json = parsed.value;
+    let error_kind: i64 = pm_step_error_kind(&json);
+    if error_kind != 0 {
+        return pm_step_error_result(payload, &json, error_kind);
+    };
+    return pm_step_body(parser, &json);
+}
+
+fn pm_step_body(parser: &PmParser, json: &Json) -> PmResEvents {
+    pm_step_update_usage(parser, json);
+    if pm_step_has_finish(parser) {
+        return pm_step_late(parser, json);
+    };
+    return pm_step_choice_finish(parser, json);
+}
+
+fn pm_finish_reason_upgraded(parser: &PmParser, fin: &PmFinishDetails) -> PmFinishReason {
+    let reason: PmFinishReason = fin.reason;
+    if pm_reason_kind(fin.reason) == 0 {
+        let j: i64 = 0;
+        while j < len(parser.completed_tools) {
+            if parser.completed_tools[j].kind == 10 {
+                reason = PmFinishReason::FrToolCalls;
+            };
+            j = j + 1;
+        }
+    };
+    return reason;
+}
+
+fn pm_push_finish_event(parser: &PmParser, fin: &PmFinishDetails, events: &Vec<PmEvent>) {
+    let reason: PmFinishReason = pm_finish_reason_upgraded(parser, fin);
+    events.push(pm_ev_finish(PmFinishDetails { reason: reason, detail: fin.detail, raw: fin.raw }, parser.usage));
+}
+
+fn pm_finish_events_some(parser: &PmParser, fin: &PmFinishDetails) -> PmResEvents {
+    let events: Vec<PmEvent> = Vec::new();
+    pm_close_active(parser, &events);
+    let i: i64 = 0;
+    while i < len(parser.completed_tools) {
+        events.push(parser.completed_tools[i]);
+        i = i + 1;
+    }
+    parser.finished = true;
+    pm_push_finish_event(parser, fin, &events);
+    return pm_res_events_ok(events);
+}
+
+fn pm_finish_events(parser: &PmParser) -> PmResEvents {
+    let result: PmResEvents = pm_res_events_err(pm_make_error(pm_s("Mistral Chat stream ended without finish_reason"), pm_s("incomplete-stream"), None));
+    match parser.finish {
+        None => { },
+        Some(fin) => {
+            result = pm_finish_events_some(parser, &fin);
+        },
+    }
+    return result;
+}
+
+fn pm_raw_of_payload(payload: Str) -> PmEvent {
+    let parsed: PmJsonOpt = pm_json_parse_opt(payload);
+    if parsed.has {
+        return pm_ev_raw(parsed.value);
+    };
+    return pm_ev_raw(Json::Text(payload));
+}
+
+fn pm_copy_events(events: &Vec<PmEvent>, src: &Vec<PmEvent>) {
+    let i: i64 = 0;
+    while i < len(src) {
+        events.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn pm_prepend_raw(payload: Str, result: &PmResEvents) -> PmResEvents {
+    let events: Vec<PmEvent> = Vec::new();
+    events.push(pm_raw_of_payload(payload));
+    pm_copy_events(&events, &result.events);
+    return pm_res_events_ok(events);
+}
+
+fn pm_step(parser: &PmParser, payload: Str) -> PmResEvents {
+    let result: PmResEvents = pm_step_inner(parser, payload);
+    if parser.include_raw && result.ok {
+        return pm_prepend_raw(payload, &result);
+    };
+    return result;
+}
+
+fn pm_sse_payloads(body: Str) -> Vec<Str> {
+    let lines: Vec<Str> = pm_split_char(body, 10);
+    let payloads: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = pm_trim(lines[i]);
+        if pm_starts_with(pm_s("data:"), line) {
+            payloads.push(pm_trim(pm_sub(line, 5, pm_len(line) - 5)));
+        };
+        i = i + 1;
+    }
+    return payloads;
+}
+
+fn pm_sse_run(parser: &PmParser, payloads: &Vec<Str>, acc: &Vec<PmEvent>) -> PmResEvents {
+    let j: i64 = 0;
+    while j < len(payloads) {
+        let r: PmResEvents = pm_step(parser, payloads[j]);
+        if !r.ok { return r; };
+        pm_copy_events(acc, &r.events);
+        j = j + 1;
+    }
+    return pm_res_events_ok(Vec::new());
+}
+
+fn pm_parse_sse(include_raw: bool, body: Str) -> PmResEvents {
+    let parser: PmParser = pm_create_parser(include_raw);
+    let payloads: Vec<Str> = pm_sse_payloads(body);
+    let acc: Vec<PmEvent> = Vec::new();
+    let r: PmResEvents = pm_sse_run(&parser, &payloads, &acc);
+    if !r.ok { return r; };
+    let fin: PmResEvents = pm_finish_events(&parser);
+    if !fin.ok { return fin; };
+    pm_copy_events(&acc, &fin.events);
+    return pm_res_events_ok(acc);
+}
