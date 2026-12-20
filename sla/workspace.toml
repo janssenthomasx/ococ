@@ -239,4 +239,8 @@ members = [
     "provider_compact",
     "agent",
     "tui",
+    "mini",
+    "tui_screens",
+    "provider_anthropic",
+    "provider_google_inter",
 ]
