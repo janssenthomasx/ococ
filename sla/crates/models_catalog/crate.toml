@@ -1,0 +1,4 @@
+name = "models_catalog"
+deps = ["str_util", "json", "float_bits_util", "generation", "provider_packages", "aisdk_native", "variant", "env_util", "model_ref", "provider_env", "config"]
+entry = "src/models_catalog.sla"
+oracle = "lib/models_catalog.ml"

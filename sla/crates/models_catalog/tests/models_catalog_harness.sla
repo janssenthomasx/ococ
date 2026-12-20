@@ -1,0 +1,1353 @@
+// models_catalog differential harness: mirrors
+// models_catalog_oracle.ml case for case.
+
+@import "../src/models_catalog.sla"
+
+fn h_lit(s: string) -> Str { return str_from_string(s); }
+
+fn h_case(id: string) {
+    str_println(str_cat(h_lit("== "), h_lit(id)));
+}
+
+fn h_pf(bits: u64) -> Str { return mc_bits_hex(bits); }
+
+fn h_pj(j: &JsonT) -> Str { return mc_json_to_string(j); }
+
+fn h_pjo(j: &Option<JsonT>) -> Str {
+    return match j { Some(v) => { mc_json_to_string(&v) }, None => { h_lit("none") } };
+}
+
+fn h_pso(s: &Option<Str>) -> Str {
+    return match s { Some(v) => { v }, None => { h_lit("none") } };
+}
+
+fn h_pbo(b: &Option<bool>) -> Str {
+    return match b { Some(v) => { if v { h_lit("true") } else { h_lit("false") } }, None => { h_lit("none") } };
+}
+
+fn h_pio(i: &Option<i64>) -> Str {
+    return match i { Some(v) => { mc_i64_str(v) }, None => { h_lit("none") } };
+}
+
+fn h_bool(b: bool) -> Str { if b { return h_lit("true"); }; return h_lit("false"); }
+
+fn h_pcat(cat: &McCatalog) -> Str { return mc_json_text(mc_catalog_to_json(cat)); }
+
+fn h_pmodels(models: &Vec<McModel>) -> Str {
+    let out: Str = h_lit("");
+    let i: i64 = 0;
+    while i < len(models) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, models[i].provider_id);
+        out = str_cat(out, h_lit("/"));
+        out = str_cat(out, models[i].id);
+        out = str_cat(out, h_lit("@"));
+        out = str_cat(out, h_pf(models[i].released_bits));
+        out = str_cat(out, h_lit(":"));
+        out = str_cat(out, h_bool(models[i].enabled));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_pcost(c: &McCost) -> Str {
+    let out: Str = h_pio(&c.tier_size);
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, h_pf(c.input_bits));
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, h_pf(c.output_bits));
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, h_pf(c.cache_read_bits));
+    out = str_cat(out, h_lit("|"));
+    out = str_cat(out, h_pf(c.cache_write_bits));
+    return out;
+}
+
+fn h_pcosts(cs: &Vec<McCost>) -> Str {
+    let out: Str = h_lit("");
+    let i: i64 = 0;
+    while i < len(cs) {
+        if i > 0 { out = str_cat(out, h_lit(";")); };
+        out = str_cat(out, h_pcost(&cs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_ppromo(p: &Option<McPromotion>) -> Str {
+    return match p {
+        Some(v) => { str_cat(str_cat(h_pf(v.factor_bits), h_lit("@")), v.until) },
+        None => { h_lit("none") }
+    };
+}
+
+fn h_pdc(d: &McDateCost) -> Str { return mc_json_text(mc_date_cost_to_json(d)); }
+
+fn h_pdcs(ds: &Vec<McDateCost>) -> Str {
+    let out: Str = h_lit("");
+    let i: i64 = 0;
+    while i < len(ds) {
+        if i > 0 { out = str_cat(out, h_lit(";")); };
+        out = str_cat(out, h_pdc(&ds[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_parse(s: Str) -> JsonT {
+    let parsed: McJsonParse = mc_json_parse(s);
+    if parsed.ok { return parsed.value; };
+    return JsonT::JNull;
+}
+
+fn h_parse_lit(s: string) -> JsonT { return h_parse(h_lit(s)); }
+
+fn h_today() -> Str { return h_lit("2026-06-15"); }
+
+fn h_cost_json() -> Str {
+    return h_lit("{\"text\":{\"input\":{\"price\":0.000003,\"cache\":{\"read\":0.0000003,\"write\":0.00000375},\"overrides\":[{\"when\":{\"context\":{\"gt\":200000}},\"price\":0.000006,\"cache\":{\"read\":0.0000006}}]},\"output\":{\"price\":0.000015,\"overrides\":[{\"when\":{\"context\":{\"gte\":200000}},\"price\":0.00003}]}}}");
+}
+
+fn h_source_model(id: Str, api: Str, status: Str, extra: Str) -> Str {
+    let out: Str = h_lit("{\"id\":\"");
+    out = str_cat(out, id);
+    out = str_cat(out, h_lit("\",\"type\":\"chat\",\"name\":\"Model "));
+    out = str_cat(out, id);
+    out = str_cat(out, h_lit("\",\"release_date\":\"2025-03-04\",\"modalities\":{\"input\":[\"text/plain\",\"image/png\",\"application/pdf\"],\"output\":[\"text/plain\"]},\"capabilities\":{\"tools\":{\"supported\":true,\"async\":true},\"reasoning\":{\"supported\":true,\"toggle\":true,\"effort\":[\"low\",\"medium\",\"high\"],\"budget\":{\"min\":1024,\"max\":8192}},\"temperature\":true},\"api\":"));
+    out = str_cat(out, api);
+    out = str_cat(out, h_lit(",\"family\":\"fam-"));
+    out = str_cat(out, id);
+    out = str_cat(out, h_lit("\",\"status\":\""));
+    out = str_cat(out, status);
+    out = str_cat(out, h_lit("\",\"limit\":{\"context\":200000,\"input\":180000,\"output\":64000},\"cost\":"));
+    out = str_cat(out, h_cost_json());
+    out = str_cat(out, extra);
+    out = str_cat(out, h_lit("}"));
+    return out;
+}
+
+fn h_api_chat() -> Str {
+    return h_lit("{\"chat-completions\":{\"base_url\":\"https://api.example.com/v1\",\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai-compatible\"},\"capabilities\":{\"effort_updates\":true,\"system_updates\":true,\"tools\":{\"freeform\":[\"text\",\"bogus\",\"lark\"]}},\"compatibility\":{\"reasoning_field\":\"reasoning_content\",\"max_tokens_field\":\"max_completion_tokens\",\"media_input\":\"assets\"}}}");
+}
+
+fn h_catalog_json() -> Str {
+    let out: Str = h_lit("{\"prov-a\":{\"id\":\"prov-a\",\"name\":\"Provider A\",\"env\":[\"PROV_A_KEY\"],\"models\":{\"m1\":");
+    out = str_cat(out, h_source_model(h_lit("m1"), h_api_chat(), h_lit("beta"), h_lit("")));
+    out = str_cat(out, h_lit(",\"m2\":"));
+    out = str_cat(out, h_source_model(h_lit("m2"), h_lit("{\"responses\":{\"sdk\":{\"aisdk\":\"@ai-sdk/openai\"}},\"chat-completions\":{\"sdk\":{\"aisdk\":\"aisdk:@ai-sdk/anthropic\"}}}"), h_lit("beta"), h_lit(",\"recommended_api\":\"chat-completions\"")));
+    out = str_cat(out, h_lit("}},\"prov-b\":{\"id\":\"prov-b\",\"name\":\"Provider B\",\"env\":[],\"models\":{\"m3\":"));
+    out = str_cat(out, h_source_model(h_lit("m3"), h_lit("{\"chat-completions\":{\"sdk\":{\"aisdk\":\"@ai-sdk/google\"}}}"), h_lit("beta"), h_lit("")));
+    out = str_cat(out, h_lit("}},\"openai-codex\":{\"id\":\"openai-codex\",\"name\":\"Codex\",\"env\":[],\"models\":{\"m9\":"));
+    out = str_cat(out, h_source_model(h_lit("m9"), h_api_chat(), h_lit("beta"), h_lit("")));
+    out = str_cat(out, h_lit("}}}"));
+    return out;
+}
+
+fn h_join_strs(values: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = h_lit("");
+    let i: i64 = 0;
+    while i < len(values) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_join_headers(headers: &Vec<McHeader>) -> Str {
+    let out: Str = h_lit("");
+    let i: i64 = 0;
+    while i < len(headers) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, headers[i].key);
+        out = str_cat(out, h_lit("="));
+        out = str_cat(out, headers[i].value);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_opt_join(values: &Option<Vec<Str>>) -> Str {
+    return match values { Some(v) => { h_join_strs(&v, h_lit(",")) }, None => { h_lit("none") } };
+}
+
+fn h_case_constants() {
+    h_case("constants");
+    str_println(mc_default_source());
+    let types: Vec<Str> = mc_model_types();
+    str_println(h_join_strs(&types, h_lit(",")));
+    str_println(mc_catalog_path());
+    str_println(mc_i64_str(mc_cache_ttl_ms()));
+    str_println(mc_cache_key(mc_default_source()));
+    str_println(mc_cache_key(h_lit("https://example.com/x")));
+    str_println(mc_cache_meta_key(h_lit("https://example.com/x")));
+    let free: Vec<Str> = mc_preferred_free();
+    str_println(h_join_strs(&free, h_lit(",")));
+    let pkeys: Vec<Str> = mc_provider_settings_keys();
+    str_println(h_join_strs(&pkeys, h_lit(",")));
+    let mkeys: Vec<Str> = mc_model_settings_keys();
+    str_println(h_join_strs(&mkeys, h_lit(",")));
+}
+
+fn h_case_empty() {
+    h_case("empty");
+    let cat: McCatalog = mc_cat_new();
+    let p: McProvider = mc_empty_provider(h_lit("p1"));
+    str_println(mc_json_text(mc_provider_to_json(&cat, &p)));
+    let m: McModel = mc_empty_model(&cat, h_lit("p1"), h_lit("m1"));
+    str_println(mc_json_text(mc_model_to_json(&cat, &m)));
+    let audio: Vec<Str> = Vec::new();
+    audio.push(h_lit("audio"));
+    let m2: McModel = mc_model_clone(&m);
+    m2.input = mc_cat_push_strs(&cat, audio);
+    str_println(str_cat(str_cat(h_bool(mc_supports_text(&cat, &m)), h_lit(" ")), h_bool(mc_supports_text(&cat, &m2))));
+}
+
+fn h_case_json_helpers() {
+    h_case("json-helpers");
+    let j: JsonT = h_parse_lit("{\"a\":\"x\",\"b\":2,\"c\":[1,\"s\"],\"d\":[\"a\",\"b\"],\"e\":true}");
+    let tmp1: Option<Vec<Str>> = mc_field_string_list(h_lit("d"), &j);
+    str_println(h_opt_join(&tmp1));
+    let tmp2: Option<Vec<Str>> = mc_field_string_list(h_lit("c"), &j);
+    str_println(h_opt_join(&tmp2));
+    let tmp3: Option<Vec<Str>> = mc_field_string_list(h_lit("a"), &j);
+    str_println(h_opt_join(&tmp3));
+    let h: JsonT = h_parse_lit("{\"X-A\":\"1\",\"X-B\":2,\"x-c\":\"3\"}");
+    let headers: Option<Vec<McHeader>> = mc_headers_of_json(&h);
+    str_println(match headers { Some(hs) => { h_join_headers(&hs) }, None => { h_lit("none") } });
+    let empty_arr: JsonT = h_parse_lit("[]");
+    str_println(match mc_headers_of_json(&empty_arr) { Some(_) => { h_lit("some") }, None => { h_lit("none") } });
+    h_print_json_numbers();
+    let base: JsonT = h_parse_lit("{\"a\":{\"x\":1,\"y\":2},\"b\":1}");
+    let over: JsonT = h_parse_lit("{\"a\":{\"y\":3,\"z\":4},\"c\":5}");
+    str_println(mc_json_text(mc_merge_json(json_t_clone(&base), json_t_clone(&over))));
+    let seven: JsonT = h_parse_lit("7");
+    str_println(mc_json_text(mc_merge_json(json_t_clone(&base), seven)));
+    let tmp4: Option<JsonT> = mc_merge_overlay(None, Some(json_t_clone(&base)));
+    str_println(h_pjo(&tmp4));
+    let tmp5: Option<JsonT> = mc_merge_overlay(Some(json_t_clone(&base)), None);
+    str_println(h_pjo(&tmp5));
+    let tmp6: Option<JsonT> = mc_merge_overlay(None, None);
+    str_println(h_pjo(&tmp6));
+    let settings: JsonT = h_parse_lit("{\"apiKey\":\"k\",\"z\":1}");
+    let compat: JsonT = h_parse_lit("{\"supportsPromptCacheKey\":true,\"reasoningField\":\"rf\",\"maxTokensField\":\"mt\",\"mediaInput\":\"root\",\"other\":1}");
+    let with_pcc: Option<JsonT> = mc_with_prompt_cache_compatibility(Some(settings), Some(compat));
+    str_println(h_pjo(&with_pcc));
+    let tmp7: Option<bool> = mc_prompt_cache_compatibility(&with_pcc);
+    str_println(h_pbo(&tmp7));
+    let tmp8: Option<JsonT> = mc_without_prompt_cache_compatibility(h_clone_opt_json(&with_pcc));
+    str_println(h_pjo(&tmp8));
+    let tmp9: Option<JsonT> = mc_order_settings(h_clone_opt_json(&with_pcc));
+    str_println(h_pjo(&tmp9));
+    let tmp10: Option<JsonT> = mc_without_prompt_cache_compatibility(Some(h_parse_lit("{\"supportsPromptCacheKey\":false}")));
+    str_println(h_pjo(&tmp10));
+    let tmp11: Option<JsonT> = mc_without_prompt_cache_compatibility(Some(h_parse_lit("[]")));
+    str_println(h_pjo(&tmp11));
+    let ha: Vec<McHeader> = Vec::new();
+    ha.push(McHeader { key: h_lit("X-A"), value: h_lit("1") });
+    ha.push(McHeader { key: h_lit("b"), value: h_lit("2") });
+    let hb: Vec<McHeader> = Vec::new();
+    hb.push(McHeader { key: h_lit("x-a"), value: h_lit("9") });
+    hb.push(McHeader { key: h_lit("C"), value: h_lit("3") });
+    hb.push(McHeader { key: h_lit("B"), value: h_lit("8") });
+    let merged: Option<Vec<McHeader>> = mc_merge_headers(Some(mc_headers_clone(&ha)), Some(mc_headers_clone(&hb)));
+    str_println(match merged { Some(hs) => { h_join_headers(&hs) }, None => { h_lit("none") } });
+    let m1: Option<Vec<McHeader>> = mc_merge_headers(None, Some(mc_headers_clone(&hb)));
+    let m2: Option<Vec<McHeader>> = mc_merge_headers(Some(mc_headers_clone(&ha)), None);
+    str_println(str_cat(str_cat(h_bool(h_headers_equal(&m1, &hb)), h_lit(" ")), h_bool(h_headers_equal(&m2, &ha))));
+}
+
+fn h_headers_equal(a: &Option<Vec<McHeader>>, b: &Vec<McHeader>) -> bool {
+    return match a {
+        Some(v) => {
+            if len(v) != len(b) { return false; };
+            let i: i64 = 0;
+            while i < len(v) {
+                if !str_equal(v[i].key, b[i].key) || !str_equal(v[i].value, b[i].value) { return false; };
+                i = i + 1;
+            }
+            true
+        },
+        None => { false }
+    };
+}
+
+fn h_clone_opt_json(v: &Option<JsonT>) -> Option<JsonT> {
+    return match v { Some(x) => { Some(json_t_clone(&x)) }, None => { None } };
+}
+
+fn h_print_json_number(f: f64) {
+    str_println(mc_json_text(mc_json_number(f64_to_bits(f))));
+}
+
+fn h_print_json_numbers() {
+    h_print_json_number(0.0);
+    h_print_json_number(1.0);
+    h_print_json_number(-2.5);
+    h_print_json_number(0.000003);
+    h_print_json_number(1000000000000000.0);
+    h_print_json_number(9007199254740992.0);
+    h_print_json_number(123456789.123456789);
+    h_print_json_number(0.0000001);
+    h_print_json_number(3.14159265358979);
+}
+
+fn h_case_modality_released() {
+    h_case("modality-released");
+    let mods: Vec<Str> = Vec::new();
+    mods.push(h_lit("application/pdf"));
+    mods.push(h_lit("text/plain"));
+    mods.push(h_lit("image/png"));
+    mods.push(h_lit("audio/mp3"));
+    mods.push(h_lit("video/mp4"));
+    mods.push(h_lit("font/woff"));
+    mods.push(h_lit("text"));
+    mods.push(h_lit(""));
+    let i: i64 = 0;
+    while i < len(mods) { str_println(mc_modality(mods[i])); i = i + 1; };
+    let values: Vec<Str> = Vec::new();
+    values.push(h_lit("text/plain"));
+    values.push(h_lit("text/html"));
+    values.push(h_lit("image/png"));
+    values.push(h_lit("text/plain"));
+    let deduped: Vec<Str> = mc_modalities(&values);
+    str_println(h_join_strs(&deduped, h_lit(",")));
+    let dates: Vec<Str> = Vec::new();
+    dates.push(h_lit("2025-03-04"));
+    dates.push(h_lit("1970-01-01"));
+    dates.push(h_lit("1969-12-31"));
+    dates.push(h_lit("2024-02-29"));
+    dates.push(h_lit("2025-13-01"));
+    dates.push(h_lit("bad"));
+    dates.push(h_lit("2025-3-4"));
+    dates.push(h_lit("2025/03/04"));
+    dates.push(h_lit("0001-01-01"));
+    let j: i64 = 0;
+    while j < len(dates) { str_println(h_pf(mc_released_ms_bits(dates[j]))); j = j + 1; };
+    str_println(mc_utc_day_of_ms(f64_to_bits(0.0)));
+    str_println(mc_utc_day_of_ms(f64_to_bits(1741000000000.0)));
+    str_println(mc_utc_day_of_ms(f64_to_bits(-86400000.0)));
+    let nexts: Vec<Str> = Vec::new();
+    nexts.push(h_lit("2026-06-15"));
+    nexts.push(h_lit("1970-01-01"));
+    nexts.push(h_lit("bad"));
+    nexts.push(h_lit("2026-12-31"));
+    nexts.push(h_lit("2024-02-28"));
+    let k: i64 = 0;
+    while k < len(nexts) { let tmp12: Option<Str> = mc_next_day(nexts[k]); str_println(h_pso(&tmp12)); k = k + 1; };
+    let range: McDateRange = McDateRange { lt: Some(h_lit("2026-07-01")), lte: None, gt: Some(h_lit("2026-06-01")), gte: None };
+    let days: Vec<Str> = Vec::new();
+    days.push(h_lit("2026-06-15"));
+    days.push(h_lit("2026-07-01"));
+    days.push(h_lit("2026-06-01"));
+    days.push(h_lit("2026-05-31"));
+    let d: i64 = 0;
+    while d < len(days) { str_println(h_bool(mc_matches_date(&range, days[d]))); d = d + 1; };
+    str_println(mc_json_text(mc_date_range_to_json(&range)));
+    let tmp13: JsonT = h_parse_lit("{\"lt\":\"2026-07-01\",\"gte\":\"2026-06-01\"}");
+    let parsed_range: Option<McDateRange> = mc_date_range_of_json(&tmp13);
+    str_println(match parsed_range { Some(r) => { mc_json_text(mc_date_range_to_json(&r)) }, None => { h_lit("none") } });
+    let tmp14: JsonT = h_parse_lit("{\"lt\":3}");
+    let tmp15: JsonT = h_parse_lit("[]");
+    let tmp16: JsonT = h_parse_lit("{}");
+    str_println(str_cat(str_cat(str_cat(h_bool(h_is_none_range(&tmp14)), h_lit(" ")), str_cat(h_bool(h_is_none_range(&tmp15)), h_lit(" "))), h_bool(!h_is_none_range(&tmp16))));
+}
+
+fn h_is_none_range(v: &JsonT) -> bool {
+    return match mc_date_range_of_json(v) { None => { true }, Some(_) => { false } };
+}
+
+fn h_case_cost() {
+    h_case("cost");
+    let cost_opt: Option<JsonT> = Some(h_parse(h_cost_json()));
+    let base_costs: Vec<McCost> = mc_decode_cost(&cost_opt);
+    str_println(h_pcosts(&base_costs));
+    let none_cost: Option<JsonT> = None;
+    let tmp17: Vec<McCost> = mc_decode_cost(&none_cost);
+    str_println(h_pcosts(&tmp17));
+    let tmp1001: Option<JsonT> = Some(h_parse_lit("{\"text\":{\"input\":{\"price\":1,\"unit\":\"image\"},\"output\":{\"price\":2}}}"));
+    let tmp18: Vec<McCost> = mc_decode_cost(&tmp1001);
+    str_println(h_pcosts(&tmp18));
+    let tmp1002: Option<JsonT> = Some(h_parse_lit("{\"text\":{\"input\":{\"price\":1,\"cache\":{\"write\":{\"5m\":0.5,\"1h\":0.9}}},\"output\":{\"price\":2}}}"));
+    let tmp19: Vec<McCost> = mc_decode_cost(&tmp1002);
+    str_println(h_pcosts(&tmp19));
+    let tmp1003: Option<JsonT> = Some(h_parse_lit("{\"text\":{\"input\":{\"price\":1,\"cache\":{\"explicit\":{\"write\":0.7}}},\"output\":{\"price\":2}}}"));
+    let tmp20: Vec<McCost> = mc_decode_cost(&tmp1003);
+    str_println(h_pcosts(&tmp20));
+    let tmp1004: Option<JsonT> = Some(h_parse_lit("{\"text\":{\"input\":{\"cache\":{}},\"output\":{\"price\":2}}}"));
+    let tmp21: Vec<McCost> = mc_decode_cost(&tmp1004);
+    str_println(h_pcosts(&tmp21));
+    let path1: Vec<Str> = Vec::new();
+    path1.push(h_lit("text"));
+    let tmp22: JsonT = h_parse_lit("0.5");
+    str_println(h_pf(f64_to_bits(mc_factor_at(&tmp22, &path1, 0))));
+    let path2: Vec<Str> = Vec::new();
+    path2.push(h_lit("text"));
+    path2.push(h_lit("input"));
+    path2.push(h_lit("price"));
+    let tmp23: JsonT = h_parse_lit("{\"text\":{\"input\":{\"price\":0.25}}}");
+    str_println(h_pf(f64_to_bits(mc_factor_at(&tmp23, &path2, 0))));
+    let path3: Vec<Str> = Vec::new();
+    path3.push(h_lit("text"));
+    path3.push(h_lit("output"));
+    path3.push(h_lit("price"));
+    let tmp24: JsonT = h_parse_lit("{\"text\":{\"input\":{\"price\":0.25}}}");
+    str_println(h_pf(f64_to_bits(mc_factor_at(&tmp24, &path3, 0))));
+    let path4: Vec<Str> = Vec::new();
+    let tmp25: JsonT = h_parse_lit("{\"5m\":0.5,\"1h\":0.9}");
+    str_println(h_pf(f64_to_bits(mc_factor_at(&tmp25, &path4, 0))));
+    let path5: Vec<Str> = Vec::new();
+    path5.push(h_lit("a"));
+    let tmp26: JsonT = h_parse_lit("\"x\"");
+    str_println(h_pf(f64_to_bits(mc_factor_at(&tmp26, &path5, 0))));
+    let factors: Vec<Str> = Vec::new();
+    factors.push(h_lit("0.5"));
+    factors.push(h_lit("{\"a\":0.5,\"b\":{\"c\":2}}"));
+    factors.push(h_lit("{\"a\":\"x\"}"));
+    factors.push(h_lit("[]"));
+    factors.push(h_lit("{}"));
+    let i: i64 = 0;
+    while i < len(factors) { let tmp27: JsonT = h_parse(factors[i]); str_println(h_bool(mc_valid_factor(&tmp27))); i = i + 1; };
+    let tmp28: JsonT = h_parse_lit("0.5");
+    let tmp29: Vec<McCost> = mc_scale_mode_cost(&base_costs, &tmp28);
+    str_println(h_pcosts(&tmp29));
+    let tmp30: JsonT = h_parse_lit("{\"text\":{\"input\":{\"price\":0.333333333333}}}");
+    let tmp31: Vec<McCost> = mc_scale_mode_cost(&base_costs, &tmp30);
+    str_println(h_pcosts(&tmp31));
+    let empty_costs: Vec<McCost> = Vec::new();
+    let tmp32: JsonT = h_parse_lit("0.5");
+    let tmp33: Vec<McCost> = mc_scale_mode_cost(&empty_costs, &tmp32);
+    str_println(h_pcosts(&tmp33));
+}
+
+fn h_dated_cost() -> JsonT {
+    return h_parse_lit("{\"text\":{\"input\":{\"price\":0.000004},\"output\":{\"price\":0.00002}},\"multipliers\":[{\"when\":{\"date\":{\"lt\":\"2026-07-01\"}},\"factor\":0.5},{\"when\":{\"date\":{\"gte\":\"2026-08-01\",\"lt\":\"2026-09-01\"}},\"factor\":0.25},{\"when\":{\"service_tier\":{\"equals\":\"priority\"}},\"factor\":2}]}");
+}
+
+fn h_case_promotions() {
+    h_case("promotions");
+    let none_cost: Option<JsonT> = None;
+    let dated_cost: JsonT = h_dated_cost();
+    let dated_opt: Option<JsonT> = Some(json_t_clone(&dated_cost));
+    let dated_base: Vec<McCost> = mc_decode_cost(&dated_opt);
+    let promo: McBasePromo = mc_base_promotion(false, h_today(), h_lit("p"), h_lit("m"), &dated_opt, &dated_base);
+    str_println(h_ppromo(&promo.promotion));
+    str_println(match promo.date_cost { Some(d) => { h_pdc(&d) }, None => { h_lit("none") } });
+    let promo2: McBasePromo = mc_base_promotion(true, h_today(), h_lit("p"), h_lit("m"), &dated_opt, &dated_base);
+    str_println(h_ppromo(&promo2.promotion));
+    str_println(match promo2.date_cost { Some(d) => { h_pdc(&d) }, None => { h_lit("none") } });
+    let promo3: McBasePromo = mc_base_promotion(false, h_lit("2026-08-15"), h_lit("p"), h_lit("m"), &dated_opt, &dated_base);
+    str_println(h_ppromo(&promo3.promotion));
+    let promo4: McBasePromo = mc_base_promotion(false, h_today(), h_lit("p"), h_lit("m"), &none_cost, &dated_base);
+    str_println(str_cat(str_cat(h_ppromo(&promo4.promotion), h_lit(" ")), match promo4.date_cost { Some(d) => { h_pdc(&d) }, None => { h_lit("none") } }));
+    let cases_in: Vec<McDateCase> = Vec::new();
+    let tmp34: JsonT = h_parse_lit("0.5");
+    cases_in.push(McDateCase { date: Some(McDateRange { lt: Some(h_lit("2026-07-01")), lte: None, gt: None, gte: None }), case_cost: mc_scale_mode_cost(&dated_base, &tmp34), case_promotion: None });
+    let tmp35: JsonT = h_parse_lit("0.5");
+    cases_in.push(McDateCase { date: Some(McDateRange { lt: None, lte: Some(h_lit("2026-06-30")), gt: None, gte: None }), case_cost: mc_scale_mode_cost(&dated_base, &tmp35), case_promotion: None });
+    cases_in.push(McDateCase { date: None, case_cost: mc_costs_clone(&dated_base), case_promotion: None });
+    let cases: Vec<McDateCase> = mc_with_promotions(&cases_in);
+    let i: i64 = 0;
+    while i < len(cases) { str_println(h_ppromo(&cases[i].case_promotion)); i = i + 1; };
+    let mult_cost: Option<JsonT> = Some(h_parse_lit("{\"multipliers\":[{\"when\":{},\"factor\":0.5},{\"when\":{},\"factor\":\"x\"},{\"factor\":0.5},{\"when\":[],\"factor\":0.5}]}"));
+    let whens: Vec<Vec<JsonTField>> = Vec::new();
+    let factors: Vec<JsonT> = Vec::new();
+    mc_multipliers_of_cost(&mult_cost, &whens, &factors);
+    str_println(mc_i64_str(len(whens)));
+}
+
+fn h_tier_cost() -> JsonT {
+    return h_parse_lit("{\"text\":{\"input\":{\"price\":1,\"cache\":{\"read\":0.1,\"write\":0.2},\"overrides\":[{\"when\":{\"service_tier\":{\"equals\":\"priority\"}},\"price\":2,\"cache\":{\"read\":0.3}},{\"when\":{\"context\":{\"gt\":100},\"service_tier\":{\"equals\":\"priority\"}},\"price\":3}]},\"output\":{\"price\":10,\"overrides\":[{\"when\":{\"service_tier\":{\"equals\":\"priority\"}},\"price\":20},{\"when\":{\"context\":{\"gte\":100},\"service_tier\":{\"equals\":\"priority\"}},\"price\":30}]}}}");
+}
+
+fn h_case_tier_mode() {
+    h_case("tier-mode");
+    let none_cost: Option<JsonT> = None;
+    let tier_cost: JsonT = h_tier_cost();
+    let tier_opt: Option<JsonT> = Some(json_t_clone(&tier_cost));
+    let tier_base: Vec<McCost> = mc_decode_cost(&tier_opt);
+    str_println(h_pcosts(&tier_base));
+    let i: i64 = 0;
+    while i < len(tier_base) { let tmp36: McCost = mc_tier_prices(&tier_opt, mc_cost_clone(&tier_base[i]), h_lit("priority")); str_println(h_pcost(&tmp36)); i = i + 1; };
+    let j: i64 = 0;
+    while j < len(tier_base) { let tmp37: McCost = mc_tier_prices(&tier_opt, mc_cost_clone(&tier_base[j]), h_lit("flex")); str_println(h_pcost(&tmp37)); j = j + 1; };
+    let tmp38: McCost = mc_tier_prices(&none_cost, mc_cost_clone(&tier_base[0]), h_lit("priority"));
+    str_println(h_pcost(&tmp38));
+    let mode1: McModeCost = mc_mode_cost(false, h_today(), h_lit("p"), h_lit("m"), &tier_opt, &tier_base, h_lit("priority"), None, &none_cost);
+    str_println(h_pcosts(&mode1.costs));
+    str_println(str_cat(str_cat(h_ppromo(&mode1.promotion), h_lit(" ")), match mode1.date_cost { Some(d) => { h_pdc(&d) }, None => { h_lit("none") } }));
+    let mode_cost_json: Option<JsonT> = Some(h_parse(h_cost_json()));
+    let mode2: McModeCost = mc_mode_cost(false, h_today(), h_lit("p"), h_lit("m"), &tier_opt, &tier_base, h_lit("x"), Some(h_lit("priority")), &mode_cost_json);
+    str_println(h_pcosts(&mode2.costs));
+    let dated_tier: JsonT = h_parse_lit("{\"text\":{\"input\":{\"price\":1},\"output\":{\"price\":10}},\"multipliers\":[{\"when\":{\"service_tier\":{\"equals\":\"priority\"},\"date\":{\"lt\":\"2026-07-01\"}},\"factor\":0.5},{\"when\":{\"service_tier\":{\"equals\":\"priority\"}},\"factor\":2}]}");
+    let dated_tier_opt: Option<JsonT> = Some(json_t_clone(&dated_tier));
+    let dt_base: Vec<McCost> = mc_decode_cost(&dated_tier_opt);
+    let mc1: McModeCost = mc_mode_cost(false, h_today(), h_lit("p"), h_lit("m"), &dated_tier_opt, &dt_base, h_lit("priority"), None, &none_cost);
+    str_println(h_pcosts(&mc1.costs));
+    str_println(str_cat(str_cat(h_ppromo(&mc1.promotion), h_lit(" ")), match mc1.date_cost { Some(d) => { h_pdc(&d) }, None => { h_lit("none") } }));
+    let mc2: McModeCost = mc_mode_cost(true, h_today(), h_lit("p"), h_lit("m"), &dated_tier_opt, &dt_base, h_lit("priority"), None, &none_cost);
+    str_println(h_pcosts(&mc2.costs));
+    str_println(str_cat(str_cat(h_ppromo(&mc2.promotion), h_lit(" ")), match mc2.date_cost { Some(d) => { h_pdc(&d) }, None => { h_lit("none") } }));
+    let empty_base: Vec<McCost> = Vec::new();
+    let mc3: McModeCost = mc_mode_cost(false, h_today(), h_lit("p"), h_lit("m"), &dated_tier_opt, &empty_base, h_lit("priority"), None, &none_cost);
+    str_println(h_pcosts(&mc3.costs));
+}
+
+fn h_case_bundled() {
+    h_case("bundled");
+    h_print_bundled(h_lit("anthropic"), h_lit("claude-opus-5"));
+    h_print_bundled(h_lit("anthropic"), h_lit("claude-other"));
+    h_print_bundled(h_lit("openai"), h_lit("gpt-6-sol"));
+    h_print_bundled(h_lit("opencode"), h_lit("kimi-k3"));
+    h_print_bundled(h_lit("opencode"), h_lit("gemini-4-neon"));
+    h_print_bundled(h_lit("opencode"), h_lit("claude-opus-5"));
+    h_print_bundled(h_lit("other"), h_lit("gpt-6-sol"));
+}
+
+fn h_print_bundled(provider_id: Str, model_id: Str) {
+    let updates: Vec<Str> = mc_bundled_tool_updates(provider_id, model_id);
+    str_println(h_join_strs(&updates, h_lit(",")));
+}
+
+fn h_case_decode() {
+    h_case("decode");
+    let tmp39: JsonT = h_parse(h_catalog_json());
+    let catalog: McCatalog = mc_decode_catalog(h_today(), &tmp39);
+    str_println(h_pcat(&catalog));
+    let tmp40: JsonT = h_parse(h_catalog_json());
+    let compiled: McCompileResult = mc_decode_catalog_for_compile(h_today(), &tmp40);
+    str_println(h_pcat(&compiled.catalog));
+    str_println(h_pdcs(&compiled.date_costs));
+    let tmp41: JsonT = h_parse_lit("[]");
+    let tmp42: McCatalog = mc_decode_catalog(h_today(), &tmp41);
+    str_println(h_pcat(&tmp42));
+    let tmp43: JsonT = h_parse_lit("{\"x\":{\"id\":\"x\"}}");
+    let tmp44: McCatalog = mc_decode_catalog(h_today(), &tmp43);
+    str_println(h_pcat(&tmp44));
+    h_decode_solo();
+    h_decode_bogus();
+    h_route_cases();
+    let tmp45: JsonT = h_parse_lit("{\"npm\":\"x\"}");
+    let tmp46: JsonT = h_parse_lit("{}");
+    str_println(str_cat(str_cat(h_bool(mc_is_v1_provider(&tmp45)), h_lit(" ")), h_bool(mc_is_v1_provider(&tmp46))));
+}
+
+fn h_decode_solo() {
+    let cat: McCatalog = mc_cat_new();
+    let models: Vec<McModel> = Vec::new();
+    let routes: Vec<McRoute> = Vec::new();
+    let dcs: Vec<McDateCost> = Vec::new();
+    let value: JsonT = h_parse(h_source_model(h_lit("solo"), h_api_chat(), h_lit("beta"), h_lit("")));
+    mc_decode_source_model(&cat, false, h_today(), h_lit("p"), &value, &models, &routes, &dcs);
+    if len(models) == 0 { str_println(h_lit("none")); return; };
+    str_println(h_pso(&routes[0].package));
+    str_println(h_pso(&routes[0].base_url));
+    str_println(mc_json_text(mc_model_to_json(&cat, &models[0])));
+    if len(dcs) == 0 { str_println(h_lit("none")); } else { str_println(h_pdc(&dcs[0])); };
+}
+
+fn h_decode_bogus() {
+    let cat: McCatalog = mc_cat_new();
+    let models: Vec<McModel> = Vec::new();
+    let routes: Vec<McRoute> = Vec::new();
+    let dcs: Vec<McDateCost> = Vec::new();
+    let value: JsonT = h_parse_lit("{\"id\":\"x\",\"type\":\"bogus\",\"name\":\"X\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[],\"output\":[]},\"capabilities\":{\"tools\":{\"supported\":true},\"reasoning\":{}},\"api\":{}}");
+    mc_decode_source_model(&cat, false, h_today(), h_lit("p"), &value, &models, &routes, &dcs);
+    if len(models) == 0 { str_println(h_lit("none")); } else { str_println(h_lit("some")); };
+}
+
+fn h_print_route(route: &Option<McRoute>) {
+    str_println(match route { Some(r) => { h_pso(&r.package) }, None => { h_lit("none") } });
+}
+
+fn h_route_cases() {
+    let tmp47: JsonT = h_parse_lit("{\"api\":{\"responses\":{\"sdk\":{\"aisdk\":\"@ai-sdk/google-vertex\"}},\"chat-completions\":{\"sdk\":{\"aisdk\":\"@ai-sdk/google\"}}}}");
+    let tmp48: Option<McRoute> = mc_decode_route(h_lit("google-vertex"), h_lit("m"), h_lit("chat"), Some(h_lit("responses")), &tmp47);
+    h_print_route(&tmp48);
+    let tmp49: JsonT = h_parse_lit("{\"api\":{\"live\":{\"base_url\":\"wss://x\"},\"other\":{}}}");
+    let realtime: Option<McRoute> = mc_decode_route(h_lit("p"), h_lit("m"), h_lit("realtime"), None, &tmp49);
+    str_println(match realtime { Some(r) => { str_cat(str_cat(h_pso(&r.package), h_lit(" ")), h_pso(&r.base_url)) }, None => { h_lit("none") } });
+    let tmp50: JsonT = h_parse_lit("{\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/speech\"}}}}");
+    let tmp51: Option<McRoute> = mc_decode_route(h_lit("p"), h_lit("m"), h_lit("speech"), None, &tmp50);
+    h_print_route(&tmp51);
+    let tmp52: JsonT = h_parse_lit("{\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/images\"}}}}");
+    let tmp53: Option<McRoute> = mc_decode_route(h_lit("p"), h_lit("m"), h_lit("image"), None, &tmp52);
+    h_print_route(&tmp53);
+    let tmp54: JsonT = h_parse_lit("{\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode-ai/ai/providers/openai-compatible\"}}}}");
+    let tmp55: Option<McRoute> = mc_decode_route(h_lit("p"), h_lit("m"), h_lit("chat"), None, &tmp54);
+    h_print_route(&tmp55);
+    let tmp56: JsonT = h_parse_lit("{\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/not-a-package\"}}}}");
+    let tmp57: Option<McRoute> = mc_decode_route(h_lit("p"), h_lit("m"), h_lit("chat"), None, &tmp56);
+    h_print_route(&tmp57);
+}
+
+fn h_v1_json() -> Str {
+    return h_lit("{\"id\":\"v1p\",\"name\":\"V1 Provider\",\"env\":[\"V1_KEY\"],\"npm\":\"@ai-sdk/openai\",\"api\":\"https://v1.example.com\",\"models\":{\"a\":{\"id\":\"a\",\"name\":\"A\",\"release_date\":\"2024-01-02\",\"tool_call\":false,\"reasoning\":true,\"temperature\":0.5,\"family\":\"fam\",\"status\":\"beta\",\"limit\":{\"context\":1000,\"output\":100},\"cost\":{\"input\":1,\"output\":2,\"cache_read\":0.1},\"provider\":{\"npm\":\"@ai-sdk/anthropic\",\"api\":\"https://a.example.com\"},\"modalities\":{\"input\":[\"text\",\"image\"],\"output\":[\"text\"]}},\"b\":{\"id\":\"b\",\"name\":\"B\",\"release_date\":\"2024-01-03\"},\"c\":{\"name\":\"no id\"}}}");
+}
+
+fn h_case_v1() {
+    h_case("v1");
+    let v1: JsonT = h_parse(h_v1_json());
+    let converted: Option<JsonT> = mc_convert_v1_provider(&v1);
+    str_println(h_pjo(&converted));
+    let wrapped: Str = str_cat(str_cat(h_lit("{\"v1p\":"), h_v1_json()), h_lit("}"));
+    let tmp58: JsonT = h_parse(wrapped);
+    let tmp59: McCatalog = mc_decode_catalog(h_today(), &tmp58);
+    str_println(h_pcat(&tmp59));
+    let tmp60: JsonT = h_parse_lit("{\"id\":\"x\"}");
+    let tmp61: Option<JsonT> = mc_convert_v1_provider(&tmp60);
+    str_println(h_pjo(&tmp61));
+}
+
+fn h_case_text() {
+    h_case("text");
+    let text: Str = h_lit("{\n// comment\n\"prov-a\": ");
+    text = str_cat(text, h_lit("{\"id\":\"prov-a\",\"name\":\"Provider A\",\"env\":[],\"models\":{\"m1\":"));
+    text = str_cat(text, h_source_model(h_lit("m1"), h_api_chat(), h_lit("beta"), h_lit("")));
+    text = str_cat(text, h_lit("}},\n\"bad\": 3,\n}"));
+    let decoded: McTextDecode = mc_decode_catalog_text_collect(false, h_today(), text);
+    if decoded.ok {
+        str_println(mc_i64_str(decoded.count));
+        str_println(h_pcat(&decoded.catalog));
+        str_println(h_pdcs(&decoded.date_costs));
+    } else {
+        str_println(str_cat(h_lit("error "), mc_json_error_string(text, decoded.err_msg, decoded.err_off)));
+    };
+    let decoded2: McTextDecode = mc_decode_catalog_text_collect(false, h_today(), h_lit("[]"));
+    if decoded2.ok {
+        str_println(str_cat(str_cat(mc_i64_str(decoded2.count), h_lit(" ")), h_pcat(&decoded2.catalog)));
+    } else {
+        str_println(str_cat(h_lit("error "), mc_json_error_string(h_lit("[]"), decoded2.err_msg, decoded2.err_off)));
+    };
+    h_print_text_result(h_lit("{\"a\": }"));
+    h_print_text_result(h_lit("not json"));
+    h_print_text_result(h_lit("{\"a\": {\"id\": \"a\", \"name\": \"A\", \"env\": [], \"models\": {}}}"));
+    str_println(str_cat(str_cat(str_cat(h_bool(h_scan_is_empty_object(h_lit("{}"))), h_lit(" ")), str_cat(h_bool(h_scan_is_empty_array(h_lit("[]"))), h_lit(" "))), h_bool(h_scan_is_none(h_lit("{")))));
+    let spans: Option<Vec<McSpan>> = mc_scan_spans(h_lit("{\"a\":1,\"b\":[2,3]}"));
+    str_println(match spans { Some(s) => { h_join_spans(&s) }, None => { h_lit("none") } });
+}
+
+fn h_print_text_result(text: Str) {
+    let result: McTextResult = mc_decode_catalog_text(h_today(), text);
+    if result.ok {
+        str_println(h_pcat(&result.catalog));
+    } else {
+        str_println(str_cat(h_lit("error "), mc_json_error_string(text, result.err_msg, result.err_off)));
+    };
+}
+
+fn h_scan_is_empty_object(text: Str) -> bool {
+    return match mc_scan_spans(text) { Some(s) => { len(s) == 0 }, None => { false } };
+}
+
+fn h_scan_is_empty_array(text: Str) -> bool {
+    return match mc_scan_spans_array(text) { Some(s) => { len(s) == 0 }, None => { false } };
+}
+
+fn h_scan_is_none(text: Str) -> bool {
+    return match mc_scan_spans(text) { None => { true }, Some(_) => { false } };
+}
+
+fn h_join_spans(spans: &Vec<McSpan>) -> Str {
+    let out: Str = h_lit("");
+    let i: i64 = 0;
+    while i < len(spans) {
+        if i > 0 { out = str_cat(out, h_lit(",")); };
+        out = str_cat(out, mc_i64_str(spans[i].start));
+        out = str_cat(out, h_lit("-"));
+        out = str_cat(out, mc_i64_str(spans[i].stop));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_case_prepare() {
+    h_case("prepare");
+    let text: Str = h_lit("{\"azure-cognitive-services\":{\"id\":\"azure-cognitive-services\",\"name\":\"Az\",\"env\":[],\"models\":{\"m1\":");
+    text = str_cat(text, h_source_model(h_lit("m1"), h_api_chat(), h_lit("beta"), h_lit("")));
+    text = str_cat(text, h_lit("}},\"amazon-bedrock\":{\"id\":\"amazon-bedrock\",\"name\":\"Bed\",\"env\":[],\"models\":{\"m1\":"));
+    text = str_cat(text, h_source_model(h_lit("anthropic.claude-opus-5"), h_api_chat(), h_lit("beta"), h_lit("")));
+    text = str_cat(text, h_lit(",\"m2\":"));
+    text = str_cat(text, h_source_model(h_lit("other"), h_api_chat(), h_lit("beta"), h_lit("")));
+    text = str_cat(text, h_lit("}},\"prov-a\":{\"id\":\"prov-a\",\"name\":\"Provider A\",\"env\":[],\"models\":{\"m1\":"));
+    text = str_cat(text, h_source_model(h_lit("dep"), h_api_chat(), h_lit("deprecated"), h_lit("")));
+    text = str_cat(text, h_lit(",\"m2\":"));
+    text = str_cat(text, h_source_model(h_lit("m2"), h_api_chat(), h_lit("beta"), h_lit("")));
+    text = str_cat(text, h_lit("}}}"));
+    let tmp62: JsonT = h_parse(text);
+    let catalog: McCatalog = mc_decode_catalog(h_today(), &tmp62);
+    let tmp63: McCatalog = mc_prepare(&catalog);
+    str_println(h_pcat(&tmp63));
+}
+
+fn h_catalog() -> McCatalog {
+    let tmp64: JsonT = h_parse(h_catalog_json());
+    return mc_decode_catalog(h_today(), &tmp64);
+}
+
+fn h_case_overlay() {
+    h_case("overlay");
+    let tmp65: JsonT = h_parse_lit("{\"input\":1,\"output\":2,\"cache\":{\"read\":0.1,\"write\":0.2},\"tier\":{\"size\":100}}");
+    let tmp66: Vec<McCost> = mc_overlay_cost(&tmp65);
+    str_println(h_pcosts(&tmp66));
+    let tmp67: JsonT = h_parse_lit("[{\"input\":1,\"output\":2},{\"input\":3},{\"output\":4}]");
+    let tmp68: Vec<McCost> = mc_overlay_cost(&tmp67);
+    str_println(h_pcosts(&tmp68));
+    let tmp69: JsonT = h_parse_lit("{\"output\":2}");
+    let tmp70: Vec<McCost> = mc_overlay_cost(&tmp69);
+    str_println(h_pcosts(&tmp70));
+    let catalog: McCatalog = h_catalog();
+    let base_model: Option<McModel> = mc_find_model(&catalog, h_lit("prov-a"), h_lit("m1"));
+    let base_v: McModel = match base_model { Some(m) => { m }, None => { mc_empty_model(&catalog, h_lit("prov-a"), h_lit("m1")) } };
+    let overlay_cfg: JsonT = h_parse_lit("{\"modelID\":\"m1-renamed\",\"name\":\"Renamed\",\"family\":\"newfam\",\"package\":\"@opencode/ai/providers/anthropic\",\"settings\":{\"temperature\":0.7,\"apiKey\":\"secret\"},\"headers\":{\"X-Test\":\"1\"},\"body\":{\"extra\":true},\"realtime\":{\"voice\":\"alloy\"},\"releaseDate\":\"2025-06\",\"cost\":{\"input\":9,\"output\":8},\"disabled\":false,\"limit\":{\"context\":500000,\"output\":1000},\"capabilities\":{\"tools\":false,\"input\":[\"text\"],\"freeform\":[\"lark\",\"bogus\"],\"reasoning\":{\"supported\":true,\"effort\":[\"low\",\"high\"]}},\"compatibility\":{\"supportsEffortUpdates\":false,\"supportsAsyncTools\":true,\"supportsThinkingBlockBinding\":true,\"supportsSystemUpdates\":false,\"supportsPromptCacheKey\":true},\"variants\":[{\"id\":\"low\",\"settings\":{\"reasoningEffort\":\"minimal\"},\"headers\":{\"X-V\":\"1\"}},{\"id\":\"custom\",\"settings\":{\"x\":1},\"body\":{\"y\":2}}]}");
+    let overlaid: McModel = mc_overlay_model(&catalog, Some(h_lit("@opencode/ai/providers/openai-compatible")), h_lit("prov-a"), h_lit("m1"), true, &base_v, &overlay_cfg);
+    str_println(mc_json_text(mc_model_to_json(&catalog, &overlaid)));
+    let dummy: McModel = mc_empty_model(&catalog, h_lit("prov-a"), h_lit("custom-1"));
+    let tmp71: JsonT = h_parse_lit("{\"package\":\"@opencode/ai/providers/openai\",\"name\":\"Custom\"}");
+    let custom: McModel = mc_overlay_model(&catalog, None, h_lit("prov-a"), h_lit("custom-1"), false, &dummy, &tmp71);
+    str_println(mc_json_text(mc_model_to_json(&catalog, &custom)));
+    let tmp72: JsonT = h_parse_lit("{\"variants\":{\"v1\":{\"temperature\":0.1},\"v2\":{\"settings\":{\"a\":1},\"headers\":{\"H\":\"v\"}},\"low\":{\"settings\":{\"z\":9}}}}");
+    let legacy: McModel = mc_overlay_model(&catalog, None, h_lit("prov-a"), h_lit("m1"), true, &base_v, &tmp72);
+    str_println(mc_json_text(mc_model_to_json(&catalog, &legacy)));
+    let tmp73: JsonT = h_parse_lit("{\"package\":\"@opencode/ai/providers/anthropic\"}");
+    let repackaged: McModel = mc_overlay_model(&catalog, None, h_lit("prov-a"), h_lit("m1"), true, &base_v, &tmp73);
+    str_println(mc_json_text(mc_model_to_json(&catalog, &repackaged)));
+    let tmp74: JsonT = h_parse_lit("{\"name\":\"Same\"}");
+    let same_package: McModel = mc_overlay_model(&catalog, None, h_lit("prov-a"), h_lit("m1"), true, &base_v, &tmp74);
+    str_println(mc_json_text(mc_model_to_json(&catalog, &same_package)));
+    let tmp75: Option<JsonT> = mc_remove_base_url(Some(h_parse_lit("{\"baseURL\":\"x\",\"a\":1}")));
+    str_println(h_pjo(&tmp75));
+    let tmp76: Option<JsonT> = mc_remove_base_url(Some(h_parse_lit("{\"baseURL\":\"x\"}")));
+    str_println(h_pjo(&tmp76));
+    let tmp77: Option<JsonT> = mc_remove_base_url(Some(h_parse_lit("[]")));
+    str_println(h_pjo(&tmp77));
+    let tmp78: Option<JsonT> = mc_remove_base_url(None);
+    str_println(h_pjo(&tmp78));
+}
+
+fn h_case_rewrite() {
+    h_case("rewrite");
+    let cat: McCatalog = mc_cat_new();
+    let legacy_provider: McProvider = mc_empty_provider(h_lit("openai"));
+    legacy_provider.package = h_lit("@ai-sdk/openai");
+    legacy_provider.settings = mc_cat_push_opt_json(&cat, Some(h_parse_lit("{\"apiKey\":\"k\",\"reasoningEffort\":\"high\"}")));
+    let ph: Vec<McHeader> = Vec::new();
+    ph.push(McHeader { key: h_lit("X-A"), value: h_lit("1") });
+    legacy_provider.headers = mc_cat_push_opt_headers(&cat, Some(ph));
+    let tmp2001: McProvider = mc_rewrite_provider(&cat, &legacy_provider);
+    str_println(mc_json_text(mc_provider_to_json(&cat, &tmp2001)));
+    let builtin_provider: McProvider = mc_empty_provider(h_lit("p"));
+    builtin_provider.package = h_lit("@opencode/ai/providers/openai");
+    let tmp2002: McProvider = mc_rewrite_provider(&cat, &builtin_provider);
+    str_println(mc_json_text(mc_provider_to_json(&cat, &tmp2002)));
+    let empty_provider: McProvider = mc_empty_provider(h_lit("p"));
+    let tmp2003: McProvider = mc_rewrite_provider(&cat, &empty_provider);
+    str_println(mc_json_text(mc_provider_to_json(&cat, &tmp2003)));
+    let legacy_model: McModel = mc_empty_model(&cat, h_lit("openai"), h_lit("gpt-x"));
+    legacy_model.package = Some(h_lit("@ai-sdk/openai"));
+    legacy_model.settings = mc_cat_push_opt_json(&cat, Some(h_parse_lit("{\"reasoningEffort\":\"low\"}")));
+    let variants: Vec<McVariant> = Vec::new();
+    variants.push(McVariant { id: h_lit("low"), settings: mc_cat_push_opt_json(&cat, Some(h_parse_lit("{\"reasoningEffort\":\"low\"}"))), headers: -1, body: -1 });
+    legacy_model.variants = mc_cat_push_variants(&cat, variants);
+    let tmp2004: McModel = mc_rewrite_model(&cat, h_lit("@ai-sdk/openai"), None, &legacy_model);
+    str_println(mc_json_text(mc_model_to_json(&cat, &tmp2004)));
+    let plain: McModel = mc_empty_model(&cat, h_lit("p"), h_lit("m"));
+    let tmp2005: McModel = mc_rewrite_model(&cat, h_lit(""), None, &plain);
+    str_println(mc_json_text(mc_model_to_json(&cat, &tmp2005)));
+    let anthropic_model: McModel = mc_empty_model(&cat, h_lit("anthropic"), h_lit("claude-x"));
+    let tmp2006: McModel = mc_rewrite_model(&cat, h_lit("@ai-sdk/anthropic"), Some(h_lit("anthropic")), &anthropic_model);
+    str_println(mc_json_text(mc_model_to_json(&cat, &tmp2006)));
+}
+
+fn h_cfg_provider(canonical: Option<Str>, name: Option<Str>, env: Option<Vec<Str>>, package: Option<Str>, settings: Option<Str>, headers: Option<Vec<CfgStrPair>>, identity: Option<Str>, models: Option<Vec<CfgStrPair>>, compatibility: Option<Str>) -> CfgProvider {
+    return CfgProvider { canonical: canonical, name: name, env: env, package: package, settings: settings, headers: headers, body: None, identity: identity, discovery: None, models: models, compatibility: compatibility };
+}
+
+fn h_json_text_of(s: string) -> Str {
+    return mc_json_text(h_parse_lit(s));
+}
+
+fn h_config_push_a(config: &CfgInfo) {
+    let env_list: Vec<Str> = Vec::new();
+    env_list.push(h_lit("NEW_KEY"));
+    let headers: Vec<CfgStrPair> = Vec::new();
+    headers.push(CfgStrPair { key: h_lit("X-Cfg"), value: h_lit("1") });
+    let models_a: Vec<CfgStrPair> = Vec::new();
+    models_a.push(CfgStrPair { key: h_lit("m1"), value: h_json_text_of("{\"name\":\"Cfg M1\",\"settings\":{\"temperature\":0.2}}") });
+    models_a.push(CfgStrPair { key: h_lit("new-model"), value: h_json_text_of("{\"name\":\"New Model\",\"modelID\":\"m2\"}") });
+    config.providers.push(CfgProviderNamed { name: h_lit("prov-a"), provider: h_cfg_provider(None, Some(h_lit("Renamed A")), Some(env_list), None, Some(h_json_text_of("{\"baseURL\":\"https://cfg.example.com\",\"apiKey\":\"cfg-key\"}")), Some(headers), Some(h_lit("ident-1")), Some(models_a), Some(h_json_text_of("{\"supportsEffortUpdates\":true,\"supportsThinkingBlockBinding\":false}"))) });
+}
+
+fn h_config_push_b(config: &CfgInfo) {
+    config.providers.push(CfgProviderNamed { name: h_lit("prov-a-copy"), provider: h_cfg_provider(Some(h_lit("prov-a")), None, None, None, None, None, None, None, None) });
+    let models_b: Vec<CfgStrPair> = Vec::new();
+    models_b.push(CfgStrPair { key: h_lit("solo"), value: h_json_text_of("{\"name\":\"Solo\"}") });
+    config.providers.push(CfgProviderNamed { name: h_lit("brand-new"), provider: h_cfg_provider(None, Some(h_lit("Brand New")), None, Some(h_lit("@ai-sdk/openai")), None, None, None, Some(models_b), None) });
+}
+
+fn h_config() -> CfgInfo {
+    let config: CfgInfo = cfg_empty();
+    config.has_model = true;
+    config.model = ModelRef { provider_id: h_lit("prov-a"), model_id: h_lit("m1"), variant: None };
+    config.has_providers = true;
+    h_config_push_a(&config);
+    h_config_push_b(&config);
+    return config;
+}
+
+fn h_case_apply_config() {
+    h_case("apply-config");
+    let catalog: McCatalog = h_catalog();
+    let config: CfgInfo = h_config();
+    let applied: McApplyResult = mc_apply_config(&catalog, &config);
+    str_println(h_pcat(&applied.catalog));
+    if applied.has_model {
+        str_println(str_cat(str_cat(applied.model.provider_id, h_lit("/")), applied.model.model_id));
+    } else {
+        str_println(h_lit("none"));
+    };
+    let applied2: McApplyResult = mc_apply_config(&applied.catalog, &config);
+    str_println(h_pcat(&applied2.catalog));
+}
+
+fn h_env() -> Vec<McEnvPair> {
+    let env: Vec<McEnvPair> = Vec::new();
+    env.push(McEnvPair { name: h_lit("PROV_A_KEY"), value: h_lit("secret") });
+    env.push(McEnvPair { name: h_lit("EMPTY_KEY"), value: h_lit("") });
+    return env;
+}
+
+fn h_case_availability() {
+    h_case("availability");
+    let catalog: McCatalog = h_catalog();
+    let applied: McCatalog = h_applied_catalog(&catalog);
+    let env: Vec<McEnvPair> = h_env();
+    let connected: Vec<Str> = Vec::new();
+    connected.push(h_lit("prov-b"));
+    let i: i64 = 0;
+    while i < len(applied.snapshots) {
+        str_println(str_cat(str_cat(applied.snapshots[i].provider.id, h_lit(" ")), h_bool(mc_provider_available(&env, &connected, &applied, &applied.snapshots[i]))));
+        i = i + 1;
+    }
+    let no_connected: Vec<Str> = Vec::new();
+    let tmp79: McCatalog = mc_available_catalog(&env, &no_connected, &catalog);
+    str_println(h_pcat(&tmp79));
+    let disabled_cat: McCatalog = mc_catalog_clone(&catalog);
+    let j: i64 = 0;
+    while j < len(disabled_cat.snapshots) { disabled_cat.snapshots[j].provider.activation = McActivation::Disabled; j = j + 1; };
+    let both: Vec<Str> = Vec::new();
+    both.push(h_lit("prov-a"));
+    both.push(h_lit("prov-b"));
+    let tmp80: McCatalog = mc_available_catalog(&env, &both, &disabled_cat);
+    str_println(h_pcat(&tmp80));
+    let found: Option<McModel> = mc_find_model(&catalog, h_lit("prov-a"), h_lit("m1"));
+    str_println(match found { Some(m) => { str_cat(str_cat(m.id, h_lit(" ")), m.name) }, None => { h_lit("none") } });
+    let all: Vec<McModel> = mc_all_models(&catalog);
+    str_println(h_pmodels(&all));
+    let free_cat: McCatalog = h_free_catalog();
+    let tmp2007: Vec<McModel> = mc_available_models(&free_cat);
+    str_println(h_pmodels(&tmp2007));
+    let tmp2008: Vec<McModel> = mc_all_models(&free_cat);
+    let tmp2009: Vec<McModel> = mc_prefer_free(&free_cat, &tmp2008);
+    str_println(h_pmodels(&tmp2009));
+    let tmp2010: Vec<McModel> = mc_available_models(&catalog);
+    str_println(h_pmodels(&tmp2010));
+    let no_types: Vec<Str> = Vec::new();
+    let tmp2011: Vec<McModel> = mc_available_of_types(&catalog, &no_types);
+    str_println(h_pmodels(&tmp2011));
+    let types: Vec<Str> = Vec::new();
+    types.push(h_lit("chat"));
+    types.push(h_lit("image"));
+    let tmp2012: Vec<McModel> = mc_available_of_types(&catalog, &types);
+    str_println(h_pmodels(&tmp2012));
+    let m1: Option<McModel> = mc_find_model(&catalog, h_lit("prov-a"), h_lit("m1"));
+    str_println(match m1 { Some(m) => { h_bool(mc_speed_offered(&catalog, &m)) }, None => { h_lit("none") } });
+    let speed_cat: McCatalog = h_speed_catalog();
+    let tmp2013: Vec<McModel> = mc_available_models(&speed_cat);
+    str_println(h_pmodels(&tmp2013));
+    let speed_cat2: McCatalog = mc_catalog_clone(&speed_cat);
+    let k: i64 = 0;
+    while k < len(speed_cat2.snapshots[0].models) {
+        if str_equal(speed_cat2.snapshots[0].models[k].id, h_lit("base")) { speed_cat2.snapshots[0].models[k].enabled = false; };
+        k = k + 1;
+    }
+    let tmp2014: Vec<McModel> = mc_available_models(&speed_cat2);
+    str_println(h_pmodels(&tmp2014));
+}
+
+fn h_applied_catalog(catalog: &McCatalog) -> McCatalog {
+    let config: CfgInfo = h_config();
+    let applied: McApplyResult = mc_apply_config(catalog, &config);
+    return mc_catalog_clone(&applied.catalog);
+}
+
+fn h_free_catalog() -> McCatalog {
+    let text: Str = h_lit("{\"opencode\":{\"id\":\"opencode\",\"name\":\"OC\",\"env\":[],\"models\":{\"big-pickle\":");
+    text = str_cat(text, h_source_model(h_lit("big-pickle"), h_api_chat(), h_lit("beta"), h_lit("")));
+    text = str_cat(text, h_lit(",\"muse-spark-1.3-contributor-free\":"));
+    text = str_cat(text, h_source_model(h_lit("muse-spark-1.3-contributor-free"), h_api_chat(), h_lit("beta"), h_lit("")));
+    text = str_cat(text, h_lit(",\"zzz\":"));
+    text = str_cat(text, h_source_model(h_lit("zzz"), h_api_chat(), h_lit("beta"), h_lit("")));
+    text = str_cat(text, h_lit("}}}"));
+    let tmp81: JsonT = h_parse(text);
+    return mc_decode_catalog(h_today(), &tmp81);
+}
+
+fn h_speed_catalog() -> McCatalog {
+    let text: Str = h_lit("{\"prov-a\":{\"id\":\"prov-a\",\"name\":\"A\",\"env\":[],\"models\":{\"base\":");
+    text = str_cat(text, h_source_model(h_lit("base"), h_api_chat(), h_lit("beta"), h_lit("")));
+    text = str_cat(text, h_lit(",\"fast\":"));
+    text = str_cat(text, h_source_model(h_lit("fast"), h_api_chat(), h_lit("beta"), h_lit(",\"experimental\":{\"speed\":{\"base\":\"base\",\"id\":\"fast\",\"faster\":true}}")));
+    text = str_cat(text, h_lit("}}}"));
+    let tmp82: JsonT = h_parse(text);
+    return mc_decode_catalog(h_today(), &tmp82);
+}
+
+fn h_dm(catalog: &McCatalog, configured: Option<McModelRef>, recent: Option<McModelRef>) -> Str {
+    return match mc_default_model(catalog, configured, recent) {
+        Some(m) => { str_cat(str_cat(m.provider_id, h_lit("/")), m.id) },
+        None => { h_lit("none") }
+    };
+}
+
+fn h_case_default_small_resolve() {
+    h_case("default-small-resolve");
+    let catalog: McCatalog = h_catalog();
+    str_println(h_dm(&catalog, Some(McModelRef { provider_id: h_lit("prov-b"), model_id: h_lit("m3") }), None));
+    str_println(h_dm(&catalog, Some(McModelRef { provider_id: h_lit("prov-b"), model_id: h_lit("nope") }), Some(McModelRef { provider_id: h_lit("prov-a"), model_id: h_lit("m2") })));
+    str_println(h_dm(&catalog, None, None));
+    str_println(h_dm(&catalog, None, Some(McModelRef { provider_id: h_lit("prov-a"), model_id: h_lit("m2") })));
+    str_println(match mc_small_model(&catalog, h_lit("prov-a")) { Some(m) => { m.id }, None => { h_lit("none") } });
+    let small_cat: McCatalog = h_small_catalog();
+    str_println(match mc_small_model(&small_cat, h_lit("prov-a")) { Some(m) => { m.id }, None => { h_lit("none") } });
+    h_print_resolve(&catalog, h_lit("prov-a/m1"));
+    h_print_resolve(&catalog, h_lit("prov-a/m1#low"));
+    h_print_resolve(&catalog, h_lit("prov-a/m1#nope"));
+    h_print_resolve(&catalog, h_lit("prov-a/nope"));
+    h_print_resolve(&catalog, h_lit("bad ref"));
+    h_print_resolve(&catalog, h_lit("prov-a/m1#"));
+    h_print_resolve(&catalog, h_lit("/m1"));
+    let tmp83: JsonT = h_parse_lit("{\"prov-a\":{\"id\":\"prov-a\",\"name\":\"A\",\"env\":[],\"models\":{\"img\":{\"id\":\"img\",\"type\":\"image\",\"name\":\"Img\",\"release_date\":\"2025-01-01\",\"modalities\":{\"input\":[\"text\"],\"output\":[\"image\"]},\"capabilities\":{\"tools\":{\"supported\":false},\"reasoning\":{}},\"api\":{\"chat-completions\":{\"sdk\":{\"opencodeai\":\"@opencode/ai/providers/openai/images\"}}}}}}}");
+    let image_cat: McCatalog = mc_decode_catalog(h_today(), &tmp83);
+    h_print_resolve(&image_cat, h_lit("prov-a/img"));
+    let text: Str = h_lit("{\"prov-a\":{\"id\":\"prov-a\",\"name\":\"A\",\"env\":[],\"models\":{\"plain\":");
+    text = str_cat(text, h_source_model(h_lit("plain"), h_lit("{\"chat-completions\":{\"sdk\":{\"aisdk\":\"@ai-sdk/unknown-pkg\"}}}"), h_lit("beta"), h_lit("")));
+    text = str_cat(text, h_lit("}}}"));
+    let tmp84: JsonT = h_parse(text);
+    let novariant_cat: McCatalog = mc_decode_catalog(h_today(), &tmp84);
+    h_print_resolve(&novariant_cat, h_lit("prov-a/plain#low"));
+}
+
+fn h_print_resolve(catalog: &McCatalog, input: Str) {
+    let result: Result<ModelRef, Str> = mc_resolve_ref(catalog, input);
+    match result {
+        Ok(r) => {
+            let out: Str = h_lit("ok ");
+            out = str_cat(out, r.provider_id);
+            out = str_cat(out, h_lit("/"));
+            out = str_cat(out, r.model_id);
+            out = str_cat(out, h_lit(" "));
+            out = str_cat(out, h_pso(&r.variant));
+            str_println(out);
+        },
+        Err(e) => { str_println(str_cat(h_lit("error "), e)); }
+    };
+}
+
+fn h_small_catalog() -> McCatalog {
+    let text: Str = h_lit("{\"prov-a\":{\"id\":\"prov-a\",\"name\":\"A\",\"env\":[],\"models\":{\"haiku\":");
+    text = str_cat(text, h_source_model(h_lit("haiku"), h_api_chat(), h_lit("active"), h_lit("")));
+    text = str_cat(text, h_lit(",\"luna\":"));
+    text = str_cat(text, h_source_model(h_lit("luna"), h_api_chat(), h_lit("active"), h_lit("")));
+    text = str_cat(text, h_lit("}}}"));
+    let tmp85: JsonT = h_parse(text);
+    let cat: McCatalog = mc_decode_catalog(h_today(), &tmp85);
+    let i: i64 = 0;
+    while i < len(cat.snapshots[0].models) {
+        if str_equal(cat.snapshots[0].models[i].id, h_lit("haiku")) {
+            cat.snapshots[0].models[i].family = Some(h_lit("claude-haiku"));
+        } else {
+            cat.snapshots[0].models[i].family = Some(h_lit("gpt-luna"));
+        };
+        i = i + 1;
+    }
+    return cat;
+}
+
+fn h_case_settings_timeouts() {
+    h_case("settings-timeouts");
+    let settings: Option<JsonT> = Some(h_parse_lit("{\"timeout\":5000,\"headerTimeout\":false,\"chunkTimeout\":0,\"compaction\":{},\"cache\":{},\"encoding\":\"x\",\"tls\":{},\"apiKey\":\"k\",\"transport\":\"ws\"}"));
+    let tmp86: Option<JsonT> = mc_native_settings(h_clone_opt_json(&settings));
+    str_println(h_pjo(&tmp86));
+    let tmp87: Option<JsonT> = mc_model_settings(h_clone_opt_json(&settings));
+    str_println(h_pjo(&tmp87));
+    let tmp88: Option<JsonT> = mc_native_settings(Some(h_parse_lit("[]")));
+    str_println(h_pjo(&tmp88));
+    let omit_keys: Vec<Str> = Vec::new();
+    omit_keys.push(h_lit("a"));
+    let tmp89: Option<JsonT> = mc_omit_settings(&omit_keys, Some(h_parse_lit("{\"a\":1,\"b\":2}")));
+    str_println(h_pjo(&tmp89));
+    str_println(h_pt(&settings, None));
+    str_println(h_pt(&settings, Some(h_lit("gemini-2"))));
+    str_println(h_pt(&settings, Some(h_lit("deepseek-v3"))));
+    let none_settings: Option<JsonT> = None;
+    str_println(h_pt(&none_settings, None));
+    let settings2: Option<JsonT> = Some(h_parse_lit("{\"timeout\":-5,\"headerTimeout\":\"x\",\"chunkTimeout\":1500.9}"));
+    str_println(h_pt(&settings2, None));
+    let settings3: Option<JsonT> = Some(h_parse_lit("{\"timeout\":0.5}"));
+    str_println(h_pt(&settings3, Some(h_lit("gpt"))));
+    let tv: McTimeoutValue = mc_timeout_value(&settings, h_lit("headerTimeout"));
+    if tv.kind == 1 { str_println(h_lit("disabled")); }
+    else if tv.kind == 2 { str_println(str_cat(h_lit("some "), mc_i64_str(tv.ms))); }
+    else { str_println(h_lit("drop")); };
+}
+
+fn h_pt(settings: &Option<JsonT>, family: Option<Str>) -> Str {
+    let timeouts: McTimeouts = mc_provider_timeouts(settings, family);
+    let out: Str = h_pio(&timeouts.total);
+    out = str_cat(out, h_lit(","));
+    out = str_cat(out, h_pio(&timeouts.header));
+    out = str_cat(out, h_lit(","));
+    out = str_cat(out, h_pio(&timeouts.chunk));
+    return out;
+}
+
+fn h_case_json_roundtrip() {
+    h_case("json-roundtrip");
+    let catalog: McCatalog = h_catalog();
+    let applied: McCatalog = h_applied_catalog(&catalog);
+    let model: Option<McModel> = mc_find_model(&applied, h_lit("prov-a"), h_lit("m1"));
+    match model {
+        Some(m) => {
+            str_println(mc_json_text(mc_model_to_json(&applied, &m)));
+            let roundtrip_cat: McCatalog = mc_catalog_clone(&applied);
+            let tmp90: JsonT = mc_model_to_json(&applied, &m);
+            let m2: Option<McModel> = mc_model_of_json(&roundtrip_cat, &tmp90);
+            str_println(match m2 { Some(mm) => { mc_json_text(mc_model_to_json(&roundtrip_cat, &mm)) }, None => { h_lit("none") } });
+        },
+        None => { str_println(h_lit("none")); }
+    };
+    let tmp91: JsonT = mc_catalog_to_json(&applied);
+    let reloaded: McCatalog = mc_catalog_of_json(&tmp91);
+    str_println(h_pcat(&reloaded));
+    let cost_opt: Option<JsonT> = Some(h_parse(h_cost_json()));
+    let base_costs: Vec<McCost> = mc_decode_cost(&cost_opt);
+    str_println(mc_json_text(mc_cost_to_json(&base_costs[0])));
+    let tmp92: JsonT = mc_cost_to_json(&base_costs[0]);
+    let cost_back: Option<McCost> = mc_cost_of_json(&tmp92);
+    str_println(match cost_back { Some(c) => { h_pcost(&c) }, None => { h_lit("none") } });
+    let tmp93: JsonT = h_parse_lit("{\"input\":1}");
+    str_println(match mc_cost_of_json(&tmp93) { Some(c) => { h_pcost(&c) }, None => { h_lit("none") } });
+    let cat2: McCatalog = mc_cat_new();
+    let tmp94: JsonT = h_parse_lit("{\"id\":\"v\",\"settings\":{\"a\":1},\"headers\":{\"H\":\"x\"},\"body\":{\"b\":2}}");
+    let variant: Option<McVariant> = mc_variant_of_json(&cat2, &tmp94);
+    str_println(match variant { Some(v) => { mc_json_text(mc_variant_to_json(&cat2, &v)) }, None => { h_lit("none") } });
+    let tmp95: JsonT = h_parse_lit("{}");
+    let variant2: Option<McVariant> = mc_variant_of_json(&cat2, &tmp95);
+    str_println(match variant2 { Some(v) => { mc_json_text(mc_variant_to_json(&cat2, &v)) }, None => { h_lit("none") } });
+    let tmp96: JsonT = h_parse_lit("{\"id\":\"p\",\"name\":\"P\",\"activation\":\"bogus\",\"integrationID\":\"int-1\",\"identity\":\"idn\"}");
+    let provider: Option<McProvider> = mc_provider_of_json(&cat2, &tmp96);
+    str_println(match provider { Some(p) => { mc_json_text(mc_provider_to_json(&cat2, &p)) }, None => { h_lit("none") } });
+    let tmp97: JsonT = h_parse_lit("{\"info\":{\"id\":\"p\",\"name\":\"P\"},\"models\":[],\"environment\":[\"E\"]}");
+    let snap: Option<McSnapshot> = mc_snapshot_of_json(&cat2, &tmp97);
+    str_println(match snap { Some(s) => { mc_json_text(mc_snapshot_to_json(&cat2, &s)) }, None => { h_lit("none") } });
+    let tmp98: JsonT = h_parse_lit("{\"info\":{\"id\":\"p\"}}");
+    let snap2: Option<McSnapshot> = mc_snapshot_of_json(&cat2, &tmp98);
+    str_println(match snap2 { Some(s) => { mc_json_text(mc_snapshot_to_json(&cat2, &s)) }, None => { h_lit("none") } });
+    let tmp99: JsonT = h_parse_lit("{}");
+    let tmp100: McCatalog = mc_catalog_of_json(&tmp99);
+    str_println(h_pcat(&tmp100));
+    h_print_activation(h_lit("enabled"));
+    h_print_activation(h_lit("disabled"));
+    h_print_activation(h_lit("auto"));
+    h_print_activation(h_lit("bogus"));
+    h_snapshot_model_case(&applied);
+}
+
+fn h_print_activation(s: Str) {
+    str_println(mc_activation_to_string(mc_activation_of_string(s)));
+}
+
+fn h_snapshot_model_case(applied: &McCatalog) {
+    let model: Option<McModel> = mc_find_model(applied, h_lit("prov-a"), h_lit("m1"));
+    let snap: Option<McSnapshot> = mc_find_snapshot(&applied.snapshots, h_lit("prov-a"));
+    match model {
+        Some(m) => {
+            match snap {
+                Some(s) => {
+                    str_println(mc_json_text(mc_snapshot_model_json(applied, &s.provider, &m)));
+                    let tmp2015: McModel = mc_snapshot_model(applied, &s.provider, &m);
+                    str_println(mc_json_text(mc_model_to_json(applied, &tmp2015)));
+                },
+                None => { str_println(h_lit("none")); }
+            };
+        },
+        None => { str_println(h_lit("none")); }
+    };
+}
+
+fn h_case_discovery() {
+    h_case("discovery");
+    let catalog: McCatalog = h_catalog();
+    let applied: McCatalog = h_applied_catalog(&catalog);
+    let snap_a: McSnapshot = mc_snapshot_clone(&catalog.snapshots[0]);
+    let cat2: McCatalog = mc_catalog_clone(&catalog);
+    let i: i64 = 0;
+    while i < len(cat2.snapshots[0].models) { cat2.snapshots[0].models[i].tools_async = Some(false); i = i + 1; };
+    let snap_a2: McSnapshot = mc_snapshot_clone(&cat2.snapshots[0]);
+    let cat3: McCatalog = mc_catalog_clone(&catalog);
+    cat3.snapshots[0].provider.name = h_lit("Changed");
+    let snap_changed: McSnapshot = mc_snapshot_clone(&cat3.snapshots[0]);
+    str_println(str_cat(str_cat(str_cat(h_bool(mc_snapshot_changed(&catalog, &snap_a, &snap_a)), h_lit(" ")), str_cat(h_bool(mc_snapshot_changed(&catalog, &snap_a, &snap_a2)), h_lit(" "))), h_bool(mc_snapshot_changed(&catalog, &snap_a, &snap_changed))));
+    h_discovery_part1(&catalog, &applied, &snap_a, &snap_a2);
+}
+
+fn h_clone_snaps(snaps: &Vec<McSnapshot>) -> Vec<McSnapshot> {
+    let out: Vec<McSnapshot> = Vec::new();
+    let i: i64 = 0;
+    while i < len(snaps) { out.push(mc_snapshot_clone(&snaps[i])); i = i + 1; };
+    return out;
+}
+
+fn h_clone_snaps_rev(snaps: &Vec<McSnapshot>) -> Vec<McSnapshot> {
+    let out: Vec<McSnapshot> = Vec::new();
+    let r: i64 = len(snaps) - 1;
+    while r >= 0 { out.push(mc_snapshot_clone(&snaps[r])); r = r - 1; };
+    return out;
+}
+
+fn h_discovery_part1(catalog: &McCatalog, applied: &McCatalog, snap_a: &McSnapshot, snap_a2: &McSnapshot) {
+    let overlay_one: Vec<McSnapshot> = Vec::new();
+    overlay_one.push(mc_snapshot_clone(&snap_a2));
+    let previous_one: Vec<McSnapshot> = Vec::new();
+    previous_one.push(mc_snapshot_clone(&snap_a));
+    let reversed: Vec<McSnapshot> = h_clone_snaps_rev(&catalog.snapshots);
+    let cat_snaps: Vec<McSnapshot> = h_clone_snaps(&catalog.snapshots);
+    let applied_snaps: Vec<McSnapshot> = h_clone_snaps(&applied.snapshots);
+    str_println(str_cat(str_cat(str_cat(h_bool(mc_discovery_changed(catalog, &cat_snaps, &cat_snaps)), h_lit(" ")), str_cat(h_bool(mc_discovery_changed(catalog, &overlay_one, &previous_one)), h_lit(" "))), h_bool(mc_discovery_changed(catalog, &reversed, &cat_snaps))));
+    h_discovery_part2(catalog, applied, &cat_snaps, &applied_snaps);
+}
+
+fn h_discovery_part2(catalog: &McCatalog, applied: &McCatalog, cat_snaps: &Vec<McSnapshot>, applied_snaps: &Vec<McSnapshot>) {
+    let overlay: McCatalog = mc_discovery_overlay(catalog, cat_snaps, applied, applied_snaps);
+    str_println(h_pcat(&overlay));
+    let catalog_b: McCatalog = mc_catalog_clone(catalog);
+    let tmp101: McCatalog = mc_discovery_overlay(catalog, cat_snaps, &catalog_b, cat_snaps);
+    str_println(h_pcat(&tmp101));
+    let overlay_snaps: Vec<McSnapshot> = h_clone_snaps(&overlay.snapshots);
+    let tmp102: McCatalog = mc_apply_discovery_overlay(catalog, &overlay, &overlay_snaps);
+    str_println(h_pcat(&tmp102));
+    h_case_discovery2(catalog, applied, cat_snaps, applied_snaps, &overlay, &overlay_snaps);
+}
+
+fn h_case_discovery2(catalog: &McCatalog, applied: &McCatalog, cat_snaps: &Vec<McSnapshot>, applied_snaps: &Vec<McSnapshot>, overlay: &McCatalog, overlay_snaps: &Vec<McSnapshot>) {
+    let failed: Vec<Str> = Vec::new();
+    failed.push(h_lit("prov-a"));
+    let reverse_overlay: McCatalog = mc_discovery_overlay(applied, applied_snaps, catalog, cat_snaps);
+    let rev_snaps: Vec<McSnapshot> = h_clone_snaps(&reverse_overlay.snapshots);
+    let tmp103: McCatalog = mc_merge_discovery_overlay(overlay, overlay_snaps, &failed, &reverse_overlay, &rev_snaps);
+    str_println(h_pcat(&tmp103));
+    let failed2: Vec<Str> = Vec::new();
+    failed2.push(h_lit("prov-a"));
+    failed2.push(h_lit("ghost"));
+    let empty_snaps: Vec<McSnapshot> = Vec::new();
+    let overlay_b: McCatalog = mc_catalog_clone(overlay);
+    let tmp104: McCatalog = mc_merge_discovery_overlay(overlay, overlay_snaps, &failed2, &overlay_b, &empty_snaps);
+    str_println(h_pcat(&tmp104));
+}
+
+fn h_dated_m1_fields(m1_fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(m1_fields) {
+        if str_equal(m1_fields[i].key, h_lit("cost")) {
+            out.push(JsonTField { key: h_lit("cost"), value: h_parse_lit("{\"text\":{\"input\":{\"price\":0.000004},\"output\":{\"price\":0.00002}},\"multipliers\":[{\"when\":{\"date\":{\"lt\":\"2026-07-01\"}},\"factor\":0.5}]}") });
+        } else {
+            out.push(JsonTField { key: m1_fields[i].key, value: json_t_clone(&m1_fields[i].value) });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_dated_prov_fields(prov_fields: &Vec<JsonTField>, new_models: Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let j: i64 = 0;
+    while j < len(prov_fields) {
+        if !str_equal(prov_fields[j].key, h_lit("models")) {
+            out.push(JsonTField { key: prov_fields[j].key, value: json_t_clone(&prov_fields[j].value) });
+        };
+        j = j + 1;
+    }
+    out.push(JsonTField { key: h_lit("models"), value: JsonT::JObject(new_models) });
+    return out;
+}
+
+fn h_dated_catalog_json() -> Str {
+    let text: Str = h_lit("{\"prov-a\":{\"id\":\"prov-a\",\"name\":\"Provider A\",\"env\":[],\"models\":{\"m1\":");
+    text = str_cat(text, h_source_model(h_lit("m1"), h_api_chat(), h_lit("beta"), h_lit("")));
+    text = str_cat(text, h_lit("}}}"));
+    let parsed: JsonT = h_parse(text);
+    let providers: Vec<JsonTField> = mc_json_object_fields(&parsed);
+    let prov: JsonT = providers[0].value;
+    let prov_fields: Vec<JsonTField> = mc_json_object_fields(&prov);
+    let models: Option<JsonT> = mc_field(h_lit("models"), &prov);
+    let models_v: JsonT = match models { Some(m) => { m }, None => { JsonT::JNull } };
+    let model_fields: Vec<JsonTField> = mc_json_object_fields(&models_v);
+    let m1: JsonT = model_fields[0].value;
+    let m1_fields: Vec<JsonTField> = mc_json_object_fields(&m1);
+    let new_m1_fields: Vec<JsonTField> = h_dated_m1_fields(&m1_fields);
+    let new_models: Vec<JsonTField> = Vec::new();
+    new_models.push(JsonTField { key: h_lit("m1"), value: JsonT::JObject(new_m1_fields) });
+    let new_prov_fields: Vec<JsonTField> = h_dated_prov_fields(&prov_fields, new_models);
+    let new_providers: Vec<JsonTField> = Vec::new();
+    new_providers.push(JsonTField { key: h_lit("prov-a"), value: JsonT::JObject(new_prov_fields) });
+    return mc_json_text(JsonT::JObject(new_providers));
+}
+
+fn h_case_date_costs_apply() {
+    h_case("date-costs-apply");
+    let catalog: McCatalog = h_catalog();
+    let dated_json: Str = h_dated_catalog_json();
+    let tmp105: JsonT = h_parse(dated_json);
+    let dated_catalog: McCatalog = mc_decode_catalog(h_today(), &tmp105);
+    str_println(h_pcat(&dated_catalog));
+    let tmp106: JsonT = h_parse(dated_json);
+    let compiled: McCompileResult = mc_decode_catalog_for_compile(h_today(), &tmp106);
+    str_println(h_pcat(&compiled.catalog));
+    str_println(h_pdcs(&compiled.date_costs));
+    let tmp107: McCatalog = mc_apply_date_costs(&compiled.catalog, &compiled.date_costs, h_today());
+    str_println(h_pcat(&tmp107));
+    let tmp108: McCatalog = mc_apply_date_costs(&compiled.catalog, &compiled.date_costs, h_lit("2027-01-01"));
+    str_println(h_pcat(&tmp108));
+    let no_dcs: Vec<McDateCost> = Vec::new();
+    let tmp109: McCatalog = mc_apply_date_costs(&catalog, &no_dcs, h_today());
+    str_println(h_pcat(&tmp109));
+    let tmp110: McCatalog = mc_view(&catalog, false);
+    str_println(h_pcat(&tmp110));
+    let tmp111: McCatalog = mc_view(&catalog, true);
+    str_println(h_pcat(&tmp111));
+    let promo_lit: McPromotion = McPromotion { factor_bits: f64_to_bits(0.5), until: h_lit("2026-07-01") };
+    str_println(mc_json_text(mc_promotion_to_json(&promo_lit)));
+    let tmp112: JsonT = h_parse_lit("{\"factor\":0.25,\"until\":\"2026-08-01\"}");
+    let promo: Option<McPromotion> = mc_promotion_of_json(&tmp112);
+    str_println(h_ppromo(&promo));
+    let tmp113: JsonT = h_parse_lit("{\"factor\":0.25}");
+    let tmp114: Option<McPromotion> = mc_promotion_of_json(&tmp113);
+    str_println(h_ppromo(&tmp114));
+    let case_json: JsonT = mc_date_case_to_json(&compiled.date_costs[0].cases[0]);
+    str_println(mc_json_text(case_json));
+    let case_back: Option<McDateCase> = mc_date_case_of_json(&case_json);
+    str_println(match case_back { Some(c) => { mc_json_text(mc_date_case_to_json(&c)) }, None => { h_lit("none") } });
+    let tmp115: JsonT = h_parse_lit("{\"cost\":[{\"input\":1}]}");
+    str_println(match mc_date_case_of_json(&tmp115) { Some(c) => { mc_json_text(mc_date_case_to_json(&c)) }, None => { h_lit("none") } });
+    let tmp116: JsonT = h_parse_lit("{\"cost\":[],\"date\":{\"lt\":3}}");
+    str_println(match mc_date_case_of_json(&tmp116) { Some(c) => { mc_json_text(mc_date_case_to_json(&c)) }, None => { h_lit("none") } });
+    str_println(mc_json_text(mc_date_costs_to_json(&compiled.date_costs)));
+    let tmp117: JsonT = mc_date_costs_to_json(&compiled.date_costs);
+    let dcs_back: Option<Vec<McDateCost>> = mc_date_costs_of_json(&tmp117);
+    str_println(match dcs_back { Some(ds) => { h_pdcs(&ds) }, None => { h_lit("none") } });
+    let tmp118: JsonT = h_parse_lit("[{\"providerID\":\"p\"}]");
+    str_println(match mc_date_costs_of_json(&tmp118) { Some(ds) => { h_pdcs(&ds) }, None => { h_lit("none") } });
+    let tmp119: JsonT = h_parse_lit("{}");
+    str_println(match mc_date_costs_of_json(&tmp119) { Some(ds) => { h_pdcs(&ds) }, None => { h_lit("none") } });
+    let compiled_snap: McCompiledSnapshot = McCompiledSnapshot { base: h_lit("aGVsbG8="), date_costs: h_clone_date_costs(&compiled.date_costs) };
+    str_println(mc_json_text(mc_compiled_snapshot_to_json(&compiled_snap)));
+    let tmp120: JsonT = mc_compiled_snapshot_to_json(&compiled_snap);
+    let compiled_back: Option<McCompiledSnapshot> = mc_compiled_snapshot_of_json(&tmp120);
+    str_println(match compiled_back { Some(c) => { str_cat(str_cat(c.base, h_lit(" ")), h_pdcs(&c.date_costs)) }, None => { h_lit("none") } });
+    let tmp121: JsonT = h_parse_lit("{\"base\":\"x\"}");
+    str_println(match mc_compiled_snapshot_of_json(&tmp121) { Some(c) => { c.base }, None => { h_lit("none") } });
+}
+
+fn h_clone_date_costs(ds: &Vec<McDateCost>) -> Vec<McDateCost> {
+    let out: Vec<McDateCost> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ds) { out.push(mc_date_cost_clone(&ds[i])); i = i + 1; };
+    return out;
+}
+
+fn h_case_cache() {
+    h_case("cache");
+    let meta: McCacheMeta = McCacheMeta { updated_at_bits: f64_to_bits(1000.0), digest: Some(h_lit("d1")), etag: Some(h_lit("e1")), version: Some(h_lit("v1")) };
+    str_println(mc_json_text(mc_cache_meta_to_json(&meta)));
+    let tmp122: JsonT = mc_cache_meta_to_json(&meta);
+    let meta_back: Option<McCacheMeta> = mc_cache_meta_of_json(&tmp122);
+    str_println(match meta_back { Some(m) => { mc_json_text(mc_cache_meta_to_json(&m)) }, None => { h_lit("none") } });
+    let tmp123: JsonT = h_parse_lit("{}");
+    str_println(match mc_cache_meta_of_json(&tmp123) { Some(m) => { mc_json_text(mc_cache_meta_to_json(&m)) }, None => { h_lit("none") } });
+    let dated_json: Str = h_dated_catalog_json();
+    let tmp124: JsonT = h_parse(dated_json);
+    let compiled: McCompileResult = mc_decode_catalog_for_compile(h_today(), &tmp124);
+    let entry: McCacheEntry = mc_make_cache_entry(&compiled.catalog, &compiled.date_costs, f64_to_bits(1000.0), h_lit("v1"), Some(h_lit("d1")), None);
+    str_println(mc_json_text(mc_cache_entry_to_json(&entry)));
+    let tmp125: JsonT = mc_cache_entry_to_json(&entry);
+    let entry_back: Option<McCacheEntry> = mc_cache_entry_of_json(&tmp125);
+    str_println(match entry_back { Some(e) => { mc_json_text(mc_cache_entry_to_json(&e)) }, None => { h_lit("none") } });
+    let tmp126: JsonT = h_parse_lit("{\"updatedAt\":1,\"version\":\"v\",\"base\":\"[]\",\"dateCosts\":{}}");
+    str_println(match mc_cache_entry_of_json(&tmp126) { Some(e) => { mc_json_text(mc_cache_entry_to_json(&e)) }, None => { h_lit("none") } });
+    h_cache_part2(&entry, &meta);
+}
+
+fn h_cache_part2(entry: &McCacheEntry, meta: &McCacheMeta) {
+    let from_entry: Option<McCatalog> = mc_catalog_of_cache_entry(entry, h_today());
+    str_println(match from_entry { Some(c) => { h_pcat(&c) }, None => { h_lit("none") } });
+    let bad_entry: McCacheEntry = mc_cache_entry_clone(entry);
+    bad_entry.base = h_lit("not json");
+    str_println(match mc_catalog_of_cache_entry(&bad_entry, h_today()) { Some(c) => { h_pcat(&c) }, None => { h_lit("none") } });
+    let bad_dc_entry: McCacheEntry = mc_cache_entry_clone(entry);
+    bad_dc_entry.date_costs = h_parse_lit("[{\"bad\":1}]");
+    str_println(match mc_catalog_of_cache_entry(&bad_dc_entry, h_today()) { Some(c) => { h_pcat(&c) }, None => { h_lit("none") } });
+    str_println(str_cat(str_cat(str_cat(h_bool(mc_cache_usable(h_lit("v1"), entry)), h_lit(" ")), str_cat(h_bool(mc_cache_usable(h_lit("v2"), entry)), h_lit(" "))), str_cat(str_cat(h_bool(mc_cache_fresh(f64_to_bits(1000.0), meta)), h_lit(" ")), h_bool(mc_cache_fresh(f64_to_bits(301000.0), meta)))));
+    let world: McWorld = mc_world_new();
+    mc_write_cache_file(&world, h_lit("/tmp/mc-cache.json"), entry);
+    str_println(match mc_read_cache_file(&world, h_lit("/tmp/mc-cache.json")) { Some(e) => { mc_json_text(mc_cache_entry_to_json(&e)) }, None => { h_lit("none") } });
+    str_println(match mc_read_cache_file(&world, h_lit("/nonexistent/mc-cache.json")) { Some(_) => { h_lit("some") }, None => { h_lit("none") } });
+}
+
+fn h_case_catalog_text() {
+    h_case("catalog-text");
+    let catalog: McCatalog = h_catalog();
+    let applied: McCatalog = h_applied_catalog(&catalog);
+    let array_text: Str = mc_json_text(mc_catalog_to_json(&applied));
+    str_println(match mc_catalog_of_json_text(array_text) { Some(c) => { h_pcat(&c) }, None => { h_lit("none") } });
+    h_print_catalog_text(h_lit("[]"));
+    h_print_catalog_text(h_lit("{}"));
+    h_print_catalog_text(h_lit("[{\"info\":{\"id\":\"p\"},\"models\":[]}]"));
+    h_print_catalog_text(h_lit("[{\"info\":{},\"models\":[]}]"));
+    h_print_catalog_text(h_lit("[{\"info\":{\"id\":\"p\"}}]"));
+    h_print_catalog_text(h_lit("[{\"info\":{\"id\":\"p\",\"name\":\"P\"},\"models\":[]},{\"bad\":1}]"));
+    h_print_catalog_text(h_lit("[{\"info\":{\"id\":\"p\",\"name\":\"P\"},\"models\":[]},]"));
+    str_println(h_lit("done"));
+}
+
+fn h_print_catalog_text(text: Str) {
+    str_println(match mc_catalog_of_json_text(text) { Some(c) => { h_pcat(&c) }, None => { h_lit("none") } });
+}
+
+fn main() -> i64 {
+    h_case_constants();
+    h_case_empty();
+    h_case_json_helpers();
+    h_case_modality_released();
+    h_case_cost();
+    h_case_promotions();
+    h_case_tier_mode();
+    h_case_bundled();
+    h_case_decode();
+    h_case_v1();
+    h_case_text();
+    h_case_prepare();
+    h_case_overlay();
+    h_case_rewrite();
+    h_case_apply_config();
+    h_case_availability();
+    h_case_default_small_resolve();
+    h_case_settings_timeouts();
+    h_case_json_roundtrip();
+    h_case_discovery();
+    h_case_date_costs_apply();
+    h_case_cache();
+    h_case_catalog_text();
+    return 0;
+}
