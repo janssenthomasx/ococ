@@ -1,0 +1,4007 @@
+// Differential harness for compaction: mirrors
+// oracle_compaction.ml case for case.
+@import "../src/compaction.sla";
+
+fn h_s(s: string) -> Str { return cp_s(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < cp_len(s) {
+        let c: i64 = cp_byte(s, i);
+        if c == 92 { out = str_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, h_s("\\n")); }
+        else if c == 13 { out = str_cat(out, h_s("\\r")); }
+        else if c == 9 { out = str_cat(out, h_s("\\t")); }
+        else if c < 32 || c > 126 {
+            let hex: Str = h_s("0123456789abcdef");
+            out = str_cat(out, str_cat(str_cat(h_s("\\x"),
+                cp_sub(hex, c / 16, 1)), cp_sub(hex, c % 16, 1)));
+        }
+        else { out = str_cat(out, cp_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_line2(key: Str, value: Str) -> void {
+    str_println(str_cat(str_cat(key, h_s("=")), value));
+}
+
+fn h_line(key: string, value: Str) -> void {
+    h_line2(h_s(key), value);
+}
+
+fn h_line_i(key: string, i: i64, value: Str) -> void {
+    h_line2(str_cat(h_s(key), cp_int_str(i)), value);
+}
+
+fn h_line_ij(key: string, i: i64, j: i64, value: Str) -> void {
+    h_line2(str_cat(str_cat(str_cat(h_s(key), cp_int_str(i)),
+                            h_s("_")),
+                    cp_int_str(j)),
+            value);
+}
+
+fn h_opt(value: Option<Str>) -> Str {
+    return match value {
+        Some(s) => { h_esc(s) },
+        None => { h_s("-") }
+    };
+}
+
+fn h_opt_int(value: Option<i64>) -> Str {
+    return match value {
+        Some(n) => { cp_int_str(n) },
+        None => { h_s("-") }
+    };
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return h_s("1"); };
+    return h_s("0");
+}
+
+fn h_hex64(v: u64) -> Str {
+    let hex: Str = h_s("0123456789abcdef");
+    let out: Str = h_s("");
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let nibble: i64 = ((v >> (shift as u64)) & 15) as i64;
+        out = str_cat(out, cp_sub(hex, nibble, 1));
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn h_float_s(f: f64) -> Str {
+    return h_hex64(f64_to_bits(f));
+}
+
+fn h_opt_float(has: bool, bits: u64) -> Str {
+    if has { return h_hex64(bits); };
+    return h_s("-");
+}
+
+fn h_show_json(value: &Json) -> Str {
+    return match value {
+        Json::Null => { h_s("null") },
+        Json::Bool(b) => {
+            if b { h_s("true") } else { h_s("false") }
+        },
+        Json::Int(i) => { str_cat(h_s("i"), cp_int_str(i)) },
+        Json::Float(bits) => { str_cat(h_s("f"), h_hex64(bits)) },
+        Json::Text(s) => { str_cat(h_s("s:"), h_esc(s)) },
+        Json::Arr(items) => {
+            let out: Str = h_s("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, h_s(";")); };
+                out = str_cat(out, h_show_json(&items[i]));
+                i = i + 1;
+            }
+            str_cat(out, h_s("]"))
+        },
+        Json::Obj(fields) => {
+            let out: Str = h_s("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, h_s(";")); };
+                out = str_cat(out, str_cat(
+                    str_cat(h_esc(fields[i].key), h_s("=")),
+                    h_show_json(&fields[i].value)));
+                i = i + 1;
+            }
+            str_cat(out, h_s("}"))
+        }
+    };
+}
+
+fn h_show_json_t(value: &JsonT) -> Str {
+    return match value {
+        JsonT::JNull => { h_s("null") },
+        JsonT::JBool(b) => {
+            if b { h_s("true") } else { h_s("false") }
+        },
+        JsonT::JNumber(raw) => { str_cat(h_s("n:"), h_esc(raw)) },
+        JsonT::JString(s) => { str_cat(h_s("s:"), h_esc(s)) },
+        JsonT::JArray(items) => {
+            let out: Str = h_s("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, h_s(";")); };
+                out = str_cat(out, h_show_json_t(&items[i]));
+                i = i + 1;
+            }
+            str_cat(out, h_s("]"))
+        },
+        JsonT::JObject(fields) => {
+            let out: Str = h_s("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, h_s(";")); };
+                out = str_cat(out, str_cat(
+                    str_cat(h_esc(fields[i].key), h_s("=")),
+                    h_show_json_t(&fields[i].value)));
+                i = i + 1;
+            }
+            str_cat(out, h_s("}"))
+        }
+    };
+}
+
+fn h_show_buffer(buffer: &CpBuffer) -> Str {
+    if buffer.kind == 1 {
+        return str_cat(h_s("pct:"), h_hex64(buffer.percent_bits));
+    };
+    if buffer.kind == 2 {
+        return str_cat(h_s("tok:"), cp_int_str(buffer.tokens));
+    };
+    return h_s("-");
+}
+
+fn h_show_settings(settings: &CpSettings) -> Str {
+    return str_cat(
+        str_cat(str_cat(h_bool(settings.auto), h_s(":")),
+                h_show_buffer(&settings.buffer)),
+        str_cat(str_cat(h_s(":"), cp_int_str(settings.keep)),
+                str_cat(h_s(":"), h_bool(settings.background))));
+}
+
+fn h_show_estimate(estimate: &CpEstimate) -> Str {
+    return str_cat(str_cat(cp_int_str(estimate.measured), h_s("+")),
+                   cp_int_str(estimate.estimated));
+}
+
+fn h_show_model(model: &MjModelRef) -> Str {
+    return str_cat(
+        str_cat(str_cat(h_esc(model.id), h_s("/")),
+                h_esc(model.provider_id)),
+        str_cat(h_s("#"), h_opt(mj_clone_opt_str(&model.variant))));
+}
+
+fn h_show_error(error: &MjError) -> Str {
+    return str_cat(
+        str_cat(str_cat(h_esc(error.type_), h_s(":")),
+                h_esc(error.message)),
+        str_cat(str_cat(h_s(":"), h_opt_int(error.status)),
+                str_cat(h_s(":"), h_opt_int(error.retry_after_ms))));
+}
+
+fn h_show_tokens(tokens: &MjTokens) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(h_hex64(tokens.input));
+    parts.push(h_hex64(tokens.output));
+    parts.push(h_hex64(tokens.reasoning));
+    parts.push(h_hex64(tokens.cache_read));
+    parts.push(h_hex64(tokens.cache_write));
+    return cp_concat(h_s(":"), &parts);
+}
+
+fn h_fixed_time() -> i64 { return 1700000000000; }
+
+fn h_show_id(id: Str) -> Str {
+    if (cp_starts(id, "msg_") && cp_len(id) == 30)
+        || cp_starts(id, "msg_gen") {
+        return h_s("NEW");
+    };
+    return h_esc(id);
+}
+
+fn h_show_time(t: i64) -> Str {
+    if t == h_fixed_time() { return cp_int_str(t); };
+    return h_s("NOW");
+}
+
+fn h_show_opt_time(has: bool, t: i64) -> Str {
+    if has { return cp_int_str(t); };
+    return h_s("-");
+}
+
+fn h_show_fields(fields: &Vec<JsonField>) -> Str {
+    let out: Str = h_s("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, str_cat(
+            str_cat(h_esc(fields[i].key), h_s("=")),
+            h_show_json(&fields[i].value)));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("}"));
+}
+
+fn h_show_opt_fields(pool: &MjPool, list_idx: i64) -> Str {
+    if list_idx < 0 { return h_s("-"); };
+    return h_show_fields(&pool.field_lists[list_idx]);
+}
+
+fn h_show_json_list(pool: &MjPool, list_idx: i64) -> Str {
+    if list_idx < 0 { return h_s("-"); };
+    let out: Str = h_s("[");
+    let i: i64 = 0;
+    while i < len(pool.json_lists[list_idx]) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out,
+                      h_show_json(&pool.json_lists[list_idx][i]));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_show_base(pool: &MjPool, idx: i64) -> Str {
+    return str_cat(
+        str_cat(str_cat(h_show_id(pool.messages[idx].s[25]),
+                        h_s("@")),
+                h_show_time(pool.messages[idx].n[44])),
+        str_cat(h_s(" meta="),
+                h_show_opt_fields(pool, pool.messages[idx].n[43])));
+}
+
+fn h_show_tool_content(pool: &MjPool, tc: i64) -> Str {
+    if pool.tool_contents[tc].kind == 0 {
+        return str_cat(h_s("text:"),
+                       h_esc(pool.tool_contents[tc].text));
+    };
+    return str_cat(
+        str_cat(str_cat(h_s("file:"),
+                        h_esc(pool.tool_contents[tc].uri)),
+                str_cat(h_s(":"),
+                        h_esc(pool.tool_contents[tc].mime))),
+        str_cat(h_s(":"),
+                h_opt(mj_clone_opt_str(&pool.tool_contents[tc].name))));
+}
+
+fn h_show_tool_contents(pool: &MjPool, indices: &Vec<i64>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(indices) {
+        parts.push(h_show_tool_content(pool, indices[i]));
+        i = i + 1;
+    }
+    return str_cat(str_cat(h_s("["), cp_concat(h_s("|"), &parts)),
+                   h_s("]"));
+}
+
+fn h_state_error(pool: &MjPool, c: i64) -> MjError {
+    let error: MjError = MjError {
+        type_: pool.contents[c].s[5],
+        message: pool.contents[c].s[6],
+        status: None,
+        retry_after_ms: None,
+    };
+    if pool.contents[c].n[13] != 0 {
+        error.status = Some(pool.contents[c].n[14]);
+    };
+    if pool.contents[c].n[15] != 0 {
+        error.retry_after_ms = Some(pool.contents[c].n[16]);
+    };
+    return error;
+}
+
+fn h_show_tool_state(pool: &MjPool, c: i64) -> Str {
+    let kind: i64 = pool.contents[c].n[6];
+    if kind == 0 {
+        return str_cat(h_s("streaming:"),
+                       h_esc(pool.contents[c].s[4]));
+    };
+    let input: Str = h_show_opt_fields(pool, pool.contents[c].n[19]);
+    if kind == 1 {
+        let data: Str = h_s("-");
+        if pool.contents[c].n[21] >= 0 {
+            data = h_show_json(&pool.jsons[pool.contents[c].n[21]]);
+        };
+        return str_cat(
+            str_cat(str_cat(h_s("running:"), input),
+                    str_cat(h_s(":"),
+                        h_show_opt_fields(pool,
+                                          pool.contents[c].n[20]))),
+            str_cat(h_s(":"), data));
+    };
+    if kind == 2 {
+        return str_cat(
+            str_cat(str_cat(h_s("completed:"), input),
+                    str_cat(h_s(":"),
+                        h_show_tool_contents(
+                            pool, &pool.contents[c].state_content))),
+            str_cat(h_s(":"),
+                h_show_opt_fields(pool, pool.contents[c].n[20])));
+    };
+    let content: Str = h_s("-");
+    if pool.contents[c].n[17] != 0 {
+        content = h_show_tool_contents(
+            pool, &pool.contents[c].state_content);
+    };
+    let error: MjError = h_state_error(pool, c);
+    return str_cat(
+        str_cat(str_cat(h_s("error:"), input),
+                str_cat(h_s(":"), h_show_error(&error))),
+        str_cat(str_cat(h_s(":"), content),
+                str_cat(h_s(":"),
+                    h_show_opt_fields(pool,
+                                      pool.contents[c].n[20]))));
+}
+
+fn h_show_content(pool: &MjPool, c: i64) -> Str {
+    let kind: i64 = pool.contents[c].kind;
+    if kind == 0 {
+        return str_cat(
+            str_cat(h_s("text:"), h_esc(pool.contents[c].s[0])),
+            str_cat(h_s(":native="),
+                h_show_opt_fields(pool, pool.contents[c].n[18])));
+    };
+    if kind == 1 {
+        return str_cat(
+            str_cat(str_cat(h_s("reasoning:"),
+                            h_esc(pool.contents[c].s[0])),
+                    str_cat(h_s(":native="),
+                        h_show_opt_fields(pool,
+                                          pool.contents[c].n[18]))),
+            str_cat(str_cat(h_s(":tc="),
+                        h_show_opt_time(
+                            pool.contents[c].n[0] != 0,
+                            pool.contents[c].n[1])),
+                    str_cat(h_s(":td="),
+                        h_show_opt_time(
+                            pool.contents[c].n[2] != 0,
+                            pool.contents[c].n[3]))));
+    };
+    if kind == 2 {
+        return str_cat(
+            str_cat(str_cat(h_s("compaction:"),
+                            h_esc(pool.contents[c].s[1])),
+                    str_cat(h_s(":"),
+                        h_opt(mj_clone_opt_str(
+                            &pool.contents[c].o[0])))),
+            str_cat(str_cat(h_s(":"),
+                        h_opt(mj_clone_opt_str(
+                            &pool.contents[c].o[1]))),
+                    str_cat(h_s(":"),
+                        h_opt(mj_clone_opt_str(
+                            &pool.contents[c].o[2])))));
+    };
+    let exec: Str = h_s("-");
+    if pool.contents[c].n[4] != 0 {
+        exec = h_bool(pool.contents[c].n[5] != 0);
+    };
+    return str_cat(
+        str_cat(str_cat(h_s("tool:"),
+                        h_esc(pool.contents[c].s[2])),
+                str_cat(str_cat(h_s(":"),
+                                h_esc(pool.contents[c].s[3])),
+                        str_cat(h_s(":exec="), exec))),
+        str_cat(
+            str_cat(str_cat(h_s(":native="),
+                        h_show_opt_fields(pool,
+                                          pool.contents[c].n[18])),
+                    str_cat(h_s(":"),
+                            h_show_tool_state(pool, c))),
+            str_cat(
+                str_cat(h_s(":tc="),
+                        h_show_time(pool.contents[c].n[8])),
+                str_cat(str_cat(h_s(":ran="),
+                            h_show_opt_time(
+                                pool.contents[c].n[9] != 0,
+                                pool.contents[c].n[10])),
+                        str_cat(h_s(":done="),
+                            h_show_opt_time(
+                                pool.contents[c].n[11] != 0,
+                                pool.contents[c].n[12]))))));
+}
+
+fn h_msg_tokens(pool: &MjPool, idx: i64, off: i64) -> MjTokens {
+    return MjTokens {
+        input: pool.messages[idx].u[off],
+        output: pool.messages[idx].u[off + 1],
+        reasoning: pool.messages[idx].u[off + 2],
+        cache_read: pool.messages[idx].u[off + 3],
+        cache_write: pool.messages[idx].u[off + 4],
+    };
+}
+
+fn h_msg_error(pool: &MjPool, idx: i64, s_off: i64,
+               n_off: i64) -> MjError {
+    let error: MjError = MjError {
+        type_: pool.messages[idx].s[s_off],
+        message: pool.messages[idx].s[s_off + 1],
+        status: None,
+        retry_after_ms: None,
+    };
+    if pool.messages[idx].n[n_off] != 0 {
+        error.status = Some(pool.messages[idx].n[n_off + 1]);
+    };
+    if pool.messages[idx].n[n_off + 2] != 0 {
+        error.retry_after_ms = Some(pool.messages[idx].n[n_off + 3]);
+    };
+    return error;
+}
+
+fn h_show_comp_status(pool: &MjPool, idx: i64,
+                       show_extra: bool) -> Str {
+    let kind: i64 = pool.messages[idx].n[13];
+    if kind == 0 {
+        return str_cat(h_s("running:"),
+                       h_esc(pool.messages[idx].s[4]));
+    };
+    if kind == 1 {
+        let model: Str = h_s("-");
+        if pool.messages[idx].n[14] != 0 {
+            let m: MjModelRef = MjModelRef {
+                id: pool.messages[idx].s[14],
+                provider_id: pool.messages[idx].s[15],
+                variant: mj_clone_opt_str(
+                    &pool.messages[idx].o[10]),
+            };
+            model = h_show_model(&m);
+        };
+        let tokens: Str = h_s("-");
+        if pool.messages[idx].n[15] != 0 {
+            let t: MjTokens = h_msg_tokens(pool, idx, 7);
+            tokens = h_show_tokens(&t);
+        };
+        let extra: Str = h_s("{}");
+        if show_extra {
+            extra = h_show_opt_fields(pool,
+                                      pool.messages[idx].n[41]);
+            if pool.messages[idx].n[41] < 0 { extra = h_s("{}"); };
+        };
+        return str_cat(
+            str_cat(str_cat(h_s("completed:model="), model),
+                    str_cat(h_s(":cred="),
+                        h_opt(mj_clone_opt_str(
+                            &pool.messages[idx].o[5])))),
+            str_cat(
+                str_cat(str_cat(h_s(":native="),
+                            h_show_json_list(
+                                pool, pool.messages[idx].n[39])),
+                        str_cat(h_s(":extra="), extra)),
+                str_cat(
+                    str_cat(h_s(":summary="),
+                            h_esc(pool.messages[idx].s[4])),
+                    str_cat(
+                        str_cat(h_s(":cost="),
+                            h_opt_float(
+                                pool.messages[idx].n[34] != 0,
+                                pool.messages[idx].u[6])),
+                        str_cat(h_s(":tokens="), tokens)))));
+    };
+    let error: MjError = h_msg_error(pool, idx, 18, 25);
+    let tokens: Str = h_s("-");
+    if pool.messages[idx].n[15] != 0 {
+        let t: MjTokens = h_msg_tokens(pool, idx, 7);
+        tokens = h_show_tokens(&t);
+    };
+    return str_cat(
+        str_cat(str_cat(h_s("failed:"), h_show_error(&error)),
+                str_cat(h_s(":cost="),
+                    h_opt_float(pool.messages[idx].n[34] != 0,
+                                pool.messages[idx].u[6]))),
+        str_cat(h_s(":tokens="), tokens));
+}
+
+fn h_show_assistant(pool: &MjPool, idx: i64) -> Str {
+    let model: MjModelRef = MjModelRef {
+        id: pool.messages[idx].s[10],
+        provider_id: pool.messages[idx].s[11],
+        variant: mj_clone_opt_str(&pool.messages[idx].o[8]),
+    };
+    let content_parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pool.messages[idx].content) {
+        content_parts.push(
+            h_show_content(pool, pool.messages[idx].content[i]));
+        i = i + 1;
+    }
+    let snapshot: Str = h_s("-");
+    if pool.messages[idx].n[1] != 0 {
+        let files: Str = h_s("-");
+        let list_idx: i64 = pool.messages[idx].n[42];
+        if list_idx >= 0 {
+            let parts: Vec<Str> = Vec::new();
+            let j: i64 = 0;
+            while j < len(pool.str_lists[list_idx]) {
+                parts.push(h_esc(pool.str_lists[list_idx][j]));
+                j = j + 1;
+            }
+            files = str_cat(str_cat(h_s("["),
+                                    cp_concat(h_s(";"), &parts)),
+                            h_s("]"));
+        };
+        snapshot = str_cat(
+            str_cat(h_opt(mj_clone_opt_str(
+                        &pool.messages[idx].o[15])), h_s(":")),
+            str_cat(str_cat(h_opt(mj_clone_opt_str(
+                                &pool.messages[idx].o[16])),
+                            h_s(":")),
+                    files));
+    };
+    let tokens: Str = h_s("-");
+    if pool.messages[idx].n[2] != 0 {
+        let t: MjTokens = h_msg_tokens(pool, idx, 1);
+        tokens = h_show_tokens(&t);
+    };
+    let error: Str = h_s("-");
+    if pool.messages[idx].n[3] != 0 {
+        let e: MjError = h_msg_error(pool, idx, 16, 21);
+        error = h_show_error(&e);
+    };
+    let retry: Str = h_s("-");
+    if pool.messages[idx].n[4] != 0 {
+        let e: MjError = h_msg_error(pool, idx, 20, 29);
+        retry = str_cat(
+            str_cat(str_cat(cp_int_str(pool.messages[idx].n[5]),
+                            h_s("@")),
+                    cp_int_str(pool.messages[idx].n[6])),
+            str_cat(h_s(":"), h_show_error(&e)));
+    };
+    return str_cat(
+        str_cat(str_cat(h_s("assistant:"), h_show_base(pool, idx)),
+                str_cat(str_cat(h_s(":agent="),
+                                h_esc(pool.messages[idx].s[1])),
+                        str_cat(h_s(":model="),
+                                h_show_model(&model)))),
+        str_cat(
+            str_cat(str_cat(h_s(":cred="),
+                        h_opt(mj_clone_opt_str(
+                            &pool.messages[idx].o[0]))),
+                    str_cat(str_cat(h_s(":content=["),
+                                cp_concat(h_s("|"),
+                                          &content_parts)),
+                            h_s("]:snapshot="))),
+            str_cat(
+                str_cat(snapshot,
+                        str_cat(str_cat(h_s(":finish="),
+                                    h_opt(mj_clone_opt_str(
+                                        &pool.messages[idx].o[1]))),
+                                str_cat(h_s(":raw="),
+                                    h_opt(mj_clone_opt_str(
+                                        &pool.messages[idx].o[2]))))),
+                str_cat(
+                    str_cat(str_cat(h_s(":native="),
+                                h_show_opt_fields(
+                                    pool,
+                                    pool.messages[idx].n[40])),
+                            str_cat(h_s(":cost="),
+                                h_opt_float(
+                                    pool.messages[idx].n[33] != 0,
+                                    pool.messages[idx].u[0]))),
+                    str_cat(
+                        str_cat(str_cat(h_s(":tokens="), tokens),
+                                str_cat(h_s(":error="), error)),
+                        str_cat(
+                            str_cat(h_s(":retry="), retry),
+                            str_cat(
+                                str_cat(h_s(":tft="),
+                                    h_show_opt_time(
+                                        pool.messages[idx].n[7] != 0,
+                                        pool.messages[idx].n[8])),
+                                str_cat(
+                                    str_cat(h_s(":ts="),
+                                        h_show_opt_time(
+                                            pool.messages[idx].n[9]
+                                                != 0,
+                                            pool.messages[idx].n[10])),
+                                    str_cat(h_s(":tc="),
+                                        h_show_opt_time(
+                                            pool.messages[idx].n[11]
+                                                != 0,
+                                            pool.messages[idx].n[12]
+                                        ))))))))));
+}
+
+fn h_show_message(pool: &MjPool, idx: i64) -> Str {
+    let kind: i64 = pool.messages[idx].kind;
+    if kind == 0 {
+        return str_cat(
+            str_cat(str_cat(h_s("user:"), h_show_base(pool, idx)),
+                    str_cat(h_s(":text="),
+                            h_esc(pool.messages[idx].s[0]))),
+            str_cat(
+                str_cat(h_s(":files="),
+                    h_show_json_list(pool,
+                                     pool.messages[idx].n[36])),
+                str_cat(
+                    str_cat(h_s(":agents="),
+                        h_show_json_list(pool,
+                                         pool.messages[idx].n[37])),
+                    str_cat(h_s(":skills="),
+                        h_show_json_list(
+                            pool, pool.messages[idx].n[38])))));
+    };
+    if kind == 1 { return h_show_assistant(pool, idx); };
+    if kind == 2 || kind == 3 {
+        let name: Str = h_s("system:");
+        if kind == 3 { name = h_s("synthetic:"); };
+        return str_cat(
+            str_cat(str_cat(name, h_show_base(pool, idx)),
+                    str_cat(h_s(":text="),
+                            h_esc(pool.messages[idx].s[0]))),
+            str_cat(h_s(":desc="),
+                h_opt(mj_clone_opt_str(&pool.messages[idx].o[3]))));
+    };
+    if kind == 4 {
+        return str_cat(
+            str_cat(str_cat(h_s("agent-selected:"),
+                            h_show_base(pool, idx)),
+                    str_cat(h_s(":agent="),
+                            h_esc(pool.messages[idx].s[1]))),
+            str_cat(h_s(":prev="),
+                h_opt(mj_clone_opt_str(&pool.messages[idx].o[4]))));
+    };
+    if kind == 5 {
+        let model: MjModelRef = MjModelRef {
+            id: pool.messages[idx].s[10],
+            provider_id: pool.messages[idx].s[11],
+            variant: mj_clone_opt_str(&pool.messages[idx].o[8]),
+        };
+        let previous: Str = h_s("-");
+        if pool.messages[idx].n[0] != 0 {
+            let m: MjModelRef = MjModelRef {
+                id: pool.messages[idx].s[12],
+                provider_id: pool.messages[idx].s[13],
+                variant: mj_clone_opt_str(
+                    &pool.messages[idx].o[9]),
+            };
+            previous = h_show_model(&m);
+        };
+        return str_cat(
+            str_cat(str_cat(h_s("model-selected:"),
+                            h_show_base(pool, idx)),
+                    str_cat(h_s(":model="), h_show_model(&model))),
+            str_cat(h_s(":prev="), previous));
+    };
+    if kind == 6 {
+        let error: Str = h_s("-");
+        if pool.messages[idx].n[3] != 0 {
+            let e: MjError = h_msg_error(pool, idx, 16, 21);
+            error = h_show_error(&e);
+        };
+        return str_cat(
+            str_cat(str_cat(h_s("idle:"), h_show_base(pool, idx)),
+                    str_cat(h_s(":outcome="),
+                            h_esc(pool.messages[idx].s[2]))),
+            str_cat(h_s(":error="), error));
+    };
+    if kind == 7 {
+        return str_cat(
+            str_cat(str_cat(h_s("compaction:"),
+                            h_show_base(pool, idx)),
+                    str_cat(h_s(":reason="),
+                            h_esc(pool.messages[idx].s[3]))),
+            str_cat(h_s(":"),
+                    h_show_comp_status(pool, idx, true)));
+    };
+    if kind == 8 {
+        let previous: Str = h_s("-");
+        if pool.messages[idx].n[16] != 0 {
+            previous = str_cat(
+                str_cat(str_cat(
+                            h_esc(pool.messages[idx].s[23]),
+                            h_s(":")),
+                        h_opt(mj_clone_opt_str(
+                            &pool.messages[idx].o[14]))),
+                str_cat(str_cat(h_s(":"),
+                            h_opt(mj_clone_opt_str(
+                                &pool.messages[idx].o[12]))),
+                        str_cat(h_s(":"),
+                            h_opt(mj_clone_opt_str(
+                                &pool.messages[idx].o[13])))));
+        };
+        return str_cat(
+            str_cat(str_cat(h_s("location:"),
+                            h_show_base(pool, idx)),
+                    str_cat(h_s(":dir="),
+                            h_esc(pool.messages[idx].s[22]))),
+            str_cat(
+                str_cat(str_cat(h_s(":ws="),
+                            h_opt(mj_clone_opt_str(
+                                &pool.messages[idx].o[11]))),
+                        str_cat(h_s(":project="),
+                            h_opt(mj_clone_opt_str(
+                                &pool.messages[idx].o[6])))),
+                str_cat(str_cat(h_s(":subpath="),
+                            h_opt(mj_clone_opt_str(
+                                &pool.messages[idx].o[7]))),
+                        str_cat(h_s(":prev="), previous))));
+    };
+    if kind == 9 {
+        return str_cat(
+            str_cat(str_cat(h_s("skill:"), h_show_base(pool, idx)),
+                    str_cat(h_s(":skill="),
+                            h_esc(pool.messages[idx].s[5]))),
+            str_cat(str_cat(h_s(":name="),
+                            h_esc(pool.messages[idx].s[6])),
+                    str_cat(h_s(":text="),
+                            h_esc(pool.messages[idx].s[0]))));
+    };
+    let output: Str = h_s("-");
+    if pool.messages[idx].n[17] != 0 {
+        output = str_cat(
+            str_cat(str_cat(h_esc(pool.messages[idx].s[24]),
+                            h_s(":")),
+                    cp_int_str(pool.messages[idx].n[18])),
+            str_cat(str_cat(h_s(":"),
+                            cp_int_str(pool.messages[idx].n[19])),
+                    str_cat(h_s(":"),
+                            h_bool(pool.messages[idx].n[20]
+                                   != 0))));
+    };
+    return str_cat(
+        str_cat(str_cat(h_s("shell:"), h_show_base(pool, idx)),
+                str_cat(str_cat(h_s(":id="),
+                                h_esc(pool.messages[idx].s[7])),
+                        str_cat(h_s(":cmd="),
+                                h_esc(pool.messages[idx].s[8])))),
+        str_cat(
+            str_cat(str_cat(h_s(":status="),
+                            h_esc(pool.messages[idx].s[9])),
+                    str_cat(h_s(":exit="),
+                        h_opt_float(pool.messages[idx].n[35] != 0,
+                                    pool.messages[idx].u[12]))),
+            str_cat(str_cat(h_s(":output="), output),
+                    str_cat(h_s(":tc="),
+                        h_show_opt_time(
+                            pool.messages[idx].n[11] != 0,
+                            pool.messages[idx].n[12])))));
+}
+
+fn h_show_entry(pool: &MjPool, entry: &CpEntry) -> Str {
+    if entry.is_compaction {
+        let idx: i64 = entry.index;
+        let reason: Str = h_s("auto");
+        if cp_eq(pool.messages[idx].s[3], "manual") {
+            reason = h_s("manual");
+        };
+        return str_cat(
+            str_cat(str_cat(h_s("comp(compaction:"),
+                            h_show_base(pool, idx)),
+                    str_cat(h_s(":reason="), h_esc(reason))),
+            str_cat(str_cat(h_s(":"),
+                            h_show_comp_status(pool, idx, false)),
+                    h_s(")")));
+    };
+    return str_cat(str_cat(h_s("msg("),
+                           h_show_message(pool, entry.index)),
+                   h_s(")"));
+}
+
+fn h_show_entries(pool: &MjPool, entries: &Vec<CpEntry>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        parts.push(h_show_entry(pool, &entries[i]));
+        i = i + 1;
+    }
+    return str_cat(
+        str_cat(str_cat(cp_int_str(len(entries)), h_s(":[")),
+                cp_concat(h_s("\n"), &parts)),
+        h_s("]"));
+}
+
+fn h_show_history(pool: &MjPool, history: &Vec<i64>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(history) {
+        parts.push(h_show_message(pool, history[i]));
+        i = i + 1;
+    }
+    return str_cat(
+        str_cat(str_cat(cp_int_str(len(history)), h_s(":[")),
+                cp_concat(h_s("\n"), &parts)),
+        h_s("]"));
+}
+
+// ---------- builders (mirrored in the oracle) ----------
+
+fn h_mk_s(pool: &MjPool, kind: i64, id: Str) -> i64 {
+    let base: MjBase = MjBase {
+        id: id, metadata: None, time_created: h_fixed_time(),
+    };
+    return mj_msg_push_new(pool, kind, &base);
+}
+
+fn h_user_ss(pool: &MjPool, id: Str, text: Str) -> i64 {
+    let idx: i64 = h_mk_s(pool, 0, id);
+    pool.messages[idx].s[0] = text;
+    return idx;
+}
+
+fn h_assistant_s(pool: &MjPool, id: Str, agent: string,
+                 model: &MjModelRef, content: &Vec<i64>) -> i64 {
+    let idx: i64 = h_mk_s(pool, 1, id);
+    pool.messages[idx].s[1] = h_s(agent);
+    pool.messages[idx].s[10] = model.id;
+    pool.messages[idx].s[11] = model.provider_id;
+    pool.messages[idx].o[8] = mj_clone_opt_str(&model.variant);
+    let i: i64 = 0;
+    while i < len(content) {
+        pool.messages[idx].content.push(content[i]);
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn h_c_tool_s(pool: &MjPool, id: Str, name: string) -> i64 {
+    let c: i64 = mj_content_push_new(pool, 3);
+    pool.contents[c].s[2] = id;
+    pool.contents[c].s[3] = h_s(name);
+    pool.contents[c].n[8] = h_fixed_time();
+    return c;
+}
+
+
+
+fn h_model(id: string, provider: string, has_variant: bool,
+           variant: string) -> MjModelRef {
+    let v: Option<Str> = None;
+    if has_variant { v = Some(h_s(variant)); };
+    return MjModelRef {
+        id: h_s(id), provider_id: h_s(provider), variant: v,
+    };
+}
+
+fn h_tokens(input: f64, output: f64, reasoning: f64,
+            cache_read: f64, cache_write: f64) -> MjTokens {
+    return MjTokens {
+        input: f64_to_bits(input),
+        output: f64_to_bits(output),
+        reasoning: f64_to_bits(reasoning),
+        cache_read: f64_to_bits(cache_read),
+        cache_write: f64_to_bits(cache_write),
+    };
+}
+
+fn h_error(type_: string, message: string) -> MjError {
+    return MjError {
+        type_: h_s(type_), message: h_s(message),
+        status: None, retry_after_ms: None,
+    };
+}
+
+fn h_mk(pool: &MjPool, kind: i64, id: string) -> i64 {
+    let base: MjBase = MjBase {
+        id: h_s(id), metadata: None,
+        time_created: h_fixed_time(),
+    };
+    return mj_msg_push_new(pool, kind, &base);
+}
+
+fn h_user(pool: &MjPool, id: string, text: string) -> i64 {
+    let idx: i64 = h_mk(pool, 0, id);
+    pool.messages[idx].s[0] = h_s(text);
+    return idx;
+}
+
+fn h_user_s(pool: &MjPool, id: string, text: Str) -> i64 {
+    let idx: i64 = h_mk(pool, 0, id);
+    pool.messages[idx].s[0] = text;
+    return idx;
+}
+
+fn h_assistant(pool: &MjPool, id: string, agent: string,
+               model: &MjModelRef, content: &Vec<i64>) -> i64 {
+    let idx: i64 = h_mk(pool, 1, id);
+    pool.messages[idx].s[1] = h_s(agent);
+    pool.messages[idx].s[10] = model.id;
+    pool.messages[idx].s[11] = model.provider_id;
+    pool.messages[idx].o[8] = mj_clone_opt_str(&model.variant);
+    let i: i64 = 0;
+    while i < len(content) {
+        pool.messages[idx].content.push(content[i]);
+        i = i + 1;
+    }
+    return idx;
+}
+
+fn h_system(pool: &MjPool, id: string, text: string) -> i64 {
+    let idx: i64 = h_mk(pool, 2, id);
+    pool.messages[idx].s[0] = h_s(text);
+    return idx;
+}
+
+fn h_synthetic(pool: &MjPool, id: string, text: string) -> i64 {
+    let idx: i64 = h_mk(pool, 3, id);
+    pool.messages[idx].s[0] = h_s(text);
+    return idx;
+}
+
+fn h_shell(pool: &MjPool, id: string, command: string,
+           output: Str) -> i64 {
+    let idx: i64 = h_mk(pool, 10, id);
+    pool.messages[idx].s[7] = h_s("sh1");
+    pool.messages[idx].s[8] = h_s(command);
+    pool.messages[idx].s[9] = h_s("exited");
+    pool.messages[idx].n[35] = 1;
+    pool.messages[idx].u[12] = f64_to_bits(0.0);
+    pool.messages[idx].n[17] = 1;
+    pool.messages[idx].s[24] = output;
+    pool.messages[idx].n[18] = cp_len(output);
+    pool.messages[idx].n[19] = cp_len(output);
+    pool.messages[idx].n[20] = 0;
+    pool.messages[idx].n[11] = 1;
+    pool.messages[idx].n[12] = h_fixed_time();
+    return idx;
+}
+
+fn h_compaction_msg(pool: &MjPool, id: string, reason: string,
+                    status_kind: i64) -> i64 {
+    let idx: i64 = h_mk(pool, 7, id);
+    pool.messages[idx].s[3] = h_s(reason);
+    pool.messages[idx].n[13] = status_kind;
+    return idx;
+}
+
+fn h_completed_status(pool: &MjPool, idx: i64,
+                      summary: string) -> void {
+    pool.messages[idx].n[13] = 1;
+    pool.messages[idx].s[4] = h_s(summary);
+}
+
+fn h_c_text(pool: &MjPool, text: string) -> i64 {
+    let c: i64 = mj_content_push_new(pool, 0);
+    pool.contents[c].s[0] = h_s(text);
+    return c;
+}
+
+fn h_c_text_s(pool: &MjPool, text: Str) -> i64 {
+    let c: i64 = mj_content_push_new(pool, 0);
+    pool.contents[c].s[0] = text;
+    return c;
+}
+
+fn h_c_reasoning(pool: &MjPool, text: string) -> i64 {
+    let c: i64 = mj_content_push_new(pool, 1);
+    pool.contents[c].s[0] = h_s(text);
+    return c;
+}
+
+fn h_c_tool(pool: &MjPool, id: string, name: string) -> i64 {
+    let c: i64 = mj_content_push_new(pool, 3);
+    pool.contents[c].s[2] = h_s(id);
+    pool.contents[c].s[3] = h_s(name);
+    pool.contents[c].n[8] = h_fixed_time();
+    return c;
+}
+
+fn h_st_streaming(pool: &MjPool, c: i64, input: string) -> void {
+    pool.contents[c].n[6] = 0;
+    pool.contents[c].s[4] = h_s(input);
+}
+
+fn h_st_running(pool: &MjPool, c: i64,
+                input: Vec<JsonField>) -> void {
+    pool.contents[c].n[6] = 1;
+    pool.contents[c].n[19] = mj_pool_add_field_list(pool, input);
+    let metadata: Vec<JsonField> = Vec::new();
+    pool.contents[c].n[20] = mj_pool_add_field_list(pool, metadata);
+    pool.contents[c].n[7] = 1;
+}
+
+fn h_st_completed(pool: &MjPool, c: i64, input: Vec<JsonField>,
+                  content: &Vec<i64>) -> void {
+    pool.contents[c].n[6] = 2;
+    pool.contents[c].n[19] = mj_pool_add_field_list(pool, input);
+    pool.contents[c].n[17] = 1;
+    let i: i64 = 0;
+    while i < len(content) {
+        pool.contents[c].state_content.push(content[i]);
+        i = i + 1;
+    }
+}
+
+fn h_st_error(pool: &MjPool, c: i64, input: Vec<JsonField>,
+              error: &MjError) -> void {
+    pool.contents[c].n[6] = 3;
+    pool.contents[c].n[19] = mj_pool_add_field_list(pool, input);
+    pool.contents[c].s[5] = error.type_;
+    pool.contents[c].s[6] = error.message;
+    match error.status {
+        Some(status) => {
+            pool.contents[c].n[13] = 1;
+            pool.contents[c].n[14] = status;
+        },
+        None => { }
+    };
+    match error.retry_after_ms {
+        Some(ms) => {
+            pool.contents[c].n[15] = 1;
+            pool.contents[c].n[16] = ms;
+        },
+        None => { }
+    };
+}
+
+fn h_tc_text(pool: &MjPool, text: Str) -> i64 {
+    pool.tool_contents.push(mj_tool_content_new(0));
+    let idx: i64 = len(pool.tool_contents) - 1;
+    pool.tool_contents[idx].text = text;
+    return idx;
+}
+
+fn h_tc_file(pool: &MjPool, uri: string, mime: string,
+             has_name: bool, name: string) -> i64 {
+    pool.tool_contents.push(mj_tool_content_new(1));
+    let idx: i64 = len(pool.tool_contents) - 1;
+    pool.tool_contents[idx].uri = h_s(uri);
+    pool.tool_contents[idx].mime = h_s(mime);
+    if has_name {
+        pool.tool_contents[idx].name = Some(h_s(name));
+    };
+    return idx;
+}
+
+fn h_entries(pool: &MjPool, history: &Vec<i64>) -> Vec<CpEntry> {
+    let out: Vec<CpEntry> = Vec::new();
+    cp_entries_of_history(pool, history, &out);
+    return out;
+}
+
+fn h_set_metadata(pool: &MjPool, idx: i64,
+                  fields: Vec<JsonField>) -> void {
+    pool.messages[idx].n[43] = mj_pool_add_field_list(pool, fields);
+}
+
+fn h_set_user_files(pool: &MjPool, idx: i64,
+                    files: Vec<Json>) -> void {
+    pool.messages[idx].n[36] = mj_pool_add_json_list(pool, files);
+}
+
+fn h_set_user_skills(pool: &MjPool, idx: i64,
+                     skills: Vec<Json>) -> void {
+    pool.messages[idx].n[38] = mj_pool_add_json_list(pool, skills);
+}
+
+fn h_set_assistant_tokens(pool: &MjPool, idx: i64,
+                          tokens: &MjTokens) -> void {
+    pool.messages[idx].n[2] = 1;
+    pool.messages[idx].u[1] = tokens.input;
+    pool.messages[idx].u[2] = tokens.output;
+    pool.messages[idx].u[3] = tokens.reasoning;
+    pool.messages[idx].u[4] = tokens.cache_read;
+    pool.messages[idx].u[5] = tokens.cache_write;
+}
+
+fn h_set_assistant_error(pool: &MjPool, idx: i64,
+                         error: &MjError) -> void {
+    pool.messages[idx].n[3] = 1;
+    pool.messages[idx].s[16] = error.type_;
+    pool.messages[idx].s[17] = error.message;
+    match error.status {
+        Some(status) => {
+            pool.messages[idx].n[21] = 1;
+            pool.messages[idx].n[22] = status;
+        },
+        None => { }
+    };
+    match error.retry_after_ms {
+        Some(ms) => {
+            pool.messages[idx].n[23] = 1;
+            pool.messages[idx].n[24] = ms;
+        },
+        None => { }
+    };
+}
+
+// Json builders.
+fn h_jstr(s: string) -> Json { return Json::Text(h_s(s)); }
+fn h_jstrs(s: Str) -> Json { return Json::Text(s); }
+fn h_jint(i: i64) -> Json { return Json::Int(i); }
+fn h_jbool(b: bool) -> Json { return Json::Bool(b); }
+fn h_jfloat(f: f64) -> Json { return Json::Float(f64_to_bits(f)); }
+
+fn h_f(fields: &Vec<JsonField>, key: string, value: Json) -> void {
+    fields.push(JsonField { key: h_s(key), value: value });
+}
+
+fn h_jobj(fields: Vec<JsonField>) -> Json {
+    return Json::Obj(fields);
+}
+
+fn h_jarr(items: Vec<Json>) -> Json { return Json::Arr(items); }
+
+fn h_jpush(items: &Vec<Json>, value: Json) -> void {
+    items.push(value);
+}
+
+// JsonT builders.
+fn h_jt_str(s: string) -> JsonT { return JsonT::JString(h_s(s)); }
+fn h_jt_num(raw: string) -> JsonT { return JsonT::JNumber(h_s(raw)); }
+fn h_jt_bool(b: bool) -> JsonT { return JsonT::JBool(b); }
+
+fn h_jtf(fields: &Vec<JsonTField>, key: string,
+         value: JsonT) -> void {
+    fields.push(JsonTField { key: h_s(key), value: value });
+}
+
+fn h_jt_obj(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+
+fn h_repeat(s: string, n: i64) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, h_s(s));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_hist1(a: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_hist2(a: i64, b: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+fn h_hist3(a: i64, b: i64, c: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    return out;
+}
+
+fn h_hist4(a: i64, b: i64, c: i64, d: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    out.push(d);
+    return out;
+}
+
+// ---------- section 1: settings ----------
+
+fn h_percent_text(i: i64) -> Str {
+    if i == 0 { return h_s(""); };
+    if i == 1 { return h_s("%"); };
+    if i == 2 { return h_s("5%"); };
+    if i == 3 { return h_s("15%"); };
+    if i == 4 { return h_s("99%"); };
+    if i == 5 { return h_s("100%"); };
+    if i == 6 { return h_s("0%"); };
+    if i == 7 { return h_s("01%"); };
+    if i == 8 { return h_s("1.5%"); };
+    if i == 9 { return h_s("12.34%"); };
+    if i == 10 { return h_s("123%"); };
+    if i == 11 { return h_s("1.%"); };
+    if i == 12 { return h_s(".5%"); };
+    if i == 13 { return h_s("5%%"); };
+    if i == 14 { return h_s(" 5%"); };
+    if i == 15 { return h_s("5 %"); };
+    if i == 16 { return h_s("9.999999999999999999%"); };
+    if i == 17 { return h_s("1e1%"); };
+    if i == 18 { return h_s("-5%"); };
+    if i == 19 { return h_s("5.5.5%"); };
+    if i == 20 { return h_s("00.5%"); };
+    if i == 21 { return h_s("10.0%"); };
+    if i == 22 { return h_s("0.5%"); };
+    if i == 23 { return h_s("99.99%"); };
+    if i == 24 { return h_s("5a%"); };
+    return h_s("a5%");
+}
+
+fn h_buffer_value_a(i: i64) -> JsonT {
+    if i == 0 { return h_jt_str("15%"); };
+    if i == 1 { return h_jt_str("x"); };
+    if i == 2 { return h_jt_num("100"); };
+    return h_jt_num("0");
+}
+
+fn h_buffer_value_b(i: i64) -> JsonT {
+    if i == 4 { return h_jt_num("-1"); };
+    if i == 5 { return h_jt_num("1.5"); };
+    if i == 6 { return h_jt_num("1e3"); };
+    return h_jt_num("9007199254740992");
+}
+
+fn h_buffer_value_c(i: i64) -> JsonT {
+    if i == 8 { return h_jt_num("9007199254740991"); };
+    if i == 9 { return h_jt_bool(true); };
+    if i == 10 { return JsonT::JNull; };
+    let empty: Vec<JsonT> = Vec::new();
+    return JsonT::JArray(empty);
+}
+
+fn h_buffer_value_d(i: i64) -> JsonT {
+    if i == 12 {
+        let empty: Vec<JsonTField> = Vec::new();
+        return JsonT::JObject(empty);
+    };
+    if i == 13 { return h_jt_num(" 12"); };
+    if i == 14 { return h_jt_num("12 "); };
+    return h_jt_num("1_000");
+}
+
+fn h_buffer_value_e(i: i64) -> JsonT {
+    if i == 16 { return h_jt_num("0x10"); };
+    if i == 17 { return h_jt_num("inf"); };
+    if i == 18 { return h_jt_num("nan"); };
+    return h_jt_num("+7");
+}
+
+fn h_buffer_value_f(i: i64) -> JsonT {
+    if i == 20 { return h_jt_num("-0"); };
+    if i == 21 { return h_jt_num("1e100"); };
+    return h_jt_str("5");
+}
+
+fn h_buffer_value(i: i64) -> JsonT {
+    if i < 4 { return h_buffer_value_a(i); };
+    if i < 8 { return h_buffer_value_b(i); };
+    if i < 12 { return h_buffer_value_c(i); };
+    if i < 16 { return h_buffer_value_d(i); };
+    if i < 20 { return h_buffer_value_e(i); };
+    return h_buffer_value_f(i);
+}
+
+fn h_section_settings() -> void {
+    let defaults: CpSettings = cp_default_settings();
+    h_line("default_settings", h_show_settings(&defaults));
+    let i: i64 = 0;
+    while i < 26 {
+        let text: Str = h_percent_text(i);
+        let result: Str = h_s("-");
+        match cp_parse_percent(text) {
+            Some(bits) => { result = h_hex64(bits); },
+            None => { }
+        };
+        h_line_i("parse_percent_", i,
+                 str_cat(str_cat(h_esc(text), h_s("->")), result));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 23 {
+        let value: JsonT = h_buffer_value(i);
+        let buffer: CpBuffer = cp_buffer_of_json(&value);
+        h_line_i("buffer_of_json_", i,
+                 str_cat(str_cat(h_show_json_t(&value), h_s("->")),
+                         h_show_buffer(&buffer)));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 23 {
+        let value: JsonT = h_buffer_value(i);
+        h_line_i("non_negative_int_", i,
+                 str_cat(str_cat(h_show_json_t(&value), h_s("->")),
+                         h_opt_int(cp_non_negative_int(&value))));
+        i = i + 1;
+    }
+    h_section_settings_cases_a();
+    h_section_settings_cases_b();
+    h_section_settings_cases_c();
+}
+
+fn h_settings_case(i: i64, value: JsonT) -> void {
+    let settings: CpSettings = cp_settings_of_json(&value);
+    h_line_i("settings_of_json_", i, h_show_settings(&settings));
+}
+
+fn h_section_settings_cases_a() -> void {
+    h_settings_case(0, JsonT::JNull);
+    h_settings_case(1, h_jt_bool(true));
+    h_settings_case(2, h_jt_num("3"));
+    h_settings_case(3, h_jt_str("x"));
+    let empty_arr: Vec<JsonT> = Vec::new();
+    h_settings_case(4, JsonT::JArray(empty_arr));
+    let f5: Vec<JsonTField> = Vec::new();
+    h_settings_case(5, h_jt_obj(f5));
+    let f6: Vec<JsonTField> = Vec::new();
+    h_jtf(&f6, "auto", h_jt_bool(false));
+    h_jtf(&f6, "background", h_jt_bool(false));
+    let keep6: Vec<JsonTField> = Vec::new();
+    h_jtf(&keep6, "tokens", h_jt_num("5000"));
+    h_jtf(&f6, "keep", h_jt_obj(keep6));
+    h_jtf(&f6, "buffer", h_jt_str("20%"));
+    h_settings_case(6, h_jt_obj(f6));
+}
+
+fn h_section_settings_cases_b() -> void {
+    let f7: Vec<JsonTField> = Vec::new();
+    h_jtf(&f7, "preserve_recent_tokens", h_jt_num("7000"));
+    h_jtf(&f7, "reserved", h_jt_num("9000"));
+    h_settings_case(7, h_jt_obj(f7));
+    let f8: Vec<JsonTField> = Vec::new();
+    let keep8: Vec<JsonTField> = Vec::new();
+    h_jtf(&keep8, "tokens", h_jt_num("-1"));
+    h_jtf(&f8, "keep", h_jt_obj(keep8));
+    h_jtf(&f8, "preserve_recent_tokens", h_jt_num("7000"));
+    h_jtf(&f8, "buffer", h_jt_str("bad"));
+    h_jtf(&f8, "reserved", h_jt_str("10%"));
+    h_settings_case(8, h_jt_obj(f8));
+    let f9: Vec<JsonTField> = Vec::new();
+    let keep9: Vec<JsonTField> = Vec::new();
+    h_jtf(&keep9, "tokens", h_jt_num("5000"));
+    h_jtf(&f9, "keep", h_jt_obj(keep9));
+    h_jtf(&f9, "preserve_recent_tokens", h_jt_num("7000"));
+    h_jtf(&f9, "buffer", h_jt_num("1000"));
+    h_jtf(&f9, "reserved", h_jt_num("9000"));
+    h_settings_case(9, h_jt_obj(f9));
+    let f10: Vec<JsonTField> = Vec::new();
+    h_jtf(&f10, "keep", h_jt_num("5000"));
+    h_jtf(&f10, "auto", h_jt_str("yes"));
+    h_jtf(&f10, "background", h_jt_num("1"));
+    h_jtf(&f10, "prune", h_jt_bool(true));
+    h_jtf(&f10, "tail_turns", h_jt_num("3"));
+    h_settings_case(10, h_jt_obj(f10));
+}
+
+fn h_section_settings_cases_c() -> void {
+    let f11: Vec<JsonTField> = Vec::new();
+    let keep11a: Vec<JsonTField> = Vec::new();
+    h_jtf(&keep11a, "tokens", h_jt_str("5000"));
+    h_jtf(&f11, "keep", h_jt_obj(keep11a));
+    let keep11b: Vec<JsonTField> = Vec::new();
+    h_jtf(&keep11b, "tokens", h_jt_num("1111"));
+    h_jtf(&f11, "keep", h_jt_obj(keep11b));
+    h_settings_case(11, h_jt_obj(f11));
+    let f12: Vec<JsonTField> = Vec::new();
+    h_jtf(&f12, "auto", h_jt_bool(false));
+    h_jtf(&f12, "auto", h_jt_bool(true));
+    h_jtf(&f12, "buffer", h_jt_num("0"));
+    h_settings_case(12, h_jt_obj(f12));
+    let f13: Vec<JsonTField> = Vec::new();
+    let keep13: Vec<JsonTField> = Vec::new();
+    h_jtf(&f13, "keep", h_jt_obj(keep13));
+    h_jtf(&f13, "buffer", JsonT::JNull);
+    h_settings_case(13, h_jt_obj(f13));
+    // settings_of_config over extra projections.
+    let e0: Vec<JsonTField> = Vec::new();
+    h_config_case(0, &e0);
+    let e1: Vec<JsonTField> = Vec::new();
+    let c1: Vec<JsonTField> = Vec::new();
+    h_jtf(&c1, "auto", h_jt_bool(false));
+    h_jtf(&e1, "compaction", h_jt_obj(c1));
+    h_config_case(1, &e1);
+    let e2: Vec<JsonTField> = Vec::new();
+    h_jtf(&e2, "compaction", h_jt_num("3"));
+    h_config_case(2, &e2);
+    let e3: Vec<JsonTField> = Vec::new();
+    h_jtf(&e3, "other", h_jt_bool(true));
+    let c3: Vec<JsonTField> = Vec::new();
+    let keep3: Vec<JsonTField> = Vec::new();
+    h_jtf(&keep3, "tokens", h_jt_num("42"));
+    h_jtf(&c3, "keep", h_jt_obj(keep3));
+    h_jtf(&e3, "compaction", h_jt_obj(c3));
+    let c3b: Vec<JsonTField> = Vec::new();
+    h_jtf(&c3b, "auto", h_jt_bool(false));
+    h_jtf(&e3, "compaction", h_jt_obj(c3b));
+    h_config_case(3, &e3);
+}
+
+fn h_config_case(i: i64, extra: &Vec<JsonTField>) -> void {
+    let settings: CpSettings = cp_settings_of_config(extra);
+    h_line_i("settings_of_config_", i, h_show_settings(&settings));
+}
+
+fn main() -> i64 {
+    h_section_settings();
+    h_section_estimate();
+    h_section_compaction();
+    h_section_recent();
+    h_section_shaped();
+    h_section_split();
+    h_section_prompt();
+    h_section_transcript();
+    h_section_plan();
+    h_section_window();
+    return 0;
+}
+
+// ---------- section 2: constants / estimate / limit ----------
+
+fn h_section_estimate() -> void {
+    let steps: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < cp_shrink_step_count() {
+        steps.push(h_float_s(cp_shrink_step(i)));
+        i = i + 1;
+    }
+    h_line("shrink_steps", cp_concat(h_s(";"), &steps));
+    let constants: Vec<Str> = Vec::new();
+    constants.push(cp_int_str(cp_reserve_min()));
+    constants.push(h_float_s(cp_reserve_share()));
+    constants.push(cp_int_str(cp_unknown_window()));
+    constants.push(cp_int_str(cp_summary_output_floor()));
+    constants.push(cp_int_str(cp_transcript_clip()));
+    constants.push(cp_int_str(cp_image_token_estimate()));
+    constants.push(cp_int_str(cp_pdf_token_estimate()));
+    constants.push(cp_int_str(cp_video_base64_per_token()));
+    constants.push(cp_int_str(cp_audio_base64_per_token()));
+    constants.push(cp_int_str(cp_precompute_lead()));
+    constants.push(cp_int_str(cp_cache_lifetime_ms()));
+    constants.push(cp_int_str(cp_cache_margin_ms()));
+    constants.push(h_float_s(cp_precomputed_tail_share()));
+    constants.push(cp_int_str(cp_precompute_max_failures()));
+    constants.push(cp_int_str(cp_tool_output_max_chars()));
+    constants.push(cp_int_str(cp_outputs_clipped()));
+    constants.push(cp_int_str(cp_outputs_removed()));
+    constants.push(cp_int_str(cp_user_only()));
+    constants.push(cp_int_str(cp_omitted_level()));
+    let levels: Vec<Str> = Vec::new();
+    i = 0;
+    while i < cp_transcript_level_count() {
+        levels.push(cp_int_str(cp_transcript_level(i)));
+        i = i + 1;
+    }
+    constants.push(cp_concat(h_s(","), &levels));
+    constants.push(cp_int_str(cp_output_token_fallback()));
+    constants.push(cp_int_str(cp_output_token_max()));
+    constants.push(cp_int_str(cp_output_token_min()));
+    constants.push(h_float_s(cp_estimate_error()));
+    h_line("constants", cp_concat(h_s(":"), &constants));
+    h_section_estimate_texts();
+    h_section_estimate_media();
+    h_section_estimate_limits();
+    h_section_estimate_outputs();
+    let total_est: CpEstimate = CpEstimate {
+        measured: 100, estimated: 23,
+    };
+    h_line("total", cp_int_str(cp_total(&total_est)));
+}
+
+fn h_estimate_text_case(i: i64) -> Str {
+    if i == 0 { return h_s(""); };
+    if i == 1 { return h_s("a"); };
+    if i == 2 { return h_s("ab"); };
+    if i == 3 { return h_s("abc"); };
+    if i == 4 { return h_s("abcd"); };
+    if i == 5 { return h_s("abcdef"); };
+    if i == 6 { return h_s("abcdefghij"); };
+    if i == 7 { return h_s("é"); };
+    if i == 8 { return h_s("€"); };
+    if i == 9 { return h_s("😀"); };
+    if i == 10 { return cp_byte_str(255); };
+    if i == 11 { return cp_byte_str(195); };
+    if i == 12 {
+        return str_cat(str_cat(h_s("a"), h_s("😀")), h_s("b"));
+    };
+    if i == 13 {
+        return str_cat(cp_byte_str(240), cp_byte_str(159));
+    };
+    if i == 14 {
+        return str_cat(cp_byte_str(226), cp_byte_str(130));
+    };
+    return h_repeat("x", 100);
+}
+
+fn h_section_estimate_texts() -> void {
+    let i: i64 = 0;
+    while i < 16 {
+        let text: Str = h_estimate_text_case(i);
+        h_line_i("utf16_", i,
+                 str_cat(str_cat(cp_int_str(cp_utf16_length(text)),
+                                 h_s(":")),
+                         cp_int_str(cp_estimate_text(text))));
+        i = i + 1;
+    }
+}
+
+fn h_media_case(i: i64, mime_out: &Vec<Str>) -> i64 {
+    // Returns base64_length; mime pushed into mime_out[0].
+    let mime: Str = h_s("");
+    let length: i64 = 0;
+    if i == 0 { mime = h_s("image/png"); length = 0; }
+    else if i == 1 { mime = h_s("IMAGE/PNG"); length = 100; }
+    else if i == 2 { mime = h_s("image"); length = 100; }
+    else if i == 3 { mime = h_s("application/pdf"); length = 5; }
+    else if i == 4 { mime = h_s("Application/PDF"); length = 5; }
+    else if i == 5 { mime = h_s("video/mp4"); length = 0; }
+    else if i == 6 { mime = h_s("video/mp4"); length = 1; }
+    else if i == 7 { mime = h_s("video/mp4"); length = 499; }
+    else if i == 8 { mime = h_s("video/mp4"); length = 500; }
+    else if i == 9 { mime = h_s("video/mp4"); length = 501; }
+    else if i == 10 { mime = h_s("video/mp4"); length = 100000; }
+    else if i == 11 { mime = h_s("audio/mpeg"); length = 0; }
+    else if i == 12 { mime = h_s("audio/mpeg"); length = 649; }
+    else if i == 13 { mime = h_s("audio/mpeg"); length = 650; }
+    else if i == 14 { mime = h_s("audio/mpeg"); length = 651; }
+    else if i == 15 { mime = h_s("audio/mpeg"); length = 100000; }
+    else if i == 16 { mime = h_s("text/plain"); length = 1000; }
+    else if i == 17 { mime = h_s(""); length = 1000; }
+    else if i == 18 { mime = h_s("video/"); length = -100; }
+    else { mime = h_s("audio/"); length = -100; };
+    mime_out[0] = mime;
+    return length;
+}
+
+fn h_section_estimate_media() -> void {
+    let holder: Vec<Str> = Vec::new();
+    holder.push(h_s(""));
+    let i: i64 = 0;
+    while i < 20 {
+        let length: i64 = h_media_case(i, &holder);
+        h_line_i("estimate_media_", i,
+                 cp_int_str(cp_estimate_media(holder[0], length)));
+        i = i + 1;
+    }
+}
+
+fn h_limit_case(i: i64) -> CpLimit {
+    if i == 0 { return CpLimit { context: 0, input: 0, output: 0 }; };
+    if i == 1 {
+        return CpLimit { context: 200000, input: 0, output: 0 };
+    };
+    if i == 2 {
+        return CpLimit { context: 0, input: 100000, output: 0 };
+    };
+    if i == 3 {
+        return CpLimit { context: 200000, input: 100000, output: 0 };
+    };
+    if i == 4 {
+        return CpLimit { context: 100000, input: 200000, output: 0 };
+    };
+    if i == 5 {
+        return CpLimit { context: 1000, input: 0, output: 0 };
+    };
+    if i == 6 {
+        return CpLimit { context: 32000, input: 0, output: 0 };
+    };
+    if i == 7 {
+        return CpLimit { context: 31999, input: 0, output: 0 };
+    };
+    if i == 8 {
+        return CpLimit { context: -5, input: -10, output: 0 };
+    };
+    return CpLimit { context: 200000, input: 200000, output: 8192 };
+}
+
+fn h_buffer_case(i: i64) -> CpBuffer {
+    if i == 0 { return cp_buffer_none(); };
+    if i == 1 {
+        return CpBuffer {
+            kind: 1, percent_bits: f64_to_bits(10.0), tokens: 0,
+        };
+    };
+    if i == 2 {
+        return CpBuffer {
+            kind: 1, percent_bits: f64_to_bits(100.0), tokens: 0,
+        };
+    };
+    if i == 3 {
+        return CpBuffer {
+            kind: 1, percent_bits: f64_to_bits(150.0), tokens: 0,
+        };
+    };
+    if i == 4 {
+        return CpBuffer { kind: 2, percent_bits: 0, tokens: 1000 };
+    };
+    if i == 5 {
+        return CpBuffer { kind: 2, percent_bits: 0, tokens: 200000 };
+    };
+    if i == 6 {
+        return CpBuffer { kind: 2, percent_bits: 0, tokens: 199999 };
+    };
+    if i == 7 {
+        return CpBuffer { kind: 2, percent_bits: 0, tokens: 0 };
+    };
+    return CpBuffer {
+        kind: 1, percent_bits: f64_to_bits(0.5), tokens: 0,
+    };
+}
+
+fn h_section_estimate_limits() -> void {
+    let i: i64 = 0;
+    while i < 10 {
+        let limit: CpLimit = h_limit_case(i);
+        h_line_i("input_window_", i,
+                 cp_int_str(cp_input_window(&limit)));
+        let j: i64 = 0;
+        while j < 9 {
+            let buffer: CpBuffer = h_buffer_case(j);
+            h_line_ij("ceiling_", i, j,
+                      str_cat(str_cat(
+                          h_float_s(cp_calculate_ceiling(&limit,
+                                                         &buffer)),
+                          h_s(":")),
+                          cp_int_str(cp_cap(&limit, &buffer))));
+            j = j + 1;
+        }
+        let outputs: Vec<i64> = Vec::new();
+        outputs.push(16000);
+        outputs.push(0);
+        outputs.push(100000);
+        outputs.push(-5);
+        outputs.push(8000);
+        j = 0;
+        while j < 5 {
+            h_line_ij("summary_room_", i, j,
+                      cp_int_str(cp_summary_room(&limit,
+                                                 outputs[j])));
+            j = j + 1;
+        }
+        h_line_i("summary_room_default_", i,
+                 cp_int_str(cp_summary_room(&limit, 16000)));
+        i = i + 1;
+    }
+}
+
+fn h_output_case(i: i64, limit: &Vec<CpLimit>,
+                 estimate: &Vec<CpEstimate>,
+                 flags: &Vec<i64>) -> f64 {
+    // flags[0] = has_input; returns headroom.
+    let headroom: f64 = 0.0;
+    flags[0] = 1;
+    if i == 0 {
+        limit[0] = CpLimit { context: 200000, input: 0, output: 0 };
+        flags[0] = 0;
+    } else if i == 1 {
+        limit[0] = CpLimit { context: 200000, input: 0, output: 8192 };
+        flags[0] = 0;
+    } else if i == 2 {
+        limit[0] = CpLimit {
+            context: 200000, input: 0, output: 999999,
+        };
+        flags[0] = 0;
+    } else if i == 3 {
+        limit[0] = CpLimit { context: 0, input: 0, output: 8192 };
+        estimate[0] = CpEstimate { measured: 1000, estimated: 1000 };
+    } else if i == 4 {
+        limit[0] = CpLimit { context: 200000, input: 0, output: 8192 };
+        estimate[0] = CpEstimate { measured: 1000, estimated: 1000 };
+    } else if i == 5 {
+        limit[0] = CpLimit { context: 200000, input: 0, output: 8192 };
+        estimate[0] = CpEstimate {
+            measured: 195000, estimated: 1000,
+        };
+    } else if i == 6 {
+        limit[0] = CpLimit { context: 200000, input: 0, output: 8192 };
+        estimate[0] = CpEstimate { measured: 1000, estimated: 1000 };
+        headroom = 0.5;
+    } else if i == 7 {
+        limit[0] = CpLimit { context: 200000, input: 0, output: 8192 };
+        estimate[0] = CpEstimate { measured: 1000, estimated: 1000 };
+        headroom = 1.0;
+    } else if i == 8 {
+        limit[0] = CpLimit { context: 200000, input: 0, output: 8192 };
+        estimate[0] = CpEstimate { measured: 1000, estimated: 1000 };
+        headroom = -0.5;
+    } else if i == 9 {
+        limit[0] = CpLimit { context: 200000, input: 0, output: 8192 };
+        estimate[0] = CpEstimate { measured: 0, estimated: 0 };
+        headroom = 2.0;
+    } else {
+        limit[0] = CpLimit { context: 10000, input: 0, output: 0 };
+        estimate[0] = CpEstimate { measured: 9000, estimated: 500 };
+    };
+    return headroom;
+}
+
+fn h_section_estimate_outputs() -> void {
+    let limit_holder: Vec<CpLimit> = Vec::new();
+    limit_holder.push(CpLimit { context: 0, input: 0, output: 0 });
+    let estimate_holder: Vec<CpEstimate> = Vec::new();
+    estimate_holder.push(CpEstimate { measured: 0, estimated: 0 });
+    let flags: Vec<i64> = Vec::new();
+    flags.push(0);
+    let i: i64 = 0;
+    while i < 11 {
+        let headroom: f64 = h_output_case(i, &limit_holder,
+                                          &estimate_holder, &flags);
+        let limit: CpLimit = limit_holder[0];
+        let estimate: CpEstimate = estimate_holder[0];
+        h_line_i("output_limit_", i,
+                 cp_int_str(cp_output_limit(&limit, flags[0] != 0,
+                                            &estimate, headroom)));
+        h_line_i("fit_output_", i,
+                 str_cat(
+                     str_cat(cp_int_str(cp_fit_output(
+                                 64000, &limit, flags[0] != 0,
+                                 &estimate)),
+                             h_s(":")),
+                     str_cat(
+                         str_cat(cp_int_str(cp_fit_output(
+                                     100, &limit, flags[0] != 0,
+                                     &estimate)),
+                                 h_s(":")),
+                         cp_int_str(cp_fit_output(
+                             64000, &limit, false, &estimate)))));
+        i = i + 1;
+    }
+}
+
+
+fn h_is_completed(pool: &MjPool, idx: i64, is_comp: bool) -> bool {
+    let entry: CpEntry = CpEntry { is_compaction: is_comp, index: idx };
+    return cp_is_completed_compaction(pool, &entry);
+}
+
+fn h_is_native(pool: &MjPool, idx: i64, is_comp: bool) -> bool {
+    let entry: CpEntry = CpEntry { is_compaction: is_comp, index: idx };
+    return cp_is_native_compaction(pool, &entry);
+}
+
+
+fn h_tokens_json_show(tokens: &MjTokens) -> Str {
+    let json: Json = cp_tokens_to_json(tokens);
+    return h_show_json(&json);
+}
+
+fn h_error_json_show(error: &MjError) -> Str {
+    let json: Json = cp_error_to_json(error);
+    return h_show_json(&json);
+}
+
+fn h_model_json_show(model: &MjModelRef) -> Str {
+    let json: Json = cp_model_ref_to_json(model);
+    return h_show_json(&json);
+}
+
+// ---------- section 3: compaction message / json ----------
+
+fn h_section_compaction() -> void {
+    h_line("reason_strings",
+           str_cat(str_cat(h_s("auto"), h_s(":")),
+                   h_s("manual")));
+    let pool: MjPool = mj_pool_new();
+    let running: i64 = h_compaction_msg(&pool, "c1", "auto", 0);
+    pool.messages[running].s[4] = h_s("partial");
+    let completed: i64 = h_make_completed(&pool);
+    let completed_bare: i64 =
+        h_compaction_msg(&pool, "c3", "auto", 1);
+    h_completed_status(&pool, completed_bare, "");
+    let failed: i64 = h_make_failed(&pool);
+    h_compaction_case(&pool, 0, running);
+    h_compaction_case(&pool, 1, completed);
+    h_compaction_case(&pool, 2, completed_bare);
+    h_compaction_case(&pool, 3, failed);
+    h_section_compaction_json();
+    h_section_compaction_prev(&pool, running, completed,
+                              completed_bare, failed);
+}
+
+fn h_make_completed(pool: &MjPool) -> i64 {
+    let idx: i64 = h_compaction_msg(pool, "c2", "manual", 1);
+    h_completed_status(pool, idx, "the summary");
+    let meta: Vec<JsonField> = Vec::new();
+    h_f(&meta, "keepID", h_jstr("u9"));
+    h_f(&meta, "recent", h_jstr("kept text"));
+    h_f(&meta, "other", h_jint(3));
+    h_set_metadata(pool, idx, meta);
+    pool.messages[idx].n[14] = 1;
+    pool.messages[idx].s[14] = h_s("m1");
+    pool.messages[idx].s[15] = h_s("prov");
+    pool.messages[idx].o[10] = Some(h_s("fast"));
+    pool.messages[idx].o[5] = Some(h_s("cred1"));
+    let native: Vec<Json> = Vec::new();
+    let user_obj: Vec<JsonField> = Vec::new();
+    h_f(&user_obj, "role", h_jstr("user"));
+    h_f(&user_obj, "content", h_jstr("hi"));
+    h_jpush(&native, h_jobj(user_obj));
+    pool.messages[idx].n[39] = mj_pool_add_json_list(pool, native);
+    pool.messages[idx].n[34] = 1;
+    pool.messages[idx].u[6] = f64_to_bits(1.25);
+    let tokens: MjTokens = h_tokens(100.0, 50.0, 10.0, 20.0, 5.0);
+    pool.messages[idx].n[15] = 1;
+    pool.messages[idx].u[7] = tokens.input;
+    pool.messages[idx].u[8] = tokens.output;
+    pool.messages[idx].u[9] = tokens.reasoning;
+    pool.messages[idx].u[10] = tokens.cache_read;
+    pool.messages[idx].u[11] = tokens.cache_write;
+    return idx;
+}
+
+fn h_make_failed(pool: &MjPool) -> i64 {
+    let idx: i64 = h_compaction_msg(pool, "c4", "manual", 2);
+    pool.messages[idx].s[18] = h_s("compaction.failed");
+    pool.messages[idx].s[19] = h_s("boom");
+    pool.messages[idx].n[25] = 1;
+    pool.messages[idx].n[26] = 500;
+    pool.messages[idx].n[27] = 1;
+    pool.messages[idx].n[28] = 250;
+    pool.messages[idx].n[34] = 1;
+    pool.messages[idx].u[6] = f64_to_bits(0.5);
+    let tokens: MjTokens = h_tokens(1.0, 2.0, 3.0, 4.0, 5.0);
+    pool.messages[idx].n[15] = 1;
+    pool.messages[idx].u[7] = tokens.input;
+    pool.messages[idx].u[8] = tokens.output;
+    pool.messages[idx].u[9] = tokens.reasoning;
+    pool.messages[idx].u[10] = tokens.cache_read;
+    pool.messages[idx].u[11] = tokens.cache_write;
+    return idx;
+}
+
+fn h_compaction_case(pool: &MjPool, i: i64, idx: i64) -> void {
+    h_line_i("status_string_", i,
+             cp_status_to_string(pool.messages[idx].n[13]));
+    let json: Json = cp_compaction_to_json(pool, idx);
+    h_line_i("compaction_to_json_", i, h_show_json(&json));
+    h_line_i("keep_id_", i,
+             str_cat(
+                 str_cat(str_cat(h_opt(cp_keep_id(pool, idx)),
+                                 h_s(":")),
+                         h_esc(cp_kept_text(pool, idx))),
+                 str_cat(
+                     str_cat(h_s(":"),
+                         h_opt(cp_metadata_string(h_s("other"),
+                                                  pool, idx))),
+                     str_cat(h_s(":"),
+                         h_opt(cp_metadata_string(h_s("missing"),
+                                                  pool, idx))))));
+}
+
+fn h_section_compaction_json() -> void {
+    let t0: MjTokens = h_tokens(1.5, 0.0, 100000.0, 0.25, 3.0);
+    h_line("tokens_to_json", h_tokens_json_show(&t0));
+    let e0: MjError = h_error("t", "m");
+    h_line("error_to_json_bare", h_error_json_show(&e0));
+    let e1: MjError = h_error("t", "m");
+    e1.status = Some(429);
+    h_line("error_to_json_full", h_error_json_show(&e1));
+    let m0: MjModelRef = h_model("m", "p", false, "");
+    let m1: MjModelRef = h_model("m", "p", true, "v");
+    h_line("model_ref_to_json",
+           str_cat(str_cat(h_model_json_show(&m0), h_s("|")),
+                   h_model_json_show(&m1)));
+}
+
+fn h_prev_case(i: i64, pool: &MjPool,
+               entries: &Vec<CpEntry>) -> void {
+    let prev: i64 = cp_previous_compaction_index(pool, entries);
+    let prev_show: Str = h_s("-");
+    if prev >= 0 { prev_show = h_esc(pool.messages[entries[prev].index].s[25]); };
+    h_line_i("previous_", i,
+             str_cat(str_cat(prev_show, h_s(":")),
+                     h_opt(cp_previous_summary(pool, entries))));
+    let j: i64 = 0;
+    while j < len(entries) {
+        h_line_ij("entry_flags_", i, j,
+                  str_cat(
+                      str_cat(str_cat(
+                                  h_esc(cp_entry_id(pool,
+                                                    &entries[j])),
+                                  h_s(":")),
+                              h_bool(cp_is_completed_compaction(
+                                  pool, &entries[j]))),
+                      str_cat(h_s(":"),
+                              h_bool(cp_is_native_compaction(
+                                  pool, &entries[j])))));
+        j = j + 1;
+    }
+}
+
+fn h_entry_list(a: i64, b: i64, count: i64) -> Vec<CpEntry> {
+    let out: Vec<CpEntry> = Vec::new();
+    if count >= 1 {
+        out.push(CpEntry { is_compaction: true, index: a });
+    };
+    if count >= 2 {
+        out.push(CpEntry { is_compaction: true, index: b });
+    };
+    return out;
+}
+
+fn h_section_compaction_prev(pool: &MjPool, running: i64,
+                             completed: i64,
+                             completed_bare: i64,
+                             failed: i64) -> void {
+    let e0: Vec<CpEntry> = Vec::new();
+    h_prev_case(0, pool, &e0);
+    let e1: Vec<CpEntry> = h_entry_list(completed, 0, 1);
+    h_prev_case(1, pool, &e1);
+    let e2: Vec<CpEntry> = h_entry_list(running, completed, 2);
+    h_prev_case(2, pool, &e2);
+    let user: i64 = h_user(pool, "u1", "hi");
+    let e3: Vec<CpEntry> = Vec::new();
+    e3.push(CpEntry { is_compaction: false, index: user });
+    e3.push(CpEntry { is_compaction: true, index: completed });
+    h_prev_case(3, pool, &e3);
+    let e4: Vec<CpEntry> = h_entry_list(failed, 0, 1);
+    h_prev_case(4, pool, &e4);
+    let e5: Vec<CpEntry> = h_entry_list(completed_bare, 0, 1);
+    h_prev_case(5, pool, &e5);
+}
+
+// ---------- section 4: recent text / jobs / checkpoint ----------
+
+fn h_recent_text(i: i64) -> Str {
+    if i == 0 { return h_s(""); };
+    if i == 1 { return h_s("abc"); };
+    if i == 2 { return h_s("é€😀x"); };
+    if i == 3 {
+        return str_cat(cp_byte_str(255), cp_byte_str(254));
+    };
+    if i == 4 { return str_cat(h_s("a"), cp_byte_str(195)); };
+    return h_repeat("y", 10);
+}
+
+fn h_section_recent() -> void {
+    let counts: Vec<i64> = Vec::new();
+    counts.push(0);
+    counts.push(1);
+    counts.push(2);
+    counts.push(5);
+    counts.push(100);
+    let i: i64 = 0;
+    while i < 6 {
+        let text: Str = h_recent_text(i);
+        let j: i64 = 0;
+        while j < 5 {
+            h_line_ij("utf8_prefix_bytes_", i, j,
+                      cp_int_str(cp_utf8_prefix_bytes(text,
+                                                      counts[j])));
+            j = j + 1;
+        }
+        h_line_i("codepoint_count_", i,
+                 cp_int_str(cp_codepoint_count(text)));
+        i = i + 1;
+    }
+    h_line("truncate_tool_output_exact",
+           h_esc(cp_truncate_tool_output(h_repeat("a", 1250))));
+    h_line("truncate_tool_output_over",
+           h_esc(cp_truncate_tool_output(h_repeat("a", 1251))));
+    h_line("truncate_tool_output_unicode",
+           h_esc(cp_truncate_tool_output(h_repeat("é", 1251))));
+    h_line("truncate_tool_output_short",
+           h_esc(cp_truncate_tool_output(h_s("short"))));
+    h_section_recent_serialize();
+    h_section_recent_messages();
+    h_section_recent_cleans();
+    h_section_recent_jobs();
+}
+
+fn h_section_recent_serialize() -> void {
+    let pool: MjPool = mj_pool_new();
+    let indices: Vec<i64> = Vec::new();
+    indices.push(h_tc_text(&pool, h_s("one")));
+    indices.push(h_tc_file(&pool, "uri1", "image/png", true,
+                           "pic.png"));
+    indices.push(h_tc_file(&pool, "uri2", "text/plain", false, ""));
+    indices.push(h_tc_text(&pool, h_s("")));
+    let empty: Vec<i64> = Vec::new();
+    h_line("serialize_tool_content",
+           str_cat(str_cat(h_esc(cp_serialize_tool_content(
+                               &pool, &indices)),
+                           h_s("|")),
+                   h_esc(cp_serialize_tool_content(&pool, &empty))));
+}
+
+fn h_skill_json(name: string, text: string) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "name", h_jstr(name));
+    h_f(&fields, "text", h_jstr(text));
+    return h_jobj(fields);
+}
+
+fn h_recent_msg_0(pool: &MjPool) -> i64 {
+    return h_user(pool, "u1", "hello");
+}
+
+fn h_recent_msg_1(pool: &MjPool) -> i64 {
+    let idx: i64 = h_user(pool, "u2", "with skills");
+    let skills: Vec<Json> = Vec::new();
+    h_jpush(&skills, h_skill_json("s1", "skill text"));
+    let name_only: Vec<JsonField> = Vec::new();
+    h_f(&name_only, "name", h_jstr("s2"));
+    h_jpush(&skills, h_jobj(name_only));
+    h_jpush(&skills, h_jstr("junk"));
+    h_jpush(&skills, h_skill_json("s3", "more"));
+    h_set_user_skills(pool, idx, skills);
+    return idx;
+}
+
+fn h_recent_file_a() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "mime", h_jstr("image/png"));
+    h_f(&fields, "name", h_jstr("a.png"));
+    return h_jobj(fields);
+}
+
+fn h_recent_file_b() -> Json {
+    let source: Vec<JsonField> = Vec::new();
+    h_f(&source, "type", h_jstr("uri"));
+    h_f(&source, "uri", h_jstr("file:///tmp/x"));
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "mime", h_jstr("text/plain"));
+    h_f(&fields, "source", h_jobj(source));
+    return h_jobj(fields);
+}
+
+fn h_recent_file_c() -> Json {
+    let source: Vec<JsonField> = Vec::new();
+    h_f(&source, "type", h_jstr("inline"));
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "source", h_jobj(source));
+    return h_jobj(fields);
+}
+
+fn h_recent_msg_2(pool: &MjPool) -> i64 {
+    let idx: i64 = h_user(pool, "u3", "with files");
+    let files: Vec<Json> = Vec::new();
+    h_jpush(&files, h_recent_file_a());
+    h_jpush(&files, h_recent_file_b());
+    h_jpush(&files, h_recent_file_c());
+    let empty: Vec<JsonField> = Vec::new();
+    h_jpush(&files, h_jobj(empty));
+    h_jpush(&files, h_jstr("junk"));
+    h_set_user_files(pool, idx, files);
+    return idx;
+}
+
+fn h_recent_tool_completed(pool: &MjPool) -> i64 {
+    let tool: i64 = h_c_tool(pool, "t1", "read");
+    let input: Vec<JsonField> = Vec::new();
+    h_f(&input, "path", h_jstr("/tmp/x"));
+    let content: Vec<i64> = Vec::new();
+    content.push(h_tc_text(pool, h_s("file body")));
+    h_st_completed(pool, tool, input, &content);
+    return tool;
+}
+
+fn h_recent_tool_running(pool: &MjPool) -> i64 {
+    let tool: i64 = h_c_tool(pool, "t3", "bash");
+    let input: Vec<JsonField> = Vec::new();
+    h_f(&input, "cmd", h_jstr("ls"));
+    h_st_running(pool, tool, input);
+    return tool;
+}
+
+fn h_recent_tool_error(pool: &MjPool) -> i64 {
+    let tool: i64 = h_c_tool(pool, "t4", "bash");
+    let input: Vec<JsonField> = Vec::new();
+    h_f(&input, "cmd", h_jstr("rm"));
+    let error: MjError = h_error("tool.error", "denied");
+    h_st_error(pool, tool, input, &error);
+    return tool;
+}
+
+fn h_recent_msg_3(pool: &MjPool) -> i64 {
+    let content: Vec<i64> = Vec::new();
+    content.push(h_c_text(pool, "answer"));
+    content.push(h_c_reasoning(pool, "thinking"));
+    let part: i64 = mj_content_push_new(pool, 2);
+    pool.contents[part].s[1] = h_s("prov");
+    pool.contents[part].o[0] = Some(h_s("cp1"));
+    pool.contents[part].o[1] = Some(h_s("enc"));
+    pool.contents[part].o[2] = Some(h_s("sum"));
+    content.push(part);
+    content.push(h_recent_tool_completed(pool));
+    let streaming: i64 = h_c_tool(pool, "t2", "bash");
+    h_st_streaming(pool, streaming, "{\"cmd\":");
+    content.push(streaming);
+    content.push(h_recent_tool_running(pool));
+    content.push(h_recent_tool_error(pool));
+    let model: MjModelRef = h_model("m", "p", false, "");
+    return h_assistant(pool, "a1", "build", &model, &content);
+}
+
+fn h_recent_msg(pool: &MjPool, i: i64) -> i64 {
+    if i == 0 { return h_recent_msg_0(pool); };
+    if i == 1 { return h_recent_msg_1(pool); };
+    if i == 2 { return h_recent_msg_2(pool); };
+    if i == 3 { return h_recent_msg_3(pool); };
+    if i == 4 { return h_synthetic(pool, "s1", "synthetic note"); };
+    if i == 5 { return h_system(pool, "sys1", "system prompt"); };
+    if i == 6 {
+        let idx: i64 = h_mk(pool, 8, "l1");
+        pool.messages[idx].s[22] = h_s("/work");
+        return idx;
+    };
+    if i == 7 {
+        let idx: i64 = h_mk(pool, 9, "sk1");
+        pool.messages[idx].s[5] = h_s("sk");
+        pool.messages[idx].s[6] = h_s("My Skill");
+        pool.messages[idx].s[0] = h_s("skill body");
+        return idx;
+    };
+    if i == 8 { return h_shell(pool, "sh1", "ls -la", h_s("output here")); };
+    if i == 9 {
+        let idx: i64 = h_shell(pool, "sh2", "sleep 1", h_s("done"));
+        let meta: Vec<JsonField> = Vec::new();
+        h_f(&meta, "background", h_jbool(true));
+        h_set_metadata(pool, idx, meta);
+        return idx;
+    };
+    if i == 10 {
+        return h_shell(pool, "sh3", "cat big", h_repeat("z", 2000));
+    };
+    if i == 11 {
+        let idx: i64 = h_mk(pool, 4, "ag1");
+        pool.messages[idx].s[1] = h_s("plan");
+        return idx;
+    };
+    if i == 12 {
+        let idx: i64 = h_mk(pool, 5, "ms1");
+        pool.messages[idx].s[10] = h_s("m");
+        pool.messages[idx].s[11] = h_s("p");
+        return idx;
+    };
+    if i == 13 {
+        let idx: i64 = h_mk(pool, 6, "i1");
+        pool.messages[idx].s[2] = h_s("done");
+        return idx;
+    };
+    let idx: i64 = h_compaction_msg(pool, "c1", "auto", 1);
+    h_completed_status(pool, idx, "summary");
+    return idx;
+}
+
+fn h_section_recent_messages() -> void {
+    let pool: MjPool = mj_pool_new();
+    let i: i64 = 0;
+    while i < 15 {
+        let idx: i64 = h_recent_msg(&pool, i);
+        let entry: CpEntry = cp_entry_of_message(&pool, idx);
+        h_line_i("message_to_text_", i,
+                 h_esc(cp_message_to_text(&pool, &entry)));
+        i = i + 1;
+    }
+}
+
+fn h_clean_case(i: i64) -> Str {
+    if i == 0 { return h_s(""); };
+    if i == 1 { return h_s("  hello   world  "); };
+    if i == 2 { return h_s("a\tb\nc\rd"); };
+    if i == 3 { return h_s("   "); };
+    if i == 4 { return h_s("one"); };
+    return h_s("\n\nlead and trail\n\n");
+}
+
+fn h_truncate_case(i: i64, max_out: &Vec<i64>) -> Str {
+    if i == 0 { max_out[0] = 20; return h_s("hello world"); };
+    if i == 1 { max_out[0] = 5; return h_s("hello world"); };
+    if i == 2 { max_out[0] = 5; return h_s("hello"); };
+    if i == 3 { max_out[0] = 1; return h_s("hello"); };
+    if i == 4 { max_out[0] = 0; return h_s("hello"); };
+    if i == 5 { max_out[0] = -1; return h_s("hello"); };
+    if i == 6 { max_out[0] = 3; return h_s("éééé"); };
+    if i == 7 {
+        max_out[0] = 4;
+        return str_cat(
+            str_cat(str_cat(cp_byte_str(255), cp_byte_str(254)),
+                    cp_byte_str(253)),
+            h_s("abc"));
+    };
+    max_out[0] = 3;
+    return h_s("");
+}
+
+fn h_section_recent_cleans() -> void {
+    let i: i64 = 0;
+    while i < 6 {
+        h_line_i("clean_text_", i,
+                 h_esc(cp_clean_text(h_clean_case(i))));
+        i = i + 1;
+    }
+    let holder: Vec<i64> = Vec::new();
+    holder.push(0);
+    i = 0;
+    while i < 9 {
+        let text: Str = h_truncate_case(i, &holder);
+        h_line_i("truncate_text_", i,
+                 h_esc(cp_truncate_text(text, holder[0])));
+        i = i + 1;
+    }
+}
+
+fn h_subagent_item(i: i64) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    if i == 0 {
+        h_f(&fields, "id", h_jstr("ses_1"));
+        h_f(&fields, "status", h_jstr("running"));
+        h_f(&fields, "agent", h_jstr("explore"));
+        h_f(&fields, "title", h_jstr("Find things"));
+    } else if i == 1 {
+        h_f(&fields, "id", h_jstr("ses_2"));
+        h_f(&fields, "status", h_jstr("idle"));
+    } else if i == 2 {
+        h_f(&fields, "id", h_jstr("ses_3"));
+        h_f(&fields, "status", h_jstr("done"));
+        h_f(&fields, "title", h_jstr("ignored"));
+    } else if i == 3 {
+        h_f(&fields, "status", h_jstr("running"));
+    } else if i == 4 {
+        h_f(&fields, "id", h_jstr("ses_4"));
+        h_f(&fields, "status", h_jstr("running"));
+        h_f(&fields, "title", h_jstr(""));
+    } else {
+        return h_jstr("junk");
+    };
+    return h_jobj(fields);
+}
+
+fn h_background_item(i: i64) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    if i == 0 {
+        h_f(&fields, "kind", h_jstr("codemode"));
+        h_f(&fields, "jobID", h_jstr("job1"));
+    } else if i == 1 {
+        h_f(&fields, "kind", h_jstr("shell"));
+        h_f(&fields, "shellID", h_jstr("sh9"));
+        h_f(&fields, "command", h_jstr("  make   test\n now "));
+    } else if i == 2 {
+        h_f(&fields, "kind", h_jstr("image"));
+        h_f(&fields, "model", h_jstr("img-model"));
+        h_f(&fields, "path", h_jstr("/tmp/i.png"));
+    } else if i == 3 {
+        h_f(&fields, "kind", h_jstr("video"));
+        h_f(&fields, "path", h_jstr("/tmp/v.mp4"));
+    } else if i == 4 {
+        h_f(&fields, "kind", h_jstr("subagent"));
+        h_f(&fields, "agent", h_jstr("general"));
+        h_f(&fields, "childSessionID", h_jstr("ses_9"));
+        h_f(&fields, "description", h_jstr(" do   the thing "));
+    } else if i == 5 {
+        h_f(&fields, "kind", h_jstr("mystery"));
+    };
+    return h_jobj(fields);
+}
+
+fn h_jobs_compaction(pool: &MjPool) -> i64 {
+    let idx: i64 = h_compaction_msg(pool, "c9", "auto", 1);
+    h_completed_status(pool, idx, "sum");
+    let subagents: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < 6 {
+        h_jpush(&subagents, h_subagent_item(i));
+        i = i + 1;
+    }
+    let background: Vec<Json> = Vec::new();
+    i = 0;
+    while i < 7 {
+        h_jpush(&background, h_background_item(i));
+        i = i + 1;
+    }
+    let meta: Vec<JsonField> = Vec::new();
+    h_f(&meta, "subagents", h_jarr(subagents));
+    h_f(&meta, "background", h_jarr(background));
+    h_set_metadata(pool, idx, meta);
+    return idx;
+}
+
+fn h_section_recent_jobs() -> void {
+    let pool: MjPool = mj_pool_new();
+    let with_lists: i64 = h_jobs_compaction(&pool);
+    let no_lists: i64 = h_compaction_msg(&pool, "c10", "auto", 1);
+    h_completed_status(&pool, no_lists, "sum");
+    h_line("format_subagents",
+           h_esc(cp_format_subagents(&pool, with_lists)));
+    h_line("format_background",
+           h_esc(cp_format_background(&pool, with_lists)));
+    h_line("format_subagents_empty",
+           h_esc(cp_format_subagents(&pool, no_lists)));
+    h_line("format_background_empty",
+           h_esc(cp_format_background(&pool, no_lists)));
+    h_line("notes",
+           str_cat(str_cat(h_esc(cp_subagents_note()), h_s("|")),
+                   h_esc(cp_background_note())));
+    let lists: Vec<CpPair> = Vec::new();
+    cp_checkpoint_lists(&pool, with_lists, &lists);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lists) {
+        parts.push(str_cat(str_cat(h_esc(lists[i].block), h_s("~")),
+                           h_esc(lists[i].note)));
+        i = i + 1;
+    }
+    h_line("checkpoint_lists", cp_concat(h_s("|"), &parts));
+    let empty_lists: Vec<CpPair> = Vec::new();
+    h_line("checkpoint_text_none",
+           h_esc(cp_checkpoint_text(&empty_lists, h_s("S"),
+                                    h_s(""))));
+    h_line("checkpoint_text_kept",
+           h_esc(cp_checkpoint_text(&empty_lists, h_s("S"),
+                                    h_s("K"))));
+    let one_list: Vec<CpPair> = Vec::new();
+    one_list.push(CpPair {
+        block: h_s("<subagents>x</subagents>"),
+        note: cp_subagents_note(),
+    });
+    h_line("checkpoint_text_one_list",
+           h_esc(cp_checkpoint_text(&one_list, h_s("S"), h_s("K"))));
+    h_line("checkpoint_text_two_lists",
+           h_esc(cp_checkpoint_text(&lists, h_s("S"), h_s(""))));
+    let empty_block: Vec<CpPair> = Vec::new();
+    empty_block.push(CpPair {
+        block: h_s(""), note: cp_subagents_note(),
+    });
+    h_line("checkpoint_text_empty_block",
+           h_esc(cp_checkpoint_text(&empty_block, h_s("S"),
+                                    h_s(""))));
+}
+
+
+fn h_clone_entries(entries: &Vec<CpEntry>) -> Vec<CpEntry> {
+    let out: Vec<CpEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        out.push(CpEntry {
+            is_compaction: entries[i].is_compaction,
+            index: entries[i].index,
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- section 5: shaped estimate / trigger ----------
+
+fn h_model_ref() -> MjModelRef {
+    return h_model("m1", "prov", true, "fast");
+}
+
+fn h_measured_assistant(pool: &MjPool) -> i64 {
+    let content: Vec<i64> = Vec::new();
+    content.push(h_c_text(pool, "done"));
+    let model: MjModelRef = h_model_ref();
+    let idx: i64 = h_assistant(pool, "a1", "build", &model, &content);
+    let tokens: MjTokens = h_tokens(1000.0, 100.0, 10.0, 200.0, 50.0);
+    h_set_assistant_tokens(pool, idx, &tokens);
+    return idx;
+}
+
+fn h_measured_case(pool: &MjPool, i: i64) -> i64 {
+    if i == 0 { return h_measured_assistant(pool); };
+    if i == 1 {
+        let content: Vec<i64> = Vec::new();
+        content.push(h_c_text(pool, "x"));
+        let model: MjModelRef = h_model("m1", "other", false, "");
+        let idx: i64 = h_assistant(pool, "a2", "build", &model,
+                                   &content);
+        let tokens: MjTokens = h_tokens(1000.0, 0.0, 0.0, 0.0, 0.0);
+        h_set_assistant_tokens(pool, idx, &tokens);
+        return idx;
+    };
+    if i == 2 {
+        let idx: i64 = h_measured_assistant(pool);
+        let error: MjError = h_error("t", "m");
+        h_set_assistant_error(pool, idx, &error);
+        return idx;
+    };
+    if i == 3 {
+        let content: Vec<i64> = Vec::new();
+        content.push(h_c_text(pool, "x"));
+        let model: MjModelRef = h_model_ref();
+        return h_assistant(pool, "a3", "build", &model, &content);
+    };
+    if i == 4 {
+        let content: Vec<i64> = Vec::new();
+        content.push(h_c_text(pool, "x"));
+        let model: MjModelRef = h_model_ref();
+        let idx: i64 = h_assistant(pool, "a4", "build", &model,
+                                   &content);
+        let tokens: MjTokens = h_tokens(0.0, 100.0, 0.0, 0.0, 0.0);
+        h_set_assistant_tokens(pool, idx, &tokens);
+        return idx;
+    };
+    return h_user(pool, "u1", "hi");
+}
+
+fn h_part_typed(type_: string, text: string) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr(type_));
+    h_f(&fields, "text", h_jstr(text));
+    return h_jobj(fields);
+}
+
+fn h_part_media_data() -> Json {
+    let media: Vec<JsonField> = Vec::new();
+    h_f(&media, "mediaType", h_jstr("image/png"));
+    h_f(&media, "data", h_jstr("aGVsbG8="));
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("media"));
+    h_f(&fields, "media", h_jobj(media));
+    return h_jobj(fields);
+}
+
+fn h_part_media_url() -> Json {
+    let media: Vec<JsonField> = Vec::new();
+    h_f(&media, "mediaType", h_jstr("video/mp4"));
+    h_f(&media, "url", h_jstr("https://example.com/v"));
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("media"));
+    h_f(&fields, "media", h_jobj(media));
+    return h_jobj(fields);
+}
+
+fn h_part_tool_call(with_input: bool) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("tool-call"));
+    h_f(&fields, "name", h_jstr("read"));
+    if with_input {
+        let input: Vec<JsonField> = Vec::new();
+        h_f(&input, "path", h_jstr("/tmp/x"));
+        h_f(&fields, "input", h_jobj(input));
+    };
+    return h_jobj(fields);
+}
+
+fn h_part_tool_result_content() -> Json {
+    let value: Vec<Json> = Vec::new();
+    h_jpush(&value, h_part_typed("text", "result body"));
+    let file: Vec<JsonField> = Vec::new();
+    h_f(&file, "type", h_jstr("file"));
+    h_f(&file, "mime", h_jstr("image/png"));
+    h_f(&file, "uri", h_jstr("data:xyz"));
+    h_jpush(&value, h_jobj(file));
+    let result: Vec<JsonField> = Vec::new();
+    h_f(&result, "type", h_jstr("content"));
+    h_f(&result, "value", h_jarr(value));
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("tool-result"));
+    h_f(&fields, "result", h_jobj(result));
+    return h_jobj(fields);
+}
+
+fn h_part_tool_result_value(kind: i64) -> Json {
+    let result: Vec<JsonField> = Vec::new();
+    if kind == 0 {
+        h_f(&result, "value", h_jstr("plain result"));
+    } else if kind == 1 {
+        let ok: Vec<JsonField> = Vec::new();
+        h_f(&ok, "ok", h_jbool(true));
+        h_f(&result, "value", h_jobj(ok));
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("tool-result"));
+    h_f(&fields, "result", h_jobj(result));
+    return h_jobj(fields);
+}
+
+fn h_part_case(i: i64) -> Json {
+    if i == 0 { return h_part_typed("text", "hello world"); };
+    if i == 1 { return h_part_typed("reasoning", "thinking hard"); };
+    if i == 2 { return h_part_typed("compaction", "summary text"); };
+    if i == 3 {
+        let fields: Vec<JsonField> = Vec::new();
+        h_f(&fields, "type", h_jstr("effort"));
+        return h_jobj(fields);
+    };
+    if i == 4 { return h_part_media_data(); };
+    if i == 5 { return h_part_media_url(); };
+    if i == 6 {
+        let fields: Vec<JsonField> = Vec::new();
+        h_f(&fields, "type", h_jstr("media"));
+        h_f(&fields, "media", h_jstr("junk"));
+        return h_jobj(fields);
+    };
+    if i == 7 {
+        let fields: Vec<JsonField> = Vec::new();
+        h_f(&fields, "type", h_jstr("media"));
+        return h_jobj(fields);
+    };
+    if i == 8 { return h_part_tool_call(true); };
+    if i == 9 { return h_part_tool_call(false); };
+    if i == 10 { return h_part_tool_result_content(); };
+    if i == 11 { return h_part_tool_result_value(0); };
+    if i == 12 { return h_part_tool_result_value(1); };
+    if i == 13 { return h_part_tool_result_value(2); };
+    if i == 14 {
+        let fields: Vec<JsonField> = Vec::new();
+        h_f(&fields, "type", h_jstr("mystery"));
+        return h_jobj(fields);
+    };
+    if i == 15 { return h_jstr("junk"); };
+    let empty: Vec<JsonField> = Vec::new();
+    return h_jobj(empty);
+}
+
+fn h_native_message_case(i: i64) -> Json {
+    if i == 0 {
+        let content: Vec<Json> = Vec::new();
+        h_jpush(&content, h_part_typed("text", "hello"));
+        let fields: Vec<JsonField> = Vec::new();
+        h_f(&fields, "role", h_jstr("user"));
+        h_f(&fields, "content", h_jarr(content));
+        return h_jobj(fields);
+    };
+    if i == 1 {
+        let fields: Vec<JsonField> = Vec::new();
+        h_f(&fields, "role", h_jstr("user"));
+        h_f(&fields, "content", h_jstr("plain"));
+        return h_jobj(fields);
+    };
+    if i == 2 {
+        let fields: Vec<JsonField> = Vec::new();
+        h_f(&fields, "role", h_jstr("user"));
+        return h_jobj(fields);
+    };
+    return h_jstr("junk");
+}
+
+fn h_mime_case(i: i64) -> Str {
+    if i == 0 { return h_s("image/png"); };
+    if i == 1 { return h_s("image/jpeg"); };
+    if i == 2 { return h_s("image/gif"); };
+    if i == 3 { return h_s("image/webp"); };
+    if i == 4 { return h_s("application/pdf"); };
+    if i == 5 { return h_s("audio/mpeg"); };
+    if i == 6 { return h_s("video/mp4"); };
+    if i == 7 { return h_s("image/bmp"); };
+    if i == 8 { return h_s("text/plain"); };
+    if i == 9 { return h_s("IMAGE/PNG"); };
+    return h_s("");
+}
+
+fn h_attachment_case(i: i64) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    if i == 0 {
+        h_f(&fields, "mime", h_jstr("text/plain"));
+        h_f(&fields, "name", h_jstr("notes.txt"));
+        h_f(&fields, "description", h_jstr("the notes"));
+        h_f(&fields, "data", h_jstr("aGVsbG8gd29ybGQ="));
+    } else if i == 1 {
+        h_f(&fields, "mime", h_jstr("application/x-directory"));
+        let source: Vec<JsonField> = Vec::new();
+        h_f(&source, "uri", h_jstr("file:///tmp/dir"));
+        h_f(&fields, "source", h_jobj(source));
+        h_f(&fields, "data", h_jstr(""));
+    } else if i == 2 {
+        h_f(&fields, "mime", h_jstr("image/png"));
+        h_f(&fields, "data", h_jstr("aGVsbG8="));
+    } else if i == 3 {
+        h_f(&fields, "mime", h_jstr("application/zip"));
+        h_f(&fields, "data", h_jstr("aGVsbG8="));
+    } else if i == 4 {
+        return h_jobj(fields);
+    } else {
+        return h_jstr("junk");
+    };
+    return h_jobj(fields);
+}
+
+fn h_native_compaction(pool: &MjPool) -> i64 {
+    let idx: i64 = h_compaction_msg(pool, "c1", "auto", 1);
+    h_completed_status(pool, idx, "s");
+    pool.messages[idx].n[14] = 1;
+    pool.messages[idx].s[14] = h_s("m1");
+    pool.messages[idx].s[15] = h_s("prov");
+    pool.messages[idx].o[10] = Some(h_s("fast"));
+    let native: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < 4 {
+        h_jpush(&native, h_native_message_case(i));
+        i = i + 1;
+    }
+    pool.messages[idx].n[39] = mj_pool_add_json_list(pool, native);
+    return idx;
+}
+
+fn h_summary_compaction(pool: &MjPool) -> i64 {
+    let idx: i64 = h_compaction_msg(pool, "c2", "manual", 1);
+    h_completed_status(pool, idx, "the summary");
+    let meta: Vec<JsonField> = Vec::new();
+    h_f(&meta, "recent", h_jstr("kept"));
+    h_set_metadata(pool, idx, meta);
+    return idx;
+}
+
+fn h_entry_msg_user(pool: &MjPool) -> i64 {
+    let idx: i64 = h_user(pool, "u1", "question");
+    let skills: Vec<Json> = Vec::new();
+    h_jpush(&skills, h_skill_json("s", "skill body text"));
+    h_set_user_skills(pool, idx, skills);
+    let files: Vec<Json> = Vec::new();
+    let file: Vec<JsonField> = Vec::new();
+    h_f(&file, "mime", h_jstr("text/plain"));
+    h_f(&file, "name", h_jstr("f.txt"));
+    h_f(&file, "data", h_jstr("aGVsbG8="));
+    h_jpush(&files, h_jobj(file));
+    h_set_user_files(pool, idx, files);
+    return idx;
+}
+
+fn h_entry_tool_error_content(pool: &MjPool) -> i64 {
+    let tool: i64 = h_c_tool(pool, "t2", "bash");
+    let input: Vec<JsonField> = Vec::new();
+    h_f(&input, "cmd", h_jstr("ls"));
+    let error: MjError = h_error("tool.error", "denied");
+    h_st_error(pool, tool, input, &error);
+    pool.contents[tool].n[17] = 1;
+    pool.contents[tool].state_content.push(
+        h_tc_text(pool, h_s("partial")));
+    return tool;
+}
+
+fn h_entry_tool_executed(pool: &MjPool) -> i64 {
+    let tool: i64 = h_c_tool(pool, "t9", "search");
+    pool.contents[tool].n[4] = 1;
+    pool.contents[tool].n[5] = 1;
+    let input: Vec<JsonField> = Vec::new();
+    let content: Vec<i64> = Vec::new();
+    content.push(h_tc_text(pool, h_s("hosted result")));
+    h_st_completed(pool, tool, input, &content);
+    return tool;
+}
+
+fn h_entry_msg_assistant(pool: &MjPool) -> i64 {
+    let content: Vec<i64> = Vec::new();
+    content.push(h_c_text(pool, "answer text"));
+    content.push(h_c_reasoning(pool, "reasoning text"));
+    let part: i64 = mj_content_push_new(pool, 2);
+    pool.contents[part].s[1] = h_s("prov");
+    pool.contents[part].o[1] = Some(h_s("enc"));
+    pool.contents[part].o[2] = Some(h_s("compaction text"));
+    content.push(part);
+    let read_tool: i64 = h_c_tool(pool, "t1", "read");
+    let input: Vec<JsonField> = Vec::new();
+    h_f(&input, "path", h_jstr("/x"));
+    let tool_content: Vec<i64> = Vec::new();
+    tool_content.push(h_tc_text(pool, h_s("body")));
+    h_st_completed(pool, read_tool, input, &tool_content);
+    content.push(read_tool);
+    content.push(h_entry_tool_error_content(pool));
+    content.push(h_entry_tool_executed(pool));
+    let streaming: i64 = h_c_tool(pool, "t3", "bash");
+    h_st_streaming(pool, streaming, "partial input");
+    content.push(streaming);
+    let model: MjModelRef = h_model_ref();
+    return h_assistant(pool, "a1", "build", &model, &content);
+}
+
+fn h_entry_msg(pool: &MjPool, i: i64) -> i64 {
+    if i == 0 { return h_native_compaction(pool); };
+    if i == 1 { return h_summary_compaction(pool); };
+    if i == 2 {
+        let idx: i64 = h_compaction_msg(pool, "c3", "auto", 0);
+        pool.messages[idx].s[4] = h_s("p");
+        return idx;
+    };
+    if i == 3 {
+        let idx: i64 = h_compaction_msg(pool, "c4", "auto", 2);
+        pool.messages[idx].s[18] = h_s("t");
+        pool.messages[idx].s[19] = h_s("m");
+        return idx;
+    };
+    if i == 4 { return h_entry_msg_user(pool); };
+    if i == 5 { return h_entry_msg_assistant(pool); };
+    if i == 6 { return h_system(pool, "sys1", "system text"); };
+    if i == 7 { return h_synthetic(pool, "s1", "synthetic text"); };
+    if i == 8 {
+        let idx: i64 = h_mk(pool, 9, "sk1");
+        pool.messages[idx].s[5] = h_s("sk");
+        pool.messages[idx].s[6] = h_s("Skill");
+        pool.messages[idx].s[0] = h_s("skill text");
+        return idx;
+    };
+    if i == 9 {
+        let idx: i64 = h_mk(pool, 8, "l1");
+        pool.messages[idx].s[22] = h_s("/work");
+        return idx;
+    };
+    if i == 10 { return h_shell(pool, "sh1", "ls", h_s("output")); };
+    if i == 11 {
+        let idx: i64 = h_shell(pool, "sh2", "sleep", h_s("done"));
+        let meta: Vec<JsonField> = Vec::new();
+        h_f(&meta, "background", h_jbool(true));
+        h_set_metadata(pool, idx, meta);
+        return idx;
+    };
+    if i == 12 {
+        let idx: i64 = h_mk(pool, 4, "ag1");
+        pool.messages[idx].s[1] = h_s("plan");
+        return idx;
+    };
+    let idx: i64 = h_mk(pool, 6, "i1");
+    pool.messages[idx].s[2] = h_s("done");
+    return idx;
+}
+
+fn h_history_entries(pool: &MjPool) -> Vec<CpEntry> {
+    let history: Vec<i64> = Vec::new();
+    history.push(h_user(pool, "u1", "first question"));
+    history.push(h_measured_assistant(pool));
+    history.push(h_user(pool, "u2", "second question"));
+    let content: Vec<i64> = Vec::new();
+    content.push(h_c_text(pool, "second answer"));
+    let model: MjModelRef = h_model_ref();
+    history.push(h_assistant(pool, "a9", "build", &model, &content));
+    return h_entries(pool, &history);
+}
+
+fn h_show_opt_estimate(value: &CpOptEstimate) -> Str {
+    if !value.has { return h_s("-"); };
+    return h_show_estimate(&value.estimate);
+}
+
+fn h_section_shaped() -> void {
+    let tokens: MjTokens = h_tokens(100.9, 50.0, 10.0, 20.5, 5.0);
+    h_line("prompt_tokens", cp_int_str(cp_prompt_tokens(&tokens)));
+    let pool: MjPool = mj_pool_new();
+    let model: MjModelRef = h_model_ref();
+    let i: i64 = 0;
+    while i < 6 {
+        let idx: i64 = h_measured_case(&pool, i);
+        let entry: CpEntry = cp_entry_of_message(&pool, idx);
+        h_line_i("has_measured_", i,
+                 h_bool(cp_has_measured_prompt(&pool, &model,
+                                               &entry)));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 17 {
+        let part: Json = h_part_case(i);
+        h_line_i("estimate_part_", i,
+                 cp_int_str(cp_estimate_part_json(&part)));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 4 {
+        let message: Json = h_native_message_case(i);
+        h_line_i("estimate_message_json_", i,
+                 cp_int_str(cp_estimate_message_json(&message)));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 11 {
+        h_line_i("is_media_mime_", i,
+                 h_bool(cp_is_media_mime(h_mime_case(i))));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 6 {
+        let file: Json = h_attachment_case(i);
+        h_line_i("estimate_attachment_", i,
+                 cp_int_str(cp_estimate_attachment(&file)));
+        i = i + 1;
+    }
+    h_section_shaped_tool_content(&pool);
+    h_section_shaped_entries(&pool);
+    h_section_shaped_prompt(&pool);
+    h_section_shaped_trigger(&pool);
+}
+
+fn h_section_shaped_tool_content(pool: &MjPool) -> void {
+    let one: Vec<i64> = Vec::new();
+    one.push(h_tc_text(pool, h_s("hello")));
+    let two: Vec<i64> = Vec::new();
+    two.push(h_tc_text(pool, h_s("hello")));
+    two.push(h_tc_file(pool, "uri", "image/png", false, ""));
+    let empty: Vec<i64> = Vec::new();
+    h_line("estimate_tool_content",
+           str_cat(
+               str_cat(str_cat(
+                           cp_int_str(cp_estimate_tool_content(
+                               pool, &one)),
+                           h_s(":")),
+                       cp_int_str(cp_estimate_tool_content(
+                           pool, &two))),
+               str_cat(h_s(":"),
+                       cp_int_str(cp_estimate_tool_content(
+                           pool, &empty)))));
+}
+
+fn h_section_shaped_entries(pool: &MjPool) -> void {
+    let i: i64 = 0;
+    while i < 14 {
+        let idx: i64 = h_entry_msg(pool, i);
+        let entry: CpEntry = cp_entry_of_message(pool, idx);
+        h_line_i("estimate_entry_", i,
+                 str_cat(str_cat(
+                             cp_int_str(cp_estimate_entry(
+                                 pool, &entry, false)),
+                             h_s(":")),
+                         cp_int_str(cp_estimate_entry(
+                             pool, &entry, true))));
+        i = i + 1;
+    }
+}
+
+fn h_section_shaped_prompt(pool: &MjPool) -> void {
+    let entries: Vec<CpEntry> = h_history_entries(pool);
+    let system: Vec<Str> = Vec::new();
+    system.push(h_s("system prompt"));
+    let tools: Vec<Str> = Vec::new();
+    tools.push(h_s("tool def"));
+    let empty_tools: Vec<Str> = Vec::new();
+    let model: MjModelRef = h_model_ref();
+    h_line("estimate_request",
+           cp_int_str(cp_estimate_request(pool, &system, &tools,
+                                          &entries)));
+    let anchor: CpEstimate = cp_estimate_prompt(
+        pool, &system, &tools, &model, &entries);
+    h_line("estimate_prompt_anchor", h_show_estimate(&anchor));
+    let single_history: Vec<i64> = h_hist1(h_user(pool, "u1", "hi"));
+    let single: Vec<CpEntry> = h_entries(pool, &single_history);
+    let no_anchor: CpEstimate = cp_estimate_prompt(
+        pool, &system, &empty_tools, &model, &single);
+    h_line("estimate_prompt_no_anchor",
+           h_show_estimate(&no_anchor));
+    let slow: MjModelRef = h_model("m1", "prov", true, "slow");
+    let m2: MjModelRef = h_model("m2", "prov", true, "fast");
+    let measured_a: CpOptEstimate = cp_measured_prompt(
+        pool, &empty_tools, &empty_tools, &model, &entries);
+    let measured_b: CpOptEstimate = cp_measured_prompt(
+        pool, &empty_tools, &empty_tools, &slow, &entries);
+    let measured_c: CpOptEstimate = cp_measured_prompt(
+        pool, &empty_tools, &empty_tools, &m2, &entries);
+    let measured_d: CpOptEstimate = cp_measured_prompt(
+        pool, &empty_tools, &empty_tools, &model, &single);
+    h_line("measured_prompt",
+           str_cat(
+               str_cat(str_cat(h_show_opt_estimate(&measured_a),
+                               h_s("|")),
+                       h_show_opt_estimate(&measured_b)),
+               str_cat(
+                   str_cat(h_s("|"),
+                           h_show_opt_estimate(&measured_c)),
+                   str_cat(h_s("|"),
+                           h_show_opt_estimate(&measured_d)))));
+    h_line("estimate_context",
+           cp_int_str(cp_estimate_context(
+               pool, &empty_tools, &empty_tools, &model, &entries)));
+}
+
+fn h_due_case(pool: &MjPool, i: i64, history: &Vec<CpEntry>,
+              ceiling_out: &Vec<i64>,
+              estimate_out: &Vec<CpEstimate>) -> Vec<CpEntry> {
+    if i == 0 {
+        ceiling_out[0] = 1000;
+        estimate_out[0] = CpEstimate { measured: 900, estimated: 100 };
+        return h_clone_entries(history);
+    };
+    if i == 1 {
+        ceiling_out[0] = 1000;
+        estimate_out[0] = CpEstimate { measured: 900, estimated: 99 };
+        return h_clone_entries(history);
+    };
+    if i == 2 {
+        ceiling_out[0] = 10;
+        estimate_out[0] = CpEstimate { measured: 100, estimated: 0 };
+        let hist: Vec<i64> = Vec::new();
+        hist.push(h_user(pool, "u1", "hi"));
+        hist.push(h_summary_compaction(pool));
+        return h_entries(pool, &hist);
+    };
+    if i == 3 {
+        ceiling_out[0] = 10;
+        estimate_out[0] = CpEstimate { measured: 100, estimated: 0 };
+        let hist: Vec<i64> = Vec::new();
+        hist.push(h_native_compaction(pool));
+        hist.push(h_user(pool, "u1", "hi"));
+        return h_entries(pool, &hist);
+    };
+    if i == 4 {
+        ceiling_out[0] = 10;
+        estimate_out[0] = CpEstimate { measured: 100, estimated: 0 };
+        let hist: Vec<i64> = Vec::new();
+        hist.push(h_native_compaction(pool));
+        hist.push(h_measured_assistant(pool));
+        return h_entries(pool, &hist);
+    };
+    ceiling_out[0] = 0;
+    estimate_out[0] = CpEstimate { measured: 0, estimated: 0 };
+    let empty: Vec<CpEntry> = Vec::new();
+    return empty;
+}
+
+fn h_ttl_case(i: i64, has_out: &Vec<i64>) -> Str {
+    has_out[0] = 1;
+    if i == 0 { has_out[0] = 0; return h_s(""); };
+    if i == 1 { return h_s("5m"); };
+    if i == 2 { return h_s("1h"); };
+    if i == 3 { return h_s("30s"); };
+    if i == 4 { return h_s("500ms"); };
+    if i == 5 { return h_s("2d"); };
+    if i == 6 { return h_s("0m"); };
+    if i == 7 { return h_s("-5m"); };
+    if i == 8 { return h_s("+5m"); };
+    if i == 9 { return h_s("1_0m"); };
+    if i == 10 { return h_s("0x10m"); };
+    if i == 11 { return h_s("5"); };
+    if i == 12 { return h_s("m"); };
+    if i == 13 { return h_s("5x"); };
+    if i == 14 { return h_s("5mm"); };
+    if i == 15 { return h_s(" 5m"); };
+    if i == 16 { return h_s("999999999999999999999d"); };
+    if i == 17 { return h_s("5M"); };
+    if i == 18 { return h_s("5mms"); };
+    if i == 19 { return h_s("0b101s"); };
+    if i == 20 { return h_s("0o17s"); };
+    if i == 21 { return h_s("1__0s"); };
+    if i == 22 { return h_s("10_s"); };
+    return h_s("_10s");
+}
+
+fn h_section_shaped_trigger(pool: &MjPool) -> void {
+    let history: Vec<CpEntry> = h_history_entries(pool);
+    let model: MjModelRef = h_model_ref();
+    let ceiling_holder: Vec<i64> = Vec::new();
+    ceiling_holder.push(0);
+    let estimate_holder: Vec<CpEstimate> = Vec::new();
+    estimate_holder.push(CpEstimate { measured: 0, estimated: 0 });
+    let i: i64 = 0;
+    while i < 6 {
+        let entries: Vec<CpEntry> = h_due_case(
+            pool, i, &history, &ceiling_holder, &estimate_holder);
+        let estimate: CpEstimate = estimate_holder[0];
+        h_line_i("due_", i,
+                 h_bool(cp_due(pool, &model, ceiling_holder[0] as f64,
+                               &estimate, &entries)));
+        i = i + 1;
+    }
+    let ceilings: Vec<i64> = Vec::new();
+    ceilings.push(100000);
+    ceilings.push(100000);
+    ceilings.push(100000);
+    ceilings.push(100000);
+    ceilings.push(1000);
+    ceilings.push(1000);
+    let starts: Vec<i64> = Vec::new();
+    starts.push(0);
+    starts.push(0);
+    starts.push(90000);
+    starts.push(90000);
+    starts.push(0);
+    starts.push(0);
+    let totals: Vec<i64> = Vec::new();
+    totals.push(40000);
+    totals.push(39999);
+    totals.push(94999);
+    totals.push(95000);
+    totals.push(500);
+    totals.push(499);
+    i = 0;
+    while i < 6 {
+        h_line_i("precompute_due_", i,
+                 h_bool(cp_precompute_due(ceilings[i] as f64, starts[i],
+                                          totals[i])));
+        i = i + 1;
+    }
+    let budgets: Vec<i64> = Vec::new();
+    budgets.push(0);
+    budgets.push(100);
+    budgets.push(101);
+    budgets.push(15000);
+    budgets.push(-100);
+    i = 0;
+    while i < 5 {
+        h_line_i("tail_limit_", i,
+                 cp_int_str(cp_tail_limit(budgets[i])));
+        i = i + 1;
+    }
+    let froms: Vec<i64> = Vec::new();
+    froms.push(0);
+    froms.push(2);
+    froms.push(4);
+    froms.push(10);
+    froms.push(-1);
+    i = 0;
+    while i < 5 {
+        h_line_i("tail_tokens_", i,
+                 cp_int_str(cp_tail_tokens(pool, &history,
+                                           froms[i])));
+        i = i + 1;
+    }
+    let has_holder: Vec<i64> = Vec::new();
+    has_holder.push(0);
+    i = 0;
+    while i < 24 {
+        let ttl: Str = h_ttl_case(i, &has_holder);
+        h_line_i("cache_lifetime_", i,
+                 cp_int_str(cp_cache_lifetime(has_holder[0] != 0,
+                                              ttl)));
+        i = i + 1;
+    }
+}
+
+// ---------- section 6: split / recent / retained ----------
+
+fn h_automation(pool: &MjPool) -> i64 {
+    let idx: i64 = h_synthetic(pool, "s1", "auto task");
+    let meta: Vec<JsonField> = Vec::new();
+    h_f(&meta, "source", h_jstr("automation"));
+    h_set_metadata(pool, idx, meta);
+    return idx;
+}
+
+fn h_task_case(pool: &MjPool, i: i64) -> i64 {
+    if i == 0 { return h_user(pool, "u1", "hi"); };
+    if i == 1 { return h_automation(pool); };
+    if i == 2 { return h_synthetic(pool, "s2", "note"); };
+    if i == 3 {
+        let idx: i64 = h_synthetic(pool, "s3", "note");
+        let meta: Vec<JsonField> = Vec::new();
+        h_f(&meta, "source", h_jstr("other"));
+        h_set_metadata(pool, idx, meta);
+        return idx;
+    };
+    let content: Vec<i64> = Vec::new();
+    content.push(h_c_text(pool, "x"));
+    let model: MjModelRef = h_model("m", "p", false, "");
+    return h_assistant(pool, "a1", "build", &model, &content);
+}
+
+fn h_oldest_case(i: i64, sizes: &Vec<i64>) -> i64 {
+    // Fills sizes, returns budget.
+    if i == 0 { return 100; };
+    if i == 1 {
+        sizes.push(10); sizes.push(10); sizes.push(10);
+        return 100;
+    };
+    if i == 2 {
+        sizes.push(10); sizes.push(10); sizes.push(10);
+        return 20;
+    };
+    if i == 3 {
+        sizes.push(10); sizes.push(10); sizes.push(10);
+        return 19;
+    };
+    if i == 4 {
+        sizes.push(0); sizes.push(0); sizes.push(5);
+        return 5;
+    };
+    if i == 5 { sizes.push(5); return 0; };
+    if i == 6 { sizes.push(5); sizes.push(5); return -1; };
+    sizes.push(100); sizes.push(1); sizes.push(1);
+    return 2;
+}
+
+fn h_conversation(pool: &MjPool) -> Vec<CpEntry> {
+    let history: Vec<i64> = Vec::new();
+    history.push(h_user(pool, "u1", "first question"));
+    let content1: Vec<i64> = Vec::new();
+    content1.push(h_c_text_s(pool, h_repeat("x", 400)));
+    let model: MjModelRef = h_model("m", "p", false, "");
+    history.push(h_assistant(pool, "a1", "build", &model, &content1));
+    history.push(h_user(pool, "u2", "second question"));
+    let content2: Vec<i64> = Vec::new();
+    content2.push(h_c_text(pool, "short answer"));
+    history.push(h_assistant(pool, "a2", "build", &model, &content2));
+    history.push(h_user(pool, "u3", "third question"));
+    return h_entries(pool, &history);
+}
+
+fn h_show_split(split: &CpSplit) -> Str {
+    if !split.has { return h_s("-"); };
+    let keep_id: Str = h_s("-");
+    if split.has_keep_id { keep_id = split.keep_id; };
+    return str_cat(str_cat(keep_id, h_s(":")),
+                   h_esc(split.kept_text));
+}
+
+fn h_recent_history(pool: &MjPool) -> Vec<CpEntry> {
+    let history: Vec<i64> = Vec::new();
+    history.push(h_user(pool, "u1", "first"));
+    let content: Vec<i64> = Vec::new();
+    content.push(h_c_text(pool, "ans"));
+    let model: MjModelRef = h_model("m", "p", false, "");
+    history.push(h_assistant(pool, "a1", "build", &model, &content));
+    let u2: i64 = h_user(pool, "u2", "second");
+    let skills: Vec<Json> = Vec::new();
+    h_jpush(&skills, h_skill_json("s", "skill"));
+    h_set_user_skills(pool, u2, skills);
+    history.push(u2);
+    history.push(h_automation(pool));
+    history.push(h_synthetic(pool, "s9", "not a task"));
+    history.push(h_user_s(pool, "u3", h_repeat("x", 400)));
+    return h_entries(pool, &history);
+}
+
+fn h_retained_file(mime: string, has_name: bool,
+                   name: string) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "mime", h_jstr(mime));
+    if has_name { h_f(&fields, "name", h_jstr(name)); };
+    h_f(&fields, "data", h_jstr("aGVsbG8="));
+    return h_jobj(fields);
+}
+
+fn h_retained_case(pool: &MjPool, i: i64) -> i64 {
+    if i == 0 { return h_user(pool, "u1", "hello"); };
+    if i == 1 { return h_user(pool, "u2", ""); };
+    if i == 2 {
+        let idx: i64 = h_user(pool, "u3", "with files");
+        let files: Vec<Json> = Vec::new();
+        h_jpush(&files, h_retained_file("text/plain", true, "f.txt"));
+        h_jpush(&files, h_retained_file("image/png", true, "i.png"));
+        h_jpush(&files,
+                h_retained_file("application/zip", false, ""));
+        h_jpush(&files, h_retained_file("audio/mpeg", false, ""));
+        h_set_user_files(pool, idx, files);
+        return idx;
+    };
+    if i == 3 { return h_synthetic(pool, "s1", "auto text"); };
+    if i == 4 { return h_synthetic(pool, "s2", ""); };
+    let content: Vec<i64> = Vec::new();
+    content.push(h_c_text(pool, "x"));
+    let model: MjModelRef = h_model("m", "p", false, "");
+    return h_assistant(pool, "a1", "build", &model, &content);
+}
+
+fn h_section_split() -> void {
+    let pool: MjPool = mj_pool_new();
+    let i: i64 = 0;
+    while i < 5 {
+        let idx: i64 = h_task_case(&pool, i);
+        let entry: CpEntry = cp_entry_of_message(&pool, idx);
+        h_line_i("is_task_input_", i,
+                 h_bool(cp_is_task_input(&pool, &entry)));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 {
+        let sizes: Vec<i64> = Vec::new();
+        let budget: i64 = h_oldest_case(i, &sizes);
+        h_line_i("oldest_to_drop_", i,
+                 cp_int_str(cp_oldest_to_drop(&sizes, budget)));
+        i = i + 1;
+    }
+    let conversation: Vec<CpEntry> = h_conversation(&pool);
+    let keeps: Vec<i64> = Vec::new();
+    keeps.push(15000);
+    keeps.push(100);
+    keeps.push(10);
+    keeps.push(0);
+    keeps.push(-5);
+    keeps.push(120);
+    i = 0;
+    while i < 6 {
+        let split: CpSplit = cp_split_conversation(
+            &pool, &conversation, keeps[i]);
+        h_line_i("split_conversation_", i, h_show_split(&split));
+        i = i + 1;
+    }
+    let empty: Vec<CpEntry> = Vec::new();
+    let split_empty: CpSplit = cp_split_conversation(
+        &pool, &empty, 100);
+    h_line("split_empty", h_show_split(&split_empty));
+    let sys_hist: Vec<i64> = h_hist1(h_system(&pool, "sys1", "prompt"));
+    let sys_entries: Vec<CpEntry> = h_entries(&pool, &sys_hist);
+    let split_no_text: CpSplit = cp_split_conversation(
+        &pool, &sys_entries, 100);
+    h_line("split_no_text", h_show_split(&split_no_text));
+    let single_hist: Vec<i64> = h_hist1(h_user(&pool, "u1", "only"));
+    let single_entries: Vec<CpEntry> = h_entries(&pool, &single_hist);
+    let split_single: CpSplit = cp_split_conversation(
+        &pool, &single_entries, 100);
+    h_line("split_single", h_show_split(&split_single));
+    h_section_split_previous(&pool);
+    h_section_split_recent(&pool);
+}
+
+fn h_section_split_previous(pool: &MjPool) -> void {
+    let comp: i64 = h_compaction_msg(pool, "c1", "auto", 1);
+    h_completed_status(pool, comp, "summary");
+    let meta: Vec<JsonField> = Vec::new();
+    h_f(&meta, "recent", h_jstr("old kept"));
+    h_set_metadata(pool, comp, meta);
+    let hist: Vec<i64> = Vec::new();
+    hist.push(comp);
+    hist.push(h_user(pool, "u1", "only question"));
+    let entries: Vec<CpEntry> = h_entries(pool, &hist);
+    let split: CpSplit = cp_split_conversation(pool, &entries, 100);
+    h_line("split_previous_kept", h_show_split(&split));
+    let comp2: i64 = h_compaction_msg(pool, "c1", "auto", 1);
+    h_completed_status(pool, comp2, "summary");
+    let hist2: Vec<i64> = Vec::new();
+    hist2.push(comp2);
+    hist2.push(h_user(pool, "u1", "only question"));
+    let entries2: Vec<CpEntry> = h_entries(pool, &hist2);
+    let split2: CpSplit = cp_split_conversation(pool, &entries2, 100);
+    h_line("split_previous_no_kept", h_show_split(&split2));
+}
+
+fn h_section_split_recent(pool: &MjPool) -> void {
+    let entries: Vec<CpEntry> = h_recent_history(pool);
+    let keeps: Vec<i64> = Vec::new();
+    keeps.push(15000);
+    keeps.push(10);
+    keeps.push(0);
+    keeps.push(110);
+    let i: i64 = 0;
+    while i < 4 {
+        let out: Vec<CpEntry> = Vec::new();
+        cp_recent_user_messages(pool, &entries, keeps[i], &out);
+        h_line_i("recent_user_messages_", i,
+                 h_show_entries(pool, &out));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 6 {
+        let idx: i64 = h_retained_case(pool, i);
+        let entry: CpEntry = cp_entry_of_message(pool, idx);
+        let show: Str = h_s("-");
+        match cp_retained_message_json(pool, &entry) {
+            Some(json) => { show = h_show_json(&json); },
+            None => { }
+        };
+        h_line_i("retained_message_json_", i, show);
+        i = i + 1;
+    }
+    let window: Vec<Json> = Vec::new();
+    cp_retained_window_json(pool, &entries, 15000, &window);
+    let parts: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(window) {
+        parts.push(h_show_json(&window[i]));
+        i = i + 1;
+    }
+    h_line("retained_window_json",
+           str_cat(str_cat(h_s("["), cp_concat(h_s(";"), &parts)),
+                   h_s("]")));
+}
+
+// ---------- section 7: summary prompt / errors ----------
+
+fn h_section_prompt() -> void {
+    h_line("summary_template", h_esc(cp_summary_template()));
+    h_line("summary_rules", h_esc(cp_summary_rules()));
+    let i: i64 = 0;
+    while i < 8 {
+        let legacy: bool = i == 2 || i == 5 || i == 6 || i == 7;
+        let jobs: bool = i == 3 || i == 4 || i == 5 || i == 7;
+        let update: bool = i == 1 || i == 2 || i == 4 || i == 5;
+        h_line_i("build_prompt_", i,
+                 h_esc(cp_build_prompt(legacy, jobs, update)));
+        i = i + 1;
+    }
+    h_line("nudge", h_esc(cp_nudge()));
+    h_line("legacy_heading", h_esc(cp_legacy_heading()));
+    i = 0;
+    while i < 5 {
+        h_line_i("is_legacy_summary_", i,
+                 h_bool(cp_is_legacy_summary(h_legacy_case(i))));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 {
+        h_line_i("summary_filled_", i,
+                 h_bool(cp_summary_filled(h_filled_case(i))));
+        i = i + 1;
+    }
+    let nothing: MjError = cp_nothing_to_compact();
+    h_line("nothing_to_compact", h_show_error(&nothing));
+    i = 0;
+    while i < 3 {
+        let rejected: MjError = cp_summary_rejected(h_rejected_case(i));
+        h_line_i("summary_rejected_", i, h_show_error(&rejected));
+        i = i + 1;
+    }
+    let output_limit: MjError = cp_summary_output_limit();
+    h_line("summary_output_limit", h_show_error(&output_limit));
+    let interrupted: MjError = cp_interrupted();
+    h_line("interrupted", h_show_error(&interrupted));
+    let cannot: MjError = cp_cannot_reduce();
+    h_line("cannot_reduce", h_show_error(&cannot));
+}
+
+fn h_legacy_case(i: i64) -> Str {
+    if i == 0 { return h_s("## Additional Context\nstuff"); };
+    if i == 1 { return h_s("prefix ## Additional Context"); };
+    if i == 2 { return h_s("## Objective"); };
+    if i == 3 { return h_s(""); };
+    return h_s("## Additional Contex");
+}
+
+fn h_filled_case(i: i64) -> Str {
+    if i == 0 { return h_s("## Objective\n- x"); };
+    if i == 1 { return h_s("  ## Objective  \n- x"); };
+    if i == 2 { return h_s("## objective\n- x"); };
+    if i == 3 { return h_s("no headings"); };
+    if i == 4 { return h_s(""); };
+    if i == 5 { return h_s("text\n### Completed\n- y"); };
+    if i == 6 { return h_s("## Next Move"); };
+    return h_s("\t## Requirements\r\n- z");
+}
+
+fn h_rejected_case(i: i64) -> Str {
+    if i == 0 { return h_s(""); };
+    if i == 1 { return h_s("   \n\t"); };
+    return h_s("some reply");
+}
+
+// ---------- section 8: transcript ----------
+
+fn h_transcript_assistant(pool: &MjPool) -> i64 {
+    let content: Vec<i64> = Vec::new();
+    content.push(h_c_text(pool, "answer"));
+    content.push(h_c_text(pool, ""));
+    content.push(h_c_reasoning(pool, "thinking"));
+    let read_tool: i64 = h_c_tool(pool, "t1", "read");
+    let input: Vec<JsonField> = Vec::new();
+    h_f(&input, "path", h_jstrs(h_repeat("b", 3000)));
+    let tool_content: Vec<i64> = Vec::new();
+    tool_content.push(h_tc_text(pool, h_repeat("b", 3000)));
+    h_st_completed(pool, read_tool, input, &tool_content);
+    content.push(read_tool);
+    let error_tool: i64 = h_c_tool(pool, "t2", "bash");
+    let empty_input: Vec<JsonField> = Vec::new();
+    let error: MjError = MjError {
+        type_: h_s("tool.error"), message: h_repeat("b", 3000),
+        status: None, retry_after_ms: None,
+    };
+    h_st_error(pool, error_tool, empty_input, &error);
+    content.push(error_tool);
+    let streaming: i64 = h_c_tool(pool, "t3", "bash");
+    h_st_streaming(pool, streaming, "partial");
+    content.push(streaming);
+    let running: i64 = h_c_tool(pool, "t4", "bash");
+    let running_input: Vec<JsonField> = Vec::new();
+    h_st_running(pool, running, running_input);
+    content.push(running);
+    let model: MjModelRef = h_model("m", "p", false, "");
+    return h_assistant(pool, "a1", "build", &model, &content);
+}
+
+fn h_transcript_msg(pool: &MjPool, i: i64) -> i64 {
+    if i == 0 { return h_user_s(pool, "u1", h_repeat("b", 3000)); };
+    if i == 1 { return h_synthetic(pool, "s1", "synthetic note"); };
+    if i == 2 { return h_transcript_assistant(pool); };
+    if i == 3 {
+        let idx: i64 = h_mk(pool, 8, "l1");
+        pool.messages[idx].s[22] = h_s("/work");
+        return idx;
+    };
+    if i == 4 {
+        let idx: i64 = h_mk(pool, 9, "sk1");
+        pool.messages[idx].s[5] = h_s("sk");
+        pool.messages[idx].s[6] = h_s("Skill");
+        pool.messages[idx].s[0] = h_s("body");
+        return idx;
+    };
+    if i == 5 {
+        return h_shell(pool, "sh1", "cat big", h_repeat("b", 3000));
+    };
+    if i == 6 {
+        let idx: i64 = h_shell(pool, "sh2", "sleep", h_s("done"));
+        let meta: Vec<JsonField> = Vec::new();
+        h_f(&meta, "background", h_jbool(true));
+        h_set_metadata(pool, idx, meta);
+        return idx;
+    };
+    if i == 7 { return h_system(pool, "sys1", "prompt"); };
+    if i == 8 {
+        let idx: i64 = h_compaction_msg(pool, "c1", "auto", 1);
+        h_completed_status(pool, idx, "summary");
+        return idx;
+    };
+    let idx: i64 = h_mk(pool, 6, "i1");
+    pool.messages[idx].s[2] = h_s("done");
+    return idx;
+}
+
+fn h_exchange(pool: &MjPool, history: &Vec<i64>, n: i64) -> void {
+    let n_str: Str = cp_int_str(n);
+    history.push(h_user_ss(pool, str_cat(h_s("u"), n_str),
+        str_cat(str_cat(str_cat(h_s("question "), n_str), h_s(" ")),
+                h_repeat("q", 200))));
+    let content: Vec<i64> = Vec::new();
+    let tool: i64 = h_c_tool_s(pool, str_cat(h_s("t"), n_str), "read");
+    let input: Vec<JsonField> = Vec::new();
+    let tool_content: Vec<i64> = Vec::new();
+    tool_content.push(h_tc_text(pool, h_repeat("r", 400)));
+    h_st_completed(pool, tool, input, &tool_content);
+    content.push(tool);
+    content.push(h_c_text_s(pool, str_cat(h_s("answer "), n_str)));
+    let model: MjModelRef = h_model("m", "p", false, "");
+    history.push(h_assistant_s(pool, str_cat(h_s("a"), n_str),
+                             "build", &model, &content));
+}
+
+fn h_show_flatten(flat: &CpFlatten) -> Str {
+    if !flat.has { return h_s("-"); };
+    return str_cat(str_cat(cp_int_str(flat.omitted), h_s(":")),
+                   h_esc(flat.text));
+}
+
+fn h_section_transcript() -> void {
+    h_line("clip_short", h_esc(cp_clip(h_s("short"))));
+    h_line("clip_exact", h_esc(cp_clip(h_repeat("a", 2000))));
+    h_line("clip_over", h_esc(cp_clip(h_repeat("a", 2001))));
+    h_line("clip_unicode", h_esc(cp_clip(h_repeat("é", 2500))));
+    let pool: MjPool = mj_pool_new();
+    let i: i64 = 0;
+    while i < 10 {
+        let idx: i64 = h_transcript_msg(&pool, i);
+        let entry: CpEntry = cp_entry_of_message(&pool, idx);
+        let level: i64 = 0;
+        while level < 6 {
+            h_line_ij("flatten_entry_", i, level,
+                      h_esc(cp_flatten_entry(&pool, level, &entry)));
+            level = level + 1;
+        }
+        i = i + 1;
+    }
+    h_section_transcript_drop(&pool);
+}
+
+fn h_section_transcript_drop(pool: &MjPool) -> void {
+    let history: Vec<i64> = Vec::new();
+    h_exchange(pool, &history, 1);
+    h_exchange(pool, &history, 2);
+    h_exchange(pool, &history, 3);
+    let entries: Vec<CpEntry> = h_entries(pool, &history);
+    let targets: Vec<i64> = Vec::new();
+    targets.push(100000);
+    targets.push(300);
+    targets.push(150);
+    targets.push(80);
+    targets.push(40);
+    targets.push(10);
+    targets.push(0);
+    targets.push(-5);
+    let i: i64 = 0;
+    while i < 8 {
+        let flat: CpFlatten = cp_flatten_and_drop_oldest(
+            pool, h_s(""), h_s(""), targets[i], &entries);
+        h_line_i("flatten_and_drop_", i, h_show_flatten(&flat));
+        i = i + 1;
+    }
+    let lead_recent: CpFlatten = cp_flatten_and_drop_oldest(
+        pool, h_s("checkpoint lead text"), h_s("recent kept text"),
+        200, &entries);
+    h_line("flatten_lead_recent", h_show_flatten(&lead_recent));
+    let recent_omitted: CpFlatten = cp_flatten_and_drop_oldest(
+        pool, h_s(""), h_repeat("k", 400), 60, &entries);
+    h_line("flatten_recent_omitted", h_show_flatten(&recent_omitted));
+    let empty: Vec<CpEntry> = Vec::new();
+    let flat_empty: CpFlatten = cp_flatten_and_drop_oldest(
+        pool, h_s(""), h_s(""), 100, &empty);
+    h_line("flatten_empty", h_show_flatten(&flat_empty));
+    let sys_hist: Vec<i64> = h_hist1(h_system(pool, "sys1", "prompt"));
+    let sys_entries: Vec<CpEntry> = h_entries(pool, &sys_hist);
+    let no_render: CpFlatten = cp_flatten_and_drop_oldest(
+        pool, h_s(""), h_s(""), 100, &sys_entries);
+    h_line("flatten_no_render", h_show_flatten(&no_render));
+    let lead_only: CpFlatten = cp_flatten_and_drop_oldest(
+        pool, h_s(""), h_s("only recent"), 100, &empty);
+    h_line("flatten_lead_only_recent", h_show_flatten(&lead_only));
+}
+
+// ---------- section 9: plan ----------
+
+fn h_plan_history(pool: &MjPool, legacy: bool) -> Vec<CpEntry> {
+    let history: Vec<i64> = Vec::new();
+    if legacy {
+        let comp: i64 = h_compaction_msg(pool, "c1", "auto", 1);
+        h_completed_status(pool, comp,
+                           "## Additional Context\nold");
+        history.push(comp);
+    };
+    history.push(h_user(pool, "u1", "question"));
+    let content: Vec<i64> = Vec::new();
+    content.push(h_c_text(pool, "answer"));
+    let model: MjModelRef = h_model("m1", "prov", false, "");
+    let assistant: i64 = h_assistant(pool, "a1", "build", &model,
+                                     &content);
+    let tokens: MjTokens = h_tokens(190000.0, 100.0, 0.0, 0.0, 0.0);
+    h_set_assistant_tokens(pool, assistant, &tokens);
+    history.push(assistant);
+    history.push(h_user(pool, "u2", "follow up"));
+    return h_entries(pool, &history);
+}
+
+fn h_show_plan(plan: &CpPlan) -> Str {
+    if !plan.proceed { return h_s("skipped"); };
+    return str_cat(
+        str_cat(str_cat(h_s("proceed:"), cp_int_str(plan.budget)),
+                str_cat(h_s(":"), h_show_split(&plan.split))),
+        str_cat(str_cat(h_s(":"), h_bool(plan.update)),
+                str_cat(h_s(":"), h_esc(plan.prompt))));
+}
+
+fn h_section_plan() -> void {
+    let caps: Vec<i64> = Vec::new();
+    caps.push(100000);
+    caps.push(100000);
+    caps.push(0);
+    caps.push(100);
+    let totals: Vec<i64> = Vec::new();
+    totals.push(200000);
+    totals.push(50000);
+    totals.push(100);
+    totals.push(0);
+    let i: i64 = 0;
+    while i < 4 {
+        h_line_i("overflow_budget_", i,
+                 cp_int_str(cp_overflow_budget(caps[i], totals[i])));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 5 {
+        h_line_i("next_shrink_target_", i,
+                 h_opt_int(cp_next_shrink_target(i, 100000)));
+        i = i + 1;
+    }
+    let pool: MjPool = mj_pool_new();
+    let model: MjModelRef = h_model("m1", "prov", false, "");
+    let limit: CpLimit = CpLimit {
+        context: 200000, input: 0, output: 8192,
+    };
+    let history: Vec<CpEntry> = h_plan_history(&pool, false);
+    let legacy_history: Vec<CpEntry> = h_plan_history(&pool, true);
+    let empty: Vec<CpEntry> = Vec::new();
+    let settings_auto: CpSettings = cp_default_settings();
+    let settings_off: CpSettings = cp_default_settings();
+    settings_off.auto = false;
+    let estimate: CpEstimate = CpEstimate {
+        measured: 190100, estimated: 100,
+    };
+    let small: CpEstimate = CpEstimate {
+        measured: 100, estimated: 10,
+    };
+    // (settings, reason, estimate, history, jobs) per oracle;
+    // reason: 0 auto, 1 overflow, 2 manual.
+    h_plan_case(&pool, 0, &settings_auto, 0, &estimate, &history,
+                &limit, &model, false);
+    h_plan_case(&pool, 1, &settings_auto, 0, &small, &history,
+                &limit, &model, false);
+    h_plan_case(&pool, 2, &settings_off, 0, &estimate, &history,
+                &limit, &model, false);
+    h_plan_case(&pool, 3, &settings_off, 1, &estimate, &history,
+                &limit, &model, false);
+    h_plan_case(&pool, 4, &settings_off, 2, &small, &history,
+                &limit, &model, false);
+    h_plan_case(&pool, 5, &settings_auto, 1, &estimate, &history,
+                &limit, &model, false);
+    h_plan_case(&pool, 6, &settings_auto, 2, &estimate,
+                &legacy_history, &limit, &model, true);
+    h_plan_case(&pool, 7, &settings_auto, 2, &estimate, &empty,
+                &limit, &model, false);
+}
+
+fn h_plan_case(pool: &MjPool, i: i64, settings: &CpSettings,
+               reason: i64, estimate: &CpEstimate,
+               entries: &Vec<CpEntry>, limit: &CpLimit,
+               model: &MjModelRef, jobs: bool) -> void {
+    let plan: CpPlan = cp_plan(pool, jobs, settings, limit, model,
+                               reason, estimate, entries);
+    h_line_i("plan_", i, h_show_plan(&plan));
+}
+
+// ---------- section 10: history window / dedupe ----------
+
+fn h_host() -> Vec<CpHost> {
+    let holder: Vec<CpHost> = Vec::new();
+    cp_host_push(&holder, 42);
+    return holder;
+}
+
+fn h_kinds_history(pool: &MjPool) -> Vec<i64> {
+    let history: Vec<i64> = Vec::new();
+    history.push(h_user(pool, "u1", "hi"));
+    let content: Vec<i64> = Vec::new();
+    content.push(h_c_text(pool, "answer"));
+    let model: MjModelRef = h_model_ref();
+    history.push(h_assistant(pool, "a1", "build", &model, &content));
+    history.push(h_system(pool, "sys1", "prompt"));
+    history.push(h_synthetic(pool, "s1", "note"));
+    let agent_selected: i64 = h_mk(pool, 4, "ag1");
+    pool.messages[agent_selected].s[1] = h_s("plan");
+    history.push(agent_selected);
+    let model_selected: i64 = h_mk(pool, 5, "ms1");
+    pool.messages[model_selected].s[10] = h_s("m1");
+    pool.messages[model_selected].s[11] = h_s("prov");
+    pool.messages[model_selected].o[8] = Some(h_s("fast"));
+    history.push(model_selected);
+    let idle: i64 = h_mk(pool, 6, "i1");
+    pool.messages[idle].s[2] = h_s("done");
+    history.push(idle);
+    let comp1: i64 = h_compaction_msg(pool, "c1", "manual", 1);
+    h_completed_status(pool, comp1, "summary");
+    history.push(comp1);
+    let comp2: i64 = h_compaction_msg(pool, "c2", "weird", 0);
+    pool.messages[comp2].s[4] = h_s("p");
+    history.push(comp2);
+    let comp3: i64 = h_compaction_msg(pool, "c3", "auto", 2);
+    pool.messages[comp3].s[18] = h_s("t");
+    pool.messages[comp3].s[19] = h_s("m");
+    history.push(comp3);
+    let location: i64 = h_mk(pool, 8, "l1");
+    pool.messages[location].s[22] = h_s("/work");
+    pool.messages[location].o[11] = Some(h_s("ws1"));
+    pool.messages[location].o[6] = Some(h_s("proj"));
+    pool.messages[location].o[7] = Some(h_s("sub"));
+    pool.messages[location].n[16] = 1;
+    pool.messages[location].s[23] = h_s("/old");
+    pool.messages[location].o[12] = Some(h_s("oldproj"));
+    history.push(location);
+    let skill: i64 = h_mk(pool, 9, "sk1");
+    pool.messages[skill].s[5] = h_s("sk");
+    pool.messages[skill].s[6] = h_s("Skill");
+    pool.messages[skill].s[0] = h_s("body");
+    history.push(skill);
+    history.push(h_shell(pool, "sh1", "ls", h_s("out")));
+    return history;
+}
+
+fn h_checkpoint(pool: &MjPool, has_keep: bool, keep_id: string,
+                has_recent: bool, recent: string) -> i64 {
+    let idx: i64 = h_compaction_msg(pool, "c1", "auto", 1);
+    h_completed_status(pool, idx, "the summary");
+    let meta: Vec<JsonField> = Vec::new();
+    if has_keep { h_f(&meta, "keepID", h_jstr(keep_id)); };
+    if has_recent { h_f(&meta, "recent", h_jstr(recent)); };
+    h_set_metadata(pool, idx, meta);
+    return idx;
+}
+
+fn h_window_case(pool: &MjPool, i: i64) -> Vec<i64> {
+    let history: Vec<i64> = Vec::new();
+    let model: MjModelRef = h_model_ref();
+    if i == 0 {
+        history.push(h_user(pool, "u1", "hi"));
+        let content: Vec<i64> = Vec::new();
+        content.push(h_c_text(pool, "a"));
+        history.push(h_assistant(pool, "a1", "build", &model,
+                                 &content));
+        return history;
+    };
+    if i == 1 {
+        history.push(h_user(pool, "u1", "first"));
+        let content: Vec<i64> = Vec::new();
+        content.push(h_c_text(pool, "answer"));
+        history.push(h_assistant(pool, "a1", "build", &model,
+                                 &content));
+        history.push(h_checkpoint(pool, true, "u1", false, ""));
+        history.push(h_user(pool, "u2", "second"));
+        return history;
+    };
+    if i == 2 {
+        history.push(h_user(pool, "u1", "first"));
+        history.push(h_checkpoint(pool, true, "u1", true,
+                                  "stored recent"));
+        history.push(h_user(pool, "u2", "second"));
+        return history;
+    };
+    if i == 3 {
+        history.push(h_user(pool, "u1", "first"));
+        history.push(h_checkpoint(pool, true, "missing", false, ""));
+        history.push(h_user(pool, "u2", "second"));
+        return history;
+    };
+    if i == 4 {
+        history.push(h_checkpoint(pool, false, "", false, ""));
+        history.push(h_user(pool, "u2", "second"));
+        return history;
+    };
+    if i == 5 {
+        history.push(h_user(pool, "u1", "first"));
+        history.push(h_checkpoint(pool, true, "u1", false, ""));
+        history.push(h_user(pool, "u2", "second"));
+        history.push(h_checkpoint(pool, true, "u2", false, ""));
+        history.push(h_user(pool, "u3", "third"));
+        return history;
+    };
+    let running: i64 = h_compaction_msg(pool, "c0", "auto", 0);
+    pool.messages[running].s[4] = h_s("p");
+    history.push(running);
+    history.push(h_user(pool, "u1", "hi"));
+    let failed: i64 = h_compaction_msg(pool, "c9", "auto", 2);
+    pool.messages[failed].s[18] = h_s("t");
+    pool.messages[failed].s[19] = h_s("m");
+    history.push(failed);
+    return history;
+}
+
+fn h_native_part_media_base64() -> Json {
+    let media: Vec<JsonField> = Vec::new();
+    h_f(&media, "type", h_jstr("base64"));
+    h_f(&media, "data", h_jstr("aGVsbG8="));
+    h_f(&media, "mediaType", h_jstr("image/png"));
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("media"));
+    h_f(&fields, "filename", h_jstr("pic.png"));
+    h_f(&fields, "media", h_jobj(media));
+    return h_jobj(fields);
+}
+
+fn h_native_part_media_url() -> Json {
+    let media: Vec<JsonField> = Vec::new();
+    h_f(&media, "type", h_jstr("url"));
+    h_f(&media, "url", h_jstr("https://x/y.png"));
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("media"));
+    h_f(&fields, "media", h_jobj(media));
+    return h_jobj(fields);
+}
+
+fn h_native_part_media_ref() -> Json {
+    let media: Vec<JsonField> = Vec::new();
+    h_f(&media, "type", h_jstr("ref"));
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("media"));
+    h_f(&fields, "media", h_jobj(media));
+    return h_jobj(fields);
+}
+
+fn h_native_user_message() -> Json {
+    let content: Vec<Json> = Vec::new();
+    h_jpush(&content, h_part_typed("text", "hello "));
+    h_jpush(&content, h_part_typed("text", "world"));
+    h_jpush(&content, h_native_part_media_base64());
+    h_jpush(&content, h_native_part_media_url());
+    h_jpush(&content, h_native_part_media_ref());
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "role", h_jstr("user"));
+    h_f(&fields, "content", h_jarr(content));
+    return h_jobj(fields);
+}
+
+fn h_native_part_reasoning() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("reasoning"));
+    h_f(&fields, "text", h_jstr("thinking"));
+    h_f(&fields, "encrypted", h_jstr("enc123"));
+    return h_jobj(fields);
+}
+
+fn h_native_part_compaction() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("compaction"));
+    h_f(&fields, "provider", h_jstr("prov"));
+    h_f(&fields, "id", h_jstr("cp1"));
+    h_f(&fields, "encrypted", h_jstr("enc"));
+    h_f(&fields, "text", h_jstr("sum"));
+    return h_jobj(fields);
+}
+
+fn h_native_part_tool_call() -> Json {
+    let input: Vec<JsonField> = Vec::new();
+    h_f(&input, "path", h_jstr("/tmp/x"));
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("tool-call"));
+    h_f(&fields, "id", h_jstr("call1"));
+    h_f(&fields, "name", h_jstr("read"));
+    h_f(&fields, "providerExecuted", h_jbool(true));
+    h_f(&fields, "input", h_jobj(input));
+    return h_jobj(fields);
+}
+
+fn h_native_part_tool_result() -> Json {
+    let value: Vec<Json> = Vec::new();
+    h_jpush(&value, h_part_typed("text", "body"));
+    let file: Vec<JsonField> = Vec::new();
+    h_f(&file, "type", h_jstr("file"));
+    h_f(&file, "uri", h_jstr("u1"));
+    h_jpush(&value, h_jobj(file));
+    let result: Vec<JsonField> = Vec::new();
+    h_f(&result, "type", h_jstr("content"));
+    h_f(&result, "value", h_jarr(value));
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("tool-result"));
+    h_f(&fields, "id", h_jstr("call1"));
+    h_f(&fields, "name", h_jstr("read"));
+    h_f(&fields, "result", h_jobj(result));
+    return h_jobj(fields);
+}
+
+fn h_native_part_tool_call_bash() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("tool-call"));
+    h_f(&fields, "name", h_jstr("bash"));
+    h_f(&fields, "input", h_jstr("ls -la"));
+    return h_jobj(fields);
+}
+
+fn h_native_part_orphan() -> Json {
+    let result: Vec<JsonField> = Vec::new();
+    h_f(&result, "value", h_jstr("orphan result"));
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "type", h_jstr("tool-result"));
+    h_f(&fields, "id", h_jstr("orphan"));
+    h_f(&fields, "name", h_jstr("bash"));
+    h_f(&fields, "result", h_jobj(result));
+    return h_jobj(fields);
+}
+
+fn h_native_assistant_message() -> Json {
+    let content: Vec<Json> = Vec::new();
+    h_jpush(&content, h_part_typed("text", "working"));
+    h_jpush(&content, h_native_part_reasoning());
+    h_jpush(&content, h_native_part_compaction());
+    h_jpush(&content, h_native_part_tool_call());
+    h_jpush(&content, h_native_part_tool_result());
+    h_jpush(&content, h_native_part_tool_call_bash());
+    h_jpush(&content, h_native_part_orphan());
+    let mystery: Vec<JsonField> = Vec::new();
+    h_f(&mystery, "type", h_jstr("mystery"));
+    h_jpush(&content, h_jobj(mystery));
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "role", h_jstr("assistant"));
+    h_f(&fields, "content", h_jarr(content));
+    return h_jobj(fields);
+}
+
+fn h_native_tool_message() -> Json {
+    let value: Vec<JsonField> = Vec::new();
+    h_f(&value, "matches", h_jint(3));
+    let result: Vec<JsonField> = Vec::new();
+    h_f(&result, "value", h_jobj(value));
+    let part: Vec<JsonField> = Vec::new();
+    h_f(&part, "type", h_jstr("tool-result"));
+    h_f(&part, "id", h_jstr("call2"));
+    h_f(&part, "name", h_jstr("grep"));
+    h_f(&part, "result", h_jobj(result));
+    let content: Vec<Json> = Vec::new();
+    h_jpush(&content, h_jobj(part));
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "role", h_jstr("tool"));
+    h_f(&fields, "content", h_jarr(content));
+    return h_jobj(fields);
+}
+
+fn h_native_role_message(role: string, text: string) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_f(&fields, "role", h_jstr(role));
+    h_f(&fields, "content", h_jstr(text));
+    return h_jobj(fields);
+}
+
+fn h_native_checkpoint(pool: &MjPool) -> i64 {
+    let idx: i64 = h_compaction_msg(pool, "cn", "auto", 1);
+    h_completed_status(pool, idx, "native summary");
+    pool.messages[idx].n[14] = 1;
+    pool.messages[idx].s[14] = h_s("m1");
+    pool.messages[idx].s[15] = h_s("prov");
+    pool.messages[idx].o[10] = Some(h_s("fast"));
+    pool.messages[idx].o[5] = Some(h_s("cred"));
+    let native: Vec<Json> = Vec::new();
+    h_jpush(&native, h_native_user_message());
+    h_jpush(&native, h_native_assistant_message());
+    h_jpush(&native, h_native_tool_message());
+    h_jpush(&native, h_native_role_message("system",
+                                           "native system"));
+    h_jpush(&native, h_native_role_message("user", ""));
+    h_jpush(&native, h_native_role_message("mystery", "ignored"));
+    h_jpush(&native, h_jstr("junk"));
+    pool.messages[idx].n[39] = mj_pool_add_json_list(pool, native);
+    let extra: Vec<JsonField> = Vec::new();
+    h_f(&extra, "keep", h_jbool(true));
+    pool.messages[idx].n[41] = mj_pool_add_field_list(pool, extra);
+    let subagent: Vec<JsonField> = Vec::new();
+    h_f(&subagent, "id", h_jstr("ses_1"));
+    h_f(&subagent, "status", h_jstr("running"));
+    let subagents: Vec<Json> = Vec::new();
+    h_jpush(&subagents, h_jobj(subagent));
+    let meta: Vec<JsonField> = Vec::new();
+    h_f(&meta, "subagents", h_jarr(subagents));
+    h_set_metadata(pool, idx, meta);
+    return idx;
+}
+
+fn h_dup_assistant(pool: &MjPool, i: i64) -> i64 {
+    let content: Vec<i64> = Vec::new();
+    if i == 0 {
+        let streaming: i64 = h_c_tool(pool, "call_0", "read");
+        h_st_streaming(pool, streaming, "partial");
+        content.push(streaming);
+        let empty_id: i64 = h_c_tool(pool, "", "bash");
+        let input: Vec<JsonField> = Vec::new();
+        let tc: Vec<i64> = Vec::new();
+        tc.push(h_tc_text(pool, h_s("x")));
+        h_st_completed(pool, empty_id, input, &tc);
+        content.push(empty_id);
+    } else if i == 1 {
+        let settled: i64 = h_c_tool(pool, "call_0", "read");
+        let input: Vec<JsonField> = Vec::new();
+        h_f(&input, "path", h_jstr("/x"));
+        let tc: Vec<i64> = Vec::new();
+        tc.push(h_tc_text(pool, h_s("settled")));
+        h_st_completed(pool, settled, input, &tc);
+        content.push(settled);
+        let first: i64 = h_c_tool(pool, "call_1", "bash");
+        let input1: Vec<JsonField> = Vec::new();
+        let tc1: Vec<i64> = Vec::new();
+        tc1.push(h_tc_text(pool, h_s("first")));
+        h_st_completed(pool, first, input1, &tc1);
+        content.push(first);
+    } else if i == 2 {
+        let running: i64 = h_c_tool(pool, "call_0", "read");
+        let input: Vec<JsonField> = Vec::new();
+        h_st_running(pool, running, input);
+        content.push(running);
+        let failed: i64 = h_c_tool(pool, "call_1", "bash");
+        let input1: Vec<JsonField> = Vec::new();
+        let error: MjError = h_error("tool.error", "failed");
+        h_st_error(pool, failed, input1, &error);
+        content.push(failed);
+        let grep: i64 = h_c_tool(pool, "call_2", "grep");
+        let input2: Vec<JsonField> = Vec::new();
+        let tc2: Vec<i64> = Vec::new();
+        h_st_completed(pool, grep, input2, &tc2);
+        content.push(grep);
+    } else if i == 3 {
+        let grep: i64 = h_c_tool(pool, "call_2", "grep");
+        let input: Vec<JsonField> = Vec::new();
+        h_f(&input, "pattern", h_jstr("x"));
+        let tc: Vec<i64> = Vec::new();
+        h_st_completed(pool, grep, input, &tc);
+        content.push(grep);
+        let edit: i64 = h_c_tool(pool, "call_3", "edit");
+        let input1: Vec<JsonField> = Vec::new();
+        let error: MjError = h_error("tool.error", "nope");
+        h_st_error(pool, edit, input1, &error);
+        content.push(edit);
+    } else {
+        let edit: i64 = h_c_tool(pool, "call_3", "edit");
+        let input: Vec<JsonField> = Vec::new();
+        h_f(&input, "path", h_jstr("/y"));
+        let tc: Vec<i64> = Vec::new();
+        h_st_completed(pool, edit, input, &tc);
+        content.push(edit);
+    };
+    let model: MjModelRef = h_model_ref();
+    let id: Str = str_cat(h_s("a"), cp_int_str(i + 1));
+    return h_assistant_s(pool, id, "build", &model, &content);
+}
+
+fn h_section_window() -> void {
+    let pool: MjPool = mj_pool_new();
+    let host: Vec<CpHost> = h_host();
+    let kinds: Vec<i64> = h_kinds_history(&pool);
+    let kinds_entries: Vec<CpEntry> = h_entries(&pool, &kinds);
+    h_line("entries_of_history",
+           h_show_entries(&pool, &kinds_entries));
+    let i: i64 = 0;
+    while i < 7 {
+        let history: Vec<i64> = h_window_case(&pool, i);
+        let entries: Vec<CpEntry> = Vec::new();
+        cp_window_entries(&pool, &history, &entries);
+        h_line_i("window_entries_", i,
+                 h_show_entries(&pool, &entries));
+        let window: Vec<i64> = Vec::new();
+        cp_window_history(&host, &pool, &history, &window);
+        h_line_i("window_history_", i,
+                 h_show_history(&pool, &window));
+        i = i + 1;
+    }
+    h_section_window_native(&pool, &host);
+    h_section_window_dedupe(&pool);
+}
+
+fn h_section_window_native(pool: &MjPool, host: &Vec<CpHost>) -> void {
+    let history: Vec<i64> = Vec::new();
+    history.push(h_user(pool, "u0", "before"));
+    history.push(h_native_checkpoint(pool));
+    history.push(h_user(pool, "u9", "after"));
+    let running: i64 = h_compaction_msg(pool, "cx", "auto", 0);
+    pool.messages[running].s[4] = h_s("p");
+    history.push(running);
+    let window: Vec<i64> = Vec::new();
+    cp_window_history(host, pool, &history, &window);
+    h_line("window_history_native", h_show_history(pool, &window));
+    let entries_history: Vec<i64> = Vec::new();
+    entries_history.push(h_user(pool, "u0", "before"));
+    entries_history.push(h_native_checkpoint(pool));
+    entries_history.push(h_user(pool, "u9", "after"));
+    let entries: Vec<CpEntry> = Vec::new();
+    cp_window_entries(pool, &entries_history, &entries);
+    h_line("window_entries_native",
+           h_show_entries(pool, &entries));
+}
+
+fn h_section_window_dedupe(pool: &MjPool) -> void {
+    let history: Vec<i64> = Vec::new();
+    history.push(h_dup_assistant(pool, 0));
+    history.push(h_user(pool, "u1", "next"));
+    history.push(h_dup_assistant(pool, 1));
+    history.push(h_dup_assistant(pool, 2));
+    history.push(h_dup_assistant(pool, 3));
+    history.push(h_dup_assistant(pool, 4));
+    let out: Vec<i64> = Vec::new();
+    cp_dedupe_tool_calls(pool, &history, &out);
+    h_line("dedupe_tool_calls", h_show_history(pool, &out));
+    let empty: Vec<i64> = Vec::new();
+    let empty_out: Vec<i64> = Vec::new();
+    cp_dedupe_tool_calls(pool, &empty, &empty_out);
+    h_line("dedupe_empty", h_show_history(pool, &empty_out));
+}
