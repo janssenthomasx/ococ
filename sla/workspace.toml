@@ -207,4 +207,5 @@ members = [
     "tool_read",
     "tui_live",
     "session_deep",
+    "compaction_exec",
 ]

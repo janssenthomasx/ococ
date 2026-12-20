@@ -1,0 +1,7 @@
+[package]
+name = "compaction_exec"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+deps = ["str_util", "float_bits_util", "message", "session_runner", "session_usage"]
