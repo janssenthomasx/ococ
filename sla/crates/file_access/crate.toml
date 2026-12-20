@@ -1,0 +1,4 @@
+name = "file_access"
+deps = ["str_util"]
+entry = "src/file_access.sla"
+oracle = "lib/file_access.ml"

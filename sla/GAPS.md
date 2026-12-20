@@ -1234,3 +1234,22 @@ jsonm_object_fields. Differential: jsonm 71/71 lines, 0 diff
 - Workaround: mcp_retry_delay emulates s = (f-1) mod 64,
   63-bit masking and sign extension; the differential
   probes failures up to 200 and negative counts.
+
+## G64. Filesystem probes injected as facts (batch P, file_access)
+
+- Construct: Unix.lstat / Unix.realpath / Unix.readlink in
+  File_access.real_prefix, and the injected type_following /
+  exists functions of File_access.context.
+- Repro: SLA has no host filesystem probe surface that
+  answers lstat kinds, link targets and realpath results
+  (G13/G26 family); real_prefix's walk-up, dangling-link and
+  loop-cap control flow is pure given those answers.
+- Expected: a host stat/readlink/realpath extern surface
+  would let the port probe directly.
+- Workaround: FaFsFacts fact table -- one entry per path
+  lstat answers for (kind, link target, realpath result or
+  failure), including paths through symlink components as
+  the kernel resolves them. real_prefix_depth and stat
+  following mirror the original step for step over the
+  facts; the differential materializes the same fixture on
+  disk for the oracle and injects it as facts for SLA.

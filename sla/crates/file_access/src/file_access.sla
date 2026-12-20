@@ -1,0 +1,557 @@
+// File_access -- SLA port of lib/file_access.ml (FileAccess
+// resolve / resolvePath / externalDirectoryRequest / key /
+// always / parent, local-environment subset; lexical POSIX
+// path helpers with node:path posix semantics for the shapes
+// resolve produces).
+//
+// Representation mappings (behavior identical):
+//   - OCaml string -> Str (str_util, GAPS.md G1).
+//   - kind (File | Directory) -> FaKind enum.
+//   - string option / kind option / external_directory option
+//     -> has_* flag + payload field (Option<Vec<_>> and deep
+//     option payloads are not available, GAPS.md G5 family).
+//   - The (string * string list * string list option) option
+//     of external_directory_request -> Option<FaExtRequest>.
+//   - context's injected type_following / exists functions and
+//     real_prefix's Unix.lstat / Unix.realpath / Unix.readlink
+//     probes -> FaFsFacts fact table (GAPS.md G64): one entry
+//     per path the host lstat would answer for, carrying the
+//     lstat kind, the readlink target for links, and the
+//     realpath result (or its failure). Paths through a
+//     symlink component carry their own entries, exactly as
+//     the kernel resolves them for lstat. The control flow of
+//     real_prefix_depth / stat following mirrors the original
+//     step for step over those facts.
+@import "../../str_util/src/str_util.sla"
+
+enum FaKind {
+    FaFile,
+    FaDirectory,
+}
+
+struct FaExternalDirectory {
+    action: Str,
+    directory: Str,
+    resource: Str,
+    has_save: bool,
+    save: Str,
+}
+
+struct FaTarget {
+    absolute: Str,
+    resource: Str,
+    has_external: bool,
+    external_directory: FaExternalDirectory,
+    environment_id: Str,
+    has_machine: bool,
+    machine: Str,
+}
+
+struct FaExtRequest {
+    action: Str,
+    resources: Vec<Str>,
+    has_save: bool,
+    save: Vec<Str>,
+}
+
+struct FaParent {
+    directory: Str,
+    environment_id: Str,
+}
+
+// kind codes mirror Unix.file_kind classes the original
+// distinguishes: 1 = S_REG, 2 = S_DIR, 3 = S_LNK, 4 = other.
+struct FaFsEntry {
+    path: Str,
+    kind: i64,
+    target: Str,
+    has_real: bool,
+    real: Str,
+}
+
+struct FaFsFacts {
+    entries: Vec<FaFsEntry>,
+}
+
+struct FaContext {
+    directory: Str,
+    project_directory: Str,
+    home: Str,
+    environment_id: Str,
+    facts: FaFsFacts,
+    ready: bool,
+}
+
+fn fa_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn fa_i64_str(v: i64) -> Str {
+    if v == 0 { return fa_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+// ---- lexical POSIX path helpers ----
+
+fn fa_split(path: Str) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i <= path.len {
+        let at_end: bool = i == path.len;
+        let is_sep: bool = false;
+        if !at_end { is_sep = str_byte(path, i) == 47; };
+        if at_end || is_sep {
+            if i > start { parts.push(str_sub(path, start, i - start)); };
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return parts;
+}
+
+fn fa_normalize_absolute(path: Str) -> Str {
+    let parts: Vec<Str> = fa_split(path);
+    let acc: Vec<Str> = Vec::new();
+    let n: i64 = 0;
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if str_equal(part, fa_s(".")) {
+            // skip
+        } else if str_equal(part, fa_s("..")) {
+            if n > 0 { n = n - 1; };
+        } else {
+            if n < len(acc) { acc[n] = part; } else { acc.push(part); };
+            n = n + 1;
+        };
+        i = i + 1;
+    }
+    let out: Str = fa_s("/");
+    let j: i64 = 0;
+    while j < n {
+        if j > 0 { out = str_cat(out, fa_s("/")); };
+        out = str_cat(out, acc[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn fa_is_absolute(path: Str) -> bool {
+    return path.len > 0 && str_byte(path, 0) == 47;
+}
+
+fn fa_resolve_lexical(directory: Str, input: Str) -> Str {
+    if fa_is_absolute(input) { return fa_normalize_absolute(input); };
+    return fa_normalize_absolute(str_cat(str_cat(directory, fa_s("/")), input));
+}
+
+fn fa_dirname(path: Str) -> Str {
+    let p: Str = fa_normalize_absolute(path);
+    let idx: i64 = -1;
+    let i: u64 = 0;
+    while i < p.len {
+        if str_byte(p, i) == 47 { idx = i as i64; };
+        i = i + 1;
+    }
+    if idx <= 0 { return fa_s("/"); };
+    return str_sub(p, 0, idx as u64);
+}
+
+fn fa_join(directory: Str, name: Str) -> Str {
+    return fa_normalize_absolute(str_cat(str_cat(directory, fa_s("/")), name));
+}
+
+fn fa_relative(from: Str, target: Str) -> Str {
+    let from_parts: Vec<Str> = fa_split(fa_normalize_absolute(from));
+    let target_parts: Vec<Str> = fa_split(fa_normalize_absolute(target));
+    let common: i64 = 0;
+    while common < len(from_parts) && common < len(target_parts)
+        && str_equal(from_parts[common], target_parts[common]) {
+        common = common + 1;
+    }
+    let out: Str = str_empty();
+    let first: bool = true;
+    let i: i64 = common;
+    while i < len(from_parts) {
+        if !first { out = str_cat(out, fa_s("/")); };
+        out = str_cat(out, fa_s(".."));
+        first = false;
+        i = i + 1;
+    }
+    let j: i64 = common;
+    while j < len(target_parts) {
+        if !first { out = str_cat(out, fa_s("/")); };
+        out = str_cat(out, target_parts[j]);
+        first = false;
+        j = j + 1;
+    }
+    return out;
+}
+
+fn fa_contains(parent: Str, child: Str) -> bool {
+    let result: Str = fa_relative(parent, child);
+    if str_equal(result, str_empty()) { return true; };
+    if fa_is_absolute(result) { return false; };
+    if str_equal(result, fa_s("..")) { return false; };
+    if result.len >= 3 && str_equal(str_sub(result, 0, 3), fa_s("../")) { return false; };
+    return true;
+}
+
+// ---- windows_path ----
+
+fn fa_is_alpha(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+}
+
+fn fa_drive(rest: Str) -> Option<Str> {
+    if rest.len < 1 { return None; };
+    let letter: i64 = str_byte(rest, 0);
+    if !fa_is_alpha(letter) { return None; };
+    let upper: i64 = letter;
+    if letter >= 97 { upper = letter - 32; };
+    let out: Vec<u8> = Vec::new();
+    out.push(upper as u8);
+    out.push(58 as u8);
+    out.push(47 as u8);
+    let head: Str = str_from_vec(out);
+    return Some(str_cat(head, str_sub(rest, 1, rest.len - 1)));
+}
+
+fn fa_strip_prefix(path: Str, prefix: Str) -> Option<Str> {
+    let plen: u64 = prefix.len;
+    if path.len > plen && str_equal(str_sub(path, 0, plen), prefix) {
+        return Some(str_sub(path, plen, path.len - plen));
+    };
+    return None;
+}
+
+fn fa_after_drive(rest: Str) -> Option<Str> {
+    if rest.len == 1 { return fa_drive(rest); };
+    let c1: i64 = str_byte(rest, 1);
+    if c1 == 47 { return fa_drive(rest); };
+    if c1 == 58 && (rest.len == 2 || str_byte(rest, 2) == 47 || str_byte(rest, 2) == 92) {
+        let head: Vec<u8> = Vec::new();
+        head.push(str_byte(rest, 0) as u8);
+        return fa_drive(str_cat(str_from_vec(head), str_sub(rest, 2, rest.len - 2)));
+    };
+    return None;
+}
+
+fn fa_windows_path(win32: bool, path: Str) -> Str {
+    if !win32 { return path; };
+    let r1: Option<Str> = fa_strip_prefix(path, fa_s("/cygdrive/"));
+    match r1 {
+        Some(rest) => {
+            match fa_after_drive(rest) {
+                Some(v) => { return v; },
+                None => { return path; }
+            }
+        },
+        None => {}
+    }
+    let r2: Option<Str> = fa_strip_prefix(path, fa_s("/mnt/"));
+    match r2 {
+        Some(rest) => {
+            match fa_after_drive(rest) {
+                Some(v) => { return v; },
+                None => { return path; }
+            }
+        },
+        None => {}
+    }
+    let r3: Option<Str> = fa_strip_prefix(path, fa_s("/"));
+    match r3 {
+        Some(rest) => {
+            match fa_after_drive(rest) {
+                Some(v) => { return v; },
+                None => { return path; }
+            }
+        },
+        None => {}
+    }
+    return path;
+}
+
+fn fa_resolve_path(win32: bool, home: Str, directory: Str, input: Str) -> Str {
+    let normalized: Str = fa_windows_path(win32, input);
+    let expanded: Str = normalized;
+    if str_equal(normalized, fa_s("~")) {
+        expanded = home;
+    } else if normalized.len >= 2 && str_equal(str_sub(normalized, 0, 2), fa_s("~/")) {
+        expanded = fa_join(home, str_sub(normalized, 2, normalized.len - 2));
+    } else if win32 && normalized.len >= 2 && str_equal(str_sub(normalized, 0, 2), fa_s("~\\")) {
+        expanded = fa_join(home, str_sub(normalized, 2, normalized.len - 2));
+    };
+    return fa_resolve_lexical(directory, expanded);
+}
+
+// ---- target-level functions ----
+
+fn fa_external_directory_request(targets: &Vec<FaTarget>) -> Option<FaExtRequest> {
+    let items: Vec<FaExternalDirectory> = Vec::new();
+    let i: i64 = 0;
+    while i < len(targets) {
+        if targets[i].has_external {
+            let item: FaExternalDirectory = targets[i].external_directory;
+            let seen: bool = false;
+            let j: i64 = 0;
+            while j < len(items) {
+                if str_equal(items[j].resource, item.resource) { seen = true; };
+                j = j + 1;
+            }
+            if !seen { items.push(item); };
+        };
+        i = i + 1;
+    }
+    if len(items) == 0 { return None; };
+    let resources: Vec<Str> = Vec::new();
+    let saves: Vec<Str> = Vec::new();
+    let all_save: bool = true;
+    let k: i64 = 0;
+    while k < len(items) {
+        resources.push(items[k].resource);
+        if items[k].has_save { saves.push(items[k].save); } else { all_save = false; };
+        k = k + 1;
+    }
+    return Some(FaExtRequest {
+        action: fa_s("external_directory"),
+        resources: resources,
+        has_save: all_save,
+        save: saves,
+    });
+}
+
+fn fa_key(environment_id: Str, absolute: Str) -> Str {
+    let out: Str = fa_i64_str(environment_id.len as i64);
+    out = str_cat(out, fa_s(":"));
+    out = str_cat(out, environment_id);
+    out = str_cat(out, fa_s(":"));
+    out = str_cat(out, absolute);
+    return out;
+}
+
+fn fa_always(target: &FaTarget) -> Str {
+    if target.has_machine { return str_cat(target.machine, fa_s(":*")); };
+    return fa_s("*");
+}
+
+fn fa_parent(target: &FaTarget) -> FaParent {
+    return FaParent {
+        directory: fa_dirname(target.absolute),
+        environment_id: target.environment_id,
+    };
+}
+
+// ---- filesystem facts (GAPS.md G64) ----
+
+fn fa_lstat(facts: &FaFsFacts, path: Str) -> Option<FaFsEntry> {
+    let i: i64 = 0;
+    while i < len(facts.entries) {
+        if str_equal(facts.entries[i].path, path) {
+            return Some(facts.entries[i]);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+// Unix.stat following links: 0 = fails, else the final kind.
+fn fa_stat_kind(facts: &FaFsFacts, path: Str) -> i64 {
+    let current: Str = path;
+    let depth: i64 = 0;
+    while depth < 40 {
+        match fa_lstat(facts, current) {
+            Some(e) => {
+                if e.kind == 3 {
+                    current = fa_resolve_lexical(fa_dirname(current), e.target);
+                    depth = depth + 1;
+                } else {
+                    return e.kind;
+                }
+            },
+            None => { return 0; }
+        }
+    }
+    return 0;
+}
+
+fn fa_exists(facts: &FaFsFacts, path: Str) -> bool {
+    return fa_stat_kind(facts, path) != 0;
+}
+
+fn fa_type_following(facts: &FaFsFacts, path: Str) -> Option<FaKind> {
+    let k: i64 = fa_stat_kind(facts, path);
+    if k == 2 { return Some(FaKind::FaDirectory); };
+    if k == 1 { return Some(FaKind::FaFile); };
+    return None;
+}
+
+fn fa_project_root(facts: &FaFsFacts, directory: Str) -> Option<Str> {
+    let current: Str = fa_normalize_absolute(directory);
+    while true {
+        if fa_exists(facts, fa_join(current, fa_s(".git")))
+            || fa_exists(facts, fa_join(current, fa_s(".hg"))) {
+            return Some(current);
+        };
+        let parent: Str = fa_dirname(current);
+        if str_equal(parent, current) { return None; };
+        current = parent;
+    }
+    return None;
+}
+
+// Filename.concat: an absolute second component does not win.
+fn fa_concat(a: Str, b: Str) -> Str {
+    if a.len > 0 && str_byte(a, a.len - 1) == 47 { return str_cat(a, b); };
+    return str_cat(str_cat(a, fa_s("/")), b);
+}
+
+fn fa_real_prefix_depth(facts: &FaFsFacts, depth: i64, path_in: Str) -> Str {
+    let path: Str = fa_normalize_absolute(path_in);
+    let current: Str = path;
+    let suffix: Vec<Str> = Vec::new();
+    while true {
+        match fa_lstat(facts, current) {
+            Some(e) => {
+                if e.has_real {
+                    // suffix was appended deepest-first while
+                    // walking up; the original conses then folds
+                    // left, so fold from the last element back.
+                    let acc: Str = e.real;
+                    let i: i64 = len(suffix) - 1;
+                    while i >= 0 {
+                        acc = fa_concat(acc, suffix[i]);
+                        i = i - 1;
+                    }
+                    return fa_normalize_absolute(acc);
+                };
+                if e.kind == 3 && depth < 40 {
+                    let base: Str = fa_resolve_lexical(fa_dirname(current), e.target);
+                    let acc: Str = base;
+                    let i: i64 = len(suffix) - 1;
+                    while i >= 0 {
+                        acc = fa_concat(acc, suffix[i]);
+                        i = i - 1;
+                    }
+                    return fa_real_prefix_depth(facts, depth + 1, acc);
+                };
+                return path;
+            },
+            None => {
+                let parent: Str = fa_dirname(current);
+                if str_equal(parent, current) { return path; };
+                let start: u64 = parent.len;
+                if !str_equal(parent, fa_s("/")) { start = start + 1; };
+                suffix.push(str_sub(current, start, current.len - start));
+                current = parent;
+            }
+        }
+    }
+    return path;
+}
+
+fn fa_real_prefix(facts: &FaFsFacts, path: Str) -> Str {
+    return fa_real_prefix_depth(facts, 0, path);
+}
+
+// ---- boundary + resolve ----
+
+fn fa_external_boundary(ctx: &FaContext, absolute: Str, has_kind: bool, kind: FaKind) -> FaExternalDirectory {
+    let has_type: bool = has_kind;
+    let type_kind: FaKind = kind;
+    if !has_kind && ctx.ready {
+        match fa_type_following(&ctx.facts, absolute) {
+            Some(k) => { has_type = true; type_kind = k; },
+            None => {}
+        }
+    };
+    let narrow_cold: bool = !ctx.ready && !has_type;
+    let is_dir: bool = false;
+    if has_type {
+        match type_kind {
+            FaKind::FaDirectory => { is_dir = true; },
+            FaKind::FaFile => {}
+        }
+    };
+    let directory: Str = absolute;
+    if !is_dir && !narrow_cold { directory = fa_dirname(absolute); };
+    let contents: Str = absolute;
+    if !narrow_cold { contents = fa_join(directory, fa_s("*")); };
+    let has_root: bool = false;
+    let root: Str = str_empty();
+    if ctx.ready {
+        match fa_project_root(&ctx.facts, directory) {
+            Some(r) => { has_root = true; root = r; },
+            None => {}
+        }
+    };
+    let has_save: bool = !narrow_cold;
+    let save: Str = contents;
+    if has_root { save = fa_join(root, fa_s("*")); };
+    return FaExternalDirectory {
+        action: fa_s("external_directory"),
+        directory: directory,
+        resource: contents,
+        has_save: has_save,
+        save: save,
+    };
+}
+
+fn fa_resolve(ctx: &FaContext, has_kind: bool, kind: FaKind, has_working: bool, working_in: Str, input: Str) -> FaTarget {
+    let working: Str = ctx.directory;
+    if has_working { working = working_in; };
+    let absolute: Str = fa_resolve_path(false, ctx.home, working, input);
+    let worktree: Str = fa_normalize_absolute(ctx.project_directory);
+    let lexical_internal: bool = fa_contains(working, absolute)
+        || (!str_equal(worktree, fa_s("/")) && fa_contains(worktree, absolute));
+    let real_absolute: Str = fa_real_prefix(&ctx.facts, absolute);
+    let real_internal: bool = fa_contains(fa_real_prefix(&ctx.facts, working), real_absolute)
+        || (!str_equal(worktree, fa_s("/"))
+            && fa_contains(fa_real_prefix(&ctx.facts, worktree), real_absolute));
+    let internal: bool = lexical_internal && real_internal;
+    if internal {
+        let rel: Str = fa_relative(working, absolute);
+        let resource: Str = rel;
+        if str_equal(rel, str_empty()) { resource = fa_s("."); };
+        return FaTarget {
+            absolute: absolute,
+            resource: resource,
+            has_external: false,
+            external_directory: FaExternalDirectory {
+                action: str_empty(), directory: str_empty(), resource: str_empty(),
+                has_save: false, save: str_empty(),
+            },
+            environment_id: ctx.environment_id,
+            has_machine: false,
+            machine: str_empty(),
+        };
+    };
+    let boundary_abs: Str = real_absolute;
+    if real_internal { boundary_abs = absolute; };
+    let ext: FaExternalDirectory = fa_external_boundary(ctx, boundary_abs, has_kind, kind);
+    return FaTarget {
+        absolute: absolute,
+        resource: absolute,
+        has_external: true,
+        external_directory: ext,
+        environment_id: ctx.environment_id,
+        has_machine: false,
+        machine: str_empty(),
+    };
+}

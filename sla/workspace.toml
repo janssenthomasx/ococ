@@ -95,6 +95,7 @@ members = [
     "tui_keybind",
     "shell_registry",
     "runner_multistep",
+    "file_access",
     "x25519",
     "provider_packages",
     "mcp_resilience",

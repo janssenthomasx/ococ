@@ -1,0 +1,290 @@
+// Differential harness for the file_access crate. Mirrors
+// file_access_oracle.ml line for line. The oracle materializes
+// a fixture tree under FIXDIR; here the same fixture is
+// injected as FaFsFacts under the normalized /fix prefix
+// (GAPS.md G64): each entry is what Unix.lstat answers for
+// that path (kind 1=file 2=dir 3=link), the readlink target
+// for links, and the Unix.realpath result or its failure.
+@import "../src/file_access.sla"
+
+fn line(name: string, value: Str) {
+    let l: Str = str_cat(str_from_string(name), str_from_string("="));
+    l = str_cat(l, value);
+    str_println(l);
+}
+
+fn bstr(b: bool) -> Str {
+    if b { return fa_s("true"); };
+    return fa_s("false");
+}
+
+fn entry(path: string, kind: i64, target: string, has_real: bool, real: string) -> FaFsEntry {
+    return FaFsEntry {
+        path: fa_s(path), kind: kind, target: fa_s(target),
+        has_real: has_real, real: fa_s(real),
+    };
+}
+
+fn facts() -> FaFsFacts {
+    let es: Vec<FaFsEntry> = Vec::new();
+    es.push(entry("/fix", 2, "", true, "/fix"));
+    es.push(entry("/fix/proj", 2, "", true, "/fix/proj"));
+    es.push(entry("/fix/proj/.git", 2, "", true, "/fix/proj/.git"));
+    es.push(entry("/fix/proj/sub", 2, "", true, "/fix/proj/sub"));
+    es.push(entry("/fix/proj/file.txt", 1, "", true, "/fix/proj/file.txt"));
+    es.push(entry("/fix/proj/sub/deep.txt", 1, "", true, "/fix/proj/sub/deep.txt"));
+    es.push(entry("/fix/outside", 2, "", true, "/fix/outside"));
+    es.push(entry("/fix/outside/secret.txt", 1, "", true, "/fix/outside/secret.txt"));
+    es.push(entry("/fix/proj/link_out", 3, "/fix/outside", true, "/fix/outside"));
+    es.push(entry("/fix/proj/link_out/secret.txt", 1, "", true, "/fix/outside/secret.txt"));
+    es.push(entry("/fix/proj/link_rel", 3, "../outside", true, "/fix/outside"));
+    es.push(entry("/fix/proj/link_rel/secret.txt", 1, "", true, "/fix/outside/secret.txt"));
+    es.push(entry("/fix/proj/link_file", 3, "file.txt", true, "/fix/proj/file.txt"));
+    es.push(entry("/fix/proj/dangling", 3, "/fix/nope/x", false, ""));
+    es.push(entry("/fix/proj/loop1", 3, "loop2", false, ""));
+    es.push(entry("/fix/proj/loop2", 3, "loop1", false, ""));
+    es.push(entry("/fix/hgproj", 2, "", true, "/fix/hgproj"));
+    es.push(entry("/fix/hgproj/.hg", 1, "", true, "/fix/hgproj/.hg"));
+    es.push(entry("/fix/hgproj/inner", 2, "", true, "/fix/hgproj/inner"));
+    es.push(entry("/fix/plain", 2, "", true, "/fix/plain"));
+    es.push(entry("/fix/plain/a", 2, "", true, "/fix/plain/a"));
+    es.push(entry("/fix/plain/a/b", 2, "", true, "/fix/plain/a/b"));
+    return FaFsFacts { entries: es };
+}
+
+fn opt_str(has: bool, v: Str) -> Str {
+    if has { return v; };
+    return fa_s("-");
+}
+
+fn mk_target(has_machine: bool, machine: string, has_ext: bool, resource: string, has_save: bool, save: string, absolute: string, res: string) -> FaTarget {
+    return FaTarget {
+        absolute: fa_s(absolute),
+        resource: fa_s(res),
+        has_external: has_ext,
+        external_directory: FaExternalDirectory {
+            action: fa_s("external_directory"),
+            directory: fa_s("/d"),
+            resource: fa_s(resource),
+            has_save: has_save,
+            save: fa_s(save),
+        },
+        environment_id: fa_s("e9"),
+        has_machine: has_machine,
+        machine: fa_s(machine),
+    };
+}
+
+fn show_req(name: string, targets: &Vec<FaTarget>) {
+    let out: Str = fa_s("none");
+    match fa_external_directory_request(targets) {
+        Some(r) => {
+            out = str_cat(r.action, fa_s("|"));
+            let i: i64 = 0;
+            while i < len(r.resources) {
+                if i > 0 { out = str_cat(out, fa_s(",")); };
+                out = str_cat(out, r.resources[i]);
+                i = i + 1;
+            }
+            out = str_cat(out, fa_s("|"));
+            if r.has_save {
+                let j: i64 = 0;
+                while j < len(r.save) {
+                    if j > 0 { out = str_cat(out, fa_s(",")); };
+                    out = str_cat(out, r.save[j]);
+                    j = j + 1;
+                }
+            } else {
+                out = str_cat(out, fa_s("-"));
+            };
+        },
+        None => {}
+    }
+    line(name, out);
+}
+
+fn show_target(name: string, t: &FaTarget) {
+    let ext: Str = fa_s("-");
+    if t.has_external {
+        ext = str_cat(t.external_directory.directory, fa_s(","));
+        ext = str_cat(ext, t.external_directory.resource);
+        ext = str_cat(ext, fa_s(","));
+        ext = str_cat(ext, opt_str(t.external_directory.has_save, t.external_directory.save));
+    };
+    let out: Str = str_cat(t.absolute, fa_s("|"));
+    out = str_cat(out, t.resource);
+    out = str_cat(out, fa_s("|"));
+    out = str_cat(out, ext);
+    out = str_cat(out, fa_s("|"));
+    out = str_cat(out, t.environment_id);
+    out = str_cat(out, fa_s("|"));
+    out = str_cat(out, opt_str(t.has_machine, t.machine));
+    line(name, out);
+}
+
+fn main() {
+    line("norm1", fa_normalize_absolute(fa_s("/a//b/./c/../d")));
+    line("norm2", fa_normalize_absolute(fa_s("/")));
+    line("norm3", fa_normalize_absolute(fa_s("/../..")));
+    line("norm4", fa_normalize_absolute(fa_s("a/b")));
+    line("norm5", fa_normalize_absolute(fa_s("/a/b/../../c")));
+    line("norm6", fa_normalize_absolute(fa_s("/a/b/c/")));
+    line("dir1", fa_dirname(fa_s("/")));
+    line("dir2", fa_dirname(fa_s("/a")));
+    line("dir3", fa_dirname(fa_s("/a/b/c")));
+    line("dir4", fa_dirname(fa_s("/a//b/")));
+    line("rel1", fa_relative(fa_s("/a/b"), fa_s("/a/b")));
+    line("rel2", fa_relative(fa_s("/a/b"), fa_s("/a/c/d")));
+    line("rel3", fa_relative(fa_s("/"), fa_s("/a")));
+    line("rel4", fa_relative(fa_s("/a"), fa_s("/")));
+    line("rel5", fa_relative(fa_s("/a/b/c"), fa_s("/x")));
+    line("rel6", fa_relative(fa_s("/a/b"), fa_s("/a/b/c/d")));
+    line("con1", bstr(fa_contains(fa_s("/a/b"), fa_s("/a/b"))));
+    line("con2", bstr(fa_contains(fa_s("/a/b"), fa_s("/a/bc"))));
+    line("con3", bstr(fa_contains(fa_s("/a/b"), fa_s("/a/b/c"))));
+    line("con4", bstr(fa_contains(fa_s("/"), fa_s("/a"))));
+    line("con5", bstr(fa_contains(fa_s("/a"), fa_s("/a/../a"))));
+    line("con6", bstr(fa_contains(fa_s("/a/b"), fa_s("/a"))));
+    line("con7", bstr(fa_contains(fa_s("/a/b"), fa_s("/a/b/../c"))));
+    line("wp1", fa_windows_path(true, fa_s("/cygdrive/c/foo")));
+    line("wp2", fa_windows_path(true, fa_s("/cygdrive/C:/foo")));
+    line("wp3", fa_windows_path(true, fa_s("/mnt/d")));
+    line("wp4", fa_windows_path(true, fa_s("/mnt/data/x")));
+    line("wp5", fa_windows_path(true, fa_s("/e/work")));
+    line("wp6", fa_windows_path(true, fa_s("/home/user")));
+    line("wp7", fa_windows_path(true, fa_s("relative/path")));
+    line("wp8", fa_windows_path(true, fa_s("/cygdrive/1x")));
+    line("wp9", fa_windows_path(true, fa_s("/cygdrive/")));
+    line("wp10", fa_windows_path(true, fa_s("/mnt/C:\\work")));
+    line("wp11", fa_windows_path(true, fa_s("/z")));
+    line("wp12", fa_windows_path(false, fa_s("/cygdrive/c/foo")));
+    line("rp1", fa_resolve_path(false, fa_s("/home/u"), fa_s("/work"), fa_s("~")));
+    line("rp2", fa_resolve_path(false, fa_s("/home/u"), fa_s("/work"), fa_s("~/x/y")));
+    line("rp3", fa_resolve_path(true, fa_s("/home/u"), fa_s("/work"), fa_s("~\\x")));
+    line("rp4", fa_resolve_path(true, fa_s("/home/u"), fa_s("/work"), fa_s("/cygdrive/c/x")));
+    line("rp5", fa_resolve_path(false, fa_s("/home/u"), fa_s("/work"), fa_s("~other")));
+    line("rp6", fa_resolve_path(false, fa_s("/home/u"), fa_s("/work"), fa_s("~\\x")));
+    line("rp7", fa_resolve_path(false, fa_s("/home/u"), fa_s("/work"), fa_s("../up")));
+    line("rp8", fa_resolve_path(false, fa_s("/home/u"), fa_s("/work"), fa_s("/abs/../p")));
+    line("rp9", fa_resolve_path(false, fa_s("/home/u/"), fa_s("/work"), fa_s("~/x")));
+    line("key1", fa_key(fa_s("env1"), fa_s("/a/b")));
+    line("key2", fa_key(fa_s(""), fa_s("/x")));
+    let t_always1: FaTarget = mk_target(true, "m1", false, "", false, "", "/a", "a");
+    line("always1", fa_always(&t_always1));
+    let t_always2: FaTarget = mk_target(false, "", false, "", false, "", "/a", "a");
+    line("always2", fa_always(&t_always2));
+    let t_par: FaTarget = mk_target(false, "", false, "", false, "", "/a/b/c", "c");
+    let par: FaParent = fa_parent(&t_par);
+    line("parent1", str_cat(str_cat(par.directory, fa_s("|")), par.environment_id));
+    let req1: Vec<FaTarget> = Vec::new();
+    req1.push(mk_target(false, "", true, "/a/*", true, "/a/*", "/a/x", "/a/x"));
+    req1.push(mk_target(false, "", false, "", false, "", "/p/f", "f"));
+    req1.push(mk_target(false, "", true, "/a/*", true, "/x/*", "/a/y", "/a/y"));
+    req1.push(mk_target(false, "", true, "/b/*", false, "", "/b/z", "/b/z"));
+    show_req("req1", &req1);
+    let req2: Vec<FaTarget> = Vec::new();
+    req2.push(mk_target(false, "", true, "/a/*", true, "/a/*", "/a/x", "/a/x"));
+    req2.push(mk_target(false, "", true, "/b/*", true, "/b/*", "/b/z", "/b/z"));
+    show_req("req2", &req2);
+    let req3: Vec<FaTarget> = Vec::new();
+    req3.push(mk_target(false, "", false, "", false, "", "/p/f", "f"));
+    show_req("req3", &req3);
+    let req4: Vec<FaTarget> = Vec::new();
+    show_req("req4", &req4);
+    let f: FaFsFacts = facts();
+    match fa_project_root(&f, fa_s("/fix/proj/sub")) {
+        Some(v) => { line("root1", v); }, None => { line("root1", fa_s("-")); }
+    }
+    match fa_project_root(&f, fa_s("/fix/hgproj/inner")) {
+        Some(v) => { line("root2", v); }, None => { line("root2", fa_s("-")); }
+    }
+    match fa_project_root(&f, fa_s("/fix/plain/a/b")) {
+        Some(v) => { line("root3", v); }, None => { line("root3", fa_s("-")); }
+    }
+    match fa_project_root(&f, fa_s("/fix/proj/.git")) {
+        Some(v) => { line("root4", v); }, None => { line("root4", fa_s("-")); }
+    }
+    match fa_project_root(&f, fa_s("/")) {
+        Some(v) => { line("root5", v); }, None => { line("root5", fa_s("-")); }
+    }
+    line("real1", fa_real_prefix(&f, fa_s("/fix/proj/link_out/secret.txt")));
+    line("real2", fa_real_prefix(&f, fa_s("/fix/proj/link_out/new.txt")));
+    line("real3", fa_real_prefix(&f, fa_s("/fix/proj/dangling/sub")));
+    line("real4", fa_real_prefix(&f, fa_s("/fix/proj/loop1/x")));
+    line("real5", fa_real_prefix(&f, fa_s("/fix/proj/link_rel/secret.txt")));
+    line("real6", fa_real_prefix(&f, fa_s("/fix/proj/link_file")));
+    line("real7", fa_real_prefix(&f, fa_s("/fix/proj/sub/../file.txt")));
+    line("real8", fa_real_prefix(&f, fa_s("/fix/nope/x")));
+    let ctx: FaContext = FaContext {
+        directory: fa_s("/fix/proj"),
+        project_directory: fa_s("/fix/proj"),
+        home: fa_s("/fix/proj"),
+        environment_id: fa_s("env1"),
+        facts: facts(),
+        ready: true,
+    };
+    let cold: FaContext = FaContext {
+        directory: fa_s("/fix/proj"),
+        project_directory: fa_s("/fix/proj"),
+        home: fa_s("/fix/proj"),
+        environment_id: fa_s("env1"),
+        facts: facts(),
+        ready: false,
+    };
+    let r1: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("file.txt"));
+    show_target("res1", &r1);
+    let r2: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("sub/deep.txt"));
+    show_target("res2", &r2);
+    let r3: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("."));
+    show_target("res3", &r3);
+    let r4: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("sub/../file.txt"));
+    show_target("res4", &r4);
+    let r5: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("../outside/secret.txt"));
+    show_target("res5", &r5);
+    let r6: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("link_out/secret.txt"));
+    show_target("res6", &r6);
+    let r7: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("link_file"));
+    show_target("res7", &r7);
+    let r8: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("dangling"));
+    show_target("res8", &r8);
+    let r9: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("loop1"));
+    show_target("res9", &r9);
+    let r10: FaTarget = fa_resolve(&ctx, true, FaKind::FaDirectory, false, str_empty(), fa_s("newdir"));
+    show_target("res10", &r10);
+    let r11: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("../plain/a/b"));
+    show_target("res11", &r11);
+    let r12: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("/fix/hgproj/inner"));
+    show_target("res12", &r12);
+    let r13: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, true, fa_s("/fix/proj/sub"), fa_s("../file.txt"));
+    show_target("res13", &r13);
+    let r14: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("~/file.txt"));
+    show_target("res14", &r14);
+    let r15: FaTarget = fa_resolve(&cold, false, FaKind::FaFile, false, str_empty(), fa_s("../outside/secret.txt"));
+    show_target("res15", &r15);
+    let r16: FaTarget = fa_resolve(&cold, true, FaKind::FaFile, false, str_empty(), fa_s("../outside/secret.txt"));
+    show_target("res16", &r16);
+    let r17: FaTarget = fa_resolve(&cold, true, FaKind::FaDirectory, false, str_empty(), fa_s("../plain/a/b"));
+    show_target("res17", &r17);
+    let r18: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("link_rel/secret.txt"));
+    show_target("res18", &r18);
+    let r19: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s("link_out"));
+    show_target("res19", &r19);
+    let r20: FaTarget = fa_resolve(&ctx, false, FaKind::FaFile, false, str_empty(), fa_s(".."));
+    show_target("res20", &r20);
+    let r21: FaTarget = fa_resolve(&ctx, true, FaKind::FaFile, false, str_empty(), fa_s("newfile.txt"));
+    show_target("res21", &r21);
+    let r22: FaTarget = fa_resolve(&cold, false, FaKind::FaFile, false, str_empty(), fa_s("file.txt"));
+    show_target("res22", &r22);
+    match fa_type_following(&f, fa_s("/fix/proj/link_file")) {
+        Some(k) => {
+            match k { FaKind::FaFile => { line("kind1", fa_s("file")); }, FaKind::FaDirectory => { line("kind1", fa_s("dir")); } }
+        },
+        None => { line("kind1", fa_s("-")); }
+    }
+    match fa_type_following(&f, fa_s("/fix/proj/dangling")) {
+        Some(k) => {
+            match k { FaKind::FaFile => { line("kind2", fa_s("file")); }, FaKind::FaDirectory => { line("kind2", fa_s("dir")); } }
+        },
+        None => { line("kind2", fa_s("-")); }
+    }
+}
