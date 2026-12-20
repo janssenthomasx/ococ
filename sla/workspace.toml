@@ -256,4 +256,5 @@ members = [
   "server_handlers",
   "tui_pixel",
   "v1_migration",
+  "tool_namespace_wire",
 ]
