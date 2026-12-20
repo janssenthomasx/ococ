@@ -125,4 +125,5 @@ members = [
     "ai_speech",
     "openapi",
     "api_with",
+    "connect_exec",
 ]

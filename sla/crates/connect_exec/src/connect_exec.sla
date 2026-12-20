@@ -1,0 +1,2386 @@
+// Connect_exec -- SLA port of lib/connect_exec.ml: the
+// /connect executor effects (method dispatch, key/OAuth/
+// command/external flows, 500ms polling, account management,
+// connected toast + sync).
+//
+// Port notes:
+// - Tui_app (15942 lines) is not ported yet (G68): the state
+//   surface connect_exec touches is mirrored here --
+//   connect_view variants with their payloads, the toast queue
+//   (Tui_screens.toast_show coalescing), the integrations
+//   snapshot, and the set_connect_* setters copied from
+//   lib/tui_app.ml. The accounts dialog's rendering is
+//   mirrored as the accounts data it displays (Connect.accounts
+//   over members); dialog layout/theme stay host rendering.
+// - Connect (1290 lines) and Auth_login (1392 lines) are not
+//   ported yet (G68): the surfaces used here are mirrored --
+//   integration/method/attempt types, credential_connections,
+//   members (listed_under), connect_methods, choices,
+//   method_value, accounts, connected/disconnected toasts, and
+//   the client record shape. Auth_models connections come from
+//   the auth_models crate.
+// - The Auth_login.client and env callbacks are host effects
+//   (G69): scripted as tables in CeEnv -- per-operation results,
+//   status queues consumed in order, credential-store mutations
+//   on rename/remove/activate, connection additions on connect
+//   success, a scripted clock, and an on_connected script
+//   (none, or picker: log + marker). Every host call appends
+//   to env.call_log, which the differential observes.
+// - Executor state (pending/answers/before_ids) threads
+//   through CeExec values; handle/poll return CeOut/CePollOut.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../auth_models/src/auth_models.sla"
+
+// --- Auth_login / Connect mirrors (G68) ---
+
+enum CeMethod {
+    CeKeyMethod(Option<Str>),
+    CeOAuthMethod(CeMethodInfo),
+    CeCommandMethod(CeMethodInfo),
+    CeExternalMethod(CeMethodInfo),
+    CeEnvMethod,
+}
+
+struct CeMethodInfo {
+    id: Str,
+    label: Str,
+}
+
+struct CeIntegration {
+    id: Str,
+    name: Str,
+    metadata_source: Option<Str>,
+    methods: Vec<CeMethod>,
+    connections: Vec<AuthConnection>,
+}
+
+struct CeChoice {
+    integration_id: Str,
+    method: CeMethod,
+}
+
+struct CeAccount {
+    member_id: Str,
+    credential_id: Str,
+    label: Str,
+    identity: Option<Str>,
+    status: Option<AuthStatus>,
+    active: bool,
+}
+
+struct CeAttempt {
+    attempt_id: Str,
+    url: Str,
+    instructions: Str,
+    notice: Option<Str>,
+    mode_code: bool,
+    paste: bool,
+    expires_ms: i64,
+}
+
+struct CeAuthAttempt {
+    attempt_id: Str,
+    url: Str,
+    instructions: Str,
+    mode: Str,
+    paste: bool,
+    notice: Option<Str>,
+    expires_ms: i64,
+}
+
+struct CeAnswer {
+    key: Str,
+    value_text: Str,
+}
+
+fn ce_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ce_str_eq(a: Str, b: Str) -> bool {
+    return str_equal(a, b);
+}
+
+fn ce_push_str(v: Vec<Str>, item: Str) -> Vec<Str> {
+    v.push(item);
+    return v;
+}
+
+fn ce_str_mem(name: Str, names: &Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(names) {
+        if ce_str_eq(names[i], name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ce_credential_connections(item: &CeIntegration) -> Vec<AuthCredConn> {
+    let out: Vec<AuthCredConn> = Vec::new();
+    let i: i64 = 0;
+    while i < len(item.connections) {
+        match item.connections[i] {
+            AuthConnection::Credential(c) => { out.push(c); },
+            AuthConnection::Env(_) => {}
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ce_credential_ids(item: &CeIntegration) -> Vec<Str> {
+    let creds: Vec<AuthCredConn> = ce_credential_connections(item);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(creds) {
+        out = ce_push_str(out, creds[i].id);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ce_listed_under(id: Str) -> Option<Str> {
+    if ce_str_eq(id, ce_lit("claude-agent")) { return Some(ce_lit("anthropic")); };
+    return None;
+}
+
+fn ce_members(item: &CeIntegration, list: &Vec<CeIntegration>) -> Vec<CeIntegration> {
+    let out: Vec<CeIntegration> = Vec::new();
+    out.push(ce_clone_integration(item));
+    let i: i64 = 0;
+    while i < len(list) {
+        match ce_listed_under(list[i].id) {
+            Some(parent) => {
+                if ce_str_eq(parent, item.id) {
+                    out.push(ce_clone_integration(&list[i]));
+                };
+            },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ce_clone_integration(item: &CeIntegration) -> CeIntegration {
+    let methods: Vec<CeMethod> = Vec::new();
+    let i: i64 = 0;
+    while i < len(item.methods) {
+        methods.push(item.methods[i]);
+        i = i + 1;
+    }
+    let connections: Vec<AuthConnection> = Vec::new();
+    let j: i64 = 0;
+    while j < len(item.connections) {
+        connections.push(item.connections[j]);
+        j = j + 1;
+    }
+    return CeIntegration {
+        id: item.id,
+        name: item.name,
+        metadata_source: item.metadata_source,
+        methods: methods,
+        connections: connections,
+    };
+}
+
+fn ce_clone_integrations(list: &Vec<CeIntegration>) -> Vec<CeIntegration> {
+    let out: Vec<CeIntegration> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        out.push(ce_clone_integration(&list[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ce_method_is_key(m: CeMethod) -> bool {
+    return match m {
+        CeMethod::CeKeyMethod(_) => { true },
+        _ => { false }
+    };
+}
+
+fn ce_method_is_env(m: CeMethod) -> bool {
+    return match m {
+        CeMethod::CeEnvMethod => { true },
+        _ => { false }
+    };
+}
+
+fn ce_method_value(m: CeMethod) -> Str {
+    return match m {
+        CeMethod::CeKeyMethod(_) => { ce_lit("key") },
+        CeMethod::CeOAuthMethod(info) => { info.id },
+        CeMethod::CeCommandMethod(info) => { info.id },
+        CeMethod::CeExternalMethod(info) => { info.id },
+        CeMethod::CeEnvMethod => { ce_lit("env") }
+    };
+}
+
+// Stable sort by key-rank (key methods last): index
+// permutation insertion sort keeps equal ranks in order.
+fn ce_sort_methods(methods: Vec<CeMethod>) -> Vec<CeMethod> {
+    let idx: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(methods) {
+        idx.push(i);
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(idx) {
+        let cur: i64 = idx[a];
+        let cur_rank: i64 = ce_method_rank(methods[cur]);
+        let b: i64 = a - 1;
+        while b >= 0 && ce_method_rank(methods[idx[b]]) > cur_rank {
+            idx[b + 1] = idx[b];
+            b = b - 1;
+        }
+        idx[b + 1] = cur;
+        a = a + 1;
+    }
+    let out: Vec<CeMethod> = Vec::new();
+    let k: i64 = 0;
+    while k < len(idx) {
+        out.push(methods[idx[k]]);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn ce_method_rank(m: CeMethod) -> i64 {
+    if ce_method_is_key(m) { return 1; };
+    return 0;
+}
+
+fn ce_connect_methods(item: &CeIntegration) -> Vec<CeMethod> {
+    let kept: Vec<CeMethod> = Vec::new();
+    let i: i64 = 0;
+    while i < len(item.methods) {
+        if !ce_method_is_env(item.methods[i]) {
+            kept.push(item.methods[i]);
+        };
+        i = i + 1;
+    }
+    return ce_sort_methods(kept);
+}
+
+fn ce_choices(members: &Vec<CeIntegration>) -> Vec<CeChoice> {
+    let all: Vec<CeChoice> = Vec::new();
+    let i: i64 = 0;
+    while i < len(members) {
+        let ms: Vec<CeMethod> = ce_connect_methods(&members[i]);
+        let j: i64 = 0;
+        while j < len(ms) {
+            all.push(CeChoice { integration_id: members[i].id, method: ms[j] });
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let idx: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k < len(all) {
+        idx.push(k);
+        k = k + 1;
+    }
+    let a: i64 = 1;
+    while a < len(idx) {
+        let cur: i64 = idx[a];
+        let cur_rank: i64 = ce_method_rank(all[cur].method);
+        let b: i64 = a - 1;
+        while b >= 0 && ce_method_rank(all[idx[b]].method) > cur_rank {
+            idx[b + 1] = idx[b];
+            b = b - 1;
+        }
+        idx[b + 1] = cur;
+        a = a + 1;
+    }
+    let out: Vec<CeChoice> = Vec::new();
+    let m: i64 = 0;
+    while m < len(idx) {
+        out.push(all[idx[m]]);
+        m = m + 1;
+    }
+    return out;
+}
+
+fn ce_accounts(members: &Vec<CeIntegration>) -> Vec<CeAccount> {
+    let out: Vec<CeAccount> = Vec::new();
+    let i: i64 = 0;
+    while i < len(members) {
+        let creds: Vec<AuthCredConn> = ce_credential_connections(&members[i]);
+        let j: i64 = 0;
+        while j < len(creds) {
+            out.push(CeAccount {
+                member_id: members[i].id,
+                credential_id: creds[j].id,
+                label: creds[j].label,
+                identity: creds[j].identity,
+                status: creds[j].status,
+                active: j == 0,
+            });
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ce_connected_toast(integration_name: Str, before_ids: &Vec<Str>, updated: Option<CeIntegration>) -> Str {
+    let who: Str = ce_lit("");
+    match updated {
+        Some(item) => {
+            let creds: Vec<AuthCredConn> = ce_credential_connections(&item);
+            let i: i64 = 0;
+            let found: bool = false;
+            while i < len(creds) && !found {
+                if !ce_str_mem(creds[i].id, before_ids) {
+                    found = true;
+                    if !ce_has_prefix(creds[i].label, integration_name) {
+                        who = str_cat(ce_lit(" as "), creds[i].label);
+                    };
+                };
+                i = i + 1;
+            }
+        },
+        None => {}
+    };
+    return str_cat(str_cat(ce_lit("Connected "), integration_name), who);
+}
+
+fn ce_has_prefix(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    let i: u64 = 0;
+    while i < prefix.len {
+        if str_byte(s, i) != str_byte(prefix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ce_disconnected_toast(integration_name: Str, identity: Option<Str>) -> Str {
+    return match identity {
+        Some(id) => { str_cat(str_cat(ce_lit("Signed out of "), id), ce_lit(" everywhere")) },
+        None => { str_cat(ce_lit("Disconnected "), integration_name) }
+    };
+}
+
+fn ce_waiting_command() -> Str { return ce_lit("Waiting for command to finish…"); }
+fn ce_waiting_authorization() -> Str { return ce_lit("Waiting for authorization…"); }
+fn ce_copied_to_clipboard() -> Str { return ce_lit("Copied to clipboard"); }
+fn ce_could_not_open_browser() -> Str { return ce_lit("Could not open the browser. Copy the URL and continue manually."); }
+fn ce_authentication_expired() -> Str { return ce_lit("Authentication expired"); }
+fn ce_authorization_expired() -> Str { return ce_lit("Authorization expired"); }
+
+// --- Tui_app state mirror (G68) ---
+
+struct CeToast {
+    variant: i64,
+    message: Str,
+}
+
+struct CeToastQueue {
+    current: Option<CeToast>,
+    queue: Vec<CeToast>,
+}
+
+struct CePrompt {
+    integration: Str,
+    title: Str,
+    error: Option<Str>,
+    text: Str,
+    cursor: i64,
+}
+
+enum CeView {
+    CeNoView,
+    CeAccountsView(CeAccountsView),
+    CeMethodsView(Str),
+    CeKeyView(CePrompt),
+    CeOauthView(CeOauthView),
+    CeOauthCodeView(CePromptAttempt),
+    CeOauthPasteView(CePromptAttempt),
+    CeCommandView(CeCommandView),
+    CeRenameView(CeRenameView),
+    CeFormView(CeFormView),
+}
+
+struct CeAccountsView {
+    integration_id: Str,
+    deleting: Option<Str>,
+    accounts: Vec<CeAccount>,
+}
+
+struct CeOauthView {
+    integration_id: Str,
+    title: Str,
+    attempt: Option<CeAttempt>,
+    message: Str,
+}
+
+struct CePromptAttempt {
+    prompt: CePrompt,
+    attempt: CeAttempt,
+}
+
+struct CeCommandView {
+    integration_id: Str,
+    title: Str,
+    output: Str,
+    message: Str,
+}
+
+struct CeRenameView {
+    integration_id: Str,
+    credential_id: Str,
+    text: Str,
+    cursor: i64,
+}
+
+struct CeFormView {
+    integration: Str,
+    method: Str,
+    opened: bool,
+    opening: bool,
+}
+
+struct CeState {
+    view: CeView,
+    integrations_text: Str,
+    toast_queue: CeToastQueue,
+    toast_msg: Option<Str>,
+    on_connected_log: Vec<Str>,
+}
+
+fn ce_toast_same(a: CeToast, b: CeToast) -> bool {
+    return a.variant == b.variant && ce_str_eq(a.message, b.message);
+}
+
+fn ce_toast_show(q: CeToastQueue, toast: CeToast) -> CeToastQueue {
+    match q.current {
+        Some(current) => {
+            if ce_toast_same(current, toast) {
+                let kept: Vec<CeToast> = Vec::new();
+                let i: i64 = 0;
+                while i < len(q.queue) {
+                    if !ce_toast_same(q.queue[i], toast) {
+                        kept.push(q.queue[i]);
+                    };
+                    i = i + 1;
+                }
+                return CeToastQueue { current: Some(toast), queue: kept };
+            };
+            let exists: bool = false;
+            let j: i64 = 0;
+            while j < len(q.queue) {
+                if ce_toast_same(q.queue[j], toast) { exists = true; };
+                j = j + 1;
+            }
+            if exists { return q; };
+            if len(q.queue) > 0 {
+                q.queue.push(toast);
+                return q;
+            };
+            return CeToastQueue { current: Some(toast), queue: q.queue };
+        },
+        None => {
+            return CeToastQueue { current: Some(toast), queue: q.queue };
+        }
+    };
+}
+
+fn ce_show_toast(state: CeState, variant: i64, message: Str) -> CeState {
+    state.toast_queue = ce_toast_show(state.toast_queue, CeToast { variant: variant, message: message });
+    state.toast_msg = Some(message);
+    return state;
+}
+
+fn ce_toast_error(state: CeState, message: Str) -> CeState {
+    return ce_show_toast(state, 3, message);
+}
+
+fn ce_set_integrations(state: CeState, integrations_text: Str) -> CeState {
+    state.integrations_text = integrations_text;
+    return state;
+}
+
+fn ce_close_connect(state: CeState) -> CeState {
+    state.view = CeView::CeNoView;
+    return state;
+}
+
+fn ce_set_connect_view(state: CeState, view: CeView) -> CeState {
+    state.view = view;
+    return state;
+}
+
+fn ce_oauth_view_parts(view: &CeView) -> Option<CeIdPair> {
+    return match view {
+        CeView::CeOauthView(v) => { Some(CeIdPair { first: v.integration_id, second: v.title }) },
+        _ => { None }
+    };
+}
+
+fn ce_attempt_prompt(parts: CeIdPair) -> CePrompt {
+    return CePrompt {
+        integration: parts.first,
+        title: parts.second,
+        error: None,
+        text: ce_lit(""),
+        cursor: 0,
+    };
+}
+
+fn ce_attempt_code_view(parts: CeIdPair, attempt: CeAttempt) -> CeView {
+    return CeView::CeOauthCodeView(CePromptAttempt { prompt: ce_attempt_prompt(parts), attempt: attempt });
+}
+
+fn ce_attempt_paste_view(parts: CeIdPair, attempt: CeAttempt) -> CeView {
+    return CeView::CeOauthPasteView(CePromptAttempt { prompt: ce_attempt_prompt(parts), attempt: attempt });
+}
+
+fn ce_attempt_auto_view(parts: CeIdPair, attempt: CeAttempt) -> CeView {
+    return CeView::CeOauthView(CeOauthView {
+        integration_id: parts.first,
+        title: parts.second,
+        attempt: Some(attempt),
+        message: ce_waiting_authorization(),
+    });
+}
+
+fn ce_attempt_view(parts: CeIdPair, attempt: CeAttempt) -> CeView {
+    if attempt.mode_code {
+        return ce_attempt_code_view(parts, attempt);
+    };
+    if attempt.paste {
+        return ce_attempt_paste_view(parts, attempt);
+    };
+    return ce_attempt_auto_view(parts, attempt);
+}
+
+fn ce_set_connect_attempt(state: CeState, attempt: CeAttempt) -> CeState {
+    match ce_oauth_view_parts(&state.view) {
+        None => { return state; },
+        Some(parts) => {
+            let view: CeView = ce_attempt_view(parts, attempt);
+            return ce_set_connect_view(state, view);
+        }
+    };
+}
+
+fn ce_set_connect_command_output(state: CeState, output: Str, message: Str) -> CeState {
+    match state.view {
+        CeView::CeCommandView(v) => {
+            return ce_set_connect_view(state, CeView::CeCommandView(CeCommandView {
+                integration_id: v.integration_id,
+                title: v.title,
+                output: output,
+                message: message,
+            }));
+        },
+        _ => { return state; }
+    };
+}
+
+fn ce_set_connect_external_opened(state: CeState, opened: bool) -> CeState {
+    match state.view {
+        CeView::CeFormView(v) => {
+            return ce_set_connect_view(state, CeView::CeFormView(CeFormView {
+                integration: v.integration,
+                method: v.method,
+                opened: v.opened || opened,
+                opening: false,
+            }));
+        },
+        _ => { return state; }
+    };
+}
+
+fn ce_prompt_with_error(p: CePrompt, error: Str) -> CePrompt {
+    return CePrompt {
+        integration: p.integration,
+        title: p.title,
+        error: Some(error),
+        text: p.text,
+        cursor: p.cursor,
+    };
+}
+
+struct CeErrorParts {
+    kind: i64,
+    prompt: CePrompt,
+    attempt: Option<CeAttempt>,
+}
+
+fn ce_error_parts(view: &CeView) -> Option<CeErrorParts> {
+    return match view {
+        CeView::CeKeyView(p) => { Some(CeErrorParts { kind: 1, prompt: p, attempt: None }) },
+        CeView::CeOauthCodeView(pa) => { Some(CeErrorParts { kind: 2, prompt: pa.prompt, attempt: Some(pa.attempt) }) },
+        CeView::CeOauthPasteView(pa) => { Some(CeErrorParts { kind: 3, prompt: pa.prompt, attempt: Some(pa.attempt) }) },
+        _ => { None }
+    };
+}
+
+fn ce_error_view(parts: CeErrorParts, error: Str) -> CeView {
+    let prompt: CePrompt = ce_prompt_with_error(parts.prompt, error);
+    if parts.kind == 1 {
+        return CeView::CeKeyView(prompt);
+    };
+    let attempt: CeAttempt = match parts.attempt {
+        Some(a) => { a },
+        None => { ce_empty_attempt() }
+    };
+    if parts.kind == 2 {
+        return CeView::CeOauthCodeView(CePromptAttempt { prompt: prompt, attempt: attempt });
+    };
+    return CeView::CeOauthPasteView(CePromptAttempt { prompt: prompt, attempt: attempt });
+}
+
+fn ce_empty_attempt() -> CeAttempt {
+    return CeAttempt {
+        attempt_id: ce_lit(""),
+        url: ce_lit(""),
+        instructions: ce_lit(""),
+        notice: None,
+        mode_code: false,
+        paste: false,
+        expires_ms: 0,
+    };
+}
+
+fn ce_set_connect_error(state: CeState, error: Str) -> CeState {
+    match ce_error_parts(&state.view) {
+        None => { return state; },
+        Some(parts) => {
+            let view: CeView = ce_error_view(parts, error);
+            return ce_set_connect_view(state, view);
+        }
+    };
+}
+
+fn ce_open_connect_accounts(state: CeState, integration: CeIntegration) -> CeState {
+    let list: Vec<CeIntegration> = ce_parse_integrations(state.integrations_text);
+    let members: Vec<CeIntegration> = ce_members(&integration, &list);
+    let accounts: Vec<CeAccount> = ce_accounts(&members);
+    return ce_set_connect_view(state, CeView::CeAccountsView(CeAccountsView {
+        integration_id: integration.id,
+        deleting: None,
+        accounts: accounts,
+    }));
+}
+
+fn ce_view_is_form(view: &CeView) -> bool {
+    return match view {
+        CeView::CeFormView(_) => { true },
+        _ => { false }
+    };
+}
+
+fn ce_view_is_accounts(view: &CeView) -> bool {
+    return match view {
+        CeView::CeAccountsView(_) => { true },
+        _ => { false }
+    };
+}
+
+fn ce_view_is_none(view: &CeView) -> bool {
+    return match view {
+        CeView::CeNoView => { true },
+        _ => { false }
+    };
+}
+
+// --- scripted host env (G69) ---
+// Script tables are stored as pipe-separated text rows
+// (G62 text storage: keeps CeExec by-value copy glue under
+// the fn-size guard). Row formats:
+//   unit:      integration|method|ok|err|add_id|add_label|add_method|add_identity
+//   oauth_con: integration|method|ok|err|attempt|url|instructions|mode|paste|notice|expires
+//   oauth_q:   attempt|kind|message|add_id|add_label|add_method|add_identity
+//   oauth_cmp: attempt|ok|err|add_id|add_label|add_method|add_identity
+//   cmd_con:   integration|method|ok|err|attempt|expires
+//   cmd_q:     attempt|kind|has_output|output|message|add_id|add_label|add_method|add_identity
+//   keyres:    key|ok|err
+//   copy:      value|result
+// ok/paste/result/has_output are 1/0; identity/notice "-"
+// means None. Status kinds: 0 pending, 1 complete, 2 failed,
+// 3 expired, 4 error. Queue rows are consumed in order.
+
+struct CeOnConnected {
+    mode: i64,
+    tag: Str,
+}
+
+struct CeEnv {
+    snapshot_text: Str,
+    key_text: Str,
+    external_text: Str,
+    oauth_connect_text: Str,
+    oauth_queue_text: Str,
+    oauth_complete_text: Str,
+    cmd_connect_text: Str,
+    cmd_queue_text: Str,
+    open_url_text: Str,
+    copy_text: Str,
+    rename_text: Str,
+    remove_text: Str,
+    activate_text: Str,
+    on_connected: CeOnConnected,
+    now_ms: i64,
+    call_log: Vec<Str>,
+}
+
+struct CePending {
+    integration_id: Str,
+    attempt_id: Str,
+    expires_ms: i64,
+    command: bool,
+    mode_code: bool,
+}
+
+struct CeAnswers {
+    integration_id: Str,
+    method_id: Str,
+    answers: Vec<CeAnswer>,
+}
+
+struct CeExec {
+    env: CeEnv,
+    override_set: bool,
+    override: CeOnConnected,
+    pending: Option<CePending>,
+    answers: Option<CeAnswers>,
+    before_ids: Vec<Str>,
+    integration_name: Str,
+}
+
+struct CeOut {
+    exec: CeExec,
+    state: CeState,
+}
+
+struct CePollOut {
+    exec: CeExec,
+    state: CeState,
+    keep: bool,
+}
+
+fn ce_empty_env() -> CeEnv {
+    return CeEnv {
+        snapshot_text: ce_lit(""),
+        key_text: ce_lit(""),
+        external_text: ce_lit(""),
+        oauth_connect_text: ce_lit(""),
+        oauth_queue_text: ce_lit(""),
+        oauth_complete_text: ce_lit(""),
+        cmd_connect_text: ce_lit(""),
+        cmd_queue_text: ce_lit(""),
+        open_url_text: ce_lit(""),
+        copy_text: ce_lit(""),
+        rename_text: ce_lit(""),
+        remove_text: ce_lit(""),
+        activate_text: ce_lit(""),
+        on_connected: CeOnConnected { mode: 0, tag: ce_lit("") },
+        now_ms: 0,
+        call_log: Vec::new(),
+    };
+}
+
+fn ce_exec_blank() -> CeExec {
+    return CeExec {
+        env: ce_empty_env(),
+        override_set: false,
+        override: CeOnConnected { mode: 0, tag: ce_lit("") },
+        pending: None,
+        answers: None,
+        before_ids: Vec::new(),
+        integration_name: ce_lit(""),
+    };
+}
+
+fn ce_create(env: CeEnv) -> CeExec {
+    let exec: CeExec = ce_exec_blank();
+    exec.env = env;
+    return exec;
+}
+
+fn ce_log(exec: CeExec, entry: Str) -> CeExec {
+    exec.env.call_log = ce_push_str(exec.env.call_log, entry);
+    return exec;
+}
+
+fn ce_integrations(exec: &CeExec) -> Vec<CeIntegration> {
+    return ce_parse_integrations(exec.env.snapshot_text);
+}
+
+fn ce_set_on_connected(exec: CeExec, on_connected: CeOnConnected) -> CeExec {
+    exec.override_set = true;
+    exec.override = on_connected;
+    return exec;
+}
+
+fn ce_polling(exec: &CeExec) -> bool {
+    return match exec.pending {
+        Some(_) => { true },
+        None => { false }
+    };
+}
+
+fn ce_refresh(exec: &CeExec, state: CeState) -> CeState {
+    return ce_set_integrations(state, exec.env.snapshot_text);
+}
+
+fn ce_find_integration(exec: &CeExec, id: Str) -> Option<CeIntegration> {
+    let list: Vec<CeIntegration> = ce_integrations(exec);
+    let i: i64 = 0;
+    while i < len(list) {
+        if ce_str_eq(list[i].id, id) {
+            return Some(list[i]);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ce_answers_canon(answers: Option<Vec<CeAnswer>>) -> Str {
+    return match answers {
+        None => { ce_lit("none") },
+        Some(list) => {
+            let s: Str = ce_lit("some[");
+            let i: i64 = 0;
+            while i < len(list) {
+                if i > 0 { s = str_cat(s, ce_lit(",")); };
+                s = str_cat(s, str_cat(str_cat(list[i].key, ce_lit("=")), list[i].value_text));
+                i = i + 1;
+            }
+            str_cat(s, ce_lit("]"))
+        }
+    };
+}
+
+// --- integrations text codec (G62) ---
+// Row: id|name|meta|methods|connections; methods ";"-joined
+// kind:id:label (key: kind:label-or-"-"); connections
+// ";"-joined C:id:label:method:identity:status or
+// E:name:status; status "-" or message~url-or-"-".
+
+fn ce_encode_status(status: Option<AuthStatus>) -> Str {
+    return match status {
+        None => { ce_lit("-") },
+        Some(st) => {
+            let url: Str = match st.url {
+                None => { ce_lit("-") },
+                Some(u) => { u }
+            };
+            str_cat(str_cat(st.message, ce_lit("~")), url)
+        }
+    };
+}
+
+fn ce_parse_status(text: Str) -> Option<AuthStatus> {
+    if ce_str_eq(text, ce_lit("-")) { return None; };
+    let parts: Vec<Str> = ce_split(text, 126);
+    let url: Option<Str> = None;
+    if len(parts) > 1 && !ce_str_eq(parts[1], ce_lit("-")) {
+        url = Some(parts[1]);
+    };
+    return Some(AuthStatus { message: ce_field(&parts, 0), url: url });
+}
+
+fn ce_encode_method(m: CeMethod) -> Str {
+    return match m {
+        CeMethod::CeKeyMethod(label) => {
+            let l: Str = match label {
+                None => { ce_lit("-") },
+                Some(v) => { v }
+            };
+            str_cat(ce_lit("key:"), l)
+        },
+        CeMethod::CeOAuthMethod(info) => {
+            str_cat(str_cat(str_cat(ce_lit("oauth:"), info.id), ce_lit(":")), info.label)
+        },
+        CeMethod::CeCommandMethod(info) => {
+            str_cat(str_cat(str_cat(ce_lit("cmd:"), info.id), ce_lit(":")), info.label)
+        },
+        CeMethod::CeExternalMethod(info) => {
+            str_cat(str_cat(str_cat(ce_lit("ext:"), info.id), ce_lit(":")), info.label)
+        },
+        CeMethod::CeEnvMethod => { ce_lit("env") }
+    };
+}
+
+fn ce_parse_method(text: Str) -> CeMethod {
+    let f: Vec<Str> = ce_split(text, 58);
+    let kind: Str = ce_field(&f, 0);
+    if ce_str_eq(kind, ce_lit("key")) {
+        return CeMethod::CeKeyMethod(ce_opt_field(ce_field(&f, 1)));
+    };
+    if ce_str_eq(kind, ce_lit("oauth")) {
+        return CeMethod::CeOAuthMethod(CeMethodInfo { id: ce_field(&f, 1), label: ce_field(&f, 2) });
+    };
+    if ce_str_eq(kind, ce_lit("cmd")) {
+        return CeMethod::CeCommandMethod(CeMethodInfo { id: ce_field(&f, 1), label: ce_field(&f, 2) });
+    };
+    if ce_str_eq(kind, ce_lit("ext")) {
+        return CeMethod::CeExternalMethod(CeMethodInfo { id: ce_field(&f, 1), label: ce_field(&f, 2) });
+    };
+    return CeMethod::CeEnvMethod;
+}
+
+fn ce_encode_connection(c: AuthConnection) -> Str {
+    return match c {
+        AuthConnection::Credential(cr) => {
+            let s: Str = str_cat(ce_lit("C:"), cr.id);
+            s = str_cat(s, ce_lit(":"));
+            s = str_cat(s, cr.label);
+            s = str_cat(s, ce_lit(":"));
+            s = str_cat(s, cr.method_name);
+            s = str_cat(s, ce_lit(":"));
+            s = str_cat(s, ce_opt_text(cr.identity));
+            s = str_cat(s, ce_lit(":"));
+            s = str_cat(s, ce_encode_status(cr.status));
+            s
+        },
+        AuthConnection::Env(e) => {
+            str_cat(str_cat(str_cat(ce_lit("E:"), e.name), ce_lit(":")), ce_encode_status(e.status))
+        }
+    };
+}
+
+fn ce_opt_text(v: Option<Str>) -> Str {
+    return match v {
+        None => { ce_lit("-") },
+        Some(s) => { s }
+    };
+}
+
+fn ce_parse_connection(text: Str) -> AuthConnection {
+    let f: Vec<Str> = ce_split(text, 58);
+    if ce_str_eq(ce_field(&f, 0), ce_lit("E")) {
+        return AuthConnection::Env(AuthEnvConn {
+            name: ce_field(&f, 1),
+            status: ce_parse_status(ce_field(&f, 2)),
+        });
+    };
+    return AuthConnection::Credential(AuthCredConn {
+        id: ce_field(&f, 1),
+        label: ce_field(&f, 2),
+        method_name: ce_field(&f, 3),
+        status: ce_parse_status(ce_field(&f, 5)),
+        identity: ce_opt_field(ce_field(&f, 4)),
+    });
+}
+
+fn ce_join_semis(parts: Vec<Str>) -> Str {
+    let s: Str = ce_lit("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { s = str_cat(s, ce_lit(";")); };
+        s = str_cat(s, parts[i]);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn ce_encode_methods(methods: &Vec<CeMethod>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(methods) {
+        parts = ce_push_str(parts, ce_encode_method(methods[i]));
+        i = i + 1;
+    }
+    return ce_join_semis(parts);
+}
+
+fn ce_encode_connections(connections: &Vec<AuthConnection>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(connections) {
+        parts = ce_push_str(parts, ce_encode_connection(connections[i]));
+        i = i + 1;
+    }
+    return ce_join_semis(parts);
+}
+
+fn ce_encode_integration(item: &CeIntegration) -> Str {
+    let s: Str = item.id;
+    s = str_cat(s, ce_lit("|"));
+    s = str_cat(s, item.name);
+    s = str_cat(s, ce_lit("|"));
+    s = str_cat(s, ce_opt_text(item.metadata_source));
+    s = str_cat(s, ce_lit("|"));
+    s = str_cat(s, ce_encode_methods(&item.methods));
+    s = str_cat(s, ce_lit("|"));
+    s = str_cat(s, ce_encode_connections(&item.connections));
+    return s;
+}
+
+fn ce_encode_integrations(list: &Vec<CeIntegration>) -> Str {
+    let s: Str = ce_lit("");
+    let i: i64 = 0;
+    while i < len(list) {
+        s = str_cat(s, ce_encode_integration(&list[i]));
+        s = str_cat(s, ce_lit("\n"));
+        i = i + 1;
+    }
+    return s;
+}
+
+fn ce_parse_methods(text: Str) -> Vec<CeMethod> {
+    let out: Vec<CeMethod> = Vec::new();
+    if text.len == 0 { return out; };
+    let parts: Vec<Str> = ce_split(text, 59);
+    let i: i64 = 0;
+    while i < len(parts) {
+        out.push(ce_parse_method(parts[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ce_parse_connections(text: Str) -> Vec<AuthConnection> {
+    let out: Vec<AuthConnection> = Vec::new();
+    if text.len == 0 { return out; };
+    let parts: Vec<Str> = ce_split(text, 59);
+    let i: i64 = 0;
+    while i < len(parts) {
+        out.push(ce_parse_connection(parts[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ce_parse_integration(row: Str) -> CeIntegration {
+    let f: Vec<Str> = ce_fields(row);
+    return CeIntegration {
+        id: ce_field(&f, 0),
+        name: ce_field(&f, 1),
+        metadata_source: ce_opt_field(ce_field(&f, 2)),
+        methods: ce_parse_methods(ce_field(&f, 3)),
+        connections: ce_parse_connections(ce_field(&f, 4)),
+    };
+}
+
+fn ce_parse_integrations(text: Str) -> Vec<CeIntegration> {
+    let rows: Vec<Str> = ce_rows(text);
+    let out: Vec<CeIntegration> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) {
+        out.push(ce_parse_integration(rows[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ce_list_index(list: &Vec<CeIntegration>, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(list) {
+        if ce_str_eq(list[i].id, id) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// --- text table parsing ---
+
+fn ce_split(text: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < text.len {
+        if str_byte(text, i) == sep {
+            out = ce_push_str(out, str_sub(text, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out = ce_push_str(out, str_sub(text, start, text.len - start));
+    return out;
+}
+
+fn ce_rows(text: Str) -> Vec<Str> {
+    let parts: Vec<Str> = ce_split(text, 10);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if parts[i].len > 0 {
+            out = ce_push_str(out, parts[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ce_fields(row: Str) -> Vec<Str> {
+    return ce_split(row, 124);
+}
+
+fn ce_field(fields: &Vec<Str>, idx: i64) -> Str {
+    if idx < 0 || idx >= len(fields) { return ce_lit(""); };
+    return fields[idx];
+}
+
+fn ce_parse_i64(s: Str) -> i64 {
+    let neg: bool = false;
+    let i: u64 = 0;
+    if s.len > 0 && str_byte(s, 0) == 45 {
+        neg = true;
+        i = 1;
+    };
+    let n: i64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 48 && b <= 57 {
+            n = n * 10 + (b - 48);
+        };
+        i = i + 1;
+    }
+    if neg { return 0 - n; };
+    return n;
+}
+
+fn ce_parse_bool(s: Str) -> bool {
+    return ce_str_eq(s, ce_lit("1"));
+}
+
+fn ce_opt_field(s: Str) -> Option<Str> {
+    if ce_str_eq(s, ce_lit("-")) { return None; };
+    return Some(s);
+}
+
+fn ce_find_row(text: Str, key0: Str, key1: Str, use_key1: bool) -> Option<Vec<Str>> {
+    let rows: Vec<Str> = ce_rows(text);
+    let i: i64 = 0;
+    while i < len(rows) {
+        let fields: Vec<Str> = ce_fields(rows[i]);
+        if ce_str_eq(ce_field(&fields, 0), key0) {
+            if !use_key1 || ce_str_eq(ce_field(&fields, 1), key1) {
+                return Some(fields);
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+struct CeQueueTake {
+    text: Str,
+    found: bool,
+    fields: Vec<Str>,
+}
+
+fn ce_take_row(text: Str, key0: Str) -> CeQueueTake {
+    let rows: Vec<Str> = ce_rows(text);
+    let kept: Str = ce_lit("");
+    let found: bool = false;
+    let taken: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) {
+        let fields: Vec<Str> = ce_fields(rows[i]);
+        if !found && ce_str_eq(ce_field(&fields, 0), key0) {
+            found = true;
+            taken = fields;
+        } else {
+            kept = str_cat(kept, rows[i]);
+            kept = str_cat(kept, ce_lit("\n"));
+        };
+        i = i + 1;
+    }
+    return CeQueueTake { text: kept, found: found, fields: taken };
+}
+
+// --- credential store mutations ---
+
+fn ce_make_cred(add_id: Str, add_label: Str, add_method: Str, add_identity: Option<Str>) -> AuthCredConn {
+    return AuthCredConn {
+        id: add_id,
+        label: add_label,
+        method_name: add_method,
+        status: None,
+        identity: add_identity,
+    };
+}
+
+fn ce_connections_with(connections: &Vec<AuthConnection>, cred: AuthCredConn) -> Vec<AuthConnection> {
+    let out: Vec<AuthConnection> = Vec::new();
+    let i: i64 = 0;
+    while i < len(connections) {
+        out.push(connections[i]);
+        i = i + 1;
+    }
+    out.push(AuthConnection::Credential(cred));
+    return out;
+}
+
+fn ce_list_with_add(list: Vec<CeIntegration>, integration_id: Str, cred: AuthCredConn) -> Vec<CeIntegration> {
+    let idx: i64 = ce_list_index(&list, integration_id);
+    if idx < 0 { return list; };
+    let conns: Vec<AuthConnection> = ce_connections_with(&list[idx].connections, cred);
+    list[idx].connections = conns;
+    return list;
+}
+
+fn ce_add_connection(exec: CeExec, integration_id: Str, add_id: Str, add_label: Str, add_method: Str, add_identity: Option<Str>) -> CeExec {
+    if add_id.len == 0 { return exec; };
+    let cred: AuthCredConn = ce_make_cred(add_id, add_label, add_method, add_identity);
+    let list: Vec<CeIntegration> = ce_list_with_add(ce_integrations(&exec), integration_id, cred);
+    exec.env.snapshot_text = ce_encode_integrations(&list);
+    return exec;
+}
+
+fn ce_add_from_fields(exec: CeExec, integration_id: Str, fields: &Vec<Str>, base: i64) -> CeExec {
+    return ce_add_connection(exec, integration_id, ce_field(fields, base), ce_field(fields, base + 1), ce_field(fields, base + 2), ce_opt_field(ce_field(fields, base + 3)));
+}
+
+fn ce_list_renamed(list: Vec<CeIntegration>, credential_id: Str, label: Str) -> Vec<CeIntegration> {
+    let i: i64 = 0;
+    while i < len(list) {
+        let j: i64 = 0;
+        while j < len(list[i].connections) {
+            match list[i].connections[j] {
+                AuthConnection::Credential(c) => {
+                    if ce_str_eq(c.id, credential_id) {
+                        list[i].connections[j] = AuthConnection::Credential(AuthCredConn {
+                            id: c.id,
+                            label: label,
+                            method_name: c.method_name,
+                            status: c.status,
+                            identity: c.identity,
+                        });
+                        return list;
+                    };
+                },
+                AuthConnection::Env(_) => {}
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return list;
+}
+
+fn ce_store_rename(exec: CeExec, credential_id: Str, label: Str) -> CeExec {
+    let list: Vec<CeIntegration> = ce_list_renamed(ce_integrations(&exec), credential_id, label);
+    exec.env.snapshot_text = ce_encode_integrations(&list);
+    return exec;
+}
+
+fn ce_list_removed(list: Vec<CeIntegration>, credential_id: Str) -> Vec<CeIntegration> {
+    let i: i64 = 0;
+    while i < len(list) {
+        let kept: Vec<AuthConnection> = Vec::new();
+        let j: i64 = 0;
+        while j < len(list[i].connections) {
+            let drop_it: bool = match list[i].connections[j] {
+                AuthConnection::Credential(c) => { ce_str_eq(c.id, credential_id) },
+                AuthConnection::Env(_) => { false }
+            };
+            if !drop_it {
+                kept.push(list[i].connections[j]);
+            };
+            j = j + 1;
+        }
+        list[i].connections = kept;
+        i = i + 1;
+    }
+    return list;
+}
+
+fn ce_store_remove(exec: CeExec, credential_id: Str) -> CeExec {
+    let list: Vec<CeIntegration> = ce_list_removed(ce_integrations(&exec), credential_id);
+    exec.env.snapshot_text = ce_encode_integrations(&list);
+    return exec;
+}
+
+fn ce_first_cred_index(connections: &Vec<AuthConnection>) -> i64 {
+    let i: i64 = 0;
+    while i < len(connections) {
+        match connections[i] {
+            AuthConnection::Credential(_) => { return i; },
+            AuthConnection::Env(_) => {}
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ce_cred_index(connections: &Vec<AuthConnection>, credential_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(connections) {
+        match connections[i] {
+            AuthConnection::Credential(c) => {
+                if ce_str_eq(c.id, credential_id) { return i; };
+            },
+            AuthConnection::Env(_) => {}
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ce_list_activated(list: Vec<CeIntegration>, credential_id: Str) -> Vec<CeIntegration> {
+    let i: i64 = 0;
+    while i < len(list) {
+        let first_cred: i64 = ce_first_cred_index(&list[i].connections);
+        let target: i64 = ce_cred_index(&list[i].connections, credential_id);
+        if target >= 0 && first_cred >= 0 && target != first_cred {
+            let moved: AuthConnection = list[i].connections[target];
+            let k: i64 = target;
+            while k > first_cred {
+                list[i].connections[k] = list[i].connections[k - 1];
+                k = k - 1;
+            }
+            list[i].connections[first_cred] = moved;
+            return list;
+        };
+        i = i + 1;
+    }
+    return list;
+}
+
+fn ce_store_activate(exec: CeExec, credential_id: Str) -> CeExec {
+    let list: Vec<CeIntegration> = ce_list_activated(ce_integrations(&exec), credential_id);
+    exec.env.snapshot_text = ce_encode_integrations(&list);
+    return exec;
+}
+
+// --- client calls ---
+
+struct CeUnitCall {
+    exec: CeExec,
+    ok: bool,
+    err: Str,
+}
+
+fn ce_unit_from_row(exec: CeExec, integration_id: Str, row: Option<Vec<Str>>) -> CeUnitCall {
+    match row {
+        None => { return CeUnitCall { exec: exec, ok: true, err: ce_lit("") }; },
+        Some(fields) => {
+            let ok: bool = ce_parse_bool(ce_field(&fields, 2));
+            if ok {
+                exec = ce_add_from_fields(exec, integration_id, &fields, 4);
+            };
+            return CeUnitCall { exec: exec, ok: ok, err: ce_field(&fields, 3) };
+        }
+    };
+}
+
+fn ce_client_connect_key(exec: CeExec, integration_id: Str, key: Str, answer: Option<Vec<CeAnswer>>) -> CeUnitCall {
+    let entry: Str = str_cat(str_cat(str_cat(str_cat(ce_lit("connect_key("), integration_id), ce_lit(",")), key), str_cat(str_cat(ce_lit(","), ce_answers_canon(answer)), ce_lit(")")));
+    exec = ce_log(exec, entry);
+    let row: Option<Vec<Str>> = ce_find_row(exec.env.key_text, integration_id, ce_lit(""), false);
+    return ce_unit_from_row(exec, integration_id, row);
+}
+
+fn ce_client_connect_external(exec: CeExec, integration_id: Str, method_id: Str, answer: Option<Vec<CeAnswer>>) -> CeUnitCall {
+    let entry: Str = str_cat(str_cat(str_cat(str_cat(ce_lit("connect_external("), integration_id), ce_lit(",")), method_id), str_cat(str_cat(ce_lit(","), ce_answers_canon(answer)), ce_lit(")")));
+    exec = ce_log(exec, entry);
+    let row: Option<Vec<Str>> = ce_find_row(exec.env.external_text, integration_id, method_id, true);
+    return ce_unit_from_row(exec, integration_id, row);
+}
+
+struct CeAttemptCall {
+    exec: CeExec,
+    ok: bool,
+    err: Str,
+    attempt: CeAuthAttempt,
+}
+
+fn ce_attempt_from_fields(fields: &Vec<Str>) -> CeAuthAttempt {
+    return CeAuthAttempt {
+        attempt_id: ce_field(fields, 4),
+        url: ce_field(fields, 5),
+        instructions: ce_field(fields, 6),
+        mode: ce_field(fields, 7),
+        paste: ce_parse_bool(ce_field(fields, 8)),
+        notice: ce_opt_field(ce_field(fields, 9)),
+        expires_ms: ce_parse_i64(ce_field(fields, 10)),
+    };
+}
+
+fn ce_default_attempt() -> CeAuthAttempt {
+    return CeAuthAttempt {
+        attempt_id: ce_lit("con_default"),
+        url: ce_lit("https://example.com/oauth"),
+        instructions: ce_lit(""),
+        mode: ce_lit("auto"),
+        paste: false,
+        notice: None,
+        expires_ms: 0,
+    };
+}
+
+fn ce_client_oauth_connect(exec: CeExec, integration_id: Str, method_id: Str, answer: Option<Vec<CeAnswer>>) -> CeAttemptCall {
+    let entry: Str = str_cat(str_cat(str_cat(str_cat(ce_lit("oauth_connect("), integration_id), ce_lit(",")), method_id), str_cat(str_cat(ce_lit(","), ce_answers_canon(answer)), ce_lit(",label=none)")));
+    exec = ce_log(exec, entry);
+    match ce_find_row(exec.env.oauth_connect_text, integration_id, method_id, true) {
+        None => {
+            return CeAttemptCall { exec: exec, ok: true, err: ce_lit(""), attempt: ce_default_attempt() };
+        },
+        Some(fields) => {
+            let ok: bool = ce_parse_bool(ce_field(&fields, 2));
+            let attempt: CeAuthAttempt = ce_attempt_from_fields(&fields);
+            return CeAttemptCall { exec: exec, ok: ok, err: ce_field(&fields, 3), attempt: attempt };
+        }
+    };
+}
+
+struct CeOauthStatusCall {
+    exec: CeExec,
+    kind: i64,
+    message: Str,
+}
+
+fn ce_oauth_status_apply(exec: CeExec, integration_id: Str, take: CeQueueTake) -> CeOauthStatusCall {
+    if !take.found {
+        return CeOauthStatusCall { exec: exec, kind: 0, message: ce_lit("") };
+    };
+    let kind: i64 = ce_parse_i64(ce_field(&take.fields, 1));
+    if kind == 1 {
+        exec = ce_add_from_fields(exec, integration_id, &take.fields, 3);
+    };
+    return CeOauthStatusCall { exec: exec, kind: kind, message: ce_field(&take.fields, 2) };
+}
+
+fn ce_client_oauth_status(exec: CeExec, integration_id: Str, attempt_id: Str) -> CeOauthStatusCall {
+    let entry: Str = str_cat(str_cat(str_cat(str_cat(ce_lit("oauth_status("), integration_id), ce_lit(",")), attempt_id), ce_lit(")"));
+    exec = ce_log(exec, entry);
+    let take: CeQueueTake = ce_take_row(exec.env.oauth_queue_text, attempt_id);
+    exec.env.oauth_queue_text = take.text;
+    return ce_oauth_status_apply(exec, integration_id, take);
+}
+
+fn ce_oauth_complete_apply(exec: CeExec, integration_id: Str, row: Option<Vec<Str>>) -> CeUnitCall {
+    match row {
+        None => { return CeUnitCall { exec: exec, ok: true, err: ce_lit("") }; },
+        Some(fields) => {
+            let ok: bool = ce_parse_bool(ce_field(&fields, 1));
+            if ok {
+                exec = ce_add_from_fields(exec, integration_id, &fields, 3);
+            };
+            return CeUnitCall { exec: exec, ok: ok, err: ce_field(&fields, 2) };
+        }
+    };
+}
+
+fn ce_client_oauth_complete(exec: CeExec, integration_id: Str, attempt_id: Str, code: Str) -> CeUnitCall {
+    let entry: Str = str_cat(str_cat(str_cat(str_cat(str_cat(ce_lit("oauth_complete("), integration_id), ce_lit(",")), attempt_id), ce_lit(",")), str_cat(code, ce_lit(")")));
+    exec = ce_log(exec, entry);
+    let row: Option<Vec<Str>> = ce_find_row(exec.env.oauth_complete_text, attempt_id, ce_lit(""), false);
+    return ce_oauth_complete_apply(exec, integration_id, row);
+}
+
+fn ce_client_oauth_cancel(exec: CeExec, integration_id: Str, attempt_id: Str) -> CeExec {
+    let entry: Str = str_cat(str_cat(str_cat(str_cat(ce_lit("oauth_cancel("), integration_id), ce_lit(",")), attempt_id), ce_lit(")"));
+    return ce_log(exec, entry);
+}
+
+struct CeCmdConnectCall {
+    exec: CeExec,
+    ok: bool,
+    err: Str,
+    attempt_id: Str,
+    expires_ms: i64,
+}
+
+fn ce_client_command_connect(exec: CeExec, integration_id: Str, method_id: Str) -> CeCmdConnectCall {
+    let entry: Str = str_cat(str_cat(str_cat(str_cat(ce_lit("command_connect("), integration_id), ce_lit(",")), method_id), ce_lit(")"));
+    exec = ce_log(exec, entry);
+    match ce_find_row(exec.env.cmd_connect_text, integration_id, method_id, true) {
+        None => {
+            return CeCmdConnectCall { exec: exec, ok: true, err: ce_lit(""), attempt_id: ce_lit("cmd_default"), expires_ms: 0 };
+        },
+        Some(fields) => {
+            return CeCmdConnectCall {
+                exec: exec,
+                ok: ce_parse_bool(ce_field(&fields, 2)),
+                err: ce_field(&fields, 3),
+                attempt_id: ce_field(&fields, 4),
+                expires_ms: ce_parse_i64(ce_field(&fields, 5)),
+            };
+        }
+    };
+}
+
+struct CeCmdStatusCall {
+    exec: CeExec,
+    kind: i64,
+    output: Option<Str>,
+    message: Str,
+}
+
+fn ce_cmd_status_apply(exec: CeExec, integration_id: Str, take: CeQueueTake) -> CeCmdStatusCall {
+    if !take.found {
+        return CeCmdStatusCall { exec: exec, kind: 0, output: None, message: ce_lit("") };
+    };
+    let kind: i64 = ce_parse_i64(ce_field(&take.fields, 1));
+    let output: Option<Str> = None;
+    if ce_parse_bool(ce_field(&take.fields, 2)) {
+        output = Some(ce_field(&take.fields, 3));
+    };
+    if kind == 1 {
+        exec = ce_add_from_fields(exec, integration_id, &take.fields, 5);
+    };
+    return CeCmdStatusCall { exec: exec, kind: kind, output: output, message: ce_field(&take.fields, 4) };
+}
+
+fn ce_client_command_status(exec: CeExec, integration_id: Str, attempt_id: Str) -> CeCmdStatusCall {
+    let entry: Str = str_cat(str_cat(str_cat(str_cat(ce_lit("command_status("), integration_id), ce_lit(",")), attempt_id), ce_lit(")"));
+    exec = ce_log(exec, entry);
+    let take: CeQueueTake = ce_take_row(exec.env.cmd_queue_text, attempt_id);
+    exec.env.cmd_queue_text = take.text;
+    return ce_cmd_status_apply(exec, integration_id, take);
+}
+
+fn ce_client_command_cancel(exec: CeExec, integration_id: Str, attempt_id: Str) -> CeExec {
+    let entry: Str = str_cat(str_cat(str_cat(str_cat(ce_lit("command_cancel("), integration_id), ce_lit(",")), attempt_id), ce_lit(")"));
+    return ce_log(exec, entry);
+}
+
+fn ce_keyres_from_row(exec: CeExec, row: Option<Vec<Str>>) -> CeUnitCall {
+    match row {
+        None => { return CeUnitCall { exec: exec, ok: true, err: ce_lit("") }; },
+        Some(fields) => {
+            return CeUnitCall { exec: exec, ok: ce_parse_bool(ce_field(&fields, 1)), err: ce_field(&fields, 2) };
+        }
+    };
+}
+
+fn ce_env_open_url(exec: CeExec, url: Str) -> CeUnitCall {
+    let entry: Str = str_cat(str_cat(ce_lit("open_url("), url), ce_lit(")"));
+    exec = ce_log(exec, entry);
+    let row: Option<Vec<Str>> = ce_find_row(exec.env.open_url_text, url, ce_lit(""), false);
+    return ce_keyres_from_row(exec, row);
+}
+
+struct CeCopyCall {
+    exec: CeExec,
+    result: bool,
+}
+
+fn ce_env_copy(exec: CeExec, value: Str) -> CeCopyCall {
+    let entry: Str = str_cat(str_cat(ce_lit("copy("), value), ce_lit(")"));
+    exec = ce_log(exec, entry);
+    match ce_find_row(exec.env.copy_text, value, ce_lit(""), false) {
+        None => { return CeCopyCall { exec: exec, result: true }; },
+        Some(fields) => {
+            return CeCopyCall { exec: exec, result: ce_parse_bool(ce_field(&fields, 1)) };
+        }
+    };
+}
+
+fn ce_env_rename(exec: CeExec, credential_id: Str, label: Str) -> CeUnitCall {
+    let entry: Str = str_cat(str_cat(str_cat(str_cat(ce_lit("rename_credential("), credential_id), ce_lit(",")), label), ce_lit(")"));
+    exec = ce_log(exec, entry);
+    let call: CeUnitCall = ce_keyres_from_row(exec, ce_find_row(exec.env.rename_text, credential_id, ce_lit(""), false));
+    exec = call.exec;
+    if call.ok {
+        exec = ce_store_rename(exec, credential_id, label);
+    };
+    return CeUnitCall { exec: exec, ok: call.ok, err: call.err };
+}
+
+fn ce_env_remove(exec: CeExec, credential_id: Str) -> CeUnitCall {
+    let entry: Str = str_cat(str_cat(ce_lit("remove_credential("), credential_id), ce_lit(")"));
+    exec = ce_log(exec, entry);
+    let call: CeUnitCall = ce_keyres_from_row(exec, ce_find_row(exec.env.remove_text, credential_id, ce_lit(""), false));
+    exec = call.exec;
+    if call.ok {
+        exec = ce_store_remove(exec, credential_id);
+    };
+    return CeUnitCall { exec: exec, ok: call.ok, err: call.err };
+}
+
+fn ce_env_activate(exec: CeExec, credential_id: Str) -> CeUnitCall {
+    let entry: Str = str_cat(str_cat(ce_lit("activate_credential("), credential_id), ce_lit(")"));
+    exec = ce_log(exec, entry);
+    let call: CeUnitCall = ce_keyres_from_row(exec, ce_find_row(exec.env.activate_text, credential_id, ce_lit(""), false));
+    exec = call.exec;
+    if call.ok {
+        exec = ce_store_activate(exec, credential_id);
+    };
+    return CeUnitCall { exec: exec, ok: call.ok, err: call.err };
+}
+
+// --- executor core ---
+
+fn ce_connected_name(exec: &CeExec, updated: Option<CeIntegration>) -> Str {
+    return match updated {
+        Some(item) => { item.name },
+        None => { exec.integration_name }
+    };
+}
+
+fn ce_connected_toast_state(exec: &CeExec, state: CeState, integration_id: Str) -> CeState {
+    state = ce_refresh(exec, state);
+    let updated: Option<CeIntegration> = ce_find_integration(exec, integration_id);
+    let name: Str = ce_connected_name(exec, updated);
+    let message: Str = ce_connected_toast(name, &exec.before_ids, updated);
+    state = ce_show_toast(ce_close_connect(state), 1, message);
+    let on_connected: CeOnConnected = ce_effective_on_connected(exec);
+    if on_connected.mode == 1 {
+        state.on_connected_log = ce_push_str(state.on_connected_log, str_cat(str_cat(on_connected.tag, ce_lit(":")), integration_id));
+    };
+    return state;
+}
+
+fn ce_out(exec: CeExec, state: CeState) -> CeOut {
+    return CeOut { exec: exec, state: state };
+}
+
+fn ce_connected_full(exec: CeExec, state: CeState, integration_id: Str) -> CeOut {
+    exec.pending = None;
+    exec.answers = None;
+    let next: CeState = ce_connected_toast_state(&exec, state, integration_id);
+    return ce_out(exec, next);
+}
+
+fn ce_connected(exec: CeExec, state: CeState, integration_id: Str) -> CeOut {
+    return ce_connected_full(exec, state, integration_id);
+}
+
+fn ce_effective_on_connected(exec: &CeExec) -> CeOnConnected {
+    if exec.override_set { return exec.override; };
+    return exec.env.on_connected;
+}
+
+fn ce_fail_close(exec: CeExec, state: CeState, message: Str) -> CeOut {
+    exec.pending = None;
+    return CeOut { exec: exec, state: ce_toast_error(ce_close_connect(state), message) };
+}
+
+fn ce_attempt_of_auth(attempt: CeAuthAttempt) -> CeAttempt {
+    return CeAttempt {
+        attempt_id: attempt.attempt_id,
+        url: attempt.url,
+        instructions: attempt.instructions,
+        notice: attempt.notice,
+        mode_code: ce_str_eq(attempt.mode, ce_lit("code")),
+        paste: attempt.paste,
+        expires_ms: attempt.expires_ms,
+    };
+}
+
+fn ce_find_method(exec: &CeExec, integration: Option<CeIntegration>, method_id: Str) -> Option<CeMethod> {
+    match integration {
+        None => { return None; },
+        Some(item) => {
+            let list: Vec<CeIntegration> = ce_integrations(exec);
+            let members: Vec<CeIntegration> = ce_members(&item, &list);
+            let choices: Vec<CeChoice> = ce_choices(&members);
+            let i: i64 = 0;
+            while i < len(choices) {
+                if ce_str_eq(ce_method_value(choices[i].method), method_id) {
+                    return Some(choices[i].method);
+                };
+                i = i + 1;
+            }
+            return None;
+        }
+    };
+}
+
+fn ce_start_prepare(exec: CeExec, integration: Option<CeIntegration>) -> CeExec {
+    match integration {
+        Some(item) => {
+            exec.before_ids = ce_credential_ids(&item);
+            exec.integration_name = item.name;
+        },
+        None => {}
+    };
+    return exec;
+}
+
+fn ce_start_key(exec: CeExec, state: CeState, integration_id: Str, method_id: Str, answer: Option<Vec<CeAnswer>>) -> CeOut {
+    let stashed: Vec<CeAnswer> = match answer {
+        Some(a) => { a },
+        None => { Vec::new() }
+    };
+    exec.answers = Some(CeAnswers {
+        integration_id: integration_id,
+        method_id: method_id,
+        answers: stashed,
+    });
+    return ce_out(exec, state);
+}
+
+fn ce_start_command(exec: CeExec, state: CeState, integration_id: Str, method_id: Str) -> CeOut {
+    let call: CeCmdConnectCall = ce_client_command_connect(exec, integration_id, method_id);
+    exec = call.exec;
+    if call.ok {
+        exec.pending = Some(CePending {
+            integration_id: integration_id,
+            attempt_id: call.attempt_id,
+            expires_ms: call.expires_ms,
+            command: true,
+            mode_code: false,
+        });
+        return ce_out(exec, ce_set_connect_command_output(state, ce_lit(""), ce_waiting_command()));
+    };
+    return ce_fail_close(exec, state, call.err);
+}
+
+fn ce_start_external(exec: CeExec, state: CeState, integration_id: Str, method_id: Str, answer: Option<Vec<CeAnswer>>) -> CeOut {
+    let call: CeUnitCall = ce_client_connect_external(exec, integration_id, method_id, answer);
+    exec = call.exec;
+    if call.ok {
+        return ce_connected(exec, state, integration_id);
+    };
+    return ce_fail_close(exec, state, call.err);
+}
+
+fn ce_method_kind(method: Option<CeMethod>) -> i64 {
+    return match method {
+        Some(m) => {
+            match m {
+                CeMethod::CeKeyMethod(_) => { 1 },
+                CeMethod::CeCommandMethod(_) => { 2 },
+                CeMethod::CeExternalMethod(_) => { 3 },
+                CeMethod::CeEnvMethod => { 4 },
+                CeMethod::CeOAuthMethod(_) => { 0 }
+            }
+        },
+        None => { 0 }
+    };
+}
+
+fn ce_start_dispatch_a(exec: CeExec, state: CeState, integration_id: Str, method_id: Str, answer: Option<Vec<CeAnswer>>, kind: i64) -> CeOut {
+    if kind == 1 {
+        return ce_start_key(exec, state, integration_id, method_id, answer);
+    };
+    return ce_start_command(exec, state, integration_id, method_id);
+}
+
+fn ce_start_dispatch_b(exec: CeExec, state: CeState, integration_id: Str, method_id: Str, answer: Option<Vec<CeAnswer>>, kind: i64) -> CeOut {
+    if kind == 3 {
+        return ce_start_external(exec, state, integration_id, method_id, answer);
+    };
+    if kind == 4 {
+        return ce_out(exec, state);
+    };
+    return ce_start_oauth(exec, state, integration_id, method_id, answer);
+}
+
+fn ce_start_dispatch(exec: CeExec, state: CeState, integration_id: Str, method_id: Str, answer: Option<Vec<CeAnswer>>, method: Option<CeMethod>) -> CeOut {
+    let kind: i64 = ce_method_kind(method);
+    if kind == 1 || kind == 2 {
+        return ce_start_dispatch_a(exec, state, integration_id, method_id, answer, kind);
+    };
+    return ce_start_dispatch_b(exec, state, integration_id, method_id, answer, kind);
+}
+
+fn ce_start_method(exec: CeExec, state: CeState, integration_id: Str, method_id: Str, answer: Option<Vec<CeAnswer>>) -> CeOut {
+    let integration: Option<CeIntegration> = ce_find_integration(&exec, integration_id);
+    exec = ce_start_prepare(exec, integration);
+    let method: Option<CeMethod> = ce_find_method(&exec, integration, method_id);
+    return ce_start_dispatch(exec, state, integration_id, method_id, answer, method);
+}
+
+fn ce_start_oauth(exec: CeExec, state: CeState, integration_id: Str, method_id: Str, answer: Option<Vec<CeAnswer>>) -> CeOut {
+    let call: CeAttemptCall = ce_client_oauth_connect(exec, integration_id, method_id, answer);
+    exec = call.exec;
+    if call.ok {
+        exec.pending = Some(CePending {
+            integration_id: integration_id,
+            attempt_id: call.attempt.attempt_id,
+            expires_ms: call.attempt.expires_ms,
+            command: false,
+            mode_code: ce_str_eq(call.attempt.mode, ce_lit("code")),
+        });
+        return CeOut { exec: exec, state: ce_set_connect_attempt(state, ce_attempt_of_auth(call.attempt)) };
+    };
+    return ce_fail_close(exec, state, call.err);
+}
+
+fn ce_reopen_accounts(exec: &CeExec, state: CeState, integration_id: Str) -> CeState {
+    state = ce_refresh(exec, state);
+    match ce_find_integration(exec, integration_id) {
+        Some(integration) => { return ce_open_connect_accounts(state, integration); },
+        None => { return ce_close_connect(state); }
+    };
+}
+
+fn ce_integration_of_credential(exec: &CeExec, credential_id: Str) -> Option<CeIntegration> {
+    let list: Vec<CeIntegration> = ce_integrations(exec);
+    let i: i64 = 0;
+    while i < len(list) {
+        let ids: Vec<Str> = ce_credential_ids(&list[i]);
+        if ce_str_mem(credential_id, &ids) {
+            return Some(list[i]);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+enum CeAction {
+    CeMethodSelected(CeIdPair),
+    CeFormAnswer(CeFormAnswer),
+    CeKeySubmit(CeIdPair),
+    CeOauthComplete(CeIdPair),
+    CeOauthOpen(Str),
+    CeOauthCopy(Str),
+    CeAccountActivate(Str),
+    CeAccountRename(CeIdPair),
+    CeAccountDelete(Str),
+    CeOtherAction,
+}
+
+struct CeIdPair {
+    first: Str,
+    second: Str,
+}
+
+struct CeFormAnswer {
+    integration_id: Str,
+    method_id: Str,
+    answers: Vec<CeAnswer>,
+}
+
+fn ce_action_kind(action: &CeAction) -> i64 {
+    return match action {
+        CeAction::CeMethodSelected(_) => { 0 },
+        CeAction::CeFormAnswer(_) => { 1 },
+        CeAction::CeKeySubmit(_) => { 2 },
+        CeAction::CeOauthComplete(_) => { 3 },
+        CeAction::CeOauthOpen(_) => { 4 },
+        CeAction::CeOauthCopy(_) => { 5 },
+        CeAction::CeAccountActivate(_) => { 6 },
+        CeAction::CeAccountRename(_) => { 7 },
+        CeAction::CeAccountDelete(_) => { 8 },
+        CeAction::CeOtherAction => { 9 }
+    };
+}
+
+fn ce_action_pair(action: CeAction) -> CeIdPair {
+    return match action {
+        CeAction::CeMethodSelected(p) => { p },
+        CeAction::CeKeySubmit(p) => { p },
+        CeAction::CeOauthComplete(p) => { p },
+        CeAction::CeAccountRename(p) => { p },
+        CeAction::CeFormAnswer(f) => { CeIdPair { first: f.integration_id, second: f.method_id } },
+        _ => { CeIdPair { first: ce_lit(""), second: ce_lit("") } }
+    };
+}
+
+fn ce_action_str(action: CeAction) -> Str {
+    return match action {
+        CeAction::CeOauthOpen(v) => { v },
+        CeAction::CeOauthCopy(v) => { v },
+        CeAction::CeAccountActivate(v) => { v },
+        CeAction::CeAccountDelete(v) => { v },
+        _ => { ce_lit("") }
+    };
+}
+
+fn ce_action_answers(action: CeAction) -> Vec<CeAnswer> {
+    return match action {
+        CeAction::CeFormAnswer(f) => { f.answers },
+        _ => { Vec::new() }
+    };
+}
+
+struct CeActionParts {
+    kind: i64,
+    pair: CeIdPair,
+    text: Str,
+    answers: Vec<CeAnswer>,
+}
+
+fn ce_action_parts(action: CeAction) -> CeActionParts {
+    let kind: i64 = ce_action_kind(&action);
+    let text: Str = ce_action_str(ce_action_clone(&action));
+    let answers: Vec<CeAnswer> = ce_action_answers(ce_action_clone(&action));
+    let pair: CeIdPair = ce_action_pair(action);
+    return CeActionParts { kind: kind, pair: pair, text: text, answers: answers };
+}
+
+fn ce_action_clone(action: &CeAction) -> CeAction {
+    return match action {
+        CeAction::CeMethodSelected(p) => { CeAction::CeMethodSelected(p) },
+        CeAction::CeFormAnswer(f) => { CeAction::CeFormAnswer(f) },
+        CeAction::CeKeySubmit(p) => { CeAction::CeKeySubmit(p) },
+        CeAction::CeOauthComplete(p) => { CeAction::CeOauthComplete(p) },
+        CeAction::CeOauthOpen(v) => { CeAction::CeOauthOpen(v) },
+        CeAction::CeOauthCopy(v) => { CeAction::CeOauthCopy(v) },
+        CeAction::CeAccountActivate(v) => { CeAction::CeAccountActivate(v) },
+        CeAction::CeAccountRename(p) => { CeAction::CeAccountRename(p) },
+        CeAction::CeAccountDelete(v) => { CeAction::CeAccountDelete(v) },
+        CeAction::CeOtherAction => { CeAction::CeOtherAction }
+    };
+}
+
+fn ce_handle_a(exec: CeExec, state: CeState, parts: CeActionParts) -> CeOut {
+    if parts.kind == 0 {
+        return ce_start_method(exec, state, parts.pair.first, parts.pair.second, None);
+    };
+    return ce_start_method(exec, state, parts.pair.first, parts.pair.second, Some(parts.answers));
+}
+
+fn ce_handle_b(exec: CeExec, state: CeState, parts: CeActionParts) -> CeOut {
+    if parts.kind == 2 {
+        return ce_handle_key_submit(exec, state, parts.pair.first, parts.pair.second);
+    };
+    return ce_handle_oauth_complete(exec, state, parts.pair.first, parts.pair.second);
+}
+
+fn ce_handle_c(exec: CeExec, state: CeState, parts: CeActionParts) -> CeOut {
+    if parts.kind == 4 {
+        return ce_handle_oauth_open(exec, state, parts.text);
+    };
+    return ce_handle_oauth_copy(exec, state, parts.text);
+}
+
+fn ce_handle_d1(exec: CeExec, state: CeState, parts: CeActionParts) -> CeOut {
+    if parts.kind == 6 {
+        return ce_handle_activate(exec, state, parts.text);
+    };
+    return ce_handle_rename(exec, state, parts.pair.first, parts.pair.second);
+}
+
+fn ce_handle_d2(exec: CeExec, state: CeState, parts: CeActionParts) -> CeOut {
+    if parts.kind == 8 {
+        return ce_handle_delete(exec, state, parts.text);
+    };
+    return ce_out(exec, state);
+}
+
+fn ce_handle_d(exec: CeExec, state: CeState, parts: CeActionParts) -> CeOut {
+    if parts.kind <= 7 {
+        return ce_handle_d1(exec, state, parts);
+    };
+    return ce_handle_d2(exec, state, parts);
+}
+
+fn ce_handle_lo(exec: CeExec, state: CeState, parts: CeActionParts) -> CeOut {
+    if parts.kind <= 1 {
+        return ce_handle_a(exec, state, parts);
+    };
+    return ce_handle_b(exec, state, parts);
+}
+
+fn ce_handle_hi(exec: CeExec, state: CeState, parts: CeActionParts) -> CeOut {
+    if parts.kind <= 5 {
+        return ce_handle_c(exec, state, parts);
+    };
+    return ce_handle_d(exec, state, parts);
+}
+
+fn ce_handle(exec: CeExec, state: CeState, action: CeAction) -> CeOut {
+    let parts: CeActionParts = ce_action_parts(action);
+    if parts.kind <= 3 {
+        return ce_handle_lo(exec, state, parts);
+    };
+    return ce_handle_hi(exec, state, parts);
+}
+
+fn ce_key_answer(exec: &CeExec, integration_id: Str) -> Option<Vec<CeAnswer>> {
+    return match exec.answers {
+        Some(a) => {
+            if ce_str_eq(a.integration_id, integration_id) {
+                Some(a.answers)
+            } else {
+                None
+            }
+        },
+        None => { None }
+    };
+}
+
+fn ce_key_submit_apply(state: CeState, integration_id: Str, call: CeUnitCall) -> CeOut {
+    let ok: bool = call.ok;
+    let err: Str = call.err;
+    let exec: CeExec = call.exec;
+    if ok {
+        return ce_connected(exec, state, integration_id);
+    };
+    return ce_out(exec, ce_set_connect_error(state, err));
+}
+
+fn ce_handle_key_submit(exec: CeExec, state: CeState, integration_id: Str, key: Str) -> CeOut {
+    let answer: Option<Vec<CeAnswer>> = ce_key_answer(&exec, integration_id);
+    exec = ce_start_prepare(exec, ce_find_integration(&exec, integration_id));
+    let call: CeUnitCall = ce_client_connect_key(exec, integration_id, key, answer);
+    return ce_key_submit_apply(state, integration_id, call);
+}
+
+fn ce_oauth_complete_apply(state: CeState, integration_id: Str, mode_code: bool, call: CeUnitCall) -> CeOut {
+    let ok: bool = call.ok;
+    let err: Str = call.err;
+    let exec: CeExec = call.exec;
+    if ok {
+        if mode_code {
+            return ce_connected(exec, state, integration_id);
+        };
+        return ce_out(exec, state);
+    };
+    return ce_out(exec, ce_set_connect_error(state, err));
+}
+
+fn ce_handle_oauth_complete(exec: CeExec, state: CeState, integration_id: Str, code: Str) -> CeOut {
+    match exec.pending {
+        None => { return ce_out(exec, state); },
+        Some(pending) => {
+            let call: CeUnitCall = ce_client_oauth_complete(exec, integration_id, pending.attempt_id, code);
+            return ce_oauth_complete_apply(state, integration_id, pending.mode_code, call);
+        }
+    };
+}
+
+fn ce_open_view_kind(view: &CeView) -> i64 {
+    if ce_view_is_form(view) { return 1; };
+    if ce_view_is_accounts(view) { return 2; };
+    return 0;
+}
+
+fn ce_open_apply_ok(state: CeState, kind: i64) -> CeState {
+    if kind == 1 {
+        return ce_set_connect_external_opened(state, true);
+    };
+    return state;
+}
+
+fn ce_open_apply_err(state: CeState, kind: i64, err: Str) -> CeState {
+    if kind == 1 {
+        return ce_set_connect_external_opened(state, false);
+    };
+    if kind == 2 {
+        return ce_toast_error(state, err);
+    };
+    return ce_toast_error(state, ce_could_not_open_browser());
+}
+
+fn ce_open_apply(state: CeState, kind: i64, call: CeUnitCall) -> CeOut {
+    let ok: bool = call.ok;
+    let err: Str = call.err;
+    let exec: CeExec = call.exec;
+    if ok {
+        return ce_out(exec, ce_open_apply_ok(state, kind));
+    };
+    return ce_out(exec, ce_open_apply_err(state, kind, err));
+}
+
+fn ce_handle_oauth_open(exec: CeExec, state: CeState, url: Str) -> CeOut {
+    let kind: i64 = ce_open_view_kind(&state.view);
+    let call: CeUnitCall = ce_env_open_url(exec, url);
+    return ce_open_apply(state, kind, call);
+}
+
+fn ce_copy_apply(state: CeState, call: CeCopyCall) -> CeOut {
+    let result: bool = call.result;
+    let exec: CeExec = call.exec;
+    if result {
+        return ce_out(exec, ce_show_toast(state, 0, ce_copied_to_clipboard()));
+    };
+    return ce_out(exec, ce_toast_error(state, ce_lit("Failed to copy to clipboard")));
+}
+
+fn ce_handle_oauth_copy(exec: CeExec, state: CeState, value: Str) -> CeOut {
+    let call: CeCopyCall = ce_env_copy(exec, value);
+    return ce_copy_apply(state, call);
+}
+
+fn ce_activate_apply(state: CeState, integration_id: Option<Str>, call: CeUnitCall) -> CeOut {
+    let ok: bool = call.ok;
+    let err: Str = call.err;
+    let exec: CeExec = call.exec;
+    if ok {
+        let next: CeState = match integration_id {
+            Some(id) => { ce_reopen_accounts(&exec, state, id) },
+            None => { ce_refresh(&exec, state) }
+        };
+        return ce_out(exec, next);
+    };
+    return ce_out(exec, ce_toast_error(state, err));
+}
+
+fn ce_handle_activate(exec: CeExec, state: CeState, credential_id: Str) -> CeOut {
+    let integration_id: Option<Str> = match ce_integration_of_credential(&exec, credential_id) {
+        Some(item) => { Some(item.id) },
+        None => { None }
+    };
+    let call: CeUnitCall = ce_env_activate(exec, credential_id);
+    return ce_activate_apply(state, integration_id, call);
+}
+
+fn ce_rename_apply_ok(state: CeState, integration: Option<CeIntegration>, exec: &CeExec) -> CeState {
+    return match integration {
+        Some(item) => { ce_reopen_accounts(exec, state, item.id) },
+        None => { ce_refresh(exec, state) }
+    };
+}
+
+fn ce_rename_apply_err(state: CeState, integration: Option<CeIntegration>, credential_id: Str, label: Str) -> CeState {
+    return match integration {
+        Some(item) => {
+            ce_set_connect_view(state, CeView::CeRenameView(CeRenameView {
+                integration_id: item.id,
+                credential_id: credential_id,
+                text: label,
+                cursor: label.len as i64,
+            }))
+        },
+        None => { state }
+    };
+}
+
+fn ce_rename_apply(state: CeState, integration: Option<CeIntegration>, credential_id: Str, label: Str, call: CeUnitCall) -> CeOut {
+    let ok: bool = call.ok;
+    let err: Str = call.err;
+    let exec: CeExec = call.exec;
+    if ok {
+        return ce_out(exec, ce_rename_apply_ok(state, integration, &exec));
+    };
+    let next: CeState = ce_rename_apply_err(ce_toast_error(state, err), integration, credential_id, label);
+    return ce_out(exec, next);
+}
+
+fn ce_handle_rename(exec: CeExec, state: CeState, credential_id: Str, label: Str) -> CeOut {
+    let integration: Option<CeIntegration> = ce_integration_of_credential(&exec, credential_id);
+    let call: CeUnitCall = ce_env_rename(exec, credential_id, label);
+    return ce_rename_apply(state, integration, credential_id, label, call);
+}
+
+struct CeDeleteInfo {
+    identity: Option<Str>,
+    count: i64,
+    name: Str,
+    integration: Option<CeIntegration>,
+}
+
+fn ce_delete_info(exec: &CeExec, credential_id: Str) -> CeDeleteInfo {
+    match ce_integration_of_credential(exec, credential_id) {
+        Some(item) => {
+            let list: Vec<CeIntegration> = ce_integrations(exec);
+            let members: Vec<CeIntegration> = ce_members(&item, &list);
+            let accounts: Vec<CeAccount> = ce_accounts(&members);
+            let identity: Option<Str> = None;
+            let i: i64 = 0;
+            while i < len(accounts) {
+                if ce_str_eq(accounts[i].credential_id, credential_id) {
+                    identity = accounts[i].identity;
+                };
+                i = i + 1;
+            }
+            return CeDeleteInfo {
+                identity: identity,
+                count: len(accounts),
+                name: item.name,
+                integration: Some(item),
+            };
+        },
+        None => {
+            return CeDeleteInfo {
+                identity: None,
+                count: 0,
+                name: ce_lit(""),
+                integration: None,
+            };
+        }
+    };
+}
+
+fn ce_delete_apply_ok(state: CeState, info: CeDeleteInfo, exec: &CeExec) -> CeState {
+    if info.count <= 1 {
+        let next: CeState = ce_refresh(exec, ce_close_connect(state));
+        return ce_show_toast(next, 1, ce_disconnected_toast(info.name, info.identity));
+    };
+    return match info.integration {
+        Some(item) => { ce_reopen_accounts(exec, state, item.id) },
+        None => { ce_refresh(exec, state) }
+    };
+}
+
+fn ce_delete_apply_err(state: CeState, info: CeDeleteInfo, exec: &CeExec, err: Str) -> CeState {
+    state = ce_toast_error(state, err);
+    return match info.integration {
+        Some(item) => { ce_reopen_accounts(exec, state, item.id) },
+        None => { state }
+    };
+}
+
+fn ce_delete_apply(state: CeState, info: CeDeleteInfo, call: CeUnitCall) -> CeOut {
+    let ok: bool = call.ok;
+    let err: Str = call.err;
+    let exec: CeExec = call.exec;
+    if ok {
+        return ce_out(exec, ce_delete_apply_ok(state, info, &exec));
+    };
+    return ce_out(exec, ce_delete_apply_err(state, info, &exec, err));
+}
+
+fn ce_handle_delete(exec: CeExec, state: CeState, credential_id: Str) -> CeOut {
+    let info: CeDeleteInfo = ce_delete_info(&exec, credential_id);
+    let call: CeUnitCall = ce_env_remove(exec, credential_id);
+    return ce_delete_apply(state, info, call);
+}
+
+fn ce_cancel(exec: CeExec, pending: CePending) -> CeExec {
+    if pending.command {
+        return ce_client_command_cancel(exec, pending.integration_id, pending.attempt_id);
+    };
+    return ce_client_oauth_cancel(exec, pending.integration_id, pending.attempt_id);
+}
+
+fn ce_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 {
+            out.push((b + 32) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ce_contains(haystack: Str, needle: Str) -> bool {
+    if needle.len > haystack.len { return false; };
+    let limit: u64 = haystack.len - needle.len;
+    let i: u64 = 0;
+    while i <= limit {
+        let ok: bool = true;
+        let j: u64 = 0;
+        while j < needle.len {
+            if str_byte(haystack, i + j) != str_byte(needle, j) { ok = false; };
+            j = j + 1;
+        }
+        if ok { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ce_is_not_found(message: Str) -> bool {
+    let lower: Str = ce_lower(message);
+    return ce_contains(lower, ce_lit("integrationnotfound")) || ce_contains(lower, ce_lit("integration not found"));
+}
+
+fn ce_poll_out(exec: CeExec, state: CeState, keep: bool) -> CePollOut {
+    return CePollOut { exec: exec, state: state, keep: keep };
+}
+
+fn ce_poll_out_from(out: CeOut, keep: bool) -> CePollOut {
+    let state: CeState = out.state;
+    let exec: CeExec = out.exec;
+    return CePollOut { exec: exec, state: state, keep: keep };
+}
+
+fn ce_poll_closed(exec: CeExec, state: CeState, pending: CePending) -> CePollOut {
+    exec = ce_cancel(exec, pending);
+    exec.pending = None;
+    return ce_poll_out(exec, state, false);
+}
+
+fn ce_poll_pending(exec: CeExec, state: CeState, pending: CePending) -> CePollOut {
+    if ce_view_is_none(&state.view) {
+        return ce_poll_closed(exec, state, pending);
+    };
+    if pending.mode_code {
+        return ce_poll_out(exec, state, true);
+    };
+    if pending.command {
+        return ce_poll_command(exec, state, pending);
+    };
+    return ce_poll_oauth(exec, state, pending);
+}
+
+fn ce_poll(exec: CeExec, state: CeState) -> CePollOut {
+    match exec.pending {
+        None => { return ce_poll_out(exec, state, false); },
+        Some(pending) => { return ce_poll_pending(exec, state, pending); }
+    };
+}
+
+fn ce_poll_cmd_pending(state: CeState, call: CeCmdStatusCall) -> CePollOut {
+    let output: Str = match call.output {
+        Some(o) => { o },
+        None => { ce_lit("") }
+    };
+    let exec: CeExec = call.exec;
+    return ce_poll_out(exec, ce_set_connect_command_output(state, output, ce_waiting_command()), true);
+}
+
+fn ce_poll_cmd_settled(state: CeState, pending: CePending, call: CeCmdStatusCall) -> CePollOut {
+    let kind: i64 = call.kind;
+    let message: Str = call.message;
+    let exec: CeExec = call.exec;
+    if kind == 1 {
+        return ce_poll_out_from(ce_connected(exec, state, pending.integration_id), false);
+    };
+    if kind == 2 {
+        return ce_poll_out_from(ce_fail_close(exec, state, message), false);
+    };
+    return ce_poll_out_from(ce_fail_close(exec, state, ce_authentication_expired()), false);
+}
+
+fn ce_poll_cmd_error(state: CeState, pending: CePending, call: CeCmdStatusCall) -> CePollOut {
+    let message: Str = call.message;
+    let exec: CeExec = call.exec;
+    if ce_is_not_found(message) && exec.env.now_ms < pending.expires_ms {
+        return ce_poll_out(exec, state, true);
+    };
+    exec = ce_cancel(exec, pending);
+    return ce_poll_out_from(ce_fail_close(exec, state, message), false);
+}
+
+fn ce_poll_command_apply(state: CeState, pending: CePending, call: CeCmdStatusCall) -> CePollOut {
+    if call.kind == 0 {
+        return ce_poll_cmd_pending(state, call);
+    };
+    if call.kind <= 3 {
+        return ce_poll_cmd_settled(state, pending, call);
+    };
+    return ce_poll_cmd_error(state, pending, call);
+}
+
+fn ce_poll_command(exec: CeExec, state: CeState, pending: CePending) -> CePollOut {
+    let call: CeCmdStatusCall = ce_client_command_status(exec, pending.integration_id, pending.attempt_id);
+    return ce_poll_command_apply(state, pending, call);
+}
+
+fn ce_poll_oauth_settled(state: CeState, pending: CePending, call: CeOauthStatusCall) -> CePollOut {
+    let kind: i64 = call.kind;
+    let message: Str = call.message;
+    let exec: CeExec = call.exec;
+    if kind == 1 {
+        return ce_poll_out_from(ce_connected(exec, state, pending.integration_id), false);
+    };
+    if kind == 2 {
+        return ce_poll_out_from(ce_fail_close(exec, state, message), false);
+    };
+    return ce_poll_out_from(ce_fail_close(exec, state, ce_authorization_expired()), false);
+}
+
+fn ce_poll_oauth_error(state: CeState, pending: CePending, call: CeOauthStatusCall) -> CePollOut {
+    let message: Str = call.message;
+    let exec: CeExec = call.exec;
+    if ce_is_not_found(message) && exec.env.now_ms < pending.expires_ms {
+        return ce_poll_out(exec, state, true);
+    };
+    exec = ce_cancel(exec, pending);
+    return ce_poll_out_from(ce_fail_close(exec, state, message), false);
+}
+
+fn ce_poll_oauth_apply(state: CeState, pending: CePending, call: CeOauthStatusCall) -> CePollOut {
+    if call.kind == 0 {
+        let exec: CeExec = call.exec;
+        return ce_poll_out(exec, state, true);
+    };
+    if call.kind <= 3 {
+        return ce_poll_oauth_settled(state, pending, call);
+    };
+    return ce_poll_oauth_error(state, pending, call);
+}
+
+fn ce_poll_oauth(exec: CeExec, state: CeState, pending: CePending) -> CePollOut {
+    let call: CeOauthStatusCall = ce_client_oauth_status(exec, pending.integration_id, pending.attempt_id);
+    return ce_poll_oauth_apply(state, pending, call);
+}
