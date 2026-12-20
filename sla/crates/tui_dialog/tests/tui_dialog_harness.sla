@@ -1,0 +1,1931 @@
+// Differential harness for the tui_dialog crate. Mirrors
+// tui_dialog_oracle.ml line for line: same builders, same
+// sections, same canonical forms.
+@import "../src/tui_dialog.sla"
+
+fn esc_hex_digit(v: i64) -> u8 {
+    if v < 10 { return (48 + v) as u8; };
+    return (87 + v) as u8;
+}
+
+fn esc(s: Str) -> Str {
+    let outv: Vec<u8> = Vec::new();
+    let digits: Str = td_i64s(td_len(s));
+    let di: i64 = 0;
+    while di < td_len(digits) {
+        outv.push(td_byte(digits, di) as u8);
+        di = di + 1;
+    }
+    outv.push(58);
+    let i: i64 = 0;
+    while i < td_len(s) {
+        let b: i64 = td_byte(s, i);
+        if b == 92 {
+            outv.push(92);
+            outv.push(92);
+        } else if b >= 32 && b <= 126 {
+            outv.push(b as u8);
+        } else {
+            outv.push(92);
+            outv.push(120);
+            outv.push(esc_hex_digit(b / 16));
+            outv.push(esc_hex_digit(b % 16));
+        };
+        i = i + 1;
+    }
+    return str_from_vec(outv);
+}
+
+fn b01(b: bool) -> Str {
+    if b { return td_lit("1"); };
+    return td_lit("0");
+}
+
+fn opt_esc(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { esc(s) },
+        None => { td_lit("-") }
+    };
+}
+
+fn color_canon(c: TtColor) -> Str {
+    let out: Str = td_i64s(c.r);
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, td_i64s(c.g));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, td_i64s(c.b));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, td_i64s(c.a));
+    return out;
+}
+
+fn opt_color(o: Option<TtColor>) -> Str {
+    return match o {
+        Some(c) => { color_canon(c) },
+        None => { td_lit("-") }
+    };
+}
+
+fn strs_canon(ss: &Vec<Str>) -> Str {
+    let out: Str = td_lit("[");
+    let i: i64 = 0;
+    while i < len(ss) {
+        if i > 0 { out = str_cat(out, td_lit(",")); };
+        out = str_cat(out, esc(ss[i]));
+        i = i + 1;
+    }
+    return str_cat(out, td_lit("]"));
+}
+
+fn item_canon(it: &TdItem) -> Str {
+    let out: Str = td_lit("(");
+    out = str_cat(out, esc(it.value));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, esc(it.title));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, opt_esc(it.description));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, opt_esc(it.search_description));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, opt_esc(it.footer));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, opt_esc(it.search_footer));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, opt_esc(it.category));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, esc(it.search_text));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, b01(it.current));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, b01(it.disabled));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, b01(it.suggested));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, b01(it.footer_danger));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, b01(it.footer_selected_only));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, strs_canon(&it.details));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, opt_esc(it.detail));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, opt_esc(it.gutter));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, b01(it.footer_warning));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, opt_color(it.row_bg));
+    out = str_cat(out, td_lit(","));
+    out = str_cat(out, opt_color(it.row_fg));
+    return str_cat(out, td_lit(")"));
+}
+
+fn items_canon(items: &Vec<TdItem>) -> Str {
+    let out: Str = td_lit("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, td_lit(",")); };
+        out = str_cat(out, item_canon(&items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, td_lit("]"));
+}
+
+fn values_canon(items: &Vec<TdItem>) -> Str {
+    let out: Str = td_lit("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, td_lit(",")); };
+        out = str_cat(out, esc(items[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, td_lit("]"));
+}
+
+fn kind_canon(k: TdKind) -> Str {
+    return match k {
+        TdKind::Commands => { td_lit("Commands") },
+        TdKind::Model => { td_lit("Model") },
+        TdKind::Agent => { td_lit("Agent") },
+        TdKind::Sessions => { td_lit("Sessions") }
+    };
+}
+
+fn size_canon(s: TdSize) -> Str {
+    return match s {
+        TdSize::Medium => { td_lit("Medium") },
+        TdSize::Large => { td_lit("Large") },
+        TdSize::Xlarge => { td_lit("Xlarge") }
+    };
+}
+
+fn pairs_canon(ps: &Vec<TdStrPair>) -> Str {
+    let out: Str = td_lit("[");
+    let i: i64 = 0;
+    while i < len(ps) {
+        if i > 0 { out = str_cat(out, td_lit(",")); };
+        out = str_cat(out, td_lit("("));
+        out = str_cat(out, esc(ps[i].a));
+        out = str_cat(out, td_lit(","));
+        out = str_cat(out, esc(ps[i].b));
+        out = str_cat(out, td_lit(")"));
+        i = i + 1;
+    }
+    return str_cat(out, td_lit("]"));
+}
+
+fn cat2(a: Str, b: Str) -> Str { return str_cat(a, b); }
+
+fn state_canon(st: &TdState) -> Str {
+    let out: Str = cat2(td_lit("kind="), kind_canon(st.kind));
+    out = cat2(out, cat2(td_lit(" title="), esc(st.title)));
+    out = cat2(out, cat2(td_lit(" ph="), esc(st.title_placeholder)));
+    out = cat2(out, cat2(td_lit(" options="), items_canon(&st.options)));
+    out = cat2(out, cat2(td_lit(" filter="), esc(st.filter)));
+    out = cat2(out, cat2(td_lit(" selected="), td_i64s(st.selected)));
+    out = cat2(out, cat2(td_lit(" current="), opt_esc(st.current)));
+    out = cat2(out, cat2(td_lit(" flat="), b01(st.flat)));
+    out = cat2(out, cat2(td_lit(" thr="), td_i64s(st.filter_threshold_bits)));
+    out = cat2(out, cat2(td_lit(" size="), size_canon(st.size)));
+    out = cat2(out, cat2(td_lit(" fa="), pairs_canon(&st.footer_actions)));
+    out = cat2(out, cat2(td_lit(" fsec="), td_i64s(st.footer_secondary)));
+    out = cat2(out, cat2(td_lit(" nav="), b01(st.navigated)));
+    out = cat2(out, cat2(td_lit(" soff="), td_i64s(st.scroll_offset)));
+    out = cat2(out, cat2(td_lit(" srev="), b01(st.scroll_reveal)));
+    out = cat2(out, cat2(td_lit(" desc="), opt_esc(st.description)));
+    out = cat2(out, cat2(td_lit(" sit="), b01(st.search_in_title)));
+    out = cat2(out, cat2(td_lit(" rf="), b01(st.render_filter)));
+    out = cat2(out, cat2(td_lit(" ev="), opt_esc(st.empty_view)));
+    out = cat2(out, cat2(td_lit(" nmv="), opt_esc(st.no_match_view)));
+    out = cat2(out, cat2(td_lit(" ee="), b01(st.empty_error)));
+    out = cat2(out, cat2(td_lit(" skip="), b01(st.skip_filter)));
+    out = cat2(out, cat2(td_lit(" buttons="), strs_canon(&st.buttons)));
+    out = cat2(out, cat2(td_lit(" ftext="), opt_esc(st.footer_text)));
+    out = cat2(out, cat2(td_lit(" hide="), b01(st.hide_list)));
+    out = cat2(out, cat2(td_lit(" centered="), b01(st.centered)));
+    out = cat2(out, cat2(td_lit(" fit="), b01(st.fit)));
+    out = cat2(out, cat2(td_lit(" nd="), b01(st.new_designs)));
+    out = cat2(out, cat2(td_lit(" color="), b01(st.color_enabled)));
+    return out;
+}
+
+fn state_short(st: &TdState) -> Str {
+    let out: Str = cat2(td_lit("sel="), td_i64s(st.selected));
+    out = cat2(out, cat2(td_lit(" filter="), esc(st.filter)));
+    out = cat2(out, cat2(td_lit(" nav="), b01(st.navigated)));
+    out = cat2(out, cat2(td_lit(" soff="), td_i64s(st.scroll_offset)));
+    out = cat2(out, cat2(td_lit(" srev="), b01(st.scroll_reveal)));
+    let vis: Vec<TdItem> = td_visible_options(st);
+    out = cat2(out, cat2(td_lit(" vis="), values_canon(&vis)));
+    return out;
+}
+
+fn action_canon(a: TdAction) -> Str {
+    return match a {
+        TdAction::Continue => { td_lit("Continue") },
+        TdAction::Close => { td_lit("Close") },
+        TdAction::Select(v) => { cat2(cat2(td_lit("Select("), esc(v)), td_lit(")")) }
+    };
+}
+
+fn mouse_action_canon(a: TdMouseAction) -> Str {
+    return match a {
+        TdMouseAction::MContinue => { td_lit("MContinue") },
+        TdMouseAction::MClose => { td_lit("MClose") },
+        TdMouseAction::MSelect(v) => { cat2(cat2(td_lit("MSelect("), esc(v)), td_lit(")")) },
+        TdMouseAction::MFooter(i) => { cat2(cat2(td_lit("MFooter("), td_i64s(i)), td_lit(")")) }
+    };
+}
+
+fn layout_canon(l: &TdLayout) -> Str {
+    let out: Str = cat2(td_lit("bx="), td_i64s(l.box_x));
+    out = cat2(out, cat2(td_lit(" by="), td_i64s(l.box_y)));
+    out = cat2(out, cat2(td_lit(" bw="), td_i64s(l.box_width)));
+    out = cat2(out, cat2(td_lit(" hy="), td_i64s(l.header_y)));
+    out = cat2(out, cat2(td_lit(" hh="), td_i64s(l.header_height)));
+    out = cat2(out, cat2(td_lit(" ly="), td_i64s(l.list_y)));
+    out = cat2(out, cat2(td_lit(" lh="), td_i64s(l.list_height)));
+    out = cat2(out, cat2(td_lit(" soff="), td_i64s(l.scroll_offset)));
+    out = cat2(out, td_lit(" dy="));
+    if l.has_detail_y { out = cat2(out, td_i64s(l.detail_y)); } else { out = cat2(out, td_lit("-")); };
+    out = cat2(out, cat2(td_lit(" dh="), td_i64s(l.detail_height)));
+    out = cat2(out, td_lit(" fy="));
+    if l.has_footer_y { out = cat2(out, td_i64s(l.footer_y)); } else { out = cat2(out, td_lit("-")); };
+    out = cat2(out, cat2(td_lit(" bh="), td_i64s(l.box_height)));
+    out = cat2(out, cat2(td_lit(" tight="), b01(l.tight)));
+    return out;
+}
+
+fn log_canon(host: &TdHost) -> Str { return strs_canon(&host.log); }
+
+
+// ---- shared builders ----
+
+fn items_a_part1(v: Vec<TdItem>) -> Vec<TdItem> {
+    let it1: TdItem = td_item_new(td_lit("apple"), td_lit("Apple"));
+    it1.category = Some(td_lit("Fruit"));
+    it1.description = Some(td_lit("red fruit"));
+    it1.footer = Some(td_lit("f1"));
+    it1.search_text = td_lit("apple orchard");
+    v.push(it1);
+    let it2: TdItem = td_item_new(td_lit("banana"), td_lit("Banana"));
+    it2.category = Some(td_lit("Fruit"));
+    it2.search_description = Some(td_lit("yellow"));
+    it2.suggested = true;
+    v.push(it2);
+    let it3: TdItem = td_item_new(td_lit("carrot"), td_lit("Carrot"));
+    it3.category = Some(td_lit("Veg"));
+    it3.disabled = true;
+    v.push(it3);
+    return v;
+}
+
+fn items_a_part2(v: Vec<TdItem>) -> Vec<TdItem> {
+    let it4: TdItem = td_item_new(td_lit("cabbage"), td_lit("Cabbage"));
+    it4.category = Some(td_lit("Veg"));
+    it4.details.push(td_lit("line one"));
+    it4.details.push(td_lit("line two"));
+    it4.detail = Some(td_lit("Carrot detail text here"));
+    v.push(it4);
+    let it5: TdItem = td_item_new(td_lit("date"), td_lit("Date"));
+    it5.current = true;
+    v.push(it5);
+    let it6: TdItem = td_item_new(td_lit("elderberry"), td_lit("Elderberry"));
+    it6.category = Some(td_lit("Fruit"));
+    it6.footer = Some(td_lit("*"));
+    it6.search_footer = Some(td_lit("star"));
+    v.push(it6);
+    return v;
+}
+
+fn items_a_part3(v: Vec<TdItem>) -> Vec<TdItem> {
+    let it7: TdItem = td_item_new(td_lit("fig"), td_lit("Fig"));
+    it7.footer_danger = true;
+    it7.footer = Some(td_lit("limit!"));
+    v.push(it7);
+    let it8: TdItem = td_item_new(td_lit("grape"), td_lit("Grape"));
+    it8.footer_selected_only = true;
+    it8.footer = Some(td_lit("selonly"));
+    v.push(it8);
+    let it9: TdItem = td_item_new(td_lit("honeydew"), td_lit("Honeydew"));
+    it9.gutter = Some(td_lit("✓"));
+    v.push(it9);
+    return v;
+}
+
+fn items_a() -> Vec<TdItem> {
+    let v: Vec<TdItem> = items_a_part1(Vec::new());
+    let v2: Vec<TdItem> = items_a_part2(v);
+    return items_a_part3(v2);
+}
+
+fn mk_model(provider_id: Str, provider_name: Str, model_id: Str, name: Str, favorite: bool, free: bool, detail_text: Option<Str>, recent_rank: Option<i64>, favorite_rank: Option<i64>) -> TdModelEntry {
+    return TdModelEntry {
+        provider_id: provider_id,
+        provider_name: provider_name,
+        model_id: model_id,
+        name: name,
+        favorite: favorite,
+        free: free,
+        detail_text: detail_text,
+        recent_rank: recent_rank,
+        favorite_rank: favorite_rank,
+    };
+}
+
+fn models_a() -> Vec<TdModelEntry> {
+    let v: Vec<TdModelEntry> = Vec::new();
+    v.push(mk_model(td_lit("opencode"), td_lit("OpenCode"), td_lit("big-pickle"), td_lit("Big Pickle"), false, true, Some(td_lit("Free flagship")), None, None));
+    v.push(mk_model(td_lit("opencode"), td_lit("OpenCode"), td_lit("gpt-x"), td_lit("GPT X"), true, false, None, Some(2), Some(1)));
+    v.push(mk_model(td_lit("opencode-go"), td_lit("Go"), td_lit("go-1"), td_lit("Go One"), false, false, None, Some(0), None));
+    v.push(mk_model(td_lit("anthropic"), td_lit("Anthropic"), td_lit("claude-a"), td_lit("Claude A"), true, false, Some(td_lit("200k ctx")), None, Some(0)));
+    v.push(mk_model(td_lit("anthropic"), td_lit("Anthropic"), td_lit("claude-b"), td_lit("Claude B"), false, false, None, Some(1), None));
+    v.push(mk_model(td_lit("opencode"), td_lit("OpenCode"), td_lit("deepseek-v4.1-flash-free"), td_lit("DeepSeek Flash"), false, true, None, Some(3), None));
+    v.push(mk_model(td_lit("zeta"), td_lit("Zeta"), td_lit("z-1"), td_lit("Zeta One"), false, true, None, None, None));
+    return v;
+}
+
+fn mk_session(id: Str, title: Str, directory: Str, project_id: Str, parent_id: Option<Str>, archived: bool, updated_ms: i64) -> TdSessionEntry {
+    let s: TdSessionEntry = td_make_session_entry(id, title);
+    s.directory = directory;
+    s.project_id = project_id;
+    s.parent_id = parent_id;
+    s.archived = archived;
+    s.updated_ms = updated_ms;
+    return s;
+}
+
+fn sessions_a() -> Vec<TdSessionEntry> {
+    let v: Vec<TdSessionEntry> = Vec::new();
+    v.push(mk_session(td_lit("ses_aaa"), td_lit("Alpha session"), td_lit("/work/alpha"), td_lit("p1"), None, false, 1700000000000));
+    v.push(mk_session(td_lit("ses_bbb"), td_lit("Beta session"), td_lit("/work/beta"), td_lit("p2"), None, false, 1700003600000));
+    v.push(mk_session(td_lit("ses_ccc"), td_lit("Child session"), td_lit("/work/alpha"), td_lit("p1"), Some(td_lit("ses_aaa")), false, 1700007200000));
+    v.push(mk_session(td_lit("ses_ddd"), td_lit("Archived session"), td_lit("/work/alpha"), td_lit("p1"), None, true, 1700010800000));
+    v.push(mk_session(td_lit("ses_eee"), td_lit("alpha older"), td_lit("/other"), td_lit("p9"), None, false, 1699900000000));
+    return v;
+}
+
+fn ses_id_26() -> Str {
+    let out: Str = td_lit("ses_");
+    let i: i64 = 0;
+    while i < 26 { out = str_cat(out, td_lit("a")); i = i + 1; }
+    return out;
+}
+
+fn state_a() -> TdState {
+    return td_create(TdKind::Agent, td_lit("Pick"), td_lit("Search"), items_a(), None);
+}
+
+fn empty_state() -> TdState {
+    return td_create(TdKind::Agent, td_lit("T"), td_lit("P"), Vec::new(), None);
+}
+
+// ---- sections ----
+
+fn sec_widths() {
+    println("SEC widths");
+    let out: Str = td_lit("W ");
+    out = cat2(out, td_i64s(td_dialog_width(TdSize::Medium)));
+    out = cat2(out, td_lit(" "));
+    out = cat2(out, td_i64s(td_dialog_width(TdSize::Large)));
+    out = cat2(out, td_lit(" "));
+    out = cat2(out, td_i64s(td_dialog_width(TdSize::Xlarge)));
+    out = cat2(out, td_lit(" "));
+    out = cat2(out, td_i64s(td_dialog_inset()));
+    out = cat2(out, td_lit(" "));
+    out = cat2(out, td_i64s(td_dialog_list_inset()));
+    str_println(out);
+}
+
+fn sec_items() {
+    println("SEC items");
+    let def: TdItem = td_item_new(td_lit("v"), td_lit("T"));
+    str_println(cat2(td_lit("DEF "), item_canon(&def)));
+    let full: TdItem = td_item_new(td_lit("v"), td_lit("T"));
+    full.description = Some(td_lit("d"));
+    full.search_description = Some(td_lit("sd"));
+    full.footer = Some(td_lit("f"));
+    full.search_footer = Some(td_lit("sf"));
+    full.category = Some(td_lit("c"));
+    full.search_text = td_lit("st");
+    full.current = true;
+    full.disabled = true;
+    full.suggested = true;
+    full.footer_danger = true;
+    full.footer_selected_only = true;
+    full.details.push(td_lit("x"));
+    full.details.push(td_lit("y"));
+    full.detail = Some(td_lit("det"));
+    full.gutter = Some(td_lit("g"));
+    full.footer_warning = true;
+    full.row_bg = Some(TtColor { r: 1, g: 2, b: 3, a: 4 });
+    full.row_fg = Some(TtColor { r: 5, g: 6, b: 7, a: 8 });
+    str_println(cat2(td_lit("FULL "), item_canon(&full)));
+    sec_items_part2();
+}
+
+fn sec_items_part2() {
+    let items: Vec<TdItem> = items_a();
+    let go1: Vec<TdItem> = td_group_order(&items);
+    str_println(cat2(td_lit("GROUP "), values_canon(&go1)));
+    let none_items: Vec<TdItem> = Vec::new();
+    let go0: Vec<TdItem> = td_group_order(&none_items);
+    str_println(cat2(td_lit("GROUP0 "), values_canon(&go0)));
+    sec_items_part3();
+}
+
+fn dup_item(value: Str, title: Str, cat: Option<Str>) -> TdItem {
+    let it: TdItem = td_item_new(value, title);
+    it.category = cat;
+    return it;
+}
+
+fn dup_part1(v: Vec<TdItem>) -> Vec<TdItem> {
+    v.push(dup_item(td_lit("1"), td_lit("one"), Some(td_lit("B"))));
+    v.push(dup_item(td_lit("2"), td_lit("two"), Some(td_lit("A"))));
+    v.push(dup_item(td_lit("3"), td_lit("three"), Some(td_lit("B"))));
+    return v;
+}
+
+fn dup_part2(v: Vec<TdItem>) -> Vec<TdItem> {
+    v.push(td_item_new(td_lit("4"), td_lit("four")));
+    v.push(dup_item(td_lit("5"), td_lit("five"), Some(td_lit("A"))));
+    return v;
+}
+
+fn sec_items_part3() {
+    let dup: Vec<TdItem> = dup_part2(dup_part1(Vec::new()));
+    let god: Vec<TdItem> = td_group_order(&dup);
+    str_println(cat2(td_lit("GROUPD "), values_canon(&god)));
+}
+
+fn show_create(label: Str, st: &TdState) {
+    str_println(cat2(cat2(td_lit("CREATE "), label), cat2(td_lit(" "), state_canon(st))));
+}
+
+fn sec_create() {
+    println("SEC create");
+    show_create_v(td_lit("none"), state_a());
+    show_create_v(td_lit("cur"), td_create(TdKind::Agent, td_lit("Pick"), td_lit("Search"), items_a(), Some(td_lit("cabbage"))));
+    show_create_v(td_lit("cur-disabled"), td_create(TdKind::Agent, td_lit("Pick"), td_lit("Search"), items_a(), Some(td_lit("carrot"))));
+    show_create_v(td_lit("cur-missing"), td_create(TdKind::Agent, td_lit("Pick"), td_lit("Search"), items_a(), Some(td_lit("nope"))));
+    let full: TdState = td_create(TdKind::Sessions, td_lit("T"), td_lit("P"), items_a(), None);
+    full.flat = true;
+    full.filter_threshold_bits = td_fb(0.5);
+    full.size = TdSize::Xlarge;
+    full.footer_actions.push(TdStrPair { a: td_lit("go"), b: td_lit("ctrl+g") });
+    full.footer_actions.push(TdStrPair { a: td_lit("stop"), b: td_lit("") });
+    full.footer_secondary = 1;
+    full.description = Some(td_lit("desc here"));
+    full.search_in_title = true;
+    full.render_filter = false;
+    full.empty_view = Some(td_lit("nothing"));
+    full.no_match_view = Some(td_lit("nope"));
+    full.empty_error = true;
+    full.skip_filter = true;
+    full.buttons.push(td_lit("OK"));
+    full.buttons.push(td_lit("Cancel"));
+    full.footer_text = Some(td_lit("foot"));
+    full.hide_list = true;
+    full.centered = true;
+    full.fit = true;
+    full.new_designs = false;
+    full.color_enabled = false;
+    show_create(td_lit("full"), &full);
+}
+
+fn fs_line(n: Str, h: Str) {
+    let r: TdOptScore = td_fuzzy_score(n, h);
+    let rs: Str = td_lit("-");
+    if r.has { rs = td_i64s(r.score_bits); };
+    str_println(cat2(cat2(td_lit("FS "), esc(n)), cat2(cat2(td_lit(" "), esc(h)), cat2(td_lit(" "), rs))));
+}
+
+fn sec_fuzzy() {
+    println("SEC fuzzy");
+    fs_line(td_lit("alp"), td_lit("Apple"));
+    fs_line(td_lit(""), td_lit("Apple"));
+    fs_line(td_lit("alp"), td_lit(""));
+    fs_line(td_lit("a b"), td_lit("Alpha Beta"));
+    fs_line(td_lit("xyz"), td_lit("Apple"));
+    fs_line(td_lit("cafe"), td_lit("Café"));
+    fs_line(td_lit("CAFÉ"), td_lit("cafe"));
+    fs_line(td_lit("ses"), td_lit("Sessions"));
+    fs_line(td_lit("mdl"), td_lit("model.list"));
+    fs_line(td_lit("a"), td_lit("banana"));
+    fs_line(td_lit("ban"), td_lit("Banana"));
+    fs_line(td_lit("e"), td_lit("Elderberry"));
+    fs_line(td_lit("oo"), td_lit("foobar"));
+    fs_line(td_lit("fb"), td_lit("FooBar"));
+    fs_line(td_lit("  sp  "), td_lit("space"));
+    fs_line(td_lit("two words"), td_lit("two other words"));
+    fs_line(td_lit("İ"), td_lit("istanbul"));
+    fs_line(td_lit("strasse"), td_lit("Straße"));
+    fs_line(td_lit("Ω"), td_lit("ωμέγα"));
+}
+
+fn show_create_v(label: Str, st: TdState) { show_create(label, &st); }
+
+fn show_vis_v(label: Str, st: TdState) { show_vis(label, &st); }
+
+fn show_pal_v(label: Str, st: TdState) { show_pal(label, &st); }
+
+fn show_model_v(label: Str, st: TdState) { show_model(label, &st); }
+
+fn show_sessopt_v(label: Str, host: &TdHost, items: Vec<TdItem>) { show_sessopt(label, host, &items); }
+
+fn show_sessdlg_v(label: Str, host: &TdHost, st: TdState) { show_sessdlg(label, host, &st); }
+
+fn step_all_keys_v(slabel: Str, st: TdState) { step_all_keys(slabel, &st); }
+
+fn entries_line_v(label: Str, st: TdState) { entries_line(label, &st); }
+
+fn layout_line_v(label: Str, w: i64, h: i64, st: TdState) { layout_line(label, w, h, &st); }
+
+fn mouse_state_v(slabel: Str, st: TdState) { mouse_state(slabel, &st); }
+
+fn render_show_v(label: Str, has_color: bool, color: bool, w: i64, h: i64, st: TdState) { render_show(label, has_color, color, w, h, &st); }
+
+fn show_vis(label: Str, st: &TdState) {
+    let sel: Str = td_lit("-");
+    match td_selected_option(st) {
+        Some(it) => { sel = esc(it.value); },
+        None => {}
+    }
+    let out: Str = cat2(td_lit("VIS "), label);
+    let vis2: Vec<TdItem> = td_visible_options(st);
+    out = cat2(out, cat2(td_lit(" "), values_canon(&vis2)));
+    out = cat2(out, cat2(td_lit(" SEL "), sel));
+    out = cat2(out, cat2(td_lit(" EMPTY "), esc(td_empty_message(st))));
+    str_println(out);
+}
+
+fn vis_case(base: &TdState, label: Str, filter: Str) {
+    let st: TdState = td_state_clone(base);
+    st.filter = filter;
+    show_vis(label, &st);
+}
+
+fn sec_visible() {
+    println("SEC visible");
+    let base: TdState = state_a();
+    show_vis(td_lit("agent-empty"), &base);
+    vis_case(&base, td_lit("agent-alp"), td_lit("alp"));
+    vis_case(&base, td_lit("agent-a"), td_lit("a"));
+    vis_case(&base, td_lit("agent-zzz"), td_lit("zzz"));
+    vis_case(&base, td_lit("agent-spaces"), td_lit("red fruit"));
+    sec_visible_part2(&base);
+}
+
+fn sec_visible_part2(base: &TdState) {
+    let s5: TdState = td_state_clone(base);
+    s5.filter = td_lit("a");
+    s5.flat = true;
+    show_vis(td_lit("agent-flat"), &s5);
+    let s6: TdState = td_state_clone(base);
+    s6.filter = td_lit("a");
+    s6.filter_threshold_bits = td_fb(0.9);
+    show_vis(td_lit("agent-thr"), &s6);
+    let s7: TdState = td_state_clone(base);
+    s7.filter = td_lit("alp");
+    s7.skip_filter = true;
+    show_vis(td_lit("agent-skip"), &s7);
+    let s8: TdState = td_state_clone(base);
+    s8.filter = td_lit("alp");
+    s8.render_filter = false;
+    show_vis(td_lit("agent-norender"), &s8);
+    sec_visible_part3(base);
+}
+
+fn sec_visible_part3(base: &TdState) {
+    let s9: TdState = td_state_clone(base);
+    s9.selected = 99;
+    show_vis(td_lit("agent-sel-oob"), &s9);
+    let s10: TdState = td_state_clone(base);
+    s10.selected = -3;
+    show_vis(td_lit("agent-sel-neg"), &s10);
+    show_vis_v(td_lit("empty-list"), empty_state());
+    let s11: TdState = empty_state();
+    s11.filter = td_lit("x");
+    show_vis(td_lit("empty-list-filter"), &s11);
+    sec_visible_cmd();
+}
+
+fn vis_cmd_item(v: Vec<TdItem>, value: Str, title: Str, cat: Str, sugg: bool) -> Vec<TdItem> {
+    let it: TdItem = td_item_new(value, title);
+    it.category = Some(cat);
+    it.suggested = sugg;
+    v.push(it);
+    return v;
+}
+
+fn sec_visible_cmd() {
+    let ci0: Vec<TdItem> = Vec::new();
+    let ci1: Vec<TdItem> = vis_cmd_item(ci0, td_lit("session.list"), td_lit("Switch"), td_lit("Session"), true);
+    let ci2: Vec<TdItem> = vis_cmd_item(ci1, td_lit("model.list"), td_lit("Model"), td_lit("Agent"), true);
+    let ci3: Vec<TdItem> = vis_cmd_item(ci2, td_lit("setting:theme"), td_lit("Theme setting"), td_lit("System"), false);
+    let ci4: Vec<TdItem> = vis_cmd_item(ci3, td_lit("session:ses_x"), td_lit("A session"), td_lit("Session"), false);
+    sec_visible_cmd2(ci4);
+}
+
+fn sec_visible_cmd2(cmd_items: Vec<TdItem>) {
+    let cmd_items: Vec<TdItem> = vis_cmd_item(cmd_items, td_lit("opencode.settings"), td_lit("Settings"), td_lit("System"), true);
+    let ci6: Vec<TdItem> = vis_cmd_item(cmd_items, td_lit("help.show"), td_lit("Help"), td_lit("Help"), false);
+    let c7: TdItem = td_item_new(td_lit("zzz.custom"), td_lit("Custom"));
+    c7.suggested = true;
+    ci6.push(c7);
+    let cmds: TdState = td_create(TdKind::Commands, td_lit("Commands"), td_lit("Search"), ci6, None);
+    show_vis(td_lit("cmd-empty"), &cmds);
+    vis_case(&cmds, td_lit("cmd-filter"), td_lit("set"));
+    let cf2: TdState = td_state_clone(&cmds);
+    cf2.filter = td_lit("s");
+    cf2.flat = true;
+    show_vis(td_lit("cmd-filter-flat"), &cf2);
+    sec_visible_model();
+}
+
+fn vis_model_item(v: Vec<TdItem>, value: Str, title: Str, sd: Str, foot: Option<Str>) -> Vec<TdItem> {
+    let it: TdItem = td_item_new(value, title);
+    it.search_description = Some(sd);
+    it.footer = foot;
+    v.push(it);
+    return v;
+}
+
+fn sec_visible_model() {
+    let mi0: Vec<TdItem> = Vec::new();
+    let mi1: Vec<TdItem> = vis_model_item(mi0, td_lit("a/claude"), td_lit("Claude"), td_lit("Anthropic"), Some(td_lit("*")));
+    let mi2: Vec<TdItem> = vis_model_item(mi1, td_lit("o/gpt"), td_lit("GPT"), td_lit("OpenAI"), None);
+    let mi3: Vec<TdItem> = vis_model_item(mi2, td_lit("a/claude2"), td_lit("Claude Two"), td_lit("Anthropic"), None);
+    let model_st: TdState = td_create(TdKind::Model, td_lit("Select model"), td_lit("Search"), mi3, None);
+    vis_case(&model_st, td_lit("model-cl"), td_lit("cl"));
+    vis_case(&model_st, td_lit("model-anth"), td_lit("anthropic"));
+    let free_st: TdState = td_state_clone(&model_st);
+    free_st.title = td_lit("Free models");
+    vis_case(&free_st, td_lit("model-free-anth"), td_lit("anthropic"));
+    vis_case(&free_st, td_lit("model-free-cl"), td_lit("cl"));
+}
+
+fn sec_commands() {
+    println("SEC commands");
+    let cmds: Vec<TdCommand> = td_default_commands();
+    str_println(cat2(td_lit("NCMD "), td_i64s(len(cmds))));
+    let i: i64 = 0;
+    while i < len(cmds) {
+        let c: TdCommand = cmds[i];
+        let out: Str = cat2(td_lit("CMD "), esc(c.id));
+        out = cat2(out, cat2(td_lit(" "), esc(c.title)));
+        out = cat2(out, cat2(td_lit(" "), esc(c.group)));
+        out = cat2(out, cat2(td_lit(" "), opt_esc(c.description)));
+        out = cat2(out, cat2(td_lit(" "), esc(c.shortcut)));
+        out = cat2(out, cat2(td_lit(" "), b01(c.suggested)));
+        out = cat2(out, cat2(td_lit(" "), b01(c.palette)));
+        out = cat2(out, cat2(td_lit(" "), b01(c.enabled)));
+        out = cat2(out, cat2(td_lit(" "), b01(c.bind_disabled)));
+        out = cat2(out, cat2(td_lit(" "), esc(c.layer_mode)));
+        out = cat2(out, cat2(td_lit(" "), td_i64s(c.layer_priority)));
+        out = cat2(out, cat2(td_lit(" "), b01(c.layer_enabled)));
+        out = cat2(out, cat2(td_lit(" "), b01(c.layer_target_active)));
+        out = cat2(out, cat2(td_lit(" "), b01(c.key_only)));
+        str_println(out);
+        i = i + 1;
+    }
+    let soc: Vec<Str> = td_session_only_commands();
+    str_println(cat2(td_lit("SESSONLY "), strs_canon(&soc)));
+    let custom: TdCommand = td_make_command(Some(td_lit("d")), td_lit("x.y"), td_lit("XY"), td_lit("G"), td_lit("ctrl+z"), true, false);
+    custom.enabled = false;
+    custom.bind_disabled = true;
+    custom.layer_mode = td_lit("modal");
+    custom.layer_priority = 3;
+    custom.layer_enabled = false;
+    custom.layer_target_active = false;
+    custom.key_only = true;
+    let out: Str = cat2(td_lit("CUSTOM "), esc(custom.id));
+    out = cat2(out, cat2(td_lit(" "), b01(custom.enabled)));
+    out = cat2(out, cat2(td_lit(" "), esc(custom.layer_mode)));
+    out = cat2(out, cat2(td_lit(" "), b01(custom.key_only)));
+    out = cat2(out, cat2(td_lit(" "), td_i64s(custom.layer_priority)));
+    out = cat2(out, cat2(td_lit(" "), b01(custom.layer_target_active)));
+    str_println(out);
+}
+
+fn parse_line(t: Str) {
+    str_println(cat2(cat2(td_lit("PARSE "), esc(t)), cat2(td_lit(" "), opt_esc(td_parse_session_id(t)))));
+}
+
+fn repeat_str(ch: Str, n: i64) -> Str {
+    let out: Str = td_lit("");
+    let i: i64 = 0;
+    while i < n { out = str_cat(out, ch); i = i + 1; }
+    return out;
+}
+
+fn sec_parse() {
+    println("SEC parse");
+    let sid: Str = ses_id_26();
+    parse_line(str_cat(td_lit("@session:"), sid));
+    parse_line(str_cat(str_cat(td_lit("  @session:"), sid), td_lit("  ")));
+    parse_line(td_lit("@session:ses_short"));
+    parse_line(str_cat(td_lit("@session:ses_"), repeat_str(td_lit("a"), 25)));
+    parse_line(str_cat(td_lit("@session:ses_"), repeat_str(td_lit("a"), 27)));
+    parse_line(str_cat(str_cat(td_lit("@session:ses_"), repeat_str(td_lit("a"), 25)), td_lit("!")));
+    parse_line(sid);
+    parse_line(td_lit("ses_short"));
+    parse_line(str_cat(td_lit("ses_"), repeat_str(td_lit("b"), 30)));
+    parse_line(td_lit("ses_has space in it xxxxx"));
+    parse_line(str_cat(str_cat(td_lit("  "), sid), td_lit(" ")));
+    parse_line(td_lit(""));
+    parse_line(td_lit("x"));
+    parse_line(str_cat(td_lit("ses_"), repeat_str(td_lit("c"), 17)));
+    parse_line(str_cat(td_lit("ses_"), repeat_str(td_lit("c"), 16)));
+    parse_line(str_cat(td_lit("@session:xyz_"), repeat_str(td_lit("a"), 26)));
+    let sessions: Vec<TdSessionEntry> = sessions_a();
+    psid_line(td_lit("exact-local"), &sessions, td_lit("ses_aaa"));
+    psid_line(td_lit("mention"), &sessions, str_cat(td_lit("@session:"), sid));
+    psid_line(td_lit("raw"), &sessions, sid);
+    psid_line(td_lit("none"), &sessions, td_lit("hello"));
+    psid_line(td_lit("empty"), &sessions, td_lit(""));
+    psid_line(td_lit("trim-local"), &sessions, td_lit("  ses_bbb "));
+    tc_line(td_lit("ascii"), 3, td_lit("abcdef"));
+    tc_line(td_lit("exact"), 3, td_lit("abc"));
+    tc_line(td_lit("cjk"), 3, td_lit("你好世界"));
+    tc_line(td_lit("cjk2"), 4, td_lit("你好世界"));
+    tc_line(td_lit("emoji"), 3, td_lit("a😀b"));
+    tc_line(td_lit("zero"), 0, td_lit("abc"));
+    tc_line(td_lit("comb"), 2, td_lit("ééé"));
+}
+
+fn psid_line(label: Str, sessions: &Vec<TdSessionEntry>, filter: Str) {
+    str_println(cat2(cat2(td_lit("PSID "), label), cat2(td_lit(" "), opt_esc(td_palette_session_id(sessions, filter)))));
+}
+
+fn tc_line(label: Str, limit: i64, text: Str) {
+    str_println(cat2(cat2(td_lit("TC "), label), cat2(td_lit(" "), esc(td_truncate_chars(limit, text)))));
+}
+
+fn palette_args() -> TdPaletteArgs {
+    return TdPaletteArgs {
+        has_theme: false,
+        theme: td_default_theme_view(),
+        has_color: false,
+        color_enabled: true,
+        commands: td_default_commands(),
+        home: false,
+        has_sessions: false,
+        connected: false,
+        has_variants: false,
+        settings: Vec::new(),
+        sessions: Vec::new(),
+        projects: Vec::new(),
+        filter: td_lit(""),
+        remote_session: None,
+        searching: false,
+    };
+}
+
+fn show_pal(label: Str, st: &TdState) {
+    str_println(cat2(cat2(td_lit("PAL "), label), cat2(td_lit(" "), state_canon(st))));
+    let vis: Vec<TdItem> = td_visible_options(st);
+    str_println(cat2(cat2(td_lit("PALVIS "), label), cat2(td_lit(" "), values_canon(&vis))));
+}
+
+fn sec_palette() {
+    println("SEC palette");
+    let a_def: TdPaletteArgs = palette_args();
+    show_pal_v(td_lit("default"), td_command_palette(&a_def));
+    let a_home: TdPaletteArgs = palette_args();
+    a_home.home = true;
+    show_pal_v(td_lit("home"), td_command_palette(&a_home));
+    let a_rich: TdPaletteArgs = palette_args();
+    a_rich.has_sessions = true;
+    a_rich.connected = true;
+    a_rich.has_variants = true;
+    a_rich.filter = td_lit("mod");
+    show_pal_v(td_lit("rich"), td_command_palette(&a_rich));
+    sec_palette_part2();
+}
+
+fn sec_palette_part2() {
+    let a_se: TdPaletteArgs = palette_args();
+    a_se.sessions = sessions_a();
+    a_se.filter = td_lit("ses_aaa");
+    show_pal_v(td_lit("session-exact"), td_command_palette(&a_se));
+    let a_sm: TdPaletteArgs = palette_args();
+    a_sm.sessions = sessions_a();
+    a_sm.projects.push(TdProject { id: td_lit("p1"), name: Some(td_lit("Alpha Proj")), canonical: Some(td_lit("/work/alpha")) });
+    a_sm.filter = str_cat(td_lit("@session:"), ses_id_26());
+    a_sm.searching = true;
+    show_pal_v(td_lit("session-mention"), td_command_palette(&a_sm));
+    let remote: TdSessionEntry = mk_session(ses_id_26(), td_lit("Remote One"), td_lit("/r/dir"), td_lit("p9"), None, true, 0);
+    let a_sr: TdPaletteArgs = palette_args();
+    a_sr.sessions = sessions_a();
+    a_sr.projects.push(TdProject { id: td_lit("p9"), name: Some(td_lit("Remote Proj")), canonical: Some(td_lit("/r/other")) });
+    a_sr.filter = ses_id_26();
+    a_sr.remote_session = Some(remote);
+    show_pal_v(td_lit("session-remote"), td_command_palette(&a_sr));
+    let a_ss: TdPaletteArgs = palette_args();
+    a_ss.sessions = sessions_a();
+    a_ss.filter = ses_id_26();
+    a_ss.searching = true;
+    show_pal_v(td_lit("session-searching"), td_command_palette(&a_ss));
+    let settings: Vec<TdPaletteSetting> = Vec::new();
+    let st1: TdPaletteSetting = TdPaletteSetting { setting_id: td_lit("theme"), setting_title: td_lit("Theme"), setting_category: td_lit("Appearance"), setting_keywords: Vec::new() };
+    st1.setting_keywords.push(td_lit("color"));
+    st1.setting_keywords.push(td_lit("dark"));
+    settings.push(st1);
+    settings.push(TdPaletteSetting { setting_id: td_lit("editor.tab"), setting_title: td_lit("Tab size"), setting_category: td_lit("Editor"), setting_keywords: Vec::new() });
+    let a_set: TdPaletteArgs = palette_args();
+    a_set.settings = settings;
+    a_set.filter = td_lit("dark");
+    show_pal_v(td_lit("settings"), td_command_palette(&a_set));
+    let a_set2: TdPaletteArgs = palette_args();
+    a_set2.settings = settings;
+    show_pal_v(td_lit("settings-empty"), td_command_palette(&a_set2));
+    let a_cc: TdPaletteArgs = palette_args();
+    let cc_cmds: Vec<TdCommand> = Vec::new();
+    cc_cmds.push(td_make_command(None, td_lit("command.palette.show"), td_lit("Palette"), td_lit("System"), td_lit(""), false, true));
+    cc_cmds.push(td_make_command(None, td_lit("my.cmd"), td_lit("My Cmd"), td_lit("Mine"), td_lit("ctrl+q"), true, true));
+    cc_cmds.push(td_make_command(None, td_lit("hidden.cmd"), td_lit("Hidden"), td_lit("Mine"), td_lit(""), false, false));
+    a_cc.commands = cc_cmds;
+    show_pal_v(td_lit("custom-cmds"), td_command_palette(&a_cc));
+}
+
+fn model_args() -> TdModelArgs {
+    return TdModelArgs {
+        has_theme: false,
+        theme: td_default_theme_view(),
+        has_color: false,
+        color_enabled: true,
+        current: None,
+        connected: true,
+        integration_id: None,
+        integration_name: None,
+        discovering: false,
+        models: models_a(),
+    };
+}
+
+fn show_model(label: Str, st: &TdState) {
+    str_println(cat2(cat2(td_lit("MODEL "), label), cat2(td_lit(" "), state_canon(st))));
+    let vis: Vec<TdItem> = td_visible_options(st);
+    str_println(cat2(cat2(td_lit("MODELVIS "), label), cat2(td_lit(" "), values_canon(&vis))));
+}
+
+fn sec_model() {
+    println("SEC model");
+    let a_free: TdModelArgs = model_args();
+    a_free.connected = false;
+    show_model_v(td_lit("free"), td_model_dialog(&a_free));
+    let a_fc: TdModelArgs = model_args();
+    a_fc.connected = false;
+    a_fc.current = Some(td_lit("opencode/gpt-x"));
+    show_model_v(td_lit("free-cur"), td_model_dialog(&a_fc));
+    let a_conn: TdModelArgs = model_args();
+    show_model_v(td_lit("connected"), td_model_dialog(&a_conn));
+    let a_conn2: TdModelArgs = model_args();
+    let conn: TdState = td_model_dialog(&a_conn2);
+    conn.filter = td_lit("claude");
+    show_model(td_lit("connected-filter"), &conn);
+    let a_cc: TdModelArgs = model_args();
+    a_cc.current = Some(td_lit("anthropic/claude-a"));
+    show_model_v(td_lit("connected-cur"), td_model_dialog(&a_cc));
+    let a_int: TdModelArgs = model_args();
+    a_int.integration_id = Some(td_lit("anthropic"));
+    a_int.integration_name = Some(td_lit("Anthropic Models"));
+    show_model_v(td_lit("integration"), td_model_dialog(&a_int));
+    let a_int2: TdModelArgs = model_args();
+    a_int2.integration_id = Some(td_lit("x"));
+    a_int2.integration_name = Some(td_lit(""));
+    show_model_v(td_lit("integration-empty-name"), td_model_dialog(&a_int2));
+    let a_disc: TdModelArgs = model_args();
+    a_disc.discovering = true;
+    a_disc.models = Vec::new();
+    show_model_v(td_lit("discovering"), td_model_dialog(&a_disc));
+    let a_nci: TdModelArgs = model_args();
+    a_nci.connected = false;
+    a_nci.integration_id = Some(td_lit("z"));
+    show_model_v(td_lit("notconn-integration"), td_model_dialog(&a_nci));
+    let agents: Vec<TdAgentArg> = Vec::new();
+    agents.push(TdAgentArg { id: td_lit("build"), description: Some(td_lit("Build agent")) });
+    agents.push(TdAgentArg { id: td_lit("plan"), description: None });
+    agents.push(TdAgentArg { id: td_lit("explore"), description: Some(td_lit("Explore")) });
+    show_model_v(td_lit("agent"), td_agent_dialog(false, td_default_theme_view(), false, true, Some(td_lit("build")), &agents));
+}
+
+fn sec_dates() {
+    println("SEC dates");
+    let mss: Vec<i64> = Vec::new();
+    mss.push(0);
+    mss.push(86400000);
+    mss.push(-86400000);
+    mss.push(1700000000000);
+    mss.push(951782400000);
+    mss.push(4102444800000);
+    mss.push(-2208988800000);
+    mss.push(86399000);
+    mss.push(1709164800000);
+    let offsets: Vec<i64> = Vec::new();
+    offsets.push(0);
+    offsets.push(28800);
+    offsets.push(-18000);
+    offsets.push(3600);
+    offsets.push(-3600);
+    let oi: i64 = 0;
+    while oi < len(offsets) {
+        let offset: i64 = offsets[oi];
+        let host: TdHost = td_host_new(1700000000000, 1700000000.0, offset);
+        let mi: i64 = 0;
+        while mi < len(mss) {
+            let ms: i64 = mss[mi];
+            let out: Str = cat2(td_lit("DATE "), td_i64s(offset));
+            out = cat2(out, cat2(td_lit(" "), td_i64s(ms)));
+            out = cat2(out, cat2(td_lit(" "), esc(td_session_date_category(&host, 1700000000000, ms))));
+            out = cat2(out, cat2(td_lit(" "), esc(td_locale_datetime(&host, ms as f64))));
+            str_println(out);
+            mi = mi + 1;
+        }
+        str_println(cat2(cat2(td_lit("DATELOG "), td_i64s(offset)), cat2(td_lit(" "), log_canon(&host))));
+        oi = oi + 1;
+    }
+    contains_line(td_lit("basic"), td_lit("Alpha Session"), td_lit("alpha"));
+    contains_line(td_lit("empty-needle"), td_lit("abc"), td_lit(""));
+    contains_line(td_lit("miss"), td_lit("abc"), td_lit("d"));
+    contains_line(td_lit("longer"), td_lit("ab"), td_lit("abc"));
+    contains_line(td_lit("exact"), td_lit("abc"), td_lit("abc"));
+    let sessions: Vec<TdSessionEntry> = sessions_a();
+    let s0: TdSessionEntry = sessions[0];
+    match_line(td_lit("empty"), td_lit(""), &s0);
+    match_line(td_lit("title"), td_lit("alpha"), &s0);
+    match_line(td_lit("id"), td_lit("SES_AA"), &s0);
+    match_line(td_lit("miss"), td_lit("zzz"), &s0);
+    match_line(td_lit("trim"), td_lit("  alpha  "), &s0);
+}
+
+fn contains_line(label: Str, h: Str, n: Str) {
+    str_println(cat2(cat2(td_lit("CONTAINS "), label), cat2(td_lit(" "), b01(td_session_contains(h, n)))));
+}
+
+fn match_line(label: Str, q: Str, s: &TdSessionEntry) {
+    str_println(cat2(cat2(td_lit("MATCH "), label), cat2(td_lit(" "), b01(td_session_matches(q, s)))));
+}
+
+fn sess_opts_args() -> TdSessionOptionsArgs {
+    return TdSessionOptionsArgs {
+        has_theme: false,
+        theme: td_default_theme_view(),
+        has_now: false,
+        now_ms: 0,
+        all_projects: false,
+        tabs_enabled: true,
+        pinned: Vec::new(),
+        to_delete: None,
+        directory: td_lit("/work/alpha"),
+        project_id: td_lit("p1"),
+        filter: td_lit(""),
+    };
+}
+
+fn sess_host() -> TdHost { return td_host_new(1700000000000, 1700000000.0, 0); }
+
+fn show_sessopt(label: Str, host: &TdHost, items: &Vec<TdItem>) {
+    str_println(cat2(cat2(td_lit("SESSOPT "), label), cat2(cat2(td_lit(" "), items_canon(items)), cat2(td_lit(" LOG "), log_canon(host)))));
+}
+
+fn many_sessions() -> Vec<TdSessionEntry> {
+    let v: Vec<TdSessionEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < 55 {
+        let id: Str = cat2(td_lit("ses_m"), td_pad_zero(i, 2));
+        let title: Str = cat2(td_lit("S"), td_pad_zero(i, 2));
+        v.push(mk_session(id, title, td_lit("/d"), td_lit("p"), None, false, 1700000000000 + i * 1000));
+        i = i + 1;
+    }
+    return v;
+}
+
+fn sec_sessions() {
+    println("SEC sessions");
+    let sessions: Vec<TdSessionEntry> = sessions_a();
+    let h1: TdHost = sess_host();
+    let a_basic: TdSessionOptionsArgs = sess_opts_args();
+    show_sessopt_v(td_lit("basic"), &h1, td_session_options(&h1, &a_basic, &sessions));
+    let a_all: TdSessionOptionsArgs = sess_opts_args();
+    a_all.all_projects = true;
+    let h2: TdHost = sess_host();
+    show_sessopt_v(td_lit("all"), &h2, td_session_options(&h2, &a_all, &sessions));
+    let a_f: TdSessionOptionsArgs = sess_opts_args();
+    a_f.filter = td_lit("alpha");
+    let h3: TdHost = sess_host();
+    show_sessopt_v(td_lit("filter"), &h3, td_session_options(&h3, &a_f, &sessions));
+    let a_ec: TdSessionOptionsArgs = sess_opts_args();
+    a_ec.filter = td_lit("ses_ccc");
+    let h4: TdHost = sess_host();
+    show_sessopt_v(td_lit("exact-child"), &h4, td_session_options(&h4, &a_ec, &sessions));
+    let a_ea: TdSessionOptionsArgs = sess_opts_args();
+    a_ea.filter = td_lit("ses_ddd");
+    let h5: TdHost = sess_host();
+    show_sessopt_v(td_lit("exact-archived"), &h5, td_session_options(&h5, &a_ea, &sessions));
+    let a_pins: TdSessionOptionsArgs = sess_opts_args();
+    a_pins.tabs_enabled = false;
+    a_pins.pinned.push(td_lit("ses_bbb"));
+    a_pins.pinned.push(td_lit("ses_aaa"));
+    a_pins.pinned.push(td_lit("ses_missing"));
+    a_pins.pinned.push(td_lit("ses_ccc"));
+    let h6: TdHost = sess_host();
+    show_sessopt_v(td_lit("pins"), &h6, td_session_options(&h6, &a_pins, &sessions));
+    let a_pf: TdSessionOptionsArgs = sess_opts_args();
+    a_pf.tabs_enabled = false;
+    a_pf.pinned.push(td_lit("ses_bbb"));
+    a_pf.pinned.push(td_lit("ses_aaa"));
+    a_pf.filter = td_lit("beta");
+    let h7: TdHost = sess_host();
+    show_sessopt_v(td_lit("pins-filter"), &h7, td_session_options(&h7, &a_pf, &sessions));
+    let a_del: TdSessionOptionsArgs = sess_opts_args();
+    a_del.has_theme = true;
+    a_del.theme = td_default_theme_view();
+    a_del.to_delete = Some(td_lit("ses_aaa"));
+    let h8: TdHost = sess_host();
+    show_sessopt_v(td_lit("delete"), &h8, td_session_options(&h8, &a_del, &sessions));
+    let a_del2: TdSessionOptionsArgs = sess_opts_args();
+    a_del2.to_delete = Some(td_lit("ses_aaa"));
+    let h9: TdHost = sess_host();
+    show_sessopt_v(td_lit("delete-notheme"), &h9, td_session_options(&h9, &a_del2, &sessions));
+    let many: Vec<TdSessionEntry> = many_sessions();
+    let a_lim: TdSessionOptionsArgs = sess_opts_args();
+    a_lim.directory = td_lit("/d");
+    a_lim.project_id = td_lit("p");
+    let h10: TdHost = sess_host();
+    show_sessopt_v(td_lit("limit55"), &h10, td_session_options(&h10, &a_lim, &many));
+    let a_lime: TdSessionOptionsArgs = sess_opts_args();
+    a_lime.directory = td_lit("/d");
+    a_lime.project_id = td_lit("p");
+    a_lime.filter = td_lit("ses_m00");
+    let h11: TdHost = sess_host();
+    show_sessopt_v(td_lit("limit55-exact"), &h11, td_session_options(&h11, &a_lime, &many));
+    let a_p11: TdSessionOptionsArgs = sess_opts_args();
+    a_p11.directory = td_lit("/d");
+    a_p11.project_id = td_lit("p");
+    a_p11.tabs_enabled = false;
+    let pi: i64 = 0;
+    while pi < 11 {
+        a_p11.pinned.push(cat2(td_lit("ses_m"), td_pad_zero(pi, 2)));
+        pi = pi + 1;
+    }
+    let h12: TdHost = sess_host();
+    show_sessopt_v(td_lit("pins11"), &h12, td_session_options(&h12, &a_p11, &many));
+    sess_dlg_cases(&sessions);
+}
+
+fn sess_dlg_args() -> TdSessionDialogArgs {
+    return TdSessionDialogArgs {
+        has_theme: false,
+        theme: td_default_theme_view(),
+        has_color: false,
+        color_enabled: true,
+        current: None,
+        all_projects: false,
+        tabs_enabled: true,
+        pinned: Vec::new(),
+        to_delete: None,
+        filter: td_lit(""),
+        selected: 0,
+        navigated: false,
+        search_state: 0,
+        directory: td_lit("/work/alpha"),
+        project_id: td_lit("p1"),
+        project_name: None,
+        has_now: false,
+        now_ms: 0,
+    };
+}
+
+fn show_sessdlg(label: Str, host: &TdHost, st: &TdState) {
+    str_println(cat2(cat2(td_lit("SESSDLG "), label), cat2(cat2(td_lit(" "), state_canon(st)), cat2(td_lit(" LOG "), log_canon(host)))));
+}
+
+fn sess_dlg_cases(sessions: &Vec<TdSessionEntry>) {
+    let h1: TdHost = sess_host();
+    let a_idle: TdSessionDialogArgs = sess_dlg_args();
+    show_sessdlg_v(td_lit("idle"), &h1, td_session_dialog(&h1, &a_idle, sessions));
+    let a2: TdSessionDialogArgs = sess_dlg_args();
+    a2.filter = td_lit("beta");
+    let h2: TdHost = sess_host();
+    show_sessdlg_v(td_lit("idle-q"), &h2, td_session_dialog(&h2, &a2, sessions));
+    let a3: TdSessionDialogArgs = sess_dlg_args();
+    a3.search_state = 1;
+    let h3: TdHost = sess_host();
+    show_sessdlg_v(td_lit("loading"), &h3, td_session_dialog(&h3, &a3, sessions));
+    let a4: TdSessionDialogArgs = sess_dlg_args();
+    a4.search_state = 2;
+    a4.filter = td_lit("x");
+    let h4: TdHost = sess_host();
+    show_sessdlg_v(td_lit("searching"), &h4, td_session_dialog(&h4, &a4, sessions));
+    let a5: TdSessionDialogArgs = sess_dlg_args();
+    a5.search_state = 3;
+    let h5: TdHost = sess_host();
+    show_sessdlg_v(td_lit("error"), &h5, td_session_dialog(&h5, &a5, sessions));
+    let a6: TdSessionDialogArgs = sess_dlg_args();
+    a6.search_state = 3;
+    a6.filter = td_lit("x");
+    let h6: TdHost = sess_host();
+    show_sessdlg_v(td_lit("error-q"), &h6, td_session_dialog(&h6, &a6, sessions));
+    let a7: TdSessionDialogArgs = sess_dlg_args();
+    a7.project_name = Some(td_lit("Alpha"));
+    a7.selected = 99;
+    a7.navigated = true;
+    a7.current = Some(td_lit("ses_bbb"));
+    let h7: TdHost = sess_host();
+    show_sessdlg_v(td_lit("named"), &h7, td_session_dialog(&h7, &a7, sessions));
+    let a8: TdSessionDialogArgs = sess_dlg_args();
+    a8.all_projects = true;
+    a8.project_name = Some(td_lit("Alpha"));
+    let h8: TdHost = sess_host();
+    show_sessdlg_v(td_lit("allproj"), &h8, td_session_dialog(&h8, &a8, sessions));
+    let a9: TdSessionDialogArgs = sess_dlg_args();
+    a9.tabs_enabled = false;
+    a9.pinned.push(td_lit("ses_bbb"));
+    let h9: TdHost = sess_host();
+    show_sessdlg_v(td_lit("notabs"), &h9, td_session_dialog(&h9, &a9, sessions));
+}
+
+fn strip_line(v: Str) {
+    str_println(cat2(cat2(td_lit("STRIP "), esc(v)), cat2(td_lit(" "), esc(td_strip_suggested(v)))));
+}
+
+fn move_line(base: &TdState, d: i64) {
+    let mv: TdState = td_move(base, d);
+    str_println(cat2(cat2(td_lit("MOVE "), td_i64s(d)), cat2(td_lit(" "), state_short(&mv))));
+}
+
+fn drop_line(s: Str) {
+    str_println(cat2(cat2(td_lit("DROP "), esc(s)), cat2(td_lit(" "), esc(td_drop_last_char(s)))));
+}
+
+fn step_line(slabel: Str, st: &TdState, klabel: Str, key: TdKey) {
+    let r: TdStepResult = td_step(st, key);
+    str_println(cat2(cat2(cat2(td_lit("STEP "), slabel), cat2(td_lit(" "), klabel)), cat2(cat2(td_lit(" "), action_canon(r.action)), cat2(td_lit(" "), state_short(&r.state)))));
+}
+
+fn step_all_keys(slabel: Str, st: &TdState) {
+    step_line(slabel, st, td_lit("esc"), TdKey::Escape);
+    step_line(slabel, st, td_lit("ctrlc"), TdKey::CtrlC);
+    step_line(slabel, st, td_lit("up"), TdKey::Up);
+    step_line(slabel, st, td_lit("down"), TdKey::Down);
+    step_line(slabel, st, td_lit("ctrlp"), TdKey::CtrlP);
+    step_line(slabel, st, td_lit("ctrln"), TdKey::CtrlN);
+    step_line(slabel, st, td_lit("pgup"), TdKey::PageUp);
+    step_line(slabel, st, td_lit("pgdn"), TdKey::PageDown);
+    step_line(slabel, st, td_lit("home"), TdKey::Home);
+    step_line(slabel, st, td_lit("end"), TdKey::End);
+    step_line(slabel, st, td_lit("enter"), TdKey::Enter);
+    step_line(slabel, st, td_lit("bs"), TdKey::Backspace);
+    step_line(slabel, st, td_lit("char-a"), TdKey::Char(td_lit("a")));
+    step_line(slabel, st, td_lit("char-é"), TdKey::Char(td_lit("é")));
+    step_line(slabel, st, td_lit("left"), TdKey::Left);
+    step_line(slabel, st, td_lit("right"), TdKey::Right);
+    step_line(slabel, st, td_lit("ctrlr"), TdKey::CtrlR);
+    step_line(slabel, st, td_lit("ctrld"), TdKey::CtrlD);
+    step_line(slabel, st, td_lit("tab"), TdKey::Tab);
+    step_line(slabel, st, td_lit("other"), TdKey::Other);
+    step_line(slabel, st, td_lit("char-multi"), TdKey::Char(td_lit("xy")));
+}
+
+fn sec_keys() {
+    println("SEC keys");
+    strip_line(td_lit("suggested:model.list"));
+    strip_line(td_lit("model.list"));
+    strip_line(td_lit("suggested:"));
+    strip_line(td_lit("suggested:x"));
+    strip_line(td_lit("suggeste"));
+    strip_line(td_lit(""));
+    let base: TdState = state_a();
+    move_line(&base, 1);
+    move_line(&base, -1);
+    move_line(&base, 10);
+    move_line(&base, -10);
+    move_line(&base, 3);
+    move_line(&base, -3);
+    move_line(&base, 100);
+    let sel5: TdState = td_state_clone(&base);
+    sel5.selected = 5;
+    let ms1: TdState = td_move(&sel5, 1);
+    str_println(cat2(td_lit("MOVESEL "), state_short(&ms1)));
+    let ms2: TdState = td_move(&sel5, 10);
+    str_println(cat2(td_lit("MOVESEL2 "), state_short(&ms2)));
+    let es0: TdState = empty_state();
+    let moved0: TdState = td_move(&es0, 1);
+    str_println(cat2(td_lit("MOVEEMPTY "), state_short(&moved0)));
+    drop_line(td_lit(""));
+    drop_line(td_lit("a"));
+    drop_line(td_lit("ab"));
+    drop_line(td_lit("é"));
+    drop_line(td_lit("áb"));
+    drop_line(td_lit("👨‍👩‍👧"));
+    drop_line(td_lit("🇺🇸"));
+    drop_line(td_lit("🇺🇸🇨🇦"));
+    drop_line(td_lit("x👍🏽"));
+    drop_line(td_lit("\r\n"));
+    drop_line(td_lit("a\r\n"));
+    drop_line(td_lit("क्‍ष"));
+    step_all_keys(td_lit("base"), &base);
+    let st_filter: TdState = td_state_clone(&base);
+    st_filter.filter = td_lit("alp");
+    step_all_keys(td_lit("filter"), &st_filter);
+    let st_norender: TdState = td_state_clone(&base);
+    st_norender.render_filter = false;
+    st_norender.filter = td_lit("a");
+    step_all_keys(td_lit("norender"), &st_norender);
+    step_all_keys_v(td_lit("empty"), empty_state());
+    let st_sel2: TdState = td_state_clone(&base);
+    st_sel2.selected = 2;
+    step_all_keys(td_lit("sel2"), &st_sel2);
+}
+
+fn bound_line(blabel: Str, bindings: &Vec<KbBinding>, base: &TdState, klabel: Str, ks: Option<Str>, key: TdKey) {
+    let r: TdStepResult = td_step_bound(bindings, ks, base, key);
+    str_println(cat2(cat2(cat2(td_lit("BOUND "), blabel), cat2(td_lit(" "), klabel)), cat2(cat2(td_lit(" "), action_canon(r.action)), cat2(td_lit(" "), state_short(&r.state)))));
+}
+
+fn bound_cases(blabel: Str, bindings: &Vec<KbBinding>, base: &TdState) {
+    bound_line(blabel, bindings, base, td_lit("up"), Some(td_lit("up")), TdKey::Other);
+    bound_line(blabel, bindings, base, td_lit("ctrlp"), Some(td_lit("ctrl+p")), TdKey::Other);
+    bound_line(blabel, bindings, base, td_lit("down"), Some(td_lit("down")), TdKey::Other);
+    bound_line(blabel, bindings, base, td_lit("ctrln"), Some(td_lit("ctrl+n")), TdKey::Other);
+    bound_line(blabel, bindings, base, td_lit("pgup"), Some(td_lit("pageup")), TdKey::Other);
+    bound_line(blabel, bindings, base, td_lit("pgdn"), Some(td_lit("pagedown")), TdKey::Other);
+    bound_line(blabel, bindings, base, td_lit("home"), Some(td_lit("home")), TdKey::Other);
+    bound_line(blabel, bindings, base, td_lit("end"), Some(td_lit("end")), TdKey::Other);
+    bound_line(blabel, bindings, base, td_lit("return"), Some(td_lit("return")), TdKey::Other);
+    bound_line(blabel, bindings, base, td_lit("enter-alias"), Some(td_lit("enter")), TdKey::Other);
+    bound_line(blabel, bindings, base, td_lit("escape"), Some(td_lit("escape")), TdKey::Escape);
+    bound_line(blabel, bindings, base, td_lit("ctrlk"), Some(td_lit("ctrl+k")), TdKey::Other);
+    bound_line(blabel, bindings, base, td_lit("n"), Some(td_lit("n")), TdKey::Char(td_lit("n")));
+    bound_line(blabel, bindings, base, td_lit("none"), None, TdKey::Up);
+    bound_line(blabel, bindings, base, td_lit("none-char"), None, TdKey::Char(td_lit("z")));
+    bound_line(blabel, bindings, base, td_lit("UP-case"), Some(td_lit("UP")), TdKey::Other);
+}
+
+fn sec_bound() {
+    println("SEC bound");
+    let base: TdState = state_a();
+    let empty_cfg: JsonT = JsonT::JObject(Vec::new());
+    let defaults: Vec<KbBinding> = kb_resolve(&empty_cfg);
+    bound_cases(td_lit("defaults"), &defaults, &base);
+    sec_bound_custom(&base);
+}
+
+fn kb_field(v: Vec<JsonTField>, key: Str, value: JsonT) -> Vec<JsonTField> {
+    v.push(JsonTField { key: key, value: value });
+    return v;
+}
+
+fn sec_bound_custom(base: &TdState) {
+    let f0: Vec<JsonTField> = Vec::new();
+    let f1: Vec<JsonTField> = kb_field(f0, td_lit("dialog.select.prev"), JsonT::JString(td_lit("ctrl+k")));
+    let f2: Vec<JsonTField> = kb_field(f1, td_lit("dialog.select.submit"), JsonT::JString(td_lit("none")));
+    let f3: Vec<JsonTField> = kb_field(f2, td_lit("dialog.select.next"), JsonT::JString(td_lit("<leader>n")));
+    let f4: Vec<JsonTField> = kb_field(f3, td_lit("dialog.select.home"), JsonT::JBool(false));
+    let outer: Vec<JsonTField> = kb_field(Vec::new(), td_lit("keybinds"), JsonT::JObject(f4));
+    let custom_cfg: JsonT = JsonT::JObject(outer);
+    sec_bound_custom_run(base, &custom_cfg);
+}
+
+fn sec_bound_custom_run(base: &TdState, cfg: &JsonT) {
+    let custom: Vec<KbBinding> = kb_resolve(cfg);
+    bound_cases(td_lit("custom"), &custom, base);
+}
+
+fn leader_canon(l: TdLeader) -> Str {
+    return match l {
+        TdLeader::Idle => { td_lit("Idle") },
+        TdLeader::Pending(bits) => { cat2(cat2(td_lit("Pending("), td_i64s(bits)), td_lit(")")) }
+    };
+}
+
+fn gaction_canon(a: TdGlobalAction) -> Str {
+    return match a {
+        TdGlobalAction::OpenPalette => { td_lit("OpenPalette") },
+        TdGlobalAction::RunCommand(c) => { cat2(cat2(td_lit("Run("), esc(c)), td_lit(")")) },
+        TdGlobalAction::LeaderArmed => { td_lit("Armed") },
+        TdGlobalAction::Noop => { td_lit("Noop") }
+    };
+}
+
+fn global_line(host: &TdHost, label: Str, leader: TdLeader, key: TdKey) {
+    let r: TdGlobalResult = td_global_step(host, leader, key);
+    str_println(cat2(cat2(cat2(td_lit("GLOBAL "), label), cat2(td_lit(" "), leader_canon(r.leader))), cat2(td_lit(" "), gaction_canon(r.action))));
+}
+
+fn sec_global() {
+    println("SEC global");
+    let host: TdHost = td_host_new(0, 1000.5, 0);
+    global_line(&host, td_lit("ctrlp"), TdLeader::Idle, TdKey::CtrlP);
+    global_line(&host, td_lit("leader"), TdLeader::Idle, TdKey::Char(td_chr(24)));
+    global_line(&host, td_lit("idle-char"), TdLeader::Idle, TdKey::Char(td_lit("q")));
+    global_line(&host, td_lit("idle-up"), TdLeader::Idle, TdKey::Up);
+    let pending: TdLeader = TdLeader::Pending(td_fb(1002.5));
+    let letters: Vec<Str> = Vec::new();
+    letters.push(td_lit("q")); letters.push(td_lit("n")); letters.push(td_lit("l"));
+    letters.push(td_lit("m")); letters.push(td_lit("a")); letters.push(td_lit("b"));
+    letters.push(td_lit("s")); letters.push(td_lit("x")); letters.push(td_lit("g"));
+    letters.push(td_lit("c")); letters.push(td_lit("u")); letters.push(td_lit("r"));
+    letters.push(td_lit("e")); letters.push(td_lit("t")); letters.push(td_lit("f"));
+    letters.push(td_lit("y")); letters.push(td_lit("z")); letters.push(td_lit("Q"));
+    letters.push(td_lit(""));
+    let i: i64 = 0;
+    while i < len(letters) {
+        global_line(&host, cat2(td_lit("leader-"), letters[i]), pending, TdKey::Char(letters[i]));
+        i = i + 1;
+    }
+    global_line(&host, td_lit("pending-up"), pending, TdKey::Up);
+    global_line(&host, td_lit("pending-esc"), pending, TdKey::Escape);
+    global_line(&host, td_lit("pending-ctrlp"), pending, TdKey::CtrlP);
+    str_println(cat2(td_lit("GLOBALLOG "), log_canon(&host)));
+}
+
+fn grouped_line(label: Str, st: &TdState) {
+    let groups: Vec<TdGroup> = td_grouped(st);
+    let out: Str = td_lit("[");
+    let i: i64 = 0;
+    while i < len(groups) {
+        if i > 0 { out = str_cat(out, td_lit(",")); };
+        out = str_cat(out, td_lit("("));
+        out = str_cat(out, esc(groups[i].category));
+        out = str_cat(out, td_lit(","));
+        out = str_cat(out, values_canon(&groups[i].items));
+        out = str_cat(out, td_lit(")"));
+        i = i + 1;
+    }
+    out = str_cat(out, td_lit("]"));
+    str_println(cat2(cat2(td_lit("GROUPED "), label), cat2(td_lit(" "), out)));
+    str_println(cat2(cat2(td_lit("FLAT "), label), cat2(td_lit(" "), b01(td_flatten(st)))));
+    let vis: Vec<TdItem> = td_visible_options(st);
+    let j: i64 = 0;
+    while j < len(vis) {
+        let it: TdItem = vis[j];
+        let line: Str = cat2(td_lit("DESC "), label);
+        line = cat2(line, cat2(td_lit(" "), esc(it.value)));
+        line = cat2(line, cat2(td_lit(" "), opt_esc(td_option_description(st, &it))));
+        line = cat2(line, cat2(td_lit(" "), opt_esc(td_option_footer(st, &it))));
+        line = cat2(line, cat2(td_lit(" "), cat2(b01(td_footer_visible(true, &it)), b01(td_footer_visible(false, &it)))));
+        str_println(line);
+        j = j + 1;
+    }
+}
+
+fn entries_line(label: Str, st: &TdState) {
+    let entries: Vec<TdEntry> = td_entries(st);
+    let out: Str = td_lit("[");
+    let i: i64 = 0;
+    while i < len(entries) {
+        if i > 0 { out = str_cat(out, td_lit(",")); };
+        let e: TdEntry = entries[i];
+        if e.kind == 0 {
+            out = str_cat(out, td_lit("C("));
+            out = str_cat(out, esc(e.title));
+            out = str_cat(out, td_lit(","));
+            out = str_cat(out, b01(e.first));
+            out = str_cat(out, td_lit(","));
+            out = str_cat(out, td_i64s(td_entry_height(&e)));
+            out = str_cat(out, td_lit(")"));
+        } else if e.kind == 1 {
+            let vis: Vec<TdItem> = td_visible_options(st);
+            out = str_cat(out, td_lit("O("));
+            out = str_cat(out, td_i64s(e.index));
+            out = str_cat(out, td_lit(","));
+            out = str_cat(out, esc(vis[e.index].value));
+            out = str_cat(out, td_lit(")"));
+        } else {
+            out = str_cat(out, td_lit("D("));
+            out = str_cat(out, esc(e.detail));
+            out = str_cat(out, td_lit(")"));
+        };
+        i = i + 1;
+    }
+    out = str_cat(out, td_lit("]"));
+    str_println(cat2(cat2(td_lit("ENTRIES "), label), cat2(td_lit(" "), out)));
+}
+
+fn wrap_line(label: Str, w: i64, t: Str) {
+    str_println(cat2(cat2(td_lit("WRAP "), label), cat2(td_lit(" "), td_i64s(td_wrap_line_count(w, t)))));
+}
+
+fn hh_line(label: Str, w: i64, st: &TdState) {
+    let out: Str = cat2(td_lit("HH "), label);
+    out = cat2(out, cat2(td_lit(" sit="), b01(td_search_in_title(st))));
+    out = cat2(out, cat2(td_lit(" hh="), td_i64s(td_header_height(w, st))));
+    out = cat2(out, cat2(td_lit(" detail="), opt_esc(td_detail_text(st))));
+    out = cat2(out, cat2(td_lit(" hasdetail="), b01(td_has_detail(st))));
+    str_println(out);
+}
+
+fn sec_grouped() {
+    println("SEC grouped");
+    let base: TdState = state_a();
+    grouped_line(td_lit("base"), &base);
+    let gf: TdState = td_state_clone(&base);
+    gf.filter = td_lit("a");
+    grouped_line(td_lit("filter"), &gf);
+    let gff: TdState = td_state_clone(&base);
+    gff.filter = td_lit("a");
+    gff.flat = true;
+    grouped_line(td_lit("flat-filter"), &gff);
+    let gfe: TdState = td_state_clone(&base);
+    gfe.flat = true;
+    grouped_line(td_lit("flat-empty"), &gfe);
+    entries_line(td_lit("base"), &base);
+    entries_line(td_lit("flat-filter"), &gff);
+    entries_line_v(td_lit("empty"), empty_state());
+    wrap_line(td_lit("w0"), 0, td_lit("hello world"));
+    wrap_line(td_lit("w5"), 5, td_lit("hello world foo"));
+    wrap_line(td_lit("w10"), 10, td_lit("hello world foo"));
+    wrap_line(td_lit("nl"), 5, td_lit("ab cd\nef gh"));
+    wrap_line(td_lit("empty"), 5, td_lit(""));
+    wrap_line(td_lit("spaces"), 5, td_lit("a  b   c"));
+    wrap_line(td_lit("long"), 3, td_lit("abcdefghij kl"));
+    wrap_line(td_lit("cjk"), 4, td_lit("你好 世界 你好"));
+    hh_line(td_lit("base"), 80, &base);
+    let h_sit: TdState = td_state_clone(&base);
+    h_sit.search_in_title = true;
+    hh_line(td_lit("sit"), 80, &h_sit);
+    let h_snr: TdState = td_state_clone(&base);
+    h_snr.search_in_title = true;
+    h_snr.render_filter = false;
+    hh_line(td_lit("sit-norender"), 80, &h_snr);
+    let h_sl: TdState = td_state_clone(&base);
+    h_sl.search_in_title = true;
+    h_sl.new_designs = false;
+    hh_line(td_lit("sit-legacy"), 80, &h_sl);
+    let h_desc: TdState = td_state_clone(&base);
+    h_desc.description = Some(td_lit("a fairly long description text here"));
+    hh_line(td_lit("desc"), 80, &h_desc);
+    hh_line(td_lit("desc-narrow"), 30, &h_desc);
+    let h_dl: TdState = td_state_clone(&base);
+    h_dl.description = Some(td_lit("desc"));
+    h_dl.new_designs = false;
+    hh_line(td_lit("desc-legacy"), 80, &h_dl);
+    let h_nr: TdState = td_state_clone(&base);
+    h_nr.render_filter = false;
+    hh_line(td_lit("norender"), 80, &h_nr);
+    let h_ds: TdState = td_state_clone(&base);
+    h_ds.selected = 2;
+    hh_line(td_lit("detail-sel"), 80, &h_ds);
+    let h_dsl: TdState = td_state_clone(&base);
+    h_dsl.selected = 2;
+    h_dsl.new_designs = false;
+    hh_line(td_lit("detail-legacy"), 80, &h_dsl);
+}
+
+fn footer_actions_a() -> Vec<TdStrPair> {
+    let v: Vec<TdStrPair> = Vec::new();
+    v.push(TdStrPair { a: td_lit("connect"), b: td_lit("ctrl+a") });
+    v.push(TdStrPair { a: td_lit("favorite"), b: td_lit("ctrl+f") });
+    v.push(TdStrPair { a: td_lit("delete"), b: td_lit("ctrl+d") });
+    v.push(TdStrPair { a: td_lit("rename"), b: td_lit("ctrl+r") });
+    v.push(TdStrPair { a: td_lit("plain"), b: td_lit("") });
+    return v;
+}
+
+fn cells_line(label: Str, nd: bool, inset: i64, bw: i64, w: i64, sec: i64, acts: &Vec<TdStrPair>) {
+    let cells: Vec<TdCell> = td_footer_cells(nd, inset, bw, w, sec, acts);
+    let out: Str = td_lit("[");
+    let i: i64 = 0;
+    while i < len(cells) {
+        if i > 0 { out = str_cat(out, td_lit(",")); };
+        out = str_cat(out, td_lit("("));
+        out = str_cat(out, td_i64s(cells[i].index));
+        out = str_cat(out, td_lit(","));
+        out = str_cat(out, td_i64s(cells[i].row));
+        out = str_cat(out, td_lit(","));
+        out = str_cat(out, td_i64s(cells[i].x));
+        out = str_cat(out, td_lit(","));
+        out = str_cat(out, td_i64s(cells[i].w));
+        out = str_cat(out, td_lit(")"));
+        i = i + 1;
+    }
+    out = str_cat(out, td_lit("]"));
+    str_println(cat2(cat2(td_lit("CELLS "), label), cat2(cat2(td_lit(" "), out), cat2(td_lit(" ROWS "), td_i64s(td_footer_rows(nd, inset, bw, w, sec, acts))))));
+}
+
+fn sec_footer() {
+    println("SEC footer");
+    let actions: Vec<TdStrPair> = footer_actions_a();
+    cells_line(td_lit("new"), true, 1, 88, 120, 1, &actions);
+    cells_line(td_lit("legacy"), false, 1, 88, 120, 1, &actions);
+    cells_line(td_lit("narrow"), true, 1, 50, 50, 2, &actions);
+    cells_line(td_lit("narrow-legacy"), false, 1, 50, 50, 2, &actions);
+    cells_line(td_lit("sec0"), true, 1, 88, 120, 0, &actions);
+    cells_line(td_lit("sec-all"), true, 1, 88, 120, 5, &actions);
+    cells_line(td_lit("sec-over"), true, 1, 88, 120, 9, &actions);
+    cells_line(td_lit("inset0"), true, 0, 88, 120, 1, &actions);
+    let no_actions: Vec<TdStrPair> = Vec::new();
+    cells_line(td_lit("empty"), true, 1, 88, 120, 1, &no_actions);
+    let wrap_actions: Vec<TdStrPair> = Vec::new();
+    wrap_actions.push(TdStrPair { a: td_lit("alpha action"), b: td_lit("ctrl+a") });
+    wrap_actions.push(TdStrPair { a: td_lit("beta action"), b: td_lit("ctrl+b") });
+    wrap_actions.push(TdStrPair { a: td_lit("gamma"), b: td_lit("ctrl+g") });
+    wrap_actions.push(TdStrPair { a: td_lit("ok"), b: td_lit("return") });
+    cells_line(td_lit("wrap"), true, 1, 40, 80, 3, &wrap_actions);
+    cells_line(td_lit("wrap-legacy"), false, 1, 40, 80, 3, &wrap_actions);
+    let i: i64 = 0;
+    while i < len(actions) {
+        str_println(cat2(cat2(td_lit("FIW "), esc(actions[i].a)), cat2(td_lit(" "), td_i64s(td_footer_item_width(&actions[i])))));
+        i = i + 1;
+    }
+}
+
+fn layout_line(label: Str, w: i64, h: i64, st: &TdState) {
+    let lay: TdLayout = td_layout(w, h, st);
+    str_println(cat2(cat2(cat2(td_lit("LAYOUT "), label), cat2(cat2(td_lit(" "), td_i64s(w)), cat2(td_lit("x"), td_i64s(h)))), cat2(td_lit(" "), layout_canon(&lay))));
+}
+
+fn many_state() -> TdState {
+    let items: Vec<TdItem> = Vec::new();
+    let i: i64 = 0;
+    while i < 30 {
+        let it: TdItem = td_item_new(cat2(td_lit("v"), td_i64s(i)), cat2(td_lit("Item "), td_i64s(i)));
+        it.category = Some(cat2(td_lit("Cat"), td_i64s(i % 3)));
+        items.push(it);
+        i = i + 1;
+    }
+    return td_create(TdKind::Agent, td_lit("T"), td_lit("P"), items, None);
+}
+
+fn many_items() -> Vec<TdItem> {
+    let items: Vec<TdItem> = Vec::new();
+    let i: i64 = 0;
+    while i < 30 {
+        let it: TdItem = td_item_new(cat2(td_lit("v"), td_i64s(i)), cat2(td_lit("Item "), td_i64s(i)));
+        it.category = Some(cat2(td_lit("Cat"), td_i64s(i % 3)));
+        items.push(it);
+        i = i + 1;
+    }
+    return items;
+}
+
+fn probe_line(label: Str, w: i64, h: i64, st: &TdState, x: i64, y: i64) {
+    let at: Str = td_lit("-");
+    match td_option_at(w, h, st, x, y) {
+        Some(found) => { at = cat2(cat2(td_i64s(found.index), td_lit(":")), esc(found.item.value)); },
+        None => {}
+    }
+    let fa: Str = td_lit("-");
+    match td_footer_action_at(w, h, st, x, y) {
+        Some(i) => { fa = td_i64s(i); },
+        None => {}
+    }
+    let out: Str = cat2(td_lit("PROBE "), label);
+    out = cat2(out, cat2(cat2(td_lit(" "), td_i64s(x)), cat2(td_lit(","), td_i64s(y))));
+    out = cat2(out, cat2(td_lit(" at="), at));
+    out = cat2(out, cat2(td_lit(" inside="), b01(td_inside_box(w, h, st, x, y))));
+    out = cat2(out, cat2(td_lit(" close="), b01(td_close_at(w, h, st, x, y))));
+    out = cat2(out, cat2(td_lit(" footer="), fa));
+    str_println(out);
+}
+
+fn footer_state(base: &TdState) -> TdState {
+    let st: TdState = td_state_clone(base);
+    st.footer_actions.push(TdStrPair { a: td_lit("go"), b: td_lit("ctrl+g") });
+    st.footer_actions.push(TdStrPair { a: td_lit("stop"), b: td_lit("ctrl+s") });
+    st.footer_secondary = 1;
+    return st;
+}
+
+fn sec_layout() {
+    println("SEC layout");
+    let base: TdState = state_a();
+    layout_line(td_lit("base"), 80, 24, &base);
+    layout_line(td_lit("base"), 40, 10, &base);
+    layout_line(td_lit("base"), 120, 40, &base);
+    layout_line(td_lit("base"), 20, 5, &base);
+    layout_line(td_lit("base"), 200, 50, &base);
+    layout_line(td_lit("base"), 61, 20, &base);
+    layout_line(td_lit("base"), 59, 20, &base);
+    layout_line(td_lit("base"), 10, 3, &base);
+    layout_line(td_lit("base"), 1, 1, &base);
+    layout_line(td_lit("base"), 0, 0, &base);
+    layout_line(td_lit("base"), 500, 200, &base);
+    let l_sit: TdState = td_state_clone(&base);
+    l_sit.search_in_title = true;
+    layout_line(td_lit("sit"), 80, 24, &l_sit);
+    let l_desc: TdState = td_state_clone(&base);
+    l_desc.description = Some(td_lit("some description"));
+    layout_line(td_lit("desc"), 80, 24, &l_desc);
+    let l_nr: TdState = td_state_clone(&base);
+    l_nr.render_filter = false;
+    layout_line(td_lit("norender"), 80, 24, &l_nr);
+    let l_hide: TdState = td_state_clone(&base);
+    l_hide.hide_list = true;
+    layout_line(td_lit("hide"), 80, 24, &l_hide);
+    layout_line_v(td_lit("footer"), 80, 24, footer_state(&base));
+    let l_ft: TdState = td_state_clone(&base);
+    l_ft.footer_text = Some(td_lit("hint"));
+    layout_line(td_lit("footer-text"), 80, 24, &l_ft);
+    let l_btn: TdState = td_state_clone(&base);
+    l_btn.buttons.push(td_lit("OK"));
+    l_btn.buttons.push(td_lit("Cancel"));
+    layout_line(td_lit("buttons"), 80, 24, &l_btn);
+    let l_det: TdState = td_state_clone(&base);
+    l_det.selected = 2;
+    layout_line(td_lit("detail"), 80, 24, &l_det);
+    let l_cen: TdState = td_state_clone(&base);
+    l_cen.centered = true;
+    layout_line(td_lit("centered"), 80, 24, &l_cen);
+    let l_fit: TdState = td_state_clone(&base);
+    l_fit.fit = true;
+    layout_line(td_lit("fit"), 80, 12, &l_fit);
+    layout_line(td_lit("fit-tight"), 80, 8, &l_fit);
+    layout_line(td_lit("fit-big"), 80, 40, &l_fit);
+    let l_large: TdState = td_state_clone(&base);
+    l_large.size = TdSize::Large;
+    layout_line(td_lit("large"), 200, 50, &l_large);
+    let l_xl: TdState = td_state_clone(&base);
+    l_xl.size = TdSize::Xlarge;
+    layout_line(td_lit("xlarge"), 200, 50, &l_xl);
+    layout_line_v(td_lit("empty"), 80, 24, empty_state());
+    let many: TdState = many_state();
+    layout_line(td_lit("many"), 80, 24, &many);
+    let m_sel: TdState = td_state_clone(&many);
+    m_sel.selected = 20;
+    m_sel.navigated = true;
+    layout_line(td_lit("many-sel20"), 80, 24, &m_sel);
+    layout_line(td_lit("many-sel20-nav"), 80, 24, &m_sel);
+    let m_cur: TdState = td_create(TdKind::Agent, td_lit("T"), td_lit("P"), many_items(), Some(td_lit("v20")));
+    layout_line(td_lit("many-current"), 80, 24, &m_cur);
+    let m_wheel: TdState = td_state_clone(&many);
+    m_wheel.selected = 20;
+    m_wheel.navigated = true;
+    m_wheel.scroll_offset = 5;
+    m_wheel.scroll_reveal = false;
+    layout_line(td_lit("many-wheel"), 80, 24, &m_wheel);
+    let m_off: TdState = td_state_clone(&many);
+    m_off.selected = 0;
+    m_off.navigated = true;
+    m_off.scroll_offset = 10;
+    layout_line(td_lit("many-sel0-off"), 80, 24, &m_off);
+    let fst: TdState = footer_state(&base);
+    probe_line(td_lit("base"), 80, 24, &base, 10, 6);
+    probe_line(td_lit("base"), 80, 24, &base, 10, 7);
+    probe_line(td_lit("base"), 80, 24, &base, 10, 8);
+    probe_line(td_lit("base"), 80, 24, &base, 10, 9);
+    probe_line(td_lit("base"), 80, 24, &base, 10, 10);
+    probe_line(td_lit("base"), 80, 24, &base, 0, 0);
+    probe_line(td_lit("base"), 80, 24, &base, 79, 23);
+    probe_line(td_lit("base"), 80, 24, &base, 40, 12);
+    probe_line(td_lit("base"), 80, 24, &base, 15, 6);
+    probe_line(td_lit("base"), 80, 24, &base, 63, 6);
+    probe_line(td_lit("base"), 80, 24, &base, 64, 6);
+    probe_line(td_lit("base"), 80, 24, &base, 65, 6);
+    probe_line(td_lit("footer"), 80, 24, &fst, 12, 18);
+    probe_line(td_lit("footer"), 80, 24, &fst, 20, 18);
+    probe_line(td_lit("footer"), 80, 24, &fst, 60, 18);
+    probe_line(td_lit("footer"), 80, 24, &fst, 70, 18);
+    probe_line(td_lit("footer"), 80, 24, &fst, 12, 19);
+    probe_line(td_lit("footer"), 80, 24, &fst, 12, 6);
+    probe_line(td_lit("many"), 80, 24, &m_sel, 10, 6);
+    probe_line(td_lit("many"), 80, 24, &m_sel, 10, 12);
+    probe_line(td_lit("many"), 80, 24, &m_sel, 10, 20);
+    let sync1: TdState = td_sync_scroll(80, 24, &m_sel);
+    str_println(cat2(td_lit("SYNC many "), state_short(&sync1)));
+    let sync2: TdState = td_sync_scroll(80, 24, &base);
+    str_println(cat2(td_lit("SYNC base "), state_short(&sync2)));
+    wheel_line(td_lit("many"), 3, &many);
+    let m_off4: TdState = td_state_clone(&many);
+    m_off4.scroll_offset = 4;
+    wheel_line(td_lit("many-neg"), -5, &m_off4);
+    wheel_line(td_lit("many-big"), 100, &many);
+    wheel_line(td_lit("base"), 3, &base);
+}
+
+fn wheel_line(label: Str, d: i64, st: &TdState) {
+    let stepped: TdState = td_wheel_step(80, 24, st, d);
+    str_println(cat2(cat2(cat2(td_lit("WHEEL "), label), cat2(td_lit(" "), td_i64s(d))), cat2(td_lit(" "), state_short(&stepped))));
+}
+
+fn mouse_line(slabel: Str, st: &TdState, klabel: Str, kind: TdMouseKind, x: i64, y: i64) {
+    let r: TdMouseResult = td_mouse_step(80, 24, st, kind, x, y);
+    let out: Str = cat2(td_lit("MOUSE "), slabel);
+    out = cat2(out, cat2(td_lit(" "), klabel));
+    out = cat2(out, cat2(cat2(td_lit(" "), td_i64s(x)), cat2(td_lit(","), td_i64s(y))));
+    out = cat2(out, cat2(td_lit(" "), mouse_action_canon(r.action)));
+    out = cat2(out, cat2(td_lit(" "), state_short(&r.state)));
+    str_println(out);
+}
+
+fn mouse_spots(slabel: Str, st: &TdState, klabel: Str, kind: TdMouseKind) {
+    mouse_line(slabel, st, klabel, kind, 10, 6);
+    mouse_line(slabel, st, klabel, kind, 10, 7);
+    mouse_line(slabel, st, klabel, kind, 10, 8);
+    mouse_line(slabel, st, klabel, kind, 10, 9);
+    mouse_line(slabel, st, klabel, kind, 0, 0);
+    mouse_line(slabel, st, klabel, kind, 40, 12);
+    mouse_line(slabel, st, klabel, kind, 63, 6);
+    mouse_line(slabel, st, klabel, kind, 12, 18);
+    mouse_line(slabel, st, klabel, kind, 60, 18);
+    mouse_line(slabel, st, klabel, kind, 79, 23);
+}
+
+fn mouse_state(slabel: Str, st: &TdState) {
+    mouse_spots(slabel, st, td_lit("move"), TdMouseKind::Move);
+    mouse_spots(slabel, st, td_lit("down"), TdMouseKind::Down);
+    mouse_spots(slabel, st, td_lit("up"), TdMouseKind::Up);
+}
+
+fn sec_mouse() {
+    println("SEC mouse");
+    let base: TdState = state_a();
+    mouse_state(td_lit("base"), &base);
+    mouse_state_v(td_lit("footer"), footer_state(&base));
+}
+
+fn render_show(label: Str, has_color: bool, color: bool, w: i64, h: i64, st: &TdState) {
+    let lines: Vec<Str> = td_render_lines(has_color, color, w, h, st);
+    str_println(cat2(cat2(cat2(td_lit("RENDER "), label), cat2(cat2(td_lit(" "), td_i64s(w)), cat2(td_lit("x"), td_i64s(h)))), cat2(td_lit(" lines="), td_i64s(len(lines)))));
+    let i: i64 = 0;
+    while i < len(lines) {
+        str_println(cat2(cat2(cat2(td_lit("RL "), label), cat2(td_lit(" "), td_i64s(i))), cat2(td_lit(" "), esc(lines[i]))));
+        i = i + 1;
+    }
+    str_println(cat2(cat2(td_lit("RENDERSTR "), label), cat2(td_lit(" "), esc(td_render(has_color, color, w, h, st)))));
+}
+
+fn footer3_state(base: &TdState, nd: bool, sec: i64) -> TdState {
+    let st: TdState = td_state_clone(base);
+    st.new_designs = nd;
+    st.footer_actions.push(TdStrPair { a: td_lit("connect"), b: td_lit("ctrl+a") });
+    st.footer_actions.push(TdStrPair { a: td_lit("favorite"), b: td_lit("ctrl+f") });
+    st.footer_actions.push(TdStrPair { a: td_lit("delete"), b: td_lit("ctrl+d") });
+    st.footer_secondary = sec;
+    return st;
+}
+
+fn sec_render() {
+    println("SEC render");
+    let base: TdState = state_a();
+    render_show(td_lit("base"), false, true, 80, 24, &base);
+    render_show(td_lit("base-nocolor"), true, false, 80, 24, &base);
+    let r_co: TdState = td_state_clone(&base);
+    r_co.color_enabled = false;
+    render_show(td_lit("base-coloroff-state"), false, true, 80, 24, &r_co);
+    render_show(td_lit("base-color-override"), true, true, 80, 24, &r_co);
+    render_show(td_lit("narrow"), false, true, 40, 10, &base);
+    render_show(td_lit("tiny"), false, true, 20, 5, &base);
+    render_show(td_lit("wide"), false, true, 200, 50, &base);
+    let r_sit: TdState = td_state_clone(&base);
+    r_sit.search_in_title = true;
+    render_show(td_lit("sit"), false, true, 80, 24, &r_sit);
+    let r_sitf: TdState = td_state_clone(&base);
+    r_sitf.search_in_title = true;
+    r_sitf.filter = td_lit("alp");
+    render_show(td_lit("sit-filter"), false, true, 80, 24, &r_sitf);
+    let r_bf: TdState = td_state_clone(&base);
+    r_bf.filter = td_lit("alp");
+    render_show(td_lit("body-filter"), false, true, 80, 24, &r_bf);
+    let r_desc: TdState = td_state_clone(&base);
+    r_desc.description = Some(td_lit("a description"));
+    render_show(td_lit("desc"), false, true, 80, 24, &r_desc);
+    let r_nr: TdState = td_state_clone(&base);
+    r_nr.render_filter = false;
+    render_show(td_lit("norender"), false, true, 80, 24, &r_nr);
+    let r_leg: TdState = td_state_clone(&base);
+    r_leg.new_designs = false;
+    render_show(td_lit("legacy"), false, true, 80, 24, &r_leg);
+    let r_ls: TdState = td_state_clone(&base);
+    r_ls.new_designs = false;
+    r_ls.search_in_title = true;
+    render_show(td_lit("legacy-sit"), false, true, 80, 24, &r_ls);
+    render_show_v(td_lit("footer"), false, true, 80, 24, footer3_state(&base, true, 1));
+    render_show_v(td_lit("footer-legacy"), false, true, 80, 24, footer3_state(&base, false, 1));
+    render_show_v(td_lit("footer-narrow"), false, true, 50, 20, footer3_state(&base, true, 2));
+    let r_btn: TdState = td_state_clone(&base);
+    r_btn.buttons.push(td_lit("OK"));
+    r_btn.buttons.push(td_lit("Cancel"));
+    r_btn.selected = 1;
+    render_show(td_lit("buttons"), false, true, 80, 24, &r_btn);
+    let r_ft: TdState = td_state_clone(&base);
+    r_ft.footer_text = Some(td_lit("hint text"));
+    render_show(td_lit("footer-text"), false, true, 80, 24, &r_ft);
+    render_show_v(td_lit("empty"), false, true, 80, 24, empty_state());
+    let r_nm: TdState = td_state_clone(&base);
+    r_nm.filter = td_lit("zzz");
+    render_show(td_lit("nomatch"), false, true, 80, 24, &r_nm);
+    let r_ee: TdState = empty_state();
+    r_ee.empty_error = true;
+    r_ee.empty_view = Some(td_lit("broken"));
+    render_show(td_lit("empty-error"), false, true, 80, 24, &r_ee);
+    let r_hide: TdState = td_state_clone(&base);
+    r_hide.hide_list = true;
+    render_show(td_lit("hide"), false, true, 80, 24, &r_hide);
+    let r_det: TdState = td_state_clone(&base);
+    r_det.selected = 2;
+    render_show(td_lit("detail-sel"), false, true, 80, 24, &r_det);
+    let r_s4: TdState = td_state_clone(&base);
+    r_s4.selected = 4;
+    render_show(td_lit("sel4"), false, true, 80, 24, &r_s4);
+    let r_fit: TdState = td_state_clone(&base);
+    r_fit.fit = true;
+    render_show(td_lit("fit-tight"), false, true, 80, 8, &r_fit);
+    let r_cen: TdState = td_state_clone(&base);
+    r_cen.centered = true;
+    render_show(td_lit("centered"), false, true, 80, 24, &r_cen);
+    let r_light: TdState = td_state_clone(&base);
+    let light_theme: TtTheme = tt_opencode_light();
+    r_light.theme = td_theme_view_of(&light_theme);
+    render_show(td_lit("light"), false, true, 80, 24, &r_light);
+    let pal_args0: TdPaletteArgs = palette_args();
+    render_show_v(td_lit("palette"), false, true, 100, 30, td_command_palette(&pal_args0));
+    let mod_args0: TdModelArgs = model_args();
+    render_show_v(td_lit("model"), false, true, 100, 30, td_model_dialog(&mod_args0));
+    let host: TdHost = sess_host();
+    let sd_args0: TdSessionDialogArgs = sess_dlg_args();
+    let sd_sessions: Vec<TdSessionEntry> = sessions_a();
+    render_show_v(td_lit("sessions"), false, true, 120, 30, td_session_dialog(&host, &sd_args0, &sd_sessions));
+    render_show(td_lit("clamp"), false, true, 5000, 2000, &base);
+    render_show(td_lit("zero"), false, true, 0, 0, &base);
+}
+
+fn width_line(s: Str) {
+    let out: Str = cat2(td_lit("WIDTH "), esc(s));
+    out = cat2(out, cat2(td_lit(" "), td_i64s(td_text_width(s))));
+    out = cat2(out, cat2(td_lit(" "), esc(td_truncate(3, s))));
+    out = cat2(out, cat2(td_lit(" "), esc(td_truncate(1, s))));
+    out = cat2(out, cat2(td_lit(" "), esc(td_truncate(0, s))));
+    str_println(out);
+}
+
+fn bytes_str(bs: Vec<u8>) -> Str { return str_from_vec(bs); }
+
+fn sec_width() {
+    println("SEC width");
+    width_line(td_lit("hello"));
+    width_line(td_lit("你好"));
+    width_line(td_lit("a😀b"));
+    width_line(td_lit("é"));
+    width_line(td_lit("👨‍👩‍👧"));
+    width_line(td_lit("🇺🇸"));
+    width_line(td_lit("🇺🇸🇨🇦"));
+    width_line(td_lit("1️⃣"));
+    width_line(td_lit("❤️"));
+    width_line(td_lit("a❤️b"));
+    let ansi1: Str = cat2(td_chr(27), td_lit("[31mred"));
+    ansi1 = cat2(ansi1, td_chr(27));
+    ansi1 = cat2(ansi1, td_lit("[0m"));
+    width_line(ansi1);
+    let ansi2: Str = cat2(td_chr(27), td_lit("]8;;http://x"));
+    ansi2 = cat2(ansi2, td_chr(7));
+    ansi2 = cat2(ansi2, td_lit("link"));
+    ansi2 = cat2(ansi2, td_chr(27));
+    ansi2 = cat2(ansi2, td_lit("]8;;"));
+    ansi2 = cat2(ansi2, td_chr(27));
+    ansi2 = cat2(ansi2, td_lit("\\"));
+    width_line(ansi2);
+    let b1: Vec<u8> = Vec::new();
+    b1.push(255);
+    b1.push(254);
+    width_line(bytes_str(b1));
+    let b2: Vec<u8> = Vec::new();
+    b2.push(97);
+    b2.push(128);
+    b2.push(98);
+    width_line(bytes_str(b2));
+    let b3: Vec<u8> = Vec::new();
+    b3.push(195);
+    width_line(bytes_str(b3));
+    width_line(td_lit("┃▪●"));
+    width_line(td_lit("·…"));
+    width_line(td_lit("한글"));
+    width_line(td_lit("a\tb"));
+    width_line(td_lit("🏳️‍🌈"));
+    width_line(td_lit("👍🏽"));
+    width_line(td_chr(8205));
+    width_line(td_lit("क्‍ष"));
+    let b4: Vec<u8> = Vec::new();
+    b4.push(120);
+    b4.push(204);
+    b4.push(129);
+    b4.push(121);
+    width_line(bytes_str(b4));
+}
+
+fn main() -> i32 {
+    sec_widths();
+    sec_items();
+    sec_create();
+    sec_fuzzy();
+    sec_visible();
+    sec_commands();
+    sec_parse();
+    sec_palette();
+    sec_model();
+    sec_dates();
+    sec_sessions();
+    sec_keys();
+    sec_bound();
+    sec_global();
+    sec_grouped();
+    sec_footer();
+    sec_layout();
+    sec_mouse();
+    sec_render();
+    sec_width();
+    return 0;
+}
