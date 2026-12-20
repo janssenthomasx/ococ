@@ -203,4 +203,5 @@ members = [
     "aisdk_native",
     "provider_alibaba",
     "catalog_fetch",
+    "provider_zai_venice",
 ]

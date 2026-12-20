@@ -1206,8 +1206,9 @@ fn h_msgs_r11() -> Vec<EuMessage> {
     let m: Vec<EuMessage> = Vec::new();
     let eu_tmp_129: EuMessage = h_tc("c1", "n");
     eu_msg_push(&m, &eu_tmp_129);
-    eu_msg_push(&m, &h_tr("c1", "n", eu_obj2("f", Json::Float(4611686018427387904),
-        "s", eu_str(h_s("x\ny")))));
+    let eu_tmp_131: EuMessage = h_tr("c1", "n", eu_obj2("f", Json::Float(4611686018427387904),
+        "s", eu_str(h_s("x\ny"))));
+    eu_msg_push(&m, &eu_tmp_131);
     let eu_tmp_130: EuMessage = h_tr("c2", "n", eu_str(h_s("plain")));
     eu_msg_push(&m, &eu_tmp_130);
     return m;

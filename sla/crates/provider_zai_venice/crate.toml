@@ -1,0 +1,4 @@
+name = "provider_zai_venice"
+deps = ["str_util", "float_bits_util", "message", "json"]
+entry = "src/provider_zai_venice.sla"
+oracle = "tests/provider_zai_venice_oracle.ml (real lib/provider_zai_venice.ml + real lib/stream.ml over message/turn/provider_openai/provider_anthropic stub faces)"
