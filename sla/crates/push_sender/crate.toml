@@ -1,0 +1,4 @@
+name = "push_sender"
+deps = ["str_util", "json", "push_crypto"]
+entry = "src/push_sender.sla"
+oracle = "lib/push_sender.ml (+ real lib/json.ml, Tui_util codepoint face, real lib/push_crypto.ml with pinned random_bytes)"

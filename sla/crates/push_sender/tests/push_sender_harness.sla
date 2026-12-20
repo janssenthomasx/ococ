@@ -1,0 +1,1934 @@
+// Differential harness for the push_sender crate. Mirrors
+// push_sender_oracle.ml scenario for scenario: same scripted
+// targets/kv/post/session tables, clock, hook script and
+// print formats. The seal nonce is 12 zero bytes, matching
+// the oracle's pinned Machine_link.random_bytes (G176).
+@import "../src/push_sender.sla"
+
+fn h_out(s: Str) {
+    str_println(s);
+}
+
+fn h_esc(s: Str) -> Str {
+    let v: JsonT = JsonT::JString(s);
+    return ps_json_to_string(&v);
+}
+
+fn h_rep(s: Str, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let j: u64 = 0;
+        while j < s.len {
+            out.push(str_byte(s, j) as u8);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_bs(vals: Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(vals) {
+        out.push(vals[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_eacute() -> Str {
+    let v: Vec<i64> = Vec::new();
+    v.push(195); v.push(169);
+    return h_bs(v);
+}
+
+fn h_emoji() -> Str {
+    let v: Vec<i64> = Vec::new();
+    v.push(240); v.push(159); v.push(152); v.push(128);
+    return h_bs(v);
+}
+
+fn h_jbool(b: bool) -> JsonT {
+    return JsonT::JBool(b);
+}
+
+fn h_jarr(items: Vec<JsonT>) -> JsonT {
+    return JsonT::JArray(items);
+}
+
+fn h_jobj(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+
+fn h_f(key: string, value: JsonT) -> JsonTField {
+    return ps_field(ps_s(key), value);
+}
+
+fn h_notif(data: JsonT) -> PsNotif {
+    return PsNotif {
+        id: ps_s("n1"), type_: ps_s("turn"), session_id: ps_s("s1"),
+        directory: ps_s("/d"), time: 42, title: ps_s("T"), body: ps_s("B"),
+        data: data, attention: false,
+    };
+}
+
+fn h_notif_full(id: Str, time: i64, title: Str, body: Str,
+    attention: bool, data: JsonT) -> PsNotif {
+    return PsNotif {
+        id: id, type_: ps_s("turn"), session_id: ps_s("s1"),
+        directory: ps_s("/d"), time: time, title: title, body: body,
+        data: data, attention: attention,
+    };
+}
+
+fn h_world() -> PsWorld {
+    let nonce_v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 12 {
+        nonce_v.push(0 as u8);
+        i = i + 1;
+    }
+    return PsWorld {
+        paused: false,
+        target_rows: Vec::new(),
+        devices: Vec::new(),
+        kv: Vec::new(),
+        post_script: Vec::new(),
+        post_idx: 0,
+        nonce: str_from_vec(nonce_v),
+        log: Vec::new(),
+        has_devices: true,
+        sessions: Vec::new(),
+        now: 0,
+        hook_mode: 0,
+        hook_clear: false,
+        hook_title_set: false,
+        hook_title: ps_s(""),
+        hook_body_set: false,
+        hook_body: ps_s(""),
+        hook_attention: -1,
+        hook_data_set: false,
+        hook_data: JsonT::JNull,
+        wire: 0,
+        stepped: Vec::new(),
+        asking: Vec::new(),
+        idle_at: Vec::new(),
+        cleared: Vec::new(),
+    };
+}
+
+fn h_drain(w: &PsWorld) {
+    let i: i64 = 0;
+    while i < len(w.log) {
+        h_out(w.log[i]);
+        i = i + 1;
+    }
+    w.log = Vec::new();
+}
+
+fn h_done(w: &PsWorld, name: string) {
+    h_drain(w);
+    h_out(str_cat(ps_s("DONE "), ps_s(name)));
+}
+
+fn h_secret_ok() -> Str {
+    return ps_s("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+}
+
+fn h_target(device_id: Str, level: Str, paused: bool, secret: Str,
+    url: Str) -> PsTarget {
+    return PsTarget {
+        device_id: device_id, callback_url: url, secret: secret,
+        level: level, paused: paused,
+    };
+}
+
+fn h_add_target(w: &PsWorld, session_id: Str, t: PsTarget) {
+    w.target_rows.push(PsTargetRow { session_id: session_id, target: t });
+    w.devices.push(t);
+}
+
+fn h_std_target(w: &PsWorld, session_id: string, device_id: string) {
+    let dev: Str = ps_s(device_id);
+    h_add_target(w, ps_s(session_id),
+        h_target(dev, ps_s("all"), false, h_secret_ok(),
+            str_cat(ps_s("https://cb/"), dev)));
+}
+
+fn h_kv_seed(w: &PsWorld, key: Str, value: JsonT) {
+    w.kv.push(PsKv { key: key, value: value });
+}
+
+fn h_last_box(w: &PsWorld) -> Str {
+    let i: i64 = len(w.log) - 1;
+    while i >= 0 {
+        let line: Str = w.log[i];
+        if ps_starts_with(line, ps_s("POST ")) {
+            let marker: Str = ps_s("\"box\":\"");
+            let pos: i64 = -1;
+            let j: u64 = 0;
+            while j + marker.len <= line.len && pos < 0 {
+                if str_equal(str_sub(line, j, marker.len), marker) {
+                    pos = (j + marker.len) as i64;
+                };
+                j = j + 1;
+            }
+            if pos < 0 { return ps_s(""); };
+            let end: i64 = pos;
+            while end < (line.len as i64) && str_byte(line, end as u64) != 34 {
+                end = end + 1;
+            }
+            return str_sub(line, pos as u64, (end - pos) as u64);
+        };
+        i = i - 1;
+    }
+    return ps_s("");
+}
+
+fn h_open_last(w: &PsWorld, secret: Str, id: Str) {
+    let box: Str = h_last_box(w);
+    h_drain(w);
+    if str_equal(box, ps_s("")) {
+        h_out(ps_s("OPEN NOBOX"));
+        return;
+    };
+    match pc_open_sealed(secret, id, box) {
+        Some(plain) => { h_out(str_cat(ps_s("OPEN "), plain)); },
+        None => { h_out(ps_s("OPEN NONE")); }
+    };
+}
+
+fn h_session(id: Str, parent: Option<Str>, title: Str, directory: Str,
+    last_text: Option<Str>, last_message_id: Option<Str>,
+    background: Vec<PsBg>, subagent: bool) -> PsSession {
+    return PsSession {
+        id: id, parent: parent, title: title, directory: directory,
+        last_text: last_text, last_message_id: last_message_id,
+        background: background, subagent_running: subagent,
+    };
+}
+
+fn h_std_sessions_a(w: &PsWorld) {
+    let bg: Vec<PsBg> = Vec::new();
+    bg.push(PsBg { kind: ps_s("build"), count: 2 });
+    bg.push(PsBg { kind: ps_s("test"), count: 1 });
+    w.sessions.push(h_session(ps_s("s1"), None, ps_s("Alpha"), ps_s("/a"),
+        Some(ps_s("  hello world \n")), Some(ps_s("m1")), bg, false));
+    w.sessions.push(h_session(ps_s("s2"), Some(ps_s("s1")), ps_s("Child"),
+        ps_s("/a"), Some(ps_s("child text")), Some(ps_s("m2")), Vec::new(),
+        false));
+    w.sessions.push(h_session(ps_s("s3"), Some(ps_s("s2")), ps_s("Grand"),
+        ps_s("/a"), None, None, Vec::new(), false));
+    w.sessions.push(h_session(ps_s("s4"), None, ps_s(""), ps_s("/d4"),
+        Some(ps_s("   \t\n ")), None, Vec::new(), false));
+    w.sessions.push(h_session(ps_s("s5"), None, ps_s("Sub"), ps_s("/d5"),
+        Some(ps_s("sub text")), Some(ps_s("m5")), Vec::new(), true));
+    w.sessions.push(h_session(ps_s("s6"), None, ps_s("Long"), ps_s("/d6"),
+        Some(h_rep(ps_s("x"), 600)), None, Vec::new(), false));
+}
+
+fn h_std_sessions_b(w: &PsWorld) {
+    w.sessions.push(h_session(ps_s("cycA"), Some(ps_s("cycB")), ps_s("CycA"),
+        ps_s("/c"), Some(ps_s("cyc")), None, Vec::new(), false));
+    w.sessions.push(h_session(ps_s("cycB"), Some(ps_s("cycA")), ps_s("CycB"),
+        ps_s("/c"), Some(ps_s("cycb")), None, Vec::new(), false));
+    w.sessions.push(h_session(ps_s("orphan"), Some(ps_s("ghost")),
+        ps_s("Orph"), ps_s("/o"), Some(ps_s("orph")), None, Vec::new(),
+        false));
+    let bg: Vec<PsBg> = Vec::new();
+    bg.push(PsBg { kind: ps_s("x"), count: 0 });
+    w.sessions.push(h_session(ps_s("s7"), None, ps_s("Zero"), ps_s("/d7"),
+        None, None, bg, false));
+    let ff: Vec<i64> = Vec::new();
+    ff.push(12); ff.push(12); ff.push(32); ff.push(104); ff.push(105);
+    ff.push(32); ff.push(12);
+    w.sessions.push(h_session(ps_s("s8"), None, ps_s("FF"), ps_s("/d8"),
+        Some(h_bs(ff)), None, Vec::new(), false));
+}
+
+fn h_std_sessions(w: &PsWorld) {
+    h_std_sessions_a(w);
+    h_std_sessions_b(w);
+}
+
+fn h_ev(kind: i64) -> PsEvent {
+    return PsEvent {
+        kind: kind, session_id: ps_s(""), form_id: ps_s(""),
+        request_id: ps_s(""), title: ps_s(""), fields: Vec::new(),
+        metadata_set: false, metadata: JsonT::JNull, action: ps_s(""),
+        resources: Vec::new(), save: Vec::new(), message_set: false,
+        message: ps_s(""), source_set: false, source: JsonT::JNull,
+        idle_message_id: None, error_set: false, error: JsonT::JNull,
+        created: 0, time: 0,
+    };
+}
+
+fn h_ev_sess(kind: i64, session_id: string) -> PsEvent {
+    let ev: PsEvent = h_ev(kind);
+    ev.session_id = ps_s(session_id);
+    return ev;
+}
+
+fn h_ev_succ(session_id: string, idle: Option<Str>) -> PsEvent {
+    let ev: PsEvent = h_ev_sess(1, session_id);
+    ev.idle_message_id = idle;
+    return ev;
+}
+
+fn h_ev_fail(session_id: string, idle: Option<Str>, error_set: bool,
+    error: JsonT) -> PsEvent {
+    let ev: PsEvent = h_ev_sess(2, session_id);
+    ev.idle_message_id = idle;
+    ev.error_set = error_set;
+    ev.error = error;
+    return ev;
+}
+
+fn h_ev_form(form_id: string, session_id: string, title: string,
+    fields: Vec<JsonT>, metadata_set: bool, metadata: JsonT) -> PsEvent {
+    let ev: PsEvent = h_ev_sess(4, session_id);
+    ev.form_id = ps_s(form_id);
+    ev.title = ps_s(title);
+    ev.fields = fields;
+    ev.metadata_set = metadata_set;
+    ev.metadata = metadata;
+    return ev;
+}
+
+fn h_qmeta() -> JsonT {
+    let fs: Vec<JsonTField> = Vec::new();
+    fs.push(h_f("kind", ps_jstr(ps_s("question"))));
+    return h_jobj(fs);
+}
+
+fn h_watch(w: &PsWorld, ev: PsEvent) {
+    ps_watch(w, &ev);
+}
+
+// ---------- S1: code points ----------
+
+fn h_cp_probe(name: string, s: Str) {
+    let parts: Vec<Str> = ps_codepoint_strings(s);
+    let line: Str = str_cat(ps_s("CP "), ps_s(name));
+    line = str_cat(line, ps_s(" "));
+    line = str_cat(line, ps_i64_str(len(parts)));
+    line = str_cat(line, ps_s(" "));
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { line = str_cat(line, ps_s(",")); };
+        line = str_cat(line, h_esc(parts[i]));
+        i = i + 1;
+    }
+    h_out(line);
+}
+
+fn h_take_probe(name: string, s: Str, ks: Vec<i64>) {
+    let name_s: Str = ps_s(name);
+    let i: i64 = 0;
+    while i < len(ks) {
+        let k: i64 = ks[i];
+        h_out(ps_cat3(ps_s("TAKE "), name_s,
+            ps_cat3(ps_s(" "), ps_i64_str(k),
+                ps_cat2(ps_s(" "), h_esc(ps_take_codepoints(k, s))))));
+        h_out(ps_cat3(ps_s("LAST "), name_s,
+            ps_cat3(ps_s(" "), ps_i64_str(k),
+                ps_cat2(ps_s(" "), h_esc(ps_last_codepoints(k, s))))));
+        i = i + 1;
+    }
+}
+
+fn h_cap_probe(name: string, s: Str) {
+    h_out(ps_cat3(ps_s("CAP "), ps_s(name),
+        ps_cat2(ps_s(" "), h_esc(ps_capped_body(s)))));
+}
+
+fn h_section_codepoints_a() {
+    h_cp_probe("ascii", ps_s("hello"));
+    h_cp_probe("empty", ps_s(""));
+    h_cp_probe("e-acute", str_cat(ps_s("h"), str_cat(h_eacute(), ps_s("llo"))));
+    h_cp_probe("emoji", str_cat(ps_s("a"), str_cat(h_emoji(), ps_s("b"))));
+    let comb: Vec<i64> = Vec::new();
+    comb.push(204); comb.push(129);
+    h_cp_probe("combining", str_cat(ps_s("e"), str_cat(h_bs(comb), ps_s("x"))));
+    let inv: Vec<i64> = Vec::new();
+    inv.push(255); inv.push(254); inv.push(32); inv.push(97);
+    h_cp_probe("invalid", h_bs(inv));
+    let ov: Vec<i64> = Vec::new();
+    ov.push(192); ov.push(128);
+    h_cp_probe("overlong", h_bs(ov));
+    let sg: Vec<i64> = Vec::new();
+    sg.push(237); sg.push(160); sg.push(128);
+    h_cp_probe("surrogate", h_bs(sg));
+    let t3: Vec<i64> = Vec::new();
+    t3.push(226); t3.push(130);
+    h_cp_probe("trunc3", h_bs(t3));
+    let t4: Vec<i64> = Vec::new();
+    t4.push(240); t4.push(159);
+    h_cp_probe("trunc4", str_cat(ps_s("ab"), h_bs(t4)));
+}
+
+fn h_section_codepoints_b() {
+    let tb: Vec<i64> = Vec::new();
+    tb.push(244); tb.push(144); tb.push(128); tb.push(128);
+    h_cp_probe("toobig", h_bs(tb));
+    let mv: Vec<i64> = Vec::new();
+    mv.push(244); mv.push(143); mv.push(191); mv.push(191);
+    h_cp_probe("maxvalid", h_bs(mv));
+    let e0: Vec<i64> = Vec::new();
+    e0.push(224); e0.push(128); e0.push(128);
+    h_cp_probe("e0-overlong", h_bs(e0));
+    let ed: Vec<i64> = Vec::new();
+    ed.push(237); ed.push(159); ed.push(191);
+    h_cp_probe("ed-valid", h_bs(ed));
+    let f0: Vec<i64> = Vec::new();
+    f0.push(240); f0.push(128); f0.push(128); f0.push(128);
+    h_cp_probe("f0-overlong", h_bs(f0));
+    let ca: Vec<i64> = Vec::new();
+    ca.push(128); ca.push(128);
+    h_cp_probe("cont-alone", h_bs(ca));
+    let ct: Vec<i64> = Vec::new();
+    ct.push(1); ct.push(31); ct.push(127);
+    h_cp_probe("control", h_bs(ct));
+    let zw: Vec<i64> = Vec::new();
+    zw.push(240); zw.push(159); zw.push(145); zw.push(168); zw.push(226);
+    zw.push(128); zw.push(141); zw.push(240); zw.push(159); zw.push(145);
+    zw.push(169); zw.push(226); zw.push(128); zw.push(141); zw.push(240);
+    zw.push(159); zw.push(145); zw.push(167);
+    h_cp_probe("zwj", h_bs(zw));
+    let fl: Vec<i64> = Vec::new();
+    fl.push(240); fl.push(159); fl.push(135); fl.push(171); fl.push(240);
+    fl.push(159); fl.push(135); fl.push(183);
+    h_cp_probe("flag", h_bs(fl));
+    let ff: Vec<i64> = Vec::new();
+    ff.push(255);
+    h_cp_probe("mixed",
+        str_cat(ps_s("A"), str_cat(h_eacute(),
+            str_cat(h_emoji(), str_cat(h_bs(ff), ps_s("Z"))))));
+}
+
+fn h_section_codepoints_c() {
+    let ff: Vec<i64> = Vec::new();
+    ff.push(255);
+    let mixed: Str = str_cat(ps_s("A"), str_cat(h_eacute(),
+        str_cat(h_emoji(), str_cat(h_bs(ff), ps_s("Z")))));
+    let ks: Vec<i64> = Vec::new();
+    ks.push(0); ks.push(1); ks.push(2); ks.push(5); ks.push(100);
+    h_take_probe("mixed", mixed, ks);
+    let inv: Vec<i64> = Vec::new();
+    inv.push(255); inv.push(254); inv.push(32); inv.push(97);
+    let ks2: Vec<i64> = Vec::new();
+    ks2.push(1); ks2.push(3);
+    h_take_probe("invalid", h_bs(inv), ks2);
+    let ks3: Vec<i64> = Vec::new();
+    ks3.push(3); ks3.push(5); ks3.push(6);
+    h_take_probe("ascii", ps_s("hello"), ks3);
+    h_cap_probe("a199", h_rep(ps_s("a"), 199));
+    h_cap_probe("a200", h_rep(ps_s("a"), 200));
+    h_cap_probe("a201", h_rep(ps_s("a"), 201));
+    h_cap_probe("a250", h_rep(ps_s("a"), 250));
+    h_cap_probe("emoji201", h_rep(h_emoji(), 201));
+    h_cap_probe("eacute201", h_rep(h_eacute(), 201));
+    h_cap_probe("mixed210", str_cat(h_rep(ps_s("a"), 150), h_rep(h_emoji(), 60)));
+    h_cap_probe("invalid201", h_rep(h_bs(ff), 201));
+    h_cap_probe("short", ps_s("hi"));
+}
+
+fn h_section_codepoints() {
+    h_out(ps_s("== codepoints"));
+    h_section_codepoints_a();
+    h_section_codepoints_b();
+    h_section_codepoints_c();
+    h_out(ps_s("DONE codepoints"));
+}
+
+// ---------- S2: shorten ----------
+
+fn h_sh_probe(text: Str, needed: i64) {
+    let res: Str = ps_s("NONE");
+    match ps_shorten(text, needed) {
+        Some(s) => { res = h_esc(s); },
+        None => {}
+    };
+    h_out(ps_cat3(ps_s("SH "), h_esc(text),
+        ps_cat3(ps_s(" "), ps_i64_str(needed), ps_cat2(ps_s(" "), res))));
+}
+
+fn h_section_shorten() {
+    h_out(ps_s("== shorten"));
+    h_sh_probe(ps_s("abcdef"), 0);
+    h_sh_probe(ps_s("abcdef"), 1);
+    h_sh_probe(ps_s("abcdef"), 3);
+    h_sh_probe(ps_s("abcdef"), 10);
+    h_sh_probe(ps_s("abcd"), 0);
+    h_sh_probe(ps_s("ab"), 0);
+    h_sh_probe(ps_s(""), 0);
+    h_sh_probe(ps_s("a"), 0);
+    h_sh_probe(h_rep(h_eacute(), 4), 2);
+    h_sh_probe(h_rep(h_eacute(), 4), 5);
+    h_sh_probe(h_rep(h_emoji(), 4), 5);
+    h_sh_probe(h_rep(h_emoji(), 4), 12);
+    h_sh_probe(ps_s("a\"b\"c"), 2);
+    h_sh_probe(ps_s("a\\b\\c"), 2);
+    h_sh_probe(ps_s("a\nb\nc"), 2);
+    let ones: Vec<i64> = Vec::new();
+    ones.push(1); ones.push(1); ones.push(1); ones.push(1);
+    h_sh_probe(h_bs(ones), 5);
+    h_sh_probe(ps_s("hello world"), 100);
+    h_sh_probe(h_eacute(), 0);
+    h_sh_probe(str_cat(ps_s("ab"), h_eacute()), 1);
+    h_sh_probe(str_cat(ps_s("abcd"), h_eacute()), 1);
+    let ffs: Vec<i64> = Vec::new();
+    ffs.push(255); ffs.push(255); ffs.push(255); ffs.push(255);
+    h_sh_probe(h_bs(ffs), 4);
+    h_out(ps_s("DONE shorten"));
+}
+
+// ---------- S3: message_json ladder ----------
+
+fn h_msg_probe(name: string, directory: bool, n: PsNotif) {
+    let text: Str = ps_message_json(&n, directory);
+    h_out(ps_cat3(ps_s("MSG "), ps_s(name),
+        ps_cat3(ps_s(" "), ps_i64_str(text.len as i64),
+            ps_cat2(ps_s(" "), text))));
+}
+
+fn h_obj1(k: string, v: JsonT) -> JsonT {
+    let fs: Vec<JsonTField> = Vec::new();
+    fs.push(h_f(k, v));
+    return h_jobj(fs);
+}
+
+fn h_obj2(k1: string, v1: JsonT, k2: string, v2: JsonT) -> JsonT {
+    let fs: Vec<JsonTField> = Vec::new();
+    fs.push(h_f(k1, v1));
+    fs.push(h_f(k2, v2));
+    return h_jobj(fs);
+}
+
+fn h_arr_strs(items: Vec<Str>) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(ps_jstr(items[i]));
+        i = i + 1;
+    }
+    return h_jarr(out);
+}
+
+fn h_msg_a() {
+    h_msg_probe("m01", true, h_notif(h_obj1("a", ps_jnum_i64(1))));
+    let arr: Vec<JsonT> = Vec::new();
+    arr.push(ps_jnum_i64(1)); arr.push(ps_jnum_i64(2));
+    h_msg_probe("m02a", true, h_notif(h_jarr(arr)));
+    h_msg_probe("m02b", true, h_notif(ps_jstr(ps_s("x"))));
+    h_msg_probe("m02c", true, h_notif(JsonT::JNull));
+    h_msg_probe("m02d", true, h_notif(ps_jnum_i64(5)));
+    h_msg_probe("m03", true, h_notif_full(ps_s("n1"), 42, ps_s("T"),
+        h_rep(ps_s("a"), 250), false, h_jobj(Vec::new())));
+    h_msg_probe("m04", true, h_notif_full(ps_s("n1"), 42, ps_s("T"),
+        h_rep(h_emoji(), 210), false, h_jobj(Vec::new())));
+}
+
+fn h_msg_b() {
+    let one: Vec<i64> = Vec::new();
+    one.push(1);
+    let title: Str = str_cat(ps_s("q\"\\\n"), str_cat(h_bs(one), h_emoji()));
+    h_msg_probe("m05", true, h_notif_full(ps_s("n1"), 42, title,
+        ps_s("b\t"), false, h_jobj(Vec::new())));
+    h_msg_probe("m06", true, h_notif_full(ps_s("n1"), 42, ps_s("T"),
+        ps_s("B"), true, h_jobj(Vec::new())));
+    h_msg_probe("m07", false, h_notif(h_jobj(Vec::new())));
+    h_msg_probe("m08a", true, h_notif_full(ps_s("n1"), 0, ps_s("T"),
+        ps_s("B"), false, h_jobj(Vec::new())));
+    h_msg_probe("m08b", true, h_notif_full(ps_s("n1"), 9999999999, ps_s("T"),
+        ps_s("B"), false, h_jobj(Vec::new())));
+    h_msg_probe("m08c", true, h_notif_full(ps_s("n1"), -5, ps_s("T"),
+        ps_s("B"), false, h_jobj(Vec::new())));
+}
+
+fn h_msg_c() {
+    h_msg_probe("m09", true, h_notif(h_obj2("inlineReply",
+        ps_jstr(h_rep(ps_s("x"), 3000)), "keep", ps_jstr(ps_s("y")))));
+    h_msg_probe("m10", true, h_notif(h_obj1("text",
+        ps_jstr(h_rep(ps_s("x"), 3000)))));
+    h_msg_c2();
+}
+
+fn h_msg_c2() {
+    h_msg_probe("m11", true, h_notif(h_obj2("inlineReply",
+        ps_jstr(h_rep(ps_s("i"), 2600)), "text",
+        ps_jstr(h_rep(ps_s("t"), 2600)))));
+    h_msg_probe("m12", true, h_notif(h_obj1("inlineReply",
+        ps_jstr(ps_s("abc")))));
+}
+
+fn h_err_obj(msg: JsonT, with_code: bool) -> JsonT {
+    let fs: Vec<JsonTField> = Vec::new();
+    fs.push(h_f("message", msg));
+    if with_code { fs.push(h_f("code", ps_jnum_i64(7))); };
+    return h_jobj(fs);
+}
+
+fn h_msg_d() {
+    h_msg_probe("m13", true, h_notif(h_obj2("error",
+        h_err_obj(ps_jstr(h_rep(ps_s("e"), 3000)), true),
+        "truncated", h_jbool(false))));
+    h_msg_probe("m13b", true, h_notif(h_obj1("error",
+        h_err_obj(ps_jstr(h_rep(ps_s("e"), 3000)), true))));
+    h_msg_probe("m14", true, h_notif(h_obj2("error",
+        h_err_obj(ps_jstr(ps_s("ab")), false),
+        "zzz", ps_jstr(h_rep(ps_s("z"), 3000)))));
+    h_msg_d2();
+}
+
+fn h_msg_d2() {
+    h_msg_probe("m15", true, h_notif(h_obj2("error", ps_jstr(ps_s("boom")),
+        "zzz", ps_jstr(h_rep(ps_s("z"), 3000)))));
+    h_msg_probe("m16", true, h_notif(h_obj2("error",
+        h_err_obj(ps_jnum_i64(42), false),
+        "zzz", ps_jstr(h_rep(ps_s("z"), 3000)))));
+    h_msg_probe("m17", true, h_notif(h_obj2("error",
+        h_err_obj(ps_jstr(h_rep(h_eacute(), 2000)), false),
+        "truncated", h_jbool(false))));
+}
+
+fn h_msg_e() {
+    let items: Vec<Str> = Vec::new();
+    items.push(h_rep(ps_s("a"), 1000));
+    items.push(h_rep(ps_s("b"), 1000));
+    items.push(h_rep(ps_s("c"), 1000));
+    items.push(h_rep(ps_s("d"), 1000));
+    h_msg_probe("m18", true, h_notif(h_obj1("resources", h_arr_strs(items))));
+    let items19: Vec<Str> = Vec::new();
+    items19.push(ps_s("ab"));
+    items19.push(h_rep(ps_s("x"), 100));
+    h_msg_probe("m19", true, h_notif(h_obj2("resources", h_arr_strs(items19),
+        "zzz", ps_jstr(h_rep(ps_s("z"), 2900)))));
+}
+
+fn h_msg_f() {
+    let items: Vec<JsonT> = Vec::new();
+    items.push(ps_jnum_i64(123));
+    items.push(ps_jstr(h_rep(ps_s("a"), 500)));
+    items.push(h_obj1("k", ps_jstr(h_rep(ps_s("v"), 500))));
+    items.push(ps_jstr(h_rep(ps_s("b"), 3000)));
+    h_msg_probe("m20", true, h_notif(h_obj1("resources", h_jarr(items))));
+    let items19: Vec<Str> = Vec::new();
+    items19.push(ps_s("ab"));
+    items19.push(h_rep(ps_s("x"), 100));
+    h_msg_probe("m19b", true, h_notif(h_obj2("resources", h_arr_strs(items19),
+        "zzz", ps_jstr(h_rep(ps_s("z"), 2432)))));
+    h_msg_probe("m21", true, h_notif(h_obj2("resources", ps_jstr(ps_s("nope")),
+        "zzz", ps_jstr(h_rep(ps_s("z"), 3000)))));
+    h_msg_probe("m22", true, h_notif(h_obj2("resources", h_jarr(Vec::new()),
+        "zzz", ps_jstr(h_rep(ps_s("z"), 3000)))));
+}
+
+fn h_opt_desc(desc: Str) -> JsonT {
+    let fs: Vec<JsonTField> = Vec::new();
+    fs.push(h_f("label", ps_jstr(ps_s("A"))));
+    fs.push(h_f("value", ps_jstr(ps_s("a"))));
+    fs.push(h_f("icon", ps_jstr(ps_s("x"))));
+    fs.push(h_f("description", ps_jstr(desc)));
+    return h_jobj(fs);
+}
+
+fn h_m23_opts() -> Vec<JsonT> {
+    let opts: Vec<JsonT> = Vec::new();
+    opts.push(h_opt_desc(h_rep(ps_s("d"), 1500)));
+    opts.push(h_opt_desc(h_rep(ps_s("d"), 1500)));
+    return opts;
+}
+
+fn h_m23_field() -> JsonT {
+    let field: Vec<JsonTField> = Vec::new();
+    field.push(h_f("key", ps_jstr(ps_s("q"))));
+    field.push(h_f("type", ps_jstr(ps_s("choices"))));
+    field.push(h_f("options", h_jarr(h_m23_opts())));
+    field.push(h_f("description", ps_jstr(ps_s("short"))));
+    return h_jobj(field);
+}
+
+fn h_msg_g() {
+    let fields: Vec<JsonT> = Vec::new();
+    fields.push(h_m23_field());
+    h_msg_probe("m23", true, h_notif(h_obj2("fields", h_jarr(fields),
+        "zzz", ps_jstr(h_rep(ps_s("z"), 400)))));
+}
+
+fn h_m24_opts() -> Vec<JsonT> {
+    let opt1: Vec<JsonTField> = Vec::new();
+    opt1.push(h_f("label", ps_jstr(ps_s("A"))));
+    opt1.push(h_f("value", ps_jstr(ps_s("a"))));
+    let opts: Vec<JsonT> = Vec::new();
+    opts.push(h_jobj(opt1));
+    return opts;
+}
+
+fn h_m24_field() -> JsonT {
+    let field: Vec<JsonTField> = Vec::new();
+    field.push(h_f("key", ps_jstr(ps_s("q"))));
+    field.push(h_f("options", h_jarr(h_m24_opts())));
+    field.push(h_f("description", ps_jstr(h_rep(ps_s("d"), 2000))));
+    return h_jobj(field);
+}
+
+fn h_msg_h() {
+    let fields: Vec<JsonT> = Vec::new();
+    fields.push(h_m24_field());
+    let data: Vec<JsonTField> = Vec::new();
+    data.push(h_f("fields", h_jarr(fields)));
+    data.push(h_f("zzz", ps_jstr(h_rep(ps_s("z"), 800))));
+    data.push(h_f("truncated", h_jbool(false)));
+    h_msg_probe("m24", true, h_notif(h_jobj(data)));
+}
+
+fn h_m25_fields() -> Vec<JsonT> {
+    let field: Vec<JsonTField> = Vec::new();
+    field.push(h_f("key", ps_jstr(ps_s("q"))));
+    field.push(h_f("description", ps_jstr(ps_s("ab"))));
+    let fields: Vec<JsonT> = Vec::new();
+    fields.push(h_jobj(field));
+    return fields;
+}
+
+fn h_m25_data() -> JsonT {
+    let data: Vec<JsonTField> = Vec::new();
+    data.push(h_f("requestID", ps_jstr(ps_s("r1"))));
+    data.push(h_f("fields", h_jarr(h_m25_fields())));
+    data.push(h_f("zzz", ps_jstr(h_rep(ps_s("z"), 3000))));
+    return h_jobj(data);
+}
+
+fn h_msg_i() {
+    h_msg_probe("m25", true, h_notif(h_m25_data()));
+    let fields26: Vec<JsonT> = Vec::new();
+    fields26.push(ps_jstr(ps_s("x")));
+    fields26.push(h_obj1("description", ps_jstr(h_rep(ps_s("d"), 2000))));
+    h_msg_probe("m26", true, h_notif(h_obj2("fields", h_jarr(fields26),
+        "zzz", ps_jstr(h_rep(ps_s("z"), 1500)))));
+    h_msg_probe("m27", true, h_notif(h_obj2("fields", h_jarr(Vec::new()),
+        "zzz", ps_jstr(h_rep(ps_s("z"), 3000)))));
+}
+
+fn h_msg_j_a(data: &Vec<JsonTField>) {
+    data.push(h_f("requestID", ps_jstr(ps_s("r1"))));
+    data.push(h_f("formID", ps_jstr(ps_s("f1"))));
+    data.push(h_f("replySessionID", ps_jstr(ps_s("s9"))));
+    data.push(h_f("kind", ps_jstr(ps_s("question"))));
+    data.push(h_f("fieldCount", ps_jnum_i64(3)));
+}
+
+fn h_msg_j_b(data: &Vec<JsonTField>) {
+    let dec: Vec<Str> = Vec::new();
+    dec.push(ps_s("once"));
+    data.push(h_f("decisions", h_arr_strs(dec)));
+    data.push(h_f("outcome", ps_jstr(ps_s("failed"))));
+    data.push(h_f("messageID", ps_jstr(ps_s("m1"))));
+    data.push(h_f("idleMessageID", ps_jstr(ps_s("i1"))));
+    data.push(h_f("background", h_obj1("build", ps_jnum_i64(2))));
+}
+
+fn h_msg_j() {
+    let data: Vec<JsonTField> = Vec::new();
+    h_msg_j_a(&data);
+    h_msg_j_b(&data);
+    h_msg_j2(data);
+}
+
+fn h_msg_j2(data: Vec<JsonTField>) {
+    data.push(h_f("zzz", ps_jstr(h_rep(ps_s("z"), 3000))));
+    data.push(h_f("truncated", h_jbool(false)));
+    h_msg_probe("m28", true, h_notif(h_jobj(data)));
+    h_msg_probe("m28b", true, h_notif_full(ps_s("n1"), 42, ps_s("T"),
+        ps_s("B"), true, h_obj2("zzz", ps_jstr(h_rep(ps_s("z"), 3000)),
+            "outcome", ps_jstr(ps_s("failed")))));
+    h_msg_probe("m29", true, h_notif(h_obj1("background",
+        h_obj1("k", ps_jstr(h_rep(ps_s("b"), 3000))))));
+}
+
+fn h_msg_k() {
+    let data: Vec<JsonTField> = Vec::new();
+    data.push(h_f("inlineReply", ps_jstr(h_rep(ps_s("i"), 1500))));
+    data.push(h_f("text", ps_jstr(h_rep(ps_s("t"), 2600))));
+    data.push(h_f("text", ps_jstr(ps_s("small"))));
+    h_msg_probe("m30", true, h_notif(h_jobj(data)));
+    h_msg_probe("m31", true, h_notif(h_obj2("truncated", h_jbool(false),
+        "text", ps_jstr(h_rep(ps_s("t"), 3000)))));
+    h_msg_probe("m34", true, h_notif_full(ps_s("n1"), 42, ps_s("T"),
+        h_rep(ps_s("b"), 300), false,
+        h_obj1("text", ps_jstr(h_rep(ps_s("t"), 2400)))));
+    h_msg_probe("m35", false, h_notif(h_obj1("zzz",
+        ps_jstr(h_rep(ps_s("z"), 3000)))));
+}
+
+fn h_m36_inner_a(inner: &Vec<JsonT>) {
+    inner.push(ps_jnum_i64(1));
+    inner.push(ps_jstr(ps_s("x")));
+    inner.push(h_jbool(true));
+}
+
+fn h_m36_inner() -> Vec<JsonT> {
+    let inner: Vec<JsonT> = Vec::new();
+    h_m36_inner_a(&inner);
+    inner.push(JsonT::JNull);
+    inner.push(h_obj1("b", JsonT::JNumber(ps_s("2.5e3"))));
+    return inner;
+}
+
+fn h_msg_l() {
+    h_msg_probe("m36", true, h_notif(h_obj2("a", h_jarr(h_m36_inner()),
+        "c", h_jobj(Vec::new()))));
+    let comb: Vec<i64> = Vec::new();
+    comb.push(204); comb.push(129);
+    h_msg_probe("m37", true, h_notif_full(ps_s("n1"), 42,
+        str_cat(h_emoji(), h_eacute()),
+        str_cat(ps_s("e"), h_bs(comb)), false,
+        h_obj1("u", ps_jstr(h_rep(h_emoji(), 10)))));
+    h_msg_probe("m38", true, h_notif(h_obj2("error",
+        h_err_obj(ps_jstr(h_rep(ps_s("e"), 2600)), true),
+        "truncated", h_jbool(false))));
+}
+
+fn h_msg_m() {
+    let items39: Vec<Str> = Vec::new();
+    items39.push(h_rep(ps_s("a"), 3000));
+    h_msg_probe("m39", true, h_notif(h_obj1("resources", h_arr_strs(items39))));
+    let items40: Vec<Str> = Vec::new();
+    items40.push(ps_s(""));
+    items40.push(h_rep(ps_s("b"), 3000));
+    h_msg_probe("m40", true, h_notif(h_obj1("resources", h_arr_strs(items40))));
+}
+
+fn h_m41_opts() -> Vec<JsonT> {
+    let opts: Vec<JsonT> = Vec::new();
+    opts.push(h_opt_desc(h_rep(ps_s("d"), 800)));
+    opts.push(h_opt_desc(h_rep(ps_s("d"), 800)));
+    return opts;
+}
+
+fn h_m41_field() -> JsonT {
+    let field: Vec<JsonTField> = Vec::new();
+    field.push(h_f("key", ps_jstr(ps_s("q"))));
+    field.push(h_f("options", h_jarr(h_m41_opts())));
+    field.push(h_f("description", ps_jstr(h_rep(ps_s("d"), 1500))));
+    return h_jobj(field);
+}
+
+fn h_m42_f1() -> JsonT {
+    let f1: Vec<JsonTField> = Vec::new();
+    f1.push(h_f("key", ps_jstr(ps_s("a"))));
+    f1.push(h_f("description", ps_jstr(ps_s("x"))));
+    return h_jobj(f1);
+}
+
+fn h_m42_f2() -> JsonT {
+    let f2: Vec<JsonTField> = Vec::new();
+    f2.push(h_f("key", ps_jstr(ps_s("b"))));
+    f2.push(h_f("description", ps_jstr(h_rep(ps_s("d"), 3000))));
+    return h_jobj(f2);
+}
+
+fn h_m42_fields() -> Vec<JsonT> {
+    let fields42: Vec<JsonT> = Vec::new();
+    fields42.push(h_m42_f1());
+    fields42.push(h_m42_f2());
+    return fields42;
+}
+
+fn h_msg_n() {
+    let fields: Vec<JsonT> = Vec::new();
+    fields.push(h_m41_field());
+    h_msg_probe("m41", true, h_notif(h_obj2("fields", h_jarr(fields),
+        "zzz", ps_jstr(h_rep(ps_s("z"), 300)))));
+    h_msg_probe("m42", true, h_notif(h_obj1("fields", h_jarr(h_m42_fields()))));
+    let items43: Vec<Str> = Vec::new();
+    items43.push(h_rep(ps_s("a"), 1000));
+    items43.push(h_rep(ps_s("b"), 1000));
+    items43.push(h_rep(ps_s("c"), 1000));
+    h_msg_probe("m43", true, h_notif(h_obj1("resources", h_arr_strs(items43))));
+}
+
+fn h_m44_field() -> JsonT {
+    let field: Vec<JsonTField> = Vec::new();
+    field.push(h_f("key", ps_jstr(ps_s("q"))));
+    field.push(h_f("options", ps_jstr(ps_s("nope"))));
+    field.push(h_f("description", ps_jstr(h_rep(ps_s("d"), 2000))));
+    return h_jobj(field);
+}
+
+fn h_m44_data() -> JsonT {
+    let fields: Vec<JsonT> = Vec::new();
+    fields.push(h_m44_field());
+    let data: Vec<JsonTField> = Vec::new();
+    data.push(h_f("fields", h_jarr(fields)));
+    data.push(h_f("zzz", ps_jstr(h_rep(ps_s("z"), 800))));
+    data.push(h_f("truncated", h_jbool(false)));
+    return h_jobj(data);
+}
+
+fn h_msg_o() {
+    h_msg_probe("m44", true, h_notif(h_m44_data()));
+    let errf: Vec<JsonTField> = Vec::new();
+    errf.push(h_f("message", ps_jstr(h_rep(h_emoji(), 1000))));
+    errf.push(h_f("code", ps_jnum_i64(1)));
+    h_msg_probe("m45", true, h_notif(h_obj2("error", h_jobj(errf),
+        "truncated", h_jbool(false))));
+}
+
+fn h_section_message() {
+    h_out(ps_s("== message"));
+    h_msg_a();
+    h_msg_b();
+    h_msg_c();
+    h_msg_d();
+    h_msg_e();
+    h_msg_f();
+    h_msg_g();
+    h_msg_h();
+    h_msg_i();
+    h_msg_j();
+    h_msg_k();
+    h_msg_l();
+    h_msg_m();
+    h_msg_n();
+    h_msg_o();
+    h_out(ps_s("DONE message"));
+}
+
+// ---------- S4: sender send/deliver ----------
+
+fn h_send(w: &PsWorld, n: PsNotif) {
+    ps_send(w, &n);
+}
+
+fn h_s01() {
+    let w: PsWorld = h_world();
+    w.paused = true;
+    h_std_target(&w, "s1", "d1");
+    h_send(&w, h_notif(h_jobj(Vec::new())));
+    h_done(&w, "s01");
+}
+
+fn h_s02() {
+    let w: PsWorld = h_world();
+    h_std_target(&w, "s2", "d1");
+    h_send(&w, h_notif(h_jobj(Vec::new())));
+    h_done(&w, "s02");
+}
+
+fn h_s03() {
+    let w: PsWorld = h_world();
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d_none"), ps_s("none"),
+        false, h_secret_ok(), ps_s("https://cb/d_none")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d_att"), ps_s("attention"),
+        false, h_secret_ok(), ps_s("https://cb/d_att")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d_all"), ps_s("all"),
+        false, h_secret_ok(), ps_s("https://cb/d_all")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d_weird"), ps_s("weird"),
+        false, h_secret_ok(), ps_s("https://cb/d_weird")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d_paused"), ps_s("all"),
+        true, h_secret_ok(), ps_s("https://cb/d_paused")));
+    h_send(&w, h_notif(h_jobj(Vec::new())));
+    h_send(&w, h_notif_full(ps_s("n2"), 42, ps_s("T"), ps_s("B"), true,
+        h_jobj(Vec::new())));
+    h_done(&w, "s03");
+}
+
+fn h_s04() {
+    let w: PsWorld = h_world();
+    let devs: Vec<Str> = Vec::new();
+    devs.push(ps_s("d0")); devs.push(ps_s("d2"));
+    h_kv_seed(&w, ps_s("push:sent:n1"), h_obj2("sessionID", ps_jstr(ps_s("s1")),
+        "devices", h_arr_strs(devs)));
+    h_std_target(&w, "s1", "d1");
+    h_std_target(&w, "s1", "d2");
+    h_std_target(&w, "s1", "d3");
+    h_send(&w, h_notif(h_jobj(Vec::new())));
+    h_done(&w, "s04");
+}
+
+fn h_s05() {
+    let w: PsWorld = h_world();
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d1"), ps_s("all"), false,
+        h_secret_ok(), ps_s("https://cb/one")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d1"), ps_s("all"), false,
+        h_secret_ok(), ps_s("https://cb/two")));
+    h_send(&w, h_notif(h_jobj(Vec::new())));
+    h_done(&w, "s05");
+}
+
+fn h_s06() {
+    let w: PsWorld = h_world();
+    h_kv_seed(&w, ps_s("push:sent:n1"), ps_jstr(ps_s("x")));
+    h_kv_seed(&w, ps_s("push:sent:n2"), h_obj1("devices", ps_jstr(ps_s("nope"))));
+    let items: Vec<JsonT> = Vec::new();
+    items.push(ps_jnum_i64(1));
+    items.push(ps_jstr(ps_s("d9")));
+    items.push(h_jbool(true));
+    items.push(JsonT::JNull);
+    h_kv_seed(&w, ps_s("push:sent:n3"), h_obj1("devices", h_jarr(items)));
+    h_kv_seed(&w, ps_s("push:sent:n4"), h_jobj(Vec::new()));
+    h_std_target(&w, "s1", "d1");
+    h_send(&w, h_notif_full(ps_s("n1"), 42, ps_s("T"), ps_s("B"), false,
+        h_jobj(Vec::new())));
+    h_send(&w, h_notif_full(ps_s("n2"), 42, ps_s("T"), ps_s("B"), false,
+        h_jobj(Vec::new())));
+    h_send(&w, h_notif_full(ps_s("n3"), 42, ps_s("T"), ps_s("B"), false,
+        h_jobj(Vec::new())));
+    h_send(&w, h_notif_full(ps_s("n4"), 42, ps_s("T"), ps_s("B"), false,
+        h_jobj(Vec::new())));
+    h_done(&w, "s06");
+}
+
+fn h_s07() {
+    let w: PsWorld = h_world();
+    h_std_target(&w, "s1", "d1");
+    h_send(&w, h_notif(h_obj1("a", ps_jnum_i64(1))));
+    h_open_last(&w, h_secret_ok(), ps_s("d1"));
+    h_done(&w, "s07");
+}
+
+fn h_post_case(name: string, script: Vec<i64>) {
+    let w: PsWorld = h_world();
+    w.post_script = script;
+    h_std_target(&w, "s1", "d1");
+    h_send(&w, h_notif(h_jobj(Vec::new())));
+    h_done(&w, name);
+}
+
+fn h_script1(a: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_script2(a: i64, b: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b);
+    return v;
+}
+
+fn h_script3(a: i64, b: i64, c: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c);
+    return v;
+}
+
+fn h_script4(a: i64, b: i64, c: i64, d: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c); v.push(d);
+    return v;
+}
+
+fn h_s08() {
+    h_post_case("s08a", h_script1(204));
+    h_post_case("s08b", h_script1(301));
+    h_post_case("s08c", h_script1(404));
+    h_post_case("s08d", h_script1(410));
+    h_post_case("s08e", h_script2(500, 200));
+    h_post_case("s08f", h_script3(500, 500, 500));
+    h_post_case("s08g", h_script4(503, 503, 503, 503));
+    h_post_case("s08h", h_script2(-1, 200));
+    h_post_case("s08i", h_script3(-1, -1, -1));
+    h_post_case("s08j", h_script2(500, 404));
+    h_post_case("s08k", h_script1(499));
+    h_post_case("s08l", h_script2(302, 200));
+    h_post_case("s08m", Vec::new());
+    h_post_case("s08n", h_script1(100));
+}
+
+fn h_s09() {
+    let w: PsWorld = h_world();
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d_bad"), ps_s("all"), false,
+        ps_s("!!!not-base64!!!"), ps_s("https://cb/d_bad")));
+    h_send(&w, h_notif(h_jobj(Vec::new())));
+    h_done(&w, "s09a");
+    let w2: PsWorld = h_world();
+    h_add_target(&w2, ps_s("s1"), h_target(ps_s("d_short"), ps_s("all"),
+        false, ps_s("AAAAAAAAAAAAAAAAAAAAAA=="), ps_s("https://cb/d_short")));
+    h_send(&w2, h_notif(h_jobj(Vec::new())));
+    h_done(&w2, "s09b");
+    let w3: PsWorld = h_world();
+    h_add_target(&w3, ps_s("s1"), h_target(ps_s("d_empty"), ps_s("all"),
+        false, ps_s(""), ps_s("https://cb/d_empty")));
+    h_send(&w3, h_notif(h_jobj(Vec::new())));
+    h_done(&w3, "s09c");
+    let w4: PsWorld = h_world();
+    h_add_target(&w4, ps_s("s1"), h_target(ps_s("d_bad"), ps_s("all"), false,
+        ps_s("!!!not-base64!!!"), ps_s("https://cb/d_bad")));
+    h_add_target(&w4, ps_s("s1"), h_target(ps_s("d_ok"), ps_s("all"), false,
+        h_secret_ok(), ps_s("https://cb/d_ok")));
+    h_send(&w4, h_notif(h_jobj(Vec::new())));
+    h_done(&w4, "s09d");
+}
+
+fn h_s10() {
+    let w: PsWorld = h_world();
+    w.post_script = h_script3(500, 200, 404);
+    h_std_target(&w, "s1", "d1");
+    h_std_target(&w, "s1", "d2");
+    h_send(&w, h_notif(h_jobj(Vec::new())));
+    h_done(&w, "s10");
+}
+
+fn h_s11() {
+    let w: PsWorld = h_world();
+    h_std_target(&w, "s1", "d1");
+    h_send(&w, h_notif(h_obj1("text", ps_jstr(h_rep(ps_s("t"), 3000)))));
+    h_open_last(&w, h_secret_ok(), ps_s("d1"));
+    h_done(&w, "s11");
+}
+
+fn h_s12() {
+    let w: PsWorld = h_world();
+    h_std_target(&w, "s2", "dx");
+    h_std_target(&w, "s1", "d1");
+    h_std_target(&w, "s2", "dy");
+    h_std_target(&w, "s1", "d2");
+    h_send(&w, h_notif(h_jobj(Vec::new())));
+    h_done(&w, "s12");
+}
+
+fn h_s13() {
+    let w: PsWorld = h_world();
+    h_std_target(&w, "s1", "d1");
+    h_send(&w, h_notif_full(ps_s("n1"), 42, ps_s("T"), h_rep(ps_s("b"), 250),
+        true, h_jobj(Vec::new())));
+    h_open_last(&w, h_secret_ok(), ps_s("d1"));
+    h_done(&w, "s13");
+}
+
+fn h_section_send() {
+    h_out(ps_s("== send"));
+    h_s01();
+    h_s02();
+    h_s03();
+    h_s04();
+    h_s05();
+    h_s06();
+    h_s07();
+    h_s08();
+    h_s09();
+    h_s10();
+    h_s11();
+    h_s12();
+    h_s13();
+}
+
+// ---------- S5: clear / clear_session ----------
+
+fn h_clear(w: &PsWorld, ids: Vec<Str>, time: i64) {
+    ps_clear(w, &ids, time);
+}
+
+fn h_ids1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ps_s(a));
+    return v;
+}
+
+fn h_ids2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ps_s(a)); v.push(ps_s(b));
+    return v;
+}
+
+fn h_ids3(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ps_s(a)); v.push(ps_s(b)); v.push(ps_s(c));
+    return v;
+}
+
+fn h_c01() {
+    let w: PsWorld = h_world();
+    h_std_target(&w, "s1", "d1");
+    h_std_target(&w, "s1", "d2");
+    h_send(&w, h_notif(h_jobj(Vec::new())));
+    h_clear(&w, h_ids1("n1"), 777);
+    h_open_last(&w, h_secret_ok(), ps_s("d2"));
+    h_clear(&w, h_ids1("n1"), 778);
+    h_done(&w, "c01");
+}
+
+fn h_c02() {
+    let w: PsWorld = h_world();
+    h_clear(&w, h_ids1("nope"), 1);
+    h_done(&w, "c02");
+    let w2: PsWorld = h_world();
+    h_kv_seed(&w2, ps_s("push:sent:n1"), ps_jstr(ps_s("str")));
+    h_kv_seed(&w2, ps_s("push:sent:n2"), ps_jnum_i64(5));
+    h_clear(&w2, h_ids2("n1", "n2"), 2);
+    h_done(&w2, "c03");
+}
+
+fn h_c04() {
+    let w: PsWorld = h_world();
+    h_std_target(&w, "s1", "d1");
+    h_kv_seed(&w, ps_s("push:sent:a"), h_jobj(Vec::new()));
+    h_kv_seed(&w, ps_s("push:sent:b"), h_obj1("devices", ps_jstr(ps_s("x"))));
+    let items: Vec<JsonT> = Vec::new();
+    items.push(ps_jnum_i64(1));
+    items.push(ps_jstr(ps_s("d1")));
+    items.push(JsonT::JNull);
+    h_kv_seed(&w, ps_s("push:sent:c"), h_obj1("devices", h_jarr(items)));
+    h_clear(&w, h_ids3("a", "b", "c"), 3);
+    h_done(&w, "c04");
+}
+
+fn h_c05() {
+    let w: PsWorld = h_world();
+    w.devices.push(h_target(ps_s("d1"), ps_s("all"), false, h_secret_ok(),
+        ps_s("https://cb/d1")));
+    let devs: Vec<Str> = Vec::new();
+    devs.push(ps_s("d1")); devs.push(ps_s("dX"));
+    h_kv_seed(&w, ps_s("push:sent:n1"), h_obj1("devices", h_arr_strs(devs)));
+    h_clear(&w, h_ids1("n1"), 4);
+    h_done(&w, "c05");
+}
+
+fn h_c06() {
+    let w: PsWorld = h_world();
+    h_std_target(&w, "s1", "d1");
+    h_send(&w, h_notif_full(ps_s("n1"), 42, ps_s("T"), ps_s("B"), false,
+        h_jobj(Vec::new())));
+    h_send(&w, h_notif_full(ps_s("n2"), 42, ps_s("T"), ps_s("B"), false,
+        h_jobj(Vec::new())));
+    h_clear(&w, h_ids3("n1", "nX", "n2"), 5);
+    h_done(&w, "c06");
+}
+
+fn h_c07() {
+    let w: PsWorld = h_world();
+    h_std_target(&w, "s1", "d1");
+    h_send(&w, h_notif(h_jobj(Vec::new())));
+    w.post_script = h_script1(410);
+    w.post_idx = 0;
+    h_clear(&w, h_ids1("n1"), 6);
+    h_done(&w, "c07a");
+    let w2: PsWorld = h_world();
+    h_std_target(&w2, "s1", "d1");
+    h_send(&w2, h_notif(h_jobj(Vec::new())));
+    w2.post_script = h_script2(500, 200);
+    w2.post_idx = 0;
+    h_clear(&w2, h_ids1("n1"), 6);
+    h_done(&w2, "c07b");
+}
+
+fn h_c08_seed_a(w: &PsWorld) {
+    let d1: Vec<Str> = Vec::new();
+    d1.push(ps_s("d1"));
+    let d2: Vec<Str> = Vec::new();
+    d2.push(ps_s("d2"));
+    h_kv_seed(w, ps_s("push:sent:a"), h_obj2("sessionID", ps_jstr(ps_s("s1")),
+        "devices", h_arr_strs(d1)));
+    h_kv_seed(w, ps_s("push:sent:b"), h_obj2("sessionID", ps_jstr(ps_s("s2")),
+        "devices", h_arr_strs(d2)));
+    let d2b: Vec<Str> = Vec::new();
+    d2b.push(ps_s("d2"));
+    h_kv_seed(w, ps_s("push:sent:c"), h_obj2("sessionID", ps_jstr(ps_s("s1")),
+        "devices", h_arr_strs(d2b)));
+}
+
+fn h_c08_seed_b(w: &PsWorld) {
+    h_kv_seed(w, ps_s("push:sent:d"), ps_jstr(ps_s("str")));
+    let d1b: Vec<Str> = Vec::new();
+    d1b.push(ps_s("d1"));
+    h_kv_seed(w, ps_s("push:sent:e"), h_obj1("devices", h_arr_strs(d1b)));
+    h_kv_seed(w, ps_s("other:key"), h_obj1("sessionID", ps_jstr(ps_s("s1"))));
+    let d1c: Vec<Str> = Vec::new();
+    d1c.push(ps_s("d1"));
+    h_kv_seed(w, ps_s("push:sent:f"), h_obj2("sessionID", ps_jnum_i64(5),
+        "devices", h_arr_strs(d1c)));
+}
+
+fn h_c08() {
+    let w: PsWorld = h_world();
+    h_std_target(&w, "s1", "d1");
+    h_std_target(&w, "s1", "d2");
+    h_c08_seed_a(&w);
+    h_c08_seed_b(&w);
+    ps_clear_session(&w, ps_s("s1"), 10);
+    ps_clear_session(&w, ps_s("s2"), 11);
+    ps_clear_session(&w, ps_s("sX"), 12);
+    h_done(&w, "c08");
+}
+
+fn h_c09() {
+    let w: PsWorld = h_world();
+    h_std_target(&w, "s1", "d1");
+    let d1: Vec<Str> = Vec::new();
+    d1.push(ps_s("d1"));
+    h_kv_seed(&w, ps_s("push:sent:a:b"), h_obj2("sessionID",
+        ps_jstr(ps_s("s1")), "devices", h_arr_strs(d1)));
+    ps_clear_session(&w, ps_s("s1"), 13);
+    h_open_last(&w, h_secret_ok(), ps_s("d1"));
+    h_done(&w, "c09");
+    let w2: PsWorld = h_world();
+    h_std_target(&w2, "s1", "d1");
+    h_send(&w2, h_notif(h_jobj(Vec::new())));
+    h_clear(&w2, h_ids1("n1"), 14);
+    h_send(&w2, h_notif(h_jobj(Vec::new())));
+    h_done(&w2, "c10");
+}
+
+fn h_section_clear() {
+    h_out(ps_s("== clear"));
+    h_c01();
+    h_c02();
+    h_c04();
+    h_c05();
+    h_c06();
+    h_c07();
+    h_c08();
+    h_c09();
+}
+
+// ---------- S6: watcher ----------
+
+fn h_fresh_watcher() -> PsWorld {
+    let w: PsWorld = h_world();
+    h_std_sessions(&w);
+    w.now = 1000;
+    return w;
+}
+
+fn h_ev_perm(request_id: string, session_id: string, action: string,
+    resources: Vec<JsonT>, save: Vec<Str>, message_set: bool,
+    message: Str, source_set: bool, source: JsonT) -> PsEvent {
+    let ev: PsEvent = h_ev_sess(7, session_id);
+    ev.request_id = ps_s(request_id);
+    ev.action = ps_s(action);
+    ev.resources = resources;
+    ev.save = save;
+    ev.message_set = message_set;
+    ev.message = message;
+    ev.source_set = source_set;
+    ev.source = source;
+    return ev;
+}
+
+fn h_ev_perm_simple(request_id: string, session_id: string) -> PsEvent {
+    return h_ev_perm(request_id, session_id, "bash", Vec::new(), Vec::new(),
+        false, ps_s(""), false, JsonT::JNull);
+}
+
+fn h_ev_viewed(session_id: string, created: i64) -> PsEvent {
+    let ev: PsEvent = h_ev_sess(10, session_id);
+    ev.created = created;
+    return ev;
+}
+
+fn h_ev_replied(request_id: string, session_id: string) -> PsEvent {
+    let ev: PsEvent = h_ev_sess(8, session_id);
+    ev.request_id = ps_s(request_id);
+    return ev;
+}
+
+fn h_w01() {
+    let w: PsWorld = h_fresh_watcher();
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_succ("s1", Some(ps_s("i1"))));
+    h_done(&w, "w01");
+    let w2: PsWorld = h_fresh_watcher();
+    h_watch(&w2, h_ev_succ("s1", None));
+    h_done(&w2, "w02");
+}
+
+fn h_w03() {
+    let w: PsWorld = h_fresh_watcher();
+    h_watch(&w, h_ev_sess(0, "s1"));
+    let errf: Vec<JsonTField> = Vec::new();
+    errf.push(h_f("message", ps_jstr(ps_s("boom"))));
+    errf.push(h_f("code", ps_jnum_i64(3)));
+    h_watch(&w, h_ev_fail("s1", None, true, h_jobj(errf)));
+    h_done(&w, "w03");
+    let w2: PsWorld = h_fresh_watcher();
+    h_watch(&w2, h_ev_sess(0, "s1"));
+    h_watch(&w2, h_ev_fail("s1", Some(ps_s("i9")), false, JsonT::JNull));
+    h_done(&w2, "w04");
+}
+
+fn h_w05() {
+    let w: PsWorld = h_fresh_watcher();
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_sess(3, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    h_done(&w, "w05");
+    let w2: PsWorld = h_fresh_watcher();
+    h_watch(&w2, h_ev_sess(0, "s2"));
+    h_watch(&w2, h_ev_succ("s2", None));
+    h_watch(&w2, h_ev_sess(0, "s3"));
+    h_watch(&w2, h_ev_succ("s3", None));
+    h_done(&w2, "w06");
+}
+
+fn h_w07() {
+    let w: PsWorld = h_fresh_watcher();
+    h_watch(&w, h_ev_sess(0, "cycA"));
+    h_watch(&w, h_ev_succ("cycA", None));
+    h_watch(&w, h_ev_sess(0, "cycB"));
+    h_watch(&w, h_ev_succ("cycB", None));
+    h_done(&w, "w07");
+    let w2: PsWorld = h_fresh_watcher();
+    h_watch(&w2, h_ev_sess(0, "orphan"));
+    h_watch(&w2, h_ev_succ("orphan", None));
+    h_watch(&w2, h_ev_sess(0, "nope"));
+    h_watch(&w2, h_ev_succ("nope", None));
+    h_done(&w2, "w08");
+}
+
+fn h_w10() {
+    let w: PsWorld = h_fresh_watcher();
+    w.has_devices = false;
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    h_watch(&w, h_ev_perm_simple("r1", "s1"));
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    h_done(&w, "w10");
+    let w2: PsWorld = h_fresh_watcher();
+    h_watch(&w2, h_ev_sess(0, "s5"));
+    h_watch(&w2, h_ev_succ("s5", None));
+    h_watch(&w2, h_ev_viewed("s5", 99999));
+    h_watch(&w2, h_ev_sess(0, "s5"));
+    h_watch(&w2, h_ev_fail("s5", None, false, JsonT::JNull));
+    h_done(&w2, "w11");
+}
+
+fn h_w12() {
+    let w: PsWorld = h_fresh_watcher();
+    h_watch(&w, h_ev_sess(0, "s4"));
+    h_watch(&w, h_ev_succ("s4", None));
+    h_watch(&w, h_ev_sess(0, "s7"));
+    h_watch(&w, h_ev_succ("s7", None));
+    h_watch(&w, h_ev_sess(0, "s8"));
+    h_watch(&w, h_ev_succ("s8", None));
+    h_done(&w, "w12");
+    let w2: PsWorld = h_fresh_watcher();
+    h_watch(&w2, h_ev_sess(0, "s6"));
+    h_watch(&w2, h_ev_succ("s6", None));
+    h_done(&w2, "w13");
+}
+
+fn h_w14() {
+    let w: PsWorld = h_fresh_watcher();
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    h_watch(&w, h_ev_viewed("s1", 5999));
+    h_watch(&w, h_ev_viewed("s1", 6000));
+    h_watch(&w, h_ev_viewed("s1", 7000));
+    h_watch(&w, h_ev_viewed("s1", 500));
+    h_watch(&w, h_ev_viewed("ghost", 99999));
+    h_done(&w, "w14");
+    let w2: PsWorld = h_fresh_watcher();
+    w2.now = 5000;
+    let idle_ev: PsEvent = h_ev_sess(13, "s1");
+    idle_ev.time = 2000;
+    h_watch(&w2, idle_ev);
+    h_watch(&w2, h_ev_viewed("s1", 6999));
+    h_watch(&w2, h_ev_viewed("s1", 7000));
+    h_done(&w2, "w15");
+}
+
+fn h_w16() {
+    let w: PsWorld = h_fresh_watcher();
+    w.now = 3000;
+    h_watch(&w, h_ev_sess(9, "s1"));
+    h_done(&w, "w16");
+    let w2: PsWorld = h_fresh_watcher();
+    h_watch(&w2, h_ev_sess(0, "s1"));
+    h_watch(&w2, h_ev_sess(12, "s1"));
+    h_watch(&w2, h_ev_succ("s1", None));
+    h_done(&w2, "w17");
+}
+
+fn h_w18() {
+    let w: PsWorld = h_fresh_watcher();
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_perm_simple("r1", "s1"));
+    h_watch(&w, h_ev_sess(11, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    h_watch(&w, h_ev_replied("r1", "s1"));
+    h_done(&w, "w18");
+}
+
+fn h_w19() {
+    let w: PsWorld = h_fresh_watcher();
+    let res1: Vec<Str> = Vec::new();
+    res1.push(ps_s("ls")); res1.push(ps_s("pwd"));
+    h_watch(&w, h_ev_perm("r1", "s1", "bash", h_arr_items_strs(res1),
+        Vec::new(), false, ps_s(""), false, JsonT::JNull));
+    let res2: Vec<JsonT> = Vec::new();
+    res2.push(ps_jnum_i64(3));
+    res2.push(h_obj1("p", ps_jstr(ps_s("/x"))));
+    let save: Vec<Str> = Vec::new();
+    save.push(ps_s("*.md"));
+    let srcf: Vec<JsonTField> = Vec::new();
+    srcf.push(h_f("type", ps_jstr(ps_s("tool"))));
+    srcf.push(h_f("name", ps_jstr(ps_s("x"))));
+    h_watch(&w, h_ev_perm("r2", "s1", "edit", res2, save, true,
+        ps_s("pls"), true, h_jobj(srcf)));
+    h_watch(&w, h_ev_replied("r1", "s1"));
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    h_done(&w, "w19");
+}
+
+fn h_arr_items_strs(items: Vec<Str>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(ps_jstr(items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_w20() {
+    let w: PsWorld = h_fresh_watcher();
+    h_watch(&w, h_ev_perm_simple("r9", "s2"));
+    h_done(&w, "w20");
+    let w2: PsWorld = h_fresh_watcher();
+    h_watch(&w2, h_ev_perm_simple("r1", "ghost2"));
+    h_watch(&w2, h_ev_sess(0, "ghost2"));
+    h_watch(&w2, h_ev_succ("ghost2", None));
+    h_done(&w2, "w21");
+    let w3: PsWorld = h_fresh_watcher();
+    h_watch(&w3, h_ev_replied("rX", "s1"));
+    h_done(&w3, "w22");
+}
+
+fn h_w23_opt_a() -> JsonT {
+    let opt_a: Vec<JsonTField> = Vec::new();
+    opt_a.push(h_f("label", ps_jstr(ps_s("A"))));
+    opt_a.push(h_f("value", ps_jstr(ps_s("A"))));
+    opt_a.push(h_f("description", ps_jstr(ps_s("da"))));
+    return h_jobj(opt_a);
+}
+
+fn h_w23_opt_b() -> JsonT {
+    let opt_b: Vec<JsonTField> = Vec::new();
+    opt_b.push(h_f("label", ps_jstr(ps_s("B"))));
+    opt_b.push(h_f("value", ps_jstr(ps_s("b"))));
+    return h_jobj(opt_b);
+}
+
+fn h_w23_opts() -> Vec<JsonT> {
+    let opts: Vec<JsonT> = Vec::new();
+    opts.push(h_w23_opt_a());
+    opts.push(h_w23_opt_b());
+    return opts;
+}
+
+fn h_w23_field_a(field: &Vec<JsonTField>) {
+    field.push(h_f("key", ps_jstr(ps_s("q1"))));
+    field.push(h_f("type", ps_jstr(ps_s("choices"))));
+    field.push(h_f("title", ps_jstr(ps_s("Pick"))));
+}
+
+fn h_w23_field() -> JsonT {
+    let field: Vec<JsonTField> = Vec::new();
+    h_w23_field_a(&field);
+    field.push(h_f("description", ps_jstr(ps_s("Choose one"))));
+    field.push(h_f("options", h_jarr(h_w23_opts())));
+    field.push(h_f("extra", ps_jstr(ps_s("dropme"))));
+    return h_jobj(field);
+}
+
+fn h_w23_meta() -> JsonT {
+    let srcf: Vec<JsonTField> = Vec::new();
+    srcf.push(h_f("type", ps_jstr(ps_s("tool"))));
+    srcf.push(h_f("name", ps_jstr(ps_s("ask"))));
+    let meta: Vec<JsonTField> = Vec::new();
+    meta.push(h_f("kind", ps_jstr(ps_s("question"))));
+    meta.push(h_f("source", h_jobj(srcf)));
+    return h_jobj(meta);
+}
+
+fn h_w23() {
+    let w: PsWorld = h_fresh_watcher();
+    let fields: Vec<JsonT> = Vec::new();
+    fields.push(h_w23_field());
+    h_watch(&w, h_ev_form("f1", "s1", "FormTitle", fields, true, h_w23_meta()));
+    h_done(&w, "w23");
+}
+
+fn h_w24_fa() -> Vec<JsonT> {
+    let fa: Vec<JsonTField> = Vec::new();
+    fa.push(h_f("key", ps_jstr(ps_s("q"))));
+    fa.push(h_f("description", ps_jstr(ps_s(""))));
+    fa.push(h_f("title", ps_jstr(ps_s("T2"))));
+    let fields_a: Vec<JsonT> = Vec::new();
+    fields_a.push(h_jobj(fa));
+    return fields_a;
+}
+
+fn h_w24_fb() -> Vec<JsonT> {
+    let fb: Vec<JsonTField> = Vec::new();
+    fb.push(h_f("key", ps_jstr(ps_s("q"))));
+    fb.push(h_f("title", ps_jstr(ps_s(""))));
+    let fields_b: Vec<JsonT> = Vec::new();
+    fields_b.push(h_jobj(fb));
+    return fields_b;
+}
+
+fn h_w24() {
+    let w: PsWorld = h_fresh_watcher();
+    h_watch(&w, h_ev_form("fa", "s1", "FormTitle", h_w24_fa(), true, h_qmeta()));
+    h_watch(&w, h_ev_form("fb", "s1", "EvT", h_w24_fb(), true, h_qmeta()));
+    h_watch(&w, h_ev_form("fc", "s1", "EvT", Vec::new(), true, h_qmeta()));
+    let fields_d: Vec<JsonT> = Vec::new();
+    fields_d.push(ps_jstr(ps_s("str")));
+    h_watch(&w, h_ev_form("fd", "s1", "EvT", fields_d, true, h_qmeta()));
+    h_done(&w, "w24");
+}
+
+fn h_w25() {
+    let w: PsWorld = h_fresh_watcher();
+    h_watch(&w, h_ev_form("f1", "s1", "FormTitle", Vec::new(), true,
+        h_obj1("kind", ps_jstr(ps_s("other")))));
+    h_watch(&w, h_ev_form("f1", "s1", "FormTitle", Vec::new(), false,
+        JsonT::JNull));
+    h_watch(&w, h_ev_form("f1", "s1", "FormTitle", Vec::new(), true,
+        ps_jstr(ps_s("x"))));
+    h_watch(&w, h_ev_form("f1", "s2", "FormTitle", Vec::new(), true,
+        h_qmeta()));
+    h_watch(&w, h_ev_form("f1", "s4", "FormTitle", Vec::new(), true,
+        h_qmeta()));
+    h_watch(&w, h_ev_form("f1", "nope", "FormTitle", Vec::new(), true,
+        h_qmeta()));
+    h_done(&w, "w25");
+}
+
+fn h_w27_meta1() -> JsonT {
+    let meta1: Vec<JsonTField> = Vec::new();
+    meta1.push(h_f("kind", ps_jstr(ps_s("question"))));
+    meta1.push(h_f("source", h_obj1("type", ps_jstr(ps_s("user")))));
+    return h_jobj(meta1);
+}
+
+fn h_w27_meta2() -> JsonT {
+    let meta2: Vec<JsonTField> = Vec::new();
+    meta2.push(h_f("kind", ps_jstr(ps_s("question"))));
+    meta2.push(h_f("source", ps_jstr(ps_s("str"))));
+    return h_jobj(meta2);
+}
+
+fn h_w26() {
+    let w: PsWorld = h_fresh_watcher();
+    let fields: Vec<JsonT> = Vec::new();
+    fields.push(h_obj1("type", ps_jstr(ps_s("choices"))));
+    fields.push(h_obj1("type", ps_jstr(ps_s("choices"))));
+    h_watch(&w, h_ev_form("f1", "s1", "FormTitle", fields, true, h_qmeta()));
+    let fields2: Vec<JsonT> = Vec::new();
+    fields2.push(h_obj1("type", ps_jstr(ps_s("text"))));
+    h_watch(&w, h_ev_form("f2", "s1", "FormTitle", fields2, true, h_qmeta()));
+    h_done(&w, "w26");
+    let w2: PsWorld = h_fresh_watcher();
+    h_watch(&w2, h_ev_form("f1", "s1", "FormTitle", Vec::new(), true,
+        h_w27_meta1()));
+    h_watch(&w2, h_ev_form("f2", "s1", "FormTitle", Vec::new(), true,
+        h_w27_meta2()));
+    h_done(&w2, "w27");
+}
+
+fn h_w28_opts_a(opts: &Vec<JsonT>) {
+    opts.push(h_obj1("description", ps_jstr(ps_s("only"))));
+    opts.push(h_obj1("value", ps_jstr(ps_s("v"))));
+    opts.push(h_obj1("label", ps_jstr(ps_s("L"))));
+}
+
+fn h_w28_fields() -> Vec<JsonT> {
+    let opts: Vec<JsonT> = Vec::new();
+    h_w28_opts_a(&opts);
+    opts.push(ps_jstr(ps_s("raw")));
+    opts.push(ps_jnum_i64(42));
+    let fields: Vec<JsonT> = Vec::new();
+    fields.push(h_obj1("options", h_jarr(opts)));
+    return fields;
+}
+
+fn h_w28() {
+    let w: PsWorld = h_fresh_watcher();
+    h_watch(&w, h_ev_form("f1", "s1", "FormTitle", h_w28_fields(), true,
+        h_qmeta()));
+    h_done(&w, "w28");
+    let w2: PsWorld = h_fresh_watcher();
+    h_watch(&w2, h_ev_form("f1", "s1", "FormTitle", Vec::new(), true,
+        h_qmeta()));
+    let replied: PsEvent = h_ev(5);
+    replied.form_id = ps_s("f1");
+    h_watch(&w2, replied);
+    let cancelled: PsEvent = h_ev(6);
+    cancelled.form_id = ps_s("f2");
+    h_watch(&w2, cancelled);
+    h_done(&w2, "w29");
+}
+
+fn h_w30() {
+    let w: PsWorld = h_fresh_watcher();
+    w.hook_mode = 1;
+    w.hook_title_set = true;
+    w.hook_title = ps_s("Edited");
+    w.hook_body_set = true;
+    w.hook_body = ps_s("NewBody");
+    w.hook_attention = 1;
+    w.hook_data_set = true;
+    w.hook_data = h_obj1("edited", h_jbool(true));
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    h_done(&w, "w30");
+}
+
+fn h_w31() {
+    let w: PsWorld = h_fresh_watcher();
+    w.hook_mode = 2;
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    w.hook_mode = 3;
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    h_done(&w, "w31");
+}
+
+fn h_w32() {
+    let w: PsWorld = h_fresh_watcher();
+    w.hook_mode = 1;
+    w.hook_clear = true;
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    h_watch(&w, h_ev_sess(9, "s1"));
+    w.hook_clear = false;
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    h_done(&w, "w32");
+}
+
+fn h_w33() {
+    let w: PsWorld = h_fresh_watcher();
+    w.hook_mode = 1;
+    w.hook_body_set = true;
+    w.hook_body = ps_s("HookBody");
+    w.hook_attention = 0;
+    h_watch(&w, h_ev_form("f1", "s1", "FormTitle", Vec::new(), true,
+        h_qmeta()));
+    h_watch(&w, h_ev_perm_simple("r1", "s1"));
+    h_done(&w, "w33");
+}
+
+fn h_w34() {
+    let w: PsWorld = h_fresh_watcher();
+    h_watch(&w, h_ev_perm_simple("r1", "s1"));
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_sess(3, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    h_done(&w, "w34");
+    let w2: PsWorld = h_fresh_watcher();
+    h_watch(&w2, h_ev_sess(0, "s1"));
+    h_watch(&w2, h_ev_sess(0, "s1"));
+    h_watch(&w2, h_ev_succ("s1", None));
+    h_watch(&w2, h_ev_succ("s1", None));
+    h_watch(&w2, h_ev_sess(0, "s1"));
+    h_watch(&w2, h_ev_fail("s1", None, true, ps_jstr(ps_s("oops"))));
+    h_done(&w2, "w35");
+}
+
+fn h_section_watcher() {
+    h_out(ps_s("== watcher"));
+    h_w01();
+    h_w03();
+    h_w05();
+    h_w07();
+    h_w10();
+    h_w12();
+    h_w14();
+    h_w16();
+    h_w18();
+    h_w19();
+    h_w20();
+    h_w23();
+    h_w24();
+    h_w25();
+    h_w26();
+    h_w28();
+    h_w30();
+    h_w31();
+    h_w32();
+    h_w33();
+    h_w34();
+}
+
+// ---------- S7: integration ----------
+
+fn h_i01() {
+    let w: PsWorld = h_world();
+    h_std_sessions(&w);
+    w.wire = 1;
+    w.now = 1000;
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d1"), ps_s("all"), false,
+        h_secret_ok(), ps_s("https://cb/d1")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d2"), ps_s("attention"),
+        false, h_secret_ok(), ps_s("https://cb/d2")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d3"), ps_s("none"), false,
+        h_secret_ok(), ps_s("https://cb/d3")));
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_succ("s1", Some(ps_s("i1"))));
+    h_open_last(&w, h_secret_ok(), ps_s("d1"));
+    w.now = 6000;
+    h_watch(&w, h_ev_viewed("s1", 6000));
+    h_open_last(&w, h_secret_ok(), ps_s("d1"));
+    h_done(&w, "i01");
+}
+
+fn h_i02() {
+    let w: PsWorld = h_world();
+    h_std_sessions(&w);
+    w.wire = 1;
+    w.now = 1000;
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d1"), ps_s("all"), false,
+        h_secret_ok(), ps_s("https://cb/d1")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d2"), ps_s("attention"),
+        false, h_secret_ok(), ps_s("https://cb/d2")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d3"), ps_s("none"), false,
+        h_secret_ok(), ps_s("https://cb/d3")));
+    let res: Vec<Str> = Vec::new();
+    res.push(h_rep(ps_s("r"), 100));
+    h_watch(&w, h_ev_perm("r1", "s1", "bash", h_arr_items_strs(res),
+        Vec::new(), false, ps_s(""), false, JsonT::JNull));
+    h_watch(&w, h_ev_replied("r1", "s1"));
+    h_done(&w, "i02");
+}
+
+fn h_i03_opt() -> JsonT {
+    let opt: Vec<JsonTField> = Vec::new();
+    opt.push(h_f("label", ps_jstr(ps_s("A"))));
+    opt.push(h_f("value", ps_jstr(ps_s("a"))));
+    opt.push(h_f("description", ps_jstr(h_rep(ps_s("d"), 1500))));
+    return h_jobj(opt);
+}
+
+fn h_i03_opts() -> Vec<JsonT> {
+    let opts: Vec<JsonT> = Vec::new();
+    opts.push(h_i03_opt());
+    opts.push(h_i03_opt());
+    return opts;
+}
+
+fn h_i03_field() -> JsonT {
+    let field: Vec<JsonTField> = Vec::new();
+    field.push(h_f("key", ps_jstr(ps_s("q"))));
+    field.push(h_f("type", ps_jstr(ps_s("choices"))));
+    field.push(h_f("options", h_jarr(h_i03_opts())));
+    field.push(h_f("description", ps_jstr(ps_s("Pick"))));
+    return h_jobj(field);
+}
+
+fn h_i03() {
+    let w: PsWorld = h_world();
+    h_std_sessions(&w);
+    w.wire = 1;
+    w.now = 1000;
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d1"), ps_s("all"), false,
+        h_secret_ok(), ps_s("https://cb/d1")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d2"), ps_s("attention"),
+        false, h_secret_ok(), ps_s("https://cb/d2")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d3"), ps_s("none"), false,
+        h_secret_ok(), ps_s("https://cb/d3")));
+    let fields: Vec<JsonT> = Vec::new();
+    fields.push(h_i03_field());
+    h_watch(&w, h_ev_form("f1", "s1", "FT", fields, true, h_qmeta()));
+    h_open_last(&w, h_secret_ok(), ps_s("d2"));
+    h_done(&w, "i03");
+}
+
+fn h_i04() {
+    let w: PsWorld = h_world();
+    h_std_sessions(&w);
+    w.wire = 1;
+    w.now = 1000;
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d1"), ps_s("all"), false,
+        h_secret_ok(), ps_s("https://cb/d1")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d2"), ps_s("attention"),
+        false, h_secret_ok(), ps_s("https://cb/d2")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d3"), ps_s("none"), false,
+        h_secret_ok(), ps_s("https://cb/d3")));
+    w.hook_mode = 1;
+    w.hook_attention = 1;
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    h_done(&w, "i04");
+}
+
+fn h_i05() {
+    let w: PsWorld = h_world();
+    h_std_sessions(&w);
+    w.wire = 1;
+    w.now = 1000;
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d1"), ps_s("all"), false,
+        h_secret_ok(), ps_s("https://cb/d1")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d2"), ps_s("attention"),
+        false, h_secret_ok(), ps_s("https://cb/d2")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d3"), ps_s("none"), false,
+        h_secret_ok(), ps_s("https://cb/d3")));
+    w.paused = true;
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_succ("s1", None));
+    h_done(&w, "i05");
+    let w2: PsWorld = h_world();
+    h_std_sessions(&w2);
+    w2.wire = 1;
+    w2.now = 1000;
+    h_add_target(&w2, ps_s("s1"), h_target(ps_s("d1"), ps_s("all"), false,
+        h_secret_ok(), ps_s("https://cb/d1")));
+    h_add_target(&w2, ps_s("s1"), h_target(ps_s("d2"), ps_s("attention"),
+        false, h_secret_ok(), ps_s("https://cb/d2")));
+    h_add_target(&w2, ps_s("s1"), h_target(ps_s("d3"), ps_s("none"), false,
+        h_secret_ok(), ps_s("https://cb/d3")));
+    w2.hook_mode = 1;
+    w2.hook_clear = true;
+    h_watch(&w2, h_ev_sess(0, "s1"));
+    h_watch(&w2, h_ev_succ("s1", None));
+    h_done(&w2, "i06");
+}
+
+fn h_i07() {
+    let w: PsWorld = h_world();
+    h_std_sessions(&w);
+    w.wire = 1;
+    w.now = 1000;
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d1"), ps_s("all"), false,
+        h_secret_ok(), ps_s("https://cb/d1")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d2"), ps_s("attention"),
+        false, h_secret_ok(), ps_s("https://cb/d2")));
+    h_add_target(&w, ps_s("s1"), h_target(ps_s("d3"), ps_s("none"), false,
+        h_secret_ok(), ps_s("https://cb/d3")));
+    h_watch(&w, h_ev_sess(0, "s1"));
+    h_watch(&w, h_ev_fail("s1", None, true,
+        h_obj1("message", ps_jstr(h_rep(ps_s("e"), 3000)))));
+    h_open_last(&w, h_secret_ok(), ps_s("d1"));
+    h_done(&w, "i07");
+}
+
+fn h_section_integration() {
+    h_out(ps_s("== integration"));
+    h_i01();
+    h_i02();
+    h_i03();
+    h_i04();
+    h_i05();
+    h_i07();
+}
+
+fn main() {
+    h_section_codepoints();
+    h_section_shorten();
+    h_section_message();
+    h_section_send();
+    h_section_clear();
+    h_section_watcher();
+    h_section_integration();
+    h_out(ps_s("ALL DONE"));
+}

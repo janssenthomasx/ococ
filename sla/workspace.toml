@@ -153,4 +153,5 @@ members = [
     "stream",
     "formatter",
     "session_store",
+    "push_sender",
 ]

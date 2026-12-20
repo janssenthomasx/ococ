@@ -1,0 +1,1983 @@
+// Push_sender -- SLA port of lib/push_sender.ml (sealed
+// notification delivery sender + event watcher state machine:
+// body 200-codepoint cap, 2600-byte truncation ladder, level
+// resolution, sent records, retry/remove-gone delivery, clear
+// semantics, viewed_after 5000ms).
+//
+// The OCaml original is written over injected targets/kv/post
+// (sender) and injected session lookup + send/clear/hook
+// (watcher). The port carries those injections as one PsWorld
+// record: scripted target rows, device registry, kv store,
+// POST result script, session table, clock and hook script,
+// plus the observable log (POST/SLEEP/GONE/KVSET/KVRM/WSEND/
+// WCLEAR/HOOK lines) the differential compares. PsWorld is
+// threaded as &PsWorld and mutated in place (index writes and
+// pushes on its Vec fields), mirroring the original's refs and
+// Hashtbls; Hashtbls are only ever probed by key in the
+// original, so linear assoc Vecs preserve observable behavior.
+//
+// Push_crypto.seal is the ported pc_seal with an injected
+// nonce (PsWorld.nonce): the original draws 12 random bytes
+// per seal, which no differential can reproduce; the oracle
+// pins Machine_link.random_bytes to the same bytes (G176).
+// Tui_util.codepoints is mirrored locally (ps_decode /
+// ps_codepoint_strings, G177): the strict UTF-8 decode with
+// U+FFFD replacement, transcribed from lib/tui_util.ml.
+// Json.t is JsonT (json crate); printing is a local
+// shared-&Vec<u8> printer (ps_jw*) mirroring lib/json.ml
+// to_string escape rules, as in free_models (G127).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../push_crypto/src/push_crypto.sla"
+
+// ---------- small helpers ----------
+
+fn ps_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn ps_i64_str(v: i64) -> Str {
+    if v == 0 { return ps_s("0"); };
+    let neg: bool = v < 0;
+    let n: u64 = 0;
+    if neg { n = (0 - v) as u64; } else { n = v as u64; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ps_byte_str(c: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(c as u8);
+    return str_from_vec(v);
+}
+
+fn ps_ellipsis() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(226 as u8);
+    v.push(128 as u8);
+    v.push(166 as u8);
+    return str_from_vec(v);
+}
+
+// OCaml String.trim: strips ' ', '\t', '\n', '\r', '\012'.
+fn ps_is_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+fn ps_trim(s: Str) -> Str {
+    let n: i64 = s.len as i64;
+    let lo: i64 = 0;
+    while lo < n && ps_is_trim_byte(str_byte(s, lo as u64)) {
+        lo = lo + 1;
+    }
+    let hi: i64 = n;
+    while hi > lo && ps_is_trim_byte(str_byte(s, (hi - 1) as u64)) {
+        hi = hi - 1;
+    }
+    return str_sub(s, lo as u64, (hi - lo) as u64);
+}
+
+fn ps_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    let i: u64 = 0;
+    while i < prefix.len {
+        if str_byte(s, i) != str_byte(prefix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ps_strs_contains(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------- JSON printing (lib/json.ml to_string) ----------
+
+fn ps_jw_lit(out: &Vec<u8>, lit: string) {
+    let s: Str = ps_s(lit);
+    let i: u64 = 0;
+    while i < s.len { out.push(str_byte(s, i) as u8); i = i + 1; };
+}
+
+fn ps_jw_str(out: &Vec<u8>, s: Str) {
+    let i: u64 = 0;
+    while i < s.len { out.push(str_byte(s, i) as u8); i = i + 1; };
+}
+
+fn ps_hex_digit(n: u64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (87 + n) as u8;
+}
+
+fn ps_jw_escape_byte(out: &Vec<u8>, c: i64) {
+    if c == 34 { out.push(92); out.push(34); return; };
+    if c == 92 { out.push(92); out.push(92); return; };
+    if c == 10 { out.push(92); out.push(110); return; };
+    if c == 13 { out.push(92); out.push(114); return; };
+    if c == 9 { out.push(92); out.push(116); return; };
+    if c == 8 { out.push(92); out.push(98); return; };
+    if c == 12 { out.push(92); out.push(102); return; };
+    if c < 32 {
+        out.push(92);
+        out.push(117);
+        out.push(48);
+        out.push(48);
+        out.push(ps_hex_digit((c >> 4) as u64));
+        out.push(ps_hex_digit((c & 15) as u64));
+        return;
+    };
+    out.push(c as u8);
+}
+
+fn ps_jw_escape(out: &Vec<u8>, s: Str) {
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len { ps_jw_escape_byte(out, str_byte(s, i)); i = i + 1; };
+    out.push(34);
+}
+
+fn ps_jw_array(items: &Vec<JsonT>, out: &Vec<u8>) {
+    out.push(91);
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out.push(44); };
+        ps_jw(&items[i], out);
+        i = i + 1;
+    }
+    out.push(93);
+}
+
+fn ps_jw_object(fields: &Vec<JsonTField>, out: &Vec<u8>) {
+    out.push(123);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out.push(44); };
+        ps_jw_escape(out, fields[i].key);
+        out.push(58);
+        ps_jw(&fields[i].value, out);
+        i = i + 1;
+    }
+    out.push(125);
+}
+
+fn ps_jw(v: &JsonT, out: &Vec<u8>) {
+    match v {
+        JsonT::JNull => { ps_jw_lit(out, "null"); },
+        JsonT::JBool(b) => {
+            if b { ps_jw_lit(out, "true"); } else { ps_jw_lit(out, "false"); };
+        },
+        JsonT::JNumber(s) => { ps_jw_str(out, s); },
+        JsonT::JString(s) => { ps_jw_escape(out, s); },
+        JsonT::JArray(items) => {
+            let it: Vec<JsonT> = items;
+            ps_jw_array(&it, out);
+        },
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            ps_jw_object(&fs, out);
+        }
+    };
+}
+
+fn ps_json_to_string(v: &JsonT) -> Str {
+    let out: Vec<u8> = Vec::new();
+    ps_jw(v, &out);
+    return str_from_vec(out);
+}
+
+fn ps_json_bytes(v: &JsonT) -> i64 {
+    let out: Vec<u8> = Vec::new();
+    ps_jw(v, &out);
+    return len(out);
+}
+
+// Escaped byte length of s inside a JSON string literal:
+// json_bytes (Json.String s) - 2, via escape_into's rules.
+fn ps_escaped_len(s: Str) -> i64 {
+    let total: i64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 34 || c == 92 || c == 10 || c == 13 || c == 9 || c == 8 || c == 12 {
+            total = total + 2;
+        } else if c < 32 {
+            total = total + 6;
+        } else {
+            total = total + 1;
+        };
+        i = i + 1;
+    }
+    return total;
+}
+
+// ---------- JsonT field helpers ----------
+
+fn ps_field(key: Str, value: JsonT) -> JsonTField {
+    return JsonTField { key: key, value: value };
+}
+
+fn ps_jstr(s: Str) -> JsonT {
+    return JsonT::JString(s);
+}
+
+fn ps_jnum_i64(v: i64) -> JsonT {
+    return JsonT::JNumber(ps_i64_str(v));
+}
+
+fn ps_fields_of(v: &JsonT) -> Vec<JsonTField> {
+    return match v {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            json_t_clone_fields(&fs)
+        },
+        _ => { Vec::new() }
+    };
+}
+
+fn ps_assoc(fields: &Vec<JsonTField>, name: Str) -> Option<JsonT> {
+    return json_find_in_fields(name, fields);
+}
+
+fn ps_mem_assoc(fields: &Vec<JsonTField>, name: Str) -> bool {
+    return match ps_assoc(fields, name) {
+        Some(v) => { true },
+        None => { false }
+    };
+}
+
+fn ps_string_field(fields: &Vec<JsonTField>, name: Str) -> Option<Str> {
+    return match ps_assoc(fields, name) {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+}
+
+// OCaml set_field: replaces EVERY field with this name, else
+// appends at the end.
+fn ps_set_field(fields: Vec<JsonTField>, name: Str, value: JsonT) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let replaced: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) {
+            out.push(ps_field(fields[i].key, json_t_clone(&value)));
+            replaced = true;
+        } else {
+            out.push(ps_field(fields[i].key, json_t_clone(&fields[i].value)));
+        };
+        i = i + 1;
+    }
+    if !replaced {
+        out.push(ps_field(name, json_t_clone(&value)));
+    };
+    return out;
+}
+
+// OCaml List.remove_assoc: drops the FIRST field with this name.
+fn ps_drop_field(fields: Vec<JsonTField>, name: Str) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let dropped: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !dropped && str_equal(fields[i].key, name) {
+            dropped = true;
+        } else {
+            out.push(ps_field(fields[i].key, json_t_clone(&fields[i].value)));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ps_filter_fields(fields: Vec<JsonTField>, keep: &Vec<Str>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if ps_strs_contains(keep, fields[i].key) {
+            out.push(ps_field(fields[i].key, json_t_clone(&fields[i].value)));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- code points (Tui_util.codepoints mirror) ----------
+
+struct PsDec {
+    cp: i64,
+    step: i64,
+}
+
+fn ps_cont(s: Str, j: i64) -> bool {
+    if j >= (s.len as i64) { return false; };
+    let b: i64 = str_byte(s, j as u64);
+    return b >= 128 && b < 192;
+}
+
+// Tui_util.decode: strict UTF-8 at i, (U+FFFD, 1) when invalid.
+fn ps_decode(s: Str, i: i64) -> PsDec {
+    let n: i64 = s.len as i64;
+    let c: i64 = str_byte(s, i as u64);
+    if c < 128 {
+        return PsDec { cp: c, step: 1 };
+    };
+    if c >= 194 && c < 224 && ps_cont(s, i + 1) {
+        let cp: i64 = ((c & 31) << 6) | (str_byte(s, (i + 1) as u64) & 63);
+        return PsDec { cp: cp, step: 2 };
+    };
+    if c >= 224 && c < 240 && i + 2 < n && ps_cont(s, i + 1) && ps_cont(s, i + 2) {
+        let b1: i64 = str_byte(s, (i + 1) as u64);
+        let ok: bool = true;
+        if c == 224 && b1 < 160 { ok = false; };
+        if c == 237 && b1 >= 160 { ok = false; };
+        if ok {
+            let cp: i64 = ((c & 15) << 12) | ((b1 & 63) << 6)
+                | (str_byte(s, (i + 2) as u64) & 63);
+            return PsDec { cp: cp, step: 3 };
+        };
+    };
+    if c >= 240 && c <= 244 && i + 3 < n && ps_cont(s, i + 1) && ps_cont(s, i + 2)
+        && ps_cont(s, i + 3) {
+        let b1: i64 = str_byte(s, (i + 1) as u64);
+        let ok: bool = true;
+        if c == 240 && b1 < 144 { ok = false; };
+        if c == 244 && b1 >= 144 { ok = false; };
+        if ok {
+            let cp: i64 = ((c & 7) << 18) | ((b1 & 63) << 12)
+                | ((str_byte(s, (i + 2) as u64) & 63) << 6)
+                | (str_byte(s, (i + 3) as u64) & 63);
+            return PsDec { cp: cp, step: 4 };
+        };
+    };
+    return PsDec { cp: 65533, step: 1 };
+}
+
+fn ps_replacement() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(239 as u8);
+    v.push(191 as u8);
+    v.push(189 as u8);
+    return str_from_vec(v);
+}
+
+fn ps_codepoint_strings(s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < (s.len as i64) {
+        let d: PsDec = ps_decode(s, i);
+        let text: Str = str_sub(s, i as u64, d.step as u64);
+        if d.cp == 65533 && d.step == 1 && str_byte(s, i as u64) >= 128 {
+            text = ps_replacement();
+        };
+        out.push(text);
+        i = i + d.step;
+    }
+    return out;
+}
+
+fn ps_concat_parts(parts: &Vec<Str>, from: i64, upto: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = from;
+    while i < upto {
+        ps_jw_str(&out, parts[i]);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ps_take_codepoints(n: i64, s: Str) -> Str {
+    let parts: Vec<Str> = ps_codepoint_strings(s);
+    if len(parts) <= n { return s; };
+    return ps_concat_parts(&parts, 0, n);
+}
+
+fn ps_last_codepoints(n: i64, s: Str) -> Str {
+    let parts: Vec<Str> = ps_codepoint_strings(s);
+    let total: i64 = len(parts);
+    if total <= n { return s; };
+    return ps_concat_parts(&parts, total - n, total);
+}
+
+fn ps_max_body_chars() -> i64 { return 200; }
+fn ps_max_message_bytes() -> i64 { return 2600; }
+fn ps_attempts() -> i64 { return 3; }
+fn ps_viewed_after_ms() -> i64 { return 5000; }
+
+fn ps_capped_body(body: Str) -> Str {
+    let parts: Vec<Str> = ps_codepoint_strings(body);
+    if len(parts) > ps_max_body_chars() {
+        return str_cat(ps_concat_parts(&parts, 0, ps_max_body_chars() - 1),
+            ps_ellipsis());
+    };
+    return body;
+}
+
+// sender.ts shorten: drop code points from the end until the
+// JSON saving covers needed plus the ellipsis; None when
+// nothing is left.
+fn ps_shorten(text: Str, needed: i64) -> Option<Str> {
+    let parts: Vec<Str> = ps_codepoint_strings(text);
+    let keep: i64 = len(parts);
+    let dropped: i64 = 0;
+    while keep > 0 && dropped < needed + 3 {
+        dropped = dropped + ps_escaped_len(parts[keep - 1]);
+        keep = keep - 1;
+    }
+    if keep == 0 { return None; };
+    return Some(str_cat(ps_concat_parts(&parts, 0, keep), ps_ellipsis()));
+}
+
+// ---------- notification + message_json ladder ----------
+
+struct PsNotif {
+    id: Str,
+    type_: Str,
+    session_id: Str,
+    directory: Str,
+    time: i64,
+    title: Str,
+    body: Str,
+    data: JsonT,
+    attention: bool,
+}
+
+fn ps_build_head_a(fields: &Vec<JsonTField>, notif: &PsNotif) {
+    fields.push(ps_field(ps_s("v"), ps_jnum_i64(1)));
+    fields.push(ps_field(ps_s("type"), ps_jstr(notif.type_)));
+    fields.push(ps_field(ps_s("id"), ps_jstr(notif.id)));
+    fields.push(ps_field(ps_s("time"), ps_jnum_i64(notif.time)));
+}
+
+fn ps_build_head_b(fields: &Vec<JsonTField>, notif: &PsNotif, directory: bool) {
+    fields.push(ps_field(ps_s("sessionID"), ps_jstr(notif.session_id)));
+    if directory {
+        fields.push(ps_field(ps_s("directory"), ps_jstr(notif.directory)));
+    };
+    if notif.attention {
+        fields.push(ps_field(ps_s("attention"), JsonT::JBool(true)));
+    };
+}
+
+fn ps_build_head(fields: &Vec<JsonTField>, notif: &PsNotif, directory: bool) {
+    ps_build_head_a(fields, notif);
+    ps_build_head_b(fields, notif, directory);
+}
+
+fn ps_build_tail(fields: &Vec<JsonTField>, notif: &PsNotif,
+    data: &Vec<JsonTField>) {
+    fields.push(ps_field(ps_s("title"), ps_jstr(notif.title)));
+    fields.push(ps_field(ps_s("body"), ps_jstr(ps_capped_body(notif.body))));
+    let cloned: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(data) {
+        cloned.push(ps_field(data[i].key, json_t_clone(&data[i].value)));
+        i = i + 1;
+    }
+    fields.push(ps_field(ps_s("data"), JsonT::JObject(cloned)));
+}
+
+fn ps_build(notif: &PsNotif, directory: bool, data: &Vec<JsonTField>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ps_build_head(&fields, notif, directory);
+    ps_build_tail(&fields, notif, data);
+    return JsonT::JObject(fields);
+}
+
+fn ps_build_fallback(notif: &PsNotif, data: &Vec<JsonTField>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ps_build_head(&fields, notif, false);
+    ps_build_tail(&fields, notif, data);
+    return JsonT::JObject(fields);
+}
+
+fn ps_fits(notif: &PsNotif, directory: bool, data: &Vec<JsonTField>) -> bool {
+    let built: JsonT = ps_build(notif, directory, data);
+    return ps_json_bytes(&built) <= ps_max_message_bytes();
+}
+
+fn ps_over(notif: &PsNotif, directory: bool, data: &Vec<JsonTField>) -> i64 {
+    let built: JsonT = ps_build(notif, directory, data);
+    return ps_json_bytes(&built) - ps_max_message_bytes();
+}
+
+fn ps_cut(data: Vec<JsonTField>) -> Vec<JsonTField> {
+    return ps_set_field(data, ps_s("truncated"), JsonT::JBool(true));
+}
+
+// Resources rung helper: cut_to over a candidate kept list.
+fn ps_cut_to(data: &Vec<JsonTField>, kept: &Vec<JsonT>, total: i64) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = ps_set_field(json_t_clone_fields(data),
+        ps_s("resources"), JsonT::JArray(json_t_clone_items(kept)));
+    if len(kept) < total {
+        fields = ps_set_field(fields, ps_s("resourceCount"), ps_jnum_i64(total));
+    };
+    return ps_set_field(fields, ps_s("truncated"), JsonT::JBool(true));
+}
+
+fn ps_over_with(notif: &PsNotif, directory: bool, data: &Vec<JsonTField>,
+    kept: &Vec<JsonT>, total: i64) -> i64 {
+    let probe: Vec<JsonTField> = ps_cut_to(data, kept, total);
+    return ps_over(notif, directory, &probe);
+}
+
+fn ps_clone_items_from(items: &Vec<JsonT>, from: i64) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = from;
+    while i < len(items) {
+        out.push(json_t_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Rung 4: resources keep in order while they fit; the first
+// string that does not is shortened if that fits, rest dropped.
+struct PsResStep {
+    done: bool,
+    kept: Vec<JsonT>,
+    out: Vec<JsonTField>,
+}
+
+fn ps_items_plus(kept: &Vec<JsonT>, extra: JsonT) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(kept) {
+        out.push(json_t_clone(&kept[i]));
+        i = i + 1;
+    }
+    out.push(json_t_clone(&extra));
+    return out;
+}
+
+fn ps_res_step_string(notif: &PsNotif, directory: bool,
+    data: &Vec<JsonTField>, kept: &Vec<JsonT>, text: Str,
+    total: i64) -> PsResStep {
+    let cand: Vec<JsonT> = ps_items_plus(kept, ps_jstr(text));
+    let bytes: i64 = ps_over_with(notif, directory, data, &cand, total);
+    if bytes <= 0 {
+        return PsResStep { done: false, kept: cand, out: Vec::new() };
+    };
+    return match ps_shorten(text, bytes) {
+        Some(short) => {
+            let with_short: Vec<JsonT> = ps_items_plus(kept, ps_jstr(short));
+            PsResStep { done: true, kept: Vec::new(),
+                out: ps_cut_to(data, &with_short, total) }
+        },
+        None => {
+            PsResStep { done: true, kept: Vec::new(),
+                out: ps_cut_to(data, kept, total) }
+        }
+    };
+}
+
+fn ps_ladder_resources(notif: &PsNotif, directory: bool,
+    data: Vec<JsonTField>) -> Vec<JsonTField> {
+    let resources: Vec<JsonT> = Vec::new();
+    let is_array: bool = false;
+    match ps_assoc(&data, ps_s("resources")) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => {
+                    let it: Vec<JsonT> = items;
+                    resources = json_t_clone_items(&it);
+                    is_array = true;
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    if !is_array { return data; };
+    let total: i64 = len(resources);
+    let kept: Vec<JsonT> = Vec::new();
+    let idx: i64 = 0;
+    let done: bool = false;
+    let out: Vec<JsonTField> = data;
+    while !done && idx < total {
+        let item: JsonT = json_t_clone(&resources[idx]);
+        match json_as_string(&item) {
+            Some(text) => {
+                let step: PsResStep = ps_res_step_string(notif, directory,
+                    &data, &kept, text, total);
+                kept = step.kept;
+                out = step.out;
+                done = step.done;
+                if !done { idx = idx + 1; };
+            },
+            None => {
+                kept.push(item);
+                idx = idx + 1;
+            }
+        };
+    }
+    if !done {
+        out = ps_cut_to(&data, &kept, total);
+    };
+    return out;
+}
+
+fn ps_first_field(data: &Vec<JsonTField>) -> Option<Vec<JsonTField>> {
+    return match ps_assoc(data, ps_s("fields")) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => {
+                    if len(items) > 0 {
+                        match items[0] {
+                            JsonT::JObject(f) => { Some(json_t_clone_fields(&f)) },
+                            _ => { None }
+                        }
+                    } else {
+                        None
+                    }
+                },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn ps_replace_first_field(data: Vec<JsonTField>,
+    field: Vec<JsonTField>) -> Vec<JsonTField> {
+    let fields_v: Option<JsonT> = ps_assoc(&data, ps_s("fields"));
+    let rest: Vec<JsonT> = Vec::new();
+    let ok: bool = false;
+    match fields_v {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => {
+                    if len(items) > 0 {
+                        rest = ps_clone_items_from(&items, 1);
+                        ok = true;
+                    };
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    if !ok { return data; };
+    let new_items: Vec<JsonT> = Vec::new();
+    new_items.push(JsonT::JObject(field));
+    let i: i64 = 0;
+    while i < len(rest) {
+        new_items.push(json_t_clone(&rest[i]));
+        i = i + 1;
+    }
+    return ps_set_field(data, ps_s("fields"), JsonT::JArray(new_items));
+}
+
+// Rung 5: strip option descriptions of the first field.
+fn ps_any_option_desc(options: &Vec<JsonT>) -> bool {
+    let i: i64 = 0;
+    while i < len(options) {
+        match options[i] {
+            JsonT::JObject(of) => {
+                let fs: Vec<JsonTField> = of;
+                if ps_mem_assoc(&fs, ps_s("description")) { return true; };
+            },
+            _ => {}
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ps_strip_one_option(option: &JsonT) -> JsonT {
+    return match option {
+        JsonT::JObject(of) => {
+            let fs: Vec<JsonTField> = of;
+            let keep: Vec<Str> = Vec::new();
+            keep.push(ps_s("label"));
+            keep.push(ps_s("value"));
+            JsonT::JObject(ps_filter_fields(json_t_clone_fields(&fs), &keep))
+        },
+        _ => { json_t_clone(option) }
+    };
+}
+
+fn ps_ladder_options(data: Vec<JsonTField>) -> Vec<JsonTField> {
+    let field: Vec<JsonTField> = Vec::new();
+    let have_field: bool = false;
+    match ps_first_field(&data) {
+        Some(f) => { field = f; have_field = true; },
+        None => {}
+    };
+    if !have_field { return data; };
+    let options: Vec<JsonT> = Vec::new();
+    let have_options: bool = false;
+    match ps_assoc(&field, ps_s("options")) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => {
+                    let it: Vec<JsonT> = items;
+                    options = json_t_clone_items(&it);
+                    have_options = true;
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    if !have_options { return data; };
+    if !ps_any_option_desc(&options) { return data; };
+    let stripped: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(options) {
+        stripped.push(ps_strip_one_option(&options[i]));
+        i = i + 1;
+    }
+    let new_field: Vec<JsonTField> = ps_set_field(field, ps_s("options"),
+        JsonT::JArray(stripped));
+    return ps_cut(ps_replace_first_field(data, new_field));
+}
+
+// Rung 6: shorten the first field's description.
+fn ps_ladder_description(notif: &PsNotif, directory: bool,
+    data: Vec<JsonTField>) -> Vec<JsonTField> {
+    let first: Option<Vec<JsonTField>> = ps_first_field(&data);
+    let field: Vec<JsonTField> = Vec::new();
+    let have_field: bool = false;
+    match first {
+        Some(f) => { field = f; have_field = true; },
+        None => {}
+    };
+    if !have_field { return data; };
+    let desc: Option<Str> = ps_string_field(&field, ps_s("description"));
+    let text: Str = ps_s("");
+    let have_text: bool = false;
+    match desc {
+        Some(t) => { text = t; have_text = true; },
+        None => {}
+    };
+    if !have_text { return data; };
+    return match ps_shorten(text, ps_over(notif, directory, &data)) {
+        Some(short) => {
+            ps_cut(ps_replace_first_field(data,
+                ps_set_field(field, ps_s("description"), ps_jstr(short))))
+        },
+        None => { data }
+    };
+}
+
+// Rung 3: shorten error.message.
+fn ps_ladder_error(notif: &PsNotif, directory: bool,
+    data: Vec<JsonTField>) -> Vec<JsonTField> {
+    let err_v: Option<JsonT> = ps_assoc(&data, ps_s("error"));
+    let err_fields: Vec<JsonTField> = Vec::new();
+    let have_err: bool = false;
+    match err_v {
+        Some(v) => {
+            match v {
+                JsonT::JObject(f) => {
+                    err_fields = json_t_clone_fields(&f);
+                    have_err = true;
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    if !have_err { return data; };
+    let msg: Option<Str> = ps_string_field(&err_fields, ps_s("message"));
+    let text: Str = ps_s("");
+    let have_text: bool = false;
+    match msg {
+        Some(t) => { text = t; have_text = true; },
+        None => {}
+    };
+    if !have_text { return data; };
+    return match ps_shorten(text, ps_over(notif, directory, &data)) {
+        Some(short) => {
+            ps_cut(ps_set_field(data, ps_s("error"),
+                JsonT::JObject(ps_set_field(err_fields, ps_s("message"),
+                    ps_jstr(short)))))
+        },
+        None => { data }
+    };
+}
+
+// The truncation ladder over the data object; returns the
+// message JSON text. Mirrors sender.ts message().
+fn ps_message_json(notif: &PsNotif, directory: bool) -> Str {
+    let data: Vec<JsonTField> = ps_fields_of(&notif.data);
+    if ps_fits(notif, directory, &data) {
+        let built0: JsonT = ps_build(notif, directory, &data);
+        return ps_json_to_string(&built0);
+    };
+    // 1. inlineReply, 2. text
+    let names: Vec<Str> = Vec::new();
+    names.push(ps_s("inlineReply"));
+    names.push(ps_s("text"));
+    let i: i64 = 0;
+    while i < len(names) {
+        if !ps_fits(notif, directory, &data) && ps_mem_assoc(&data, names[i]) {
+            data = ps_cut(ps_drop_field(data, names[i]));
+        };
+        i = i + 1;
+    }
+    // 3. error.message
+    if !ps_fits(notif, directory, &data) {
+        data = ps_ladder_error(notif, directory, data);
+    };
+    // 4. resources
+    if !ps_fits(notif, directory, &data) {
+        data = ps_ladder_resources(notif, directory, data);
+    };
+    // 5. option descriptions of the first field
+    if !ps_fits(notif, directory, &data) {
+        data = ps_ladder_options(data);
+    };
+    // 6. its description
+    if !ps_fits(notif, directory, &data) {
+        data = ps_ladder_description(notif, directory, data);
+    };
+    if ps_fits(notif, directory, &data) {
+        let built1: JsonT = ps_build(notif, directory, &data);
+        return ps_json_to_string(&built1);
+    };
+    // Final fallback: keep only the identifying data, drop the
+    // directory.
+    let keep: Vec<Str> = Vec::new();
+    keep.push(ps_s("requestID"));
+    keep.push(ps_s("formID"));
+    keep.push(ps_s("replySessionID"));
+    keep.push(ps_s("kind"));
+    keep.push(ps_s("fieldCount"));
+    keep.push(ps_s("decisions"));
+    keep.push(ps_s("outcome"));
+    keep.push(ps_s("messageID"));
+    keep.push(ps_s("idleMessageID"));
+    keep.push(ps_s("background"));
+    let filtered: Vec<JsonTField> = ps_filter_fields(data, &keep);
+    filtered.push(ps_field(ps_s("truncated"), JsonT::JBool(true)));
+    let built2: JsonT = ps_build_fallback(notif, &filtered);
+    return ps_json_to_string(&built2);
+}
+
+// ---------- sender env (PsWorld) ----------
+
+struct PsTarget {
+    device_id: Str,
+    callback_url: Str,
+    secret: Str,
+    level: Str,
+    paused: bool,
+}
+
+struct PsTargetRow {
+    session_id: Str,
+    target: PsTarget,
+}
+
+struct PsKv {
+    key: Str,
+    value: JsonT,
+}
+
+struct PsBg {
+    kind: Str,
+    count: i64,
+}
+
+struct PsSession {
+    id: Str,
+    parent: Option<Str>,
+    title: Str,
+    directory: Str,
+    last_text: Option<Str>,
+    last_message_id: Option<Str>,
+    background: Vec<PsBg>,
+    subagent_running: bool,
+}
+
+struct PsAsking {
+    session_id: Str,
+    ids: Vec<Str>,
+}
+
+struct PsIdle {
+    session_id: Str,
+    time: i64,
+}
+
+struct PsWorld {
+    paused: bool,
+    target_rows: Vec<PsTargetRow>,
+    devices: Vec<PsTarget>,
+    kv: Vec<PsKv>,
+    post_script: Vec<i64>,
+    post_idx: i64,
+    nonce: Str,
+    log: Vec<Str>,
+    has_devices: bool,
+    sessions: Vec<PsSession>,
+    now: i64,
+    hook_mode: i64,
+    hook_clear: bool,
+    hook_title_set: bool,
+    hook_title: Str,
+    hook_body_set: bool,
+    hook_body: Str,
+    hook_attention: i64,
+    hook_data_set: bool,
+    hook_data: JsonT,
+    wire: i64,
+    stepped: Vec<Str>,
+    asking: Vec<PsAsking>,
+    idle_at: Vec<PsIdle>,
+    cleared: Vec<Str>,
+}
+
+fn ps_log(w: &PsWorld, line: Str) {
+    w.log.push(line);
+}
+
+fn ps_cat2(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn ps_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn ps_kv_get(w: &PsWorld, key: Str) -> Option<JsonT> {
+    let i: i64 = 0;
+    while i < len(w.kv) {
+        if str_equal(w.kv[i].key, key) {
+            return Some(json_t_clone(&w.kv[i].value));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ps_kv_set(w: &PsWorld, key: Str, value: JsonT) {
+    ps_log(w, ps_cat3(ps_s("KVSET "), key,
+        ps_cat2(ps_s(" "), ps_json_to_string(&value))));
+    let i: i64 = 0;
+    while i < len(w.kv) {
+        if str_equal(w.kv[i].key, key) {
+            w.kv[i].value = json_t_clone(&value);
+            return;
+        };
+        i = i + 1;
+    }
+    w.kv.push(PsKv { key: key, value: json_t_clone(&value) });
+}
+
+fn ps_kv_remove(w: &PsWorld, key: Str) {
+    ps_log(w, ps_cat2(ps_s("KVRM "), key));
+    let out: Vec<PsKv> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.kv) {
+        if !str_equal(w.kv[i].key, key) {
+            out.push(PsKv { key: w.kv[i].key, value: json_t_clone(&w.kv[i].value) });
+        };
+        i = i + 1;
+    }
+    w.kv = out;
+}
+
+fn ps_kv_scan(w: &PsWorld, prefix: Str) -> Vec<PsKv> {
+    let out: Vec<PsKv> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.kv) {
+        if ps_starts_with(w.kv[i].key, prefix) {
+            out.push(PsKv { key: w.kv[i].key, value: json_t_clone(&w.kv[i].value) });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ps_targets_for(w: &PsWorld, session_id: Str) -> Vec<PsTarget> {
+    let out: Vec<PsTarget> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.target_rows) {
+        if str_equal(w.target_rows[i].session_id, session_id) {
+            out.push(w.target_rows[i].target);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ps_device(w: &PsWorld, device_id: Str) -> Option<PsTarget> {
+    let i: i64 = 0;
+    while i < len(w.devices) {
+        if str_equal(w.devices[i].device_id, device_id) {
+            return Some(w.devices[i]);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+struct PsPost {
+    is_ok: bool,
+    status: i64,
+}
+
+fn ps_post(w: &PsWorld, url: Str, body: Str) -> PsPost {
+    ps_log(w, ps_cat3(ps_s("POST "), url, ps_cat2(ps_s(" "), body)));
+    let v: i64 = 200;
+    if w.post_idx < len(w.post_script) {
+        v = w.post_script[w.post_idx];
+        w.post_idx = w.post_idx + 1;
+    };
+    if v < 0 {
+        return PsPost { is_ok: false, status: 0 };
+    };
+    return PsPost { is_ok: true, status: v };
+}
+
+fn ps_sent_key(id: Str) -> Str {
+    return str_cat(ps_s("push:sent:"), id);
+}
+
+// deliver(): seal per device, POST {box} / {box,silent:true},
+// 404/410 removes the gone device, <300 ok, other <500 stops,
+// 5xx/transport retries up to attempts with 1s between.
+fn ps_deliver(w: &PsWorld, silent: bool, id: Str, message: Str,
+    target: &PsTarget) {
+    let sealed: Option<Str> = pc_seal(Some(w.nonce), target.secret,
+        target.device_id, message);
+    let box: Str = ps_s("");
+    let have_box: bool = false;
+    match sealed {
+        Some(b) => { box = b; have_box = true; },
+        None => {}
+    };
+    if !have_box { return; };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(ps_field(ps_s("box"), ps_jstr(box)));
+    if silent {
+        fields.push(ps_field(ps_s("silent"), JsonT::JBool(true)));
+    };
+    let body_v: JsonT = JsonT::JObject(fields);
+    let body: Str = ps_json_to_string(&body_v);
+    let n: i64 = 1;
+    let done: bool = false;
+    while !done {
+        let r: PsPost = ps_post(w, target.callback_url, body);
+        if r.is_ok && (r.status == 404 || r.status == 410) {
+            ps_log(w, ps_cat3(ps_s("GONE "), target.device_id,
+                ps_cat2(ps_s(" "), target.callback_url)));
+            done = true;
+        } else if r.is_ok && r.status < 300 {
+            done = true;
+        } else if r.is_ok && r.status < 500 {
+            done = true;
+        } else {
+            if n < ps_attempts() {
+                ps_log(w, ps_s("SLEEP 1000"));
+                n = n + 1;
+            } else {
+                done = true;
+            };
+        };
+    }
+}
+
+fn ps_devices_of_record(value: &JsonT) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match value {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            match ps_assoc(&fs, ps_s("devices")) {
+                Some(v) => {
+                    match v {
+                        JsonT::JArray(items) => {
+                            let i: i64 = 0;
+                            while i < len(items) {
+                                match json_as_string(&items[i]) {
+                                    Some(s) => { out.push(s); },
+                                    None => {}
+                                };
+                                i = i + 1;
+                            }
+                        },
+                        _ => {}
+                    };
+                },
+                None => {}
+            };
+        },
+        _ => {}
+    };
+    return out;
+}
+
+fn ps_send(w: &PsWorld, notif: &PsNotif) {
+    if w.paused { return; };
+    let all: Vec<PsTarget> = ps_targets_for(w, notif.session_id);
+    let targets: Vec<PsTarget> = Vec::new();
+    let i: i64 = 0;
+    while i < len(all) {
+        if !all[i].paused {
+            let keep: bool = true;
+            if str_equal(all[i].level, ps_s("none")) {
+                keep = false;
+            } else if str_equal(all[i].level, ps_s("attention")) {
+                keep = notif.attention;
+            };
+            if keep { targets.push(all[i]); };
+        };
+        i = i + 1;
+    }
+    if len(targets) == 0 { return; };
+    // Record before pushing so a clear during flight reaches
+    // these phones; union with any previous record.
+    let previous: Vec<Str> = Vec::new();
+    match ps_kv_get(w, ps_sent_key(notif.id)) {
+        Some(v) => { previous = ps_devices_of_record(&v); },
+        None => {}
+    };
+    let devices: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(previous) {
+        devices.push(previous[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(targets) {
+        if !ps_strs_contains(&previous, targets[i].device_id) {
+            devices.push(targets[i].device_id);
+        };
+        i = i + 1;
+    }
+    let dev_json: Vec<JsonT> = Vec::new();
+    i = 0;
+    while i < len(devices) {
+        dev_json.push(ps_jstr(devices[i]));
+        i = i + 1;
+    }
+    let record: Vec<JsonTField> = Vec::new();
+    record.push(ps_field(ps_s("sessionID"), ps_jstr(notif.session_id)));
+    record.push(ps_field(ps_s("devices"), JsonT::JArray(dev_json)));
+    ps_kv_set(w, ps_sent_key(notif.id), JsonT::JObject(record));
+    let message: Str = ps_message_json(notif, true);
+    i = 0;
+    while i < len(targets) {
+        ps_deliver(w, false, notif.id, message, &targets[i]);
+        i = i + 1;
+    }
+}
+
+fn ps_clear_fields_a(msg_fields: &Vec<JsonTField>, id: Str) {
+    msg_fields.push(ps_field(ps_s("v"), ps_jnum_i64(1)));
+    msg_fields.push(ps_field(ps_s("type"), ps_jstr(ps_s("clear"))));
+    let id_arr: Vec<JsonT> = Vec::new();
+    id_arr.push(ps_jstr(id));
+    msg_fields.push(ps_field(ps_s("ids"), JsonT::JArray(id_arr)));
+}
+
+fn ps_clear_fields(id: Str, time: i64) -> Vec<JsonTField> {
+    let msg_fields: Vec<JsonTField> = Vec::new();
+    ps_clear_fields_a(&msg_fields, id);
+    msg_fields.push(ps_field(ps_s("time"), ps_jnum_i64(time)));
+    return msg_fields;
+}
+
+fn ps_clear_message(id: Str, time: i64) -> Str {
+    let msg_v: JsonT = JsonT::JObject(ps_clear_fields(id, time));
+    return ps_json_to_string(&msg_v);
+}
+
+fn ps_clear_one(w: &PsWorld, id: Str, time: i64) {
+    match ps_kv_get(w, ps_sent_key(id)) {
+        None => {},
+        Some(v) => {
+            match v {
+                JsonT::JObject(fields) => {
+                    ps_kv_remove(w, ps_sent_key(id));
+                    let devices: Vec<Str> = ps_devices_of_record(&v);
+                    let message: Str = ps_clear_message(id, time);
+                    let j: i64 = 0;
+                    while j < len(devices) {
+                        match ps_device(w, devices[j]) {
+                            Some(t) => { ps_deliver(w, true, id, message, &t); },
+                            None => {}
+                        };
+                        j = j + 1;
+                    }
+                },
+                _ => { ps_kv_remove(w, ps_sent_key(id)); }
+            };
+        }
+    };
+}
+
+fn ps_clear(w: &PsWorld, ids: &Vec<Str>, time: i64) {
+    let i: i64 = 0;
+    while i < len(ids) {
+        ps_clear_one(w, ids[i], time);
+        i = i + 1;
+    }
+}
+
+fn ps_clear_session(w: &PsWorld, session_id: Str, time: i64) {
+    let scanned: Vec<PsKv> = ps_kv_scan(w, ps_s("push:sent:"));
+    let ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(scanned) {
+        let value: JsonT = json_t_clone(&scanned[i].value);
+        let match_session: bool = false;
+        match value {
+            JsonT::JObject(fields) => {
+                match ps_string_field(&fields, ps_s("sessionID")) {
+                    Some(s) => { match_session = str_equal(s, session_id); },
+                    None => {}
+                };
+            },
+            _ => {}
+        };
+        if match_session {
+            let key: Str = scanned[i].key;
+            ids.push(str_sub(key, 10, key.len - 10));
+        };
+        i = i + 1;
+    }
+    ps_clear(w, &ids, time);
+}
+
+// ---------- watcher ----------
+
+fn ps_lookup_idx(w: &PsWorld, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(w.sessions) {
+        if str_equal(w.sessions[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+// top_level: walk parents; a cycle resolves to lookup(id) at
+// the repeated id. Returns the session index or -1.
+fn ps_top_level(w: &PsWorld, session_id: Str) -> i64 {
+    let seen: Vec<Str> = Vec::new();
+    let id: Str = session_id;
+    let done: bool = false;
+    let result: i64 = -1;
+    while !done {
+        if ps_strs_contains(&seen, id) {
+            result = ps_lookup_idx(w, id);
+            done = true;
+        } else {
+            let idx: i64 = ps_lookup_idx(w, id);
+            if idx < 0 {
+                result = -1;
+                done = true;
+            } else {
+                match w.sessions[idx].parent {
+                    None => { result = idx; done = true; },
+                    Some(parent) => {
+                        seen.push(id);
+                        id = parent;
+                    }
+                };
+            };
+        };
+    }
+    return result;
+}
+
+fn ps_notif_summary(n: &PsNotif) -> Str {
+    let att: Str = ps_s("0");
+    if n.attention { att = ps_s("1"); };
+    let out: Str = ps_cat3(ps_s("WSEND "), n.id, ps_s("|"));
+    out = str_cat(out, n.type_);
+    out = str_cat(out, ps_s("|"));
+    out = str_cat(out, n.session_id);
+    out = str_cat(out, ps_s("|"));
+    out = str_cat(out, n.directory);
+    out = str_cat(out, ps_s("|"));
+    out = str_cat(out, ps_i64_str(n.time));
+    out = str_cat(out, ps_s("|"));
+    out = str_cat(out, n.title);
+    out = str_cat(out, ps_s("|"));
+    out = str_cat(out, n.body);
+    out = str_cat(out, ps_s("|"));
+    out = str_cat(out, att);
+    out = str_cat(out, ps_s("|"));
+    out = str_cat(out, ps_json_to_string(&n.data));
+    return out;
+}
+
+fn ps_ids_csv(ids: &Vec<Str>) -> Str {
+    let out: Str = ps_s("");
+    let i: i64 = 0;
+    while i < len(ids) {
+        if i > 0 { out = str_cat(out, ps_s(",")); };
+        out = str_cat(out, ids[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ps_wsend(w: &PsWorld, notif: &PsNotif) {
+    if w.wire == 1 {
+        ps_send(w, notif);
+    } else {
+        ps_log(w, ps_notif_summary(notif));
+    };
+}
+
+fn ps_wclear(w: &PsWorld, ids: &Vec<Str>, time: i64) {
+    if w.wire == 1 {
+        ps_clear(w, ids, time);
+    } else {
+        ps_log(w, ps_cat3(ps_s("WCLEAR "), ps_i64_str(time),
+            ps_cat2(ps_s(" "), ps_ids_csv(ids))));
+    };
+}
+
+fn ps_cleared_remove(w: &PsWorld, id: Str) {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.cleared) {
+        if !str_equal(w.cleared[i], id) { out.push(w.cleared[i]); };
+        i = i + 1;
+    }
+    w.cleared = out;
+}
+
+fn ps_clear_ids(w: &PsWorld, ids: &Vec<Str>, time: i64) {
+    let i: i64 = 0;
+    while i < len(ids) {
+        w.cleared.push(ids[i]);
+        i = i + 1;
+    }
+    ps_wclear(w, ids, time);
+}
+
+fn ps_asking_idx(w: &PsWorld, session_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(w.asking) {
+        if str_equal(w.asking[i].session_id, session_id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ps_asking_remove_entry(w: &PsWorld, session_id: Str) {
+    let out: Vec<PsAsking> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.asking) {
+        if !str_equal(w.asking[i].session_id, session_id) {
+            out.push(w.asking[i]);
+        };
+        i = i + 1;
+    }
+    w.asking = out;
+}
+
+fn ps_clear_asking(w: &PsWorld, session_id: Str, time: i64) {
+    let idx: i64 = ps_asking_idx(w, session_id);
+    if idx < 0 { return; };
+    if len(w.asking[idx].ids) == 0 { return; };
+    let ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.asking[idx].ids) {
+        ids.push(w.asking[idx].ids[i]);
+        i = i + 1;
+    }
+    ps_asking_remove_entry(w, session_id);
+    ps_clear_ids(w, &ids, time);
+}
+
+// Hook path: a clear landing while the hook runs suppresses
+// the send; hook failure is never fatal. hook_mode: 0 = no
+// hook, 1 = Ok (Some edited), 2 = Ok None, 3 = Error.
+// hook_clear makes the scripted hook clear the notification
+// id (through clear_ids, at the current clock) before
+// answering.
+fn ps_notify(w: &PsWorld, notif: &PsNotif) {
+    if w.hook_mode == 0 {
+        ps_wsend(w, notif);
+        return;
+    };
+    ps_cleared_remove(w, notif.id);
+    ps_log(w, ps_cat2(ps_s("HOOK "), notif.id));
+    if w.hook_clear {
+        let ids: Vec<Str> = Vec::new();
+        ids.push(notif.id);
+        ps_clear_ids(w, &ids, w.now);
+    };
+    if w.hook_mode == 1 {
+        if ps_strs_contains(&w.cleared, notif.id) {
+            ps_cleared_remove(w, notif.id);
+        } else {
+            let edited: PsNotif = PsNotif {
+                id: notif.id,
+                type_: notif.type_,
+                session_id: notif.session_id,
+                directory: notif.directory,
+                time: notif.time,
+                title: notif.title,
+                body: notif.body,
+                data: json_t_clone(&notif.data),
+                attention: notif.attention,
+            };
+            if w.hook_title_set { edited.title = w.hook_title; };
+            if w.hook_body_set { edited.body = w.hook_body; };
+            if w.hook_attention == 0 { edited.attention = false; };
+            if w.hook_attention == 1 { edited.attention = true; };
+            if w.hook_data_set { edited.data = json_t_clone(&w.hook_data); };
+            ps_wsend(w, &edited);
+        };
+    };
+}
+
+fn ps_idle_set(w: &PsWorld, session_id: Str, time: i64) {
+    let i: i64 = 0;
+    while i < len(w.idle_at) {
+        if str_equal(w.idle_at[i].session_id, session_id) {
+            w.idle_at[i].time = time;
+            return;
+        };
+        i = i + 1;
+    }
+    w.idle_at.push(PsIdle { session_id: session_id, time: time });
+}
+
+fn ps_idle_get(w: &PsWorld, session_id: Str) -> Option<i64> {
+    let i: i64 = 0;
+    while i < len(w.idle_at) {
+        if str_equal(w.idle_at[i].session_id, session_id) {
+            return Some(w.idle_at[i].time);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ps_idle_remove(w: &PsWorld, session_id: Str) {
+    let out: Vec<PsIdle> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.idle_at) {
+        if !str_equal(w.idle_at[i].session_id, session_id) {
+            out.push(w.idle_at[i]);
+        };
+        i = i + 1;
+    }
+    w.idle_at = out;
+}
+
+fn ps_stepped_remove(w: &PsWorld, session_id: Str) {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.stepped) {
+        if !str_equal(w.stepped[i], session_id) { out.push(w.stepped[i]); };
+        i = i + 1;
+    }
+    w.stepped = out;
+}
+
+fn ps_turn_data_bg(w: &PsWorld, top_idx: i64, data: &Vec<JsonTField>) {
+    if len(w.sessions[top_idx].background) > 0 {
+        let bg: Vec<JsonTField> = Vec::new();
+        let i: i64 = 0;
+        while i < len(w.sessions[top_idx].background) {
+            bg.push(ps_field(w.sessions[top_idx].background[i].kind,
+                ps_jnum_i64(w.sessions[top_idx].background[i].count)));
+            i = i + 1;
+        }
+        data.push(ps_field(ps_s("background"), JsonT::JObject(bg)));
+    };
+}
+
+fn ps_turn_data(w: &PsWorld, top_idx: i64, outcome: Str,
+    idle_message_id: Option<Str>, error: Option<JsonT>) -> Vec<JsonTField> {
+    let data: Vec<JsonTField> = Vec::new();
+    data.push(ps_field(ps_s("outcome"), ps_jstr(outcome)));
+    ps_turn_data_ids(w, top_idx, idle_message_id, &data);
+    ps_turn_data_text(w, top_idx, &data);
+    match error {
+        Some(e) => { data.push(ps_field(ps_s("error"), json_t_clone(&e))); },
+        None => {}
+    };
+    ps_turn_data_bg(w, top_idx, &data);
+    return data;
+}
+
+fn ps_turn_data_ids(w: &PsWorld, top_idx: i64,
+    idle_message_id: Option<Str>, data: &Vec<JsonTField>) {
+    match w.sessions[top_idx].last_message_id {
+        Some(mid) => { data.push(ps_field(ps_s("messageID"), ps_jstr(mid))); },
+        None => {}
+    };
+    match idle_message_id {
+        Some(iid) => { data.push(ps_field(ps_s("idleMessageID"), ps_jstr(iid))); },
+        None => {}
+    };
+}
+
+fn ps_turn_data_text(w: &PsWorld, top_idx: i64, data: &Vec<JsonTField>) {
+    match w.sessions[top_idx].last_text {
+        Some(text) => {
+            let trimmed: Str = ps_trim(text);
+            if !str_equal(trimmed, ps_s("")) {
+                data.push(ps_field(ps_s("text"),
+                    ps_jstr(ps_last_codepoints(500, trimmed))));
+            };
+        },
+        None => {}
+    };
+}
+
+fn ps_finished_turn(w: &PsWorld, session_id: Str, outcome: Str,
+    idle_message_id: Option<Str>, error: Option<JsonT>) {
+    if !w.has_devices { return; };
+    let top_idx: i64 = ps_top_level(w, session_id);
+    if top_idx < 0 { return; };
+    if !str_equal(w.sessions[top_idx].id, session_id) { return; };
+    if str_equal(outcome, ps_s("succeeded")) && w.sessions[top_idx].subagent_running {
+        return;
+    };
+    let time: i64 = w.now;
+    ps_idle_set(w, session_id, time);
+    let title: Str = w.sessions[top_idx].title;
+    if str_equal(title, ps_s("")) { title = ps_s("OpenCode"); };
+    let body: Str = ps_s("Failed");
+    if str_equal(outcome, ps_s("succeeded")) { body = ps_s("Finished"); };
+    let notif: PsNotif = PsNotif {
+        id: session_id,
+        type_: ps_s("turn"),
+        session_id: session_id,
+        directory: w.sessions[top_idx].directory,
+        time: time,
+        title: title,
+        body: body,
+        data: JsonT::JObject(ps_turn_data(w, top_idx, outcome,
+            idle_message_id, error)),
+        attention: false,
+    };
+    ps_notify(w, &notif);
+}
+
+struct PsEvent {
+    kind: i64,
+    session_id: Str,
+    form_id: Str,
+    request_id: Str,
+    title: Str,
+    fields: Vec<JsonT>,
+    metadata_set: bool,
+    metadata: JsonT,
+    action: Str,
+    resources: Vec<JsonT>,
+    save: Vec<Str>,
+    message_set: bool,
+    message: Str,
+    source_set: bool,
+    source: JsonT,
+    idle_message_id: Option<Str>,
+    error_set: bool,
+    error: JsonT,
+    created: i64,
+    time: i64,
+}
+
+// Event kinds: 0 step_started, 1 succeeded, 2 failed,
+// 3 interrupted, 4 form_created, 5 form_replied,
+// 6 form_cancelled, 7 permission_asked, 8 permission_replied,
+// 9 inbox_user_enqueued, 10 session_viewed, 11 session_deleted,
+// 12 session_archived, 13 session_idle.
+
+fn ps_form_body(first: &Vec<JsonTField>, ev_title: Str) -> Str {
+    match ps_string_field(first, ps_s("description")) {
+        Some(t) => {
+            if !str_equal(t, ps_s("")) { return t; };
+        },
+        None => {}
+    };
+    match ps_string_field(first, ps_s("title")) {
+        Some(t) => {
+            if !str_equal(t, ps_s("")) { return t; };
+        },
+        None => {}
+    };
+    return ev_title;
+}
+
+fn ps_form_option(option: &JsonT) -> JsonT {
+    return match option {
+        JsonT::JObject(of) => {
+            let fs: Vec<JsonTField> = of;
+            let label: Option<Str> = ps_string_field(&fs, ps_s("label"));
+            let value: Option<Str> = ps_string_field(&fs, ps_s("value"));
+            let equal: bool = false;
+            match label {
+                Some(l) => {
+                    match value {
+                        Some(vv) => { equal = str_equal(l, vv); },
+                        None => {}
+                    };
+                },
+                None => {
+                    match value {
+                        Some(vv) => {},
+                        None => { equal = true; }
+                    };
+                }
+            };
+            if equal {
+                JsonT::JObject(ps_drop_field(json_t_clone_fields(&fs),
+                    ps_s("value")))
+            } else {
+                json_t_clone(option)
+            }
+        },
+        _ => { json_t_clone(option) }
+    };
+}
+
+fn ps_form_first_json(first: Vec<JsonTField>) -> Vec<JsonTField> {
+    let keep: Vec<Str> = Vec::new();
+    keep.push(ps_s("key"));
+    keep.push(ps_s("type"));
+    keep.push(ps_s("title"));
+    keep.push(ps_s("description"));
+    keep.push(ps_s("custom"));
+    keep.push(ps_s("options"));
+    let field: Vec<JsonTField> = ps_filter_fields(first, &keep);
+    match ps_assoc(&field, ps_s("options")) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(options) => {
+                    let mapped: Vec<JsonT> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(options) {
+                        mapped.push(ps_form_option(&options[i]));
+                        i = i + 1;
+                    }
+                    return ps_set_field(field, ps_s("options"),
+                        JsonT::JArray(mapped));
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    return field;
+}
+
+fn ps_form_source_tool(fs: &Vec<JsonTField>) -> Option<JsonT> {
+    return match ps_string_field(fs, ps_s("type")) {
+        Some(t) => {
+            if str_equal(t, ps_s("tool")) {
+                Some(JsonT::JObject(json_t_clone_fields(fs)))
+            } else {
+                None
+            }
+        },
+        None => { None }
+    };
+}
+
+fn ps_form_source(metadata_fields: &Vec<JsonTField>) -> Option<JsonT> {
+    return match ps_assoc(metadata_fields, ps_s("source")) {
+        Some(v) => {
+            match v {
+                JsonT::JObject(sf) => {
+                    let fs: Vec<JsonTField> = sf;
+                    ps_form_source_tool(&fs)
+                },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn ps_form_data(ev: &PsEvent, first_json: Vec<JsonTField>,
+    inline_reply: bool, source: Option<JsonT>) -> Vec<JsonTField> {
+    let data: Vec<JsonTField> = Vec::new();
+    data.push(ps_field(ps_s("formID"), ps_jstr(ev.form_id)));
+    data.push(ps_field(ps_s("replySessionID"), ps_jstr(ev.session_id)));
+    data.push(ps_field(ps_s("kind"), ps_jstr(ps_s("question"))));
+    ps_form_data_rest(ev, first_json, inline_reply, source, &data);
+    return data;
+}
+
+fn ps_form_data_rest(ev: &PsEvent, first_json: Vec<JsonTField>,
+    inline_reply: bool, source: Option<JsonT>, data: &Vec<JsonTField>) {
+    data.push(ps_field(ps_s("fieldCount"), ps_jnum_i64(len(ev.fields))));
+    let fields_arr: Vec<JsonT> = Vec::new();
+    fields_arr.push(JsonT::JObject(first_json));
+    data.push(ps_field(ps_s("fields"), JsonT::JArray(fields_arr)));
+    ps_form_data_tail(inline_reply, source, data);
+}
+
+fn ps_form_data_tail(inline_reply: bool, source: Option<JsonT>,
+    data: &Vec<JsonTField>) {
+    if inline_reply {
+        data.push(ps_field(ps_s("inlineReply"), JsonT::JBool(true)));
+    };
+    match source {
+        Some(s) => { data.push(ps_field(ps_s("source"), json_t_clone(&s))); },
+        None => {}
+    };
+}
+
+fn ps_watch_form(w: &PsWorld, ev: &PsEvent, time: i64) {
+    let metadata_fields: Vec<JsonTField> = Vec::new();
+    if ev.metadata_set {
+        metadata_fields = ps_fields_of(&ev.metadata);
+    };
+    let kind_ok: bool = false;
+    match ps_string_field(&metadata_fields, ps_s("kind")) {
+        Some(k) => { kind_ok = str_equal(k, ps_s("question")); },
+        None => {}
+    };
+    if !kind_ok { return; };
+    let top_idx: i64 = ps_top_level(w, ev.session_id);
+    if top_idx < 0 { return; };
+    let first: Vec<JsonTField> = Vec::new();
+    if len(ev.fields) > 0 {
+        match ev.fields[0] {
+            JsonT::JObject(f) => {
+                let fs: Vec<JsonTField> = f;
+                first = json_t_clone_fields(&fs);
+            },
+            _ => {}
+        };
+    };
+    let inline_reply: bool = false;
+    if len(ev.fields) == 1 {
+        match ps_string_field(&first, ps_s("type")) {
+            Some(t) => { inline_reply = str_equal(t, ps_s("choices")); },
+            None => {}
+        };
+    };
+    let title: Str = w.sessions[top_idx].title;
+    if str_equal(title, ps_s("")) { title = ps_s("OpenCode"); };
+    let notif: PsNotif = PsNotif {
+        id: ev.form_id,
+        type_: ps_s("form"),
+        session_id: w.sessions[top_idx].id,
+        directory: w.sessions[top_idx].directory,
+        time: time,
+        title: title,
+        body: ps_form_body(&first, ev.title),
+        data: JsonT::JObject(ps_form_data(ev, ps_form_first_json(first),
+            inline_reply, ps_form_source(&metadata_fields))),
+        attention: true,
+    };
+    ps_notify(w, &notif);
+}
+
+fn ps_perm_data_head(ev: &PsEvent, data: &Vec<JsonTField>) {
+    data.push(ps_field(ps_s("requestID"), ps_jstr(ev.request_id)));
+    data.push(ps_field(ps_s("replySessionID"), ps_jstr(ev.session_id)));
+    data.push(ps_field(ps_s("action"), ps_jstr(ev.action)));
+    data.push(ps_field(ps_s("resources"),
+        JsonT::JArray(json_t_clone_items(&ev.resources))));
+}
+
+fn ps_perm_save_arr(ev: &PsEvent) -> Vec<JsonT> {
+    let save_arr: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ev.save) {
+        save_arr.push(ps_jstr(ev.save[i]));
+        i = i + 1;
+    }
+    return save_arr;
+}
+
+fn ps_perm_decisions(ev: &PsEvent) -> Vec<JsonT> {
+    let decisions: Vec<JsonT> = Vec::new();
+    decisions.push(ps_jstr(ps_s("once")));
+    if len(ev.save) > 0 {
+        decisions.push(ps_jstr(ps_s("always")));
+    };
+    decisions.push(ps_jstr(ps_s("reject")));
+    return decisions;
+}
+
+fn ps_perm_data_mid(ev: &PsEvent, data: &Vec<JsonTField>) {
+    if len(ev.save) > 0 {
+        data.push(ps_field(ps_s("save"), JsonT::JArray(ps_perm_save_arr(ev))));
+    };
+    data.push(ps_field(ps_s("decisions"), JsonT::JArray(ps_perm_decisions(ev))));
+}
+
+fn ps_perm_data_tail(ev: &PsEvent, data: &Vec<JsonTField>) {
+    if ev.message_set {
+        data.push(ps_field(ps_s("message"), ps_jstr(ev.message)));
+    };
+    if ev.source_set {
+        data.push(ps_field(ps_s("source"), json_t_clone(&ev.source)));
+    };
+}
+
+fn ps_perm_data(ev: &PsEvent) -> Vec<JsonTField> {
+    let data: Vec<JsonTField> = Vec::new();
+    ps_perm_data_head(ev, &data);
+    ps_perm_data_mid(ev, &data);
+    ps_perm_data_tail(ev, &data);
+    return data;
+}
+
+fn ps_watch_permission(w: &PsWorld, ev: &PsEvent, time: i64) {
+    let idx: i64 = ps_asking_idx(w, ev.session_id);
+    if idx < 0 {
+        let ids: Vec<Str> = Vec::new();
+        ids.push(ev.request_id);
+        w.asking.push(PsAsking { session_id: ev.session_id, ids: ids });
+    } else {
+        w.asking[idx].ids.push(ev.request_id);
+    };
+    let top_idx: i64 = ps_top_level(w, ev.session_id);
+    if top_idx < 0 { return; };
+    let title: Str = w.sessions[top_idx].title;
+    if str_equal(title, ps_s("")) { title = ps_s("OpenCode"); };
+    let notif: PsNotif = PsNotif {
+        id: ev.request_id,
+        type_: ps_s("permission"),
+        session_id: w.sessions[top_idx].id,
+        directory: w.sessions[top_idx].directory,
+        time: time,
+        title: title,
+        body: str_cat(ps_s("Needs permission: "), ev.action),
+        data: JsonT::JObject(ps_perm_data(ev)),
+        attention: true,
+    };
+    ps_notify(w, &notif);
+}
+
+fn ps_watch_a(w: &PsWorld, ev: &PsEvent, time: i64) {
+    if ev.kind == 0 {
+        if !ps_strs_contains(&w.stepped, ev.session_id) {
+            w.stepped.push(ev.session_id);
+        };
+        return;
+    };
+    if ev.kind == 13 {
+        ps_idle_set(w, ev.session_id, ev.time);
+        return;
+    };
+    if ev.kind == 3 {
+        ps_stepped_remove(w, ev.session_id);
+        ps_clear_asking(w, ev.session_id, time);
+        return;
+    };
+    if ev.kind == 1 {
+        let stepped: bool = ps_strs_contains(&w.stepped, ev.session_id);
+        ps_stepped_remove(w, ev.session_id);
+        ps_clear_asking(w, ev.session_id, time);
+        if stepped {
+            ps_finished_turn(w, ev.session_id, ps_s("succeeded"),
+                ev.idle_message_id, None);
+        };
+        return;
+    };
+    if ev.kind == 2 {
+        let stepped: bool = ps_strs_contains(&w.stepped, ev.session_id);
+        ps_stepped_remove(w, ev.session_id);
+        ps_clear_asking(w, ev.session_id, time);
+        if stepped {
+            let err: Option<JsonT> = None;
+            if ev.error_set { err = Some(json_t_clone(&ev.error)); };
+            ps_finished_turn(w, ev.session_id, ps_s("failed"),
+                ev.idle_message_id, err);
+        };
+        return;
+    };
+    if ev.kind == 4 {
+        ps_watch_form(w, ev, time);
+        return;
+    };
+    if ev.kind == 5 || ev.kind == 6 {
+        let ids: Vec<Str> = Vec::new();
+        ids.push(ev.form_id);
+        ps_clear_ids(w, &ids, time);
+        return;
+    };
+}
+
+fn ps_watch_b(w: &PsWorld, ev: &PsEvent, time: i64) {
+    if ev.kind == 7 {
+        ps_watch_permission(w, ev, time);
+        return;
+    };
+    if ev.kind == 8 {
+        let idx: i64 = ps_asking_idx(w, ev.session_id);
+        if idx >= 0 {
+            let out: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(w.asking[idx].ids) {
+                if !str_equal(w.asking[idx].ids[i], ev.request_id) {
+                    out.push(w.asking[idx].ids[i]);
+                };
+                i = i + 1;
+            }
+            w.asking[idx].ids = out;
+        };
+        let ids: Vec<Str> = Vec::new();
+        ids.push(ev.request_id);
+        ps_clear_ids(w, &ids, time);
+        return;
+    };
+    if ev.kind == 9 {
+        let ids: Vec<Str> = Vec::new();
+        ids.push(ev.session_id);
+        ps_clear_ids(w, &ids, time);
+        return;
+    };
+    if ev.kind == 10 {
+        match ps_idle_get(w, ev.session_id) {
+            Some(idle) => {
+                if ev.created - idle >= ps_viewed_after_ms() {
+                    let ids: Vec<Str> = Vec::new();
+                    ids.push(ev.session_id);
+                    ps_clear_ids(w, &ids, ev.created);
+                };
+            },
+            None => {}
+        };
+        return;
+    };
+    if ev.kind == 11 {
+        ps_stepped_remove(w, ev.session_id);
+        ps_asking_remove_entry(w, ev.session_id);
+        ps_idle_remove(w, ev.session_id);
+        let ids: Vec<Str> = Vec::new();
+        ids.push(ev.session_id);
+        ps_clear_ids(w, &ids, time);
+        return;
+    };
+    if ev.kind == 12 {
+        let ids: Vec<Str> = Vec::new();
+        ids.push(ev.session_id);
+        ps_clear_ids(w, &ids, time);
+        return;
+    };
+}
+
+fn ps_watch(w: &PsWorld, ev: &PsEvent) {
+    let time: i64 = w.now;
+    if ev.kind <= 6 || ev.kind == 13 {
+        ps_watch_a(w, ev, time);
+    } else {
+        ps_watch_b(w, ev, time);
+    };
+}
