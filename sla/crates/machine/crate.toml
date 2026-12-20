@@ -1,0 +1,4 @@
+name = "machine"
+deps = ["str_util", "json", "float_bits_util"]
+entry = "src/machine.sla"
+oracle = "lib/machine.ml (machine CLI client: schema decode, formatting, scripted client calls, reconnect/run_update flows, curl response splitting, HTTP client plan/mapping)"

@@ -1,0 +1,1898 @@
+// machine -- SLA port of lib/machine.ml (machine CLI client:
+// schema decode, list/add/update formatting, client calls over a
+// scripted transport, reconnect/run_update flows, curl -i
+// response splitting, HTTP client request plan + outcome
+// mapping).
+//
+// Representation mappings:
+//   - Json.t -> JsonT (json crate); string -> Str (G1).
+//   - connection.rtt : float option -> Option<u64> IEEE bits
+//     (G6); Float.round reproduced exactly (half away from
+//     zero) for the "%dms" and expiry-minute renderings.
+//   - Service.split_url / is_loopback / auth_headers (+
+//     base64_encode) are face-mirrored below with exact pure
+//     semantics copied from lib/service.ml; replace when the
+//     Service crate lands.
+//   - The client record's request callback becomes a scripted
+//     transport: McClientState carries the outcome script and
+//     the recorded requests, threaded by value (G28).
+//   - Unix.localtime in format_expiry becomes injected
+//     hour/minute parts (G26); sleep in reconnect becomes a
+//     recorded sleep list; output callbacks become recorded
+//     (stream, text) lines. Http_engine.request outcomes are
+//     injected; the request plan (url, headers, body text,
+//     curl argv) and the outcome mapping are ported exactly.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+fn mc_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn mc_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn mc_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64) as i64;
+}
+
+fn mc_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn mc_int_to_str(v: i64) -> Str {
+    if v == 0 { return mc_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let out: Vec<u8> = Vec::new();
+    while n > 0 {
+        out.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let rev: Vec<u8> = Vec::new();
+    if neg { rev.push(45 as u8); };
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        rev.push(out[i]);
+        i = i - 1;
+    }
+    return str_from_vec(rev);
+}
+
+fn mc_starts_with(s: Str, prefix: Str) -> bool {
+    let pl: i64 = mc_len(prefix);
+    if mc_len(s) < pl { return false; };
+    return str_equal(mc_sub(s, 0, pl), prefix);
+}
+
+fn mc_ends_with(s: Str, suffix: Str) -> bool {
+    let sl: i64 = mc_len(suffix);
+    let n: i64 = mc_len(s);
+    if n < sl { return false; };
+    return str_equal(mc_sub(s, n - sl, sl), suffix);
+}
+
+// OCaml String.trim: strips ' ', '\t', '\n', '\r', '\012'.
+fn mc_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+fn mc_trim(s: Str) -> Str {
+    let n: i64 = mc_len(s);
+    let lo: i64 = 0;
+    while lo < n && mc_is_trim_byte(mc_byte(s, lo)) { lo = lo + 1; }
+    let hi: i64 = n;
+    while hi > lo && mc_is_trim_byte(mc_byte(s, hi - 1)) { hi = hi - 1; }
+    return mc_sub(s, lo, hi - lo);
+}
+
+fn mc_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < mc_len(s) {
+        let b: i64 = mc_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn mc_contains(hay: Str, needle: Str) -> bool {
+    let hn: i64 = mc_len(hay);
+    let nn: i64 = mc_len(needle);
+    let i: i64 = 0;
+    let found: bool = false;
+    while i + nn <= hn && !found {
+        if str_equal(mc_sub(hay, i, nn), needle) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+// OCaml String.split_on_char: keeps empty segments.
+fn mc_split_char(s: Str, c: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < mc_len(s) {
+        if mc_byte(s, i) == c {
+            out.push(mc_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(mc_sub(s, start, mc_len(s) - start));
+    return out;
+}
+
+fn mc_index_opt(s: Str, c: i64) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = 0 - 1;
+    while i < mc_len(s) && found < 0 {
+        if mc_byte(s, i) == c { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn mc_rindex_opt(s: Str, c: i64) -> i64 {
+    let i: i64 = mc_len(s) - 1;
+    let found: i64 = 0 - 1;
+    while i >= 0 && found < 0 {
+        if mc_byte(s, i) == c { found = i; };
+        i = i - 1;
+    }
+    return found;
+}
+
+struct McIntOpt {
+    ok: bool,
+    value: i64,
+}
+
+fn mc_digit_val(b: i64, base: i64) -> i64 {
+    let v: i64 = 0 - 1;
+    if b >= 48 && b <= 57 { v = b - 48; };
+    if b >= 97 && b <= 122 { v = b - 87; };
+    if b >= 65 && b <= 90 { v = b - 55; };
+    if v >= base { v = 0 - 1; };
+    return v;
+}
+
+// OCaml int_of_string_opt: optional sign, 0x/0o/0b prefixes,
+// underscores between digits; None on overflow past the
+// 63-bit int range.
+fn mc_int_of_string_opt(s: Str) -> McIntOpt {
+    let bad: McIntOpt = McIntOpt { ok: false, value: 0 };
+    let n: i64 = mc_len(s);
+    if n == 0 { return bad; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    let b0: i64 = mc_byte(s, 0);
+    if b0 == 43 || b0 == 45 {
+        neg = b0 == 45;
+        i = 1;
+        if i >= n { return bad; };
+    };
+    let base: i64 = 10;
+    if i + 1 < n && mc_byte(s, i) == 48 {
+        let p: i64 = mc_byte(s, i + 1);
+        if p == 120 || p == 88 { base = 16; i = i + 2; };
+        if p == 111 || p == 79 { base = 8; i = i + 2; };
+        if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    if i >= n { return bad; };
+    if mc_byte(s, i) == 95 { return bad; };
+    let acc: u64 = 0;
+    let digits: i64 = 0;
+    let prev_us: bool = false;
+    let ok: bool = true;
+    while i < n && ok {
+        let b: i64 = mc_byte(s, i);
+        if b == 95 {
+            if prev_us { ok = false; };
+            prev_us = true;
+        } else {
+            let d: i64 = mc_digit_val(b, base);
+            if d < 0 { ok = false; } else {
+                let limit: u64 = 4611686018427387903;
+                if neg { limit = 4611686018427387904; };
+                let bu: u64 = base as u64;
+                if acc > (limit - (d as u64)) / bu { ok = false; } else {
+                    acc = acc * bu + (d as u64);
+                    digits = digits + 1;
+                    prev_us = false;
+                };
+            };
+        };
+        i = i + 1;
+    }
+    if !ok || digits == 0 || prev_us { return bad; };
+    let v: i64 = acc as i64;
+    if neg {
+        if acc == 4611686018427387904 { return McIntOpt { ok: true, value: 0 - 4611686018427387903 - 1 }; };
+        return McIntOpt { ok: true, value: 0 - v };
+    };
+    return McIntOpt { ok: true, value: v };
+}
+
+// OCaml Float.round then int_of_float: half away from zero.
+// Exact for |f| < 2^52 (all call sites are far below).
+fn mc_round_to_i64(f: f64) -> i64 {
+    let t: i64 = f as i64;
+    let tf: f64 = t as f64;
+    let frac: f64 = f - tf;
+    if f >= 0.0 {
+        if frac >= 0.5 { return t + 1; };
+        return t;
+    };
+    if frac <= 0.0 - 0.5 { return t - 1; };
+    return t;
+}
+
+fn mc_as_float_bits(value: &JsonT) -> Option<u64> {
+    match value {
+        JsonT::JNumber(raw) => { return jsone_parse_number_bits(raw); },
+        _ => { return None; },
+    }
+}
+
+fn mc_as_int(value: &JsonT) -> Option<i64> {
+    let bits: Option<u64> = mc_as_float_bits(value);
+    match bits {
+        Some(b) => {
+            let f: f64 = f64_from_bits(b);
+            let t: i64 = f as i64;
+            let tf: f64 = t as f64;
+            let af: f64 = f;
+            if af < 0.0 { af = 0.0 - f; };
+            if f == tf && af < 9007199254740992.0 {
+                return Some(t);
+            };
+            return None;
+        },
+        None => { return None; },
+    }
+}
+
+// --- Service face (lib/service.ml pure parts, exact) ---
+
+struct McSplitUrl {
+    ok: bool,
+    scheme: Str,
+    authority: Str,
+    tail: Str,
+}
+
+fn mc_split_url_find(rest: Str, j: i64) -> McSplitUrl {
+    let n: i64 = mc_len(rest);
+    let k: i64 = j;
+    let stop: bool = false;
+    while k < n && !stop {
+        let b: i64 = mc_byte(rest, k);
+        if b == 47 || b == 63 || b == 35 { stop = true; } else { k = k + 1; };
+    }
+    return McSplitUrl {
+        ok: true,
+        scheme: mc_s(""),
+        authority: mc_sub(rest, 0, k),
+        tail: mc_sub(rest, k, n - k),
+    };
+}
+
+fn mc_split_url(value: Str) -> McSplitUrl {
+    let none: McSplitUrl = McSplitUrl {
+        ok: false, scheme: mc_s(""), authority: mc_s(""), tail: mc_s(""),
+    };
+    let i: i64 = mc_index_opt(value, 58);
+    if i < 0 { return none; };
+    let n: i64 = mc_len(value);
+    let take: i64 = 3;
+    if n - i < 3 { take = n - i; };
+    if !str_equal(mc_sub(value, i, take), mc_s("://")) { return none; };
+    let rest: Str = mc_sub(value, i + 3, n - i - 3);
+    let r: McSplitUrl = mc_split_url_find(rest, 0);
+    return McSplitUrl {
+        ok: true,
+        scheme: mc_sub(value, 0, i),
+        authority: r.authority,
+        tail: r.tail,
+    };
+}
+
+fn mc_is_loopback(hostname: Str) -> bool {
+    let normalized: Str = hostname;
+    if mc_ends_with(hostname, mc_s(".")) {
+        normalized = mc_sub(hostname, 0, mc_len(hostname) - 1);
+    };
+    if str_equal(normalized, mc_s("localhost")) { return true; };
+    if mc_ends_with(normalized, mc_s(".localhost")) { return true; };
+    if str_equal(normalized, mc_s("::1")) { return true; };
+    if str_equal(normalized, mc_s("[::1]")) { return true; };
+    return mc_starts_with(normalized, mc_s("127."));
+}
+
+fn mc_b64_char(v: i64) -> i64 {
+    let alpha: Str = mc_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    return mc_byte(alpha, v);
+}
+
+fn mc_base64_encode(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = mc_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let a: i64 = mc_byte(s, i);
+        let b: i64 = 0;
+        if i + 1 < n { b = mc_byte(s, i + 1); };
+        let c: i64 = 0;
+        if i + 2 < n { c = mc_byte(s, i + 2); };
+        out.push(mc_b64_char(a >> 2) as u8);
+        out.push(mc_b64_char(((a & 3) << 4) | (b >> 4)) as u8);
+        if i + 1 < n {
+            out.push(mc_b64_char(((b & 15) << 2) | (c >> 6)) as u8);
+        } else {
+            out.push(61 as u8);
+        };
+        if i + 2 < n {
+            out.push(mc_b64_char(c & 63) as u8);
+        } else {
+            out.push(61 as u8);
+        };
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+struct McHeader {
+    name: Str,
+    value: Str,
+}
+
+fn mc_auth_headers(password: Option<Str>) -> Vec<McHeader> {
+    let out: Vec<McHeader> = Vec::new();
+    match password {
+        Some(pw) => {
+            out.push(McHeader {
+                name: mc_s("authorization"),
+                value: str_cat(mc_s("Basic "), mc_base64_encode(str_cat(mc_s("opencode:"), pw))),
+            });
+        },
+        None => {},
+    }
+    return out;
+}
+
+// --- schema types ---
+
+struct McMismatch {
+    worker: i64,
+    server: i64,
+}
+
+enum McRefusal {
+    McProtocolMismatch(McMismatch),
+    McProtocolError,
+}
+
+struct McConnection {
+    kind: Str,
+    route_path: Option<Str>,
+    rtt_bits: Option<u64>,
+}
+
+struct McOnline {
+    os: Str,
+    arch: Str,
+    version: Option<Str>,
+    connection: Option<McConnection>,
+}
+
+enum McStatus {
+    McUnpaired,
+    McOffline,
+    McOnlineS(McOnline),
+    McIncompatible(McRefusal),
+}
+
+struct McInfo {
+    id: Str,
+    status: McStatus,
+}
+
+enum McReach {
+    McUrl(Str),
+    McIroh,
+}
+
+struct McInvite {
+    name: Str,
+    join: Str,
+    expires: i64,
+    reach: Option<Vec<McReach>>,
+}
+
+struct McUpdateResult {
+    machine: Str,
+    version: Str,
+    state: Str,
+    running_processes: Option<i64>,
+    active_forwards: Option<i64>,
+}
+
+struct McApiError {
+    tag: Str,
+    message: Str,
+    kind: Option<Str>,
+    resource: Option<Str>,
+    machine: Option<Str>,
+}
+
+fn mc_plain_error(message: Str) -> McApiError {
+    return McApiError {
+        tag: mc_s(""), message: message,
+        kind: None, resource: None, machine: None,
+    };
+}
+
+fn mc_status_type(status: &McStatus) -> Str {
+    match status {
+        McStatus::McUnpaired => { return mc_s("unpaired"); },
+        McStatus::McOffline => { return mc_s("offline"); },
+        McStatus::McOnlineS(_) => { return mc_s("online"); },
+        McStatus::McIncompatible(_) => { return mc_s("incompatible"); },
+    }
+}
+
+// --- decoding ---
+
+fn mc_string_field(json: &JsonT, key: Str) -> Option<Str> {
+    let v: Option<JsonT> = json_find(key, json);
+    match v {
+        Some(value) => { return json_t_as_string(&value); },
+        None => { return None; },
+    }
+}
+
+fn mc_int_field(json: &JsonT, key: Str) -> Option<i64> {
+    let v: Option<JsonT> = json_find(key, json);
+    match v {
+        Some(value) => { return mc_as_int(&value); },
+        None => { return None; },
+    }
+}
+
+fn mc_opt_i64_or(v: Option<i64>, dflt: i64) -> i64 {
+    match v {
+        Some(x) => { return x; },
+        None => { return dflt; },
+    }
+}
+
+fn mc_opt_str_or(v: Option<Str>, dflt: Str) -> Str {
+    match v {
+        Some(x) => { return x; },
+        None => { return dflt; },
+    }
+}
+
+fn mc_decode_refusal(json: &JsonT) -> Option<McRefusal> {
+    let t: Option<Str> = mc_string_field(json, mc_s("type"));
+    match t {
+        Some(kind) => {
+            if str_equal(kind, mc_s("protocol-mismatch")) {
+                return Some(McRefusal::McProtocolMismatch(McMismatch {
+                    worker: mc_opt_i64_or(mc_int_field(json, mc_s("worker")), 0),
+                    server: mc_opt_i64_or(mc_int_field(json, mc_s("server")), 0),
+                }));
+            };
+            if str_equal(kind, mc_s("protocol-error")) {
+                return Some(McRefusal::McProtocolError);
+            };
+            return None;
+        },
+        None => { return None; },
+    }
+}
+
+fn mc_decode_connection(json: &JsonT) -> Option<McConnection> {
+    let t: Option<Str> = mc_string_field(json, mc_s("type"));
+    match t {
+        Some(kind) => {
+            let route: Option<JsonT> = json_find(mc_s("route"), json);
+            let route_path: Option<Str> = None;
+            let rtt_bits: Option<u64> = None;
+            match route {
+                Some(r) => {
+                    route_path = mc_string_field(&r, mc_s("path"));
+                    let rv: Option<JsonT> = json_find(mc_s("rtt"), &r);
+                    match rv {
+                        Some(value) => { rtt_bits = mc_as_float_bits(&value); },
+                        None => {},
+                    }
+                },
+                None => {},
+            }
+            return Some(McConnection { kind: kind, route_path: route_path, rtt_bits: rtt_bits });
+        },
+        None => { return None; },
+    }
+}
+
+fn mc_decode_status(json: &JsonT) -> Option<McStatus> {
+    let t: Option<Str> = mc_string_field(json, mc_s("type"));
+    match t {
+        Some(kind) => {
+            if str_equal(kind, mc_s("unpaired")) { return Some(McStatus::McUnpaired); };
+            if str_equal(kind, mc_s("offline")) { return Some(McStatus::McOffline); };
+            if str_equal(kind, mc_s("online")) {
+                let conn: Option<McConnection> = None;
+                let cv: Option<JsonT> = json_find(mc_s("connection"), json);
+                match cv {
+                    Some(value) => { conn = mc_decode_connection(&value); },
+                    None => {},
+                }
+                return Some(McStatus::McOnlineS(McOnline {
+                    os: mc_opt_str_or(mc_string_field(json, mc_s("os")), mc_s("")),
+                    arch: mc_opt_str_or(mc_string_field(json, mc_s("arch")), mc_s("")),
+                    version: mc_string_field(json, mc_s("version")),
+                    connection: conn,
+                }));
+            };
+            if str_equal(kind, mc_s("incompatible")) {
+                let rv: Option<JsonT> = json_find(mc_s("reason"), json);
+                match rv {
+                    Some(reason) => {
+                        let refusal: Option<McRefusal> = mc_decode_refusal(&reason);
+                        match refusal {
+                            Some(r) => { return Some(McStatus::McIncompatible(r)); },
+                            None => { return None; },
+                        }
+                    },
+                    None => { return None; },
+                }
+            };
+            return None;
+        },
+        None => { return None; },
+    }
+}
+
+fn mc_decode_info(json: &JsonT) -> Option<McInfo> {
+    let id: Option<Str> = mc_string_field(json, mc_s("id"));
+    let sv: Option<JsonT> = json_find(mc_s("status"), json);
+    match id {
+        Some(idv) => {
+            match sv {
+                Some(sjson) => {
+                    let st: Option<McStatus> = mc_decode_status(&sjson);
+                    match st {
+                        Some(status) => { return Some(McInfo { id: idv, status: status }); },
+                        None => { return None; },
+                    }
+                },
+                None => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+}
+
+fn mc_decode_reach(json: &JsonT) -> Option<McReach> {
+    let t: Option<Str> = mc_string_field(json, mc_s("type"));
+    match t {
+        Some(kind) => {
+            if str_equal(kind, mc_s("url")) {
+                let u: Option<Str> = mc_string_field(json, mc_s("url"));
+                match u {
+                    Some(url) => { return Some(McReach::McUrl(url)); },
+                    None => { return None; },
+                }
+            };
+            if str_equal(kind, mc_s("iroh")) { return Some(McReach::McIroh); };
+            return None;
+        },
+        None => { return None; },
+    }
+}
+
+fn mc_decode_reach_list(items: &Vec<JsonT>) -> Vec<McReach> {
+    let out: Vec<McReach> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let r: Option<McReach> = mc_decode_reach(&items[i]);
+        match r {
+            Some(reach) => { out.push(reach); },
+            None => {},
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mc_decode_invite(json: &JsonT) -> Option<McInvite> {
+    let name: Option<Str> = mc_string_field(json, mc_s("name"));
+    let join: Option<Str> = mc_string_field(json, mc_s("join"));
+    let expires: Option<i64> = mc_int_field(json, mc_s("expires"));
+    match name {
+        Some(namev) => {
+            match join {
+                Some(joinv) => {
+                    match expires {
+                        Some(expv) => {
+                            let reach: Option<Vec<McReach>> = None;
+                            let rv: Option<JsonT> = json_find(mc_s("reach"), json);
+                            match rv {
+                                Some(JsonT::JArray(items)) => {
+                                    reach = Some(mc_decode_reach_list(&items));
+                                },
+                                _ => {},
+                            }
+                            return Some(McInvite {
+                                name: namev, join: joinv, expires: expv, reach: reach,
+                            });
+                        },
+                        None => { return None; },
+                    }
+                },
+                None => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+}
+
+fn mc_decode_update_result(json: &JsonT) -> Option<McUpdateResult> {
+    let machine: Option<Str> = mc_string_field(json, mc_s("machine"));
+    let version: Option<Str> = mc_string_field(json, mc_s("version"));
+    let state: Option<Str> = mc_string_field(json, mc_s("state"));
+    match machine {
+        Some(mv) => {
+            match version {
+                Some(vv) => {
+                    match state {
+                        Some(sv) => {
+                            return Some(McUpdateResult {
+                                machine: mv, version: vv, state: sv,
+                                running_processes: mc_int_field(json, mc_s("runningProcesses")),
+                                active_forwards: mc_int_field(json, mc_s("activeForwards")),
+                            });
+                        },
+                        None => { return None; },
+                    }
+                },
+                None => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+}
+
+fn mc_http_status_text(status: i64) -> Str {
+    return str_cat(mc_s("HTTP "), mc_int_to_str(status));
+}
+
+fn mc_decode_error(status: i64, body: Str) -> McApiError {
+    let parsed: Option<JsonT> = jsonm_parse(body);
+    match parsed {
+        Some(json) => {
+            let tag: Option<Str> = mc_string_field(&json, mc_s("_tag"));
+            match tag {
+                Some(tagv) => {
+                    return McApiError {
+                        tag: tagv,
+                        message: mc_opt_str_or(mc_string_field(&json, mc_s("message")), mc_http_status_text(status)),
+                        kind: mc_string_field(&json, mc_s("kind")),
+                        resource: mc_string_field(&json, mc_s("resource")),
+                        machine: mc_string_field(&json, mc_s("machine")),
+                    };
+                },
+                None => {
+                    return mc_plain_error(mc_opt_str_or(
+                        mc_string_field(&json, mc_s("message")),
+                        mc_http_status_text(status)));
+                },
+            }
+        },
+        None => { return mc_plain_error(mc_http_status_text(status)); },
+    }
+}
+
+// --- formatting (common.ts) ---
+
+fn mc_pad_end(width: i64, s: Str) -> Str {
+    if mc_len(s) >= width { return s; };
+    let out: Str = s;
+    let i: i64 = mc_len(s);
+    while i < width {
+        out = str_cat(out, mc_s(" "));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mc_join_parts(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = mc_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mc_carrier(connection: &McConnection) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(connection.kind);
+    if str_equal(connection.kind, mc_s("iroh")) {
+        match connection.route_path {
+            Some(p) => { parts.push(p); },
+            None => {},
+        }
+        match connection.rtt_bits {
+            Some(bits) => {
+                let ms: i64 = mc_round_to_i64(f64_from_bits(bits));
+                parts.push(str_cat(mc_int_to_str(ms), mc_s("ms")));
+            },
+            None => {},
+        }
+    };
+    return mc_join_parts(&parts, mc_s(" "));
+}
+
+fn mc_format_details(status: &McStatus) -> Option<Str> {
+    match status {
+        McStatus::McOnlineS(online) => {
+            let parts: Vec<Str> = Vec::new();
+            parts.push(str_cat(str_cat(online.os, mc_s("/")), online.arch));
+            match online.version {
+                Some(v) => { parts.push(str_cat(mc_s("v"), v)); },
+                None => {},
+            }
+            match online.connection {
+                Some(conn) => { parts.push(mc_carrier(&conn)); },
+                None => {},
+            }
+            return Some(mc_join_parts(&parts, mc_s("  ")));
+        },
+        McStatus::McIncompatible(refusal) => {
+            match refusal {
+                McRefusal::McProtocolError => {
+                    return Some(mc_s("worker sent a first message this server can't read; update opencode-worker on that machine"));
+                },
+                McRefusal::McProtocolMismatch(m) => {
+                    let update: Str = mc_s("update OpenCode on this server");
+                    if m.worker < m.server {
+                        update = mc_s("update opencode-worker on that machine");
+                    };
+                    let out: Str = str_cat(mc_s("worker speaks protocol "), mc_int_to_str(m.worker));
+                    out = str_cat(out, mc_s(", this server needs "));
+                    out = str_cat(out, mc_int_to_str(m.server));
+                    out = str_cat(out, mc_s("; "));
+                    out = str_cat(out, update);
+                    return Some(out);
+                },
+            }
+        },
+        _ => { return None; },
+    }
+}
+
+fn mc_max_id_width(machines: &Vec<McInfo>) -> i64 {
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    while i < len(machines) {
+        let w: i64 = mc_len(machines[i].id);
+        if w > acc { acc = w; };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn mc_max_status_width(machines: &Vec<McInfo>) -> i64 {
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    while i < len(machines) {
+        let w: i64 = mc_len(mc_status_type(&machines[i].status));
+        if w > acc { acc = w; };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn mc_format_list_line(machine: &McInfo, name_width: i64, status_width: i64) -> Str {
+    let details: Option<Str> = mc_format_details(&machine.status);
+    match details {
+        None => {
+            return str_cat(str_cat(mc_pad_end(name_width, machine.id), mc_s("  ")), mc_status_type(&machine.status));
+        },
+        Some(d) => {
+            let out: Str = str_cat(mc_pad_end(name_width, machine.id), mc_s("  "));
+            out = str_cat(out, mc_pad_end(status_width, mc_status_type(&machine.status)));
+            out = str_cat(out, mc_s("  "));
+            out = str_cat(out, d);
+            return out;
+        },
+    }
+}
+
+fn mc_format_list(machines: &Vec<McInfo>) -> Str {
+    if len(machines) == 0 { return mc_s("No machines added."); };
+    let name_width: i64 = mc_max_id_width(machines);
+    let status_width: i64 = mc_max_status_width(machines);
+    let lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(machines) {
+        lines.push(mc_format_list_line(&machines[i], name_width, status_width));
+        i = i + 1;
+    }
+    return mc_join_parts(&lines, mc_s("\n"));
+}
+
+fn mc_two_digit(v: i64) -> Str {
+    let s: Str = mc_int_to_str(v);
+    if mc_len(s) == 1 { return str_cat(mc_s("0"), s); };
+    return s;
+}
+
+// hour/minute are the injected Unix.localtime parts of
+// expires/1000 (G26); the OCaml wrapper computes them.
+fn mc_format_expiry(expires: i64, now: i64, hour: i64, minute: i64) -> Str {
+    let remaining: i64 = expires - now;
+    if remaining < 0 { remaining = 0; };
+    let minutes: i64 = mc_round_to_i64((remaining as f64) / 60000.0);
+    let at: Str = str_cat(str_cat(mc_two_digit(hour), mc_s(":")), mc_two_digit(minute));
+    if minutes == 0 {
+        return str_cat(str_cat(mc_s("Expires in less than a minute (at "), at), mc_s(")."));
+    };
+    let noun: Str = mc_s("minutes");
+    if minutes == 1 { noun = mc_s("minute"); };
+    let out: Str = str_cat(mc_s("Expires in "), mc_int_to_str(minutes));
+    out = str_cat(out, mc_s(" "));
+    out = str_cat(out, noun);
+    out = str_cat(out, mc_s(" (at "));
+    out = str_cat(out, at);
+    out = str_cat(out, mc_s(")."));
+    return out;
+}
+
+fn mc_url_hostname(url: Str) -> Str {
+    let sp: McSplitUrl = mc_split_url(url);
+    if !sp.ok { return mc_s(""); };
+    let authority: Str = sp.authority;
+    let at: i64 = mc_rindex_opt(authority, 64);
+    if at >= 0 {
+        authority = mc_sub(authority, at + 1, mc_len(authority) - at - 1);
+    };
+    if mc_len(authority) > 0 && mc_byte(authority, 0) == 91 {
+        let close: i64 = mc_index_opt(authority, 93);
+        if close >= 0 { return mc_sub(authority, 0, close + 1); };
+        return authority;
+    };
+    let colon: i64 = mc_rindex_opt(authority, 58);
+    if colon >= 0 { return mc_sub(authority, 0, colon); };
+    return authority;
+}
+
+fn mc_reach_has_iroh(reach: &Vec<McReach>) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(reach) && !found {
+        match reach[i] {
+            McReach::McIroh => { found = true; },
+            _ => {},
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn mc_reach_has_remote(reach: &Vec<McReach>) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(reach) && !found {
+        match reach[i] {
+            McReach::McUrl(url) => {
+                if !mc_is_loopback(mc_url_hostname(url)) { found = true; };
+            },
+            _ => {},
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn mc_format_add(name: Str, join: Str, expires: i64, reach: &Vec<McReach>, tty: bool, now: i64, hour: i64, minute: i64) -> Str {
+    if !tty { return str_cat(join, mc_s("\n")); };
+    let addresses: Vec<Str> = Vec::new();
+    if len(reach) == 0 {
+        addresses.push(mc_s("  (none)"));
+    } else {
+        let i: i64 = 0;
+        while i < len(reach) {
+            match reach[i] {
+                McReach::McUrl(url) => { addresses.push(str_cat(mc_s("  "), url)); },
+                McReach::McIroh => { addresses.push(mc_s("  iroh")); },
+            }
+            i = i + 1;
+        }
+    };
+    let access: Str = mc_s("Only works on this computer. Pass --url with an address other computers can reach.");
+    if mc_reach_has_iroh(reach) {
+        access = mc_s("Works from any network.");
+    } else {
+        if mc_reach_has_remote(reach) {
+            access = mc_s("Works from computers that can reach one of these addresses.");
+        };
+    };
+    let lines: Vec<Str> = Vec::new();
+    lines.push(str_cat(mc_s("Machine: "), name));
+    lines.push(mc_format_expiry(expires, now, hour, minute));
+    lines.push(mc_s(""));
+    lines.push(join);
+    lines.push(mc_s(""));
+    lines.push(access);
+    lines.push(mc_s("Addresses:"));
+    let i: i64 = 0;
+    while i < len(addresses) {
+        lines.push(addresses[i]);
+        i = i + 1;
+    }
+    return str_cat(mc_join_parts(&lines, mc_s("\n")), mc_s("\n"));
+}
+
+fn mc_json_string(s: Str) -> Str {
+    return json_t_to_string(JsonT::JString(s));
+}
+
+fn mc_format_error(name: Option<Str>, error: &McApiError) -> Str {
+    if str_equal(error.tag, mc_s("ForbiddenError")) {
+        return mc_s("Machines are experimental and disabled on this server. Turn them on with OPENCODE_FLAGS=machines or experimental.machines: true in your config.");
+    };
+    if str_equal(error.tag, mc_s("InvalidRequestError")) {
+        let is_invalid_name: bool = false;
+        match error.kind {
+            Some(k) => { is_invalid_name = str_equal(k, mc_s("invalid_name")); },
+            None => {},
+        }
+        if is_invalid_name {
+            let label: Str = mc_s("That name");
+            match name {
+                Some(n) => { label = mc_json_string(n); },
+                None => {},
+            }
+            return str_cat(label, mc_s(" is not a valid machine name. Use lowercase letters, digits, and hyphens, starting with a letter, 2 to 63 characters, and not \"local\"."));
+        };
+    };
+    if str_equal(error.tag, mc_s("MachineNotFoundError")) {
+        let target: Str = mc_s("");
+        match name {
+            Some(n) => { target = n; },
+            None => { target = mc_opt_str_or(error.machine, mc_s("")); },
+        }
+        return str_cat(str_cat(mc_s("No machine named "), mc_json_string(target)), mc_s("."));
+    };
+    if str_equal(error.tag, mc_s("ConflictError")) {
+        let target: Option<Str> = error.resource;
+        match name {
+            Some(n) => { target = Some(n); },
+            None => {},
+        }
+        let label: Str = mc_s("This machine");
+        match target {
+            Some(t) => { label = str_cat(mc_s("Machine "), mc_json_string(t)); },
+            None => {},
+        }
+        return str_cat(label, mc_s(" is already paired. Pass --replace to issue a new join string; once the new computer joins, the computer currently paired stops being able to connect."));
+    };
+    return error.message;
+}
+
+fn mc_plural(count: i64, noun: Str) -> Str {
+    let suffix: Str = mc_s("s");
+    if count == 1 { suffix = mc_s(""); };
+    return str_cat(str_cat(str_cat(mc_int_to_str(count), mc_s(" ")), noun), suffix);
+}
+
+fn mc_format_update(result: &McUpdateResult) -> Str {
+    if str_equal(result.state, mc_s("up-to-date")) {
+        return str_cat(str_cat(str_cat(result.machine, mc_s(" already runs worker ")), result.version), mc_s("."));
+    };
+    if str_equal(result.state, mc_s("downloading")) {
+        return str_cat(str_cat(str_cat(result.machine, mc_s(" is downloading worker ")), result.version), mc_s("."));
+    };
+    if str_equal(result.state, mc_s("draining")) {
+        let out: Str = str_cat(result.machine, mc_s(" has worker "));
+        out = str_cat(out, result.version);
+        out = str_cat(out, mc_s(" ready and restarts once "));
+        out = str_cat(out, mc_plural(mc_opt_i64_or(result.running_processes, 0), mc_s("running command")));
+        out = str_cat(out, mc_s(" and "));
+        out = str_cat(out, mc_plural(mc_opt_i64_or(result.active_forwards, 0), mc_s("port forward")));
+        out = str_cat(out, mc_s(" finish."));
+        return out;
+    };
+    if str_equal(result.state, mc_s("restarting")) {
+        return str_cat(str_cat(str_cat(result.machine, mc_s(" is restarting on worker ")), result.version), mc_s("."));
+    };
+    return result.machine;
+}
+
+fn mc_format_update_error(name: Option<Str>, error: &McApiError) -> Str {
+    if str_equal(error.tag, mc_s("ConflictError")) { return error.message; };
+    if str_equal(error.tag, mc_s("ServiceUnavailableError")) { return error.message; };
+    if str_equal(error.tag, mc_s("InvalidRequestError")) {
+        let is_invalid_version: bool = false;
+        match error.kind {
+            Some(k) => { is_invalid_version = str_equal(k, mc_s("invalid_version")); },
+            None => {},
+        }
+        if is_invalid_version { return error.message; };
+    };
+    return mc_format_error(name, error);
+}
+
+fn mc_link_path() -> Str {
+    return mc_s("/api/experimental/machine/link");
+}
+
+struct McParsedReach {
+    href: Str,
+    loopback: bool,
+}
+
+fn mc_parse_reach_url(raw: Str) -> Option<McParsedReach> {
+    let sp: McSplitUrl = mc_split_url(raw);
+    if !sp.ok { return None; };
+    if mc_len(sp.authority) == 0 { return None; };
+    let ws_scheme: Str = mc_s("ws");
+    if str_equal(sp.scheme, mc_s("https")) { ws_scheme = mc_s("wss"); };
+    let href: Str = str_cat(str_cat(str_cat(ws_scheme, mc_s("://")), sp.authority), mc_link_path());
+    return Some(McParsedReach { href: href, loopback: mc_is_loopback(mc_url_hostname(raw)) });
+}
+
+fn mc_machine_reach(urls: &Vec<Str>) -> Vec<McReach> {
+    let parsed: Vec<McParsedReach> = Vec::new();
+    let i: i64 = 0;
+    while i < len(urls) {
+        let p: Option<McParsedReach> = mc_parse_reach_url(urls[i]);
+        match p {
+            Some(pr) => { parsed.push(pr); },
+            None => {},
+        }
+        i = i + 1;
+    }
+    let out: Vec<McReach> = Vec::new();
+    let seen: Vec<Str> = Vec::new();
+    let pass: i64 = 0;
+    while pass < 2 {
+        let j: i64 = 0;
+        while j < len(parsed) {
+            let want_loopback: bool = pass == 1;
+            if parsed[j].loopback == want_loopback {
+                let dup: bool = false;
+                let k: i64 = 0;
+                while k < len(seen) && !dup {
+                    if str_equal(seen[k], parsed[j].href) { dup = true; };
+                    k = k + 1;
+                }
+                if !dup {
+                    seen.push(parsed[j].href);
+                    out.push(McReach::McUrl(parsed[j].href));
+                };
+            };
+            j = j + 1;
+        }
+        pass = pass + 1;
+    }
+    return out;
+}
+
+fn mc_percent_encode(s: Str) -> Str {
+    let hex: Str = mc_s("0123456789ABCDEF");
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < mc_len(s) {
+        let b: i64 = mc_byte(s, i);
+        let unreserved: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126;
+        if unreserved {
+            out.push(b as u8);
+        } else {
+            out.push(37 as u8);
+            out.push(mc_byte(hex, (b >> 4) & 15) as u8);
+            out.push(mc_byte(hex, b & 15) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// --- scripted client ---
+
+struct McRespOk {
+    status: i64,
+    body: Str,
+}
+
+enum McOutcome {
+    McOutOk(McRespOk),
+    McOutErr(McApiError),
+}
+
+struct McRequest {
+    method_name: Str,
+    path: Str,
+    has_body: bool,
+    body_text: Str,
+}
+
+struct McClientState {
+    script: Vec<McOutcome>,
+    next: i64,
+    requests: Vec<McRequest>,
+}
+
+struct McReqOut {
+    outcome: McOutcome,
+    state: McClientState,
+}
+
+fn mc_client_request(state: McClientState, method_name: Str, path: Str, body: Option<JsonT>) -> McReqOut {
+    let body_text: Str = mc_s("");
+    let has_body: bool = false;
+    match body {
+        Some(j) => { body_text = json_t_to_string(j); has_body = true; },
+        None => {},
+    }
+    state.requests.push(McRequest {
+        method_name: method_name, path: path, has_body: has_body, body_text: body_text,
+    });
+    let outcome: McOutcome = McOutcome::McOutErr(mc_plain_error(mc_s("script exhausted")));
+    if state.next < len(state.script) {
+        outcome = state.script[state.next];
+        state.next = state.next + 1;
+    };
+    return McReqOut { outcome: outcome, state: state };
+}
+
+fn mc_data_of(body: Str) -> Option<JsonT> {
+    let parsed: Option<JsonT> = jsonm_parse(body);
+    match parsed {
+        Some(json) => { return json_find(mc_s("data"), &json); },
+        None => { return None; },
+    }
+}
+
+fn mc_unexpected(status: i64) -> McApiError {
+    return mc_plain_error(str_cat(str_cat(mc_s("Server returned an unexpected machine response (HTTP "), mc_int_to_str(status)), mc_s(")")));
+}
+
+struct McListOut {
+    ok: bool,
+    machines: Vec<McInfo>,
+    error: McApiError,
+    state: McClientState,
+}
+
+fn mc_decode_info_list(items: &Vec<JsonT>) -> Vec<McInfo> {
+    let out: Vec<McInfo> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let info: Option<McInfo> = mc_decode_info(&items[i]);
+        match info {
+            Some(v) => { out.push(v); },
+            None => {},
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mc_list(state: McClientState) -> McListOut {
+    let r: McReqOut = mc_client_request(state, mc_s("GET"), mc_s("/api/experimental/machine"), None);
+    match r.outcome {
+        McOutcome::McOutErr(e) => {
+            return McListOut { ok: false, machines: Vec::new(), error: e, state: r.state };
+        },
+        McOutcome::McOutOk(resp) => {
+            if resp.status >= 200 && resp.status < 300 {
+                let data: Option<JsonT> = mc_data_of(resp.body);
+                match data {
+                    Some(JsonT::JArray(items)) => {
+                        return McListOut { ok: true, machines: mc_decode_info_list(&items), error: mc_plain_error(mc_s("")), state: r.state };
+                    },
+                    _ => {
+                        return McListOut { ok: false, machines: Vec::new(), error: mc_unexpected(resp.status), state: r.state };
+                    },
+                }
+            };
+            return McListOut { ok: false, machines: Vec::new(), error: mc_decode_error(resp.status, resp.body), state: r.state };
+        },
+    }
+}
+
+struct McUrlsOut {
+    ok: bool,
+    urls: Vec<Str>,
+    error: McApiError,
+    state: McClientState,
+}
+
+fn mc_decode_urls(body: Str) -> Option<Vec<Str>> {
+    let parsed: Option<JsonT> = jsonm_parse(body);
+    match parsed {
+        Some(json) => {
+            let uv: Option<JsonT> = json_find(mc_s("urls"), &json);
+            match uv {
+                Some(JsonT::JArray(items)) => {
+                    let out: Vec<Str> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        match items[i] {
+                            JsonT::JString(s) => { out.push(s); },
+                            _ => {},
+                        }
+                        i = i + 1;
+                    }
+                    return Some(out);
+                },
+                _ => { return Some(Vec::new()); },
+            }
+        },
+        None => { return None; },
+    }
+}
+
+fn mc_info_urls(state: McClientState) -> McUrlsOut {
+    let r: McReqOut = mc_client_request(state, mc_s("GET"), mc_s("/api/info"), None);
+    match r.outcome {
+        McOutcome::McOutErr(e) => {
+            return McUrlsOut { ok: false, urls: Vec::new(), error: e, state: r.state };
+        },
+        McOutcome::McOutOk(resp) => {
+            if resp.status >= 200 && resp.status < 300 {
+                let urls: Option<Vec<Str>> = mc_decode_urls(resp.body);
+                match urls {
+                    Some(u) => {
+                        return McUrlsOut { ok: true, urls: u, error: mc_plain_error(mc_s("")), state: r.state };
+                    },
+                    None => {
+                        return McUrlsOut { ok: false, urls: Vec::new(), error: mc_unexpected(resp.status), state: r.state };
+                    },
+                }
+            };
+            return McUrlsOut { ok: false, urls: Vec::new(), error: mc_decode_error(resp.status, resp.body), state: r.state };
+        },
+    }
+}
+
+fn mc_reach_json(reach: &Vec<McReach>) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(reach) {
+        match reach[i] {
+            McReach::McUrl(url) => {
+                let fields: Vec<JsonTField> = Vec::new();
+                fields.push(JsonTField { key: mc_s("type"), value: JsonT::JString(mc_s("url")) });
+                fields.push(JsonTField { key: mc_s("url"), value: JsonT::JString(url) });
+                items.push(JsonT::JObject(fields));
+            },
+            McReach::McIroh => {
+                let fields: Vec<JsonTField> = Vec::new();
+                fields.push(JsonTField { key: mc_s("type"), value: JsonT::JString(mc_s("iroh")) });
+                items.push(JsonT::JObject(fields));
+            },
+        }
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+struct McAddOut {
+    ok: bool,
+    invite: Option<McInvite>,
+    error: McApiError,
+    state: McClientState,
+}
+
+fn mc_add(state: McClientState, name: Str, reach: &Vec<McReach>, replace: bool) -> McAddOut {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: mc_s("name"), value: JsonT::JString(name) });
+    fields.push(JsonTField { key: mc_s("reach"), value: mc_reach_json(reach) });
+    if replace {
+        fields.push(JsonTField { key: mc_s("replace"), value: JsonT::JBool(true) });
+    };
+    let r: McReqOut = mc_client_request(state, mc_s("POST"), mc_s("/api/experimental/machine"), Some(JsonT::JObject(fields)));
+    match r.outcome {
+        McOutcome::McOutErr(e) => {
+            return McAddOut { ok: false, invite: None, error: e, state: r.state };
+        },
+        McOutcome::McOutOk(resp) => {
+            if resp.status >= 200 && resp.status < 300 {
+                let data: Option<JsonT> = mc_data_of(resp.body);
+                match data {
+                    Some(d) => {
+                        let invite: Option<McInvite> = mc_decode_invite(&d);
+                        match invite {
+                            Some(inv) => {
+                                return McAddOut { ok: true, invite: Some(inv), error: mc_plain_error(mc_s("")), state: r.state };
+                            },
+                            None => {
+                                return McAddOut { ok: false, invite: None, error: mc_unexpected(resp.status), state: r.state };
+                            },
+                        }
+                    },
+                    None => {
+                        return McAddOut { ok: false, invite: None, error: mc_unexpected(resp.status), state: r.state };
+                    },
+                }
+            };
+            return McAddOut { ok: false, invite: None, error: mc_decode_error(resp.status, resp.body), state: r.state };
+        },
+    }
+}
+
+struct McRemoveOut {
+    ok: bool,
+    error: McApiError,
+    state: McClientState,
+}
+
+fn mc_remove(state: McClientState, name: Str) -> McRemoveOut {
+    let path: Str = str_cat(mc_s("/api/experimental/machine/"), mc_percent_encode(name));
+    let r: McReqOut = mc_client_request(state, mc_s("DELETE"), path, None);
+    match r.outcome {
+        McOutcome::McOutErr(e) => {
+            return McRemoveOut { ok: false, error: e, state: r.state };
+        },
+        McOutcome::McOutOk(resp) => {
+            if resp.status >= 200 && resp.status < 300 {
+                return McRemoveOut { ok: true, error: mc_plain_error(mc_s("")), state: r.state };
+            };
+            return McRemoveOut { ok: false, error: mc_decode_error(resp.status, resp.body), state: r.state };
+        },
+    }
+}
+
+struct McUpdateOut {
+    ok: bool,
+    result: Option<McUpdateResult>,
+    error: McApiError,
+    state: McClientState,
+}
+
+fn mc_update(state: McClientState, name: Str, version: Option<Str>, force: bool) -> McUpdateOut {
+    let fields: Vec<JsonTField> = Vec::new();
+    match version {
+        Some(v) => { fields.push(JsonTField { key: mc_s("version"), value: JsonT::JString(v) }); },
+        None => {},
+    }
+    let mode: Str = mc_s("drain");
+    if force { mode = mc_s("force"); };
+    fields.push(JsonTField { key: mc_s("mode"), value: JsonT::JString(mode) });
+    let path: Str = str_cat(str_cat(mc_s("/api/experimental/machine/"), mc_percent_encode(name)), mc_s("/update"));
+    let r: McReqOut = mc_client_request(state, mc_s("POST"), path, Some(JsonT::JObject(fields)));
+    match r.outcome {
+        McOutcome::McOutErr(e) => {
+            return McUpdateOut { ok: false, result: None, error: e, state: r.state };
+        },
+        McOutcome::McOutOk(resp) => {
+            if resp.status >= 200 && resp.status < 300 {
+                let data: Option<JsonT> = mc_data_of(resp.body);
+                match data {
+                    Some(d) => {
+                        let result: Option<McUpdateResult> = mc_decode_update_result(&d);
+                        match result {
+                            Some(res) => {
+                                return McUpdateOut { ok: true, result: Some(res), error: mc_plain_error(mc_s("")), state: r.state };
+                            },
+                            None => {
+                                return McUpdateOut { ok: false, result: None, error: mc_unexpected(resp.status), state: r.state };
+                            },
+                        }
+                    },
+                    None => {
+                        return McUpdateOut { ok: false, result: None, error: mc_unexpected(resp.status), state: r.state };
+                    },
+                }
+            };
+            return McUpdateOut { ok: false, result: None, error: mc_decode_error(resp.status, resp.body), state: r.state };
+        },
+    }
+}
+
+// --- update flow ---
+
+struct McLine {
+    stream: i64,
+    text: Str,
+}
+
+fn mc_skip_reason(status: &McStatus) -> Str {
+    match status {
+        McStatus::McIncompatible(_) => {
+            return str_cat(mc_s("incompatible, "), mc_opt_str_or(mc_format_details(status), mc_s("")));
+        },
+        _ => { return mc_status_type(status); },
+    }
+}
+
+fn mc_describe_now(status: Option<McStatus>) -> Str {
+    match status {
+        None => { return mc_s(""); },
+        Some(s) => {
+            match s {
+                McStatus::McOnlineS(online) => {
+                    match online.version {
+                        Some(v) => { return str_cat(mc_s("; it runs "), v); },
+                        None => { return mc_s("; it is online"); },
+                    }
+                },
+                _ => { return str_cat(mc_s("; it is "), mc_status_type(&s)); },
+            }
+        },
+    }
+}
+
+struct McPending {
+    name: Str,
+    version: Str,
+}
+
+struct McLastSeen {
+    name: Str,
+    status: McStatus,
+}
+
+fn mc_pending_version(pending: &Vec<McPending>, id: Str) -> Option<Str> {
+    let i: i64 = 0;
+    let found: Option<Str> = None;
+    while i < len(pending) {
+        match found {
+            Some(_) => {},
+            None => {
+                if str_equal(pending[i].name, id) { found = Some(pending[i].version); };
+            },
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn mc_pending_remove(pending: Vec<McPending>, id: Str) -> Vec<McPending> {
+    let out: Vec<McPending> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pending) {
+        if !str_equal(pending[i].name, id) { out.push(pending[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mc_last_find(last: &Vec<McLastSeen>, id: Str) -> Option<McStatus> {
+    let i: i64 = 0;
+    let found: Option<McStatus> = None;
+    while i < len(last) {
+        match found {
+            Some(_) => {},
+            None => {
+                if str_equal(last[i].name, id) { found = Some(last[i].status); };
+            },
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn mc_last_set(last: Vec<McLastSeen>, id: Str, status: McStatus) -> Vec<McLastSeen> {
+    let out: Vec<McLastSeen> = Vec::new();
+    out.push(McLastSeen { name: id, status: status });
+    let i: i64 = 0;
+    while i < len(last) {
+        if !str_equal(last[i].name, id) { out.push(last[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct McReconnectCtx {
+    pending: Vec<McPending>,
+    last: Vec<McLastSeen>,
+    refused: bool,
+    lines: Vec<McLine>,
+}
+
+fn mc_reconnect_machine(ctx: McReconnectCtx, machine: &McInfo) -> McReconnectCtx {
+    let version: Option<Str> = mc_pending_version(&ctx.pending, machine.id);
+    match version {
+        None => { return ctx; },
+        Some(want) => {
+            ctx.last = mc_last_set(ctx.last, machine.id, machine.status);
+            match machine.status {
+                McStatus::McOnlineS(online) => {
+                    match online.version {
+                        Some(current) => {
+                            if str_equal(current, want) {
+                                ctx.lines.push(McLine {
+                                    stream: 0,
+                                    text: str_cat(str_cat(str_cat(machine.id, mc_s(" is online on worker ")), want), mc_s(".")),
+                                });
+                                ctx.pending = mc_pending_remove(ctx.pending, machine.id);
+                            };
+                        },
+                        None => {},
+                    }
+                },
+                McStatus::McIncompatible(_) => {
+                    let text: Str = str_cat(machine.id, mc_s(" came back incompatible: "));
+                    text = str_cat(text, mc_opt_str_or(mc_format_details(&machine.status), mc_s("")));
+                    text = str_cat(text, mc_s("."));
+                    ctx.lines.push(McLine { stream: 1, text: text });
+                    ctx.refused = true;
+                    ctx.pending = mc_pending_remove(ctx.pending, machine.id);
+                },
+                _ => {},
+            }
+            return ctx;
+        },
+    }
+}
+
+struct McReconnectOut {
+    ok: bool,
+    failed: bool,
+    error: McApiError,
+    lines: Vec<McLine>,
+    sleeps: Vec<i64>,
+    state: McClientState,
+}
+
+fn mc_reconnect(state: McClientState, pending_in: Vec<McPending>, interval_ms: i64, attempts: i64) -> McReconnectOut {
+    let ctx: McReconnectCtx = McReconnectCtx {
+        pending: pending_in, last: Vec::new(), refused: false, lines: Vec::new(),
+    };
+    let sleeps: Vec<i64> = Vec::new();
+    let failure: Option<McApiError> = None;
+    let attempt: i64 = 0;
+    let st: McClientState = state;
+    let running: bool = true;
+    while running {
+        if !(attempt < attempts && len(ctx.pending) > 0) { running = false; } else {
+            match failure {
+                Some(_) => { running = false; },
+                None => {
+                    if attempt > 0 { sleeps.push(interval_ms); };
+                    let r: McListOut = mc_list(st);
+                    st = r.state;
+                    if r.ok {
+                        let i: i64 = 0;
+                        while i < len(r.machines) {
+                            ctx = mc_reconnect_machine(ctx, &r.machines[i]);
+                            i = i + 1;
+                        }
+                    } else {
+                        failure = Some(r.error);
+                    };
+                    attempt = attempt + 1;
+                },
+            }
+        };
+    }
+    match failure {
+        Some(e) => {
+            return McReconnectOut { ok: false, failed: false, error: e, lines: ctx.lines, sleeps: sleeps, state: st };
+        },
+        None => {
+            let seconds: i64 = mc_round_to_i64(((interval_ms as f64) / 1000.0) * (attempts as f64));
+            let i: i64 = 0;
+            while i < len(ctx.pending) {
+                let text: Str = str_cat(mc_s("Timed out after "), mc_int_to_str(seconds));
+                text = str_cat(text, mc_s("s waiting for "));
+                text = str_cat(text, ctx.pending[i].name);
+                text = str_cat(text, mc_s(" to come back on worker "));
+                text = str_cat(text, ctx.pending[i].version);
+                text = str_cat(text, mc_describe_now(mc_last_find(&ctx.last, ctx.pending[i].name)));
+                text = str_cat(text, mc_s("."));
+                ctx.lines.push(McLine { stream: 1, text: text });
+                i = i + 1;
+            }
+            let failed: bool = ctx.refused || len(ctx.pending) > 0;
+            return McReconnectOut { ok: true, failed: failed, error: mc_plain_error(mc_s("")), lines: ctx.lines, sleeps: sleeps, state: st };
+        },
+    }
+}
+
+struct McRunUpdateOut {
+    ok: bool,
+    failed: bool,
+    error: McApiError,
+    lines: Vec<McLine>,
+    sleeps: Vec<i64>,
+    state: McClientState,
+}
+
+struct McTargetsOut {
+    ok: bool,
+    targets: Vec<Str>,
+    error: McApiError,
+    lines: Vec<McLine>,
+    state: McClientState,
+}
+
+fn mc_resolve_targets(state: McClientState, name: Option<Str>, all: bool) -> McTargetsOut {
+    match name {
+        Some(n) => {
+            if all {
+                return McTargetsOut {
+                    ok: false, targets: Vec::new(),
+                    error: mc_plain_error(mc_s("Pass a machine name or --all, not both.")),
+                    lines: Vec::new(), state: state,
+                };
+            };
+            let targets: Vec<Str> = Vec::new();
+            targets.push(n);
+            return McTargetsOut { ok: true, targets: targets, error: mc_plain_error(mc_s("")), lines: Vec::new(), state: state };
+        },
+        None => {
+            if !all {
+                return McTargetsOut {
+                    ok: false, targets: Vec::new(),
+                    error: mc_plain_error(mc_s("Pass a machine name, or --all to update every online machine.")),
+                    lines: Vec::new(), state: state,
+                };
+            };
+            let r: McListOut = mc_list(state);
+            if !r.ok {
+                return McTargetsOut { ok: false, targets: Vec::new(), error: r.error, lines: Vec::new(), state: r.state };
+            };
+            let lines: Vec<McLine> = Vec::new();
+            let targets: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(r.machines) {
+                if !str_equal(mc_status_type(&r.machines[i].status), mc_s("online")) {
+                    let text: Str = str_cat(mc_s("Skipping "), r.machines[i].id);
+                    text = str_cat(text, mc_s(": "));
+                    text = str_cat(text, mc_skip_reason(&r.machines[i].status));
+                    text = str_cat(text, mc_s("."));
+                    lines.push(McLine { stream: 0, text: text });
+                } else {
+                    targets.push(r.machines[i].id);
+                };
+                i = i + 1;
+            }
+            if len(targets) == 0 {
+                lines.push(McLine { stream: 0, text: mc_s("No online machines to update.") });
+            };
+            return McTargetsOut { ok: true, targets: targets, error: mc_plain_error(mc_s("")), lines: lines, state: r.state };
+        },
+    }
+}
+
+fn mc_run_update(state: McClientState, name: Option<Str>, all: bool, version: Option<Str>, force: bool, wait: bool, interval_ms: i64, attempts: i64) -> McRunUpdateOut {
+    let t: McTargetsOut = mc_resolve_targets(state, name, all);
+    if !t.ok {
+        return McRunUpdateOut { ok: false, failed: false, error: t.error, lines: t.lines, sleeps: Vec::new(), state: t.state };
+    };
+    let lines: Vec<McLine> = t.lines;
+    let st: McClientState = t.state;
+    let updated: Vec<McUpdateResult> = Vec::new();
+    let i: i64 = 0;
+    while i < len(t.targets) {
+        let r: McUpdateOut = mc_update(st, t.targets[i], version, force);
+        st = r.state;
+        if r.ok {
+            match r.result {
+                Some(res) => {
+                    lines.push(McLine { stream: 0, text: mc_format_update(&res) });
+                    updated.push(res);
+                },
+                None => {},
+            }
+        } else {
+            lines.push(McLine { stream: 1, text: mc_format_update_error(Some(t.targets[i]), &r.error) });
+        };
+        i = i + 1;
+    }
+    let failed: bool = len(updated) < len(t.targets);
+    if !wait {
+        return McRunUpdateOut { ok: true, failed: failed, error: mc_plain_error(mc_s("")), lines: lines, sleeps: Vec::new(), state: st };
+    };
+    let pending: Vec<McPending> = Vec::new();
+    let j: i64 = 0;
+    while j < len(updated) {
+        if !str_equal(updated[j].state, mc_s("up-to-date")) {
+            pending.push(McPending { name: updated[j].machine, version: updated[j].version });
+        };
+        j = j + 1;
+    }
+    let rec: McReconnectOut = mc_reconnect(st, pending, interval_ms, attempts);
+    let k: i64 = 0;
+    while k < len(rec.lines) {
+        lines.push(rec.lines[k]);
+        k = k + 1;
+    }
+    if !rec.ok {
+        return McRunUpdateOut { ok: false, failed: false, error: rec.error, lines: lines, sleeps: rec.sleeps, state: rec.state };
+    };
+    return McRunUpdateOut {
+        ok: true, failed: rec.failed || failed, error: mc_plain_error(mc_s("")),
+        lines: lines, sleeps: rec.sleeps, state: rec.state,
+    };
+}
+
+// --- curl -i response splitting ---
+
+struct McHeaderEnd {
+    ok: bool,
+    index: i64,
+    sep: i64,
+}
+
+fn mc_find_header_end(raw: Str) -> McHeaderEnd {
+    let n: i64 = mc_len(raw);
+    let i: i64 = 0;
+    let found: McHeaderEnd = McHeaderEnd { ok: false, index: 0, sep: 0 };
+    let done: bool = false;
+    while !done {
+        if i + 4 <= n && str_equal(mc_sub(raw, i, 4), mc_s("\r\n\r\n")) {
+            found = McHeaderEnd { ok: true, index: i, sep: 4 };
+            done = true;
+        } else {
+            if i + 2 <= n && str_equal(mc_sub(raw, i, 2), mc_s("\n\n")) {
+                found = McHeaderEnd { ok: true, index: i, sep: 2 };
+                done = true;
+            } else {
+                if i < n { i = i + 1; } else { done = true; };
+            };
+        };
+    }
+    return found;
+}
+
+struct McSplitResp {
+    ok: bool,
+    code: i64,
+    body: Str,
+}
+
+fn mc_split_response(raw_in: Str) -> McSplitResp {
+    let raw: Str = raw_in;
+    let result: McSplitResp = McSplitResp { ok: false, code: 0, body: mc_s("") };
+    let done: bool = false;
+    while !done {
+        let he: McHeaderEnd = mc_find_header_end(raw);
+        if !he.ok {
+            done = true;
+        } else {
+            let head: Str = mc_sub(raw, 0, he.index);
+            let body: Str = mc_sub(raw, he.index + he.sep, mc_len(raw) - he.index - he.sep);
+            let raw_lines: Vec<Str> = mc_split_char(head, 10);
+            let status_line: Str = mc_trim(raw_lines[0]);
+            let tokens: Vec<Str> = mc_split_char(status_line, 32);
+            if len(tokens) < 2 {
+                done = true;
+            } else {
+                let code: McIntOpt = mc_int_of_string_opt(tokens[1]);
+                if !code.ok {
+                    done = true;
+                } else {
+                    if code.value >= 100 && code.value < 200 {
+                        raw = body;
+                    } else {
+                        if code.value == 200 && mc_contains(mc_lower(status_line), mc_s("connection established")) {
+                            raw = body;
+                        } else {
+                            result = McSplitResp { ok: true, code: code.value, body: body };
+                            done = true;
+                        };
+                    };
+                };
+            };
+        };
+    }
+    return result;
+}
+
+// --- HTTP client plan + outcome mapping ---
+
+struct McEndpoint {
+    url: Str,
+    password: Option<Str>,
+}
+
+fn mc_http_base(url: Str) -> Str {
+    let s: Str = url;
+    let done: bool = false;
+    while !done {
+        if mc_len(s) > 0 && mc_byte(s, mc_len(s) - 1) == 47 {
+            s = mc_sub(s, 0, mc_len(s) - 1);
+        } else {
+            done = true;
+        };
+    }
+    return s;
+}
+
+struct McHttpPlan {
+    url: Str,
+    headers: Vec<McHeader>,
+    has_body: bool,
+    body_text: Str,
+    curl_argv: Vec<Str>,
+}
+
+fn mc_http_plan(endpoint: &McEndpoint, method_name: Str, path: Str, body: Option<JsonT>, config: Str) -> McHttpPlan {
+    let url: Str = str_cat(mc_http_base(endpoint.url), path);
+    let headers: Vec<McHeader> = mc_auth_headers(endpoint.password);
+    headers.push(McHeader { name: mc_s("accept"), value: mc_s("application/json") });
+    let body_text: Str = mc_s("");
+    let has_body: bool = false;
+    match body {
+        Some(j) => {
+            headers.push(McHeader { name: mc_s("content-type"), value: mc_s("application/json") });
+            body_text = json_t_to_string(j);
+            has_body = true;
+        },
+        None => {},
+    }
+    let argv: Vec<Str> = Vec::new();
+    argv.push(mc_s("curl"));
+    argv.push(mc_s("-sS"));
+    argv.push(mc_s("-i"));
+    argv.push(mc_s("-X"));
+    argv.push(method_name);
+    argv.push(mc_s("-K"));
+    argv.push(config);
+    argv.push(mc_s("--data-binary"));
+    argv.push(mc_s("@-"));
+    argv.push(url);
+    return McHttpPlan {
+        url: url, headers: headers, has_body: has_body,
+        body_text: body_text, curl_argv: argv,
+    };
+}
+
+struct McCollected {
+    kind: i64,
+    code: i64,
+    raw: Str,
+    stderr: Str,
+}
+
+struct McHttpOut {
+    ok: bool,
+    code: i64,
+    body: Str,
+    error: McApiError,
+}
+
+fn mc_http_map(transport_ok: bool, transport_error: Str, collected: &McCollected) -> McHttpOut {
+    if !transport_ok {
+        return McHttpOut { ok: false, code: 0, body: mc_s(""), error: mc_plain_error(transport_error) };
+    };
+    if collected.kind == 0 {
+        if collected.code == 0 {
+            let resp: McSplitResp = mc_split_response(collected.raw);
+            if resp.ok {
+                return McHttpOut { ok: true, code: resp.code, body: resp.body, error: mc_plain_error(mc_s("")) };
+            };
+            return McHttpOut { ok: false, code: 0, body: mc_s(""), error: mc_plain_error(mc_s("Invalid HTTP response from server")) };
+        };
+        let stderr_text: Str = mc_trim(collected.stderr);
+        if mc_len(stderr_text) == 0 {
+            return McHttpOut {
+                ok: false, code: 0, body: mc_s(""),
+                error: mc_plain_error(str_cat(mc_s("curl exited with code "), mc_int_to_str(collected.code))),
+            };
+        };
+        return McHttpOut { ok: false, code: 0, body: mc_s(""), error: mc_plain_error(stderr_text) };
+    };
+    return McHttpOut {
+        ok: false, code: 0, body: mc_s(""),
+        error: mc_plain_error(mc_s("Connection lost while reading the response")),
+    };
+}
