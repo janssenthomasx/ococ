@@ -1,0 +1,4 @@
+name = "tui_theme"
+deps = ["str_util", "float_bits_util"]
+entry = "src/tui_theme.sla"
+oracle = "lib/tui_theme.ml"

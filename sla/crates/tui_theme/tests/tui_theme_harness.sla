@@ -1,0 +1,714 @@
+// tui_theme differential harness: mirrors tui_theme_oracle.ml.
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../src/tui_theme.sla"
+
+fn l(s: string) -> Str { return str_from_string(s); }
+
+fn hex2(n: i64) -> Str {
+    let d: Str = l("0123456789abcdef");
+    return str_cat(str_sub(d, (n / 16) as u64, 1), str_sub(d, (n % 16) as u64, 1));
+}
+
+fn esc(s: Str) -> Str {
+    let out: Str = l("");
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let n: i64 = str_byte(s, i as u64);
+        if n >= 32 && n <= 126 && n != 92 && n != 124 {
+            out = str_cat(out, str_sub(s, i as u64, 1));
+        } else {
+            out = str_cat(out, str_cat(l("\\x"), hex2(n)));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn emit(tag: Str, label: Str, value: Str) {
+    let out: Str = str_cat(tag, l("|"));
+    out = str_cat(out, label);
+    out = str_cat(out, l("|"));
+    out = str_cat(out, value);
+    str_println(out);
+}
+
+fn bstr(b: bool) -> Str { if b { return l("true"); }; return l("false"); }
+
+fn fmt6(value: f64) -> Str {
+    let parts: TtParts = tt_f64_parts(value);
+    if parts.e < -75 { return l("0.000000"); };
+    let n: i64 = tt_round_scaled_int(parts.m, parts.e, 6);
+    let int_part: i64 = n / 1000000;
+    let frac: i64 = n % 1000000;
+    let out: Str = str_cat(tt_i64_s(int_part), l("."));
+    if frac < 100000 { out = str_cat(out, l("0")); };
+    if frac < 10000 { out = str_cat(out, l("0")); };
+    if frac < 1000 { out = str_cat(out, l("0")); };
+    if frac < 100 { out = str_cat(out, l("0")); };
+    if frac < 10 { out = str_cat(out, l("0")); };
+    out = str_cat(out, tt_i64_s(frac));
+    return out;
+}
+
+fn stateful_s(s: &TtStateful) -> Str {
+    let out: Str = tt_to_hex(s.base);
+    out = str_cat(out, l(",")); out = str_cat(out, tt_to_hex(s.hovered));
+    out = str_cat(out, l(",")); out = str_cat(out, tt_to_hex(s.focused));
+    out = str_cat(out, l(",")); out = str_cat(out, tt_to_hex(s.pressed));
+    out = str_cat(out, l(",")); out = str_cat(out, tt_to_hex(s.selected));
+    out = str_cat(out, l(",")); out = str_cat(out, tt_to_hex(s.disabled));
+    return out;
+}
+
+fn feedback_s(f: &TtFeedback) -> Str {
+    return str_cat(str_cat(tt_to_hex(f.base), l(",")), tt_to_hex(f.muted));
+}
+
+fn scale_s(scale: &TtScale) -> Str {
+    let out: Str = l("");
+    let i: i64 = 0;
+    while i < len(scale.entries) {
+        if i > 0 { out = str_cat(out, l(",")); };
+        out = str_cat(out, tt_i64_s(scale.entries[i].step));
+        out = str_cat(out, l("="));
+        out = str_cat(out, tt_to_hex(scale.entries[i].color));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn join_colors(colors: &Vec<TtColor>) -> Str {
+    let out: Str = l("");
+    let i: i64 = 0;
+    while i < len(colors) {
+        if i > 0 { out = str_cat(out, l(",")); };
+        out = str_cat(out, tt_to_hex(colors[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn theme_dump_a(tag: Str, t: &TtTheme) {
+    emit(tag, l("name"), t.name);
+    emit(tag, l("mode"), tt_mode_to_string(t.mode));
+    emit(tag, l("hue.gray"), scale_s(&t.hue.gray));
+    emit(tag, l("hue.blue"), scale_s(&t.hue.blue));
+    emit(tag, l("hue.orange"), scale_s(&t.hue.orange));
+    emit(tag, l("hue.purple"), scale_s(&t.hue.purple));
+    emit(tag, l("hue.red"), scale_s(&t.hue.red));
+    emit(tag, l("hue.green"), scale_s(&t.hue.green));
+    emit(tag, l("hue.accent"), scale_s(&t.hue.accent));
+    emit(tag, l("hue.interactive"), scale_s(&t.hue.interactive));
+    emit(tag, l("hue.neutral"), scale_s(&t.hue.neutral));
+    let cat: Str = l("");
+    let i: i64 = 0;
+    while i < len(t.categorical) {
+        if i > 0 { cat = str_cat(cat, l(";")); };
+        cat = str_cat(cat, scale_s(&t.categorical[i]));
+        i = i + 1;
+    }
+    emit(tag, l("categorical"), cat);
+}
+
+fn theme_dump_b(tag: Str, t: &TtTheme) {
+    let text: Vec<TtColor> = Vec::new();
+    text.push(t.text_base); text.push(t.text_muted); text.push(t.text_faint); text.push(t.text_selection);
+    emit(tag, l("text"), join_colors(&text));
+    emit(tag, l("text_action_primary"), stateful_s(&t.text_action_primary));
+    emit(tag, l("text_action_secondary"), stateful_s(&t.text_action_secondary));
+    emit(tag, l("text_action_destructive"), stateful_s(&t.text_action_destructive));
+    emit(tag, l("text_formfield"), stateful_s(&t.text_formfield));
+    let fb: Str = feedback_s(&t.text_feedback_error);
+    fb = str_cat(fb, l(";")); fb = str_cat(fb, feedback_s(&t.text_feedback_warning));
+    fb = str_cat(fb, l(";")); fb = str_cat(fb, feedback_s(&t.text_feedback_success));
+    fb = str_cat(fb, l(";")); fb = str_cat(fb, feedback_s(&t.text_feedback_info));
+    emit(tag, l("text_feedback"), fb);
+    let bg: Vec<TtColor> = Vec::new();
+    bg.push(t.background_base); bg.push(t.background_selection);
+    bg.push(t.background_raised_base); bg.push(t.background_raised_high);
+    bg.push(t.background_raised_max);
+    emit(tag, l("background"), join_colors(&bg));
+    emit(tag, l("background_action_primary"), stateful_s(&t.background_action_primary));
+    emit(tag, l("background_action_secondary"), stateful_s(&t.background_action_secondary));
+    emit(tag, l("background_action_destructive"), stateful_s(&t.background_action_destructive));
+    emit(tag, l("background_formfield"), stateful_s(&t.background_formfield));
+    let bfb: Vec<TtColor> = Vec::new();
+    bfb.push(t.background_feedback_error); bfb.push(t.background_feedback_warning);
+    bfb.push(t.background_feedback_success); bfb.push(t.background_feedback_info);
+    emit(tag, l("background_feedback"), join_colors(&bfb));
+    emit(tag, l("border_scrollbar"), str_cat(str_cat(tt_to_hex(t.border_base), l(",")), tt_to_hex(t.scrollbar_base)));
+}
+
+fn theme_dump_c(tag: Str, t: &TtTheme) {
+    let d: Vec<TtColor> = Vec::new();
+    d.push(t.diff.text_added); d.push(t.diff.text_removed);
+    d.push(t.diff.text_context); d.push(t.diff.text_hunk_header);
+    d.push(t.diff.background_added); d.push(t.diff.background_removed);
+    d.push(t.diff.background_context); d.push(t.diff.highlight_added);
+    d.push(t.diff.highlight_removed); d.push(t.diff.line_number_text);
+    d.push(t.diff.line_number_background_added); d.push(t.diff.line_number_background_removed);
+    emit(tag, l("diff"), join_colors(&d));
+    let f: Vec<TtColor> = Vec::new();
+    f.push(t.find_text_current); f.push(t.find_background_match); f.push(t.find_background_current);
+    emit(tag, l("find"), join_colors(&f));
+    let s: Vec<TtColor> = Vec::new();
+    s.push(t.syntax.comment); s.push(t.syntax.keyword); s.push(t.syntax.function_);
+    s.push(t.syntax.variable); s.push(t.syntax.string_); s.push(t.syntax.number);
+    s.push(t.syntax.type_); s.push(t.syntax.operator); s.push(t.syntax.punctuation);
+    emit(tag, l("syntax"), join_colors(&s));
+    let m: Vec<TtColor> = Vec::new();
+    m.push(t.markdown.text); m.push(t.markdown.heading); m.push(t.markdown.link);
+    m.push(t.markdown.link_text); m.push(t.markdown.code); m.push(t.markdown.block_quote);
+    m.push(t.markdown.emphasis); m.push(t.markdown.strong); m.push(t.markdown.horizontal_rule);
+    m.push(t.markdown.list_item); m.push(t.markdown.list_enumeration); m.push(t.markdown.image);
+    m.push(t.markdown.image_text); m.push(t.markdown.code_block);
+    emit(tag, l("markdown"), join_colors(&m));
+    let dg: Vec<TtColor> = Vec::new();
+    dg.push(t.dialog_background_base); dg.push(t.dialog_background_raised_high);
+    dg.push(t.dialog_action_hovered); dg.push(t.dialog_footer_text_muted);
+    emit(tag, l("dialog"), join_colors(&dg));
+}
+
+fn theme_dump(tag: Str, t: &TtTheme) {
+    theme_dump_a(tag, t);
+    theme_dump_b(tag, t);
+    theme_dump_c(tag, t);
+}
+
+fn mode_of_case(label: Str, s: Str) {
+    let v: Str = l("none");
+    match tt_mode_of_string(s) {
+        Some(m) => { v = tt_mode_to_string(m); },
+        None => { }
+    }
+    emit(l("mode"), label, v);
+}
+
+fn rgb_case(label: Str, r: i64, g: i64, b: i64) {
+    let c: TtColor = tt_rgb(r, g, b);
+    let out: Str = tt_i64_s(c.r);
+    out = str_cat(out, l(",")); out = str_cat(out, tt_i64_s(c.g));
+    out = str_cat(out, l(",")); out = str_cat(out, tt_i64_s(c.b));
+    out = str_cat(out, l(",")); out = str_cat(out, tt_i64_s(c.a));
+    out = str_cat(out, l("|")); out = str_cat(out, tt_to_hex(c));
+    out = str_cat(out, l("|")); out = str_cat(out, bstr(tt_is_transparent(c)));
+    emit(l("rgb"), label, out);
+}
+
+fn hex_case(label: Str, s: Str) {
+    let r: TtHexResult = tt_of_hex(s);
+    let out: Str = l("");
+    if r.ok {
+        out = l("ok|");
+        out = str_cat(out, tt_i64_s(r.color.r));
+        out = str_cat(out, l(",")); out = str_cat(out, tt_i64_s(r.color.g));
+        out = str_cat(out, l(",")); out = str_cat(out, tt_i64_s(r.color.b));
+        out = str_cat(out, l(",")); out = str_cat(out, tt_i64_s(r.color.a));
+        out = str_cat(out, l("|")); out = str_cat(out, tt_to_hex(r.color));
+    } else {
+        out = str_cat(l("err|"), esc(r.err));
+    };
+    emit(l("ofhex"), label, out);
+}
+
+fn tint_case(label: Str, base: TtColor, overlay: TtColor, alpha: f64) {
+    emit(l("tint"), label, tt_to_hex(tt_tint(base, overlay, alpha)));
+}
+
+fn st_case(label: Str, s: TtStateful) {
+    let out: Str = tt_to_hex(tt_stateful_get(&s, TtActionState::Base));
+    out = str_cat(out, l(",")); out = str_cat(out, tt_to_hex(tt_stateful_get(&s, TtActionState::Hovered)));
+    out = str_cat(out, l(",")); out = str_cat(out, tt_to_hex(tt_stateful_get(&s, TtActionState::Focused)));
+    out = str_cat(out, l(",")); out = str_cat(out, tt_to_hex(tt_stateful_get(&s, TtActionState::Pressed)));
+    out = str_cat(out, l(",")); out = str_cat(out, tt_to_hex(tt_stateful_get(&s, TtActionState::Selected)));
+    out = str_cat(out, l(",")); out = str_cat(out, tt_to_hex(tt_stateful_get(&s, TtActionState::Disabled)));
+    emit(l("stateful"), label, out);
+}
+
+fn hue_case(label: Str, scale: &TtScale, step: i64) {
+    let r: TtHueGet = tt_hue_get(scale, step);
+    let v: Str = if r.ok { tt_to_hex(r.color) } else { l("notfound") };
+    emit(l("hueget"), label, v);
+}
+
+fn shift_case(label: Str, theme: &TtTheme, color: TtColor, amount: i64) {
+    let out: Str = tt_to_hex(tt_shift(theme, color, amount));
+    out = str_cat(out, l("|"));
+    out = str_cat(out, tt_to_hex(tt_increase(theme, color, amount)));
+    out = str_cat(out, l("|"));
+    out = str_cat(out, tt_to_hex(tt_decrease(theme, color, amount)));
+    emit(l("shift"), label, out);
+}
+
+fn fg_case(label: Str, c: TtColor) {
+    emit(l("fgcode"), label, str_cat(str_cat(esc(tt_fg_code(c)), l("|")), esc(tt_bg_code(c))));
+}
+
+fn style_opts(enabled: bool, has_fg: bool, fg: TtColor, has_bg: bool, bg: TtColor,
+              bold: bool, dim: bool, italic: bool, underline: bool) -> TtStyleOpts {
+    return TtStyleOpts {
+        enabled: enabled, has_fg: has_fg, fg: fg, has_bg: has_bg, bg: bg,
+        bold: bold, dim: dim, italic: italic, underline: underline,
+    };
+}
+
+fn style_case(label: Str, opts: TtStyleOpts, text: Str) {
+    emit(l("style"), label, esc(tt_style(&opts, text)));
+}
+
+fn oklch_case(label: Str, c: TtColor) {
+    let oc: TtOklch = tt_oklch_hue_chroma(c);
+    let hue_s: Str = if tt_oklch_chroma(&oc) >= 0.01 { fmt6(tt_oklch_hue(&oc)) } else { l("low") };
+    emit(l("oklch"), label, str_cat(str_cat(hue_s, l("|")), fmt6(tt_oklch_chroma(&oc))));
+}
+
+fn thue_case(label: Str, theme: &TtTheme, target: f64) {
+    emit(l("thue"), label, tt_to_hex(tt_terminal_hue(theme, target)));
+}
+
+fn pal_case(label: Str, theme: &TtTheme) {
+    let p: TtPalette = tt_terminal_palette(theme);
+    let out: Str = join_colors(&p.ansi16);
+    out = str_cat(out, l("|")); out = str_cat(out, tt_to_hex(p.foreground));
+    out = str_cat(out, l("|")); out = str_cat(out, tt_to_hex(p.background));
+    emit(l("palette"), label, out);
+}
+
+fn cases_a() {
+    emit(l("mode"), l("m00"), tt_mode_to_string(TtMode::Light));
+    emit(l("mode"), l("m01"), tt_mode_to_string(TtMode::Dark));
+    mode_of_case(l("m02"), l("light"));
+    mode_of_case(l("m03"), l("dark"));
+    mode_of_case(l("m04"), l("Light"));
+    mode_of_case(l("m05"), l(""));
+    mode_of_case(l("m06"), l("light "));
+    mode_of_case(l("m07"), l("auto"));
+    rgb_case(l("r00"), 0, 0, 0);
+    rgb_case(l("r01"), 255, 128, 7);
+    rgb_case(l("r02"), -5, 300, 128);
+    rgb_case(l("r03"), 256, 256, 256);
+    let tc: TtColor = tt_transparent();
+    let tout: Str = tt_i64_s(tc.r);
+    tout = str_cat(tout, l(",")); tout = str_cat(tout, tt_i64_s(tc.g));
+    tout = str_cat(tout, l(",")); tout = str_cat(tout, tt_i64_s(tc.b));
+    tout = str_cat(tout, l(",")); tout = str_cat(tout, tt_i64_s(tc.a));
+    tout = str_cat(tout, l("|")); tout = str_cat(tout, tt_to_hex(tc));
+    tout = str_cat(tout, l("|")); tout = str_cat(tout, bstr(tt_is_transparent(tc)));
+    emit(l("rgb"), l("r04"), tout);
+    hex_case(l("h00"), l("transparent"));
+    hex_case(l("h01"), l("#abc"));
+    hex_case(l("h02"), l("#abcd"));
+    hex_case(l("h03"), l("#aabbcc"));
+    hex_case(l("h04"), l("#aabbccdd"));
+    hex_case(l("h05"), l("#ABC"));
+    hex_case(l("h06"), l("#12"));
+    hex_case(l("h07"), l("#12345"));
+    hex_case(l("h08"), l("#1234567"));
+    hex_case(l("h09"), l("abc"));
+    hex_case(l("h10"), l(""));
+    hex_case(l("h11"), l("#"));
+    hex_case(l("h12"), l("#ggg"));
+    hex_case(l("h13"), l("#12g"));
+    hex_case(l("h14"), l("#12345g"));
+    hex_case(l("h15"), l("#gggggg"));
+    hex_case(l("h16"), l("#aabbccddx"));
+    hex_case(l("h17"), l("transparentx"));
+    hex_case(l("h18"), l("#abcdef12"));
+    hex_case(l("h19"), l("#00000000"));
+    hex_case(l("h20"), l("#fff"));
+    hex_case(l("h21"), l("#ffff"));
+    hex_case(l("h22"), l("#000"));
+    hex_case(l("h23"), l("#12345678"));
+    hex_case(l("h24"), l("#Ff00Aa"));
+    hex_case(l("h25"), l("#12 456"));
+    emit(l("tohex"), l("x00"), tt_to_hex(TtColor { r: 1, g: 2, b: 3, a: 255 }));
+    emit(l("tohex"), l("x01"), tt_to_hex(TtColor { r: 1, g: 2, b: 3, a: 0 }));
+    emit(l("tohex"), l("x02"), tt_to_hex(TtColor { r: 1, g: 2, b: 3, a: 128 }));
+    emit(l("tohex"), l("x03"), tt_to_hex(TtColor { r: 300, g: -1, b: 16, a: 255 }));
+    emit(l("tohex"), l("x04"), tt_to_hex(TtColor { r: 255, g: 255, b: 255, a: 254 }));
+    emit(l("tohex"), l("x05"), tt_to_hex(TtColor { r: 0, g: 0, b: 0, a: 256 }));
+}
+
+fn cases_b() {
+    let black: TtColor = tt_rgb(0, 0, 0);
+    let white: TtColor = tt_rgb(255, 255, 255);
+    tint_case(l("t00"), black, white, 0.0);
+    tint_case(l("t01"), black, white, 0.5);
+    tint_case(l("t02"), black, white, 1.0);
+    tint_case(l("t03"), black, white, -0.5);
+    tint_case(l("t04"), black, white, 1.5);
+    tint_case(l("t05"), black, white, f64_from_bits(9221120237041090560));
+    tint_case(l("t06"), black, white, 0.25);
+    tint_case(l("t07"), black, white, 1.0 / 3.0);
+    tint_case(l("t08"), white, black, 0.5);
+    tint_case(l("t09"), tt_rgb(10, 20, 30), tt_rgb(200, 100, 50), 0.3);
+    tint_case(l("t10"), tt_rgb(0, 0, 0), tt_rgb(1, 1, 1), 0.5);
+    tint_case(l("t11"), tt_rgb(0, 0, 0), tt_rgb(3, 3, 3), 0.5);
+    tint_case(l("t12"), TtColor { r: 300, g: -5, b: 128, a: 255 }, white, 0.5);
+    tint_case(l("t13"), black, white, f64_from_bits(9218868437227405312));
+    tint_case(l("t14"), black, white, f64_from_bits(18442240474082181120));
+    st_case(l("s00"), tt_stateful(tt_rgb(1, 2, 3), None, None, None, None, None));
+    st_case(l("s01"), tt_stateful(tt_rgb(1, 2, 3), Some(tt_rgb(9, 9, 9)), None, None, None, None));
+    st_case(l("s02"), tt_stateful(tt_rgb(1, 2, 3), None, Some(tt_rgb(4, 5, 6)), None, None, Some(tt_rgb(7, 8, 9))));
+    st_case(l("s03"), tt_stateful(tt_rgb(1, 2, 3), Some(tt_rgb(10, 0, 0)), Some(tt_rgb(20, 0, 0)), Some(tt_rgb(30, 0, 0)), Some(tt_rgb(40, 0, 0)), Some(tt_rgb(50, 0, 0))));
+    let dh: TtHue = tt_dark_hue();
+    let lh: TtHue = tt_light_hue();
+    hue_case(l("g00"), &dh.gray, 100);
+    hue_case(l("g01"), &dh.gray, 900);
+    hue_case(l("g02"), &dh.gray, 150);
+    hue_case(l("g03"), &lh.blue, 400);
+    hue_case(l("g04"), &lh.blue, 0);
+    hue_case(l("g05"), &lh.blue, 1000);
+    hue_case(l("g06"), &dh.accent, 400);
+    hue_case(l("g07"), &dh.neutral, 500);
+}
+
+fn cases_c() {
+    let dark: TtTheme = tt_opencode_dark();
+    let light: TtTheme = tt_opencode_light();
+    theme_dump(l("dark"), &dark);
+    theme_dump(l("light"), &light);
+    let dflt: TtTheme = tt_default();
+    theme_dump(l("default"), &dflt);
+    shift_case(l("k00"), &dark, tt_hue_at(&dark.hue.gray, 300), 1);
+    shift_case(l("k01"), &dark, tt_hue_at(&dark.hue.gray, 300), -1);
+    shift_case(l("k02"), &dark, tt_hue_at(&dark.hue.blue, 400), 10);
+    shift_case(l("k03"), &dark, tt_hue_at(&dark.hue.blue, 400), -10);
+    shift_case(l("k04"), &dark, tt_hue_at(&dark.hue.blue, 400), 0);
+    shift_case(l("k05"), &dark, tt_hex(l("#123456")), 3);
+    shift_case(l("k06"), &dark, tt_transparent(), 3);
+    let a128: TtColor = tt_hue_at(&dark.hue.blue, 400);
+    a128.a = 128;
+    shift_case(l("k07"), &dark, a128, 1);
+    shift_case(l("k08"), &light, tt_hue_at(&light.hue.green, 500), 2);
+    shift_case(l("k09"), &light, tt_hue_at(&light.hue.gray, 900), -3);
+    shift_case(l("k10"), &dark, tt_hue_at(&dark.hue.red, 100), 100);
+    shift_case(l("k11"), &dark, tt_hue_at(&dark.hue.red, 900), -100);
+    shift_case(l("k12"), &dark, tt_hex(l("#808080")), 1);
+    shift_case(l("k13"), &light, tt_hex(l("#808080")), -1);
+    fg_case(l("a00"), tt_rgb(1, 2, 3));
+    fg_case(l("a01"), tt_transparent());
+    fg_case(l("a02"), TtColor { r: 300, g: -1, b: 16, a: 255 });
+    fg_case(l("a03"), TtColor { r: 10, g: 20, b: 30, a: 0 });
+    emit(l("reset"), l("a04"), esc(tt_reset()));
+}
+
+fn cases_d() {
+    let none_c: TtColor = tt_transparent();
+    style_case(l("y00"), style_opts(true, false, none_c, false, none_c, false, false, false, false), l("hi"));
+    style_case(l("y01"), style_opts(false, false, none_c, false, none_c, true, false, false, false), l("hi"));
+    style_case(l("y02"), style_opts(true, false, none_c, false, none_c, true, false, false, false), l(""));
+    style_case(l("y03"), style_opts(true, false, none_c, false, none_c, true, false, false, false), l("hi"));
+    style_case(l("y04"), style_opts(true, true, tt_rgb(1, 2, 3), false, none_c, false, false, false, false), l("hi"));
+    style_case(l("y05"), style_opts(true, false, none_c, true, tt_rgb(4, 5, 6), false, false, false, false), l("hi"));
+    style_case(l("y06"), style_opts(true, true, tt_rgb(1, 2, 3), true, tt_rgb(4, 5, 6), false, false, false, false), l("hi"));
+    style_case(l("y07"), style_opts(true, true, tt_rgb(1, 2, 3), true, tt_rgb(4, 5, 6), true, true, true, true), l("hi"));
+    style_case(l("y08"), style_opts(true, true, tt_transparent(), false, none_c, false, false, false, false), l("hi"));
+    style_case(l("y09"), style_opts(true, false, none_c, true, tt_transparent(), true, false, false, false), l("hi"));
+    style_case(l("y10"), style_opts(true, false, none_c, false, none_c, false, true, false, false), l("x"));
+    style_case(l("y11"), style_opts(true, false, none_c, false, none_c, false, false, true, true), l("x"));
+    style_case(l("y12"), style_opts(true, true, TtColor { r: 300, g: 0, b: 0, a: 255 }, false, none_c, false, false, false, false), l("x"));
+    style_case(l("y13"), style_opts(true, false, none_c, false, none_c, false, false, false, false), l("plain"));
+    style_case(l("y14"), style_opts(true, true, tt_rgb(9, 9, 9), false, none_c, false, false, false, false), l("x"));
+}
+
+fn cases_e() {
+    let dark: TtTheme = tt_opencode_dark();
+    let light: TtTheme = tt_opencode_light();
+    oklch_case(l("o00"), tt_rgb(255, 0, 0));
+    oklch_case(l("o01"), tt_rgb(0, 255, 0));
+    oklch_case(l("o02"), tt_rgb(0, 0, 255));
+    oklch_case(l("o03"), tt_rgb(255, 255, 0));
+    oklch_case(l("o04"), tt_rgb(0, 255, 255));
+    oklch_case(l("o05"), tt_rgb(255, 0, 255));
+    oklch_case(l("o06"), tt_rgb(128, 128, 128));
+    oklch_case(l("o07"), tt_rgb(255, 255, 255));
+    oklch_case(l("o08"), tt_rgb(0, 0, 0));
+    oklch_case(l("o09"), tt_hex(l("#3b7dd8")));
+    oklch_case(l("o10"), tt_hex(l("#fab283")));
+    oklch_case(l("o11"), tt_hex(l("#4fd6be")));
+    oklch_case(l("o12"), tt_hue_at(&dark.hue.blue, 400));
+    oklch_case(l("o13"), tt_hue_at(&dark.hue.orange, 400));
+    oklch_case(l("o14"), tt_hue_at(&light.hue.purple, 400));
+    oklch_case(l("o15"), tt_hue_at(&light.hue.green, 400));
+    oklch_case(l("o16"), tt_hex(l("#7699fe")));
+    oklch_case(l("o17"), TtColor { r: 300, g: 10, b: 10, a: 255 });
+    oklch_case(l("o18"), TtColor { r: -10, g: 200, b: 100, a: 255 });
+    oklch_case(l("o19"), tt_hex(l("#808080")));
+    thue_case(l("u00"), &dark, 0.0);
+    thue_case(l("u01"), &dark, 30.0);
+    thue_case(l("u02"), &dark, 90.0);
+    thue_case(l("u03"), &dark, 180.0);
+    thue_case(l("u04"), &dark, 270.0);
+    thue_case(l("u05"), &dark, 359.0);
+    thue_case(l("u06"), &light, 0.0);
+    thue_case(l("u07"), &light, 120.0);
+    thue_case(l("u08"), &light, 240.0);
+    thue_case(l("u09"), &light, 300.0);
+    thue_case(l("u10"), &dark, tt_hue_of_color(tt_rgb(0, 0, 255)));
+    thue_case(l("u11"), &dark, tt_hue_of_color(tt_rgb(255, 0, 255)));
+    thue_case(l("u12"), &light, tt_hue_of_color(tt_rgb(0, 0, 255)));
+    pal_case(l("p00"), &dark);
+    pal_case(l("p01"), &light);
+    emit(l("osc"), l("p02"), esc(tt_terminal_palette_osc(&dark)));
+    emit(l("osc"), l("p03"), esc(tt_terminal_palette_osc(&light)));
+}
+
+fn main() {
+    cases_a();
+    cases_b();
+    cases_c();
+    cases_d();
+    cases_e();
+}
+
+// ---- exact %.6f formatting (bignum, after generation) ----
+struct TtDiv {
+    q: u64,
+    sticky: bool,
+}
+
+struct TtParts {
+    m: u64,
+    e: i64,
+}
+
+fn ttbn_zero() -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(0);
+    return b;
+}
+
+fn ttbn_is_zero(b: &Vec<u32>) -> bool {
+    let i: i64 = 0;
+    let zero: bool = true;
+    while i < len(b) {
+        if b[i] != 0 { zero = false; };
+        i = i + 1;
+    }
+    return zero;
+}
+
+fn ttbn_bitlen(b: &Vec<u32>) -> i64 {
+    let i: i64 = len(b) - 1;
+    while i > 0 && b[i] == 0 { i = i - 1; }
+    let top: u32 = b[i];
+    let bits: i64 = 0;
+    let t: u32 = top;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return i * 32 + bits;
+}
+
+fn ttbn_mul_small(b: &Vec<u32>, m: u32) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) {
+        let cur: u64 = (b[i] as u64) * (m as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        b.push((carry & 4294967295) as u32);
+        carry = carry >> 32;
+    }
+}
+
+fn ttbn_add_small(b: &Vec<u32>, a: u32) {
+    let carry: u64 = a as u64;
+    let i: i64 = 0;
+    while carry > 0 {
+        if i >= len(b) { b.push(0); };
+        let cur: u64 = (b[i] as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn ttbn_copy(b: &Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ttbn_shl(b: &Vec<u32>, k: i64) -> Vec<u32> {
+    if k == 0 { return ttbn_copy(b); };
+    let limb_shift: i64 = k / 32;
+    let bit_shift: u64 = (k % 32) as u64;
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u32 = 0;
+    let j: i64 = 0;
+    while j < len(b) {
+        let cur: u64 = ((b[j] as u64) << bit_shift) | (carry as u64);
+        out.push((cur & 4294967295) as u32);
+        carry = (cur >> 32) as u32;
+        j = j + 1;
+    }
+    if carry > 0 { out.push(carry); };
+    return out;
+}
+
+fn ttbn_cmp(a: &Vec<u32>, b: &Vec<u32>) -> i64 {
+    let la: i64 = ttbn_bitlen(a);
+    let lb: i64 = ttbn_bitlen(b);
+    if la < lb { return -1; };
+    if la > lb { return 1; };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u32 = 0;
+        if i < len(a) { av = a[i]; };
+        let bv: u32 = 0;
+        if i < len(b) { bv = b[i]; };
+        if av < bv { return -1; };
+        if av > bv { return 1; };
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn ttbn_sub(a: &Vec<u32>, b: &Vec<u32>) {
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: i64 = 0;
+        if i < len(b) { bv = b[i] as i64; };
+        let cur: i64 = (a[i] as i64) - bv - borrow;
+        if cur < 0 {
+            a[i] = (cur & 4294967295) as u32;
+            borrow = 1;
+        } else {
+            a[i] = cur as u32;
+            borrow = 0;
+        };
+        i = i + 1;
+    }
+}
+
+fn ttbn_div_q(num: &Vec<u32>, den: &Vec<u32>) -> TtDiv {
+    let rem: Vec<u32> = ttbn_copy(num);
+    let q: u64 = 0;
+    let shift: i64 = ttbn_bitlen(num) - ttbn_bitlen(den);
+    let i: i64 = shift;
+    while i >= 0 {
+        let d: Vec<u32> = ttbn_shl(den, i);
+        if ttbn_cmp(&rem, &d) >= 0 {
+            ttbn_sub(&rem, &d);
+            q = q | (1 << (i as u64));
+        };
+        i = i - 1;
+    }
+    return TtDiv { q: q, sticky: !ttbn_is_zero(&rem) };
+}
+
+fn ttbn_from_u64(v: u64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push((v & 4294967295) as u32);
+    b.push((v >> 32) as u32);
+    return b;
+}
+
+fn ttbn_pow5(e: i64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(1);
+    let i: i64 = 0;
+    while i < e {
+        ttbn_mul_small(&b, 5);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn ttbn_mul_bn(a: &Vec<u32>, b: &Vec<u32>) {
+    let out: Vec<u32> = Vec::new();
+    let total: i64 = len(a) + len(b);
+    let z: i64 = 0;
+    while z < total {
+        out.push(0);
+        z = z + 1;
+    }
+    let i: i64 = 0;
+    while i < len(a) {
+        let carry: u64 = 0;
+        let j: i64 = 0;
+        while j < len(b) {
+            let cur: u64 = (out[i + j] as u64) + (a[i] as u64) * (b[j] as u64) + carry;
+            out[i + j] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            j = j + 1;
+        }
+        let k: i64 = i + len(b);
+        while carry > 0 {
+            let cur: u64 = (out[k] as u64) + carry;
+            out[k] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    let n: i64 = 0;
+    while n < len(out) {
+        if n < len(a) { a[n] = out[n]; } else { a.push(out[n]); };
+        n = n + 1;
+    }
+}
+
+fn tt_f64_parts(f: f64) -> TtParts {
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 0 {
+        return TtParts { m: frac, e: -1074 };
+    };
+    return TtParts { m: frac | 4503599627370496, e: (exp_field as i64) - 1075 };
+}
+
+fn tt_round_scaled_int(m: u64, e: i64, k: i64) -> i64 {
+    if m == 0 { return 0; };
+    let num: Vec<u32> = ttbn_from_u64(m);
+    let den: Vec<u32> = Vec::new();
+    den.push(1);
+    let exp2: i64 = e + k;
+    if k >= 0 {
+        let p5: Vec<u32> = ttbn_pow5(k);
+        ttbn_mul_bn(&num, &p5);
+    } else {
+        den = ttbn_pow5(0 - k);
+    };
+    let bl: i64 = ttbn_bitlen(&num) - ttbn_bitlen(&den);
+    let kk: i64 = 60 - bl;
+    let n2: Vec<u32> = ttbn_copy(&num);
+    let d2: Vec<u32> = ttbn_copy(&den);
+    if kk >= 0 {
+        n2 = ttbn_shl(&num, kk);
+    } else {
+        d2 = ttbn_shl(&den, 0 - kk);
+    };
+    let div: TtDiv = ttbn_div_q(&n2, &d2);
+    let e2: i64 = exp2 - kk;
+    let sh: i64 = 0 - e2;
+    if sh <= 0 {
+        return (div.q << ((0 - sh) as u64)) as i64;
+    };
+    let intpart: u64 = div.q >> (sh as u64);
+    let dropped: u64 = div.q & ((1 << (sh as u64)) - 1);
+    let halfway: u64 = 1 << ((sh - 1) as u64);
+    if dropped > halfway || (dropped == halfway && (div.sticky || intpart % 2 == 1)) {
+        intpart = intpart + 1;
+    };
+    return intpart as i64;
+}

@@ -1,0 +1,1064 @@
+// Tui_theme -- SLA port of lib/tui_theme.ml (the built-in
+// "opencode" TUI theme: color tokens, hue scales, ANSI
+// styling, terminal palette derivation).
+//
+// invalid_arg from of_hex / hue_get is modelled as a
+// result struct carrying the exact exception message.
+// The oklch conversion (pow/sqrt/atan2 in the original)
+// is implemented with f64 series/Newton methods accurate
+// to a few ulp (TODO(G88)); palette outcomes are discrete
+// and differentially checked.
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+fn tt_lit(s: string) -> Str { return str_from_string(s); }
+fn tt_i64_s(n: i64) -> Str { return str_from_string(format("{}", n)); }
+
+enum TtMode {
+    Light,
+    Dark,
+}
+
+fn tt_mode_to_string(mode: TtMode) -> Str {
+    return match mode {
+        TtMode::Light => { tt_lit("light") },
+        TtMode::Dark => { tt_lit("dark") }
+    };
+}
+
+fn tt_mode_of_string(s: Str) -> Option<TtMode> {
+    if str_equal(s, tt_lit("light")) { return Some(TtMode::Light); };
+    if str_equal(s, tt_lit("dark")) { return Some(TtMode::Dark); };
+    return None;
+}
+
+struct TtColor {
+    r: i64,
+    g: i64,
+    b: i64,
+    a: i64,
+}
+
+fn tt_clamp_channel(v: i64) -> i64 {
+    if v < 0 { return 0; };
+    if v > 255 { return 255; };
+    return v;
+}
+
+fn tt_rgb(r: i64, g: i64, b: i64) -> TtColor {
+    return TtColor { r: tt_clamp_channel(r), g: tt_clamp_channel(g), b: tt_clamp_channel(b), a: 255 };
+}
+
+fn tt_transparent() -> TtColor {
+    return TtColor { r: 0, g: 0, b: 0, a: 0 };
+}
+
+fn tt_is_transparent(c: TtColor) -> bool { return c.a == 0; }
+
+fn tt_color_eq(a: TtColor, b: TtColor) -> bool {
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+}
+
+struct TtHexResult {
+    ok: bool,
+    color: TtColor,
+    err: Str,
+}
+
+fn tt_hex_err(msg: Str) -> TtHexResult {
+    return TtHexResult { ok: false, color: tt_transparent(), err: msg };
+}
+
+fn tt_hex_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 97 + 10; };
+    if c >= 65 && c <= 70 { return c - 65 + 10; };
+    return -1;
+}
+
+fn tt_hex_pair(digits: Str, i: i64, bad: &Vec<bool>) -> i64 {
+    let hi: i64 = tt_hex_digit(str_byte(digits, i as u64));
+    let lo: i64 = tt_hex_digit(str_byte(digits, (i + 1) as u64));
+    if hi < 0 || lo < 0 { bad[0] = true; };
+    return hi * 16 + lo;
+}
+
+fn tt_hex_single(digits: Str, i: i64, bad: &Vec<bool>) -> i64 {
+    let v: i64 = tt_hex_digit(str_byte(digits, i as u64));
+    if v < 0 { bad[0] = true; };
+    return v * 17;
+}
+
+fn tt_of_hex(s: Str) -> TtHexResult {
+    if str_equal(s, tt_lit("transparent")) {
+        return TtHexResult { ok: true, color: tt_transparent(), err: tt_lit("") };
+    };
+    if s.len < 2 || str_byte(s, 0) != 35 {
+        return tt_hex_err(str_cat(tt_lit("Tui_theme.of_hex: "), s));
+    };
+    let digits: Str = str_sub(s, 1, s.len - 1);
+    let bad: Vec<bool> = Vec::new();
+    bad.push(false);
+    let n: i64 = digits.len as i64;
+    if n == 3 {
+        let c: TtColor = tt_rgb(tt_hex_single(digits, 0, &bad), tt_hex_single(digits, 1, &bad), tt_hex_single(digits, 2, &bad));
+        if bad[0] { return tt_hex_err(tt_lit("Tui_theme.of_hex")); };
+        return TtHexResult { ok: true, color: c, err: tt_lit("") };
+    };
+    if n == 4 {
+        let c: TtColor = tt_rgb(tt_hex_single(digits, 0, &bad), tt_hex_single(digits, 1, &bad), tt_hex_single(digits, 2, &bad));
+        c.a = tt_hex_single(digits, 3, &bad);
+        if bad[0] { return tt_hex_err(tt_lit("Tui_theme.of_hex")); };
+        return TtHexResult { ok: true, color: c, err: tt_lit("") };
+    };
+    if n == 6 {
+        let c: TtColor = tt_rgb(tt_hex_pair(digits, 0, &bad), tt_hex_pair(digits, 2, &bad), tt_hex_pair(digits, 4, &bad));
+        if bad[0] { return tt_hex_err(tt_lit("Tui_theme.of_hex")); };
+        return TtHexResult { ok: true, color: c, err: tt_lit("") };
+    };
+    if n == 8 {
+        let c: TtColor = tt_rgb(tt_hex_pair(digits, 0, &bad), tt_hex_pair(digits, 2, &bad), tt_hex_pair(digits, 4, &bad));
+        c.a = tt_hex_pair(digits, 6, &bad);
+        if bad[0] { return tt_hex_err(tt_lit("Tui_theme.of_hex")); };
+        return TtHexResult { ok: true, color: c, err: tt_lit("") };
+    };
+    return tt_hex_err(str_cat(tt_lit("Tui_theme.of_hex: "), s));
+}
+
+fn tt_hex(s: Str) -> TtColor {
+    let r: TtHexResult = tt_of_hex(s);
+    return r.color;
+}
+
+fn tt_hex2(n: i64) -> Str {
+    let d: Str = tt_lit("0123456789abcdef");
+    return str_cat(str_sub(d, (n / 16) as u64, 1), str_sub(d, (n % 16) as u64, 1));
+}
+
+fn tt_to_hex(c: TtColor) -> Str {
+    let out: Str = str_cat(tt_lit("#"), tt_hex2(tt_clamp_channel(c.r)));
+    out = str_cat(out, tt_hex2(tt_clamp_channel(c.g)));
+    out = str_cat(out, tt_hex2(tt_clamp_channel(c.b)));
+    if c.a != 255 {
+        out = str_cat(out, tt_hex2(tt_clamp_channel(c.a)));
+    };
+    return out;
+}
+
+fn tt_round_i64(x: f64) -> i64 {
+    let n: i64 = x as i64;
+    let frac: f64 = x - (n as f64);
+    if x >= 0.0 {
+        if frac >= 0.5 { return n + 1; };
+        return n;
+    };
+    if frac <= -0.5 { return n - 1; };
+    return n;
+}
+
+fn tt_tint_mix(x: i64, y: i64, alpha: f64) -> i64 {
+    let xf: f64 = tt_clamp_channel(x) as f64;
+    let yf: f64 = tt_clamp_channel(y) as f64;
+    return tt_clamp_channel(tt_round_i64(xf + ((yf - xf) * alpha)));
+}
+
+fn tt_tint(base: TtColor, overlay: TtColor, alpha: f64) -> TtColor {
+    let a: f64 = alpha;
+    if a != a {
+        a = 0.0;
+    } else if a < 0.0 {
+        a = 0.0;
+    } else if a > 1.0 {
+        a = 1.0;
+    };
+    return tt_rgb(tt_tint_mix(base.r, overlay.r, a), tt_tint_mix(base.g, overlay.g, a), tt_tint_mix(base.b, overlay.b, a));
+}
+
+struct TtStateful {
+    base: TtColor,
+    hovered: TtColor,
+    focused: TtColor,
+    pressed: TtColor,
+    selected: TtColor,
+    disabled: TtColor,
+}
+
+enum TtActionState {
+    Base,
+    Hovered,
+    Focused,
+    Pressed,
+    Selected,
+    Disabled,
+}
+
+fn tt_stateful_get(s: &TtStateful, state: TtActionState) -> TtColor {
+    return match state {
+        TtActionState::Base => { s.base },
+        TtActionState::Hovered => { s.hovered },
+        TtActionState::Focused => { s.focused },
+        TtActionState::Pressed => { s.pressed },
+        TtActionState::Selected => { s.selected },
+        TtActionState::Disabled => { s.disabled }
+    };
+}
+
+fn tt_stateful(base: TtColor, hovered: Option<TtColor>, focused: Option<TtColor>,
+               pressed: Option<TtColor>, selected: Option<TtColor>,
+               disabled: Option<TtColor>) -> TtStateful {
+    let out: TtStateful = TtStateful {
+        base: base, hovered: base, focused: base,
+        pressed: base, selected: base, disabled: base,
+    };
+    match hovered { Some(c) => { out.hovered = c; }, None => { } }
+    match focused { Some(c) => { out.focused = c; }, None => { } }
+    match pressed { Some(c) => { out.pressed = c; }, None => { } }
+    match selected { Some(c) => { out.selected = c; }, None => { } }
+    match disabled { Some(c) => { out.disabled = c; }, None => { } }
+    return out;
+}
+
+fn tt_stateful_plain(base: TtColor) -> TtStateful {
+    return TtStateful {
+        base: base, hovered: base, focused: base,
+        pressed: base, selected: base, disabled: base,
+    };
+}
+
+struct TtFeedback {
+    base: TtColor,
+    muted: TtColor,
+}
+
+fn tt_feedback(base: TtColor) -> TtFeedback {
+    return TtFeedback { base: base, muted: base };
+}
+
+struct TtDiff {
+    text_added: TtColor,
+    text_removed: TtColor,
+    text_context: TtColor,
+    text_hunk_header: TtColor,
+    background_added: TtColor,
+    background_removed: TtColor,
+    background_context: TtColor,
+    highlight_added: TtColor,
+    highlight_removed: TtColor,
+    line_number_text: TtColor,
+    line_number_background_added: TtColor,
+    line_number_background_removed: TtColor,
+}
+
+struct TtSyntax {
+    comment: TtColor,
+    keyword: TtColor,
+    function_: TtColor,
+    variable: TtColor,
+    string_: TtColor,
+    number: TtColor,
+    type_: TtColor,
+    operator: TtColor,
+    punctuation: TtColor,
+}
+
+struct TtMarkdown {
+    text: TtColor,
+    heading: TtColor,
+    link: TtColor,
+    link_text: TtColor,
+    code: TtColor,
+    block_quote: TtColor,
+    emphasis: TtColor,
+    strong: TtColor,
+    horizontal_rule: TtColor,
+    list_item: TtColor,
+    list_enumeration: TtColor,
+    image: TtColor,
+    image_text: TtColor,
+    code_block: TtColor,
+}
+
+struct TtHueEntry {
+    step: i64,
+    color: TtColor,
+}
+
+struct TtScale {
+    entries: Vec<TtHueEntry>,
+}
+
+struct TtHueGet {
+    ok: bool,
+    color: TtColor,
+}
+
+fn tt_hue_get(scale: &TtScale, step: i64) -> TtHueGet {
+    let i: i64 = 0;
+    while i < len(scale.entries) {
+        if scale.entries[i].step == step {
+            return TtHueGet { ok: true, color: scale.entries[i].color };
+        };
+        i = i + 1;
+    }
+    return TtHueGet { ok: false, color: tt_transparent() };
+}
+
+fn tt_hue_at(scale: &TtScale, step: i64) -> TtColor {
+    let r: TtHueGet = tt_hue_get(scale, step);
+    return r.color;
+}
+
+struct TtHue {
+    gray: TtScale,
+    blue: TtScale,
+    orange: TtScale,
+    purple: TtScale,
+    red: TtScale,
+    green: TtScale,
+    accent: TtScale,
+    interactive: TtScale,
+    neutral: TtScale,
+}
+
+struct TtTheme {
+    name: Str,
+    mode: TtMode,
+    hue: TtHue,
+    categorical: Vec<TtScale>,
+    text_base: TtColor,
+    text_muted: TtColor,
+    text_faint: TtColor,
+    text_selection: TtColor,
+    text_action_primary: TtStateful,
+    text_action_secondary: TtStateful,
+    text_action_destructive: TtStateful,
+    text_formfield: TtStateful,
+    text_feedback_error: TtFeedback,
+    text_feedback_warning: TtFeedback,
+    text_feedback_success: TtFeedback,
+    text_feedback_info: TtFeedback,
+    background_base: TtColor,
+    background_selection: TtColor,
+    background_raised_base: TtColor,
+    background_raised_high: TtColor,
+    background_raised_max: TtColor,
+    background_action_primary: TtStateful,
+    background_action_secondary: TtStateful,
+    background_action_destructive: TtStateful,
+    background_formfield: TtStateful,
+    background_feedback_error: TtColor,
+    background_feedback_warning: TtColor,
+    background_feedback_success: TtColor,
+    background_feedback_info: TtColor,
+    border_base: TtColor,
+    scrollbar_base: TtColor,
+    diff: TtDiff,
+    find_text_current: TtColor,
+    find_background_match: TtColor,
+    find_background_current: TtColor,
+    syntax: TtSyntax,
+    markdown: TtMarkdown,
+    dialog_background_base: TtColor,
+    dialog_background_raised_high: TtColor,
+    dialog_action_hovered: TtColor,
+    dialog_footer_text_muted: TtColor,
+}
+
+fn tt_scale9(h0: Str, h1: Str, h2: Str, h3: Str, h4: Str, h5: Str, h6: Str, h7: Str, h8: Str) -> TtScale {
+    let entries: Vec<TtHueEntry> = Vec::new();
+    entries.push(TtHueEntry { step: 100, color: tt_hex(h0) });
+    entries.push(TtHueEntry { step: 200, color: tt_hex(h1) });
+    entries.push(TtHueEntry { step: 300, color: tt_hex(h2) });
+    entries.push(TtHueEntry { step: 400, color: tt_hex(h3) });
+    entries.push(TtHueEntry { step: 500, color: tt_hex(h4) });
+    entries.push(TtHueEntry { step: 600, color: tt_hex(h5) });
+    entries.push(TtHueEntry { step: 700, color: tt_hex(h6) });
+    entries.push(TtHueEntry { step: 800, color: tt_hex(h7) });
+    entries.push(TtHueEntry { step: 900, color: tt_hex(h8) });
+    return TtScale { entries: entries };
+}
+
+fn tt_light_gray() -> TtScale {
+    return tt_scale9(tt_lit("#101010"), tt_lit("#505050"), tt_lit("#808080"), tt_lit("#b5b5b5"), tt_lit("#e6e6e6"), tt_lit("#eeeeee"), tt_lit("#f2f2f2"), tt_lit("#fafafa"), tt_lit("#ffffff"));
+}
+
+fn tt_light_blue() -> TtScale {
+    return tt_scale9(tt_lit("#1b1f2e"), tt_lit("#6e7380"), tt_lit("#9ba1b2"), tt_lit("#6c8ffe"), tt_lit("#b9c9f5"), tt_lit("#d3ddf8"), tt_lit("#eaf0ff"), tt_lit("#f4f7ff"), tt_lit("#fbfcff"));
+}
+
+fn tt_light_hue() -> TtHue {
+    return TtHue {
+        gray: tt_light_gray(),
+        blue: tt_light_blue(),
+        orange: tt_scale9(tt_lit("#2e241b"), tt_lit("#7d7670"), tt_lit("#afa49d"), tt_lit("#c4713a"), tt_lit("#e8c7ad"), tt_lit("#f0dcce"), tt_lit("#fcf2ea"), tt_lit("#fdf8f4"), tt_lit("#fefdfb")),
+        purple: tt_scale9(tt_lit("#231b2e"), tt_lit("#74707c"), tt_lit("#a29dae"), tt_lit("#9d78df"), tt_lit("#cdbee7"), tt_lit("#e8e0f8"), tt_lit("#f0ebfa"), tt_lit("#f8f5fc"), tt_lit("#fcfbfe")),
+        red: tt_scale9(tt_lit("#2e1b1b"), tt_lit("#7e6d6d"), tt_lit("#b09999"), tt_lit("#ec6262"), tt_lit("#eab8b8"), tt_lit("#fbdada"), tt_lit("#fdeaea"), tt_lit("#fff6f6"), tt_lit("#fffbfb")),
+        green: tt_scale9(tt_lit("#1b2e1b"), tt_lit("#6d7e6d"), tt_lit("#99b099"), tt_lit("#62ec62"), tt_lit("#b8eab8"), tt_lit("#dafbda"), tt_lit("#eafdea"), tt_lit("#f6fff6"), tt_lit("#fbfffb")),
+        accent: tt_light_blue(),
+        interactive: tt_light_blue(),
+        neutral: tt_light_gray(),
+    };
+}
+
+fn tt_dark_gray() -> TtScale {
+    return tt_scale9(tt_lit("#ffffff"), tt_lit("#b0b0b0"), tt_lit("#808080"), tt_lit("#444444"), tt_lit("#303030"), tt_lit("#202020"), tt_lit("#141414"), tt_lit("#101010"), tt_lit("#080808"));
+}
+
+fn tt_dark_blue() -> TtScale {
+    return tt_scale9(tt_lit("#f1f4ff"), tt_lit("#93a2b7"), tt_lit("#6d7a8d"), tt_lit("#7699fe"), tt_lit("#426097"), tt_lit("#23344b"), tt_lit("#162333"), tt_lit("#0d1621"), tt_lit("#050a12"));
+}
+
+fn tt_dark_hue() -> TtHue {
+    return TtHue {
+        gray: tt_dark_gray(),
+        blue: tt_dark_blue(),
+        orange: tt_scale9(tt_lit("#f6f0eb"), tt_lit("#b09c8d"), tt_lit("#807770"), tt_lit("#ecb081"), tt_lit("#896b50"), tt_lit("#42372c"), tt_lit("#2c241d"), tt_lit("#1b1612"), tt_lit("#0d0907")),
+        purple: tt_scale9(tt_lit("#f7f2ff"), tt_lit("#af9eba"), tt_lit("#7d7492"), tt_lit("#a383e2"), tt_lit("#685588"), tt_lit("#3b3347"), tt_lit("#241e2c"), tt_lit("#130f18"), tt_lit("#0c080e")),
+        red: tt_scale9(tt_lit("#fff2f2"), tt_lit("#b09492"), tt_lit("#90706f"), tt_lit("#ef6c6c"), tt_lit("#90494a"), tt_lit("#4a2e2e"), tt_lit("#2e1f1f"), tt_lit("#1a1313"), tt_lit("#0d0909")),
+        green: tt_scale9(tt_lit("#f1f1f1"), tt_lit("#c5cfc5"), tt_lit("#8f9c8f"), tt_lit("#9ee77a"), tt_lit("#499049"), tt_lit("#2c422c"), tt_lit("#1f2e1f"), tt_lit("#131a13"), tt_lit("#090d09")),
+        accent: tt_dark_blue(),
+        interactive: tt_dark_blue(),
+        neutral: tt_dark_gray(),
+    };
+}
+
+fn tt_dark_diff(background_context: TtColor) -> TtDiff {
+    return TtDiff {
+        text_added: tt_hex(tt_lit("#4fd6be")),
+        text_removed: tt_hex(tt_lit("#c53b53")),
+        text_context: tt_hex(tt_lit("#828bb8")),
+        text_hunk_header: tt_hex(tt_lit("#828bb8")),
+        background_added: tt_hex(tt_lit("#20303b")),
+        background_removed: tt_hex(tt_lit("#37222c")),
+        background_context: background_context,
+        highlight_added: tt_hex(tt_lit("#b8db87")),
+        highlight_removed: tt_hex(tt_lit("#e26a75")),
+        line_number_text: tt_hex(tt_lit("#8f8f8f")),
+        line_number_background_added: tt_hex(tt_lit("#1b2b34")),
+        line_number_background_removed: tt_hex(tt_lit("#2d1f26")),
+    };
+}
+
+fn tt_light_diff(background_context: TtColor) -> TtDiff {
+    return TtDiff {
+        text_added: tt_hex(tt_lit("#1e725c")),
+        text_removed: tt_hex(tt_lit("#c53b53")),
+        text_context: tt_hex(tt_lit("#7086b5")),
+        text_hunk_header: tt_hex(tt_lit("#7086b5")),
+        background_added: tt_hex(tt_lit("#d5e5d5")),
+        background_removed: tt_hex(tt_lit("#f7d8db")),
+        background_context: background_context,
+        highlight_added: tt_hex(tt_lit("#4db380")),
+        highlight_removed: tt_hex(tt_lit("#f52a65")),
+        line_number_text: tt_hex(tt_lit("#595959")),
+        line_number_background_added: tt_hex(tt_lit("#c5d5c5")),
+        line_number_background_removed: tt_hex(tt_lit("#e7c8cb")),
+    };
+}
+
+fn tt_dark_syntax() -> TtSyntax {
+    return TtSyntax {
+        comment: tt_hex(tt_lit("#808080")),
+        keyword: tt_hex(tt_lit("#9d7cd8")),
+        function_: tt_hex(tt_lit("#fab283")),
+        variable: tt_hex(tt_lit("#e06c75")),
+        string_: tt_hex(tt_lit("#7fd88f")),
+        number: tt_hex(tt_lit("#f5a742")),
+        type_: tt_hex(tt_lit("#e5c07b")),
+        operator: tt_hex(tt_lit("#56b6c2")),
+        punctuation: tt_hex(tt_lit("#eeeeee")),
+    };
+}
+
+fn tt_light_syntax() -> TtSyntax {
+    return TtSyntax {
+        comment: tt_hex(tt_lit("#8a8a8a")),
+        keyword: tt_hex(tt_lit("#d68c27")),
+        function_: tt_hex(tt_lit("#3b7dd8")),
+        variable: tt_hex(tt_lit("#d1383d")),
+        string_: tt_hex(tt_lit("#3d9a57")),
+        number: tt_hex(tt_lit("#d68c27")),
+        type_: tt_hex(tt_lit("#b0851f")),
+        operator: tt_hex(tt_lit("#318795")),
+        punctuation: tt_hex(tt_lit("#1a1a1a")),
+    };
+}
+
+fn tt_dark_markdown() -> TtMarkdown {
+    return TtMarkdown {
+        text: tt_hex(tt_lit("#eeeeee")),
+        heading: tt_hex(tt_lit("#9d7cd8")),
+        link: tt_hex(tt_lit("#fab283")),
+        link_text: tt_hex(tt_lit("#56b6c2")),
+        code: tt_hex(tt_lit("#7fd88f")),
+        block_quote: tt_hex(tt_lit("#e5c07b")),
+        emphasis: tt_hex(tt_lit("#e5c07b")),
+        strong: tt_hex(tt_lit("#f5a742")),
+        horizontal_rule: tt_hex(tt_lit("#808080")),
+        list_item: tt_hex(tt_lit("#fab283")),
+        list_enumeration: tt_hex(tt_lit("#56b6c2")),
+        image: tt_hex(tt_lit("#fab283")),
+        image_text: tt_hex(tt_lit("#56b6c2")),
+        code_block: tt_hex(tt_lit("#eeeeee")),
+    };
+}
+
+fn tt_light_markdown() -> TtMarkdown {
+    return TtMarkdown {
+        text: tt_hex(tt_lit("#1a1a1a")),
+        heading: tt_hex(tt_lit("#d68c27")),
+        link: tt_hex(tt_lit("#3b7dd8")),
+        link_text: tt_hex(tt_lit("#318795")),
+        code: tt_hex(tt_lit("#3d9a57")),
+        block_quote: tt_hex(tt_lit("#b0851f")),
+        emphasis: tt_hex(tt_lit("#b0851f")),
+        strong: tt_hex(tt_lit("#d68c27")),
+        horizontal_rule: tt_hex(tt_lit("#8a8a8a")),
+        list_item: tt_hex(tt_lit("#3b7dd8")),
+        list_enumeration: tt_hex(tt_lit("#318795")),
+        image: tt_hex(tt_lit("#3b7dd8")),
+        image_text: tt_hex(tt_lit("#318795")),
+        code_block: tt_hex(tt_lit("#1a1a1a")),
+    };
+}
+
+fn tt_is_dark(mode: TtMode) -> bool {
+    return match mode {
+        TtMode::Dark => { true },
+        TtMode::Light => { false }
+    };
+}
+
+fn tt_scale_clone(scale: &TtScale) -> TtScale {
+    let entries: Vec<TtHueEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(scale.entries) {
+        entries.push(TtHueEntry { step: scale.entries[i].step, color: scale.entries[i].color });
+        i = i + 1;
+    }
+    return TtScale { entries: entries };
+}
+
+fn tt_categorical(hue: &TtHue) -> Vec<TtScale> {
+    let out: Vec<TtScale> = Vec::new();
+    out.push(tt_scale_clone(&hue.blue));
+    out.push(tt_scale_clone(&hue.purple));
+    out.push(tt_scale_clone(&hue.green));
+    out.push(tt_scale_clone(&hue.orange));
+    out.push(tt_scale_clone(&hue.red));
+    return out;
+}
+
+fn tt_primary(mode: TtMode) -> TtColor {
+    if tt_is_dark(mode) { return tt_hex(tt_lit("#fab283")); };
+    return tt_hex(tt_lit("#3b7dd8"));
+}
+
+fn tt_tap(mode: TtMode, hue: &TtHue) -> TtStateful {
+    let on_primary: TtColor = if tt_is_dark(mode) { tt_hex(tt_lit("#0a0a0a")) } else { tt_hex(tt_lit("#ffffff")) };
+    return tt_stateful(tt_hue_at(&hue.neutral, 100), None, Some(on_primary), None, Some(tt_primary(mode)), Some(tt_hue_at(&hue.neutral, 300)));
+}
+
+fn tt_tas(hue: &TtHue) -> TtStateful {
+    return tt_stateful(tt_hue_at(&hue.neutral, 300), Some(tt_hue_at(&hue.neutral, 100)), Some(tt_hue_at(&hue.interactive, 200)), None, None, None);
+}
+
+fn tt_tad(hue: &TtHue) -> TtStateful {
+    return tt_stateful(tt_hue_at(&hue.neutral, 900), None, None, None, None, Some(tt_hue_at(&hue.neutral, 300)));
+}
+
+fn tt_tform(mode: TtMode, hue: &TtHue) -> TtStateful {
+    let primary: TtColor = tt_primary(mode);
+    return tt_stateful(tt_hue_at(&hue.neutral, 100), Some(primary), Some(primary), Some(primary), Some(primary), Some(tt_hue_at(&hue.neutral, 300)));
+}
+
+fn tt_bap(mode: TtMode, hue: &TtHue) -> TtStateful {
+    return tt_stateful(tt_transparent(), Some(tt_hue_at(&hue.neutral, 700)), Some(tt_primary(mode)), None, Some(tt_transparent()), None);
+}
+
+fn tt_theme_skeleton(mode: TtMode, hue: TtHue) -> TtTheme {
+    let c: TtColor = tt_transparent();
+    let s: TtStateful = tt_stateful_plain(c);
+    let f: TtFeedback = tt_feedback(c);
+    return TtTheme {
+        name: tt_lit("opencode"),
+        mode: mode,
+        hue: hue,
+        categorical: Vec::new(),
+        text_base: c, text_muted: c, text_faint: c, text_selection: c,
+        text_action_primary: s, text_action_secondary: s,
+        text_action_destructive: s, text_formfield: s,
+        text_feedback_error: f, text_feedback_warning: f,
+        text_feedback_success: f, text_feedback_info: f,
+        background_base: c, background_selection: c,
+        background_raised_base: c, background_raised_high: c,
+        background_raised_max: c,
+        background_action_primary: s, background_action_secondary: s,
+        background_action_destructive: s, background_formfield: s,
+        background_feedback_error: c, background_feedback_warning: c,
+        background_feedback_success: c, background_feedback_info: c,
+        border_base: c, scrollbar_base: c,
+        diff: tt_dark_diff(c),
+        find_text_current: c, find_background_match: c,
+        find_background_current: c,
+        syntax: tt_dark_syntax(),
+        markdown: tt_dark_markdown(),
+        dialog_background_base: c, dialog_background_raised_high: c,
+        dialog_action_hovered: c, dialog_footer_text_muted: c,
+    };
+}
+
+fn tt_apply_texts(theme: &TtTheme, mode: TtMode, hue: &TtHue) {
+    theme.text_base = tt_hue_at(&hue.neutral, 100);
+    theme.text_muted = tt_hue_at(&hue.neutral, 300);
+    theme.text_faint = tt_hue_at(&hue.neutral, 300);
+    theme.text_action_primary = tt_tap(mode, hue);
+    theme.text_selection = theme.text_action_primary.focused;
+    theme.text_action_secondary = tt_tas(hue);
+    theme.text_action_destructive = tt_tad(hue);
+    theme.text_formfield = tt_tform(mode, hue);
+    theme.find_text_current = theme.text_action_primary.focused;
+}
+
+fn tt_apply_feedbacks(theme: &TtTheme, mode: TtMode, hue: &TtHue) {
+    theme.text_feedback_error = tt_feedback(tt_hue_at(&hue.red, 400));
+    theme.text_feedback_warning = tt_feedback(if tt_is_dark(mode) { tt_hex(tt_lit("#f5a742")) } else { tt_hex(tt_lit("#d68c27")) });
+    theme.text_feedback_success = tt_feedback(tt_hue_at(&hue.green, 400));
+    theme.text_feedback_info = tt_feedback(tt_hue_at(&hue.blue, 400));
+}
+
+fn tt_apply_backgrounds(theme: &TtTheme, mode: TtMode, hue: &TtHue) {
+    theme.background_base = tt_hue_at(&hue.neutral, 900);
+    theme.background_raised_base = tt_hue_at(&hue.neutral, 700);
+    theme.background_raised_high = tt_hue_at(&hue.neutral, 600);
+    theme.background_raised_max = tt_hue_at(&hue.neutral, 500);
+    theme.background_action_primary = tt_bap(mode, hue);
+    theme.background_selection = theme.background_action_primary.focused;
+    theme.background_action_secondary = tt_stateful_plain(tt_transparent());
+    theme.background_action_destructive = tt_stateful_plain(tt_hue_at(&hue.red, 400));
+    theme.background_formfield = tt_stateful_plain(tt_hue_at(&hue.neutral, 900));
+}
+
+fn tt_apply_backgrounds2(theme: &TtTheme, mode: TtMode, hue: &TtHue) {
+    let dark: bool = tt_is_dark(mode);
+    theme.background_feedback_error = tt_hue_at(&hue.neutral, 900);
+    theme.background_feedback_warning = tt_hue_at(&hue.neutral, 900);
+    theme.background_feedback_success = tt_hue_at(&hue.neutral, 900);
+    theme.background_feedback_info = tt_hue_at(&hue.neutral, 900);
+    theme.border_base = if dark { tt_hex(tt_lit("#484848")) } else { tt_hex(tt_lit("#b8b8b8")) };
+    theme.scrollbar_base = if dark { tt_hex(tt_lit("#606060")) } else { tt_hex(tt_lit("#a0a0a0")) };
+    theme.find_background_match = tt_hue_at(&hue.neutral, 500);
+    theme.find_background_current = theme.background_action_primary.focused;
+    theme.dialog_background_base = if dark { tt_hue_at(&hue.neutral, 700) } else { tt_hue_at(&hue.neutral, 800) };
+    theme.dialog_background_raised_high = if dark { tt_hue_at(&hue.neutral, 600) } else { tt_hue_at(&hue.neutral, 700) };
+    theme.dialog_action_hovered = if dark { tt_hue_at(&hue.neutral, 500) } else { tt_hue_at(&hue.neutral, 600) };
+    theme.dialog_footer_text_muted = tt_hue_at(&hue.neutral, 200);
+}
+
+fn tt_opencode(mode: TtMode) -> TtTheme {
+    let dark: bool = tt_is_dark(mode);
+    let hue: TtHue = if dark { tt_dark_hue() } else { tt_light_hue() };
+    let theme: TtTheme = tt_theme_skeleton(mode, hue);
+    theme.categorical = tt_categorical(&hue);
+    tt_apply_texts(&theme, mode, &hue);
+    tt_apply_feedbacks(&theme, mode, &hue);
+    tt_apply_backgrounds(&theme, mode, &hue);
+    tt_apply_backgrounds2(&theme, mode, &hue);
+    let raised_base: TtColor = tt_hue_at(&hue.neutral, 700);
+    if dark {
+        theme.diff = tt_dark_diff(raised_base);
+        theme.syntax = tt_dark_syntax();
+        theme.markdown = tt_dark_markdown();
+    } else {
+        theme.diff = tt_light_diff(raised_base);
+        theme.syntax = tt_light_syntax();
+        theme.markdown = tt_light_markdown();
+    };
+    return theme;
+}
+
+fn tt_opencode_dark() -> TtTheme { return tt_opencode(TtMode::Dark); }
+fn tt_opencode_light() -> TtTheme { return tt_opencode(TtMode::Light); }
+fn tt_default() -> TtTheme { return tt_opencode_dark(); }
+
+fn tt_scale_index(scale: &TtScale, color: TtColor) -> i64 {
+    let i: i64 = 0;
+    while i < len(scale.entries) {
+        if tt_color_eq(scale.entries[i].color, color) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn tt_shift_in(scale: &TtScale, color: TtColor, amount: i64) -> TtHueGet {
+    let index: i64 = tt_scale_index(scale, color);
+    if index < 0 { return TtHueGet { ok: false, color: color }; };
+    let clamped: i64 = index + amount;
+    if clamped < 0 { clamped = 0; };
+    if clamped > 8 { clamped = 8; };
+    return TtHueGet { ok: true, color: tt_hue_at(scale, (clamped + 1) * 100) };
+}
+
+fn tt_shift(theme: &TtTheme, color: TtColor, amount: i64) -> TtColor {
+    let r: TtHueGet = tt_shift_in(&theme.hue.gray, color, amount);
+    if r.ok { return r.color; };
+    r = tt_shift_in(&theme.hue.blue, color, amount);
+    if r.ok { return r.color; };
+    r = tt_shift_in(&theme.hue.orange, color, amount);
+    if r.ok { return r.color; };
+    r = tt_shift_in(&theme.hue.purple, color, amount);
+    if r.ok { return r.color; };
+    r = tt_shift_in(&theme.hue.red, color, amount);
+    if r.ok { return r.color; };
+    r = tt_shift_in(&theme.hue.green, color, amount);
+    if r.ok { return r.color; };
+    return color;
+}
+
+fn tt_increase(theme: &TtTheme, color: TtColor, amount: i64) -> TtColor {
+    return tt_shift(theme, color, amount);
+}
+
+fn tt_decrease(theme: &TtTheme, color: TtColor, amount: i64) -> TtColor {
+    return tt_shift(theme, color, 0 - amount);
+}
+
+fn tt_reset() -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push(27); b.push(91); b.push(48); b.push(109);
+    return str_from_vec(b);
+}
+
+fn tt_esc() -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push(27);
+    return str_from_vec(b);
+}
+
+fn tt_sgr_rgb(c: TtColor) -> Str {
+    let out: Str = tt_i64_s(tt_clamp_channel(c.r));
+    out = str_cat(out, tt_lit(";"));
+    out = str_cat(out, tt_i64_s(tt_clamp_channel(c.g)));
+    out = str_cat(out, tt_lit(";"));
+    out = str_cat(out, tt_i64_s(tt_clamp_channel(c.b)));
+    return out;
+}
+
+fn tt_fg_code(c: TtColor) -> Str {
+    if tt_is_transparent(c) { return tt_lit(""); };
+    let out: Str = str_cat(tt_esc(), tt_lit("[38;2;"));
+    out = str_cat(out, tt_sgr_rgb(c));
+    out = str_cat(out, tt_lit("m"));
+    return out;
+}
+
+fn tt_bg_code(c: TtColor) -> Str {
+    if tt_is_transparent(c) { return tt_lit(""); };
+    let out: Str = str_cat(tt_esc(), tt_lit("[48;2;"));
+    out = str_cat(out, tt_sgr_rgb(c));
+    out = str_cat(out, tt_lit("m"));
+    return out;
+}
+
+struct TtStyleOpts {
+    enabled: bool,
+    has_fg: bool,
+    fg: TtColor,
+    has_bg: bool,
+    bg: TtColor,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+}
+
+fn tt_style(opts: &TtStyleOpts, text: Str) -> Str {
+    if !opts.enabled || text.len == 0 { return text; };
+    let params: Vec<Str> = Vec::new();
+    if opts.bold { params.push(tt_lit("1")); };
+    if opts.dim { params.push(tt_lit("2")); };
+    if opts.italic { params.push(tt_lit("3")); };
+    if opts.underline { params.push(tt_lit("4")); };
+    if opts.has_fg && !tt_is_transparent(opts.fg) {
+        params.push(str_cat(tt_lit("38;2;"), tt_sgr_rgb(opts.fg)));
+    };
+    if opts.has_bg && !tt_is_transparent(opts.bg) {
+        params.push(str_cat(tt_lit("48;2;"), tt_sgr_rgb(opts.bg)));
+    };
+    if len(params) == 0 { return text; };
+    let joined: Str = tt_lit("");
+    let i: i64 = 0;
+    while i < len(params) {
+        if i > 0 { joined = str_cat(joined, tt_lit(";")); };
+        joined = str_cat(joined, params[i]);
+        i = i + 1;
+    }
+    let out: Str = str_cat(tt_esc(), tt_lit("["));
+    out = str_cat(out, joined);
+    out = str_cat(out, tt_lit("m"));
+    out = str_cat(out, text);
+    out = str_cat(out, tt_reset());
+    return out;
+}
+
+// ---- oklch float math (series/Newton, few-ulp accurate) ----
+
+fn tt_ln2() -> f64 { return f64_from_bits(4604418534313441775); }
+fn tt_pi() -> f64 { return f64_from_bits(4614256656552045848); }
+
+fn tt_ln(x: f64) -> f64 {
+    let bits: u64 = f64_to_bits(x);
+    let exp_field: i64 = ((bits >> 52) & 2047) as i64;
+    let k: i64 = exp_field - 1023;
+    let m: f64 = f64_from_bits((bits & 4503599627370495) | 4607182418800017408);
+    if m > 1.4142135623730951 {
+        m = m * 0.5;
+        k = k + 1;
+    };
+    let z: f64 = (m - 1.0) / (m + 1.0);
+    let z2: f64 = z * z;
+    let term: f64 = z;
+    let sum: f64 = 0.0;
+    let i: i64 = 1;
+    while i <= 27 {
+        sum = sum + term / (i as f64);
+        term = term * z2;
+        i = i + 2;
+    }
+    return (k as f64) * tt_ln2() + 2.0 * sum;
+}
+
+fn tt_exp(y: f64) -> f64 {
+    let n: i64 = tt_round_i64(y / tt_ln2());
+    let r: f64 = y - (n as f64) * tt_ln2();
+    let term: f64 = 1.0;
+    let sum: f64 = 1.0;
+    let i: i64 = 1;
+    while i <= 18 {
+        term = term * r / (i as f64);
+        sum = sum + term;
+        i = i + 1;
+    }
+    let scale: f64 = f64_from_bits(((n + 1023) as u64) << 52);
+    return sum * scale;
+}
+
+fn tt_pow24(x: f64) -> f64 {
+    return tt_exp(2.4 * tt_ln(x));
+}
+
+fn tt_sqrt(x: f64) -> f64 {
+    if x == 0.0 { return 0.0; };
+    let bits: u64 = f64_to_bits(x);
+    let y: f64 = f64_from_bits((bits + 4607182418800017408) >> 1);
+    let i: i64 = 0;
+    while i < 8 {
+        y = (y + x / y) * 0.5;
+        i = i + 1;
+    }
+    return y;
+}
+
+fn tt_cbrt_pos(x: f64) -> f64 {
+    if x == 0.0 { return 0.0; };
+    let bits: u64 = f64_to_bits(x);
+    let exp_field: i64 = ((bits >> 52) & 2047) as i64;
+    let y: f64 = f64_from_bits((((exp_field / 3) + 682) as u64) << 52);
+    let i: i64 = 0;
+    while i < 10 {
+        y = (2.0 * y + x / (y * y)) / 3.0;
+        i = i + 1;
+    }
+    return y;
+}
+
+fn tt_cbrt(x: f64) -> f64 {
+    if x >= 0.0 { return tt_cbrt_pos(x); };
+    return -tt_cbrt_pos(-x);
+}
+
+fn tt_atan_small(z: f64) -> f64 {
+    let z2: f64 = z * z;
+    let term: f64 = z;
+    let sum: f64 = 0.0;
+    let i: i64 = 1;
+    let sign: f64 = 1.0;
+    while i <= 27 {
+        sum = sum + sign * term / (i as f64);
+        term = term * z2;
+        sign = -sign;
+        i = i + 2;
+    }
+    return sum;
+}
+
+fn tt_atan_pos(z: f64) -> f64 {
+    if z > 1.0 {
+        return tt_pi() * 0.5 - tt_atan_pos(1.0 / z);
+    };
+    let z1: f64 = z / (1.0 + tt_sqrt(1.0 + z * z));
+    let z2: f64 = z1 / (1.0 + tt_sqrt(1.0 + z1 * z1));
+    return 4.0 * tt_atan_small(z2);
+}
+
+fn tt_atan(z: f64) -> f64 {
+    if z < 0.0 { return -tt_atan_pos(-z); };
+    return tt_atan_pos(z);
+}
+
+fn tt_signbit(x: f64) -> bool {
+    return (f64_to_bits(x) >> 63) == 1;
+}
+
+fn tt_atan2(y: f64, x: f64) -> f64 {
+    if x > 0.0 { return tt_atan(y / x); };
+    if x < 0.0 {
+        if y >= 0.0 { return tt_atan(y / x) + tt_pi(); };
+        return tt_atan(y / x) - tt_pi();
+    };
+    if y > 0.0 { return tt_pi() * 0.5; };
+    if y < 0.0 { return -tt_pi() * 0.5; };
+    if tt_signbit(x) { return tt_pi(); };
+    return 0.0;
+}
+
+struct TtOklch {
+    hue_bits: u64,
+    chroma_bits: u64,
+}
+
+fn tt_oklch_hue(o: &TtOklch) -> f64 { return f64_from_bits(o.hue_bits); }
+fn tt_oklch_chroma(o: &TtOklch) -> f64 { return f64_from_bits(o.chroma_bits); }
+
+fn tt_lin(v: i64) -> f64 {
+    let x: f64 = (v as f64) / 255.0;
+    if x <= 0.04045 { return x / 12.92; };
+    return tt_pow24((x + 0.055) / 1.055);
+}
+
+fn tt_oklch_hue_chroma(c: TtColor) -> TtOklch {
+    let r: f64 = tt_lin(c.r);
+    let g: f64 = tt_lin(c.g);
+    let b: f64 = tt_lin(c.b);
+    let l: f64 = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
+    let m: f64 = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b;
+    let s: f64 = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b;
+    let lp: f64 = tt_cbrt(l);
+    let mp: f64 = tt_cbrt(m);
+    let sp: f64 = tt_cbrt(s);
+    let a: f64 = 1.9779984951 * lp - 2.4285922050 * mp + 0.4505937099 * sp;
+    let bb: f64 = 0.0259040371 * lp + 0.7827717662 * mp - 0.8086757660 * sp;
+    let chroma: f64 = tt_sqrt(a * a + bb * bb);
+    let hue: f64 = tt_atan2(bb, a) * 180.0 / tt_pi();
+    let hue_adj: f64 = if hue < 0.0 { hue + 360.0 } else { hue };
+    return TtOklch { hue_bits: f64_to_bits(hue_adj), chroma_bits: f64_to_bits(chroma) };
+}
+
+fn tt_hue_of_color(c: TtColor) -> f64 {
+    let oc: TtOklch = tt_oklch_hue_chroma(c);
+    return tt_oklch_hue(&oc);
+}
+
+fn tt_terminal_hue_in(theme: &TtTheme, target: f64, scale: &TtScale, best: &Vec<TtColor>, best_dist: &Vec<u64>, has_best: &Vec<bool>) {
+    let color: TtColor = tt_hue_at(scale, 400);
+    let oc: TtOklch = tt_oklch_hue_chroma(color);
+    if color.a == 0 || tt_oklch_chroma(&oc) < 0.03 { return; };
+    let d: f64 = tt_oklch_hue(&oc) - target;
+    let ad: f64 = if d < 0.0 { -d } else { d };
+    let distance: f64 = if ad < 360.0 - ad { ad } else { 360.0 - ad };
+    if has_best[0] && f64_from_bits(best_dist[0]) <= distance { return; };
+    best[0] = color;
+    best_dist[0] = f64_to_bits(distance);
+    has_best[0] = true;
+}
+
+fn tt_terminal_hue(theme: &TtTheme, target: f64) -> TtColor {
+    let best: Vec<TtColor> = Vec::new();
+    best.push(tt_transparent());
+    let best_dist: Vec<u64> = Vec::new();
+    best_dist.push(f64_to_bits(0.0));
+    let has_best: Vec<bool> = Vec::new();
+    has_best.push(false);
+    tt_terminal_hue_in(theme, target, &theme.hue.gray, &best, &best_dist, &has_best);
+    tt_terminal_hue_in(theme, target, &theme.hue.blue, &best, &best_dist, &has_best);
+    tt_terminal_hue_in(theme, target, &theme.hue.orange, &best, &best_dist, &has_best);
+    tt_terminal_hue_in(theme, target, &theme.hue.purple, &best, &best_dist, &has_best);
+    tt_terminal_hue_in(theme, target, &theme.hue.red, &best, &best_dist, &has_best);
+    tt_terminal_hue_in(theme, target, &theme.hue.green, &best, &best_dist, &has_best);
+    tt_terminal_hue_in(theme, target, &theme.hue.accent, &best, &best_dist, &has_best);
+    tt_terminal_hue_in(theme, target, &theme.hue.interactive, &best, &best_dist, &has_best);
+    tt_terminal_hue_in(theme, target, &theme.hue.neutral, &best, &best_dist, &has_best);
+    if has_best[0] && f64_from_bits(best_dist[0]) <= 30.0 { return best[0]; };
+    return tt_hue_at(&theme.hue.accent, 400);
+}
+
+struct TtPalette {
+    ansi16: Vec<TtColor>,
+    foreground: TtColor,
+    background: TtColor,
+}
+
+fn tt_terminal_palette(theme: &TtTheme) -> TtPalette {
+    let dark: bool = tt_is_dark(theme.mode);
+    let black: TtColor = tt_hue_at(&theme.hue.neutral, if dark { 800 } else { 200 });
+    let white: TtColor = tt_hue_at(&theme.hue.neutral, if dark { 200 } else { 800 });
+    let bright_white: TtColor = tt_hue_at(&theme.hue.neutral, if dark { 100 } else { 900 });
+    let blue: TtColor = tt_terminal_hue(theme, tt_hue_of_color(tt_rgb(0, 0, 255)));
+    let magenta: TtColor = tt_terminal_hue(theme, tt_hue_of_color(tt_rgb(255, 0, 255)));
+    let normal: Vec<TtColor> = Vec::new();
+    normal.push(theme.text_feedback_error.base);
+    normal.push(theme.text_feedback_success.base);
+    normal.push(theme.text_feedback_warning.base);
+    normal.push(blue);
+    normal.push(magenta);
+    normal.push(theme.text_feedback_info.base);
+    normal.push(white);
+    let ansi: Vec<TtColor> = Vec::new();
+    ansi.push(black);
+    let i: i64 = 0;
+    while i < len(normal) {
+        ansi.push(normal[i]);
+        i = i + 1;
+    }
+    ansi.push(theme.text_muted);
+    let j: i64 = 0;
+    while j < 6 {
+        ansi.push(tt_decrease(theme, normal[j], 1));
+        j = j + 1;
+    }
+    ansi.push(bright_white);
+    return TtPalette { ansi16: ansi, foreground: theme.text_base, background: theme.background_raised_base };
+}
+
+fn tt_osc_hex(c: TtColor) -> Str {
+    let opaque: TtColor = c;
+    opaque.a = 255;
+    return tt_to_hex(opaque);
+}
+
+fn tt_terminal_palette_osc(theme: &TtTheme) -> Str {
+    let palette: TtPalette = tt_terminal_palette(theme);
+    let out: Str = tt_lit("");
+    let i: i64 = 0;
+    while i < len(palette.ansi16) {
+        out = str_cat(out, tt_esc());
+        out = str_cat(out, tt_lit("]4;"));
+        out = str_cat(out, tt_i64_s(i));
+        out = str_cat(out, tt_lit(";"));
+        out = str_cat(out, tt_osc_hex(palette.ansi16[i]));
+        out = str_cat(out, tt_esc());
+        out = str_cat(out, tt_lit("\\"));
+        i = i + 1;
+    }
+    out = str_cat(out, tt_esc());
+    out = str_cat(out, tt_lit("]10;"));
+    out = str_cat(out, tt_osc_hex(palette.foreground));
+    out = str_cat(out, tt_esc());
+    out = str_cat(out, tt_lit("\\"));
+    out = str_cat(out, tt_esc());
+    out = str_cat(out, tt_lit("]11;"));
+    out = str_cat(out, tt_osc_hex(palette.background));
+    out = str_cat(out, tt_esc());
+    out = str_cat(out, tt_lit("\\"));
+    return out;
+}
