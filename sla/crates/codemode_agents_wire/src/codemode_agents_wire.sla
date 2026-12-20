@@ -1,0 +1,2937 @@
+// Codemode_agents_wire -- SLA port of lib/codemode_agents_wire.ml:
+// the real agent()/agent.start()/llm() wiring (child sessions in
+// the store with the codemodeAgent marker, runner turns,
+// structured results through the structured_output tool part in
+// the child's history, llm() as one generate call at the model's
+// low variant with 3 schema attempts) plus job-notice delivery
+// (synthetic background-result admission + resume unless worker
+// or torn down).
+//
+// Dependency mirrors (scripted, see GAPS.md G184+):
+//   - Codemode_exec: call_error/output_schema/inputs, check_output
+//     (validate + String JSON reparse), compile_output,
+//     parse_prompt/parse_options/agent_input_of_args,
+//     agents_handler_of_ops (handler state + run gating),
+//     diagnostic, notice/notice_id, running_jobs (scripted job
+//     table on the env).
+//   - Session_store/Session: session table with deterministic
+//     ses_N ids, history with idempotent add_message.
+//   - Tool_task.Subagent: depth_reached/model_ref_of_agent/
+//     inherited_model ported faithfully.
+//   - Agent registry / Models_catalog: id/mode/model and
+//     provider/id/variants surfaces.
+//   - env callbacks (authorize/run_turn/generate/persist/stop,
+//     Session_deep.repl_forget, deliver resume) are scripted
+//     sequences + logs on CaEnv.
+//   - module globals (open_workers/agent_children/stopping
+//     counts) live on CaEnv; the stopping Mutex is unneeded
+//     single-threaded (G185).
+// Real surfaces reused: message Json, json JsonT + jsonm_parse,
+// model_ref parse, generation gn_format_g (Printf %g exact
+// bignum rounding) + gn_float_of_string (float_of_string).
+@import "../../str_util/src/str_util.sla"
+@import "../../message/src/message.sla"
+@import "../../json/src/json.sla"
+@import "../../model_ref/src/model_ref.sla"
+@import "../../generation/src/generation.sla"
+
+// ---------- small string helpers ----------
+
+fn ca_s(s: string) -> Str { return str_from_string(s); }
+
+fn ca_i64(v: i64) -> Str { return gn_i64_str(v); }
+
+fn ca_is_std_space(c: i64) -> bool {
+    // OCaml String.trim set: ' ' \t \n \r \x0c
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+fn ca_trim(s: Str) -> Str {
+    let i: u64 = 0;
+    let j: i64 = (s.len as i64) - 1;
+    while i < s.len && ca_is_std_space(str_byte(s, i)) { i = i + 1; }
+    while j >= (i as i64) && ca_is_std_space(str_byte(s, j as u64)) { j = j - 1; }
+    if j < (i as i64) { return str_empty(); };
+    return str_sub(s, i, ((j - (i as i64)) + 1) as u64);
+}
+
+fn ca_trim_cm(s: Str) -> Str {
+    // Codemode.trim: ' ' \t \n \r (no \x0c)
+    let i: u64 = 0;
+    let j: i64 = (s.len as i64) - 1;
+    while i < s.len && (str_byte(s, i) == 32 || str_byte(s, i) == 9 || str_byte(s, i) == 10 || str_byte(s, i) == 13) { i = i + 1; }
+    while j >= (i as i64) && (str_byte(s, j as u64) == 32 || str_byte(s, j as u64) == 9 || str_byte(s, j as u64) == 10 || str_byte(s, j as u64) == 13) { j = j - 1; }
+    if j < (i as i64) { return str_empty(); };
+    return str_sub(s, i, ((j - (i as i64)) + 1) as u64);
+}
+
+fn ca_contains(hay: Str, needle: Str) -> bool {
+    let n: u64 = needle.len;
+    let h: u64 = hay.len;
+    if n == 0 { return true; };
+    if n > h { return false; };
+    let i: u64 = 0;
+    while i + n <= h {
+        if str_equal(str_sub(hay, i, n), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ca_starts_with(s: Str, prefix: Str) -> bool {
+    if prefix.len > s.len { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+
+fn ca_first_line(s: Str) -> Str {
+    // String.split_on_char '\n' s, first segment ("" for "")
+    let i: i64 = str_find_byte(s, 0, 10);
+    if i < 0 { return s; };
+    return str_sub(s, 0, i as u64);
+}
+
+fn ca_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// OCaml String.escaped
+fn ca_escaped(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 34 { out = str_cat(out, ca_s("\\\"")); }
+        else if c == 92 { out = str_cat(out, ca_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, ca_s("\\n")); }
+        else if c == 13 { out = str_cat(out, ca_s("\\r")); }
+        else if c == 9 { out = str_cat(out, ca_s("\\t")); }
+        else if c >= 32 && c <= 126 { out = str_cat(out, str_sub(s, i, 1)); }
+        else {
+            out = str_cat(out, ca_s("\\"));
+            if c < 100 { out = str_cat(out, ca_s("0")); };
+            if c < 10 { out = str_cat(out, ca_s("0")); };
+            out = str_cat(out, ca_i64(c));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- Tui_util utf8 surface (decode/utf8_length/utf8_prefix) ----------
+
+struct CaDec {
+    cp: i64,
+    step: i64,
+}
+
+fn ca_utf8_decode(s: Str, i: u64) -> CaDec {
+    let n: u64 = s.len;
+    let c: i64 = str_byte(s, i);
+    if c < 128 { return CaDec { cp: c, step: 1 }; };
+    if c >= 194 && c < 224 && i + 1 < n && str_byte(s, i + 1) >= 128 && str_byte(s, i + 1) < 192 {
+        let cp: i64 = ((c & 31) << 6) | (str_byte(s, i + 1) & 63);
+        return CaDec { cp: cp, step: 2 };
+    };
+    if c >= 224 && c < 240 && i + 2 < n && str_byte(s, i + 1) >= 128 && str_byte(s, i + 1) < 192 && str_byte(s, i + 2) >= 128 && str_byte(s, i + 2) < 192 {
+        let ok: bool = true;
+        if c == 224 && str_byte(s, i + 1) < 160 { ok = false; };
+        if c == 237 && str_byte(s, i + 1) >= 160 { ok = false; };
+        if ok {
+            let cp: i64 = ((c & 15) << 12) | ((str_byte(s, i + 1) & 63) << 6) | (str_byte(s, i + 2) & 63);
+            return CaDec { cp: cp, step: 3 };
+        };
+    };
+    if c >= 240 && c <= 244 && i + 3 < n && str_byte(s, i + 1) >= 128 && str_byte(s, i + 1) < 192 && str_byte(s, i + 2) >= 128 && str_byte(s, i + 2) < 192 && str_byte(s, i + 3) >= 128 && str_byte(s, i + 3) < 192 {
+        let ok: bool = true;
+        if c == 240 && str_byte(s, i + 1) < 144 { ok = false; };
+        if c == 244 && str_byte(s, i + 1) >= 144 { ok = false; };
+        if ok {
+            let cp: i64 = ((c & 7) << 18) | ((str_byte(s, i + 1) & 63) << 12) | ((str_byte(s, i + 2) & 63) << 6) | (str_byte(s, i + 3) & 63);
+            return CaDec { cp: cp, step: 4 };
+        };
+    };
+    return CaDec { cp: 65533, step: 1 };
+}
+
+fn ca_utf8_length(s: Str) -> i64 {
+    let i: u64 = 0;
+    let count: i64 = 0;
+    while i < s.len {
+        let d: CaDec = ca_utf8_decode(s, i);
+        i = i + (d.step as u64);
+        count = count + 1;
+    }
+    return count;
+}
+
+fn ca_utf8_prefix(s: Str, count: i64) -> Str {
+    if count <= 0 { return str_empty(); };
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    let kept: i64 = 0;
+    while i < s.len && kept < count {
+        let d: CaDec = ca_utf8_decode(s, i);
+        if d.cp == 65533 && d.step == 1 && str_byte(s, i) >= 128 {
+            out = str_cat(out, ca_s("�"));
+        } else {
+            out = str_cat(out, str_sub(s, i, d.step as u64));
+        };
+        i = i + (d.step as u64);
+        kept = kept + 1;
+    }
+    return out;
+}
+
+// ---------- core types ----------
+
+struct CaMRef {
+    id: Str,
+    provider: Str,
+    variant: Option<Str>,
+}
+
+struct CaOptMRef {
+    has: bool,
+    model: CaMRef,
+}
+
+fn ca_dummy_model() -> CaMRef {
+    return CaMRef { id: str_empty(), provider: str_empty(), variant: None };
+}
+
+struct CaCallError {
+    message: Str,
+    limit: bool,
+}
+
+fn ca_call_error(message: Str) -> CaCallError {
+    return CaCallError { message: message, limit: false };
+}
+
+fn ca_call_error_limit(message: Str, limit: bool) -> CaCallError {
+    return CaCallError { message: message, limit: limit };
+}
+
+struct CaOutput {
+    json: Json,
+    wrapped: bool,
+}
+
+fn ca_dummy_output() -> CaOutput {
+    return CaOutput { json: Json::Null, wrapped: false };
+}
+
+fn ca_clone_json_arr(items: &Vec<Json>) -> Json {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(ca_clone_json(&items[i]));
+        i = i + 1;
+    }
+    return Json::Arr(out);
+}
+
+fn ca_clone_json_obj(fields: &Vec<JsonField>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: ca_clone_json(&fields[i].value) });
+        i = i + 1;
+    }
+    return Json::Obj(out);
+}
+
+fn ca_clone_json(v: &Json) -> Json {
+    return match v {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(i) => { Json::Int(i) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(t) => { Json::Text(t) },
+        Json::Arr(items) => {
+            let xs: Vec<Json> = items;
+            ca_clone_json_arr(&xs)
+        },
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            ca_clone_json_obj(&fs)
+        }
+    };
+}
+
+fn ca_clone_output(o: &CaOutput) -> CaOutput {
+    return CaOutput { json: ca_clone_json(&o.json), wrapped: o.wrapped };
+}
+
+struct CaOptOutput {
+    has: bool,
+    output: CaOutput,
+}
+
+struct CaResJson {
+    ok: bool,
+    value: Json,
+    err: CaCallError,
+}
+
+fn ca_ok_json(v: Json) -> CaResJson {
+    return CaResJson { ok: true, value: v, err: ca_call_error(str_empty()) };
+}
+
+fn ca_err_json(e: CaCallError) -> CaResJson {
+    return CaResJson { ok: false, value: Json::Null, err: e };
+}
+
+fn ca_fail(message: Str) -> CaResJson {
+    return ca_err_json(ca_call_error(message));
+}
+
+struct CaResUnit {
+    ok: bool,
+    err: CaCallError,
+}
+
+struct CaOptJson {
+    has: bool,
+    value: Json,
+}
+
+struct CaOptErr {
+    has: bool,
+    err: CaCallError,
+}
+
+struct CaOptStr {
+    has: bool,
+    value: Str,
+}
+
+struct CaDiag {
+    kind: Str,
+    message: Str,
+}
+
+fn ca_diagnostic(kind: Str, message: Str) -> CaDiag {
+    return CaDiag { kind: kind, message: message };
+}
+
+struct CaResDiag {
+    ok: bool,
+    value: Json,
+    diag: CaDiag,
+}
+
+struct CaAgentInput {
+    prompt: Str,
+    agent: Option<Str>,
+    model: Option<Str>,
+    label: Option<Str>,
+    has_output: bool,
+    output: CaOutput,
+    retries: i64,
+}
+
+struct CaLlmInput {
+    prompt: Str,
+    model: Option<Str>,
+    system: Option<Str>,
+    label: Option<Str>,
+    has_output: bool,
+    output: CaOutput,
+    retries: i64,
+}
+
+struct CaStartInput {
+    agent: Option<Str>,
+    model: Option<Str>,
+    label: Option<Str>,
+}
+
+struct CaAskInput {
+    message: Str,
+    has_output: bool,
+    output: CaOutput,
+    retries: i64,
+}
+
+// ---------- Message / Session mirrors ----------
+
+// Message kinds: 0 User, 1 Assistant, 2 System, 3 Synthetic, 4 Skill, 5 Other
+// Content kinds: 0 Text, 1 Reasoning, 2 Compaction, 3 Tool
+// Tool states: 0 Streaming, 1 Running, 2 Completed, 3 Error
+struct CaContent {
+    kind: i64,
+    text: Str,
+    tool_name: Str,
+    tool_state: i64,
+    tool_input: Vec<JsonField>,
+}
+
+fn ca_content_text(text: Str) -> CaContent {
+    return CaContent { kind: 0, text: text, tool_name: str_empty(), tool_state: 0, tool_input: Vec::new() };
+}
+
+struct CaMessage {
+    kind: i64,
+    id: Str,
+    text: Str,
+    has_meta: bool,
+    metadata: Vec<JsonField>,
+    has_desc: bool,
+    description: Str,
+    content: Vec<CaContent>,
+    has_error: bool,
+    err_type: Str,
+    err_msg: Str,
+}
+
+fn ca_msg_base(kind: i64, id: Str, text: Str) -> CaMessage {
+    return CaMessage {
+        kind: kind, id: id, text: text,
+        has_meta: false, metadata: Vec::new(),
+        has_desc: false, description: str_empty(),
+        content: Vec::new(),
+        has_error: false, err_type: str_empty(), err_msg: str_empty(),
+    };
+}
+
+struct CaSession {
+    id: Str,
+    has_parent: bool,
+    parent_id: Str,
+    has_agent: bool,
+    agent: Str,
+    has_model: bool,
+    model: CaMRef,
+    has_title: bool,
+    title: Str,
+    has_metadata: bool,
+    has_permissions: bool,
+    has_archived: bool,
+}
+
+struct CaSessionMeta {
+    metadata: Vec<JsonTField>,
+    permissions: JsonT,
+}
+
+struct CaSessionMsgs {
+    messages: Vec<CaMessage>,
+}
+
+struct CaStore {
+    sessions: Vec<CaSession>,
+    meta: Vec<CaSessionMeta>,
+    msgs: Vec<CaSessionMsgs>,
+    next_id: i64,
+}
+
+struct CaAgentInfo {
+    id: Str,
+    mode: i64, // 0 Subagent, 1 Primary, 2 All
+    has_model: bool,
+    model: ModelRef,
+}
+
+struct CaModelInfo {
+    id: Str,
+    provider_id: Str,
+    variants: Vec<Str>,
+}
+
+struct CaTurnStep {
+    msgs: Vec<CaMessage>,
+    ok: bool,
+    err_msg: Str,
+    err_limit: bool,
+}
+
+struct CaGenStep {
+    ok: bool,
+    value: Json,
+    err_msg: Str,
+    err_limit: bool,
+}
+
+struct CaGenCall {
+    has_model: bool,
+    model: CaMRef,
+    has_system: bool,
+    system: Str,
+    prompt: Str,
+    has_output: bool,
+    output: CaOutput,
+}
+
+struct CaJobInfo {
+    id: Str,
+    session_id: Str,
+    started_bits: u64,
+}
+
+struct CaChildEntry {
+    key: Str,
+    child_id: Str,
+}
+
+struct CaStopEntry {
+    id: Str,
+    count: i64,
+}
+
+fn ca_empty_sessions() -> Vec<CaSession> { return Vec::new(); }
+fn ca_empty_meta() -> Vec<CaSessionMeta> { return Vec::new(); }
+fn ca_empty_msgs() -> Vec<CaSessionMsgs> { return Vec::new(); }
+fn ca_empty_agents() -> Vec<CaAgentInfo> { return Vec::new(); }
+fn ca_empty_catalog() -> Vec<CaModelInfo> { return Vec::new(); }
+fn ca_empty_strs() -> Vec<Str> { return Vec::new(); }
+fn ca_empty_jobs() -> Vec<CaJobInfo> { return Vec::new(); }
+fn ca_empty_turns() -> Vec<CaTurnStep> { return Vec::new(); }
+fn ca_empty_gens() -> Vec<CaGenStep> { return Vec::new(); }
+fn ca_empty_gencalls() -> Vec<CaGenCall> { return Vec::new(); }
+fn ca_empty_children() -> Vec<CaChildEntry> { return Vec::new(); }
+fn ca_empty_stopping() -> Vec<CaStopEntry> { return Vec::new(); }
+
+fn ca_store_new() -> CaStore {
+    return CaStore { sessions: ca_empty_sessions(), meta: ca_empty_meta(), msgs: ca_empty_msgs(), next_id: 1 };
+}
+
+fn ca_core_new() -> CaCore {
+    return CaCore {
+        store: ca_store_new(),
+        agents: ca_empty_agents(),
+        catalog: ca_empty_catalog(),
+        parent_id: str_empty(),
+        depth_limit: 2,
+        deny: ca_empty_strs(),
+        jobs: ca_empty_jobs(),
+        msg_counter: 1,
+        now_ms: 1700000000000,
+    };
+}
+
+fn ca_scripts_new() -> CaScripts {
+    return CaScripts {
+        run_script: ca_empty_turns(),
+        run_pos: 0,
+        gen_script: ca_empty_gens(),
+        gen_pos: 0,
+        gen_log: ca_empty_gencalls(),
+    };
+}
+
+fn ca_logs_new() -> CaLogs {
+    return CaLogs {
+        persist_log: ca_empty_strs(),
+        stop_log: ca_empty_strs(),
+        repl_log: ca_empty_strs(),
+        resume_log: ca_empty_strs(),
+        run_log: ca_empty_strs(),
+        authorize_log: ca_empty_strs(),
+    };
+}
+
+fn ca_globals_new() -> CaGlobals {
+    return CaGlobals {
+        open_workers: ca_empty_strs(),
+        agent_children: ca_empty_children(),
+        stopping: ca_empty_stopping(),
+    };
+}
+
+struct CaCore {
+    store: CaStore,
+    agents: Vec<CaAgentInfo>,
+    catalog: Vec<CaModelInfo>,
+    parent_id: Str,
+    depth_limit: i64,
+    deny: Vec<Str>,
+    jobs: Vec<CaJobInfo>,
+    msg_counter: i64,
+    now_ms: i64,
+}
+
+struct CaScripts {
+    run_script: Vec<CaTurnStep>,
+    run_pos: i64,
+    gen_script: Vec<CaGenStep>,
+    gen_pos: i64,
+    gen_log: Vec<CaGenCall>,
+}
+
+struct CaLogs {
+    persist_log: Vec<Str>,
+    stop_log: Vec<Str>,
+    repl_log: Vec<Str>,
+    resume_log: Vec<Str>,
+    run_log: Vec<Str>,
+    authorize_log: Vec<Str>,
+}
+
+struct CaGlobals {
+    open_workers: Vec<Str>,
+    agent_children: Vec<CaChildEntry>,
+    stopping: Vec<CaStopEntry>,
+}
+
+struct CaEnv {
+    core: CaCore,
+    scripts: CaScripts,
+    logs: CaLogs,
+    globals: CaGlobals,
+}
+
+
+// ---------- Json helpers ----------
+
+fn ca_json_field(fields: &Vec<JsonField>, key: Str) -> Option<Json> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return Some(fields[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ca_json_field_of(value: &Json, key: Str) -> Option<Json> {
+    return match value {
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            ca_json_field(&fs, key)
+        },
+        _ => { None }
+    };
+}
+
+fn ca_jt_field(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return Some(fields[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ca_jt_is_string(v: &JsonT, s: Str) -> bool {
+    return match v {
+        JsonT::JString(x) => { str_equal(x, s) },
+        _ => { false }
+    };
+}
+
+fn ca_jt_is_bool(v: &JsonT, b: bool) -> bool {
+    return match v {
+        JsonT::JBool(x) => { x == b },
+        _ => { false }
+    };
+}
+
+fn ca_json_equal(a: &Json, b: &Json) -> bool {
+    return match a {
+        Json::Null => {
+            match b {
+                Json::Null => { true },
+                _ => { false }
+            }
+        },
+        Json::Bool(x) => {
+            match b {
+                Json::Bool(y) => { x == y },
+                _ => { false }
+            }
+        },
+        Json::Int(x) => {
+            match b {
+                Json::Int(y) => { x == y },
+                _ => { false }
+            }
+        },
+        Json::Float(xb) => {
+            match b {
+                Json::Float(yb) => { f64_from_bits(xb) == f64_from_bits(yb) },
+                _ => { false }
+            }
+        },
+        Json::Text(x) => {
+            match b {
+                Json::Text(y) => { str_equal(x, y) },
+                _ => { false }
+            }
+        },
+        Json::Arr(xs) => {
+            match b {
+                Json::Arr(ys) => {
+                    let xa: Vec<Json> = xs;
+                    let ya: Vec<Json> = ys;
+                    ca_json_arr_equal(&xa, &ya)
+                },
+                _ => { false }
+            }
+        },
+        Json::Obj(xs) => {
+            match b {
+                Json::Obj(ys) => {
+                    let xa: Vec<JsonField> = xs;
+                    let ya: Vec<JsonField> = ys;
+                    ca_json_obj_equal(&xa, &ya)
+                },
+                _ => { false }
+            }
+        }
+    };
+}
+
+fn ca_json_arr_equal(xs: &Vec<Json>, ys: &Vec<Json>) -> bool {
+    if len(xs) != len(ys) { return false; };
+    let i: i64 = 0;
+    while i < len(xs) {
+        if !ca_json_equal(&xs[i], &ys[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ca_json_obj_equal(xs: &Vec<JsonField>, ys: &Vec<JsonField>) -> bool {
+    if len(xs) != len(ys) { return false; };
+    let i: i64 = 0;
+    while i < len(xs) {
+        if !str_equal(xs[i].key, ys[i].key) { return false; };
+        if !ca_json_equal(&xs[i].value, &ys[i].value) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ca_json_compact(v: &Json) -> Str {
+    return match v {
+        Json::Null => { ca_s("null") },
+        Json::Bool(b) => { if b { ca_s("true") } else { ca_s("false") } },
+        Json::Int(i) => { ca_i64(i) },
+        Json::Float(bits) => { gn_format_g(f64_from_bits(bits)) },
+        Json::Text(s) => { str_cat(str_cat(ca_s("\""), ca_escaped(s)), ca_s("\"")) },
+        Json::Arr(items) => {
+            let xs: Vec<Json> = items;
+            ca_json_compact_arr(&xs)
+        },
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            ca_json_compact_obj(&fs)
+        }
+    };
+}
+
+fn ca_json_compact_arr(items: &Vec<Json>) -> Str {
+    let out: Str = ca_s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, ca_s(",")); };
+        out = str_cat(out, ca_json_compact(&items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, ca_s("]"));
+}
+
+fn ca_json_compact_obj(fields: &Vec<JsonField>) -> Str {
+    let out: Str = ca_s("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, ca_s(",")); };
+        out = str_cat(out, ca_s("\""));
+        out = str_cat(out, ca_escaped(fields[i].key));
+        out = str_cat(out, ca_s("\":"));
+        out = str_cat(out, ca_json_compact(&fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, ca_s("}"));
+}
+
+// Message.json -> Json.t (json_of_message); Float via Printf %g.
+fn ca_json_of_message_arr(items: &Vec<Json>) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(ca_json_of_message(items[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(out);
+}
+
+fn ca_json_of_message_obj(fields: &Vec<JsonField>) -> JsonT {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField { key: fields[i].key, value: ca_json_of_message(fields[i].value) });
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn ca_json_of_message(v: Json) -> JsonT {
+    return match v {
+        Json::Null => { JsonT::JNull },
+        Json::Bool(b) => { JsonT::JBool(b) },
+        Json::Int(i) => { JsonT::JNumber(ca_i64(i)) },
+        Json::Float(bits) => { JsonT::JNumber(gn_format_g(f64_from_bits(bits))) },
+        Json::Text(s) => { JsonT::JString(s) },
+        Json::Arr(items) => {
+            let xs: Vec<Json> = items;
+            ca_json_of_message_arr(&xs)
+        },
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            ca_json_of_message_obj(&fs)
+        }
+    };
+}
+
+struct CaIntOpt {
+    has: bool,
+    value: i64,
+}
+
+// OCaml int_of_string_opt: optional sign, 0x/0o/0b prefixes,
+// underscores between digits (also right after prefix/sign per
+// OCaml lexer rules for literals read by int_of_string: an
+// underscore may appear between digits and after the prefix),
+// 63-bit range on this platform.
+fn ca_digit_val(c: i64, base: i64) -> i64 {
+    let v: i64 = -1;
+    if c >= 48 && c <= 57 { v = c - 48; }
+    else if c >= 97 && c <= 122 { v = c - 87; }
+    else if c >= 65 && c <= 90 { v = c - 55; };
+    if v >= base { return -1; };
+    return v;
+}
+
+fn ca_int_of_string_opt(s: Str) -> CaIntOpt {
+    let n: u64 = s.len;
+    let i: u64 = 0;
+    let neg: bool = false;
+    if i < n && (str_byte(s, i) == 43 || str_byte(s, i) == 45) {
+        neg = str_byte(s, i) == 45;
+        i = i + 1;
+    };
+    let base: i64 = 10;
+    if i + 1 < n && str_byte(s, i) == 48 {
+        let p: i64 = str_byte(s, i + 1);
+        if p == 120 || p == 88 { base = 16; i = i + 2; }
+        else if p == 111 || p == 79 { base = 8; i = i + 2; }
+        else if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    // accumulate magnitude as u64 with 63-bit bound check
+    let limit: u64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    let acc: u64 = 0;
+    let digits: i64 = 0;
+    let prev_us: bool = true; // underscore allowed at start of digit run (after sign/prefix) once? OCaml: underscores may not lead... handled below
+    let first: bool = true;
+    while i < n {
+        let c: i64 = str_byte(s, i);
+        if c == 95 {
+            // underscore: OCaml int_of_string permits underscores
+            // anywhere within the digit sequence except leading
+            // (before any digit, unless right after 0x prefix it
+            // is also rejected) and trailing.
+            if first { return CaIntOpt { has: false, value: 0 }; };
+            prev_us = true;
+            i = i + 1;
+        } else {
+            let d: i64 = ca_digit_val(c, base);
+            if d < 0 { return CaIntOpt { has: false, value: 0 }; };
+            // acc = acc*base + d, overflow -> None
+            if acc > (limit - (d as u64)) / (base as u64) { return CaIntOpt { has: false, value: 0 }; };
+            acc = acc * (base as u64) + (d as u64);
+            digits = digits + 1;
+            first = false;
+            prev_us = false;
+            i = i + 1;
+        };
+    }
+    if digits == 0 { return CaIntOpt { has: false, value: 0 }; };
+    let v: i64 = acc as i64;
+    if neg { v = 0 - v; };
+    // -2^62 edge: acc=4611686018427387904 as i64 is positive fine
+    return CaIntOpt { has: true, value: v };
+}
+
+fn ca_message_of_json_arr(items: &Vec<JsonT>) -> Json {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(ca_message_of_json(items[i]));
+        i = i + 1;
+    }
+    return Json::Arr(out);
+}
+
+fn ca_message_of_json_obj(fields: &Vec<JsonTField>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: ca_message_of_json(fields[i].value) });
+        i = i + 1;
+    }
+    return Json::Obj(out);
+}
+
+// Json.t -> Message.json (message_of_json)
+fn ca_message_of_json(v: JsonT) -> Json {
+    return match v {
+        JsonT::JNull => { Json::Null },
+        JsonT::JBool(b) => { Json::Bool(b) },
+        JsonT::JNumber(raw) => {
+            let io: CaIntOpt = ca_int_of_string_opt(raw);
+            if io.has { Json::Int(io.value) }
+            else {
+                let p: GnParse = gn_float_of_string(raw);
+                Json::Float(p.bits)
+            }
+        },
+        JsonT::JString(s) => { Json::Text(s) },
+        JsonT::JArray(items) => {
+            let xs: Vec<JsonT> = items;
+            ca_message_of_json_arr(&xs)
+        },
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            ca_message_of_json_obj(&fs)
+        }
+    };
+}
+
+// ---------- constants / pure helpers ----------
+
+fn ca_metadata_key() -> Str { return ca_s("codemodeAgent"); }
+fn ca_output_tool() -> Str { return ca_s("structured_output"); }
+fn ca_default_agent() -> Str { return ca_s("general"); }
+fn ca_llm_attempts() -> i64 { return 3; }
+
+fn ca_reminder_prompt() -> Str {
+    return ca_s("You ended without calling structured_output. Call it now with your result, and do nothing else.");
+}
+
+fn ca_is_limit(type_: Str) -> bool {
+    if ca_contains(type_, ca_s("rate-limit")) { return true; };
+    if ca_contains(type_, ca_s("quota")) { return true; };
+    if type_.len >= 6 && str_equal(str_sub(type_, type_.len - 6, 6), ca_s("-limit")) { return true; };
+    return false;
+}
+
+fn ca_title_of(prompt: Str) -> Str {
+    let line: Str = ca_first_line(ca_trim(prompt));
+    if ca_utf8_length(line) > 60 {
+        return str_cat(ca_utf8_prefix(line, 59), ca_s("…"));
+    };
+    return line;
+}
+
+fn ca_frame(prompt: Str, structured: bool) -> Str {
+    let out: Str = ca_s("You are a subagent started by a Code Mode script. The script reads your response as data as soon as you stop; no person reads it.");
+    out = str_cat(out, ca_s("\n- Do the task below, and only that task."));
+    out = str_cat(out, ca_s("\n- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped."));
+    if structured {
+        out = str_cat(out, ca_s("\n- When you are done, call the `structured_output` tool once with your result. Its input schema is the shape the script needs; your turn ends as soon as it is accepted. Do not put the result in a text reply."));
+    } else {
+        out = str_cat(out, ca_s("\n- End with the result itself as your final message: no greetings, confirmations or summary of what you did. If asked for JSON, reply with only the JSON, with no code fence."));
+    };
+    out = str_cat(out, ca_s("\n\nTask:\n"));
+    out = str_cat(out, prompt);
+    return out;
+}
+
+fn ca_follow_up_structured(message: Str) -> Str {
+    return str_cat(message, ca_s("\n\nWhen you are done, call the `structured_output` tool once with your result. Its input schema is the shape the script needs; your turn ends as soon as it is accepted. Do not put the result in a text reply."));
+}
+
+// ---------- Codemode_exec mirror: check_output ----------
+
+struct CaIssue {
+    path: Str,
+    msg: Str,
+}
+
+struct CaCheckRes {
+    ok: bool,
+    value: Json,
+    issues: Str,
+}
+
+fn ca_type_matches(type_: Str, value: &Json) -> bool {
+    if str_equal(type_, ca_s("string")) {
+        return match value { Json::Text(_) => { true }, _ => { false } };
+    };
+    if str_equal(type_, ca_s("number")) {
+        return match value { Json::Int(_) => { true }, Json::Float(_) => { true }, _ => { false } };
+    };
+    if str_equal(type_, ca_s("integer")) {
+        return match value {
+            Json::Int(_) => { true },
+            Json::Float(bits) => { ca_float_is_integer(bits) },
+            _ => { false }
+        };
+    };
+    if str_equal(type_, ca_s("boolean")) {
+        return match value { Json::Bool(_) => { true }, _ => { false } };
+    };
+    if str_equal(type_, ca_s("null")) {
+        return match value { Json::Null => { true }, _ => { false } };
+    };
+    if str_equal(type_, ca_s("array")) {
+        return match value { Json::Arr(_) => { true }, _ => { false } };
+    };
+    if str_equal(type_, ca_s("object")) {
+        return match value { Json::Obj(_) => { true }, _ => { false } };
+    };
+    return false;
+}
+
+// f = Float.round f (round half away from zero; inf stays inf,
+// nan never equals)
+fn ca_float_is_integer(bits: u64) -> bool {
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 2047 { return frac == 0; };
+    if exp_field >= 1075 { return true; };
+    if exp_field < 1023 { return frac == 0 && exp_field == 0; };
+    let shift: u64 = 1075 - exp_field;
+    let mant: u64 = frac | 4503599627370496;
+    return (mant & ((1 << shift) - 1)) == 0;
+}
+
+fn ca_json_number_value(value: &Json) -> f64 {
+    return match value {
+        Json::Int(n) => { n as f64 },
+        Json::Float(bits) => { f64_from_bits(bits) },
+        _ => { 0.0 }
+    };
+}
+
+fn ca_validate_bound(schema: &Json, number: f64, name: Str, label: Str, cmp_kind: i64, path: Str, issues: &Vec<CaIssue>) {
+    // cmp_kind: 0 lt (minimum), 1 gt (maximum), 2 le (exclusiveMinimum), 3 ge (exclusiveMaximum)
+    let bound: Option<Json> = ca_json_field_of(schema, name);
+    match bound {
+        Some(bv) => {
+            match bv {
+                Json::Int(b) => {
+                    let bf: f64 = b as f64;
+                    let bad: bool = false;
+                    if cmp_kind == 0 && number < bf { bad = true; };
+                    if cmp_kind == 1 && number > bf { bad = true; };
+                    if cmp_kind == 2 && number <= bf { bad = true; };
+                    if cmp_kind == 3 && number >= bf { bad = true; };
+                    if bad { issues.push(CaIssue { path: path, msg: str_cat(str_cat(label, ca_s(" ")), ca_i64(b)) }); };
+                },
+                Json::Float(bits) => {
+                    let bf: f64 = f64_from_bits(bits);
+                    let bad: bool = false;
+                    if cmp_kind == 0 && number < bf { bad = true; };
+                    if cmp_kind == 1 && number > bf { bad = true; };
+                    if cmp_kind == 2 && number <= bf { bad = true; };
+                    if cmp_kind == 3 && number >= bf { bad = true; };
+                    if bad { issues.push(CaIssue { path: path, msg: str_cat(str_cat(label, ca_s(" ")), gn_format_g(bf)) }); };
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+}
+
+fn ca_validate_const_enum(schema: &Json, value: &Json, path: Str, issues: &Vec<CaIssue>) {
+    // const
+    match ca_json_field_of(schema, ca_s("const")) {
+        Some(expected) => {
+            if !ca_json_equal(&expected, value) {
+                issues.push(CaIssue { path: path, msg: str_cat(ca_s("Expected "), ca_json_compact(&expected)) });
+            };
+        },
+        None => {}
+    }
+    // enum
+    match ca_json_field_of(schema, ca_s("enum")) {
+        Some(ev) => {
+            match ev {
+                Json::Arr(values) => {
+                    let found: bool = false;
+                    let i: i64 = 0;
+                    while i < len(values) && !found {
+                        if ca_json_equal(&values[i], value) { found = true; };
+                        i = i + 1;
+                    }
+                    if !found { issues.push(CaIssue { path: path, msg: ca_s("Expected one of the enumerated values") }); };
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+}
+
+fn ca_validate_combinators(schema: &Json, value: &Json, path: Str, issues: &Vec<CaIssue>) {
+    // anyOf
+    match ca_json_field_of(schema, ca_s("anyOf")) {
+        Some(av) => {
+            match av {
+                Json::Arr(items) => {
+                    let any_ok: bool = false;
+                    let i: i64 = 0;
+                    while i < len(items) && !any_ok {
+                        let sub: Vec<CaIssue> = Vec::new();
+                        ca_validate(&items[i], value, path, &sub);
+                        if len(sub) == 0 { any_ok = true; };
+                        i = i + 1;
+                    }
+                    if !any_ok { issues.push(CaIssue { path: path, msg: ca_s("Expected a value matching one of the alternatives") }); };
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    // oneOf
+    match ca_json_field_of(schema, ca_s("oneOf")) {
+        Some(av) => {
+            match av {
+                Json::Arr(items) => {
+                    let matches: i64 = 0;
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        let sub: Vec<CaIssue> = Vec::new();
+                        ca_validate(&items[i], value, path, &sub);
+                        if len(sub) == 0 { matches = matches + 1; };
+                        i = i + 1;
+                    }
+                    if matches != 1 { issues.push(CaIssue { path: path, msg: ca_s("Expected a value matching exactly one alternative") }); };
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    // allOf
+    match ca_json_field_of(schema, ca_s("allOf")) {
+        Some(av) => {
+            match av {
+                Json::Arr(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        ca_validate(&items[i], value, path, issues);
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+}
+
+fn ca_validate_type(schema: &Json, value: &Json, path: Str, issues: &Vec<CaIssue>) {
+    // type
+    match ca_json_field_of(schema, ca_s("type")) {
+        Some(tv) => {
+            match tv {
+                Json::Text(t) => {
+                    if !ca_type_matches(t, value) {
+                        issues.push(CaIssue { path: path, msg: str_cat(ca_s("Expected "), t) });
+                    };
+                },
+                Json::Arr(types) => {
+                    let any_ok: bool = false;
+                    let i: i64 = 0;
+                    while i < len(types) && !any_ok {
+                        match types[i] {
+                            Json::Text(t) => {
+                                if ca_type_matches(t, value) { any_ok = true; };
+                            },
+                            _ => {}
+                        }
+                        i = i + 1;
+                    }
+                    if !any_ok { issues.push(CaIssue { path: path, msg: ca_s("Expected one of the listed types") }); };
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+}
+
+fn ca_validate_value(schema: &Json, value: &Json, path: Str, issues: &Vec<CaIssue>) {
+    // value-shaped checks
+    match value {
+        Json::Obj(fields) => {
+            ca_validate_object(schema, &fields, path, issues);
+        },
+        Json::Arr(items) => {
+            match ca_json_field_of(schema, ca_s("items")) {
+                Some(item_schema) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        let p: Str = str_cat(str_cat(path, ca_s("[")), str_cat(ca_i64(i), ca_s("]")));
+                        ca_validate(&item_schema, &items[i], p, issues);
+                        i = i + 1;
+                    }
+                },
+                None => {}
+            }
+        },
+        Json::Text(text) => {
+            match ca_json_field_of(schema, ca_s("minLength")) {
+                Some(mv) => {
+                    match mv {
+                        Json::Int(min) => {
+                            if (text.len as i64) < min {
+                                issues.push(CaIssue { path: path, msg: str_cat(str_cat(ca_s("Expected at least "), ca_i64(min)), ca_s(" characters")) });
+                            };
+                        },
+                        _ => {}
+                    }
+                },
+                None => {}
+            }
+            match ca_json_field_of(schema, ca_s("maxLength")) {
+                Some(mv) => {
+                    match mv {
+                        Json::Int(max) => {
+                            if (text.len as i64) > max {
+                                issues.push(CaIssue { path: path, msg: str_cat(str_cat(ca_s("Expected at most "), ca_i64(max)), ca_s(" characters")) });
+                            };
+                        },
+                        _ => {}
+                    }
+                },
+                None => {}
+            }
+        },
+        Json::Int(_) => { ca_validate_number(schema, value, path, issues); },
+        Json::Float(_) => { ca_validate_number(schema, value, path, issues); },
+        _ => {}
+    }
+}
+
+fn ca_validate(schema: &Json, value: &Json, path: Str, issues: &Vec<CaIssue>) {
+    ca_validate_const_enum(schema, value, path, issues);
+    ca_validate_combinators(schema, value, path, issues);
+    ca_validate_type(schema, value, path, issues);
+    ca_validate_value(schema, value, path, issues);
+}
+
+fn ca_validate_number(schema: &Json, value: &Json, path: Str, issues: &Vec<CaIssue>) {
+    let number: f64 = ca_json_number_value(value);
+    ca_validate_bound(schema, number, ca_s("minimum"), ca_s("Expected a number greater than or equal to"), 0, path, issues);
+    ca_validate_bound(schema, number, ca_s("maximum"), ca_s("Expected a number less than or equal to"), 1, path, issues);
+    ca_validate_bound(schema, number, ca_s("exclusiveMinimum"), ca_s("Expected a number greater than"), 2, path, issues);
+    ca_validate_bound(schema, number, ca_s("exclusiveMaximum"), ca_s("Expected a number less than"), 3, path, issues);
+}
+
+fn ca_validate_object(schema: &Json, fields: &Vec<JsonField>, path: Str, issues: &Vec<CaIssue>) {
+    let properties: Vec<JsonField> = Vec::new();
+    match ca_json_field_of(schema, ca_s("properties")) {
+        Some(pv) => {
+            match pv {
+                Json::Obj(props) => { properties = props; },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    match ca_json_field_of(schema, ca_s("required")) {
+        Some(rv) => {
+            match rv {
+                Json::Arr(required) => {
+                    let i: i64 = 0;
+                    while i < len(required) {
+                        match required[i] {
+                            Json::Text(name) => {
+                                let present: bool = false;
+                                let j: i64 = 0;
+                                while j < len(fields) && !present {
+                                    if str_equal(fields[j].key, name) { present = true; };
+                                    j = j + 1;
+                                }
+                                if !present {
+                                    issues.push(CaIssue { path: path, msg: str_cat(ca_s("Missing required property "), name) });
+                                };
+                            },
+                            _ => {}
+                        }
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    let i: i64 = 0;
+    while i < len(fields) {
+        let name: Str = fields[i].key;
+        let child_path: Str = name;
+        if path.len > 0 { child_path = str_cat(str_cat(path, ca_s(".")), name); };
+        match ca_json_field(&properties, name) {
+            Some(prop) => { ca_validate(&prop, &fields[i].value, child_path, issues); },
+            None => {
+                match ca_json_field_of(schema, ca_s("additionalProperties")) {
+                    Some(av) => {
+                        match av {
+                            Json::Bool(false) => {
+                                issues.push(CaIssue { path: child_path, msg: str_cat(ca_s("Unexpected property "), name) });
+                            },
+                            Json::Obj(_) => { ca_validate(&av, &fields[i].value, child_path, issues); },
+                            _ => {}
+                        }
+                    },
+                    None => {}
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn ca_render_issues(issues: &Vec<CaIssue>) -> Str {
+    let shown: i64 = len(issues);
+    if shown > 8 { shown = 8; };
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < shown {
+        if i > 0 { out = str_cat(out, ca_s("\n")); };
+        out = str_cat(out, ca_s("- "));
+        if issues[i].path.len == 0 { out = str_cat(out, ca_s("root")); }
+        else { out = str_cat(out, issues[i].path); };
+        out = str_cat(out, ca_s(": "));
+        out = str_cat(out, issues[i].msg);
+        i = i + 1;
+    }
+    if len(issues) > 8 {
+        out = str_cat(out, ca_s("\n- ...and "));
+        out = str_cat(out, ca_i64(len(issues) - 8));
+        out = str_cat(out, ca_s(" more"));
+    };
+    return out;
+}
+
+fn ca_check_output(output: CaOutput, value: Json) -> CaCheckRes {
+    let v: Json = value;
+    match v {
+        Json::Text(text) => {
+            match jsonm_parse(text) {
+                Some(parsed) => { v = ca_message_of_json(parsed); },
+                None => {}
+            }
+        },
+        _ => {}
+    }
+    let issues: Vec<CaIssue> = Vec::new();
+    ca_validate(&output.json, &v, str_empty(), &issues);
+    if len(issues) == 0 {
+        if output.wrapped {
+            match ca_json_field_of(&v, ca_s("value")) {
+                Some(inner) => { return CaCheckRes { ok: true, value: inner, issues: str_empty() }; },
+                None => { return CaCheckRes { ok: true, value: Json::Null, issues: str_empty() }; }
+            }
+        };
+        return CaCheckRes { ok: true, value: v, issues: str_empty() };
+    };
+    return CaCheckRes { ok: false, value: Json::Null, issues: ca_render_issues(&issues) };
+}
+
+// ---------- Codemode_exec mirror: option parsing ----------
+
+struct CaFieldsRes {
+    ok: bool,
+    fields: Vec<JsonField>,
+    err: Str,
+}
+
+struct CaParseRes {
+    ok: bool,
+    prompt: Str,
+    fields: Vec<JsonField>,
+    err: Str,
+}
+
+struct CaOutputRes {
+    ok: bool,
+    has_output: bool,
+    output: CaOutput,
+    err: Str,
+}
+
+struct CaInputRes {
+    ok: bool,
+    input: CaAgentInput,
+    err: Str,
+}
+
+fn ca_str_in(list: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ca_invalid_options(name: Str, valid: &Vec<Str>, detail: Str) -> Str {
+    let out: Str = str_cat(name, ca_s("() options are invalid (valid options: "));
+    out = str_cat(out, ca_join(valid, ca_s(", ")));
+    out = str_cat(out, ca_s("): "));
+    out = str_cat(out, detail);
+    return out;
+}
+
+fn ca_parse_options(name: Str, valid: &Vec<Str>, has_value: bool, value: Json) -> CaFieldsRes {
+    if !has_value { return CaFieldsRes { ok: true, fields: Vec::new(), err: str_empty() }; };
+    return match value {
+        Json::Null => { CaFieldsRes { ok: true, fields: Vec::new(), err: str_empty() } },
+        Json::Obj(fields) => {
+            let i: i64 = 0;
+            let bad: Str = str_empty();
+            let has_bad: bool = false;
+            while i < len(fields) && !has_bad {
+                let key: Str = fields[i].key;
+                if !ca_str_in(valid, key) {
+                    bad = ca_invalid_options(name, valid, str_cat(ca_s("unexpected property "), key));
+                    has_bad = true;
+                } else if str_equal(key, ca_s("retries")) {
+                    match fields[i].value {
+                        Json::Int(n) => {
+                            if n < 0 || n > 3 {
+                                bad = ca_invalid_options(name, valid, ca_s("retries must be an integer between 0 and 3"));
+                                has_bad = true;
+                            };
+                        },
+                        _ => {
+                            bad = ca_invalid_options(name, valid, ca_s("retries must be an integer between 0 and 3"));
+                            has_bad = true;
+                        }
+                    }
+                } else if str_equal(key, ca_s("schema")) {
+                    // any value accepted here
+                } else {
+                    match fields[i].value {
+                        Json::Text(_) => {},
+                        _ => {
+                            bad = ca_invalid_options(name, valid, str_cat(key, ca_s(" must be a string")));
+                            has_bad = true;
+                        }
+                    }
+                };
+                i = i + 1;
+            }
+            if has_bad { return CaFieldsRes { ok: false, fields: Vec::new(), err: bad }; };
+            CaFieldsRes { ok: true, fields: fields, err: str_empty() }
+        },
+        _ => { CaFieldsRes { ok: false, fields: Vec::new(), err: ca_invalid_options(name, valid, ca_s("options must be an object")) } }
+    };
+}
+
+fn ca_option_string(fields: &Vec<JsonField>, name: Str) -> Option<Str> {
+    match ca_json_field(fields, name) {
+        Some(v) => {
+            return match v {
+                Json::Text(s) => { Some(s) },
+                _ => { None }
+            };
+        },
+        None => { return None; }
+    }
+    return None;
+}
+
+fn ca_option_retries(fields: &Vec<JsonField>) -> i64 {
+    match ca_json_field(fields, ca_s("retries")) {
+        Some(v) => {
+            return match v {
+                Json::Int(n) => { n },
+                _ => { 0 }
+            };
+        },
+        None => { return 0; }
+    }
+    return 0;
+}
+
+fn ca_is_object_type(fields: &Vec<JsonField>) -> bool {
+    match ca_json_field(fields, ca_s("type")) {
+        Some(tv) => {
+            return match tv {
+                Json::Text(t) => { str_equal(t, ca_s("object")) },
+                _ => { false }
+            };
+        },
+        None => { return false; }
+    }
+}
+
+fn ca_push_field(fields: &Vec<JsonField>, key: Str, value: Json) {
+    fields.push(JsonField { key: key, value: value });
+}
+
+fn ca_partition_fields(fields: &Vec<JsonField>, lifted: &Vec<JsonField>, rest: &Vec<JsonField>) {
+    let i: i64 = 0;
+    while i < len(fields) {
+        let k: Str = fields[i].key;
+        if str_equal(k, ca_s("$schema")) || str_equal(k, ca_s("$id")) || str_equal(k, ca_s("$defs")) || str_equal(k, ca_s("definitions")) {
+            lifted.push(fields[i]);
+        } else {
+            rest.push(fields[i]);
+        };
+        i = i + 1;
+    }
+}
+
+fn ca_compile_wrapped(fields: &Vec<JsonField>) -> Json {
+    let lifted: Vec<JsonField> = Vec::new();
+    let rest: Vec<JsonField> = Vec::new();
+    ca_partition_fields(fields, &lifted, &rest);
+    let props: Vec<JsonField> = Vec::new();
+    ca_push_field(&props, ca_s("value"), Json::Obj(rest));
+    let req: Vec<Json> = Vec::new();
+    req.push(Json::Text(ca_s("value")));
+    ca_push_field(&lifted, ca_s("type"), Json::Text(ca_s("object")));
+    ca_push_field(&lifted, ca_s("properties"), Json::Obj(props));
+    ca_push_field(&lifted, ca_s("required"), Json::Arr(req));
+    ca_push_field(&lifted, ca_s("additionalProperties"), Json::Bool(false));
+    return Json::Obj(lifted);
+}
+
+fn ca_compile_output(schema: Json) -> CaOutputRes {
+    let ok: bool = false;
+    let out_json: Json = Json::Null;
+    let wrapped: bool = false;
+    match schema {
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            ok = true;
+            if ca_is_object_type(&fs) {
+                out_json = Json::Obj(fs);
+                wrapped = false;
+            } else {
+                out_json = ca_compile_wrapped(&fs);
+                wrapped = true;
+            };
+        },
+        _ => {}
+    }
+    if ok {
+        return CaOutputRes { ok: true, has_output: true, output: CaOutput { json: out_json, wrapped: wrapped }, err: str_empty() };
+    };
+    return CaOutputRes { ok: false, has_output: false, output: ca_dummy_output(), err: ca_s("schema must be a JSON Schema object.") };
+}
+
+fn ca_option_output(name: Str, fields: &Vec<JsonField>) -> CaOutputRes {
+    match ca_json_field(fields, ca_s("schema")) {
+        None => { return CaOutputRes { ok: true, has_output: false, output: ca_dummy_output(), err: str_empty() }; },
+        Some(schema) => {
+            let r: CaOutputRes = ca_compile_output(schema);
+            if !r.ok {
+                return CaOutputRes { ok: false, has_output: false, output: ca_dummy_output(), err: str_cat(str_cat(name, ca_s("(): ")), r.err) };
+            };
+            return r;
+        }
+    }
+    return CaOutputRes { ok: true, has_output: false, output: ca_dummy_output(), err: str_empty() };
+}
+
+fn ca_parse_prompt(name: Str, args: Vec<Json>, valid: &Vec<Str>) -> CaParseRes {
+    if len(args) > 0 {
+        match args[0] {
+            Json::Text(prompt) => {
+                if ca_trim_cm(prompt).len > 0 {
+                    let has_opt: bool = len(args) > 1;
+                    let opt: Json = Json::Null;
+                    if has_opt { opt = args[1]; };
+                    let r: CaFieldsRes = ca_parse_options(name, valid, has_opt, opt);
+                    if !r.ok { return CaParseRes { ok: false, prompt: str_empty(), fields: Vec::new(), err: r.err }; };
+                    return CaParseRes { ok: true, prompt: prompt, fields: r.fields, err: str_empty() };
+                };
+            },
+            _ => {}
+        }
+    };
+    return CaParseRes { ok: false, prompt: str_empty(), fields: Vec::new(), err: str_cat(name, ca_s("(prompt, options?) needs a non-empty prompt string.")) };
+}
+
+fn ca_valid_agent() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ca_s("agent")); v.push(ca_s("model")); v.push(ca_s("label")); v.push(ca_s("schema")); v.push(ca_s("retries"));
+    return v;
+}
+
+fn ca_valid_llm() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ca_s("model")); v.push(ca_s("system")); v.push(ca_s("label")); v.push(ca_s("schema")); v.push(ca_s("retries"));
+    return v;
+}
+
+fn ca_valid_start() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ca_s("agent")); v.push(ca_s("model")); v.push(ca_s("label"));
+    return v;
+}
+
+fn ca_valid_ask() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ca_s("schema")); v.push(ca_s("retries"));
+    return v;
+}
+
+fn ca_dummy_input() -> CaAgentInput {
+    return CaAgentInput { prompt: str_empty(), agent: None, model: None, label: None, has_output: false, output: ca_dummy_output(), retries: 0 };
+}
+
+fn ca_build_agent_input(p: &CaParseRes, o: &CaOutputRes) -> CaAgentInput {
+    return CaAgentInput {
+        prompt: p.prompt,
+        agent: ca_option_string(&p.fields, ca_s("agent")),
+        model: ca_option_string(&p.fields, ca_s("model")),
+        label: ca_option_string(&p.fields, ca_s("label")),
+        has_output: o.has_output,
+        output: ca_clone_output(&o.output),
+        retries: ca_option_retries(&p.fields),
+    };
+}
+
+fn ca_agent_input_of_args(args: Vec<Json>) -> CaInputRes {
+    let valid: Vec<Str> = ca_valid_agent();
+    let p: CaParseRes = ca_parse_prompt(ca_s("agent"), args, &valid);
+    let ok: bool = false;
+    let input: CaAgentInput = ca_dummy_input();
+    let err: Str = str_empty();
+    if !p.ok {
+        err = p.err;
+    } else {
+        let o: CaOutputRes = ca_option_output(ca_s("agent"), &p.fields);
+        if !o.ok {
+            err = o.err;
+        } else {
+            ok = true;
+            input = ca_build_agent_input(&p, &o);
+        };
+    };
+    return CaInputRes { ok: ok, input: input, err: err };
+}
+
+// ---------- Codemode_exec mirror: notice / jobs ----------
+
+fn ca_notice_id(run_id: Str) -> Str {
+    let stripped: Str = run_id;
+    if ca_starts_with(run_id, ca_s("cmr_")) {
+        stripped = str_sub(run_id, 4, run_id.len - 4);
+    } else if ca_starts_with(run_id, ca_s("cm_")) {
+        stripped = str_sub(run_id, 3, run_id.len - 3);
+    };
+    return str_cat(ca_s("msg_"), stripped);
+}
+
+struct CaNotice {
+    description: Str,
+    text: Str,
+    metadata: Json,
+}
+
+fn ca_notice(id: Str, status: Str, has_output: bool, output: Str, has_error: bool, error: Str) -> CaNotice {
+    let state: Str = status;
+    if str_equal(status, ca_s("running")) { state = ca_s("cancelled"); };
+    let body: Str = state;
+    if str_equal(status, ca_s("running")) { body = ca_s("Interrupted by server restart."); }
+    else if has_output { body = output; }
+    else if has_error { body = error; };
+    let text: Str = ca_s("<background-result kind=\"codemode\" id=\"");
+    text = str_cat(text, id);
+    text = str_cat(text, ca_s("\" state=\""));
+    text = str_cat(text, state);
+    text = str_cat(text, ca_s("\">\n"));
+    text = str_cat(text, body);
+    text = str_cat(text, ca_s("\n</background-result>"));
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: ca_s("source"), value: Json::Text(ca_s("codemode")) });
+    fields.push(JsonField { key: ca_s("jobID"), value: Json::Text(id) });
+    fields.push(JsonField { key: ca_s("state"), value: Json::Text(state) });
+    return CaNotice { description: ca_s("Script"), text: text, metadata: Json::Obj(fields) };
+}
+
+fn ca_running_jobs(env: &CaEnv, session_id: Str) -> Vec<CaJobInfo> {
+    let out: Vec<CaJobInfo> = Vec::new();
+    let i: i64 = 0;
+    while i < len(env.core.jobs) {
+        if str_equal(env.core.jobs[i].session_id, session_id) { out.push(env.core.jobs[i]); };
+        i = i + 1;
+    }
+    // insertion sort by started_at (float compare, stable)
+    let a: i64 = 1;
+    while a < len(out) {
+        let tmp: CaJobInfo = out[a];
+        let b: i64 = a - 1;
+        while b >= 0 && f64_from_bits(out[b].started_bits) > f64_from_bits(tmp.started_bits) {
+            out[b + 1] = out[b];
+            b = b - 1;
+        }
+        out[b + 1] = tmp;
+        a = a + 1;
+    }
+    return out;
+}
+
+// ---------- store / session operations ----------
+
+fn ca_store_get_idx(env: &CaEnv, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(env.core.store.sessions) {
+        if str_equal(env.core.store.sessions[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+struct CaStoreRes {
+    ok: bool,
+    idx: i64,
+    err_id: Str,
+}
+
+fn ca_new_session(id: Str, has_parent: bool, parent_id: Str, has_agent: bool, agent: Str, has_model: bool, model: CaMRef, has_title: bool, title: Str, has_metadata: bool, has_permissions: bool) -> CaSession {
+    return CaSession {
+        id: id,
+        has_parent: has_parent, parent_id: parent_id,
+        has_agent: has_agent, agent: agent,
+        has_model: has_model, model: model,
+        has_title: has_title, title: title,
+        has_metadata: has_metadata,
+        has_permissions: has_permissions,
+        has_archived: false,
+    };
+}
+
+fn ca_push_session(env: &CaEnv, sess: CaSession) {
+    env.core.store.sessions.push(sess);
+}
+
+fn ca_push_meta(env: &CaEnv, metadata: Vec<JsonTField>, permissions: JsonT) {
+    env.core.store.meta.push(CaSessionMeta { metadata: metadata, permissions: permissions });
+}
+
+fn ca_push_msgs(env: &CaEnv) {
+    env.core.store.msgs.push(CaSessionMsgs { messages: Vec::new() });
+}
+
+fn ca_store_create(env: &CaEnv, has_parent: bool, parent_id: Str, has_agent: bool, agent: Str, has_model: bool, model: CaMRef, has_title: bool, title: Str) -> CaStoreRes {
+    let id: Str = str_cat(ca_s("ses_"), ca_i64(env.core.store.next_id));
+    env.core.store.next_id = env.core.store.next_id + 1;
+    let parent_idx: i64 = -1;
+    if has_parent {
+        parent_idx = ca_store_get_idx(env, parent_id);
+        if parent_idx < 0 { return CaStoreRes { ok: false, idx: -1, err_id: parent_id }; };
+    };
+    let has_metadata: bool = false;
+    let metadata: Vec<JsonTField> = Vec::new();
+    let has_permissions: bool = false;
+    let permissions: JsonT = JsonT::JNull;
+    if parent_idx >= 0 {
+        has_metadata = env.core.store.sessions[parent_idx].has_metadata;
+        metadata = env.core.store.meta[parent_idx].metadata;
+        has_permissions = env.core.store.sessions[parent_idx].has_permissions;
+        permissions = env.core.store.meta[parent_idx].permissions;
+    };
+    ca_push_session(env, ca_new_session(id, has_parent, parent_id, has_agent, agent, has_model, model, has_title, title, has_metadata, has_permissions));
+    ca_push_meta(env, metadata, permissions);
+    ca_push_msgs(env);
+    return CaStoreRes { ok: true, idx: len(env.core.store.sessions) - 1, err_id: str_empty() };
+}
+
+fn ca_add_message(env: &CaEnv, idx: i64, msg: CaMessage) {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(env.core.store.msgs[idx].messages) && found < 0 {
+        if str_equal(env.core.store.msgs[idx].messages[i].id, msg.id) { found = i; };
+        i = i + 1;
+    }
+    if found >= 0 {
+        env.core.store.msgs[idx].messages[found] = msg;
+    } else {
+        env.core.store.msgs[idx].messages.push(msg);
+    };
+}
+
+fn ca_text_of(msg: &CaMessage) -> Str {
+    if msg.kind == 0 || msg.kind == 2 || msg.kind == 3 || msg.kind == 4 { return msg.text; };
+    if msg.kind == 1 {
+        let out: Str = str_empty();
+        let i: i64 = 0;
+        while i < len(msg.content) {
+            if msg.content[i].kind == 0 { out = str_cat(out, msg.content[i].text); };
+            i = i + 1;
+        }
+        return out;
+    };
+    return str_empty();
+}
+
+fn ca_user_msg(env: &CaEnv, text: Str) -> CaMessage {
+    let id: Str = str_cat(ca_s("msg_u"), ca_i64(env.core.msg_counter));
+    env.core.msg_counter = env.core.msg_counter + 1;
+    return ca_msg_base(0, id, text);
+}
+
+fn ca_persist(env: &CaEnv, idx: i64) {
+    env.logs.persist_log.push(env.core.store.sessions[idx].id);
+}
+
+fn ca_is_stopping(env: &CaEnv, id: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(env.globals.stopping) {
+        if str_equal(env.globals.stopping[i].id, id) { return env.globals.stopping[i].count > 0; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ca_mark_stopping(env: &CaEnv, id: Str) {
+    let i: i64 = 0;
+    while i < len(env.globals.stopping) {
+        if str_equal(env.globals.stopping[i].id, id) {
+            env.globals.stopping[i].count = env.globals.stopping[i].count + 1;
+            return;
+        };
+        i = i + 1;
+    }
+    env.globals.stopping.push(CaStopEntry { id: id, count: 1 });
+}
+
+fn ca_unmark_stopping(env: &CaEnv, id: Str) {
+    let i: i64 = 0;
+    while i < len(env.globals.stopping) {
+        if str_equal(env.globals.stopping[i].id, id) {
+            if env.globals.stopping[i].count > 1 {
+                env.globals.stopping[i].count = env.globals.stopping[i].count - 1;
+            } else {
+                let out: Vec<CaStopEntry> = Vec::new();
+                let j: i64 = 0;
+                while j < len(env.globals.stopping) {
+                    if j != i { out.push(env.globals.stopping[j]); };
+                    j = j + 1;
+                }
+                env.globals.stopping = out;
+            };
+            return;
+        };
+        i = i + 1;
+    }
+}
+
+fn ca_stop(env: &CaEnv, id: Str) {
+    let flag: Str = ca_s("0");
+    if ca_is_stopping(env, id) { flag = ca_s("1"); };
+    env.logs.stop_log.push(str_cat(str_cat(id, ca_s("@")), flag));
+}
+
+fn ca_stop_marked(env: &CaEnv, id: Str) {
+    ca_mark_stopping(env, id);
+    ca_stop(env, id);
+    ca_unmark_stopping(env, id);
+}
+
+fn ca_repl_forget(env: &CaEnv, id: Str) {
+    env.logs.repl_log.push(id);
+}
+
+fn ca_is_open_worker(env: &CaEnv, id: Str) -> bool {
+    return ca_str_in(&env.globals.open_workers, id);
+}
+
+// ---------- marker ----------
+
+fn ca_push_jt_field(fields: &Vec<JsonTField>, key: Str, value: JsonT) {
+    fields.push(JsonTField { key: key, value: value });
+}
+
+fn ca_marker_json(child_id: Str, kind: Str, has_output: bool, output: CaOutput, closed: bool) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    ca_push_jt_field(&fields, ca_s("childID"), JsonT::JString(child_id));
+    ca_push_jt_field(&fields, ca_s("structured"), JsonT::JBool(has_output));
+    ca_push_jt_field(&fields, ca_s("kind"), JsonT::JString(kind));
+    if has_output {
+        ca_push_jt_field(&fields, ca_s("schema"), ca_json_of_message(output.json));
+        ca_push_jt_field(&fields, ca_s("wrapped"), JsonT::JBool(output.wrapped));
+    };
+    if closed {
+        ca_push_jt_field(&fields, ca_s("closed"), JsonT::JBool(true));
+    };
+    return JsonT::JObject(fields);
+}
+
+fn ca_set_marker(env: &CaEnv, idx: i64, kind: Str, has_output: bool, output: CaOutput, closed: bool) {
+    let rest: Vec<JsonTField> = Vec::new();
+    if env.core.store.sessions[idx].has_metadata {
+        let i: i64 = 0;
+        while i < len(env.core.store.meta[idx].metadata) {
+            if !str_equal(env.core.store.meta[idx].metadata[i].key, ca_metadata_key()) {
+                rest.push(env.core.store.meta[idx].metadata[i]);
+            };
+            i = i + 1;
+        }
+    };
+    ca_push_jt_field(&rest, ca_metadata_key(), ca_marker_json(env.core.store.sessions[idx].id, kind, has_output, output, closed));
+    env.core.store.meta[idx].metadata = rest;
+    env.core.store.sessions[idx].has_metadata = true;
+    ca_persist(env, idx);
+}
+
+struct CaMarker {
+    has: bool,
+    fields: Vec<JsonTField>,
+}
+
+fn ca_marker_of(session: &CaSession, meta: &CaSessionMeta) -> CaMarker {
+    let none: CaMarker = CaMarker { has: false, fields: Vec::new() };
+    if !session.has_metadata { return none; };
+    match ca_jt_field(&meta.metadata, ca_metadata_key()) {
+        Some(mv) => {
+            return match mv {
+                JsonT::JObject(fields) => {
+                    let child_ok: bool = false;
+                    match ca_jt_field(&fields, ca_s("childID")) {
+                        Some(cv) => { if ca_jt_is_string(&cv, session.id) { child_ok = true; }; },
+                        None => {}
+                    }
+                    let structured_ok: bool = false;
+                    match ca_jt_field(&fields, ca_s("structured")) {
+                        Some(sv) => {
+                            match sv {
+                                JsonT::JBool(_) => { structured_ok = true; },
+                                _ => {}
+                            }
+                        },
+                        None => {}
+                    }
+                    if child_ok && structured_ok { CaMarker { has: true, fields: fields } }
+                    else { none }
+                },
+                _ => { none }
+            };
+        },
+        None => { return none; }
+    }
+    return none;
+}
+
+fn ca_expected_output(session: &CaSession, meta: &CaSessionMeta) -> CaOptOutput {
+    let none: CaOptOutput = CaOptOutput { has: false, output: ca_dummy_output() };
+    let m: CaMarker = ca_marker_of(session, meta);
+    if !m.has { return none; };
+    let structured_true: bool = false;
+    match ca_jt_field(&m.fields, ca_s("structured")) {
+        Some(sv) => { if ca_jt_is_bool(&sv, true) { structured_true = true; }; },
+        None => {}
+    }
+    let closed_true: bool = false;
+    match ca_jt_field(&m.fields, ca_s("closed")) {
+        Some(cv) => { if ca_jt_is_bool(&cv, true) { closed_true = true; }; },
+        None => {}
+    }
+    if !structured_true || closed_true { return none; };
+    match ca_jt_field(&m.fields, ca_s("schema")) {
+        Some(schema) => {
+            let wrapped: bool = false;
+            match ca_jt_field(&m.fields, ca_s("wrapped")) {
+                Some(wv) => { if ca_jt_is_bool(&wv, true) { wrapped = true; }; },
+                None => {}
+            }
+            return CaOptOutput { has: true, output: CaOutput { json: ca_message_of_json(schema), wrapped: wrapped } };
+        },
+        None => { return none; }
+    }
+    return none;
+}
+
+struct CaResStr {
+    ok: bool,
+    value: Str,
+    err: Str,
+}
+
+fn ca_structured_output_handler(session: &CaSession, meta: &CaSessionMeta, input: Json) -> CaResStr {
+    let expected: CaOptOutput = ca_expected_output(session, meta);
+    if !expected.has {
+        return CaResStr { ok: false, value: str_empty(), err: ca_s("structured_output only works in an agent started by a Code Mode script with a schema.") };
+    };
+    let chk: CaCheckRes = ca_check_output(expected.output, input);
+    if chk.ok {
+        return CaResStr { ok: true, value: ca_s("Result recorded and returned to the script."), err: str_empty() };
+    };
+    let msg: Str = str_cat(ca_s("The result does not match the required schema:\n"), chk.issues);
+    msg = str_cat(msg, ca_s("\n\nCall structured_output again with a corrected result."));
+    return CaResStr { ok: false, value: str_empty(), err: msg };
+}
+
+fn ca_is_worker_session(session: &CaSession, meta: &CaSessionMeta) -> bool {
+    if !session.has_parent { return false; };
+    let m: CaMarker = ca_marker_of(session, meta);
+    if !m.has { return false; };
+    match ca_jt_field(&m.fields, ca_s("kind")) {
+        Some(kv) => { return !ca_jt_is_string(&kv, ca_s("agent")); },
+        None => { return true; }
+    }
+    return false;
+}
+
+fn ca_is_closed_worker(session: &CaSession, meta: &CaSessionMeta) -> bool {
+    let m: CaMarker = ca_marker_of(session, meta);
+    if !m.has { return false; };
+    match ca_jt_field(&m.fields, ca_s("closed")) {
+        Some(cv) => { return ca_jt_is_bool(&cv, true); },
+        None => { return false; }
+    }
+    return false;
+}
+
+fn ca_require_open(env: &CaEnv, idx: i64) -> bool {
+    if ca_is_closed_worker(&env.core.store.sessions[idx], &env.core.store.meta[idx]) { return false; };
+    if ca_is_stopping(env, env.core.store.sessions[idx].id) { return false; };
+    return true;
+}
+
+// ---------- scripted env callbacks ----------
+
+fn ca_authorize(env: &CaEnv, id: Str) -> bool {
+    env.logs.authorize_log.push(id);
+    return !ca_str_in(&env.core.deny, id);
+}
+
+fn ca_run_turn(env: &CaEnv, idx: i64) -> CaResUnit {
+    env.logs.run_log.push(env.core.store.sessions[idx].id);
+    if env.scripts.run_pos < len(env.scripts.run_script) {
+        let pos: i64 = env.scripts.run_pos;
+        env.scripts.run_pos = env.scripts.run_pos + 1;
+        let i: i64 = 0;
+        while i < len(env.scripts.run_script[pos].msgs) {
+            ca_add_message(env, idx, env.scripts.run_script[pos].msgs[i]);
+            i = i + 1;
+        }
+        if env.scripts.run_script[pos].ok {
+            return CaResUnit { ok: true, err: ca_call_error(str_empty()) };
+        };
+        return CaResUnit { ok: false, err: ca_call_error_limit(env.scripts.run_script[pos].err_msg, env.scripts.run_script[pos].err_limit) };
+    };
+    return CaResUnit { ok: true, err: ca_call_error(str_empty()) };
+}
+
+fn ca_generate(env: &CaEnv, has_model: bool, model: CaMRef, has_system: bool, system: Str, prompt: Str, has_output: bool, output: CaOutput) -> CaResJson {
+    env.scripts.gen_log.push(CaGenCall { has_model: has_model, model: model, has_system: has_system, system: system, prompt: prompt, has_output: has_output, output: output });
+    if env.scripts.gen_pos < len(env.scripts.gen_script) {
+        let pos: i64 = env.scripts.gen_pos;
+        env.scripts.gen_pos = env.scripts.gen_pos + 1;
+        if env.scripts.gen_script[pos].ok {
+            return ca_ok_json(env.scripts.gen_script[pos].value);
+        };
+        return ca_err_json(ca_call_error_limit(env.scripts.gen_script[pos].err_msg, env.scripts.gen_script[pos].err_limit));
+    };
+    return ca_fail(ca_s("generate script exhausted"));
+}
+
+// ---------- prepare / create_child ----------
+
+struct CaDepth {
+    has: bool,
+    limit: i64,
+}
+
+fn ca_depth_reached(env: &CaEnv, parent_idx: i64) -> CaDepth {
+    let depth: i64 = 0;
+    let cur: i64 = parent_idx;
+    while true {
+        if depth >= env.core.depth_limit { return CaDepth { has: true, limit: env.core.depth_limit }; };
+        if !env.core.store.sessions[cur].has_parent { return CaDepth { has: false, limit: 0 }; };
+        let next: i64 = ca_store_get_idx(env, env.core.store.sessions[cur].parent_id);
+        if next < 0 { return CaDepth { has: false, limit: 0 }; };
+        cur = next;
+        depth = depth + 1;
+    }
+    return CaDepth { has: false, limit: 0 };
+}
+
+fn ca_model_ref_of_agent(r: ModelRef) -> CaMRef {
+    return CaMRef { id: r.model_id, provider: r.provider_id, variant: r.variant };
+}
+
+fn ca_inherited_model(env: &CaEnv, parent_idx: i64) -> CaOptMRef {
+    if !env.core.store.sessions[parent_idx].has_model {
+        return CaOptMRef { has: false, model: ca_dummy_model() };
+    };
+    let m: CaMRef = env.core.store.sessions[parent_idx].model;
+    let strip: bool = false;
+    if str_equal(m.provider, ca_s("openai")) {
+        match m.variant {
+            Some(v) => { if str_equal(v, ca_s("persistent")) { strip = true; }; },
+            None => {}
+        }
+    };
+    if strip {
+        return CaOptMRef { has: true, model: CaMRef { id: m.id, provider: m.provider, variant: None } };
+    };
+    return CaOptMRef { has: true, model: m };
+}
+
+struct CaPrepareRes {
+    ok: bool,
+    parent_idx: i64,
+    info_idx: i64,
+    has_model: bool,
+    model: CaMRef,
+    err: CaCallError,
+}
+
+fn ca_prepare_fail(message: Str) -> CaPrepareRes {
+    return CaPrepareRes { ok: false, parent_idx: -1, info_idx: -1, has_model: false, model: ca_dummy_model(), err: ca_call_error(message) };
+}
+
+fn ca_prepare(env: &CaEnv, agent: Option<Str>, model: Option<Str>) -> CaPrepareRes {
+    let parent_idx: i64 = ca_store_get_idx(env, env.core.parent_id);
+    if parent_idx < 0 {
+        return ca_prepare_fail(str_cat(ca_s("Session not found: "), env.core.parent_id));
+    };
+    let depth: CaDepth = ca_depth_reached(env, parent_idx);
+    if depth.has {
+        let msg: Str = str_cat(ca_s("agent() cannot start agents this deep (limit "), ca_i64(depth.limit));
+        msg = str_cat(msg, ca_s("). Increase \"experimental.subagent_depth\" to allow nested agents."));
+        return ca_prepare_fail(msg);
+    };
+    let agent_id: Str = ca_default_agent();
+    match agent {
+        Some(a) => { agent_id = a; },
+        None => {}
+    }
+    let info_idx: i64 = -1;
+    let i: i64 = 0;
+    while i < len(env.core.agents) && info_idx < 0 {
+        if str_equal(env.core.agents[i].id, agent_id) { info_idx = i; };
+        i = i + 1;
+    }
+    if info_idx < 0 {
+        return ca_prepare_fail(str_cat(ca_s("Unknown agent: "), agent_id));
+    };
+    if env.core.agents[info_idx].mode == 1 {
+        return ca_prepare_fail(str_cat(str_cat(ca_s("Agent "), env.core.agents[info_idx].id), ca_s(" cannot run as a subagent")));
+    };
+    if !ca_authorize(env, env.core.agents[info_idx].id) {
+        return ca_prepare_fail(str_cat(ca_s("Subagent denied: "), env.core.agents[info_idx].id));
+    };
+    let has_model: bool = false;
+    let resolved: CaMRef = ca_dummy_model();
+    match model {
+        Some(mstr) => {
+            let r: Result<ModelRef, Str> = model_ref_parse(mstr);
+            if r.is_ok() {
+                resolved = ca_model_ref_of_agent(r.unwrap());
+                has_model = true;
+            } else {
+                match r {
+                    Err(msg) => { return ca_prepare_fail(msg); },
+                    Ok(_) => {}
+                }
+            };
+        },
+        None => {
+            if env.core.agents[info_idx].has_model {
+                resolved = ca_model_ref_of_agent(env.core.agents[info_idx].model);
+                has_model = true;
+            } else {
+                let inh: CaOptMRef = ca_inherited_model(env, parent_idx);
+                has_model = inh.has;
+                resolved = inh.model;
+            };
+        }
+    }
+    return CaPrepareRes { ok: true, parent_idx: parent_idx, info_idx: info_idx, has_model: has_model, model: resolved, err: ca_call_error(str_empty()) };
+}
+
+struct CaChildRes {
+    ok: bool,
+    idx: i64,
+    err: CaCallError,
+}
+
+fn ca_create_child(env: &CaEnv, parent_idx: i64, info_idx: i64, has_model: bool, model: CaMRef, title: Str, kind: Str, has_output: bool, output: CaOutput) -> CaChildRes {
+    let parent_id: Str = env.core.store.sessions[parent_idx].id;
+    let r: CaStoreRes = ca_store_create(env, true, parent_id, true, env.core.agents[info_idx].id, has_model, model, true, title);
+    if !r.ok {
+        return CaChildRes { ok: false, idx: -1, err: ca_call_error(str_cat(ca_s("Parent session not found: "), parent_id)) };
+    };
+    env.core.store.meta[r.idx].metadata = env.core.store.meta[parent_idx].metadata;
+    env.core.store.sessions[r.idx].has_metadata = env.core.store.sessions[parent_idx].has_metadata;
+    env.core.store.meta[r.idx].permissions = env.core.store.meta[parent_idx].permissions;
+    env.core.store.sessions[r.idx].has_permissions = env.core.store.sessions[parent_idx].has_permissions;
+    ca_set_marker(env, r.idx, kind, has_output, output, false);
+    ca_persist(env, r.idx);
+    return CaChildRes { ok: true, idx: r.idx, err: ca_call_error(str_empty()) };
+}
+
+// ---------- history reads ----------
+
+fn ca_last_assistant(env: &CaEnv, idx: i64) -> i64 {
+    let i: i64 = len(env.core.store.msgs[idx].messages) - 1;
+    while i >= 0 {
+        if env.core.store.msgs[idx].messages[i].kind == 1 { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn ca_assistant_error(env: &CaEnv, idx: i64) -> CaOptErr {
+    let la: i64 = ca_last_assistant(env, idx);
+    if la < 0 { return CaOptErr { has: false, err: ca_call_error(str_empty()) }; };
+    if !env.core.store.msgs[idx].messages[la].has_error {
+        return CaOptErr { has: false, err: ca_call_error(str_empty()) };
+    };
+    let msg: Str = str_cat(env.core.store.msgs[idx].messages[la].err_msg, ca_s(" (session "));
+    msg = str_cat(msg, env.core.store.sessions[idx].id);
+    msg = str_cat(msg, ca_s(")"));
+    return CaOptErr { has: true, err: ca_call_error_limit(msg, ca_is_limit(env.core.store.msgs[idx].messages[la].err_type)) };
+}
+
+fn ca_recorded_output(env: &CaEnv, idx: i64, output: CaOutput) -> CaOptJson {
+    let mi: i64 = len(env.core.store.msgs[idx].messages) - 1;
+    while mi >= 0 {
+        if env.core.store.msgs[idx].messages[mi].kind == 1 {
+            let ci: i64 = len(env.core.store.msgs[idx].messages[mi].content) - 1;
+            while ci >= 0 {
+                let c: CaContent = env.core.store.msgs[idx].messages[mi].content[ci];
+                if c.kind == 3 && str_equal(c.tool_name, ca_output_tool()) && c.tool_state == 2 {
+                    let chk: CaCheckRes = ca_check_output(ca_clone_output(&output), Json::Obj(c.tool_input));
+                    if chk.ok { return CaOptJson { has: true, value: chk.value }; };
+                };
+                ci = ci - 1;
+            }
+        };
+        mi = mi - 1;
+    }
+    return CaOptJson { has: false, value: Json::Null };
+}
+
+fn ca_schema_miss(env: &CaEnv, idx: i64) -> CaCallError {
+    let msg: Str = str_cat(ca_s("The agent finished without returning a result that matches the schema (session "), env.core.store.sessions[idx].id);
+    msg = str_cat(msg, ca_s(")."));
+    return ca_call_error(msg);
+}
+
+fn ca_drain(env: &CaEnv, idx: i64, text: Str, has_output: bool, output: CaOutput) -> CaResJson {
+    ca_add_message(env, idx, ca_user_msg(env, text));
+    ca_persist(env, idx);
+    let rt: CaResUnit = ca_run_turn(env, idx);
+    if !rt.ok { return ca_err_json(rt.err); };
+    ca_persist(env, idx);
+    let ae: CaOptErr = ca_assistant_error(env, idx);
+    if ae.has { return ca_err_json(ae.err); };
+    if !has_output {
+        let la: i64 = ca_last_assistant(env, idx);
+        let t: Str = str_empty();
+        if la >= 0 { t = ca_text_of(&env.core.store.msgs[idx].messages[la]); };
+        return ca_ok_json(Json::Text(t));
+    };
+    let rec: CaOptJson = ca_recorded_output(env, idx, ca_clone_output(&output));
+    if rec.has { return ca_ok_json(rec.value); };
+    return ca_drain_retry(env, idx, output);
+}
+
+fn ca_drain_retry(env: &CaEnv, idx: i64, output: CaOutput) -> CaResJson {
+    ca_add_message(env, idx, ca_user_msg(env, ca_reminder_prompt()));
+    let rt2: CaResUnit = ca_run_turn(env, idx);
+    if !rt2.ok { return ca_err_json(rt2.err); };
+    ca_persist(env, idx);
+    let ae2: CaOptErr = ca_assistant_error(env, idx);
+    if ae2.has { return ca_err_json(ae2.err); };
+    let rec2: CaOptJson = ca_recorded_output(env, idx, output);
+    if rec2.has { return ca_ok_json(rec2.value); };
+    return ca_err_json(ca_schema_miss(env, idx));
+}
+
+fn ca_close_child(env: &CaEnv, idx: i64, kind: Str) {
+    let id: Str = env.core.store.sessions[idx].id;
+    ca_repl_forget(env, id);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(env.globals.open_workers) {
+        if !str_equal(env.globals.open_workers[i], id) { out.push(env.globals.open_workers[i]); };
+        i = i + 1;
+    }
+    env.globals.open_workers = out;
+    ca_set_marker(env, idx, kind, false, ca_dummy_output(), true);
+    ca_stop_marked(env, id);
+}
+
+// ---------- agent() ----------
+
+fn ca_agent_children_find(env: &CaEnv, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(env.globals.agent_children) {
+        if str_equal(env.globals.agent_children[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ca_agent_turn(env: &CaEnv, input: CaAgentInput) -> CaResJson {
+    let prep: CaPrepareRes = ca_prepare(env, input.agent, input.model);
+    if !prep.ok { return ca_err_json(prep.err); };
+    let label: Str = str_empty();
+    match input.label {
+        Some(l) => { label = l; },
+        None => {}
+    }
+    let key: Str = str_cat(str_cat(str_cat(str_cat(env.core.parent_id, ca_s("\n")), label), ca_s("\n")), input.prompt);
+    let child_idx: i64 = -1;
+    let ei: i64 = ca_agent_children_find(env, key);
+    if ei >= 0 {
+        let ci: i64 = ca_store_get_idx(env, env.globals.agent_children[ei].child_id);
+        if ci >= 0 && !ca_is_closed_worker(&env.core.store.sessions[ci], &env.core.store.meta[ci]) { child_idx = ci; };
+    };
+    if child_idx < 0 {
+        let title: Str = label;
+        match input.label {
+            Some(_) => {},
+            None => { title = ca_title_of(input.prompt); }
+        }
+        let cr: CaChildRes = ca_create_child(env, prep.parent_idx, prep.info_idx, prep.has_model, prep.model, title, ca_s("agent"), input.has_output, ca_clone_output(&input.output));
+        if !cr.ok { return ca_err_json(cr.err); };
+        child_idx = cr.idx;
+    };
+    let child_id: Str = env.core.store.sessions[child_idx].id;
+    let ei2: i64 = ca_agent_children_find(env, key);
+    if ei2 >= 0 { env.globals.agent_children[ei2].child_id = child_id; }
+    else { env.globals.agent_children.push(CaChildEntry { key: key, child_id: child_id }); };
+    let result: CaResJson = ca_drain(env, child_idx, ca_frame(input.prompt, input.has_output), input.has_output, input.output);
+    if result.ok || result.err.limit {
+        let ei3: i64 = ca_agent_children_find(env, key);
+        if ei3 >= 0 {
+            let out: Vec<CaChildEntry> = Vec::new();
+            let i: i64 = 0;
+            while i < len(env.globals.agent_children) {
+                if i != ei3 { out.push(env.globals.agent_children[i]); };
+                i = i + 1;
+            }
+            env.globals.agent_children = out;
+        };
+        ca_close_child(env, child_idx, ca_s("agent"));
+    };
+    return result;
+}
+
+// ---------- agent.start() worker ----------
+
+struct CaWorker {
+    child_idx: i64,
+    child_id: Str,
+    closed: bool,
+    first: bool,
+}
+
+struct CaStartRes {
+    ok: bool,
+    id: Str,
+    worker: CaWorker,
+    err: CaCallError,
+}
+
+fn ca_dummy_worker() -> CaWorker {
+    return CaWorker { child_idx: -1, child_id: str_empty(), closed: true, first: false };
+}
+
+fn ca_start_worker(env: &CaEnv, input: CaStartInput) -> CaStartRes {
+    let prep: CaPrepareRes = ca_prepare(env, input.agent, input.model);
+    if !prep.ok { return CaStartRes { ok: false, id: str_empty(), worker: ca_dummy_worker(), err: prep.err }; };
+    let title: Str = env.core.agents[prep.info_idx].id;
+    match input.label {
+        Some(l) => { title = l; },
+        None => {}
+    }
+    let cr: CaChildRes = ca_create_child(env, prep.parent_idx, prep.info_idx, prep.has_model, prep.model, title, ca_s("worker"), false, ca_dummy_output());
+    if !cr.ok { return CaStartRes { ok: false, id: str_empty(), worker: ca_dummy_worker(), err: cr.err }; };
+    let id: Str = env.core.store.sessions[cr.idx].id;
+    if !ca_is_open_worker(env, id) { env.globals.open_workers.push(id); };
+    return CaStartRes { ok: true, id: id, worker: CaWorker { child_idx: cr.idx, child_id: id, closed: false, first: true }, err: ca_call_error(str_empty()) };
+}
+
+fn ca_worker_ask(env: &CaEnv, worker: &CaWorker, ask: CaAskInput) -> CaResJson {
+    if worker.closed {
+        return ca_fail(str_cat(str_cat(ca_s("Worker "), worker.child_id), ca_s(" is closed.")));
+    };
+    let text: Str = ask.message;
+    if worker.first {
+        text = ca_frame(ask.message, ask.has_output);
+    } else if ask.has_output {
+        text = ca_follow_up_structured(ask.message);
+    };
+    worker.first = false;
+    if ask.has_output {
+        ca_set_marker(env, worker.child_idx, ca_s("worker"), true, ca_clone_output(&ask.output), false);
+    };
+    let result: CaResJson = ca_drain(env, worker.child_idx, text, ask.has_output, ask.output);
+    if ask.has_output && !worker.closed {
+        ca_set_marker(env, worker.child_idx, ca_s("worker"), false, ca_dummy_output(), false);
+    };
+    return result;
+}
+
+fn ca_job_json(job: &CaJobInfo) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    ca_push_field(&fields, ca_s("id"), Json::Text(job.id));
+    ca_push_field(&fields, ca_s("kind"), Json::Text(ca_s("codemode")));
+    ca_push_field(&fields, ca_s("title"), Json::Text(ca_s("Code Mode script")));
+    ca_push_field(&fields, ca_s("status"), Json::Text(ca_s("running")));
+    let started_ms: i64 = (f64_from_bits(job.started_bits) * 1000.0) as i64;
+    ca_push_field(&fields, ca_s("startedAt"), Json::Int(started_ms));
+    return Json::Obj(fields);
+}
+
+fn ca_worker_jobs(env: &CaEnv, worker: &CaWorker) -> CaResJson {
+    let jobs: Vec<CaJobInfo> = ca_running_jobs(env, worker.child_id);
+    let items: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(jobs) {
+        items.push(ca_job_json(&jobs[i]));
+        i = i + 1;
+    }
+    return ca_ok_json(Json::Arr(items));
+}
+
+fn ca_worker_stop(env: &CaEnv, worker: &CaWorker) -> CaResJson {
+    ca_stop_marked(env, worker.child_id);
+    return ca_ok_json(Json::Null);
+}
+
+fn ca_worker_close(env: &CaEnv, worker: &CaWorker) {
+    if !worker.closed {
+        worker.closed = true;
+        ca_close_child(env, worker.child_idx, ca_s("worker"));
+    };
+}
+
+// ---------- llm() ----------
+
+fn ca_low_variant(env: &CaEnv, has_model: bool, model: CaMRef) -> CaOptMRef {
+    if !has_model { return CaOptMRef { has: false, model: ca_dummy_model() }; };
+    match model.variant {
+        Some(_) => { return CaOptMRef { has: true, model: model }; },
+        None => {}
+    }
+    let info_idx: i64 = -1;
+    let i: i64 = 0;
+    while i < len(env.core.catalog) && info_idx < 0 {
+        if str_equal(env.core.catalog[i].provider_id, model.provider) && str_equal(env.core.catalog[i].id, model.id) { info_idx = i; };
+        i = i + 1;
+    }
+    if info_idx < 0 { return CaOptMRef { has: true, model: model }; };
+    let candidates: Vec<Str> = Vec::new();
+    candidates.push(ca_s("low")); candidates.push(ca_s("minimal")); candidates.push(ca_s("none"));
+    let ci: i64 = 0;
+    while ci < len(candidates) {
+        if ca_str_in(&env.core.catalog[info_idx].variants, candidates[ci]) {
+            return CaOptMRef { has: true, model: CaMRef { id: model.id, provider: model.provider, variant: Some(candidates[ci]) } };
+        };
+        ci = ci + 1;
+    }
+    return CaOptMRef { has: true, model: model };
+}
+
+fn ca_llm_turn(env: &CaEnv, input: CaLlmInput) -> CaResJson {
+    let parent_idx: i64 = ca_store_get_idx(env, env.core.parent_id);
+    let has_model: bool = false;
+    let model: CaMRef = ca_dummy_model();
+    match input.model {
+        Some(mstr) => {
+            let r: Result<ModelRef, Str> = model_ref_parse(mstr);
+            if r.is_ok() {
+                model = ca_model_ref_of_agent(r.unwrap());
+                has_model = true;
+            } else {
+                match r {
+                    Err(msg) => { return ca_fail(msg); },
+                    Ok(_) => {}
+                }
+            };
+        },
+        None => {
+            if parent_idx >= 0 && env.core.store.sessions[parent_idx].has_model {
+                model = env.core.store.sessions[parent_idx].model;
+                has_model = true;
+            };
+        }
+    }
+    let low: CaOptMRef = ca_low_variant(env, has_model, model);
+    let has_system: bool = false;
+    let system: Str = str_empty();
+    match input.system {
+        Some(s) => { has_system = true; system = s; },
+        None => {}
+    }
+    if !input.has_output {
+        return ca_generate(env, low.has, low.model, has_system, system, input.prompt, false, ca_dummy_output());
+    };
+    let has_issues: bool = false;
+    let issues: Str = str_empty();
+    let remaining: i64 = ca_llm_attempts();
+    while true {
+        let prompt: Str = input.prompt;
+        if has_issues {
+            prompt = str_cat(prompt, ca_s("\n\nYour previous answer did not match the required schema:\n"));
+            prompt = str_cat(prompt, issues);
+            prompt = str_cat(prompt, ca_s("\nAnswer again, fixing these."));
+        };
+        let gen: CaResJson = ca_generate(env, low.has, low.model, has_system, system, prompt, true, ca_clone_output(&input.output));
+        if !gen.ok { return gen; };
+        let chk: CaCheckRes = ca_check_output(ca_clone_output(&input.output), gen.value);
+        if chk.ok { return ca_ok_json(chk.value); };
+        if remaining > 1 {
+            has_issues = true;
+            issues = chk.issues;
+            remaining = remaining - 1;
+        } else {
+            let msg: Str = str_cat(ca_s("llm() did not return a value that matches the schema after "), ca_i64(ca_llm_attempts()));
+            msg = str_cat(msg, ca_s(" attempts:\n"));
+            msg = str_cat(msg, chk.issues);
+            return ca_fail(msg);
+        };
+    }
+    return ca_fail(ca_s("unreachable"));
+}
+
+// ---------- agents handler (agents_handler_of_ops) ----------
+
+struct CaWorkerEntry {
+    id: Str,
+    worker: CaWorker,
+    closed: bool,
+}
+
+struct CaHandler {
+    has_stopped: bool,
+    stopped: Str,
+    workers: Vec<CaWorkerEntry>,
+}
+
+fn ca_handler_new() -> CaHandler {
+    return CaHandler { has_stopped: false, stopped: str_empty(), workers: Vec::new() };
+}
+
+struct CaHRes {
+    ok: bool,
+    value: Json,
+    err: Str,
+}
+
+fn ca_h_ok(v: Json) -> CaHRes { return CaHRes { ok: true, value: v, err: str_empty() }; }
+fn ca_h_err(e: Str) -> CaHRes { return CaHRes { ok: false, value: Json::Null, err: e }; }
+
+fn ca_not_started(h: &CaHandler, kind: Str) -> CaOptStr {
+    if h.has_stopped {
+        let msg: Str = str_cat(kind, ca_s("() was not started: an earlier call hit a limit ("));
+        msg = str_cat(msg, h.stopped);
+        msg = str_cat(msg, ca_s(")."));
+        return CaOptStr { has: true, value: msg };
+    };
+    return CaOptStr { has: false, value: str_empty() };
+}
+
+// mode: 0 agent_turn, 1 llm_turn, 2 worker ask (worker_entry idx)
+fn ca_handler_dispatch(env: &CaEnv, h: &CaHandler, mode: i64, agent_in: &CaAgentInput, llm_in: &CaLlmInput, worker_entry: i64, ask_in: &CaAskInput) -> CaResJson {
+    if mode == 0 { return ca_agent_turn(env, ca_clone_agent_input(agent_in)); };
+    if mode == 1 { return ca_llm_turn(env, ca_clone_llm_input(llm_in)); };
+    return ca_worker_ask(env, &h.workers[worker_entry].worker, ca_clone_ask_input(ask_in));
+}
+
+fn ca_handler_run(env: &CaEnv, h: &CaHandler, kind: Str, retries: i64, mode: i64, agent_in: &CaAgentInput, llm_in: &CaLlmInput, worker_entry: i64, ask_in: &CaAskInput) -> CaHRes {
+    let ns: CaOptStr = ca_not_started(h, kind);
+    if ns.has { return ca_h_err(ns.value); };
+    let remaining: i64 = retries;
+    while true {
+        if h.has_stopped {
+            return ca_h_err(str_cat(str_cat(ca_s("an earlier call hit a limit ("), h.stopped), ca_s(")")));
+        };
+        let result: CaResJson = ca_handler_dispatch(env, h, mode, agent_in, llm_in, worker_entry, ask_in);
+        if result.ok { return ca_h_ok(result.value); };
+        if result.err.limit {
+            if !h.has_stopped {
+                h.has_stopped = true;
+                h.stopped = result.err.message;
+            };
+            return ca_h_err(result.err.message);
+        };
+        if remaining > 0 {
+            remaining = remaining - 1;
+        } else {
+            return ca_h_err(result.err.message);
+        };
+    }
+    return ca_h_err(ca_s("unreachable"));
+}
+
+fn ca_with_output(has_output: bool, output: CaOutput, result: CaHRes) -> CaHRes {
+    if has_output && result.ok {
+        let chk: CaCheckRes = ca_check_output(output, result.value);
+        if chk.ok { return ca_h_ok(chk.value); };
+        return ca_h_err(chk.issues);
+    };
+    return result;
+}
+
+fn ca_dummy_agent_input() -> CaAgentInput {
+    return CaAgentInput { prompt: str_empty(), agent: None, model: None, label: None, has_output: false, output: ca_dummy_output(), retries: 0 };
+}
+
+fn ca_dummy_llm_input() -> CaLlmInput {
+    return CaLlmInput { prompt: str_empty(), model: None, system: None, label: None, has_output: false, output: ca_dummy_output(), retries: 0 };
+}
+
+fn ca_dummy_ask_input() -> CaAskInput {
+    return CaAskInput { message: str_empty(), has_output: false, output: ca_dummy_output(), retries: 0 };
+}
+
+fn ca_clone_agent_input(a: &CaAgentInput) -> CaAgentInput {
+    return CaAgentInput { prompt: a.prompt, agent: a.agent, model: a.model, label: a.label, has_output: a.has_output, output: ca_clone_output(&a.output), retries: a.retries };
+}
+
+fn ca_clone_llm_input(a: &CaLlmInput) -> CaLlmInput {
+    return CaLlmInput { prompt: a.prompt, model: a.model, system: a.system, label: a.label, has_output: a.has_output, output: ca_clone_output(&a.output), retries: a.retries };
+}
+
+fn ca_clone_ask_input(a: &CaAskInput) -> CaAskInput {
+    return CaAskInput { message: a.message, has_output: a.has_output, output: ca_clone_output(&a.output), retries: a.retries };
+}
+
+fn ca_handler_agent(env: &CaEnv, h: &CaHandler, args: Vec<Json>) -> CaHRes {
+    let valid: Vec<Str> = ca_valid_agent();
+    let p: CaParseRes = ca_parse_prompt(ca_s("agent"), args, &valid);
+    if !p.ok { return ca_h_err(p.err); };
+    let o: CaOutputRes = ca_option_output(ca_s("agent"), &p.fields);
+    if !o.ok { return ca_h_err(o.err); };
+    let input: CaAgentInput = CaAgentInput {
+        prompt: p.prompt,
+        agent: ca_option_string(&p.fields, ca_s("agent")),
+        model: ca_option_string(&p.fields, ca_s("model")),
+        label: ca_option_string(&p.fields, ca_s("label")),
+        has_output: o.has_output,
+        output: ca_clone_output(&o.output),
+        retries: ca_option_retries(&p.fields),
+    };
+    let dl: CaLlmInput = ca_dummy_llm_input();
+    let dk: CaAskInput = ca_dummy_ask_input();
+    let r: CaHRes = ca_handler_run(env, h, ca_s("agent"), input.retries, 0, &input, &dl, -1, &dk);
+    return ca_with_output(o.has_output, o.output, r);
+}
+
+fn ca_handler_llm(env: &CaEnv, h: &CaHandler, args: Vec<Json>) -> CaHRes {
+    let valid: Vec<Str> = ca_valid_llm();
+    let p: CaParseRes = ca_parse_prompt(ca_s("llm"), args, &valid);
+    if !p.ok { return ca_h_err(p.err); };
+    let o: CaOutputRes = ca_option_output(ca_s("llm"), &p.fields);
+    if !o.ok { return ca_h_err(o.err); };
+    let input: CaLlmInput = CaLlmInput {
+        prompt: p.prompt,
+        model: ca_option_string(&p.fields, ca_s("model")),
+        system: ca_option_string(&p.fields, ca_s("system")),
+        label: ca_option_string(&p.fields, ca_s("label")),
+        has_output: o.has_output,
+        output: ca_clone_output(&o.output),
+        retries: ca_option_retries(&p.fields),
+    };
+    let da: CaAgentInput = ca_dummy_agent_input();
+    let dk: CaAskInput = ca_dummy_ask_input();
+    let r: CaHRes = ca_handler_run(env, h, ca_s("llm"), input.retries, 1, &da, &input, -1, &dk);
+    return ca_with_output(o.has_output, o.output, r);
+}
+
+fn ca_handler_agent_start(env: &CaEnv, h: &CaHandler, args: Vec<Json>) -> CaHRes {
+    let valid: Vec<Str> = ca_valid_start();
+    let has_opt: bool = len(args) > 0;
+    let opt: Json = Json::Null;
+    if has_opt { opt = args[0]; };
+    let r: CaFieldsRes = ca_parse_options(ca_s("agent.start"), &valid, has_opt, opt);
+    if !r.ok { return ca_h_err(r.err); };
+    let ns: CaOptStr = ca_not_started(h, ca_s("agent"));
+    if ns.has { return ca_h_err(ns.value); };
+    let input: CaStartInput = CaStartInput {
+        agent: ca_option_string(&r.fields, ca_s("agent")),
+        model: ca_option_string(&r.fields, ca_s("model")),
+        label: ca_option_string(&r.fields, ca_s("label")),
+    };
+    let sr: CaStartRes = ca_start_worker(env, input);
+    if !sr.ok {
+        if sr.err.limit && !h.has_stopped {
+            h.has_stopped = true;
+            h.stopped = sr.err.message;
+        };
+        return ca_h_err(sr.err.message);
+    };
+    let wi: i64 = -1;
+    let i: i64 = 0;
+    while i < len(h.workers) && wi < 0 {
+        if str_equal(h.workers[i].id, sr.id) { wi = i; };
+        i = i + 1;
+    }
+    if wi >= 0 {
+        h.workers[wi].worker = sr.worker;
+        h.workers[wi].closed = false;
+    } else {
+        h.workers.push(CaWorkerEntry { id: sr.id, worker: sr.worker, closed: false });
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: ca_s("id"), value: Json::Text(sr.id) });
+    return ca_h_ok(Json::Obj(fields));
+}
+
+fn ca_handler_worker_ask(env: &CaEnv, h: &CaHandler, wi: i64, id: Str, args: Vec<Json>) -> CaHRes {
+    if h.workers[wi].closed {
+        return ca_h_err(str_cat(str_cat(ca_s("Worker "), id), ca_s(" is closed.")));
+    };
+    let rest: Vec<Json> = Vec::new();
+    let j: i64 = 1;
+    while j < len(args) {
+        rest.push(args[j]);
+        j = j + 1;
+    }
+    let valid: Vec<Str> = ca_valid_ask();
+    let p: CaParseRes = ca_parse_prompt(ca_s("handle.ask"), rest, &valid);
+    if !p.ok { return ca_h_err(p.err); };
+    let o: CaOutputRes = ca_option_output(ca_s("handle.ask"), &p.fields);
+    if !o.ok { return ca_h_err(o.err); };
+    let input: CaAskInput = CaAskInput {
+        message: p.prompt,
+        has_output: o.has_output,
+        output: ca_clone_output(&o.output),
+        retries: ca_option_retries(&p.fields),
+    };
+    let da: CaAgentInput = ca_dummy_agent_input();
+    let dl: CaLlmInput = ca_dummy_llm_input();
+    let r: CaHRes = ca_handler_run(env, h, ca_s("agent"), input.retries, 2, &da, &dl, wi, &input);
+    return ca_with_output(o.has_output, o.output, r);
+}
+
+fn ca_handler_worker_op(env: &CaEnv, h: &CaHandler, wi: i64, op: Str) -> CaHRes {
+    if str_equal(op, ca_s("jobs")) {
+        let r: CaResJson = ca_worker_jobs(env, &h.workers[wi].worker);
+        if r.ok { return ca_h_ok(r.value); };
+        return ca_h_err(r.err.message);
+    };
+    if str_equal(op, ca_s("stop")) {
+        let r: CaResJson = ca_worker_stop(env, &h.workers[wi].worker);
+        if r.ok { return ca_h_ok(r.value); };
+        return ca_h_err(r.err.message);
+    };
+    if str_equal(op, ca_s("close")) {
+        if !h.workers[wi].closed {
+            h.workers[wi].closed = true;
+            ca_worker_close(env, &h.workers[wi].worker);
+        };
+        return ca_h_ok(Json::Null);
+    };
+    return ca_h_err(str_cat(ca_s("unknown worker operation "), op));
+}
+
+fn ca_handler_worker(env: &CaEnv, h: &CaHandler, op: Str, args: Vec<Json>) -> CaHRes {
+    let id: Str = str_empty();
+    if len(args) > 0 {
+        match args[0] {
+            Json::Text(s) => { id = s; },
+            _ => {}
+        }
+    };
+    let wi: i64 = -1;
+    let i: i64 = 0;
+    while i < len(h.workers) && wi < 0 {
+        if str_equal(h.workers[i].id, id) { wi = i; };
+        i = i + 1;
+    }
+    if wi < 0 {
+        return ca_h_err(str_cat(str_cat(ca_s("Worker "), id), ca_s(" is closed.")));
+    };
+    if str_equal(op, ca_s("ask")) {
+        return ca_handler_worker_ask(env, h, wi, id, args);
+    };
+    return ca_handler_worker_op(env, h, wi, op);
+}
+
+// ---------- durable agent ----------
+
+fn ca_diag_of(err: CaCallError) -> CaDiag {
+    return ca_diagnostic(ca_s("ToolFailure"), err.message);
+}
+
+struct CaOptRes {
+    has: bool,
+    res: CaResJson,
+}
+
+fn ca_result_text(env: &CaEnv, idx: i64) -> CaOptRes {
+    let la: i64 = ca_last_assistant(env, idx);
+    let t: Str = str_empty();
+    if la >= 0 { t = ca_text_of(&env.core.store.msgs[idx].messages[la]); };
+    if t.len == 0 { return CaOptRes { has: false, res: ca_fail(str_empty()) }; };
+    return CaOptRes { has: true, res: ca_ok_json(Json::Text(t)) };
+}
+
+fn ca_result_of(env: &CaEnv, idx: i64, input: &CaAgentInput) -> CaOptRes {
+    let ae: CaOptErr = ca_assistant_error(env, idx);
+    if ae.has { return CaOptRes { has: true, res: ca_err_json(ae.err) }; };
+    if !input.has_output { return ca_result_text(env, idx); };
+    let rec: CaOptJson = ca_recorded_output(env, idx, ca_clone_output(&input.output));
+    if rec.has { return CaOptRes { has: true, res: ca_ok_json(rec.value) }; };
+    return CaOptRes { has: false, res: ca_fail(str_empty()) };
+}
+
+fn ca_durable_start(env: &CaEnv, args: Vec<Json>) -> CaResDiag {
+    let ir: CaInputRes = ca_agent_input_of_args(args);
+    if !ir.ok {
+        return CaResDiag { ok: false, value: Json::Null, diag: ca_diagnostic(ca_s("ToolFailure"), ir.err) };
+    };
+    let input: CaAgentInput = ir.input;
+    return ca_durable_start_child(env, &input);
+}
+
+fn ca_durable_start_child(env: &CaEnv, input: &CaAgentInput) -> CaResDiag {
+    let prep: CaPrepareRes = ca_prepare(env, input.agent, input.model);
+    if !prep.ok {
+        return CaResDiag { ok: false, value: Json::Null, diag: ca_diag_of(prep.err) };
+    };
+    let title: Str = ca_title_of(input.prompt);
+    match input.label {
+        Some(l) => { title = l; },
+        None => {}
+    }
+    let cr: CaChildRes = ca_create_child(env, prep.parent_idx, prep.info_idx, prep.has_model, prep.model, title, ca_s("agent"), input.has_output, ca_clone_output(&input.output));
+    if !cr.ok {
+        return CaResDiag { ok: false, value: Json::Null, diag: ca_diag_of(cr.err) };
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    ca_push_field(&fields, ca_s("childSessionID"), Json::Text(env.core.store.sessions[cr.idx].id));
+    return CaResDiag { ok: true, value: Json::Obj(fields), diag: ca_diagnostic(str_empty(), str_empty()) };
+}
+
+fn ca_child_id_of(data: &Json) -> CaOptStr {
+    match ca_json_field_of(data, ca_s("childSessionID")) {
+        Some(v) => {
+            return match v {
+                Json::Text(s) => { CaOptStr { has: true, value: s } },
+                _ => { CaOptStr { has: false, value: str_empty() } }
+            };
+        },
+        None => { return CaOptStr { has: false, value: str_empty() }; }
+    }
+    return CaOptStr { has: false, value: str_empty() };
+}
+
+fn ca_durable_wait_already(env: &CaEnv, idx: i64, input: &CaAgentInput) -> CaResJson {
+    let r0: CaOptRes = ca_result_of(env, idx, input);
+    if r0.has { return r0.res; };
+    let rt: CaResUnit = ca_run_turn(env, idx);
+    if !rt.ok { return ca_err_json(rt.err); };
+    ca_persist(env, idx);
+    let r1: CaOptRes = ca_result_of(env, idx, input);
+    if r1.has { return r1.res; };
+    if !input.has_output { return ca_ok_json(Json::Text(str_empty())); };
+    ca_add_message(env, idx, ca_user_msg(env, ca_reminder_prompt()));
+    let rt2: CaResUnit = ca_run_turn(env, idx);
+    if !rt2.ok { return ca_err_json(rt2.err); };
+    ca_persist(env, idx);
+    let r2: CaOptRes = ca_result_of(env, idx, input);
+    if r2.has { return r2.res; };
+    return ca_err_json(ca_schema_miss(env, idx));
+}
+
+fn ca_durable_wait(env: &CaEnv, data: Json, args: Vec<Json>) -> CaResDiag {
+    let ir: CaInputRes = ca_agent_input_of_args(args);
+    if !ir.ok {
+        return CaResDiag { ok: false, value: Json::Null, diag: ca_diagnostic(ca_s("ToolFailure"), ir.err) };
+    };
+    let input: CaAgentInput = ir.input;
+    let cid: CaOptStr = ca_child_id_of(&data);
+    let idx: i64 = -1;
+    if cid.has { idx = ca_store_get_idx(env, cid.value); };
+    if idx < 0 {
+        return CaResDiag { ok: false, value: Json::Null, diag: ca_diagnostic(ca_s("ToolFailure"), str_cat(ca_s("Session not found: "), cid.value)) };
+    };
+    let framed: Str = ca_frame(input.prompt, input.has_output);
+    let already: bool = false;
+    let i: i64 = 0;
+    while i < len(env.core.store.msgs[idx].messages) && !already {
+        if str_equal(ca_text_of(&env.core.store.msgs[idx].messages[i]), framed) { already = true; };
+        i = i + 1;
+    }
+    return ca_durable_wait_loop(env, idx, &input, framed, already);
+}
+
+fn ca_durable_wait_loop(env: &CaEnv, idx: i64, input: &CaAgentInput, framed: Str, already: bool) -> CaResDiag {
+    let remaining: i64 = input.retries;
+    while true {
+        let result: CaResJson = ca_fail(str_empty());
+        if already {
+            result = ca_durable_wait_already(env, idx, &input);
+        } else {
+            result = ca_drain(env, idx, framed, input.has_output, ca_clone_output(&input.output));
+        };
+        if result.ok {
+            ca_close_child(env, idx, ca_s("agent"));
+            return CaResDiag { ok: true, value: result.value, diag: ca_diagnostic(str_empty(), str_empty()) };
+        };
+        if result.err.limit {
+            ca_close_child(env, idx, ca_s("agent"));
+            return CaResDiag { ok: false, value: Json::Null, diag: ca_diag_of(result.err) };
+        };
+        if remaining > 0 {
+            remaining = remaining - 1;
+        } else {
+            return CaResDiag { ok: false, value: Json::Null, diag: ca_diag_of(result.err) };
+        };
+    }
+    return CaResDiag { ok: false, value: Json::Null, diag: ca_diagnostic(str_empty(), str_empty()) };
+}
+
+
+fn ca_durable_cancel(env: &CaEnv, data: Json) {
+    let cid: CaOptStr = ca_child_id_of(&data);
+    if cid.has {
+        let idx: i64 = ca_store_get_idx(env, cid.value);
+        if idx >= 0 { ca_close_child(env, idx, ca_s("agent")); }
+        else { ca_stop_marked(env, cid.value); };
+    };
+}
+
+// ---------- job notice delivery ----------
+
+fn ca_deliver_notice(env: &CaEnv, session_id: Str, job_id: Str, status: Str, has_output: bool, output: Str, has_error: bool, error: Str) -> bool {
+    let idx: i64 = ca_store_get_idx(env, session_id);
+    if idx < 0 { return false; };
+    if ca_is_closed_worker(&env.core.store.sessions[idx], &env.core.store.meta[idx]) || ca_is_stopping(env, session_id) { return false; };
+    let nid: Str = ca_notice_id(job_id);
+    let i: i64 = 0;
+    while i < len(env.core.store.msgs[idx].messages) {
+        if str_equal(env.core.store.msgs[idx].messages[i].id, nid) { return false; };
+        i = i + 1;
+    }
+    let notice: CaNotice = ca_notice(job_id, status, has_output, output, has_error, error);
+    let msg: CaMessage = ca_msg_base(3, nid, notice.text);
+    match notice.metadata {
+        Json::Obj(fields) => {
+            msg.has_meta = true;
+            msg.metadata = fields;
+        },
+        _ => {}
+    }
+    msg.has_desc = true;
+    msg.description = notice.description;
+    ca_add_message(env, idx, msg);
+    ca_persist(env, idx);
+    if !ca_is_worker_session(&env.core.store.sessions[idx], &env.core.store.meta[idx]) && !ca_is_open_worker(env, session_id) {
+        env.logs.resume_log.push(session_id);
+    };
+    return true;
+}

@@ -1,0 +1,4 @@
+name = "codemode_agents_wire"
+deps = ["str_util", "message", "json", "model_ref", "generation"]
+entry = "src/codemode_agents_wire.sla"
+oracle = "lib/codemode_agents_wire.ml"

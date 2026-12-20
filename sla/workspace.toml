@@ -155,4 +155,5 @@ members = [
     "session_store",
     "push_sender",
     "plugin_sdk",
+    "codemode_agents_wire",
 ]

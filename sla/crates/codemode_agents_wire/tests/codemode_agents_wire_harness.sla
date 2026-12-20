@@ -1,0 +1,2049 @@
+// Differential harness for codemode_agents_wire. Mirrors
+// codemode_agents_wire_oracle.ml line for line over the same
+// scripted runner/generate scenarios.
+@import "../src/codemode_agents_wire.sla"
+
+// ---------- rendering ----------
+
+fn hex2(n: i64) -> Str {
+    let hex: Str = ca_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    out.push(str_byte(hex, (n >> 4) as u64) as u8);
+    out.push(str_byte(hex, (n & 15) as u64) as u8);
+    return str_from_vec(out);
+}
+
+fn esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 92 { out = str_cat(out, ca_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, ca_s("\\n")); }
+        else if c == 13 { out = str_cat(out, ca_s("\\r")); }
+        else if c == 9 { out = str_cat(out, ca_s("\\t")); }
+        else if c >= 32 && c <= 126 { out = str_cat(out, str_sub(s, i, 1)); }
+        else { out = str_cat(str_cat(out, ca_s("\\x")), hex2(c)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn render(v: Json) -> Str {
+    return match v {
+        Json::Null => { ca_s("null") },
+        Json::Bool(b) => { if b { ca_s("true") } else { ca_s("false") } },
+        Json::Int(i) => { str_cat(ca_s("i:"), ca_i64(i)) },
+        Json::Float(bits) => { str_cat(ca_s("f:"), gn_format_g(f64_from_bits(bits))) },
+        Json::Text(s) => { str_cat(str_cat(ca_s("\""), esc(s)), ca_s("\"")) },
+        Json::Arr(items) => {
+            let out: Str = ca_s("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, ca_s(",")); };
+                out = str_cat(out, render(items[i]));
+                i = i + 1;
+            }
+            str_cat(out, ca_s("]"))
+        },
+        Json::Obj(fields) => {
+            let out: Str = ca_s("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, ca_s(",")); };
+                out = str_cat(out, fields[i].key);
+                out = str_cat(out, ca_s("="));
+                out = str_cat(out, render(fields[i].value));
+                i = i + 1;
+            }
+            str_cat(out, ca_s("}"))
+        }
+    };
+}
+
+fn render_jt(v: JsonT) -> Str {
+    return match v {
+        JsonT::JNull => { ca_s("null") },
+        JsonT::JBool(b) => { if b { ca_s("true") } else { ca_s("false") } },
+        JsonT::JNumber(raw) => { str_cat(ca_s("n:"), raw) },
+        JsonT::JString(s) => { str_cat(str_cat(ca_s("\""), esc(s)), ca_s("\"")) },
+        JsonT::JArray(items) => {
+            let out: Str = ca_s("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, ca_s(",")); };
+                out = str_cat(out, render_jt(items[i]));
+                i = i + 1;
+            }
+            str_cat(out, ca_s("]"))
+        },
+        JsonT::JObject(fields) => {
+            let out: Str = ca_s("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, ca_s(",")); };
+                out = str_cat(out, fields[i].key);
+                out = str_cat(out, ca_s("="));
+                out = str_cat(out, render_jt(fields[i].value));
+                i = i + 1;
+            }
+            str_cat(out, ca_s("}"))
+        }
+    };
+}
+
+fn render_model(has: bool, m: CaMRef) -> Str {
+    if !has { return ca_s("-"); };
+    let out: Str = str_cat(str_cat(m.provider, ca_s("/")), m.id);
+    match m.variant {
+        Some(v) => { out = str_cat(str_cat(out, ca_s("#")), v); },
+        None => {}
+    }
+    return out;
+}
+
+fn render_output(o: &CaOutput) -> Str {
+    let p: Str = ca_s("plain:");
+    if o.wrapped { p = ca_s("wrapped:"); };
+    return str_cat(p, render(o.json));
+}
+
+fn bool_str(b: bool) -> Str {
+    if b { return ca_s("true"); };
+    return ca_s("false");
+}
+
+fn opt_str(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { esc(s) },
+        None => { ca_s("-") }
+    };
+}
+
+fn res_str(r: CaResJson) -> Str {
+    if r.ok { return str_cat(ca_s("OK "), render(r.value)); };
+    let out: Str = str_cat(ca_s("ERR limit="), bool_str(r.err.limit));
+    out = str_cat(out, ca_s(" ["));
+    out = str_cat(out, esc(r.err.message));
+    return str_cat(out, ca_s("]"));
+}
+
+fn hres_str(r: CaHRes) -> Str {
+    if r.ok { return str_cat(ca_s("OK "), render(r.value)); };
+    return str_cat(str_cat(ca_s("ERR ["), esc(r.err)), ca_s("]"));
+}
+
+fn dres_str(r: CaResDiag) -> Str {
+    if r.ok { return str_cat(ca_s("OK "), render(r.value)); };
+    let out: Str = str_cat(str_cat(ca_s("DIAG "), r.diag.kind), ca_s(" ["));
+    out = str_cat(out, esc(r.diag.message));
+    return str_cat(out, ca_s("]"));
+}
+
+fn sres_str(r: CaResStr) -> Str {
+    if r.ok { return str_cat(str_cat(ca_s("OK ["), esc(r.value)), ca_s("]")); };
+    return str_cat(str_cat(ca_s("ERR ["), esc(r.err)), ca_s("]"));
+}
+
+fn line(name: string, value: Str) {
+    str_println(str_cat(str_cat(ca_s(name), ca_s(" ")), value));
+}
+
+fn line_b(name: string, value: Str) {
+    let out: Str = str_cat(ca_s(name), ca_s(" ["));
+    out = str_cat(out, esc(value));
+    str_println(str_cat(out, ca_s("]")));
+}
+
+fn section(name: string) {
+    str_println(str_cat(ca_s("== "), ca_s(name)));
+}
+
+// ---------- builders ----------
+
+fn js(s: string) -> Json { return Json::Text(ca_s(s)); }
+fn ji(i: i64) -> Json { return Json::Int(i); }
+fn jb(b: bool) -> Json { return Json::Bool(b); }
+fn jf(s: string) -> Json { return Json::Float(gn_float_of_string(ca_s(s)).bits); }
+fn jfld(k: string, v: Json) -> JsonField { return JsonField { key: ca_s(k), value: v }; }
+fn jpush(v: &Vec<JsonField>, f: JsonField) { v.push(f); }
+fn jpushj(v: &Vec<Json>, x: Json) { v.push(x); }
+
+fn jobj0() -> Json { return Json::Obj(Vec::new()); }
+fn jobj1(a: JsonField) -> Json { let v: Vec<JsonField> = Vec::new(); jpush(&v, a); return Json::Obj(v); }
+fn jobj2(a: JsonField, b: JsonField) -> Json { let v: Vec<JsonField> = Vec::new(); jpush(&v, a); jpush(&v, b); return Json::Obj(v); }
+fn jobj3(a: JsonField, b: JsonField, c: JsonField) -> Json { let v: Vec<JsonField> = Vec::new(); jpush(&v, a); jpush(&v, b); jpush(&v, c); return Json::Obj(v); }
+fn jobj4(a: JsonField, b: JsonField, c: JsonField, d: JsonField) -> Json { let v: Vec<JsonField> = Vec::new(); jpush(&v, a); jpush(&v, b); jpush(&v, c); jpush(&v, d); return Json::Obj(v); }
+
+fn jarr0() -> Json { return Json::Arr(Vec::new()); }
+fn jarr1(a: Json) -> Json { let v: Vec<Json> = Vec::new(); jpushj(&v, a); return Json::Arr(v); }
+fn jarr2(a: Json, b: Json) -> Json { let v: Vec<Json> = Vec::new(); jpushj(&v, a); jpushj(&v, b); return Json::Arr(v); }
+fn jarr3(a: Json, b: Json, c: Json) -> Json { let v: Vec<Json> = Vec::new(); jpushj(&v, a); jpushj(&v, b); jpushj(&v, c); return Json::Arr(v); }
+
+fn args0() -> Vec<Json> { return Vec::new(); }
+fn args1(a: Json) -> Vec<Json> { let v: Vec<Json> = Vec::new(); jpushj(&v, a); return v; }
+fn args2(a: Json, b: Json) -> Vec<Json> { let v: Vec<Json> = Vec::new(); jpushj(&v, a); jpushj(&v, b); return v; }
+fn args3(a: Json, b: Json, c: Json) -> Vec<Json> { let v: Vec<Json> = Vec::new(); jpushj(&v, a); jpushj(&v, b); jpushj(&v, c); return v; }
+
+fn rep_str(s: Str, n: i64) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, s);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rep_byte(b: i64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        v.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn bytes2(a: i64, b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8); v.push(b as u8);
+    return str_from_vec(v);
+}
+
+fn bytes3(a: i64, b: i64, c: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8); v.push(b as u8); v.push(c as u8);
+    return str_from_vec(v);
+}
+
+fn ctrl_str() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(97); v.push(10); v.push(98); v.push(34); v.push(99); v.push(92); v.push(100); v.push(1); v.push(127);
+    return str_from_vec(v);
+}
+
+fn schema_answer() -> Json {
+    return jobj3(
+        jfld("type", js("object")),
+        jfld("properties", jobj1(jfld("answer", jobj1(jfld("type", js("integer")))))),
+        jfld("required", jarr1(js("answer"))));
+}
+
+fn schema_answer_ap() -> Json {
+    return jobj4(
+        jfld("type", js("object")),
+        jfld("properties", jobj1(jfld("answer", jobj1(jfld("type", js("integer")))))),
+        jfld("required", jarr1(js("answer"))),
+        jfld("additionalProperties", jb(false)));
+}
+
+fn schema_ok() -> Json {
+    return jobj3(
+        jfld("type", js("object")),
+        jfld("properties", jobj1(jfld("ok", jobj1(jfld("type", js("boolean")))))),
+        jfld("required", jarr1(js("ok"))));
+}
+
+fn output_answer() -> CaOutput { return CaOutput { json: schema_answer(), wrapped: false }; }
+fn output_ok() -> CaOutput { return CaOutput { json: schema_ok(), wrapped: false }; }
+
+fn wrapped_str_output() -> CaOutput {
+    return CaOutput {
+        json: jobj4(
+            jfld("type", js("object")),
+            jfld("properties", jobj1(jfld("value", jobj1(jfld("type", js("string")))))),
+            jfld("required", jarr1(js("value"))),
+            jfld("additionalProperties", jb(false))),
+        wrapped: true,
+    };
+}
+
+fn plain(schema: Json) -> CaOutput { return CaOutput { json: schema, wrapped: false }; }
+
+// ---------- message builders ----------
+
+fn amsg(id: string, text: string) -> CaMessage {
+    let m: CaMessage = ca_msg_base(1, ca_s(id), str_empty());
+    m.content.push(ca_content_text(ca_s(text)));
+    return m;
+}
+
+fn amsg_err(id: string, type_: string, message: string) -> CaMessage {
+    let m: CaMessage = ca_msg_base(1, ca_s(id), str_empty());
+    m.has_error = true;
+    m.err_type = ca_s(type_);
+    m.err_msg = ca_s(message);
+    return m;
+}
+
+fn amsg_parts(id: string, parts: Vec<CaContent>) -> CaMessage {
+    let m: CaMessage = ca_msg_base(1, ca_s(id), str_empty());
+    m.content = parts;
+    return m;
+}
+
+fn text_part(text: string) -> CaContent { return ca_content_text(ca_s(text)); }
+
+fn reasoning_part(text: string) -> CaContent {
+    return CaContent { kind: 1, text: ca_s(text), tool_name: str_empty(), tool_state: 0, tool_input: Vec::new() };
+}
+
+fn so_tool(input: Vec<JsonField>) -> CaContent {
+    return CaContent { kind: 3, text: str_empty(), tool_name: ca_s("structured_output"), tool_state: 2, tool_input: input };
+}
+
+fn tool_err_part(input: Vec<JsonField>) -> CaContent {
+    return CaContent { kind: 3, text: str_empty(), tool_name: ca_s("structured_output"), tool_state: 3, tool_input: input };
+}
+
+fn tool_running_part(input: Vec<JsonField>) -> CaContent {
+    return CaContent { kind: 3, text: str_empty(), tool_name: ca_s("structured_output"), tool_state: 1, tool_input: input };
+}
+
+fn other_tool(input: Vec<JsonField>) -> CaContent {
+    return CaContent { kind: 3, text: str_empty(), tool_name: ca_s("other_tool"), tool_state: 2, tool_input: input };
+}
+
+fn fld1(a: JsonField) -> Vec<JsonField> { let v: Vec<JsonField> = Vec::new(); v.push(a); return v; }
+
+fn cpush(v: &Vec<CaContent>, x: CaContent) { v.push(x); }
+fn mpush(v: &Vec<CaMessage>, x: CaMessage) { v.push(x); }
+fn cvec1(a: CaContent) -> Vec<CaContent> { let v: Vec<CaContent> = Vec::new(); cpush(&v, a); return v; }
+fn cvec2(a: CaContent, b: CaContent) -> Vec<CaContent> { let v: Vec<CaContent> = Vec::new(); cpush(&v, a); cpush(&v, b); return v; }
+fn cvec3(a: CaContent, b: CaContent, c: CaContent) -> Vec<CaContent> { let v: Vec<CaContent> = Vec::new(); cpush(&v, a); cpush(&v, b); cpush(&v, c); return v; }
+fn cvec4(a: CaContent, b: CaContent, c: CaContent, d: CaContent) -> Vec<CaContent> { let v: Vec<CaContent> = Vec::new(); cpush(&v, a); cpush(&v, b); cpush(&v, c); cpush(&v, d); return v; }
+
+fn mvec0() -> Vec<CaMessage> { return Vec::new(); }
+fn mvec1(a: CaMessage) -> Vec<CaMessage> { let v: Vec<CaMessage> = Vec::new(); mpush(&v, a); return v; }
+fn mvec2(a: CaMessage, b: CaMessage) -> Vec<CaMessage> { let v: Vec<CaMessage> = Vec::new(); mpush(&v, a); mpush(&v, b); return v; }
+
+fn push_run_ok(env: &CaEnv, msgs: Vec<CaMessage>) {
+    env.scripts.run_script.push(CaTurnStep { msgs: msgs, ok: true, err_msg: str_empty(), err_limit: false });
+}
+
+fn push_run_err(env: &CaEnv, msg: string, limit: bool) {
+    env.scripts.run_script.push(CaTurnStep { msgs: Vec::new(), ok: false, err_msg: ca_s(msg), err_limit: limit });
+}
+
+fn push_gen_ok(env: &CaEnv, v: Json) {
+    env.scripts.gen_script.push(CaGenStep { ok: true, value: v, err_msg: str_empty(), err_limit: false });
+}
+
+fn push_gen_err(env: &CaEnv, msg: string, limit: bool) {
+    env.scripts.gen_script.push(CaGenStep { ok: false, value: Json::Null, err_msg: ca_s(msg), err_limit: limit });
+}
+
+// ---------- dumps ----------
+
+fn part_str(c: &CaContent) -> Str {
+    if c.kind == 0 { return str_cat(str_cat(ca_s("text:["), esc(c.text)), ca_s("]")); };
+    if c.kind == 1 { return str_cat(str_cat(ca_s("reasoning:["), esc(c.text)), ca_s("]")); };
+    if c.kind == 2 { return ca_s("compaction"); };
+    let st: Str = ca_s("streaming");
+    if c.tool_state == 1 { st = ca_s("running"); };
+    if c.tool_state == 2 { st = ca_s("completed"); };
+    if c.tool_state == 3 { st = ca_s("error"); };
+    let out: Str = str_cat(str_cat(str_cat(ca_s("tool:"), c.tool_name), ca_s(":")), st);
+    out = str_cat(out, ca_s(":"));
+    if c.tool_state == 0 {
+        out = str_cat(out, ca_s("["));
+        out = str_cat(out, esc(c.text));
+        return str_cat(out, ca_s("]"));
+    };
+    let inp: Json = Json::Obj(c.tool_input);
+    return str_cat(out, render(inp));
+}
+
+fn dump_msg(m: &CaMessage) {
+    if m.kind == 0 {
+        str_println(str_cat(str_cat(ca_s("msg user ["), esc(m.text)), ca_s("]")));
+        return;
+    };
+    if m.kind == 1 {
+        let err: Str = ca_s("-");
+        if m.has_error { err = str_cat(str_cat(m.err_type, ca_s(":")), esc(m.err_msg)); };
+        let parts: Str = str_empty();
+        let i: i64 = 0;
+        while i < len(m.content) {
+            if i > 0 { parts = str_cat(parts, ca_s(";")); };
+            parts = str_cat(parts, part_str(&m.content[i]));
+            i = i + 1;
+        }
+        let out: Str = str_cat(ca_s("msg assistant text=["), esc(ca_text_of(m)));
+        out = str_cat(out, ca_s("] err="));
+        out = str_cat(out, err);
+        out = str_cat(out, ca_s(" parts="));
+        str_println(str_cat(out, parts));
+        return;
+    };
+    if m.kind == 3 {
+        let meta: Str = ca_s("-");
+        if m.has_meta { let mv: Json = Json::Obj(m.metadata); meta = render(mv); };
+        let desc: Str = ca_s("-");
+        if m.has_desc { desc = esc(m.description); };
+        let out: Str = str_cat(ca_s("msg synthetic id="), m.id);
+        out = str_cat(out, ca_s(" text=["));
+        out = str_cat(out, esc(m.text));
+        out = str_cat(out, ca_s("] desc="));
+        out = str_cat(out, desc);
+        out = str_cat(out, ca_s(" meta="));
+        str_println(str_cat(out, meta));
+        return;
+    };
+    if m.kind == 2 {
+        str_println(str_cat(str_cat(ca_s("msg system ["), esc(m.text)), ca_s("]")));
+        return;
+    };
+    if m.kind == 4 {
+        str_println(str_cat(str_cat(ca_s("msg skill ["), esc(m.text)), ca_s("]")));
+        return;
+    };
+    str_println(ca_s("msg other"));
+}
+
+fn dump_session(env: &CaEnv, idx: i64) {
+    let meta: Str = ca_s("-");
+    if env.core.store.sessions[idx].has_metadata {
+        let mv: JsonT = JsonT::JObject(env.core.store.meta[idx].metadata);
+        meta = render_jt(mv);
+    };
+    let perm: Str = ca_s("-");
+    if env.core.store.sessions[idx].has_permissions {
+        perm = render_jt(env.core.store.meta[idx].permissions);
+    };
+    let parent: Str = ca_s("-");
+    if env.core.store.sessions[idx].has_parent { parent = esc(env.core.store.sessions[idx].parent_id); };
+    let agent: Str = ca_s("-");
+    if env.core.store.sessions[idx].has_agent { agent = esc(env.core.store.sessions[idx].agent); };
+    let title: Str = ca_s("-");
+    if env.core.store.sessions[idx].has_title { title = esc(env.core.store.sessions[idx].title); };
+    let out: Str = str_cat(ca_s("sess "), env.core.store.sessions[idx].id);
+    out = str_cat(out, ca_s(" parent=")); out = str_cat(out, parent);
+    out = str_cat(out, ca_s(" agent=")); out = str_cat(out, agent);
+    out = str_cat(out, ca_s(" title=")); out = str_cat(out, title);
+    out = str_cat(out, ca_s(" model="));
+    out = str_cat(out, render_model(env.core.store.sessions[idx].has_model, env.core.store.sessions[idx].model));
+    out = str_cat(out, ca_s(" meta=")); out = str_cat(out, meta);
+    out = str_cat(out, ca_s(" perm=")); out = str_cat(out, perm);
+    out = str_cat(out, ca_s(" hist="));
+    out = str_cat(out, ca_i64(len(env.core.store.msgs[idx].messages)));
+    str_println(out);
+    let i: i64 = 0;
+    while i < len(env.core.store.msgs[idx].messages) {
+        dump_msg(&env.core.store.msgs[idx].messages[i]);
+        i = i + 1;
+    }
+}
+
+fn dump_by_id(env: &CaEnv, id: string) {
+    dump_session(env, ca_store_get_idx(env, ca_s(id)));
+}
+
+fn newest_child_idx(env: &CaEnv) -> i64 {
+    let i: i64 = len(env.core.store.sessions) - 1;
+    while i >= 0 {
+        if env.core.store.sessions[i].has_parent && str_equal(env.core.store.sessions[i].parent_id, ca_s("ses_1")) { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn dump_logs(env: &CaEnv) {
+    let out: Str = str_cat(ca_s("logs persist=["), ca_join(&env.logs.persist_log, ca_s(",")));
+    out = str_cat(out, ca_s("] stop=[")); out = str_cat(out, ca_join(&env.logs.stop_log, ca_s(",")));
+    out = str_cat(out, ca_s("] repl=[")); out = str_cat(out, ca_join(&env.logs.repl_log, ca_s(",")));
+    out = str_cat(out, ca_s("] resume=[")); out = str_cat(out, ca_join(&env.logs.resume_log, ca_s(",")));
+    out = str_cat(out, ca_s("] run=[")); out = str_cat(out, ca_join(&env.logs.run_log, ca_s(",")));
+    out = str_cat(out, ca_s("] auth=[")); out = str_cat(out, ca_join(&env.logs.authorize_log, ca_s(",")));
+    str_println(str_cat(out, ca_s("]")));
+    line("genlog", ca_i64(len(env.scripts.gen_log)));
+    let i: i64 = 0;
+    while i < len(env.scripts.gen_log) {
+        let g: CaGenCall = env.scripts.gen_log[i];
+        let o: Str = str_cat(ca_s("gen"), ca_i64(i));
+        o = str_cat(o, ca_s(" model="));
+        o = str_cat(o, render_model(g.has_model, g.model));
+        o = str_cat(o, ca_s(" sys="));
+        if g.has_system { o = str_cat(o, esc(g.system)); } else { o = str_cat(o, ca_s("-")); };
+        o = str_cat(o, ca_s(" out="));
+        if g.has_output { o = str_cat(o, render_output(&g.output)); } else { o = str_cat(o, ca_s("-")); };
+        o = str_cat(o, ca_s(" prompt=["));
+        o = str_cat(o, esc(g.prompt));
+        str_println(str_cat(o, ca_s("]")));
+        i = i + 1;
+    }
+}
+
+fn agent_input(prompt: Str, agent: Option<Str>, model: Option<Str>, label: Option<Str>, has_output: bool, output: CaOutput, retries: i64) -> CaAgentInput {
+    return CaAgentInput { prompt: prompt, agent: agent, model: model, label: label, has_output: has_output, output: output, retries: retries };
+}
+
+fn ai(prompt: string) -> CaAgentInput {
+    return agent_input(ca_s(prompt), None, None, None, false, ca_dummy_output(), 0);
+}
+
+fn ai_out(prompt: string, output: CaOutput) -> CaAgentInput {
+    return agent_input(ca_s(prompt), None, None, None, true, output, 0);
+}
+
+fn llm_in(prompt: string) -> CaLlmInput {
+    return CaLlmInput { prompt: ca_s(prompt), model: None, system: None, label: None, has_output: false, output: ca_dummy_output(), retries: 0 };
+}
+
+fn llm_out(prompt: string, output: CaOutput) -> CaLlmInput {
+    return CaLlmInput { prompt: ca_s(prompt), model: None, system: None, label: None, has_output: true, output: output, retries: 0 };
+}
+
+// ---------- pure helpers ----------
+
+fn jm(name: string, v: Json) { line(name, render_jt(ca_json_of_message(v))); }
+fn mj(name: string, v: JsonT) { line(name, render(ca_message_of_json(v))); }
+fn num(raw: string) -> JsonT { return JsonT::JNumber(ca_s(raw)); }
+fn lim(name: string, s: string) { line(name, bool_str(ca_is_limit(ca_s(s)))); }
+fn title(name: string, s: Str) { line_b(name, ca_title_of(s)); }
+
+fn sec_pure() {
+    sec_pure_a();
+    sec_pure_b();
+    sec_pure_c();
+    sec_pure_d();
+    let o_e: SecPureEOut = sec_pure_e();
+    sec_pure_f(o_e.mo);
+    sec_pure_g();
+    sec_pure_h();
+    sec_pure_i();
+}
+
+struct SecPureEOut {
+    mo: Vec<JsonTField>,
+}
+
+fn sec_pure_a() {
+    section("pure");
+    line_b("c_metadata_key", ca_metadata_key());
+    line_b("c_output_tool", ca_output_tool());
+    line_b("c_default_agent", ca_default_agent());
+    line("c_llm_attempts", ca_i64(ca_llm_attempts()));
+    line_b("c_reminder", ca_reminder_prompt());
+    jm("jm_null", Json::Null);
+    jm("jm_true", jb(true));
+    jm("jm_false", jb(false));
+    jm("jm_int0", ji(0));
+    jm("jm_intneg", ji(-123));
+    jm("jm_f1", jf("1.5"));
+    jm("jm_f2", jf("0.1"));
+}
+
+fn sec_pure_b() {
+    jm("jm_f3", jf("100000"));
+    jm("jm_f4", jf("1000000"));
+    jm("jm_f5", jf("0.0001"));
+    jm("jm_f6", jf("0.00001"));
+    jm("jm_f7", jf("123456789"));
+    jm("jm_f8", jf("-0.0"));
+    jm("jm_f9", jf("2.5"));
+    jm("jm_f10", jf("1e20"));
+    jm("jm_f11", jf("5e-324"));
+    jm("jm_f12", jf("inf"));
+    jm("jm_f13", jf("-inf"));
+    jm("jm_f14", jf("nan"));
+    jm("jm_f15", jf("0.30000000000000004"));
+}
+
+fn sec_pure_c() {
+    jm("jm_f16", jf("1234.5678"));
+    jm("jm_f17", jf("999999.5"));
+    jm("jm_f18", jf("9999999"));
+    jm("jm_f19", jf("0.0000999999"));
+    jm("jm_str", Json::Text(ctrl_str()));
+    let a4: Vec<Json> = Vec::new();
+    a4.push(ji(1)); a4.push(jf("2.5")); a4.push(js("x")); a4.push(Json::Null);
+    jm("jm_arr", Json::Arr(a4));
+    jm("jm_obj", jobj3(jfld("k", jarr0()), jfld("f", jf("0.30000000000000004")), jfld("n", jobj0())));
+    mj("mj_42", num("42"));
+    mj("mj_neg7", num("-7"));
+    mj("mj_35", num("3.5"));
+    mj("mj_1e3", num("1e3"));
+}
+
+fn sec_pure_d() {
+    mj("mj_neg0", num("-0"));
+    mj("mj_0", num("0"));
+    mj("mj_max", num("4611686018427387903"));
+    mj("mj_over", num("4611686018427387904"));
+    mj("mj_negmax", num("-4611686018427387904"));
+    mj("mj_hex", num("0x10"));
+    mj("mj_oct", num("0o17"));
+    mj("mj_bin", num("0b101"));
+    mj("mj_us1", num("1_000"));
+    mj("mj_us2", num("1__2"));
+    mj("mj_us3", num("1_"));
+    mj("mj_us4", num("_1"));
+    mj("mj_us5", num("0x_1"));
+}
+
+fn sec_pure_e() -> SecPureEOut {
+    mj("mj_plus", num("+12"));
+    mj("mj_sp1", num(" 12"));
+    mj("mj_1em3", num("1e-3"));
+    mj("mj_half", num("0.5"));
+    mj("mj_big", num("9007199254740993"));
+    mj("mj_str", JsonT::JString(ca_s("hi")));
+    mj("mj_bool", JsonT::JBool(true));
+    mj("mj_null", JsonT::JNull);
+    let ma: Vec<JsonT> = Vec::new();
+    ma.push(num("1")); ma.push(num("2.5"));
+    mj("mj_arr", JsonT::JArray(ma));
+    let mo: Vec<JsonTField> = Vec::new();
+    mo.push(JsonTField { key: ca_s("a"), value: num("1e2") });
+    return SecPureEOut { mo: mo };
+}
+
+fn sec_pure_f(mo: Vec<JsonTField>) {
+    mo.push(JsonTField { key: ca_s("b"), value: JsonT::JString(ca_s("x")) });
+    mj("mj_obj", JsonT::JObject(mo));
+    line("rt_1", render_jt(ca_json_of_message(ca_message_of_json(num("3.50")))));
+    line("rt_2", render_jt(ca_json_of_message(ca_message_of_json(num("1e3")))));
+    line("rt_3", render_jt(ca_json_of_message(ca_message_of_json(num("0.00001")))));
+    line("rt_4", render_jt(ca_json_of_message(ca_message_of_json(num("123456789")))));
+    lim("lim1", "rate-limit");
+    lim("lim2", "x-rate-limit-y");
+    lim("lim3", "quota-exceeded");
+    lim("lim4", "foo-limit");
+    lim("lim5", "limit");
+    lim("lim6", "-limit");
+    lim("lim7", "ratelimit");
+}
+
+fn sec_pure_g() {
+    lim("lim8", "RATE-LIMIT");
+    lim("lim9", "a-quota");
+    lim("lim10", "x-limitx");
+    lim("lim11", "limi");
+    lim("lim12", "provider.rate-limit");
+    lim("lim13", "");
+    lim("lim14", "quota");
+    lim("lim15", "xquota");
+    lim("lim16", "limit-");
+    title("t1", ca_s("hello"));
+    title("t2", ca_s("  hello\nworld  "));
+    title("t3", ca_s(""));
+    title("t4", ca_s("   "));
+}
+
+fn sec_pure_h() {
+    title("t5", ca_s("\n\nabc"));
+    title("t6", ca_s("abc\r\ndef"));
+    title("t7", rep_str(ca_s("a"), 60));
+    title("t8", rep_str(ca_s("a"), 61));
+    title("t9", str_cat(rep_str(ca_s("a"), 59), ca_s("éb")));
+    title("t10", rep_str(ca_s("é"), 61));
+    title("t11", rep_str(ca_s("😀"), 61));
+    title("t12", rep_byte(255, 61));
+    title("t13", str_cat(bytes2(195, 40), ca_s("abc")));
+    title("t14", rep_str(bytes2(195, 40), 61));
+    title("t15", str_cat(rep_str(ca_s("a"), 60), rep_byte(195, 1)));
+    title("t16", str_cat(str_cat(rep_str(ca_s("a"), 59), ca_s("é")), ca_s("zz")));
+    title("t17", str_cat(str_cat(rep_byte(12, 1), ca_s(" hello ")), rep_byte(12, 1)));
+}
+
+fn sec_pure_i() {
+    title("t18", ca_s("\t spaced out \t"));
+    title("t19", str_cat(rep_str(ca_s("a"), 59), ca_s("€z")));
+    title("t20", str_cat(bytes3(237, 160, 128), ca_s("abc")));
+    line_b("frame_s", ca_frame(ca_s("do x"), true));
+    line_b("frame_u", ca_frame(ca_s("do x"), false));
+    line_b("frame_empty", ca_frame(ca_s(""), false));
+    line_b("frame_multi", ca_frame(ca_s("multi\nline"), true));
+    line_b("follow_up", ca_follow_up_structured(ca_s("next q")));
+    line("mk1", render_jt(ca_marker_json(ca_s("ses_x"), ca_s("agent"), false, ca_dummy_output(), false)));
+    line("mk2", render_jt(ca_marker_json(ca_s("ses_x"), ca_s("worker"), true, output_answer(), false)));
+    line("mk3", render_jt(ca_marker_json(ca_s("ses_x"), ca_s("agent"), true, wrapped_str_output(), true)));
+    line("mk4", render_jt(ca_marker_json(ca_s("ses_x"), ca_s("agent"), false, ca_dummy_output(), false)));
+    line("mk5", render_jt(ca_marker_json(ca_s("ses_x"), ca_s("agent"), false, ca_dummy_output(), true)));
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// ---------- check_output ----------
+
+fn chk(name: string, output: CaOutput, value: Json) {
+    let r: CaCheckRes = ca_check_output(output, value);
+    if r.ok { line(name, str_cat(ca_s("OK "), render(r.value))); }
+    else { line(name, str_cat(str_cat(ca_s("ERR ["), esc(r.issues)), ca_s("]"))); };
+}
+
+fn sec_check() {
+    sec_check_a();
+    sec_check_b();
+    sec_check_c();
+    let o_d: SecCheckDOut = sec_check_d();
+    let o_e: SecCheckEOut = sec_check_e(o_d.s_nested);
+    let o_f: SecCheckFOut = sec_check_f(o_e.wi);
+    sec_check_g(o_f.s_deep);
+}
+
+struct SecCheckDOut {
+    s_nested: CaOutput,
+}
+
+struct SecCheckEOut {
+    wi: CaOutputRes,
+}
+
+struct SecCheckFOut {
+    s_deep: CaOutput,
+}
+
+fn sec_check_a() {
+    section("check");
+    chk("chk1", output_answer(), jobj1(jfld("answer", ji(42))));
+    chk("chk2", output_answer(), jobj1(jfld("answer", js("x"))));
+    chk("chk3", output_answer(), jobj0());
+    chk("chk4", plain(schema_answer_ap()), jobj2(jfld("answer", ji(1)), jfld("extra", ji(2))));
+    chk("chk5", plain(schema_answer_ap()), jobj2(jfld("answer", js("x")), jfld("extra", ji(1))));
+    chk("chk6", output_answer(), ji(5));
+    let s_len: CaOutput = plain(jobj3(jfld("type", js("string")), jfld("minLength", ji(3)), jfld("maxLength", ji(5))));
+    chk("chk7", s_len, js("ab"));
+    chk("chk8", plain(jobj3(jfld("type", js("string")), jfld("minLength", ji(3)), jfld("maxLength", ji(5)))), js("abcdef"));
+    chk("chk9", plain(jobj3(jfld("type", js("string")), jfld("minLength", ji(3)), jfld("maxLength", ji(5)))), js("éé"));
+    chk("chk10", plain(jobj3(jfld("type", js("string")), jfld("minLength", ji(3)), jfld("maxLength", ji(5)))), js("é"));
+    chk("chk11", plain(jobj3(jfld("type", js("string")), jfld("minLength", ji(3)), jfld("maxLength", ji(5)))), js("abcde"));
+}
+
+fn sec_check_b() {
+    let s_num: CaOutput = plain(jobj3(jfld("type", js("number")), jfld("minimum", ji(5)), jfld("maximum", ji(10))));
+    chk("chk12", s_num, ji(3));
+    chk("chk13", plain(jobj3(jfld("type", js("number")), jfld("minimum", ji(5)), jfld("maximum", ji(10)))), ji(12));
+    chk("chk14", plain(jobj3(jfld("type", js("number")), jfld("minimum", ji(5)), jfld("maximum", ji(10)))), jf("5.5"));
+    chk("chk15", plain(jobj3(jfld("type", js("number")), jfld("minimum", ji(5)), jfld("maximum", ji(10)))), js("7"));
+    let s_excl: CaOutput = plain(jobj3(jfld("type", js("number")), jfld("exclusiveMinimum", ji(5)), jfld("exclusiveMaximum", jf("2.5"))));
+    chk("chk16", s_excl, ji(5));
+    chk("chk17", plain(jobj3(jfld("type", js("number")), jfld("exclusiveMinimum", ji(5)), jfld("exclusiveMaximum", jf("2.5")))), jf("2.5"));
+    chk("chk18", plain(jobj3(jfld("type", js("number")), jfld("exclusiveMinimum", ji(5)), jfld("exclusiveMaximum", jf("2.5")))), jf("3.0"));
+    chk("chk19", plain(jobj1(jfld("minimum", jf("2.5")))), ji(2));
+    let s_int: CaOutput = plain(jobj1(jfld("type", js("integer"))));
+    chk("chk20", s_int, jf("3.0"));
+    chk("chk21", plain(jobj1(jfld("type", js("integer")))), jf("3.5"));
+}
+
+fn sec_check_c() {
+    chk("chk22", plain(jobj1(jfld("type", js("integer")))), jf("inf"));
+    chk("chk23", plain(jobj1(jfld("type", js("integer")))), jf("nan"));
+    chk("chk24", plain(jobj1(jfld("type", js("integer")))), jf("-4.0"));
+    let s_const: CaOutput = plain(jobj1(jfld("const", jobj1(jfld("a", ji(1))))));
+    chk("chk25", s_const, jobj1(jfld("a", ji(1))));
+    chk("chk26", plain(jobj1(jfld("const", jobj1(jfld("a", ji(1)))))), jobj1(jfld("a", ji(2))));
+    let s_enum: CaOutput = plain(jobj1(jfld("enum", jarr3(ji(1), js("x"), jb(true)))));
+    chk("chk27", s_enum, ji(2));
+    chk("chk28", plain(jobj1(jfld("enum", jarr3(ji(1), js("x"), jb(true))))), js("x"));
+    chk("chk29", plain(jobj1(jfld("enum", jarr3(ji(1), js("x"), jb(true))))), jf("1.0"));
+    let s_any: CaOutput = plain(jobj1(jfld("anyOf", jarr2(jobj1(jfld("type", js("string"))), jobj1(jfld("type", js("integer")))))));
+    chk("chk30", s_any, jb(true));
+    chk("chk31", plain(jobj1(jfld("anyOf", jarr2(jobj1(jfld("type", js("string"))), jobj1(jfld("type", js("integer"))))))), ji(3));
+}
+
+fn sec_check_d() -> SecCheckDOut {
+    let s_one: CaOutput = plain(jobj1(jfld("oneOf", jarr2(jobj1(jfld("type", js("number"))), jobj1(jfld("type", js("integer")))))));
+    chk("chk32", s_one, ji(3));
+    chk("chk33", plain(jobj1(jfld("oneOf", jarr2(jobj1(jfld("type", js("number"))), jobj1(jfld("type", js("integer"))))))), jf("3.5"));
+    let s_all: CaOutput = plain(jobj1(jfld("allOf", jarr2(jobj1(jfld("minimum", ji(5))), jobj1(jfld("maximum", ji(3)))))));
+    chk("chk34", s_all, ji(4));
+    chk("chk35", plain(jobj1(jfld("allOf", jarr2(jobj1(jfld("minimum", ji(5))), jobj1(jfld("maximum", ji(3))))))), ji(6));
+    let s_types: CaOutput = plain(jobj1(jfld("type", jarr2(js("string"), js("null")))));
+    chk("chk36", s_types, ji(5));
+    chk("chk37", plain(jobj1(jfld("type", jarr2(js("string"), js("null"))))), Json::Null);
+    let s_items: CaOutput = plain(jobj2(jfld("type", js("array")), jfld("items", jobj1(jfld("type", js("integer"))))));
+    chk("chk38", s_items, jarr3(ji(1), js("x"), jf("2.5")));
+    chk("chk39", plain(jobj2(jfld("type", js("array")), jfld("items", jobj1(jfld("type", js("integer")))))), jarr0());
+    let s_nested: CaOutput = plain(jobj2(jfld("type", js("object")), jfld("properties", jobj1(jfld("list", jobj2(jfld("type", js("array")), jfld("items", jobj1(jfld("type", js("string"))))))))));
+    return SecCheckDOut { s_nested: s_nested };
+}
+
+fn sec_check_e(s_nested: CaOutput) -> SecCheckEOut {
+    chk("chk40", s_nested, jobj1(jfld("list", jarr2(js("a"), ji(3)))));
+    let many_props: Vec<JsonField> = Vec::new();
+    let many_value: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < 10 {
+        let k: Str = str_cat(ca_s("p"), ca_i64(i));
+        many_props.push(JsonField { key: k, value: jobj1(jfld("type", js("integer"))) });
+        many_value.push(JsonField { key: k, value: js("x") });
+        i = i + 1;
+    }
+    chk("chk41", plain(jobj2(jfld("type", js("object")), jfld("properties", Json::Obj(many_props)))), Json::Obj(many_value));
+    let wi: CaOutputRes = ca_compile_output(jobj1(jfld("type", js("integer"))));
+    chk("chk42", ca_clone_output(&wi.output), jobj1(jfld("value", ji(5))));
+    return SecCheckEOut { wi: wi };
+}
+
+fn sec_check_f(wi: CaOutputRes) -> SecCheckFOut {
+    chk("chk43", ca_clone_output(&wi.output), jobj0());
+    chk("chk44", ca_clone_output(&wi.output), jobj2(jfld("value", ji(5)), jfld("extra", ji(1))));
+    chk("chk45", ca_clone_output(&wi.output), js("{\"value\": 7}"));
+    chk("chk46", ca_clone_output(&wi.output), js("7"));
+    chk("chk47", output_answer(), js("{\"answer\": 9}"));
+    chk("chk48", output_answer(), js("not json"));
+    chk("chk49", output_answer(), js("[1,2]"));
+    chk("chk50", plain(jobj1(jfld("const", jf("0.0")))), jf("-0.0"));
+    chk("chk51", plain(jobj1(jfld("const", jf("nan")))), jf("nan"));
+    chk("chk52", plain(jobj2(jfld("type", js("object")), jfld("additionalProperties", jobj1(jfld("type", js("integer")))))), jobj2(jfld("a", ji(1)), jfld("b", js("x"))));
+    chk("chk53", plain(jobj1(jfld("properties", jobj1(jfld("a", jobj1(jfld("type", js("string")))))))), ji(5));
+    chk("chk54", plain(jobj1(jfld("required", jarr2(ji(1), js("a"))))), jobj0());
+    let s_deep: CaOutput = plain(jobj2(jfld("type", js("object")), jfld("properties", jobj1(jfld("outer", jobj3(jfld("type", js("object")), jfld("properties", jobj1(jfld("inner", jobj1(jfld("type", js("boolean")))))), jfld("required", jarr1(js("inner")))))))));
+    return SecCheckFOut { s_deep: s_deep };
+}
+
+fn sec_check_g(s_deep: CaOutput) {
+    chk("chk55", s_deep, jobj1(jfld("outer", jobj1(jfld("inner", ji(1))))));
+    chk("chk56", s_deep, jobj1(jfld("outer", jobj0())));
+    chk("chk57", plain(jobj1(jfld("type", js("number")))), js("42"));
+    chk("chk58", plain(jobj1(jfld("type", js("number")))), js("\"x\""));
+    chk("chk59", plain(jobj1(jfld("type", js("boolean")))), js("true"));
+    chk("chk60", plain(jobj1(jfld("type", js("weird")))), ji(1));
+}
+
+
+
+
+
+
+
+
+
+
+
+
+// ---------- compile / agent_input_of_args ----------
+
+fn comp(name: string, schema: Json) {
+    let r: CaOutputRes = ca_compile_output(schema);
+    if r.ok { line(name, str_cat(ca_s("OK "), render_output(&r.output))); }
+    else { line(name, str_cat(str_cat(ca_s("ERR ["), esc(r.err)), ca_s("]"))); };
+}
+
+fn inp(name: string, args: Vec<Json>) {
+    let r: CaInputRes = ca_agent_input_of_args(args);
+    if !r.ok { line(name, str_cat(str_cat(ca_s("ERR ["), esc(r.err)), ca_s("]"))); return; };
+    let i: CaAgentInput = r.input;
+    let out: Str = str_cat(ca_s("OK prompt=["), esc(i.prompt));
+    out = str_cat(out, ca_s("] agent=")); out = str_cat(out, opt_str(i.agent));
+    out = str_cat(out, ca_s(" model=")); out = str_cat(out, opt_str(i.model));
+    out = str_cat(out, ca_s(" label=")); out = str_cat(out, opt_str(i.label));
+    out = str_cat(out, ca_s(" retries=")); out = str_cat(out, ca_i64(i.retries));
+    out = str_cat(out, ca_s(" out="));
+    if i.has_output { out = str_cat(out, render_output(&i.output)); } else { out = str_cat(out, ca_s("-")); };
+    line(name, out);
+}
+
+fn sec_compile() {
+    sec_compile_a();
+}
+
+fn sec_compile_a() {
+    section("compile");
+    comp("co1", schema_answer());
+    comp("co2", jobj1(jfld("type", js("string"))));
+    comp("co3", jobj4(jfld("$schema", js("s")), jfld("$id", js("i")), jfld("type", js("integer")), jfld("minimum", ji(2))));
+    comp("co4", ji(3));
+    comp("co5", jobj1(jfld("type", jarr1(js("object")))));
+    comp("co6", jobj0());
+    comp("co7", jobj2(jfld("definitions", jobj0()), jfld("type", js("object"))));
+    comp("co8", js("schema"));
+    sec_compile_a2();
+}
+
+fn sec_compile_a2() {
+    inp("in1", args1(js("p")));
+    let in2f: Vec<JsonField> = Vec::new();
+    jpush(&in2f, jfld("agent", js("explore")));
+    jpush(&in2f, jfld("model", js("prov/m2")));
+    jpush(&in2f, jfld("label", js("L")));
+    jpush(&in2f, jfld("retries", ji(2)));
+    jpush(&in2f, jfld("schema", jobj1(jfld("type", js("string")))));
+    inp("in2", args2(js("p"), Json::Obj(in2f)));
+    sec_compile_b();
+    sec_compile_b2();
+}
+
+fn sec_compile_b() {
+    inp("in3", args2(js("p"), jobj1(jfld("retries", ji(0)))));
+    inp("in4", args2(js("p"), jobj1(jfld("retries", ji(3)))));
+    inp("in5", args2(js("p"), jobj1(jfld("retries", ji(4)))));
+    inp("in6", args2(js("p"), jobj1(jfld("schema", ji(5)))));
+    inp("in7", args0());
+    inp("in8", args1(Json::Null));
+    inp("in9", args2(js("p"), Json::Null));
+}
+
+fn sec_compile_b2() {
+    inp("in10", args2(js("p"), jobj1(jfld("agent", Json::Null))));
+    inp("in11", args1(js("  ")));
+    inp("in12", args2(js("p"), jobj1(jfld("bogus", js("y")))));
+    inp("in13", args2(js("p"), js("opts")));
+    inp("in14", args2(js("p"), jobj1(jfld("retries", jf("1.0")))));
+    inp("in15", args2(js("p"), jobj1(jfld("schema", schema_answer()))));
+    inp("in16", args2(js("p"), jobj1(jfld("label", ji(3)))));
+    inp("in17", args1(ji(3)));
+    inp("in18", args2(js("p"), jobj1(jfld("retries", ji(-1)))));
+}
+
+// ---------- low_variant / notice ----------
+
+fn lv(env: &CaEnv, name: string, has: bool, id: string, provider: string, variant: Option<Str>) {
+    let r: CaOptMRef = ca_low_variant(env, has, CaMRef { id: ca_s(id), provider: ca_s(provider), variant: variant });
+    line(name, render_model(r.has, r.model));
+}
+
+fn nt(name: string, id: string, status: string, has_out: bool, out: string, has_err: bool, err: string) {
+    let n: CaNotice = ca_notice(ca_s(id), ca_s(status), has_out, ca_s(out), has_err, ca_s(err));
+    let o: Str = str_cat(ca_s("desc="), esc(n.description));
+    o = str_cat(o, ca_s(" text=["));
+    o = str_cat(o, esc(n.text));
+    o = str_cat(o, ca_s("] meta="));
+    line(name, str_cat(o, render(n.metadata)));
+}
+
+fn sec_low_notice(env: &CaEnv) {
+    section("lowvariant");
+    lv(env, "lv1", false, "", "", None);
+    lv(env, "lv2", true, "m1", "prov", None);
+    lv(env, "lv3", true, "m2", "prov", None);
+    lv(env, "lv4", true, "m3", "prov", None);
+    lv(env, "lv5", true, "m9", "prov", None);
+    lv(env, "lv6", true, "m1", "prov", Some(ca_s("high")));
+    lv(env, "lv7", true, "m1", "other", None);
+    lv(env, "lv8", true, "gm", "prov", None);
+    section("notice");
+    nt("nt1", "cm_1", "running", false, "", false, "");
+    nt("nt2", "cm_1", "completed", true, "out", true, "err");
+    nt("nt3", "cm_1", "failed", false, "", true, "bad");
+    nt("nt4", "cm_1", "completed", false, "", false, "");
+    nt("nt5", "cm_1", "cancelled", false, "", false, "");
+    nt("nt6", "cm_1", "running", true, "out", false, "");
+    line_b("ni1", ca_notice_id(ca_s("cmr_abc")));
+    line_b("ni2", ca_notice_id(ca_s("cm_xyz")));
+    line_b("ni3", ca_notice_id(ca_s("job1")));
+    line_b("ni4", ca_notice_id(ca_s("cmr_")));
+    line_b("ni5", ca_notice_id(ca_s("cm")));
+    line_b("ni6", ca_notice_id(ca_s("cmr")));
+    line_b("ni7", ca_notice_id(ca_s("cmm_x")));
+    line_b("ni8", ca_notice_id(ca_s("cmr_cmr_x")));
+}
+
+// ---------- marker / session pure ----------
+
+fn marker_str(env: &CaEnv, idx: i64) -> Str {
+    let m: CaMarker = ca_marker_of(&env.core.store.sessions[idx], &env.core.store.meta[idx]);
+    if !m.has { return ca_s("none"); };
+    let mv: JsonT = JsonT::JObject(m.fields);
+    return render_jt(mv);
+}
+
+fn expected_str(env: &CaEnv, idx: i64) -> Str {
+    let o: CaOptOutput = ca_expected_output(&env.core.store.sessions[idx], &env.core.store.meta[idx]);
+    if !o.has { return ca_s("none"); };
+    return render_output(&o.output);
+}
+
+fn sess_checks(env: &CaEnv, name: string, idx: i64) {
+    let out: Str = str_cat(ca_s("marker="), marker_str(env, idx));
+    out = str_cat(out, ca_s(" expected=")); out = str_cat(out, expected_str(env, idx));
+    out = str_cat(out, ca_s(" worker=")); out = str_cat(out, bool_str(ca_is_worker_session(&env.core.store.sessions[idx], &env.core.store.meta[idx])));
+    out = str_cat(out, ca_s(" closed=")); out = str_cat(out, bool_str(ca_is_closed_worker(&env.core.store.sessions[idx], &env.core.store.meta[idx])));
+    out = str_cat(out, ca_s(" open=")); out = str_cat(out, bool_str(ca_require_open(env, idx)));
+    line(name, out);
+}
+
+fn mk_session(env: &CaEnv, has_parent: bool, parent_id: Str, has_model: bool, model: CaMRef) -> i64 {
+    let r: CaStoreRes = ca_store_create(env, has_parent, parent_id, false, str_empty(), has_model, model, false, str_empty());
+    return r.idx;
+}
+
+fn set_meta_marker(env: &CaEnv, idx: i64, fields: Vec<JsonTField>) {
+    let meta: Vec<JsonTField> = Vec::new();
+    meta.push(JsonTField { key: ca_s("codemodeAgent"), value: JsonT::JObject(fields) });
+    env.core.store.meta[idx].metadata = meta;
+    env.core.store.sessions[idx].has_metadata = true;
+}
+
+fn sec_marker(env: &CaEnv) {
+    let o_a: SecMarkerAOut = sec_marker_a(env);
+    let o_b: SecMarkerBOut = sec_marker_b(env, o_a.s_plain, o_a.s_inherited);
+    let o_c: SecMarkerCOut = sec_marker_c(env, o_b.s_plain, o_b.s_closed);
+    let o_d: SecMarkerDOut = sec_marker_d(env, o_c.s_plain, o_c.s_nokind);
+    let o_e: SecMarkerEOut = sec_marker_e(env, o_d.s_plain);
+    sec_marker_f(env, o_e.s_plain, o_e.plain_id);
+}
+
+struct SecMarkerAOut {
+    s_plain: i64,
+    s_inherited: i64,
+}
+
+struct SecMarkerBOut {
+    s_plain: i64,
+    s_closed: i64,
+}
+
+struct SecMarkerCOut {
+    s_plain: i64,
+    s_nokind: i64,
+}
+
+struct SecMarkerDOut {
+    s_plain: i64,
+}
+
+struct SecMarkerEOut {
+    s_plain: i64,
+    plain_id: Str,
+}
+
+fn sec_marker_a(env: &CaEnv) -> SecMarkerAOut {
+    section("marker");
+    let s_plain: i64 = mk_session(env, true, ca_s("ses_1"), false, ca_dummy_model());
+    sess_checks(env, "m_plain", s_plain);
+    let s_agent: i64 = mk_session(env, true, ca_s("ses_1"), false, ca_dummy_model());
+    ca_set_marker(env, s_agent, ca_s("agent"), true, output_answer(), false);
+    sess_checks(env, "m_agent", s_agent);
+    dump_session(env, s_agent);
+    line("m_agent_so_ok", sres_str(ca_structured_output_handler(&env.core.store.sessions[s_agent], &env.core.store.meta[s_agent], jobj1(jfld("answer", ji(1))))));
+    line("m_agent_so_bad", sres_str(ca_structured_output_handler(&env.core.store.sessions[s_agent], &env.core.store.meta[s_agent], jobj1(jfld("answer", js("x"))))));
+    line("m_plain_so", sres_str(ca_structured_output_handler(&env.core.store.sessions[s_plain], &env.core.store.meta[s_plain], jobj0())));
+    let s_inherited: i64 = mk_session(env, true, ca_s("ses_1"), false, ca_dummy_model());
+    env.core.store.meta[s_inherited].metadata = env.core.store.meta[s_agent].metadata;
+    env.core.store.sessions[s_inherited].has_metadata = env.core.store.sessions[s_agent].has_metadata;
+    return SecMarkerAOut { s_plain: s_plain, s_inherited: s_inherited };
+}
+
+fn sec_marker_b(env: &CaEnv, s_plain: i64, s_inherited: i64) -> SecMarkerBOut {
+    sess_checks(env, "m_inherited", s_inherited);
+    let s_malformed: i64 = mk_session(env, true, ca_s("ses_1"), false, ca_dummy_model());
+    let mf: Vec<JsonTField> = Vec::new();
+    mf.push(JsonTField { key: ca_s("childID"), value: JsonT::JString(env.core.store.sessions[s_malformed].id) });
+    mf.push(JsonTField { key: ca_s("structured"), value: JsonT::JString(ca_s("yes")) });
+    mf.push(JsonTField { key: ca_s("kind"), value: JsonT::JString(ca_s("agent")) });
+    set_meta_marker(env, s_malformed, mf);
+    sess_checks(env, "m_malformed", s_malformed);
+    let s_nostruct: i64 = mk_session(env, true, ca_s("ses_1"), false, ca_dummy_model());
+    ca_set_marker(env, s_nostruct, ca_s("agent"), false, ca_dummy_output(), false);
+    sess_checks(env, "m_nostruct", s_nostruct);
+    line("m_nostruct_so", sres_str(ca_structured_output_handler(&env.core.store.sessions[s_nostruct], &env.core.store.meta[s_nostruct], jobj0())));
+    let s_closed: i64 = mk_session(env, true, ca_s("ses_1"), false, ca_dummy_model());
+    return SecMarkerBOut { s_plain: s_plain, s_closed: s_closed };
+}
+
+fn sec_marker_c(env: &CaEnv, s_plain: i64, s_closed: i64) -> SecMarkerCOut {
+    ca_set_marker(env, s_closed, ca_s("agent"), true, output_answer(), true);
+    sess_checks(env, "m_closed", s_closed);
+    let s_worker: i64 = mk_session(env, true, ca_s("ses_1"), false, ca_dummy_model());
+    ca_set_marker(env, s_worker, ca_s("worker"), false, ca_dummy_output(), false);
+    sess_checks(env, "m_worker", s_worker);
+    let s_rootworker: i64 = mk_session(env, false, str_empty(), false, ca_dummy_model());
+    ca_set_marker(env, s_rootworker, ca_s("worker"), false, ca_dummy_output(), false);
+    sess_checks(env, "m_rootworker", s_rootworker);
+    let s_nokind: i64 = mk_session(env, true, ca_s("ses_1"), false, ca_dummy_model());
+    let nf: Vec<JsonTField> = Vec::new();
+    nf.push(JsonTField { key: ca_s("childID"), value: JsonT::JString(env.core.store.sessions[s_nokind].id) });
+    nf.push(JsonTField { key: ca_s("structured"), value: JsonT::JBool(false) });
+    set_meta_marker(env, s_nokind, nf);
+    return SecMarkerCOut { s_plain: s_plain, s_nokind: s_nokind };
+}
+
+fn sec_marker_d(env: &CaEnv, s_plain: i64, s_nokind: i64) -> SecMarkerDOut {
+    sess_checks(env, "m_nokind", s_nokind);
+    let s_noschema: i64 = mk_session(env, true, ca_s("ses_1"), false, ca_dummy_model());
+    let sf: Vec<JsonTField> = Vec::new();
+    sf.push(JsonTField { key: ca_s("childID"), value: JsonT::JString(env.core.store.sessions[s_noschema].id) });
+    sf.push(JsonTField { key: ca_s("structured"), value: JsonT::JBool(true) });
+    sf.push(JsonTField { key: ca_s("kind"), value: JsonT::JString(ca_s("agent")) });
+    set_meta_marker(env, s_noschema, sf);
+    sess_checks(env, "m_noschema", s_noschema);
+    let s_wrapped: i64 = mk_session(env, true, ca_s("ses_1"), false, ca_dummy_model());
+    ca_set_marker(env, s_wrapped, ca_s("agent"), true, wrapped_str_output(), false);
+    sess_checks(env, "m_wrapped", s_wrapped);
+    line("m_wrapped_so_ok", sres_str(ca_structured_output_handler(&env.core.store.sessions[s_wrapped], &env.core.store.meta[s_wrapped], jobj1(jfld("value", js("hi"))))));
+    line("m_wrapped_so_bad", sres_str(ca_structured_output_handler(&env.core.store.sessions[s_wrapped], &env.core.store.meta[s_wrapped], jobj1(jfld("value", ji(3))))));
+    return SecMarkerDOut { s_plain: s_plain };
+}
+
+fn sec_marker_e(env: &CaEnv, s_plain: i64) -> SecMarkerEOut {
+    let s_otherkind: i64 = mk_session(env, true, ca_s("ses_1"), false, ca_dummy_model());
+    ca_set_marker(env, s_otherkind, ca_s("supervisor"), false, ca_dummy_output(), false);
+    sess_checks(env, "m_otherkind", s_otherkind);
+    let plain_id: Str = env.core.store.sessions[s_plain].id;
+    ca_mark_stopping(env, plain_id);
+    ca_mark_stopping(env, plain_id);
+    line("stop1", bool_str(ca_is_stopping(env, plain_id)));
+    line("stop_open1", bool_str(ca_require_open(env, s_plain)));
+    ca_unmark_stopping(env, plain_id);
+    line("stop2", bool_str(ca_is_stopping(env, plain_id)));
+    ca_unmark_stopping(env, plain_id);
+    line("stop3", bool_str(ca_is_stopping(env, plain_id)));
+    ca_unmark_stopping(env, plain_id);
+    return SecMarkerEOut { s_plain: s_plain, plain_id: plain_id };
+}
+
+fn sec_marker_f(env: &CaEnv, s_plain: i64, plain_id: Str) {
+    line("stop4", bool_str(ca_is_stopping(env, plain_id)));
+    line("stop_open2", bool_str(ca_require_open(env, s_plain)));
+    ca_stop_marked(env, plain_id);
+    line("stop5", bool_str(ca_is_stopping(env, plain_id)));
+    env.core.store.sessions[s_plain].has_archived = true;
+    line("archived_open", bool_str(ca_require_open(env, s_plain)));
+    line("open_worker_plain", bool_str(ca_is_open_worker(env, plain_id)));
+    dump_logs(env);
+}
+
+
+
+
+
+
+
+
+
+
+
+// ---------- prepare / depth ----------
+
+fn sec_prepare(env: &CaEnv) {
+    let o_a: SecPrepareAOut = sec_prepare_a(env);
+    let o_b: SecPrepareBOut = sec_prepare_b(env, o_a.deep3, o_a.oa_parent);
+    sec_prepare_c(env, o_b.oa_parent);
+    sec_prepare_d(env);
+}
+
+struct SecPrepareAOut {
+    deep3: i64,
+    oa_parent: i64,
+}
+
+struct SecPrepareBOut {
+    oa_parent: i64,
+}
+
+fn mk_ghost(env: &CaEnv) {
+    ca_push_session(env, ca_new_session(ca_s("ses_ghostchild"), true, ca_s("ses_ghost"), false, str_empty(), false, ca_dummy_model(), false, str_empty(), false, false));
+    ca_push_meta(env, Vec::new(), JsonT::JNull);
+    ca_push_msgs(env);
+}
+
+fn sec_prepare_a(env: &CaEnv) -> SecPrepareAOut {
+    section("prepare");
+    let deep1: i64 = mk_session(env, true, ca_s("ses_1"), false, ca_dummy_model());
+    let deep2: i64 = mk_session(env, true, env.core.store.sessions[deep1].id, false, ca_dummy_model());
+    let deep3: i64 = mk_session(env, true, env.core.store.sessions[deep2].id, false, ca_dummy_model());
+    let oa_parent: i64 = mk_session(env, false, str_empty(), true, CaMRef { id: ca_s("gpt"), provider: ca_s("openai"), variant: Some(ca_s("persistent")) });
+    mk_ghost(env);
+    return SecPrepareAOut { deep3: deep3, oa_parent: oa_parent };
+}
+
+fn sec_prepare_b(env: &CaEnv, deep3: i64, oa_parent: i64) -> SecPrepareBOut {
+    env.core.parent_id = ca_s("ses_nope");
+    line("p1", res_str(ca_agent_turn(env, ai("x"))));
+    env.core.parent_id = env.core.store.sessions[deep3].id;
+    line("p2", res_str(ca_agent_turn(env, ai("x"))));
+    env.core.parent_id = ca_s("ses_1");
+    env.core.depth_limit = 0;
+    line("p3", res_str(ca_agent_turn(env, ai("x"))));
+    env.core.depth_limit = 2;
+    env.core.parent_id = env.core.store.sessions[deep3].id;
+    env.core.depth_limit = 3;
+    line("p3b", res_str(ca_agent_turn(env, ai("x"))));
+    env.core.depth_limit = 4;
+    push_run_ok(env, mvec1(amsg("msg_p4", "deep ok")));
+    return SecPrepareBOut { oa_parent: oa_parent };
+}
+
+fn sec_prepare_c(env: &CaEnv, oa_parent: i64) {
+    line("p4", res_str(ca_agent_turn(env, ai("deep task"))));
+    dump_by_id(env, "ses_18");
+    env.core.parent_id = ca_s("ses_1");
+    env.core.depth_limit = 2;
+    line("p5", res_str(ca_agent_turn(env, agent_input(ca_s("x"), Some(ca_s("nope")), None, None, false, ca_dummy_output(), 0))));
+    line("p6", res_str(ca_agent_turn(env, agent_input(ca_s("x"), Some(ca_s("build")), None, None, false, ca_dummy_output(), 0))));
+    line("p7", res_str(ca_agent_turn(env, agent_input(ca_s("x"), Some(ca_s("denied")), None, None, false, ca_dummy_output(), 0))));
+    line("p8", res_str(ca_agent_turn(env, agent_input(ca_s("x"), None, Some(ca_s("noslash")), None, false, ca_dummy_output(), 0))));
+    push_run_ok(env, mvec1(amsg("msg_p9", "model ok")));
+    line("p9", res_str(ca_agent_turn(env, agent_input(ca_s("model task"), Some(ca_s("explore")), Some(ca_s("prov/m9#low")), None, false, ca_dummy_output(), 0))));
+    dump_by_id(env, "ses_19");
+    env.core.parent_id = env.core.store.sessions[oa_parent].id;
+    push_run_ok(env, mvec1(amsg("msg_p10", "oa ok")));
+}
+
+fn sec_prepare_d(env: &CaEnv) {
+    line("p10", res_str(ca_agent_turn(env, agent_input(ca_s("oa task"), Some(ca_s("explore")), None, None, false, ca_dummy_output(), 0))));
+    dump_by_id(env, "ses_20");
+    env.core.parent_id = ca_s("ses_1");
+    push_run_ok(env, mvec1(amsg("msg_p11", "inh ok")));
+    line("p11", res_str(ca_agent_turn(env, agent_input(ca_s("inh task"), Some(ca_s("explore")), None, None, false, ca_dummy_output(), 0))));
+    dump_by_id(env, "ses_21");
+    env.core.parent_id = ca_s("ses_ghostchild");
+    push_run_ok(env, mvec1(amsg("msg_p12", "ghost ok")));
+    line("p12", res_str(ca_agent_turn(env, ai("ghost task"))));
+    dump_by_id(env, "ses_22");
+    env.core.parent_id = ca_s("ses_1");
+    push_run_ok(env, mvec1(amsg("msg_p13", "all ok")));
+    line("p13", res_str(ca_agent_turn(env, agent_input(ca_s("all task"), Some(ca_s("allmode")), None, None, false, ca_dummy_output(), 0))));
+    dump_by_id(env, "ses_23");
+    dump_logs(env);
+}
+
+
+
+
+
+
+
+
+
+// ---------- agent flows ----------
+
+fn sec_agent(env: &CaEnv) {
+    sec_agent_a(env);
+    sec_agent_b(env);
+    sec_agent_c(env);
+    sec_agent_d(env);
+    sec_agent_e(env);
+    sec_agent_f(env);
+    sec_agent_g(env);
+}
+
+fn sec_agent_a(env: &CaEnv) {
+    section("agent");
+    push_run_ok(env, mvec1(amsg("msg_a1", "did it")));
+    line("a1", res_str(ca_agent_turn(env, ai("do thing"))));
+    dump_by_id(env, "ses_24");
+    push_run_ok(env, mvec1(amsg_parts("msg_a2", cvec4(
+        so_tool(fld1(jfld("answer", js("x")))),
+        text_part("mid"),
+        so_tool(fld1(jfld("answer", ji(7)))),
+        tool_err_part(fld1(jfld("answer", ji(9))))))));
+    line("a2", res_str(ca_agent_turn(env, ai_out("compute", output_answer()))));
+    dump_by_id(env, "ses_25");
+    push_run_ok(env, mvec1(amsg("msg_a3a", "no tool")));
+    push_run_ok(env, mvec1(amsg_parts("msg_a3b", cvec1(so_tool(fld1(jfld("answer", ji(42))))))));
+}
+
+fn sec_agent_b(env: &CaEnv) {
+    line("a3", res_str(ca_agent_turn(env, ai_out("compute2", output_answer()))));
+    dump_by_id(env, "ses_26");
+    push_run_ok(env, mvec1(amsg("msg_a4a", "x")));
+    push_run_ok(env, mvec1(amsg("msg_a4b", "y")));
+    line("a4a", res_str(ca_agent_turn(env, agent_input(ca_s("compute3"), None, None, Some(ca_s("L3")), true, output_answer(), 0))));
+    dump_by_id(env, "ses_27");
+    push_run_ok(env, mvec1(amsg_parts("msg_a4c", cvec1(so_tool(fld1(jfld("answer", ji(5))))))));
+    line("a4b", res_str(ca_agent_turn(env, agent_input(ca_s("compute3"), None, None, Some(ca_s("L3")), true, output_answer(), 0))));
+    dump_by_id(env, "ses_27");
+    push_run_ok(env, mvec1(amsg_err("msg_a5", "provider.rate-limit", "slow down")));
+    line("a5", res_str(ca_agent_turn(env, ai("risky"))));
+    dump_by_id(env, "ses_28");
+    push_run_ok(env, mvec1(amsg_err("msg_a6a", "unknown", "kaput")));
+}
+
+fn sec_agent_c(env: &CaEnv) {
+    line("a6a", res_str(ca_agent_turn(env, ai("flaky"))));
+    dump_by_id(env, "ses_29");
+    push_run_ok(env, mvec1(amsg("msg_a6b", "recovered")));
+    line("a6b", res_str(ca_agent_turn(env, ai("flaky"))));
+    dump_by_id(env, "ses_29");
+    push_run_err(env, "boom", false);
+    line("a7", res_str(ca_agent_turn(env, ai("boom1"))));
+    dump_by_id(env, "ses_30");
+    push_run_err(env, "limited", true);
+    line("a8", res_str(ca_agent_turn(env, ai("boom2"))));
+    dump_by_id(env, "ses_31");
+    push_run_ok(env, mvec1(amsg("msg_a9a", "x")));
+    push_run_err(env, "second boom", false);
+}
+
+fn sec_agent_d(env: &CaEnv) {
+    line("a9", res_str(ca_agent_turn(env, ai_out("compute4", output_answer()))));
+    dump_by_id(env, "ses_32");
+    push_run_ok(env, mvec1(amsg("msg_a10a", "x")));
+    push_run_ok(env, mvec1(amsg_err("msg_a10b", "quota-exceeded", "no quota")));
+    line("a10", res_str(ca_agent_turn(env, ai_out("compute5", output_answer()))));
+    dump_by_id(env, "ses_33");
+    push_run_ok(env, mvec1(amsg_parts("msg_a11", cvec1(so_tool(fld1(jfld("value", js("hi"))))))));
+    line("a11", res_str(ca_agent_turn(env, ai_out("wrapme", wrapped_str_output()))));
+    dump_by_id(env, "ses_34");
+    push_run_ok(env, mvec1(amsg("msg_a12", "ok")));
+    line("a12", res_str(ca_agent_turn(env, agent_input(ca_s("long prompt here"), None, None, Some(ca_s("My Label")), false, ca_dummy_output(), 0))));
+    dump_by_id(env, "ses_35");
+    push_run_ok(env, mvec1(amsg("msg_a13", "ok")));
+}
+
+fn sec_agent_e(env: &CaEnv) {
+    line("a13", res_str(ca_agent_turn(env, agent_input(rep_str(ca_s("a"), 61), None, None, None, false, ca_dummy_output(), 0))));
+    dump_by_id(env, "ses_36");
+    push_run_ok(env, mvec0());
+    line("a14", res_str(ca_agent_turn(env, ai("silent"))));
+    dump_by_id(env, "ses_37");
+    push_run_ok(env, mvec2(amsg("msg_a15a", "first"), amsg_parts("msg_a15b", cvec3(text_part("sec"), reasoning_part("r"), text_part("ond")))));
+    line("a15", res_str(ca_agent_turn(env, ai("multi"))));
+    dump_by_id(env, "ses_38");
+    push_run_ok(env, mvec2(amsg_parts("msg_a16a", cvec1(so_tool(fld1(jfld("answer", ji(1)))))), amsg("msg_a16b", "later text")));
+    line("a16", res_str(ca_agent_turn(env, ai_out("compute6", output_answer()))));
+    dump_by_id(env, "ses_39");
+    push_run_ok(env, mvec1(amsg_parts("msg_a17a", cvec1(so_tool(fld1(jfld("answer", js("bad"))))))));
+    push_run_ok(env, mvec1(amsg_parts("msg_a17b", cvec1(so_tool(fld1(jfld("answer", ji(3))))))));
+}
+
+fn sec_agent_f(env: &CaEnv) {
+    line("a17", res_str(ca_agent_turn(env, ai_out("compute7", output_answer()))));
+    dump_by_id(env, "ses_40");
+    push_run_ok(env, mvec1(amsg("msg_a19", "again")));
+    line("a19", res_str(ca_agent_turn(env, ai("do thing"))));
+    dump_by_id(env, "ses_41");
+    ca_close_child(env, ca_store_get_idx(env, ca_s("ses_30")), ca_s("agent"));
+    push_run_ok(env, mvec1(amsg("msg_a20", "again ok")));
+    line("a20", res_str(ca_agent_turn(env, ai("boom1"))));
+    dump_by_id(env, "ses_30");
+    dump_by_id(env, "ses_42");
+    push_run_ok(env, mvec1(amsg_parts("msg_a21a", cvec1(tool_running_part(fld1(jfld("answer", ji(2))))))));
+    push_run_ok(env, mvec1(amsg_parts("msg_a21b", cvec1(so_tool(fld1(jfld("answer", ji(2))))))));
+    line("a21", res_str(ca_agent_turn(env, ai_out("compute8", output_answer()))));
+}
+
+fn sec_agent_g(env: &CaEnv) {
+    dump_by_id(env, "ses_43");
+    push_run_ok(env, mvec1(amsg_parts("msg_a22a", cvec1(other_tool(fld1(jfld("answer", ji(3))))))));
+    push_run_ok(env, mvec1(amsg_parts("msg_a22b", cvec1(so_tool(fld1(jfld("answer", ji(3))))))));
+    line("a22", res_str(ca_agent_turn(env, ai_out("compute9", output_answer()))));
+    dump_by_id(env, "ses_44");
+    dump_logs(env);
+}
+
+
+
+
+
+
+
+
+
+
+
+
+// ---------- worker flows ----------
+
+fn start_in(agent: Option<Str>, model: Option<Str>, label: Option<Str>) -> CaStartInput {
+    return CaStartInput { agent: agent, model: model, label: label };
+}
+
+fn ask_in(message: string, has_output: bool, output: CaOutput) -> CaAskInput {
+    return CaAskInput { message: ca_s(message), has_output: has_output, output: output, retries: 0 };
+}
+
+fn sec_worker(env: &CaEnv) {
+    let o_a: SecWorkerAOut = sec_worker_a(env);
+    let o_b: SecWorkerBOut = sec_worker_b(env, o_a.w1, o_a.w1_id);
+    let o_c: SecWorkerCOut = sec_worker_c(env, o_b.w1, o_b.w1_id);
+    let o_d: SecWorkerDOut = sec_worker_d(env, o_c.w2, o_c.w2_id);
+    sec_worker_e(env, o_d.w4, o_d.w4_id);
+}
+
+struct SecWorkerAOut {
+    w1: CaWorker,
+    w1_id: Str,
+}
+
+struct SecWorkerBOut {
+    w1: CaWorker,
+    w1_id: Str,
+}
+
+struct SecWorkerCOut {
+    w2: CaWorker,
+    w2_id: Str,
+}
+
+struct SecWorkerDOut {
+    w4: CaWorker,
+    w4_id: Str,
+}
+
+fn sec_worker_a(env: &CaEnv) -> SecWorkerAOut {
+    section("worker");
+    let sr1: CaStartRes = ca_start_worker(env, start_in(None, None, None));
+    let w1: CaWorker = sr1.worker;
+    let w1_id: Str = sr1.id;
+    line("w1_start", w1_id);
+    line("w1_open", bool_str(ca_is_open_worker(env, w1_id)));
+    dump_session(env, ca_store_get_idx(env, w1_id));
+    push_run_ok(env, mvec1(amsg("msg_w1a", "a1")));
+    line("w1_ask1", res_str(ca_worker_ask(env, &w1, ask_in("first q", false, ca_dummy_output()))));
+    push_run_ok(env, mvec1(amsg("msg_w1b", "a2")));
+    line("w1_ask2", res_str(ca_worker_ask(env, &w1, ask_in("second q", false, ca_dummy_output()))));
+    push_run_ok(env, mvec1(amsg_parts("msg_w1c", cvec1(so_tool(fld1(jfld("answer", ji(11))))))));
+    line("w1_ask3", res_str(ca_worker_ask(env, &w1, ask_in("third q", true, output_answer()))));
+    return SecWorkerAOut { w1: w1, w1_id: w1_id };
+}
+
+fn sec_worker_b(env: &CaEnv, w1: CaWorker, w1_id: Str) -> SecWorkerBOut {
+    dump_session(env, ca_store_get_idx(env, w1_id));
+    push_run_ok(env, mvec1(amsg("msg_w1d", "no")));
+    push_run_ok(env, mvec1(amsg_parts("msg_w1e", cvec1(so_tool(fld1(jfld("answer", ji(12))))))));
+    line("w1_ask4", res_str(ca_worker_ask(env, &w1, ask_in("fourth q", true, output_answer()))));
+    dump_session(env, ca_store_get_idx(env, w1_id));
+    env.core.jobs = Vec::new();
+    env.core.jobs.push(CaJobInfo { id: ca_s("cm_b"), session_id: w1_id, started_bits: gn_float_of_string(ca_s("2000.5")).bits });
+    env.core.jobs.push(CaJobInfo { id: ca_s("cm_a"), session_id: w1_id, started_bits: gn_float_of_string(ca_s("1000.25")).bits });
+    env.core.jobs.push(CaJobInfo { id: ca_s("cm_x"), session_id: ca_s("ses_1"), started_bits: gn_float_of_string(ca_s("500")).bits });
+    line("w1_jobs", res_str(ca_worker_jobs(env, &w1)));
+    line("w1_stop", res_str(ca_worker_stop(env, &w1)));
+    push_run_ok(env, mvec1(amsg("msg_w1f", "a5")));
+    line("w1_ask5", res_str(ca_worker_ask(env, &w1, ask_in("after stop", false, ca_dummy_output()))));
+    return SecWorkerBOut { w1: w1, w1_id: w1_id };
+}
+
+fn sec_worker_c(env: &CaEnv, w1: CaWorker, w1_id: Str) -> SecWorkerCOut {
+    ca_worker_close(env, &w1);
+    line("w1_open_after_close", bool_str(ca_is_open_worker(env, w1_id)));
+    dump_session(env, ca_store_get_idx(env, w1_id));
+    line("w1_ask6", res_str(ca_worker_ask(env, &w1, ask_in("again", false, ca_dummy_output()))));
+    let stops_before: i64 = len(env.logs.stop_log);
+    ca_worker_close(env, &w1);
+    line("w1_close_again_stops", ca_i64(len(env.logs.stop_log) - stops_before));
+    let sr2: CaStartRes = ca_start_worker(env, start_in(Some(ca_s("explore")), Some(ca_s("prov/m2")), Some(ca_s("W2"))));
+    let w2: CaWorker = sr2.worker;
+    let w2_id: Str = sr2.id;
+    line("w2_start", w2_id);
+    dump_session(env, ca_store_get_idx(env, w2_id));
+    push_run_ok(env, mvec1(amsg_parts("msg_w2a", cvec1(so_tool(fld1(jfld("answer", ji(1))))))));
+    return SecWorkerCOut { w2: w2, w2_id: w2_id };
+}
+
+fn sec_worker_d(env: &CaEnv, w2: CaWorker, w2_id: Str) -> SecWorkerDOut {
+    line("w2_ask1", res_str(ca_worker_ask(env, &w2, ask_in("wq1", true, output_answer()))));
+    dump_session(env, ca_store_get_idx(env, w2_id));
+    ca_worker_close(env, &w2);
+    let sr_bad: CaStartRes = ca_start_worker(env, start_in(Some(ca_s("nope")), None, None));
+    if sr_bad.ok { line("w3_start_bad", str_cat(ca_s("OK "), sr_bad.id)); }
+    else { line("w3_start_bad", res_str(ca_err_json(sr_bad.err))); };
+    let sr_prim: CaStartRes = ca_start_worker(env, start_in(Some(ca_s("build")), None, None));
+    if sr_prim.ok { line("w3_start_primary", str_cat(ca_s("OK "), sr_prim.id)); }
+    else { line("w3_start_primary", res_str(ca_err_json(sr_prim.err))); };
+    let sr4: CaStartRes = ca_start_worker(env, start_in(None, None, None));
+    let w4: CaWorker = sr4.worker;
+    let w4_id: Str = sr4.id;
+    line("w4_start", w4_id);
+    return SecWorkerDOut { w4: w4, w4_id: w4_id };
+}
+
+fn sec_worker_e(env: &CaEnv, w4: CaWorker, w4_id: Str) {
+    push_run_ok(env, mvec1(amsg("msg_w4a", "x")));
+    push_run_ok(env, mvec1(amsg("msg_w4b", "y")));
+    line("w4_ask", res_str(ca_worker_ask(env, &w4, ask_in("wq", true, output_answer()))));
+    dump_session(env, ca_store_get_idx(env, w4_id));
+    ca_worker_close(env, &w4);
+    let sr5: CaStartRes = ca_start_worker(env, start_in(None, None, None));
+    let w5: CaWorker = sr5.worker;
+    let w5_id: Str = sr5.id;
+    push_run_err(env, "w boom", false);
+    line("w5_ask1", res_str(ca_worker_ask(env, &w5, ask_in("first", false, ca_dummy_output()))));
+    push_run_ok(env, mvec1(amsg("msg_w5", "second ok")));
+    line("w5_ask2", res_str(ca_worker_ask(env, &w5, ask_in("second", false, ca_dummy_output()))));
+    dump_session(env, ca_store_get_idx(env, w5_id));
+    ca_worker_close(env, &w5);
+    dump_logs(env);
+}
+
+
+
+
+
+
+
+
+
+
+// ---------- llm flows ----------
+
+fn sec_llm(env: &CaEnv) {
+    sec_llm_a(env);
+    let o_b: SecLlmBOut = sec_llm_b(env);
+    sec_llm_c(env, o_b.wi);
+}
+
+struct SecLlmBOut {
+    wi: CaOutputRes,
+}
+
+fn sec_llm_a(env: &CaEnv) {
+    section("llm");
+    push_gen_ok(env, js("llm: classify"));
+    line("l1", res_str(ca_llm_turn(env, llm_in("classify"))));
+    push_gen_ok(env, js("x"));
+    line("l2", res_str(ca_llm_turn(env, CaLlmInput { prompt: ca_s("q2"), model: Some(ca_s("prov/m2")), system: Some(ca_s("be terse")), label: None, has_output: false, output: ca_dummy_output(), retries: 0 })));
+    push_gen_ok(env, js("y"));
+    line("l3", res_str(ca_llm_turn(env, CaLlmInput { prompt: ca_s("q3"), model: Some(ca_s("prov/m3#custom")), system: None, label: None, has_output: false, output: ca_dummy_output(), retries: 0 })));
+    push_gen_ok(env, js("z"));
+    line("l4", res_str(ca_llm_turn(env, CaLlmInput { prompt: ca_s("q4"), model: Some(ca_s("nope/m9")), system: None, label: None, has_output: false, output: ca_dummy_output(), retries: 0 })));
+    push_gen_ok(env, js("w"));
+    line("l5", res_str(ca_llm_turn(env, CaLlmInput { prompt: ca_s("q5"), model: Some(ca_s("prov/m3")), system: None, label: None, has_output: false, output: ca_dummy_output(), retries: 0 })));
+    line("l6", res_str(ca_llm_turn(env, CaLlmInput { prompt: ca_s("q6"), model: Some(ca_s("bad")), system: None, label: None, has_output: false, output: ca_dummy_output(), retries: 0 })));
+    push_gen_ok(env, jobj1(jfld("ok", js("no"))));
+}
+
+fn sec_llm_b(env: &CaEnv) -> SecLlmBOut {
+    push_gen_ok(env, jobj1(jfld("ok", jb(true))));
+    line("l7", res_str(ca_llm_turn(env, llm_out("check", output_ok()))));
+    push_gen_ok(env, jobj1(jfld("ok", ji(1))));
+    push_gen_ok(env, jobj1(jfld("ok", ji(1))));
+    push_gen_ok(env, jobj1(jfld("ok", ji(1))));
+    line("l8", res_str(ca_llm_turn(env, llm_out("check2", output_ok()))));
+    push_gen_err(env, "gen boom", false);
+    line("l9", res_str(ca_llm_turn(env, llm_in("q9"))));
+    push_gen_ok(env, jobj1(jfld("ok", js("no"))));
+    push_gen_err(env, "gen limited", true);
+    line("l10", res_str(ca_llm_turn(env, llm_out("check3", output_ok()))));
+    let wi: CaOutputRes = ca_compile_output(jobj1(jfld("type", js("integer"))));
+    push_gen_ok(env, js("{\"value\": 5}"));
+    return SecLlmBOut { wi: wi };
+}
+
+fn sec_llm_c(env: &CaEnv, wi: CaOutputRes) {
+    line("l11", res_str(ca_llm_turn(env, llm_out("num", ca_clone_output(&wi.output)))));
+    env.core.parent_id = ca_s("ses_nope");
+    push_gen_ok(env, js("np"));
+    line("l12", res_str(ca_llm_turn(env, llm_in("q12"))));
+    env.core.parent_id = ca_s("ses_1");
+    push_gen_ok(env, js("{\"ok\": true}"));
+    line("l13", res_str(ca_llm_turn(env, llm_out("check4", output_ok()))));
+    push_gen_ok(env, js("not json"));
+    push_gen_ok(env, jobj1(jfld("ok", jb(true))));
+    line("l14", res_str(ca_llm_turn(env, llm_out("check5", output_ok()))));
+    push_gen_ok(env, jobj1(jfld("ok", jb(true))));
+    line("l15", res_str(ca_llm_turn(env, CaLlmInput { prompt: ca_s("check6"), model: Some(ca_s("other/m1")), system: None, label: None, has_output: true, output: output_ok(), retries: 0 })));
+    dump_logs(env);
+}
+
+
+
+
+
+
+
+
+// ---------- handler flows ----------
+
+fn handler_start_id(r: CaHRes) -> Str {
+    match ca_json_field_of(&r.value, ca_s("id")) {
+        Some(v) => {
+            return match v {
+                Json::Text(s) => { s },
+                _ => { ca_s("?") }
+            };
+        },
+        None => { return ca_s("?"); }
+    }
+    return ca_s("?");
+}
+
+fn sec_handler(env: &CaEnv) {
+    let o_a: SecHandlerAOut = sec_handler_a(env);
+    let o_b: SecHandlerBOut = sec_handler_b(env, o_a.h1);
+    let o_c: SecHandlerCOut = sec_handler_c(env, o_b.h1, o_b.h2);
+    let o_d: SecHandlerDOut = sec_handler_d(env, o_c.h1);
+    sec_handler_e(env, o_d.h3, o_d.hw_id);
+    let o_f: SecHandlerFOut = sec_handler_f(env);
+    sec_handler_g(env, o_f.h6);
+}
+
+struct SecHandlerAOut {
+    h1: CaHandler,
+}
+
+struct SecHandlerBOut {
+    h1: CaHandler,
+    h2: CaHandler,
+}
+
+struct SecHandlerCOut {
+    h1: CaHandler,
+}
+
+struct SecHandlerDOut {
+    h3: CaHandler,
+    hw_id: Str,
+}
+
+struct SecHandlerFOut {
+    h6: CaHandler,
+}
+
+fn sec_handler_a(env: &CaEnv) -> SecHandlerAOut {
+    section("handler");
+    let h1: CaHandler = ca_handler_new();
+    push_run_ok(env, mvec1(amsg("msg_h1", "sum")));
+    line("h1", hres_str(ca_handler_agent(env, &h1, args1(js("summarize")))));
+    dump_session(env, newest_child_idx(env));
+    push_run_ok(env, mvec1(amsg_parts("msg_h2", cvec1(so_tool(fld1(jfld("answer", ji(42))))))));
+    line("h2", hres_str(ca_handler_agent(env, &h1, args2(js("compute"), jobj1(jfld("schema", schema_answer()))))));
+    dump_session(env, newest_child_idx(env));
+    push_run_ok(env, mvec1(amsg_parts("msg_h3", cvec1(so_tool(fld1(jfld("value", js("hi"))))))));
+    line("h3", hres_str(ca_handler_agent(env, &h1, args2(js("wrap"), jobj1(jfld("schema", jobj1(jfld("type", js("string")))))))));
+    dump_session(env, newest_child_idx(env));
+    push_gen_ok(env, jobj1(jfld("ok", js("no"))));
+    push_gen_ok(env, jobj1(jfld("ok", jb(true))));
+    return SecHandlerAOut { h1: h1 };
+}
+
+fn sec_handler_b(env: &CaEnv, h1: CaHandler) -> SecHandlerBOut {
+    line("h4", hres_str(ca_handler_llm(env, &h1, args2(js("check"), jobj1(jfld("schema", schema_ok()))))));
+    push_run_err(env, "boom", false);
+    push_run_err(env, "boom2", false);
+    push_run_ok(env, mvec1(amsg("msg_h5", "third")));
+    line("h5", hres_str(ca_handler_agent(env, &h1, args2(js("flaky2"), jobj1(jfld("retries", ji(2)))))));
+    dump_session(env, newest_child_idx(env));
+    let h2: CaHandler = ca_handler_new();
+    push_run_ok(env, mvec1(amsg_err("msg_h6", "x-limit", "hit limit")));
+    line("h6a", hres_str(ca_handler_agent(env, &h2, args1(js("risky2")))));
+    dump_session(env, newest_child_idx(env));
+    line("h6b", hres_str(ca_handler_agent(env, &h2, args1(js("more")))));
+    line("h6c", hres_str(ca_handler_llm(env, &h2, args1(js("q")))));
+    line("h6d", hres_str(ca_handler_agent_start(env, &h2, args0())));
+    return SecHandlerBOut { h1: h1, h2: h2 };
+}
+
+fn sec_handler_c(env: &CaEnv, h1: CaHandler, h2: CaHandler) -> SecHandlerCOut {
+    line("h6e", hres_str(ca_handler_worker(env, &h2, ca_s("ask"), args2(js("ses_x"), js("q")))));
+    line("h7a", hres_str(ca_handler_agent(env, &h1, args0())));
+    line("h7b", hres_str(ca_handler_agent(env, &h1, args1(js("  ")))));
+    line("h7c", hres_str(ca_handler_agent(env, &h1, args1(ji(3)))));
+    line("h7d", hres_str(ca_handler_agent(env, &h1, args2(js("x"), jobj1(jfld("retries", ji(5)))))));
+    line("h7e", hres_str(ca_handler_agent(env, &h1, args2(js("x"), jobj1(jfld("retries", ji(-1)))))));
+    line("h7f", hres_str(ca_handler_agent(env, &h1, args2(js("x"), jobj1(jfld("bogus", js("y")))))));
+    line("h7g", hres_str(ca_handler_agent(env, &h1, args2(js("x"), jobj1(jfld("agent", ji(5)))))));
+    line("h7h", hres_str(ca_handler_agent(env, &h1, args2(js("x"), js("opts")))));
+    push_run_ok(env, mvec1(amsg("msg_h7i", "nullopts")));
+    line("h7i", hres_str(ca_handler_agent(env, &h1, args2(js("x"), Json::Null))));
+    dump_session(env, newest_child_idx(env));
+    line("h7j", hres_str(ca_handler_llm(env, &h1, args2(js("x"), jobj1(jfld("system", ji(5)))))));
+    return SecHandlerCOut { h1: h1 };
+}
+
+fn sec_handler_d(env: &CaEnv, h1: CaHandler) -> SecHandlerDOut {
+    line("h7k", hres_str(ca_handler_llm(env, &h1, args2(js("x"), jobj1(jfld("schema", ji(3)))))));
+    line("h7l", hres_str(ca_handler_agent(env, &h1, args2(js("x"), jobj1(jfld("schema", js("s")))))));
+    line("h7m", hres_str(ca_handler_agent_start(env, &h1, args1(jobj1(jfld("agent", ji(5)))))));
+    line("h7n", hres_str(ca_handler_agent_start(env, &h1, args1(js("x")))));
+    line("h7o", hres_str(ca_handler_llm(env, &h1, args0())));
+    line("h7p", hres_str(ca_handler_agent(env, &h1, args2(js("x"), jobj1(jfld("retries", jf("1.0")))))));
+    let h3: CaHandler = ca_handler_new();
+    let h8r: CaHRes = ca_handler_agent_start(env, &h3, args1(jobj1(jfld("label", js("HW")))));
+    let hw_id: Str = handler_start_id(h8r);
+    line("h8_start", str_cat(ca_s("OK "), hw_id));
+    dump_session(env, ca_store_get_idx(env, hw_id));
+    push_run_ok(env, mvec1(amsg("msg_h8a", "wa1")));
+    line("h8_ask1", hres_str(ca_handler_worker(env, &h3, ca_s("ask"), args2(Json::Text(hw_id), js("q1")))));
+    return SecHandlerDOut { h3: h3, hw_id: hw_id };
+}
+
+fn sec_handler_e(env: &CaEnv, h3: CaHandler, hw_id: Str) {
+    push_run_ok(env, mvec1(amsg_parts("msg_h8b", cvec1(so_tool(fld1(jfld("answer", ji(8))))))));
+    line("h8_ask2", hres_str(ca_handler_worker(env, &h3, ca_s("ask"), args3(Json::Text(hw_id), js("q2"), jobj1(jfld("schema", schema_answer()))))));
+    env.core.jobs = Vec::new();
+    env.core.jobs.push(CaJobInfo { id: ca_s("cm_h"), session_id: hw_id, started_bits: gn_float_of_string(ca_s("10")).bits });
+    line("h8_jobs", hres_str(ca_handler_worker(env, &h3, ca_s("jobs"), args1(Json::Text(hw_id)))));
+    line("h8_stop", hres_str(ca_handler_worker(env, &h3, ca_s("stop"), args1(Json::Text(hw_id)))));
+    line("h8_bogus", hres_str(ca_handler_worker(env, &h3, ca_s("bogus"), args1(Json::Text(hw_id)))));
+    line("h8_ask_nope", hres_str(ca_handler_worker(env, &h3, ca_s("ask"), args2(js("ses_nope"), js("q")))));
+    line("h8_close", hres_str(ca_handler_worker(env, &h3, ca_s("close"), args1(Json::Text(hw_id)))));
+    line("h8_close2", hres_str(ca_handler_worker(env, &h3, ca_s("close"), args1(Json::Text(hw_id)))));
+    line("h8_ask_closed", hres_str(ca_handler_worker(env, &h3, ca_s("ask"), args2(Json::Text(hw_id), js("q")))));
+    line("h8_jobs_closed", hres_str(ca_handler_worker(env, &h3, ca_s("jobs"), args1(Json::Text(hw_id)))));
+    dump_session(env, ca_store_get_idx(env, hw_id));
+}
+
+fn sec_handler_f(env: &CaEnv) -> SecHandlerFOut {
+    let h4: CaHandler = ca_handler_new();
+    line("h9a", hres_str(ca_handler_agent_start(env, &h4, args1(jobj1(jfld("agent", js("nope")))))));
+    push_run_ok(env, mvec1(amsg("msg_h9", "ok9")));
+    line("h9b", hres_str(ca_handler_agent(env, &h4, args1(js("x9")))));
+    dump_session(env, newest_child_idx(env));
+    let h5: CaHandler = ca_handler_new();
+    push_gen_err(env, "llm limit hit", true);
+    line("h10a", hres_str(ca_handler_llm(env, &h5, args1(js("q")))));
+    line("h10b", hres_str(ca_handler_llm(env, &h5, args1(js("q2")))));
+    line("h10c", hres_str(ca_handler_agent(env, &h5, args1(js("x")))));
+    line("h10d", hres_str(ca_handler_agent_start(env, &h5, args0())));
+    let h6: CaHandler = ca_handler_new();
+    push_gen_err(env, "gen flaky", false);
+    return SecHandlerFOut { h6: h6 };
+}
+
+fn sec_handler_g(env: &CaEnv, h6: CaHandler) {
+    push_gen_ok(env, js("gen ok"));
+    line("h11", hres_str(ca_handler_llm(env, &h6, args2(js("q"), jobj1(jfld("retries", ji(1)))))));
+    let h7: CaHandler = ca_handler_new();
+    let h12r: CaHRes = ca_handler_agent_start(env, &h7, args0());
+    let hw7_id: Str = handler_start_id(h12r);
+    line("h12_start", str_cat(ca_s("OK "), hw7_id));
+    push_run_err(env, "w flaky", false);
+    push_run_ok(env, mvec1(amsg("msg_h12", "w ok")));
+    line("h12_ask", hres_str(ca_handler_worker(env, &h7, ca_s("ask"), args3(Json::Text(hw7_id), js("q"), jobj1(jfld("retries", ji(1)))))));
+    dump_session(env, ca_store_get_idx(env, hw7_id));
+    ca_handler_worker(env, &h7, ca_s("close"), args1(Json::Text(hw7_id)));
+    dump_logs(env);
+}
+
+
+
+
+
+
+
+
+
+
+
+
+// ---------- durable ----------
+
+fn start_id_of(r: &CaResDiag) -> Str {
+    match ca_json_field_of(&r.value, ca_s("childSessionID")) {
+        Some(v) => {
+            return match v {
+                Json::Text(s) => { s },
+                _ => { ca_s("?") }
+            };
+        },
+        None => { return ca_s("?"); }
+    }
+    return ca_s("?");
+}
+
+fn add_framed(env: &CaEnv, idx: i64, prompt: string, structured: bool) {
+    let id: Str = str_cat(ca_s("msg_framed_"), env.core.store.sessions[idx].id);
+    ca_add_message(env, idx, ca_msg_base(0, id, ca_frame(ca_s(prompt), structured)));
+}
+
+fn sec_durable(env: &CaEnv) {
+    let o_a: SecDurableAOut = sec_durable_a(env);
+    let o_b: SecDurableBOut = sec_durable_b(env, o_a.d3, o_a.d3_id);
+    let o_c: SecDurableCOut = sec_durable_c(env, o_b.d4_id);
+    let o_d: SecDurableDOut = sec_durable_d(env, o_c.d6, o_c.d6_id);
+    sec_durable_e(env, o_d.d7, o_d.d7_id);
+    sec_durable_f(env);
+    sec_durable_g(env);
+}
+
+struct SecDurableAOut {
+    d3: CaResDiag,
+    d3_id: Str,
+}
+
+struct SecDurableBOut {
+    d4_id: Str,
+}
+
+struct SecDurableCOut {
+    d6: CaResDiag,
+    d6_id: Str,
+}
+
+struct SecDurableDOut {
+    d7: CaResDiag,
+    d7_id: Str,
+}
+
+fn sec_durable_a(env: &CaEnv) -> SecDurableAOut {
+    section("durable");
+    let d1: CaResDiag = ca_durable_start(env, args1(js("durable task")));
+    line("d1_start", dres_str(ca_clone_dres(&d1)));
+    let d1_id: Str = start_id_of(&d1);
+    dump_session(env, ca_store_get_idx(env, d1_id));
+    push_run_ok(env, mvec1(amsg("msg_d1", "done")));
+    line("d1_wait", dres_str(ca_durable_wait(env, ca_clone_json(&d1.value), args1(js("durable task")))));
+    dump_session(env, ca_store_get_idx(env, d1_id));
+    line("d2a", dres_str(ca_durable_start(env, args0())));
+    line("d2b", dres_str(ca_durable_start(env, args2(js("x"), jobj1(jfld("agent", js("nope")))))));
+    line("d2c", dres_str(ca_durable_start(env, args2(js("x"), jobj1(jfld("retries", ji(9)))))));
+    let d3: CaResDiag = ca_durable_start(env, args2(js("resume task"), jobj1(jfld("schema", schema_answer()))));
+    let d3_id: Str = start_id_of(&d3);
+    return SecDurableAOut { d3: d3, d3_id: d3_id };
+}
+
+fn sec_durable_b(env: &CaEnv, d3: CaResDiag, d3_id: Str) -> SecDurableBOut {
+    line("d3_start", dres_str(ca_clone_dres(&d3)));
+    let d3_idx: i64 = ca_store_get_idx(env, d3_id);
+    add_framed(env, d3_idx, "resume task", true);
+    ca_add_message(env, d3_idx, amsg_parts("msg_d3", cvec1(so_tool(fld1(jfld("answer", ji(21)))))));
+    let runs_before: i64 = len(env.logs.run_log);
+    line("d3_wait", dres_str(ca_durable_wait(env, ca_clone_json(&d3.value), args2(js("resume task"), jobj1(jfld("schema", schema_answer()))))));
+    line("d3_runs", ca_i64(len(env.logs.run_log) - runs_before));
+    dump_session(env, d3_idx);
+    let d4: CaResDiag = ca_durable_start(env, args1(js("resume2")));
+    let d4_id: Str = start_id_of(&d4);
+    add_framed(env, ca_store_get_idx(env, d4_id), "resume2", false);
+    push_run_ok(env, mvec1(amsg("msg_d4", "resumed")));
+    line("d4_wait", dres_str(ca_durable_wait(env, ca_clone_json(&d4.value), args1(js("resume2")))));
+    return SecDurableBOut { d4_id: d4_id };
+}
+
+fn sec_durable_c(env: &CaEnv, d4_id: Str) -> SecDurableCOut {
+    dump_session(env, ca_store_get_idx(env, d4_id));
+    let d5: CaResDiag = ca_durable_start(env, args2(js("resume3"), jobj1(jfld("schema", schema_answer()))));
+    let d5_id: Str = start_id_of(&d5);
+    add_framed(env, ca_store_get_idx(env, d5_id), "resume3", true);
+    push_run_ok(env, mvec1(amsg("msg_d5a", "no")));
+    push_run_ok(env, mvec1(amsg_parts("msg_d5b", cvec1(so_tool(fld1(jfld("answer", ji(31))))))));
+    line("d5_wait", dres_str(ca_durable_wait(env, ca_clone_json(&d5.value), args2(js("resume3"), jobj1(jfld("schema", schema_answer()))))));
+    dump_session(env, ca_store_get_idx(env, d5_id));
+    let d6f: Vec<JsonField> = Vec::new();
+    d6f.push(jfld("schema", schema_answer()));
+    d6f.push(jfld("retries", ji(1)));
+    let d6: CaResDiag = ca_durable_start(env, args2(js("resume4"), Json::Obj(d6f)));
+    let d6_id: Str = start_id_of(&d6);
+    return SecDurableCOut { d6: d6, d6_id: d6_id };
+}
+
+fn sec_durable_d(env: &CaEnv, d6: CaResDiag, d6_id: Str) -> SecDurableDOut {
+    add_framed(env, ca_store_get_idx(env, d6_id), "resume4", true);
+    push_run_ok(env, mvec1(amsg("msg_d6a", "x")));
+    push_run_ok(env, mvec1(amsg("msg_d6b", "y")));
+    push_run_ok(env, mvec1(amsg_parts("msg_d6c", cvec1(so_tool(fld1(jfld("answer", ji(41))))))));
+    let d6f2: Vec<JsonField> = Vec::new();
+    d6f2.push(jfld("schema", schema_answer()));
+    d6f2.push(jfld("retries", ji(1)));
+    line("d6_wait", dres_str(ca_durable_wait(env, ca_clone_json(&d6.value), args2(js("resume4"), Json::Obj(d6f2)))));
+    dump_session(env, ca_store_get_idx(env, d6_id));
+    let d7: CaResDiag = ca_durable_start(env, args1(js("resume5")));
+    let d7_id: Str = start_id_of(&d7);
+    add_framed(env, ca_store_get_idx(env, d7_id), "resume5", false);
+    push_run_ok(env, mvec0());
+    return SecDurableDOut { d7: d7, d7_id: d7_id };
+}
+
+fn sec_durable_e(env: &CaEnv, d7: CaResDiag, d7_id: Str) {
+    line("d7_wait", dres_str(ca_durable_wait(env, ca_clone_json(&d7.value), args1(js("resume5")))));
+    dump_session(env, ca_store_get_idx(env, d7_id));
+    line("d8a", dres_str(ca_durable_wait(env, jobj1(jfld("childSessionID", js("ses_nope"))), args1(js("x")))));
+    line("d8b", dres_str(ca_durable_wait(env, jobj0(), args1(js("x")))));
+    line("d8c", dres_str(ca_durable_wait(env, js("x"), args1(js("x")))));
+    line("d8d", dres_str(ca_durable_wait(env, jobj1(jfld("childSessionID", ji(3))), args1(js("x")))));
+    line("d8e", dres_str(ca_durable_wait(env, jobj1(jfld("childSessionID", js("ses_nope"))), args0())));
+    let d9: CaResDiag = ca_durable_start(env, args2(js("retry task"), jobj1(jfld("retries", ji(1)))));
+    let d9_id: Str = start_id_of(&d9);
+    push_run_err(env, "boom", false);
+    push_run_ok(env, mvec1(amsg("msg_d9", "second try")));
+    line("d9_wait", dres_str(ca_durable_wait(env, ca_clone_json(&d9.value), args2(js("retry task"), jobj1(jfld("retries", ji(1)))))));
+    dump_session(env, ca_store_get_idx(env, d9_id));
+}
+
+fn sec_durable_f(env: &CaEnv) {
+    let d10: CaResDiag = ca_durable_start(env, args2(js("limit task"), jobj1(jfld("retries", ji(2)))));
+    let d10_id: Str = start_id_of(&d10);
+    let runs_before10: i64 = len(env.logs.run_log);
+    push_run_ok(env, mvec1(amsg_err("msg_d10", "rate-limit", "slow")));
+    line("d10_wait", dres_str(ca_durable_wait(env, ca_clone_json(&d10.value), args2(js("limit task"), jobj1(jfld("retries", ji(2)))))));
+    line("d10_runs", ca_i64(len(env.logs.run_log) - runs_before10));
+    dump_session(env, ca_store_get_idx(env, d10_id));
+    let d11: CaResDiag = ca_durable_start(env, args1(js("cancel task")));
+    let d11_id: Str = start_id_of(&d11);
+    ca_durable_cancel(env, ca_clone_json(&d11.value));
+    dump_session(env, ca_store_get_idx(env, d11_id));
+    ca_durable_cancel(env, jobj1(jfld("childSessionID", js("ses_ghost2"))));
+    ca_durable_cancel(env, jobj0());
+}
+
+fn sec_durable_g(env: &CaEnv) {
+    ca_durable_cancel(env, js("x"));
+    line("d11_cancel_done", ca_s("yes"));
+    let d12: CaResDiag = ca_durable_start(env, args1(js("resume6")));
+    let d12_id: Str = start_id_of(&d12);
+    let d12_idx: i64 = ca_store_get_idx(env, d12_id);
+    add_framed(env, d12_idx, "resume6", false);
+    ca_add_message(env, d12_idx, amsg_err("msg_d12", "unknown", "pre failed"));
+    let runs_before12: i64 = len(env.logs.run_log);
+    line("d12_wait", dres_str(ca_durable_wait(env, ca_clone_json(&d12.value), args1(js("resume6")))));
+    line("d12_runs", ca_i64(len(env.logs.run_log) - runs_before12));
+    dump_session(env, d12_idx);
+    line("d12_wait2", dres_str(ca_durable_wait(env, ca_clone_json(&d12.value), args1(js("resume6")))));
+    let d13: CaResDiag = ca_durable_start(env, args1(js("orig prompt")));
+    let d13_id: Str = start_id_of(&d13);
+    push_run_ok(env, mvec1(amsg("msg_d13", "other done")));
+    line("d13_wait", dres_str(ca_durable_wait(env, ca_clone_json(&d13.value), args1(js("other prompt")))));
+    dump_session(env, ca_store_get_idx(env, d13_id));
+    dump_logs(env);
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+fn ca_clone_dres(r: &CaResDiag) -> CaResDiag {
+    return CaResDiag { ok: r.ok, value: ca_clone_json(&r.value), diag: r.diag };
+}
+
+// ---------- deliver ----------
+
+fn deliver(env: &CaEnv, session_id: Str, job_id: string, status: string, has_out: bool, out: string, has_err: bool, err: string) -> bool {
+    return ca_deliver_notice(env, session_id, ca_s(job_id), ca_s(status), has_out, ca_s(out), has_err, ca_s(err));
+}
+
+fn sec_deliver(env: &CaEnv) {
+    let o_a: SecDeliverAOut = sec_deliver_a(env);
+    sec_deliver_b(env, o_a.nw, o_a.nw_id);
+    sec_deliver_c(env);
+    sec_deliver_d(env);
+}
+
+struct SecDeliverAOut {
+    nw: CaWorker,
+    nw_id: Str,
+}
+
+fn sec_deliver_a(env: &CaEnv) -> SecDeliverAOut {
+    section("deliver");
+    line("n1a", bool_str(deliver(env, ca_s("ses_1"), "cm_notice1", "completed", true, "script done", false, "")));
+    line("n1b", bool_str(deliver(env, ca_s("ses_1"), "cm_notice1", "completed", true, "script done", false, "")));
+    dump_session(env, 0);
+    line("n2", bool_str(deliver(env, ca_s("ses_1"), "cmr_abc", "running", false, "", false, "")));
+    line("n3", bool_str(deliver(env, ca_s("ses_1"), "job9", "failed", false, "", true, "it broke")));
+    line("n4", bool_str(deliver(env, ca_s("ses_1"), "cm_x1", "completed", false, "", false, "")));
+    dump_session(env, 0);
+    let srnw: CaStartRes = ca_start_worker(env, start_in(None, None, None));
+    let nw: CaWorker = srnw.worker;
+    let nw_id: Str = srnw.id;
+    line("n5_start", nw_id);
+    line("n5a", bool_str(deliver(env, nw_id, "cm_w1", "completed", true, "w done", false, "")));
+    return SecDeliverAOut { nw: nw, nw_id: nw_id };
+}
+
+fn sec_deliver_b(env: &CaEnv, nw: CaWorker, nw_id: Str) {
+    dump_session(env, ca_store_get_idx(env, nw_id));
+    ca_worker_close(env, &nw);
+    line("n5b", bool_str(deliver(env, nw_id, "cm_w2", "completed", false, "", false, "")));
+    let nd: CaResDiag = ca_durable_start(env, args1(js("notice child")));
+    let nd_id: Str = start_id_of(&nd);
+    line("n6a", bool_str(deliver(env, nd_id, "cm_a1", "completed", true, "a done", false, "")));
+    dump_session(env, ca_store_get_idx(env, nd_id));
+    ca_durable_cancel(env, ca_clone_json(&nd.value));
+    ca_mark_stopping(env, ca_s("ses_1"));
+    line("n7a", bool_str(deliver(env, ca_s("ses_1"), "cm_s1", "completed", false, "", false, "")));
+    ca_unmark_stopping(env, ca_s("ses_1"));
+    line("n7b", bool_str(deliver(env, ca_s("ses_1"), "cm_s1", "completed", false, "", false, "")));
+    line("n8", bool_str(deliver(env, ca_s("ses_nope"), "cm_z1", "completed", false, "", false, "")));
+}
+
+fn sec_deliver_c(env: &CaEnv) {
+    line("n9", bool_str(deliver(env, ca_s("ses_9"), "cm_r1", "completed", true, "root done", false, "")));
+    dump_by_id(env, "ses_9");
+    let srnw2: CaStartRes = ca_start_worker(env, start_in(None, None, None));
+    let nw2: CaWorker = srnw2.worker;
+    let nw2_id: Str = srnw2.id;
+    ca_set_marker(env, ca_store_get_idx(env, nw2_id), ca_s("agent"), false, ca_dummy_output(), false);
+    line("n10_worker", bool_str(ca_is_worker_session(&env.core.store.sessions[ca_store_get_idx(env, nw2_id)], &env.core.store.meta[ca_store_get_idx(env, nw2_id)])));
+    line("n10_open", bool_str(ca_is_open_worker(env, nw2_id)));
+    line("n10a", bool_str(deliver(env, nw2_id, "cm_w9", "completed", true, "w9 done", false, "")));
+    dump_session(env, ca_store_get_idx(env, nw2_id));
+    ca_worker_close(env, &nw2);
+    line("n11", bool_str(deliver(env, ca_s("ses_24"), "cm_c1", "completed", false, "", false, "")));
+    line("n12a", bool_str(deliver(env, ca_s("ses_1"), "cmr_dup", "completed", false, "", false, "")));
+}
+
+fn sec_deliver_d(env: &CaEnv) {
+    line("n12b", bool_str(deliver(env, ca_s("ses_1"), "cm_dup", "completed", false, "", false, "")));
+    line("n13", bool_str(deliver(env, ca_s("ses_1"), "cm_e1", "failed", true, "out wins", true, "err")));
+    dump_session(env, 0);
+    dump_logs(env);
+    let fin: Str = str_cat(ca_s("final run="), ca_i64(len(env.logs.run_log)));
+    fin = str_cat(fin, ca_s(" gen=")); fin = str_cat(fin, ca_i64(len(env.scripts.gen_log)));
+    fin = str_cat(fin, ca_s(" persist=")); fin = str_cat(fin, ca_i64(len(env.logs.persist_log)));
+    fin = str_cat(fin, ca_s(" stop=")); fin = str_cat(fin, ca_i64(len(env.logs.stop_log)));
+    str_println(fin);
+}
+
+
+
+
+
+
+
+
+// ---------- main ----------
+
+fn setup_registry(env: &CaEnv) {
+    env.core.agents.push(CaAgentInfo { id: ca_s("general"), mode: 0, has_model: true, model: ModelRef { provider_id: ca_s("prov"), model_id: ca_s("gm"), variant: Some(ca_s("v1")) } });
+    env.core.agents.push(CaAgentInfo { id: ca_s("build"), mode: 1, has_model: false, model: ModelRef { provider_id: str_empty(), model_id: str_empty(), variant: None } });
+    env.core.agents.push(CaAgentInfo { id: ca_s("explore"), mode: 0, has_model: false, model: ModelRef { provider_id: str_empty(), model_id: str_empty(), variant: None } });
+    env.core.agents.push(CaAgentInfo { id: ca_s("denied"), mode: 0, has_model: false, model: ModelRef { provider_id: str_empty(), model_id: str_empty(), variant: None } });
+    env.core.agents.push(CaAgentInfo { id: ca_s("allmode"), mode: 2, has_model: false, model: ModelRef { provider_id: str_empty(), model_id: str_empty(), variant: None } });
+    let v_min_none: Vec<Str> = Vec::new();
+    v_min_none.push(ca_s("minimal")); v_min_none.push(ca_s("none"));
+    env.core.catalog.push(CaModelInfo { id: ca_s("m1"), provider_id: ca_s("prov"), variants: v_min_none });
+    let v_low_min: Vec<Str> = Vec::new();
+    v_low_min.push(ca_s("low")); v_low_min.push(ca_s("minimal"));
+    env.core.catalog.push(CaModelInfo { id: ca_s("m2"), provider_id: ca_s("prov"), variants: v_low_min });
+    env.core.catalog.push(CaModelInfo { id: ca_s("m3"), provider_id: ca_s("prov"), variants: Vec::new() });
+    let v_low: Vec<Str> = Vec::new();
+    v_low.push(ca_s("low"));
+    env.core.catalog.push(CaModelInfo { id: ca_s("m1"), provider_id: ca_s("other"), variants: v_low });
+    let v_low2: Vec<Str> = Vec::new();
+    v_low2.push(ca_s("low"));
+    env.core.catalog.push(CaModelInfo { id: ca_s("gm"), provider_id: ca_s("prov"), variants: v_low2 });
+}
+
+fn setup_parent(env: &CaEnv) {
+    env.core.deny.push(ca_s("denied"));
+    let pr: CaStoreRes = ca_store_create(&env, false, str_empty(), true, ca_s("build"), true, CaMRef { id: ca_s("m1"), provider: ca_s("prov"), variant: None }, true, ca_s("parent"));
+    let pmeta: Vec<JsonTField> = Vec::new();
+    pmeta.push(JsonTField { key: ca_s("keep"), value: JsonT::JNumber(ca_s("1")) });
+    pmeta.push(JsonTField { key: ca_s("codemodeAgent"), value: JsonT::JString(ca_s("stale")) });
+    env.core.store.meta[pr.idx].metadata = pmeta;
+    env.core.store.sessions[pr.idx].has_metadata = true;
+    let pperm: Vec<JsonTField> = Vec::new();
+    pperm.push(JsonTField { key: ca_s("p"), value: JsonT::JBool(true) });
+    env.core.store.meta[pr.idx].permissions = JsonT::JObject(pperm);
+    env.core.store.sessions[pr.idx].has_permissions = true;
+    env.core.parent_id = ca_s("ses_1");
+}
+
+fn main() {
+    let env: CaEnv = CaEnv {
+        core: ca_core_new(),
+        scripts: ca_scripts_new(),
+        logs: ca_logs_new(),
+        globals: ca_globals_new(),
+    };
+    setup_registry(&env);
+    setup_parent(&env);
+    sec_pure();
+    sec_check();
+    sec_compile();
+    sec_low_notice(&env);
+    sec_marker(&env);
+    sec_prepare(&env);
+    sec_agent(&env);
+    sec_worker(&env);
+    sec_llm(&env);
+    sec_handler(&env);
+    sec_durable(&env);
+    sec_deliver(&env);
+}
