@@ -1,0 +1,965 @@
+
+@import "../src/tool_namespace.sla";
+@import "../../env_util/src/env_util.sla";
+
+fn h_s(s: string) -> Str { return tn_s(s); }
+fn h_bool(b: bool) -> Str { if b { return h_s("true"); }; return h_s("false"); }
+fn h_tmp() -> Str {
+    let found: Option<Str> = sys_getenv_opt(h_s("TN_TMP"));
+    return match found {
+        Some(v) => { v },
+        None => { h_s("/nonexistent-tn") }
+    };
+}
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < tn_len(s) {
+        let c: i64 = tn_byte(s, i);
+        if c == 34 { out = tn_cat(out, h_s("\\\"")); }
+        else if c == 92 { out = tn_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = tn_cat(out, h_s("\\n")); }
+        else if c == 13 { out = tn_cat(out, h_s("\\r")); }
+        else if c == 9 { out = tn_cat(out, h_s("\\t")); }
+        else if c < 32 || c >= 127 {
+            let hex: Str = h_s("0123456789abcdef");
+            out = tn_cat(out, h_s("\\x"));
+            out = tn_cat(out, tn_byte_str(tn_byte(hex, c / 16)));
+            out = tn_cat(out, tn_byte_str(tn_byte(hex, c % 16)));
+        }
+        else { out = tn_cat(out, tn_byte_str(c)); };
+        i = i + 1;
+    }
+    return out;
+}
+fn h_line(s: Str) { str_println(s); }
+fn h_u64_str(v: u64) -> Str {
+    if v == 0 { return h_s("0"); };
+    let rev: Str = str_empty();
+    let n: u64 = v;
+    while n > 0 {
+        rev = tn_cat(rev, tn_byte_str(48 + ((n % 10) as i64)));
+        n = n / 10;
+    }
+    let out: Str = str_empty();
+    let i: i64 = tn_len(rev) - 1;
+    while i >= 0 {
+        out = tn_cat(out, tn_byte_str(tn_byte(rev, i)));
+        i = i - 1;
+    }
+    return out;
+}
+fn h_show_json(j: &Json) -> Str {
+    return match *j {
+        Json::Null => { h_s("null") },
+        Json::Bool(b) => { h_bool(b) },
+        Json::Int(v) => { tn_i64_str(v) },
+        Json::Float(bits) => { tn_cat(h_s("f"), h_u64_str(bits)) },
+        Json::Text(s) => { tn_cat3(h_s("\""), h_esc(s), h_s("\"")) },
+        Json::Arr(items) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                parts.push(h_show_json(&items[i]));
+                i = i + 1;
+            }
+            tn_cat3(h_s("["), tn_join(&parts, h_s(",")), h_s("]"))
+        },
+        Json::Obj(fields) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                parts.push(tn_cat3(tn_cat3(h_s("\""), h_esc(fields[i].key), h_s("\":")),
+                    h_show_json(&fields[i].value), str_empty()));
+                i = i + 1;
+            }
+            tn_cat3(h_s("{"), tn_join(&parts, h_s(",")), h_s("}"))
+        }
+    };
+}
+fn h_show_def(d: &TnDefinition) -> Str {
+    let async_s: Str = h_s("-");
+    if d.has_async { async_s = h_bool(d.async_); };
+    let native_s: Str = h_s("-");
+    if d.has_native { native_s = h_show_json(&d.native); };
+    let out: Str = h_esc(d.namespace);
+    out = tn_cat3(out, h_s("|"), h_esc(d.name));
+    out = tn_cat3(out, h_s("|"), h_esc(d.id));
+    out = tn_cat3(out, h_s("|"), h_esc(d.description));
+    out = tn_cat3(out, h_s("|"), h_esc(d.permission_action));
+    out = tn_cat3(out, h_s("|"), h_bool(d.idempotent));
+    out = tn_cat3(out, h_s("|"), h_bool(d.pinned));
+    out = tn_cat3(out, h_s("|"), async_s);
+    out = tn_cat3(out, h_s("|"), native_s);
+    out = tn_cat3(out, h_s("|"), h_esc(tn_effective_name(d)));
+    out = tn_cat3(out, h_s("|"), h_esc(tn_qualified_path(d)));
+    return out;
+}
+fn h_find(path: Str) -> TnDefinition {
+    let found: Option<TnDefinition> = tn_find_path(path);
+    let result: TnDefinition = tn_def(h_s("none"), h_s("none"), h_s("none"), h_s(""),
+        false, h_s(""), false, false, false, false, false, Json::Null);
+    match found {
+        Some(d) => { result = d; },
+        None => {}
+    }
+    return result;
+}
+fn h_show_issues(issues: &Vec<TnIssue>) -> Str {
+    if len(issues) == 0 { return h_s("ok"); };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(issues) {
+        parts.push(tn_cat3(h_esc(issues[i].path), h_s("="), h_esc(issues[i].message)));
+        i = i + 1;
+    }
+    return tn_cat3(h_s("err["), tn_join(&parts, h_s(";")), h_s("]"));
+}
+fn h_show_result(r: Result<bool, Str>) -> Str {
+    return match r {
+        Ok(_) => { h_s("ok") },
+        Err(e) => { tn_cat(h_s("err:"), h_esc(e)) }
+    };
+}
+fn h_show_requests(reqs: &Vec<TnPermissionRequest>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(reqs) {
+        let resources: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < len(reqs[i].resources) {
+            resources.push(h_esc(reqs[i].resources[j]));
+            j = j + 1;
+        }
+        let save_s: Str = h_s("-");
+        if reqs[i].has_save {
+            let saves: Vec<Str> = Vec::new();
+            j = 0;
+            while j < len(reqs[i].save) {
+                saves.push(h_esc(reqs[i].save[j]));
+                j = j + 1;
+            }
+            save_s = tn_cat3(h_s("["), tn_join(&saves, h_s(",")), h_s("]"));
+        };
+        let metas: Vec<Str> = Vec::new();
+        j = 0;
+        while j < len(reqs[i].metadata) {
+            metas.push(tn_cat3(h_esc(reqs[i].metadata[j].key), h_s("="), h_esc(reqs[i].metadata[j].value)));
+            j = j + 1;
+        }
+        parts.push(tn_cat3(tn_cat3(reqs[i].action, h_s("("), tn_join(&resources, h_s(","))),
+            tn_cat3(h_s(")save="), save_s, h_s("meta=[")),
+            tn_cat(tn_join(&metas, h_s(",")), h_s("]"))));
+        i = i + 1;
+    }
+    return tn_cat3(h_s("["), tn_join(&parts, h_s(";")), h_s("]"));
+}
+fn h_show_target(t: &TnPermTarget) -> Str {
+    let ext_r: Str = h_s("-");
+    if t.has_external_resource { ext_r = h_esc(t.external_resource); };
+    let ext_s: Str = h_s("-");
+    if t.has_external_save { ext_s = h_esc(t.external_save); };
+    let out: Str = h_esc(t.resource);
+    out = tn_cat3(out, h_s("|"), h_esc(t.always));
+    out = tn_cat3(out, h_s("|"), ext_r);
+    out = tn_cat3(out, h_s("|"), ext_s);
+    return out;
+}
+fn h_omitted0() -> Vec<TnOmitted> { return Vec::new(); }
+fn h_omitted2() -> Vec<TnOmitted> {
+    let out: Vec<TnOmitted> = Vec::new();
+    out.push(TnOmitted { path: h_s("big.bin"), bytes: 12345 });
+    out.push(TnOmitted { path: h_s("img.png"), bytes: 0 });
+    return out;
+}
+fn h_opt_str(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { h_esc(s) },
+        None => { h_s("-") }
+    };
+}
+
+fn h_push_field(fields: &Vec<JsonField>, key: Str, value: Json) { fields.push(JsonField { key: key, value: value }); }
+fn h_push_item(items: &Vec<Json>, value: Json) { items.push(value); }
+fn h_o0() -> Json { return Json::Obj(Vec::new()); }
+fn h_a0() -> Json { return Json::Arr(Vec::new()); }
+fn h_o1(k0: Str, v0: Json) -> Json { let fields: Vec<JsonField> = Vec::new(); h_push_field(&fields, k0, v0); return Json::Obj(fields); }
+fn h_a1(v0: Json) -> Json { let items: Vec<Json> = Vec::new(); h_push_item(&items, v0); return Json::Arr(items); }
+fn h_o2(k0: Str, v0: Json, k1: Str, v1: Json) -> Json { let fields: Vec<JsonField> = Vec::new(); h_push_field(&fields, k0, v0); h_push_field(&fields, k1, v1); return Json::Obj(fields); }
+fn h_a2(v0: Json, v1: Json) -> Json { let items: Vec<Json> = Vec::new(); h_push_item(&items, v0); h_push_item(&items, v1); return Json::Arr(items); }
+fn h_o3(k0: Str, v0: Json, k1: Str, v1: Json, k2: Str, v2: Json) -> Json { let fields: Vec<JsonField> = Vec::new(); h_push_field(&fields, k0, v0); h_push_field(&fields, k1, v1); h_push_field(&fields, k2, v2); return Json::Obj(fields); }
+fn h_a3(v0: Json, v1: Json, v2: Json) -> Json { let items: Vec<Json> = Vec::new(); h_push_item(&items, v0); h_push_item(&items, v1); h_push_item(&items, v2); return Json::Arr(items); }
+fn h_o4(k0: Str, v0: Json, k1: Str, v1: Json, k2: Str, v2: Json, k3: Str, v3: Json) -> Json { let fields: Vec<JsonField> = Vec::new(); h_push_field(&fields, k0, v0); h_push_field(&fields, k1, v1); h_push_field(&fields, k2, v2); h_push_field(&fields, k3, v3); return Json::Obj(fields); }
+fn h_a4(v0: Json, v1: Json, v2: Json, v3: Json) -> Json { let items: Vec<Json> = Vec::new(); h_push_item(&items, v0); h_push_item(&items, v1); h_push_item(&items, v2); h_push_item(&items, v3); return Json::Arr(items); }
+fn h_o5(k0: Str, v0: Json, k1: Str, v1: Json, k2: Str, v2: Json, k3: Str, v3: Json, k4: Str, v4: Json) -> Json { let fields: Vec<JsonField> = Vec::new(); h_push_field(&fields, k0, v0); h_push_field(&fields, k1, v1); h_push_field(&fields, k2, v2); h_push_field(&fields, k3, v3); h_push_field(&fields, k4, v4); return Json::Obj(fields); }
+fn h_a5(v0: Json, v1: Json, v2: Json, v3: Json, v4: Json) -> Json { let items: Vec<Json> = Vec::new(); h_push_item(&items, v0); h_push_item(&items, v1); h_push_item(&items, v2); h_push_item(&items, v3); h_push_item(&items, v4); return Json::Arr(items); }
+fn h_o6(k0: Str, v0: Json, k1: Str, v1: Json, k2: Str, v2: Json, k3: Str, v3: Json, k4: Str, v4: Json, k5: Str, v5: Json) -> Json { let fields: Vec<JsonField> = Vec::new(); h_push_field(&fields, k0, v0); h_push_field(&fields, k1, v1); h_push_field(&fields, k2, v2); h_push_field(&fields, k3, v3); h_push_field(&fields, k4, v4); h_push_field(&fields, k5, v5); return Json::Obj(fields); }
+fn h_a6(v0: Json, v1: Json, v2: Json, v3: Json, v4: Json, v5: Json) -> Json { let items: Vec<Json> = Vec::new(); h_push_item(&items, v0); h_push_item(&items, v1); h_push_item(&items, v2); h_push_item(&items, v3); h_push_item(&items, v4); h_push_item(&items, v5); return Json::Arr(items); }
+fn h_o7(k0: Str, v0: Json, k1: Str, v1: Json, k2: Str, v2: Json, k3: Str, v3: Json, k4: Str, v4: Json, k5: Str, v5: Json, k6: Str, v6: Json) -> Json { let fields: Vec<JsonField> = Vec::new(); h_push_field(&fields, k0, v0); h_push_field(&fields, k1, v1); h_push_field(&fields, k2, v2); h_push_field(&fields, k3, v3); h_push_field(&fields, k4, v4); h_push_field(&fields, k5, v5); h_push_field(&fields, k6, v6); return Json::Obj(fields); }
+fn h_a7(v0: Json, v1: Json, v2: Json, v3: Json, v4: Json, v5: Json, v6: Json) -> Json { let items: Vec<Json> = Vec::new(); h_push_item(&items, v0); h_push_item(&items, v1); h_push_item(&items, v2); h_push_item(&items, v3); h_push_item(&items, v4); h_push_item(&items, v5); h_push_item(&items, v6); return Json::Arr(items); }
+fn h_o8(k0: Str, v0: Json, k1: Str, v1: Json, k2: Str, v2: Json, k3: Str, v3: Json, k4: Str, v4: Json, k5: Str, v5: Json, k6: Str, v6: Json, k7: Str, v7: Json) -> Json { let fields: Vec<JsonField> = Vec::new(); h_push_field(&fields, k0, v0); h_push_field(&fields, k1, v1); h_push_field(&fields, k2, v2); h_push_field(&fields, k3, v3); h_push_field(&fields, k4, v4); h_push_field(&fields, k5, v5); h_push_field(&fields, k6, v6); h_push_field(&fields, k7, v7); return Json::Obj(fields); }
+fn h_a8(v0: Json, v1: Json, v2: Json, v3: Json, v4: Json, v5: Json, v6: Json, v7: Json) -> Json { let items: Vec<Json> = Vec::new(); h_push_item(&items, v0); h_push_item(&items, v1); h_push_item(&items, v2); h_push_item(&items, v3); h_push_item(&items, v4); h_push_item(&items, v5); h_push_item(&items, v6); h_push_item(&items, v7); return Json::Arr(items); }
+fn h_o9(k0: Str, v0: Json, k1: Str, v1: Json, k2: Str, v2: Json, k3: Str, v3: Json, k4: Str, v4: Json, k5: Str, v5: Json, k6: Str, v6: Json, k7: Str, v7: Json, k8: Str, v8: Json) -> Json { let fields: Vec<JsonField> = Vec::new(); h_push_field(&fields, k0, v0); h_push_field(&fields, k1, v1); h_push_field(&fields, k2, v2); h_push_field(&fields, k3, v3); h_push_field(&fields, k4, v4); h_push_field(&fields, k5, v5); h_push_field(&fields, k6, v6); h_push_field(&fields, k7, v7); h_push_field(&fields, k8, v8); return Json::Obj(fields); }
+fn h_a9(v0: Json, v1: Json, v2: Json, v3: Json, v4: Json, v5: Json, v6: Json, v7: Json, v8: Json) -> Json { let items: Vec<Json> = Vec::new(); h_push_item(&items, v0); h_push_item(&items, v1); h_push_item(&items, v2); h_push_item(&items, v3); h_push_item(&items, v4); h_push_item(&items, v5); h_push_item(&items, v6); h_push_item(&items, v7); h_push_item(&items, v8); return Json::Arr(items); }
+
+
+fn sec_definitions() {
+    let defs: Vec<TnDefinition> = tn_definitions();
+    let i: i64 = 0;
+    while i < len(defs) {
+        h_line(tn_cat(h_s("DEF "), h_show_def(&defs[i])));
+        i = i + 1;
+    }
+    let ns: Vec<TnPair> = tn_namespace_descriptions();
+    i = 0;
+    while i < len(ns) {
+        h_line(tn_cat3(tn_cat(h_s("NS "), h_esc(ns[i].key)), h_s("|"), h_esc(ns[i].value)));
+        i = i + 1;
+    }
+    let names: Vec<Str> = Vec::new();
+    names.push(h_s("opencode_session_rename"));
+    names.push(h_s("opencode_worktree_list"));
+    names.push(h_s("machine_list"));
+    names.push(h_s("automation_delete"));
+    names.push(h_s("opencode_list_mcp_resources"));
+    names.push(h_s("nope"));
+    names.push(h_s(""));
+    names.push(h_s("opencode.session.rename"));
+    i = 0;
+    while i < len(names) {
+        let found: Option<TnDefinition> = tn_find_effective(names[i]);
+        let shown: Str = h_s("-");
+        match found {
+            Some(d) => { shown = h_esc(tn_qualified_path(&d)); },
+            None => {}
+        }
+        h_line(tn_cat3(tn_cat(h_s("FIND-EFF "), h_esc(names[i])), h_s(" "), shown));
+        i = i + 1;
+    }
+    let paths: Vec<Str> = Vec::new();
+    paths.push(h_s("opencode.session.rename"));
+    paths.push(h_s("machine.forward"));
+    paths.push(h_s("automation.create"));
+    paths.push(h_s("opencode.artifact_read"));
+    paths.push(h_s("nope.x"));
+    paths.push(h_s(""));
+    paths.push(h_s("opencode_session_rename"));
+    i = 0;
+    while i < len(paths) {
+        let found: Option<TnDefinition> = tn_find_path(paths[i]);
+        let shown: Str = h_s("-");
+        match found {
+            Some(d) => { shown = h_esc(tn_effective_name(&d)); },
+            None => {}
+        }
+        h_line(tn_cat3(tn_cat(h_s("FIND-PATH "), h_esc(paths[i])), h_s(" "), shown));
+        i = i + 1;
+    }
+    let d1: TnDefinition = h_find(h_s("machine.copy"));
+    h_line(tn_cat(h_s("UNAVAILABLE "), h_esc(tn_unavailable(&d1))));
+    let d2: TnDefinition = h_find(h_s("opencode.models"));
+    h_line(tn_cat(h_s("UNAVAILABLE "), h_esc(tn_unavailable(&d2))));
+}
+fn sec_enabled() {
+    let mask: i64 = 0;
+    while mask < 16 {
+        let gates: TnGates = TnGates {
+            machines: (mask & 1) != 0, automations: (mask & 2) != 0,
+            artifacts: (mask & 4) != 0, session_search: (mask & 8) != 0,
+        };
+        let local_i: i64 = 0;
+        while local_i < 2 {
+            let local_id_i: i64 = 0;
+            while local_id_i < 2 {
+                let local: bool = local_i == 1;
+                let local_id: bool = local_id_i == 1;
+                let defs: Vec<TnDefinition> = tn_enabled_definitions(local, local_id, gates);
+                let names: Vec<Str> = Vec::new();
+                let i: i64 = 0;
+                while i < len(defs) {
+                    names.push(tn_qualified_path(&defs[i]));
+                    i = i + 1;
+                }
+                let out: Str = tn_cat(h_s("ENABLED "), tn_i64_str(mask));
+                out = tn_cat3(out, h_s(" "), h_bool(local));
+                out = tn_cat3(out, h_s(" "), h_bool(local_id));
+                out = tn_cat3(out, h_s(" "), tn_i64_str(len(defs)));
+                out = tn_cat3(out, h_s(" "), tn_join(&names, h_s(",")));
+                h_line(out);
+                local_id_i = local_id_i + 1;
+            }
+            local_i = local_i + 1;
+        }
+        mask = mask + 1;
+    }
+    let all: Vec<TnDefinition> = tn_enabled_definitions(true, true, tn_all_gates());
+    h_line(tn_cat(h_s("ALL-GATES "), tn_i64_str(len(all))));
+}
+
+fn sec_content_0() {
+    h_line(tn_cat(h_s("CONTENT renamed "), h_esc(tn_renamed_content(h_s("ses_1"), h_s("New Title")))));
+    h_line(tn_cat(h_s("CONTENT moved "), h_esc(tn_moved_content(h_s("ses_1"), h_s("/tmp/x")))));
+    h_line(tn_cat(h_s("CONTENT wt-created "), h_esc(tn_worktree_created_content(h_s("/w/feat")))));
+    h_line(tn_cat(h_s("CONTENT wt-removed "), h_esc(tn_worktree_removed_content(h_s("/w/feat")))));
+    h_line(tn_cat(h_s("CONTENT created-prompt "), h_esc(tn_session_created_content(h_s("ses_2"), h_s("/d"), true))));
+    h_line(tn_cat(h_s("CONTENT created-noprompt "), h_esc(tn_session_created_content(h_s("ses_2"), h_s("/d"), false))));
+}
+fn sec_content_1() {
+    h_line(tn_cat(h_s("CONTENT prompt-delivered "), h_esc(tn_prompt_delivered_content(h_s("ses_3")))));
+    h_line(tn_cat(h_s("CONTENT dir-missing "), h_esc(tn_directory_missing(h_s("/nope")))));
+    h_line(tn_cat(h_s("CONTENT agent "), h_esc(tn_agent_cannot_run(h_s("build")))));
+    h_line(tn_cat(h_s("CONTENT depth "), h_esc(tn_depth_limit_reached(3))));
+    h_line(tn_cat(h_s("CONTENT depth0 "), h_esc(tn_depth_limit_reached(0))));
+    h_line(tn_cat(h_s("CONTENT interrupt-err "), h_esc(tn_interrupt_self_error())));
+}
+fn sec_content_2() {
+    h_line(tn_cat(h_s("CONTENT interrupted "), h_esc(tn_interrupted_content(h_s("ses_4")))));
+    h_line(tn_cat(h_s("CONTENT published "), h_esc(tn_artifact_published_content(h_s("Site"), h_s("art_1"), h_s("local"), h_s("https://x/")))));
+    h_line(tn_cat(h_s("CONTENT updated "), h_esc(tn_artifact_updated_content(h_s("Site"), h_s("art_1"), h_s("https://x/")))));
+    h_line(tn_cat(h_s("CONTENT deleted "), h_esc(tn_artifact_deleted_content(h_s("art_1")))));
+    let om0: Vec<TnOmitted> = h_omitted0(); h_line(tn_cat(h_s("CONTENT read-none "), h_esc(tn_artifact_read_content(h_s("Site"), h_s("art_1"), 3, &om0))));
+    let om2: Vec<TnOmitted> = h_omitted2(); h_line(tn_cat(h_s("CONTENT read-omitted "), h_esc(tn_artifact_read_content(h_s("Site"), h_s("art_1"), 5, &om2))));
+}
+fn sec_content_3() {
+    h_line(tn_cat(h_s("CONTENT transfer-copy "), h_esc(tn_transfer_content(false, h_s("gpu:/a"), h_s("/b")))));
+    h_line(tn_cat(h_s("CONTENT transfer-move "), h_esc(tn_transfer_content(true, h_s("/a"), h_s("gpu:/b")))));
+    h_line(tn_cat(h_s("CONTENT forward "), h_esc(tn_forward_content(h_s("gpu"), 8080, h_s("cpu"), 9090, h_s("fwd_1")))));
+    h_line(tn_cat(h_s("CONTENT aut-deleted "), h_esc(tn_automation_deleted_content(h_s("aut_1")))));
+    h_line(tn_cat(h_s("CONTENT mcp-notconn "), h_esc(tn_mcp_not_connected(h_s("srv")))));
+    h_line(tn_cat(h_s("CONTENT mcp-events-notconn "), h_esc(tn_mcp_events_not_connected(h_s("srv")))));
+}
+fn sec_content_4() {
+    h_line(tn_cat(h_s("CONTENT wt-fail-Directory_unavailable "), h_esc(tn_worktree_remove_failure(h_s("/w/x"), 0, false, h_s("")))));
+    h_line(tn_cat(h_s("CONTENT wt-fail-Invalid_directory "), h_esc(tn_worktree_remove_failure(h_s("/w/x"), 1, false, h_s("")))));
+    h_line(tn_cat(h_s("CONTENT wt-fail-Force_required "), h_esc(tn_worktree_remove_failure(h_s("/w/x"), 3, false, h_s("")))));
+    h_line(tn_cat(h_s("CONTENT wt-fail-Other "), h_esc(tn_worktree_remove_failure(h_s("/w/x"), 4, false, h_s("")))));
+    h_line(tn_cat(h_s("CONTENT wt-fail-strategy "), h_esc(tn_worktree_remove_failure(h_s("/w/x"), 2, true, h_s("git")))));
+    h_line(tn_cat(h_s("CONTENT wt-fail-strategy-none "), h_esc(tn_worktree_remove_failure(h_s("/w/x"), 2, false, h_s("")))));
+}
+fn sec_content_5() {
+    h_line(tn_cat(h_s("CONTENT mcp-visible-ui://app "), h_esc(h_bool(tn_mcp_visible(tn_s("ui://app"))))));
+    h_line(tn_cat(h_s("CONTENT mcp-visible-skill://x "), h_esc(h_bool(tn_mcp_visible(tn_s("skill://x"))))));
+    h_line(tn_cat(h_s("CONTENT mcp-visible-https://x "), h_esc(h_bool(tn_mcp_visible(tn_s("https://x"))))));
+    h_line(tn_cat(h_s("CONTENT mcp-visible-ui:/x "), h_esc(h_bool(tn_mcp_visible(tn_s("ui:/x"))))));
+    h_line(tn_cat(h_s("CONTENT mcp-visible-UI://x "), h_esc(h_bool(tn_mcp_visible(tn_s("UI://x"))))));
+    h_line(tn_cat(h_s("CONTENT mcp-visible- "), h_esc(h_bool(tn_mcp_visible(tn_s(""))))));
+}
+
+fn h_strs2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(h_s(a));
+    out.push(h_s(b));
+    return out;
+}
+fn h_prov_local() -> TnProviderDesc {
+    return TnProviderDesc { id: h_s("local"), capabilities: h_strs2("files", "kv"),
+        audiences: h_one_str("public") };
+}
+fn h_prov_empty() -> TnProviderDesc {
+    return TnProviderDesc { id: h_s("local"), capabilities: Vec::new(), audiences: Vec::new() };
+}
+fn h_no_provs() -> Vec<TnProviderDesc> { return Vec::new(); }
+fn h_two_provs() -> Vec<TnProviderDesc> {
+    let out: Vec<TnProviderDesc> = Vec::new();
+    out.push(TnProviderDesc { id: h_s("cloud"), capabilities: h_strs2("sqlite", "blob"),
+        audiences: h_strs2("private", "public") });
+    let caps: Vec<Str> = Vec::new();
+    caps.push(h_s("kv"));
+    let auds: Vec<Str> = Vec::new();
+    auds.push(h_s("public"));
+    out.push(TnProviderDesc { id: h_s("edge"), capabilities: caps, audiences: auds });
+    return out;
+}
+
+fn h_one_str(a: string) -> Vec<Str> { let out: Vec<Str> = Vec::new(); out.push(h_s(a)); return out; }
+fn sec_artdesc_0() {
+    let p1: TnProviderDesc = h_prov_local(); let o1: Vec<TnProviderDesc> = h_no_provs(); h_line(tn_cat(h_s("ARTDESC none "), h_esc(tn_artifact_create_description(&p1, h_s("Local disk."), &o1))));
+    let p2: TnProviderDesc = h_prov_empty(); let o2: Vec<TnProviderDesc> = h_two_provs(); h_line(tn_cat(h_s("ARTDESC others "), h_esc(tn_artifact_create_description(&p2, h_s("Local."), &o2))));
+}
+fn sec_trim_0() {
+    h_line(tn_cat(h_s("TRIM 0 "), h_esc(tn_trim(tn_s("  hi  ")))));
+    h_line(tn_cat(h_s("TRIM 1 "), h_esc(tn_trim(tn_cat(tn_s("\t\n hi \r"), tn_byte_str(12))))));
+    h_line(tn_cat(h_s("TRIM 2 "), h_esc(tn_trim(tn_cat(tn_cat(tn_cat(tn_cat(tn_byte_str(194), tn_byte_str(160)), tn_s("hi")), tn_byte_str(194)), tn_byte_str(160))))));
+    h_line(tn_cat(h_s("TRIM 3 "), h_esc(tn_trim(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_byte_str(227), tn_byte_str(128)), tn_byte_str(128)), tn_s("hi")), tn_byte_str(227)), tn_byte_str(128)), tn_byte_str(128))))));
+    h_line(tn_cat(h_s("TRIM 4 "), h_esc(tn_trim(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_s(" "), tn_byte_str(194)), tn_byte_str(160)), tn_s(" hi ")), tn_byte_str(227)), tn_byte_str(128)), tn_byte_str(128)), tn_s(" "))))));
+    h_line(tn_cat(h_s("TRIM 5 "), h_esc(tn_trim(tn_cat(tn_cat(tn_cat(tn_cat(tn_byte_str(194), tn_byte_str(160)), tn_byte_str(227)), tn_byte_str(128)), tn_byte_str(128))))));
+}
+fn sec_trim_1() {
+    h_line(tn_cat(h_s("TRIM 6 "), h_esc(tn_trim(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_byte_str(194), tn_byte_str(160)), tn_s(" x ")), tn_byte_str(194)), tn_byte_str(160)), tn_s(" y ")), tn_byte_str(194)), tn_byte_str(160))))));
+    h_line(tn_cat(h_s("TRIM 7 "), h_esc(tn_trim(tn_cat(tn_cat(tn_cat(tn_s("x"), tn_byte_str(194)), tn_byte_str(160)), tn_s("y"))))));
+    h_line(tn_cat(h_s("TRIM 8 "), h_esc(tn_trim(tn_s("")))));
+    h_line(tn_cat(h_s("TRIM 9 "), h_esc(tn_trim(tn_s("   ")))));
+    h_line(tn_cat(h_s("CLIP 0 "), h_esc(tn_clip(tn_s("")))));
+    h_line(tn_cat(h_s("CLIP 1 "), h_esc(tn_clip(tn_s("short")))));
+}
+fn sec_trim_2() {
+    h_line(tn_cat(h_s("CLIP 2 "), h_esc(tn_clip(tn_s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))));
+    h_line(tn_cat(h_s("CLIP 3 "), h_esc(tn_clip(tn_s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))));
+    h_line(tn_cat(h_s("CLIP 4 "), h_esc(tn_clip(tn_s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))));
+    h_line(tn_cat(h_s("CLIP 5 "), h_esc(tn_clip(tn_s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))));
+    h_line(tn_cat(h_s("CLIP 6 "), h_esc(tn_clip(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_byte_str(228), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173))))));
+    h_line(tn_cat(h_s("CLIP 7 "), h_esc(tn_clip(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_byte_str(228), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173))))));
+}
+fn sec_trim_3() {
+    h_line(tn_cat(h_s("CLIP 8 "), h_esc(tn_clip(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_byte_str(228), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173))))));
+    h_line(tn_cat(h_s("CLIP 9 "), h_esc(tn_clip(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_byte_str(240), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128))))));
+    h_line(tn_cat(h_s("CLIP 10 "), h_esc(tn_clip(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_byte_str(240), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128))))));
+    h_line(tn_cat(h_s("CLIP 11 "), h_esc(tn_clip(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_byte_str(240), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128))))));
+    h_line(tn_cat(h_s("CLIP 12 "), h_esc(tn_clip(tn_cat(tn_cat(tn_cat(tn_cat(tn_s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128))))));
+    h_line(tn_cat(h_s("CLIP 13 "), h_esc(tn_clip(tn_cat(tn_cat(tn_cat(tn_cat(tn_s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128))))));
+}
+fn sec_trim_4() {
+    h_line(tn_cat(h_s("CLIP 14 "), h_esc(tn_clip(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_byte_str(195), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169)), tn_byte_str(195)), tn_byte_str(169))))));
+    h_line(tn_cat(h_s("CLIP 15 "), h_esc(tn_clip(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_s("ab"), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191)), tn_s("ab")), tn_byte_str(195)), tn_byte_str(191))))));
+}
+fn sec_machine_0() {
+    h_line(tn_cat(h_s("MACHINE 0 "), h_opt_str(tn_machine_of_path(tn_s("gpu:~/data.bin")))));
+    h_line(tn_cat(h_s("MACHINE 1 "), h_opt_str(tn_machine_of_path(tn_s("gpu:/tmp/x")))));
+    h_line(tn_cat(h_s("MACHINE 2 "), h_opt_str(tn_machine_of_path(tn_s("gpu:relative")))));
+    h_line(tn_cat(h_s("MACHINE 3 "), h_opt_str(tn_machine_of_path(tn_s("gpu:")))));
+    h_line(tn_cat(h_s("MACHINE 4 "), h_opt_str(tn_machine_of_path(tn_s("gpu://host/x")))));
+    h_line(tn_cat(h_s("MACHINE 5 "), h_opt_str(tn_machine_of_path(tn_s("local:~/x")))));
+}
+fn sec_machine_1() {
+    h_line(tn_cat(h_s("MACHINE 6 "), h_opt_str(tn_machine_of_path(tn_s("local:/x")))));
+    h_line(tn_cat(h_s("MACHINE 7 "), h_opt_str(tn_machine_of_path(tn_s("/tmp/x")))));
+    h_line(tn_cat(h_s("MACHINE 8 "), h_opt_str(tn_machine_of_path(tn_s("~/x")))));
+    h_line(tn_cat(h_s("MACHINE 9 "), h_opt_str(tn_machine_of_path(tn_s("a:/x")))));
+    h_line(tn_cat(h_s("MACHINE 10 "), h_opt_str(tn_machine_of_path(tn_s("ab:/x")))));
+    h_line(tn_cat(h_s("MACHINE 11 "), h_opt_str(tn_machine_of_path(tn_s("a-b:/x")))));
+}
+fn sec_machine_2() {
+    h_line(tn_cat(h_s("MACHINE 12 "), h_opt_str(tn_machine_of_path(tn_s("-ab:/x")))));
+    h_line(tn_cat(h_s("MACHINE 13 "), h_opt_str(tn_machine_of_path(tn_s("GPU:/x")))));
+    h_line(tn_cat(h_s("MACHINE 14 "), h_opt_str(tn_machine_of_path(tn_s("gpu2:C:/x")))));
+    h_line(tn_cat(h_s("MACHINE 15 "), h_opt_str(tn_machine_of_path(tn_s("gpu:C:\\x")))));
+    h_line(tn_cat(h_s("MACHINE 16 "), h_opt_str(tn_machine_of_path(tn_s("gpu:c:/x")))));
+    h_line(tn_cat(h_s("MACHINE 17 "), h_opt_str(tn_machine_of_path(tn_s("gpu:~/")))));
+}
+fn sec_machine_3() {
+    h_line(tn_cat(h_s("MACHINE 18 "), h_opt_str(tn_machine_of_path(tn_s("g:/x")))));
+    h_line(tn_cat(h_s("MACHINE 19 "), h_opt_str(tn_machine_of_path(tn_s("gpu-:/x")))));
+    h_line(tn_cat(h_s("MACHINE 20 "), h_opt_str(tn_machine_of_path(tn_s("9gpu:/x")))));
+    h_line(tn_cat(h_s("MACHINE 21 "), h_opt_str(tn_machine_of_path(tn_s("gpu_1:/x")))));
+    h_line(tn_cat(h_s("MACHINE 22 "), h_opt_str(tn_machine_of_path(tn_s("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx:/x")))));
+    h_line(tn_cat(h_s("MACHINE 23 "), h_opt_str(tn_machine_of_path(tn_s("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx:/x")))));
+}
+fn sec_machine_4() {
+    h_line(tn_cat(h_s("MACHINE 24 "), h_opt_str(tn_machine_of_path(tn_s("gpu:~user/x")))));
+    h_line(tn_cat(h_s("MACHINE 25 "), h_opt_str(tn_machine_of_path(tn_s("gpu:.hidden")))));
+    h_line(tn_cat(h_s("MACHINE 26 "), h_opt_str(tn_machine_of_path(tn_s("")))));
+    h_line(tn_cat(h_s("MACHINE 27 "), h_opt_str(tn_machine_of_path(tn_s(":")))));
+    h_line(tn_cat(h_s("MACHINE 28 "), h_opt_str(tn_machine_of_path(tn_s("::/x")))));
+    h_line(tn_cat(h_s("MACHINE 29 "), h_opt_str(tn_machine_of_path(tn_s("gpu:/a:b")))));
+}
+fn sec_machine_5() {
+    h_line(tn_cat(h_s("MACHINE 30 "), h_opt_str(tn_machine_of_path(tn_s("host-name-1:~/a b")))));
+    h_line(tn_cat(h_s("MACHINE 31 "), h_opt_str(tn_machine_of_path(tn_s("lo:/x")))));
+    h_line(tn_cat(h_s("MACHINE 32 "), h_opt_str(tn_machine_of_path(tn_s("localx:/x")))));
+    h_line(tn_cat(h_s("TRANSFER 0 "), h_show_result(tn_transfer_check(tn_s("gpu:/a"), tn_s("/b")))));
+    h_line(tn_cat(h_s("TRANSFER 1 "), h_show_result(tn_transfer_check(tn_s("/a"), tn_s("gpu:/b")))));
+    h_line(tn_cat(h_s("TRANSFER 2 "), h_show_result(tn_transfer_check(tn_s("gpu:/a"), tn_s("cpu:/b")))));
+}
+fn sec_machine_6() {
+    h_line(tn_cat(h_s("TRANSFER 3 "), h_show_result(tn_transfer_check(tn_s("gpu:/a"), tn_s("gpu:/b")))));
+    h_line(tn_cat(h_s("TRANSFER 4 "), h_show_result(tn_transfer_check(tn_s("/a"), tn_s("/b")))));
+    h_line(tn_cat(h_s("TRANSFER 5 "), h_show_result(tn_transfer_check(tn_s("local:/a"), tn_s("/b")))));
+    h_line(tn_cat(h_s("TRANSFER 6 "), h_show_result(tn_transfer_check(tn_s("local:/a"), tn_s("gpu:/b")))));
+    h_line(tn_cat(h_s("TRANSFER 7 "), h_show_result(tn_transfer_check(tn_s("~/a"), tn_s("gpu:~/b")))));
+}
+fn sec_summary_0() {
+    let v0: Json = h_o7(tn_s("id"), Json::Text(tn_s("aut_1")), tn_s("name"), Json::Text(tn_s("daily")), tn_s("trigger"), h_o2(tn_s("type"), Json::Text(tn_s("cron")), tn_s("cron"), Json::Text(tn_s("0 * * * *"))), tn_s("tz"), Json::Text(tn_s("Asia/Shanghai")), tn_s("status"), Json::Text(tn_s("active")), tn_s("nextDueAt"), Json::Text(tn_s("2026-01-02")), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("do it")), tn_s("to"), h_o1(tn_s("session"), Json::Text(tn_s("ses_9"))))); h_line(tn_cat(h_s("SUMMARY 0 "), h_esc(tn_automation_summary(&v0))));
+    let v1: Json = h_o9(tn_s("id"), Json::Text(tn_s("aut_2")), tn_s("name"), Json::Text(tn_s("once")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("tz"), Json::Text(tn_s("UTC")), tn_s("status"), Json::Text(tn_s("paused")), tn_s("expires"), Json::Text(tn_s("2027")), tn_s("timeout"), Json::Text(tn_s("5m")), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("go")), tn_s("to"), h_o2(tn_s("subagent"), Json::Text(tn_s("explore")), tn_s("model"), Json::Text(tn_s("openai/gpt-5#fast")))), tn_s("lastOutput"), Json::Text(tn_s("done \"ok\"\nline2"))); h_line(tn_cat(h_s("SUMMARY 1 "), h_esc(tn_automation_summary(&v1))));
+    let v2: Json = h_o6(tn_s("id"), Json::Text(tn_s("aut_3")), tn_s("name"), Json::Text(tn_s("ev")), tn_s("trigger"), h_o4(tn_s("type"), Json::Text(tn_s("event")), tn_s("server"), Json::Text(tn_s("srv")), tn_s("event"), Json::Text(tn_s("push")), tn_s("args"), h_o1(tn_s("x"), Json::Int(1))), tn_s("tz"), Json::Text(tn_s("")), tn_s("status"), Json::Text(tn_s("")), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("shell")), tn_s("command"), Json::Text(tn_s("ls")))); h_line(tn_cat(h_s("SUMMARY 2 "), h_esc(tn_automation_summary(&v2))));
+    let v3: Json = h_o4(tn_s("id"), Json::Text(tn_s("aut_4")), tn_s("name"), Json::Text(tn_s("code")), tn_s("trigger"), h_o2(tn_s("type"), Json::Text(tn_s("every")), tn_s("every"), Json::Text(tn_s("1h"))), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("code")), tn_s("code"), Json::Text(tn_s("\n\n  tools.x()  \nmore")))); h_line(tn_cat(h_s("SUMMARY 3 "), h_esc(tn_automation_summary(&v3))));
+    let v4: Json = h_o4(tn_s("id"), Json::Text(tn_s("aut_5")), tn_s("name"), Json::Text(tn_s("empty-code")), tn_s("trigger"), h_o1(tn_s("type"), Json::Text(tn_s("weird"))), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("code")), tn_s("code"), Json::Text(tn_s("\n \n")))); h_line(tn_cat(h_s("SUMMARY 4 "), h_esc(tn_automation_summary(&v4))));
+    let v5: Json = h_o0(); h_line(tn_cat(h_s("SUMMARY 5 "), h_esc(tn_automation_summary(&v5))));
+}
+fn sec_summary_1() {
+    let v6: Json = h_o5(tn_s("id"), Json::Text(tn_s("aut_6")), tn_s("name"), Json::Text(tn_s("long")), tn_s("trigger"), h_o2(tn_s("type"), Json::Text(tn_s("every")), tn_s("every"), Json::Text(tn_s("1h"))), tn_s("status"), Json::Text(tn_s("active")), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("shell")), tn_s("command"), Json::Text(tn_s("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")))); h_line(tn_cat(h_s("SUMMARY 6 "), h_esc(tn_automation_summary(&v6))));
+    let v7: Json = h_o5(tn_s("id"), Json::Text(tn_s("aut_7")), tn_s("name"), Json::Text(tn_s("uni")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("status"), Json::Text(tn_s("active")), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_byte_str(228), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173)), tn_byte_str(228)), tn_byte_str(184)), tn_byte_str(173))))); h_line(tn_cat(h_s("SUMMARY 7 "), h_esc(tn_automation_summary(&v7))));
+    let v8: Json = h_o5(tn_s("id"), Json::Text(tn_s("aut_8")), tn_s("name"), Json::Text(tn_s("emoji")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("status"), Json::Text(tn_s("active")), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_byte_str(240), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128)), tn_byte_str(240)), tn_byte_str(159)), tn_byte_str(152)), tn_byte_str(128))), tn_s("to"), h_o1(tn_s("subagent"), Json::Text(tn_s("a"))))); h_line(tn_cat(h_s("SUMMARY 8 "), h_esc(tn_automation_summary(&v8))));
+    let v9: Json = h_o4(tn_s("id"), Json::Text(tn_s("aut_9")), tn_s("name"), Json::Text(tn_s("nosub")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("hi")), tn_s("to"), h_o0())); h_line(tn_cat(h_s("SUMMARY 9 "), h_esc(tn_automation_summary(&v9))));
+    let vc: Json = h_o7(tn_s("id"), Json::Text(tn_s("aut_1")), tn_s("name"), Json::Text(tn_s("daily")), tn_s("trigger"), h_o2(tn_s("type"), Json::Text(tn_s("cron")), tn_s("cron"), Json::Text(tn_s("0 * * * *"))), tn_s("tz"), Json::Text(tn_s("Asia/Shanghai")), tn_s("status"), Json::Text(tn_s("active")), tn_s("nextDueAt"), Json::Text(tn_s("2026-01-02")), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("do it")), tn_s("to"), h_o1(tn_s("session"), Json::Text(tn_s("ses_9"))))); h_line(tn_cat(h_s("CHANGED "), h_esc(tn_automation_changed_content(h_s("Created"), &vc))));
+    let ve: Vec<Json> = h_no_views(); h_line(tn_cat(h_s("LIST empty "), h_esc(tn_automation_list_content(h_s("2026-01-01T00:00:00Z"), &ve))));
+}
+fn sec_summary_2() {
+    let vt: Vec<Json> = h_two_views(); h_line(tn_cat(h_s("LIST two "), h_esc(tn_automation_list_content(h_s("now!"), &vt))));
+}
+
+fn h_no_views() -> Vec<Json> { return Vec::new(); }
+fn h_two_views() -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    out.push(h_o7(tn_s("id"), Json::Text(tn_s("aut_1")), tn_s("name"), Json::Text(tn_s("daily")), tn_s("trigger"), h_o2(tn_s("type"), Json::Text(tn_s("cron")), tn_s("cron"), Json::Text(tn_s("0 * * * *"))), tn_s("tz"), Json::Text(tn_s("Asia/Shanghai")), tn_s("status"), Json::Text(tn_s("active")), tn_s("nextDueAt"), Json::Text(tn_s("2026-01-02")), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("do it")), tn_s("to"), h_o1(tn_s("session"), Json::Text(tn_s("ses_9"))))));
+    out.push(h_o6(tn_s("id"), Json::Text(tn_s("aut_3")), tn_s("name"), Json::Text(tn_s("ev")), tn_s("trigger"), h_o4(tn_s("type"), Json::Text(tn_s("event")), tn_s("server"), Json::Text(tn_s("srv")), tn_s("event"), Json::Text(tn_s("push")), tn_s("args"), h_o1(tn_s("x"), Json::Int(1))), tn_s("tz"), Json::Text(tn_s("")), tn_s("status"), Json::Text(tn_s("")), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("shell")), tn_s("command"), Json::Text(tn_s("ls")))));
+    return out;
+}
+
+
+fn h_entry(pid: Str, pname: Str, id: Str, name: Str, released: i64,
+           has_family: bool, family: Str) -> TnModelEntry {
+    return TnModelEntry { provider_id: pid, provider_name: pname, id: id,
+        name: name, released: released, has_family: has_family, family: family };
+}
+fn h_full(full: &Vec<TnModelFull>, entry: TnModelEntry, variants: Vec<Str>,
+          cost: Json, status: Str) {
+    full.push(TnModelFull { entry: entry, variants: variants, cost: cost, status: status });
+}
+fn h_show_page(r: &TnModelsPage) -> Str {
+    let names: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.page) {
+        names.push(tn_cat3(r.page[i].provider_id, h_s("/"), r.page[i].id));
+        i = i + 1;
+    }
+    let next_s: Str = h_s("-");
+    if r.has_next { next_s = tn_i64_str(r.next); };
+    let out: Str = tn_cat(h_s("total="), tn_i64_str(r.total));
+    out = tn_cat3(out, h_s(" next="), next_s);
+    out = tn_cat3(out, h_s(" page="), tn_join(&names, h_s(",")));
+    return out;
+}
+
+fn sec_models_0() {
+    let entries0: Vec<TnModelEntry> = Vec::new(); entries0.push(h_entry(tn_s("openai"), tn_s("OpenAI"), tn_s("gpt-5"), tn_s("GPT-5"), 20250807, true, tn_s("gpt"))); entries0.push(h_entry(tn_s("openai"), tn_s("OpenAI"), tn_s("gpt-4"), tn_s("GPT-4"), 20230314, true, tn_s("gpt"))); entries0.push(h_entry(tn_s("anthropic"), tn_s("Anthropic"), tn_s("claude-4"), tn_s("Claude 4"), 20250522, true, tn_s("claude"))); entries0.push(h_entry(tn_s("anthropic"), tn_s("Anthropic"), tn_s("claude-3"), tn_s("Claude 3"), 20240304, true, tn_s("claude"))); entries0.push(h_entry(tn_s("local"), tn_s("Local"), tn_s("llama"), tn_s("Llama"), 20240000, false, tn_s(""))); let r0: TnModelsPage = tn_models_search(false, tn_s(""), false, tn_s(""), false, tn_s(""), false, 10, 0, &entries0); h_line(tn_cat(h_s("MODELS browse "), h_show_page(&r0)));
+    let entries1: Vec<TnModelEntry> = Vec::new(); entries1.push(h_entry(tn_s("openai"), tn_s("OpenAI"), tn_s("gpt-5"), tn_s("GPT-5"), 20250807, true, tn_s("gpt"))); entries1.push(h_entry(tn_s("openai"), tn_s("OpenAI"), tn_s("gpt-4"), tn_s("GPT-4"), 20230314, true, tn_s("gpt"))); let r1: TnModelsPage = tn_models_search(false, tn_s(""), false, tn_s(""), false, tn_s(""), true, 10, 0, &entries1); h_line(tn_cat(h_s("MODELS browse-all "), h_show_page(&r1)));
+    let entries2: Vec<TnModelEntry> = Vec::new(); entries2.push(h_entry(tn_s("openai"), tn_s("OpenAI"), tn_s("gpt-5"), tn_s("GPT-5"), 20250807, false, tn_s(""))); entries2.push(h_entry(tn_s("anthropic"), tn_s("Anthropic"), tn_s("claude-4"), tn_s("Claude 4"), 20250522, false, tn_s(""))); entries2.push(h_entry(tn_s("zeta"), tn_s("Zeta"), tn_s("z1"), tn_s("Z One"), 20260101, false, tn_s(""))); let r2: TnModelsPage = tn_models_search(true, tn_s("anthropic"), false, tn_s(""), false, tn_s(""), true, 10, 0, &entries2); h_line(tn_cat(h_s("MODELS own-first "), h_show_page(&r2)));
+    let entries3: Vec<TnModelEntry> = Vec::new(); entries3.push(h_entry(tn_s("openai"), tn_s("OpenAI"), tn_s("gpt-5"), tn_s("GPT-5"), 20250807, true, tn_s("gpt"))); entries3.push(h_entry(tn_s("openai"), tn_s("OpenAI"), tn_s("gpt-4"), tn_s("GPT-4"), 20230314, true, tn_s("gpt"))); entries3.push(h_entry(tn_s("anthropic"), tn_s("Anthropic"), tn_s("claude-4"), tn_s("Claude 4"), 20250522, true, tn_s("claude"))); let r3: TnModelsPage = tn_models_search(true, tn_s("openai"), true, tn_s("gpt 5"), false, tn_s(""), false, 10, 0, &entries3); h_line(tn_cat(h_s("MODELS query "), h_show_page(&r3)));
+    let entries4: Vec<TnModelEntry> = Vec::new(); entries4.push(h_entry(tn_s("openai"), tn_s("OpenAI"), tn_s("gpt-5"), tn_s("GPT-5"), 20250807, true, tn_s("gpt"))); entries4.push(h_entry(tn_s("openai"), tn_s("OpenAI"), tn_s("gpt-4o"), tn_s("GPT-4o"), 20240513, true, tn_s("gpt"))); let r4: TnModelsPage = tn_models_search(false, tn_s(""), true, tn_s("  GPT\t5\n"), false, tn_s(""), false, 10, 0, &entries4); h_line(tn_cat(h_s("MODELS query-tabs "), h_show_page(&r4)));
+    let entries5: Vec<TnModelEntry> = Vec::new(); entries5.push(h_entry(tn_s("openai"), tn_s("OpenAI"), tn_s("gpt-5"), tn_s("GPT-5"), 20250807, false, tn_s(""))); entries5.push(h_entry(tn_s("anthropic"), tn_s("Anthropic"), tn_s("claude-4"), tn_s("Claude 4"), 20250522, false, tn_s(""))); let r5: TnModelsPage = tn_models_search(false, tn_s(""), false, tn_s(""), true, tn_s("ANTHROPIC"), true, 10, 0, &entries5); h_line(tn_cat(h_s("MODELS provider-name "), h_show_page(&r5)));
+}
+fn sec_models_1() {
+    let entries6: Vec<TnModelEntry> = Vec::new(); entries6.push(h_entry(tn_s("openai"), tn_s("Something"), tn_s("gpt-5"), tn_s("GPT-5"), 20250807, false, tn_s(""))); let r6: TnModelsPage = tn_models_search(false, tn_s(""), false, tn_s(""), true, tn_s("OpenAI"), true, 10, 0, &entries6); h_line(tn_cat(h_s("MODELS provider-id-case "), h_show_page(&r6)));
+    let entries7: Vec<TnModelEntry> = Vec::new(); entries7.push(h_entry(tn_s("a"), tn_s("A"), tn_s("m1"), tn_s("M1"), 3, false, tn_s(""))); entries7.push(h_entry(tn_s("a"), tn_s("A"), tn_s("m2"), tn_s("M2"), 2, false, tn_s(""))); entries7.push(h_entry(tn_s("a"), tn_s("A"), tn_s("m3"), tn_s("M3"), 1, false, tn_s(""))); entries7.push(h_entry(tn_s("b"), tn_s("B"), tn_s("m4"), tn_s("M4"), 9, false, tn_s(""))); let r7: TnModelsPage = tn_models_search(false, tn_s(""), false, tn_s(""), false, tn_s(""), true, 2, 1, &entries7); h_line(tn_cat(h_s("MODELS page "), h_show_page(&r7)));
+    let entries8: Vec<TnModelEntry> = Vec::new(); entries8.push(h_entry(tn_s("a"), tn_s("A"), tn_s("m1"), tn_s("M1"), 3, false, tn_s(""))); let r8: TnModelsPage = tn_models_search(false, tn_s(""), false, tn_s(""), false, tn_s(""), true, 2, 10, &entries8); h_line(tn_cat(h_s("MODELS page-past "), h_show_page(&r8)));
+    let entries9: Vec<TnModelEntry> = Vec::new(); entries9.push(h_entry(tn_s("a"), tn_s("A"), tn_s("m1"), tn_s("M1"), 3, false, tn_s(""))); let r9: TnModelsPage = tn_models_search(false, tn_s(""), false, tn_s(""), false, tn_s(""), true, 0, 0, &entries9); h_line(tn_cat(h_s("MODELS page-zero-limit "), h_show_page(&r9)));
+    let entries10: Vec<TnModelEntry> = Vec::new(); entries10.push(h_entry(tn_s("a"), tn_s("A"), tn_s("m1"), tn_s("M1"), 5, true, tn_s("fam"))); entries10.push(h_entry(tn_s("a"), tn_s("A"), tn_s("m2"), tn_s("M2"), 5, true, tn_s("fam"))); entries10.push(h_entry(tn_s("a"), tn_s("A"), tn_s("m3"), tn_s("M3"), 4, true, tn_s("fam"))); entries10.push(h_entry(tn_s("b"), tn_s("B"), tn_s("m4"), tn_s("M4"), 4, true, tn_s("fam"))); let r10: TnModelsPage = tn_models_search(false, tn_s(""), false, tn_s(""), false, tn_s(""), false, 10, 0, &entries10); h_line(tn_cat(h_s("MODELS family-tie "), h_show_page(&r10)));
+    let entries11: Vec<TnModelEntry> = Vec::new();  let r11: TnModelsPage = tn_models_search(false, tn_s(""), true, tn_s("x"), false, tn_s(""), false, 10, 0, &entries11); h_line(tn_cat(h_s("MODELS empty "), h_show_page(&r11)));
+}
+fn sec_models_2() {
+    let entries12: Vec<TnModelEntry> = Vec::new(); entries12.push(h_entry(tn_s("a"), tn_s("A"), tn_s("m1"), tn_s("M1"), 3, false, tn_s(""))); let r12: TnModelsPage = tn_models_search(false, tn_s(""), true, tn_s("zzz"), false, tn_s(""), false, 10, 0, &entries12); h_line(tn_cat(h_s("MODELS query-nomatch "), h_show_page(&r12)));
+    let entries13: Vec<TnModelEntry> = Vec::new(); entries13.push(h_entry(tn_s("a"), tn_s("A"), tn_s("first"), tn_s("First"), 5, false, tn_s(""))); entries13.push(h_entry(tn_s("a"), tn_s("A"), tn_s("second"), tn_s("Second"), 5, false, tn_s(""))); entries13.push(h_entry(tn_s("a"), tn_s("A"), tn_s("third"), tn_s("Third"), 5, false, tn_s(""))); let r13: TnModelsPage = tn_models_search(false, tn_s(""), false, tn_s(""), false, tn_s(""), true, 10, 0, &entries13); h_line(tn_cat(h_s("MODELS stable "), h_show_page(&r13)));
+}
+fn sec_models_out_0() {
+    let full0: Vec<TnModelFull> = Vec::new(); let variants0_0: Vec<Str> = Vec::new(); variants0_0.push(tn_s("fast")); variants0_0.push(tn_s("deep")); h_full(&full0, h_entry(tn_s("openai"), tn_s("OpenAI"), tn_s("gpt-5"), tn_s("GPT-5"), 20250807, false, tn_s("")), variants0_0, h_o2(tn_s("input"), Json::Float(4608308318706860032), tn_s("output"), Json::Int(10)), tn_s("active")); let variants0_1: Vec<Str> = Vec::new();  h_full(&full0, h_entry(tn_s("anthropic"), tn_s("Anthropic"), tn_s("claude-4"), tn_s("Claude 4"), 20250522, false, tn_s("")), variants0_1, Json::Null, tn_s("active")); let variants0_2: Vec<Str> = Vec::new(); variants0_2.push(tn_s("mini")); h_full(&full0, h_entry(tn_s("openai"), tn_s("OpenAI"), tn_s("gpt-4"), tn_s("GPT-4"), 20230314, false, tn_s("")), variants0_2, h_o1(tn_s("free"), Json::Bool(true)), tn_s("deprecated")); let outj0: Json = tn_models_output_json(true, tn_s("anthropic"), false, tn_s(""), false, tn_s(""), true, 10, 0, &full0); h_line(tn_cat(h_s("MODELS-OUT basic "), h_show_json(&outj0)));
+    let full1: Vec<TnModelFull> = Vec::new(); let variants1_0: Vec<Str> = Vec::new();  h_full(&full1, h_entry(tn_s("a"), tn_s("A"), tn_s("m1"), tn_s("M1"), 3, false, tn_s("")), variants1_0, Json::Int(0), tn_s("s1")); let variants1_1: Vec<Str> = Vec::new(); variants1_1.push(tn_s("v")); h_full(&full1, h_entry(tn_s("a"), tn_s("A"), tn_s("m2"), tn_s("M2"), 2, false, tn_s("")), variants1_1, Json::Text(tn_s("cost?")), tn_s("s2")); let variants1_2: Vec<Str> = Vec::new();  h_full(&full1, h_entry(tn_s("b"), tn_s("B"), tn_s("m3"), tn_s("M3"), 9, false, tn_s("")), variants1_2, h_a2(Json::Int(1), Json::Float(4612811918334230528)), tn_s("s3")); let outj1: Json = tn_models_output_json(false, tn_s(""), false, tn_s(""), false, tn_s(""), true, 1, 1, &full1); h_line(tn_cat(h_s("MODELS-OUT paged "), h_show_json(&outj1)));
+    let full2: Vec<TnModelFull> = Vec::new(); let variants2_0: Vec<Str> = Vec::new(); variants2_0.push(tn_s("one")); h_full(&full2, h_entry(tn_s("a"), tn_s("A"), tn_s("m1"), tn_s("First"), 5, false, tn_s("")), variants2_0, Json::Int(1), tn_s("s1")); let variants2_1: Vec<Str> = Vec::new(); variants2_1.push(tn_s("two")); h_full(&full2, h_entry(tn_s("a"), tn_s("A"), tn_s("m1"), tn_s("Second"), 5, false, tn_s("")), variants2_1, Json::Int(2), tn_s("s2")); let outj2: Json = tn_models_output_json(false, tn_s(""), false, tn_s(""), false, tn_s(""), true, 10, 0, &full2); h_line(tn_cat(h_s("MODELS-OUT dup-id "), h_show_json(&outj2)));
+    let full3: Vec<TnModelFull> = Vec::new();  let outj3: Json = tn_models_output_json(false, tn_s(""), false, tn_s(""), false, tn_s(""), false, 10, 0, &full3); h_line(tn_cat(h_s("MODELS-OUT empty "), h_show_json(&outj3)));
+}
+fn sec_decode_0() {
+    let d0: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp0: Json = h_o0(); let issues0: Vec<TnIssue> = tn_decode(&d0, &inp0); h_line(tn_cat(h_s("DECODE opencode.session.rename empty "), h_show_issues(&issues0)));
+    let d1: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp1: Json = h_o1(tn_s("title"), Json::Text(tn_s("Hi"))); let issues1: Vec<TnIssue> = tn_decode(&d1, &inp1); h_line(tn_cat(h_s("DECODE opencode.session.rename ok "), h_show_issues(&issues1)));
+    let d2: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp2: Json = h_o1(tn_s("title"), Json::Text(tn_s(""))); let issues2: Vec<TnIssue> = tn_decode(&d2, &inp2); h_line(tn_cat(h_s("DECODE opencode.session.rename empty-title "), h_show_issues(&issues2)));
+    let d3: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp3: Json = h_o1(tn_s("title"), Json::Text(tn_s("  "))); let issues3: Vec<TnIssue> = tn_decode(&d3, &inp3); h_line(tn_cat(h_s("DECODE opencode.session.rename blank-title "), h_show_issues(&issues3)));
+    let d4: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp4: Json = h_o1(tn_s("title"), Json::Int(3)); let issues4: Vec<TnIssue> = tn_decode(&d4, &inp4); h_line(tn_cat(h_s("DECODE opencode.session.rename title-num "), h_show_issues(&issues4)));
+    let d5: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp5: Json = h_o2(tn_s("sessionID"), Json::Text(tn_s("ses_abc")), tn_s("title"), Json::Text(tn_s("T"))); let issues5: Vec<TnIssue> = tn_decode(&d5, &inp5); h_line(tn_cat(h_s("DECODE opencode.session.rename ses-ok "), h_show_issues(&issues5)));
+}
+fn sec_decode_1() {
+    let d6: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp6: Json = h_o2(tn_s("sessionID"), Json::Text(tn_s("xyz")), tn_s("title"), Json::Text(tn_s("T"))); let issues6: Vec<TnIssue> = tn_decode(&d6, &inp6); h_line(tn_cat(h_s("DECODE opencode.session.rename ses-bad "), h_show_issues(&issues6)));
+    let d7: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp7: Json = h_o2(tn_s("sessionID"), Json::Int(1), tn_s("title"), Json::Text(tn_s("T"))); let issues7: Vec<TnIssue> = tn_decode(&d7, &inp7); h_line(tn_cat(h_s("DECODE opencode.session.rename ses-num "), h_show_issues(&issues7)));
+    let d8: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp8: Json = h_a0(); let issues8: Vec<TnIssue> = tn_decode(&d8, &inp8); h_line(tn_cat(h_s("DECODE opencode.session.rename root-arr "), h_show_issues(&issues8)));
+    let d9: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp9: Json = Json::Text(tn_s("x")); let issues9: Vec<TnIssue> = tn_decode(&d9, &inp9); h_line(tn_cat(h_s("DECODE opencode.session.rename root-str "), h_show_issues(&issues9)));
+    let d10: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp10: Json = Json::Null; let issues10: Vec<TnIssue> = tn_decode(&d10, &inp10); h_line(tn_cat(h_s("DECODE opencode.session.rename root-null "), h_show_issues(&issues10)));
+    let d11: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp11: Json = h_o2(tn_s("title"), Json::Text(tn_s("T")), tn_s("zzz"), Json::Int(1)); let issues11: Vec<TnIssue> = tn_decode(&d11, &inp11); h_line(tn_cat(h_s("DECODE opencode.session.rename extra "), h_show_issues(&issues11)));
+}
+fn sec_decode_2() {
+    let d12: TnDefinition = h_find(tn_s("opencode.session.move")); let inp12: Json = h_o1(tn_s("directory"), Json::Text(tn_s("/tmp"))); let issues12: Vec<TnIssue> = tn_decode(&d12, &inp12); h_line(tn_cat(h_s("DECODE opencode.session.move ok "), h_show_issues(&issues12)));
+    let d13: TnDefinition = h_find(tn_s("opencode.session.move")); let inp13: Json = h_o1(tn_s("directory"), Json::Text(tn_s(""))); let issues13: Vec<TnIssue> = tn_decode(&d13, &inp13); h_line(tn_cat(h_s("DECODE opencode.session.move empty-dir "), h_show_issues(&issues13)));
+    let d14: TnDefinition = h_find(tn_s("opencode.session.move")); let inp14: Json = h_o0(); let issues14: Vec<TnIssue> = tn_decode(&d14, &inp14); h_line(tn_cat(h_s("DECODE opencode.session.move missing "), h_show_issues(&issues14)));
+    let d15: TnDefinition = h_find(tn_s("opencode.session.move")); let inp15: Json = h_o2(tn_s("sessionID"), Json::Text(tn_s("no")), tn_s("directory"), Json::Text(tn_s("/x"))); let issues15: Vec<TnIssue> = tn_decode(&d15, &inp15); h_line(tn_cat(h_s("DECODE opencode.session.move ses-bad "), h_show_issues(&issues15)));
+    let d16: TnDefinition = h_find(tn_s("opencode.worktree_create")); let inp16: Json = h_o1(tn_s("name"), Json::Text(tn_s("feat"))); let issues16: Vec<TnIssue> = tn_decode(&d16, &inp16); h_line(tn_cat(h_s("DECODE opencode.worktree_create ok "), h_show_issues(&issues16)));
+    let d17: TnDefinition = h_find(tn_s("opencode.worktree_create")); let inp17: Json = h_o1(tn_s("name"), Json::Text(tn_s(" \t "))); let issues17: Vec<TnIssue> = tn_decode(&d17, &inp17); h_line(tn_cat(h_s("DECODE opencode.worktree_create blank "), h_show_issues(&issues17)));
+}
+fn sec_decode_3() {
+    let d18: TnDefinition = h_find(tn_s("opencode.worktree_create")); let inp18: Json = h_o1(tn_s("name"), Json::Text(tn_cat(tn_byte_str(194), tn_byte_str(160)))); let issues18: Vec<TnIssue> = tn_decode(&d18, &inp18); h_line(tn_cat(h_s("DECODE opencode.worktree_create nbsp-blank "), h_show_issues(&issues18)));
+    let d19: TnDefinition = h_find(tn_s("opencode.worktree_create")); let inp19: Json = h_o0(); let issues19: Vec<TnIssue> = tn_decode(&d19, &inp19); h_line(tn_cat(h_s("DECODE opencode.worktree_create missing "), h_show_issues(&issues19)));
+    let d20: TnDefinition = h_find(tn_s("opencode.worktree_create")); let inp20: Json = h_o1(tn_s("name"), Json::Int(2)); let issues20: Vec<TnIssue> = tn_decode(&d20, &inp20); h_line(tn_cat(h_s("DECODE opencode.worktree_create num "), h_show_issues(&issues20)));
+    let d21: TnDefinition = h_find(tn_s("opencode.worktree_list")); let inp21: Json = h_o1(tn_s("x"), Json::Int(1)); let issues21: Vec<TnIssue> = tn_decode(&d21, &inp21); h_line(tn_cat(h_s("DECODE opencode.worktree_list any "), h_show_issues(&issues21)));
+    let d22: TnDefinition = h_find(tn_s("machine.list")); let inp22: Json = h_o0(); let issues22: Vec<TnIssue> = tn_decode(&d22, &inp22); h_line(tn_cat(h_s("DECODE machine.list any "), h_show_issues(&issues22)));
+    let d23: TnDefinition = h_find(tn_s("automation.list")); let inp23: Json = Json::Int(5); let issues23: Vec<TnIssue> = tn_decode(&d23, &inp23); h_line(tn_cat(h_s("DECODE automation.list root-num "), h_show_issues(&issues23)));
+}
+fn sec_decode_4() {
+    let d24: TnDefinition = h_find(tn_s("opencode.worktree_remove")); let inp24: Json = h_o2(tn_s("directory"), Json::Text(tn_s("/w")), tn_s("force"), Json::Bool(true)); let issues24: Vec<TnIssue> = tn_decode(&d24, &inp24); h_line(tn_cat(h_s("DECODE opencode.worktree_remove ok "), h_show_issues(&issues24)));
+    let d25: TnDefinition = h_find(tn_s("opencode.worktree_remove")); let inp25: Json = h_o2(tn_s("directory"), Json::Text(tn_s("/w")), tn_s("force"), Json::Text(tn_s("yes"))); let issues25: Vec<TnIssue> = tn_decode(&d25, &inp25); h_line(tn_cat(h_s("DECODE opencode.worktree_remove force-str "), h_show_issues(&issues25)));
+    let d26: TnDefinition = h_find(tn_s("opencode.worktree_remove")); let inp26: Json = h_o1(tn_s("directory"), Json::Text(tn_s(""))); let issues26: Vec<TnIssue> = tn_decode(&d26, &inp26); h_line(tn_cat(h_s("DECODE opencode.worktree_remove empty "), h_show_issues(&issues26)));
+    let d27: TnDefinition = h_find(tn_s("opencode.models")); let inp27: Json = h_o6(tn_s("query"), Json::Text(tn_s("gpt")), tn_s("provider"), Json::Text(tn_s("openai")), tn_s("type"), Json::Text(tn_s("chat")), tn_s("all"), Json::Bool(true), tn_s("limit"), Json::Int(10), tn_s("offset"), Json::Int(0)); let issues27: Vec<TnIssue> = tn_decode(&d27, &inp27); h_line(tn_cat(h_s("DECODE opencode.models ok "), h_show_issues(&issues27)));
+    let d28: TnDefinition = h_find(tn_s("opencode.models")); let inp28: Json = h_o1(tn_s("limit"), Json::Int(0)); let issues28: Vec<TnIssue> = tn_decode(&d28, &inp28); h_line(tn_cat(h_s("DECODE opencode.models limit0 "), h_show_issues(&issues28)));
+    let d29: TnDefinition = h_find(tn_s("opencode.models")); let inp29: Json = h_o1(tn_s("limit"), Json::Int(101)); let issues29: Vec<TnIssue> = tn_decode(&d29, &inp29); h_line(tn_cat(h_s("DECODE opencode.models limit101 "), h_show_issues(&issues29)));
+}
+fn sec_decode_5() {
+    let d30: TnDefinition = h_find(tn_s("opencode.models")); let inp30: Json = h_o1(tn_s("limit"), Json::Int(100)); let issues30: Vec<TnIssue> = tn_decode(&d30, &inp30); h_line(tn_cat(h_s("DECODE opencode.models limit100 "), h_show_issues(&issues30)));
+    let d31: TnDefinition = h_find(tn_s("opencode.models")); let inp31: Json = h_o1(tn_s("limit"), Json::Float(4617315517961601024)); let issues31: Vec<TnIssue> = tn_decode(&d31, &inp31); h_line(tn_cat(h_s("DECODE opencode.models limit-float "), h_show_issues(&issues31)));
+    let d32: TnDefinition = h_find(tn_s("opencode.models")); let inp32: Json = h_o1(tn_s("limit"), Json::Float(4617878467915022336)); let issues32: Vec<TnIssue> = tn_decode(&d32, &inp32); h_line(tn_cat(h_s("DECODE opencode.models limit-frac "), h_show_issues(&issues32)));
+    let d33: TnDefinition = h_find(tn_s("opencode.models")); let inp33: Json = h_o1(tn_s("limit"), Json::Text(tn_s("5"))); let issues33: Vec<TnIssue> = tn_decode(&d33, &inp33); h_line(tn_cat(h_s("DECODE opencode.models limit-str "), h_show_issues(&issues33)));
+    let d34: TnDefinition = h_find(tn_s("opencode.models")); let inp34: Json = h_o1(tn_s("offset"), Json::Int(-1)); let issues34: Vec<TnIssue> = tn_decode(&d34, &inp34); h_line(tn_cat(h_s("DECODE opencode.models offset-neg "), h_show_issues(&issues34)));
+    let d35: TnDefinition = h_find(tn_s("opencode.models")); let inp35: Json = h_o1(tn_s("offset"), Json::Float(13835058055282163712)); let issues35: Vec<TnIssue> = tn_decode(&d35, &inp35); h_line(tn_cat(h_s("DECODE opencode.models offset-float-neg "), h_show_issues(&issues35)));
+}
+fn sec_decode_6() {
+    let d36: TnDefinition = h_find(tn_s("opencode.models")); let inp36: Json = h_o1(tn_s("type"), Json::Text(tn_s("audio"))); let issues36: Vec<TnIssue> = tn_decode(&d36, &inp36); h_line(tn_cat(h_s("DECODE opencode.models type-bad "), h_show_issues(&issues36)));
+    let d37: TnDefinition = h_find(tn_s("opencode.models")); let inp37: Json = h_o1(tn_s("type"), Json::Int(1)); let issues37: Vec<TnIssue> = tn_decode(&d37, &inp37); h_line(tn_cat(h_s("DECODE opencode.models type-num "), h_show_issues(&issues37)));
+    let d38: TnDefinition = h_find(tn_s("opencode.models")); let inp38: Json = h_o1(tn_s("all"), Json::Int(1)); let issues38: Vec<TnIssue> = tn_decode(&d38, &inp38); h_line(tn_cat(h_s("DECODE opencode.models all-num "), h_show_issues(&issues38)));
+    let d39: TnDefinition = h_find(tn_s("opencode.models")); let inp39: Json = h_o1(tn_s("query"), Json::Bool(false)); let issues39: Vec<TnIssue> = tn_decode(&d39, &inp39); h_line(tn_cat(h_s("DECODE opencode.models query-num "), h_show_issues(&issues39)));
+    let d40: TnDefinition = h_find(tn_s("opencode.models")); let inp40: Json = h_o3(tn_s("limit"), Json::Int(0), tn_s("offset"), Json::Int(-3), tn_s("type"), Json::Text(tn_s("x"))); let issues40: Vec<TnIssue> = tn_decode(&d40, &inp40); h_line(tn_cat(h_s("DECODE opencode.models both-bad "), h_show_issues(&issues40)));
+    let d41: TnDefinition = h_find(tn_s("opencode.session.create")); let inp41: Json = h_o5(tn_s("title"), Json::Text(tn_s("t")), tn_s("directory"), Json::Text(tn_s("/d")), tn_s("agent"), Json::Text(tn_s("a")), tn_s("model"), Json::Text(tn_s("p/m")), tn_s("prompt"), Json::Text(tn_s("hi"))); let issues41: Vec<TnIssue> = tn_decode(&d41, &inp41); h_line(tn_cat(h_s("DECODE opencode.session.create ok "), h_show_issues(&issues41)));
+}
+fn sec_decode_7() {
+    let d42: TnDefinition = h_find(tn_s("opencode.session.create")); let inp42: Json = h_o2(tn_s("title"), Json::Text(tn_s("")), tn_s("agent"), Json::Text(tn_s(""))); let issues42: Vec<TnIssue> = tn_decode(&d42, &inp42); h_line(tn_cat(h_s("DECODE opencode.session.create empty-fields "), h_show_issues(&issues42)));
+    let d43: TnDefinition = h_find(tn_s("opencode.session.create")); let inp43: Json = h_o1(tn_s("model"), Json::Int(1)); let issues43: Vec<TnIssue> = tn_decode(&d43, &inp43); h_line(tn_cat(h_s("DECODE opencode.session.create num "), h_show_issues(&issues43)));
+    let d44: TnDefinition = h_find(tn_s("opencode.session.prompt")); let inp44: Json = h_o3(tn_s("sessionID"), Json::Text(tn_s("ses_1")), tn_s("text"), Json::Text(tn_s("hi")), tn_s("queue"), Json::Bool(true)); let issues44: Vec<TnIssue> = tn_decode(&d44, &inp44); h_line(tn_cat(h_s("DECODE opencode.session.prompt ok "), h_show_issues(&issues44)));
+    let d45: TnDefinition = h_find(tn_s("opencode.session.prompt")); let inp45: Json = h_o0(); let issues45: Vec<TnIssue> = tn_decode(&d45, &inp45); h_line(tn_cat(h_s("DECODE opencode.session.prompt missing "), h_show_issues(&issues45)));
+    let d46: TnDefinition = h_find(tn_s("opencode.session.prompt")); let inp46: Json = h_o2(tn_s("sessionID"), Json::Text(tn_s("ses_1")), tn_s("text"), Json::Text(tn_s(""))); let issues46: Vec<TnIssue> = tn_decode(&d46, &inp46); h_line(tn_cat(h_s("DECODE opencode.session.prompt empty-text "), h_show_issues(&issues46)));
+    let d47: TnDefinition = h_find(tn_s("opencode.session.prompt")); let inp47: Json = h_o3(tn_s("sessionID"), Json::Text(tn_s("ses_1")), tn_s("text"), Json::Text(tn_s("x")), tn_s("queue"), Json::Int(0)); let issues47: Vec<TnIssue> = tn_decode(&d47, &inp47); h_line(tn_cat(h_s("DECODE opencode.session.prompt queue-num "), h_show_issues(&issues47)));
+}
+fn sec_decode_8() {
+    let d48: TnDefinition = h_find(tn_s("opencode.session.search")); let inp48: Json = h_o5(tn_s("query"), Json::Text(tn_s("q")), tn_s("scope"), Json::Text(tn_s("all")), tn_s("limit"), Json::Int(-5), tn_s("offset"), Json::Int(2), tn_s("subagents"), Json::Bool(false)); let issues48: Vec<TnIssue> = tn_decode(&d48, &inp48); h_line(tn_cat(h_s("DECODE opencode.session.search ok "), h_show_issues(&issues48)));
+    let d49: TnDefinition = h_find(tn_s("opencode.session.search")); let inp49: Json = h_o1(tn_s("scope"), Json::Text(tn_s("mine"))); let issues49: Vec<TnIssue> = tn_decode(&d49, &inp49); h_line(tn_cat(h_s("DECODE opencode.session.search scope-bad "), h_show_issues(&issues49)));
+    let d50: TnDefinition = h_find(tn_s("opencode.session.search")); let inp50: Json = h_o1(tn_s("limit"), Json::Float(4609434218613702656)); let issues50: Vec<TnIssue> = tn_decode(&d50, &inp50); h_line(tn_cat(h_s("DECODE opencode.session.search limit-frac "), h_show_issues(&issues50)));
+    let d51: TnDefinition = h_find(tn_s("opencode.session.search")); let inp51: Json = h_o1(tn_s("sessionID"), Json::Text(tn_s("x"))); let issues51: Vec<TnIssue> = tn_decode(&d51, &inp51); h_line(tn_cat(h_s("DECODE opencode.session.search ses-bad "), h_show_issues(&issues51)));
+    let d52: TnDefinition = h_find(tn_s("opencode.session.search")); let inp52: Json = h_o1(tn_s("directory"), Json::Int(1)); let issues52: Vec<TnIssue> = tn_decode(&d52, &inp52); h_line(tn_cat(h_s("DECODE opencode.session.search dir-num "), h_show_issues(&issues52)));
+    let d53: TnDefinition = h_find(tn_s("opencode.session.read")); let inp53: Json = h_o5(tn_s("sessionID"), Json::Text(tn_s("ses_1")), tn_s("messageID"), Json::Text(tn_s("msg_9")), tn_s("direction"), Json::Text(tn_s("before")), tn_s("limit"), Json::Int(3), tn_s("full"), Json::Bool(true)); let issues53: Vec<TnIssue> = tn_decode(&d53, &inp53); h_line(tn_cat(h_s("DECODE opencode.session.read ok "), h_show_issues(&issues53)));
+}
+fn sec_decode_9() {
+    let d54: TnDefinition = h_find(tn_s("opencode.session.read")); let inp54: Json = h_o2(tn_s("sessionID"), Json::Text(tn_s("ses_1")), tn_s("messageID"), Json::Text(tn_s("m9"))); let issues54: Vec<TnIssue> = tn_decode(&d54, &inp54); h_line(tn_cat(h_s("DECODE opencode.session.read msg-bad "), h_show_issues(&issues54)));
+    let d55: TnDefinition = h_find(tn_s("opencode.session.read")); let inp55: Json = h_o2(tn_s("sessionID"), Json::Text(tn_s("ses_1")), tn_s("direction"), Json::Text(tn_s("sideways"))); let issues55: Vec<TnIssue> = tn_decode(&d55, &inp55); h_line(tn_cat(h_s("DECODE opencode.session.read dir-bad "), h_show_issues(&issues55)));
+    let d56: TnDefinition = h_find(tn_s("opencode.session.read")); let inp56: Json = h_o0(); let issues56: Vec<TnIssue> = tn_decode(&d56, &inp56); h_line(tn_cat(h_s("DECODE opencode.session.read missing "), h_show_issues(&issues56)));
+    let d57: TnDefinition = h_find(tn_s("opencode.session.read")); let inp57: Json = h_o2(tn_s("sessionID"), Json::Text(tn_s("ses_1")), tn_s("limit"), Json::Text(tn_s("3"))); let issues57: Vec<TnIssue> = tn_decode(&d57, &inp57); h_line(tn_cat(h_s("DECODE opencode.session.read limit-str "), h_show_issues(&issues57)));
+    let d58: TnDefinition = h_find(tn_s("opencode.session.interrupt")); let inp58: Json = h_o1(tn_s("sessionID"), Json::Text(tn_s("ses_1"))); let issues58: Vec<TnIssue> = tn_decode(&d58, &inp58); h_line(tn_cat(h_s("DECODE opencode.session.interrupt ok "), h_show_issues(&issues58)));
+    let d59: TnDefinition = h_find(tn_s("opencode.session.interrupt")); let inp59: Json = h_o1(tn_s("sessionID"), Json::Text(tn_s("abc"))); let issues59: Vec<TnIssue> = tn_decode(&d59, &inp59); h_line(tn_cat(h_s("DECODE opencode.session.interrupt bad "), h_show_issues(&issues59)));
+}
+fn sec_decode_10() {
+    let d60: TnDefinition = h_find(tn_s("opencode.session.interrupt")); let inp60: Json = h_o0(); let issues60: Vec<TnIssue> = tn_decode(&d60, &inp60); h_line(tn_cat(h_s("DECODE opencode.session.interrupt missing "), h_show_issues(&issues60)));
+    let d61: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp61: Json = h_o2(tn_s("title"), Json::Text(tn_s("T")), tn_s("files"), h_o2(tn_s("a.html"), Json::Text(tn_s("<p>")), tn_s("b.txt"), Json::Text(tn_s("x")))); let issues61: Vec<TnIssue> = tn_decode(&d61, &inp61); h_line(tn_cat(h_s("DECODE opencode.artifact_create files "), h_show_issues(&issues61)));
+    let d62: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp62: Json = h_o5(tn_s("title"), Json::Text(tn_s("T")), tn_s("directory"), Json::Text(tn_s("/d")), tn_s("entry"), Json::Text(tn_s("index.html")), tn_s("provider"), Json::Text(tn_s("p")), tn_s("visibility"), Json::Text(tn_s("public"))); let issues62: Vec<TnIssue> = tn_decode(&d62, &inp62); h_line(tn_cat(h_s("DECODE opencode.artifact_create dir "), h_show_issues(&issues62)));
+    let d63: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp63: Json = h_o2(tn_s("title"), Json::Text(tn_s("T")), tn_s("visibility"), Json::Text(tn_s("friends"))); let issues63: Vec<TnIssue> = tn_decode(&d63, &inp63); h_line(tn_cat(h_s("DECODE opencode.artifact_create vis-bad "), h_show_issues(&issues63)));
+    let d64: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp64: Json = h_o2(tn_s("title"), Json::Text(tn_s("T")), tn_s("files"), h_o2(tn_s("a"), Json::Int(1), tn_s("b"), Json::Null)); let issues64: Vec<TnIssue> = tn_decode(&d64, &inp64); h_line(tn_cat(h_s("DECODE opencode.artifact_create files-num "), h_show_issues(&issues64)));
+    let d65: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp65: Json = h_o2(tn_s("title"), Json::Text(tn_s("T")), tn_s("files"), h_a1(Json::Text(tn_s("a")))); let issues65: Vec<TnIssue> = tn_decode(&d65, &inp65); h_line(tn_cat(h_s("DECODE opencode.artifact_create files-arr "), h_show_issues(&issues65)));
+}
+fn sec_decode_11() {
+    let d66: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp66: Json = h_o1(tn_s("files"), h_o0()); let issues66: Vec<TnIssue> = tn_decode(&d66, &inp66); h_line(tn_cat(h_s("DECODE opencode.artifact_create missing-title "), h_show_issues(&issues66)));
+    let d67: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp67: Json = h_o1(tn_s("title"), Json::Text(tn_s(""))); let issues67: Vec<TnIssue> = tn_decode(&d67, &inp67); h_line(tn_cat(h_s("DECODE opencode.artifact_create title-empty "), h_show_issues(&issues67)));
+    let d68: TnDefinition = h_find(tn_s("opencode.artifact_read")); let inp68: Json = h_o1(tn_s("id"), Json::Text(tn_s("art_1"))); let issues68: Vec<TnIssue> = tn_decode(&d68, &inp68); h_line(tn_cat(h_s("DECODE opencode.artifact_read ok "), h_show_issues(&issues68)));
+    let d69: TnDefinition = h_find(tn_s("opencode.artifact_read")); let inp69: Json = h_o1(tn_s("id"), Json::Text(tn_s("x1"))); let issues69: Vec<TnIssue> = tn_decode(&d69, &inp69); h_line(tn_cat(h_s("DECODE opencode.artifact_read bad "), h_show_issues(&issues69)));
+    let d70: TnDefinition = h_find(tn_s("opencode.artifact_delete")); let inp70: Json = h_o0(); let issues70: Vec<TnIssue> = tn_decode(&d70, &inp70); h_line(tn_cat(h_s("DECODE opencode.artifact_delete missing "), h_show_issues(&issues70)));
+    let d71: TnDefinition = h_find(tn_s("opencode.artifact_update")); let inp71: Json = h_o4(tn_s("id"), Json::Text(tn_s("art_1")), tn_s("title"), Json::Text(tn_s("N")), tn_s("files"), h_o1(tn_s("a"), Json::Text(tn_s("1"))), tn_s("entry"), Json::Text(tn_s("e"))); let issues71: Vec<TnIssue> = tn_decode(&d71, &inp71); h_line(tn_cat(h_s("DECODE opencode.artifact_update ok "), h_show_issues(&issues71)));
+}
+fn sec_decode_12() {
+    let d72: TnDefinition = h_find(tn_s("opencode.artifact_update")); let inp72: Json = h_o2(tn_s("id"), Json::Text(tn_s("zz")), tn_s("directory"), Json::Int(2)); let issues72: Vec<TnIssue> = tn_decode(&d72, &inp72); h_line(tn_cat(h_s("DECODE opencode.artifact_update bad "), h_show_issues(&issues72)));
+    let d73: TnDefinition = h_find(tn_s("opencode.list_mcp_resources")); let inp73: Json = h_o1(tn_s("server"), Json::Text(tn_s("s"))); let issues73: Vec<TnIssue> = tn_decode(&d73, &inp73); h_line(tn_cat(h_s("DECODE opencode.list_mcp_resources ok "), h_show_issues(&issues73)));
+    let d74: TnDefinition = h_find(tn_s("opencode.list_mcp_resources")); let inp74: Json = h_o1(tn_s("server"), Json::Int(1)); let issues74: Vec<TnIssue> = tn_decode(&d74, &inp74); h_line(tn_cat(h_s("DECODE opencode.list_mcp_resources num "), h_show_issues(&issues74)));
+    let d75: TnDefinition = h_find(tn_s("opencode.read_mcp_resource")); let inp75: Json = h_o2(tn_s("server"), Json::Text(tn_s("s")), tn_s("uri"), Json::Text(tn_s("skill://x"))); let issues75: Vec<TnIssue> = tn_decode(&d75, &inp75); h_line(tn_cat(h_s("DECODE opencode.read_mcp_resource ok "), h_show_issues(&issues75)));
+    let d76: TnDefinition = h_find(tn_s("opencode.read_mcp_resource")); let inp76: Json = h_o1(tn_s("server"), Json::Text(tn_s("s"))); let issues76: Vec<TnIssue> = tn_decode(&d76, &inp76); h_line(tn_cat(h_s("DECODE opencode.read_mcp_resource missing "), h_show_issues(&issues76)));
+    let d77: TnDefinition = h_find(tn_s("opencode.list_mcp_events")); let inp77: Json = h_o0(); let issues77: Vec<TnIssue> = tn_decode(&d77, &inp77); h_line(tn_cat(h_s("DECODE opencode.list_mcp_events missing "), h_show_issues(&issues77)));
+}
+fn sec_decode_13() {
+    let d78: TnDefinition = h_find(tn_s("machine.copy")); let inp78: Json = h_o2(tn_s("from"), Json::Text(tn_s("gpu:~/a")), tn_s("to"), Json::Text(tn_s("/tmp/b"))); let issues78: Vec<TnIssue> = tn_decode(&d78, &inp78); h_line(tn_cat(h_s("DECODE machine.copy ok "), h_show_issues(&issues78)));
+    let d79: TnDefinition = h_find(tn_s("machine.copy")); let inp79: Json = h_o1(tn_s("from"), Json::Text(tn_s("gpu:~/a"))); let issues79: Vec<TnIssue> = tn_decode(&d79, &inp79); h_line(tn_cat(h_s("DECODE machine.copy missing-to "), h_show_issues(&issues79)));
+    let d80: TnDefinition = h_find(tn_s("machine.move")); let inp80: Json = h_o2(tn_s("from"), Json::Int(1), tn_s("to"), Json::Text(tn_s("x"))); let issues80: Vec<TnIssue> = tn_decode(&d80, &inp80); h_line(tn_cat(h_s("DECODE machine.move num "), h_show_issues(&issues80)));
+    let d81: TnDefinition = h_find(tn_s("machine.forward")); let inp81: Json = h_o2(tn_s("from"), h_o2(tn_s("machine"), Json::Text(tn_s("gpu")), tn_s("port"), Json::Int(8080)), tn_s("to"), h_o2(tn_s("machine"), Json::Text(tn_s("cpu-1")), tn_s("port"), Json::Int(65535))); let issues81: Vec<TnIssue> = tn_decode(&d81, &inp81); h_line(tn_cat(h_s("DECODE machine.forward ok "), h_show_issues(&issues81)));
+    let d82: TnDefinition = h_find(tn_s("machine.forward")); let inp82: Json = h_o2(tn_s("from"), h_o2(tn_s("machine"), Json::Text(tn_s("gpu")), tn_s("port"), Json::Int(0)), tn_s("to"), h_o2(tn_s("machine"), Json::Text(tn_s("cpu")), tn_s("port"), Json::Int(70000))); let issues82: Vec<TnIssue> = tn_decode(&d82, &inp82); h_line(tn_cat(h_s("DECODE machine.forward port0 "), h_show_issues(&issues82)));
+    let d83: TnDefinition = h_find(tn_s("machine.forward")); let inp83: Json = h_o2(tn_s("from"), h_o2(tn_s("machine"), Json::Text(tn_s("gpu")), tn_s("port"), Json::Float(4635329916471083008)), tn_s("to"), h_o2(tn_s("machine"), Json::Text(tn_s("cpu")), tn_s("port"), Json::Float(4635435469587349504))); let issues83: Vec<TnIssue> = tn_decode(&d83, &inp83); h_line(tn_cat(h_s("DECODE machine.forward port-float "), h_show_issues(&issues83)));
+}
+fn sec_decode_14() {
+    let d84: TnDefinition = h_find(tn_s("machine.forward")); let inp84: Json = h_o2(tn_s("from"), h_o2(tn_s("machine"), Json::Text(tn_s("local")), tn_s("port"), Json::Int(1)), tn_s("to"), h_o2(tn_s("machine"), Json::Text(tn_s("cpu")), tn_s("port"), Json::Int(2))); let issues84: Vec<TnIssue> = tn_decode(&d84, &inp84); h_line(tn_cat(h_s("DECODE machine.forward local "), h_show_issues(&issues84)));
+    let d85: TnDefinition = h_find(tn_s("machine.forward")); let inp85: Json = h_o2(tn_s("from"), h_o2(tn_s("machine"), Json::Text(tn_s("GPU")), tn_s("port"), Json::Int(1)), tn_s("to"), h_o2(tn_s("machine"), Json::Text(tn_s("a")), tn_s("port"), Json::Int(2))); let issues85: Vec<TnIssue> = tn_decode(&d85, &inp85); h_line(tn_cat(h_s("DECODE machine.forward bad-name "), h_show_issues(&issues85)));
+    let d86: TnDefinition = h_find(tn_s("machine.forward")); let inp86: Json = h_o2(tn_s("from"), h_o2(tn_s("machine"), Json::Text(tn_s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), tn_s("port"), Json::Int(1)), tn_s("to"), h_o2(tn_s("machine"), Json::Text(tn_s("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")), tn_s("port"), Json::Int(2))); let issues86: Vec<TnIssue> = tn_decode(&d86, &inp86); h_line(tn_cat(h_s("DECODE machine.forward long-name "), h_show_issues(&issues86)));
+    let d87: TnDefinition = h_find(tn_s("machine.forward")); let inp87: Json = h_o1(tn_s("from"), h_o2(tn_s("machine"), Json::Text(tn_s("gpu")), tn_s("port"), Json::Int(1))); let issues87: Vec<TnIssue> = tn_decode(&d87, &inp87); h_line(tn_cat(h_s("DECODE machine.forward missing-side "), h_show_issues(&issues87)));
+    let d88: TnDefinition = h_find(tn_s("machine.forward")); let inp88: Json = h_o2(tn_s("from"), Json::Text(tn_s("gpu:80")), tn_s("to"), h_o1(tn_s("machine"), Json::Text(tn_s("cpu")))); let issues88: Vec<TnIssue> = tn_decode(&d88, &inp88); h_line(tn_cat(h_s("DECODE machine.forward side-str "), h_show_issues(&issues88)));
+    let d89: TnDefinition = h_find(tn_s("machine.forward")); let inp89: Json = h_o2(tn_s("from"), h_o1(tn_s("machine"), Json::Text(tn_s("gpu"))), tn_s("to"), h_o2(tn_s("machine"), Json::Text(tn_s("cpu")), tn_s("port"), Json::Int(2))); let issues89: Vec<TnIssue> = tn_decode(&d89, &inp89); h_line(tn_cat(h_s("DECODE machine.forward missing-port "), h_show_issues(&issues89)));
+}
+fn sec_decode_15() {
+    let d90: TnDefinition = h_find(tn_s("machine.unforward")); let inp90: Json = h_o1(tn_s("id"), Json::Text(tn_s("fwd1"))); let issues90: Vec<TnIssue> = tn_decode(&d90, &inp90); h_line(tn_cat(h_s("DECODE machine.unforward ok "), h_show_issues(&issues90)));
+    let d91: TnDefinition = h_find(tn_s("machine.unforward")); let inp91: Json = h_o0(); let issues91: Vec<TnIssue> = tn_decode(&d91, &inp91); h_line(tn_cat(h_s("DECODE machine.unforward missing "), h_show_issues(&issues91)));
+    let d92: TnDefinition = h_find(tn_s("automation.create")); let inp92: Json = h_o5(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("do it")), tn_s("to"), h_o1(tn_s("session"), Json::Text(tn_s("ses_9")))), tn_s("expires"), Json::Text(tn_s("2027")), tn_s("timeout"), Json::Text(tn_s("5m"))); let issues92: Vec<TnIssue> = tn_decode(&d92, &inp92); h_line(tn_cat(h_s("DECODE automation.create at-prompt "), h_show_issues(&issues92)));
+    let d93: TnDefinition = h_find(tn_s("automation.create")); let inp93: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o2(tn_s("type"), Json::Text(tn_s("every")), tn_s("every"), Json::Text(tn_s("1h"))), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("go")), tn_s("to"), h_o2(tn_s("subagent"), Json::Text(tn_s("explore")), tn_s("model"), Json::Text(tn_s("openai/gpt-5#fast"))))); let issues93: Vec<TnIssue> = tn_decode(&d93, &inp93); h_line(tn_cat(h_s("DECODE automation.create every-sub "), h_show_issues(&issues93)));
+    let d94: TnDefinition = h_find(tn_s("automation.create")); let inp94: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o2(tn_s("type"), Json::Text(tn_s("cron")), tn_s("cron"), Json::Text(tn_s("0 * * * *"))), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("code")), tn_s("code"), Json::Text(tn_s("tools.x()")))); let issues94: Vec<TnIssue> = tn_decode(&d94, &inp94); h_line(tn_cat(h_s("DECODE automation.create cron-code "), h_show_issues(&issues94)));
+    let d95: TnDefinition = h_find(tn_s("automation.create")); let inp95: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o4(tn_s("type"), Json::Text(tn_s("event")), tn_s("server"), Json::Text(tn_s("srv")), tn_s("event"), Json::Text(tn_s("push")), tn_s("args"), h_o1(tn_s("x"), Json::Int(1))), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("shell")), tn_s("command"), Json::Text(tn_s("ls")))); let issues95: Vec<TnIssue> = tn_decode(&d95, &inp95); h_line(tn_cat(h_s("DECODE automation.create event-shell "), h_show_issues(&issues95)));
+}
+fn sec_decode_16() {
+    let d96: TnDefinition = h_find(tn_s("automation.create")); let inp96: Json = h_o0(); let issues96: Vec<TnIssue> = tn_decode(&d96, &inp96); h_line(tn_cat(h_s("DECODE automation.create missing-all "), h_show_issues(&issues96)));
+    let d97: TnDefinition = h_find(tn_s("automation.create")); let inp97: Json = h_o3(tn_s("name"), Json::Text(tn_s("")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("code")), tn_s("code"), Json::Text(tn_s("tools.x()")))); let issues97: Vec<TnIssue> = tn_decode(&d97, &inp97); h_line(tn_cat(h_s("DECODE automation.create empty-name "), h_show_issues(&issues97)));
+    let d98: TnDefinition = h_find(tn_s("automation.create")); let inp98: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o1(tn_s("type"), Json::Text(tn_s("when"))), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("code")), tn_s("code"), Json::Text(tn_s("tools.x()")))); let issues98: Vec<TnIssue> = tn_decode(&d98, &inp98); h_line(tn_cat(h_s("DECODE automation.create trig-bad-type "), h_show_issues(&issues98)));
+    let d99: TnDefinition = h_find(tn_s("automation.create")); let inp99: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o1(tn_s("at"), Json::Text(tn_s("x"))), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("code")), tn_s("code"), Json::Text(tn_s("tools.x()")))); let issues99: Vec<TnIssue> = tn_decode(&d99, &inp99); h_line(tn_cat(h_s("DECODE automation.create trig-no-type "), h_show_issues(&issues99)));
+    let d100: TnDefinition = h_find(tn_s("automation.create")); let inp100: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), Json::Text(tn_s("at")), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("code")), tn_s("code"), Json::Text(tn_s("tools.x()")))); let issues100: Vec<TnIssue> = tn_decode(&d100, &inp100); h_line(tn_cat(h_s("DECODE automation.create trig-str "), h_show_issues(&issues100)));
+    let d101: TnDefinition = h_find(tn_s("automation.create")); let inp101: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o2(tn_s("type"), Json::Text(tn_s("at")), tn_s("tz"), Json::Int(1)), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("code")), tn_s("code"), Json::Text(tn_s("tools.x()")))); let issues101: Vec<TnIssue> = tn_decode(&d101, &inp101); h_line(tn_cat(h_s("DECODE automation.create trig-at-missing "), h_show_issues(&issues101)));
+}
+fn sec_decode_17() {
+    let d102: TnDefinition = h_find(tn_s("automation.create")); let inp102: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("event")), tn_s("server"), Json::Text(tn_s("")), tn_s("event"), Json::Text(tn_s(""))), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("code")), tn_s("code"), Json::Text(tn_s("tools.x()")))); let issues102: Vec<TnIssue> = tn_decode(&d102, &inp102); h_line(tn_cat(h_s("DECODE automation.create event-empty "), h_show_issues(&issues102)));
+    let d103: TnDefinition = h_find(tn_s("automation.create")); let inp103: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o4(tn_s("type"), Json::Text(tn_s("event")), tn_s("server"), Json::Text(tn_s("s")), tn_s("event"), Json::Text(tn_s("e")), tn_s("args"), h_a0()), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("code")), tn_s("code"), Json::Text(tn_s("tools.x()")))); let issues103: Vec<TnIssue> = tn_decode(&d103, &inp103); h_line(tn_cat(h_s("DECODE automation.create event-args-arr "), h_show_issues(&issues103)));
+    let d104: TnDefinition = h_find(tn_s("automation.create")); let inp104: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o1(tn_s("type"), Json::Text(tn_s("dance")))); let issues104: Vec<TnIssue> = tn_decode(&d104, &inp104); h_line(tn_cat(h_s("DECODE automation.create act-bad "), h_show_issues(&issues104)));
+    let d105: TnDefinition = h_find(tn_s("automation.create")); let inp105: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o0()); let issues105: Vec<TnIssue> = tn_decode(&d105, &inp105); h_line(tn_cat(h_s("DECODE automation.create act-no-type "), h_show_issues(&issues105)));
+    let d106: TnDefinition = h_find(tn_s("automation.create")); let inp106: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("")))); let issues106: Vec<TnIssue> = tn_decode(&d106, &inp106); h_line(tn_cat(h_s("DECODE automation.create act-empty-prompt "), h_show_issues(&issues106)));
+    let d107: TnDefinition = h_find(tn_s("automation.create")); let inp107: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("x")), tn_s("to"), h_o2(tn_s("session"), Json::Text(tn_s("ses_1")), tn_s("subagent"), Json::Text(tn_s("a"))))); let issues107: Vec<TnIssue> = tn_decode(&d107, &inp107); h_line(tn_cat(h_s("DECODE automation.create target-both "), h_show_issues(&issues107)));
+}
+fn sec_decode_18() {
+    let d108: TnDefinition = h_find(tn_s("automation.create")); let inp108: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("x")), tn_s("to"), h_o0())); let issues108: Vec<TnIssue> = tn_decode(&d108, &inp108); h_line(tn_cat(h_s("DECODE automation.create target-empty "), h_show_issues(&issues108)));
+    let d109: TnDefinition = h_find(tn_s("automation.create")); let inp109: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("x")), tn_s("to"), h_o1(tn_s("model"), Json::Text(tn_s("p/m"))))); let issues109: Vec<TnIssue> = tn_decode(&d109, &inp109); h_line(tn_cat(h_s("DECODE automation.create target-model-only "), h_show_issues(&issues109)));
+    let d110: TnDefinition = h_find(tn_s("automation.create")); let inp110: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("x")), tn_s("to"), h_o1(tn_s("session"), Json::Text(tn_s("nope"))))); let issues110: Vec<TnIssue> = tn_decode(&d110, &inp110); h_line(tn_cat(h_s("DECODE automation.create target-ses-bad "), h_show_issues(&issues110)));
+    let d111: TnDefinition = h_find(tn_s("automation.create")); let inp111: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("x")), tn_s("to"), h_o2(tn_s("subagent"), Json::Text(tn_s("a")), tn_s("model"), Json::Text(tn_s("noslash"))))); let issues111: Vec<TnIssue> = tn_decode(&d111, &inp111); h_line(tn_cat(h_s("DECODE automation.create model-bad1 "), h_show_issues(&issues111)));
+    let d112: TnDefinition = h_find(tn_s("automation.create")); let inp112: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("x")), tn_s("to"), h_o2(tn_s("subagent"), Json::Text(tn_s("a")), tn_s("model"), Json::Text(tn_s("/m"))))); let issues112: Vec<TnIssue> = tn_decode(&d112, &inp112); h_line(tn_cat(h_s("DECODE automation.create model-bad2 "), h_show_issues(&issues112)));
+    let d113: TnDefinition = h_find(tn_s("automation.create")); let inp113: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("x")), tn_s("to"), h_o2(tn_s("subagent"), Json::Text(tn_s("a")), tn_s("model"), Json::Text(tn_s("p/#v"))))); let issues113: Vec<TnIssue> = tn_decode(&d113, &inp113); h_line(tn_cat(h_s("DECODE automation.create model-bad3 "), h_show_issues(&issues113)));
+}
+fn sec_decode_19() {
+    let d114: TnDefinition = h_find(tn_s("automation.create")); let inp114: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("x")), tn_s("to"), h_o2(tn_s("subagent"), Json::Text(tn_s("a")), tn_s("model"), Json::Text(tn_s("p/m#"))))); let issues114: Vec<TnIssue> = tn_decode(&d114, &inp114); h_line(tn_cat(h_s("DECODE automation.create model-bad4 "), h_show_issues(&issues114)));
+    let d115: TnDefinition = h_find(tn_s("automation.create")); let inp115: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("x")), tn_s("to"), h_o2(tn_s("subagent"), Json::Text(tn_s("a")), tn_s("model"), Json::Text(tn_s("p#x/m"))))); let issues115: Vec<TnIssue> = tn_decode(&d115, &inp115); h_line(tn_cat(h_s("DECODE automation.create model-bad5 "), h_show_issues(&issues115)));
+    let d116: TnDefinition = h_find(tn_s("automation.create")); let inp116: Json = h_o3(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o3(tn_s("type"), Json::Text(tn_s("prompt")), tn_s("prompt"), Json::Text(tn_s("x")), tn_s("to"), h_o2(tn_s("subagent"), Json::Text(tn_s("a")), tn_s("model"), Json::Text(tn_s("p/m"))))); let issues116: Vec<TnIssue> = tn_decode(&d116, &inp116); h_line(tn_cat(h_s("DECODE automation.create model-ok2 "), h_show_issues(&issues116)));
+    let d117: TnDefinition = h_find(tn_s("automation.create")); let inp117: Json = h_o4(tn_s("name"), Json::Text(tn_s("n")), tn_s("trigger"), h_o3(tn_s("type"), Json::Text(tn_s("at")), tn_s("at"), Json::Text(tn_s("2026-01-01T00:00:00Z")), tn_s("tz"), Json::Text(tn_s("UTC"))), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("code")), tn_s("code"), Json::Text(tn_s("tools.x()"))), tn_s("expires"), Json::Int(3)); let issues117: Vec<TnIssue> = tn_decode(&d117, &inp117); h_line(tn_cat(h_s("DECODE automation.create expires-num "), h_show_issues(&issues117)));
+    let d118: TnDefinition = h_find(tn_s("automation.update")); let inp118: Json = h_o4(tn_s("id"), Json::Text(tn_s("aut_1")), tn_s("name"), Json::Text(tn_s("n2")), tn_s("expires"), Json::Bool(false), tn_s("timeout"), Json::Text(tn_s("1h"))); let issues118: Vec<TnIssue> = tn_decode(&d118, &inp118); h_line(tn_cat(h_s("DECODE automation.update ok "), h_show_issues(&issues118)));
+    let d119: TnDefinition = h_find(tn_s("automation.update")); let inp119: Json = h_o2(tn_s("id"), Json::Text(tn_s("aut_1")), tn_s("expires"), Json::Bool(true)); let issues119: Vec<TnIssue> = tn_decode(&d119, &inp119); h_line(tn_cat(h_s("DECODE automation.update expires-true "), h_show_issues(&issues119)));
+}
+fn sec_decode_20() {
+    let d120: TnDefinition = h_find(tn_s("automation.update")); let inp120: Json = h_o2(tn_s("id"), Json::Text(tn_s("aut_1")), tn_s("timeout"), Json::Int(3)); let issues120: Vec<TnIssue> = tn_decode(&d120, &inp120); h_line(tn_cat(h_s("DECODE automation.update timeout-num "), h_show_issues(&issues120)));
+    let d121: TnDefinition = h_find(tn_s("automation.update")); let inp121: Json = h_o1(tn_s("id"), Json::Text(tn_s("x1"))); let issues121: Vec<TnIssue> = tn_decode(&d121, &inp121); h_line(tn_cat(h_s("DECODE automation.update id-bad "), h_show_issues(&issues121)));
+    let d122: TnDefinition = h_find(tn_s("automation.update")); let inp122: Json = h_o0(); let issues122: Vec<TnIssue> = tn_decode(&d122, &inp122); h_line(tn_cat(h_s("DECODE automation.update missing-id "), h_show_issues(&issues122)));
+    let d123: TnDefinition = h_find(tn_s("automation.update")); let inp123: Json = h_o3(tn_s("id"), Json::Text(tn_s("aut_1")), tn_s("trigger"), h_o2(tn_s("type"), Json::Text(tn_s("cron")), tn_s("cron"), Json::Text(tn_s("0 * * * *"))), tn_s("action"), h_o2(tn_s("type"), Json::Text(tn_s("shell")), tn_s("command"), Json::Text(tn_s("ls")))); let issues123: Vec<TnIssue> = tn_decode(&d123, &inp123); h_line(tn_cat(h_s("DECODE automation.update trig-act "), h_show_issues(&issues123)));
+    let d124: TnDefinition = h_find(tn_s("automation.pause")); let inp124: Json = h_o1(tn_s("id"), Json::Text(tn_s("aut_1"))); let issues124: Vec<TnIssue> = tn_decode(&d124, &inp124); h_line(tn_cat(h_s("DECODE automation.pause ok "), h_show_issues(&issues124)));
+    let d125: TnDefinition = h_find(tn_s("automation.resume")); let inp125: Json = h_o1(tn_s("id"), Json::Text(tn_s("no"))); let issues125: Vec<TnIssue> = tn_decode(&d125, &inp125); h_line(tn_cat(h_s("DECODE automation.resume bad "), h_show_issues(&issues125)));
+}
+fn sec_decode_21() {
+    let d126: TnDefinition = h_find(tn_s("automation.delete")); let inp126: Json = h_o0(); let issues126: Vec<TnIssue> = tn_decode(&d126, &inp126); h_line(tn_cat(h_s("DECODE automation.delete missing "), h_show_issues(&issues126)));
+}
+fn sec_validate_0() {
+    let d0: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp0: Json = h_o1(tn_s("title"), Json::Text(tn_s("  New  "))); h_line(tn_cat(h_s("VALIDATE opencode.session.rename ok "), h_show_result(tn_validate(h_s("ses_me"), &d0, &inp0))));
+    let d1: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp1: Json = h_o1(tn_s("title"), Json::Text(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_cat(tn_s(" "), tn_byte_str(194)), tn_byte_str(160)), tn_byte_str(227)), tn_byte_str(128)), tn_byte_str(128)), tn_s(" ")))); h_line(tn_cat(h_s("VALIDATE opencode.session.rename blank "), h_show_result(tn_validate(h_s("ses_me"), &d1, &inp1))));
+    let d2: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp2: Json = h_o0(); h_line(tn_cat(h_s("VALIDATE opencode.session.rename missing "), h_show_result(tn_validate(h_s("ses_me"), &d2, &inp2))));
+    let d3: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp3: Json = h_o1(tn_s("files"), h_o1(tn_s("a"), Json::Text(tn_s("1")))); h_line(tn_cat(h_s("VALIDATE opencode.artifact_create files "), h_show_result(tn_validate(h_s("ses_me"), &d3, &inp3))));
+    let d4: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp4: Json = h_o1(tn_s("directory"), Json::Text(tn_s("/d"))); h_line(tn_cat(h_s("VALIDATE opencode.artifact_create dir "), h_show_result(tn_validate(h_s("ses_me"), &d4, &inp4))));
+    let d5: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp5: Json = h_o2(tn_s("files"), h_o0(), tn_s("directory"), Json::Text(tn_s("/d"))); h_line(tn_cat(h_s("VALIDATE opencode.artifact_create both "), h_show_result(tn_validate(h_s("ses_me"), &d5, &inp5))));
+}
+fn sec_validate_1() {
+    let d6: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp6: Json = h_o0(); h_line(tn_cat(h_s("VALIDATE opencode.artifact_create neither "), h_show_result(tn_validate(h_s("ses_me"), &d6, &inp6))));
+    let d7: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp7: Json = h_o1(tn_s("files"), h_o1(tn_s("a"), Json::Int(1))); h_line(tn_cat(h_s("VALIDATE opencode.artifact_create files-bad "), h_show_result(tn_validate(h_s("ses_me"), &d7, &inp7))));
+    let d8: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp8: Json = h_o2(tn_s("files"), Json::Text(tn_s("x")), tn_s("directory"), Json::Text(tn_s("/d"))); h_line(tn_cat(h_s("VALIDATE opencode.artifact_create files-str "), h_show_result(tn_validate(h_s("ses_me"), &d8, &inp8))));
+    let d9: TnDefinition = h_find(tn_s("opencode.artifact_update")); let inp9: Json = h_o1(tn_s("directory"), Json::Int(1)); h_line(tn_cat(h_s("VALIDATE opencode.artifact_update dir-num "), h_show_result(tn_validate(h_s("ses_me"), &d9, &inp9))));
+    let d10: TnDefinition = h_find(tn_s("machine.copy")); let inp10: Json = h_o2(tn_s("from"), Json::Text(tn_s("gpu:~/a")), tn_s("to"), Json::Text(tn_s("/tmp/b"))); h_line(tn_cat(h_s("VALIDATE machine.copy ok "), h_show_result(tn_validate(h_s("ses_me"), &d10, &inp10))));
+    let d11: TnDefinition = h_find(tn_s("machine.copy")); let inp11: Json = h_o2(tn_s("from"), Json::Text(tn_s("/a")), tn_s("to"), Json::Text(tn_s("/b"))); h_line(tn_cat(h_s("VALIDATE machine.copy both-local "), h_show_result(tn_validate(h_s("ses_me"), &d11, &inp11))));
+}
+fn sec_validate_2() {
+    let d12: TnDefinition = h_find(tn_s("machine.move")); let inp12: Json = h_o2(tn_s("from"), Json::Text(tn_s("gpu:/a")), tn_s("to"), Json::Text(tn_s("gpu:/b"))); h_line(tn_cat(h_s("VALIDATE machine.move same "), h_show_result(tn_validate(h_s("ses_me"), &d12, &inp12))));
+    let d13: TnDefinition = h_find(tn_s("machine.copy")); let inp13: Json = h_o1(tn_s("from"), Json::Text(tn_s("gpu:/a"))); h_line(tn_cat(h_s("VALIDATE machine.copy missing "), h_show_result(tn_validate(h_s("ses_me"), &d13, &inp13))));
+    let d14: TnDefinition = h_find(tn_s("machine.copy")); let inp14: Json = h_o2(tn_s("from"), Json::Int(1), tn_s("to"), Json::Text(tn_s("gpu:/b"))); h_line(tn_cat(h_s("VALIDATE machine.copy num "), h_show_result(tn_validate(h_s("ses_me"), &d14, &inp14))));
+    let d15: TnDefinition = h_find(tn_s("opencode.session.interrupt")); let inp15: Json = h_o1(tn_s("sessionID"), Json::Text(tn_s("ses_me"))); h_line(tn_cat(h_s("VALIDATE opencode.session.interrupt self "), h_show_result(tn_validate(h_s("ses_me"), &d15, &inp15))));
+    let d16: TnDefinition = h_find(tn_s("opencode.session.interrupt")); let inp16: Json = h_o1(tn_s("sessionID"), Json::Text(tn_s("ses_you"))); h_line(tn_cat(h_s("VALIDATE opencode.session.interrupt other "), h_show_result(tn_validate(h_s("ses_me"), &d16, &inp16))));
+    let d17: TnDefinition = h_find(tn_s("opencode.session.interrupt")); let inp17: Json = h_o0(); h_line(tn_cat(h_s("VALIDATE opencode.session.interrupt missing "), h_show_result(tn_validate(h_s("ses_me"), &d17, &inp17))));
+}
+fn sec_validate_3() {
+    let d18: TnDefinition = h_find(tn_s("opencode.models")); let inp18: Json = h_o1(tn_s("limit"), Json::Int(0)); h_line(tn_cat(h_s("VALIDATE opencode.models any "), h_show_result(tn_validate(h_s("ses_me"), &d18, &inp18))));
+    let d19: TnDefinition = h_find(tn_s("automation.create")); let inp19: Json = h_o0(); h_line(tn_cat(h_s("VALIDATE automation.create any "), h_show_result(tn_validate(h_s("ses_me"), &d19, &inp19))));
+}
+
+fn h_show_asrc(r: &TnArtifactSource) -> Str {
+    if r.kind == 0 { return h_s("files"); };
+    if r.kind == 1 { return tn_cat(h_s("dir:"), h_esc(r.directory)); };
+    return tn_cat(h_s("err:"), h_esc(r.error));
+}
+fn h_show_rename(r: Result<Str, Str>) -> Str {
+    return match r {
+        Ok(v) => { tn_cat(h_s("ok:"), h_esc(v)) },
+        Err(e) => { tn_cat(h_s("err:"), h_esc(e)) }
+    };
+}
+
+fn sec_asrc_0() {
+    let inp0: Json = h_o1(tn_s("files"), h_o1(tn_s("a"), Json::Text(tn_s("1")))); let r0: TnArtifactSource = tn_artifact_source(&inp0); h_line(tn_cat(h_s("ASRC 0 "), h_show_asrc(&r0)));
+    let inp1: Json = h_o1(tn_s("directory"), Json::Text(tn_s("/d"))); let r1: TnArtifactSource = tn_artifact_source(&inp1); h_line(tn_cat(h_s("ASRC 1 "), h_show_asrc(&r1)));
+    let inp2: Json = h_o0(); let r2: TnArtifactSource = tn_artifact_source(&inp2); h_line(tn_cat(h_s("ASRC 2 "), h_show_asrc(&r2)));
+    let inp3: Json = h_o2(tn_s("files"), h_o0(), tn_s("directory"), Json::Text(tn_s("/d"))); let r3: TnArtifactSource = tn_artifact_source(&inp3); h_line(tn_cat(h_s("ASRC 3 "), h_show_asrc(&r3)));
+    let inp4: Json = h_o1(tn_s("files"), h_a0()); let r4: TnArtifactSource = tn_artifact_source(&inp4); h_line(tn_cat(h_s("ASRC 4 "), h_show_asrc(&r4)));
+    let inp5: Json = Json::Text(tn_s("x")); let r5: TnArtifactSource = tn_artifact_source(&inp5); h_line(tn_cat(h_s("ASRC 5 "), h_show_asrc(&r5)));
+}
+fn sec_asrc_1() {
+    let inp6: Json = h_o1(tn_s("files"), h_o1(tn_s("a"), Json::Null)); let r6: TnArtifactSource = tn_artifact_source(&inp6); h_line(tn_cat(h_s("ASRC 6 "), h_show_asrc(&r6)));
+    let inp7: Json = h_o1(tn_s("directory"), Json::Int(1)); let r7: TnArtifactSource = tn_artifact_source(&inp7); h_line(tn_cat(h_s("ASRC 7 "), h_show_asrc(&r7)));
+    let inpr0: Json = h_o1(tn_s("title"), Json::Text(tn_s("  Hi  "))); h_line(tn_cat(h_s("RENAME 0 "), h_show_rename(tn_rename_title(&inpr0))));
+    let inpr1: Json = h_o1(tn_s("title"), Json::Text(tn_s(""))); h_line(tn_cat(h_s("RENAME 1 "), h_show_rename(tn_rename_title(&inpr1))));
+    let inpr2: Json = h_o0(); h_line(tn_cat(h_s("RENAME 2 "), h_show_rename(tn_rename_title(&inpr2))));
+    let inpr3: Json = h_o1(tn_s("title"), Json::Int(1)); h_line(tn_cat(h_s("RENAME 3 "), h_show_rename(tn_rename_title(&inpr3))));
+}
+fn sec_asrc_2() {
+    let inpr4: Json = Json::Text(tn_s("x")); h_line(tn_cat(h_s("RENAME 4 "), h_show_rename(tn_rename_title(&inpr4))));
+}
+
+fn h_entry(path: Str, kind: i64, target: Str) -> FaFsEntry {
+    return FaFsEntry { path: path, kind: kind, target: target, has_real: false, real: str_empty() };
+}
+fn h_host(kind: i64) -> TnHost {
+    let tmp: Str = h_tmp();
+    if kind == 0 {
+        return TnHost { cwd: h_s("/work/proj"), has_home: true, home: h_s("/home/tester"),
+            has_project_directory: false, project_directory: str_empty(),
+            facts: FaFsFacts { entries: Vec::new() } };
+    };
+    let entries: Vec<FaFsEntry> = Vec::new();
+    entries.push(h_entry(tn_cat(tmp, h_s("/proj")), 2, str_empty()));
+    entries.push(h_entry(tn_cat(tmp, h_s("/proj/.git")), 2, str_empty()));
+    entries.push(h_entry(tn_cat(tmp, h_s("/proj/sub")), 2, str_empty()));
+    entries.push(h_entry(tn_cat(tmp, h_s("/proj/file.txt")), 1, str_empty()));
+    entries.push(h_entry(tn_cat(tmp, h_s("/proj/link")), 3, tn_cat(tmp, h_s("/outside"))));
+    entries.push(h_entry(tn_cat(tmp, h_s("/outside")), 2, str_empty()));
+    entries.push(h_entry(tn_cat(tmp, h_s("/outside/secret.txt")), 1, str_empty()));
+    entries.push(h_entry(tn_cat(tmp, h_s("/home")), 2, str_empty()));
+    let cwd: Str = tn_cat(tmp, h_s("/proj/sub"));
+    if kind == 2 { cwd = tn_cat(tmp, h_s("/proj")); };
+    return TnHost { cwd: cwd, has_home: true, home: tn_cat(tmp, h_s("/home")),
+        has_project_directory: false, project_directory: str_empty(),
+        facts: FaFsFacts { entries: entries } };
+}
+
+fn sec_perm_0() {
+    let host0: TnHost = h_host(0); let d0: TnDefinition = h_find(tn_s("opencode.session.move")); let inp0: Json = h_o1(tn_s("directory"), Json::Text(tn_s("sub/dir"))); let reqs0: Vec<TnPermissionRequest> = tn_permission_requests(&host0, &d0, &inp0); h_line(tn_cat(h_s("PERM move-inside "), h_show_requests(&reqs0)));
+    let host1: TnHost = h_host(0); let d1: TnDefinition = h_find(tn_s("opencode.session.move")); let inp1: Json = h_o1(tn_s("directory"), Json::Text(tn_s("."))); let reqs1: Vec<TnPermissionRequest> = tn_permission_requests(&host1, &d1, &inp1); h_line(tn_cat(h_s("PERM move-cwd "), h_show_requests(&reqs1)));
+    let host2: TnHost = h_host(0); let d2: TnDefinition = h_find(tn_s("opencode.session.move")); let inp2: Json = h_o1(tn_s("directory"), Json::Text(tn_s("/work/proj/x"))); let reqs2: Vec<TnPermissionRequest> = tn_permission_requests(&host2, &d2, &inp2); h_line(tn_cat(h_s("PERM move-abs-inside "), h_show_requests(&reqs2)));
+    let host3: TnHost = h_host(0); let d3: TnDefinition = h_find(tn_s("opencode.session.move")); let inp3: Json = h_o1(tn_s("directory"), Json::Text(tn_s("/other/place"))); let reqs3: Vec<TnPermissionRequest> = tn_permission_requests(&host3, &d3, &inp3); h_line(tn_cat(h_s("PERM move-outside "), h_show_requests(&reqs3)));
+    let host4: TnHost = h_host(0); let d4: TnDefinition = h_find(tn_s("opencode.session.move")); let inp4: Json = h_o1(tn_s("directory"), Json::Text(tn_s("../sibling"))); let reqs4: Vec<TnPermissionRequest> = tn_permission_requests(&host4, &d4, &inp4); h_line(tn_cat(h_s("PERM move-parent "), h_show_requests(&reqs4)));
+    let host5: TnHost = h_host(0); let d5: TnDefinition = h_find(tn_s("opencode.session.move")); let inp5: Json = h_o1(tn_s("directory"), Json::Text(tn_s("~/docs"))); let reqs5: Vec<TnPermissionRequest> = tn_permission_requests(&host5, &d5, &inp5); h_line(tn_cat(h_s("PERM move-home "), h_show_requests(&reqs5)));
+}
+fn sec_perm_1() {
+    let host6: TnHost = h_host(0); let d6: TnDefinition = h_find(tn_s("opencode.session.move")); let inp6: Json = h_o1(tn_s("directory"), Json::Text(tn_s("local:/etc"))); let reqs6: Vec<TnPermissionRequest> = tn_permission_requests(&host6, &d6, &inp6); h_line(tn_cat(h_s("PERM move-local-prefix "), h_show_requests(&reqs6)));
+    let host7: TnHost = h_host(0); let d7: TnDefinition = h_find(tn_s("opencode.session.move")); let inp7: Json = h_o1(tn_s("directory"), Json::Text(tn_s("gpu:~/proj"))); let reqs7: Vec<TnPermissionRequest> = tn_permission_requests(&host7, &d7, &inp7); h_line(tn_cat(h_s("PERM move-machine "), h_show_requests(&reqs7)));
+    let host8: TnHost = h_host(0); let d8: TnDefinition = h_find(tn_s("opencode.session.move")); let inp8: Json = h_o0(); let reqs8: Vec<TnPermissionRequest> = tn_permission_requests(&host8, &d8, &inp8); h_line(tn_cat(h_s("PERM move-missing "), h_show_requests(&reqs8)));
+    let host9: TnHost = h_host(0); let d9: TnDefinition = h_find(tn_s("opencode.session.move")); let inp9: Json = h_o1(tn_s("directory"), Json::Int(1)); let reqs9: Vec<TnPermissionRequest> = tn_permission_requests(&host9, &d9, &inp9); h_line(tn_cat(h_s("PERM move-num "), h_show_requests(&reqs9)));
+    let host10: TnHost = h_host(0); let d10: TnDefinition = h_find(tn_s("opencode.worktree_remove")); let inp10: Json = h_o1(tn_s("directory"), Json::Text(tn_s("wt1"))); let reqs10: Vec<TnPermissionRequest> = tn_permission_requests(&host10, &d10, &inp10); h_line(tn_cat(h_s("PERM wt-remove-inside "), h_show_requests(&reqs10)));
+    let host11: TnHost = h_host(0); let d11: TnDefinition = h_find(tn_s("opencode.worktree_remove")); let inp11: Json = h_o1(tn_s("directory"), Json::Text(tn_s("/else/wt"))); let reqs11: Vec<TnPermissionRequest> = tn_permission_requests(&host11, &d11, &inp11); h_line(tn_cat(h_s("PERM wt-remove-outside "), h_show_requests(&reqs11)));
+}
+fn sec_perm_2() {
+    let host12: TnHost = h_host(0); let d12: TnDefinition = h_find(tn_s("machine.copy")); let inp12: Json = h_o2(tn_s("from"), Json::Text(tn_s("src.txt")), tn_s("to"), Json::Text(tn_s("gpu:~/dst.txt"))); let reqs12: Vec<TnPermissionRequest> = tn_permission_requests(&host12, &d12, &inp12); h_line(tn_cat(h_s("PERM copy-local-machine "), h_show_requests(&reqs12)));
+    let host13: TnHost = h_host(0); let d13: TnDefinition = h_find(tn_s("machine.copy")); let inp13: Json = h_o2(tn_s("from"), Json::Text(tn_s("gpu:/data/a.bin")), tn_s("to"), Json::Text(tn_s("/tmp/b.bin"))); let reqs13: Vec<TnPermissionRequest> = tn_permission_requests(&host13, &d13, &inp13); h_line(tn_cat(h_s("PERM copy-machine-local "), h_show_requests(&reqs13)));
+    let host14: TnHost = h_host(0); let d14: TnDefinition = h_find(tn_s("machine.copy")); let inp14: Json = h_o2(tn_s("from"), Json::Text(tn_s("gpu:/a")), tn_s("to"), Json::Text(tn_s("cpu:/b"))); let reqs14: Vec<TnPermissionRequest> = tn_permission_requests(&host14, &d14, &inp14); h_line(tn_cat(h_s("PERM copy-machine-machine "), h_show_requests(&reqs14)));
+    let host15: TnHost = h_host(0); let d15: TnDefinition = h_find(tn_s("machine.copy")); let inp15: Json = h_o2(tn_s("from"), Json::Text(tn_s("/a/x")), tn_s("to"), Json::Text(tn_s("rel/y"))); let reqs15: Vec<TnPermissionRequest> = tn_permission_requests(&host15, &d15, &inp15); h_line(tn_cat(h_s("PERM copy-both-local "), h_show_requests(&reqs15)));
+    let host16: TnHost = h_host(0); let d16: TnDefinition = h_find(tn_s("machine.copy")); let inp16: Json = h_o2(tn_s("from"), Json::Text(tn_s("/outside/a")), tn_s("to"), Json::Text(tn_s("/outside/b"))); let reqs16: Vec<TnPermissionRequest> = tn_permission_requests(&host16, &d16, &inp16); h_line(tn_cat(h_s("PERM copy-same-outside "), h_show_requests(&reqs16)));
+    let host17: TnHost = h_host(0); let d17: TnDefinition = h_find(tn_s("machine.move")); let inp17: Json = h_o2(tn_s("from"), Json::Text(tn_s("/outside/a.txt")), tn_s("to"), Json::Text(tn_s("in.txt"))); let reqs17: Vec<TnPermissionRequest> = tn_permission_requests(&host17, &d17, &inp17); h_line(tn_cat(h_s("PERM move-outside-in "), h_show_requests(&reqs17)));
+}
+fn sec_perm_3() {
+    let host18: TnHost = h_host(0); let d18: TnDefinition = h_find(tn_s("machine.copy")); let inp18: Json = h_o2(tn_s("from"), Json::Text(tn_s("~/a.txt")), tn_s("to"), Json::Text(tn_s("gpu:~/b.txt"))); let reqs18: Vec<TnPermissionRequest> = tn_permission_requests(&host18, &d18, &inp18); h_line(tn_cat(h_s("PERM copy-home "), h_show_requests(&reqs18)));
+    let host19: TnHost = h_host(0); let d19: TnDefinition = h_find(tn_s("machine.copy")); let inp19: Json = h_o2(tn_s("from"), Json::Text(tn_s("local:~/a")), tn_s("to"), Json::Text(tn_s("gpu:/b"))); let reqs19: Vec<TnPermissionRequest> = tn_permission_requests(&host19, &d19, &inp19); h_line(tn_cat(h_s("PERM copy-local-prefix "), h_show_requests(&reqs19)));
+    let host20: TnHost = h_host(0); let d20: TnDefinition = h_find(tn_s("machine.copy")); let inp20: Json = h_o1(tn_s("from"), Json::Text(tn_s("gpu:/a"))); let reqs20: Vec<TnPermissionRequest> = tn_permission_requests(&host20, &d20, &inp20); h_line(tn_cat(h_s("PERM copy-missing "), h_show_requests(&reqs20)));
+    let host21: TnHost = h_host(0); let d21: TnDefinition = h_find(tn_s("machine.forward")); let inp21: Json = h_o2(tn_s("from"), h_o2(tn_s("machine"), Json::Text(tn_s("gpu")), tn_s("port"), Json::Int(8080)), tn_s("to"), h_o2(tn_s("machine"), Json::Text(tn_s("cpu")), tn_s("port"), Json::Float(4666222894676705280))); let reqs21: Vec<TnPermissionRequest> = tn_permission_requests(&host21, &d21, &inp21); h_line(tn_cat(h_s("PERM forward-ok "), h_show_requests(&reqs21)));
+    let host22: TnHost = h_host(0); let d22: TnDefinition = h_find(tn_s("machine.forward")); let inp22: Json = h_o2(tn_s("from"), h_o2(tn_s("machine"), Json::Text(tn_s("gpu")), tn_s("port"), Json::Float(4635393248340842906)), tn_s("to"), h_o2(tn_s("machine"), Json::Text(tn_s("cpu")), tn_s("port"), Json::Int(81))); let reqs22: Vec<TnPermissionRequest> = tn_permission_requests(&host22, &d22, &inp22); h_line(tn_cat(h_s("PERM forward-frac "), h_show_requests(&reqs22)));
+    let host23: TnHost = h_host(0); let d23: TnDefinition = h_find(tn_s("machine.forward")); let inp23: Json = h_o2(tn_s("from"), h_o1(tn_s("machine"), Json::Text(tn_s("gpu"))), tn_s("to"), h_o2(tn_s("machine"), Json::Text(tn_s("cpu")), tn_s("port"), Json::Int(81))); let reqs23: Vec<TnPermissionRequest> = tn_permission_requests(&host23, &d23, &inp23); h_line(tn_cat(h_s("PERM forward-bad "), h_show_requests(&reqs23)));
+}
+fn sec_perm_4() {
+    let host24: TnHost = h_host(0); let d24: TnDefinition = h_find(tn_s("machine.forward")); let inp24: Json = h_o2(tn_s("from"), h_o2(tn_s("machine"), Json::Text(tn_s("gpu")), tn_s("port"), Json::Text(tn_s("80"))), tn_s("to"), h_o2(tn_s("machine"), Json::Text(tn_s("cpu")), tn_s("port"), Json::Int(81))); let reqs24: Vec<TnPermissionRequest> = tn_permission_requests(&host24, &d24, &inp24); h_line(tn_cat(h_s("PERM forward-str-port "), h_show_requests(&reqs24)));
+    let host25: TnHost = h_host(0); let d25: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp25: Json = h_o1(tn_s("directory"), Json::Text(tn_s("site"))); let reqs25: Vec<TnPermissionRequest> = tn_permission_requests(&host25, &d25, &inp25); h_line(tn_cat(h_s("PERM artifact-dir-inside "), h_show_requests(&reqs25)));
+    let host26: TnHost = h_host(0); let d26: TnDefinition = h_find(tn_s("opencode.artifact_update")); let inp26: Json = h_o1(tn_s("directory"), Json::Text(tn_s("/srv/site"))); let reqs26: Vec<TnPermissionRequest> = tn_permission_requests(&host26, &d26, &inp26); h_line(tn_cat(h_s("PERM artifact-dir-outside "), h_show_requests(&reqs26)));
+    let host27: TnHost = h_host(0); let d27: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp27: Json = h_o1(tn_s("files"), h_o1(tn_s("a"), Json::Text(tn_s("1")))); let reqs27: Vec<TnPermissionRequest> = tn_permission_requests(&host27, &d27, &inp27); h_line(tn_cat(h_s("PERM artifact-files "), h_show_requests(&reqs27)));
+    let host28: TnHost = h_host(0); let d28: TnDefinition = h_find(tn_s("opencode.session.rename")); let inp28: Json = h_o1(tn_s("title"), Json::Text(tn_s("x"))); let reqs28: Vec<TnPermissionRequest> = tn_permission_requests(&host28, &d28, &inp28); h_line(tn_cat(h_s("PERM rename-none "), h_show_requests(&reqs28)));
+    let host29: TnHost = h_host(0); let d29: TnDefinition = h_find(tn_s("opencode.models")); let inp29: Json = h_o0(); let reqs29: Vec<TnPermissionRequest> = tn_permission_requests(&host29, &d29, &inp29); h_line(tn_cat(h_s("PERM models-none "), h_show_requests(&reqs29)));
+}
+fn sec_perm_5() {
+    let host30: TnHost = h_host(1); let d30: TnDefinition = h_find(tn_s("opencode.session.move")); let inp30: Json = h_o1(tn_s("directory"), Json::Text(tn_cat(h_tmp(), tn_s("/proj/other")))); let reqs30: Vec<TnPermissionRequest> = tn_permission_requests(&host30, &d30, &inp30); h_line(tn_cat(h_s("PERM move-real-sub "), h_show_requests(&reqs30)));
+    let host31: TnHost = h_host(1); let d31: TnDefinition = h_find(tn_s("opencode.session.move")); let inp31: Json = h_o1(tn_s("directory"), Json::Text(tn_cat(h_tmp(), tn_s("/outside")))); let reqs31: Vec<TnPermissionRequest> = tn_permission_requests(&host31, &d31, &inp31); h_line(tn_cat(h_s("PERM move-real-outside "), h_show_requests(&reqs31)));
+    let host32: TnHost = h_host(1); let d32: TnDefinition = h_find(tn_s("opencode.session.move")); let inp32: Json = h_o1(tn_s("directory"), Json::Text(tn_cat(h_tmp(), tn_s("/proj/link")))); let reqs32: Vec<TnPermissionRequest> = tn_permission_requests(&host32, &d32, &inp32); h_line(tn_cat(h_s("PERM move-real-link "), h_show_requests(&reqs32)));
+    let host33: TnHost = h_host(1); let d33: TnDefinition = h_find(tn_s("opencode.session.move")); let inp33: Json = h_o1(tn_s("directory"), Json::Text(tn_s("../link"))); let reqs33: Vec<TnPermissionRequest> = tn_permission_requests(&host33, &d33, &inp33); h_line(tn_cat(h_s("PERM move-real-rel-link "), h_show_requests(&reqs33)));
+    let host34: TnHost = h_host(1); let d34: TnDefinition = h_find(tn_s("machine.copy")); let inp34: Json = h_o2(tn_s("from"), Json::Text(tn_cat(h_tmp(), tn_s("/proj/link/secret.txt"))), tn_s("to"), Json::Text(tn_s("copy.txt"))); let reqs34: Vec<TnPermissionRequest> = tn_permission_requests(&host34, &d34, &inp34); h_line(tn_cat(h_s("PERM copy-real-link-file "), h_show_requests(&reqs34)));
+    let host35: TnHost = h_host(1); let d35: TnDefinition = h_find(tn_s("machine.copy")); let inp35: Json = h_o2(tn_s("from"), Json::Text(tn_s("../file.txt")), tn_s("to"), Json::Text(tn_cat(h_tmp(), tn_s("/outside/new.txt")))); let reqs35: Vec<TnPermissionRequest> = tn_permission_requests(&host35, &d35, &inp35); h_line(tn_cat(h_s("PERM copy-real-inside "), h_show_requests(&reqs35)));
+}
+fn sec_perm_6() {
+    let host36: TnHost = h_host(1); let d36: TnDefinition = h_find(tn_s("opencode.artifact_create")); let inp36: Json = h_o1(tn_s("directory"), Json::Text(tn_cat(h_tmp(), tn_s("/proj/link")))); let reqs36: Vec<TnPermissionRequest> = tn_permission_requests(&host36, &d36, &inp36); h_line(tn_cat(h_s("PERM artifact-real-link "), h_show_requests(&reqs36)));
+    let host37: TnHost = h_host(1); let d37: TnDefinition = h_find(tn_s("opencode.session.move")); let inp37: Json = h_o1(tn_s("directory"), Json::Text(tn_s("~/docs"))); let reqs37: Vec<TnPermissionRequest> = tn_permission_requests(&host37, &d37, &inp37); h_line(tn_cat(h_s("PERM move-real-home "), h_show_requests(&reqs37)));
+    let host38: TnHost = h_host(2); let d38: TnDefinition = h_find(tn_s("opencode.session.move")); let inp38: Json = h_o1(tn_s("directory"), Json::Text(tn_s("sub"))); let reqs38: Vec<TnPermissionRequest> = tn_permission_requests(&host38, &d38, &inp38); h_line(tn_cat(h_s("PERM move-proj-root "), h_show_requests(&reqs38)));
+    let host39: TnHost = h_host(2); let d39: TnDefinition = h_find(tn_s("machine.copy")); let inp39: Json = h_o2(tn_s("from"), Json::Text(tn_s("file.txt")), tn_s("to"), Json::Text(tn_cat(h_tmp(), tn_s("/outside/x.txt")))); let reqs39: Vec<TnPermissionRequest> = tn_permission_requests(&host39, &d39, &inp39); h_line(tn_cat(h_s("PERM copy-proj-out "), h_show_requests(&reqs39)));
+}
+fn sec_perm_target_0() {
+    let host0: TnHost = h_host(0); let t0: TnPermTarget = tn_perm_target(&host0, false, tn_s("a/b.txt")); h_line(tn_cat(h_s("PTARGET lex-file-inside "), h_show_target(&t0)));
+    let host1: TnHost = h_host(0); let t1: TnPermTarget = tn_perm_target(&host1, true, tn_s("a/b")); h_line(tn_cat(h_s("PTARGET lex-dir-inside "), h_show_target(&t1)));
+    let host2: TnHost = h_host(0); let t2: TnPermTarget = tn_perm_target(&host2, false, tn_s("/x/y.txt")); h_line(tn_cat(h_s("PTARGET lex-file-outside "), h_show_target(&t2)));
+    let host3: TnHost = h_host(0); let t3: TnPermTarget = tn_perm_target(&host3, true, tn_s("/")); h_line(tn_cat(h_s("PTARGET lex-dir-root "), h_show_target(&t3)));
+    let host4: TnHost = h_host(0); let t4: TnPermTarget = tn_perm_target(&host4, false, tn_s("/f.txt")); h_line(tn_cat(h_s("PTARGET lex-file-root "), h_show_target(&t4)));
+    let host5: TnHost = h_host(0); let t5: TnPermTarget = tn_perm_target(&host5, false, tn_s("gpu:~/a/b.txt")); h_line(tn_cat(h_s("PTARGET lex-machine-file "), h_show_target(&t5)));
+}
+fn sec_perm_target_1() {
+    let host6: TnHost = h_host(0); let t6: TnPermTarget = tn_perm_target(&host6, true, tn_s("gpu:~/a/b")); h_line(tn_cat(h_s("PTARGET lex-machine-dir "), h_show_target(&t6)));
+    let host7: TnHost = h_host(0); let t7: TnPermTarget = tn_perm_target(&host7, false, tn_s("gpu:/f.txt")); h_line(tn_cat(h_s("PTARGET lex-machine-rootfile "), h_show_target(&t7)));
+    let host8: TnHost = h_host(0); let t8: TnPermTarget = tn_perm_target(&host8, false, tn_s("a/../../x.txt")); h_line(tn_cat(h_s("PTARGET lex-dotdot "), h_show_target(&t8)));
+    let host9: TnHost = h_host(0); let t9: TnPermTarget = tn_perm_target(&host9, false, tn_s("~/a.txt")); h_line(tn_cat(h_s("PTARGET lex-home-file "), h_show_target(&t9)));
+    let host10: TnHost = h_host(1); let t10: TnPermTarget = tn_perm_target(&host10, false, tn_cat(h_tmp(), tn_s("/proj/link/secret.txt"))); h_line(tn_cat(h_s("PTARGET real-link-file "), h_show_target(&t10)));
+    let host11: TnHost = h_host(1); let t11: TnPermTarget = tn_perm_target(&host11, true, tn_cat(h_tmp(), tn_s("/proj/link"))); h_line(tn_cat(h_s("PTARGET real-link-dir "), h_show_target(&t11)));
+}
+fn sec_perm_target_2() {
+    let host12: TnHost = h_host(1); let t12: TnPermTarget = tn_perm_target(&host12, false, tn_s("../file.txt")); h_line(tn_cat(h_s("PTARGET real-inside-file "), h_show_target(&t12)));
+}
+fn sec_custom_0() {
+    let cd1: TnDefinition = tn_def(h_s("a.b.c"), h_s("x"), h_s("i1"), h_s("d"), false, h_s(""), false, false, false, false, false, Json::Null); h_line(tn_cat(h_s("CUSTOM def1 "), h_show_def(&cd1)));
+    let native2: Json = h_o1(h_s("k"), Json::Int(1)); let cd2: TnDefinition = tn_def(h_s("ns"), h_s("y"), h_s("i2"), h_s("d2"), true, h_s("edit"), true, true, true, true, true, native2); h_line(tn_cat(h_s("CUSTOM def2 "), h_show_def(&cd2)));
+    let cd3: TnDefinition = tn_def(h_s("ns"), h_s("z"), h_s("i3"), h_s(""), false, h_s(""), false, false, true, false, false, Json::Null); h_line(tn_cat(h_s("CUSTOM def3 "), h_show_def(&cd3)));
+    h_line(tn_cat(h_s("JSONSTR 0 "), h_esc(tn_json_string(tn_s("plain")))));
+    h_line(tn_cat(h_s("JSONSTR 1 "), h_esc(tn_json_string(tn_s("a\"b")))));
+    h_line(tn_cat(h_s("JSONSTR 2 "), h_esc(tn_json_string(tn_s("a\\b")))));
+}
+fn sec_custom_1() {
+    h_line(tn_cat(h_s("JSONSTR 3 "), h_esc(tn_json_string(tn_s("a\nb\tc\rd")))));
+    h_line(tn_cat(h_s("JSONSTR 4 "), h_esc(tn_json_string(tn_cat(tn_cat(tn_byte_str(1), tn_byte_str(31)), tn_byte_str(127))))));
+    h_line(tn_cat(h_s("JSONSTR 5 "), h_esc(tn_json_string(tn_cat(tn_byte_str(8), tn_byte_str(12))))));
+    h_line(tn_cat(h_s("JSONSTR 6 "), h_esc(tn_json_string(tn_cat(tn_cat(tn_cat(tn_cat(tn_s("caf"), tn_byte_str(195)), tn_byte_str(131)), tn_byte_str(194)), tn_byte_str(169))))));
+    h_line(tn_cat(h_s("JSONSTR 7 "), h_esc(tn_json_string(tn_s("")))));
+}
+fn main() {
+    sec_definitions();
+    sec_enabled();
+    sec_content_0();
+    sec_content_1();
+    sec_content_2();
+    sec_content_3();
+    sec_content_4();
+    sec_content_5();
+    sec_artdesc_0();
+    sec_trim_0();
+    sec_trim_1();
+    sec_trim_2();
+    sec_trim_3();
+    sec_trim_4();
+    sec_machine_0();
+    sec_machine_1();
+    sec_machine_2();
+    sec_machine_3();
+    sec_machine_4();
+    sec_machine_5();
+    sec_machine_6();
+    sec_summary_0();
+    sec_summary_1();
+    sec_summary_2();
+    sec_models_0();
+    sec_models_1();
+    sec_models_2();
+    sec_models_out_0();
+    sec_decode_0();
+    sec_decode_1();
+    sec_decode_2();
+    sec_decode_3();
+    sec_decode_4();
+    sec_decode_5();
+    sec_decode_6();
+    sec_decode_7();
+    sec_decode_8();
+    sec_decode_9();
+    sec_decode_10();
+    sec_decode_11();
+    sec_decode_12();
+    sec_decode_13();
+    sec_decode_14();
+    sec_decode_15();
+    sec_decode_16();
+    sec_decode_17();
+    sec_decode_18();
+    sec_decode_19();
+    sec_decode_20();
+    sec_decode_21();
+    sec_validate_0();
+    sec_validate_1();
+    sec_validate_2();
+    sec_validate_3();
+    sec_asrc_0();
+    sec_asrc_1();
+    sec_asrc_2();
+    sec_perm_0();
+    sec_perm_1();
+    sec_perm_2();
+    sec_perm_3();
+    sec_perm_4();
+    sec_perm_5();
+    sec_perm_6();
+    sec_perm_target_0();
+    sec_perm_target_1();
+    sec_perm_target_2();
+    sec_custom_0();
+    sec_custom_1();
+}

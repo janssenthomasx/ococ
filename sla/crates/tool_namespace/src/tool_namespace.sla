@@ -1,0 +1,2320 @@
+// tool_namespace: SLA port of lib/tool_namespace.ml
+// (namespace built-in tool definitions, registration gates,
+// leaf validation/content shaping, permission requests, input
+// decode, models search/output). Complete behavior equivalence.
+//
+// Representation mappings (behavior identical, see GAPS.md):
+//   - Message.json -> Json (message crate); string -> Str;
+//     string list -> Vec<Str>; (string * string) list ->
+//     Vec<TnPair>; option fields -> has_<field> + value pairs.
+//   - ('a, string) result -> Result<T, Str> with exact error
+//     strings; decode's (unit, (string*string) list) result ->
+//     Vec<TnIssue> (empty = Ok ()), issues in original order.
+//   - Host surface: perm_target's local branch resolves through
+//     Tool_read.resolve_target (File_access.resolve over the
+//     real filesystem: project-root probe, HOME, stat, symlink
+//     real-prefix). The port takes a TnHost { cwd, home option,
+//     project_directory option, facts } and runs the file_access
+//     crate's fa_resolve over injected FaFsFacts (G209). The
+//     machine branch and Tool_read.dirname are mirrored locally.
+//   - Json.to_string (lib/json.ml) for json_string is a local
+//     exact escape mirror (tn_json_string); the json crate is
+//     not modified.
+@import "../../str_util/src/str_util.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../message/src/message.sla";
+@import "../../file_access/src/file_access.sla";
+
+struct TnDefinition {
+    namespace: Str,
+    name: Str,
+    id: Str,
+    description: Str,
+    permission_action: Str,
+    idempotent: bool,
+    pinned: bool,
+    has_async: bool,
+    async_: bool,
+    has_native: bool,
+    native: Json,
+}
+
+struct TnPair {
+    key: Str,
+    value: Str,
+}
+
+struct TnGates {
+    machines: bool,
+    automations: bool,
+    artifacts: bool,
+    session_search: bool,
+}
+
+struct TnIssue {
+    path: Str,
+    message: Str,
+}
+
+struct TnModelEntry {
+    provider_id: Str,
+    provider_name: Str,
+    id: Str,
+    name: Str,
+    released: i64,
+    has_family: bool,
+    family: Str,
+}
+
+struct TnModelsPage {
+    page: Vec<TnModelEntry>,
+    total: i64,
+    has_next: bool,
+    next: i64,
+}
+
+// models_output_json entry: (entry, variants, cost, status)
+struct TnModelFull {
+    entry: TnModelEntry,
+    variants: Vec<Str>,
+    cost: Json,
+    status: Str,
+}
+
+struct TnPermissionRequest {
+    action: Str,
+    resources: Vec<Str>,
+    has_save: bool,
+    save: Vec<Str>,
+    metadata: Vec<TnPair>,
+}
+
+struct TnPermTarget {
+    resource: Str,
+    always: Str,
+    has_external_resource: bool,
+    external_resource: Str,
+    has_external_save: bool,
+    external_save: Str,
+}
+
+// Injected host facts for perm_target / permission_requests:
+// cwd is the original ~cwd; has_home/home and
+// has_project_directory/project_directory are Tool_read's
+// optional overrides (defaults: HOME env / nearest .git|.hg
+// ancestor of cwd, then cwd); facts mirror the filesystem
+// probes (exists/stat/lstat/realpath) file_access consumes.
+struct TnHost {
+    cwd: Str,
+    has_home: bool,
+    home: Str,
+    has_project_directory: bool,
+    project_directory: Str,
+    facts: FaFsFacts,
+}
+
+// artifact_source result: kind 0 = Files, 1 = Directory, 2 = Error
+struct TnArtifactSource {
+    kind: i64,
+    directory: Str,
+    error: Str,
+}
+
+// ---------- small string helpers ----------
+
+fn tn_s(s: string) -> Str { return str_from_string(s); }
+
+fn tn_len(s: Str) -> i64 { return s.len as i64; }
+
+fn tn_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+
+fn tn_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn tn_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+
+fn tn_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+
+fn tn_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+
+fn tn_starts(s: Str, prefix: Str) -> bool {
+    if tn_len(s) < tn_len(prefix) { return false; };
+    return tn_eq(tn_sub(s, 0, tn_len(prefix)), prefix);
+}
+
+fn tn_ends(s: Str, suffix: Str) -> bool {
+    if tn_len(s) < tn_len(suffix) { return false; };
+    return tn_eq(tn_sub(s, tn_len(s) - tn_len(suffix), tn_len(suffix)), suffix);
+}
+
+fn tn_index_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = 0;
+    while i < tn_len(s) {
+        if tn_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn tn_contains_byte(s: Str, byte: i64) -> bool {
+    return tn_index_byte(s, byte) >= 0;
+}
+
+fn tn_lower(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < tn_len(s) {
+        let c: i64 = tn_byte(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; };
+        out = tn_cat(out, tn_byte_str(c));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tn_byte_str(c: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(c as u8);
+    return str_from_vec(v);
+}
+
+
+fn tn_bytes2(a: i64, b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8);
+    v.push(b as u8);
+    return str_from_vec(v);
+}
+
+fn tn_bytes3(a: i64, b: i64, c: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8);
+    v.push(b as u8);
+    v.push(c as u8);
+    return str_from_vec(v);
+}
+
+fn tn_map_dots(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < tn_len(s) {
+        let c: i64 = tn_byte(s, i);
+        if c == 46 { out = tn_cat(out, tn_s("_")); }
+        else { out = tn_cat(out, tn_byte_str(c)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tn_i64_str(v: i64) -> Str {
+    if v == 0 { return tn_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let rev: Str = str_empty();
+    while n > 0 {
+        rev = tn_cat(rev, tn_byte_str(48 + (n % 10)));
+        n = n / 10;
+    }
+    let out: Str = str_empty();
+    if neg { out = tn_s("-"); };
+    let i: i64 = tn_len(rev) - 1;
+    while i >= 0 {
+        out = tn_cat(out, tn_byte_str(tn_byte(rev, i)));
+        i = i - 1;
+    }
+    return out;
+}
+
+fn tn_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = tn_cat(out, sep); };
+        out = tn_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tn_strs_contains(parts: &Vec<Str>, value: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(parts) {
+        if tn_eq(parts[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// String.trim: strips ' ', '\012', '\n', '\r', '\t'.
+fn tn_is_trim_ws(c: i64) -> bool {
+    return c == 32 || c == 12 || c == 10 || c == 13 || c == 9;
+}
+
+fn tn_trim_ws(text: Str) -> Str {
+    let lo: i64 = 0;
+    let hi: i64 = tn_len(text);
+    while lo < hi && tn_is_trim_ws(tn_byte(text, lo)) {
+        lo = lo + 1;
+    }
+    while hi > lo && tn_is_trim_ws(tn_byte(text, hi - 1)) {
+        hi = hi - 1;
+    }
+    return tn_sub(text, lo, hi - lo);
+}
+
+fn tn_strip_seq(seq: Str, s_in: Str) -> Str {
+    let s: Str = s_in;
+    let done: bool = false;
+    while !done {
+        if tn_starts(s, seq) {
+            s = tn_sub(s, tn_len(seq), tn_len(s) - tn_len(seq));
+        } else if tn_ends(s, seq) {
+            s = tn_sub(s, 0, tn_len(s) - tn_len(seq));
+        } else {
+            done = true;
+        };
+    }
+    return s;
+}
+
+fn tn_trim(text: Str) -> Str {
+    let t: Str = tn_trim_ws(text);
+    t = tn_strip_seq(tn_bytes2(194, 160), t);
+    t = tn_strip_seq(tn_bytes3(227, 128, 128), t);
+    return tn_trim_ws(t);
+}
+
+fn tn_split_char(s: Str, byte: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < tn_len(s) {
+        if tn_byte(s, i) == byte {
+            out.push(tn_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(tn_sub(s, start, tn_len(s) - start));
+    return out;
+}
+
+fn tn_clone_strs(parts: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        out.push(parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- Json helpers ----------
+
+fn tn_json_clone_arr(items: &Vec<Json>) -> Json {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(tn_json_clone(&items[i]));
+        i = i + 1;
+    }
+    return Json::Arr(out);
+}
+
+fn tn_json_clone_obj(fields: &Vec<JsonField>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: tn_json_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return Json::Obj(out);
+}
+
+fn tn_json_clone(j: &Json) -> Json {
+    return match *j {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(v) => { Json::Int(v) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(s) => { Json::Text(s) },
+        Json::Arr(items) => { tn_json_clone_arr(&items) },
+        Json::Obj(fields) => { tn_json_clone_obj(&fields) }
+    };
+}
+
+fn tn_fields(input: &Json) -> Vec<JsonField> {
+    return match *input {
+        Json::Obj(fields) => {
+            let out: Vec<JsonField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                out.push(JsonField { key: fields[i].key, value: tn_json_clone(&fields[i].value) });
+                i = i + 1;
+            }
+            out
+        },
+        _ => { Vec::new() }
+    };
+}
+
+fn tn_is_object(input: &Json) -> bool {
+    return match *input {
+        Json::Obj(_) => { true },
+        _ => { false }
+    };
+}
+
+// List.assoc_opt over fields(input): first match wins.
+fn tn_field(input: &Json, name: Str) -> Option<Json> {
+    let fields: Vec<JsonField> = tn_fields(input);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if tn_eq(fields[i].key, name) {
+            return Some(tn_json_clone(&fields[i].value));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tn_has_field(input: &Json, name: Str) -> bool {
+    let fields: Vec<JsonField> = tn_fields(input);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if tn_eq(fields[i].key, name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tn_string_field(input: &Json, name: Str) -> Option<Str> {
+    let found: Option<Json> = tn_field(input, name);
+    let result: Option<Str> = match found {
+        Some(v) => {
+            match v {
+                Json::Text(s) => { Some(s) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+    return result;
+}
+
+fn tn_string_field_or(input: &Json, name: Str, default: Str) -> Str {
+    let found: Option<Str> = tn_string_field(input, name);
+    return match found {
+        Some(v) => { v },
+        None => { default }
+    };
+}
+
+// Json.to_string (Json.String text): lib/json.ml escape_into.
+fn tn_json_string(text: Str) -> Str {
+    let out: Str = tn_s("\"");
+    let i: i64 = 0;
+    while i < tn_len(text) {
+        let c: i64 = tn_byte(text, i);
+        if c == 34 { out = tn_cat(out, tn_s("\\\"")); }
+        else if c == 92 { out = tn_cat(out, tn_s("\\\\")); }
+        else if c == 10 { out = tn_cat(out, tn_s("\\n")); }
+        else if c == 13 { out = tn_cat(out, tn_s("\\r")); }
+        else if c == 9 { out = tn_cat(out, tn_s("\\t")); }
+        else if c == 8 { out = tn_cat(out, tn_s("\\b")); }
+        else if c == 12 { out = tn_cat(out, tn_s("\\f")); }
+        else if c < 32 {
+            let hex: Str = tn_s("0123456789abcdef");
+            out = tn_cat(out, tn_s("\\u00"));
+            out = tn_cat(out, tn_byte_str(tn_byte(hex, c / 16)));
+            out = tn_cat(out, tn_byte_str(tn_byte(hex, c % 16)));
+        }
+        else { out = tn_cat(out, tn_byte_str(c)); };
+        i = i + 1;
+    }
+    return tn_cat(out, tn_s("\""));
+}
+
+// Float.is_integer / int_of_float (63-bit wrap), local mirrors.
+fn tn_is_integer(f: f64) -> bool {
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    if exp_field == 2047 { return false; };
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 0 && frac == 0 { return true; };
+    let e: i64 = (exp_field as i64) - 1075;
+    if e >= 0 { return true; };
+    let sh: i64 = 0 - e;
+    if sh >= 64 { return false; };
+    let m: u64 = frac | 4503599627370496;
+    return (m & ((1 << (sh as u64)) - 1)) == 0;
+}
+
+fn tn_int_of_float(f: f64) -> i64 {
+    let lim: f64 = 9223372036854775808.0;
+    if !(f >= (0.0 - lim) && f < lim) { return 0; };
+    let t: i64 = f as i64;
+    // wrap to 63-bit OCaml int
+    let masked: u64 = (t as u64) & 4611686018427387903;
+    if masked >= 2305843009213693952 {
+        return (masked as i64) - 4611686018427387904;
+    };
+    return masked as i64;
+}
+
+// ---------- definitions ----------
+
+fn tn_effective_name(d: &TnDefinition) -> Str {
+    return tn_cat3(tn_map_dots(d.namespace), tn_s("_"), d.name);
+}
+
+fn tn_qualified_path(d: &TnDefinition) -> Str {
+    return tn_cat3(d.namespace, tn_s("."), d.name);
+}
+
+// def: permission_action defaults to effective_name.
+fn tn_def(namespace: Str, name: Str, id: Str, description: Str,
+          has_permission: bool, permission_action: Str,
+          idempotent: bool, pinned: bool,
+          has_async: bool, async_: bool,
+          has_native: bool, native: Json) -> TnDefinition {
+    let perm: Str = permission_action;
+    if !has_permission {
+        perm = tn_cat3(tn_map_dots(namespace), tn_s("_"), name);
+    };
+    return TnDefinition {
+        namespace: namespace, name: name, id: id,
+        description: description, permission_action: perm,
+        idempotent: idempotent, pinned: pinned,
+        has_async: has_async, async_: async_,
+        has_native: has_native, native: native,
+    };
+}
+
+fn tn_namespace_descriptions() -> Vec<TnPair> {
+    let out: Vec<TnPair> = Vec::new();
+    out.push(TnPair { key: tn_s("opencode"), value: tn_s("Tools for managing OpenCode itself, such as working with sessions and worktrees, searching the available models, and reading MCP resources.") });
+    out.push(TnPair { key: tn_s("machine"), value: tn_cat(tn_cat(tn_cat(tn_s("The other computers this server can work on. See which machines exist and which are connected, to pick one or to run the same thing on several. Use a machine by naming it "), tn_s("in a path, such as `gpu:~/project`, for the file tools or as the shell tool's workdir. Copy or move a file between two machines, or between a machine and this server (an ")), tn_s("unprefixed path, or `local:...`), or map a port on one to a port on another. Two machines connect to each other directly for a transfer; a transfer with this server ")), tn_s("streams through the server.")) });
+    out.push(TnPair { key: tn_s("automation"), value: tn_cat(tn_s("Schedule recurring or one-off jobs (cron jobs, timers, reminders). Each one runs a prompt or Code Mode action at a time, every interval, on a cron or when a connected MCP "), tn_s("server pushes an event. Use these when the user asks you to schedule, remind, repeat or check back on something, instead of waiting, sleeping or polling.")) });
+    return out;
+}
+
+fn tn_definition_0(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode.session"), tn_s("rename"), tn_s("opencode.tools"),
+        tn_s("Rename a session, or omit sessionID to rename the current session. Use a short, specific title that summarizes the work being done."),
+        false, tn_s("opencode_session_rename"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_1(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode.session"), tn_s("move"), tn_s("opencode.tools"),
+        tn_cat(tn_s("Move a session to another directory, or omit sessionID to move the current session. The current session moves at the next safe boundary; do "), tn_s("not run destination-dependent tools in the same execute call.")),
+        false, tn_s("opencode_session_move"), false, true, false, false, false, Json::Null));
+}
+fn tn_definition_2(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode"), tn_s("worktree_create"), tn_s("opencode.tools"),
+        tn_s("Create a named worktree. Returns its directory."),
+        false, tn_s("opencode_worktree_create"), false, true, false, false, false, Json::Null));
+}
+fn tn_definition_3(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode"), tn_s("worktree_list"), tn_s("opencode.tools"),
+        tn_s("List a repository's worktrees."),
+        false, tn_s("opencode_worktree_list"), true, true, false, false, false, Json::Null));
+}
+fn tn_definition_4(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode"), tn_s("worktree_remove"), tn_s("opencode.tools"),
+        tn_s("Remove a worktree. The repository location selects configuration; directory identifies the worktree to remove."),
+        true, tn_s("edit"), false, true, false, false, false, Json::Null));
+}
+fn tn_definition_5(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode"), tn_s("models"), tn_s("opencode.tools"),
+        tn_cat(tn_cat(tn_s("Search the models available to use. Use this to turn a model name the user mentions into an exact reference for a tool that takes a model. "), tn_s("Check your own provider first. Prefer the standard offering unless the user explicitly requests another tier. Use the listed pricing to ")), tn_s("compare costs when available; missing pricing does not mean free.")),
+        false, tn_s("opencode_models"), true, false, false, false, false, Json::Null));
+}
+fn tn_definition_6(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode.session"), tn_s("create"), tn_s("opencode.tool.cross-session"),
+        tn_cat(tn_s("Create independent sessions in existing directories only when explicitly requested by the user. Use the built-in subagent tool for ordinary "), tn_s("delegation; subagents return results through their normal final response, not session prompting tools.")),
+        false, tn_s("opencode_session_create"), false, true, false, false, false, Json::Null));
+}
+fn tn_definition_7(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode.session"), tn_s("prompt"), tn_s("opencode.tool.cross-session"),
+        tn_cat(tn_s("Send a user-requested instruction to another independent session, immediately or queued. Use only when the user asks for cross-session "), tn_s("communication or it is necessary within an explicitly requested cross-session workflow.")),
+        false, tn_s("opencode_session_prompt"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_8(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode.session"), tn_s("search"), tn_s("opencode.tool.session-search"),
+        tn_cat(tn_cat(tn_cat(tn_s("Find the user's past sessions, in this project unless scope is \"all\". With query: full-text search over session titles, user and assistant "), tn_s("messages, and compaction summaries. Matches any query word, ranked so messages with more and rarer words come first; supports \"exact ")), tn_s("phrase\", prefix*, AND, OR, NOT. Returns the best-matching sessions with up to 3 snippets and messageIDs each. Without query: lists sessions, ")), tn_s("most recently updated first. Filter either way by directory. Follow up with opencode.session.read({ sessionID, messageID }).")),
+        false, tn_s("opencode_session_search"), true, false, false, false, false, Json::Null));
+}
+fn tn_definition_9(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode.session"), tn_s("read"), tn_s("opencode.tool.session-search"),
+        tn_cat(tn_cat(tn_cat(tn_s("Read messages from one session, including history from before compaction. With messageID (from opencode.session.search), returns messages "), tn_s("around it; direction \"before\" or \"after\" reads only one side. Without messageID, reads the newest messages, or the oldest with direction ")), tn_s("\"after\". Tool calls are one-line summaries in calls unless full is true. To keep reading, pass older as messageID with direction \"before\", ")), tn_s("or newer with direction \"after\"; pages never repeat.")),
+        false, tn_s("opencode_session_read"), true, false, false, false, false, Json::Null));
+}
+fn tn_definition_10(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode.session"), tn_s("interrupt"), tn_s("opencode.tool.session-interrupt"),
+        tn_s("Interrupt a session, and stop its background commands and subagents too."),
+        false, tn_s("opencode_session_interrupt"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_11(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode"), tn_s("artifact_create"), tn_s("opencode.tool.artifact"),
+        tn_s("Publish a new artifact to the default artifact provider or a named override."),
+        false, tn_s("opencode_artifact_create"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_12(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode"), tn_s("artifact_read"), tn_s("opencode.tool.artifact"),
+        tn_cat(tn_s("Read an artifact's metadata and file contents so you can inspect or update it. Binary files and text past 64 KiB a file or 256 KiB in all "), tn_s("are listed in omitted with their byte size instead.")),
+        false, tn_s("opencode_artifact_read"), true, false, false, false, false, Json::Null));
+}
+fn tn_definition_13(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode"), tn_s("artifact_update"), tn_s("opencode.tool.artifact"),
+        tn_cat(tn_cat(tn_s("Replace an existing artifact's files at the same ID and URL. Files a read listed in omitted are kept unless you send that path, and can be "), tn_s("overwritten but not deleted; text files you were shown and leave out are removed. A directory is the whole artifact, so a file it no longer ")), tn_s("has is removed.")),
+        false, tn_s("opencode_artifact_update"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_14(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode"), tn_s("artifact_delete"), tn_s("opencode.tool.artifact"),
+        tn_s("Delete an artifact and remove its stored copy."),
+        false, tn_s("opencode_artifact_delete"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_15(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode"), tn_s("list_mcp_resources"), tn_s("opencode.tools.mcp-resources"),
+        tn_cat(tn_cat(tn_s("List documents, records, and other data exposed by MCP servers. Use this when the user refers to something that is not a local file, such as "), tn_s("a URI with a custom scheme, then load a match with read_mcp_resource. Each entry names the server to read it from. Templates are resources ")), tn_s("addressed by a parameter such as a record ID; fill in the uriTemplate placeholders before reading.")),
+        false, tn_s("opencode_list_mcp_resources"), true, false, false, false, false, Json::Null));
+}
+fn tn_definition_16(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode"), tn_s("read_mcp_resource"), tn_s("opencode.tools.mcp-resources"),
+        tn_cat(tn_s("Read one MCP resource by server and URI. Not for local files. Always return the full contents rather than slicing or filtering them; "), tn_s("oversized output is truncated automatically and the full content is saved to a file you can read. Images and PDFs are shown to you directly.")),
+        false, tn_s("opencode_read_mcp_resource"), true, false, false, false, false, Json::Null));
+}
+fn tn_definition_17(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("opencode"), tn_s("list_mcp_events"), tn_s("opencode.tools.mcp-events"),
+        tn_s("List the events an MCP server sends. Use one as an automation's event trigger."),
+        false, tn_s("opencode_list_mcp_events"), true, false, false, false, false, Json::Null));
+}
+fn tn_definition_18(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("machine"), tn_s("list"), tn_s("opencode.tool.machine"),
+        tn_cat(tn_s("List the machines: each one's name (`id`) and `status`: `online` with its system, chip and worker version (`os`, `arch`, `version`), "), tn_s("`offline`, `unpaired` while it is still waiting to join, or `incompatible` with the `reason` its worker was refused.")),
+        false, tn_s("machine_list"), true, false, false, false, false, Json::Null));
+}
+fn tn_definition_19(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("machine"), tn_s("copy"), tn_s("opencode.tool.machine"),
+        tn_cat(tn_cat(tn_s("Copy one file between two machines, or between a machine and this server. A path names a machine (`gpu:~/data.bin`) or this server "), tn_s("(`/tmp/data.bin`, `local:~/data.bin`); two machines transfer directly, while a transfer with this server streams through the server. Only ")), tn_s("single files, not directories.")),
+        false, tn_s("machine_copy"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_20(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("machine"), tn_s("move"), tn_s("opencode.tool.machine"),
+        tn_cat(tn_cat(tn_s("Move one file between two machines, or between a machine and this server. A path names a machine (`gpu:~/data.bin`) or this server "), tn_s("(`/tmp/data.bin`, `local:~/data.bin`); two machines transfer directly, while a transfer with this server streams through the server. The ")), tn_s("source is removed once the copy is written. Only single files, not directories.")),
+        false, tn_s("machine_move"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_21(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("machine"), tn_s("forward"), tn_s("opencode.tool.machine"),
+        tn_cat(tn_s("Map a loopback port on one machine to a loopback port on another: each connection to `from` reaches `to`, directly between the two machines, "), tn_s("until `machine.unforward` or either machine disconnects. Returns the forward's id.")),
+        false, tn_s("machine_forward"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_22(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("machine"), tn_s("unforward"), tn_s("opencode.tool.machine"),
+        tn_s("End a forward `machine.forward` started."),
+        false, tn_s("machine_unforward"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_23(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("automation"), tn_s("create"), tn_s("opencode.tool.automation"),
+        tn_cat(tn_s("Create an automation that runs a prompt, a Code Mode script, or a shell command once at a set time, on an interval, on a cron, or when an "), tn_s("MCP server sends an event.")),
+        false, tn_s("automation_create"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_24(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("automation"), tn_s("update"), tn_s("opencode.tool.automation"),
+        tn_s("Update an automation in place; omitted fields stay unchanged."),
+        false, tn_s("automation_update"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_25(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("automation"), tn_s("list"), tn_s("opencode.tool.automation"),
+        tn_s("List this project's automations with their status and next run, and the current time."),
+        false, tn_s("automation_list"), true, false, false, false, false, Json::Null));
+}
+fn tn_definition_26(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("automation"), tn_s("pause"), tn_s("opencode.tool.automation"),
+        tn_s("Pause an automation. It keeps its settings and does not run until resumed."),
+        false, tn_s("automation_pause"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_27(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("automation"), tn_s("resume"), tn_s("opencode.tool.automation"),
+        tn_s("Resume a paused automation. A missed `at` runs once; repeating timers resume at their next slot. Event watches request replay from their saved cursor."),
+        false, tn_s("automation_resume"), false, false, false, false, false, Json::Null));
+}
+fn tn_definition_28(out: &Vec<TnDefinition>) {
+    out.push(tn_def(tn_s("automation"), tn_s("delete"), tn_s("opencode.tool.automation"),
+        tn_s("Delete an automation for good."),
+        false, tn_s("automation_delete"), false, false, false, false, false, Json::Null));
+}
+fn tn_definitions() -> Vec<TnDefinition> {
+    let out: Vec<TnDefinition> = Vec::new();
+    tn_definition_0(&out);
+    tn_definition_1(&out);
+    tn_definition_2(&out);
+    tn_definition_3(&out);
+    tn_definition_4(&out);
+    tn_definition_5(&out);
+    tn_definition_6(&out);
+    tn_definition_7(&out);
+    tn_definition_8(&out);
+    tn_definition_9(&out);
+    tn_definition_10(&out);
+    tn_definition_11(&out);
+    tn_definition_12(&out);
+    tn_definition_13(&out);
+    tn_definition_14(&out);
+    tn_definition_15(&out);
+    tn_definition_16(&out);
+    tn_definition_17(&out);
+    tn_definition_18(&out);
+    tn_definition_19(&out);
+    tn_definition_20(&out);
+    tn_definition_21(&out);
+    tn_definition_22(&out);
+    tn_definition_23(&out);
+    tn_definition_24(&out);
+    tn_definition_25(&out);
+    tn_definition_26(&out);
+    tn_definition_27(&out);
+    tn_definition_28(&out);
+    return out;
+}
+
+fn tn_find_effective(name: Str) -> Option<TnDefinition> {
+    let defs: Vec<TnDefinition> = tn_definitions();
+    let i: i64 = 0;
+    while i < len(defs) {
+        if tn_eq(tn_effective_name(&defs[i]), name) {
+            return Some(defs[i]);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tn_find_path(path: Str) -> Option<TnDefinition> {
+    let defs: Vec<TnDefinition> = tn_definitions();
+    let i: i64 = 0;
+    while i < len(defs) {
+        if tn_eq(tn_qualified_path(&defs[i]), path) {
+            return Some(defs[i]);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tn_all_gates() -> TnGates {
+    return TnGates { machines: true, automations: true, artifacts: true, session_search: true };
+}
+
+// enabled ?(local=true) ?(local_id=true)
+fn tn_enabled(local: bool, local_id: bool, gates: TnGates, d: &TnDefinition) -> bool {
+    if tn_eq(d.namespace, tn_s("machine")) {
+        return gates.machines && local_id;
+    };
+    if tn_eq(d.namespace, tn_s("automation")) {
+        return gates.automations && local_id;
+    };
+    if tn_starts(d.name, tn_s("artifact_")) {
+        return gates.artifacts;
+    };
+    if tn_eq(d.namespace, tn_s("opencode.session"))
+        && (tn_eq(d.name, tn_s("search")) || tn_eq(d.name, tn_s("read"))) {
+        return gates.session_search;
+    };
+    if (tn_eq(d.namespace, tn_s("opencode.session"))
+            && (tn_eq(d.name, tn_s("move")) || tn_eq(d.name, tn_s("create"))
+                || tn_eq(d.name, tn_s("prompt"))))
+        || (tn_eq(d.namespace, tn_s("opencode"))
+            && tn_starts(d.name, tn_s("worktree_"))) {
+        return local;
+    };
+    return true;
+}
+
+fn tn_enabled_definitions(local: bool, local_id: bool, gates: TnGates) -> Vec<TnDefinition> {
+    let defs: Vec<TnDefinition> = tn_definitions();
+    let out: Vec<TnDefinition> = Vec::new();
+    let i: i64 = 0;
+    while i < len(defs) {
+        if tn_enabled(local, local_id, gates, &defs[i]) {
+            out.push(defs[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- leaf validation / content ----------
+
+fn tn_rename_title(input: &Json) -> Result<Str, Str> {
+    let found: Option<Str> = tn_string_field(input, tn_s("title"));
+    let result: Result<Str, Str> = Err(tn_s("Session title must not be empty"));
+    match found {
+        Some(title) => {
+            let t: Str = tn_trim(title);
+            if !tn_eq(t, str_empty()) { result = Ok(t); };
+        },
+        None => {}
+    }
+    return result;
+}
+
+fn tn_renamed_content(session_id: Str, title: Str) -> Str {
+    return tn_cat3(tn_cat3(tn_s("Renamed session "), session_id, tn_s(" to ")), title, tn_s("."));
+}
+
+fn tn_moved_content(session_id: Str, directory: Str) -> Str {
+    return tn_cat3(tn_cat3(tn_s("Moved session "), session_id, tn_s(" to ")), directory, tn_s("."));
+}
+
+fn tn_worktree_created_content(directory: Str) -> Str {
+    return tn_cat3(tn_s("Created worktree in "), directory, tn_s("."));
+}
+
+fn tn_worktree_removed_content(directory: Str) -> Str {
+    return tn_cat3(tn_s("Removed worktree "), directory, tn_s("."));
+}
+
+// kind: 0 Directory_unavailable, 1 Invalid_directory,
+// 2 Strategy_unavailable, 3 Force_required, 4 Other
+fn tn_worktree_remove_failure(directory: Str, kind: i64, has_strategy: bool, strategy: Str) -> Str {
+    if kind == 0 {
+        return tn_cat3(tn_s("Unable to remove worktree "), directory,
+            tn_s(": the directory does not exist or is not a directory."));
+    };
+    if kind == 1 {
+        return tn_cat3(tn_s("Unable to remove "), directory,
+            tn_s(": it is not a worktree of this project. Use worktree_list to see the project's worktrees."));
+    };
+    if kind == 2 {
+        let s: Str = str_empty();
+        if has_strategy { s = strategy; };
+        return tn_cat3(tn_cat3(tn_s("Unable to remove worktree "), directory,
+            tn_s(": its worktree strategy ")), s, tn_s(" is not available."));
+    };
+    if kind == 3 {
+        return tn_cat3(tn_s("Unable to remove worktree "), directory,
+            tn_s(": it has modified or untracked files."));
+    };
+    return tn_cat3(tn_s("Unable to remove worktree "), directory, tn_s("."));
+}
+
+fn tn_session_created_content(session_id: Str, directory: Str, prompt: bool) -> Str {
+    let tail: Str = str_empty();
+    if prompt { tail = tn_s(" Initial prompt delivered."); };
+    return tn_cat3(tn_cat3(tn_s("Created session "), session_id, tn_s(" in ")),
+        tn_cat(directory, tn_s(".")), tail);
+}
+
+fn tn_prompt_delivered_content(session_id: Str) -> Str {
+    return tn_cat3(tn_s("Prompt delivered to session "), session_id, tn_s("."));
+}
+
+fn tn_directory_missing(directory: Str) -> Str {
+    return tn_cat(tn_s("Directory does not exist: "), directory);
+}
+
+fn tn_agent_cannot_run(agent: Str) -> Str {
+    return tn_cat3(tn_s("Agent "), agent, tn_s(" can't run a session."));
+}
+
+fn tn_depth_limit_reached(limit: i64) -> Str {
+    return tn_cat3(tn_s("Subagent depth limit reached ("), tn_i64_str(limit),
+        tn_s("), so this session can't reach other sessions. Put the result in your final response instead."));
+}
+
+fn tn_interrupt_self_error() -> Str {
+    return tn_s("A session can't interrupt itself or a session above it");
+}
+
+fn tn_interrupted_content(session_id: Str) -> Str {
+    return tn_cat3(tn_s("Interrupted session "), session_id, tn_s("."));
+}
+
+fn tn_artifact_source(input: &Json) -> TnArtifactSource {
+    let files_ok: bool = false;
+    let tn_match_1 = tn_field(input, tn_s("files"));
+    match tn_match_1 {
+        Some(v) => {
+            match v {
+                Json::Obj(entries) => {
+                    files_ok = true;
+                    let i: i64 = 0;
+                    while i < len(entries) {
+                        match entries[i].value {
+                            Json::Text(_) => {},
+                            _ => { files_ok = false; }
+                        }
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    let has_files: bool = tn_has_field(input, tn_s("files"));
+    let directory: Option<Str> = tn_string_field(input, tn_s("directory"));
+    if has_files && !files_ok {
+        return TnArtifactSource { kind: 2, directory: str_empty(),
+            error: tn_s("Expected files to be a record of strings") };
+    };
+    if has_files {
+        let has_dir: bool = false;
+        match directory {
+            None => {},
+            Some(_) => { has_dir = true; }
+        }
+        if !has_dir {
+            return TnArtifactSource { kind: 0, directory: str_empty(), error: str_empty() };
+        };
+    } else {
+        let dir_value: Str = str_empty();
+        let has_dir: bool = false;
+        match directory {
+            Some(dir) => { has_dir = true; dir_value = dir; },
+            None => {}
+        }
+        if has_dir {
+            return TnArtifactSource { kind: 1, directory: dir_value, error: str_empty() };
+        };
+    }
+    return TnArtifactSource { kind: 2, directory: str_empty(),
+        error: tn_s("Pass either files or directory") };
+}
+
+fn tn_artifact_published_content(title: Str, id: Str, provider: Str, url: Str) -> Str {
+    return tn_cat3(tn_cat3(tn_s("Published "), title, tn_s(" (")),
+        tn_cat3(id, tn_s(" via "), provider),
+        tn_cat3(tn_s("): "), url, str_empty()));
+}
+
+fn tn_artifact_updated_content(title: Str, id: Str, url: Str) -> Str {
+    return tn_cat3(tn_cat3(tn_s("Updated "), title, tn_s(" (")),
+        tn_cat3(id, tn_s("): "), url), str_empty());
+}
+
+fn tn_artifact_deleted_content(id: Str) -> Str {
+    return tn_cat(tn_s("Deleted "), id);
+}
+
+struct TnOmitted {
+    path: Str,
+    bytes: i64,
+}
+
+fn tn_artifact_read_content(title: Str, id: Str, file_count: i64, omitted: &Vec<TnOmitted>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(omitted) {
+        parts.push(tn_cat3(tn_cat3(omitted[i].path, tn_s(" ("), tn_i64_str(omitted[i].bytes)),
+            tn_s(" bytes)"), str_empty()));
+        i = i + 1;
+    }
+    let joined: Str = tn_join(&parts, tn_s(", "));
+    let tail: Str = str_empty();
+    if !tn_eq(joined, str_empty()) {
+        tail = tn_cat(tn_s("; omitted: "), joined);
+    };
+    return tn_cat3(tn_cat3(title, tn_s(" ("), id),
+        tn_cat3(tn_cat3(tn_s(" "), tn_bytes2(194, 183), tn_s(" ")), tn_i64_str(file_count), tn_s(" files)")), tail);
+}
+
+// (id, capabilities, audiences) provider descriptor
+struct TnProviderDesc {
+    id: Str,
+    capabilities: Vec<Str>,
+    audiences: Vec<Str>,
+}
+
+fn tn_describe_provider(p: &TnProviderDesc) -> Str {
+    return tn_cat3(tn_cat3(p.id, tn_s(" ["), tn_join(&p.capabilities, tn_s(", "))),
+        tn_cat3(tn_s("; "), tn_join(&p.audiences, tn_s(", ")), tn_s("]")), str_empty());
+}
+
+fn tn_artifact_create_description(default_id: &TnProviderDesc, default_prompt: Str,
+                                  others: &Vec<TnProviderDesc>) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(tn_s("Publish a new artifact to the default artifact provider or a named override."));
+    lines.push(tn_cat3(tn_cat3(tn_s("Default provider ("), tn_describe_provider(default_id), tn_s("): ")),
+        default_prompt, str_empty()));
+    if len(others) > 0 {
+        let parts: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(others) {
+            parts.push(tn_describe_provider(&others[i]));
+            i = i + 1;
+        }
+        lines.push(tn_cat3(tn_s("Other active providers (pass provider to override): "),
+            tn_join(&parts, tn_s(", ")), tn_s(".")));
+    };
+    lines.push(tn_cat3(
+        tn_s("Without artifact.json, every file is served as is. With it, only the assets folder is public: {\"assets\": \"dist\", \"spa\": true, \"server\": \"server.js\", \"bindings\": [{\"name\": \"DB\", \"kind\": \"sqlite\" | \"kv\" | \"blob\", \"migrations\": [\"migrations\"]}], \"crons\": [{\"schedule\": \"0 * * * *\", \"path\": \"/tasks/hourly\"}]}. Every key is optional, but name assets, server, or both, and keep them, migrations and artifact.json apart. A provider refuses what its capabilities lack."),
+        str_empty(), str_empty()));
+    return tn_join(&lines, tn_s("\n"));
+}
+
+// ---------- machine transfer ----------
+
+fn tn_machine_name_ok(prefix: Str) -> bool {
+    if tn_len(prefix) < 2 || tn_len(prefix) > 63 { return false; };
+    let c0: i64 = tn_byte(prefix, 0);
+    if c0 < 97 || c0 > 122 { return false; };
+    let i: i64 = 0;
+    while i < tn_len(prefix) {
+        let c: i64 = tn_byte(prefix, i);
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tn_machine_of_path(path: Str) -> Option<Str> {
+    let i: i64 = tn_index_byte(path, 58);
+    if i <= 0 { return None; };
+    let prefix: Str = tn_sub(path, 0, i);
+    let rest: Str = tn_sub(path, i + 1, tn_len(path) - i - 1);
+    let name_ok: bool = tn_machine_name_ok(prefix);
+    let rooted: bool = false;
+    if tn_len(rest) > 0 && !tn_starts(rest, tn_s("//")) {
+        let r0: i64 = tn_byte(rest, 0);
+        if r0 == 47 || r0 == 126 { rooted = true; };
+        if tn_len(rest) >= 3
+            && ((r0 >= 65 && r0 <= 90) || (r0 >= 97 && r0 <= 122))
+            && tn_byte(rest, 1) == 58
+            && (tn_byte(rest, 2) == 47 || tn_byte(rest, 2) == 92) {
+            rooted = true;
+        };
+    };
+    if name_ok && rooted && !tn_eq(prefix, tn_s("local")) {
+        return Some(prefix);
+    };
+    return None;
+}
+
+fn tn_transfer_check(from: Str, to_: Str) -> Result<bool, Str> {
+    let source: Option<Str> = tn_machine_of_path(from);
+    let target: Option<Str> = tn_machine_of_path(to_);
+    let source_name: Str = str_empty();
+    let has_source: bool = false;
+    match source {
+        Some(m) => { has_source = true; source_name = m; },
+        None => {}
+    }
+    let target_name: Str = str_empty();
+    let has_target: bool = false;
+    match target {
+        Some(m) => { has_target = true; target_name = m; },
+        None => {}
+    }
+    if !has_source && !has_target {
+        return Err(tn_s("At least one path must be on a machine, such as `gpu:~/file`."));
+    };
+    if has_source == has_target && tn_eq(source_name, target_name) {
+        return Err(tn_s("Source and destination must be on different machines (or one on this server); use the shell tool to copy or move files within one machine."));
+    };
+    return Ok(true);
+}
+
+fn tn_transfer_content(move: bool, from: Str, to_: Str) -> Str {
+    let verb: Str = tn_s("Copied");
+    if move { verb = tn_s("Moved"); };
+    return tn_cat3(tn_cat3(verb, tn_s(" "), from), tn_cat3(tn_s(" to "), to_, tn_s(".")), str_empty());
+}
+
+fn tn_forward_content(from_machine: Str, from_port: i64, to_machine: Str, to_port: i64, id: Str) -> Str {
+    return tn_cat3(tn_cat3(tn_s("Forwarding "), from_machine, tn_s(":")),
+        tn_cat3(tn_i64_str(from_port), tn_s(" to "), to_machine),
+        tn_cat3(tn_s(":"), tn_i64_str(to_port), tn_cat3(tn_s(" ("), id, tn_s(")."))));
+}
+
+// ---------- automation summary ----------
+
+fn tn_clip(text: Str) -> Str {
+    let units: i64 = 0;
+    let has_cut: bool = false;
+    let cut: i64 = 0;
+    let i: i64 = 0;
+    while i < tn_len(text) {
+        let c: i64 = tn_byte(text, i);
+        let step: i64 = 4;
+        if c < 128 { step = 1; }
+        else if c < 224 { step = 2; }
+        else if c < 240 { step = 3; };
+        if step > tn_len(text) - i { step = tn_len(text) - i; };
+        if step == 4 { units = units + 2; } else { units = units + 1; };
+        if units <= 79 { has_cut = true; cut = i + step; };
+        i = i + step;
+    }
+    if units > 80 {
+        let n: i64 = 0;
+        if has_cut { n = cut; };
+        return tn_cat(tn_sub(text, 0, n), tn_bytes3(226, 128, 166));
+    };
+    return text;
+}
+
+fn tn_trigger_summary(trigger: &Json) -> Str {
+    let t: Str = tn_string_field_or(trigger, tn_s("type"), tn_byte_str(1));
+    if tn_eq(t, tn_s("at")) {
+        return tn_cat(tn_s("at "), tn_string_field_or(trigger, tn_s("at"), str_empty()));
+    };
+    if tn_eq(t, tn_s("every")) {
+        return tn_cat(tn_s("every "), tn_string_field_or(trigger, tn_s("every"), str_empty()));
+    };
+    if tn_eq(t, tn_s("cron")) {
+        return tn_cat3(tn_s("cron \""), tn_string_field_or(trigger, tn_s("cron"), str_empty()), tn_s("\""));
+    };
+    if tn_eq(t, tn_s("event")) {
+        return tn_cat3(tn_cat3(tn_s("on "), tn_string_field_or(trigger, tn_s("server"), str_empty()), tn_s(" ")),
+            tn_string_field_or(trigger, tn_s("event"), str_empty()), str_empty());
+    };
+    return str_empty();
+}
+
+fn tn_action_summary(action: &Json) -> Str {
+    let t: Str = tn_string_field_or(action, tn_s("type"), tn_byte_str(1));
+    if true {
+            if tn_eq(t, tn_s("prompt")) {
+                let target: Str = str_empty();
+                let tn_match_2 = tn_field(action, tn_s("to"));
+                match tn_match_2 {
+                    Some(to_) => {
+                        let tn_match_3 = tn_string_field(&to_, tn_s("session"));
+                        match tn_match_3 {
+                            Some(session) => { target = session; },
+                            None => {
+                                target = tn_cat(tn_s("subagent "),
+                                    tn_string_field_or(&to_, tn_s("subagent"), str_empty()));
+                                let tn_match_4 = tn_string_field(&to_, tn_s("model"));
+                                match tn_match_4 {
+                                    Some(model) => {
+                                        target = tn_cat3(target, tn_s(" on "), model);
+                                    },
+                                    None => {}
+                                }
+                            }
+                        }
+                    },
+                    None => {}
+                }
+                return tn_cat3(tn_cat3(tn_s("prompt "), target, tn_s(": ")),
+                    tn_json_string(tn_clip(tn_string_field_or(action, tn_s("prompt"), str_empty()))),
+                    str_empty());
+            };
+            if tn_eq(t, tn_s("shell")) {
+                return tn_cat(tn_s("shell: "),
+                    tn_json_string(tn_clip(tn_string_field_or(action, tn_s("command"), str_empty()))));
+            };
+            if tn_eq(t, tn_s("code")) {
+                let code: Str = tn_string_field_or(action, tn_s("code"), str_empty());
+                let lines: Vec<Str> = tn_split_char(code, 10);
+                let first: Str = str_empty();
+                let i: i64 = 0;
+                let found: bool = false;
+                while i < len(lines) && !found {
+                    if !tn_eq(tn_trim(lines[i]), str_empty()) {
+                        first = tn_trim(lines[i]);
+                        found = true;
+                    };
+                    i = i + 1;
+                }
+                return tn_cat(tn_s("code: "), tn_json_string(tn_clip(first)));
+            };
+            return str_empty();
+    };
+    return str_empty();
+}
+
+fn tn_automation_summary(view: &Json) -> Str {
+    let trigger: Json = Json::Obj(Vec::new());
+    let tn_match_5 = tn_field(view, tn_s("trigger"));
+    match tn_match_5 {
+        Some(v) => { trigger = v; },
+        None => {}
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(tn_cat3(
+        tn_cat3(tn_string_field_or(view, tn_s("id"), str_empty()), tn_s(" \""),
+            tn_string_field_or(view, tn_s("name"), str_empty())),
+        tn_cat3(tn_s("\": "), tn_trigger_summary(&trigger), tn_s(" (")),
+        tn_cat(tn_string_field_or(view, tn_s("tz"), str_empty()), tn_s(")"))));
+    parts.push(tn_string_field_or(view, tn_s("status"), str_empty()));
+    let labels: Vec<Str> = Vec::new();
+    labels.push(tn_s("next"));
+    labels.push(tn_s("expires"));
+    labels.push(tn_s("timeout"));
+    let fields: Vec<Str> = Vec::new();
+    fields.push(tn_s("nextDueAt"));
+    fields.push(tn_s("expires"));
+    fields.push(tn_s("timeout"));
+    let i: i64 = 0;
+    while i < 3 {
+        let tn_match_6 = tn_string_field(view, fields[i]);
+        match tn_match_6 {
+            Some(value) => { parts.push(tn_cat3(labels[i], tn_s(" "), value)); },
+            None => {}
+        }
+        i = i + 1;
+    }
+    let action: Json = Json::Obj(Vec::new());
+    let tn_match_7 = tn_field(view, tn_s("action"));
+    match tn_match_7 {
+        Some(v) => { action = v; },
+        None => {}
+    }
+    parts.push(tn_action_summary(&action));
+    let tn_match_8 = tn_string_field(view, tn_s("lastOutput"));
+    match tn_match_8 {
+        Some(output) => {
+            parts.push(tn_cat(tn_s("output: "), tn_json_string(tn_clip(output))));
+        },
+        None => {}
+    }
+    let kept: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(parts) {
+        if !tn_eq(parts[i], str_empty()) { kept.push(parts[i]); };
+        i = i + 1;
+    }
+    return tn_join(&kept, tn_s(", "));
+}
+
+fn tn_automation_changed_content(verb: Str, view: &Json) -> Str {
+    return tn_cat3(verb, tn_s(": "), tn_automation_summary(view));
+}
+
+fn tn_automation_list_content(now: Str, views: &Vec<Json>) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(tn_cat(tn_s("Now: "), now));
+    if len(views) == 0 {
+        lines.push(tn_s("No automations."));
+    } else {
+        let i: i64 = 0;
+        while i < len(views) {
+            lines.push(tn_automation_summary(&views[i]));
+            i = i + 1;
+        }
+    }
+    return tn_join(&lines, tn_s("\n"));
+}
+
+fn tn_automation_deleted_content(id: Str) -> Str {
+    return tn_cat3(tn_s("Deleted automation "), id, tn_s("."));
+}
+
+fn tn_mcp_visible(uri: Str) -> bool {
+    return !tn_starts(uri, tn_s("ui://"));
+}
+
+fn tn_mcp_not_connected(server: Str) -> Str {
+    return tn_cat3(tn_s("MCP server \""), server,
+        tn_s("\" is not connected or does not expose resources"));
+}
+
+fn tn_mcp_events_not_connected(server: Str) -> Str {
+    return tn_cat3(tn_s("MCP server \""), server,
+        tn_s("\" is not connected or sends no events"));
+}
+
+// ---------- models search ----------
+
+fn tn_str_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = tn_len(a);
+    if tn_len(b) < n { n = tn_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        let d: i64 = tn_byte(a, i) - tn_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    return tn_len(a) - tn_len(b);
+}
+
+fn tn_contains_sub(haystack: Str, needle: Str) -> bool {
+    if tn_len(needle) == 0 { return true; };
+    let i: i64 = 0;
+    while i + tn_len(needle) <= tn_len(haystack) {
+        if tn_eq(tn_sub(haystack, i, tn_len(needle)), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tn_model_clone(e: &TnModelEntry) -> TnModelEntry {
+    return TnModelEntry {
+        provider_id: e.provider_id, provider_name: e.provider_name,
+        id: e.id, name: e.name, released: e.released,
+        has_family: e.has_family, family: e.family,
+    };
+}
+
+fn tn_model_compare(has_own: bool, own: Str, left: &TnModelEntry, right: &TnModelEntry) -> i64 {
+    let left_rank: i64 = 1;
+    if has_own && tn_eq(left.provider_id, own) { left_rank = 0; };
+    let right_rank: i64 = 1;
+    if has_own && tn_eq(right.provider_id, own) { right_rank = 0; };
+    if left_rank != right_rank { return left_rank - right_rank; };
+    let order: i64 = tn_str_compare(tn_lower(left.provider_id), tn_lower(right.provider_id));
+    if order != 0 { return order; };
+    if right.released > left.released { return 1; };
+    if right.released < left.released { return 0 - 1; };
+    return 0;
+}
+
+fn tn_models_search(has_own: bool, own: Str, has_query: bool, query: Str,
+                    has_provider: bool, provider: Str, all: bool,
+                    limit: i64, offset: i64,
+                    entries: &Vec<TnModelEntry>) -> TnModelsPage {
+    let terms: Vec<Str> = Vec::new();
+    if has_query {
+        let lowered: Str = tn_lower(query);
+        let spaced: Str = str_empty();
+        let i: i64 = 0;
+        while i < tn_len(lowered) {
+            let c: i64 = tn_byte(lowered, i);
+            if c == 9 || c == 10 || c == 13 || c == 11 || c == 12 {
+                spaced = tn_cat(spaced, tn_s(" "));
+            } else {
+                spaced = tn_cat(spaced, tn_byte_str(c));
+            };
+            i = i + 1;
+        }
+        let pieces: Vec<Str> = tn_split_char(spaced, 32);
+        i = 0;
+        while i < len(pieces) {
+            if !tn_eq(pieces[i], str_empty()) { terms.push(pieces[i]); };
+            i = i + 1;
+        }
+    };
+    let provider_l: Str = tn_lower(provider);
+    let matching: Vec<TnModelEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        let entry: TnModelEntry = tn_model_clone(&entries[i]);
+        let provider_ok: bool = true;
+        if has_provider {
+            provider_ok = tn_eq(tn_lower(entry.provider_id), provider_l)
+                || tn_eq(tn_lower(entry.provider_name), provider_l);
+        };
+        if provider_ok {
+            let text: Str = tn_lower(tn_cat3(tn_cat3(entry.provider_id, tn_s("/"), entry.id),
+                tn_s(" "), entry.name));
+            let terms_ok: bool = true;
+            let j: i64 = 0;
+            while j < len(terms) {
+                if !tn_contains_sub(text, terms[j]) { terms_ok = false; };
+                j = j + 1;
+            }
+            if terms_ok { matching.push(entry); };
+        };
+        i = i + 1;
+    }
+    // Stable sort (OCaml List.sort): insertion sort keeps the
+    // original order of equal elements.
+    i = 1;
+    while i < len(matching) {
+        let cur: TnModelEntry = tn_model_clone(&matching[i]);
+        let j: i64 = i - 1;
+        let shifting: bool = true;
+        while shifting && j >= 0 {
+            if tn_model_compare(has_own, own, &matching[j], &cur) > 0 {
+                matching[j + 1] = tn_model_clone(&matching[j]);
+                j = j - 1;
+            } else {
+                shifting = false;
+            };
+        }
+        matching[j + 1] = cur;
+        i = i + 1;
+    }
+    let filtered: Vec<TnModelEntry> = Vec::new();
+    if all || len(terms) > 0 {
+        i = 0;
+        while i < len(matching) {
+            filtered.push(tn_model_clone(&matching[i]));
+            i = i + 1;
+        }
+    } else {
+        i = 0;
+        while i < len(matching) {
+            let entry: TnModelEntry = tn_model_clone(&matching[i]);
+            if !entry.has_family {
+                filtered.push(entry);
+            } else {
+                let has_newest: bool = false;
+                let newest_released: i64 = 0;
+                let j: i64 = 0;
+                while j < len(matching) && !has_newest {
+                    if tn_eq(matching[j].provider_id, entry.provider_id)
+                        && matching[j].has_family
+                        && tn_eq(matching[j].family, entry.family) {
+                        has_newest = true;
+                        newest_released = matching[j].released;
+                    };
+                    j = j + 1;
+                }
+                if !has_newest || newest_released == entry.released {
+                    filtered.push(entry);
+                };
+            };
+            i = i + 1;
+        }
+    }
+    let total: i64 = len(filtered);
+    let page: Vec<TnModelEntry> = Vec::new();
+    i = 0;
+    while i < total {
+        if i >= offset && i < offset + limit {
+            page.push(tn_model_clone(&filtered[i]));
+        };
+        i = i + 1;
+    }
+    let has_next: bool = offset + limit < total;
+    return TnModelsPage { page: page, total: total, has_next: has_next, next: offset + limit };
+}
+
+// ---------- permission requests ----------
+
+// Tool_read.dirname
+fn tn_dirname(path: Str) -> Str {
+    let idx: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < tn_len(path) {
+        if tn_byte(path, i) == 47 { idx = i; };
+        i = i + 1;
+    }
+    if idx < 0 { return tn_s("."); };
+    if idx == 0 { return tn_s("/"); };
+    return tn_sub(path, 0, idx);
+}
+
+fn tn_perm_target(host: &TnHost, directory: bool, path: Str) -> TnPermTarget {
+    let tn_match_9 = tn_machine_of_path(path);
+    match tn_match_9 {
+        Some(machine) => {
+            let rest: Str = tn_sub(path, tn_len(machine) + 1,
+                tn_len(path) - tn_len(machine) - 1);
+            let boundary: Str = rest;
+            if !directory { boundary = tn_dirname(rest); };
+            let external: Str = tn_cat3(tn_cat3(machine, tn_s(":"), boundary), tn_s("/*"), str_empty());
+            return TnPermTarget {
+                resource: tn_cat3(machine, tn_s(":"), rest),
+                always: tn_cat(machine, tn_s(":*")),
+                has_external_resource: true, external_resource: external,
+                has_external_save: true, external_save: external,
+            };
+        },
+        None => {}
+    }
+    let local_path: Str = path;
+    if tn_starts(local_path, tn_s("local:")) {
+        local_path = tn_sub(local_path, 6, tn_len(local_path) - 6);
+    };
+    // Tool_read.access_context + File_access.resolve over the
+    // injected host facts (G209).
+    let project_directory: Str = host.cwd;
+    if host.has_project_directory {
+        project_directory = host.project_directory;
+    } else {
+        match fa_project_root(&host.facts, host.cwd) {
+            Some(root) => { project_directory = root; },
+            None => {}
+        }
+    }
+    let home: Str = host.cwd;
+    if host.has_home { home = host.home; };
+    let facts: FaFsFacts = FaFsFacts { entries: host.facts.entries };
+    let ctx: FaContext = FaContext {
+        directory: host.cwd,
+        project_directory: project_directory,
+        home: home,
+        environment_id: tn_s("local"),
+        facts: facts,
+        ready: true,
+    };
+    let kind: FaKind = FaKind::FaFile;
+    if directory { kind = FaKind::FaDirectory; };
+    let target: FaTarget = fa_resolve(&ctx, true, kind, false, str_empty(), local_path);
+    let result: TnPermTarget = TnPermTarget {
+        resource: target.resource,
+        always: tn_s("*"),
+        has_external_resource: false, external_resource: str_empty(),
+        has_external_save: false, external_save: str_empty(),
+    };
+    if target.has_external {
+        result.has_external_resource = true;
+        result.external_resource = target.external_directory.resource;
+        if target.external_directory.has_save {
+            result.has_external_save = true;
+            result.external_save = target.external_directory.save;
+        };
+    };
+    return result;
+}
+
+fn tn_external_request(targets: &Vec<TnPermTarget>) -> Vec<TnPermissionRequest> {
+    let resources: Vec<Str> = Vec::new();
+    let saves: Vec<Str> = Vec::new();
+    let has_saves: Vec<bool> = Vec::new();
+    let i: i64 = 0;
+    while i < len(targets) {
+        if targets[i].has_external_resource {
+            let resource: Str = targets[i].external_resource;
+            if !tn_strs_contains(&resources, resource) {
+                resources.push(resource);
+                has_saves.push(targets[i].has_external_save);
+                saves.push(targets[i].external_save);
+            };
+        };
+        i = i + 1;
+    }
+    let out: Vec<TnPermissionRequest> = Vec::new();
+    if len(resources) == 0 { return out; };
+    let all_save: bool = true;
+    i = 0;
+    while i < len(has_saves) {
+        if !has_saves[i] { all_save = false; };
+        i = i + 1;
+    }
+    let save: Vec<Str> = Vec::new();
+    if all_save {
+        i = 0;
+        while i < len(saves) {
+            save.push(saves[i]);
+            i = i + 1;
+        }
+    };
+    out.push(TnPermissionRequest {
+        action: tn_s("external_directory"),
+        resources: resources,
+        has_save: all_save,
+        save: save,
+        metadata: Vec::new(),
+    });
+    return out;
+}
+
+fn tn_leaf_request(action: Str, target: &TnPermTarget) -> TnPermissionRequest {
+    let resources: Vec<Str> = Vec::new();
+    resources.push(target.resource);
+    let save: Vec<Str> = Vec::new();
+    save.push(target.always);
+    return TnPermissionRequest {
+        action: action, resources: resources,
+        has_save: true, save: save, metadata: Vec::new(),
+    };
+}
+
+fn tn_push_requests(out: &Vec<TnPermissionRequest>, extra: Vec<TnPermissionRequest>) {
+    let i: i64 = 0;
+    while i < len(extra) {
+        out.push(extra[i]);
+        i = i + 1;
+    }
+}
+
+fn tn_perm_move(host: &TnHost, input: &Json, out: &Vec<TnPermissionRequest>) {
+    let found: Option<Str> = tn_string_field(input, tn_s("directory"));
+    match found {
+        Some(directory) => {
+            let targets: Vec<TnPermTarget> = Vec::new();
+            targets.push(tn_perm_target(host, true, directory));
+            tn_push_requests(out, tn_external_request(&targets));
+        },
+        None => {}
+    }
+}
+
+fn tn_perm_worktree_remove(host: &TnHost, input: &Json, out: &Vec<TnPermissionRequest>) {
+    let found: Option<Str> = tn_string_field(input, tn_s("directory"));
+    match found {
+        Some(directory) => {
+            let target: TnPermTarget = tn_perm_target(host, true, directory);
+            out.push(tn_leaf_request(tn_s("edit"), &target));
+        },
+        None => {}
+    }
+}
+
+fn tn_perm_transfer(host: &TnHost, input: &Json, is_move: bool, out: &Vec<TnPermissionRequest>) {
+    let from: Option<Str> = tn_string_field(input, tn_s("from"));
+    let to_: Option<Str> = tn_string_field(input, tn_s("to"));
+    match from {
+        Some(from_path) => {
+            match to_ {
+                Some(to_path) => {
+                    let source: TnPermTarget = tn_perm_target(host, false, from_path);
+                    let target: TnPermTarget = tn_perm_target(host, false, to_path);
+                    let targets: Vec<TnPermTarget> = Vec::new();
+                    targets.push(source);
+                    targets.push(target);
+                    tn_push_requests(out, tn_external_request(&targets));
+                    out.push(tn_leaf_request(tn_s("read"), &targets[0]));
+                    out.push(tn_leaf_request(tn_s("edit"), &targets[1]));
+                    if is_move {
+                        out.push(tn_leaf_request(tn_s("edit"), &targets[0]));
+                    };
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+}
+
+fn tn_perm_forward(input: &Json, out: &Vec<TnPermissionRequest>) {
+    let from_ep: Option<Str> = tn_forward_endpoint(input, tn_s("from"));
+    let to_ep: Option<Str> = tn_forward_endpoint(input, tn_s("to"));
+    match from_ep {
+        Some(from) => {
+            match to_ep {
+                Some(to_) => {
+                    let resource: Str = tn_cat3(from, tn_s(" "), to_);
+                    let resources: Vec<Str> = Vec::new();
+                    resources.push(resource);
+                    let save: Vec<Str> = Vec::new();
+                    save.push(resource);
+                    out.push(TnPermissionRequest {
+                        action: tn_s("machine_forward"),
+                        resources: resources, has_save: true,
+                        save: save, metadata: Vec::new(),
+                    });
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+}
+
+fn tn_perm_artifact(host: &TnHost, input: &Json, out: &Vec<TnPermissionRequest>) {
+    let found: Option<Str> = tn_string_field(input, tn_s("directory"));
+    match found {
+        Some(directory) => {
+            let target: TnPermTarget = tn_perm_target(host, true, directory);
+            let targets: Vec<TnPermTarget> = Vec::new();
+            targets.push(target);
+            tn_push_requests(out, tn_external_request(&targets));
+            out.push(tn_leaf_request(tn_s("read"), &targets[0]));
+        },
+        None => {}
+    }
+}
+
+fn tn_permission_requests(host: &TnHost, d: &TnDefinition, input: &Json) -> Vec<TnPermissionRequest> {
+    let out: Vec<TnPermissionRequest> = Vec::new();
+    let path: Str = tn_qualified_path(d);
+    if tn_eq(path, tn_s("opencode.session.move")) {
+        tn_perm_move(host, input, &out);
+    } else if tn_eq(path, tn_s("opencode.worktree_remove")) {
+        tn_perm_worktree_remove(host, input, &out);
+    } else if tn_eq(path, tn_s("machine.copy")) {
+        tn_perm_transfer(host, input, false, &out);
+    } else if tn_eq(path, tn_s("machine.move")) {
+        tn_perm_transfer(host, input, true, &out);
+    } else if tn_eq(path, tn_s("machine.forward")) {
+        tn_perm_forward(input, &out);
+    } else if tn_eq(path, tn_s("opencode.artifact_create"))
+        || tn_eq(path, tn_s("opencode.artifact_update")) {
+        tn_perm_artifact(host, input, &out);
+    };
+    return out;
+}
+
+fn tn_forward_endpoint(input: &Json, name: Str) -> Option<Str> {
+    let result: Option<Str> = None;
+    let found: Option<Json> = tn_field(input, name);
+    match found {
+        Some(endpoint) => {
+            let machine: Option<Str> = tn_string_field(&endpoint, tn_s("machine"));
+            let port: Option<Json> = tn_field(&endpoint, tn_s("port"));
+            match machine {
+                Some(m) => {
+                    match port {
+                        Some(pv) => {
+                            result = match pv {
+                                Json::Int(v) => { Some(tn_cat3(m, tn_s(":"), tn_i64_str(v))) },
+                                Json::Float(bits) => {
+                                    Some(tn_cat3(m, tn_s(":"), tn_i64_str(tn_int_of_float(f64_from_bits(bits)))))
+                                },
+                                _ => { None }
+                            };
+                        },
+                        None => {}
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    return result;
+}
+
+fn tn_issue(issues: &Vec<TnIssue>, path: Str, message: Str) {
+    issues.push(TnIssue { path: path, message: message });
+}
+
+fn tn_req_string(issues: &Vec<TnIssue>, input: &Json, path: Str, name: Str) -> Option<Str> {
+    let result: Option<Str> = None;
+    let found: Option<Json> = tn_field(input, name);
+    match found {
+        Some(v) => {
+            match v {
+                Json::Text(text) => { result = Some(text); },
+                _ => { tn_issue(issues, path, tn_s("Expected string")); }
+            }
+        },
+        None => { tn_issue(issues, path, tn_s("Missing key")); }
+    }
+    return result;
+}
+
+
+fn tn_opt_string(issues: &Vec<TnIssue>, input: &Json, path: Str, name: Str) -> Option<Str> {
+    let result: Option<Str> = None;
+    let found: Option<Json> = tn_field(input, name);
+    match found {
+        Some(v) => {
+            match v {
+                Json::Text(text) => { result = Some(text); },
+                _ => { tn_issue(issues, path, tn_s("Expected string")); }
+            }
+        },
+        None => {}
+    }
+    return result;
+}
+
+
+fn tn_non_empty(issues: &Vec<TnIssue>, path: Str, value: &Option<Str>) {
+    match *value {
+        Some(v) => {
+            if tn_eq(v, str_empty()) {
+                tn_issue(issues, path, tn_s("Expected a length of at least 1"));
+            };
+        },
+        None => {}
+    }
+}
+
+fn tn_req_non_empty(issues: &Vec<TnIssue>, input: &Json, path: Str, name: Str) -> Option<Str> {
+    let value: Option<Str> = tn_req_string(issues, input, path, name);
+    tn_non_empty(issues, path, &value);
+    return value;
+}
+
+fn tn_opt_non_empty(issues: &Vec<TnIssue>, input: &Json, path: Str, name: Str) -> Option<Str> {
+    let value: Option<Str> = tn_opt_string(issues, input, path, name);
+    tn_non_empty(issues, path, &value);
+    return value;
+}
+
+fn tn_starts_issue(issues: &Vec<TnIssue>, path: Str, prefix: Str, value: &Option<Str>) {
+    match *value {
+        Some(v) => {
+            if !tn_starts(v, prefix) {
+                tn_issue(issues, path,
+                    tn_cat3(tn_s("Expected a string starting with \""), prefix, tn_s("\"")));
+            };
+        },
+        None => {}
+    }
+}
+
+fn tn_opt_bool(issues: &Vec<TnIssue>, input: &Json, path: Str, name: Str) {
+    let tn_match_16 = tn_field(input, name);
+    match tn_match_16 {
+        Some(v) => {
+            match v {
+                Json::Bool(_) => {},
+                _ => { tn_issue(issues, path, tn_s("Expected boolean")); }
+            }
+        },
+        None => {}
+    }
+}
+
+fn tn_opt_int_check(issues: &Vec<TnIssue>, path: Str, value: i64,
+                    has_min: bool, min: i64, has_max: bool, max: i64) {
+    if has_min && value < min {
+        tn_issue(issues, path, tn_cat(tn_s("Expected a value greater than or equal to "), tn_i64_str(min)));
+    };
+    if has_max && value > max {
+        tn_issue(issues, path, tn_cat(tn_s("Expected a value less than or equal to "), tn_i64_str(max)));
+    };
+}
+
+fn tn_opt_int(issues: &Vec<TnIssue>, input: &Json, path: Str, name: Str,
+              has_min: bool, min: i64, has_max: bool, max: i64) {
+    let tn_match_17 = tn_field(input, name);
+    match tn_match_17 {
+        Some(v) => {
+            match v {
+                Json::Int(n) => {
+                    tn_opt_int_check(issues, path, n, has_min, min, has_max, max);
+                },
+                Json::Float(bits) => {
+                    let f: f64 = f64_from_bits(bits);
+                    if tn_is_integer(f) {
+                        tn_opt_int_check(issues, path, tn_int_of_float(f), has_min, min, has_max, max);
+                    } else {
+                        tn_issue(issues, path, tn_s("Expected integer"));
+                    };
+                },
+                _ => { tn_issue(issues, path, tn_s("Expected integer")); }
+            }
+        },
+        None => {}
+    }
+}
+
+fn tn_opt_enum(issues: &Vec<TnIssue>, input: &Json, path: Str, name: Str, values: &Vec<Str>) {
+    let tn_match_18 = tn_opt_string(issues, input, path, name);
+    match tn_match_18 {
+        Some(value) => {
+            if !tn_strs_contains(values, value) {
+                let quoted: Vec<Str> = Vec::new();
+                let i: i64 = 0;
+                while i < len(values) {
+                    quoted.push(tn_cat3(tn_s("\""), values[i], tn_s("\"")));
+                    i = i + 1;
+                }
+                tn_issue(issues, path, tn_cat(tn_s("Expected "), tn_join(&quoted, tn_s(" | "))));
+            };
+        },
+        None => {}
+    }
+}
+
+fn tn_session_id(issues: &Vec<TnIssue>, input: &Json, path: Str, name: Str, required: bool) {
+    let value: Option<Str> = None;
+    if required {
+        value = tn_req_string(issues, input, path, name);
+    } else {
+        value = tn_opt_string(issues, input, path, name);
+    };
+    tn_starts_issue(issues, path, tn_s("ses"), &value);
+}
+
+fn tn_model_ref(issues: &Vec<TnIssue>, path: Str, value: &Option<Str>) {
+    match *value {
+        Some(v) => {
+            let valid: bool = false;
+            let slash: i64 = tn_index_byte(v, 47);
+            if slash >= 0 {
+                let provider: Str = tn_sub(v, 0, slash);
+                let rest: Str = tn_sub(v, slash + 1, tn_len(v) - slash - 1);
+                if !tn_eq(provider, str_empty()) && !tn_contains_byte(provider, 35) {
+                    let hash: i64 = tn_index_byte(rest, 35);
+                    if hash < 0 {
+                        valid = !tn_eq(rest, str_empty());
+                    } else {
+                        let id: Str = tn_sub(rest, 0, hash);
+                        let variant: Str = tn_sub(rest, hash + 1, tn_len(rest) - hash - 1);
+                        valid = !tn_eq(id, str_empty())
+                            && !tn_eq(variant, str_empty())
+                            && !tn_contains_byte(variant, 35);
+                    };
+                };
+            };
+            if !valid {
+                tn_issue(issues, path,
+                    tn_s("Expected a string matching the pattern ^[^/#]+/[^#]+(?:#[^#]+)?$"));
+            };
+        },
+        None => {}
+    }
+}
+
+fn tn_trigger_decode(issues: &Vec<TnIssue>, path: Str, value: &Json) {
+    if !tn_is_object(value) {
+        tn_issue(issues, path, tn_s("Expected an object"));
+        return;
+    };
+    let tn_match_19 = tn_string_field(value, tn_s("type"));
+    match tn_match_19 {
+        Some(t) => {
+            if tn_eq(t, tn_s("at")) {
+                tn_req_string(issues, value, tn_cat(path, tn_s(".at")), tn_s("at"));
+                tn_opt_string(issues, value, tn_cat(path, tn_s(".tz")), tn_s("tz"));
+            } else if tn_eq(t, tn_s("every")) {
+                tn_req_string(issues, value, tn_cat(path, tn_s(".every")), tn_s("every"));
+                tn_opt_string(issues, value, tn_cat(path, tn_s(".tz")), tn_s("tz"));
+            } else if tn_eq(t, tn_s("cron")) {
+                tn_req_string(issues, value, tn_cat(path, tn_s(".cron")), tn_s("cron"));
+                tn_opt_string(issues, value, tn_cat(path, tn_s(".tz")), tn_s("tz"));
+            } else if tn_eq(t, tn_s("event")) {
+                tn_req_non_empty(issues, value, tn_cat(path, tn_s(".server")), tn_s("server"));
+                tn_req_non_empty(issues, value, tn_cat(path, tn_s(".event")), tn_s("event"));
+                let tn_match_20 = tn_field(value, tn_s("args"));
+                match tn_match_20 {
+                    Some(args) => {
+                        if !tn_is_object(&args) {
+                            tn_issue(issues, tn_cat(path, tn_s(".args")), tn_s("Expected an object"));
+                        };
+                    },
+                    None => {}
+                }
+            } else {
+                tn_issue(issues, tn_cat(path, tn_s(".type")),
+                    tn_s("Expected \"at\" | \"every\" | \"cron\" | \"event\""));
+            };
+        },
+        None => {
+            tn_issue(issues, tn_cat(path, tn_s(".type")), tn_s("Missing key"));
+        }
+    }
+}
+
+fn tn_target_decode(issues: &Vec<TnIssue>, path: Str, value: &Json) {
+    if !tn_is_object(value) {
+        tn_issue(issues, path, tn_s("Expected an object"));
+        return;
+    };
+    let has_session: bool = tn_has_field(value, tn_s("session"));
+    let has_subagent: bool = tn_has_field(value, tn_s("subagent"));
+    let has_model: bool = tn_has_field(value, tn_s("model"));
+    if has_session && !has_subagent && !has_model {
+        tn_session_id(issues, value, tn_cat(path, tn_s(".session")), tn_s("session"), true);
+    } else if !has_session && has_subagent {
+        tn_req_string(issues, value, tn_cat(path, tn_s(".subagent")), tn_s("subagent"));
+        let model: Option<Str> = tn_opt_string(issues, value, tn_cat(path, tn_s(".model")), tn_s("model"));
+        tn_model_ref(issues, tn_cat(path, tn_s(".model")), &model);
+    } else {
+        tn_issue(issues, path, tn_s("Expected { session } or { subagent, model? }"));
+    };
+}
+
+fn tn_action_decode(issues: &Vec<TnIssue>, path: Str, value: &Json) {
+    if !tn_is_object(value) {
+        tn_issue(issues, path, tn_s("Expected an object"));
+        return;
+    };
+    let tn_match_21 = tn_string_field(value, tn_s("type"));
+    match tn_match_21 {
+        Some(t) => {
+            if tn_eq(t, tn_s("prompt")) {
+                tn_req_non_empty(issues, value, tn_cat(path, tn_s(".prompt")), tn_s("prompt"));
+                let tn_match_22 = tn_field(value, tn_s("to"));
+                match tn_match_22 {
+                    Some(to_) => { tn_target_decode(issues, tn_cat(path, tn_s(".to")), &to_); },
+                    None => {}
+                }
+            } else if tn_eq(t, tn_s("code")) {
+                tn_req_non_empty(issues, value, tn_cat(path, tn_s(".code")), tn_s("code"));
+            } else if tn_eq(t, tn_s("shell")) {
+                tn_req_non_empty(issues, value, tn_cat(path, tn_s(".command")), tn_s("command"));
+            } else {
+                tn_issue(issues, tn_cat(path, tn_s(".type")),
+                    tn_s("Expected \"prompt\" | \"code\" | \"shell\""));
+            };
+        },
+        None => {
+            tn_issue(issues, tn_cat(path, tn_s(".type")), tn_s("Missing key"));
+        }
+    }
+}
+
+fn tn_automation_id(issues: &Vec<TnIssue>, input: &Json) {
+    let value: Option<Str> = tn_req_string(issues, input, tn_s("id"), tn_s("id"));
+    tn_starts_issue(issues, tn_s("id"), tn_s("aut_"), &value);
+}
+
+fn tn_artifact_files_decode(issues: &Vec<TnIssue>, input: &Json) {
+    let tn_match_23 = tn_field(input, tn_s("files"));
+    match tn_match_23 {
+        Some(v) => {
+            match v {
+                Json::Obj(entries) => {
+                    let i: i64 = 0;
+                    while i < len(entries) {
+                        match entries[i].value {
+                            Json::Text(_) => {},
+                            _ => {
+                                tn_issue(issues, tn_cat(tn_s("files."), entries[i].key),
+                                    tn_s("Expected string"));
+                            }
+                        }
+                        i = i + 1;
+                    }
+                },
+                _ => { tn_issue(issues, tn_s("files"), tn_s("Expected an object")); }
+            }
+        },
+        None => {}
+    }
+}
+
+fn tn_str_vec2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(tn_s(a));
+    out.push(tn_s(b));
+    return out;
+}
+
+fn tn_decode(d: &TnDefinition, input: &Json) -> Vec<TnIssue> {
+    let issues: Vec<TnIssue> = Vec::new();
+    if !tn_is_object(input) {
+        tn_issue(&issues, tn_s("root"), tn_s("Expected an object"));
+    };
+    if len(issues) > 0 { return issues; };
+    let path: Str = tn_qualified_path(d);
+    if tn_eq(path, tn_s("opencode.session.rename")) {
+        tn_session_id(&issues, input, tn_s("sessionID"), tn_s("sessionID"), false);
+        let title: Option<Str> = tn_req_string(&issues, input, tn_s("title"), tn_s("title"));
+        tn_non_empty(&issues, tn_s("title"), &title);
+    } else if tn_eq(path, tn_s("opencode.session.move")) {
+        tn_session_id(&issues, input, tn_s("sessionID"), tn_s("sessionID"), false);
+        tn_req_non_empty(&issues, input, tn_s("directory"), tn_s("directory"));
+    } else if tn_eq(path, tn_s("opencode.worktree_create")) {
+        let tn_match_24 = tn_req_string(&issues, input, tn_s("name"), tn_s("name"));
+        match tn_match_24 {
+            Some(name) => {
+                if tn_eq(tn_trim(name), str_empty()) {
+                    tn_issue(&issues, tn_s("name"), tn_s("Expected a length of at least 1"));
+                };
+            },
+            None => {}
+        }
+    } else if tn_eq(path, tn_s("opencode.worktree_list"))
+        || tn_eq(path, tn_s("machine.list"))
+        || tn_eq(path, tn_s("automation.list")) {
+    } else if tn_eq(path, tn_s("opencode.worktree_remove")) {
+        tn_req_non_empty(&issues, input, tn_s("directory"), tn_s("directory"));
+        tn_opt_bool(&issues, input, tn_s("force"), tn_s("force"));
+    } else if tn_eq(path, tn_s("opencode.models")) {
+        tn_opt_string(&issues, input, tn_s("query"), tn_s("query"));
+        tn_opt_string(&issues, input, tn_s("provider"), tn_s("provider"));
+        let types: Vec<Str> = Vec::new();
+        types.push(tn_s("chat"));
+        types.push(tn_s("image"));
+        types.push(tn_s("video"));
+        types.push(tn_s("decision"));
+        tn_opt_enum(&issues, input, tn_s("type"), tn_s("type"), &types);
+        tn_opt_bool(&issues, input, tn_s("all"), tn_s("all"));
+        tn_opt_int(&issues, input, tn_s("limit"), tn_s("limit"), true, 1, true, 100);
+        tn_opt_int(&issues, input, tn_s("offset"), tn_s("offset"), true, 0, false, 0);
+    } else if tn_eq(path, tn_s("opencode.session.create")) {
+        tn_opt_non_empty(&issues, input, tn_s("title"), tn_s("title"));
+        tn_opt_non_empty(&issues, input, tn_s("directory"), tn_s("directory"));
+        tn_opt_non_empty(&issues, input, tn_s("agent"), tn_s("agent"));
+        tn_opt_non_empty(&issues, input, tn_s("model"), tn_s("model"));
+        tn_opt_non_empty(&issues, input, tn_s("prompt"), tn_s("prompt"));
+    } else if tn_eq(path, tn_s("opencode.session.prompt")) {
+        tn_session_id(&issues, input, tn_s("sessionID"), tn_s("sessionID"), true);
+        tn_req_non_empty(&issues, input, tn_s("text"), tn_s("text"));
+        tn_opt_bool(&issues, input, tn_s("queue"), tn_s("queue"));
+    } else if tn_eq(path, tn_s("opencode.session.search")) {
+        tn_opt_string(&issues, input, tn_s("query"), tn_s("query"));
+        let scopes: Vec<Str> = tn_str_vec2("project", "all");
+        tn_opt_enum(&issues, input, tn_s("scope"), tn_s("scope"), &scopes);
+        tn_session_id(&issues, input, tn_s("sessionID"), tn_s("sessionID"), false);
+        tn_opt_string(&issues, input, tn_s("directory"), tn_s("directory"));
+        tn_opt_bool(&issues, input, tn_s("subagents"), tn_s("subagents"));
+        tn_opt_int(&issues, input, tn_s("limit"), tn_s("limit"), false, 0, false, 0);
+        tn_opt_int(&issues, input, tn_s("offset"), tn_s("offset"), true, 0, false, 0);
+    } else if tn_eq(path, tn_s("opencode.session.read")) {
+        tn_session_id(&issues, input, tn_s("sessionID"), tn_s("sessionID"), true);
+        let message_id: Option<Str> = tn_opt_string(&issues, input, tn_s("messageID"), tn_s("messageID"));
+        tn_starts_issue(&issues, tn_s("messageID"), tn_s("msg_"), &message_id);
+        let dirs: Vec<Str> = Vec::new();
+        dirs.push(tn_s("around"));
+        dirs.push(tn_s("before"));
+        dirs.push(tn_s("after"));
+        tn_opt_enum(&issues, input, tn_s("direction"), tn_s("direction"), &dirs);
+        tn_opt_int(&issues, input, tn_s("limit"), tn_s("limit"), false, 0, false, 0);
+        tn_opt_bool(&issues, input, tn_s("full"), tn_s("full"));
+    } else if tn_eq(path, tn_s("opencode.session.interrupt")) {
+        tn_session_id(&issues, input, tn_s("sessionID"), tn_s("sessionID"), true);
+    } else if tn_eq(path, tn_s("opencode.artifact_create")) {
+        tn_req_string(&issues, input, tn_s("title"), tn_s("title"));
+        tn_artifact_files_decode(&issues, input);
+        tn_opt_string(&issues, input, tn_s("directory"), tn_s("directory"));
+        tn_opt_string(&issues, input, tn_s("entry"), tn_s("entry"));
+        tn_opt_string(&issues, input, tn_s("provider"), tn_s("provider"));
+        let vis: Vec<Str> = Vec::new();
+        vis.push(tn_s("local"));
+        vis.push(tn_s("private"));
+        vis.push(tn_s("public"));
+        tn_opt_enum(&issues, input, tn_s("visibility"), tn_s("visibility"), &vis);
+    } else if tn_eq(path, tn_s("opencode.artifact_read"))
+        || tn_eq(path, tn_s("opencode.artifact_delete")) {
+        let id: Option<Str> = tn_req_string(&issues, input, tn_s("id"), tn_s("id"));
+        tn_starts_issue(&issues, tn_s("id"), tn_s("art_"), &id);
+    } else if tn_eq(path, tn_s("opencode.artifact_update")) {
+        let id: Option<Str> = tn_req_string(&issues, input, tn_s("id"), tn_s("id"));
+        tn_starts_issue(&issues, tn_s("id"), tn_s("art_"), &id);
+        tn_opt_string(&issues, input, tn_s("title"), tn_s("title"));
+        tn_artifact_files_decode(&issues, input);
+        tn_opt_string(&issues, input, tn_s("directory"), tn_s("directory"));
+        tn_opt_string(&issues, input, tn_s("entry"), tn_s("entry"));
+    } else if tn_eq(path, tn_s("opencode.list_mcp_resources")) {
+        tn_opt_string(&issues, input, tn_s("server"), tn_s("server"));
+    } else if tn_eq(path, tn_s("opencode.read_mcp_resource")) {
+        tn_req_string(&issues, input, tn_s("server"), tn_s("server"));
+        tn_req_string(&issues, input, tn_s("uri"), tn_s("uri"));
+    } else if tn_eq(path, tn_s("opencode.list_mcp_events")) {
+        tn_req_string(&issues, input, tn_s("server"), tn_s("server"));
+    } else if tn_eq(path, tn_s("machine.copy")) || tn_eq(path, tn_s("machine.move")) {
+        tn_req_string(&issues, input, tn_s("from"), tn_s("from"));
+        tn_req_string(&issues, input, tn_s("to"), tn_s("to"));
+    } else if tn_eq(path, tn_s("machine.forward")) {
+        tn_forward_side_decode(&issues, input, tn_s("from"));
+        tn_forward_side_decode(&issues, input, tn_s("to"));
+    } else if tn_eq(path, tn_s("machine.unforward")) {
+        tn_req_string(&issues, input, tn_s("id"), tn_s("id"));
+    } else if tn_eq(path, tn_s("automation.create")) {
+        tn_req_non_empty(&issues, input, tn_s("name"), tn_s("name"));
+        let tn_match_25 = tn_field(input, tn_s("trigger"));
+        match tn_match_25 {
+            Some(v) => { tn_trigger_decode(&issues, tn_s("trigger"), &v); },
+            None => { tn_issue(&issues, tn_s("trigger"), tn_s("Missing key")); }
+        }
+        let tn_match_26 = tn_field(input, tn_s("action"));
+        match tn_match_26 {
+            Some(v) => { tn_action_decode(&issues, tn_s("action"), &v); },
+            None => { tn_issue(&issues, tn_s("action"), tn_s("Missing key")); }
+        }
+        tn_opt_string(&issues, input, tn_s("expires"), tn_s("expires"));
+        tn_opt_string(&issues, input, tn_s("timeout"), tn_s("timeout"));
+    } else if tn_eq(path, tn_s("automation.update")) {
+        tn_automation_id(&issues, input);
+        tn_opt_non_empty(&issues, input, tn_s("name"), tn_s("name"));
+        let tn_match_27 = tn_field(input, tn_s("trigger"));
+        match tn_match_27 {
+            Some(v) => { tn_trigger_decode(&issues, tn_s("trigger"), &v); },
+            None => {}
+        }
+        let tn_match_28 = tn_field(input, tn_s("action"));
+        match tn_match_28 {
+            Some(v) => { tn_action_decode(&issues, tn_s("action"), &v); },
+            None => {}
+        }
+        tn_string_or_false(&issues, input, tn_s("expires"));
+        tn_string_or_false(&issues, input, tn_s("timeout"));
+    } else if tn_eq(path, tn_s("automation.pause"))
+        || tn_eq(path, tn_s("automation.resume"))
+        || tn_eq(path, tn_s("automation.delete")) {
+        tn_automation_id(&issues, input);
+    };
+    return issues;
+}
+
+fn tn_string_or_false(issues: &Vec<TnIssue>, input: &Json, name: Str) {
+    let tn_match_29 = tn_field(input, name);
+    match tn_match_29 {
+        Some(v) => {
+            match v {
+                Json::Text(_) => {},
+                Json::Bool(b) => {
+                    if b { tn_issue(issues, name, tn_s("Expected string | false")); };
+                },
+                _ => { tn_issue(issues, name, tn_s("Expected string | false")); }
+            }
+        },
+        None => {}
+    }
+}
+
+fn tn_forward_side_decode(issues: &Vec<TnIssue>, input: &Json, side: Str) {
+    let tn_match_30 = tn_field(input, side);
+    match tn_match_30 {
+        None => { tn_issue(issues, side, tn_s("Missing key")); },
+        Some(endpoint) => {
+            if !tn_is_object(&endpoint) {
+                tn_issue(issues, side, tn_s("Expected an object"));
+                return;
+            };
+            let tn_match_31 = tn_req_string(issues, &endpoint, tn_cat(side, tn_s(".machine")), tn_s("machine"));
+            match tn_match_31 {
+                Some(name) => {
+                    if !tn_machine_name_ok(name) {
+                        tn_issue(issues, tn_cat(side, tn_s(".machine")),
+                            tn_s("Expected a string matching the pattern ^[a-z][a-z0-9-]{1,62}$"));
+                    } else if tn_eq(name, tn_s("local")) {
+                        tn_issue(issues, tn_cat(side, tn_s(".machine")),
+                            tn_s("Expected a name other than local"));
+                    };
+                },
+                None => {}
+            }
+            let tn_match_32 = tn_field(&endpoint, tn_s("port"));
+            match tn_match_32 {
+                None => { tn_issue(issues, tn_cat(side, tn_s(".port")), tn_s("Missing key")); },
+                Some(_) => {
+                    tn_opt_int(issues, &endpoint, tn_cat(side, tn_s(".port")), tn_s("port"),
+                        true, 1, true, 65535);
+                }
+            }
+        }
+    }
+}
+
+// ---------- validate / unavailable / models output ----------
+
+fn tn_validate(session_id: Str, d: &TnDefinition, input: &Json) -> Result<bool, Str> {
+    let path: Str = tn_qualified_path(d);
+    if tn_eq(path, tn_s("opencode.session.rename")) {
+        let tn_match_33 = tn_rename_title(input);
+        match tn_match_33 {
+            Ok(_) => { return Ok(true); },
+            Err(e) => { return Err(e); }
+        }
+    };
+    if tn_eq(path, tn_s("opencode.artifact_create"))
+        || tn_eq(path, tn_s("opencode.artifact_update")) {
+        let source: TnArtifactSource = tn_artifact_source(input);
+        if source.kind == 2 { return Err(source.error); };
+        return Ok(true);
+    };
+    if tn_eq(path, tn_s("machine.copy")) || tn_eq(path, tn_s("machine.move")) {
+        let from: Option<Str> = tn_string_field(input, tn_s("from"));
+        let to_: Option<Str> = tn_string_field(input, tn_s("to"));
+        match from {
+            Some(from_path) => {
+                match to_ {
+                    Some(to_path) => { return tn_transfer_check(from_path, to_path); },
+                    None => { return Ok(true); }
+                }
+            },
+            None => { return Ok(true); }
+        }
+    };
+    if tn_eq(path, tn_s("opencode.session.interrupt")) {
+        let tn_match_34 = tn_string_field(input, tn_s("sessionID"));
+        match tn_match_34 {
+            Some(target) => {
+                if tn_eq(target, session_id) {
+                    return Err(tn_interrupt_self_error());
+                };
+                return Ok(true);
+            },
+            None => { return Ok(true); }
+        }
+    };
+    return Ok(true);
+}
+
+fn tn_unavailable(d: &TnDefinition) -> Str {
+    return tn_cat3(tn_s("Unable to run "), tn_qualified_path(d),
+        tn_s(": no host service is available in this session."));
+}
+
+fn tn_model_lookup(entries: &Vec<TnModelFull>, entry: &TnModelEntry,
+                   variants: &Vec<Str>, cost: &Vec<Json>, status: &Vec<Str>) {
+    let k: i64 = 0;
+    let found: bool = false;
+    while k < len(entries) && !found {
+        if tn_eq(entries[k].entry.provider_id, entry.provider_id)
+            && tn_eq(entries[k].entry.id, entry.id) {
+            let j: i64 = 0;
+            while j < len(entries[k].variants) {
+                variants.push(entries[k].variants[j]);
+                j = j + 1;
+            }
+            cost.push(tn_json_clone(&entries[k].cost));
+            status.push(entries[k].status);
+            found = true;
+        };
+        k = k + 1;
+    }
+    if !found {
+        cost.push(Json::Null);
+        status.push(str_empty());
+    };
+}
+
+fn tn_push_field(fields: &Vec<JsonField>, key: Str, value: Json) {
+    fields.push(JsonField { key: key, value: value });
+}
+
+fn tn_variants_json(variants: &Vec<Str>) -> Json {
+    let variant_json: Vec<Json> = Vec::new();
+    let k: i64 = 0;
+    while k < len(variants) {
+        variant_json.push(Json::Text(variants[k]));
+        k = k + 1;
+    }
+    return Json::Arr(variant_json);
+}
+
+fn tn_model_json(entries: &Vec<TnModelFull>, entry: &TnModelEntry) -> Json {
+    let variants: Vec<Str> = Vec::new();
+    let cost: Vec<Json> = Vec::new();
+    let status: Vec<Str> = Vec::new();
+    tn_model_lookup(entries, entry, &variants, &cost, &status);
+    let fields: Vec<JsonField> = Vec::new();
+    tn_push_field(&fields, tn_s("id"),
+        Json::Text(tn_cat3(entry.provider_id, tn_s("/"), entry.id)));
+    tn_push_field(&fields, tn_s("name"), Json::Text(entry.name));
+    tn_push_field(&fields, tn_s("released"), Json::Int(entry.released));
+    tn_push_field(&fields, tn_s("variants"), tn_variants_json(&variants));
+    tn_push_field(&fields, tn_s("cost"), tn_json_clone(&cost[0]));
+    tn_push_field(&fields, tn_s("status"), Json::Text(status[0]));
+    return Json::Obj(fields);
+}
+
+fn tn_provider_json(entries: &Vec<TnModelFull>, page: &Vec<TnModelEntry>,
+                    provider_id: Str) -> Json {
+    let models: Vec<Json> = Vec::new();
+    let provider_name: Str = provider_id;
+    let named: bool = false;
+    let j: i64 = 0;
+    while j < len(page) {
+        if tn_eq(page[j].provider_id, provider_id) {
+            if !named {
+                provider_name = page[j].provider_name;
+                named = true;
+            };
+            let entry: TnModelEntry = tn_model_clone(&page[j]);
+            models.push(tn_model_json(entries, &entry));
+        };
+        j = j + 1;
+    }
+    let pfields: Vec<JsonField> = Vec::new();
+    tn_push_field(&pfields, tn_s("id"), Json::Text(provider_id));
+    tn_push_field(&pfields, tn_s("name"), Json::Text(provider_name));
+    tn_push_field(&pfields, tn_s("models"), Json::Arr(models));
+    return Json::Obj(pfields);
+}
+
+fn tn_models_output_json(has_own: bool, own: Str, has_query: bool, query: Str,
+                         has_provider: bool, provider: Str, all: bool,
+                         limit: i64, offset: i64,
+                         entries: &Vec<TnModelFull>) -> Json {
+    let plain: Vec<TnModelEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        plain.push(tn_model_clone(&entries[i].entry));
+        i = i + 1;
+    }
+    let result: TnModelsPage = tn_models_search(has_own, own, has_query, query,
+        has_provider, provider, all, limit, offset, &plain);
+    let provider_ids: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(result.page) {
+        if !tn_strs_contains(&provider_ids, result.page[i].provider_id) {
+            provider_ids.push(result.page[i].provider_id);
+        };
+        i = i + 1;
+    }
+    let providers: Vec<Json> = Vec::new();
+    i = 0;
+    while i < len(provider_ids) {
+        providers.push(tn_provider_json(entries, &result.page, provider_ids[i]));
+        i = i + 1;
+    }
+    let next_json: Json = Json::Null;
+    if result.has_next { next_json = Json::Int(result.next); };
+    let fields: Vec<JsonField> = Vec::new();
+    tn_push_field(&fields, tn_s("providers"), Json::Arr(providers));
+    tn_push_field(&fields, tn_s("total"), Json::Int(result.total));
+    tn_push_field(&fields, tn_s("next"), next_json);
+    return Json::Obj(fields);
+}
