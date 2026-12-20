@@ -3,7 +3,7 @@
 # with stubbed Which_util/Global_paths and a fake ffmpeg implementing
 # the shared candidate rules, so run_ffmpeg's pipe/select path runs
 # for real) vs SLA port, whole route. Host facts on the SLA side are
-# injected per case (TODO(G87)).
+# injected per case (TODO(G175)).
 set -u
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
 CRATE="$REPO_ROOT/sla/crates/image_resize"

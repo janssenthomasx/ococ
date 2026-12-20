@@ -2482,3 +2482,90 @@ Failure 消息逐字。语义差异：原版 failwith 中途丢弃已产出部�
 堆栈展开顺序由宿主决定；SLA 侧在同一检查点返回，差分口径只覆盖
 消息文本与成功/失败判定。宿主异常面统一后（同 G169 形态）复核。
 TODO 引用：PwToolsOut/PwJsonOut 注释。
+## G173 - Codemode surface mirrored locally in codemode_schema (batch W)
+
+lib/codemode_schema.ml uses Codemode.json_compact,
+Codemode.trim and Codemode.tool_expression from
+lib/codemode.ml, which is not ported yet (its dependency
+cone includes Bun/Instructions/Tui_util). The three
+functions are mirrored exactly in the codemode_schema
+crate (cs_json_compact / cs_trim / cs_tool_expression,
+including String.escaped and Printf "%g" via exact
+bignum rounding). When codemode is ported, replace the
+mirrors with the real surface. The oracle likewise
+compiles a verbatim extract of the three functions.
+
+## G174 - tool_grep host faces injected (batch W)
+
+lib/tool_grep.ml delegates ripgrep discovery and execution
+to Tool_glob.find_rg / Tool_glob.run_rg (fork/pipe/select,
+30 s deadline, item cap), filesystem kind checks to
+Tool_glob.path_type, home resolution to Global_paths, and
+permission authorization to the caller's authorize callback.
+Following tool_glob's TgHost model (G79), the port injects
+these as TgrHost facts: rg presence, the run outcome
+(exit code, capped stderr, raw stdout lines, timed_out),
+the stat kind of the resolved search root, the external
+directory resolution, and a deny-index authorize script.
+The differential oracle runs the real run_rg against a
+fake rg script and real fixture stats, so the injected
+facts are the observed ones. When the host layer is
+ported, wire TgrHost to it. The local JSON reader mirrors
+tool_grep's own parse_json (including its surrogate-pair
+trailing-hex-digit quirk and int_of_string hex rules), and
+Number-to-int conversion mirrors float_of_string +
+int_of_float exactly (bignum rounding, 63-bit wraparound).
+
+## G175 - image_resize ffmpeg engine injected (batch W)
+
+lib/image_resize.ml runs ffmpeg as a subprocess
+(run_ffmpeg pipe/select pump, 120 s kill) for decodability
+probes, RGBA decode, and PNG/JPEG encodes, and resolves
+the binary via OPENCODE_FFMPEG_PATH / Which_util.which.
+The port models the engine as IrHost facts: binary
+presence, probe outcome, decode output pixels, and
+per-encode candidate outcomes keyed by (mime, quality,
+target dims) with a default length. The port still builds
+the exact ffmpeg argv for every call (Lanczos scale
+filter, Photon quality -> mjpeg qscale mapping, the
+scale-omission rule when target equals source dims) and
+records it in the result trace; the differential oracle
+runs the real run_ffmpeg against a fake ffmpeg script
+implementing the same candidate rules, so argv, exit-code
+handling, and decision logic are all differentially
+checked. Wire IrHost to a real subprocess face when the
+host layer is ported.
+
+## G176 - tui_theme oklch transcendentals via series (batch W)
+
+lib/tui_theme.ml computes oklch hue/chroma with libm
+pow/sqrt/atan2/cbrt (via ** and Float functions). The SLA
+subset has f64 arithmetic but no transcendentals, so the
+port implements them with f64-only methods: ln via
+atanh series after exponent reduction, exp via Taylor
+after ln2 reduction, x^2.4 as exp(2.4 ln x), sqrt/cbrt
+via bit-seeded Newton iteration, atan via double
+half-angle reduction plus Taylor, atan2 by quadrant.
+Accuracy is a few ulp; the differential checks hue/chroma
+at %.6f (exact bignum decimal rounding) across primaries,
+theme colors, grays (chroma-only where hue is unstable),
+and out-of-range channels, plus the discrete
+terminal_hue/palette/OSC outcomes that consume them.
+invalid_arg (of_hex) and Not_found (hue_get) are modelled
+as result structs carrying the exact messages.
+
+## G177 - stream terminal predicate as kind enum (batch W)
+
+lib/stream.ml takes the terminal stop predicate as an
+optional (string -> bool) closure. SLA has no first-class
+closures in the ported subset, so the port models the
+option as a kind enum naming the predicates the original
+file itself defines: default (None: done + responses +
+cohere + google sniffing), never, done, responses,
+cohere, google_interactions. Protocol modules that pass
+one of these named predicates map 1:1; a genuinely custom
+closure would need a new kind. Framing_error is modelled
+as a result field carrying the exact message, and the
+parser buffer is a packed Str (the native Vec<u8> slot
+size makes a 64MiB Vec buffer exhaust the arena; Str
+storage keeps the 64MiB line/event caps reachable).

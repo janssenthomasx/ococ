@@ -12,7 +12,7 @@
 // external-directory resolution as TgExternal, the
 // authorize callback as deny_at (List.for_all
 // short-circuits; the trace records each request checked).
-// HOME comes in as Option<Str> (G26). TODO(G86): wire
+// HOME comes in as Option<Str> (G26). TODO(G174): wire
 // TgrHost to the real host layer once it is ported.
 //
 // The local JSON reader mirrors the original's recursive

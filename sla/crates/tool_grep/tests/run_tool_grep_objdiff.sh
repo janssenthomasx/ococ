@@ -2,7 +2,7 @@
 # tool_grep native differential: oracle (real lib/tool_grep.ml +
 # lib/tool_glob.ml with stubbed host modules + fake rg, so run_rg's
 # fork/pipe/select path runs for real) vs SLA port, whole route.
-# Host facts on the SLA side are injected per case (TODO(G86)).
+# Host facts on the SLA side are injected per case (TODO(G174)).
 set -u
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
 CRATE="$REPO_ROOT/sla/crates/tool_grep"

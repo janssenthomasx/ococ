@@ -3,7 +3,7 @@
 // Port of lib/stream.ml. Framing_error is modelled as a result
 // field; the (string -> bool) terminal option is modelled as a
 // kind enum naming the protocol predicates defined in the
-// original file (TODO(G89)).
+// original file (TODO(G177)).
 
 @import "../../message/src/message.sla";
 

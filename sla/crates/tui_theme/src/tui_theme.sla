@@ -6,7 +6,7 @@
 // result struct carrying the exact exception message.
 // The oklch conversion (pow/sqrt/atan2 in the original)
 // is implemented with f64 series/Newton methods accurate
-// to a few ulp (TODO(G88)); palette outcomes are discrete
+// to a few ulp (TODO(G176)); palette outcomes are discrete
 // and differentially checked.
 @import "../../str_util/src/str_util.sla"
 @import "../../float_bits_util/src/float_bits_util.sla"

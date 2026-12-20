@@ -4,7 +4,7 @@
 // ladder, encoder order, error shapes).
 //
 // The ffmpeg engine subprocess is modelled as injected
-// host facts (TODO(G87)): ffmpeg presence (env override /
+// host facts (TODO(G175)): ffmpeg presence (env override /
 // which resolution), decodability probe outcome, RGBA
 // decode output, and per-encode candidate outcomes keyed
 // by (mime, quality, target dims). The port still builds
