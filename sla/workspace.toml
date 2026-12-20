@@ -204,4 +204,5 @@ members = [
     "catalog_fetch",
     "ai_media_jobs",
     "tui_feature",
+    "tool_read",
 ]

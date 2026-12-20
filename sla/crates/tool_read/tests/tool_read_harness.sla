@@ -1,0 +1,1583 @@
+// Differential harness for tool_read: mirrors
+// tests/oracle_tool_read.ml case-for-case over an injected
+// virtual filesystem (TODO(G250), TODO(G251)).
+@import "../src/tool_read.sla"
+
+fn h_fix() -> Str {
+    return tr_s("/home/hatch/workspace/goals/goal/hidden_files/ococ-port-ad2-evidence/tool_read/fix");
+}
+fn h_proj() -> Str { return str_cat(h_fix(), tr_s("/proj")); }
+fn h_p(rel: string) -> Str { return str_cat(str_cat(h_proj(), tr_s("/")), tr_s(rel)); }
+fn h_f(rel: string) -> Str { return str_cat(str_cat(h_fix(), tr_s("/")), tr_s(rel)); }
+
+fn h_hex2(n: i64) -> Str {
+    let digits: Str = tr_s("0123456789abcdef");
+    let out: Str = tr_sub(digits, n / 16, 1);
+    out = str_cat(out, tr_sub(digits, n % 16, 1));
+    return out;
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < tr_len(s) {
+        let n: i64 = tr_byte(s, i);
+        if n >= 32 && n <= 126 && n != 92 && n != 124 {
+            out = str_cat(out, tr_sub(s, i, 1));
+        } else {
+            out = str_cat(out, tr_s("\\x"));
+            out = str_cat(out, h_hex2(n));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_sum(s: Str) -> i64 {
+    let h: i64 = 0;
+    let i: i64 = 0;
+    while i < tr_len(s) {
+        h = (h * 31 + tr_byte(s, i)) % 1000000007;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn h_show_str(s: Str) -> Str {
+    let n: i64 = tr_len(s);
+    if n <= 3000 { return h_esc(s); };
+    let out: Str = str_cat(tr_s("L"), tr_i64(n));
+    out = str_cat(out, str_cat(tr_s(" S"), tr_i64(h_sum(s))));
+    out = str_cat(out, str_cat(tr_s(" H"), h_esc(tr_sub(s, 0, 100))));
+    out = str_cat(out, str_cat(tr_s(" T"), h_esc(tr_sub(s, n - 100, 100))));
+    return out;
+}
+
+fn h_show_opt(has: bool, v: i64) -> Str {
+    if has { return tr_i64(v); };
+    return tr_s("-");
+}
+
+fn h_show_strs(entries: Vec<Str>) -> Str {
+    let n: i64 = len(entries);
+    let joined: Str = tr_join_strs(&entries, tr_s("\n"));
+    let out: Str = str_cat(str_cat(tr_s("n="), tr_i64(n)), str_cat(tr_s(" S"), tr_i64(h_sum(joined))));
+    out = str_cat(out, tr_s(" ["));
+    let i: i64 = 0;
+    while i < n && i < 6 {
+        if i > 0 { out = str_cat(out, tr_s(",")); };
+        out = str_cat(out, h_esc(entries[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, tr_s("]"));
+    if n > 8 {
+        out = str_cat(out, tr_s(" ... ["));
+        out = str_cat(out, h_esc(entries[n - 2]));
+        out = str_cat(out, tr_s(","));
+        out = str_cat(out, h_esc(entries[n - 1]));
+        out = str_cat(out, tr_s("]"));
+    };
+    return out;
+}
+
+fn h_show_output(o: TrOutput) -> Str {
+    if o.kind == 0 {
+        let ov: Str = tr_s("-");
+        if o.t_has_oversized {
+            ov = str_cat(str_cat(str_cat(tr_i64(o.t_ov_line), tr_s(",")),
+                tr_i64(o.t_ov_bytes)), str_cat(tr_s(","), h_show_str(o.t_ov_excerpt)));
+        };
+        let out: Str = str_cat(str_cat(tr_s("TEXT off="), tr_i64(o.t_offset)),
+            str_cat(tr_s(" next="), h_show_opt(o.t_has_next, o.t_next)));
+        out = str_cat(out, str_cat(tr_s(" lc="), tr_i64(o.t_line_count)));
+        out = str_cat(out, str_cat(tr_s(" ov="), ov));
+        out = str_cat(out, str_cat(tr_s(" c="), h_show_str(o.t_content)));
+        return out;
+    };
+    if o.kind == 1 {
+        let out: Str = str_cat(tr_s("DIR next="), h_show_opt(o.d_has_next, o.d_next));
+        out = str_cat(out, str_cat(tr_s(" e="), h_show_strs(o.d_entries)));
+        return out;
+    };
+    let out: Str = str_cat(tr_s("MEDIA mime="), h_esc(o.m_mime));
+    out = str_cat(out, str_cat(tr_s(" name="), h_esc(o.m_name)));
+    out = str_cat(out, str_cat(tr_s(" uri="), h_esc(o.m_uri)));
+    out = str_cat(out, str_cat(tr_s(" b=L"), tr_i64(tr_len(o.m_bytes))));
+    out = str_cat(out, str_cat(tr_s(" S"), tr_i64(h_sum(o.m_bytes))));
+    return out;
+}
+
+fn h_show_out_result(r: TrOutResult) -> Str {
+    if r.ok { return str_cat(tr_s("OK "), h_show_output(r.output)); };
+    return str_cat(tr_s("ERR "), h_show_str(r.err));
+}
+
+fn h_line(s: Str) { str_println(s); }
+
+fn h_bool(b: bool) -> Str {
+    if b { return tr_s("1"); };
+    return tr_s("0");
+}
+
+// ---------- content builders ----------
+
+fn h_repeat(unit: Str, count: i64) -> Str {
+    let block: Str = unit;
+    while tr_len(block) < count {
+        block = str_cat(block, block);
+    }
+    return tr_sub(block, 0, count);
+}
+
+fn h_push_bytes(v: Vec<u8>, s: Str) -> Vec<u8> {
+    let i: i64 = 0;
+    while i < tr_len(s) {
+        v.push(tr_byte(s, i) as u8);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn h_many_content() -> Str {
+    let v: Vec<u8> = Vec::new();
+    let pre: Str = tr_s("line ");
+    let i: i64 = 1;
+    while i <= 2500 {
+        let a: i64 = 0;
+        while a < tr_len(pre) {
+            v.push(tr_byte(pre, a) as u8);
+            a = a + 1;
+        }
+        let digits: Str = tr_i64(i);
+        let b: i64 = 0;
+        while b < tr_len(digits) {
+            v.push(tr_byte(digits, b) as u8);
+            b = b + 1;
+        }
+        v.push(10 as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn h_binarylate() -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 1;
+    while i <= 7 {
+        v = h_push_bytes(v, tr_s("L"));
+        v = h_push_bytes(v, tr_i64(i));
+        v = h_push_bytes(v, tr_s("\n"));
+        i = i + 1;
+    }
+    v = h_push_bytes(v, mime_unhex("4c3800780a4c390a4c31300a"));
+    return str_from_vec(v);
+}
+
+fn h_badutf() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v = h_push_bytes(v, mime_unhex("61fffe20620a"));
+    v = h_push_bytes(v, mime_unhex("c3280a"));
+    v = h_push_bytes(v, mime_unhex("e080800a"));
+    v = h_push_bytes(v, mime_unhex("eda0800a"));
+    v = h_push_bytes(v, mime_unhex("f49080800a"));
+    v = h_push_bytes(v, mime_unhex("c2410a"));
+    v = h_push_bytes(v, mime_unhex("f09f9880206f6b0a"));
+    v = h_push_bytes(v, mime_unhex("e2820a"));
+    v = h_push_bytes(v, mime_unhex("656e64c3"));
+    return str_from_vec(v);
+}
+
+fn h_png() -> Str { return mime_unhex("89504e470d0a1a0a504e4744415441"); }
+
+// ---------- host builder ----------
+
+fn h_strs_push(v: Vec<Str>, s: string) -> Vec<Str> {
+    v.push(tr_s(s));
+    return v;
+}
+
+fn h_add_node(host: &TrHost, node: TrNode) {
+    host.nodes.push(node);
+}
+
+fn h_add_dir(host: &TrHost, path: Str) {
+    h_add_node(host, TrNode {
+        path: path, kind: 2, target: str_empty(), content: str_empty(),
+        size: 0, entries: Vec::new(),
+    });
+}
+
+fn h_add_file(host: &TrHost, path: Str, content: Str) {
+    h_add_node(host, TrNode {
+        path: path, kind: 1, target: str_empty(), content: content,
+        size: tr_len(content), entries: Vec::new(),
+    });
+}
+
+fn h_add_file_sized(host: &TrHost, path: Str, content: Str, size: i64) {
+    h_add_node(host, TrNode {
+        path: path, kind: 1, target: str_empty(), content: content,
+        size: size, entries: Vec::new(),
+    });
+}
+
+fn h_add_link(host: &TrHost, path: Str, target: Str) {
+    h_add_node(host, TrNode {
+        path: path, kind: 3, target: target, content: str_empty(),
+        size: 0, entries: Vec::new(),
+    });
+}
+
+fn h_add_other(host: &TrHost, path: Str) {
+    h_add_node(host, TrNode {
+        path: path, kind: 4, target: str_empty(), content: str_empty(),
+        size: 0, entries: Vec::new(),
+    });
+}
+
+fn h_pad4(n: i64) -> Str {
+    let out: Str = tr_s("f");
+    if n < 1000 { out = str_cat(out, tr_s("0")); };
+    if n < 100 { out = str_cat(out, tr_s("0")); };
+    if n < 10 { out = str_cat(out, tr_s("0")); };
+    out = str_cat(out, tr_i64(n));
+    out = str_cat(out, tr_s(".txt"));
+    return out;
+}
+
+// Builders chain into each other (each returns the next
+// builder's result) so no single function absorbs all node
+// constructions (fn-size guard). Directory entries are
+// derived from the node table at the end (readdir order is
+// unobservable: every consumer sorts or is order-insensitive).
+fn h_build_host() -> TrHost {
+    let host: TrHost = TrHost {
+        has_home: true,
+        home: h_f("home"),
+        nodes: Vec::new(),
+        skills: Vec::new(),
+        deny: Vec::new(),
+        allow_read: Vec::new(),
+        discover_mode: 1,
+        facts: FaFsFacts { entries: Vec::new() },
+    };
+    h_build_ancestors(&host);
+    return host;
+}
+
+fn h_build_ancestors(host: &TrHost) {
+    let chain: Vec<Str> = Vec::new();
+    chain = h_strs_push(chain, "/");
+    chain = h_strs_push(chain, "/home");
+    chain = h_strs_push(chain, "/home/hatch");
+    chain = h_strs_push(chain, "/home/hatch/workspace");
+    chain = h_strs_push(chain, "/home/hatch/workspace/goals");
+    chain = h_strs_push(chain, "/home/hatch/workspace/goals/goal");
+    chain = h_strs_push(chain, "/home/hatch/workspace/goals/goal/hidden_files");
+    chain = h_strs_push(chain, "/home/hatch/workspace/goals/goal/hidden_files/ococ-port-ad2-evidence");
+    chain = h_strs_push(chain, "/home/hatch/workspace/goals/goal/hidden_files/ococ-port-ad2-evidence/tool_read");
+    let i: i64 = 0;
+    while i < len(chain) {
+        h_add_dir(host, chain[i]);
+        i = i + 1;
+    }
+    h_add_dir(host, h_fix());
+    h_add_dir(host, h_proj());
+    h_add_dir(host, h_p(".git"));
+    h_build_proj_text(host);
+}
+
+fn h_build_proj_text(host: &TrHost) {
+    h_add_file(host, h_p("hello.txt"), tr_s("hello\nworld\n"));
+    h_add_file(host, h_p("empty.txt"), str_empty());
+    h_add_file(host, h_p("nonl.txt"), tr_s("abc"));
+    h_add_file(host, h_p("crlf.txt"), mime_unhex("610d0a620d0a630d"));
+    h_add_file(host, h_p("blank.txt"), tr_s("\n\n\n"));
+    h_build_proj_text2(host);
+}
+
+fn h_build_proj_text2(host: &TrHost) {
+    h_add_file(host, h_p("many.txt"), h_many_content());
+    h_add_file(host, h_p("bigline.txt"),
+        str_cat(str_cat(tr_s("first\n"), h_repeat(tr_s("x"), 60000)), tr_s("\nthird\n")));
+    h_add_file(host, h_p("hugefirst.txt"),
+        str_cat(h_repeat(tr_s("y"), 60000), tr_s("\ntail\n")));
+    h_add_file(host, h_p("exact50k.txt"),
+        str_cat(h_repeat(tr_s("z"), 51200), tr_s("\nnext\n")));
+    h_build_proj_text3(host);
+}
+
+fn h_build_proj_text3(host: &TrHost) {
+    h_add_file(host, h_p("over50k.txt"),
+        str_cat(h_repeat(tr_s("w"), 51201), tr_s("\n")));
+    h_add_file(host, h_p("binary.txt"), mime_unhex("61620063640a"));
+    h_add_file(host, h_p("binarylate.txt"), h_binarylate());
+    h_add_file(host, h_p("bom.txt"), mime_unhex("efbbbf746578740a"));
+    h_add_file(host, h_p("badutf.txt"), h_badutf());
+    h_build_proj_text4(host);
+}
+
+fn h_build_proj_text4(host: &TrHost) {
+    h_add_file(host, str_cat(str_cat(h_proj(), tr_s("/")), mime_unhex("636166c3a92e747874")), tr_s("cafe nfc\n"));
+    h_add_file(host, str_cat(str_cat(h_proj(), tr_s("/")), mime_unhex("61c2a0622e747874")), tr_s("nbsp name\n"));
+    h_add_file(host, str_cat(str_cat(h_proj(), tr_s("/")), mime_unhex("6974e28099732e747874")), tr_s("curly\n"));
+    h_add_file(host, h_p("Readme.md"), tr_s("readme\n"));
+    h_build_proj_text5(host);
+}
+
+fn h_build_proj_text5(host: &TrHost) {
+    h_add_file(host, h_p("readme.txt"), tr_s("readme txt\n"));
+    h_add_file(host, h_p("notes.txt"), tr_s("notes\n"));
+    h_add_file(host, h_p("config.json"), tr_s("{}\n"));
+    h_build_proj_dirs(host);
+}
+
+fn h_build_proj_dirs(host: &TrHost) {
+    h_add_dir(host, h_p("note"));
+    h_add_file(host, h_p("note/inner.txt"), tr_s("inner\n"));
+    h_add_dir(host, h_p("sub"));
+    h_add_file(host, h_p("sub/deep.txt"), tr_s("deep\n"));
+    h_build_proj_dirs2(host);
+}
+
+fn h_build_proj_dirs2(host: &TrHost) {
+    h_add_dir(host, h_p("sub/inner"));
+    h_add_file(host, h_p("sub/inner/more.txt"), tr_s("more\n"));
+    h_add_file(host, h_p("sub/ghost.txt"), tr_s("ghost in sub\n"));
+    h_build_manydir(host);
+}
+
+fn h_build_manydir(host: &TrHost) {
+    h_add_dir(host, h_p("manydir"));
+    let mj: i64 = 0;
+    while mj <= 2099 {
+        h_add_file(host, str_cat(str_cat(h_p("manydir"), tr_s("/")), h_pad4(mj)), tr_s("x\n"));
+        mj = mj + 1;
+    }
+    h_add_dir(host, h_p("manydir/d1"));
+    h_add_dir(host, h_p("manydir/d2"));
+    h_build_media(host);
+}
+
+fn h_build_media(host: &TrHost) {
+    h_add_dir(host, h_p("media"));
+    h_add_file(host, h_p("media/png.png"), h_png());
+    h_add_file(host, h_p("media/jpg.jpg"), mime_unhex("ffd8ffe04a504547"));
+    h_add_file(host, h_p("media/gif.gif"), tr_s("GIF89aGIF"));
+    h_build_media1b(host);
+}
+
+fn h_build_media1b(host: &TrHost) {
+    h_add_file(host, h_p("media/webp.webp"), mime_unhex("52494646240000005745425056503820"));
+    h_add_file(host, h_p("media/doc.pdf"), tr_s("%PDF-1.4\nbody"));
+    h_add_file(host, h_p("media/song.mp3"), mime_unhex("494433030000000000004d5033"));
+    h_build_media2(host);
+}
+
+fn h_build_media2(host: &TrHost) {
+    h_add_file(host, h_p("media/movie.mp4"), mime_unhex("000000186674797069736f6d0000000069736f6d69736f32"));
+    h_add_file(host, h_p("media/wav.wav"), mime_unhex("524946462400000057415645666d7420"));
+    h_add_file(host, h_p("media/webm.webm"), mime_unhex("1a45dfa300000000"));
+    h_add_file(host, h_p("media/bmp.bmp"), mime_unhex("424d360000000000000036000000280000006a756e6b"));
+    h_add_file(host, h_p("media/fake.png"), tr_s("not a png\n"));
+    h_add_file(host, h_p("media/avif.avif"), mime_unhex("0000001866747970617669660000000061766966"));
+    h_build_media3(host);
+}
+
+fn h_build_media3(host: &TrHost) {
+    h_add_file(host, h_p("media/latepdf.pdf"), mime_unhex("6a756e6b0a255044462d312e340a258080808072657374"));
+    h_add_file_sized(host, h_p("media/bigmedia.png"),
+        str_cat(mime_unhex("89504e470d0a1a0a"), h_repeat(tr_s("A"), 65528)), 20971521);
+    h_add_file(host, h_p("media/exactmedia.png"),
+        str_cat(mime_unhex("89504e470d0a1a0a"), h_repeat(tr_s("A"), 20971520 - 8)));
+    h_build_media4(host);
+}
+
+fn h_build_media4(host: &TrHost) {
+    h_add_file(host, h_p("media/100%.png"), h_png());
+    h_add_file(host, str_cat(str_cat(h_p("media"), tr_s("/")), mime_unhex("756e692dc3a92e706e67")), h_png());
+    h_add_dir(host, h_p("sp ace"));
+    h_add_file(host, h_p("sp ace/pic one.png"), h_png());
+    h_build_links(host);
+}
+
+fn h_build_links(host: &TrHost) {
+    h_add_link(host, h_p("linkfile"), tr_s("hello.txt"));
+    h_add_link(host, h_p("linkdir"), tr_s("sub"));
+    h_add_link(host, h_p("abslink"), h_f("outside.txt"));
+    h_add_link(host, h_p("dangling"), tr_s("nowhere"));
+    h_build_links2(host);
+}
+
+fn h_build_links2(host: &TrHost) {
+    h_add_link(host, h_p("loopa"), tr_s("loopb"));
+    h_add_link(host, h_p("loopb"), tr_s("loopa"));
+    h_add_link(host, str_cat(str_cat(h_proj(), tr_s("/")), mime_unhex("636166c3a9322e747874")), tr_s("../outside2.txt"));
+    h_add_other(host, h_p("fifo"));
+    h_build_rest(host);
+}
+
+fn h_build_rest(host: &TrHost) {
+    h_add_file(host, h_f("outside.txt"), tr_s("outside\n"));
+    h_add_file(host, h_f("outside2.txt"), tr_s("outside two\n"));
+    h_add_dir(host, h_f("otherproj"));
+    h_add_dir(host, h_f("otherproj/.git"));
+    h_add_file(host, h_f("otherproj/file.txt"), tr_s("other proj\n"));
+    h_build_rest1b(host);
+}
+
+fn h_build_rest1b(host: &TrHost) {
+    h_add_dir(host, h_f("noproj"));
+    h_add_file(host, h_f("noproj/top.txt"), tr_s("top\n"));
+    h_build_rest2(host);
+}
+
+fn h_build_rest2(host: &TrHost) {
+    h_add_dir(host, h_f("noproj/sub"));
+    h_add_file(host, h_f("noproj/sub/file.txt"), tr_s("noproj file\n"));
+    h_add_dir(host, h_f("home"));
+    h_add_file(host, h_f("home/homefile.txt"), tr_s("home file\n"));
+    h_build_rest3(host);
+}
+
+fn h_build_rest3(host: &TrHost) {
+    h_add_dir(host, h_f("home/sub2"));
+    h_add_file(host, h_f("home/sub2/h2.txt"), tr_s("h2\n"));
+    h_add_dir(host, h_f("emptydir"));
+    h_build_skills(host);
+}
+
+fn h_build_skills(host: &TrHost) {
+    let skills: Vec<TrSkill> = Vec::new();
+    let demo_res: Vec<Str> = Vec::new();
+    demo_res = h_strs_push(demo_res, "demo-skill");
+    let demo_files: Vec<TrSkillFile> = Vec::new();
+    demo_files.push(TrSkillFile { name: tr_s("SKILL.md"), content: tr_s("SHADOW\n") });
+    demo_files.push(TrSkillFile { name: tr_s("docs/guide.md"), content: tr_s("# Guide\nline two\n") });
+    demo_files.push(TrSkillFile { name: tr_s("docs/api/ref.md"), content: tr_s("ref\n") });
+    demo_files.push(TrSkillFile { name: tr_s("docs/big.md"), content: str_cat(h_repeat(tr_s("x"), 60000), tr_s("\n")) });
+    demo_files.push(TrSkillFile { name: tr_s("logo.png"), content: h_png() });
+    demo_files.push(TrSkillFile { name: tr_s("notes.txt"), content: tr_s("skill notes\n") });
+    skills.push(TrSkill {
+        id: tr_s("demo"), approval_resources: tr_clone_strs(&demo_res), approval_save: demo_res,
+        manifest: tr_s("# Demo Skill\nUse it well.\n"), files: demo_files,
+    });
+    let si: i64 = 0;
+    while si < len(skills) {
+        host.skills.push(TrSkill {
+            id: skills[si].id,
+            approval_resources: tr_clone_strs(&skills[si].approval_resources),
+            approval_save: tr_clone_strs(&skills[si].approval_save),
+            manifest: skills[si].manifest,
+            files: h_clone_skill_files(&skills[si].files),
+        });
+        si = si + 1;
+    }
+    h_build_skills2(host);
+}
+
+fn h_build_skills2(host: &TrHost) {
+    let skills: Vec<TrSkill> = Vec::new();
+    let big_res: Vec<Str> = Vec::new();
+    big_res = h_strs_push(big_res, "big-skill");
+    let big_files: Vec<TrSkillFile> = Vec::new();
+    big_files.push(TrSkillFile {
+        name: tr_s("logo.png"),
+        content: str_cat(mime_unhex("89504e470d0a1a0a"), h_repeat(tr_s("A"), 20971521 - 8)),
+    });
+    skills.push(TrSkill {
+        id: tr_s("big"), approval_resources: tr_clone_strs(&big_res), approval_save: big_res,
+        manifest: tr_s("big\n"), files: big_files,
+    });
+    let bare_res: Vec<Str> = Vec::new();
+    bare_res = h_strs_push(bare_res, "bare-skill");
+    skills.push(TrSkill {
+        id: tr_s("bare"), approval_resources: tr_clone_strs(&bare_res), approval_save: bare_res,
+        manifest: str_empty(), files: Vec::new(),
+    });
+    let si: i64 = 0;
+    while si < len(skills) {
+        host.skills.push(TrSkill {
+            id: skills[si].id,
+            approval_resources: tr_clone_strs(&skills[si].approval_resources),
+            approval_save: tr_clone_strs(&skills[si].approval_save),
+            manifest: skills[si].manifest,
+            files: h_clone_skill_files(&skills[si].files),
+        });
+        si = si + 1;
+    }
+    h_build_finish(host);
+}
+
+fn h_build_finish(host: &TrHost) {
+    // Sort nodes by path (tr_node_index binary-searches).
+    let s: i64 = 1;
+    while s < len(host.nodes) {
+        let t: i64 = s - 1;
+        while t >= 0 && tr_str_cmp(host.nodes[t].path, host.nodes[s].path) > 0 {
+            t = t - 1;
+        }
+        if t + 1 != s {
+            let item_path: Str = host.nodes[s].path;
+            let item_kind: i64 = host.nodes[s].kind;
+            let item_target: Str = host.nodes[s].target;
+            let item_content: Str = host.nodes[s].content;
+            let item_size: i64 = host.nodes[s].size;
+            let u: i64 = s;
+            while u > t + 1 {
+                host.nodes[u].path = host.nodes[u - 1].path;
+                host.nodes[u].kind = host.nodes[u - 1].kind;
+                host.nodes[u].target = host.nodes[u - 1].target;
+                host.nodes[u].content = host.nodes[u - 1].content;
+                host.nodes[u].size = host.nodes[u - 1].size;
+                u = u - 1;
+            }
+            host.nodes[t + 1].path = item_path;
+            host.nodes[t + 1].kind = item_kind;
+            host.nodes[t + 1].target = item_target;
+            host.nodes[t + 1].content = item_content;
+            host.nodes[t + 1].size = item_size;
+        };
+        s = s + 1;
+    }
+    let j: i64 = 0;
+    while j < len(host.nodes) {
+        if !str_equal(host.nodes[j].path, tr_s("/")) {
+            let parent: Str = tr_dirname(host.nodes[j].path);
+            let pi: i64 = tr_node_index(host, parent);
+            if pi >= 0 {
+                host.nodes[pi].entries.push(tr_basename(host.nodes[j].path));
+            };
+        };
+        j = j + 1;
+    }
+    host.facts = tr_build_facts(host);
+}
+
+// ---------- drivers ----------
+
+fn h_params(cwd: Str) -> TrParams {
+    return TrParams {
+        cwd: cwd, has_pd: false, pd: str_empty(),
+        has_home: false, home: str_empty(), codemode: false,
+    };
+}
+
+fn h_in(path: Str) -> TrInput {
+    return TrInput { path: path, has_offset: false, offset: 0, has_limit: false, limit: 0 };
+}
+fn h_in_o(path: Str, offset: i64) -> TrInput {
+    return TrInput { path: path, has_offset: true, offset: offset, has_limit: false, limit: 0 };
+}
+fn h_in_l(path: Str, limit: i64) -> TrInput {
+    return TrInput { path: path, has_offset: false, offset: 0, has_limit: true, limit: limit };
+}
+fn h_in_ol(path: Str, offset: i64, limit: i64) -> TrInput {
+    return TrInput { path: path, has_offset: true, offset: offset, has_limit: true, limit: limit };
+}
+
+fn h_clone_nodes(base: &TrHost) -> Vec<TrNode> {
+    let out: Vec<TrNode> = Vec::new();
+    let i: i64 = 0;
+    while i < len(base.nodes) {
+        out.push(TrNode {
+            path: base.nodes[i].path,
+            kind: base.nodes[i].kind,
+            target: base.nodes[i].target,
+            content: base.nodes[i].content,
+            size: base.nodes[i].size,
+            entries: tr_clone_strs(&base.nodes[i].entries),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_clone_skill_files(files: &Vec<TrSkillFile>) -> Vec<TrSkillFile> {
+    let out: Vec<TrSkillFile> = Vec::new();
+    let j: i64 = 0;
+    while j < len(files) {
+        out.push(TrSkillFile {
+            name: files[j].name,
+            content: files[j].content,
+        });
+        j = j + 1;
+    }
+    return out;
+}
+
+fn h_clone_skills(base: &TrHost) -> Vec<TrSkill> {
+    let out: Vec<TrSkill> = Vec::new();
+    let i: i64 = 0;
+    while i < len(base.skills) {
+        let files: Vec<TrSkillFile> = Vec::new();
+        let j: i64 = 0;
+        while j < len(base.skills[i].files) {
+            files.push(TrSkillFile {
+                name: base.skills[i].files[j].name,
+                content: base.skills[i].files[j].content,
+            });
+            j = j + 1;
+        }
+        out.push(TrSkill {
+            id: base.skills[i].id,
+            approval_resources: tr_clone_strs(&base.skills[i].approval_resources),
+            approval_save: tr_clone_strs(&base.skills[i].approval_save),
+            manifest: base.skills[i].manifest,
+            files: files,
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_variant(base: &TrHost, deny: Vec<TrDeny>, allow: Vec<Str>, discover_mode: i64) -> TrHost {
+    let host: TrHost = TrHost {
+        has_home: base.has_home, home: base.home,
+        nodes: h_clone_nodes(base),
+        skills: h_clone_skills(base), deny: deny, allow_read: allow,
+        discover_mode: discover_mode,
+        facts: base.facts,
+    };
+    return host;
+}
+
+fn h_deny1(action: string, resource: Str) -> Vec<TrDeny> {
+    let v: Vec<TrDeny> = Vec::new();
+    v.push(TrDeny { action: tr_s(action), resource: resource });
+    return v;
+}
+
+fn h_allow1(resource: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(tr_s(resource));
+    return v;
+}
+
+fn h_exec(host: &TrHost, params: TrParams, id: string, input: TrInput) {
+    let result: TrExecResult = tr_execute(host, params, input);
+    if result.ok {
+        let out: Str = str_cat(tr_s(id), tr_s(" OK path="));
+        out = str_cat(out, h_esc(result.path));
+        out = str_cat(out, str_cat(tr_s(" trunc="), h_bool(result.truncated)));
+        out = str_cat(out, str_cat(tr_s(" "), h_show_output(result.output)));
+        h_line(out);
+    } else {
+        h_line(str_cat(str_cat(tr_s(id), tr_s(" ERR ")), h_show_str(result.err)));
+    };
+    let i: i64 = 0;
+    while i < len(result.requests) {
+        let out: Str = str_cat(tr_s("  REQ "), h_esc(result.requests[i].action));
+        out = str_cat(out, tr_s("|"));
+        let j: i64 = 0;
+        while j < len(result.requests[i].resources) {
+            if j > 0 { out = str_cat(out, tr_s(",")); };
+            out = str_cat(out, h_esc(result.requests[i].resources[j]));
+            j = j + 1;
+        }
+        out = str_cat(out, tr_s("|"));
+        let k: i64 = 0;
+        while k < len(result.requests[i].save) {
+            if k > 0 { out = str_cat(out, tr_s(",")); };
+            out = str_cat(out, h_esc(result.requests[i].save[k]));
+            k = k + 1;
+        }
+        h_line(out);
+        i = i + 1;
+    }
+    let d: i64 = 0;
+    while d < len(result.discover_calls) {
+        let info: TrDiscover = result.discover_calls[d];
+        let out: Str = str_cat(tr_s("  DISC "), h_esc(info.absolute));
+        out = str_cat(out, str_cat(tr_s("|"), h_bool(info.is_directory)));
+        out = str_cat(out, str_cat(tr_s("|"), h_bool(info.is_external)));
+        h_line(out);
+        d = d + 1;
+    }
+}
+
+fn h_cps_str(cps: Vec<i64>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(cps) {
+        if i > 0 { out = str_cat(out, tr_s(",")); };
+        out = str_cat(out, tr_i64(cps[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- sections ----------
+
+fn h_section_const() {
+    h_line(str_cat(str_cat(str_cat(tr_s("CONST name="), h_esc(tr_name())), tr_s(" id=")), h_esc(tr_id())));
+    h_line(str_cat(tr_s("CONST desc="), h_show_str(tr_description())));
+    h_line(str_cat(tr_s("CONST cdesc="), h_show_str(tr_codemode_description())));
+    let sizes: Vec<i64> = Vec::new();
+    sizes.push(0); sizes.push(1); sizes.push(512); sizes.push(1023);
+    sizes.push(1024); sizes.push(1025); sizes.push(51200); sizes.push(51201);
+    sizes.push(60000); sizes.push(1048575); sizes.push(1048576);
+    sizes.push(1101004); sizes.push(1310720); sizes.push(1572864);
+    sizes.push(1835008); sizes.push(2621440); sizes.push(20971520);
+    let i: i64 = 0;
+    while i < len(sizes) {
+        h_line(str_cat(str_cat(str_cat(tr_s("SIZE "), tr_i64(sizes[i])), tr_s(" ")), tr_size_text(sizes[i])));
+        i = i + 1;
+    }
+    h_line(str_cat(tr_s("TOOLARGE "), h_esc(tr_too_large(1, 60000, true, 2))));
+    h_line(str_cat(tr_s("TOOLARGE "), h_esc(tr_too_large(3, 51201, false, 0))));
+    h_line(str_cat(tr_s("TOOLARGE "), h_esc(tr_too_large(2, 20971520, true, 3))));
+    let kinds: Vec<Str> = Vec::new();
+    kinds = h_strs_push(kinds, "application/pdf");
+    kinds = h_strs_push(kinds, "audio/x");
+    kinds = h_strs_push(kinds, "video/x");
+    kinds = h_strs_push(kinds, "image/png");
+    kinds = h_strs_push(kinds, "text/plain");
+    kinds.push(str_empty());
+    let j: i64 = 0;
+    while j < len(kinds) {
+        h_line(str_cat(str_cat(str_cat(tr_s("MKIND "), h_esc(kinds[j])), tr_s(" ")), tr_media_kind(kinds[j])));
+        j = j + 1;
+    }
+    h_mmime("png", h_png());
+    h_mmime("jpg", mime_unhex("ffd8ffe078"));
+    h_mmime("gif87", tr_s("GIF87ax"));
+    h_mmime("gif89", tr_s("GIF89ax"));
+    h_mmime("webp", mime_unhex("52494646240000005745425078"));
+    h_mmime("wave", mime_unhex("52494646240000005741564578"));
+    h_mmime("avi", mime_unhex("52494646240000004156492078"));
+    h_mmime("pdf", tr_s("%PDF-1.4x"));
+    h_mmime("pdfjunk", mime_unhex("6a756e6b0a255044462d312e340a258080808072657374"));
+    h_mmime("bmp", mime_unhex("424d3600000000000000360000002800000078"));
+    h_mmime("avif", mime_unhex("00000018667479706176696600000000"));
+    h_mmime("heic", mime_unhex("00000018667479706865696300000000"));
+    h_mmime("mp3id3", mime_unhex("494433037800"));
+    h_mmime("mp3frame", mime_unhex("fffb900078"));
+    h_mmime("aac", mime_unhex("fff1500078"));
+    h_mmime("ogg", mime_unhex("4f6767530078"));
+    h_mmime("flac", tr_s("fLaCx"));
+    h_mmime("matroska", mime_unhex("1a45dfa3000000004282886d6174726f736b61"));
+    h_mmime("webm", mime_unhex("1a45dfa300000000"));
+    h_mmime("mp4", mime_unhex("000000186674797069736f6d00000000"));
+    h_mmime("qt", mime_unhex("00000018667479707174202000000000"));
+    h_mmime("m4a", mime_unhex("00000018667479704d34412000000000"));
+    h_mmime("aiff", mime_unhex("464f524d000000004149464678"));
+    h_mmime("empty", str_empty());
+    h_mmime("text", tr_s("hello"));
+    h_mmime("pngshort", mime_unhex("89504e47"));
+    h_mmime("gifshort", tr_s("GIF8"));
+}
+
+fn h_mmime(id: string, bytes: Str) {
+    let m: TrOptStr = tr_media_mime(bytes);
+    let shown: Str = tr_s("-");
+    if m.has { shown = h_esc(m.value); };
+    h_line(str_cat(str_cat(str_cat(tr_s("MMIME "), tr_s(id)), tr_s(" ")), shown));
+}
+
+fn h_section_path(host: &TrHost) {
+    let norms: Vec<Str> = Vec::new();
+    norms.push(str_empty());
+    norms = h_strs_push(norms, ".");
+    norms = h_strs_push(norms, "/");
+    norms = h_strs_push(norms, "//");
+    norms = h_strs_push(norms, "/a//b/");
+    norms = h_strs_push(norms, "a/./b");
+    norms = h_strs_push(norms, "a/../b");
+    norms = h_strs_push(norms, "../a");
+    norms = h_strs_push(norms, "../../a");
+    norms = h_strs_push(norms, "/../a");
+    norms = h_strs_push(norms, "a/../../b");
+    norms = h_strs_push(norms, "a/b/../../..");
+    norms = h_strs_push(norms, "/a/b/../../..");
+    norms = h_strs_push(norms, "~");
+    norms = h_strs_push(norms, "a//..//b");
+    norms = h_strs_push(norms, "a/b/c");
+    norms = h_strs_push(norms, "/a/b/c/");
+    let i: i64 = 0;
+    while i < len(norms) {
+        h_line(str_cat(str_cat(str_cat(tr_s("NORM "), h_esc(norms[i])), tr_s(" -> ")), h_esc(tr_normalize(norms[i]))));
+        i = i + 1;
+    }
+    let res: Vec<Str> = Vec::new();
+    res = h_strs_push(res, "a");
+    res = h_strs_push(res, "/a");
+    res = h_strs_push(res, "../a");
+    res = h_strs_push(res, "~");
+    res = h_strs_push(res, "~/a");
+    res = h_strs_push(res, "~x");
+    res.push(str_empty());
+    res = h_strs_push(res, "./a");
+    res = h_strs_push(res, "a/../../b");
+    let j: i64 = 0;
+    while j < len(res) {
+        h_line(str_cat(str_cat(str_cat(tr_s("RESOLVE "), h_esc(res[j])), tr_s(" -> ")), h_esc(tr_resolve_lex(host, tr_s("/x/y"), res[j]))));
+        j = j + 1;
+    }
+    h_contains("/a", "/a");
+    h_contains("/a", "/a/b");
+    h_contains("/a", "/ab");
+    h_contains("/", "/a");
+    h_contains("/", "/");
+    h_contains("/a/b", "/a");
+    h_contains("/a", "/a/");
+    h_contains("a", "a/b");
+    h_resof("/x/y", "/x/y");
+    h_resof("/x/y", "/x/y/z");
+    h_resof("/x/y", "/x/z");
+    h_resof("/", "/a");
+    h_resof("/", "/");
+    h_resof("/x/y", "/x/yz");
+    let db: Vec<Str> = Vec::new();
+    db.push(str_empty());
+    db = h_strs_push(db, "a");
+    db = h_strs_push(db, "/a");
+    db = h_strs_push(db, "a/b");
+    db = h_strs_push(db, "/");
+    db = h_strs_push(db, "/a/b");
+    db = h_strs_push(db, "a/");
+    db = h_strs_push(db, "a/b/c");
+    db = h_strs_push(db, "..");
+    db = h_strs_push(db, ".");
+    let k: i64 = 0;
+    while k < len(db) {
+        let out: Str = str_cat(str_cat(str_cat(tr_s("DIRBASE "), h_esc(db[k])), tr_s(" -> ")), h_esc(tr_dirname(db[k])));
+        out = str_cat(out, str_cat(tr_s(" | "), h_esc(tr_basename(db[k]))));
+        h_line(out);
+        k = k + 1;
+    }
+    let ex: Vec<Str> = Vec::new();
+    ex = h_strs_push(ex, "~");
+    ex = h_strs_push(ex, "~/a");
+    ex = h_strs_push(ex, "~x");
+    ex = h_strs_push(ex, "/~");
+    ex = h_strs_push(ex, "a~");
+    ex = h_strs_push(ex, "~/");
+    let m: i64 = 0;
+    while m < len(ex) {
+        h_line(str_cat(str_cat(str_cat(tr_s("EXPAND "), h_esc(ex[m])), tr_s(" -> ")), h_esc(tr_expand_home(host, ex[m]))));
+        m = m + 1;
+    }
+    let ia: Vec<Str> = Vec::new();
+    ia.push(str_empty());
+    ia = h_strs_push(ia, "/");
+    ia = h_strs_push(ia, "a");
+    ia = h_strs_push(ia, "/a");
+    let n: i64 = 0;
+    while n < len(ia) {
+        h_line(str_cat(str_cat(str_cat(tr_s("ISABS "), h_esc(ia[n])), tr_s(" ")), h_bool(tr_is_absolute(ia[n]))));
+        n = n + 1;
+    }
+    h_startsw("abc", "ab");
+    h_startsw("abc", "abcd");
+    h_startsw("", "");
+    h_startsw("abc", "");
+}
+
+fn h_contains(root: string, path: string) {
+    let r: Str = tr_s(root);
+    let p: Str = tr_s(path);
+    let out: Str = str_cat(str_cat(str_cat(tr_s("CONTAINS "), h_esc(r)), tr_s(" ")), h_esc(p));
+    out = str_cat(out, str_cat(tr_s(" "), h_bool(tr_contains(r, p))));
+    h_line(out);
+}
+
+fn h_resof(cwd: string, abs: string) {
+    let c: Str = tr_s(cwd);
+    let a: Str = tr_s(abs);
+    let out: Str = str_cat(str_cat(str_cat(tr_s("RESOF "), h_esc(c)), tr_s(" ")), h_esc(a));
+    out = str_cat(out, str_cat(tr_s(" -> "), h_esc(tr_resource_of(c, a))));
+    h_line(out);
+}
+
+fn h_startsw(s: string, pre: string) {
+    let sv: Str = tr_s(s);
+    let pv: Str = tr_s(pre);
+    let out: Str = str_cat(str_cat(str_cat(tr_s("STARTSW "), h_esc(sv)), tr_s(" ")), h_esc(pv));
+    out = str_cat(out, str_cat(tr_s(" "), h_bool(tr_starts_with(sv, pv))));
+    h_line(out);
+}
+
+fn h_section_utf8() {
+    h_lossy(str_empty());
+    h_lossy(tr_s("abc"));
+    h_lossy(mime_unhex("efbbbf"));
+    h_lossy(mime_unhex("efbbbf61"));
+    h_lossy(mime_unhex("ff"));
+    h_lossy(mime_unhex("c280"));
+    h_lossy(mime_unhex("c27f"));
+    h_lossy(mime_unhex("c080"));
+    h_lossy(mime_unhex("e08080"));
+    h_lossy(mime_unhex("eda080"));
+    h_lossy(mime_unhex("f48fbfbf"));
+    h_lossy(mime_unhex("f4908080"));
+    h_lossy(mime_unhex("f580"));
+    h_lossy(mime_unhex("e282"));
+    h_lossy(mime_unhex("61c3a962"));
+    h_lossy(mime_unhex("61f09f988062"));
+    h_lossy(mime_unhex("8080"));
+    h_lossy(mime_unhex("efbb"));
+    h_lossy(mime_unhex("dfbf"));
+    h_lossy(mime_unhex("e0a080"));
+    h_lossy(mime_unhex("f0908080"));
+    h_excerpt("a2500", h_repeat(tr_s("a"), 2500));
+    h_excerpt("e2100", h_repeat(mime_unhex("c3a9"), 4200));
+    h_excerpt("mix", str_cat(str_cat(h_repeat(tr_s("a"), 1999), mime_unhex("c3a9")), h_repeat(tr_s("b"), 10)));
+    h_excerpt("steps", mime_unhex("808080"));
+    h_excerpt("short", tr_s("abc"));
+    h_lines(str_empty());
+    h_lines(tr_s("a"));
+    h_lines(tr_s("a\n"));
+    h_lines(tr_s("a\n\n"));
+    h_lines(tr_s("\n"));
+    h_lines(tr_s("a\nb"));
+    h_lines(mime_unhex("610d"));
+    h_lines(mime_unhex("0d"));
+    h_lines(mime_unhex("610d0d"));
+    h_lines(tr_s("a\nb\n"));
+}
+
+fn h_lossy(s: Str) {
+    h_line(str_cat(str_cat(str_cat(tr_s("LOSSY "), h_esc(s)), tr_s(" -> ")), h_esc(tr_utf8_lossy(s))));
+}
+
+fn h_excerpt(id: string, s: Str) {
+    let e: Str = tr_excerpt(s);
+    let out: Str = str_cat(str_cat(str_cat(tr_s("EXCERPT "), tr_s(id)), tr_s(" L")), tr_i64(tr_len(e)));
+    out = str_cat(out, str_cat(tr_s(" "), h_show_str(e)));
+    h_line(out);
+}
+
+fn h_lines(s: Str) {
+    let out: Str = str_cat(str_cat(str_cat(tr_s("LINES "), h_esc(s)), tr_s(" split=")), h_show_strs(tr_split_lines(s)));
+    out = str_cat(out, str_cat(tr_s(" count="), tr_i64(tr_count_lines_text(s))));
+    out = str_cat(out, str_cat(tr_s(" strip="), h_esc(tr_strip_cr(s))));
+    h_line(out);
+}
+
+fn h_section_similar() {
+    h_cps(str_empty());
+    h_cps(tr_s("abc"));
+    h_cps(mime_unhex("c3a9"));
+    h_cps(mime_unhex("fffe"));
+    h_cps(mime_unhex("c3"));
+    h_cps(mime_unhex("e282ac"));
+    h_cps(mime_unhex("f09f9880"));
+    h_cps(mime_unhex("c328"));
+    h_cps(mime_unhex("e282"));
+    h_cps(mime_unhex("f48fbfbf"));
+    h_canon(mime_unhex("636166c3a9"));
+    h_canon(mime_unhex("63616665cc81"));
+    h_canon(mime_unhex("61c2a062"));
+    h_canon(mime_unhex("61e280af62"));
+    h_canon(mime_unhex("6974e2809973"));
+    h_canon(mime_unhex("c385"));
+    h_canon(mime_unhex("41cc8a"));
+    h_canon(mime_unhex("c3bc"));
+    h_canon(mime_unhex("75cc88"));
+    h_canon(tr_s("plain"));
+    h_extstem("a.txt");
+    h_extstem("a");
+    h_extstem(".txt");
+    h_extstem("..foo");
+    h_extstem("...");
+    h_extstem("a.");
+    h_extstem("a.tar.gz");
+    h_extstem(".a.b");
+    h_extstem("..");
+    h_extstem("a..b");
+    h_extstem("");
+    h_extstem(".a");
+    h_edit(str_empty(), str_empty());
+    h_edit(tr_s("a"), tr_s(""));
+    h_edit(tr_s("kitten"), tr_s("sitting"));
+    h_edit(tr_s("abc"), tr_s("abc"));
+    h_edit(tr_s("abc"), tr_s("abd"));
+    h_edit(tr_s("flaw"), tr_s("lawn"));
+    h_edit(mime_unhex("c3a9"), tr_s("e"));
+    h_edit(tr_s("abc"), tr_s("xyz"));
+    h_contsub("abc", "b");
+    h_contsub("abc", "d");
+    h_contsub("abc", "");
+    h_contsub("", "a");
+    h_contsub("", "");
+    let names: Vec<Str> = Vec::new();
+    names = h_strs_push(names, "Readme.md");
+    names = h_strs_push(names, "readme.txt");
+    names = h_strs_push(names, "notes.txt");
+    names = h_strs_push(names, "note");
+    names = h_strs_push(names, "config.json");
+    names.push(mime_unhex("636166c3a92e747874"));
+    names = h_strs_push(names, "main.ml");
+    h_similar(&names, tr_s("README.md"));
+    h_similar(&names, tr_s("readm.md"));
+    h_similar(&names, tr_s("notes2.txt"));
+    h_similar(&names, tr_s("config2.json"));
+    h_similar(&names, mime_unhex("63616665cc812e747874"));
+    h_similar(&names, tr_s("main2.ml"));
+    h_similar(&names, tr_s("m.ml"));
+    h_similar(&names, tr_s("not.txt"));
+    h_similar(&names, tr_s("readme.md"));
+    h_similar(&names, tr_s("xyz.txt"));
+    h_similar(&names, tr_s("note"));
+    h_similar(&names, tr_s("NOTES.TXT"));
+}
+
+fn h_cps(s: Str) {
+    h_line(str_cat(str_cat(str_cat(tr_s("CPS "), h_esc(s)), tr_s(" -> ")), h_cps_str(tr_codepoints(s))));
+}
+
+fn h_canon(s: Str) {
+    h_line(str_cat(str_cat(str_cat(tr_s("CANON "), h_esc(s)), tr_s(" -> ")), h_cps_str(tr_canonical(s))));
+}
+
+fn h_extstem(s: string) {
+    let sv: Str = tr_s(s);
+    let out: Str = str_cat(str_cat(str_cat(tr_s("EXTSTEM "), h_esc(sv)), tr_s(" -> ")), h_esc(tr_extname(sv)));
+    out = str_cat(out, str_cat(tr_s(" | "), h_esc(tr_stem(sv))));
+    h_line(out);
+}
+
+fn h_edit(a: Str, b: Str) {
+    let out: Str = str_cat(str_cat(str_cat(tr_s("EDIT "), h_esc(a)), tr_s(" ")), h_esc(b));
+    out = str_cat(out, str_cat(tr_s(" "), tr_i64(tr_edit_distance(a, b))));
+    h_line(out);
+}
+
+fn h_contsub(h: string, n: string) {
+    let hv: Str = tr_s(h);
+    let nv: Str = tr_s(n);
+    let out: Str = str_cat(str_cat(str_cat(tr_s("CONTSUB "), h_esc(hv)), tr_s(" ")), h_esc(nv));
+    out = str_cat(out, str_cat(tr_s(" "), h_bool(tr_contains_sub(hv, nv))));
+    h_line(out);
+}
+
+fn h_similar(names: &Vec<Str>, req: Str) {
+    h_line(str_cat(str_cat(str_cat(tr_s("SIMILAR "), h_esc(req)), tr_s(" -> ")), h_show_strs(tr_similar(names, req))));
+}
+
+fn h_text_case(id: string, content: Str, input: TrInput) {
+    h_line(str_cat(str_cat(tr_s(id), tr_s(" ")), h_show_out_result(tr_text_output(tr_s("R"), content, input))));
+}
+
+fn h_section_text() {
+    let many: Str = h_many_content();
+    let bigline: Str = str_cat(str_cat(tr_s("first\n"), h_repeat(tr_s("x"), 60000)), tr_s("\nthird\n"));
+    let hugefirst: Str = str_cat(h_repeat(tr_s("y"), 60000), tr_s("\ntail\n"));
+    let exact: Str = str_cat(h_repeat(tr_s("z"), 51200), tr_s("\nnext\n"));
+    let over: Str = str_cat(h_repeat(tr_s("w"), 51201), tr_s("\n"));
+    let binarylate: Str = h_binarylate();
+    let tailtrim: Str = str_cat(str_cat(str_cat(h_repeat(tr_s("a"), 30000), tr_s("\n")),
+        str_cat(h_repeat(tr_s("b"), 30000), tr_s("\n"))),
+        str_cat(h_repeat(tr_s("c"), 30000), tr_s("\n")));
+    let lines2001: Str = h_repeat(tr_s("x\n"), 4002);
+    let hello: Str = tr_s("hello\nworld\n");
+    let crlf: Str = mime_unhex("610d0a620d0a630d");
+    h_text_case("T01", hello, h_in(tr_s("r")));
+    h_text_case("T02", hello, h_in_o(tr_s("r"), 2));
+    h_text_case("T03", hello, h_in_o(tr_s("r"), 0));
+    h_text_case("T04", hello, h_in_o(tr_s("r"), -1));
+    h_text_case("T05", hello, h_in_o(tr_s("r"), -5));
+    h_text_case("T06", hello, h_in_o(tr_s("r"), 3));
+    h_text_case("T07", hello, h_in_ol(tr_s("r"), 3, 1));
+    h_text_case("T08", hello, h_in_l(tr_s("r"), 0));
+    h_text_case("T09", hello, h_in_l(tr_s("r"), -3));
+    h_text_case("T10", hello, h_in_ol(tr_s("r"), 2, 0));
+    h_text_case("T11", str_empty(), h_in(tr_s("r")));
+    h_text_case("T12", str_empty(), h_in_o(tr_s("r"), 5));
+    h_text_case("T13", tr_s("abc"), h_in_o(tr_s("r"), 2));
+    h_text_case("T14", crlf, h_in(tr_s("r")));
+    h_text_case("T15", crlf, h_in_o(tr_s("r"), 2));
+    h_text_case("T16", tr_s("\n\n\n"), h_in(tr_s("r")));
+    h_text_case("T17", tr_s("\n\n\n"), h_in_ol(tr_s("r"), 2, 1));
+    h_text_case("T18", many, h_in_ol(tr_s("r"), 2501, 100));
+    h_text_case("T19", many, h_in_ol(tr_s("r"), 2501, -5));
+    h_text_case("T20", many, h_in_l(tr_s("r"), 2001));
+    h_text_case("T21", bigline, h_in_o(tr_s("r"), 1));
+    h_text_case("T22", bigline, h_in_o(tr_s("r"), 2));
+    h_text_case("T23", bigline, h_in_o(tr_s("r"), 3));
+    h_text_case("T24", bigline, h_in_o(tr_s("r"), -2));
+    h_text_case("T25", hugefirst, h_in_o(tr_s("r"), 1));
+    h_text_case("T26", hugefirst, h_in_o(tr_s("r"), 99));
+    h_text_case("T27", exact, h_in_o(tr_s("r"), 1));
+    h_text_case("T28", exact, h_in_o(tr_s("r"), 2));
+    h_text_case("T29", over, h_in_o(tr_s("r"), 2));
+    h_text_case("T30", binarylate, h_in_l(tr_s("r"), 3));
+    h_text_case("T31", binarylate, h_in_o(tr_s("r"), 9));
+    h_text_case("T32", binarylate, h_in_ol(tr_s("r"), 8, 1));
+    h_text_case("T33", binarylate, h_in_ol(tr_s("r"), 8, 0));
+    h_text_case("T34", tailtrim, h_in_o(tr_s("r"), 99));
+    h_text_case("T35", tr_s("a\n"), h_in_o(tr_s("r"), 2));
+    h_text_case("T36", tr_s("\n"), h_in_o(tr_s("r"), 1));
+    h_text_case("T37", lines2001, h_in(tr_s("r")));
+    h_text_case("T38", over, h_in_ol(tr_s("r"), 1, 0));
+    h_text_case("T39", exact, h_in_ol(tr_s("r"), 2, 0));
+    h_text_case("T40", mime_unhex("61620063640a"), h_in(tr_s("r")));
+    h_text_case("T41", mime_unhex("61620063640a"), h_in_o(tr_s("r"), 2));
+    h_text_case("T42", many, h_in_o(tr_s("r"), -2500));
+    h_text_case("T43", many, h_in_ol(tr_s("r"), 2500, 10));
+    h_text_case("T44", tr_s("one\ntwo"), h_in_o(tr_s("r"), 2));
+    h_text_case("T45", tr_s("one\ntwo"), h_in_o(tr_s("r"), 3));
+}
+
+fn h_dir_case(id: string, entries: Vec<TrDirEntry>, input: TrInput) {
+    h_line(str_cat(str_cat(tr_s(id), tr_s(" ")), h_show_out_result(tr_directory_page(entries, input, tr_s("RES")))));
+}
+
+fn h_dir_entries1() -> Vec<TrDirEntry> {
+    let e: Vec<TrDirEntry> = Vec::new();
+    e.push(TrDirEntry { name: tr_s("b.txt"), is_dir: false });
+    e.push(TrDirEntry { name: tr_s("A.txt"), is_dir: false });
+    e.push(TrDirEntry { name: tr_s("a.txt"), is_dir: false });
+    e.push(TrDirEntry { name: tr_s("dir1/"), is_dir: true });
+    e.push(TrDirEntry { name: tr_s("Dir2/"), is_dir: true });
+    return e;
+}
+
+fn h_section_dirpage() {
+    h_dir_case("D01", h_dir_entries1(), h_in(tr_s("r")));
+    h_dir_case("D02", h_dir_entries1(), h_in_ol(tr_s("r"), 2, 2));
+    h_dir_case("D03", h_dir_entries1(), h_in_o(tr_s("r"), 0));
+    h_dir_case("D04", h_dir_entries1(), h_in_o(tr_s("r"), -1));
+    h_dir_case("D05", h_dir_entries1(), h_in_l(tr_s("r"), 0));
+    h_dir_case("D06", h_dir_entries1(), h_in_l(tr_s("r"), -1));
+    h_dir_case("D07", h_dir_entries1(), h_in_o(tr_s("r"), 99));
+    h_dir_case("D08", Vec::new(), h_in(tr_s("r")));
+    let one: Vec<TrDirEntry> = Vec::new();
+    one.push(TrDirEntry { name: tr_s("x"), is_dir: false });
+    h_dir_case("D09", one, h_in_o(tr_s("r"), 2));
+    h_dir_case("D10", h_dir_entries1(), h_in_ol(tr_s("r"), 5, 5));
+    let e11: Vec<TrDirEntry> = Vec::new();
+    e11.push(TrDirEntry { name: tr_s("z/"), is_dir: true });
+    e11.push(TrDirEntry { name: tr_s("a"), is_dir: false });
+    e11.push(TrDirEntry { name: tr_s("M"), is_dir: false });
+    h_dir_case("D11", e11, h_in(tr_s("r")));
+}
+
+fn h_skaddr(v: Str) {
+    let a: TrSkillAddress = tr_parse_skill_address(v);
+    let shown: Str = tr_s("-");
+    if a.has {
+        shown = h_esc(a.id);
+        shown = str_cat(shown, tr_s("|"));
+        if a.has_file { shown = str_cat(shown, h_esc(a.file)); }
+        else { shown = str_cat(shown, tr_s("-")); };
+        shown = str_cat(shown, str_cat(tr_s("|"), h_esc(a.uri)));
+    };
+    h_line(str_cat(str_cat(str_cat(tr_s("SKADDR "), h_esc(v)), tr_s(" -> ")), shown));
+}
+
+fn h_section_skilladdr() {
+    h_skaddr(tr_s("skill://demo"));
+    h_skaddr(tr_s("skill://demo/"));
+    h_skaddr(tr_s("skill://demo//"));
+    h_skaddr(tr_s("skill://demo/docs/a.md"));
+    h_skaddr(tr_s("skill://demo/docs/"));
+    h_skaddr(tr_s("skill://"));
+    h_skaddr(tr_s("skill:///"));
+    h_skaddr(tr_s("skill://../x"));
+    h_skaddr(tr_s("skill://de mo"));
+    h_skaddr(tr_s("skill://demo/%41.md"));
+    h_skaddr(tr_s("skill://demo/a%2Fb"));
+    h_skaddr(tr_s("skill://demo/%2e%2e"));
+    h_skaddr(tr_s("skill://demo/a/../b"));
+    h_skaddr(tr_s("skill://demo/a:b"));
+    h_skaddr(tr_s("skill://demo/1a:b"));
+    h_skaddr(tr_s("skill://demo/a?b"));
+    h_skaddr(tr_s("skill://demo/a#b"));
+    h_skaddr(tr_s("skill://demo/a\\b"));
+    h_skaddr(tr_s("skill://demo//a"));
+    h_skaddr(tr_s("skill://demo/a//b"));
+    h_skaddr(tr_s("http://demo"));
+    h_skaddr(tr_s("skill:/demo"));
+    h_skaddr(tr_s("skill://demo/a%2"));
+    h_skaddr(tr_s("skill://demo/%zz"));
+    h_skaddr(tr_s("skill://.demo"));
+    h_skaddr(tr_s("skill://demo/.hidden"));
+    h_skaddr(tr_s("skill://demo/..hidden"));
+    h_skaddr(tr_s("skill://demo/a%20b"));
+    h_skaddr(tr_s("skill://demo/%2e/a"));
+    h_saferel("");
+    h_saferel("a");
+    h_saferel("a/b");
+    h_saferel("/a");
+    h_saferel("a:b");
+    h_saferel("1a:b");
+    h_saferel("a+b:c");
+    h_saferel("a b");
+    h_saferel("a%20b");
+    h_saferel("%2e");
+    h_saferel("a//b");
+    h_saferel("a/./b");
+    h_saferel("a/../b");
+    h_saferel("%41");
+    h_decode("");
+    h_decode("%41");
+    h_decode("%4");
+    h_decode("%");
+    h_decode("%%41");
+    h_decode("%4g");
+    h_decode("a%42c");
+    h_decode("%ff");
+    h_decode("abc");
+    h_decode("%2f");
+    h_safeseg("");
+    h_safeseg(".");
+    h_safeseg("..");
+    h_safeseg("...");
+    h_safeseg("a/b");
+    h_safeseg("a\\b");
+    h_safeseg("a");
+    h_safeseg(".a");
+}
+
+fn h_saferel(v: string) {
+    let vv: Str = tr_s(v);
+    h_line(str_cat(str_cat(str_cat(tr_s("SAFEREL "), h_esc(vv)), tr_s(" ")), h_bool(tr_is_safe_relative_path(vv))));
+}
+
+fn h_decode(v: string) {
+    let vv: Str = tr_s(v);
+    let d: TrOptStr = tr_decode_uri_component(vv);
+    let shown: Str = tr_s("-");
+    if d.has { shown = h_esc(d.value); };
+    h_line(str_cat(str_cat(str_cat(tr_s("DECODE "), h_esc(vv)), tr_s(" -> ")), shown));
+}
+
+fn h_safeseg(v: string) {
+    let vv: Str = tr_s(v);
+    h_line(str_cat(str_cat(str_cat(tr_s("SAFESEG "), h_esc(vv)), tr_s(" ")), h_bool(tr_is_safe_segment(vv))));
+}
+
+fn h_perm_case(host: &TrHost, id: string, params: TrParams, input: TrInput) {
+    let reqs: Vec<TrPermReq> = tr_permission_requests(host, params, input);
+    h_line(str_cat(str_cat(str_cat(tr_s(id), tr_s(" n=")), tr_i64(len(reqs))), tr_s("")));
+    let i: i64 = 0;
+    while i < len(reqs) {
+        let out: Str = str_cat(tr_s("  REQ "), h_esc(reqs[i].action));
+        out = str_cat(out, tr_s("|"));
+        let j: i64 = 0;
+        while j < len(reqs[i].resources) {
+            if j > 0 { out = str_cat(out, tr_s(",")); };
+            out = str_cat(out, h_esc(reqs[i].resources[j]));
+            j = j + 1;
+        }
+        out = str_cat(out, tr_s("|"));
+        let k: i64 = 0;
+        while k < len(reqs[i].save) {
+            if k > 0 { out = str_cat(out, tr_s(",")); };
+            out = str_cat(out, h_esc(reqs[i].save[k]));
+            k = k + 1;
+        }
+        h_line(out);
+        i = i + 1;
+    }
+}
+
+fn h_section_perm(host: &TrHost) {
+    let p_proj: TrParams = h_params(h_proj());
+    h_perm_case(host, "P01", p_proj, h_in(tr_s("hello.txt")));
+    h_perm_case(host, "P02", p_proj, h_in(tr_s("../outside.txt")));
+    h_perm_case(host, "P03", p_proj, h_in(tr_s("../otherproj")));
+    h_perm_case(host, "P04", p_proj, h_in(tr_s(".")));
+    h_perm_case(host, "P05", p_proj, h_in(tr_s("~/homefile.txt")));
+    h_perm_case(host, "P06", p_proj, h_in(tr_s("abslink")));
+    h_perm_case(host, "P07", p_proj, h_in(tr_s("dangling")));
+    h_perm_case(host, "P08", p_proj, h_in(tr_s("loopa")));
+    let p_sub: TrParams = h_params(h_p("sub"));
+    h_perm_case(host, "P09", p_sub, h_in(tr_s("../hello.txt")));
+    let p_np: TrParams = h_params(h_f("noproj/sub"));
+    h_perm_case(host, "P10", p_np, h_in(tr_s("../top.txt")));
+    let p_np2: TrParams = h_params(h_f("noproj/sub"));
+    p_np2.has_pd = true;
+    p_np2.pd = h_f("noproj");
+    h_perm_case(host, "P11", p_np2, h_in(tr_s("../top.txt")));
+    let p_home: TrParams = h_params(h_proj());
+    p_home.has_home = true;
+    p_home.home = h_f("otherproj");
+    h_perm_case(host, "P12", p_home, h_in(tr_s("~/file.txt")));
+    h_perm_case(host, "P13", p_proj, h_in(tr_s("linkdir/deep.txt")));
+    h_perm_case(host, "P14", p_proj, h_in(h_p("hello.txt")));
+    h_perm_case(host, "P15", p_proj, h_in(mime_unhex("636166c3a9322e747874")));
+    h_perm_case(host, "P16", p_proj, h_in(tr_s("fifo")));
+    h_perm_case(host, "P17", p_proj, h_in(tr_s("missing.txt")));
+    h_perm_case(host, "P18", p_proj, h_in(tr_s("~")));
+}
+
+fn h_rw(host: &TrHost, id: string, path: Str) {
+    let r: TrReadWhole = tr_read_whole(host, path);
+    if r.ok {
+        h_line(str_cat(str_cat(str_cat(tr_s("RW "), tr_s(id)), tr_s(" OK ")), h_show_str(r.content)));
+    } else {
+        h_line(str_cat(str_cat(tr_s("RW "), tr_s(id)), tr_s(" EXN")));
+    };
+}
+
+fn h_section_readwhole(host: &TrHost) {
+    h_rw(host, "RW1", h_p("hello.txt"));
+    h_rw(host, "RW2", h_p("missing.txt"));
+    h_rw(host, "RW3", h_p("sub"));
+    h_rw(host, "RW4", h_p("empty.txt"));
+}
+
+fn h_section_exec(base: &TrHost) {
+    let proj: Str = h_proj();
+    let sub: Str = h_p("sub");
+    let p: TrParams = h_params(proj);
+    let p_cm: TrParams = h_params(proj);
+    p_cm.codemode = true;
+    let p_sub: TrParams = h_params(sub);
+    let p_fix: TrParams = h_params(h_fix());
+    let p_np: TrParams = h_params(h_f("noproj/sub"));
+    let p_np2: TrParams = h_params(h_f("noproj/sub"));
+    p_np2.has_pd = true;
+    p_np2.pd = h_f("noproj");
+    let p_home: TrParams = h_params(proj);
+    p_home.has_home = true;
+    p_home.home = h_f("otherproj");
+    let ext_deny: TrHost = h_variant(base, h_deny1("external_directory", str_cat(h_fix(), tr_s("/*"))), Vec::new(), 1);
+    let ghost_allow: TrHost = h_variant(base, Vec::new(), h_allow1("ghost.txt"), 1);
+    let disc_raise: TrHost = h_variant(base, Vec::new(), Vec::new(), 2);
+    let disc_none: TrHost = h_variant(base, Vec::new(), Vec::new(), 0);
+    let read_out_deny: TrHost = h_variant(base, h_deny1("read", h_f("outside.txt")), Vec::new(), 1);
+    let read_hello_deny: TrHost = h_variant(base, h_deny1("read", tr_s("hello.txt")), Vec::new(), 1);
+    let read_deep_deny: TrHost = h_variant(base, h_deny1("read", tr_s("sub/deep.txt")), Vec::new(), 1);
+    let skill_deny: TrHost = h_variant(base, h_deny1("skill", tr_s("demo-skill")), Vec::new(), 1);
+    let skill_read_deny: TrHost = h_variant(base, h_deny1("read", tr_s("skill://demo")), Vec::new(), 1);
+    h_exec(base, p, "E01", h_in(tr_s("hello.txt")));
+    h_exec(base, p, "E02", h_in_o(tr_s("hello.txt"), 2));
+    h_exec(base, p, "E03", h_in_o(tr_s("hello.txt"), 5));
+    h_exec(base, p, "E04", h_in(tr_s("empty.txt")));
+    h_exec(base, p, "E05", h_in(tr_s("nonl.txt")));
+    h_exec(base, p, "E06", h_in(tr_s("crlf.txt")));
+    h_exec(base, p, "E07", h_in(tr_s("blank.txt")));
+    h_exec(base, p, "E08", h_in(tr_s("many.txt")));
+    h_exec(base, p, "E09", h_in_o(tr_s("many.txt"), 2001));
+    h_exec(base, p, "E10", h_in_ol(tr_s("many.txt"), 2500, 10));
+    h_exec(base, p, "E11", h_in_o(tr_s("many.txt"), -3));
+    h_exec(base, p, "E12", h_in_o(tr_s("many.txt"), -3000));
+    h_exec(base, p, "E13", h_in_o(tr_s("many.txt"), 9999));
+    h_exec(base, p, "E14", h_in_ol(tr_s("many.txt"), 9999, 5));
+    h_exec(base, p, "E15", h_in_l(tr_s("many.txt"), 0));
+    h_exec(base, p, "E16", h_in_l(tr_s("many.txt"), -1));
+    h_exec(base, p, "E17", h_in_o(tr_s("many.txt"), 0));
+    h_exec(base, p, "E18", h_in(tr_s("bigline.txt")));
+    h_exec(base, p, "E19", h_in_o(tr_s("bigline.txt"), 2));
+    h_exec(base, p_cm, "E20", h_in_o(tr_s("bigline.txt"), 2));
+    h_exec(base, p, "E21", h_in(tr_s("hugefirst.txt")));
+    h_exec(base, p, "E22", h_in_o(tr_s("hugefirst.txt"), 2));
+    h_exec(base, p, "E23", h_in_o(tr_s("hugefirst.txt"), 99));
+    h_exec(base, p, "E24", h_in(tr_s("exact50k.txt")));
+    h_exec(base, p, "E25", h_in_o(tr_s("exact50k.txt"), 2));
+    h_exec(base, p, "E26", h_in(tr_s("over50k.txt")));
+    h_exec(base, p, "E27", h_in(tr_s("binary.txt")));
+    h_exec(base, p, "E28", h_in(tr_s("binarylate.txt")));
+    h_exec(base, p, "E29", h_in_l(tr_s("binarylate.txt"), 3));
+    h_exec(base, p, "E30", h_in_ol(tr_s("binarylate.txt"), 9, 2));
+    h_exec(base, p, "E31", h_in(tr_s("bom.txt")));
+    h_exec(base, p, "E32", h_in(tr_s("badutf.txt")));
+    h_exec(base, p, "E33", h_in(tr_s("sub/deep.txt")));
+    h_exec(base, p, "E34", h_in(tr_s("sub")));
+    h_exec(base, p, "E35", h_in(tr_s(".")));
+    h_exec(base, p_fix, "E36", h_in(tr_s("emptydir")));
+    h_exec(base, p, "E37", h_in(tr_s("manydir")));
+    h_exec(base, p, "E38", h_in_o(tr_s("manydir"), 2001));
+    h_exec(base, p, "E39", h_in_o(tr_s("manydir"), 2103));
+    h_exec(base, p, "E40", h_in_o(tr_s("manydir"), -1));
+    h_exec(base, p, "E41", h_in_ol(tr_s("manydir"), 2, 3));
+    h_exec(base, p, "E42", h_in(tr_s("linkfile")));
+    h_exec(base, p, "E43", h_in(tr_s("linkdir")));
+    h_exec(base, p, "E44", h_in(tr_s("linkdir/deep.txt")));
+    h_exec(base, p, "E45", h_in(tr_s("abslink")));
+    h_exec(&ext_deny, p, "E46", h_in(tr_s("abslink")));
+    h_exec(base, p, "E47", h_in(tr_s("dangling")));
+    h_exec(base, p, "E48", h_in(tr_s("loopa")));
+    h_exec(base, p, "E49", h_in(tr_s("fifo")));
+    h_exec(base, p, "E50", h_in(tr_s("missing.txt")));
+    h_exec(base, p, "E51", h_in(tr_s("README.md")));
+    h_exec(base, p, "E52", h_in(tr_s("readm.md")));
+    h_exec(base, p, "E53", h_in(tr_s("notes2.txt")));
+    h_exec(base, p, "E54", h_in(tr_s("config2.json")));
+    h_exec(base, p, "E55", h_in(tr_s("xyzqq.txt")));
+    h_exec(base, p, "E56", h_in(tr_s("notes/deep.txt")));
+    h_exec(base, p, "E57", h_in(tr_s("nope/deep/file.txt")));
+    h_exec(base, p, "E58", h_in(tr_s("hello.txt/sub")));
+    h_exec(base, p, "E59", h_in(mime_unhex("63616665cc812e747874")));
+    h_exec(base, p, "E60", h_in(tr_s("a b.txt")));
+    h_exec(base, p, "E61", h_in(tr_s("it's.txt")));
+    h_exec(base, p, "E62", h_in(mime_unhex("63616665cc81322e747874")));
+    h_exec(&ext_deny, p, "E63", h_in(mime_unhex("63616665cc81322e747874")));
+    h_exec(base, p, "E64", h_in(tr_s("../outside.txt")));
+    h_exec(&read_out_deny, p, "E65", h_in(tr_s("../outside.txt")));
+    h_exec(base, p, "E66", h_in(tr_s("../otherproj/file.txt")));
+    h_exec(base, p, "E67", h_in(tr_s("../otherproj")));
+    h_exec(base, p, "E68", h_in(tr_s("sub/../hello.txt")));
+    h_exec(base, p, "E69", h_in(tr_s("./hello.txt")));
+    h_exec(base, p, "E70", h_in(h_p("hello.txt")));
+    h_exec(base, p, "E71", h_in(tr_s("~/homefile.txt")));
+    h_exec(base, p, "E72", h_in(tr_s("~")));
+    h_exec(base, p, "E73", h_in(tr_s("~nosuch")));
+    h_exec(&ghost_allow, p_sub, "E74", h_in(tr_s("../ghost.txt")));
+    h_exec(base, p_sub, "E75", h_in(tr_s("../ghost.txt")));
+    h_exec(&ghost_allow, p_sub, "E76", h_in(h_p("ghost.txt")));
+    h_exec(base, p_np, "E77", h_in(tr_s("../top.txt")));
+    h_exec(base, p_np2, "E78", h_in(tr_s("../top.txt")));
+    h_exec(base, p, "E79", h_in(tr_s("media/png.png")));
+    h_exec(base, p, "E80", h_in(tr_s("media/jpg.jpg")));
+    h_exec(base, p, "E81", h_in(tr_s("media/gif.gif")));
+    h_exec(base, p, "E82", h_in(tr_s("media/webp.webp")));
+    h_exec(base, p, "E83", h_in(tr_s("media/doc.pdf")));
+    h_exec(base, p, "E84", h_in(tr_s("media/song.mp3")));
+    h_exec(base, p, "E85", h_in(tr_s("media/movie.mp4")));
+    h_exec(base, p, "E86", h_in(tr_s("media/wav.wav")));
+    h_exec(base, p, "E87", h_in(tr_s("media/webm.webm")));
+    h_exec(base, p, "E88", h_in(tr_s("media/bmp.bmp")));
+    h_exec(base, p, "E89", h_in(tr_s("media/fake.png")));
+    h_exec(base, p, "E90", h_in(tr_s("media/avif.avif")));
+    h_exec(base, p, "E91", h_in(tr_s("media/latepdf.pdf")));
+    h_exec(base, p, "E92", h_in(tr_s("media/bigmedia.png")));
+    h_exec(base, p, "E93", h_in(tr_s("media/exactmedia.png")));
+    h_exec(base, p, "E94", h_in(tr_s("sp ace/pic one.png")));
+    h_exec(base, p, "E95", h_in(tr_s("media/100%.png")));
+    h_exec(base, p, "E96", h_in(mime_unhex("6d656469612f756e692dc3a92e706e67")));
+    h_exec(base, p, "E97", h_in(tr_s("skill://demo")));
+    h_exec(base, p, "E98", h_in(tr_s("skill://demo/docs")));
+    h_exec(base, p, "E99", h_in(tr_s("skill://demo/docs/guide.md")));
+    h_exec(base, p, "E100", h_in(tr_s("skill://demo/SKILL.md")));
+    h_exec(base, p, "E101", h_in(tr_s("skill://demo/logo.png")));
+    h_exec(base, p, "E102", h_in(tr_s("skill://demo/nope.txt")));
+    h_exec(base, p, "E103", h_in(tr_s("skill://demo/docs/nope/x.md")));
+    h_exec(base, p, "E104", h_in(tr_s("skill://demo/docs/api")));
+    h_exec(base, p, "E105", h_in(tr_s("skill://nope")));
+    h_exec(base, p, "E106", h_in(tr_s("skill://demo/%2e%2e/secret")));
+    h_exec(&skill_deny, p, "E107", h_in(tr_s("skill://demo")));
+    h_exec(&skill_read_deny, p, "E108", h_in(tr_s("skill://demo")));
+    h_exec(base, p, "E109", h_in(tr_s("skill://big/logo.png")));
+    h_exec(base, p, "E110", h_in_o(tr_s("skill://demo/docs/guide.md"), 2));
+    h_exec(base, p, "E111", h_in_o(tr_s("skill://demo"), -1));
+    h_exec(base, p, "E112", h_in(tr_s("skill://bare")));
+    h_exec(&disc_raise, p, "E113", h_in(tr_s("hello.txt")));
+    h_exec(base, p_cm, "E114", h_in(tr_s("hugefirst.txt")));
+    h_exec(base, p_cm, "E115", h_in(tr_s("over50k.txt")));
+    h_exec(base, p, "E116", h_in_l(tr_s("skill://demo"), 0));
+    h_exec(base, p, "E117", h_in(str_empty()));
+    h_exec(base, p, "E118", h_in(tr_s("sub//deep.txt")));
+    h_exec(&read_hello_deny, p, "E119", h_in(tr_s("hello.txt")));
+    h_exec(&ext_deny, p, "E120", h_in(tr_s("../outside.txt")));
+    h_exec(base, p, "E121", h_in_o(tr_s("many.txt"), 2501));
+    h_exec(base, p, "E122", h_in_o(tr_s("many.txt"), 2500));
+    h_exec(base, p, "E123", h_in_o(tr_s("bigline.txt"), 3));
+    h_exec(base, p, "E124", h_in_o(tr_s("bigline.txt"), -1));
+    h_exec(base, p, "E125", h_in_o(tr_s("over50k.txt"), 2));
+    h_exec(base, p, "E126", h_in(tr_s("note")));
+    h_exec(base, p, "E127", h_in(tr_s("sub/inner")));
+    h_exec(base, p, "E128", h_in(tr_s("linkdir/inner/more.txt")));
+    h_exec(base, p, "E129", h_in(tr_s("dangling/x")));
+    h_exec(base, p, "E130", h_in(tr_s("loopa/x")));
+    h_exec(base, p_home, "E131", h_in(tr_s("~/file.txt")));
+    h_exec(base, p, "E132", h_in(tr_s("media")));
+    h_exec(base, p, "E133", h_in_ol(tr_s("hello.txt"), 1, 1));
+    h_exec(base, p, "E134", h_in_ol(tr_s("many.txt"), 1, 2001));
+    h_exec(base, p_cm, "E135", h_in(tr_s("skill://demo/docs/big.md")));
+    h_exec(base, p, "E136", h_in(tr_s("skill://demo/docs/big.md")));
+    h_exec(base, p, "E137", h_in_ol(tr_s("sub"), 2, 1));
+    h_exec(base, p, "E138", h_in(h_proj()));
+    h_exec(base, p, "E139", h_in(tr_s("..")));
+    h_exec(&disc_none, p, "E140", h_in(tr_s("hello.txt")));
+    h_exec(base, p, "E141", h_in_o(tr_s("bigline.txt"), -2));
+    h_exec(base, p, "E142", h_in(tr_s("skill://demo/notes.txt")));
+    h_exec(base, p, "E143", h_in(tr_s("sub/inner/more.txt")));
+    h_exec(base, p, "E144", h_in(tr_s("manydir/d1")));
+    h_exec(&read_deep_deny, p, "E145", h_in(tr_s("sub/deep.txt")));
+    h_exec(base, p, "E146", h_in(mime_unhex("636166c3a92e747874")));
+    h_exec(base, p, "E147", h_in(mime_unhex("61c2a0622e747874")));
+    h_exec(base, p_sub, "E148", h_in(tr_s("deep.txt")));
+    h_exec(base, p_sub, "E149", h_in(tr_s("..")));
+    h_exec(base, p, "E150", h_in(tr_s("media/png.png")));
+}
+
+fn h_mc(id: string, path: string, has_offset: bool, offset: i64, output: TrOutput) {
+    h_line(str_cat(str_cat(tr_s(id), tr_s(" ")),
+        h_show_str(tr_to_model_content(tr_s(path), has_offset, offset, &output))));
+}
+
+fn h_text_out(content: Str, input: TrInput) -> TrOutput {
+    let r: TrOutResult = tr_text_output(tr_s("R"), content, input);
+    return r.output;
+}
+
+fn h_section_model() {
+    let many: Str = h_many_content();
+    let bigline: Str = str_cat(str_cat(tr_s("first\n"), h_repeat(tr_s("x"), 60000)), tr_s("\nthird\n"));
+    let hugefirst: Str = str_cat(h_repeat(tr_s("y"), 60000), tr_s("\ntail\n"));
+    let hello: Str = tr_s("hello\nworld\n");
+    h_mc("M01", "hello.txt", false, 0, h_text_out(hello, h_in(tr_s("r"))));
+    h_mc("M02", "many.txt", true, 9999, h_text_out(many, h_in_o(tr_s("r"), 9999)));
+    h_mc("M03", "bigline.txt", true, 2, h_text_out(bigline, h_in_o(tr_s("r"), 2)));
+    h_mc("M04", "bigline.txt", true, 5, h_text_out(bigline, h_in_o(tr_s("r"), 2)));
+    h_mc("M05", "hugefirst.txt", true, 3, h_text_out(hugefirst, h_in_o(tr_s("r"), 1)));
+    h_mc("M06", "empty.txt", false, 0, h_text_out(str_empty(), h_in(tr_s("r"))));
+    h_mc("M07", "many.txt", true, 2001, h_text_out(many, h_in_o(tr_s("r"), 2001)));
+    h_mc("M08", "hello.txt", true, 2, h_text_out(hello, h_in_o(tr_s("r"), 2)));
+    let de: Vec<TrDirEntry> = Vec::new();
+    de.push(TrDirEntry { name: tr_s("a.txt"), is_dir: false });
+    de.push(TrDirEntry { name: tr_s("dir/"), is_dir: true });
+    de.push(TrDirEntry { name: tr_s("b.txt"), is_dir: false });
+    let dir_in: TrInput = h_in_ol(tr_s("r"), 2, 1);
+    let dir_out: TrOutResult = tr_directory_page(de, dir_in, tr_s("RES"));
+    h_mc("M09", "somedir", true, 2, dir_out.output);
+    let dir_in2: TrInput = h_in(tr_s("r"));
+    let dir_empty: TrOutResult = tr_directory_page(Vec::new(), dir_in2, tr_s("RES"));
+    h_mc("M10", "emptydir", false, 0, dir_empty.output);
+    h_mc_media("M11", "application/pdf");
+    h_mc_media("M12", "audio/mpeg");
+    h_mc_media("M13", "video/mp4");
+    h_mc_media("M14", "image/png");
+    h_mc_media("M15", "text/plain");
+    h_mc("M16", "crlf.txt", false, 0, h_text_out(mime_unhex("610d0a620d0a630d"), h_in(tr_s("r"))));
+    h_mc("M17", "hello.txt", true, 5, h_text_out(hello, h_in_o(tr_s("r"), 5)));
+}
+
+fn h_mc_media(id: string, mime: string) {
+    let out: TrOutput = tr_empty_output();
+    out.kind = 2;
+    out.m_mime = tr_s(mime);
+    out.m_name = tr_s("n");
+    out.m_uri = tr_s("u");
+    h_mc(id, "media", false, 0, out);
+}
+
+fn h_section_nohome(base: &TrHost) {
+    let host: TrHost = h_variant(base, Vec::new(), Vec::new(), 1);
+    host.has_home = false;
+    let ex: Vec<Str> = Vec::new();
+    ex = h_strs_push(ex, "~");
+    ex = h_strs_push(ex, "~/a");
+    ex = h_strs_push(ex, "~x");
+    let i: i64 = 0;
+    while i < len(ex) {
+        h_line(str_cat(str_cat(str_cat(tr_s("NEXPAND "), h_esc(ex[i])), tr_s(" -> ")), h_esc(tr_expand_home(&host, ex[i]))));
+        i = i + 1;
+    }
+    let p: TrParams = h_params(h_proj());
+    h_exec(&host, p, "N01", h_in(tr_s("~/homefile.txt")));
+    h_exec(&host, p, "N02", h_in(tr_s("~")));
+    h_exec(&host, p, "N03", h_in(tr_s("hello.txt")));
+    h_perm_case(&host, "N04", p, h_in(tr_s("~/homefile.txt")));
+}
+
+fn main() {
+    let host: TrHost = h_build_host();
+    h_section_const();
+    h_section_path(&host);
+    h_section_utf8();
+    h_section_similar();
+    h_section_text();
+    h_section_dirpage();
+    h_section_skilladdr();
+    h_section_perm(&host);
+    h_section_readwhole(&host);
+    h_section_exec(&host);
+    h_section_model();
+    h_section_nohome(&host);
+}

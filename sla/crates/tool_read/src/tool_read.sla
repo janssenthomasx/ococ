@@ -1,0 +1,2516 @@
+// Tool_read -- SLA port of lib/tool_read.ml (the [read] tool:
+// path resolution through File_access, permission requests,
+// text paging with oversized-line excerpts and binary checks,
+// bounded-memory streaming paging, directory paging, skill://
+// virtual paths, missing-path suggestions, model content).
+//
+// Representation mappings (behavior identical):
+//   - OCaml string -> Str (str_util, GAPS.md G1).
+//   - int option / string option -> has_* flag + payload.
+//   - output variant -> TrOutput with kind tag (0 Text,
+//     1 Directory, 2 Media) and per-kind fields.
+//   - (output, string) result -> TrOutResult { ok, err, output }.
+//   - Not_found_path / Unable_read exceptions -> TrReadOutcome
+//     tag (2 / 3) (TODO(G255)).
+//   - Host faces injected (TODO(G250), TODO(G251)): the
+//     filesystem is a TrHost node table (stat/lstat/readdir/
+//     open+read modeled by kernel-style component resolution
+//     over the nodes, symlink depth cap 40), HOME is a host
+//     field, authorize is a deny-rule script, allows_read an
+//     allow set, skill_lookup a skill table, and discover a
+//     record/raise mode whose calls land in the result.
+//   - File_access runs on FaFsFacts derived from the node
+//     table by tr_build_facts (TODO(G252)).
+//   - The streaming reader runs over in-memory content
+//     (TODO(G253)); Printf "%.1f" in size_text is exact
+//     rational round-half-even (TODO(G254)).
+@import "../../str_util/src/str_util.sla"
+@import "../../file_access/src/file_access.sla"
+@import "../../mime/src/mime.sla"
+@import "../../unicode_norm/src/unicode_norm.sla"
+
+// ---------- constants (lib/tool_read.ml) ----------
+
+fn tr_name() -> Str { return str_from_string("read"); }
+fn tr_id() -> Str { return str_from_string("opencode.tool.read"); }
+
+fn tr_description() -> Str {
+    return str_from_string("Read the contents of a file or directory. Supports text files, images, and PDFs. Each text line is prefixed by its 1-based line number as <line>: <content>. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files.");
+}
+
+fn tr_codemode_description() -> Str {
+    return str_from_string("Read a file or directory: text, images, and PDFs. An image or PDF is attached to the execute result even if the program doesn't return it. A call returns one page, at most 2000 lines or 50 KB, and `next` is where the following page starts. Use `Bun.file` to read files without these limits.");
+}
+
+// max_read_lines = 2000, max_read_bytes = 51200,
+// max_media_ingest_bytes = 20971520, excerpt_chars = 2000,
+// tail_lines = 100 (literals at use sites).
+
+// ---------- types ----------
+
+struct TrInput {
+    path: Str,
+    has_offset: bool,
+    offset: i64,
+    has_limit: bool,
+    limit: i64,
+}
+
+struct TrOutput {
+    kind: i64, // 0 Text, 1 Directory, 2 Media
+    t_offset: i64,
+    t_has_next: bool,
+    t_next: i64,
+    t_content: Str,
+    t_line_count: i64,
+    t_has_oversized: bool,
+    t_ov_line: i64,
+    t_ov_bytes: i64,
+    t_ov_excerpt: Str,
+    d_has_next: bool,
+    d_next: i64,
+    d_entries: Vec<Str>,
+    m_mime: Str,
+    m_name: Str,
+    m_uri: Str,
+    m_bytes: Str,
+}
+
+struct TrOutResult {
+    ok: bool,
+    err: Str,
+    output: TrOutput,
+}
+
+struct TrPermReq {
+    action: Str,
+    resources: Vec<Str>,
+    save: Vec<Str>,
+}
+
+struct TrOptReq {
+    has: bool,
+    req: TrPermReq,
+}
+
+struct TrOptStr {
+    has: bool,
+    value: Str,
+}
+
+struct TrSkillFile {
+    name: Str,
+    content: Str,
+}
+
+struct TrSkill {
+    id: Str,
+    approval_resources: Vec<Str>,
+    approval_save: Vec<Str>,
+    manifest: Str,
+    files: Vec<TrSkillFile>,
+}
+
+struct TrDiscover {
+    absolute: Str,
+    is_directory: bool,
+    is_external: bool,
+}
+
+struct TrExecResult {
+    ok: bool,
+    err: Str,
+    output: TrOutput,
+    path: Str,
+    truncated: bool,
+    requests: Vec<TrPermReq>,
+    discover_calls: Vec<TrDiscover>,
+}
+
+// kind codes mirror Unix.file_kind classes: 1 S_REG, 2 S_DIR,
+// 3 S_LNK, 4 other. size is st_size; content holds the file
+// bytes (for an oversized media node it may hold only the
+// first 65536 bytes while size stays true, TODO(G250)).
+struct TrNode {
+    path: Str,
+    kind: i64,
+    target: Str,
+    content: Str,
+    size: i64,
+    entries: Vec<Str>,
+}
+
+struct TrDeny {
+    action: Str,
+    resource: Str,
+}
+
+struct TrHost {
+    has_home: bool,
+    home: Str,
+    nodes: Vec<TrNode>,
+    skills: Vec<TrSkill>,
+    deny: Vec<TrDeny>,
+    allow_read: Vec<Str>,
+    discover_mode: i64, // 0 none, 1 record, 2 record+raise
+    facts: FaFsFacts,
+}
+
+struct TrParams {
+    cwd: Str,
+    has_pd: bool,
+    pd: Str,
+    has_home: bool,
+    home: Str,
+    codemode: bool,
+}
+
+struct TrResolved {
+    err: i64, // 0 ok, 1 ENOENT/ENOTDIR, 2 other (ELOOP)
+    path: Str,
+    kind: i64,
+    size: i64,
+    target: Str,
+    node_index: i64,
+}
+
+struct TrReaddir {
+    ok: bool,
+    entries: Vec<Str>,
+}
+
+struct TrDirEntry {
+    name: Str,
+    is_dir: bool,
+}
+
+struct TrReadOutcome {
+    tag: i64, // 0 ok, 1 error message, 2 Not_found_path, 3 Unable_read
+    err: Str,
+    output: TrOutput,
+    path: Str,
+    truncated: bool,
+}
+
+// ---------- small helpers ----------
+
+fn tr_s(s: string) -> Str { return str_from_string(s); }
+fn tr_len(s: Str) -> i64 { return s.len as i64; }
+fn tr_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn tr_sub(s: Str, start: i64, count: i64) -> Str { return str_sub(s, start as u64, count as u64); }
+fn tr_min(a: i64, b: i64) -> i64 { if a < b { return a; }; return b; }
+fn tr_max(a: i64, b: i64) -> i64 { if a > b { return a; }; return b; }
+fn tr_abs(v: i64) -> i64 { if v < 0 { return 0 - v; }; return v; }
+
+fn tr_i64(v: i64) -> Str {
+    if v == 0 { return tr_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+// String.split_on_char: empties kept, "" -> [""].
+fn tr_split_char(s: Str, c: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let n: i64 = tr_len(s);
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if tr_byte(s, i) == c {
+            out.push(tr_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(tr_sub(s, start, n - start));
+    return out;
+}
+
+// Byte pushes are inlined: a Vec passed by value is copied
+// per call in this frontend, so a push-helper in a loop
+// would copy the whole buffer every iteration.
+fn tr_join_strs(parts: &Vec<Str>, sep: Str) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 {
+            let a: i64 = 0;
+            while a < tr_len(sep) {
+                v.push(tr_byte(sep, a) as u8);
+                a = a + 1;
+            }
+        };
+        let part: Str = parts[i];
+        let b: i64 = 0;
+        while b < tr_len(part) {
+            v.push(tr_byte(part, b) as u8);
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn tr_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < tr_len(s) {
+        let c: i64 = tr_byte(s, i);
+        if c >= 65 && c <= 90 { out.push((c + 32) as u8); }
+        else { out.push(c as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// String.compare: byte-lexicographic, prefix is smaller.
+fn tr_str_cmp(a: Str, b: Str) -> i64 {
+    let n: i64 = tr_min(tr_len(a), tr_len(b));
+    let i: i64 = 0;
+    while i < n {
+        let ca: i64 = tr_byte(a, i);
+        let cb: i64 = tr_byte(b, i);
+        if ca != cb {
+            if ca < cb { return -1; };
+            return 1;
+        };
+        i = i + 1;
+    }
+    if tr_len(a) == tr_len(b) { return 0; };
+    if tr_len(a) < tr_len(b) { return -1; };
+    return 1;
+}
+
+fn tr_strs_contains(parts: &Vec<Str>, value: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(parts) {
+        if str_equal(parts[i], value) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tr_clone_strs(parts: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) { out.push(parts[i]); i = i + 1; }
+    return out;
+}
+
+fn tr_starts_with(s: Str, prefix: Str) -> bool {
+    if tr_len(s) < tr_len(prefix) { return false; };
+    return str_equal(tr_sub(s, 0, tr_len(prefix)), prefix);
+}
+
+fn tr_empty_output() -> TrOutput {
+    return TrOutput {
+        kind: 0,
+        t_offset: 0, t_has_next: false, t_next: 0, t_content: str_empty(),
+        t_line_count: 0, t_has_oversized: false, t_ov_line: 0, t_ov_bytes: 0,
+        t_ov_excerpt: str_empty(),
+        d_has_next: false, d_next: 0, d_entries: Vec::new(),
+        m_mime: str_empty(), m_name: str_empty(), m_uri: str_empty(),
+        m_bytes: str_empty(),
+    };
+}
+
+fn tr_err_result(message: Str) -> TrOutResult {
+    return TrOutResult { ok: false, err: message, output: tr_empty_output() };
+}
+
+fn tr_ok_result(output: TrOutput) -> TrOutResult {
+    return TrOutResult { ok: true, err: str_empty(), output: output };
+}
+
+fn tr_text_output_make(offset: i64, has_next: bool, next: i64, content: Str, line_count: i64, has_ov: bool, ov_line: i64, ov_bytes: i64, ov_excerpt: Str) -> TrOutput {
+    let out: TrOutput = tr_empty_output();
+    out.kind = 0;
+    out.t_offset = offset;
+    out.t_has_next = has_next;
+    out.t_next = next;
+    out.t_content = content;
+    out.t_line_count = line_count;
+    out.t_has_oversized = has_ov;
+    out.t_ov_line = ov_line;
+    out.t_ov_bytes = ov_bytes;
+    out.t_ov_excerpt = ov_excerpt;
+    return out;
+}
+
+// ---------- path handling ----------
+
+fn tr_is_absolute(path: Str) -> bool {
+    return tr_len(path) > 0 && tr_byte(path, 0) == 47;
+}
+
+fn tr_expand_home(host: &TrHost, path: Str) -> Str {
+    if str_equal(path, tr_s("~")) {
+        if host.has_home { return host.home; };
+        return path;
+    };
+    if tr_len(path) >= 2 && str_equal(tr_sub(path, 0, 2), tr_s("~/")) {
+        if host.has_home {
+            return str_cat(host.home, tr_sub(path, 1, tr_len(path) - 1));
+        };
+        return path;
+    };
+    return path;
+}
+
+fn tr_normalize(path: Str) -> Str {
+    let absolute: bool = tr_is_absolute(path);
+    let parts: Vec<Str> = tr_split_char(path, 47);
+    let stack: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if str_equal(part, str_empty()) || str_equal(part, tr_s(".")) {
+        } else if str_equal(part, tr_s("..")) {
+            if len(stack) > 0 {
+                let _popped: Str = stack.pop().unwrap();
+            } else if !absolute {
+                stack.push(tr_s(".."));
+            };
+        } else {
+            stack.push(part);
+        };
+        i = i + 1;
+    }
+    let joined: Str = tr_join_strs(&stack, tr_s("/"));
+    if absolute { return str_cat(tr_s("/"), joined); };
+    if str_equal(joined, str_empty()) { return tr_s("."); };
+    return joined;
+}
+
+fn tr_resolve_lex(host: &TrHost, cwd: Str, path: Str) -> Str {
+    let expanded: Str = tr_expand_home(host, path);
+    if tr_is_absolute(expanded) { return tr_normalize(expanded); };
+    return tr_normalize(str_cat(str_cat(cwd, tr_s("/")), expanded));
+}
+
+fn tr_contains(root: Str, path: Str) -> bool {
+    if str_equal(root, path) { return true; };
+    return tr_len(path) > tr_len(root)
+        && str_equal(tr_sub(path, 0, tr_len(root) + 1), str_cat(root, tr_s("/")));
+}
+
+fn tr_resource_of(cwd: Str, absolute: Str) -> Str {
+    if tr_contains(cwd, absolute) {
+        if str_equal(absolute, cwd) { return tr_s("."); };
+        return tr_sub(absolute, tr_len(cwd) + 1, tr_len(absolute) - tr_len(cwd) - 1);
+    };
+    return absolute;
+}
+
+fn tr_rindex(s: Str, c: i64) -> i64 {
+    let i: i64 = tr_len(s) - 1;
+    while i >= 0 {
+        if tr_byte(s, i) == c { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn tr_dirname(path: Str) -> Str {
+    let idx: i64 = tr_rindex(path, 47);
+    if idx < 0 { return tr_s("."); };
+    if idx == 0 { return tr_s("/"); };
+    return tr_sub(path, 0, idx);
+}
+
+fn tr_basename(path: Str) -> Str {
+    let idx: i64 = tr_rindex(path, 47);
+    if idx < 0 { return path; };
+    return tr_sub(path, idx + 1, tr_len(path) - idx - 1);
+}
+
+// ---------- UTF-8 lossy ----------
+
+// TextDecoder semantics: strip BOM, replace invalid UTF-8.
+// The cp seed mirrors the original's (0x7f lsr len) formula
+// bug-for-bug (TODO(G256)); validity outcomes are identical.
+fn tr_utf8_lossy(text_in: Str) -> Str {
+    let text: Str = text_in;
+    if tr_len(text) >= 3
+        && tr_byte(text, 0) == 239 && tr_byte(text, 1) == 187 && tr_byte(text, 2) == 191 {
+        text = tr_sub(text, 3, tr_len(text) - 3);
+    };
+    let n: i64 = tr_len(text);
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = tr_byte(text, i);
+        let slen: i64 = 0;
+        let mincp: i64 = 0;
+        if c < 128 { slen = 1; mincp = 0; }
+        else if c >= 194 && c <= 223 { slen = 2; mincp = 128; }
+        else if c >= 224 && c <= 239 { slen = 3; mincp = 2048; }
+        else if c >= 240 && c <= 244 { slen = 4; mincp = 65536; };
+        if slen == 0 || i + slen > n {
+            out.push(239 as u8); out.push(191 as u8); out.push(189 as u8);
+            i = i + 1;
+        } else {
+            let cp: i64 = c & (127 >> slen);
+            let ok: bool = true;
+            let j: i64 = 1;
+            while j < slen {
+                let cc: i64 = tr_byte(text, i + j);
+                if cc < 128 || cc > 191 { ok = false; }
+                else { cp = (cp << 6) | (cc & 63); };
+                j = j + 1;
+            }
+            if !ok || cp < mincp || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+                out.push(239 as u8); out.push(191 as u8); out.push(189 as u8);
+                i = i + 1;
+            } else {
+                let k: i64 = 0;
+                while k < slen {
+                    out.push(tr_byte(text, i + k) as u8);
+                    k = k + 1;
+                }
+                i = i + slen;
+            };
+        };
+    }
+    return str_from_vec(out);
+}
+
+// ---------- host filesystem model (TODO(G250)) ----------
+
+// The node table is sorted by path (host contract,
+// TODO(G250)); lookup is a binary search.
+fn tr_node_index(host: &TrHost, path: Str) -> i64 {
+    let lo: i64 = 0;
+    let hi: i64 = len(host.nodes);
+    while lo < hi {
+        let mid: i64 = (lo + hi) / 2;
+        let c: i64 = tr_str_cmp(host.nodes[mid].path, path);
+        if c == 0 { return mid; };
+        if c < 0 { lo = mid + 1; } else { hi = mid; };
+    }
+    return -1;
+}
+
+fn tr_components(path: Str) -> Vec<Str> {
+    let parts: Vec<Str> = tr_split_char(path, 47);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if !str_equal(parts[i], str_empty()) { out.push(parts[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tr_join_path(dir: Str, name: Str) -> Str {
+    if str_equal(dir, tr_s("/")) { return str_cat(tr_s("/"), name); };
+    return str_cat(str_cat(dir, tr_s("/")), name);
+}
+
+fn tr_resolved_err(err: i64) -> TrResolved {
+    return TrResolved {
+        err: err, path: str_empty(), kind: 0, size: 0,
+        target: str_empty(), node_index: -1,
+    };
+}
+
+// Kernel-style component resolution over the node table:
+// symlinks substitute (depth cap 40 -> ELOOP), a non-directory
+// in a middle component is ENOTDIR, a missing component is
+// ENOENT. follow_final=false is lstat.
+fn tr_resolve_fs(host: &TrHost, path: Str, follow_final: bool) -> TrResolved {
+    let pending: Vec<Str> = tr_components(path);
+    let head: i64 = 0;
+    let resolved: Str = tr_s("/");
+    let last_idx: i64 = tr_node_index(host, resolved);
+    let depth: i64 = 0;
+    while head < len(pending) {
+        let comp: Str = pending[head];
+        head = head + 1;
+        if str_equal(comp, tr_s(".")) {
+        } else if str_equal(comp, tr_s("..")) {
+            resolved = fa_dirname(resolved);
+            last_idx = tr_node_index(host, resolved);
+        } else {
+            let cand: Str = tr_join_path(resolved, comp);
+            let idx: i64 = tr_node_index(host, cand);
+            if idx < 0 { return tr_resolved_err(1); };
+            let node_kind: i64 = host.nodes[idx].kind;
+            let node_target: Str = host.nodes[idx].target;
+            let is_last: bool = head >= len(pending);
+            if node_kind == 3 && (!is_last || follow_final) {
+                depth = depth + 1;
+                if depth > 40 { return tr_resolved_err(2); };
+                let tcomps: Vec<Str> = tr_components(node_target);
+                let newp: Vec<Str> = Vec::new();
+                let a: i64 = 0;
+                while a < len(tcomps) { newp.push(tcomps[a]); a = a + 1; }
+                let b: i64 = head;
+                while b < len(pending) { newp.push(pending[b]); b = b + 1; }
+                if tr_is_absolute(node_target) { resolved = tr_s("/"); };
+                pending = newp;
+                head = 0;
+            } else if node_kind != 2 && !is_last {
+                return tr_resolved_err(1);
+            } else {
+                resolved = cand;
+                last_idx = idx;
+            };
+        };
+    }
+    if last_idx < 0 { return tr_resolved_err(1); };
+    return TrResolved {
+        err: 0, path: resolved, kind: host.nodes[last_idx].kind,
+        size: host.nodes[last_idx].size,
+        target: host.nodes[last_idx].target, node_index: last_idx,
+    };
+}
+
+fn tr_stat(host: &TrHost, path: Str) -> TrResolved {
+    return tr_resolve_fs(host, path, true);
+}
+
+fn tr_lstat(host: &TrHost, path: Str) -> TrResolved {
+    return tr_resolve_fs(host, path, false);
+}
+
+fn tr_readdir(host: &TrHost, path: Str) -> TrReaddir {
+    let st: TrResolved = tr_stat(host, path);
+    if st.err != 0 || st.kind != 2 {
+        return TrReaddir { ok: false, entries: Vec::new() };
+    };
+    let out: Vec<Str> = Vec::new();
+    let src: Vec<Str> = host.nodes[st.node_index].entries;
+    let i: i64 = 0;
+    while i < len(src) { out.push(src[i]); i = i + 1; }
+    return TrReaddir { ok: true, entries: out };
+}
+
+fn tr_allows_read(host: &TrHost, resource: Str) -> bool {
+    return tr_strs_contains(&host.allow_read, resource);
+}
+
+// ---------- File_access facts (TODO(G252)) ----------
+
+struct TrFactOut {
+    has: bool,
+    entry: FaFsEntry,
+}
+
+fn tr_lstat_entry(host: &TrHost, path: Str) -> TrFactOut {
+    let l: TrResolved = tr_lstat(host, path);
+    if l.err != 0 {
+        return TrFactOut {
+            has: false,
+            entry: FaFsEntry {
+                path: path, kind: 0, target: str_empty(),
+                has_real: false, real: str_empty(),
+            },
+        };
+    };
+    let full: TrResolved = tr_stat(host, path);
+    let has_real: bool = full.err == 0;
+    let real: Str = str_empty();
+    if has_real { real = full.path; };
+    return TrFactOut {
+        has: true,
+        entry: FaFsEntry {
+            path: path, kind: l.kind, target: l.target,
+            has_real: has_real, real: real,
+        },
+    };
+}
+
+fn tr_ancestors(path: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(tr_s("/"));
+    let comps: Vec<Str> = tr_components(path);
+    let cur: Str = tr_s("/");
+    let i: i64 = 0;
+    while i < len(comps) {
+        cur = tr_join_path(cur, comps[i]);
+        out.push(cur);
+        i = i + 1;
+    }
+    return out;
+}
+
+// One symlink substitution step on the first link component.
+fn tr_link_step(host: &TrHost, path: Str) -> TrOptStr {
+    let comps: Vec<Str> = tr_components(path);
+    let prefix: Str = tr_s("/");
+    let i: i64 = 0;
+    while i < len(comps) {
+        let comp: Str = comps[i];
+        if str_equal(comp, tr_s(".")) {
+            i = i + 1;
+        } else if str_equal(comp, tr_s("..")) {
+            prefix = fa_dirname(prefix);
+            i = i + 1;
+        } else {
+            let cand: Str = tr_join_path(prefix, comp);
+            let idx: i64 = tr_node_index(host, cand);
+            if idx < 0 { return TrOptStr { has: false, value: str_empty() }; };
+            let node_kind: i64 = host.nodes[idx].kind;
+            if node_kind == 3 {
+                let base: Str = host.nodes[idx].target;
+                if !tr_is_absolute(base) { base = tr_join_path(prefix, base); };
+                let j: i64 = i + 1;
+                while j < len(comps) {
+                    base = str_cat(str_cat(base, tr_s("/")), comps[j]);
+                    j = j + 1;
+                }
+                return TrOptStr { has: true, value: fa_normalize_absolute(base) };
+            };
+            if node_kind != 2 { return TrOptStr { has: false, value: str_empty() }; };
+            prefix = cand;
+            i = i + 1;
+        };
+    }
+    return TrOptStr { has: false, value: str_empty() };
+}
+
+fn tr_add_path(paths: &Vec<Str>, p: Str) {
+    if !tr_strs_contains(paths, p) { paths.push(p); };
+}
+
+// Facts for every path fa_resolve / fa_external_boundary /
+// fa_project_root can query from the seeds: ancestors,
+// symlink-substituted variants, and .git/.hg joins, closed
+// under iteration.
+fn tr_facts_close(host: &TrHost, paths: &Vec<Str>) {
+    let round: i64 = 0;
+    while round < 40 {
+        let n: i64 = len(paths);
+        let k: i64 = 0;
+        while k < n {
+            let p: Str = paths[k];
+            let ancs: Vec<Str> = tr_ancestors(p);
+            let a: i64 = 0;
+            while a < len(ancs) { tr_add_path(paths, ancs[a]); a = a + 1; }
+            let ls: TrOptStr = tr_link_step(host, p);
+            if ls.has { tr_add_path(paths, ls.value); };
+            k = k + 1;
+        }
+        if len(paths) == n { round = 40; } else { round = round + 1; };
+    }
+}
+
+// Facts seeded from every node path, closed under ancestors
+// and symlink-substitution steps, plus .git/.hg joins at
+// directory levels (project_root walks directory ancestors;
+// joins of joins would explode the closure). Every lstat
+// fa_resolve can succeed on is covered: queries on missing
+// paths correctly find no entry, and symlink-prefix queries
+// resolve through the link entries exactly as the kernel
+// walk in fa_real_prefix does (TODO(G252)).
+fn tr_build_facts(host: &TrHost) -> FaFsFacts {
+    let paths: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(host.nodes) {
+        tr_add_path(&paths, host.nodes[i].path);
+        i = i + 1;
+    }
+    tr_facts_close(host, &paths);
+    let n: i64 = len(paths);
+    let k: i64 = 0;
+    while k < n {
+        let l: TrResolved = tr_lstat(host, paths[k]);
+        if l.err == 0 && l.kind == 2 {
+            tr_add_path(&paths, tr_join_path(paths[k], tr_s(".git")));
+            tr_add_path(&paths, tr_join_path(paths[k], tr_s(".hg")));
+        };
+        k = k + 1;
+    }
+    tr_facts_close(host, &paths);
+    let entries: Vec<FaFsEntry> = Vec::new();
+    let m: i64 = 0;
+    while m < len(paths) {
+        let f: TrFactOut = tr_lstat_entry(host, paths[m]);
+        if f.has { entries.push(f.entry); };
+        m = m + 1;
+    }
+    return FaFsFacts { entries: entries };
+}
+
+// ---------- access context / permission requests ----------
+
+fn tr_home_of(host: &TrHost, params: TrParams) -> Str {
+    if params.has_home { return params.home; };
+    if host.has_home { return host.home; };
+    return params.cwd;
+}
+
+fn tr_resolve_target(host: &TrHost, params: TrParams, has_kind: bool, kind: FaKind, path: Str) -> FaTarget {
+    let home0: Str = tr_home_of(host, params);
+    let pd: Str = params.cwd;
+    if params.has_pd { pd = params.pd; }
+    else {
+        match fa_project_root(&host.facts, params.cwd) {
+            Some(r) => { pd = r; },
+            None => {}
+        }
+    };
+    let ctx: FaContext = FaContext {
+        directory: params.cwd,
+        project_directory: pd,
+        home: home0,
+        environment_id: tr_s("local"),
+        facts: host.facts,
+        ready: true,
+    };
+    return fa_resolve(&ctx, has_kind, kind, false, str_empty(), path);
+}
+
+fn tr_external_request(target: FaTarget) -> TrOptReq {
+    if !target.has_external {
+        return TrOptReq {
+            has: false,
+            req: TrPermReq { action: str_empty(), resources: Vec::new(), save: Vec::new() },
+        };
+    };
+    let ext: FaExternalDirectory = target.external_directory;
+    let resources: Vec<Str> = Vec::new();
+    resources.push(ext.resource);
+    let save: Vec<Str> = Vec::new();
+    if ext.has_save { save.push(ext.save); } else { save.push(ext.resource); };
+    return TrOptReq {
+        has: true,
+        req: TrPermReq {
+            action: tr_s("external_directory"),
+            resources: resources,
+            save: save,
+        },
+    };
+}
+
+fn tr_permission_requests(host: &TrHost, params: TrParams, input: TrInput) -> Vec<TrPermReq> {
+    let target: FaTarget = tr_resolve_target(host, params, false, FaKind::FaFile, input.path);
+    let out: Vec<TrPermReq> = Vec::new();
+    let ext: TrOptReq = tr_external_request(target);
+    if ext.has { out.push(ext.req); };
+    let resources: Vec<Str> = Vec::new();
+    resources.push(target.resource);
+    let save: Vec<Str> = Vec::new();
+    save.push(tr_s("*"));
+    out.push(TrPermReq { action: tr_s("read"), resources: resources, save: save });
+    return out;
+}
+
+// ---------- helpers ----------
+
+struct TrReadWhole {
+    ok: bool,
+    content: Str,
+}
+
+// read_whole over the node table; the original raises
+// Sys_error on a missing/unreadable path (TODO(G255)).
+fn tr_read_whole(host: &TrHost, path: Str) -> TrReadWhole {
+    let st: TrResolved = tr_stat(host, path);
+    if st.err != 0 || st.kind != 1 {
+        return TrReadWhole { ok: false, content: str_empty() };
+    };
+    let take: i64 = tr_min(host.nodes[st.node_index].size,
+        tr_len(host.nodes[st.node_index].content));
+    return TrReadWhole {
+        ok: true,
+        content: tr_sub(host.nodes[st.node_index].content, 0, take),
+    };
+}
+
+fn tr_media_mime(bytes: Str) -> TrOptStr {
+    match mime_detect_media(bytes) {
+        Some(m) => {
+            if str_equal(m, tr_s("image/png")) || str_equal(m, tr_s("image/jpeg"))
+                || str_equal(m, tr_s("image/gif")) || str_equal(m, tr_s("image/webp"))
+                || str_equal(m, tr_s("application/pdf")) || mime_in_audio_video(m) {
+                return TrOptStr { has: true, value: m };
+            };
+            return TrOptStr { has: false, value: str_empty() };
+        },
+        None => { return TrOptStr { has: false, value: str_empty() }; }
+    }
+    return TrOptStr { has: false, value: str_empty() };
+}
+
+// First 2000 UTF-8 code points (step by lead byte).
+fn tr_excerpt(text: Str) -> Str {
+    let n: i64 = tr_len(text);
+    let i: i64 = 0;
+    let count: i64 = 0;
+    while i < n && count < 2000 {
+        let c: i64 = tr_byte(text, i);
+        let step: i64 = 4;
+        if c < 128 { step = 1; }
+        else if c < 224 { step = 2; }
+        else if c < 240 { step = 3; };
+        i = tr_min(n, i + step);
+        count = count + 1;
+    }
+    return tr_sub(text, 0, i);
+}
+
+fn tr_strip_cr(line: Str) -> Str {
+    let n: i64 = tr_len(line);
+    if n > 0 && tr_byte(line, n - 1) == 13 { return tr_sub(line, 0, n - 1); };
+    return line;
+}
+
+fn tr_split_lines(content: Str) -> Vec<Str> {
+    if str_equal(content, str_empty()) { return Vec::new(); };
+    let lines: Vec<Str> = tr_split_char(content, 10);
+    if len(lines) > 0 && str_equal(lines[len(lines) - 1], str_empty()) {
+        let _popped: Str = lines.pop().unwrap();
+    };
+    return lines;
+}
+
+fn tr_count_lines_text(content: Str) -> i64 {
+    let n: i64 = tr_len(content);
+    if n == 0 { return 0; };
+    let count: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if tr_byte(content, i) == 10 { count = count + 1; };
+        i = i + 1;
+    }
+    if tr_byte(content, n - 1) == 10 { return count; };
+    return count + 1;
+}
+
+// ---------- missing path suggestions ----------
+
+// Decode UTF-8 code points; invalid bytes decode as their
+// own byte value (continuation bytes are masked, not checked).
+fn tr_codepoints(s: Str) -> Vec<i64> {
+    let n: i64 = tr_len(s);
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = tr_byte(s, i);
+        let slen: i64 = 1;
+        let cp: i64 = c;
+        if c < 128 {
+            slen = 1; cp = c;
+        } else if c >= 194 && c <= 223 && i + 1 < n {
+            slen = 2;
+            cp = ((c & 31) << 6) | (tr_byte(s, i + 1) & 63);
+        } else if c >= 224 && c <= 239 && i + 2 < n {
+            slen = 3;
+            cp = ((c & 15) << 12) | ((tr_byte(s, i + 1) & 63) << 6)
+                | (tr_byte(s, i + 2) & 63);
+        } else if c >= 240 && c <= 244 && i + 3 < n {
+            slen = 4;
+            cp = ((c & 7) << 18) | ((tr_byte(s, i + 1) & 63) << 12)
+                | ((tr_byte(s, i + 2) & 63) << 6) | (tr_byte(s, i + 3) & 63);
+        };
+        out.push(cp);
+        i = i + slen;
+    }
+    return out;
+}
+
+fn tr_canonical(name: Str) -> Vec<i64> {
+    let cps: Vec<i64> = tr_codepoints(name);
+    let mapped: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cps) {
+        let cp: i64 = cps[i];
+        if cp == 160 || cp == 8239 { mapped.push(32); }
+        else if cp == 8216 || cp == 8217 { mapped.push(39); }
+        else { mapped.push(cp); };
+        i = i + 1;
+    }
+    return unicode_norm_decompose(mapped);
+}
+
+fn tr_cps_equal(a: &Vec<i64>, b: &Vec<i64>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i: i64 = 0;
+    while i < len(a) {
+        if a[i] != b[i] { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tr_extname(name: Str) -> Str {
+    let n: i64 = tr_len(name);
+    let idx: i64 = tr_rindex(name, 46);
+    if idx < 0 { return str_empty(); };
+    if idx == 0 { return str_empty(); };
+    let all_dots: bool = true;
+    let j: i64 = 0;
+    while j < idx {
+        if tr_byte(name, j) != 46 { all_dots = false; };
+        j = j + 1;
+    }
+    if all_dots { return str_empty(); };
+    return tr_sub(name, idx, n - idx);
+}
+
+fn tr_stem(name: Str) -> Str {
+    let ext: Str = tr_extname(name);
+    let stem: Str = tr_sub(name, 0, tr_len(name) - tr_len(ext));
+    if str_equal(stem, str_empty()) { return name; };
+    return stem;
+}
+
+fn tr_edit_distance(a: Str, b: Str) -> i64 {
+    let la: i64 = tr_len(a);
+    let lb: i64 = tr_len(b);
+    let previous: Vec<i64> = Vec::new();
+    let j: i64 = 0;
+    while j <= lb { previous.push(j); j = j + 1; }
+    let current: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    while k <= lb { current.push(0); k = k + 1; }
+    let i: i64 = 1;
+    while i <= la {
+        current[0] = i;
+        let jj: i64 = 1;
+        while jj <= lb {
+            let subst: i64 = previous[jj - 1];
+            if tr_byte(a, i - 1) != tr_byte(b, jj - 1) { subst = subst + 1; };
+            current[jj] = tr_min(tr_min(previous[jj] + 1, current[jj - 1] + 1), subst);
+            jj = jj + 1;
+        }
+        let m: i64 = 0;
+        while m <= lb { previous[m] = current[m]; m = m + 1; }
+        i = i + 1;
+    }
+    return previous[lb];
+}
+
+fn tr_contains_sub(haystack: Str, needle: Str) -> bool {
+    let h: i64 = tr_len(haystack);
+    let n: i64 = tr_len(needle);
+    if n == 0 { return true; };
+    let i: i64 = 0;
+    while i + n <= h {
+        if str_equal(tr_sub(haystack, i, n), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+struct TrScored {
+    rank: i64,
+    dist: i64,
+    entry: Str,
+}
+
+fn tr_scored_cmp(a: &TrScored, b: &TrScored) -> i64 {
+    if a.rank != b.rank {
+        if a.rank < b.rank { return -1; };
+        return 1;
+    };
+    if a.dist != b.dist {
+        if a.dist < b.dist { return -1; };
+        return 1;
+    };
+    return tr_str_cmp(a.entry, b.entry);
+}
+
+fn tr_cps_equal_cand(cand: Str, canon_name: &Vec<i64>) -> bool {
+    let cc: Vec<i64> = tr_canonical(cand);
+    return tr_cps_equal(&cc, canon_name);
+}
+
+fn tr_similar(names: &Vec<Str>, requested: Str) -> Vec<Str> {
+    let name: Str = tr_lower(requested);
+    let wanted: Str = tr_stem(name);
+    let typos: i64 = 2;
+    if tr_len(wanted) < 3 { typos = 0; }
+    else if tr_len(wanted) < 5 { typos = 1; };
+    let canon_name: Vec<i64> = tr_canonical(name);
+    let scored: Vec<TrScored> = Vec::new();
+    let i: i64 = 0;
+    while i < len(names) {
+        let entry: Str = names[i];
+        if !str_equal(entry, requested) {
+            let cand: Str = tr_lower(entry);
+            let rank: i64 = 0;
+            if str_equal(cand, name) {
+                rank = 1;
+            } else if tr_cps_equal_cand(cand, &canon_name) {
+                rank = 0;
+            } else {
+                let found: Str = tr_stem(cand);
+                if str_equal(found, wanted) {
+                    rank = 2;
+                } else if tr_min(tr_len(found), tr_len(wanted)) >= 3
+                    && (tr_contains_sub(cand, name) || tr_contains_sub(name, cand)
+                        || tr_contains_sub(found, wanted) || tr_contains_sub(wanted, found)) {
+                    rank = 3;
+                } else if typos > 0
+                    && tr_abs(tr_len(found) - tr_len(wanted)) <= typos
+                    && tr_edit_distance(found, wanted) <= typos {
+                    rank = 4;
+                };
+            };
+            if rank > 0 {
+                scored.push(TrScored {
+                    rank: rank,
+                    dist: tr_edit_distance(cand, name),
+                    entry: entry,
+                });
+            };
+        };
+        i = i + 1;
+    }
+    // Stable insertion sort by (rank, dist, entry).
+    let s: i64 = 1;
+    while s < len(scored) {
+        let item: TrScored = scored[s];
+        let t: i64 = s - 1;
+        while t >= 0 && tr_scored_cmp(&scored[t], &item) > 0 {
+            scored[t + 1] = scored[t];
+            t = t - 1;
+        }
+        scored[t + 1] = item;
+        s = s + 1;
+    }
+    let out: Vec<Str> = Vec::new();
+    let u: i64 = 0;
+    while u < len(scored) && u < 3 {
+        out.push(scored[u].entry);
+        u = u + 1;
+    }
+    return out;
+}
+
+struct TrListing {
+    kind: i64, // 0 Found, 1 Missing_folder, 2 Unknown_folder
+    names: Vec<Str>,
+}
+
+fn tr_listing(host: &TrHost, dir: Str) -> TrListing {
+    let rd: TrReaddir = tr_readdir(host, dir);
+    if rd.ok { return TrListing { kind: 0, names: rd.entries }; };
+    let st: TrResolved = tr_stat(host, dir);
+    if st.err == 1 { return TrListing { kind: 1, names: Vec::new() }; };
+    return TrListing { kind: 2, names: Vec::new() };
+}
+
+fn tr_did_you_mean(suggestions: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if len(suggestions) == 0 { return out; };
+    let first3: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(suggestions) && i < 3 {
+        first3.push(suggestions[i]);
+        i = i + 1;
+    }
+    out.push(str_cat(tr_s("Did you mean one of these?\n"), tr_join_strs(&first3, tr_s("\n"))));
+    return out;
+}
+
+fn tr_reroot(host: &TrHost, params: TrParams, input: Str, target: FaTarget) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let root: Str = tr_normalize(params.cwd);
+    if tr_contains(root, target.absolute)
+        || !tr_contains(tr_dirname(root), target.absolute) {
+        return out;
+    };
+    let parent: Str = tr_dirname(root);
+    let relative: Str = str_empty();
+    if str_equal(parent, tr_s("/")) {
+        relative = tr_sub(target.absolute, 1, tr_len(target.absolute) - 1);
+    } else {
+        relative = tr_sub(target.absolute, tr_len(parent) + 1,
+            tr_len(target.absolute) - tr_len(parent) - 1);
+    };
+    let candidate: Str = tr_normalize(str_cat(str_cat(root, tr_s("/")), relative));
+    let st: TrResolved = tr_stat(host, candidate);
+    if st.err != 0 { return out; };
+    let resource: Str = tr_resource_of(params.cwd, candidate);
+    if !tr_allows_read(host, resource) { return out; };
+    if tr_is_absolute(input) || tr_starts_with(input, tr_s("~/")) {
+        out.push(candidate);
+    } else {
+        out.push(resource);
+    };
+    return out;
+}
+
+fn tr_join_suggestion(dir: Str, entry: Str) -> Str {
+    if str_equal(dir, tr_s(".")) { return entry; };
+    if str_equal(dir, tr_s("/")) { return str_cat(tr_s("/"), entry); };
+    return str_cat(str_cat(dir, tr_s("/")), entry);
+}
+
+fn tr_plain_missing(input: Str, moved: &Vec<Str>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(str_cat(tr_s("File not found: "), input));
+    let dym: Vec<Str> = tr_did_you_mean(moved);
+    let i: i64 = 0;
+    while i < len(dym) { parts.push(dym[i]); i = i + 1; }
+    return tr_join_strs(&parts, tr_s("\n\n"));
+}
+
+fn tr_missing_message(host: &TrHost, params: TrParams, input: Str, target: FaTarget) -> Str {
+    let moved: Vec<Str> = tr_reroot(host, params, input, target);
+    let folder: Str = tr_dirname(target.absolute);
+    let lst: TrListing = tr_listing(host, folder);
+    if lst.kind == 0 {
+        let sim: Vec<Str> = tr_similar(&lst.names, tr_basename(input));
+        let suggestions: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(moved) { suggestions.push(moved[i]); i = i + 1; }
+        let dir_in: Str = tr_dirname(input);
+        let j: i64 = 0;
+        while j < len(sim) {
+            suggestions.push(tr_join_suggestion(dir_in, sim[j]));
+            j = j + 1;
+        }
+        let parts: Vec<Str> = Vec::new();
+        parts.push(str_cat(tr_s("File not found: "), input));
+        let dym: Vec<Str> = tr_did_you_mean(&suggestions);
+        let k: i64 = 0;
+        while k < len(dym) { parts.push(dym[k]); k = k + 1; }
+        return tr_join_strs(&parts, tr_s("\n\n"));
+    };
+    if lst.kind == 2 { return tr_plain_missing(input, &moved); };
+    // Missing_folder: walk up.
+    let child: Str = folder;
+    let parent: Str = tr_dirname(folder);
+    while true {
+        if str_equal(parent, child) { return tr_plain_missing(input, &moved); };
+        let pl: TrListing = tr_listing(host, parent);
+        if pl.kind == 2 { return tr_plain_missing(input, &moved); };
+        if pl.kind == 0 {
+            let sim: Vec<Str> = tr_similar(&pl.names, tr_basename(child));
+            let suggestions: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(moved) { suggestions.push(moved[i]); i = i + 1; }
+            let j: i64 = 0;
+            while j < len(sim) {
+                suggestions.push(tr_join_suggestion(parent, sim[j]));
+                j = j + 1;
+            }
+            let parts: Vec<Str> = Vec::new();
+            parts.push(str_cat(tr_s("File not found: "), input));
+            parts.push(str_cat(str_cat(str_cat(
+                tr_s("The folder "), child),
+                tr_s(" does not exist. The nearest folder that does is ")),
+                str_cat(parent, tr_s("."))));
+            let dym: Vec<Str> = tr_did_you_mean(&suggestions);
+            let k: i64 = 0;
+            while k < len(dym) { parts.push(dym[k]); k = k + 1; }
+            return tr_join_strs(&parts, tr_s("\n\n"));
+        };
+        child = parent;
+        parent = tr_dirname(parent);
+    }
+    return tr_plain_missing(input, &moved);
+}
+
+// ---------- text paging ----------
+
+struct TrRawLine {
+    start: i64,
+    text: Str,
+    newline: bool,
+}
+
+struct TrPageLine {
+    no: i64,
+    text: Str,
+}
+
+fn tr_line_end(content: Str, line: &TrRawLine) -> i64 {
+    let end: i64 = line.start + tr_len(line.text);
+    if line.newline { end = end + 1; };
+    let raw_end: i64 = line.start + tr_len(line.text);
+    if raw_end < tr_len(content) && tr_byte(content, raw_end) == 13 {
+        end = end + 1;
+    };
+    return end;
+}
+
+fn tr_binary_err(resource: Str) -> TrOutResult {
+    return tr_err_result(str_cat(tr_s("Cannot read binary file: "), resource));
+}
+
+fn tr_text_output(resource: Str, content: Str, input: TrInput) -> TrOutResult {
+    let n: i64 = tr_len(content);
+    let lines: Vec<TrRawLine> = Vec::new();
+    let start: i64 = 0;
+    while start < n {
+        let idx: i64 = str_find_byte(content, start as u64, 10);
+        if idx >= 0 {
+            lines.push(TrRawLine {
+                start: start,
+                text: tr_strip_cr(tr_sub(content, start, idx - start)),
+                newline: true,
+            });
+            start = idx + 1;
+        } else {
+            lines.push(TrRawLine {
+                start: start,
+                text: tr_strip_cr(tr_sub(content, start, n - start)),
+                newline: false,
+            });
+            start = n;
+        };
+    }
+    let total: i64 = len(lines);
+    let first_nul: i64 = str_find_byte(content, 0, 0);
+    if !input.has_offset && !input.has_limit && n <= 51200 && total <= 2000 {
+        if first_nul >= 0 { return tr_binary_err(resource); };
+        return tr_ok_result(tr_text_output_make(1, false, 0,
+            tr_utf8_lossy(content), total, false, 0, 0, str_empty()));
+    };
+    let requested: i64 = 1;
+    if input.has_offset { requested = input.offset; };
+    if requested == 0 { requested = 1; };
+    let limit: i64 = 2000;
+    if input.has_limit { limit = input.limit; };
+    limit = tr_min(limit, 2000);
+    let from: i64 = requested;
+    let tail: bool = false;
+    if requested < 0 {
+        from = tr_max(1, total + 1 + requested);
+    } else if requested > total && total > 0 {
+        let want: i64 = 100;
+        if input.has_limit { want = input.limit; };
+        from = tr_max(1, total + 1 - tr_min(want, 100));
+        tail = true;
+    };
+    // collect over selected lines (no >= from)
+    let page: Vec<TrPageLine> = Vec::new();
+    let size: i64 = 0;
+    let count: i64 = 0;
+    let consumed: i64 = 0;
+    let has_next: bool = false;
+    let next: i64 = 0;
+    let has_ov: bool = false;
+    let ov_line: i64 = 0;
+    let ov_bytes: i64 = 0;
+    let ov_excerpt: Str = str_empty();
+    let stop: bool = false;
+    let li: i64 = 0;
+    while li < total && !stop {
+        let no: i64 = li + 1;
+        if no >= from {
+            let line: TrRawLine = lines[li];
+            let bytes: i64 = tr_len(line.text);
+            if bytes > 51200 {
+                if count > 0 && !tail {
+                    has_next = true;
+                    next = no;
+                } else {
+                    has_ov = true;
+                    ov_line = no;
+                    ov_bytes = bytes;
+                    ov_excerpt = tr_excerpt(line.text);
+                    // next = Some(no+1) iff more selected lines follow
+                    let more: bool = false;
+                    let mj: i64 = li + 1;
+                    while mj < total {
+                        if mj + 1 >= from { more = true; };
+                        mj = mj + 1;
+                    }
+                    if more { has_next = true; next = no + 1; };
+                    consumed = tr_line_end(content, &line);
+                    // page discarded
+                    while len(page) > 0 {
+                        let _popped: TrPageLine = page.pop().unwrap();
+                    }
+                };
+                stop = true;
+            } else if !tail && count >= limit {
+                has_next = true;
+                next = no;
+                stop = true;
+            } else {
+                let cost: i64 = bytes;
+                if count > 0 { cost = cost + 1; };
+                if !tail && count > 0 && size + cost > 51200 {
+                    has_next = true;
+                    next = no;
+                    stop = true;
+                } else {
+                    page.push(TrPageLine { no: no, text: line.text });
+                    size = size + cost;
+                    count = count + 1;
+                    consumed = tr_line_end(content, &line);
+                };
+            };
+        };
+        li = li + 1;
+    }
+    if tail { consumed = n; };
+    let page_from: i64 = from;
+    let final_page: Vec<TrPageLine> = Vec::new();
+    if tail {
+        let tsize: i64 = 0;
+        let a: i64 = 0;
+        while a < len(page) { tsize = tsize + tr_len(page[a].text) + 1; a = a + 1; }
+        let idx: i64 = 0;
+        while tsize > 51200 && len(page) - idx > 1 {
+            tsize = tsize - (tr_len(page[idx].text) + 1);
+            idx = idx + 1;
+        }
+        let b: i64 = idx;
+        while b < len(page) { final_page.push(page[b]); b = b + 1; }
+        if len(final_page) > 0 { page_from = final_page[0].no; };
+    } else {
+        let b: i64 = 0;
+        while b < len(page) { final_page.push(page[b]); b = b + 1; }
+    };
+    let texts: Vec<Str> = Vec::new();
+    let c: i64 = 0;
+    while c < len(final_page) { texts.push(final_page[c].text); c = c + 1; }
+    let page_content: Str = tr_join_strs(&texts, tr_s("\n"));
+    if first_nul >= 0 && first_nul < consumed { return tr_binary_err(resource); };
+    let out_offset: i64 = page_from;
+    if has_ov { out_offset = ov_line; };
+    let out_excerpt: Str = str_empty();
+    if has_ov { out_excerpt = tr_utf8_lossy(ov_excerpt); };
+    return tr_ok_result(tr_text_output_make(out_offset, has_next, next,
+        tr_utf8_lossy(page_content), len(final_page), has_ov, ov_line,
+        ov_bytes, out_excerpt));
+}
+
+// ---------- streaming text paging (TODO(G253)) ----------
+
+struct TrSLine {
+    no: i64,
+    start: i64,
+    length: i64,
+    raw_length: i64,
+    has_newline: bool,
+    has_text: bool,
+    text: Str,
+    excerpt: Str,
+}
+
+struct TrReader {
+    content: Str,
+    size: i64,
+    pos: i64,
+    next_no: i64,
+    has_nul: bool,
+    first_nul: i64,
+}
+
+struct TrNext {
+    has: bool,
+    line: TrSLine,
+    reader: TrReader,
+}
+
+fn tr_empty_sline() -> TrSLine {
+    return TrSLine {
+        no: 0, start: 0, length: 0, raw_length: 0, has_newline: false,
+        has_text: false, text: str_empty(), excerpt: str_empty(),
+    };
+}
+
+fn tr_reader_new(content: Str, size: i64) -> TrReader {
+    return TrReader {
+        content: content, size: size, pos: 0, next_no: 1,
+        has_nul: false, first_nul: 0,
+    };
+}
+
+fn tr_reader_seek(r: TrReader, offset: i64, line_no: i64) -> TrReader {
+    r.pos = offset;
+    r.next_no = line_no;
+    return r;
+}
+
+fn tr_reader_next(r: TrReader, store: bool) -> TrNext {
+    if r.pos >= r.size {
+        return TrNext { has: false, line: tr_empty_sline(), reader: r };
+    };
+    let start: i64 = r.pos;
+    let idx: i64 = str_find_byte(r.content, start as u64, 10);
+    let raw_end: i64 = r.size;
+    let has_newline: bool = false;
+    let new_pos: i64 = r.size;
+    if idx >= 0 && idx < r.size {
+        raw_end = idx;
+        has_newline = true;
+        new_pos = idx + 1;
+    };
+    let raw: i64 = raw_end - start;
+    if !r.has_nul {
+        let i: i64 = start;
+        while i < raw_end {
+            if tr_byte(r.content, i) == 0 {
+                r.has_nul = true;
+                r.first_nul = i;
+                i = raw_end;
+            } else {
+                i = i + 1;
+            };
+        }
+    };
+    let length: i64 = raw;
+    if raw > 0 && tr_byte(r.content, raw_end - 1) == 13 { length = raw - 1; };
+    let prefix: Str = str_empty();
+    if store { prefix = tr_sub(r.content, start, tr_min(raw, 51201)); };
+    let has_text: bool = store && length <= 51200;
+    let text: Str = str_empty();
+    if has_text { text = tr_sub(r.content, start, length); };
+    let excerpt_v: Str = str_empty();
+    if store { excerpt_v = tr_excerpt(prefix); };
+    let line: TrSLine = TrSLine {
+        no: r.next_no, start: start, length: length, raw_length: raw,
+        has_newline: has_newline, has_text: has_text, text: text,
+        excerpt: excerpt_v,
+    };
+    r.pos = new_pos;
+    r.next_no = r.next_no + 1;
+    return TrNext { has: true, line: line, reader: r };
+}
+
+fn tr_line_consumed(line: &TrSLine) -> i64 {
+    let end: i64 = line.start + line.raw_length;
+    if line.has_newline { end = end + 1; };
+    return end;
+}
+
+fn tr_count_lines_fd(content: Str, size: i64) -> i64 {
+    if size <= 0 { return 0; };
+    let count: i64 = 0;
+    let i: i64 = 0;
+    while i < size {
+        if tr_byte(content, i) == 10 { count = count + 1; };
+        i = i + 1;
+    }
+    if tr_byte(content, size - 1) == 10 { return count; };
+    return count + 1;
+}
+
+fn tr_read_prefix(content: Str, size: i64, limit: i64) -> Str {
+    let take: i64 = tr_min(size, limit);
+    take = tr_min(take, tr_len(content));
+    return tr_sub(content, 0, take);
+}
+
+fn tr_read_bounded(content: Str, size: i64, limit: i64) -> TrOptStr {
+    if size > limit { return TrOptStr { has: false, value: str_empty() }; };
+    return TrOptStr { has: true, value: tr_sub(content, 0, size) };
+}
+
+struct TrPageResult {
+    page: Vec<TrSLine>,
+    has_next: bool,
+    next: i64,
+    has_oversized: bool,
+    ov_line: i64,
+    ov_bytes: i64,
+    ov_excerpt: Str,
+    from: i64,
+    consumed: i64,
+    has_nul: bool,
+    first_nul: i64,
+    reader: TrReader,
+}
+
+fn tr_page_result(page: Vec<TrSLine>, has_next: bool, next: i64, has_ov: bool, ov_line: i64, ov_bytes: i64, ov_excerpt: Str, from: i64, consumed: i64, r: TrReader) -> TrPageResult {
+    return TrPageResult {
+        page: page, has_next: has_next, next: next,
+        has_oversized: has_ov, ov_line: ov_line, ov_bytes: ov_bytes,
+        ov_excerpt: ov_excerpt, from: from, consumed: consumed,
+        has_nul: r.has_nul, first_nul: r.first_nul, reader: r,
+    };
+}
+
+fn tr_collect_page(r_in: TrReader, from: i64, limit: i64, tail: bool) -> TrPageResult {
+    let r: TrReader = r_in;
+    let acc: Vec<TrSLine> = Vec::new();
+    let size: i64 = 0;
+    let count: i64 = 0;
+    let consumed: i64 = 0;
+    while true {
+        let nx: TrNext = tr_reader_next(r, true);
+        r = nx.reader;
+        if !nx.has {
+            return tr_page_result(acc, false, 0, false, 0, 0, str_empty(), from, consumed, r);
+        };
+        let line: TrSLine = nx.line;
+        if line.length > 51200 {
+            if count > 0 && !tail {
+                return tr_page_result(acc, true, line.no, false, 0, 0, str_empty(), from, consumed, r);
+            };
+            let peek: TrNext = tr_reader_next(r, false);
+            r = peek.reader;
+            let has_next: bool = peek.has;
+            let next: i64 = 0;
+            if has_next { next = line.no + 1; };
+            return tr_page_result(Vec::new(), has_next, next, true, line.no,
+                line.length, line.excerpt, from, tr_line_consumed(&line), r);
+        };
+        if !tail && count >= limit {
+            return tr_page_result(acc, true, line.no, false, 0, 0, str_empty(), from, consumed, r);
+        };
+        let cost: i64 = line.length;
+        if count > 0 { cost = cost + 1; };
+        if !tail && count > 0 && size + cost > 51200 {
+            return tr_page_result(acc, true, line.no, false, 0, 0, str_empty(), from, consumed, r);
+        };
+        acc.push(line);
+        size = size + cost;
+        count = count + 1;
+        consumed = tr_line_consumed(&line);
+    }
+    return tr_page_result(acc, false, 0, false, 0, 0, str_empty(), from, consumed, r);
+}
+
+fn tr_finish_page(resource: Str, res: TrPageResult) -> TrOutResult {
+    let texts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(res.page) {
+        if res.page[i].has_text { texts.push(res.page[i].text); }
+        else { texts.push(str_empty()); };
+        i = i + 1;
+    }
+    let content: Str = tr_join_strs(&texts, tr_s("\n"));
+    if res.has_nul && res.first_nul < res.consumed {
+        return tr_binary_err(resource);
+    };
+    let out_offset: i64 = res.from;
+    if res.has_oversized { out_offset = res.ov_line; };
+    let out_excerpt: Str = str_empty();
+    if res.has_oversized { out_excerpt = tr_utf8_lossy(res.ov_excerpt); };
+    return tr_ok_result(tr_text_output_make(out_offset, res.has_next, res.next,
+        tr_utf8_lossy(content), len(res.page), res.has_oversized,
+        res.ov_line, res.ov_bytes, out_excerpt));
+}
+
+struct TrRingEnt {
+    no: i64,
+    start: i64,
+}
+
+fn tr_tail_page(r_in: TrReader, ring: &Vec<TrRingEnt>, total: i64, has_limit: bool, limit: i64) -> TrPageResult {
+    let want: i64 = 100;
+    if has_limit { want = limit; };
+    let wanted: i64 = tr_min(want, 100);
+    if wanted <= 0 {
+        return tr_page_result(Vec::new(), false, 0, false, 0, 0, str_empty(),
+            total + 1 - wanted, 0, r_in);
+    };
+    let from: i64 = tr_max(1, total + 1 - wanted);
+    let r: TrReader = r_in;
+    let found: bool = false;
+    let found_start: i64 = 0;
+    let i: i64 = 0;
+    while i < len(ring) {
+        if ring[i].no == from { found = true; found_start = ring[i].start; };
+        i = i + 1;
+    }
+    if found { r = tr_reader_seek(r, found_start, from); }
+    else { r = tr_reader_seek(r, 0, 1); };
+    let res: TrPageResult = tr_collect_page(r, from, 2000, true);
+    r = res.reader;
+    let size: i64 = 0;
+    let a: i64 = 0;
+    while a < len(res.page) { size = size + res.page[a].length + 1; a = a + 1; }
+    let idx: i64 = 0;
+    while size > 51200 && len(res.page) - idx > 1 {
+        size = size - (res.page[idx].length + 1);
+        idx = idx + 1;
+    }
+    let page: Vec<TrSLine> = Vec::new();
+    let b: i64 = idx;
+    while b < len(res.page) { page.push(res.page[b]); b = b + 1; }
+    let page_from: i64 = res.from;
+    if len(page) > 0 { page_from = page[0].no; };
+    let consumed: i64 = tr_max(res.consumed, r.pos);
+    let has_nul: bool = res.has_nul || r.has_nul;
+    let first_nul: i64 = 0;
+    if res.has_nul && r.has_nul { first_nul = tr_min(res.first_nul, r.first_nul); }
+    else if res.has_nul { first_nul = res.first_nul; }
+    else if r.has_nul { first_nul = r.first_nul; };
+    let out: TrPageResult = res;
+    out.page = page;
+    out.from = page_from;
+    out.consumed = consumed;
+    out.has_nul = has_nul;
+    out.first_nul = first_nul;
+    return out;
+}
+
+fn tr_streamed_text_output(resource: Str, content: Str, size: i64, input: TrInput) -> TrOutResult {
+    let limit: i64 = 2000;
+    if input.has_limit { limit = input.limit; };
+    limit = tr_min(limit, 2000);
+    if input.has_offset && input.offset < 0 {
+        let total: i64 = tr_count_lines_fd(content, size);
+        let from: i64 = tr_max(1, total + 1 + input.offset);
+        let r: TrReader = tr_reader_seek(tr_reader_new(content, size), 0, 1);
+        while r.next_no < from {
+            let nx: TrNext = tr_reader_next(r, false);
+            r = nx.reader;
+            if !nx.has { break; };
+        }
+        return tr_finish_page(resource, tr_collect_page(r, from, limit, false));
+    };
+    let requested: i64 = 1;
+    if input.has_offset { requested = input.offset; };
+    requested = tr_max(1, requested);
+    let r: TrReader = tr_reader_seek(tr_reader_new(content, size), 0, 1);
+    let ring: Vec<TrRingEnt> = Vec::new();
+    let total: i64 = 0;
+    let hit_eof: bool = false;
+    while r.next_no < requested {
+        let nx: TrNext = tr_reader_next(r, false);
+        r = nx.reader;
+        if !nx.has {
+            hit_eof = true;
+            break;
+        };
+        total = nx.line.no;
+        ring.push(TrRingEnt { no: nx.line.no, start: nx.line.start });
+        if len(ring) > 100 {
+            let s: i64 = 0;
+            while s + 1 < len(ring) { ring[s] = ring[s + 1]; s = s + 1; }
+            let _popped: TrRingEnt = ring.pop().unwrap();
+        };
+    }
+    if size <= 51200 && !input.has_offset && !input.has_limit {
+        let bounded: TrOptStr = tr_read_bounded(content, size, 51200);
+        if bounded.has && tr_count_lines_text(bounded.value) <= 2000 {
+            if str_find_byte(bounded.value, 0, 0) >= 0 {
+                return tr_binary_err(resource);
+            };
+            return tr_ok_result(tr_text_output_make(1, false, 0,
+                tr_utf8_lossy(bounded.value), tr_count_lines_text(bounded.value),
+                false, 0, 0, str_empty()));
+        };
+        r = tr_reader_seek(r, 0, 1);
+        return tr_finish_page(resource, tr_collect_page(r, 1, limit, false));
+    };
+    let res: TrPageResult = tr_collect_page(r, requested, limit, false);
+    if len(res.page) == 0 && !res.has_next && !res.has_oversized && requested > 1 {
+        let total2: i64 = requested - 1;
+        if hit_eof { total2 = total; };
+        if total2 == 0 {
+            res.from = 1;
+            return tr_finish_page(resource, res);
+        };
+        return tr_finish_page(resource,
+            tr_tail_page(res.reader, &ring, total2, input.has_limit, input.limit));
+    };
+    return tr_finish_page(resource, res);
+}
+
+// ---------- directory paging ----------
+
+fn tr_dir_entry_cmp(a: &TrDirEntry, b: &TrDirEntry) -> i64 {
+    if a.is_dir != b.is_dir {
+        if a.is_dir { return -1; };
+        return 1;
+    };
+    let c: i64 = tr_str_cmp(tr_lower(a.name), tr_lower(b.name));
+    if c != 0 { return c; };
+    return tr_str_cmp(a.name, b.name);
+}
+
+fn tr_directory_page(entries_in: Vec<TrDirEntry>, input: TrInput, resource: Str) -> TrOutResult {
+    if input.has_offset && input.offset < 0 {
+        return tr_err_result(str_cat(str_cat(
+            tr_s("A negative offset only works for files, and "), resource),
+            tr_s(" is a directory")));
+    };
+    let offset: i64 = 1;
+    if input.has_offset { offset = input.offset; };
+    offset = tr_max(1, offset);
+    let limit: i64 = 2000;
+    if input.has_limit { limit = input.limit; };
+    limit = tr_min(limit, 2000);
+    let entries: Vec<TrDirEntry> = entries_in;
+    // Stable insertion sort: directories first, then
+    // case-insensitive, then raw.
+    let s: i64 = 1;
+    while s < len(entries) {
+        let item: TrDirEntry = entries[s];
+        let t: i64 = s - 1;
+        while t >= 0 && tr_dir_entry_cmp(&entries[t], &item) > 0 {
+            entries[t + 1] = entries[t];
+            t = t - 1;
+        }
+        entries[t + 1] = item;
+        s = s + 1;
+    }
+    let total: i64 = len(entries);
+    let selected: Vec<Str> = Vec::new();
+    let i: i64 = offset - 1;
+    while i < offset - 1 + limit && i < total {
+        if i >= 0 { selected.push(entries[i].name); };
+        i = i + 1;
+    }
+    let has_next: bool = offset - 1 + len(selected) < total;
+    let next: i64 = 0;
+    if has_next { next = offset + len(selected); };
+    let out: TrOutput = tr_empty_output();
+    out.kind = 1;
+    out.d_has_next = has_next;
+    out.d_next = next;
+    out.d_entries = selected;
+    return tr_ok_result(out);
+}
+
+fn tr_directory_output(host: &TrHost, absolute: Str, input: TrInput, resource: Str) -> TrReadOutcome {
+    let rd: TrReaddir = tr_readdir(host, absolute);
+    if !rd.ok {
+        return TrReadOutcome {
+            tag: 3, err: str_empty(), output: tr_empty_output(),
+            path: str_empty(), truncated: false,
+        };
+    };
+    let entries: Vec<TrDirEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rd.entries) {
+        let entry: Str = rd.entries[i];
+        let p: Str = tr_join_path(absolute, entry);
+        let l: TrResolved = tr_lstat(host, p);
+        if l.err == 0 {
+            if l.kind == 2 {
+                entries.push(TrDirEntry { name: str_cat(entry, tr_s("/")), is_dir: true });
+            } else if l.kind == 1 || l.kind == 3 {
+                entries.push(TrDirEntry { name: entry, is_dir: false });
+            };
+        };
+        i = i + 1;
+    }
+    let page: TrOutResult = tr_directory_page(entries, input, resource);
+    if page.ok {
+        return TrReadOutcome {
+            tag: 0, err: str_empty(), output: page.output,
+            path: str_empty(), truncated: false,
+        };
+    };
+    return TrReadOutcome {
+        tag: 1, err: page.err, output: tr_empty_output(),
+        path: str_empty(), truncated: false,
+    };
+}
+
+// ---------- skill:// virtual paths ----------
+
+fn tr_is_skill_uri(value: Str) -> bool {
+    return tr_starts_with(value, tr_s("skill://"));
+}
+
+fn tr_is_safe_segment(value: Str) -> bool {
+    if str_equal(value, str_empty()) { return false; };
+    if str_equal(value, tr_s(".")) { return false; };
+    if str_equal(value, tr_s("..")) { return false; };
+    let i: i64 = 0;
+    while i < tr_len(value) {
+        let c: i64 = tr_byte(value, i);
+        if c == 47 || c == 92 || c == 0 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tr_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 97 + 10; };
+    if c >= 65 && c <= 70 { return c - 65 + 10; };
+    return -1;
+}
+
+fn tr_decode_uri_component(value: Str) -> TrOptStr {
+    let n: i64 = tr_len(value);
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        if tr_byte(value, i) == 37 {
+            if i + 2 < n {
+                let hi: i64 = tr_hex_val(tr_byte(value, i + 1));
+                let lo: i64 = tr_hex_val(tr_byte(value, i + 2));
+                if hi < 0 || lo < 0 {
+                    return TrOptStr { has: false, value: str_empty() };
+                };
+                out.push((hi * 16 + lo) as u8);
+                i = i + 3;
+            } else {
+                return TrOptStr { has: false, value: str_empty() };
+            };
+        } else {
+            out.push(tr_byte(value, i) as u8);
+            i = i + 1;
+        };
+    }
+    return TrOptStr { has: true, value: str_from_vec(out) };
+}
+
+fn tr_is_alpha(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+}
+
+fn tr_is_safe_relative_path(value: Str) -> bool {
+    let colon: i64 = str_find_byte(value, 0, 58);
+    let has_scheme: bool = false;
+    if colon > 0 {
+        let scheme: Str = tr_sub(value, 0, colon);
+        let ok: bool = tr_is_alpha(tr_byte(scheme, 0));
+        let i: i64 = 0;
+        while i < tr_len(scheme) {
+            let c: i64 = tr_byte(scheme, i);
+            if !(tr_is_alpha(c) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46) {
+                ok = false;
+            };
+            i = i + 1;
+        }
+        has_scheme = ok;
+    };
+    if str_equal(value, str_empty()) { return false; };
+    let j: i64 = 0;
+    while j < tr_len(value) {
+        let c: i64 = tr_byte(value, j);
+        if c == 92 || c == 0 || c == 63 || c == 35 { return false; };
+        j = j + 1;
+    }
+    if has_scheme { return false; };
+    if tr_len(value) > 0 && tr_byte(value, 0) == 47 { return false; };
+    let segments: Vec<Str> = tr_split_char(value, 47);
+    let k: i64 = 0;
+    while k < len(segments) {
+        let decoded: TrOptStr = tr_decode_uri_component(segments[k]);
+        if !decoded.has { return false; };
+        if !tr_is_safe_segment(decoded.value) { return false; };
+        k = k + 1;
+    }
+    return true;
+}
+
+struct TrSkillAddress {
+    has: bool,
+    id: Str,
+    has_file: bool,
+    file: Str,
+    uri: Str,
+}
+
+fn tr_no_address() -> TrSkillAddress {
+    return TrSkillAddress {
+        has: false, id: str_empty(), has_file: false,
+        file: str_empty(), uri: str_empty(),
+    };
+}
+
+fn tr_parse_skill_address(value: Str) -> TrSkillAddress {
+    if !tr_is_skill_uri(value) { return tr_no_address(); };
+    let trimmed: Str = tr_sub(value, 8, tr_len(value) - 8);
+    while tr_len(trimmed) > 0 && tr_byte(trimmed, tr_len(trimmed) - 1) == 47 {
+        trimmed = tr_sub(trimmed, 0, tr_len(trimmed) - 1);
+    }
+    let slash: i64 = str_find_byte(trimmed, 0, 47);
+    if slash < 0 {
+        if tr_is_safe_segment(trimmed) {
+            return TrSkillAddress {
+                has: true, id: trimmed, has_file: false, file: str_empty(),
+                uri: str_cat(tr_s("skill://"), trimmed),
+            };
+        };
+        return tr_no_address();
+    };
+    let id: Str = tr_sub(trimmed, 0, slash);
+    let file: Str = tr_sub(trimmed, slash + 1, tr_len(trimmed) - slash - 1);
+    if tr_is_safe_segment(id) && tr_is_safe_relative_path(file) {
+        return TrSkillAddress {
+            has: true, id: id, has_file: true, file: file,
+            uri: str_cat(str_cat(str_cat(tr_s("skill://"), id), tr_s("/")), file),
+        };
+    };
+    return tr_no_address();
+}
+
+// Printf "%.1f MB": bytes / 2^20 is exact in binary, so the
+// decimal rounding is rational round-half-even (TODO(G254)).
+fn tr_size_text(bytes: i64) -> Str {
+    if bytes >= 1048576 {
+        let num: i64 = bytes * 5;
+        let q: i64 = num / 524288;
+        let r: i64 = num % 524288;
+        if 2 * r > 524288 { q = q + 1; }
+        else if 2 * r == 524288 && q % 2 == 1 { q = q + 1; };
+        return str_cat(str_cat(str_cat(tr_i64(q / 10), tr_s(".")), tr_i64(q % 10)), tr_s(" MB"));
+    };
+    return str_cat(tr_i64((bytes + 1023) / 1024), tr_s(" KB"));
+}
+
+fn tr_too_large(ov_line: i64, ov_bytes: i64, has_next: bool, next: i64) -> Str {
+    let out: Str = tr_s("Line ");
+    out = str_cat(out, tr_i64(ov_line));
+    out = str_cat(out, tr_s(" is "));
+    out = str_cat(out, tr_size_text(ov_bytes));
+    out = str_cat(out, tr_s(", more than the "));
+    out = str_cat(out, tr_size_text(51200));
+    out = str_cat(out, tr_s(" one read returns, so it isn't shown."));
+    if has_next {
+        out = str_cat(out, tr_s(" Continue reading with offset: "));
+        out = str_cat(out, tr_i64(next));
+        out = str_cat(out, tr_s("."));
+    };
+    return out;
+}
+
+// ---------- execute ----------
+
+fn tr_denied(req: &TrPermReq) -> Str {
+    return str_cat(str_cat(str_cat(tr_s("Permission denied: "), req.action),
+        tr_s(" ")), tr_join_strs(&req.resources, tr_s(", ")));
+}
+
+fn tr_authorize(host: &TrHost, req: &TrPermReq) -> bool {
+    let i: i64 = 0;
+    while i < len(host.deny) {
+        if str_equal(host.deny[i].action, req.action)
+            && tr_strs_contains(&req.resources, host.deny[i].resource) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tr_exec_err(message: Str, requests: Vec<TrPermReq>) -> TrExecResult {
+    return TrExecResult {
+        ok: false, err: message, output: tr_empty_output(),
+        path: str_empty(), truncated: false, requests: requests,
+        discover_calls: Vec::new(),
+    };
+}
+
+fn tr_finish(result: TrExecResult, codemode: bool) -> TrExecResult {
+    if codemode && result.ok && result.output.kind == 0 && result.output.t_has_oversized {
+        result.ok = false;
+        result.err = tr_too_large(result.output.t_ov_line, result.output.t_ov_bytes,
+            result.output.t_has_next, result.output.t_next);
+    };
+    return result;
+}
+
+fn tr_skill_listing(files: &Vec<TrSkillFile>, prefix: Str) -> Vec<TrDirEntry> {
+    let seen: Vec<TrDirEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        let file: Str = files[i].name;
+        let has_rest: bool = false;
+        let rest: Str = str_empty();
+        if str_equal(prefix, str_empty()) {
+            has_rest = true;
+            rest = file;
+        } else if tr_starts_with(file, str_cat(prefix, tr_s("/"))) {
+            has_rest = true;
+            rest = tr_sub(file, tr_len(prefix) + 1, tr_len(file) - tr_len(prefix) - 1);
+        };
+        if has_rest {
+            let slash: i64 = str_find_byte(rest, 0, 47);
+            let name: Str = rest;
+            let is_dir: bool = false;
+            if slash >= 0 {
+                name = str_cat(tr_sub(rest, 0, slash), tr_s("/"));
+                is_dir = true;
+            };
+            let present: bool = false;
+            let j: i64 = 0;
+            while j < len(seen) {
+                if str_equal(seen[j].name, name) { present = true; };
+                j = j + 1;
+            }
+            if !present { seen.push(TrDirEntry { name: name, is_dir: is_dir }); };
+        };
+        i = i + 1;
+    }
+    return seen;
+}
+
+fn tr_skill_files(host: &TrHost, skill_idx: i64) -> Vec<TrSkillFile> {
+    let files: Vec<TrSkillFile> = Vec::new();
+    files.push(TrSkillFile {
+        name: tr_s("SKILL.md"),
+        content: host.skills[skill_idx].manifest,
+    });
+    let j: i64 = 0;
+    while j < len(host.skills[skill_idx].files) {
+        if !str_equal(host.skills[skill_idx].files[j].name, tr_s("SKILL.md")) {
+            files.push(TrSkillFile {
+                name: host.skills[skill_idx].files[j].name,
+                content: host.skills[skill_idx].files[j].content,
+            });
+        };
+        j = j + 1;
+    }
+    return files;
+}
+
+fn tr_skill_file_output(files: &Vec<TrSkillFile>, file_idx: i64, input: TrInput) -> TrOutResult {
+    let bytes: Str = files[file_idx].content;
+    let m: TrOptStr = tr_media_mime(bytes);
+    if m.has {
+        if tr_len(bytes) > 20971520 {
+            return tr_err_result(str_cat(
+                tr_s("Media exceeds 20971520 byte ingestion limit: "), input.path));
+        };
+        let out: TrOutput = tr_empty_output();
+        out.kind = 2;
+        out.m_mime = m.value;
+        out.m_name = tr_basename(input.path);
+        out.m_uri = input.path;
+        out.m_bytes = bytes;
+        return tr_ok_result(out);
+    };
+    return tr_text_output(input.path, bytes, input);
+}
+
+fn tr_skill_output(host: &TrHost, skill_idx: i64, parsed: TrSkillAddress, input: TrInput) -> TrOutResult {
+    let files: Vec<TrSkillFile> = tr_skill_files(host, skill_idx);
+    if !parsed.has_file {
+        return tr_directory_page(tr_skill_listing(&files, str_empty()), input, input.path);
+    };
+    let file_idx: i64 = -1;
+    let k: i64 = 0;
+    while k < len(files) {
+        if str_equal(files[k].name, parsed.file) && file_idx < 0 { file_idx = k; };
+        k = k + 1;
+    }
+    if file_idx >= 0 {
+        let out: TrOutResult = tr_skill_file_output(&files, file_idx, input);
+        if out.ok && out.output.kind == 2 {
+            out.output.m_name = tr_basename(parsed.file);
+        };
+        return out;
+    };
+    let entries: Vec<TrDirEntry> = tr_skill_listing(&files, parsed.file);
+    if len(entries) == 0 {
+        return tr_err_result(str_cat(tr_s("File not found: "), input.path));
+    };
+    return tr_directory_page(entries, input, input.path);
+}
+
+fn tr_execute_skill(host: &TrHost, input: TrInput) -> TrExecResult {
+    let requests: Vec<TrPermReq> = Vec::new();
+    let parsed: TrSkillAddress = tr_parse_skill_address(input.path);
+    if !parsed.has {
+        return tr_exec_err(str_cat(tr_s("File not found: "), input.path), requests);
+    };
+    let skill_idx: i64 = -1;
+    let i: i64 = 0;
+    while i < len(host.skills) {
+        if str_equal(host.skills[i].id, parsed.id) { skill_idx = i; };
+        i = i + 1;
+    }
+    if skill_idx < 0 {
+        return tr_exec_err(str_cat(tr_s("File not found: "), input.path), requests);
+    };
+    let skill_req: TrPermReq = TrPermReq {
+        action: tr_s("skill"),
+        resources: tr_clone_strs(&host.skills[skill_idx].approval_resources),
+        save: tr_clone_strs(&host.skills[skill_idx].approval_save),
+    };
+    let skill_allowed: bool = tr_authorize(host, &skill_req);
+    let skill_denied: Str = tr_denied(&skill_req);
+    requests.push(skill_req);
+    if !skill_allowed {
+        return tr_exec_err(skill_denied, requests);
+    };
+    let read_resources: Vec<Str> = Vec::new();
+    read_resources.push(parsed.uri);
+    let read_save: Vec<Str> = Vec::new();
+    read_save.push(tr_s("*"));
+    let read_req: TrPermReq = TrPermReq {
+        action: tr_s("read"), resources: read_resources, save: read_save,
+    };
+    let read_allowed: bool = tr_authorize(host, &read_req);
+    let read_denied: Str = tr_denied(&read_req);
+    requests.push(read_req);
+    if !read_allowed {
+        return tr_exec_err(read_denied, requests);
+    };
+    let out_res: TrOutResult = tr_skill_output(host, skill_idx, parsed, input);
+    if !out_res.ok { return tr_exec_err(out_res.err, requests); };
+    let truncated: bool = false;
+    if out_res.output.kind == 0 {
+        truncated = out_res.output.t_has_next || out_res.output.t_has_oversized;
+    } else if out_res.output.kind == 1 {
+        truncated = out_res.output.d_has_next;
+    };
+    return TrExecResult {
+        ok: true, err: str_empty(), output: out_res.output,
+        path: input.path, truncated: truncated, requests: requests,
+        discover_calls: Vec::new(),
+    };
+}
+
+struct TrAuthOut {
+    ok: bool,
+    err: Str,
+    requests: Vec<TrPermReq>,
+}
+
+fn tr_authorize_target(host: &TrHost, has_sibling: bool, sibling: FaTarget, target: FaTarget, requests_in: Vec<TrPermReq>) -> TrAuthOut {
+    let requests: Vec<TrPermReq> = requests_in;
+    let shared: bool = false;
+    if has_sibling {
+        if !target.has_external {
+            shared = true;
+        } else if sibling.has_external
+            && str_equal(sibling.external_directory.resource, target.external_directory.resource) {
+            shared = true;
+        };
+    };
+    if !shared {
+        let ext: TrOptReq = tr_external_request(target);
+        if ext.has {
+            let allowed: bool = tr_authorize(host, &ext.req);
+            let denied_msg: Str = tr_denied(&ext.req);
+            requests.push(ext.req);
+            if !allowed {
+                return TrAuthOut { ok: false, err: denied_msg, requests: requests };
+            };
+        };
+    };
+    let resources: Vec<Str> = Vec::new();
+    resources.push(target.resource);
+    let save: Vec<Str> = Vec::new();
+    save.push(tr_s("*"));
+    let req: TrPermReq = TrPermReq { action: tr_s("read"), resources: resources, save: save };
+    let allowed: bool = tr_authorize(host, &req);
+    let denied_msg: Str = tr_denied(&req);
+    requests.push(req);
+    if !allowed {
+        return TrAuthOut { ok: false, err: denied_msg, requests: requests };
+    };
+    return TrAuthOut { ok: true, err: str_empty(), requests: requests };
+}
+
+fn tr_percent_encode(absolute: Str) -> Str {
+    let keep: Str = tr_s("/-._~!$&'()*+,;=:@");
+    let hexd: Str = tr_s("0123456789ABCDEF");
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < tr_len(absolute) {
+        let c: i64 = tr_byte(absolute, i);
+        let keep_it: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || (c >= 48 && c <= 57) || str_find_byte(keep, 0, c) >= 0;
+        if keep_it {
+            out.push(c as u8);
+        } else {
+            out.push(37 as u8);
+            out.push(tr_byte(hexd, c / 16) as u8);
+            out.push(tr_byte(hexd, c % 16) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tr_read_target(host: &TrHost, target: FaTarget, shown_path: Str, input: TrInput) -> TrReadOutcome {
+    let st: TrResolved = tr_stat(host, target.absolute);
+    if st.err == 1 {
+        return TrReadOutcome { tag: 2, err: str_empty(), output: tr_empty_output(), path: str_empty(), truncated: false };
+    };
+    if st.err == 2 {
+        return TrReadOutcome { tag: 3, err: str_empty(), output: tr_empty_output(), path: str_empty(), truncated: false };
+    };
+    if st.kind == 2 {
+        let d: TrReadOutcome = tr_directory_output(host, target.absolute, input, target.resource);
+        if d.tag == 0 {
+            let truncated: bool = d.output.kind == 1 && d.output.d_has_next;
+            return TrReadOutcome {
+                tag: 0, err: str_empty(), output: d.output,
+                path: shown_path, truncated: truncated,
+            };
+        };
+        return d;
+    };
+    if st.kind == 1 {
+        let node_content: Str = host.nodes[st.node_index].content;
+        let node_size: i64 = host.nodes[st.node_index].size;
+        let prefix: Str = tr_read_prefix(node_content, node_size, 65536);
+        let m: TrOptStr = tr_media_mime(prefix);
+        if m.has {
+            if node_size > 20971520 {
+                return TrReadOutcome {
+                    tag: 1,
+                    err: str_cat(tr_s("Media exceeds 20971520 byte ingestion limit: "), target.resource),
+                    output: tr_empty_output(), path: str_empty(), truncated: false,
+                };
+            };
+            let bounded: TrOptStr = tr_read_bounded(node_content, node_size, 20971520);
+            if !bounded.has {
+                return TrReadOutcome {
+                    tag: 1,
+                    err: str_cat(tr_s("Media exceeds 20971520 byte ingestion limit: "), target.resource),
+                    output: tr_empty_output(), path: str_empty(), truncated: false,
+                };
+            };
+            let out: TrOutput = tr_empty_output();
+            out.kind = 2;
+            out.m_mime = m.value;
+            out.m_name = tr_basename(target.absolute);
+            out.m_uri = str_cat(tr_s("file://"), tr_percent_encode(target.absolute));
+            out.m_bytes = bounded.value;
+            return TrReadOutcome {
+                tag: 0, err: str_empty(), output: out,
+                path: shown_path, truncated: false,
+            };
+        };
+        let r: TrOutResult = tr_streamed_text_output(target.resource, node_content, node_size, input);
+        if r.ok {
+            let truncated: bool = r.output.kind == 0
+                && (r.output.t_has_next || r.output.t_has_oversized);
+            return TrReadOutcome {
+                tag: 0, err: str_empty(), output: r.output,
+                path: shown_path, truncated: truncated,
+            };
+        };
+        return TrReadOutcome {
+            tag: 1, err: r.err, output: tr_empty_output(),
+            path: str_empty(), truncated: false,
+        };
+    };
+    return TrReadOutcome {
+        tag: 1,
+        err: str_cat(tr_s("Path is not a file or directory: "), target.resource),
+        output: tr_empty_output(), path: str_empty(), truncated: false,
+    };
+}
+
+fn tr_alternate_path(host: &TrHost, target: FaTarget) -> TrOptStr {
+    let folder: Str = tr_dirname(target.absolute);
+    let rd: TrReaddir = tr_readdir(host, folder);
+    if !rd.ok { return TrOptStr { has: false, value: str_empty() }; };
+    let wanted: Vec<i64> = tr_canonical(tr_basename(target.absolute));
+    let matches: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rd.entries) {
+        let entry: Str = rd.entries[i];
+        let p: Str = tr_join_path(folder, entry);
+        let st: TrResolved = tr_stat(host, p);
+        if st.err == 0 && st.kind == 1 && tr_cps_equal_cand(entry, &wanted) {
+            matches.push(entry);
+        };
+        i = i + 1;
+    }
+    if len(matches) == 1 {
+        return TrOptStr { has: true, value: tr_join_path(folder, matches[0]) };
+    };
+    return TrOptStr { has: false, value: str_empty() };
+}
+
+fn tr_empty_target() -> FaTarget {
+    return FaTarget {
+        absolute: str_empty(), resource: str_empty(), has_external: false,
+        external_directory: FaExternalDirectory {
+            action: str_empty(), directory: str_empty(), resource: str_empty(),
+            has_save: false, save: str_empty(),
+        },
+        environment_id: str_empty(), has_machine: false, machine: str_empty(),
+    };
+}
+
+fn tr_execute_disk(host: &TrHost, params: TrParams, input: TrInput) -> TrExecResult {
+    let requests: Vec<TrPermReq> = Vec::new();
+    let target: FaTarget = tr_resolve_target(host, params, false, FaKind::FaFile, input.path);
+    let no_sibling: FaTarget = tr_empty_target();
+    let auth: TrAuthOut = tr_authorize_target(host, false, no_sibling, target, requests);
+    requests = auth.requests;
+    if !auth.ok { return tr_exec_err(auth.err, requests); };
+    let effective: FaTarget = target;
+    let out: TrReadOutcome = tr_read_target(host, target, input.path, input);
+    let ok: bool = false;
+    let err: Str = str_empty();
+    let output: TrOutput = tr_empty_output();
+    let path: Str = str_empty();
+    let truncated: bool = false;
+    if out.tag == 3 {
+        err = str_cat(tr_s("Unable to read "), input.path);
+    } else if out.tag == 1 {
+        err = out.err;
+    } else if out.tag == 0 {
+        ok = true;
+        output = out.output;
+        path = out.path;
+        truncated = out.truncated;
+    } else {
+        let alt: TrOptStr = tr_alternate_path(host, target);
+        if !alt.has {
+            err = tr_missing_message(host, params, input.path, target);
+        } else {
+            let alt_target: FaTarget = tr_resolve_target(host, params, true, FaKind::FaFile, alt.value);
+            let auth2: TrAuthOut = tr_authorize_target(host, true, target, alt_target, requests);
+            requests = auth2.requests;
+            if !auth2.ok {
+                err = auth2.err;
+            } else {
+                effective = alt_target;
+                let out2: TrReadOutcome = tr_read_target(host, alt_target, input.path, input);
+                if out2.tag == 0 && out2.output.kind == 1 {
+                    err = tr_missing_message(host, params, input.path, target);
+                } else if out2.tag == 0 {
+                    let dir: Str = tr_dirname(input.path);
+                    if str_equal(dir, tr_s(".")) { path = tr_basename(alt.value); }
+                    else if str_equal(dir, tr_s("/")) {
+                        path = str_cat(tr_s("/"), tr_basename(alt.value));
+                    } else {
+                        path = str_cat(str_cat(dir, tr_s("/")), tr_basename(alt.value));
+                    };
+                    ok = true;
+                    output = out2.output;
+                    truncated = out2.truncated;
+                } else if out2.tag == 1 {
+                    err = out2.err;
+                } else if out2.tag == 2 {
+                    err = tr_missing_message(host, params, input.path, target);
+                } else {
+                    err = str_cat(tr_s("Unable to read "), input.path);
+                };
+            };
+        };
+    };
+    let discover_calls: Vec<TrDiscover> = Vec::new();
+    if ok && host.discover_mode != 0 {
+        discover_calls.push(TrDiscover {
+            absolute: effective.absolute,
+            is_directory: output.kind == 1,
+            is_external: effective.has_external,
+        });
+    };
+    return TrExecResult {
+        ok: ok, err: err, output: output, path: path,
+        truncated: truncated, requests: requests,
+        discover_calls: discover_calls,
+    };
+}
+
+fn tr_execute(host: &TrHost, params: TrParams, input: TrInput) -> TrExecResult {
+    if input.has_limit && input.limit == 0 {
+        return tr_exec_err(tr_s("Limit must be a positive integer"), Vec::new());
+    };
+    if tr_is_skill_uri(input.path) {
+        return tr_finish(tr_execute_skill(host, input), params.codemode);
+    };
+    return tr_finish(tr_execute_disk(host, params, input), params.codemode);
+}
+
+// ---------- model content ----------
+
+fn tr_media_kind(mime: Str) -> Str {
+    if str_equal(mime, tr_s("application/pdf")) { return tr_s("PDF"); };
+    if tr_starts_with(mime, tr_s("audio/")) { return tr_s("Audio"); };
+    if tr_starts_with(mime, tr_s("video/")) { return tr_s("Video"); };
+    return tr_s("Image");
+}
+
+fn tr_to_model_content(path: Str, has_offset: bool, offset: i64, output: &TrOutput) -> Str {
+    if output.kind == 2 {
+        return str_cat(tr_media_kind(output.m_mime), tr_s(" read successfully"));
+    };
+    if output.kind == 1 {
+        let start: i64 = 1;
+        if has_offset { start = offset; };
+        start = tr_max(1, start);
+        let header: Str = str_empty();
+        if len(output.d_entries) == 0 {
+            header = str_cat(str_cat(tr_s("Read directory "), path), tr_s(", 0 entries"));
+        } else {
+            header = str_cat(str_cat(str_cat(str_cat(str_cat(
+                tr_s("Read directory "), path), tr_s(", entries ")),
+                tr_i64(start)), tr_s("-")), tr_i64(start + len(output.d_entries) - 1));
+        };
+        let lines: Vec<Str> = Vec::new();
+        lines.push(header);
+        let i: i64 = 0;
+        while i < len(output.d_entries) { lines.push(output.d_entries[i]); i = i + 1; }
+        if output.d_has_next {
+            lines.push(str_cat(str_cat(
+                tr_s("[Output truncated. Continue reading with offset: "),
+                tr_i64(output.d_next)), tr_s("]")));
+        };
+        return tr_join_strs(&lines, tr_s("\n"));
+    };
+    // Text
+    let past_end: bool = has_offset && output.t_offset < offset;
+    let truncated_line: Vec<Str> = Vec::new();
+    if output.t_has_next {
+        truncated_line.push(str_cat(str_cat(
+            tr_s("[Output truncated. Continue reading with offset: "),
+            tr_i64(output.t_next)), tr_s("]")));
+    };
+    if output.t_has_oversized {
+        let total: i64 = output.t_ov_line;
+        let header: Str = str_cat(str_cat(str_cat(
+            tr_s("Read file "), path), tr_s(", line ")), tr_i64(output.t_ov_line));
+        if past_end {
+            let word: Str = tr_s("lines");
+            if total == 1 { word = tr_s("line"); };
+            header = str_cat(header, str_cat(str_cat(str_cat(str_cat(
+                tr_s(" (offset "), tr_i64(offset)),
+                tr_s(" is past the end; the file has ")), tr_i64(total)),
+                str_cat(str_cat(tr_s(" "), word), tr_s(")"))));
+        };
+        let lines: Vec<Str> = Vec::new();
+        lines.push(header);
+        lines.push(str_cat(str_cat(str_cat(str_cat(str_cat(
+            tr_i64(output.t_ov_line), tr_s(": [line ")), tr_i64(output.t_ov_line)),
+            tr_s(" is ")), tr_size_text(output.t_ov_bytes)),
+            tr_s("; only its first 2,000 characters are shown below]")));
+        lines.push(output.t_ov_excerpt);
+        let i: i64 = 0;
+        while i < len(truncated_line) { lines.push(truncated_line[i]); i = i + 1; }
+        return tr_join_strs(&lines, tr_s("\n"));
+    };
+    let lines: Vec<Str> = Vec::new();
+    if output.t_line_count > 0 {
+        let parts: Vec<Str> = tr_split_char(output.t_content, 10);
+        let i: i64 = 0;
+        while i < len(parts) && i < output.t_line_count {
+            lines.push(parts[i]);
+            i = i + 1;
+        }
+    };
+    let total: i64 = output.t_offset + len(lines) - 1;
+    let header: Str = str_empty();
+    if len(lines) == 0 {
+        header = str_cat(str_cat(tr_s("Read file "), path), tr_s(", 0 lines"));
+    } else {
+        header = str_cat(str_cat(str_cat(str_cat(str_cat(
+            tr_s("Read file "), path), tr_s(", lines ")),
+            tr_i64(output.t_offset)), tr_s("-")), tr_i64(total));
+    };
+    if past_end {
+        let word: Str = tr_s("lines");
+        if total == 1 { word = tr_s("line"); };
+        header = str_cat(header, str_cat(str_cat(str_cat(str_cat(
+            tr_s(" (offset "), tr_i64(offset)),
+            tr_s(" is past the end; the file has ")), tr_i64(total)),
+            str_cat(str_cat(tr_s(" "), word), tr_s(")"))));
+    };
+    let out_lines: Vec<Str> = Vec::new();
+    out_lines.push(header);
+    let j: i64 = 0;
+    while j < len(lines) {
+        out_lines.push(str_cat(str_cat(tr_i64(output.t_offset + j), tr_s(": ")), lines[j]));
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < len(truncated_line) { out_lines.push(truncated_line[k]); k = k + 1; }
+    return tr_join_strs(&out_lines, tr_s("\n"));
+}

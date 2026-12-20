@@ -1,0 +1,7 @@
+[package]
+name = "tool_read"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+deps = ["str_util", "file_access", "mime", "unicode_norm"]
