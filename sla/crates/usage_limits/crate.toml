@@ -1,0 +1,4 @@
+name = "usage_limits"
+deps = ["str_util", "json", "float_bits_util"]
+entry = "src/usage_limits.sla"
+oracle = "lib/usage_limits.ml (+ lib/json.ml, lib/credential.ml, verbatim Connect/Identity surface stubs, message_stub)"

@@ -1,0 +1,831 @@
+// Differential harness for the usage_limits crate. Prints
+// canonical lines; usage_limits_oracle.ml prints the identical
+// format from lib/usage_limits.ml. Floats dump as 16-hex IEEE
+// bits; strings dump through esc (printable ASCII as-is,
+// backslash doubled, other bytes as \xHH).
+@import "../src/usage_limits.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn hex16(n: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let d: u64 = (n >> (shift as u64)) & 15;
+        if d < 10 { out.push((48 + d as i64) as u8); } else { out.push((87 + d as i64) as u8); };
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn optbits(o: Option<u64>) -> Str {
+    return match o {
+        Some(b) => { hex16(b) },
+        None => { lit("-") }
+    };
+}
+
+fn optesc(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn bool_str(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn cat2(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+
+fn line(s: Str) { str_println(s); }
+
+// ---- dumps ----
+
+fn meter_dump(m: UlMeter) -> Str {
+    let out: Str = hex16(m.percent);
+    out = cat3(out, lit(","), if m.limited { lit("limited") } else { lit("ok") });
+    out = cat3(out, lit(","), ul_i64_str(m.resets_at));
+    return out;
+}
+
+fn model_dump(m: UlBudgetModel) -> Str {
+    let out: Str = esc(m.provider_id);
+    out = cat3(out, lit(","), esc(m.model_id));
+    out = cat3(out, lit(","), esc(m.name));
+    out = cat3(out, lit(","), optbits(m.spent));
+    return out;
+}
+
+fn budget_dump(b: UlBudget) -> Str {
+    let out: Str = esc(b.id);
+    out = cat3(out, lit("|"), hex16(b.limit));
+    out = cat3(out, lit("|"), hex16(b.spent));
+    out = cat3(out, lit("|"), esc(b.scope));
+    out = cat3(out, lit("|"), esc(b.per));
+    out = cat3(out, lit("|"), esc(b.coverage));
+    out = cat3(out, lit("|models="), ul_i64_str(len(b.models)));
+    out = cat2(out, lit("["));
+    let i: i64 = 0;
+    while i < len(b.models) {
+        if i > 0 { out = cat2(out, lit(";")); };
+        out = cat2(out, model_dump(b.models[i]));
+        i = i + 1;
+    }
+    out = cat3(out, lit("]|vendors="), ul_i64_str(len(b.vendors)));
+    out = cat2(out, lit("["));
+    i = 0;
+    while i < len(b.vendors) {
+        if i > 0 { out = cat2(out, lit(";")); };
+        out = cat2(out, esc(b.vendors[i]));
+        i = i + 1;
+    }
+    out = cat3(out, lit("]|ipa="), optbits(b.input_price_at_least));
+    out = cat3(out, lit("|picked="), bool_str(b.picked));
+    out = cat3(out, lit("|shared="), bool_str(b.shared));
+    out = cat3(out, lit("|resets="), ul_i64_str(b.resets_at));
+    return out;
+}
+
+fn headers_dump(headers: &Vec<UlHeader>) -> Str {
+    let out: Str = lit("");
+    let i: i64 = 0;
+    while i < len(headers) {
+        if i > 0 { out = cat2(out, lit(";")); };
+        out = cat3(out, esc(headers[i].name), lit("="));
+        out = cat2(out, esc(headers[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jtag(v: &JsonT) -> Str {
+    return match v {
+        JsonT::JNull => { lit("null") },
+        JsonT::JBool(b) => { cat2(lit("bool:"), bool_str(b)) },
+        JsonT::JNumber(raw) => { cat2(lit("num:"), esc(raw)) },
+        JsonT::JString(s) => { cat2(lit("str:"), esc(s)) },
+        JsonT::JArray(items) => { cat2(lit("arr:"), ul_i64_str(len(items))) },
+        JsonT::JObject(fields) => { cat2(lit("obj:"), ul_i64_str(len(fields))) }
+    };
+}
+
+fn meta_dump(fields: &Vec<JsonTField>) -> Str {
+    let out: Str = lit("");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = cat2(out, lit(";")); };
+        out = cat3(out, esc(fields[i].key), lit(":"));
+        out = cat2(out, jtag(&fields[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn str_cmp(a: Str, b: Str) -> i64 {
+    let n: u64 = if a.len < b.len { a.len } else { b.len };
+    let i: u64 = 0;
+    while i < n {
+        let d: i64 = str_byte(a, i) - str_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn ann_dump(announced: &Vec<UlAnnounced>) -> Str {
+    // Sorted copy by workspace_id (byte order) for printing.
+    let sorted: Vec<UlAnnounced> = Vec::new();
+    let i: i64 = 0;
+    while i < len(announced) {
+        sorted.push(announced[i]);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(sorted) {
+        let j: i64 = i;
+        while j > 0 && str_cmp(sorted[j - 1].workspace_id, sorted[j].workspace_id) > 0 {
+            let tmp: UlAnnounced = sorted[j - 1];
+            sorted[j - 1] = sorted[j];
+            sorted[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    let out: Str = cat2(ul_i64_str(len(sorted)), lit("["));
+    i = 0;
+    while i < len(sorted) {
+        if i > 0 { out = cat2(out, lit(";")); };
+        out = cat3(out, esc(sorted[i].workspace_id), lit("="));
+        out = cat2(out, ul_i64_str(sorted[i].at));
+        i = i + 1;
+    }
+    out = cat2(out, lit("]"));
+    return out;
+}
+
+// ---- construction helpers ----
+
+fn mf(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: lit(key), value: value };
+}
+
+fn mfs(key: string, value: string) -> JsonTField {
+    return mf(key, JsonT::JString(lit(value)));
+}
+
+fn mfn(key: string, raw: string) -> JsonTField {
+    return mf(key, JsonT::JNumber(lit(raw)));
+}
+
+fn meta0() -> Vec<JsonTField> { return Vec::new(); }
+
+fn meta1(a: JsonTField) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn meta2(a: JsonTField, b: JsonTField) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+fn meta3(a: JsonTField, b: JsonTField, c: JsonTField) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out.push(c);
+    return out;
+}
+
+fn script_ok(url: string, status: i64, body: string) -> UlHttpScript {
+    return UlHttpScript { url: lit(url), is_error: false, status: status, body: lit(body), error: lit("") };
+}
+
+fn script_err(url: string, error: string) -> UlHttpScript {
+    return UlHttpScript { url: lit(url), is_error: true, status: 0, body: lit(""), error: lit(error) };
+}
+
+fn scripts1(a: UlHttpScript) -> Vec<UlHttpScript> {
+    let out: Vec<UlHttpScript> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn scripts2(a: UlHttpScript, b: UlHttpScript) -> Vec<UlHttpScript> {
+    let out: Vec<UlHttpScript> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+fn key_svc(key: string, metadata: Option<Vec<JsonTField>>, script: Vec<UlHttpScript>, now_ms: i64) -> UlService {
+    return ul_make_service(Ok(Some(ul_cred_key(lit(key), metadata))), script, now_ms);
+}
+
+// ---- probe runners ----
+
+fn origin_probe(url: string) {
+    let u: Str = lit(url);
+    line(cat3(cat2(lit("origin|"), esc(u)), lit("|"), esc(ul_origin_of(u))));
+}
+
+fn date_probe(text: string) {
+    let t: Str = lit(text);
+    let r: Str = match ul_parse_iso8601_ms(t) {
+        Some(v) => { ul_i64_str(v) },
+        None => { lit("-") }
+    };
+    line(cat3(cat2(lit("date|"), esc(t)), lit("|"), r));
+}
+
+fn server_probe(label: string, metadata: Vec<JsonTField>) {
+    line(cat3(cat2(lit("server|"), lit(label)), lit("|"), esc(ul_console_server(&metadata))));
+}
+
+fn headers_probe(label: string, access: string, metadata: Vec<JsonTField>) {
+    let hs: Vec<UlHeader> = ul_console_headers(lit(access), &metadata); line(cat3(cat2(lit("headers|"), lit(label)), lit("|"), headers_dump(&hs)));
+}
+
+fn cred_probe(label: string, credential: UlCredential) {
+    let out: Str = cat2(lit("cred|"), lit(label));
+    out = cat3(out, lit("|access="), esc(ul_access_of(&credential)));
+    let md: Vec<JsonTField> = ul_metadata_of(&credential);
+    out = cat3(out, lit("|meta="), meta_dump(&md));
+    line(out);
+}
+
+fn budget_probe(label: string, body: string) {
+    let out: Str = cat2(lit("budget|"), lit(label));
+    match jsonm_parse(lit(body)) {
+        Some(v) => {
+            match ul_budget_of_json(&v) {
+                Some(b) => { out = cat3(out, lit("|"), budget_dump(b)); },
+                None => { out = cat2(out, lit("|-")); }
+            }
+        },
+        None => { out = cat2(out, lit("|parse-")); }
+    }
+    line(out);
+}
+
+fn meter_probe(label: string, body: string) {
+    let out: Str = cat2(lit("meter|"), lit(label));
+    match jsonm_parse(lit(body)) {
+        Some(v) => {
+            match ul_meter_of_json(&v) {
+                Some(m) => { out = cat3(out, lit("|"), meter_dump(m)); },
+                None => { out = cat2(out, lit("|-")); }
+            }
+        },
+        None => { out = cat2(out, lit("|parse-")); }
+    }
+    line(out);
+}
+
+fn get_probe(label: string, service: UlService) -> UlService {
+    let lb: Str = lit(label);
+    let out: UlGetOut = ul_get(service);
+    match out.result {
+        Err(e) => {
+            line(cat3(cat3(cat2(lit("get|"), lb), lit("|err|"), esc(e.tag)), lit("|"), esc(e.message)));
+        },
+        Ok(opt) => {
+            match opt {
+                None => { line(cat2(lit("get|"), cat2(lb, lit("|none")))); },
+                Some(info) => {
+                    let s: Str = cat2(lit("get|"), lb);
+                    s = cat3(s, lit("|info|ws="), esc(info.workspace_id));
+                    s = cat3(s, lit("|name="), optesc(info.workspace_name));
+                    s = cat3(s, lit("|url="), esc(info.usage_url));
+                    s = cat2(s, lit("|go="));
+                    match info.go_usage {
+                        Some(g) => {
+                            s = cat2(s, meter_dump(g.rolling));
+                            s = cat3(s, lit(";"), meter_dump(g.weekly));
+                            s = cat3(s, lit(";"), meter_dump(g.monthly));
+                        },
+                        None => { s = cat2(s, lit("-")); }
+                    }
+                    s = cat3(s, lit("|budgets="), ul_i64_str(len(info.budgets)));
+                    line(s);
+                    let i: i64 = 0;
+                    while i < len(info.budgets) {
+                        line(cat3(cat3(cat2(lit("gbudget|"), lb), lit("|"), ul_i64_str(i)), lit("|"), budget_dump(info.budgets[i])));
+                        i = i + 1;
+                    }
+                }
+            }
+        }
+    }
+    let svc: UlService = out.service;
+    line(cat3(cat2(lit("calls|"), lb), lit("|"), ul_i64_str(len(svc.state.http_calls))));
+    let i: i64 = 0;
+    while i < len(svc.state.http_calls) {
+        line(cat3(cat3(cat2(lit("call|"), lb), lit("|"), ul_i64_str(i)), lit("|"), cat3(esc(svc.state.http_calls[i].url), lit("|"), headers_dump(&svc.state.http_calls[i].headers))));
+        i = i + 1;
+    }
+    let r: Str = cat3(cat2(lit("refresh|"), lb), lit("|"), ul_i64_str(len(svc.state.refresh_log)));
+    r = cat2(r, lit("["));
+    i = 0;
+    while i < len(svc.state.refresh_log) {
+        if i > 0 { r = cat2(r, lit(";")); };
+        r = cat2(r, esc(svc.state.refresh_log[i]));
+        i = i + 1;
+    }
+    r = cat2(r, lit("]"));
+    line(r);
+    line(cat3(cat2(lit("ann|"), lb), lit("|"), ann_dump(&svc.state.announced)));
+    return svc;
+}
+
+fn budget_body_full() -> string {
+    return "[{\"ruleID\":\"r1\",\"limitDollars\":100.5,\"spentDollars\":25.25,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[{\"providerID\":\"anthropic\",\"modelID\":\"claude-x\",\"name\":\"Claude X\",\"spentDollars\":10.5},{\"providerID\":\"openai\",\"modelID\":\"gpt-y\",\"name\":\"GPT Y\"}],\"vendors\":[{\"name\":\"Anthropic\"},{\"name\":\"OpenAI\"}],\"inputPriceAtLeast\":3.5,\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}]";
+}
+
+fn budget_body_two() -> string {
+    return "[{\"ruleID\":\"r1\",\"limitDollars\":100.5,\"spentDollars\":25.25,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[{\"providerID\":\"anthropic\",\"modelID\":\"claude-x\",\"name\":\"Claude X\",\"spentDollars\":10.5}],\"vendors\":[{\"name\":\"Anthropic\"}],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"},{\"ruleID\":\"r2\",\"limitDollars\":0,\"spentDollars\":-0,\"scope\":\"combined\",\"per\":\"model\",\"coverage\":\"models\",\"models\":[],\"vendors\":[],\"inputPriceAtLeast\":0.125,\"picked\":false,\"shared\":true,\"resetsAt\":\"2027-01-01T00:00:00+02:00\"}]";
+}
+
+fn go_body_full() -> string {
+    return "{\"usage\":{\"rolling\":{\"status\":\"ok\",\"percent\":42.5,\"resetsAt\":\"2026-12-20T20:00:00Z\"},\"weekly\":{\"status\":\"rate-limited\",\"percent\":100,\"resetsAt\":\"2026-12-22T00:00:00.500+01:00\"},\"monthly\":{\"status\":\"ok\",\"percent\":-0,\"resetsAt\":\"2027-01-01T00:00:00Z\"}}}";
+}
+
+fn main_origin() {
+    // ---- origin_of ----
+    origin_probe("");
+    origin_probe("https://opencode.ai/console");
+    origin_probe("https://opencode.ai");
+    origin_probe("https://opencode.ai/");
+    origin_probe("http://a.b:8080/x/y");
+    origin_probe("a/b");
+    origin_probe("a");
+    origin_probe("/");
+    origin_probe("//x/y");
+    origin_probe("//x");
+    origin_probe("https://");
+    origin_probe("https:///path");
+    origin_probe("x://");
+    origin_probe("://a/b");
+    origin_probe("https://a.b/c?d/e");
+    origin_probe("ftp://h");
+    origin_probe("a//b/c");
+    origin_probe("https://user@host/p");
+    origin_probe("https://host/p//q");
+    origin_probe("///");
+    origin_probe("http:/one");
+    origin_probe("http://h:80");
+    origin_probe("a:b/c/d");
+
+}
+
+fn main_dates() {
+    // ---- parse_iso8601_ms ----
+    date_probe("2026-12-20T19:46:24Z");
+    date_probe("2026-12-20T19:46:24");
+    date_probe("2026-12-20 19:46:24.123Z");
+    date_probe("2026-12-20T19:46:24.1Z");
+    date_probe("2026-12-20T19:46:24.12Z");
+    date_probe("2026-12-20T19:46:24.1234Z");
+    date_probe("2026-12-20T19:46:24.1239Z");
+    date_probe("2026-12-20T19:46:24.Z");
+    date_probe("2026-12-20T19:46:24.");
+    date_probe("2026-12-20T19:46:24.000Z");
+    date_probe("2026-12-20T19:46:24.9999999Z");
+    date_probe("2026-12-20T19:46:24+05:30");
+    date_probe("2026-12-20T19:46:24-05:00");
+    date_probe("2026-12-20T19:46:24+0530");
+    date_probe("2026-12-20T19:46:24+05");
+    date_probe("2026-12-20T19:46:24+5:30");
+    date_probe("2026-12-20T19:46:24+123");
+    date_probe("2026-12-20T19:46:24+1234");
+    date_probe("2026-12-20T19:46:24+12345");
+    date_probe("2026-12-20T19:46:24+12:34:56");
+    date_probe("2026-12-20T19:46:24+:1234");
+    date_probe("2026-12-20T19:46:24+::12");
+    date_probe("2026-12-20T19:46:24+1");
+    date_probe("2026-12-20T19:46:24+12");
+    date_probe("2026-12-20T19:46:24+1a:00");
+    date_probe("2026-12-20T19:46:24+ab:cd");
+    date_probe("2026-12-20T19:46:24z");
+    date_probe("2026-12-20T19:46:24Zz");
+    date_probe("2026-12-20T19:46:24UTC");
+    date_probe("2026-12-20T19:46:24+00:00");
+    date_probe("2026-12-20T19:46:24-00:30");
+    date_probe("2026-12-20T19:46:24+24:00");
+    date_probe("2026-12-20T19:46:24-23:59");
+    date_probe("2026-12-20T19:46:24.5+05:30");
+    date_probe("2026-12-20T19:46:24+1_:00");
+    date_probe("2026-12-20T19:46:24+0x10");
+    date_probe("2026-13-40T25:61:61Z");
+    date_probe("2026-00-00T00:00:00Z");
+    date_probe("2026-02-29T00:00:00Z");
+    date_probe("2024-02-29T12:00:00Z");
+    date_probe("0001-01-01T00:00:00Z");
+    date_probe("0000-01-01T00:00:00Z");
+    date_probe("-100-01-01T00:00:00Z");
+    date_probe("-001-03-01T00:00:00Z");
+    date_probe("9999-12-31T23:59:59.999Z");
+    date_probe("2026X12X20X19X46X24Z");
+    date_probe("2026-1-20T19:46:24Z");
+    date_probe("2026-12-2T19:46:24Z");
+    date_probe("20261220T194624Z");
+    date_probe("2026-12-20T19:46:2");
+    date_probe("0x26-12-20T19:46:24Z");
+    date_probe("2_26-12-20T19:46:24Z");
+    date_probe("_026-12-20T19:46:24Z");
+    date_probe("+026-12-20T19:46:24Z");
+    date_probe("2026-+1-20T19:46:24Z");
+    date_probe("2026--1-20T19:46:24Z");
+    date_probe("2026-0x-20T19:46:24Z");
+    date_probe("1970-01-01T00:00:00Z");
+    date_probe("1969-12-31T23:59:59Z");
+    date_probe("2026-12-20t19:46:24Z");
+    date_probe("2026-12-20T19:46:24+05:60");
+    date_probe("2026-12-20T19:46:24-00:00");
+    date_probe("2026-12-20T19:46:24.5Zjunk");
+
+}
+
+fn main_server() {
+    // ---- console_server ----
+    server_probe("empty", meta0());
+    server_probe("custom", meta1(mfs("server", "https://example.com/console")));
+    server_probe("nonstring", meta1(mfn("server", "42")));
+    server_probe("legacy", meta1(mfs("server", "https://console.opencode.ai")));
+    server_probe("legacy-path", meta1(mfs("server", "https://console.opencode.ai/x/y")));
+    server_probe("legacy-slash", meta1(mfs("server", "https://console.opencode.ai/")));
+    server_probe("legacy-evil", meta1(mfs("server", "https://console.opencode.aievil.com")));
+    server_probe("legacy-dot", meta1(mfs("server", "https://console.opencode.ai.evil.com/")));
+    server_probe("empty-string", meta1(mfs("server", "")));
+    server_probe("dup-first", meta2(mfs("server", "https://first.example"), mfs("server", "https://console.opencode.ai")));
+    server_probe("dup-legacy-first", meta2(mfs("server", "https://console.opencode.ai"), mfs("server", "https://second.example")));
+    server_probe("other-key", meta1(mfs("orgID", "ws1")));
+    server_probe("trailing-slash", meta1(mfs("server", "http://localhost:8080/console/")));
+
+}
+
+fn main_headers() {
+    // ---- console_headers ----
+    headers_probe("plain", "tok123", meta0());
+    headers_probe("org", "tok123", meta1(mfs("orgID", "ws1")));
+    headers_probe("org-number", "tok123", meta1(mfn("orgID", "42")));
+    headers_probe("org-dup", "tok123", meta2(mfs("orgID", "wsFirst"), mfs("orgID", "wsSecond")));
+    headers_probe("empty-access", "", meta1(mfs("orgID", "ws1")));
+    headers_probe("org-empty", "tok123", meta1(mfs("orgID", "")));
+
+}
+
+fn main_creds() {
+    // ---- credential mirrors ----
+    cred_probe("key-meta", ul_cred_key(lit("key-1"), Some(meta2(mfs("orgID", "ws1"), mfn("n", "3")))));
+    cred_probe("key-nometa", ul_cred_key(lit("key-2"), None));
+    cred_probe("oauth", ul_cred_oauth(lit("acc-1"), Some(meta1(mf("flag", JsonT::JBool(true))))));
+    cred_probe("external", ul_cred_external(Some(meta1(mf("arr", JsonT::JArray(Vec::new()))))));
+    cred_probe("external-nometa", ul_cred_external(None));
+
+}
+
+fn main_budgets() {
+    // ---- budget_of_json ----
+    budget_probe("full", "{\"ruleID\":\"r1\",\"limitDollars\":100.5,\"spentDollars\":25.25,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[{\"providerID\":\"anthropic\",\"modelID\":\"claude-x\",\"name\":\"Claude X\",\"spentDollars\":10.5},{\"providerID\":\"openai\",\"modelID\":\"gpt-y\",\"name\":\"GPT Y\"}],\"vendors\":[{\"name\":\"Anthropic\"},{\"name\":\"OpenAI\"}],\"inputPriceAtLeast\":3.5,\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("minimal", "{\"ruleID\":\"r0\",\"limitDollars\":0,\"spentDollars\":0,\"scope\":\"combined\",\"per\":\"model\",\"coverage\":\"models\",\"models\":[],\"vendors\":[],\"picked\":false,\"shared\":true,\"resetsAt\":\"2027-01-01T00:00:00+02:00\"}");
+    budget_probe("ipa-inf", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"inputPriceAtLeast\":1e999,\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("ipa-string", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"inputPriceAtLeast\":\"3\",\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("ipa-negzero", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"inputPriceAtLeast\":-0,\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("model-spent-inf", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[{\"providerID\":\"p\",\"modelID\":\"m\",\"name\":\"n\",\"spentDollars\":1e999}],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("model-missing-name", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[{\"providerID\":\"p\",\"modelID\":\"m\"}],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("model-nonobject", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[\"x\"],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("model-provider-number", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[{\"providerID\":7,\"modelID\":\"m\",\"name\":\"n\"}],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("models-nonarray", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":{},\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("models-missing", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("vendor-missing-name", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[{\"id\":\"v\"}],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("vendor-nonobject", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[3],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("vendors-missing", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("scope-case", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"Each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("per-bad", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"all\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("coverage-bad", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"some\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("limit-inf", "{\"ruleID\":\"r1\",\"limitDollars\":1e999,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("limit-string", "{\"ruleID\":\"r1\",\"limitDollars\":\"5\",\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("spent-negzero", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":-0.0,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("spent-longdecimal", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":0.30000000000000004,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("limit-tiny", "{\"ruleID\":\"r1\",\"limitDollars\":1e-999,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("limit-exp", "{\"ruleID\":\"r1\",\"limitDollars\":2.5e3,\"spentDollars\":1.25E-2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("limit-big", "{\"ruleID\":\"r1\",\"limitDollars\":123456789.123456789,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("picked-missing", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("picked-string", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":\"true\",\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("resets-bad", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"tomorrow\"}");
+    budget_probe("resets-number", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":123}");
+    budget_probe("ruleid-missing", "{\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("ruleid-number", "{\"ruleID\":9,\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("extra-fields", "{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\",\"zzz\":{\"deep\":[1,2,3]},\"note\":\"hi\"}");
+    budget_probe("top-array", "[]");
+    budget_probe("top-string", "\"x\"");
+    budget_probe("top-null", "null");
+    budget_probe("top-number", "42");
+    budget_probe("dup-keys", "{\"ruleID\":\"first\",\"ruleID\":\"second\",\"limitDollars\":1,\"limitDollars\":2,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("jsonc", "{// comment\n\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\",}");
+    budget_probe("unicode-name", "{\"ruleID\":\"r\\u00e9\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[{\"providerID\":\"p\",\"modelID\":\"m\",\"name\":\"caf\\u00e9 \\\"x\\\" \\\\ \\n\"}],\"vendors\":[{\"name\":\"\\u4e2d\\u6587\"}],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\"}");
+    budget_probe("bad-json", "{\"ruleID\":}");
+    budget_probe("trailing-junk", "{\"ruleID\":\"r1\"} junk");
+    budget_probe("empty-body", "");
+
+}
+
+fn main_meters() {
+    // ---- meter_of_json ----
+    meter_probe("ok", "{\"status\":\"ok\",\"percent\":42.5,\"resetsAt\":\"2026-12-20T20:00:00Z\"}");
+    meter_probe("limited", "{\"status\":\"rate-limited\",\"percent\":100,\"resetsAt\":\"2026-12-22T00:00:00.500+01:00\"}");
+    meter_probe("status-case", "{\"status\":\"OK\",\"percent\":1,\"resetsAt\":\"2026-12-20T20:00:00Z\"}");
+    meter_probe("percent-inf", "{\"status\":\"ok\",\"percent\":1e999,\"resetsAt\":\"2026-12-20T20:00:00Z\"}");
+    meter_probe("percent-negzero", "{\"status\":\"ok\",\"percent\":-0,\"resetsAt\":\"2026-12-20T20:00:00Z\"}");
+    meter_probe("percent-string", "{\"status\":\"ok\",\"percent\":\"50\",\"resetsAt\":\"2026-12-20T20:00:00Z\"}");
+    meter_probe("percent-neg", "{\"status\":\"ok\",\"percent\":-12.75,\"resetsAt\":\"2026-12-20T20:00:00Z\"}");
+    meter_probe("percent-big", "{\"status\":\"ok\",\"percent\":123456.789,\"resetsAt\":\"2026-12-20T20:00:00Z\"}");
+    meter_probe("resets-bad", "{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"soon\"}");
+    meter_probe("missing-percent", "{\"status\":\"ok\",\"resetsAt\":\"2026-12-20T20:00:00Z\"}");
+    meter_probe("extra", "{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"2026-12-20T20:00:00Z\",\"other\":[true]}");
+    meter_probe("top-array", "[1]");
+    meter_probe("dup-status", "{\"status\":\"ok\",\"status\":\"rate-limited\",\"percent\":1,\"resetsAt\":\"2026-12-20T20:00:00Z\"}");
+
+}
+
+fn main_gets_0() {
+    let burl: string = "https://opencode.ai/console/api/policies/current-budgets";
+    let gurl: string = "https://opencode.ai/zen/go/v1/usage";
+
+    // S1: credential resolution error.
+    let s1: UlService = ul_make_service(Err(lit("boom: no store")), Vec::new(), 1000);
+    s1 = get_probe("S1", s1);
+
+    // S2: no credential.
+    let s2: UlService = ul_make_service(Ok(None), Vec::new(), 1000);
+    s2 = get_probe("S2", s2);
+
+    // S3: External credential with orgID still yields None.
+    let s3: UlService = ul_make_service(Ok(Some(ul_cred_external(Some(meta1(mfs("orgID", "ws1")))))), Vec::new(), 1000);
+    s3 = get_probe("S3", s3);
+}
+
+fn main_gets_1() {
+    let burl: string = "https://opencode.ai/console/api/policies/current-budgets";
+    let gurl: string = "https://opencode.ai/zen/go/v1/usage";
+
+    // S4: Key without metadata.
+    let s4: UlService = key_svc("k4", None, Vec::new(), 1000);
+    s4 = get_probe("S4", s4);
+
+    // S5: orgID not a string.
+    let s5: UlService = key_svc("k5", Some(meta1(mfn("orgID", "42"))), Vec::new(), 1000);
+    s5 = get_probe("S5", s5);
+
+    // ---- get scenarios ----
+
+    // S6: happy path, default server, two budgets, Go present.
+    let s6: UlService = key_svc("key-6", Some(meta2(mfs("orgID", "ws1"), mfs("orgName", "Acme"))), scripts2(script_ok(burl, 200, budget_body_two()), script_ok(gurl, 200, go_body_full())), 100000);
+    s6 = get_probe("S6", s6);
+}
+
+fn main_gets_2() {
+    let burl: string = "https://opencode.ai/console/api/policies/current-budgets";
+    let gurl: string = "https://opencode.ai/zen/go/v1/usage";
+
+    // S7: both halves refuse with 403.
+    let s7: UlService = key_svc("key-7", Some(meta1(mfs("orgID", "ws1"))), scripts2(script_ok(burl, 403, "forbidden"), script_ok(gurl, 403, "no go")), 100000);
+    s7 = get_probe("S7", s7);
+
+    // S8: budgets 500 short-circuits Go.
+    let s8: UlService = key_svc("key-8", Some(meta1(mfs("orgID", "ws1"))), scripts2(script_ok(burl, 500, "err"), script_ok(gurl, 200, go_body_full())), 100000);
+    s8 = get_probe("S8", s8);
+
+    // S9: budgets transport error.
+    let s9: UlService = key_svc("key-9", Some(meta1(mfs("orgID", "ws1"))), scripts1(script_err(burl, "conn reset")), 100000);
+    s9 = get_probe("S9", s9);
+}
+
+fn main_gets_3() {
+    let burl: string = "https://opencode.ai/console/api/policies/current-budgets";
+    let gurl: string = "https://opencode.ai/zen/go/v1/usage";
+
+    // S10: budgets body not JSON.
+    let s10: UlService = key_svc("key-10", Some(meta1(mfs("orgID", "ws1"))), scripts1(script_ok(burl, 200, "not json")), 100000);
+    s10 = get_probe("S10", s10);
+
+    // ---- get scenarios ----
+
+    // S11: budgets body is an object, not an array.
+    let s11: UlService = key_svc("key-11", Some(meta1(mfs("orgID", "ws1"))), scripts1(script_ok(burl, 200, "{\"budgets\":[]}")), 100000);
+    s11 = get_probe("S11", s11);
+
+    // S12: one bad budget in the array.
+    let s12: UlService = key_svc("key-12", Some(meta1(mfs("orgID", "ws1"))), scripts1(script_ok(burl, 200, "[{\"ruleID\":\"bad\"}]")), 100000);
+    s12 = get_probe("S12", s12);
+}
+
+fn main_gets_4() {
+    let burl: string = "https://opencode.ai/console/api/policies/current-budgets";
+    let gurl: string = "https://opencode.ai/zen/go/v1/usage";
+
+    // S13: budgets 201 ok, Go 404.
+    let s13: UlService = key_svc("key-13", Some(meta1(mfs("orgID", "ws1"))), scripts2(script_ok(burl, 201, "[]"), script_ok(gurl, 404, "missing")), 100000);
+    s13 = get_probe("S13", s13);
+
+    // S14: Go transport error.
+    let s14: UlService = key_svc("key-14", Some(meta1(mfs("orgID", "ws1"))), scripts2(script_ok(burl, 200, "[]"), script_err(gurl, "tls handshake failed")), 100000);
+    s14 = get_probe("S14", s14);
+
+    // S15: Go body missing monthly.
+    let s15: UlService = key_svc("key-15", Some(meta1(mfs("orgID", "ws1"))), scripts2(script_ok(burl, 200, "[]"), script_ok(gurl, 200, "{\"usage\":{\"rolling\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"2026-12-20T20:00:00Z\"},\"weekly\":{\"status\":\"ok\",\"percent\":2,\"resetsAt\":\"2026-12-20T20:00:00Z\"}}}")), 100000);
+    s15 = get_probe("S15", s15);
+
+    // ---- get scenarios ----
+}
+
+fn main_gets_5() {
+    let burl: string = "https://opencode.ai/console/api/policies/current-budgets";
+    let gurl: string = "https://opencode.ai/zen/go/v1/usage";
+
+    // S16: Go usage not an object.
+    let s16: UlService = key_svc("key-16", Some(meta1(mfs("orgID", "ws1"))), scripts2(script_ok(burl, 200, "[]"), script_ok(gurl, 200, "{\"usage\":[1,2]}")), 100000);
+    s16 = get_probe("S16", s16);
+
+    // S17: Go top level is an array.
+    let s17: UlService = key_svc("key-17", Some(meta1(mfs("orgID", "ws1"))), scripts2(script_ok(burl, 200, "[]"), script_ok(gurl, 200, "[{\"usage\":{}}]")), 100000);
+    s17 = get_probe("S17", s17);
+
+    // S18: OAuth credential, legacy server with path, no orgName.
+    let s18: UlService = ul_make_service(Ok(Some(ul_cred_oauth(lit("oauth-tok"), Some(meta2(mfs("orgID", "ws9"), mfs("server", "https://console.opencode.ai/base")))))), scripts2(script_ok("https://opencode.ai/console/base/api/policies/current-budgets", 200, budget_body_full()), script_ok(gurl, 200, go_body_full())), 100000);
+    s18 = get_probe("S18", s18);
+}
+
+fn main_gets_6() {
+    let burl: string = "https://opencode.ai/console/api/policies/current-budgets";
+    let gurl: string = "https://opencode.ai/zen/go/v1/usage";
+
+    // S19: orgName not a string.
+    let s19: UlService = key_svc("key-19", Some(meta2(mfs("orgID", "ws1"), mfn("orgName", "7"))), scripts2(script_ok(burl, 200, "[]"), script_ok(gurl, 403, "")), 100000);
+    s19 = get_probe("S19", s19);
+
+    // S20: custom server with trailing slash.
+    let s20: UlService = key_svc("key-20", Some(meta2(mfs("orgID", "wsX"), mfs("server", "http://localhost:8080/console/"))), scripts2(script_ok("http://localhost:8080/console//api/policies/current-budgets", 200, "[]"), script_ok("http://localhost:8080/zen/go/v1/usage", 200, go_body_full())), 100000);
+    s20 = get_probe("S20", s20);
+
+    // ---- get scenarios ----
+}
+
+fn main_gets_7() {
+    let burl: string = "https://opencode.ai/console/api/policies/current-budgets";
+    let gurl: string = "https://opencode.ai/zen/go/v1/usage";
+
+    // S21: announce throttle over a clock sequence.
+    let s21: UlService = key_svc("key-21", Some(meta1(mfs("orgID", "wsT"))), scripts2(script_ok(burl, 200, "[]"), script_ok(gurl, 200, go_body_full())), 100000);
+    s21 = get_probe("S21.0", s21);
+    s21.config.now_ms = 159999;
+    s21 = get_probe("S21.1", s21);
+    s21.config.now_ms = 160000;
+    s21 = get_probe("S21.2", s21);
+    s21 = get_probe("S21.3", s21);
+    s21.config.now_ms = 100000;
+    s21 = get_probe("S21.4", s21);
+    s21.config.now_ms = 219999;
+    s21 = get_probe("S21.5", s21);
+    s21.config.now_ms = 220000;
+    s21 = get_probe("S21.6", s21);
+}
+
+fn main_gets_8() {
+    let burl: string = "https://opencode.ai/console/api/policies/current-budgets";
+    let gurl: string = "https://opencode.ai/zen/go/v1/usage";
+
+    // S22: two workspaces announce independently.
+    let s22: UlService = key_svc("key-22", Some(meta1(mfs("orgID", "wsB"))), scripts2(script_ok(burl, 200, "[]"), script_ok(gurl, 200, go_body_full())), 5000);
+    s22 = get_probe("S22.0", s22);
+    s22.config.credential = Ok(Some(ul_cred_key(lit("key-22"), Some(meta1(mfs("orgID", "wsA"))))));
+    s22.config.now_ms = 6000;
+    s22 = get_probe("S22.1", s22);
+    s22.config.credential = Ok(Some(ul_cred_key(lit("key-22"), Some(meta1(mfs("orgID", "wsB"))))));
+    s22.config.now_ms = 7000;
+    s22 = get_probe("S22.2", s22);
+}
+
+fn main_gets_9() {
+    let burl: string = "https://opencode.ai/console/api/policies/current-budgets";
+    let gurl: string = "https://opencode.ai/zen/go/v1/usage";
+
+    // S23: budgets 299 ok, Go 300 is a status error.
+    let s23: UlService = key_svc("key-23", Some(meta1(mfs("orgID", "ws1"))), scripts2(script_ok(burl, 299, "[]"), script_ok(gurl, 300, "redirect")), 100000);
+    s23 = get_probe("S23", s23);
+
+    // S24: budgets 199 is a status error.
+    let s24: UlService = key_svc("key-24", Some(meta1(mfs("orgID", "ws1"))), scripts1(script_ok(burl, 199, "[]")), 100000);
+    s24 = get_probe("S24", s24);
+
+
+    // S25: status 0 and negative statuses.
+    let s25: UlService = key_svc("key-25", Some(meta1(mfs("orgID", "ws1"))), scripts1(script_ok(burl, 0, "")), 100000);
+    s25 = get_probe("S25", s25);
+    let s26: UlService = key_svc("key-26", Some(meta1(mfs("orgID", "ws1"))), scripts2(script_ok(burl, 200, "[]"), script_ok(gurl, -1, "")), 100000);
+    s26 = get_probe("S26", s26);
+
+    // ---- get scenarios ----
+}
+
+fn main_gets_10() {
+    let burl: string = "https://opencode.ai/console/api/policies/current-budgets";
+    let gurl: string = "https://opencode.ai/zen/go/v1/usage";
+
+    // S27: empty workspace id still proceeds.
+    let s27: UlService = key_svc("key-27", Some(meta1(mfs("orgID", ""))), scripts2(script_ok(burl, 200, "[]"), script_ok(gurl, 200, go_body_full())), 100000);
+    s27 = get_probe("S27", s27);
+
+    // S28: duplicate orgID keys take the first.
+    let s28: UlService = key_svc("key-28", Some(meta2(mfs("orgID", "wsFirst"), mfs("orgID", "wsSecond"))), scripts2(script_ok(burl, 200, "[]"), script_ok(gurl, 403, "")), 100000);
+    s28 = get_probe("S28", s28);
+
+
+    // S29: budgets body with JSONC comments and trailing comma.
+    let s29: UlService = key_svc("key-29", Some(meta1(mfs("orgID", "ws1"))), scripts2(script_ok(burl, 200, "[// budgets\n{\"ruleID\":\"r1\",\"limitDollars\":1,\"spentDollars\":2,\"scope\":\"each\",\"per\":\"set\",\"coverage\":\"all\",\"models\":[],\"vendors\":[],\"picked\":true,\"shared\":false,\"resetsAt\":\"2026-12-25T00:00:00Z\",},]"), script_ok(gurl, 403, "")), 100000);
+    s29 = get_probe("S29", s29);
+}
+
+fn main_gets_11() {
+    let burl: string = "https://opencode.ai/console/api/policies/current-budgets";
+    let gurl: string = "https://opencode.ai/zen/go/v1/usage";
+
+    // S30: server without scheme/path (origin_of falls back).
+    let s30: UlService = key_svc("key-30", Some(meta2(mfs("orgID", "ws1"), mfs("server", "console.internal"))), scripts2(script_ok("console.internal/api/policies/current-budgets", 200, "[]"), script_ok("console.internal/zen/go/v1/usage", 200, go_body_full())), 100000);
+    s30 = get_probe("S30", s30);
+
+    // S31: Go body with extra top-level fields and dup usage key.
+    let s31: UlService = key_svc("key-31", Some(meta1(mfs("orgID", "ws1"))), scripts2(script_ok(burl, 200, "[]"), script_ok(gurl, 200, "{\"usage\":{\"rolling\":{\"status\":\"ok\",\"percent\":1,\"resetsAt\":\"2026-12-20T20:00:00Z\"}},\"usage\":{\"rolling\":{\"status\":\"ok\",\"percent\":9,\"resetsAt\":\"2026-12-20T20:00:00Z\"},\"weekly\":{\"status\":\"ok\",\"percent\":8,\"resetsAt\":\"2026-12-20T20:00:00Z\"},\"monthly\":{\"status\":\"ok\",\"percent\":7,\"resetsAt\":\"2026-12-20T20:00:00Z\"}},\"extra\":true}")), 100000);
+    s31 = get_probe("S31", s31);
+
+    // ---- get scenarios ----
+
+
+    // S32: budgets 403 body ignored even when valid JSON.
+    let s32: UlService = key_svc("key-32", Some(meta1(mfs("orgID", "ws1"))), scripts2(script_ok(burl, 403, budget_body_two()), script_ok(gurl, 200, go_body_full())), 100000);
+    s32 = get_probe("S32", s32);
+}
+
+fn main_gets_12() {
+    let burl: string = "https://opencode.ai/console/api/policies/current-budgets";
+    let gurl: string = "https://opencode.ai/zen/go/v1/usage";
+
+    // S33: announce only when Go is present (403 Go first).
+    let s33: UlService = key_svc("key-33", Some(meta1(mfs("orgID", "ws1"))), scripts2(script_ok(burl, 200, "[]"), script_ok(gurl, 403, "")), 100000);
+    s33 = get_probe("S33", s33);
+}
+
+fn main() {
+    main_origin();
+    main_dates();
+    main_server();
+    main_headers();
+    main_creds();
+    main_budgets();
+    main_meters();
+    main_gets_0();
+    main_gets_1();
+    main_gets_2();
+    main_gets_3();
+    main_gets_4();
+    main_gets_5();
+    main_gets_6();
+    main_gets_7();
+    main_gets_8();
+    main_gets_9();
+    main_gets_10();
+    main_gets_11();
+    main_gets_12();
+}

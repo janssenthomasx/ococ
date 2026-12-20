@@ -1,0 +1,953 @@
+// Usage_limits -- SLA port of lib/usage_limits.ml (UsageLimits:
+// the OpenCode Console workspace's Go allowance and member
+// budgets for a location signed in to Console).
+//
+// Ported surface, behavior-equivalent to the OCaml original:
+//   - meter / go / budget_model / budget / info / unavailable
+//     value shapes (floats travel as f64 bits: Option<f64> and
+//     f64 aggregate fields are outside the SLA subset, G6).
+//   - budget_of_json / meter_of_json strict decoders (every
+//     required field must be present and well-typed; models and
+//     vendors are all-or-nothing lists).
+//   - read_budgets / read_go: 403 means "nothing to show" for
+//     that half (Ok [] / Ok None), any other non-2xx or a
+//     transport error is Unavailable, an unparseable or
+//     misshapen 2xx body is Unavailable "invalid response".
+//   - announce: first Go-reporting read asks the provider
+//     plugin to reload, at most once a minute per workspace.
+//   - get: credential resolution, External and org-less
+//     credentials yield Ok None; budgets are read before Go
+//     and a budgets failure short-circuits.
+//
+// Injected host surface (modeled as data, same facts on both
+// sides of the differential; see GAPS.md batch Q entries):
+//   - credential: the resolved Credential.value option or the
+//     resolution error string, fixed per service.
+//   - http.get: a script table keyed by exact URL; a URL with
+//     no script entry is the transport error
+//     "unscripted url: <url>". Every call (url + headers) is
+//     recorded in service.http_calls.
+//   - refresh: recorded in service.refresh_log.
+//   - now_ms: service.now_ms, set by the caller between gets.
+//   - announced: the (workspace_id, last_ms) table the OCaml
+//     Hashtbl carries; replace updates in place.
+//
+// Dependency mirrors (only the surface this module touches):
+//   - Json: JsonT + jsonm_parse + json_find_in_fields from the
+//     json crate; Json.as_float via jsone_parse_number_bits
+//     with a local -0 sign fix (float_of_string "-0" is -0.0).
+//   - Credential.value: UlCredential (kind tag + key/access +
+//     metadata fields); metadata_of / access_of ported.
+//   - Connect.console_server / console_headers: ported
+//     verbatim (default server, legacy host rewrite, bearer +
+//     x-org-id headers).
+//   - Identity.parse_iso8601_ms: ported verbatim, including
+//     OCaml int_of_string slice semantics (sign, 0x/0o/0b
+//     prefixes, underscores) and unchecked separators/ranges.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+fn ul_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+// ---- value shapes (lib/usage_limits.ml types) ----
+
+// meter.percent as f64 bits.
+struct UlMeter {
+    percent: u64,
+    limited: bool,
+    resets_at: i64,
+}
+
+struct UlGo {
+    rolling: UlMeter,
+    weekly: UlMeter,
+    monthly: UlMeter,
+}
+
+// budget_model.spent as Option<f64 bits>.
+struct UlBudgetModel {
+    provider_id: Str,
+    model_id: Str,
+    name: Str,
+    spent: Option<u64>,
+}
+
+// budget.limit / budget.spent as f64 bits;
+// input_price_at_least as Option<f64 bits>.
+struct UlBudget {
+    id: Str,
+    limit: u64,
+    spent: u64,
+    scope: Str,
+    per: Str,
+    coverage: Str,
+    models: Vec<UlBudgetModel>,
+    vendors: Vec<Str>,
+    input_price_at_least: Option<u64>,
+    picked: bool,
+    shared: bool,
+    resets_at: i64,
+}
+
+struct UlInfo {
+    workspace_id: Str,
+    workspace_name: Option<Str>,
+    usage_url: Str,
+    go_usage: Option<UlGo>,
+    budgets: Vec<UlBudget>,
+}
+
+struct UlUnavailable {
+    tag: Str,
+    message: Str,
+}
+
+fn ul_unavailable(message: Str) -> UlUnavailable {
+    return UlUnavailable { tag: ul_lit("UsageLimits.UnavailableError"), message: message };
+}
+
+// ---- Credential mirror (lib/credential.ml value) ----
+
+// kind: 0 = Key, 1 = OAuth, 2 = External. Only the fields
+// Usage_limits reads are carried (key / access / metadata);
+// method_id, refresh and expires are never observed here.
+struct UlCredential {
+    kind: i64,
+    key: Str,
+    access: Str,
+    metadata: Option<Vec<JsonTField>>,
+}
+
+fn ul_cred_key(key: Str, metadata: Option<Vec<JsonTField>>) -> UlCredential {
+    return UlCredential { kind: 0, key: key, access: ul_lit(""), metadata: metadata };
+}
+
+fn ul_cred_oauth(access: Str, metadata: Option<Vec<JsonTField>>) -> UlCredential {
+    return UlCredential { kind: 1, key: ul_lit(""), access: access, metadata: metadata };
+}
+
+fn ul_cred_external(metadata: Option<Vec<JsonTField>>) -> UlCredential {
+    return UlCredential { kind: 2, key: ul_lit(""), access: ul_lit(""), metadata: metadata };
+}
+
+// metadata_of: Option.value metadata ~default:[] (deep copy).
+fn ul_metadata_of(credential: &UlCredential) -> Vec<JsonTField> {
+    return match credential.metadata {
+        Some(fields) => { json_t_clone_fields(&fields) },
+        None => { Vec::new() }
+    };
+}
+
+// access_of: Key -> key, OAuth -> access, External -> "".
+fn ul_access_of(credential: &UlCredential) -> Str {
+    if credential.kind == 0 { return credential.key; };
+    if credential.kind == 1 { return credential.access; };
+    return ul_lit("");
+}
+
+// List.assoc_opt over metadata fields: first match wins.
+fn ul_assoc(fields: &Vec<JsonTField>, name: Str) -> Option<JsonT> {
+    return json_find_in_fields(name, fields);
+}
+
+// ---- Connect mirrors (lib/connect.ml console surface) ----
+
+fn ul_console_default_server() -> Str {
+    return ul_lit("https://opencode.ai/console");
+}
+
+// Connect.console_server: metadata.server or default; the
+// retired console.opencode.ai host maps onto the default.
+fn ul_console_server(metadata: &Vec<JsonTField>) -> Str {
+    let server: Str = match ul_assoc(metadata, ul_lit("server")) {
+        Some(v) => {
+            match json_as_string(&v) {
+                Some(s) => { s },
+                None => { ul_console_default_server() }
+            }
+        },
+        None => { ul_console_default_server() }
+    };
+    let legacy: Str = ul_lit("https://console.opencode.ai");
+    let llen: u64 = legacy.len;
+    if server.len >= llen && str_equal(str_sub(server, 0, llen), legacy)
+        && (server.len == llen || str_byte(server, llen) == 47) {
+        return str_cat(ul_console_default_server(), str_sub(server, llen, server.len - llen));
+    };
+    return server;
+}
+
+struct UlHeader {
+    name: Str,
+    value: Str,
+}
+
+fn ul_header(name: Str, value: Str) -> UlHeader {
+    return UlHeader { name: name, value: value };
+}
+
+// Connect.console_headers: bearer access, plus x-org-id when
+// the sign-in chose an organization.
+fn ul_console_headers(access: Str, metadata: &Vec<JsonTField>) -> Vec<UlHeader> {
+    let out: Vec<UlHeader> = Vec::new();
+    out.push(ul_header(ul_lit("authorization"), str_cat(ul_lit("Bearer "), access)));
+    match ul_assoc(metadata, ul_lit("orgID")) {
+        Some(v) => {
+            match json_as_string(&v) {
+                Some(org_id) => { out.push(ul_header(ul_lit("x-org-id"), org_id)); },
+                None => { }
+            }
+        },
+        None => { }
+    }
+    return out;
+}
+
+// ---- service (injected host surface as data) ----
+
+struct UlHttpScript {
+    url: Str,
+    is_error: bool,
+    status: i64,
+    body: Str,
+    error: Str,
+}
+
+struct UlHttpCall {
+    url: Str,
+    headers: Vec<UlHeader>,
+}
+
+struct UlAnnounced {
+    workspace_id: Str,
+    at: i64,
+}
+
+// The service splits into the injected configuration (fixed
+// per service, always borrowed) and the mutable state the
+// OCaml record's Hashtbl plus the recorded host effects
+// carry (threaded by value). The split keeps by-value copies
+// of the credential/script aggregates out of every call.
+struct UlConfig {
+    credential: Result<Option<UlCredential>, Str>,
+    http_script: Vec<UlHttpScript>,
+    now_ms: i64,
+}
+
+struct UlState {
+    http_calls: Vec<UlHttpCall>,
+    refresh_log: Vec<Str>,
+    announced: Vec<UlAnnounced>,
+}
+
+struct UlService {
+    config: UlConfig,
+    state: UlState,
+}
+
+fn ul_make_service(credential: Result<Option<UlCredential>, Str>, http_script: Vec<UlHttpScript>, now_ms: i64) -> UlService {
+    return UlService {
+        config: UlConfig { credential: credential, http_script: http_script, now_ms: now_ms },
+        state: UlState { http_calls: Vec::new(), refresh_log: Vec::new(), announced: Vec::new() }
+    };
+}
+
+struct UlHttpOk {
+    status: i64,
+    body: Str,
+}
+
+struct UlHttpOut {
+    state: UlState,
+    result: Result<UlHttpOk, Str>,
+}
+
+// http.get: record the call, then answer from the script
+// (first exact-URL match). An unscripted URL is a transport
+// error naming the URL, on both sides of the differential.
+fn ul_http_get(config: &UlConfig, state: UlState, url: Str, headers: Vec<UlHeader>) -> UlHttpOut {
+    state.http_calls.push(UlHttpCall { url: url, headers: headers });
+    let i: i64 = 0;
+    while i < len(config.http_script) {
+        if str_equal(config.http_script[i].url, url) {
+            if config.http_script[i].is_error {
+                let cause: Str = config.http_script[i].error;
+                return UlHttpOut { state: state, result: Err(cause) };
+            };
+            let ok: UlHttpOk = UlHttpOk { status: config.http_script[i].status, body: config.http_script[i].body };
+            return UlHttpOut { state: state, result: Ok(ok) };
+        };
+        i = i + 1;
+    }
+    return UlHttpOut { state: state, result: Err(str_cat(ul_lit("unscripted url: "), url)) };
+}
+
+// ---- small helpers ----
+
+fn ul_i64_str(n: i64) -> Str {
+    if n == 0 { return ul_lit("0"); };
+    let neg: bool = n < 0;
+    let v: u64 = if neg { ((0 - (n + 1)) as u64) + 1 } else { n as u64 };
+    let digits: Vec<u8> = Vec::new();
+    let x: u64 = v;
+    while x > 0 { digits.push((48 + (x % 10)) as u8); x = x / 10; }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: u64 = len(digits);
+    while i > 0 { i = i - 1; out.push(digits[i]); }
+    return str_from_vec(out);
+}
+
+// origin_of: scheme://authority prefix of a URL with a "//"
+// authority; anything else is returned whole.
+fn ul_origin_of(url: Str) -> Str {
+    let first: i64 = str_find_byte(url, 0, 47);
+    if first < 0 { return url; };
+    let rest_start: u64 = (first + 1) as u64;
+    if rest_start >= url.len { return url; };
+    if str_byte(url, rest_start) != 47 { return url; };
+    let slash: i64 = str_find_byte(url, (first + 2) as u64, 47);
+    if slash < 0 { return url; };
+    return str_sub(url, 0, slash as u64);
+}
+
+// ---- Json field readers ----
+
+fn ul_object_fields(value: &JsonT) -> Option<Vec<JsonTField>> {
+    return match value {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            Some(json_t_clone_fields(&fs))
+        },
+        _ => { None }
+    };
+}
+
+fn ul_array_items(value: &JsonT) -> Option<Vec<JsonT>> {
+    return match value {
+        JsonT::JArray(items) => {
+            let its: Vec<JsonT> = items;
+            Some(json_t_clone_items(&its))
+        },
+        _ => { None }
+    };
+}
+
+// Json.as_float + Float.is_finite, as bits. jsone's decimal
+// parser yields +0 for "-0"; OCaml float_of_string "-0" is
+// -0.0, so restore the sign bit on a zero result.
+fn ul_finite_bits(raw: Str) -> Option<u64> {
+    return match jsone_parse_number_bits(raw) {
+        Some(bits) => {
+            let b: u64 = bits;
+            if b == 0 && raw.len > 0 && str_byte(raw, 0) == 45 {
+                b = 9223372036854775808;
+            };
+            let exp: u64 = (b >> 52) & 2047;
+            if exp == 2047 { None } else { Some(b) }
+        },
+        None => { None }
+    };
+}
+
+fn ul_finite_field(fields: &Vec<JsonTField>, name: Str) -> Option<u64> {
+    return match ul_assoc(fields, name) {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(raw) => { ul_finite_bits(raw) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn ul_string_field(fields: &Vec<JsonTField>, name: Str) -> Option<Str> {
+    return match ul_assoc(fields, name) {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+}
+
+fn ul_bool_field(fields: &Vec<JsonTField>, name: Str) -> Option<bool> {
+    return match ul_assoc(fields, name) {
+        Some(v) => {
+            match v {
+                JsonT::JBool(b) => { Some(b) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn ul_literal_field(fields: &Vec<JsonTField>, name: Str, allowed: &Vec<Str>) -> Option<Str> {
+    return match ul_string_field(fields, name) {
+        Some(value) => {
+            let i: i64 = 0;
+            while i < len(allowed) {
+                if str_equal(allowed[i], value) { return Some(value); };
+                i = i + 1;
+            }
+            None
+        },
+        None => { None }
+    };
+}
+
+fn ul_allowed2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ul_lit(a));
+    out.push(ul_lit(b));
+    return out;
+}
+
+// ---- Identity.parse_iso8601_ms mirror ----
+
+// OCaml int_of_string on a byte slice: optional sign, optional
+// 0x/0o/0b prefix, then digits/underscores with the first
+// digit-position required to be a digit. None on any failure
+// (the original raises, caught by parse_iso8601_ms's try).
+fn ul_ocaml_int_str(s: Str) -> Option<i64> {
+    let n: u64 = s.len;
+    if n == 0 { return None; };
+    let i: u64 = 0;
+    let neg: bool = false;
+    let b0: i64 = str_byte(s, 0);
+    if b0 == 45 { neg = true; i = 1; };
+    if b0 == 43 { i = 1; };
+    if i >= n { return None; };
+    let base: i64 = 10;
+    if str_byte(s, i) == 48 && i + 1 < n {
+        let p: i64 = str_byte(s, i + 1);
+        if p == 120 || p == 88 { base = 16; i = i + 2; };
+        if p == 111 || p == 79 { base = 8; i = i + 2; };
+        if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    if i >= n { return None; };
+    let value: i64 = 0;
+    let digits: i64 = 0;
+    let first: bool = true;
+    while i < n {
+        let c: i64 = str_byte(s, i);
+        if c == 95 && !first {
+            i = i + 1;
+        } else {
+            let d: i64 = -1;
+            if c >= 48 && c <= 57 { d = c - 48; };
+            if c >= 97 && c <= 102 { d = c - 87; };
+            if c >= 65 && c <= 70 { d = c - 55; };
+            if d < 0 || d >= base { return None; };
+            value = value * base + d;
+            if value > 1000000000000000 { return None; };
+            digits = digits + 1;
+            first = false;
+            i = i + 1;
+        };
+    }
+    if digits == 0 { return None; };
+    if neg { return Some(0 - value); };
+    return Some(value);
+}
+
+// int_of_string (String.sub text start count): a sub that
+// runs off the end raises in the original, so None here.
+fn ul_int_at(text: Str, start: u64, count: u64) -> Option<i64> {
+    if start + count > text.len { return None; };
+    return ul_ocaml_int_str(str_sub(text, start, count));
+}
+
+struct UlDateHead {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+}
+
+fn ul_date_head(text: Str) -> Option<UlDateHead> {
+    let year: i64 = match ul_int_at(text, 0, 4) { Some(v) => { v }, None => { return None; } };
+    let month: i64 = match ul_int_at(text, 5, 2) { Some(v) => { v }, None => { return None; } };
+    let day: i64 = match ul_int_at(text, 8, 2) { Some(v) => { v }, None => { return None; } };
+    let hour: i64 = match ul_int_at(text, 11, 2) { Some(v) => { v }, None => { return None; } };
+    let minute: i64 = match ul_int_at(text, 14, 2) { Some(v) => { v }, None => { return None; } };
+    let second: i64 = match ul_int_at(text, 17, 2) { Some(v) => { v }, None => { return None; } };
+    return Some(UlDateHead { year: year, month: month, day: day, hour: hour, minute: minute, second: second });
+}
+
+struct UlFrac {
+    ms: i64,
+    next: u64,
+}
+
+// The ".fff" fraction: digits after '.', zero-padded or
+// truncated to milliseconds; next is the index just past the
+// digits (the '.' itself is consumed even with zero digits).
+fn ul_date_fraction(text: Str) -> UlFrac {
+    if text.len <= 19 || str_byte(text, 19) != 46 {
+        return UlFrac { ms: 0, next: 19 };
+    };
+    let digits: u64 = 0;
+    while 20 + digits < text.len {
+        let c: i64 = str_byte(text, 20 + digits);
+        if c < 48 || c > 57 { break; };
+        digits = digits + 1;
+    }
+    let ms: i64 = 0;
+    let k: u64 = 0;
+    while k < 3 {
+        let d: i64 = 0;
+        if k < digits { d = str_byte(text, 20 + k) - 48; };
+        ms = ms * 10 + d;
+        k = k + 1;
+    }
+    return UlFrac { ms: ms, next: 20 + digits };
+}
+
+// rest with ':' removed (String.split_on_char ':' + concat).
+fn ul_strip_colons(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c != 58 { out.push(c as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// The timezone tail: "", "Z"/"z", or +/-HH[:MM] shapes where
+// hours come from the first two body bytes and minutes from
+// bytes 2-3 only when the body has at least four.
+fn ul_date_offset(text: Str, from: u64) -> Option<i64> {
+    let rest: Str = str_sub(text, from, text.len - from);
+    if rest.len == 0 { return Some(0); };
+    if str_equal(rest, ul_lit("Z")) { return Some(0); };
+    if str_equal(rest, ul_lit("z")) { return Some(0); };
+    if rest.len < 3 { return None; };
+    let sign_byte: i64 = str_byte(rest, 0);
+    if sign_byte != 43 && sign_byte != 45 { return None; };
+    let sign: i64 = if sign_byte == 45 { -1 } else { 1 };
+    let body: Str = ul_strip_colons(str_sub(rest, 1, rest.len - 1));
+    let hours: i64 = match ul_int_at(body, 0, 2) { Some(v) => { v }, None => { return None; } };
+    let minutes: i64 = 0;
+    if body.len >= 4 {
+        minutes = match ul_int_at(body, 2, 2) { Some(v) => { v }, None => { return None; } };
+    };
+    return Some(sign * ((hours * 60 + minutes) * 60 * 1000));
+}
+
+// Identity.parse_iso8601_ms: YYYY-MM-DD[T ]HH:MM:SS(.fff)?
+// (Z|+HH:MM|-HH:MM)? -- separators and field ranges are not
+// validated in the original, and are not validated here.
+fn ul_parse_iso8601_ms(text: Str) -> Option<i64> {
+    if text.len < 19 { return None; };
+    let head: UlDateHead = match ul_date_head(text) { Some(h) => { h }, None => { return None; } };
+    let frac: UlFrac = ul_date_fraction(text);
+    let offset_ms: i64 = match ul_date_offset(text, frac.next) { Some(v) => { v }, None => { return None; } };
+    let y: i64 = if head.month <= 2 { head.year - 1 } else { head.year };
+    let era: i64 = (if y >= 0 { y } else { y - 399 }) / 400;
+    let yoe: i64 = y - era * 400;
+    let mp: i64 = (head.month + 9) % 12;
+    let doy: i64 = ((153 * mp + 2) / 5) + head.day - 1;
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days: i64 = era * 146097 + doe - 719468;
+    let total: i64 = (((days * 24 + head.hour) * 60 + head.minute) * 60 + head.second) * 1000 + frac.ms - offset_ms;
+    return Some(total);
+}
+
+fn ul_date_field(fields: &Vec<JsonTField>, name: Str) -> Option<i64> {
+    return match ul_string_field(fields, name) {
+        Some(text) => { ul_parse_iso8601_ms(text) },
+        None => { None }
+    };
+}
+
+// ---- budget / meter decoders ----
+
+fn ul_budget_model_of(item: &JsonT) -> Option<UlBudgetModel> {
+    let fields: Vec<JsonTField> = match ul_object_fields(item) { Some(f) => { f }, None => { return None; } };
+    let provider_id: Str = match ul_string_field(&fields, ul_lit("providerID")) { Some(v) => { v }, None => { return None; } };
+    let model_id: Str = match ul_string_field(&fields, ul_lit("modelID")) { Some(v) => { v }, None => { return None; } };
+    let name: Str = match ul_string_field(&fields, ul_lit("name")) { Some(v) => { v }, None => { return None; } };
+    return Some(UlBudgetModel {
+        provider_id: provider_id,
+        model_id: model_id,
+        name: name,
+        spent: ul_finite_field(&fields, ul_lit("spentDollars"))
+    });
+}
+
+fn ul_budget_models_of(items: Vec<JsonT>) -> Option<Vec<UlBudgetModel>> {
+    let out: Vec<UlBudgetModel> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        match ul_budget_model_of(&items[i]) {
+            Some(model) => { out.push(model); },
+            None => { return None; }
+        }
+        i = i + 1;
+    }
+    return Some(out);
+}
+
+fn ul_budget_vendors_of(items: Vec<JsonT>) -> Option<Vec<Str>> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let fields: Vec<JsonTField> = match ul_object_fields(&items[i]) { Some(f) => { f }, None => { return None; } };
+        match ul_string_field(&fields, ul_lit("name")) {
+            Some(name) => { out.push(name); },
+            None => { return None; }
+        }
+        i = i + 1;
+    }
+    return Some(out);
+}
+
+fn ul_budget_array_field(fields: &Vec<JsonTField>, name: Str) -> Option<Vec<JsonT>> {
+    return match ul_assoc(fields, name) {
+        Some(v) => { ul_array_items(&v) },
+        None => { None }
+    };
+}
+
+// The scalar required fields of a budget object, decoded
+// all-or-nothing exactly like the original's tuple match.
+struct UlBudgetScalars {
+    id: Str,
+    limit: u64,
+    spent: u64,
+    scope: Str,
+    per: Str,
+    coverage: Str,
+    picked: bool,
+    shared: bool,
+    resets_at: i64,
+}
+
+fn ul_budget_scalars(fields: &Vec<JsonTField>) -> Option<UlBudgetScalars> {
+    let id: Str = match ul_string_field(fields, ul_lit("ruleID")) { Some(v) => { v }, None => { return None; } };
+    let limit: u64 = match ul_finite_field(fields, ul_lit("limitDollars")) { Some(v) => { v }, None => { return None; } };
+    let spent: u64 = match ul_finite_field(fields, ul_lit("spentDollars")) { Some(v) => { v }, None => { return None; } };
+    let scope_allowed: Vec<Str> = ul_allowed2("each", "combined");
+    let scope: Str = match ul_literal_field(fields, ul_lit("scope"), &scope_allowed) { Some(v) => { v }, None => { return None; } };
+    let per_allowed: Vec<Str> = ul_allowed2("set", "model");
+    let per: Str = match ul_literal_field(fields, ul_lit("per"), &per_allowed) { Some(v) => { v }, None => { return None; } };
+    let coverage_allowed: Vec<Str> = ul_allowed2("all", "models");
+    let coverage: Str = match ul_literal_field(fields, ul_lit("coverage"), &coverage_allowed) { Some(v) => { v }, None => { return None; } };
+    let picked: bool = match ul_bool_field(fields, ul_lit("picked")) { Some(v) => { v }, None => { return None; } };
+    let shared: bool = match ul_bool_field(fields, ul_lit("shared")) { Some(v) => { v }, None => { return None; } };
+    let resets_at: i64 = match ul_date_field(fields, ul_lit("resetsAt")) { Some(v) => { v }, None => { return None; } };
+    return Some(UlBudgetScalars {
+        id: id,
+        limit: limit,
+        spent: spent,
+        scope: scope,
+        per: per,
+        coverage: coverage,
+        picked: picked,
+        shared: shared,
+        resets_at: resets_at
+    });
+}
+
+fn ul_budget_of_json(value: &JsonT) -> Option<UlBudget> {
+    let fields: Vec<JsonTField> = match ul_object_fields(value) { Some(f) => { f }, None => { return None; } };
+    let models: Vec<UlBudgetModel> = match ul_budget_array_field(&fields, ul_lit("models")) {
+        Some(items) => {
+            match ul_budget_models_of(items) { Some(m) => { m }, None => { return None; } }
+        },
+        None => { return None; }
+    };
+    let vendors: Vec<Str> = match ul_budget_array_field(&fields, ul_lit("vendors")) {
+        Some(items) => {
+            match ul_budget_vendors_of(items) { Some(v) => { v }, None => { return None; } }
+        },
+        None => { return None; }
+    };
+    let scalars: UlBudgetScalars = match ul_budget_scalars(&fields) { Some(v) => { v }, None => { return None; } };
+    return Some(UlBudget {
+        id: scalars.id,
+        limit: scalars.limit,
+        spent: scalars.spent,
+        scope: scalars.scope,
+        per: scalars.per,
+        coverage: scalars.coverage,
+        models: models,
+        vendors: vendors,
+        input_price_at_least: ul_finite_field(&fields, ul_lit("inputPriceAtLeast")),
+        picked: scalars.picked,
+        shared: scalars.shared,
+        resets_at: scalars.resets_at
+    });
+}
+
+fn ul_meter_of_json(value: &JsonT) -> Option<UlMeter> {
+    let fields: Vec<JsonTField> = match ul_object_fields(value) { Some(f) => { f }, None => { return None; } };
+    let status_allowed: Vec<Str> = ul_allowed2("ok", "rate-limited");
+    let status: Str = match ul_literal_field(&fields, ul_lit("status"), &status_allowed) { Some(v) => { v }, None => { return None; } };
+    let percent: u64 = match ul_finite_field(&fields, ul_lit("percent")) { Some(v) => { v }, None => { return None; } };
+    let resets_at: i64 = match ul_date_field(&fields, ul_lit("resetsAt")) { Some(v) => { v }, None => { return None; } };
+    return Some(UlMeter { percent: percent, limited: str_equal(status, ul_lit("rate-limited")), resets_at: resets_at });
+}
+
+// ---- readers ----
+
+struct UlBudgetsOut {
+    state: UlState,
+    result: Result<Vec<UlBudget>, UlUnavailable>,
+}
+
+fn ul_budgets_unavailable(detail: Str) -> UlUnavailable {
+    return ul_unavailable(str_cat(ul_lit("OpenCode Console budgets are unavailable: "), detail));
+}
+
+fn ul_budgets_of_items(items: Vec<JsonT>) -> Option<Vec<UlBudget>> {
+    let out: Vec<UlBudget> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        match ul_budget_of_json(&items[i]) {
+            Some(budget) => { out.push(budget); },
+            None => { return None; }
+        }
+        i = i + 1;
+    }
+    return Some(out);
+}
+
+fn ul_budgets_of_body(body: Str) -> Result<Vec<UlBudget>, UlUnavailable> {
+    let invalid: UlUnavailable = ul_budgets_unavailable(ul_lit("invalid response"));
+    return match jsonm_parse(body) {
+        Some(value) => {
+            match ul_array_items(&value) {
+                Some(items) => {
+                    match ul_budgets_of_items(items) {
+                        Some(budgets) => { Ok(budgets) },
+                        None => { Err(invalid) }
+                    }
+                },
+                None => { Err(invalid) }
+            }
+        },
+        None => { Err(invalid) }
+    };
+}
+
+fn ul_budgets_headers(credential: &UlCredential) -> Vec<UlHeader> {
+    let headers: Vec<UlHeader> = Vec::new();
+    headers.push(ul_header(ul_lit("accept"), ul_lit("application/json")));
+    let metadata: Vec<JsonTField> = ul_metadata_of(credential);
+    let console: Vec<UlHeader> = ul_console_headers(ul_access_of(credential), &metadata);
+    let i: i64 = 0;
+    while i < len(console) {
+        headers.push(console[i]);
+        i = i + 1;
+    }
+    return headers;
+}
+
+fn ul_budgets_classify(out: UlHttpOut) -> UlBudgetsOut {
+    let result: Result<Vec<UlBudget>, UlUnavailable> = match out.result {
+        Err(cause) => { Err(ul_budgets_unavailable(cause)) },
+        Ok(ok) => {
+            if ok.status == 403 {
+                Ok(Vec::new())
+            } else if ok.status < 200 || ok.status >= 300 {
+                Err(ul_budgets_unavailable(str_cat(ul_lit("status "), ul_i64_str(ok.status))))
+            } else {
+                ul_budgets_of_body(ok.body)
+            }
+        }
+    };
+    return UlBudgetsOut { state: out.state, result: result };
+}
+
+// read_budgets: Console refuses budgets to a service
+// account's key with 403, and it has no budgets.
+fn ul_read_budgets(config: &UlConfig, state: UlState, server: Str, credential: &UlCredential) -> UlBudgetsOut {
+    let url: Str = str_cat(server, ul_lit("/api/policies/current-budgets"));
+    let headers: Vec<UlHeader> = ul_budgets_headers(credential);
+    return ul_budgets_classify(ul_http_get(config, state, url, headers));
+}
+
+struct UlGoOut {
+    state: UlState,
+    result: Result<Option<UlGo>, UlUnavailable>,
+}
+
+fn ul_go_unavailable(detail: Str) -> UlUnavailable {
+    return ul_unavailable(str_cat(ul_lit("OpenCode Go usage is unavailable: "), detail));
+}
+
+fn ul_go_meter(usage: &JsonT, name: Str) -> Option<UlMeter> {
+    return match json_find(name, usage) {
+        Some(v) => { ul_meter_of_json(&v) },
+        None => { None }
+    };
+}
+
+fn ul_go_of_body(body: Str) -> Result<Option<UlGo>, UlUnavailable> {
+    let invalid: UlUnavailable = ul_go_unavailable(ul_lit("invalid response"));
+    return match jsonm_parse(body) {
+        Some(value) => {
+            match json_find(ul_lit("usage"), &value) {
+                Some(usage) => {
+                    let rolling: UlMeter = match ul_go_meter(&usage, ul_lit("rolling")) { Some(m) => { m }, None => { return Err(invalid); } };
+                    let weekly: UlMeter = match ul_go_meter(&usage, ul_lit("weekly")) { Some(m) => { m }, None => { return Err(invalid); } };
+                    let monthly: UlMeter = match ul_go_meter(&usage, ul_lit("monthly")) { Some(m) => { m }, None => { return Err(invalid); } };
+                    Ok(Some(UlGo { rolling: rolling, weekly: weekly, monthly: monthly }))
+                },
+                None => { Err(invalid) }
+            }
+        },
+        None => { Err(invalid) }
+    };
+}
+
+// read_go: Go refuses (403) a workspace the member doesn't
+// subscribe to Go in, which has no allowance to show.
+fn ul_read_go(config: &UlConfig, state: UlState, server: Str, credential: &UlCredential, workspace_id: Str) -> UlGoOut {
+    let url: Str = str_cat(ul_origin_of(server), ul_lit("/zen/go/v1/usage"));
+    let headers: Vec<UlHeader> = Vec::new();
+    headers.push(ul_header(ul_lit("accept"), ul_lit("application/json")));
+    headers.push(ul_header(ul_lit("authorization"), str_cat(ul_lit("Bearer "), ul_access_of(credential))));
+    headers.push(ul_header(ul_lit("x-opencode-org-id"), workspace_id));
+    let out: UlHttpOut = ul_http_get(config, state, url, headers);
+    return match out.result {
+        Err(cause) => {
+            UlGoOut { state: out.state, result: Err(ul_go_unavailable(cause)) }
+        },
+        Ok(ok) => {
+            if ok.status == 403 {
+                UlGoOut { state: out.state, result: Ok(None) }
+            } else if ok.status < 200 || ok.status >= 300 {
+                UlGoOut { state: out.state, result: Err(ul_go_unavailable(str_cat(ul_lit("status "), ul_i64_str(ok.status)))) }
+            } else {
+                UlGoOut { state: out.state, result: ul_go_of_body(ok.body) }
+            }
+        }
+    };
+}
+
+// announce: at most once a minute per workspace; a clock
+// reading earlier than the last announce also suppresses
+// (now - last < 60_000), and the entry is left untouched.
+fn ul_announce(config: &UlConfig, state: UlState, workspace_id: Str) -> UlState {
+    let now: i64 = config.now_ms;
+    let i: i64 = 0;
+    while i < len(state.announced) {
+        if str_equal(state.announced[i].workspace_id, workspace_id) {
+            if now - state.announced[i].at < 60000 {
+                return state;
+            };
+            state.announced[i].at = now;
+            state.refresh_log.push(ul_lit("opencode"));
+            return state;
+        };
+        i = i + 1;
+    }
+    state.announced.push(UlAnnounced { workspace_id: workspace_id, at: now });
+    state.refresh_log.push(ul_lit("opencode"));
+    return state;
+}
+
+// ---- get ----
+
+struct UlGetOut {
+    service: UlService,
+    result: Result<Option<UlInfo>, UlUnavailable>,
+}
+
+struct UlGetStep {
+    state: UlState,
+    result: Result<Option<UlInfo>, UlUnavailable>,
+}
+
+fn ul_get_workspace(metadata: &Vec<JsonTField>) -> Option<Str> {
+    return match ul_assoc(metadata, ul_lit("orgID")) {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+}
+
+fn ul_get_finish(config: &UlConfig, state: UlState, metadata: &Vec<JsonTField>, server: Str, workspace_id: Str, budgets: Vec<UlBudget>, go_usage: Option<UlGo>) -> UlGetStep {
+    let st: UlState = state;
+    match go_usage {
+        Some(_) => { st = ul_announce(config, st, workspace_id); },
+        None => { }
+    }
+    let workspace_name: Option<Str> = match ul_assoc(metadata, ul_lit("orgName")) {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+    let usage_url: Str = str_cat(str_cat(str_cat(server, ul_lit("/")), workspace_id), ul_lit("/activity/overview"));
+    let info: UlInfo = UlInfo {
+        workspace_id: workspace_id,
+        workspace_name: workspace_name,
+        usage_url: usage_url,
+        go_usage: go_usage,
+        budgets: budgets
+    };
+    return UlGetStep { state: st, result: Ok(Some(info)) };
+}
+
+fn ul_get_after_go(config: &UlConfig, metadata: &Vec<JsonTField>, server: Str, workspace_id: Str, budgets: Vec<UlBudget>, go_out: UlGoOut) -> UlGetStep {
+    return match go_out.result {
+        Ok(g) => { ul_get_finish(config, go_out.state, metadata, server, workspace_id, budgets, g) },
+        Err(e) => { UlGetStep { state: go_out.state, result: Err(e) } }
+    };
+}
+
+fn ul_get_after_budgets(config: &UlConfig, budgets_out: UlBudgetsOut, credential: &UlCredential, metadata: &Vec<JsonTField>, server: Str, workspace_id: Str) -> UlGetStep {
+    return match budgets_out.result {
+        Ok(b) => {
+            let go_out: UlGoOut = ul_read_go(config, budgets_out.state, server, credential, workspace_id);
+            ul_get_after_go(config, metadata, server, workspace_id, b, go_out)
+        },
+        Err(e) => { UlGetStep { state: budgets_out.state, result: Err(e) } }
+    };
+}
+
+fn ul_get_step(config: &UlConfig, state: UlState, credential: UlCredential) -> UlGetStep {
+    if credential.kind == 2 {
+        return UlGetStep { state: state, result: Ok(None) };
+    };
+    let metadata: Vec<JsonTField> = ul_metadata_of(&credential);
+    let workspace_id: Str = match ul_get_workspace(&metadata) {
+        Some(s) => { s },
+        None => { return UlGetStep { state: state, result: Ok(None) }; }
+    };
+    let server: Str = ul_console_server(&metadata);
+    let budgets_out: UlBudgetsOut = ul_read_budgets(config, state, server, &credential);
+    return ul_get_after_budgets(config, budgets_out, &credential, &metadata, server, workspace_id);
+}
+
+fn ul_get_dispatch(config: &UlConfig, state: UlState) -> UlGetStep {
+    return match config.credential {
+        Err(message) => {
+            UlGetStep { state: state, result: Err(ul_unavailable(message)) }
+        },
+        Ok(cred_opt) => {
+            match cred_opt {
+                None => { UlGetStep { state: state, result: Ok(None) } },
+                Some(credential) => { ul_get_step(config, state, credential) }
+            }
+        }
+    };
+}
+
+fn ul_get_wrap(config: UlConfig, step: UlGetStep) -> UlGetOut {
+    return UlGetOut { service: UlService { config: config, state: step.state }, result: step.result };
+}
+
+fn ul_get(service: UlService) -> UlGetOut {
+    let config: UlConfig = service.config;
+    let state: UlState = service.state;
+    let step: UlGetStep = ul_get_dispatch(&config, state);
+    return ul_get_wrap(config, step);
+}
