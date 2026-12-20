@@ -1,0 +1,2333 @@
+// Differential harness for the tui_pixel crate: mirrors
+// tests/tui_pixel_oracle.ml case-for-case with the same
+// canonical dump format.
+
+@import "../src/tui_pixel.sla"
+@import "sa_std/env.sai"
+
+// Case-group selector for sliced native runs: the whole harness
+// exceeds the SA heap arena (size-class fragmentation over ~250
+// image dumps), so the runner executes one case group per process
+// (TP_GROUP=1..21) and concatenates the output. TP_GROUP unset or
+// 0 runs every group in-process.
+fn h_group() -> i64 {
+    let name: Str = tp_s("TP_GROUP");
+    let h: u64 = sa_env_get(name.ptr as ptr, name.len);
+    if h == 0 { return 0; };
+    let v: Str = Str { ptr: sa_fmt_buffer_data(h) as u64, len: sa_fmt_buffer_len(h) };
+    let n: i64 = 0;
+    let i: i64 = 0;
+    while i < tp_len(v) {
+        let b: i64 = tp_byte(v, i);
+        if b < 48 || b > 57 { return 0; };
+        n = (n * 10) + (b - 48);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn h_want(g: i64, n: i64) -> bool { return g == 0 || g == n; }
+
+// ---------- canonical dump helpers ----------
+
+fn h_pow2(n: i64) -> i64 {
+    let r: i64 = 1;
+    let i: i64 = 0;
+    while i < n { r = r * 2; i = i + 1; }
+    return r;
+}
+
+fn h_hex_digit(n: i64) -> Str {
+    return tp_sub(tp_s("0123456789abcdef"), n, 1);
+}
+
+fn h_hex6(c: i64) -> Str {
+    if c < 0 { return tp_s("------"); };
+    let out: Str = tp_s("");
+    let shift: i64 = 20;
+    while shift >= 0 {
+        out = tp_cat(out, h_hex_digit((c / h_pow2(shift)) % 16));
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = tp_s("");
+    let i: i64 = 0;
+    while i < tp_len(s) {
+        let b: i64 = tp_byte(s, i);
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+            out = tp_cat(out, tp_sub(s, i, 1));
+        } else {
+            out = tp_cat(out, tp_s("\\x"));
+            out = tp_cat(out, h_hex_digit(b / 16));
+            out = tp_cat(out, h_hex_digit(b % 16));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_attr_s(fg: i64, bg: i64, bold: bool) -> Str {
+    let bs: Str = tp_s("0");
+    if bold { bs = tp_s("1"); };
+    return tp_cat(tp_cat(tp_cat(tp_cat(h_hex6(fg), tp_s("/")), h_hex6(bg)), tp_s("/")), bs);
+}
+
+fn h_cell_s(c: TpCell) -> Str {
+    if c.kind == 0 { return tp_s("."); };
+    if c.kind == 2 { return tp_cat(tp_s("C"), h_attr_s(c.fg, c.bg, c.bold)); };
+    return tp_cat(tp_cat(tp_s("G"), h_attr_s(c.fg, c.bg, c.bold)), tp_cat(tp_s(":"), h_esc(c.g)));
+}
+
+// Direct-print cell (no intermediate Str building): same bytes as
+// h_cell_s, without the per-cell tp_cat churn.
+fn h_print_esc(s: Str) {
+    let i: i64 = 0;
+    while i < tp_len(s) {
+        let b: i64 = tp_byte(s, i);
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+            str_print(tp_sub(s, i, 1));
+        } else {
+            str_print(tp_s("\\x"));
+            str_print(h_hex_digit(b / 16));
+            str_print(h_hex_digit(b % 16));
+        };
+        i = i + 1;
+    }
+}
+
+fn h_print_cell(c: TpCell) {
+    if c.kind == 0 { str_print(tp_s(".")); return; };
+    if c.kind == 2 { str_print(tp_s("C")); } else { str_print(tp_s("G")); };
+    str_print(h_attr_s(c.fg, c.bg, c.bold));
+    if c.kind == 1 {
+        str_print(tp_s(":"));
+        h_print_esc(c.g);
+    };
+}
+
+fn h_dump_img(img: TpImg) {
+    // Print cell-by-cell: building each row as one Str via repeated
+    // tp_cat segfaulted the SA runtime mid-dump on wide images
+    // (heap churn from ~240 reallocating cats per row).
+    str_println(tp_cat(tp_cat(tp_cat(tp_s("IMG "), tp_i64_s(img.w)), tp_s(" ")), tp_i64_s(img.h)));
+    let y: i64 = 0;
+    while y < img.h {
+        let x: i64 = 0;
+        while x < img.w {
+            if x > 0 { str_print(tp_s(" ")); };
+            h_print_cell(img.cells[(y * img.w) + x]);
+            x = x + 1;
+        }
+        str_println(tp_s(""));
+        y = y + 1;
+    }
+}
+
+fn h_dump_opt(img: Option<TpImg>) {
+    match img {
+        None => { str_println(tp_s("NONE")); },
+        Some(im) => { h_dump_img(im); }
+    }
+}
+
+fn h_case(name: Str) { str_println(tp_cat(tp_s("== "), name)); }
+fn h_line(s: Str) { str_println(s); }
+fn h_bool(b: bool) -> Str { if b { return tp_s("true"); }; return tp_s("false"); }
+fn h_col_s(c: TtColor) -> Str {
+    return tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_i64_s(c.r), tp_s(" ")), tp_i64_s(c.g)), tp_s(" ")), tp_i64_s(c.b)), tp_s(" ")), tp_i64_s(c.a));
+}
+fn h_ints(xs: Vec<i64>) -> Str {
+    let out: Str = tp_s("");
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { out = tp_cat(out, tp_s(",")); };
+        out = tp_cat(out, tp_i64_s(xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn h_join(xs: Vec<Str>, sep: Str) -> Str {
+    let out: Str = tp_s("");
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { out = tp_cat(out, sep); };
+        out = tp_cat(out, xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+fn h_u64_s(v: u64) -> Str {
+    // values printed here are f64 bit patterns of [0,1] floats (< 2^63)
+    return tp_i64_s(v as i64);
+}
+fn h_i64v(a: i64, b: i64, c: i64, d: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c); v.push(d);
+    return v;
+}
+
+// ---------- fixture encoders (mirror the oracle) ----------
+
+fn h_xor32(a: i64, b: i64) -> i64 {
+    let r: i64 = 0;
+    let bit: i64 = 1;
+    let i: i64 = 0;
+    while i < 32 {
+        let abit: i64 = (a / bit) % 2;
+        let bbit: i64 = (b / bit) % 2;
+        if abit != bbit { r = r + bit; };
+        bit = bit * 2;
+        i = i + 1;
+    }
+    return r;
+}
+
+// &Vec: a by-value Vec push does not propagate to the caller handle.
+fn h_push_byte(v: &Vec<u8>, x: i64) { v.push(x as u8); }
+
+fn h_be32(n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    h_push_byte(&v, (n / 16777216) % 256);
+    h_push_byte(&v, (n / 65536) % 256);
+    h_push_byte(&v, (n / 256) % 256);
+    h_push_byte(&v, n % 256);
+    return str_from_vec(v);
+}
+
+fn h_le16(n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    h_push_byte(&v, n % 256);
+    h_push_byte(&v, (n / 256) % 256);
+    return str_from_vec(v);
+}
+
+fn h_le32(n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    h_push_byte(&v, n % 256);
+    h_push_byte(&v, (n / 256) % 256);
+    h_push_byte(&v, (n / 65536) % 256);
+    h_push_byte(&v, (n / 16777216) % 256);
+    return str_from_vec(v);
+}
+
+fn h_crc32(s: Str) -> i64 {
+    let c: i64 = 4294967295;
+    let i: i64 = 0;
+    while i < tp_len(s) {
+        c = h_xor32(c, tp_byte(s, i));
+        let k: i64 = 0;
+        while k < 8 {
+            if c % 2 == 1 {
+                c = h_xor32(3988292384, c / 2);
+            } else {
+                c = c / 2;
+            };
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return h_xor32(c, 4294967295);
+}
+
+fn h_adler32(s: Str) -> i64 {
+    let a: i64 = 1;
+    let b: i64 = 0;
+    let i: i64 = 0;
+    while i < tp_len(s) {
+        a = (a + tp_byte(s, i)) % 65521;
+        b = (b + a) % 65521;
+        i = i + 1;
+    }
+    return b * 65536 + a;
+}
+
+fn h_zlib_stored(data: Str) -> Str {
+    let out: Str = tp_cat(tp_char(120), tp_char(1));
+    let n: i64 = tp_len(data);
+    let i: i64 = 0;
+    let done: bool = false;
+    while !done {
+        let chunk: i64 = tp_min(65535, n - i);
+        let last: bool = i + chunk >= n;
+        if last { out = tp_cat(out, tp_char(1)); } else { out = tp_cat(out, tp_char(0)); };
+        out = tp_cat(out, h_le16(chunk));
+        out = tp_cat(out, h_le16(h_xor32(chunk, 65535)));
+        out = tp_cat(out, tp_sub(data, i, chunk));
+        i = i + chunk;
+        if last { done = true; };
+    }
+    return tp_cat(out, h_be32(h_adler32(data)));
+}
+
+fn h_png_chunk(typ: Str, data: Str) -> Str {
+    return tp_cat(tp_cat(tp_cat(h_be32(tp_len(data)), typ), data), h_be32(h_crc32(tp_cat(typ, data))));
+}
+
+fn h_paeth(a: i64, b: i64, c: i64) -> i64 {
+    let p: i64 = a + b - c;
+    let pa: i64 = tp_abs(p - a);
+    let pb: i64 = tp_abs(p - b);
+    let pc: i64 = tp_abs(p - c);
+    if pa <= pb && pa <= pc { return a; };
+    if pb <= pc { return b; };
+    return c;
+}
+
+fn h_png_encode(w: i64, h: i64, ctype: i64, filter: i64, palette: Option<Str>, trns: Option<Str>, pixels: Str) -> Str {
+    let ch: i64 = 1;
+    if ctype == 6 { ch = 4; };
+    if ctype == 2 { ch = 3; };
+    if ctype == 4 { ch = 2; };
+    let filtered: Str = tp_s("");
+    let prev: Vec<i64> = Vec::new();
+    let zi: i64 = 0;
+    while zi < w * ch { prev.push(0); zi = zi + 1; }
+    let y: i64 = 0;
+    while y < h {
+        let row: Vec<i64> = Vec::new();
+        let x: i64 = 0;
+        while x < w {
+            let i: i64 = ((y * w) + x) * 4;
+            let r: i64 = tp_byte(pixels, i);
+            let g: i64 = tp_byte(pixels, i + 1);
+            let b: i64 = tp_byte(pixels, i + 2);
+            let a: i64 = tp_byte(pixels, i + 3);
+            if ctype == 6 { row.push(r); row.push(g); row.push(b); row.push(a); };
+            if ctype == 2 { row.push(r); row.push(g); row.push(b); };
+            if ctype == 4 { row.push(r); row.push(a); };
+            if ctype == 3 || ctype == 0 { row.push(r); };
+            x = x + 1;
+        }
+        filtered = tp_cat(filtered, tp_char(filter));
+        let i2: i64 = 0;
+        while i2 < w * ch {
+            let v: i64 = row[i2];
+            let av: i64 = 0;
+            let cv: i64 = 0;
+            if i2 >= ch { av = row[i2 - ch]; cv = prev[i2 - ch]; };
+            let bv: i64 = prev[i2];
+            let pred: i64 = 0;
+            if filter == 1 { pred = av; };
+            if filter == 2 { pred = bv; };
+            if filter == 3 { pred = (av + bv) / 2; };
+            if filter == 4 { pred = h_paeth(av, bv, cv); };
+            filtered = tp_cat(filtered, tp_char(((v - pred) % 256 + 256) % 256));
+            i2 = i2 + 1;
+        }
+        prev = row;
+        y = y + 1;
+    }
+    let ihdr: Str = tp_cat(tp_cat(tp_cat(h_be32(w), h_be32(h)), tp_char(8)), tp_cat(tp_char(ctype), tp_cat(tp_char(0), tp_cat(tp_char(0), tp_char(0)))));
+    let out: Str = tp_cat(tp_cat(tp_char(137), tp_s("PNG")), tp_cat(tp_char(13), tp_cat(tp_char(10), tp_cat(tp_char(26), tp_char(10)))));
+    out = tp_cat(out, h_png_chunk(tp_s("IHDR"), ihdr));
+    match palette { Some(p) => { out = tp_cat(out, h_png_chunk(tp_s("PLTE"), p)); }, None => { } }
+    match trns { Some(t) => { out = tp_cat(out, h_png_chunk(tp_s("tRNS"), t)); }, None => { } }
+    out = tp_cat(out, h_png_chunk(tp_s("IDAT"), h_zlib_stored(filtered)));
+    out = tp_cat(out, h_png_chunk(tp_s("IEND"), tp_s("")));
+    return out;
+}
+
+fn h_bmp_encode(w: i64, h: i64, bpp: i64, pixels: Str) -> Str {
+    let ch: i64 = bpp / 8;
+    let stride: i64 = ((w * ch) + 3) / 4 * 4;
+    let data_size: i64 = stride * h;
+    let out: Str = tp_cat(tp_s("BM"), h_le32(54 + data_size));
+    out = tp_cat(out, h_le16(0));
+    out = tp_cat(out, h_le16(0));
+    out = tp_cat(out, h_le32(54));
+    out = tp_cat(out, h_le32(40));
+    out = tp_cat(out, h_le32(w));
+    out = tp_cat(out, h_le32(h));
+    out = tp_cat(out, h_le16(1));
+    out = tp_cat(out, h_le16(bpp));
+    out = tp_cat(out, h_le32(0));
+    out = tp_cat(out, h_le32(data_size));
+    out = tp_cat(out, h_le32(2835));
+    out = tp_cat(out, h_le32(2835));
+    out = tp_cat(out, h_le32(0));
+    out = tp_cat(out, h_le32(0));
+    let y: i64 = h - 1;
+    while y >= 0 {
+        let x: i64 = 0;
+        while x < w {
+            let i: i64 = ((y * w) + x) * 4;
+            out = tp_cat(out, tp_char(tp_byte(pixels, i + 2)));
+            out = tp_cat(out, tp_char(tp_byte(pixels, i + 1)));
+            out = tp_cat(out, tp_char(tp_byte(pixels, i)));
+            if ch == 4 { out = tp_cat(out, tp_char(tp_byte(pixels, i + 3))); };
+            x = x + 1;
+        }
+        let pad: i64 = stride - (w * ch);
+        let pi: i64 = 0;
+        while pi < pad { out = tp_cat(out, tp_char(0)); pi = pi + 1; }
+        y = y - 1;
+    }
+    return out;
+}
+
+fn h_px4() -> Str {
+    let out: Str = tp_s("");
+    let i: i64 = 0;
+    while i < 16 {
+        let a: i64 = 255;
+        if i % 5 == 0 { a = 0; } else { if i % 3 == 0 { a = 128; }; };
+        out = tp_cat(out, tp_char((i * 16) % 256));
+        out = tp_cat(out, tp_char(255 - ((i * 11) % 256)));
+        out = tp_cat(out, tp_char((i * 37) % 256));
+        out = tp_cat(out, tp_char(a));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_px_big() -> Str {
+    let out: Str = tp_s("");
+    let i: i64 = 0;
+    while i < 187 {
+        out = tp_cat(out, tp_char((i * 7) % 256));
+        out = tp_cat(out, tp_char((i * 13) % 256));
+        out = tp_cat(out, tp_char((i * 29) % 256));
+        out = tp_cat(out, tp_char(255));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_px_alpha255(px: Str) -> Str {
+    let out: Str = tp_s("");
+    let i: i64 = 0;
+    while i < tp_len(px) {
+        if i % 4 == 3 { out = tp_cat(out, tp_char(255)); } else { out = tp_cat(out, tp_sub(px, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_px_gray(px: Str) -> Str {
+    let out: Str = tp_s("");
+    let i: i64 = 0;
+    while i < tp_len(px) {
+        let r: i64 = tp_byte(px, i);
+        out = tp_cat(out, tp_char(r));
+        out = tp_cat(out, tp_char(r));
+        out = tp_cat(out, tp_char(r));
+        out = tp_cat(out, tp_char(255));
+        i = i + 4;
+    }
+    return out;
+}
+
+fn h_px_pal() -> Str {
+    // palette [(255,0,0),(0,255,0),(0,0,255),(255,255,0)], trns [128,255]
+    let out: Str = tp_s("");
+    let i: i64 = 0;
+    while i < 16 {
+        let idx: i64 = i % 4;
+        let r: i64 = 0;
+        let g: i64 = 0;
+        let b: i64 = 0;
+        if idx == 0 { r = 255; };
+        if idx == 1 { g = 255; };
+        if idx == 2 { b = 255; };
+        if idx == 3 { r = 255; g = 255; };
+        let a: i64 = 255;
+        if idx == 0 { a = 128; };
+        out = tp_cat(out, tp_char(r));
+        out = tp_cat(out, tp_char(g));
+        out = tp_cat(out, tp_char(b));
+        out = tp_cat(out, tp_char(a));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_b64(s: Str) -> Str {
+    let alpha: Str = tp_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let out: Str = tp_s("");
+    let n: i64 = tp_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let b0: i64 = tp_byte(s, i);
+        let b1: i64 = 0;
+        let b2: i64 = 0;
+        if i + 1 < n { b1 = tp_byte(s, i + 1); };
+        if i + 2 < n { b2 = tp_byte(s, i + 2); };
+        out = tp_cat(out, tp_sub(alpha, b0 / 4, 1));
+        out = tp_cat(out, tp_sub(alpha, ((b0 % 4) * 16) + (b1 / 16), 1));
+        if i + 1 < n { out = tp_cat(out, tp_sub(alpha, ((b1 % 16) * 4) + (b2 / 64), 1)); } else { out = tp_cat(out, tp_s("=")); };
+        if i + 2 < n { out = tp_cat(out, tp_sub(alpha, b2 % 64, 1)); } else { out = tp_cat(out, tp_s("=")); };
+        i = i + 3;
+    }
+    return out;
+}
+
+fn h_data_uri(bytes: Str) -> Str {
+    return tp_cat(tp_s("data:image/png;base64,"), h_b64(bytes));
+}
+
+struct HFixtures {
+    px4: Str, px1: Str, px_big: Str,
+    png4: Str, png4f: Str, png4rgb: Str, png4gray: Str, png4pal: Str,
+    bmp4: Str, bmp4a: Str, png1: Str, png_big: Str,
+}
+
+fn h_fixtures() -> HFixtures {
+    let px4: Str = h_px4();
+    let px_big: Str = h_px_big();
+    let px1: Str = tp_cat(tp_cat(tp_cat(tp_char(200), tp_char(30)), tp_char(90)), tp_char(255));
+    let pal_px: Str = tp_s("");
+    let i: i64 = 0;
+    while i < 16 {
+        pal_px = tp_cat(pal_px, tp_char(i % 4));
+        pal_px = tp_cat(pal_px, tp_char(0));
+        pal_px = tp_cat(pal_px, tp_char(0));
+        pal_px = tp_cat(pal_px, tp_char(255));
+        i = i + 1;
+    }
+    let palette: Str = tp_s("");
+    palette = tp_cat(palette, tp_char(255)); palette = tp_cat(palette, tp_char(0)); palette = tp_cat(palette, tp_char(0));
+    palette = tp_cat(palette, tp_char(0)); palette = tp_cat(palette, tp_char(255)); palette = tp_cat(palette, tp_char(0));
+    palette = tp_cat(palette, tp_char(0)); palette = tp_cat(palette, tp_char(0)); palette = tp_cat(palette, tp_char(255));
+    palette = tp_cat(palette, tp_char(255)); palette = tp_cat(palette, tp_char(255)); palette = tp_cat(palette, tp_char(0));
+    return HFixtures {
+        px4: px4, px1: px1, px_big: px_big,
+        png4: h_png_encode(4, 4, 6, 0, None, None, px4),
+        png4f: h_png_encode(4, 4, 6, 4, None, None, px4),
+        png4rgb: h_png_encode(4, 4, 2, 1, None, None, px4),
+        png4gray: h_png_encode(4, 4, 0, 2, None, None, px4),
+        png4pal: h_png_encode(4, 4, 3, 3, Some(palette), Some(tp_cat(tp_char(128), tp_char(255))), pal_px),
+        bmp4: h_bmp_encode(4, 4, 24, px4),
+        bmp4a: h_bmp_encode(4, 4, 32, px4),
+        png1: h_png_encode(1, 1, 6, 0, None, None, px1),
+        png_big: h_png_encode(17, 11, 6, 0, None, None, px_big),
+    };
+}
+
+fn h_env(fx: HFixtures) -> TpEnv {
+    let env: TpEnv = tp_env_new();
+    env.env_pairs.push(EnvPair { key: tp_s("TERM"), value: tp_s("xterm-kitty") });
+    env.env_pairs.push(EnvPair { key: tp_s("KITTY_WINDOW_ID"), value: tp_s("9") });
+    env.files.push(TpFile { path: tp_s("fix4.png"), bytes: fx.png4 });
+    env.files.push(TpFile { path: tp_s("fixbig.png"), bytes: fx.png_big });
+    env.files.push(TpFile { path: tp_s("fixbad.png"), bytes: tp_s("not an image at all") });
+    env.decodes.push(TpDecodeEntry { bytes: fx.png4, pixels: fx.px4 });
+    env.decodes.push(TpDecodeEntry { bytes: fx.png4f, pixels: fx.px4 });
+    env.decodes.push(TpDecodeEntry { bytes: fx.png4rgb, pixels: h_px_alpha255(fx.px4) });
+    env.decodes.push(TpDecodeEntry { bytes: fx.png4gray, pixels: h_px_gray(fx.px4) });
+    env.decodes.push(TpDecodeEntry { bytes: fx.png4pal, pixels: h_px_pal() });
+    env.decodes.push(TpDecodeEntry { bytes: fx.bmp4, pixels: h_px_alpha255(fx.px4) });
+    env.decodes.push(TpDecodeEntry { bytes: fx.bmp4a, pixels: fx.px4 });
+    env.decodes.push(TpDecodeEntry { bytes: fx.png1, pixels: fx.px1 });
+    env.decodes.push(TpDecodeEntry { bytes: fx.png_big, pixels: fx.px_big });
+    return env;
+}
+
+fn h_base_img(w: i64, h: i64, theme: &TtTheme) -> TpImg {
+    return tp_fill(w, h, theme.background_base);
+}
+
+// ---------- cases: prim ----------
+
+fn h_case_prim(env: &TpEnv, theme: &TtTheme) {
+    h_case(tp_s("prim"));
+    let bg: TtColor = theme.dialog_background_base;
+    h_dump_img(tp_fill(3, 2, theme.text_base));
+    h_dump_img(tp_fill(0, 2, theme.text_base));
+    h_dump_img(tp_fill(3, 0, theme.text_base));
+    h_dump_img(tp_blank(2, 3));
+    h_dump_img(tp_blank(0 - 1, 2));
+    h_dump_img(tp_text(env, None, None, false, 5, tp_s("hello world")));
+    h_dump_img(tp_text(env, Some(theme.text_base), Some(theme.background_base), true, 4, tp_s("hi")));
+    h_dump_img(tp_text(env, None, None, false, 0, tp_s("x")));
+    h_dump_img(tp_text(env, None, None, false, 3, tp_s("")));
+    h_dump_img(tp_text(env, None, None, false, 6, tp_s("a中b中c")));
+    h_dump_img(tp_text(env, None, None, false, 2, tp_s("éx")));
+    h_dump_img(tp_text(env, None, None, false, 3, tp_s("😀ab")));
+    h_dump_img(tp_text(env, None, None, false, 1, tp_s("中")));
+    h_dump_img(tp_text(env, None, None, false, 5, tp_s("ab cd")));
+    let ba: Vec<i64> = Vec::new();
+    ba.push(tp_backdrop_alpha());
+    h_line(h_ints(ba));
+    h_line(h_col_s(tp_dim_color(tt_rgb(200, 100, 50))));
+    h_line(h_col_s(tp_dim_color(tt_rgb(300, 0 - 5, 128))));
+    h_line(h_col_s(tp_dim_color(tt_transparent())));
+    h_geom_line(10, 100, 25, 30);
+    h_geom_line(8, 50, 10, 5);
+    h_geom_line(8, 50, 10, 0);
+    h_geom_line(8, 50, 10, 40);
+    h_geom_line(8, 50, 10, 99);
+    h_geom_line(0, 50, 10, 5);
+    h_geom_line(8, 0, 10, 5);
+    h_geom_line(8, 10, 10, 0);
+    h_geom_line(8, 10, 20, 0);
+    h_geom_line(5, 1000, 1, 999);
+    h_geom_line(3, 7, 2, 3);
+    h_geom_line(1, 100, 50, 50);
+    h_geom_line(20, 21, 20, 1);
+    h_dump_img(tp_scrollbar_image(env, theme, 8, 50, 10, 5));
+    h_dump_img(tp_scrollbar_image(env, theme, 6, 10, 10, 0));
+    h_dump_img(tp_scrollbar_image(env, theme, 1, 100, 50, 50));
+    h_dump_img(tp_paragraph(env, None, None, false, 10, tp_s("the quick brown fox jumps")));
+    h_dump_img(tp_paragraph(env, None, None, false, 10, tp_s("")));
+    h_dump_img(tp_paragraph(env, None, None, false, 5, tp_s("supercalifragilistic ok")));
+    h_dump_img(tp_paragraph(env, None, None, false, 0, tp_s("abc")));
+    h_dump_img(tp_paragraph(env, None, None, false, 8, tp_s("a  b   c")));
+    h_dump_img(tp_paragraph(env, Some(theme.text_muted), Some(bg), true, 12, tp_s("styled words here now")));
+    h_dump_img(tp_hard_paragraph(env, None, None, 4, tp_s("abcdefghij")));
+    h_dump_img(tp_hard_paragraph(env, None, None, 3, tp_s("中中中")));
+    h_line(h_join(tp_hard_wrap(env, 3, tp_s("abcdefg")), tp_s("|")));
+    h_line(h_join(tp_hard_wrap(env, 0, tp_s("abc")), tp_s("|")));
+    h_line(h_join(tp_hard_wrap(env, 1, tp_s("abc")), tp_s("|")));
+    h_line(h_join(tp_hard_wrap(env, 2, tp_s("中中中")), tp_s("|")));
+    h_line(h_join(tp_hard_wrap(env, 5, tp_s("")), tp_s("|")));
+    h_dump_img(tp_overlay(1, 1, tp_fill(2, 2, theme.text_base), tp_fill(4, 3, theme.background_base)));
+    h_dump_img(tp_overlay(0 - 1, 2, tp_text(env, None, None, false, 4, tp_s("wxyz")), tp_fill(4, 3, theme.background_base)));
+    h_dump_img(tp_overlay(3, 0 - 2, tp_fill(3, 3, theme.text_base), tp_fill(4, 3, theme.background_base)));
+    h_dump_img(tp_overlay(0, 0, tp_text(env, None, None, false, 3, tp_s("a中")), tp_fill(3, 1, theme.background_base)));
+    h_dump_img(tp_exact(None, 3, 2, tp_text(env, None, None, false, 10, tp_s("abcdefghij"))));
+    h_dump_img(tp_exact(Some(theme.background_base), 6, 1, tp_text(env, None, None, false, 2, tp_s("ab"))));
+    h_dump_img(tp_exact(Some(theme.background_base), 5, 3, tp_text(env, None, None, false, 3, tp_s("x"))));
+    h_dump_img(tp_row(Some(bg), 6, tp_text(env, None, None, false, 2, tp_s("ab"))));
+    let vc: Vec<TpImg> = Vec::new();
+    vc.push(tp_text(env, None, None, false, 3, tp_s("abc")));
+    vc.push(tp_text(env, None, None, false, 7, tp_s("abcdefg")));
+    h_dump_img(tp_vcat_exact(Some(bg), 5, vc));
+    let vc0: Vec<TpImg> = Vec::new();
+    h_dump_img(tp_vcat_exact(None, 5, vc0));
+    let bwv: Vec<i64> = Vec::new();
+    bwv.push(tp_inset());
+    bwv.push(tp_box_width(100, TpSize::Medium));
+    bwv.push(tp_box_width(100, TpSize::Large));
+    bwv.push(tp_box_width(100, TpSize::Xlarge));
+    bwv.push(tp_box_width(40, TpSize::Medium));
+    bwv.push(tp_box_width(10, TpSize::Xlarge));
+    bwv.push(tp_box_width(0, TpSize::Medium));
+    h_line(h_ints(bwv));
+}
+
+fn h_geom_line(h: i64, t: i64, v: i64, o: i64) {
+    let g: TpGeom = tp_scrollbar_geometry(h, t, v, o);
+    let out: Str = tp_i64_s(h);
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(t));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(v));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(o));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, tp_i64_s(g.start));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(g.thumb));
+    h_line(out);
+}
+
+// ---------- cases: chrome ----------
+
+fn h_fa(title: Str, key: Str) -> TpFooterAction { return tp_footer_action(title, key); }
+fn h_hint(title: Str, key: Str) -> TpHint { return TpHint { title: title, key: key }; }
+
+fn h_case_chrome(env: &TpEnv, theme: &TtTheme, theme_light: &TtTheme) {
+    h_case(tp_s("chrome"));
+    let bg: TtColor = theme.dialog_background_base;
+    h_dump_img(tp_header_image(env, theme, 40, tp_s("Settings"), tp_header_opts()));
+    let o1: TpHeaderOpts = tp_header_opts();
+    o1.new_designs = false;
+    h_dump_img(tp_header_image(env, theme, 40, tp_s("Settings"), o1));
+    let o2: TpHeaderOpts = tp_header_opts();
+    o2.description = Some(tp_s("Configure things"));
+    h_dump_img(tp_header_image(env, theme, 40, tp_s("Settings"), o2));
+    let o3: TpHeaderOpts = tp_header_opts();
+    o3.close_label = tp_s("esc close");
+    o3.extra = Some(TpExtra { label: tp_s("v2.5.1"), fg: theme.text_muted });
+    h_dump_img(tp_header_image(env, theme, 40, tp_s("Settings"), o3));
+    let o4: TpHeaderOpts = tp_header_opts();
+    o4.title_bold = Some(true);
+    o4.gap = 3;
+    o4.title_prefix = Some(tp_s("Usage › "));
+    h_dump_img(tp_header_image(env, theme, 40, tp_s("model-x"), o4));
+    h_dump_img(tp_header_image(env, theme, 12, tp_s("A very long title here"), tp_header_opts()));
+    h_dump_img(tp_header_image(env, theme, 6, tp_s("Hi"), tp_header_opts()));
+    h_dump_img(tp_header_image(env, theme, 40, tp_s(""), tp_header_opts()));
+    let o5: TpHeaderOpts = tp_header_opts();
+    o5.new_designs = false;
+    o5.description = Some(tp_s("ignored in legacy"));
+    h_dump_img(tp_header_image(env, theme, 40, tp_s("Legacy"), o5));
+    let no_hints: Vec<TpHint> = Vec::new();
+    h_dump_img(tp_buttons_image(env, theme, 40, no_hints, 0, h_strs1(tp_s("Submit"))));
+    h_dump_img(tp_buttons_image(env, theme, 40, h_no_hints(), 1, h_strs2(tp_s("Cancel"), tp_s("OK"))));
+    let hints1: Vec<TpHint> = Vec::new();
+    hints1.push(h_hint(tp_s("copy"), tp_s("c")));
+    hints1.push(h_hint(tp_s("open"), tp_s("enter")));
+    h_dump_img(tp_buttons_image(env, theme, 40, hints1, 0, h_strs1(tp_s("Submit"))));
+    h_dump_img(tp_buttons_image(env, theme, 10, h_no_hints(), 5, h_strs2(tp_s("A"), tp_s("B"))));
+    h_dump_img(tp_buttons_image(env, theme, 40, h_no_hints(), 0, h_no_strs()));
+    let sec1: Vec<TpFooterAction> = Vec::new();
+    sec1.push(h_fa(tp_s("scroll"), tp_s("↑/↓")));
+    let pri1: Vec<TpFooterAction> = Vec::new();
+    pri1.push(h_fa(tp_s("copy"), tp_s("c")));
+    pri1.push(h_fa(tp_s("save"), tp_s("enter")));
+    h_dump_img(tp_footer_band_actions_image(env, theme, 60, None, sec1, pri1, None, 2));
+    let pri2: Vec<TpFooterAction> = Vec::new();
+    pri2.push(TpFooterAction { title: tp_s("✓ copied"), key: tp_s(""), color: Some(theme.text_feedback_success.base) });
+    h_dump_img(tp_footer_band_actions_image(env, theme, 60, None, h_no_fa(), pri2, None, 2));
+    let pri3: Vec<TpFooterAction> = Vec::new();
+    pri3.push(h_fa(tp_s("ok"), tp_s("enter")));
+    h_dump_img(tp_footer_band_actions_image(env, theme, 60, Some(tp_text(env, None, None, false, 9, tp_s("child img"))), h_no_fa(), pri3, None, 2));
+    let sec2: Vec<TpHint> = Vec::new();
+    sec2.push(h_hint(tp_s("select"), tp_s("↑/↓")));
+    let pri4: Vec<TpHint> = Vec::new();
+    pri4.push(h_hint(tp_s("confirm"), tp_s("enter")));
+    h_dump_img(tp_footer_band_image(env, theme, 60, None, sec2, pri4, Some(1), None));
+    let pri5: Vec<TpHint> = Vec::new();
+    pri5.push(h_hint(tp_s("a long action title"), tp_s("ctrl+shift+p")));
+    pri5.push(h_hint(tp_s("b"), tp_s("x")));
+    h_dump_img(tp_footer_band_image(env, theme, 24, None, h_no_hints(), pri5, None, None));
+    let sec3: Vec<TpFooterAction> = Vec::new();
+    sec3.push(h_fa(tp_s("scroll"), tp_s("↑/↓")));
+    sec3.push(h_fa(tp_s("back"), tp_s("esc")));
+    let pri6: Vec<TpFooterAction> = Vec::new();
+    pri6.push(h_fa(tp_s("ok"), tp_s("enter")));
+    h_dump_img(tp_legacy_footer_actions_image(env, theme, 40, 40, sec3, pri6));
+    let sec4: Vec<TpFooterAction> = Vec::new();
+    sec4.push(h_fa(tp_s("one"), tp_s("1")));
+    sec4.push(h_fa(tp_s("two"), tp_s("2")));
+    let pri7: Vec<TpFooterAction> = Vec::new();
+    pri7.push(h_fa(tp_s("ok"), tp_s("enter")));
+    h_dump_img(tp_legacy_footer_actions_image(env, theme, 40, 50, sec4, pri7));
+    let sec5: Vec<TpHint> = Vec::new();
+    sec5.push(h_hint(tp_s("submit"), tp_s("enter")));
+    h_dump_img(tp_legacy_footer_image(env, theme, 40, None, sec5, h_no_hints()));
+    h_dump_img(tp_legacy_button(env, theme, 2, true, None, None, false, tp_s("ok")));
+    h_dump_img(tp_legacy_button(env, theme, 3, false, Some(theme.background_action_primary.base), Some(theme.text_action_primary.base), false, tp_s("Copy")));
+    let btns: Vec<TpImg> = Vec::new();
+    btns.push(tp_legacy_button(env, theme, 2, false, None, None, false, tp_s("no")));
+    btns.push(tp_legacy_button(env, theme, 2, true, None, None, false, tp_s("yes")));
+    h_dump_img(tp_legacy_buttons_row(env, theme, 30, 1, btns));
+    h_case_chrome_b(env, theme, theme_light);
+}
+
+fn h_case_chrome_b(env: &TpEnv, theme: &TtTheme, theme_light: &TtTheme) {
+    h_tight_line(false, 24, 10);
+    h_tight_line(true, 24, 10);
+    h_tight_line(true, 12, 20);
+    h_tight_line(false, 12, 20);
+    h_tight_line(true, 10, 9);
+    h_tight_line(true, 40, 30);
+    h_tight_line(false, 40, 30);
+    let body1: TpImg = tp_paragraph(env, None, None, false, 30, tp_s("Dialog body text that wraps around here."));
+    h_dump_img(tp_dialog_image(env, theme, 80, 24, TpSize::Medium, false, tp_s("Plain"), tp_img_clone(body1), tp_dialog_opts()));
+    let d2: TpDialogOpts = tp_dialog_opts();
+    let pri8: Vec<TpHint> = Vec::new();
+    pri8.push(h_hint(tp_s("ok"), tp_s("enter")));
+    d2.footer = Some(tp_footer_band_image(env, theme, 88, None, h_no_hints(), pri8, None, None));
+    h_dump_img(tp_dialog_image(env, theme, 80, 24, TpSize::Large, true, tp_s("Centered"), tp_img_clone(body1), d2));
+    let d3: TpDialogOpts = tp_dialog_opts();
+    d3.buttons = Some(tp_buttons_image(env, theme, 54, h_no_hints(), 0, h_strs1(tp_s("Submit"))));
+    h_dump_img(tp_dialog_image(env, theme, 80, 24, TpSize::Medium, false, tp_s("Buttons"), tp_img_clone(body1), d3));
+    let d4: TpDialogOpts = tp_dialog_opts();
+    d4.new_designs = false;
+    d4.buttons = Some(tp_buttons_image(env, theme, 54, h_no_hints(), 0, h_strs1(tp_s("Submit"))));
+    let lf4s: Vec<TpHint> = Vec::new();
+    lf4s.push(h_hint(tp_s("submit"), tp_s("enter")));
+    d4.legacy_footer = Some(TpLegacyFooter { secondary: lf4s, primary: h_no_hints() });
+    h_dump_img(tp_dialog_image(env, theme, 80, 24, TpSize::Medium, false, tp_s("Legacy"), tp_img_clone(body1), d4));
+    let d5: TpDialogOpts = tp_dialog_opts();
+    d5.new_designs = false;
+    let btns5: Vec<TpImg> = Vec::new();
+    btns5.push(tp_legacy_button(env, theme, 3, true, None, None, false, tp_s("ok")));
+    d5.legacy_footer_custom = Some(tp_legacy_buttons_row(env, theme, 54, 0, btns5));
+    h_dump_img(tp_dialog_image(env, theme, 80, 24, TpSize::Medium, false, tp_s("Legacy custom"), tp_img_clone(body1), d5));
+    let d6: TpDialogOpts = tp_dialog_opts();
+    d6.fit = true;
+    let pri9: Vec<TpHint> = Vec::new();
+    pri9.push(h_hint(tp_s("ok"), tp_s("enter")));
+    d6.footer = Some(tp_footer_band_image(env, theme, 60, None, h_no_hints(), pri9, None, None));
+    h_dump_img(tp_dialog_image(env, theme, 80, 12, TpSize::Medium, false, tp_s("Tight"), tp_paragraph(env, None, None, false, 54, tp_s("one two three four five six seven eight nine ten eleven twelve")), d6));
+    let d7: TpDialogOpts = tp_dialog_opts();
+    d7.bleed_body = true;
+    d7.footer_gap = 0;
+    let pri10: Vec<TpHint> = Vec::new();
+    pri10.push(h_hint(tp_s("ok"), tp_s("enter")));
+    d7.footer = Some(tp_footer_band_image(env, theme, 60, None, h_no_hints(), pri10, None, None));
+    h_dump_img(tp_dialog_image(env, theme, 80, 24, TpSize::Medium, false, tp_s("Bleed"), tp_fill(60, 2, theme.background_raised_high), d7));
+    let d8: TpDialogOpts = tp_dialog_opts();
+    d8.base = Some(h_base_img(80, 24, theme));
+    h_dump_img(tp_dialog_image(env, theme, 80, 24, TpSize::Medium, false, tp_s("Over base"), tp_img_clone(body1), d8));
+    h_dump_img(tp_dialog_image(env, theme_light, 60, 20, TpSize::Medium, false, tp_s("Light"), tp_img_clone(body1), tp_dialog_opts()));
+    h_dump_img(tp_dialog_image(env, theme, 20, 8, TpSize::Medium, false, tp_s("Tiny"), tp_img_clone(body1), tp_dialog_opts()));
+}
+
+fn h_tight_line(fit: bool, h: i64, ch: i64) {
+    let tight: bool = tp_dialog_tight(fit, h, ch);
+    let t1: i64 = tp_dialog_top(fit, false, h, ch, tight);
+    let t2: i64 = tp_dialog_top(fit, true, h, ch, tight);
+    let t3: i64 = tp_dialog_top(fit, false, h, ch, true);
+    let out: Str = tp_s("tight ");
+    out = tp_cat(out, h_bool(fit));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(h));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(ch));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, h_bool(tight));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(t1));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(t2));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(t3));
+    h_line(out);
+}
+
+fn h_no_hints() -> Vec<TpHint> { return Vec::new(); }
+fn h_no_fa() -> Vec<TpFooterAction> { return Vec::new(); }
+fn h_no_strs() -> Vec<Str> { return Vec::new(); }
+fn h_strs1(a: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); return v; }
+fn h_strs2(a: Str, b: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); return v; }
+
+// ---------- cases: pair / update / toast ----------
+
+fn h_pair_info(links: Vec<Str>, localhost: Option<Str>, minutes: i64, loopback: bool) -> TpPairInfo {
+    return TpPairInfo { links: links, localhost: localhost, minutes: minutes, loopback: loopback };
+}
+
+fn h_info1() -> TpPairInfo {
+    let links: Vec<Str> = Vec::new();
+    links.push(tp_s("https://pair.example/abc"));
+    links.push(tp_s("https://pair.example/def"));
+    return h_pair_info(links, Some(tp_s("http://localhost:4096/pair")), 15, true);
+}
+
+fn h_info2() -> TpPairInfo {
+    let links: Vec<Str> = Vec::new();
+    links.push(tp_s("https://pair.example/xyz"));
+    return h_pair_info(links, None, 5, false);
+}
+
+fn h_info3() -> TpPairInfo { return h_pair_info(h_no_strs(), None, 1, false); }
+
+fn h_case_pair(env: &TpEnv, theme: &TtTheme) {
+    h_case(tp_s("pair"));
+    h_dump_img(tp_pair_body_image(env, theme, 54, 20, 0, TpPairLoad::PairLoading));
+    h_dump_img(tp_pair_body_image(env, theme, 54, 20, 0, TpPairLoad::PairFailed(tp_s("connection refused by peer"))));
+    h_dump_img(tp_pair_body_image(env, theme, 54, 20, 0, TpPairLoad::PairLoaded(h_info1())));
+    h_dump_img(tp_pair_content_image(env, theme, 120, 82, h_info1()));
+    h_dump_img(tp_pair_content_image(env, theme, 80, 82, h_info1()));
+    h_dump_img(tp_pair_content_image(env, theme, 120, 82, h_info2()));
+    h_dump_img(tp_pair_content_image(env, theme, 120, 82, h_info3()));
+    h_dump_img(tp_pair_image(env, theme, 100, 40, 0, TpPairLoad::PairLoading, None));
+    h_dump_img(tp_pair_image(env, theme, 100, 40, 0, TpPairLoad::PairFailed(tp_s("dns lookup failed for pair host")), None));
+    h_dump_img(tp_pair_image(env, theme, 100, 40, 0, TpPairLoad::PairLoaded(h_info1()), None));
+    h_dump_img(tp_pair_image(env, theme, 100, 20, 0, TpPairLoad::PairLoaded(h_info1()), None));
+    h_dump_img(tp_pair_image(env, theme, 100, 20, 5, TpPairLoad::PairLoaded(h_info1()), None));
+    h_dump_img(tp_pair_image(env, theme, 80, 24, 0, TpPairLoad::PairLoaded(h_info2()), Some(h_base_img(80, 24, theme))));
+}
+
+fn h_update_case(env: &TpEnv, theme: &TtTheme, st: TpUpdateState) {
+    h_line(tp_update_title(st));
+    h_line(h_join(tp_update_lines(st), tp_s("|")));
+    h_line(h_join(tp_update_buttons(st), tp_s("|")));
+    h_dump_img(tp_update_image(env, theme, 80, 24, 0, st, None));
+    h_dump_img(tp_update_image(env, theme, 80, 24, 1, st, None));
+}
+
+fn h_case_update(env: &TpEnv, theme: &TtTheme) {
+    h_case(tp_s("update"));
+    h_update_case(env, theme, TpUpdateState::UpdateChecking);
+    h_update_case(env, theme, TpUpdateState::UpdateAvailable);
+    h_update_case(env, theme, TpUpdateState::UpdateAvailableVersion(tp_s("1.2.3")));
+    h_update_case(env, theme, TpUpdateState::UpdateInstalling(tp_s("1.2.3")));
+    h_update_case(env, theme, TpUpdateState::UpdateInstalled);
+    h_update_case(env, theme, TpUpdateState::UpdateInstalledVersion(tp_s("1.2.3")));
+    h_update_case(env, theme, TpUpdateState::UpdateCurrent);
+    h_update_case(env, theme, TpUpdateState::UpdateUnavailable(tp_s("offline")));
+    h_update_case(env, theme, TpUpdateState::UpdateFailed(tp_s("disk full")));
+    h_update_case(env, theme, TpUpdateState::UpdateCheckFailed(tp_s("timeout")));
+}
+
+fn h_toast(title: Option<Str>, variant: TpToastVariant, action: Option<Str>, message: Str) -> TpToast {
+    return TpToast { toast_title: title, message: message, variant: variant, duration_ms: 5000, action_label: action };
+}
+
+fn h_queue(current: Option<TpToast>, queue: Vec<TpToast>) -> TpToastQueue {
+    return TpToastQueue { current: current, queue: queue, paused: false, remaining_ms: 0, started_at_ms_bits: tp_fz_bits(0.0) };
+}
+
+fn h_toast_box_line(env: &TpEnv, theme: &TtTheme, w: i64, q: TpToastQueue) {
+    match tp_toast_box(env, theme, w, q) {
+        None => { h_line(tp_s("NONE")); },
+        Some(b) => {
+            let out: Str = tp_i64_s(b.x);
+            out = tp_cat(out, tp_s(" "));
+            out = tp_cat(out, tp_i64_s(b.y));
+            out = tp_cat(out, tp_s(" "));
+            out = tp_cat(out, tp_i64_s(b.w));
+            out = tp_cat(out, tp_s(" "));
+            out = tp_cat(out, tp_i64_s(b.h));
+            h_line(out);
+        }
+    }
+}
+
+fn h_toast1() -> TpToast { return h_toast(None, TpToastVariant::ToastInfo, None, tp_s("Saved to clipboard")); }
+fn h_toast2() -> TpToast { return h_toast(Some(tp_s("Update ready")), TpToastVariant::ToastSuccess, Some(tp_s("Restart")), tp_s("Version 1.2.3 is available to install now")); }
+fn h_toast3() -> TpToast { return h_toast(None, TpToastVariant::ToastError, None, tp_s("Something went wrong while saving the session file to disk")); }
+fn h_q0() -> TpToastQueue { return h_queue(None, Vec::new()); }
+fn h_q1() -> TpToastQueue { return h_queue(Some(h_toast1()), Vec::new()); }
+fn h_q2() -> TpToastQueue {
+    let pend: Vec<TpToast> = Vec::new();
+    pend.push(h_toast1());
+    pend.push(h_toast3());
+    return h_queue(Some(h_toast2()), pend);
+}
+fn h_q3() -> TpToastQueue { return h_queue(Some(h_toast3()), Vec::new()); }
+
+fn h_case_toast(env: &TpEnv, theme: &TtTheme, theme_light: &TtTheme) {
+    h_case(tp_s("toast"));
+    h_dump_opt(tp_toast_image(env, theme, 80, false, h_q0()));
+    h_dump_opt(tp_toast_image(env, theme, 80, false, h_q1()));
+    h_dump_opt(tp_toast_image(env, theme, 80, false, h_q2()));
+    h_dump_opt(tp_toast_image(env, theme, 80, true, h_q2()));
+    h_dump_opt(tp_toast_image(env, theme, 80, false, h_q3()));
+    h_dump_opt(tp_toast_image(env, theme, 30, false, h_q2()));
+    h_dump_opt(tp_toast_image(env, theme, 14, false, h_q1()));
+    h_dump_opt(tp_toast_image(env, theme, 13, false, h_q1()));
+    h_dump_opt(tp_toast_image(env, theme_light, 80, false, h_q2()));
+    h_dump_img(tp_overlay_toast_image(env, theme, 80, 24, false, h_q2(), h_base_img(80, 24, theme)));
+    h_dump_img(tp_overlay_toast_image(env, theme, 80, 24, false, h_q0(), h_base_img(80, 24, theme)));
+    h_toast_box_line(env, theme, 80, h_q1());
+    h_toast_box_line(env, theme, 80, h_q2());
+    h_toast_box_line(env, theme, 30, h_q2());
+    h_toast_box_line(env, theme, 14, h_q1());
+    h_toast_box_line(env, theme, 80, h_q0());
+}
+
+// ---------- cases: image / preview / graphics ----------
+
+fn h_fit_line(sw: i64, sh: i64, w: i64, h: i64) {
+    let f: TpFit = tp_image_fit(w, h, sw, sh);
+    let out: Str = tp_i64_s(sw);
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(sh));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(w));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(h));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, tp_i64_s(f.cols));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(f.rows));
+    h_line(out);
+}
+
+fn h_sample_line(px: Str, sw: i64, sh: i64, cols: i64, rows: i64, bgv: TtColor) {
+    // Mirror the oracle: rows*2 row strings (cols elements each,
+    // space-joined), row strings space-joined (cols=0 -> spaces).
+    let samples: Vec<TpRgb> = tp_sample_pixels(bgv, sw, sh, cols, rows, px);
+    let out: Str = tp_s("");
+    let r: i64 = 0;
+    while r < rows * 2 {
+        if r > 0 { out = tp_cat(out, tp_s(" ")); };
+        let c: i64 = 0;
+        while c < cols {
+            if c > 0 { out = tp_cat(out, tp_s(" ")); };
+            let idx: i64 = (r * cols) + c;
+            if idx < len(samples) {
+                out = tp_cat(out, tp_cat(tp_cat(tp_cat(tp_cat(tp_i64_s(samples[idx].r), tp_s(",")), tp_i64_s(samples[idx].g)), tp_s(",")), tp_i64_s(samples[idx].b)));
+            };
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    h_line(out);
+}
+
+fn h_bytes_case(env: &TpEnv, name: Str, uri: Str, png4: Str) {
+    match tp_image_bytes_of_uri(env, uri) {
+        None => { h_line(tp_cat(name, tp_s(" NONE"))); },
+        Some(b) => {
+            let out: Str = tp_cat(name, tp_s(" len="));
+            out = tp_cat(out, tp_i64_s(tp_len(b)));
+            out = tp_cat(out, tp_s(" eq4="));
+            out = tp_cat(out, h_bool(tp_eq(b, png4)));
+            h_line(out);
+        }
+    }
+}
+
+fn h_img_case(env: &TpEnv, theme: &TtTheme, name: Str, uri: Str, w: i64, h: i64) {
+    h_dump_opt(tp_image_of_uri(env, theme, w, h, uri));
+    h_line(tp_cat(tp_cat(name, tp_s(" cache=")), tp_i64_s(len(env.cache))));
+}
+
+fn h_case_image(env: &TpEnv, theme: &TtTheme, fx: HFixtures) {
+    h_case(tp_s("image"));
+    h_fit_line(4, 4, 10, 5);
+    h_fit_line(17, 11, 30, 10);
+    h_fit_line(1, 1, 10, 10);
+    h_fit_line(100, 50, 20, 10);
+    h_fit_line(50, 100, 20, 10);
+    h_fit_line(0, 5, 10, 10);
+    h_fit_line(5, 0, 10, 10);
+    h_fit_line(5, 5, 0, 10);
+    h_fit_line(5, 5, 10, 0);
+    h_fit_line(3, 3, 3, 3);
+    h_fit_line(7, 3, 4, 4);
+    h_fit_line(2, 2, 100, 100);
+    let bgc: TtColor = theme.background_base;
+    h_sample_line(fx.px4, 4, 4, 2, 2, bgc);
+    h_sample_line(fx.px4, 4, 4, 4, 4, bgc);
+    h_sample_line(fx.px4, 4, 4, 1, 1, bgc);
+    h_sample_line(fx.px4, 4, 4, 8, 2, bgc);
+    h_sample_line(fx.px1, 1, 1, 3, 3, bgc);
+    h_sample_line(fx.px4, 4, 4, 2, 2, tt_rgb(10, 20, 30));
+    h_sample_line(fx.px_big, 17, 11, 5, 3, bgc);
+    h_sample_line(fx.px4, 4, 4, 0, 2, bgc);
+    h_dump_img(tp_halfblock_image(bgc, 4, 4, 6, 3, fx.px4));
+    h_dump_img(tp_halfblock_image(bgc, 17, 11, 10, 4, fx.px_big));
+    h_dump_img(tp_halfblock_image(bgc, 1, 1, 3, 2, fx.px1));
+    h_dump_img(tp_halfblock_image(bgc, 4, 4, 0, 3, fx.px4));
+    h_bytes_case(env, tp_s("data-png"), h_data_uri(fx.png4), fx.png4);
+    h_bytes_case(env, tp_s("data-bmp"), h_data_uri(fx.bmp4), fx.png4);
+    h_bytes_case(env, tp_s("data-bad"), tp_s("data:image/png;base64,!!!not-base64!!!"), fx.png4);
+    h_bytes_case(env, tp_s("data-empty"), tp_s("data:,"), fx.png4);
+    h_bytes_case(env, tp_s("data-plain"), tp_s("data:text/plain,hello"), fx.png4);
+    h_bytes_case(env, tp_s("file-fix4"), tp_s("file://fix4.png"), fx.png4);
+    h_bytes_case(env, tp_s("plain-fix4"), tp_s("fix4.png"), fx.png4);
+    h_bytes_case(env, tp_s("file-missing"), tp_s("file://nope-missing.png"), fx.png4);
+    h_bytes_case(env, tp_s("plain-missing"), tp_s("nope-missing.png"), fx.png4);
+    h_bytes_case(env, tp_s("http"), tp_s("http://example.com/x.png"), fx.png4);
+    h_bytes_case(env, tp_s("file-host"), tp_s("file://host/fix4.png"), fx.png4);
+    h_img_case(env, theme, tp_s("png4"), h_data_uri(fx.png4), 8, 4);
+    h_img_case(env, theme, tp_s("png4-again"), h_data_uri(fx.png4), 8, 4);
+    h_img_case(env, theme, tp_s("png4-big"), h_data_uri(fx.png4), 20, 10);
+    h_img_case(env, theme, tp_s("png4f"), h_data_uri(fx.png4f), 8, 4);
+    h_img_case(env, theme, tp_s("png4rgb"), h_data_uri(fx.png4rgb), 8, 4);
+    h_img_case(env, theme, tp_s("png4gray"), h_data_uri(fx.png4gray), 8, 4);
+    h_img_case(env, theme, tp_s("png4pal"), h_data_uri(fx.png4pal), 8, 4);
+    h_img_case(env, theme, tp_s("bmp4"), h_data_uri(fx.bmp4), 8, 4);
+    h_img_case(env, theme, tp_s("bmp4a"), h_data_uri(fx.bmp4a), 8, 4);
+    h_img_case(env, theme, tp_s("png1"), h_data_uri(fx.png1), 6, 3);
+    h_img_case(env, theme, tp_s("pngbig"), h_data_uri(fx.png_big), 20, 8);
+    h_img_case(env, theme, tp_s("badbytes"), h_data_uri(tp_s("hello world")), 8, 4);
+    h_img_case(env, theme, tp_s("missing"), tp_s("file://nope-missing.png"), 8, 4);
+    h_img_case(env, theme, tp_s("fixbig"), tp_s("file://fixbig.png"), 20, 8);
+    h_img_case(env, theme, tp_s("fixbad"), tp_s("file://fixbad.png"), 8, 4);
+    h_img_case(env, theme, tp_s("tiny"), h_data_uri(fx.png4), 1, 1);
+    let i: i64 = 1;
+    while i <= 40 {
+        tp_image_of_uri(env, theme, 4, 2, tp_cat(tp_cat(tp_s("file://missing-"), tp_i64_s(i)), tp_s(".png")));
+        i = i + 1;
+    }
+    h_line(tp_cat(tp_s("cache-after-40 cache="), tp_i64_s(len(env.cache))));
+    h_img_case(env, theme, tp_s("png4-after-clear"), h_data_uri(fx.png4), 8, 4);
+}
+
+fn h_item(uri: Str) -> TpImageItem { return TpImageItem { uri: uri, mention: None }; }
+
+fn h_items1(fx: HFixtures) -> Vec<TpImageItem> {
+    let v: Vec<TpImageItem> = Vec::new();
+    v.push(h_item(h_data_uri(fx.png4)));
+    return v;
+}
+
+fn h_items3(fx: HFixtures) -> Vec<TpImageItem> {
+    let v: Vec<TpImageItem> = Vec::new();
+    v.push(h_item(h_data_uri(fx.png4)));
+    v.push(h_item(h_data_uri(fx.png_big)));
+    v.push(h_item(tp_s("file://nope.png")));
+    return v;
+}
+
+fn h_items_big(fx: HFixtures) -> Vec<TpImageItem> {
+    let v: Vec<TpImageItem> = Vec::new();
+    v.push(h_item(h_data_uri(fx.png_big)));
+    return v;
+}
+
+fn h_items_bad() -> Vec<TpImageItem> {
+    let v: Vec<TpImageItem> = Vec::new();
+    v.push(h_item(tp_s("file://nope.png")));
+    return v;
+}
+
+fn h_items0() -> Vec<TpImageItem> { return Vec::new(); }
+
+fn h_case_preview(env: &TpEnv, theme: &TtTheme, fx: HFixtures) {
+    h_case(tp_s("preview"));
+    h_dump_img(tp_image_preview_image(env, theme, 100, 30, false, 0, h_items1(fx), true, None));
+    h_dump_img(tp_image_preview_image(env, theme, 100, 30, false, 1, h_items3(fx), true, None));
+    h_dump_img(tp_image_preview_image(env, theme, 100, 30, true, 0, h_items3(fx), true, None));
+    h_dump_img(tp_image_preview_image(env, theme, 100, 30, false, 2, h_items3(fx), true, None));
+    h_dump_img(tp_image_preview_image(env, theme, 100, 30, false, 1, h_items3(fx), false, None));
+    h_dump_img(tp_image_preview_image(env, theme, 100, 30, false, 0, h_items1(fx), false, None));
+    h_dump_img(tp_image_preview_image(env, theme, 100, 30, false, 0, h_items0(), true, None));
+    h_dump_img(tp_image_preview_image(env, theme, 100, 30, false, 9, h_items3(fx), true, None));
+    h_dump_img(tp_image_preview_image(env, theme, 60, 20, false, 0, h_items3(fx), true, Some(h_base_img(60, 20, theme))));
+}
+
+fn h_gfx_case(env: &TpEnv, theme: &TtTheme, name: Str, protocol: Option<TgProtocol>, failed: bool, index: i64, items: Vec<TpImageItem>) {
+    match tp_image_preview_graphics(env, theme, 100, 30, failed, index, items, protocol) {
+        None => { h_line(tp_cat(name, tp_s(" NONE"))); },
+        Some(s) => { h_line(tp_cat(tp_cat(name, tp_s(" ")), h_esc(s))); }
+    }
+}
+
+fn h_case_graphics(env: &TpEnv, theme: &TtTheme, fx: HFixtures) {
+    h_case(tp_s("graphics"));
+    h_gfx_case(env, theme, tp_s("kitty"), Some(TgProtocol::Kitty), false, 0, h_items1(fx));
+    h_gfx_case(env, theme, tp_s("sixel"), Some(TgProtocol::Sixel), false, 0, h_items1(fx));
+    h_gfx_case(env, theme, tp_s("blocks"), Some(TgProtocol::Blocks), false, 0, h_items1(fx));
+    h_gfx_case(env, theme, tp_s("env"), None, false, 0, h_items1(fx));
+    h_gfx_case(env, theme, tp_s("failed"), Some(TgProtocol::Kitty), true, 0, h_items1(fx));
+    h_gfx_case(env, theme, tp_s("badimg"), Some(TgProtocol::Kitty), false, 0, h_items_bad());
+    h_gfx_case(env, theme, tp_s("empty"), Some(TgProtocol::Kitty), false, 0, h_items0());
+    h_gfx_case(env, theme, tp_s("big"), Some(TgProtocol::Sixel), false, 0, h_items_big(fx));
+    h_gfx_case(env, theme, tp_s("idx"), Some(TgProtocol::Kitty), false, 5, h_items3(fx));
+    let kid: Vec<i64> = Vec::new();
+    kid.push(4242);
+    h_line(h_ints(kid));
+}
+
+// ---------- cases: media scalars ----------
+
+fn h_mk(id: Str, kind: TpMediaKind, mime: Str, uri: Str, name: Option<Str>, path: Option<Str>, source: Option<Str>) -> TpMediaItem {
+    let m: TpMediaItem = tp_media_item_new(id, kind, mime, uri);
+    m.name = name;
+    m.path = path;
+    m.source = source;
+    return m;
+}
+
+fn h_playable_line(m: TpMediaItem) {
+    let path_s: Str = tp_s("NONE");
+    match tp_media_path(m) { Some(p) => { path_s = h_esc(p); }, None => { } }
+    let unsup: Str = tp_s("NONE");
+    match tp_media_unsupported(m) {
+        Some(ls) => {
+            let esc_ls: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(ls) { esc_ls.push(h_esc(ls[i])); i = i + 1; }
+            unsup = h_join(esc_ls, tp_s("|"));
+        },
+        None => { }
+    }
+    let out: Str = tp_s("playable ");
+    out = tp_cat(out, m.media_id);
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, h_bool(tp_media_is_playable(m)));
+    out = tp_cat(out, tp_s(" name="));
+    out = tp_cat(out, h_esc(tp_media_name(m)));
+    out = tp_cat(out, tp_s(" path="));
+    out = tp_cat(out, path_s);
+    out = tp_cat(out, tp_s(" unsupported="));
+    out = tp_cat(out, unsup);
+    h_line(out);
+}
+
+fn h_kind_s(k: TpMediaKind) -> Str {
+    return match k {
+        TpMediaKind::MediaImage => { tp_s("image") },
+        TpMediaKind::MediaVideo => { tp_s("video") },
+        TpMediaKind::MediaOther => { tp_s("other") }
+    };
+}
+
+fn h_case_media_scalars() {
+    h_case(tp_s("media-scalars"));
+    let names: Vec<Str> = Vec::new();
+    names.push(tp_s("a.png")); names.push(tp_s("a.PNG")); names.push(tp_s("a.jpg"));
+    names.push(tp_s("a.jpeg")); names.push(tp_s("a.gif")); names.push(tp_s("a.webp"));
+    names.push(tp_s("a.mp4")); names.push(tp_s("a.mov")); names.push(tp_s("a.m4v"));
+    names.push(tp_s("a.bmp")); names.push(tp_s("a.txt")); names.push(tp_s("noext"));
+    names.push(tp_s("a.")); names.push(tp_s(".png")); names.push(tp_s("a.tar.png"));
+    let i: i64 = 0;
+    while i < len(names) {
+        let ms: Str = tp_s("NONE");
+        match tp_media_mime_of_name(names[i]) { Some(m) => { ms = m; }, None => { } }
+        h_line(tp_cat(tp_cat(tp_cat(tp_s("mime "), h_esc(names[i])), tp_s(" -> ")), ms));
+        i = i + 1;
+    }
+    h_kind_line(tp_s("image/png"), tp_s(""));
+    h_kind_line(tp_s("video/mp4"), tp_s(""));
+    h_kind_line(tp_s("application/pdf"), tp_s(""));
+    h_kind_line(tp_s(""), tp_s("x.png"));
+    h_kind_line(tp_s(""), tp_s("x.mp4"));
+    h_kind_line(tp_s(""), tp_s("x.bin"));
+    h_kind_line(tp_s(""), tp_s(""));
+    h_kind_line(tp_s("IMAGE/JPEG"), tp_s(""));
+    h_kind_line(tp_s("image/"), tp_s(""));
+    h_kind_line(tp_s("text/plain"), tp_s("x.png"));
+    h_playable_line(h_mk(tp_s("1"), TpMediaKind::MediaVideo, tp_s("video/mp4"), tp_s("file:///v/a.mp4"), None, None, None));
+    h_playable_line(h_mk(tp_s("2"), TpMediaKind::MediaVideo, tp_s("video/x-matroska"), tp_s("file:///v/a.mkv"), None, None, None));
+    h_playable_line(h_mk(tp_s("3"), TpMediaKind::MediaVideo, tp_s(""), tp_s("file:///v/clip.mov"), Some(tp_s("clip.mov")), None, None));
+    h_playable_line(h_mk(tp_s("4"), TpMediaKind::MediaVideo, tp_s("video/quicktime"), tp_s("file:///v/a.mov"), None, None, None));
+    h_playable_line(h_mk(tp_s("5"), TpMediaKind::MediaImage, tp_s("image/png"), tp_s("file:///i/pic.png"), Some(tp_s("pic.png")), None, None));
+    h_playable_line(h_mk(tp_s("6"), TpMediaKind::MediaOther, tp_s("application/pdf"), tp_s("file:///d/doc.pdf"), Some(tp_s("doc.pdf")), None, None));
+    h_playable_line(h_mk(tp_s("7"), TpMediaKind::MediaOther, tp_s(""), tp_s("file:///d/blob"), None, None, None));
+    h_playable_line(h_mk(tp_s("8"), TpMediaKind::MediaImage, tp_s("image/png"), tp_s("https://cdn.example/x.png"), None, None, None));
+    h_playable_line(h_mk(tp_s("9"), TpMediaKind::MediaVideo, tp_s("video/mp4"), tp_s("https://cdn.example/v.mp4"), None, Some(tp_s("/local/v.mp4")), None));
+    h_playable_line(h_mk(tp_s("10"), TpMediaKind::MediaVideo, tp_s("video/x-m4v"), tp_s("file:///C:/vids/a.m4v"), None, None, None));
+    h_playable_line(h_mk(tp_s("11"), TpMediaKind::MediaImage, tp_s("image/png"), tp_s("file:///i/a.png"), Some(tp_s("C:\\pics\\a.png")), None, None));
+    h_playable_line(h_mk(tp_s("12"), TpMediaKind::MediaImage, tp_s("image/png"), tp_s("file:///i/a.png"), Some(tp_s("\\\\server\\share\\a.png")), None, None));
+    h_playable_line(h_mk(tp_s("13"), TpMediaKind::MediaImage, tp_s("image/png"), tp_s("https://cdn.example/a.png"), None, None, Some(tp_s("file:///src%20dir/a%20b.png"))));
+    h_playable_line(h_mk(tp_s("14"), TpMediaKind::MediaImage, tp_s("image/png"), tp_s("file://host/share/a.png"), None, None, None));
+    h_playable_line(h_mk(tp_s("15"), TpMediaKind::MediaImage, tp_s("image/png"), tp_s("file:///i/"), Some(tp_s("trailing/")), None, None));
+    h_case_media_scalars_b();
+}
+
+fn h_case_media_scalars_b() {
+    h_dur_line(tp_s("0"), 0.0);
+    h_dur_line(tp_s("0.4"), 0.4);
+    h_dur_line(tp_s("0.5"), 0.5);
+    h_dur_line(tp_s("0.6"), 0.6);
+    h_dur_line(tp_s("59.4"), 59.4);
+    h_dur_line(tp_s("59.5"), 59.5);
+    h_dur_line(tp_s("60"), 60.0);
+    h_dur_line(tp_s("61"), 61.0);
+    h_dur_line(tp_s("599"), 599.0);
+    h_dur_line(tp_s("600"), 600.0);
+    h_dur_line(tp_s("3599"), 3599.0);
+    h_dur_line(tp_s("3600"), 3600.0);
+    h_dur_line(tp_s("3661.7"), 3661.7);
+    h_dur_line(tp_s("86399"), 86399.0);
+    h_dur_line(tp_s("-5"), 0.0 - 5.0);
+    h_dur_line(tp_s("7200.5"), 7200.5);
+    h_strip_line(100, 3, 0);
+    h_strip_line(100, 3, 2);
+    h_strip_line(100, 10, 5);
+    h_strip_line(60, 10, 9);
+    h_strip_line(60, 10, 0);
+    h_strip_line(30, 5, 2);
+    h_strip_line(100, 0, 0);
+    h_strip_line(100, 1, 0);
+    h_strip_line(200, 20, 10);
+    h_strip_line(40, 2, 1);
+    h_pipw_line(10);
+    h_pipw_line(30);
+    h_pipw_line(72);
+    h_pipw_line(100);
+    h_pipw_line(144);
+    h_pipw_line(200);
+    h_piph_line(48, 40, tp_s("-"), tp_fz_bits(16.0 / 9.0));
+    h_piph_line(48, 40, tp_s("1.0"), tp_fz_bits(1.0));
+    h_piph_line(48, 10, tp_s("0.5"), tp_fz_bits(0.5));
+    h_piph_line(24, 40, tp_s("4.0"), tp_fz_bits(4.0));
+    h_piph_line(48, 3, tp_s("-"), tp_fz_bits(16.0 / 9.0));
+    h_place_line(100, 40, 33, 10, None);
+    h_place_line(100, 40, 33, 10, Some(TpPipPlace { left: 5, top: 5 }));
+    h_place_line(100, 40, 33, 10, Some(TpPipPlace { left: 0 - 3, top: 99 }));
+    h_place_line(50, 20, 48, 10, None);
+    h_place_line(30, 15, 24, 8, Some(TpPipPlace { left: 100, top: 100 }));
+    h_showtotal_line(30, tp_s("10:00"), 2, false);
+    h_showtotal_line(15, tp_s("10:00"), 2, false);
+    h_showtotal_line(17, tp_s("10:00"), 2, false);
+    h_showtotal_line(10, tp_s("1:00"), 1, true);
+    h_showtotal_line(9, tp_s("1:00"), 1, true);
+    h_showtotal_line(20, tp_s("1:00:00"), 2, false);
+    h_seek_line(tp_s("0"), 0.0, tp_s("60"), 60.0, 20);
+    h_seek_line(tp_s("30"), 30.0, tp_s("60"), 60.0, 20);
+    h_seek_line(tp_s("60"), 60.0, tp_s("60"), 60.0, 20);
+    h_seek_line(tp_s("90"), 90.0, tp_s("60"), 60.0, 20);
+    h_seek_line(tp_s("10"), 10.0, tp_s("0"), 0.0, 20);
+    h_seek_line(tp_s("10"), 10.0, tp_s("60"), 60.0, 1);
+    h_seek_line(tp_s("10"), 10.0, tp_s("60"), 60.0, 0);
+    h_seek_line(tp_s("59.9"), 59.9, tp_s("60"), 60.0, 20);
+    h_line(tp_cat(tp_cat(tp_cat(tp_s("roomy "), h_bool(tp_media_roomy(22))), tp_s(" ")), h_bool(tp_media_roomy(21))));
+    h_line(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_s("filmstrip "), h_bool(tp_media_filmstrip(24, 2))), tp_s(" ")), h_bool(tp_media_filmstrip(24, 1))), tp_s(" ")), h_bool(tp_media_filmstrip(23, 2))));
+    let groups: Vec<TpKeysGroup> = tp_media_keys_groups();
+    let gi: i64 = 0;
+    while gi < len(groups) {
+        h_line(tp_cat(tp_s("keys "), groups[gi].title));
+        let ei: i64 = 0;
+        while ei < len(groups[gi].entries) {
+            h_line(tp_cat(tp_cat(tp_cat(tp_s("  "), h_esc(groups[gi].entries[ei].key)), tp_s(" = ")), h_esc(groups[gi].entries[ei].label)));
+            ei = ei + 1;
+        }
+        gi = gi + 1;
+    }
+}
+
+fn h_kind_line(mime: Str, name: Str) {
+    let out: Str = tp_s("kind ");
+    out = tp_cat(out, h_esc(mime));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, h_esc(name));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, h_kind_s(tp_media_kind_of(mime, Some(name))));
+    h_line(out);
+}
+
+fn h_dur_line(s: Str, v: f64) {
+    let out: Str = tp_s("dur ");
+    out = tp_cat(out, h_esc(s));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, tp_media_format_duration(v));
+    out = tp_cat(out, tp_s(" tc "));
+    out = tp_cat(out, tp_media_format_timecode(v));
+    h_line(out);
+}
+
+fn h_strip_line(w: i64, n: i64, i: i64) {
+    let st: TpStrip = tp_media_strip(w, n, i);
+    let out: Str = tp_s("strip ");
+    out = tp_cat(out, tp_i64_s(w));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(n));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(i));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, tp_i64_s(st.card));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(st.first));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(st.shown));
+    h_line(out);
+}
+
+fn h_pipw_line(w: i64) {
+    let out: Str = tp_s("pipw ");
+    out = tp_cat(out, tp_i64_s(w));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, tp_i64_s(tp_media_pip_width(w)));
+    h_line(out);
+}
+
+fn h_piph_line(w: i64, h: i64, a: Str, bits: u64) {
+    let out: Str = tp_s("piph ");
+    out = tp_cat(out, tp_i64_s(w));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(h));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, h_esc(a));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, tp_i64_s(tp_media_pip_video_height(w, h, bits)));
+    h_line(out);
+}
+
+fn h_place_line(w: i64, h: i64, pw: i64, vh: i64, moved: Option<TpPipPlace>) {
+    let p: TpPipPlace = tp_media_pip_place(w, h, pw, vh, moved);
+    let out: Str = tp_s("place ");
+    out = tp_cat(out, tp_i64_s(w));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(h));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(pw));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(vh));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, tp_i64_s(p.left));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(p.top));
+    h_line(out);
+}
+
+fn h_showtotal_line(bw: i64, total: Str, gap: i64, shown: bool) {
+    let out: Str = tp_s("showtotal ");
+    out = tp_cat(out, tp_i64_s(bw));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, total);
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(gap));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, h_bool(shown));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, h_bool(tp_media_show_total(bw, total, gap, shown)));
+    h_line(out);
+}
+
+fn h_seek_line(ps: Str, pos: f64, ds: Str, dur: f64, w: i64) {
+    let out: Str = tp_s("seek ");
+    out = tp_cat(out, h_esc(ps));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, h_esc(ds));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(w));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, tp_i64_s(tp_media_seek_head(w, pos, dur)));
+    h_line(out);
+}
+
+// ---------- cases: media images ----------
+
+fn h_m_img() -> TpMediaItem { return h_mk(tp_s("i1"), TpMediaKind::MediaImage, tp_s("image/png"), tp_s("file://fix4.png"), Some(tp_s("photo.png")), Some(tp_s("fix4.png")), None); }
+fn h_m_img_uri(fx: HFixtures) -> TpMediaItem { return h_mk(tp_s("i2"), TpMediaKind::MediaImage, tp_s("image/png"), h_data_uri(fx.png_big), Some(tp_s("big.png")), None, None); }
+fn h_m_vid() -> TpMediaItem { return h_mk(tp_s("v1"), TpMediaKind::MediaVideo, tp_s("video/mp4"), tp_s("file:///v/clip.mp4"), Some(tp_s("clip.mp4")), None, None); }
+fn h_m_vid_bad() -> TpMediaItem { return h_mk(tp_s("v2"), TpMediaKind::MediaVideo, tp_s("video/x-matroska"), tp_s("file:///v/movie.mkv"), Some(tp_s("movie.mkv")), None, None); }
+fn h_m_other() -> TpMediaItem { return h_mk(tp_s("o1"), TpMediaKind::MediaOther, tp_s("application/pdf"), tp_s("file:///d/doc.pdf"), Some(tp_s("doc.pdf")), None, None); }
+fn h_m_broken() -> TpMediaItem { return h_mk(tp_s("i3"), TpMediaKind::MediaImage, tp_s("image/png"), tp_s("file://nope.png"), Some(tp_s("gone.png")), None, None); }
+fn h_vec_m(m: TpMediaItem) -> Vec<TpMediaItem> { let v: Vec<TpMediaItem> = Vec::new(); v.push(m); return v; }
+fn h_vec_m0() -> Vec<TpMediaItem> { return Vec::new(); }
+fn h_mitems3() -> Vec<TpMediaItem> {
+    let v: Vec<TpMediaItem> = Vec::new();
+    v.push(h_m_img());
+    v.push(h_m_vid());
+    v.push(h_m_other());
+    return v;
+}
+fn h_mitems3b(fx: HFixtures) -> Vec<TpMediaItem> {
+    let v: Vec<TpMediaItem> = Vec::new();
+    v.push(h_m_img());
+    v.push(h_m_img_uri(fx));
+    v.push(h_m_vid());
+    return v;
+}
+
+fn h_case_media(env: &TpEnv, theme: &TtTheme, fx: HFixtures) {
+    h_case(tp_s("media"));
+    let bg: TtColor = theme.dialog_background_base;
+    h_dump_img(tp_media_transport_row(env, theme, bg, 60, 2, true, 30.0, 60.0, false, false, true));
+    h_dump_img(tp_media_transport_row(env, theme, bg, 60, 2, false, 0.0, 0.0, true, true, true));
+    h_dump_img(tp_media_transport_row(env, theme, bg, 40, 2, true, 3661.0, 7200.0, false, true, false));
+    h_dump_img(tp_media_transport_row(env, theme, bg, 25, 1, true, 5.0, 9.0, false, false, true));
+    h_dump_img(tp_media_transport_row(env, theme, bg, 20, 2, true, 5.0, 600.0, false, false, true));
+    h_dump_img(tp_media_transport_row(env, theme, bg, 12, 1, false, 0.0, 30.0, true, false, false));
+    let fl1: Vec<Str> = Vec::new();
+    fl1.push(tp_s("No preview for this file"));
+    fl1.push(tp_s("application/pdf"));
+    h_dump_img(tp_media_failure_box(env, theme, bg, 80, 12, fl1));
+    let fl2: Vec<Str> = Vec::new();
+    fl2.push(tp_s("Only line"));
+    h_dump_img(tp_media_failure_box(env, theme, bg, 40, 8, fl2));
+    let fl3: Vec<Str> = Vec::new();
+    fl3.push(tp_s("A very long failure message that should truncate"));
+    fl3.push(tp_s("second"));
+    fl3.push(tp_s("third"));
+    h_dump_img(tp_media_failure_box(env, theme, bg, 20, 6, fl3));
+    h_case_media_b(env, theme, fx);
+}
+
+fn h_case_media_b(env: &TpEnv, theme: &TtTheme, fx: HFixtures) {
+    h_dump_img(tp_media_viewer_image(env, theme, 100, 30, 0, false, 0.0, 0.0, false, 0.8, false, false, false, 0, None, 1.0, h_vec_m(h_m_img()), true));
+    h_dump_img(tp_media_viewer_image(env, theme, 100, 30, 0, true, 12.5, 95.0, false, 0.5, true, false, false, 0, None, 1.0, h_vec_m(h_m_vid()), true));
+    h_dump_img(tp_media_viewer_image(env, theme, 100, 30, 0, false, 0.0, 0.0, true, 0.0, false, false, false, 0, None, 1.0, h_vec_m(h_m_vid_bad()), true));
+    h_dump_img(tp_media_viewer_image(env, theme, 100, 30, 0, false, 0.0, 0.0, false, 0.8, false, false, false, 0, None, 1.0, h_vec_m(h_m_other()), true));
+    h_dump_img(tp_media_viewer_image(env, theme, 100, 30, 0, false, 0.0, 0.0, false, 0.8, false, false, false, 0, None, 1.0, h_vec_m(h_m_broken()), true));
+    h_dump_img(tp_media_viewer_image(env, theme, 100, 30, 0, false, 0.0, 0.0, false, 0.8, false, false, false, 0, None, 1.0, h_vec_m0(), true));
+    h_dump_img(tp_media_viewer_image(env, theme, 100, 30, 1, true, 3.0, 60.0, false, 1.0, false, false, false, 0, Some(tp_s("Volume 100%")), 1.0, h_mitems3(), true));
+    h_dump_img(tp_media_viewer_image(env, theme, 100, 30, 0, false, 0.0, 0.0, false, 0.8, false, true, false, 0, None, 2.5, h_vec_m(h_m_img()), true));
+    h_dump_img(tp_media_viewer_image(env, theme, 100, 30, 0, true, 3.0, 60.0, true, 0.35, false, true, false, 0, None, 1.0, h_vec_m(h_m_vid()), true));
+    h_dump_img(tp_media_viewer_image(env, theme, 100, 30, 0, false, 0.0, 0.0, false, 0.8, false, false, true, 0, None, 1.0, h_vec_m(h_m_img()), true));
+    h_dump_img(tp_media_viewer_image(env, theme, 60, 16, 0, false, 0.0, 0.0, false, 0.8, false, false, true, 3, None, 1.0, h_vec_m(h_m_img()), true));
+    h_dump_img(tp_media_viewer_image(env, theme, 100, 14, 2, false, 0.0, 0.0, false, 0.8, false, false, false, 0, None, 1.0, h_mitems3b(fx), true));
+    h_dump_img(tp_media_viewer_image(env, theme, 100, 30, 0, true, 3.0, 60.0, false, 0.8, false, false, false, 0, None, 1.0, h_vec_m(h_m_vid()), false));
+    h_pip_case(env, theme, tp_s("pip-vid"), h_m_vid(), true, 10.0, 60.0, false, true, None);
+    h_pip_case(env, theme, tp_s("pip-img"), h_m_img(), false, 0.0, 0.0, false, false, None);
+    h_pip_case(env, theme, tp_s("pip-moved"), h_m_vid(), false, 0.0, 0.0, true, false, Some(TpPipPlace { left: 2, top: 3 }));
+    h_pip_case(env, theme, tp_s("pip-bad"), h_m_vid_bad(), false, 0.0, 0.0, false, false, None);
+}
+
+fn h_pip_case(env: &TpEnv, theme: &TtTheme, name: Str, item: TpMediaItem, playing: bool, pos: f64, dur: f64, muted: bool, looping: bool, moved: Option<TpPipPlace>) {
+    let pip: TpPip = tp_media_pip_image(env, theme, 100, 40, item, playing, pos, dur, muted, looping, moved);
+    h_line(tp_cat(tp_cat(tp_cat(tp_cat(name, tp_s(" ")), tp_i64_s(pip.left)), tp_s(" ")), tp_i64_s(pip.top)));
+    h_dump_img(pip.img);
+}
+
+// ---------- cases: spans ----------
+
+fn h_sp(fg: TtColor, bold: bool, text: Str) -> TpSpan {
+    return TpSpan { text: text, fg: fg, bold: bold };
+}
+
+fn h_spans1(theme: &TtTheme) -> Vec<TpSpan> {
+    let v: Vec<TpSpan> = Vec::new();
+    v.push(h_sp(theme.text_base, false, tp_s("hello ")));
+    v.push(h_sp(theme.text_muted, true, tp_s("bold world")));
+    v.push(h_sp(theme.text_base, false, tp_s(" again and again")));
+    return v;
+}
+
+fn h_case_spans(env: &TpEnv, theme: &TtTheme) {
+    h_case(tp_s("spans"));
+    let bg: TtColor = theme.dialog_background_base;
+    let spans_ref: Vec<TpSpan> = h_spans1(theme);
+    let toks: Vec<TpToken> = tp_span_tokens(h_spans1(theme));
+    let i: i64 = 0;
+    while i < len(toks) {
+        let sp_text: Str = spans_ref[toks[i].span_index].text;
+        let sp_bold: bool = spans_ref[toks[i].span_index].bold;
+        h_line(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_s("tok "), h_esc(toks[i].text)), tp_s(" ")), h_bool(toks[i].space)), tp_s(" ")), h_esc(sp_text)), tp_s(" ")), h_bool(sp_bold)));
+        i = i + 1;
+    }
+    h_dump_img(tp_styled_paragraph(env, bg, 20, h_spans1(theme)));
+    h_dump_img(tp_styled_paragraph(env, bg, 10, h_spans1(theme)));
+    h_dump_img(tp_styled_paragraph(env, bg, 0, h_spans1(theme)));
+    let no_spans: Vec<TpSpan> = Vec::new();
+    h_dump_img(tp_styled_paragraph(env, bg, 15, no_spans));
+    let sp_long: Vec<TpSpan> = Vec::new();
+    sp_long.push(h_sp(theme.text_base, false, tp_s("supercalifragilistic")));
+    h_dump_img(tp_styled_paragraph(env, bg, 12, sp_long));
+    let sp_trail: Vec<TpSpan> = Vec::new();
+    sp_trail.push(h_sp(theme.text_base, false, tp_s("word   ")));
+    sp_trail.push(h_sp(theme.text_muted, false, tp_s("next")));
+    h_dump_img(tp_styled_paragraph(env, bg, 10, sp_trail));
+    let sp_lead: Vec<TpSpan> = Vec::new();
+    sp_lead.push(h_sp(theme.text_base, false, tp_s("   ")));
+    sp_lead.push(h_sp(theme.text_base, false, tp_s("lead")));
+    h_dump_img(tp_styled_paragraph(env, bg, 10, sp_lead));
+    let sp_abc: Vec<TpSpan> = Vec::new();
+    sp_abc.push(h_sp(theme.text_base, false, tp_s("a b c d e f g")));
+    h_dump_img(tp_styled_paragraph(env, bg, 8, sp_abc));
+    let err_sp: TpSpan = h_sp(theme.text_feedback_error.base, true, tp_s("err!"));
+    h_dump_img(tp_text(env, Some(err_sp.fg), Some(bg), err_sp.bold, tp_text_width(env, tp_s("err!")), tp_s("err!")));
+    let vc: Vec<TpImg> = Vec::new();
+    vc.push(tp_text(env, None, None, false, 3, tp_s("one")));
+    vc.push(tp_text(env, None, None, false, 3, tp_s("two")));
+    vc.push(tp_text(env, None, None, false, 5, tp_s("three")));
+    vc.push(tp_text(env, None, None, false, 4, tp_s("four")));
+    h_dump_img(tp_scroll_image(bg, 10, 2, 1, tp_vcat_exact(None, 10, vc)));
+    h_dump_img(tp_scroll_image(bg, 10, 5, 99, tp_text(env, None, None, false, 3, tp_s("one"))));
+    h_dump_img(tp_scroll_image(bg, 10, 0, 0, tp_text(env, None, None, false, 3, tp_s("one"))));
+    let gr: Vec<TpImg> = Vec::new();
+    gr.push(tp_text(env, None, None, false, 3, tp_s("one")));
+    gr.push(tp_text(env, None, None, false, 3, tp_s("two")));
+    h_dump_img(tp_gap_rows(bg, 8, gr));
+    let gr0: Vec<TpImg> = Vec::new();
+    h_dump_img(tp_gap_rows(bg, 8, gr0));
+    let gr1: Vec<TpImg> = Vec::new();
+    gr1.push(tp_text(env, None, None, false, 3, tp_s("one")));
+    h_dump_img(tp_gap_rows(bg, 8, gr1));
+    h_dump_img(tp_legacy_ok_button(env, theme));
+}
+
+// ---------- cases: panels ----------
+
+fn h_servers() -> Vec<TpMcpServer> {
+    let v: Vec<TpMcpServer> = Vec::new();
+    v.push(TpMcpServer { name: tp_s("filesystem"), status: tp_s("connected"), error: None, integration_id: Some(tp_s("fs1")) });
+    v.push(TpMcpServer { name: tp_s("broken-server"), status: tp_s("failed"), error: Some(tp_s("spawn ENOENT")), integration_id: None });
+    v.push(TpMcpServer { name: tp_s("off"), status: tp_s("disabled"), error: None, integration_id: None });
+    v.push(TpMcpServer { name: tp_s("authy"), status: tp_s("needs_auth"), error: Some(tp_s("token expired")), integration_id: None });
+    v.push(TpMcpServer { name: tp_s("authy2"), status: tp_s("needs_auth"), error: None, integration_id: None });
+    v.push(TpMcpServer { name: tp_s("pend"), status: tp_s("pending"), error: None, integration_id: None });
+    v.push(TpMcpServer { name: tp_s("a-very-long-server-name-that-wraps"), status: tp_s("failed"), error: None, integration_id: None });
+    return v;
+}
+
+fn h_entries() -> Vec<TpDebugEntry> {
+    let v: Vec<TpDebugEntry> = Vec::new();
+    v.push(TpDebugEntry { label: tp_s("Version"), value: tp_s("2.5.1") });
+    v.push(TpDebugEntry { label: tp_s("Session"), value: tp_s("ses_0123456789abcdef") });
+    v.push(TpDebugEntry { label: tp_s("A very long label here"), value: tp_s("some value that is also quite long and wraps") });
+    v.push(TpDebugEntry { label: tp_s("OS"), value: tp_s("") });
+    return v;
+}
+
+fn h_highlights() -> Vec<TpHighlight> {
+    let v: Vec<TpHighlight> = Vec::new();
+    v.push(TpHighlight { highlight_title: tp_s("Faster startup"), body: tp_s("Run `opencode --fast` to try it. The `serve` command also benefits.") });
+    v.push(TpHighlight { highlight_title: tp_s("New themes"), body: tp_s("No backticks here at all.") });
+    v.push(TpHighlight { highlight_title: tp_s("`code` title"), body: tp_s("`a` and `b` and `c") });
+    return v;
+}
+
+fn h_shell1() -> TpShellView {
+    return TpShellView { command: tp_s("ls -la /some/dir"), output: Some(tp_cat(tp_cat(tp_s("file1"), tp_char(10)), tp_cat(tp_s("file2"), tp_cat(tp_char(10), tp_s("file3"))))), status: TpShellStatus::ShellExited(Some(0)), omitted: false, error: None };
+}
+
+fn h_err1() -> TpErrorDetails {
+    return TpErrorDetails { error_title: tp_s("Provider error"), source: Some(tp_s("/home/user/project/src/main.ml")), error: tp_cat(tp_cat(tp_s("Connection reset by peer"), tp_char(10)), tp_s("while streaming response")), context: Some(tp_s("ctx")), diagnostic_ref: Some(tp_s("diag-123")) };
+}
+
+fn h_case_panels(env: &TpEnv, theme: &TtTheme) {
+    h_case(tp_s("panels"));
+    h_dump_img(tp_help_image(env, theme, 80, 24, tp_s("ctrl+p"), true, None));
+    h_dump_img(tp_help_image(env, theme, 80, 24, tp_s("ctrl+p"), false, None));
+    h_dump_img(tp_help_image(env, theme, 40, 20, tp_s("cmd+shift+p"), true, None));
+    let no_servers: Vec<TpMcpServer> = Vec::new();
+    h_dump_img(tp_status_image(env, theme, 80, 24, no_servers, None));
+    h_dump_img(tp_status_image(env, theme, 80, 24, h_servers(), None));
+    h_dump_img(tp_status_image(env, theme, 50, 24, h_servers(), None));
+    h_dump_img(tp_debug_image(env, theme, 100, 30, false, h_entries(), None));
+    h_dump_img(tp_debug_image(env, theme, 100, 30, true, h_entries(), None));
+    let no_entries: Vec<TpDebugEntry> = Vec::new();
+    h_dump_img(tp_debug_image(env, theme, 100, 30, false, no_entries, None));
+    h_dump_img(tp_usage_image(env, theme, 80, 24, h_no_strs(), None));
+    let ulines: Vec<Str> = Vec::new();
+    ulines.push(tp_s("OpenCode Go"));
+    ulines.push(tp_s("5h limit: 42% used"));
+    ulines.push(tp_s("Resets in 2h"));
+    ulines.push(tp_s("Workspace: acme"));
+    ulines.push(tp_s("Console limits"));
+    ulines.push(tp_s("Console limits reset tomorrow"));
+    ulines.push(tp_s("Sign in to see more"));
+    ulines.push(tp_s("No limits apply to this model."));
+    ulines.push(tp_s("Loading…"));
+    ulines.push(tp_s("Weekly: 10% used"));
+    h_dump_img(tp_usage_image(env, theme, 80, 24, ulines, None));
+    h_dump_img(tp_usage_image(env, theme, 50, 24, h_strs1(tp_s("A long usage line that wraps across the dialog width nicely")), None));
+    h_case_panels_b(env, theme);
+}
+
+fn h_case_panels_b(env: &TpEnv, theme: &TtTheme) {
+    h_dump_img(tp_highlights_body_image(env, theme, 82, h_highlights()));
+    let no_hl: Vec<TpHighlight> = Vec::new();
+    h_dump_img(tp_highlights_body_image(env, theme, 82, no_hl));
+    h_dump_img(tp_highlights_image(env, theme, 80, 24, 0, tp_s("2.5.1"), h_highlights(), true, None));
+    h_dump_img(tp_highlights_image(env, theme, 80, 16, 3, tp_s("2.5.1"), h_highlights(), true, None));
+    h_dump_img(tp_highlights_image(env, theme, 80, 24, 0, tp_s("2.5.1"), h_highlights(), false, None));
+    let shell1: TpShellView = TpShellView { command: tp_s("ls -la /some/dir"), output: Some(tp_cat(tp_cat(tp_cat(tp_cat(tp_s("file1"), tp_char(10)), tp_s("file2")), tp_char(10)), tp_s("file3"))), status: TpShellStatus::ShellExited(Some(0)), omitted: false, error: None };
+    let shell2: TpShellView = TpShellView { command: tp_s("make test"), output: None, status: TpShellStatus::ShellRunning, omitted: true, error: Some(tp_s("killed by signal")) };
+    let shell3: TpShellView = TpShellView { command: tp_s("echo hi"), output: Some(tp_s("")), status: TpShellStatus::ShellExited(None), omitted: false, error: None };
+    let shell4: TpShellView = TpShellView { command: tp_s("sleep 100"), output: Some(tp_cat(tp_cat(tp_cat(tp_char(27), tp_s("[31mred")), tp_char(27)), tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_s("[0m plain"), tp_char(13)), tp_char(10)), tp_s("next")), tp_char(13)), tp_s("last")))), status: TpShellStatus::ShellTimeout, omitted: false, error: None };
+    h_dump_img(tp_shell_image(env, theme, 120, 30, 0, None, h_shell1(), true, None));
+    h_dump_img(tp_shell_image(env, theme, 120, 30, 0, Some(TpShellCopy::ShellCopyCommand), h_shell1(), true, None));
+    h_dump_img(tp_shell_image(env, theme, 120, 30, 0, Some(TpShellCopy::ShellCopyOutput), shell2, true, None));
+    h_dump_img(tp_shell_image(env, theme, 120, 30, 0, None, shell3, true, None));
+    h_dump_img(tp_shell_image(env, theme, 120, 30, 0, None, shell4, true, None));
+    h_dump_img(tp_shell_image(env, theme, 50, 20, 0, None, h_shell1(), true, None));
+    h_dump_img(tp_shell_image(env, theme, 120, 30, 0, None, h_shell1(), false, None));
+    let shell5: TpShellView = TpShellView { command: tp_s("ls -la /some/dir"), output: Some(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_s("l1"), tp_char(10)), tp_s("l2")), tp_char(10)), tp_s("l3")), tp_char(10)), tp_s("l4")), tp_char(10)), tp_s("l5")), tp_char(10)), tp_s("l6")), tp_char(10)), tp_s("l7")), tp_char(10)), tp_s("l8"))), status: TpShellStatus::ShellExited(Some(0)), omitted: false, error: None };
+    h_dump_img(tp_shell_image(env, theme, 120, 20, 2, None, shell5, true, None));
+    let err1: TpErrorDetails = TpErrorDetails { error_title: tp_s("Provider error"), source: Some(tp_s("/home/user/project/src/main.ml")), error: tp_cat(tp_cat(tp_s("Connection reset by peer"), tp_char(10)), tp_s("while streaming response")), context: Some(tp_s("ctx")), diagnostic_ref: Some(tp_s("diag-123")) };
+    let err2: TpErrorDetails = TpErrorDetails { error_title: tp_s("Boom"), source: None, error: tp_s("single line failure"), context: None, diagnostic_ref: None };
+    h_dump_img(tp_error_image(env, theme, 80, 24, 0, false, h_err1(), true, None));
+    h_dump_img(tp_error_image(env, theme, 80, 24, 0, true, h_err1(), true, None));
+    h_dump_img(tp_error_image(env, theme, 80, 24, 0, false, err2, true, None));
+    h_dump_img(tp_error_image(env, theme, 80, 24, 0, false, h_err1(), false, None));
+    let err3: TpErrorDetails = TpErrorDetails { error_title: tp_s("Boom"), source: None, error: tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_s("a"), tp_char(10)), tp_s("b")), tp_char(10)), tp_s("c")), tp_char(10)), tp_s("d")), tp_char(10)), tp_s("e")), tp_char(10)), tp_s("f")), tp_char(10)), tp_s("g")), tp_char(10)), tp_s("h")), tp_char(10)), tp_s("i")), tp_char(10)), tp_s("j")), tp_char(10)), tp_s("k")), tp_char(10)), tp_s("l")), tp_char(10)), tp_s("m")), tp_char(10)), tp_s("n")), tp_char(10)), tp_s("o")), tp_char(10)), tp_s("p")), tp_char(10)), tp_s("q")), tp_char(10)), tp_s("r")), tp_char(10)), tp_s("s")), tp_char(10)), tp_s("t")), tp_char(10)), tp_s("u")), tp_char(10)), tp_s("v")), tp_char(10)), tp_s("w")), context: None, diagnostic_ref: None };
+    h_dump_img(tp_error_image(env, theme, 80, 20, 2, false, err3, true, None));
+}
+
+// ---------- cases: go ----------
+
+fn h_mix_line(ts: Str, t: f64) {
+    let out: Str = tp_s("mix ");
+    out = tp_cat(out, h_esc(ts));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, h_col_s(tp_go_mix(tt_rgb(10, 20, 30), tt_rgb(200, 210, 220), t)));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, h_col_s(tp_go_mix(tt_rgb(255, 0, 128), tt_rgb(0, 255, 64), t)));
+    h_line(out);
+}
+
+fn h_ease_line(ts: Str, t: f64) {
+    h_line(tp_cat(tp_cat(tp_cat(tp_s("ease "), h_esc(ts)), tp_s(" -> ")), h_u64_s(tp_fz_bits(tp_go_ease(t)))));
+}
+
+fn h_pulse_line(theme: &TtTheme, ts: Str, t: f64, x: i64, y: i64) {
+    let out: Str = tp_s("pulse ");
+    out = tp_cat(out, h_esc(ts));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(x));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(y));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, h_col_s(tp_go_art_pulse(theme, 20, 9, t, x, y)));
+    h_line(out);
+}
+
+fn h_tint_line(theme: &TtTheme, ts: Str, t: f64, lx: i64, ly: i64, half: i64) {
+    let tint: TpLogoTint = tp_go_logo_tint(theme, t, lx, ly, half);
+    let out: Str = tp_s("tint ");
+    out = tp_cat(out, h_esc(ts));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(lx));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(ly));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(half));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, h_col_s(tint.color));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, h_u64_s(tint.peak_bits));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, h_col_s(tint.logo_base));
+    h_line(out);
+}
+
+fn h_case_go(env: &TpEnv, theme: &TtTheme, theme_light: &TtTheme) {
+    h_case(tp_s("go"));
+    h_mix_line(tp_s("-0.5"), 0.0 - 0.5);
+    h_mix_line(tp_s("0"), 0.0);
+    h_mix_line(tp_s("0.25"), 0.25);
+    h_mix_line(tp_s("0.5"), 0.5);
+    h_mix_line(tp_s("0.75"), 0.75);
+    h_mix_line(tp_s("1"), 1.0);
+    h_mix_line(tp_s("2"), 2.0);
+    h_ease_line(tp_s("0"), 0.0);
+    h_ease_line(tp_s("0.1"), 0.1);
+    h_ease_line(tp_s("0.25"), 0.25);
+    h_ease_line(tp_s("0.5"), 0.5);
+    h_ease_line(tp_s("0.75"), 0.75);
+    h_ease_line(tp_s("0.9"), 0.9);
+    h_ease_line(tp_s("1"), 1.0);
+    h_pulse_line(theme, tp_s("0"), 0.0, 0, 0);
+    h_pulse_line(theme, tp_s("0"), 0.0, 10, 4);
+    h_pulse_line(theme, tp_s("0"), 0.0, 19, 8);
+    h_pulse_line(theme, tp_s("0"), 0.0, 5, 2);
+    h_pulse_line(theme, tp_s("0"), 0.0, 15, 7);
+    h_pulse_line(theme, tp_s("0"), 0.0, 10, 0);
+    h_pulse_line(theme, tp_s("1150"), 1150.0, 0, 0);
+    h_pulse_line(theme, tp_s("1150"), 1150.0, 10, 4);
+    h_pulse_line(theme, tp_s("1150"), 1150.0, 19, 8);
+    h_pulse_line(theme, tp_s("1150"), 1150.0, 5, 2);
+    h_pulse_line(theme, tp_s("1150"), 1150.0, 15, 7);
+    h_pulse_line(theme, tp_s("1150"), 1150.0, 10, 0);
+    h_pulse_line(theme, tp_s("2300"), 2300.0, 0, 0);
+    h_pulse_line(theme, tp_s("2300"), 2300.0, 10, 4);
+    h_pulse_line(theme, tp_s("2300"), 2300.0, 19, 8);
+    h_pulse_line(theme, tp_s("2300"), 2300.0, 5, 2);
+    h_pulse_line(theme, tp_s("2300"), 2300.0, 15, 7);
+    h_pulse_line(theme, tp_s("2300"), 2300.0, 10, 0);
+    h_pulse_line(theme, tp_s("4600"), 4600.0, 0, 0);
+    h_pulse_line(theme, tp_s("4600"), 4600.0, 10, 4);
+    h_pulse_line(theme, tp_s("4600"), 4600.0, 19, 8);
+    h_pulse_line(theme, tp_s("4600"), 4600.0, 5, 2);
+    h_pulse_line(theme, tp_s("4600"), 4600.0, 15, 7);
+    h_pulse_line(theme, tp_s("4600"), 4600.0, 10, 0);
+    h_pulse_line(theme, tp_s("9200"), 9200.0, 0, 0);
+    h_pulse_line(theme, tp_s("9200"), 9200.0, 10, 4);
+    h_pulse_line(theme, tp_s("9200"), 9200.0, 19, 8);
+    h_pulse_line(theme, tp_s("9200"), 9200.0, 5, 2);
+    h_pulse_line(theme, tp_s("9200"), 9200.0, 15, 7);
+    h_pulse_line(theme, tp_s("9200"), 9200.0, 10, 0);
+    h_tint_line(theme, tp_s("0"), 0.0, 0, 0, 0);
+    h_tint_line(theme, tp_s("0"), 0.0, 4, 1, 1);
+    h_tint_line(theme, tp_s("0"), 0.0, 8, 3, 1);
+    h_tint_line(theme, tp_s("0"), 0.0, 2, 2, 0);
+    h_tint_line(theme, tp_s("2300"), 2300.0, 0, 0, 0);
+    h_tint_line(theme, tp_s("2300"), 2300.0, 4, 1, 1);
+    h_tint_line(theme, tp_s("2300"), 2300.0, 8, 3, 1);
+    h_tint_line(theme, tp_s("2300"), 2300.0, 2, 2, 0);
+    h_tint_line(theme, tp_s("4600"), 4600.0, 0, 0, 0);
+    h_tint_line(theme, tp_s("4600"), 4600.0, 4, 1, 1);
+    h_tint_line(theme, tp_s("4600"), 4600.0, 8, 3, 1);
+    h_tint_line(theme, tp_s("4600"), 4600.0, 2, 2, 0);
+    h_case_go_b(env, theme, theme_light);
+}
+
+fn h_case_go_b(env: &TpEnv, theme: &TtTheme, theme_light: &TtTheme) {
+    h_dump_img(tp_go_art_row(env, theme, 20, 9, 2300.0, 5, 1, None, None, 1));
+    h_dump_img(tp_go_art_row(env, theme, 20, 9, 2300.0, 5, 1, None, None, 2));
+    h_dump_img(tp_go_art_row(env, theme, 20, 9, 0.0, 5, 1, Some(tp_s("https://opencode.ai/go")), Some(theme.background_action_primary.focused), 6));
+    h_dump_img(tp_go_art_row(env, theme, 20, 9, 0.0, 0, 0, None, None, 0));
+    h_dump_img(tp_go_upsell_image(env, theme, 80, 24, tp_s("subscribe"), None, 2300.0, true, None));
+    h_dump_img(tp_go_upsell_image(env, theme, 80, 24, tp_s("dismiss"), None, 0.0, false, None));
+    h_dump_img(tp_go_upsell_image(env, theme, 80, 24, tp_s("don't show again"), Some(tp_s("3:00 PM")), 4600.0, true, None));
+    h_dump_img(tp_go_upsell_image(env, theme, 40, 24, tp_s("subscribe"), None, 2300.0, true, None));
+    h_dump_img(tp_go_upsell_image(env, theme, 80, 18, tp_s("subscribe"), None, 2300.0, true, None));
+    h_dump_img(tp_go_upsell_image(env, theme, 80, 30, tp_s("subscribe"), None, 9200.0, true, None));
+    h_dump_img(tp_go_upsell_image(env, theme_light, 80, 24, tp_s("subscribe"), None, 1150.0, true, None));
+    h_dump_img(tp_go_upsell_connect_image(env, theme, 80, 24, None, tp_s("Connect an integration"), true, None));
+    h_dump_img(tp_go_upsell_connect_image(env, theme, 80, 24, Some(TpGoAttempt { go_url: tp_s("https://auth.example/authorize?x=1"), go_instructions: Some(tp_s("Enter code ABCD-1234 on the page")) }), tp_s("Connect an integration"), true, None));
+    h_dump_img(tp_go_upsell_connect_image(env, theme, 80, 24, Some(TpGoAttempt { go_url: tp_s("https://auth.example/authorize?x=1"), go_instructions: Some(tp_s("Open the link to continue")) }), tp_s("Connect an integration"), true, None));
+    h_dump_img(tp_go_upsell_connect_image(env, theme, 80, 24, Some(TpGoAttempt { go_url: tp_s("https://auth.example/authorize?x=1"), go_instructions: Some(tp_s("Enter code ABCD-1234 on the page")) }), tp_s("Connect an integration"), false, None));
+    h_dump_img(tp_go_upsell_connect_image(env, theme, 80, 24, Some(TpGoAttempt { go_url: tp_s("https://auth.example/authorize?x=1"), go_instructions: None }), tp_s("Custom title"), true, None));
+}
+
+// ---------- cases: workspace / btw-goal / execute / alert-export-panel ----------
+
+fn h_ch(file: Str, status: Str, add: i64, del: i64) -> TpWorkspaceChange {
+    return TpWorkspaceChange { change_file: file, change_status: status, change_additions: add, change_deletions: del };
+}
+
+fn h_changes() -> Vec<TpWorkspaceChange> {
+    let v: Vec<TpWorkspaceChange> = Vec::new();
+    v.push(h_ch(tp_s("src/main.ml"), tp_s("modified"), 12, 3));
+    v.push(h_ch(tp_s("src/new.ml"), tp_s("added"), 40, 0));
+    v.push(h_ch(tp_s("src/old.ml"), tp_s("deleted"), 0, 25));
+    v.push(h_ch(tp_s("README.md"), tp_s("modified"), 0, 0));
+    v.push(h_ch(tp_s("a/very/long/path/to/some/deep/file/name.ml"), tp_s("modified"), 1, 1));
+    return v;
+}
+
+fn h_case_workspace(env: &TpEnv, theme: &TtTheme) {
+    h_case(tp_s("workspace"));
+    let no_changes: Vec<TpWorkspaceChange> = Vec::new();
+    let confirm: TpHint = h_hint(tp_s("confirm"), tp_s("enter"));
+    h_dump_img(tp_workspace_file_changes_image(env, theme, 80, 24, None, None, confirm, tp_s("yes"), 0, h_changes(), true, None));
+    h_dump_img(tp_workspace_file_changes_image(env, theme, 80, 24, None, None, confirm, tp_s("yes"), 0, no_changes, true, None));
+    h_dump_img(tp_workspace_file_changes_image(env, theme, 80, 24, None, None, confirm, tp_s("no"), 0, h_changes(), true, None));
+    h_dump_img(tp_workspace_file_changes_image(env, theme, 80, 24, None, None, confirm, tp_s("yes"), 0, h_changes(), false, None));
+    h_dump_img(tp_workspace_file_changes_image(env, theme, 80, 24, None, None, confirm, tp_s("no"), 0, h_changes(), false, None));
+    let changes2: Vec<TpWorkspaceChange> = Vec::new();
+    changes2.push(h_ch(tp_s("src/main.ml"), tp_s("modified"), 12, 3));
+    changes2.push(h_ch(tp_s("src/new.ml"), tp_s("added"), 40, 0));
+    changes2.push(h_ch(tp_s("src/old.ml"), tp_s("deleted"), 0, 25));
+    changes2.push(h_ch(tp_s("README.md"), tp_s("modified"), 0, 0));
+    changes2.push(h_ch(tp_s("a/very/long/path/to/some/deep/file/name.ml"), tp_s("modified"), 1, 1));
+    changes2.push(h_ch(tp_s("x.ml"), tp_s("modified"), 1, 0));
+    changes2.push(h_ch(tp_s("y.ml"), tp_s("modified"), 2, 0));
+    changes2.push(h_ch(tp_s("z.ml"), tp_s("modified"), 3, 0));
+    changes2.push(h_ch(tp_s("w.ml"), tp_s("modified"), 4, 0));
+    changes2.push(h_ch(tp_s("v.ml"), tp_s("modified"), 5, 0));
+    h_dump_img(tp_workspace_file_changes_image(env, theme, 80, 24, Some(tp_s("Move changes?")), Some(tp_s("Custom message here.")), h_hint(tp_s("move"), tp_s("m")), tp_s("yes"), 2, changes2, true, None));
+}
+
+fn h_case_btw_goal(env: &TpEnv, theme: &TtTheme) {
+    h_case(tp_s("btw-goal"));
+    h_dump_img(tp_btw_image(env, theme, 100, 30, 0, false, tp_s("what is this?"), tp_cat(tp_cat(tp_cat(tp_s("It is a test."), tp_char(10)), tp_char(10)), tp_s("Second paragraph here.")), true, None));
+    h_dump_img(tp_btw_image(env, theme, 100, 30, 0, true, tp_s("q"), tp_s("short"), true, None));
+    h_dump_img(tp_btw_image(env, theme, 100, 30, 0, false, tp_cat(tp_cat(tp_s("multi"), tp_char(10)), tp_s("line question")), tp_s("answer"), false, None));
+    h_dump_img(tp_btw_image(env, theme, 100, 16, 2, false, tp_s("q"), tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_s("l1"), tp_char(10)), tp_s("l2")), tp_char(10)), tp_s("l3")), tp_char(10)), tp_s("l4")), tp_char(10)), tp_s("l5")), tp_char(10)), tp_s("l6")), tp_char(10)), tp_s("l7")), tp_char(10)), tp_s("l8")), tp_char(10)), tp_s("l9")), tp_char(10)), tp_s("l10")), true, None));
+    let goal1: TpGoalView = TpGoalView { goal_objective: tp_s("Ship the refactor"), goal_status: TpGoalStatus::GoalActive, goal_reason: None };
+    let goal2: TpGoalView = TpGoalView { goal_objective: tp_s("Ship the refactor"), goal_status: TpGoalStatus::GoalPaused, goal_reason: Some(tp_s("waiting on review from the team")) };
+    let goal3: TpGoalView = TpGoalView { goal_objective: tp_s("Done thing"), goal_status: TpGoalStatus::GoalComplete, goal_reason: Some(tp_s("all tests pass")) };
+    h_dump_img(tp_goal_image(env, theme, 80, 24, 0, goal1, true, None));
+    h_dump_img(tp_goal_image(env, theme, 80, 24, 0, goal2, true, None));
+    h_dump_img(tp_goal_image(env, theme, 80, 24, 0, goal3, true, None));
+    h_dump_img(tp_goal_image(env, theme, 80, 24, 0, goal2, false, None));
+    h_dump_img(tp_goal_image(env, theme, 80, 14, 1, goal2, true, None));
+}
+
+fn h_exec4() -> TpExecuteView {
+    let code: Str = tp_s("l1");
+    let i: i64 = 2;
+    while i <= 11 {
+        code = tp_cat(code, tp_char(10));
+        code = tp_cat(code, tp_cat(tp_s("l"), tp_i64_s(i)));
+        i = i + 1;
+    }
+    code = tp_cat(code, tp_char(10));
+    code = tp_cat(code, tp_s("l12 a very long line that wraps around the gutter nicely yes"));
+    return TpExecuteView { execute_code: Some(code), execute_output: Some(tp_s("")), execute_status: tp_s("completed"), execute_failed: false, execute_completed: true };
+}
+
+fn h_exec1() -> TpExecuteView {
+    return TpExecuteView { execute_code: Some(tp_cat(tp_cat(tp_s("let x = 1"), tp_char(10)), tp_s("let y = 2"))), execute_output: Some(tp_s("done")), execute_status: tp_s("completed"), execute_failed: false, execute_completed: true };
+}
+
+fn h_case_execute(env: &TpEnv, theme: &TtTheme) {
+    h_case(tp_s("execute"));
+    let exec1: TpExecuteView = TpExecuteView { execute_code: Some(tp_cat(tp_cat(tp_s("let x = 1"), tp_char(10)), tp_s("let y = 2"))), execute_output: Some(tp_s("done")), execute_status: tp_s("completed"), execute_failed: false, execute_completed: true };
+    let exec2: TpExecuteView = TpExecuteView { execute_code: None, execute_output: None, execute_status: tp_s("running"), execute_failed: false, execute_completed: false };
+    let exec3: TpExecuteView = TpExecuteView { execute_code: Some(tp_s("raise Exit")), execute_output: Some(tp_s("Fatal error: exception Exit")), execute_status: tp_s("failed"), execute_failed: true, execute_completed: true };
+    let exec4: TpExecuteView = TpExecuteView { execute_code: Some(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_cat(tp_s("l1"), tp_char(10)), tp_s("l2")), tp_char(10)), tp_s("l3")), tp_char(10)), tp_s("l4")), tp_char(10)), tp_s("l5")), tp_char(10)), tp_s("l6")), tp_char(10)), tp_s("l7")), tp_char(10)), tp_s("l8")), tp_char(10)), tp_s("l9")), tp_char(10)), tp_s("l10")), tp_char(10)), tp_s("l11")), tp_char(10)), tp_s("l12 a very long line that wraps around the gutter nicely yes"))), execute_output: Some(tp_s("")), execute_status: tp_s("completed"), execute_failed: false, execute_completed: true };
+    h_dump_img(tp_execute_image(env, theme, 120, 30, 0, None, h_exec1(), true, None));
+    h_dump_img(tp_execute_image(env, theme, 120, 30, 0, Some(TpExecuteCopy::ExecuteCopyCode), h_exec1(), true, None));
+    h_dump_img(tp_execute_image(env, theme, 120, 30, 0, Some(TpExecuteCopy::ExecuteCopyOutput), h_exec1(), true, None));
+    h_dump_img(tp_execute_image(env, theme, 120, 30, 0, None, exec2, true, None));
+    h_dump_img(tp_execute_image(env, theme, 120, 30, 0, None, exec3, true, None));
+    h_dump_img(tp_execute_image(env, theme, 120, 30, 0, None, h_exec4(), true, None));
+    h_dump_img(tp_execute_image(env, theme, 120, 30, 0, None, h_exec1(), false, None));
+    h_dump_img(tp_execute_image(env, theme, 120, 16, 2, None, h_exec4(), true, None));
+}
+
+fn h_exp_md() -> TpExportOptions {
+    return TpExportOptions { export_format: TpExportFormat::ExportMarkdown, export_location: TpExportLocation::ExportProject, export_thinking: true, export_tools: false, export_sanitize: false, export_active: tp_s("markdown") };
+}
+
+fn h_case_alert_export_panel(env: &TpEnv, theme: &TtTheme) {
+    h_case(tp_s("alert-export-panel"));
+    h_dump_img(tp_alert_image(env, theme, 80, 24, tp_s("Heads up"), tp_s("Something happened."), true, None));
+    h_dump_img(tp_alert_image(env, theme, 80, 24, tp_s("Heads up"), tp_s("Something happened."), false, None));
+    let exp_json: TpExportOptions = TpExportOptions { export_format: TpExportFormat::ExportJson, export_location: TpExportLocation::ExportTemp, export_thinking: false, export_tools: true, export_sanitize: true, export_active: tp_s("sanitize") };
+    h_dump_img(tp_export_options_image(env, theme, 80, 24, h_exp_md(), true, None));
+    h_dump_img(tp_export_options_image(env, theme, 80, 24, exp_json, true, None));
+    h_dump_img(tp_export_options_image(env, theme, 80, 24, h_exp_md(), false, None));
+    let e1: TpExportOptions = TpExportOptions { export_format: TpExportFormat::ExportMarkdown, export_location: TpExportLocation::ExportProject, export_thinking: true, export_tools: false, export_sanitize: false, export_active: tp_s("thinking") };
+    h_dump_img(tp_export_options_image(env, theme, 80, 24, e1, false, None));
+    let e2: TpExportOptions = TpExportOptions { export_format: TpExportFormat::ExportMarkdown, export_location: TpExportLocation::ExportProject, export_thinking: true, export_tools: true, export_sanitize: false, export_active: tp_s("tools") };
+    h_dump_img(tp_export_options_image(env, theme, 80, 24, e2, false, None));
+    let e3: TpExportOptions = TpExportOptions { export_format: TpExportFormat::ExportJson, export_location: TpExportLocation::ExportTemp, export_thinking: false, export_tools: true, export_sanitize: true, export_active: tp_s("json") };
+    h_dump_img(tp_export_options_image(env, theme, 80, 24, e3, false, None));
+    let e4: TpExportOptions = TpExportOptions { export_format: TpExportFormat::ExportJson, export_location: TpExportLocation::ExportTemp, export_thinking: false, export_tools: true, export_sanitize: true, export_active: tp_s("copy") };
+    h_dump_img(tp_export_options_image(env, theme, 80, 24, e4, false, None));
+    h_dump_img(tp_export_result_image(env, theme, 80, 24, false, tp_s("/tmp/session-export.md"), true, None));
+    h_dump_img(tp_export_result_image(env, theme, 80, 24, true, tp_s("/tmp/session-export.md"), true, None));
+    h_dump_img(tp_export_result_image(env, theme, 80, 24, false, tp_s("/tmp/session-export.md"), false, None));
+    let panel1: TpPanel = TpPanel { title: tp_s("Info panel"), close_label: tp_s("esc"), lines: h_strs2(tp_s("first line"), tp_s("second line")), muted_lines: Vec::new(), footer_actions: h_hints1(tp_s("copy"), tp_s("c")), footer_secondary: 0, size: TpSize::Large, new_designs: true, color_enabled: true };
+    h_dump_img(tp_panel_image(env, theme, 100, 24, panel1, None));
+    let panel2: TpPanel = TpPanel { title: tp_s("Empty"), close_label: tp_s("esc"), lines: h_no_strs(), muted_lines: Vec::new(), footer_actions: h_no_hints(), footer_secondary: 0, size: TpSize::Medium, new_designs: true, color_enabled: true };
+    h_dump_img(tp_panel_image(env, theme, 100, 24, panel2, None));
+    let panel3: TpPanel = TpPanel { title: tp_s("Small"), close_label: tp_s("esc close"), lines: h_strs1(tp_s("only")), muted_lines: Vec::new(), footer_actions: h_no_hints(), footer_secondary: 0, size: TpSize::Medium, new_designs: true, color_enabled: true };
+    h_dump_img(tp_panel_image(env, theme, 100, 24, panel3, None));
+}
+
+fn h_hints1(t: Str, k: Str) -> Vec<TpHint> { let v: Vec<TpHint> = Vec::new(); v.push(h_hint(t, k)); return v; }
+
+// ---------- cases: select ----------
+
+fn h_sel_p0(i: i64) -> TpDlgItem {
+    if i == 0 {
+        let a: TpDlgItem = tp_dlg_item_new(tp_s("a"), tp_s("Alpha"));
+        a.category = Some(tp_s("Group one"));
+        a.description = Some(tp_s("first item"));
+        return a;
+    };
+    let b: TpDlgItem = tp_dlg_item_new(tp_s("b"), tp_s("Beta"));
+    b.category = Some(tp_s("Group one"));
+    b.footer = Some(tp_s("12"));
+    return b;
+}
+
+fn h_sel_p1(i: i64) -> TpDlgItem {
+    if i == 2 {
+        let c: TpDlgItem = tp_dlg_item_new(tp_s("c"), tp_s("Gamma"));
+        c.category = Some(tp_s("Group two"));
+        c.current = true;
+        c.description = Some(tp_s("the current one"));
+        c.footer = Some(tp_s("danger"));
+        c.footer_danger = true;
+        return c;
+    };
+    let d: TpDlgItem = tp_dlg_item_new(tp_s("d"), tp_s("Delta"));
+    d.category = Some(tp_s("Group two"));
+    d.footer = Some(tp_s("warn"));
+    d.footer_warning = true;
+    d.gutter = Some(tp_s("●"));
+    return d;
+}
+
+fn h_sel_p2(i: i64) -> TpDlgItem {
+    if i == 4 {
+        let e: TpDlgItem = tp_dlg_item_new(tp_s("e"), tp_s("Epsilon"));
+        e.disabled = true;
+        return e;
+    };
+    let f: TpDlgItem = tp_dlg_item_new(tp_s("f"), tp_s("Zeta"));
+    f.details.push(tp_s("detail line one"));
+    f.details.push(tp_s("detail line two"));
+    f.detail = Some(tp_s("zeta detail text"));
+    return f;
+}
+
+fn h_sel_p3(i: i64, theme: &TtTheme) -> TpDlgItem {
+    if i == 6 {
+        let g: TpDlgItem = tp_dlg_item_new(tp_s("g"), tp_s("Eta"));
+        g.row_bg = Some(theme.background_raised_high);
+        g.row_fg = Some(theme.text_feedback_warning.base);
+        return g;
+    };
+    let h: TpDlgItem = tp_dlg_item_new(tp_s("h"), tp_s("Theta"));
+    h.footer = Some(tp_s("only when selected"));
+    h.footer_selected_only = true;
+    return h;
+}
+
+fn h_sel_items_tail(v: Vec<TpDlgItem>, theme: &TtTheme) -> Vec<TpDlgItem> {
+    let i: i64 = 4;
+    while i < 8 {
+        if i < 6 { v.push(h_sel_p2(i)); };
+        if i >= 6 { v.push(h_sel_p3(i, theme)); };
+        i = i + 1;
+    }
+    return v;
+}
+
+fn h_sel_items(theme: &TtTheme) -> Vec<TpDlgItem> {
+    let v: Vec<TpDlgItem> = Vec::new();
+    let i: i64 = 0;
+    while i < 4 {
+        if i < 2 { v.push(h_sel_p0(i)); };
+        if i >= 2 { v.push(h_sel_p1(i)); };
+        i = i + 1;
+    }
+    return h_sel_items_tail(v, theme);
+}
+
+fn h_cmd_p0(i: i64) -> TpDlgItem {
+    if i == 0 {
+        let a: TpDlgItem = tp_dlg_item_new(tp_s("new"), tp_s("New session"));
+        a.suggested = true;
+        return a;
+    };
+    let b: TpDlgItem = tp_dlg_item_new(tp_s("open"), tp_s("Open file"));
+    b.suggested = true;
+    return b;
+}
+
+fn h_cmd_p1(i: i64) -> TpDlgItem {
+    if i == 2 { return tp_dlg_item_new(tp_s("quit"), tp_s("Quit")); };
+    return tp_dlg_item_new(tp_s("help"), tp_s("Help"));
+}
+
+fn h_cmd_items() -> Vec<TpDlgItem> {
+    let v: Vec<TpDlgItem> = Vec::new();
+    let i: i64 = 0;
+    while i < 4 {
+        if i < 2 { v.push(h_cmd_p0(i)); };
+        if i >= 2 { v.push(h_cmd_p1(i)); };
+        i = i + 1;
+    }
+    return v;
+}
+
+fn h_model_p0(i: i64) -> TpDlgItem {
+    if i == 0 {
+        let a: TpDlgItem = tp_dlg_item_new(tp_s("m1"), tp_s("Model One"));
+        a.category = Some(tp_s("Favorites"));
+        return a;
+    };
+    let b: TpDlgItem = tp_dlg_item_new(tp_s("m2"), tp_s("Model Two"));
+    b.category = Some(tp_s("Provider A"));
+    b.current = true;
+    return b;
+}
+
+fn h_model_p1(i: i64) -> TpDlgItem {
+    if i == 2 {
+        let c: TpDlgItem = tp_dlg_item_new(tp_s("m3"), tp_s("Model Three"));
+        c.category = Some(tp_s("Provider A"));
+        return c;
+    };
+    let d: TpDlgItem = tp_dlg_item_new(tp_s("m4"), tp_s("Model Four"));
+    d.category = Some(tp_s("Provider B"));
+    return d;
+}
+
+fn h_model_items() -> Vec<TpDlgItem> {
+    let v: Vec<TpDlgItem> = Vec::new();
+    let i: i64 = 0;
+    while i < 4 {
+        if i < 2 { v.push(h_model_p0(i)); };
+        if i >= 2 { v.push(h_model_p1(i)); };
+        i = i + 1;
+    }
+    return v;
+}
+
+fn h_case_select(env: &TpEnv, theme: &TtTheme, theme_light: &TtTheme) {
+    h_case(tp_s("select"));
+    let sel_state: TpDlgState = tp_dlg_create(TpDlgKind::Commands, tp_s("Pick one"), tp_s("Search"), h_sel_items(theme), tp_dlg_create_opts(theme));
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_clone_state(sel_state), None, true, None));
+    let s2: TpDlgState = tp_dlg_clone_state(sel_state);
+    s2.selected = 2;
+    h_dump_img(tp_select_image(env, theme, 80, 24, s2, None, true, None));
+    let s3: TpDlgState = tp_dlg_clone_state(sel_state);
+    s3.selected = 5;
+    h_dump_img(tp_select_image(env, theme, 80, 24, s3, None, true, None));
+    let s4: TpDlgState = tp_dlg_clone_state(sel_state);
+    s4.filter = tp_s("ta");
+    h_dump_img(tp_select_image(env, theme, 80, 24, s4, None, true, None));
+    let s5: TpDlgState = tp_dlg_clone_state(sel_state);
+    s5.filter = tp_s("zzz");
+    h_dump_img(tp_select_image(env, theme, 80, 24, s5, None, true, None));
+    let s6: TpDlgState = tp_dlg_clone_state(sel_state);
+    s6.filter = tp_s("alp");
+    h_dump_img(tp_select_image(env, theme, 80, 24, s6, None, true, None));
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_clone_state(sel_state), None, false, None));
+    h_dump_img(tp_select_image(env, theme_light, 80, 24, tp_dlg_clone_state(sel_state), None, true, None));
+    let empty_items: Vec<TpDlgItem> = Vec::new();
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_create(TpDlgKind::Commands, tp_s("Empty"), tp_s("Search"), empty_items, tp_dlg_create_opts(theme)), None, true, None));
+    let eo: TpDlgCreateOpts = tp_dlg_create_opts(theme);
+    eo.empty_view = Some(tp_s("Nothing here"));
+    eo.empty_error = true;
+    let empty_items2: Vec<TpDlgItem> = Vec::new();
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_create(TpDlgKind::Commands, tp_s("Empty"), tp_s("Search"), empty_items2, eo), None, true, None));
+    h_case_select_b(env, theme, theme_light);
+}
+
+fn h_case_select_b(env: &TpEnv, theme: &TtTheme, theme_light: &TtTheme) {
+    let sel_state: TpDlgState = tp_dlg_create(TpDlgKind::Commands, tp_s("Pick one"), tp_s("Search"), h_sel_items(theme), tp_dlg_create_opts(theme));
+    let cmd_state: TpDlgState = tp_dlg_create(TpDlgKind::Commands, tp_s("Commands"), tp_s("Type a command"), h_cmd_items(), tp_dlg_create_opts(theme));
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_clone_state(cmd_state), None, true, None));
+    let cs2: TpDlgState = tp_dlg_clone_state(cmd_state);
+    cs2.filter = tp_s("op");
+    h_dump_img(tp_select_image(env, theme, 80, 24, cs2, None, true, None));
+    let model_state: TpDlgState = tp_dlg_create(TpDlgKind::Model, tp_s("Models"), tp_s("Search models"), h_model_items(), tp_dlg_create_opts(theme));
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_clone_state(model_state), None, true, None));
+    let ms2: TpDlgState = tp_dlg_clone_state(model_state);
+    ms2.filter = tp_s("three");
+    h_dump_img(tp_select_image(env, theme, 80, 24, ms2, None, true, None));
+    let fo: TpDlgCreateOpts = tp_dlg_create_opts(theme);
+    fo.flat = true;
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_create(TpDlgKind::Model, tp_s("Models"), tp_s("Search models"), h_model_items(), fo), None, true, None));
+    let sko: TpDlgCreateOpts = tp_dlg_create_opts(theme);
+    sko.skip_filter = true;
+    let sk_state: TpDlgState = tp_dlg_create(TpDlgKind::Sessions, tp_s("Sessions"), tp_s("Search"), h_sel_items(theme), sko);
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_clone_state(sk_state), None, true, None));
+    let sk2: TpDlgState = tp_dlg_clone_state(sk_state);
+    sk2.filter = tp_s("ta");
+    h_dump_img(tp_select_image(env, theme, 80, 24, sk2, None, true, None));
+    let bo: TpDlgCreateOpts = tp_dlg_create_opts(theme);
+    bo.buttons = h_strs2(tp_s("Yes"), tp_s("No"));
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_create(TpDlgKind::Commands, tp_s("Pick"), tp_s("Search"), h_sel_items(theme), bo), None, true, None));
+    let fto: TpDlgCreateOpts = tp_dlg_create_opts(theme);
+    fto.footer_text = Some(tp_s("a muted footer line"));
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_create(TpDlgKind::Commands, tp_s("Pick"), tp_s("Search"), h_sel_items(theme), fto), None, true, None));
+    let ao: TpDlgCreateOpts = tp_dlg_create_opts(theme);
+    ao.footer_actions.push(h_hint(tp_s("select"), tp_s("↑/↓")));
+    ao.footer_actions.push(h_hint(tp_s("confirm"), tp_s("enter")));
+    ao.footer_actions.push(h_hint(tp_s("cancel"), tp_s("esc")));
+    ao.footer_secondary = 1;
+    let act_state: TpDlgState = tp_dlg_create(TpDlgKind::Commands, tp_s("Pick"), tp_s("Search"), h_sel_items(theme), ao);
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_clone_state(act_state), None, true, None));
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_clone_state(act_state), Some(1), true, None));
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_clone_state(act_state), None, false, None));
+    h_dump_img(tp_select_image(env, theme, 36, 24, tp_dlg_clone_state(act_state), None, true, None));
+    let sito: TpDlgCreateOpts = tp_dlg_create_opts(theme);
+    sito.search_in_title = true;
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_create(TpDlgKind::Commands, tp_s("Pick"), tp_s("Search in title"), h_sel_items(theme), sito), None, true, None));
+    let rfo: TpDlgCreateOpts = tp_dlg_create_opts(theme);
+    rfo.render_filter = false;
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_create(TpDlgKind::Commands, tp_s("Pick"), tp_s("Search"), h_sel_items(theme), rfo), None, true, None));
+    let deo: TpDlgCreateOpts = tp_dlg_create_opts(theme);
+    deo.description = Some(tp_s("Choose wisely"));
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_create(TpDlgKind::Commands, tp_s("Pick"), tp_s("Search"), h_sel_items(theme), deo), None, true, None));
+    let hlo: TpDlgCreateOpts = tp_dlg_create_opts(theme);
+    hlo.hide_list = true;
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_create(TpDlgKind::Commands, tp_s("Pick"), tp_s("Search"), h_sel_items(theme), hlo), None, true, None));
+    let many_items: Vec<TpDlgItem> = Vec::new();
+    let mi_i: i64 = 0;
+    while mi_i < 20 {
+        many_items.push(tp_dlg_item_new(tp_cat(tp_s("v"), tp_i64_s(mi_i)), tp_cat(tp_s("Item "), tp_i64_s(mi_i))));
+        mi_i = mi_i + 1;
+    }
+    let many_state: TpDlgState = tp_dlg_create(TpDlgKind::Commands, tp_s("Many"), tp_s("Search"), many_items, tp_dlg_create_opts(theme));
+    h_dump_img(tp_select_image(env, theme, 80, 20, tp_dlg_clone_state(many_state), None, true, None));
+    let mn2: TpDlgState = tp_dlg_clone_state(many_state);
+    mn2.selected = 19;
+    mn2.navigated = true;
+    h_dump_img(tp_select_image(env, theme, 80, 20, mn2, None, true, None));
+    let mn3: TpDlgState = tp_dlg_clone_state(many_state);
+    mn3.selected = 10;
+    mn3.navigated = true;
+    mn3.scroll_reveal = true;
+    h_dump_img(tp_select_image(env, theme, 80, 20, mn3, None, true, None));
+    let mn4: TpDlgState = tp_dlg_clone_state(many_state);
+    mn4.scroll_offset = 5;
+    mn4.scroll_reveal = false;
+    h_dump_img(tp_select_image(env, theme, 80, 20, mn4, None, true, None));
+    let fito: TpDlgCreateOpts = tp_dlg_create_opts(theme);
+    fito.fit = true;
+    h_dump_img(tp_select_image(env, theme, 80, 12, tp_dlg_create(TpDlgKind::Commands, tp_s("Fit"), tp_s("Search"), h_sel_items(theme), fito), None, true, None));
+    h_dump_img(tp_select_image(env, theme, 80, 24, tp_dlg_clone_state(sel_state), None, true, Some(h_base_img(80, 24, theme))));
+    let s7: TpDlgState = tp_dlg_clone_state(sel_state);
+    s7.filter = tp_s("a");
+    s7.selected = 1;
+    h_dump_img(tp_select_image(env, theme, 80, 24, s7, None, true, None));
+}
+
+// ---------- cases: prompt ----------
+
+fn h_layout_line(w: i64, h: i64, busy: bool) {
+    let l: TpPromptLayout = tp_prompt_layout(w, h, busy);
+    let out: Str = tp_s("layout ");
+    out = tp_cat(out, tp_i64_s(w));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(h));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, h_bool(busy));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, tp_i64_s(l.box_x));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(l.box_y));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(l.box_width));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(l.input_y));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(l.button_y));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(l.button_x));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(l.button_width));
+    h_line(out);
+}
+
+fn h_cursor_line(env: &TpEnv, w: i64, h: i64, v: Str, c: i64) {
+    let p: TpCursorPos = tp_prompt_cursor(env, w, h, v, c);
+    let out: Str = tp_s("cursor ");
+    out = tp_cat(out, tp_i64_s(w));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(h));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, h_esc(v));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(c));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, tp_i64_s(p.x));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(p.y));
+    h_line(out);
+}
+
+fn h_case_prompt(env: &TpEnv, theme: &TtTheme) {
+    h_case(tp_s("prompt"));
+    let bg: TtColor = theme.dialog_background_base;
+    h_layout_line(80, 24, false);
+    h_layout_line(80, 24, true);
+    h_layout_line(100, 30, false);
+    h_layout_line(40, 12, false);
+    h_cursor_line(env, 80, 24, tp_s(""), 0);
+    h_cursor_line(env, 80, 24, tp_s("hello"), 5);
+    h_cursor_line(env, 80, 24, tp_s("hello"), 2);
+    h_cursor_line(env, 80, 24, tp_s("hello"), 99);
+    h_cursor_line(env, 80, 24, tp_s("hello"), 0 - 1);
+    h_cursor_line(env, 80, 24, tp_s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 70);
+    h_cursor_line(env, 80, 24, tp_s("中中中"), 3);
+    h_cursor_line(env, 80, 24, tp_s("中中中"), 9);
+    h_dump_img(tp_prompt_image(env, theme, 80, 24, true, None, h_no_hints(), false, TpSize::Medium, false, tp_s("Working…"), tp_s("Name"), tp_s("Enter name"), tp_s(""), 0, None));
+    h_dump_img(tp_prompt_image(env, theme, 80, 24, true, None, h_no_hints(), false, TpSize::Medium, false, tp_s("Working…"), tp_s("Name"), tp_s("Enter name"), tp_s("abc"), 2, None));
+    h_dump_img(tp_prompt_image(env, theme, 80, 24, true, None, h_no_hints(), false, TpSize::Medium, false, tp_s("Working…"), tp_s("Name"), tp_s("Enter name"), tp_s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 70, None));
+    h_dump_img(tp_prompt_image(env, theme, 80, 24, true, None, h_no_hints(), false, TpSize::Medium, true, tp_s("Working…"), tp_s("Working"), tp_s("..."), tp_s("cmd"), 3, None));
+    h_dump_img(tp_prompt_image(env, theme, 80, 24, true, None, h_no_hints(), false, TpSize::Medium, true, tp_s("Thinking hard…"), tp_s("Working"), tp_s("..."), tp_s(""), 0, None));
+    let desc_img: TpImg = tp_paragraph(env, Some(theme.text_muted), Some(bg), false, 54, tp_s("A description of the field."));
+    h_dump_img(tp_prompt_image(env, theme, 80, 24, true, Some(desc_img), h_no_hints(), false, TpSize::Medium, false, tp_s("Working…"), tp_s("Name"), tp_s("Enter name"), tp_s(""), 0, None));
+    h_dump_img(tp_prompt_image(env, theme, 80, 24, true, None, h_hints1(tp_s("copy link"), tp_s("tab")), false, TpSize::Medium, false, tp_s("Working…"), tp_s("Name"), tp_s("Enter name"), tp_s("x"), 1, None));
+    h_dump_img(tp_prompt_image(env, theme, 80, 24, false, None, h_no_hints(), false, TpSize::Medium, false, tp_s("Working…"), tp_s("Name"), tp_s("Enter name"), tp_s("x"), 1, None));
+    h_dump_img(tp_prompt_image(env, theme, 80, 24, false, None, h_no_hints(), false, TpSize::Medium, true, tp_s("Working…"), tp_s("Name"), tp_s("Enter name"), tp_s("x"), 1, None));
+    h_dump_img(tp_prompt_image(env, theme, 80, 24, true, None, h_no_hints(), true, TpSize::Medium, false, tp_s("Working…"), tp_s("Name"), tp_s("Enter name"), tp_s("x"), 1, None));
+    h_dump_img(tp_prompt_image(env, theme, 100, 30, true, None, h_no_hints(), false, TpSize::Large, false, tp_s("Working…"), tp_s("Name"), tp_s("Enter name"), tp_s("x"), 1, None));
+    h_dump_img(tp_prompt_image(env, theme, 80, 24, true, None, h_no_hints(), false, TpSize::Medium, false, tp_s("Working…"), tp_s("Name"), tp_s("Enter name"), tp_s("x"), 1, Some(h_base_img(80, 24, theme))));
+}
+
+// ---------- cases: connect ----------
+
+fn h_attempt_code() -> CnAttempt {
+    return CnAttempt { attempt_id: tp_s("a1"), url: tp_s("https://auth.example/authorize?x=1"), instructions: tp_s("Enter code ABCD-1234 on the page"), notice: Some(tp_s("Expires soon")), mode: CnAttemptMode::Code, paste: false, expires_ms: 0 };
+}
+
+fn h_attempt_plain() -> CnAttempt {
+    return CnAttempt { attempt_id: tp_s("a2"), url: tp_s("https://auth.example/authorize?x=1"), instructions: tp_s("Open the link to continue"), notice: None, mode: CnAttemptMode::Auto, paste: false, expires_ms: 0 };
+}
+
+fn h_probe_line(env: &TpEnv, theme: &TtTheme, x: i64, y: i64) {
+    let fa: Str = tp_s("NONE");
+    match tp_connect_oauth_footer_at(env, theme, 80, 24, h_attempt_code(), tp_s("Waiting for authorization…"), x, y) {
+        Some(i) => { fa = tp_i64_s(i); },
+        None => { }
+    }
+    let la: bool = tp_connect_oauth_link_at(env, theme, 80, 24, h_attempt_code(), tp_s("Waiting for authorization…"), x, y);
+    let out: Str = tp_s("footer_at ");
+    out = tp_cat(out, tp_i64_s(x));
+    out = tp_cat(out, tp_s(" "));
+    out = tp_cat(out, tp_i64_s(y));
+    out = tp_cat(out, tp_s(" -> "));
+    out = tp_cat(out, fa);
+    out = tp_cat(out, tp_s(" link "));
+    out = tp_cat(out, h_bool(la));
+    h_line(out);
+}
+
+fn h_choice_rows() -> Vec<TpChoiceRow> {
+    let v: Vec<TpChoiceRow> = Vec::new();
+    v.push(TpChoiceRow { label: tp_s("Option A"), description: Some(tp_s("the first choice")) });
+    v.push(TpChoiceRow { label: tp_s("Option B"), description: None });
+    v.push(TpChoiceRow { label: tp_s("Option C"), description: Some(tp_s("third")) });
+    return v;
+}
+
+fn h_case_connect(env: &TpEnv, theme: &TtTheme, sel_state: TpDlgState) {
+    h_case(tp_s("connect"));
+    h_dump_img(tp_connect_link_rows_image(env, theme, 54, tp_s("https://auth.example/authorize?client_id=abc&scope=read+write&redirect_uri=https://app.example/cb")));
+    h_dump_img(tp_connect_link_rows_image(env, theme, 54, tp_s("https://short.example/x")));
+    h_dump_img(tp_connect_description_image(env, theme, 54, Some(tp_s("Do the thing")), Some(tp_s("Expires soon")), Some(tp_s("https://auth.example/x")), Some(tp_s("previous attempt failed")), Some(tp_s("extra note"))));
+    h_dump_img(tp_connect_description_image(env, theme, 54, None, None, None, None, None));
+    h_dump_img(tp_connect_description_image(env, theme, 54, None, None, None, Some(tp_s("only error")), None));
+    h_dump_img(tp_connect_oauth_body_image(env, theme, 54, Some(tp_s("https://auth.example/x")), Some(tp_s("Do the thing")), Some(tp_s("Expires soon")), tp_s("Waiting…")));
+    h_dump_img(tp_connect_oauth_body_image(env, theme, 54, None, None, None, tp_s("Waiting…")));
+    let geo: TpConnectGeometry = tp_connect_oauth_geometry(env, theme, 80, 24, h_attempt_code(), tp_s("Waiting for authorization…"));
+    let gout: Str = tp_s("geo ");
+    gout = tp_cat(gout, tp_i64_s(geo.box_x));
+    gout = tp_cat(gout, tp_s(" "));
+    gout = tp_cat(gout, tp_i64_s(geo.box_y));
+    gout = tp_cat(gout, tp_s(" "));
+    gout = tp_cat(gout, tp_i64_s(geo.box_width));
+    gout = tp_cat(gout, tp_s(" "));
+    gout = tp_cat(gout, tp_i64_s(geo.footer_x));
+    gout = tp_cat(gout, tp_s(" "));
+    gout = tp_cat(gout, tp_i64_s(geo.footer_y));
+    gout = tp_cat(gout, tp_s(" ["));
+    gout = tp_cat(gout, h_ints(geo.widths));
+    gout = tp_cat(gout, tp_s("] "));
+    gout = tp_cat(gout, tp_i64_s(geo.link_y));
+    gout = tp_cat(gout, tp_s(" "));
+    gout = tp_cat(gout, tp_i64_s(geo.link_rows));
+    h_line(gout);
+    h_probe_line(env, theme, geo.footer_x, geo.footer_y);
+    h_probe_line(env, theme, geo.footer_x + 2, geo.footer_y);
+    h_probe_line(env, theme, geo.footer_x + 20, geo.footer_y);
+    h_probe_line(env, theme, geo.footer_x, geo.footer_y + 1);
+    h_probe_line(env, theme, 0, 0);
+    h_probe_line(env, theme, geo.box_x + 3, geo.link_y);
+    h_probe_line(env, theme, geo.box_x + 3, geo.link_y + geo.link_rows - 1);
+    h_probe_line(env, theme, geo.box_x + 3, geo.link_y + geo.link_rows);
+    h_probe_line(env, theme, geo.box_x + geo.box_width - 3, geo.link_y);
+    h_dump_img(tp_connect_oauth_view(env, theme, 80, 24, tp_s("Connect"), Some(tp_s("https://auth.example/x")), Some(tp_s("Do the thing")), Some(tp_s("Expires soon")), tp_s("Waiting…"), tp_s("copy code"), true, true, None, true, None));
+    h_dump_img(tp_connect_oauth_view(env, theme, 80, 24, tp_s("Connect"), None, None, None, tp_s("Waiting…"), tp_s("copy link"), false, false, None, true, None));
+    h_dump_img(tp_connect_oauth_view(env, theme, 80, 24, tp_s("Connect"), None, None, None, tp_s("Waiting…"), tp_s("copy link"), true, false, None, true, None));
+    h_dump_img(tp_connect_oauth_view(env, theme, 80, 24, tp_s("Connect"), None, None, None, tp_s("Waiting…"), tp_s("copy link"), false, true, Some(0), true, None));
+    h_dump_img(tp_connect_oauth_view(env, theme, 80, 24, tp_s("Connect"), None, None, None, tp_s("Waiting…"), tp_s("copy link"), true, true, None, false, None));
+    h_case_connect_b(env, theme, sel_state);
+}
+
+fn h_case_connect_b(env: &TpEnv, theme: &TtTheme, sel_state: TpDlgState) {
+    h_dump_img(tp_connect_command_view(env, theme, 100, 30, tp_s("Run this"), tp_cat(tp_cat(tp_s("$ opencode auth login"), tp_char(10)), tp_s("waiting…")), tp_s("Run the command, then come back."), true, None));
+    h_dump_img(tp_connect_command_view(env, theme, 100, 30, tp_s("Run this"), tp_s(""), tp_s("msg"), true, None));
+    h_dump_img(tp_connect_command_view(env, theme, 100, 30, tp_s("Run this"), tp_cat(tp_cat(tp_s("  "), tp_char(10)), tp_s("  ")), tp_s("msg"), true, None));
+    h_dump_img(tp_connect_key_image(env, theme, 80, 24, tp_s("Enter API key"), None, tp_s("sk-123"), 6, true, None));
+    h_dump_img(tp_connect_key_image(env, theme, 80, 24, tp_s("Enter API key"), Some(tp_s("invalid key")), tp_s(""), 0, true, None));
+    h_dump_img(tp_connect_oauth_code_image(env, theme, 80, 24, tp_s("Enter code"), h_attempt_code(), None, tp_s("ABCD"), 4, true, None));
+    h_dump_img(tp_connect_oauth_code_image(env, theme, 80, 24, tp_s("Enter code"), h_attempt_code(), Some(tp_s("wrong code")), tp_s(""), 0, true, None));
+    h_dump_img(tp_connect_oauth_paste_image(env, theme, 80, 24, tp_s("Paste redirect"), h_attempt_plain(), None, tp_s("https://app.example/cb?code=xyz"), 10, true, None));
+    h_dump_img(tp_connect_rename_image(env, theme, 80, 24, tp_s("work"), 4, true, None));
+    h_dump_img(tp_connect_form_text_image(env, theme, 80, 24, tp_s("Field"), None, None, None, tp_s("v"), 1, true, None));
+    h_dump_img(tp_connect_form_text_image(env, theme, 80, 24, tp_s("Field"), Some(tp_s("Type here")), Some(tp_s("helper text")), Some(tp_s("bad value")), tp_s(""), 0, true, None));
+    h_dump_img(tp_connect_string_choice_image(env, theme, 80, 24, tp_s("Choose"), None, h_choice_rows(), 0, false, tp_s(""), None, true, None, true, None));
+    h_dump_img(tp_connect_string_choice_image(env, theme, 80, 24, tp_s("Choose"), None, h_choice_rows(), 1, false, tp_s("custom text"), None, false, None, true, None));
+    h_dump_img(tp_connect_string_choice_image(env, theme, 80, 24, tp_s("Choose"), Some(tp_s("pick one")), h_choice_rows(), 3, true, tp_s(""), None, false, Some(tp_s("required")), true, None));
+    h_dump_img(tp_connect_string_choice_image(env, theme, 80, 24, tp_s("Choose"), None, h_choice_rows(), 4, false, tp_s(""), None, false, None, true, None));
+    let rows0: Vec<TpChoiceRow> = Vec::new();
+    h_dump_img(tp_connect_string_choice_image(env, theme, 80, 24, tp_s("Choose"), None, rows0, 0, true, tp_s("typed"), Some(tp_s("Your answer")), true, None, true, None));
+    h_dump_img(tp_connect_form_select_image(env, theme, 80, 24, sel_state, None, true, None));
+}
+
+// ---------- cases: usage ----------
+
+fn h_detail1() -> TpUsageModelDetail {
+    let limits: Vec<TpLimit> = Vec::new();
+    limits.push(TpLimit { spent: tp_s("42%"), budget: tp_s("100%"), scope: tp_s("5 hour window") });
+    limits.push(TpLimit { spent: tp_s("10%"), budget: tp_s("100%"), scope: tp_s("weekly window") });
+    return TpUsageModelDetail { model_name: tp_s("model-x"), left: Some(tp_s("58%")), resets: Some(tp_s("in 2h 15m")), short: false, reached: false, limits: limits };
+}
+
+fn h_case_usage(env: &TpEnv, theme: &TtTheme, theme_light: &TtTheme) {
+    h_case(tp_s("usage"));
+    h_dump_img(tp_usage_view_image(env, theme, 80, 24, TpUsageView::UsageLoading, None, None));
+    h_dump_img(tp_usage_view_image(env, theme, 80, 24, TpUsageView::UsageSignedOut, None, None));
+    h_dump_img(tp_usage_view_image(env, theme, 80, 24, TpUsageView::UsageLines(h_strs2(tp_s("OpenCode Go"), tp_s("Weekly: 10% used"))), None, None));
+    let rows: Vec<TpUsageRow> = Vec::new();
+    rows.push(TpUsageRow { value: tp_s("go:5h"), title: tp_s("5 hour window"), category: Some(tp_s("OpenCode Go")), description: Some(tp_s("resets in 2h")), footer: Some(tp_s("42%")), footer_danger: false, footer_selected_only: false });
+    rows.push(TpUsageRow { value: tp_s("go:week"), title: tp_s("Weekly window"), category: Some(tp_s("OpenCode Go")), description: None, footer: Some(tp_s("97%")), footer_danger: true, footer_selected_only: false });
+    rows.push(TpUsageRow { value: tp_s("acme/model-x"), title: tp_s("model-x"), category: Some(tp_s("acme")), description: Some(tp_s("no limits")), footer: Some(tp_s("selected only")), footer_danger: false, footer_selected_only: true });
+    h_dump_img(tp_usage_view_image(env, theme, 80, 24, TpUsageView::UsageLimits(tp_s("Your limits"), rows), None, None));
+    let rows0: Vec<TpUsageRow> = Vec::new();
+    h_dump_img(tp_usage_view_image(env, theme, 80, 24, TpUsageView::UsageLimits(tp_s(""), rows0), None, None));
+    let detail2: TpUsageModelDetail = TpUsageModelDetail { model_name: tp_s("model-y"), left: None, resets: None, short: false, reached: false, limits: Vec::new() };
+    let limits3: Vec<TpLimit> = Vec::new();
+    limits3.push(TpLimit { spent: tp_s("100%"), budget: tp_s("100%"), scope: tp_s("monthly") });
+    let detail3: TpUsageModelDetail = TpUsageModelDetail { model_name: tp_s("model-z"), left: Some(tp_s("0%")), resets: Some(tp_s("tomorrow")), short: true, reached: true, limits: limits3 };
+    h_dump_img(tp_usage_model_image(env, theme, 80, 24, h_detail1(), None));
+    h_dump_img(tp_usage_model_image(env, theme, 80, 24, detail2, None));
+    h_dump_img(tp_usage_model_image(env, theme, 80, 24, detail3, None));
+    h_dump_img(tp_usage_model_image(env, theme_light, 80, 24, h_detail1(), None));
+}
+
+fn main() -> i64 {
+    let g: i64 = h_group();
+    let fx: HFixtures = h_fixtures();
+    let env: TpEnv = h_env(fx);
+    let theme: TtTheme = tt_default();
+    let theme_light: TtTheme = tt_opencode_light();
+    if h_want(g, 1) { h_case_prim(&env, &theme); };
+    if h_want(g, 2) { h_case_chrome(&env, &theme, &theme_light); };
+    if h_want(g, 3) { h_case_pair(&env, &theme); };
+    if h_want(g, 4) { h_case_update(&env, &theme); };
+    if h_want(g, 5) { h_case_toast(&env, &theme, &theme_light); };
+    if h_want(g, 6) { h_case_image(&env, &theme, fx); };
+    if h_want(g, 7) { h_case_preview(&env, &theme, fx); };
+    if h_want(g, 8) { h_case_graphics(&env, &theme, fx); };
+    if h_want(g, 9) { h_case_media_scalars(); };
+    if h_want(g, 10) { h_case_media(&env, &theme, fx); };
+    if h_want(g, 11) { h_case_spans(&env, &theme); };
+    if h_want(g, 12) { h_case_panels(&env, &theme); };
+    if h_want(g, 13) { h_case_go(&env, &theme, &theme_light); };
+    if h_want(g, 14) { h_case_workspace(&env, &theme); };
+    if h_want(g, 15) { h_case_btw_goal(&env, &theme); };
+    if h_want(g, 16) { h_case_execute(&env, &theme); };
+    if h_want(g, 17) { h_case_alert_export_panel(&env, &theme); };
+    if h_want(g, 18) { h_case_select(&env, &theme, &theme_light); };
+    if h_want(g, 19) { h_case_prompt(&env, &theme); };
+    if h_want(g, 20) {
+        let sel_state: TpDlgState = tp_dlg_create(TpDlgKind::Commands, tp_s("Pick one"), tp_s("Search"), h_sel_items(&theme), tp_dlg_create_opts(&theme));
+        h_case_connect(&env, &theme, sel_state);
+    };
+    if h_want(g, 21) { h_case_usage(&env, &theme, &theme_light); };
+    return 0;
+}

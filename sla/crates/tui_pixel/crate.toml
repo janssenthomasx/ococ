@@ -1,0 +1,4 @@
+name = "tui_pixel"
+deps = ["str_util", "tui_theme", "tui_live", "tui_graphics", "image_resize", "qr", "connect"]
+entry = "src/tui_pixel.sla"
+oracle = "lib/tui_pixel.ml"
