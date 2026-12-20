@@ -15,9 +15,9 @@
 # threads library (-thread). The wait_idle blocking case runs a
 # real waiter thread that can only wake via follow_dequeue's
 # broadcast, keeping the blocked/woke lines deterministic; the SLA
-# side models the same predicate (GAPS.md G69). Event identity for
+# side models the same predicate (GAPS.md G90). Event identity for
 # follow_drop_head is allocation identity in the oracle and the
-# injected S9Event.id in the harness (G70).
+# injected S9Event.id in the harness (G91).
 #
 # Env: OCAMLC, TEST_SLA, SA, EVIDENCE.
 set -u

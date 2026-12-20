@@ -38,23 +38,23 @@
 // touches no Api or Schema module surface (the Api.make note in
 // its comment is prose only), so nothing is mirrored for them.
 //
-// Modeled surface (see GAPS.md batch Q entries G81-G84):
+// Modeled surface (see GAPS.md batch Q entries G102-G105):
 //   - validate_standard's higher-order ~validate callback is
 //     modeled as its pre-evaluated Result outcome: the port
 //     maps Ok v -> Ok v and Error issues -> Error
 //     (issues_to_string issues), exactly the original's
 //     match; evaluating the validator itself is the caller's
-//     (harness) side on both arms of the differential (G81).
+//     (harness) side on both arms of the differential (G102).
 //   - Json.as_float (float_of_string_opt) is approximated by
 //     jsone_parse_number_bits for the minItems > 0 test; the
 //     two agree on every JSON-number raw the Json parser can
 //     produce except extreme-exponent boundaries, and diverge
 //     on hand-built non-JSON raws ("inf", hex floats,
-//     underscores) (G82).
+//     underscores) (G103).
 //   - OCaml's optional-argument presence (sanitizer /
 //     protocol_sanitizer) is Option<Str>; Some "" is a
 //     present-but-unknown sanitizer exactly as in the
-//     original (G83).
+//     original (G104).
 @import "../../str_util/src/str_util.sla"
 @import "../../json/src/json.sla"
 @import "../../float_bits_util/src/float_bits_util.sla"
@@ -478,7 +478,7 @@ fn tsp_name_in(names: &Vec<Str>, name: Str) -> bool {
 }
 
 // Option.value (Json.as_float v) ~default:0. > 0. for the
-// minItems value (absent -> 0). See G82 for the float
+// minItems value (absent -> 0). See G103 for the float
 // literal caliber.
 fn tsp_min_items_positive(schema: &JsonT) -> bool {
     return match json_find(tsp_lit("minItems"), schema) {
@@ -1180,7 +1180,7 @@ fn tsp_issues_to_string(issues: &Vec<TspIssue>) -> Str {
 
 // validate(): issues fail like an Effect Schema decode. The
 // ~validate callback is modeled as its pre-evaluated outcome
-// (G81): Ok v -> Ok v, Error issues -> Error rendered.
+// (G102): Ok v -> Ok v, Error issues -> Error rendered.
 fn tsp_validate_standard(outcome: Result<JsonT, Vec<TspIssue>>) -> Result<JsonT, Str> {
     return match outcome {
         Ok(v) => { Ok(v) },

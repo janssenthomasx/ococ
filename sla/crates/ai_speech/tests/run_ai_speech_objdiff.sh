@@ -30,7 +30,7 @@
 # ~speed:(Some 1.0) / ~speed:None / omitted forms (the
 # float/string instantiation the lib caller uses) while
 # the harness passes the request options directly
-# (u68/u69 pin omitted == None; see GAPS.md G86).
+# (u68/u69 pin omitted == None; see GAPS.md G107).
 # Dependency closure: lib/json.ml verbatim (Json.t,
 # parse, find, as_float). No other module surface is
 # touched by the original, so no stubs are needed.

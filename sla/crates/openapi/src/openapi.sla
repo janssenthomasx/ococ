@@ -26,7 +26,7 @@
 //   - rename_refs' function argument becomes an assoc
 //     list plus a transitive flag (the two original call
 //     sites are assoc lookup and transitive assoc
-//     resolution; GAPS.md G90).
+//     resolution; GAPS.md G111).
 @import "../../str_util/src/str_util.sla"
 @import "../../json/src/json.sla"
 @import "../../shared_cache/src/sha256_util.sla"

@@ -19,10 +19,10 @@
 # raw number text), with string results quoted by Printf %S
 # on the oracle side and tsp_quote_s on the SLA side.
 # validate_standard's callback is modeled as its
-# pre-evaluated Result on the SLA side (GAPS.md G81); the
+# pre-evaluated Result on the SLA side (GAPS.md G102); the
 # oracle evaluates the same validators inline. minItems
 # probes stay on JSON-number raws where float_of_string_opt
-# and jsone_parse_number_bits agree (G82).
+# and jsone_parse_number_bits agree (G103).
 # Dependency closure: lib/json.ml verbatim (Json.t, find,
 # as_float, to_string, parse_exn). No Api/Schema surface is
 # touched by the original, so no stubs are needed.

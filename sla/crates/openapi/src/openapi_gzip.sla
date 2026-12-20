@@ -13,7 +13,7 @@
 // table-full freeze), and single-entry zip extraction
 // (stored/deflate, data descriptors, more-than-one-entry
 // rejection). The pack format (1f 1e) is not implemented
-// (GAPS.md G89). Every failure maps to None, exactly like
+// (GAPS.md G110). Every failure maps to None, exactly like
 // a nonzero gzip exit status in the original.
 @import "../../str_util/src/str_util.sla"
 
@@ -1084,7 +1084,7 @@ fn oa_unzip(data: Str) -> Option<Str> {
 }
 
 // Dispatch on the gzip get_method magics. Pack (1f 1e)
-// returns None here; see GAPS.md G89.
+// returns None here; see GAPS.md G110.
 fn oa_gunzip_inflate(data: Str) -> Option<Str> {
     let n: i64 = data.len as i64;
     if n >= 2 && str_byte(data, 0) == 31 && str_byte(data, 1) == 139 {

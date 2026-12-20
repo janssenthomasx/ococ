@@ -47,7 +47,7 @@
 //     float arithmetic are differential-verified.
 //   - pull_cache Hashtbl + pull_mutex: SdState.memo, an
 //     assoc table with replace semantics; the mutex is a
-//     no-op single-threaded (G69 pattern).
+//     no-op single-threaded (G90 pattern).
 //
 // Dependency mirrors (only the surface this module touches):
 //   - Global_paths: gp_join / gp_join_all / gp_collapse and
@@ -2085,7 +2085,7 @@ fn sd_pull(
 // pull_memoized: a URL source that loaded completely is not
 // re-pulled until the sources change; one that returned no
 // directories is retried on the next load. The mutex is a
-// no-op in the single-threaded port (G69 pattern).
+// no-op in the single-threaded port (G90 pattern).
 fn sd_pull_memoized(config: &SdConfig, state: SdState, url: Str) -> SdPullOut {
     let i: i64 = 0;
     while i < len(state.memo) {

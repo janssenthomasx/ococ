@@ -17,7 +17,7 @@
 //     web_etag, if_none_match_matches, accepts_brotli.
 //
 // Modeled host surface (same facts on both sides of the
-// differential; see GAPS.md batch Q entries G69-G72):
+// differential; see GAPS.md batch Q entries G90-G93):
 //   - Mutex/Condition/Queue: the queue is a Vec-backed FIFO in
 //     S9Follow; lock/unlock are no-ops and every state
 //     transition matches the original. Condition.broadcast is
@@ -26,19 +26,19 @@
 //     consequence -- a wait_idle waiter waking -- is modeled
 //     by s9_follow_wait_idle returning true exactly when the
 //     original's wait loop exits (not draining and queue
-//     empty), false when it would block (G69, G11/G18/G29
+//     empty), false when it would block (G90, G11/G18/G29
 //     pattern).
 //   - follow_event identity: OCaml follow_drop_head compares
 //     the queue head with `==` (physical equality). S9Event
 //     carries a host-injected `id` naming the allocation;
-//     drop_head compares ids (G70).
+//     drop_head compares ids (G91).
 //   - web_etag's int_of_string ("0x" ^ two hex chars) raises
 //     Failure "int_of_string" on a bad slice; the port
-//     returns None there, Some etag otherwise (G71, G3
+//     returns None there, Some etag otherwise (G92, G3
 //     pattern). The slice semantics are exact, including the
 //     trailing-underscore form ("1_" parses as 1).
 //   - OCaml int is 63-bit; retry_at/generation/seq arithmetic
-//     is i64 here (G72). Probes stay inside the 63-bit range;
+//     is i64 here (G93). Probes stay inside the 63-bit range;
 //     stats_main_sql's %Ld is int64 and exact.
 //
 // Dependency surface: Json.t event payloads reuse JsonT from
@@ -174,7 +174,7 @@ fn s9_i64_str(n: i64) -> Str {
 fn s9_retry_after_ms() -> i64 { return 30000; }
 
 // follow_event; `id` is the injected allocation identity the
-// original's `==` observes (G70).
+// original's `==` observes (G91).
 struct S9Event {
     id: i64,
     ev_type: Str,
@@ -196,7 +196,7 @@ fn s9_event_clone(e: &S9Event) -> S9Event {
 }
 
 // follow: pending is the Queue (FIFO, head at index 0);
-// broadcasts counts Condition.broadcast calls (G69).
+// broadcasts counts Condition.broadcast calls (G90).
 struct S9Follow {
     unchecked: Vec<Str>,
     retry_at: i64,
@@ -278,7 +278,7 @@ fn s9_follow_clear(f: &S9Follow) {
 
 // follow_wait_idle, modeled: true when the original returns
 // at once (queue empty and no worker draining), false when
-// it would block in Condition.wait (G69).
+// it would block in Condition.wait (G90).
 fn s9_follow_wait_idle(f: &S9Follow) -> bool {
     return !f.draining && len(f.pending) == 0;
 }
@@ -557,7 +557,7 @@ fn s9_hex_digit(b: i64) -> i64 {
 }
 
 // int_of_string ("0x" ^ String.sub digest_hex (i*2) 2):
-// -1 models the Failure "int_of_string" raise (G71).
+// -1 models the Failure "int_of_string" raise (G92).
 // A trailing underscore is ignored by the OCaml parser
 // ("1_" is 1); a leading one is not ("_1" raises).
 fn s9_hex_byte(digest_hex: Str, i: i64) -> i64 {

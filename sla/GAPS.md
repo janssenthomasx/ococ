@@ -1391,3 +1391,601 @@ module's own injectable clipboard hooks, and this machine's real
   are mechanically extracted from lib/goal.ml. Message ids for the
   context reminder are the fixed "msg_reminder" (differential
   normalizes msg_*). TODO(G84) in goal_wire.sla.
+## G85. Usage_limits host surface scripted (batch Q)
+
+- Construct: Usage_limits.make_service's injected
+  credential/http/refresh/now_ms functions and the announced
+  Hashtbl.
+- Repro: usage_limits models the service as data -- a fixed
+  credential result per service, an HTTP script table keyed
+  by exact URL (first match wins; an unscripted URL is the
+  transport error "unscripted url: <url>"), a recorded
+  refresh log, a settable now_ms field, and the announced
+  table as a Vec with replace-in-place. A stateful transport
+  that answers the same URL differently per call is not
+  modeled; the 15 second overall timeout stays with the
+  transport, as in the original.
+- Expected: the credential/transport crate ports replace
+  the script with the real resolution and HTTP stack.
+- Workaround: differential oracle builds the same script
+  tables over refs; every call (url + headers) is recorded
+  and diffed, so URL/header construction is fully covered.
+
+## G86. Connect/Identity/Credential surfaces mirrored in usage_limits (batch Q)
+
+- Construct: Connect.console_server, Connect.console_headers,
+  Identity.parse_iso8601_ms and Credential.value as used by
+  lib/usage_limits.ml.
+- Repro: the crate ports console_server/console_headers and
+  parse_iso8601_ms verbatim as local helpers, and reduces
+  Credential.value to kind + key/access + metadata
+  (method_id, refresh and expires are never observed by
+  this module). The oracle compiles lib/usage_limits.ml
+  against verbatim surface stubs for Connect and Identity
+  plus real lib/json.ml and lib/credential.ml.
+- Expected: the connect, identity and credential crate
+  ports replace these mirrors.
+- Workaround: stub extractions are byte-verbatim from
+  lib/connect.ml and lib/identity.ml, so the differential
+  still runs the original definitions.
+
+## G87. Usage_limits floats as bits, finite_field decimal parse (batch Q)
+
+- Construct: meter.percent, budget.limit/spent and the
+  optional spent/input_price_at_least floats.
+- Repro: floats travel as u64 IEEE bits (G6). finite_field
+  is Json.as_float + Float.is_finite via the json crate's
+  jsone_parse_number_bits with a local -0 sign fix
+  (float_of_string "-0" is -0.0; the decimal parser yields
+  +0). Inherits the G11 last-ulp caveat for mantissas
+  needing more than 19 digits with large exponents.
+- Expected: an f64-carrying aggregate surface (G5/G6) and
+  a correctly rounded decimal parser would retire both.
+- Workaround: differential dumps floats as bit patterns
+  and covers -0, 1e999 (non-finite), 1e-999 (underflow to
+  zero) and long decimals inside the exact-scaling range.
+
+## G88. No OCaml int_of_string equivalent for date slices (batch Q)
+
+- Construct: Identity.parse_iso8601_ms's
+  int_of_string (String.sub ...) field reads.
+- Repro: the port carries a local ul_ocaml_int_str
+  replicating int_of_string on the fixed slices: optional
+  sign, 0x/0o/0b prefixes, underscores after a first digit,
+  failure on any other byte; separators and field ranges
+  stay unvalidated exactly as the original (month 13,
+  day 40, hex years and "_"-separated years all parse the
+  same way). Overflow is unreachable on the <=4-byte
+  slices the parser reads.
+- Expected: an SLA std int_of_string would replace the
+  local helper.
+- Workaround: differential probes pin the slice semantics
+  (hex/underscore/sign forms, offset body shapes, negative
+  years) against the verbatim Identity stub.
+
+## G89. Usage_limits fn-size decomposition (batch Q, G9/G21 pressure)
+
+- Construct: by-value UlService/UlInfo/Vec<UlBudget>
+  transfers in get/read_budgets.
+- Repro: the first object-mode build put ul_http_get at
+  5185 and ul_get_step at 10555 SA instructions, over the
+  5000 fn-size guard; the service split into a borrowed
+  UlConfig plus a by-value UlState, single-exit classify,
+  and after_budgets/after_go/finish/wrap decomposition
+  brought every function under the guard (ul_get_dispatch
+  at 4930 is the closest).
+- Expected: shared deep-copy helpers (G9) or Box
+  aggregates (G5) would let the port keep the original's
+  single-function shape.
+- Workaround: the decomposition is behavior-neutral; the
+  differential covers the same call/announce sequencing.
+
+## G90. Server9 follow Mutex/Condition/Queue scripted (batch Q)
+
+- Construct: lib/server9.ml's follow record -- Queue.t pending,
+  queue_mutex, queue_cond, and follow_wait_idle's
+  Condition.wait loop.
+- Repro: the SLA subset has no thread/mutex/condition surface
+  (G11/G18/G29), so blocking acquisition and condition waits
+  cannot be expressed directly.
+- Expected: a thread/mutex/condition surface (or async
+  equivalent) with the original's broadcast semantics.
+- Workaround: server9 ports the exact queue/draining state
+  machine single-threaded: pending is a Vec FIFO (head at
+  index 0, take = in-place shift + pop), lock/unlock are
+  no-ops, Condition.broadcast is counted in S9Follow.broadcasts
+  (a modeled host effect with no OCaml-side observation
+  channel), and s9_follow_wait_idle returns true exactly when
+  the original's wait loop exits (not draining and queue
+  empty), false when it would block. The differential oracle
+  runs a real waiter thread that can only wake through
+  follow_dequeue's empty-branch broadcast, so the blocked/woke
+  observations are checked against true blocking semantics;
+  only the blocking itself is left to a future runtime driver.
+
+## G91. Physical equality on follow_event modeled by injected id (batch Q)
+
+- Construct: follow_drop_head's `Queue.peek follow.pending ==
+  event` -- OCaml physical (allocation) equality on records.
+- Repro: SLA values have no allocation identity, so `==`
+  cannot be observed directly.
+- Expected: a reference-identity surface for heap values, or
+  Box aggregates with observable identity (G5).
+- Workaround: S9Event carries a host-injected `id` naming the
+  allocation; enqueue/peek/dequeue preserve it (clones keep
+  the id) and drop_head compares ids. The differential covers
+  both arms: a fresh equal-valued event (new id) keeps the
+  head, the peeked event (same id) drops it.
+
+## G92. web_etag int_of_string Failure modeled as None (batch Q)
+
+- Construct: web_etag's `int_of_string ("0x" ^ String.sub
+  digest_hex (i*2) 2)` byte reads, which raise
+  Failure "int_of_string" on a non-hex slice.
+- Repro: SLA panics carry no message (G3), so the raise
+  cannot be delivered as an observable exception.
+- Expected: a message-carrying panic or a Result-to-exception
+  bridge (G3).
+- Workaround: s9_web_etag returns None exactly where the
+  original raises (and Some etag otherwise); the slice
+  semantics are exact, including the OCaml parser's trailing
+  underscore form ("1_" parses as 1, "_1" raises), verified
+  against the real int_of_string in the oracle. Callers that
+  need the exception delivery wrap the None as a panic.
+
+## G93. OCaml 63-bit int wrap in server9 counters (batch Q)
+
+- Construct: back_off's `now_ms + retry_after_ms`, and the
+  race_guard generation / follow seq counters (OCaml 63-bit
+  int arithmetic).
+- Repro: the port carries these as i64; at the 63-bit edge
+  OCaml wraps (max_int + 30000 goes negative) where i64 does
+  not.
+- Expected: a 63-bit int type or checked-wrap arithmetic in
+  the SLA subset (G63 class).
+- Workaround: arithmetic is exact inside the 63-bit range;
+  the differential probes the boundary from below
+  (retry_at = max_int exactly) and stays inside the range.
+  stats_main_sql's %Ld bounds are int64 and exact.
+
+## G94. Skill_discovery filesystem as injected directory tree (batch Q)
+
+- Construct: lib/skill_discovery.ml's Unix/Sys surface --
+  Sys.file_exists, open_in_bin/really_input_string,
+  open_out_bin, open_out_gen append, Unix.lstat/readdir/
+  rmdir/unlink/rename, and Global_paths.mkdir_p over them.
+- Repro: the SLA subset's sa_std fs surface is a real-filesystem
+  surface; the port's differential caliber (same facts on both
+  sides) models the filesystem as injected data instead.
+- Expected: a host fs surface whose error kinds (ENOENT vs
+  ENOTDIR vs ELOOP vs EISDIR) are observable at the same
+  granularity the OCaml catch sites distinguish.
+- Workaround: SdEntry rows (canonical path, kind
+  file/dir/symlink, content, link target) with kernel-style
+  path resolution (component walk, symlink substitution,
+  40-link ELOOP cap, ".." popping the resolved prefix).
+  Outcomes collapse to the booleans/options the original's
+  catch sites observe (exists -> false on any stat failure,
+  read -> None, write/append/rename/rmdir/unlink -> failure
+  flag), and mkdir_p keeps the original recursion and
+  swallowed mkdir errors. The oracle runs the identical
+  scenarios on a real fixture tree (files, dirs, symlinks,
+  dangling links, link loops, file-blocked parents) and the
+  tree dumps match. Known caliber limit: OCaml's
+  Sys.file_exists raises Sys_error on ELOOP, so
+  Global_paths.mkdir_p alone raises on a looping path where
+  the port's mkdir_p returns silently; every write_file path
+  still fails identically afterwards, and a direct
+  mkdir_p-on-loop probe is excluded.
+
+## G95. Http_engine split_head closure bug replicated; crash arm as panic (batch Q)
+
+- Construct: lib/http_engine.ml split_head's find_header_end
+  closes over split_head's outer [raw], so the 1xx/CONNECT
+  skip loop re-slices each successive body with the first
+  block's (index, sep) instead of searching the new body.
+- Repro: when interim and final head lengths differ, the
+  original truncates/extends the head mid-headers and starts
+  the body at the first block's offset; when the remaining
+  body is shorter than index + sep it raises
+  Invalid_argument("String.sub / Bytes.sub"), which
+  http_fetch/fetch_ok/pull propagate uncaught.
+- Expected: a message-carrying panic or Result-to-exception
+  bridge (G3) for the raise arm.
+- Workaround: sd_split_head replicates the closure capture
+  bug-for-bug (search once on the original raw, re-slice
+  every body with that offset) and reports the raise arm as
+  kind 2, which sd_http_fetch delivers as panic(9101). The
+  differential probes the non-crashing arms (equal-length
+  heads, longer final head with mid-header truncation,
+  CONNECT in both cases) against the verbatim stub; the
+  crash arm kills the oracle process and is excluded by
+  caliber. Http_engine.request itself is a per-URL outcome
+  script; the curl config path is the fixed host fact "CFG"
+  on both sides (the real temp path is unobservable in
+  skill_discovery's behavior).
+
+## G96. Skill_discovery Random/sleep/pid injected (batch Q)
+
+- Construct: fetch_ok's Unix.sleepf (delay *. (0.5 +.
+  Random.float 1.0)) with delay doubling from 0.2, and the
+  version-refresh staging token "%d-%d" (Unix.getpid (),
+  Random.int 1_000_000_000).
+- Repro: the SLA subset has no sleep, PRNG or pid surface
+  (G27 class); OCaml's Random PRNG sequence is not
+  replicated.
+- Expected: sa_std sleep/random/pid externs with OCaml
+  Random-compatible seeding.
+- Workaround: SdState carries injected Random.float bit
+  patterns and Random.int results plus SdConfig.pid;
+  sd_record_sleep records a SLEEP event with the exact
+  duration bits. The oracle derives SLEEP lines from its
+  attempt log by fetch_ok's grouping rule (a group closes
+  on a 2xx or after 3 attempts) and computes durations in
+  OCaml float arithmetic from the same injected constants,
+  so retry sequencing, delay progression, float arithmetic
+  and consumption order are differential-verified; only the
+  PRNG sequence itself is a host fact. The staging token is
+  unobservable in final state (staging is always removed,
+  backup always removed or restored), so token values are
+  not printed; swap outcomes are pinned by tree dumps.
+
+## G97. Skill_discovery fetch parameter as script table (batch Q)
+
+- Construct: type fetch = url:string -> headers:... ->
+  (int * string) option, pull's ?fetch parameter defaulting
+  to http_fetch.
+- Repro: SLA has no first-class functions (G12), so the
+  fetcher cannot be a parameter value.
+- Expected: a function-value or trait-object surface.
+- Workaround: fetch_kind selects the scripted fetch table
+  (0) or the Http_engine mirror (1); the script table is
+  keyed by exact URL with per-URL response sequences
+  (retries consume successive entries; unscripted or
+  exhausted URLs are transport failures), and every call
+  (url + headers) is recorded in state.events. The oracle's
+  scripted_fetch implements the identical table semantics.
+
+## G98. Skill_discovery pull_memoized Hashtbl/Mutex modeled (batch Q)
+
+- Construct: module-level pull_cache Hashtbl and pull_mutex
+  in pull_memoized (non-empty results memoized per URL,
+  empty results retried).
+- Repro: no global mutable state (G28) and no mutex surface
+  (G90 class) in the SLA subset.
+- Expected: a global-state or mutex surface with the
+  original's lock/unlock-finally semantics.
+- Workaround: SdState.memo is an assoc table with replace
+  semantics threaded through sd_pull_memoized; the mutex is
+  a no-op single-threaded. The differential covers cache
+  hit (no new HTTP calls), empty-result retry, trailing-
+  slash key distinction, and origin-failure retry against
+  the real Hashtbl/Mutex oracle.
+
+## G99. Digest.string is MD5; pure-SLA MD5 for sha1_hex (batch Q)
+
+- Construct: sha1_hex = hex of Digest.string (OCaml's
+  Digest is MD5, so the result is 32 hex chars, not SHA-1's
+  40) used for the <cache>/skills/<hash> source root.
+- Repro: no Digest surface in the SLA subset; sa_std
+  crypto.sai does expose sa_md5, but its raw-buffer extern
+  shape does not match the port's Str-valued digest use.
+- Expected: a Str-valued MD5 (or Digest) surface.
+- Workaround: sd_md5_hex is a pure-SLA RFC 1321 MD5
+  (push_crypto SHA-256 precedent), differential-verified
+  against Digest.string on empty, boundary-length
+  (55/56/64/119/120/200-byte) and binary inputs, and
+  end-to-end through the source-root paths in every pull
+  tree dump.
+
+## G100. Skill_discovery fn-size decomposition (batch Q, G9/G21 pressure)
+
+- Construct: by-value SdState threading through
+  fetch_ok/download/pull and the filesystem operations.
+- Repro: the first object-mode build put sd_fs_write at
+  6123, sd_http_fetch at 8320, sd_fetch_ok at 7942,
+  sd_download at 8142, sd_pull_skill at 9011 and sd_pull at
+  9053 SA instructions, over the 5000 fn-size guard.
+- Expected: shared deep-copy helpers (G9) or Box aggregates
+  (G5) would let the port keep the original's
+  single-function shapes.
+- Workaround: the filesystem state split into a
+  single-field SdFs threaded separately from SdState,
+  single-exit fetch_ok, and pull decomposed into
+  sd_pull_index / sd_pull_skills / sd_skill_plan /
+  sd_skill_apply / sd_refresh_versioned stages brought
+  every function under the guard (sd_pull_memoized at 4814
+  is the closest). The decomposition is behavior-neutral;
+  the differential covers the same call/FS sequencing.
+
+## G101. Skill_discovery refresh rename-failure arm unprobed (batch Q)
+
+- Construct: the version-refresh swap's failure arms --
+  Unix.rename staging->root raising (restore backup, log
+  "failed to refresh skill"), write_file of the staging
+  .opencode-version raising, and the cross-origin /
+  destination-equals-root validation arms in pull.
+- Repro: rename failure needs a pre-existing backup or a
+  permission denial; the backup name carries the
+  unpredictable pid+random token and the oracle runs as
+  root (permission bits do not bind), so no deterministic
+  fixture triggers it. The cross-origin arm is unreachable
+  after is_safe_relative_path validation (the resource is
+  always base-prefixed with a safe relative path), and
+  destination = root needs an empty file entry, which
+  is_safe_relative_path rejects.
+- Expected: a fault-injection fs surface (scripted rename
+  failures) would make the restore arm differential-
+  reachable.
+- Workaround: the arms are ported exactly (restore attempt
+  then refresh-failure log, staging removed on every path)
+  and the reachable neighbors are probed: staging download
+  failure keeps the old cache, source-root-as-file fails
+  staging writes with download-failure logs, and root-as-
+  file swaps successfully. The unprobed arms are recorded
+  here as a caliber limit.
+
+## G102. Tool_schema_projection validate callback modeled as outcome (batch Q)
+
+- Construct: validate_standard ~validate takes a
+  higher-order callback (Json.t -> (Json.t, issue list)
+  result); SLA has no function-typed parameters, so the
+  port's tsp_validate_standard takes the callback's
+  pre-evaluated Result<JsonT, Vec<TspIssue>> and maps
+  Ok v -> Ok v, Error issues -> Error (issues_to_string
+  issues), exactly the original's match.
+- Repro: a validator that throws or diverges is outside
+  the modeled surface; the original's validate is total
+  over its result type (throwing validators are adapted
+  by callers into Error issues or a message before this
+  function, per the module comment), so every reachable
+  outcome is one of the two modeled arms.
+- Expected: function-typed parameters (or a validator
+  trait surface) would let the port take the callback
+  itself.
+- Workaround: the differential evaluates the same
+  validators on both sides (identity passthrough,
+  transforming Ok, Error with issues, Error []) and
+  feeds the SLA side the corresponding outcome value;
+  the mapping itself is probed end-to-end (s09-s12).
+
+## G103. Tool_schema_projection minItems as_float caliber (batch Q)
+
+- Construct: cut_loops reads minItems through
+  Json.as_float (float_of_string_opt on the Number raw)
+  and tests > 0. The JsonT face has no as_float, so the
+  port uses jsone_parse_number_bits + f64_from_bits.
+- Repro: the two parsers agree on every raw the Json
+  parser can produce (plain JSON numbers) except
+  extreme-exponent boundaries (subnormal results such
+  as 5e-324, overflow to infinity such as 1e999, where
+  jsone's scale-by-powers-of-ten rounding can land on
+  the other side of 0/infinity). Hand-built Number
+  raws that float_of_string_opt accepts but JSON never
+  produces ("inf", "nan", hex floats "0x1p3",
+  underscores "1_0", leading "+") diverge: jsone
+  rejects them (None -> 0 -> not positive) while
+  float_of_string_opt parses them ("inf" would be
+  positive).
+- Expected: a JsonT as_float with exact
+  float_of_string_opt semantics (correctly-rounded
+  decimal-to-binary conversion incl. hex/underscore
+  forms) would close the gap.
+- Workaround: the differential probes minItems on
+  JSON-number raws (0, 0.0, -0, 0.5, 1, 1e2, -2) and a
+  non-number (g22-g28, g61, g62), where the verdicts
+  agree; the exotic-raw divergence is recorded here as
+  a caliber limit. Only the > 0 verdict is observable
+  in this module, so mantissa rounding differences
+  that preserve sign and zeroness are invisible.
+
+## G104. Tool_schema_projection optional-argument presence (batch Q)
+
+- Construct: model_compatibility and tools take OCaml
+  optional arguments ?sanitizer / ?protocol_sanitizer.
+  The port takes Option<Str> parameters; Some "" is a
+  present-but-unknown sanitizer (sanitizer_of_name
+  returns None, so the object root passes through and
+  the model name is never consulted), matching the
+  original's Option.bind behavior.
+- Repro: no divergence is known: presence, absence and
+  the empty string are all representable and probed
+  (c07, c08, c13, c17). The gap is only that callers
+  must spell None explicitly where OCaml omits the
+  argument.
+- Expected: optional parameters with defaults would
+  let call sites mirror the OCaml surface exactly.
+- Workaround: Option<Str> parameters throughout; the
+  selection cascade (explicit sanitizer, then protocol
+  default, then model name) is probed across all
+  presence combinations (c01-c22, t01-t08).
+
+## G105. Tool_schema_projection fn-size decomposition (batch Q, G9/G21 pressure)
+
+- Construct: the per-field step functions (gemini_node's
+  step, moonshot_node's step, cut_loops) each carry
+  several json_t_clone / recursive-node call sites whose
+  bodies inline at the call site; the direct port put
+  tsp_gemini_step at 14894 SA instructions, over the
+  5000 fn-size guard (tsp_cut_loops 5019, tsp_moonshot_node
+  5792, tsp_object_root 5580, tsp_tool_entry 5620,
+  tsp_empty_input_json_schema 6842 before decomposition).
+- Expected: shared deep-copy helpers (G9) or Box
+  aggregates (G5) would let the port keep the original's
+  single-function step shapes.
+- Workaround: the steps are split one heavy call per
+  function behind a TspStepOut handled-flag chain
+  (tsp_gs_values / tsp_gs_maps / tsp_gs_required /
+  tsp_gs_bounds / tsp_gs_items / tsp_gs_additional and
+  the tsp_ms_* arms), the per-object context is built by
+  tsp_gemini_props / tsp_gemini_bounds, and cut_loops /
+  moonshot_node / object_root / tools / empty-input are
+  decomposed into arm functions. The decomposition is
+  behavior-neutral; the differential covers the same
+  branch order (values, schema_maps, required, bounds,
+  items, additionalItems / prefixItems, unevaluatedItems)
+  and field-emission order. The closest function to the
+  guard is tsp_enum_type at 4864.
+
+## G106. Ai_speech float_of_string_opt exact conversion (batch Q, G23)
+
+- Construct: parse_usage_header exposes exact
+  float_of_string_opt result bits for arbitrary header
+  text, and Json.as_float (parse_record timestamps)
+  exposes them for JSON number raws. The shared
+  jsone_parse_number_bits is an approximation (u64
+  mantissa, pow10 scaling) that diverges on
+  correctly-rounded boundaries (1e23, subnormal
+  midpoints, long decimals; see G103), so this crate
+  implements asp_fos locally: underscore stripping,
+  leading-isspace skip, inf/infinity/nan[(...)] words,
+  hex floats, and decimal conversion via base-2^32
+  bignum arithmetic with round-to-nearest-even
+  (subnormals included). Semantics were probed against
+  OCaml 4.14.1 (evidence probe/ and probe2/): underscores
+  are stripped everywhere including keywords ("i_nf",
+  "0_x1p3"), trailing junk rejects ("1 " after the
+  caller's trim is fine, "1\x0b" is not), exponents
+  saturate.
+- Repro: no divergence is known: the differential
+  covers the probe corpus (h01-h136) plus timestamp
+  floats (r22, r30, r36-r38) at 0 diff. The one
+  deliberate divergence is NaN payloads from nan(...)
+  text: OCaml yields payload bits (nan(123) ->
+  0x7ff800000000007b), asp_fos yields the canonical
+  quiet NaN. No function in this module can observe a
+  NaN payload (parse_usage_header rejects non-finite
+  values; Json.as_float only sees JSON number raws,
+  which cannot spell nan), so the divergence is
+  unobservable here.
+- Expected: a frontend float_of_string builtin with
+  exact OCaml semantics would replace asp_fos and its
+  bignum layer.
+- Workaround: asp_fos as above; exponent magnitudes
+  saturate at 1000000, which is behavior-neutral
+  because digit-count shortcuts decide inf/zero well
+  below that bound for any input whose digit count is
+  itself below the saturation point.
+
+## G107. Ai_speech check_unsupported_full optional wrapping (batch Q)
+
+- Construct: ?speed / ?language take the request's own
+  option values (the only lib caller passes
+  ~speed:(float_field payload "speed"), a float
+  option); the original Option.join's them and tests
+  presence. The port takes the request options directly
+  (Option<u64> speed bits, Option<Str> language), so
+  presence is Some on both sides. Omitted and
+  ~speed:None are both absent in the original and both
+  None in the port (u68, u69).
+- Repro: the OCaml function is polymorphic in the
+  payload element type; instantiating it with a nested
+  option (~speed:(Some None), payload element float
+  option) makes presence true where the joined value
+  is None. That instantiation is not representable in
+  the port, and no lib caller uses it: callers pass
+  float option / string option request fields. The
+  differential probes the float/string instantiation
+  the caller uses (u12-u16, u28-u30, u55, u56, u64).
+- Expected: optional parameters whose payload is an
+  option would let the port mirror the wrapping
+  exactly, polymorphism included.
+- Workaround: joined Option parameters throughout;
+  provider and language_allowed presence follow the
+  same pattern (u64-u67).
+
+## G108. Ai_speech stream-error parse granularity (batch Q)
+
+- Construct: classify_openai_frame / classify_cartesia_frame
+  / classify_google_body and parse_record match on
+  Json.parse's Ok/Error only. The port uses jsonm_parse
+  (Option<JsonT>), dropping the error record (message,
+  offset, line, column) the original also discards via
+  Error _. The Provider_incomplete constructor is
+  ported for surface completeness; no function in the
+  original returns it, so no differential probe can
+  produce it on either side.
+- Repro: no divergence is known: JSONC comments,
+  trailing commas, BOM, duplicate keys and malformed
+  frames are probed across the classifiers and record
+  lines (co09-co28, cc05, cg06, r07, r24, r29) at
+  0 diff.
+- Expected: nothing for this module; a Json.parse
+  surface returning the error record would matter only
+  to modules that print it.
+- Workaround: Option-based parse; error bodies keep
+  the original frame/body text exactly as the original
+  does (Invalid_output / Content_filter payloads
+  compare by length + hash + head in the differential).
+
+## G109. Ai_speech OCaml int width in sample_rate_of_mime (batch Q)
+
+- Construct: int_of_string_opt on the mime rate digits
+  rejects values above OCaml max_int (4611686018427387903,
+  2^62 - 1) while the port's sample_rate is i64. The
+  port enforces the OCaml bound explicitly in
+  asp_ios_digits (empty digits and overflow are None,
+  leading zeros of any length are accepted).
+- Repro: no divergence is known: the boundary values
+  are probed (s10-s12, s18, dg17) at 0 diff.
+- Expected: nothing; the bound is a property of the
+  OCaml original, not of the frontend.
+- Workaround: explicit cap in asp_ios_digits; describe
+  functions carry the resulting i64 unchanged (a
+  caller-supplied sample_rate outside the OCaml int
+  range is not representable in the original either).
+
+## G110. Openapi gzip subprocess replaced by pure-SLA inflate (batch Q)
+
+- Construct: gunzip_text in the original locates a
+  gzip executable (Which_util.which over
+  Global_paths.current().bin and PATH) and runs it as
+  a subprocess, feeding the snapshot bytes on stdin.
+  The port keeps the which availability gate against
+  the real filesystem (gp_of_env over an injected
+  EnvPair list) but decodes in pure SLA:
+  openapi_gzip.sla implements gzip members over
+  DEFLATE (stored/fixed/dynamic), the .Z LZW format
+  and single-entry zip extraction, mirroring gzip
+  1.12's observable accept/reject behavior (member
+  concatenation, trailing-zero tolerance, FHCRC,
+  incomplete-code exceptions, LZW truncation
+  tolerance, zip descriptor handling).
+- Repro: the pack format (1f 1e), which gzip also
+  decodes, is not implemented and returns None; a
+  non-gzip executable named gzip in bin/PATH would
+  be run by the original but only passes the
+  presence gate in the port. Both are outside the
+  differential's probed surface (the fixtures use
+  the real gzip and non-executable/absent cases).
+- Expected: nothing for the snapshot payloads, which
+  are genuine gzip streams; pack support would need
+  the pack format spec pinned before porting.
+- Workaround: gate + pure decoder; 118 binary cases
+  (g01-g60, z01-z26, p01-p32) plus the e01-e06 env
+  matrix and the d05-d12 cache sequence compare at
+  0 diff against the subprocess original.
+
+## G111. Openapi rename_refs function parameter narrowed (batch Q)
+
+- Construct: rename_refs takes a rename function
+  (string -> string) in the original. SLA has no
+  first-class function parameters in the ported
+  surface, so the port takes an OaRename record
+  {pairs, transitive}: an association list with an
+  optional transitive-closure resolution. The two
+  original call sites are exactly an assoc lookup
+  (stabilize's rename map) and the transitive
+  resolve (collapse_copies), so the narrowed form
+  covers every reachable use in this module.
+- Repro: no divergence is known: rename behavior is
+  probed directly (y12-y17 assoc and transitive
+  chains, cycles) and through stabilize/collapse at
+  0 diff.
+- Expected: a general function-valued parameter
+  surface would matter only if another module
+  passes a non-assoc rename; none in ococ does.
+- Workaround: OaRename record; oa_rename_lookup and
+  oa_resolve_name reproduce the two original
+  closures, including cycle termination by the
+  visited set.
