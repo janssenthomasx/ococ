@@ -1,0 +1,5215 @@
+// tui_screens: SLA port of lib/tui_screens.ml (remaining TUI
+// screens: dialog-open, dialog-workspaces rendering,
+// dialog-highlights, dialog-pair, dialog-update,
+// dialog-experiments, dialog-stash, dialog-image-preview,
+// rich-media model/viewer geometry, dialog-shell-output,
+// dialog-error-details, dialog-go-upsell, workspace file
+// changes, /btw, goal, execute, export, toast, caller-fed
+// screen data).
+//
+// Representation mapping (AA conventions):
+//   - OCaml string -> Str (bytes); float fields in aggregates
+//     -> u64 IEEE bits (G6); float parameters (now_ms,
+//     timestamp_ms, seconds) -> u64 bits, converted with
+//     f64_from_bits at use sites.
+//   - Tui (text_width/truncate) and Tui_util (string_width,
+//     take_width, truncate_file_path + grapheme machinery)
+//     are face-mirrored below with exact pure semantics
+//     (range tables transcribed from lib/tui_util.ml).
+//   - Tui_dialog item/state and Tui_dialogs panel are pure
+//     constructors in the original; mirrored as data structs
+//     TsItem/TsDialogState/TsPanel with builder params structs
+//     standing in for OCaml optional arguments.
+//   - Worktree dialog surface (directory_entry,
+//     session_binding, selection, dialog_option, contains,
+//     abbreviate_home, dialog_options) face-mirrored.
+//   - Tui_feature record types (diff_file, plugin_entry,
+//     stats_input, update_notification) mirrored as data.
+//   - Qr.render_unicode_compact -> qr crate
+//     qr_render_unicode_compact; the original raises
+//     Invalid_argument on over-capacity input, mirrored as
+//     panic 9210.
+//   - Tui_keybind.resolve -> tui_keybind crate kb_resolve.
+//   - Json -> json crate JsonT; float_of_string_opt ->
+//     embedding crate em_float_of_string_bits behind a
+//     whitespace-rejecting wrapper (float_of_string rejects
+//     whitespace); Printf "%.0f" -> ts_fmt_0f (exact).
+//   - Unix.localtime (format_reset_time) is a host fact:
+//     ts_format_reset_time takes injected (hour, minute);
+//     the oracle runs TZ=UTC0 and the harness derives the
+//     UTC parts arithmetically.
+//   - data record function fields become script tables:
+//     flag predicates -> Vec<Str> true-sets; diff_branch_search
+//     -> Vec<TsBranchSearch> script entries (never called
+//     inside this module in the original either).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../json/src/json.sla"
+@import "../../tui_theme/src/tui_theme.sla"
+@import "../../qr/src/qr.sla"
+@import "../../tui_keybind/src/tui_keybind.sla"
+@import "../../embedding/src/embedding.sla"
+
+// ---------- small helpers ----------
+
+fn ts_lit(s: string) -> Str { return str_from_string(s); }
+
+fn ts_i64_s(n: i64) -> Str { return str_from_string(format("{}", n)); }
+
+fn ts_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+
+fn ts_len(s: Str) -> i64 { return s.len as i64; }
+
+fn ts_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn ts_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn ts_min(a: i64, b: i64) -> i64 { if a < b { return a; }; return b; }
+
+fn ts_max(a: i64, b: i64) -> i64 { if a > b { return a; }; return b; }
+
+fn ts_spaces(n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(32);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ts_starts(s: Str, prefix: Str) -> bool {
+    if ts_len(s) < ts_len(prefix) { return false; };
+    return str_equal(ts_sub(s, 0, ts_len(prefix)), prefix);
+}
+
+fn ts_ends(s: Str, suffix: Str) -> bool {
+    if ts_len(s) < ts_len(suffix) { return false; };
+    return str_equal(ts_sub(s, ts_len(s) - ts_len(suffix), ts_len(suffix)), suffix);
+}
+
+fn ts_index_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = 0 - 1;
+    while i < ts_len(s) && found < 0 {
+        if ts_byte(s, i) == byte { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ts_rindex_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = ts_len(s) - 1;
+    let found: i64 = 0 - 1;
+    while i >= 0 && found < 0 {
+        if ts_byte(s, i) == byte { found = i; };
+        i = i - 1;
+    }
+    return found;
+}
+
+fn ts_index_str(s: Str, needle: Str, from: i64) -> i64 {
+    let n: i64 = ts_len(s);
+    let m: i64 = ts_len(needle);
+    let i: i64 = from;
+    let found: i64 = 0 - 1;
+    while i + m <= n && found < 0 {
+        if str_equal(ts_sub(s, i, m), needle) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ts_contains_str(s: Str, needle: Str) -> bool {
+    return ts_index_str(s, needle, 0) >= 0;
+}
+
+fn ts_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < ts_len(s) {
+        let b: i64 = ts_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ts_upper(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < ts_len(s) {
+        let b: i64 = ts_byte(s, i);
+        if b >= 97 && b <= 122 { out.push((b - 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ts_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+fn ts_trim(s: Str) -> Str {
+    let n: i64 = ts_len(s);
+    let lo: i64 = 0;
+    while lo < n && ts_is_trim_byte(ts_byte(s, lo)) { lo = lo + 1; }
+    let hi: i64 = n;
+    while hi > lo && ts_is_trim_byte(ts_byte(s, hi - 1)) { hi = hi - 1; }
+    return ts_sub(s, lo, hi - lo);
+}
+
+fn ts_split_char(s: Str, byte: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < ts_len(s) {
+        if ts_byte(s, i) == byte {
+            out.push(ts_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(ts_sub(s, start, ts_len(s) - start));
+    return out;
+}
+
+fn ts_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = ts_lit("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ts_map_char(s: Str, from_byte: i64, to_byte: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < ts_len(s) {
+        let b: i64 = ts_byte(s, i);
+        if b == from_byte { out.push(to_byte as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ts_str_list_contains(list: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(list) && !found {
+        if str_equal(list[i], s) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ts_assoc_str(list: &Vec<TsStrBool>, key: Str) -> Option<bool> {
+    let i: i64 = 0;
+    let found: Option<bool> = None;
+    let done: bool = false;
+    while i < len(list) && !done {
+        if str_equal(list[i].key, key) {
+            found = Some(list[i].value);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+struct TsStrBool {
+    key: Str,
+    value: bool,
+}
+
+// OCaml int_of_float on 64-bit: cvttsd2si then 63-bit tag wrap
+// (NaN/inf -> min_int -> 0 after wrap; 2^62 -> -2^62).
+fn ts_int_of_float(f: f64) -> i64 {
+    let x: i64 = 0;
+    if f != f {
+        x = 0 - 9223372036854775807 - 1;
+    } else if f >= 9223372036854775808.0 {
+        x = 0 - 9223372036854775807 - 1;
+    } else if f < -9223372036854775808.0 {
+        x = 0 - 9223372036854775807 - 1;
+    } else {
+        x = f as i64;
+    };
+    if x >= 4611686018427387904 {
+        return (x - 4611686018427387904) - 4611686018427387904;
+    };
+    if x < (0 - 4611686018427387904) {
+        return (x + 4611686018427387904) + 4611686018427387904;
+    };
+    return x;
+}
+
+// OCaml polymorphic compare on floats: NaN greater than any
+// float (including infinity) and equal to itself.
+fn ts_float_compare(a: f64, b: f64) -> i64 {
+    if a != a && b != b { return 0; };
+    if a != a { return 1; };
+    if b != b { return 0 - 1; };
+    if a < b { return 0 - 1; };
+    if a > b { return 1; };
+    return 0;
+}
+
+// Float.round: nearest, ties away from zero.
+fn ts_float_round(x: f64) -> f64 {
+    if x != x { return x; };
+    if x >= 0.0 {
+        let f: f64 = ts_float_floor(x);
+        if x - f >= 0.5 { return f + 1.0; };
+        return f;
+    };
+    let c: f64 = ts_float_ceil(x);
+    if c - x >= 0.5 { return c - 1.0; };
+    return c;
+}
+
+fn ts_float_floor(x: f64) -> f64 {
+    if x != x { return x; };
+    let bits: u64 = f64_to_bits(x);
+    let exp: i64 = ((bits >> 52) & 2047) as i64;
+    if exp >= 1075 { return x; };
+    if exp < 1023 {
+        if x > 0.0 { return 0.0; };
+        if x < 0.0 { return -1.0; };
+        return x;
+    };
+    let shift: u64 = (1075 - exp) as u64;
+    let mask: u64 = (1 << shift) - 1;
+    if (bits & mask) == 0 { return x; };
+    let truncated: f64 = f64_from_bits(bits & (18446744073709551615 - mask));
+    if x < 0.0 { return truncated - 1.0; };
+    return truncated;
+}
+
+fn ts_float_ceil(x: f64) -> f64 {
+    if x != x { return x; };
+    let f: f64 = ts_float_floor(x);
+    if f == x { return x; };
+    return f + 1.0;
+}
+
+// Printf "%.0f": exact decimal of the rounded integer
+// (round half to even), sign preserved (including -0).
+fn ts_fmt_0f(x: f64) -> Str {
+    let bits: u64 = f64_to_bits(x);
+    let neg: bool = (bits >> 63) == 1;
+    let exp: i64 = ((bits >> 52) & 2047) as i64;
+    if exp == 2047 {
+        if (bits & 4503599627370495) != 0 {
+            if neg { return ts_lit("-nan"); };
+            return ts_lit("nan");
+        };
+        if neg { return ts_lit("-inf"); };
+        return ts_lit("inf");
+    };
+    let ax: f64 = f64_from_bits(bits & 9223372036854775807);
+    let digits: Str = ts_fmt_0f_mag(ax);
+    if neg { return str_cat(ts_lit("-"), digits); };
+    return digits;
+}
+
+fn ts_fmt_0f_mag(ax: f64) -> Str {
+    if ax >= 4503599627370496.0 {
+        // already integer-valued: exact digits of m * 2^(e-52)
+        let bits: u64 = f64_to_bits(ax);
+        let exp: i64 = ((bits >> 52) & 2047) as i64;
+        let mant: u64 = (bits & 4503599627370495) | 4503599627370496;
+        let limbs: Vec<i64> = ts_big_from_u64(mant);
+        let doublings: i64 = exp - 1023 - 52;
+        let i: i64 = 0;
+        while i < doublings {
+            ts_big_double(&limbs);
+            i = i + 1;
+        }
+        return ts_big_to_string(&limbs);
+    };
+    let r: f64 = ts_float_floor(ax);
+    let frac: f64 = ax - r;
+    let rounded: f64 = r;
+    if frac > 0.5 {
+        rounded = r + 1.0;
+    } else if frac == 0.5 {
+        let ri: u64 = r as u64;
+        if (ri & 1) == 1 { rounded = r + 1.0; };
+    };
+    return ts_u64_s(rounded as u64);
+}
+
+fn ts_u64_s(v: u64) -> Str {
+    if v == 0 { return ts_lit("0"); };
+    let rev: Vec<u8> = Vec::new();
+    let x: u64 = v;
+    while x > 0 {
+        rev.push((48 + (x % 10)) as u8);
+        x = x / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = len(rev) - 1;
+    while i >= 0 {
+        out.push(rev[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+// base-1e9 limbs, little-endian
+fn ts_big_from_u64(v: u64) -> Vec<i64> {
+    let limbs: Vec<i64> = Vec::new();
+    let x: u64 = v;
+    while x > 0 {
+        limbs.push((x % 1000000000) as i64);
+        x = x / 1000000000;
+    }
+    if len(limbs) == 0 { limbs.push(0); };
+    return limbs;
+}
+
+fn ts_big_double(limbs: &Vec<i64>) {
+    let carry: i64 = 0;
+    let i: i64 = 0;
+    while i < len(limbs) {
+        let v: i64 = limbs[i] * 2 + carry;
+        limbs[i] = v % 1000000000;
+        carry = v / 1000000000;
+        i = i + 1;
+    }
+    if carry > 0 { limbs.push(carry); };
+}
+
+fn ts_big_to_string(limbs: &Vec<i64>) -> Str {
+    let out: Str = ts_lit("");
+    let i: i64 = len(limbs) - 1;
+    while i >= 0 {
+        if i == len(limbs) - 1 {
+            out = str_cat(out, ts_i64_s(limbs[i]));
+        } else {
+            out = str_cat(out, ts_pad9(limbs[i]));
+        };
+        i = i - 1;
+    }
+    return out;
+}
+
+fn ts_pad9(v: i64) -> Str {
+    let s: Str = ts_i64_s(v);
+    let out: Str = ts_lit("");
+    let i: i64 = ts_len(s);
+    while i < 9 {
+        out = str_cat(out, ts_lit("0"));
+        i = i + 1;
+    }
+    return str_cat(out, s);
+}
+
+// float_of_string_opt: OCaml float_of_string rejects any
+// whitespace; grammar/rounding via embedding's parser.
+fn ts_is_space_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13;
+}
+
+fn ts_float_of_string_opt(raw: Str) -> Option<u64> {
+    let i: i64 = 0;
+    while i < ts_len(raw) && ts_is_space_byte(ts_byte(raw, i)) {
+        i = i + 1;
+    }
+    if i >= ts_len(raw) { return None; };
+    let rest: Str = ts_sub(raw, i, ts_len(raw) - i);
+    let j: i64 = 0;
+    let bad: bool = false;
+    while j < ts_len(rest) && !bad {
+        if ts_byte(rest, j) <= 32 { bad = true; };
+        j = j + 1;
+    }
+    if bad { return None; };
+    return em_float_of_string_bits(rest);
+}
+
+// ---------- Tui_util width face ----------
+
+struct TsDec {
+    cp: i64,
+    step: i64,
+}
+
+fn ts_decode(s: Str, i: i64) -> TsDec {
+    let n: i64 = ts_len(s);
+    let c: i64 = ts_byte(s, i);
+    if c < 128 { return TsDec { cp: c, step: 1 }; };
+    if c >= 194 && c < 224 && ts_cont(s, i + 1) {
+        return TsDec { cp: ((c & 31) << 6) | (ts_byte(s, i + 1) & 63), step: 2 };
+    };
+    if c >= 224 && c < 240 && i + 2 < n && ts_cont(s, i + 1) && ts_cont(s, i + 2) && ts_decode3_ok(s, i, c) {
+        return TsDec {
+            cp: ((c & 15) << 12) | ((ts_byte(s, i + 1) & 63) << 6) | (ts_byte(s, i + 2) & 63),
+            step: 3,
+        };
+    };
+    if c >= 240 && c <= 244 && i + 3 < n && ts_cont(s, i + 1) && ts_cont(s, i + 2) && ts_cont(s, i + 3) && ts_decode4_ok(s, i, c) {
+        return TsDec {
+            cp: ((c & 7) << 18) | ((ts_byte(s, i + 1) & 63) << 12) | ((ts_byte(s, i + 2) & 63) << 6) | (ts_byte(s, i + 3) & 63),
+            step: 4,
+        };
+    };
+    return TsDec { cp: 65533, step: 1 };
+}
+
+fn ts_cont(s: Str, j: i64) -> bool {
+    if j >= ts_len(s) { return false; };
+    let b: i64 = ts_byte(s, j);
+    return b >= 128 && b < 192;
+}
+
+fn ts_decode3_ok(s: Str, i: i64, c: i64) -> bool {
+    if c == 224 { return ts_byte(s, i + 1) >= 160; };
+    if c == 237 { return ts_byte(s, i + 1) < 160; };
+    return true;
+}
+
+fn ts_decode4_ok(s: Str, i: i64, c: i64) -> bool {
+    if c == 240 { return ts_byte(s, i + 1) >= 144; };
+    if c == 244 { return ts_byte(s, i + 1) < 144; };
+    return true;
+}
+
+struct TsCp {
+    cp: i64,
+    text: Str,
+}
+
+fn ts_replacement() -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push(239); b.push(191); b.push(189);
+    return str_from_vec(b);
+}
+
+fn ts_codepoints(s: Str) -> Vec<TsCp> {
+    let out: Vec<TsCp> = Vec::new();
+    let i: i64 = 0;
+    while i < ts_len(s) {
+        let d: TsDec = ts_decode(s, i);
+        let text: Str = ts_sub(s, i, d.step);
+        if d.cp == 65533 && d.step == 1 && ts_byte(s, i) >= 128 {
+            text = ts_replacement();
+        };
+        out.push(TsCp { cp: d.cp, text: text });
+        i = i + d.step;
+    }
+    return out;
+}
+
+fn ts_parse_ranges(s: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let cur: i64 = 0;
+    let i: i64 = 0;
+    while i < ts_len(s) {
+        let b: i64 = ts_byte(s, i);
+        if b == 44 {
+            out.push(cur);
+            cur = 0;
+        } else {
+            cur = cur * 10 + (b - 48);
+        };
+        i = i + 1;
+    }
+    out.push(cur);
+    return out;
+}
+
+fn ts_in_ranges(cp: i64, flat: &Vec<i64>) -> bool {
+    let lo: i64 = 0;
+    let hi: i64 = len(flat) / 2 - 1;
+    let found: bool = false;
+    while !found && lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        let a: i64 = flat[mid * 2];
+        let b: i64 = flat[mid * 2 + 1];
+        if cp < a {
+            hi = mid - 1;
+        } else if cp > b {
+            lo = mid + 1;
+        } else {
+            found = true;
+        };
+    }
+    return found;
+}
+
+struct TsTables {
+    extend: Vec<i64>,
+    spacing: Vec<i64>,
+    prepend: Vec<i64>,
+    pictographic: Vec<i64>,
+    wide: Vec<i64>,
+}
+
+fn ts_tables() -> TsTables {
+    return TsTables {
+        extend: ts_extend_table(),
+        spacing: ts_spacing_table(),
+        prepend: ts_prepend_table(),
+        pictographic: ts_pictographic_table(),
+        wide: ts_wide_table(),
+    };
+}
+
+fn ts_is_extend(t: &TsTables, cp: i64) -> bool {
+    return ts_in_ranges(cp, &t.extend) || (cp >= 127995 && cp <= 127999);
+}
+fn ts_is_spacing_mark(t: &TsTables, cp: i64) -> bool { return ts_in_ranges(cp, &t.spacing); }
+fn ts_is_prepend(t: &TsTables, cp: i64) -> bool { return ts_in_ranges(cp, &t.prepend); }
+fn ts_is_pictographic(t: &TsTables, cp: i64) -> bool { return ts_in_ranges(cp, &t.pictographic); }
+fn ts_is_wide(t: &TsTables, cp: i64) -> bool { return ts_in_ranges(cp, &t.wide); }
+
+fn ts_is_control(cp: i64) -> bool {
+    if cp < 32 && cp != 13 && cp != 10 { return true; };
+    if cp >= 127 && cp <= 159 { return true; };
+    if cp == 173 || cp == 1564 || cp == 6158 { return true; };
+    if cp == 8203 || (cp >= 8206 && cp <= 8207) { return true; };
+    if cp >= 8234 && cp <= 8238 { return true; };
+    if cp >= 8288 && cp <= 8292 { return true; };
+    if cp >= 8294 && cp <= 8303 { return true; };
+    if cp == 65279 || (cp >= 65520 && cp <= 65531) { return true; };
+    return false;
+}
+
+fn ts_is_virama(cp: i64) -> bool {
+    if cp == 2381 || cp == 2509 || cp == 2637 || cp == 2765 || cp == 2881 { return true; };
+    if cp == 3005 || cp == 3149 || cp == 3261 || cp == 3405 || cp == 3530 { return true; };
+    if cp == 4153 || cp == 6097 || cp == 6099 || cp == 6981 || cp == 43435 { return true; };
+    if cp == 43444 || cp == 43766 || cp == 3777 || cp == 3786 || cp == 69945 { return true; };
+    if cp == 70003 || cp == 71241 || cp == 71483 || cp == 72263 || cp == 70656 { return true; };
+    if cp == 72349 || cp == 92917 { return true; };
+    return false;
+}
+
+// jamo classes: 0=L 1=V 2=T 3=LV 4=LVT 5=Other
+fn ts_jamo_class(cp: i64) -> i64 {
+    if (cp >= 4352 && cp <= 4447) || (cp >= 43360 && cp <= 43388) { return 0; };
+    if (cp >= 4448 && cp <= 4607) || (cp >= 55216 && cp <= 55238) { return 1; };
+    if (cp >= 4520 && cp <= 4607) || (cp >= 55243 && cp <= 55247) { return 2; };
+    if cp >= 44032 && cp <= 55203 {
+        if (cp - 44032) % 28 == 0 { return 3; };
+        return 4;
+    };
+    return 5;
+}
+
+fn ts_ri_run_before(cps: &Vec<TsCp>, i: i64) -> i64 {
+    let j: i64 = i - 1;
+    let count: i64 = 0;
+    let done: bool = false;
+    while j >= 0 && !done {
+        let cp: i64 = cps[j].cp;
+        if cp >= 127462 && cp <= 127487 {
+            count = count + 1;
+            j = j - 1;
+        } else {
+            done = true;
+        };
+    }
+    return count;
+}
+
+fn ts_emoji_zwj_before(t: &TsTables, cps: &Vec<TsCp>, i: i64) -> bool {
+    if i < 2 { return false; };
+    if cps[i - 1].cp != 8205 { return false; };
+    let j: i64 = i - 2;
+    let result: bool = false;
+    let done: bool = false;
+    while j >= 0 && !done {
+        let cp: i64 = cps[j].cp;
+        if ts_is_extend(t, cp) {
+            j = j - 1;
+        } else {
+            result = ts_is_pictographic(t, cp);
+            done = true;
+        };
+    }
+    return result;
+}
+
+fn ts_break_before(t: &TsTables, cps: &Vec<TsCp>, i: i64) -> bool {
+    if i == 0 { return true; };
+    let prev: i64 = cps[i - 1].cp;
+    let cp: i64 = cps[i].cp;
+    if prev == 13 && cp == 10 { return false; };
+    if prev == 13 || prev == 10 || ts_is_control(prev) { return true; };
+    if cp == 13 || cp == 10 || ts_is_control(cp) { return true; };
+    let jp: i64 = ts_jamo_class(prev);
+    let jc: i64 = ts_jamo_class(cp);
+    if jp == 0 && (jc == 0 || jc == 1 || jc == 3 || jc == 4) { return false; };
+    if (jp == 3 || jp == 1) && (jc == 1 || jc == 2) { return false; };
+    if (jp == 4 || jp == 2) && jc == 2 { return false; };
+    if ts_is_extend(t, cp) || cp == 8205 { return false; };
+    if ts_is_spacing_mark(t, cp) { return false; };
+    if ts_is_prepend(t, prev) { return false; };
+    if ts_is_virama(prev) { return false; };
+    if ts_is_extend(t, prev) && i >= 2 && ts_is_virama(cps[i - 2].cp) { return false; };
+    if ts_emoji_zwj_before(t, cps, i) && ts_is_pictographic(t, cp) { return false; };
+    if cp >= 127462 && cp <= 127487 && prev >= 127462 && prev <= 127487 && ts_ri_run_before(cps, i) % 2 == 1 { return false; };
+    return true;
+}
+
+fn ts_graphemes_t(t: &TsTables, s: Str) -> Vec<Str> {
+    let cps: Vec<TsCp> = ts_codepoints(s);
+    let clusters: Vec<Str> = Vec::new();
+    let current: Str = ts_lit("");
+    let i: i64 = 0;
+    while i < len(cps) {
+        if ts_break_before(t, &cps, i) && ts_len(current) > 0 {
+            clusters.push(current);
+            current = ts_lit("");
+        };
+        current = str_cat(current, cps[i].text);
+        i = i + 1;
+    }
+    if ts_len(current) > 0 { clusters.push(current); };
+    return clusters;
+}
+
+fn ts_cp_width(t: &TsTables, cp: i64) -> i64 {
+    if cp < 768 {
+        if cp == 0 || ts_is_control(cp) { return 0; };
+        return 1;
+    };
+    if cp >= 19968 && cp <= 40959 { return 2; };
+    if cp == 8205 || cp == 8204 || ts_is_control(cp) { return 0; };
+    if ts_is_extend(t, cp) { return 0; };
+    if cp >= 4448 && cp <= 4607 { return 0; };
+    if ts_is_wide(t, cp) { return 2; };
+    if cp == 10697 { return 2; };
+    return 1;
+}
+
+fn ts_grapheme_width_t(t: &TsTables, g: Str) -> i64 {
+    let cps: Vec<TsCp> = ts_codepoints(g);
+    let has_zwj: bool = ts_cps_has(&cps, 8205);
+    if has_zwj { return 2; };
+    if ts_cps_has(&cps, 8419) { return 2; };
+    if ts_cps_has(&cps, 65039) {
+        if ts_cps_any_pictographic(t, &cps) { return 2; };
+        return ts_cps_width_sum(t, &cps);
+    };
+    if ts_cps_any_ri(&cps) { return 2; };
+    return ts_cps_width_sum(t, &cps);
+}
+
+fn ts_cps_has(cps: &Vec<TsCp>, target: i64) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(cps) && !found {
+        if cps[i].cp == target { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ts_cps_any_pictographic(t: &TsTables, cps: &Vec<TsCp>) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(cps) && !found {
+        if ts_is_pictographic(t, cps[i].cp) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ts_cps_any_ri(cps: &Vec<TsCp>) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(cps) && !found {
+        if cps[i].cp >= 127462 && cps[i].cp <= 127487 { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ts_cps_width_sum(t: &TsTables, cps: &Vec<TsCp>) -> i64 {
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    while i < len(cps) {
+        acc = acc + ts_cp_width(t, cps[i].cp);
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn ts_strip_ansi(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = ts_len(s);
+    let i: i64 = 0;
+    while i < n {
+        if ts_byte(s, i) == 27 && i + 1 < n && ts_byte(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                let c: i64 = ts_byte(s, j);
+                if c >= 64 && c <= 126 {
+                    i = j + 1;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done { i = n; };
+        } else if ts_byte(s, i) == 27 && i + 1 < n && ts_byte(s, i + 1) == 93 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                if ts_byte(s, j) == 7 {
+                    i = j + 1;
+                    done = true;
+                } else if ts_byte(s, j) == 27 && j + 1 < n && ts_byte(s, j + 1) == 92 {
+                    i = j + 2;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done { i = n; };
+        } else {
+            out.push(ts_byte(s, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn ts_string_width_t(t: &TsTables, s: Str) -> i64 {
+    let n: i64 = ts_len(s);
+    let i: i64 = 0;
+    let acc: i64 = 0;
+    let fallback: bool = false;
+    while i < n && !fallback {
+        if ts_byte(s, i) == 27 && i + 1 < n && ts_byte(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                let c: i64 = ts_byte(s, j);
+                if c >= 64 && c <= 126 {
+                    i = j + 1;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done { i = n; };
+        } else if ts_byte(s, i) == 27 && i + 1 < n && ts_byte(s, i + 1) == 93 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                if ts_byte(s, j) == 7 {
+                    i = j + 1;
+                    done = true;
+                } else if ts_byte(s, j) == 27 && j + 1 < n && ts_byte(s, j + 1) == 92 {
+                    i = j + 2;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done { i = n; };
+        } else {
+            let d: TsDec = ts_decode(s, i);
+            if d.cp == 8205 || d.cp == 8419 || d.cp == 65039 || (d.cp >= 127462 && d.cp <= 127487) {
+                fallback = true;
+            } else {
+                acc = acc + ts_cp_width(t, d.cp);
+                i = i + d.step;
+            };
+        };
+    }
+    if fallback {
+        let gs: Vec<Str> = ts_graphemes_t(t, ts_strip_ansi(s));
+        let total: i64 = 0;
+        let k: i64 = 0;
+        while k < len(gs) {
+            total = total + ts_grapheme_width_t(t, gs[k]);
+            k = k + 1;
+        }
+        return total;
+    };
+    return acc;
+}
+
+fn ts_text_width(s: Str) -> i64 {
+    let t: TsTables = ts_tables();
+    return ts_string_width_t(&t, s);
+}
+
+fn ts_take_width_t(t: &TsTables, s: Str, width: i64) -> Str {
+    if width <= 0 { return ts_lit(""); };
+    if ts_string_width_t(t, s) <= width { return s; };
+    let n: i64 = ts_len(s);
+    let buf: Str = ts_lit("");
+    let used: i64 = 0;
+    let saw_escape: bool = false;
+    let stopped: bool = false;
+    let i: i64 = 0;
+    while !stopped && i < n {
+        if ts_byte(s, i) == 27 && i + 1 < n && ts_byte(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            while j < n && !(ts_byte(s, j) >= 64 && ts_byte(s, j) <= 126) {
+                j = j + 1;
+            }
+            let stop: i64 = ts_min(n, j + 1);
+            buf = str_cat(buf, ts_sub(s, i, stop - i));
+            saw_escape = true;
+            i = stop;
+        } else if ts_byte(s, i) == 27 && i + 1 < n && ts_byte(s, i + 1) == 93 {
+            let j: i64 = i + 2;
+            while j < n && ts_byte(s, j) != 7 && !(ts_byte(s, j) == 27 && j + 1 < n && ts_byte(s, j + 1) == 92) {
+                j = j + 1;
+            }
+            let stop: i64 = ts_take_osc_stop(s, j, n);
+            buf = str_cat(buf, ts_sub(s, i, stop - i));
+            saw_escape = true;
+            i = stop;
+        } else {
+            let j: i64 = i;
+            while j < n && ts_byte(s, j) != 27 {
+                j = j + 1;
+            }
+            let run: Str = ts_sub(s, i, j - i);
+            let gs: Vec<Str> = ts_graphemes_t(t, run);
+            let k: i64 = 0;
+            while k < len(gs) && !stopped {
+                let next: i64 = ts_string_width_t(t, gs[k]);
+                if used + next > width {
+                    stopped = true;
+                } else {
+                    buf = str_cat(buf, gs[k]);
+                    used = used + next;
+                };
+                k = k + 1;
+            }
+            i = j;
+        };
+    }
+    if saw_escape {
+        buf = str_cat(buf, ts_esc_reset());
+    };
+    return buf;
+}
+
+fn ts_take_osc_stop(s: Str, j: i64, n: i64) -> i64 {
+    if j < n && ts_byte(s, j) == 27 { return ts_min(n, j + 2); };
+    return ts_min(n, j + 1);
+}
+
+fn ts_esc_reset() -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push(27); b.push(91); b.push(48); b.push(109);
+    return str_from_vec(b);
+}
+
+fn ts_truncate(width: i64, s: Str) -> Str {
+    let t: TsTables = ts_tables();
+    if ts_string_width_t(&t, s) <= width { return s; };
+    return ts_take_width_t(&t, s, width);
+}
+
+fn ts_take_width(s: Str, width: i64) -> Str {
+    let t: TsTables = ts_tables();
+    return ts_take_width_t(&t, s, width);
+}
+
+fn ts_take_end_width_t(t: &TsTables, s: Str, width: i64) -> Str {
+    if width <= 0 { return ts_lit(""); };
+    if ts_string_width_t(t, s) <= width { return s; };
+    let gs: Vec<Str> = ts_graphemes_t(t, s);
+    let acc: Vec<Str> = Vec::new();
+    let used: i64 = 0;
+    let i: i64 = len(gs) - 1;
+    let done: bool = false;
+    while i >= 0 && !done {
+        let next: i64 = ts_string_width_t(t, gs[i]);
+        if used + next > width {
+            done = true;
+        } else {
+            acc.push(gs[i]);
+            used = used + next;
+            i = i - 1;
+        };
+    }
+    let out: Str = ts_lit("");
+    let j: i64 = len(acc) - 1;
+    while j >= 0 {
+        out = str_cat(out, acc[j]);
+        j = j - 1;
+    }
+    return out;
+}
+
+fn ts_truncate_basename_t(t: &TsTables, value: Str, max_width: i64) -> Str {
+    if ts_string_width_t(t, value) <= max_width { return value; };
+    if max_width <= 1 { return ts_take_width_t(t, ts_lit("…"), max_width); };
+    let dot: i64 = ts_rindex_byte(value, 46);
+    let has_dot: bool = dot > 0;
+    let extension: Str = ts_lit("");
+    if has_dot { extension = ts_sub(value, dot, ts_len(value) - dot); };
+    let extension_width: i64 = ts_string_width_t(t, extension);
+    if extension_width >= max_width {
+        return str_cat(ts_lit("…"), ts_take_end_width_t(t, extension, max_width - 1));
+    };
+    let stem: Str = value;
+    if has_dot { stem = ts_sub(value, 0, dot); };
+    return ts_cat3(ts_take_width_t(t, stem, max_width - extension_width - 1), ts_lit("…"), extension);
+}
+
+struct TsDrive {
+    has: bool,
+    drive: Str,
+    sep: Str,
+}
+
+struct TsUnc {
+    has: bool,
+    prefix: Str,
+    host: Str,
+    sep: Str,
+    share: Str,
+}
+
+fn ts_is_sep(b: i64) -> bool { return b == 47 || b == 92; }
+
+fn ts_is_alpha(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+fn ts_file_drive(value: Str) -> TsDrive {
+    let len_v: i64 = ts_len(value);
+    if len_v >= 3 && ts_is_alpha(ts_byte(value, 0)) && ts_byte(value, 1) == 58 && ts_is_sep(ts_byte(value, 2)) {
+        return TsDrive { has: true, drive: ts_sub(value, 0, 2), sep: ts_sub(value, 2, 1) };
+    };
+    return TsDrive { has: false, drive: ts_lit(""), sep: ts_lit("") };
+}
+
+fn ts_file_unc(value: Str) -> TsUnc {
+    let none: TsUnc = TsUnc { has: false, prefix: ts_lit(""), host: ts_lit(""), sep: ts_lit(""), share: ts_lit("") };
+    let len_v: i64 = ts_len(value);
+    if len_v < 2 || !ts_is_sep(ts_byte(value, 0)) || !ts_is_sep(ts_byte(value, 1)) {
+        return none;
+    };
+    let rest: Str = ts_sub(value, 2, len_v - 2);
+    let ia: i64 = ts_index_byte(rest, 47);
+    let ib: i64 = ts_index_byte(rest, 92);
+    if ia < 0 && ib < 0 { return none; };
+    let sep_at: i64 = ts_min(ts_opt_index(ia), ts_opt_index(ib));
+    let host: Str = ts_sub(rest, 0, sep_at);
+    let after: Str = ts_sub(rest, sep_at + 1, ts_len(rest) - sep_at - 1);
+    let ja: i64 = ts_index_byte(after, 47);
+    let jb: i64 = ts_index_byte(after, 92);
+    let share_end: i64 = ts_min(ts_opt_index(ja), ts_opt_index(jb));
+    if ts_len(host) == 0 || share_end == 0 { return none; };
+    let share: Str = after;
+    if share_end != 4611686018427387903 {
+        share = ts_sub(after, 0, share_end);
+    };
+    if ts_len(share) == 0 { return none; };
+    return TsUnc { has: true, prefix: ts_sub(value, 0, 2), host: host, sep: ts_sub(rest, sep_at, 1), share: share };
+}
+
+fn ts_opt_index(i: i64) -> i64 {
+    if i < 0 { return 4611686018427387903; };
+    return i;
+}
+
+fn ts_truncate_file_path_t(t: &TsTables, value: Str, max_width: i64) -> Str {
+    if max_width <= 0 { return ts_lit(""); };
+    if ts_string_width_t(t, value) <= max_width { return value; };
+    let len_v: i64 = ts_len(value);
+    let drive: TsDrive = ts_file_drive(value);
+    let unc: TsUnc = ts_file_unc(value);
+    let windows: bool = drive.has || unc.has || (ts_index_byte(value, 47) < 0 && ts_index_byte(value, 92) >= 0);
+    let separator: Str = ts_file_separator(&drive, &unc, windows);
+    let root: Str = ts_lit("");
+    let source: Str = value;
+    if drive.has {
+        root = str_cat(drive.drive, drive.sep);
+        source = ts_sub(value, 3, len_v - 3);
+    } else if unc.has {
+        root = ts_unc_root(&unc);
+        let consumed: i64 = ts_min(len_v, ts_len(root));
+        source = ts_sub(value, consumed, len_v - consumed);
+    } else if len_v > 0 && ts_byte(value, 0) == 47 {
+        root = ts_lit("/");
+        source = ts_sub(value, 1, len_v - 1);
+    };
+    let segments: Vec<Str> = ts_file_segments(source, separator, windows);
+    let basename: Str = value;
+    if len(segments) > 0 { basename = segments[len(segments) - 1]; };
+    if len(segments) < 2 {
+        let root_width: i64 = ts_string_width_t(t, root);
+        if root_width >= max_width { return ts_take_width_t(t, root, max_width); };
+        return str_cat(root, ts_truncate_basename_t(t, basename, max_width - root_width));
+    };
+    let prefix: Str = ts_cat3(root, ts_lit("…"), separator);
+    let basename_width: i64 = max_width - ts_string_width_t(t, prefix);
+    if basename_width <= 0 { return ts_take_width_t(t, prefix, max_width); };
+    let compact: Str = ts_truncate_basename_t(t, basename, basename_width);
+    if !str_equal(compact, basename) { return str_cat(prefix, compact); };
+    return ts_file_compact_join(t, &segments, prefix, separator, basename, max_width);
+}
+
+fn ts_file_separator(drive: &TsDrive, unc: &TsUnc, windows: bool) -> Str {
+    if drive.has { return drive.sep; };
+    if unc.has && str_equal(unc.prefix, ts_lit("//")) { return ts_lit("/"); };
+    if windows { return ts_lit("\\"); };
+    return ts_lit("/");
+}
+
+fn ts_unc_root(unc: &TsUnc) -> Str {
+    let out: Str = str_cat(unc.prefix, unc.host);
+    out = str_cat(out, unc.sep);
+    out = str_cat(out, unc.share);
+    out = str_cat(out, unc.sep);
+    return out;
+}
+
+fn ts_file_segments(source: Str, separator: Str, windows: bool) -> Vec<Str> {
+    let sep_byte: i64 = ts_byte(separator, 0);
+    let first: Vec<Str> = ts_split_char(source, sep_byte);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(first) {
+        if windows {
+            let other: i64 = 47;
+            if sep_byte == 47 { other = 92; };
+            let subs: Vec<Str> = ts_split_char(first[i], other);
+            let j: i64 = 0;
+            while j < len(subs) {
+                if ts_len(subs[j]) > 0 { out.push(subs[j]); };
+                j = j + 1;
+            }
+        } else {
+            if ts_len(first[i]) > 0 { out.push(first[i]); };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ts_file_compact_join(t: &TsTables, segments: &Vec<Str>, prefix: Str, separator: Str, basename: Str, max_width: i64) -> Str {
+    let separator_width: i64 = ts_string_width_t(t, separator);
+    let selected: Vec<Str> = Vec::new();
+    selected.push(basename);
+    let width: i64 = ts_string_width_t(t, str_cat(prefix, basename));
+    let i: i64 = len(segments) - 2;
+    let done: bool = false;
+    while i >= 0 && !done {
+        let segment: Str = segments[i];
+        let next: i64 = ts_string_width_t(t, segment) + separator_width;
+        if width + next > max_width {
+            let available: i64 = max_width - width - separator_width;
+            if available > 1 {
+                ts_vec_prepend(&selected, str_cat(ts_take_width_t(t, segment, available - 1), ts_lit("…")));
+            };
+            done = true;
+        } else {
+            ts_vec_prepend(&selected, segment);
+            width = width + next;
+            i = i - 1;
+        };
+    }
+    return str_cat(prefix, ts_join(&selected, separator));
+}
+
+fn ts_vec_prepend(v: &Vec<Str>, item: Str) {
+    v.push(item);
+    let i: i64 = len(v) - 1;
+    while i > 0 {
+        let tmp: Str = v[i - 1];
+        v[i - 1] = v[i];
+        v[i] = tmp;
+        i = i - 1;
+    }
+}
+
+fn ts_truncate_file_path(value: Str, max_width: i64) -> Str {
+    let t: TsTables = ts_tables();
+    return ts_truncate_file_path_t(&t, value, max_width);
+}
+fn ts_extend_table() -> Vec<i64> {
+    let s: Str = ts_lit("768,879,1155,1161,1425,1469,1471,1471,1473,1474,1476,1479,1552,1562,1611,1631,1648,1648,1750,1756,1759,1764,1767,1768,1770,1773,1809,1809,1840,1866,1958,1968,2027,2035,2070,2073,2075,2083,2085,2087,2089,2093,2137,2139,2259,2306,2362,2362,2364,2364,2369,2376,2381,2381,2385,2391,2402,2403,2433,2433,2492,2492,2497,2500,2509,2509,2530,2531,2561,2562,2620,2620,2625,2626,2631,2632,2635,2637,2641,2641,2672,2673,2677,2677,2689,2690,2748,2748,2753,2757,2759,2760,2765,2765,2786,2787,2817,2817,2876,2876,2879,2879,2881,2884,2893,2893,2902,2902,2914,2915,2946,2946,3008,3008,3021,3021,3072,3072,3134,3136,3142,3144,3146,3149,3157,3158,3170,3171,3201,3201,3260,3260,3263,3263,3270,3270,3276,3277,3298,3299");
+    s = str_cat(s, ts_lit(",3329,3329,3393,3396,3405,3405,3426,3427,3530,3530,3538,3540,3542,3542,3633,3633,3636,3642,3655,3662,3761,3761,3764,3769,3771,3772,3784,3789,3864,3865,3893,3893,3895,3895,3897,3897,3953,3966,3968,3972,3974,3975,3981,3991,3993,4028,4038,4038,4141,4144,4146,4151,4153,4154,4157,4158,4184,4185,4190,4192,4209,4212,4226,4226,4229,4230,4237,4237,4253,4253,4448,4607,4957,4959,5906,5908,5938,5940,5970,5971,6002,6003,6068,6069,6071,6077,6086,6086,6089,6099,6109,6109,6155,6158,6313,6313,6432,6434,6439,6440,6450,6450,6457,6459,6679,6680,6683,6683,6742,6742,6744,6750,6752,6752,6754,6754,6757,6764,6771,6780,6783,6783,6832,6846,6912,6915,6964,6964,6966,6970,6972,6972,6978,6978,7019,7027,7040,7041,7074,7077"));
+    s = str_cat(s, ts_lit(",7080,7081,7083,7085,7142,7142,7144,7145,7149,7149,7151,7153,7212,7219,7222,7223,7376,7378,7380,7392,7394,7400,7405,7405,7412,7412,7416,7417,7616,7669,7676,7679,8204,8204,8400,8432,11503,11505,11647,11647,11744,11775,12330,12335,12441,12442,42607,42610,42612,42621,42654,42655,42736,42737,43010,43010,43014,43014,43019,43019,43045,43046,43204,43204,43232,43249,43302,43309,43335,43345,43392,43394,43443,43443,43446,43449,43452,43452,43493,43493,43561,43566,43569,43570,43573,43574,43587,43587,43596,43596,43644,43644,43696,43696,43698,43700,43703,43704,43710,43711,43713,43713,43756,43757,43766,43766,44005,44005,44008,44008,44013,44013,64286,64286,65024,65039,65056,65071,66045,66045,66272,66272"));
+    s = str_cat(s, ts_lit(",66422,66426,68097,68099,68101,68102,68108,68111,68152,68154,68159,68159,68325,68326,69633,69633,69688,69702,69744,69744,69747,69748,69759,69761,69811,69814,69817,69818,69888,69890,69927,69931,69933,69940,70003,70003,70016,70017,70070,70078,70090,70092,70191,70193,70196,70196,70198,70199,70367,70367,70371,70378,70400,70401,70460,70460,70464,70464,70502,70508,70512,70516,70712,70719,70722,70724,70726,70726,70835,70840,70842,70842,70847,70848,70850,70851,71090,71093,71100,71101,71103,71104,71132,71133,71219,71226,71229,71229,71231,71232,71339,71339,71341,71341,71344,71349,71351,71351,71453,71455,71458,71461,71463,71467,72193,72202,72243,72248,72251,72254,72263,72263,72273,72278,72281,72283"));
+    s = str_cat(s, ts_lit(",72330,72342,72344,72345,72752,72758,72760,72765,72767,72767,72850,72871,72874,72880,72882,72883,72885,72886,92912,92916,92976,92982,94031,94031,94095,94098,94180,94180,113821,113822,119143,119145,119163,119170,119173,119179,119210,119213,119362,119364,121344,121398,121403,121452,121461,121461,121476,121476,121499,121503,121505,121519,125136,125142,917760,917999"));
+    return ts_parse_ranges(s);
+}
+
+fn ts_spacing_table() -> Vec<i64> {
+    let s: Str = ts_lit("2307,2307,2363,2363,2366,2368,2377,2380,2382,2383,2434,2435,2494,2496,2503,2504,2507,2508,2519,2519,2563,2563,2622,2624,2691,2691,2750,2752,2761,2761,2763,2764,2818,2819,2878,2878,2880,2880,2887,2888,2891,2892,2903,2903,3006,3007,3009,3010,3014,3016,3018,3020,3031,3031,3073,3075,3137,3140,3202,3203,3262,3262,3264,3268,3271,3272,3274,3275,3285,3286,3330,3331,3390,3392,3398,3400,3402,3404,3415,3415,3458,3458,3530,3530,3535,3537,3544,3551,3570,3571,3634,3635,3653,3654,3762,3763,3781,3782,3902,3902,3903,3903,3967,3967,4139,4140,4145,4145,4152,4152,4155,4156,4182,4183,4194,4196,4199,4205,4227,4228,4231,4236,4239,4239,4250,4252,6070,6070,6078,6085,6087,6088,6435,6438,6441,6443,6448,6449,6451,6456");
+    s = str_cat(s, ts_lit(",6576,6592,6600,6601,6681,6682,6741,6741,6743,6743,6753,6753,6755,6756,6765,6770,6916,6916,6965,6965,6971,6971,6973,6977,6979,6980,7042,7042,7073,7073,7078,7079,7082,7082,7143,7143,7146,7148,7150,7150,7154,7155,7204,7211,7220,7221,7393,7393,7415,7415,12334,12335,42888,42888,43043,43044,43047,43047,43136,43137,43188,43203,43346,43347,43395,43395,43444,43445,43450,43451,43454,43456,43494,43494,43567,43568,43571,43572,43584,43586,43643,43643,43697,43697,43701,43702,43705,43709,43712,43712,43714,43714,43739,43741,44003,44004,44006,44007,44009,44010,44012,44012,69635,69635,69762,69762,69808,69810,69815,69816,69891,69891,70018,70018,70067,70069,70079,70080,70082,70083,70089,70089,70094,70095,70188"));
+    s = str_cat(s, ts_lit(",70190,70194,70195,70197,70197,70368,70370,70402,70403,70461,70462,70463,70463,70465,70472,70475,70476,70487,70487,70493,70497,70709,70711,70720,70721,70725,70725,70833,70834,70841,70841,70843,70846,70849,70849,71087,71089,71096,71099,71102,71102,71105,71131,71216,71218,71227,71228,71230,71230,71235,71235,71245,71245,71350,71350,71424,71425,71428,71428,71456,71457,71462,71462,72203,72242,72249,72250,72255,72262,72264,72266,72279,72280,72284,72323,72326,72329,72343,72343,72748,72751,72766,72766,72768,72773,72784,72812,72850,72850,92981,92981,94033,94078,94099,94111,94179,94179,113823,113823,119141,119142,119149,119154"));
+    return ts_parse_ranges(s);
+}
+
+fn ts_prepend_table() -> Vec<i64> {
+    let s: Str = ts_lit("1536,1541,1757,1757,1807,1807,2192,2193,2274,2274,3406,3406,68102,68107,68117,68117,68152,68154,68159,68159,68325,68326,69821,69821,69837,69837,70080,70080,70082,70085,70089,70089,70096,70096,113824,113827,119155,119162");
+    return ts_parse_ranges(s);
+}
+
+fn ts_pictographic_table() -> Vec<i64> {
+    let s: Str = ts_lit("169,169,174,174,8252,8252,8265,8265,8482,8482,8505,8505,8596,8601,8617,8618,8986,8987,9000,9000,9096,9096,9167,9167,9193,9203,9208,9210,9410,9410,9642,9643,9654,9654,9664,9664,9723,9726,9728,10175,10548,10549,11013,11015,11035,11036,11088,11088,11093,11093,12336,12336,12349,12349,12951,12951,12953,12953,126976,129791");
+    return ts_parse_ranges(s);
+}
+
+fn ts_wide_table() -> Vec<i64> {
+    let s: Str = ts_lit("4352,4447,8986,8987,9001,9002,9193,9196,9200,9200,9203,9203,9725,9726,9748,9749,9800,9811,9855,9855,9875,9875,9889,9889,9898,9899,9917,9918,9924,9925,9934,9934,9940,9940,9962,9962,9970,9971,9973,9973,9978,9978,9981,9981,9989,9989,9994,9995,10024,10024,10060,10060,10062,10062,10067,10069,10071,10071,10133,10135,10160,10160,10175,10175,11035,11036,11088,11088,11093,11093,11904,12350,12353,13311,13312,19903,19968,40959,40960,42191,44032,55203,63744,64255,65040,65049,65072,65106,65108,65126,65128,65131,65280,65376,65504,65510,94176,94180,94208,100343,100352,101589,101632,101640,110576,110579,110581,110587,110589,110590,110592,110930,110948,110951,110960,111355,126980,126980,127183,127183,127374");
+    s = str_cat(s, ts_lit(",127374,127377,127386,127488,127490,127504,127547,127552,127560,127568,127569,127584,127589,127744,127776,127789,127797,127799,127868,127870,127891,127904,127946,127951,127955,127968,127984,127988,127988,127992,128062,128064,128064,128066,128252,128255,128317,128331,128334,128336,128359,128378,128378,128405,128406,128420,128420,128507,128591,128640,128709,128716,128716,128720,128722,128725,128727,128732,128735,128747,128748,128756,128764,128992,129003,129008,129008,129292,129338,129340,129349,129351,129535,129648,129652,129656,129660,129664,129670,129680,129708,129712,129722,129728,129733,129744,129753,129760,129767,129776,129782,131072,196605,196608,262141"));
+    return ts_parse_ranges(s);
+}
+
+// ---------- Tui_dialog face ----------
+
+enum TsKind {
+    Commands,
+    Model,
+    Agent,
+    Sessions,
+}
+
+enum TsSize {
+    Medium,
+    Large,
+    Xlarge,
+}
+
+enum TsKey {
+    Char(Str),
+    Enter,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    CtrlP,
+    CtrlN,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Backspace,
+    CtrlC,
+    CtrlR,
+    CtrlD,
+    Tab,
+    Other,
+}
+
+fn ts_dialog_width(size: TsSize) -> i64 {
+    return match size {
+        TsSize::Medium => { 60 },
+        TsSize::Large => { 88 },
+        TsSize::Xlarge => { 116 }
+    };
+}
+
+fn ts_dialog_inset() -> i64 { return 3; }
+
+struct TsItem {
+    value: Str,
+    title: Str,
+    description: Option<Str>,
+    search_description: Option<Str>,
+    footer: Option<Str>,
+    search_footer: Option<Str>,
+    category: Option<Str>,
+    search_text: Str,
+    current: bool,
+    disabled: bool,
+    suggested: bool,
+    footer_danger: bool,
+    footer_selected_only: bool,
+    details: Vec<Str>,
+    detail: Option<Str>,
+    gutter: Option<Str>,
+    footer_warning: bool,
+    row_bg: Option<TtColor>,
+    row_fg: Option<TtColor>,
+}
+
+fn ts_item_new(value: Str, title: Str) -> TsItem {
+    return TsItem {
+        value: value,
+        title: title,
+        description: None,
+        search_description: None,
+        footer: None,
+        search_footer: None,
+        category: None,
+        search_text: ts_lit(""),
+        current: false,
+        disabled: false,
+        suggested: false,
+        footer_danger: false,
+        footer_selected_only: false,
+        details: Vec::new(),
+        detail: None,
+        gutter: None,
+        footer_warning: false,
+        row_bg: None,
+        row_fg: None,
+    };
+}
+
+fn ts_item_clone(item: &TsItem) -> TsItem {
+    let details: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(item.details) {
+        details.push(item.details[i]);
+        i = i + 1;
+    }
+    return TsItem {
+        value: item.value,
+        title: item.title,
+        description: item.description,
+        search_description: item.search_description,
+        footer: item.footer,
+        search_footer: item.search_footer,
+        category: item.category,
+        search_text: item.search_text,
+        current: item.current,
+        disabled: item.disabled,
+        suggested: item.suggested,
+        footer_danger: item.footer_danger,
+        footer_selected_only: item.footer_selected_only,
+        details: details,
+        detail: item.detail,
+        gutter: item.gutter,
+        footer_warning: item.footer_warning,
+        row_bg: item.row_bg,
+        row_fg: item.row_fg,
+    };
+}
+
+struct TsAction {
+    title: Str,
+    key_label: Str,
+}
+
+struct TsDialogState {
+    kind: TsKind,
+    title: Str,
+    title_placeholder: Str,
+    options: Vec<TsItem>,
+    filter: Str,
+    selected: i64,
+    current: Option<Str>,
+    flat: bool,
+    filter_threshold_bits: u64,
+    size: TsSize,
+    footer_actions: Vec<TsAction>,
+    footer_secondary: i64,
+    navigated: bool,
+    scroll_offset: i64,
+    scroll_reveal: bool,
+    description: Option<Str>,
+    search_in_title: bool,
+    render_filter: bool,
+    empty_view: Option<Str>,
+    no_match_view: Option<Str>,
+    empty_error: bool,
+    skip_filter: bool,
+    buttons: Vec<Str>,
+    footer_text: Option<Str>,
+    hide_list: bool,
+    centered: bool,
+    fit: bool,
+    new_designs: bool,
+    // Theme stored as exact encoded bytes (see ts_theme_encode) to keep
+    // state copies under the fn-size guard; create always encodes
+    // params.theme, mirroring the OCaml record field.
+    theme_bytes: Vec<u8>,
+    color_enabled: bool,
+}
+
+struct TsDialogParams {
+    flat: bool,
+    filter_threshold_bits: u64,
+    current: Option<Str>,
+    size: TsSize,
+    footer_actions: Vec<TsAction>,
+    footer_secondary: i64,
+    description: Option<Str>,
+    search_in_title: bool,
+    render_filter: bool,
+    empty_view: Option<Str>,
+    no_match_view: Option<Str>,
+    empty_error: bool,
+    skip_filter: bool,
+    buttons: Vec<Str>,
+    footer_text: Option<Str>,
+    hide_list: bool,
+    centered: bool,
+    fit: bool,
+    new_designs: bool,
+    theme: TtTheme,
+    color_enabled: bool,
+    kind: TsKind,
+    title: Str,
+    title_placeholder: Str,
+}
+
+
+// ---- theme byte encoding (exact roundtrip; keeps state/panel copies
+// under the fn-size guard). Format: name (i64 len + bytes), mode byte,
+// hue scales (9 x scale), categorical (count + scales), then colors in
+// record order. i64 = 8-byte little-endian two's complement.
+
+fn ts_enc_i64(out: &Vec<u8>, v: i64) {
+    let u: u64 = v as u64;
+    let k: i64 = 0;
+    while k < 8 {
+        out.push(((u >> (k * 8)) & 255) as u8);
+        k = k + 1;
+    }
+}
+
+fn ts_enc_color(out: &Vec<u8>, c: TtColor) {
+    ts_enc_i64(out, c.r);
+    ts_enc_i64(out, c.g);
+    ts_enc_i64(out, c.b);
+    ts_enc_i64(out, c.a);
+}
+
+fn ts_enc_stateful(out: &Vec<u8>, s: &TtStateful) {
+    ts_enc_color(out, s.base);
+    ts_enc_color(out, s.hovered);
+    ts_enc_color(out, s.focused);
+    ts_enc_color(out, s.pressed);
+    ts_enc_color(out, s.selected);
+    ts_enc_color(out, s.disabled);
+}
+
+fn ts_enc_feedback(out: &Vec<u8>, f: &TtFeedback) {
+    ts_enc_color(out, f.base);
+    ts_enc_color(out, f.muted);
+}
+
+fn ts_enc_scale(out: &Vec<u8>, scale: &TtScale) {
+    ts_enc_i64(out, len(scale.entries));
+    let i: i64 = 0;
+    while i < len(scale.entries) {
+        ts_enc_i64(out, scale.entries[i].step);
+        ts_enc_color(out, scale.entries[i].color);
+        i = i + 1;
+    }
+}
+
+fn ts_theme_encode(theme: &TtTheme) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    ts_theme_encode_a(&out, theme);
+    ts_theme_encode_b(&out, theme);
+    ts_theme_encode_c(&out, theme);
+    return out;
+}
+
+fn ts_theme_encode_a(out: &Vec<u8>, theme: &TtTheme) {
+    ts_enc_i64(out, ts_len(theme.name));
+    let i: i64 = 0;
+    while i < ts_len(theme.name) {
+        out.push(ts_byte(theme.name, i) as u8);
+        i = i + 1;
+    }
+    match theme.mode {
+        TtMode::Light => { out.push(0 as u8); },
+        TtMode::Dark => { out.push(1 as u8); }
+    };
+    ts_enc_scale(out, &theme.hue.gray);
+    ts_enc_scale(out, &theme.hue.blue);
+    ts_enc_scale(out, &theme.hue.orange);
+    ts_enc_scale(out, &theme.hue.purple);
+    ts_enc_scale(out, &theme.hue.red);
+    ts_enc_scale(out, &theme.hue.green);
+    ts_enc_scale(out, &theme.hue.accent);
+    ts_enc_scale(out, &theme.hue.interactive);
+    ts_enc_scale(out, &theme.hue.neutral);
+    ts_enc_i64(out, len(theme.categorical));
+    let k: i64 = 0;
+    while k < len(theme.categorical) {
+        ts_enc_scale(out, &theme.categorical[k]);
+        k = k + 1;
+    }
+}
+
+fn ts_theme_encode_b(out: &Vec<u8>, theme: &TtTheme) {
+    ts_enc_color(out, theme.text_base);
+    ts_enc_color(out, theme.text_muted);
+    ts_enc_color(out, theme.text_faint);
+    ts_enc_color(out, theme.text_selection);
+    ts_enc_stateful(out, &theme.text_action_primary);
+    ts_enc_stateful(out, &theme.text_action_secondary);
+    ts_enc_stateful(out, &theme.text_action_destructive);
+    ts_enc_stateful(out, &theme.text_formfield);
+    ts_enc_feedback(out, &theme.text_feedback_error);
+    ts_enc_feedback(out, &theme.text_feedback_warning);
+    ts_enc_feedback(out, &theme.text_feedback_success);
+    ts_enc_feedback(out, &theme.text_feedback_info);
+    ts_enc_color(out, theme.background_base);
+    ts_enc_color(out, theme.background_selection);
+    ts_enc_color(out, theme.background_raised_base);
+    ts_enc_color(out, theme.background_raised_high);
+    ts_enc_color(out, theme.background_raised_max);
+    ts_enc_stateful(out, &theme.background_action_primary);
+    ts_enc_stateful(out, &theme.background_action_secondary);
+    ts_enc_stateful(out, &theme.background_action_destructive);
+    ts_enc_stateful(out, &theme.background_formfield);
+    ts_enc_color(out, theme.background_feedback_error);
+    ts_enc_color(out, theme.background_feedback_warning);
+    ts_enc_color(out, theme.background_feedback_success);
+    ts_enc_color(out, theme.background_feedback_info);
+    ts_enc_color(out, theme.border_base);
+    ts_enc_color(out, theme.scrollbar_base);
+}
+
+fn ts_theme_encode_c(out: &Vec<u8>, theme: &TtTheme) {
+    ts_enc_color(out, theme.diff.text_added);
+    ts_enc_color(out, theme.diff.text_removed);
+    ts_enc_color(out, theme.diff.text_context);
+    ts_enc_color(out, theme.diff.text_hunk_header);
+    ts_enc_color(out, theme.diff.background_added);
+    ts_enc_color(out, theme.diff.background_removed);
+    ts_enc_color(out, theme.diff.background_context);
+    ts_enc_color(out, theme.diff.highlight_added);
+    ts_enc_color(out, theme.diff.highlight_removed);
+    ts_enc_color(out, theme.diff.line_number_text);
+    ts_enc_color(out, theme.diff.line_number_background_added);
+    ts_enc_color(out, theme.diff.line_number_background_removed);
+    ts_enc_color(out, theme.find_text_current);
+    ts_enc_color(out, theme.find_background_match);
+    ts_enc_color(out, theme.find_background_current);
+    ts_enc_color(out, theme.syntax.comment);
+    ts_enc_color(out, theme.syntax.keyword);
+    ts_enc_color(out, theme.syntax.function_);
+    ts_enc_color(out, theme.syntax.variable);
+    ts_enc_color(out, theme.syntax.string_);
+    ts_enc_color(out, theme.syntax.number);
+    ts_enc_color(out, theme.syntax.type_);
+    ts_enc_color(out, theme.syntax.operator);
+    ts_enc_color(out, theme.syntax.punctuation);
+    ts_enc_color(out, theme.markdown.text);
+    ts_enc_color(out, theme.markdown.heading);
+    ts_enc_color(out, theme.markdown.link);
+    ts_enc_color(out, theme.markdown.link_text);
+    ts_enc_color(out, theme.markdown.code);
+    ts_enc_color(out, theme.markdown.block_quote);
+    ts_enc_color(out, theme.markdown.emphasis);
+    ts_enc_color(out, theme.markdown.strong);
+    ts_enc_color(out, theme.markdown.horizontal_rule);
+    ts_enc_color(out, theme.markdown.list_item);
+    ts_enc_color(out, theme.markdown.list_enumeration);
+    ts_enc_color(out, theme.markdown.image);
+    ts_enc_color(out, theme.markdown.image_text);
+    ts_enc_color(out, theme.markdown.code_block);
+    ts_enc_color(out, theme.dialog_background_base);
+    ts_enc_color(out, theme.dialog_background_raised_high);
+    ts_enc_color(out, theme.dialog_action_hovered);
+    ts_enc_color(out, theme.dialog_footer_text_muted);
+}
+
+struct TsThemeCursor {
+    pos: i64,
+}
+
+fn ts_dec_i64(bytes: &Vec<u8>, dec: &TsThemeCursor) -> i64 {
+    let u: u64 = 0;
+    let k: i64 = 0;
+    while k < 8 {
+        u = u | ((bytes[dec.pos + k] as u64) << (k * 8));
+        k = k + 1;
+    }
+    dec.pos = dec.pos + 8;
+    return u as i64;
+}
+
+fn ts_dec_color(bytes: &Vec<u8>, dec: &TsThemeCursor) -> TtColor {
+    let r: i64 = ts_dec_i64(bytes, dec);
+    let g: i64 = ts_dec_i64(bytes, dec);
+    let b: i64 = ts_dec_i64(bytes, dec);
+    let a: i64 = ts_dec_i64(bytes, dec);
+    return TtColor { r: r, g: g, b: b, a: a };
+}
+
+fn ts_dec_stateful(bytes: &Vec<u8>, dec: &TsThemeCursor) -> TtStateful {
+    let base: TtColor = ts_dec_color(bytes, dec);
+    let hovered: TtColor = ts_dec_color(bytes, dec);
+    let focused: TtColor = ts_dec_color(bytes, dec);
+    let pressed: TtColor = ts_dec_color(bytes, dec);
+    let selected: TtColor = ts_dec_color(bytes, dec);
+    let disabled: TtColor = ts_dec_color(bytes, dec);
+    return TtStateful {
+        base: base, hovered: hovered, focused: focused,
+        pressed: pressed, selected: selected, disabled: disabled,
+    };
+}
+
+fn ts_dec_feedback(bytes: &Vec<u8>, dec: &TsThemeCursor) -> TtFeedback {
+    let base: TtColor = ts_dec_color(bytes, dec);
+    let muted: TtColor = ts_dec_color(bytes, dec);
+    return TtFeedback { base: base, muted: muted };
+}
+
+fn ts_dec_scale(bytes: &Vec<u8>, dec: &TsThemeCursor) -> TtScale {
+    let count: i64 = ts_dec_i64(bytes, dec);
+    let entries: Vec<TtHueEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < count {
+        let step: i64 = ts_dec_i64(bytes, dec);
+        let color: TtColor = ts_dec_color(bytes, dec);
+        entries.push(TtHueEntry { step: step, color: color });
+        i = i + 1;
+    }
+    return TtScale { entries: entries };
+}
+
+fn ts_theme_decode(bytes: &Vec<u8>) -> TtTheme {
+    let theme: TtTheme = tt_default();
+    let dec: TsThemeCursor = TsThemeCursor { pos: 0 };
+    ts_theme_decode_a(&theme, bytes, &dec);
+    ts_theme_decode_b(&theme, bytes, &dec);
+    ts_theme_decode_c(&theme, bytes, &dec);
+    return theme;
+}
+
+fn ts_theme_decode_a(theme: &TtTheme, bytes: &Vec<u8>, dec: &TsThemeCursor) {
+    let name_len: i64 = ts_dec_i64(bytes, dec);
+    let name_bytes: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < name_len {
+        name_bytes.push(bytes[dec.pos]);
+        dec.pos = dec.pos + 1;
+        i = i + 1;
+    }
+    theme.name = str_from_vec(name_bytes);
+    let mode_byte: u8 = bytes[dec.pos];
+    dec.pos = dec.pos + 1;
+    if mode_byte == 0 { theme.mode = TtMode::Light; } else { theme.mode = TtMode::Dark; };
+    theme.hue.gray = ts_dec_scale(bytes, dec);
+    theme.hue.blue = ts_dec_scale(bytes, dec);
+    theme.hue.orange = ts_dec_scale(bytes, dec);
+    theme.hue.purple = ts_dec_scale(bytes, dec);
+    theme.hue.red = ts_dec_scale(bytes, dec);
+    theme.hue.green = ts_dec_scale(bytes, dec);
+    theme.hue.accent = ts_dec_scale(bytes, dec);
+    theme.hue.interactive = ts_dec_scale(bytes, dec);
+    theme.hue.neutral = ts_dec_scale(bytes, dec);
+    let cat_count: i64 = ts_dec_i64(bytes, dec);
+    let categorical: Vec<TtScale> = Vec::new();
+    let k: i64 = 0;
+    while k < cat_count {
+        categorical.push(ts_dec_scale(bytes, dec));
+        k = k + 1;
+    }
+    theme.categorical = categorical;
+}
+
+fn ts_theme_decode_b(theme: &TtTheme, bytes: &Vec<u8>, dec: &TsThemeCursor) {
+    theme.text_base = ts_dec_color(bytes, dec);
+    theme.text_muted = ts_dec_color(bytes, dec);
+    theme.text_faint = ts_dec_color(bytes, dec);
+    theme.text_selection = ts_dec_color(bytes, dec);
+    theme.text_action_primary = ts_dec_stateful(bytes, dec);
+    theme.text_action_secondary = ts_dec_stateful(bytes, dec);
+    theme.text_action_destructive = ts_dec_stateful(bytes, dec);
+    theme.text_formfield = ts_dec_stateful(bytes, dec);
+    theme.text_feedback_error = ts_dec_feedback(bytes, dec);
+    theme.text_feedback_warning = ts_dec_feedback(bytes, dec);
+    theme.text_feedback_success = ts_dec_feedback(bytes, dec);
+    theme.text_feedback_info = ts_dec_feedback(bytes, dec);
+    theme.background_base = ts_dec_color(bytes, dec);
+    theme.background_selection = ts_dec_color(bytes, dec);
+    theme.background_raised_base = ts_dec_color(bytes, dec);
+    theme.background_raised_high = ts_dec_color(bytes, dec);
+    theme.background_raised_max = ts_dec_color(bytes, dec);
+    theme.background_action_primary = ts_dec_stateful(bytes, dec);
+    theme.background_action_secondary = ts_dec_stateful(bytes, dec);
+    theme.background_action_destructive = ts_dec_stateful(bytes, dec);
+    theme.background_formfield = ts_dec_stateful(bytes, dec);
+    theme.background_feedback_error = ts_dec_color(bytes, dec);
+    theme.background_feedback_warning = ts_dec_color(bytes, dec);
+    theme.background_feedback_success = ts_dec_color(bytes, dec);
+    theme.background_feedback_info = ts_dec_color(bytes, dec);
+    theme.border_base = ts_dec_color(bytes, dec);
+    theme.scrollbar_base = ts_dec_color(bytes, dec);
+}
+
+fn ts_theme_decode_c(theme: &TtTheme, bytes: &Vec<u8>, dec: &TsThemeCursor) {
+    theme.diff.text_added = ts_dec_color(bytes, dec);
+    theme.diff.text_removed = ts_dec_color(bytes, dec);
+    theme.diff.text_context = ts_dec_color(bytes, dec);
+    theme.diff.text_hunk_header = ts_dec_color(bytes, dec);
+    theme.diff.background_added = ts_dec_color(bytes, dec);
+    theme.diff.background_removed = ts_dec_color(bytes, dec);
+    theme.diff.background_context = ts_dec_color(bytes, dec);
+    theme.diff.highlight_added = ts_dec_color(bytes, dec);
+    theme.diff.highlight_removed = ts_dec_color(bytes, dec);
+    theme.diff.line_number_text = ts_dec_color(bytes, dec);
+    theme.diff.line_number_background_added = ts_dec_color(bytes, dec);
+    theme.diff.line_number_background_removed = ts_dec_color(bytes, dec);
+    theme.find_text_current = ts_dec_color(bytes, dec);
+    theme.find_background_match = ts_dec_color(bytes, dec);
+    theme.find_background_current = ts_dec_color(bytes, dec);
+    theme.syntax.comment = ts_dec_color(bytes, dec);
+    theme.syntax.keyword = ts_dec_color(bytes, dec);
+    theme.syntax.function_ = ts_dec_color(bytes, dec);
+    theme.syntax.variable = ts_dec_color(bytes, dec);
+    theme.syntax.string_ = ts_dec_color(bytes, dec);
+    theme.syntax.number = ts_dec_color(bytes, dec);
+    theme.syntax.type_ = ts_dec_color(bytes, dec);
+    theme.syntax.operator = ts_dec_color(bytes, dec);
+    theme.syntax.punctuation = ts_dec_color(bytes, dec);
+    theme.markdown.text = ts_dec_color(bytes, dec);
+    theme.markdown.heading = ts_dec_color(bytes, dec);
+    theme.markdown.link = ts_dec_color(bytes, dec);
+    theme.markdown.link_text = ts_dec_color(bytes, dec);
+    theme.markdown.code = ts_dec_color(bytes, dec);
+    theme.markdown.block_quote = ts_dec_color(bytes, dec);
+    theme.markdown.emphasis = ts_dec_color(bytes, dec);
+    theme.markdown.strong = ts_dec_color(bytes, dec);
+    theme.markdown.horizontal_rule = ts_dec_color(bytes, dec);
+    theme.markdown.list_item = ts_dec_color(bytes, dec);
+    theme.markdown.list_enumeration = ts_dec_color(bytes, dec);
+    theme.markdown.image = ts_dec_color(bytes, dec);
+    theme.markdown.image_text = ts_dec_color(bytes, dec);
+    theme.markdown.code_block = ts_dec_color(bytes, dec);
+    theme.dialog_background_base = ts_dec_color(bytes, dec);
+    theme.dialog_background_raised_high = ts_dec_color(bytes, dec);
+    theme.dialog_action_hovered = ts_dec_color(bytes, dec);
+    theme.dialog_footer_text_muted = ts_dec_color(bytes, dec);
+}
+
+fn ts_dialog_state_theme(state: &TsDialogState) -> TtTheme {
+    return ts_theme_decode(&state.theme_bytes);
+}
+
+fn ts_panel_theme(panel: &TsPanel) -> TtTheme {
+    return ts_theme_decode(&panel.theme_bytes);
+}
+
+
+fn ts_dialog_params_set_theme(p: &TsDialogParams, theme: &TtTheme) {
+    p.theme = ts_theme_clone(theme);
+}
+
+fn ts_panel_params_set_theme(p: &TsPanelParams, theme: &TtTheme) {
+    p.theme = ts_theme_clone(theme);
+}
+
+fn ts_dialog_params(kind: TsKind, title: Str, title_placeholder: Str) -> TsDialogParams {
+    let p: TsDialogParams = ts_dialog_params_blank();
+    p.kind = kind;
+    p.title = title;
+    p.title_placeholder = title_placeholder;
+    return p;
+}
+
+fn ts_dialog_params_blank() -> TsDialogParams {
+    let p: TsDialogParams = TsDialogParams {
+        flat: false,
+        filter_threshold_bits: f64_to_bits(0.0),
+        current: None,
+        size: TsSize::Medium,
+        footer_actions: Vec::new(),
+        footer_secondary: 0,
+        description: None,
+        search_in_title: false,
+        render_filter: true,
+        empty_view: None,
+        no_match_view: None,
+        empty_error: false,
+        skip_filter: false,
+        buttons: Vec::new(),
+        footer_text: None,
+        hide_list: false,
+        centered: false,
+        fit: false,
+        new_designs: true,
+        theme: ts_default_theme(),
+        color_enabled: true,
+        kind: TsKind::Commands,
+        title: ts_lit(""),
+        title_placeholder: ts_lit(""),
+    };
+    return p;
+}
+
+fn ts_default_theme() -> TtTheme {
+    return tt_default();
+}
+
+fn ts_group_order(items: &Vec<TsItem>) -> Vec<TsItem> {
+    let order: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let category: Str = ts_opt_str_or(&items[i].category, ts_lit(""));
+        if !ts_str_list_contains(&order, category) {
+            order.push(category);
+        };
+        i = i + 1;
+    }
+    let out: Vec<TsItem> = Vec::new();
+    let c: i64 = 0;
+    while c < len(order) {
+        let k: i64 = 0;
+        while k < len(items) {
+            if str_equal(ts_opt_str_or(&items[k].category, ts_lit("")), order[c]) {
+                out.push(ts_item_clone(&items[k]));
+            };
+            k = k + 1;
+        }
+        c = c + 1;
+    }
+    return out;
+}
+
+fn ts_opt_str_or(o: &Option<Str>, fallback: Str) -> Str {
+    return match o {
+        Some(s) => { s },
+        None => { fallback }
+    };
+}
+
+fn ts_dialog_create(p: &TsDialogParams, options: Vec<TsItem>) -> TsDialogState {
+    let state: TsDialogState = ts_dialog_state_blank();
+    ts_dialog_fill_a(&state, p);
+    ts_dialog_fill_b(&state, p);
+    ts_dialog_fill_c(&state, p, options);
+    return ts_dialog_finish(&state);
+}
+
+fn ts_dialog_finish(state: &TsDialogState) -> TsDialogState {
+    return state;
+}
+
+fn ts_dialog_fill_c(state: &TsDialogState, p: &TsDialogParams, options: Vec<TsItem>) {
+    state.options = options;
+    state.selected = ts_dialog_selected(p, &state.options);
+}
+
+fn ts_dialog_state_blank() -> TsDialogState {
+    let state: TsDialogState = TsDialogState {
+        kind: TsKind::Commands,
+        title: ts_lit(""),
+        title_placeholder: ts_lit(""),
+        options: Vec::new(),
+        filter: ts_lit(""),
+        selected: 0,
+        current: None,
+        flat: false,
+        filter_threshold_bits: f64_to_bits(0.0),
+        size: TsSize::Medium,
+        footer_actions: Vec::new(),
+        footer_secondary: 0,
+        navigated: false,
+        scroll_offset: 0,
+        scroll_reveal: true,
+        description: None,
+        search_in_title: false,
+        render_filter: true,
+        empty_view: None,
+        no_match_view: None,
+        empty_error: false,
+        skip_filter: false,
+        buttons: Vec::new(),
+        footer_text: None,
+        hide_list: false,
+        centered: false,
+        fit: false,
+        new_designs: true,
+        theme_bytes: Vec::new(),
+        color_enabled: true,
+    };
+    return state;
+}
+
+fn ts_dialog_state_return(state: &TsDialogState) -> TsDialogState {
+    return ts_dialog_finish(state);
+}
+
+fn ts_dialog_fill_a(state: &TsDialogState, p: &TsDialogParams) {
+    state.kind = ts_kind_clone(&p.kind);
+    state.title = p.title;
+    state.title_placeholder = p.title_placeholder;
+    state.current = ts_opt_str_clone(&p.current);
+    state.flat = p.flat;
+    state.filter_threshold_bits = p.filter_threshold_bits;
+    state.size = ts_size_clone(&p.size);
+    state.footer_actions = ts_actions_clone(&p.footer_actions);
+    state.footer_secondary = p.footer_secondary;
+    state.description = ts_opt_str_clone(&p.description);
+    state.search_in_title = p.search_in_title;
+    state.render_filter = p.render_filter;
+}
+
+fn ts_dialog_fill_b(state: &TsDialogState, p: &TsDialogParams) {
+    state.empty_view = ts_opt_str_clone(&p.empty_view);
+    state.no_match_view = ts_opt_str_clone(&p.no_match_view);
+    state.empty_error = p.empty_error;
+    state.skip_filter = p.skip_filter;
+    state.buttons = ts_clone_str_vec(&p.buttons);
+    state.footer_text = ts_opt_str_clone(&p.footer_text);
+    state.hide_list = p.hide_list;
+    state.centered = p.centered;
+    state.fit = p.fit;
+    state.new_designs = p.new_designs;
+    state.theme_bytes = ts_theme_encode(&p.theme);
+    state.color_enabled = p.color_enabled;
+}
+
+fn ts_theme_clone(theme: &TtTheme) -> TtTheme {
+    let out: TtTheme = theme;
+    return out;
+}
+
+fn ts_kind_clone(kind: &TsKind) -> TsKind {
+    return match kind {
+        TsKind::Commands => { TsKind::Commands },
+        TsKind::Model => { TsKind::Model },
+        TsKind::Agent => { TsKind::Agent },
+        TsKind::Sessions => { TsKind::Sessions }
+    };
+}
+
+fn ts_size_clone(size: &TsSize) -> TsSize {
+    return match size {
+        TsSize::Medium => { TsSize::Medium },
+        TsSize::Large => { TsSize::Large },
+        TsSize::Xlarge => { TsSize::Xlarge }
+    };
+}
+
+fn ts_actions_clone(actions: &Vec<TsAction>) -> Vec<TsAction> {
+    let out: Vec<TsAction> = Vec::new();
+    let i: i64 = 0;
+    while i < len(actions) {
+        out.push(ts_action(actions[i].title, actions[i].key_label));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ts_dialog_selected(p: &TsDialogParams, options: &Vec<TsItem>) -> i64 {
+    let current: Option<Str> = p.current;
+    return match current {
+        None => { 0 },
+        Some(value) => {
+            let enabled: Vec<TsItem> = Vec::new();
+            let i: i64 = 0;
+            while i < len(options) {
+                if !options[i].disabled {
+                    enabled.push(ts_item_clone(&options[i]));
+                };
+                i = i + 1;
+            }
+            let grouped: Vec<TsItem> = ts_group_order(&enabled);
+            let found: i64 = 0;
+            let k: i64 = 0;
+            let done: bool = false;
+            while k < len(grouped) && !done {
+                if str_equal(grouped[k].value, value) {
+                    found = k;
+                    done = true;
+                };
+                k = k + 1;
+            }
+            found
+        }
+    };
+}
+
+// ---------- Tui_dialogs panel face ----------
+
+struct TsPanel {
+    title: Str,
+    close_label: Str,
+    lines: Vec<Str>,
+    muted_lines: Vec<i64>,
+    footer_actions: Vec<TsAction>,
+    footer_secondary: i64,
+    size: TsSize,
+    new_designs: bool,
+    theme_bytes: Vec<u8>,
+    color_enabled: bool,
+}
+
+struct TsPanelParams {
+    close_label: Str,
+    footer_actions: Vec<TsAction>,
+    footer_secondary: i64,
+    muted_lines: Vec<i64>,
+    size: TsSize,
+    new_designs: bool,
+    theme: TtTheme,
+    color_enabled: bool,
+    title: Str,
+}
+
+fn ts_panel_params(title: Str) -> TsPanelParams {
+    return TsPanelParams {
+        close_label: ts_lit("esc"),
+        footer_actions: Vec::new(),
+        footer_secondary: 0,
+        muted_lines: Vec::new(),
+        size: TsSize::Medium,
+        new_designs: true,
+        theme: tt_default(),
+        color_enabled: true,
+        title: title,
+    };
+}
+
+fn ts_make_panel(p: &TsPanelParams, lines: Vec<Str>) -> TsPanel {
+    return TsPanel {
+        title: p.title,
+        close_label: p.close_label,
+        lines: lines,
+        muted_lines: p.muted_lines,
+        footer_actions: p.footer_actions,
+        footer_secondary: p.footer_secondary,
+        size: p.size,
+        new_designs: p.new_designs,
+        theme_bytes: ts_theme_encode(&p.theme),
+        color_enabled: p.color_enabled,
+    };
+}
+
+fn ts_action(title: Str, key_label: Str) -> TsAction {
+    return TsAction { title: title, key_label: key_label };
+}
+
+fn ts_actions2(a: TsAction, b: TsAction) -> Vec<TsAction> {
+    let out: Vec<TsAction> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+// ---------- Worktree face ----------
+
+struct TsDirEntry {
+    directory: Str,
+    strategy: Option<Str>,
+}
+
+struct TsSessionBinding {
+    session_id: Str,
+    parent_id: Option<Str>,
+    project_id: Str,
+    directory: Str,
+    workspace_id: Option<Str>,
+    subpath: Option<Str>,
+}
+
+enum TsSelection {
+    Directory(TsSelDir),
+    New(Str),
+}
+
+struct TsSelDir {
+    directory: Str,
+    subdirectory: bool,
+}
+
+struct TsDialogOption {
+    title: Str,
+    title_view: Option<Str>,
+    deleting: bool,
+    removing: bool,
+    value: TsSelection,
+    category: Str,
+}
+
+fn ts_wt_dialog_title() -> Str { return ts_lit("Worktrees"); }
+fn ts_wt_dialog_empty_loading() -> Str { return ts_lit("Loading worktrees…"); }
+fn ts_wt_dialog_empty_none() -> Str { return ts_lit("No worktrees available"); }
+fn ts_wt_dialog_error_title() -> Str { return ts_lit("Could not load worktrees"); }
+fn ts_wt_dialog_error_hint() -> Str { return ts_lit("Close and reopen Worktrees to try again."); }
+
+fn ts_wt_normalize_path(value: Str) -> Str {
+    let mapped: Str = ts_map_char(value, 92, 47);
+    let segments: Vec<Str> = ts_split_char(mapped, 47);
+    let result: Str = ts_lit("");
+    let i: i64 = 0;
+    while i < len(segments) {
+        let segment: Str = segments[i];
+        if ts_len(segment) == 0 || str_equal(segment, ts_lit(".")) {
+        } else if str_equal(segment, ts_lit("..")) {
+            let idx: i64 = ts_rindex_byte(result, 47);
+            if idx >= 0 {
+                result = ts_sub(result, 0, idx);
+            } else {
+                result = ts_lit("");
+            };
+        } else {
+            result = ts_cat3(result, ts_lit("/"), segment);
+        };
+        i = i + 1;
+    }
+    return result;
+}
+
+fn ts_wt_contains(root: Str, directory: Str) -> bool {
+    if str_equal(root, directory) { return true; };
+    let r: Str = ts_wt_normalize_path(root);
+    let d: Str = ts_wt_normalize_path(directory);
+    if ts_len(d) <= ts_len(r) { return false; };
+    return str_equal(ts_sub(d, 0, ts_len(r) + 1), str_cat(r, ts_lit("/")));
+}
+
+fn ts_wt_abbreviate_home(home: Str, path: Str) -> Str {
+    if str_equal(path, home) { return ts_lit("~"); };
+    if ts_len(path) > ts_len(home) && str_equal(ts_sub(path, 0, ts_len(home) + 1), str_cat(home, ts_lit("/"))) {
+        return str_cat(ts_lit("~"), ts_sub(path, ts_len(home), ts_len(path) - ts_len(home)));
+    };
+    return path;
+}
+
+fn ts_wt_current_root(roots: &Vec<TsDirEntry>, current_directory: &Option<Str>) -> Option<Str> {
+    return match current_directory {
+        None => { None },
+        Some(directory) => {
+            let candidates: Vec<TsDirEntry> = Vec::new();
+            let i: i64 = 0;
+            while i < len(roots) {
+                if ts_wt_contains(roots[i].directory, directory) {
+                    candidates.push(ts_dir_entry_clone(&roots[i]));
+                };
+                i = i + 1;
+            }
+            ts_sort_entries_by_len_desc(&candidates);
+            if len(candidates) == 0 {
+                None
+            } else {
+                Some(candidates[0].directory)
+            }
+        }
+    };
+}
+
+fn ts_dir_entry_clone(e: &TsDirEntry) -> TsDirEntry {
+    return TsDirEntry { directory: e.directory, strategy: e.strategy };
+}
+
+fn ts_sort_entries_by_len_desc(entries: &Vec<TsDirEntry>) {
+    let i: i64 = 1;
+    while i < len(entries) {
+        let j: i64 = i;
+        while j > 0 && ts_len(entries[j].directory) > ts_len(entries[j - 1].directory) {
+            let tmp: TsDirEntry = ts_dir_entry_clone(&entries[j - 1]);
+            entries[j - 1] = ts_dir_entry_clone(&entries[j]);
+            entries[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn ts_wt_sorted_roots(roots: &Vec<TsDirEntry>, current_root: &Option<Str>) -> Vec<TsDirEntry> {
+    let out: Vec<TsDirEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(roots) {
+        out.push(ts_dir_entry_clone(&roots[i]));
+        i = i + 1;
+    }
+    let k: i64 = 1;
+    while k < len(out) {
+        let j: i64 = k;
+        while j > 0 && ts_wt_root_before(&out[j], &out[j - 1], current_root) {
+            let tmp: TsDirEntry = ts_dir_entry_clone(&out[j - 1]);
+            out[j - 1] = ts_dir_entry_clone(&out[j]);
+            out[j] = tmp;
+            j = j - 1;
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+// comparator < 0 test: a strictly before b
+fn ts_wt_root_before(a: &TsDirEntry, b: &TsDirEntry, current_root: &Option<Str>) -> bool {
+    let a_cur: bool = ts_opt_str_eq(current_root, a.directory);
+    let b_cur: bool = ts_opt_str_eq(current_root, b.directory);
+    if a_cur && !b_cur { return true; };
+    if b_cur && !a_cur { return false; };
+    let a_managed: bool = ts_opt_is_some_str(&a.strategy);
+    let b_managed: bool = ts_opt_is_some_str(&b.strategy);
+    if a_managed != b_managed {
+        return !a_managed;
+    };
+    if !a_managed && !b_managed {
+        return ts_len(a.directory) < ts_len(b.directory);
+    };
+    return false;
+}
+
+fn ts_opt_str_eq(o: &Option<Str>, s: Str) -> bool {
+    return match o {
+        Some(v) => { str_equal(v, s) },
+        None => { false }
+    };
+}
+
+fn ts_opt_is_some_str(o: &Option<Str>) -> bool {
+    return match o {
+        Some(_) => { true },
+        None => { false }
+    };
+}
+
+struct TsLocRoot {
+    location: Str,
+    root: TsDirEntry,
+}
+
+fn ts_wt_dialog_options(roots: &Vec<TsDirEntry>, current_directory: &Option<Str>, sessions: &Vec<TsSessionBinding>, project_id: Str, home: Str, to_delete: &Option<Str>, removing: &Option<Str>, delete_shortcut: Str) -> Vec<TsDialogOption> {
+    let current_root: Option<Str> = ts_wt_current_root(roots, current_directory);
+    let sorted_roots: Vec<TsDirEntry> = ts_wt_sorted_roots(roots, &current_root);
+    if len(sorted_roots) == 0 { return Vec::new(); };
+    let subdirectories: Vec<TsLocRoot> = ts_wt_subdirectories(&sorted_roots, sessions, project_id, current_directory, &current_root);
+    let items: Vec<TsLocRoot> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sorted_roots) {
+        items.push(TsLocRoot { location: sorted_roots[i].directory, root: ts_dir_entry_clone(&sorted_roots[i]) });
+        i = i + 1;
+    }
+    let k: i64 = 0;
+    while k < len(subdirectories) {
+        items.push(TsLocRoot { location: subdirectories[k].location, root: ts_dir_entry_clone(&subdirectories[k].root) });
+        k = k + 1;
+    }
+    ts_wt_sort_items(&items, &sorted_roots);
+    let out: Vec<TsDialogOption> = Vec::new();
+    let m: i64 = 0;
+    while m < len(items) {
+        out.push(ts_wt_make_option(&items[m], home, to_delete, removing, delete_shortcut, &current_root));
+        m = m + 1;
+    }
+    return out;
+}
+
+fn ts_wt_subdirectories(sorted_roots: &Vec<TsDirEntry>, sessions: &Vec<TsSessionBinding>, project_id: Str, current_directory: &Option<Str>, current_root: &Option<Str>) -> Vec<TsLocRoot> {
+    let dirs: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sessions) {
+        if ts_wt_session_qualifies(&sessions[i], project_id, current_directory, current_root) {
+            if !ts_wt_is_root_dir(sorted_roots, sessions[i].directory) {
+                dirs.push(sessions[i].directory);
+            };
+        };
+        i = i + 1;
+    }
+    ts_sort_uniq_str(&dirs);
+    let out: Vec<TsLocRoot> = Vec::new();
+    let k: i64 = 0;
+    while k < len(dirs) {
+        let root: Option<TsDirEntry> = ts_wt_best_root(sorted_roots, dirs[k]);
+        match root {
+            Some(r) => { out.push(TsLocRoot { location: dirs[k], root: r }); },
+            None => { }
+        };
+        k = k + 1;
+    }
+    return out;
+}
+
+fn ts_wt_session_qualifies(session: &TsSessionBinding, project_id: Str, current_directory: &Option<Str>, current_root: &Option<Str>) -> bool {
+    if !str_equal(session.project_id, project_id) { return false; };
+    let sub_ok: bool = match session.subpath {
+        Some(sub) => { !str_equal(sub, ts_lit(".")) && !str_equal(sub, ts_lit("/")) },
+        None => { false }
+    };
+    if !sub_ok { return false; };
+    if ts_opt_is_some_str(current_root) { return true; };
+    return !ts_opt_str_eq(current_directory, session.directory);
+}
+
+fn ts_wt_is_root_dir(roots: &Vec<TsDirEntry>, directory: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(roots) && !found {
+        if str_equal(roots[i].directory, directory) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ts_wt_best_root(sorted_roots: &Vec<TsDirEntry>, location: Str) -> Option<TsDirEntry> {
+    let candidates: Vec<TsDirEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sorted_roots) {
+        if ts_wt_contains(sorted_roots[i].directory, location) {
+            candidates.push(ts_dir_entry_clone(&sorted_roots[i]));
+        };
+        i = i + 1;
+    }
+    ts_sort_entries_by_len_desc(&candidates);
+    if len(candidates) == 0 { return None; };
+    return Some(ts_dir_entry_clone(&candidates[0]));
+}
+
+fn ts_sort_uniq_str(v: &Vec<Str>) {
+    ts_sort_str(v);
+    let i: i64 = len(v) - 1;
+    while i > 0 {
+        if str_equal(v[i], v[i - 1]) {
+            ts_vec_remove_str(v, i);
+        };
+        i = i - 1;
+    }
+}
+
+fn ts_sort_str(v: &Vec<Str>) {
+    let i: i64 = 1;
+    while i < len(v) {
+        let j: i64 = i;
+        while j > 0 && ts_str_compare(v[j], v[j - 1]) < 0 {
+            let tmp: Str = v[j - 1];
+            v[j - 1] = v[j];
+            v[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn ts_vec_remove_str(v: &Vec<Str>, idx: i64) {
+    let i: i64 = idx;
+    while i + 1 < len(v) {
+        v[i] = v[i + 1];
+        i = i + 1;
+    }
+    let dropped: Str = v.pop().unwrap();
+}
+
+fn ts_str_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = ts_min(ts_len(a), ts_len(b));
+    let i: i64 = 0;
+    let result: i64 = 0;
+    let done: bool = false;
+    while i < n && !done {
+        let ba: i64 = ts_byte(a, i);
+        let bb: i64 = ts_byte(b, i);
+        if ba != bb {
+            if ba < bb { result = 0 - 1; } else { result = 1; };
+            done = true;
+        };
+        i = i + 1;
+    }
+    if done { return result; };
+    if ts_len(a) < ts_len(b) { return 0 - 1; };
+    if ts_len(a) > ts_len(b) { return 1; };
+    return 0;
+}
+
+fn ts_wt_root_index(sorted_roots: &Vec<TsDirEntry>, root: &TsDirEntry) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = len(sorted_roots);
+    let done: bool = false;
+    while i < len(sorted_roots) && !done {
+        if str_equal(sorted_roots[i].directory, root.directory) {
+            found = i;
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ts_wt_sort_items(items: &Vec<TsLocRoot>, sorted_roots: &Vec<TsDirEntry>) {
+    let i: i64 = 1;
+    while i < len(items) {
+        let j: i64 = i;
+        while j > 0 && ts_wt_item_before(&items[j], &items[j - 1], sorted_roots) {
+            let tmp: TsLocRoot = ts_loc_root_clone(&items[j - 1]);
+            items[j - 1] = ts_loc_root_clone(&items[j]);
+            items[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn ts_loc_root_clone(x: &TsLocRoot) -> TsLocRoot {
+    return TsLocRoot { location: x.location, root: ts_dir_entry_clone(&x.root) };
+}
+
+fn ts_wt_item_before(a: &TsLocRoot, b: &TsLocRoot, sorted_roots: &Vec<TsDirEntry>) -> bool {
+    let ia: i64 = ts_wt_root_index(sorted_roots, &a.root);
+    let ib: i64 = ts_wt_root_index(sorted_roots, &b.root);
+    if ia != ib { return ia < ib; };
+    let a_is_root: bool = str_equal(a.location, a.root.directory);
+    let b_is_root: bool = str_equal(b.location, b.root.directory);
+    if a_is_root && !b_is_root { return true; };
+    if b_is_root && !a_is_root { return false; };
+    if a_is_root && b_is_root { return false; };
+    return ts_str_compare(a.location, b.location) < 0;
+}
+
+fn ts_wt_make_option(item: &TsLocRoot, home: Str, to_delete: &Option<Str>, removing: &Option<Str>, delete_shortcut: Str, current_root: &Option<Str>) -> TsDialogOption {
+    let deleting: bool = ts_opt_str_eq(to_delete, item.location);
+    let is_removing: bool = ts_opt_str_eq(removing, item.location);
+    let title_view: Option<Str> = None;
+    if is_removing {
+        title_view = Some(str_cat(ts_lit("Deleting "), item.location));
+    } else if deleting {
+        title_view = Some(ts_cat3(ts_lit("Press "), delete_shortcut, ts_lit(" again to confirm")));
+    };
+    let category: Str = ts_lit("Other");
+    if ts_opt_str_eq(current_root, item.root.directory) {
+        category = ts_lit("Current");
+    };
+    return TsDialogOption {
+        title: ts_wt_abbreviate_home(home, item.location),
+        title_view: title_view,
+        deleting: deleting,
+        removing: is_removing,
+        value: TsSelection::Directory(TsSelDir {
+            directory: item.location,
+            subdirectory: !str_equal(item.location, item.root.directory),
+        }),
+        category: category,
+    };
+}
+
+// ---------- Tui_feature types ----------
+
+struct TsDiffFile {
+    file: Str,
+    patch: Str,
+    additions: i64,
+    deletions: i64,
+    status: Str,
+}
+
+enum TsPluginRuntime {
+    Tui,
+    Server,
+}
+
+struct TsPluginEntry {
+    key: Str,
+    runtime: TsPluginRuntime,
+    internal: bool,
+    id: Option<Str>,
+    target: Str,
+    status: Str,
+    error: Option<Str>,
+    error_ref: Option<Str>,
+    version: Option<Str>,
+    outdated: bool,
+    updating: bool,
+    local: bool,
+    package_target: Option<Str>,
+}
+
+struct TsActivity {
+    date: Str,
+    steps: i64,
+}
+
+struct TsStatsInput {
+    tokens_bits: u64,
+    streak: i64,
+    active_days: i64,
+    sessions: i64,
+    activity: Vec<TsActivity>,
+    range_from_ms_bits: u64,
+    range_to_ms_bits: u64,
+}
+
+enum TsNotifKind {
+    Available,
+    Installed,
+}
+
+struct TsUpdateNotification {
+    kind: TsNotifKind,
+    version: Str,
+    remote: bool,
+}
+
+// ---------- shared text helpers ----------
+
+fn ts_basename(path: Str) -> Str {
+    let p: Str = path;
+    if ts_len(p) > 1 && ts_byte(p, ts_len(p) - 1) == 47 {
+        p = ts_sub(p, 0, ts_len(p) - 1);
+    };
+    let idx: i64 = ts_rindex_byte(p, 47);
+    if idx >= 0 {
+        return ts_sub(p, idx + 1, ts_len(p) - idx - 1);
+    };
+    return p;
+}
+
+fn ts_truncate_locale(max_length: i64, text: Str) -> Str {
+    let t: TsTables = ts_tables();
+    if ts_string_width_t(&t, text) <= max_length { return text; };
+    if max_length <= 0 { return ts_lit(""); };
+    return str_cat(ts_take_width_t(&t, text, max_length - 1), ts_lit("…"));
+}
+
+fn ts_wrap_words(width: i64, text: Str) -> Vec<Str> {
+    if width <= 0 {
+        let out: Vec<Str> = Vec::new();
+        out.push(text);
+        return out;
+    };
+    let t: TsTables = ts_tables();
+    let paragraphs: Vec<Str> = ts_split_char(text, 10);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(paragraphs) {
+        ts_wrap_paragraph(&t, width, paragraphs[i], &out);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ts_wrap_paragraph(t: &TsTables, width: i64, paragraph: Str, out: &Vec<Str>) {
+    let raw_words: Vec<Str> = ts_split_char(paragraph, 32);
+    let words: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw_words) {
+        if ts_len(raw_words[i]) > 0 { words.push(raw_words[i]); };
+        i = i + 1;
+    }
+    if len(words) == 0 {
+        out.push(ts_lit(""));
+        return;
+    };
+    let current: Str = ts_lit("");
+    let k: i64 = 0;
+    while k < len(words) {
+        let word: Str = words[k];
+        if ts_string_width_t(t, word) > width {
+            word = ts_take_width_t(t, word, width);
+        };
+        if ts_len(current) == 0 {
+            current = word;
+        } else if ts_string_width_t(t, current) + 1 + ts_string_width_t(t, word) <= width {
+            current = ts_cat3(current, ts_lit(" "), word);
+        } else {
+            out.push(current);
+            current = word;
+        };
+        k = k + 1;
+    }
+    out.push(current);
+}
+
+struct TsScrollWindow {
+    offset: i64,
+    lines: Vec<Str>,
+}
+
+fn ts_scroll_window(max_height: i64, offset: i64, lines: &Vec<Str>) -> TsScrollWindow {
+    let total: i64 = len(lines);
+    let max_offset: i64 = ts_max(0, total - max_height);
+    let off: i64 = ts_max(0, ts_min(offset, max_offset));
+    let shown: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < total {
+        if i >= off && i < off + max_height {
+            shown.push(lines[i]);
+        };
+        i = i + 1;
+    }
+    return TsScrollWindow { offset: off, lines: shown };
+}
+
+fn ts_scroll_step(page: i64, vim_keys: bool, offset: i64, total: i64, max_height: i64, key: TsKey) -> Option<i64> {
+    // Ground truth: the |> Option.map clamp binds to the final
+    // match arm only (None), so the step is returned unclamped.
+    return ts_scroll_step_raw(page, vim_keys, offset, total, key);
+}
+
+fn ts_scroll_step_raw(page: i64, vim_keys: bool, offset: i64, total: i64, key: TsKey) -> Option<i64> {
+    return match key {
+        TsKey::Up => { Some(offset - 1) },
+        TsKey::Down => { Some(offset + 1) },
+        TsKey::Char(c) => {
+            if vim_keys && str_equal(c, ts_lit("k")) {
+                Some(offset - 1)
+            } else if vim_keys && str_equal(c, ts_lit("j")) {
+                Some(offset + 1)
+            } else {
+                None
+            }
+        },
+        TsKey::PageUp => { Some(offset - page) },
+        TsKey::PageDown => { Some(offset + page) },
+        TsKey::Home => { Some(0) },
+        TsKey::End => { Some(total) },
+        _ => { None }
+    };
+}
+
+// ---------- DialogOpen ----------
+
+struct TsOpenSession {
+    session_id: Str,
+    title: Str,
+    directory: Str,
+    project_name: Option<Str>,
+    project_canonical: Option<Str>,
+    updated_ms_bits: u64,
+    attention: bool,
+    running: bool,
+    in_tab: bool,
+    parent_id: Option<Str>,
+    archived: bool,
+}
+
+struct TsOpenProject {
+    project_id: Option<Str>,
+    canonical: Str,
+    name: Option<Str>,
+    vcs_git: bool,
+}
+
+enum TsOpenTarget {
+    Session(Str),
+    Project(TsOpenProjectTarget),
+}
+
+struct TsOpenProjectTarget {
+    directory: Str,
+    project_id: Option<Str>,
+}
+
+fn ts_open_recent_limit() -> i64 { return 8; }
+fn ts_open_title() -> Str { return ts_lit("Open"); }
+fn ts_open_placeholder() -> Str { return ts_lit("Search sessions and projects…"); }
+fn ts_open_worktrees_placeholder() -> Str { return ts_lit("Search worktrees…"); }
+fn ts_open_empty() -> Str { return ts_lit("No recent sessions or projects"); }
+fn ts_open_loading_worktrees() -> Str { return ts_lit("Loading worktrees…"); }
+fn ts_open_refreshing() -> Str { return ts_lit("Refreshing sessions and projects…"); }
+fn ts_open_searching() -> Str { return ts_lit("Searching sessions and projects…"); }
+fn ts_open_no_matching_worktrees() -> Str { return ts_lit("No matching worktrees"); }
+fn ts_open_new_worktree_placeholder() -> Str { return ts_lit("Worktree name (optional)"); }
+fn ts_open_new_worktree_description() -> Str { return ts_lit("Leave blank for a random name."); }
+fn ts_open_creating_worktree() -> Str { return ts_lit("Creating worktree…"); }
+fn ts_open_loading_worktrees_failed_title() -> Str { return ts_lit("Loading worktrees failed"); }
+fn ts_open_creating_worktree_failed_title() -> Str { return ts_lit("Creating worktree failed"); }
+
+fn ts_open_refresh_failed(sessions_failed: bool, projects_failed: bool) -> Str {
+    let what: Str = ts_lit("projects");
+    if sessions_failed {
+        if projects_failed {
+            what = ts_lit("sessions and projects");
+        } else {
+            what = ts_lit("sessions");
+        };
+    };
+    return ts_cat3(ts_lit("Could not refresh "), what, ts_lit("."));
+}
+
+fn ts_open_no_matches(session_list_shortcut: &Option<Str>) -> Str {
+    return match session_list_shortcut {
+        Some(shortcut) => { str_cat(ts_lit("No matches · search all sessions with "), shortcut) },
+        None => { ts_lit("No matches") }
+    };
+}
+
+fn ts_open_time_ago(now_ms_bits: u64, timestamp_ms_bits: u64) -> Str {
+    let now_ms: f64 = f64_from_bits(now_ms_bits);
+    let timestamp_ms: f64 = f64_from_bits(timestamp_ms_bits);
+    let minutes: i64 = ts_int_of_float((now_ms - timestamp_ms) / 60000.0);
+    if minutes < 1 { return ts_lit("now"); };
+    if minutes < 60 { return str_cat(ts_i64_s(minutes), ts_lit("m")); };
+    let hours: i64 = minutes / 60;
+    if hours < 24 { return str_cat(ts_i64_s(hours), ts_lit("h")); };
+    let days: i64 = hours / 24;
+    if days < 30 { return str_cat(ts_i64_s(days), ts_lit("d")); };
+    let months: i64 = days / 30;
+    if months < 12 { return str_cat(ts_i64_s(months), ts_lit("mo")); };
+    return str_cat(ts_i64_s(days / 365), ts_lit("y"));
+}
+
+fn ts_open_encode_target(target: &TsOpenTarget) -> Str {
+    return match target {
+        TsOpenTarget::Session(id) => { str_cat(ts_lit("session:"), id) },
+        TsOpenTarget::Project(p) => {
+            let out: Str = str_cat(ts_lit("project:"), ts_opt_str_or(&p.project_id, ts_lit("")));
+            out = str_cat(out, ts_lit("\n"));
+            str_cat(out, p.directory)
+        }
+    };
+}
+
+fn ts_open_decode_target(value: Str) -> Option<TsOpenTarget> {
+    if ts_starts(value, ts_lit("session:")) {
+        return Some(TsOpenTarget::Session(ts_sub(value, 8, ts_len(value) - 8)));
+    };
+    if ts_starts(value, ts_lit("project:")) {
+        let rest: Str = ts_sub(value, 8, ts_len(value) - 8);
+        let idx: i64 = ts_index_byte(rest, 10);
+        if idx < 0 { return None; };
+        let project_id: Str = ts_sub(rest, 0, idx);
+        let pid: Option<Str> = None;
+        if ts_len(project_id) > 0 { pid = Some(project_id); };
+        return Some(TsOpenTarget::Project(TsOpenProjectTarget {
+            directory: ts_sub(rest, idx + 1, ts_len(rest) - idx - 1),
+            project_id: pid,
+        }));
+    };
+    return None;
+}
+
+fn ts_open_session_clone(s: &TsOpenSession) -> TsOpenSession {
+    return TsOpenSession {
+        session_id: s.session_id,
+        title: s.title,
+        directory: s.directory,
+        project_name: s.project_name,
+        project_canonical: s.project_canonical,
+        updated_ms_bits: s.updated_ms_bits,
+        attention: s.attention,
+        running: s.running,
+        in_tab: s.in_tab,
+        parent_id: s.parent_id,
+        archived: s.archived,
+    };
+}
+
+fn ts_open_visible_sessions(filter: Str, matched_id: &Option<Str>, sessions: &Vec<TsOpenSession>) -> Vec<TsOpenSession> {
+    let seen: Vec<Str> = Vec::new();
+    let list: Vec<TsOpenSession> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sessions) {
+        let session: TsOpenSession = ts_open_session_clone(&sessions[i]);
+        let is_matched: bool = ts_opt_str_eq(matched_id, session.session_id);
+        if ts_str_list_contains(&seen, session.session_id) {
+        } else if ts_opt_is_some_str(&session.parent_id) && !is_matched {
+        } else if session.archived && !is_matched {
+        } else {
+            seen.push(session.session_id);
+            list.push(session);
+        };
+        i = i + 1;
+    }
+    ts_open_sort_sessions(&list);
+    if ts_len(ts_trim(filter)) > 0 { return list; };
+    let candidates: Vec<TsOpenSession> = Vec::new();
+    let attention_count: i64 = 0;
+    let k: i64 = 0;
+    while k < len(list) {
+        if !list[k].in_tab || list[k].attention {
+            candidates.push(ts_open_session_clone(&list[k]));
+            if list[k].attention { attention_count = attention_count + 1; };
+        };
+        k = k + 1;
+    }
+    let limit: i64 = ts_max(ts_open_recent_limit(), attention_count);
+    let out: Vec<TsOpenSession> = Vec::new();
+    let m: i64 = 0;
+    while m < len(candidates) && m < limit {
+        out.push(ts_open_session_clone(&candidates[m]));
+        m = m + 1;
+    }
+    return out;
+}
+
+fn ts_open_sort_sessions(list: &Vec<TsOpenSession>) {
+    let i: i64 = 1;
+    while i < len(list) {
+        let j: i64 = i;
+        while j > 0 && ts_open_session_before(&list[j], &list[j - 1]) {
+            let tmp: TsOpenSession = ts_open_session_clone(&list[j - 1]);
+            list[j - 1] = ts_open_session_clone(&list[j]);
+            list[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+// comparator < 0: attention first, then updated desc
+fn ts_open_session_before(a: &TsOpenSession, b: &TsOpenSession) -> bool {
+    if a.attention != b.attention { return a.attention; };
+    return ts_float_compare(f64_from_bits(b.updated_ms_bits), f64_from_bits(a.updated_ms_bits)) < 0;
+}
+
+fn ts_open_session_label(session: &TsOpenSession) -> Str {
+    let base: Str = ts_basename(session.directory);
+    return match session.project_name {
+        Some(name) => {
+            let dir_differs: bool = !ts_opt_str_eq(&session.project_canonical, session.directory);
+            if dir_differs && !str_equal(ts_lower(name), ts_lower(base)) {
+                ts_cat3(name, ts_lit(" · "), base)
+            } else {
+                name
+            }
+        },
+        None => { base }
+    };
+}
+
+fn ts_open_dialog(theme: &TtTheme, color_enabled: bool, now_ms_bits: u64, home: Str, current_directory: Str, current_session_id: &Option<Str>, filter: Str, matched_id: &Option<Str>, sessions: &Vec<TsOpenSession>, projects: &Vec<TsOpenProject>) -> TsDialogState {
+    let items: Vec<TsItem> = Vec::new();
+    let visible: Vec<TsOpenSession> = ts_open_visible_sessions(filter, matched_id, sessions);
+    let i: i64 = 0;
+    while i < len(visible) {
+        items.push(ts_open_session_item(&visible[i], now_ms_bits, current_session_id));
+        i = i + 1;
+    }
+    let seen: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(projects) {
+        let project: TsOpenProject = ts_open_project_clone(&projects[k]);
+        if !str_equal(project.canonical, ts_lit("/")) && !ts_str_list_contains(&seen, project.canonical) {
+            seen.push(project.canonical);
+            items.push(ts_open_project_item(&project, home, current_directory));
+        };
+        k = k + 1;
+    }
+    let p: TsDialogParams = ts_dialog_params(TsKind::Commands, ts_open_title(), ts_open_placeholder());
+    p.size = TsSize::Large;
+    ts_dialog_params_set_theme(&p, theme);
+    p.color_enabled = color_enabled;
+    return ts_dialog_create(&p, items);
+}
+
+fn ts_open_session_item(session: &TsOpenSession, now_ms_bits: u64, current_session_id: &Option<Str>) -> TsItem {
+    let label: Str = ts_open_session_label(session);
+    let footer: Str = ts_lit("");
+    if ts_len(label) > 0 {
+        footer = str_cat(ts_truncate_locale(30, label), ts_lit(" · "));
+    };
+    footer = str_cat(footer, ts_open_time_ago(now_ms_bits, session.updated_ms_bits));
+    let target: TsOpenTarget = TsOpenTarget::Session(session.session_id);
+    let item: TsItem = ts_item_new(
+        ts_open_encode_target(&target),
+        session.title);
+    item.category = Some(ts_lit("Sessions"));
+    item.footer = Some(footer);
+    item.search_text = ts_cat3(session.session_id, ts_lit(" "), session.directory);
+    item.current = ts_opt_str_eq(current_session_id, session.session_id);
+    return item;
+}
+
+fn ts_open_project_clone(p: &TsOpenProject) -> TsOpenProject {
+    return TsOpenProject {
+        project_id: p.project_id,
+        canonical: p.canonical,
+        name: p.name,
+        vcs_git: p.vcs_git,
+    };
+}
+
+fn ts_open_project_item(project: &TsOpenProject, home: Str, current_directory: Str) -> TsItem {
+    let title: Str = ts_opt_str_or(&project.name, ts_basename(project.canonical));
+    let footer: Str = ts_wt_abbreviate_home(home, project.canonical);
+    let pid: Option<Str> = None;
+    if project.vcs_git { pid = project.project_id; };
+    let target: TsOpenTarget = TsOpenTarget::Project(TsOpenProjectTarget {
+        directory: project.canonical,
+        project_id: pid,
+    });
+    let item: TsItem = ts_item_new(
+        ts_open_encode_target(&target),
+        title);
+    item.category = Some(ts_lit("Projects"));
+    let foot: Str = footer;
+    if project.vcs_git { foot = str_cat(foot, ts_lit(" →")); };
+    item.footer = Some(foot);
+    item.search_text = ts_cat3(footer, ts_lit(" "), ts_opt_str_or(&project.name, ts_lit("")));
+    item.current = str_equal(project.canonical, current_directory);
+    return item;
+}
+
+fn ts_open_worktrees_dialog(theme: &TtTheme, color_enabled: bool, home: Str, project_name: &Option<Str>, canonical: Str, current_directory: Str, directories: &Vec<Str>) -> TsDialogState {
+    let dirs: Vec<Str> = ts_open_worktree_dirs(canonical, current_directory, directories);
+    let items: Vec<TsItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(dirs) {
+        let directory: Str = dirs[i];
+        let title: Str = ts_basename(directory);
+        if str_equal(directory, canonical) {
+            title = ts_opt_str_or(project_name, ts_basename(directory));
+        };
+        let target: TsOpenTarget = TsOpenTarget::Project(TsOpenProjectTarget {
+            directory: directory,
+            project_id: None,
+        });
+        let item: TsItem = ts_item_new(
+            ts_open_encode_target(&target),
+            title);
+        item.footer = Some(ts_wt_abbreviate_home(home, directory));
+        item.current = str_equal(directory, current_directory);
+        items.push(item);
+        i = i + 1;
+    }
+    let p: TsDialogParams = ts_dialog_params(
+        TsKind::Commands,
+        str_cat(ts_opt_str_or(project_name, ts_lit("Project")), ts_lit(" / Worktrees")),
+        ts_open_worktrees_placeholder());
+    p.size = TsSize::Large;
+    ts_dialog_params_set_theme(&p, theme);
+    p.color_enabled = color_enabled;
+    p.footer_actions.push(ts_action(ts_lit("new worktree"), ts_lit("ctrl+n")));
+    p.footer_secondary = 1;
+    p.empty_view = Some(ts_open_empty());
+    p.no_match_view = Some(ts_open_no_matching_worktrees());
+    return ts_dialog_create(&p, items);
+}
+
+fn ts_open_worktree_dirs(canonical: Str, current_directory: Str, directories: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(canonical);
+    let i: i64 = 0;
+    while i < len(directories) {
+        if !ts_str_list_contains(&out, directories[i]) {
+            out.push(directories[i]);
+        };
+        i = i + 1;
+    }
+    let k: i64 = 1;
+    while k < len(out) {
+        let j: i64 = k;
+        while j > 0 && ts_open_dir_before(out[j], out[j - 1], canonical, current_directory) {
+            let tmp: Str = out[j - 1];
+            out[j - 1] = out[j];
+            out[j] = tmp;
+            j = j - 1;
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+fn ts_open_dir_before(a: Str, b: Str, canonical: Str, current_directory: Str) -> bool {
+    if str_equal(a, canonical) && !str_equal(b, canonical) { return true; };
+    if str_equal(b, canonical) { return false; };
+    if str_equal(a, current_directory) && !str_equal(b, current_directory) { return true; };
+    return false;
+}
+
+fn ts_open_new_worktree_title(project_name: &Option<Str>) -> Str {
+    return str_cat(ts_opt_str_or(project_name, ts_lit("Project")), ts_lit(" / New worktree"));
+}
+
+// ---------- DialogWorkspaces rendering ----------
+
+enum TsWorkspaceLoad {
+    Loading,
+    Failed(Str),
+    Loaded,
+}
+
+fn ts_workspaces_empty_lines(load: &TsWorkspaceLoad) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match load {
+        TsWorkspaceLoad::Failed(message) => {
+            out.push(ts_wt_dialog_error_title());
+            out.push(message);
+            out.push(ts_wt_dialog_error_hint());
+        },
+        TsWorkspaceLoad::Loading => { out.push(ts_wt_dialog_empty_loading()); },
+        TsWorkspaceLoad::Loaded => { out.push(ts_wt_dialog_empty_none()); }
+    };
+    return out;
+}
+
+fn ts_workspaces_dialog(theme: &TtTheme, color_enabled: bool, load: TsWorkspaceLoad, session_route: bool, roots: &Vec<TsDirEntry>, current_directory: &Option<Str>, sessions: &Vec<TsSessionBinding>, project_id: Str, home: Str, to_delete: &Option<Str>, removing: &Option<Str>) -> TsDialogState {
+    let options: Vec<TsDialogOption> = ts_wt_dialog_options(roots, current_directory, sessions, project_id, home, to_delete, removing, ts_lit("ctrl+d"));
+    let items: Vec<TsItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(options) {
+        items.push(ts_workspaces_item(&options[i], current_directory));
+        i = i + 1;
+    }
+    let p: TsDialogParams = ts_dialog_params(TsKind::Commands, ts_wt_dialog_title(), ts_lit("Search"));
+    p.size = TsSize::Xlarge;
+    p.flat = true;
+    ts_dialog_params_set_theme(&p, theme);
+    p.color_enabled = color_enabled;
+    p.footer_actions.push(ts_action(ts_lit("new"), ts_lit("ctrl+a")));
+    p.footer_actions.push(ts_action(ts_lit("refresh"), ts_lit("ctrl+r")));
+    if session_route {
+        p.footer_actions.push(ts_action(ts_lit("move"), ts_lit("ctrl+m")));
+    };
+    p.footer_actions.push(ts_action(ts_lit("delete"), ts_lit("ctrl+d")));
+    p.footer_secondary = 2;
+    let empty_lines: Vec<Str> = ts_workspaces_empty_lines(&load);
+    p.empty_view = Some(ts_join(&empty_lines, ts_lit("\n")));
+    p.no_match_view = Some(ts_lit("No worktrees found"));
+    p.render_filter = ts_workspaces_render_filter(&load);
+    return ts_dialog_create(&p, items);
+}
+
+fn ts_workspaces_render_filter(load: &TsWorkspaceLoad) -> bool {
+    return match load {
+        TsWorkspaceLoad::Failed(_) => { false },
+        _ => { true }
+    };
+}
+
+fn ts_workspaces_item(option: &TsDialogOption, current_directory: &Option<Str>) -> TsItem {
+    let directory: Str = option.title;
+    let subdirectory: bool = false;
+    match option.value {
+        TsSelection::Directory(sel) => {
+            directory = sel.directory;
+            subdirectory = sel.subdirectory;
+        },
+        TsSelection::New(_) => { }
+    };
+    let suffix: Str = ts_lit("\nroot");
+    if subdirectory { suffix = ts_lit("\nsub"); };
+    let item: TsItem = ts_item_new(
+        str_cat(directory, suffix),
+        ts_opt_str_or(&option.title_view, option.title));
+    item.category = Some(option.category);
+    item.current = ts_opt_str_eq(current_directory, directory);
+    return item;
+}
+
+fn ts_workspace_decode(value: Str) -> Option<TsSelection> {
+    let idx: i64 = ts_rindex_byte(value, 10);
+    if idx < 0 { return None; };
+    let directory: Str = ts_sub(value, 0, idx);
+    let kind: Str = ts_sub(value, idx + 1, ts_len(value) - idx - 1);
+    return Some(TsSelection::Directory(TsSelDir {
+        directory: directory,
+        subdirectory: str_equal(kind, ts_lit("sub")),
+    }));
+}
+
+// ---------- DialogHighlights ----------
+
+struct TsHighlight {
+    title: Str,
+    body: Str,
+}
+
+fn ts_highlights_title(version: Str) -> Str {
+    return str_cat(ts_lit("What's new in "), version);
+}
+
+fn ts_highlights_max_height(terminal_height: i64) -> i64 {
+    return ts_max(6, terminal_height * 60 / 100 - 2);
+}
+
+fn ts_highlight_body_lines(width: i64, body: Str) -> Vec<Str> {
+    let parts: Vec<Str> = ts_split_char(body, 96);
+    let stripped: Str = ts_join(&parts, ts_lit(""));
+    return ts_wrap_words(width, stripped);
+}
+
+fn ts_highlights_lines(width: i64, items: &Vec<TsHighlight>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(items[i].title);
+        let body_lines: Vec<Str> = ts_highlight_body_lines(width, items[i].body);
+        let k: i64 = 0;
+        while k < len(body_lines) {
+            out.push(body_lines[k]);
+            k = k + 1;
+        }
+        out.push(ts_lit(""));
+        i = i + 1;
+    }
+    if len(out) > 0 && ts_len(out[len(out) - 1]) == 0 {
+        let dropped: Str = out.pop().unwrap();
+    };
+    return out;
+}
+
+fn ts_highlights_panel(theme: &TtTheme, color_enabled: bool, version: Str, width: i64, max_height: i64, offset: i64, items: &Vec<TsHighlight>) -> TsPanel {
+    let lines: Vec<Str> = ts_highlights_lines(ts_max(1, width - 8), items);
+    let window: TsScrollWindow = ts_scroll_window(max_height, offset, &lines);
+    let p: TsPanelParams = ts_panel_params(ts_highlights_title(version));
+    ts_panel_params_set_theme(&p, theme);
+    p.color_enabled = color_enabled;
+    p.footer_actions.push(ts_action(ts_lit("ok"), ts_lit("enter")));
+    return ts_make_panel(&p, window.lines);
+}
+
+// ---------- DialogPair ----------
+
+struct TsPairInfo {
+    links: Vec<Str>,
+    localhost: Option<Str>,
+    minutes: i64,
+    loopback: bool,
+}
+
+enum TsPairLoad {
+    Loading,
+    Failed(Str),
+    Loaded(TsPairInfo),
+}
+
+fn ts_pair_title() -> Str { return ts_lit("Pair"); }
+fn ts_pair_loading() -> Str { return ts_lit("Loading server information…"); }
+fn ts_pair_error_title() -> Str { return ts_lit("Could not load server information"); }
+fn ts_pair_error_hint() -> Str { return ts_lit("Close and reopen Pair to try again."); }
+fn ts_pair_loopback_hint() -> Str { return ts_lit("Run `opencode service set hostname 0.0.0.0` to access the service remotely."); }
+
+fn ts_pair_link(code: Str, url: Str) -> Str {
+    let base: Str = url;
+    if ts_len(base) > 0 && ts_byte(base, ts_len(base) - 1) == 47 {
+        base = ts_sub(base, 0, ts_len(base) - 1);
+    };
+    return ts_cat3(base, ts_lit("/auth/connect/"), code);
+}
+
+fn ts_url_hostname(url: Str) -> Str {
+    if ts_index_byte(url, 47) < 0 { return url; };
+    let after_scheme: Str = ts_url_after_scheme(url);
+    let hostport: Str = after_scheme;
+    let slash: i64 = ts_index_byte(after_scheme, 47);
+    if slash >= 0 { hostport = ts_sub(after_scheme, 0, slash); };
+    if ts_len(hostport) > 0 && ts_byte(hostport, 0) == 91 {
+        let close: i64 = ts_index_byte(hostport, 93);
+        if close >= 0 { return ts_sub(hostport, 0, close + 1); };
+        return hostport;
+    };
+    let colon: i64 = ts_index_byte(hostport, 58);
+    if colon >= 0 { return ts_sub(hostport, 0, colon); };
+    return hostport;
+}
+
+fn ts_url_after_scheme(url: Str) -> Str {
+    let i: i64 = 0;
+    let found: i64 = 0 - 1;
+    while i + 2 < ts_len(url) && found < 0 {
+        if str_equal(ts_sub(url, i, 3), ts_lit("://")) {
+            found = i + 3;
+        };
+        i = i + 1;
+    }
+    if found >= 0 {
+        return ts_sub(url, found, ts_len(url) - found);
+    };
+    return url;
+}
+
+fn ts_pair_info_of(urls: &Vec<Str>, code: Str, expires_in: i64) -> TsPairInfo {
+    let links: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(urls) {
+        links.push(ts_pair_link(code, urls[i]));
+        i = i + 1;
+    }
+    let localhost: Option<Str> = None;
+    if len(urls) > 0 {
+        let first: Str = urls[0];
+        let hostname: Str = ts_url_hostname(first);
+        let idx: i64 = ts_index_str(first, hostname, 0);
+        let replaced: Str = ts_cat3(
+            ts_sub(first, 0, idx),
+            ts_lit("localhost"),
+            ts_sub(first, idx + ts_len(hostname), ts_len(first) - idx - ts_len(hostname)));
+        localhost = Some(ts_pair_link(code, replaced));
+    };
+    let loopback: bool = false;
+    let k: i64 = 0;
+    while k < len(urls) && !loopback {
+        let host: Str = ts_url_hostname(urls[k]);
+        if str_equal(host, ts_lit("localhost")) || str_equal(host, ts_lit("127.0.0.1")) || str_equal(host, ts_lit("[::1]")) {
+            loopback = true;
+        };
+        k = k + 1;
+    }
+    return TsPairInfo {
+        links: links,
+        localhost: localhost,
+        minutes: ts_int_of_float(ts_float_round((expires_in as f64) / 60.0)),
+        loopback: loopback,
+    };
+}
+
+fn ts_pair_lines(width: i64, load: &TsPairLoad) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match load {
+        TsPairLoad::Loading => { out.push(ts_pair_loading()); },
+        TsPairLoad::Failed(message) => {
+            out.push(ts_pair_error_title());
+            out.push(message);
+            out.push(ts_pair_error_hint());
+        },
+        TsPairLoad::Loaded(info) => {
+            ts_pair_loaded_lines(width, &info.links, &info.localhost, info.minutes, info.loopback, &out);
+        }
+    };
+    return out;
+}
+
+fn ts_pair_loaded_lines(width: i64, links: &Vec<Str>, localhost: &Option<Str>, minutes: i64, loopback: bool, out: &Vec<Str>) {
+    let intro_text: Str = ts_cat3(
+        ts_lit("Open a link to connect. Links work once and expire in "),
+        ts_i64_s(minutes),
+        ts_lit(" minutes."));
+    let intro: Vec<Str> = ts_wrap_words(width, intro_text);
+    ts_push_all(out, &intro);
+    match localhost {
+        Some(url) => {
+            out.push(ts_lit(""));
+            out.push(ts_lit("This device"));
+            out.push(url);
+        },
+        None => { }
+    };
+    out.push(ts_lit(""));
+    out.push(ts_lit("Links"));
+    ts_push_all(out, links);
+    if loopback {
+        out.push(ts_lit(""));
+        let hint: Vec<Str> = ts_wrap_words(width, ts_pair_loopback_hint());
+        ts_push_all(out, &hint);
+    };
+    if len(links) > 0 {
+        out.push(ts_lit(""));
+        let qr: Vec<Str> = ts_split_char(ts_qr_render(links[0]), 10);
+        ts_push_all(out, &qr);
+    };
+}
+
+fn ts_push_all(out: &Vec<Str>, items: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(items[i]);
+        i = i + 1;
+    }
+}
+
+fn ts_qr_render(text: Str) -> Str {
+    let result: QrTextResult = qr_render_unicode_compact(text, 1);
+    if !result.ok { panic(9210); };
+    return result.text;
+}
+
+fn ts_pair_panel(theme: &TtTheme, color_enabled: bool, width: i64, load: &TsPairLoad) -> TsPanel {
+    let p: TsPanelParams = ts_panel_params(ts_pair_title());
+    p.size = TsSize::Large;
+    ts_panel_params_set_theme(&p, theme);
+    p.color_enabled = color_enabled;
+    return ts_make_panel(&p, ts_pair_lines(ts_max(1, width - 8), load));
+}
+
+// ---------- DialogUpdate ----------
+
+enum TsUpdateState {
+    Checking,
+    Available,
+    AvailableVersion(Str),
+    Installing(Str),
+    Installed,
+    InstalledVersion(Str),
+    Current,
+    Unavailable(Str),
+    Failed(Str),
+    CheckFailed(Str),
+}
+
+fn ts_update_title(state: &TsUpdateState) -> Str {
+    return match state {
+        TsUpdateState::Installing(_) => { ts_lit("Updating OpenCode") },
+        TsUpdateState::Available => { ts_lit("Update available") },
+        TsUpdateState::AvailableVersion(_) => { ts_lit("Update available") },
+        TsUpdateState::Failed(_) => { ts_lit("Update available") },
+        _ => { ts_lit("Update") }
+    };
+}
+
+fn ts_update_lines(state: &TsUpdateState) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match state {
+        TsUpdateState::Checking => { out.push(ts_lit("Checking for updates…")); },
+        TsUpdateState::Available => { out.push(ts_lit("An update is available. After installing, you'll be prompted to restart OpenCode.")); },
+        TsUpdateState::AvailableVersion(_) => { out.push(ts_lit("An update is available. After installing, you'll be prompted to restart OpenCode.")); },
+        TsUpdateState::Installing(version) => { out.push(ts_cat3(ts_lit("Installing OpenCode "), version, ts_lit("…"))); },
+        TsUpdateState::Installed => { out.push(ts_lit("Update successful! Restart closes OpenCode, then run opencode to use the new version.")); },
+        TsUpdateState::InstalledVersion(_) => { out.push(ts_lit("Update successful! Restart closes OpenCode, then run opencode to use the new version.")); },
+        TsUpdateState::Current => { out.push(ts_lit("OpenCode is already up to date.")); },
+        TsUpdateState::Unavailable(message) => { out.push(message); },
+        TsUpdateState::Failed(message) => { out.push(message); },
+        TsUpdateState::CheckFailed(message) => { out.push(message); }
+    };
+    return out;
+}
+
+fn ts_update_buttons(state: &TsUpdateState) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match state {
+        TsUpdateState::Installing(_) => { },
+        TsUpdateState::Available => { out.push(ts_lit("Skip")); out.push(ts_lit("Update")); },
+        TsUpdateState::AvailableVersion(_) => { out.push(ts_lit("Skip")); out.push(ts_lit("Update")); },
+        TsUpdateState::Installed => { out.push(ts_lit("Skip")); out.push(ts_lit("Restart")); },
+        TsUpdateState::InstalledVersion(_) => { out.push(ts_lit("Skip")); out.push(ts_lit("Restart")); },
+        _ => { out.push(ts_lit("Skip")); }
+    };
+    return out;
+}
+
+enum TsUpdateAction {
+    Skip,
+    Install,
+    Restart,
+    None,
+}
+
+fn ts_update_confirm(state: &TsUpdateState, active: i64) -> TsUpdateAction {
+    let buttons: Vec<Str> = ts_update_buttons(state);
+    if active < 0 || active >= len(buttons) { return TsUpdateAction::None; };
+    let label: Str = buttons[active];
+    if str_equal(label, ts_lit("Skip")) { return TsUpdateAction::Skip; };
+    if str_equal(label, ts_lit("Update")) && ts_update_is_available(state) {
+        return TsUpdateAction::Install;
+    };
+    if str_equal(label, ts_lit("Restart")) && ts_update_is_installed(state) {
+        return TsUpdateAction::Restart;
+    };
+    return TsUpdateAction::None;
+}
+
+fn ts_update_is_available(state: &TsUpdateState) -> bool {
+    return match state {
+        TsUpdateState::Available => { true },
+        TsUpdateState::AvailableVersion(_) => { true },
+        _ => { false }
+    };
+}
+
+fn ts_update_is_installed(state: &TsUpdateState) -> bool {
+    return match state {
+        TsUpdateState::Installed => { true },
+        TsUpdateState::InstalledVersion(_) => { true },
+        _ => { false }
+    };
+}
+
+fn ts_update_move(state: &TsUpdateState, active: i64, step: i64) -> i64 {
+    let count: i64 = len(ts_update_buttons(state));
+    if count == 0 { return active; };
+    return ts_mod(active + step + count, count);
+}
+
+fn ts_mod(a: i64, b: i64) -> i64 {
+    // OCaml mod is the truncated remainder (sign of dividend).
+    return a % b;
+}
+
+fn ts_update_notification_of_state(remote: bool, state: &TsUpdateState) -> Option<TsUpdateNotification> {
+    return match state {
+        TsUpdateState::AvailableVersion(version) => {
+            Some(TsUpdateNotification { kind: TsNotifKind::Available, version: version, remote: remote })
+        },
+        TsUpdateState::InstalledVersion(version) => {
+            Some(TsUpdateNotification { kind: TsNotifKind::Installed, version: version, remote: remote })
+        },
+        _ => { None }
+    };
+}
+
+fn ts_update_panel(theme: &TtTheme, color_enabled: bool, active: i64, state: &TsUpdateState) -> TsPanel {
+    let raw_buttons: Vec<Str> = ts_update_buttons(state);
+    let buttons: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw_buttons) {
+        if i == active {
+            buttons.push(ts_cat3(ts_lit("["), raw_buttons[i], ts_lit("]")));
+        } else {
+            buttons.push(raw_buttons[i]);
+        };
+        i = i + 1;
+    }
+    let lines: Vec<Str> = ts_update_lines(state);
+    if len(buttons) > 0 {
+        lines.push(ts_lit(""));
+        lines.push(ts_join(&buttons, ts_lit("  ")));
+    };
+    let p: TsPanelParams = ts_panel_params(ts_update_title(state));
+    ts_panel_params_set_theme(&p, theme);
+    p.color_enabled = color_enabled;
+    return ts_make_panel(&p, lines);
+}
+
+// ---------- DialogExperiments ----------
+
+struct TsExperiment {
+    id: Str,
+    title: Str,
+    description: Str,
+    default_on: bool,
+    flag: Option<Str>,
+}
+
+fn ts_experiments() -> Vec<TsExperiment> {
+    let out: Vec<TsExperiment> = Vec::new();
+    out.push(TsExperiment { id: ts_lit("new-designs"), title: ts_lit("New designs"), description: ts_lit("Preview the new TUI designs"), default_on: true, flag: None });
+    out.push(TsExperiment { id: ts_lit("client-mcp"), title: ts_lit("TUI tools"), description: ts_lit("Let the agent open terminals in this TUI (requires server support)"), default_on: false, flag: None });
+    out.push(TsExperiment { id: ts_lit("session-find"), title: ts_lit("Find in session"), description: ts_lit("Search the open session's messages with /find or <leader>f"), default_on: false, flag: None });
+    out.push(TsExperiment { id: ts_lit("compaction_fold"), title: ts_lit("Fold compactions"), description: ts_lit("Show a finished compaction as one line that opens its summary"), default_on: false, flag: None });
+    out.push(TsExperiment { id: ts_lit("terminal-results"), title: ts_lit("Terminal result badges"), description: ts_lit("Report unread completions and errors to terminals that support OSC 7501"), default_on: false, flag: None });
+    out.push(TsExperiment { id: ts_lit("rich_media"), title: ts_lit("Rich media"), description: ts_lit("Inline video, a fullscreen media viewer and picture-in-picture"), default_on: false, flag: Some(ts_lit("rich_media")) });
+    return out;
+}
+
+fn ts_experiments_title() -> Str { return ts_lit("Experiments"); }
+fn ts_experiments_empty() -> Str { return ts_lit("No experiments available"); }
+
+fn ts_experiment_enabled(config: &Vec<TsStrBool>, flag_enabled: &Vec<Str>, experiment: &TsExperiment) -> bool {
+    return match experiment.flag {
+        Some(flag) => { ts_str_list_contains(flag_enabled, flag) },
+        None => {
+            let found: Option<bool> = ts_assoc_str(config, experiment.id);
+            match found {
+                Some(v) => { v },
+                None => { experiment.default_on }
+            }
+        }
+    };
+}
+
+fn ts_experiment_env_locked_message(experiment: &TsExperiment) -> Str {
+    return ts_cat3(ts_lit("OPENCODE_FLAGS sets "), experiment.title, ts_lit(", so this setting cannot change it"));
+}
+
+enum TsExperimentChange {
+    Toggle(TsExpToggle),
+    EnvLocked(Str),
+    Saving,
+}
+
+struct TsExpToggle {
+    id: Str,
+    next: bool,
+}
+
+fn ts_experiment_change(config: &Vec<TsStrBool>, flag_enabled: &Vec<Str>, flag_source_env: &Vec<Str>, saving: bool, experiment: &TsExperiment) -> TsExperimentChange {
+    if saving { return TsExperimentChange::Saving; };
+    let env_locked: bool = match experiment.flag {
+        Some(flag) => { ts_str_list_contains(flag_source_env, flag) },
+        None => { false }
+    };
+    if env_locked {
+        return TsExperimentChange::EnvLocked(ts_experiment_env_locked_message(experiment));
+    };
+    return TsExperimentChange::Toggle(TsExpToggle {
+        id: experiment.id,
+        next: !ts_experiment_enabled(config, flag_enabled, experiment),
+    });
+}
+
+fn ts_experiments_dialog(theme: &TtTheme, color_enabled: bool, config: &Vec<TsStrBool>, flag_enabled: &Vec<Str>) -> TsDialogState {
+    let experiments: Vec<TsExperiment> = ts_experiments();
+    let items: Vec<TsItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(experiments) {
+        let experiment: TsExperiment = ts_experiment_clone(&experiments[i]);
+        let item: TsItem = ts_item_new(experiment.id, experiment.title);
+        item.search_text = experiment.description;
+        let foot: Str = ts_lit("off");
+        if ts_experiment_enabled(config, flag_enabled, &experiment) {
+            foot = ts_lit("on");
+        };
+        item.footer = Some(foot);
+        items.push(item);
+        i = i + 1;
+    }
+    let p: TsDialogParams = ts_dialog_params(TsKind::Commands, ts_experiments_title(), ts_lit("Search"));
+    ts_dialog_params_set_theme(&p, theme);
+    p.color_enabled = color_enabled;
+    return ts_dialog_create(&p, items);
+}
+
+fn ts_experiment_clone(e: &TsExperiment) -> TsExperiment {
+    return TsExperiment {
+        id: e.id,
+        title: e.title,
+        description: e.description,
+        default_on: e.default_on,
+        flag: e.flag,
+    };
+}
+
+// ---------- DialogStash ----------
+
+struct TsStashEntry {
+    id: Str,
+    text: Str,
+    timestamp_ms_bits: u64,
+}
+
+fn ts_stash_title() -> Str { return ts_lit("Stash"); }
+fn ts_stash_delete_shortcut() -> Str { return ts_lit("ctrl+d"); }
+
+fn ts_stash_relative_time(now_ms_bits: u64, datetime: Str, timestamp_ms_bits: u64) -> Str {
+    let diff: f64 = f64_from_bits(now_ms_bits) - f64_from_bits(timestamp_ms_bits);
+    let seconds: i64 = ts_int_of_float(diff / 1000.0);
+    let minutes: i64 = seconds / 60;
+    let hours: i64 = minutes / 60;
+    let days: i64 = hours / 24;
+    if seconds < 60 { return ts_lit("just now"); };
+    if minutes < 60 { return str_cat(ts_i64_s(minutes), ts_lit("m ago")); };
+    if hours < 24 { return str_cat(ts_i64_s(hours), ts_lit("h ago")); };
+    if days < 7 { return str_cat(ts_i64_s(days), ts_lit("d ago")); };
+    return datetime;
+}
+
+fn ts_stash_preview(max_length: i64, text: Str) -> Str {
+    let first_line: Str = text;
+    let idx: i64 = ts_index_byte(text, 10);
+    if idx >= 0 { first_line = ts_sub(text, 0, idx); };
+    return ts_truncate_locale(max_length, ts_trim(first_line));
+}
+
+fn ts_stash_line_count(text: Str) -> i64 {
+    return len(ts_split_char(text, 10));
+}
+
+fn ts_stash_dialog(theme: &TtTheme, color_enabled: bool, now_ms_bits: u64, datetime: Str, to_delete: &Option<Str>, entries: &Vec<TsStashEntry>) -> TsDialogState {
+    let items: Vec<TsItem> = Vec::new();
+    let i: i64 = len(entries) - 1;
+    while i >= 0 {
+        items.push(ts_stash_item(&entries[i], now_ms_bits, datetime, to_delete));
+        i = i - 1;
+    }
+    let p: TsDialogParams = ts_dialog_params(TsKind::Commands, ts_stash_title(), ts_lit("Search"));
+    ts_dialog_params_set_theme(&p, theme);
+    p.color_enabled = color_enabled;
+    p.footer_actions.push(ts_action(ts_lit("delete"), ts_stash_delete_shortcut()));
+    return ts_dialog_create(&p, items);
+}
+
+fn ts_stash_item(entry: &TsStashEntry, now_ms_bits: u64, datetime: Str, to_delete: &Option<Str>) -> TsItem {
+    let deleting: bool = ts_opt_str_eq(to_delete, entry.id);
+    let lines: i64 = ts_stash_line_count(entry.text);
+    let title: Str = ts_stash_preview(50, entry.text);
+    if deleting {
+        title = ts_cat3(ts_lit("Press "), ts_stash_delete_shortcut(), ts_lit(" again to confirm"));
+    };
+    let item: TsItem = ts_item_new(entry.id, title);
+    item.description = Some(ts_stash_relative_time(now_ms_bits, datetime, entry.timestamp_ms_bits));
+    if lines > 1 {
+        item.footer = Some(ts_cat3(ts_lit("~"), ts_i64_s(lines), ts_lit(" lines")));
+    };
+    return item;
+}
+
+enum TsStashDeleteStep {
+    Arm(Str),
+    DeleteNow(Str),
+}
+
+fn ts_stash_delete_step(to_delete: &Option<Str>, entry_id: Str) -> TsStashDeleteStep {
+    if ts_opt_str_eq(to_delete, entry_id) {
+        return TsStashDeleteStep::DeleteNow(entry_id);
+    };
+    return TsStashDeleteStep::Arm(entry_id);
+}
+
+// ---------- DialogImagePreview ----------
+
+struct TsImageItem {
+    uri: Str,
+    mention: Option<Str>,
+}
+
+fn ts_image_title(index: i64, count: i64) -> Str {
+    let out: Str = str_cat(ts_lit("Image "), ts_i64_s(index + 1));
+    out = str_cat(out, ts_lit(" of "));
+    return str_cat(out, ts_i64_s(count));
+}
+
+fn ts_image_height(terminal_height: i64) -> i64 {
+    return ts_max(3, terminal_height - 8);
+}
+
+fn ts_image_clamp_index(count: i64, initial: i64) -> i64 {
+    return ts_max(0, ts_min(count - 1, initial));
+}
+
+fn ts_image_move(count: i64, index: i64, direction: i64) -> i64 {
+    if count < 2 { return index; };
+    return ts_mod(index + direction + count, count);
+}
+
+fn ts_image_footer_label(failed: bool, index: i64, item: &TsImageItem) -> Str {
+    if failed { return ts_lit("No preview"); };
+    return ts_opt_str_or(&item.mention, str_cat(ts_lit("Image "), ts_i64_s(index + 1)));
+}
+
+fn ts_image_panel(theme: &TtTheme, color_enabled: bool, failed: bool, index: i64, images: &Vec<TsImageItem>) -> TsPanel {
+    let count: i64 = len(images);
+    let idx: i64 = ts_image_clamp_index(count, index);
+    let label: Str = ts_lit("No preview");
+    let uri: Str = ts_lit("");
+    if idx >= 0 && idx < count {
+        label = ts_image_footer_label(failed, idx, &images[idx]);
+        uri = images[idx].uri;
+    };
+    let p: TsPanelParams = ts_panel_params(ts_image_title(idx, count));
+    p.size = TsSize::Xlarge;
+    ts_panel_params_set_theme(&p, theme);
+    p.color_enabled = color_enabled;
+    if count > 1 {
+        p.footer_actions.push(ts_action(ts_lit("previous"), ts_lit("←")));
+        p.footer_actions.push(ts_action(ts_lit("next"), ts_lit("→")));
+    };
+    let lines: Vec<Str> = Vec::new();
+    lines.push(uri);
+    lines.push(label);
+    return ts_make_panel(&p, lines);
+}
+
+// ---------- rich media ----------
+
+enum TsMediaKind {
+    Image,
+    Video,
+    Other,
+}
+
+struct TsMediaItem {
+    id: Str,
+    kind: TsMediaKind,
+    mime: Str,
+    uri: Str,
+    name: Option<Str>,
+    path: Option<Str>,
+    source: Option<Str>,
+    mention: Option<Str>,
+}
+
+fn ts_media_make(id: Str, kind: TsMediaKind, mime: Str, uri: Str, name: Option<Str>, path: Option<Str>, source: Option<Str>, mention: Option<Str>) -> TsMediaItem {
+    return TsMediaItem {
+        id: id,
+        kind: kind,
+        mime: mime,
+        uri: uri,
+        name: name,
+        path: path,
+        source: source,
+        mention: mention,
+    };
+}
+
+fn ts_media_clone(item: &TsMediaItem) -> TsMediaItem {
+    return TsMediaItem {
+        id: item.id,
+        kind: ts_media_kind_clone(&item.kind),
+        mime: item.mime,
+        uri: item.uri,
+        name: item.name,
+        path: item.path,
+        source: item.source,
+        mention: item.mention,
+    };
+}
+
+fn ts_media_kind_clone(kind: &TsMediaKind) -> TsMediaKind {
+    return match kind {
+        TsMediaKind::Image => { TsMediaKind::Image },
+        TsMediaKind::Video => { TsMediaKind::Video },
+        TsMediaKind::Other => { TsMediaKind::Other }
+    };
+}
+
+fn ts_check_suffix(name: Str, suffix: Str) -> bool {
+    if ts_len(name) < ts_len(suffix) { return false; };
+    return str_equal(ts_sub(name, ts_len(name) - ts_len(suffix), ts_len(suffix)), suffix);
+}
+
+fn ts_media_mime_of_name(name: Str) -> Option<Str> {
+    let lower: Str = ts_lower(name);
+    if ts_check_suffix(lower, ts_lit(".gif")) { return Some(ts_lit("image/gif")); };
+    if ts_check_suffix(lower, ts_lit(".jpeg")) { return Some(ts_lit("image/jpeg")); };
+    if ts_check_suffix(lower, ts_lit(".jpg")) { return Some(ts_lit("image/jpeg")); };
+    if ts_check_suffix(lower, ts_lit(".png")) { return Some(ts_lit("image/png")); };
+    if ts_check_suffix(lower, ts_lit(".webp")) { return Some(ts_lit("image/webp")); };
+    if ts_check_suffix(lower, ts_lit(".mp4")) { return Some(ts_lit("video/mp4")); };
+    if ts_check_suffix(lower, ts_lit(".mov")) { return Some(ts_lit("video/quicktime")); };
+    if ts_check_suffix(lower, ts_lit(".m4v")) { return Some(ts_lit("video/x-m4v")); };
+    return None;
+}
+
+fn ts_media_kind_of(mime: Str, name: &Option<Str>) -> TsMediaKind {
+    let type_: Str = ts_lower(mime);
+    if ts_starts(type_, ts_lit("image/")) { return TsMediaKind::Image; };
+    if ts_starts(type_, ts_lit("video/")) { return TsMediaKind::Video; };
+    if ts_len(type_) > 0 && !str_equal(type_, ts_lit("application/octet-stream")) {
+        return TsMediaKind::Other;
+    };
+    let sniffed: Option<Str> = match name {
+        Some(n) => { ts_media_mime_of_name(n) },
+        None => { None }
+    };
+    return match sniffed {
+        Some(s) => {
+            if str_equal(ts_sub(s, 0, 6), ts_lit("image/")) {
+                TsMediaKind::Image
+            } else {
+                TsMediaKind::Video
+            }
+        },
+        None => { TsMediaKind::Other }
+    };
+}
+
+fn ts_media_is_playable(item: &TsMediaItem) -> bool {
+    let is_video: bool = match item.kind {
+        TsMediaKind::Video => { true },
+        _ => { false }
+    };
+    if !is_video { return false; };
+    if ts_media_playable_mime(ts_lower(item.mime)) { return true; };
+    let fallback_name: Str = ts_opt_str_or(&item.path, ts_opt_str_or(&item.name, ts_lit("")));
+    let sniffed: Option<Str> = ts_media_mime_of_name(fallback_name);
+    return match sniffed {
+        Some(m) => { ts_media_playable_mime(m) },
+        None => { false }
+    };
+}
+
+fn ts_media_playable_mime(mime: Str) -> bool {
+    if str_equal(mime, ts_lit("video/mp4")) { return true; };
+    if str_equal(mime, ts_lit("video/quicktime")) { return true; };
+    if str_equal(mime, ts_lit("video/x-m4v")) { return true; };
+    return false;
+}
+
+fn ts_media_basename(name: Str) -> Str {
+    let windows: bool = ts_media_is_windows_path(name);
+    let sep: i64 = 47;
+    if windows { sep = 92; };
+    let idx: i64 = ts_rindex_byte(name, sep);
+    if idx < 0 { return name; };
+    let base: Str = ts_sub(name, idx + 1, ts_len(name) - idx - 1);
+    if windows {
+        let j: i64 = ts_rindex_byte(base, 47);
+        if j >= 0 {
+            return ts_sub(base, j + 1, ts_len(base) - j - 1);
+        };
+    };
+    return base;
+}
+
+fn ts_media_is_windows_path(name: Str) -> bool {
+    if ts_len(name) < 3 { return false; };
+    if ts_byte(name, 1) == 58 && (ts_byte(name, 2) == 92 || ts_byte(name, 2) == 47) {
+        return true;
+    };
+    if ts_byte(name, 0) == 92 && ts_byte(name, 1) == 92 { return true; };
+    return false;
+}
+
+fn ts_media_name(item: &TsMediaItem) -> Str {
+    let named: Option<Str> = match item.name {
+        Some(name) => {
+            let base: Str = ts_media_basename(name);
+            if ts_len(base) > 0 { Some(base) } else { None }
+        },
+        None => { None }
+    };
+    return match named {
+        Some(base) => { base },
+        None => {
+            match item.kind {
+                TsMediaKind::Image => { ts_lit("Image") },
+                TsMediaKind::Video => { ts_lit("Video") },
+                TsMediaKind::Other => { ts_lit("File") }
+            }
+        }
+    };
+}
+
+fn ts_hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 97 + 10; };
+    if b >= 65 && b <= 70 { return b - 65 + 10; };
+    return 0 - 1;
+}
+
+fn ts_media_percent_decode(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < ts_len(text) {
+        let decoded: bool = false;
+        if ts_byte(text, i) == 37 && i + 2 < ts_len(text) {
+            let hi: i64 = ts_hex_val(ts_byte(text, i + 1));
+            let lo: i64 = ts_hex_val(ts_byte(text, i + 2));
+            if hi >= 0 && lo >= 0 {
+                out.push((hi * 16 + lo) as u8);
+                i = i + 3;
+                decoded = true;
+            };
+        };
+        if !decoded {
+            out.push(ts_byte(text, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn ts_media_path(item: &TsMediaItem) -> Option<Str> {
+    return ts_media_path_parts(&item.path, item.uri, &item.source);
+}
+
+fn ts_media_path_parts(path: &Option<Str>, uri: Str, source: &Option<Str>) -> Option<Str> {
+    match path {
+        Some(p) => { return Some(p); },
+        None => { }
+    };
+    let url: Option<Str> = ts_media_file_url_parts(uri, source);
+    return match url {
+        None => { None },
+        Some(u) => { ts_media_path_of_url(u) }
+    };
+}
+
+fn ts_media_file_url_parts(uri: Str, source: &Option<Str>) -> Option<Str> {
+    if ts_media_is_file_url(uri) { return Some(uri); };
+    return match source {
+        Some(s) => { Some(s) },
+        None => { None }
+    };
+}
+
+fn ts_media_is_file_url(url: Str) -> bool {
+    let lower: Str = ts_lower(url);
+    if ts_len(lower) < 5 { return false; };
+    return str_equal(ts_sub(lower, 0, 5), ts_lit("file:"));
+}
+
+fn ts_media_path_of_url(url: Str) -> Option<Str> {
+    if !ts_media_is_file_url(url) { return None; };
+    let rest: Str = ts_sub(url, 5, ts_len(url) - 5);
+    let host: Str = ts_lit("");
+    let pathname: Str = rest;
+    if ts_len(rest) >= 2 && str_equal(ts_sub(rest, 0, 2), ts_lit("//")) {
+        let after: Str = ts_sub(rest, 2, ts_len(rest) - 2);
+        let slash: i64 = ts_index_byte(after, 47);
+        if slash >= 0 {
+            host = ts_sub(after, 0, slash);
+            pathname = ts_sub(after, slash, ts_len(after) - slash);
+        } else {
+            host = after;
+            pathname = ts_lit("");
+        };
+    };
+    let decoded: Str = ts_media_percent_decode(pathname);
+    if ts_len(host) > 0 {
+        return Some(ts_cat3(ts_lit("\\\\"), host, ts_map_char(decoded, 47, 92)));
+    };
+    if ts_media_is_drive_path(decoded) {
+        return Some(ts_map_char(ts_sub(decoded, 1, ts_len(decoded) - 1), 47, 92));
+    };
+    return Some(decoded);
+}
+
+fn ts_media_is_drive_path(pathname: Str) -> bool {
+    if ts_len(pathname) < 3 { return false; };
+    if ts_byte(pathname, 0) != 47 { return false; };
+    if !ts_is_alpha(ts_byte(pathname, 1)) { return false; };
+    return ts_byte(pathname, 2) == 58;
+}
+
+fn ts_media_source_key(item: &TsMediaItem) -> Str {
+    return ts_media_source_key_parts(&item.path, item.uri, &item.source);
+}
+
+fn ts_media_source_key_parts(path: &Option<Str>, uri: Str, source: &Option<Str>) -> Str {
+    let resolved: Option<Str> = ts_media_path_parts(path, uri, source);
+    return match resolved {
+        Some(p) => {
+            if ts_len(p) >= 2 && ts_byte(p, 1) == 58 && ts_byte(p, 0) >= 97 && ts_byte(p, 0) <= 122 {
+                let out: Vec<u8> = Vec::new();
+                out.push((ts_byte(p, 0) - 32) as u8);
+                str_cat(str_from_vec(out), ts_sub(p, 1, ts_len(p) - 1))
+            } else {
+                p
+            }
+        },
+        None => { uri }
+    };
+}
+
+struct TsViewerItems {
+    items: Vec<TsMediaItem>,
+    index: i64,
+}
+
+fn ts_media_viewer_items(item: &Option<TsMediaItem>, items: &Vec<TsMediaItem>) -> TsViewerItems {
+    let seen: Vec<TsKeyIndex> = Vec::new();
+    let unique: Vec<TsMediaItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let key: Str = ts_media_source_key(&items[i]);
+        if !ts_key_index_has(&seen, key) {
+            seen.push(TsKeyIndex { key: key, index: len(seen) });
+            unique.push(ts_media_clone(&items[i]));
+        };
+        i = i + 1;
+    }
+    let index: i64 = 0;
+    match item {
+        Some(it) => {
+            index = ts_key_index_get(&seen, ts_media_source_key_parts(&it.path, it.uri, &it.source));
+        },
+        None => {
+            index = len(unique) - 1;
+        }
+    };
+    return TsViewerItems { items: unique, index: ts_max(0, index) };
+}
+
+struct TsKeyIndex {
+    key: Str,
+    index: i64,
+}
+
+fn ts_key_index_has(seen: &Vec<TsKeyIndex>, key: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(seen) && !found {
+        if str_equal(seen[i].key, key) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ts_key_index_get(seen: &Vec<TsKeyIndex>, key: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = 0;
+    let done: bool = false;
+    while i < len(seen) && !done {
+        if str_equal(seen[i].key, key) {
+            found = seen[i].index;
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ts_media_playable_hint() -> Str {
+    return ts_lit("The viewer plays MP4, MOV and M4V files with H.264 video and AAC audio.");
+}
+
+fn ts_media_unsupported(item: &TsMediaItem) -> Option<Vec<Str>> {
+    return match item.kind {
+        TsMediaKind::Other => {
+            let out: Vec<Str> = Vec::new();
+            out.push(ts_lit("No preview for this file"));
+            out.push(item.mime);
+            Some(out)
+        },
+        TsMediaKind::Video => {
+            if ts_media_is_playable(item) {
+                None
+            } else {
+                let out: Vec<Str> = Vec::new();
+                let what: Str = item.mime;
+                if ts_len(what) == 0 { what = ts_lit("this video"); };
+                out.push(str_cat(ts_lit("Can't play "), what));
+                out.push(ts_media_playable_hint());
+                Some(out)
+            }
+        },
+        TsMediaKind::Image => { None }
+    };
+}
+
+fn ts_media_format_duration(seconds_bits: u64) -> Str {
+    let seconds: f64 = f64_from_bits(seconds_bits);
+    let total: i64 = ts_max(0, ts_int_of_float(ts_float_round(seconds)));
+    let minutes: i64 = total / 60;
+    let clock: Str = ts_clock(minutes % 60, total % 60);
+    if total >= 3600 {
+        let padded: Str = clock;
+        if ts_len(padded) < 5 { padded = str_cat(ts_lit("0"), padded); };
+        return ts_cat3(ts_i64_s(total / 3600), ts_lit(":"), padded);
+    };
+    return clock;
+}
+
+fn ts_clock(minutes: i64, seconds: i64) -> Str {
+    let sec: Str = ts_i64_s(seconds);
+    if seconds < 10 { sec = str_cat(ts_lit("0"), sec); };
+    return ts_cat3(ts_i64_s(minutes), ts_lit(":"), sec);
+}
+
+fn ts_media_format_timecode(seconds_bits: u64) -> Str {
+    let seconds: f64 = f64_from_bits(seconds_bits);
+    let floored: f64 = ts_float_floor(ts_max_f(0.0, seconds));
+    return ts_media_format_duration(f64_to_bits(floored));
+}
+
+fn ts_max_f(a: f64, b: f64) -> f64 {
+    if a > b { return a; };
+    return b;
+}
+
+fn ts_media_roomy(height: i64) -> bool { return height >= 22; }
+
+fn ts_media_filmstrip(height: i64, count: i64) -> bool {
+    return count > 1 && height >= 24;
+}
+
+struct TsStrip {
+    card: i64,
+    first: i64,
+    shown: i64,
+}
+
+fn ts_media_strip(width: i64, count: i64, index: i64) -> TsStrip {
+    if count <= 0 { return TsStrip { card: 12, first: 0, shown: 0 }; };
+    let room: i64 = width - 4 + 2;
+    let card: i64 = ts_max(12, ts_min(18, room / count - 2));
+    let shown: i64 = ts_max(1, ts_min(count, room / (card + 2)));
+    let first: i64 = ts_max(0, ts_min(count - shown, index - shown / 2));
+    return TsStrip { card: card, first: first, shown: shown };
+}
+
+fn ts_media_pip_width(width: i64) -> i64 {
+    return ts_max(ts_min(24, width), ts_min(48, (width + 1) / 3));
+}
+
+fn ts_media_pip_video_height(width: i64, height: i64, aspect_bits: Option<u64>) -> i64 {
+    let aspect: f64 = 16.0 / 9.0;
+    match aspect_bits {
+        Some(b) => { aspect = f64_from_bits(b); },
+        None => { }
+    };
+    let raw: i64 = ts_int_of_float(ts_float_round((width as f64) / (aspect * 2.0)));
+    return ts_max(2, ts_min(raw, height / 2));
+}
+
+struct TsPlace {
+    left: i64,
+    top: i64,
+}
+
+fn ts_media_pip_place(width: i64, height: i64, pip_width: i64, video_height: i64, moved: &Option<TsPlace>) -> TsPlace {
+    let left: i64 = width - pip_width - 2;
+    let top: i64 = height - video_height - 10;
+    match moved {
+        Some(place) => {
+            left = place.left;
+            top = place.top;
+        },
+        None => { }
+    };
+    return TsPlace {
+        left: ts_max(0, ts_min(width - pip_width, left)),
+        top: ts_max(0, ts_min(height - video_height - 2, top)),
+    };
+}
+
+fn ts_media_show_total(bar_width: i64, total: Str, gap: i64, shown: bool) -> bool {
+    let extra: i64 = 0;
+    if !shown { extra = ts_len(total) + gap; };
+    return bar_width >= 10 + extra;
+}
+
+fn ts_media_seek_head(width: i64, position_bits: u64, duration_bits: u64) -> i64 {
+    let position: f64 = f64_from_bits(position_bits);
+    let duration: f64 = f64_from_bits(duration_bits);
+    if duration > 0.0 && width > 1 {
+        let clamped: f64 = position;
+        if duration < clamped { clamped = duration; };
+        return ts_int_of_float(ts_float_round(clamped / duration * ((width - 1) as f64)));
+    };
+    return 0;
+}
+
+struct TsKeysGroup {
+    name: Str,
+    keys: Vec<TsAction>,
+}
+
+fn ts_media_keys_groups() -> Vec<TsKeysGroup> {
+    let out: Vec<TsKeysGroup> = Vec::new();
+    out.push(ts_keys_playback());
+    out.push(ts_keys_navigate());
+    out.push(ts_keys_view());
+    return out;
+}
+
+fn ts_keys_playback() -> TsKeysGroup {
+    let keys: Vec<TsAction> = Vec::new();
+    keys.push(ts_action(ts_lit("space"), ts_lit("Play or pause")));
+    keys.push(ts_action(ts_lit("⇧← ⇧→"), ts_lit("Seek 5 seconds")));
+    keys.push(ts_action(ts_lit(", ."), ts_lit("Step one frame")));
+    keys.push(ts_action(ts_lit("0–9"), ts_lit("Jump to 0–90%")));
+    keys.push(ts_action(ts_lit("↑ ↓"), ts_lit("Volume")));
+    keys.push(ts_action(ts_lit("m"), ts_lit("Mute")));
+    keys.push(ts_action(ts_lit("l"), ts_lit("Loop")));
+    return TsKeysGroup { name: ts_lit("Playback"), keys: keys };
+}
+
+fn ts_keys_navigate() -> TsKeysGroup {
+    let keys: Vec<TsAction> = Vec::new();
+    keys.push(ts_action(ts_lit("← →"), ts_lit("Previous or next")));
+    keys.push(ts_action(ts_lit("p"), ts_lit("Picture-in-picture")));
+    keys.push(ts_action(ts_lit("esc"), ts_lit("Close")));
+    return TsKeysGroup { name: ts_lit("Navigate"), keys: keys };
+}
+
+fn ts_keys_view() -> TsKeysGroup {
+    let keys: Vec<TsAction> = Vec::new();
+    keys.push(ts_action(ts_lit("+ -"), ts_lit("Zoom")));
+    keys.push(ts_action(ts_lit("f"), ts_lit("Fit, fill, actual size")));
+    keys.push(ts_action(ts_lit("r"), ts_lit("Reset zoom")));
+    keys.push(ts_action(ts_lit("⇧← ⇧→"), ts_lit("Pan a zoomed picture")));
+    keys.push(ts_action(ts_lit("drag"), ts_lit("Pan a zoomed picture")));
+    keys.push(ts_action(ts_lit("i"), ts_lit("Details")));
+    keys.push(ts_action(ts_lit("c"), ts_lit("Copy path")));
+    keys.push(ts_action(ts_lit("?"), ts_lit("Keys")));
+    return TsKeysGroup { name: ts_lit("View"), keys: keys };
+}
+
+// ---------- DialogShellOutput ----------
+
+enum TsShellStatus {
+    Running,
+    Timeout,
+    Killed,
+    Exited(Option<i64>),
+}
+
+fn ts_shell_page_bytes() -> i64 { return 65536; }
+fn ts_shell_poll_interval_ms() -> i64 { return 1000; }
+fn ts_shell_title() -> Str { return ts_lit("Shell output"); }
+fn ts_shell_omitted() -> Str { return ts_lit("Earlier output omitted · showing recent output"); }
+fn ts_shell_loading() -> Str { return ts_lit("Loading output…"); }
+fn ts_shell_no_output() -> Str { return ts_lit("No captured output. Output redirected to files is not shown here."); }
+fn ts_shell_missing() -> Str { return ts_lit("Shell output is no longer available."); }
+fn ts_shell_retrying() -> Str { return ts_lit("Unable to read shell output. Retrying…"); }
+
+fn ts_shell_height(terminal_height: i64) -> i64 {
+    return ts_max(3, terminal_height * 60 / 100 - 6);
+}
+
+fn ts_shell_status_label(status: &TsShellStatus) -> Str {
+    return match status {
+        TsShellStatus::Running => { ts_lit("Running") },
+        TsShellStatus::Timeout => { ts_lit("Timed out") },
+        TsShellStatus::Killed => { ts_lit("Killed") },
+        TsShellStatus::Exited(code) => {
+            match code {
+                Some(c) => { str_cat(ts_lit("Exited · code "), ts_i64_s(c)) },
+                None => { ts_lit("Exited") }
+            }
+        }
+    };
+}
+
+fn ts_shell_text(output: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = ts_len(output);
+    let i: i64 = 0;
+    while i < n {
+        if ts_byte(output, i) == 27 && i + 1 < n && ts_byte(output, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                let c: i64 = ts_byte(output, j);
+                if c >= 64 && c <= 126 {
+                    i = j + 1;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done { i = n; };
+        } else if ts_byte(output, i) == 13 {
+            out.push(10);
+            if i + 1 < n && ts_byte(output, i + 1) == 10 {
+                i = i + 2;
+            } else {
+                i = i + 1;
+            };
+        } else {
+            out.push(ts_byte(output, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+struct TsShellTail {
+    text: Str,
+    omitted: bool,
+}
+
+fn ts_shell_tail(output: Str) -> TsShellTail {
+    if ts_len(output) <= ts_shell_page_bytes() {
+        return TsShellTail { text: output, omitted: false };
+    };
+    return TsShellTail {
+        text: ts_sub(output, ts_len(output) - ts_shell_page_bytes(), ts_shell_page_bytes()),
+        omitted: true,
+    };
+}
+
+enum TsShellCopy {
+    Command,
+    Output,
+}
+
+fn ts_shell_copy_action(copied: &Option<TsShellCopy>, kind: TsShellCopy) -> TsAction {
+    let is_copied: bool = match copied {
+        Some(c) => { ts_shell_copy_eq(c, kind) },
+        None => { false }
+    };
+    if is_copied {
+        return ts_action(ts_lit("✓ copied"), ts_lit(""));
+    };
+    return match kind {
+        TsShellCopy::Command => { ts_action(ts_lit("copy command"), ts_lit("c")) },
+        TsShellCopy::Output => { ts_action(ts_lit("copy output"), ts_lit("o")) }
+    };
+}
+
+fn ts_shell_copy_eq(a: TsShellCopy, b: TsShellCopy) -> bool {
+    return match a {
+        TsShellCopy::Command => {
+            match b {
+                TsShellCopy::Command => { true },
+                TsShellCopy::Output => { false }
+            }
+        },
+        TsShellCopy::Output => {
+            match b {
+                TsShellCopy::Command => { false },
+                TsShellCopy::Output => { true }
+            }
+        }
+    };
+}
+
+fn ts_shell_panel(theme: &TtTheme, color_enabled: bool, command: Str, status: &TsShellStatus, output: &Option<Str>, omitted: bool, error: &Option<Str>, copied: &Option<TsShellCopy>, width: i64, max_height: i64, offset: i64) -> TsPanel {
+    let body: Vec<Str> = Vec::new();
+    match output {
+        None => { body.push(ts_shell_loading()); },
+        Some(raw) => {
+            let text: Str = ts_shell_text(raw);
+            if ts_len(text) == 0 {
+                body.push(ts_shell_no_output());
+            } else {
+                let parts: Vec<Str> = ts_split_char(text, 10);
+                let i: i64 = 0;
+                while i < len(parts) {
+                    let wrapped: Vec<Str> = ts_wrap_words(ts_max(1, width - 8), parts[i]);
+                    ts_push_all(&body, &wrapped);
+                    i = i + 1;
+                }
+            };
+        }
+    };
+    let window: TsScrollWindow = ts_scroll_window(max_height, offset, &body);
+    let lines: Vec<Str> = ts_wrap_words(ts_max(1, width - 8), command);
+    if omitted { lines.push(ts_shell_omitted()); };
+    ts_push_all(&lines, &window.lines);
+    match error {
+        Some(message) => { lines.push(message); },
+        None => { }
+    };
+    let p: TsPanelParams = ts_panel_params(ts_cat3(ts_shell_title(), ts_lit("  "), ts_shell_status_label(status)));
+    p.size = TsSize::Xlarge;
+    ts_panel_params_set_theme(&p, theme);
+    p.color_enabled = color_enabled;
+    p.footer_actions.push(ts_action(ts_lit("follow"), ts_lit("end")));
+    p.footer_actions.push(ts_shell_copy_action(copied, TsShellCopy::Command));
+    p.footer_actions.push(ts_shell_copy_action(copied, TsShellCopy::Output));
+    return ts_make_panel(&p, lines);
+}
+
+// ---------- DialogErrorDetails ----------
+
+struct TsErrorDetails {
+    title: Str,
+    source: Option<Str>,
+    error: Str,
+    context: Option<Str>,
+    diagnostic_ref: Option<Str>,
+}
+
+fn ts_error_details_text(details: &TsErrorDetails) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(details.title);
+    match details.context {
+        Some(context) => { parts.push(context); },
+        None => { }
+    };
+    parts.push(str_cat(ts_lit("Error: "), details.error));
+    match details.diagnostic_ref {
+        Some(ref_) => { parts.push(str_cat(ts_lit("Reference: "), ref_)); },
+        None => { }
+    };
+    return ts_join(&parts, ts_lit("\n"));
+}
+
+fn ts_error_details_prompt(details: &TsErrorDetails) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(ts_lit("Investigate why this OpenCode component failed in the current project."));
+    parts.push(ts_error_details_text(details));
+    match details.diagnostic_ref {
+        Some(ref_) => {
+            let line: Str = str_cat(ts_lit("Find the server log entry matching reference "), ref_);
+            line = str_cat(line, ts_lit(" and inspect its original cause. If the server logs are not accessible from this session, say so and ask for the matching log entry; do not infer the cause from the reference alone."));
+            parts.push(line);
+        },
+        None => { }
+    };
+    parts.push(ts_lit("Inspect the relevant project and global OpenCode configuration, startup or loading behavior, required environment variables or credentials, dependencies, and logs. Identify the root cause and recommend a fix. Do not expose credentials."));
+    return ts_join(&parts, ts_lit("\n\n"));
+}
+
+fn ts_error_max_height() -> i64 { return 20; }
+
+fn ts_error_panel(theme: &TtTheme, color_enabled: bool, new_designs: bool, copied: bool, width: i64, offset: i64, details: &TsErrorDetails) -> TsPanel {
+    let box_width: i64 = ts_min(ts_dialog_width(TsSize::Large), ts_max(1, width - 2));
+    let inner: i64 = ts_max(1, box_width - 2 * ts_dialog_inset());
+    let parts: Vec<Str> = ts_split_char(details.error, 10);
+    let body: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let wrapped: Vec<Str> = ts_wrap_words(inner, parts[i]);
+        ts_push_all(&body, &wrapped);
+        i = i + 1;
+    }
+    let window: TsScrollWindow = ts_scroll_window(ts_error_max_height(), offset, &body);
+    let lines: Vec<Str> = Vec::new();
+    let muted: Vec<i64> = Vec::new();
+    match details.source {
+        Some(source) => {
+            lines.push(ts_truncate(inner, source));
+            muted.push(0);
+        },
+        None => { }
+    };
+    ts_push_all(&lines, &window.lines);
+    match details.diagnostic_ref {
+        Some(ref_) => {
+            lines.push(str_cat(ts_lit("Reference: "), ref_));
+            muted.push(len(lines) - 1);
+        },
+        None => { }
+    };
+    let p: TsPanelParams = ts_panel_params(details.title);
+    p.size = TsSize::Large;
+    p.new_designs = new_designs;
+    ts_panel_params_set_theme(&p, theme);
+    p.color_enabled = color_enabled;
+    p.muted_lines = muted;
+    p.footer_actions.push(ts_action(ts_lit("investigate"), ts_lit("i")));
+    if copied {
+        p.footer_actions.push(ts_action(ts_lit("✓ copied"), ts_lit("")));
+    } else {
+        p.footer_actions.push(ts_action(ts_lit("copy details"), ts_lit("c")));
+    };
+    if !new_designs {
+        p.footer_actions.push(ts_action(ts_lit("scroll"), ts_lit("↑/↓")));
+        p.footer_secondary = 2;
+    };
+    return ts_make_panel(&p, lines);
+}
+
+// ---------- DialogGoUpsell ----------
+
+fn ts_go_url() -> Str { return ts_lit("https://opencode.ai/go"); }
+fn ts_go_upsell_title() -> Str { return ts_lit("Free limit reached"); }
+
+fn ts_go_upsell_body() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ts_lit("You've used today's free messages."));
+    out.push(ts_lit("OpenCode Go gives you reliable access to the best open-source models for $10/month."));
+    return out;
+}
+
+fn ts_format_reset_time(hour: i64, minute: i64) -> Str {
+    let suffix: Str = ts_lit("PM");
+    if hour < 12 { suffix = ts_lit("AM"); };
+    let hour12: i64 = hour % 12;
+    if hour12 == 0 { hour12 = 12; };
+    let min: Str = ts_i64_s(minute);
+    if minute < 10 { min = str_cat(ts_lit("0"), min); };
+    let out: Str = str_cat(ts_i64_s(hour12), ts_lit(":"));
+    out = str_cat(out, min);
+    out = str_cat(out, ts_lit(" "));
+    return str_cat(out, suffix);
+}
+
+fn ts_go_upsell_body_with_reset(reset: &Option<Str>) -> Vec<Str> {
+    return match reset {
+        None => { ts_go_upsell_body() },
+        Some(time) => {
+            let out: Vec<Str> = Vec::new();
+            let first: Str = str_cat(ts_lit("You've used today's free messages. Resets at "), time);
+            out.push(str_cat(first, ts_lit(".")));
+            out.push(ts_lit("OpenCode Go gives you reliable access to the best open-source models for $10/month."));
+            out
+        }
+    };
+}
+
+fn ts_go_upsell_actions() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(ts_lit("don't show again"));
+    out.push(ts_lit("dismiss"));
+    out.push(ts_lit("subscribe"));
+    return out;
+}
+
+struct TsGoUpsellStore {
+    last_seen_at_bits: Option<u64>,
+    dont_show: bool,
+}
+
+fn ts_go_upsell_should_show(now_ms_bits: u64, store: &TsGoUpsellStore) -> bool {
+    if store.dont_show { return false; };
+    return match store.last_seen_at_bits {
+        None => { true },
+        Some(seen_bits) => {
+            let seen: f64 = f64_from_bits(seen_bits);
+            if seen <= 0.0 { return true; };
+            f64_from_bits(now_ms_bits) - seen >= 86400000.0
+        }
+    };
+}
+
+fn ts_go_upsell_store_of_json(value: &JsonT) -> TsGoUpsellStore {
+    return match value {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            TsGoUpsellStore {
+                last_seen_at_bits: ts_go_last_seen(&fs),
+                dont_show: ts_go_dont_show(&fs),
+            }
+        },
+        _ => { TsGoUpsellStore { last_seen_at_bits: None, dont_show: false } }
+    };
+}
+
+fn ts_go_last_seen(fields: &Vec<JsonTField>) -> Option<u64> {
+    let found: Option<JsonT> = json_find_in_fields(ts_lit("lastSeenAt"), fields);
+    return match found {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(raw) => { ts_float_of_string_opt(raw) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn ts_go_dont_show(fields: &Vec<JsonTField>) -> bool {
+    let found: Option<JsonT> = json_find_in_fields(ts_lit("dontShow"), fields);
+    return match found {
+        Some(v) => {
+            match v {
+                JsonT::JBool(b) => { b },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn ts_go_upsell_store_to_json(store: &TsGoUpsellStore) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    match store.last_seen_at_bits {
+        Some(bits) => {
+            fields.push(JsonTField {
+                key: ts_lit("lastSeenAt"),
+                value: JsonT::JNumber(ts_fmt_0f(f64_from_bits(bits))),
+            });
+        },
+        None => { }
+    };
+    if store.dont_show {
+        fields.push(JsonTField {
+            key: ts_lit("dontShow"),
+            value: JsonT::JBool(true),
+        });
+    };
+    return JsonT::JObject(fields);
+}
+
+enum TsLimitRestore {
+    Skip,
+    RestoreOnly,
+    RestoreAndOffer,
+}
+
+fn ts_limit_restore_decision(error_type: Str, input_empty: bool, mode_normal: bool, dialog_open: bool, now_ms_bits: u64, store: &TsGoUpsellStore) -> TsLimitRestore {
+    let is_limit: bool = str_equal(error_type, ts_lit("provider.free-limit"))
+        || str_equal(error_type, ts_lit("provider.go-limit"))
+        || str_equal(error_type, ts_lit("provider.go-access"));
+    if !is_limit { return TsLimitRestore::Skip; };
+    if !(input_empty && mode_normal) { return TsLimitRestore::Skip; };
+    if str_equal(error_type, ts_lit("provider.free-limit")) && !dialog_open && ts_go_upsell_should_show(now_ms_bits, store) {
+        return TsLimitRestore::RestoreAndOffer;
+    };
+    return TsLimitRestore::RestoreOnly;
+}
+
+struct TsGoUpsellAttempt {
+    url: Str,
+    instructions: Option<Str>,
+}
+
+fn ts_is_code_char(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 48 && b <= 57);
+}
+
+fn ts_code_run(s: Str, i: i64) -> i64 {
+    let j: i64 = i;
+    while j < ts_len(s) && ts_is_code_char(ts_byte(s, j)) {
+        j = j + 1;
+    }
+    return j - i;
+}
+
+fn ts_go_upsell_has_code(instructions: Str) -> bool {
+    let n: i64 = ts_len(instructions);
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < n && !found {
+        if ts_is_code_char(ts_byte(instructions, i)) {
+            let first: i64 = ts_code_run(instructions, i);
+            if first >= 4 && i + first < n && ts_byte(instructions, i + first) == 45 {
+                let second: i64 = ts_code_run(instructions, i + first + 1);
+                if second >= 4 && second <= 5 {
+                    found = true;
+                } else {
+                    i = i + first;
+                };
+            } else {
+                i = i + first;
+            };
+        } else {
+            i = i + 1;
+        };
+    }
+    return found;
+}
+
+// ---------- DialogWorkspaceFileChanges ----------
+
+struct TsWorkspaceFileChange {
+    file: Str,
+    status: Str,
+    additions: i64,
+    deletions: i64,
+}
+
+fn ts_workspace_file_changes_title() -> Str { return ts_lit("File Changes Found"); }
+fn ts_workspace_file_changes_message() -> Str { return ts_lit("Do you want to move these changes with the session?"); }
+
+fn ts_workspace_change_status_label(status: Str) -> Str {
+    if str_equal(status, ts_lit("added")) { return ts_lit("A"); };
+    if str_equal(status, ts_lit("deleted")) { return ts_lit("D"); };
+    return ts_lit("M");
+}
+
+// ---------- /btw Answer ----------
+
+fn ts_btw_title() -> Str { return ts_lit("/btw"); }
+
+fn ts_btw_max_height(terminal_height: i64) -> i64 {
+    return ts_max(8, terminal_height * 60 / 100);
+}
+
+// ---------- GoalDialog ----------
+
+enum TsGoalStatus {
+    Active,
+    Paused,
+    Complete,
+}
+
+struct TsGoalView {
+    objective: Str,
+    status: TsGoalStatus,
+    reason: Option<Str>,
+}
+
+fn ts_goal_title() -> Str { return ts_lit("Goal"); }
+
+fn ts_goal_footer_label(status: &TsGoalStatus) -> Str {
+    return match status {
+        TsGoalStatus::Active => { ts_lit("◎ goal") },
+        TsGoalStatus::Paused => { ts_lit("◎ goal paused") },
+        TsGoalStatus::Complete => { ts_lit("◎ goal met") }
+    };
+}
+
+fn ts_goal_status_label(status: &TsGoalStatus) -> Str {
+    return match status {
+        TsGoalStatus::Active => { ts_lit("Active") },
+        TsGoalStatus::Paused => { ts_lit("Paused") },
+        TsGoalStatus::Complete => { ts_lit("Met") }
+    };
+}
+
+fn ts_goal_actions(status: &TsGoalStatus) -> Vec<TsAction> {
+    let out: Vec<TsAction> = Vec::new();
+    match status {
+        TsGoalStatus::Active => { out.push(ts_action(ts_lit("pause"), ts_lit("p"))); },
+        TsGoalStatus::Paused => { out.push(ts_action(ts_lit("resume"), ts_lit("r"))); },
+        TsGoalStatus::Complete => { }
+    };
+    out.push(ts_action(ts_lit("clear"), ts_lit("x")));
+    return out;
+}
+
+fn ts_goal_max_height(terminal_height: i64) -> i64 {
+    let quarter: i64 = ts_int_of_float(ts_float_ceil((terminal_height as f64) / 4.0));
+    return ts_max(3, ts_min(terminal_height * 60 / 100, terminal_height - quarter - 8));
+}
+
+// ---------- DialogExecute ----------
+
+enum TsExecuteCopy {
+    Code,
+    Output,
+}
+
+struct TsExecuteView {
+    code: Option<Str>,
+    output: Option<Str>,
+    status: Str,
+    failed: bool,
+    completed: bool,
+}
+
+fn ts_execute_title() -> Str { return ts_lit("execute"); }
+
+fn ts_execute_max_height(terminal_height: i64) -> i64 {
+    return ts_max(3, terminal_height * 70 / 100 - 6);
+}
+
+fn ts_execute_copy_action(copied: &Option<TsExecuteCopy>, kind: TsExecuteCopy) -> TsAction {
+    let is_copied: bool = match copied {
+        Some(c) => { ts_execute_copy_eq(c, kind) },
+        None => { false }
+    };
+    if is_copied {
+        return ts_action(ts_lit("✓ copied"), ts_lit(""));
+    };
+    return match kind {
+        TsExecuteCopy::Code => { ts_action(ts_lit("copy code"), ts_lit("c")) },
+        TsExecuteCopy::Output => { ts_action(ts_lit("copy output"), ts_lit("o")) }
+    };
+}
+
+fn ts_execute_copy_eq(a: TsExecuteCopy, b: TsExecuteCopy) -> bool {
+    return match a {
+        TsExecuteCopy::Code => {
+            match b {
+                TsExecuteCopy::Code => { true },
+                TsExecuteCopy::Output => { false }
+            }
+        },
+        TsExecuteCopy::Output => {
+            match b {
+                TsExecuteCopy::Code => { false },
+                TsExecuteCopy::Output => { true }
+            }
+        }
+    };
+}
+
+// ---------- DialogAlert / export ----------
+
+enum TsExportFormat {
+    Markdown,
+    Json,
+}
+
+enum TsExportLocation {
+    Project,
+    Temp,
+}
+
+struct TsExportOptions {
+    format: TsExportFormat,
+    location: TsExportLocation,
+    thinking: bool,
+    tools: bool,
+    sanitize: bool,
+    active: Str,
+}
+
+fn ts_export_title() -> Str { return ts_lit("Export session"); }
+fn ts_export_result_title() -> Str { return ts_lit("Session exported"); }
+
+// ---------- Toast ----------
+
+enum TsToastVariant {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+struct TsToast {
+    title: Option<Str>,
+    message: Str,
+    variant: TsToastVariant,
+    duration_ms: i64,
+    action_label: Option<Str>,
+}
+
+fn ts_toast_clone(t: &TsToast) -> TsToast {
+    return ts_toast_clone_fields(&t.title, t.message, &t.variant, t.duration_ms, &t.action_label);
+}
+
+fn ts_toast_clone_fields(title: &Option<Str>, message: Str, variant: &TsToastVariant, duration_ms: i64, action_label: &Option<Str>) -> TsToast {
+    return TsToast {
+        title: ts_opt_str_clone(title),
+        message: message,
+        variant: ts_toast_variant_clone(variant),
+        duration_ms: duration_ms,
+        action_label: ts_opt_str_clone(action_label),
+    };
+}
+
+fn ts_opt_str_clone(o: &Option<Str>) -> Option<Str> {
+    return match o {
+        Some(s) => { Some(s) },
+        None => { None }
+    };
+}
+
+fn ts_toast_variant_clone(v: &TsToastVariant) -> TsToastVariant {
+    return match v {
+        TsToastVariant::Info => { TsToastVariant::Info },
+        TsToastVariant::Success => { TsToastVariant::Success },
+        TsToastVariant::Warning => { TsToastVariant::Warning },
+        TsToastVariant::Error => { TsToastVariant::Error }
+    };
+}
+
+fn ts_toast_variant_eq(a: &TsToastVariant, b: &TsToastVariant) -> bool {
+    return match a {
+        TsToastVariant::Info => { match b { TsToastVariant::Info => { true }, _ => { false } } },
+        TsToastVariant::Success => { match b { TsToastVariant::Success => { true }, _ => { false } } },
+        TsToastVariant::Warning => { match b { TsToastVariant::Warning => { true }, _ => { false } } },
+        TsToastVariant::Error => { match b { TsToastVariant::Error => { true }, _ => { false } } }
+    };
+}
+
+fn ts_toast_make(title: Option<Str>, duration_ms: i64, action_label: Option<Str>, variant: TsToastVariant, message: Str) -> TsToast {
+    return TsToast {
+        title: title,
+        message: message,
+        variant: variant,
+        duration_ms: duration_ms,
+        action_label: action_label,
+    };
+}
+
+fn ts_toast_error(message: Str) -> TsToast {
+    return ts_toast_make(None, 5000, None, TsToastVariant::Error, message);
+}
+
+struct TsToastQueue {
+    current: Option<TsToast>,
+    queue: Vec<TsToast>,
+    paused: bool,
+    remaining_ms: i64,
+    started_at_ms_bits: u64,
+}
+
+fn ts_toast_empty() -> TsToastQueue {
+    return TsToastQueue {
+        current: None,
+        queue: Vec::new(),
+        paused: false,
+        remaining_ms: 0,
+        started_at_ms_bits: f64_to_bits(0.0),
+    };
+}
+
+fn ts_toast_clone_queue(state: &TsToastQueue) -> TsToastQueue {
+    let queue: Vec<TsToast> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.queue) {
+        queue.push(ts_toast_clone(&state.queue[i]));
+        i = i + 1;
+    }
+    let current: Option<TsToast> = match state.current {
+        Some(t) => { Some(ts_toast_clone_fields(&t.title, t.message, &t.variant, t.duration_ms, &t.action_label)) },
+        None => { None }
+    };
+    return TsToastQueue {
+        current: current,
+        queue: queue,
+        paused: state.paused,
+        remaining_ms: state.remaining_ms,
+        started_at_ms_bits: state.started_at_ms_bits,
+    };
+}
+
+fn ts_toast_same(a: &TsToast, b: &TsToast) -> bool {
+    return ts_toast_same_fields(&a.title, a.message, &a.variant, &a.action_label, b);
+}
+
+fn ts_toast_same_fields(title: &Option<Str>, message: Str, variant: &TsToastVariant, action_label: &Option<Str>, b: &TsToast) -> bool {
+    return ts_opt_str_eq_opt(title, &b.title)
+        && str_equal(message, b.message)
+        && ts_toast_variant_eq(variant, &b.variant)
+        && ts_opt_str_eq_opt(action_label, &b.action_label);
+}
+
+fn ts_opt_str_eq_opt(a: &Option<Str>, b: &Option<Str>) -> bool {
+    return match a {
+        Some(x) => { ts_opt_str_eq(b, x) },
+        None => {
+            match b {
+                Some(_) => { false },
+                None => { true }
+            }
+        }
+    };
+}
+
+fn ts_toast_show(now_ms_bits: u64, state: &TsToastQueue, toast: &TsToast) -> TsToastQueue {
+    let coalesce_current: bool = match state.current {
+        Some(current) => { ts_toast_same_fields(&current.title, current.message, &current.variant, &current.action_label, toast) },
+        None => { false }
+    };
+    if coalesce_current {
+        let queue: Vec<TsToast> = Vec::new();
+        let i: i64 = 0;
+        while i < len(state.queue) {
+            if !ts_toast_same(&state.queue[i], toast) {
+                queue.push(ts_toast_clone(&state.queue[i]));
+            };
+            i = i + 1;
+        }
+        return TsToastQueue {
+            current: Some(ts_toast_clone(toast)),
+            queue: queue,
+            paused: state.paused,
+            remaining_ms: toast.duration_ms,
+            started_at_ms_bits: now_ms_bits,
+        };
+    };
+    let has_current: bool = match state.current {
+        Some(_) => { true },
+        None => { false }
+    };
+    if has_current && ts_toast_queue_has_same(&state.queue, toast) {
+        return ts_toast_clone_queue(state);
+    };
+    if has_current && (state.paused || len(state.queue) > 0) {
+        let next: TsToastQueue = ts_toast_clone_queue(state);
+        next.queue.push(ts_toast_clone(toast));
+        return next;
+    };
+    let queue: Vec<TsToast> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.queue) {
+        queue.push(ts_toast_clone(&state.queue[i]));
+        i = i + 1;
+    }
+    return TsToastQueue {
+        current: Some(ts_toast_clone(toast)),
+        queue: queue,
+        paused: state.paused,
+        remaining_ms: toast.duration_ms,
+        started_at_ms_bits: now_ms_bits,
+    };
+}
+
+fn ts_toast_queue_has_same(queue: &Vec<TsToast>, toast: &TsToast) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(queue) && !found {
+        if ts_toast_same(&queue[i], toast) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn ts_toast_dismiss(now_ms_bits: u64, state: &TsToastQueue) -> TsToastQueue {
+    if len(state.queue) == 0 {
+        let empty: TsToastQueue = ts_toast_empty();
+        empty.paused = false;
+        return empty;
+    };
+    let queue: Vec<TsToast> = Vec::new();
+    let i: i64 = 1;
+    while i < len(state.queue) {
+        queue.push(ts_toast_clone(&state.queue[i]));
+        i = i + 1;
+    }
+    return TsToastQueue {
+        current: Some(ts_toast_clone(&state.queue[0])),
+        queue: queue,
+        paused: state.paused,
+        remaining_ms: state.queue[0].duration_ms,
+        started_at_ms_bits: now_ms_bits,
+    };
+}
+
+struct TsToastActivate {
+    state: TsToastQueue,
+    action: Option<Str>,
+}
+
+fn ts_toast_activate(now_ms_bits: u64, state: &TsToastQueue) -> TsToastActivate {
+    let action: Option<Str> = match state.current {
+        Some(t) => { t.action_label },
+        None => { None }
+    };
+    return TsToastActivate {
+        state: ts_toast_dismiss(now_ms_bits, state),
+        action: action,
+    };
+}
+
+fn ts_toast_pause(now_ms_bits: u64, state: &TsToastQueue) -> TsToastQueue {
+    let has_current: bool = match state.current {
+        Some(_) => { true },
+        None => { false }
+    };
+    if !has_current || state.paused {
+        return ts_toast_clone_queue(state);
+    };
+    let next: TsToastQueue = ts_toast_clone_queue(state);
+    next.paused = true;
+    let elapsed: i64 = ts_int_of_float(f64_from_bits(now_ms_bits) - f64_from_bits(state.started_at_ms_bits));
+    next.remaining_ms = ts_max(0, state.remaining_ms - elapsed);
+    return next;
+}
+
+fn ts_toast_resume(now_ms_bits: u64, state: &TsToastQueue) -> TsToastQueue {
+    let has_current: bool = match state.current {
+        Some(_) => { true },
+        None => { false }
+    };
+    if !has_current || !state.paused {
+        return ts_toast_clone_queue(state);
+    };
+    let next: TsToastQueue = ts_toast_clone_queue(state);
+    next.paused = false;
+    next.started_at_ms_bits = now_ms_bits;
+    return next;
+}
+
+fn ts_toast_expired(now_ms_bits: u64, state: &TsToastQueue) -> bool {
+    let has_current: bool = match state.current {
+        Some(_) => { true },
+        None => { false }
+    };
+    if !has_current { return false; };
+    if state.paused { return false; };
+    return f64_from_bits(now_ms_bits) - f64_from_bits(state.started_at_ms_bits) >= (state.remaining_ms as f64);
+}
+
+fn ts_toast_pending(state: &TsToastQueue) -> i64 {
+    return len(state.queue);
+}
+
+fn ts_toast_variant_color(theme: &TtTheme, variant: &TsToastVariant) -> TtColor {
+    return match variant {
+        TsToastVariant::Info => { theme.text_feedback_info.base },
+        TsToastVariant::Success => { theme.text_feedback_success.base },
+        TsToastVariant::Warning => { theme.text_feedback_warning.base },
+        TsToastVariant::Error => { theme.text_feedback_error.base }
+    };
+}
+
+struct TsToastOverlay {
+    row: i64,
+    col: i64,
+    lines: Vec<Str>,
+}
+
+fn ts_toast_overlay(theme: &TtTheme, color_enabled: bool, width: i64, state: &TsToastQueue) -> Option<TsToastOverlay> {
+    let toast: TsToast = match state.current {
+        Some(t) => { ts_toast_clone_fields(&t.title, t.message, &t.variant, t.duration_ms, &t.action_label) },
+        None => { return None; }
+    };
+    let max_width: i64 = ts_min(60, width - 6);
+    if max_width < 8 { return None; };
+    let inner: i64 = max_width - 2 - 4;
+    let affordance: Str = ts_lit("x");
+    match toast.action_label {
+        Some(label) => { affordance = str_cat(ts_lit("› "), label); },
+        None => { }
+    };
+    let t: TsTables = ts_tables();
+    let lines: Vec<Str> = ts_toast_overlay_lines(theme, color_enabled, &t, inner, &toast, affordance, state);
+    return Some(TsToastOverlay {
+        row: 1,
+        col: ts_max(0, width - 2 - max_width),
+        lines: lines,
+    });
+}
+
+fn ts_toast_overlay_lines(theme: &TtTheme, color_enabled: bool, t: &TsTables, inner: i64, toast: &TsToast, affordance: Str, state: &TsToastQueue) -> Vec<Str> {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(ts_toast_row(theme, color_enabled, t, inner, ts_lit(""), theme.text_base, false, toast));
+    match toast.title {
+        Some(title) => {
+            let gap: i64 = ts_max(1, inner - ts_string_width_t(t, title) - ts_string_width_t(t, affordance) - 2);
+            let title_line: Str = ts_cat3(
+                ts_take_width_t(t, title, inner - ts_string_width_t(t, affordance) - 2),
+                ts_spaces(gap),
+                ts_lit("  "));
+            title_line = str_cat(title_line, affordance);
+            lines.push(ts_toast_row(theme, color_enabled, t, inner, title_line, theme.text_base, true, toast));
+            let wrapped: Vec<Str> = ts_wrap_words(inner, toast.message);
+            let i: i64 = 0;
+            while i < len(wrapped) {
+                lines.push(ts_toast_row(theme, color_enabled, t, inner, wrapped[i], theme.text_base, false, toast));
+                i = i + 1;
+            }
+        },
+        None => {
+            let text_width: i64 = ts_max(1, inner - ts_string_width_t(t, affordance) - 2);
+            let wrapped: Vec<Str> = ts_wrap_words(text_width, toast.message);
+            if len(wrapped) == 0 {
+                lines.push(ts_toast_row(theme, color_enabled, t, inner, affordance, theme.text_muted, false, toast));
+            } else {
+                let gap: i64 = ts_max(2, inner - ts_string_width_t(t, wrapped[0]) - ts_string_width_t(t, affordance));
+                let first: Str = ts_cat3(wrapped[0], ts_spaces(gap), affordance);
+                lines.push(ts_toast_row(theme, color_enabled, t, inner, first, theme.text_base, false, toast));
+                let i: i64 = 1;
+                while i < len(wrapped) {
+                    lines.push(ts_toast_row(theme, color_enabled, t, inner, wrapped[i], theme.text_base, false, toast));
+                    i = i + 1;
+                }
+            };
+        }
+    };
+    let count: i64 = ts_toast_pending(state);
+    if count > 0 {
+        lines.push(ts_toast_row(theme, color_enabled, t, inner, ts_cat3(ts_lit("+"), ts_i64_s(count), ts_lit(" more")), theme.text_muted, false, toast));
+    };
+    lines.push(ts_toast_row(theme, color_enabled, t, inner, ts_lit(""), theme.text_base, false, toast));
+    return lines;
+}
+
+fn ts_toast_row(theme: &TtTheme, color_enabled: bool, t: &TsTables, inner: i64, text: Str, fg: TtColor, bold: bool, toast: &TsToast) -> Str {
+    let bg: TtColor = theme.background_raised_high;
+    let border: Str = ts_styled(color_enabled, true, ts_toast_variant_color(theme, &toast.variant), true, bg, false, ts_lit("┃"));
+    let visible: Str = ts_take_width_t(t, text, inner);
+    let pad: i64 = ts_max(0, inner - ts_string_width_t(t, visible));
+    let out: Str = border;
+    out = str_cat(out, ts_styled(color_enabled, false, fg, true, bg, false, ts_lit("  ")));
+    out = str_cat(out, ts_styled(color_enabled, true, fg, true, bg, bold, visible));
+    out = str_cat(out, ts_styled(color_enabled, false, fg, true, bg, false, ts_spaces(pad)));
+    out = str_cat(out, ts_styled(color_enabled, false, fg, true, bg, false, ts_lit("  ")));
+    out = str_cat(out, border);
+    return out;
+}
+
+fn ts_styled(enabled: bool, has_fg: bool, fg: TtColor, has_bg: bool, bg: TtColor, bold: bool, text: Str) -> Str {
+    let opts: TtStyleOpts = TtStyleOpts {
+        enabled: enabled,
+        has_fg: has_fg,
+        fg: fg,
+        has_bg: has_bg,
+        bg: bg,
+        bold: bold,
+        dim: false,
+        italic: false,
+        underline: false,
+    };
+    return tt_style(&opts, text);
+}
+
+fn ts_overlay_toast(theme: &TtTheme, color_enabled: bool, width: i64, state: &TsToastQueue, lines: &Vec<Str>) -> Vec<Str> {
+    let overlay: Option<TsToastOverlay> = ts_toast_overlay(theme, color_enabled, width, state);
+    return match overlay {
+        None => { ts_clone_str_vec(lines) },
+        Some(ov) => {
+            let t: TsTables = ts_tables();
+            let out: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(lines) {
+                let index: i64 = i - ov.row;
+                if index < 0 || index >= len(ov.lines) {
+                    out.push(lines[i]);
+                } else {
+                    let plain: Str = ts_take_width_t(&t, lines[i], ov.col);
+                    let padded: Str = str_cat(plain, ts_spaces(ts_max(0, ov.col - ts_string_width_t(&t, plain))));
+                    out.push(str_cat(padded, ov.lines[index]));
+                };
+                i = i + 1;
+            }
+            out
+        }
+    };
+}
+
+fn ts_clone_str_vec(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- caller-fed screen data ----------
+
+struct TsShellView {
+    command: Str,
+    status: TsShellStatus,
+    output: Option<Str>,
+    omitted: bool,
+    error: Option<Str>,
+}
+
+struct TsWorktreesEntry {
+    project_id: Str,
+    directories: Vec<Str>,
+}
+
+struct TsBranchSearch {
+    query: Str,
+    ok: bool,
+    branches: Vec<Str>,
+    error: Str,
+}
+
+struct TsSlotText {
+    placement: Str,
+    path: Str,
+    text: Str,
+}
+
+struct TsPanelTarget {
+    plugin: Str,
+    name: Str,
+    presentation: Str,
+}
+
+struct TsData {
+    home: Str,
+    open_sessions: Vec<TsOpenSession>,
+    open_projects: Vec<TsOpenProject>,
+    open_worktrees: Vec<TsWorktreesEntry>,
+    open_matched_id: Option<Str>,
+    workspace_roots: Vec<TsDirEntry>,
+    workspace_sessions: Vec<TsSessionBinding>,
+    workspace_project_id: Str,
+    workspace_current_directory: Option<Str>,
+    workspace_load: TsWorkspaceLoad,
+    highlights_version: Str,
+    highlights_items: Vec<TsHighlight>,
+    pair_load: TsPairLoad,
+    update_state: TsUpdateState,
+    experiments_config: Vec<TsStrBool>,
+    session_scrollbar: bool,
+    mouse_enabled: bool,
+    session_thinking_show: bool,
+    session_grouping_auto: bool,
+    session_verbosity: Str,
+    session_markdown_source: bool,
+    session_tps: bool,
+    experiments_flag_enabled: Vec<Str>,
+    experiments_flag_source_env: Vec<Str>,
+    stash_entries: Vec<TsStashEntry>,
+    images: Vec<TsImageItem>,
+    shell_view: Option<TsShellView>,
+    error_details: Option<TsErrorDetails>,
+    diff_lines: Vec<Str>,
+    plugin_lines: Vec<Str>,
+    stats_lines: Vec<Str>,
+    terminal_lines: Vec<Str>,
+    diff_files: Vec<TsDiffFile>,
+    diff_source: Str,
+    diff_source_detail: Option<Str>,
+    diff_loading: bool,
+    plugin_entries: Vec<TsPluginEntry>,
+    stats_input: Option<TsStatsInput>,
+    update_remote: bool,
+    keybinds: Vec<KbBinding>,
+    leader_timeout_ms: i64,
+    cursor_style: Str,
+    cursor_blinking: bool,
+    diff_branches: Vec<Str>,
+    diff_branch_search: Vec<TsBranchSearch>,
+    plugin_slot_texts: Vec<TsSlotText>,
+    plugin_panel: Option<TsPanelTarget>,
+    diff_base: Option<Str>,
+}
+
+fn ts_default_data() -> TsData {
+    let empty_config: JsonT = JsonT::JObject(Vec::new());
+    return TsData {
+        home: ts_lit(""),
+        open_sessions: Vec::new(),
+        open_projects: Vec::new(),
+        open_worktrees: Vec::new(),
+        open_matched_id: None,
+        workspace_roots: Vec::new(),
+        workspace_sessions: Vec::new(),
+        workspace_project_id: ts_lit(""),
+        workspace_current_directory: None,
+        workspace_load: TsWorkspaceLoad::Loaded,
+        highlights_version: ts_lit(""),
+        highlights_items: Vec::new(),
+        pair_load: TsPairLoad::Loading,
+        update_state: TsUpdateState::Checking,
+        experiments_config: Vec::new(),
+        session_scrollbar: false,
+        mouse_enabled: true,
+        session_thinking_show: false,
+        session_grouping_auto: true,
+        session_verbosity: ts_lit("low"),
+        session_markdown_source: false,
+        session_tps: true,
+        experiments_flag_enabled: Vec::new(),
+        experiments_flag_source_env: Vec::new(),
+        stash_entries: Vec::new(),
+        images: Vec::new(),
+        shell_view: None,
+        error_details: None,
+        diff_lines: Vec::new(),
+        plugin_lines: Vec::new(),
+        stats_lines: Vec::new(),
+        terminal_lines: Vec::new(),
+        diff_files: Vec::new(),
+        diff_source: ts_lit("branch"),
+        diff_source_detail: None,
+        diff_loading: false,
+        plugin_entries: Vec::new(),
+        stats_input: None,
+        update_remote: false,
+        keybinds: kb_resolve(&empty_config),
+        leader_timeout_ms: 2000,
+        cursor_style: ts_lit("block"),
+        cursor_blinking: true,
+        diff_branches: Vec::new(),
+        diff_branch_search: Vec::new(),
+        plugin_slot_texts: Vec::new(),
+        plugin_panel: None,
+        diff_base: None,
+    };
+}

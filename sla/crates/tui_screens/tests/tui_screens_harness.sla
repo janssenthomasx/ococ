@@ -1,0 +1,3584 @@
+// Differential harness for tui_screens: mirrors
+// oracle_tui_screens.ml case-for-case. Canonical lines: strings
+// escaped (\" \\ \n \r \t, other bytes <0x20 or >=0x7f as
+// \xNN), floats as 16-digit lowercase IEEE bits hex.
+@import "../src/tui_screens.sla";
+
+fn h_hex16(bits: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 15;
+    while i >= 0 {
+        let nib: u64 = (bits >> ((i * 4) as u64)) & 15;
+        if nib < 10 {
+            out.push((48 + nib) as u8);
+        } else {
+            out.push((87 + nib) as u8);
+        };
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 {
+            out.push(92);
+            out.push(34);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if b == 10 {
+            out.push(92);
+            out.push(110);
+        } else if b == 13 {
+            out.push(92);
+            out.push(114);
+        } else if b == 9 {
+            out.push(92);
+            out.push(116);
+        } else if b < 32 || b >= 127 {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return str_from_vec(out);
+}
+
+fn h_b(b: bool) -> Str {
+    if b { return ts_lit("1"); };
+    return ts_lit("0");
+}
+
+fn h_opt_str(o: &Option<Str>) -> Str {
+    return match o {
+        Some(s) => { h_esc(s) },
+        None => { ts_lit("-") }
+    };
+}
+
+fn h_opt_i64(o: &Option<i64>) -> Str {
+    return match o {
+        Some(v) => { ts_i64_s(v) },
+        None => { ts_lit("-") }
+    };
+}
+
+fn h_vec_str(v: &Vec<Str>) -> Str {
+    let out: Str = ts_lit("[");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, ts_lit(",")); };
+        out = str_cat(out, h_esc(v[i]));
+        i = i + 1;
+    }
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_vec_i64(v: &Vec<i64>) -> Str {
+    let out: Str = ts_lit("[");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, ts_lit(",")); };
+        out = str_cat(out, ts_i64_s(v[i]));
+        i = i + 1;
+    }
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_color(c: TtColor) -> Str {
+    return ts_cat3(ts_i64_s(c.r), ts_lit(","), ts_cat3(ts_i64_s(c.g), ts_lit(","), ts_cat3(ts_i64_s(c.b), ts_lit(","), ts_i64_s(c.a))));
+}
+
+fn h_opt_color(o: &Option<TtColor>) -> Str {
+    return match o {
+        Some(c) => { h_color(c) },
+        None => { ts_lit("-") }
+    };
+}
+
+fn h_theme_fp(theme: &TtTheme) -> Str {
+    let gray100: Str = ts_lit("-");
+    let i: i64 = 0;
+    while i < len(theme.hue.gray.entries) {
+        if theme.hue.gray.entries[i].step == 100 {
+            gray100 = h_color(theme.hue.gray.entries[i].color);
+        };
+        i = i + 1;
+    }
+    let mode: Str = match theme.mode {
+        TtMode::Light => { ts_lit("light") },
+        TtMode::Dark => { ts_lit("dark") }
+    };
+    let out: Str = ts_lit("th[");
+    out = str_cat(out, h_esc(theme.name));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, mode);
+    out = str_cat(out, ts_lit("|tb="));
+    out = str_cat(out, h_color(theme.text_base));
+    out = str_cat(out, ts_lit("|bg="));
+    out = str_cat(out, h_color(theme.background_base));
+    out = str_cat(out, ts_lit("|dlg="));
+    out = str_cat(out, h_color(theme.dialog_background_base));
+    out = str_cat(out, ts_lit("|cat="));
+    out = str_cat(out, ts_i64_s(len(theme.categorical)));
+    out = str_cat(out, ts_lit("|g100="));
+    out = str_cat(out, gray100);
+    out = str_cat(out, ts_lit("|kw="));
+    out = str_cat(out, h_color(theme.syntax.keyword));
+    out = str_cat(out, ts_lit("|link="));
+    out = str_cat(out, h_color(theme.markdown.link));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_kind(kind: &TsKind) -> Str {
+    return match kind {
+        TsKind::Commands => { ts_lit("Commands") },
+        TsKind::Model => { ts_lit("Model") },
+        TsKind::Agent => { ts_lit("Agent") },
+        TsKind::Sessions => { ts_lit("Sessions") }
+    };
+}
+
+fn h_size(size: &TsSize) -> Str {
+    return match size {
+        TsSize::Medium => { ts_lit("Medium") },
+        TsSize::Large => { ts_lit("Large") },
+        TsSize::Xlarge => { ts_lit("Xlarge") }
+    };
+}
+
+fn h_item(it: &TsItem) -> Str {
+    let out: Str = ts_lit("item[v=");
+    out = str_cat(out, h_esc(it.value));
+    out = str_cat(out, ts_lit(" t="));
+    out = str_cat(out, h_esc(it.title));
+    out = str_cat(out, ts_lit(" d="));
+    out = str_cat(out, h_opt_str(&it.description));
+    out = str_cat(out, ts_lit(" sd="));
+    out = str_cat(out, h_opt_str(&it.search_description));
+    out = str_cat(out, ts_lit(" f="));
+    out = str_cat(out, h_opt_str(&it.footer));
+    out = str_cat(out, ts_lit(" sf="));
+    out = str_cat(out, h_opt_str(&it.search_footer));
+    out = str_cat(out, ts_lit(" c="));
+    out = str_cat(out, h_opt_str(&it.category));
+    out = str_cat(out, ts_lit(" st="));
+    out = str_cat(out, h_esc(it.search_text));
+    out = str_cat(out, ts_lit(" cur="));
+    out = str_cat(out, h_b(it.current));
+    out = str_cat(out, ts_lit(" dis="));
+    out = str_cat(out, h_b(it.disabled));
+    out = str_cat(out, ts_lit(" sug="));
+    out = str_cat(out, h_b(it.suggested));
+    out = str_cat(out, ts_lit(" fd="));
+    out = str_cat(out, h_b(it.footer_danger));
+    out = str_cat(out, ts_lit(" fso="));
+    out = str_cat(out, h_b(it.footer_selected_only));
+    out = str_cat(out, ts_lit(" det="));
+    out = str_cat(out, h_vec_str(&it.details));
+    out = str_cat(out, ts_lit(" dtl="));
+    out = str_cat(out, h_opt_str(&it.detail));
+    out = str_cat(out, ts_lit(" gut="));
+    out = str_cat(out, h_opt_str(&it.gutter));
+    out = str_cat(out, ts_lit(" fw="));
+    out = str_cat(out, h_b(it.footer_warning));
+    out = str_cat(out, ts_lit(" bg="));
+    out = str_cat(out, h_opt_color(&it.row_bg));
+    out = str_cat(out, ts_lit(" fg="));
+    out = str_cat(out, h_opt_color(&it.row_fg));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_actions(v: &Vec<TsAction>) -> Str {
+    let out: Str = ts_lit("[");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, ts_lit(",")); };
+        out = str_cat(out, ts_cat3(h_esc(v[i].title), ts_lit(":"), h_esc(v[i].key_label)));
+        i = i + 1;
+    }
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_state(s: &TsDialogState) -> Str {
+    let out: Str = ts_lit("state[k=");
+    out = str_cat(out, h_kind(&s.kind));
+    out = str_cat(out, ts_lit(" t="));
+    out = str_cat(out, h_esc(s.title));
+    out = str_cat(out, ts_lit(" tp="));
+    out = str_cat(out, h_esc(s.title_placeholder));
+    out = str_cat(out, ts_lit(" opts=["));
+    let i: i64 = 0;
+    while i < len(s.options) {
+        if i > 0 { out = str_cat(out, ts_lit(",")); };
+        out = str_cat(out, h_item(&s.options[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, ts_lit("] filt="));
+    out = str_cat(out, h_esc(s.filter));
+    out = str_cat(out, ts_lit(" sel="));
+    out = str_cat(out, ts_i64_s(s.selected));
+    out = str_cat(out, ts_lit(" cur="));
+    out = str_cat(out, h_opt_str(&s.current));
+    out = str_cat(out, ts_lit(" flat="));
+    out = str_cat(out, h_b(s.flat));
+    out = str_cat(out, ts_lit(" thr="));
+    out = str_cat(out, h_hex16(s.filter_threshold_bits));
+    out = str_cat(out, ts_lit(" size="));
+    out = str_cat(out, h_size(&s.size));
+    out = str_cat(out, ts_lit(" fa="));
+    out = str_cat(out, h_actions(&s.footer_actions));
+    out = str_cat(out, ts_lit(" fs="));
+    out = str_cat(out, ts_i64_s(s.footer_secondary));
+    out = str_cat(out, ts_lit(" nav="));
+    out = str_cat(out, h_b(s.navigated));
+    out = str_cat(out, ts_lit(" so="));
+    out = str_cat(out, ts_i64_s(s.scroll_offset));
+    out = str_cat(out, ts_lit(" sr="));
+    out = str_cat(out, h_b(s.scroll_reveal));
+    out = str_cat(out, ts_lit(" desc="));
+    out = str_cat(out, h_opt_str(&s.description));
+    out = str_cat(out, ts_lit(" sit="));
+    out = str_cat(out, h_b(s.search_in_title));
+    out = str_cat(out, ts_lit(" rf="));
+    out = str_cat(out, h_b(s.render_filter));
+    out = str_cat(out, ts_lit(" ev="));
+    out = str_cat(out, h_opt_str(&s.empty_view));
+    out = str_cat(out, ts_lit(" nmv="));
+    out = str_cat(out, h_opt_str(&s.no_match_view));
+    out = str_cat(out, ts_lit(" ee="));
+    out = str_cat(out, h_b(s.empty_error));
+    out = str_cat(out, ts_lit(" sf="));
+    out = str_cat(out, h_b(s.skip_filter));
+    out = str_cat(out, ts_lit(" btn="));
+    out = str_cat(out, h_vec_str(&s.buttons));
+    out = str_cat(out, ts_lit(" ft="));
+    out = str_cat(out, h_opt_str(&s.footer_text));
+    out = str_cat(out, ts_lit(" hl="));
+    out = str_cat(out, h_b(s.hide_list));
+    out = str_cat(out, ts_lit(" cen="));
+    out = str_cat(out, h_b(s.centered));
+    out = str_cat(out, ts_lit(" fit="));
+    out = str_cat(out, h_b(s.fit));
+    out = str_cat(out, ts_lit(" nd="));
+    out = str_cat(out, h_b(s.new_designs));
+    out = str_cat(out, ts_lit(" "));
+    let theme: TtTheme = ts_dialog_state_theme(s);
+    out = str_cat(out, h_theme_fp(&theme));
+    out = str_cat(out, ts_lit(" ce="));
+    out = str_cat(out, h_b(s.color_enabled));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_panel(p: &TsPanel) -> Str {
+    let out: Str = ts_lit("panel[t=");
+    out = str_cat(out, h_esc(p.title));
+    out = str_cat(out, ts_lit(" cl="));
+    out = str_cat(out, h_esc(p.close_label));
+    out = str_cat(out, ts_lit(" lines="));
+    out = str_cat(out, h_vec_str(&p.lines));
+    out = str_cat(out, ts_lit(" muted="));
+    out = str_cat(out, h_vec_i64(&p.muted_lines));
+    out = str_cat(out, ts_lit(" fa="));
+    out = str_cat(out, h_actions(&p.footer_actions));
+    out = str_cat(out, ts_lit(" fs="));
+    out = str_cat(out, ts_i64_s(p.footer_secondary));
+    out = str_cat(out, ts_lit(" size="));
+    out = str_cat(out, h_size(&p.size));
+    out = str_cat(out, ts_lit(" nd="));
+    out = str_cat(out, h_b(p.new_designs));
+    out = str_cat(out, ts_lit(" "));
+    let theme: TtTheme = ts_panel_theme(p);
+    out = str_cat(out, h_theme_fp(&theme));
+    out = str_cat(out, ts_lit(" ce="));
+    out = str_cat(out, h_b(p.color_enabled));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_print(s: Str) {
+    str_println(s);
+}
+
+fn h_line2(a: Str, b: Str) -> Str {
+    return ts_cat3(a, ts_lit("|"), b);
+}
+
+fn main() {
+    h_base();
+    h_width();
+    h_open();
+    h_ws();
+    h_hl();
+    h_pair();
+    h_upd();
+    h_exp();
+    h_stash();
+    h_img();
+    h_media();
+    h_shell();
+    h_err();
+    h_go();
+    h_misc_screens();
+    h_toast();
+    h_data();
+}
+
+fn h_base() {
+    let basenames: Vec<Str> = Vec::new();
+    basenames.push(ts_lit(""));
+    basenames.push(ts_lit("/"));
+    basenames.push(ts_lit("/a"));
+    basenames.push(ts_lit("/a/"));
+    basenames.push(ts_lit("a/b/c"));
+    basenames.push(ts_lit("a//b"));
+    basenames.push(ts_lit("C:\\x\\y"));
+    basenames.push(ts_lit("a/"));
+    basenames.push(ts_lit("//"));
+    basenames.push(ts_lit("/a/b/"));
+    basenames.push(ts_lit("x"));
+    let i: i64 = 0;
+    while i < len(basenames) {
+        h_print(ts_cat3(ts_lit("base|basename|"), h_esc(basenames[i]), ts_cat3(ts_lit("|"), h_esc(ts_basename(basenames[i])), ts_lit(""))));
+        i = i + 1;
+    }
+    h_trunc_locale_cases();
+    h_trunc_file_cases();
+    h_wrap_cases();
+    h_scroll_cases();
+}
+
+fn h_trunc_case(n: i64, s: Str) {
+    h_print(ts_cat3(ts_lit("base|trunc_locale|"), ts_i64_s(n), ts_cat3(ts_lit("|"), h_esc(s), ts_cat3(ts_lit("|"), h_esc(ts_truncate_locale(n, s)), ts_lit("")))));
+}
+
+fn h_trunc_locale_cases() {
+    h_trunc_case(0, ts_lit("hello"));
+    h_trunc_case(1, ts_lit("hello"));
+    h_trunc_case(2, ts_lit("hello"));
+    h_trunc_case(5, ts_lit("hello"));
+    h_trunc_case(6, ts_lit("hello"));
+    h_trunc_case(0 - 1, ts_lit("hello"));
+    h_trunc_case(3, ts_lit(""));
+    h_trunc_case(3, ts_lit("中文ab"));
+    h_trunc_case(4, ts_lit("中文ab"));
+    h_trunc_case(5, ts_lit("中文ab"));
+    h_trunc_case(2, ts_lit("éxyz"));
+    h_trunc_case(4, ts_lit("😀😀x"));
+    h_trunc_case(3, ts_lit("😀😀x"));
+    h_trunc_case(4, ts_cat3(ts_cat3(h_e(), ts_lit("[31mred"), h_e()), ts_lit("[0m"), ts_lit("")));
+    h_trunc_case(6, ts_cat3(ts_cat3(h_e(), ts_lit("[31mred"), h_e()), ts_lit("[0m"), ts_lit("")));
+}
+
+fn h_file_case(n: i64, s: Str) {
+    h_print(ts_cat3(ts_lit("base|trunc_file|"), ts_i64_s(n), ts_cat3(ts_lit("|"), h_esc(s), ts_cat3(ts_lit("|"), h_esc(ts_truncate_file_path(s, n)), ts_lit("")))));
+}
+
+fn h_trunc_file_cases() {
+    h_file_case(40, ts_lit("/home/u/project/src/main.ml"));
+    h_file_case(20, ts_lit("/home/u/project/src/main.ml"));
+    h_file_case(10, ts_lit("/home/u/project/src/main.ml"));
+    h_file_case(5, ts_lit("/home/u/project/src/main.ml"));
+    h_file_case(0, ts_lit("/a/b"));
+    h_file_case(0 - 3, ts_lit("/a/b"));
+    h_file_case(10, ts_lit("relative/path/file.txt"));
+    h_file_case(12, ts_lit("C:\\Users\\u\\project\\file.txt"));
+    h_file_case(12, ts_lit("\\\\server\\share\\dir\\file.txt"));
+    h_file_case(8, ts_lit("/verylongbasenamewithoutseps"));
+    h_file_case(30, ts_lit("/a/very/long/path/with/many/segments/to/a/file.ml"));
+    h_file_case(15, ts_lit("/a/very/long/path/with/many/segments/to/a/file.ml"));
+    h_file_case(6, ts_lit("/a/b/c/d/e/f/g/h/i/j/k.ml"));
+    h_file_case(20, ts_lit("中文/目录/文件.txt"));
+    h_file_case(10, ts_lit("中文/目录/文件.txt"));
+    h_file_case(4, ts_lit("ab/cd"));
+    h_file_case(3, ts_lit("ab/cd"));
+    h_file_case(2, ts_lit("ab/cd"));
+    h_file_case(1, ts_lit("ab/cd"));
+    h_file_case(12, ts_lit("C:/Users/u/file.txt"));
+    h_file_case(12, ts_lit("c:\\a\\b\\c.txt"));
+    h_file_case(9, ts_lit("\\\\srv\\sh\\f.txt"));
+}
+
+fn h_wrap_case(w: i64, s: Str) {
+    let lines: Vec<Str> = ts_wrap_words(w, s);
+    h_print(ts_cat3(ts_lit("base|wrap|"), ts_i64_s(w), ts_cat3(ts_lit("|"), h_esc(s), ts_cat3(ts_lit("|"), h_vec_str(&lines), ts_lit("")))));
+}
+
+fn h_wrap_cases() {
+    h_wrap_case(10, ts_lit("hello world foo bar"));
+    h_wrap_case(5, ts_lit("hello world"));
+    h_wrap_case(0, ts_lit("hello world"));
+    h_wrap_case(0 - 2, ts_lit("hello world"));
+    h_wrap_case(1, ts_lit("a b c"));
+    h_wrap_case(3, ts_lit("aaaa bbbb"));
+    h_wrap_case(10, ts_lit(""));
+    h_wrap_case(10, ts_lit("   "));
+    h_wrap_case(10, ts_lit("a  b   c"));
+    h_wrap_case(7, ts_lit("one\ntwo three four"));
+    h_wrap_case(4, ts_lit("中文 测试 文本"));
+    h_wrap_case(6, ts_lit("word"));
+    h_wrap_case(2, ts_lit("word"));
+    h_wrap_case(10, ts_lit("a\n\nb"));
+    h_wrap_case(10, ts_lit("trailing "));
+    h_wrap_case(10, ts_lit(" leading"));
+    h_wrap_case(5, ts_lit("ab cd ef gh"));
+    h_wrap_case(100, ts_lit("short"));
+    h_wrap_case(8, ts_lit("😀😀 😀😀 x"));
+}
+
+fn h_scroll_cases() {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(ts_lit("l0"));
+    lines.push(ts_lit("l1"));
+    lines.push(ts_lit("l2"));
+    lines.push(ts_lit("l3"));
+    lines.push(ts_lit("l4"));
+    h_sw_case(&lines, 3, 0);
+    h_sw_case(&lines, 3, 1);
+    h_sw_case(&lines, 3, 2);
+    h_sw_case(&lines, 3, 3);
+    h_sw_case(&lines, 3, 99);
+    h_sw_case(&lines, 3, 0 - 1);
+    h_sw_case(&lines, 0, 0);
+    h_sw_case(&lines, 5, 0);
+    h_sw_case(&lines, 10, 5);
+    h_sw_case(&lines, 1, 4);
+    h_sw_case(&lines, 0 - 1, 0);
+    h_sw_case(&lines, 2, 0 - 5);
+    let empty: Vec<Str> = Vec::new();
+    let w: TsScrollWindow = ts_scroll_window(3, 2, &empty);
+    h_print(ts_cat3(ts_lit("base|scroll_window_empty|"), ts_i64_s(w.offset), ts_cat3(ts_lit("|"), h_vec_str(&w.lines), ts_lit(""))));
+    h_step_all();
+}
+
+fn h_sw_case(lines: &Vec<Str>, mh: i64, off: i64) {
+    let w: TsScrollWindow = ts_scroll_window(mh, off, lines);
+    h_print(ts_cat3(ts_lit("base|scroll_window|"), ts_i64_s(mh), ts_cat3(ts_lit("|"), ts_i64_s(off), ts_cat3(ts_lit("|"), ts_i64_s(w.offset), ts_cat3(ts_lit("|"), h_vec_str(&w.lines), ts_lit(""))))));
+}
+
+fn h_step_case(kn: Str, key: TsKey, vim: bool, page: i64, off: i64, total: i64, mh: i64) {
+    let r: Option<i64> = ts_scroll_step(page, vim, off, total, mh, key);
+    h_print(ts_cat3(ts_lit("base|scroll_step|"), kn, ts_cat3(ts_lit("|"), h_b(vim), ts_cat3(ts_lit("|"), ts_i64_s(page), ts_cat3(ts_lit("|"), ts_i64_s(off), ts_cat3(ts_lit("|"), ts_i64_s(total), ts_cat3(ts_lit("|"), ts_i64_s(mh), ts_cat3(ts_lit("|"), h_opt_i64(&r), ts_lit("")))))))));
+}
+
+fn h_step_key(kn: Str, key: TsKey) {
+    h_step_case(kn, key, true, 5, 3, 20, 4);
+    h_step_case(kn, key, true, 1, 0, 0, 3);
+    h_step_case(kn, key, true, 10, 18, 20, 4);
+    h_step_case(kn, key, true, 0, 2, 5, 2);
+    h_step_case(kn, key, false, 5, 3, 20, 4);
+    h_step_case(kn, key, false, 1, 0, 0, 3);
+    h_step_case(kn, key, false, 10, 18, 20, 4);
+    h_step_case(kn, key, false, 0, 2, 5, 2);
+}
+
+fn h_step_all() {
+    h_step_key(ts_lit("up"), TsKey::Up);
+    h_step_key(ts_lit("down"), TsKey::Down);
+    h_step_key(ts_lit("char_j"), TsKey::Char(ts_lit("j")));
+    h_step_key(ts_lit("char_k"), TsKey::Char(ts_lit("k")));
+    h_step_key(ts_lit("char_x"), TsKey::Char(ts_lit("x")));
+    h_step_key(ts_lit("char_J"), TsKey::Char(ts_lit("J")));
+    h_step_key(ts_lit("pageup"), TsKey::PageUp);
+    h_step_key(ts_lit("pagedown"), TsKey::PageDown);
+    h_step_key(ts_lit("home"), TsKey::Home);
+    h_step_key(ts_lit("end"), TsKey::End);
+    h_step_key(ts_lit("enter"), TsKey::Enter);
+    h_step_key(ts_lit("esc"), TsKey::Escape);
+    h_step_key(ts_lit("left"), TsKey::Left);
+    h_step_key(ts_lit("right"), TsKey::Right);
+    h_step_key(ts_lit("ctrlp"), TsKey::CtrlP);
+    h_step_key(ts_lit("ctrln"), TsKey::CtrlN);
+    h_step_key(ts_lit("tab"), TsKey::Tab);
+    h_step_key(ts_lit("other"), TsKey::Other);
+    h_step_key(ts_lit("char_empty"), TsKey::Char(ts_lit("")));
+}
+
+fn h_width() {
+    let probes: Vec<Str> = h_width_probes();
+    let i: i64 = 0;
+    while i < len(probes) {
+        let s: Str = probes[i];
+        h_print(ts_cat3(ts_lit("width|text_width|"), h_esc(s), ts_cat3(ts_lit("|"), ts_i64_s(ts_text_width(s)), ts_lit(""))));
+        h_print(ts_cat3(ts_lit("width|string_width|"), h_esc(s), ts_cat3(ts_lit("|"), ts_i64_s(ts_text_width(s)), ts_lit(""))));
+        i = i + 1;
+    }
+    let t: TsTables = ts_tables();
+    let j: i64 = 0;
+    while j < len(probes) {
+        let s_2: Str = probes[j];
+        h_width_w(&t, s_2, 0);
+        h_width_w(&t, s_2, 1);
+        h_width_w(&t, s_2, 2);
+        h_width_w(&t, s_2, 3);
+        h_width_w(&t, s_2, 5);
+        h_width_w(&t, s_2, 8);
+        h_width_w(&t, s_2, 0 - 1);
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < len(probes) {
+        let s_3: Str = probes[k];
+        let gs: Vec<Str> = ts_graphemes_t(&t, s_3);
+        h_print(ts_cat3(ts_lit("width|graphemes|"), h_esc(s_3), ts_cat3(ts_lit("|"), h_vec_str(&gs), ts_lit(""))));
+        h_print(ts_cat3(ts_lit("width|strip_ansi|"), h_esc(s_3), ts_cat3(ts_lit("|"), h_esc(ts_strip_ansi(s_3)), ts_lit(""))));
+        k = k + 1;
+    }
+}
+
+fn h_width_w(t: &TsTables, s: Str, w: i64) {
+    h_print(ts_cat3(ts_lit("width|truncate|"), ts_i64_s(w), ts_cat3(ts_lit("|"), h_esc(s), ts_cat3(ts_lit("|"), h_esc(ts_truncate(w, s)), ts_lit("")))));
+    h_print(ts_cat3(ts_lit("width|take_width|"), ts_i64_s(w), ts_cat3(ts_lit("|"), h_esc(s), ts_cat3(ts_lit("|"), h_esc(ts_take_width(s, w)), ts_lit("")))));
+    h_print(ts_cat3(ts_lit("width|take_end|"), ts_i64_s(w), ts_cat3(ts_lit("|"), h_esc(s), ts_cat3(ts_lit("|"), h_esc(ts_take_end_width_t(t, s, w)), ts_lit("")))));
+}
+
+fn h_bytes(b: Vec<u8>) -> Str {
+    return str_from_vec(b);
+}
+
+fn h_e() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(27);
+    return str_from_vec(v);
+}
+
+fn h_bel() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(7);
+    return str_from_vec(v);
+}
+
+fn h_width_probes() -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(ts_lit(""));
+    p.push(ts_lit("a"));
+    p.push(ts_lit("hello"));
+    p.push(ts_lit("中文"));
+    p.push(ts_lit("a中b"));
+    p.push(ts_lit("é"));
+    p.push(ts_lit("́"));
+    p.push(ts_lit("á́b"));
+    p.push(ts_lit("😀"));
+    p.push(ts_lit("😀😀"));
+    p.push(ts_lit("👨‍👩‍👧"));
+    p.push(ts_lit("🇺🇸"));
+    p.push(ts_lit("🇺"));
+    p.push(ts_lit("🇺🇸🇨"));
+    p.push(ts_lit("1️⃣"));
+    p.push(ts_lit("❤️"));
+    p.push(ts_lit("❤"));
+    p.push(ts_cat3(ts_cat3(h_e(), ts_lit("[31mred"), h_e()), ts_lit("[0m"), ts_lit("")));
+    p.push(ts_cat3(ts_cat3(h_e(), ts_lit("]8;;http://x"), h_bel()), ts_cat3(ts_lit("link"), h_e(), ts_cat3(ts_lit("]8;;"), h_bel(), ts_lit(""))), ts_lit("")));
+    p.push(str_cat(h_e(), ts_lit("[1;2Hxy")));
+    p.push(h_bytes(h_u8s(255, 254)));
+    p.push(h_bytes(h_u8s(195, 40)));
+    p.push(h_bytes(h_u8s(228, 184)));
+    p.push(h_bytes(h_u8s4(128, 97, 98, 99)));
+    p.push(ts_lit("a\tb"));
+    p.push(h_bytes(h_u8s3(97, 0, 98)));
+    p.push(h_bytes(h_u8s3(97, 127, 98)));
+    p.push(ts_lit("한"));
+    p.push(ts_lit("가"));
+    p.push(ts_lit("क्ष"));
+    p.push(ts_lit("कि"));
+    p.push(ts_lit("🏳️‍🌈"));
+    p.push(ts_lit("‍"));
+    p.push(ts_lit("a‍b"));
+    p.push(h_bytes(h_u8s(194, 128)));
+    p.push(h_bytes(h_u8s(194, 159)));
+    p.push(ts_lit("​"));
+    p.push(ts_lit("﻿abc"));
+    p.push(ts_lit("👍🏿"));
+    p.push(ts_lit("✈️"));
+    p.push(ts_lit("👩‍💻"));
+    p.push(ts_cat3(ts_cat3(h_e(), ts_lit("[38;5;196mX"), h_e()), ts_lit("[0m"), ts_lit("")));
+    p.push(ts_cat3(str_cat(h_e(), ts_lit("]0;title")), h_bel(), ts_lit("Y")));
+    p.push(str_cat(h_e(), ts_lit("[31")));
+    p.push(str_cat(h_e(), ts_lit("]abc")));
+    p.push(ts_lit("⃣"));
+    p.push(ts_lit("#️⃣"));
+    return p;
+}
+
+fn h_u8s(a: i64, b: i64) -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8);
+    v.push(b as u8);
+    return v;
+}
+
+fn h_u8s3(a: i64, b: i64, c: i64) -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8);
+    v.push(b as u8);
+    v.push(c as u8);
+    return v;
+}
+
+fn h_u8s4(a: i64, b: i64, c: i64, d: i64) -> Vec<u8> {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8);
+    v.push(b as u8);
+    v.push(c as u8);
+    v.push(d as u8);
+    return v;
+}
+
+fn h_sess(id: Str, title: Str, dir: Str, pname: Option<Str>, pcan: Option<Str>, upd_bits: u64, att: bool, run: bool, tab: bool, parent: Option<Str>, arch: bool) -> TsOpenSession {
+    return TsOpenSession {
+        session_id: id,
+        title: title,
+        directory: dir,
+        project_name: pname,
+        project_canonical: pcan,
+        updated_ms_bits: upd_bits,
+        attention: att,
+        running: run,
+        in_tab: tab,
+        parent_id: parent,
+        archived: arch,
+    };
+}
+
+fn h_sess_canon(s: &TsOpenSession) -> Str {
+    let out: Str = ts_lit("sess[");
+    out = str_cat(out, h_esc(s.session_id));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(s.title));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(s.directory));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&s.project_name));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&s.project_canonical));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_hex16(s.updated_ms_bits));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_b(s.attention));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_b(s.running));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_b(s.in_tab));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&s.parent_id));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_b(s.archived));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_sess_vec(v: &Vec<TsOpenSession>) -> Str {
+    let out: Str = ts_lit("[");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, ts_lit(",")); };
+        out = str_cat(out, h_sess_canon(&v[i]));
+        i = i + 1;
+    }
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_ago_case(now: f64, d: f64) {
+    h_print(ts_cat3(ts_lit("open|time_ago|"), h_hex16(f64_to_bits(d)), ts_cat3(ts_lit("|"), h_esc(ts_open_time_ago(f64_to_bits(now), f64_to_bits(now - d))), ts_lit(""))));
+}
+
+fn h_target_canon(t: &TsOpenTarget) -> Str {
+    return match t {
+        TsOpenTarget::Session(id) => { str_cat(ts_lit("session:"), h_esc(id)) },
+        TsOpenTarget::Project(p) => {
+            ts_cat3(ts_lit("project:"), h_esc(p.directory), ts_cat3(ts_lit("|"), h_opt_str(&p.project_id), ts_lit("")))
+        }
+    };
+}
+
+fn h_opt_target(o: &Option<TsOpenTarget>) -> Str {
+    return match o {
+        Some(t) => {
+            match t {
+                TsOpenTarget::Session(id) => { str_cat(ts_lit("session:"), h_esc(id)) },
+                TsOpenTarget::Project(p) => {
+                    ts_cat3(ts_lit("project:"), h_esc(p.directory), ts_cat3(ts_lit("|"), h_opt_str(&p.project_id), ts_lit("")))
+                }
+            }
+        },
+        None => { ts_lit("-") }
+    };
+}
+
+fn h_target_case(n: Str, t: &TsOpenTarget) {
+    let enc: Str = ts_open_encode_target(t);
+    h_print(ts_cat3(ts_lit("open|encode|"), n, ts_cat3(ts_lit("|"), h_esc(enc), ts_lit(""))));
+    let dec: Option<TsOpenTarget> = ts_open_decode_target(enc);
+    h_print(ts_cat3(ts_lit("open|decode_rt|"), n, ts_cat3(ts_lit("|"), h_opt_target(&dec), ts_lit(""))));
+}
+
+fn h_decode_case(v: Str) {
+    let dec: Option<TsOpenTarget> = ts_open_decode_target(v);
+    h_print(ts_cat3(ts_lit("open|decode|"), h_esc(v), ts_cat3(ts_lit("|"), h_opt_target(&dec), ts_lit(""))));
+}
+
+fn h_sessions(now: f64) -> Vec<TsOpenSession> {
+    let v: Vec<TsOpenSession> = Vec::new();
+    v.push(h_sess(ts_lit("s1"), ts_lit("First"), ts_lit("/home/u/alpha"), Some(ts_lit("Alpha")), Some(ts_lit("/home/u/alpha")), f64_to_bits(now - 60000.0), false, false, false, None, false));
+    v.push(h_sess(ts_lit("s2"), ts_lit("Second"), ts_lit("/home/u/beta/sub"), Some(ts_lit("Beta")), Some(ts_lit("/home/u/beta")), f64_to_bits(now - 120000.0), true, false, false, None, false));
+    v.push(h_sess(ts_lit("s1"), ts_lit("Dup"), ts_lit("/dup"), None, None, f64_to_bits(now - 1000.0), false, false, false, None, false));
+    v.push(h_sess(ts_lit("s3"), ts_lit("Child"), ts_lit("/home/u/alpha"), None, None, f64_to_bits(now - 30000.0), false, false, false, Some(ts_lit("s1")), false));
+    v.push(h_sess(ts_lit("s4"), ts_lit("Arch"), ts_lit("/old"), None, None, f64_to_bits(now - 40000.0), false, false, false, None, true));
+    v.push(h_sess(ts_lit("s5"), ts_lit("Tab"), ts_lit("/tab"), None, None, f64_to_bits(now - 50000.0), false, true, true, None, false));
+    v.push(h_sess(ts_lit("s6"), ts_lit("TabAtt"), ts_lit("/tabatt"), None, None, f64_to_bits(now - 10000.0), true, false, true, None, false));
+    v.push(h_sess(ts_lit("s7"), ts_lit("Plain"), ts_lit("/plain"), Some(ts_lit("plain")), Some(ts_lit("/other")), f64_to_bits(now - 200000.0), false, false, false, None, false));
+    v.push(h_sess(ts_lit("s8"), ts_lit("Same"), ts_lit("/same"), Some(ts_lit("SAME")), Some(ts_lit("/same")), f64_to_bits(now - 300000.0), false, false, false, None, false));
+    v.push(h_sess(ts_lit("s9"), ts_lit(""), ts_lit("/x"), None, None, f64_to_bits(now - 400000.0), false, false, false, None, false));
+    return v;
+}
+
+fn h_vis_case(sessions: &Vec<TsOpenSession>, f: Str, m: Option<Str>) {
+    let vis: Vec<TsOpenSession> = ts_open_visible_sessions(f, &m, sessions);
+    h_print(ts_cat3(ts_lit("open|visible|"), h_esc(f), ts_cat3(ts_lit("|"), h_opt_str(&m), ts_cat3(ts_lit("|"), h_sess_vec(&vis), ts_lit("")))));
+}
+
+fn h_many(now: f64, att_count: i64, prefix: Str) -> Vec<TsOpenSession> {
+    let v: Vec<TsOpenSession> = Vec::new();
+    let i: i64 = 0;
+    while i < 12 {
+        v.push(h_sess(str_cat(prefix, ts_i64_s(i)), ts_lit("T"), ts_lit("/d"), None, None, f64_to_bits(now - ((i * 1000) as f64)), i < att_count, false, false, None, false));
+        i = i + 1;
+    }
+    return v;
+}
+
+fn h_projects() -> Vec<TsOpenProject> {
+    let v: Vec<TsOpenProject> = Vec::new();
+    v.push(TsOpenProject { project_id: Some(ts_lit("p1")), canonical: ts_lit("/home/u/alpha"), name: Some(ts_lit("Alpha")), vcs_git: true });
+    v.push(TsOpenProject { project_id: None, canonical: ts_lit("/home/u/beta"), name: None, vcs_git: false });
+    v.push(TsOpenProject { project_id: Some(ts_lit("p3")), canonical: ts_lit("/"), name: Some(ts_lit("Root")), vcs_git: true });
+    v.push(TsOpenProject { project_id: Some(ts_lit("p4")), canonical: ts_lit("/home/u/alpha"), name: Some(ts_lit("Dup")), vcs_git: false });
+    v.push(TsOpenProject { project_id: None, canonical: ts_lit("/outside"), name: Some(ts_lit("Out")), vcs_git: true });
+    v.push(TsOpenProject { project_id: Some(ts_lit("p6")), canonical: ts_lit("/home/u"), name: None, vcs_git: false });
+    return v;
+}
+
+fn h_open() {
+    let now: f64 = 1700000000000.0;
+    h_ago_case(now, 0.0);
+    h_ago_case(now, 1.0);
+    h_ago_case(now, 59999.0);
+    h_ago_case(now, 60000.0);
+    h_ago_case(now, 61000.0);
+    h_ago_case(now, 3599999.0);
+    h_ago_case(now, 3600000.0);
+    h_ago_case(now, 86399999.0);
+    h_ago_case(now, 86400000.0);
+    h_ago_case(now, 2591999999.0);
+    h_ago_case(now, 2592000000.0);
+    h_ago_case(now, 31535999999.0);
+    h_ago_case(now, 31536000000.0);
+    h_ago_case(now, 0.0 - 60000.0);
+    h_ago_case(now, 0.0 - 1.0);
+    h_ago_case(now, 90000.0);
+    h_ago_case(now, 7200000.0);
+    h_ago_case(now, 172800000.0);
+    h_ago_case(now, 5184000000.0);
+    h_ago_case(now, 63072000000.0);
+    let t1: TsOpenTarget = TsOpenTarget::Session(ts_lit("s1"));
+    h_target_case(ts_lit("sess"), &t1);
+    let t2: TsOpenTarget = TsOpenTarget::Session(ts_lit(""));
+    h_target_case(ts_lit("sess_empty"), &t2);
+    let t3: TsOpenTarget = TsOpenTarget::Session(ts_lit("a:b\nc"));
+    h_target_case(ts_lit("sess_colon"), &t3);
+    let t4: TsOpenTarget = TsOpenTarget::Project(TsOpenProjectTarget { directory: ts_lit("/x/y"), project_id: Some(ts_lit("p1")) });
+    h_target_case(ts_lit("proj"), &t4);
+    let t5: TsOpenTarget = TsOpenTarget::Project(TsOpenProjectTarget { directory: ts_lit("/x"), project_id: None });
+    h_target_case(ts_lit("proj_none"), &t5);
+    let t6: TsOpenTarget = TsOpenTarget::Project(TsOpenProjectTarget { directory: ts_lit(""), project_id: Some(ts_lit("")) });
+    h_target_case(ts_lit("proj_empty_dir"), &t6);
+    h_decode_case(ts_lit(""));
+    h_decode_case(ts_lit("session:"));
+    h_decode_case(ts_lit("session:x"));
+    h_decode_case(ts_lit("project:"));
+    h_decode_case(ts_lit("project:\n"));
+    h_decode_case(ts_lit("project:p\n"));
+    h_decode_case(ts_lit("project:p\n/d"));
+    h_decode_case(ts_lit("project:\n/d"));
+    h_decode_case(ts_lit("project:p"));
+    h_decode_case(ts_lit("Session:x"));
+    h_decode_case(ts_lit("x"));
+    h_decode_case(ts_lit("project:a\nb\nc"));
+    h_decode_case(ts_lit("session:a\nb"));
+    h_decode_case(ts_lit("projectx:/d"));
+    h_decode_case(ts_lit("sessio:x"));
+    let sessions: Vec<TsOpenSession> = h_sessions(now);
+    h_vis_case(&sessions, ts_lit(""), None);
+    h_vis_case(&sessions, ts_lit("  "), None);
+    h_vis_case(&sessions, ts_lit("x"), None);
+    h_vis_case(&sessions, ts_lit(""), Some(ts_lit("s3")));
+    h_vis_case(&sessions, ts_lit(""), Some(ts_lit("s4")));
+    h_vis_case(&sessions, ts_lit("q"), Some(ts_lit("s3")));
+    h_vis_case(&sessions, ts_lit(""), Some(ts_lit("nope")));
+    h_vis_case(&sessions, ts_lit("\t\n"), None);
+    let many: Vec<TsOpenSession> = h_many(now, 3, ts_lit("m"));
+    let none_opt: Option<Str> = None;
+    let vis_many: Vec<TsOpenSession> = ts_open_visible_sessions(ts_lit(""), &none_opt, &many);
+    h_print(ts_cat3(ts_lit("open|visible_many|"), h_sess_vec(&vis_many), ts_lit("")));
+    let many_att: Vec<TsOpenSession> = h_many(now, 10, ts_lit("a"));
+    let vis_many_att: Vec<TsOpenSession> = ts_open_visible_sessions(ts_lit(""), &none_opt, &many_att);
+    h_print(ts_cat3(ts_lit("open|visible_many_att|"), h_sess_vec(&vis_many_att), ts_lit("")));
+    let i: i64 = 0;
+    while i < len(sessions) {
+        h_print(ts_cat3(ts_lit("open|label|"), h_sess_canon(&sessions[i]), ts_cat3(ts_lit("|"), h_esc(ts_open_session_label(&sessions[i])), ts_lit(""))));
+        i = i + 1;
+    }
+    let projects: Vec<TsOpenProject> = h_projects();
+    let theme: TtTheme = tt_default();
+    let cur2: Option<Str> = Some(ts_lit("s2"));
+    let st1: TsDialogState = ts_open_dialog(&theme, true, f64_to_bits(now), ts_lit("/home/u"), ts_lit("/home/u/alpha"), &cur2, ts_lit(""), &none_opt, &sessions, &projects);
+    h_print(ts_cat3(ts_lit("open|dialog|"), h_state(&st1), ts_lit("")));
+    let st2: TsDialogState = ts_open_dialog(&theme, true, f64_to_bits(now), ts_lit("/home/u"), ts_lit("/home/u/alpha"), &none_opt, ts_lit("alp"), &none_opt, &sessions, &projects);
+    h_print(ts_cat3(ts_lit("open|dialog_filter|"), h_state(&st2), ts_lit("")));
+    let cur1: Option<Str> = Some(ts_lit("s1"));
+    let m3: Option<Str> = Some(ts_lit("s3"));
+    let st3: TsDialogState = ts_open_dialog(&theme, false, f64_to_bits(now), ts_lit("/home/u"), ts_lit("/home/u/alpha"), &cur1, ts_lit(""), &m3, &sessions, &projects);
+    h_print(ts_cat3(ts_lit("open|dialog_nocolor|"), h_state(&st3), ts_lit("")));
+    let empty_s: Vec<TsOpenSession> = Vec::new();
+    let empty_p: Vec<TsOpenProject> = Vec::new();
+    let st4: TsDialogState = ts_open_dialog(&theme, true, f64_to_bits(now), ts_lit("/h"), ts_lit("/c"), &none_opt, ts_lit(""), &none_opt, &empty_s, &empty_p);
+    h_print(ts_cat3(ts_lit("open|dialog_empty|"), h_state(&st4), ts_lit("")));
+    let light: TtTheme = tt_opencode(TtMode::Light);
+    let st5: TsDialogState = ts_open_dialog(&light, true, f64_to_bits(now), ts_lit("/home/u"), ts_lit("/home/u/alpha"), &none_opt, ts_lit(""), &none_opt, &sessions, &projects);
+    h_print(ts_cat3(ts_lit("open|dialog_light|"), h_state(&st5), ts_lit("")));
+    h_open_consts();
+    h_open_wt_dialogs();
+}
+
+fn h_open_consts() {
+    let out: Str = ts_lit("open|consts|");
+    out = str_cat(out, ts_i64_s(ts_open_recent_limit()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_open_title()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_open_placeholder()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_open_worktrees_placeholder()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_open_empty()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_open_loading_worktrees()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_open_refreshing()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_open_searching()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_open_no_matching_worktrees()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_open_new_worktree_placeholder()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_open_new_worktree_description()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_open_creating_worktree()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_open_loading_worktrees_failed_title()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_open_creating_worktree_failed_title()));
+    h_print(out);
+    h_rf_case(true, true);
+    h_rf_case(true, false);
+    h_rf_case(false, true);
+    h_rf_case(false, false);
+    let none_opt: Option<Str> = None;
+    h_nm_case(&none_opt);
+    let sc1: Option<Str> = Some(ts_lit("ctrl+l"));
+    h_nm_case(&sc1);
+    let sc2: Option<Str> = Some(ts_lit(""));
+    h_nm_case(&sc2);
+}
+
+fn h_rf_case(sf: bool, pf: bool) {
+    h_print(ts_cat3(ts_lit("open|refresh_failed|"), h_b(sf), ts_cat3(ts_lit("|"), h_b(pf), ts_cat3(ts_lit("|"), h_esc(ts_open_refresh_failed(sf, pf)), ts_lit("")))));
+}
+
+fn h_nm_case(sc: &Option<Str>) {
+    h_print(ts_cat3(ts_lit("open|no_matches|"), h_opt_str(sc), ts_cat3(ts_lit("|"), h_esc(ts_open_no_matches(sc)), ts_lit(""))));
+}
+
+fn h_open_wt_dialogs() {
+    let theme: TtTheme = tt_default();
+    let dirs: Vec<Str> = Vec::new();
+    dirs.push(ts_lit("/home/u/alpha/wt2"));
+    dirs.push(ts_lit("/home/u/alpha"));
+    dirs.push(ts_lit("/home/u/alpha/wt1"));
+    dirs.push(ts_lit("/home/u/alpha/wt2"));
+    dirs.push(ts_lit("/other"));
+    let pn: Option<Str> = Some(ts_lit("Alpha"));
+    let st1: TsDialogState = ts_open_worktrees_dialog(&theme, true, ts_lit("/home/u"), &pn, ts_lit("/home/u/alpha"), ts_lit("/home/u/alpha/wt1"), &dirs);
+    h_print(ts_cat3(ts_lit("open|wt_dialog|"), h_state(&st1), ts_lit("")));
+    let none_opt: Option<Str> = None;
+    let empty: Vec<Str> = Vec::new();
+    let st2: TsDialogState = ts_open_worktrees_dialog(&theme, true, ts_lit("/home/u"), &none_opt, ts_lit("/home/u/alpha"), ts_lit("/nowhere"), &empty);
+    h_print(ts_cat3(ts_lit("open|wt_dialog_noname|"), h_state(&st2), ts_lit("")));
+    let pn2: Option<Str> = Some(ts_lit(""));
+    let dirs2: Vec<Str> = Vec::new();
+    dirs2.push(ts_lit("/c"));
+    dirs2.push(ts_lit("/d"));
+    let st3: TsDialogState = ts_open_worktrees_dialog(&theme, true, ts_lit("/h"), &pn2, ts_lit("/c"), ts_lit("/c"), &dirs2);
+    h_print(ts_cat3(ts_lit("open|wt_dialog_curcanon|"), h_state(&st3), ts_lit("")));
+    h_nwt_case(&none_opt);
+    h_nwt_case(&pn);
+    h_nwt_case(&pn2);
+}
+
+fn h_nwt_case(pn: &Option<Str>) {
+    h_print(ts_cat3(ts_lit("open|new_wt_title|"), h_opt_str(pn), ts_cat3(ts_lit("|"), h_esc(ts_open_new_worktree_title(pn)), ts_lit(""))));
+}
+
+fn h_entry(d: Str, s: Option<Str>) -> TsDirEntry {
+    return TsDirEntry { directory: d, strategy: s };
+}
+
+fn h_binding(sid: Str, parent: Option<Str>, pid: Str, dir: Str, ws: Option<Str>, sub: Option<Str>) -> TsSessionBinding {
+    return TsSessionBinding {
+        session_id: sid,
+        parent_id: parent,
+        project_id: pid,
+        directory: dir,
+        workspace_id: ws,
+        subpath: sub,
+    };
+}
+
+fn h_roots() -> Vec<TsDirEntry> {
+    let v: Vec<TsDirEntry> = Vec::new();
+    v.push(h_entry(ts_lit("/home/u/alpha"), None));
+    v.push(h_entry(ts_lit("/home/u/alpha/wt"), Some(ts_lit("git"))));
+    v.push(h_entry(ts_lit("/home/u/beta"), Some(ts_lit("copy"))));
+    v.push(h_entry(ts_lit("/home/u"), None));
+    return v;
+}
+
+fn h_bindings() -> Vec<TsSessionBinding> {
+    let v: Vec<TsSessionBinding> = Vec::new();
+    v.push(h_binding(ts_lit("b1"), None, ts_lit("p1"), ts_lit("/home/u/alpha"), None, None));
+    v.push(h_binding(ts_lit("b2"), None, ts_lit("p1"), ts_lit("/home/u/alpha/sub"), None, Some(ts_lit("sub"))));
+    v.push(h_binding(ts_lit("b3"), Some(ts_lit("b1")), ts_lit("p1"), ts_lit("/home/u/alpha/sub"), None, None));
+    v.push(h_binding(ts_lit("b4"), None, ts_lit("p2"), ts_lit("/home/u/beta"), Some(ts_lit("w1")), None));
+    v.push(h_binding(ts_lit("b5"), None, ts_lit("p1"), ts_lit("/elsewhere"), None, None));
+    v.push(h_binding(ts_lit("b6"), None, ts_lit("p1"), ts_lit("/home/u/alpha/wt"), None, None));
+    v.push(h_binding(ts_lit("b7"), None, ts_lit("p1"), ts_lit("/home/u/alpha/wt/deep"), None, Some(ts_lit("deep"))));
+    return v;
+}
+
+fn h_sel_canon(sel: &TsSelection) -> Str {
+    return match sel {
+        TsSelection::Directory(d) => {
+            ts_cat3(ts_lit("dir:"), h_esc(d.directory), ts_cat3(ts_lit("|"), h_b(d.subdirectory), ts_lit("")))
+        },
+        TsSelection::New(name) => { str_cat(ts_lit("new:"), h_esc(name)) }
+    };
+}
+
+fn h_wopt_canon(o: &TsDialogOption) -> Str {
+    let out: Str = ts_lit("wopt[t=");
+    out = str_cat(out, h_esc(o.title));
+    out = str_cat(out, ts_lit(" tv="));
+    out = str_cat(out, h_opt_str(&o.title_view));
+    out = str_cat(out, ts_lit(" del="));
+    out = str_cat(out, h_b(o.deleting));
+    out = str_cat(out, ts_lit(" rem="));
+    out = str_cat(out, h_b(o.removing));
+    out = str_cat(out, ts_lit(" v="));
+    out = str_cat(out, h_sel_canon(&o.value));
+    out = str_cat(out, ts_lit(" c="));
+    out = str_cat(out, h_esc(o.category));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_wopt_vec(v: &Vec<TsDialogOption>) -> Str {
+    let out: Str = ts_lit("[");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, ts_lit(",")); };
+        out = str_cat(out, h_wopt_canon(&v[i]));
+        i = i + 1;
+    }
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_contains_case(r: Str, d: Str) {
+    h_print(ts_cat3(ts_lit("ws|contains|"), h_esc(r), ts_cat3(ts_lit("|"), h_esc(d), ts_cat3(ts_lit("|"), h_b(ts_wt_contains(r, d)), ts_lit("")))));
+}
+
+fn h_abbrev_case(h: Str, p: Str) {
+    h_print(ts_cat3(ts_lit("ws|abbrev|"), h_esc(h), ts_cat3(ts_lit("|"), h_esc(p), ts_cat3(ts_lit("|"), h_esc(ts_wt_abbreviate_home(h, p)), ts_lit("")))));
+}
+
+fn h_ws_decode_case(v: Str) {
+    let dec: Option<TsSelection> = ts_workspace_decode(v);
+    let out: Str = match dec {
+        Some(sel) => {
+            match sel {
+                TsSelection::Directory(d) => {
+                    ts_cat3(ts_lit("dir:"), h_esc(d.directory), ts_cat3(ts_lit("|"), h_b(d.subdirectory), ts_lit("")))
+                },
+                TsSelection::New(name) => { str_cat(ts_lit("new:"), h_esc(name)) }
+            }
+        },
+        None => { ts_lit("-") }
+    };
+    h_print(ts_cat3(ts_lit("ws|decode|"), h_esc(v), ts_cat3(ts_lit("|"), out, ts_lit(""))));
+}
+
+fn h_ws() {
+    let roots: Vec<TsDirEntry> = h_roots();
+    let bindings: Vec<TsSessionBinding> = h_bindings();
+    let none_opt: Option<Str> = None;
+    let cur_sub: Option<Str> = Some(ts_lit("/home/u/alpha/sub"));
+    let opts1: Vec<TsDialogOption> = ts_wt_dialog_options(&roots, &cur_sub, &bindings, ts_lit("p1"), ts_lit("/home/u"), &none_opt, &none_opt, ts_lit("ctrl+d"));
+    h_print(ts_cat3(ts_lit("ws|options|"), h_wopt_vec(&opts1), ts_lit("")));
+    let cur_alpha: Option<Str> = Some(ts_lit("/home/u/alpha"));
+    let td_wt: Option<Str> = Some(ts_lit("/home/u/alpha/wt"));
+    let rem_beta: Option<Str> = Some(ts_lit("/home/u/beta"));
+    let opts2: Vec<TsDialogOption> = ts_wt_dialog_options(&roots, &cur_alpha, &bindings, ts_lit("p1"), ts_lit("/home/u"), &td_wt, &rem_beta, ts_lit("ctrl+d"));
+    h_print(ts_cat3(ts_lit("ws|options_del|"), h_wopt_vec(&opts2), ts_lit("")));
+    let opts3: Vec<TsDialogOption> = ts_wt_dialog_options(&roots, &none_opt, &bindings, ts_lit("p1"), ts_lit("/home/u"), &none_opt, &none_opt, ts_lit("ctrl+d"));
+    h_print(ts_cat3(ts_lit("ws|options_nocur|"), h_wopt_vec(&opts3), ts_lit("")));
+    let empty_r: Vec<TsDirEntry> = Vec::new();
+    let empty_b: Vec<TsSessionBinding> = Vec::new();
+    let opts4: Vec<TsDialogOption> = ts_wt_dialog_options(&empty_r, &none_opt, &empty_b, ts_lit("p1"), ts_lit("/home/u"), &none_opt, &none_opt, ts_lit("ctrl+d"));
+    h_print(ts_cat3(ts_lit("ws|options_empty|"), h_wopt_vec(&opts4), ts_lit("")));
+    h_contains_case(ts_lit("/a"), ts_lit("/a"));
+    h_contains_case(ts_lit("/a"), ts_lit("/a/b"));
+    h_contains_case(ts_lit("/a/"), ts_lit("/a/b"));
+    h_contains_case(ts_lit("/a"), ts_lit("/ab"));
+    h_contains_case(ts_lit("/a/b"), ts_lit("/a"));
+    h_contains_case(ts_lit(""), ts_lit("/a"));
+    h_contains_case(ts_lit("/a//b"), ts_lit("/a/b/c"));
+    h_contains_case(ts_lit("C:\\a"), ts_lit("C:\\a\\b"));
+    h_contains_case(ts_lit("/a/./b"), ts_lit("/a/b/c"));
+    h_contains_case(ts_lit("/a/../b"), ts_lit("/b/c"));
+    h_contains_case(ts_lit("/"), ts_lit("/x"));
+    h_contains_case(ts_lit("/a"), ts_lit(""));
+    h_abbrev_case(ts_lit("/home/u"), ts_lit("/home/u"));
+    h_abbrev_case(ts_lit("/home/u"), ts_lit("/home/u/x"));
+    h_abbrev_case(ts_lit("/home/u"), ts_lit("/home/u2"));
+    h_abbrev_case(ts_lit("/home/u"), ts_lit("/other"));
+    h_abbrev_case(ts_lit(""), ts_lit("/x"));
+    h_abbrev_case(ts_lit("/home/u/"), ts_lit("/home/u/x"));
+    h_abbrev_case(ts_lit("/home/u"), ts_lit("/home/u/"));
+    h_abbrev_case(ts_lit("/h"), ts_lit("/h"));
+    let out: Str = ts_lit("ws|wt_consts|");
+    out = str_cat(out, h_esc(ts_wt_dialog_title()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_wt_dialog_empty_loading()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_wt_dialog_empty_none()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_lit("No worktrees found")));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_wt_dialog_error_title()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_wt_dialog_error_hint()));
+    h_print(out);
+    let l1: TsWorkspaceLoad = TsWorkspaceLoad::Loading;
+    let el_l1: Vec<Str> = ts_workspaces_empty_lines(&l1);
+    h_print(ts_cat3(ts_lit("ws|empty_lines|"), h_vec_str(&el_l1), ts_lit("")));
+    let l2: TsWorkspaceLoad = TsWorkspaceLoad::Loaded;
+    let el_l2: Vec<Str> = ts_workspaces_empty_lines(&l2);
+    h_print(ts_cat3(ts_lit("ws|empty_lines|"), h_vec_str(&el_l2), ts_lit("")));
+    let l3: TsWorkspaceLoad = TsWorkspaceLoad::Failed(ts_lit("boom"));
+    let el_l3: Vec<Str> = ts_workspaces_empty_lines(&l3);
+    h_print(ts_cat3(ts_lit("ws|empty_lines|"), h_vec_str(&el_l3), ts_lit("")));
+    let l4: TsWorkspaceLoad = TsWorkspaceLoad::Failed(ts_lit(""));
+    let el_l4: Vec<Str> = ts_workspaces_empty_lines(&l4);
+    h_print(ts_cat3(ts_lit("ws|empty_lines|"), h_vec_str(&el_l4), ts_lit("")));
+    let theme: TtTheme = tt_default();
+    let st1: TsDialogState = ts_workspaces_dialog(&theme, true, TsWorkspaceLoad::Loaded, true, &roots, &cur_sub, &bindings, ts_lit("p1"), ts_lit("/home/u"), &none_opt, &none_opt);
+    h_print(ts_cat3(ts_lit("ws|dialog|"), h_state(&st1), ts_lit("")));
+    let st2: TsDialogState = ts_workspaces_dialog(&theme, true, TsWorkspaceLoad::Loading, true, &roots, &cur_sub, &bindings, ts_lit("p1"), ts_lit("/home/u"), &none_opt, &none_opt);
+    h_print(ts_cat3(ts_lit("ws|dialog_loading|"), h_state(&st2), ts_lit("")));
+    let st3: TsDialogState = ts_workspaces_dialog(&theme, true, TsWorkspaceLoad::Failed(ts_lit("net down")), false, &roots, &cur_sub, &bindings, ts_lit("p1"), ts_lit("/home/u"), &td_wt, &none_opt);
+    h_print(ts_cat3(ts_lit("ws|dialog_failed|"), h_state(&st3), ts_lit("")));
+    let st4: TsDialogState = ts_workspaces_dialog(&theme, true, TsWorkspaceLoad::Loaded, false, &roots, &cur_sub, &bindings, ts_lit("p1"), ts_lit("/home/u"), &none_opt, &rem_beta);
+    h_print(ts_cat3(ts_lit("ws|dialog_noroute|"), h_state(&st4), ts_lit("")));
+    let st5: TsDialogState = ts_workspaces_dialog(&theme, true, TsWorkspaceLoad::Loaded, true, &empty_r, &none_opt, &empty_b, ts_lit("p9"), ts_lit("/h"), &none_opt, &none_opt);
+    h_print(ts_cat3(ts_lit("ws|dialog_empty|"), h_state(&st5), ts_lit("")));
+    h_ws_decode_case(ts_lit(""));
+    h_ws_decode_case(ts_lit("/a"));
+    h_ws_decode_case(ts_lit("/a\nroot"));
+    h_ws_decode_case(ts_lit("/a\nsub"));
+    h_ws_decode_case(ts_lit("/a\nx"));
+    h_ws_decode_case(ts_lit("\nsub"));
+    h_ws_decode_case(ts_lit("/a/b\nsub\n"));
+    h_ws_decode_case(ts_lit("x\ny\nsub"));
+}
+
+fn h_hl_items() -> Vec<TsHighlight> {
+    let v: Vec<TsHighlight> = Vec::new();
+    v.push(TsHighlight { title: ts_lit("Faster startup"), body: ts_lit("Use `opencode --fast` to skip `warmup` steps and get going quickly today") });
+    v.push(TsHighlight { title: ts_lit("Empty body"), body: ts_lit("") });
+    v.push(TsHighlight { title: ts_lit("Ticks"), body: ts_lit("`` `a` b `` c") });
+    v.push(TsHighlight { title: ts_lit("Multi"), body: ts_lit("line one\nline two with `code` span") });
+    v.push(TsHighlight { title: ts_lit(""), body: ts_lit("orphan body text here") });
+    return v;
+}
+
+fn h_hl_body_case(w: i64, b: Str) {
+    let lines: Vec<Str> = ts_highlight_body_lines(w, b);
+    h_print(ts_cat3(ts_lit("hl|body_lines|"), ts_i64_s(w), ts_cat3(ts_lit("|"), h_esc(b), ts_cat3(ts_lit("|"), h_vec_str(&lines), ts_lit("")))));
+}
+
+fn h_hl() {
+    h_print(ts_cat3(ts_lit("hl|max_height|0|"), ts_i64_s(ts_highlights_max_height(0)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("hl|max_height|1|"), ts_i64_s(ts_highlights_max_height(1)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("hl|max_height|10|"), ts_i64_s(ts_highlights_max_height(10)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("hl|max_height|13|"), ts_i64_s(ts_highlights_max_height(13)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("hl|max_height|14|"), ts_i64_s(ts_highlights_max_height(14)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("hl|max_height|20|"), ts_i64_s(ts_highlights_max_height(20)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("hl|max_height|24|"), ts_i64_s(ts_highlights_max_height(24)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("hl|max_height|40|"), ts_i64_s(ts_highlights_max_height(40)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("hl|max_height|100|"), ts_i64_s(ts_highlights_max_height(100)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("hl|max_height|-5|"), ts_i64_s(ts_highlights_max_height(0 - 5)), ts_lit("")));
+    h_hl_body_case(10, ts_lit("hello `world` foo"));
+    h_hl_body_case(5, ts_lit("`a` `b`"));
+    h_hl_body_case(10, ts_lit(""));
+    h_hl_body_case(10, ts_lit("``"));
+    h_hl_body_case(3, ts_lit("aaaa `bbbb`"));
+    h_hl_body_case(20, ts_lit("no ticks at all here"));
+    h_hl_body_case(0, ts_lit("x `y`"));
+    h_hl_body_case(10, ts_lit("`unterminated"));
+    h_hl_body_case(10, ts_lit("trailing`"));
+    h_hl_body_case(10, ts_lit("a\nb `c`"));
+    let items: Vec<TsHighlight> = h_hl_items();
+    let l20: Vec<Str> = ts_highlights_lines(20, &items);
+    h_print(ts_cat3(ts_lit("hl|lines|20|"), h_vec_str(&l20), ts_lit("")));
+    let l40: Vec<Str> = ts_highlights_lines(40, &items);
+    h_print(ts_cat3(ts_lit("hl|lines|40|"), h_vec_str(&l40), ts_lit("")));
+    let l8: Vec<Str> = ts_highlights_lines(8, &items);
+    h_print(ts_cat3(ts_lit("hl|lines|8|"), h_vec_str(&l8), ts_lit("")));
+    let l1: Vec<Str> = ts_highlights_lines(1, &items);
+    h_print(ts_cat3(ts_lit("hl|lines|1|"), h_vec_str(&l1), ts_lit("")));
+    let empty: Vec<TsHighlight> = Vec::new();
+    let le: Vec<Str> = ts_highlights_lines(20, &empty);
+    h_print(ts_cat3(ts_lit("hl|lines_empty|"), h_vec_str(&le), ts_lit("")));
+    h_print(ts_cat3(ts_lit("hl|title|"), h_esc(ts_highlights_title(ts_lit("1.2.3"))), ts_lit("")));
+    h_print(ts_cat3(ts_lit("hl|title_empty|"), h_esc(ts_highlights_title(ts_lit(""))), ts_lit("")));
+    let theme: TtTheme = tt_default();
+    let p1: TsPanel = ts_highlights_panel(&theme, true, ts_lit("2.0"), 48, 5, 0, &items);
+    h_print(ts_cat3(ts_lit("hl|panel|"), h_panel(&p1), ts_lit("")));
+    let p2: TsPanel = ts_highlights_panel(&theme, true, ts_lit("2.0"), 48, 3, 2, &items);
+    h_print(ts_cat3(ts_lit("hl|panel_scroll|"), h_panel(&p2), ts_lit("")));
+    let p3: TsPanel = ts_highlights_panel(&theme, true, ts_lit("2.0"), 5, 10, 99, &items);
+    h_print(ts_cat3(ts_lit("hl|panel_narrow|"), h_panel(&p3), ts_lit("")));
+    let p4: TsPanel = ts_highlights_panel(&theme, true, ts_lit("0.1"), 40, 4, 0, &empty);
+    h_print(ts_cat3(ts_lit("hl|panel_empty|"), h_panel(&p4), ts_lit("")));
+}
+
+fn h_pair_link_case(c: Str, u: Str) {
+    h_print(ts_cat3(ts_lit("pair|link|"), h_esc(c), ts_cat3(ts_lit("|"), h_esc(u), ts_cat3(ts_lit("|"), h_esc(ts_pair_link(c, u)), ts_lit("")))));
+}
+
+fn h_pair_host_case(u: Str) {
+    h_print(ts_cat3(ts_lit("pair|hostname|"), h_esc(u), ts_cat3(ts_lit("|"), h_esc(ts_url_hostname(u)), ts_lit(""))));
+}
+
+fn h_pinfo_canon(p: &TsPairInfo) -> Str {
+    let out: Str = ts_lit("pinfo[links=");
+    out = str_cat(out, h_vec_str(&p.links));
+    out = str_cat(out, ts_lit(" local="));
+    out = str_cat(out, h_opt_str(&p.localhost));
+    out = str_cat(out, ts_lit(" min="));
+    out = str_cat(out, ts_i64_s(p.minutes));
+    out = str_cat(out, ts_lit(" loop="));
+    out = str_cat(out, h_b(p.loopback));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_pair_info_case(urls: &Vec<Str>, code: Str, exp: i64) {
+    let info: TsPairInfo = ts_pair_info_of(urls, code, exp);
+    h_print(ts_cat3(ts_lit("pair|info|"), h_vec_str(urls), ts_cat3(ts_lit("|"), h_esc(code), ts_cat3(ts_lit("|"), ts_i64_s(exp), ts_cat3(ts_lit("|"), h_pinfo_canon(&info), ts_lit(""))))));
+}
+
+fn h_urls1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_urls2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_pair_load_case(n: Str, load: &TsPairLoad) {
+    let theme: TtTheme = tt_default();
+    let l40: Vec<Str> = ts_pair_lines(40, load);
+    h_print(ts_cat3(ts_lit("pair|lines|"), n, ts_cat3(ts_lit("|40|"), h_vec_str(&l40), ts_lit(""))));
+    let l20: Vec<Str> = ts_pair_lines(20, load);
+    h_print(ts_cat3(ts_lit("pair|lines|"), n, ts_cat3(ts_lit("|20|"), h_vec_str(&l20), ts_lit(""))));
+    let l8: Vec<Str> = ts_pair_lines(8, load);
+    h_print(ts_cat3(ts_lit("pair|lines|"), n, ts_cat3(ts_lit("|8|"), h_vec_str(&l8), ts_lit(""))));
+    let p: TsPanel = ts_pair_panel(&theme, true, 48, load);
+    h_print(ts_cat3(ts_lit("pair|panel|"), n, ts_cat3(ts_lit("|"), h_panel(&p), ts_lit(""))));
+}
+
+fn h_pair() {
+    h_pair_link_case(ts_lit("abc"), ts_lit("http://localhost:4096"));
+    h_pair_link_case(ts_lit("abc"), ts_lit("http://localhost:4096/"));
+    h_pair_link_case(ts_lit(""), ts_lit("https://x.dev"));
+    h_pair_link_case(ts_lit("a b"), ts_lit("https://x.dev/base/"));
+    h_pair_link_case(ts_lit("xyz"), ts_lit(""));
+    h_pair_link_case(ts_lit("xyz"), ts_lit("/"));
+    h_pair_link_case(ts_lit("c"), ts_lit("http://h//"));
+    h_pair_host_case(ts_lit("http://localhost:4096/x"));
+    h_pair_host_case(ts_lit("https://example.com/path"));
+    h_pair_host_case(ts_lit("example.com/path"));
+    h_pair_host_case(ts_lit("example.com"));
+    h_pair_host_case(ts_lit("http://[::1]:4096/"));
+    h_pair_host_case(ts_lit("http://[2001:db8::1]/x"));
+    h_pair_host_case(ts_lit("http://[::1"));
+    h_pair_host_case(ts_lit("http://user@host:80/p"));
+    h_pair_host_case(ts_lit("http://127.0.0.1:1"));
+    h_pair_host_case(ts_lit("ftp://h"));
+    h_pair_host_case(ts_lit("http:/one"));
+    h_pair_host_case(ts_lit("http:8080"));
+    h_pair_host_case(ts_lit("http://http:8080/"));
+    h_pair_host_case(ts_lit("://x"));
+    h_pair_host_case(ts_lit("a/b/c"));
+    h_pair_host_case(ts_lit(""));
+    h_pair_host_case(ts_lit("http://"));
+    h_pair_host_case(ts_lit("http://:8080/x"));
+    h_pair_host_case(ts_lit("HTTP://UP.COM/P"));
+    h_pair_host_case(ts_lit("http://h:80:90/"));
+    h_pair_host_case(ts_lit("x://y://z/"));
+    h_pair_host_case(ts_lit("http://h/p?q=1"));
+    h_pair_host_case(ts_lit("//host/path"));
+    let u1: Vec<Str> = h_urls1(ts_lit("http://192.168.1.5:4096"));
+    h_pair_info_case(&u1, ts_lit("c1"), 600);
+    let u2: Vec<Str> = h_urls1(ts_lit("http://localhost:4096"));
+    h_pair_info_case(&u2, ts_lit("c1"), 90);
+    let u3: Vec<Str> = h_urls2(ts_lit("http://127.0.0.1:4096"), ts_lit("http://10.0.0.2:4096"));
+    h_pair_info_case(&u3, ts_lit("zz"), 30);
+    let u4: Vec<Str> = Vec::new();
+    h_pair_info_case(&u4, ts_lit("c1"), 600);
+    let u5: Vec<Str> = h_urls1(ts_lit("http://http:8080"));
+    h_pair_info_case(&u5, ts_lit("c9"), 150);
+    let u6: Vec<Str> = h_urls1(ts_lit("https://example.com"));
+    h_pair_info_case(&u6, ts_lit("c2"), 89);
+    let u7: Vec<Str> = h_urls1(ts_lit("http://[::1]:4096"));
+    h_pair_info_case(&u7, ts_lit("c3"), 0);
+    let u8: Vec<Str> = h_urls1(ts_lit("http://h:1/"));
+    h_pair_info_case(&u8, ts_lit("c4"), 3600);
+    let u9: Vec<Str> = h_urls2(ts_lit("http://10.0.0.2:4096"), ts_lit("http://localhost:4096"));
+    h_pair_info_case(&u9, ts_lit("c5"), 45);
+    let u10: Vec<Str> = h_urls1(ts_lit("http://localhost"));
+    h_pair_info_case(&u10, ts_lit("c6"), 0 - 30);
+    let u11: Vec<Str> = h_urls1(ts_lit("http://LOCALHOST:4096"));
+    h_pair_info_case(&u11, ts_lit("c7"), 120);
+    let ld1: TsPairLoad = TsPairLoad::Loading;
+    h_pair_load_case(ts_lit("loading"), &ld1);
+    let ld2: TsPairLoad = TsPairLoad::Failed(ts_lit("server unreachable"));
+    h_pair_load_case(ts_lit("failed"), &ld2);
+    let ld3: TsPairLoad = TsPairLoad::Failed(ts_lit(""));
+    h_pair_load_case(ts_lit("failed_empty"), &ld3);
+    let ld4: TsPairLoad = TsPairLoad::Loaded(ts_pair_info_of(&u1, ts_lit("c1"), 600));
+    h_pair_load_case(ts_lit("loaded"), &ld4);
+    let ld5: TsPairLoad = TsPairLoad::Loaded(ts_pair_info_of(&u2, ts_lit("c1"), 90));
+    h_pair_load_case(ts_lit("loaded_loop"), &ld5);
+    let ld6: TsPairLoad = TsPairLoad::Loaded(TsPairInfo { links: Vec::new(), localhost: None, minutes: 5, loopback: false });
+    h_pair_load_case(ts_lit("loaded_nolinks"), &ld6);
+    let um: Vec<Str> = h_urls2(ts_lit("http://10.0.0.2:4096"), ts_lit("http://172.16.0.3:4096"));
+    let ld7: TsPairLoad = TsPairLoad::Loaded(ts_pair_info_of(&um, ts_lit("multi"), 300));
+    h_pair_load_case(ts_lit("loaded_multi"), &ld7);
+    let out: Str = ts_lit("pair|consts|");
+    out = str_cat(out, h_esc(ts_pair_title()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_pair_loading()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_pair_error_title()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_pair_error_hint()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_pair_loopback_hint()));
+    h_print(out);
+    h_qr_case(ts_lit("http://192.168.1.5:4096/auth/connect/c1"));
+    h_qr_case(ts_lit("x"));
+    h_qr_case(ts_lit(""));
+    h_qr_case(ts_lit("https://example.com/auth/connect/zz9"));
+}
+
+fn h_qr_case(t: Str) {
+    h_print(ts_cat3(ts_lit("pair|qr|"), h_esc(t), ts_cat3(ts_lit("|"), h_esc(ts_qr_render(t)), ts_lit(""))));
+}
+
+fn h_upd_action_canon(a: &TsUpdateAction) -> Str {
+    return match a {
+        TsUpdateAction::Skip => { ts_lit("skip") },
+        TsUpdateAction::Install => { ts_lit("install") },
+        TsUpdateAction::Restart => { ts_lit("restart") },
+        TsUpdateAction::None => { ts_lit("none") }
+    };
+}
+
+fn h_upd_case(n: Str, st: &TsUpdateState) {
+    let theme: TtTheme = tt_default();
+    h_print(ts_cat3(ts_lit("upd|title|"), n, ts_cat3(ts_lit("|"), h_esc(ts_update_title(st)), ts_lit(""))));
+    let lines: Vec<Str> = ts_update_lines(st);
+    h_print(ts_cat3(ts_lit("upd|lines|"), n, ts_cat3(ts_lit("|"), h_vec_str(&lines), ts_lit(""))));
+    let buttons: Vec<Str> = ts_update_buttons(st);
+    h_print(ts_cat3(ts_lit("upd|buttons|"), n, ts_cat3(ts_lit("|"), h_vec_str(&buttons), ts_lit(""))));
+    h_upd_active(n, st, &theme, 0);
+    h_upd_active(n, st, &theme, 1);
+    h_upd_active(n, st, &theme, 2);
+    h_upd_active(n, st, &theme, 5);
+    h_upd_move(n, st, 0, 1);
+    h_upd_move(n, st, 1, 1);
+    h_upd_move(n, st, 0, 0 - 1);
+    h_upd_move(n, st, 1, 0 - 1);
+    h_upd_move(n, st, 0, 2);
+    h_upd_move(n, st, 5, 1);
+    h_upd_move(n, st, 0 - 3, 1);
+    h_upd_move(n, st, 0, 0);
+    h_upd_notif(n, st, false);
+    h_upd_notif(n, st, true);
+}
+
+fn h_upd_active(n: Str, st: &TsUpdateState, theme: &TtTheme, a: i64) {
+    let act: TsUpdateAction = ts_update_confirm(st, a);
+    h_print(ts_cat3(ts_lit("upd|confirm|"), n, ts_cat3(ts_lit("|"), ts_i64_s(a), ts_cat3(ts_lit("|"), h_upd_action_canon(&act), ts_lit("")))));
+    let p: TsPanel = ts_update_panel(theme, true, a, st);
+    h_print(ts_cat3(ts_lit("upd|panel|"), n, ts_cat3(ts_lit("|"), ts_i64_s(a), ts_cat3(ts_lit("|"), h_panel(&p), ts_lit("")))));
+}
+
+fn h_upd_move(n: Str, st: &TsUpdateState, a: i64, step: i64) {
+    h_print(ts_cat3(ts_lit("upd|move|"), n, ts_cat3(ts_lit("|"), ts_i64_s(a), ts_cat3(ts_lit("|"), ts_i64_s(step), ts_cat3(ts_lit("|"), ts_i64_s(ts_update_move(st, a, step)), ts_lit(""))))));
+}
+
+fn h_upd_notif(n: Str, st: &TsUpdateState, remote: bool) {
+    let nt: Option<TsUpdateNotification> = ts_update_notification_of_state(remote, st);
+    let out: Str = match nt {
+        Some(v) => {
+            let kind: Str = match v.kind {
+                TsNotifKind::Available => { ts_lit("Available") },
+                TsNotifKind::Installed => { ts_lit("Installed") }
+            };
+            ts_cat3(ts_lit("notif["), kind, ts_cat3(ts_lit("|"), h_esc(v.version), ts_cat3(ts_lit("|"), h_b(v.remote), ts_lit("]"))))
+        },
+        None => { ts_lit("-") }
+    };
+    h_print(ts_cat3(ts_lit("upd|notif|"), n, ts_cat3(ts_lit("|"), h_b(remote), ts_cat3(ts_lit("|"), out, ts_lit("")))));
+}
+
+fn h_upd() {
+    let s1: TsUpdateState = TsUpdateState::Checking;
+    h_upd_case(ts_lit("checking"), &s1);
+    let s2: TsUpdateState = TsUpdateState::Available;
+    h_upd_case(ts_lit("available"), &s2);
+    let s3: TsUpdateState = TsUpdateState::AvailableVersion(ts_lit("1.2.3"));
+    h_upd_case(ts_lit("available_v"), &s3);
+    let s4: TsUpdateState = TsUpdateState::Installing(ts_lit("1.2.3"));
+    h_upd_case(ts_lit("installing"), &s4);
+    let s5: TsUpdateState = TsUpdateState::Installed;
+    h_upd_case(ts_lit("installed"), &s5);
+    let s6: TsUpdateState = TsUpdateState::InstalledVersion(ts_lit("2.0.0"));
+    h_upd_case(ts_lit("installed_v"), &s6);
+    let s7: TsUpdateState = TsUpdateState::Current;
+    h_upd_case(ts_lit("current"), &s7);
+    let s8: TsUpdateState = TsUpdateState::Unavailable(ts_lit("no channel"));
+    h_upd_case(ts_lit("unavailable"), &s8);
+    let s9: TsUpdateState = TsUpdateState::Failed(ts_lit("disk full"));
+    h_upd_case(ts_lit("failed"), &s9);
+    let s10: TsUpdateState = TsUpdateState::CheckFailed(ts_lit("timeout"));
+    h_upd_case(ts_lit("check_failed"), &s10);
+}
+
+fn h_exp_canon(e: &TsExperiment) -> Str {
+    let out: Str = ts_lit("exp[");
+    out = str_cat(out, h_esc(e.id));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(e.title));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(e.description));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_b(e.default_on));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&e.flag));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_change_canon(c: &TsExperimentChange) -> Str {
+    return match c {
+        TsExperimentChange::Toggle(t) => {
+            ts_cat3(ts_lit("toggle:"), h_esc(t.id), ts_cat3(ts_lit("|"), h_b(t.next), ts_lit("")))
+        },
+        TsExperimentChange::EnvLocked(msg) => { str_cat(ts_lit("locked:"), h_esc(msg)) },
+        TsExperimentChange::Saving => { ts_lit("saving") }
+    };
+}
+
+fn h_sb(k: Str, v: bool) -> TsStrBool {
+    return TsStrBool { key: k, value: v };
+}
+
+fn h_exp_case(cn: Str, config: &Vec<TsStrBool>, flags: &Vec<Str>, envs: &Vec<Str>) {
+    let theme: TtTheme = tt_default();
+    let exps: Vec<TsExperiment> = ts_experiments();
+    let i: i64 = 0;
+    while i < len(exps) {
+        h_print(ts_cat3(ts_lit("exp|enabled|"), cn, ts_cat3(ts_lit("|"), h_esc(exps[i].id), ts_cat3(ts_lit("|"), h_b(ts_experiment_enabled(config, flags, &exps[i])), ts_lit("")))));
+        h_print(ts_cat3(ts_lit("exp|locked_msg|"), h_esc(exps[i].id), ts_cat3(ts_lit("|"), h_esc(ts_experiment_env_locked_message(&exps[i])), ts_lit(""))));
+        let c1: TsExperimentChange = ts_experiment_change(config, flags, envs, false, &exps[i]);
+        h_print(ts_cat3(ts_lit("exp|change|"), cn, ts_cat3(ts_lit("|"), h_esc(exps[i].id), ts_cat3(ts_lit("|0|"), h_change_canon(&c1), ts_lit("")))));
+        let c2: TsExperimentChange = ts_experiment_change(config, flags, envs, true, &exps[i]);
+        h_print(ts_cat3(ts_lit("exp|change|"), cn, ts_cat3(ts_lit("|"), h_esc(exps[i].id), ts_cat3(ts_lit("|1|"), h_change_canon(&c2), ts_lit("")))));
+        i = i + 1;
+    }
+    let st: TsDialogState = ts_experiments_dialog(&theme, true, config, flags);
+    h_print(ts_cat3(ts_lit("exp|dialog|"), cn, ts_cat3(ts_lit("|"), h_state(&st), ts_lit(""))));
+}
+
+fn h_exp() {
+    let exps: Vec<TsExperiment> = ts_experiments();
+    let out: Str = ts_lit("exp|registry|[");
+    let i: i64 = 0;
+    while i < len(exps) {
+        if i > 0 { out = str_cat(out, ts_lit(",")); };
+        out = str_cat(out, h_exp_canon(&exps[i]));
+        i = i + 1;
+    }
+    h_print(str_cat(out, ts_lit("]")));
+    h_print(ts_cat3(ts_lit("exp|consts|"), h_esc(ts_experiments_title()), ts_cat3(ts_lit("|"), h_esc(ts_experiments_empty()), ts_lit(""))));
+    let c_empty: Vec<TsStrBool> = Vec::new();
+    let f_empty: Vec<Str> = Vec::new();
+    h_exp_case(ts_lit("empty"), &c_empty, &f_empty, &f_empty);
+    let c_cfg: Vec<TsStrBool> = Vec::new();
+    c_cfg.push(h_sb(ts_lit("new-designs"), false));
+    c_cfg.push(h_sb(ts_lit("client-mcp"), true));
+    h_exp_case(ts_lit("cfg"), &c_cfg, &f_empty, &f_empty);
+    let f_flag: Vec<Str> = Vec::new();
+    f_flag.push(ts_lit("rich_media"));
+    h_exp_case(ts_lit("flag"), &c_empty, &f_flag, &f_empty);
+    h_exp_case(ts_lit("env"), &c_empty, &f_flag, &f_flag);
+    let c_both: Vec<TsStrBool> = Vec::new();
+    c_both.push(h_sb(ts_lit("rich_media"), true));
+    c_both.push(h_sb(ts_lit("session-find"), true));
+    h_exp_case(ts_lit("both"), &c_both, &f_empty, &f_flag);
+    let c_dup: Vec<TsStrBool> = Vec::new();
+    c_dup.push(h_sb(ts_lit("new-designs"), false));
+    c_dup.push(h_sb(ts_lit("new-designs"), true));
+    h_exp_case(ts_lit("dup"), &c_dup, &f_empty, &f_empty);
+}
+
+fn h_stash_rel_case(now: f64, d: f64) {
+    h_print(ts_cat3(ts_lit("stash|rel|"), h_hex16(f64_to_bits(d)), ts_cat3(ts_lit("|"), h_esc(ts_stash_relative_time(f64_to_bits(now), ts_lit("2024-01-02 03:04"), f64_to_bits(now - d))), ts_lit(""))));
+}
+
+fn h_stash_prev_case(ml: i64, t: Str) {
+    h_print(ts_cat3(ts_lit("stash|preview|"), ts_i64_s(ml), ts_cat3(ts_lit("|"), h_esc(t), ts_cat3(ts_lit("|"), h_esc(ts_stash_preview(ml, t)), ts_lit("")))));
+    h_print(ts_cat3(ts_lit("stash|line_count|"), h_esc(t), ts_cat3(ts_lit("|"), ts_i64_s(ts_stash_line_count(t)), ts_lit(""))));
+}
+
+fn h_stash_step_case(td: &Option<Str>, id: Str) {
+    let step: TsStashDeleteStep = ts_stash_delete_step(td, id);
+    let out: Str = match step {
+        TsStashDeleteStep::Arm(x) => { str_cat(ts_lit("arm:"), h_esc(x)) },
+        TsStashDeleteStep::DeleteNow(x) => { str_cat(ts_lit("now:"), h_esc(x)) }
+    };
+    h_print(ts_cat3(ts_lit("stash|step|"), h_opt_str(td), ts_cat3(ts_lit("|"), h_esc(id), ts_cat3(ts_lit("|"), out, ts_lit("")))));
+}
+
+fn h_stash() {
+    let now: f64 = 1700000000000.0;
+    h_stash_rel_case(now, 0.0);
+    h_stash_rel_case(now, 999.0);
+    h_stash_rel_case(now, 59999.0);
+    h_stash_rel_case(now, 60000.0);
+    h_stash_rel_case(now, 119999.0);
+    h_stash_rel_case(now, 120000.0);
+    h_stash_rel_case(now, 3599999.0);
+    h_stash_rel_case(now, 3600000.0);
+    h_stash_rel_case(now, 86399999.0);
+    h_stash_rel_case(now, 86400000.0);
+    h_stash_rel_case(now, 518399999.0);
+    h_stash_rel_case(now, 518400000.0);
+    h_stash_rel_case(now, 604800000.0);
+    h_stash_rel_case(now, 0.0 - 5000.0);
+    h_stash_rel_case(now, 1800000.0);
+    h_stash_rel_case(now, 43200000.0);
+    h_stash_rel_case(now, 259200000.0);
+    h_stash_prev_case(50, ts_lit("hello world"));
+    h_stash_prev_case(50, ts_lit("  padded  "));
+    h_stash_prev_case(50, ts_lit("first\nsecond\nthird"));
+    h_stash_prev_case(5, ts_lit("abcdefghij"));
+    h_stash_prev_case(50, ts_lit(""));
+    h_stash_prev_case(50, ts_lit("\n"));
+    h_stash_prev_case(3, ts_lit("ab\ncd"));
+    h_stash_prev_case(0, ts_lit("abc"));
+    h_stash_prev_case(10, ts_lit("   \nnext"));
+    h_stash_prev_case(50, ts_lit("trailing spaces   \n"));
+    h_stash_prev_case(8, ts_lit("中文测试文本内容"));
+    h_print(ts_cat3(ts_lit("stash|preview_default|"), h_esc(ts_stash_preview(50, ts_lit("a default length preview text that is somewhat long indeed yes"))), ts_lit("")));
+    let entries: Vec<TsStashEntry> = Vec::new();
+    entries.push(TsStashEntry { id: ts_lit("e1"), text: ts_lit("first entry"), timestamp_ms_bits: f64_to_bits(now - 60000.0) });
+    entries.push(TsStashEntry { id: ts_lit("e2"), text: ts_lit("multi\nline\nentry here"), timestamp_ms_bits: f64_to_bits(now - 3600000.0) });
+    entries.push(TsStashEntry { id: ts_lit("e3"), text: ts_lit(""), timestamp_ms_bits: f64_to_bits(now - 604800000.0) });
+    entries.push(TsStashEntry { id: ts_lit("e4"), text: ts_lit("  trimmed preview text  "), timestamp_ms_bits: f64_to_bits(now - 1000.0) });
+    let theme: TtTheme = tt_default();
+    let none_opt: Option<Str> = None;
+    let dt: Str = ts_lit("2024-01-02 03:04");
+    let st1: TsDialogState = ts_stash_dialog(&theme, true, f64_to_bits(now), dt, &none_opt, &entries);
+    h_print(ts_cat3(ts_lit("stash|dialog|"), h_state(&st1), ts_lit("")));
+    let td2: Option<Str> = Some(ts_lit("e2"));
+    let st2: TsDialogState = ts_stash_dialog(&theme, true, f64_to_bits(now), dt, &td2, &entries);
+    h_print(ts_cat3(ts_lit("stash|dialog_del|"), h_state(&st2), ts_lit("")));
+    let empty: Vec<TsStashEntry> = Vec::new();
+    let st3: TsDialogState = ts_stash_dialog(&theme, true, f64_to_bits(now), dt, &none_opt, &empty);
+    h_print(ts_cat3(ts_lit("stash|dialog_empty|"), h_state(&st3), ts_lit("")));
+    h_print(ts_cat3(ts_lit("stash|consts|"), h_esc(ts_stash_title()), ts_cat3(ts_lit("|"), h_esc(ts_stash_delete_shortcut()), ts_lit(""))));
+    h_stash_step_case(&none_opt, ts_lit("e1"));
+    let td1: Option<Str> = Some(ts_lit("e1"));
+    h_stash_step_case(&td1, ts_lit("e1"));
+    h_stash_step_case(&td2, ts_lit("e1"));
+    let td0: Option<Str> = Some(ts_lit(""));
+    h_stash_step_case(&td0, ts_lit(""));
+}
+
+fn h_img_title_case(i: i64, c: i64) {
+    h_print(ts_cat3(ts_lit("img|title|"), ts_i64_s(i), ts_cat3(ts_lit("|"), ts_i64_s(c), ts_cat3(ts_lit("|"), h_esc(ts_image_title(i, c)), ts_lit("")))));
+}
+
+fn h_img_clamp_case(c: i64, i: i64) {
+    h_print(ts_cat3(ts_lit("img|clamp|"), ts_i64_s(c), ts_cat3(ts_lit("|"), ts_i64_s(i), ts_cat3(ts_lit("|"), ts_i64_s(ts_image_clamp_index(c, i)), ts_lit("")))));
+    h_img_move_case(c, i, 1);
+    h_img_move_case(c, i, 0 - 1);
+    h_img_move_case(c, i, 2);
+    h_img_move_case(c, i, 0 - 5);
+    h_img_move_case(c, i, 0);
+}
+
+fn h_img_move_case(c: i64, i: i64, d: i64) {
+    h_print(ts_cat3(ts_lit("img|move|"), ts_i64_s(c), ts_cat3(ts_lit("|"), ts_i64_s(i), ts_cat3(ts_lit("|"), ts_i64_s(d), ts_cat3(ts_lit("|"), ts_i64_s(ts_image_move(c, i, d)), ts_lit(""))))));
+}
+
+fn h_img_panel_case(items: &Vec<TsImageItem>, failed: bool, idx: i64) {
+    let theme: TtTheme = tt_default();
+    let k: i64 = 0;
+    while k < len(items) {
+        h_print(ts_cat3(ts_lit("img|footer|"), h_b(failed), ts_cat3(ts_lit("|"), ts_i64_s(idx), ts_cat3(ts_lit("|"), h_esc(items[k].uri), ts_cat3(ts_lit("|"), h_esc(ts_image_footer_label(failed, idx, &items[k])), ts_lit(""))))));
+        k = k + 1;
+    }
+    let p: TsPanel = ts_image_panel(&theme, true, failed, idx, items);
+    h_print(ts_cat3(ts_lit("img|panel|"), h_b(failed), ts_cat3(ts_lit("|"), ts_i64_s(idx), ts_cat3(ts_lit("|"), h_panel(&p), ts_lit("")))));
+}
+
+fn h_img() {
+    h_img_title_case(0, 1);
+    h_img_title_case(0, 3);
+    h_img_title_case(2, 3);
+    h_img_title_case(0, 0);
+    h_img_title_case(0 - 1, 2);
+    h_img_title_case(9, 2);
+    h_print(ts_cat3(ts_lit("img|height|0|"), ts_i64_s(ts_image_height(0)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("img|height|5|"), ts_i64_s(ts_image_height(5)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("img|height|11|"), ts_i64_s(ts_image_height(11)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("img|height|12|"), ts_i64_s(ts_image_height(12)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("img|height|20|"), ts_i64_s(ts_image_height(20)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("img|height|40|"), ts_i64_s(ts_image_height(40)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("img|height|-3|"), ts_i64_s(ts_image_height(0 - 3)), ts_lit("")));
+    h_img_clamp_case(0, 0);
+    h_img_clamp_case(1, 0);
+    h_img_clamp_case(1, 5);
+    h_img_clamp_case(3, 0);
+    h_img_clamp_case(3, 2);
+    h_img_clamp_case(3, 3);
+    h_img_clamp_case(3, 0 - 1);
+    h_img_clamp_case(5, 4);
+    h_img_clamp_case(0 - 1, 0);
+    let items: Vec<TsImageItem> = Vec::new();
+    items.push(TsImageItem { uri: ts_lit("file:///a.png"), mention: Some(ts_lit("@a.png")) });
+    items.push(TsImageItem { uri: ts_lit("file:///b.jpg"), mention: None });
+    items.push(TsImageItem { uri: ts_lit("https://x/c.gif"), mention: Some(ts_lit("")) });
+    h_img_panel_case(&items, false, 0);
+    h_img_panel_case(&items, false, 1);
+    h_img_panel_case(&items, false, 2);
+    h_img_panel_case(&items, true, 1);
+    h_img_panel_case(&items, false, 9);
+    h_img_panel_case(&items, false, 0 - 1);
+    let theme: TtTheme = tt_default();
+    let empty: Vec<TsImageItem> = Vec::new();
+    let p1: TsPanel = ts_image_panel(&theme, true, false, 0, &empty);
+    h_print(ts_cat3(ts_lit("img|panel_empty|"), h_panel(&p1), ts_lit("")));
+    let one: Vec<TsImageItem> = Vec::new();
+    one.push(TsImageItem { uri: ts_lit("file:///only.png"), mention: None });
+    let p2: TsPanel = ts_image_panel(&theme, true, true, 0, &one);
+    h_print(ts_cat3(ts_lit("img|panel_one|"), h_panel(&p2), ts_lit("")));
+}
+
+fn h_kind_canon(k: &TsMediaKind) -> Str {
+    return match k {
+        TsMediaKind::Image => { ts_lit("image") },
+        TsMediaKind::Video => { ts_lit("video") },
+        TsMediaKind::Other => { ts_lit("other") }
+    };
+}
+
+fn h_media_canon(m: &TsMediaItem) -> Str {
+    let out: Str = ts_lit("media[");
+    out = str_cat(out, h_esc(m.id));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_kind_canon(&m.kind));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(m.mime));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(m.uri));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&m.name));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&m.path));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&m.source));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&m.mention));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_mime_case(n: Str) {
+    let r: Option<Str> = ts_media_mime_of_name(n);
+    h_print(ts_cat3(ts_lit("media|mime|"), h_esc(n), ts_cat3(ts_lit("|"), h_opt_str(&r), ts_lit(""))));
+}
+
+fn h_kind_case(mime: Str, name: Option<Str>) {
+    let k: TsMediaKind = ts_media_kind_of(mime, &name);
+    h_print(ts_cat3(ts_lit("media|kind_of|"), h_esc(mime), ts_cat3(ts_lit("|"), h_opt_str(&name), ts_cat3(ts_lit("|"), h_kind_canon(&k), ts_lit("")))));
+}
+
+fn h_media_item_case(m: &TsMediaItem) {
+    h_print(ts_cat3(ts_lit("media|item|"), h_media_canon(m), ts_lit("")));
+    h_print(ts_cat3(ts_lit("media|playable|"), h_esc(m.id), ts_cat3(ts_lit("|"), h_b(ts_media_is_playable(m)), ts_lit(""))));
+    h_print(ts_cat3(ts_lit("media|name|"), h_esc(m.id), ts_cat3(ts_lit("|"), h_esc(ts_media_name(m)), ts_lit(""))));
+    let p: Option<Str> = ts_media_path(m);
+    h_print(ts_cat3(ts_lit("media|path|"), h_esc(m.id), ts_cat3(ts_lit("|"), h_opt_str(&p), ts_lit(""))));
+    h_print(ts_cat3(ts_lit("media|source_key|"), h_esc(m.id), ts_cat3(ts_lit("|"), h_esc(ts_media_source_key(m)), ts_lit(""))));
+    let u: Option<Vec<Str>> = ts_media_unsupported(m);
+    let out: Str = match u {
+        Some(l) => { let ll: Vec<Str> = l; h_vec_str(&ll) },
+        None => { ts_lit("-") }
+    };
+    h_print(ts_cat3(ts_lit("media|unsupported|"), h_esc(m.id), ts_cat3(ts_lit("|"), out, ts_lit(""))));
+}
+
+fn h_media_path_case(m: &TsMediaItem) {
+    let p: Option<Str> = ts_media_path(m);
+    h_print(ts_cat3(ts_lit("media|path2|"), h_esc(m.id), ts_cat3(ts_lit("|"), h_opt_str(&p), ts_lit(""))));
+    h_print(ts_cat3(ts_lit("media|key2|"), h_esc(m.id), ts_cat3(ts_lit("|"), h_esc(ts_media_source_key(m)), ts_lit(""))));
+}
+
+fn h_media_items() -> Vec<TsMediaItem> {
+    let v: Vec<TsMediaItem> = Vec::new();
+    h_media_items_0(&v);
+    h_media_items_1(&v);
+    h_media_items_2(&v);
+    return v;
+}
+
+fn h_media_items_0(v: &Vec<TsMediaItem>) {
+    v.push(ts_media_make(ts_lit("m1"), TsMediaKind::Video, ts_lit("video/mp4"), ts_lit("file:///v.mp4"), Some(ts_lit("v.mp4")), None, None, None));
+    v.push(ts_media_make(ts_lit("m2"), TsMediaKind::Video, ts_lit("video/webm"), ts_lit("https://x/v.webm"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("m3"), TsMediaKind::Video, ts_lit(""), ts_lit("file:///v.mov"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("m4"), TsMediaKind::Video, ts_lit("application/octet-stream"), ts_lit("file:///v.bin"), Some(ts_lit("clip.m4v")), None, None, None));
+}
+
+fn h_media_items_1(v: &Vec<TsMediaItem>) {
+    v.push(ts_media_make(ts_lit("m5"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///a.png"), Some(ts_lit("a.png")), Some(ts_lit("/tmp/a.png")), None, Some(ts_lit("@a.png"))));
+    v.push(ts_media_make(ts_lit("m6"), TsMediaKind::Other, ts_lit("text/plain"), ts_lit("file:///r.txt"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("m7"), TsMediaKind::Video, ts_lit("VIDEO/MP4"), ts_lit("https://x/v"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("m8"), TsMediaKind::Video, ts_lit("video/x-matroska"), ts_lit("file:///v.mkv"), Some(ts_lit("v.mp4")), None, None, None));
+}
+
+fn h_media_items_2(v: &Vec<TsMediaItem>) {
+    v.push(ts_media_make(ts_lit("m9"), TsMediaKind::Image, ts_lit(""), ts_lit("data:image/png;base64,xx"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("m10"), TsMediaKind::Other, ts_lit(""), ts_lit("https://x/f"), Some(ts_lit("")), None, None, None));
+    v.push(ts_media_make(ts_lit("m11"), TsMediaKind::Video, ts_lit("video/quicktime"), ts_lit("file:///c.mov"), None, Some(ts_lit("/tmp/c.mov")), None, None));
+    v.push(ts_media_make(ts_lit("m12"), TsMediaKind::Image, ts_lit("image/gif"), ts_lit("file:///g.gif"), Some(ts_lit("dir/g.gif")), None, None, None));
+}
+
+fn h_path_items() -> Vec<TsMediaItem> {
+    let v: Vec<TsMediaItem> = Vec::new();
+    h_path_items_0(&v);
+    h_path_items_1(&v);
+    h_path_items_2(&v);
+    h_path_items_3(&v);
+    h_path_items_4(&v);
+    return v;
+}
+
+fn h_path_items_0(v: &Vec<TsMediaItem>) {
+    v.push(ts_media_make(ts_lit("p1"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///home/u/a%20b.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("p2"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file://localhost/home/u/a.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("p3"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file://server/share/a.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("p4"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///C:/Users/u/a.png"), None, None, None, None));
+}
+
+fn h_path_items_1(v: &Vec<TsMediaItem>) {
+    v.push(ts_media_make(ts_lit("p5"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///c:/Users/u/a.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("p6"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("FILE:///home/u/A.PNG"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("p7"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("https://x/a.png"), None, None, Some(ts_lit("file:///src/a.png")), None));
+    v.push(ts_media_make(ts_lit("p8"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("https://x/a.png"), None, None, Some(ts_lit("https://y/b.png")), None));
+}
+
+fn h_path_items_2(v: &Vec<TsMediaItem>) {
+    v.push(ts_media_make(ts_lit("p9"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:relative/a.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("p10"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file://host"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("p11"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:////unc/share/a.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("p12"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///home/u/%e4%b8%ad.png"), None, None, None, None));
+}
+
+fn h_path_items_3(v: &Vec<TsMediaItem>) {
+    v.push(ts_media_make(ts_lit("p13"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///home/u/a.png"), None, Some(ts_lit("/explicit/a.png")), None, None));
+    v.push(ts_media_make(ts_lit("p14"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:/one/a.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("p15"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///1:/a.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("p16"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///Z:/a.png"), None, None, None, None));
+}
+
+fn h_path_items_4(v: &Vec<TsMediaItem>) {
+    v.push(ts_media_make(ts_lit("p17"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file://h%6fst/a.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("p18"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("p19"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file://"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("p20"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///a/b%2fc.png"), None, None, None, None));
+}
+
+fn h_viewer_canon(items: &Vec<TsMediaItem>, idx: i64) -> Str {
+    let out: Str = ts_lit("viewer[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, ts_lit(",")); };
+        out = str_cat(out, h_media_canon(&items[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, ts_i64_s(idx));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_viewer_case(tag: Str, item: &Option<TsMediaItem>, items: &Vec<TsMediaItem>) {
+    let r: TsViewerItems = ts_media_viewer_items(item, items);
+    h_print(ts_cat3(ts_lit("media|"), tag, ts_cat3(ts_lit("|"), h_viewer_canon(&r.items, r.index), ts_lit(""))));
+}
+
+fn h_dur_case(s: f64) {
+    h_print(ts_cat3(ts_lit("media|duration|"), h_hex16(f64_to_bits(s)), ts_cat3(ts_lit("|"), h_esc(ts_media_format_duration(f64_to_bits(s))), ts_lit(""))));
+    h_print(ts_cat3(ts_lit("media|timecode|"), h_hex16(f64_to_bits(s)), ts_cat3(ts_lit("|"), h_esc(ts_media_format_timecode(f64_to_bits(s))), ts_lit(""))));
+}
+
+fn h_media() {
+    h_mime_case(ts_lit("a.png"));
+    h_mime_case(ts_lit("a.PNG"));
+    h_mime_case(ts_lit("a.jpg"));
+    h_mime_case(ts_lit("a.jpeg"));
+    h_mime_case(ts_lit("a.gif"));
+    h_mime_case(ts_lit("a.webp"));
+    h_mime_case(ts_lit("a.mp4"));
+    h_mime_case(ts_lit("a.mov"));
+    h_mime_case(ts_lit("a.m4v"));
+    h_mime_case(ts_lit("a.bmp"));
+    h_mime_case(ts_lit("a.svg"));
+    h_mime_case(ts_lit("a.avif"));
+    h_mime_case(ts_lit("a.tar.png"));
+    h_mime_case(ts_lit(".png"));
+    h_mime_case(ts_lit("png"));
+    h_mime_case(ts_lit("a.pngx"));
+    h_mime_case(ts_lit("a.xpng"));
+    h_mime_case(ts_lit(""));
+    h_mime_case(ts_lit("a.MP4"));
+    h_mime_case(ts_lit("dir/b.mov"));
+    h_mime_case(ts_lit("a.mp4 "));
+    h_mime_case(ts_lit("a.m4v.bak"));
+    h_mime_case(ts_lit(".jpeg"));
+    h_mime_case(ts_lit("x.JPEG"));
+    h_mime_case(ts_lit("a.pn"));
+    h_mime_case(ts_lit("a.mp40"));
+    h_kind_case(ts_lit("image/png"), None);
+    h_kind_case(ts_lit("IMAGE/JPEG"), None);
+    h_kind_case(ts_lit("video/mp4"), None);
+    h_kind_case(ts_lit("Video/QuickTime"), None);
+    h_kind_case(ts_lit("text/plain"), None);
+    h_kind_case(ts_lit(""), Some(ts_lit("a.png")));
+    h_kind_case(ts_lit(""), Some(ts_lit("a.mp4")));
+    h_kind_case(ts_lit(""), Some(ts_lit("a.txt")));
+    h_kind_case(ts_lit(""), None);
+    h_kind_case(ts_lit("application/octet-stream"), Some(ts_lit("a.gif")));
+    h_kind_case(ts_lit("application/octet-stream"), None);
+    h_kind_case(ts_lit("image/"), None);
+    h_kind_case(ts_lit("video"), Some(ts_lit("a.png")));
+    h_kind_case(ts_lit("imagex/png"), None);
+    h_kind_case(ts_lit("application/octet-stream"), Some(ts_lit("a.mov")));
+    h_kind_case(ts_lit(""), Some(ts_lit(".webp")));
+    h_kind_case(ts_lit("audio/mpeg"), Some(ts_lit("a.png")));
+    h_kind_case(ts_lit("IMAGE"), None);
+    h_kind_case(ts_lit("video/"), None);
+    let items: Vec<TsMediaItem> = h_media_items();
+    let i: i64 = 0;
+    while i < len(items) {
+        h_media_item_case(&items[i]);
+        i = i + 1;
+    }
+    h_basename_case(ts_lit("a/b/c.png"));
+    h_basename_case(ts_lit("C:\\a\\b.png"));
+    h_basename_case(ts_lit("c:/a/b.png"));
+    h_basename_case(ts_lit("\\\\srv\\sh\\f.png"));
+    h_basename_case(ts_lit("a\\b.png"));
+    h_basename_case(ts_lit("/a/b/"));
+    h_basename_case(ts_lit("x"));
+    h_basename_case(ts_lit("C:\\"));
+    h_basename_case(ts_lit("ab\\cd/ef"));
+    h_basename_case(ts_lit("C:a\\b"));
+    h_basename_case(ts_lit("\\\\a/b\\c"));
+    h_basename_case(ts_lit("a/b\\c/d"));
+    h_basename_case(ts_lit(""));
+    h_basename_case(ts_lit("/"));
+    h_basename_case(ts_lit("\\\\"));
+    h_basename_case(ts_lit("C:/"));
+    h_basename_case(ts_lit("c:\\x\\y/z.png"));
+    h_basename_case(ts_lit("ab/cd\\ef.png"));
+    h_pct_case(ts_lit("plain"));
+    h_pct_case(ts_lit("%41%42"));
+    h_pct_case(ts_lit("%4a%4A"));
+    h_pct_case(ts_lit("%zz"));
+    h_pct_case(ts_lit("%4"));
+    h_pct_case(ts_lit("%"));
+    h_pct_case(ts_lit("a%20b"));
+    h_pct_case(ts_lit("%e4%b8%ad"));
+    h_pct_case(ts_lit("100%"));
+    h_pct_case(ts_lit("%2f%2F"));
+    h_pct_case(ts_lit("%%41"));
+    h_pct_case(ts_lit("%g1"));
+    h_pct_case(ts_lit("a+b"));
+    h_pct_case(ts_lit("%00x"));
+    h_pct_case(ts_lit("%ff"));
+    h_pct_case(ts_lit("%c3%a9"));
+    let pitems: Vec<TsMediaItem> = h_path_items();
+    let j: i64 = 0;
+    while j < len(pitems) {
+        h_media_path_case(&pitems[j]);
+        j = j + 1;
+    }
+    h_media_viewer();
+    h_print(ts_cat3(ts_lit("media|hint|"), h_esc(ts_media_playable_hint()), ts_lit("")));
+    h_dur_case(0.0);
+    h_dur_case(0.4);
+    h_dur_case(0.5);
+    h_dur_case(0.6);
+    h_dur_case(1.5);
+    h_dur_case(2.5);
+    h_dur_case(59.4);
+    h_dur_case(59.5);
+    h_dur_case(59.6);
+    h_dur_case(60.0);
+    h_dur_case(61.0);
+    h_dur_case(599.5);
+    h_dur_case(3599.4);
+    h_dur_case(3599.5);
+    h_dur_case(3600.0);
+    h_dur_case(3601.0);
+    h_dur_case(3661.0);
+    h_dur_case(86399.0);
+    h_dur_case(90061.0);
+    h_dur_case(0.0 - 1.0);
+    h_dur_case(0.0 - 0.5);
+    h_dur_case(1000000000.0);
+    h_dur_case(123456.7);
+    h_roomy_case(0, 0);
+    h_roomy_case(21, 2);
+    h_roomy_case(22, 2);
+    h_roomy_case(23, 2);
+    h_roomy_case(24, 1);
+    h_roomy_case(24, 2);
+    h_roomy_case(100, 5);
+    h_roomy_case(0 - 1, 3);
+    h_strip_case(80, 5, 0);
+    h_strip_case(80, 5, 2);
+    h_strip_case(80, 5, 4);
+    h_strip_case(80, 0, 0);
+    h_strip_case(80, 0 - 1, 0);
+    h_strip_case(40, 10, 5);
+    h_strip_case(200, 3, 1);
+    h_strip_case(20, 4, 3);
+    h_strip_case(10, 2, 0);
+    h_strip_case(0, 3, 1);
+    h_strip_case(100, 20, 19);
+    h_strip_case(100, 20, 0);
+    h_strip_case(60, 7, 3);
+    h_strip_case(60, 7, 6);
+    h_strip_case(30, 2, 1);
+    h_pipw_case(0);
+    h_pipw_case(10);
+    h_pipw_case(24);
+    h_pipw_case(25);
+    h_pipw_case(48);
+    h_pipw_case(72);
+    h_pipw_case(100);
+    h_pipw_case(144);
+    h_pipw_case(200);
+    h_pipw_case(0 - 5);
+    h_pipw_case(71);
+    h_pipw_case(73);
+    h_pipvh_case(48, 40, None);
+    h_pipvh_case(48, 40, Some(f64_to_bits(1.0)));
+    h_pipvh_case(48, 40, Some(f64_to_bits(0.5)));
+    h_pipvh_case(24, 10, None);
+    h_pipvh_case(100, 20, Some(f64_to_bits(2.35)));
+    h_pipvh_case(10, 100, None);
+    h_pipvh_case(48, 3, None);
+    h_pipvh_case(0, 40, None);
+    h_pipvh_case(48, 40, Some(f64_to_bits(0.0)));
+    h_pipvh_case(48, 40, Some(f64_to_bits(4.0)));
+    h_pipvh_case(33, 24, Some(f64_to_bits(16.0 / 9.0)));
+    h_pipvh_case(33, 25, None);
+    h_pipplace_case(100, 40, 48, 14, None);
+    h_pipplace_case(100, 40, 48, 14, Some(TsPlace { left: 0, top: 0 }));
+    h_pipplace_case(100, 40, 48, 14, Some(TsPlace { left: 90, top: 35 }));
+    h_pipplace_case(100, 40, 48, 14, Some(TsPlace { left: 0 - 5, top: 0 - 5 }));
+    h_pipplace_case(30, 20, 48, 14, None);
+    h_pipplace_case(100, 12, 48, 14, None);
+    h_pipplace_case(80, 24, 27, 8, Some(TsPlace { left: 10, top: 5 }));
+    h_pipplace_case(0, 0, 0, 0, None);
+    h_show_total_case(20, ts_lit("1:00"), 2, false);
+    h_show_total_case(15, ts_lit("1:00"), 2, false);
+    h_show_total_case(16, ts_lit("1:00"), 2, false);
+    h_show_total_case(10, ts_lit("1:00"), 2, true);
+    h_show_total_case(9, ts_lit("1:00"), 2, true);
+    h_show_total_case(20, ts_lit("10:00"), 1, false);
+    h_show_total_case(16, ts_lit("10:00"), 1, false);
+    h_show_total_case(15, ts_lit("10:00"), 1, false);
+    h_show_total_case(0, ts_lit(""), 0, false);
+    h_show_total_case(10, ts_lit(""), 0, false);
+    h_seek_case(20, 0.0, 100.0);
+    h_seek_case(20, 50.0, 100.0);
+    h_seek_case(20, 100.0, 100.0);
+    h_seek_case(20, 150.0, 100.0);
+    h_seek_case(20, 0.0 - 5.0, 100.0);
+    h_seek_case(20, 50.0, 0.0);
+    h_seek_case(1, 50.0, 100.0);
+    h_seek_case(2, 50.0, 100.0);
+    h_seek_case(11, 1.0, 3.0);
+    h_seek_case(11, 2.0, 3.0);
+    h_seek_case(101, 33.3, 100.0);
+    h_seek_case(20, 50.0, 0.0 - 10.0);
+    h_seek_case(0, 50.0, 100.0);
+    h_keys_case();
+}
+
+fn h_basename_case(n: Str) {
+    h_print(ts_cat3(ts_lit("media|basename|"), h_esc(n), ts_cat3(ts_lit("|"), h_esc(ts_media_basename(n)), ts_lit(""))));
+}
+
+fn h_pct_case(t: Str) {
+    h_print(ts_cat3(ts_lit("media|pct|"), h_esc(t), ts_cat3(ts_lit("|"), h_esc(ts_media_percent_decode(t)), ts_lit(""))));
+}
+
+fn h_media_viewer() {
+    let v: Vec<TsMediaItem> = Vec::new();
+    v.push(ts_media_make(ts_lit("v1"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///a.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("v2"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///b.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("v3"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///a.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("v4"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("https://x/c.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("v5"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("https://x/c.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("v6"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///c:/d.png"), None, None, None, None));
+    v.push(ts_media_make(ts_lit("v7"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///C:/d.png"), None, None, None, None));
+    let none_item: Option<TsMediaItem> = None;
+    h_viewer_case(ts_lit("viewer_none"), &none_item, &v);
+    let it2: Option<TsMediaItem> = Some(ts_media_clone(&v[1]));
+    h_viewer_case(ts_lit("viewer_v2"), &it2, &v);
+    let it3: Option<TsMediaItem> = Some(ts_media_clone(&v[2]));
+    h_viewer_case(ts_lit("viewer_v3dup"), &it3, &v);
+    let it7: Option<TsMediaItem> = Some(ts_media_clone(&v[6]));
+    h_viewer_case(ts_lit("viewer_v7"), &it7, &v);
+    let itx: Option<TsMediaItem> = Some(ts_media_make(ts_lit("vx"), TsMediaKind::Image, ts_lit("image/png"), ts_lit("file:///zzz.png"), None, None, None, None));
+    h_viewer_case(ts_lit("viewer_outsider"), &itx, &v);
+    let empty: Vec<TsMediaItem> = Vec::new();
+    h_viewer_case(ts_lit("viewer_empty"), &none_item, &empty);
+}
+
+fn h_roomy_case(h: i64, c: i64) {
+    h_print(ts_cat3(ts_lit("media|roomy|"), ts_i64_s(h), ts_cat3(ts_lit("|"), h_b(ts_media_roomy(h)), ts_lit(""))));
+    h_print(ts_cat3(ts_lit("media|filmstrip|"), ts_i64_s(h), ts_cat3(ts_lit("|"), ts_i64_s(c), ts_cat3(ts_lit("|"), h_b(ts_media_filmstrip(h, c)), ts_lit("")))));
+}
+
+fn h_strip_case(w: i64, c: i64, i: i64) {
+    let s: TsStrip = ts_media_strip(w, c, i);
+    h_print(ts_cat3(ts_lit("media|strip|"), ts_i64_s(w), ts_cat3(ts_lit("|"), ts_i64_s(c), ts_cat3(ts_lit("|"), ts_i64_s(i), ts_cat3(ts_lit("|"), ts_i64_s(s.card), ts_cat3(ts_lit("|"), ts_i64_s(s.first), ts_cat3(ts_lit("|"), ts_i64_s(s.shown), ts_lit(""))))))));
+}
+
+fn h_pipw_case(w: i64) {
+    h_print(ts_cat3(ts_lit("media|pip_width|"), ts_i64_s(w), ts_cat3(ts_lit("|"), ts_i64_s(ts_media_pip_width(w)), ts_lit(""))));
+}
+
+fn h_pipvh_case(w: i64, h: i64, a: Option<u64>) {
+    let astr: Str = match a {
+        Some(bits) => { h_hex16(bits) },
+        None => { ts_lit("-") }
+    };
+    h_print(ts_cat3(ts_lit("media|pip_vh|"), ts_i64_s(w), ts_cat3(ts_lit("|"), ts_i64_s(h), ts_cat3(ts_lit("|"), astr, ts_cat3(ts_lit("|"), ts_i64_s(ts_media_pip_video_height(w, h, a)), ts_lit(""))))));
+}
+
+fn h_pipplace_case(w: i64, h: i64, pw: i64, vh: i64, mv: Option<TsPlace>) {
+    let p: TsPlace = ts_media_pip_place(w, h, pw, vh, &mv);
+    let mvstr: Str = match mv {
+        Some(pl) => { ts_cat3(ts_i64_s(pl.left), ts_lit(","), ts_i64_s(pl.top)) },
+        None => { ts_lit("-") }
+    };
+    h_print(ts_cat3(ts_lit("media|pip_place|"), ts_i64_s(w), ts_cat3(ts_lit("|"), ts_i64_s(h), ts_cat3(ts_lit("|"), ts_i64_s(pw), ts_cat3(ts_lit("|"), ts_i64_s(vh), ts_cat3(ts_lit("|"), mvstr, ts_cat3(ts_lit("|"), ts_i64_s(p.left), ts_cat3(ts_lit("|"), ts_i64_s(p.top), ts_lit("")))))))));
+}
+
+fn h_show_total_case(bw: i64, total: Str, gap: i64, shown: bool) {
+    h_print(ts_cat3(ts_lit("media|show_total|"), ts_i64_s(bw), ts_cat3(ts_lit("|"), h_esc(total), ts_cat3(ts_lit("|"), ts_i64_s(gap), ts_cat3(ts_lit("|"), h_b(shown), ts_cat3(ts_lit("|"), h_b(ts_media_show_total(bw, total, gap, shown)), ts_lit("")))))));
+}
+
+fn h_seek_case(w: i64, pos: f64, dur: f64) {
+    h_print(ts_cat3(ts_lit("media|seek|"), ts_i64_s(w), ts_cat3(ts_lit("|"), h_hex16(f64_to_bits(pos)), ts_cat3(ts_lit("|"), h_hex16(f64_to_bits(dur)), ts_cat3(ts_lit("|"), ts_i64_s(ts_media_seek_head(w, f64_to_bits(pos), f64_to_bits(dur))), ts_lit(""))))));
+}
+
+fn h_keys_case() {
+    let groups: Vec<TsKeysGroup> = ts_media_keys_groups();
+    let out: Str = ts_lit("media|keys|[");
+    let i: i64 = 0;
+    while i < len(groups) {
+        if i > 0 { out = str_cat(out, ts_lit(",")); };
+        out = str_cat(out, ts_lit("group["));
+        out = str_cat(out, h_esc(groups[i].name));
+        out = str_cat(out, ts_lit("|"));
+        out = str_cat(out, h_actions(&groups[i].keys));
+        out = str_cat(out, ts_lit("]"));
+        i = i + 1;
+    }
+    h_print(str_cat(out, ts_lit("]")));
+}
+
+fn h_shell_label_case(n: Str, st: &TsShellStatus) {
+    h_print(ts_cat3(ts_lit("shell|label|"), n, ts_cat3(ts_lit("|"), h_esc(ts_shell_status_label(st)), ts_lit(""))));
+}
+
+fn h_shell_text_case(s: Str) {
+    h_print(ts_cat3(ts_lit("shell|text|"), h_esc(s), ts_cat3(ts_lit("|"), h_esc(ts_shell_text(s)), ts_lit(""))));
+}
+
+fn h_repeat(byte: i64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        v.push(byte as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn h_shell_tail_case(n: Str, s: Str) {
+    let t: TsShellTail = ts_shell_tail(s);
+    let head: Str = ts_sub(t.text, 0, ts_min(8, ts_len(t.text)));
+    h_print(ts_cat3(ts_lit("shell|tail|"), n, ts_cat3(ts_lit("|"), ts_i64_s(ts_len(t.text)), ts_cat3(ts_lit("|"), h_b(t.omitted), ts_cat3(ts_lit("|"), h_esc(head), ts_lit(""))))));
+}
+
+fn h_shell_copy_canon(c: &Option<TsShellCopy>) -> Str {
+    return match c {
+        Some(k) => {
+            match k {
+                TsShellCopy::Command => { ts_lit("command") },
+                TsShellCopy::Output => { ts_lit("output") }
+            }
+        },
+        None => { ts_lit("-") }
+    };
+}
+
+fn h_shell_copy_case(copied: &Option<TsShellCopy>, kind: TsShellCopy) {
+    let a: TsAction = ts_shell_copy_action(copied, kind);
+    let kstr: Str = match kind {
+        TsShellCopy::Command => { ts_lit("command") },
+        TsShellCopy::Output => { ts_lit("output") }
+    };
+    h_print(ts_cat3(ts_lit("shell|copy|"), h_shell_copy_canon(copied), ts_cat3(ts_lit("|"), kstr, ts_cat3(ts_lit("|"), h_esc(a.title), ts_cat3(ts_lit("|"), h_esc(a.key_label), ts_lit(""))))));
+}
+
+fn h_shell_panel_case(n: Str, status: &TsShellStatus, output: &Option<Str>, omitted: bool, error: &Option<Str>, copied: &Option<TsShellCopy>, width: i64, mh: i64, off: i64) {
+    let theme: TtTheme = tt_default();
+    let p: TsPanel = ts_shell_panel(&theme, true, ts_lit("ls -la /some/dir"), status, output, omitted, error, copied, width, mh, off);
+    h_print(ts_cat3(ts_lit("shell|panel|"), n, ts_cat3(ts_lit("|"), h_panel(&p), ts_lit(""))));
+}
+
+fn h_shell() {
+    let out: Str = ts_lit("shell|consts|");
+    out = str_cat(out, ts_i64_s(ts_shell_page_bytes()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, ts_i64_s(ts_shell_poll_interval_ms()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_shell_title()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_shell_omitted()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_shell_loading()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_shell_no_output()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_shell_missing()));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(ts_shell_retrying()));
+    h_print(out);
+    h_shell_h_case(0);
+    h_shell_h_case(5);
+    h_shell_h_case(15);
+    h_shell_h_case(16);
+    h_shell_h_case(20);
+    h_shell_h_case(40);
+    h_shell_h_case(100);
+    h_shell_h_case(0 - 2);
+    let st1: TsShellStatus = TsShellStatus::Running;
+    h_shell_label_case(ts_lit("running"), &st1);
+    let st2: TsShellStatus = TsShellStatus::Timeout;
+    h_shell_label_case(ts_lit("timeout"), &st2);
+    let st3: TsShellStatus = TsShellStatus::Killed;
+    h_shell_label_case(ts_lit("killed"), &st3);
+    let st4: TsShellStatus = TsShellStatus::Exited(None);
+    h_shell_label_case(ts_lit("exited_none"), &st4);
+    let st5: TsShellStatus = TsShellStatus::Exited(Some(0));
+    h_shell_label_case(ts_lit("exited_0"), &st5);
+    let st6: TsShellStatus = TsShellStatus::Exited(Some(1));
+    h_shell_label_case(ts_lit("exited_1"), &st6);
+    let st7: TsShellStatus = TsShellStatus::Exited(Some(137));
+    h_shell_label_case(ts_lit("exited_137"), &st7);
+    let st8: TsShellStatus = TsShellStatus::Exited(Some(0 - 1));
+    h_shell_label_case(ts_lit("exited_neg"), &st8);
+    h_shell_text_case(ts_lit("plain"));
+    h_shell_text_case(ts_lit("a\r\nb"));
+    h_shell_text_case(ts_lit("a\rb"));
+    h_shell_text_case(ts_lit("a\r\r\nb"));
+    h_shell_text_case(ts_lit("\r\n"));
+    h_shell_text_case(ts_lit("\r"));
+    h_shell_text_case(ts_lit("a\nb"));
+    h_shell_text_case(ts_cat3(ts_cat3(h_e(), ts_lit("[31mred"), h_e()), ts_lit("[0m"), ts_lit("")));
+    h_shell_text_case(str_cat(h_e(), ts_lit("[1;2Hxy")));
+    h_shell_text_case(str_cat(h_e(), ts_lit("[31")));
+    h_shell_text_case(str_cat(h_e(), ts_lit("[31m")));
+    h_shell_text_case(ts_cat3(str_cat(h_e(), ts_lit("]8;;u")), h_bel(), ts_lit("link")));
+    h_shell_text_case(str_cat(h_e(), ts_lit("(Bx")));
+    h_shell_text_case(ts_cat3(ts_lit("a"), h_e(), ts_lit("b")));
+    h_shell_text_case(h_e());
+    h_shell_text_case(str_cat(h_e(), ts_lit("[?25lhi")));
+    h_shell_text_case(ts_cat3(ts_lit("x"), h_e(), ts_cat3(ts_lit("[38;5;9my"), ts_lit(""), ts_lit(""))));
+    h_shell_text_case(str_cat(h_e(), ts_lit("[mz")));
+    h_shell_text_case(ts_lit("\r\n\r\n"));
+    h_shell_text_case(ts_lit("end\r"));
+    h_shell_tail_case(ts_lit("empty"), ts_lit(""));
+    h_shell_tail_case(ts_lit("small"), ts_lit("abc"));
+    h_shell_tail_case(ts_lit("exact"), h_repeat(97, 65536));
+    h_shell_tail_case(ts_lit("plus1"), h_repeat(98, 65537));
+    h_shell_tail_case(ts_lit("over"), h_repeat(99, 70000));
+    let none_copy: Option<TsShellCopy> = None;
+    let cmd_copy: Option<TsShellCopy> = Some(TsShellCopy::Command);
+    let out_copy: Option<TsShellCopy> = Some(TsShellCopy::Output);
+    h_shell_copy_case(&none_copy, TsShellCopy::Command);
+    h_shell_copy_case(&none_copy, TsShellCopy::Output);
+    h_shell_copy_case(&cmd_copy, TsShellCopy::Command);
+    h_shell_copy_case(&cmd_copy, TsShellCopy::Output);
+    h_shell_copy_case(&out_copy, TsShellCopy::Output);
+    h_shell_copy_case(&out_copy, TsShellCopy::Command);
+    let none_out: Option<Str> = None;
+    let none_err: Option<Str> = None;
+    h_shell_panel_case(ts_lit("loading"), &st1, &none_out, false, &none_err, &none_copy, 48, 5, 0);
+    let o_empty: Option<Str> = Some(ts_lit(""));
+    h_shell_panel_case(ts_lit("empty_out"), &st1, &o_empty, false, &none_err, &none_copy, 48, 5, 0);
+    let o_ansi: Option<Str> = Some(ts_cat3(ts_cat3(h_e(), ts_lit("[32mfile1"), h_e()), ts_lit("[0m\r\nfile2\nfile3"), ts_lit("")));
+    h_shell_panel_case(ts_lit("ansi_out"), &st1, &o_ansi, false, &none_err, &none_copy, 48, 5, 0);
+    let o_lines: Option<Str> = Some(ts_lit("line1\nline2\nline3\nline4\nline5\nline6"));
+    h_shell_panel_case(ts_lit("exited"), &st6, &o_lines, false, &none_err, &none_copy, 48, 3, 1);
+    let o_part: Option<Str> = Some(ts_lit("partial output here"));
+    let e_read: Option<Str> = Some(ts_lit("read failed"));
+    h_shell_panel_case(ts_lit("omitted_err"), &st2, &o_part, true, &e_read, &out_copy, 40, 5, 0);
+    let o_killed: Option<Str> = Some(ts_lit("killed output"));
+    h_shell_panel_case(ts_lit("copied_cmd"), &st3, &o_killed, false, &none_err, &cmd_copy, 30, 2, 0);
+    let o_long: Option<Str> = Some(ts_lit("a very long output line that wraps around the panel width several times over"));
+    h_shell_panel_case(ts_lit("narrow"), &st1, &o_long, false, &none_err, &none_copy, 24, 4, 0);
+    let o_scroll: Option<Str> = Some(ts_lit("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8"));
+    h_shell_panel_case(ts_lit("scroll"), &st1, &o_scroll, false, &none_err, &none_copy, 48, 3, 3);
+    let o_crlf: Option<Str> = Some(ts_lit("\r\n"));
+    h_shell_panel_case(ts_lit("crlf_only"), &st1, &o_crlf, false, &none_err, &none_copy, 48, 5, 0);
+}
+
+fn h_shell_h_case(th: i64) {
+    h_print(ts_cat3(ts_lit("shell|height|"), ts_i64_s(th), ts_cat3(ts_lit("|"), ts_i64_s(ts_shell_height(th)), ts_lit(""))));
+}
+
+fn h_err_case(n: Str, d: &TsErrorDetails) {
+    let theme: TtTheme = tt_default();
+    h_print(ts_cat3(ts_lit("err|text|"), n, ts_cat3(ts_lit("|"), h_esc(ts_error_details_text(d)), ts_lit(""))));
+    h_print(ts_cat3(ts_lit("err|prompt|"), n, ts_cat3(ts_lit("|"), h_esc(ts_error_details_prompt(d)), ts_lit(""))));
+    h_err_panel_case(n, d, &theme, true, false, 80, 0);
+    h_err_panel_case(n, d, &theme, true, true, 80, 0);
+    h_err_panel_case(n, d, &theme, false, false, 80, 0);
+    h_err_panel_case(n, d, &theme, false, true, 40, 2);
+    h_err_panel_case(n, d, &theme, true, false, 20, 0);
+    h_err_panel_case(n, d, &theme, true, false, 200, 5);
+    h_err_panel_case(n, d, &theme, false, false, 10, 0);
+    h_err_panel_case(n, d, &theme, true, false, 80, 99);
+}
+
+fn h_err_panel_case(n: Str, d: &TsErrorDetails, theme: &TtTheme, nd: bool, copied: bool, w: i64, off: i64) {
+    let p: TsPanel = ts_error_panel(theme, true, nd, copied, w, off, d);
+    h_print(ts_cat3(ts_lit("err|panel|"), n, ts_cat3(ts_lit("|"), h_b(nd), ts_cat3(ts_lit("|"), h_b(copied), ts_cat3(ts_lit("|"), ts_i64_s(w), ts_cat3(ts_lit("|"), ts_i64_s(off), ts_cat3(ts_lit("|"), h_panel(&p), ts_lit(""))))))));
+}
+
+fn h_err() {
+    let d1: TsErrorDetails = TsErrorDetails {
+        title: ts_lit("Component crashed"),
+        source: Some(ts_lit("src/widget.ml")),
+        error: ts_lit("Null pointer\nat render"),
+        context: Some(ts_lit("while opening dialog")),
+        diagnostic_ref: Some(ts_lit("ref-123")),
+    };
+    h_err_case(ts_lit("full"), &d1);
+    let d2: TsErrorDetails = TsErrorDetails {
+        title: ts_lit("Oops"),
+        source: None,
+        error: ts_lit("boom"),
+        context: None,
+        diagnostic_ref: None,
+    };
+    h_err_case(ts_lit("bare"), &d2);
+    let d3: TsErrorDetails = TsErrorDetails {
+        title: ts_lit("T"),
+        source: None,
+        error: ts_lit("e"),
+        context: Some(ts_lit("ctx")),
+        diagnostic_ref: None,
+    };
+    h_err_case(ts_lit("ctx_only"), &d3);
+    let d4: TsErrorDetails = TsErrorDetails {
+        title: ts_lit("T2"),
+        source: Some(ts_lit("/very/long/path/to/the/source/file/that/exceeds/inner/width/component.ml")),
+        error: ts_lit("multi\nline\nerror\nwith\nmany\nlines\nto\nscroll\npast\nthe\nbox\nheight\nlimit\nof\ntwenty\nrows\nhere\nnow\nok"),
+        context: None,
+        diagnostic_ref: Some(ts_lit("r-9")),
+    };
+    h_err_case(ts_lit("ref_only"), &d4);
+    let d5: TsErrorDetails = TsErrorDetails {
+        title: ts_lit(""),
+        source: Some(ts_lit("")),
+        error: ts_lit(""),
+        context: Some(ts_lit("")),
+        diagnostic_ref: Some(ts_lit("")),
+    };
+    h_err_case(ts_lit("empty_err"), &d5);
+    h_print(ts_cat3(ts_lit("err|max_height|"), ts_i64_s(ts_error_max_height()), ts_lit("")));
+}
+
+fn h_json_canon(v: &JsonT) -> Str {
+    return match v {
+        JsonT::JNull => { ts_lit("null") },
+        JsonT::JBool(b) => { str_cat(ts_lit("bool:"), h_b(b)) },
+        JsonT::JNumber(n) => { str_cat(ts_lit("num:"), h_esc(n)) },
+        JsonT::JString(s) => { str_cat(ts_lit("str:"), h_esc(s)) },
+        JsonT::JArray(items) => {
+            let arr: Vec<JsonT> = items;
+            let out: Str = ts_lit("arr:[");
+            let i: i64 = 0;
+            while i < len(arr) {
+                if i > 0 { out = str_cat(out, ts_lit(",")); };
+                out = str_cat(out, h_json_canon(&arr[i]));
+                i = i + 1;
+            }
+            str_cat(out, ts_lit("]"))
+        },
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            let out_2: Str = ts_lit("obj:[");
+            let i_2: i64 = 0;
+            while i_2 < len(fs) {
+                if i_2 > 0 { out_2 = str_cat(out_2, ts_lit(",")); };
+                out_2 = str_cat(out_2, h_esc(fs[i_2].key));
+                out_2 = str_cat(out_2, ts_lit("="));
+                out_2 = str_cat(out_2, h_json_canon(&fs[i_2].value));
+                i_2 = i_2 + 1;
+            }
+            str_cat(out_2, ts_lit("]"))
+        }
+    };
+}
+
+fn h_store_canon(s: &TsGoUpsellStore) -> Str {
+    let seen: Str = match s.last_seen_at_bits {
+        Some(bits) => { h_hex16(bits) },
+        None => { ts_lit("-") }
+    };
+    let out: Str = ts_lit("store[seen=");
+    out = str_cat(out, seen);
+    out = str_cat(out, ts_lit(" ds="));
+    out = str_cat(out, h_b(s.dont_show));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_nan_bits() -> u64 { return 9221120237041090561; }
+fn h_inf_bits() -> u64 { return 9218868437227405312; }
+fn h_ninf_bits() -> u64 { return 18442240474082181120; }
+fn h_negzero_bits() -> u64 { return 9223372036854775808; }
+
+fn h_floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b;
+    let r: i64 = a - q * b;
+    if r < 0 { return q - 1; };
+    return q;
+}
+
+fn h_reset_case(ms: i64) {
+    let total_min: i64 = h_floor_div(ms, 60000);
+    let minute: i64 = total_min - h_floor_div(total_min, 60) * 60;
+    let total_hour: i64 = h_floor_div(total_min, 60);
+    let hour: i64 = total_hour - h_floor_div(total_hour, 24) * 24;
+    h_print(ts_cat3(ts_lit("go|reset|"), ts_i64_s(ms), ts_cat3(ts_lit("|"), h_esc(ts_format_reset_time(hour, minute)), ts_lit(""))));
+}
+
+fn h_go() {
+    h_go_consts();
+    h_go_should();
+    h_go_of_json_a();
+    h_go_of_json_b();
+    h_go_to_json();
+    h_go_limit();
+    h_go_code();
+}
+
+fn h_go_consts() {
+    let body: Vec<Str> = ts_go_upsell_body();
+    let actions: Vec<Str> = ts_go_upsell_actions();
+    h_print(ts_cat3(ts_lit("go|consts|"), h_esc(ts_go_url()), ts_cat3(ts_lit("|"), h_esc(ts_go_upsell_title()), ts_cat3(ts_lit("|"), h_vec_str(&body), ts_cat3(ts_lit("|"), h_vec_str(&actions), ts_lit(""))))));
+    h_reset_case(0);
+    h_reset_case(1000);
+    h_reset_case(59999);
+    h_reset_case(60000);
+    h_reset_case(3723000);
+    h_reset_case(43140000);
+    h_reset_case(43200000);
+    h_reset_case(46740000);
+    h_reset_case(46800000);
+    h_reset_case(86340000);
+    h_reset_case(86399000);
+    h_reset_case(86400000);
+    h_reset_case(91800000);
+    h_reset_case(360000000);
+    h_reset_case(0 - 60000);
+    h_reset_case(0 - 3600000);
+    h_reset_case(0 - 86400000);
+    h_reset_case(123456789000);
+    h_reset_case(2700000);
+    h_reset_case(70200000);
+    let r_none: Option<Str> = None;
+    h_body_reset_case(&r_none);
+    let r1: Option<Str> = Some(ts_lit("3:00 PM"));
+    h_body_reset_case(&r1);
+    let r2: Option<Str> = Some(ts_lit(""));
+    h_body_reset_case(&r2);
+    let r3: Option<Str> = Some(ts_lit("12:00 AM"));
+    h_body_reset_case(&r3);
+}
+
+fn h_body_reset_case(r: &Option<Str>) {
+    let body: Vec<Str> = ts_go_upsell_body_with_reset(r);
+    h_print(ts_cat3(ts_lit("go|body_reset|"), h_opt_str(r), ts_cat3(ts_lit("|"), h_vec_str(&body), ts_lit(""))));
+}
+
+fn h_store(seen: Option<u64>, ds: bool) -> TsGoUpsellStore {
+    return TsGoUpsellStore { last_seen_at_bits: seen, dont_show: ds };
+}
+
+fn h_should_case(now_bits: u64, store: &TsGoUpsellStore) {
+    h_print(ts_cat3(ts_lit("go|should|"), h_hex16(now_bits), ts_cat3(ts_lit("|"), h_store_canon(store), ts_cat3(ts_lit("|"), h_b(ts_go_upsell_should_show(now_bits, store)), ts_lit("")))));
+}
+
+fn h_should_store(store: &TsGoUpsellStore) {
+    h_should_case(f64_to_bits(0.0), store);
+    h_should_case(f64_to_bits(1000.0), store);
+    h_should_case(f64_to_bits(86400999.0), store);
+    h_should_case(f64_to_bits(86401000.0), store);
+    h_should_case(f64_to_bits(86401001.0), store);
+    h_should_case(f64_to_bits(500.0), store);
+    h_should_case(h_nan_bits(), store);
+    h_should_case(h_inf_bits(), store);
+    h_should_case(h_ninf_bits(), store);
+    h_should_case(f64_to_bits(1000000000000.0), store);
+}
+
+fn h_go_should() {
+    let s1: TsGoUpsellStore = h_store(None, false);
+    h_should_store(&s1);
+    let s2: TsGoUpsellStore = h_store(None, true);
+    h_should_store(&s2);
+    let s3: TsGoUpsellStore = h_store(Some(f64_to_bits(0.0)), false);
+    h_should_store(&s3);
+    let s4: TsGoUpsellStore = h_store(Some(f64_to_bits(0.0 - 5.0)), false);
+    h_should_store(&s4);
+    let s5: TsGoUpsellStore = h_store(Some(f64_to_bits(1000.0)), false);
+    h_should_store(&s5);
+    let s6: TsGoUpsellStore = h_store(Some(f64_to_bits(1000.0)), true);
+    h_should_store(&s6);
+    let s7: TsGoUpsellStore = h_store(Some(f64_to_bits(1000000000000.0)), false);
+    h_should_store(&s7);
+    let s8: TsGoUpsellStore = h_store(Some(h_nan_bits()), false);
+    h_should_store(&s8);
+    let s9: TsGoUpsellStore = h_store(Some(h_inf_bits()), false);
+    h_should_store(&s9);
+    let s10: TsGoUpsellStore = h_store(Some(h_ninf_bits()), false);
+    h_should_store(&s10);
+}
+
+fn h_jfield(k: Str, v: JsonT) -> JsonTField {
+    return JsonTField { key: k, value: v };
+}
+
+fn h_jobj1(k: Str, v: JsonT) -> JsonT {
+    let fs: Vec<JsonTField> = Vec::new();
+    fs.push(h_jfield(k, v));
+    return JsonT::JObject(fs);
+}
+
+fn h_jobj2(k1: Str, v1: JsonT, k2: Str, v2: JsonT) -> JsonT {
+    let fs: Vec<JsonTField> = Vec::new();
+    fs.push(h_jfield(k1, v1));
+    fs.push(h_jfield(k2, v2));
+    return JsonT::JObject(fs);
+}
+
+fn h_jnum(s: Str) -> JsonT { return JsonT::JNumber(s); }
+
+fn h_of_json_case(name: Str, j: &JsonT) {
+    let st: TsGoUpsellStore = ts_go_upsell_store_of_json(j);
+    h_print(ts_cat3(ts_lit("go|of_json|"), name, ts_cat3(ts_lit("|"), h_json_canon(j), ts_cat3(ts_lit("|"), h_store_canon(&st), ts_lit("")))));
+}
+
+fn h_go_of_json_a() {
+    let j1: JsonT = JsonT::JObject(Vec::new());
+    h_of_json_case(ts_lit("empty_obj"), &j1);
+    let j2: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("123")));
+    h_of_json_case(ts_lit("num"), &j2);
+    let j3: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("1.5")));
+    h_of_json_case(ts_lit("num_frac"), &j3);
+    let j4: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("1e3")));
+    h_of_json_case(ts_lit("num_exp"), &j4);
+    let j5: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("-42")));
+    h_of_json_case(ts_lit("num_neg"), &j5);
+    let j6: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit(" 12")));
+    h_of_json_case(ts_lit("num_space"), &j6);
+    let j7: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("12 ")));
+    h_of_json_case(ts_lit("num_trail"), &j7);
+    let j8: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("+12")));
+    h_of_json_case(ts_lit("num_plus"), &j8);
+    let j9: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("0x10")));
+    h_of_json_case(ts_lit("num_hex"), &j9);
+    let j10: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("0x1p4")));
+    h_of_json_case(ts_lit("num_hexf"), &j10);
+    let j11: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("1_000")));
+    h_of_json_case(ts_lit("num_under"), &j11);
+    let j12: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("nan")));
+    h_of_json_case(ts_lit("num_nan"), &j12);
+    let j13: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("inf")));
+    h_of_json_case(ts_lit("num_inf"), &j13);
+    let j14: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("-inf")));
+    h_of_json_case(ts_lit("num_ninf"), &j14);
+    let j15: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("1e999")));
+    h_of_json_case(ts_lit("num_big"), &j15);
+    let j16: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("")));
+    h_of_json_case(ts_lit("num_empty"), &j16);
+    let j17: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit(".")));
+    h_of_json_case(ts_lit("num_dot"), &j17);
+    let j18: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit(".5")));
+    h_of_json_case(ts_lit("num_dot5"), &j18);
+    let j19: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("5.")));
+    h_of_json_case(ts_lit("num_5dot"), &j19);
+    let j20: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("1e")));
+    h_of_json_case(ts_lit("num_1e"), &j20);
+    let j21: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("--1")));
+    h_of_json_case(ts_lit("num_dd"), &j21);
+    let j22: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("0b101")));
+    h_of_json_case(ts_lit("num_bin"), &j22);
+}
+
+fn h_go_of_json_b() {
+    let j23: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("NaN")));
+    h_of_json_case(ts_lit("num_NaN"), &j23);
+    let j24: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("Infinity")));
+    h_of_json_case(ts_lit("num_Infinity"), &j24);
+    let j25: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("1e-3")));
+    h_of_json_case(ts_lit("num_negexp"), &j25);
+    let j26: JsonT = h_jobj1(ts_lit("lastSeenAt"), h_jnum(ts_lit("9007199254740993")));
+    h_of_json_case(ts_lit("num_precise"), &j26);
+    let j27: JsonT = h_jobj1(ts_lit("lastSeenAt"), JsonT::JString(ts_lit("123")));
+    h_of_json_case(ts_lit("str_seen"), &j27);
+    let j28: JsonT = h_jobj1(ts_lit("lastSeenAt"), JsonT::JBool(true));
+    h_of_json_case(ts_lit("bool_seen"), &j28);
+    let j29: JsonT = h_jobj1(ts_lit("lastSeenAt"), JsonT::JNull);
+    h_of_json_case(ts_lit("null_seen"), &j29);
+    let j30: JsonT = h_jobj1(ts_lit("dontShow"), JsonT::JBool(true));
+    h_of_json_case(ts_lit("ds_true"), &j30);
+    let j31: JsonT = h_jobj1(ts_lit("dontShow"), JsonT::JBool(false));
+    h_of_json_case(ts_lit("ds_false"), &j31);
+    let j32: JsonT = h_jobj1(ts_lit("dontShow"), JsonT::JString(ts_lit("true")));
+    h_of_json_case(ts_lit("ds_str"), &j32);
+    let j33: JsonT = h_jobj1(ts_lit("dontShow"), h_jnum(ts_lit("1")));
+    h_of_json_case(ts_lit("ds_num"), &j33);
+    let j34: JsonT = h_jobj1(ts_lit("dontShow"), JsonT::JNull);
+    h_of_json_case(ts_lit("ds_null"), &j34);
+    let j35: JsonT = h_jobj2(ts_lit("lastSeenAt"), h_jnum(ts_lit("777")), ts_lit("dontShow"), JsonT::JBool(true));
+    h_of_json_case(ts_lit("both"), &j35);
+    let j36: JsonT = h_jobj2(ts_lit("lastSeenAt"), h_jnum(ts_lit("111")), ts_lit("lastSeenAt"), h_jnum(ts_lit("222")));
+    h_of_json_case(ts_lit("dup_seen"), &j36);
+    let j37: JsonT = h_jobj2(ts_lit("dontShow"), JsonT::JBool(true), ts_lit("dontShow"), JsonT::JBool(false));
+    h_of_json_case(ts_lit("dup_ds"), &j37);
+    let j38: JsonT = h_jobj2(ts_lit("other"), h_jnum(ts_lit("9")), ts_lit("lastSeenAt"), h_jnum(ts_lit("5")));
+    h_of_json_case(ts_lit("extra"), &j38);
+    let arr: Vec<JsonT> = Vec::new();
+    arr.push(h_jnum(ts_lit("1")));
+    let j39: JsonT = JsonT::JArray(arr);
+    h_of_json_case(ts_lit("arr"), &j39);
+    let j40: JsonT = JsonT::JString(ts_lit("x"));
+    h_of_json_case(ts_lit("str"), &j40);
+    let j41: JsonT = h_jnum(ts_lit("5"));
+    h_of_json_case(ts_lit("num_top"), &j41);
+    let j42: JsonT = JsonT::JNull;
+    h_of_json_case(ts_lit("null_top"), &j42);
+    let j43: JsonT = JsonT::JBool(true);
+    h_of_json_case(ts_lit("bool_top"), &j43);
+}
+
+fn h_to_json_case(store: &TsGoUpsellStore) {
+    let j: JsonT = ts_go_upsell_store_to_json(store);
+    h_print(ts_cat3(ts_lit("go|to_json|"), h_store_canon(store), ts_cat3(ts_lit("|"), h_json_canon(&j), ts_lit(""))));
+}
+
+fn h_go_to_json() {
+    let s: TsGoUpsellStore = h_store(None, false);
+    h_to_json_case(&s);
+    let s_2: TsGoUpsellStore = h_store(None, true);
+    h_to_json_case(&s_2);
+    let s_3: TsGoUpsellStore = h_store(Some(f64_to_bits(0.0)), false);
+    h_to_json_case(&s_3);
+    let s_4: TsGoUpsellStore = h_store(Some(f64_to_bits(0.5)), false);
+    h_to_json_case(&s_4);
+    let s_5: TsGoUpsellStore = h_store(Some(f64_to_bits(1.5)), true);
+    h_to_json_case(&s_5);
+    let s_6: TsGoUpsellStore = h_store(Some(f64_to_bits(2.5)), false);
+    h_to_json_case(&s_6);
+    let s_7: TsGoUpsellStore = h_store(Some(f64_to_bits(3.5)), false);
+    h_to_json_case(&s_7);
+    let s_8: TsGoUpsellStore = h_store(Some(f64_to_bits(0.0 - 0.5)), false);
+    h_to_json_case(&s_8);
+    let s_9: TsGoUpsellStore = h_store(Some(h_negzero_bits()), false);
+    h_to_json_case(&s_9);
+    let s_10: TsGoUpsellStore = h_store(Some(f64_to_bits(0.0 - 1.5)), true);
+    h_to_json_case(&s_10);
+    let s_11: TsGoUpsellStore = h_store(Some(f64_to_bits(1000000000.0 * 1000000000000.0)), false);
+    h_to_json_case(&s_11);
+    let s_12: TsGoUpsellStore = h_store(Some(h_nan_bits()), false);
+    h_to_json_case(&s_12);
+    let s_13: TsGoUpsellStore = h_store(Some(h_inf_bits()), true);
+    h_to_json_case(&s_13);
+    let s_14: TsGoUpsellStore = h_store(Some(h_ninf_bits()), false);
+    h_to_json_case(&s_14);
+    let s_15: TsGoUpsellStore = h_store(Some(f64_to_bits(123456789.4)), false);
+    h_to_json_case(&s_15);
+    let s_16: TsGoUpsellStore = h_store(Some(f64_to_bits(123456789.5)), false);
+    h_to_json_case(&s_16);
+    let s_17: TsGoUpsellStore = h_store(Some(f64_to_bits(0.4)), false);
+    h_to_json_case(&s_17);
+    let s_18: TsGoUpsellStore = h_store(Some(f64_to_bits(0.0 - 2.5)), false);
+    h_to_json_case(&s_18);
+}
+
+fn h_decision_canon(d: &TsLimitRestore) -> Str {
+    return match d {
+        TsLimitRestore::Skip => { ts_lit("skip") },
+        TsLimitRestore::RestoreOnly => { ts_lit("restore_only") },
+        TsLimitRestore::RestoreAndOffer => { ts_lit("restore_and_offer") }
+    };
+}
+
+fn h_go_limit() {
+    let errs: Vec<Str> = Vec::new();
+    errs.push(ts_lit("provider.free-limit"));
+    errs.push(ts_lit("provider.go-limit"));
+    errs.push(ts_lit("provider.go-access"));
+    errs.push(ts_lit("provider.other"));
+    errs.push(ts_lit(""));
+    errs.push(ts_lit("provider.free-limit "));
+    errs.push(ts_lit("PROVIDER.FREE-LIMIT"));
+    let now: f64 = 100000000.0;
+    let ei: i64 = 0;
+    while ei < len(errs) {
+        h_limit_err(errs[ei], now);
+        ei = ei + 1;
+    }
+}
+
+fn h_limit_err(err: Str, now: f64) {
+    let ie_i: i64 = 0;
+    while ie_i < 2 {
+        let mn_i: i64 = 0;
+        while mn_i < 2 {
+            let dlg_i: i64 = 0;
+            while dlg_i < 2 {
+                h_limit_combo(err, ie_i == 1, mn_i == 1, dlg_i == 1, now);
+                dlg_i = dlg_i + 1;
+            }
+            mn_i = mn_i + 1;
+        }
+        ie_i = ie_i + 1;
+    }
+}
+
+fn h_limit_combo(err: Str, ie: bool, mn: bool, dlg: bool, now: f64) {
+    let s: TsGoUpsellStore = h_store(None, false);
+    h_limit_case(err, ie, mn, dlg, now, ts_lit("fresh"), &s);
+    let s_2: TsGoUpsellStore = h_store(Some(f64_to_bits(now - 1000.0)), false);
+    h_limit_case(err, ie, mn, dlg, now, ts_lit("recent"), &s_2);
+    let s_3: TsGoUpsellStore = h_store(Some(f64_to_bits(now - 86400000.0)), false);
+    h_limit_case(err, ie, mn, dlg, now, ts_lit("old"), &s_3);
+    let s_4: TsGoUpsellStore = h_store(None, true);
+    h_limit_case(err, ie, mn, dlg, now, ts_lit("ds"), &s_4);
+}
+
+fn h_limit_case(err: Str, ie: bool, mn: bool, dlg: bool, now: f64, sn: Str, store: &TsGoUpsellStore) {
+    let d: TsLimitRestore = ts_limit_restore_decision(err, ie, mn, dlg, f64_to_bits(now), store);
+    h_print(ts_cat3(ts_lit("go|limit|"), h_esc(err), ts_cat3(ts_lit("|"), h_b(ie), ts_cat3(ts_lit("|"), h_b(mn), ts_cat3(ts_lit("|"), h_b(dlg), ts_cat3(ts_lit("|"), sn, ts_cat3(ts_lit("|"), h_decision_canon(&d), ts_lit(""))))))));
+}
+
+fn h_attempt_canon(a: &TsGoUpsellAttempt) -> Str {
+    let out: Str = ts_lit("attempt[");
+    out = str_cat(out, h_esc(a.url));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&a.instructions));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_go_code() {
+    let a1: TsGoUpsellAttempt = TsGoUpsellAttempt { url: ts_go_url(), instructions: Some(ts_lit("Enter ABCD-1234")) };
+    h_print(ts_cat3(ts_lit("go|attempt|"), h_attempt_canon(&a1), ts_lit("")));
+    let a2: TsGoUpsellAttempt = TsGoUpsellAttempt { url: ts_lit("https://x"), instructions: None };
+    h_print(ts_cat3(ts_lit("go|attempt|"), h_attempt_canon(&a2), ts_lit("")));
+    let cases: Vec<Str> = Vec::new();
+    cases.push(ts_lit("ABCD-1234"));
+    cases.push(ts_lit("ABC-1234"));
+    cases.push(ts_lit("ABCD-123"));
+    cases.push(ts_lit("ABCD-12345"));
+    cases.push(ts_lit("ABCD-123456"));
+    cases.push(ts_lit("ABCDE-1234"));
+    cases.push(ts_lit("ABCD-EFGH"));
+    cases.push(ts_lit("abcd-1234"));
+    cases.push(ts_lit("AB12-CD34"));
+    cases.push(ts_lit("Use code XY99-AB12 now"));
+    cases.push(ts_lit("A1B2-C3D4E5"));
+    cases.push(ts_lit("ABCD-1234E"));
+    cases.push(ts_lit("ABCD-12345E"));
+    cases.push(ts_lit(" ABCD-1234 "));
+    cases.push(ts_lit("ABCD--1234"));
+    cases.push(ts_lit("ABCD-1234-5678"));
+    cases.push(ts_lit("1234-5678"));
+    cases.push(ts_lit("ZZZZ-99999"));
+    cases.push(ts_lit("ZZZZ-999999"));
+    cases.push(ts_lit(""));
+    cases.push(ts_lit("-"));
+    cases.push(ts_lit("ABCD-"));
+    cases.push(ts_lit("-1234"));
+    cases.push(ts_lit("AB CD-1234"));
+    cases.push(ts_lit("ABCDE-FGHIJ"));
+    cases.push(ts_lit("ABCDE-FGHIJK"));
+    cases.push(ts_lit("xABCD-1234y"));
+    cases.push(ts_lit("ABCD-1234\nEFGH-5678"));
+    cases.push(ts_lit("AAAA-BBBB CCCC-DDDD"));
+    cases.push(ts_lit("no code here"));
+    cases.push(ts_lit("A1-2345"));
+    cases.push(ts_lit("ABCD -1234"));
+    cases.push(ts_lit("ABCD- 1234"));
+    cases.push(ts_lit("12345-6789"));
+    cases.push(ts_lit("123456-7890"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        h_print(ts_cat3(ts_lit("go|has_code|"), h_esc(cases[i]), ts_cat3(ts_lit("|"), h_b(ts_go_upsell_has_code(cases[i])), ts_lit(""))));
+        i = i + 1;
+    }
+}
+
+fn h_misc_screens() {
+    h_wfc();
+    h_btw_goal();
+    h_execute();
+    h_export();
+}
+
+fn h_wfc_change_canon(c: &TsWorkspaceFileChange) -> Str {
+    let out: Str = ts_lit("change[");
+    out = str_cat(out, h_esc(c.file));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(c.status));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, ts_i64_s(c.additions));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, ts_i64_s(c.deletions));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_wfc() {
+    h_print(ts_cat3(ts_lit("wfc|consts|"), h_esc(ts_workspace_file_changes_title()), ts_cat3(ts_lit("|"), h_esc(ts_workspace_file_changes_message()), ts_lit(""))));
+    h_wfc_label(ts_lit("added"));
+    h_wfc_label(ts_lit("deleted"));
+    h_wfc_label(ts_lit("modified"));
+    h_wfc_label(ts_lit("Added"));
+    h_wfc_label(ts_lit("DELETED"));
+    h_wfc_label(ts_lit(""));
+    h_wfc_label(ts_lit("renamed"));
+    h_wfc_label(ts_lit("a"));
+    let c1: TsWorkspaceFileChange = TsWorkspaceFileChange { file: ts_lit("src/a.ml"), status: ts_lit("added"), additions: 10, deletions: 0 };
+    h_print(ts_cat3(ts_lit("wfc|change|"), h_wfc_change_canon(&c1), ts_lit("")));
+    let c2: TsWorkspaceFileChange = TsWorkspaceFileChange { file: ts_lit("b.txt"), status: ts_lit("deleted"), additions: 0, deletions: 3 };
+    h_print(ts_cat3(ts_lit("wfc|change|"), h_wfc_change_canon(&c2), ts_lit("")));
+    let c3: TsWorkspaceFileChange = TsWorkspaceFileChange { file: ts_lit(""), status: ts_lit("modified"), additions: 0 - 1, deletions: 999999 };
+    h_print(ts_cat3(ts_lit("wfc|change|"), h_wfc_change_canon(&c3), ts_lit("")));
+}
+
+fn h_wfc_label(s: Str) {
+    h_print(ts_cat3(ts_lit("wfc|label|"), h_esc(s), ts_cat3(ts_lit("|"), h_esc(ts_workspace_change_status_label(s)), ts_lit(""))));
+}
+
+fn h_goal_status_canon(s: &TsGoalStatus) -> Str {
+    return match s {
+        TsGoalStatus::Active => { ts_lit("active") },
+        TsGoalStatus::Paused => { ts_lit("paused") },
+        TsGoalStatus::Complete => { ts_lit("complete") }
+    };
+}
+
+fn h_btw_goal() {
+    h_print(ts_cat3(ts_lit("btw|title|"), h_esc(ts_btw_title()), ts_lit("")));
+    h_btw_h(0);
+    h_btw_h(10);
+    h_btw_h(13);
+    h_btw_h(14);
+    h_btw_h(20);
+    h_btw_h(40);
+    h_btw_h(100);
+    h_btw_h(0 - 5);
+    h_btw_h(33);
+    h_print(ts_cat3(ts_lit("goal|title|"), h_esc(ts_goal_title()), ts_lit("")));
+    let st: TsGoalStatus = TsGoalStatus::Active;
+    h_goal_labels(&st);
+    let st_2: TsGoalStatus = TsGoalStatus::Paused;
+    h_goal_labels(&st_2);
+    let st_3: TsGoalStatus = TsGoalStatus::Complete;
+    h_goal_labels(&st_3);
+    h_goal_h(0);
+    h_goal_h(10);
+    h_goal_h(17);
+    h_goal_h(18);
+    h_goal_h(20);
+    h_goal_h(30);
+    h_goal_h(40);
+    h_goal_h(50);
+    h_goal_h(100);
+    h_goal_h(0 - 4);
+    h_goal_h(24);
+    h_goal_h(25);
+    h_goal_h(33);
+    h_goal_h(41);
+    let g1: TsGoalView = TsGoalView { objective: ts_lit("ship it"), status: TsGoalStatus::Active, reason: None };
+    h_print(ts_cat3(ts_lit("goal|view|"), h_goal_canon(&g1), ts_lit("")));
+    let g2: TsGoalView = TsGoalView { objective: ts_lit(""), status: TsGoalStatus::Paused, reason: Some(ts_lit("waiting")) };
+    h_print(ts_cat3(ts_lit("goal|view|"), h_goal_canon(&g2), ts_lit("")));
+    let g3: TsGoalView = TsGoalView { objective: ts_lit("done thing"), status: TsGoalStatus::Complete, reason: Some(ts_lit("")) };
+    h_print(ts_cat3(ts_lit("goal|view|"), h_goal_canon(&g3), ts_lit("")));
+}
+
+fn h_btw_h(th: i64) {
+    h_print(ts_cat3(ts_lit("btw|max_height|"), ts_i64_s(th), ts_cat3(ts_lit("|"), ts_i64_s(ts_btw_max_height(th)), ts_lit(""))));
+}
+
+fn h_goal_labels(st: &TsGoalStatus) {
+    let acts: Vec<TsAction> = ts_goal_actions(st);
+    h_print(ts_cat3(ts_lit("goal|labels|"), h_goal_status_canon(st), ts_cat3(ts_lit("|"), h_esc(ts_goal_footer_label(st)), ts_cat3(ts_lit("|"), h_esc(ts_goal_status_label(st)), ts_cat3(ts_lit("|"), h_actions(&acts), ts_lit(""))))));
+}
+
+fn h_goal_h(th: i64) {
+    h_print(ts_cat3(ts_lit("goal|max_height|"), ts_i64_s(th), ts_cat3(ts_lit("|"), ts_i64_s(ts_goal_max_height(th)), ts_lit(""))));
+}
+
+fn h_goal_canon(g: &TsGoalView) -> Str {
+    let out: Str = ts_lit("goal[");
+    out = str_cat(out, h_esc(g.objective));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_goal_status_canon(&g.status));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&g.reason));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_exec_copy_canon(c: &Option<TsExecuteCopy>) -> Str {
+    return match c {
+        Some(k) => {
+            match k {
+                TsExecuteCopy::Code => { ts_lit("code") },
+                TsExecuteCopy::Output => { ts_lit("output") }
+            }
+        },
+        None => { ts_lit("-") }
+    };
+}
+
+fn h_execute() {
+    h_print(ts_cat3(ts_lit("exec|title|"), h_esc(ts_execute_title()), ts_lit("")));
+    h_exec_h(0);
+    h_exec_h(10);
+    h_exec_h(13);
+    h_exec_h(20);
+    h_exec_h(40);
+    h_exec_h(100);
+    h_exec_h(0 - 2);
+    h_exec_h(30);
+    let none_c: Option<TsExecuteCopy> = None;
+    let code_c: Option<TsExecuteCopy> = Some(TsExecuteCopy::Code);
+    let out_c: Option<TsExecuteCopy> = Some(TsExecuteCopy::Output);
+    h_exec_copy_case(&none_c, TsExecuteCopy::Code);
+    h_exec_copy_case(&none_c, TsExecuteCopy::Output);
+    h_exec_copy_case(&code_c, TsExecuteCopy::Code);
+    h_exec_copy_case(&code_c, TsExecuteCopy::Output);
+    h_exec_copy_case(&out_c, TsExecuteCopy::Output);
+    h_exec_copy_case(&out_c, TsExecuteCopy::Code);
+    let v1: TsExecuteView = TsExecuteView { code: Some(ts_lit("print(1)")), output: Some(ts_lit("1")), status: ts_lit("done"), failed: false, completed: true };
+    h_print(ts_cat3(ts_lit("exec|view|"), h_exec_canon(&v1), ts_lit("")));
+    let v2: TsExecuteView = TsExecuteView { code: None, output: None, status: ts_lit(""), failed: true, completed: false };
+    h_print(ts_cat3(ts_lit("exec|view|"), h_exec_canon(&v2), ts_lit("")));
+    let v3: TsExecuteView = TsExecuteView { code: Some(ts_lit("")), output: Some(ts_lit("err\nline")), status: ts_lit("running"), failed: false, completed: false };
+    h_print(ts_cat3(ts_lit("exec|view|"), h_exec_canon(&v3), ts_lit("")));
+}
+
+fn h_exec_h(th: i64) {
+    h_print(ts_cat3(ts_lit("exec|max_height|"), ts_i64_s(th), ts_cat3(ts_lit("|"), ts_i64_s(ts_execute_max_height(th)), ts_lit(""))));
+}
+
+fn h_exec_copy_case(copied: &Option<TsExecuteCopy>, kind: TsExecuteCopy) {
+    let a: TsAction = ts_execute_copy_action(copied, kind);
+    let kopt: Option<TsExecuteCopy> = Some(kind);
+    h_print(ts_cat3(ts_lit("exec|copy|"), h_exec_copy_canon(copied), ts_cat3(ts_lit("|"), h_exec_copy_canon(&kopt), ts_cat3(ts_lit("|"), h_esc(a.title), ts_cat3(ts_lit("|"), h_esc(a.key_label), ts_lit(""))))));
+}
+
+fn h_exec_canon(v: &TsExecuteView) -> Str {
+    let out: Str = ts_lit("exec[");
+    out = str_cat(out, h_opt_str(&v.code));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&v.output));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(v.status));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_b(v.failed));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_b(v.completed));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_export() {
+    h_print(ts_cat3(ts_lit("export|titles|"), h_esc(ts_export_title()), ts_cat3(ts_lit("|"), h_esc(ts_export_result_title()), ts_lit(""))));
+    let o1: TsExportOptions = TsExportOptions { format: TsExportFormat::Markdown, location: TsExportLocation::Project, thinking: true, tools: false, sanitize: true, active: ts_lit("markdown") };
+    h_print(ts_cat3(ts_lit("export|options|"), h_export_canon(&o1), ts_lit("")));
+    let o2: TsExportOptions = TsExportOptions { format: TsExportFormat::Json, location: TsExportLocation::Temp, thinking: false, tools: true, sanitize: false, active: ts_lit("export") };
+    h_print(ts_cat3(ts_lit("export|options|"), h_export_canon(&o2), ts_lit("")));
+    let o3: TsExportOptions = TsExportOptions { format: TsExportFormat::Json, location: TsExportLocation::Project, thinking: false, tools: false, sanitize: false, active: ts_lit("") };
+    h_print(ts_cat3(ts_lit("export|options|"), h_export_canon(&o3), ts_lit("")));
+    let o4: TsExportOptions = TsExportOptions { format: TsExportFormat::Markdown, location: TsExportLocation::Temp, thinking: true, tools: true, sanitize: true, active: ts_lit("copy") };
+    h_print(ts_cat3(ts_lit("export|options|"), h_export_canon(&o4), ts_lit("")));
+}
+
+fn h_export_canon(o: &TsExportOptions) -> Str {
+    let fmt: Str = match o.format {
+        TsExportFormat::Markdown => { ts_lit("markdown") },
+        TsExportFormat::Json => { ts_lit("json") }
+    };
+    let loc: Str = match o.location {
+        TsExportLocation::Project => { ts_lit("project") },
+        TsExportLocation::Temp => { ts_lit("temp") }
+    };
+    let out: Str = ts_lit("export[");
+    out = str_cat(out, fmt);
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, loc);
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_b(o.thinking));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_b(o.tools));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_b(o.sanitize));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(o.active));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_variant_canon(v: &TsToastVariant) -> Str {
+    return match v {
+        TsToastVariant::Info => { ts_lit("info") },
+        TsToastVariant::Success => { ts_lit("success") },
+        TsToastVariant::Warning => { ts_lit("warning") },
+        TsToastVariant::Error => { ts_lit("error") }
+    };
+}
+
+fn h_toast_canon(t: &TsToast) -> Str {
+    let out: Str = ts_lit("toast[t=");
+    out = str_cat(out, h_opt_str(&t.title));
+    out = str_cat(out, ts_lit(" m="));
+    out = str_cat(out, h_esc(t.message));
+    out = str_cat(out, ts_lit(" v="));
+    out = str_cat(out, h_variant_canon(&t.variant));
+    out = str_cat(out, ts_lit(" d="));
+    out = str_cat(out, ts_i64_s(t.duration_ms));
+    out = str_cat(out, ts_lit(" a="));
+    out = str_cat(out, h_opt_str(&t.action_label));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_queue_canon(q: &TsToastQueue) -> Str {
+    let cur: Str = match q.current {
+        Some(t) => { let tt: TsToast = t; h_toast_canon(&tt) },
+        None => { ts_lit("-") }
+    };
+    let out: Str = ts_lit("queue[cur=");
+    out = str_cat(out, cur);
+    out = str_cat(out, ts_lit(" q=["));
+    let i: i64 = 0;
+    while i < len(q.queue) {
+        if i > 0 { out = str_cat(out, ts_lit(",")); };
+        out = str_cat(out, h_toast_canon(&q.queue[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, ts_lit("] p="));
+    out = str_cat(out, h_b(q.paused));
+    out = str_cat(out, ts_lit(" rem="));
+    out = str_cat(out, ts_i64_s(q.remaining_ms));
+    out = str_cat(out, ts_lit(" st="));
+    out = str_cat(out, h_hex16(q.started_at_ms_bits));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_t_hello() -> TsToast { return ts_toast_make(None, 5000, None, TsToastVariant::Info, ts_lit("hello")); }
+fn h_t_done() -> TsToast { return ts_toast_make(None, 5000, None, TsToastVariant::Success, ts_lit("done")); }
+fn h_t_done9() -> TsToast { return ts_toast_make(None, 9000, None, TsToastVariant::Success, ts_lit("done")); }
+fn h_t_hi() -> TsToast { return ts_toast_make(Some(ts_lit("Hi")), 5000, Some(ts_lit("Open")), TsToastVariant::Warning, ts_lit("careful now")); }
+fn h_t_hi7() -> TsToast { return ts_toast_make(Some(ts_lit("Hi")), 7000, Some(ts_lit("Open")), TsToastVariant::Warning, ts_lit("careful now")); }
+fn h_t_hi8() -> TsToast { return ts_toast_make(Some(ts_lit("Hi")), 8000, Some(ts_lit("Open")), TsToastVariant::Warning, ts_lit("careful now")); }
+fn h_t_t2() -> TsToast { return ts_toast_make(None, 3000, None, TsToastVariant::Info, ts_lit("second")); }
+fn h_t_t2dup() -> TsToast { return ts_toast_make(None, 8000, None, TsToastVariant::Info, ts_lit("second")); }
+fn h_t_t3() -> TsToast { return ts_toast_make(None, 2000, None, TsToastVariant::Error, ts_lit("third")); }
+
+fn h_mk_state(current: Option<TsToast>, queue: Vec<TsToast>, paused: bool, rem: i64, started_bits: u64) -> TsToastQueue {
+    return TsToastQueue { current: current, queue: queue, paused: paused, remaining_ms: rem, started_at_ms_bits: started_bits };
+}
+
+fn h_st_of(t: &TsToast) -> TsToastQueue {
+    return h_mk_state(Some(ts_toast_clone(t)), Vec::new(), false, t.duration_ms, f64_to_bits(0.0));
+}
+
+fn h_toast() {
+    h_toast_make_seq();
+    h_toast_seq_b();
+    h_toast_seq_cd();
+    h_toast_edges();
+    h_toast_colors();
+    h_toast_overlays_a();
+    h_toast_overlays_b();
+    h_toast_overlay_toast();
+}
+
+fn h_toast_make_seq() {
+    let t: TsToast = h_t_hello();
+    h_print(ts_cat3(ts_lit("toast|make|"), h_toast_canon(&t), ts_lit("")));
+    let t_2: TsToast = h_t_hi();
+    h_print(ts_cat3(ts_lit("toast|make|"), h_toast_canon(&t_2), ts_lit("")));
+    let t_3: TsToast = ts_toast_error(ts_lit("boom"));
+    h_print(ts_cat3(ts_lit("toast|make|"), h_toast_canon(&t_3), ts_lit("")));
+    let t_4: TsToast = ts_toast_make(Some(ts_lit("")), 0, Some(ts_lit("")), TsToastVariant::Info, ts_lit(""));
+    h_print(ts_cat3(ts_lit("toast|make|"), h_toast_canon(&t_4), ts_lit("")));
+    let qa: TsToastQueue = ts_toast_empty();
+    h_print(ts_cat3(ts_lit("toast|empty|"), h_queue_canon(&qa), ts_lit("")));
+    let t_5: TsToast = h_t_hello();
+    qa = ts_toast_show(f64_to_bits(1000.0), &qa, &t_5);
+    h_print(ts_cat3(ts_lit("toast|seqA|show|"), h_hex16(f64_to_bits(1000.0)), ts_cat3(ts_lit("|"), h_toast_canon(&t_5), ts_cat3(ts_lit("|"), h_queue_canon(&qa), ts_lit("")))));
+    let t_6: TsToast = h_t_done();
+    qa = ts_toast_show(f64_to_bits(2000.0), &qa, &t_6);
+    h_print(ts_cat3(ts_lit("toast|seqA|show|"), h_hex16(f64_to_bits(2000.0)), ts_cat3(ts_lit("|"), h_toast_canon(&t_6), ts_cat3(ts_lit("|"), h_queue_canon(&qa), ts_lit("")))));
+    let t_7: TsToast = h_t_done9();
+    qa = ts_toast_show(f64_to_bits(3000.0), &qa, &t_7);
+    h_print(ts_cat3(ts_lit("toast|seqA|show|"), h_hex16(f64_to_bits(3000.0)), ts_cat3(ts_lit("|"), h_toast_canon(&t_7), ts_cat3(ts_lit("|"), h_queue_canon(&qa), ts_lit("")))));
+    let t_8: TsToast = ts_toast_error(ts_lit("boom"));
+    qa = ts_toast_show(f64_to_bits(4000.0), &qa, &t_8);
+    h_print(ts_cat3(ts_lit("toast|seqA|show|"), h_hex16(f64_to_bits(4000.0)), ts_cat3(ts_lit("|"), h_toast_canon(&t_8), ts_cat3(ts_lit("|"), h_queue_canon(&qa), ts_lit("")))));
+    h_print(ts_cat3(ts_lit("toast|seqA|expired|8999|"), h_b(ts_toast_expired(f64_to_bits(8999.0), &qa)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("toast|seqA|expired|9000|"), h_b(ts_toast_expired(f64_to_bits(9000.0), &qa)), ts_lit("")));
+    qa = ts_toast_dismiss(f64_to_bits(10000.0), &qa);
+    h_print(ts_cat3(ts_lit("toast|seqA|dismiss|"), h_queue_canon(&qa), ts_lit("")));
+    qa = ts_toast_dismiss(f64_to_bits(11000.0), &qa);
+    h_print(ts_cat3(ts_lit("toast|seqA|dismiss2|"), h_queue_canon(&qa), ts_lit("")));
+}
+
+fn h_toast_seq_b() {
+    let qb: TsToastQueue = ts_toast_empty();
+    let t: TsToast = h_t_hi();
+    qb = ts_toast_show(f64_to_bits(0.0), &qb, &t);
+    h_print(ts_cat3(ts_lit("toast|seqB|show_hi|"), h_queue_canon(&qb), ts_lit("")));
+    qb = ts_toast_pause(f64_to_bits(1000.0), &qb);
+    h_print(ts_cat3(ts_lit("toast|seqB|pause|"), h_queue_canon(&qb), ts_lit("")));
+    let t_2: TsToast = h_t_t2();
+    qb = ts_toast_show(f64_to_bits(1500.0), &qb, &t_2);
+    h_print(ts_cat3(ts_lit("toast|seqB|show_t2|"), h_queue_canon(&qb), ts_lit("")));
+    let t_3: TsToast = h_t_t3();
+    qb = ts_toast_show(f64_to_bits(1600.0), &qb, &t_3);
+    h_print(ts_cat3(ts_lit("toast|seqB|show_t3|"), h_queue_canon(&qb), ts_lit("")));
+    let t_4: TsToast = h_t_t2dup();
+    qb = ts_toast_show(f64_to_bits(1700.0), &qb, &t_4);
+    h_print(ts_cat3(ts_lit("toast|seqB|show_t2dup|"), h_queue_canon(&qb), ts_lit("")));
+    let t_5: TsToast = h_t_hi7();
+    qb = ts_toast_show(f64_to_bits(1800.0), &qb, &t_5);
+    h_print(ts_cat3(ts_lit("toast|seqB|show_hi7|"), h_queue_canon(&qb), ts_lit("")));
+    h_print(ts_cat3(ts_lit("toast|seqB|pending|"), ts_i64_s(ts_toast_pending(&qb)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("toast|seqB|expired_paused|"), h_b(ts_toast_expired(f64_to_bits(99999.0), &qb)), ts_lit("")));
+    qb = ts_toast_resume(f64_to_bits(5000.0), &qb);
+    h_print(ts_cat3(ts_lit("toast|seqB|resume|"), h_queue_canon(&qb), ts_lit("")));
+    h_print(ts_cat3(ts_lit("toast|seqB|expired|11999|"), h_b(ts_toast_expired(f64_to_bits(11999.0), &qb)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("toast|seqB|expired|12000|"), h_b(ts_toast_expired(f64_to_bits(12000.0), &qb)), ts_lit("")));
+    let act: TsToastActivate = ts_toast_activate(f64_to_bits(12000.0), &qb);
+    qb = act.state;
+    h_print(ts_cat3(ts_lit("toast|seqB|activate|"), h_opt_str(&act.action), ts_cat3(ts_lit("|"), h_queue_canon(&qb), ts_lit(""))));
+    qb = ts_toast_dismiss(f64_to_bits(13000.0), &qb);
+    h_print(ts_cat3(ts_lit("toast|seqB|dismiss|"), h_queue_canon(&qb), ts_lit("")));
+    let act_2: TsToastActivate = ts_toast_activate(f64_to_bits(14000.0), &qb);
+    qb = act_2.state;
+    h_print(ts_cat3(ts_lit("toast|seqB|activate2|"), h_opt_str(&act_2.action), ts_cat3(ts_lit("|"), h_queue_canon(&qb), ts_lit(""))));
+}
+
+fn h_toast_seq_cd() {
+    let q1: Vec<TsToast> = Vec::new();
+    q1.push(h_t_t2());
+    let qc0: TsToastQueue = h_mk_state(None, q1, false, 0, f64_to_bits(0.0));
+    let t: TsToast = h_t_hello();
+    let qc1: TsToastQueue = ts_toast_show(f64_to_bits(100.0), &qc0, &t);
+    h_print(ts_cat3(ts_lit("toast|seqC|show1|"), h_queue_canon(&qc1), ts_lit("")));
+    let t_2: TsToast = h_t_t3();
+    let qc2: TsToastQueue = ts_toast_show(f64_to_bits(200.0), &qc1, &t_2);
+    h_print(ts_cat3(ts_lit("toast|seqC|show2|"), h_queue_canon(&qc2), ts_lit("")));
+    let q2: Vec<TsToast> = Vec::new();
+    q2.push(h_t_hi());
+    q2.push(h_t_t2());
+    let hi: TsToast = h_t_hi();
+    let qd0: TsToastQueue = h_mk_state(Some(hi), q2, true, 1234, f64_to_bits(50.0));
+    let t_3: TsToast = h_t_hi8();
+    let qd1: TsToastQueue = ts_toast_show(f64_to_bits(999.0), &qd0, &t_3);
+    h_print(ts_cat3(ts_lit("toast|seqD|coalesce|"), h_queue_canon(&qd1), ts_lit("")));
+}
+
+fn h_toast_edges() {
+    let empty: TsToastQueue = ts_toast_empty();
+    let r: TsToastQueue = ts_toast_pause(f64_to_bits(100.0), &empty);
+    h_print(ts_cat3(ts_lit("toast|pause_none|"), h_queue_canon(&r), ts_lit("")));
+    let st: TsToastQueue = h_mk_state(Some(h_t_hello()), Vec::new(), true, 4000, f64_to_bits(1000.0));
+    let r_2: TsToastQueue = ts_toast_pause(f64_to_bits(2000.0), &st);
+    h_print(ts_cat3(ts_lit("toast|pause_paused|"), h_queue_canon(&r_2), ts_lit("")));
+    let st_2: TsToastQueue = h_mk_state(Some(h_t_hello()), Vec::new(), false, 1000, f64_to_bits(0.0));
+    let r_3: TsToastQueue = ts_toast_pause(f64_to_bits(5000.0), &st_2);
+    h_print(ts_cat3(ts_lit("toast|pause_over|"), h_queue_canon(&r_3), ts_lit("")));
+    let st_3: TsToastQueue = h_mk_state(Some(h_t_hello()), Vec::new(), false, 3000, f64_to_bits(5000.0));
+    let r_4: TsToastQueue = ts_toast_pause(f64_to_bits(4000.0), &st_3);
+    h_print(ts_cat3(ts_lit("toast|pause_neg|"), h_queue_canon(&r_4), ts_lit("")));
+    let st_4: TsToastQueue = h_mk_state(Some(h_t_hello()), Vec::new(), false, 5000, f64_to_bits(1000.0));
+    let r_5: TsToastQueue = ts_toast_pause(f64_to_bits(2500.9), &st_4);
+    h_print(ts_cat3(ts_lit("toast|pause_frac|"), h_queue_canon(&r_5), ts_lit("")));
+    let st_5: TsToastQueue = h_mk_state(Some(h_t_hello()), Vec::new(), false, 5000, f64_to_bits(1000.0));
+    let r_6: TsToastQueue = ts_toast_pause(f64_to_bits(999.5), &st_5);
+    h_print(ts_cat3(ts_lit("toast|pause_negfrac|"), h_queue_canon(&r_6), ts_lit("")));
+    let st_6: TsToastQueue = h_mk_state(Some(h_t_hello()), Vec::new(), false, 4000, f64_to_bits(1000.0));
+    let r_7: TsToastQueue = ts_toast_resume(f64_to_bits(2000.0), &st_6);
+    h_print(ts_cat3(ts_lit("toast|resume_unpaused|"), h_queue_canon(&r_7), ts_lit("")));
+    let r_8: TsToastQueue = ts_toast_resume(f64_to_bits(100.0), &empty);
+    h_print(ts_cat3(ts_lit("toast|resume_none|"), h_queue_canon(&r_8), ts_lit("")));
+    let q: Vec<TsToast> = Vec::new();
+    q.push(h_t_t2());
+    let st_7: TsToastQueue = h_mk_state(Some(h_t_hello()), q, true, 4000, f64_to_bits(1000.0));
+    let r_9: TsToastQueue = ts_toast_resume(f64_to_bits(2000.0), &st_7);
+    h_print(ts_cat3(ts_lit("toast|resume_ok|"), h_queue_canon(&r_9), ts_lit("")));
+    h_expired_case(ts_lit("none"), 100.0, &empty);
+    let st_8: TsToastQueue = h_mk_state(Some(h_t_hello()), Vec::new(), true, 100, f64_to_bits(0.0));
+    h_expired_case(ts_lit("paused"), 99999.0, &st_8);
+    let st_9: TsToastQueue = h_mk_state(Some(h_t_hello()), Vec::new(), false, 5000, f64_to_bits(1000.0));
+    h_expired_case(ts_lit("before"), 5999.0, &st_9);
+    h_expired_case(ts_lit("exact"), 6000.0, &st_9);
+    h_expired_case(ts_lit("after"), 6001.0, &st_9);
+    let st_10: TsToastQueue = h_mk_state(Some(h_t_hello()), Vec::new(), false, 0, f64_to_bits(1000.0));
+    h_expired_case(ts_lit("rem0_eq"), 1000.0, &st_10);
+    h_expired_case(ts_lit("rem0_before"), 999.0, &st_10);
+    let st_11: TsToastQueue = h_mk_state(Some(h_t_hello()), Vec::new(), false, 5000, f64_to_bits(1000.0));
+    h_expired_case(ts_lit("frac"), 5999.9, &st_11);
+}
+
+fn h_expired_case(n: Str, now: f64, st: &TsToastQueue) {
+    h_print(ts_cat3(ts_lit("toast|expired|"), n, ts_cat3(ts_lit("|"), h_b(ts_toast_expired(f64_to_bits(now), st)), ts_lit(""))));
+}
+
+fn h_toast_colors() {
+    let theme: TtTheme = tt_default();
+    h_color_case(ts_lit("default"), &theme, TsToastVariant::Info);
+    h_color_case(ts_lit("default"), &theme, TsToastVariant::Success);
+    h_color_case(ts_lit("default"), &theme, TsToastVariant::Warning);
+    h_color_case(ts_lit("default"), &theme, TsToastVariant::Error);
+    let theme_2: TtTheme = tt_opencode_light();
+    h_color_case(ts_lit("light"), &theme_2, TsToastVariant::Info);
+    h_color_case(ts_lit("light"), &theme_2, TsToastVariant::Success);
+    h_color_case(ts_lit("light"), &theme_2, TsToastVariant::Warning);
+    h_color_case(ts_lit("light"), &theme_2, TsToastVariant::Error);
+}
+
+fn h_color_case(tn: Str, theme: &TtTheme, v: TsToastVariant) {
+    let c: TtColor = ts_toast_variant_color(theme, &v);
+    h_print(ts_cat3(ts_lit("toast|color|"), tn, ts_cat3(ts_lit("|"), h_variant_canon(&v), ts_cat3(ts_lit("|"), h_color(c), ts_lit("")))));
+}
+
+fn h_overlay_canon(o: &Option<TsToastOverlay>) -> Str {
+    return match o {
+        Some(ov) => {
+            let ovv: TsToastOverlay = ov;
+            let out: Str = ts_lit("ov[r=");
+            out = str_cat(out, ts_i64_s(ovv.row));
+            out = str_cat(out, ts_lit(" c="));
+            out = str_cat(out, ts_i64_s(ovv.col));
+            out = str_cat(out, ts_lit(" lines="));
+            out = str_cat(out, h_vec_str(&ovv.lines));
+            str_cat(out, ts_lit("]"))
+        },
+        None => { ts_lit("-") }
+    };
+}
+
+fn h_ov_case(name: Str, theme: &TtTheme, ce: bool, width: i64, st: &TsToastQueue) {
+    let o: Option<TsToastOverlay> = ts_toast_overlay(theme, ce, width, st);
+    h_print(ts_cat3(ts_lit("toast|overlay|"), name, ts_cat3(ts_lit("|"), h_overlay_canon(&o), ts_lit(""))));
+}
+
+fn h_toast_overlays_a() {
+    let theme: TtTheme = tt_default();
+    let hi: TsToast = h_t_hi();
+    let st: TsToastQueue = h_st_of(&hi);
+    h_ov_case(ts_lit("w0"), &theme, true, 0, &st);
+    h_ov_case(ts_lit("w10"), &theme, true, 10, &st);
+    h_ov_case(ts_lit("w13"), &theme, true, 13, &st);
+    h_ov_case(ts_lit("w14"), &theme, true, 14, &st);
+    h_ov_case(ts_lit("w20"), &theme, true, 20, &st);
+    h_ov_case(ts_lit("w40"), &theme, true, 40, &st);
+    h_ov_case(ts_lit("w66"), &theme, true, 66, &st);
+    h_ov_case(ts_lit("w67"), &theme, true, 67, &st);
+    h_ov_case(ts_lit("w100"), &theme, true, 100, &st);
+    h_ov_case(ts_lit("w200"), &theme, true, 200, &st);
+    let empty: TsToastQueue = ts_toast_empty();
+    h_ov_case(ts_lit("empty_state"), &theme, true, 80, &empty);
+    let hello: TsToast = h_t_hello();
+    let st_2: TsToastQueue = h_st_of(&hello);
+    h_ov_case(ts_lit("plain"), &theme, true, 80, &st_2);
+    h_ov_case(ts_lit("plain_nocolor"), &theme, false, 80, &st_2);
+    let st_3: TsToastQueue = h_st_of(&hi);
+    h_ov_case(ts_lit("titled_nocolor"), &theme, false, 80, &st_3);
+    let long_t: TsToast = ts_toast_make(None, 5000, None, TsToastVariant::Info, ts_lit("a very long toast message that should wrap across several lines inside the box"));
+    let st_4: TsToastQueue = h_st_of(&long_t);
+    h_ov_case(ts_lit("long"), &theme, true, 80, &st_4);
+    h_ov_case(ts_lit("long40"), &theme, true, 40, &st_4);
+}
+
+fn h_toast_overlays_b() {
+    let theme: TtTheme = tt_default();
+    let t: TsToast = ts_toast_make(None, 5000, None, TsToastVariant::Info, ts_lit(""));
+    let st: TsToastQueue = h_st_of(&t);
+    h_ov_case(ts_lit("empty_msg"), &theme, true, 80, &st);
+    let t_2: TsToast = ts_toast_make(Some(ts_lit("T")), 5000, None, TsToastVariant::Info, ts_lit(""));
+    let st_2: TsToastQueue = h_st_of(&t_2);
+    h_ov_case(ts_lit("title_empty_msg"), &theme, true, 80, &st_2);
+    let t_3: TsToast = ts_toast_make(Some(ts_lit("标题")), 5000, None, TsToastVariant::Success, ts_lit("中文消息 with emoji 🎉 and more text here"));
+    let st_3: TsToastQueue = h_st_of(&t_3);
+    h_ov_case(ts_lit("uni"), &theme, true, 80, &st_3);
+    h_ov_case(ts_lit("uni_nocolor"), &theme, false, 80, &st_3);
+    let t_4: TsToast = ts_toast_make(Some(ts_lit("an extremely long title that exceeds the inner width of the toast box")), 5000, Some(ts_lit("Open")), TsToastVariant::Warning, ts_lit("body"));
+    let st_4: TsToastQueue = h_st_of(&t_4);
+    h_ov_case(ts_lit("longtitle"), &theme, true, 40, &st_4);
+    let t_5: TsToast = ts_toast_make(Some(ts_lit("T")), 5000, Some(ts_lit("a very long action label indeed")), TsToastVariant::Info, ts_lit("body text"));
+    let st_5: TsToastQueue = h_st_of(&t_5);
+    h_ov_case(ts_lit("longaction"), &theme, true, 40, &st_5);
+    let t_6: TsToast = ts_toast_make(None, 5000, Some(ts_lit("Retry")), TsToastVariant::Error, ts_lit("failed to save the file"));
+    let st_6: TsToastQueue = h_st_of(&t_6);
+    h_ov_case(ts_lit("action_notitle"), &theme, true, 80, &st_6);
+    let q: Vec<TsToast> = Vec::new();
+    q.push(h_t_t2());
+    q.push(h_t_t3());
+    let st_7: TsToastQueue = h_mk_state(Some(h_t_hi()), q, false, 5000, f64_to_bits(0.0));
+    h_ov_case(ts_lit("pending"), &theme, true, 80, &st_7);
+    h_ov_case(ts_lit("pending_nocolor"), &theme, false, 80, &st_7);
+    let light: TtTheme = tt_opencode_light();
+    let hi: TsToast = h_t_hi();
+    let st_8: TsToastQueue = h_st_of(&hi);
+    h_ov_case(ts_lit("light_theme"), &light, true, 80, &st_8);
+    let long_n: TsToast = ts_toast_make(None, 5000, None, TsToastVariant::Info, ts_lit("a very long toast message that should wrap across several lines inside the box"));
+    let st_n: TsToastQueue = h_st_of(&long_n);
+    h_ov_case(ts_lit("narrow14"), &theme, true, 14, &st_n);
+    h_ov_case(ts_lit("narrow15"), &theme, true, 15, &st_n);
+}
+
+fn h_base_lines() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(ts_lit("line one"));
+    v.push(ts_lit("second line here"));
+    v.push(ts_lit("third"));
+    v.push(ts_lit("fourth"));
+    v.push(ts_lit("fifth"));
+    v.push(ts_lit("sixth"));
+    v.push(ts_lit("seventh"));
+    v.push(ts_lit("eighth"));
+    return v;
+}
+
+fn h_ot_case(name: Str, theme: &TtTheme, ce: bool, width: i64, st: &TsToastQueue, lines: &Vec<Str>) {
+    let r: Vec<Str> = ts_overlay_toast(theme, ce, width, st, lines);
+    h_print(ts_cat3(ts_lit("toast|overlay_toast|"), name, ts_cat3(ts_lit("|"), h_vec_str(&r), ts_lit(""))));
+}
+
+fn h_toast_overlay_toast() {
+    let theme: TtTheme = tt_default();
+    let hi: TsToast = h_t_hi();
+    let st: TsToastQueue = h_st_of(&hi);
+    let base: Vec<Str> = h_base_lines();
+    h_ot_case(ts_lit("basic"), &theme, true, 80, &st, &base);
+    h_ot_case(ts_lit("basic_nocolor"), &theme, true, 80, &st, &base);
+    let short: Vec<Str> = Vec::new();
+    short.push(ts_lit("a"));
+    h_ot_case(ts_lit("short"), &theme, true, 80, &st, &short);
+    let empty: Vec<Str> = Vec::new();
+    h_ot_case(ts_lit("empty"), &theme, true, 80, &st, &empty);
+    let ansi: Vec<Str> = Vec::new();
+    ansi.push(ts_cat3(ts_cat3(h_e(), ts_lit("[31mred text"), h_e()), ts_lit("[0m more"), ts_lit("")));
+    ansi.push(ts_lit("plain second"));
+    ansi.push(ts_lit("x"));
+    ansi.push(ts_lit("y"));
+    ansi.push(ts_lit("z"));
+    ansi.push(ts_lit("w"));
+    h_ot_case(ts_lit("ansi"), &theme, true, 80, &st, &ansi);
+    let uni: Vec<Str> = Vec::new();
+    uni.push(ts_lit("中文中文中文中文"));
+    uni.push(ts_lit("second"));
+    uni.push(ts_lit("x"));
+    uni.push(ts_lit("y"));
+    uni.push(ts_lit("z"));
+    uni.push(ts_lit("w"));
+    h_ot_case(ts_lit("unicode"), &theme, true, 80, &st, &uni);
+    h_ot_case(ts_lit("narrow"), &theme, true, 20, &st, &base);
+    h_ot_case(ts_lit("toosmall"), &theme, true, 10, &st, &base);
+    let empty_st: TsToastQueue = ts_toast_empty();
+    h_ot_case(ts_lit("nostate"), &theme, true, 80, &empty_st, &base);
+    let q: Vec<TsToast> = Vec::new();
+    q.push(h_t_t2());
+    q.push(h_t_t3());
+    let stp: TsToastQueue = h_mk_state(Some(h_t_hi()), q, false, 5000, f64_to_bits(0.0));
+    h_ot_case(ts_lit("pending"), &theme, true, 80, &stp, &base);
+    h_ot_case(ts_lit("basic_nocolor2"), &theme, false, 80, &st, &base);
+}
+
+fn h_proj_canon(p: &TsOpenProject) -> Str {
+    let out: Str = ts_lit("proj[");
+    out = str_cat(out, h_opt_str(&p.project_id));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(p.canonical));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&p.name));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_b(p.vcs_git));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_dentry_canon(e: &TsDirEntry) -> Str {
+    let out: Str = ts_lit("entry[");
+    out = str_cat(out, h_esc(e.directory));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&e.strategy));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_dbinding_canon(b: &TsSessionBinding) -> Str {
+    let out: Str = ts_lit("bind[");
+    out = str_cat(out, h_esc(b.session_id));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&b.parent_id));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(b.project_id));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_esc(b.directory));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&b.workspace_id));
+    out = str_cat(out, ts_lit("|"));
+    out = str_cat(out, h_opt_str(&b.subpath));
+    return str_cat(out, ts_lit("]"));
+}
+
+fn h_wload_canon(l: &TsWorkspaceLoad) -> Str {
+    return match l {
+        TsWorkspaceLoad::Loading => { ts_lit("loading") },
+        TsWorkspaceLoad::Loaded => { ts_lit("loaded") },
+        TsWorkspaceLoad::Failed(m) => { str_cat(ts_lit("failed:"), h_esc(m)) }
+    };
+}
+
+fn h_pload_canon(l: &TsPairLoad) -> Str {
+    return match l {
+        TsPairLoad::Loading => { ts_lit("loading") },
+        TsPairLoad::Failed(m) => { str_cat(ts_lit("failed:"), h_esc(m)) },
+        TsPairLoad::Loaded(p) => { let pp: TsPairInfo = p; str_cat(ts_lit("loaded:"), h_pinfo_canon(&pp)) }
+    };
+}
+
+fn h_ustate_canon(s: &TsUpdateState) -> Str {
+    return match s {
+        TsUpdateState::Checking => { ts_lit("checking") },
+        TsUpdateState::Available => { ts_lit("available") },
+        TsUpdateState::AvailableVersion(v) => { str_cat(ts_lit("available_version:"), h_esc(v)) },
+        TsUpdateState::Installing(v) => { str_cat(ts_lit("installing:"), h_esc(v)) },
+        TsUpdateState::Installed => { ts_lit("installed") },
+        TsUpdateState::InstalledVersion(v) => { str_cat(ts_lit("installed_version:"), h_esc(v)) },
+        TsUpdateState::Current => { ts_lit("current") },
+        TsUpdateState::Unavailable(m) => { str_cat(ts_lit("unavailable:"), h_esc(m)) },
+        TsUpdateState::Failed(m) => { str_cat(ts_lit("failed:"), h_esc(m)) },
+        TsUpdateState::CheckFailed(m) => { str_cat(ts_lit("check_failed:"), h_esc(m)) }
+    };
+}
+
+fn h_shell_status_canon(s: &TsShellStatus) -> Str {
+    return match s {
+        TsShellStatus::Running => { ts_lit("running") },
+        TsShellStatus::Timeout => { ts_lit("timeout") },
+        TsShellStatus::Killed => { ts_lit("killed") },
+        TsShellStatus::Exited(c) => { str_cat(ts_lit("exited:"), h_opt_i64(&c)) }
+    };
+}
+
+fn h_str_vec_contains(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(v) && !found {
+        if str_equal(v[i], s) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn h_branch_search(d: &TsData, q: Str) -> Str {
+    let i: i64 = 0;
+    while i < len(d.diff_branch_search) {
+        if str_equal(d.diff_branch_search[i].query, q) {
+            if d.diff_branch_search[i].ok {
+                return str_cat(ts_lit("ok:"), h_vec_str(&d.diff_branch_search[i].branches));
+            };
+            return str_cat(ts_lit("err:"), h_esc(d.diff_branch_search[i].error));
+        };
+        i = i + 1;
+    }
+    return ts_lit("ok:[]");
+}
+
+fn h_data() {
+    let d: TsData = ts_default_data();
+    h_data_a(&d);
+    h_data_b(&d);
+}
+
+fn h_data_a(d: &TsData) {
+    h_print(ts_cat3(ts_lit("data|home|"), h_esc(d.home), ts_lit("")));
+    let out: Str = ts_lit("data|open_sessions|[");
+    let i: i64 = 0;
+    while i < len(d.open_sessions) {
+        if i > 0 { out = str_cat(out, ts_lit(",")); };
+        out = str_cat(out, h_sess_canon(&d.open_sessions[i]));
+        i = i + 1;
+    }
+    h_print(str_cat(out, ts_lit("]")));
+    let out_2: Str = ts_lit("data|open_projects|[");
+    let i_2: i64 = 0;
+    while i_2 < len(d.open_projects) {
+        if i_2 > 0 { out_2 = str_cat(out_2, ts_lit(",")); };
+        out_2 = str_cat(out_2, h_proj_canon(&d.open_projects[i_2]));
+        i_2 = i_2 + 1;
+    }
+    h_print(str_cat(out_2, ts_lit("]")));
+    let out_3: Str = ts_lit("data|open_worktrees|[");
+    let i_3: i64 = 0;
+    while i_3 < len(d.open_worktrees) {
+        if i_3 > 0 { out_3 = str_cat(out_3, ts_lit(",")); };
+        out_3 = str_cat(out_3, h_esc(d.open_worktrees[i_3].project_id));
+        out_3 = str_cat(out_3, ts_lit("="));
+        out_3 = str_cat(out_3, h_vec_str(&d.open_worktrees[i_3].directories));
+        i_3 = i_3 + 1;
+    }
+    h_print(str_cat(out_3, ts_lit("]")));
+    h_print(ts_cat3(ts_lit("data|open_matched_id|"), h_opt_str(&d.open_matched_id), ts_lit("")));
+    let out_4: Str = ts_lit("data|workspace_roots|[");
+    let i_4: i64 = 0;
+    while i_4 < len(d.workspace_roots) {
+        if i_4 > 0 { out_4 = str_cat(out_4, ts_lit(",")); };
+        out_4 = str_cat(out_4, h_dentry_canon(&d.workspace_roots[i_4]));
+        i_4 = i_4 + 1;
+    }
+    h_print(str_cat(out_4, ts_lit("]")));
+    let out_5: Str = ts_lit("data|workspace_sessions|[");
+    let i_5: i64 = 0;
+    while i_5 < len(d.workspace_sessions) {
+        if i_5 > 0 { out_5 = str_cat(out_5, ts_lit(",")); };
+        out_5 = str_cat(out_5, h_dbinding_canon(&d.workspace_sessions[i_5]));
+        i_5 = i_5 + 1;
+    }
+    h_print(str_cat(out_5, ts_lit("]")));
+    h_print(ts_cat3(ts_lit("data|workspace_project_id|"), h_esc(d.workspace_project_id), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|workspace_current_directory|"), h_opt_str(&d.workspace_current_directory), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|workspace_load|"), h_wload_canon(&d.workspace_load), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|highlights_version|"), h_esc(d.highlights_version), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|highlights_items|"), ts_i64_s(len(d.highlights_items)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|pair_load|"), h_pload_canon(&d.pair_load), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|update_state|"), h_ustate_canon(&d.update_state), ts_lit("")));
+    let out_6: Str = ts_lit("data|experiments_config|[");
+    let i_6: i64 = 0;
+    while i_6 < len(d.experiments_config) {
+        if i_6 > 0 { out_6 = str_cat(out_6, ts_lit(",")); };
+        out_6 = str_cat(out_6, h_esc(d.experiments_config[i_6].key));
+        out_6 = str_cat(out_6, ts_lit("="));
+        out_6 = str_cat(out_6, h_b(d.experiments_config[i_6].value));
+        i_6 = i_6 + 1;
+    }
+    h_print(str_cat(out_6, ts_lit("]")));
+    h_print(ts_cat3(ts_lit("data|session_flags|"), h_b(d.session_scrollbar), ts_cat3(ts_lit("|"), h_b(d.mouse_enabled), ts_cat3(ts_lit("|"), h_b(d.session_thinking_show), ts_cat3(ts_lit("|"), h_b(d.session_grouping_auto), ts_cat3(ts_lit("|"), h_esc(d.session_verbosity), ts_cat3(ts_lit("|"), h_b(d.session_markdown_source), ts_cat3(ts_lit("|"), h_b(d.session_tps), ts_lit("")))))))));
+    h_flag_case(d, ts_lit(""));
+    h_flag_case(d, ts_lit("new-designs"));
+    h_flag_case(d, ts_lit("client-mcp"));
+    h_flag_case(d, ts_lit("session-find"));
+    h_flag_case(d, ts_lit("compaction_fold"));
+    h_flag_case(d, ts_lit("terminal-results"));
+    h_flag_case(d, ts_lit("rich_media"));
+    h_flag_case(d, ts_lit("unknown-flag"));
+}
+
+fn h_flag_case(d: &TsData, n: Str) {
+    h_print(ts_cat3(ts_lit("data|flag|"), h_esc(n), ts_cat3(ts_lit("|"), h_b(h_str_vec_contains(&d.experiments_flag_enabled, n)), ts_cat3(ts_lit("|"), h_b(h_str_vec_contains(&d.experiments_flag_source_env, n)), ts_lit("")))));
+}
+
+fn h_data_b(d: &TsData) {
+    h_print(ts_cat3(ts_lit("data|stash_entries|"), ts_i64_s(len(d.stash_entries)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|images|"), ts_i64_s(len(d.images)), ts_lit("")));
+    let sv: Str = match d.shell_view {
+        Some(v) => {
+            let vv: TsShellView = v;
+            let out: Str = ts_lit("shell[");
+            out = str_cat(out, h_esc(vv.command));
+            out = str_cat(out, ts_lit("|"));
+            out = str_cat(out, h_shell_status_canon(&vv.status));
+            out = str_cat(out, ts_lit("|"));
+            out = str_cat(out, h_opt_str(&vv.output));
+            out = str_cat(out, ts_lit("|"));
+            out = str_cat(out, h_b(vv.omitted));
+            out = str_cat(out, ts_lit("|"));
+            out = str_cat(out, h_opt_str(&vv.error));
+            str_cat(out, ts_lit("]"))
+        },
+        None => { ts_lit("-") }
+    };
+    h_print(ts_cat3(ts_lit("data|shell_view|"), sv, ts_lit("")));
+    let ed: Str = match d.error_details {
+        Some(e) => {
+            let ee: TsErrorDetails = e;
+            let out_2: Str = ts_lit("err[");
+            out_2 = str_cat(out_2, h_esc(ee.title));
+            out_2 = str_cat(out_2, ts_lit("|"));
+            out_2 = str_cat(out_2, h_opt_str(&ee.source));
+            out_2 = str_cat(out_2, ts_lit("|"));
+            out_2 = str_cat(out_2, h_esc(ee.error));
+            out_2 = str_cat(out_2, ts_lit("|"));
+            out_2 = str_cat(out_2, h_opt_str(&ee.context));
+            out_2 = str_cat(out_2, ts_lit("|"));
+            out_2 = str_cat(out_2, h_opt_str(&ee.diagnostic_ref));
+            str_cat(out_2, ts_lit("]"))
+        },
+        None => { ts_lit("-") }
+    };
+    h_print(ts_cat3(ts_lit("data|error_details|"), ed, ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|diff_lines|"), h_vec_str(&d.diff_lines), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|plugin_lines|"), h_vec_str(&d.plugin_lines), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|stats_lines|"), h_vec_str(&d.stats_lines), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|terminal_lines|"), h_vec_str(&d.terminal_lines), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|diff_files|"), ts_i64_s(len(d.diff_files)), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|diff_source|"), h_esc(d.diff_source), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|diff_source_detail|"), h_opt_str(&d.diff_source_detail), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|diff_loading|"), h_b(d.diff_loading), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|plugin_entries|"), ts_i64_s(len(d.plugin_entries)), ts_lit("")));
+    let si: Str = match d.stats_input {
+        Some(x) => { ts_lit("some") },
+        None => { ts_lit("-") }
+    };
+    h_print(ts_cat3(ts_lit("data|stats_input|"), si, ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|update_remote|"), h_b(d.update_remote), ts_lit("")));
+    let out_3: Str = ts_cat3(ts_lit("data|keybinds|"), ts_i64_s(len(d.keybinds)), ts_lit("|["));
+    let i: i64 = 0;
+    while i < len(d.keybinds) {
+        if i > 0 { out_3 = str_cat(out_3, ts_lit(",")); };
+        out_3 = str_cat(out_3, h_esc(d.keybinds[i].name));
+        out_3 = str_cat(out_3, ts_lit("="));
+        out_3 = str_cat(out_3, h_vec_str(&d.keybinds[i].keys));
+        i = i + 1;
+    }
+    h_print(str_cat(out_3, ts_lit("]")));
+    h_print(ts_cat3(ts_lit("data|leader_timeout_ms|"), ts_i64_s(d.leader_timeout_ms), ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|cursor|"), h_esc(d.cursor_style), ts_cat3(ts_lit("|"), h_b(d.cursor_blinking), ts_lit(""))));
+    h_print(ts_cat3(ts_lit("data|diff_branches|"), h_vec_str(&d.diff_branches), ts_lit("")));
+    h_branch_case(d, ts_lit(""));
+    h_branch_case(d, ts_lit("main"));
+    h_branch_case(d, ts_lit("feat"));
+    h_branch_case(d, ts_lit("zzz"));
+    h_branch_case(d, ts_lit("a b"));
+    let out_4: Str = ts_lit("data|plugin_slot_texts|[");
+    let i_2: i64 = 0;
+    while i_2 < len(d.plugin_slot_texts) {
+        if i_2 > 0 { out_4 = str_cat(out_4, ts_lit(",")); };
+        out_4 = str_cat(out_4, ts_lit("slot["));
+        out_4 = str_cat(out_4, h_esc(d.plugin_slot_texts[i_2].placement));
+        out_4 = str_cat(out_4, ts_lit("|"));
+        out_4 = str_cat(out_4, h_esc(d.plugin_slot_texts[i_2].path));
+        out_4 = str_cat(out_4, ts_lit("|"));
+        out_4 = str_cat(out_4, h_esc(d.plugin_slot_texts[i_2].text));
+        out_4 = str_cat(out_4, ts_lit("]"));
+        i_2 = i_2 + 1;
+    }
+    h_print(str_cat(out_4, ts_lit("]")));
+    let pp: Str = match d.plugin_panel {
+        Some(p) => {
+            let pv: TsPanelTarget = p;
+            let out_5: Str = ts_lit("panel[");
+            out_5 = str_cat(out_5, h_esc(pv.plugin));
+            out_5 = str_cat(out_5, ts_lit("|"));
+            out_5 = str_cat(out_5, h_esc(pv.name));
+            out_5 = str_cat(out_5, ts_lit("|"));
+            out_5 = str_cat(out_5, h_esc(pv.presentation));
+            str_cat(out_5, ts_lit("]"))
+        },
+        None => { ts_lit("-") }
+    };
+    h_print(ts_cat3(ts_lit("data|plugin_panel|"), pp, ts_lit("")));
+    h_print(ts_cat3(ts_lit("data|diff_base|"), h_opt_str(&d.diff_base), ts_lit("")));
+}
+
+fn h_branch_case(d: &TsData, q: Str) {
+    h_print(ts_cat3(ts_lit("data|branch_search|"), h_esc(q), ts_cat3(ts_lit("|"), h_branch_search(d, q), ts_lit(""))));
+}
