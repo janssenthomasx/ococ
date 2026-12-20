@@ -1,0 +1,3 @@
+name = "wellknown"
+deps = ["str_util", "json"]
+entry = "src/wellknown.sla"

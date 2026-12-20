@@ -126,4 +126,5 @@ members = [
     "openapi",
     "api_with",
     "connect_exec",
+    "wellknown",
 ]
