@@ -1,0 +1,612 @@
+// Identity_wire -- SLA port of lib/identity_wire.ml:
+// identity sign-in wiring over config entries (configured /
+// providers folds, shared sign-in groups, /connect
+// registration, MCP identity registration).
+//
+// Port notes:
+// - Identity/Credential/Mcp_wiring pure surfaces come from
+//   identity_surface.sla (faithful lib/identity.ml +
+//   lib/credential.ml + Mcp_wiring.integration_id ports).
+// - Identity.create_service's token/headers behavior (OIDC
+//   discovery, refresh, command spawn) is Identity-module
+//   host work; the wire-level service here is scripted:
+//   token results per identity and one headers result,
+//   supplied by the host. provider_headers reproduces the
+//   original's error propagation and request_headers
+//   composition exactly.
+// - Auth_models.shared_group.status_of is a closure in the
+//   original; here the group carries the oidc identity and
+//   iw_shared_status_of computes the same mapping.
+// - Auth_login.method_ forms are opaque to this module
+//   (only OAuth_method with form=None is constructed; other
+//   methods pass through register_connect untouched), so
+//   IwMethod keeps kind/id/label plus has_form/command/names
+//   payloads for pass-through fidelity.
+// - credentials / credential_entries callbacks become lookup
+//   tables (no first-class callbacks, GAPS.md G10/G12).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "identity_surface.sla"
+
+// ---- Config surface (lib/config.ml fields used here)
+
+struct IwNamedJson {
+    id: Str,
+    raw: JsonT,
+}
+
+struct IwProviderRef {
+    id: Str,
+    identity: Option<Str>,
+    name: Option<Str>,
+}
+
+struct IwConfigEntry {
+    identities: Option<Vec<IwNamedJson>>,
+    providers: Option<Vec<IwProviderRef>>,
+}
+
+struct IwNamedInfo {
+    id: Str,
+    info: IwInfo,
+}
+
+struct IwProviderIdentity {
+    id: Str,
+    identity: Str,
+    name: Option<Str>,
+}
+
+fn iw_remove_info(acc: Vec<IwNamedInfo>, id: Str) -> Vec<IwNamedInfo> {
+    let out: Vec<IwNamedInfo> = Vec::new();
+    let i: i64 = 0;
+    while i < len(acc) {
+        if !str_equal(acc[i].id, id) { out.push(acc[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn iw_configured_entry(acc: Vec<IwNamedInfo>, entry: &IwConfigEntry) -> Vec<IwNamedInfo> {
+    let out: Vec<IwNamedInfo> = acc;
+    match entry.identities {
+        Some(named) => {
+            let i: i64 = 0;
+            while i < len(named) {
+                match iw_info_of_json(named[i].raw) {
+                    Some(info) => {
+                        out = iw_remove_info(out, named[i].id);
+                        out.push(IwNamedInfo { id: named[i].id, info: info });
+                    },
+                    None => { out = out; }
+                }
+                i = i + 1;
+            }
+        },
+        None => { out = out; }
+    }
+    return out;
+}
+
+fn iw_configured(entries: &Vec<IwConfigEntry>) -> Vec<IwNamedInfo> {
+    let acc: Vec<IwNamedInfo> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        acc = iw_configured_entry(acc, &entries[i]);
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn iw_remove_provider(acc: Vec<IwProviderIdentity>, id: Str) -> Vec<IwProviderIdentity> {
+    let out: Vec<IwProviderIdentity> = Vec::new();
+    let i: i64 = 0;
+    while i < len(acc) {
+        if !str_equal(acc[i].id, id) { out.push(acc[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn iw_providers_entry(acc: Vec<IwProviderIdentity>, entry: &IwConfigEntry) -> Vec<IwProviderIdentity> {
+    let out: Vec<IwProviderIdentity> = acc;
+    match entry.providers {
+        Some(providers) => {
+            let i: i64 = 0;
+            while i < len(providers) {
+                match providers[i].identity {
+                    Some(identity) => {
+                        out = iw_remove_provider(out, providers[i].id);
+                        out.push(IwProviderIdentity { id: providers[i].id, identity: identity, name: providers[i].name });
+                    },
+                    None => { out = out; }
+                }
+                i = i + 1;
+            }
+        },
+        None => { out = out; }
+    }
+    return out;
+}
+
+fn iw_providers(entries: &Vec<IwConfigEntry>) -> Vec<IwProviderIdentity> {
+    let acc: Vec<IwProviderIdentity> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        acc = iw_providers_entry(acc, &entries[i]);
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn iw_find_info(identities: &Vec<IwNamedInfo>, id: Str) -> Option<IwInfo> {
+    let i: i64 = 0;
+    while i < len(identities) {
+        if str_equal(identities[i].id, id) { return Some(identities[i].info); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn iw_find_provider(refs: &Vec<IwProviderIdentity>, id: Str) -> Option<IwProviderIdentity> {
+    let i: i64 = 0;
+    while i < len(refs) {
+        if str_equal(refs[i].id, id) { return Some(refs[i]); };
+        i = i + 1;
+    }
+    return None;
+}
+
+// ---- scripted token service (Identity.create_service wire)
+
+struct IwTokenScript {
+    identity: Str,
+    result: Result<Str, Str>,
+}
+
+struct IwService {
+    identities: Vec<IwNamedInfo>,
+    token_script: Vec<IwTokenScript>,
+    headers_result: Result<Option<Vec<IwHeader>>, Str>,
+}
+
+fn iw_service(entries: Vec<IwConfigEntry>, token_script: Vec<IwTokenScript>, headers_result: Result<Option<Vec<IwHeader>>, Str>) -> IwService {
+    return IwService {
+        identities: iw_configured(&entries),
+        token_script: token_script,
+        headers_result: headers_result,
+    };
+}
+
+fn iw_service_token(service: IwService, identity: Str) -> Result<Str, Str> {
+    let i: i64 = 0;
+    while i < len(service.token_script) {
+        if str_equal(service.token_script[i].identity, identity) {
+            return service.token_script[i].result;
+        };
+        i = i + 1;
+    }
+    return Err(str_from_string("unknown identity"));
+}
+
+fn iw_provider_headers(service: IwService, identity: Str, headers: Option<Vec<IwHeader>>) -> Result<Vec<IwHeader>, Str> {
+    return match iw_service_token(service, identity) {
+        Ok(token) => {
+            match service.headers_result {
+                Ok(filled) => {
+                    let hdrs: Vec<IwHeader> = Vec::new();
+                    match headers {
+                        Some(h) => { hdrs = h; },
+                        None => { hdrs = hdrs; }
+                    }
+                    let filled_list: Vec<IwHeader> = Vec::new();
+                    match filled {
+                        Some(f) => { filled_list = f; },
+                        None => { filled_list = filled_list; }
+                    }
+                    Ok(iw_request_headers(identity, token, hdrs, filled_list))
+                },
+                Err(e) => { Err(e) }
+            }
+        },
+        Err(e) => { Err(e) }
+    };
+}
+
+// ---- Auth_models / Auth_login / Connect surfaces
+
+struct IwStatus {
+    message: Str,
+    url: Option<Str>,
+}
+
+struct IwCredConnection {
+    id: Str,
+    label: Str,
+    method_name: Str,
+    status: Option<IwStatus>,
+    identity: Option<Str>,
+}
+
+struct IwEnvConnection {
+    name: Str,
+    status: Option<IwStatus>,
+}
+
+enum IwConnection {
+    Credential(IwCredConnection),
+    Env(IwEnvConnection),
+}
+
+// kind: 0 key, 1 oauth, 2 command, 3 external, 4 env.
+struct IwMethod {
+    kind: i64,
+    id: Str,
+    label: Str,
+    has_form: bool,
+    command: Vec<Str>,
+    names: Vec<Str>,
+}
+
+fn iw_oauth_method(id: Str, label: Str) -> IwMethod {
+    let command: Vec<Str> = Vec::new();
+    let names: Vec<Str> = Vec::new();
+    return IwMethod { kind: 1, id: id, label: label, has_form: false, command: command, names: names };
+}
+
+struct IwIntegration {
+    id: Str,
+    name: Str,
+    metadata_source: Option<Str>,
+    methods: Vec<IwMethod>,
+    connections: Vec<IwConnection>,
+    experimental_status: Option<IwStatus>,
+}
+
+struct IwSharedGroup {
+    identity_name: Str,
+    shared_integration_id: Str,
+    identity: IwOidc,
+}
+
+fn iw_status_of(identity: IwOidc, credential: &IwCredential) -> Option<IwStatus> {
+    return match iw_sign_in_status(identity, credential) {
+        Some(s) => { Some(IwStatus { message: s.message, url: None }) },
+        None => { None }
+    };
+}
+
+fn iw_shared_groups(entries: Vec<IwConfigEntry>, provider_id: Str) -> Vec<IwSharedGroup> {
+    let out: Vec<IwSharedGroup> = Vec::new();
+    let identities: Vec<IwNamedInfo> = iw_configured(&entries);
+    let refs: Vec<IwProviderIdentity> = iw_providers(&entries);
+    match iw_find_provider(&refs, provider_id) {
+        Some(provider) => {
+            match iw_find_info(&identities, provider.identity) {
+                Some(info) => {
+                    match info {
+                        IwInfo::Oidc(oidc) => {
+                            out.push(IwSharedGroup {
+                                identity_name: oidc.name,
+                                shared_integration_id: iw_integration_id(provider.identity),
+                                identity: oidc,
+                            });
+                        },
+                        IwInfo::Command(_c) => { out = out; }
+                    }
+                },
+                None => { out = out; }
+            }
+        },
+        None => { out = out; }
+    }
+    return out;
+}
+
+fn iw_sign_in_method(id: Str, identity: IwOidc) -> IwMethod {
+    return iw_oauth_method(
+        str_cat(str_from_string("identity:"), id),
+        str_cat(str_from_string("Sign in with "), identity.name),
+    );
+}
+
+// ---- register_connect
+
+struct IwCredLookup {
+    integration_id: Str,
+    value: Option<IwCredential>,
+}
+
+struct IwCredEntriesLookup {
+    integration_id: Str,
+    entries: Vec<IwCredentialEntry>,
+}
+
+fn iw_credentials_of(table: &Vec<IwCredLookup>, integration_id: Str) -> Option<IwCredential> {
+    let i: i64 = 0;
+    while i < len(table) {
+        if str_equal(table[i].integration_id, integration_id) {
+            return table[i].value;
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn iw_credential_entries_of(table: &Vec<IwCredEntriesLookup>, integration_id: Str) -> Vec<IwCredentialEntry> {
+    let i: i64 = 0;
+    while i < len(table) {
+        if str_equal(table[i].integration_id, integration_id) {
+            return table[i].entries;
+        };
+        i = i + 1;
+    }
+    let empty: Vec<IwCredentialEntry> = Vec::new();
+    return empty;
+}
+
+fn iw_shared_connections(identity: IwOidc, shared_entries: Vec<IwCredentialEntry>, own: Vec<IwConnection>) -> Vec<IwConnection> {
+    let out: Vec<IwConnection> = Vec::new();
+    let i: i64 = len(shared_entries) - 1;
+    while i >= 0 {
+        let entry: IwCredentialEntry = shared_entries[i];
+        let entry_id: Str = entry.id;
+        let label: Str = iw_sign_in_label(identity, &entry.value);
+        let method_name: Str = iw_method_name(&entry.value);
+        let status: Option<IwStatus> = iw_status_of(identity, &entry.value);
+        out.push(IwConnection::Credential(IwCredConnection {
+            id: entry_id,
+            label: label,
+            method_name: method_name,
+            status: status,
+            identity: Some(identity.name),
+        }));
+        i = i - 1;
+    }
+    let j: i64 = 0;
+    while j < len(own) {
+        out.push(own[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn iw_saved_connections(identity: IwOidc, identity_id: Str, saved: Option<IwCredential>, own: Vec<IwConnection>) -> Vec<IwConnection> {
+    return match saved {
+        Some(credential) => {
+            let out: Vec<IwConnection> = Vec::new();
+            out.push(IwConnection::Credential(IwCredConnection {
+                id: iw_integration_id(identity_id),
+                label: iw_sign_in_label(identity, &credential),
+                method_name: str_from_string("oauth"),
+                status: iw_status_of(identity, &credential),
+                identity: Some(identity.name),
+            }));
+            let j: i64 = 0;
+            while j < len(own) {
+                out.push(own[j]);
+                j = j + 1;
+            }
+            out
+        },
+        None => { own }
+    };
+}
+
+struct IwRegisterIn {
+    identities: Vec<IwNamedInfo>,
+    refs: Vec<IwProviderIdentity>,
+    required: bool,
+    credentials: Vec<IwCredLookup>,
+    credential_entries: Vec<IwCredEntriesLookup>,
+}
+
+fn iw_register_oidc(input: &IwRegisterIn, item: IwIntegration, provider: IwProviderIdentity, identity: IwOidc) -> IwIntegration {
+    let integration_id: Str = iw_integration_id(provider.identity);
+    let saved: Option<IwCredential> = iw_credentials_of(&input.credentials, integration_id);
+    let shared_entries: Vec<IwCredentialEntry> = iw_credential_entries_of(&input.credential_entries, integration_id);
+    let connections: Vec<IwConnection> = Vec::new();
+    if len(shared_entries) > 0 {
+        connections = iw_shared_connections(identity, shared_entries, item.connections);
+    } else {
+        connections = iw_saved_connections(identity, provider.identity, saved, item.connections);
+    };
+    let name: Str = item.name;
+    match provider.name {
+        Some(n) => { name = n; },
+        None => { name = name; }
+    }
+    let methods: Vec<IwMethod> = Vec::new();
+    methods.push(iw_sign_in_method(provider.identity, identity));
+    let experimental_status: Option<IwStatus> = item.experimental_status;
+    let saved_none: bool = false;
+    match saved {
+        Some(_c) => { saved_none = false; },
+        None => { saved_none = true; }
+    }
+    if input.required && saved_none {
+        experimental_status = Some(IwStatus {
+            message: str_cat(str_from_string("Sign in with "), identity.name),
+            url: None,
+        });
+    };
+    return IwIntegration {
+        id: item.id,
+        name: name,
+        metadata_source: item.metadata_source,
+        methods: methods,
+        connections: connections,
+        experimental_status: experimental_status,
+    };
+}
+
+fn iw_register_item(input: &IwRegisterIn, item: IwIntegration) -> IwIntegration {
+    return match iw_find_provider(&input.refs, item.id) {
+        Some(provider) => {
+            match iw_find_info(&input.identities, provider.identity) {
+                Some(info) => {
+                    match info {
+                        IwInfo::Command(_c) => {
+                            let methods: Vec<IwMethod> = Vec::new();
+                            IwIntegration {
+                                id: item.id,
+                                name: item.name,
+                                metadata_source: item.metadata_source,
+                                methods: methods,
+                                connections: item.connections,
+                                experimental_status: item.experimental_status,
+                            }
+                        },
+                        IwInfo::Oidc(oidc) => { iw_register_oidc(input, item, provider, oidc) }
+                    }
+                },
+                None => { item }
+            }
+        },
+        None => { item }
+    };
+}
+
+fn iw_fill_input(input: &IwRegisterIn, entries: &Vec<IwConfigEntry>, credentials: Vec<IwCredLookup>, credential_entries: Vec<IwCredEntriesLookup>) {
+    input.identities = iw_configured(entries);
+    input.refs = iw_providers(entries);
+    input.credentials = credentials;
+    input.credential_entries = credential_entries;
+}
+
+fn iw_empty_input(required: bool) -> IwRegisterIn {
+    let identities: Vec<IwNamedInfo> = Vec::new();
+    let refs: Vec<IwProviderIdentity> = Vec::new();
+    let credentials: Vec<IwCredLookup> = Vec::new();
+    let credential_entries: Vec<IwCredEntriesLookup> = Vec::new();
+    return IwRegisterIn {
+        identities: identities,
+        refs: refs,
+        required: required,
+        credentials: credentials,
+        credential_entries: credential_entries,
+    };
+}
+
+fn iw_push_integration(out: Vec<IwIntegration>, item: IwIntegration) -> Vec<IwIntegration> {
+    out.push(item);
+    return out;
+}
+
+fn iw_register_connect(entries: Vec<IwConfigEntry>, required: bool, credentials: Vec<IwCredLookup>, credential_entries: Vec<IwCredEntriesLookup>, integrations: Vec<IwIntegration>) -> Vec<IwIntegration> {
+    let input: IwRegisterIn = iw_empty_input(required);
+    iw_fill_input(&input, &entries, credentials, credential_entries);
+    let out: Vec<IwIntegration> = Vec::new();
+    let i: i64 = 0;
+    while i < len(integrations) {
+        out = iw_push_integration(out, iw_register_item(&input, integrations[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- MCP identity registration
+
+// oauth: 0 default, 1 disabled, 2 config.
+struct IwMcpRemote {
+    url: Str,
+    identity: Option<Str>,
+    oauth: i64,
+}
+
+enum IwMcpServer {
+    Local,
+    Remote(IwMcpRemote),
+}
+
+fn iw_mcp_oauth_capable(server: IwMcpServer) -> bool {
+    return match server {
+        IwMcpServer::Remote(remote) => {
+            let no_identity: bool = false;
+            match remote.identity {
+                Some(_i) => { no_identity = false; },
+                None => { no_identity = true; }
+            }
+            remote.oauth != 1 && no_identity
+        },
+        IwMcpServer::Local => { false }
+    };
+}
+
+fn iw_mcp_server_integration_id(name: Str, server: IwMcpServer) -> Option<Str> {
+    return match server {
+        IwMcpServer::Remote(remote) => {
+            let no_identity: bool = false;
+            match remote.identity {
+                Some(_i) => { no_identity = false; },
+                None => { no_identity = true; }
+            }
+            if remote.oauth != 1 && no_identity {
+                Some(iw_mcp_integration_id(name, remote.url))
+            } else {
+                None
+            }
+        },
+        IwMcpServer::Local => { None }
+    };
+}
+
+fn iw_mcp_credentials_integration(name: Str, server: IwMcpServer) -> Option<Str> {
+    return match server {
+        IwMcpServer::Remote(remote) => {
+            match remote.identity {
+                Some(identity) => { Some(iw_integration_id(identity)) },
+                None => { iw_mcp_server_integration_id(name, server) }
+            }
+        },
+        IwMcpServer::Local => { None }
+    };
+}
+
+struct IwMcpRegistration {
+    integration_id: Str,
+    method: IwMethod,
+    identity: Option<Str>,
+}
+
+fn iw_mcp_registration_identity(entries: Vec<IwConfigEntry>, integration_id: Str, identity_id: Str) -> Option<IwMcpRegistration> {
+    let identities: Vec<IwNamedInfo> = iw_configured(&entries);
+    return match iw_find_info(&identities, identity_id) {
+        Some(info) => {
+            match info {
+                IwInfo::Oidc(oidc) => {
+                    Some(IwMcpRegistration {
+                        integration_id: integration_id,
+                        method: iw_sign_in_method(identity_id, oidc),
+                        identity: Some(identity_id),
+                    })
+                },
+                IwInfo::Command(_c) => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn iw_mcp_registration(entries: Vec<IwConfigEntry>, name: Str, server: IwMcpServer) -> Option<IwMcpRegistration> {
+    return match server {
+        IwMcpServer::Local => { None },
+        IwMcpServer::Remote(remote) => {
+            let integration_id: Str = iw_mcp_integration_id(name, remote.url);
+            match remote.identity {
+                Some(identity_id) => { iw_mcp_registration_identity(entries, integration_id, identity_id) },
+                None => {
+                    if remote.oauth == 1 {
+                        None
+                    } else {
+                        Some(IwMcpRegistration {
+                            integration_id: integration_id,
+                            method: iw_oauth_method(integration_id, name),
+                            identity: None,
+                        })
+                    }
+                }
+            }
+        }
+    };
+}

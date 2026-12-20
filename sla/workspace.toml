@@ -109,4 +109,10 @@ members = [
     "mcp_resilience",
     "reference",
     "runner_multistep",
+    "x25519",
+    "provider_packages",
+    "mcp_resilience",
+    "reference",
+    "identity_wire",
+    "runner_multistep",
 ]

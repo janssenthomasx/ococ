@@ -1,0 +1,4 @@
+name = "identity_wire"
+deps = ["str_util", "json", "kv", "float_bits_util"]
+entry = "src/identity_wire.sla"
+oracle = "lib/identity_wire.ml"

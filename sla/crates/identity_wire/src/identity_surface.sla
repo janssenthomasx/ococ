@@ -1,0 +1,799 @@
+// Identity/Credential dependency surfaces for the
+// identity_wire crate: faithful ports of the pure functions
+// of lib/identity.ml (info_of_json, integration_id,
+// referenced, fill_value, bearer, request_headers, owns,
+// rejected, claims, sign_in_status, sign_in_label) and
+// lib/credential.ml (value/entry types, method_name) that
+// lib/identity_wire.ml uses, plus the Mcp_wiring SHA-1
+// integration id surface. To be replaced by the identity /
+// credential / mcp_wiring crates when they are ported.
+//
+// Notes:
+// - claims.exp is kept as the raw Number text (Option<Str>);
+//   Identity.expiry (float conversion) is not used by
+//   identity_wire and stays with the Identity port.
+// - Json.as_int for callback_port follows lib/json.ml:
+//   float_of_string_opt, integer-valued, |f| < 2^53, over
+//   parser-produced Number text.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../kv/src/json_val.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+// ---- Credential surface (lib/credential.ml)
+
+struct IwCredKey {
+    key: Str,
+    metadata: Option<Vec<JsonTField>>,
+}
+
+struct IwCredOAuth {
+    method_id: Str,
+    refresh: Str,
+    access: Str,
+    expires: i64,
+    metadata: Option<Vec<JsonTField>>,
+}
+
+struct IwCredExternal {
+    method_id: Str,
+    metadata: Option<Vec<JsonTField>>,
+}
+
+enum IwCredential {
+    Key(IwCredKey),
+    OAuth(IwCredOAuth),
+    External(IwCredExternal),
+}
+
+struct IwCredentialEntry {
+    id: Str,
+    integration_id: Str,
+    label: Str,
+    active: bool,
+    value: IwCredential,
+}
+
+fn iw_method_name(credential: &IwCredential) -> Str {
+    return match credential {
+        IwCredential::Key(_k) => { str_from_string("key") },
+        IwCredential::OAuth(_o) => { str_from_string("oauth") },
+        IwCredential::External(_e) => { str_from_string("external") }
+    };
+}
+
+fn iw_metadata_string(metadata: &Option<Vec<JsonTField>>, key: Str) -> Option<Str> {
+    return match metadata {
+        Some(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            match json_find_in_fields(key, &fs) {
+                Some(v) => {
+                    match v {
+                        JsonT::JString(text) => { Some(text) },
+                        _ => { None }
+                    }
+                },
+                None => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+// ---- Json.as_int over Number text
+
+struct IwNumParse {
+    ok: bool,
+    bits: u64,
+    pos: u64,
+}
+
+fn iw_num_digits(raw: Str, pos: u64) -> IwNumParse {
+    let acc: f64 = 0.0;
+    let count: i64 = 0;
+    let p: u64 = pos;
+    let scanning: bool = true;
+    while p < raw.len && scanning {
+        let c: i64 = str_byte(raw, p);
+        if c >= 48 && c <= 57 {
+            acc = acc * 10.0 + ((c - 48) as f64);
+            count = count + 1;
+            p = p + 1;
+        } else {
+            scanning = false;
+        };
+    }
+    return IwNumParse { ok: count > 0, bits: f64_to_bits(acc), pos: p };
+}
+
+fn iw_number_as_int(raw: Str) -> Option<i64> {
+    let pos: u64 = 0;
+    let neg: bool = false;
+    if raw.len > 0 && str_byte(raw, 0) == 45 {
+        neg = true;
+        pos = 1;
+    };
+    let int_part: IwNumParse = iw_num_digits(raw, pos);
+    if !int_part.ok { return None; };
+    let value: f64 = f64_from_bits(int_part.bits);
+    let p: u64 = int_part.pos;
+    let frac_scale: f64 = 1.0;
+    if p < raw.len && str_byte(raw, p) == 46 {
+        let frac: IwNumParse = iw_num_digits(raw, p + 1);
+        if !frac.ok { return None; };
+        let digits: u64 = frac.pos - (p + 1);
+        let d: u64 = 0;
+        while d < digits { frac_scale = frac_scale * 10.0; d = d + 1; }
+        value = value + f64_from_bits(frac.bits) / frac_scale;
+        p = frac.pos;
+    };
+    if p < raw.len {
+        let c: i64 = str_byte(raw, p);
+        if c == 101 || c == 69 {
+            let ep: u64 = p + 1;
+            let eneg: bool = false;
+            if ep < raw.len {
+                let sc: i64 = str_byte(raw, ep);
+                if sc == 45 { eneg = true; ep = ep + 1; }
+                else if sc == 43 { ep = ep + 1; };
+            };
+            let exp_part: IwNumParse = iw_num_digits(raw, ep);
+            if !exp_part.ok { return None; };
+            let e: f64 = f64_from_bits(exp_part.bits);
+            let mult: f64 = 1.0;
+            let ei: f64 = 0.0;
+            while ei < e { mult = mult * 10.0; ei = ei + 1.0; }
+            if eneg { value = value / mult; } else { value = value * mult; };
+            p = exp_part.pos;
+        };
+    };
+    if p != raw.len { return None; };
+    if neg { value = 0.0 - value; };
+    let iv: i64 = value as i64;
+    if (iv as f64) != value { return None; };
+    let av: f64 = value;
+    if av < 0.0 { av = 0.0 - av; };
+    if av >= 9007199254740992.0 { return None; };
+    return Some(iv);
+}
+
+fn iw_json_as_int(value: JsonT) -> Option<i64> {
+    return match value {
+        JsonT::JNumber(raw) => { iw_number_as_int(raw) },
+        _ => { None }
+    };
+}
+
+// ---- Identity surface (lib/identity.ml)
+
+fn iw_method_id() -> Str {
+    return str_from_string("oidc");
+}
+
+fn iw_integration_id(id: Str) -> Str {
+    return str_cat(str_from_string("identity:"), id);
+}
+
+enum IwTokenKind {
+    Access,
+    Id,
+}
+
+struct IwOidc {
+    name: Str,
+    issuer: Str,
+    client_id: Str,
+    client_secret: Option<Str>,
+    scope: Option<Str>,
+    token: Option<IwTokenKind>,
+    callback_port: Option<i64>,
+    redirect_uri: Option<Str>,
+}
+
+struct IwCommand {
+    command_name: Str,
+    argv: Vec<Str>,
+}
+
+enum IwInfo {
+    Oidc(IwOidc),
+    Command(IwCommand),
+}
+
+fn iw_string_field(fields: &Vec<JsonTField>, key: Str) -> Option<Str> {
+    return match json_find_in_fields(key, fields) {
+        Some(v) => {
+            match v {
+                JsonT::JString(text) => { Some(text) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn iw_token_kind(fields: &Vec<JsonTField>) -> Option<IwTokenKind> {
+    return match iw_string_field(fields, str_from_string("token")) {
+        Some(t) => {
+            if str_equal(t, str_from_string("id")) { Some(IwTokenKind::Id) }
+            else if str_equal(t, str_from_string("access")) { Some(IwTokenKind::Access) }
+            else { None }
+        },
+        None => { None }
+    };
+}
+
+fn iw_callback_port(fields: &Vec<JsonTField>) -> Option<i64> {
+    return match json_find_in_fields(str_from_string("callback_port"), fields) {
+        Some(value) => {
+            match iw_json_as_int(value) {
+                Some(port) => {
+                    if port >= 1 && port <= 65535 { Some(port) } else { None }
+                },
+                None => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn iw_info_oidc(fields: &Vec<JsonTField>) -> Option<IwInfo> {
+    let name: Option<Str> = iw_string_field(fields, str_from_string("name"));
+    let issuer: Option<Str> = iw_string_field(fields, str_from_string("issuer"));
+    let client_id: Option<Str> = iw_string_field(fields, str_from_string("client_id"));
+    return match name {
+        Some(n) => {
+            match issuer {
+                Some(i) => {
+                    match client_id {
+                        Some(c) => {
+                            Some(IwInfo::Oidc(IwOidc {
+                                name: n,
+                                issuer: i,
+                                client_id: c,
+                                client_secret: iw_string_field(fields, str_from_string("client_secret")),
+                                scope: iw_string_field(fields, str_from_string("scope")),
+                                token: iw_token_kind(fields),
+                                callback_port: iw_callback_port(fields),
+                                redirect_uri: iw_string_field(fields, str_from_string("redirect_uri")),
+                            }))
+                        },
+                        None => { None }
+                    }
+                },
+                None => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn iw_command_argv(items: Vec<JsonT>) -> Option<Vec<Str>> {
+    let argv: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        match items[i] {
+            JsonT::JString(text) => { argv.push(text); },
+            _ => { argv = argv; }
+        }
+        i = i + 1;
+    }
+    if len(argv) == len(items) { return Some(argv); };
+    return None;
+}
+
+fn iw_info_command(fields: &Vec<JsonTField>) -> Option<IwInfo> {
+    let name: Option<Str> = iw_string_field(fields, str_from_string("name"));
+    return match name {
+        Some(n) => {
+            match json_find_in_fields(str_from_string("command"), fields) {
+                Some(v) => {
+                    match v {
+                        JsonT::JArray(items) => {
+                            match iw_command_argv(items) {
+                                Some(argv) => { Some(IwInfo::Command(IwCommand { command_name: n, argv: argv })) },
+                                None => { None }
+                            }
+                        },
+                        _ => { None }
+                    }
+                },
+                None => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn iw_info_of_json(value: JsonT) -> Option<IwInfo> {
+    return match value {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            match iw_string_field(&fs, str_from_string("type")) {
+                Some(t) => {
+                    if str_equal(t, str_from_string("oidc")) { iw_info_oidc(&fs) }
+                    else if str_equal(t, str_from_string("command")) { iw_info_command(&fs) }
+                    else { None }
+                },
+                None => { None }
+            }
+        },
+        _ => { None }
+    };
+}
+
+struct IwHeader {
+    key: Str,
+    value: Str,
+}
+
+fn iw_scan_identity_refs(value: Str, found: Vec<Str>) -> Vec<Str> {
+    let n: u64 = value.len;
+    let i: u64 = 0;
+    while i < n {
+        let advanced: bool = false;
+        if i + 11 <= n && str_equal(str_sub(value, i, 10), str_from_string("{identity:")) {
+            let close: i64 = str_find_byte(value, i + 10, 125);
+            if close > (i as i64) + 10 {
+                let id: Str = str_sub(value, i + 10, (close as u64) - i - 10);
+                let seen: bool = false;
+                let j: i64 = 0;
+                while j < len(found) {
+                    if str_equal(found[j], id) { seen = true; };
+                    j = j + 1;
+                }
+                if !seen { found.push(id); };
+                i = (close as u64) + 1;
+                advanced = true;
+            };
+        };
+        if !advanced { i = i + 1; };
+    }
+    return found;
+}
+
+fn iw_referenced(headers: Vec<IwHeader>) -> Vec<Str> {
+    let found: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        found = iw_scan_identity_refs(headers[i].value, found);
+        i = i + 1;
+    }
+    let out: Vec<Str> = Vec::new();
+    let j: i64 = len(found) - 1;
+    while j >= 0 {
+        out.push(found[j]);
+        j = j - 1;
+    }
+    return out;
+}
+
+fn iw_token_of(tokens: Vec<IwHeader>, id: Str) -> Str {
+    let i: i64 = 0;
+    while i < len(tokens) {
+        if str_equal(tokens[i].key, id) { return tokens[i].value; };
+        i = i + 1;
+    }
+    return str_empty();
+}
+
+fn iw_fill_value(tokens: Vec<IwHeader>, value: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: u64 = value.len;
+    let i: u64 = 0;
+    while i < n {
+        let filled: bool = false;
+        if i + 11 <= n && str_equal(str_sub(value, i, 10), str_from_string("{identity:")) {
+            let close: i64 = str_find_byte(value, i + 10, 125);
+            if close > (i as i64) + 10 {
+                let id: Str = str_sub(value, i + 10, (close as u64) - i - 10);
+                let token: Str = iw_token_of(tokens, id);
+                let k: u64 = 0;
+                while k < token.len {
+                    out.push(str_byte(token, k) as u8);
+                    k = k + 1;
+                }
+                i = (close as u64) + 1;
+                filled = true;
+            };
+        };
+        if !filled {
+            out.push(str_byte(value, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn iw_lowercase(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        let b: i64 = str_byte(text, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn iw_bearer(headers: Vec<IwHeader>, token: Str) -> Vec<IwHeader> {
+    let out: Vec<IwHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        if !str_equal(iw_lowercase(headers[i].key), str_from_string("authorization")) {
+            out.push(headers[i]);
+        };
+        i = i + 1;
+    }
+    out.push(IwHeader { key: str_from_string("Authorization"), value: str_cat(str_from_string("Bearer "), token) });
+    return out;
+}
+
+fn iw_request_headers(identity: Str, token: Str, headers: Vec<IwHeader>, filled: Vec<IwHeader>) -> Vec<IwHeader> {
+    let refs: Vec<Str> = iw_referenced(headers);
+    let i: i64 = 0;
+    while i < len(refs) {
+        if str_equal(refs[i], identity) { return filled; };
+        i = i + 1;
+    }
+    return iw_bearer(filled, token);
+}
+
+fn iw_strip_trailing_slashes(text: Str) -> Str {
+    let n: u64 = text.len;
+    while n > 0 && str_byte(text, n - 1) == 47 {
+        n = n - 1;
+    }
+    return str_sub(text, 0, n);
+}
+
+fn iw_owns(identity: IwOidc, credential: &IwCredential) -> bool {
+    return match credential {
+        IwCredential::OAuth(oauth) => {
+            if !str_equal(oauth.method_id, iw_method_id()) { false }
+            else {
+                match iw_metadata_string(&oauth.metadata, str_from_string("issuer")) {
+                    Some(issuer) => {
+                        let client_ok: bool = false;
+                        match iw_metadata_string(&oauth.metadata, str_from_string("client_id")) {
+                            Some(cid) => { client_ok = str_equal(cid, identity.client_id); },
+                            None => { client_ok = false; }
+                        }
+                        str_equal(iw_strip_trailing_slashes(issuer), iw_strip_trailing_slashes(identity.issuer)) && client_ok
+                    },
+                    None => { false }
+                }
+            }
+        },
+        _ => { false }
+    };
+}
+
+fn iw_rejected(credential: &IwCredential) -> bool {
+    return match credential {
+        IwCredential::OAuth(oauth) => {
+            match oauth.metadata {
+                Some(fields) => {
+                    match json_find_in_fields(str_from_string("rejected"), &fields) {
+                        Some(v) => {
+                            match v {
+                                JsonT::JBool(b) => { b },
+                                _ => { false }
+                            }
+                        },
+                        None => { false }
+                    }
+                },
+                None => { false }
+            }
+        },
+        _ => { false }
+    };
+}
+
+fn iw_b64_value(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b - 65; };
+    if b >= 97 && b <= 122 { return b - 97 + 26; };
+    if b >= 48 && b <= 57 { return b - 48 + 52; };
+    if b == 45 || b == 43 { return 62; };
+    if b == 95 || b == 47 { return 63; };
+    return -1;
+}
+
+fn iw_base64url_decode(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let acc: i64 = 0;
+    let bits: i64 = 0;
+    let i: u64 = 0;
+    while i < text.len {
+        let v: i64 = iw_b64_value(str_byte(text, i));
+        if v >= 0 {
+            acc = ((acc << 6) | v) & 16777215;
+            bits = bits + 6;
+            if bits >= 8 {
+                bits = bits - 8;
+                out.push(((acc >> bits) & 255) as u8);
+            };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+struct IwClaims {
+    exp_raw: Option<Str>,
+    email: Option<Str>,
+    preferred_username: Option<Str>,
+    claim_name: Option<Str>,
+}
+
+fn iw_claims_string(fields: Vec<JsonValField>, key: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) {
+            return match fields[i].value {
+                JsonVal::JString(text) => { Some(text) },
+                _ => { None }
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn iw_claims_exp(fields: Vec<JsonValField>) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, str_from_string("exp")) {
+            return match fields[i].value {
+                JsonVal::Number(raw) => { Some(raw) },
+                _ => { None }
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn iw_claims_of_payload(payload: Str) -> Option<IwClaims> {
+    return match json_parse(iw_base64url_decode(payload)) {
+        Ok(v) => {
+            match v {
+                JsonVal::Object(fields) => {
+                    Some(IwClaims {
+                        exp_raw: iw_claims_exp(fields),
+                        email: iw_claims_string(fields, str_from_string("email")),
+                        preferred_username: iw_claims_string(fields, str_from_string("preferred_username")),
+                        claim_name: iw_claims_string(fields, str_from_string("name")),
+                    })
+                },
+                _ => { None }
+            }
+        },
+        Err(_e) => { None }
+    };
+}
+
+fn iw_claims(jwt: Str) -> Option<IwClaims> {
+    let parts: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < jwt.len {
+        if str_byte(jwt, i) == 46 {
+            parts.push(str_sub(jwt, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    parts.push(str_sub(jwt, start, jwt.len - start));
+    if len(parts) < 2 { return None; };
+    return iw_claims_of_payload(parts[1]);
+}
+
+struct IwSignInStatus {
+    status: Str,
+    message: Str,
+}
+
+fn iw_sign_in_status(identity: IwOidc, credential: &IwCredential) -> Option<IwSignInStatus> {
+    let owned_oauth: bool = false;
+    match credential {
+        IwCredential::OAuth(_o) => { owned_oauth = iw_owns(identity, credential); },
+        _ => { owned_oauth = false; }
+    }
+    if owned_oauth {
+        if iw_rejected(credential) {
+            return Some(IwSignInStatus { status: str_from_string("needs_auth"), message: str_from_string("The sign-in expired") });
+        };
+        let token_is_id: bool = false;
+        match identity.token {
+            Some(kind) => {
+                match kind {
+                    IwTokenKind::Id => { token_is_id = true; },
+                    IwTokenKind::Access => { token_is_id = false; }
+                }
+            },
+            None => { token_is_id = false; }
+        }
+        if token_is_id {
+            let has_id_token: bool = false;
+            match credential {
+                IwCredential::OAuth(oauth) => {
+                    match iw_metadata_string(&oauth.metadata, str_from_string("idToken")) {
+                        Some(_t) => { has_id_token = true; },
+                        None => { has_id_token = false; }
+                    }
+                },
+                _ => { has_id_token = true; }
+            }
+            if !has_id_token {
+                return Some(IwSignInStatus { status: str_from_string("needs_auth"), message: str_from_string("The identity provider returned no ID token") });
+            };
+        };
+        return None;
+    };
+    return Some(IwSignInStatus { status: str_from_string("needs_auth"), message: str_from_string("The saved sign-in is for a different identity provider") });
+}
+
+fn iw_label_separator() -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    bytes.push(32);
+    bytes.push(194);
+    bytes.push(183);
+    bytes.push(32);
+    return str_from_vec(bytes);
+}
+
+fn iw_sign_in_label(identity: IwOidc, credential: &IwCredential) -> Str {
+    let who: Option<Str> = None;
+    match credential {
+        IwCredential::OAuth(oauth) => {
+            match iw_metadata_string(&oauth.metadata, str_from_string("idToken")) {
+                Some(id_token) => {
+                    match iw_claims(id_token) {
+                        Some(person) => {
+                            match person.email {
+                                Some(e) => { who = Some(e); },
+                                None => {
+                                    match person.preferred_username {
+                                        Some(u) => { who = Some(u); },
+                                        None => { who = person.claim_name; }
+                                    }
+                                }
+                            }
+                        },
+                        None => { who = None; }
+                    }
+                },
+                None => { who = None; }
+            }
+        },
+        _ => { who = None; }
+    }
+    return match who {
+        Some(w) => { str_cat(str_cat(w, iw_label_separator()), identity.name) },
+        None => { identity.name }
+    };
+}
+
+// ---- Mcp_wiring SHA-1 integration id surface
+
+fn iw_sha1_rotl(x: i64, n: i64) -> i64 {
+    return ((x << n) | ((x >> (32 - n)) & ((1 << n) - 1))) & 4294967295;
+}
+
+fn iw_sha1_word(text: Str, offset: u64, padded_len: u64, bit_length: i64) -> i64 {
+    let w: i64 = 0;
+    let k: u64 = 0;
+    while k < 4 {
+        let idx: u64 = offset + k;
+        let b: i64 = 0;
+        if idx < text.len {
+            b = str_byte(text, idx);
+        } else if idx == text.len {
+            b = 128;
+        } else if idx >= padded_len - 8 {
+            b = (bit_length >> (((padded_len - 1 - idx) as i64) * 8)) & 255;
+        } else {
+            b = 0;
+        };
+        w = (w << 8) | b;
+        k = k + 1;
+    }
+    return w;
+}
+
+struct IwSha1State {
+    h0: i64,
+    h1: i64,
+    h2: i64,
+    h3: i64,
+    h4: i64,
+}
+
+fn iw_sha1_chunk(text: Str, base: u64, padded_len: u64, bit_length: i64, state: IwSha1State) -> IwSha1State {
+    let w: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 16 {
+        w.push(iw_sha1_word(text, base + ((i as u64) * 4), padded_len, bit_length));
+        i = i + 1;
+    }
+    while i < 80 {
+        let x: i64 = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+        w.push(iw_sha1_rotl(x, 1));
+        i = i + 1;
+    }
+    let a: i64 = state.h0;
+    let b: i64 = state.h1;
+    let c: i64 = state.h2;
+    let d: i64 = state.h3;
+    let e: i64 = state.h4;
+    let j: i64 = 0;
+    while j < 80 {
+        let f: i64 = 0;
+        let k: i64 = 0;
+        if j < 20 {
+            f = (b & c) | (((b ^ 4294967295)) & d);
+            k = 1518500249;
+        } else if j < 40 {
+            f = b ^ c ^ d;
+            k = 1859775393;
+        } else if j < 60 {
+            f = (b & c) | (b & d) | (c & d);
+            k = 2400959708;
+        } else {
+            f = b ^ c ^ d;
+            k = 3395469782;
+        };
+        let temp: i64 = (iw_sha1_rotl(a, 5) + f + e + k + w[j]) & 4294967295;
+        e = d;
+        d = c;
+        c = iw_sha1_rotl(b, 30);
+        b = a;
+        a = temp;
+        j = j + 1;
+    }
+    return IwSha1State {
+        h0: (state.h0 + a) & 4294967295,
+        h1: (state.h1 + b) & 4294967295,
+        h2: (state.h2 + c) & 4294967295,
+        h3: (state.h3 + d) & 4294967295,
+        h4: (state.h4 + e) & 4294967295,
+    };
+}
+
+fn iw_hex8(x: i64) -> Str {
+    let digits: Str = str_from_string("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 7;
+    while i >= 0 {
+        out.push(str_byte(digits, (((x >> (i * 4)) & 15) as u64)) as u8);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn iw_sha1_hex(text: Str) -> Str {
+    let length: u64 = text.len;
+    let bit_length: i64 = (length as i64) * 8;
+    let padded_len: u64 = ((length + 9 + 63) / 64) * 64;
+    let state: IwSha1State = IwSha1State { h0: 1732584193, h1: 4023233417, h2: 2562383102, h3: 271733878, h4: 3285377520 };
+    let chunk: u64 = 0;
+    while chunk * 64 < padded_len {
+        state = iw_sha1_chunk(text, chunk * 64, padded_len, bit_length, state);
+        chunk = chunk + 1;
+    }
+    let out: Str = iw_hex8(state.h0);
+    out = str_cat(out, iw_hex8(state.h1));
+    out = str_cat(out, iw_hex8(state.h2));
+    out = str_cat(out, iw_hex8(state.h3));
+    out = str_cat(out, iw_hex8(state.h4));
+    return out;
+}
+
+fn iw_mcp_integration_id(name: Str, url: Str) -> Str {
+    let nul: Vec<u8> = Vec::new();
+    nul.push(0);
+    let joined: Str = str_cat(str_cat(name, str_from_vec(nul)), url);
+    return str_cat(str_from_string("mcp_"), str_sub(iw_sha1_hex(joined), 0, 16));
+}

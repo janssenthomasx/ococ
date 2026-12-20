@@ -1,0 +1,708 @@
+// Differential harness for the identity_wire crate. Prints
+// canonical lines; oracle/main.ml prints the identical format
+// from lib/identity_wire.ml with stub dependency modules.
+// Compare with run_identity_wire_diff.sh.
+@import "../src/identity_wire.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn num(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn h_push_json(items: &Vec<JsonT>, value: JsonT) {
+    items.push(value);
+}
+
+fn h_push_field(fields: &Vec<JsonTField>, key: Str, value: JsonT) {
+    fields.push(JsonTField { key: key, value: value });
+}
+
+fn h_val_to_t(v: JsonVal) -> JsonT {
+    return match v {
+        JsonVal::Null => { JsonT::JNull },
+        JsonVal::Bool(b) => { JsonT::JBool(b) },
+        JsonVal::Number(raw) => { JsonT::JNumber(raw) },
+        JsonVal::JString(s) => { JsonT::JString(s) },
+        JsonVal::Array(items) => { JsonT::JArray(h_val_items_to_t(items)) },
+        JsonVal::Object(fields) => { JsonT::JObject(h_val_fields_to_t(fields)) }
+    };
+}
+
+fn h_val_items_to_t(items: Vec<JsonVal>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        h_push_json(&out, h_val_to_t(items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_val_fields_to_t(fields: Vec<JsonValField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        h_push_field(&out, fields[i].key, h_val_to_t(fields[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn parse(text: string) -> JsonT {
+    return match json_parse(str_from_string(text)) {
+        Ok(v) => { h_val_to_t(v) },
+        Err(_e) => { JsonT::JNull }
+    };
+}
+
+fn info_canon(info: IwInfo) -> Str {
+    return match info {
+        IwInfo::Oidc(o) => {
+            let s: Str = lit("oidc:");
+            s = str_cat(s, esc(o.name));
+            s = str_cat(s, lit("|"));
+            s = str_cat(s, esc(o.issuer));
+            s = str_cat(s, lit("|"));
+            s = str_cat(s, esc(o.client_id));
+            s = str_cat(s, lit("|"));
+            s = str_cat(s, opt_esc(o.client_secret));
+            s = str_cat(s, lit("|"));
+            s = str_cat(s, opt_esc(o.scope));
+            s = str_cat(s, lit("|"));
+            match o.token {
+                Some(kind) => {
+                    match kind {
+                        IwTokenKind::Access => { s = str_cat(s, lit("access")); },
+                        IwTokenKind::Id => { s = str_cat(s, lit("id")); }
+                    }
+                },
+                None => { s = str_cat(s, lit("-")); }
+            }
+            s = str_cat(s, lit("|"));
+            match o.callback_port {
+                Some(p) => { s = str_cat(s, num(p)); },
+                None => { s = str_cat(s, lit("-")); }
+            }
+            s = str_cat(s, lit("|"));
+            str_cat(s, opt_esc(o.redirect_uri))
+        },
+        IwInfo::Command(c) => {
+            let s: Str = lit("cmd:");
+            s = str_cat(s, esc(c.command_name));
+            s = str_cat(s, lit("|"));
+            let i: i64 = 0;
+            while i < len(c.argv) {
+                if i > 0 { s = str_cat(s, lit(",")); };
+                s = str_cat(s, esc(c.argv[i]));
+                i = i + 1;
+            }
+            s
+        }
+    };
+}
+
+fn info_case(i: i64, text: string) {
+    let out: Str = lit("NONE");
+    match iw_info_of_json(parse(text)) {
+        Some(info) => { out = info_canon(info); },
+        None => { out = lit("NONE"); }
+    }
+    let s: Str = lit("info ");
+    s = str_cat(s, num(i));
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, out);
+    str_println(s);
+}
+
+fn info_cases_a() {
+    info_case(0, "{\"type\":\"oidc\",\"name\":\"Corp\",\"issuer\":\"https://issuer.example\",\"client_id\":\"client-1\"}");
+    info_case(1, "{\"type\":\"oidc\",\"name\":\"Corp\",\"issuer\":\"https://issuer.example\",\"client_id\":\"client-1\",\"client_secret\":\"s3cret\",\"scope\":\"openid profile\",\"token\":\"id\",\"callback_port\":8080,\"redirect_uri\":\"http://localhost/cb\"}");
+    info_case(2, "{\"type\":\"oidc\",\"name\":\"Corp\",\"issuer\":\"i\",\"client_id\":\"c\",\"token\":\"access\"}");
+    info_case(3, "{\"type\":\"oidc\",\"name\":\"Corp\",\"issuer\":\"i\",\"client_id\":\"c\",\"token\":\"weird\"}");
+    info_case(4, "{\"type\":\"oidc\",\"name\":\"Corp\",\"issuer\":\"i\",\"client_id\":\"c\",\"callback_port\":0}");
+    info_case(5, "{\"type\":\"oidc\",\"name\":\"Corp\",\"issuer\":\"i\",\"client_id\":\"c\",\"callback_port\":65535}");
+    info_case(6, "{\"type\":\"oidc\",\"name\":\"Corp\",\"issuer\":\"i\",\"client_id\":\"c\",\"callback_port\":65536}");
+    info_case(7, "{\"type\":\"oidc\",\"name\":\"Corp\",\"issuer\":\"i\",\"client_id\":\"c\",\"callback_port\":3.0}");
+    info_case(8, "{\"type\":\"oidc\",\"name\":\"Corp\",\"issuer\":\"i\",\"client_id\":\"c\",\"callback_port\":3.5}");
+    info_case(9, "{\"type\":\"oidc\",\"name\":\"Corp\",\"issuer\":\"i\",\"client_id\":\"c\",\"callback_port\":\"80\"}");
+    info_case(10, "{\"type\":\"oidc\",\"name\":\"Corp\",\"issuer\":\"i\"}");
+}
+
+fn info_cases_b() {
+    info_case(11, "{\"type\":\"oidc\",\"issuer\":\"i\",\"client_id\":\"c\"}");
+    info_case(12, "{\"type\":\"command\",\"name\":\"Helper\",\"command\":[\"/bin/helper\",\"--flag\"]}");
+    info_case(13, "{\"type\":\"command\",\"name\":\"Helper\",\"command\":[]}");
+    info_case(14, "{\"type\":\"command\",\"name\":\"Helper\",\"command\":[\"x\",7]}");
+    info_case(15, "{\"type\":\"command\",\"name\":\"Helper\",\"command\":\"x\"}");
+    info_case(16, "{\"type\":\"command\",\"command\":[\"x\"]}");
+    info_case(17, "{\"type\":\"other\",\"name\":\"X\"}");
+    info_case(18, "{\"name\":\"X\"}");
+    info_case(19, "[]");
+    info_case(20, "\"str\"");
+    info_case(21, "42");
+}
+
+fn named_json(id: string, text: string) -> IwNamedJson {
+    return IwNamedJson { id: str_from_string(id), raw: parse(text) };
+}
+
+fn push_named_json(v: &Vec<IwNamedJson>, item: IwNamedJson) {
+    v.push(item);
+}
+
+fn push_provider(v: &Vec<IwProviderRef>, item: IwProviderRef) {
+    v.push(item);
+}
+
+fn push_entry(v: &Vec<IwConfigEntry>, item: IwConfigEntry) {
+    v.push(item);
+}
+
+fn build_entry1() -> IwConfigEntry {
+    let ids: Vec<IwNamedJson> = Vec::new();
+    push_named_json(&ids, named_json("corp", "{\"type\":\"oidc\",\"name\":\"Corp\",\"issuer\":\"https://issuer.example\",\"client_id\":\"client-1\"}"));
+    push_named_json(&ids, named_json("helper", "{\"type\":\"command\",\"name\":\"Helper\",\"command\":[\"h\"]}"));
+    push_named_json(&ids, named_json("bad", "{\"type\":\"oidc\",\"name\":\"B\"}"));
+    let ps: Vec<IwProviderRef> = Vec::new();
+    push_provider(&ps, IwProviderRef { id: lit("p1"), identity: Some(lit("corp")), name: Some(lit("Provider One")) });
+    push_provider(&ps, IwProviderRef { id: lit("p2"), identity: None, name: None });
+    push_provider(&ps, IwProviderRef { id: lit("p3"), identity: Some(lit("helper")), name: None });
+    return IwConfigEntry { identities: Some(ids), providers: Some(ps) };
+}
+
+fn build_entry2() -> IwConfigEntry {
+    let ids: Vec<IwNamedJson> = Vec::new();
+    push_named_json(&ids, named_json("corp", "{\"type\":\"oidc\",\"name\":\"Corp2\",\"issuer\":\"https://other.example\",\"client_id\":\"client-2\",\"token\":\"id\"}"));
+    push_named_json(&ids, named_json("extra", "{\"type\":\"oidc\",\"name\":\"Extra\",\"issuer\":\"https://extra.example\",\"client_id\":\"client-3\"}"));
+    let ps: Vec<IwProviderRef> = Vec::new();
+    push_provider(&ps, IwProviderRef { id: lit("p1"), identity: Some(lit("extra")), name: None });
+    return IwConfigEntry { identities: Some(ids), providers: Some(ps) };
+}
+
+fn build_entries() -> Vec<IwConfigEntry> {
+    let entries: Vec<IwConfigEntry> = Vec::new();
+    push_entry(&entries, build_entry1());
+    push_entry(&entries, build_entry2());
+    push_entry(&entries, IwConfigEntry { identities: None, providers: None });
+    return entries;
+}
+
+fn configured_case() {
+    let entries: Vec<IwConfigEntry> = build_entries();
+    let configured: Vec<IwNamedInfo> = iw_configured(&entries);
+    let s: Str = lit("configured ");
+    let i: i64 = 0;
+    while i < len(configured) {
+        if i > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, esc(configured[i].id));
+        s = str_cat(s, lit("="));
+        s = str_cat(s, info_canon(configured[i].info));
+        i = i + 1;
+    }
+    str_println(s);
+    let providers: Vec<IwProviderIdentity> = iw_providers(&entries);
+    let s2: Str = lit("providers ");
+    let j: i64 = 0;
+    while j < len(providers) {
+        if j > 0 { s2 = str_cat(s2, lit(";")); };
+        s2 = str_cat(s2, esc(providers[j].id));
+        s2 = str_cat(s2, lit("="));
+        s2 = str_cat(s2, esc(providers[j].identity));
+        s2 = str_cat(s2, lit("|"));
+        s2 = str_cat(s2, opt_esc(providers[j].name));
+        j = j + 1;
+    }
+    str_println(s2);
+}
+
+fn header(key: string, value: string) -> IwHeader {
+    return IwHeader { key: str_from_string(key), value: str_from_string(value) };
+}
+
+fn push_header(v: &Vec<IwHeader>, item: IwHeader) {
+    v.push(item);
+}
+
+fn headers_canon(result: Result<Vec<IwHeader>, Str>) -> Str {
+    return match result {
+        Ok(hs) => {
+            let s: Str = lit("OK ");
+            let i: i64 = 0;
+            while i < len(hs) {
+                if i > 0 { s = str_cat(s, lit(";")); };
+                s = str_cat(s, esc(hs[i].key));
+                s = str_cat(s, lit(":"));
+                s = str_cat(s, esc(hs[i].value));
+                i = i + 1;
+            }
+            s
+        },
+        Err(e) => { str_cat(lit("ERR "), esc(e)) }
+    };
+}
+
+fn mk_service(token_result: Result<Str, Str>, headers_result: Result<Option<Vec<IwHeader>>, Str>) -> IwService {
+    let script: Vec<IwTokenScript> = Vec::new();
+    script.push(IwTokenScript { identity: lit("corp"), result: token_result });
+    return iw_service(build_entries(), script, headers_result);
+}
+
+fn ph_case(label: string, service: IwService, headers: Option<Vec<IwHeader>>) {
+    let s: Str = str_from_string(label);
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, headers_canon(iw_provider_headers(service, lit("corp"), headers)));
+    str_println(s);
+}
+
+struct PhIn {
+    seed: i64,
+}
+
+fn ph_cases(input: PhIn) {
+    ph_case("ph1", mk_service(Ok(lit("tok123")), Ok(None)), None);
+    let filled2: Vec<IwHeader> = Vec::new();
+    push_header(&filled2, header("X-Custom", "v"));
+    push_header(&filled2, header("Authorization", "Bearer old"));
+    let h2: Vec<IwHeader> = Vec::new();
+    push_header(&h2, header("X-A", "1"));
+    ph_case("ph2", mk_service(Ok(lit("tok123")), Ok(Some(filled2))), Some(h2));
+    let filled3: Vec<IwHeader> = Vec::new();
+    push_header(&filled3, header("X-Token", "tok123"));
+    push_header(&filled3, header("Authorization", "Bearer old"));
+    let h3: Vec<IwHeader> = Vec::new();
+    push_header(&h3, header("X-Token", "{identity:corp}"));
+    ph_case("ph3", mk_service(Ok(lit("tok123")), Ok(Some(filled3))), Some(h3));
+    let filled4: Vec<IwHeader> = Vec::new();
+    push_header(&filled4, header("X-Token", "tok123"));
+    push_header(&filled4, header("Authorization", "Bearer old"));
+    let h4: Vec<IwHeader> = Vec::new();
+    push_header(&h4, header("X-Token", "{identity:other}"));
+    ph_case("ph4", mk_service(Ok(lit("tok123")), Ok(Some(filled4))), Some(h4));
+    ph_case("ph5", mk_service(Err(lit("no token")), Ok(None)), None);
+    ph_case("ph6", mk_service(Ok(lit("tok123")), Err(lit("fill failed"))), None);
+}
+
+fn status_canon(status: Option<IwStatus>) -> Str {
+    return match status {
+        Some(s) => {
+            let out: Str = esc(s.message);
+            out = str_cat(out, lit("|"));
+            str_cat(out, opt_esc(s.url))
+        },
+        None => { lit("-") }
+    };
+}
+
+fn meta_field(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: str_from_string(key), value: value };
+}
+
+fn oauth_fields_a(issuer: string, client_id: string) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(meta_field("issuer", JsonT::JString(str_from_string(issuer))));
+    fields.push(meta_field("client_id", JsonT::JString(str_from_string(client_id))));
+    return fields;
+}
+
+fn oauth_fields_b(fields: Vec<JsonTField>, id_token: Option<Str>, rejected: bool) -> Vec<JsonTField> {
+    match id_token {
+        Some(t) => { fields.push(meta_field("idToken", JsonT::JString(t))); },
+        None => { fields = fields; }
+    }
+    if rejected { fields.push(meta_field("rejected", JsonT::JBool(true))); };
+    return fields;
+}
+
+fn oauth_cred(method_id: string, issuer: string, client_id: string, id_token: Option<Str>, rejected: bool) -> IwCredential {
+    let fields: Vec<JsonTField> = oauth_fields_b(oauth_fields_a(issuer, client_id), id_token, rejected);
+    return IwCredential::OAuth(IwCredOAuth {
+        method_id: str_from_string(method_id),
+        refresh: lit("r"),
+        access: lit("a"),
+        expires: 0,
+        metadata: Some(fields),
+    });
+}
+
+fn jwt_ada() -> Str {
+    return lit("eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImFkYUBleGFtcGxlLmNvbSIsInByZWZlcnJlZF91c2VybmFtZSI6ImFkYSIsIm5hbWUiOiJBZGEgTCIsImV4cCI6MTg5MzQ1NjAwMH0.sig");
+}
+
+fn jwt_bob() -> Str {
+    return lit("eyJhbGciOiJub25lIn0.eyJwcmVmZXJyZWRfdXNlcmFtZSI6ImJvYiIsIm5hbWUiOiJCb2IifQ.sig");
+}
+
+fn jwt_cid() -> Str {
+    return lit("eyJhbGciOiJub25lIn0.eyJuYW1lIjoiQ2lkIn0.sig");
+}
+
+fn jwt_exp() -> Str {
+    return lit("eyJhbGciOiJub25lIn0.eyJleHAiOjE4OTM0NTYwMDB9.sig");
+}
+
+struct CredCaseIn {
+    identity: IwOidc,
+    credential: IwCredential,
+}
+
+fn cred_case(input: CredCaseIn) -> Str {
+    return status_canon(iw_status_of(input.identity, &input.credential));
+}
+
+fn shared_creds_a(identity: IwOidc) -> Str {
+    let s: Str = cred_case(CredCaseIn { identity: identity, credential: oauth_cred("oidc", "https://other.example", "client-2", None, false) });
+    s = str_cat(s, lit(","));
+    s = str_cat(s, cred_case(CredCaseIn { identity: identity, credential: oauth_cred("oidc", "https://other.example/", "client-2", None, true) }));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, cred_case(CredCaseIn { identity: identity, credential: oauth_cred("oidc", "https://other.example", "client-2", Some(jwt_ada()), false) }));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, cred_case(CredCaseIn { identity: identity, credential: oauth_cred("oidc", "https://other.example", "client-9", None, false) }));
+    return s;
+}
+
+fn shared_creds_b(identity: IwOidc) -> Str {
+    let s: Str = cred_case(CredCaseIn { identity: identity, credential: oauth_cred("other", "https://other.example", "client-2", None, false) });
+    s = str_cat(s, lit(","));
+    s = str_cat(s, cred_case(CredCaseIn { identity: identity, credential: IwCredential::Key(IwCredKey { key: lit("k"), metadata: None }) }));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, cred_case(CredCaseIn { identity: identity, credential: IwCredential::External(IwCredExternal { method_id: lit("ext"), metadata: None }) }));
+    return s;
+}
+
+struct SharedGroupIn {
+    group: IwSharedGroup,
+}
+
+fn shared_group_canon(input: SharedGroupIn) -> Str {
+    let group: IwSharedGroup = input.group;
+    let s: Str = esc(group.identity_name);
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, esc(group.shared_integration_id));
+    s = str_cat(s, lit("|["));
+    s = str_cat(s, shared_creds_a(group.identity));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, shared_creds_b(group.identity));
+    s = str_cat(s, lit("]"));
+    return s;
+}
+
+fn shared_case(pid: string) {
+    let pid_str: Str = str_from_string(format("{}", pid));
+    let groups: Vec<IwSharedGroup> = iw_shared_groups(build_entries(), pid_str);
+    let s: Str = lit("shared ");
+    s = str_cat(s, esc(pid_str));
+    s = str_cat(s, lit(" ["));
+    let i: i64 = 0;
+    while i < len(groups) {
+        if i > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, shared_group_canon(SharedGroupIn { group: groups[i] }));
+        i = i + 1;
+    }
+    s = str_cat(s, lit("]"));
+    str_println(s);
+}
+
+fn shared_cases() {
+    shared_case("p1");
+    shared_case("p3");
+    shared_case("p2");
+    shared_case("nope");
+}
+
+fn method_canon(method: IwMethod) -> Str {
+    if method.kind == 0 { return lit("key"); };
+    if method.kind == 1 {
+        let s: Str = lit("oauth:");
+        s = str_cat(s, esc(method.id));
+        s = str_cat(s, lit("|"));
+        s = str_cat(s, esc(method.label));
+        s = str_cat(s, lit("|"));
+        if method.has_form { s = str_cat(s, lit("form")); } else { s = str_cat(s, lit("-")); };
+        return s;
+    };
+    if method.kind == 2 {
+        let s: Str = lit("command:");
+        s = str_cat(s, esc(method.id));
+        s = str_cat(s, lit("|"));
+        return str_cat(s, esc(method.label));
+    };
+    if method.kind == 3 {
+        let s: Str = lit("external:");
+        s = str_cat(s, esc(method.id));
+        s = str_cat(s, lit("|"));
+        return str_cat(s, esc(method.label));
+    };
+    let s: Str = lit("env:");
+    let i: i64 = 0;
+    while i < len(method.names) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, esc(method.names[i]));
+        i = i + 1;
+    }
+    return s;
+}
+
+fn connection_canon(connection: IwConnection) -> Str {
+    return match connection {
+        IwConnection::Credential(c) => {
+            let s: Str = lit("cred:");
+            s = str_cat(s, esc(c.id));
+            s = str_cat(s, lit("|"));
+            s = str_cat(s, esc(c.label));
+            s = str_cat(s, lit("|"));
+            s = str_cat(s, esc(c.method_name));
+            s = str_cat(s, lit("|"));
+            s = str_cat(s, status_canon(c.status));
+            s = str_cat(s, lit("|"));
+            str_cat(s, opt_esc(c.identity))
+        },
+        IwConnection::Env(e) => {
+            let s: Str = lit("env:");
+            s = str_cat(s, esc(e.name));
+            s = str_cat(s, lit("|"));
+            str_cat(s, status_canon(e.status))
+        }
+    };
+}
+
+fn integration_canon(item: IwIntegration) -> Str {
+    let s: Str = esc(item.id);
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, esc(item.name));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, opt_esc(item.metadata_source));
+    s = str_cat(s, lit("|["));
+    let i: i64 = 0;
+    while i < len(item.methods) {
+        if i > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, method_canon(item.methods[i]));
+        i = i + 1;
+    }
+    s = str_cat(s, lit("]|["));
+    let j: i64 = 0;
+    while j < len(item.connections) {
+        if j > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, connection_canon(item.connections[j]));
+        j = j + 1;
+    }
+    s = str_cat(s, lit("]|"));
+    s = str_cat(s, status_canon(item.experimental_status));
+    return s;
+}
+
+fn push_method(v: &Vec<IwMethod>, item: IwMethod) {
+    v.push(item);
+}
+
+fn push_connection(v: &Vec<IwConnection>, item: IwConnection) {
+    v.push(item);
+}
+
+fn push_integration(v: &Vec<IwIntegration>, item: IwIntegration) {
+    v.push(item);
+}
+
+fn key_method() -> IwMethod {
+    let command: Vec<Str> = Vec::new();
+    let names: Vec<Str> = Vec::new();
+    return IwMethod { kind: 0, id: lit(""), label: lit(""), has_form: false, command: command, names: names };
+}
+
+fn base_integration(id: string, name: string) -> IwIntegration {
+    let methods: Vec<IwMethod> = Vec::new();
+    push_method(&methods, key_method());
+    push_method(&methods, iw_oauth_method(lit("own"), lit("Own OAuth")));
+    let connections: Vec<IwConnection> = Vec::new();
+    push_connection(&connections, IwConnection::Credential(IwCredConnection {
+        id: lit("own1"),
+        label: lit("own label"),
+        method_name: lit("key"),
+        status: None,
+        identity: None,
+    }));
+    return IwIntegration {
+        id: str_from_string(id),
+        name: str_from_string(name),
+        metadata_source: None,
+        methods: methods,
+        connections: connections,
+        experimental_status: None,
+    };
+}
+
+fn build_integrations() -> Vec<IwIntegration> {
+    let v: Vec<IwIntegration> = Vec::new();
+    push_integration(&v, base_integration("p1", "P One"));
+    push_integration(&v, base_integration("p3", "P Three"));
+    push_integration(&v, base_integration("p2", "P Two"));
+    push_integration(&v, base_integration("plain", "Plain"));
+    return v;
+}
+
+fn reg_case(label: string, required: bool, credentials: Vec<IwCredLookup>, credential_entries: Vec<IwCredEntriesLookup>) {
+    let out: Vec<IwIntegration> = iw_register_connect(build_entries(), required, credentials, credential_entries, build_integrations());
+    let s: Str = str_from_string(label);
+    s = str_cat(s, lit(" "));
+    let i: i64 = 0;
+    while i < len(out) {
+        if i > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, integration_canon(out[i]));
+        i = i + 1;
+    }
+    str_println(s);
+}
+
+fn cred_lookup(id: string, value: Option<IwCredential>) -> IwCredLookup {
+    return IwCredLookup { integration_id: str_from_string(id), value: value };
+}
+
+fn cred_entry(id: string, value: IwCredential) -> IwCredentialEntry {
+    return IwCredentialEntry { id: str_from_string(id), integration_id: lit("identity:extra"), label: lit("l"), active: true, value: value };
+}
+
+fn push_cred_entry(v: &Vec<IwCredentialEntry>, item: IwCredentialEntry) {
+    v.push(item);
+}
+
+fn reg_case1() {
+    let empty_creds: Vec<IwCredLookup> = Vec::new();
+    let empty_entries: Vec<IwCredEntriesLookup> = Vec::new();
+    reg_case("reg1", true, empty_creds, empty_entries);
+}
+
+fn reg_case2() {
+    let empty_creds: Vec<IwCredLookup> = Vec::new();
+    let empty_entries: Vec<IwCredEntriesLookup> = Vec::new();
+    reg_case("reg2", false, empty_creds, empty_entries);
+}
+
+fn reg_case3() {
+    let creds: Vec<IwCredLookup> = Vec::new();
+    creds.push(cred_lookup("identity:extra", Some(oauth_cred("oidc", "https://extra.example", "client-3", Some(jwt_ada()), false))));
+    let empty_entries: Vec<IwCredEntriesLookup> = Vec::new();
+    reg_case("reg3", true, creds, empty_entries);
+}
+
+fn reg_cases_a() {
+    reg_case1();
+    reg_case2();
+    reg_case3();
+}
+
+fn reg_fill_entries4(entries4: &Vec<IwCredentialEntry>) {
+    push_cred_entry(entries4, cred_entry("c1", oauth_cred("oidc", "https://extra.example", "client-3", Some(jwt_bob()), false)));
+    push_cred_entry(entries4, cred_entry("c2", IwCredential::Key(IwCredKey { key: lit("k"), metadata: None })));
+    push_cred_entry(entries4, cred_entry("c3", oauth_cred("oidc", "https://extra.example", "client-3", Some(jwt_cid()), false)));
+}
+
+fn reg_fill_lookup4(lookup4: &Vec<IwCredEntriesLookup>) {
+    let empty_entries: Vec<IwCredentialEntry> = Vec::new();
+    let lookup: IwCredEntriesLookup = IwCredEntriesLookup { integration_id: lit("identity:extra"), entries: empty_entries };
+    reg_fill_entries4(&lookup.entries);
+    lookup4.push(lookup);
+}
+
+fn reg_case4() {
+    let lookup4: Vec<IwCredEntriesLookup> = Vec::new();
+    reg_fill_lookup4(&lookup4);
+    let empty_creds4: Vec<IwCredLookup> = Vec::new();
+    reg_case("reg4", true, empty_creds4, lookup4);
+}
+
+fn reg_case5() {
+    let creds5: Vec<IwCredLookup> = Vec::new();
+    creds5.push(cred_lookup("identity:extra", Some(oauth_cred("oidc", "https://extra.example", "client-3", Some(jwt_exp()), false))));
+    let empty_entries5: Vec<IwCredEntriesLookup> = Vec::new();
+    reg_case("reg5", true, creds5, empty_entries5);
+}
+
+fn reg_cases_b() {
+    reg_case4();
+    reg_case5();
+}
+
+fn mcp_case(i: i64, name: Str, server: IwMcpServer) {
+    let s: Str = lit("mcpcred ");
+    s = str_cat(s, num(i));
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, opt_esc(iw_mcp_credentials_integration(name, server)));
+    str_println(s);
+    let reg: Str = lit("NONE");
+    match iw_mcp_registration(build_entries(), name, server) {
+        Some(r) => {
+            reg = esc(r.integration_id);
+            reg = str_cat(reg, lit("|"));
+            reg = str_cat(reg, method_canon(r.method));
+            reg = str_cat(reg, lit("|"));
+            reg = str_cat(reg, opt_esc(r.identity));
+        },
+        None => { reg = lit("NONE"); }
+    }
+    let s2: Str = lit("mcpreg ");
+    s2 = str_cat(s2, num(i));
+    s2 = str_cat(s2, lit(" "));
+    s2 = str_cat(s2, reg);
+    str_println(s2);
+}
+
+fn remote_server(url: string, identity: Option<Str>, oauth: i64) -> IwMcpServer {
+    return IwMcpServer::Remote(IwMcpRemote { url: str_from_string(url), identity: identity, oauth: oauth });
+}
+
+fn mcp_cases() {
+    mcp_case(0, lit("srv"), IwMcpServer::Local);
+    mcp_case(1, lit("srv"), remote_server("https://mcp.example/x", None, 0));
+    mcp_case(2, lit("srv"), remote_server("https://mcp.example/x", None, 1));
+    mcp_case(3, lit("srv"), remote_server("https://mcp.example/x", None, 2));
+    mcp_case(4, lit("srv"), remote_server("https://mcp.example/x", Some(lit("extra")), 0));
+    mcp_case(5, lit("srv"), remote_server("https://mcp.example/x", Some(lit("helper")), 0));
+    mcp_case(6, lit("srv"), remote_server("https://mcp.example/x", Some(lit("ghost")), 0));
+    mcp_case(7, lit("other name"), remote_server("https://mcp.example/x", None, 0));
+    mcp_case(8, lit("srv"), remote_server("https://mcp.example/y", None, 0));
+    let vb: Vec<u8> = Vec::new();
+    vb.push(115);
+    vb.push(195);
+    vb.push(169);
+    vb.push(114);
+    vb.push(118);
+    vb.push(101);
+    vb.push(114);
+    mcp_case(9, str_from_vec(vb), remote_server("https://mcp.example/x", None, 0));
+}
+
+fn main() {
+    shared_cases();
+}
