@@ -1,0 +1,4 @@
+name = "tui_data"
+deps = ["str_util", "json", "tui_effects", "global_paths", "tui_keybind"]
+entry = "src/tui_data.sla"
+oracle = "lib/tui_data.ml"

@@ -1,0 +1,3366 @@
+// Tui_data -- SLA port of lib/tui_data.ml (1426 lines, batch
+// AC2 draft, helping xiaomao; baseline f1f1dd2).
+//
+// Ported so far: DialogOpen session/project shaping, DialogPair
+// load + pair_info shaping, DialogUpdate state (incl. the async
+// cache state machine), experiments / flag resolution,
+// DialogStash parse/write/push/remove (incl. OCaml Hashtbl.hash
+// stash ids), DialogShellOutput polling, DialogUsage state +
+// structured view, diff lines / diff files by source / branch
+// search, stats lines + stats input, turn files, leader
+// timeout, plugin entry assembly inputs, and the usage/settings
+// env wrappers. Remaining: the assembled screens snapshot
+// (screens_of_env) record assembly itself.
+//
+// Heavy dependencies with no SLA crate are documented host
+// two-phase faces: their results are injected as data and the
+// decision logic that consumes them is ported here.
+//   Session_store.list/get/load_uncached, Session.history:
+//     TdSessionRow rows (already listed) + loaded histories.
+//   Project_id.resolve: TdPidLookup directory -> id table.
+//   Sys.file_exists (<canonical>/.git): git_dirs list.
+//   Server_gap.pair_issue: (status, body) pair.
+//   Service.connection_urls: ported faithfully below
+//     (td_connection_urls; interfaces list injected, the
+//     original passes fun () -> []).
+//   Http_engine.request / Sqrequest engine: TdCurlOutcome
+//     (error / curl exit+raw / sqrequest raw); split_head is
+//     ported faithfully below (td_split_head).
+//   Stats_debug.release_url / update_action: ported faithfully
+//     below (td_release_url / td_update_action_notify).
+//   Tui_screens pair_info_of: ported below; default_data /
+//     screens_of_env assembly is the remaining unit.
+//   Tui_feature.parse_patch / stats_of_sessions /
+//     builtin_plugin_entries / sort_plugin_entries /
+//     plugin_entries_of_infos and Plugin.tui_enabled_of_targets:
+//     ported below (TdPluginInfo host rows).
+//   Worktree.git_run: scripted TdGitCall table (args -> code /
+//     stdout / stderr), looked up exactly like the oracle stub.
+//   Filesystem (stash/config read+write, mkdir_p, rename):
+//     TeFs from tui_effects; writes return the new TeFs plus the
+//     kept entries / config, mirroring temp+rename content.
+//   Clock / threads: git cache and update async cache are
+//     explicit state machines with injected now; env lookups
+//     (OPENCODE_FLAGS, OPENCODE_DISABLE_AUTOUPDATE,
+//     OPENCODE_CLI_CONFIG_CONTENT) are injected Option<Str>.
+//   stats_input localtime day labels: injected per message
+//     (TdStatsMessage.day); jan1/from/to are injected ms bits.
+//   diff_files_of_directory's git subprocess: injected patch
+//     text Option (None = spawn failure).
+// Floats in aggregates are u64 bit patterns (GAPS G6), via
+// tui_effects te_parse_float_bits / te_sprintf_2f and local
+// %.0f / %.1f / Float.round / int_of_float helpers.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../tui_effects/src/tui_effects.sla"
+@import "../../global_paths/src/global_paths.sla"
+@import "../../tui_keybind/src/tui_keybind.sla"
+
+// ---------- small helpers ----------
+
+fn td_s(v: string) -> Str {
+    return str_from_string(v);
+}
+
+fn td_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn td_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn td_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+// String.trim.
+fn td_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && td_is_trim_byte(str_byte(s, lo)) {
+        lo = lo + 1;
+    }
+    let hi: u64 = s.len;
+    while hi > lo && td_is_trim_byte(str_byte(s, hi - 1)) {
+        hi = hi - 1;
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+// Http_server.trim: spaces/tabs at the front, space/tab/CR back.
+fn td_http_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && (str_byte(s, lo) == 32 || str_byte(s, lo) == 9) {
+        lo = lo + 1;
+    }
+    let hi: u64 = s.len;
+    while hi > lo && (str_byte(s, hi - 1) == 32 || str_byte(s, hi - 1) == 9 || str_byte(s, hi - 1) == 13) {
+        hi = hi - 1;
+    }
+    if hi <= lo { return td_s(""); };
+    return str_sub(s, lo, hi - lo);
+}
+
+fn td_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+fn td_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(td_lower_byte(str_byte(s, i)) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn td_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    let result: i64 = 0;
+    let done: bool = false;
+    while i < n && !done {
+        let ba: i64 = str_byte(a, i);
+        let bb: i64 = str_byte(b, i);
+        if ba != bb {
+            if ba < bb { result = 0 - 1; } else { result = 1; };
+            done = true;
+        };
+        i = i + 1;
+    }
+    if done { return result; };
+    if a.len < b.len { return 0 - 1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn td_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    let i: u64 = 0;
+    while i < prefix.len {
+        if str_byte(s, i) != str_byte(prefix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn td_ends_with(s: Str, suffix: Str) -> bool {
+    if s.len < suffix.len { return false; };
+    let off: u64 = s.len - suffix.len;
+    let i: u64 = 0;
+    while i < suffix.len {
+        if str_byte(s, off + i) != str_byte(suffix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn td_contains(haystack: Str, needle: Str) -> bool {
+    let h: u64 = haystack.len;
+    let n: u64 = needle.len;
+    if n == 0 { return true; };
+    let i: u64 = 0;
+    while i + n <= h {
+        if str_equal(str_sub(haystack, i, n), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// String.split_on_char (keeps empty parts, incl. trailing).
+fn td_split_char(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == sep {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start, s.len - start));
+    return out;
+}
+
+fn td_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = td_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = td_cat(out, sep); };
+        out = td_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn td_mem_str(v: Str, items: &Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(items) {
+        if str_equal(items[i], v) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn td_index_of(s: Str, byte: i64) -> i64 {
+    return str_find_byte(s, 0, byte);
+}
+
+// Filename.basename (Unix): trailing slashes stripped, then the
+// part after the last slash; "" -> ".", "/" -> "/".
+fn td_basename(name: Str) -> Str {
+    if name.len == 0 { return td_s("."); };
+    let hi: u64 = name.len;
+    while hi > 1 && str_byte(name, hi - 1) == 47 {
+        hi = hi - 1;
+    }
+    let i: u64 = hi;
+    while i > 0 && str_byte(name, i - 1) != 47 {
+        i = i - 1;
+    }
+    if i == hi { return td_s("/"); };
+    return str_sub(name, i, hi - i);
+}
+
+// Filename.dirname (Unix).
+fn td_dirname(name: Str) -> Str {
+    if name.len == 0 { return td_s("."); };
+    let hi: u64 = name.len;
+    while hi > 1 && str_byte(name, hi - 1) == 47 {
+        hi = hi - 1;
+    }
+    let i: u64 = hi;
+    while i > 0 && str_byte(name, i - 1) != 47 {
+        i = i - 1;
+    }
+    if i == 0 { return td_s("."); };
+    let j: u64 = i;
+    while j > 1 && str_byte(name, j - 1) == 47 {
+        j = j - 1;
+    }
+    if j == 0 { return td_s("/"); };
+    return str_sub(name, 0, j);
+}
+
+// Filename.concat (Unix).
+fn td_concat_path(dir: Str, file: Str) -> Str {
+    if dir.len == 0 { return file; };
+    if file.len > 0 && str_byte(file, 0) == 47 { return file; };
+    if str_byte(dir, dir.len - 1) == 47 { return td_cat(dir, file); };
+    return td_cat3(dir, td_s("/"), file);
+}
+
+fn td_is_relative(path: Str) -> bool {
+    return path.len == 0 || str_byte(path, 0) != 47;
+}
+
+fn td_int_str(n: i64) -> Str {
+    return te_int_to_string(n);
+}
+
+// int_of_string_opt for the shapes used here (optional sign,
+// digits; OCaml also allows 0x/underscores -- accepted too via
+// te_parse_float_bits fallback is NOT used; plain decimal only,
+// matching git numstat / leader timeout inputs).
+fn td_int_of_string_opt(s: Str) -> Option<i64> {
+    if s.len == 0 { return None; };
+    let i: u64 = 0;
+    let neg: bool = false;
+    if str_byte(s, 0) == 45 || str_byte(s, 0) == 43 {
+        neg = str_byte(s, 0) == 45;
+        i = 1;
+    };
+    if i >= s.len { return None; };
+    let v: i64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b < 48 || b > 57 { return None; };
+        v = v * 10 + (b - 48);
+        i = i + 1;
+    }
+    if neg { v = 0 - v; };
+    return Some(v);
+}
+
+// ---------- float helpers (bits in/out) ----------
+
+fn td_float_bits(raw: Str) -> u64 {
+    match te_parse_float_bits(raw) {
+        Some(bits) => { return bits; },
+        None => { return 0; }
+    };
+    return 0;
+}
+
+fn td_bits_of_f64(x: f64) -> u64 {
+    return f64_to_bits(x);
+}
+
+fn td_f64_of_bits(bits: u64) -> f64 {
+    return f64_from_bits(bits);
+}
+
+// int_of_float (truncation; out-of-range follows te_ face).
+fn td_int_of_float_bits(bits: u64) -> i64 {
+    let x: f64 = f64_from_bits(bits);
+    if x != x { return 0; };
+    return x as i64;
+}
+
+// Float.round: nearest, ties away from zero. Returns bits.
+fn td_round_bits(bits: u64) -> u64 {
+    let x: f64 = f64_from_bits(bits);
+    if x != x { return bits; };
+    let ax: f64 = x;
+    if ax < 0.0 { ax = 0.0 - ax; };
+    let whole: f64 = (ax as i64) as f64;
+    let frac: f64 = ax - whole;
+    let r: f64 = whole;
+    if frac >= 0.5 { r = whole + 1.0; };
+    if x < 0.0 { r = 0.0 - r; };
+    return f64_to_bits(r);
+}
+
+// Printf "%.0f" (round half to even, via exact bit arithmetic
+// like te_sprintf_2f with scale 1).
+fn td_sprintf_0f(bits: u64) -> Str {
+    let p: TeFloatParts = te_float_parts(bits);
+    if p.kind == 2 { return td_s("nan"); };
+    if p.kind == 1 {
+        if p.neg { return td_s("-inf"); };
+        return td_s("inf");
+    };
+    let n: u64 = 0;
+    if p.mantissa != 0 {
+        let a: u64 = p.mantissa;
+        let s: i64 = p.exp2;
+        if s >= 0 {
+            n = a << (s as u64);
+        } else {
+            let k: u64 = (0 - s) as u64;
+            if k <= 58 {
+                let q: u64 = a >> k;
+                let r: u64 = a & ((1 << k) - 1);
+                let half: u64 = 1 << (k - 1);
+                if r > half { n = q + 1; }
+                else if r == half { n = q + (q & 1); }
+                else { n = q; };
+            };
+        };
+    };
+    let out: Str = td_s("");
+    if p.neg { out = td_cat(out, td_s("-")); };
+    out = td_cat(out, te_u64_to_string(n));
+    return out;
+}
+
+// Printf "%.1f".
+fn td_sprintf_1f(bits: u64) -> Str {
+    let p: TeFloatParts = te_float_parts(bits);
+    if p.kind == 2 { return td_s("nan"); };
+    if p.kind == 1 {
+        if p.neg { return td_s("-inf"); };
+        return td_s("inf");
+    };
+    let n: u64 = 0;
+    if p.mantissa != 0 {
+        let a: u64 = p.mantissa * 5;
+        let s: i64 = p.exp2 + 1;
+        if s >= 0 {
+            n = a << (s as u64);
+        } else {
+            let k: u64 = (0 - s) as u64;
+            if k <= 58 {
+                let q: u64 = a >> k;
+                let r: u64 = a & ((1 << k) - 1);
+                let half: u64 = 1 << (k - 1);
+                if r > half { n = q + 1; }
+                else if r == half { n = q + (q & 1); }
+                else { n = q; };
+            };
+        };
+    };
+    let out: Str = td_s("");
+    if p.neg { out = td_cat(out, td_s("-")); };
+    out = td_cat(out, te_u64_to_string(n / 10));
+    out = td_cat(out, td_s("."));
+    out = td_cat(out, te_u64_to_string(n % 10));
+    return out;
+}
+
+// ---------- OCaml Hashtbl.hash for strings (caml_hash) ----------
+
+fn td_rotl32(x: u64, n: u64) -> u64 {
+    return (((x << n) | (x >> (32 - n))) & 4294967295);
+}
+
+fn td_hash_mix(h: u64, d_in: u64) -> u64 {
+    let d: u64 = (d_in * 3432918353) & 4294967295;
+    d = td_rotl32(d, 15);
+    d = (d * 461845907) & 4294967295;
+    let hh: u64 = h ^ d;
+    hh = td_rotl32(hh, 13);
+    hh = (hh * 5 + 3864292196) & 4294967295;
+    return hh;
+}
+
+fn td_hashtbl_hash(s: Str) -> i64 {
+    let h: u64 = 0;
+    let i: u64 = 0;
+    while i + 4 <= s.len {
+        let d: u64 = (str_byte(s, i) as u64)
+            | ((str_byte(s, i + 1) as u64) << 8)
+            | ((str_byte(s, i + 2) as u64) << 16)
+            | ((str_byte(s, i + 3) as u64) << 24);
+        h = td_hash_mix(h, d);
+        i = i + 4;
+    }
+    if i < s.len {
+        let d: u64 = 0;
+        let shift: u64 = 0;
+        while i < s.len {
+            d = d | ((str_byte(s, i) as u64) << shift);
+            shift = shift + 8;
+            i = i + 1;
+        }
+        h = td_hash_mix(h, d);
+    };
+    h = h ^ (s.len & 4294967295);
+    h = h ^ (h >> 16);
+    h = (h * 2246822507) & 4294967295;
+    h = h ^ (h >> 13);
+    h = (h * 3266489909) & 4294967295;
+    h = h ^ (h >> 16);
+    return (h & 1073741823) as i64;
+}
+
+// ---------- git cache (1s TTL, cap 64 clear) ----------
+// Value carried as Str (the OCaml Obj.t payload); compute is a
+// host face: caller passes the would-be computed value and the
+// step reports whether it was used (computed=true).
+
+struct TdGitCacheEntry {
+    key: Str,
+    at_bits: u64,
+    value: Str,
+}
+
+struct TdGitCache {
+    entries: Vec<TdGitCacheEntry>,
+}
+
+struct TdGitCacheResult {
+    cache: TdGitCache,
+    value: Str,
+    computed: bool,
+}
+
+fn td_git_cache_empty() -> TdGitCache {
+    let entries: Vec<TdGitCacheEntry> = Vec::new();
+    return TdGitCache { entries: entries };
+}
+
+fn td_git_cached(cache: TdGitCache, key: Str, now_bits: u64, computed_value: Str) -> TdGitCacheResult {
+    let now: f64 = f64_from_bits(now_bits);
+    let i: i64 = 0;
+    while i < len(cache.entries) {
+        if str_equal(cache.entries[i].key, key) {
+            let at: f64 = f64_from_bits(cache.entries[i].at_bits);
+            if now - at < 1.0 {
+                let hit_value: Str = cache.entries[i].value;
+                return TdGitCacheResult { cache: cache, value: hit_value, computed: false };
+            };
+        };
+        i = i + 1;
+    }
+    let entries: Vec<TdGitCacheEntry> = cache.entries;
+    if len(entries) >= 64 {
+        let fresh: Vec<TdGitCacheEntry> = Vec::new();
+        entries = fresh;
+    };
+    // Hashtbl.replace: drop any old entry for key, add new.
+    let kept: Vec<TdGitCacheEntry> = Vec::new();
+    let j: i64 = 0;
+    while j < len(entries) {
+        if !str_equal(entries[j].key, key) { kept.push(entries[j]); };
+        j = j + 1;
+    }
+    kept.push(TdGitCacheEntry { key: key, at_bits: now_bits, value: computed_value });
+    return TdGitCacheResult {
+        cache: TdGitCache { entries: kept },
+        value: computed_value,
+        computed: true,
+    };
+}
+
+// ---------- DialogOpen ----------
+
+struct TdProjectInfo {
+    name: Option<Str>,
+    canonical: Str,
+}
+
+struct TdProjectLookup {
+    project_id: Str,
+    info: TdProjectInfo,
+}
+
+fn td_project_lookup(lookups: &Vec<TdProjectLookup>, project_id: Str) -> Option<TdProjectInfo> {
+    let i: i64 = 0;
+    while i < len(lookups) {
+        if str_equal(lookups[i].project_id, project_id) {
+            return Some(lookups[i].info);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+struct TdNameCanonical {
+    name: Option<Str>,
+    canonical: Option<Str>,
+}
+
+// project_name_of; has_lookup=false models project_info=None,
+// lookup=None models a lookup that returned None.
+fn td_project_name_of(has_lookup: bool, lookups: &Vec<TdProjectLookup>, project_id: Str, directory: Str) -> TdNameCanonical {
+    let found: Option<TdProjectInfo> = None;
+    if has_lookup { found = td_project_lookup(lookups, project_id); };
+    match found {
+        Some(info) => {
+            match info.name {
+                Some(name) => {
+                    if name.len != 0 {
+                        return TdNameCanonical { name: Some(name), canonical: Some(info.canonical) };
+                    };
+                    return TdNameCanonical {
+                        name: Some(td_basename(info.canonical)),
+                        canonical: Some(info.canonical),
+                    };
+                },
+                None => {
+                    let base: Str = info.canonical;
+                    if str_equal(info.canonical, td_s("/")) { base = directory; };
+                    return TdNameCanonical {
+                        name: Some(td_basename(base)),
+                        canonical: Some(info.canonical),
+                    };
+                }
+            };
+        },
+        None => {
+            return TdNameCanonical {
+                name: Some(td_basename(directory)),
+                canonical: Some(directory),
+            };
+        }
+    };
+    return TdNameCanonical { name: None, canonical: None };
+}
+
+// One Session_store.list row (host face).
+struct TdSessionRow {
+    id: Str,
+    title: Option<Str>,
+    directory: Str,
+    project_id: Str,
+    updated_ms: i64,
+    parent_id: Option<Str>,
+}
+
+struct TdOpenSession {
+    session_id: Str,
+    title: Str,
+    directory: Str,
+    project_name: Option<Str>,
+    project_canonical: Option<Str>,
+    updated_ms_bits: u64,
+    attention: bool,
+    running: bool,
+    in_tab: bool,
+    parent_id: Option<Str>,
+    archived: bool,
+}
+
+fn td_open_sessions(rows: &Vec<TdSessionRow>, directory: Str, current_id: Option<Str>, tabs: &Vec<Str>, attention: &Vec<Str>, has_lookup: bool, lookups: &Vec<TdProjectLookup>) -> Vec<TdOpenSession> {
+    let out: Vec<TdOpenSession> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) {
+        let row: TdSessionRow = rows[i];
+        let dir: Str = row.directory;
+        if dir.len == 0 { dir = directory; };
+        let nc: TdNameCanonical = td_project_name_of(has_lookup, lookups, row.project_id, dir);
+        let title: Str = td_s("Untitled session");
+        match row.title {
+            Some(t) => { title = t; },
+            None => {}
+        };
+        let running: bool = false;
+        match current_id {
+            Some(cid) => { running = str_equal(cid, row.id); },
+            None => {}
+        };
+        out.push(TdOpenSession {
+            session_id: row.id,
+            title: title,
+            directory: dir,
+            project_name: nc.name,
+            project_canonical: nc.canonical,
+            updated_ms_bits: f64_to_bits(row.updated_ms as f64),
+            attention: td_mem_str(row.id, attention),
+            running: running,
+            in_tab: td_mem_str(row.id, tabs),
+            parent_id: row.parent_id,
+            archived: false,
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+struct TdOpenProject {
+    project_id: Option<Str>,
+    canonical: Str,
+    name: Option<Str>,
+    vcs_git: bool,
+}
+
+struct TdPidLookup {
+    directory: Str,
+    project_id: Str,
+}
+
+fn td_resolve_pid(pids: &Vec<TdPidLookup>, directory: Str) -> Str {
+    let i: i64 = 0;
+    while i < len(pids) {
+        if str_equal(pids[i].directory, directory) {
+            return pids[i].project_id;
+        };
+        i = i + 1;
+    }
+    return td_s("");
+}
+
+// open_projects_of; pids = Project_id.resolve host table,
+// git_dirs = canonical dirs where <canonical>/.git exists.
+fn td_open_projects(directory: Str, sessions: &Vec<TdOpenSession>, has_lookup: bool, lookups: &Vec<TdProjectLookup>, pids: &Vec<TdPidLookup>, git_dirs: &Vec<Str>) -> Vec<TdOpenProject> {
+    let dirs: Vec<Str> = Vec::new();
+    dirs.push(directory);
+    let i: i64 = 0;
+    while i < len(sessions) {
+        dirs.push(sessions[i].directory);
+        i = i + 1;
+    }
+    let seen: Vec<Str> = Vec::new();
+    let uniq: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(dirs) {
+        if !td_mem_str(dirs[j], &seen) {
+            seen.push(dirs[j]);
+            uniq.push(dirs[j]);
+        };
+        j = j + 1;
+    }
+    let out: Vec<TdOpenProject> = Vec::new();
+    let k: i64 = 0;
+    while k < len(uniq) {
+        let dir: Str = uniq[k];
+        let pid: Str = td_resolve_pid(pids, dir);
+        let name: Option<Str> = None;
+        let canonical: Str = dir;
+        let found: Option<TdProjectInfo> = None;
+        if has_lookup { found = td_project_lookup(lookups, pid); };
+        match found {
+            Some(info) => {
+                canonical = info.canonical;
+                match info.name {
+                    Some(n) => {
+                        if n.len != 0 { name = Some(n); }
+                        else { name = Some(td_basename(info.canonical)); };
+                    },
+                    None => { name = Some(td_basename(info.canonical)); }
+                };
+            },
+            None => {
+                name = Some(td_basename(dir));
+                canonical = dir;
+            }
+        };
+        out.push(TdOpenProject {
+            project_id: Some(pid),
+            canonical: canonical,
+            name: name,
+            vcs_git: td_mem_str(canonical, git_dirs),
+        });
+        k = k + 1;
+    }
+    return out;
+}
+
+// open_matched_id_of_filter; found_id = Session_store.get result id.
+fn td_open_matched_id(filter: Str, found_id: Option<Str>) -> Option<Str> {
+    let id: Str = td_trim(filter);
+    if id.len > 4 && str_equal(str_sub(id, 0, 4), td_s("ses_")) {
+        match found_id {
+            Some(fid) => {
+                if str_equal(fid, id) { return Some(id); };
+                return None;
+            },
+            None => { return None; }
+        };
+    };
+    return None;
+}
+
+// ---------- DialogPair ----------
+
+struct TdPairInfo {
+    links: Vec<Str>,
+    localhost: Option<Str>,
+    minutes: i64,
+    loopback: bool,
+}
+
+enum TdPairLoad {
+    TdPairLoading,
+    TdPairFailed(Str),
+    TdPairLoaded(TdPairInfo),
+}
+
+fn td_pair_link(code: Str, url: Str) -> Str {
+    let base: Str = url;
+    if url.len > 0 && str_byte(url, url.len - 1) == 47 {
+        base = str_sub(url, 0, url.len - 1);
+    };
+    return td_cat3(base, td_s("/auth/connect/"), code);
+}
+
+// Tui_screens.url_hostname.
+fn td_url_hostname(url: Str) -> Str {
+    let slash: i64 = td_index_of(url, 47);
+    if slash < 0 { return url; };
+    let after_scheme: i64 = 0;
+    let i: i64 = 0;
+    let found: bool = false;
+    while i + 2 < (url.len as i64) && !found {
+        if str_equal(str_sub(url, i as u64, 3), td_s("://")) {
+            after_scheme = i + 3;
+            found = true;
+        } else {
+            i = i + 1;
+        };
+    }
+    if !found { after_scheme = 0; };
+    let rest: Str = str_sub(url, after_scheme as u64, url.len - (after_scheme as u64));
+    let end: i64 = td_index_of(rest, 47);
+    let authority: Str = rest;
+    if end >= 0 { authority = str_sub(rest, 0, end as u64); };
+    if authority.len > 0 && str_byte(authority, 0) == 91 {
+        let close: i64 = td_index_of(authority, 93);
+        if close >= 0 {
+            return str_sub(authority, 0, (close as u64) + 1);
+        };
+        return authority;
+    };
+    let colon: i64 = td_index_of(authority, 58);
+    if colon >= 0 {
+        return str_sub(authority, 0, colon as u64);
+    };
+    return authority;
+}
+
+// Tui_screens.pair_info_of, ported faithfully.
+fn td_pair_info_of(urls: &Vec<Str>, code: Str, expires_in: i64) -> TdPairInfo {
+    let links: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(urls) {
+        links.push(td_pair_link(code, urls[i]));
+        i = i + 1;
+    }
+    let localhost: Option<Str> = None;
+    if len(urls) > 0 {
+        let first: Str = urls[0];
+        let hostname: Str = td_url_hostname(first);
+        let idx: i64 = 0;
+        let searching: bool = true;
+        while searching {
+            if str_equal(str_sub(first, idx as u64, hostname.len), hostname) {
+                searching = false;
+            } else {
+                idx = idx + 1;
+            };
+        }
+        let replaced: Str = td_cat3(
+            str_sub(first, 0, idx as u64),
+            td_s("localhost"),
+            str_sub(first, (idx as u64) + hostname.len, first.len - (idx as u64) - hostname.len));
+        localhost = Some(td_pair_link(code, replaced));
+    };
+    let loopback: bool = false;
+    let j: i64 = 0;
+    while j < len(urls) {
+        let host: Str = td_url_hostname(urls[j]);
+        if str_equal(host, td_s("localhost")) || str_equal(host, td_s("127.0.0.1")) || str_equal(host, td_s("[::1]")) {
+            loopback = true;
+        };
+        j = j + 1;
+    }
+    let minutes: i64 = td_int_of_float_bits(td_round_bits(f64_to_bits((expires_in as f64) / 60.0)));
+    return TdPairInfo {
+        links: links,
+        localhost: localhost,
+        minutes: minutes,
+        loopback: loopback,
+    };
+}
+
+fn td_json_find_str(body: &JsonT, key: string) -> Option<Str> {
+    match json_find(td_s(key), body) {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { return Some(s); },
+                _ => { return None; }
+            };
+        },
+        None => { return None; }
+    };
+    return None;
+}
+
+// pair_load_of; (status, body) = Server_gap.pair_issue host face.
+fn td_pair_load(urls: &Vec<Str>, status: i64, body_text: Str) -> TdPairLoad {
+    let body: JsonT = JsonT::JNull;
+    match jsonm_parse(body_text) {
+        Some(j) => { body = j; },
+        None => {}
+    };
+    let code: Option<Str> = td_json_find_str(&body, "code");
+    let expires_raw: Option<Str> = None;
+    match json_find(td_s("expires_in"), &body) {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(raw) => { expires_raw = Some(raw); },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    if status == 200 {
+        match code {
+            Some(code_str) => {
+                match expires_raw {
+                    Some(raw) => {
+                        let expires_in: i64 = td_int_of_float_bits(td_float_bits(raw));
+                        return TdPairLoad::TdPairLoaded(td_pair_info_of(urls, code_str, expires_in));
+                    },
+                    None => {}
+                };
+            },
+            None => {}
+        };
+    };
+    let message: Option<Str> = td_json_find_str(&body, "message");
+    match message {
+        Some(m) => { return TdPairLoad::TdPairFailed(m); },
+        None => {}
+    };
+    match json_find(td_s("error"), &body) {
+        Some(err) => {
+            match td_json_find_str(&err, "message") {
+                Some(m) => { return TdPairLoad::TdPairFailed(m); },
+                None => { return TdPairLoad::TdPairFailed(td_s("Pairing is unavailable")); }
+            };
+        },
+        None => { return TdPairLoad::TdPairFailed(td_s("Pairing is unavailable")); }
+    };
+    return TdPairLoad::TdPairFailed(td_s("Pairing is unavailable"));
+}
+
+// Service.connection_urls, ported faithfully; interfaces are
+// injected entries (the original call passes fun () -> []).
+struct TdInterface {
+    address: Str,
+    family: Str,
+    internal: bool,
+}
+
+fn td_connection_urls(value: Str, requested_hostname: Option<Str>, interfaces: &Vec<TdInterface>) -> Vec<Str> {
+    let scheme_end: i64 = 0;
+    let colon: i64 = td_index_of(value, 58);
+    if colon >= 0 {
+        let avail: u64 = value.len - (colon as u64);
+        let take: u64 = 3;
+        if avail < 3 { take = avail; };
+        if str_equal(str_sub(value, colon as u64, take), td_s("://")) {
+            scheme_end = colon + 3;
+        };
+    };
+    let rest: Str = str_sub(value, scheme_end as u64, value.len - (scheme_end as u64));
+    let slash: i64 = td_index_of(rest, 47);
+    let authority: Str = rest;
+    let suffix: Str = td_s("");
+    if slash >= 0 {
+        authority = str_sub(rest, 0, slash as u64);
+        suffix = str_sub(rest, slash as u64, rest.len - (slash as u64));
+    };
+    let hostname: Str = authority;
+    let port: Str = td_s("");
+    if authority.len > 0 && str_byte(authority, 0) == 91 {
+        let close: i64 = td_index_of(authority, 93);
+        if close >= 0 {
+            hostname = str_sub(authority, 0, (close as u64) + 1);
+            port = str_sub(authority, (close as u64) + 1, authority.len - (close as u64) - 1);
+        };
+    } else {
+        let c: i64 = td_index_of(authority, 58);
+        if c >= 0 {
+            hostname = str_sub(authority, 0, c as u64);
+            port = str_sub(authority, c as u64, authority.len - (c as u64));
+        };
+    };
+    let requested: Str = hostname;
+    match requested_hostname {
+        Some(r) => { requested = r; },
+        None => {}
+    };
+    let family: Option<Str> = None;
+    if str_equal(requested, td_s("0.0.0.0")) { family = Some(td_s("IPv4")); }
+    else if str_equal(requested, td_s("::")) || str_equal(requested, td_s("[::]")) { family = Some(td_s("IPv6")); };
+    match family {
+        None => {
+            let out: Vec<Str> = Vec::new();
+            out.push(value);
+            return out;
+        },
+        Some(fam) => {
+            let build_prefix: Str = str_sub(value, 0, scheme_end as u64);
+            let loopback_host: Str = td_s("127.0.0.1");
+            if str_equal(fam, td_s("IPv6")) { loopback_host = td_s("[::1]"); };
+            let loopback: Str = td_build_url(build_prefix, loopback_host, port, suffix);
+            let out: Vec<Str> = Vec::new();
+            out.push(loopback);
+            let i: i64 = 0;
+            while i < len(interfaces) {
+                let e: TdInterface = interfaces[i];
+                if !e.internal && str_equal(e.family, fam) {
+                    let host: Str = e.address;
+                    if str_equal(fam, td_s("IPv6")) {
+                        host = td_cat3(td_s("["), e.address, td_s("]"));
+                    };
+                    let url: Str = td_build_url(build_prefix, host, port, suffix);
+                    if !str_equal(url, loopback) && !td_mem_str(url, &out) {
+                        out.push(url);
+                    };
+                };
+                i = i + 1;
+            }
+            return out;
+        }
+    };
+    let out2: Vec<Str> = Vec::new();
+    return out2;
+}
+
+fn td_build_url(prefix: Str, host: Str, port: Str, suffix: Str) -> Str {
+    let url: Str = td_cat(td_cat3(prefix, host, port), suffix);
+    if td_ends_with(url, td_s("/")) {
+        return str_sub(url, 0, url.len - 1);
+    };
+    return url;
+}
+
+// server_urls.
+fn td_server_urls(hostname: Option<Str>, port: i64) -> Vec<Str> {
+    let host: Str = td_s("127.0.0.1");
+    match hostname {
+        Some(h) => { host = h; },
+        None => {}
+    };
+    let value: Str = td_cat3(td_s("http://"), host, td_cat(td_s(":"), td_int_str(port)));
+    let interfaces: Vec<TdInterface> = Vec::new();
+    return td_connection_urls(value, hostname, &interfaces);
+}
+
+// ---------- DialogUpdate ----------
+
+enum TdUpdateState {
+    TdUpdateChecking,
+    TdUpdateAvailableVersion(Str),
+    TdUpdateCurrent,
+    TdUpdateCheckFailed(Str),
+}
+
+// Http_engine.split_head, ported faithfully (status, body).
+struct TdSplitHead {
+    found: bool,
+    status: i64,
+    body: Str,
+}
+
+fn td_find_header_end(raw: Str) -> TdSplitHead {
+    let i: u64 = 0;
+    while i < raw.len {
+        if i + 4 <= raw.len && str_equal(str_sub(raw, i, 4), td_s("\r\n\r\n")) {
+            return TdSplitHead { found: true, status: i as i64, body: td_s("4") };
+        };
+        if i + 2 <= raw.len && str_equal(str_sub(raw, i, 2), td_s("\n\n")) {
+            return TdSplitHead { found: true, status: i as i64, body: td_s("2") };
+        };
+        i = i + 1;
+    }
+    return TdSplitHead { found: false, status: 0, body: td_s("") };
+}
+
+fn td_split_head(raw_in: Str) -> TdSplitHead {
+    let raw: Str = raw_in;
+    let guard: i64 = 0;
+    while guard < 64 {
+        guard = guard + 1;
+        let fe: TdSplitHead = td_find_header_end(raw);
+        if !fe.found {
+            return TdSplitHead { found: false, status: 0, body: td_s("") };
+        };
+        let index: u64 = fe.status as u64;
+        let sep: u64 = 2;
+        if str_equal(fe.body, td_s("4")) { sep = 4; };
+        let head: Str = str_sub(raw, 0, index);
+        let body: Str = str_sub(raw, index + sep, raw.len - index - sep);
+        let lines: Vec<Str> = td_split_char(head, 10);
+        let trimmed: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(lines) {
+            trimmed.push(td_trim(lines[i]));
+            i = i + 1;
+        }
+        if len(trimmed) == 0 {
+            return TdSplitHead { found: false, status: 0, body: td_s("") };
+        };
+        let status_line: Str = trimmed[0];
+        let parts: Vec<Str> = td_split_char(status_line, 32);
+        if len(parts) < 2 {
+            return TdSplitHead { found: false, status: 0, body: td_s("") };
+        };
+        match td_int_of_string_opt(parts[1]) {
+            Some(code) => {
+                if code >= 100 && code < 200 {
+                    raw = body;
+                } else if code == 200 && td_contains(td_lowercase(status_line), td_s("connection established")) {
+                    raw = body;
+                } else {
+                    return TdSplitHead { found: true, status: code, body: body };
+                };
+            },
+            None => {
+                return TdSplitHead { found: false, status: 0, body: td_s("") };
+            }
+        };
+    }
+    return TdSplitHead { found: false, status: 0, body: td_s("") };
+}
+
+// curl_fetch host outcome: kind 0 = engine error, 1 = curl
+// engine (exit_zero + raw), 2 = sqrequest engine (raw).
+struct TdCurlOutcome {
+    kind: i64,
+    exit_zero: bool,
+    raw: Str,
+}
+
+struct TdFetchResult {
+    ok: bool,
+    text: Str,
+}
+
+fn td_curl_fetch(outcome: TdCurlOutcome) -> TdFetchResult {
+    if outcome.kind == 0 {
+        return TdFetchResult { ok: false, text: td_s("curl unavailable") };
+    };
+    if outcome.kind == 1 {
+        if outcome.exit_zero {
+            return TdFetchResult { ok: true, text: outcome.raw };
+        };
+        return TdFetchResult { ok: false, text: td_s("update check failed") };
+    };
+    let split: TdSplitHead = td_split_head(outcome.raw);
+    if split.found && split.status >= 200 && split.status < 300 {
+        return TdFetchResult { ok: true, text: split.body };
+    };
+    return TdFetchResult { ok: false, text: td_s("update check failed") };
+}
+
+// Stats_debug.release_url for artifact cli, method None,
+// brew_core false (the only call shape in tui_data).
+fn td_release_url(channel: Str, current: Str) -> Str {
+    return td_cat3(
+        td_cat3(td_s("https://opencode.ai/update/api/"), channel, td_s("/cli/npm?current=")),
+        current, td_s(""));
+}
+
+fn td_is_digits(s: Str) -> bool {
+    if s.len == 0 { return false; };
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b < 48 || b > 57 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn td_is_ident(s: Str) -> bool {
+    if s.len == 0 { return false; };
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        let ok: bool = (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 45;
+        if !ok { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+struct TdReleaseVersion {
+    valid: bool,
+    core: Str,
+    prerelease: Vec<Str>,
+}
+
+fn td_invalid_component(v: Str) -> bool {
+    if v.len > 1 && str_byte(v, 0) == 48 { return true; };
+    if v.len > 16 { return true; };
+    if v.len == 16 && td_compare(v, td_s("9007199254740991")) > 0 { return true; };
+    return false;
+}
+
+// Stats_debug.parse_release_version, ported faithfully.
+fn td_parse_release_version(input: Str) -> TdReleaseVersion {
+    let empty: Vec<Str> = Vec::new();
+    if input.len > 256 {
+        return TdReleaseVersion { valid: false, core: td_s(""), prerelease: empty };
+    };
+    let s: Str = td_trim(input);
+    if td_starts_with(s, td_s("v")) {
+        s = str_sub(s, 1, s.len - 1);
+    };
+    let core_part: Str = s;
+    let rest: Option<Str> = None;
+    let dash: i64 = td_index_of(s, 45);
+    if dash >= 0 {
+        core_part = str_sub(s, 0, dash as u64);
+        rest = Some(str_sub(s, (dash as u64) + 1, s.len - (dash as u64) - 1));
+    } else {
+        let plus: i64 = td_index_of(s, 43);
+        if plus >= 0 {
+            core_part = str_sub(s, 0, plus as u64);
+            rest = Some(td_cat(td_s("+"), str_sub(s, (plus as u64) + 1, s.len - (plus as u64) - 1)));
+        };
+    };
+    let prerelease_part: Option<Str> = None;
+    let build_part: Option<Str> = None;
+    match rest {
+        None => {},
+        Some(r) => {
+            if td_starts_with(r, td_s("+")) {
+                build_part = Some(str_sub(r, 1, r.len - 1));
+            } else {
+                let plus: i64 = td_index_of(r, 43);
+                if plus >= 0 {
+                    prerelease_part = Some(str_sub(r, 0, plus as u64));
+                    build_part = Some(str_sub(r, (plus as u64) + 1, r.len - (plus as u64) - 1));
+                } else {
+                    prerelease_part = Some(r);
+                };
+            };
+        }
+    };
+    let parts: Vec<Str> = td_split_char(core_part, 46);
+    if len(parts) != 3 {
+        return TdReleaseVersion { valid: false, core: td_s(""), prerelease: empty };
+    };
+    let major: Str = parts[0];
+    let minor: Str = parts[1];
+    let patch: Str = parts[2];
+    if !td_is_digits(major) || !td_is_digits(minor) || !td_is_digits(patch) {
+        return TdReleaseVersion { valid: false, core: td_s(""), prerelease: empty };
+    };
+    if td_invalid_component(major) || td_invalid_component(minor) || td_invalid_component(patch) {
+        return TdReleaseVersion { valid: false, core: td_s(""), prerelease: empty };
+    };
+    let prerelease: Vec<Str> = Vec::new();
+    let pre_ok: bool = true;
+    match prerelease_part {
+        None => {},
+        Some(p) => {
+            let ids: Vec<Str> = td_split_char(p, 46);
+            let i: i64 = 0;
+            while i < len(ids) {
+                let id: Str = ids[i];
+                if !td_is_ident(id) { pre_ok = false; };
+                if id.len > 1 && str_byte(id, 0) == 48 && td_is_digits(id) { pre_ok = false; };
+                prerelease.push(id);
+                i = i + 1;
+            }
+        }
+    };
+    if !pre_ok {
+        return TdReleaseVersion { valid: false, core: td_s(""), prerelease: empty };
+    };
+    let build_ok: bool = true;
+    match build_part {
+        None => {},
+        Some(b) => {
+            let ids: Vec<Str> = td_split_char(b, 46);
+            let i: i64 = 0;
+            while i < len(ids) {
+                if !td_is_ident(ids[i]) { build_ok = false; };
+                i = i + 1;
+            }
+        }
+    };
+    if !build_ok {
+        return TdReleaseVersion { valid: false, core: td_s(""), prerelease: empty };
+    };
+    return TdReleaseVersion {
+        valid: true,
+        core: td_cat3(td_cat3(major, td_s("."), minor), td_s("."), patch),
+        prerelease: prerelease,
+    };
+}
+
+fn td_same_release(a: TdReleaseVersion, b: TdReleaseVersion) -> bool {
+    if !str_equal(a.core, b.core) { return false; };
+    if len(a.prerelease) != len(b.prerelease) { return false; };
+    let i: i64 = 0;
+    while i < len(a.prerelease) {
+        let x: Str = a.prerelease[i];
+        let y: Str = b.prerelease[i];
+        let same: bool = str_equal(x, y);
+        if !same && td_is_digits(x) && td_is_digits(y) {
+            same = td_float_bits(x) == td_float_bits(y);
+        };
+        if !same { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Stats_debug.update_action with Policy_notify == Action_notify.
+fn td_update_action_notify(current: Str, latest: Str) -> bool {
+    let c: TdReleaseVersion = td_parse_release_version(current);
+    let l: TdReleaseVersion = td_parse_release_version(latest);
+    if c.valid && l.valid && !td_same_release(c, l) {
+        return true;
+    };
+    return false;
+}
+
+// update_state_of_check; disable_env = OPENCODE_DISABLE_AUTOUPDATE,
+// fetch = injected fetch result for td_release_url(channel,current).
+fn td_update_state_of_check(disable_env: Option<Str>, current: Str, fetch: TdFetchResult) -> TdUpdateState {
+    match disable_env {
+        Some(v) => {
+            let lv: Str = td_lowercase(v);
+            if str_equal(lv, td_s("1")) || str_equal(lv, td_s("true")) {
+                return TdUpdateState::TdUpdateCurrent;
+            };
+        },
+        None => {}
+    };
+    if !fetch.ok {
+        return TdUpdateState::TdUpdateCheckFailed(fetch.text);
+    };
+    match jsonm_parse(fetch.text) {
+        Some(json) => {
+            match td_json_find_str(&json, "version") {
+                Some(latest) => {
+                    if td_update_action_notify(current, latest) {
+                        return TdUpdateState::TdUpdateAvailableVersion(latest);
+                    };
+                    return TdUpdateState::TdUpdateCurrent;
+                },
+                None => {
+                    return TdUpdateState::TdUpdateCheckFailed(td_s("Invalid update response"));
+                }
+            };
+        },
+        None => {
+            return TdUpdateState::TdUpdateCheckFailed(td_s("Invalid update response"));
+        }
+    };
+    return TdUpdateState::TdUpdateCurrent;
+}
+
+// update_state_async / update_pending state machine. The host
+// runs the spawned check and calls td_update_async_land.
+struct TdUpdateCacheEntry {
+    key: Str,
+    state: TdUpdateState,
+}
+
+struct TdUpdateAsync {
+    cache: Vec<TdUpdateCacheEntry>,
+    inflight: Vec<Str>,
+}
+
+struct TdUpdateAsyncResult {
+    machine: TdUpdateAsync,
+    state: TdUpdateState,
+    spawn: bool,
+}
+
+fn td_update_async_empty() -> TdUpdateAsync {
+    let cache: Vec<TdUpdateCacheEntry> = Vec::new();
+    let inflight: Vec<Str> = Vec::new();
+    return TdUpdateAsync { cache: cache, inflight: inflight };
+}
+
+fn td_update_key(channel: Str, current: Str) -> Str {
+    let nul: Vec<u8> = Vec::new();
+    nul.push(0);
+    return td_cat3(channel, str_from_vec(nul), current);
+}
+
+fn td_update_state_async(machine: TdUpdateAsync, channel: Str, current: Str) -> TdUpdateAsyncResult {
+    let key: Str = td_update_key(channel, current);
+    let cached: Option<TdUpdateState> = None;
+    let i: i64 = 0;
+    while i < len(machine.cache) {
+        if str_equal(machine.cache[i].key, key) {
+            cached = Some(machine.cache[i].state);
+        };
+        i = i + 1;
+    }
+    let spawn: bool = false;
+    match cached {
+        None => {
+            if !td_mem_str(key, &machine.inflight) { spawn = true; };
+        },
+        Some(_) => {}
+    };
+    let inflight: Vec<Str> = machine.inflight;
+    if spawn { inflight.push(key); };
+    let state: TdUpdateState = TdUpdateState::TdUpdateCurrent;
+    match cached {
+        Some(s) => { state = s; },
+        None => {}
+    };
+    return TdUpdateAsyncResult {
+        machine: TdUpdateAsync { cache: machine.cache, inflight: inflight },
+        state: state,
+        spawn: spawn,
+    };
+}
+
+fn td_update_async_land(machine: TdUpdateAsync, channel: Str, current: Str, state: TdUpdateState) -> TdUpdateAsync {
+    let key: Str = td_update_key(channel, current);
+    let cache: Vec<TdUpdateCacheEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(machine.cache) {
+        if !str_equal(machine.cache[i].key, key) { cache.push(machine.cache[i]); };
+        i = i + 1;
+    }
+    cache.push(TdUpdateCacheEntry { key: key, state: state });
+    let inflight: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(machine.inflight) {
+        if !str_equal(machine.inflight[j], key) { inflight.push(machine.inflight[j]); };
+        j = j + 1;
+    }
+    return TdUpdateAsync { cache: cache, inflight: inflight };
+}
+
+fn td_update_pending(machine: TdUpdateAsync) -> bool {
+    return len(machine.inflight) > 0;
+}
+
+// ---------- DialogExperiments / TUI config ----------
+
+fn td_tui_config_path(paths: GlobalPaths) -> Str {
+    return td_concat_path(paths.config, td_s("cli.json"));
+}
+
+struct TdExperiment {
+    key: Str,
+    value: bool,
+}
+
+fn td_experiments_config_of(config: &JsonT) -> Vec<TdExperiment> {
+    let out: Vec<TdExperiment> = Vec::new();
+    let path: Vec<Str> = Vec::new();
+    path.push(td_s("experimental"));
+    match te_get_path(json_t_clone(config), path) {
+        Some(v) => {
+            match v {
+                JsonT::JObject(fields) => {
+                    let i: i64 = 0;
+                    while i < len(fields) {
+                        match fields[i].value {
+                            JsonT::JBool(b) => {
+                                out.push(TdExperiment { key: fields[i].key, value: b });
+                            },
+                            _ => {}
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    return out;
+}
+
+// flag_source_env; flags_env = OPENCODE_FLAGS.
+fn td_flag_source_env(flags_env: Option<Str>, flag: Str) -> bool {
+    match flags_env {
+        None => { return false; },
+        Some(raw) => {
+            let items: Vec<Str> = td_split_char(raw, 44);
+            let i: i64 = 0;
+            while i < len(items) {
+                let item: Str = td_trim(items[i]);
+                if str_equal(item, flag) || str_equal(item, td_cat(td_s("-"), flag)) || str_equal(item, td_s("all")) {
+                    return true;
+                };
+                i = i + 1;
+            }
+            return false;
+        }
+    };
+    return false;
+}
+
+fn td_flag_enabled_of(flags_env: Option<Str>, config: &JsonT, channel: Str, flag: Str) -> bool {
+    if td_flag_source_env(flags_env, flag) {
+        match flags_env {
+            Some(raw) => {
+                let raw_items: Vec<Str> = td_split_char(raw, 44);
+                let items: Vec<Str> = Vec::new();
+                let i: i64 = 0;
+                while i < len(raw_items) {
+                    items.push(td_trim(raw_items[i]));
+                    i = i + 1;
+                }
+                if td_mem_str(td_cat(td_s("-"), flag), &items) {
+                    return false;
+                };
+                return td_mem_str(flag, &items) || td_mem_str(td_s("all"), &items);
+            },
+            None => { return false; }
+        };
+    };
+    let experiments: Vec<TdExperiment> = td_experiments_config_of(config);
+    let i: i64 = 0;
+    while i < len(experiments) {
+        if str_equal(experiments[i].key, flag) {
+            return experiments[i].value;
+        };
+        i = i + 1;
+    }
+    return str_equal(channel, td_s("local")) || str_equal(channel, td_s("dev"));
+}
+
+// save_experiment over TeFs: set_path, mkdir_p dirname, write
+// tmp (Json.to_string + "\n"), rename over path. Returns the
+// new fs and the new config.
+struct TdSaveExperimentResult {
+    fs: TeFs,
+    config: JsonT,
+}
+
+fn td_save_experiment(fs: TeFs, path: Str, config: JsonT, id: Str, next: bool) -> TdSaveExperimentResult {
+    let setpath: Vec<Str> = Vec::new();
+    setpath.push(td_s("experimental"));
+    setpath.push(id);
+    let new_config: JsonT = te_set_path(config, setpath, JsonT::JBool(next));
+    let mk: TeMkdirResult = te_mkdir_p(fs, td_dirname(path));
+    let content: Str = td_cat(jsonm_to_string(&new_config), td_s("\n"));
+    let fs2: TeFs = te_fs_write(mk.fs, path, content);
+    return TdSaveExperimentResult { fs: fs2, config: new_config };
+}
+
+// ---------- DialogStash ----------
+
+fn td_max_stash_entries() -> i64 { return 50; }
+
+fn td_stash_path(paths: GlobalPaths) -> Str {
+    return td_concat_path(paths.state, td_s("prompt-stash.jsonl"));
+}
+
+struct TdStashEntry {
+    stash_id: Str,
+    text: Str,
+    timestamp_bits: u64,
+}
+
+fn td_stash_cap(entries: Vec<TdStashEntry>) -> Vec<TdStashEntry> {
+    let count: i64 = len(entries);
+    if count <= 50 { return entries; };
+    let out: Vec<TdStashEntry> = Vec::new();
+    let i: i64 = count - 50;
+    while i < count {
+        out.push(entries[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// parse_stash: JSONL {prompt:{text}, timestamp}, invalid lines
+// dropped, last 50 kept; stash id uses Hashtbl.hash (td_hashtbl_hash).
+fn td_parse_stash(text: Str) -> Vec<TdStashEntry> {
+    let out: Vec<TdStashEntry> = Vec::new();
+    let lines: Vec<Str> = td_split_char(text, 10);
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        i = i + 1;
+        if td_trim(line).len == 0 { continue; };
+        match jsonm_parse(line) {
+            None => {},
+            Some(json) => {
+                match json_find(td_s("prompt"), &json) {
+                    None => {},
+                    Some(prompt) => {
+                        match json_find(td_s("timestamp"), &json) {
+                            None => {},
+                            Some(ts) => {
+                                match ts {
+                                    JsonT::JNumber(raw) => {
+                                        match td_json_find_str(&prompt, "text") {
+                                            None => {},
+                                            Some(entry_text) => {
+                                                let stash_id: Str = td_cat3(
+                                                    td_cat(td_s("stash-"), raw),
+                                                    td_s("-"),
+                                                    td_int_str(td_hashtbl_hash(entry_text)));
+                                                out.push(TdStashEntry {
+                                                    stash_id: stash_id,
+                                                    text: entry_text,
+                                                    timestamp_bits: td_float_bits(raw),
+                                                });
+                                            }
+                                        };
+                                    },
+                                    _ => {}
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+    }
+    return td_stash_cap(out);
+}
+
+fn td_load_stash(fs: TeFs, path: Str) -> Vec<TdStashEntry> {
+    match te_read_file(fs, path) {
+        None => {
+            let empty: Vec<TdStashEntry> = Vec::new();
+            return empty;
+        },
+        Some(text) => { return td_parse_stash(text); }
+    };
+    let empty2: Vec<TdStashEntry> = Vec::new();
+    return empty2;
+}
+
+struct TdWriteStashResult {
+    fs: TeFs,
+    kept: Vec<TdStashEntry>,
+}
+
+// write_stash over TeFs: mkdir_p dirname, write tmp content
+// (Json.to_string per entry + newline), rename over path.
+fn td_write_stash(fs: TeFs, path: Str, entries: Vec<TdStashEntry>) -> TdWriteStashResult {
+    let mk: TeMkdirResult = te_mkdir_p(fs, td_dirname(path));
+    let kept: Vec<TdStashEntry> = td_stash_cap(entries);
+    let content: Str = td_s("");
+    let i: i64 = 0;
+    while i < len(kept) {
+        let prompt_fields: Vec<JsonTField> = Vec::new();
+        prompt_fields.push(JsonTField { key: td_s("text"), value: JsonT::JString(kept[i].text) });
+        let fields: Vec<JsonTField> = Vec::new();
+        fields.push(JsonTField { key: td_s("prompt"), value: JsonT::JObject(prompt_fields) });
+        fields.push(JsonTField {
+            key: td_s("timestamp"),
+            value: JsonT::JNumber(td_sprintf_0f(kept[i].timestamp_bits)),
+        });
+        let json: JsonT = JsonT::JObject(fields);
+        content = td_cat3(content, jsonm_to_string(&json), td_s("\n"));
+        i = i + 1;
+    }
+    let fs2: TeFs = te_fs_write(mk.fs, path, content);
+    return TdWriteStashResult { fs: fs2, kept: kept };
+}
+
+// stash_push re-reads first; now_ms is float bits.
+fn td_stash_push(fs: TeFs, path: Str, now_bits: u64, text: Str) -> TdWriteStashResult {
+    let entries: Vec<TdStashEntry> = td_load_stash(fs, path);
+    let stash_id: Str = td_cat3(
+        td_cat(td_s("stash-"), td_sprintf_0f(now_bits)),
+        td_s("-"),
+        td_int_str(td_hashtbl_hash(text)));
+    entries.push(TdStashEntry { stash_id: stash_id, text: text, timestamp_bits: now_bits });
+    return td_write_stash(fs, path, entries);
+}
+
+fn td_stash_remove(fs: TeFs, path: Str, stash_id: Str) -> TdWriteStashResult {
+    let entries: Vec<TdStashEntry> = td_load_stash(fs, path);
+    let kept: Vec<TdStashEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if !str_equal(entries[i].stash_id, stash_id) {
+            kept.push(entries[i]);
+        };
+        i = i + 1;
+    }
+    return td_write_stash(fs, path, kept);
+}
+
+// ---------- DialogShellOutput polling ----------
+
+fn td_shell_page_bytes() -> i64 { return 65536; }
+fn td_shell_poll_interval_ms() -> i64 { return 1000; }
+
+struct TdShellPoll {
+    cursor: Option<i64>,
+    output: Str,
+    omitted: bool,
+    missing: bool,
+    error: Option<Str>,
+}
+
+fn td_shell_poll_init() -> TdShellPoll {
+    return TdShellPoll {
+        cursor: None,
+        output: td_s(""),
+        omitted: false,
+        missing: false,
+        error: None,
+    };
+}
+
+struct TdShellPage {
+    page_output: Str,
+    page_cursor: i64,
+    page_size: i64,
+}
+
+struct TdShellStepResult {
+    poll: TdShellPoll,
+    more: bool,
+}
+
+fn td_shell_poll_step(poll: TdShellPoll, head_size: i64, page: TdShellPage) -> TdShellStepResult {
+    let cursor: i64 = 0;
+    let omitted: bool = poll.omitted;
+    match poll.cursor {
+        Some(c) => { cursor = c; },
+        None => {
+            let start: i64 = head_size - 65536;
+            if start < 0 { start = 0; };
+            cursor = start;
+            omitted = start > 0;
+        }
+    };
+    let advanced: bool = page.page_cursor > cursor;
+    let joined: Str = td_cat(poll.output, page.page_output);
+    if joined.len > 65536 { omitted = true; };
+    let output: Str = joined;
+    if joined.len > 65536 {
+        output = str_sub(joined, joined.len - 65536, 65536);
+    };
+    let next: TdShellPoll = TdShellPoll {
+        cursor: Some(page.page_cursor),
+        output: output,
+        omitted: omitted,
+        missing: false,
+        error: None,
+    };
+    return TdShellStepResult {
+        poll: next,
+        more: advanced && page.page_cursor < page.page_size,
+    };
+}
+
+fn td_shell_poll_error(poll: TdShellPoll, not_found: bool) -> TdShellPoll {
+    let message: Str = td_s("Unable to read shell output. Retrying…");
+    if not_found {
+        message = td_s("Shell output is no longer available.");
+    };
+    return TdShellPoll {
+        cursor: poll.cursor,
+        output: poll.output,
+        omitted: poll.omitted,
+        missing: not_found,
+        error: Some(message),
+    };
+}
+
+struct TdShellView {
+    shell_command: Str,
+    shell_status: Str,
+    shell_output: Option<Str>,
+    shell_omitted: bool,
+    shell_error: Option<Str>,
+}
+
+fn td_shell_view_of(command: Str, status: Str, poll: TdShellPoll) -> TdShellView {
+    let output: Option<Str> = None;
+    if poll.output.len != 0 { output = Some(poll.output); };
+    return TdShellView {
+        shell_command: command,
+        shell_status: status,
+        shell_output: output,
+        shell_omitted: poll.omitted,
+        shell_error: poll.error,
+    };
+}
+
+// ---------- DialogUsage ----------
+
+fn td_json_find_number(json: &JsonT, key: string) -> Option<Str> {
+    match json_find(td_s(key), json) {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(raw) => { return Some(raw); },
+                _ => { return None; }
+            };
+        },
+        None => { return None; }
+    };
+    return None;
+}
+
+fn td_usage_workspace(json: &JsonT) -> Option<Str> {
+    match json_find(td_s("workspace"), json) {
+        Some(workspace) => { return td_json_find_str(&workspace, "name"); },
+        None => { return None; }
+    };
+    return None;
+}
+
+fn td_percent_footer(raw: Str) -> Str {
+    let pct: i64 = td_int_of_float_bits(td_round_bits(td_float_bits(raw)));
+    return td_cat(td_int_str(pct), td_s("% used"));
+}
+
+fn td_left_footer(raw: Str) -> Str {
+    return td_cat3(td_s("$"), te_sprintf_2f(td_float_bits(raw)), td_s(" left"));
+}
+
+// usage_state_of_json -> TeUsageState (tui_effects).
+fn td_usage_state_of_json(json: JsonT) -> TeUsageState {
+    match json {
+        JsonT::JNull => { return TeUsageState::TeUsageSignedOut; },
+        JsonT::JObject(_) => {},
+        _ => { return TeUsageState::TeUsageLoading; }
+    };
+    let go_rows: Vec<TeGoRow> = Vec::new();
+    match json_find(td_s("go"), &json) {
+        Some(go_json) => {
+            match go_json {
+                JsonT::JObject(windows) => {
+                    let i: i64 = 0;
+                    while i < len(windows) {
+                        let window: Str = windows[i].key;
+                        let meter: JsonT = windows[i].value;
+                        i = i + 1;
+                        match td_json_find_number(&meter, "percent") {
+                            None => {},
+                            Some(percent) => {
+                                let title: Str = window;
+                                if str_equal(window, td_s("fiveHour")) { title = td_s("5-hour limit"); }
+                                else if str_equal(window, td_s("weekly")) { title = td_s("Weekly limit"); }
+                                else if str_equal(window, td_s("monthly")) { title = td_s("Monthly limit"); };
+                                let description: Str = td_s("");
+                                match td_json_find_number(&meter, "resetsAt") {
+                                    Some(raw) => { description = td_cat(td_s("resets "), raw); },
+                                    None => {}
+                                };
+                                go_rows.push(TeGoRow {
+                                    title: title,
+                                    description: description,
+                                    footer: td_percent_footer(percent),
+                                });
+                            }
+                        };
+                    }
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    let rows: Vec<TeUsageRow> = Vec::new();
+    match json_find(td_s("limits"), &json) {
+        Some(limits) => {
+            match limits {
+                JsonT::JArray(entries) => {
+                    let i: i64 = 0;
+                    while i < len(entries) {
+                        let entry: JsonT = entries[i];
+                        i = i + 1;
+                        match td_json_find_str(&entry, "name") {
+                            None => {},
+                            Some(name) => {
+                                let footer: Option<Str> = None;
+                                match td_json_find_number(&entry, "left") {
+                                    Some(raw) => { footer = Some(td_left_footer(raw)); },
+                                    None => {}
+                                };
+                                rows.push(TeUsageRow { name: name, footer: footer });
+                            }
+                        };
+                    }
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    // List.sort by name (stable merge sort in OCaml; insertion
+    // sort here is stable for equal keys the same way).
+    let sorted: Vec<TeUsageRow> = Vec::new();
+    let j: i64 = 0;
+    while j < len(rows) {
+        let row: TeUsageRow = rows[j];
+        j = j + 1;
+        let pos: i64 = len(sorted);
+        while pos > 0 && td_compare(sorted[pos - 1].name, row.name) > 0 {
+            pos = pos - 1;
+        }
+        sorted.push(row);
+        let k: i64 = len(sorted) - 1;
+        while k > pos {
+            sorted[k] = sorted[k - 1];
+            k = k - 1;
+        }
+        sorted[pos] = row;
+    }
+    return TeUsageState::TeUsageLimitsState(TeUsageLimits {
+        workspace: td_usage_workspace(&json),
+        resets: None,
+        go_rows: go_rows,
+        rows: sorted,
+    });
+}
+
+// usage_lines_of; fetch_limits is the injected Option<JsonT>
+// (None = fetch returned None), only consulted when signed in.
+fn td_usage_lines_of(signed_in: bool, fetch_limits: Option<JsonT>, tokens: Option<i64>, cost_bits: u64, model_name: Option<Str>) -> Vec<Str> {
+    if !signed_in {
+        return te_usage_lines(TeUsageState::TeUsageSignedOut);
+    };
+    match fetch_limits {
+        None => { return te_usage_lines_of_session(tokens, cost_bits, model_name); },
+        Some(json) => { return te_usage_lines(td_usage_state_of_json(json)); }
+    };
+    let empty: Vec<Str> = Vec::new();
+    return empty;
+}
+
+struct TdUsageRow {
+    usage_value: Str,
+    usage_title: Str,
+    usage_category: Option<Str>,
+    usage_description: Option<Str>,
+    usage_footer: Option<Str>,
+    usage_footer_danger: bool,
+    usage_footer_selected_only: bool,
+}
+
+enum TdUsageView {
+    TdUsageLoadingView,
+    TdUsageSignedOutView,
+    TdUsageLimitsView(Str, Vec<TdUsageRow>),
+    TdUsageLinesView(Vec<Str>),
+}
+
+fn td_json_is_true(json: &JsonT, key: string) -> bool {
+    match json_find(td_s(key), json) {
+        Some(v) => {
+            match v {
+                JsonT::JBool(b) => { return b; },
+                _ => { return false; }
+            };
+        },
+        None => { return false; }
+    };
+    return false;
+}
+
+// usage_view_of_json (Tui_dialogs.usage_row/view ported as
+// TdUsageRow/TdUsageView).
+fn td_usage_go_rows(json: &JsonT) -> Vec<TdUsageRow> {
+    let go_rows: Vec<TdUsageRow> = Vec::new();
+    match json_find(td_s("go"), &json) {
+        Some(go_json) => {
+            match go_json {
+                JsonT::JObject(_) => {
+                    let windows: Vec<Str> = Vec::new();
+                    windows.push(td_s("fiveHour"));
+                    windows.push(td_s("weekly"));
+                    windows.push(td_s("monthly"));
+                    let titles: Vec<Str> = Vec::new();
+                    titles.push(td_s("5-hour"));
+                    titles.push(td_s("Weekly"));
+                    titles.push(td_s("Monthly"));
+                    let i: i64 = 0;
+                    while i < 3 {
+                        let window: Str = windows[i];
+                        let title: Str = titles[i];
+                        i = i + 1;
+                        match json_find(window, &go_json) {
+                            None => {},
+                            Some(meter) => {
+                                match td_json_find_number(&meter, "percent") {
+                                    None => {},
+                                    Some(percent) => {
+                                        let description: Option<Str> = None;
+                                        match td_json_find_number(&meter, "resetsAt") {
+                                            Some(raw) => {
+                                                description = Some(td_cat(td_s("resets "), raw));
+                                            },
+                                            None => {
+                                                match td_json_find_str(&meter, "resetsAt") {
+                                                    Some(raw) => {
+                                                        description = Some(td_cat(td_s("resets "), raw));
+                                                    },
+                                                    None => {}
+                                                };
+                                            }
+                                        };
+                                        go_rows.push(TdUsageRow {
+                                            usage_value: td_cat(td_s("go:"), window),
+                                            usage_title: title,
+                                            usage_category: Some(td_s("OpenCode Go")),
+                                            usage_description: description,
+                                            usage_footer: Some(td_percent_footer(percent)),
+                                            usage_footer_danger: td_json_is_true(&meter, "limited"),
+                                            usage_footer_selected_only: false,
+                                        });
+                                    }
+                                };
+                            }
+                        };
+                    }
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    return go_rows;
+}
+
+fn td_usage_limit_rows(json: &JsonT, has_go: bool) -> Vec<TdUsageRow> {
+    let rows: Vec<TdUsageRow> = Vec::new();
+    match json_find(td_s("limits"), &json) {
+        Some(limits) => {
+            match limits {
+                JsonT::JArray(entries) => {
+                    let i: i64 = 0;
+                    while i < len(entries) {
+                        let entry: JsonT = entries[i];
+                        i = i + 1;
+                        match td_json_find_str(&entry, "name") {
+                            None => {},
+                            Some(name) => {
+                                let value: Str = name;
+                                match td_json_find_str(&entry, "providerID") {
+                                    Some(provider) => {
+                                        match td_json_find_str(&entry, "id") {
+                                            Some(id) => {
+                                                value = td_cat3(provider, td_s("/"), id);
+                                            },
+                                            None => {}
+                                        };
+                                    },
+                                    None => {}
+                                };
+                                let footer: Option<Str> = None;
+                                match td_json_find_number(&entry, "left") {
+                                    Some(raw) => { footer = Some(td_left_footer(raw)); },
+                                    None => {}
+                                };
+                                let danger: bool = td_json_is_true(&entry, "reached");
+                                match td_json_find_str(&entry, "level") {
+                                    Some(level) => {
+                                        if str_equal(level, td_s("out")) || str_equal(level, td_s("reached")) {
+                                            danger = true;
+                                        };
+                                    },
+                                    None => {}
+                                };
+                                let category: Option<Str> = None;
+                                if has_go {
+                                    category = Some(td_s("Console limits"));
+                                };
+                                rows.push(TdUsageRow {
+                                    usage_value: value,
+                                    usage_title: name,
+                                    usage_category: category,
+                                    usage_description: None,
+                                    usage_footer: footer,
+                                    usage_footer_danger: danger,
+                                    usage_footer_selected_only: true,
+                                });
+                            }
+                        };
+                    }
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    let sorted: Vec<TdUsageRow> = Vec::new();
+    let j: i64 = 0;
+    while j < len(rows) {
+        let row: TdUsageRow = rows[j];
+        j = j + 1;
+        let pos: i64 = len(sorted);
+        while pos > 0 && td_compare(sorted[pos - 1].usage_title, row.usage_title) > 0 {
+            pos = pos - 1;
+        }
+        sorted.push(row);
+        let k: i64 = len(sorted) - 1;
+        while k > pos {
+            sorted[k] = sorted[k - 1];
+            k = k - 1;
+        }
+        sorted[pos] = row;
+    }
+    return sorted;
+}
+
+fn td_usage_view_of_json(json: JsonT) -> TdUsageView {
+    match json {
+        JsonT::JNull => { return TdUsageView::TdUsageSignedOutView; },
+        JsonT::JObject(_) => {},
+        _ => { return TdUsageView::TdUsageLoadingView; }
+    };
+    let go_rows: Vec<TdUsageRow> = td_usage_go_rows(&json);
+    let sorted: Vec<TdUsageRow> = td_usage_limit_rows(&json, len(go_rows) > 0);
+    let all_rows: Vec<TdUsageRow> = Vec::new();
+    let a: i64 = 0;
+    while a < len(go_rows) {
+        all_rows.push(go_rows[a]);
+        a = a + 1;
+    }
+    let b: i64 = 0;
+    while b < len(sorted) {
+        all_rows.push(sorted[b]);
+        b = b + 1;
+    }
+    let description: Str = td_s("");
+    match td_usage_workspace(&json) {
+        Some(name) => { description = td_cat(td_s("Workspace: "), name); },
+        None => {}
+    };
+    return TdUsageView::TdUsageLimitsView(description, all_rows);
+}
+
+fn td_usage_view_of(signed_in: bool, fetch_limits: Option<JsonT>, tokens: Option<i64>, cost_bits: u64, model_name: Option<Str>) -> TdUsageView {
+    if !signed_in {
+        return TdUsageView::TdUsageSignedOutView;
+    };
+    match fetch_limits {
+        None => {
+            return TdUsageView::TdUsageLinesView(
+                te_usage_lines_of_session(tokens, cost_bits, model_name));
+        },
+        Some(json) => { return td_usage_view_of_json(json); }
+    };
+    return TdUsageView::TdUsageLoadingView;
+}
+
+// ---------- stats number / leader timeout ----------
+
+fn td_stats_number_format(scaled_bits: u64, suffix: Str) -> Str {
+    let text: Str = td_sprintf_1f(scaled_bits);
+    if text.len >= 2 && str_equal(str_sub(text, text.len - 2, 2), td_s(".0")) {
+        text = str_sub(text, 0, text.len - 2);
+    };
+    return td_cat(text, suffix);
+}
+
+// stats_number; value is float bits.
+fn td_stats_number(value_bits: u64) -> Str {
+    let value: f64 = td_f64_of_bits(value_bits);
+    if value < 1000.0 { return td_sprintf_0f(value_bits); };
+    if value < 1000000.0 {
+        return td_stats_number_format(td_bits_of_f64(value / 1000.0), td_s("K"));
+    };
+    if value < 1000000000.0 {
+        return td_stats_number_format(td_bits_of_f64(value / 1000000.0), td_s("M"));
+    };
+    if value < 1000000000000.0 {
+        return td_stats_number_format(td_bits_of_f64(value / 1000000000.0), td_s("B"));
+    };
+    return td_stats_number_format(td_bits_of_f64(value / 1000000000000.0), td_s("T"));
+}
+
+fn td_leader_timeout_valid(value: Option<JsonT>) -> Option<i64> {
+    match value {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(raw) => {
+                    match td_int_of_string_opt(raw) {
+                        Some(n) => {
+                            if n > 0 { return Some(n); };
+                            return None;
+                        },
+                        None => { return None; }
+                    };
+                },
+                _ => { return None; }
+            };
+        },
+        None => { return None; }
+    };
+    return None;
+}
+
+fn td_leader_timeout_of_config(config: JsonT) -> i64 {
+    let path1: Vec<Str> = Vec::new();
+    path1.push(td_s("leader"));
+    path1.push(td_s("timeout"));
+    match td_leader_timeout_valid(te_get_path(json_t_clone(&config), path1)) {
+        Some(value) => { return value; },
+        None => {}
+    };
+    let path2: Vec<Str> = Vec::new();
+    path2.push(td_s("leader_timeout"));
+    match td_leader_timeout_valid(te_get_path(config, path2)) {
+        Some(value) => { return value; },
+        None => {}
+    };
+    return 2000;
+}
+
+// ---------- feature-plugin panels (diff/stats) ----------
+// Worktree.git_run host face: scripted call table, first exact
+// args match wins; a miss is (1, "", "") on both the SLA side
+// and the oracle stub, so a wrong argv surfaces as a diff.
+
+struct TdGitCall {
+    args: Vec<Str>,
+    code: i64,
+    stdout: Str,
+    stderr: Str,
+}
+
+struct TdGitResult {
+    code: i64,
+    stdout: Str,
+    stderr: Str,
+}
+
+fn td_args_equal(a: &Vec<Str>, b: &Vec<Str>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i: i64 = 0;
+    while i < len(a) {
+        if !str_equal(a[i], b[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn td_git_run(calls: &Vec<TdGitCall>, args: Vec<Str>) -> TdGitResult {
+    let i: i64 = 0;
+    while i < len(calls) {
+        if td_args_equal(&calls[i].args, &args) {
+            return TdGitResult {
+                code: calls[i].code,
+                stdout: calls[i].stdout,
+                stderr: calls[i].stderr,
+            };
+        };
+        i = i + 1;
+    }
+    return TdGitResult { code: 1, stdout: td_s(""), stderr: td_s("") };
+}
+
+fn td_argv1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(td_s(a));
+    return out;
+}
+
+fn td_argv2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = td_argv1(a);
+    out.push(td_s(b));
+    return out;
+}
+
+fn td_argv3(a: string, b: string, c: string) -> Vec<Str> {
+    let out: Vec<Str> = td_argv2(a, b);
+    out.push(td_s(c));
+    return out;
+}
+
+// Tui_feature.diff_file.
+struct TdDiffFile {
+    file: Str,
+    patch: Str,
+    additions: i64,
+    deletions: i64,
+    status: Str,
+}
+
+fn td_strip_prefix(s: Str, prefix: Str) -> Str {
+    if td_starts_with(s, prefix) {
+        return str_sub(s, prefix.len, s.len - prefix.len);
+    };
+    return s;
+}
+
+// Tui_feature.parse_patch, ported faithfully.
+fn td_parse_patch(text: Str) -> Vec<TdDiffFile> {
+    let lines: Vec<Str> = td_split_char(text, 10);
+    let files: Vec<TdDiffFile> = Vec::new();
+    let has_current: bool = false;
+    let cur_file: Str = td_s("");
+    let cur_lines: Vec<Str> = Vec::new();
+    let cur_add: i64 = 0;
+    let cur_del: i64 = 0;
+    let cur_status: Str = td_s("modified");
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        i = i + 1;
+        if td_starts_with(line, td_s("diff --git ")) {
+            if has_current && (cur_file.len != 0 || len(cur_lines) != 0) {
+                files.push(TdDiffFile {
+                    file: cur_file,
+                    patch: td_join(&cur_lines, td_s("\n")),
+                    additions: cur_add,
+                    deletions: cur_del,
+                    status: cur_status,
+                });
+            };
+            has_current = true;
+            cur_file = td_s("");
+            cur_lines = Vec::new();
+            cur_lines.push(line);
+            cur_add = 0;
+            cur_del = 0;
+            cur_status = td_s("modified");
+        } else {
+            if !has_current {
+                has_current = true;
+                cur_file = td_s("");
+                cur_lines = Vec::new();
+                cur_add = 0;
+                cur_del = 0;
+                cur_status = td_s("modified");
+            };
+            if td_starts_with(line, td_s("new file mode")) {
+                cur_status = td_s("added");
+            } else if td_starts_with(line, td_s("deleted file mode")) {
+                cur_status = td_s("deleted");
+            } else if td_starts_with(line, td_s("+++ ")) {
+                let path: Str = td_strip_prefix(str_sub(line, 4, line.len - 4), td_s("b/"));
+                if str_equal(path, td_s("/dev/null")) {
+                    cur_status = td_s("deleted");
+                } else {
+                    cur_file = path;
+                };
+            } else if td_starts_with(line, td_s("--- ")) && cur_file.len == 0 {
+                let path2: Str = td_strip_prefix(str_sub(line, 4, line.len - 4), td_s("a/"));
+                if str_equal(path2, td_s("/dev/null")) {
+                    cur_status = td_s("added");
+                } else {
+                    cur_file = path2;
+                };
+            };
+            if td_starts_with(line, td_s("+")) && !td_starts_with(line, td_s("+++")) {
+                cur_add = cur_add + 1;
+            } else if td_starts_with(line, td_s("-")) && !td_starts_with(line, td_s("---")) {
+                cur_del = cur_del + 1;
+            };
+            cur_lines.push(line);
+        };
+    }
+    if has_current && (cur_file.len != 0 || len(cur_lines) != 0) {
+        files.push(TdDiffFile {
+            file: cur_file,
+            patch: td_join(&cur_lines, td_s("\n")),
+            additions: cur_add,
+            deletions: cur_del,
+            status: cur_status,
+        });
+    };
+    let out: Vec<TdDiffFile> = Vec::new();
+    let j: i64 = 0;
+    while j < len(files) {
+        if files[j].file.len != 0 && td_trim(files[j].patch).len != 0 {
+            out.push(files[j]);
+        };
+        j = j + 1;
+    }
+    return out;
+}
+
+struct TdFileCode {
+    file: Str,
+    code: Str,
+}
+
+struct TdFileStats {
+    file: Str,
+    additions: i64,
+    deletions: i64,
+}
+
+fn td_nuls(text: Str) -> Vec<Str> {
+    let parts: Vec<Str> = td_split_char(text, 0);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if parts[i].len != 0 { out.push(parts[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// diff_lines_of; directory is implicit in the scripted table.
+fn td_diff_lines_of(calls: &Vec<TdGitCall>) -> Vec<Str> {
+    let empty: Vec<Str> = Vec::new();
+    let probe: TdGitResult = td_git_run(calls, td_argv2("rev-parse", "--git-dir"));
+    if probe.code != 0 { return empty; };
+    let base: Str = td_s("HEAD");
+    let sym: TdGitResult = td_git_run(calls, td_argv3("symbolic-ref", "--short", "refs/remotes/origin/HEAD"));
+    if sym.code == 0 && td_http_trim(sym.stdout).len != 0 {
+        let mb_args: Vec<Str> = td_argv2("merge-base", "");
+        mb_args[1] = td_http_trim(sym.stdout);
+        mb_args.push(td_s("HEAD"));
+        let mb: TdGitResult = td_git_run(calls, mb_args);
+        if mb.code == 0 && td_http_trim(mb.stdout).len != 0 {
+            base = td_http_trim(mb.stdout);
+        };
+    };
+    let verify: TdGitResult = td_git_run(calls, td_argv3("rev-parse", "--verify", "HEAD"));
+    let ref_: Str = base;
+    if verify.code != 0 {
+        ref_ = td_s("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    };
+    let ns_args: Vec<Str> = Vec::new();
+    ns_args.push(td_s("diff"));
+    ns_args.push(td_s("--no-ext-diff"));
+    ns_args.push(td_s("--no-renames"));
+    ns_args.push(td_s("--name-status"));
+    ns_args.push(td_s("-z"));
+    ns_args.push(ref_);
+    ns_args.push(td_s("--"));
+    ns_args.push(td_s("."));
+    let name_status: TdGitResult = td_git_run(calls, ns_args);
+    let num_args: Vec<Str> = Vec::new();
+    num_args.push(td_s("diff"));
+    num_args.push(td_s("--no-ext-diff"));
+    num_args.push(td_s("--no-renames"));
+    num_args.push(td_s("--numstat"));
+    num_args.push(td_s("-z"));
+    num_args.push(ref_);
+    num_args.push(td_s("--"));
+    num_args.push(td_s("."));
+    let numstat: TdGitResult = td_git_run(calls, num_args);
+    let parts: Vec<Str> = td_nuls(name_status.stdout);
+    let items: Vec<TdFileCode> = Vec::new();
+    let i: i64 = 0;
+    while i + 1 < len(parts) {
+        items.push(TdFileCode { file: parts[i + 1], code: parts[i] });
+        i = i + 2;
+    }
+    let stats: Vec<TdFileStats> = Vec::new();
+    let rows: Vec<Str> = td_nuls(numstat.stdout);
+    let r: i64 = 0;
+    while r < len(rows) {
+        let cols: Vec<Str> = td_split_char(rows[r], 9);
+        if len(cols) >= 3 {
+            let add: i64 = 0;
+            match td_int_of_string_opt(cols[0]) {
+                Some(v) => { add = v; },
+                None => {}
+            };
+            let del: i64 = 0;
+            match td_int_of_string_opt(cols[1]) {
+                Some(v2) => { del = v2; },
+                None => {}
+            };
+            stats.push(TdFileStats { file: cols[2], additions: add, deletions: del });
+        };
+        r = r + 1;
+    }
+    let por_args: Vec<Str> = Vec::new();
+    por_args.push(td_s("status"));
+    por_args.push(td_s("--porcelain=v1"));
+    por_args.push(td_s("--untracked-files=all"));
+    por_args.push(td_s("--no-renames"));
+    por_args.push(td_s("-z"));
+    por_args.push(td_s("--"));
+    por_args.push(td_s("."));
+    let porcelain: TdGitResult = td_git_run(calls, por_args);
+    let por_parts: Vec<Str> = td_nuls(porcelain.stdout);
+    let p: i64 = 0;
+    while p < len(por_parts) {
+        let item: Str = por_parts[p];
+        if item.len >= 4 && str_equal(str_sub(item, 0, 2), td_s("??")) {
+            let file: Str = str_sub(item, 3, item.len - 3);
+            let seen: bool = false;
+            let q: i64 = 0;
+            while q < len(items) {
+                if str_equal(items[q].file, file) { seen = true; };
+                q = q + 1;
+            }
+            if !seen { items.push(TdFileCode { file: file, code: td_s("A") }); };
+        };
+        p = p + 1;
+    }
+    // List.sort by file (stable insertion sort; OCaml List.sort
+    // is stable, equal files keep items-before-untracked order).
+    let a: i64 = 1;
+    while a < len(items) {
+        let key: TdFileCode = items[a];
+        let b: i64 = a - 1;
+        while b >= 0 && td_compare(items[b].file, key.file) > 0 {
+            items[b + 1] = items[b];
+            b = b - 1;
+        }
+        items[b + 1] = key;
+        a = a + 1;
+    }
+    let out: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(items) {
+        let status: Str = td_s("M");
+        if items[k].code.len != 0 { status = str_sub(items[k].code, 0, 1); };
+        let additions: i64 = 0;
+        let deletions: i64 = 0;
+        let s: i64 = 0;
+        let found: bool = false;
+        while s < len(stats) && !found {
+            if str_equal(stats[s].file, items[k].file) {
+                additions = stats[s].additions;
+                deletions = stats[s].deletions;
+                found = true;
+            };
+            s = s + 1;
+        }
+        out.push(td_cat3(
+            td_cat3(status, td_s(" "), items[k].file),
+            td_cat(td_s(" +"), td_int_str(additions)),
+            td_cat(td_s(" -"), td_int_str(deletions))));
+        k = k + 1;
+    }
+    return out;
+}
+
+// One assistant message for stats scans (host face: the listed
+// session already load_uncached-resolved, history injected).
+// Token fields are float bits; day is the localtime label
+// "YYYY-MM-DD" for stats_input, time_created_ms for stats_lines.
+struct TdStatsMessage {
+    is_assistant: bool,
+    has_tokens: bool,
+    tok_input_bits: u64,
+    tok_output_bits: u64,
+    tok_reasoning_bits: u64,
+    tok_cache_read_bits: u64,
+    tok_cache_write_bits: u64,
+    time_created_ms: i64,
+    day: Str,
+}
+
+struct TdStatsSession {
+    parent_id: Option<Str>,
+    time_created_ms: i64,
+    messages: Vec<TdStatsMessage>,
+}
+
+fn td_token_sum(total: f64, m: TdStatsMessage) -> f64 {
+    return total
+        + td_f64_of_bits(m.tok_input_bits)
+        + td_f64_of_bits(m.tok_output_bits)
+        + td_f64_of_bits(m.tok_reasoning_bits)
+        + td_f64_of_bits(m.tok_cache_read_bits)
+        + td_f64_of_bits(m.tok_cache_write_bits);
+}
+
+// stats_lines_of over injected sessions/histories.
+fn td_stats_lines_of(sessions: &Vec<TdStatsSession>) -> Vec<Str> {
+    let empty: Vec<Str> = Vec::new();
+    if len(sessions) == 0 { return empty; };
+    let tokens: f64 = 0.0;
+    let days: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sessions) {
+        let msgs: Vec<TdStatsMessage> = sessions[i].messages;
+        let j: i64 = 0;
+        while j < len(msgs) {
+            let m: TdStatsMessage = msgs[j];
+            if m.is_assistant {
+                if m.has_tokens { tokens = td_token_sum(tokens, m); };
+                let day: i64 = td_int_of_float_bits(td_bits_of_f64(
+                    (m.time_created_ms as f64) / 86400000.0));
+                let seen: bool = false;
+                let q: i64 = 0;
+                while q < len(days) {
+                    if days[q] == day { seen = true; };
+                    q = q + 1;
+                }
+                if !seen { days.push(day); };
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(days) {
+        let key: i64 = days[a];
+        let b: i64 = a - 1;
+        while b >= 0 && days[b] > key {
+            days[b + 1] = days[b];
+            b = b - 1;
+        }
+        days[b + 1] = key;
+        a = a + 1;
+    }
+    let best_streak: i64 = 0;
+    if len(days) != 0 {
+        // go best current: pairs (a, b::rest); a lone tail keeps
+        // max best current (current counts the run ending at a).
+        let best: i64 = 1;
+        let current: i64 = 1;
+        let k: i64 = 0;
+        while k + 1 < len(days) {
+            if days[k + 1] == days[k] + 1 {
+                current = current + 1;
+            } else {
+                if current > best { best = current; };
+                current = 1;
+            };
+            k = k + 1;
+        }
+        best_streak = best;
+        if current > best_streak { best_streak = current; };
+    };
+    let out: Vec<Str> = Vec::new();
+    out.push(td_cat(td_s("TOKENS "), td_stats_number(td_bits_of_f64(tokens))));
+    out.push(td_cat(td_s("best streak "), td_int_str(best_streak)));
+    out.push(td_cat(td_s("active days "), td_int_str(len(days))));
+    out.push(td_cat(td_s("sessions "), td_int_str(len(sessions))));
+    return out;
+}
+
+// diff_files_of_directory; patch_text None = spawn failure.
+fn td_diff_files_of_directory(patch_text: Option<Str>) -> Vec<TdDiffFile> {
+    match patch_text {
+        Some(text) => { return td_parse_patch(text); },
+        None => {
+            let empty: Vec<TdDiffFile> = Vec::new();
+            return empty;
+        }
+    };
+    let empty2: Vec<TdDiffFile> = Vec::new();
+    return empty2;
+}
+
+// git_text_of: (code, String.trim stdout).
+fn td_git_text_of(calls: &Vec<TdGitCall>, args: Vec<Str>) -> TdGitResult {
+    let r: TdGitResult = td_git_run(calls, args);
+    return TdGitResult { code: r.code, stdout: td_trim(r.stdout), stderr: r.stderr };
+}
+
+struct TdDiffBase {
+    name: Str,
+    merge_base: Str,
+}
+
+// diff_base_of.
+fn td_diff_base_of(calls: &Vec<TdGitCall>) -> Option<TdDiffBase> {
+    let candidates: Vec<Str> = Vec::new();
+    let sym: TdGitResult = td_git_text_of(calls, td_argv3("symbolic-ref", "--short", "refs/remotes/origin/HEAD"));
+    if sym.code == 0 && sym.stdout.len != 0 { candidates.push(sym.stdout); };
+    candidates.push(td_s("origin/main"));
+    candidates.push(td_s("origin/master"));
+    candidates.push(td_s("main"));
+    candidates.push(td_s("master"));
+    let current: Option<Str> = None;
+    let cur: TdGitResult = td_git_text_of(calls, td_argv2("branch", "--show-current"));
+    if cur.code == 0 && cur.stdout.len != 0 { current = Some(cur.stdout); };
+    let i: i64 = 0;
+    while i < len(candidates) {
+        let candidate: Str = candidates[i];
+        let name: Str = candidate;
+        let slash: i64 = td_index_of(candidate, 47);
+        if slash >= 0 && str_equal(str_sub(candidate, 0, slash as u64), td_s("origin")) {
+            name = str_sub(candidate, (slash + 1) as u64, candidate.len - (slash + 1) as u64);
+        };
+        let skip: bool = false;
+        match current {
+            Some(c) => {
+                if str_equal(c, name) && str_equal(candidate, name) { skip = true; };
+            },
+            None => {}
+        };
+        if !skip {
+            let verify_args: Vec<Str> = td_argv3("rev-parse", "--verify", "--quiet");
+            verify_args.push(td_cat(candidate, td_s("^{commit}")));
+            let verify: TdGitResult = td_git_text_of(calls, verify_args);
+            if verify.code == 0 {
+                let mb_args: Vec<Str> = td_argv2("merge-base", "");
+                mb_args[1] = candidate;
+                mb_args.push(td_s("HEAD"));
+                let mb: TdGitResult = td_git_text_of(calls, mb_args);
+                if mb.code == 0 && mb.stdout.len != 0 {
+                    return Some(TdDiffBase { name: name, merge_base: mb.stdout });
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+// diff_branches_search.
+fn td_diff_branches_search(calls: &Vec<TdGitCall>, search_in: Str, limit: i64) -> Vec<Str> {
+    let search: Str = td_lowercase(td_trim(search_in));
+    let args: Vec<Str> = Vec::new();
+    args.push(td_s("for-each-ref"));
+    args.push(td_s("--sort=refname"));
+    args.push(td_s("--sort=-committerdate"));
+    args.push(td_s("--format=%(refname:lstrip=2)%00%(symref)"));
+    args.push(td_s("refs/heads"));
+    args.push(td_s("refs/remotes"));
+    let r: TdGitResult = td_git_run(calls, args);
+    let out: Vec<Str> = Vec::new();
+    if r.code != 0 { return out; };
+    let lines: Vec<Str> = td_split_char(r.stdout, 10);
+    let i: i64 = 0;
+    while i < len(lines) && len(out) < limit {
+        let line: Str = lines[i];
+        let sep: i64 = td_index_of(line, 0);
+        if sep >= 0 {
+            let name: Str = str_sub(line, 0, sep as u64);
+            let symref: Str = str_sub(line, (sep + 1) as u64, line.len - (sep + 1) as u64);
+            if name.len != 0 && symref.len == 0 {
+                if search.len == 0 || td_contains(td_lowercase(name), search) {
+                    out.push(name);
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn td_diff_branches_of(calls: &Vec<TdGitCall>) -> Vec<Str> {
+    return td_diff_branches_search(calls, td_s(""), 100);
+}
+
+struct TdBranchesResult {
+    is_error: bool,
+    error: Str,
+    branches: Vec<Str>,
+}
+
+// diff_branches_search_result.
+fn td_diff_branches_search_result(calls: &Vec<TdGitCall>, search: Str, limit: i64) -> TdBranchesResult {
+    let probe: TdGitResult = td_git_run(calls, td_argv2("rev-parse", "--git-dir"));
+    if probe.code != 0 {
+        let err: Str = td_trim(probe.stderr);
+        if err.len == 0 { err = td_s("not a git repository"); };
+        let empty: Vec<Str> = Vec::new();
+        return TdBranchesResult { is_error: true, error: err, branches: empty };
+    };
+    return TdBranchesResult {
+        is_error: false,
+        error: td_s(""),
+        branches: td_diff_branches_search(calls, search, limit),
+    };
+}
+
+struct TdDiffSourceResult {
+    files: Vec<TdDiffFile>,
+    detail: Option<Str>,
+}
+
+fn td_patch_of(calls: &Vec<TdGitCall>, args: Vec<Str>) -> Vec<TdDiffFile> {
+    let r: TdGitResult = td_git_run(calls, args);
+    return td_parse_patch(r.stdout);
+}
+
+fn td_diff_args(extra: Vec<Str>) -> Vec<Str> {
+    let args: Vec<Str> = td_argv3("diff", "--no-color", "-U12");
+    let i: i64 = 0;
+    while i < len(extra) {
+        args.push(extra[i]);
+        i = i + 1;
+    }
+    return args;
+}
+
+// untracked_patch inside diff_files_of_source.
+fn td_untracked_patch(calls: &Vec<TdGitCall>, files: &Vec<TdDiffFile>) -> Vec<TdDiffFile> {
+    let por_args: Vec<Str> = Vec::new();
+    por_args.push(td_s("status"));
+    por_args.push(td_s("--porcelain=v1"));
+    por_args.push(td_s("--untracked-files=all"));
+    por_args.push(td_s("--no-renames"));
+    por_args.push(td_s("-z"));
+    por_args.push(td_s("--"));
+    por_args.push(td_s("."));
+    let porcelain: TdGitResult = td_git_run(calls, por_args);
+    let parts: Vec<Str> = td_nuls(porcelain.stdout);
+    let out: Vec<TdDiffFile> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let item: Str = parts[i];
+        if item.len >= 4 && str_equal(str_sub(item, 0, 2), td_s("??")) {
+            let file: Str = str_sub(item, 3, item.len - 3);
+            let seen: bool = false;
+            let q: i64 = 0;
+            while q < len(files) {
+                if str_equal(files[q].file, file) { seen = true; };
+                q = q + 1;
+            }
+            if !seen {
+                let args: Vec<Str> = Vec::new();
+                args.push(td_s("diff"));
+                args.push(td_s("--no-index"));
+                args.push(td_s("--patch"));
+                args.push(td_s("--no-ext-diff"));
+                args.push(td_s("--no-renames"));
+                args.push(td_s("--unified=1000000"));
+                args.push(td_s("--"));
+                args.push(td_s("/dev/null"));
+                args.push(file);
+                let r: TdGitResult = td_git_run(calls, args);
+                if r.stdout.len != 0 {
+                    let additions: i64 = 0;
+                    let patch_lines: Vec<Str> = td_split_char(r.stdout, 10);
+                    let k: i64 = 0;
+                    while k < len(patch_lines) {
+                        let line: Str = patch_lines[k];
+                        if line.len > 0 && str_byte(line, 0) == 43
+                            && !(line.len >= 3 && str_equal(str_sub(line, 0, 3), td_s("+++"))) {
+                            additions = additions + 1;
+                        };
+                        k = k + 1;
+                    }
+                    out.push(TdDiffFile {
+                        file: file,
+                        patch: r.stdout,
+                        additions: additions,
+                        deletions: 0,
+                        status: td_s("added"),
+                    });
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn td_append_files(a: Vec<TdDiffFile>, b: Vec<TdDiffFile>) -> Vec<TdDiffFile> {
+    let i: i64 = 0;
+    while i < len(b) {
+        a.push(b[i]);
+        i = i + 1;
+    }
+    return a;
+}
+
+// Base resolution shared by committed/branch modes: explicit
+// base ref via merge-base, else diff_base_of.
+fn td_resolve_base(calls: &Vec<TdGitCall>, base: Option<Str>) -> Option<TdDiffBase> {
+    match base {
+        Some(ref_) => {
+            let mb_args: Vec<Str> = td_argv2("merge-base", "");
+            mb_args[1] = ref_;
+            mb_args.push(td_s("HEAD"));
+            let mb: TdGitResult = td_git_text_of(calls, mb_args);
+            if mb.code == 0 && mb.stdout.len != 0 {
+                return Some(TdDiffBase { name: ref_, merge_base: mb.stdout });
+            };
+            return None;
+        },
+        None => { return td_diff_base_of(calls); }
+    };
+    return None;
+}
+
+// diff_files_of_source.
+fn td_diff_files_of_source(calls: &Vec<TdGitCall>, mode: Str, turn_files: &Vec<Str>, base: Option<Str>) -> TdDiffSourceResult {
+    let probe: TdGitResult = td_git_run(calls, td_argv2("rev-parse", "--git-dir"));
+    if probe.code != 0 {
+        let empty: Vec<TdDiffFile> = Vec::new();
+        let detail: Str = td_s("Base or diff unavailable");
+        if str_equal(mode, td_s("turn")) { detail = td_s("Diff unavailable"); };
+        return TdDiffSourceResult { files: empty, detail: Some(detail) };
+    };
+    if str_equal(mode, td_s("working")) {
+        let files: Vec<TdDiffFile> = td_patch_of(calls, td_diff_args(td_argv1("HEAD")));
+        let untracked: Vec<TdDiffFile> = td_untracked_patch(calls, &files);
+        return TdDiffSourceResult {
+            files: td_append_files(files, untracked),
+            detail: Some(td_s("vs HEAD")),
+        };
+    };
+    if str_equal(mode, td_s("committed")) {
+        match td_resolve_base(calls, base) {
+            Some(resolved) => {
+                let extra: Vec<Str> = Vec::new();
+                extra.push(resolved.merge_base);
+                extra.push(td_s("HEAD"));
+                return TdDiffSourceResult {
+                    files: td_patch_of(calls, td_diff_args(extra)),
+                    detail: Some(td_cat(td_s("vs "), resolved.name)),
+                };
+            },
+            None => {
+                let empty2: Vec<TdDiffFile> = Vec::new();
+                return TdDiffSourceResult {
+                    files: empty2,
+                    detail: Some(td_s("Base not reported")),
+                };
+            }
+        };
+    };
+    if str_equal(mode, td_s("turn")) {
+        let files2: Vec<TdDiffFile> = Vec::new();
+        if len(turn_files) != 0 {
+            let extra2: Vec<Str> = td_argv2("HEAD", "--");
+            let i: i64 = 0;
+            while i < len(turn_files) {
+                extra2.push(td_cat(td_s(":(literal)"), turn_files[i]));
+                i = i + 1;
+            }
+            files2 = td_patch_of(calls, td_diff_args(extra2));
+        };
+        let untracked_all: Vec<TdDiffFile> = td_untracked_patch(calls, &files2);
+        let untracked2: Vec<TdDiffFile> = Vec::new();
+        let j: i64 = 0;
+        while j < len(untracked_all) {
+            if td_mem_str(untracked_all[j].file, turn_files) {
+                untracked2.push(untracked_all[j]);
+            };
+            j = j + 1;
+        }
+        return TdDiffSourceResult {
+            files: td_append_files(files2, untracked2),
+            detail: None,
+        };
+    };
+    // branch (default) and any other mode.
+    match td_resolve_base(calls, base) {
+        Some(resolved2) => {
+            let extra3: Vec<Str> = Vec::new();
+            extra3.push(resolved2.merge_base);
+            let files3: Vec<TdDiffFile> = td_patch_of(calls, td_diff_args(extra3));
+            let untracked3: Vec<TdDiffFile> = td_untracked_patch(calls, &files3);
+            return TdDiffSourceResult {
+                files: td_append_files(files3, untracked3),
+                detail: Some(td_cat(td_s("vs "), resolved2.name)),
+            };
+        },
+        None => {
+            let files4: Vec<TdDiffFile> = td_patch_of(calls, td_diff_args(td_argv1("HEAD")));
+            let untracked4: Vec<TdDiffFile> = td_untracked_patch(calls, &files4);
+            return TdDiffSourceResult {
+                files: td_append_files(files4, untracked4),
+                detail: Some(td_s("Base not reported")),
+            };
+        }
+    };
+    let empty3: Vec<TdDiffFile> = Vec::new();
+    return TdDiffSourceResult { files: empty3, detail: None };
+}
+
+// One tool content part for turn_files (host face).
+struct TdTurnTool {
+    name: Str,
+    // running | completed | error | streaming
+    state: Str,
+    input: Vec<TdTurnInput>,
+}
+
+struct TdTurnInput {
+    key: Str,
+    // Some only when the input value is Message.String.
+    value: Option<Str>,
+}
+
+struct TdTurnMessage {
+    // user | assistant | other
+    kind: Str,
+    tools: Vec<TdTurnTool>,
+}
+
+// turn_files_of_messages.
+fn td_turn_files_of_messages(directory: Str, messages: &Vec<TdTurnMessage>) -> Vec<Str> {
+    let acc: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        let msg: TdTurnMessage = messages[i];
+        if str_equal(msg.kind, td_s("user")) {
+            acc = Vec::new();
+        } else if str_equal(msg.kind, td_s("assistant")) {
+            let t: i64 = 0;
+            while t < len(msg.tools) {
+                let tool: TdTurnTool = msg.tools[t];
+                if str_equal(tool.name, td_s("edit"))
+                    || str_equal(tool.name, td_s("write"))
+                    || str_equal(tool.name, td_s("patch"))
+                    || str_equal(tool.name, td_s("apply_patch")) {
+                    if !str_equal(tool.state, td_s("streaming")) {
+                        let keys: Vec<Str> = Vec::new();
+                        keys.push(td_s("filePath"));
+                        keys.push(td_s("path"));
+                        keys.push(td_s("file"));
+                        let k: i64 = 0;
+                        while k < len(keys) {
+                            let q: i64 = 0;
+                            let found: bool = false;
+                            while q < len(tool.input) && !found {
+                                if str_equal(tool.input[q].key, keys[k]) {
+                                    found = true;
+                                    match tool.input[q].value {
+                                        Some(path) => { acc.push(path); },
+                                        None => {}
+                                    };
+                                };
+                                q = q + 1;
+                            }
+                            k = k + 1;
+                        }
+                    };
+                };
+                t = t + 1;
+            }
+        };
+        i = i + 1;
+    }
+    let mapped: Vec<Str> = Vec::new();
+    let prefix: Str = td_cat(directory, td_s("/"));
+    let j: i64 = 0;
+    while j < len(acc) {
+        let path: Str = acc[j];
+        if td_is_relative(path) {
+            mapped.push(path);
+        } else if path.len > prefix.len
+            && str_equal(str_sub(path, 0, prefix.len), prefix) {
+            mapped.push(str_sub(path, prefix.len, path.len - prefix.len));
+        } else {
+            mapped.push(path);
+        };
+        j = j + 1;
+    }
+    // List.sort_uniq String.compare.
+    let a: i64 = 1;
+    while a < len(mapped) {
+        let key: Str = mapped[a];
+        let b: i64 = a - 1;
+        while b >= 0 && td_compare(mapped[b], key) > 0 {
+            mapped[b + 1] = mapped[b];
+            b = b - 1;
+        }
+        mapped[b + 1] = key;
+        a = a + 1;
+    }
+    let out: Vec<Str> = Vec::new();
+    let k2: i64 = 0;
+    while k2 < len(mapped) {
+        if len(out) == 0 || !str_equal(out[len(out) - 1], mapped[k2]) {
+            out.push(mapped[k2]);
+        };
+        k2 = k2 + 1;
+    }
+    return out;
+}
+
+fn td_int_or0(s: Str) -> i64 {
+    match td_int_of_string_opt(s) {
+        Some(v) => { return v; },
+        None => { return 0; }
+    };
+    return 0;
+}
+
+// Stats_debug.days_from_civil (Howard Hinnant algorithm).
+fn td_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y: i64 = y_in;
+    if m <= 2 { y = y - 1; };
+    let era_num: i64 = y;
+    if y < 0 { era_num = y - 399; };
+    let era: i64 = era_num / 400;
+    let yoe: i64 = y - era * 400;
+    let mp: i64 = (m + 9) % 12;
+    let doy: i64 = (153 * mp + 2) / 5 + d - 1;
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+struct TdActivity {
+    date: Str,
+    steps: i64,
+}
+
+// Tui_feature.stats_input.
+struct TdStatsInput {
+    tokens_bits: u64,
+    streak: i64,
+    active_days: i64,
+    sessions: i64,
+    activity: Vec<TdActivity>,
+    range_from_bits: u64,
+    range_to_bits: u64,
+}
+
+// Tui_feature.stats_of_sessions; message day labels injected
+// (localtime), from/to are float ms bits. stats_input_of_store
+// is this with jan1/from/to computed by the host clock face.
+fn td_stats_of_sessions(sessions: &Vec<TdStatsSession>, from_bits: u64, to_bits: u64) -> TdStatsInput {
+    let from_ms: f64 = td_f64_of_bits(from_bits);
+    let to_ms: f64 = td_f64_of_bits(to_bits);
+    let counted: i64 = 0;
+    let i: i64 = 0;
+    while i < len(sessions) {
+        let ms: f64 = sessions[i].time_created_ms as f64;
+        let is_root: bool = false;
+        match sessions[i].parent_id {
+            None => { is_root = true; },
+            Some(_) => {}
+        };
+        if is_root && ms >= from_ms && ms < to_ms { counted = counted + 1; };
+        i = i + 1;
+    }
+    let tokens: f64 = 0.0;
+    let activity: Vec<TdActivity> = Vec::new();
+    let s: i64 = 0;
+    while s < len(sessions) {
+        let msgs: Vec<TdStatsMessage> = sessions[s].messages;
+        let j: i64 = 0;
+        while j < len(msgs) {
+            let m: TdStatsMessage = msgs[j];
+            let mms: f64 = m.time_created_ms as f64;
+            if m.is_assistant && mms >= from_ms && mms < to_ms {
+                let found: bool = false;
+                let q: i64 = 0;
+                while q < len(activity) && !found {
+                    if str_equal(activity[q].date, m.day) {
+                        activity[q] = TdActivity {
+                            date: activity[q].date,
+                            steps: activity[q].steps + 1,
+                        };
+                        found = true;
+                    };
+                    q = q + 1;
+                }
+                if !found { activity.push(TdActivity { date: m.day, steps: 1 }); };
+                if m.has_tokens { tokens = td_token_sum(tokens, m); };
+            };
+            j = j + 1;
+        }
+        s = s + 1;
+    }
+    let a: i64 = 1;
+    while a < len(activity) {
+        let key: TdActivity = activity[a];
+        let b: i64 = a - 1;
+        while b >= 0 && td_compare(activity[b].date, key.date) > 0 {
+            activity[b + 1] = activity[b];
+            b = b - 1;
+        }
+        activity[b + 1] = key;
+        a = a + 1;
+    }
+    let best: i64 = 0;
+    let run: i64 = 0;
+    let prev: Option<i64> = None;
+    let k: i64 = 0;
+    while k < len(activity) {
+        let day: Str = activity[k].date;
+        let ordinal: i64 = td_days_from_civil(
+            td_int_or0(str_sub(day, 0, 4)),
+            td_int_or0(str_sub(day, 5, 2)),
+            td_int_or0(str_sub(day, 8, 2)));
+        let next_run: i64 = 1;
+        match prev {
+            Some(p) => {
+                if p == ordinal - 1 { next_run = run + 1; };
+            },
+            None => {}
+        };
+        run = next_run;
+        if run > best { best = run; };
+        prev = Some(ordinal);
+        k = k + 1;
+    }
+    return TdStatsInput {
+        tokens_bits: td_bits_of_f64(tokens),
+        streak: best,
+        active_days: len(activity),
+        sessions: counted,
+        activity: activity,
+        range_from_bits: from_bits,
+        range_to_bits: to_bits,
+    };
+}
+
+// ---------- plugin entries (screens assembly inputs) ----------
+
+// Tui_feature.plugin_entry; runtime is "tui" | "server".
+struct TdPluginEntry {
+    key: Str,
+    runtime: Str,
+    internal: bool,
+    id: Option<Str>,
+    target: Str,
+    status: Str,
+    error: Option<Str>,
+    error_ref: Option<Str>,
+    version: Option<Str>,
+    outdated: bool,
+    updating: bool,
+    local: bool,
+    package_target: Option<Str>,
+}
+
+fn td_plugin_label(entry: TdPluginEntry) -> Str {
+    match entry.id {
+        Some(id) => { return id; },
+        None => { return entry.target; }
+    };
+    return entry.target;
+}
+
+// Tui_feature.sort_plugin_entries (stable).
+fn td_sort_plugin_entries(entries: Vec<TdPluginEntry>) -> Vec<TdPluginEntry> {
+    let tui: Vec<TdPluginEntry> = Vec::new();
+    let server: Vec<TdPluginEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if str_equal(entries[i].runtime, td_s("tui")) {
+            tui.push(entries[i]);
+        } else {
+            server.push(entries[i]);
+        };
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(tui) {
+        let key: TdPluginEntry = tui[a];
+        let b: i64 = a - 1;
+        while b >= 0 && td_compare(td_plugin_label(tui[b]), td_plugin_label(key)) > 0 {
+            tui[b + 1] = tui[b];
+            b = b - 1;
+        }
+        tui[b + 1] = key;
+        a = a + 1;
+    }
+    let c: i64 = 1;
+    while c < len(server) {
+        let key2: TdPluginEntry = server[c];
+        let d: i64 = c - 1;
+        while d >= 0 && td_compare(td_plugin_label(server[d]), td_plugin_label(key2)) > 0 {
+            server[d + 1] = server[d];
+            d = d - 1;
+        }
+        server[d + 1] = key2;
+        c = c + 1;
+    }
+    let j: i64 = 0;
+    while j < len(server) {
+        tui.push(server[j]);
+        j = j + 1;
+    }
+    return tui;
+}
+
+fn td_builtin_tui_plugins() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(td_s("opencode.diff"));
+    out.push(td_s("opencode.stats"));
+    out.push(td_s("opencode.home"));
+    out.push(td_s("opencode.session"));
+    out.push(td_s("opencode.system"));
+    return out;
+}
+
+// Tui_feature.builtin_plugin_entries.
+fn td_builtin_plugin_entries(active: &Vec<Str>) -> Vec<TdPluginEntry> {
+    let ids: Vec<Str> = td_builtin_tui_plugins();
+    let out: Vec<TdPluginEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ids) {
+        if !str_equal(ids[i], td_s("opencode.plugins")) {
+            let status: Str = td_s("inactive");
+            if td_mem_str(ids[i], active) { status = td_s("active"); };
+            out.push(TdPluginEntry {
+                key: td_cat(td_s("tui:"), ids[i]),
+                runtime: td_s("tui"),
+                internal: true,
+                id: Some(ids[i]),
+                target: ids[i],
+                status: status,
+                error: None,
+                error_ref: None,
+                version: None,
+                outdated: false,
+                updating: false,
+                local: false,
+                package_target: None,
+            });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// Plugin.info host row for plugin_entries_of_infos.
+struct TdPluginInfo {
+    id: Option<Str>,
+    // package | local | builtin | sdk
+    source_kind: Str,
+    target: Str,
+    version: Option<Str>,
+    outdated: bool,
+    updating: bool,
+    failed: bool,
+    error: Option<Str>,
+    error_ref: Option<Str>,
+    feat_tui: bool,
+    feat_server: bool,
+}
+
+// Tui_feature.plugin_entries_of_infos.
+fn td_plugin_entries_of_infos(infos: &Vec<TdPluginInfo>) -> Vec<TdPluginEntry> {
+    let out: Vec<TdPluginEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(infos) {
+        let info: TdPluginInfo = infos[i];
+        let target: Str = td_s("builtin");
+        let version: Option<Str> = None;
+        let outdated: bool = false;
+        let updating: bool = false;
+        let package_target: Option<Str> = None;
+        let local: bool = false;
+        if str_equal(info.source_kind, td_s("package")) {
+            target = info.target;
+            version = info.version;
+            outdated = info.outdated;
+            updating = info.updating;
+            package_target = Some(info.target);
+        } else if str_equal(info.source_kind, td_s("local")) {
+            target = info.target;
+            local = true;
+        } else if str_equal(info.source_kind, td_s("sdk")) {
+            target = td_s("sdk");
+        };
+        let status: Str = td_s("active");
+        let error: Option<Str> = None;
+        let error_ref: Option<Str> = None;
+        if info.failed {
+            status = td_s("failed");
+            error = info.error;
+            error_ref = info.error_ref;
+        };
+        let label: Str = target;
+        match info.id {
+            Some(id) => { label = id; },
+            None => {}
+        };
+        if info.feat_tui {
+            out.push(TdPluginEntry {
+                key: td_cat(td_s("tui:"), label),
+                runtime: td_s("tui"),
+                internal: str_equal(info.source_kind, td_s("builtin")),
+                id: info.id,
+                target: target,
+                status: status,
+                error: error,
+                error_ref: None,
+                version: None,
+                outdated: false,
+                updating: false,
+                local: local,
+                package_target: None,
+            });
+        };
+        if info.feat_server || str_equal(status, td_s("failed")) {
+            out.push(TdPluginEntry {
+                key: td_cat(td_s("server:"), label),
+                runtime: td_s("server"),
+                internal: str_equal(info.source_kind, td_s("builtin")),
+                id: info.id,
+                target: target,
+                status: status,
+                error: error,
+                error_ref: error_ref,
+                version: version,
+                outdated: outdated,
+                updating: updating,
+                local: local,
+                package_target: package_target,
+            });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// Plugin.remove_matches + tui_enabled_of_targets.
+fn td_remove_matches(target: Str, id: Str) -> bool {
+    if str_equal(id, td_s("opencode.provider.opencode"))
+        || str_equal(id, td_s("opencode.config.policy")) {
+        return false;
+    };
+    if str_equal(target, td_s("*")) { return true; };
+    if td_ends_with(target, td_s(".*")) {
+        let prefix: Str = str_sub(target, 0, target.len - 1);
+        return td_starts_with(id, prefix);
+    };
+    return str_equal(target, id);
+}
+
+fn td_tui_enabled_of_targets(targets: &Vec<Str>, id: Str) -> bool {
+    let enabled: bool = true;
+    let i: i64 = 0;
+    while i < len(targets) {
+        let target: Str = targets[i];
+        if td_starts_with(target, td_s("-")) {
+            let name: Str = str_sub(target, 1, target.len - 1);
+            if td_remove_matches(name, id) { enabled = false; };
+        } else if td_remove_matches(target, id) {
+            enabled = true;
+        };
+        i = i + 1;
+    }
+    return enabled;
+}
+
+// usage_lines_of_env / usage_view_of_env / settings_stored_of_env
+// with env fields injected (fetch_limits already called,
+// config already loaded from tui_config_path).
+fn td_usage_lines_of_env(signed_in: bool, fetch_limits: Option<JsonT>, tokens: Option<i64>, cost_bits: u64, model_name: Option<Str>) -> Vec<Str> {
+    return td_usage_lines_of(signed_in, fetch_limits, tokens, cost_bits, model_name);
+}
+
+fn td_usage_view_of_env(signed_in: bool, fetch_limits: Option<JsonT>, tokens: Option<i64>, cost_bits: u64, model_name: Option<Str>) -> TdUsageView {
+    return td_usage_view_of(signed_in, fetch_limits, tokens, cost_bits, model_name);
+}
+
+fn td_settings_stored_of_env(config: JsonT, setting: TeSetting) -> Option<TeSettingValue> {
+    return te_stored_lookup(config, setting);
+}

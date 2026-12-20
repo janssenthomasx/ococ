@@ -1,0 +1,661 @@
+@import "../src/tui_data.sla"
+
+// Canonical differential harness for the tui_data
+// diff/stats/branches/turn/plugin sections; mirrors
+// tui_data_oracle.ml scenario for scenario.
+
+fn h_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 10 {
+            out.push(92 as u8);
+            out.push(110 as u8);
+        } else if b == 9 {
+            out.push(92 as u8);
+            out.push(116 as u8);
+        } else if b == 0 {
+            out.push(92 as u8);
+            out.push(48 as u8);
+        } else if b == 92 {
+            out.push(92 as u8);
+            out.push(92 as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_line(label: string, value: Str) {
+    str_println(td_cat3(td_s(label), td_s("|"), h_esc(value)));
+}
+
+fn h_lines(label: string, values: Vec<Str>) {
+    let label_str: Str = td_s(format("{}", label));
+    str_println(td_cat3(label_str, td_s(".count|"), td_int_str(len(values))));
+    let i: i64 = 0;
+    while i < len(values) {
+        str_println(td_cat3(
+            td_cat3(label_str, td_s("."), td_int_str(i)),
+            td_s("|"),
+            h_esc(values[i])));
+        i = i + 1;
+    }
+}
+
+fn h_opt(v: Option<Str>) -> Str {
+    match v {
+        Some(x) => { return x; },
+        None => { return td_s("<none>"); }
+    };
+    return td_s("<none>");
+}
+
+fn h_bool(v: bool) -> Str {
+    if v { return td_s("true"); };
+    return td_s("false");
+}
+
+fn h_diff_files(label: string, files: Vec<TdDiffFile>) {
+    let label_str: Str = td_s(format("{}", label));
+    str_println(td_cat3(label_str, td_s(".count|"), td_int_str(len(files))));
+    let i: i64 = 0;
+    while i < len(files) {
+        let f: TdDiffFile = files[i];
+        str_println(td_cat3(
+            td_cat3(label_str, td_s("."), td_int_str(i)),
+            td_s("|"),
+            h_esc(td_cat3(
+                td_cat3(f.file, td_s("|"), f.status),
+                td_cat3(td_s("|+"), td_int_str(f.additions), td_cat(td_s("|-"), td_int_str(f.deletions))),
+                td_cat(td_s("|"), f.patch)))));
+        i = i + 1;
+    }
+}
+
+fn h_nul() -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(0 as u8);
+    return str_from_vec(out);
+}
+
+fn h_call(args: Vec<Str>, code: i64, stdout: Str, stderr: Str) -> TdGitCall {
+    return TdGitCall { args: args, code: code, stdout: stdout, stderr: stderr };
+}
+
+fn h_ok(args: Vec<Str>, stdout: Str) -> TdGitCall {
+    return h_call(args, 0, stdout, td_s(""));
+}
+
+fn h_argv(parts: Vec<Str>) -> Vec<Str> {
+    return parts;
+}
+
+fn h_strs(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(td_s(a));
+    return out;
+}
+
+fn h_push(v: Vec<Str>, a: string) -> Vec<Str> {
+    v.push(td_s(a));
+    return v;
+}
+
+fn h_patch_a() -> Str {
+    return td_s("diff --git a/src/a.ml b/src/a.ml\n--- a/src/a.ml\n+++ b/src/a.ml\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n");
+}
+
+fn h_patch_new() -> Str {
+    return td_s("diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hello\n");
+}
+
+fn h_patch_gone() -> Str {
+    return td_s("diff --git a/gone.ml b/gone.ml\ndeleted file mode 100644\n--- a/gone.ml\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n");
+}
+
+fn h_status_call() -> TdGitCall {
+    let args: Vec<Str> = h_strs("status");
+    args = h_push(args, "--porcelain=v1");
+    args = h_push(args, "--untracked-files=all");
+    args = h_push(args, "--no-renames");
+    args = h_push(args, "-z");
+    args = h_push(args, "--");
+    args = h_push(args, ".");
+    let stdout: Str = td_cat3(
+        td_cat(td_s("?? untracked.md"), h_nul()),
+        td_cat(td_s("?? src/a.ml"), h_nul()),
+        td_cat(td_s(" M src/a.ml"), h_nul()));
+    return h_ok(args, stdout);
+}
+
+fn h_untracked_call() -> TdGitCall {
+    let args: Vec<Str> = h_strs("diff");
+    args = h_push(args, "--no-index");
+    args = h_push(args, "--patch");
+    args = h_push(args, "--no-ext-diff");
+    args = h_push(args, "--no-renames");
+    args = h_push(args, "--unified=1000000");
+    args = h_push(args, "--");
+    args = h_push(args, "/dev/null");
+    args = h_push(args, "untracked.md");
+    return h_ok(args, td_s("diff --git a/untracked.md b/untracked.md\nnew file mode 100644\n--- /dev/null\n+++ b/untracked.md\n@@ -0,0 +1,2 @@\n+one\n+++notcounted\n"));
+}
+
+fn h_msg(is_assistant: bool, has_tokens: bool, i: f64, o: f64, r: f64, cr: f64, cw: f64, ms: i64, day: string) -> TdStatsMessage {
+    return TdStatsMessage {
+        is_assistant: is_assistant,
+        has_tokens: has_tokens,
+        tok_input_bits: f64_to_bits(i),
+        tok_output_bits: f64_to_bits(o),
+        tok_reasoning_bits: f64_to_bits(r),
+        tok_cache_read_bits: f64_to_bits(cr),
+        tok_cache_write_bits: f64_to_bits(cw),
+        time_created_ms: ms,
+        day: td_s(day),
+    };
+}
+
+fn h_entry_line(e: TdPluginEntry) -> Str {
+    return td_cat3(
+        td_cat3(e.key, td_s("|"), e.runtime),
+        td_cat3(td_s("|"), h_bool(e.internal), td_cat(td_s("|"), h_opt(e.id))),
+        td_cat3(
+            td_cat3(td_s("|"), e.target, td_cat(td_s("|"), e.status)),
+            td_cat3(td_s("|"), h_opt(e.error), td_cat(td_s("|"), h_opt(e.error_ref))),
+            td_cat3(
+                td_cat(td_s("|"), h_opt(e.version)),
+                td_cat3(td_s("|"), h_bool(e.outdated), td_cat(td_s("|"), h_bool(e.updating))),
+                td_cat3(td_s("|"), h_bool(e.local), td_cat(td_s("|"), h_opt(e.package_target))))));
+}
+
+fn h_entry_lines(label: string, entries: Vec<TdPluginEntry>) {
+    let values: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        values.push(h_entry_line(entries[i]));
+        i = i + 1;
+    }
+    h_lines(label, values);
+}
+
+
+fn h_tool1(name: string, state: string, key: string, value: Option<Str>) -> TdTurnTool {
+    let input: Vec<TdTurnInput> = Vec::new();
+    input.push(TdTurnInput { key: td_s(key), value: value });
+    return TdTurnTool { name: td_s(name), state: td_s(state), input: input };
+}
+
+fn h_tool0(name: string, state: string) -> TdTurnTool {
+    let input: Vec<TdTurnInput> = Vec::new();
+    return TdTurnTool { name: td_s(name), state: td_s(state), input: input };
+}
+
+fn h_info(id: Option<Str>, kind: string, target: string, version: Option<Str>, outdated: bool, failed: bool, error: Option<Str>, error_ref: Option<Str>, feat_tui: bool, feat_server: bool) -> TdPluginInfo {
+    return TdPluginInfo {
+        id: id,
+        source_kind: td_s(kind),
+        target: td_s(target),
+        version: version,
+        outdated: outdated,
+        updating: false,
+        failed: failed,
+        error: error,
+        error_ref: error_ref,
+        feat_tui: feat_tui,
+        feat_server: feat_server,
+    };
+}
+
+fn h_section_0() {
+    // A: diff_lines with origin HEAD.
+    let calls_a: Vec<TdGitCall> = Vec::new();
+    calls_a.push(h_ok(td_argv2("rev-parse", "--git-dir"), td_s(".git\n")));
+    calls_a.push(h_ok(td_argv3("symbolic-ref", "--short", "refs/remotes/origin/HEAD"), td_s("origin/main\n")));
+    let mb_a: Vec<Str> = h_strs("merge-base");
+    mb_a.push(td_s("origin/main\n"));
+    mb_a = h_push(mb_a, "HEAD");
+    calls_a.push(h_ok(mb_a, td_s("abc123\n")));
+    calls_a.push(h_ok(td_argv3("rev-parse", "--verify", "HEAD"), td_s("deadbeef\n")));
+    let ns_a: Vec<Str> = h_strs("diff");
+    ns_a = h_push(ns_a, "--no-ext-diff");
+    ns_a = h_push(ns_a, "--no-renames");
+    ns_a = h_push(ns_a, "--name-status");
+    ns_a = h_push(ns_a, "-z");
+    ns_a.push(td_s("abc123\n"));
+    ns_a = h_push(ns_a, "--");
+    ns_a = h_push(ns_a, ".");
+    calls_a.push(h_ok(ns_a, td_cat3(
+        td_cat(td_s("M"), h_nul()),
+        td_cat3(td_s("src/a.ml"), h_nul(), td_cat(td_s("A"), h_nul())),
+        td_cat3(td_s("new.txt"), h_nul(), td_cat3(td_s("D"), h_nul(), td_cat3(td_s("gone.ml"), h_nul(), td_s("X")))))));
+    let num_a: Vec<Str> = h_strs("diff");
+    num_a = h_push(num_a, "--no-ext-diff");
+    num_a = h_push(num_a, "--no-renames");
+    num_a = h_push(num_a, "--numstat");
+    num_a = h_push(num_a, "-z");
+    num_a.push(td_s("abc123\n"));
+    num_a = h_push(num_a, "--");
+    num_a = h_push(num_a, ".");
+    calls_a.push(h_ok(num_a, td_cat3(
+        td_cat(td_s("3\t1\tsrc/a.ml"), h_nul()),
+        td_cat(td_s("-\t-\tgone.ml"), h_nul()),
+        td_cat(td_s("badrow"), h_nul()))));
+    let por_a: Vec<Str> = h_strs("status");
+    por_a = h_push(por_a, "--porcelain=v1");
+    por_a = h_push(por_a, "--untracked-files=all");
+    por_a = h_push(por_a, "--no-renames");
+    por_a = h_push(por_a, "-z");
+    por_a = h_push(por_a, "--");
+    por_a = h_push(por_a, ".");
+    calls_a.push(h_ok(por_a, td_cat3(
+        td_cat(td_s("?? untracked.md"), h_nul()),
+        td_cat(td_s("?? new.txt"), h_nul()),
+        td_cat3(td_s(" M src/a.ml"), h_nul(), td_cat(td_s("??"), h_nul())))));
+    h_lines("diff_lines_a", td_diff_lines_of(&calls_a));
+}
+
+fn h_section_1() {
+    // B: outside a repo.
+    let calls_b: Vec<TdGitCall> = Vec::new();
+    calls_b.push(h_call(td_argv2("rev-parse", "--git-dir"), 128, td_s(""), td_s("fatal: not a git repository\n")));
+    h_lines("diff_lines_b", td_diff_lines_of(&calls_b));
+}
+
+fn h_section_2() {
+    // C: no origin, no HEAD.
+    let calls_c: Vec<TdGitCall> = Vec::new();
+    calls_c.push(h_ok(td_argv2("rev-parse", "--git-dir"), td_s(".git\n")));
+    calls_c.push(h_call(td_argv3("symbolic-ref", "--short", "refs/remotes/origin/HEAD"), 1, td_s(""), td_s("")));
+    calls_c.push(h_call(td_argv3("rev-parse", "--verify", "HEAD"), 1, td_s(""), td_s("")));
+    let ns_c: Vec<Str> = h_strs("diff");
+    ns_c = h_push(ns_c, "--no-ext-diff");
+    ns_c = h_push(ns_c, "--no-renames");
+    ns_c = h_push(ns_c, "--name-status");
+    ns_c = h_push(ns_c, "-z");
+    ns_c = h_push(ns_c, "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    ns_c = h_push(ns_c, "--");
+    ns_c = h_push(ns_c, ".");
+    calls_c.push(h_ok(ns_c, td_s("")));
+    let num_c: Vec<Str> = h_strs("diff");
+    num_c = h_push(num_c, "--no-ext-diff");
+    num_c = h_push(num_c, "--no-renames");
+    num_c = h_push(num_c, "--numstat");
+    num_c = h_push(num_c, "-z");
+    num_c = h_push(num_c, "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    num_c = h_push(num_c, "--");
+    num_c = h_push(num_c, ".");
+    calls_c.push(h_ok(num_c, td_s("")));
+    let por_c: Vec<Str> = h_strs("status");
+    por_c = h_push(por_c, "--porcelain=v1");
+    por_c = h_push(por_c, "--untracked-files=all");
+    por_c = h_push(por_c, "--no-renames");
+    por_c = h_push(por_c, "-z");
+    por_c = h_push(por_c, "--");
+    por_c = h_push(por_c, ".");
+    calls_c.push(h_ok(por_c, td_cat(td_s("?? only.txt"), h_nul())));
+    h_lines("diff_lines_c", td_diff_lines_of(&calls_c));
+}
+
+fn h_section_3() {
+    // D: parse_patch.
+    h_diff_files("parse_a", td_diff_files_of_directory(Some(td_cat3(h_patch_a(), h_patch_new(), h_patch_gone()))));
+    h_diff_files("parse_bare", td_parse_patch(td_s("--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-a\n+b\n")));
+    h_diff_files("parse_empty", td_parse_patch(td_s("")));
+    h_diff_files("parse_noise", td_parse_patch(td_s("hello\nworld\n")));
+}
+
+fn h_section_4() {
+    // E: stats_lines.
+    let day_ms: i64 = 86400000;
+    let s1_msgs: Vec<TdStatsMessage> = Vec::new();
+    s1_msgs.push(h_msg(true, true, 100.0, 20.0, 3.0, 4.0, 5.0, 0, ""));
+    s1_msgs.push(h_msg(true, false, 0.0, 0.0, 0.0, 0.0, 0.0, day_ms, ""));
+    s1_msgs.push(h_msg(false, false, 0.0, 0.0, 0.0, 0.0, 0.0, day_ms, ""));
+    let s2_msgs: Vec<TdStatsMessage> = Vec::new();
+    s2_msgs.push(h_msg(true, true, 1000.0, 0.0, 0.0, 0.0, 0.0, 2 * day_ms, ""));
+    s2_msgs.push(h_msg(true, true, 0.5, 0.25, 0.0, 0.0, 0.0, 4 * day_ms, ""));
+    let sessions_e: Vec<TdStatsSession> = Vec::new();
+    sessions_e.push(TdStatsSession { parent_id: None, time_created_ms: 0, messages: s1_msgs });
+    sessions_e.push(TdStatsSession { parent_id: Some(td_s("s1")), time_created_ms: 0, messages: s2_msgs });
+    let empty_msgs: Vec<TdStatsMessage> = Vec::new();
+    sessions_e.push(TdStatsSession { parent_id: None, time_created_ms: 0, messages: empty_msgs });
+    h_lines("stats_lines", td_stats_lines_of(&sessions_e));
+    let no_sessions: Vec<TdStatsSession> = Vec::new();
+    h_lines("stats_lines_empty", td_stats_lines_of(&no_sessions));
+    h_line("stats_number_999", td_stats_number(f64_to_bits(999.4)));
+    h_line("stats_number_k", td_stats_number(f64_to_bits(12345.0)));
+    h_line("stats_number_m", td_stats_number(f64_to_bits(2500000.0)));
+}
+
+fn h_section_5() {
+    // F: branches.
+    let calls_f: Vec<TdGitCall> = Vec::new();
+    calls_f.push(h_ok(td_argv2("rev-parse", "--git-dir"), td_s(".git\n")));
+    let ref_args: Vec<Str> = h_strs("for-each-ref");
+    ref_args = h_push(ref_args, "--sort=refname");
+    ref_args = h_push(ref_args, "--sort=-committerdate");
+    ref_args = h_push(ref_args, "--format=%(refname:lstrip=2)%00%(symref)");
+    ref_args = h_push(ref_args, "refs/heads");
+    ref_args = h_push(ref_args, "refs/remotes");
+    calls_f.push(h_ok(ref_args, td_cat3(
+        td_cat3(td_s("main"), h_nul(), td_s("\n")),
+        td_cat3(td_s("feature/X"), h_nul(), td_s("\n")),
+        td_cat3(
+            td_cat3(td_s("origin/main"), h_nul(), td_s("\n")),
+            td_cat3(td_s("origin/HEAD"), h_nul(), td_s("refs/remotes/origin/main\n")),
+            td_s("\nnosep\n")))));
+    h_lines("branches_search", td_diff_branches_search(&calls_f, td_s(" MAIN "), 10));
+    h_lines("branches_limit", td_diff_branches_search(&calls_f, td_s(""), 2));
+    h_lines("branches_of", td_diff_branches_of(&calls_f));
+    let result_ok: TdBranchesResult = td_diff_branches_search_result(&calls_f, td_s("x"), 5);
+    if result_ok.is_error {
+        h_line("branches_result_ok", td_cat(td_s("error:"), result_ok.error));
+    } else {
+        h_lines("branches_result_ok", result_ok.branches);
+    };
+    let calls_f2: Vec<TdGitCall> = Vec::new();
+    calls_f2.push(h_call(td_argv2("rev-parse", "--git-dir"), 128, td_s(""), td_s(" fatal: nope \n")));
+    let result_err: TdBranchesResult = td_diff_branches_search_result(&calls_f2, td_s(""), 5);
+    if result_err.is_error {
+        h_line("branches_result_err", td_cat(td_s("error:"), result_err.error));
+    } else {
+        h_lines("branches_result_err", result_err.branches);
+    };
+    let calls_f3: Vec<TdGitCall> = Vec::new();
+    calls_f3.push(h_call(td_argv2("rev-parse", "--git-dir"), 128, td_s(""), td_s("  \n")));
+    let result_err2: TdBranchesResult = td_diff_branches_search_result(&calls_f3, td_s(""), 5);
+    if result_err2.is_error {
+        h_line("branches_result_err2", td_cat(td_s("error:"), result_err2.error));
+    } else {
+        h_lines("branches_result_err2", result_err2.branches);
+    };
+}
+
+fn h_section_6() {
+    // G: diff_base.
+    let calls_g: Vec<TdGitCall> = Vec::new();
+    calls_g.push(h_ok(td_argv3("symbolic-ref", "--short", "refs/remotes/origin/HEAD"), td_s("origin/dev\n")));
+    calls_g.push(h_ok(td_argv2("branch", "--show-current"), td_s("main\n")));
+    let verify_g1: Vec<Str> = td_argv3("rev-parse", "--verify", "--quiet");
+    verify_g1 = h_push(verify_g1, "origin/dev^{commit}");
+    calls_g.push(h_call(verify_g1, 1, td_s(""), td_s("")));
+    let verify_g2: Vec<Str> = td_argv3("rev-parse", "--verify", "--quiet");
+    verify_g2 = h_push(verify_g2, "origin/main^{commit}");
+    calls_g.push(h_ok(verify_g2, td_s("aaa\n")));
+    calls_g.push(h_ok(td_argv3("merge-base", "origin/main", "HEAD"), td_s("base111\n")));
+    match td_diff_base_of(&calls_g) {
+        Some(resolved) => { h_line("diff_base_a", td_cat3(resolved.name, td_s("|"), resolved.merge_base)); },
+        None => { h_line("diff_base_a", td_s("<none>")); }
+    };
+    let calls_g2: Vec<TdGitCall> = Vec::new();
+    calls_g2.push(h_call(td_argv3("symbolic-ref", "--short", "refs/remotes/origin/HEAD"), 1, td_s(""), td_s("")));
+    calls_g2.push(h_ok(td_argv2("branch", "--show-current"), td_s("main\n")));
+    let verify_g3: Vec<Str> = td_argv3("rev-parse", "--verify", "--quiet");
+    verify_g3 = h_push(verify_g3, "main^{commit}");
+    calls_g2.push(h_ok(verify_g3, td_s("aaa\n")));
+    calls_g2.push(h_ok(td_argv3("merge-base", "main", "HEAD"), td_s("base222\n")));
+    match td_diff_base_of(&calls_g2) {
+        Some(resolved2) => { h_line("diff_base_b", td_cat3(resolved2.name, td_s("|"), resolved2.merge_base)); },
+        None => { h_line("diff_base_b", td_s("<none>")); }
+    };
+}
+
+fn h_section_7_1() {
+    let no_turn: Vec<Str> = Vec::new();
+    let calls_h1: Vec<TdGitCall> = Vec::new();
+    calls_h1.push(h_ok(td_argv2("rev-parse", "--git-dir"), td_s(".git\n")));
+    let diff_head1: Vec<Str> = td_argv3("diff", "--no-color", "-U12");
+    diff_head1 = h_push(diff_head1, "HEAD");
+    calls_h1.push(h_ok(diff_head1, h_patch_a()));
+    calls_h1.push(h_status_call());
+    calls_h1.push(h_untracked_call());
+    let source_working: TdDiffSourceResult = td_diff_files_of_source(&calls_h1, td_s("working"), &no_turn, None);
+    h_line("source_working.detail", h_opt(source_working.detail));
+    h_diff_files("source_working", source_working.files);
+}
+
+fn h_section_7_2() {
+    let no_turn: Vec<Str> = Vec::new();
+    let calls_h2: Vec<TdGitCall> = Vec::new();
+    calls_h2.push(h_ok(td_argv2("rev-parse", "--git-dir"), td_s(".git\n")));
+    calls_h2.push(h_ok(td_argv3("merge-base", "feat", "HEAD"), td_s("mb999\n")));
+    let diff_mb: Vec<Str> = td_argv3("diff", "--no-color", "-U12");
+    diff_mb = h_push(diff_mb, "mb999");
+    diff_mb = h_push(diff_mb, "HEAD");
+    calls_h2.push(h_ok(diff_mb, h_patch_new()));
+    let source_committed: TdDiffSourceResult = td_diff_files_of_source(&calls_h2, td_s("committed"), &no_turn, Some(td_s("feat")));
+    h_line("source_committed_base.detail", h_opt(source_committed.detail));
+    h_diff_files("source_committed_base", source_committed.files);
+}
+
+fn h_section_7_3() {
+    let no_turn: Vec<Str> = Vec::new();
+    let calls_h3: Vec<TdGitCall> = Vec::new();
+    calls_h3.push(h_ok(td_argv2("rev-parse", "--git-dir"), td_s(".git\n")));
+    calls_h3.push(h_call(td_argv3("merge-base", "gone", "HEAD"), 1, td_s(""), td_s("")));
+    let source_bad: TdDiffSourceResult = td_diff_files_of_source(&calls_h3, td_s("committed"), &no_turn, Some(td_s("gone")));
+    h_line("source_committed_bad_base.detail", h_opt(source_bad.detail));
+    h_diff_files("source_committed_bad_base", source_bad.files);
+}
+
+fn h_section_7_4() {
+    let no_turn: Vec<Str> = Vec::new();
+    let calls_h4: Vec<TdGitCall> = Vec::new();
+    calls_h4.push(h_ok(td_argv2("rev-parse", "--git-dir"), td_s(".git\n")));
+    calls_h4.push(h_ok(td_argv3("symbolic-ref", "--short", "refs/remotes/origin/HEAD"), td_s("origin/main\n")));
+    calls_h4.push(h_ok(td_argv2("branch", "--show-current"), td_s("feat\n")));
+    let verify_h4: Vec<Str> = td_argv3("rev-parse", "--verify", "--quiet");
+    verify_h4 = h_push(verify_h4, "origin/main^{commit}");
+    calls_h4.push(h_ok(verify_h4, td_s("aaa\n")));
+    calls_h4.push(h_ok(td_argv3("merge-base", "origin/main", "HEAD"), td_s("mb111\n")));
+    let diff_mb111: Vec<Str> = td_argv3("diff", "--no-color", "-U12");
+    diff_mb111 = h_push(diff_mb111, "mb111");
+    calls_h4.push(h_ok(diff_mb111, h_patch_a()));
+    calls_h4.push(h_status_call());
+    calls_h4.push(h_untracked_call());
+    let source_branch: TdDiffSourceResult = td_diff_files_of_source(&calls_h4, td_s("branch"), &no_turn, None);
+    h_line("source_branch.detail", h_opt(source_branch.detail));
+    h_diff_files("source_branch", source_branch.files);
+}
+
+fn h_section_7_5() {
+    let no_turn: Vec<Str> = Vec::new();
+    let calls_h5: Vec<TdGitCall> = Vec::new();
+    calls_h5.push(h_ok(td_argv2("rev-parse", "--git-dir"), td_s(".git\n")));
+    calls_h5.push(h_call(td_argv3("symbolic-ref", "--short", "refs/remotes/origin/HEAD"), 1, td_s(""), td_s("")));
+    calls_h5.push(h_ok(td_argv2("branch", "--show-current"), td_s("main\n")));
+    let diff_head5: Vec<Str> = td_argv3("diff", "--no-color", "-U12");
+    diff_head5 = h_push(diff_head5, "HEAD");
+    calls_h5.push(h_ok(diff_head5, h_patch_gone()));
+    calls_h5.push(h_status_call());
+    calls_h5.push(h_untracked_call());
+    let source_nobase: TdDiffSourceResult = td_diff_files_of_source(&calls_h5, td_s("branch"), &no_turn, None);
+    h_line("source_branch_nobase.detail", h_opt(source_nobase.detail));
+    h_diff_files("source_branch_nobase", source_nobase.files);
+}
+
+fn h_section_7_6() {
+    let no_turn: Vec<Str> = Vec::new();
+    let calls_h6: Vec<TdGitCall> = Vec::new();
+    calls_h6.push(h_ok(td_argv2("rev-parse", "--git-dir"), td_s(".git\n")));
+    let diff_turn: Vec<Str> = td_argv3("diff", "--no-color", "-U12");
+    diff_turn = h_push(diff_turn, "HEAD");
+    diff_turn = h_push(diff_turn, "--");
+    diff_turn = h_push(diff_turn, ":(literal)src/a.ml");
+    diff_turn = h_push(diff_turn, ":(literal)untracked.md");
+    calls_h6.push(h_ok(diff_turn, h_patch_a()));
+    calls_h6.push(h_status_call());
+    calls_h6.push(h_untracked_call());
+    let turn_files_h: Vec<Str> = Vec::new();
+    turn_files_h.push(td_s("src/a.ml"));
+    turn_files_h.push(td_s("untracked.md"));
+    let source_turn: TdDiffSourceResult = td_diff_files_of_source(&calls_h6, td_s("turn"), &turn_files_h, None);
+    h_line("source_turn.detail", h_opt(source_turn.detail));
+    h_diff_files("source_turn", source_turn.files);
+}
+
+fn h_section_7_7() {
+    let no_turn: Vec<Str> = Vec::new();
+    let calls_h7: Vec<TdGitCall> = Vec::new();
+    calls_h7.push(h_ok(td_argv2("rev-parse", "--git-dir"), td_s(".git\n")));
+    calls_h7.push(h_status_call());
+    calls_h7.push(h_untracked_call());
+    let source_turn_empty: TdDiffSourceResult = td_diff_files_of_source(&calls_h7, td_s("turn"), &no_turn, None);
+    h_line("source_turn_empty.detail", h_opt(source_turn_empty.detail));
+    h_diff_files("source_turn_empty", source_turn_empty.files);
+}
+
+fn h_section_7_8() {
+    let no_turn: Vec<Str> = Vec::new();
+    let calls_h8: Vec<TdGitCall> = Vec::new();
+    calls_h8.push(h_call(td_argv2("rev-parse", "--git-dir"), 128, td_s(""), td_s("fatal\n")));
+    let source_nogit_w: TdDiffSourceResult = td_diff_files_of_source(&calls_h8, td_s("working"), &no_turn, None);
+    h_line("source_nogit_working.detail", h_opt(source_nogit_w.detail));
+    h_diff_files("source_nogit_working", source_nogit_w.files);
+    let source_nogit_t: TdDiffSourceResult = td_diff_files_of_source(&calls_h8, td_s("turn"), &no_turn, None);
+    h_line("source_nogit_turn.detail", h_opt(source_nogit_t.detail));
+    h_diff_files("source_nogit_turn", source_nogit_t.files);
+}
+
+fn h_section_7() {
+    h_section_7_1();
+    h_section_7_2();
+    h_section_7_3();
+    h_section_7_4();
+    h_section_7_5();
+    h_section_7_6();
+    h_section_7_7();
+    h_section_7_8();
+}
+
+fn h_turn_tools1() -> Vec<TdTurnTool> {
+    let tools: Vec<TdTurnTool> = Vec::new();
+    tools.push(h_tool1("edit", "running", "filePath", Some(td_s("/repo/src/a.ml"))));
+    tools.push(h_tool1("write", "running", "path", Some(td_s("b.ml"))));
+    tools.push(h_tool1("bash", "running", "filePath", Some(td_s("/repo/no.ml"))));
+    tools.push(h_tool0("edit", "streaming"));
+    return tools;
+}
+
+fn h_turn_tools2() -> Vec<TdTurnTool> {
+    let tools: Vec<TdTurnTool> = Vec::new();
+    tools.push(h_tool1("apply_patch", "completed", "file", Some(td_s("src/a.ml"))));
+    let input: Vec<TdTurnInput> = Vec::new();
+    input.push(TdTurnInput { key: td_s("filePath"), value: None });
+    input.push(TdTurnInput { key: td_s("path"), value: Some(td_s("/other/c.ml")) });
+    tools.push(TdTurnTool { name: td_s("patch"), state: td_s("running"), input: input });
+    tools.push(h_tool1("write", "error", "filePath", Some(td_s("/repo"))));
+    tools.push(h_tool1("edit", "running", "filePath", Some(td_s("/repo/src/a.ml"))));
+    return tools;
+}
+
+fn h_section_8() {
+    // I: turn_files.
+    let messages_i: Vec<TdTurnMessage> = Vec::new();
+    let no_tools: Vec<TdTurnTool> = Vec::new();
+    messages_i.push(TdTurnMessage { kind: td_s("user"), tools: no_tools });
+    messages_i.push(TdTurnMessage { kind: td_s("assistant"), tools: h_turn_tools1() });
+    let no_tools2: Vec<TdTurnTool> = Vec::new();
+    messages_i.push(TdTurnMessage { kind: td_s("user"), tools: no_tools2 });
+    messages_i.push(TdTurnMessage { kind: td_s("assistant"), tools: h_turn_tools2() });
+    h_lines("turn_files", td_turn_files_of_messages(td_s("/repo"), &messages_i));
+}
+
+fn h_section_9() {
+    // J: stats_of_sessions.
+    let jan1_noon: i64 = 1767268800000;
+    let jan2_noon: i64 = 1767355200000;
+    let jan4_noon: i64 = 1767528000000;
+    let dec31_noon: i64 = 1767182400000;
+    let js1_msgs: Vec<TdStatsMessage> = Vec::new();
+    js1_msgs.push(h_msg(true, true, 10.0, 1.0, 0.0, 0.0, 0.0, jan1_noon, "2026-01-01"));
+    js1_msgs.push(h_msg(true, true, 20.0, 2.0, 0.0, 0.0, 0.0, jan2_noon, "2026-01-02"));
+    js1_msgs.push(h_msg(true, true, 999.0, 0.0, 0.0, 0.0, 0.0, dec31_noon, "2025-12-31"));
+    let js2_msgs: Vec<TdStatsMessage> = Vec::new();
+    js2_msgs.push(h_msg(true, true, 30.0, 3.0, 0.0, 0.0, 0.0, jan4_noon, "2026-01-04"));
+    let sessions_j: Vec<TdStatsSession> = Vec::new();
+    sessions_j.push(TdStatsSession { parent_id: None, time_created_ms: jan1_noon, messages: js1_msgs });
+    sessions_j.push(TdStatsSession { parent_id: Some(td_s("j1")), time_created_ms: jan2_noon, messages: js2_msgs });
+    let js3_msgs: Vec<TdStatsMessage> = Vec::new();
+    sessions_j.push(TdStatsSession { parent_id: None, time_created_ms: dec31_noon, messages: js3_msgs });
+    let stats_j: TdStatsInput = td_stats_of_sessions(&sessions_j, f64_to_bits(1767225600000.0), f64_to_bits(1798761600000.0));
+    h_line("stats_input", td_cat3(
+        td_sprintf_1f(stats_j.tokens_bits),
+        td_cat3(td_s("|"), td_int_str(stats_j.streak), td_cat(td_s("|"), td_int_str(stats_j.active_days))),
+        td_cat(td_s("|"), td_int_str(stats_j.sessions))));
+    let activity_lines: Vec<Str> = Vec::new();
+    let ai: i64 = 0;
+    while ai < len(stats_j.activity) {
+        activity_lines.push(td_cat3(stats_j.activity[ai].date, td_s(":"), td_int_str(stats_j.activity[ai].steps)));
+        ai = ai + 1;
+    }
+    h_lines("stats_activity", activity_lines);
+}
+
+fn h_section_10() {
+    // K: plugin entries.
+    let infos_k: Vec<TdPluginInfo> = Vec::new();
+    infos_k.push(h_info(Some(td_s("pkg.one")), "package", "pkg-one", Some(td_s("1.2.3")), true, false, None, None, true, true));
+    infos_k.push(h_info(None, "local", "/tmp/local-plugin", None, false, true, Some(td_s("boom")), Some(td_s("ref1")), false, true));
+    infos_k.push(h_info(Some(td_s("builtin.one")), "builtin", "", None, false, false, None, None, true, false));
+    infos_k.push(h_info(Some(td_s("sdk.one")), "sdk", "", None, false, false, None, None, false, false));
+    h_entry_lines("plugin_infos", td_plugin_entries_of_infos(&infos_k));
+    let active_k: Vec<Str> = Vec::new();
+    active_k.push(td_s("opencode.diff"));
+    active_k.push(td_s("opencode.system"));
+    h_entry_lines("plugin_builtin", td_builtin_plugin_entries(&active_k));
+    let active_k2: Vec<Str> = Vec::new();
+    active_k2.push(td_s("opencode.diff"));
+    let combined_k: Vec<TdPluginEntry> = td_builtin_plugin_entries(&active_k2);
+    let info_entries_k: Vec<TdPluginEntry> = td_plugin_entries_of_infos(&infos_k);
+    let ki: i64 = 0;
+    while ki < len(info_entries_k) {
+        combined_k.push(info_entries_k[ki]);
+        ki = ki + 1;
+    }
+    h_entry_lines("plugin_sorted", td_sort_plugin_entries(combined_k));
+    let targets_k: Vec<Str> = Vec::new();
+    targets_k.push(td_s("-opencode.*"));
+    targets_k.push(td_s("opencode.diff"));
+    targets_k.push(td_s("-opencode.provider.opencode"));
+    h_line("tui_enabled.opencode.diff", h_bool(td_tui_enabled_of_targets(&targets_k, td_s("opencode.diff"))));
+    h_line("tui_enabled.opencode.stats", h_bool(td_tui_enabled_of_targets(&targets_k, td_s("opencode.stats"))));
+    h_line("tui_enabled.opencode.provider.opencode", h_bool(td_tui_enabled_of_targets(&targets_k, td_s("opencode.provider.opencode"))));
+    h_line("tui_enabled.other", h_bool(td_tui_enabled_of_targets(&targets_k, td_s("other"))));
+}
+
+fn h_section_11() {
+    // L: leader timeout.
+    match jsonm_parse(td_s("{\"leader\":{\"timeout\":500}}")) {
+        Some(config_a) => { h_line("leader_a", td_int_str(td_leader_timeout_of_config(config_a))); },
+        None => { h_line("leader_a", td_s("<parse-error>")); }
+    };
+    match jsonm_parse(td_s("{\"leader\":{\"timeout\":0},\"leader_timeout\":750}")) {
+        Some(config_b) => { h_line("leader_b", td_int_str(td_leader_timeout_of_config(config_b))); },
+        None => { h_line("leader_b", td_s("<parse-error>")); }
+    };
+    match jsonm_parse(td_s("{}")) {
+        Some(config_c) => { h_line("leader_c", td_int_str(td_leader_timeout_of_config(config_c))); },
+        None => { h_line("leader_c", td_s("<parse-error>")); }
+    };
+}
+
+fn main() -> i32 {
+    h_section_0();
+    h_section_1();
+    h_section_2();
+    h_section_3();
+    h_section_4();
+    h_section_5();
+    h_section_6();
+    h_section_7();
+    h_section_8();
+    h_section_9();
+    h_section_10();
+    h_section_11();
+    return 0;
+}
