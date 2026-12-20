@@ -1,0 +1,1867 @@
+// provider_error.sla - SLA port of lib/provider_error.ml
+// (provider-error.ts + utils/provider-codes.ts + AIError reason
+// retryability of schema/errors.ts).
+//
+// The mini regex engine, pattern tables, provider_codes,
+// classify_provider_failure, provider_error_message, retry_hint /
+// is_retryable and problem_of_reason were first mirrored inside
+// the ai_executor crate (its TODO G170) and are adopted here as
+// the canonical provider_error surface, renamed ae_->pe_;
+// with_context, configuration_error, is_context_overflow and the
+// is_payload_too_large / is_media_limit wrappers are added here.
+// Representation: OCaml string -> Str, Json.t -> JsonT (json
+// crate), headers (string*string) list -> Vec<PePair>, reason
+// record -> PeReason with Option fields. Regex matching is
+// case-insensitive over bytes, exactly like the OCaml engine
+// (Prompt \xe8\xb6\x85\xe9\x95\xbf matches as UTF-8 bytes).
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+
+fn pe_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn pe_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn pe_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn h_bytes(b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(b as u8);
+    return str_from_vec(v);
+}
+
+fn h_int_to_str(v: i64) -> Str {
+    if v == 0 { return pe_s("0"); };
+    let neg: bool = v < 0;
+    let mag: u64 = 0;
+    if neg {
+        mag = (0 - (v + 1)) as u64 + 1;
+    } else {
+        mag = v as u64;
+    };
+    let digits: Str = pe_s("0123456789");
+    let out: Str = pe_s("");
+    while mag > 0 {
+        let d: u64 = mag % 10;
+        out = str_cat(h_bytes(pe_byte(digits, d as i64)), out);
+        mag = mag / 10;
+    }
+    if neg { return str_cat(pe_s("-"), out); };
+    return out;
+}
+
+fn pe_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+fn pe_lower(s: Str) -> Str {
+    let out: Str = pe_s("");
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        out = str_cat(out, h_bytes(pe_lower_byte(pe_byte(s, i))));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pe_is_space(b: i64) -> bool {
+    if b == 32 || b == 12 || b == 10 || b == 13 || b == 9 || b == 11 { return true; };
+    return false;
+}
+
+fn pe_trim(s: Str) -> Str {
+    let lo: i64 = 0;
+    while lo < s.len as i64 && pe_is_space(pe_byte(s, lo)) { lo = lo + 1; }
+    let hi: i64 = s.len as i64;
+    while hi > lo && pe_is_space(pe_byte(s, hi - 1)) { hi = hi - 1; }
+    return pe_sub(s, lo, hi - lo);
+}
+
+fn pe_starts_with(s: Str, prefix: Str) -> bool {
+    if prefix.len as i64 > s.len as i64 { return false; };
+    let i: i64 = 0;
+    while i < prefix.len as i64 {
+        if pe_byte(s, i) != pe_byte(prefix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pe_contains_sub(s: Str, sub: Str) -> bool {
+    if sub.len as i64 == 0 { return true; };
+    if sub.len as i64 > s.len as i64 { return false; };
+    let i: i64 = 0;
+    while i + sub.len as i64 <= s.len as i64 {
+        let j: i64 = 0;
+        let ok: bool = true;
+        while j < sub.len as i64 {
+            if pe_byte(s, i + j) != pe_byte(sub, j) { ok = false; };
+            j = j + 1;
+        }
+        if ok { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pe_str_eq(a: Str, b: Str) -> bool {
+    return str_equal(a, b);
+}
+
+fn pe_split_char(s: Str, sep: i64) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= s.len as i64 {
+        if i == s.len as i64 || pe_byte(s, i) == sep {
+            parts.push(pe_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return parts;
+}
+
+fn pe_int_of_string_opt(s: Str) -> Option<i64> {
+    let n: i64 = s.len as i64;
+    if n == 0 { return None; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    if pe_byte(s, 0) == 45 {
+        neg = true;
+        i = 1;
+    } else {
+        if pe_byte(s, 0) == 43 { i = 1; };
+    };
+    if i >= n { return None; };
+    let base: i64 = 10;
+    let start: i64 = i;
+    if i + 1 < n && pe_byte(s, i) == 48 {
+        let c: i64 = pe_byte(s, i + 1);
+        if c == 120 || c == 88 { base = 16; start = i + 2; };
+        if c == 111 || c == 79 { base = 8; start = i + 2; };
+        if c == 98 || c == 66 { base = 2; start = i + 2; };
+    };
+    if start >= n { return None; };
+    let mag: u64 = 0;
+    let overflow: bool = false;
+    let saw_digit: bool = false;
+    let j: i64 = start;
+    while j < n {
+        let c: i64 = pe_byte(s, j);
+        if c == 95 {
+            if !saw_digit { return None; };
+        } else {
+            let d: i64 = -1;
+            if c >= 48 && c <= 57 { d = c - 48; };
+            if c >= 97 && c <= 102 { d = c - 97 + 10; };
+            if c >= 65 && c <= 70 { d = c - 65 + 10; };
+            if d < 0 || d >= base { return None; };
+            saw_digit = true;
+            if !overflow {
+                let limit: u64 = 9223372036854775807;
+                let bu: u64 = base as u64;
+                if mag > (limit - d as u64) / bu {
+                    overflow = true;
+                } else {
+                    mag = mag * bu + d as u64;
+                };
+            };
+        };
+        j = j + 1;
+    }
+    if !saw_digit { return None; };
+    if base == 10 {
+        if overflow { return None; };
+        if neg {
+            if mag > 4611686018427387904 { return None; };
+            return Some(0 - mag as i64);
+        };
+        if mag > 4611686018427387903 { return None; };
+        return Some(mag as i64);
+    };
+    if overflow {
+        let wrapped: u64 = 0;
+        let saw2: bool = false;
+        let k: i64 = start;
+        while k < n {
+            let c2: i64 = pe_byte(s, k);
+            if c2 != 95 {
+                let d2: i64 = -1;
+                if c2 >= 48 && c2 <= 57 { d2 = c2 - 48; };
+                if c2 >= 97 && c2 <= 102 { d2 = c2 - 97 + 10; };
+                if c2 >= 65 && c2 <= 70 { d2 = c2 - 65 + 10; };
+                saw2 = true;
+                wrapped = (wrapped * (base as u64) + d2 as u64) & 9223372036854775807;
+            };
+            k = k + 1;
+        }
+        if !saw2 { return None; };
+        let w: i64 = wrapped as i64;
+        if neg { return Some(0 - w); };
+        return Some(w);
+    };
+    if neg { return Some(0 - mag as i64); };
+    return Some(mag as i64);
+}
+
+fn pe_int_to_str(v: i64) -> Str {
+    return h_int_to_str(v);
+}
+
+struct PePair {
+    key: Str,
+    value: Str,
+}
+
+fn pe_pair(k: Str, v: Str) -> PePair {
+    return PePair { key: k, value: v };
+}
+
+fn pe_headers_lower(headers: Vec<PePair>) -> Vec<PePair> {
+    let out: Vec<PePair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        out.push(PePair { key: pe_lower(headers[i].key), value: headers[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pe_assoc_opt(key: Str, headers: Vec<PePair>) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(headers) {
+        if str_equal(headers[i].key, key) { return Some(headers[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+// ---------- mini regex engine (provider_error mirror) ----------
+
+struct PePred {
+    kind: i64,
+    lo: i64,
+    hi: i64,
+}
+
+struct PeClass {
+    negated: bool,
+    preds: Vec<PePred>,
+}
+
+// Regex AST as a kind-tagged struct (kind: 0 Empty, 1 Char, 2 Any,
+// 3 Class, 4 Seq, 5 Alt, 6 Rep, 7 Group, 8 Capture, 9 Lookahead,
+// 10 Lookbehind, 11 Start, 12 End, 13 WordBoundary). items holds
+// Seq/Alt children; inner holds the single child of Rep/Group/
+// Capture/Lookahead/Lookbehind.
+struct PeReNode {
+    kind: i64,
+    ch: i64,
+    cls: PeClass,
+    items: Vec<i64>,
+    inner: i64,
+    lo: i64,
+    hi: i64,
+    positive: bool,
+}
+
+fn pe_node_new(kind: i64) -> PeReNode {
+    return PeReNode { kind: kind, ch: 0, cls: PeClass { negated: false, preds: Vec::new() }, items: Vec::new(), inner: -1, lo: 0, hi: 0, positive: false };
+}
+
+fn pe_node_char(c: i64) -> PeReNode {
+    let r: PeReNode = pe_node_new(1);
+    r.ch = c;
+    return r;
+}
+
+struct PeReProg {
+    nodes: Vec<PeReNode>,
+    root: i64,
+}
+
+fn pe_is_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn pe_is_word(b: i64) -> bool {
+    if b >= 48 && b <= 57 { return true; };
+    if b >= 65 && b <= 90 { return true; };
+    if b >= 97 && b <= 122 { return true; };
+    return b == 95;
+}
+
+fn pe_pred_test(p: PePred, ch: i64) -> bool {
+    if p.kind == 0 { return pe_is_digit(ch); };
+    if p.kind == 1 { return pe_is_space(ch); };
+    if p.kind == 2 { return pe_is_word(ch); };
+    if p.kind == 3 { return !pe_is_digit(ch); };
+    if p.kind == 4 { return !pe_is_space(ch); };
+    if p.kind == 5 { return !pe_is_word(ch); };
+    if p.kind == 6 {
+        let c: i64 = pe_lower_byte(ch);
+        return c >= p.lo && c <= p.hi;
+    };
+    if p.kind == 7 { return pe_lower_byte(ch) == p.lo; };
+    return pe_lower_byte(ch) == p.lo || ch == 45;
+}
+
+fn pe_class_test(cls: PeClass, ch: i64) -> bool {
+    let hit: bool = false;
+    let i: i64 = 0;
+    while i < len(cls.preds) {
+        if pe_pred_test(cls.preds[i], ch) { hit = true; };
+        i = i + 1;
+    }
+    if hit != cls.negated { return true; };
+    return false;
+}
+
+struct PeCap {
+    start: i64,
+    stop: i64,
+}
+
+// Continuation frame (kind: 0 SeqRest, 1 RepMore, 2 CaptureEnd,
+// 3 EndAt, 4 Accept).
+struct PeFrame {
+    kind: i64,
+    items: Vec<i64>,
+    idx: i64,
+    inner: i64,
+    lo: i64,
+    hi: i64,
+    count: i64,
+    start_pos: i64,
+    cap_start: i64,
+    end_target: i64,
+    next: i64,
+}
+
+fn pe_frame_new(kind: i64) -> PeFrame {
+    return PeFrame { kind: kind, items: Vec::new(), idx: 0, inner: -1, lo: 0, hi: 0, count: 0, start_pos: 0, cap_start: 0, end_target: 0, next: -1 };
+}
+
+fn pe_cons_frame(frames: &Vec<PeFrame>, f: PeFrame, next: i64) -> i64 {
+    f.next = next;
+    let id: i64 = len(frames);
+    frames.push(f);
+    return id;
+}
+
+struct PeMatchResult {
+    ok: bool,
+    caps: Vec<PeCap>,
+}
+
+fn pe_match_fail() -> PeMatchResult {
+    return PeMatchResult { ok: false, caps: Vec::new() };
+}
+
+fn pe_match_ok(caps: Vec<PeCap>) -> PeMatchResult {
+    return PeMatchResult { ok: true, caps: caps };
+}
+
+fn pe_apply_seq_rest(nodes: &Vec<PeReNode>, frames: &Vec<PeFrame>, frame0: PeFrame, s: Str, pos: i64, caps: Vec<PeCap>) -> PeMatchResult {
+    if frame0.idx >= len(frame0.items) { return pe_apply_cont(nodes, frames, frame0.next, s, pos, caps); };
+    let item: i64 = frame0.items[frame0.idx];
+    let nf: PeFrame = pe_frame_new(0);
+    nf.items = frame0.items;
+    nf.idx = frame0.idx + 1;
+    let ncont: i64 = pe_cons_frame(frames, nf, frame0.next);
+    return pe_match_at(nodes, frames, item, s, pos, caps, ncont);
+}
+
+fn pe_apply_capture(nodes: &Vec<PeReNode>, frames: &Vec<PeFrame>, frame0: PeFrame, s: Str, pos: i64, caps: Vec<PeCap>) -> PeMatchResult {
+    let ncaps: Vec<PeCap> = Vec::new();
+    ncaps.push(PeCap { start: frame0.cap_start, stop: pos });
+    let j: i64 = 0;
+    while j < len(caps) {
+        ncaps.push(caps[j]);
+        j = j + 1;
+    }
+    return pe_apply_cont(nodes, frames, frame0.next, s, pos, ncaps);
+}
+
+fn pe_apply_cont(nodes: &Vec<PeReNode>, frames: &Vec<PeFrame>, cont: i64, s: Str, pos: i64, caps: Vec<PeCap>) -> PeMatchResult {
+    if cont < 0 { return pe_match_ok(caps); };
+    let frame0: PeFrame = frames[cont];
+    if frame0.kind == 4 { return pe_match_ok(caps); };
+    if frame0.kind == 3 {
+        if pos == frame0.end_target { return pe_match_ok(caps); };
+        return pe_match_fail();
+    };
+    if frame0.kind == 2 {
+        return pe_apply_capture(nodes, frames, frame0, s, pos, caps);
+    };
+    if frame0.kind == 0 {
+        return pe_apply_seq_rest(nodes, frames, frame0, s, pos, caps);
+    };
+    if pos == frame0.start_pos { return pe_match_fail(); };
+    return pe_rep_match(nodes, frames, frame0.inner, frame0.lo, frame0.hi, frame0.count + 1, s, pos, caps, frame0.next);
+}
+
+fn pe_rep_match(nodes: &Vec<PeReNode>, frames: &Vec<PeFrame>, inner: i64, lo: i64, hi: i64, count: i64, s: Str, pos: i64, caps: Vec<PeCap>, cont: i64) -> PeMatchResult {
+    let more: PeMatchResult = pe_match_fail();
+    if hi < 0 || count < hi {
+        let nf: PeFrame = pe_frame_new(1);
+        nf.inner = inner;
+        nf.lo = lo;
+        nf.hi = hi;
+        nf.count = count;
+        nf.start_pos = pos;
+        let ncont: i64 = pe_cons_frame(frames, nf, cont);
+        more = pe_match_at(nodes, frames, inner, s, pos, caps, ncont);
+    };
+    if more.ok { return more; };
+    if count >= lo { return pe_apply_cont(nodes, frames, cont, s, pos, caps); };
+    return pe_match_fail();
+}
+
+fn pe_lookbehind_hit(nodes: &Vec<PeReNode>, frames: &Vec<PeFrame>, inner: i64, s: Str, pos: i64, caps: Vec<PeCap>) -> bool {
+    let start: i64 = 0;
+    while start <= pos {
+        let nf: PeFrame = pe_frame_new(3);
+        nf.end_target = pos;
+        let cont: i64 = pe_cons_frame(frames, nf, -1);
+        let r: PeMatchResult = pe_match_at(nodes, frames, inner, s, start, caps, cont);
+        if r.ok { return true; };
+        start = start + 1;
+    }
+    return false;
+}
+
+fn pe_match_seq(nodes: &Vec<PeReNode>, frames: &Vec<PeFrame>, id: i64, s: Str, pos: i64, caps: Vec<PeCap>, cont: i64) -> PeMatchResult {
+    if len(nodes[id].items) == 0 { return pe_apply_cont(nodes, frames, cont, s, pos, caps); };
+    let first_item: i64 = nodes[id].items[0];
+    let nf: PeFrame = pe_frame_new(0);
+    nf.items = nodes[id].items;
+    nf.idx = 1;
+    let ncont: i64 = pe_cons_frame(frames, nf, cont);
+    return pe_match_at(nodes, frames, first_item, s, pos, caps, ncont);
+}
+
+fn pe_match_alt(nodes: &Vec<PeReNode>, frames: &Vec<PeFrame>, id: i64, s: Str, pos: i64, caps: Vec<PeCap>, cont: i64) -> PeMatchResult {
+    let i: i64 = 0;
+    while i < len(nodes[id].items) {
+        let r: PeMatchResult = pe_match_at(nodes, frames, nodes[id].items[i], s, pos, caps, cont);
+        if r.ok { return r; };
+        i = i + 1;
+    }
+    return pe_match_fail();
+}
+
+fn pe_match_capture(nodes: &Vec<PeReNode>, frames: &Vec<PeFrame>, id: i64, s: Str, pos: i64, caps: Vec<PeCap>, cont: i64) -> PeMatchResult {
+    let nf: PeFrame = pe_frame_new(2);
+    nf.cap_start = pos;
+    let ncont: i64 = pe_cons_frame(frames, nf, cont);
+    return pe_match_at(nodes, frames, nodes[id].inner, s, pos, caps, ncont);
+}
+
+fn pe_match_lookahead(nodes: &Vec<PeReNode>, frames: &Vec<PeFrame>, id: i64, s: Str, pos: i64, caps: Vec<PeCap>, cont: i64) -> PeMatchResult {
+    let acont: i64 = pe_cons_frame(frames, pe_frame_new(4), -1);
+    let hit: PeMatchResult = pe_match_at(nodes, frames, nodes[id].inner, s, pos, caps, acont);
+    if hit.ok == nodes[id].positive { return pe_apply_cont(nodes, frames, cont, s, pos, caps); };
+    return pe_match_fail();
+}
+
+fn pe_match_at(nodes: &Vec<PeReNode>, frames: &Vec<PeFrame>, id: i64, s: Str, pos: i64, caps: Vec<PeCap>, cont: i64) -> PeMatchResult {
+    let n: i64 = s.len as i64;
+    let kind: i64 = nodes[id].kind;
+    if kind == 0 { return pe_apply_cont(nodes, frames, cont, s, pos, caps); };
+    if kind == 1 {
+        if pos < n && pe_lower_byte(pe_byte(s, pos)) == nodes[id].ch {
+            return pe_apply_cont(nodes, frames, cont, s, pos + 1, caps);
+        };
+        return pe_match_fail();
+    };
+    if kind == 2 {
+        if pos < n {
+            let b: i64 = pe_byte(s, pos);
+            if b != 10 && b != 13 { return pe_apply_cont(nodes, frames, cont, s, pos + 1, caps); };
+        };
+        return pe_match_fail();
+    };
+    if kind == 3 {
+        if pos < n && pe_class_test(nodes[id].cls, pe_byte(s, pos)) {
+            return pe_apply_cont(nodes, frames, cont, s, pos + 1, caps);
+        };
+        return pe_match_fail();
+    };
+    if kind == 4 { return pe_match_seq(nodes, frames, id, s, pos, caps, cont); };
+    if kind == 5 { return pe_match_alt(nodes, frames, id, s, pos, caps, cont); };
+    if kind == 6 {
+        return pe_rep_match(nodes, frames, nodes[id].inner, nodes[id].lo, nodes[id].hi, 0, s, pos, caps, cont);
+    };
+    if kind == 7 {
+        return pe_match_at(nodes, frames, nodes[id].inner, s, pos, caps, cont);
+    };
+    if kind == 8 { return pe_match_capture(nodes, frames, id, s, pos, caps, cont); };
+    if kind == 9 { return pe_match_lookahead(nodes, frames, id, s, pos, caps, cont); };
+    if kind == 10 {
+        let hit: bool = pe_lookbehind_hit(nodes, frames, nodes[id].inner, s, pos, caps);
+        if hit == nodes[id].positive { return pe_apply_cont(nodes, frames, cont, s, pos, caps); };
+        return pe_match_fail();
+    };
+    if kind == 11 {
+        if pos == 0 { return pe_apply_cont(nodes, frames, cont, s, pos, caps); };
+        return pe_match_fail();
+    };
+    if kind == 12 {
+        if pos == n { return pe_apply_cont(nodes, frames, cont, s, pos, caps); };
+        if pos == n - 1 && pe_byte(s, pos) == 10 { return pe_apply_cont(nodes, frames, cont, s, pos, caps); };
+        return pe_match_fail();
+    };
+    let before: bool = false;
+    if pos > 0 { before = pe_is_word(pe_byte(s, pos - 1)); };
+    let after: bool = false;
+    if pos < n { after = pe_is_word(pe_byte(s, pos)); };
+    if before != after { return pe_apply_cont(nodes, frames, cont, s, pos, caps); };
+    return pe_match_fail();
+}
+
+fn pe_re_test(pattern: Str, s: Str) -> bool {
+    let prog: PeReProg = pe_parse_re(pattern);
+    let frames: Vec<PeFrame> = Vec::new();
+    let pos: i64 = 0;
+    while pos <= s.len as i64 {
+        let cont: i64 = pe_cons_frame(&frames, pe_frame_new(4), -1);
+        let r: PeMatchResult = pe_match_at(&prog.nodes, &frames, prog.root, s, pos, Vec::new(), cont);
+        if r.ok { return true; };
+        pos = pos + 1;
+    }
+    return false;
+}
+
+fn pe_re_exec_captures(pattern: Str, s: Str) -> Option<Vec<Str>> {
+    let prog: PeReProg = pe_parse_re(pattern);
+    let frames: Vec<PeFrame> = Vec::new();
+    let pos: i64 = 0;
+    while pos <= s.len as i64 {
+        let cont: i64 = pe_cons_frame(&frames, pe_frame_new(4), -1);
+        let r: PeMatchResult = pe_match_at(&prog.nodes, &frames, prog.root, s, pos, Vec::new(), cont);
+        if r.ok {
+            let out: Vec<Str> = Vec::new();
+            let i: i64 = len(r.caps) - 1;
+            while i >= 0 {
+                out.push(pe_sub(s, r.caps[i].start, r.caps[i].stop - r.caps[i].start));
+                i = i - 1;
+            }
+            return Some(out);
+        };
+        pos = pos + 1;
+    }
+    return None;
+}
+
+// ---------- regex parser ----------
+
+struct PeParser {
+    src: Str,
+    i: i64,
+}
+
+struct PeParsed {
+    node: i64,
+    p: PeParser,
+}
+
+fn pe_parsed_push(nodes: &Vec<PeReNode>, node: PeReNode, p: PeParser) -> PeParsed {
+    let id: i64 = len(nodes);
+    nodes.push(node);
+    return PeParsed { node: id, p: p };
+}
+
+fn pe_parsed_wrap(nodes: &Vec<PeReNode>, kind: i64, inner: PeParsed, p: PeParser) -> PeParsed {
+    let n: PeReNode = pe_node_new(kind);
+    n.inner = inner.node;
+    return pe_parsed_push(nodes, n, p);
+}
+
+fn pe_parsed_look(nodes: &Vec<PeReNode>, kind: i64, positive: bool, inner: PeParsed, p: PeParser) -> PeParsed {
+    let n: PeReNode = pe_node_new(kind);
+    n.inner = inner.node;
+    n.positive = positive;
+    return pe_parsed_push(nodes, n, p);
+}
+
+fn pe_parsed_rep(nodes: &Vec<PeReNode>, a: PeParsed, lo: i64, hi: i64, p: PeParser) -> PeParsed {
+    let n: PeReNode = pe_node_new(6);
+    n.inner = a.node;
+    n.lo = lo;
+    n.hi = hi;
+    return pe_parsed_push(nodes, n, p);
+}
+
+fn pe_peek(p: PeParser) -> i64 {
+    if p.i < p.src.len as i64 { return pe_byte(p.src, p.i); };
+    return -1;
+}
+
+fn pe_bump(p: PeParser) -> PeParser {
+    return PeParser { src: p.src, i: p.i + 1 };
+}
+
+fn pe_expect(p: PeParser, c: i64) -> PeParser {
+    if pe_peek(p) == c { return pe_bump(p); };
+    return p;
+}
+
+fn pe_parse_re(src: Str) -> PeReProg {
+    let nodes: Vec<PeReNode> = Vec::new();
+    let r: PeParsed = pe_parse_alt(PeParser { src: src, i: 0 }, &nodes);
+    return PeReProg { nodes: nodes, root: r.node };
+}
+
+fn pe_parse_alt(p: PeParser, nodes: &Vec<PeReNode>) -> PeParsed {
+    let first: PeParsed = pe_parse_seq(p, nodes);
+    if pe_peek(first.p) == 124 {
+        let items: Vec<i64> = Vec::new();
+        items.push(first.node);
+        let cur: PeParser = pe_bump(first.p);
+        let done: bool = false;
+        while !done {
+            let item: PeParsed = pe_parse_seq(cur, nodes);
+            items.push(item.node);
+            if pe_peek(item.p) == 124 {
+                cur = pe_bump(item.p);
+            } else {
+                cur = item.p;
+                done = true;
+            };
+        }
+        let n: PeReNode = pe_node_new(5);
+        n.items = items;
+        return pe_parsed_push(nodes, n, cur);
+    };
+    return first;
+}
+
+fn pe_parse_seq(p: PeParser, nodes: &Vec<PeReNode>) -> PeParsed {
+    let items: Vec<i64> = Vec::new();
+    let cur: PeParser = p;
+    let done: bool = false;
+    while !done {
+        let c: i64 = pe_peek(cur);
+        if c < 0 || c == 124 || c == 41 {
+            done = true;
+        } else {
+            let q: PeParsed = pe_parse_quantified(cur, nodes);
+            items.push(q.node);
+            cur = q.p;
+        };
+    }
+    let n: PeReNode = pe_node_new(4);
+    n.items = items;
+    return pe_parsed_push(nodes, n, cur);
+}
+
+fn pe_maybe_lazy(p: PeParser) -> PeParser {
+    if pe_peek(p) == 63 { return pe_bump(p); };
+    return p;
+}
+
+struct PeNum {
+    ok: bool,
+    value: i64,
+    p: PeParser,
+}
+
+fn pe_parse_num(p: PeParser) -> PeNum {
+    let start: i64 = p.i;
+    let cur: PeParser = p;
+    while pe_peek(cur) >= 48 && pe_peek(cur) <= 57 {
+        cur = pe_bump(cur);
+    }
+    if cur.i == start { return PeNum { ok: false, value: 0, p: p }; };
+    let v: Option<i64> = pe_int_of_string_opt(pe_sub(p.src, start, cur.i - start));
+    let out: PeNum = PeNum { ok: false, value: 0, p: p };
+    match v {
+        Some(n) => { out = PeNum { ok: true, value: n, p: cur }; },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_parse_brace(nodes: &Vec<PeReNode>, a: PeParsed) -> PeParsed {
+    let after: PeParser = pe_bump(a.p);
+    let num: PeNum = pe_parse_num(after);
+    if !num.ok { return a; };
+    let c2: i64 = pe_peek(num.p);
+    if c2 == 125 {
+        return pe_parsed_rep(nodes, a, num.value, num.value, pe_maybe_lazy(pe_bump(num.p)));
+    };
+    if c2 == 44 {
+        let after_comma: PeParser = pe_bump(num.p);
+        if pe_peek(after_comma) == 125 {
+            return pe_parsed_rep(nodes, a, num.value, -1, pe_maybe_lazy(pe_bump(after_comma)));
+        };
+        let num2: PeNum = pe_parse_num(after_comma);
+        if num2.ok && pe_peek(num2.p) == 125 {
+            return pe_parsed_rep(nodes, a, num.value, num2.value, pe_maybe_lazy(pe_bump(num2.p)));
+        };
+        return a;
+    };
+    return a;
+}
+
+fn pe_parse_quantified(p: PeParser, nodes: &Vec<PeReNode>) -> PeParsed {
+    let a: PeParsed = pe_parse_atom(p, nodes);
+    let c: i64 = pe_peek(a.p);
+    if c == 42 {
+        return pe_parsed_rep(nodes, a, 0, -1, pe_maybe_lazy(pe_bump(a.p)));
+    };
+    if c == 43 {
+        return pe_parsed_rep(nodes, a, 1, -1, pe_maybe_lazy(pe_bump(a.p)));
+    };
+    if c == 63 {
+        return pe_parsed_rep(nodes, a, 0, 1, pe_maybe_lazy(pe_bump(a.p)));
+    };
+    if c == 123 {
+        return pe_parse_brace(nodes, a);
+    };
+    return a;
+}
+
+fn pe_escape_class(kind: i64, negated: bool) -> PeReNode {
+    let r: PeReNode = pe_node_new(3);
+    r.cls.negated = negated;
+    r.cls.preds.push(PePred { kind: kind, lo: 0, hi: 0 });
+    return r;
+}
+
+fn pe_escape_node(c: i64) -> PeReNode {
+    if c == 100 { return pe_escape_class(0, false); };
+    if c == 68 { return pe_escape_class(0, true); };
+    if c == 115 { return pe_escape_class(1, false); };
+    if c == 83 { return pe_escape_class(1, true); };
+    if c == 119 { return pe_escape_class(2, false); };
+    if c == 87 { return pe_escape_class(2, true); };
+    if c == 98 { return pe_node_new(13); };
+    if c == 110 { return pe_node_char(10); };
+    if c == 114 { return pe_node_char(13); };
+    if c == 116 { return pe_node_char(9); };
+    return pe_node_char(pe_lower_byte(c));
+}
+
+fn pe_parse_escape(p: PeParser, nodes: &Vec<PeReNode>) -> PeParsed {
+    let c: i64 = pe_peek(p);
+    if c < 0 { return pe_parsed_push(nodes, pe_node_char(92), p); };
+    return pe_parsed_push(nodes, pe_escape_node(c), pe_bump(p));
+}
+
+struct PeReadChar {
+    has: bool,
+    ch: i64,
+    has_pred: bool,
+    pred: PePred,
+    p: PeParser,
+}
+
+fn pe_read_char(p: PeParser) -> PeReadChar {
+    let c: i64 = pe_peek(p);
+    if c < 0 {
+        return PeReadChar { has: false, ch: 0, has_pred: false, pred: PePred { kind: 7, lo: 0, hi: 0 }, p: p };
+    };
+    if c == 92 {
+        let q: PeParser = pe_bump(p);
+        let c2: i64 = pe_peek(q);
+        if c2 == 100 || c2 == 115 || c2 == 119 || c2 == 68 || c2 == 83 || c2 == 87 {
+            let kind: i64 = 0;
+            if c2 == 115 || c2 == 83 { kind = 1; };
+            if c2 == 119 || c2 == 87 { kind = 2; };
+            let neg: bool = c2 == 68 || c2 == 83 || c2 == 87;
+            if neg { kind = kind + 3; };
+            return PeReadChar { has: false, ch: 0, has_pred: true, pred: PePred { kind: kind, lo: 0, hi: 0 }, p: pe_bump(q) };
+        };
+        if c2 < 0 {
+            return PeReadChar { has: false, ch: 0, has_pred: false, pred: PePred { kind: 7, lo: 0, hi: 0 }, p: q };
+        };
+        let mapped: i64 = pe_lower_byte(c2);
+        if c2 == 110 { mapped = 10; };
+        if c2 == 114 { mapped = 13; };
+        if c2 == 116 { mapped = 9; };
+        if c2 == 98 { mapped = 8; };
+        if c2 == 102 { mapped = 12; };
+        if c2 == 118 { mapped = 11; };
+        if c2 == 48 { mapped = 0; };
+        return PeReadChar { has: true, ch: mapped, has_pred: false, pred: PePred { kind: 7, lo: 0, hi: 0 }, p: pe_bump(q) };
+    };
+    return PeReadChar { has: true, ch: pe_lower_byte(c), has_pred: false, pred: PePred { kind: 7, lo: 0, hi: 0 }, p: pe_bump(p) };
+}
+
+fn pe_parse_class(p: PeParser, nodes: &Vec<PeReNode>) -> PeParsed {
+    let cur: PeParser = pe_bump(p);
+    let negated: bool = false;
+    if pe_peek(cur) == 94 {
+        negated = true;
+        cur = pe_bump(cur);
+    };
+    let r: PeReNode = pe_node_new(3);
+    r.cls.negated = negated;
+    let first: bool = true;
+    let done: bool = false;
+    while !done {
+        let c: i64 = pe_peek(cur);
+        let cont: bool = true;
+        if c < 0 { cont = false; };
+        if c == 93 && !first { cont = false; };
+        if !cont {
+            done = true;
+        } else {
+            first = false;
+            let rc: PeReadChar = pe_read_char(cur);
+            cur = rc.p;
+            if rc.has_pred { r.cls.preds.push(rc.pred); };
+            if rc.has {
+                let lo: i64 = rc.ch;
+                let is_range: bool = false;
+                if pe_peek(cur) == 45 && cur.i + 1 < cur.src.len as i64 && pe_byte(cur.src, cur.i + 1) != 93 {
+                    is_range = true;
+                };
+                if is_range {
+                    cur = pe_bump(cur);
+                    let rc2: PeReadChar = pe_read_char(cur);
+                    cur = rc2.p;
+                    if rc2.has {
+                        r.cls.preds.push(PePred { kind: 6, lo: lo, hi: rc2.ch });
+                    } else {
+                        r.cls.preds.push(PePred { kind: 8, lo: lo, hi: 0 });
+                    };
+                } else {
+                    r.cls.preds.push(PePred { kind: 7, lo: lo, hi: 0 });
+                };
+            };
+        };
+    }
+    cur = pe_expect(cur, 93);
+    return pe_parsed_push(nodes, r, cur);
+}
+
+fn pe_parse_group(p: PeParser, nodes: &Vec<PeReNode>) -> PeParsed {
+    let q: PeParser = pe_bump(p);
+    if q.i + 1 < q.src.len as i64 && pe_byte(q.src, q.i) == 63 {
+        let q2: PeParser = pe_bump(q);
+        let c2: i64 = pe_peek(q2);
+        if c2 == 58 {
+            let inner: PeParsed = pe_parse_alt(pe_bump(q2), nodes);
+            return pe_parsed_wrap(nodes, 7, inner, pe_expect(inner.p, 41));
+        };
+        if c2 == 61 {
+            let inner: PeParsed = pe_parse_alt(pe_bump(q2), nodes);
+            return pe_parsed_look(nodes, 9, true, inner, pe_expect(inner.p, 41));
+        };
+        if c2 == 33 {
+            let inner: PeParsed = pe_parse_alt(pe_bump(q2), nodes);
+            return pe_parsed_look(nodes, 9, false, inner, pe_expect(inner.p, 41));
+        };
+        if c2 == 60 {
+            let q3: PeParser = pe_bump(q2);
+            let positive: bool = pe_peek(q3) == 61;
+            let inner: PeParsed = pe_parse_alt(pe_bump(q3), nodes);
+            return pe_parsed_look(nodes, 10, positive, inner, pe_expect(inner.p, 41));
+        };
+        return pe_parsed_push(nodes, pe_node_new(0), q2);
+    };
+    let inner: PeParsed = pe_parse_alt(q, nodes);
+    return pe_parsed_wrap(nodes, 8, inner, pe_expect(inner.p, 41));
+}
+
+fn pe_parse_atom(p: PeParser, nodes: &Vec<PeReNode>) -> PeParsed {
+    let c: i64 = pe_peek(p);
+    if c < 0 { return pe_parsed_push(nodes, pe_node_new(0), p); };
+    if c == 40 { return pe_parse_group(p, nodes); };
+    if c == 91 { return pe_parse_class(p, nodes); };
+    if c == 46 { return pe_parsed_push(nodes, pe_node_new(2), pe_bump(p)); };
+    if c == 94 { return pe_parsed_push(nodes, pe_node_new(11), pe_bump(p)); };
+    if c == 36 { return pe_parsed_push(nodes, pe_node_new(12), pe_bump(p)); };
+    if c == 92 { return pe_parse_escape(pe_bump(p), nodes); };
+    return pe_parsed_push(nodes, pe_node_char(pe_lower_byte(c)), pe_bump(p));
+}
+
+// ---------- Provider_error mirror ----------
+
+struct PeHttp {
+    url: Str,
+    status: i64,
+    headers: Vec<PePair>,
+}
+
+struct PeReason {
+    tag: Str,
+    message: Str,
+    body: Option<Str>,
+    http: Option<PeHttp>,
+    cause: Option<Str>,
+    code: Option<Str>,
+    retry_after_ms: Option<i64>,
+    problem: Option<Str>,
+    operation: Option<Str>,
+    scope: Option<Str>,
+    timeout_ms: Option<i64>,
+    transport: Option<Str>,
+    delivery: Option<Str>,
+    provider: Option<Str>,
+    route: Option<Str>,
+    state: Option<Str>,
+    job_id: Option<Str>,
+    parameter: Option<Str>,
+}
+
+fn pe_make_reason(tag: Str, message: Str) -> PeReason {
+    return PeReason {
+        tag: tag, message: message, body: None, http: None, cause: None,
+        code: None, retry_after_ms: None, problem: None, operation: None,
+        scope: None, timeout_ms: None, transport: None, delivery: None,
+        provider: None, route: None, state: None, job_id: None,
+        parameter: None,
+    };
+}
+
+fn pe_json_of_string(s: Str) -> Option<JsonT> {
+    return jsonm_parse(s);
+}
+
+fn pe_json_field(j: &JsonT, key: Str) -> Option<JsonT> {
+    return json_find(key, j);
+}
+
+fn pe_json_clone(j: &JsonT) -> JsonT {
+    let out: JsonT = JsonT::JNull;
+    match j {
+        JsonT::JNull => { },
+        JsonT::JBool(b) => { out = JsonT::JBool(b); },
+        JsonT::JNumber(n) => { out = JsonT::JNumber(n); },
+        JsonT::JString(s) => { out = JsonT::JString(s); },
+        JsonT::JArray(items) => {
+            let cloned: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                cloned.push(pe_json_clone(&items[i]));
+                i = i + 1;
+            }
+            out = JsonT::JArray(cloned);
+        },
+        JsonT::JObject(fields) => {
+            let cloned: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                cloned.push(JsonTField { key: fields[i].key, value: pe_json_clone(&fields[i].value) });
+                i = i + 1;
+            }
+            out = JsonT::JObject(cloned);
+        },
+    }
+    return out;
+}
+
+fn pe_string_field(j: &JsonT, key: Str) -> Option<Str> {
+    let v: Option<JsonT> = pe_json_field(j, key);
+    let out: Option<Str> = None;
+    match v {
+        Some(inner) => { out = json_as_string(&inner); },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_record_field(j: &Option<JsonT>, key: Str) -> Option<JsonT> {
+    let out: Option<JsonT> = None;
+    match j {
+        Some(v) => { out = pe_json_field(&v, key); },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_field_str(parent: &Option<JsonT>, key: Str) -> Option<Str> {
+    let out: Option<Str> = None;
+    match parent {
+        Some(p) => { out = pe_string_field(&p, key); },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_sub_obj(parent: &Option<JsonT>, key: Str) -> Option<JsonT> {
+    let v: Option<JsonT> = pe_record_field(parent, key);
+    let out: Option<JsonT> = None;
+    match v {
+        Some(inner) => {
+            match inner {
+                JsonT::JObject(fields) => { out = Some(inner); },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_error_root(decoded: &Option<JsonT>) -> Option<JsonT> {
+    let out: Option<JsonT> = None;
+    match decoded {
+        Some(j) => {
+            match j {
+                JsonT::JObject(fields) => { out = Some(pe_json_clone(&j)); },
+                JsonT::JArray(items) => {
+                    if len(items) == 1 {
+                        let item: JsonT = pe_json_clone(&items[0]);
+                        let e: Option<JsonT> = pe_json_field(&item, pe_s("error"));
+                        match e {
+                            Some(ev) => {
+                                match ev {
+                                    JsonT::JObject(f2) => { out = Some(item); },
+                                    _ => { },
+                                }
+                            },
+                            None => { },
+                        }
+                    };
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_index_of_char(s: Str, c: i64, from: i64) -> i64 {
+    let i: i64 = from;
+    while i < s.len as i64 {
+        if pe_byte(s, i) == c { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pe_aws_error_type(value: Option<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match value {
+        Some(v) => {
+            let colon: i64 = pe_index_of_char(v, 58, 0);
+            let no_suffix: Str = v;
+            if colon >= 0 { no_suffix = pe_sub(v, 0, colon); };
+            let hash: i64 = pe_index_of_char(no_suffix, 35, 0);
+            let name: Str = no_suffix;
+            if hash >= 0 { name = pe_sub(no_suffix, hash + 1, no_suffix.len as i64 - hash - 1); };
+            out.push(name);
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_push_opt(out: Vec<Str>, v: Option<Str>) -> Vec<Str> {
+    match v {
+        Some(s) => { out.push(s); },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_provider_codes(value: &Option<JsonT>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let decoded: Option<JsonT> = None;
+    match value {
+        Some(v) => {
+            match v {
+                JsonT::JString(sv) => { decoded = pe_json_of_string(sv); },
+                _ => { decoded = Some(pe_json_clone(&v)); },
+            }
+        },
+        None => { },
+    }
+    let root_opt: Option<JsonT> = pe_error_root(&decoded);
+    match root_opt {
+        Some(root) => {
+            let error: Option<JsonT> = pe_sub_obj(&root_opt, pe_s("error"));
+            let inner: Option<JsonT> = pe_sub_obj(&error, pe_s("innererror"));
+            let metadata: Option<JsonT> = pe_sub_obj(&error, pe_s("metadata"));
+            let response: Option<JsonT> = pe_sub_obj(&root_opt, pe_s("response"));
+            let response_error: Option<JsonT> = pe_sub_obj(&response, pe_s("error"));
+            let exception_: Option<JsonT> = pe_sub_obj(&root_opt, pe_s("exception"));
+            out = pe_push_opt(out, pe_string_field(&root, pe_s("code")));
+            let aws1: Vec<Str> = pe_aws_error_type(pe_string_field(&root, pe_s("__type")));
+            let i: i64 = 0;
+            while i < len(aws1) { out.push(aws1[i]); i = i + 1; }
+            let aws2: Vec<Str> = pe_aws_error_type(pe_string_field(&root, pe_s("code")));
+            i = 0;
+            while i < len(aws2) { out.push(aws2[i]); i = i + 1; }
+            out = pe_push_opt(out, pe_string_field(&root, pe_s("error_type")));
+            out = pe_push_opt(out, pe_field_str(&error, pe_s("code")));
+            out = pe_push_opt(out, pe_field_str(&error, pe_s("type")));
+            out = pe_push_opt(out, pe_field_str(&error, pe_s("status")));
+            out = pe_push_opt(out, pe_field_str(&error, pe_s("error_type")));
+            let details: Option<JsonT> = pe_record_field(&error, pe_s("details"));
+            match details {
+                Some(dv) => {
+                    match dv {
+                        JsonT::JArray(items) => {
+                            let j: i64 = 0;
+                            while j < len(items) {
+                                out = pe_push_opt(out, pe_string_field(&items[j], pe_s("reason")));
+                                j = j + 1;
+                            }
+                        },
+                        _ => { },
+                    }
+                },
+                None => { },
+            }
+            out = pe_push_opt(out, pe_field_str(&inner, pe_s("code")));
+            out = pe_push_opt(out, pe_field_str(&metadata, pe_s("error_type")));
+            out = pe_push_opt(out, pe_field_str(&response_error, pe_s("code")));
+            out = pe_push_opt(out, pe_field_str(&response, pe_s("error_type")));
+            out = pe_push_opt(out, pe_field_str(&exception_, pe_s("type")));
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_http_header(http: Option<PeHttp>, key: Str) -> Option<Str> {
+    let out: Option<Str> = None;
+    match http {
+        Some(h) => { out = pe_assoc_opt(key, h.headers); },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_codes_of_body(body: Option<Str>) -> Vec<Str> {
+    match body {
+        Some(b) => {
+            let bv: Option<JsonT> = Some(JsonT::JString(b));
+            return pe_provider_codes(&bv);
+        },
+        None => { return Vec::new(); },
+    }
+}
+
+fn pe_reported_code(body: Option<Str>, http: Option<PeHttp>) -> Option<Str> {
+    let from_body: Vec<Str> = pe_codes_of_body(body);
+    let from_header: Vec<Str> = pe_aws_error_type(pe_http_header(http, pe_s("x-amzn-errortype")));
+    if len(from_body) > 0 { return Some(from_body[0]); };
+    if len(from_header) > 0 { return Some(from_header[0]); };
+    return None;
+}
+
+fn pe_mem_code(codes: Vec<Str>, code: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(codes) {
+        if str_equal(codes[i], code) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pe_any_in(codes: Vec<Str>, set: Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(set) {
+        if pe_mem_code(codes, set[i]) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pe_strs1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn pe_media_limit_codes() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pe_s("too_many_images"));
+    v.push(pe_s("too_many_videos"));
+    v.push(pe_s("too_many_pdfs"));
+    v.push(pe_s("too_many_audios"));
+    return v;
+}
+
+fn pe_media_patterns() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pe_s("\\btoo many (?:images?|pdfs?|videos?|audios?|media files?)\\b(?!\\s*(?:pages?|tokens?|pixels?|px|bytes?))"));
+    v.push(pe_s("\\btoo much media\\b"));
+    v.push(pe_s("\\b(?:image|pdf|video|audio) count exceeds (?:the )?(?:max(?:imum)?|limit)\\b"));
+    v.push(pe_s("\\brequest contains \\d+ (?:images?|pdfs?|videos?|audios?),?\\s*exceeding (?:the )?(?:max(?:imum)?|limit)\\b"));
+    v.push(pe_s("\\b(?:total )?number of (?:the )?(?:input )?(?:images?|pdfs?|videos?|audios?)\\b(?!\\s*(?:pages?|tokens?|pixels?|px|bytes?)).{0,20}\\bexceeds?\\b.{0,25}\\b(?:max(?:imum)?|limit)\\b"));
+    v.push(pe_s("\\bexceed(?:s|ed|ing) (?:the )?max(?:imum)? (?:allowed )?(?:number|count) of (?:images?|pdfs?|videos?|audios?)\\b(?!\\s*(?:pages?|tokens?|pixels?|px|bytes?))"));
+    v.push(pe_s("\\bat most \\d+ (?:new )?(?:image|pdf|video|audio)(?:s|\\(s\\))?\\b(?!\\s*(?:pixels?|px|mb|mib|kb|kib|gb|gib|bytes?|pages?|tokens?))"));
+    v.push(pe_s("\\b(?:images?|pdfs?|videos?|audios?) exceed(?:s|ed)? the api limit\\b"));
+    v.push(pe_s("\\ba request may include (?:one|\\d+) (?:images?|pdfs?|videos?|audios?)\\b"));
+    return v;
+}
+
+fn pe_payload_patterns() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pe_s("request entity too large"));
+    v.push(pe_s("payload too large"));
+    v.push(pe_s("request too large"));
+    v.push(pe_s("\\bdecoded body exceeds \\d+ bytes\\b"));
+    v.push(pe_s("\\brequest bodies must be at most \\d+(?:\\.\\d+)?\\s*(?:b|bytes|kb|kib|mb|mib|gb|gib)\\b"));
+    v.push(pe_s("\\bmessage size \\(\\d+ bytes\\) exceeds [\\d.]+\\s*mb limit\\b"));
+    v.push(pe_s("\\brequest body(?: is)? too large\\b"));
+    v.push(pe_s("\\brequest size exceeds the limit of\\b"));
+    v.push(pe_s("\\bexceeds the body size limit\\b"));
+    v.push(pe_s("\\brequest exceeds the maximum (?:size|number of bytes)\\b"));
+    v.push(pe_s("\\buse a smaller request size\\b"));
+    return v;
+}
+
+fn pe_overflow_patterns_a() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pe_s("prompt is too long"));
+    v.push(pe_s("input is too long for (?:the )?(?:requested|selected) model"));
+    v.push(pe_s("too large for the model'?s configured input limit"));
+    v.push(pe_s("input tokens exceeds? the model'?s? context limit"));
+    v.push(pe_s("exceeded this model context window limit"));
+    v.push(pe_s("exceeds the context window"));
+    v.push(pe_s("exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\\d,]+ tokens?|\\s*\\([\\d,]+\\))"));
+    v.push(pe_s("input token count.*exceeds the maximum"));
+    v.push(pe_s("number of input tokens exceeds maximum length"));
+    v.push(pe_s("tokens in request more than max tokens allowed"));
+    v.push(pe_s("maximum prompt length is \\d+"));
+    return v;
+}
+
+fn pe_overflow_patterns_b() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pe_s("reduce the length of the messages"));
+    v.push(pe_s("requested input length \\d+ exceeds maximum input length"));
+    v.push(pe_s("maximum context length is \\d+ tokens"));
+    v.push(pe_s("exceeds (?:the )?maximum allowed input length of [\\d,]+ tokens?"));
+    v.push(pe_s("input(?: \\(\\d+ tokens\\))? is longer than the model'?s context length"));
+    v.push(pe_s("exceeds the limit of \\d+"));
+    v.push(pe_s("exceeds the available context size"));
+    v.push(pe_s("greater than the context length"));
+    v.push(pe_s("`inputs` tokens \\+ `max_new_tokens` must be <= \\d+"));
+    v.push(pe_s("context window exceeds limit"));
+    v.push(pe_s("context window exceeded"));
+    return v;
+}
+
+fn pe_overflow_patterns_c() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pe_s("exceeded model token limit"));
+    v.push(pe_s("context[_ ]length[_ ]exceeded"));
+    v.push(pe_s("context length is only \\d+ tokens"));
+    v.push(pe_s("input length.*exceeds.*context length"));
+    let zh: Str = str_cat(h_bytes(232), str_cat(h_bytes(182), str_cat(h_bytes(133), str_cat(h_bytes(233), str_cat(h_bytes(149), h_bytes(191))))));
+    v.push(str_cat(pe_s("prompt (?:too long|exceeds max length|"), str_cat(zh, pe_s(")"))));
+    v.push(pe_s("too large for model with \\d+ maximum context length"));
+    v.push(pe_s("prompt has [\\d,]+ tokens?, but the configured context size is [\\d,]+ tokens?"));
+    v.push(pe_s("model_context_window_exceeded"));
+    v.push(pe_s("range of input length should be"));
+    v.push(pe_s("too many tokens"));
+    v.push(pe_s("token limit exceeded"));
+    return v;
+}
+
+fn pe_overflow_exclusions() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pe_s("^(throttling error|service unavailable):"));
+    v.push(pe_s("rate limit"));
+    v.push(pe_s("too many requests"));
+    v.push(pe_s("\\brequest size exceeds the limit of\\b"));
+    v.push(pe_s("\\brequest bodies must be at most\\b"));
+    v.push(pe_s("max[_ ]tokens must be less than"));
+    v.push(pe_s("too many tokens(?: per day)?, please wait"));
+    return v;
+}
+
+fn pe_quota_codes() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pe_s("insufficient_quota"));
+    v.push(pe_s("usage_not_included"));
+    v.push(pe_s("billing_error"));
+    v.push(pe_s("gousagelimiterror"));
+    v.push(pe_s("budgetlimiterror"));
+    v.push(pe_s("freeusagelimiterror"));
+    v.push(pe_s("freelimitgoactiveerror"));
+    v.push(pe_s("creditlimitexceeded"));
+    return v;
+}
+
+fn pe_auth_codes() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pe_s("authentication_error"));
+    v.push(pe_s("permission_error"));
+    v.push(pe_s("permission_denied"));
+    v.push(pe_s("api_key_invalid"));
+    return v;
+}
+
+fn pe_server_codes() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pe_s("api_error"));
+    v.push(pe_s("internal_error"));
+    v.push(pe_s("internalserverexception"));
+    v.push(pe_s("modelstreamerrorexception"));
+    v.push(pe_s("overloaded_error"));
+    v.push(pe_s("server_error"));
+    v.push(pe_s("server_is_overloaded"));
+    v.push(pe_s("slow_down"));
+    v.push(pe_s("serviceunavailableexception"));
+    return v;
+}
+
+fn pe_invalid_request_codes() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pe_s("model_not_found"));
+    v.push(pe_s("invalid_prompt"));
+    v.push(pe_s("invalid_request"));
+    v.push(pe_s("invalid_request_error"));
+    v.push(pe_s("validationexception"));
+    return v;
+}
+
+fn pe_content_policy_codes() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pe_s("content_filter"));
+    v.push(pe_s("content_moderation"));
+    v.push(pe_s("responsibleaipolicyviolation"));
+    v.push(pe_s("content_policy_violation"));
+    v.push(pe_s("image_content_policy_violation"));
+    v.push(pe_s("cyber_policy"));
+    v.push(pe_s("refusal"));
+    v.push(pe_s("datainspectionfailed"));
+    v.push(pe_s("moderation_blocked"));
+    v.push(pe_s("imagine:content-moderated"));
+    v.push(pe_s("safety"));
+    v.push(pe_s("prohibited_content"));
+    v.push(pe_s("blocklist"));
+    v.push(pe_s("image_safety"));
+    v.push(pe_s("content_blocked"));
+    v.push(pe_s("sensitive_words_detected"));
+    return v;
+}
+
+fn pe_any_pattern(patterns: Vec<Str>, text: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(patterns) {
+        if pe_re_test(patterns[i], text) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pe_is_context_overflow_message(text: Str) -> bool {
+    if pe_any_pattern(pe_overflow_exclusions(), text) { return false; };
+    if pe_any_pattern(pe_overflow_patterns_a(), text) { return true; };
+    if pe_any_pattern(pe_overflow_patterns_b(), text) { return true; };
+    if pe_any_pattern(pe_overflow_patterns_c(), text) { return true; };
+    return pe_re_test(pe_s("^4(?:00|13)\\s*(status code)?\\s*\\(no body\\)"), text);
+}
+
+fn pe_gateway_code_label() -> Str {
+    return pe_s("^[^:\\n]+: \\[([A-Za-z0-9_.-]+)\\]");
+}
+
+fn pe_classify_codes(data: Option<JsonT>, body: Str, message: Str, http: Option<PeHttp>) -> Vec<Str> {
+    let codes: Vec<Str> = Vec::new();
+    let c1: Vec<Str> = pe_provider_codes(&data);
+    let i: i64 = 0;
+    while i < len(c1) { codes.push(pe_lower(c1[i])); i = i + 1; }
+    let bv: Option<JsonT> = Some(JsonT::JString(body));
+    let c2: Vec<Str> = pe_provider_codes(&bv);
+    i = 0;
+    while i < len(c2) { codes.push(pe_lower(c2[i])); i = i + 1; }
+    let mv: Option<JsonT> = Some(JsonT::JString(message));
+    let c3: Vec<Str> = pe_provider_codes(&mv);
+    i = 0;
+    while i < len(c3) { codes.push(pe_lower(c3[i])); i = i + 1; }
+    let caps: Option<Vec<Str>> = pe_re_exec_captures(pe_gateway_code_label(), message);
+    match caps {
+        Some(cs) => {
+            i = 0;
+            while i < len(cs) { codes.push(pe_lower(cs[i])); i = i + 1; }
+        },
+        None => { },
+    }
+    let aws: Vec<Str> = pe_aws_error_type(pe_http_header(http, pe_s("x-amzn-errortype")));
+    i = 0;
+    while i < len(aws) { codes.push(pe_lower(aws[i])); i = i + 1; }
+    return codes;
+}
+
+fn pe_details_reason(tag: Str, message: Str, body: Option<Str>, http: Option<PeHttp>, cause: Option<Str>) -> PeReason {
+    let r: PeReason = pe_make_reason(tag, message);
+    r.body = body;
+    r.http = http;
+    r.cause = cause;
+    r.code = pe_reported_code(body, http);
+    return r;
+}
+
+fn pe_status_is(status: Option<i64>, v: i64) -> bool {
+    let out: bool = false;
+    match status {
+        Some(s) => { out = s == v; },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_rate_code_hit(codes: Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(codes) {
+        if pe_contains_sub(codes[i], pe_s("rate_limit")) { return true; };
+        if str_equal(codes[i], pe_s("too_many_requests")) { return true; };
+        if str_equal(codes[i], pe_s("throttlingexception")) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pe_server_code_hit(codes: Vec<Str>) -> bool {
+    let set: Vec<Str> = pe_server_codes();
+    let i: i64 = 0;
+    while i < len(codes) {
+        if pe_mem_code(set, codes[i]) { return true; };
+        if pe_contains_sub(codes[i], pe_s("exhausted")) { return true; };
+        if pe_contains_sub(codes[i], pe_s("unavailable")) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+struct PeClassifyOut {
+    tag: Str,
+    problem: Option<Str>,
+    with_retry: bool,
+    decided: bool,
+}
+
+fn pe_classify_early(codes: Vec<Str>, text: Str, message: Str, status: Option<i64>, client_scoped: bool, media_status: bool) -> PeClassifyOut {
+    let out: PeClassifyOut = PeClassifyOut { tag: pe_s(""), problem: None, with_retry: false, decided: false };
+    let throttling: bool = pe_mem_code(codes, pe_s("throttlingexception"));
+    if media_status && !throttling {
+        if pe_any_in(codes, pe_media_limit_codes()) { out.tag = pe_s("MediaLimit"); out.decided = true; return out; };
+        if pe_any_pattern(pe_media_patterns(), text) { out.tag = pe_s("MediaLimit"); out.decided = true; return out; };
+    };
+    if !pe_status_is(status, 429) && !throttling {
+        if pe_mem_code(codes, pe_s("request_too_large")) || pe_mem_code(codes, pe_s("user_request_timeout")) || pe_any_pattern(pe_payload_patterns(), text) {
+            out.tag = pe_s("PayloadTooLarge");
+            out.decided = true;
+            return out;
+        };
+    };
+    if client_scoped {
+        if pe_mem_code(codes, pe_s("context_length_exceeded")) || pe_mem_code(codes, pe_s("model_context_window_exceeded")) {
+            out.tag = pe_s("ContextOverflow");
+            out.decided = true;
+            return out;
+        };
+        if !pe_status_is(status, 429) && !throttling && pe_is_context_overflow_message(text) {
+            out.tag = pe_s("ContextOverflow");
+            out.decided = true;
+            return out;
+        };
+    };
+    if pe_status_is(status, 413) {
+        out.tag = pe_s("PayloadTooLarge");
+        out.decided = true;
+        return out;
+    };
+    if client_scoped && !pe_status_is(status, 429) && pe_re_test(pe_s("invalid \\W?signature\\W? in \\W?thinking\\W? block"), message) {
+        out.tag = pe_s("InvalidReasoning");
+        out.decided = true;
+        return out;
+    };
+    if pe_any_in(codes, pe_content_policy_codes()) {
+        out.tag = pe_s("ContentFilter");
+        out.decided = true;
+        return out;
+    };
+    if client_scoped && pe_re_test(pe_s("violating our usage policy|blocked by content filtering policy|content[-_\\s]?policy|rejected (?:as a result of our|by the) safety system|detected potentially unsafe or sensitive content|rejected in accordance with our terms of use|contains sensitive content"), message) {
+        out.tag = pe_s("ContentFilter");
+        out.decided = true;
+        return out;
+    };
+    return out;
+}
+
+fn pe_classify_quota_auth(codes: Vec<Str>, text: Str, status: Option<i64>) -> PeClassifyOut {
+    let out: PeClassifyOut = PeClassifyOut { tag: pe_s(""), problem: None, with_retry: false, decided: false };
+    if pe_status_is(status, 402) || pe_any_in(codes, pe_quota_codes()) {
+        out.tag = pe_s("QuotaExceeded");
+        out.with_retry = true;
+        out.decided = true;
+        return out;
+    };
+    if pe_status_is(status, 429) && pe_re_test(pe_s("insufficient[-_\\s]?(?:quota|balance)|(?<!token_)quota[-_\\s]?exceeded|budget exceeded|usage limit|(?<!rate[-_\\s]?)limit exhausted|package has expired|plan does not yet include"), text) {
+        out.tag = pe_s("QuotaExceeded");
+        out.with_retry = true;
+        out.decided = true;
+        return out;
+    };
+    if pe_status_is(status, 401) || pe_status_is(status, 403) || pe_any_in(codes, pe_auth_codes()) {
+        out.tag = pe_s("Authentication");
+        out.decided = true;
+        return out;
+    };
+    if pe_status_is(status, 400) && pe_re_test(pe_s("incorrect api key provided"), text) {
+        out.tag = pe_s("Authentication");
+        out.decided = true;
+        return out;
+    };
+    if pe_status_is(status, 429) || pe_rate_code_hit(codes) || pe_re_test(pe_s("rate increased too quickly|rate[-_\\s]?limit|too[_\\s]?many[_\\s]?requests"), text) {
+        out.tag = pe_s("RateLimit");
+        out.with_retry = true;
+        out.decided = true;
+        return out;
+    };
+    return out;
+}
+
+fn pe_classify_late(codes: Vec<Str>, text: Str, status: Option<i64>) -> PeClassifyOut {
+    let out: PeClassifyOut = PeClassifyOut { tag: pe_s("Provider"), problem: Some(pe_s("unknown")), with_retry: false, decided: true };
+    let internal: bool = false;
+    if pe_status_is(status, 408) || pe_status_is(status, 409) { internal = true; };
+    match status {
+        Some(sv) => { if sv >= 500 { internal = true; }; },
+        None => { },
+    }
+    let low_status: bool = false;
+    match status {
+        Some(sv) => { low_status = sv < 400; },
+        None => { low_status = true; },
+    }
+    if low_status {
+        let text_hit: bool = false;
+        if !pe_any_in(codes, pe_invalid_request_codes()) && pe_re_test(pe_s("\\b(?:try again|(?:please |you can )?retry (?:the |this |your )?request|try (?:the |this |your )?request again|(?:currently |temporarily )?at capacity|overloaded|temporarily unavailable|service[-_\\s]?unavailable|(?:server|internal)[-_\\s]?error|server (?:is )?busy|provider returned (?:an )?error|resource[-_\\s]?exhausted|upstream (?:connect|connection|request)|request buffer limit while retrying upstream)\\b"), text) {
+            text_hit = true;
+        };
+        if text_hit || pe_server_code_hit(codes) { internal = true; };
+    };
+    if internal {
+        out.problem = Some(pe_s("internal"));
+        out.with_retry = true;
+        return out;
+    };
+    if pe_any_in(codes, pe_invalid_request_codes()) {
+        out.tag = pe_s("InvalidRequest");
+        out.problem = None;
+        return out;
+    };
+    let client4xx: bool = false;
+    match status {
+        Some(sv) => { client4xx = sv >= 400 && sv < 500; },
+        None => { },
+    }
+    if client4xx {
+        out.tag = pe_s("InvalidRequest");
+        out.problem = None;
+        return out;
+    };
+    return out;
+}
+
+fn pe_classify_provider_failure(message: Str, status: Option<i64>, raw_body: Option<Str>, http: Option<PeHttp>, data: Option<JsonT>, cause: Option<Str>, retry_after_ms: Option<i64>) -> PeReason {
+    let body: Str = pe_s("");
+    match raw_body {
+        Some(b) => { body = b; },
+        None => { },
+    }
+    let codes: Vec<Str> = pe_classify_codes(data, body, message, http);
+    let text: Str = message;
+    if body.len as i64 > 0 {
+        if message.len as i64 > 0 {
+            text = str_cat(str_cat(message, h_bytes(10)), body);
+        } else {
+            text = body;
+        };
+    };
+    let client_scoped: bool = true;
+    match status {
+        Some(sv) => { client_scoped = sv >= 400 && sv < 500; },
+        None => { },
+    }
+    let media_status: bool = false;
+    match status {
+        Some(sv) => { media_status = sv == 400 || sv == 413 || sv == 422; },
+        None => { media_status = true; },
+    }
+    let verdict: PeClassifyOut = pe_classify_early(codes, text, message, status, client_scoped, media_status);
+    if !verdict.decided {
+        verdict = pe_classify_quota_auth(codes, text, status);
+    };
+    if !verdict.decided {
+        verdict = pe_classify_late(codes, text, status);
+    };
+    let r: PeReason = pe_details_reason(verdict.tag, message, raw_body, http, cause);
+    r.problem = verdict.problem;
+    if verdict.with_retry { r.retry_after_ms = retry_after_ms; };
+    return r;
+}
+
+fn pe_problem_of_reason(r: PeReason) -> Str {
+    if str_equal(r.tag, pe_s("ContextOverflow")) { return pe_s("context-overflow"); };
+    if str_equal(r.tag, pe_s("PayloadTooLarge")) { return pe_s("payload-too-large"); };
+    if str_equal(r.tag, pe_s("MediaLimit")) { return pe_s("media-limit"); };
+    if str_equal(r.tag, pe_s("InvalidReasoning")) { return pe_s("invalid-reasoning"); };
+    if str_equal(r.tag, pe_s("InvalidRequest")) { return pe_s("invalid-request"); };
+    if str_equal(r.tag, pe_s("Authentication")) { return pe_s("auth"); };
+    if str_equal(r.tag, pe_s("ContentFilter")) { return pe_s("content-policy"); };
+    if str_equal(r.tag, pe_s("QuotaExceeded")) { return pe_s("quota"); };
+    if str_equal(r.tag, pe_s("RateLimit")) { return pe_s("rate-limit"); };
+    if str_equal(r.tag, pe_s("Provider")) {
+        match r.problem {
+            Some(p) => { return p; },
+            None => { return pe_s("unknown"); },
+        }
+    };
+    if str_equal(r.tag, pe_s("InvalidOutput")) { return pe_s("invalid-output"); };
+    if str_equal(r.tag, pe_s("Unsupported")) { return pe_s("unsupported"); };
+    if str_equal(r.tag, pe_s("ProviderConfiguration")) { return pe_s("configuration"); };
+    return pe_s("unknown");
+}
+
+fn pe_non_blank(v: Option<JsonT>) -> Option<Str> {
+    let out: Option<Str> = None;
+    match v {
+        Some(j) => {
+            let sv: Option<Str> = json_as_string(&j);
+            match sv {
+                Some(s) => {
+                    if pe_re_test(pe_s("\\S"), s) { out = Some(s); };
+                },
+                None => { },
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_nested_error_message(root: &JsonT) -> Option<Str> {
+    let root_opt: Option<JsonT> = Some(pe_json_clone(root));
+    let e: Option<JsonT> = pe_sub_obj(&root_opt, pe_s("error"));
+    let out: Option<Str> = None;
+    match e {
+        Some(ev) => { out = pe_non_blank(pe_json_field(&ev, pe_s("message"))); },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_provider_error_message(body: Str) -> Option<Str> {
+    let parsed: Option<JsonT> = pe_json_of_string(body);
+    let out: Option<Str> = None;
+    match parsed {
+        Some(json) => {
+            match json {
+                JsonT::JObject(fields) => {
+                    let m1: Option<Str> = pe_nested_error_message(&json);
+                    match m1 {
+                        Some(sv) => { out = Some(sv); },
+                        None => { },
+                    }
+                    if out_is_none(&out) {
+                        out = pe_non_blank(pe_json_field(&json, pe_s("error")));
+                    };
+                    if out_is_none(&out) {
+                        out = pe_non_blank(pe_json_field(&json, pe_s("message")));
+                    };
+                    if out_is_none(&out) {
+                        out = pe_non_blank(pe_json_field(&json, pe_s("Message")));
+                    };
+                    if out_is_none(&out) {
+                        out = pe_non_blank(pe_json_field(&json, pe_s("detail")));
+                    };
+                    if out_is_none(&out) {
+                        let errors: Option<JsonT> = pe_json_field(&json, pe_s("errors"));
+                        match errors {
+                            Some(ev) => {
+                                match ev {
+                                    JsonT::JArray(items) => {
+                                        if len(items) > 0 {
+                                            let first: JsonT = pe_json_clone(&items[0]);
+                                            match first {
+                                                JsonT::JObject(f2) => {
+                                                    out = pe_non_blank(pe_json_field(&first, pe_s("message")));
+                                                },
+                                                _ => { },
+                                            }
+                                        };
+                                    },
+                                    _ => { },
+                                }
+                            },
+                            None => { },
+                        }
+                    };
+                },
+                JsonT::JArray(items) => {
+                    if len(items) == 1 {
+                        let item: JsonT = pe_json_clone(&items[0]);
+                        match item {
+                            JsonT::JObject(f2) => { out = pe_nested_error_message(&item); },
+                            _ => { },
+                        }
+                    };
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn out_is_none(o: &Option<Str>) -> bool {
+    let none: bool = true;
+    match o {
+        Some(s) => { none = false; },
+        None => { },
+    }
+    return none;
+}
+
+fn pe_retry_hint(http: Option<PeHttp>) -> Option<bool> {
+    let out: Option<bool> = None;
+    match http {
+        Some(h) => {
+            if h.status >= 400 {
+                let v: Option<Str> = pe_assoc_opt(pe_s("x-should-retry"), h.headers);
+                match v {
+                    Some(s) => {
+                        if str_equal(s, pe_s("true")) { out = Some(true); };
+                        if str_equal(s, pe_s("false")) { out = Some(false); };
+                    },
+                    None => { },
+                }
+            };
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_hint_or(http: Option<PeHttp>, dflt: bool) -> bool {
+    let h: Option<bool> = pe_retry_hint(http);
+    let out: bool = dflt;
+    match h {
+        Some(b) => { out = b; },
+        None => { },
+    }
+    return out;
+}
+
+fn pe_is_retryable(r: PeReason) -> bool {
+    if str_equal(r.tag, pe_s("ProviderConfiguration")) { return false; };
+    if str_equal(r.tag, pe_s("QuotaExceeded")) {
+        let free: bool = false;
+        match r.body {
+            Some(b) => { free = pe_contains_sub(b, pe_s("FreeLimitGoActiveError")); },
+            None => { },
+        }
+        if free { return false; };
+        return pe_hint_or(r.http, false);
+    };
+    if str_equal(r.tag, pe_s("RateLimit")) || str_equal(r.tag, pe_s("Provider")) {
+        return pe_hint_or(r.http, true);
+    };
+    if str_equal(r.tag, pe_s("Timeout")) {
+        let poll: bool = false;
+        match r.scope {
+            Some(s) => { poll = str_equal(s, pe_s("poll")); },
+            None => { },
+        }
+        return pe_hint_or(r.http, !poll);
+    };
+    if str_equal(r.tag, pe_s("Network")) {
+        let rejected: bool = false;
+        let accepted: bool = false;
+        match r.delivery {
+            Some(d) => {
+                rejected = str_equal(d, pe_s("rejected"));
+                accepted = str_equal(d, pe_s("accepted"));
+            },
+            None => { },
+        }
+        let read: bool = false;
+        match r.operation {
+            Some(o) => { read = str_equal(o, pe_s("read")); },
+            None => { },
+        }
+        return pe_hint_or(r.http, !rejected && (!accepted || read));
+    };
+    return pe_hint_or(r.http, false);
+}
+
+
+
+// ---------- remaining provider_error surface ----------
+
+fn pe_is_payload_too_large(message: Str) -> bool {
+    return pe_any_pattern(pe_payload_patterns(), message);
+}
+
+fn pe_is_media_limit(message: Str) -> bool {
+    return pe_any_pattern(pe_media_patterns(), message);
+}
+
+fn pe_is_context_overflow(r: PeReason) -> bool {
+    return str_equal(r.tag, pe_s("ContextOverflow"));
+}
+
+fn pe_configuration_error(provider: Str, message: Str) -> PeReason {
+    let r: PeReason = pe_make_reason(pe_s("ProviderConfiguration"), message);
+    r.provider = Some(provider);
+    return r;
+}
+
+fn pe_provider_reported(tag: Str) -> bool {
+    let tags: Vec<Str> = Vec::new();
+    tags.push(pe_s("RateLimit"));
+    tags.push(pe_s("QuotaExceeded"));
+    tags.push(pe_s("ContextOverflow"));
+    tags.push(pe_s("PayloadTooLarge"));
+    tags.push(pe_s("MediaLimit"));
+    tags.push(pe_s("InvalidReasoning"));
+    tags.push(pe_s("InvalidRequest"));
+    tags.push(pe_s("Authentication"));
+    tags.push(pe_s("ContentFilter"));
+    tags.push(pe_s("Provider"));
+    tags.push(pe_s("InvalidOutput"));
+    return pe_mem_code(tags, tag);
+}
+
+// withContext: replace body/http when given; provider-reported
+// reasons read their code from them when they have none.
+fn pe_with_context(r: PeReason, body: Option<Str>, http: Option<PeHttp>) -> PeReason {
+    let next: PeReason = r;
+    match body {
+        Some(b) => { next.body = Some(b); },
+        None => { },
+    }
+    match http {
+        Some(h) => { next.http = Some(h); },
+        None => { },
+    }
+    let has_code: bool = false;
+    match next.code {
+        Some(c) => { has_code = true; },
+        None => { },
+    }
+    let nb: Option<Str> = next.body;
+    let nh: Option<PeHttp> = next.http;
+    if pe_provider_reported(next.tag) && !has_code {
+        match pe_reported_code(nb, nh) {
+            Some(code) => { next.code = Some(code); },
+            None => { },
+        }
+    };
+    return next;
+}

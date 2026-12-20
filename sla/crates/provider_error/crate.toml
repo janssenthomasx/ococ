@@ -1,0 +1,4 @@
+name = "provider_error"
+deps = ["str_util", "json"]
+entry = "src/provider_error.sla"
+oracle = "tests/provider_error_oracle.ml"

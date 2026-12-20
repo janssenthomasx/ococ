@@ -1,0 +1,185 @@
+// Differential harness for provider_error: same cases/lines as oracle.
+@import "../src/provider_error.sla";
+fn h_b01(b: bool) -> Str { if b { return pe_s("1"); }; return pe_s("0"); }
+fn h_opt(v: Option<Str>) -> Str { return match v { Some(s) => { s }, None => { pe_s("-") } }; }
+fn h_csv(items: Vec<Str>) -> Str { let o: Str = pe_s(""); let i: i64 = 0; while i < len(items) { if i > 0 { o = str_cat(o, pe_s(",")); }; o = str_cat(o, items[i]); i = i + 1; } return o; }
+fn h_line(label: string, v: Str) { str_println(str_cat(pe_s(label), v)); }
+fn h_http(status: i64, hk: string, hv: string) -> PeHttp { let hs: Vec<PePair> = Vec::new(); hs.push(pe_pair(pe_s(hk), pe_s(hv))); return PeHttp { url: pe_s("u"), status: status, headers: hs }; }
+fn h_sec0() {
+    h_line("re0=", h_b01(pe_re_test(pe_s("prompt is too long"), pe_s("Error: Prompt is too long for this"))));
+    h_line("re1=", h_b01(pe_re_test(pe_s("a+b*c?"), pe_s("xaabbb"))));
+    h_line("re2=", h_b01(pe_re_test(pe_s("^4(?:00|13)\\s*(status code)?\\s*\\(no body\\)"), pe_s("413 (no body)"))));
+    h_line("re3=", h_b01(pe_re_test(pe_s("\\btoo many (?:images?|pdfs?)\\b(?!\\s*(?:pages?|tokens?))"), pe_s("too many images pages"))));
+    h_line("re4=", h_b01(pe_re_test(pe_s("\\btoo many (?:images?|pdfs?)\\b(?!\\s*(?:pages?|tokens?))"), pe_s("too many images here"))));
+    h_line("re5=", h_b01(pe_re_test(pe_s("(?<!token_)quota[-_\\s]?exceeded"), pe_s("quota exceeded"))));
+    h_line("re6=", h_b01(pe_re_test(pe_s("(?<!token_)quota[-_\\s]?exceeded"), pe_s("token_quota exceeded"))));
+    h_line("re7=", h_b01(pe_re_test(pe_s("[a-cx-z]+"), pe_s("9bcxy2"))));
+    h_line("re8=", h_b01(pe_re_test(pe_s("[^0-9]+"), pe_s("123abc"))));
+    h_line("re9=", h_b01(pe_re_test(pe_s("x{2,3}"), pe_s("axxxx"))));
+    h_line("re10=", h_b01(pe_re_test(pe_s("(ab|a)(b?)"), pe_s("ab"))));
+    h_line("re11=", h_b01(pe_re_test(pe_s("\\S"), pe_s("   x"))));
+    h_line("re12=", h_b01(pe_re_test(pe_s("\\S"), pe_s("   "))));
+    h_line("re13=", h_b01(pe_re_test(pe_s("end$"), pe_s("the end\n"))));
+    h_line("re14=", h_b01(pe_re_test(pe_s("\\bword\\b"), pe_s("a word here"))));
+    h_line("re15=", h_b01(pe_re_test(pe_s("a.c"), pe_s("a\nc"))));
+    h_line("re16=", h_b01(pe_re_test(pe_s("(?=foo)foo"), pe_s("foobar"))));
+    h_line("re17=", h_b01(pe_re_test(pe_s("(?!foo)bar"), pe_s("bar"))));
+}
+fn h_sec1() {
+    h_line("re18=", h_b01(pe_re_test(pe_s("(?<=ab)c"), pe_s("abc"))));
+    h_line("re19=", h_b01(pe_re_test(pe_s("(?<!ab)c"), pe_s("xbc"))));
+    h_line("re20=", h_b01(pe_re_test(pe_s("[]a]+"), pe_s("]a]b"))));
+    h_line("re21=", h_b01(pe_re_test(pe_s("[\\d,]+ tokens?"), pe_s("1,234 tokens"))));
+    h_line("re22=", h_b01(pe_re_test(pe_s("colou?r"), pe_s("color"))));
+    h_line("re23=", h_b01(pe_re_test(pe_s("a|b|c"), pe_s("xc"))));
+    h_line("re24=", h_b01(pe_re_test(pe_s("(?:ab)+"), pe_s("ababab"))));
+    match pe_re_exec_captures(pe_s("^[^:\\n]+: \\[([A-Za-z0-9_.-]+)\\]"), pe_s("gw: [rate_limit-1.2] rest")) { Some(l) => { h_line("cap0=", h_csv(l)); }, None => { h_line("cap0=", pe_s("-")); } }
+    match pe_re_exec_captures(pe_s("(a)(b(c))"), pe_s("abc")) { Some(l) => { h_line("cap1=", h_csv(l)); }, None => { h_line("cap1=", pe_s("-")); } }
+    match pe_re_exec_captures(pe_s("x(y)z"), pe_s("xyz")) { Some(l) => { h_line("cap2=", h_csv(l)); }, None => { h_line("cap2=", pe_s("-")); } }
+    match pe_re_exec_captures(pe_s("(a+)(b*)"), pe_s("aab")) { Some(l) => { h_line("cap3=", h_csv(l)); }, None => { h_line("cap3=", pe_s("-")); } }
+    match pe_re_exec_captures(pe_s("nomatch(.)"), pe_s("abc")) { Some(l) => { h_line("cap4=", h_csv(l)); }, None => { h_line("cap4=", pe_s("-")); } }
+    h_line("aws0=", h_csv(pe_aws_error_type(Some(pe_s("com.amazonaws#ThrottlingException:msg")))));
+    h_line("aws1=", h_csv(pe_aws_error_type(Some(pe_s("Plain")))));
+    h_line("aws2=", h_csv(pe_aws_error_type(None)));
+    h_line("aws3=", h_csv(pe_aws_error_type(Some(pe_s("a#b#c:d")))));
+    h_line("aws4=", h_csv(pe_aws_error_type(Some(pe_s(":x")))));
+    let cv0: Option<JsonT> = Some(JsonT::JString(pe_s("{\"code\":\"c1\",\"__type\":\"ns#T1:x\",\"error_type\":\"et\",\"error\":{\"code\":\"ec\",\"type\":\"et2\",\"status\":\"st\",\"error_type\":\"eet\",\"innererror\":{\"code\":\"ic\"},\"metadata\":{\"error_type\":\"met\"},\"details\":[{\"reason\":\"r1\"},{\"x\":1},{\"reason\":\"r2\"}]},\"response\":{\"error_type\":\"ret\",\"error\":{\"code\":\"rec\"}},\"exception\":{\"type\":\"ext\"}}"))); h_line("codes0=", h_csv(pe_provider_codes(&cv0)));
+}
+fn h_sec2() {
+    let cv1: Option<JsonT> = Some(JsonT::JString(pe_s("[{\"error\":{\"code\":\"wrapped\"}}]"))); h_line("codes1=", h_csv(pe_provider_codes(&cv1)));
+    let cv2: Option<JsonT> = Some(JsonT::JString(pe_s("[{\"error\":\"nope\"}]"))); h_line("codes2=", h_csv(pe_provider_codes(&cv2)));
+    let cv3: Option<JsonT> = Some(JsonT::JString(pe_s("{\"error\":{\"code\":\"only\"}}"))); h_line("codes3=", h_csv(pe_provider_codes(&cv3)));
+    let cv4: Option<JsonT> = Some(JsonT::JString(pe_s("not json"))); h_line("codes4=", h_csv(pe_provider_codes(&cv4)));
+    let cv5: Option<JsonT> = Some(JsonT::JString(pe_s("{\"code\":123}"))); h_line("codes5=", h_csv(pe_provider_codes(&cv5)));
+    let cv6: Option<JsonT> = Some(JsonT::JString(pe_s("\"{\\\"code\\\":\\\"nested\\\"}\""))); h_line("codes6=", h_csv(pe_provider_codes(&cv6)));
+    let cvn: Option<JsonT> = None; h_line("codes-none=", h_csv(pe_provider_codes(&cvn)));
+    h_line("reported1=", h_opt(pe_reported_code(Some(pe_s("{\"code\":\"bodycode\"}")), Some(h_http(429, "x-amzn-errortype", "ns#HeaderCode:x")))));
+    h_line("reported2=", h_opt(pe_reported_code(None, Some(h_http(429, "x-amzn-errortype", "ns#HeaderCode:x")))));
+    h_line("reported3=", h_opt(pe_reported_code(Some(pe_s("junk")), None)));
+    h_line("msg0=", str_cat(str_cat(h_b01(pe_is_context_overflow_message(pe_s("prompt is too long"))), h_b01(pe_is_payload_too_large(pe_s("prompt is too long")))), h_b01(pe_is_media_limit(pe_s("prompt is too long")))));
+    h_line("msg1=", str_cat(str_cat(h_b01(pe_is_context_overflow_message(pe_s("Rate limit: too many tokens, please wait"))), h_b01(pe_is_payload_too_large(pe_s("Rate limit: too many tokens, please wait")))), h_b01(pe_is_media_limit(pe_s("Rate limit: too many tokens, please wait")))));
+    h_line("msg2=", str_cat(str_cat(h_b01(pe_is_context_overflow_message(pe_s("context_length_exceeded"))), h_b01(pe_is_payload_too_large(pe_s("context_length_exceeded")))), h_b01(pe_is_media_limit(pe_s("context_length_exceeded")))));
+    h_line("msg3=", str_cat(str_cat(h_b01(pe_is_context_overflow_message(pe_s("413 (no body)"))), h_b01(pe_is_payload_too_large(pe_s("413 (no body)")))), h_b01(pe_is_media_limit(pe_s("413 (no body)")))));
+    h_line("msg4=", str_cat(str_cat(h_b01(pe_is_context_overflow_message(pe_s("hello world"))), h_b01(pe_is_payload_too_large(pe_s("hello world")))), h_b01(pe_is_media_limit(pe_s("hello world")))));
+    h_line("msg5=", str_cat(str_cat(h_b01(pe_is_context_overflow_message(pe_s("request entity too large"))), h_b01(pe_is_payload_too_large(pe_s("request entity too large")))), h_b01(pe_is_media_limit(pe_s("request entity too large")))));
+    h_line("msg6=", str_cat(str_cat(h_b01(pe_is_context_overflow_message(pe_s("too many images"))), h_b01(pe_is_payload_too_large(pe_s("too many images")))), h_b01(pe_is_media_limit(pe_s("too many images")))));
+    h_line("msg7=", str_cat(str_cat(h_b01(pe_is_context_overflow_message(pe_s("maximum context length is 8192 tokens"))), h_b01(pe_is_payload_too_large(pe_s("maximum context length is 8192 tokens")))), h_b01(pe_is_media_limit(pe_s("maximum context length is 8192 tokens")))));
+}
+fn h_sec3() {
+    h_line("msg8=", str_cat(str_cat(h_b01(pe_is_context_overflow_message(pe_s("input token count 999 exceeds the maximum"))), h_b01(pe_is_payload_too_large(pe_s("input token count 999 exceeds the maximum")))), h_b01(pe_is_media_limit(pe_s("input token count 999 exceeds the maximum")))));
+    h_line("msg9=", str_cat(str_cat(h_b01(pe_is_context_overflow_message(pe_s("throttling error: prompt is too long"))), h_b01(pe_is_payload_too_large(pe_s("throttling error: prompt is too long")))), h_b01(pe_is_media_limit(pe_s("throttling error: prompt is too long")))));
+    h_line("pem0=", h_opt(pe_provider_error_message(pe_s("{\"error\":{\"message\":\"nested msg\"}}"))));
+    h_line("pem1=", h_opt(pe_provider_error_message(pe_s("[{\"error\":{\"message\":\"wrapped msg\"}}]"))));
+    h_line("pem2=", h_opt(pe_provider_error_message(pe_s("{\"error\":\"flat err\"}"))));
+    h_line("pem3=", h_opt(pe_provider_error_message(pe_s("{\"message\":\"top msg\"}"))));
+    h_line("pem4=", h_opt(pe_provider_error_message(pe_s("{\"Message\":\"cap msg\"}"))));
+    h_line("pem5=", h_opt(pe_provider_error_message(pe_s("{\"detail\":\"detail msg\"}"))));
+    h_line("pem6=", h_opt(pe_provider_error_message(pe_s("{\"errors\":[{\"message\":\"first err\"}]}"))));
+    h_line("pem7=", h_opt(pe_provider_error_message(pe_s("{\"error\":{\"message\":\"  \"},\"message\":\"fallback\"}"))));
+    h_line("pem8=", h_opt(pe_provider_error_message(pe_s("{}"))));
+    h_line("pem9=", h_opt(pe_provider_error_message(pe_s("junk"))));
+    let r0: PeReason = pe_classify_provider_failure(pe_s("too many images"), Some(400), None, None, None, None, None);
+    h_line("cls0=", str_cat(str_cat(str_cat(r0.tag, pe_s("|")), pe_problem_of_reason(r0)), str_cat(pe_s("|"), h_opt(r0.code))));
+    let r1: PeReason = pe_classify_provider_failure(pe_s("request entity too large"), Some(413), None, None, None, None, None);
+    h_line("cls1=", str_cat(str_cat(str_cat(r1.tag, pe_s("|")), pe_problem_of_reason(r1)), str_cat(pe_s("|"), h_opt(r1.code))));
+    let r2: PeReason = pe_classify_provider_failure(pe_s("prompt is too long"), Some(400), None, None, None, None, None);
+    h_line("cls2=", str_cat(str_cat(str_cat(r2.tag, pe_s("|")), pe_problem_of_reason(r2)), str_cat(pe_s("|"), h_opt(r2.code))));
+}
+fn h_sec4() {
+    let r3: PeReason = pe_classify_provider_failure(pe_s("invalid signature in thinking block"), Some(400), None, None, None, None, None);
+    h_line("cls3=", str_cat(str_cat(str_cat(r3.tag, pe_s("|")), pe_problem_of_reason(r3)), str_cat(pe_s("|"), h_opt(r3.code))));
+    let r4: PeReason = pe_classify_provider_failure(pe_s("content policy violation"), Some(400), None, None, None, None, None);
+    h_line("cls4=", str_cat(str_cat(str_cat(r4.tag, pe_s("|")), pe_problem_of_reason(r4)), str_cat(pe_s("|"), h_opt(r4.code))));
+    let r5: PeReason = pe_classify_provider_failure(pe_s("insufficient quota"), Some(402), None, None, None, None, None);
+    h_line("cls5=", str_cat(str_cat(str_cat(r5.tag, pe_s("|")), pe_problem_of_reason(r5)), str_cat(pe_s("|"), h_opt(r5.code))));
+    let r6: PeReason = pe_classify_provider_failure(pe_s("incorrect api key provided"), Some(400), None, None, None, None, None);
+    h_line("cls6=", str_cat(str_cat(str_cat(r6.tag, pe_s("|")), pe_problem_of_reason(r6)), str_cat(pe_s("|"), h_opt(r6.code))));
+    let r7: PeReason = pe_classify_provider_failure(pe_s("rate limit exceeded"), Some(429), None, None, None, None, None);
+    h_line("cls7=", str_cat(str_cat(str_cat(r7.tag, pe_s("|")), pe_problem_of_reason(r7)), str_cat(pe_s("|"), h_opt(r7.code))));
+    let r8: PeReason = pe_classify_provider_failure(pe_s("service unavailable, try again"), Some(503), None, None, None, None, None);
+    h_line("cls8=", str_cat(str_cat(str_cat(r8.tag, pe_s("|")), pe_problem_of_reason(r8)), str_cat(pe_s("|"), h_opt(r8.code))));
+    let r9: PeReason = pe_classify_provider_failure(pe_s("model_not_found"), Some(404), None, None, None, None, None);
+    h_line("cls9=", str_cat(str_cat(str_cat(r9.tag, pe_s("|")), pe_problem_of_reason(r9)), str_cat(pe_s("|"), h_opt(r9.code))));
+    let r10: PeReason = pe_classify_provider_failure(pe_s("something odd"), Some(400), None, None, None, None, None);
+    h_line("cls10=", str_cat(str_cat(str_cat(r10.tag, pe_s("|")), pe_problem_of_reason(r10)), str_cat(pe_s("|"), h_opt(r10.code))));
+    let r11: PeReason = pe_classify_provider_failure(pe_s("something odd"), None, None, None, None, None, None);
+    h_line("cls11=", str_cat(str_cat(str_cat(r11.tag, pe_s("|")), pe_problem_of_reason(r11)), str_cat(pe_s("|"), h_opt(r11.code))));
+}
+fn h_sec5() {
+    let r12: PeReason = pe_classify_provider_failure(pe_s("gw: [throttlingexception] slow"), None, None, None, None, None, None);
+    h_line("cls12=", str_cat(str_cat(str_cat(r12.tag, pe_s("|")), pe_problem_of_reason(r12)), str_cat(pe_s("|"), h_opt(r12.code))));
+    let r13: PeReason = pe_classify_provider_failure(pe_s("quota exceeded"), Some(429), None, None, None, None, None);
+    h_line("cls13=", str_cat(str_cat(str_cat(r13.tag, pe_s("|")), pe_problem_of_reason(r13)), str_cat(pe_s("|"), h_opt(r13.code))));
+    let r14: PeReason = pe_classify_provider_failure(pe_s("overloaded"), None, None, None, None, None, None);
+    h_line("cls14=", str_cat(str_cat(str_cat(r14.tag, pe_s("|")), pe_problem_of_reason(r14)), str_cat(pe_s("|"), h_opt(r14.code))));
+    let r15: PeReason = pe_classify_provider_failure(pe_s("context_length_exceeded"), Some(429), None, None, None, None, None);
+    h_line("cls15=", str_cat(str_cat(str_cat(r15.tag, pe_s("|")), pe_problem_of_reason(r15)), str_cat(pe_s("|"), h_opt(r15.code))));
+    let rr: PeReason = pe_classify_provider_failure(pe_s("x"), Some(429), Some(pe_s("{\"code\":\"rl1\"}")), None, None, None, Some(1500));
+    h_line("cls-retry=", str_cat(str_cat(str_cat(rr.tag, pe_s("|")), h_opt(rr.code)), pe_s("|1500")));
+    let t0: PeReason = pe_make_reason(pe_s("ProviderConfiguration"), pe_s("m"));
+    h_line("retry0=", h_b01(pe_is_retryable(t0)));
+    let t1: PeReason = pe_make_reason(pe_s("RateLimit"), pe_s("m"));
+    h_line("retry1=", h_b01(pe_is_retryable(t1)));
+    let t2: PeReason = pe_make_reason(pe_s("Provider"), pe_s("m"));
+    h_line("retry2=", h_b01(pe_is_retryable(t2)));
+    let t3: PeReason = pe_make_reason(pe_s("Timeout"), pe_s("m"));
+    h_line("retry3=", h_b01(pe_is_retryable(t3)));
+}
+fn h_sec6() {
+    let t4: PeReason = pe_make_reason(pe_s("Timeout"), pe_s("m"));
+    t4.scope = Some(pe_s("poll"));
+    h_line("retry4=", h_b01(pe_is_retryable(t4)));
+    let t5: PeReason = pe_make_reason(pe_s("Network"), pe_s("m"));
+    h_line("retry5=", h_b01(pe_is_retryable(t5)));
+    let t6: PeReason = pe_make_reason(pe_s("Network"), pe_s("m"));
+    t6.delivery = Some(pe_s("rejected"));
+    h_line("retry6=", h_b01(pe_is_retryable(t6)));
+    let t7: PeReason = pe_make_reason(pe_s("Network"), pe_s("m"));
+    t7.delivery = Some(pe_s("accepted"));
+    h_line("retry7=", h_b01(pe_is_retryable(t7)));
+    let t8: PeReason = pe_make_reason(pe_s("Network"), pe_s("m"));
+    t8.delivery = Some(pe_s("accepted"));
+    t8.operation = Some(pe_s("read"));
+    h_line("retry8=", h_b01(pe_is_retryable(t8)));
+    let t9: PeReason = pe_make_reason(pe_s("QuotaExceeded"), pe_s("m"));
+    h_line("retry9=", h_b01(pe_is_retryable(t9)));
+    let t10: PeReason = pe_make_reason(pe_s("QuotaExceeded"), pe_s("m"));
+    t10.body = Some(pe_s("FreeLimitGoActiveError here"));
+    h_line("retry10=", h_b01(pe_is_retryable(t10)));
+}
+fn h_sec7() {
+    let t11: PeReason = pe_make_reason(pe_s("InvalidRequest"), pe_s("m"));
+    h_line("retry11=", h_b01(pe_is_retryable(t11)));
+    let t12: PeReason = pe_make_reason(pe_s("RateLimit"), pe_s("m"));
+    t12.http = Some(h_http(429, "x-should-retry", "false"));
+    h_line("retry12=", h_b01(pe_is_retryable(t12)));
+    let t13: PeReason = pe_make_reason(pe_s("InvalidRequest"), pe_s("m"));
+    t13.http = Some(h_http(400, "x-should-retry", "true"));
+    h_line("retry13=", h_b01(pe_is_retryable(t13)));
+    let t14: PeReason = pe_make_reason(pe_s("RateLimit"), pe_s("m"));
+    t14.http = Some(h_http(200, "x-should-retry", "false"));
+    h_line("retry14=", h_b01(pe_is_retryable(t14)));
+    let wc1: PeReason = pe_with_context(pe_make_reason(pe_s("RateLimit"), pe_s("m")), Some(pe_s("{\"code\":\"wc1\"}")), None);
+    h_line("wc1=", str_cat(str_cat(wc1.tag, pe_s("|")), h_opt(wc1.code)));
+    let nwc: PeReason = pe_make_reason(pe_s("Network"), pe_s("m")); nwc.code = Some(pe_s("keep"));
+    let wc2: PeReason = pe_with_context(nwc, Some(pe_s("{\"code\":\"wc2\"}")), None);
+    h_line("wc2=", str_cat(str_cat(wc2.tag, pe_s("|")), h_opt(wc2.code)));
+    let wc3: PeReason = pe_with_context(pe_make_reason(pe_s("RateLimit"), pe_s("m")), None, Some(h_http(429, "x-amzn-errortype", "ns#Hc:x")));
+    h_line("wc3=", str_cat(str_cat(wc3.tag, pe_s("|")), h_opt(wc3.code)));
+}
+fn h_sec8() {
+    let ce: PeReason = pe_configuration_error(pe_s("prov"), pe_s("bad config"));
+    h_line("ce=", str_cat(str_cat(str_cat(ce.tag, pe_s("|")), h_opt(ce.provider)), str_cat(pe_s("|"), pe_problem_of_reason(ce))));
+    h_line("overflow-tag=", str_cat(h_b01(pe_is_context_overflow(pe_make_reason(pe_s("ContextOverflow"), pe_s("m")))), h_b01(pe_is_context_overflow(pe_make_reason(pe_s("Provider"), pe_s("m"))))));
+}
+fn main() {
+    h_sec0();
+    h_sec1();
+    h_sec2();
+    h_sec3();
+    h_sec4();
+    h_sec5();
+    h_sec6();
+    h_sec7();
+    h_sec8();
+}
