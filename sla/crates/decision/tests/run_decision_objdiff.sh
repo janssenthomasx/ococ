@@ -7,6 +7,7 @@
 # entries) and dumps every public surface over scripted cases.
 set -u
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
+<<<<<<< HEAD:sla/crates/decision/tests/run_decision_objdiff.sh
 CRATE="$REPO_ROOT/sla/crates/decision"
 EVIDENCE="${EVIDENCE:-$HOME/workspace/goals/goal/hidden_files/ococ-port-u-evidence}"
 HOME_TC="$HOME/workspace/toolchain-ocaml-4.14.1/root/usr"
@@ -17,6 +18,25 @@ SA="${SA:-$HOME/workspace/goals/goal/hidden_files/bear-bin-6cc121b/_build/defaul
 export OCAMLLIB="${OCAMLLIB:-$HOME_TC/lib/ocaml}"
 export CAML_LD_LIBRARY_PATH="${CAML_LD_LIBRARY_PATH:-$OCAMLLIB/stublibs:$OCAMLLIB}"
 export SA_STD_PATH="${SA_STD_PATH:-$HOME/workspace/goals/goal/hidden_files/hark-3heads-20261216/sci-local}"
+=======
+CRATE="$REPO_ROOT/sla/crates/embedding"
+EVIDENCE="${EVIDENCE:-$CRATE/tests/evidence}"
+# Toolchain resolution: explicit env wins (TEST_SLA/SA/OCAMLC/
+# OCAMLRUN/SA_STD_PATH), then sibling toolchain trees next to
+# this repo, then PATH. No machine-specific absolute defaults.
+SIBLING="$(dirname "$REPO_ROOT")"
+pick() { # pick ENVVAL CANDIDATE... FALLBACK
+  if [ -n "$1" ]; then echo "$1"; return; fi
+  shift
+  for c in "$@"; do if [ -e "$c" ]; then echo "$c"; return; fi; done
+}
+TEST_SLA="$(pick "${TEST_SLA:-}" "$SIBLING/sla-frontend/_build/default/test/test_sla.exe" "test_sla")"
+SA="$(pick "${SA:-}" "$SIBLING/bear-sa/_build/default/bin/main.exe" "sa")"
+OCAMLC="${OCAMLC:-ocamlc}"
+OCAMLRUN="${OCAMLRUN:-ocamlrun}"
+if [ -z "${SA_STD_PATH:-}" ] && [ -d "$SIBLING/sci-std" ]; then SA_STD_PATH="$SIBLING/sci-std"; fi
+export SA_STD_PATH="${SA_STD_PATH:-}"
+>>>>>>> fd18a4f (embedding: AA fix round, objdiff 392 lines 0 diff):sla/crates/embedding/tests/run_embedding_objdiff.sh
 mkdir -p "$EVIDENCE"
 WORK="$(mktemp -d "$EVIDENCE/work.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT

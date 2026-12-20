@@ -1,0 +1,2648 @@
+// Embedding -- SLA port of lib/embedding.ml (embedding protocols:
+// OpenAI Embeddings, Google embedContent, Google Vertex
+// embedContent and Vertex :predict; request shaping, batching,
+// decoding and error wording match the original).
+//
+// Representation mappings (behavior identical on constructible
+// inputs):
+//   - string -> Str (str_util, GAPS.md G1); Json.t -> JsonT
+//     (json crate); (string * string) -> EmHeader / JsonTField.
+//   - float (usage tokens, embedding values) -> u64 IEEE-754
+//     bits via float_bits_util (G6): EmUsage carries
+//     Option<u64> bits, EmResponse.embeddings is Vec<Vec<u64>>
+//     of bits. Float addition for usage sums goes through
+//     f64_from_bits/f64_to_bits, exact for non-NaN values.
+//   - Int32 float32 decoding -> u64 masked to 32 bits after
+//     every op (G24), widened to f64 bits by direct bit
+//     construction (subnormal normalization, NaN payload
+//     widened with the quiet bit set, as the C float->double
+//     conversion behind Int32.float_of_bits does).
+//   - Json.as_float -> em_float_of_string_bits: a full
+//     float_of_string (strtod/OCaml grammar: sign, inf/infinity,
+//     nan(payload), hex floats, underscores between digits,
+//     decimal) with correct round-to-nearest-even conversion
+//     over a base-2^32 bignum. This closes the hex/inf/nan and
+//     >19-digit rounding holes G23 records for the json
+//     crate's jsone_parse_number_bits on this surface.
+//   - Printf "%g" (Embedding.num) -> shell_result sr_g6 (exact
+//     C %g at 6 significant digits, differential-verified
+//     against OCaml %g), with the sign of a NaN preserved.
+//   - The injected send function (url -> headers -> body ->
+//     (Json.t, error) result) becomes a scripted outcome list
+//     (G10/G22): embedding_generate takes Vec<EmSendOutcome>
+//     consumed in send order and returns the recorded calls.
+//     A body-shaping error never consumes an outcome; running
+//     out of outcomes is the seam error SendScriptExhausted
+//     (the oracle mirrors it). Chunking mirrors
+//     Ai_request_transport.embedding_chunks element-wise for
+//     EmValue (the ported art_embedding_chunks is Str-typed,
+//     G19); headers merge reuses art_merge_headers.
+//   - Optional/labeled arguments become explicit Option
+//     parameters in the same order.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../ai_request_transport/src/ai_request_transport.sla"
+@import "../../shell_result/src/shell_result.sla"
+
+// ---------- small helpers ----------
+
+fn em_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn em_i64_to_str(v: i64) -> Str {
+    if v == 0 { return em_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn em_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn em_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn em_str_vec_contains(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------- types ----------
+
+struct EmMedia {
+    media_type: Str,
+    kind: Str,
+    data: Option<Str>,
+    file_uri: Option<Str>,
+    source_type: Str,
+}
+
+enum EmValue {
+    Text(Str),
+    Media(EmMedia),
+}
+
+struct EmError {
+    tag: Str,
+    operation: Option<Str>,
+    provider: Option<Str>,
+    route: Option<Str>,
+    message: Str,
+}
+
+fn em_empty_error() -> EmError {
+    return EmError { tag: str_empty(), operation: None, provider: None, route: None, message: str_empty() };
+}
+
+struct EmUsage {
+    input_tokens_bits: Option<u64>,
+    total_tokens_bits: Option<u64>,
+}
+
+struct EmResponse {
+    embeddings: Vec<Vec<u64>>,
+    usage: Option<EmUsage>,
+    native: Option<JsonT>,
+}
+
+fn em_empty_response() -> EmResponse {
+    return EmResponse { embeddings: Vec::new(), usage: None, native: None };
+}
+
+struct EmHeader {
+    key: Str,
+    value: Str,
+}
+
+struct EmModel {
+    provider: Str,
+    metadata_key: Str,
+    model_id: Str,
+    api_name: Str,
+    base_url: Str,
+    path: Str,
+    auth_header: Option<EmHeader>,
+    headers: Vec<EmHeader>,
+    body_defaults: Option<JsonT>,
+    max_values: Option<i64>,
+}
+
+struct EmRequest {
+    model: EmModel,
+    values: Vec<EmValue>,
+    dimensions: Option<i64>,
+    input_type: Option<Str>,
+    native: Option<JsonT>,
+    http_body: Option<JsonT>,
+}
+
+// ---------- constructors ----------
+
+fn embedding_text(s: Str) -> EmValue {
+    return EmValue::Text(s);
+}
+
+fn em_b64_alphabet_byte(idx: i64) -> u8 {
+    return str_byte(em_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"), idx as u64) as u8;
+}
+
+fn em_b64_encode_triple(out: Vec<u8>, data: Str, i: i64) -> Vec<u8> {
+    let n: i64 = data.len as i64;
+    let a: i64 = em_byte(data, i);
+    let b: i64 = 0;
+    if i + 1 < n { b = em_byte(data, i + 1); };
+    let c: i64 = 0;
+    if i + 2 < n { c = em_byte(data, i + 2); };
+    out.push(em_b64_alphabet_byte(a >> 2));
+    out.push(em_b64_alphabet_byte(((a & 3) << 4) | (b >> 4)));
+    if i + 1 < n {
+        out.push(em_b64_alphabet_byte(((b & 15) << 2) | (c >> 6)));
+    } else {
+        out.push(61 as u8);
+    };
+    if i + 2 < n {
+        out.push(em_b64_alphabet_byte(c & 63));
+    } else {
+        out.push(61 as u8);
+    };
+    return out;
+}
+
+fn em_base64_encode(data: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = data.len as i64;
+    let i: i64 = 0;
+    while i < n {
+        out = em_b64_encode_triple(out, data, i);
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+fn embedding_media_bytes(media_type: Str, data: Str) -> EmValue {
+    return EmValue::Media(EmMedia {
+        media_type: media_type,
+        kind: em_s("image"),
+        data: Some(em_base64_encode(data)),
+        file_uri: None,
+        source_type: em_s("bytes"),
+    });
+}
+
+fn embedding_media_base64(media_type: Str, data: Str) -> EmValue {
+    return EmValue::Media(EmMedia {
+        media_type: media_type,
+        kind: em_s("image"),
+        data: Some(data),
+        file_uri: None,
+        source_type: em_s("base64"),
+    });
+}
+
+fn embedding_make_error(tag: Str, operation: Option<Str>, provider: Option<Str>, route: Option<Str>, message: Str) -> EmError {
+    return EmError { tag: tag, operation: operation, provider: provider, route: route, message: message };
+}
+
+// ---------- clone helpers ----------
+
+fn em_clone_opt_json(o: &Option<JsonT>) -> Option<JsonT> {
+    return match o {
+        Some(v) => { Some(json_t_clone(&v)) },
+        None => { None }
+    };
+}
+
+// Aggregate params arrive by reference and are copied out
+// through the em_*_clone helpers: moving by-value EmModel /
+// Vec<EmValue> / Option<JsonT> params into the struct literal
+// inlines their full deepcopies and trips the fn-size guard
+// (G9/G21; measured 6332, and 5124 for the model+values moves
+// alone). Clones of immutable values are value-identical, so
+// semantics match the OCaml by-value constructor. Shape
+// mirrors em_req_with_values below.
+fn embedding_request(model: &EmModel, values: &Vec<EmValue>, dimensions: Option<i64>, input_type: &Option<Str>, native: &Option<JsonT>, http_body: &Option<JsonT>) -> EmRequest {
+    return EmRequest {
+        model: em_model_clone(model),
+        values: em_values_clone(values),
+        dimensions: dimensions,
+        input_type: em_clone_opt_str(input_type),
+        native: em_clone_opt_json(native),
+        http_body: em_clone_opt_json(http_body),
+    };
+}
+
+fn em_clone_opt_str(o: &Option<Str>) -> Option<Str> {
+    return match o {
+        Some(v) => { Some(v) },
+        None => { None }
+    };
+}
+
+fn em_value_clone(v: &EmValue) -> EmValue {
+    return match v {
+        EmValue::Text(s) => { EmValue::Text(s) },
+        EmValue::Media(m) => {
+            EmValue::Media(EmMedia {
+                media_type: m.media_type,
+                kind: m.kind,
+                data: em_clone_opt_str(&m.data),
+                file_uri: em_clone_opt_str(&m.file_uri),
+                source_type: m.source_type,
+            })
+        }
+    };
+}
+
+fn em_values_clone(values: &Vec<EmValue>) -> Vec<EmValue> {
+    let out: Vec<EmValue> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        out.push(em_value_clone(&values[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn em_headers_clone(headers: &Vec<EmHeader>) -> Vec<EmHeader> {
+    let out: Vec<EmHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        out.push(EmHeader { key: headers[i].key, value: headers[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn em_model_clone(m: &EmModel) -> EmModel {
+    let auth: Option<EmHeader> = match m.auth_header {
+        Some(h) => { Some(EmHeader { key: h.key, value: h.value }) },
+        None => { None }
+    };
+    return EmModel {
+        provider: m.provider,
+        metadata_key: m.metadata_key,
+        model_id: m.model_id,
+        api_name: m.api_name,
+        base_url: m.base_url,
+        path: m.path,
+        auth_header: auth,
+        headers: em_headers_clone(&m.headers),
+        body_defaults: em_clone_opt_json(&m.body_defaults),
+        max_values: m.max_values,
+    };
+}
+
+fn em_req_with_values(req: &EmRequest, values: Vec<EmValue>) -> EmRequest {
+    return EmRequest {
+        model: em_model_clone(&req.model),
+        values: values,
+        dimensions: req.dimensions,
+        input_type: em_clone_opt_str(&req.input_type),
+        native: em_clone_opt_json(&req.native),
+        http_body: em_clone_opt_json(&req.http_body),
+    };
+}
+
+fn em_usage_clone(u: &EmUsage) -> EmUsage {
+    return EmUsage { input_tokens_bits: u.input_tokens_bits, total_tokens_bits: u.total_tokens_bits };
+}
+
+fn em_clone_opt_usage(o: &Option<EmUsage>) -> Option<EmUsage> {
+    return match o {
+        Some(u) => { Some(em_usage_clone(&u)) },
+        None => { None }
+    };
+}
+
+fn em_bits_row_clone(row: &Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(row) {
+        out.push(row[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn em_response_clone(r: &EmResponse) -> EmResponse {
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.embeddings) {
+        embeddings.push(em_bits_row_clone(&r.embeddings[i]));
+        i = i + 1;
+    }
+    return EmResponse { embeddings: embeddings, usage: em_clone_opt_usage(&r.usage), native: em_clone_opt_json(&r.native) };
+}
+
+// ---------- Json helpers ----------
+
+fn embedding_obj(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+
+fn embedding_str(s: Str) -> JsonT {
+    return JsonT::JString(s);
+}
+
+fn em_num_text(bits: u64) -> Str {
+    let sign: u64 = bits >> (63 as u64);
+    let exp_bits: u64 = (bits >> (52 as u64)) & 2047;
+    let mantissa: u64 = bits & 4503599627370495;
+    if exp_bits == 2047 && mantissa != 0 && sign == 1 {
+        return em_s("-nan");
+    };
+    return sr_g6(f64_from_bits(bits));
+}
+
+fn embedding_num(bits: u64) -> JsonT {
+    return JsonT::JNumber(em_num_text(bits));
+}
+
+fn embedding_int_num(i: i64) -> JsonT {
+    return JsonT::JNumber(em_i64_to_str(i));
+}
+
+fn em_field(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: str_from_string(key), value: value };
+}
+
+fn em_push_field(fields: Vec<JsonTField>, key: string, value: JsonT) -> Vec<JsonTField> {
+    fields.push(em_field(key, value));
+    return fields;
+}
+
+fn em_push_field_str(fields: Vec<JsonTField>, key: Str, value: JsonT) -> Vec<JsonTField> {
+    fields.push(JsonTField { key: key, value: value });
+    return fields;
+}
+
+fn em_append_fields(fields: Vec<JsonTField>, more: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let i: i64 = 0;
+    while i < len(more) {
+        fields.push(JsonTField { key: more[i].key, value: json_t_clone(&more[i].value) });
+        i = i + 1;
+    }
+    return fields;
+}
+
+fn em_find_field_index(fields: &Vec<JsonTField>, key: Str) -> i64 {
+    let found: i64 = -1;
+    let i: i64 = 0;
+    while i < len(fields) && found < 0 {
+        if str_equal(fields[i].key, key) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn em_assoc_opt(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    let idx: i64 = em_find_field_index(fields, key);
+    if idx < 0 { return None; };
+    return Some(json_t_clone(&fields[idx].value));
+}
+
+fn em_remove_field_at(fields: Vec<JsonTField>, idx: i64) -> Vec<JsonTField> {
+    let i: i64 = idx;
+    while i + 1 < len(fields) {
+        fields[i] = fields[i + 1];
+        i = i + 1;
+    }
+    let dropped: JsonTField = fields.pop().unwrap();
+    return fields;
+}
+
+fn em_remove_assoc_first(fields: Vec<JsonTField>, key: Str) -> Vec<JsonTField> {
+    let idx: i64 = em_find_field_index(&fields, key);
+    if idx < 0 { return fields; };
+    return em_remove_field_at(fields, idx);
+}
+
+fn em_is_object(v: &JsonT) -> bool {
+    return match v {
+        JsonT::JObject(_) => { true },
+        _ => { false }
+    };
+}
+
+fn em_fields_of_json(v: &JsonT) -> Vec<JsonTField> {
+    return match v {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            json_t_clone_fields(&fs)
+        },
+        _ => { Vec::new() }
+    };
+}
+
+fn embedding_fields_of(v: &Option<JsonT>) -> Vec<JsonTField> {
+    return match v {
+        Some(j) => { em_fields_of_json(&j) },
+        None => { Vec::new() }
+    };
+}
+
+// ---------- merge_json_records ----------
+
+// The OCaml fold prepends each set key and reverses at the end,
+// which is exactly: setting an existing key moves it to the
+// end, setting a new key appends it. Object values merge
+// recursively; anything else replaces.
+fn em_merge_set(acc: Vec<JsonTField>, key: Str, value: JsonT) -> Vec<JsonTField> {
+    let idx: i64 = em_find_field_index(&acc, key);
+    if idx < 0 {
+        acc.push(JsonTField { key: key, value: value });
+        return acc;
+    };
+    let existing: JsonT = json_t_clone(&acc[idx].value);
+    let new_value: JsonT = value;
+    if em_is_object(&existing) && em_is_object(&value) {
+        new_value = em_merge_two_objects(&existing, &value);
+    };
+    acc = em_remove_field_at(acc, idx);
+    acc.push(JsonTField { key: key, value: new_value });
+    return acc;
+}
+
+// JsonT params arrive by reference and are cloned through
+// json_t_clone / em_clone_opt_json: by-value JsonT params
+// moved into Some(...) pushes and return slots inline full
+// deepcopies and trip the fn-size guard (G9/G21; measured
+// 6927). Clones of immutable JsonT are value-identical.
+fn em_merge_or_b(merged: Option<JsonT>, b: &JsonT) -> JsonT {
+    return match merged {
+        Some(x) => { x },
+        None => { json_t_clone(b) }
+    };
+}
+
+fn em_merge_two_objects(a: &JsonT, b: &JsonT) -> JsonT {
+    let ao: Option<JsonT> = Some(json_t_clone(a));
+    let bo: Option<JsonT> = Some(json_t_clone(b));
+    let merged: Option<JsonT> = em_merge_two_opt(&ao, &bo);
+    return em_merge_or_b(merged, b);
+}
+
+fn em_merge_item(acc: Vec<JsonTField>, item: &JsonT) -> Vec<JsonTField> {
+    return match item {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            let out: Vec<JsonTField> = acc;
+            let i: i64 = 0;
+            while i < len(fs) {
+                out = em_merge_set(out, fs[i].key, json_t_clone(&fs[i].value));
+                i = i + 1;
+            }
+            out
+        },
+        _ => { acc }
+    };
+}
+
+fn embedding_merge_json_records(items: &Vec<Option<JsonT>>) -> Option<JsonT> {
+    let defined: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        match items[i] {
+            Some(v) => { defined.push(json_t_clone(&v)); },
+            None => {}
+        }
+        i = i + 1;
+    }
+    if len(defined) == 0 { return None; };
+    let acc: Vec<JsonTField> = Vec::new();
+    let j: i64 = 0;
+    while j < len(defined) {
+        acc = em_merge_item(acc, &defined[j]);
+        j = j + 1;
+    }
+    if len(acc) == 0 { return None; };
+    return Some(JsonT::JObject(acc));
+}
+
+fn embedding_merge_native_options(items: Vec<Option<JsonT>>) -> Option<JsonT> {
+    return embedding_merge_json_records(&items);
+}
+
+fn em_items_push_opt(items: Vec<Option<JsonT>>, v: &Option<JsonT>) -> Vec<Option<JsonT>> {
+    items.push(em_clone_opt_json(v));
+    return items;
+}
+
+fn em_items_of_two(a: &Option<JsonT>, b: &Option<JsonT>) -> Vec<Option<JsonT>> {
+    let items: Vec<Option<JsonT>> = Vec::new();
+    let items2: Vec<Option<JsonT>> = em_items_push_opt(items, a);
+    return em_items_push_opt(items2, b);
+}
+
+fn em_merge_two_opt(a: &Option<JsonT>, b: &Option<JsonT>) -> Option<JsonT> {
+    let items: Vec<Option<JsonT>> = em_items_of_two(a, b);
+    return embedding_merge_json_records(&items);
+}
+
+fn em_merge_or_empty(merged: Option<JsonT>) -> JsonT {
+    return match merged {
+        Some(x) => { x },
+        None => { JsonT::JObject(Vec::new()) }
+    };
+}
+
+fn embedding_effective_http_body(req: &EmRequest) -> Option<JsonT> {
+    let defaults_opt: Option<JsonT> = em_clone_opt_json(&req.model.body_defaults);
+    let body_opt: Option<JsonT> = em_clone_opt_json(&req.http_body);
+    return em_merge_two_opt(&defaults_opt, &body_opt);
+}
+
+// ---------- media / config shaping ----------
+
+fn embedding_unsupported_media(req: &EmRequest, message: Str) -> EmError {
+    return embedding_make_error(em_s("Unsupported"), Some(em_s("embedding.media")), Some(req.model.provider), Some(req.model.api_name), message);
+}
+
+fn em_texts_of(values: &Vec<EmValue>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        match values[i] {
+            EmValue::Text(s) => { out.push(s); },
+            EmValue::Media(_) => {}
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn embedding_texts_only(req: &EmRequest, name: Str) -> Result<Vec<Str>, EmError> {
+    let texts: Vec<Str> = em_texts_of(&req.values);
+    if len(texts) != len(req.values) {
+        let message: Str = str_cat(name, em_s(" embeds text only; pass media values to a host with a multimodal embedding API"));
+        return Err(embedding_unsupported_media(req, message));
+    };
+    return Ok(texts);
+}
+
+fn em_gemini_part(inner_key: string, inner: JsonT) -> JsonT {
+    let part_fields: Vec<JsonTField> = Vec::new();
+    part_fields = em_push_field(part_fields, inner_key, inner);
+    let parts: Vec<JsonT> = Vec::new();
+    parts.push(JsonT::JObject(part_fields));
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = em_push_field(fields, "parts", JsonT::JArray(parts));
+    return JsonT::JObject(fields);
+}
+
+fn em_gemini_file_part(media_type: Str, uri: Str) -> JsonT {
+    let inner: Vec<JsonTField> = Vec::new();
+    inner = em_push_field(inner, "mimeType", embedding_str(media_type));
+    inner = em_push_field(inner, "fileUri", embedding_str(uri));
+    return em_gemini_part("fileData", JsonT::JObject(inner));
+}
+
+fn em_gemini_inline_part(media_type: Str, data: Str) -> JsonT {
+    let inner: Vec<JsonTField> = Vec::new();
+    inner = em_push_field(inner, "mimeType", embedding_str(media_type));
+    inner = em_push_field(inner, "data", embedding_str(data));
+    return em_gemini_part("inlineData", JsonT::JObject(inner));
+}
+
+fn em_gemini_media_content(name: Str, m: &EmMedia) -> Result<JsonT, EmError> {
+    let file_uri: Option<Str> = em_clone_opt_str(&m.file_uri);
+    return match file_uri {
+        Some(uri) => { Ok(em_gemini_file_part(m.media_type, uri)) },
+        None => {
+            let data: Option<Str> = em_clone_opt_str(&m.data);
+            return match data {
+                Some(d) => { Ok(em_gemini_inline_part(m.media_type, d)) },
+                None => {
+                    let message: Str = str_cat(name, em_s(" requires inline media (bytes or base64); "));
+                    message = str_cat(message, m.source_type);
+                    message = str_cat(message, em_s(" sources must be materialized first"));
+                    Err(embedding_make_error(em_s("InvalidRequest"), None, None, None, message))
+                }
+            };
+        }
+    };
+}
+
+fn embedding_gemini_content(name: Str, value: &EmValue) -> Result<JsonT, EmError> {
+    return match value {
+        EmValue::Text(s) => {
+            let part_fields: Vec<JsonTField> = Vec::new();
+            part_fields = em_push_field(part_fields, "text", embedding_str(s));
+            let parts: Vec<JsonT> = Vec::new();
+            parts.push(JsonT::JObject(part_fields));
+            let fields: Vec<JsonTField> = Vec::new();
+            fields = em_push_field(fields, "parts", JsonT::JArray(parts));
+            Ok(JsonT::JObject(fields))
+        },
+        EmValue::Media(m) => { em_gemini_media_content(name, &m) }
+    };
+}
+
+fn embedding_task_type_of(input_type: &Option<Str>) -> Option<Str> {
+    return match input_type {
+        Some(t) => {
+            if str_equal(t, em_s("query")) { return Some(em_s("RETRIEVAL_QUERY")); };
+            if str_equal(t, em_s("document")) { return Some(em_s("RETRIEVAL_DOCUMENT")); };
+            None
+        },
+        None => { None }
+    };
+}
+
+fn embedding_gemini_config(req: &EmRequest) -> Vec<JsonTField> {
+    let base: Vec<JsonTField> = Vec::new();
+    let task_type: Option<Str> = embedding_task_type_of(&req.input_type);
+    match task_type {
+        Some(t) => { base = em_push_field(base, "taskType", embedding_str(t)); },
+        None => {}
+    }
+    match req.dimensions {
+        Some(d) => { base = em_push_field(base, "outputDimensionality", embedding_int_num(d)); },
+        None => {}
+    }
+    let base_opt: Option<JsonT> = Some(JsonT::JObject(base));
+    let native_opt: Option<JsonT> = em_clone_opt_json(&req.native);
+    let merged: Option<JsonT> = em_merge_two_opt(&base_opt, &native_opt);
+    return embedding_fields_of(&merged);
+}
+
+struct EmContentsStep {
+    failed: bool,
+    error: EmError,
+    contents: Vec<JsonT>,
+}
+
+fn em_gemini_contents(name: Str, values: &Vec<EmValue>) -> EmContentsStep {
+    let contents: Vec<JsonT> = Vec::new();
+    let failed: bool = false;
+    let error: EmError = em_empty_error();
+    let i: i64 = 0;
+    while i < len(values) && !failed {
+        let step: Result<JsonT, EmError> = embedding_gemini_content(name, &values[i]);
+        match step {
+            Ok(content) => { contents.push(content); },
+            Err(e) => { error = e; failed = true; }
+        }
+        i = i + 1;
+    }
+    return EmContentsStep { failed: failed, error: error, contents: contents };
+}
+
+// ---------- request bodies ----------
+
+fn em_strs_to_json(strs: &Vec<Str>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(strs) {
+        out.push(embedding_str(strs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn em_openai_merged_fields(req: &EmRequest) -> Vec<JsonTField> {
+    let base_fields: Vec<JsonTField> = Vec::new();
+    base_fields = em_push_field(base_fields, "encoding_format", embedding_str(em_s("float")));
+    let native_fields: Vec<JsonTField> = embedding_fields_of(&req.native);
+    base_fields = em_append_fields(base_fields, &native_fields);
+    let base_opt: Option<JsonT> = Some(JsonT::JObject(base_fields));
+    let body_opt: Option<JsonT> = embedding_effective_http_body(req);
+    let merged: Option<JsonT> = em_merge_two_opt(&base_opt, &body_opt);
+    let fields: Vec<JsonTField> = embedding_fields_of(&merged);
+    fields = em_remove_assoc_first(fields, em_s("input"));
+    fields = em_remove_assoc_first(fields, em_s("model"));
+    return fields;
+}
+
+fn embedding_openai_body(req: &EmRequest) -> Result<JsonT, EmError> {
+    let texts_r: Result<Vec<Str>, EmError> = embedding_texts_only(req, em_s("OpenAI Embeddings"));
+    return match texts_r {
+        Err(e) => { Err(e) },
+        Ok(input) => {
+            let fields: Vec<JsonTField> = em_openai_merged_fields(req);
+            fields = em_push_field(fields, "model", embedding_str(req.model.model_id));
+            fields = em_push_field(fields, "input", JsonT::JArray(em_strs_to_json(&input)));
+            match req.dimensions {
+                Some(d) => { fields = em_push_field(fields, "dimensions", embedding_int_num(d)); },
+                None => {}
+            }
+            Ok(JsonT::JObject(fields))
+        }
+    };
+}
+
+fn em_google_request(req: &EmRequest, content: JsonT, config_fields: &Vec<JsonTField>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = em_push_field(fields, "model", embedding_str(str_cat(em_s("models/"), req.model.model_id)));
+    fields = em_push_field(fields, "content", content);
+    fields = em_append_fields(fields, config_fields);
+    return JsonT::JObject(fields);
+}
+
+fn embedding_google_body(req: &EmRequest) -> Result<JsonT, EmError> {
+    let step: EmContentsStep = em_gemini_contents(em_s("Google embedContent"), &req.values);
+    if step.failed { return Err(step.error); };
+    let config_fields: Vec<JsonTField> = embedding_gemini_config(req);
+    let requests: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(step.contents) {
+        requests.push(em_google_request(req, json_t_clone(&step.contents[i]), &config_fields));
+        i = i + 1;
+    }
+    let base: Vec<JsonTField> = Vec::new();
+    base = em_push_field(base, "requests", JsonT::JArray(requests));
+    let base_opt: Option<JsonT> = Some(JsonT::JObject(base));
+    let body_opt: Option<JsonT> = embedding_effective_http_body(req);
+    let merged: Option<JsonT> = em_merge_two_opt(&base_opt, &body_opt);
+    return Ok(em_merge_or_empty(merged));
+}
+
+fn em_first_content(contents: &Vec<JsonT>) -> JsonT {
+    if len(contents) > 0 { return json_t_clone(&contents[0]); };
+    return JsonT::JObject(Vec::new());
+}
+
+fn embedding_vertex_embed_content_body(req: &EmRequest) -> Result<JsonT, EmError> {
+    let step: EmContentsStep = em_gemini_contents(em_s("Google Vertex embedContent"), &req.values);
+    if step.failed { return Err(step.error); };
+    let config_fields: Vec<JsonTField> = embedding_gemini_config(req);
+    let content: JsonT = em_first_content(&step.contents);
+    let base: Vec<JsonTField> = Vec::new();
+    base = em_push_field(base, "content", content);
+    if len(config_fields) > 0 {
+        base = em_push_field(base, "embedContentConfig", JsonT::JObject(json_t_clone_fields(&config_fields)));
+    };
+    let base_opt: Option<JsonT> = Some(JsonT::JObject(base));
+    let body_opt: Option<JsonT> = embedding_effective_http_body(req);
+    let merged: Option<JsonT> = em_merge_two_opt(&base_opt, &body_opt);
+    return Ok(em_merge_or_empty(merged));
+}
+
+fn em_predict_instance_fields(req: &EmRequest, native_fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let instance: Vec<JsonTField> = Vec::new();
+    let task_type: Option<JsonT> = em_assoc_opt(native_fields, em_s("taskType"));
+    match task_type {
+        Some(t) => { instance = em_push_field(instance, "task_type", t); },
+        None => {
+            let mapped: Option<Str> = embedding_task_type_of(&req.input_type);
+            match mapped {
+                Some(t) => { instance = em_push_field(instance, "task_type", embedding_str(t)); },
+                None => {}
+            }
+        }
+    }
+    let title: Option<JsonT> = em_assoc_opt(native_fields, em_s("title"));
+    match title {
+        Some(t) => { instance = em_push_field(instance, "title", t); },
+        None => {}
+    }
+    return instance;
+}
+
+fn em_predict_parameters(native_fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(native_fields) {
+        if !str_equal(native_fields[i].key, em_s("taskType")) && !str_equal(native_fields[i].key, em_s("title")) {
+            out.push(JsonTField { key: native_fields[i].key, value: json_t_clone(&native_fields[i].value) });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn em_predict_merged_params(req: &EmRequest, parameters: Vec<JsonTField>) -> Vec<JsonTField> {
+    let dims_fields: Vec<JsonTField> = Vec::new();
+    match req.dimensions {
+        Some(d) => { dims_fields = em_push_field(dims_fields, "outputDimensionality", embedding_int_num(d)); },
+        None => {}
+    }
+    let dims_opt: Option<JsonT> = Some(JsonT::JObject(dims_fields));
+    let params_opt: Option<JsonT> = Some(JsonT::JObject(parameters));
+    let merged: Option<JsonT> = em_merge_two_opt(&dims_opt, &params_opt);
+    return embedding_fields_of(&merged);
+}
+
+fn em_predict_instances(texts: &Vec<Str>, instance: &Vec<JsonTField>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(texts) {
+        let fields: Vec<JsonTField> = Vec::new();
+        fields = em_push_field(fields, "content", embedding_str(texts[i]));
+        fields = em_append_fields(fields, instance);
+        out.push(JsonT::JObject(fields));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn embedding_vertex_predict_body(req: &EmRequest) -> Result<JsonT, EmError> {
+    let texts: Vec<Str> = em_texts_of(&req.values);
+    if len(texts) != len(req.values) {
+        let message: Str = str_cat(req.model.model_id, em_s(" on Vertex :predict embeds text only; use gemini-embedding-2 for media values"));
+        return Err(embedding_unsupported_media(req, message));
+    };
+    let native_fields: Vec<JsonTField> = embedding_fields_of(&req.native);
+    let instance: Vec<JsonTField> = em_predict_instance_fields(req, &native_fields);
+    let parameters: Vec<JsonTField> = em_predict_parameters(&native_fields);
+    let merged_params: Vec<JsonTField> = em_predict_merged_params(req, parameters);
+    let base: Vec<JsonTField> = Vec::new();
+    base = em_push_field(base, "instances", JsonT::JArray(em_predict_instances(&texts, &instance)));
+    if len(merged_params) > 0 {
+        base = em_push_field(base, "parameters", JsonT::JObject(merged_params));
+    };
+    let base_opt: Option<JsonT> = Some(JsonT::JObject(base));
+    let body_opt: Option<JsonT> = embedding_effective_http_body(req);
+    let merged: Option<JsonT> = em_merge_two_opt(&base_opt, &body_opt);
+    return Ok(em_merge_or_empty(merged));
+}
+
+fn embedding_body_of(req: &EmRequest) -> Result<JsonT, EmError> {
+    if str_equal(req.model.api_name, em_s("openai-embeddings")) { return embedding_openai_body(req); };
+    if str_equal(req.model.api_name, em_s("google-embed-content")) { return embedding_google_body(req); };
+    if str_equal(req.model.api_name, em_s("google-vertex-embed-content")) { return embedding_vertex_embed_content_body(req); };
+    if str_equal(req.model.api_name, em_s("google-vertex-predict-embeddings")) { return embedding_vertex_predict_body(req); };
+    let message: Str = str_cat(em_s("unknown embedding api "), req.model.api_name);
+    return Err(embedding_make_error(em_s("Unsupported"), None, None, None, message));
+}
+
+// ---------- float_of_string (Json.as_float) ----------
+//
+// Base-2^32 little-endian bignum limbs in Vec<u64>; zero is the
+// empty vec. Conversion is correctly rounded (round-to-nearest,
+// ties to even) for decimal and hex inputs of any length.
+
+fn em_big_normalize(a: Vec<u64>) -> Vec<u64> {
+    while len(a) > 0 && a[len(a) - 1] == 0 {
+        let dropped: u64 = a.pop().unwrap();
+    }
+    return a;
+}
+
+fn em_big_bitlen(a: &Vec<u64>) -> i64 {
+    if len(a) == 0 { return 0; };
+    let top: u64 = a[len(a) - 1];
+    let bits: i64 = 0;
+    let t: u64 = top;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> (1 as u64);
+    }
+    return (len(a) - 1) * 32 + bits;
+}
+
+fn em_big_bit(a: &Vec<u64>, i: i64) -> i64 {
+    if i < 0 { return 0; };
+    let limb: i64 = i / 32;
+    if limb >= len(a) { return 0; };
+    let off: u64 = (i % 32) as u64;
+    return ((a[limb] >> off) & 1) as i64;
+}
+
+fn em_big_any_below(a: &Vec<u64>, n: i64) -> bool {
+    if n <= 0 { return false; };
+    let full_limbs: i64 = n / 32;
+    let i: i64 = 0;
+    while i < full_limbs && i < len(a) {
+        if a[i] != 0 { return true; };
+        i = i + 1;
+    }
+    let rem: i64 = n % 32;
+    if rem > 0 && full_limbs < len(a) {
+        let mask: u64 = (1 << (rem as u64)) - 1;
+        if (a[full_limbs] & mask) != 0 { return true; };
+    };
+    return false;
+}
+
+fn em_big_shr(a: &Vec<u64>, drop: i64) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    if drop < 0 { return em_big_shl(a, 0 - drop); };
+    let limb_shift: i64 = drop / 32;
+    let bit_shift: u64 = (drop % 32) as u64;
+    let i: i64 = limb_shift;
+    while i < len(a) {
+        let lo: u64 = a[i] >> bit_shift;
+        let hi: u64 = 0;
+        if bit_shift > 0 && i + 1 < len(a) {
+            hi = (a[i + 1] << ((32 as u64) - bit_shift)) & 4294967295;
+        };
+        out.push(lo | hi);
+        i = i + 1;
+    }
+    return em_big_normalize(out);
+}
+
+fn em_big_shl(a: &Vec<u64>, t: i64) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    if len(a) == 0 || t < 0 { return out; };
+    let limb_shift: i64 = t / 32;
+    let bit_shift: u64 = (t % 32) as u64;
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u64 = 0;
+    let j: i64 = 0;
+    while j < len(a) {
+        let cur: u64 = ((a[j] << bit_shift) & 4294967295) | carry;
+        out.push(cur);
+        if bit_shift > 0 {
+            carry = a[j] >> ((32 as u64) - bit_shift);
+        } else {
+            carry = 0;
+        };
+        j = j + 1;
+    }
+    if carry > 0 { out.push(carry); };
+    return em_big_normalize(out);
+}
+
+fn em_big_mul_small(a: Vec<u64>, m: u64) -> Vec<u64> {
+    if m == 0 { return Vec::new(); };
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let cur: u64 = a[i] * m + carry;
+        a[i] = cur & 4294967295;
+        carry = cur >> (32 as u64);
+        i = i + 1;
+    }
+    while carry > 0 {
+        a.push(carry & 4294967295);
+        carry = carry >> (32 as u64);
+    }
+    return a;
+}
+
+fn em_big_add_small(a: Vec<u64>, d: u64) -> Vec<u64> {
+    let carry: u64 = d;
+    let i: i64 = 0;
+    while carry > 0 {
+        if i >= len(a) { a.push(0); };
+        let cur: u64 = a[i] + carry;
+        a[i] = cur & 4294967295;
+        carry = cur >> (32 as u64);
+        i = i + 1;
+    }
+    return a;
+}
+
+fn em_big_cmp(a: &Vec<u64>, b: &Vec<u64>) -> i64 {
+    let la: i64 = em_big_bitlen(a);
+    let lb: i64 = em_big_bitlen(b);
+    if la != lb {
+        if la > lb { return 1; };
+        return -1;
+    };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u64 = 0;
+        if i < len(a) { av = a[i]; };
+        let bv: u64 = 0;
+        if i < len(b) { bv = b[i]; };
+        if av != bv {
+            if av > bv { return 1; };
+            return -1;
+        };
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn em_big_sub(a: &Vec<u64>, b: &Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let borrow: u64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: u64 = 0;
+        if i < len(b) { bv = b[i]; };
+        let cur: u64 = a[i] - bv - borrow;
+        if a[i] >= bv + borrow {
+            borrow = 0;
+        } else {
+            borrow = 1;
+        };
+        out.push(cur & 4294967295);
+        i = i + 1;
+    }
+    return em_big_normalize(out);
+}
+
+struct EmDivMod {
+    q: Vec<u64>,
+    r: Vec<u64>,
+}
+
+fn em_big_clone(a: &Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(a) {
+        out.push(a[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn em_big_divmod(num: &Vec<u64>, den: &Vec<u64>) -> EmDivMod {
+    let shift: i64 = em_big_bitlen(num) - em_big_bitlen(den);
+    if shift < 0 {
+        return EmDivMod { q: Vec::new(), r: em_big_clone(num) };
+    };
+    let rem: Vec<u64> = em_big_clone(num);
+    let q: Vec<u64> = Vec::new();
+    let i: i64 = shift;
+    while i >= 0 {
+        let cand: Vec<u64> = em_big_shl(den, i);
+        if em_big_cmp(&rem, &cand) >= 0 {
+            rem = em_big_sub(&rem, &cand);
+            let limb: i64 = i / 32;
+            while len(q) <= limb { q.push(0); };
+            q[limb] = q[limb] | (1 << ((i % 32) as u64));
+        };
+        i = i - 1;
+    }
+    return EmDivMod { q: em_big_normalize(q), r: rem };
+}
+
+fn em_big_low_u64(a: &Vec<u64>) -> u64 {
+    let lo: u64 = 0;
+    let hi: u64 = 0;
+    if len(a) > 0 { lo = a[0]; };
+    if len(a) > 1 { hi = a[1]; };
+    return lo | (hi << (32 as u64));
+}
+
+// value = a * 2^shift, plus a positive delta smaller than
+// 2^shift when sticky_extra (only used with bitlen >= 59, so
+// drop >= 6 and the sticky treatment is exact).
+fn em_round_big(sign: bool, a: &Vec<u64>, shift: i64, sticky_extra: bool) -> u64 {
+    let sign_bit: u64 = 0;
+    if sign { sign_bit = 1 << (63 as u64); };
+    let l: i64 = em_big_bitlen(a);
+    if l == 0 { return sign_bit; };
+    let unbiased: i64 = (l - 1) + shift;
+    let drop: i64 = l - 53;
+    if unbiased < -1022 { drop = drop + (-1022 - unbiased); };
+    let kept: u64 = 0;
+    let round_bit: bool = false;
+    let sticky: bool = sticky_extra;
+    if drop <= 0 {
+        kept = em_big_low_u64(a) << ((0 - drop) as u64);
+    } else {
+        let shifted: Vec<u64> = em_big_shr(a, drop);
+        kept = em_big_low_u64(&shifted);
+        round_bit = em_big_bit(a, drop - 1) == 1;
+        if em_big_any_below(a, drop - 1) { sticky = true; };
+    };
+    if round_bit && (sticky || (kept & 1) == 1) {
+        kept = kept + 1;
+    };
+    if unbiased >= -1022 {
+        if kept >= (1 << (53 as u64)) {
+            kept = kept >> (1 as u64);
+            unbiased = unbiased + 1;
+        };
+        let biased: i64 = unbiased + 1023;
+        if biased >= 2047 { return sign_bit | (2047 << (52 as u64)); };
+        return sign_bit | ((biased as u64) << (52 as u64)) | (kept & 4503599627370495);
+    };
+    if kept >= (1 << (52 as u64)) { return sign_bit | (1 << (52 as u64)); };
+    return sign_bit | kept;
+}
+
+fn em_big_from_digits(digits: &Vec<u8>) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(digits) {
+        out = em_big_mul_small(out, 10);
+        out = em_big_add_small(out, digits[i] as u64);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn em_big_pow10(k: i64) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    out.push(1);
+    let rem: i64 = k;
+    while rem >= 9 {
+        out = em_big_mul_small(out, 1000000000);
+        rem = rem - 9;
+    }
+    while rem > 0 {
+        out = em_big_mul_small(out, 10);
+        rem = rem - 1;
+    }
+    return out;
+}
+
+fn em_decimal_bits(sign: bool, digits: &Vec<u8>, exp10: i64) -> u64 {
+    let sign_bit: u64 = 0;
+    if sign { sign_bit = 1 << (63 as u64); };
+    let first: i64 = 0;
+    while first < len(digits) && digits[first] == 0 {
+        first = first + 1;
+    }
+    if first >= len(digits) { return sign_bit; };
+    let sig: Vec<u8> = Vec::new();
+    let i: i64 = first;
+    while i < len(digits) {
+        sig.push(digits[i]);
+        i = i + 1;
+    }
+    let m: Vec<u64> = em_big_from_digits(&sig);
+    if exp10 >= 0 {
+        if exp10 >= 309 { return sign_bit | (2047 << (52 as u64)); };
+        let b: Vec<u64> = em_big_mul_small(m, 1);
+        let rem: i64 = exp10;
+        while rem >= 9 {
+            b = em_big_mul_small(b, 1000000000);
+            rem = rem - 9;
+        }
+        while rem > 0 {
+            b = em_big_mul_small(b, 10);
+            rem = rem - 1;
+        }
+        return em_round_big(sign, &b, 0, false);
+    };
+    let k: i64 = 0 - exp10;
+    if k - len(sig) > 340 { return sign_bit; };
+    let den: Vec<u64> = em_big_pow10(k);
+    let t: i64 = em_big_bitlen(&den) - em_big_bitlen(&m) + 60;
+    if t < 0 { t = 0; };
+    let num: Vec<u64> = em_big_shl(&m, t);
+    let dm: EmDivMod = em_big_divmod(&num, &den);
+    let sticky: bool = len(dm.r) > 0;
+    return em_round_big(sign, &dm.q, 0 - t, sticky);
+}
+
+fn em_hex_bits(sign: bool, digits: &Vec<u8>, binexp: i64) -> u64 {
+    let sign_bit: u64 = 0;
+    if sign { sign_bit = 1 << (63 as u64); };
+    let b: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(digits) {
+        b = em_big_shl(&b, 4);
+        b = em_big_add_small(b, digits[i] as u64);
+        i = i + 1;
+    }
+    if len(b) == 0 { return sign_bit; };
+    return em_round_big(sign, &b, binexp, false);
+}
+
+struct EmScan {
+    next: i64,
+    count: i64,
+}
+
+fn em_digit_value(b: i64, hex: bool) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if hex && b >= 97 && b <= 102 { return b - 87; };
+    if hex && b >= 65 && b <= 70 { return b - 55; };
+    return -1;
+}
+
+// Scan a digit sequence; an underscore is consumed only between
+// two digits (OCaml float_of_string underscore rule).
+fn em_scan_digits(raw: Str, from: i64, hex: bool, out: &Vec<u8>) -> EmScan {
+    let i: i64 = from;
+    let count: i64 = 0;
+    let last_digit: bool = false;
+    let done: bool = false;
+    let n: i64 = raw.len as i64;
+    while i < n && !done {
+        let b: i64 = em_byte(raw, i);
+        let dv: i64 = em_digit_value(b, hex);
+        if dv >= 0 {
+            out.push(dv as u8);
+            count = count + 1;
+            last_digit = true;
+            i = i + 1;
+        } else if b == 95 {
+            i = i + 1;
+        } else {
+            done = true;
+        };
+    }
+    return EmScan { next: i, count: count };
+}
+
+fn em_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+fn em_match_ci(raw: Str, from: i64, word: string) -> bool {
+    let w: Str = str_from_string(word);
+    let n: i64 = raw.len as i64;
+    if from + (w.len as i64) > n { return false; };
+    let i: i64 = 0;
+    while i < w.len as i64 {
+        if em_lower_byte(em_byte(raw, from + i)) != em_byte(w, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+struct EmExpScan {
+    next: i64,
+    exp: i64,
+    ok: bool,
+}
+
+fn em_scan_exp_digits(raw: Str, from: i64) -> EmExpScan {
+    let digits: Vec<u8> = Vec::new();
+    let scan: EmScan = em_scan_digits(raw, from, false, &digits);
+    if scan.count == 0 { return EmExpScan { next: from, exp: 0, ok: false }; };
+    let value: i64 = 0;
+    let i: i64 = 0;
+    while i < len(digits) {
+        if value < 1000000 {
+            value = value * 10 + (digits[i] as i64);
+            if value > 1000000 { value = 1000000; };
+        };
+        i = i + 1;
+    }
+    return EmExpScan { next: scan.next, exp: value, ok: true };
+}
+
+fn em_nan_payload_bits(sign: bool, raw: Str, from: i64) -> u64 {
+    let sign_bit: u64 = 0;
+    if sign { sign_bit = 1 << (63 as u64); };
+    let payload: u64 = 0;
+    let all_digits: bool = true;
+    let i: i64 = from;
+    let n: i64 = (raw.len as i64) - 1;
+    while i < n {
+        let b: i64 = em_byte(raw, i);
+        if b >= 48 && b <= 57 {
+            if payload < 2251799813685248 {
+                payload = payload * 10 + ((b - 48) as u64);
+            };
+        } else {
+            all_digits = false;
+        };
+        i = i + 1;
+    }
+    if all_digits && from < n {
+        return sign_bit | (2047 << (52 as u64)) | (1 << (51 as u64)) | (payload & 2251799813685247);
+    };
+    return sign_bit | (2047 << (52 as u64)) | (1 << (51 as u64));
+}
+
+struct EmSpecialScan {
+    matched: bool,
+    bits: u64,
+}
+
+fn em_scan_special(raw: Str, from: i64, sign: bool) -> EmSpecialScan {
+    let sign_bit: u64 = 0;
+    if sign { sign_bit = 1 << (63 as u64); };
+    let n: i64 = raw.len as i64;
+    if em_match_ci(raw, from, "infinity") {
+        if from + 8 == n { return EmSpecialScan { matched: true, bits: sign_bit | (2047 << (52 as u64)) }; };
+        return EmSpecialScan { matched: false, bits: 0 };
+    };
+    if em_match_ci(raw, from, "inf") {
+        if from + 3 == n { return EmSpecialScan { matched: true, bits: sign_bit | (2047 << (52 as u64)) }; };
+        return EmSpecialScan { matched: false, bits: 0 };
+    };
+    if em_match_ci(raw, from, "nan") {
+        let after: i64 = from + 3;
+        if after == n { return EmSpecialScan { matched: true, bits: sign_bit | (2047 << (52 as u64)) | (1 << (51 as u64)) }; };
+        if em_byte(raw, after) == 40 && em_byte(raw, n - 1) == 41 {
+            let inner_ok: bool = true;
+            let i: i64 = after + 1;
+            while i < n - 1 {
+                let b: i64 = em_byte(raw, i);
+                let okc: bool = (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95;
+                if !okc { inner_ok = false; };
+                i = i + 1;
+            }
+            if inner_ok {
+                return EmSpecialScan { matched: true, bits: em_nan_payload_bits(sign, raw, after + 1) };
+            };
+        };
+        return EmSpecialScan { matched: false, bits: 0 };
+    };
+    return EmSpecialScan { matched: false, bits: 0 };
+}
+
+struct EmFloatParse {
+    ok: bool,
+    bits: u64,
+}
+
+fn em_parse_hex(raw: Str, from: i64, sign: bool) -> EmFloatParse {
+    let n: i64 = raw.len as i64;
+    let digits: Vec<u8> = Vec::new();
+    let int_scan: EmScan = em_scan_digits(raw, from, true, &digits);
+    let i: i64 = int_scan.next;
+    let frac_count: i64 = 0;
+    if i < n && em_byte(raw, i) == 46 {
+        let frac_scan: EmScan = em_scan_digits(raw, i + 1, true, &digits);
+        frac_count = frac_scan.count;
+        i = frac_scan.next;
+    };
+    if int_scan.count + frac_count == 0 { return EmFloatParse { ok: false, bits: 0 }; };
+    let p_exp: i64 = 0;
+    if i < n && (em_byte(raw, i) == 112 || em_byte(raw, i) == 80) {
+        let j: i64 = i + 1;
+        let exp_neg: bool = false;
+        if j < n && (em_byte(raw, j) == 43 || em_byte(raw, j) == 45) {
+            exp_neg = em_byte(raw, j) == 45;
+            j = j + 1;
+        };
+        let es: EmExpScan = em_scan_exp_digits(raw, j);
+        if !es.ok { return EmFloatParse { ok: false, bits: 0 }; };
+        p_exp = es.exp;
+        if exp_neg { p_exp = 0 - p_exp; };
+        i = es.next;
+    };
+    if i != n { return EmFloatParse { ok: false, bits: 0 }; };
+    return EmFloatParse { ok: true, bits: em_hex_bits(sign, &digits, p_exp - 4 * frac_count) };
+}
+
+fn em_parse_decimal(raw: Str, from: i64, sign: bool) -> EmFloatParse {
+    let n: i64 = raw.len as i64;
+    let digits: Vec<u8> = Vec::new();
+    let int_scan: EmScan = em_scan_digits(raw, from, false, &digits);
+    let i: i64 = int_scan.next;
+    let frac_count: i64 = 0;
+    if i < n && em_byte(raw, i) == 46 {
+        let frac_scan: EmScan = em_scan_digits(raw, i + 1, false, &digits);
+        frac_count = frac_scan.count;
+        i = frac_scan.next;
+    };
+    if int_scan.count + frac_count == 0 { return EmFloatParse { ok: false, bits: 0 }; };
+    let exp10: i64 = 0 - frac_count;
+    if i < n && (em_byte(raw, i) == 101 || em_byte(raw, i) == 69) {
+        let j: i64 = i + 1;
+        let exp_neg: bool = false;
+        if j < n && (em_byte(raw, j) == 43 || em_byte(raw, j) == 45) {
+            exp_neg = em_byte(raw, j) == 45;
+            j = j + 1;
+        };
+        let es: EmExpScan = em_scan_exp_digits(raw, j);
+        if !es.ok { return EmFloatParse { ok: false, bits: 0 }; };
+        if exp_neg { exp10 = exp10 - es.exp; } else { exp10 = exp10 + es.exp; };
+        i = es.next;
+    };
+    if i != n { return EmFloatParse { ok: false, bits: 0 }; };
+    return EmFloatParse { ok: true, bits: em_decimal_bits(sign, &digits, exp10) };
+}
+
+fn em_float_of_string_bits(raw: Str) -> Option<u64> {
+    let n: i64 = raw.len as i64;
+    let i: i64 = 0;
+    while i < n && (em_byte(raw, i) == 32 || (em_byte(raw, i) >= 9 && em_byte(raw, i) <= 13)) {
+        i = i + 1;
+    }
+    let sign: bool = false;
+    if i < n && (em_byte(raw, i) == 43 || em_byte(raw, i) == 45) {
+        sign = em_byte(raw, i) == 45;
+        i = i + 1;
+    };
+    let special: EmSpecialScan = em_scan_special(raw, i, sign);
+    if special.matched { return Some(special.bits); };
+    let parsed: EmFloatParse = EmFloatParse { ok: false, bits: 0 };
+    if i + 1 < n && em_byte(raw, i) == 48 && (em_byte(raw, i + 1) == 120 || em_byte(raw, i + 1) == 88) {
+        parsed = em_parse_hex(raw, i + 2, sign);
+    } else {
+        parsed = em_parse_decimal(raw, i, sign);
+    };
+    if parsed.ok { return Some(parsed.bits); };
+    return None;
+}
+
+fn em_as_float_bits(value: &JsonT) -> Option<u64> {
+    return match value {
+        JsonT::JNumber(raw) => { em_float_of_string_bits(raw) },
+        _ => { None }
+    };
+}
+
+fn em_as_int(value: &JsonT) -> Option<i64> {
+    let bits: Option<u64> = em_as_float_bits(value);
+    return match bits {
+        Some(b) => {
+            let f: f64 = f64_from_bits(b);
+            let bound: f64 = 9007199254740992.0;
+            if f < bound && f > (0.0 - bound) {
+                let i: i64 = f as i64;
+                if (i as f64) == f { Some(i) } else { None }
+            } else {
+                None
+            }
+        },
+        None => { None }
+    };
+}
+
+// ---------- response decoding primitives ----------
+
+fn embedding_numbers_of(value: &JsonT) -> Vec<u64> {
+    let out: Vec<u64> = Vec::new();
+    match value {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                match em_as_float_bits(&items[i]) {
+                    Some(b) => { out.push(b); },
+                    None => {}
+                }
+                i = i + 1;
+            }
+        },
+        _ => {}
+    }
+    return out;
+}
+
+fn em_b64_value(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b - 65; };
+    if b >= 97 && b <= 122 { return b - 71; };
+    if b >= 48 && b <= 57 { return b + 4; };
+    if b == 43 { return 62; };
+    if b == 47 { return 63; };
+    return -1;
+}
+
+fn em_b64_clean(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b != 32 && b != 10 && b != 13 && b != 9 {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+struct EmB64Step {
+    ok: bool,
+    out: Vec<u8>,
+}
+
+fn em_b64_quad(clean: Str, at: i64, out: Vec<u8>) -> EmB64Step {
+    let pad: i64 = 0;
+    if em_byte(clean, at + 3) == 61 {
+        if em_byte(clean, at + 2) == 61 { pad = 2; } else { pad = 1; };
+    };
+    let vals: Vec<i64> = Vec::new();
+    let k: i64 = 0;
+    let bad: bool = false;
+    while k < 4 {
+        let b: i64 = em_byte(clean, at + k);
+        if b == 61 {
+            vals.push(0);
+        } else {
+            let v: i64 = em_b64_value(b);
+            if v < 0 { bad = true; };
+            vals.push(v);
+        };
+        k = k + 1;
+    }
+    if bad { return EmB64Step { ok: false, out: out }; };
+    let a: i64 = vals[0];
+    let b: i64 = vals[1];
+    let c: i64 = vals[2];
+    let d: i64 = vals[3];
+    out.push(((a << 2) | (b >> 4)) as u8);
+    if pad < 2 { out.push((((b & 15) << 4) | (c >> 2)) as u8); };
+    if pad < 1 { out.push((((c & 3) << 6) | d) as u8); };
+    return EmB64Step { ok: true, out: out };
+}
+
+fn embedding_base64_decode(s: Str) -> Option<Str> {
+    let clean: Str = em_b64_clean(s);
+    let n: i64 = clean.len as i64;
+    if n % 4 != 0 { return None; };
+    let out: Vec<u8> = Vec::new();
+    let ok: bool = true;
+    let i: i64 = 0;
+    while ok && i < n {
+        let step: EmB64Step = em_b64_quad(clean, i, out);
+        out = step.out;
+        ok = step.ok;
+        i = i + 4;
+    }
+    if ok { return Some(str_from_vec(out)); };
+    return None;
+}
+
+fn em_f32_bits_to_f64_bits(b32: u64) -> u64 {
+    let masked: u64 = b32 & 4294967295;
+    let sign_bit: u64 = ((masked >> (31 as u64)) & 1) << (63 as u64);
+    let exp: u64 = (masked >> (23 as u64)) & 255;
+    let frac: u64 = masked & 8388607;
+    if exp == 255 {
+        if frac == 0 { return sign_bit | (2047 << (52 as u64)); };
+        return sign_bit | (2047 << (52 as u64)) | (frac << (29 as u64)) | (1 << (51 as u64));
+    };
+    if exp == 0 {
+        if frac == 0 { return sign_bit; };
+        let m: u64 = frac;
+        let e: i64 = -126;
+        while m < 8388608 {
+            m = m << (1 as u64);
+            e = e - 1;
+        }
+        let biased: u64 = (e + 1023) as u64;
+        return sign_bit | (biased << (52 as u64)) | ((m & 8388607) << (29 as u64));
+    };
+    let biased: u64 = exp - 127 + 1023;
+    return sign_bit | (biased << (52 as u64)) | (frac << (29 as u64));
+}
+
+fn embedding_float32_le(bytes: Str, offset: i64) -> u64 {
+    let b0: u64 = em_byte(bytes, offset) as u64;
+    let b1: u64 = em_byte(bytes, offset + 1) as u64;
+    let b2: u64 = em_byte(bytes, offset + 2) as u64;
+    let b3: u64 = em_byte(bytes, offset + 3) as u64;
+    let bits32: u64 = (b0 | (b1 << (8 as u64)) | (b2 << (16 as u64)) | (b3 << (24 as u64))) & 4294967295;
+    return em_f32_bits_to_f64_bits(bits32);
+}
+
+// ---------- response decoding ----------
+
+fn embedding_invalid_output(req: &EmRequest, message: Str) -> EmError {
+    return embedding_make_error(em_s("InvalidOutput"), None, None, Some(req.model.api_name), message);
+}
+
+fn embedding_native_obj(req: &EmRequest, fields: Vec<JsonTField>) -> Option<JsonT> {
+    let outer: Vec<JsonTField> = Vec::new();
+    outer = em_push_field_str(outer, req.model.metadata_key, JsonT::JObject(fields));
+    return Some(JsonT::JObject(outer));
+}
+
+fn em_find_array(value: &JsonT, key: string) -> Vec<JsonT> {
+    let found: Option<JsonT> = json_find(str_from_string(key), value);
+    return match found {
+        Some(j) => {
+            return match j {
+                JsonT::JArray(items) => { items },
+                _ => { Vec::new() }
+            };
+        },
+        None => { Vec::new() }
+    };
+}
+
+fn em_opt_find_float(container: &Option<JsonT>, key: string) -> Option<u64> {
+    return match container {
+        Some(u) => {
+            let found: Option<JsonT> = json_find(str_from_string(key), &u);
+            return match found {
+                Some(v) => { em_as_float_bits(&v) },
+                None => { None }
+            };
+        },
+        None => { None }
+    };
+}
+
+struct EmIndexed {
+    index: i64,
+    embedding: Option<JsonT>,
+}
+
+fn em_openai_indexed(data: &Vec<JsonT>) -> Vec<EmIndexed> {
+    let out: Vec<EmIndexed> = Vec::new();
+    let position: i64 = 0;
+    while position < len(data) {
+        let index: i64 = position;
+        let found: Option<JsonT> = json_find(em_s("index"), &data[position]);
+        match found {
+            Some(v) => {
+                match em_as_int(&v) {
+                    Some(n) => { index = n; },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        out.push(EmIndexed { index: index, embedding: json_find(em_s("embedding"), &data[position]) });
+        position = position + 1;
+    }
+    return out;
+}
+
+fn em_sort_indexed(indexed: Vec<EmIndexed>) -> Vec<EmIndexed> {
+    let i: i64 = 1;
+    while i < len(indexed) {
+        let j: i64 = i;
+        while j > 0 && indexed[j - 1].index > indexed[j].index {
+            let tmp: EmIndexed = indexed[j];
+            indexed[j] = indexed[j - 1];
+            indexed[j - 1] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    return indexed;
+}
+
+fn em_decode_b64_embedding(req: &EmRequest, encoded: Str) -> Result<Vec<u64>, EmError> {
+    let decoded: Option<Str> = embedding_base64_decode(encoded);
+    return match decoded {
+        None => {
+            Err(embedding_invalid_output(req, em_s("OpenAI Embeddings returned an invalid base64 embedding")))
+        },
+        Some(bytes) => {
+            let len_bytes: i64 = bytes.len as i64;
+            if len_bytes % 4 != 0 {
+                let message: Str = str_cat(em_s("OpenAI Embeddings returned an invalid base64 embedding: byte length "), em_i64_to_str(len_bytes));
+                message = str_cat(message, em_s(" is not a multiple of 4"));
+                return Err(embedding_invalid_output(req, message));
+            };
+            let out: Vec<u64> = Vec::new();
+            let i: i64 = 0;
+            while i < len_bytes / 4 {
+                out.push(embedding_float32_le(bytes, i * 4));
+                i = i + 1;
+            }
+            Ok(out)
+        }
+    };
+}
+
+fn em_decode_one_openai(req: &EmRequest, item: &EmIndexed) -> Result<Vec<u64>, EmError> {
+    let embedding: Option<JsonT> = em_clone_opt_json(&item.embedding);
+    return match embedding {
+        Some(j) => {
+            return match j {
+                JsonT::JArray(_) => { Ok(embedding_numbers_of(&j)) },
+                JsonT::JString(encoded) => { em_decode_b64_embedding(req, encoded) },
+                _ => { Ok(Vec::new()) }
+            };
+        },
+        None => { Ok(Vec::new()) }
+    };
+}
+
+struct EmEmbeddingsStep {
+    failed: bool,
+    error: EmError,
+    embeddings: Vec<Vec<u64>>,
+}
+
+fn em_decode_openai_embeddings(req: &EmRequest, sorted: &Vec<EmIndexed>) -> EmEmbeddingsStep {
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let failed: bool = false;
+    let error: EmError = em_empty_error();
+    let i: i64 = 0;
+    while i < len(sorted) && !failed {
+        let step: Result<Vec<u64>, EmError> = em_decode_one_openai(req, &sorted[i]);
+        match step {
+            Ok(row) => { embeddings.push(row); },
+            Err(e) => { error = e; failed = true; }
+        }
+        i = i + 1;
+    }
+    return EmEmbeddingsStep { failed: failed, error: error, embeddings: embeddings };
+}
+
+fn em_openai_usage(usage_json: &Option<JsonT>) -> Option<EmUsage> {
+    let prompt: Option<u64> = em_opt_find_float(usage_json, "prompt_tokens");
+    return match prompt {
+        None => { None },
+        Some(p) => {
+            Some(EmUsage { input_tokens_bits: Some(p), total_tokens_bits: em_opt_find_float(usage_json, "total_tokens") })
+        }
+    };
+}
+
+fn em_openai_native_fields(json: &JsonT, usage_json: &Option<JsonT>) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    let model: Option<JsonT> = json_find(em_s("model"), json);
+    match model {
+        Some(m) => { fields = em_push_field(fields, "model", m); },
+        None => {}
+    }
+    match usage_json {
+        Some(u) => { fields = em_push_field(fields, "usage", json_t_clone(&u)); },
+        None => {}
+    }
+    return fields;
+}
+
+fn embedding_decode_openai(req: &EmRequest, json: &JsonT) -> Result<EmResponse, EmError> {
+    let data: Vec<JsonT> = em_find_array(json, "data");
+    let sorted: Vec<EmIndexed> = em_sort_indexed(em_openai_indexed(&data));
+    let step: EmEmbeddingsStep = em_decode_openai_embeddings(req, &sorted);
+    if step.failed { return Err(step.error); };
+    let usage_json: Option<JsonT> = json_find(em_s("usage"), json);
+    let usage: Option<EmUsage> = em_openai_usage(&usage_json);
+    let native: Option<JsonT> = embedding_native_obj(req, em_openai_native_fields(json, &usage_json));
+    return Ok(EmResponse { embeddings: step.embeddings, usage: usage, native: native });
+}
+
+fn embedding_gemini_usage(metadata: &Option<JsonT>) -> Option<EmUsage> {
+    let count: Option<u64> = em_opt_find_float(metadata, "promptTokenCount");
+    return match count {
+        None => { None },
+        Some(c) => { Some(EmUsage { input_tokens_bits: Some(c), total_tokens_bits: None }) }
+    };
+}
+
+fn em_values_of(item: &JsonT) -> Vec<u64> {
+    let found: Option<JsonT> = json_find(em_s("values"), item);
+    return match found {
+        Some(arr) => { embedding_numbers_of(&arr) },
+        None => { Vec::new() }
+    };
+}
+
+fn em_metadata_native_fields(metadata: &Option<JsonT>) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    match metadata {
+        Some(m) => { fields = em_push_field(fields, "usageMetadata", json_t_clone(&m)); },
+        None => {}
+    }
+    return fields;
+}
+
+fn embedding_decode_google(req: &EmRequest, json: &JsonT) -> Result<EmResponse, EmError> {
+    let items: Vec<JsonT> = em_find_array(json, "embeddings");
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        embeddings.push(em_values_of(&items[i]));
+        i = i + 1;
+    }
+    let metadata: Option<JsonT> = json_find(em_s("usageMetadata"), json);
+    let usage: Option<EmUsage> = embedding_gemini_usage(&metadata);
+    let native: Option<JsonT> = embedding_native_obj(req, em_metadata_native_fields(&metadata));
+    return Ok(EmResponse { embeddings: embeddings, usage: usage, native: native });
+}
+
+fn em_vertex_embed_values(json: &JsonT) -> Vec<u64> {
+    let embedding: Option<JsonT> = json_find(em_s("embedding"), json);
+    return match embedding {
+        Some(e) => { em_values_of(&e) },
+        None => { Vec::new() }
+    };
+}
+
+fn em_vertex_embed_native_fields(json: &JsonT, metadata: &Option<JsonT>) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = em_metadata_native_fields(metadata);
+    let truncated: Option<JsonT> = json_find(em_s("truncated"), json);
+    match truncated {
+        Some(t) => { fields = em_push_field(fields, "truncated", t); },
+        None => {}
+    }
+    return fields;
+}
+
+fn embedding_decode_vertex_embed_content(req: &EmRequest, json: &JsonT) -> Result<EmResponse, EmError> {
+    let values: Vec<u64> = em_vertex_embed_values(json);
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    embeddings.push(values);
+    let metadata: Option<JsonT> = json_find(em_s("usageMetadata"), json);
+    let usage: Option<EmUsage> = embedding_gemini_usage(&metadata);
+    let native: Option<JsonT> = embedding_native_obj(req, em_vertex_embed_native_fields(json, &metadata));
+    return Ok(EmResponse { embeddings: embeddings, usage: usage, native: native });
+}
+
+fn em_embeddings_of(prediction: &JsonT) -> JsonT {
+    let found: Option<JsonT> = json_find(em_s("embeddings"), prediction);
+    return match found {
+        Some(e) => { e },
+        None => { JsonT::JObject(Vec::new()) }
+    };
+}
+
+fn em_statistics_of(prediction: &JsonT) -> JsonT {
+    let embeddings: JsonT = em_embeddings_of(prediction);
+    let found: Option<JsonT> = json_find(em_s("statistics"), &embeddings);
+    return match found {
+        Some(s) => { s },
+        None => { JsonT::JObject(Vec::new()) }
+    };
+}
+
+fn em_predict_tokens(statistics: &Vec<JsonT>) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(statistics) {
+        let found: Option<JsonT> = json_find(em_s("token_count"), &statistics[i]);
+        match found {
+            Some(v) => { out.push(em_as_float_bits(&v)); },
+            None => { let none_u64: Option<u64> = None; out.push(none_u64); }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn em_predict_usage(tokens: &Vec<Option<u64>>) -> Option<EmUsage> {
+    if len(tokens) == 0 { return None; };
+    let sum: f64 = 0.0;
+    let i: i64 = 0;
+    while i < len(tokens) {
+        match tokens[i] {
+            Some(b) => { sum = sum + f64_from_bits(b); },
+            None => { return None; }
+        }
+        i = i + 1;
+    }
+    return Some(EmUsage { input_tokens_bits: Some(f64_to_bits(sum)), total_tokens_bits: None });
+}
+
+fn em_predict_native_fields(json: &JsonT, statistics: Vec<JsonT>) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = em_push_field(fields, "statistics", JsonT::JArray(statistics));
+    let metadata: Option<JsonT> = json_find(em_s("metadata"), json);
+    match metadata {
+        Some(m) => { fields = em_push_field(fields, "metadata", m); },
+        None => {}
+    }
+    return fields;
+}
+
+fn embedding_decode_vertex_predict(req: &EmRequest, json: &JsonT) -> Result<EmResponse, EmError> {
+    let predictions: Vec<JsonT> = em_find_array(json, "predictions");
+    let embeddings: Vec<Vec<u64>> = Vec::new();
+    let statistics: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(predictions) {
+        let emb: JsonT = em_embeddings_of(&predictions[i]);
+        embeddings.push(em_values_of(&emb));
+        statistics.push(em_statistics_of(&predictions[i]));
+        i = i + 1;
+    }
+    let tokens: Vec<Option<u64>> = em_predict_tokens(&statistics);
+    let usage: Option<EmUsage> = em_predict_usage(&tokens);
+    let native: Option<JsonT> = embedding_native_obj(req, em_predict_native_fields(json, statistics));
+    return Ok(EmResponse { embeddings: embeddings, usage: usage, native: native });
+}
+
+fn embedding_decode(req: &EmRequest, json: &JsonT) -> Result<EmResponse, EmError> {
+    if str_equal(req.model.api_name, em_s("openai-embeddings")) { return embedding_decode_openai(req, json); };
+    if str_equal(req.model.api_name, em_s("google-embed-content")) { return embedding_decode_google(req, json); };
+    if str_equal(req.model.api_name, em_s("google-vertex-embed-content")) { return embedding_decode_vertex_embed_content(req, json); };
+    if str_equal(req.model.api_name, em_s("google-vertex-predict-embeddings")) { return embedding_decode_vertex_predict(req, json); };
+    let message: Str = str_cat(em_s("unknown embedding api "), req.model.api_name);
+    return Err(embedding_make_error(em_s("Unsupported"), None, None, None, message));
+}
+
+// ---------- client: split, join, count ----------
+
+fn embedding_url_of(req: &EmRequest) -> Str {
+    let base: Str = req.model.base_url;
+    if base.len > 0 && str_byte(base, base.len - 1) == 47 {
+        return str_cat(em_sub(base, 0, (base.len as i64) - 1), req.model.path);
+    };
+    return str_cat(base, req.model.path);
+}
+
+fn em_to_art_headers(headers: &Vec<EmHeader>) -> Vec<ArtHeader> {
+    let out: Vec<ArtHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        out.push(ArtHeader { key: headers[i].key, value: headers[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn em_from_art_headers(headers: &Vec<ArtHeader>) -> Vec<EmHeader> {
+    let out: Vec<EmHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        out.push(EmHeader { key: headers[i].key, value: headers[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn embedding_headers_of(req: &EmRequest) -> Vec<EmHeader> {
+    let base: Vec<EmHeader> = Vec::new();
+    match req.model.auth_header {
+        Some(h) => { base.push(EmHeader { key: h.key, value: h.value }); },
+        None => {}
+    }
+    let merged: Vec<ArtHeader> = art_merge_headers(em_to_art_headers(&base), em_to_art_headers(&req.model.headers));
+    return em_from_art_headers(&merged);
+}
+
+fn em_opt_bits_or_zero(o: &Option<u64>) -> u64 {
+    return match o {
+        Some(b) => { b },
+        None => { 0 }
+    };
+}
+
+fn em_add_opt_bits(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    return match a {
+        None => {
+            return match b {
+                None => { None },
+                Some(_) => { Some(f64_to_bits(f64_from_bits(em_opt_bits_or_zero(&a)) + f64_from_bits(em_opt_bits_or_zero(&b)))) }
+            };
+        },
+        Some(_) => { Some(f64_to_bits(f64_from_bits(em_opt_bits_or_zero(&a)) + f64_from_bits(em_opt_bits_or_zero(&b)))) }
+    };
+}
+
+fn embedding_add_usage(total: Option<EmUsage>, step: Option<EmUsage>) -> Option<EmUsage> {
+    return match total {
+        None => { step },
+        Some(t) => {
+            return match step {
+                None => { Some(t) },
+                Some(s) => {
+                    Some(EmUsage {
+                        input_tokens_bits: em_add_opt_bits(t.input_tokens_bits, s.input_tokens_bits),
+                        total_tokens_bits: em_add_opt_bits(t.total_tokens_bits, s.total_tokens_bits),
+                    })
+                }
+            };
+        }
+    };
+}
+
+fn em_join_embeddings(responses: &Vec<EmResponse>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(responses) {
+        let j: i64 = 0;
+        while j < len(responses[i].embeddings) {
+            out.push(em_bits_row_clone(&responses[i].embeddings[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn em_join_usage(responses: &Vec<EmResponse>) -> Option<EmUsage> {
+    let all_some: bool = true;
+    let i: i64 = 0;
+    while i < len(responses) {
+        match responses[i].usage {
+            Some(_) => {},
+            None => { all_some = false; }
+        }
+        i = i + 1;
+    }
+    if !all_some { return None; };
+    let acc: Option<EmUsage> = None;
+    let j: i64 = 0;
+    while j < len(responses) {
+        acc = embedding_add_usage(acc, em_clone_opt_usage(&responses[j].usage));
+        j = j + 1;
+    }
+    return acc;
+}
+
+fn em_join_keys_of(native: &Option<JsonT>, keys: Vec<Str>) -> Vec<Str> {
+    return match native {
+        Some(j) => {
+            return match j {
+                JsonT::JObject(fields) => {
+                    let fs: Vec<JsonTField> = fields;
+                    let i: i64 = 0;
+                    while i < len(fs) {
+                        if !em_str_vec_contains(&keys, fs[i].key) {
+                            keys.push(fs[i].key);
+                        };
+                        i = i + 1;
+                    }
+                    keys
+                },
+                _ => { keys }
+            };
+        },
+        None => { keys }
+    };
+}
+
+fn em_join_keys(responses: &Vec<EmResponse>) -> Vec<Str> {
+    let keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(responses) {
+        keys = em_join_keys_of(&responses[i].native, keys);
+        i = i + 1;
+    }
+    return keys;
+}
+
+fn em_join_native_value(key: Str, r: &EmResponse) -> JsonT {
+    let native: Option<JsonT> = em_clone_opt_json(&r.native);
+    return match native {
+        Some(j) => {
+            let found: Option<JsonT> = json_find(key, &j);
+            return match found {
+                Some(v) => { v },
+                None => { JsonT::JObject(Vec::new()) }
+            };
+        },
+        None => { JsonT::JObject(Vec::new()) }
+    };
+}
+
+fn em_join_key_entry(key: Str, responses: &Vec<EmResponse>) -> JsonTField {
+    let values: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(responses) {
+        values.push(em_join_native_value(key, &responses[i]));
+        i = i + 1;
+    }
+    let inner: Vec<JsonTField> = Vec::new();
+    inner = em_push_field(inner, "responses", JsonT::JArray(values));
+    return JsonTField { key: key, value: JsonT::JObject(inner) };
+}
+
+fn em_join_native(responses: &Vec<EmResponse>) -> Option<JsonT> {
+    let keys: Vec<Str> = em_join_keys(responses);
+    if len(keys) == 0 { return None; };
+    let fields: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(keys) {
+        fields.push(em_join_key_entry(keys[i], responses));
+        i = i + 1;
+    }
+    return Some(JsonT::JObject(fields));
+}
+
+fn embedding_join_responses(responses: Vec<EmResponse>) -> EmResponse {
+    if len(responses) == 1 { return em_response_clone(&responses[0]); };
+    return EmResponse {
+        embeddings: em_join_embeddings(&responses),
+        usage: em_join_usage(&responses),
+        native: em_join_native(&responses),
+    };
+}
+
+fn embedding_chunks_of(max_values: i64, values: Vec<EmValue>) -> Vec<Vec<EmValue>> {
+    let out: Vec<Vec<EmValue>> = Vec::new();
+    if max_values <= 0 {
+        out.push(values);
+        return out;
+    };
+    let i: i64 = 0;
+    while i < len(values) {
+        let chunk: Vec<EmValue> = Vec::new();
+        let j: i64 = 0;
+        while j < max_values && i + j < len(values) {
+            chunk.push(em_value_clone(&values[i + j]));
+            j = j + 1;
+        }
+        out.push(chunk);
+        i = i + max_values;
+    }
+    return out;
+}
+
+struct EmSendCall {
+    url: Str,
+    headers: Vec<EmHeader>,
+    body: JsonT,
+}
+
+struct EmSendOutcome {
+    ok: bool,
+    json: JsonT,
+    error: EmError,
+}
+
+fn em_send_ok(json: JsonT) -> EmSendOutcome {
+    return EmSendOutcome { ok: true, json: json, error: em_empty_error() };
+}
+
+fn em_send_err(error: EmError) -> EmSendOutcome {
+    return EmSendOutcome { ok: false, json: JsonT::JNull, error: error };
+}
+
+struct EmGenerateResult {
+    ok: bool,
+    response: EmResponse,
+    error: EmError,
+    calls: Vec<EmSendCall>,
+}
+
+struct EmPartStep {
+    failed: bool,
+    error: EmError,
+    response: EmResponse,
+    called: bool,
+    call: EmSendCall,
+}
+
+fn em_empty_call() -> EmSendCall {
+    return EmSendCall { url: str_empty(), headers: Vec::new(), body: JsonT::JNull };
+}
+
+// Step assembly goes through base + one-field setters: each
+// EmPartStep literal inlined deepcopies of its EmResponse /
+// EmSendCall / EmError fields, and five literals in one
+// function measured 21150 instructions (G9/G21). Field
+// assignment of a clone-helper result keeps each helper to
+// one bounded copy; values are identical to the literals.
+fn em_error_clone(e: &EmError) -> EmError {
+    return EmError {
+        tag: e.tag,
+        operation: em_clone_opt_str(&e.operation),
+        provider: em_clone_opt_str(&e.provider),
+        route: em_clone_opt_str(&e.route),
+        message: e.message,
+    };
+}
+
+fn em_call_clone(c: &EmSendCall) -> EmSendCall {
+    return EmSendCall { url: c.url, headers: em_headers_clone(&c.headers), body: json_t_clone(&c.body) };
+}
+
+fn em_step_base() -> EmPartStep {
+    return EmPartStep { failed: false, error: em_empty_error(), response: em_empty_response(), called: false, call: em_empty_call() };
+}
+
+fn em_step_set_error(step: EmPartStep, e: &EmError) -> EmPartStep {
+    step.error = em_error_clone(e);
+    step.failed = true;
+    return step;
+}
+
+fn em_step_set_call(step: EmPartStep, c: &EmSendCall) -> EmPartStep {
+    step.call = em_call_clone(c);
+    step.called = true;
+    return step;
+}
+
+fn em_step_set_response(step: EmPartStep, r: &EmResponse) -> EmPartStep {
+    step.response = em_response_clone(r);
+    return step;
+}
+
+fn em_run_part(part: &EmRequest, outcome: &Option<EmSendOutcome>) -> EmPartStep {
+    let body_r: Result<JsonT, EmError> = embedding_body_of(part);
+    return match body_r {
+        Err(e) => { em_step_set_error(em_step_base(), &e) },
+        Ok(body) => { em_run_part_send(part, &body, outcome) }
+    };
+}
+
+fn em_make_call(part: &EmRequest, body: &JsonT) -> EmSendCall {
+    return EmSendCall { url: embedding_url_of(part), headers: embedding_headers_of(part), body: json_t_clone(body) };
+}
+
+fn em_step_exhausted(step: EmPartStep) -> EmPartStep {
+    let exhausted: EmError = embedding_make_error(em_s("SendScriptExhausted"), None, None, None, em_s("send script exhausted"));
+    return em_step_set_error(step, &exhausted);
+}
+
+fn em_run_part_call(part: &EmRequest, body: &JsonT) -> EmSendCall {
+    return EmSendCall { url: embedding_url_of(part), headers: embedding_headers_of(part), body: json_t_clone(body) };
+}
+
+fn em_run_part_exhausted(step: EmPartStep) -> EmPartStep {
+    let exhausted: EmError = embedding_make_error(em_s("SendScriptExhausted"), None, None, None, em_s("send script exhausted"));
+    return em_step_set_error(step, &exhausted);
+}
+
+fn em_outcome_none(outcome: &Option<EmSendOutcome>) -> bool {
+    return match outcome {
+        None => { true },
+        Some(_) => { false },
+    };
+}
+
+fn em_run_part_send_some(part: &EmRequest, step: EmPartStep, outcome: &Option<EmSendOutcome>) -> EmPartStep {
+    return em_run_part_outcome(part, step, outcome);
+}
+
+fn em_run_part_send(part: &EmRequest, body: &JsonT, outcome: &Option<EmSendOutcome>) -> EmPartStep {
+    let call: EmSendCall = em_run_part_call(part, body);
+    let step: EmPartStep = em_step_set_call(em_step_base(), &call);
+    if em_outcome_none(outcome) {
+        return em_run_part_exhausted(step);
+    };
+    return em_run_part_send_some(part, step, outcome);
+}
+
+fn em_outcome_ok(outcome: &Option<EmSendOutcome>) -> bool {
+    return match outcome {
+        Some(o) => { o.ok },
+        None => { false },
+    };
+}
+
+fn em_outcome_error(outcome: &Option<EmSendOutcome>) -> EmError {
+    return match outcome {
+        Some(o) => { o.error },
+        None => { em_empty_error() },
+    };
+}
+
+fn em_outcome_json(outcome: &Option<EmSendOutcome>) -> JsonT {
+    return match outcome {
+        Some(o) => { json_t_clone(&o.json) },
+        None => { JsonT::JNull },
+    };
+}
+
+fn em_decoded_is_ok(decoded: &Result<EmResponse, EmError>) -> bool {
+    return match decoded {
+        Ok(_) => { true },
+        Err(_) => { false },
+    };
+}
+
+fn em_decoded_error(decoded: &Result<EmResponse, EmError>) -> EmError {
+    return match decoded {
+        Err(e) => { e },
+        Ok(_) => { em_empty_error() },
+    };
+}
+
+fn em_decoded_response(decoded: &Result<EmResponse, EmError>) -> EmResponse {
+    return match decoded {
+        Ok(response) => { response },
+        Err(_) => { EmResponse { embeddings: Vec::new(), usage: None, native: None } },
+    };
+}
+
+fn em_run_part_decode(part: &EmRequest, step: EmPartStep, json: &JsonT) -> EmPartStep {
+    let decoded: Result<EmResponse, EmError> = embedding_decode(part, json);
+    if !em_decoded_is_ok(&decoded) {
+        let err: EmError = em_decoded_error(&decoded);
+        return em_step_set_error(step, &err);
+    };
+    let response: EmResponse = em_decoded_response(&decoded);
+    return em_step_set_response(step, &response);
+}
+
+fn em_run_part_outcome(part: &EmRequest, step: EmPartStep, outcome: &Option<EmSendOutcome>) -> EmPartStep {
+    if !em_outcome_ok(outcome) {
+        let err: EmError = em_outcome_error(outcome);
+        return em_step_set_error(step, &err);
+    };
+    let json: JsonT = em_outcome_json(outcome);
+    return em_run_part_decode(part, step, &json);
+}
+
+fn em_generate_chunks(req: &EmRequest) -> Vec<Vec<EmValue>> {
+    let split: bool = false;
+    let max_values: i64 = 0;
+    match req.model.max_values {
+        Some(max) => {
+            if len(req.values) > max {
+                split = true;
+                max_values = max;
+            };
+        },
+        None => {}
+    }
+    if split {
+        return embedding_chunks_of(max_values, em_values_clone(&req.values));
+    };
+    let chunks: Vec<Vec<EmValue>> = Vec::new();
+    chunks.push(em_values_clone(&req.values));
+    return chunks;
+}
+
+fn em_outcome_at(outcomes: &Vec<EmSendOutcome>, next: i64) -> Option<EmSendOutcome> {
+    if next >= len(outcomes) { return None; };
+    let o: EmSendOutcome = outcomes[next];
+    return Some(EmSendOutcome { ok: o.ok, json: json_t_clone(&o.json), error: o.error });
+}
+
+fn em_generate_finish_ok(response: EmResponse, calls: Vec<EmSendCall>) -> EmGenerateResult {
+    return EmGenerateResult { ok: true, response: response, error: em_empty_error(), calls: calls };
+}
+
+fn em_generate_finish_bad(req: &EmRequest, got: i64, calls: Vec<EmSendCall>) -> EmGenerateResult {
+    let message: Str = str_cat(em_s("Expected "), em_i64_to_str(len(req.values)));
+    message = str_cat(message, em_s(" embeddings, got "));
+    message = str_cat(message, em_i64_to_str(got));
+    return EmGenerateResult { ok: false, response: em_empty_response(), error: embedding_invalid_output(req, message), calls: calls };
+}
+
+fn em_generate_finish(req: &EmRequest, responses: Vec<EmResponse>, calls: Vec<EmSendCall>) -> EmGenerateResult {
+    let response: EmResponse = embedding_join_responses(responses);
+    if len(response.embeddings) == len(req.values) {
+        return em_generate_finish_ok(response, calls);
+    };
+    return em_generate_finish_bad(req, len(response.embeddings), calls);
+}
+
+struct EmGenStep {
+    failed: bool,
+    called: bool,
+    error: EmError,
+}
+
+fn em_gen_push_call(calls: &Vec<EmSendCall>, step: &EmPartStep) {
+    calls.push(step.call);
+}
+
+fn em_gen_push_response(responses: &Vec<EmResponse>, step: &EmPartStep) {
+    responses.push(step.response);
+}
+
+fn em_gen_step_error(step: &EmPartStep) -> EmError {
+    return step.error;
+}
+
+fn em_generate_step(req: &EmRequest, chunk: &Vec<EmValue>, outcomes: &Vec<EmSendOutcome>, next: i64, calls: &Vec<EmSendCall>, responses: &Vec<EmResponse>) -> EmGenStep {
+    let outcome: Option<EmSendOutcome> = em_outcome_at(outcomes, next);
+    let part: EmRequest = em_req_with_values(req, em_values_clone(chunk));
+    let step: EmPartStep = em_run_part(&part, &outcome);
+    if step.called {
+        em_gen_push_call(calls, &step);
+    };
+    if step.failed {
+        return EmGenStep { failed: true, called: step.called, error: em_gen_step_error(&step) };
+    };
+    em_gen_push_response(responses, &step);
+    return EmGenStep { failed: false, called: step.called, error: em_empty_error() };
+}
+
+fn em_generate_empty(req: &EmRequest) -> EmGenerateResult {
+    let error: EmError = embedding_make_error(em_s("InvalidRequest"), None, None, None, em_s("Embedding values must not be empty"));
+    return EmGenerateResult { ok: false, response: em_empty_response(), error: error, calls: Vec::new() };
+}
+
+fn em_generate_failed(error: EmError, calls: Vec<EmSendCall>) -> EmGenerateResult {
+    return EmGenerateResult { ok: false, response: em_empty_response(), error: error, calls: calls };
+}
+
+fn em_generate_loop(req: &EmRequest, chunks: &Vec<Vec<EmValue>>, outcomes: &Vec<EmSendOutcome>, calls: &Vec<EmSendCall>, responses: &Vec<EmResponse>) -> EmGenStep {
+    let failed: bool = false;
+    let error: EmError = em_empty_error();
+    let next: i64 = 0;
+    let i: i64 = 0;
+    while i < len(chunks) && !failed {
+        let st: EmGenStep = em_generate_step(req, &chunks[i], outcomes, next, calls, responses);
+        if st.called { next = next + 1; };
+        if st.failed {
+            failed = true;
+            error = st.error;
+        };
+        i = i + 1;
+    }
+    return EmGenStep { failed: failed, called: false, error: error };
+}
+
+fn em_generate_run(req: &EmRequest, chunks: Vec<Vec<EmValue>>, outcomes: Vec<EmSendOutcome>) -> EmGenerateResult {
+    let calls: Vec<EmSendCall> = Vec::new();
+    let responses: Vec<EmResponse> = Vec::new();
+    let st: EmGenStep = em_generate_loop(req, &chunks, &outcomes, &calls, &responses);
+    if st.failed {
+        return em_generate_failed(st.error, calls);
+    };
+    return em_generate_finish(req, responses, calls);
+}
+
+fn embedding_generate(req: &EmRequest, outcomes: Vec<EmSendOutcome>) -> EmGenerateResult {
+    if len(req.values) == 0 {
+        return em_generate_empty(req);
+    };
+    return em_generate_run(req, em_generate_chunks(req), outcomes);
+}
+
+// ---------- provider model constructors ----------
+
+fn em_bearer_header(key: Str) -> EmHeader {
+    return EmHeader { key: em_s("authorization"), value: str_cat(em_s("Bearer "), key) };
+}
+
+fn em_opt_bearer(api_key: &Option<Str>) -> Option<EmHeader> {
+    return match api_key {
+        Some(key) => { Some(em_bearer_header(key)) },
+        None => { None }
+    };
+}
+
+fn em_opt_goog_key(api_key: &Option<Str>) -> Option<EmHeader> {
+    return match api_key {
+        Some(key) => { Some(EmHeader { key: em_s("x-goog-api-key"), value: key }) },
+        None => { None }
+    };
+}
+
+fn em_opt_headers(headers: &Option<Vec<EmHeader>>) -> Vec<EmHeader> {
+    return match headers {
+        Some(hs) => { em_headers_clone(&hs) },
+        None => { Vec::new() }
+    };
+}
+
+fn embedding_openai_model(provider: Option<Str>, metadata_key: Option<Str>, base_url: Option<Str>, api_key: Option<Str>, headers: Option<Vec<EmHeader>>, body_defaults: Option<JsonT>, model_id: Str) -> EmModel {
+    let provider_v: Str = em_s("openai");
+    match provider {
+        Some(p) => { provider_v = p; },
+        None => {}
+    }
+    let metadata_v: Str = provider_v;
+    match metadata_key {
+        Some(mk) => { metadata_v = mk; },
+        None => {}
+    }
+    let base_v: Str = em_s("https://api.openai.com/v1");
+    match base_url {
+        Some(b) => { base_v = b; },
+        None => {}
+    }
+    return EmModel {
+        provider: provider_v,
+        metadata_key: metadata_v,
+        model_id: model_id,
+        api_name: em_s("openai-embeddings"),
+        base_url: base_v,
+        path: em_s("/embeddings"),
+        auth_header: em_opt_bearer(&api_key),
+        headers: em_opt_headers(&headers),
+        body_defaults: body_defaults,
+        max_values: None,
+    };
+}
+
+fn embedding_google_model(api_key: Option<Str>, headers: Option<Vec<EmHeader>>, body_defaults: Option<JsonT>, model_id: Str) -> EmModel {
+    let path: Str = str_cat(em_s("/models/"), model_id);
+    path = str_cat(path, em_s(":batchEmbedContents"));
+    return EmModel {
+        provider: em_s("google"),
+        metadata_key: em_s("google"),
+        model_id: model_id,
+        api_name: em_s("google-embed-content"),
+        base_url: em_s("https://generativelanguage.googleapis.com/v1beta"),
+        path: path,
+        auth_header: em_opt_goog_key(&api_key),
+        headers: em_opt_headers(&headers),
+        body_defaults: body_defaults,
+        max_values: Some(100),
+    };
+}
+
+fn embedding_vertex_host(location: Str) -> Str {
+    if str_equal(location, em_s("global")) { return em_s("aiplatform.googleapis.com"); };
+    if str_equal(location, em_s("eu")) || str_equal(location, em_s("us")) {
+        return str_cat(str_cat(em_s("aiplatform."), location), em_s(".rep.googleapis.com"));
+    };
+    return str_cat(location, em_s("-aiplatform.googleapis.com"));
+}
+
+fn embedding_starts_with(prefix: Str, s: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    return str_equal(em_sub(s, 0, prefix.len as i64), prefix);
+}
+
+struct EmVertexBase {
+    failed: bool,
+    error: EmError,
+    base_url: Str,
+}
+
+fn em_vertex_base(api_key: &Option<Str>, access_token: &Option<Str>, project: &Option<Str>, location: Str, base_url: &Option<Str>, tuned: bool) -> EmVertexBase {
+    let base_given: Option<Str> = em_clone_opt_str(base_url);
+    match base_given {
+        Some(base) => { return EmVertexBase { failed: false, error: em_empty_error(), base_url: base }; },
+        None => {}
+    }
+    let express_key: bool = false;
+    match api_key {
+        Some(key) => {
+            match access_token {
+                Some(_) => {},
+                None => {
+                    if key.len > 0 { express_key = true; };
+                }
+            }
+        },
+        None => {}
+    }
+    if express_key {
+        return EmVertexBase { failed: false, error: em_empty_error(), base_url: em_s("https://aiplatform.googleapis.com/v1/publishers/google") };
+    };
+    let project_v: Option<Str> = em_clone_opt_str(project);
+    return match project_v {
+        None => {
+            let error: EmError = embedding_make_error(em_s("InvalidRequest"), None, None, None, em_s("Google Vertex requires a project when baseURL is not configured"));
+            EmVertexBase { failed: true, error: error, base_url: str_empty() }
+        },
+        Some(p) => {
+            let base: Str = str_cat(em_s("https://"), embedding_vertex_host(location));
+            base = str_cat(base, em_s("/v1beta1/projects/"));
+            base = str_cat(base, p);
+            base = str_cat(base, em_s("/locations/"));
+            base = str_cat(base, location);
+            if !tuned { base = str_cat(base, em_s("/publishers/google")); };
+            EmVertexBase { failed: false, error: em_empty_error(), base_url: base }
+        }
+    };
+}
+
+fn em_vertex_path(api_name: Str, model_id: Str, tuned: bool) -> Str {
+    if str_equal(api_name, em_s("google-vertex-embed-content")) {
+        return str_cat(str_cat(em_s("/models/"), model_id), em_s(":embedContent"));
+    };
+    let middle: Str = model_id;
+    if !tuned { middle = str_cat(em_s("models/"), model_id); };
+    return str_cat(str_cat(em_s("/"), middle), em_s(":predict"));
+}
+
+fn em_vertex_max_values(api_name: Str, model_id: Str) -> Option<i64> {
+    if str_equal(api_name, em_s("google-vertex-embed-content")) { return Some(1); };
+    if embedding_starts_with(em_s("gemini-embedding-001"), model_id) { return Some(1); };
+    return Some(250);
+}
+
+fn em_vertex_auth(api_key: &Option<Str>, access_token: &Option<Str>) -> Option<EmHeader> {
+    return match access_token {
+        Some(token) => { Some(em_bearer_header(token)) },
+        None => { em_opt_goog_key(api_key) }
+    };
+}
+
+fn em_vertex_model_ok(api_name: Str, model_id: Str, tuned: bool, base: EmVertexBase, api_key: &Option<Str>, access_token: &Option<Str>) -> Result<EmModel, EmError> {
+    return Ok(EmModel {
+        provider: em_s("google-vertex"),
+        metadata_key: em_s("vertex"),
+        model_id: model_id,
+        api_name: api_name,
+        base_url: base.base_url,
+        path: em_vertex_path(api_name, model_id, tuned),
+        auth_header: em_vertex_auth(&api_key, &access_token),
+        headers: Vec::new(),
+        body_defaults: None,
+        max_values: em_vertex_max_values(api_name, model_id),
+    });
+}
+
+fn em_vertex_express_error(api_name: Str, tuned: bool, has_base: bool) -> Option<EmError> {
+    if str_equal(api_name, em_s("google-vertex-embed-content")) && !has_base && !tuned {
+        return Some(embedding_make_error(em_s("InvalidRequest"), None, None, None, em_s("Google Vertex embedContent does not support Express Mode API keys; use project credentials")));
+    };
+    if tuned {
+        return Some(embedding_make_error(em_s("InvalidRequest"), None, None, None, em_s("Google Vertex tuned models do not support Express Mode API keys")));
+    };
+    return None;
+}
+
+fn embedding_vertex_model(api_key: Option<Str>, access_token: Option<Str>, project: Option<Str>, location: Option<Str>, base_url: Option<Str>, model_id: Str) -> Result<EmModel, EmError> {
+    let api_name: Str = em_s("google-vertex-predict-embeddings");
+    if embedding_starts_with(em_s("gemini-embedding-2"), model_id) {
+        api_name = em_s("google-vertex-embed-content");
+    };
+    let tuned: bool = embedding_starts_with(em_s("endpoints/"), model_id);
+    let has_key: bool = false;
+    match api_key {
+        Some(_) => { has_key = true; },
+        None => {}
+    }
+    let has_token: bool = false;
+    match access_token {
+        Some(_) => { has_token = true; },
+        None => {}
+    }
+    let express: bool = has_key && !has_token;
+    let has_base: bool = false;
+    match base_url {
+        Some(_) => { has_base = true; },
+        None => {}
+    }
+    if express {
+        let xerr: Option<EmError> = em_vertex_express_error(api_name, tuned, has_base);
+        match xerr {
+            Some(e) => { return Err(e); },
+            None => {}
+        }
+    };
+    let location_v: Str = em_s("global");
+    match location {
+        Some(loc) => { location_v = loc; },
+        None => {}
+    }
+    let base: EmVertexBase = em_vertex_base(&api_key, &access_token, &project, location_v, &base_url, tuned);
+    if base.failed { return Err(base.error); };
+    return em_vertex_model_ok(api_name, model_id, tuned, base, &api_key, &access_token);
+}

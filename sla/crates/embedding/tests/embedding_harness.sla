@@ -1,0 +1,1353 @@
+// Differential harness for embedding: mirrors
+// oracle_embedding.ml case-for-case. Canonical lines only:
+// JSON via jsonm_to_string, floats as unsigned IEEE bits.
+@import "../src/embedding.sla";
+
+fn h_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn h_u64(v: u64) -> Str {
+    if v == 0 { return h_s("0"); };
+    let digits: Vec<u8> = Vec::new();
+    let n: u64 = v;
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_j(text: string) -> JsonT {
+    let parsed: Option<JsonT> = jsonm_parse(h_s(text));
+    return match parsed {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn h_jtext(j: &JsonT) -> Str {
+    return jsonm_to_string(j);
+}
+
+fn h_opt_str(o: &Option<Str>) -> Str {
+    return match o {
+        Some(v) => { v },
+        None => { h_s("-") }
+    };
+}
+
+fn h_err(e: &EmError) -> Str {
+    let out: Str = str_cat(h_s("err:"), e.tag);
+    out = str_cat(out, h_s("|"));
+    out = str_cat(out, h_opt_str(&e.operation));
+    out = str_cat(out, h_s("|"));
+    out = str_cat(out, h_opt_str(&e.provider));
+    out = str_cat(out, h_s("|"));
+    out = str_cat(out, h_opt_str(&e.route));
+    out = str_cat(out, h_s("|"));
+    out = str_cat(out, e.message);
+    return out;
+}
+
+fn h_result_json(r: Result<JsonT, EmError>) -> Str {
+    return match r {
+        Ok(j) => { str_cat(h_s("ok:"), h_jtext(&j)) },
+        Err(e) => { h_err(&e) }
+    };
+}
+
+fn h_row(row: &Vec<u64>) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(row) {
+        if i > 0 { out = str_cat(out, h_s(",")); };
+        out = str_cat(out, h_u64(row[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_usage(u: &Option<EmUsage>) -> Str {
+    return match u {
+        None => { h_s("none") },
+        Some(x) => {
+            let out: Str = str_cat(h_s("in="), h_opt_bits(&x.input_tokens_bits));
+            out = str_cat(out, h_s(",tot="));
+            out = str_cat(out, h_opt_bits(&x.total_tokens_bits));
+            out
+        }
+    };
+}
+
+fn h_opt_bits(o: &Option<u64>) -> Str {
+    return match o {
+        Some(b) => { h_u64(b) },
+        None => { h_s("-") }
+    };
+}
+
+fn h_resp(r: &EmResponse) -> Str {
+    let out: Str = h_s("emb=[");
+    let i: i64 = 0;
+    while i < len(r.embeddings) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_row(&r.embeddings[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, h_s("] usage="));
+    out = str_cat(out, h_usage(&r.usage));
+    out = str_cat(out, h_s(" native="));
+    let native: Option<JsonT> = em_clone_opt_json(&r.native);
+    match native {
+        Some(j) => { out = str_cat(out, h_jtext(&j)); },
+        None => { out = str_cat(out, h_s("-")); }
+    }
+    return out;
+}
+
+fn h_result_resp(r: Result<EmResponse, EmError>) -> Str {
+    return match r {
+        Ok(resp) => { str_cat(h_s("ok:"), h_resp(&resp)) },
+        Err(e) => { h_err(&e) }
+    };
+}
+
+fn h_headers(headers: &Vec<EmHeader>) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(headers) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, headers[i].key);
+        out = str_cat(out, h_s("="));
+        out = str_cat(out, headers[i].value);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_model_show(m: &EmModel) -> Str {
+    let out: Str = str_cat(h_s("model:"), m.provider);
+    out = str_cat(out, h_s("|"));
+    out = str_cat(out, m.metadata_key);
+    out = str_cat(out, h_s("|"));
+    out = str_cat(out, m.model_id);
+    out = str_cat(out, h_s("|"));
+    out = str_cat(out, m.api_name);
+    out = str_cat(out, h_s("|"));
+    out = str_cat(out, m.base_url);
+    out = str_cat(out, h_s("|"));
+    out = str_cat(out, m.path);
+    out = str_cat(out, h_s("|auth="));
+    match m.auth_header {
+        Some(h) => {
+            out = str_cat(out, h.key);
+            out = str_cat(out, h_s("="));
+            out = str_cat(out, h.value);
+        },
+        None => { out = str_cat(out, h_s("-")); }
+    }
+    out = str_cat(out, h_s("|hdrs="));
+    out = str_cat(out, h_headers(&m.headers));
+    out = str_cat(out, h_s("|defaults="));
+    let defaults: Option<JsonT> = em_clone_opt_json(&m.body_defaults);
+    match defaults {
+        Some(j) => { out = str_cat(out, h_jtext(&j)); },
+        None => { out = str_cat(out, h_s("-")); }
+    }
+    out = str_cat(out, h_s("|max="));
+    match m.max_values {
+        Some(n) => { out = str_cat(out, em_i64_to_str(n)); },
+        None => { out = str_cat(out, h_s("-")); }
+    }
+    return out;
+}
+
+fn h_value_show(v: &EmValue) -> Str {
+    return match v {
+        EmValue::Text(s) => { str_cat(h_s("text:"), s) },
+        EmValue::Media(m) => {
+            let out: Str = str_cat(h_s("media:"), m.media_type);
+            out = str_cat(out, h_s("|"));
+            out = str_cat(out, m.kind);
+            out = str_cat(out, h_s("|"));
+            out = str_cat(out, h_opt_str(&m.data));
+            out = str_cat(out, h_s("|"));
+            out = str_cat(out, h_opt_str(&m.file_uri));
+            out = str_cat(out, h_s("|"));
+            out = str_cat(out, m.source_type);
+            out
+        }
+    };
+}
+
+// by-value wrappers: ref arguments must be places, so call
+// sites holding a fresh temporary go through these.
+fn h_jtext_v(j: JsonT) -> Str { return h_jtext(&j); }
+fn h_opt_str_v(o: Option<Str>) -> Str { return h_opt_str(&o); }
+fn h_err_v(e: EmError) -> Str { return h_err(&e); }
+fn h_usage_v(u: Option<EmUsage>) -> Str { return h_usage(&u); }
+fn h_opt_bits_v(o: Option<u64>) -> Str { return h_opt_bits(&o); }
+fn h_resp_v(r: EmResponse) -> Str { return h_resp(&r); }
+fn h_headers_v(headers: Vec<EmHeader>) -> Str { return h_headers(&headers); }
+fn h_model_show_v(m: EmModel) -> Str { return h_model_show(&m); }
+fn h_value_show_v(v: EmValue) -> Str { return h_value_show(&v); }
+fn h_gemini_content_v(name: Str, v: EmValue) -> Result<JsonT, EmError> { return embedding_gemini_content(name, &v); }
+
+fn h_line(label: string, payload: Str) {
+    str_println(str_cat(str_cat(h_s(label), h_s(":")), payload));
+}
+
+fn h_model(api: string) -> EmModel {
+    return EmModel {
+        provider: h_s("p"),
+        metadata_key: h_s("mk"),
+        model_id: h_s("m1"),
+        api_name: h_s(api),
+        base_url: h_s("https://b.example/v1"),
+        path: h_s("/embed"),
+        auth_header: None,
+        headers: Vec::new(),
+        body_defaults: None,
+        max_values: None,
+    };
+}
+
+// Harness-side adapter: embedding_request takes aggregates by
+// reference (fn-size guard, see src); the harness keeps the
+// OCaml-shaped by-value call form and forwards references.
+// The values are immutable, so clone-on-construct inside
+// embedding_request is value-identical.
+fn h_embedding_request(model: EmModel, values: Vec<EmValue>, dimensions: Option<i64>, input_type: Option<Str>, native: Option<JsonT>, http_body: Option<JsonT>) -> EmRequest {
+    return embedding_request(&model, &values, dimensions, &input_type, &native, &http_body);
+}
+
+fn h_req(m: EmModel, values: Vec<EmValue>) -> EmRequest {
+    return h_embedding_request(m, values, None, None, None, None);
+}
+
+fn h_vals_texts(a: string, b: string) -> Vec<EmValue> {
+    let out: Vec<EmValue> = Vec::new();
+    out.push(embedding_text(h_s(a)));
+    out.push(embedding_text(h_s(b)));
+    return out;
+}
+
+fn h_media(data: Option<Str>, file_uri: Option<Str>, source_type: string) -> EmValue {
+    return EmValue::Media(EmMedia {
+        media_type: h_s("image/png"),
+        kind: h_s("image"),
+        data: data,
+        file_uri: file_uri,
+        source_type: h_s(source_type),
+    });
+}
+
+fn h_bytes_str(bytes: Vec<u8>) -> Str {
+    return str_from_vec(bytes);
+}
+
+fn h_bytes5(a: u8, b: u8, c: u8, d: u8, e: u8) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    v.push(e);
+    return str_from_vec(v);
+}
+
+fn h_bytes4(a: u8, b: u8, c: u8, d: u8) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    return str_from_vec(v);
+}
+
+// ---------- constructors ----------
+
+fn h_constructors_a() {
+    h_line("text-empty", h_value_show_v(embedding_text(h_s(""))));
+    h_line("text-hello", h_value_show_v(embedding_text(h_s("hello"))));
+    h_line("media-bytes-empty", h_value_show_v(embedding_media_bytes(h_s("image/png"), h_s(""))));
+    h_line("media-bytes-f", h_value_show_v(embedding_media_bytes(h_s("image/png"), h_s("f"))));
+    h_line("media-bytes-fo", h_value_show_v(embedding_media_bytes(h_s("image/png"), h_s("fo"))));
+    h_line("media-bytes-foo", h_value_show_v(embedding_media_bytes(h_s("image/png"), h_s("foo"))));
+    h_line("media-bytes-foob", h_value_show_v(embedding_media_bytes(h_s("image/png"), h_s("foob"))));
+    h_line("media-bytes-bin", h_value_show_v(embedding_media_bytes(h_s("application/octet-stream"), h_bytes5(0, 255, 16, 128, 7))));
+    h_line("media-b64", h_value_show_v(embedding_media_base64(h_s("image/jpeg"), h_s("Zm9v"))));
+    h_line("media-b64-empty", h_value_show_v(embedding_media_base64(h_s("image/jpeg"), h_s(""))));
+    h_line("media-b64-junk", h_value_show_v(embedding_media_base64(h_s("image/jpeg"), h_s("!!not-b64!!"))));
+}
+
+fn h_constructors_b() {
+    h_line("error-none", h_err_v(embedding_make_error(h_s("T"), None, None, None, h_s("msg"))));
+    h_line("error-full", h_err_v(embedding_make_error(h_s("T"), Some(h_s("op")), Some(h_s("prov")), Some(h_s("route")), h_s("msg"))));
+    h_line("error-op-only", h_err_v(embedding_make_error(h_s("T"), Some(h_s("op")), None, None, h_s(""))));
+    let m: EmModel = h_model("openai-embeddings");
+    let r: EmRequest = h_req(m, h_vals_texts("a", "b"));
+    h_line("request-defaults", str_cat(em_i64_to_str(len(r.values)), str_cat(h_s("/"), h_opt_str(&r.input_type))));
+    let m2: EmModel = h_model("openai-embeddings");
+    let r2: EmRequest = h_embedding_request(m2, Vec::new(), Some(0), Some(h_s("query")), Some(h_j("{\"x\":1}")), Some(h_j("{\"y\":2}")));
+    let show: Str = str_cat(em_i64_to_str(len(r2.values)), h_s("/"));
+    show = str_cat(show, h_opt_str(&r2.input_type));
+    show = str_cat(show, h_s("/"));
+    match r2.dimensions {
+        Some(d) => { show = str_cat(show, em_i64_to_str(d)); },
+        None => { show = str_cat(show, h_s("-")); }
+    }
+    h_line("request-full", show);
+    h_line("num-1.5", h_jtext_v(embedding_num(f64_to_bits(1.5))));
+    h_line("num-int", h_jtext_v(embedding_num(f64_to_bits(1000000.0))));
+    h_line("num-small", h_jtext_v(embedding_num(f64_to_bits(0.000012345678))));
+    h_line("num-tie", h_jtext_v(embedding_num(f64_to_bits(1234565.0))));
+    h_line("num-tie2", h_jtext_v(embedding_num(f64_to_bits(1234575.0))));
+    h_line("num-negzero", h_jtext_v(embedding_num(1 << (63 as u64))));
+    h_line("num-inf", h_jtext_v(embedding_num(2047 << (52 as u64))));
+    h_line("num-neginf", h_jtext_v(embedding_num((1 << (63 as u64)) | (2047 << (52 as u64)))));
+    h_line("num-nan", h_jtext_v(embedding_num((2047 << (52 as u64)) | (1 << (51 as u64)))));
+    h_line("num-negnan", h_jtext_v(embedding_num((1 << (63 as u64)) | (2047 << (52 as u64)) | (1 << (51 as u64)))));
+    h_line("num-third", h_jtext_v(embedding_num(f64_to_bits(1.0 / 3.0))));
+    h_line("int-num-neg", h_jtext_v(embedding_int_num(-42)));
+    h_line("int-num-zero", h_jtext_v(embedding_int_num(0)));
+}
+
+// ---------- merge ----------
+
+fn h_merge_show(label: string, items: Vec<Option<JsonT>>) {
+    let merged: Option<JsonT> = embedding_merge_json_records(&items);
+    let payload: Str = match merged {
+        Some(j) => { h_jtext(&j) },
+        None => { h_s("none") }
+    };
+    h_line(label, payload);
+}
+
+fn h_items1(a: JsonT) -> Vec<Option<JsonT>> {
+    let out: Vec<Option<JsonT>> = Vec::new();
+    out.push(Some(a));
+    return out;
+}
+
+fn h_items_push(out: &Vec<Option<JsonT>>, v: JsonT) {
+    out.push(Some(v));
+}
+
+fn h_items2(a: JsonT, b: JsonT) -> Vec<Option<JsonT>> {
+    let out: Vec<Option<JsonT>> = Vec::new();
+    h_items_push(&out, a);
+    h_items_push(&out, b);
+    return out;
+}
+
+fn h_items3(a: JsonT, b: JsonT, c: JsonT) -> Vec<Option<JsonT>> {
+    let out: Vec<Option<JsonT>> = Vec::new();
+    h_items_push(&out, a);
+    h_items_push(&out, b);
+    h_items_push(&out, c);
+    return out;
+}
+
+fn h_dup_obj() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = em_push_field(fields, "a", h_j("1"));
+    fields = em_push_field(fields, "a", h_j("2"));
+    fields = em_push_field(fields, "b", h_j("3"));
+    return JsonT::JObject(fields);
+}
+
+fn h_merge_nones_show() {
+    let nones: Vec<Option<JsonT>> = Vec::new();
+    let none_json: Option<JsonT> = None;
+    nones.push(none_json);
+    let none_json2: Option<JsonT> = None;
+    nones.push(none_json2);
+    h_merge_show("merge-nones", nones);
+}
+
+fn h_merge_a() {
+    h_merge_show("merge-empty", Vec::new());
+    h_merge_nones_show();
+}
+
+fn h_merge_a05() {
+    h_merge_show("merge-nonobject", h_items1(h_j("1")));
+    h_merge_show("merge-emptyobj", h_items1(h_j("{}")));
+}
+
+fn h_merge_a15() {
+    h_merge_show("merge-two", h_items2(h_j("{\"a\":1}"), h_j("{\"b\":2}")));
+    h_merge_show("merge-override-order", h_items2(h_j("{\"a\":1,\"b\":2}"), h_j("{\"a\":3}")));
+}
+
+fn h_merge_a2() {
+    h_merge_show("merge-nested", h_items2(h_j("{\"a\":{\"x\":1,\"y\":2}}"), h_j("{\"a\":{\"y\":3,\"z\":4}}")));
+    h_merge_show("merge-nested-replace", h_items2(h_j("{\"a\":{\"x\":1}}"), h_j("{\"a\":5}")));
+    h_merge_show("merge-scalar-to-obj", h_items2(h_j("{\"a\":5}"), h_j("{\"a\":{\"x\":1}}")));
+    h_merge_show("merge-array-replace", h_items2(h_j("{\"a\":[1]}"), h_j("{\"a\":[2]}")));
+    h_merge_show("merge-null-replace", h_items2(h_j("{\"a\":{\"x\":1}}"), h_j("{\"a\":null}")));
+}
+
+fn h_merge_b() {
+    h_merge_show("merge-deep3", h_items2(h_j("{\"a\":{\"b\":{\"c\":1,\"d\":2}}}"), h_j("{\"a\":{\"b\":{\"d\":3,\"e\":4}}}")));
+    h_merge_show("merge-dup-in-obj", h_items1(h_dup_obj()));
+    h_merge_show("merge-dup-merge", h_items2(h_dup_obj(), h_j("{\"a\":9}")));
+    h_merge_show("merge-interleaved", h_items3(h_j("{\"a\":1}"), h_j("[1,2]"), h_j("{\"b\":2}")));
+    h_merge_show("merge-both-empty-nested", h_items2(h_j("{\"a\":{}}"), h_j("{\"a\":{}}")));
+    h_merge_show("merge-empty-then-full", h_items2(h_j("{\"a\":{}}"), h_j("{\"a\":{\"x\":1}}")));
+    h_merge_show("merge-three", h_items3(h_j("{\"a\":1,\"b\":1}"), h_j("{\"b\":2,\"c\":2}"), h_j("{\"a\":3}")));
+    h_merge_show("merge-string-item", h_items2(h_j("\"x\""), h_j("{\"a\":1}")));
+    let native_items: Vec<Option<JsonT>> = h_items2(h_j("{\"a\":1}"), h_j("{\"a\":2}"));
+    let native_merged: Option<JsonT> = embedding_merge_native_options(native_items);
+    match native_merged {
+        Some(j) => { h_line("merge-native", h_jtext(&j)); },
+        None => { h_line("merge-native", h_s("none")); }
+    }
+    let none_fields: Option<JsonT> = None;
+    h_line("fields-none", em_i64_to_str(len(embedding_fields_of(&none_fields))));
+    let num_opt: Option<JsonT> = Some(h_j("5"));
+    h_line("fields-number", em_i64_to_str(len(embedding_fields_of(&num_opt))));
+    let obj_opt: Option<JsonT> = Some(h_j("{\"a\":1,\"b\":2}"));
+    h_line("fields-obj", em_i64_to_str(len(embedding_fields_of(&obj_opt))));
+}
+
+fn h_effective() {
+    let m: EmModel = h_model("openai-embeddings");
+    let r: EmRequest = h_req(m, Vec::new());
+    let eff: Option<JsonT> = embedding_effective_http_body(&r);
+    match eff {
+        Some(j) => { h_line("eff-none", h_jtext(&j)); },
+        None => { h_line("eff-none", h_s("none")); }
+    }
+    let m2: EmModel = h_model("openai-embeddings");
+    m2.body_defaults = Some(h_j("{\"a\":1,\"n\":{\"x\":1}}"));
+    let r2: EmRequest = h_embedding_request(m2, Vec::new(), None, None, None, Some(h_j("{\"n\":{\"y\":2},\"b\":3}")));
+    let eff2: Option<JsonT> = embedding_effective_http_body(&r2);
+    match eff2 {
+        Some(j) => { h_line("eff-merge", h_jtext(&j)); },
+        None => { h_line("eff-merge", h_s("none")); }
+    }
+    let m3: EmModel = h_model("openai-embeddings");
+    m3.body_defaults = Some(h_j("[1]"));
+    let r3: EmRequest = h_req(m3, Vec::new());
+    let eff3: Option<JsonT> = embedding_effective_http_body(&r3);
+    match eff3 {
+        Some(j) => { h_line("eff-nonobject", h_jtext(&j)); },
+        None => { h_line("eff-nonobject", h_s("none")); }
+    }
+}
+
+// ---------- texts_only / gemini ----------
+
+fn h_texts_show(label: string, r: Result<Vec<Str>, EmError>) {
+    let payload: Str = match r {
+        Ok(texts) => {
+            let out: Str = str_cat(h_s("ok:"), em_i64_to_str(len(texts)));
+            let i: i64 = 0;
+            while i < len(texts) {
+                out = str_cat(out, h_s("|"));
+                out = str_cat(out, texts[i]);
+                i = i + 1;
+            }
+            out
+        },
+        Err(e) => { h_err(&e) }
+    };
+    h_line(label, payload);
+}
+
+fn h_texts_only() {
+    let m: EmModel = h_model("openai-embeddings");
+    let r: EmRequest = h_req(m, h_vals_texts("a", "b"));
+    h_texts_show("texts-ok", embedding_texts_only(&r, h_s("OpenAI Embeddings")));
+    let mixed: Vec<EmValue> = Vec::new();
+    mixed.push(embedding_text(h_s("a")));
+    mixed.push(h_media(Some(h_s("Zm9v")), None, "base64"));
+    let m2: EmModel = h_model("openai-embeddings");
+    let r2: EmRequest = h_req(m2, mixed);
+    h_texts_show("texts-media", embedding_texts_only(&r2, h_s("OpenAI Embeddings")));
+    let m3: EmModel = h_model("openai-embeddings");
+    let r3: EmRequest = h_req(m3, Vec::new());
+    h_texts_show("texts-empty", embedding_texts_only(&r3, h_s("OpenAI Embeddings")));
+    h_line("unsupported-direct", h_err_v(embedding_unsupported_media(&r3, h_s("custom msg"))));
+}
+
+fn h_gemini_content_cases() {
+    h_line("gc-text", h_result_json(h_gemini_content_v(h_s("Google embedContent"), embedding_text(h_s("hi")))));
+    h_line("gc-text-empty", h_result_json(h_gemini_content_v(h_s("Google embedContent"), embedding_text(h_s("")))));
+    h_line("gc-file", h_result_json(h_gemini_content_v(h_s("Google embedContent"), h_media(None, Some(h_s("gs://b/f")), "url"))));
+    h_line("gc-inline", h_result_json(h_gemini_content_v(h_s("Google embedContent"), h_media(Some(h_s("Zm9v")), None, "base64"))));
+    h_line("gc-both", h_result_json(h_gemini_content_v(h_s("Google embedContent"), h_media(Some(h_s("Zm9v")), Some(h_s("gs://b/f")), "base64"))));
+    h_line("gc-neither", h_result_json(h_gemini_content_v(h_s("Google embedContent"), h_media(None, None, "url"))));
+    h_line("gc-empty-data", h_result_json(h_gemini_content_v(h_s("Google Vertex embedContent"), h_media(Some(h_s("")), None, "base64"))));
+    h_line("gc-bytes", h_result_json(h_gemini_content_v(h_s("Google embedContent"), embedding_media_bytes(h_s("image/png"), h_s("foo")))));
+}
+
+fn h_task_type_case(label: string, input_type: Option<Str>) {
+    h_line(label, h_opt_str_v(embedding_task_type_of(&input_type)));
+}
+
+fn h_config_show(label: string, r: &EmRequest) {
+    let fields: Vec<JsonTField> = embedding_gemini_config(r);
+    h_line(label, h_jtext_v(JsonT::JObject(fields)));
+}
+
+fn h_gemini_config_cases() {
+    h_task_type_case("tt-query", Some(h_s("query")));
+    h_task_type_case("tt-document", Some(h_s("document")));
+    h_task_type_case("tt-other", Some(h_s("classification")));
+    h_task_type_case("tt-none", None);
+    h_task_type_case("tt-case", Some(h_s("Query")));
+    h_task_type_case("tt-empty", Some(h_s("")));
+    let m: EmModel = h_model("google-embed-content");
+    let r: EmRequest = h_req(m, Vec::new());
+    h_config_show("cfg-none", &r);
+    let m2: EmModel = h_model("google-embed-content");
+    let r2: EmRequest = h_embedding_request(m2, Vec::new(), Some(768), Some(h_s("query")), None, None);
+    h_config_show("cfg-basic", &r2);
+    let m3: EmModel = h_model("google-embed-content");
+    let r3: EmRequest = h_embedding_request(m3, Vec::new(), Some(0), Some(h_s("document")), Some(h_j("{\"taskType\":\"CUSTOM\",\"extra\":true}")), None);
+    h_config_show("cfg-native-wins", &r3);
+    let m4: EmModel = h_model("google-embed-content");
+    let r4: EmRequest = h_embedding_request(m4, Vec::new(), Some(-5), None, Some(h_j("{\"outputDimensionality\":99}")), None);
+    h_config_show("cfg-dim-override", &r4);
+    let m5: EmModel = h_model("google-embed-content");
+    let r5: EmRequest = h_embedding_request(m5, Vec::new(), None, Some(h_s("other")), Some(h_j("[1]")), None);
+    h_config_show("cfg-native-nonobject", &r5);
+}
+
+// ---------- bodies ----------
+
+fn h_body_show(label: string, r: &EmRequest) {
+    h_line(label, h_result_json(embedding_body_of(r)));
+}
+
+fn h_bodies_openai() {
+    let m: EmModel = h_model("openai-embeddings");
+    let r: EmRequest = h_req(m, h_vals_texts("a", "b"));
+    h_body_show("body-openai-basic", &r);
+    let m2: EmModel = h_model("openai-embeddings");
+    let r2: EmRequest = h_embedding_request(m2, h_vals_texts("x", "y"), Some(256), None, None, None);
+    h_body_show("body-openai-dim", &r2);
+    let m3: EmModel = h_model("openai-embeddings");
+    let r3: EmRequest = h_embedding_request(m3, h_vals_texts("x", "y"), None, None, Some(h_j("{\"encoding_format\":\"base64\",\"model\":\"evil\",\"input\":[\"z\"],\"user\":\"u1\"}")), None);
+    h_body_show("body-openai-native", &r3);
+    let m4: EmModel = h_model("openai-embeddings");
+    m4.body_defaults = Some(h_j("{\"temperature\":0.5,\"model\":\"dflt\"}"));
+    let r4: EmRequest = h_embedding_request(m4, h_vals_texts("x", "y"), None, None, None, Some(h_j("{\"temperature\":0.9,\"extra\":[1,2]}")));
+    h_body_show("body-openai-http", &r4);
+    let mixed: Vec<EmValue> = Vec::new();
+    mixed.push(h_media(Some(h_s("Zm9v")), None, "base64"));
+    let m5: EmModel = h_model("openai-embeddings");
+    let r5: EmRequest = h_req(m5, mixed);
+    h_body_show("body-openai-media-err", &r5);
+    let m6: EmModel = h_model("openai-embeddings");
+    let r6: EmRequest = h_req(m6, Vec::new());
+    h_body_show("body-openai-empty", &r6);
+    let m7: EmModel = h_model("openai-embeddings");
+    let r7: EmRequest = h_embedding_request(m7, h_vals_texts("x", "y"), Some(-1), None, Some(h_j("{\"dimensions\":512}")), None);
+    h_body_show("body-openai-dim-native", &r7);
+}
+
+fn h_bodies_google() {
+    let m: EmModel = h_model("google-embed-content");
+    let r: EmRequest = h_embedding_request(m, h_vals_texts("a", "b"), Some(128), Some(h_s("query")), None, None);
+    h_body_show("body-google-basic", &r);
+    let vals: Vec<EmValue> = Vec::new();
+    vals.push(embedding_text(h_s("t")));
+    vals.push(h_media(None, Some(h_s("gs://b/f")), "url"));
+    vals.push(h_media(Some(h_s("Zm9v")), None, "base64"));
+    let m2: EmModel = h_model("google-embed-content");
+    let r2: EmRequest = h_req(m2, vals);
+    h_body_show("body-google-media", &r2);
+    let vals3: Vec<EmValue> = Vec::new();
+    vals3.push(h_media(None, None, "url"));
+    let m3: EmModel = h_model("google-embed-content");
+    let r3: EmRequest = h_req(m3, vals3);
+    h_body_show("body-google-media-err", &r3);
+    let m4: EmModel = h_model("google-embed-content");
+    let r4: EmRequest = h_embedding_request(m4, h_vals_texts("a", "b"), None, None, None, Some(h_j("{\"requests\":[],\"top\":1}")));
+    h_body_show("body-google-http-replace", &r4);
+    let m5: EmModel = h_model("google-embed-content");
+    let r5: EmRequest = h_req(m5, Vec::new());
+    h_body_show("body-google-empty", &r5);
+    let m6: EmModel = h_model("google-embed-content");
+    let r6: EmRequest = h_embedding_request(m6, h_vals_texts("a", "b"), None, None, Some(h_j("{\"model\":\"evil\",\"content\":{\"parts\":[]}}")), None);
+    h_body_show("body-google-native-dup", &r6);
+}
+
+fn h_bodies_vertex() {
+    let m: EmModel = h_model("google-vertex-embed-content");
+    let r: EmRequest = h_embedding_request(m, h_vals_texts("a", "b"), Some(64), Some(h_s("document")), None, None);
+    h_body_show("body-vertex-embed-two", &r);
+    let m2: EmModel = h_model("google-vertex-embed-content");
+    let r2: EmRequest = h_req(m2, Vec::new());
+    h_body_show("body-vertex-embed-empty", &r2);
+    let vals3: Vec<EmValue> = Vec::new();
+    vals3.push(h_media(Some(h_s("Zm9v")), None, "base64"));
+    let m3: EmModel = h_model("google-vertex-embed-content");
+    let r3: EmRequest = h_req(m3, vals3);
+    h_body_show("body-vertex-embed-media", &r3);
+    let m4: EmModel = h_model("google-vertex-predict-embeddings");
+    let r4: EmRequest = h_embedding_request(m4, h_vals_texts("a", "b"), None, Some(h_s("query")), None, None);
+    h_body_show("body-predict-basic", &r4);
+    let m5: EmModel = h_model("google-vertex-predict-embeddings");
+    let r5: EmRequest = h_embedding_request(m5, h_vals_texts("a", "b"), Some(32), Some(h_s("document")), Some(h_j("{\"taskType\":\"SEMANTIC_SIMILARITY\",\"title\":\"T\",\"autoTruncate\":true,\"outputDimensionality\":99}")), None);
+    h_body_show("body-predict-native", &r5);
+    let vals6: Vec<EmValue> = Vec::new();
+    vals6.push(h_media(Some(h_s("Zm9v")), None, "base64"));
+    let m6: EmModel = h_model("google-vertex-predict-embeddings");
+    let r6: EmRequest = h_req(m6, vals6);
+    h_body_show("body-predict-media-err", &r6);
+    let m7: EmModel = h_model("google-vertex-predict-embeddings");
+    let r7: EmRequest = h_req(m7, Vec::new());
+    h_body_show("body-predict-empty", &r7);
+    let m8: EmModel = h_model("bogus-api");
+    let r8: EmRequest = h_req(m8, h_vals_texts("a", "b"));
+    h_body_show("body-unknown-api", &r8);
+}
+
+// ---------- float_of_string / as_int ----------
+
+fn h_fos(label: string, text: string) {
+    let bits: Option<u64> = em_float_of_string_bits(h_s(text));
+    h_line(label, h_opt_bits(&bits));
+}
+
+fn h_float_decimal_a() {
+    h_fos("fos-0", "0");
+    h_fos("fos-neg0", "-0");
+    h_fos("fos-plus", "+1.5");
+    h_fos("fos-dot5", ".5");
+    h_fos("fos-5dot", "5.");
+    h_fos("fos-exp", "1e3");
+    h_fos("fos-exp-plus", "1E+3");
+    h_fos("fos-exp-neg", "1e-3");
+    h_fos("fos-third", "0.333333333333333333333333333333");
+    h_fos("fos-tenth", "0.1");
+    h_fos("fos-sum", "0.30000000000000004");
+    h_fos("fos-big", "123456789012345678901234567890");
+    h_fos("fos-2pow53", "9007199254740992");
+    h_fos("fos-2pow53p1", "9007199254740993");
+    h_fos("fos-max", "1.7976931348623157e308");
+    h_fos("fos-overflow", "1e309");
+    h_fos("fos-overflow-edge", "1.7976931348623159e308");
+    h_fos("fos-underflow", "1e-400");
+    h_fos("fos-minsub", "5e-324");
+    h_fos("fos-minsub-half", "2.4703282292062327e-324");
+    h_fos("fos-minsub-below", "2.4e-324");
+    h_fos("fos-minnormal", "2.2250738585072014e-308");
+}
+
+fn h_float_decimal_b() {
+    h_fos("fos-midpoint", "1.00000000000000011102230246251565404236316680908203125");
+    h_fos("fos-midpoint-up", "1.0000000000000001110223024625156540423631668090820312500000000000000000000001");
+    h_fos("fos-midpoint-down", "1.0000000000000001110223024625156540423631668090820312499999999999999999999999");
+    h_fos("fos-long-tail", "1.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001");
+    h_fos("fos-underscore", "1_000.5");
+    h_fos("fos-underscore-exp", "1e1_0");
+    h_fos("fos-underscore-lead", "_1");
+    h_fos("fos-underscore-trail", "1_");
+    h_fos("fos-underscore-dot", "1_.5");
+    h_fos("fos-underscore-after-dot", "1._5");
+    h_fos("fos-underscore-double", "1__0");
+    h_fos("fos-underscore-sign", "-_1");
+    h_fos("fos-underscore-exp-sign", "1e-_1");
+    h_fos("fos-empty", "");
+    h_fos("fos-sign-only", "-");
+    h_fos("fos-dot-only", ".");
+    h_fos("fos-exp-only", "1e");
+    h_fos("fos-exp-sign-only", "1e+");
+    h_fos("fos-space-lead", " 1");
+    h_fos("fos-space-trail", "1 ");
+    h_fos("fos-space-mid", "1 2");
+    h_fos("fos-trailing-junk", "1.5x");
+    h_fos("fos-two-dots", "1.2.3");
+    h_fos("fos-hexdigits-dec", "12a");
+}
+
+fn h_float_special() {
+    h_fos("fos-inf", "inf");
+    h_fos("fos-infinity", "infinity");
+    h_fos("fos-INF", "INF");
+    h_fos("fos-InfInItY", "InfInItY");
+    h_fos("fos-neg-inf", "-inf");
+    h_fos("fos-infi", "infi");
+    h_fos("fos-infinityx", "infinityx");
+    h_fos("fos-nan", "nan");
+    h_fos("fos-NaN", "NaN");
+    h_fos("fos-neg-nan", "-nan");
+    h_fos("fos-nan-payload", "nan(123)");
+    h_fos("fos-nan-payload0", "nan(0)");
+    h_fos("fos-nan-payload-alpha", "nan(abc)");
+    h_fos("fos-nan-payload-empty", "nan()");
+    h_fos("fos-nan-payload-max", "nan(4503599627370495)");
+    h_fos("fos-nan-payload-over", "nan(4503599627370496)");
+    h_fos("fos-nan-unclosed", "nan(12");
+    h_fos("fos-nanx", "nanx");
+    h_fos("fos-nan-space", "nan (1)");
+    h_fos("fos-nan-payload-neg", "-nan(7)");
+    h_fos("fos-hex", "0x1.8p1");
+    h_fos("fos-hex-int", "0x10");
+    h_fos("fos-hex-plain-frac", "0x1.8");
+    h_fos("fos-hex-neg", "-0x1p-2");
+    h_fos("fos-hex-cap", "0X1P4");
+    h_fos("fos-hex-minsub", "0x1p-1074");
+    h_fos("fos-hex-minsub-half", "0x1p-1075");
+    h_fos("fos-hex-3minsub", "0x1.8p-1073");
+    h_fos("fos-hex-overflow", "0x1p1024");
+    h_fos("fos-hex-max", "0x1.fffffffffffffp1023");
+    h_fos("fos-hex-round", "0x1.00000000000008p0");
+    h_fos("fos-hex-underscore", "0x1_0p0");
+    h_fos("fos-hex-underscore-bad", "0x_1p0");
+    h_fos("fos-hex-no-digits", "0xp1");
+    h_fos("fos-hex-exp-nodigits", "0x1p");
+    h_fos("fos-hex-dot-only", "0x.p1");
+    h_fos("fos-hex-trailing", "0x1p1x");
+}
+
+fn h_asint(label: string, text: string) {
+    let j: JsonT = h_j(text);
+    let out: Option<i64> = em_as_int(&j);
+    let payload: Str = match out {
+        Some(n) => { em_i64_to_str(n) },
+        None => { h_s("none") }
+    };
+    h_line(label, payload);
+}
+
+fn h_as_float_bits(label: string, text: string) {
+    let j: JsonT = h_j(text);
+    h_line(label, h_opt_bits_v(em_as_float_bits(&j)));
+}
+
+fn h_asint_cases() {
+    h_asint("ai-5", "5.0");
+    h_asint("ai-5.5", "5.5");
+    h_asint("ai-neg5", "-5");
+    h_asint("ai-2pow53m1", "9007199254740991");
+    h_asint("ai-2pow53", "9007199254740992");
+    h_asint("ai-1e15", "1e15");
+    h_asint("ai-1e16", "1e16");
+    h_asint("ai-0.5", "0.5");
+    h_asint("ai-neg0", "-0");
+    h_asint("ai-string", "\"5\"");
+    h_asint("ai-null", "null");
+    h_asint("ai-bool", "true");
+    h_as_float_bits("af-string-num", "\"2.5\"");
+    h_as_float_bits("af-string-junk", "\"junk\"");
+    h_as_float_bits("af-string-hex", "\"0x1p4\"");
+    h_as_float_bits("af-bool", "false");
+    h_as_float_bits("af-array", "[1]");
+    h_as_float_bits("af-number", "2.5");
+}
+
+// ---------- base64 / float32 ----------
+
+fn h_b64_show(label: string, text: string) {
+    let decoded: Option<Str> = embedding_base64_decode(h_s(text));
+    let payload: Str = match decoded {
+        None => { h_s("none") },
+        Some(bytes) => {
+            let out: Str = h_s("ok:");
+            let i: i64 = 0;
+            while i < (bytes.len as i64) {
+                if i > 0 { out = str_cat(out, h_s(",")); };
+                out = str_cat(out, em_i64_to_str(str_byte(bytes, i as u64)));
+                i = i + 1;
+            }
+            out
+        }
+    };
+    h_line(label, payload);
+}
+
+fn h_b64_cases() {
+    h_b64_show("b64-empty", "");
+    h_b64_show("b64-f", "Zg==");
+    h_b64_show("b64-fo", "Zm8=");
+    h_b64_show("b64-foo", "Zm9v");
+    h_b64_show("b64-foob", "Zm9vYg==");
+    h_b64_show("b64-nopad1", "Zg");
+    h_b64_show("b64-nopad2", "Zm8");
+    h_b64_show("b64-pad3", "Zg===");
+    h_b64_show("b64-pad4", "====");
+    h_b64_show("b64-padlead", "=AAA");
+    h_b64_show("b64-padmid", "AB=C");
+    h_b64_show("b64-extra-pad", "Zm9v====");
+    h_b64_show("b64-concat", "Zg==Zg==");
+    h_b64_show("b64-space", "Zm 9v");
+    h_b64_show("b64-newline", "Zm9v\n");
+    h_b64_show("b64-tab", "\tZm9v");
+    h_b64_show("b64-badchar", "Zm9*");
+    h_b64_show("b64-len5", "Zm9vY");
+    h_b64_show("b64-len1", "Z");
+    h_b64_show("b64-urlsafe", "-w==");
+    h_b64_show("b64-plus", "+w==");
+    h_b64_show("b64-zeros", "AAAA");
+    h_b64_show("b64-ones", "////");
+    h_b64_show("b64-pad-then-data", "Zg==Zg");
+    h_b64_show("b64-3pad", "Z===");
+}
+
+fn h_f32_show(label: string, bytes: Str, offset: i64) {
+    h_line(label, h_u64(embedding_float32_le(bytes, offset)));
+}
+
+fn h_f32_cases() {
+    h_f32_show("f32-one", h_bytes4(0, 0, 128, 63), 0);
+    h_f32_show("f32-neg25", h_bytes4(0, 0, 32, 192), 0);
+    h_f32_show("f32-zero", h_bytes4(0, 0, 0, 0), 0);
+    h_f32_show("f32-negzero", h_bytes4(0, 0, 0, 128), 0);
+    h_f32_show("f32-inf", h_bytes4(0, 0, 128, 127), 0);
+    h_f32_show("f32-neginf", h_bytes4(0, 0, 128, 255), 0);
+    h_f32_show("f32-nan", h_bytes4(0, 0, 192, 127), 0);
+    h_f32_show("f32-snan", h_bytes4(1, 0, 128, 127), 0);
+    h_f32_show("f32-negnan", h_bytes4(0, 0, 192, 255), 0);
+    h_f32_show("f32-minsub", h_bytes4(1, 0, 0, 0), 0);
+    h_f32_show("f32-maxsub", h_bytes4(255, 255, 127, 0), 0);
+    h_f32_show("f32-minnormal", h_bytes4(0, 0, 128, 0), 0);
+    h_f32_show("f32-max", h_bytes4(255, 255, 127, 127), 0);
+    h_f32_show("f32-tenth", h_bytes4(205, 204, 204, 61), 0);
+    h_f32_show("f32-offset", h_bytes5(9, 0, 0, 128, 63), 1);
+    h_f32_show("f32-third", h_bytes4(171, 170, 170, 62), 0);
+}
+
+// ---------- decoders ----------
+
+fn h_decode_show(label: string, api: string, text: string) {
+    let m: EmModel = h_model(api);
+    let r: EmRequest = h_req(m, Vec::new());
+    let j: JsonT = h_j(text);
+    h_line(label, h_result_resp(embedding_decode(&r, &j)));
+}
+
+fn h_decode_openai_a() {
+    h_decode_show("dec-oai-basic", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":[1,2.5]},{\"index\":1,\"embedding\":[-0.5]}],\"model\":\"m\",\"usage\":{\"prompt_tokens\":3,\"total_tokens\":3}}");
+    h_decode_show("dec-oai-reorder", "openai-embeddings", "{\"data\":[{\"index\":2,\"embedding\":[3]},{\"index\":0,\"embedding\":[1]},{\"index\":1,\"embedding\":[2]}]}");
+    h_decode_show("dec-oai-noindex", "openai-embeddings", "{\"data\":[{\"embedding\":[1]},{\"embedding\":[2]}]}");
+    h_decode_show("dec-oai-mixed-index", "openai-embeddings", "{\"data\":[{\"embedding\":[10]},{\"index\":0,\"embedding\":[20]}]}");
+    h_decode_show("dec-oai-frac-index", "openai-embeddings", "{\"data\":[{\"index\":1.5,\"embedding\":[1]},{\"index\":0,\"embedding\":[2]}]}");
+    h_decode_show("dec-oai-str-index", "openai-embeddings", "{\"data\":[{\"index\":\"0\",\"embedding\":[1]},{\"index\":1,\"embedding\":[2]}]}");
+    h_decode_show("dec-oai-neg-index", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":[1]},{\"index\":-1,\"embedding\":[2]}]}");
+    h_decode_show("dec-oai-dup-index", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":[1]},{\"index\":0,\"embedding\":[2]}]}");
+    h_decode_show("dec-oai-nonnum", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":[1,\"x\",null,true,2.5,{\"a\":1},[3]]}]}");
+    h_decode_show("dec-oai-strnum", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":[\"1.5\",\"junk\",\"0x1p4\"]}]}");
+    h_decode_show("dec-oai-noembedding", "openai-embeddings", "{\"data\":[{\"index\":0}]}");
+    h_decode_show("dec-oai-emb-number", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":5}]}");
+    h_decode_show("dec-oai-emb-null", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":null}]}");
+    h_decode_show("dec-oai-nodata", "openai-embeddings", "{\"model\":\"m\"}");
+    h_decode_show("dec-oai-data-obj", "openai-embeddings", "{\"data\":{\"index\":0}}");
+    h_decode_show("dec-oai-empty", "openai-embeddings", "{}");
+}
+
+fn h_decode_openai_b() {
+    h_decode_show("dec-oai-b64", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":\"AACAPw==\"}]}");
+    h_decode_show("dec-oai-b64-two", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":\"AACAPwAAIEA=\"}]}");
+    h_decode_show("dec-oai-b64-bad", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":\"***\"}]}");
+    h_decode_show("dec-oai-b64-len3", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":\"Zm9v\"}]}");
+    h_decode_show("dec-oai-b64-len5", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":\"Zm9vYg==\"}]}");
+    h_decode_show("dec-oai-b64-empty", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":\"\"}]}");
+    h_decode_show("dec-oai-usage-total-only", "openai-embeddings", "{\"data\":[],\"usage\":{\"total_tokens\":9}}");
+    h_decode_show("dec-oai-usage-str", "openai-embeddings", "{\"data\":[],\"usage\":{\"prompt_tokens\":\"4\"}}");
+    h_decode_show("dec-oai-usage-nonobj", "openai-embeddings", "{\"data\":[],\"usage\":5}");
+    h_decode_show("dec-oai-model-num", "openai-embeddings", "{\"data\":[],\"model\":7}");
+    h_decode_show("dec-oai-usage-extra", "openai-embeddings", "{\"data\":[],\"usage\":{\"prompt_tokens\":1,\"total_tokens\":2,\"extra\":[1]}}");
+    h_decode_show("dec-oai-bad-second", "openai-embeddings", "{\"data\":[{\"index\":0,\"embedding\":[1]},{\"index\":1,\"embedding\":\"***\"}]}");
+    h_decode_show("dec-oai-big-index", "openai-embeddings", "{\"data\":[{\"index\":9007199254740993,\"embedding\":[1]},{\"index\":0,\"embedding\":[2]}]}");
+    h_decode_show("dec-oai-nan-index", "openai-embeddings", "{\"data\":[{\"index\":\"nan\",\"embedding\":[1]}]}");
+}
+
+fn h_decode_google() {
+    h_decode_show("dec-goog-basic", "google-embed-content", "{\"embeddings\":[{\"values\":[1,2]},{\"values\":[3]}],\"usageMetadata\":{\"promptTokenCount\":5,\"x\":1}}");
+    h_decode_show("dec-goog-empty", "google-embed-content", "{}");
+    h_decode_show("dec-goog-novalues", "google-embed-content", "{\"embeddings\":[{}]}");
+    h_decode_show("dec-goog-values-num", "google-embed-content", "{\"embeddings\":[{\"values\":5}]}");
+    h_decode_show("dec-goog-meta-str", "google-embed-content", "{\"embeddings\":[],\"usageMetadata\":{\"promptTokenCount\":\"7\"}}");
+    h_decode_show("dec-goog-meta-nonobj", "google-embed-content", "{\"embeddings\":[],\"usageMetadata\":3}");
+    h_decode_show("dec-goog-nonnum", "google-embed-content", "{\"embeddings\":[{\"values\":[1,\"a\",2]}]}");
+    h_decode_show("dec-vex-basic", "google-vertex-embed-content", "{\"embedding\":{\"values\":[1,2]},\"usageMetadata\":{\"promptTokenCount\":2},\"truncated\":true}");
+    h_decode_show("dec-vex-empty", "google-vertex-embed-content", "{}");
+    h_decode_show("dec-vex-noemb", "google-vertex-embed-content", "{\"usageMetadata\":{\"promptTokenCount\":1}}");
+    h_decode_show("dec-vex-truncated-obj", "google-vertex-embed-content", "{\"embedding\":{\"values\":[]},\"truncated\":{\"a\":1}}");
+}
+
+fn h_decode_predict() {
+    h_decode_show("dec-pred-basic", "google-vertex-predict-embeddings", "{\"predictions\":[{\"embeddings\":{\"values\":[1,2],\"statistics\":{\"token_count\":3,\"truncated\":false}}},{\"embeddings\":{\"values\":[4],\"statistics\":{\"token_count\":2}}}],\"metadata\":{\"m\":1}}");
+    h_decode_show("dec-pred-empty", "google-vertex-predict-embeddings", "{}");
+    h_decode_show("dec-pred-nostat", "google-vertex-predict-embeddings", "{\"predictions\":[{\"embeddings\":{\"values\":[1]}}]}");
+    h_decode_show("dec-pred-partial-token", "google-vertex-predict-embeddings", "{\"predictions\":[{\"embeddings\":{\"values\":[1],\"statistics\":{\"token_count\":3}}},{\"embeddings\":{\"values\":[2],\"statistics\":{}}}]}");
+    h_decode_show("dec-pred-zero", "google-vertex-predict-embeddings", "{\"predictions\":[]}");
+    h_decode_show("dec-pred-noemb", "google-vertex-predict-embeddings", "{\"predictions\":[{}]}");
+    h_decode_show("dec-pred-frac-token", "google-vertex-predict-embeddings", "{\"predictions\":[{\"embeddings\":{\"values\":[1],\"statistics\":{\"token_count\":0.1}}},{\"embeddings\":{\"values\":[2],\"statistics\":{\"token_count\":0.2}}}]}");
+    h_decode_show("dec-pred-stat-num", "google-vertex-predict-embeddings", "{\"predictions\":[{\"embeddings\":{\"values\":[1],\"statistics\":5}}]}");
+    h_decode_show("dec-unknown-api", "bogus-api", "{}");
+}
+
+// ---------- url / headers ----------
+
+fn h_url_case(label: string, base: string, path: string) {
+    let m: EmModel = h_model("openai-embeddings");
+    m.base_url = h_s(base);
+    m.path = h_s(path);
+    let r: EmRequest = h_req(m, Vec::new());
+    h_line(label, embedding_url_of(&r));
+}
+
+fn h_url_cases() {
+    h_url_case("url-basic", "https://b.example/v1", "/embed");
+    h_url_case("url-slash", "https://b.example/v1/", "/embed");
+    h_url_case("url-root-slash", "/", "/embed");
+    h_url_case("url-empty-base", "", "/embed");
+    h_url_case("url-double-slash", "https://b.example//", "/embed");
+    h_url_case("url-empty-path", "https://b.example/", "");
+}
+
+fn h_header_case(label: string, auth: Option<EmHeader>, headers: Vec<EmHeader>) {
+    let m: EmModel = h_model("openai-embeddings");
+    m.auth_header = auth;
+    m.headers = headers;
+    let r: EmRequest = h_req(m, Vec::new());
+    h_line(label, h_headers_v(embedding_headers_of(&r)));
+}
+
+fn h_hdrs2(a: EmHeader, b: EmHeader) -> Vec<EmHeader> {
+    let out: Vec<EmHeader> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+fn h_header_cases() {
+    h_header_case("hdr-none", None, Vec::new());
+    h_header_case("hdr-auth-only", Some(EmHeader { key: h_s("authorization"), value: h_s("Bearer k") }), Vec::new());
+    h_header_case("hdr-custom", None, h_hdrs2(EmHeader { key: h_s("x-a"), value: h_s("1") }, EmHeader { key: h_s("x-b"), value: h_s("2") }));
+    h_header_case("hdr-override-case", Some(EmHeader { key: h_s("authorization"), value: h_s("Bearer k") }), h_hdrs2(EmHeader { key: h_s("Authorization"), value: h_s("Bearer z") }, EmHeader { key: h_s("x-a"), value: h_s("1") }));
+    h_header_case("hdr-dup-custom", None, h_hdrs2(EmHeader { key: h_s("x-a"), value: h_s("1") }, EmHeader { key: h_s("X-A"), value: h_s("2") }));
+    h_header_case("hdr-auth-dup", Some(EmHeader { key: h_s("authorization"), value: h_s("Bearer k") }), h_hdrs2(EmHeader { key: h_s("authorization"), value: h_s("Bearer z") }, EmHeader { key: h_s("authorization"), value: h_s("Bearer w") }));
+}
+
+// ---------- usage / join ----------
+
+fn h_usage_bits(in_b: Option<u64>, tot_b: Option<u64>) -> Option<EmUsage> {
+    return Some(EmUsage { input_tokens_bits: in_b, total_tokens_bits: tot_b });
+}
+
+fn h_add_usage_cases() {
+    h_line("add-nn", h_usage_v(embedding_add_usage(None, None)));
+    h_line("add-ns", h_usage_v(embedding_add_usage(None, h_usage_bits(Some(f64_to_bits(1.5)), None))));
+    h_line("add-sn", h_usage_v(embedding_add_usage(h_usage_bits(Some(f64_to_bits(1.5)), Some(f64_to_bits(2.0))), None)));
+    h_line("add-ss", h_usage_v(embedding_add_usage(h_usage_bits(Some(f64_to_bits(1.0)), Some(f64_to_bits(2.0))), h_usage_bits(Some(f64_to_bits(3.0)), Some(f64_to_bits(4.0))))));
+    h_line("add-partial", h_usage_v(embedding_add_usage(h_usage_bits(Some(f64_to_bits(1.0)), None), h_usage_bits(None, Some(f64_to_bits(4.0))))));
+    h_line("add-tenths", h_usage_v(embedding_add_usage(h_usage_bits(Some(f64_to_bits(0.1)), None), h_usage_bits(Some(f64_to_bits(0.2)), None))));
+    h_line("add-negzero", h_usage_v(embedding_add_usage(h_usage_bits(None, None), h_usage_bits(Some(1 << (63 as u64)), Some(1 << (63 as u64))))));
+    h_line("add-negzero2", h_usage_v(embedding_add_usage(h_usage_bits(Some(1 << (63 as u64)), None), h_usage_bits(Some(1 << (63 as u64)), None))));
+    h_line("add-inf", h_usage_v(embedding_add_usage(h_usage_bits(Some(f64_to_bits(1.0)), None), h_usage_bits(Some(2047 << (52 as u64)), None))));
+    h_line("add-empty-usages", h_usage_v(embedding_add_usage(h_usage_bits(None, None), h_usage_bits(None, None))));
+}
+
+fn h_resp_bits(rows: Vec<Vec<u64>>, usage: Option<EmUsage>, native: Option<JsonT>) -> EmResponse {
+    return EmResponse { embeddings: rows, usage: usage, native: native };
+}
+
+fn h_row1(v: f64) -> Vec<Vec<u64>> {
+    let row: Vec<u64> = Vec::new();
+    row.push(f64_to_bits(v));
+    let out: Vec<Vec<u64>> = Vec::new();
+    out.push(row);
+    return out;
+}
+
+fn h_join_show(label: string, responses: Vec<EmResponse>) {
+    h_line(label, h_resp_v(embedding_join_responses(responses)));
+}
+
+fn h_resp_push(v: &Vec<EmResponse>, r: EmResponse) {
+    v.push(r);
+}
+
+fn h_join_case_single() {
+    let single: Vec<EmResponse> = Vec::new();
+    h_resp_push(&single, h_resp_bits(h_row1(1.0), h_usage_bits(Some(f64_to_bits(2.0)), None), Some(h_j("{\"mk\":{\"a\":1}}"))));
+    h_join_show("join-single", single);
+}
+
+fn h_join_case_two() {
+    let two: Vec<EmResponse> = Vec::new();
+    h_resp_push(&two, h_resp_bits(h_row1(1.0), h_usage_bits(Some(f64_to_bits(2.0)), Some(f64_to_bits(3.0))), Some(h_j("{\"mk\":{\"a\":1}}"))));
+    h_resp_push(&two, h_resp_bits(h_row1(4.0), h_usage_bits(Some(f64_to_bits(5.0)), Some(f64_to_bits(6.0))), Some(h_j("{\"mk\":{\"b\":2}}"))));
+    h_join_show("join-two", two);
+}
+
+fn h_join_case_partial() {
+    let partial: Vec<EmResponse> = Vec::new();
+    h_resp_push(&partial, h_resp_bits(h_row1(1.0), h_usage_bits(Some(f64_to_bits(2.0)), None), Some(h_j("{\"mk\":{\"a\":1}}"))));
+    h_resp_push(&partial, h_resp_bits(h_row1(4.0), None, Some(h_j("{\"mk\":{\"b\":2}}"))));
+    h_join_show("join-usage-partial", partial);
+}
+
+fn h_join_case_keys() {
+    let keys: Vec<EmResponse> = Vec::new();
+    h_resp_push(&keys, h_resp_bits(h_row1(1.0), None, Some(h_j("{\"z\":{\"a\":1},\"a\":{\"b\":2}}"))));
+    h_resp_push(&keys, h_resp_bits(h_row1(4.0), None, Some(h_j("{\"a\":{\"c\":3},\"m\":{\"d\":4}}"))));
+    h_join_show("join-keys", keys);
+}
+
+fn h_join_case_nonobj() {
+    let nonobj: Vec<EmResponse> = Vec::new();
+    h_resp_push(&nonobj, h_resp_bits(h_row1(1.0), None, Some(h_j("[1]"))));
+    h_resp_push(&nonobj, h_resp_bits(h_row1(4.0), None, Some(h_j("{\"mk\":{\"b\":2}}"))));
+    h_join_show("join-nonobj-native", nonobj);
+}
+
+fn h_join_case_nones() {
+    let nones: Vec<EmResponse> = Vec::new();
+    h_resp_push(&nones, h_resp_bits(h_row1(1.0), None, None));
+    h_resp_push(&nones, h_resp_bits(h_row1(4.0), None, None));
+    h_join_show("join-no-native", nones);
+}
+
+fn h_join_case_emptyrows() {
+    let emptyrows: Vec<EmResponse> = Vec::new();
+    h_resp_push(&emptyrows, h_resp_bits(Vec::new(), h_usage_bits(Some(f64_to_bits(1.0)), None), Some(h_j("{\"mk\":{}}"))));
+    h_resp_push(&emptyrows, h_resp_bits(Vec::new(), h_usage_bits(Some(f64_to_bits(2.0)), None), Some(h_j("{\"mk\":{}}"))));
+    h_join_show("join-empty-rows", emptyrows);
+}
+
+fn h_join_cases() {
+    h_join_show("join-empty", Vec::new());
+    h_join_case_single();
+    h_join_case_two();
+    h_join_case_partial();
+    h_join_case_keys();
+    h_join_case_nonobj();
+    h_join_case_nones();
+    h_join_case_emptyrows();
+}
+
+// ---------- chunks / generate ----------
+
+fn h_chunks_show(label: string, max_values: i64, values: Vec<EmValue>) {
+    let chunks: Vec<Vec<EmValue>> = embedding_chunks_of(max_values, values);
+    let out: Str = str_cat(h_s("n="), em_i64_to_str(len(chunks)));
+    let i: i64 = 0;
+    while i < len(chunks) {
+        out = str_cat(out, h_s("|"));
+        out = str_cat(out, em_i64_to_str(len(chunks[i])));
+        i = i + 1;
+    }
+    h_line(label, out);
+}
+
+fn h_vals5() -> Vec<EmValue> {
+    let out: Vec<EmValue> = Vec::new();
+    out.push(embedding_text(h_s("a")));
+    out.push(embedding_text(h_s("b")));
+    out.push(embedding_text(h_s("c")));
+    out.push(embedding_text(h_s("d")));
+    out.push(embedding_text(h_s("e")));
+    return out;
+}
+
+fn h_chunks_cases() {
+    h_chunks_show("chunks-2of5", 2, h_vals5());
+    h_chunks_show("chunks-5of5", 5, h_vals5());
+    h_chunks_show("chunks-9of5", 9, h_vals5());
+    h_chunks_show("chunks-0", 0, h_vals5());
+    h_chunks_show("chunks-neg", -3, h_vals5());
+    h_chunks_show("chunks-empty-pos", 2, Vec::new());
+    h_chunks_show("chunks-empty-zero", 0, Vec::new());
+    h_chunks_show("chunks-1of5", 1, h_vals5());
+}
+
+fn h_gen_show(label: string, result: &EmGenerateResult) {
+    let label_str: Str = h_s(label);
+    let payload: Str = if result.ok {
+        let out: Str = str_cat(h_s("ok:"), h_resp(&result.response));
+        out = str_cat(out, h_s(" calls="));
+        out = str_cat(out, em_i64_to_str(len(result.calls)));
+        out
+    } else {
+        let out: Str = h_err(&result.error);
+        out = str_cat(out, h_s(" calls="));
+        out = str_cat(out, em_i64_to_str(len(result.calls)));
+        out
+    };
+    str_println(str_cat(str_cat(label_str, h_s(":")), payload));
+    let i: i64 = 0;
+    while i < len(result.calls) {
+        let call: Str = str_cat(h_s("call:"), label_str);
+        call = str_cat(call, h_s("#"));
+        call = str_cat(call, em_i64_to_str(i));
+        call = str_cat(call, h_s(":"));
+        call = str_cat(call, result.calls[i].url);
+        call = str_cat(call, h_s("|"));
+        call = str_cat(call, h_headers(&result.calls[i].headers));
+        call = str_cat(call, h_s("|"));
+        call = str_cat(call, h_jtext(&result.calls[i].body));
+        str_println(call);
+        i = i + 1;
+    }
+}
+
+fn h_gen_show_v(label: string, result: EmGenerateResult) { h_gen_show(label, &result); }
+
+fn h_outcomes1(a: EmSendOutcome) -> Vec<EmSendOutcome> {
+    let out: Vec<EmSendOutcome> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_outcomes_push(out: &Vec<EmSendOutcome>, v: EmSendOutcome) {
+    out.push(v);
+}
+
+fn h_outcomes2(a: EmSendOutcome, b: EmSendOutcome) -> Vec<EmSendOutcome> {
+    let out: Vec<EmSendOutcome> = Vec::new();
+    h_outcomes_push(&out, a);
+    h_outcomes_push(&out, b);
+    return out;
+}
+
+fn h_outcomes3(a: EmSendOutcome, b: EmSendOutcome, c: EmSendOutcome) -> Vec<EmSendOutcome> {
+    let out: Vec<EmSendOutcome> = Vec::new();
+    h_outcomes_push(&out, a);
+    h_outcomes_push(&out, b);
+    h_outcomes_push(&out, c);
+    return out;
+}
+
+fn h_oai_item(i: i64) -> JsonT {
+    let item: Vec<JsonTField> = Vec::new();
+    item = em_push_field(item, "index", embedding_int_num(i));
+    let emb: Vec<JsonT> = Vec::new();
+    emb.push(embedding_int_num(i + 1));
+    item = em_push_field(item, "embedding", JsonT::JArray(emb));
+    return JsonT::JObject(item);
+}
+
+fn h_oai_usage(n: i64) -> JsonT {
+    let usage: Vec<JsonTField> = Vec::new();
+    usage = em_push_field(usage, "prompt_tokens", embedding_int_num(n));
+    usage = em_push_field(usage, "total_tokens", embedding_int_num(n));
+    return JsonT::JObject(usage);
+}
+
+fn h_oai_reply(n: i64) -> EmSendOutcome {
+    let data: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        data.push(h_oai_item(i));
+        i = i + 1;
+    }
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = em_push_field(fields, "data", JsonT::JArray(data));
+    fields = em_push_field(fields, "usage", h_oai_usage(n));
+    return em_send_ok(JsonT::JObject(fields));
+}
+
+fn h_generate_a() {
+    let m: EmModel = h_model("openai-embeddings");
+    let r: EmRequest = h_req(m, Vec::new());
+    h_gen_show_v("gen-empty", embedding_generate(&r, Vec::new()));
+    let m2: EmModel = h_model("openai-embeddings");
+    let r2: EmRequest = h_req(m2, h_vals_texts("a", "b"));
+    h_gen_show_v("gen-single", embedding_generate(&r2, h_outcomes1(h_oai_reply(2))));
+    let m3: EmModel = h_model("openai-embeddings");
+    m3.max_values = Some(2);
+    let r3: EmRequest = h_req(m3, h_vals5());
+    h_gen_show_v("gen-split", embedding_generate(&r3, h_outcomes3(h_oai_reply(2), h_oai_reply(2), h_oai_reply(1))));
+    let mixed: Vec<EmValue> = Vec::new();
+    mixed.push(h_media(Some(h_s("Zm9v")), None, "base64"));
+    let m4: EmModel = h_model("openai-embeddings");
+    let r4: EmRequest = h_req(m4, mixed);
+    h_gen_show_v("gen-body-error", embedding_generate(&r4, h_outcomes1(h_oai_reply(1))));
+    let m5: EmModel = h_model("openai-embeddings");
+    let r5: EmRequest = h_req(m5, h_vals_texts("a", "b"));
+    let net_error: EmError = embedding_make_error(h_s("NetworkError"), Some(h_s("send")), Some(h_s("p")), None, h_s("boom"));
+    h_gen_show_v("gen-send-error", embedding_generate(&r5, h_outcomes1(em_send_err(net_error))));
+}
+
+fn h_generate_b1() {
+    let m: EmModel = h_model("openai-embeddings");
+    m.max_values = Some(2);
+    let r: EmRequest = h_req(m, h_vals5());
+    h_gen_show_v("gen-second-error", embedding_generate(&r, h_outcomes3(h_oai_reply(2), em_send_err(embedding_make_error(h_s("NetworkError"), None, None, None, h_s("second failed"))), h_oai_reply(1))));
+}
+
+fn h_generate_b2() {
+    let m2: EmModel = h_model("openai-embeddings");
+    let r2: EmRequest = h_req(m2, h_vals_texts("a", "b"));
+    h_gen_show_v("gen-count-short", embedding_generate(&r2, h_outcomes1(h_oai_reply(1))));
+}
+
+fn h_generate_b3() {
+    let m3: EmModel = h_model("openai-embeddings");
+    let r3: EmRequest = h_req(m3, h_vals_texts("a", "b"));
+    h_gen_show_v("gen-count-over", embedding_generate(&r3, h_outcomes1(h_oai_reply(3))));
+}
+
+fn h_generate_b4() {
+    let m4: EmModel = h_model("openai-embeddings");
+    m4.max_values = Some(0);
+    let r4: EmRequest = h_req(m4, h_vals5());
+    h_gen_show_v("gen-max0", embedding_generate(&r4, h_outcomes1(h_oai_reply(5))));
+}
+
+fn h_generate_b5() {
+    let m5: EmModel = h_model("openai-embeddings");
+    m5.max_values = Some(2);
+    let r5: EmRequest = h_req(m5, h_vals5());
+    h_gen_show_v("gen-exhausted", embedding_generate(&r5, h_outcomes1(h_oai_reply(2))));
+}
+
+fn h_generate_b6() {
+    let m6: EmModel = h_model("openai-embeddings");
+    m6.max_values = Some(5);
+    let r6: EmRequest = h_req(m6, h_vals5());
+    h_gen_show_v("gen-max-eq", embedding_generate(&r6, h_outcomes1(h_oai_reply(5))));
+}
+
+fn h_generate_b7() {
+    let m7: EmModel = h_model("openai-embeddings");
+    m7.auth_header = Some(EmHeader { key: h_s("authorization"), value: h_s("Bearer k") });
+    m7.headers = h_hdrs2(EmHeader { key: h_s("x-a"), value: h_s("1") }, EmHeader { key: h_s("Authorization"), value: h_s("Bearer z") });
+    let r7: EmRequest = h_req(m7, h_vals_texts("a", "b"));
+    h_gen_show_v("gen-headers", embedding_generate(&r7, h_outcomes1(h_oai_reply(2))));
+}
+
+fn h_generate_b() {
+    h_generate_b1();
+    h_generate_b2();
+    h_generate_b3();
+    h_generate_b4();
+    h_generate_b5();
+    h_generate_b6();
+    h_generate_b7();
+}
+
+// ---------- model constructors ----------
+
+fn h_model_result_show(label: string, r: Result<EmModel, EmError>) {
+    let payload: Str = match r {
+        Ok(m) => { h_model_show(&m) },
+        Err(e) => { h_err(&e) }
+    };
+    h_line(label, payload);
+}
+
+fn h_models_a() {
+    h_line("model-openai-default", h_model_show_v(embedding_openai_model(None, None, None, Some(h_s("sk-1")), None, None, h_s("text-embedding-3-small"))));
+    h_line("model-openai-nokey", h_model_show_v(embedding_openai_model(None, None, None, None, None, None, h_s("m"))));
+    h_line("model-openai-custom", h_model_show_v(embedding_openai_model(Some(h_s("azure")), Some(h_s("azmk")), Some(h_s("https://az.example/v1/")), Some(h_s("k")), Some(h_hdrs2(EmHeader { key: h_s("api-key"), value: h_s("k2") }, EmHeader { key: h_s("x"), value: h_s("y") })), Some(h_j("{\"dimensions\":8}")), h_s("dep1"))));
+    h_line("model-google-default", h_model_show_v(embedding_google_model(Some(h_s("gk")), None, None, h_s("gemini-embedding-001"))));
+    h_line("model-google-nokey", h_model_show_v(embedding_google_model(None, None, None, h_s("m"))));
+    h_line("model-google-custom", h_model_show_v(embedding_google_model(Some(h_s("")), Some(h_hdrs2(EmHeader { key: h_s("x-goog-api-key"), value: h_s("override") }, EmHeader { key: h_s("x-a"), value: h_s("1") })), Some(h_j("{\"taskType\":\"X\"}")), h_s("gemini-embedding-2-preview"))));
+    h_line("host-global", embedding_vertex_host(h_s("global")));
+    h_line("host-eu", embedding_vertex_host(h_s("eu")));
+    h_line("host-us", embedding_vertex_host(h_s("us")));
+    h_line("host-region", embedding_vertex_host(h_s("us-central1")));
+    h_line("host-empty", embedding_vertex_host(h_s("")));
+    h_line("host-case", embedding_vertex_host(h_s("Global")));
+}
+
+fn h_models_b() {
+    h_model_result_show("vertex-embed2-project", embedding_vertex_model(None, Some(h_s("tok")), Some(h_s("proj")), None, None, h_s("gemini-embedding-2-preview")));
+    h_model_result_show("vertex-embed2-exact", embedding_vertex_model(None, Some(h_s("tok")), Some(h_s("proj")), Some(h_s("europe-west4")), None, h_s("gemini-embedding-2")));
+    h_model_result_show("vertex-001", embedding_vertex_model(None, Some(h_s("tok")), Some(h_s("proj")), None, None, h_s("gemini-embedding-001")));
+    h_model_result_show("vertex-predict", embedding_vertex_model(None, Some(h_s("tok")), Some(h_s("proj")), Some(h_s("us")), None, h_s("text-embedding-005")));
+    h_model_result_show("vertex-tuned", embedding_vertex_model(None, Some(h_s("tok")), Some(h_s("proj")), None, None, h_s("endpoints/12345")));
+    h_model_result_show("vertex-express-predict", embedding_vertex_model(Some(h_s("k")), None, None, None, None, h_s("text-embedding-005")));
+    h_model_result_show("vertex-express-embed2", embedding_vertex_model(Some(h_s("k")), None, None, None, None, h_s("gemini-embedding-2-preview")));
+    h_model_result_show("vertex-express-tuned", embedding_vertex_model(Some(h_s("k")), None, None, None, None, h_s("endpoints/12345")));
+    h_model_result_show("vertex-express-embed2-base", embedding_vertex_model(Some(h_s("k")), None, None, None, Some(h_s("https://custom.example")), h_s("gemini-embedding-2-preview")));
+    h_model_result_show("vertex-express-embed2-tuned", embedding_vertex_model(Some(h_s("k")), None, None, None, None, h_s("endpoints/gemini-embedding-2")));
+    h_model_result_show("vertex-noproject", embedding_vertex_model(None, Some(h_s("tok")), None, None, None, h_s("text-embedding-005")));
+    h_model_result_show("vertex-emptykey-project", embedding_vertex_model(Some(h_s("")), None, Some(h_s("proj")), None, None, h_s("text-embedding-005")));
+    h_model_result_show("vertex-emptykey-noproject", embedding_vertex_model(Some(h_s("")), None, None, None, None, h_s("text-embedding-005")));
+    h_model_result_show("vertex-both-creds", embedding_vertex_model(Some(h_s("k")), Some(h_s("tok")), Some(h_s("proj")), None, None, h_s("text-embedding-005")));
+    h_model_result_show("vertex-eu", embedding_vertex_model(None, Some(h_s("tok")), Some(h_s("proj")), Some(h_s("eu")), None, h_s("text-embedding-005")));
+    h_model_result_show("vertex-base-override", embedding_vertex_model(None, None, None, None, Some(h_s("https://x.example/base")), h_s("gemini-embedding-001")));
+    h_model_result_show("vertex-emptykey-embed2", embedding_vertex_model(Some(h_s("")), None, Some(h_s("proj")), None, None, h_s("gemini-embedding-2-preview")));
+    h_model_result_show("vertex-001-prefix", embedding_vertex_model(None, Some(h_s("tok")), Some(h_s("proj")), None, None, h_s("gemini-embedding-001-v2")));
+}
+
+fn h_generate_vertex_split() {
+    let model: Result<EmModel, EmError> = embedding_vertex_model(None, Some(h_s("tok")), Some(h_s("proj")), None, None, h_s("gemini-embedding-2-preview"));
+    match model {
+        Ok(m) => {
+            let r: EmRequest = h_req(m, h_vals_texts("a", "b"));
+            h_gen_show_v("gen-vertex-split", embedding_generate(&r, h_outcomes2(em_send_ok(h_j("{\"embedding\":{\"values\":[1]},\"usageMetadata\":{\"promptTokenCount\":1}}")), em_send_ok(h_j("{\"embedding\":{\"values\":[2]},\"usageMetadata\":{\"promptTokenCount\":2}}")))));
+        },
+        Err(e) => { h_line("gen-vertex-split", h_err(&e)); }
+    }
+}
+
+fn h_generate_vertex_predict() {
+    let model2: Result<EmModel, EmError> = embedding_vertex_model(None, Some(h_s("tok")), Some(h_s("proj")), None, None, h_s("text-embedding-005"));
+    match model2 {
+        Ok(m) => {
+            let r: EmRequest = h_req(m, h_vals_texts("a", "b"));
+            h_gen_show_v("gen-predict", embedding_generate(&r, h_outcomes1(em_send_ok(h_j("{\"predictions\":[{\"embeddings\":{\"values\":[1],\"statistics\":{\"token_count\":3}}},{\"embeddings\":{\"values\":[2],\"statistics\":{\"token_count\":4}}}]}")))));
+        },
+        Err(e) => { h_line("gen-predict", h_err(&e)); }
+    }
+}
+
+fn h_generate_google() {
+    let model3: EmModel = embedding_google_model(Some(h_s("gk")), None, None, h_s("gemini-embedding-001"));
+    let r3: EmRequest = h_req(model3, h_vals_texts("a", "b"));
+    h_gen_show_v("gen-google", embedding_generate(&r3, h_outcomes1(em_send_ok(h_j("{\"embeddings\":[{\"values\":[1]},{\"values\":[2]}],\"usageMetadata\":{\"promptTokenCount\":6}}")))));
+}
+
+fn h_generate_vertex() {
+    h_generate_vertex_split();
+    h_generate_vertex_predict();
+    h_generate_google();
+}
+
+fn main() -> i64 {
+    h_constructors_a();
+    h_constructors_b();
+    h_merge_a();
+    h_merge_a05();
+    h_merge_a15();
+    h_merge_a2();
+    h_merge_b();
+    h_effective();
+    h_texts_only();
+    h_gemini_content_cases();
+    h_gemini_config_cases();
+    h_bodies_openai();
+    h_bodies_google();
+    h_bodies_vertex();
+    h_float_decimal_a();
+    h_float_decimal_b();
+    h_float_special();
+    h_asint_cases();
+    h_b64_cases();
+    h_f32_cases();
+    h_decode_openai_a();
+    h_decode_openai_b();
+    h_decode_google();
+    h_decode_predict();
+    h_url_cases();
+    h_header_cases();
+    h_add_usage_cases();
+    h_join_cases();
+    h_chunks_cases();
+    h_generate_a();
+    h_generate_b();
+    h_generate_vertex();
+    h_models_a();
+    h_models_b();
+    return 0;
+}

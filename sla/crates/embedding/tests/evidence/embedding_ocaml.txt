@@ -1,0 +1,392 @@
+text-empty:text:
+text-hello:text:hello
+media-bytes-empty:media:image/png|image||-|bytes
+media-bytes-f:media:image/png|image|Zg==|-|bytes
+media-bytes-fo:media:image/png|image|Zm8=|-|bytes
+media-bytes-foo:media:image/png|image|Zm9v|-|bytes
+media-bytes-foob:media:image/png|image|Zm9vYg==|-|bytes
+media-bytes-bin:media:application/octet-stream|image|AP8QgAc=|-|bytes
+media-b64:media:image/jpeg|image|Zm9v|-|base64
+media-b64-empty:media:image/jpeg|image||-|base64
+media-b64-junk:media:image/jpeg|image|!!not-b64!!|-|base64
+error-none:err:T|-|-|-|msg
+error-full:err:T|op|prov|route|msg
+error-op-only:err:T|op|-|-|
+request-defaults:2/-
+request-full:0/query/0
+num-1.5:1.5
+num-int:1e+06
+num-small:1.23457e-05
+num-tie:1.23456e+06
+num-tie2:1.23458e+06
+num-negzero:-0
+num-inf:inf
+num-neginf:-inf
+num-nan:nan
+num-negnan:-nan
+num-third:0.333333
+int-num-neg:-42
+int-num-zero:0
+merge-empty:none
+merge-nones:none
+merge-nonobject:none
+merge-emptyobj:none
+merge-two:{"a":1,"b":2}
+merge-override-order:{"b":2,"a":3}
+merge-nested:{"a":{"x":1,"y":3,"z":4}}
+merge-nested-replace:{"a":5}
+merge-scalar-to-obj:{"a":{"x":1}}
+merge-array-replace:{"a":[2]}
+merge-null-replace:{"a":null}
+merge-deep3:{"a":{"b":{"c":1,"d":3,"e":4}}}
+merge-dup-in-obj:{"a":2,"b":3}
+merge-dup-merge:{"b":3,"a":9}
+merge-interleaved:{"a":1,"b":2}
+merge-both-empty-nested:{"a":{}}
+merge-empty-then-full:{"a":{"x":1}}
+merge-three:{"b":2,"c":2,"a":3}
+merge-string-item:{"a":1}
+merge-native:{"a":2}
+fields-none:0
+fields-number:0
+fields-obj:2
+eff-none:none
+eff-merge:{"a":1,"n":{"x":1,"y":2},"b":3}
+eff-nonobject:none
+texts-ok:ok:2|a|b
+texts-media:err:Unsupported|embedding.media|p|openai-embeddings|OpenAI Embeddings embeds text only; pass media values to a host with a multimodal embedding API
+texts-empty:ok:0
+unsupported-direct:err:Unsupported|embedding.media|p|openai-embeddings|custom msg
+gc-text:ok:{"parts":[{"text":"hi"}]}
+gc-text-empty:ok:{"parts":[{"text":""}]}
+gc-file:ok:{"parts":[{"fileData":{"mimeType":"image/png","fileUri":"gs://b/f"}}]}
+gc-inline:ok:{"parts":[{"inlineData":{"mimeType":"image/png","data":"Zm9v"}}]}
+gc-both:ok:{"parts":[{"fileData":{"mimeType":"image/png","fileUri":"gs://b/f"}}]}
+gc-neither:err:InvalidRequest|-|-|-|Google embedContent requires inline media (bytes or base64); url sources must be materialized first
+gc-empty-data:ok:{"parts":[{"inlineData":{"mimeType":"image/png","data":""}}]}
+gc-bytes:ok:{"parts":[{"inlineData":{"mimeType":"image/png","data":"Zm9v"}}]}
+tt-query:RETRIEVAL_QUERY
+tt-document:RETRIEVAL_DOCUMENT
+tt-other:-
+tt-none:-
+tt-case:-
+tt-empty:-
+cfg-none:{}
+cfg-basic:{"taskType":"RETRIEVAL_QUERY","outputDimensionality":768}
+cfg-native-wins:{"outputDimensionality":0,"taskType":"CUSTOM","extra":true}
+cfg-dim-override:{"outputDimensionality":99}
+cfg-native-nonobject:{}
+body-openai-basic:ok:{"encoding_format":"float","model":"m1","input":["a","b"]}
+body-openai-dim:ok:{"encoding_format":"float","model":"m1","input":["x","y"],"dimensions":256}
+body-openai-native:ok:{"encoding_format":"base64","user":"u1","model":"m1","input":["x","y"]}
+body-openai-http:ok:{"encoding_format":"float","temperature":0.9,"extra":[1,2],"model":"m1","input":["x","y"]}
+body-openai-media-err:err:Unsupported|embedding.media|p|openai-embeddings|OpenAI Embeddings embeds text only; pass media values to a host with a multimodal embedding API
+body-openai-empty:ok:{"encoding_format":"float","model":"m1","input":[]}
+body-openai-dim-native:ok:{"encoding_format":"float","dimensions":512,"model":"m1","input":["x","y"],"dimensions":-1}
+body-google-basic:ok:{"requests":[{"model":"models/m1","content":{"parts":[{"text":"a"}]},"taskType":"RETRIEVAL_QUERY","outputDimensionality":128},{"model":"models/m1","content":{"parts":[{"text":"b"}]},"taskType":"RETRIEVAL_QUERY","outputDimensionality":128}]}
+body-google-media:ok:{"requests":[{"model":"models/m1","content":{"parts":[{"text":"t"}]}},{"model":"models/m1","content":{"parts":[{"fileData":{"mimeType":"image/png","fileUri":"gs://b/f"}}]}},{"model":"models/m1","content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"Zm9v"}}]}}]}
+body-google-media-err:err:InvalidRequest|-|-|-|Google embedContent requires inline media (bytes or base64); url sources must be materialized first
+body-google-http-replace:ok:{"requests":[],"top":1}
+body-google-empty:ok:{"requests":[]}
+body-google-native-dup:ok:{"requests":[{"model":"models/m1","content":{"parts":[{"text":"a"}]},"model":"evil","content":{"parts":[]}},{"model":"models/m1","content":{"parts":[{"text":"b"}]},"model":"evil","content":{"parts":[]}}]}
+body-vertex-embed-two:ok:{"content":{"parts":[{"text":"a"}]},"embedContentConfig":{"taskType":"RETRIEVAL_DOCUMENT","outputDimensionality":64}}
+body-vertex-embed-empty:ok:{"content":{}}
+body-vertex-embed-media:ok:{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"Zm9v"}}]}}
+body-predict-basic:ok:{"instances":[{"content":"a","task_type":"RETRIEVAL_QUERY"},{"content":"b","task_type":"RETRIEVAL_QUERY"}]}
+body-predict-native:ok:{"instances":[{"content":"a","task_type":"SEMANTIC_SIMILARITY","title":"T"},{"content":"b","task_type":"SEMANTIC_SIMILARITY","title":"T"}],"parameters":{"autoTruncate":true,"outputDimensionality":99}}
+body-predict-media-err:err:Unsupported|embedding.media|p|google-vertex-predict-embeddings|m1 on Vertex :predict embeds text only; use gemini-embedding-2 for media values
+body-predict-empty:ok:{"instances":[]}
+body-unknown-api:err:Unsupported|-|-|-|unknown embedding api bogus-api
+fos-0:0
+fos-neg0:9223372036854775808
+fos-plus:4609434218613702656
+fos-dot5:4602678819172646912
+fos-5dot:4617315517961601024
+fos-exp:4652007308841189376
+fos-exp-plus:4652007308841189376
+fos-exp-neg:4562254508917369340
+fos-third:4599676419421066581
+fos-tenth:4591870180066957722
+fos-sum:4599075939470750516
+fos-big:5042042089369253694
+fos-2pow53:4845873199050653696
+fos-2pow53p1:4845873199050653696
+fos-max:9218868437227405311
+fos-overflow:9218868437227405312
+fos-overflow-edge:9218868437227405312
+fos-underflow:0
+fos-minsub:1
+fos-minsub-half:0
+fos-minsub-below:0
+fos-minnormal:4503599627370496
+fos-midpoint:4607182418800017408
+fos-midpoint-up:4607182418800017409
+fos-midpoint-down:4607182418800017408
+fos-long-tail:4607182418800017408
+fos-underscore:4652011706887700480
+fos-underscore-exp:4756540486875873280
+fos-underscore-lead:4607182418800017408
+fos-underscore-trail:4607182418800017408
+fos-underscore-dot:4609434218613702656
+fos-underscore-after-dot:4609434218613702656
+fos-underscore-double:4621819117588971520
+fos-underscore-sign:13830554455654793216
+fos-underscore-exp-sign:4591870180066957722
+fos-empty:-
+fos-sign-only:-
+fos-dot-only:-
+fos-exp-only:-
+fos-exp-sign-only:-
+fos-space-lead:4607182418800017408
+fos-space-trail:-
+fos-space-mid:-
+fos-trailing-junk:-
+fos-two-dots:-
+fos-hexdigits-dec:-
+fos-inf:9218868437227405312
+fos-infinity:9218868437227405312
+fos-INF:9218868437227405312
+fos-InfInItY:9218868437227405312
+fos-neg-inf:18442240474082181120
+fos-infi:-
+fos-infinityx:-
+fos-nan:9221120237041090560
+fos-NaN:9221120237041090560
+fos-neg-nan:18444492273895866368
+fos-nan-payload:9221120237041090683
+fos-nan-payload0:9221120237041090560
+fos-nan-payload-alpha:9221120237041090560
+fos-nan-payload-empty:9221120237041090560
+fos-nan-payload-max:9223372036854775807
+fos-nan-payload-over:9221120237041090560
+fos-nan-unclosed:-
+fos-nanx:-
+fos-nan-space:-
+fos-nan-payload-neg:18444492273895866375
+fos-hex:4613937818241073152
+fos-hex-int:4625196817309499392
+fos-hex-plain-frac:4609434218613702656
+fos-hex-neg:13821547256400052224
+fos-hex-cap:4625196817309499392
+fos-hex-minsub:1
+fos-hex-minsub-half:0
+fos-hex-3minsub:3
+fos-hex-overflow:9218868437227405312
+fos-hex-max:9218868437227405311
+fos-hex-round:4607182418800017408
+fos-hex-underscore:4625196817309499392
+fos-hex-underscore-bad:4607182418800017408
+fos-hex-no-digits:-
+fos-hex-exp-nodigits:-
+fos-hex-dot-only:-
+fos-hex-trailing:-
+ai-5:5
+ai-5.5:none
+ai-neg5:-5
+ai-2pow53m1:9007199254740991
+ai-2pow53:none
+ai-1e15:1000000000000000
+ai-1e16:none
+ai-0.5:none
+ai-neg0:0
+ai-string:none
+ai-null:none
+ai-bool:none
+af-string-num:-
+af-string-junk:-
+af-string-hex:-
+af-bool:-
+af-array:-
+af-number:4612811918334230528
+b64-empty:ok:
+b64-f:ok:102
+b64-fo:ok:102,111
+b64-foo:ok:102,111,111
+b64-foob:ok:102,111,111,98
+b64-nopad1:none
+b64-nopad2:none
+b64-pad3:none
+b64-pad4:ok:0
+b64-padlead:ok:0,0,0
+b64-padmid:ok:0,16,2
+b64-extra-pad:ok:102,111,111,0
+b64-concat:ok:102,102
+b64-space:ok:102,111,111
+b64-newline:ok:102,111,111
+b64-tab:ok:102,111,111
+b64-badchar:none
+b64-len5:none
+b64-len1:none
+b64-urlsafe:none
+b64-plus:ok:251
+b64-zeros:ok:0,0,0
+b64-ones:ok:255,255,255
+b64-pad-then-data:none
+b64-3pad:ok:100
+f32-one:4607182418800017408
+f32-neg25:13836183955189006336
+f32-zero:0
+f32-negzero:9223372036854775808
+f32-inf:9218868437227405312
+f32-neginf:18442240474082181120
+f32-nan:9221120237041090560
+f32-snan:9221120237577961472
+f32-negnan:18444492273895866368
+f32-minsub:3936146074321813504
+f32-maxsub:4039728864677593088
+f32-minnormal:4039728865751334912
+f32-max:5183643170566569984
+f32-tenth:4591870180174331904
+f32-offset:4607182418800017408
+f32-third:4599676419600023552
+dec-oai-basic:ok:emb=[4607182418800017408,4612811918334230528;13826050856027422720] usage=in=4613937818241073152,tot=4613937818241073152 native={"mk":{"model":"m","usage":{"prompt_tokens":3,"total_tokens":3}}}
+dec-oai-reorder:ok:emb=[4607182418800017408;4611686018427387904;4613937818241073152] usage=none native={"mk":{}}
+dec-oai-noindex:ok:emb=[4607182418800017408;4611686018427387904] usage=none native={"mk":{}}
+dec-oai-mixed-index:ok:emb=[4621819117588971520;4626322717216342016] usage=none native={"mk":{}}
+dec-oai-frac-index:ok:emb=[4607182418800017408;4611686018427387904] usage=none native={"mk":{}}
+dec-oai-str-index:ok:emb=[4607182418800017408;4611686018427387904] usage=none native={"mk":{}}
+dec-oai-neg-index:ok:emb=[4611686018427387904;4607182418800017408] usage=none native={"mk":{}}
+dec-oai-dup-index:ok:emb=[4607182418800017408;4611686018427387904] usage=none native={"mk":{}}
+dec-oai-nonnum:ok:emb=[4607182418800017408,4612811918334230528] usage=none native={"mk":{}}
+dec-oai-strnum:ok:emb=[] usage=none native={"mk":{}}
+dec-oai-noembedding:ok:emb=[] usage=none native={"mk":{}}
+dec-oai-emb-number:ok:emb=[] usage=none native={"mk":{}}
+dec-oai-emb-null:ok:emb=[] usage=none native={"mk":{}}
+dec-oai-nodata:ok:emb=[] usage=none native={"mk":{"model":"m"}}
+dec-oai-data-obj:ok:emb=[] usage=none native={"mk":{}}
+dec-oai-empty:ok:emb=[] usage=none native={"mk":{}}
+dec-oai-b64:ok:emb=[4607182418800017408] usage=none native={"mk":{}}
+dec-oai-b64-two:ok:emb=[4607182418800017408,4612811918334230528] usage=none native={"mk":{}}
+dec-oai-b64-bad:err:InvalidOutput|-|-|openai-embeddings|OpenAI Embeddings returned an invalid base64 embedding
+dec-oai-b64-len3:err:InvalidOutput|-|-|openai-embeddings|OpenAI Embeddings returned an invalid base64 embedding: byte length 3 is not a multiple of 4
+dec-oai-b64-len5:ok:emb=[4921851568875110400] usage=none native={"mk":{}}
+dec-oai-b64-empty:ok:emb=[] usage=none native={"mk":{}}
+dec-oai-usage-total-only:ok:emb=[] usage=none native={"mk":{"usage":{"total_tokens":9}}}
+dec-oai-usage-str:ok:emb=[] usage=none native={"mk":{"usage":{"prompt_tokens":"4"}}}
+dec-oai-usage-nonobj:ok:emb=[] usage=none native={"mk":{"usage":5}}
+dec-oai-model-num:ok:emb=[] usage=none native={"mk":{"model":7}}
+dec-oai-usage-extra:ok:emb=[] usage=in=4607182418800017408,tot=4611686018427387904 native={"mk":{"usage":{"prompt_tokens":1,"total_tokens":2,"extra":[1]}}}
+dec-oai-bad-second:err:InvalidOutput|-|-|openai-embeddings|OpenAI Embeddings returned an invalid base64 embedding
+dec-oai-big-index:ok:emb=[4607182418800017408;4611686018427387904] usage=none native={"mk":{}}
+dec-oai-nan-index:ok:emb=[4607182418800017408] usage=none native={"mk":{}}
+dec-goog-basic:ok:emb=[4607182418800017408,4611686018427387904;4613937818241073152] usage=in=4617315517961601024,tot=- native={"mk":{"usageMetadata":{"promptTokenCount":5,"x":1}}}
+dec-goog-empty:ok:emb=[] usage=none native={"mk":{}}
+dec-goog-novalues:ok:emb=[] usage=none native={"mk":{}}
+dec-goog-values-num:ok:emb=[] usage=none native={"mk":{}}
+dec-goog-meta-str:ok:emb=[] usage=none native={"mk":{"usageMetadata":{"promptTokenCount":"7"}}}
+dec-goog-meta-nonobj:ok:emb=[] usage=none native={"mk":{"usageMetadata":3}}
+dec-goog-nonnum:ok:emb=[4607182418800017408,4611686018427387904] usage=none native={"mk":{}}
+dec-vex-basic:ok:emb=[4607182418800017408,4611686018427387904] usage=in=4611686018427387904,tot=- native={"mk":{"usageMetadata":{"promptTokenCount":2},"truncated":true}}
+dec-vex-empty:ok:emb=[] usage=none native={"mk":{}}
+dec-vex-noemb:ok:emb=[] usage=in=4607182418800017408,tot=- native={"mk":{"usageMetadata":{"promptTokenCount":1}}}
+dec-vex-truncated-obj:ok:emb=[] usage=none native={"mk":{"truncated":{"a":1}}}
+dec-pred-basic:ok:emb=[4607182418800017408,4611686018427387904;4616189618054758400] usage=in=4617315517961601024,tot=- native={"mk":{"statistics":[{"token_count":3,"truncated":false},{"token_count":2}],"metadata":{"m":1}}}
+dec-pred-empty:ok:emb=[] usage=none native={"mk":{"statistics":[]}}
+dec-pred-nostat:ok:emb=[4607182418800017408] usage=none native={"mk":{"statistics":[{}]}}
+dec-pred-partial-token:ok:emb=[4607182418800017408;4611686018427387904] usage=none native={"mk":{"statistics":[{"token_count":3},{}]}}
+dec-pred-zero:ok:emb=[] usage=none native={"mk":{"statistics":[]}}
+dec-pred-noemb:ok:emb=[] usage=none native={"mk":{"statistics":[{}]}}
+dec-pred-frac-token:ok:emb=[4607182418800017408;4611686018427387904] usage=in=4599075939470750516,tot=- native={"mk":{"statistics":[{"token_count":0.1},{"token_count":0.2}]}}
+dec-pred-stat-num:ok:emb=[4607182418800017408] usage=none native={"mk":{"statistics":[5]}}
+dec-unknown-api:err:Unsupported|-|-|-|unknown embedding api bogus-api
+url-basic:https://b.example/v1/embed
+url-slash:https://b.example/v1/embed
+url-root-slash:/embed
+url-empty-base:/embed
+url-double-slash:https://b.example//embed
+url-empty-path:https://b.example
+hdr-none:
+hdr-auth-only:authorization=Bearer k
+hdr-custom:x-a=1;x-b=2
+hdr-override-case:Authorization=Bearer z;x-a=1
+hdr-dup-custom:x-a=1;X-A=2
+hdr-auth-dup:authorization=Bearer z;authorization=Bearer w
+add-nn:none
+add-ns:in=4609434218613702656,tot=-
+add-sn:in=4609434218613702656,tot=4611686018427387904
+add-ss:in=4616189618054758400,tot=4618441417868443648
+add-partial:in=4607182418800017408,tot=4616189618054758400
+add-tenths:in=4599075939470750516,tot=-
+add-negzero:in=0,tot=0
+add-negzero2:in=9223372036854775808,tot=-
+add-inf:in=9218868437227405312,tot=-
+add-empty-usages:in=-,tot=-
+join-empty:emb=[] usage=none native=-
+join-single:emb=[4607182418800017408] usage=in=4611686018427387904,tot=- native={"mk":{"a":1}}
+join-two:emb=[4607182418800017408;4616189618054758400] usage=in=4619567317775286272,tot=4621256167635550208 native={"mk":{"responses":[{"a":1},{"b":2}]}}
+join-usage-partial:emb=[4607182418800017408;4616189618054758400] usage=none native={"mk":{"responses":[{"a":1},{"b":2}]}}
+join-keys:emb=[4607182418800017408;4616189618054758400] usage=none native={"z":{"responses":[{"a":1},{}]},"a":{"responses":[{"b":2},{"c":3}]},"m":{"responses":[{},{"d":4}]}}
+join-nonobj-native:emb=[4607182418800017408;4616189618054758400] usage=none native={"mk":{"responses":[{},{"b":2}]}}
+join-no-native:emb=[4607182418800017408;4616189618054758400] usage=none native=-
+join-empty-rows:emb=[] usage=in=4613937818241073152,tot=- native={"mk":{"responses":[{},{}]}}
+chunks-2of5:n=3|2|2|1
+chunks-5of5:n=1|5
+chunks-9of5:n=1|5
+chunks-0:n=1|5
+chunks-neg:n=1|5
+chunks-empty-pos:n=0
+chunks-empty-zero:n=1|0
+chunks-1of5:n=5|1|1|1|1|1
+gen-empty:err:InvalidRequest|-|-|-|Embedding values must not be empty calls=0
+gen-single:ok:emb=[4607182418800017408;4611686018427387904] usage=in=4611686018427387904,tot=4611686018427387904 native={"mk":{"usage":{"prompt_tokens":2,"total_tokens":2}}} calls=1
+call:gen-single#0:https://b.example/v1/embed||{"encoding_format":"float","model":"m1","input":["a","b"]}
+gen-split:ok:emb=[4607182418800017408;4611686018427387904;4607182418800017408;4611686018427387904;4607182418800017408] usage=in=4617315517961601024,tot=4617315517961601024 native={"mk":{"responses":[{"usage":{"prompt_tokens":2,"total_tokens":2}},{"usage":{"prompt_tokens":2,"total_tokens":2}},{"usage":{"prompt_tokens":1,"total_tokens":1}}]}} calls=3
+call:gen-split#0:https://b.example/v1/embed||{"encoding_format":"float","model":"m1","input":["a","b"]}
+call:gen-split#1:https://b.example/v1/embed||{"encoding_format":"float","model":"m1","input":["c","d"]}
+call:gen-split#2:https://b.example/v1/embed||{"encoding_format":"float","model":"m1","input":["e"]}
+gen-body-error:err:Unsupported|embedding.media|p|openai-embeddings|OpenAI Embeddings embeds text only; pass media values to a host with a multimodal embedding API calls=0
+gen-send-error:err:NetworkError|send|p|-|boom calls=1
+call:gen-send-error#0:https://b.example/v1/embed||{"encoding_format":"float","model":"m1","input":["a","b"]}
+gen-second-error:err:NetworkError|-|-|-|second failed calls=2
+call:gen-second-error#0:https://b.example/v1/embed||{"encoding_format":"float","model":"m1","input":["a","b"]}
+call:gen-second-error#1:https://b.example/v1/embed||{"encoding_format":"float","model":"m1","input":["c","d"]}
+gen-count-short:err:InvalidOutput|-|-|openai-embeddings|Expected 2 embeddings, got 1 calls=1
+call:gen-count-short#0:https://b.example/v1/embed||{"encoding_format":"float","model":"m1","input":["a","b"]}
+gen-count-over:err:InvalidOutput|-|-|openai-embeddings|Expected 2 embeddings, got 3 calls=1
+call:gen-count-over#0:https://b.example/v1/embed||{"encoding_format":"float","model":"m1","input":["a","b"]}
+gen-max0:ok:emb=[4607182418800017408;4611686018427387904;4613937818241073152;4616189618054758400;4617315517961601024] usage=in=4617315517961601024,tot=4617315517961601024 native={"mk":{"usage":{"prompt_tokens":5,"total_tokens":5}}} calls=1
+call:gen-max0#0:https://b.example/v1/embed||{"encoding_format":"float","model":"m1","input":["a","b","c","d","e"]}
+gen-exhausted:err:SendScriptExhausted|-|-|-|send script exhausted calls=2
+call:gen-exhausted#0:https://b.example/v1/embed||{"encoding_format":"float","model":"m1","input":["a","b"]}
+call:gen-exhausted#1:https://b.example/v1/embed||{"encoding_format":"float","model":"m1","input":["c","d"]}
+gen-max-eq:ok:emb=[4607182418800017408;4611686018427387904;4613937818241073152;4616189618054758400;4617315517961601024] usage=in=4617315517961601024,tot=4617315517961601024 native={"mk":{"usage":{"prompt_tokens":5,"total_tokens":5}}} calls=1
+call:gen-max-eq#0:https://b.example/v1/embed||{"encoding_format":"float","model":"m1","input":["a","b","c","d","e"]}
+gen-headers:ok:emb=[4607182418800017408;4611686018427387904] usage=in=4611686018427387904,tot=4611686018427387904 native={"mk":{"usage":{"prompt_tokens":2,"total_tokens":2}}} calls=1
+call:gen-headers#0:https://b.example/v1/embed|x-a=1;Authorization=Bearer z|{"encoding_format":"float","model":"m1","input":["a","b"]}
+gen-vertex-split:ok:emb=[4607182418800017408;4611686018427387904] usage=in=4613937818241073152,tot=- native={"vertex":{"responses":[{"usageMetadata":{"promptTokenCount":1}},{"usageMetadata":{"promptTokenCount":2}}]}} calls=2
+call:gen-vertex-split#0:https://aiplatform.googleapis.com/v1beta1/projects/proj/locations/global/publishers/google/models/gemini-embedding-2-preview:embedContent|authorization=Bearer tok|{"content":{"parts":[{"text":"a"}]}}
+call:gen-vertex-split#1:https://aiplatform.googleapis.com/v1beta1/projects/proj/locations/global/publishers/google/models/gemini-embedding-2-preview:embedContent|authorization=Bearer tok|{"content":{"parts":[{"text":"b"}]}}
+gen-predict:ok:emb=[4607182418800017408;4611686018427387904] usage=in=4619567317775286272,tot=- native={"vertex":{"statistics":[{"token_count":3},{"token_count":4}]}} calls=1
+call:gen-predict#0:https://aiplatform.googleapis.com/v1beta1/projects/proj/locations/global/publishers/google/models/text-embedding-005:predict|authorization=Bearer tok|{"instances":[{"content":"a"},{"content":"b"}]}
+gen-google:ok:emb=[4607182418800017408;4611686018427387904] usage=in=4618441417868443648,tot=- native={"google":{"usageMetadata":{"promptTokenCount":6}}} calls=1
+call:gen-google#0:https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents|x-goog-api-key=gk|{"requests":[{"model":"models/gemini-embedding-001","content":{"parts":[{"text":"a"}]}},{"model":"models/gemini-embedding-001","content":{"parts":[{"text":"b"}]}}]}
+model-openai-default:model:openai|openai|text-embedding-3-small|openai-embeddings|https://api.openai.com/v1|/embeddings|auth=authorization=Bearer sk-1|hdrs=|defaults=-|max=-
+model-openai-nokey:model:openai|openai|m|openai-embeddings|https://api.openai.com/v1|/embeddings|auth=-|hdrs=|defaults=-|max=-
+model-openai-custom:model:azure|azmk|dep1|openai-embeddings|https://az.example/v1/|/embeddings|auth=authorization=Bearer k|hdrs=api-key=k2;x=y|defaults={"dimensions":8}|max=-
+model-google-default:model:google|google|gemini-embedding-001|google-embed-content|https://generativelanguage.googleapis.com/v1beta|/models/gemini-embedding-001:batchEmbedContents|auth=x-goog-api-key=gk|hdrs=|defaults=-|max=100
+model-google-nokey:model:google|google|m|google-embed-content|https://generativelanguage.googleapis.com/v1beta|/models/m:batchEmbedContents|auth=-|hdrs=|defaults=-|max=100
+model-google-custom:model:google|google|gemini-embedding-2-preview|google-embed-content|https://generativelanguage.googleapis.com/v1beta|/models/gemini-embedding-2-preview:batchEmbedContents|auth=x-goog-api-key=|hdrs=x-goog-api-key=override;x-a=1|defaults={"taskType":"X"}|max=100
+host-global:aiplatform.googleapis.com
+host-eu:aiplatform.eu.rep.googleapis.com
+host-us:aiplatform.us.rep.googleapis.com
+host-region:us-central1-aiplatform.googleapis.com
+host-empty:-aiplatform.googleapis.com
+host-case:Global-aiplatform.googleapis.com
+vertex-embed2-project:model:google-vertex|vertex|gemini-embedding-2-preview|google-vertex-embed-content|https://aiplatform.googleapis.com/v1beta1/projects/proj/locations/global/publishers/google|/models/gemini-embedding-2-preview:embedContent|auth=authorization=Bearer tok|hdrs=|defaults=-|max=1
+vertex-embed2-exact:model:google-vertex|vertex|gemini-embedding-2|google-vertex-embed-content|https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/proj/locations/europe-west4/publishers/google|/models/gemini-embedding-2:embedContent|auth=authorization=Bearer tok|hdrs=|defaults=-|max=1
+vertex-001:model:google-vertex|vertex|gemini-embedding-001|google-vertex-predict-embeddings|https://aiplatform.googleapis.com/v1beta1/projects/proj/locations/global/publishers/google|/models/gemini-embedding-001:predict|auth=authorization=Bearer tok|hdrs=|defaults=-|max=1
+vertex-predict:model:google-vertex|vertex|text-embedding-005|google-vertex-predict-embeddings|https://aiplatform.us.rep.googleapis.com/v1beta1/projects/proj/locations/us/publishers/google|/models/text-embedding-005:predict|auth=authorization=Bearer tok|hdrs=|defaults=-|max=250
+vertex-tuned:model:google-vertex|vertex|endpoints/12345|google-vertex-predict-embeddings|https://aiplatform.googleapis.com/v1beta1/projects/proj/locations/global|/endpoints/12345:predict|auth=authorization=Bearer tok|hdrs=|defaults=-|max=250
+vertex-express-predict:model:google-vertex|vertex|text-embedding-005|google-vertex-predict-embeddings|https://aiplatform.googleapis.com/v1/publishers/google|/models/text-embedding-005:predict|auth=x-goog-api-key=k|hdrs=|defaults=-|max=250
+vertex-express-embed2:err:InvalidRequest|-|-|-|Google Vertex embedContent does not support Express Mode API keys; use project credentials
+vertex-express-tuned:err:InvalidRequest|-|-|-|Google Vertex tuned models do not support Express Mode API keys
+vertex-express-embed2-base:model:google-vertex|vertex|gemini-embedding-2-preview|google-vertex-embed-content|https://custom.example|/models/gemini-embedding-2-preview:embedContent|auth=x-goog-api-key=k|hdrs=|defaults=-|max=1
+vertex-express-embed2-tuned:err:InvalidRequest|-|-|-|Google Vertex tuned models do not support Express Mode API keys
+vertex-noproject:err:InvalidRequest|-|-|-|Google Vertex requires a project when baseURL is not configured
+vertex-emptykey-project:model:google-vertex|vertex|text-embedding-005|google-vertex-predict-embeddings|https://aiplatform.googleapis.com/v1beta1/projects/proj/locations/global/publishers/google|/models/text-embedding-005:predict|auth=x-goog-api-key=|hdrs=|defaults=-|max=250
+vertex-emptykey-noproject:err:InvalidRequest|-|-|-|Google Vertex requires a project when baseURL is not configured
+vertex-both-creds:model:google-vertex|vertex|text-embedding-005|google-vertex-predict-embeddings|https://aiplatform.googleapis.com/v1beta1/projects/proj/locations/global/publishers/google|/models/text-embedding-005:predict|auth=authorization=Bearer tok|hdrs=|defaults=-|max=250
+vertex-eu:model:google-vertex|vertex|text-embedding-005|google-vertex-predict-embeddings|https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/proj/locations/eu/publishers/google|/models/text-embedding-005:predict|auth=authorization=Bearer tok|hdrs=|defaults=-|max=250
+vertex-base-override:model:google-vertex|vertex|gemini-embedding-001|google-vertex-predict-embeddings|https://x.example/base|/models/gemini-embedding-001:predict|auth=-|hdrs=|defaults=-|max=1
+vertex-emptykey-embed2:err:InvalidRequest|-|-|-|Google Vertex embedContent does not support Express Mode API keys; use project credentials
+vertex-001-prefix:model:google-vertex|vertex|gemini-embedding-001-v2|google-vertex-predict-embeddings|https://aiplatform.googleapis.com/v1beta1/projects/proj/locations/global/publishers/google|/models/gemini-embedding-001-v2:predict|auth=authorization=Bearer tok|hdrs=|defaults=-|max=1
