@@ -102,4 +102,5 @@ members = [
     "mcp_resilience",
     "reference",
     "identity_wire",
+    "mime",
 ]

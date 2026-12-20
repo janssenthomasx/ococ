@@ -1,0 +1,4 @@
+name = "mime"
+deps = ["str_util"]
+entry = "src/mime.sla"
+oracle = "lib/mime.ml"
