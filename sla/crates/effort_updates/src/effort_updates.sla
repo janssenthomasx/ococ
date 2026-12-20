@@ -1,0 +1,893 @@
+// Effort_updates -- SLA port of lib/effort_updates.ml
+// (per-message reasoning-effort update support predicates and
+// marker lowering for Anthropic Messages / OpenAI Responses).
+//
+// Shapes: message kind 0 user, 1 assistant, 2 assistant tool
+// call, 3 tool result, 4 system, 5 effort marker. Protocol
+// 0 anthropic_messages, 1 mantle_messages, 2 wrapped_messages,
+// 3 openai_responses, 4 open_responses, 5 other. Option fields
+// are has_* flags; Message.json is the message crate Json.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../message/src/message.sla"
+@import "../../form_elicitation/src/form_elicitation.sla"
+
+fn eu_lit(s: string) -> Str { return str_from_string(s); }
+fn eu_len(s: Str) -> i64 { return s.len as i64; }
+fn eu_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+
+struct EuMessage {
+    kind: i64,
+    text: Str,
+    id: Str,
+    name: Str,
+    result: Json,
+    has_effort: bool,
+    effort: Str,
+    has_prev: bool,
+    prev: Str,
+}
+
+struct EuRequest {
+    model_id: Str,
+    provider: Str,
+    api_name: Str,
+    protocol: i64,
+    has_override: bool,
+    override: bool,
+    has_thinking: bool,
+    thinking: Str,
+    has_native_effort: bool,
+    native_effort: Str,
+    has_format: bool,
+    format: Json,
+    has_ctxmgmt: bool,
+    ctxmgmt: Json,
+    has_rmode: bool,
+    rmode: Str,
+    has_brmode: bool,
+    brmode: Str,
+    persistent: bool,
+    cache_auto: bool,
+    messages: Vec<EuMessage>,
+}
+
+fn eu_msg_user(text: Str) -> EuMessage {
+    return EuMessage { kind: 0, text: text, id: eu_lit(""), name: eu_lit(""), result: Json::Null, has_effort: false, effort: eu_lit(""), has_prev: false, prev: eu_lit("") };
+}
+
+fn eu_msg_assistant(text: Str) -> EuMessage {
+    return EuMessage { kind: 1, text: text, id: eu_lit(""), name: eu_lit(""), result: Json::Null, has_effort: false, effort: eu_lit(""), has_prev: false, prev: eu_lit("") };
+}
+
+fn eu_msg_tool_call(id: Str, name: Str) -> EuMessage {
+    return EuMessage { kind: 2, text: eu_lit(""), id: id, name: name, result: Json::Null, has_effort: false, effort: eu_lit(""), has_prev: false, prev: eu_lit("") };
+}
+
+fn eu_msg_tool_result(id: Str, name: Str, result: Json) -> EuMessage {
+    return EuMessage { kind: 3, text: eu_lit(""), id: id, name: name, result: result, has_effort: false, effort: eu_lit(""), has_prev: false, prev: eu_lit("") };
+}
+
+fn eu_msg_system(text: Str) -> EuMessage {
+    return EuMessage { kind: 4, text: text, id: eu_lit(""), name: eu_lit(""), result: Json::Null, has_effort: false, effort: eu_lit(""), has_prev: false, prev: eu_lit("") };
+}
+
+fn eu_msg_effort(has_effort: bool, effort: Str, has_prev: bool, prev: Str) -> EuMessage {
+    return EuMessage { kind: 5, text: eu_lit(""), id: eu_lit(""), name: eu_lit(""), result: Json::Null, has_effort: has_effort, effort: effort, has_prev: has_prev, prev: prev };
+}
+
+fn eu_is_effort(m: &EuMessage) -> bool { return m.kind == 5; }
+
+fn eu_strip_messages(messages: &Vec<EuMessage>) -> Vec<EuMessage> {
+    let kept: Vec<EuMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        if !eu_is_effort(&messages[i]) { kept.push(messages[i]); };
+        i = i + 1;
+    }
+    return kept;
+}
+
+fn eu_req_with_messages(r: &EuRequest, messages: Vec<EuMessage>) -> EuRequest {
+    return EuRequest {
+        model_id: r.model_id, provider: r.provider, api_name: r.api_name,
+        protocol: r.protocol, has_override: r.has_override, override: r.override,
+        has_thinking: r.has_thinking, thinking: r.thinking,
+        has_native_effort: r.has_native_effort, native_effort: r.native_effort,
+        has_format: r.has_format, format: r.format,
+        has_ctxmgmt: r.has_ctxmgmt, ctxmgmt: r.ctxmgmt,
+        has_rmode: r.has_rmode, rmode: r.rmode,
+        has_brmode: r.has_brmode, brmode: r.brmode,
+        persistent: r.persistent, cache_auto: r.cache_auto,
+        messages: messages,
+    };
+}
+
+fn eu_strip(request: &EuRequest) -> EuRequest {
+    let kept: Vec<EuMessage> = eu_strip_messages(&request.messages);
+    if len(kept) == len(request.messages) {
+        let msgs: Vec<EuMessage> = eu_clone_messages(&request.messages);
+        return eu_req_with_messages(request, msgs);
+    };
+    return eu_req_with_messages(request, kept);
+}
+
+// ---- claude_version ----
+
+struct EuClaudeVersion {
+    found: bool,
+    family: Str,
+    major: i64,
+    minor: i64,
+}
+
+fn eu_lower(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < eu_len(s) {
+        let b: i64 = eu_byte(s, i);
+        if b >= 65 && b <= 90 {
+            out = str_cat(out, str_sub(eu_lit("abcdefghijklmnopqrstuvwxyz"), (b - 65) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(s, i as u64, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn eu_is_digit(b: i64) -> bool { return b >= 48 && b <= 57; }
+fn eu_is_alpha(b: i64) -> bool { return b >= 97 && b <= 122; }
+
+fn eu_starts_at(s: Str, i: i64, prefix: Str) -> bool {
+    let m: i64 = eu_len(prefix);
+    if i + m > eu_len(s) { return false; };
+    return str_equal(str_sub(s, i as u64, m as u64), prefix);
+}
+
+fn eu_parse_int(s: Str, start: i64, stop: i64) -> i64 {
+    let v: i64 = 0;
+    let i: i64 = start;
+    while i < stop { v = v * 10 + (eu_byte(s, i) - 48); i = i + 1; }
+    return v;
+}
+
+fn eu_claude_version(id_in: Str) -> EuClaudeVersion {
+    let id: Str = eu_lower(id_in);
+    let n: i64 = eu_len(id);
+    let none: EuClaudeVersion = EuClaudeVersion { found: false, family: eu_lit(""), major: 0, minor: 0 };
+    let i: i64 = 0;
+    while i < n {
+        let boundary: bool = i == 0 || eu_byte(id, i - 1) == 46 || eu_byte(id, i - 1) == 47;
+        if boundary && eu_starts_at(id, i, eu_lit("claude-")) {
+            let j: i64 = i + 7;
+            while j < n && eu_is_alpha(eu_byte(id, j)) { j = j + 1; }
+            if j != i + 7 && j < n && eu_byte(id, j) == 45 {
+                let k: i64 = j + 1;
+                while k < n && eu_is_digit(eu_byte(id, k)) { k = k + 1; }
+                if k != j + 1 {
+                    let major: i64 = eu_parse_int(id, j + 1, k);
+                    let minor: i64 = 0;
+                    let after: i64 = k;
+                    if k < n && (eu_byte(id, k) == 46 || eu_byte(id, k) == 45) {
+                        let m: i64 = k + 1;
+                        while m < n && eu_is_digit(eu_byte(id, m)) && m - k <= 2 { m = m + 1; }
+                        if m > k + 1 && (m >= n || eu_byte(id, m) == 45 || eu_byte(id, m) == 58 || eu_byte(id, m) == 64) {
+                            minor = eu_parse_int(id, k + 1, m);
+                            after = m;
+                        };
+                    };
+                    if after >= n || eu_byte(id, after) == 45 || eu_byte(id, after) == 58 || eu_byte(id, after) == 64 {
+                        return EuClaudeVersion { found: true, family: str_sub(id, (i + 7) as u64, (j - i - 7) as u64), major: major, minor: minor };
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return none;
+}
+
+fn eu_is_thinking_off(request: &EuRequest) -> bool {
+    if !request.has_thinking { return false; };
+    return str_equal(request.thinking, eu_lit("disabled")) || str_equal(request.thinking, eu_lit("between_tools"));
+}
+
+fn eu_supports_anthropic(request: &EuRequest) -> bool {
+    if eu_is_thinking_off(request) { return false; };
+    if request.has_override { return request.override; };
+    let v: EuClaudeVersion = eu_claude_version(request.model_id);
+    if !v.found { return false; };
+    if str_equal(v.family, eu_lit("opus")) && v.major >= 5 { return true; };
+    return v.major > 5 || (v.major == 5 && v.minor >= 1);
+}
+
+fn eu_supports_mantle(request: &EuRequest) -> bool {
+    if !eu_supports_anthropic(request) { return false; };
+    if request.has_override { return true; };
+    let v: EuClaudeVersion = eu_claude_version(request.model_id);
+    if !v.found { return false; };
+    return v.major > 5 || (v.major == 5 && v.minor >= 1);
+}
+
+fn eu_gpt_major(id_in: Str) -> i64 {
+    let id: Str = eu_lower(id_in);
+    let n: i64 = eu_len(id);
+    let i: i64 = 0;
+    while i + 4 <= n {
+        let boundary: bool = i == 0 || eu_byte(id, i - 1) == 47;
+        if boundary && eu_starts_at(id, i, eu_lit("gpt-")) {
+            let k: i64 = i + 4;
+            while k < n && eu_is_digit(eu_byte(id, k)) { k = k + 1; }
+            if k != i + 4 {
+                let major: i64 = eu_parse_int(id, i + 4, k);
+                let after: i64 = k;
+                if k < n && eu_byte(id, k) == 46 {
+                    let m: i64 = k + 1;
+                    while m < n && eu_is_digit(eu_byte(id, m)) { m = m + 1; }
+                    if m > k + 1 { after = m; };
+                };
+                if after >= n || eu_byte(id, after) == 45 { return major; };
+            };
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn eu_supports_openai_responses(request: &EuRequest) -> bool {
+    if request.has_ctxmgmt { return false; };
+    if request.persistent { return false; };
+    if request.has_rmode && str_equal(request.rmode, eu_lit("pro")) { return false; };
+    if request.has_brmode && str_equal(request.brmode, eu_lit("pro")) { return false; };
+    if request.has_override { return request.override; };
+    return eu_gpt_major(request.model_id) >= 6;
+}
+
+fn eu_supports(request: &EuRequest) -> bool {
+    if request.protocol == 0 { return eu_supports_anthropic(request); };
+    if request.protocol == 1 { return eu_supports_mantle(request); };
+    if request.protocol == 2 || request.protocol == 4 {
+        return request.has_override && request.override;
+    };
+    if request.protocol == 3 { return eu_supports_openai_responses(request); };
+    return false;
+}
+
+fn eu_apply(request: &EuRequest) -> EuRequest {
+    if eu_supports(request) {
+        let msgs: Vec<EuMessage> = eu_clone_messages(&request.messages);
+        return eu_req_with_messages(request, msgs);
+    };
+    return eu_strip(request);
+}
+
+fn eu_apply_messages(request: &EuRequest) -> Vec<EuMessage> {
+    if eu_supports(request) { return eu_clone_messages(&request.messages); };
+    return eu_strip_messages(&request.messages);
+}
+
+struct EuResolve {
+    request: EuRequest,
+    has_frozen: bool,
+    frozen: Str,
+}
+
+struct EuResolveMsgs {
+    messages: Vec<EuMessage>,
+    has_frozen: bool,
+    frozen: Str,
+}
+
+fn eu_resolve_messages(messages: &Vec<EuMessage>, has_current: bool, current: Str) -> EuResolveMsgs {
+    let count: i64 = 0;
+    let i: i64 = 0;
+    let last_has: bool = false;
+    let last: Str = eu_lit("");
+    let first_has_prev: bool = false;
+    let first_prev: Str = eu_lit("");
+    while i < len(messages) {
+        if eu_is_effort(&messages[i]) {
+            if count == 0 {
+                first_has_prev = messages[i].has_prev;
+                first_prev = messages[i].prev;
+            };
+            last_has = messages[i].has_effort;
+            last = messages[i].effort;
+            count = count + 1;
+        };
+        i = i + 1;
+    }
+    if count == 0 {
+        return EuResolveMsgs { messages: eu_clone_messages(messages), has_frozen: has_current, frozen: current };
+    };
+    let same: bool = last_has == has_current && (!last_has || str_equal(last, current));
+    if !same {
+        return EuResolveMsgs { messages: eu_strip_messages(messages), has_frozen: has_current, frozen: current };
+    };
+    return EuResolveMsgs { messages: eu_clone_messages(messages), has_frozen: first_has_prev, frozen: first_prev };
+}
+
+fn eu_clone_messages(messages: &Vec<EuMessage>) -> Vec<EuMessage> {
+    let out: Vec<EuMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(messages) { out.push(messages[i]); i = i + 1; }
+    return out;
+}
+
+fn eu_resolve(request: &EuRequest, has_current: bool, current: Str) -> EuResolve {
+    let r: EuResolveMsgs = eu_resolve_messages(&request.messages, has_current, current);
+    return EuResolve { request: eu_req_with_messages(request, r.messages), has_frozen: r.has_frozen, frozen: r.frozen };
+}
+
+// ---- normalize_tool_history ----
+
+// normalize_tool_history as an index permutation first (the
+// pending/held bookkeeping is pure i64/Str logic), then one
+// materialization pass.
+struct EuNormPerm {
+    order: Vec<i64>,
+    pending: Vec<Str>,
+    held: Vec<i64>,
+}
+
+fn eu_norm_perm_release(state: EuNormPerm) -> EuNormPerm {
+    if len(state.pending) == 0 {
+        let h: i64 = 0;
+        while h < len(state.held) { state.order.push(state.held[h]); h = h + 1; }
+        state.held = Vec::new();
+    };
+    return state;
+}
+
+fn eu_norm_perm_result(state: EuNormPerm, idx: i64, id: Str) -> EuNormPerm {
+    let kept: Vec<Str> = Vec::new();
+    let p: i64 = 0;
+    while p < len(state.pending) {
+        if !str_equal(state.pending[p], id) { kept.push(state.pending[p]); };
+        p = p + 1;
+    }
+    state.pending = kept;
+    state.order.push(idx);
+    return eu_norm_perm_release(state);
+}
+
+fn eu_norm_perm_step(state: EuNormPerm, messages: &Vec<EuMessage>, idx: i64) -> EuNormPerm {
+    let kind: i64 = messages[idx].kind;
+    if kind == 3 { return eu_norm_perm_result(state, idx, messages[idx].id); };
+    if (kind == 4 || kind == 5) && len(state.pending) > 0 {
+        state.held.push(idx);
+        return state;
+    };
+    state.order.push(idx);
+    if kind == 2 { state.pending.push(messages[idx].id); };
+    return state;
+}
+
+fn eu_normalize(messages: &Vec<EuMessage>) -> Vec<EuMessage> {
+    let state: EuNormPerm = EuNormPerm { order: Vec::new(), pending: Vec::new(), held: Vec::new() };
+    let i: i64 = 0;
+    while i < len(messages) {
+        state = eu_norm_perm_step(state, messages, i);
+        i = i + 1;
+    }
+    let h: i64 = 0;
+    while h < len(state.held) { state.order.push(state.held[h]); h = h + 1; }
+    let out: Vec<EuMessage> = Vec::new();
+    let j: i64 = 0;
+    while j < len(state.order) { out.push(messages[state.order[j]]); j = j + 1; }
+    return out;
+}
+
+// ---- Message.json printing (json_to_string) ----
+
+fn eu_escape_s(s: Str) -> Str {
+    // OCaml %S: quoted, String.escaped body.
+    let out: Str = eu_lit("\"");
+    let i: i64 = 0;
+    while i < eu_len(s) {
+        let b: i64 = eu_byte(s, i);
+        if b == 34 { out = str_cat(out, eu_lit("\\\"")); }
+        else if b == 92 { out = str_cat(out, eu_lit("\\\\")); }
+        else if b == 10 { out = str_cat(out, eu_lit("\\n")); }
+        else if b == 13 { out = str_cat(out, eu_lit("\\r")); }
+        else if b == 9 { out = str_cat(out, eu_lit("\\t")); }
+        else if b < 32 || b > 126 {
+            let d: Str = str_from_string(format("{}", b));
+            if b < 10 { d = str_cat(eu_lit("00"), d); }
+            else if b < 100 { d = str_cat(eu_lit("0"), d); };
+            out = str_cat(str_cat(out, eu_lit("\\")), d);
+        }
+        else { out = str_cat(out, str_sub(s, i as u64, 1)); };
+        i = i + 1;
+    }
+    return str_cat(out, eu_lit("\""));
+}
+
+fn eu_json_to_string(j: &Json) -> Str {
+    return match j {
+        Json::Null => { eu_lit("null") },
+        Json::Bool(b) => { if b { eu_lit("true") } else { eu_lit("false") } },
+        Json::Int(i) => { str_from_string(format("{}", i)) },
+        Json::Float(bits) => { fe_g6(bits) },
+        Json::Text(s) => { eu_escape_s(s) },
+        Json::Arr(items) => {
+            let out: Str = eu_lit("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, eu_lit(",")); };
+                out = str_cat(out, eu_json_to_string(&items[i]));
+                i = i + 1;
+            }
+            str_cat(out, eu_lit("]"))
+        },
+        Json::Obj(fields) => {
+            let out: Str = eu_lit("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, eu_lit(",")); };
+                out = str_cat(out, eu_escape_s(fields[i].key));
+                out = str_cat(out, eu_lit(":"));
+                out = str_cat(out, eu_json_to_string(&fields[i].value));
+                i = i + 1;
+            }
+            str_cat(out, eu_lit("}"))
+        }
+    };
+}
+
+fn eu_obj(fields: Vec<JsonField>) -> Json { return Json::Obj(fields); }
+fn eu_str(s: Str) -> Json { return Json::Text(s); }
+fn eu_f(key: Str, value: Json) -> JsonField { return JsonField { key: key, value: value }; }
+
+fn eu_fields1(k1: Str, v1: Json) -> Vec<JsonField> {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(eu_f(k1, v1));
+    return f;
+}
+
+fn eu_fields2(k1: Str, v1: Json, k2: Str, v2: Json) -> Vec<JsonField> {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(eu_f(k1, v1));
+    f.push(eu_f(k2, v2));
+    return f;
+}
+
+fn eu_fields3(k1: Str, v1: Json, k2: Str, v2: Json, k3: Str, v3: Json) -> Vec<JsonField> {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(eu_f(k1, v1));
+    f.push(eu_f(k2, v2));
+    f.push(eu_f(k3, v3));
+    return f;
+}
+
+fn eu_arr1(a: Json) -> Json {
+    let v: Vec<Json> = Vec::new();
+    v.push(a);
+    return Json::Arr(v);
+}
+
+fn eu_find_field(fields: &Vec<JsonField>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn eu_role_is(fields: &Vec<JsonField>, role: Str) -> bool {
+    let i: i64 = eu_find_field(fields, eu_lit("role"));
+    if i < 0 { return false; };
+    return match fields[i].value {
+        Json::Text(s) => { str_equal(s, role) },
+        _ => { false }
+    };
+}
+
+fn eu_type_is(fields: &Vec<JsonField>, ty: Str) -> bool {
+    let i: i64 = eu_find_field(fields, eu_lit("type"));
+    if i < 0 { return false; };
+    return match fields[i].value {
+        Json::Text(s) => { str_equal(s, ty) },
+        _ => { false }
+    };
+}
+
+fn eu_supports_native_system_updates(request: &EuRequest) -> bool {
+    let v: EuClaudeVersion = eu_claude_version(request.model_id);
+    if !v.found { return false; };
+    if str_equal(v.family, eu_lit("opus")) && v.major == 4 { return v.minor >= 8; };
+    return v.major >= 5;
+}
+
+// ---- Anthropic lowering ----
+
+struct EuAnthropicOut {
+    messages: Json,
+    has_output_config: bool,
+    output_config: Json,
+}
+
+fn eu_text_block(text: Str, has_cache: bool, cache: Json) -> Json {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(eu_f(eu_lit("type"), eu_str(eu_lit("text"))));
+    f.push(eu_f(eu_lit("text"), eu_str(text)));
+    if has_cache { f.push(eu_f(eu_lit("cache_control"), cache)); };
+    return eu_obj(f);
+}
+
+fn eu_accepts_native(out: &Vec<Json>) -> bool {
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        let is_obj: bool = match out[i] { Json::Obj(f) => { true }, _ => { false } };
+        if is_obj {
+            let fields: Vec<JsonField> = match out[i] { Json::Obj(f) => { f }, _ => { Vec::new() } };
+            if !eu_role_is(&fields, eu_lit("system")) {
+                return eu_role_is(&fields, eu_lit("user"));
+            };
+        };
+        i = i - 1;
+    }
+    return false;
+}
+
+fn eu_last_user_content(out: &Vec<Json>) -> i64 {
+    // index of last element if it is a user object, else -1
+    if len(out) == 0 { return -1; };
+    let last: i64 = len(out) - 1;
+    return match out[last] {
+        Json::Obj(f) => { if eu_role_is(&f, eu_lit("user")) { last } else { -1 } },
+        _ => { -1 }
+    };
+}
+
+fn eu_content_blocks(fields: &Vec<JsonField>) -> Vec<Json> {
+    let i: i64 = eu_find_field(fields, eu_lit("content"));
+    if i < 0 { return Vec::new(); };
+    return match fields[i].value {
+        Json::Arr(blocks) => { blocks },
+        _ => { Vec::new() }
+    };
+}
+
+fn eu_has_content_array(fields: &Vec<JsonField>) -> bool {
+    let i: i64 = eu_find_field(fields, eu_lit("content"));
+    if i < 0 { return false; };
+    return match fields[i].value { Json::Arr(b) => { true }, _ => { false } };
+}
+
+fn eu_release_native(out: Vec<Json>, text: Str) -> Vec<Json> {
+    let block: Json = eu_obj(eu_fields3(eu_lit("type"), eu_str(eu_lit("text")), eu_lit("text"), eu_str(text), eu_lit("cache_control"), Json::Null));
+    out.push(eu_obj(eu_fields2(eu_lit("role"), eu_str(eu_lit("system")), eu_lit("content"), eu_arr1(block))));
+    return out;
+}
+
+fn eu_append_block_to_user(out: Vec<Json>, li: i64, block: Json) -> Vec<Json> {
+    let fields: Vec<JsonField> = match out[li] { Json::Obj(f) => { f }, _ => { Vec::new() } };
+    let blocks: Vec<Json> = Vec::new();
+    if eu_has_content_array(&fields) {
+        let existing: Vec<Json> = eu_content_blocks(&fields);
+        let b: i64 = 0;
+        while b < len(existing) { blocks.push(existing[b]); b = b + 1; }
+    };
+    blocks.push(block);
+    out[li] = eu_obj(eu_fields2(eu_lit("role"), eu_str(eu_lit("user")), eu_lit("content"), Json::Arr(blocks)));
+    return out;
+}
+
+fn eu_release_wrapped(out: Vec<Json>, text: Str) -> Vec<Json> {
+    let block: Json = eu_text_block(text, false, Json::Null);
+    let li: i64 = eu_last_user_content(&out);
+    if li >= 0 { return eu_append_block_to_user(out, li, block); };
+    out.push(eu_obj(eu_fields2(eu_lit("role"), eu_str(eu_lit("user")), eu_lit("content"), eu_arr1(block))));
+    return out;
+}
+
+fn eu_release_held(out: Vec<Json>, held: &Vec<Str>) -> Vec<Json> {
+    let native: bool = eu_accepts_native(&out);
+    let h: i64 = 0;
+    while h < len(held) {
+        if native { out = eu_release_native(out, held[h]); }
+        else { out = eu_release_wrapped(out, held[h]); };
+        h = h + 1;
+    }
+    return out;
+}
+
+fn eu_tail_index(messages: &Vec<EuMessage>, cache_auto: bool) -> i64 {
+    if !cache_auto { return -1; };
+    let i: i64 = len(messages) - 1;
+    while i >= 0 {
+        if messages[i].kind != 5 { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn eu_tool_result_content(result: &Json) -> Str {
+    return match result {
+        Json::Text(s) => { s },
+        _ => { eu_json_to_string(result) }
+    };
+}
+
+fn eu_all_tool_result_blocks(blocks: &Vec<Json>) -> bool {
+    let i: i64 = 0;
+    while i < len(blocks) {
+        let ok: bool = match blocks[i] {
+            Json::Obj(f) => { eu_type_is(&f, eu_lit("tool_result")) },
+            _ => { false }
+        };
+        if !ok { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+struct EuAnthState {
+    out: Vec<Json>,
+    held: Vec<Str>,
+}
+
+fn eu_anth_effort(state: EuAnthState, m: &EuMessage) -> EuAnthState {
+    let eff: Str = eu_lit("high");
+    if m.has_effort { eff = m.effort; };
+    let oc: Json = eu_obj(eu_fields1(eu_lit("effort"), eu_str(eff)));
+    state.out.push(eu_obj(eu_fields3(eu_lit("role"), eu_str(eu_lit("system")), eu_lit("content"), Json::Arr(Vec::new()), eu_lit("output_config"), oc)));
+    return state;
+}
+
+fn eu_anth_system(state: EuAnthState, m: &EuMessage, hold: bool) -> EuAnthState {
+    state.held.push(m.text);
+    if !hold {
+        state.out = eu_release_held(state.out, &state.held);
+        state.held = Vec::new();
+    };
+    return state;
+}
+
+fn eu_anth_user(state: EuAnthState, m: &EuMessage, tail_hit: bool) -> EuAnthState {
+    let cache: Json = eu_obj(eu_fields1(eu_lit("type"), eu_str(eu_lit("ephemeral"))));
+    let block: Json = eu_text_block(m.text, tail_hit, cache);
+    state.out.push(eu_obj(eu_fields2(eu_lit("role"), eu_str(eu_lit("user")), eu_lit("content"), eu_arr1(block))));
+    return state;
+}
+
+fn eu_anth_assistant(state: EuAnthState, m: &EuMessage) -> EuAnthState {
+    state.out = eu_release_held(state.out, &state.held);
+    state.held = Vec::new();
+    state.out.push(eu_obj(eu_fields2(eu_lit("role"), eu_str(eu_lit("assistant")), eu_lit("content"), eu_arr1(eu_text_block(m.text, false, Json::Null)))));
+    return state;
+}
+
+fn eu_tool_use_block(id: Str, name: Str) -> Json {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(eu_f(eu_lit("type"), eu_str(eu_lit("tool_use"))));
+    f.push(eu_f(eu_lit("id"), eu_str(id)));
+    f.push(eu_f(eu_lit("name"), eu_str(name)));
+    f.push(eu_f(eu_lit("input"), eu_obj(Vec::new())));
+    return eu_obj(f);
+}
+
+fn eu_anth_tool_call(state: EuAnthState, m: &EuMessage) -> EuAnthState {
+    state.out = eu_release_held(state.out, &state.held);
+    state.held = Vec::new();
+    state.out.push(eu_obj(eu_fields2(eu_lit("role"), eu_str(eu_lit("assistant")), eu_lit("content"), eu_arr1(eu_tool_use_block(m.id, m.name)))));
+    return state;
+}
+
+fn eu_anth_tool_result(state: EuAnthState, m: &EuMessage) -> EuAnthState {
+    let content: Str = eu_tool_result_content(&m.result);
+    let block: Json = eu_obj(eu_fields3(eu_lit("type"), eu_str(eu_lit("tool_result")), eu_lit("tool_use_id"), eu_str(m.id), eu_lit("content"), eu_str(content)));
+    let li: i64 = eu_last_user_content(&state.out);
+    if li >= 0 {
+        let fields: Vec<JsonField> = match state.out[li] { Json::Obj(f) => { f }, _ => { Vec::new() } };
+        if eu_has_content_array(&fields) {
+            let existing: Vec<Json> = eu_content_blocks(&fields);
+            if eu_all_tool_result_blocks(&existing) {
+                return EuAnthState { out: eu_append_block_to_user(state.out, li, block), held: state.held };
+            };
+        };
+    };
+    state.out.push(eu_obj(eu_fields2(eu_lit("role"), eu_str(eu_lit("user")), eu_lit("content"), eu_arr1(block))));
+    return state;
+}
+
+fn eu_anth_step(state: EuAnthState, m: &EuMessage, hold: bool, tail_hit: bool) -> EuAnthState {
+    if m.kind == 5 { return eu_anth_effort(state, m); };
+    if m.kind == 4 { return eu_anth_system(state, m, hold); };
+    if m.kind == 0 { return eu_anth_user(state, m, tail_hit); };
+    if m.kind == 1 { return eu_anth_assistant(state, m); };
+    if m.kind == 2 { return eu_anth_tool_call(state, m); };
+    return eu_anth_tool_result(state, m);
+}
+
+fn eu_compile_anthropic(request_in: &EuRequest) -> EuAnthropicOut {
+    let applied: Vec<EuMessage> = eu_apply_messages(request_in);
+    let normalized: Vec<EuMessage> = eu_normalize(&applied);
+    let resolved: EuResolveMsgs = eu_resolve_messages(&normalized, request_in.has_native_effort, request_in.native_effort);
+    let r: EuRequest = eu_req_with_messages(request_in, resolved.messages);
+    let hold: bool = eu_supports_native_system_updates(&r);
+    let tail: i64 = eu_tail_index(&r.messages, r.cache_auto);
+    let state: EuAnthState = EuAnthState { out: Vec::new(), held: Vec::new() };
+    let index: i64 = 0;
+    while index < len(r.messages) {
+        state = eu_anth_step(state, &r.messages[index], hold, tail == index);
+        index = index + 1;
+    }
+    let out: Vec<Json> = eu_release_held(state.out, &state.held);
+    let has_oc: bool = resolved.has_frozen || r.has_format;
+    let oc_fields: Vec<JsonField> = Vec::new();
+    if resolved.has_frozen { oc_fields.push(eu_f(eu_lit("effort"), eu_str(resolved.frozen))); };
+    if r.has_format { oc_fields.push(eu_f(eu_lit("format"), r.format)); };
+    return EuAnthropicOut { messages: Json::Arr(out), has_output_config: has_oc, output_config: eu_obj(oc_fields) };
+}
+
+fn eu_anthropic_betas(messages_json: &Json, has_existing: bool, existing: Str) -> Vec<Str> {
+    let betas: Vec<Str> = Vec::new();
+    betas.push(eu_lit("interleaved-thinking-2025-05-14"));
+    let has_marker: bool = match messages_json {
+        Json::Arr(messages) => {
+            let found: bool = false;
+            let i: i64 = 0;
+            while i < len(messages) {
+                let hit: bool = match messages[i] {
+                    Json::Obj(f) => { eu_role_is(&f, eu_lit("system")) && eu_find_field(&f, eu_lit("output_config")) >= 0 },
+                    _ => { false }
+                };
+                if hit { found = true; };
+                i = i + 1;
+            }
+            found
+        },
+        _ => { false }
+    };
+    if has_marker { betas.push(eu_lit("mid-conversation-output-config-2026-07-01")); };
+    let all: Vec<Str> = Vec::new();
+    if has_existing {
+        let start: i64 = 0;
+        let i: i64 = 0;
+        while i <= eu_len(existing) {
+            if i == eu_len(existing) || eu_byte(existing, i) == 44 {
+                let piece: Str = fe_trim(str_sub(existing, start as u64, (i - start) as u64));
+                if eu_len(piece) > 0 { all.push(piece); };
+                start = i + 1;
+            };
+            i = i + 1;
+        }
+    };
+    let b: i64 = 0;
+    while b < len(betas) { all.push(betas[b]); b = b + 1; }
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(all) {
+        let seen: bool = false;
+        let j: i64 = 0;
+        while j < len(out) {
+            if str_equal(out[j], all[i]) { seen = true; };
+            j = j + 1;
+        }
+        if !seen { out.push(all[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- Responses lowering ----
+
+struct EuResponsesOut {
+    input: Json,
+    has_reasoning: bool,
+    reasoning: Json,
+}
+
+fn eu_resp_effort(input: Vec<Json>, m: &EuMessage) -> Vec<Json> {
+    if len(input) > 0 {
+        let last: i64 = len(input) - 1;
+        let is_update: bool = match input[last] {
+            Json::Obj(f) => { eu_type_is(&f, eu_lit("configuration_update")) },
+            _ => { false }
+        };
+        if is_update {
+            let kept: Vec<Json> = Vec::new();
+            let b: i64 = 0;
+            while b < last { kept.push(input[b]); b = b + 1; }
+            input = kept;
+        };
+    };
+    let eff: Str = eu_lit("medium");
+    if m.has_effort { eff = m.effort; };
+    let reasoning: Json = eu_obj(eu_fields1(eu_lit("effort"), eu_str(eff)));
+    input.push(eu_obj(eu_fields2(eu_lit("type"), eu_str(eu_lit("configuration_update")), eu_lit("reasoning"), reasoning)));
+    return input;
+}
+
+fn eu_resp_text_message(role: Str, block_type: Str, text: Str) -> Json {
+    let block: Json = eu_obj(eu_fields2(eu_lit("type"), eu_str(block_type), eu_lit("text"), eu_str(text)));
+    return eu_obj(eu_fields3(eu_lit("type"), eu_str(eu_lit("message")), eu_lit("role"), eu_str(role), eu_lit("content"), eu_arr1(block)));
+}
+
+fn eu_resp_tool_call(m: &EuMessage) -> Json {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(eu_f(eu_lit("type"), eu_str(eu_lit("function_call"))));
+    f.push(eu_f(eu_lit("call_id"), eu_str(m.id)));
+    f.push(eu_f(eu_lit("name"), eu_str(m.name)));
+    f.push(eu_f(eu_lit("arguments"), eu_str(eu_lit("{}"))));
+    return eu_obj(f);
+}
+
+fn eu_resp_developer(m: &EuMessage) -> Json {
+    return eu_obj(eu_fields3(eu_lit("type"), eu_str(eu_lit("message")), eu_lit("role"), eu_str(eu_lit("developer")), eu_lit("content"), eu_str(m.text)));
+}
+
+fn eu_resp_tool_output(m: &EuMessage) -> Json {
+    return eu_obj(eu_fields3(eu_lit("type"), eu_str(eu_lit("function_call_output")), eu_lit("call_id"), eu_str(m.id), eu_lit("output"), eu_str(eu_tool_result_content(&m.result))));
+}
+
+fn eu_resp_step_a(input: Vec<Json>, m: &EuMessage) -> Vec<Json> {
+    if m.kind == 5 { return eu_resp_effort(input, m); };
+    if m.kind == 0 { input.push(eu_resp_text_message(eu_lit("user"), eu_lit("input_text"), m.text)); return input; };
+    input.push(eu_resp_text_message(eu_lit("assistant"), eu_lit("output_text"), m.text));
+    return input;
+}
+
+fn eu_resp_step_b(input: Vec<Json>, m: &EuMessage) -> Vec<Json> {
+    if m.kind == 4 { input.push(eu_resp_developer(m)); return input; };
+    if m.kind == 2 { input.push(eu_resp_tool_call(m)); return input; };
+    input.push(eu_resp_tool_output(m));
+    return input;
+}
+
+fn eu_resp_step(input: Vec<Json>, m: &EuMessage) -> Vec<Json> {
+    if m.kind == 5 || m.kind == 0 || m.kind == 1 { return eu_resp_step_a(input, m); };
+    return eu_resp_step_b(input, m);
+}
+
+fn eu_compile_responses(request_in: &EuRequest) -> EuResponsesOut {
+    let applied: Vec<EuMessage> = eu_apply_messages(request_in);
+    let normalized: Vec<EuMessage> = eu_normalize(&applied);
+    let resolved: EuResolveMsgs = eu_resolve_messages(&normalized, request_in.has_native_effort, request_in.native_effort);
+    let r: EuRequest = eu_req_with_messages(request_in, resolved.messages);
+    let input: Vec<Json> = Vec::new();
+    let index: i64 = 0;
+    while index < len(r.messages) {
+        input = eu_resp_step(input, &r.messages[index]);
+        index = index + 1;
+    }
+    let has_reasoning: bool = resolved.has_frozen || r.has_rmode;
+    let rf: Vec<JsonField> = Vec::new();
+    if resolved.has_frozen { rf.push(eu_f(eu_lit("effort"), eu_str(resolved.frozen))); };
+    if r.has_rmode { rf.push(eu_f(eu_lit("mode"), eu_str(r.rmode))); };
+    return EuResponsesOut { input: Json::Arr(input), has_reasoning: has_reasoning, reasoning: eu_obj(rf) };
+}
+
+fn eu_compact_trigger_input(request: &EuRequest) -> EuResponsesOut {
+    let out: EuResponsesOut = eu_compile_responses(request);
+    let items: Vec<Json> = match out.input { Json::Arr(a) => { a }, _ => { Vec::new() } };
+    items.push(eu_obj(eu_fields1(eu_lit("type"), eu_str(eu_lit("compaction_trigger")))));
+    return EuResponsesOut { input: Json::Arr(items), has_reasoning: out.has_reasoning, reasoning: out.reasoning };
+}
+
+fn eu_compact_endpoint_input(request: &EuRequest) -> EuResponsesOut {
+    let stripped: EuRequest = eu_strip(request);
+    return eu_compile_responses(&stripped);
+}
+
+fn eu_wrapped_protocol(api_name: Str) -> i64 {
+    if str_equal(api_name, eu_lit("messages")) { return 2; };
+    return 4;
+}
+
+fn eu_wrapped_apis_count() -> i64 { return 8; }
+
+fn eu_wrapped_api(i: i64) -> Str {
+    if i == 0 { return eu_lit("alibaba:messages"); };
+    if i == 1 { return eu_lit("alibaba:responses"); };
+    if i == 2 { return eu_lit("meta:messages"); };
+    if i == 3 { return eu_lit("meta:responses"); };
+    if i == 4 { return eu_lit("openrouter:responses"); };
+    if i == 5 { return eu_lit("xai:responses"); };
+    if i == 6 { return eu_lit("zai-coding-plan:messages"); };
+    return eu_lit("zai-coding-plan:responses");
+}

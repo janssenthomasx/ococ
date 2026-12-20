@@ -21,6 +21,7 @@ members = [
     "model_ref",
     "message",
     "error_summary",
+    "effort_updates",
     "config_model",
     "codemode_inventory",
     "pty_protocol",

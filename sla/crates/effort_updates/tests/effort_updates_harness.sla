@@ -1,0 +1,597 @@
+fn h_p3_case4_push0(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_effort(true, h_lit("low"), true, h_lit("high")));
+    return v;
+}
+
+fn h_p3_case4_push1(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_user(h_lit("hi")));
+    return v;
+}
+
+fn h_p3_case4_push2(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_effort(true, h_lit("medium"), true, h_lit("low")));
+    return v;
+}
+
+fn h_p3_case9_push0(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_tool_call(h_lit("a"), h_lit("x")));
+    return v;
+}
+
+fn h_p3_case9_push1(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_tool_call(h_lit("b"), h_lit("y")));
+    return v;
+}
+
+fn h_p3_case9_push2(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_system(h_lit("held")));
+    return v;
+}
+
+fn h_p3_case9_push3(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_tool_result(h_lit("a"), h_lit("x"), Json::Int(1)));
+    return v;
+}
+
+fn h_p3_case9_push4(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_system(h_lit("still held")));
+    return v;
+}
+
+fn h_p3_case9_push5(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_tool_result(h_lit("b"), h_lit("y"), Json::Int(2)));
+    return v;
+}
+
+fn h_p3_case9_push6(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_user(h_lit("after")));
+    return v;
+}
+
+fn h_p3_case10_push0(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_tool_call(h_lit("a"), h_lit("x")));
+    return v;
+}
+
+fn h_p3_case10_push1(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_effort(true, h_lit("low"), false, h_lit("")));
+    return v;
+}
+
+fn h_p3_case11_push0(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_system(h_lit("free")));
+    return v;
+}
+
+fn h_p3_case11_push1(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_user(h_lit("hi")));
+    return v;
+}
+
+// effort_updates differential harness: same case list as
+// effort_updates_oracle.ml.
+@import "../src/effort_updates.sla"
+
+fn h_lit(s: string) -> Str { return str_from_string(s); }
+
+fn h_hex2(b: i64) -> Str {
+    let digits: Str = h_lit("0123456789abcdef");
+    return str_cat(str_sub(digits, (b / 16) as u64, 1), str_sub(digits, (b % 16) as u64, 1));
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < eu_len(s) {
+        let b: i64 = eu_byte(s, i);
+        if b == 92 { out = str_cat(out, h_lit("\\\\")); }
+        else if b == 10 { out = str_cat(out, h_lit("\\n")); }
+        else if b == 13 { out = str_cat(out, h_lit("\\r")); }
+        else if b == 9 { out = str_cat(out, h_lit("\\t")); }
+        else if b < 32 || b > 126 { out = str_cat(str_cat(out, h_lit("\\x")), h_hex2(b)); }
+        else { out = str_cat(out, str_sub(s, i as u64, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_p(label: Str, value: Str) { str_println(str_cat(str_cat(label, h_lit("=")), h_esc(value))); }
+fn h_pb(label: Str, value: bool) { if value { h_p(label, h_lit("true")); } else { h_p(label, h_lit("false")); }; }
+
+fn h_show_msg(m: &EuMessage) -> Str {
+    if m.kind == 0 { return str_cat(h_lit("user:"), m.text); };
+    if m.kind == 1 { return str_cat(h_lit("assistant:"), m.text); };
+    if m.kind == 2 { return str_cat(str_cat(str_cat(h_lit("call:"), m.id), h_lit(":")), m.name); };
+    if m.kind == 3 { return str_cat(str_cat(str_cat(str_cat(h_lit("result:"), m.id), h_lit(":")), str_cat(m.name, h_lit(":"))), eu_json_to_string(&m.result)); };
+    if m.kind == 4 { return str_cat(h_lit("system:"), m.text); };
+    let e: Str = h_lit("-");
+    if m.has_effort { e = m.effort; };
+    let pv: Str = h_lit("-");
+    if m.has_prev { pv = m.prev; };
+    return str_cat(str_cat(str_cat(h_lit("effort:"), e), h_lit(":")), pv);
+}
+
+fn h_show_msgs(msgs: &Vec<EuMessage>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(msgs) {
+        if i > 0 { out = str_cat(out, h_lit("|")); };
+        out = str_cat(out, h_show_msg(&msgs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_req(model_id: Str, protocol: i64, messages: Vec<EuMessage>) -> EuRequest {
+    return EuRequest {
+        model_id: model_id, provider: h_lit(""), api_name: h_lit(""), protocol: protocol,
+        has_override: false, override: false, has_thinking: false, thinking: h_lit(""),
+        has_native_effort: false, native_effort: h_lit(""), has_format: false, format: Json::Null,
+        has_ctxmgmt: false, ctxmgmt: Json::Null, has_rmode: false, rmode: h_lit(""),
+        has_brmode: false, brmode: h_lit(""), persistent: false, cache_auto: false,
+        messages: messages,
+    };
+}
+
+fn h_msgs0() -> Vec<EuMessage> { return Vec::new(); }
+
+
+
+
+fn h_am_p1_0(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_system(h_lit("be brief")));
+    return v;
+}
+
+fn h_am_p1_1(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_user(h_lit("hello")));
+    return v;
+}
+
+fn h_am_p2_0(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_tool_call(h_lit("t1"), h_lit("read")));
+    return v;
+}
+
+fn h_am_p2_1(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_effort(true, h_lit("low"), true, h_lit("high")));
+    return v;
+}
+
+fn h_am_p3_0(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_tool_result(h_lit("t1"), h_lit("read"), Json::Text(h_lit("file body"))));
+    return v;
+}
+
+fn h_am_p3_1(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_assistant(h_lit("done")));
+    return v;
+}
+
+fn h_am_p3_2(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_user(h_lit("thanks")));
+    return v;
+}
+
+fn h_anthropic_msgs() -> Vec<EuMessage> {
+    return h_am_p3_2(h_am_p3_1(h_am_p3_0(h_am_p2_1(h_am_p2_0(h_am_p1_1(h_am_p1_0(Vec::new())))))));
+}
+
+
+
+
+fn h_rm_p1_0(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_system(h_lit("be brief")));
+    return v;
+}
+
+fn h_rm_p1_1(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_user(h_lit("hello")));
+    return v;
+}
+
+fn h_rm_p2_0(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_effort(true, h_lit("low"), true, h_lit("medium")));
+    return v;
+}
+
+fn h_rm_p2_1(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_effort(true, h_lit("high"), true, h_lit("low")));
+    return v;
+}
+
+fn h_rm_p3_0(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_tool_call(h_lit("t1"), h_lit("read")));
+    return v;
+}
+
+fn h_rm_p3_1(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    let arr: Vec<Json> = Vec::new();
+    arr.push(Json::Int(1));
+    v.push(eu_msg_tool_result(h_lit("t1"), h_lit("read"), Json::Arr(arr)));
+    return v;
+}
+
+fn h_rm_p3_2(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_assistant(h_lit("done")));
+    return v;
+}
+
+fn h_resp_msgs() -> Vec<EuMessage> {
+    return h_rm_p3_2(h_rm_p3_1(h_rm_p3_0(h_rm_p2_1(h_rm_p2_0(h_rm_p1_1(h_rm_p1_0(Vec::new())))))));
+}
+
+fn h_cv(label: Str, id: Str) {
+    let v: EuClaudeVersion = eu_claude_version(id);
+    if v.found {
+        h_p(label, str_cat(str_cat(str_cat(v.family, h_lit(":")), str_cat(str_from_string(format("{}", v.major)), h_lit(":"))), str_from_string(format("{}", v.minor))));
+    } else {
+        h_p(label, h_lit("none"));
+    };
+}
+
+fn h_part1() {
+    h_cv(h_lit("cv_opus5"), h_lit("claude-opus-5"));
+    h_cv(h_lit("cv_opus51"), h_lit("claude-opus-5.1"));
+    h_cv(h_lit("cv_sonnet45"), h_lit("claude-sonnet-4-5"));
+    h_cv(h_lit("cv_gateway"), h_lit("anthropic/claude-opus-5.1-20260101"));
+    h_cv(h_lit("cv_vertex"), h_lit("claude-opus-4-8@20260101"));
+    h_cv(h_lit("cv_date_minor"), h_lit("claude-sonnet-5-20260101"));
+    h_cv(h_lit("cv_haiku"), h_lit("claude-haiku-4.5"));
+    h_cv(h_lit("cv_upper"), h_lit("CLAUDE-OPUS-5.2"));
+    h_cv(h_lit("cv_notclaude"), h_lit("gpt-6"));
+    h_cv(h_lit("cv_nodash"), h_lit("claudeopus-5"));
+    h_cv(h_lit("cv_minor3"), h_lit("claude-opus-5.123"));
+    h_cv(h_lit("cv_colon"), h_lit("claude-opus-5:beta"));
+}
+
+fn h_sup(label: Str, r: EuRequest) { h_pb(label, eu_supports(&r)); }
+
+fn h_part2() {
+    h_sup(h_lit("sup_opus5"), h_req(h_lit("claude-opus-5"), 0, h_msgs0()));
+    h_sup(h_lit("sup_opus50_mantle"), h_req(h_lit("claude-opus-5.0"), 1, h_msgs0()));
+    h_sup(h_lit("sup_opus51_mantle"), h_req(h_lit("claude-opus-5.1"), 1, h_msgs0()));
+    h_sup(h_lit("sup_sonnet5"), h_req(h_lit("claude-sonnet-5"), 0, h_msgs0()));
+    h_sup(h_lit("sup_sonnet51"), h_req(h_lit("claude-sonnet-5.1"), 0, h_msgs0()));
+    h_sup(h_lit("sup_opus48"), h_req(h_lit("claude-opus-4.8"), 0, h_msgs0()));
+    let r1: EuRequest = h_req(h_lit("claude-opus-5.1"), 0, h_msgs0());
+    r1.has_thinking = true; r1.thinking = h_lit("disabled");
+    h_sup(h_lit("sup_thinking_off"), r1);
+    let r2: EuRequest = h_req(h_lit("claude-opus-5.1"), 0, h_msgs0());
+    r2.has_thinking = true; r2.thinking = h_lit("between_tools");
+    h_sup(h_lit("sup_thinking_between"), r2);
+    let r3: EuRequest = h_req(h_lit("claude-haiku-4.5"), 0, h_msgs0());
+    r3.has_override = true; r3.override = true;
+    h_sup(h_lit("sup_override_on"), r3);
+    let r4: EuRequest = h_req(h_lit("claude-opus-5.1"), 0, h_msgs0());
+    r4.has_override = true; r4.override = false;
+    h_sup(h_lit("sup_override_off"), r4);
+    let r5: EuRequest = h_req(h_lit("claude-opus-5.0"), 1, h_msgs0());
+    r5.has_override = true; r5.override = true;
+    h_sup(h_lit("sup_mantle_override"), r5);
+    h_sup(h_lit("sup_gpt6"), h_req(h_lit("gpt-6"), 3, h_msgs0()));
+    h_sup(h_lit("sup_gpt55"), h_req(h_lit("gpt-5.5"), 3, h_msgs0()));
+    let r6: EuRequest = h_req(h_lit("gpt-6"), 3, h_msgs0());
+    r6.has_rmode = true; r6.rmode = h_lit("pro");
+    h_sup(h_lit("sup_gpt6_pro"), r6);
+    let r7: EuRequest = h_req(h_lit("gpt-6"), 3, h_msgs0());
+    r7.has_brmode = true; r7.brmode = h_lit("pro");
+    h_sup(h_lit("sup_gpt6_bodypro"), r7);
+    let r8: EuRequest = h_req(h_lit("gpt-6"), 3, h_msgs0());
+    r8.has_ctxmgmt = true;
+    h_sup(h_lit("sup_gpt6_ctx"), r8);
+    let r9: EuRequest = h_req(h_lit("gpt-6"), 3, h_msgs0());
+    r9.persistent = true;
+    h_sup(h_lit("sup_gpt6_persistent"), r9);
+    h_sup(h_lit("sup_gpt6_ns"), h_req(h_lit("openai/gpt-6.1-mini"), 3, h_msgs0()));
+    h_sup(h_lit("sup_wrapped_no"), h_req(h_lit("claude-opus-5.1"), 2, h_msgs0()));
+    let r10: EuRequest = h_req(h_lit("claude-opus-5.1"), 2, h_msgs0());
+    r10.has_override = true; r10.override = true;
+    h_sup(h_lit("sup_wrapped_yes"), r10);
+    h_sup(h_lit("sup_open_resp_no"), h_req(h_lit("gpt-6"), 4, h_msgs0()));
+    let r11: EuRequest = h_req(h_lit("gemini-3"), 5, h_msgs0());
+    r11.has_override = true; r11.override = true;
+    h_sup(h_lit("sup_other"), r11);
+}
+
+fn h_resolve(label: Str, r: EuRequest, has_current: bool, current: Str) {
+    let resolved: EuResolve = eu_resolve(&r, has_current, current);
+    let frozen: Str = h_lit("-");
+    if resolved.has_frozen { frozen = resolved.frozen; };
+    h_p(label, str_cat(str_cat(h_show_msgs(&resolved.request.messages), h_lit("||")), frozen));
+}
+
+fn h_p3_case0() {
+    let wm: EuRequest = h_req(h_lit("claude-opus-5.1"), 0, h_anthropic_msgs());
+    let stripped: EuRequest = eu_strip(&wm);
+    h_p(h_lit("strip1"), h_show_msgs(&stripped.messages));
+}
+
+fn h_p3_case1() {
+    let v1: Vec<EuMessage> = Vec::new();
+    v1.push(eu_msg_user(h_lit("hi")));
+    let rq1: EuRequest = h_req(h_lit("x"), 5, v1);
+    let stripped2: EuRequest = eu_strip(&rq1);
+    h_p(h_lit("strip_none"), h_show_msgs(&stripped2.messages));
+}
+
+fn h_p3_case2() {
+    let rq2: EuRequest = h_req(h_lit("claude-haiku-4.5"), 0, h_anthropic_msgs());
+    let applied1: EuRequest = eu_apply(&rq2);
+    h_p(h_lit("apply_unsupported"), h_show_msgs(&applied1.messages));
+}
+
+fn h_p3_case3() {
+    let rq3: EuRequest = h_req(h_lit("claude-opus-5.1"), 0, h_anthropic_msgs());
+    let applied2: EuRequest = eu_apply(&rq3);
+    h_p(h_lit("apply_supported"), h_show_msgs(&applied2.messages));
+}
+
+fn h_p3_case4() {
+    let v2: Vec<EuMessage> = h_p3_case4_push2(h_p3_case4_push1(h_p3_case4_push0(Vec::new())));
+    h_resolve(h_lit("resolve_match"), h_req(h_lit("x"), 5, v2), true, h_lit("medium"));
+}
+
+fn h_p3_case5() {
+    let v3: Vec<EuMessage> = Vec::new();
+    v3.push(eu_msg_effort(true, h_lit("low"), true, h_lit("high")));
+    h_resolve(h_lit("resolve_mismatch"), h_req(h_lit("x"), 5, v3), true, h_lit("medium"));
+}
+
+fn h_p3_case6() {
+    let v4: Vec<EuMessage> = Vec::new();
+    v4.push(eu_msg_user(h_lit("hi")));
+    h_resolve(h_lit("resolve_none"), h_req(h_lit("x"), 5, v4), true, h_lit("high"));
+}
+
+fn h_p3_case7() {
+    let v5: Vec<EuMessage> = Vec::new();
+    v5.push(eu_msg_effort(false, h_lit(""), true, h_lit("high")));
+    h_resolve(h_lit("resolve_noneffort"), h_req(h_lit("x"), 5, v5), false, h_lit(""));
+}
+
+fn h_p3_case8() {
+    let am: Vec<EuMessage> = h_anthropic_msgs();
+    let nm_am: Vec<EuMessage> = eu_normalize(&am);
+    h_p(h_lit("normalize1"), h_show_msgs(&nm_am));
+}
+
+fn h_p3_case9() {
+    let v6: Vec<EuMessage> = h_p3_case9_push6(h_p3_case9_push5(h_p3_case9_push4(h_p3_case9_push3(h_p3_case9_push2(h_p3_case9_push1(h_p3_case9_push0(Vec::new())))))));
+    let nm_v6: Vec<EuMessage> = eu_normalize(&v6);
+    h_p(h_lit("normalize2"), h_show_msgs(&nm_v6));
+}
+
+fn h_p3_case10() {
+    let v7: Vec<EuMessage> = h_p3_case10_push1(h_p3_case10_push0(Vec::new()));
+    let nm_v7: Vec<EuMessage> = eu_normalize(&v7);
+    h_p(h_lit("normalize3"), h_show_msgs(&nm_v7));
+}
+
+fn h_p3_case11() {
+    let v8: Vec<EuMessage> = h_p3_case11_push1(h_p3_case11_push0(Vec::new()));
+    let nm_v8: Vec<EuMessage> = eu_normalize(&v8);
+    h_p(h_lit("normalize4"), h_show_msgs(&nm_v8));
+}
+
+fn h_part3() { h_p3_case0(); h_p3_case1(); h_p3_case2(); h_p3_case3(); h_p3_case4(); h_p3_case5(); h_p3_case6(); h_p3_case7(); h_p3_case8(); h_p3_case9(); h_p3_case10(); h_p3_case11(); }
+
+fn h_j1_fields() -> Vec<JsonField> {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(eu_f(h_lit("a"), Json::Int(3)));
+    f.push(eu_f(h_lit("b"), json_float(1.5)));
+    return h_j1_fields2(f);
+}
+
+fn h_j1_fields2(f: Vec<JsonField>) -> Vec<JsonField> {
+    f.push(eu_f(h_lit("c"), Json::Text(h_lit("x\"y
+"))));
+    let arr: Vec<Json> = Vec::new();
+    arr.push(Json::Bool(true));
+    arr.push(Json::Null);
+    f.push(eu_f(h_lit("d"), Json::Arr(arr)));
+    return f;
+}
+
+fn h_part4a() {
+    let j1: Json = Json::Obj(h_j1_fields());
+    h_p(h_lit("json1"), eu_json_to_string(&j1));
+}
+
+fn h_part4() {
+    h_part4a();
+    let j2: Json = json_float(0.0000123);
+    h_p(h_lit("json2"), eu_json_to_string(&j2));
+    let codes: Vec<u8> = Vec::new();
+    codes.push(99); codes.push(97); codes.push(102); codes.push(195); codes.push(169); codes.push(32); codes.push(1);
+    let j3: Json = Json::Text(str_from_vec(codes));
+    h_p(h_lit("json3"), eu_json_to_string(&j3));
+    let j4: Json = json_float(1000000.0);
+    h_p(h_lit("json4"), eu_json_to_string(&j4));
+}
+
+fn h_anth(label: Str, r: EuRequest) {
+    let out: EuAnthropicOut = eu_compile_anthropic(&r);
+    let oc: Str = h_lit("-");
+    if out.has_output_config { oc = eu_json_to_string(&out.output_config); };
+    h_p(label, str_cat(str_cat(eu_json_to_string(&out.messages), h_lit("||")), oc));
+}
+
+fn h_p5_msgs_tail() -> Vec<EuMessage> {
+    let v: Vec<EuMessage> = Vec::new();
+    v.push(eu_msg_user(h_lit("q")));
+    return h_p5_tail2(v);
+}
+
+fn h_p5_tail2(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    v.push(eu_msg_effort(true, h_lit("low"), false, h_lit("")));
+    return v;
+}
+
+fn h_p5_case1() {
+    let r1: EuRequest = h_req(h_lit("claude-opus-5.1"), 0, h_anthropic_msgs());
+    r1.has_native_effort = true; r1.native_effort = h_lit("high");
+    h_anth(h_lit("anth1"), r1);
+}
+
+fn h_p5_case2() {
+    let r2: EuRequest = h_req(h_lit("claude-opus-5.1"), 0, h_anthropic_msgs());
+    r2.has_native_effort = true; r2.native_effort = h_lit("high"); r2.cache_auto = true;
+    h_anth(h_lit("anth_cache"), r2);
+}
+
+fn h_p5_case3() {
+    let r3: EuRequest = h_req(h_lit("claude-opus-5.1"), 0, h_p5_msgs_tail());
+    r3.cache_auto = true;
+    h_anth(h_lit("anth_cache_marker_tail"), r3);
+}
+
+fn h_p5_case4() {
+    let r4: EuRequest = h_req(h_lit("claude-sonnet-4.5"), 0, h_anthropic_msgs());
+    r4.has_override = true; r4.override = true;
+    h_anth(h_lit("anth_nohold"), r4);
+}
+
+fn h_p5_case5() {
+    let v: Vec<EuMessage> = Vec::new();
+    v.push(eu_msg_user(h_lit("hi")));
+    let r5: EuRequest = h_req(h_lit("claude-opus-5.1"), 0, v);
+    let ff: Vec<JsonField> = Vec::new();
+    ff.push(eu_f(h_lit("type"), Json::Text(h_lit("json_schema"))));
+    r5.has_format = true; r5.format = Json::Obj(ff);
+    h_anth(h_lit("anth_format"), r5);
+}
+
+fn h_part5() { h_p5_case1(); h_p5_case2(); h_p5_case3(); h_p5_case4(); h_p5_case5(); }
+
+fn h_p6_tm1(v: Vec<EuMessage>) -> Vec<EuMessage> { v.push(eu_msg_tool_call(h_lit("a"), h_lit("x"))); return v; }
+fn h_p6_tm2(v: Vec<EuMessage>) -> Vec<EuMessage> { v.push(eu_msg_tool_call(h_lit("b"), h_lit("y"))); return v; }
+fn h_p6_tm3(v: Vec<EuMessage>) -> Vec<EuMessage> {
+    let kf: Vec<JsonField> = Vec::new();
+    kf.push(eu_f(h_lit("k"), Json::Int(1)));
+    v.push(eu_msg_tool_result(h_lit("a"), h_lit("x"), Json::Obj(kf)));
+    return v;
+}
+fn h_p6_tm4(v: Vec<EuMessage>) -> Vec<EuMessage> { v.push(eu_msg_tool_result(h_lit("b"), h_lit("y"), Json::Text(h_lit("ok")))); return v; }
+
+fn h_p6_case1() {
+    let v: Vec<EuMessage> = h_p6_tm4(h_p6_tm3(h_p6_tm2(h_p6_tm1(Vec::new()))));
+    h_anth(h_lit("anth_toolmerge"), h_req(h_lit("claude-opus-5.1"), 0, v));
+}
+
+fn h_p6_sys_msgs() -> Vec<EuMessage> {
+    let v: Vec<EuMessage> = Vec::new();
+    v.push(eu_msg_system(h_lit("sys")));
+    return h_p6_sys2(v);
+}
+
+fn h_p6_sys2(v: Vec<EuMessage>) -> Vec<EuMessage> { v.push(eu_msg_user(h_lit("hi"))); return v; }
+
+fn h_p6_case2() {
+    let r2: EuRequest = h_req(h_lit("claude-opus-4.8"), 0, h_p6_sys_msgs());
+    r2.has_override = true; r2.override = true;
+    h_anth(h_lit("anth_system_first"), r2);
+}
+
+fn h_p6_case3() {
+    let r3: EuRequest = h_req(h_lit("claude-sonnet-4.5"), 0, h_p6_sys_msgs());
+    r3.has_override = true; r3.override = true;
+    h_anth(h_lit("anth_system_nohold_first"), r3);
+}
+
+fn h_p6_case4() {
+    h_anth(h_lit("anth_unsupported_strip"), h_req(h_lit("claude-haiku-4.5"), 0, h_anthropic_msgs()));
+}
+
+fn h_p6_case5() {
+    let v: Vec<EuMessage> = Vec::new();
+    v.push(eu_msg_effort(false, h_lit(""), true, h_lit("high")));
+    let v2: Vec<EuMessage> = h_p6_case5b(v);
+    h_anth(h_lit("anth_effort_none"), h_req(h_lit("claude-opus-5.1"), 0, v2));
+}
+
+fn h_p6_case5b(v: Vec<EuMessage>) -> Vec<EuMessage> { v.push(eu_msg_user(h_lit("hi"))); return v; }
+
+fn h_part6() { h_p6_case1(); h_p6_case2(); h_p6_case3(); h_p6_case4(); h_p6_case5(); }
+
+fn h_betas(label: Str, r: EuRequest, has_existing: bool, existing: Str) {
+    let out: EuAnthropicOut = eu_compile_anthropic(&r);
+    let betas: Vec<Str> = eu_anthropic_betas(&out.messages, has_existing, existing);
+    let joined: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(betas) {
+        if i > 0 { joined = str_cat(joined, h_lit(",")); };
+        joined = str_cat(joined, betas[i]);
+        i = i + 1;
+    }
+    h_p(label, joined);
+}
+
+fn h_part7() {
+    h_betas(h_lit("betas_marker"), h_req(h_lit("claude-opus-5.1"), 0, h_anthropic_msgs()), false, h_lit(""));
+    let v1: Vec<EuMessage> = Vec::new();
+    v1.push(eu_msg_user(h_lit("hi")));
+    h_betas(h_lit("betas_existing"), h_req(h_lit("claude-opus-5.1"), 0, v1), true, h_lit("foo, interleaved-thinking-2025-05-14 , bar"));
+    h_betas(h_lit("betas_dup"), h_req(h_lit("claude-opus-5.1"), 0, h_anthropic_msgs()), true, h_lit("mid-conversation-output-config-2026-07-01"));
+}
+
+fn h_resp(label: Str, out: EuResponsesOut) {
+    let reasoning: Str = h_lit("-");
+    if out.has_reasoning { reasoning = eu_json_to_string(&out.reasoning); };
+    h_p(label, str_cat(str_cat(eu_json_to_string(&out.input), h_lit("||")), reasoning));
+}
+
+fn h_p8_case1() {
+    let r1: EuRequest = h_req(h_lit("gpt-6"), 3, h_resp_msgs());
+    r1.has_native_effort = true; r1.native_effort = h_lit("medium");
+    h_resp(h_lit("resp1"), eu_compile_responses(&r1));
+}
+
+fn h_p8_case2() {
+    let v: Vec<EuMessage> = Vec::new();
+    v.push(eu_msg_user(h_lit("hi")));
+    let r2: EuRequest = h_req(h_lit("gpt-6"), 3, v);
+    r2.has_rmode = true; r2.rmode = h_lit("standard");
+    h_resp(h_lit("resp_mode"), eu_compile_responses(&r2));
+}
+
+fn h_p8_case3() {
+    let rq4: EuRequest = h_req(h_lit("gpt-5.5"), 3, h_resp_msgs());
+    h_resp(h_lit("resp_unsupported"), eu_compile_responses(&rq4));
+}
+
+fn h_p8_case4() {
+    let v: Vec<EuMessage> = Vec::new();
+    v.push(eu_msg_effort(false, h_lit(""), false, h_lit("")));
+    let rq5: EuRequest = h_req(h_lit("gpt-6"), 3, v);
+    h_resp(h_lit("resp_effort_none"), eu_compile_responses(&rq5));
+}
+
+fn h_p8_case5() {
+    let rq6: EuRequest = h_req(h_lit("gpt-6"), 3, h_resp_msgs());
+    h_resp(h_lit("trigger1"), eu_compact_trigger_input(&rq6));
+    h_resp(h_lit("endpoint1"), eu_compact_endpoint_input(&rq6));
+}
+
+fn h_p8_case6() {
+    let apis: Str = str_empty();
+    let i: i64 = 0;
+    while i < eu_wrapped_apis_count() {
+        if i > 0 { apis = str_cat(apis, h_lit(",")); };
+        apis = str_cat(apis, eu_wrapped_api(i));
+        i = i + 1;
+    }
+    h_p(h_lit("wrapped_apis"), apis);
+    if eu_wrapped_protocol(h_lit("messages")) == 2 { h_p(h_lit("wrapped_proto_msg"), h_lit("wrapped")); } else { h_p(h_lit("wrapped_proto_msg"), h_lit("other")); };
+    if eu_wrapped_protocol(h_lit("responses")) == 4 { h_p(h_lit("wrapped_proto_resp"), h_lit("open")); } else { h_p(h_lit("wrapped_proto_resp"), h_lit("other")); };
+    let r3: EuRequest = h_req(h_lit("claude-opus-4.8"), 0, h_msgs0());
+    h_pb(h_lit("native_sys_opus48"), eu_supports_native_system_updates(&r3));
+    let r4: EuRequest = h_req(h_lit("claude-opus-4.7"), 0, h_msgs0());
+    h_pb(h_lit("native_sys_opus47"), eu_supports_native_system_updates(&r4));
+    let r5: EuRequest = h_req(h_lit("claude-sonnet-5"), 0, h_msgs0());
+    h_pb(h_lit("native_sys_sonnet5"), eu_supports_native_system_updates(&r5));
+}
+
+fn h_part8() { h_p8_case1(); h_p8_case2(); h_p8_case3(); h_p8_case4(); h_p8_case5(); h_p8_case6(); }
+
+fn main() { h_part1(); h_part2(); h_part3(); h_part4(); h_part5(); h_part6(); h_part7(); h_part8(); }

@@ -1,0 +1,4 @@
+name = "effort_updates"
+deps = ["str_util", "message", "form_elicitation"]
+entry = "src/effort_updates.sla"
+oracle = "lib/effort_updates.ml"
