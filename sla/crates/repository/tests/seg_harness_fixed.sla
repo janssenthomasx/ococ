@@ -1,0 +1,483 @@
+// Differential harness for the repository crate. Prints one
+// section per github_base variant (ENV none/empty/base/
+// base-slash) with the env-dependent groups (parse,
+// parse_remote, build_remote), then a FIXED marker and the
+// env-independent groups. repository_oracle.ml prints the
+// same lines from the OCaml original under the matching
+// OPENCODE_REPO_CLONE_GITHUB_BASE_URL settings.
+@import "../src/repository.sla"
+
+fn segs_rec(segs: Vec<Str>, i: i64, acc: Str) -> Str {
+    if i >= len(segs) { return acc; };
+    let next: Str = acc;
+    if i > 0 { next = str_cat(next, hlit(",")); };
+    next = str_cat(next, esc(segs[i]));
+    return segs_rec(segs, i + 1, next);
+}
+
+fn ref_canon(r: &RepositoryReference) -> Str {
+    let proto: Str = match r.protocol {
+        Option::Some(p) => { esc(p) },
+        Option::None => { hlit("-") }
+    };
+    let segs_s: Str = str_cat(str_cat(hlit("["), segs_rec(r.segments, 0, hlit(""))), hlit("]"));
+    let out: Str = str_cat(hlit("host="), esc(r.host));
+    out = str_cat(out, str_cat(hlit(" path="), esc(r.path)));
+    out = str_cat(out, str_cat(hlit(" segs="), segs_s));
+    out = str_cat(out, str_cat(hlit(" repo="), esc(r.repo)));
+    out = str_cat(out, str_cat(hlit(" remote="), esc(r.remote)));
+    out = str_cat(out, str_cat(hlit(" label="), esc(r.label)));
+    out = str_cat(out, str_cat(hlit(" proto="), proto));
+    return out;
+}
+
+
+
+
+fn br_segments(idx: i64) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    if idx == 0 { v.push(hlit("a.git")); v.push(hlit("b")); };
+    if idx == 1 { v.push(hlit("o")); };
+    if idx == 2 { v.push(hlit("a")); };
+    if idx == 3 { v.push(hlit("a")); };
+    if idx == 5 { v.push(hlit("..")); };
+    if idx == 6 { v.push(hlit(".git")); };
+    if idx == 7 { v.push(hlit("o")); v.push(hlit("r")); };
+    if idx == 8 { v.push(hlit("o")); v.push(hlit("r")); };
+    if idx == 9 { v.push(hlit("a")); };
+    return v;
+}
+
+fn br_remote(idx: i64) -> Option<Str> {
+    if idx == 7 { return Option::Some(hlit("custom")); };
+    return Option::None;
+}
+
+fn br_protocol(idx: i64) -> Option<Str> {
+    if idx == 7 { return Option::Some(hlit("ssh:")); };
+    return Option::None;
+}
+
+fn input_of(kind: i64, idx: i64) -> Str {
+    if kind == 0 {
+        if idx == 0 { return hlit(""); };
+        if idx == 1 { return hlit("   "); };
+        if idx == 2 { return hlit("owner/repo"); };
+        if idx == 3 { return hlit("owner/repo.git"); };
+        if idx == 4 { return hlit("owner"); };
+        if idx == 5 { return hlit("a/b/c"); };
+        if idx == 6 { return hlit("github:owner/repo"); };
+        if idx == 7 { return hlit("github:owner"); };
+        if idx == 8 { return hlit("github:owner/repo/extra"); };
+        if idx == 9 { return hlit("github:own er/repo"); };
+        if idx == 10 { return hlit("git+https://github.com/o/r.git"); };
+        if idx == 11 { return hlit("https://github.com/o/r#frag"); };
+        if idx == 12 { return hlit("https://github.com/o/r/"); };
+        if idx == 13 { return hlit("https://github.com/o/r.git.git"); };
+        if idx == 14 { return hlit("https://example.com/a/b/c"); };
+        if idx == 15 { return hlit("http://user@example.com:8080/a/b"); };
+        if idx == 16 { return hlit("ssh://git@example.com/a/b.git"); };
+        if idx == 17 { return hlit("git@example.com:a/b.git"); };
+        if idx == 18 { return hlit("example.com:a/b"); };
+        if idx == 19 { return hlit("user@host.xz:path/to/repo.git"); };
+        if idx == 20 { return hlit("localhost:8080/a/b"); };
+        if idx == 21 { return hlit("example.com/a/b"); };
+        if idx == 22 { return hlit("localhost/a/b"); };
+        if idx == 23 { return hlit("a.b/c"); };
+        if idx == 24 { return hlit("example.com/a"); };
+        if idx == 25 { return hlit("example.com"); };
+        if idx == 26 { return hlit("-example.com/a/b"); };
+        if idx == 27 { return hlit("example.com/../etc"); };
+        if idx == 28 { return hlit("example.com/a b/c"); };
+        if idx == 29 { return hlit("example.com/a%20b/c"); };
+        if idx == 30 { return hlit("https://example.com/a%20b/c"); };
+        if idx == 31 { return hlit("https://EXAMPLE.COM/O/R"); };
+        if idx == 32 { return hlit("https://github.com/O/R.git"); };
+        if idx == 33 { return hlit("https://github.com/o"); };
+        if idx == 34 { return hlit("https://github.com/"); };
+        if idx == 35 { return hlit("https://github.com"); };
+        if idx == 36 { return hlit("ftp://example.com/a/b"); };
+        if idx == 37 { return hlit("file:///a/b/c"); };
+        if idx == 38 { return hlit("file://host/a/b"); };
+        if idx == 39 { return hlit("file:a/b"); };
+        if idx == 40 { return hlit("file:/a/b%20c"); };
+        if idx == 41 { return hlit("file:///"); };
+        if idx == 42 { return hlit("file://host"); };
+        if idx == 43 { return hlit("C:\\repos\\x"); };
+        if idx == 44 { return hlit("a:b"); };
+        if idx == 45 { return hlit("a:"); };
+        if idx == 46 { return hlit(":a/b"); };
+        if idx == 47 { return hlit("user@:a/b"); };
+        if idx == 48 { return hlit("https://user:pass@example.com/a/b"); };
+        if idx == 49 { return hlit("https://example.com/a/b?x=1"); };
+        if idx == 50 { return hlit("git+ssh://git@example.com/a/b"); };
+        if idx == 51 { return hlit("  https://github.com/o/r  "); };
+        if idx == 52 { return hlit("https://github.com/o/r.git/"); };
+        if idx == 53 { return hlit("github:o/r.git"); };
+        if idx == 54 { return hlit("GITHUB:o/r"); };
+        if idx == 55 { return hlit("https://github.com/o/r%2Fs"); };
+        if idx == 56 { return hlit("https://exa%6dple.com/a/b"); };
+        if idx == 57 { return hlit("ssh://git@github.com/o/r.git"); };
+        if idx == 58 { return hlit("git@github.com:o/r.git"); };
+        if idx == 59 { return hlit("example.com:8080/a/b"); };
+        if idx == 60 { return hlit("a::b/o/r"); };
+        if idx == 61 { return hlit("https://github.com/o/r//"); };
+        if idx == 62 { return hlit("git+owner/repo"); };
+        if idx == 63 { return hlit("owner/repo#branch"); };
+        if idx == 64 { return hlit("https://example.com/a/.git"); };
+        if idx == 65 { return hlit("https://example.com//a//b//"); };
+        if idx == 66 { return hlit("example.com//a//b"); };
+        return hlit("");
+    };
+    if kind == 1 {
+        if idx == 0 { return hlit("owner/repo"); };
+        if idx == 1 { return hlit("file:///a/b"); };
+        if idx == 2 { return hlit(""); };
+        if idx == 3 { return hlit("https://example.com/a/b"); };
+        if idx == 4 { return hlit("nosuch"); };
+        return hlit("file:a");
+    };
+    if kind == 2 {
+        if idx == 0 { return hlit("EXAMPLE.com"); };
+        if idx == 1 { return hlit("github.com"); };
+        if idx == 2 { return hlit("-x"); };
+        if idx == 3 { return hlit(""); };
+        if idx == 4 { return hlit("h"); };
+        if idx == 5 { return hlit("h"); };
+        if idx == 6 { return hlit("h"); };
+        if idx == 7 { return hlit("github.com"); };
+        if idx == 8 { return hlit("a::b"); };
+        return hlit("localhost:8080");
+    };
+    if kind == 3 {
+        if idx == 0 { return hlit("main"); };
+        if idx == 1 { return hlit("feat/x"); };
+        if idx == 2 { return hlit("feat..x"); };
+        if idx == 3 { return hlit("-x"); };
+        if idx == 4 { return hlit(""); };
+        if idx == 5 { return hlit("a b"); };
+        if idx == 6 { return hlit("a~b"); };
+        if idx == 7 { return hlit("a_b-c.d/e"); };
+        if idx == 8 { return hlit("a:b"); };
+        if idx == 9 { return hlit("é"); };
+        if idx == 10 { return hlit(".."); };
+        if idx == 11 { return hlit("a.."); };
+        if idx == 12 { return hlit(".a"); };
+        if idx == 13 { return hlit("a//b"); };
+        return hlit("a\\b");
+    };
+    if kind == 4 {
+        if idx == 0 { return hlit("abcXYZ019-_.!~*'()"); };
+        if idx == 1 { return hlit("a b"); };
+        if idx == 2 { return hlit("a/b"); };
+        if idx == 3 { return hlit("100%"); };
+        if idx == 4 { return hlit("é"); };
+        if idx == 5 { return hlit("+"); };
+        if idx == 6 { return hlit("?"); };
+        if idx == 7 { return hlit("#"); };
+        if idx == 8 { return hlit("@"); };
+        if idx == 9 { return hlit(":"); };
+        return hlit("");
+    };
+    if kind == 5 {
+        if idx == 0 { return hlit("%41"); };
+        if idx == 1 { return hlit("%4"); };
+        if idx == 2 { return hlit("%zz"); };
+        if idx == 3 { return hlit("%2f"); };
+        if idx == 4 { return hlit("%2F"); };
+        if idx == 5 { return hlit("a%"); };
+        if idx == 6 { return hlit("%%41"); };
+        if idx == 7 { return hlit("%u1234"); };
+        if idx == 8 { return hlit(""); };
+        if idx == 9 { return hlit("%41%42"); };
+        return hlit("%c3%a9");
+    };
+    if kind == 6 {
+        if idx == 0 { return hlit("/a/b"); };
+        if idx == 1 { return hlit("/a/b%20c"); };
+        if idx == 2 { return hlit("C:\\x\\y"); };
+        if idx == 3 { return hlit("/"); };
+        if idx == 4 { return hlit("/a/b:"); };
+        if idx == 5 { return hlit("/a/b.git"); };
+        if idx == 6 { return hlit("a"); };
+        return hlit("");
+    };
+    if kind == 7 {
+        if idx == 0 { return hlit("https://example.com/a/b"); };
+        if idx == 1 { return hlit("a::b/o/r"); };
+        if idx == 2 { return hlit("file:///x/y"); };
+        return hlit("owner/repo");
+    };
+    if kind == 8 {
+        if idx == 0 { return hlit(""); };
+        if idx == 1 { return hlit("/"); };
+        if idx == 2 { return hlit("root"); };
+        if idx == 3 { return hlit("root/"); };
+        return hlit("/var/cache");
+    };
+    if kind == 9 {
+        if idx == 0 { return hlit("owner/repo"); };
+        if idx == 1 { return hlit("owner/repo"); };
+        if idx == 2 { return hlit("example.com/a/b"); };
+        return hlit("file:///a/b");
+    };
+    if kind == 10 {
+        if idx == 0 { return hlit("https://github.com/owner/repo.git"); };
+        if idx == 1 { return hlit("owner/other"); };
+        if idx == 2 { return hlit("https://example.com/a/b"); };
+        return hlit("file:///a/b");
+    };
+    if kind == 11 {
+        if idx == 0 { return hlit("  a b  "); };
+        if idx == 1 { return hlit("\tx\n"); };
+        if idx == 2 { return hlit(""); };
+        if idx == 3 { return hlit("a"); };
+        if idx == 4 { return hlit("a/b/"); };
+        return hlit("/a//b/");
+    };
+    return hlit("");
+}
+
+fn print_parse_line(input: Str, base: Option<Str>) {
+    let line: Str = str_cat(str_cat(hlit("P "), esc(input)), hlit(" -> "));
+    let parsed: Option<RepositoryReference> = repository_parse(input, base);
+    line = str_cat(line, match parsed {
+        Option::Some(r) => { ref_canon(&r) },
+        Option::None => { hlit("none") }
+    });
+    str_println(line);
+}
+
+fn print_remote_line(input: Str, base: Option<Str>) {
+    let res: RepoRemoteResult = repository_parse_remote(input, base);
+    let line: Str = str_cat(str_cat(hlit("R "), esc(input)), hlit(" -> "));
+    if res.tag == 0 {
+        line = str_cat(line, str_cat(hlit("ok "), ref_canon(&res.reference)));
+    } else if res.tag == 1 {
+        line = str_cat(line, hlit("Invalid_reference "));
+        line = str_cat(line, esc(res.err_input));
+        line = str_cat(line, str_cat(hlit(" "), esc(res.err_message)));
+    } else {
+        line = str_cat(line, hlit("Unsupported_local "));
+        line = str_cat(line, esc(res.err_input));
+        line = str_cat(line, str_cat(hlit(" "), esc(res.err_message)));
+    };
+    str_println(line);
+}
+
+fn print_br_line(idx: i64, base: Option<Str>) {
+    let host: Str = input_of(2, idx);
+    let segments: Vec<Str> = br_segments(idx);
+    let line: Str = str_cat(hlit("BR "), esc(host));
+    line = str_cat(line, hlit(" ["));
+    let bi: i64 = 0;
+    while bi < len(segments) {
+        if bi > 0 { line = str_cat(line, hlit(",")); };
+        line = str_cat(line, esc(segments[bi]));
+        bi = bi + 1;
+    }
+    line = str_cat(line, hlit("]"));
+    line = str_cat(line, hlit(" -> "));
+    let built: Option<RepositoryReference> = repository_build_remote(host, segments, br_remote(idx), br_protocol(idx), base);
+    line = str_cat(line, match built {
+        Option::Some(r) => { ref_canon(&r) },
+        Option::None => { hlit("none") }
+    });
+    str_println(line);
+}
+
+fn print_env_section(name: string, base: Option<Str>) {
+    str_println(str_cat(hlit("ENV "), hlit(name)));
+    let i: i64 = 0;
+    while i < 67 {
+        print_parse_line(input_of(0, i), base);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < 6 {
+        print_remote_line(input_of(1, j), base);
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < 10 {
+        print_br_line(k, base);
+        k = k + 1;
+    }
+}
+
+
+
+
+
+
+
+fn cache_branch(idx: i64) -> Option<Str> {
+    if idx == 1 { return Option::Some(hlit("")); };
+    if idx == 2 { return Option::Some(hlit("feat/x")); };
+    if idx == 3 { return Option::Some(hlit("a b+c")); };
+    return Option::None;
+}
+
+
+
+
+fn print_cache_lines(ref_input: Str) {
+    let parsed: Option<RepositoryReference> = repository_parse(ref_input, Option::None);
+    let have: bool = false;
+    let reference: RepositoryReference = repo_empty_reference();
+    match parsed {
+        Option::Some(r) => { have = true; reference = r; },
+        Option::None => {}
+    };
+    if !have {
+        str_println(str_cat(str_cat(hlit("C "), esc(ref_input)), hlit(" -> noparse")));
+        return;
+    };
+    let ri: i64 = 0;
+    while ri < 5 {
+        let root: Str = input_of(8, ri);
+        let bi: i64 = 0;
+        while bi < 4 {
+            let branch: Option<Str> = cache_branch(bi);
+            let line: Str = str_cat(hlit("C "), esc(ref_input));
+            line = str_cat(line, str_cat(hlit(" "), esc(root)));
+            line = str_cat(line, hlit(" "));
+            line = str_cat(line, match branch {
+                Option::Some(b) => { esc(b) },
+                Option::None => { hlit("-") }
+            });
+            line = str_cat(line, str_cat(hlit(" -> "), esc(repository_cache_path(root, &reference, branch))));
+            str_println(line);
+            bi = bi + 1;
+        }
+        ri = ri + 1;
+    }
+    let iline: Str = str_cat(str_cat(hlit("I "), esc(ref_input)), hlit(" -> "));
+    iline = str_cat(iline, esc(repository_cache_identity(&reference)));
+    iline = str_cat(iline, str_cat(hlit(" file="), bool_str(repository_is_file(&reference))));
+    iline = str_cat(iline, str_cat(hlit(" remote="), bool_str(repository_is_remote(&reference))));
+    str_println(iline);
+}
+
+fn print_fixed() {
+    str_println(hlit("FIXED"));
+    let i: i64 = 0;
+    while i < 15 {
+        let branch: Str = input_of(3, i);
+        let res: RepoBranchResult = repository_validate_branch(branch);
+        let line: Str = str_cat(str_cat(hlit("B "), esc(branch)), hlit(" -> "));
+        if res.valid {
+            line = str_cat(line, hlit("ok"));
+        } else {
+            line = str_cat(line, hlit("Invalid_branch "));
+            line = str_cat(line, esc(res.branch));
+            line = str_cat(line, str_cat(hlit(" "), esc(res.message)));
+        };
+        str_println(line);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < 11 {
+        let s: Str = input_of(4, j);
+        str_println(str_cat(str_cat(str_cat(hlit("E "), esc(s)), hlit(" -> ")), esc(repository_encode_uri_component(s))));
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < 11 {
+        let s: Str = input_of(5, k);
+        str_println(str_cat(str_cat(str_cat(hlit("D "), esc(s)), hlit(" -> ")), esc(repository_percent_decode(s))));
+        k = k + 1;
+    }
+    let m: i64 = 0;
+    while m < 8 {
+        let url_path: Str = input_of(6, m);
+        let line: Str = str_cat(str_cat(hlit("F "), esc(url_path)), hlit(" -> "));
+        let built: Option<RepositoryReference> = repository_build_file(url_path, hlit("r"));
+        line = str_cat(line, match built {
+            Option::Some(r) => { ref_canon(&r) },
+            Option::None => { hlit("none") }
+        });
+        str_println(line);
+        m = m + 1;
+    }
+    let n: i64 = 0;
+    while n < 4 {
+        print_cache_lines(input_of(7, n));
+        n = n + 1;
+    }
+    let q: i64 = 0;
+    while q < 4 {
+        let a: Str = input_of(9, q);
+        let b: Str = input_of(10, q);
+        let pa: Option<RepositoryReference> = repository_parse(a, Option::None);
+        let pb: Option<RepositoryReference> = repository_parse(b, Option::None);
+        let have_a: bool = false;
+        let have_b: bool = false;
+        let ra: RepositoryReference = repo_empty_reference();
+        let rb: RepositoryReference = repo_empty_reference();
+        match pa {
+            Option::Some(r) => { have_a = true; ra = r; },
+            Option::None => {}
+        };
+        match pb {
+            Option::Some(r) => { have_b = true; rb = r; },
+            Option::None => {}
+        };
+        let line: Str = str_cat(str_cat(str_cat(hlit("S "), esc(a)), hlit(" ")), esc(b));
+        if have_a && have_b {
+            line = str_cat(line, str_cat(hlit(" -> "), bool_str(repository_same(&ra, &rb))));
+        } else {
+            line = str_cat(line, hlit(" -> noparse"));
+        };
+        str_println(line);
+        q = q + 1;
+    }
+    let w: i64 = 0;
+    while w < 6 {
+        let s: Str = input_of(11, w);
+        let line: Str = str_cat(hlit("H "), esc(s));
+        line = str_cat(line, str_cat(hlit(" trim="), esc(repository_trim(s))));
+        line = str_cat(line, hlit(" parts=["));
+        let parts_v: Vec<Str> = repository_parts(s);
+        let pi: i64 = 0;
+        while pi < len(parts_v) {
+            if pi > 0 { line = str_cat(line, hlit(",")); };
+            line = str_cat(line, esc(parts_v[pi]));
+            pi = pi + 1;
+        }
+        line = str_cat(line, hlit("]"));
+        line = str_cat(line, str_cat(hlit(" safe_seg="), bool_str(repository_safe_segment(s))));
+        line = str_cat(line, str_cat(hlit(" safe_host="), bool_str(repository_safe_host(s))));
+        line = str_cat(line, str_cat(hlit(" host_like="), bool_str(repository_host_like(s))));
+        line = str_cat(line, str_cat(hlit(" norm="), esc(repository_normalize_input(s))));
+        str_println(line);
+        w = w + 1;
+    }
+}
+
+fn main() -> i32 {
+    print_fixed();
+    return 0;
+}
+
+// Length-prefixed canonical form: "<len>:<raw bytes>".
+// Injective (each field is self-delimiting) and avoids a
+// per-byte interpreted loop, which dominates harness cost
+// under the SLA interpreter. The oracle uses the same form.
+fn esc(s: Str) -> Str {
+    return str_cat(idx_str(s.len as i64), str_cat(hlit(":"), s));
+}
+
+fn hlit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn idx_str(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn bool_str(b: bool) -> Str {
+    if b { return hlit("true"); };
+    return hlit("false");
+}
+

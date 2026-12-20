@@ -1,0 +1,595 @@
+// Repository -- equivalent port of lib/repository.ml:
+// repository reference parsing (git URLs, scp-like refs,
+// host/path refs, GitHub owner/repo shorthand, file: URLs),
+// branch validation, and checkout cache paths.
+//
+// Representation mappings (behavior identical):
+//   - OCaml exceptions Invalid_reference / Unsupported_local /
+//     Invalid_branch carry (input, message); the SLA subset
+//     has no exception surface, so parse_remote and
+//     validate_branch return result structs carrying the same
+//     tag and strings (GAPS.md G3 family: panic/exception
+//     payloads are modeled, not raised).
+//   - github_remote reads the OPENCODE_REPO_CLONE_GITHUB_
+//     BASE_URL environment variable (Sys.getenv_opt); the SLA
+//     subset has no getenv surface (GAPS.md G26), so the
+//     getenv result is an explicit Option<Str> parameter
+//     threaded through parse/build_remote/github_remote.
+//   - Filename.concat is reproduced exactly (see repo_concat).
+@import "../../str_util/src/str_util.sla"
+
+struct RepositoryReference {
+    host: Str,
+    path: Str,
+    segments: Vec<Str>,
+    repo: Str,
+    remote: Str,
+    label: Str,
+    protocol: Option<Str>,
+}
+
+// tag: 0 = Ok, 1 = Invalid_reference, 2 = Unsupported_local.
+// On error, reference is a dummy empty reference and
+// err_input / err_message carry the exception payload.
+struct RepoRemoteResult {
+    tag: i64,
+    reference: RepositoryReference,
+    err_input: Str,
+    err_message: Str,
+}
+
+// valid = true iff validate_branch returns (); otherwise
+// branch / message carry the Invalid_branch payload.
+struct RepoBranchResult {
+    valid: bool,
+    branch: Str,
+    message: Str,
+}
+
+fn repo_is_space(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn repository_trim(text: Str) -> Str {
+    let len: u64 = text.len;
+    let start: u64 = 0;
+    while start < len && repo_is_space(str_byte(text, start)) {
+        start = start + 1;
+    }
+    let stop: u64 = len;
+    while stop > start && repo_is_space(str_byte(text, stop - 1)) {
+        stop = stop - 1;
+    }
+    return str_sub(text, start, stop - start);
+}
+
+fn repository_starts_with(prefix: Str, text: Str) -> bool {
+    if text.len < prefix.len { return false; };
+    return str_equal(str_sub(text, 0, prefix.len), prefix);
+}
+
+fn repository_ends_with(suffix: Str, text: Str) -> bool {
+    if text.len < suffix.len { return false; };
+    return str_equal(str_sub(text, text.len - suffix.len, suffix.len), suffix);
+}
+
+fn repository_strip_suffix(suffix: Str, text: Str) -> Str {
+    if repository_ends_with(suffix, text) {
+        return str_sub(text, 0, text.len - suffix.len);
+    };
+    return text;
+}
+
+fn repo_strip_slashes(text: Str) -> Str {
+    let t: Str = text;
+    while repository_ends_with(str_from_string("/"), t) {
+        t = str_sub(t, 0, t.len - 1);
+    }
+    return t;
+}
+
+fn repository_normalize_input(input: Str) -> Str {
+    let text: Str = repository_trim(input);
+    if repository_starts_with(str_from_string("git+"), text) {
+        text = str_sub(text, 4, text.len - 4);
+    };
+    let hash: i64 = str_find_byte(text, 0, 35);
+    if hash >= 0 {
+        text = str_sub(text, 0, hash as u64);
+    };
+    return repo_strip_slashes(text);
+}
+
+fn repository_trim_git_suffix(input: Str) -> Str {
+    return repository_strip_suffix(str_from_string(".git"), input);
+}
+
+// String.split_on_char: keeps empty pieces.
+fn repo_split(text: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < text.len {
+        if str_byte(text, i) == sep {
+            out.push(str_sub(text, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(text, start, text.len - start));
+    return out;
+}
+
+fn repository_parts(input: Str) -> Vec<Str> {
+    let raw: Vec<Str> = repo_split(input, 47);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw) {
+        let item: Str = repository_trim_git_suffix(repository_trim(raw[i]));
+        if item.len > 0 { out.push(item); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn repository_safe_segment(input: Str) -> bool {
+    if str_equal(input, str_from_string(".")) { return false; };
+    if str_equal(input, str_from_string("..")) { return false; };
+    if str_contains_byte(input, 58) { return false; };
+    let i: u64 = 0;
+    while i < input.len {
+        let b: i64 = str_byte(input, i);
+        if b == 32 || b == 9 || b == 10 || b == 47 || b == 92 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn repository_safe_host(input: Str) -> bool {
+    if input.len == 0 { return false; };
+    if repository_starts_with(str_from_string("-"), input) { return false; };
+    let parts: Vec<Str> = repo_split(input, 58);
+    let i: i64 = 0;
+    while i < len(parts) {
+        if !repository_safe_segment(parts[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn repository_host_like(input: Str) -> bool {
+    if str_contains_byte(input, 46) { return true; };
+    if str_contains_byte(input, 58) { return true; };
+    return str_equal(input, str_from_string("localhost"));
+}
+
+// github_base mirrors Sys.getenv_opt
+// "OPENCODE_REPO_CLONE_GITHUB_BASE_URL" (see header).
+fn repository_github_remote(pathname: Str, github_base: Option<Str>) -> Str {
+    let use_default: bool = true;
+    let base: Str = str_empty();
+    match github_base {
+        Option::Some(b) => {
+            if b.len > 0 {
+                use_default = false;
+                base = b;
+            };
+        },
+        Option::None => {}
+    };
+    if use_default {
+        return str_cat(str_cat(str_from_string("https://github.com/"), pathname), str_from_string(".git"));
+    };
+    if !repository_ends_with(str_from_string("/"), base) {
+        base = str_cat(base, str_from_string("/"));
+    };
+    return str_cat(str_cat(base, pathname), str_from_string(".git"));
+}
+
+fn repo_lowercase_ascii(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        let b: i64 = str_byte(text, i);
+        if b >= 65 && b <= 90 {
+            out.push((b + 32) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn repo_join_slash(items: Vec<Str>) -> Str {
+    let r: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { r = str_cat(r, str_from_string("/")); };
+        r = str_cat(r, items[i]);
+        i = i + 1;
+    }
+    return r;
+}
+
+fn repository_build_remote(host: Str, segments_in: Vec<Str>, remote: Option<Str>, protocol: Option<Str>, github_base: Option<Str>) -> Option<RepositoryReference> {
+    let segments: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(segments_in) {
+        let s: Str = repository_trim_git_suffix(segments_in[i]);
+        if s.len > 0 { segments.push(s); };
+        i = i + 1;
+    }
+    if !repository_safe_host(host) { return Option::None; };
+    if len(segments) == 0 { return Option::None; };
+    let j: i64 = 0;
+    while j < len(segments) {
+        if !repository_safe_segment(segments[j]) { return Option::None; };
+        j = j + 1;
+    }
+    let repository_path: Str = repo_join_slash(segments);
+    let host_l: Str = repo_lowercase_ascii(host);
+    let remote_v: Str = str_empty();
+    match remote {
+        Option::Some(r) => { remote_v = r; },
+        Option::None => {
+            if str_equal(host_l, str_from_string("github.com")) {
+                remote_v = repository_github_remote(repository_path, github_base);
+            } else {
+                remote_v = str_cat(str_cat(str_cat(str_from_string("https://"), host_l), str_from_string("/")), str_cat(repository_path, str_from_string(".git")));
+            };
+        }
+    };
+    let label: Str = str_empty();
+    if str_equal(host_l, str_from_string("github.com")) && len(segments) == 2 {
+        label = repository_path;
+    } else {
+        label = str_cat(str_cat(host_l, str_from_string("/")), repository_path);
+    };
+    return Option::Some(RepositoryReference {
+        host: host_l,
+        path: repository_path,
+        segments: segments,
+        repo: segments[len(segments) - 1],
+        remote: remote_v,
+        label: label,
+        protocol: protocol,
+    });
+}
+
+fn repo_hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 97 + 10; };
+    if b >= 65 && b <= 70 { return b - 65 + 10; };
+    return -1;
+}
+
+fn repository_percent_decode(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        let decoded: bool = false;
+        if str_byte(text, i) == 37 && i + 2 < text.len {
+            let hi: i64 = repo_hex_val(str_byte(text, i + 1));
+            let lo: i64 = repo_hex_val(str_byte(text, i + 2));
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi * 16) + lo) as u8);
+                i = i + 3;
+                decoded = true;
+            };
+        };
+        if !decoded {
+            out.push(str_byte(text, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn repository_build_file(url_path: Str, remote: Str) -> Option<RepositoryReference> {
+    let file_path: Str = repository_percent_decode(url_path);
+    let by_slash: Vec<Str> = repo_split(file_path, 47);
+    let segments: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(by_slash) {
+        let pieces: Vec<Str> = repo_split(by_slash[i], 92);
+        let j: i64 = 0;
+        while j < len(pieces) {
+            if pieces[j].len > 0 { segments.push(pieces[j]); };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if len(segments) == 0 { return Option::None; };
+    let mapped: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(segments) {
+        mapped.push(repository_strip_suffix(str_from_string(":"), segments[k]));
+        k = k + 1;
+    }
+    return Option::Some(RepositoryReference {
+        host: str_from_string("file"),
+        path: file_path,
+        segments: mapped,
+        repo: repository_trim_git_suffix(segments[len(segments) - 1]),
+        remote: remote,
+        label: file_path,
+        protocol: Option::Some(str_from_string("file:")),
+    });
+}
+
+fn repository_contains_sub(text: Str, sub: Str) -> bool {
+    if sub.len > text.len { return false; };
+    let i: u64 = 0;
+    while i + sub.len <= text.len {
+        if str_equal(str_sub(text, i, sub.len), sub) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Last index of byte in text, or -1 (String.rindex_opt).
+fn repo_rindex(text: Str, byte: i64) -> i64 {
+    let found: i64 = -1;
+    let i: u64 = 0;
+    while i < text.len {
+        if str_byte(text, i) == byte { found = i as i64; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn repo_parse_github(cleaned: Str, github_base: Option<Str>) -> Option<RepositoryReference> {
+    let rest: Str = str_sub(cleaned, 7, cleaned.len - 7);
+    let ps: Vec<Str> = repository_parts(rest);
+    if len(ps) != 2 { return Option::None; };
+    if str_contains_byte(ps[0], 32) { return Option::None; };
+    if str_contains_byte(ps[1], 32) { return Option::None; };
+    return repository_build_remote(str_from_string("github.com"), ps, Option::None, Option::None, github_base);
+}
+
+fn repo_parse_scp_or_direct(cleaned: Str, github_base: Option<Str>) -> Option<RepositoryReference> {
+    let colon: i64 = str_find_byte(cleaned, 0, 58);
+    let scp_ok: bool = false;
+    let scp_host: Str = str_empty();
+    let scp_path: Str = str_empty();
+    if colon >= 0 {
+        let before: Str = str_sub(cleaned, 0, colon as u64);
+        let after: Str = str_sub(cleaned, (colon as u64) + 1, cleaned.len - (colon as u64) - 1);
+        let at: i64 = repo_rindex(before, 64);
+        let host: Str = before;
+        if at >= 0 {
+            host = str_sub(before, (at as u64) + 1, before.len - (at as u64) - 1);
+        };
+        if host.len > 0 && after.len > 0 && !str_contains_byte(before, 47) && !str_contains_byte(host, 32) {
+            scp_ok = true;
+            scp_host = host;
+            scp_path = after;
+        };
+    };
+    if scp_ok {
+        return repository_build_remote(scp_host, repository_parts(scp_path), Option::Some(cleaned), Option::None, github_base);
+    };
+    let direct: Vec<Str> = repository_parts(cleaned);
+    if len(direct) >= 2 && repository_host_like(direct[0]) {
+        let rest: Vec<Str> = Vec::new();
+        let i: i64 = 1;
+        while i < len(direct) {
+            rest.push(direct[i]);
+            i = i + 1;
+        }
+        return repository_build_remote(direct[0], rest, Option::None, Option::None, github_base);
+    };
+    if len(direct) == 2 {
+        return repository_build_remote(str_from_string("github.com"), direct, Option::None, Option::None, github_base);
+    };
+    return Option::None;
+}
+
+fn repo_parse_url(cleaned: Str, github_base: Option<Str>) -> Option<RepositoryReference> {
+    let colon: i64 = -1;
+    let i: u64 = 0;
+    while i + 2 < cleaned.len && colon < 0 {
+        if str_equal(str_sub(cleaned, i, 3), str_from_string("://")) {
+            colon = i as i64;
+        };
+        i = i + 1;
+    }
+    if colon < 0 { return Option::None; };
+    let protocol: Str = str_sub(cleaned, 0, (colon as u64) + 1);
+    let rest: Str = str_sub(cleaned, (colon as u64) + 3, cleaned.len - (colon as u64) - 3);
+    if str_equal(protocol, str_from_string("file:")) {
+        let path: Str = rest;
+        if !repository_starts_with(str_from_string("/"), rest) {
+            let slash: i64 = str_find_byte(rest, 0, 47);
+            if slash >= 0 {
+                path = str_sub(rest, slash as u64, rest.len - (slash as u64));
+            } else {
+                path = str_cat(str_from_string("/"), rest);
+            };
+        };
+        return repository_build_file(path, cleaned);
+    };
+    let slash: i64 = str_find_byte(rest, 0, 47);
+    let authority: Str = rest;
+    let pathname: Str = str_empty();
+    if slash >= 0 {
+        authority = str_sub(rest, 0, slash as u64);
+        pathname = str_sub(rest, slash as u64, rest.len - (slash as u64));
+    };
+    let at: i64 = repo_rindex(authority, 64);
+    let host_raw: Str = authority;
+    if at >= 0 {
+        host_raw = str_sub(authority, (at as u64) + 1, authority.len - (at as u64) - 1);
+    };
+    let host: Str = repository_percent_decode(host_raw);
+    let segments: Vec<Str> = repository_parts(repository_percent_decode(pathname));
+    let remote: Str = cleaned;
+    if str_equal(repo_lowercase_ascii(host), str_from_string("github.com")) {
+        remote = repository_github_remote(repo_join_slash(segments), github_base);
+    };
+    return repository_build_remote(host, segments, Option::Some(remote), Option::Some(protocol), github_base);
+}
+
+fn repository_parse(input: Str, github_base: Option<Str>) -> Option<RepositoryReference> {
+    let cleaned: Str = repository_normalize_input(input);
+    if cleaned.len == 0 { return Option::None; };
+    if repository_starts_with(str_from_string("github:"), cleaned) {
+        return repo_parse_github(cleaned, github_base);
+    };
+    if !repository_contains_sub(cleaned, str_from_string("://")) {
+        return repo_parse_scp_or_direct(cleaned, github_base);
+    };
+    return repo_parse_url(cleaned, github_base);
+}
+
+fn repository_is_file(reference: &RepositoryReference) -> bool {
+    return match reference.protocol {
+        Option::Some(p) => { str_equal(p, str_from_string("file:")) },
+        Option::None => { false }
+    };
+}
+
+fn repository_is_remote(reference: &RepositoryReference) -> bool {
+    return !repository_is_file(reference);
+}
+
+fn repo_empty_reference() -> RepositoryReference {
+    return RepositoryReference {
+        host: str_empty(),
+        path: str_empty(),
+        segments: Vec::new(),
+        repo: str_empty(),
+        remote: str_empty(),
+        label: str_empty(),
+        protocol: Option::None,
+    };
+}
+
+fn repository_parse_remote(input: Str, github_base: Option<Str>) -> RepoRemoteResult {
+    let parsed: Option<RepositoryReference> = repository_parse(input, github_base);
+    return match parsed {
+        Option::None => {
+            RepoRemoteResult {
+                tag: 1,
+                reference: repo_empty_reference(),
+                err_input: input,
+                err_message: str_from_string("Repository must be a git URL, host/path reference, or GitHub owner/repo shorthand"),
+            }
+        },
+        Option::Some(reference) => {
+            if !repository_is_remote(&reference) {
+                RepoRemoteResult {
+                    tag: 2,
+                    reference: repo_empty_reference(),
+                    err_input: input,
+                    err_message: str_from_string("Local file repositories are not supported"),
+                }
+            } else {
+                RepoRemoteResult {
+                    tag: 0,
+                    reference: reference,
+                    err_input: str_empty(),
+                    err_message: str_empty(),
+                }
+            }
+        }
+    };
+}
+
+fn repo_branch_char_ok(b: i64) -> bool {
+    if b >= 65 && b <= 90 { return true; };
+    if b >= 97 && b <= 122 { return true; };
+    if b >= 48 && b <= 57 { return true; };
+    return b == 47 || b == 95 || b == 46 || b == 45;
+}
+
+fn repository_validate_branch(branch: Str) -> RepoBranchResult {
+    let ok: bool = branch.len > 0;
+    let i: u64 = 0;
+    while i < branch.len {
+        if !repo_branch_char_ok(str_byte(branch, i)) { ok = false; };
+        i = i + 1;
+    }
+    if repository_starts_with(str_from_string("-"), branch) { ok = false; };
+    if repository_contains_sub(branch, str_from_string("..")) { ok = false; };
+    if ok {
+        return RepoBranchResult { valid: true, branch: branch, message: str_empty() };
+    };
+    return RepoBranchResult {
+        valid: false,
+        branch: branch,
+        message: str_from_string("Branch must contain only alphanumeric characters, /, _, ., and -, and cannot start with - or contain .."),
+    };
+}
+
+fn repo_unreserved(b: i64) -> bool {
+    if b >= 65 && b <= 90 { return true; };
+    if b >= 97 && b <= 122 { return true; };
+    if b >= 48 && b <= 57 { return true; };
+    return b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39 || b == 40 || b == 41;
+}
+
+fn repo_hex_upper(d: i64) -> u8 {
+    if d < 10 { return (48 + d) as u8; };
+    return (55 + d) as u8;
+}
+
+fn repository_encode_uri_component(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        let b: i64 = str_byte(text, i);
+        if repo_unreserved(b) {
+            out.push(b as u8);
+        } else {
+            out.push(37);
+            out.push(repo_hex_upper(b >> 4));
+            out.push(repo_hex_upper(b & 15));
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// OCaml Filename.concat (Unix): if dirname is empty or ends
+// with '/', plain concatenation; otherwise dirname ^ "/" ^
+// filename.
+fn repo_concat(dirname: Str, filename: Str) -> Str {
+    if dirname.len == 0 { return str_cat(dirname, filename); };
+    if str_byte(dirname, dirname.len - 1) == 47 { return str_cat(dirname, filename); };
+    return str_cat(str_cat(dirname, str_from_string("/")), filename);
+}
+
+fn repository_cache_path(root: Str, reference: &RepositoryReference, branch: Option<Str>) -> Str {
+    let base: Str = root;
+    let host_parts: Vec<Str> = repo_split(reference.host, 58);
+    let i: i64 = 0;
+    while i < len(host_parts) {
+        base = repo_concat(base, host_parts[i]);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(reference.segments) {
+        base = repo_concat(base, reference.segments[j]);
+        j = j + 1;
+    }
+    return match branch {
+        Option::Some(b) => {
+            if b.len > 0 {
+                str_cat(str_cat(base, str_from_string("@")), repository_encode_uri_component(b))
+            } else {
+                base
+            }
+        },
+        Option::None => { base }
+    };
+}
+
+fn repository_cache_identity(reference: &RepositoryReference) -> Str {
+    return str_cat(str_cat(reference.host, str_from_string("/")), reference.path);
+}
+
+fn repository_same(left: &RepositoryReference, right: &RepositoryReference) -> bool {
+    return str_equal(repository_cache_identity(left), repository_cache_identity(right));
+}

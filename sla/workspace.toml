@@ -70,5 +70,6 @@ members = [
     "session_blob",
     "unicode_norm",
     "tool_wire",
+    "repository",
     "jsonc_edit",
 ]

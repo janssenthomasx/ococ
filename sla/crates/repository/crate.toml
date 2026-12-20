@@ -1,0 +1,4 @@
+name = "repository"
+deps = ["str_util"]
+entry = "src/repository.sla"
+oracle = "lib/repository.ml"
