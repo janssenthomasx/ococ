@@ -1,0 +1,1191 @@
+// drive_ui: SLA port of lib/drive_ui.ml (Drive ui WebSocket
+// JSON-RPC endpoint), including a local JSONC face (du_*) for
+// lib/json.ml parse/to_string over JsonE, which json.sla's JsonE
+// face does not provide.
+//
+// Modeling notes (see sla/GAPS.md G41-G43):
+// - The TUI harness callbacks are injected facts (DuHarness):
+//   capture/state/snapshot values, matches rules, execute rules.
+//   Results are rendered to JSON text at the handle boundary, so
+//   dispatch output is byte-identical to the original's
+//   Json.to_string responses without cloning JsonE values.
+// - failwith becomes Result Err with the verbatim message;
+//   dispatch's try/with becomes a match.
+// - serve_client runs over an injected read-chunk sequence
+//   (DuRead) and returns the write sequence plus an exit reason;
+//   sockets, threads and the send mutex are not modeled (writes
+//   are sequential in the original's observable behavior).
+// - start's socket bind is injected (bind_error / actual_port);
+//   the accept loop is modeled as a single accept step.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../websocket/src/websocket.sla"
+
+fn du_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn du_clone_str(s: Str) -> Str {
+    return str_sub(s, 0, s.len);
+}
+
+// --- JSONC face (lib/json.ml) ---
+
+struct DuError {
+    message: Str,
+    offset: i64,
+    line: i64,
+    column: i64,
+}
+
+struct DuFail {
+    offset: i64,
+    message: Str,
+}
+
+fn du_fail(offset: i64, message: Str) -> DuFail {
+    return DuFail { offset: offset, message: message };
+}
+
+fn du_error_at(input: Str, fail: DuFail) -> DuError {
+    let line: i64 = 1;
+    let line_start: u64 = 0;
+    let i: u64 = 0;
+    let limit: u64 = fail.offset as u64;
+    if limit > input.len { limit = input.len; };
+    while i < limit {
+        if str_byte(input, i) == 10 {
+            line = line + 1;
+            line_start = i + 1;
+        };
+        i = i + 1;
+    }
+    return DuError {
+        message: fail.message,
+        offset: fail.offset,
+        line: line,
+        column: (limit - line_start) as i64 + 1,
+    };
+}
+
+struct DuParser {
+    input: Str,
+    pos: u64,
+}
+
+struct DuParse {
+    value: JsonE,
+    pos: u64,
+    ok: bool,
+    err: DuFail,
+}
+
+fn du_parse_fail(offset: i64, message: Str) -> DuParse {
+    return DuParse { value: JsonE::Null, pos: 0, ok: false, err: du_fail(offset, message) };
+}
+
+fn du_parse_ok(value: JsonE, pos: u64) -> DuParse {
+    return DuParse { value: value, pos: pos, ok: true, err: du_fail(0, du_lit("")) };
+}
+
+struct DuStrParse {
+    text: Str,
+    pos: u64,
+    ok: bool,
+    err: DuFail,
+}
+
+struct DuHexParse {
+    code: i64,
+    pos: u64,
+    ok: bool,
+    err: DuFail,
+}
+
+fn du_peek(p: &DuParser, c: u64) -> bool {
+    return p.pos < p.input.len && str_byte(p.input, p.pos) == c;
+}
+
+fn du_at_end(p: &DuParser) -> bool {
+    return p.pos >= p.input.len;
+}
+
+fn du_skip(p: DuParser) -> DuParse {
+    if p.pos == 0 && p.input.len >= 3 && str_byte(p.input, 0) == 239 && str_byte(p.input, 1) == 187 && str_byte(p.input, 2) == 191 {
+        p.pos = 3;
+    };
+    let done: bool = false;
+    while !done {
+        if du_peek(&p, 32) || du_peek(&p, 9) || du_peek(&p, 10) || du_peek(&p, 13) {
+            p.pos = p.pos + 1;
+        } else if du_peek(&p, 47) && p.pos + 1 < p.input.len && str_byte(p.input, p.pos + 1) == 47 {
+            while p.pos < p.input.len && str_byte(p.input, p.pos) != 10 {
+                p.pos = p.pos + 1;
+            }
+        } else if du_peek(&p, 47) && p.pos + 1 < p.input.len && str_byte(p.input, p.pos + 1) == 42 {
+            let start: u64 = p.pos;
+            p.pos = p.pos + 2;
+            let closed: bool = false;
+            while !closed {
+                if p.pos + 1 >= p.input.len {
+                    return du_parse_fail(start as i64, du_lit("Unterminated comment"));
+                };
+                if str_byte(p.input, p.pos) == 42 && str_byte(p.input, p.pos + 1) == 47 {
+                    p.pos = p.pos + 2;
+                    closed = true;
+                } else {
+                    p.pos = p.pos + 1;
+                };
+            }
+        } else {
+            done = true;
+        };
+    }
+    return du_parse_ok(JsonE::Null, p.pos);
+}
+
+fn du_expected_char(c: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let prefix: Str = du_lit("Expected '");
+    let i: u64 = 0;
+    while i < prefix.len {
+        out.push(str_byte(prefix, i) as u8);
+        i = i + 1;
+    }
+    out.push(c as u8);
+    out.push(39);
+    return str_from_vec(out);
+}
+
+fn du_expect(p: DuParser, c: u64) -> DuParse {
+    if du_peek(&p, c) {
+        return du_parse_ok(JsonE::Null, p.pos + 1);
+    };
+    return du_parse_fail(p.pos as i64, du_expected_char(c));
+}
+
+fn du_utf8_encode(out: Vec<u8>, code: i64) -> Vec<u8> {
+    if code < 128 {
+        out.push(code as u8);
+    } else if code < 2048 {
+        out.push((192 | (code >> 6)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else if code < 65536 {
+        out.push((224 | (code >> 12)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else {
+        out.push((240 | (code >> 18)) as u8);
+        out.push((128 | ((code >> 12) & 63)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    };
+    return out;
+}
+
+fn du_hex_digit(c: u64) -> i64 {
+    if c >= 48 && c <= 57 { return (c - 48) as i64; };
+    if c >= 97 && c <= 102 { return (c - 97 + 10) as i64; };
+    if c >= 65 && c <= 70 { return (c - 65 + 10) as i64; };
+    return -1;
+}
+
+fn du_parse_hex4(p: DuParser) -> DuHexParse {
+    if p.pos + 4 > p.input.len {
+        return DuHexParse { code: 0, pos: p.pos, ok: false, err: du_fail(p.pos as i64, du_lit("Invalid unicode escape")) };
+    };
+    let value: i64 = 0;
+    let i: u64 = 0;
+    while i < 4 {
+        let digit: i64 = du_hex_digit(str_byte(p.input, p.pos + i));
+        if digit < 0 {
+            return DuHexParse { code: 0, pos: p.pos, ok: false, err: du_fail(p.pos as i64, du_lit("Invalid unicode escape")) };
+        };
+        value = value * 16 + digit;
+        i = i + 1;
+    }
+    return DuHexParse { code: value, pos: p.pos + 4, ok: true, err: du_fail(0, du_lit("")) };
+}
+
+struct DuEscParse {
+    out: Vec<u8>,
+    pos: u64,
+    ok: bool,
+    err: DuFail,
+}
+
+fn du_parse_unicode_escape(p: DuParser, out: Vec<u8>) -> DuEscParse {
+    let hex: DuHexParse = du_parse_hex4(p);
+    if !hex.ok {
+        return DuEscParse { out: out, pos: p.pos, ok: false, err: hex.err };
+    };
+    p.pos = hex.pos;
+    let code: i64 = hex.code;
+    if code >= 55296 && code <= 56319 {
+        if p.pos + 1 < p.input.len && str_byte(p.input, p.pos) == 92 && str_byte(p.input, p.pos + 1) == 117 {
+            p.pos = p.pos + 2;
+            let low_hex: DuHexParse = du_parse_hex4(p);
+            if !low_hex.ok {
+                return DuEscParse { out: out, pos: p.pos, ok: false, err: low_hex.err };
+            };
+            p.pos = low_hex.pos;
+            let low: i64 = low_hex.code;
+            if low >= 56320 && low <= 57343 {
+                out = du_utf8_encode(out, 65536 + ((code - 55296) << 10) + (low - 56320));
+            } else {
+                out = du_utf8_encode(out, 65533);
+            };
+        } else {
+            out = du_utf8_encode(out, 65533);
+        };
+    } else if code >= 56320 && code <= 57343 {
+        out = du_utf8_encode(out, 65533);
+    } else {
+        out = du_utf8_encode(out, code);
+    };
+    return DuEscParse { out: out, pos: p.pos, ok: true, err: du_fail(0, du_lit("")) };
+}
+
+fn du_escape_char(esc: u64) -> i64 {
+    if esc == 34 { return 34; };
+    if esc == 92 { return 92; };
+    if esc == 47 { return 47; };
+    if esc == 98 { return 8; };
+    if esc == 102 { return 12; };
+    if esc == 110 { return 10; };
+    if esc == 114 { return 13; };
+    if esc == 116 { return 9; };
+    return -1;
+}
+
+fn du_str_fail(offset: i64, message: Str) -> DuStrParse {
+    return DuStrParse { text: du_lit(""), pos: 0, ok: false, err: du_fail(offset, message) };
+}
+
+fn du_parse_string(p: DuParser) -> DuStrParse {
+    let exp: DuParse = du_expect(p, 34);
+    if !exp.ok {
+        return du_str_fail(exp.err.offset, exp.err.message);
+    };
+    p.pos = exp.pos;
+    let out: Vec<u8> = Vec::new();
+    let done: bool = false;
+    while !done {
+        let start: u64 = p.pos;
+        while p.pos < p.input.len && str_byte(p.input, p.pos) != 34 && str_byte(p.input, p.pos) != 92 && str_byte(p.input, p.pos) >= 32 {
+            p.pos = p.pos + 1;
+        }
+        let i: u64 = start;
+        while i < p.pos {
+            out.push(str_byte(p.input, i) as u8);
+            i = i + 1;
+        }
+        if du_at_end(&p) {
+            return du_str_fail(p.pos as i64, du_lit("Unterminated string"));
+        };
+        let c: u64 = str_byte(p.input, p.pos);
+        if c == 34 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else if c == 92 {
+            p.pos = p.pos + 1;
+            if du_at_end(&p) {
+                return du_str_fail(p.pos as i64, du_lit("Unterminated string"));
+            };
+            let esc: u64 = str_byte(p.input, p.pos);
+            p.pos = p.pos + 1;
+            if esc == 117 {
+                let res: DuEscParse = du_parse_unicode_escape(p, out);
+                if !res.ok {
+                    return du_str_fail(res.err.offset, res.err.message);
+                };
+                p.pos = res.pos;
+                out = res.out;
+            } else {
+                let decoded: i64 = du_escape_char(esc);
+                if decoded < 0 {
+                    return du_str_fail(p.pos as i64, du_lit("Invalid escape sequence"));
+                };
+                out.push(decoded as u8);
+            };
+        } else {
+            return du_str_fail(p.pos as i64, du_lit("Control character in string"));
+        };
+    }
+    return DuStrParse { text: str_from_vec(out), pos: p.pos, ok: true, err: du_fail(0, du_lit("")) };
+}
+
+fn du_digit_at(p: &DuParser, i: u64) -> bool {
+    return i < p.input.len && str_byte(p.input, i) >= 48 && str_byte(p.input, i) <= 57;
+}
+
+fn du_parse_number_int(p: DuParser, start: u64) -> DuParse {
+    if du_peek(&p, 45) { p.pos = p.pos + 1; };
+    if du_at_end(&p) {
+        return du_parse_fail(start as i64, du_lit("Invalid number"));
+    };
+    let c: u64 = str_byte(p.input, p.pos);
+    if c == 48 {
+        p.pos = p.pos + 1;
+    } else if c >= 49 && c <= 57 {
+        while du_digit_at(&p, p.pos) {
+            p.pos = p.pos + 1;
+        }
+    } else {
+        return du_parse_fail(start as i64, du_lit("Invalid number"));
+    };
+    return du_parse_ok(JsonE::Null, p.pos);
+}
+
+fn du_parse_number_frac(p: DuParser) -> DuParse {
+    if du_peek(&p, 46) {
+        p.pos = p.pos + 1;
+        if !du_digit_at(&p, p.pos) {
+            return du_parse_fail(p.pos as i64, du_lit("Invalid number"));
+        };
+        while du_digit_at(&p, p.pos) {
+            p.pos = p.pos + 1;
+        }
+    };
+    return du_parse_ok(JsonE::Null, p.pos);
+}
+
+fn du_parse_number_exp(p: DuParser, _t: i64) -> DuParse {
+    if du_peek(&p, 101) || du_peek(&p, 69) {
+        p.pos = p.pos + 1;
+        if du_peek(&p, 43) || du_peek(&p, 45) { p.pos = p.pos + 1; };
+        if !du_digit_at(&p, p.pos) {
+            return du_parse_fail(p.pos as i64, du_lit("Invalid number"));
+        };
+        while du_digit_at(&p, p.pos) {
+            p.pos = p.pos + 1;
+        }
+    };
+    return du_parse_ok(JsonE::Null, p.pos);
+}
+
+fn du_parse_number(p: DuParser) -> DuParse {
+    let start: u64 = p.pos;
+    let step: DuParse = du_parse_number_int(p, start);
+    if !step.ok { return step; };
+    p.pos = step.pos;
+    step = du_parse_number_frac(p);
+    if !step.ok { return step; };
+    p.pos = step.pos;
+    step = du_parse_number_exp(p, 0);
+    if !step.ok { return step; };
+    p.pos = step.pos;
+    return du_parse_ok(JsonE::Number(str_sub(p.input, start, p.pos - start)), p.pos);
+}
+
+fn du_literal_value(kind: i64) -> JsonE {
+    if kind == 0 { return JsonE::Bool(true); };
+    if kind == 1 { return JsonE::Bool(false); };
+    return JsonE::Null;
+}
+
+fn du_parse_literal(p: DuParser, word: Str, kind: i64) -> DuParse {
+    let start: u64 = p.pos;
+    if p.pos + word.len <= p.input.len && str_equal(str_sub(p.input, p.pos, word.len), word) {
+        return du_parse_ok(du_literal_value(kind), p.pos + word.len);
+    };
+    let msg: Str = str_cat(du_lit("Expected "), word);
+    return du_parse_fail(start as i64, msg);
+}
+
+fn du_dedup_find(acc: &Vec<JsonEPair>, key: Str) -> i64 {
+    let found: i64 = -1;
+    let j: u64 = 0;
+    while j < acc.len() {
+        if str_equal(acc[j].key, key) { found = j as i64; };
+        j = j + 1;
+    }
+    return found;
+}
+
+fn du_dedup(fields: Vec<JsonEPair>) -> Vec<JsonEPair> {
+    let acc: Vec<JsonEPair> = Vec::new();
+    let i: u64 = 0;
+    while i < fields.len() {
+        let found: i64 = du_dedup_find(&acc, fields[i].key);
+        if found >= 0 {
+            acc[found as u64].value = fields[i].value;
+        } else {
+            acc.push(JsonEPair { key: fields[i].key, value: fields[i].value });
+        };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn du_unexpected_char(c: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let prefix: Str = du_lit("Unexpected character '");
+    let i: u64 = 0;
+    while i < prefix.len {
+        out.push(str_byte(prefix, i) as u8);
+        i = i + 1;
+    }
+    out.push(c as u8);
+    out.push(39);
+    return str_from_vec(out);
+}
+
+fn du_parse_scalar(p: DuParser, c: u64) -> DuParse {
+    if c == 34 {
+        let res: DuStrParse = du_parse_string(p);
+        if !res.ok {
+            return du_parse_fail(res.err.offset, res.err.message);
+        };
+        return du_parse_ok(JsonE::Text(res.text), res.pos);
+    };
+    if c == 116 {
+        return du_parse_literal(p, du_lit("true"), 0);
+    };
+    if c == 102 {
+        return du_parse_literal(p, du_lit("false"), 1);
+    };
+    if c == 110 {
+        return du_parse_literal(p, du_lit("null"), 2);
+    };
+    if c == 45 || (c >= 48 && c <= 57) {
+        return du_parse_number(p);
+    };
+    return du_parse_fail(p.pos as i64, du_unexpected_char(c));
+}
+
+struct DuSepParse {
+    pos: u64,
+    done: bool,
+    ok: bool,
+    err: DuFail,
+}
+
+fn du_sep_fail(offset: i64, message: Str) -> DuSepParse {
+    return DuSepParse { pos: 0, done: false, ok: false, err: du_fail(offset, message) };
+}
+
+fn du_parse_array_sep(p: DuParser) -> DuSepParse {
+    let step: DuParse = du_skip(p);
+    if !step.ok { return du_sep_fail(step.err.offset, step.err.message); };
+    p.pos = step.pos;
+    if du_at_end(&p) {
+        return du_sep_fail(p.pos as i64, du_lit("Expected ',' or ']'"));
+    };
+    let c: u64 = str_byte(p.input, p.pos);
+    if c == 44 {
+        p.pos = p.pos + 1;
+        step = du_skip(p);
+        if !step.ok { return du_sep_fail(step.err.offset, step.err.message); };
+        p.pos = step.pos;
+        if du_peek(&p, 93) {
+            return DuSepParse { pos: p.pos + 1, done: true, ok: true, err: du_fail(0, du_lit("")) };
+        };
+        return DuSepParse { pos: p.pos, done: false, ok: true, err: du_fail(0, du_lit("")) };
+    };
+    if c == 93 {
+        return DuSepParse { pos: p.pos + 1, done: true, ok: true, err: du_fail(0, du_lit("")) };
+    };
+    return du_sep_fail(p.pos as i64, du_lit("Expected ',' or ']'"));
+}
+
+fn du_array_push(items: Vec<JsonE>, value: JsonE) -> Vec<JsonE> {
+    items.push(value);
+    return items;
+}
+
+fn du_parse_object_key(p: DuParser) -> DuStrParse {
+    let step: DuParse = du_skip(p);
+    if !step.ok {
+        return du_str_fail(step.err.offset, step.err.message);
+    };
+    p.pos = step.pos;
+    if du_peek(&p, 34) {
+        return du_parse_string(p);
+    };
+    return du_str_fail(p.pos as i64, du_lit("Expected string key"));
+}
+
+fn du_parse_object_sep(p: DuParser, _t: i64) -> DuSepParse {
+    let step: DuParse = du_skip(p);
+    if !step.ok { return du_sep_fail(step.err.offset, step.err.message); };
+    p.pos = step.pos;
+    if du_at_end(&p) {
+        return du_sep_fail(p.pos as i64, du_lit("Expected ',' or '}'"));
+    };
+    let c: u64 = str_byte(p.input, p.pos);
+    if c == 44 {
+        p.pos = p.pos + 1;
+        step = du_skip(p);
+        if !step.ok { return du_sep_fail(step.err.offset, step.err.message); };
+        p.pos = step.pos;
+        if du_peek(&p, 125) {
+            return DuSepParse { pos: p.pos + 1, done: true, ok: true, err: du_fail(0, du_lit("")) };
+        };
+        return DuSepParse { pos: p.pos, done: false, ok: true, err: du_fail(0, du_lit("")) };
+    };
+    if c == 125 {
+        return DuSepParse { pos: p.pos + 1, done: true, ok: true, err: du_fail(0, du_lit("")) };
+    };
+    return du_sep_fail(p.pos as i64, du_lit("Expected ',' or '}'"));
+}
+
+enum DuFrame {
+    DuFrameArray(Vec<JsonE>),
+    DuFrameObject(Vec<JsonEPair>, Option<Str>),
+}
+
+struct DuDeliverOut {
+    stack: Vec<DuFrame>,
+    value: JsonE,
+    pos: u64,
+    state: i64,
+    err: DuFail,
+}
+
+fn du_deliver_fail(stack: Vec<DuFrame>, err: DuFail) -> DuDeliverOut {
+    return DuDeliverOut { stack: stack, value: JsonE::Null, pos: 0, state: 2, err: err };
+}
+
+fn du_deliver_array(stack: Vec<DuFrame>, items: Vec<JsonE>, value: JsonE, p: DuParser) -> DuDeliverOut {
+    let items2: Vec<JsonE> = du_array_push(items, value);
+    let sep: DuSepParse = du_parse_array_sep(p);
+    if !sep.ok {
+        return du_deliver_fail(stack, sep.err);
+    };
+    if sep.done {
+        return DuDeliverOut { stack: stack, value: JsonE::Arr(items2), pos: sep.pos, state: 1, err: du_fail(0, du_lit("")) };
+    };
+    stack.push(DuFrame::DuFrameArray(items2));
+    return DuDeliverOut { stack: stack, value: JsonE::Null, pos: sep.pos, state: 0, err: du_fail(0, du_lit("")) };
+}
+
+fn du_object_push(fields: Vec<JsonEPair>, pair: JsonEPair) -> Vec<JsonEPair> {
+    fields.push(pair);
+    return fields;
+}
+
+fn du_deliver_object(stack: Vec<DuFrame>, fields: Vec<JsonEPair>, key: Str, value: JsonE, p: DuParser) -> DuDeliverOut {
+    let fields2: Vec<JsonEPair> = du_object_push(fields, JsonEPair { key: key, value: value });
+    let sep: DuSepParse = du_parse_object_sep(p, 0);
+    if !sep.ok {
+        return du_deliver_fail(stack, sep.err);
+    };
+    if sep.done {
+        return DuDeliverOut { stack: stack, value: JsonE::Obj(du_dedup(fields2)), pos: sep.pos, state: 1, err: du_fail(0, du_lit("")) };
+    };
+    stack.push(DuFrame::DuFrameObject(fields2, None));
+    return DuDeliverOut { stack: stack, value: JsonE::Null, pos: sep.pos, state: 0, err: du_fail(0, du_lit("")) };
+}
+
+fn du_deliver(stack: Vec<DuFrame>, value: JsonE, p: DuParser) -> DuDeliverOut {
+    let done: bool = false;
+    while !done {
+        if stack.len() == 0 {
+            return DuDeliverOut { stack: stack, value: value, pos: p.pos, state: 1, err: du_fail(0, du_lit("")) };
+        };
+        let frame: DuFrame = stack.pop().unwrap();
+        match frame {
+            DuFrame::DuFrameArray(items) => {
+                let out: DuDeliverOut = du_deliver_array(stack, items, value, p);
+                if out.state == 2 {
+                    return out;
+                };
+                if out.state == 0 {
+                    return out;
+                };
+                stack = out.stack;
+                value = out.value;
+                p.pos = out.pos;
+            },
+            DuFrame::DuFrameObject(fields, key_opt) => {
+                match key_opt {
+                    Some(key) => {
+                        let out: DuDeliverOut = du_deliver_object(stack, fields, key, value, p);
+                        if out.state == 2 {
+                            return out;
+                        };
+                        if out.state == 0 {
+                            return out;
+                        };
+                        stack = out.stack;
+                        value = out.value;
+                        p.pos = out.pos;
+                    },
+                    None => {
+                        return du_deliver_fail(stack, du_fail(p.pos as i64, du_lit("Expected string key")));
+                    },
+                };
+            },
+        };
+    }
+    return du_deliver_fail(stack, du_fail(p.pos as i64, du_lit("Expected string key")));
+}
+
+fn du_object_key_step(stack: Vec<DuFrame>, fields: Vec<JsonEPair>, p: DuParser) -> DuDeliverOut {
+    let key_res: DuStrParse = du_parse_object_key(p);
+    if !key_res.ok {
+        return du_deliver_fail(stack, key_res.err);
+    };
+    p.pos = key_res.pos;
+    let step: DuParse = du_skip(p);
+    if !step.ok {
+        return du_deliver_fail(stack, step.err);
+    };
+    p.pos = step.pos;
+    step = du_expect(p, 58);
+    if !step.ok {
+        return du_deliver_fail(stack, step.err);
+    };
+    stack.push(DuFrame::DuFrameObject(fields, Some(key_res.text)));
+    return DuDeliverOut { stack: stack, value: JsonE::Null, pos: step.pos, state: 0, err: du_fail(0, du_lit("")) };
+}
+
+fn du_value_step(p: DuParser, stack: Vec<DuFrame>) -> DuDeliverOut {
+    if stack.len() > 512 {
+        return du_deliver_fail(stack, du_fail(p.pos as i64, du_lit("Maximum JSON nesting depth exceeded")));
+    };
+    let step: DuParse = du_skip(p);
+    if !step.ok {
+        return du_deliver_fail(stack, step.err);
+    };
+    p.pos = step.pos;
+    if du_at_end(&p) {
+        return du_deliver_fail(stack, du_fail(p.pos as i64, du_lit("Unexpected end of input")));
+    };
+    let c: u64 = str_byte(p.input, p.pos);
+    if c == 123 {
+        return du_value_object(p, stack);
+    };
+    if c == 91 {
+        return du_value_array(p, stack);
+    };
+    let res: DuParse = du_parse_scalar(p, c);
+    if !res.ok {
+        return du_deliver_fail(stack, res.err);
+    };
+    return DuDeliverOut { stack: stack, value: res.value, pos: res.pos, state: 0, err: du_fail(0, du_lit("")) };
+}
+
+fn du_value_object(p: DuParser, stack: Vec<DuFrame>) -> DuDeliverOut {
+    p.pos = p.pos + 1;
+    let step: DuParse = du_skip(p);
+    if !step.ok {
+        return du_deliver_fail(stack, step.err);
+    };
+    p.pos = step.pos;
+    if du_peek(&p, 125) {
+        return DuDeliverOut { stack: stack, value: JsonE::Obj(Vec::new()), pos: p.pos + 1, state: 0, err: du_fail(0, du_lit("")) };
+    };
+    let out: DuDeliverOut = du_object_key_step(stack, Vec::new(), p);
+    if out.state == 2 {
+        return out;
+    };
+    return DuDeliverOut { stack: out.stack, value: JsonE::Null, pos: out.pos, state: 3, err: du_fail(0, du_lit("")) };
+}
+
+fn du_value_array(p: DuParser, stack: Vec<DuFrame>) -> DuDeliverOut {
+    p.pos = p.pos + 1;
+    let step: DuParse = du_skip(p);
+    if !step.ok {
+        return du_deliver_fail(stack, step.err);
+    };
+    p.pos = step.pos;
+    if du_peek(&p, 93) {
+        return DuDeliverOut { stack: stack, value: JsonE::Arr(Vec::new()), pos: p.pos + 1, state: 0, err: du_fail(0, du_lit("")) };
+    };
+    stack.push(DuFrame::DuFrameArray(Vec::new()));
+    return DuDeliverOut { stack: stack, value: JsonE::Null, pos: p.pos, state: 3, err: du_fail(0, du_lit("")) };
+}
+
+fn du_parse_value_iter(p: DuParser) -> DuParse {
+    let stack: Vec<DuFrame> = Vec::new();
+    let done: bool = false;
+    while !done {
+        if stack.len() > 0 {
+            let top: DuFrame = stack[stack.len() - 1];
+            match top {
+                DuFrame::DuFrameObject(fields, key_opt) => {
+                    match key_opt {
+                        None => {
+                            let _popped: DuFrame = stack.pop().unwrap();
+                            let out: DuDeliverOut = du_object_key_step(stack, fields, p);
+                            if out.state == 2 {
+                                return du_parse_fail(out.err.offset, out.err.message);
+                            };
+                            stack = out.stack;
+                            p.pos = out.pos;
+                        },
+                        Some(_key) => {},
+                    };
+                },
+                DuFrame::DuFrameArray(_items) => {},
+            };
+        };
+        let step: DuDeliverOut = du_value_step(p, stack);
+        if step.state == 2 {
+            return du_parse_fail(step.err.offset, step.err.message);
+        };
+        stack = step.stack;
+        p.pos = step.pos;
+        if step.state == 0 {
+            let out: DuDeliverOut = du_deliver(stack, step.value, p);
+            if out.state == 2 {
+                return du_parse_fail(out.err.offset, out.err.message);
+            };
+            if out.state == 1 {
+                return du_parse_ok(out.value, out.pos);
+            };
+            stack = out.stack;
+            p.pos = out.pos;
+        };
+    }
+    return du_parse_fail(p.pos as i64, du_lit("Unexpected end of input"));
+}
+
+fn du_parse(input: Str) -> Result<JsonE, DuError> {
+    let p: DuParser = DuParser { input: input, pos: 0 };
+    let res: DuParse = du_parse_value_iter(p);
+    if !res.ok {
+        return Err(du_error_at(input, res.err));
+    };
+    p.pos = res.pos;
+    let step: DuParse = du_skip(p);
+    if !step.ok {
+        return Err(du_error_at(input, step.err));
+    };
+    p.pos = step.pos;
+    if p.pos != input.len {
+        return Err(du_error_at(input, du_fail(p.pos as i64, du_lit("Unexpected trailing content"))));
+    };
+    return Ok(res.value);
+}
+
+fn du_hex_lower(n: i64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (87 + n) as u8;
+}
+
+fn du_escape_into(out: Vec<u8>, s: Str) -> Vec<u8> {
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let c: u64 = str_byte(s, i);
+        if c == 34 {
+            out.push(92);
+            out.push(34);
+        } else if c == 92 {
+            out.push(92);
+            out.push(92);
+        } else if c == 10 {
+            out.push(92);
+            out.push(110);
+        } else if c == 13 {
+            out.push(92);
+            out.push(114);
+        } else if c == 9 {
+            out.push(92);
+            out.push(116);
+        } else if c == 8 {
+            out.push(92);
+            out.push(98);
+        } else if c == 12 {
+            out.push(92);
+            out.push(102);
+        } else if c < 32 {
+            out.push(92);
+            out.push(117);
+            out.push(48);
+            out.push(48);
+            out.push(du_hex_lower((c >> 4) as i64));
+            out.push(du_hex_lower((c & 15) as i64));
+        } else {
+            out.push(c as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return out;
+}
+
+fn du_write_lit(out: Vec<u8>, s: string) -> Vec<u8> {
+    let text: Str = du_lit(s);
+    let i: u64 = 0;
+    while i < text.len {
+        out.push(str_byte(text, i) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn du_write_str(out: Vec<u8>, s: Str) -> Vec<u8> {
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn du_json_write(out: Vec<u8>, value: &JsonE) -> Vec<u8> {
+    match value {
+        JsonE::Null => { return du_write_lit(out, "null"); },
+        JsonE::Bool(b) => {
+            if b { return du_write_lit(out, "true"); };
+            return du_write_lit(out, "false");
+        },
+        JsonE::Number(raw) => { return du_write_str(out, raw); },
+        JsonE::Text(s) => { return du_escape_into(out, s); },
+        JsonE::Arr(items) => {
+            out.push(91);
+            let i: u64 = 0;
+            while i < items.len() {
+                if i > 0 { out.push(44); };
+                out = du_json_write(out, &items[i]);
+                i = i + 1;
+            }
+            out.push(93);
+            return out;
+        },
+        JsonE::Obj(fields) => {
+            out.push(123);
+            let i: u64 = 0;
+            while i < fields.len() {
+                if i > 0 { out.push(44); };
+                out = du_escape_into(out, fields[i].key);
+                out.push(58);
+                out = du_json_write(out, &fields[i].value);
+                i = i + 1;
+            }
+            out.push(125);
+            return out;
+        },
+    };
+    return out;
+}
+
+fn du_to_string(value: &JsonE) -> Str {
+    let out: Vec<u8> = Vec::new();
+    return str_from_vec(du_json_write(out, value));
+}
+
+fn du_escape_str(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    return str_from_vec(du_escape_into(out, s));
+}
+
+fn du_field_text(obj: &JsonE, name: Str) -> Option<Str> {
+    match obj {
+        JsonE::Obj(fields) => {
+            let i: u64 = 0;
+            while i < fields.len() {
+                if str_equal(fields[i].key, name) {
+                    match fields[i].value {
+                        JsonE::Text(s) => { return Some(s); },
+                        JsonE::Null => { return None; },
+                        JsonE::Bool(_b) => { return None; },
+                        JsonE::Number(_n) => { return None; },
+                        JsonE::Arr(_a) => { return None; },
+                        JsonE::Obj(_o) => { return None; },
+                    };
+                };
+                i = i + 1;
+            }
+            return None;
+        },
+        JsonE::Null => { return None; },
+        JsonE::Bool(_b) => { return None; },
+        JsonE::Number(_n) => { return None; },
+        JsonE::Text(_s) => { return None; },
+        JsonE::Arr(_a) => { return None; },
+    };
+    return None;
+}
+
+// --- harness / handle / dispatch ---
+
+enum DuExecKind {
+    DuOkConst(Str),
+    DuOkEchoParams,
+    DuErr(Str),
+}
+
+struct DuExecRule {
+    method: Str,
+    kind: DuExecKind,
+}
+
+struct DuMatchRule {
+    text: Str,
+    result: bool,
+}
+
+struct DuHarness {
+    capture: JsonE,
+    state: JsonE,
+    snapshot: JsonE,
+    matches_rules: Vec<DuMatchRule>,
+    execute_rules: Vec<DuExecRule>,
+}
+
+fn du_capabilities_a(out: Vec<Str>) -> Vec<Str> {
+    out.push(du_lit("ui.type"));
+    out.push(du_lit("ui.press"));
+    out.push(du_lit("ui.enter"));
+    out.push(du_lit("ui.arrow"));
+    return out;
+}
+
+fn du_capabilities_a2(out: Vec<Str>) -> Vec<Str> {
+    out.push(du_lit("ui.focus"));
+    out.push(du_lit("ui.click"));
+    out.push(du_lit("ui.click.semantic"));
+    out.push(du_lit("ui.mouse"));
+    return out;
+}
+
+fn du_capabilities_b(out: Vec<Str>) -> Vec<Str> {
+    out.push(du_lit("ui.resize"));
+    out.push(du_lit("ui.matches"));
+    out.push(du_lit("ui.state"));
+    out.push(du_lit("ui.snapshot"));
+    return out;
+}
+
+fn du_capabilities_b2(out: Vec<Str>) -> Vec<Str> {
+    return Vec::new();
+}
+
+fn du_capabilities() -> Vec<Str> {
+    return Vec::new();
+}
+
+fn du_str_contains(list: &Vec<Str>, item: Str) -> bool {
+    return 1 == 2;
+}
+
+struct DuHsScan {
+    expected: Option<Str>,
+    has_v1: bool,
+    required: Vec<Str>,
+}
+
+fn du_is_number_one(item: &JsonE) -> bool {
+    return 1 == 2;
+}
+
+fn du_scan_offered(value: &JsonE) -> bool {
+    return 1 == 2;
+}
+
+fn du_as_text(item: &JsonE) -> Option<Str> {
+    return None;
+}
+
+fn du_scan_required(value: &JsonE) -> Vec<Str> {
+    return Vec::new();
+}
+
+fn du_scan_handshake(params: &JsonE) -> DuHsScan {
+    return DuHsScan { expected: None, has_v1: false, required: Vec::new() };
+}
+
+fn du_missing_caps(required: &Vec<Str>, caps: &Vec<Str>) -> Vec<Str> {
+    return Vec::new();
+}
+
+fn du_join_caps(missing: &Vec<Str>) -> Str {
+    return du_lit("x");
+}
+
+fn du_server_obj(version: Str) -> JsonE {
+    return JsonE::Null;
+}
+
+fn du_caps_arr(caps: &Vec<Str>) -> JsonE {
+    return JsonE::Null;
+}
+
+fn du_handshake_fields_a(version: Str) -> Vec<JsonEPair> {
+    return Vec::new();
+}
+
+fn du_handshake_fields_b(fields: Vec<JsonEPair>, caps: &Vec<Str>) -> Vec<JsonEPair> {
+    return Vec::new();
+}
+
+fn du_handshake_result(version: Str, caps: &Vec<Str>) -> Str {
+    return du_lit("x");
+}
+
+fn du_handshake(version: Str, params: &JsonE) -> Result<Str, Str> {
+    return Err(du_lit("x"));
+}
+
+fn du_is_action(method: Str) -> bool {
+    return 1 == 2;
+}
+
+fn du_execute(harness: &DuHarness, method: Str, params: &JsonE) -> Result<Str, Str> {
+    return Err(du_lit("x"));
+}
+
+fn du_matches(harness: &DuHarness, text: Str) -> bool {
+    return 1 == 2;
+}
+
+fn du_handle_matches(harness: &DuHarness, params: &JsonE) -> Str {
+    return du_lit("x");
+}
+
+fn du_handle(harness: &DuHarness, version: Str, method: Str, params: &JsonE) -> Result<Str, Str> {
+    return Err(du_lit("x"));
+}
+
+struct DuRequest {
+    id: Option<JsonE>,
+    method: Str,
+    params: JsonE,
+}
+
+fn du_clone_arr(items: &Vec<JsonE>) -> JsonE {
+    return JsonE::Null;
+}
+
+fn du_clone_obj(fields: &Vec<JsonEPair>) -> JsonE {
+    return JsonE::Null;
+}
+
+fn du_clone_json(value: &JsonE) -> JsonE {
+    return JsonE::Null;
+}
+
+fn du_scan_field(fields: &Vec<JsonEPair>, key: Str) -> Option<JsonE> {
+    return None;
+}
+
+fn du_scan_id(fields: &Vec<JsonEPair>) -> Option<JsonE> {
+    return None;
+}
+
+fn du_scan_params(fields: &Vec<JsonEPair>) -> JsonE {
+    return JsonE::Null;
+}
+
+fn du_scan_request(request: JsonE) -> DuRequest {
+    return DuRequest { id: None, method: du_lit(""), params: JsonE::Null };
+}
+
+fn du_fail_text(id: Option<JsonE>, message: Str) -> Str {
+    return du_lit("x");
+}
+
+fn du_respond_text(id: JsonE, result_text: Str) -> Str {
+    return du_lit("x");
+}
+
+fn du_dispatch_result(scanned: DuRequest, result: Result<Str, Str>) -> Vec<Str> {
+    return Vec::new();
+}
+
+fn du_dispatch_parsed(harness: &DuHarness, version: Str, request: JsonE) -> Vec<Str> {
+    return Vec::new();
+}
+
+fn du_dispatch(harness: &DuHarness, version: Str, input: Str) -> Vec<Str> {
+    return Vec::new();
+}
+
+// --- endpoint / headers ---
+
+fn du_digit_value(c: u64, base: i64) -> i64 {
+    return -1;
+}
+
+fn du_int_of_string(text: Str) -> Result<i64, Str> {
+    return Err(du_lit("x"));
+}
+
+fn du_parse_endpoint(endpoint: Str) -> Result<i64, Str> {
+    return Err(du_lit("x"));
+}
+
+fn du_lower_ascii(s: Str) -> Str {
+    return du_lit("x");
+}
+
+fn du_is_trim_char(c: u64) -> bool {
+    return 1 == 2;
+}
+
+fn du_trim_ws(s: Str) -> Str {
+    return du_lit("x");
+}
+
+fn du_header_value(headers: &Vec<Str>, name: Str) -> Option<Str> {
+    return None;
+}
+
+// --- serve_client state machine ---
+
+enum DuRead {
+    DuData(Str),
+    DuEof,
+    DuReadError,
+}
+
+struct DuServeOut {
+    writes: Vec<Str>,
+    exit_reason: Str,
+}
+
+fn du_find_crlfcrlf(text: Str) -> i64 {
+    return -1;
+}
+
+fn du_split_lines(text: Str) -> Vec<Str> {
+    return Vec::new();
+}
+
+struct DuFeedOut {
+    parser: WsParser,
+    fragment: Str,
+    exit_reason: Str,
+}
+
+fn du_feed(harness: &DuHarness, version: Str, parser: WsParser, fragment: Str, data: Str, writes: Vec<Str>) -> DuFeedOut {
+    return DuFeedOut { parser: parser, fragment: fragment, exit_reason: du_lit("x") };
+}
+
+fn du_serve(harness: &DuHarness, version: Str, chunks: &Vec<DuRead>) -> DuServeOut {
+    return DuServeOut { writes: Vec::new(), exit_reason: du_lit("x") };
+}
+
+// --- start / stop ---
+
+struct DuServer {
+    version: Str,
+    url: Str,
+    stopped: bool,
+}
+
+fn du_i64_s(n: i64) -> Str {
+    return du_lit("x");
+}
+
+fn du_start(endpoint: Str, version: Str, bind_error: Option<Str>, actual_port: i64) -> Result<DuServer, Str> {
+    return Err(du_lit("x"));
+}
+
+fn du_accept_step(stopped: bool, accept_ok: bool) -> Str {
+    return du_lit("x");
+}
+
+fn du_stop(server: DuServer) -> DuServer {
+    return server;
+}
+
+fn main() {
+    str_println(du_lit("ok"));
+}

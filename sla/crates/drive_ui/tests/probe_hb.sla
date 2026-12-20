@@ -1,0 +1,136 @@
+@import "../src/drive_ui.sla"
+
+fn line(label: Str, value: Str) {
+    str_println(str_cat(str_cat(label, du_lit("=")), value));
+}
+fn i64_s(n: i64) -> Str {
+    return du_i64_s(n);
+}
+fn parse_line(label: string, input: Str) {
+    let label_s: Str = du_lit(label);
+    match du_parse(input) {
+        Ok(value) => {
+            let bound: JsonE = value;
+            line(str_sub(label_s, 0, label_s.len), du_to_string(&bound));
+        },
+        Err(error) => {
+            let text: Str = str_cat(error.message, du_lit("@"));
+            text = str_cat(text, i64_s(error.line));
+            text = str_cat(text, du_lit(":"));
+            text = str_cat(text, i64_s(error.column));
+            text = str_cat(text, du_lit(":"));
+            text = str_cat(text, i64_s(error.offset));
+            line(str_sub(label_s, 0, label_s.len), text);
+        },
+    };
+}
+fn bytes_str(bytes: Vec<u8>) -> Str {
+    return str_from_vec(bytes);
+}
+fn bom_input() -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(239);
+    out.push(187);
+    out.push(191);
+    out.push(123);
+    out.push(125);
+    return str_from_vec(out);
+}
+fn ctrl_input() -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34);
+    out.push(97);
+    out.push(1);
+    out.push(98);
+    out.push(34);
+    return str_from_vec(out);
+}
+fn deep_input(depth: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < depth {
+        out.push(91);
+        i = i + 1;
+    }
+    i = 0;
+    while i < depth {
+        out.push(93);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+fn harness() -> DuHarness {
+    let capture_fields: Vec<JsonEPair> = Vec::new();
+    capture_fields.push(JsonEPair { key: du_lit("cap"), value: JsonE::Number(du_lit("1")) });
+    let state_fields: Vec<JsonEPair> = Vec::new();
+    state_fields.push(JsonEPair { key: du_lit("st"), value: JsonE::Bool(true) });
+    let snapshot_items: Vec<JsonE> = Vec::new();
+    snapshot_items.push(JsonE::Number(du_lit("1")));
+    snapshot_items.push(JsonE::Number(du_lit("2")));
+    let matches_rules: Vec<DuMatchRule> = Vec::new();
+    matches_rules.push(DuMatchRule { text: du_lit("hello"), result: true });
+    matches_rules.push(DuMatchRule { text: du_lit("bye"), result: false });
+    let execute_rules: Vec<DuExecRule> = Vec::new();
+    execute_rules.push(DuExecRule { method: du_lit("ui.type"), kind: DuExecKind::DuOkConst(du_lit("{\"typed\":true}")) });
+    execute_rules.push(DuExecRule { method: du_lit("ui.press"), kind: DuExecKind::DuErr(du_lit("press failed")) });
+    execute_rules.push(DuExecRule { method: du_lit("ui.enter"), kind: DuExecKind::DuOkEchoParams });
+    return DuHarness {
+        capture: JsonE::Obj(capture_fields),
+        state: JsonE::Obj(state_fields),
+        snapshot: JsonE::Arr(snapshot_items),
+        matches_rules: matches_rules,
+        execute_rules: execute_rules,
+    };
+}
+fn dispatch_line(label: string, input: string) {
+    let h: DuHarness = harness();
+    let sent: Vec<Str> = du_dispatch(&h, du_lit("9.9"), du_lit(input));
+    let text: Str = i64_s(sent.len() as i64);
+    text = str_cat(text, du_lit("|"));
+    let i: u64 = 0;
+    while i < sent.len() {
+        if i > 0 { text = str_cat(text, du_lit(";;")); };
+        text = str_cat(text, sent[i]);
+        i = i + 1;
+    }
+    line(du_lit(label), text);
+}
+fn main() {
+    s01();
+}
+fn s01() -> i64 {
+    parse_line("p01", du_lit("{}"));
+    parse_line("p02", du_lit("[]"));
+    parse_line("p03", du_lit("null"));
+    return s02(0);
+}
+fn s02(_t: i64) -> i64 {
+    parse_line("p04", du_lit("true"));
+    parse_line("p05", du_lit("false"));
+    parse_line("p06", du_lit("123"));
+    return s03(0, true);
+}
+fn s03(_t: i64, _b: bool) -> i64 {
+    parse_line("p07", du_lit("-1.5e+10"));
+    parse_line("p08", du_lit("\"hi\""));
+    parse_line("p09", du_lit("{\"a\":1,\"b\":[true,null]}"));
+    return s04(0, true, 0);
+}
+fn s04(_t: i64, _b: bool, _u: i64) -> i64 {
+    parse_line("p10", du_lit("  { \"a\" : 1 }  "));
+    parse_line("p11", du_lit("{\"a\":1,}"));
+    parse_line("p12", du_lit("[1,2,]"));
+    return s05(0, true, 0, true);
+}
+fn s05(_t: i64, _b: bool, _u: i64, _c: bool) -> i64 {
+    parse_line("p13", du_lit("// comment\n42"));
+    parse_line("p14", du_lit("/* c */ 42"));
+    parse_line("p15", du_lit("/* unterminated"));
+    return s06(0, true, 0, true, 0);
+}
+fn s06(_t: i64, _b: bool, _u: i64, _c: bool, _v: i64) -> i64 {
+    parse_line("p16", bom_input());
+    parse_line("p17", du_lit("{\"a\":1,\"a\":2}"));
+    parse_line("p18", du_lit("{\"a\":1,\"b\":2,\"a\":3}"));
+    return 0;
+}

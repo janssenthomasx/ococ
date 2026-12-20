@@ -1,0 +1,58 @@
+@import "../src/drive_ui.sla"
+
+fn line(label: Str, value: Str) {
+    str_println(str_cat(str_cat(label, du_lit("=")), value));
+}
+fn i64_s(n: i64) -> Str {
+    return du_i64_s(n);
+}
+fn main() {
+    s59(None, Vec::new(), None, 0);
+}
+fn s59(_d0: Option<Str>, _d1: Vec<i64>, _d2: Option<Str>, _d3: i64) -> i64 {
+    match du_start(du_lit("ws://127.0.0.1:0"), du_lit("9.9"), None, 54321) {
+        Ok(server) => {
+            let prefix_ok: bool = str_equal(str_sub(server.url, 0, 15), du_lit("ws://127.0.0.1:"));
+            let text: Str = du_lit("ok|");
+            if prefix_ok { text = str_cat(text, du_lit("url_prefix=true")); } else { text = str_cat(text, du_lit("url_prefix=false")); };
+            if server.stopped { text = str_cat(text, du_lit("|stopped=true")); } else { text = str_cat(text, du_lit("|stopped=false")); };
+            line(du_lit("start1"), text);
+        },
+        Err(message) => { line(du_lit("start1"), str_cat(du_lit("err:"), message)); },
+    };
+    return s60(0, None, None, 0);
+}
+fn s60(_d0: i64, _d1: Option<Str>, _d2: Option<Str>, _d3: i64) -> i64 {
+    match du_start(du_lit("http://x"), du_lit("9.9"), None, 0) {
+        Ok(_server) => { line(du_lit("start2"), du_lit("ok")); },
+        Err(message) => { line(du_lit("start2"), str_cat(du_lit("err:"), message)); },
+    };
+    match du_start(du_lit("ws://127.0.0.1:abc"), du_lit("9.9"), None, 0) {
+        Ok(_server) => { line(du_lit("start3"), du_lit("ok")); },
+        Err(message) => { line(du_lit("start3"), str_cat(du_lit("err:"), message)); },
+    };
+    return s61(du_lit("x"), None, None, 0);
+}
+fn s61(_d0: Str, _d1: Option<Str>, _d2: Option<Str>, _d3: i64) -> i64 {
+    match du_start(du_lit("ws://127.0.0.1:0"), du_lit("9.9"), Some(du_lit("EADDRINUSE")), 0) {
+        Ok(_server) => { line(du_lit("start4"), du_lit("ok")); },
+        Err(_message) => { line(du_lit("start4"), du_lit("error")); },
+    };
+    line(du_lit("accept"), du_accept_step(false, true));
+    return s62(Vec::new(), None, None, 0);
+}
+fn s62(_d0: Vec<i64>, _d1: Option<Str>, _d2: Option<Str>, _d3: i64) -> i64 {
+    line(du_lit("accept_delay"), du_accept_step(false, false));
+    match du_start(du_lit("ws://127.0.0.1:0"), du_lit("9.9"), None, 54321) {
+        Ok(server) => {
+            let stopped_server: DuServer = du_stop(server);
+            if str_equal(du_accept_step(stopped_server.stopped, true), du_lit("exit")) {
+                line(du_lit("after_stop"), du_lit("closed"));
+            } else {
+                line(du_lit("after_stop"), du_lit("open"));
+            };
+        },
+        Err(_message) => { line(du_lit("after_stop"), du_lit("error")); },
+    };
+    return 0;
+}

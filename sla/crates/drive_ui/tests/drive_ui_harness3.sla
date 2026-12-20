@@ -1,0 +1,127 @@
+@import "../src/drive_ui.sla"
+
+fn line(label: Str, value: Str) {
+    str_println(str_cat(str_cat(label, du_lit("=")), value));
+}
+fn i64_s(n: i64) -> Str {
+    return du_i64_s(n);
+}
+fn endpoint_line(label: string, endpoint: string) {
+    let label_s: Str = du_lit(label);
+    match du_parse_endpoint(du_lit(endpoint)) {
+        Ok(port) => { line(str_sub(label_s, 0, label_s.len), i64_s(port)); },
+        Err(message) => { line(str_sub(label_s, 0, label_s.len), str_cat(du_lit("err:"), message)); },
+    };
+}
+fn header_line(label: string, headers: Vec<Str>, name: string) {
+    let label_s: Str = du_lit(label);
+    match du_header_value(&headers, du_lit(name)) {
+        Some(value) => { line(str_sub(label_s, 0, label_s.len), str_cat(str_cat(du_lit("["), value), du_lit("]"))); },
+        None => { line(str_sub(label_s, 0, label_s.len), du_lit("none")); },
+    };
+}
+fn main() {
+    s36(0, du_lit("x"), Vec::new(), 0);
+}
+fn s36(_d0: i64, _d1: Str, _d2: Vec<i64>, _d3: i64) -> i64 {
+    endpoint_line("e01", "ws://127.0.0.1:8080");
+    endpoint_line("e02", "ws://127.0.0.1:0");
+    endpoint_line("e03", "ws://127.0.0.1:8080/path");
+    return s37(du_lit("x"), du_lit("x"), Vec::new(), 0);
+}
+fn s37(_d0: Str, _d1: Str, _d2: Vec<i64>, _d3: i64) -> i64 {
+    endpoint_line("e04", "ws://127.0.0.1:");
+    endpoint_line("e05", "ws://127.0.0.1");
+    endpoint_line("e06", "http://127.0.0.1:80");
+    return s38(Vec::new(), du_lit("x"), Vec::new(), 0);
+}
+fn s38(_d0: Vec<i64>, _d1: Str, _d2: Vec<i64>, _d3: i64) -> i64 {
+    endpoint_line("e07", "ws://127.0.0.1:abc");
+    endpoint_line("e08", "ws://127.0.0.1:1_0");
+    endpoint_line("e09", "ws://127.0.0.1:0x10");
+    return s39(None, du_lit("x"), Vec::new(), 0);
+}
+fn s39(_d0: Option<Str>, _d1: Str, _d2: Vec<i64>, _d3: i64) -> i64 {
+    endpoint_line("e10", "ws://127.0.0.1:0x_10");
+    endpoint_line("e11", "ws://127.0.0.1:+5");
+    endpoint_line("e12", "ws://127.0.0.1:-5");
+    return s40(0, Vec::new(), Vec::new(), 0);
+}
+fn s40(_d0: i64, _d1: Vec<i64>, _d2: Vec<i64>, _d3: i64) -> i64 {
+    endpoint_line("e13", "ws://127.0.0.1: 5");
+    endpoint_line("e14", "ws://127.0.0.1:5 ");
+    endpoint_line("e15", "ws://127.0.0.1:0b101");
+    return s41(du_lit("x"), Vec::new(), Vec::new(), 0);
+}
+fn s41(_d0: Str, _d1: Vec<i64>, _d2: Vec<i64>, _d3: i64) -> i64 {
+    endpoint_line("e16", "ws://127.0.0.1:0o17");
+    endpoint_line("e17", "ws://127.0.0.1:4611686018427387903");
+    endpoint_line("e18", "ws://127.0.0.1:4611686018427387904");
+    return s42(Vec::new(), Vec::new(), Vec::new(), 0);
+}
+fn s42(_d0: Vec<i64>, _d1: Vec<i64>, _d2: Vec<i64>, _d3: i64) -> i64 {
+    endpoint_line("e19", "ws://127.0.0.1:-4611686018427387904");
+    endpoint_line("e20", "ws://127.0.0.1:99999999999999999999999");
+    endpoint_line("e21", "ws://127.0.0.1:10_");
+    return s43(None, Vec::new(), Vec::new(), 0);
+}
+fn s43(_d0: Option<Str>, _d1: Vec<i64>, _d2: Vec<i64>, _d3: i64) -> i64 {
+    endpoint_line("e22", "ws://127.0.0.1:_10");
+    endpoint_line("e23", "ws://127.0.0.1:08");
+    endpoint_line("e24", "ws://127.0.0.1:0x");
+    return s44(0, None, Vec::new(), 0);
+}
+fn s44(_d0: i64, _d1: Option<Str>, _d2: Vec<i64>, _d3: i64) -> i64 {
+    endpoint_line("e25", "ws://127.0.0.1:/");
+    let headers: Vec<Str> = Vec::new();
+    headers.push(du_lit("GET / HTTP/1.1"));
+    headers.push(du_lit("Host: x"));
+    headers.push(du_lit("Sec-WebSocket-Key: abc123"));
+    headers.push(du_lit("sec-websocket-key: second"));
+    headers.push(du_lit("X-Empty:"));
+    headers.push(du_lit("  Sec-WebSocket-Key  :  spaced  "));
+    header_line("h01", headers, "sec-websocket-key");
+    return s45(headers, du_lit("x"), None, Vec::new(), 0);
+}
+fn s45(headers: Vec<Str>, _d0: Str, _d1: Option<Str>, _d2: Vec<i64>, _d3: i64) -> i64 {
+    header_line("h02", headers, "host");
+    header_line("h03", headers, "x-empty");
+    header_line("h04", headers, "nope");
+    return s46(Vec::new(), None, Vec::new(), 0);
+}
+fn s46(_d0: Vec<i64>, _d1: Option<Str>, _d2: Vec<i64>, _d3: i64) -> i64 {
+    let headers2: Vec<Str> = Vec::new();
+    headers2.push(du_lit("Key:value:with:colons"));
+    header_line("h05", headers2, "key");
+    let headers3: Vec<Str> = Vec::new();
+    let vt_key: Vec<u8> = Vec::new();
+    vt_key.push(11);
+    vt_key.push(75);
+    vt_key.push(101);
+    vt_key.push(121);
+    vt_key.push(58);
+    vt_key.push(32);
+    vt_key.push(118);
+    headers3.push(str_from_vec(vt_key));
+    header_line("h06", headers3, "key");
+    return s47(None, None, Vec::new(), 0);
+}
+fn s47(_d0: Option<Str>, _d1: Option<Str>, _d2: Vec<i64>, _d3: i64) -> i64 {
+    let headers4: Vec<Str> = Vec::new();
+    let ff_val: Vec<u8> = Vec::new();
+    ff_val.push(75);
+    ff_val.push(101);
+    ff_val.push(121);
+    ff_val.push(32);
+    ff_val.push(58);
+    ff_val.push(12);
+    ff_val.push(118);
+    ff_val.push(12);
+    headers4.push(str_from_vec(ff_val));
+    header_line("h07", headers4, "key");
+    let headers5: Vec<Str> = Vec::new();
+    headers5.push(du_lit("NoColon"));
+    headers5.push(du_lit("A: b"));
+    header_line("h08", headers5, "a");
+    return 0;
+}

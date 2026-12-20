@@ -1,0 +1,10 @@
+@import "../src/drive_ui.sla"
+
+fn main() {
+    let e: Str = du_lit("");
+    str_println(du_i64_s(e.len as i64));
+    let f: DuFail = du_fail_ok();
+    str_println(du_i64_s(f.offset));
+    let d: DuParse = DuParse { value: JsonE::Null, pos: 5, ok: true, err: f };
+    str_println(du_i64_s(d.pos as i64));
+}

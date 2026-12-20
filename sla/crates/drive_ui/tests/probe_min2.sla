@@ -1,0 +1,9 @@
+@import "../src/drive_ui.sla"
+
+fn main() {
+    let p: DuParser = DuParser { input: du_lit("{}"), pos: 0 };
+    let step: DuParse = du_skip(p);
+    str_println(du_i64_s(step.pos as i64));
+    let step2: DuParse = du_expect(p, 123);
+    str_println(du_i64_s(step2.pos as i64));
+}

@@ -1,0 +1,4 @@
+name = "drive_ui"
+deps = ["str_util", "json", "websocket"]
+entry = "src/drive_ui.sla"
+oracle = "lib/drive_ui.ml (+ lib/json.ml, lib/websocket.ml, lib/project_id.ml)"

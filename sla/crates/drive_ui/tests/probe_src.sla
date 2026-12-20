@@ -1,0 +1,5 @@
+@import "../src/drive_ui.sla"
+
+fn main() {
+    str_println(du_lit("src-ok"));
+}

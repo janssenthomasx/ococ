@@ -1,0 +1,8 @@
+@import "../src/drive_ui.sla"
+
+fn main() {
+    let p: DuParser = DuParser { input: du_lit("{}"), pos: 0 };
+    if du_peek(&p, 123) { str_println(du_lit("yes")); } else { str_println(du_lit("no")); };
+    let ok: DuParse = du_parse_ok(JsonE::Null, 5);
+    str_println(du_i64_s(ok.pos as i64));
+}

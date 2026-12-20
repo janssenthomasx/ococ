@@ -1,0 +1,11 @@
+@import "../src/drive_ui.sla"
+
+fn main() {
+    match du_parse(du_lit("{}")) {
+        Ok(value) => {
+            let bound: JsonE = value;
+            str_println(du_to_string(&bound));
+        },
+        Err(error) => { str_println(error.message); },
+    };
+}
