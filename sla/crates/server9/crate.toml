@@ -1,0 +1,4 @@
+name = "server9"
+deps = ["str_util", "json"]
+entry = "src/server9.sla"
+oracle = "lib/server9.ml (+ lib/json.ml)"

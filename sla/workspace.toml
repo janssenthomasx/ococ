@@ -119,4 +119,5 @@ members = [
     "session",
     "goal_wire",
     "usage_limits",
+    "server9",
 ]

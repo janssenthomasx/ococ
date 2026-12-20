@@ -1,0 +1,690 @@
+// Server9 -- SLA port of lib/server9.ml (server batch 9: asset
+// unchecked retry/backoff, automation race guard, stats main
+// aggregation SQL, web assets routing).
+//
+// Ported surface, behavior-equivalent to the OCaml original:
+//   - follow: per-session pending queue + draining flag, the
+//     unchecked/retry_at/seq bookkeeping, back_off/retry_due,
+//     reindex_result, catch_up_needed.
+//   - race_guard: generation + leading flag (promote/demote/
+//     may_run).
+//   - stats_main_sql: the session/stats.ts main aggregation
+//     query text with %Ld bounds.
+//   - web assets: static prefix/file routing (is_web_asset),
+//     asset_content_type (FSUtil.mimeType subset + web-ui
+//     overrides, inlined in the original -- lib/server9.ml
+//     calls no FSUtil function), web_csp, theme_preload_script,
+//     web_etag, if_none_match_matches, accepts_brotli.
+//
+// Modeled host surface (same facts on both sides of the
+// differential; see GAPS.md batch Q entries G69-G72):
+//   - Mutex/Condition/Queue: the queue is a Vec-backed FIFO in
+//     S9Follow; lock/unlock are no-ops and every state
+//     transition matches the original. Condition.broadcast is
+//     counted in S9Follow.broadcasts (a modeled host effect
+//     with no OCaml-side observation channel); its observable
+//     consequence -- a wait_idle waiter waking -- is modeled
+//     by s9_follow_wait_idle returning true exactly when the
+//     original's wait loop exits (not draining and queue
+//     empty), false when it would block (G69, G11/G18/G29
+//     pattern).
+//   - follow_event identity: OCaml follow_drop_head compares
+//     the queue head with `==` (physical equality). S9Event
+//     carries a host-injected `id` naming the allocation;
+//     drop_head compares ids (G70).
+//   - web_etag's int_of_string ("0x" ^ two hex chars) raises
+//     Failure "int_of_string" on a bad slice; the port
+//     returns None there, Some etag otherwise (G71, G3
+//     pattern). The slice semantics are exact, including the
+//     trailing-underscore form ("1_" parses as 1).
+//   - OCaml int is 63-bit; retry_at/generation/seq arithmetic
+//     is i64 here (G72). Probes stay inside the 63-bit range;
+//     stats_main_sql's %Ld is int64 and exact.
+//
+// Dependency surface: Json.t event payloads reuse JsonT from
+// the json crate (json_t_clone / json_t_to_string); the
+// THIRD_PARTY_NOTICES.md name in static_asset_files is data,
+// ported verbatim.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+fn s9_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+// ---- small string helpers (OCaml String surface) ----
+
+// String.lowercase_ascii.
+fn s9_lowercase(s: Str) -> Str {
+    let lower_alpha: Str = s9_lit("abcdefghijklmnopqrstuvwxyz");
+    let out: Str = s9_lit("");
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 {
+            out = str_cat(out, str_sub(lower_alpha, (b - 65) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// String.trim: strips ' ', '\t', '\n', '\012' (form feed),
+// '\r' from both ends.
+fn s9_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 12 || b == 13;
+}
+
+fn s9_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && s9_is_trim_byte(str_byte(s, lo)) {
+        lo = lo + 1;
+    }
+    let hi: u64 = s.len;
+    while hi > lo && s9_is_trim_byte(str_byte(s, hi - 1)) {
+        hi = hi - 1;
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+// String.split_on_char: "" -> [""], "a," -> ["a", ""].
+fn s9_split(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == sep {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start, s.len - start));
+    return out;
+}
+
+// First index >= from where needle occurs in hay, or -1.
+fn s9_find_sub(hay: Str, needle: Str, from: i64) -> i64 {
+    if needle.len == 0 { return from; };
+    let i: i64 = from;
+    let limit: i64 = (hay.len as i64) - (needle.len as i64);
+    while i <= limit {
+        let ok: bool = true;
+        let j: u64 = 0;
+        while j < needle.len && ok {
+            if str_byte(hay, (i as u64) + j) != str_byte(needle, j) { ok = false; };
+            j = j + 1;
+        }
+        if ok { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn s9_has_prefix(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    let i: u64 = 0;
+    while i < prefix.len {
+        if str_byte(s, i) != str_byte(prefix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn s9_ends_with(s: Str, ext: Str) -> bool {
+    if s.len < ext.len { return false; };
+    let off: u64 = s.len - ext.len;
+    let i: u64 = 0;
+    while i < ext.len {
+        if str_byte(s, off + i) != str_byte(ext, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn s9_str_mem(list: &Vec<Str>, x: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], x) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Decimal text of an i64 (Printf %Ld / string_of_int64).
+fn s9_i64_str(n: i64) -> Str {
+    if n == 0 { return s9_lit("0"); };
+    let digits_alpha: Str = s9_lit("0123456789");
+    let neg: bool = n < 0;
+    let v: u64 = n as u64;
+    if neg { v = (0 - n) as u64; };
+    let out: Str = s9_lit("");
+    while v > 0 {
+        out = str_cat(str_sub(digits_alpha, v % 10, 1), out);
+        v = v / 10;
+    }
+    if neg { out = str_cat(s9_lit("-"), out); };
+    return out;
+}
+
+// ---- follow (asset.ts Follow) ----
+
+fn s9_retry_after_ms() -> i64 { return 30000; }
+
+// follow_event; `id` is the injected allocation identity the
+// original's `==` observes (G70).
+struct S9Event {
+    id: i64,
+    ev_type: Str,
+    ev_data: JsonT,
+    ev_seq: i64,
+}
+
+fn s9_event(id: i64, ev_type: Str, ev_data: JsonT, ev_seq: i64) -> S9Event {
+    return S9Event { id: id, ev_type: ev_type, ev_data: ev_data, ev_seq: ev_seq };
+}
+
+fn s9_event_clone(e: &S9Event) -> S9Event {
+    return S9Event {
+        id: e.id,
+        ev_type: e.ev_type,
+        ev_data: json_t_clone(&e.ev_data),
+        ev_seq: e.ev_seq,
+    };
+}
+
+// follow: pending is the Queue (FIFO, head at index 0);
+// broadcasts counts Condition.broadcast calls (G69).
+struct S9Follow {
+    unchecked: Vec<Str>,
+    retry_at: i64,
+    seq: Option<i64>,
+    pending: Vec<S9Event>,
+    draining: bool,
+    broadcasts: i64,
+}
+
+fn s9_make_follow() -> S9Follow {
+    return S9Follow {
+        unchecked: Vec::new(),
+        retry_at: 0,
+        seq: None,
+        pending: Vec::new(),
+        draining: false,
+        broadcasts: 0,
+    };
+}
+
+// Queue.take: shift left in place, then pop the tail slot.
+fn s9_pending_take_head(f: &S9Follow) {
+    let n: i64 = len(f.pending);
+    let i: i64 = 0;
+    while i + 1 < n {
+        f.pending[i] = s9_event_clone(&f.pending[i + 1]);
+        i = i + 1;
+    }
+    let dropped: S9Event = f.pending.pop().unwrap();
+}
+
+// follow_enqueue: returns true when the caller must start
+// the drain worker.
+fn s9_follow_enqueue(f: &S9Follow, event: S9Event) -> bool {
+    f.pending.push(event);
+    let start: bool = !f.draining;
+    if start { f.draining = true; };
+    return start;
+}
+
+// follow_dequeue: next event, or None with draining cleared
+// and the condition broadcast.
+fn s9_follow_dequeue(f: &S9Follow) -> Option<S9Event> {
+    if len(f.pending) == 0 {
+        f.draining = false;
+        f.broadcasts = f.broadcasts + 1;
+        return None;
+    };
+    let head: S9Event = s9_event_clone(&f.pending[0]);
+    s9_pending_take_head(f);
+    return Some(head);
+}
+
+fn s9_follow_pending_length(f: &S9Follow) -> i64 {
+    return len(f.pending);
+}
+
+fn s9_follow_peek(f: &S9Follow) -> Option<S9Event> {
+    if len(f.pending) == 0 { return None; };
+    return Some(s9_event_clone(&f.pending[0]));
+}
+
+// follow_drop_head: drop the head only if it is still
+// [event] (physical identity, modeled by id); the broadcast
+// happens either way.
+fn s9_follow_drop_head(f: &S9Follow, event: &S9Event) {
+    if len(f.pending) > 0 && f.pending[0].id == event.id {
+        s9_pending_take_head(f);
+    };
+    f.broadcasts = f.broadcasts + 1;
+}
+
+fn s9_follow_clear(f: &S9Follow) {
+    while len(f.pending) > 0 {
+        let dropped: S9Event = f.pending.pop().unwrap();
+    }
+    f.broadcasts = f.broadcasts + 1;
+}
+
+// follow_wait_idle, modeled: true when the original returns
+// at once (queue empty and no worker draining), false when
+// it would block in Condition.wait (G69).
+fn s9_follow_wait_idle(f: &S9Follow) -> bool {
+    return !f.draining && len(f.pending) == 0;
+}
+
+// back_off: environment answering + unchecked remain ->
+// retry after RETRY_AFTER; cold environment -> retry right
+// away (retry_at untouched).
+fn s9_back_off(f: &S9Follow, environment_ready: bool, unchecked_count: i64, now_ms: i64) {
+    if environment_ready && unchecked_count > 0 {
+        f.retry_at = now_ms + s9_retry_after_ms();
+    };
+}
+
+fn s9_retry_due(f: &S9Follow, now_ms: i64) -> bool {
+    return len(f.unchecked) > 0 && now_ms >= f.retry_at;
+}
+
+// unchecked := x :: unchecked (in-place shift right).
+fn s9_unchecked_prepend(f: &S9Follow, x: Str) {
+    f.unchecked.push(x);
+    let i: i64 = len(f.unchecked) - 1;
+    while i > 0 {
+        f.unchecked[i] = f.unchecked[i - 1];
+        i = i - 1;
+    }
+    f.unchecked[0] = x;
+}
+
+// unchecked := List.filter (fun y -> y <> x) unchecked
+// (in-place compaction, then pop the tail).
+fn s9_unchecked_remove(f: &S9Follow, x: Str) {
+    let n: i64 = len(f.unchecked);
+    let w: i64 = 0;
+    let r: i64 = 0;
+    while r < n {
+        if !str_equal(f.unchecked[r], x) {
+            f.unchecked[w] = f.unchecked[r];
+            w = w + 1;
+        };
+        r = r + 1;
+    }
+    while len(f.unchecked) > w {
+        let dropped: Str = f.unchecked.pop().unwrap();
+    }
+}
+
+// reindex_result: for each message id, keep it in unchecked
+// iff it is in the [unchecked] argument.
+fn s9_reindex_result(f: &S9Follow, message_ids: Vec<Str>, unchecked: Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(message_ids) {
+        let id: Str = message_ids[i];
+        if s9_str_mem(&unchecked, id) {
+            if !s9_str_mem(&f.unchecked, id) {
+                s9_unchecked_prepend(f, id);
+            };
+        } else {
+            s9_unchecked_remove(f, id);
+        };
+        i = i + 1;
+    }
+}
+
+// catch_up_needed.
+fn s9_catch_up_needed(f: &S9Follow, latest: i64) -> bool {
+    return match f.seq {
+        Some(seq) => { if seq >= latest { len(f.unchecked) > 0 } else { true } },
+        None => { true },
+    };
+}
+
+fn s9_follow_seq(f: &S9Follow) -> Option<i64> {
+    return f.seq;
+}
+
+fn s9_set_follow_seq(f: &S9Follow, seq: i64) {
+    f.seq = Some(seq);
+}
+
+fn s9_unchecked_ids(f: &S9Follow) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(f.unchecked) {
+        out.push(f.unchecked[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- race guard (automation race) ----
+
+struct S9Guard {
+    generation: i64,
+    leading: bool,
+}
+
+fn s9_make_guard() -> S9Guard {
+    return S9Guard { generation: 0, leading: false };
+}
+
+fn s9_promote(g: &S9Guard) -> i64 {
+    g.leading = true;
+    g.generation = g.generation + 1;
+    return g.generation;
+}
+
+fn s9_demote(g: &S9Guard) {
+    g.leading = false;
+    g.generation = g.generation + 1;
+}
+
+fn s9_may_run(g: &S9Guard, gen: i64) -> bool {
+    return g.leading && gen == g.generation;
+}
+
+fn s9_guard_generation(g: &S9Guard) -> i64 {
+    return g.generation;
+}
+
+fn s9_guard_leading(g: &S9Guard) -> bool {
+    return g.leading;
+}
+
+// ---- stats main aggregation SQL ----
+
+fn s9_stats_main_sql(from_ms: i64, to_ms: i64) -> Str {
+    let out: Str = s9_lit("SELECT COUNT(DISTINCT s.id), SUM(CASE WHEN m.type='user' THEN 1 ELSE 0 END), SUM(CASE WHEN m.type='assistant' THEN 1 ELSE 0 END) FROM session_v2 s LEFT JOIN message_v2 m ON m.session_id=s.id WHERE s.time_created >= ");
+    out = str_cat(out, s9_i64_str(from_ms));
+    out = str_cat(out, s9_lit(" AND s.time_created < "));
+    out = str_cat(out, s9_i64_str(to_ms));
+    return out;
+}
+
+// ---- web assets routing ----
+
+fn s9_static_asset_prefixes() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(s9_lit("_assets/"));
+    out.push(s9_lit("assets/"));
+    out.push(s9_lit("fonts/"));
+    out.push(s9_lit("i18n/"));
+    out.push(s9_lit("icons/"));
+    out.push(s9_lit("math/"));
+    out.push(s9_lit("snippets/"));
+    out.push(s9_lit("sounds/"));
+    out.push(s9_lit("spell/"));
+    return out;
+}
+
+fn s9_static_asset_files() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(s9_lit("LICENSE"));
+    out.push(s9_lit("THIRD_PARTY_NOTICES.md"));
+    out.push(s9_lit("app.js"));
+    out.push(s9_lit("app_bg.wasm"));
+    out.push(s9_lit("boot.js"));
+    out.push(s9_lit("highlights.wasm"));
+    out.push(s9_lit("manifest.webmanifest"));
+    out.push(s9_lit("mermaid.wasm"));
+    out.push(s9_lit("spell.wasm"));
+    out.push(s9_lit("sw.js"));
+    out.push(s9_lit("themes.json"));
+    out.push(s9_lit("warm.js"));
+    out.push(s9_lit("favicon.ico"));
+    return out;
+}
+
+fn s9_is_static_asset_path(key: Str) -> bool {
+    let files: Vec<Str> = s9_static_asset_files();
+    if s9_str_mem(&files, key) { return true; };
+    let prefixes: Vec<Str> = s9_static_asset_prefixes();
+    let i: i64 = 0;
+    while i < len(prefixes) {
+        if s9_has_prefix(key, prefixes[i]) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn s9_is_web_asset(path: Str) -> bool {
+    let key: Str = path;
+    if path.len > 0 && str_byte(path, 0) == 47 {
+        key = str_sub(path, 1, path.len - 1);
+    };
+    return s9_is_static_asset_path(key);
+}
+
+// asset_content_type: mime-types lookup lowercases the
+// extension first (the port lowercases the whole path,
+// exactly like the original).
+fn s9_asset_content_type(path: Str) -> Str {
+    let p: Str = s9_lowercase(path);
+    if s9_ends_with(p, s9_lit(".svg.body")) { return s9_lit("image/svg+xml; charset=utf-8"); };
+    if s9_ends_with(p, s9_lit(".dic")) || s9_ends_with(p, s9_lit(".aff")) { return s9_lit("text/plain; charset=utf-8"); };
+    if s9_ends_with(p, s9_lit(".html")) { return s9_lit("text/html"); };
+    if s9_ends_with(p, s9_lit(".js")) || s9_ends_with(p, s9_lit(".mjs")) { return s9_lit("text/javascript"); };
+    if s9_ends_with(p, s9_lit(".css")) { return s9_lit("text/css"); };
+    if s9_ends_with(p, s9_lit(".json")) || s9_ends_with(p, s9_lit(".map")) { return s9_lit("application/json"); };
+    if s9_ends_with(p, s9_lit(".webmanifest")) { return s9_lit("application/manifest+json"); };
+    if s9_ends_with(p, s9_lit(".wasm")) { return s9_lit("application/wasm"); };
+    if s9_ends_with(p, s9_lit(".svg")) { return s9_lit("image/svg+xml"); };
+    if s9_ends_with(p, s9_lit(".png")) { return s9_lit("image/png"); };
+    if s9_ends_with(p, s9_lit(".jpg")) || s9_ends_with(p, s9_lit(".jpeg")) { return s9_lit("image/jpeg"); };
+    if s9_ends_with(p, s9_lit(".gif")) { return s9_lit("image/gif"); };
+    if s9_ends_with(p, s9_lit(".webp")) { return s9_lit("image/webp"); };
+    if s9_ends_with(p, s9_lit(".ico")) { return s9_lit("image/vnd.microsoft.icon"); };
+    if s9_ends_with(p, s9_lit(".woff2")) { return s9_lit("font/woff2"); };
+    if s9_ends_with(p, s9_lit(".woff")) { return s9_lit("font/woff"); };
+    if s9_ends_with(p, s9_lit(".ttf")) { return s9_lit("font/ttf"); };
+    if s9_ends_with(p, s9_lit(".md")) { return s9_lit("text/markdown"); };
+    if s9_ends_with(p, s9_lit(".txt")) { return s9_lit("text/plain"); };
+    if s9_ends_with(p, s9_lit(".mp3")) { return s9_lit("audio/mpeg"); };
+    if s9_ends_with(p, s9_lit(".wav")) { return s9_lit("audio/wav"); };
+    if s9_ends_with(p, s9_lit(".mp4")) { return s9_lit("video/mp4"); };
+    if s9_ends_with(p, s9_lit(".webm")) { return s9_lit("video/webm"); };
+    if s9_ends_with(p, s9_lit(".opus")) { return s9_lit("audio/opus"); };
+    if s9_ends_with(p, s9_lit(".ogg")) { return s9_lit("audio/ogg"); };
+    if s9_ends_with(p, s9_lit(".flac")) { return s9_lit("audio/flac"); };
+    if s9_ends_with(p, s9_lit(".pdf")) { return s9_lit("application/pdf"); };
+    if s9_ends_with(p, s9_lit(".avif")) { return s9_lit("image/avif"); };
+    if s9_ends_with(p, s9_lit(".bmp")) { return s9_lit("image/bmp"); };
+    if s9_ends_with(p, s9_lit(".csv")) { return s9_lit("text/csv"); };
+    if s9_ends_with(p, s9_lit(".xml")) { return s9_lit("application/xml"); };
+    if s9_ends_with(p, s9_lit(".otf")) { return s9_lit("font/otf"); };
+    if s9_ends_with(p, s9_lit(".eot")) { return s9_lit("application/vnd.ms-fontobject"); };
+    return s9_lit("application/octet-stream");
+}
+
+// web_csp: hash is the base64 sha256 of the theme preload
+// inline script, when present. None models the omitted
+// optional argument (default "").
+fn s9_web_csp(hash: Option<Str>) -> Str {
+    let h: Str = match hash {
+        Some(x) => { x },
+        None => { s9_lit("") },
+    };
+    let out: Str = s9_lit("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'");
+    if h.len > 0 {
+        out = str_cat(out, s9_lit(" 'sha256-"));
+        out = str_cat(out, h);
+        out = str_cat(out, s9_lit("'"));
+    };
+    out = str_cat(out, s9_lit("; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src * data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:"));
+    return out;
+}
+
+// theme_preload_script: the inline script body of the
+// oc-theme-preload-script tag, when the tag carries no src=
+// before the id.
+fn s9_theme_preload_script(html: Str) -> Option<Str> {
+    let lower: Str = s9_lowercase(html);
+    let needle: Str = s9_lit("oc-theme-preload-script");
+    let at: i64 = s9_find_sub(lower, needle, 0);
+    if at < 0 { return None; };
+    // tag_start: last '<' at or before at, else 0.
+    let tag_start: i64 = at;
+    while tag_start > 0 && str_byte(lower, tag_start as u64) != 60 {
+        tag_start = tag_start - 1;
+    }
+    let tag: Str = str_sub(lower, tag_start as u64, (at - tag_start) as u64);
+    if s9_find_sub(tag, s9_lit("src="), 0) >= 0 { return None; };
+    let gt: i64 = str_find_byte(html, at as u64, 62);
+    if gt < 0 { return None; };
+    let stop: i64 = s9_find_sub(lower, s9_lit("</script"), gt + 1);
+    if stop < 0 { return None; };
+    return Some(str_sub(html, (gt + 1) as u64, (stop - gt - 1) as u64));
+}
+
+// ---- etag ----
+
+fn s9_hex_digit(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 87; };
+    if b >= 65 && b <= 70 { return b - 55; };
+    return -1;
+}
+
+// int_of_string ("0x" ^ String.sub digest_hex (i*2) 2):
+// -1 models the Failure "int_of_string" raise (G71).
+// A trailing underscore is ignored by the OCaml parser
+// ("1_" is 1); a leading one is not ("_1" raises).
+fn s9_hex_byte(digest_hex: Str, i: i64) -> i64 {
+    let hi: i64 = s9_hex_digit(str_byte(digest_hex, (i * 2) as u64));
+    if hi < 0 { return 0 - 1; };
+    let c1: i64 = str_byte(digest_hex, (i * 2 + 1) as u64);
+    if c1 == 95 { return hi; };
+    let lo: i64 = s9_hex_digit(c1);
+    if lo < 0 { return 0 - 1; };
+    return hi * 16 + lo;
+}
+
+// web_etag: quoted first 16 chars of base64url(sha256(file)),
+// "-br" suffix for the brotli variant. [digest_hex] is the
+// sha256 hex of the served bytes.
+fn s9_web_etag(digest_hex: Str, brotli: bool) -> Option<Str> {
+    let alphabet: Str = s9_lit("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+    let digest: Str = s9_lit("");
+    let groups: i64 = (digest_hex.len as i64) / 6;
+    let g: i64 = 0;
+    let failed: bool = false;
+    while g < groups && !failed {
+        let a: i64 = s9_hex_byte(digest_hex, g * 3);
+        let b: i64 = s9_hex_byte(digest_hex, g * 3 + 1);
+        let c: i64 = s9_hex_byte(digest_hex, g * 3 + 2);
+        if a < 0 || b < 0 || c < 0 { failed = true; };
+        if !failed {
+            digest = str_cat(digest, str_sub(alphabet, (a >> 2) as u64, 1));
+            digest = str_cat(digest, str_sub(alphabet, (((a & 3) << 4) | (b >> 4)) as u64, 1));
+            digest = str_cat(digest, str_sub(alphabet, (((b & 15) << 2) | (c >> 6)) as u64, 1));
+            digest = str_cat(digest, str_sub(alphabet, (c & 63) as u64, 1));
+        };
+        g = g + 1;
+    }
+    if failed { return None; };
+    let take: u64 = digest.len;
+    if take > 16 { take = 16; };
+    let out: Str = s9_lit("\"");
+    out = str_cat(out, str_sub(digest, 0, take));
+    if brotli { out = str_cat(out, s9_lit("-br")); };
+    out = str_cat(out, s9_lit("\""));
+    return Some(out);
+}
+
+// ---- conditional request headers ----
+
+fn s9_strip_weak(tag: Str) -> Str {
+    if tag.len >= 2 && str_byte(tag, 0) == 87 && str_byte(tag, 1) == 47 {
+        return str_sub(tag, 2, tag.len - 2);
+    };
+    return tag;
+}
+
+// if_none_match_matches: * or any quoted tag, weak prefix
+// ignored.
+fn s9_if_none_match_matches(header: Option<Str>, etag: Str) -> bool {
+    let h: Str = s9_lit("");
+    let present: bool = false;
+    match header {
+        Some(x) => { h = x; present = true; },
+        None => { present = false; },
+    };
+    if !present { return false; };
+    let trimmed: Str = s9_trim(h);
+    if str_equal(trimmed, s9_lit("*")) { return true; };
+    let target: Str = s9_strip_weak(etag);
+    let i: i64 = 0;
+    let n: i64 = trimmed.len as i64;
+    while i < n {
+        if str_byte(trimmed, i as u64) == 34 {
+            let stop: i64 = str_find_byte(trimmed, (i + 1) as u64, 34);
+            if stop < 0 { return false; };
+            let tag: Str = str_sub(trimmed, i as u64, (stop - i + 1) as u64);
+            if str_equal(s9_strip_weak(tag), target) { return true; };
+            i = stop + 1;
+        } else {
+            i = i + 1;
+        };
+    }
+    return false;
+}
+
+// A q parameter whose value is zero: q = "0", or "0." plus
+// only zeros (the empty tail of "0." qualifies).
+fn s9_q_is_zero(param: Str) -> bool {
+    if param.len < 3 { return false; };
+    if str_byte(param, 0) != 113 || str_byte(param, 1) != 61 { return false; };
+    let q: Str = str_sub(param, 2, param.len - 2);
+    if str_equal(q, s9_lit("0")) { return true; };
+    if q.len < 2 { return false; };
+    if str_byte(q, 0) != 48 || str_byte(q, 1) != 46 { return false; };
+    let i: u64 = 2;
+    while i < q.len {
+        if str_byte(q, i) != 48 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// accepts_brotli: a br entry whose q is not zero.
+fn s9_accepts_brotli(header: Option<Str>) -> bool {
+    let h: Str = s9_lit("");
+    let present: bool = false;
+    match header {
+        Some(x) => { h = x; present = true; },
+        None => { present = false; },
+    };
+    if !present { return false; };
+    let entries: Vec<Str> = s9_split(h, 44);
+    let e: i64 = 0;
+    while e < len(entries) {
+        let parts: Vec<Str> = s9_split(entries[e], 59);
+        let p: i64 = 0;
+        while p < len(parts) {
+            parts[p] = s9_lowercase(s9_trim(parts[p]));
+            p = p + 1;
+        }
+        if str_equal(parts[0], s9_lit("br")) {
+            let zero: bool = false;
+            let q: i64 = 1;
+            while q < len(parts) {
+                if s9_q_is_zero(parts[q]) { zero = true; };
+                q = q + 1;
+            }
+            if !zero { return true; };
+        };
+        e = e + 1;
+    }
+    return false;
+}

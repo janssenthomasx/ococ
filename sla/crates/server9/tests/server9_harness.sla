@@ -1,0 +1,689 @@
+@import "../src/server9.sla"
+
+fn line(label: Str, value: Str) {
+    str_println(str_cat(str_cat(label, s9_lit("=")), value));
+}
+
+fn lab(prefix: string, n: i64) -> Str {
+    let d: Str = s9_i64_str(n);
+    if n < 10 { d = str_cat(s9_lit("0"), d); };
+    return str_cat(s9_lit(prefix), d);
+}
+
+fn b2s(b: bool) -> Str {
+    if b { return s9_lit("true"); };
+    return s9_lit("false");
+}
+
+fn ev_s(e: &S9Event) -> Str {
+    let out: Str = str_cat(e.ev_type, s9_lit("|"));
+    out = str_cat(out, s9_i64_str(e.ev_seq));
+    out = str_cat(out, s9_lit("|"));
+    out = str_cat(out, json_t_to_string(json_t_clone(&e.ev_data)));
+    return out;
+}
+
+fn ev_opt_s(e: &Option<S9Event>) -> Str {
+    return match e {
+        Some(ev) => { ev_s(&ev) },
+        None => { s9_lit("none") },
+    };
+}
+
+fn peek_s(f: &S9Follow) -> Str {
+    let p: Option<S9Event> = s9_follow_peek(f);
+    return ev_opt_s(&p);
+}
+
+fn unchecked_s(f: &S9Follow) -> Str {
+    let ids: Vec<Str> = s9_unchecked_ids(f);
+    let out: Str = s9_lit("");
+    let i: i64 = 0;
+    while i < len(ids) {
+        if i > 0 { out = str_cat(out, s9_lit(",")); };
+        out = str_cat(out, ids[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn seq_s(s: Option<i64>) -> Str {
+    return match s {
+        Some(n) => { s9_i64_str(n) },
+        None => { s9_lit("none") },
+    };
+}
+
+fn bytes_str(bs: &Vec<i64>) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bs) {
+        v.push(bs[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+// "s\"q\n\\\001\127\195\169" as raw bytes.
+fn e3_text() -> Str {
+    let bs: Vec<i64> = Vec::new();
+    bs.push(115);
+    bs.push(34);
+    bs.push(113);
+    bs.push(10);
+    bs.push(92);
+    bs.push(1);
+    bs.push(127);
+    bs.push(195);
+    bs.push(169);
+    return bytes_str(&bs);
+}
+
+fn s0() -> Vec<Str> { return Vec::new(); }
+
+fn s1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(s9_lit(a));
+    return v;
+}
+
+fn s2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(s9_lit(a));
+    v.push(s9_lit(b));
+    return v;
+}
+
+fn s3(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(s9_lit(a));
+    v.push(s9_lit(b));
+    v.push(s9_lit(c));
+    return v;
+}
+
+fn jfield(k: string, v: JsonT) -> JsonTField {
+    return JsonTField { key: s9_lit(k), value: v };
+}
+
+fn mk_e1() -> S9Event {
+    let fs1: Vec<JsonTField> = Vec::new();
+    fs1.push(jfield("n", JsonT::JNumber(s9_lit("1"))));
+    return s9_event(1, s9_lit("tick"), JsonT::JObject(fs1), 10);
+}
+
+fn e2_push_a(v: &Vec<JsonT>) {
+    v.push(JsonT::JNumber(s9_lit("1")));
+    v.push(JsonT::JString(s9_lit("x")));
+}
+
+fn e2_push_b(v: &Vec<JsonT>) {
+    v.push(JsonT::JBool(true));
+    v.push(JsonT::JNull);
+}
+
+fn mk_e2() -> S9Event {
+    let arr2: Vec<JsonT> = Vec::new();
+    e2_push_a(&arr2);
+    e2_push_b(&arr2);
+    return s9_event(2, s9_lit("tock"), JsonT::JArray(arr2), 11);
+}
+
+fn mk_e3() -> S9Event {
+    return s9_event(3, s9_lit("tick"), JsonT::JString(e3_text()), 12);
+}
+
+fn mk_e3_copy() -> S9Event {
+    return s9_event(99, s9_lit("tick"), JsonT::JString(e3_text()), 12);
+}
+
+fn mk_e4() -> S9Event {
+    return s9_event(4, s9_lit("empty-obj"), JsonT::JObject(Vec::new()), 13);
+}
+
+fn mk_e5() -> S9Event {
+    return s9_event(5, s9_lit("empty-arr"), JsonT::JArray(Vec::new()), 14);
+}
+
+fn mk_e6() -> S9Event {
+    let fs6: Vec<JsonTField> = Vec::new();
+    fs6.push(jfield("a", JsonT::JNumber(s9_lit("1.50e+3"))));
+    fs6.push(jfield("a", JsonT::JString(s9_lit(""))));
+    return s9_event(6, s9_lit("dup"), JsonT::JObject(fs6), 15);
+}
+
+fn sec_queue_a(f: &S9Follow) {
+    line(s9_lit("q01"), s9_i64_str(s9_follow_pending_length(f)));
+    line(s9_lit("q02"), peek_s(f));
+    let d0: Option<S9Event> = s9_follow_dequeue(f);
+    line(s9_lit("q03"), ev_opt_s(&d0));
+    line(s9_lit("q04"), b2s(f.draining));
+    line(s9_lit("q05"), b2s(s9_follow_enqueue(f, mk_e1())));
+    line(s9_lit("q06"), b2s(s9_follow_enqueue(f, mk_e2())));
+    line(s9_lit("q07"), s9_i64_str(s9_follow_pending_length(f)));
+}
+
+fn sec_queue_b(f: &S9Follow) {
+    line(s9_lit("q08"), peek_s(f));
+    line(s9_lit("q09"), b2s(s9_follow_enqueue(f, mk_e3())));
+    line(s9_lit("q10"), s9_i64_str(s9_follow_pending_length(f)));
+    let d1: Option<S9Event> = s9_follow_dequeue(f);
+    line(s9_lit("q11"), ev_opt_s(&d1));
+    let d2: Option<S9Event> = s9_follow_dequeue(f);
+    line(s9_lit("q12"), ev_opt_s(&d2));
+    line(s9_lit("q13"), peek_s(f));
+    line(s9_lit("q14"), s9_i64_str(s9_follow_pending_length(f)));
+}
+
+fn sec_queue_c(f: &S9Follow) {
+    // drop_head with a fresh, equal-valued event (new id):
+    // physical inequality keeps the head.
+    let e3_copy: S9Event = mk_e3_copy();
+    s9_follow_drop_head(f, &e3_copy);
+    line(s9_lit("q15"), s9_i64_str(s9_follow_pending_length(f)));
+    line(s9_lit("q16"), peek_s(f));
+    // drop_head with the peeked (identical) event drops it.
+    let head: Option<S9Event> = s9_follow_peek(f);
+    match head {
+        Some(h) => { s9_follow_drop_head(f, &h); },
+        None => { },
+    };
+    line(s9_lit("q17"), s9_i64_str(s9_follow_pending_length(f)));
+    let d3: Option<S9Event> = s9_follow_dequeue(f);
+    line(s9_lit("q18"), ev_opt_s(&d3));
+    line(s9_lit("q19"), b2s(f.draining));
+}
+
+fn sec_queue_d(f: &S9Follow) {
+    line(s9_lit("q20"), b2s(s9_follow_enqueue(f, mk_e4())));
+    line(s9_lit("q21"), b2s(s9_follow_enqueue(f, mk_e5())));
+    line(s9_lit("q22"), b2s(s9_follow_enqueue(f, mk_e6())));
+    line(s9_lit("q23"), s9_i64_str(s9_follow_pending_length(f)));
+    s9_follow_clear(f);
+    line(s9_lit("q24"), s9_i64_str(s9_follow_pending_length(f)));
+    let d4: Option<S9Event> = s9_follow_dequeue(f);
+    line(s9_lit("q25"), ev_opt_s(&d4));
+    line(s9_lit("q26"), b2s(f.draining));
+    line(s9_lit("q27"), peek_s(f));
+    s9_follow_clear(f);
+    line(s9_lit("q28"), s9_i64_str(s9_follow_pending_length(f)));
+}
+
+fn sec_queue() {
+    line(s9_lit("r01"), s9_i64_str(s9_retry_after_ms()));
+    let f: S9Follow = s9_make_follow();
+    sec_queue_a(&f);
+    sec_queue_b(&f);
+    sec_queue_c(&f);
+    sec_queue_d(&f);
+}
+
+fn sec_wait() {
+    let f: S9Follow = s9_make_follow();
+    line(s9_lit("wi01"), if s9_follow_wait_idle(&f) { s9_lit("returned") } else { s9_lit("blocked") });
+    let e7: S9Event = s9_event(7, s9_lit("wait"), JsonT::JString(s9_lit("")), 20);
+    let started: bool = s9_follow_enqueue(&f, e7);
+    line(s9_lit("wi02"), if s9_follow_wait_idle(&f) { s9_lit("woke") } else { s9_lit("blocked") });
+    let d1: Option<S9Event> = s9_follow_dequeue(&f);
+    line(s9_lit("wi03"), ev_opt_s(&d1));
+    line(s9_lit("wi04"), if s9_follow_wait_idle(&f) { s9_lit("woke") } else { s9_lit("blocked") });
+    let d2: Option<S9Event> = s9_follow_dequeue(&f);
+    line(s9_lit("wi05"), ev_opt_s(&d2));
+    line(s9_lit("wi06"), if s9_follow_wait_idle(&f) { s9_lit("woke") } else { s9_lit("blocked") });
+}
+
+fn sec_unchecked() {
+    let f: S9Follow = s9_make_follow();
+    line(s9_lit("u01"), seq_s(s9_follow_seq(&f)));
+    line(s9_lit("u02"), b2s(s9_catch_up_needed(&f, 5)));
+    s9_set_follow_seq(&f, 5);
+    line(s9_lit("u03"), seq_s(s9_follow_seq(&f)));
+    line(s9_lit("u04"), b2s(s9_catch_up_needed(&f, 5)));
+    line(s9_lit("u05"), b2s(s9_catch_up_needed(&f, 6)));
+    line(s9_lit("u06"), b2s(s9_catch_up_needed(&f, 4)));
+    line(s9_lit("u07"), b2s(s9_catch_up_needed(&f, 0 - 3)));
+    s9_reindex_result(&f, s3("a", "b", "c"), s2("b", "c"));
+    line(s9_lit("u08"), unchecked_s(&f));
+    line(s9_lit("u09"), b2s(s9_catch_up_needed(&f, 5)));
+    s9_reindex_result(&f, s2("b", "d"), s1("d"));
+    line(s9_lit("u10"), unchecked_s(&f));
+    s9_reindex_result(&f, s3("d", "d", "e"), s2("d", "e"));
+    line(s9_lit("u11"), unchecked_s(&f));
+    f.unchecked = s3("x", "x", "y");
+    s9_reindex_result(&f, s1("x"), s0());
+    line(s9_lit("u12"), unchecked_s(&f));
+    s9_reindex_result(&f, s0(), s1("z"));
+    line(s9_lit("u13"), unchecked_s(&f));
+    s9_reindex_result(&f, s1("z"), s2("z", "z"));
+    line(s9_lit("u14"), unchecked_s(&f));
+    s9_reindex_result(&f, s2("y", "z"), s0());
+    line(s9_lit("u15"), unchecked_s(&f));
+    s9_set_follow_seq(&f, 5);
+    line(s9_lit("u16"), b2s(s9_catch_up_needed(&f, 5)));
+}
+
+fn sec_backoff() {
+    let f: S9Follow = s9_make_follow();
+    line(s9_lit("b01"), s9_i64_str(f.retry_at));
+    s9_reindex_result(&f, s1("m"), s1("m"));
+    line(s9_lit("b02"), b2s(s9_retry_due(&f, 0 - 1)));
+    line(s9_lit("b03"), b2s(s9_retry_due(&f, 0)));
+    s9_back_off(&f, true, 2, 1000);
+    line(s9_lit("b04"), s9_i64_str(f.retry_at));
+    line(s9_lit("b05"), b2s(s9_retry_due(&f, 30999)));
+    line(s9_lit("b06"), b2s(s9_retry_due(&f, 31000)));
+    line(s9_lit("b07"), b2s(s9_retry_due(&f, 31001)));
+    s9_back_off(&f, false, 2, 5000);
+    line(s9_lit("b08"), s9_i64_str(f.retry_at));
+    s9_back_off(&f, true, 0, 6000);
+    line(s9_lit("b09"), s9_i64_str(f.retry_at));
+    s9_back_off(&f, true, 0 - 1, 6000);
+    line(s9_lit("b10"), s9_i64_str(f.retry_at));
+    s9_back_off(&f, true, 1, 100000);
+    line(s9_lit("b11"), s9_i64_str(f.retry_at));
+    line(s9_lit("b12"), b2s(s9_retry_due(&f, 129999)));
+    line(s9_lit("b13"), b2s(s9_retry_due(&f, 130000)));
+    s9_back_off(&f, true, 3, 4611686018427357903);
+    line(s9_lit("b14"), s9_i64_str(f.retry_at));
+    s9_reindex_result(&f, s1("m"), s0());
+    line(s9_lit("b15"), b2s(s9_retry_due(&f, 4611686018427387903)));
+}
+
+fn sec_guard() {
+    let g: S9Guard = s9_make_guard();
+    line(s9_lit("g01"), s9_i64_str(s9_guard_generation(&g)));
+    line(s9_lit("g02"), b2s(s9_guard_leading(&g)));
+    line(s9_lit("g03"), b2s(s9_may_run(&g, 0)));
+    line(s9_lit("g04"), s9_i64_str(s9_promote(&g)));
+    line(s9_lit("g05"), s9_i64_str(s9_guard_generation(&g)));
+    line(s9_lit("g06"), b2s(s9_guard_leading(&g)));
+    line(s9_lit("g07"), b2s(s9_may_run(&g, 1)));
+    line(s9_lit("g08"), b2s(s9_may_run(&g, 0)));
+    line(s9_lit("g09"), b2s(s9_may_run(&g, 2)));
+    line(s9_lit("g10"), b2s(s9_may_run(&g, 0 - 1)));
+    line(s9_lit("g11"), s9_i64_str(s9_promote(&g)));
+    line(s9_lit("g12"), b2s(s9_may_run(&g, 1)));
+    line(s9_lit("g13"), b2s(s9_may_run(&g, 2)));
+    s9_demote(&g);
+    line(s9_lit("g14"), s9_i64_str(s9_guard_generation(&g)));
+    line(s9_lit("g15"), b2s(s9_guard_leading(&g)));
+    line(s9_lit("g16"), b2s(s9_may_run(&g, 3)));
+    line(s9_lit("g17"), b2s(s9_may_run(&g, 2)));
+    line(s9_lit("g18"), s9_i64_str(s9_promote(&g)));
+    line(s9_lit("g19"), b2s(s9_may_run(&g, 4)));
+    s9_demote(&g);
+    s9_demote(&g);
+    line(s9_lit("g20"), s9_i64_str(s9_guard_generation(&g)));
+    line(s9_lit("g21"), s9_i64_str(s9_promote(&g)));
+    line(s9_lit("g22"), b2s(s9_may_run(&g, 7)));
+    line(s9_lit("g23"), b2s(s9_may_run(&g, 6)));
+}
+
+fn sec_stats() {
+    line(s9_lit("s01"), s9_stats_main_sql(0, 1000));
+    line(s9_lit("s02"), s9_stats_main_sql(0 - 5, 5));
+    line(s9_lit("s03"), s9_stats_main_sql(1000, 0));
+    line(s9_lit("s04"), s9_stats_main_sql(9223372036854775807, 0 - 9223372036854775807 - 1));
+    line(s9_lit("s05"), s9_stats_main_sql(1700000000000, 1700003600000));
+}
+
+fn sec_assets() {
+    let paths: Vec<Str> = Vec::new();
+    paths.push(s9_lit("/assets/app.js"));
+    paths.push(s9_lit("assets/app.js"));
+    paths.push(s9_lit("/app.js"));
+    paths.push(s9_lit("app.js"));
+    paths.push(s9_lit("/index.html"));
+    paths.push(s9_lit("/"));
+    paths.push(s9_lit(""));
+    paths.push(s9_lit("//assets/x"));
+    paths.push(s9_lit("/_assets/"));
+    paths.push(s9_lit("/_assets"));
+    paths.push(s9_lit("/fonts"));
+    paths.push(s9_lit("/fonts/"));
+    paths.push(s9_lit("/THIRD_PARTY_NOTICES.md"));
+    paths.push(s9_lit("/third_party_notices.md"));
+    paths.push(s9_lit("/LICENSE"));
+    paths.push(s9_lit("/license"));
+    paths.push(s9_lit("/sw.js"));
+    paths.push(s9_lit("/sw.jsx"));
+    paths.push(s9_lit("/assets"));
+    paths.push(s9_lit("/i18n/en.json"));
+    paths.push(s9_lit("/spell/en.dic"));
+    paths.push(s9_lit("/math/x"));
+    paths.push(s9_lit("/sounds/a.mp3"));
+    paths.push(s9_lit("/snippets/"));
+    paths.push(s9_lit("/icons"));
+    paths.push(s9_lit("/favicon.ico"));
+    paths.push(s9_lit("/manifest.webmanifest"));
+    paths.push(s9_lit("/x/manifest.webmanifest"));
+    paths.push(s9_lit("/assets2/x"));
+    paths.push(s9_lit("assets"));
+    paths.push(s9_lit("/a/b/c"));
+    paths.push(s9_lit("/warm.js"));
+    paths.push(s9_lit("/boot.js"));
+    paths.push(s9_lit("/highlights.wasm"));
+    paths.push(s9_lit("/app_bg.wasm"));
+    paths.push(s9_lit("/mermaid.wasm"));
+    paths.push(s9_lit("/spell.wasm"));
+    paths.push(s9_lit("/themes.json"));
+    paths.push(s9_lit("/app_bg.wasm/extra"));
+    paths.push(s9_lit("/assets/"));
+    paths.push(s9_lit("/spell/"));
+    paths.push(s9_lit("/spell.wasm/"));
+    paths.push(s9_lit("/LICENSE/x"));
+    let i: i64 = 0;
+    while i < len(paths) {
+        line(lab("wa", i + 1), b2s(s9_is_web_asset(paths[i])));
+        i = i + 1;
+    }
+    let sp: Vec<Str> = Vec::new();
+    sp.push(s9_lit("assets/x"));
+    sp.push(s9_lit("/assets/x"));
+    sp.push(s9_lit("app.js"));
+    sp.push(s9_lit("/app.js"));
+    sp.push(s9_lit("_assets/a"));
+    sp.push(s9_lit("LICENSE"));
+    sp.push(s9_lit(""));
+    let j: i64 = 0;
+    while j < len(sp) {
+        line(lab("sp", j + 1), b2s(s9_is_static_asset_path(sp[j])));
+        j = j + 1;
+    }
+}
+
+fn sec_ctype() {
+    let paths: Vec<Str> = Vec::new();
+    paths.push(s9_lit("x.svg.body"));
+    paths.push(s9_lit("x.SVG.BODY"));
+    paths.push(s9_lit("x.body"));
+    paths.push(s9_lit("x.dic"));
+    paths.push(s9_lit("x.aff"));
+    paths.push(s9_lit("x.html"));
+    paths.push(s9_lit("x.htm"));
+    paths.push(s9_lit("x.js"));
+    paths.push(s9_lit("x.mjs"));
+    paths.push(s9_lit("x.css"));
+    paths.push(s9_lit("x.json"));
+    paths.push(s9_lit("x.map"));
+    paths.push(s9_lit("x.webmanifest"));
+    paths.push(s9_lit("x.wasm"));
+    paths.push(s9_lit("x.svg"));
+    paths.push(s9_lit("x.png"));
+    paths.push(s9_lit("x.jpg"));
+    paths.push(s9_lit("x.jpeg"));
+    paths.push(s9_lit("x.gif"));
+    paths.push(s9_lit("x.webp"));
+    paths.push(s9_lit("x.ico"));
+    paths.push(s9_lit("x.woff2"));
+    paths.push(s9_lit("x.woff"));
+    paths.push(s9_lit("x.ttf"));
+    paths.push(s9_lit("x.md"));
+    paths.push(s9_lit("x.txt"));
+    paths.push(s9_lit("x.mp3"));
+    paths.push(s9_lit("x.wav"));
+    paths.push(s9_lit("x.mp4"));
+    paths.push(s9_lit("x.webm"));
+    paths.push(s9_lit("x.opus"));
+    paths.push(s9_lit("x.ogg"));
+    paths.push(s9_lit("x.flac"));
+    paths.push(s9_lit("x.pdf"));
+    paths.push(s9_lit("x.avif"));
+    paths.push(s9_lit("x.bmp"));
+    paths.push(s9_lit("x.csv"));
+    paths.push(s9_lit("x.xml"));
+    paths.push(s9_lit("x.otf"));
+    paths.push(s9_lit("x.eot"));
+    paths.push(s9_lit("xjs"));
+    paths.push(s9_lit("x.JS"));
+    paths.push(s9_lit(".js"));
+    paths.push(s9_lit(""));
+    paths.push(s9_lit("x.json.map"));
+    paths.push(s9_lit("x.map.json"));
+    paths.push(s9_lit("x.svg.body.txt"));
+    paths.push(s9_lit("dir/x.PNG?v=1"));
+    paths.push(s9_lit("x.tar.gz"));
+    paths.push(s9_lit("x.woff2 "));
+    paths.push(s9_lit("THIRD_PARTY_NOTICES.md"));
+    paths.push(s9_lit("manifest.webmanifest"));
+    paths.push(s9_lit("a/b/c.min.js"));
+    paths.push(s9_lit("x.dic.aff"));
+    paths.push(s9_lit("x.aff.dic"));
+    paths.push(s9_lit(".svg.body"));
+    paths.push(s9_lit("svg.body"));
+    let i: i64 = 0;
+    while i < len(paths) {
+        line(lab("ct", i + 1), s9_asset_content_type(paths[i]));
+        i = i + 1;
+    }
+}
+
+fn sec_csp_theme() {
+    line(s9_lit("c01"), s9_web_csp(None));
+    line(s9_lit("c02"), s9_web_csp(Some(s9_lit("abc+/="))));
+    line(s9_lit("c03"), s9_web_csp(Some(s9_lit(""))));
+    line(s9_lit("c04"), s9_web_csp(Some(s9_lit("a'b"))));
+    let cases: Vec<Str> = Vec::new();
+    cases.push(s9_lit("<html></html>"));
+    cases.push(s9_lit("<script id=\"oc-theme-preload-script\">var x=1;</script>"));
+    cases.push(s9_lit("<SCRIPT ID=\"OC-THEME-PRELOAD-SCRIPT\">B</SCRIPT>"));
+    cases.push(s9_lit("<script src=\"a.js\" id=\"oc-theme-preload-script\">B</script>"));
+    cases.push(s9_lit("<script id=\"oc-theme-preload-script\" src=\"a.js\">B</script>"));
+    cases.push(s9_lit("<script data-x=\"src=\" id=\"oc-theme-preload-script\">B</script>"));
+    cases.push(s9_lit("oc-theme-preload-script <script id=\"oc-theme-preload-script\">B</script>"));
+    cases.push(s9_lit("<div oc-theme-preload-script"));
+    cases.push(s9_lit("<script id=\"oc-theme-preload-script\">B"));
+    cases.push(s9_lit("<script id=\"oc-theme-preload-script\"></script>"));
+    cases.push(s9_lit("<script id=\"oc-theme-preload-script\">if(a<b){}</script>"));
+    cases.push(s9_lit("<script id=\"oc-theme-preload-script\">B</SCRIPT>"));
+    cases.push(s9_lit("<script id=\"oc-theme-preload-script\">B</scriptx>"));
+    cases.push(s9_lit("oc-theme-preload-script>B</script>"));
+    cases.push(s9_lit("<script src=\"x\" id=\"oc-theme-preload-script\">A</script><script id=\"oc-theme-preload-script\">B</script>"));
+    cases.push(s9_lit("<p>oc-theme-preload-script</p>"));
+    cases.push(s9_lit("<script id=\"oc-theme-preload-script\">var s=\"</script>\";</script>"));
+    cases.push(s9_lit("<script id='oc-theme-preload-script'>single</script>"));
+    cases.push(s9_lit("xx<script id=\"oc-theme-preload-script\">multi word body</script>yy"));
+    cases.push(s9_lit("<script id=\"oc-theme-preload-script\" >spaced</script>"));
+    cases.push(s9_lit("<script id=\"oc-theme-preload-script\">a</script >"));
+    cases.push(s9_lit("<div id=\"oc-theme-preload-script\">notscript</div>"));
+    cases.push(s9_lit("<script id=\"oc-theme-preload-script\">x</scr</script>"));
+    cases.push(s9_lit("no needle but </script> here"));
+    cases.push(s9_lit("<script id=\"oc-theme-preload-script\">B</script><script id=\"oc-theme-preload-script\">C</script>"));
+    cases.push(s9_lit("SRC=oc-theme-preload-script>B</script>"));
+    cases.push(s9_lit("<script id=\"oc-theme-preload-script\">B</script"));
+    cases.push(s9_lit(""));
+    cases.push(s9_lit("oc-theme-preload-scrip"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        let r: Option<Str> = s9_theme_preload_script(cases[i]);
+        let v: Str = match r {
+            Some(body) => { str_cat(s9_lit("some:"), body) },
+            None => { s9_lit("none") },
+        };
+        line(lab("tp", i + 1), v);
+        i = i + 1;
+    }
+}
+
+fn rep_char(c: string, n: i64) -> Str {
+    let out: Str = s9_lit("");
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, s9_lit(c));
+        i = i + 1;
+    }
+    return out;
+}
+
+struct EtCase {
+    d: Str,
+    b: bool,
+}
+
+fn etag_s(digest: Str, brotli: bool) -> Str {
+    let r: Option<Str> = s9_web_etag(digest, brotli);
+    return match r {
+        Some(e) => { e },
+        None => { s9_lit("raise:int_of_string") },
+    };
+}
+
+fn sec_etag() {
+    let sha_empty: Str = s9_lit("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    let sha_abc: Str = s9_lit("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    let cases: Vec<EtCase> = Vec::new();
+    cases.push(EtCase { d: sha_empty, b: false });
+    cases.push(EtCase { d: sha_empty, b: true });
+    cases.push(EtCase { d: sha_abc, b: false });
+    cases.push(EtCase { d: sha_abc, b: true });
+    cases.push(EtCase { d: rep_char("0", 64), b: false });
+    cases.push(EtCase { d: rep_char("f", 64), b: false });
+    cases.push(EtCase { d: s9_lit("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"), b: false });
+    cases.push(EtCase { d: s9_lit(""), b: false });
+    cases.push(EtCase { d: s9_lit(""), b: true });
+    cases.push(EtCase { d: s9_lit("ab"), b: false });
+    cases.push(EtCase { d: s9_lit("abcdef"), b: false });
+    cases.push(EtCase { d: s9_lit("abcdefg"), b: false });
+    cases.push(EtCase { d: s9_lit("abcdefabcdef"), b: false });
+    cases.push(EtCase { d: s9_lit("0123456789abcdef01234567"), b: false });
+    cases.push(EtCase { d: s9_lit("0123456789abcdef0123456789abcd"), b: false });
+    cases.push(EtCase { d: str_cat(s9_lit("zz"), rep_char("0", 62)), b: false });
+    cases.push(EtCase { d: str_cat(s9_lit("0g"), rep_char("0", 62)), b: false });
+    cases.push(EtCase { d: str_cat(s9_lit("1_"), rep_char("0", 62)), b: false });
+    cases.push(EtCase { d: str_cat(s9_lit("_1"), rep_char("0", 62)), b: false });
+    cases.push(EtCase { d: s9_lit("00000g"), b: false });
+    cases.push(EtCase { d: s9_lit("ABCDEF"), b: false });
+    cases.push(EtCase { d: s9_lit("abcdef"), b: true });
+    cases.push(EtCase { d: s9_lit("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), b: false });
+    cases.push(EtCase { d: s9_lit("abcde"), b: false });
+    cases.push(EtCase { d: s9_lit("abcdef12"), b: false });
+    let i: i64 = 0;
+    while i < len(cases) {
+        line(lab("et", i + 1), etag_s(cases[i].d, cases[i].b));
+        i = i + 1;
+    }
+}
+
+struct ImCase {
+    h: Option<Str>,
+    e: Str,
+}
+
+fn im_cases_a() -> Vec<ImCase> {
+    let im: Vec<ImCase> = Vec::new();
+    im.push(ImCase { h: None, e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("*")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit(" * ")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("\"abc\"")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("\"abd\"")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("W/\"abc\"")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("\"abc\"")), e: s9_lit("W/\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("\"x\", \"abc\"")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("\"x\",\"y\"")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("abc")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("\"abc")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("   ")), e: s9_lit("\"abc\"") });
+    return im;
+}
+
+fn im_cases_b() -> Vec<ImCase> {
+    let im: Vec<ImCase> = Vec::new();
+    im.push(ImCase { h: Some(s9_lit("\"ab\"c\"")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("\"abc\" ")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("*abc")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("\"*\"")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("\"a\"")), e: s9_lit("\"a\"b\"") });
+    im.push(ImCase { h: Some(s9_lit("W/\"abc\", \"abd\"")), e: s9_lit("\"abd\"") });
+    im.push(ImCase { h: Some(s9_lit("\t\"abc\"\n")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("\"ABC\"")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("w/\"abc\"")), e: s9_lit("\"abc\"") });
+    im.push(ImCase { h: Some(s9_lit("\"abc\"\"abd\"")), e: s9_lit("\"abd\"") });
+    im.push(ImCase { h: Some(s9_lit("\"\"")), e: s9_lit("\"\"") });
+    im.push(ImCase { h: Some(s9_lit("W/\"abc\"")), e: s9_lit("W/\"abc\"") });
+    return im;
+}
+
+fn run_im(cases: Vec<ImCase>, base: i64) {
+    let i: i64 = 0;
+    while i < len(cases) {
+        line(lab("im", base + i + 1), b2s(s9_if_none_match_matches(cases[i].h, cases[i].e)));
+        i = i + 1;
+    }
+}
+
+fn br_cases_a() -> Vec<Option<Str>> {
+    let br: Vec<Option<Str>> = Vec::new();
+    let none_h: Option<Str> = None;
+    br.push(none_h);
+    br.push(Some(s9_lit("")));
+    br.push(Some(s9_lit("br")));
+    br.push(Some(s9_lit("BR")));
+    br.push(Some(s9_lit(" br ")));
+    br.push(Some(s9_lit("gzip")));
+    br.push(Some(s9_lit("gzip, br")));
+    br.push(Some(s9_lit("br;q=0")));
+    br.push(Some(s9_lit("br;q=0.0")));
+    br.push(Some(s9_lit("br;q=0.")));
+    br.push(Some(s9_lit("br;q=0.00")));
+    br.push(Some(s9_lit("br;q=0.5")));
+    br.push(Some(s9_lit("br;q=1")));
+    br.push(Some(s9_lit("br; q=0")));
+    br.push(Some(s9_lit("br;Q=0")));
+    br.push(Some(s9_lit("br;q=00")));
+    br.push(Some(s9_lit("br;q=")));
+    br.push(Some(s9_lit("br;q=0, gzip")));
+    return br;
+}
+
+fn br_cases_b() -> Vec<Option<Str>> {
+    let br: Vec<Option<Str>> = Vec::new();
+    br.push(Some(s9_lit("gzip;q=0, br")));
+    br.push(Some(s9_lit("br;q=0.0001")));
+    br.push(Some(s9_lit("br;foo=bar;q=0")));
+    br.push(Some(s9_lit("br ; q=0")));
+    br.push(Some(s9_lit("brx")));
+    br.push(Some(s9_lit("xbr")));
+    br.push(Some(s9_lit(",br")));
+    br.push(Some(s9_lit("br,")));
+    br.push(Some(s9_lit("br;q=0.0;q=1")));
+    br.push(Some(s9_lit("br;q=1;q=0")));
+    br.push(Some(s9_lit("br;q= 0")));
+    br.push(Some(s9_lit("br;q=0 ")));
+    br.push(Some(s9_lit("br;q=-0")));
+    br.push(Some(s9_lit("br;q=0.0.0")));
+    br.push(Some(s9_lit("deflate, gzip;q=1.0, *;q=0.5")));
+    br.push(Some(s9_lit("br;q=0.000")));
+    br.push(Some(s9_lit(";br")));
+    br.push(Some(s9_lit("br;;q=0")));
+    return br;
+}
+
+fn run_br(cases: Vec<Option<Str>>, base: i64) {
+    let j: i64 = 0;
+    while j < len(cases) {
+        line(lab("br", base + j + 1), b2s(s9_accepts_brotli(cases[j])));
+        j = j + 1;
+    }
+}
+
+fn sec_headers() {
+    run_im(im_cases_a(), 0);
+    run_im(im_cases_b(), 13);
+    run_br(br_cases_a(), 0);
+    run_br(br_cases_b(), 18);
+}
+
+fn main() {
+    sec_queue();
+    sec_wait();
+    sec_unchecked();
+    sec_backoff();
+    sec_guard();
+    sec_stats();
+    sec_assets();
+    sec_ctype();
+    sec_csp_theme();
+    sec_etag();
+    sec_headers();
+}
