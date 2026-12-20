@@ -1,0 +1,4 @@
+name = "provider_media"
+deps = ["str_util", "float_bits_util", "json", "generation", "message", "provider_cohere", "ai_job_outcomes"]
+entry = "src/provider_media.sla"
+oracle = "lib/provider_media.ml"

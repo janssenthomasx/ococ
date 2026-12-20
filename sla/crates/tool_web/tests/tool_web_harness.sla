@@ -1,0 +1,1250 @@
+// Tool_web differential harness: mirrors tool_web_oracle.ml
+// case for case. Canonical output: one [case <id>] header per
+// case, then result lines (esc-escaped).
+
+@import "../src/tool_web.sla"
+
+fn h_lit(s: string) -> Str { return str_from_string(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < tw_len(s) {
+        let b: i64 = tw_byte(s, i);
+        if b == 92 { out = str_cat(out, h_lit("\\\\")); }
+        else if b == 10 { out = str_cat(out, h_lit("\\n")); }
+        else if b == 13 { out = str_cat(out, h_lit("\\r")); }
+        else if b == 9 { out = str_cat(out, h_lit("\\t")); }
+        else if b < 32 || b > 126 {
+            let hexd: Str = h_lit("0123456789abcdef");
+            out = str_cat(out, h_lit("\\x"));
+            out = str_cat(out, tw_sub(hexd, b >> 4, 1));
+            out = str_cat(out, tw_sub(hexd, b & 15, 1));
+        } else {
+            out = str_cat(out, tw_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_case(id: Str) {
+    str_println(str_cat(h_lit("case "), id));
+}
+
+fn h_line(s: Str) {
+    str_println(s);
+}
+
+fn h_kv(key: Str, value: Str) {
+    str_println(tw_cat3(key, h_lit("="), h_esc(value)));
+}
+
+fn h_kv_i64(key: Str, value: i64) {
+    str_println(tw_cat3(key, h_lit("="), tw_i64_str(value)));
+}
+
+fn h_kv_bool(key: Str, value: bool) {
+    if value {
+        str_println(str_cat(key, h_lit("=true")));
+    } else {
+        str_println(str_cat(key, h_lit("=false")));
+    };
+}
+
+fn h_opt_str(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { str_cat(h_lit("+"), h_esc(s)) },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_checksum(s: Str) -> i64 {
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    while i < tw_len(s) {
+        acc = (acc * 31 + tw_byte(s, i)) % 1000000007;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn h_big(key: Str, s: Str) {
+    let head: Str = s;
+    if tw_len(s) > 120 { head = tw_sub(s, 0, 120); };
+    let tail: Str = s;
+    if tw_len(s) > 120 { tail = tw_sub(s, tw_len(s) - 120, 120); };
+    str_println(tw_cat5(key, h_lit(" len="), tw_i64_str(tw_len(s)), h_lit(" sum="), tw_i64_str(h_checksum(s))));
+    str_println(str_cat(h_lit("head="), h_esc(head)));
+    str_println(str_cat(h_lit("tail="), h_esc(tail)));
+}
+
+fn h_repeat(s: Str, n: i64) -> Str {
+    let out: Str = str_empty();
+    let base: Str = s;
+    let k: i64 = n;
+    while k > 0 {
+        if k % 2 == 1 {
+            out = str_cat(out, base);
+        };
+        k = k / 2;
+        if k > 0 {
+            base = str_cat(base, base);
+        };
+    }
+    return out;
+}
+
+fn h_events(html: Str) {
+    let events: Vec<TwHtmlEvent> = tw_html_events(html);
+    let i: i64 = 0;
+    while i < len(events) {
+        let ev: TwHtmlEvent = events[i];
+        if ev.kind == 0 {
+            let line: Str = tw_cat3(h_lit("open "), ev.name, h_lit(" attrs=["));
+            let j: i64 = 0;
+            while j < len(ev.attrs) {
+                if j > 0 { line = str_cat(line, h_lit(",")); };
+                line = str_cat(line, tw_cat3(ev.attrs[j].key, h_lit("="), h_esc(ev.attrs[j].value)));
+                j = j + 1;
+            }
+            line = str_cat(line, h_lit("] self="));
+            if ev.self_closing {
+                line = str_cat(line, h_lit("true"));
+            } else {
+                line = str_cat(line, h_lit("false"));
+            };
+            h_line(line);
+        } else if ev.kind == 1 {
+            h_line(str_cat(h_lit("close "), ev.name));
+        } else {
+            h_line(str_cat(h_lit("text "), h_esc(ev.text)));
+        };
+        i = i + 1;
+    }
+}
+
+fn h_md(html: Str) {
+    h_kv(h_lit("md"), tw_wf_convert_html_to_markdown(html));
+}
+
+fn h_text(html: Str) {
+    h_kv(h_lit("text"), tw_wf_extract_text_from_html(html));
+}
+
+fn h_perm(req: TwPermReq) {
+    h_line(tw_perm_req_canonical(&req));
+}
+
+fn h_validate(url: Str) {
+    let check: TwUrlCheck = tw_wf_validate_url(url);
+    if check.ok {
+        h_line(tw_cat3(h_lit("validate "), h_esc(url), h_lit(" -> ok")));
+    } else {
+        h_line(tw_cat4(h_lit("validate "), h_esc(url), h_lit(" -> err "), h_esc(check.message)));
+    };
+}
+
+fn h_normalize(url: Str) {
+    h_line(tw_cat3(h_lit("normalize "), h_esc(url), tw_cat3(h_lit(" -> "), h_esc(tw_wf_normalize_url(url)), str_empty())));
+}
+
+fn h_resolve(current: Str, location: Str) {
+    h_line(tw_cat5(h_lit("resolve "), h_esc(current), h_lit(" + "), h_esc(location), tw_cat3(h_lit(" -> "), h_esc(tw_wf_resolve_redirect(current, location)), str_empty())));
+}
+
+fn h_world_log(w: &TwWorld) {
+    let i: i64 = 0;
+    while i < len(w.log) {
+        h_line(str_cat(h_lit("log "), h_esc(w.log[i])));
+        i = i + 1;
+    }
+}
+
+fn h_wf_outcome(outcome: TwWfExecuteOutcome) {
+    if outcome.is_ok {
+        h_line(h_lit("ok"));
+        h_kv(h_lit("content_type"), outcome.result.output.content_type);
+        h_big(h_lit("output"), outcome.result.output.output);
+        h_kv_bool(h_lit("content_eq_output"), tw_eq(outcome.result.content, outcome.result.output.output));
+        h_kv(h_lit("metadata_content_type"), outcome.result.metadata_content_type);
+    } else {
+        h_line(str_cat(h_lit("err "), h_esc(outcome.error)));
+    };
+}
+
+fn h_script(raw: Str) -> TwScript {
+    return tw_script_ok(raw);
+}
+
+fn h_http(status: i64, headers: Str, body: Str) -> Str {
+    return tw_cat5(h_lit("HTTP/1.1 "), tw_i64_str(status), h_lit(" X\r\n"), headers, tw_cat3(h_lit("\r\n"), body, str_empty()));
+}
+
+fn case_consts() {
+    h_case(h_lit("consts"));
+    h_kv(h_lit("wf_name"), tw_wf_name());
+    h_kv(h_lit("wf_id"), tw_wf_id());
+    h_kv_bool(h_lit("wf_codemode"), tw_wf_codemode());
+    h_kv_i64(h_lit("wf_max_response_bytes"), tw_wf_max_response_bytes());
+    h_kv(h_lit("wf_default_timeout"), tw_wf_timeout_text(tw_wf_default_timeout_seconds()));
+    h_kv(h_lit("wf_max_timeout"), tw_wf_timeout_text(tw_wf_max_timeout_seconds()));
+    h_kv_i64(h_lit("wf_max_redirects"), tw_wf_max_redirects());
+    h_kv(h_lit("wf_description"), tw_wf_description());
+    h_kv(h_lit("wf_url_parameter"), tw_wf_url_parameter());
+    h_kv(h_lit("wf_format_parameter"), tw_wf_format_parameter());
+    h_kv(h_lit("wf_timeout_parameter"), tw_wf_timeout_parameter());
+    h_kv(h_lit("wf_user_agent"), tw_wf_user_agent());
+    h_kv(h_lit("accept_text"), tw_wf_accept_header(0));
+    h_kv(h_lit("accept_markdown"), tw_wf_accept_header(1));
+    h_kv(h_lit("accept_html"), tw_wf_accept_header(2));
+    h_kv(h_lit("format_text"), tw_wf_format_to_string(0));
+    h_kv(h_lit("format_markdown"), tw_wf_format_to_string(1));
+    h_kv(h_lit("format_html"), tw_wf_format_to_string(2));
+    let f1: Option<i64> = tw_wf_format_of_string(h_lit("text"));
+    match f1 {
+        Some(v) => { h_kv_i64(h_lit("of_text"), v); },
+        None => { h_line(h_lit("of_text=-")); }
+    }
+    let f2: Option<i64> = tw_wf_format_of_string(h_lit("HTML"));
+    match f2 {
+        Some(v) => { h_kv_i64(h_lit("of_HTML"), v); },
+        None => { h_line(h_lit("of_HTML=-")); }
+    }
+    let f3: Option<i64> = tw_wf_format_of_string(h_lit(""));
+    match f3 {
+        Some(v) => { h_kv_i64(h_lit("of_empty"), v); },
+        None => { h_line(h_lit("of_empty=-")); }
+    }
+    let input: TwWfInput = tw_wf_default_input(h_lit("http://example.com/x"));
+    h_kv(h_lit("default_url"), input.url);
+    h_kv_i64(h_lit("default_format"), input.format);
+    h_kv_bool(h_lit("default_has_timeout"), input.has_timeout);
+    h_kv(h_lit("failure_message"), tw_wf_failure_message(&input));
+    let headers: Vec<TwPair> = tw_wf_headers(1, h_lit("agent-x"));
+    let i: i64 = 0;
+    while i < len(headers) {
+        h_line(tw_cat3(h_lit("header "), headers[i].key, tw_cat3(h_lit(": "), h_esc(headers[i].value), str_empty())));
+        i = i + 1;
+    }
+    h_kv(h_lit("ws_name"), tw_ws_name());
+    h_kv(h_lit("ws_id"), tw_ws_id());
+    h_kv(h_lit("ws_no_results"), tw_ws_no_results());
+    h_kv(h_lit("ws_query_parameter"), tw_ws_query_parameter());
+    h_kv(h_lit("ws_description_2024"), tw_ws_description(2026, true, 2024));
+    h_kv(h_lit("ws_description_1999"), tw_ws_description(2026, true, 1999));
+    h_kv(h_lit("ws_hosted_payment"), tw_ws_hosted_payment_required());
+}
+
+fn case_string_helpers() {
+    h_case(h_lit("string_helpers"));
+    h_kv_bool(h_lit("starts_1"), tw_starts_with(h_lit("hello"), h_lit("he")));
+    h_kv_bool(h_lit("starts_2"), tw_starts_with(h_lit("he"), h_lit("hello")));
+    h_kv_bool(h_lit("starts_3"), tw_starts_with(h_lit("hello"), h_lit("")));
+    h_kv_bool(h_lit("ends_1"), tw_ends_with(h_lit("hello"), h_lit("lo")));
+    h_kv_bool(h_lit("ends_2"), tw_ends_with(h_lit("hello"), h_lit("")));
+    h_kv_bool(h_lit("contains_1"), tw_contains_sub(h_lit("hello"), h_lit("ell")));
+    h_kv_bool(h_lit("contains_2"), tw_contains_sub(h_lit("hello"), h_lit("")));
+    h_kv_bool(h_lit("contains_3"), tw_contains_sub(h_lit(""), h_lit("x")));
+    h_kv_i64(h_lit("find_1"), tw_find_sub_from(h_lit("hello hello"), h_lit("hello"), 1));
+    h_kv_i64(h_lit("find_2"), tw_find_sub_from(h_lit("hello"), h_lit("x"), 0));
+    h_kv_i64(h_lit("find_3"), tw_find_sub_from(h_lit("hello"), h_lit("l"), 0 - 5));
+    h_kv(h_lit("trim_1"), tw_trim(h_lit("  a b \t\n")));
+    h_kv(h_lit("trim_2"), tw_trim(h_lit("")));
+    let sp1: TwSplit = tw_split_once(h_lit("a=b=c"), h_lit("="));
+    h_kv_bool(h_lit("split1_found"), sp1.found);
+    h_kv(h_lit("split1_left"), sp1.left);
+    h_kv(h_lit("split1_right"), sp1.right);
+    let sp2: TwSplit = tw_split_once(h_lit("abc"), h_lit("x"));
+    h_kv_bool(h_lit("split2_found"), sp2.found);
+    let sp3: TwSplit = tw_split_once(h_lit("aXXb"), h_lit("XX"));
+    h_kv_bool(h_lit("split3_found"), sp3.found);
+    h_kv(h_lit("split3_left"), sp3.left);
+    h_kv(h_lit("split3_right"), sp3.right);
+    h_kv(h_lit("slice_1"), tw_slice_bytes(h_lit("hello"), 3));
+    h_kv(h_lit("slice_2"), tw_slice_bytes(h_lit("hello"), 5));
+    h_kv(h_lit("slice_3"), tw_slice_bytes(h_lit("hello"), 99));
+    h_kv(h_lit("slice_4"), tw_slice_bytes(h_lit("hello"), 0));
+    h_kv(h_lit("slice_5"), tw_slice_bytes(h_lit("hello"), 0 - 1));
+    let eacute: Str = tw_utf8_of_codepoint(233);
+    h_kv(h_lit("slice_utf8_1"), tw_slice_bytes(str_cat(h_lit("a"), eacute), 2));
+    h_kv(h_lit("slice_utf8_2"), tw_slice_bytes(str_cat(h_lit("a"), eacute), 3));
+    let emoji: Str = tw_utf8_of_codepoint(128512);
+    h_kv(h_lit("slice_utf8_3"), tw_slice_bytes(str_cat(h_lit("ab"), emoji), 4));
+    h_kv(h_lit("slice_utf8_4"), tw_slice_bytes(str_cat(h_lit("ab"), emoji), 5));
+    h_kv(h_lit("slice_utf8_5"), tw_slice_bytes(emoji, 1));
+    h_kv(h_lit("utf8_65"), tw_utf8_of_codepoint(65));
+    h_kv(h_lit("utf8_127"), tw_utf8_of_codepoint(127));
+    h_kv(h_lit("utf8_128"), tw_utf8_of_codepoint(128));
+    h_kv(h_lit("utf8_2047"), tw_utf8_of_codepoint(2047));
+    h_kv(h_lit("utf8_2048"), tw_utf8_of_codepoint(2048));
+    h_kv(h_lit("utf8_65535"), tw_utf8_of_codepoint(65535));
+    h_kv(h_lit("utf8_65536"), tw_utf8_of_codepoint(65536));
+    h_kv(h_lit("utf8_1114111"), tw_utf8_of_codepoint(1114111));
+}
+
+fn case_entities() {
+    h_case(h_lit("entities"));
+    h_kv(h_lit("e1"), tw_decode_entities(h_lit("&amp;&lt;&gt;&quot;&apos;")));
+    h_kv(h_lit("e2"), tw_decode_entities(h_lit("&nbsp;&copy;&reg;&trade;&hellip;&mdash;&ndash;")));
+    h_kv(h_lit("e3"), tw_decode_entities(h_lit("&eacute;&Alpha;&alpha;&Omega;&omega;&rarr;&infin;&le;&ge;&ne;")));
+    h_kv(h_lit("e4"), tw_decode_entities(h_lit("&unknown;&amp&am p;&;")));
+    h_kv(h_lit("e5"), tw_decode_entities(h_lit("&#72;&#105;&#x48;&#X69;")));
+    h_kv(h_lit("e6"), tw_decode_entities(h_lit("&#0;&#xD800;&#xDFFF;&#x110000;&#1114112;")));
+    h_kv(h_lit("e7"), tw_decode_entities(h_lit("&#;&#x;&#12a;&#x12g;&#99999999999999999999;")));
+    h_kv(h_lit("e8"), tw_decode_entities(h_lit("a & b &amp; c &&amp; d")));
+    h_kv(h_lit("e9"), tw_decode_entities(h_lit("&frac12;&frac34;&sup2;&OElig;&Scaron;&thetasym;&spades;&diams;")));
+    h_kv(h_lit("e10"), tw_decode_entities(h_lit("&abcdefghijklm;&abcdefghijkl;")));
+    h_kv(h_lit("e11"), tw_decode_entities(h_lit("&#x1F600;&#128512;")));
+    h_kv(h_lit("e12"), tw_decode_entities(h_lit("no entities at all")));
+    h_kv(h_lit("e13"), tw_decode_entities(h_lit("")));
+    h_kv(h_lit("e14"), tw_decode_entities(h_lit("&AMP;&Amp;&LT;")));
+    h_kv(h_lit("e15"), tw_decode_entities(h_lit("&#0000065;&#x000041;")));
+    h_kv(h_lit("e16"), tw_decode_entities(h_lit("&euro;&pound;&yen;&cent;&curren;&sect;&para;&middot;&bull;")));
+}
+
+fn case_html_events_1() {
+    h_case(h_lit("html_events_1"));
+    h_events(h_lit("<p class=\"x\">hi &amp; bye</p>"));
+    h_events(h_lit("<DIV ID=A id=b disabled>text</DIV>"));
+    h_events(h_lit("<br><hr/><img src=\"a.png\" alt='b'>"));
+    h_events(h_lit("a < b and <3 hearts"));
+    h_events(h_lit("<!-- comment --><!DOCTYPE html><?pi data?><p>x</p>"));
+    h_events(h_lit("<![CDATA[raw <>&]]><p>y</p>"));
+    h_events(h_lit("<div><span>unclosed"));
+    h_events(h_lit("</p>stray</div>text"));
+    h_events(h_lit("<p title=\"a>b\">q</p>"));
+    h_events(h_lit("<input value=one value=two>"));
+    h_events(h_lit("<a href=/path?x=1&y=2>link</a>"));
+    h_events(h_lit("<p\nclass\n=\n\"spaced\"\n>z</p>"));
+}
+
+fn case_html_events_2() {
+    h_case(h_lit("html_events_2"));
+    h_events(h_lit("<p>one<p>two<div>three</div>"));
+    h_events(h_lit("<ul><li>a<li>b<li>c</ul>"));
+    h_events(h_lit("<table><tr><td>1<td>2<tr><td>3</table>"));
+    h_events(h_lit("<select><option>a<option>b<optgroup><option>c</select>"));
+    h_events(h_lit("<dl><dt>t<dd>d<dt>t2</dl>"));
+    h_events(h_lit("<head><title>T</title><body>content"));
+    h_events(h_lit("<button>one<button>two"));
+    h_events(h_lit("<p>a<h1>head</h1>b"));
+    h_events(h_lit("<form><input><input></form>"));
+    h_events(h_lit("<div><p>text</div>after"));
+}
+
+fn case_html_events_3() {
+    h_case(h_lit("html_events_3"));
+    h_events(h_lit("<script>if (a<b) { x = \"</scr\" + \"ipt>\"; }</script>after"));
+    h_events(h_lit("<style>a > b { color: red; }</style>text"));
+    h_events(h_lit("<textarea><b>not bold</b> &amp;</textarea>"));
+    h_events(h_lit("<title>a &lt; b</title><p>x</p>"));
+    h_events(h_lit("<script>unterminated"));
+    h_events(h_lit("<xmp><p>raw</p></xmp>done"));
+    h_events(h_lit("<plaintext>rest <p> all text"));
+    h_events(h_lit("<p>text</p"));
+    h_events(h_lit("<p>text</"));
+    h_events(h_lit("<p>text<"));
+    h_events(h_lit("<!-- unterminated comment"));
+    h_events(h_lit("<![CDATA[unterminated"));
+    h_events(h_lit("</>empty close</ >"));
+    h_events(h_lit("<p/>self<span/>"));
+    h_events(h_lit("<svg><path d=\"M0 0\"/></svg>"));
+    h_events(h_lit("<SCRIPT>upper</SCRIPT>"));
+    h_events(h_lit("<script>var s = \"</scriptx>\";</script>"));
+}
+
+fn case_extract_text() {
+    h_case(h_lit("extract_text"));
+    h_text(h_lit("<p>Hello <b>world</b></p>"));
+    h_text(h_lit("<script>var x = 1;</script><p>keep</p><style>.a{}</style>"));
+    h_text(h_lit("<div><noscript>no</noscript>yes<iframe>frame</iframe></div>"));
+    h_text(h_lit("<p>a &amp; b &lt; c</p>"));
+    h_text(h_lit("  <p>  spaced  </p>  "));
+    h_text(h_lit("<object>obj</object><embed>after"));
+    h_text(h_lit("<script><script>nested</script>still</script>out"));
+    h_text(h_lit("plain text no tags"));
+    h_text(h_lit(""));
+}
+
+fn case_markdown_1() {
+    h_case(h_lit("markdown_1"));
+    h_md(h_lit("<p>Hello world</p>"));
+    h_md(h_lit("<h1>Title</h1><p>para</p><h2>Sub</h2><h6>deep</h6>"));
+    h_md(h_lit("<p>Some <strong>bold</strong> and <em>italic</em> and <del>gone</del> text</p>"));
+    h_md(h_lit("<p>line one<br>line two</p><hr><p>after</p>"));
+    h_md(h_lit("<div>block</div><section>sect</section><article>art</article>"));
+    h_md(h_lit("<p>  multiple   spaces\n\t and\tnewlines  </p>"));
+    h_md(h_lit("<p>a * b _ c [d] &lt;e&gt; | f ~ g \\ h ` i</p>"));
+    h_md(h_lit("<p># hash + plus - minus 1. one 12. twelve 1a. not</p>"));
+    h_md(h_lit("<p></p><p> </p><p>x</p>"));
+    h_md(h_lit("<strong></strong><em> </em>text"));
+    h_md(h_lit("<p><strong>bold <em>both</em></strong> plain</p>"));
+    h_md(h_lit("<p>unclosed <strong>bold"));
+    h_md(h_lit("<p>a<strong> b </strong>c</p>"));
+    h_md(h_lit("<p><b>b</b><i>i</i><s>s</s><strike>st</strike></p>"));
+    h_md(h_lit("bare text"));
+    h_md(h_lit(""));
+    h_md(h_lit("<span>span</span><custom-tag>custom</custom-tag>"));
+}
+
+fn case_markdown_2() {
+    h_case(h_lit("markdown_2"));
+    h_md(h_lit("<p><a href=\"https://example.com\">link</a></p>"));
+    h_md(h_lit("<p><a href=\"https://example.com\" title=\"My Title\">link</a></p>"));
+    h_md(h_lit("<p><a href=\"/path with spaces\">sp</a> <a href=\"/a(b)c\">paren</a> <a href=\"/back\\slash\">bs</a></p>"));
+    h_md(h_lit("<p><a>no href</a> <a href=\"\">empty</a></p>"));
+    h_md(h_lit("<p>before <a href=\"/x\">mid</a> after</p>"));
+    h_md(h_lit("<a href=\"/outer\">outer <a href=\"/inner\">inner</a> tail</a>"));
+    h_md(h_lit("<p><a href=\"/x\"><strong>bold link</strong></a></p>"));
+    h_md(h_lit("<p><a href=\"/x\">a<div>block in link</div>b</a></p>"));
+    h_md(h_lit("<p><a href=\"/x\" title=\"  spaced   title  \">t</a> <a href=\"/y\" title=\"\">e</a> <a href=\"/z\" title=\" \">s</a></p>"));
+    h_md(h_lit("<p><img src=\"/a.png\" alt=\"alt text\"></p>"));
+    h_md(h_lit("<p><img src=\"/a.png\" alt=\"a ] b \\ c\" title=\"T\"></p>"));
+    h_md(h_lit("<p><img></p>"));
+    h_md(h_lit("<p>text <img src=\"/i.png\" alt=\"i\"> more</p>"));
+    h_md(h_lit("<p><a href=\"/x\"><img src=\"/i.png\" alt=\"i\"></a></p>"));
+    h_md(h_lit("<p><a href=\"/x\"></a>empty link</p>"));
+}
+
+fn case_markdown_3() {
+    h_case(h_lit("markdown_3"));
+    h_md(h_lit("<ul><li>one</li><li>two</li></ul>"));
+    h_md(h_lit("<ol><li>one</li><li>two</li></ol>"));
+    h_md(h_lit("<ol start=\"5\"><li>five</li><li>six</li></ol>"));
+    h_md(h_lit("<ol><li value=\"10\">ten</li><li>eleven</li></ol>"));
+    h_md(h_lit("<ol start=\"abc\"><li>x</li></ol>"));
+    h_md(h_lit("<ol start=\"  -3x\"><li>x</li><li>y</li></ol>"));
+    h_md(h_lit("<ul><li>a<ul><li>a1</li><li>a2</li></ul></li><li>b</li></ul>"));
+    h_md(h_lit("<ul><li>a<ol><li>n1</li><li>n2</li></ol></li></ul>"));
+    h_md(h_lit("<li>orphan</li>"));
+    h_md(h_lit("<ul><li><p>para in item</p></li><li>two</li></ul>"));
+    h_md(h_lit("<ul><li>a</li>loose<li>b</li></ul>"));
+    h_md(h_lit("<dl><dt>term</dt><dd>def</dd><dt>t2</dt><dd>d2</dd></dl>"));
+    h_md(h_lit("<blockquote><p>quoted</p></blockquote>"));
+    h_md(h_lit("<blockquote><p>a</p><blockquote><p>b</p></blockquote><p>c</p></blockquote>"));
+    h_md(h_lit("<blockquote>line<br>next</blockquote>"));
+    h_md(h_lit("<p>before</p><blockquote><ul><li>item</li></ul></blockquote><p>after</p>"));
+}
+
+fn case_markdown_4() {
+    h_case(h_lit("markdown_4"));
+    h_md(h_lit("<p>Use <code>x = 1</code> here</p>"));
+    h_md(h_lit("<p><code> a ` b </code></p>"));
+    h_md(h_lit("<p><code>``</code> <code>   </code> <code></code></p>"));
+    h_md(h_lit("<pre>code block\nline2</pre>"));
+    h_md(h_lit("<pre><code class=\"language-js\">var x = 1;</code></pre>"));
+    h_md(h_lit("<pre><code class=\"lang-python extra\">print(1)</code></pre>"));
+    h_md(h_lit("<pre><code class=\"x language-rust y\">fn main() {}</code></pre>"));
+    h_md(h_lit("<pre>has ``` backticks\nand ~~~ tildes</pre>"));
+    h_md(h_lit("<pre>~~~~ four tildes</pre>"));
+    h_md(h_lit("<pre>trailing spaces   \n\nblank lines\n\n</pre>"));
+    h_md(h_lit("<p><code>code <a href=\"/x\">link</a> more</code></p>"));
+    h_md(h_lit("<p><a href=\"/x\">link <code>code</code> tail</a></p>"));
+    h_md(h_lit("<p><code><a href=\"/x\">inside</a></code></p>"));
+    h_md(h_lit("<pre>a<br>b</pre>"));
+    h_md(h_lit("<blockquote><pre>quoted code</pre></blockquote>"));
+    h_md(h_lit("<pre><b>bold</b> &amp; entities</pre>"));
+    h_md(h_lit("<code>inline at top</code>"));
+    h_md(h_lit("<pre></pre><p>after empty pre</p>"));
+}
+
+fn case_markdown_5() {
+    h_case(h_lit("markdown_5"));
+    h_md(h_lit("<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>"));
+    h_md(h_lit("<table><caption>My Cap</caption><tr><td>x</td></tr></table>"));
+    h_md(h_lit("<table><tr><td colspan=\"2\">wide</td></tr><tr><td>a</td><td>b</td></tr></table>"));
+    h_md(h_lit("<table><tr><td>a</td><td>b</td></tr><tr><td>only</td></tr></table>"));
+    h_md(h_lit("<table>loose<tr><td>x</td></tr></table>"));
+    h_md(h_lit("<table><tr><td>a | b</td><td>c\\|d</td></tr></table>"));
+    h_md(h_lit("<table><tr><td><strong>bold</strong> cell</td><td><code>code</code></td></tr></table>"));
+    h_md(h_lit("<table><tr><td><pre>pre cell</pre></td></tr></table>"));
+    h_md(h_lit("<table></table><p>after</p>"));
+    h_md(h_lit("<table><tr></tr><tr><td>x</td></tr></table>"));
+    h_md(h_lit("<table><tr><td>outer<table><tr><td>inner</td></tr></table></td></tr></table>"));
+    h_md(h_lit("<blockquote><table><tr><td>q</td></tr></table></blockquote>"));
+    h_md(h_lit("<table><tr><td>  spaced   cell  </td></tr></table>"));
+    h_md(h_lit("<table><thead><tr><th>H</th></tr></thead><tbody><tr><td>B</td></tr></tbody></table>"));
+}
+
+fn case_markdown_6() {
+    h_case(h_lit("markdown_6"));
+    h_md(h_lit("<details><summary>Sum</summary><p>body</p></details>"));
+    h_md(h_lit("<details open><summary>Sum</summary><p>body</p></details>"));
+    h_md(h_lit("<details><p>no summary body</p></details>"));
+    h_md(h_lit("<p hidden>hidden para</p><p>shown</p>"));
+    h_md(h_lit("<p aria-hidden=\"true\">aria</p><p aria-hidden=\"TRUE\">aria2</p><p aria-hidden=\"false\">shown</p>"));
+    h_md(h_lit("<div hidden><p>nested hidden</p></div><p>after</p>"));
+    h_md(h_lit("<head><title>T</title></head><p>body</p>"));
+    h_md(h_lit("<script>var a;</script><style>.x{}</style><noscript>no</noscript><p>keep</p>"));
+    h_md(h_lit("<template><p>tmpl</p></template><p>keep</p>"));
+    h_md(h_lit("<meta charset=\"utf-8\"><link rel=\"stylesheet\"><p>keep</p>"));
+    h_md(h_lit("<details><summary><strong>bold sum</strong></summary>text</details>"));
+    h_md(h_lit("<details open><details><summary>inner</summary>inner body</details>outer</details>"));
+    h_md(h_lit("<p>a</p><details><summary>s</summary></details><p>b</p>"));
+}
+
+fn case_markdown_7() {
+    h_case(h_lit("markdown_7"));
+    h_md(h_lit("<p>trailing space <br>hard break</p>"));
+    h_md(h_lit("<p>a</p>\n\n\n<p>b</p>"));
+    h_md(h_lit("<div><div><div>deep</div></div></div>"));
+    h_md(h_lit("<p>caf&eacute; &copy; 2024 &mdash; done</p>"));
+    h_md(h_lit("<p>1. first</p><p>2. second</p>"));
+    h_md(h_lit("<h3>Head <em>em</em> tail</h3>"));
+    h_md(h_lit("<p><a href=\"/x\">link</a> and <a href=\"/y\">two</a></p>"));
+    h_md(h_lit("<ul><li><a href=\"/x\">linked item</a></li></ul>"));
+    h_md(h_lit("<blockquote><h2>quoted head</h2><p>para</p></blockquote>"));
+    h_md(h_lit("<p>text</p><pre>code</pre><p>more</p>"));
+    h_md(h_lit("<p>a<strong>b</strong>c<em>d</em>e</p>"));
+    h_md(h_lit("<p><strong> a </strong></p>"));
+    h_md(h_lit("<p>x</p>between<p>y</p>"));
+    h_md(h_lit("<figure><img src=\"/f.png\" alt=\"fig\"><figcaption>caption</figcaption></figure>"));
+    h_md(h_lit("<p>word</p><p>word</p><p>word</p>"));
+    let deep: Str = str_empty();
+    let i: i64 = 0;
+    while i < 30 {
+        deep = str_cat(deep, h_lit("<ul><li>"));
+        i = i + 1;
+    }
+    deep = str_cat(deep, h_lit("bottom"));
+    i = 0;
+    while i < 30 {
+        deep = str_cat(deep, h_lit("</li></ul>"));
+        i = i + 1;
+    }
+    h_md(deep);
+}
+
+fn case_markdown_big() {
+    h_case(h_lit("markdown_big"));
+    let many: Str = h_repeat(h_lit("<p>abcd efgh</p>"), 2000);
+    h_big(h_lit("many_md"), tw_wf_convert_html_to_markdown(many));
+    let para: Str = tw_cat3(h_lit("<p>"), h_repeat(h_lit("a"), 50000), h_lit("</p>"));
+    let huge: Str = h_repeat(para, 110);
+    h_big(h_lit("huge_md"), tw_wf_convert_html_to_markdown(huge));
+    let pre: Str = tw_cat3(h_lit("<pre>"), h_repeat(h_lit("x"), 5200000), h_lit("</pre>"));
+    h_big(h_lit("pre_md"), tw_wf_convert_html_to_markdown(pre));
+    let code: Str = tw_cat3(h_lit("<p><code>"), h_repeat(h_lit("y"), 5200000), h_lit("</code></p>"));
+    h_big(h_lit("code_md"), tw_wf_convert_html_to_markdown(code));
+    let deep_html: Str = tw_cat3(h_repeat(h_lit("<div>"), 10002), h_lit("bottom text"), h_repeat(h_lit("</div>"), 10002));
+    h_big(h_lit("deep_md"), tw_wf_convert_html_to_markdown(deep_html));
+    let deep_script: Str = tw_cat3(h_repeat(h_lit("<div>"), 10002), h_lit("<script>hidden</script>shown"), h_repeat(h_lit("</div>"), 10002));
+    h_big(h_lit("deep_script_md"), tw_wf_convert_html_to_markdown(deep_script));
+}
+
+fn case_url_validate() {
+    h_case(h_lit("url_validate"));
+    h_validate(h_lit("http://example.com/"));
+    h_validate(h_lit("https://example.com/path?q=1#frag"));
+    h_validate(h_lit("HTTP://EXAMPLE.COM/"));
+    h_validate(h_lit("http://example.com:8080/"));
+    h_validate(h_lit("http://example.com:65535/"));
+    h_validate(h_lit("http://example.com:65536/"));
+    h_validate(h_lit("http://example.com:0/"));
+    h_validate(h_lit("http://example.com:/"));
+    h_validate(h_lit("http://example.com:0x50/"));
+    h_validate(h_lit("http://example.com:+80/"));
+    h_validate(h_lit("http://example.com:1_0/"));
+    h_validate(h_lit("http://example.com:99999999999999999999/"));
+    h_validate(h_lit("http://example.com:80a/"));
+    h_validate(h_lit("http://user:pass@example.com/"));
+    h_validate(h_lit("http://user@example.com/"));
+    h_validate(h_lit("http://@example.com/"));
+    h_validate(h_lit("http://:pass@example.com/"));
+    h_validate(h_lit("http://[::1]:8080/"));
+    h_validate(h_lit("http://[::1]/"));
+    h_validate(h_lit("http://[::1]:99999/"));
+    h_validate(h_lit("http://exa mple.com/"));
+    h_validate(h_lit("http:///path"));
+    h_validate(h_lit("http://"));
+    h_validate(h_lit("http://?q=1"));
+    h_validate(h_lit("http://#frag"));
+    h_validate(h_lit("ftp://example.com/"));
+    h_validate(h_lit("mailto:someone@example.com"));
+    h_validate(h_lit("data:text/plain,hi"));
+    h_validate(h_lit("example.com/path"));
+    h_validate(h_lit("/absolute/path"));
+    h_validate(h_lit(""));
+    h_validate(h_lit("://example.com"));
+    h_validate(h_lit("http:example.com"));
+    h_validate(h_lit("http:/example.com"));
+    h_validate(h_lit("a:b"));
+    h_validate(h_lit("1http://example.com"));
+    h_validate(h_lit("ht tp://example.com"));
+    h_validate(h_lit("  http://example.com/  "));
+    h_validate(h_lit("http://exam\tple.com/"));
+    h_validate(h_lit("http://example.com/pa th"));
+    h_validate(h_lit("https://sub.domain.example.co.uk/a/b?c=d&e=f"));
+    h_validate(h_lit("http://example.com:080/"));
+    h_validate(h_lit("http://example.com:-80/"));
+    h_validate(h_lit("http://a@b@example.com/"));
+    h_validate(h_lit("ws://example.com/"));
+    h_validate(h_lit("http://example.com:65535x/"));
+    h_validate(h_lit("http://example.com:0b101/"));
+    h_validate(h_lit("http://example.com:010/"));
+}
+
+fn case_url_parts() {
+    h_case(h_lit("url_parts"));
+    h_kv(h_lit("strip_1"), tw_wf_strip_fragment(h_lit("http://x/y#frag")));
+    h_kv(h_lit("strip_2"), tw_wf_strip_fragment(h_lit("http://x/y")));
+    h_kv(h_lit("strip_3"), tw_wf_strip_fragment(h_lit("#only")));
+    h_kv(h_lit("scheme_1"), h_opt_str(tw_wf_scheme_of(h_lit("HTTPS://x/"))));
+    h_kv(h_lit("scheme_2"), h_opt_str(tw_wf_scheme_of(h_lit("x/y"))));
+    h_kv(h_lit("scheme_3"), h_opt_str(tw_wf_scheme_of(h_lit("://x"))));
+    h_kv(h_lit("authority_1"), h_opt_str(tw_wf_authority_of(h_lit("http://host:80/p?q#f"))));
+    h_kv(h_lit("authority_2"), h_opt_str(tw_wf_authority_of(h_lit("http://host"))));
+    h_kv(h_lit("authority_3"), h_opt_str(tw_wf_authority_of(h_lit("http://host?q"))));
+    h_kv(h_lit("authority_4"), h_opt_str(tw_wf_authority_of(h_lit("noscheme"))));
+    h_kv(h_lit("authority_5"), h_opt_str(tw_wf_authority_of(h_lit("http:///p"))));
+}
+
+fn case_url_normalize() {
+    h_case(h_lit("url_normalize"));
+    h_normalize(h_lit("http://example.com/"));
+    h_normalize(h_lit("HTTP://EXAMPLE.COM/Path"));
+    h_normalize(h_lit("http://example.com:80/a"));
+    h_normalize(h_lit("https://example.com:443/a"));
+    h_normalize(h_lit("https://example.com:80/a"));
+    h_normalize(h_lit("http://example.com"));
+    h_normalize(h_lit("http://example.com?x=1"));
+    h_normalize(h_lit("http:example.com/a"));
+    h_normalize(h_lit("https:/example.com/a"));
+    h_normalize(h_lit("https:\\\\example.com\\a\\b"));
+    h_normalize(h_lit("http://example.com/a/b/../c"));
+    h_normalize(h_lit("http://example.com/a/./b"));
+    h_normalize(h_lit("http://example.com/a/b/.."));
+    h_normalize(h_lit("http://example.com/a/b/."));
+    h_normalize(h_lit("http://example.com/%2e%2e/x"));
+    h_normalize(h_lit("http://example.com/a/%2E/b"));
+    h_normalize(h_lit("http://example.com/a b?x=y z"));
+    h_normalize(h_lit("http://example.com/café"));
+    h_normalize(h_lit("  http://example.com/a  "));
+    h_normalize(h_lit("http://user:pass@example.com/a"));
+    h_normalize(h_lit("http://[::1]:80/a"));
+    h_normalize(h_lit("http://example.com/a#frag"));
+    h_normalize(h_lit("ftp://example.com/a"));
+    h_normalize(h_lit("example.com/a"));
+    h_normalize(h_lit("http://example.com/a//b"));
+    h_normalize(h_lit("http://example.com/a/%2e%2e/%2e%2e/b"));
+    h_normalize(h_lit("http://example.com/../a"));
+    h_normalize(h_lit("http://example.com/a/.%2e/b"));
+    h_normalize(h_lit("http://example.com/a?x=<y>"));
+    h_normalize(h_lit("http://example.com/a|b^c{d}e`f\"g"));
+    h_normalize(h_lit("http://EXAMPLE.com:080/a"));
+    h_normalize(h_lit("http://example.com/a?"));
+    h_normalize(h_lit("http://example.com/a?#"));
+}
+
+fn case_url_resolve() {
+    h_case(h_lit("url_resolve"));
+    let base: Str = h_lit("http://example.com/dir/page?old=1");
+    h_resolve(base, h_lit("other"));
+    h_resolve(base, h_lit("./other"));
+    h_resolve(base, h_lit("../up"));
+    h_resolve(base, h_lit("/absolute"));
+    h_resolve(base, h_lit("//other.com/x"));
+    h_resolve(base, h_lit("https://secure.com/x"));
+    h_resolve(base, h_lit("?new=2"));
+    h_resolve(base, h_lit(""));
+    h_resolve(base, h_lit("#frag"));
+    h_resolve(base, h_lit("sub/deep?y=3#z"));
+    h_resolve(base, h_lit("a/b/../../c"));
+    h_resolve(base, h_lit("ftp://files.com/x"));
+    h_resolve(base, h_lit("mailto:a@b.com"));
+    h_resolve(base, h_lit("\\\\evil.com\\x"));
+    h_resolve(base, h_lit("\\absolute"));
+    h_resolve(base, h_lit("HTTPS:EXAMPLE.COM/X"));
+    h_resolve(base, h_lit("https:/one-slash"));
+    h_resolve(base, h_lit("a/b:c"));
+    h_resolve(base, h_lit("1:2"));
+    h_resolve(base, h_lit("with space"));
+    h_resolve(base, h_lit("café"));
+    h_resolve(h_lit("http://example.com"), h_lit("rel"));
+    h_resolve(h_lit("http://example.com/"), h_lit("rel"));
+    h_resolve(h_lit("http://example.com/a/b/c"), h_lit("../../../x"));
+    h_resolve(h_lit("https://example.com:443/a"), h_lit("/b"));
+    h_resolve(h_lit("http://user@example.com/a/"), h_lit("b"));
+    h_resolve(h_lit("http://example.com/a/b?x=1"), h_lit(""));
+    h_resolve(h_lit("http://example.com/a/b?x=1"), h_lit("?y=2"));
+    h_resolve(h_lit("not a url"), h_lit("rel"));
+    h_resolve(base, h_lit("/a/./b/../c/"));
+    h_resolve(base, h_lit("/a/%2e%2e/b"));
+    h_resolve(base, h_lit("/a/."));
+    h_resolve(base, h_lit("/a/.."));
+    h_resolve(base, h_lit("http://example.com:80/x"));
+    h_resolve(base, h_lit("//example.com:443/x"));
+    h_resolve(base, h_lit("  /trimmed  "));
+    h_resolve(base, h_lit("/tab\there"));
+}
+
+fn case_timeout_text() {
+    h_case(h_lit("timeout_text"));
+    h_kv(h_lit("t_30"), tw_wf_timeout_text(30.0));
+    h_kv(h_lit("t_0"), tw_wf_timeout_text(0.0));
+    h_kv(h_lit("t_neg0"), tw_wf_timeout_text(f64_from_bits(9223372036854775808)));
+    h_kv(h_lit("t_half"), tw_wf_timeout_text(0.5));
+    h_kv(h_lit("t_1_25"), tw_wf_timeout_text(1.25));
+    h_kv(h_lit("t_119_999"), tw_wf_timeout_text(119.999));
+    h_kv(h_lit("t_0_1"), tw_wf_timeout_text(0.1));
+    h_kv(h_lit("t_0_3"), tw_wf_timeout_text(0.1 + 0.2));
+    h_kv(h_lit("t_1e_7"), tw_wf_timeout_text(0.0000001));
+    h_kv(h_lit("t_1e_4"), tw_wf_timeout_text(0.0001));
+    h_kv(h_lit("t_1e_5"), tw_wf_timeout_text(0.00001));
+    h_kv(h_lit("t_2_675"), tw_wf_timeout_text(2.675));
+    h_kv(h_lit("t_big"), tw_wf_timeout_text(123456789.5));
+    h_kv(h_lit("t_1e15"), tw_wf_timeout_text(1000000000000000.0));
+    h_kv(h_lit("t_999999999999_5"), tw_wf_timeout_text(999999999999.5));
+    h_kv(h_lit("t_denormal"), tw_wf_timeout_text(f64_from_bits(1)));
+    h_kv(h_lit("t_denormal2"), tw_wf_timeout_text(f64_from_bits(2)));
+    h_kv(h_lit("t_nan"), tw_wf_timeout_text(f64_from_bits(9221120237041090560)));
+    h_kv(h_lit("t_inf"), tw_wf_timeout_text(f64_from_bits(9218868437227405312)));
+    h_kv(h_lit("t_neg_inf"), tw_wf_timeout_text(f64_from_bits(18442240474082181120)));
+    h_kv(h_lit("t_neg_half"), tw_wf_timeout_text(0.0 - 0.5));
+    h_kv(h_lit("t_30_0000000001"), tw_wf_timeout_text(30.0000000001));
+    h_kv(h_lit("t_1_000000000005"), tw_wf_timeout_text(1.000000000005));
+    h_kv(h_lit("t_120"), tw_wf_timeout_text(120.0));
+    h_kv(h_lit("t_0_30000000000000004"), tw_wf_timeout_text(0.30000000000000004));
+    h_kv(h_lit("t_5e_324"), tw_wf_timeout_text(5e-324));
+    h_kv(h_lit("t_1e21"), tw_wf_timeout_text(1e21));
+    h_kv(h_lit("t_123_456"), tw_wf_timeout_text(123.456));
+}
+
+fn case_permission_requests() {
+    h_case(h_lit("permission_requests"));
+    let in1: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a#frag"), 1, false, 0.0);
+    h_perm(tw_wf_permission_request(&in1));
+    let in2: TwWfInput = tw_wf_make_input(h_lit("https://example.com/a"), 0, true, 12.5);
+    h_perm(tw_wf_permission_request(&in2));
+    let in3: TwWfInput = tw_wf_make_input(h_lit("http://sub.example.com:8080/x?y=1"), 2, true, 30.0);
+    h_perm(tw_wf_permission_request(&in3));
+    h_perm(tw_wf_redirect_request(&in2, h_lit("https://other.com/target")));
+    let in4: TwWfInput = tw_wf_make_input(h_lit("ftp://example.com/a"), 1, false, 0.0);
+    h_perm(tw_wf_permission_request(&in4));
+    let in5: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a b\"q"), 1, true, 0.0000001);
+    h_perm(tw_wf_permission_request(&in5));
+    let ws_in: TwWsInput = TwWsInput { query: h_lit("what is \"x\" \\ y") };
+    h_perm(tw_ws_permission_request(&ws_in));
+    let in6: TwWfInput = tw_wf_make_input(h_lit("http://example.com/*"), 1, false, 0.0);
+    h_perm(tw_wf_permission_request(&in6));
+    let in7: TwWfInput = tw_wf_make_input(h_lit("HTTP://EXAMPLE.COM/A"), 1, false, 0.0);
+    h_perm(tw_wf_permission_request(&in7));
+}
+
+fn case_parse_response() {
+    h_case(h_lit("parse_response"));
+    let r1: TwParseResponse = tw_wf_parse_response(h_lit("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-A: 1\r\n\r\nbody"));
+    h_kv_bool(h_lit("r1_found"), r1.found);
+    h_kv_i64(h_lit("r1_status"), r1.response.status);
+    h_kv(h_lit("r1_ct"), h_opt_str(tw_wf_header_value(h_lit("content-type"), &r1.response.headers)));
+    h_kv(h_lit("r1_ct_upper"), h_opt_str(tw_wf_header_value(h_lit("CONTENT-TYPE"), &r1.response.headers)));
+    h_kv(h_lit("r1_body"), r1.response.body);
+    h_kv_bool(h_lit("r1_too_large"), r1.response.body_too_large);
+    let r2: TwParseResponse = tw_wf_parse_response(h_lit("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Nope\r\n\r\nmissing"));
+    h_kv_i64(h_lit("r2_status"), r2.response.status);
+    h_kv(h_lit("r2_body"), r2.response.body);
+    let r3: TwParseResponse = tw_wf_parse_response(h_lit("garbage without headers"));
+    h_kv_bool(h_lit("r3_found"), r3.found);
+    let r4: TwParseResponse = tw_wf_parse_response(h_lit("HTTP/1.1 abc OK\r\n\r\nx"));
+    h_kv_bool(h_lit("r4_found"), r4.found);
+    let r5: TwParseResponse = tw_wf_parse_response(h_lit("HTTP/1.1 200\r\nBadLine\r\nX-B:  two  \r\nx-b: second\r\n\r\nb"));
+    h_kv(h_lit("r5_xb"), h_opt_str(tw_wf_header_value(h_lit("x-b"), &r5.response.headers)));
+    h_kv_i64(h_lit("r5_headers"), len(r5.response.headers));
+    let r6: TwParseResponse = tw_wf_parse_response(h_lit("HTTP/1.1 301 Moved\r\nLocation: /new\r\n\r\n"));
+    h_kv(h_lit("r6_location"), h_opt_str(tw_wf_header_value(h_lit("location"), &r6.response.headers)));
+    let r7: TwParseResponse = tw_wf_parse_response(h_lit("HTTP/1.1 200 OK\nContent-Type: text/plain\n\nbody"));
+    h_kv_bool(h_lit("r7_found"), r7.found);
+    let r8: TwParseResponse = tw_wf_parse_response(h_lit("HTTP/1.1 100 Continue\r\n\r\n"));
+    h_kv_bool(h_lit("r8_found"), r8.found);
+    let r9: TwParseResponse = tw_wf_parse_response(h_lit("HTTP/2 200\r\ncontent-type: text/plain; charset=utf-8\r\n\r\na\r\n\r\nb"));
+    h_kv(h_lit("r9_body"), r9.response.body);
+    let r10: TwParseResponse = tw_wf_parse_response(h_lit(""));
+    h_kv_bool(h_lit("r10_found"), r10.found);
+    let r11: TwParseResponse = tw_wf_parse_response(h_lit("HTTP/1.1 200 OK\r\nX-Empty:\r\nX-Space: \r\n\r\nx"));
+    h_kv(h_lit("r11_empty"), h_opt_str(tw_wf_header_value(h_lit("x-empty"), &r11.response.headers)));
+    h_kv(h_lit("r11_space"), h_opt_str(tw_wf_header_value(h_lit("x-space"), &r11.response.headers)));
+    let r12: TwParseResponse = tw_wf_parse_response(h_lit("HTTP/1.1 200 OK\r\nX-A: a:b:c\r\n\r\nx"));
+    h_kv(h_lit("r12_xa"), h_opt_str(tw_wf_header_value(h_lit("x-a"), &r12.response.headers)));
+}
+
+fn case_wf_execute_1() {
+    h_case(h_lit("wf_execute_1"));
+    let w1: TwWorld = tw_world_new();
+    w1.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/html\r\n"), h_lit("<h1>Hi</h1><p>body</p>"))));
+    let in1: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a"), 1, false, 0.0);
+    h_wf_outcome(tw_wf_execute(&w1, h_lit("curl"), &in1));
+    h_world_log(&w1);
+    let w2: TwWorld = tw_world_new();
+    w2.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/html; charset=utf-8\r\n"), h_lit("<p>text <b>bold</b></p>"))));
+    let in2: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a"), 0, false, 0.0);
+    h_wf_outcome(tw_wf_execute(&w2, h_lit("curl"), &in2));
+    let w3: TwWorld = tw_world_new();
+    w3.scripts.push(h_script(h_http(200, h_lit("Content-Type: TEXT/HTML\r\n"), h_lit("<p>raw</p>"))));
+    let in3: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a"), 2, false, 0.0);
+    h_wf_outcome(tw_wf_execute(&w3, h_lit("curl"), &in3));
+    let w4: TwWorld = tw_world_new();
+    w4.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/plain\r\n"), h_lit("<p>not html</p>"))));
+    h_wf_outcome(tw_wf_execute(&w4, h_lit("curl"), &in1));
+    let w5: TwWorld = tw_world_new();
+    w5.scripts.push(h_script(h_http(200, h_lit(""), h_lit("no content type"))));
+    h_wf_outcome(tw_wf_execute(&w5, h_lit("curl"), &in1));
+    let w6: TwWorld = tw_world_new();
+    w6.scripts.push(h_script(h_http(200, h_lit("Content-Type: application/json\r\n"), h_lit("{\"a\":1}"))));
+    h_wf_outcome(tw_wf_execute(&w6, h_lit("curl"), &in1));
+    let w7: TwWorld = tw_world_new();
+    w7.scripts.push(h_script(h_http(200, h_lit("Content-Type: application/vnd.api+json\r\n"), h_lit("{}"))));
+    h_wf_outcome(tw_wf_execute(&w7, h_lit("curl"), &in1));
+    let w8: TwWorld = tw_world_new();
+    w8.scripts.push(h_script(h_http(200, h_lit("Content-Type: image/png\r\n"), h_lit("PNGDATA"))));
+    h_wf_outcome(tw_wf_execute(&w8, h_lit("curl"), &in1));
+    let w9: TwWorld = tw_world_new();
+    w9.scripts.push(h_script(h_http(200, h_lit("Content-Type: image/svg+xml\r\n"), h_lit("<svg></svg>"))));
+    h_wf_outcome(tw_wf_execute(&w9, h_lit("curl"), &in1));
+    let w10: TwWorld = tw_world_new();
+    w10.scripts.push(h_script(h_http(200, h_lit("Content-Type: application/pdf\r\n"), h_lit("%PDF"))));
+    h_wf_outcome(tw_wf_execute(&w10, h_lit("curl"), &in1));
+    let w11: TwWorld = tw_world_new();
+    w11.scripts.push(h_script(h_http(404, h_lit("Content-Type: text/plain\r\n"), h_lit("missing"))));
+    h_wf_outcome(tw_wf_execute(&w11, h_lit("curl"), &in1));
+    let w12: TwWorld = tw_world_new();
+    w12.scripts.push(h_script(h_http(500, h_lit(""), h_lit("boom"))));
+    h_wf_outcome(tw_wf_execute(&w12, h_lit("curl"), &in1));
+    let w13: TwWorld = tw_world_new();
+    w13.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/html\r\n"), h_lit("<p>x</p>"))));
+    let in13: TwWfInput = tw_wf_make_input(h_lit("HTTP://EXAMPLE.COM/A B"), 1, false, 0.0);
+    h_wf_outcome(tw_wf_execute(&w13, h_lit("curl-custom"), &in13));
+    h_world_log(&w13);
+}
+
+fn case_wf_execute_2() {
+    h_case(h_lit("wf_execute_2"));
+    let in1: TwWfInput = tw_wf_make_input(h_lit("http://example.com/start"), 1, false, 0.0);
+    let w1: TwWorld = tw_world_new();
+    w1.scripts.push(h_script(h_http(302, h_lit("Location: /target\r\n"), h_lit(""))));
+    w1.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/plain\r\n"), h_lit("landed"))));
+    h_wf_outcome(tw_wf_execute(&w1, h_lit("curl"), &in1));
+    h_world_log(&w1);
+    let w2: TwWorld = tw_world_new();
+    w2.scripts.push(h_script(h_http(301, h_lit("Location: https://other.com/x\r\n"), h_lit(""))));
+    w2.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/plain\r\n"), h_lit("cross"))));
+    h_wf_outcome(tw_wf_execute(&w2, h_lit("curl"), &in1));
+    h_world_log(&w2);
+    let w3: TwWorld = tw_world_new();
+    w3.scripts.push(h_script(h_http(302, h_lit("Location: ftp://files.com/x\r\n"), h_lit(""))));
+    h_wf_outcome(tw_wf_execute(&w3, h_lit("curl"), &in1));
+    let w4: TwWorld = tw_world_new();
+    w4.scripts.push(h_script(h_http(302, h_lit("Location: /target\r\n"), h_lit(""))));
+    w4.assert_steps.push(TwAuthStep { ok: false, message: h_lit("redirect denied") });
+    h_wf_outcome(tw_wf_execute(&w4, h_lit("curl"), &in1));
+    h_world_log(&w4);
+    let w5: TwWorld = tw_world_new();
+    let i: i64 = 0;
+    while i < 12 {
+        w5.scripts.push(h_script(h_http(302, h_lit("Location: /loop\r\n"), h_lit(""))));
+        i = i + 1;
+    }
+    h_wf_outcome(tw_wf_execute(&w5, h_lit("curl"), &in1));
+    let w6: TwWorld = tw_world_new();
+    w6.scripts.push(h_script(h_http(300, h_lit("Location: /target\r\n"), h_lit("multi"))));
+    h_wf_outcome(tw_wf_execute(&w6, h_lit("curl"), &in1));
+    let w7: TwWorld = tw_world_new();
+    w7.scripts.push(h_script(h_http(302, h_lit("Location: \r\n"), h_lit("empty loc"))));
+    h_wf_outcome(tw_wf_execute(&w7, h_lit("curl"), &in1));
+    let w8: TwWorld = tw_world_new();
+    w8.scripts.push(h_script(h_http(200, h_lit("Location: /ignored\r\nContent-Type: text/plain\r\n"), h_lit("ok body"))));
+    h_wf_outcome(tw_wf_execute(&w8, h_lit("curl"), &in1));
+    let w9: TwWorld = tw_world_new();
+    w9.scripts.push(h_script(h_http(307, h_lit("Location: ../up\r\n"), h_lit(""))));
+    w9.scripts.push(h_script(h_http(308, h_lit("Location: final\r\n"), h_lit(""))));
+    w9.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/plain\r\n"), h_lit("done"))));
+    h_wf_outcome(tw_wf_execute(&w9, h_lit("curl"), &in1));
+    h_world_log(&w9);
+    let w10: TwWorld = tw_world_new();
+    w10.scripts.push(h_script(h_http(303, h_lit("Location: http://user:pass@evil.com/\r\n"), h_lit(""))));
+    h_wf_outcome(tw_wf_execute(&w10, h_lit("curl"), &in1));
+    let w11: TwWorld = tw_world_new();
+    let j: i64 = 0;
+    while j < 10 {
+        w11.scripts.push(h_script(h_http(302, h_lit("Location: /hop\r\n"), h_lit(""))));
+        j = j + 1;
+    }
+    w11.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/plain\r\n"), h_lit("ten hops"))));
+    h_wf_outcome(tw_wf_execute(&w11, h_lit("curl"), &in1));
+}
+
+fn case_wf_execute_3() {
+    h_case(h_lit("wf_execute_3"));
+    let in1: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a"), 1, false, 0.0);
+    let w1: TwWorld = tw_world_new();
+    w1.scripts.push(h_script(h_http(403, h_lit("cf-mitigated: challenge\r\n"), h_lit("cf"))));
+    w1.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/plain\r\n"), h_lit("passed"))));
+    h_wf_outcome(tw_wf_execute(&w1, h_lit("curl"), &in1));
+    h_world_log(&w1);
+    let w2: TwWorld = tw_world_new();
+    w2.scripts.push(h_script(h_http(403, h_lit("cf-mitigated: challenge\r\n"), h_lit("cf"))));
+    w2.scripts.push(h_script(h_http(403, h_lit("cf-mitigated: challenge\r\n"), h_lit("cf2"))));
+    h_wf_outcome(tw_wf_execute(&w2, h_lit("curl"), &in1));
+    let w3: TwWorld = tw_world_new();
+    w3.scripts.push(h_script(h_http(403, h_lit("Content-Type: text/plain\r\n"), h_lit("forbidden"))));
+    h_wf_outcome(tw_wf_execute(&w3, h_lit("curl"), &in1));
+    let w4: TwWorld = tw_world_new();
+    w4.scripts.push(h_script(h_http(403, h_lit("cf-mitigated: other\r\n"), h_lit("x"))));
+    h_wf_outcome(tw_wf_execute(&w4, h_lit("curl"), &in1));
+    let w5: TwWorld = tw_world_new();
+    w5.scripts.push(TwScript { has_spawn_error: true, spawn_error: h_lit("spawn failed: no curl"), raw: str_empty(), stderr: str_empty(), status_kind: 0, status_code: 0, timed_out: false });
+    h_wf_outcome(tw_wf_execute(&w5, h_lit("curl"), &in1));
+    let w6: TwWorld = tw_world_new();
+    w6.scripts.push(TwScript { has_spawn_error: false, spawn_error: str_empty(), raw: h_lit("garbage"), stderr: h_lit("  curl: (6) Could not resolve host  \n"), status_kind: 0, status_code: 6, timed_out: false });
+    h_wf_outcome(tw_wf_execute(&w6, h_lit("curl"), &in1));
+    let w7: TwWorld = tw_world_new();
+    w7.scripts.push(TwScript { has_spawn_error: false, spawn_error: str_empty(), raw: h_lit("garbage"), stderr: str_empty(), status_kind: 0, status_code: 7, timed_out: false });
+    h_wf_outcome(tw_wf_execute(&w7, h_lit("curl"), &in1));
+    let w8: TwWorld = tw_world_new();
+    w8.scripts.push(TwScript { has_spawn_error: false, spawn_error: str_empty(), raw: h_lit("garbage"), stderr: str_empty(), status_kind: 1, status_code: 9, timed_out: false });
+    h_wf_outcome(tw_wf_execute(&w8, h_lit("curl"), &in1));
+    let w9: TwWorld = tw_world_new();
+    w9.scripts.push(TwScript { has_spawn_error: false, spawn_error: str_empty(), raw: str_empty(), stderr: str_empty(), status_kind: 0, status_code: 0, timed_out: true });
+    h_wf_outcome(tw_wf_execute(&w9, h_lit("curl"), &in1));
+    let w10: TwWorld = tw_world_new();
+    w10.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/plain\r\n"), h_repeat(h_lit("x"), 6291500))));
+    h_wf_outcome(tw_wf_execute(&w10, h_lit("curl"), &in1));
+    let w11: TwWorld = tw_world_new();
+    w11.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/plain\r\n"), h_repeat(h_lit("x"), 5242879))));
+    h_wf_outcome(tw_wf_execute(&w11, h_lit("curl"), &in1));
+    let w12: TwWorld = tw_world_new();
+    w12.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/plain\r\n"), h_repeat(h_lit("x"), 5242880))));
+    h_wf_outcome(tw_wf_execute(&w12, h_lit("curl"), &in1));
+    let w13: TwWorld = tw_world_new();
+    w13.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/plain\r\n"), h_repeat(h_lit("x"), 5242881))));
+    h_wf_outcome(tw_wf_execute(&w13, h_lit("curl"), &in1));
+}
+
+fn case_wf_execute_4() {
+    h_case(h_lit("wf_execute_4"));
+    let w1: TwWorld = tw_world_new();
+    let in1: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a"), 1, true, 0.0);
+    h_wf_outcome(tw_wf_execute(&w1, h_lit("curl"), &in1));
+    let in2: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a"), 1, true, 0.0 - 5.0);
+    h_wf_outcome(tw_wf_execute(&w1, h_lit("curl"), &in2));
+    let in3: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a"), 1, true, 120.5);
+    h_wf_outcome(tw_wf_execute(&w1, h_lit("curl"), &in3));
+    let in4: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a"), 1, true, f64_from_bits(9221120237041090560));
+    h_wf_outcome(tw_wf_execute(&w1, h_lit("curl"), &in4));
+    let in5: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a"), 1, true, f64_from_bits(9218868437227405312));
+    h_wf_outcome(tw_wf_execute(&w1, h_lit("curl"), &in5));
+    let w6: TwWorld = tw_world_new();
+    w6.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/plain\r\n"), h_lit("ok"))));
+    let in6: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a"), 1, true, 120.0);
+    h_wf_outcome(tw_wf_execute(&w6, h_lit("curl"), &in6));
+    h_world_log(&w6);
+    let in7: TwWfInput = tw_wf_make_input(h_lit("example.com/no-scheme"), 1, false, 0.0);
+    h_wf_outcome(tw_wf_execute(&w1, h_lit("curl"), &in7));
+    let in8: TwWfInput = tw_wf_make_input(h_lit("ftp://example.com/a"), 1, false, 0.0);
+    h_wf_outcome(tw_wf_execute(&w1, h_lit("curl"), &in8));
+    let in9: TwWfInput = tw_wf_make_input(h_lit("http://user:pass@example.com/a"), 1, false, 0.0);
+    h_wf_outcome(tw_wf_execute(&w1, h_lit("curl"), &in9));
+    let w10: TwWorld = tw_world_new();
+    w10.auth_steps.push(TwAuthStep { ok: false, message: h_lit("Permission denied: webfetch") });
+    let in10: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a#frag"), 1, true, 5.0);
+    h_wf_outcome(tw_wf_execute(&w10, h_lit("curl"), &in10));
+    h_world_log(&w10);
+    let w11: TwWorld = tw_world_new();
+    w11.scripts.push(h_script(h_http(200, h_lit("Content-Type: text/plain\r\n"), h_lit("tiny timeout ok"))));
+    let in11: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a"), 1, true, 0.001);
+    h_wf_outcome(tw_wf_execute(&w11, h_lit("curl"), &in11));
+    let in12: TwWfInput = tw_wf_make_input(h_lit("http://example.com/a"), 1, true, f64_from_bits(18442240474082181120));
+    h_wf_outcome(tw_wf_execute(&w1, h_lit("curl"), &in12));
+    let w13: TwWorld = tw_world_new();
+    w13.scripts.push(h_script(h_http(100, h_lit(""), h_lit(""))));
+    h_wf_outcome(tw_wf_execute(&w13, h_lit("curl"), &in6));
+}
+
+fn case_convert() {
+    h_case(h_lit("convert"));
+    h_kv(h_lit("c1"), tw_wf_convert(h_lit("<p>x</p>"), h_lit("text/html"), 1));
+    h_kv(h_lit("c2"), tw_wf_convert(h_lit("<p>x</p>"), h_lit("text/html"), 0));
+    h_kv(h_lit("c3"), tw_wf_convert(h_lit("<p>x</p>"), h_lit("text/html"), 2));
+    h_kv(h_lit("c4"), tw_wf_convert(h_lit("<p>x</p>"), h_lit("text/plain"), 1));
+    h_kv(h_lit("c5"), tw_wf_convert(h_lit("<p>x</p>"), h_lit("application/xhtml+xml"), 1));
+    h_kv(h_lit("c6"), tw_wf_convert(h_lit("<p>x</p>"), h_lit("text/html; charset=utf-8"), 1));
+    h_kv(h_lit("c7"), tw_wf_convert(h_lit("<p>x</p>"), h_lit("TEXT/HTML"), 1));
+    h_kv(h_lit("c8"), tw_wf_convert(h_lit("<p>x</p>"), h_lit(""), 1));
+    h_kv(h_lit("mime_essence_1"), tw_wf_mime_essence(h_lit("Text/HTML; Charset=UTF-8")));
+    h_kv(h_lit("mime_essence_2"), tw_wf_mime_essence(h_lit("")));
+    h_kv(h_lit("mime_essence_3"), tw_wf_mime_essence(h_lit("  application/json  ")));
+    h_kv_bool(h_lit("img_png"), tw_wf_is_image_attachment(h_lit("image/png")));
+    h_kv_bool(h_lit("img_svg"), tw_wf_is_image_attachment(h_lit("image/svg+xml")));
+    h_kv_bool(h_lit("img_fastbid"), tw_wf_is_image_attachment(h_lit("image/vnd.fastbidsheet")));
+    h_kv_bool(h_lit("img_text"), tw_wf_is_image_attachment(h_lit("text/plain")));
+    h_kv_bool(h_lit("textual_empty"), tw_wf_is_textual(h_lit("")));
+    h_kv_bool(h_lit("textual_text"), tw_wf_is_textual(h_lit("text/css")));
+    h_kv_bool(h_lit("textual_json"), tw_wf_is_textual(h_lit("application/json")));
+    h_kv_bool(h_lit("textual_plusjson"), tw_wf_is_textual(h_lit("application/ld+json")));
+    h_kv_bool(h_lit("textual_xml"), tw_wf_is_textual(h_lit("application/xml")));
+    h_kv_bool(h_lit("textual_plusxml"), tw_wf_is_textual(h_lit("image/svg+xml")));
+    h_kv_bool(h_lit("textual_js"), tw_wf_is_textual(h_lit("application/javascript")));
+    h_kv_bool(h_lit("textual_pdf"), tw_wf_is_textual(h_lit("application/pdf")));
+    h_kv_bool(h_lit("textual_png"), tw_wf_is_textual(h_lit("image/png")));
+}
+
+fn h_ws_error(kind: i64, provider: Str, has_status: bool, status: i64, has_mcp: bool, mcp: Str) -> TwWsSearchError {
+    return TwWsSearchError { kind: kind, provider_id: provider, has_status: has_status, status: status, has_mcp_message: has_mcp, mcp_message: mcp };
+}
+
+fn h_ws_err_step(error: TwWsSearchError) -> TwWsSearchStep {
+    return TwWsSearchStep { is_ok: false, response: TwWsResponse { provider_id: str_empty(), results: Vec::new() }, error: error };
+}
+
+fn h_ws_ok_step(provider: Str, results: Vec<TwWsSearchResult>) -> TwWsSearchStep {
+    return TwWsSearchStep { is_ok: true, response: TwWsResponse { provider_id: provider, results: results }, error: h_ws_error(2, str_empty(), false, 0, false, str_empty()) };
+}
+
+fn h_ws_outcome(outcome: TwWsExecuteOutcome) {
+    if outcome.is_ok {
+        h_line(h_lit("ok"));
+        h_kv(h_lit("metadata_provider"), outcome.result.metadata_provider);
+        h_kv_i64(h_lit("results"), len(outcome.result.output));
+        let i: i64 = 0;
+        while i < len(outcome.result.output) {
+            let r: TwWsSearchResult = outcome.result.output[i];
+            h_line(tw_cat5(h_lit("result url="), h_esc(r.url), h_lit(" title="), h_opt_str_opt(r.has_title, r.title), h_lit("")));
+            i = i + 1;
+        }
+        h_kv(h_lit("content"), outcome.result.content);
+    } else {
+        h_line(tw_cat5(h_lit("err message="), h_esc(outcome.failure.message), h_lit(" type="), h_esc(outcome.failure.type_), tw_cat3(h_lit(" provider="), h_opt_str_opt(outcome.failure.has_provider, outcome.failure.provider), str_empty())));
+    };
+}
+
+fn h_opt_str_opt(has: bool, value: Str) -> Str {
+    if has {
+        return str_cat(h_lit("+"), h_esc(value));
+    };
+    return h_lit("-");
+}
+
+fn h_msg(input: &TwWsInput, error: TwWsSearchError) -> Str {
+    return tw_ws_request_error_message(input, &error);
+}
+
+fn case_ws_messages() {
+    h_case(h_lit("ws_messages"));
+    let input: TwWsInput = TwWsInput { query: h_lit("rust async") };
+    h_kv(h_lit("fallback"), tw_ws_fallback_message(&input));
+    h_kv(h_lit("m_mcp"), h_msg(&input, h_ws_error(3, h_lit("exa"), true, 500, true, h_lit("provider exploded"))));
+    h_kv(h_lit("m_none"), h_msg(&input, h_ws_error(3, h_lit("exa"), false, 0, false, str_empty())));
+    h_kv(h_lit("m_402_oc"), h_msg(&input, h_ws_error(3, h_lit("opencode"), true, 402, false, str_empty())));
+    h_kv(h_lit("m_402_other"), h_msg(&input, h_ws_error(3, h_lit("exa"), true, 402, false, str_empty())));
+    h_kv(h_lit("m_429"), h_msg(&input, h_ws_error(3, h_lit("exa"), true, 429, false, str_empty())));
+    h_kv(h_lit("m_401"), h_msg(&input, h_ws_error(3, h_lit("exa"), true, 401, false, str_empty())));
+    h_kv(h_lit("m_500"), h_msg(&input, h_ws_error(3, h_lit("exa"), true, 500, false, str_empty())));
+    h_kv(h_lit("m_404"), h_msg(&input, h_ws_error(3, h_lit("exa"), true, 404, false, str_empty())));
+    h_kv(h_lit("m_required"), h_msg(&input, h_ws_error(0, str_empty(), false, 0, false, str_empty())));
+    h_kv(h_lit("m_notfound"), h_msg(&input, h_ws_error(1, h_lit("nope"), false, 0, false, str_empty())));
+    h_kv(h_lit("m_disabled"), h_msg(&input, h_ws_error(2, str_empty(), false, 0, false, str_empty())));
+    h_kv(h_lit("m_mcp_empty"), h_msg(&input, h_ws_error(3, h_lit("exa"), false, 0, true, str_empty())));
+}
+
+fn case_ws_iso() {
+    h_case(h_lit("ws_iso"));
+    h_kv(h_lit("iso_0"), tw_ws_iso_of_epoch_ms(0.0));
+    h_kv(h_lit("iso_1"), tw_ws_iso_of_epoch_ms(1.0));
+    h_kv(h_lit("iso_999"), tw_ws_iso_of_epoch_ms(999.0));
+    h_kv(h_lit("iso_1000"), tw_ws_iso_of_epoch_ms(1000.0));
+    h_kv(h_lit("iso_1700000000123"), tw_ws_iso_of_epoch_ms(1700000000123.0));
+    h_kv(h_lit("iso_neg1"), tw_ws_iso_of_epoch_ms(0.0 - 1.0));
+    h_kv(h_lit("iso_neg_day"), tw_ws_iso_of_epoch_ms(0.0 - 86400000.0));
+    h_kv(h_lit("iso_9999"), tw_ws_iso_of_epoch_ms(253402300799999.0));
+    h_kv(h_lit("iso_10000"), tw_ws_iso_of_epoch_ms(253402300800000.0));
+    h_kv(h_lit("iso_year0"), tw_ws_iso_of_epoch_ms(0.0 - 62167219200000.0));
+    h_kv(h_lit("iso_year_neg1"), tw_ws_iso_of_epoch_ms(0.0 - 62198755200000.0));
+    h_kv(h_lit("iso_frac"), tw_ws_iso_of_epoch_ms(1500.7));
+    h_kv(h_lit("iso_neg_frac"), tw_ws_iso_of_epoch_ms(0.0 - 1500.7));
+    h_kv(h_lit("iso_leap"), tw_ws_iso_of_epoch_ms(951782400000.0));
+    h_kv(h_lit("iso_1900"), tw_ws_iso_of_epoch_ms(0.0 - 2208988800000.0));
+    h_kv(h_lit("iso_half_day"), tw_ws_iso_of_epoch_ms(43200000.0));
+    h_kv(h_lit("iso_86399999"), tw_ws_iso_of_epoch_ms(86399999.0));
+}
+
+fn case_ws_content() {
+    h_case(h_lit("ws_content"));
+    let empty: Vec<TwWsSearchResult> = Vec::new();
+    h_kv(h_lit("empty"), tw_ws_to_model_content(&empty));
+    let r1: Vec<TwWsSearchResult> = Vec::new();
+    r1.push(tw_ws_make_result(h_lit("https://a.com"), true, h_lit("Title A"), true, h_lit("body a"), true, 1700000000123.0));
+    h_kv(h_lit("full"), tw_ws_to_model_content(&r1));
+    let r2: Vec<TwWsSearchResult> = Vec::new();
+    r2.push(tw_ws_make_result(h_lit("https://b.com"), false, str_empty(), false, str_empty(), false, 0.0));
+    h_kv(h_lit("bare"), tw_ws_to_model_content(&r2));
+    let r3: Vec<TwWsSearchResult> = Vec::new();
+    r3.push(tw_ws_make_result(h_lit("https://c.com"), true, h_lit(""), true, h_lit(""), true, 0.0));
+    h_kv(h_lit("zero_pub_empty"), tw_ws_to_model_content(&r3));
+    let r4: Vec<TwWsSearchResult> = Vec::new();
+    r4.push(tw_ws_make_result(h_lit("https://d.com"), true, h_lit("D"), false, str_empty(), true, 0.0 - 1.0));
+    r4.push(tw_ws_make_result(h_lit("https://e.com"), false, str_empty(), true, h_lit("only content"), false, 0.0));
+    h_kv(h_lit("two"), tw_ws_to_model_content(&r4));
+    let r5: Vec<TwWsSearchResult> = Vec::new();
+    r5.push(tw_ws_make_result(h_lit("https://f.com"), true, h_lit("T [x] (y)"), true, h_lit("multi\nline\ncontent"), true, 951782400000.0));
+    h_kv(h_lit("special"), tw_ws_to_model_content(&r5));
+}
+
+fn case_ws_execute_1() {
+    h_case(h_lit("ws_execute_1"));
+    let input: TwWsInput = TwWsInput { query: h_lit("latest rust") };
+    let w1: TwWorld = tw_world_new();
+    w1.auth_steps.push(TwAuthStep { ok: false, message: h_lit("Permission denied: websearch") });
+    h_ws_outcome(tw_ws_execute_full(&w1, &input));
+    h_world_log(&w1);
+    let w2: TwWorld = tw_world_new();
+    let results: Vec<TwWsSearchResult> = Vec::new();
+    results.push(tw_ws_make_result(h_lit("https://a.com"), true, h_lit("A"), true, h_lit("body"), true, 1700000000000.0));
+    w2.search_steps.push(h_ws_ok_step(h_lit("exa"), results));
+    h_ws_outcome(tw_ws_execute_full(&w2, &input));
+    h_world_log(&w2);
+    let w3: TwWorld = tw_world_new();
+    w3.search_steps.push(h_ws_err_step(h_ws_error(3, h_lit("exa"), true, 429, false, str_empty())));
+    h_ws_outcome(tw_ws_execute_full(&w3, &input));
+    let w4: TwWorld = tw_world_new();
+    w4.search_steps.push(h_ws_err_step(h_ws_error(2, str_empty(), false, 0, false, str_empty())));
+    h_ws_outcome(tw_ws_execute_full(&w4, &input));
+    let w5: TwWorld = tw_world_new();
+    w5.search_steps.push(h_ws_err_step(h_ws_error(1, h_lit("nope"), false, 0, false, str_empty())));
+    h_ws_outcome(tw_ws_execute_full(&w5, &input));
+    ws1_part2(&input);
+}
+
+fn ws1_part2(input: &TwWsInput) {
+    let w6: TwWorld = tw_world_new();
+    w6.search_steps.push(h_ws_err_step(h_ws_error(0, str_empty(), false, 0, false, str_empty())));
+    h_ws_outcome(tw_ws_execute_full(&w6, input));
+    h_world_log(&w6);
+    let w7: TwWorld = tw_world_new();
+    let empty_results: Vec<TwWsSearchResult> = Vec::new();
+    w7.search_steps.push(h_ws_ok_step(h_lit("opencode"), empty_results));
+    h_ws_outcome(tw_ws_execute_full(&w7, input));
+    let w8: TwWorld = tw_world_new();
+    w8.search_steps.push(h_ws_err_step(h_ws_error(3, h_lit("opencode"), true, 402, false, str_empty())));
+    let simple: TwWsSimpleOutcome = tw_ws_execute(&w8, input);
+    h_kv_bool(h_lit("simple_ok"), simple.is_ok);
+    h_kv(h_lit("simple_error"), simple.error);
+    let w9: TwWorld = tw_world_new();
+    let r9: Vec<TwWsSearchResult> = Vec::new();
+    r9.push(tw_ws_make_result(h_lit("https://z.com"), false, str_empty(), false, str_empty(), false, 0.0));
+    w9.search_steps.push(h_ws_ok_step(h_lit("tavily"), r9));
+    let simple9: TwWsSimpleOutcome = tw_ws_execute(&w9, input);
+    h_kv_bool(h_lit("simple9_ok"), simple9.is_ok);
+    h_kv(h_lit("simple9_content"), simple9.result.content);
+    h_kv(h_lit("simple9_provider"), simple9.result.metadata_provider);
+}
+
+fn case_ws_execute_2() {
+    h_case(h_lit("ws_execute_2"));
+    let input: TwWsInput = TwWsInput { query: h_lit("q") };
+    let w1: TwWorld = tw_world_new();
+    w1.has_select_provider = true;
+    w1.search_steps.push(h_ws_err_step(h_ws_error(0, str_empty(), false, 0, false, str_empty())));
+    w1.select_steps.push(TwSelectStep { is_error: true, error_message: h_lit("form failed"), selection: 3, provider_id: str_empty() });
+    h_ws_outcome(tw_ws_execute_full(&w1, &input));
+    h_world_log(&w1);
+    let w2: TwWorld = tw_world_new();
+    w2.has_select_provider = true;
+    w2.search_steps.push(h_ws_err_step(h_ws_error(0, str_empty(), false, 0, false, str_empty())));
+    w2.select_steps.push(TwSelectStep { is_error: false, error_message: str_empty(), selection: 3, provider_id: str_empty() });
+    h_ws_outcome(tw_ws_execute_full(&w2, &input));
+    let w3: TwWorld = tw_world_new();
+    w3.has_select_provider = true;
+    w3.search_steps.push(h_ws_err_step(h_ws_error(0, str_empty(), false, 0, false, str_empty())));
+    w3.select_steps.push(TwSelectStep { is_error: false, error_message: str_empty(), selection: 4, provider_id: str_empty() });
+    let r3: Vec<TwWsSearchResult> = Vec::new();
+    r3.push(tw_ws_make_result(h_lit("https://a.com"), true, h_lit("A"), false, str_empty(), false, 0.0));
+    w3.search_steps.push(h_ws_ok_step(h_lit("stored"), r3));
+    h_ws_outcome(tw_ws_execute_full(&w3, &input));
+    h_world_log(&w3);
+    let w4: TwWorld = tw_world_new();
+    w4.has_select_provider = true;
+    w4.has_persist_selection = true;
+    w4.search_steps.push(h_ws_err_step(h_ws_error(0, str_empty(), false, 0, false, str_empty())));
+    w4.select_steps.push(TwSelectStep { is_error: false, error_message: str_empty(), selection: 2, provider_id: str_empty() });
+    h_ws_outcome(tw_ws_execute_full(&w4, &input));
+    h_world_log(&w4);
+    ws2_part2(&input);
+}
+
+fn ws2_part2(input: &TwWsInput) {
+    let w5: TwWorld = tw_world_new();
+    w5.has_select_provider = true;
+    w5.search_steps.push(h_ws_err_step(h_ws_error(0, str_empty(), false, 0, false, str_empty())));
+    w5.select_steps.push(TwSelectStep { is_error: false, error_message: str_empty(), selection: 2, provider_id: str_empty() });
+    h_ws_outcome(tw_ws_execute_full(&w5, input));
+    h_world_log(&w5);
+    let w6: TwWorld = tw_world_new();
+    w6.has_select_provider = true;
+    w6.has_persist_selection = true;
+    w6.search_steps.push(h_ws_err_step(h_ws_error(0, str_empty(), false, 0, false, str_empty())));
+    w6.select_steps.push(TwSelectStep { is_error: false, error_message: str_empty(), selection: 0, provider_id: str_empty() });
+    let r6: Vec<TwWsSearchResult> = Vec::new();
+    w6.search_steps.push(h_ws_ok_step(h_lit("random-one"), r6));
+    h_ws_outcome(tw_ws_execute_full(&w6, input));
+    h_world_log(&w6);
+    ws2_part3(input);
+}
+
+fn ws2_part3(input: &TwWsInput) {
+    let w7: TwWorld = tw_world_new();
+    w7.has_select_provider = true;
+    w7.has_persist_selection = true;
+    w7.search_steps.push(h_ws_err_step(h_ws_error(0, str_empty(), false, 0, false, str_empty())));
+    w7.select_steps.push(TwSelectStep { is_error: false, error_message: str_empty(), selection: 1, provider_id: h_lit("exa") });
+    w7.search_steps.push(h_ws_err_step(h_ws_error(3, h_lit("exa"), true, 401, false, str_empty())));
+    h_ws_outcome(tw_ws_execute_full(&w7, input));
+    h_world_log(&w7);
+    let w8: TwWorld = tw_world_new();
+    w8.has_select_provider = true;
+    w8.search_steps.push(h_ws_err_step(h_ws_error(0, str_empty(), false, 0, false, str_empty())));
+    w8.select_steps.push(TwSelectStep { is_error: false, error_message: str_empty(), selection: 1, provider_id: h_lit("exa") });
+    w8.search_steps.push(h_ws_err_step(h_ws_error(0, str_empty(), false, 0, false, str_empty())));
+    h_ws_outcome(tw_ws_execute_full(&w8, input));
+    h_world_log(&w8);
+    let w9: TwWorld = tw_world_new();
+    w9.has_select_provider = true;
+    w9.search_steps.push(h_ws_err_step(h_ws_error(0, str_empty(), false, 0, false, str_empty())));
+    w9.select_steps.push(TwSelectStep { is_error: false, error_message: str_empty(), selection: 4, provider_id: str_empty() });
+    w9.search_steps.push(h_ws_err_step(h_ws_error(1, h_lit("gone"), false, 0, false, str_empty())));
+    h_ws_outcome(tw_ws_execute_full(&w9, input));
+}
+
+fn main() {
+    case_consts();
+    case_string_helpers();
+    case_entities();
+    case_html_events_1();
+    case_html_events_2();
+    case_html_events_3();
+    case_extract_text();
+    case_markdown_1();
+    case_markdown_2();
+    case_markdown_3();
+    case_markdown_4();
+    case_markdown_5();
+    case_markdown_6();
+    case_markdown_7();
+    case_markdown_big();
+    case_url_validate();
+    case_url_parts();
+    case_url_normalize();
+    case_url_resolve();
+    case_timeout_text();
+    case_permission_requests();
+    case_parse_response();
+    case_wf_execute_1();
+    case_wf_execute_2();
+    case_wf_execute_3();
+    case_wf_execute_4();
+    case_convert();
+    case_ws_messages();
+    case_ws_iso();
+    case_ws_content();
+    case_ws_execute_1();
+    case_ws_execute_2();
+}

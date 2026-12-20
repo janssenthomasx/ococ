@@ -1,0 +1,4508 @@
+// Tool_web -- SLA port of lib/tool_web.ml (the webfetch and
+// websearch tools): HTML entity decoding, a tiny HTML
+// tokenizer, HTML-to-text and HTML-to-markdown conversion,
+// WHATWG-ish URL validation/normalization/redirect
+// resolution, the webfetch execute pipeline (permission
+// requests, redirect chain over Http_engine, content-type
+// gates), and the websearch execute pipeline (provider
+// selection consent flow, error wording, ISO timestamps).
+//
+// Representation mappings (behavior identical):
+//   - string -> Str (str_util, GAPS.md G1).
+//   - (string * string) list -> Vec<TwPair>, order preserved.
+//   - Json.t -> JsonT (json crate); metadata_json is carried
+//     as has_metadata_json + metadata_json (JsonT::JNull when
+//     absent) instead of Option<JsonT>.
+//   - Webfetch.format -> i64 TODO(G368): 0 text, 1 markdown, 2 html.
+//   - float option -> has_ flag + f64 value.
+//   - Host faces TODO(G360) TODO(G361) TODO(G362) TODO(G363): the Http_engine transport is
+//     the real http_engine crate driven by a scripted HeIo
+//     queue in TwWorld; authorize/assert_not_denied, the
+//     websearch search/select/persist callbacks are scripted
+//     queues in TwWorld with a canonical event log; clocks
+//     are injected (now_ms for deadlines, year_now for the
+//     websearch description).
+//   - The markdown converter's mutable records TODO(G367) live in
+//     arenas (Vec<...> + i64 indices, -1 = None); physical
+//     identity (==) becomes index equality.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../json/src/json.sla"
+@import "../../mime/src/mime.sla"
+@import "../../permission/src/permission.sla"
+@import "../../http_engine/src/http_engine.sla"
+
+// ---------- small helpers ----------
+
+fn tw_s(s: string) -> Str { return str_from_string(s); }
+
+fn tw_len(s: Str) -> i64 { return s.len as i64; }
+
+fn tw_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+
+fn tw_sub(s: Str, start: i64, n: i64) -> Str { return str_sub(s, start as u64, n as u64); }
+
+fn tw_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+
+fn tw_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+
+fn tw_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+
+fn tw_cat4(a: Str, b: Str, c: Str, d: Str) -> Str { return str_cat(str_cat(str_cat(a, b), c), d); }
+
+fn tw_cat5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Str { return str_cat(str_cat(str_cat(str_cat(a, b), c), d), e); }
+
+fn tw_i64_str(n: i64) -> Str { return str_from_string(format("{}", n)); }
+
+fn tw_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { return a; };
+    return b;
+}
+
+fn tw_max_i64(a: i64, b: i64) -> i64 {
+    if a > b { return a; };
+    return b;
+}
+
+fn tw_starts_with(s: Str, prefix: Str) -> bool {
+    if tw_len(s) < tw_len(prefix) { return false; };
+    return tw_eq(tw_sub(s, 0, tw_len(prefix)), prefix);
+}
+
+fn tw_ends_with(s: Str, suffix: Str) -> bool {
+    if tw_len(s) < tw_len(suffix) { return false; };
+    return tw_eq(tw_sub(s, tw_len(s) - tw_len(suffix), tw_len(suffix)), suffix);
+}
+
+fn tw_find_sub_from(s: Str, needle: Str, start: i64) -> i64 {
+    let n: i64 = tw_len(needle);
+    let len: i64 = tw_len(s);
+    let i: i64 = start;
+    if i < 0 { i = 0; };
+    while i + n <= len {
+        if tw_eq(tw_sub(s, i, n), needle) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn tw_contains_sub(s: Str, needle: Str) -> bool {
+    if tw_len(needle) == 0 { return true; };
+    return tw_find_sub_from(s, needle, 0) >= 0;
+}
+
+fn tw_is_trim_ws(b: i64) -> bool {
+    return b == 32 || b == 12 || b == 10 || b == 13 || b == 9;
+}
+
+fn tw_trim(s: Str) -> Str {
+    let len: i64 = tw_len(s);
+    let start: i64 = 0;
+    while start < len && tw_is_trim_ws(tw_byte(s, start)) { start = start + 1; };
+    let stop: i64 = len;
+    while stop > start && tw_is_trim_ws(tw_byte(s, stop - 1)) { stop = stop - 1; };
+    return tw_sub(s, start, stop - start);
+}
+
+struct TwSplit {
+    found: bool,
+    left: Str,
+    right: Str,
+}
+
+fn tw_split_once(s: Str, sep: Str) -> TwSplit {
+    let i: i64 = tw_find_sub_from(s, sep, 0);
+    if i < 0 { return TwSplit { found: false, left: str_empty(), right: str_empty() }; };
+    return TwSplit {
+        found: true,
+        left: tw_sub(s, 0, i),
+        right: tw_sub(s, i + tw_len(sep), tw_len(s) - i - tw_len(sep)),
+    };
+}
+
+fn tw_index_of(s: Str, byte: i64) -> i64 {
+    return str_find_byte(s, 0, byte);
+}
+
+fn tw_index_from(s: Str, byte: i64, from: i64) -> i64 {
+    if from < 0 { return str_find_byte(s, 0, byte); };
+    if from >= tw_len(s) { return 0 - 1; };
+    return str_find_byte(s, from as u64, byte);
+}
+
+fn tw_rindex_of(s: Str, byte: i64) -> i64 {
+    let i: i64 = tw_len(s) - 1;
+    while i >= 0 {
+        if tw_byte(s, i) == byte { return i; };
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+fn tw_contains_byte(s: Str, byte: i64) -> bool {
+    return tw_index_of(s, byte) >= 0;
+}
+
+fn tw_lower_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < tw_len(s) {
+        let b: i64 = tw_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tw_split_char(s: Str, byte: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < tw_len(s) {
+        if tw_byte(s, i) == byte {
+            out.push(tw_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(tw_sub(s, start, tw_len(s) - start));
+    return out;
+}
+
+fn tw_copy_into(buf: ptr, offset: i64, s: Str) -> i64 {
+    let i: i64 = 0;
+    let n: i64 = tw_len(s);
+    while i < n {
+        let chunk: u64 = 0;
+        let k: i64 = 0;
+        while k < 8 && i + k < n {
+            chunk = chunk | ((tw_byte(s, i + k) as u64) << ((8 * k) as u64));
+            k = k + 1;
+        }
+        PTR_WRITE_U64(PTR_BYTE_ADD(buf, offset + i), chunk);
+        i = i + 8;
+    }
+    return offset + n;
+}
+
+// Join into a fresh raw buffer copied out through
+// sa_string_from_bytes TODO(G366).
+fn tw_join(parts: &Vec<Str>, sep: Str) -> Str {
+    if len(parts) == 0 { return str_empty(); };
+    if len(parts) == 1 && tw_len(sep) == 0 { return parts[0]; };
+    let total: i64 = 0;
+    let i: i64 = 0;
+    while i < len(parts) {
+        total = total + tw_len(parts[i]);
+        i = i + 1;
+    }
+    total = total + tw_len(sep) * (len(parts) - 1);
+    if total == 0 { return str_empty(); };
+    let buf = RAW_ALLOC(total + 8);
+    let offset: i64 = 0;
+    let j: i64 = 0;
+    while j < len(parts) {
+        if j > 0 { offset = tw_copy_into(buf, offset, sep); };
+        offset = tw_copy_into(buf, offset, parts[j]);
+        j = j + 1;
+    }
+    let h: u64 = sa_string_from_bytes(buf, total as u64);
+    return Str { ptr: sa_fmt_buffer_data(h) as u64, len: sa_fmt_buffer_len(h) };
+}
+
+fn tw_strs_contains(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if tw_eq(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tw_strs_copy(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tw_make_str(n: i64, byte: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(byte as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn tw_map_backslash_slash(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < tw_len(s) {
+        let b: i64 = tw_byte(s, i);
+        if b == 92 { b = 47; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// OCaml Filename.basename (Unix).
+fn tw_filename_basename(name: Str) -> Str {
+    let len: i64 = tw_len(name);
+    if len == 0 { return tw_s("."); };
+    let stop: i64 = len;
+    while stop > 0 && tw_byte(name, stop - 1) == 47 { stop = stop - 1; };
+    if stop == 0 { return tw_s("/"); };
+    let i: i64 = stop - 1;
+    while i >= 0 && tw_byte(name, i) != 47 { i = i - 1; };
+    return tw_sub(name, i + 1, stop - i - 1);
+}
+
+// OCaml int_of_string_opt (63-bit range, 0x/0o/0b prefixes,
+// underscores between digits).
+struct TwIntOpt {
+    found: bool,
+    value: i64,
+}
+
+fn tw_int_none() -> TwIntOpt { return TwIntOpt { found: false, value: 0 }; }
+
+fn tw_digit_value(b: i64, base: i64) -> i64 {
+    let d: i64 = 0 - 1;
+    if b >= 48 && b <= 57 { d = b - 48; }
+    else if b >= 97 && b <= 122 { d = b - 87; }
+    else if b >= 65 && b <= 90 { d = b - 55; };
+    if d < 0 || d >= base { return 0 - 1; };
+    return d;
+}
+
+fn tw_int_of_string_opt(s: Str) -> TwIntOpt {
+    let len: i64 = tw_len(s);
+    if len == 0 { return tw_int_none(); };
+    let i: i64 = 0;
+    let neg: bool = false;
+    if tw_byte(s, i) == 45 { neg = true; i = i + 1; }
+    else if tw_byte(s, i) == 43 { i = i + 1; };
+    if i >= len { return tw_int_none(); };
+    let base: i64 = 10;
+    if i + 1 < len && tw_byte(s, i) == 48 {
+        let c: i64 = tw_byte(s, i + 1);
+        if c == 120 || c == 88 { base = 16; i = i + 2; }
+        else if c == 111 || c == 79 { base = 8; i = i + 2; }
+        else if c == 98 || c == 66 { base = 2; i = i + 2; };
+    };
+    if i >= len { return tw_int_none(); };
+    if tw_digit_value(tw_byte(s, i), base) < 0 { return tw_int_none(); };
+    let limit: u64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    let acc: u64 = 0;
+    let prev_digit: bool = false;
+    while i < len {
+        let b: i64 = tw_byte(s, i);
+        if b == 95 {
+            if !prev_digit { return tw_int_none(); };
+            prev_digit = false;
+            i = i + 1;
+            continue;
+        };
+        let d: i64 = tw_digit_value(b, base);
+        if d < 0 { return tw_int_none(); };
+        let du: u64 = d as u64;
+        let bu: u64 = base as u64;
+        if acc > (limit - du) / bu { return tw_int_none(); };
+        acc = acc * bu + du;
+        prev_digit = true;
+        i = i + 1;
+    }
+    if !prev_digit { return tw_int_none(); };
+    if neg {
+        if acc == 4611686018427387904 { return TwIntOpt { found: true, value: 0 - 4611686018427387904 }; };
+        return TwIntOpt { found: true, value: 0 - (acc as i64) };
+    };
+    return TwIntOpt { found: true, value: acc as i64 };
+}
+
+// ---------- float formatting (OCaml string_of_float) ----------
+
+fn tw_bn_mul_small(bn: &Vec<u32>, m: u64) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(bn) {
+        let cur: u64 = (bn[i] as u64) * m + carry;
+        bn[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        bn.push((carry & 4294967295) as u32);
+        carry = carry >> 32;
+    }
+}
+
+fn tw_bn_divmod_small(bn: &Vec<u32>, d: u64) -> u64 {
+    let rem: u64 = 0;
+    let i: i64 = len(bn) - 1;
+    while i >= 0 {
+        let cur: u64 = (rem << 32) | (bn[i] as u64);
+        bn[i] = (cur / d) as u32;
+        rem = cur % d;
+        i = i - 1;
+    }
+    while len(bn) > 0 && bn[len(bn) - 1] == 0 {
+        bn.pop().unwrap();
+    }
+    return rem;
+}
+
+fn tw_bn_is_zero(bn: &Vec<u32>) -> bool {
+    let i: i64 = 0;
+    while i < len(bn) {
+        if bn[i] != 0 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tw_bn_to_decimal(bn_in: &Vec<u32>) -> Str {
+    let bn: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bn_in) {
+        bn.push(bn_in[i]);
+        i = i + 1;
+    }
+    if tw_bn_is_zero(&bn) { return tw_s("0"); };
+    let groups: Vec<i64> = Vec::new();
+    while !tw_bn_is_zero(&bn) {
+        let r: u64 = tw_bn_divmod_small(&bn, 1000000000);
+        groups.push(r as i64);
+    }
+    let out: Str = str_empty();
+    let g: i64 = len(groups) - 1;
+    while g >= 0 {
+        let text: Str = tw_i64_str(groups[g]);
+        if g == len(groups) - 1 {
+            out = str_cat(out, text);
+        } else {
+            let pad: i64 = 9 - tw_len(text);
+            let p: i64 = 0;
+            while p < pad {
+                out = str_cat(out, tw_s("0"));
+                p = p + 1;
+            }
+            out = str_cat(out, text);
+        };
+        g = g - 1;
+    }
+    return out;
+}
+
+struct TwDecimal {
+    digits: Str,
+    exp10: i64,
+}
+
+fn tw_exact_decimal(m: u64, e: i64) -> TwDecimal {
+    let bn: Vec<u32> = Vec::new();
+    bn.push((m & 4294967295) as u32);
+    bn.push((m >> 32) as u32);
+    while len(bn) > 0 && bn[len(bn) - 1] == 0 {
+        bn.pop().unwrap();
+    }
+    if e >= 0 {
+        let k: i64 = 0;
+        while k < e {
+            tw_bn_mul_small(&bn, 2);
+            k = k + 1;
+        }
+        let digits: Str = tw_bn_to_decimal(&bn);
+        return TwDecimal { digits: digits, exp10: tw_len(digits) - 1 };
+    };
+    let k: i64 = 0;
+    while k < 0 - e {
+        tw_bn_mul_small(&bn, 5);
+        k = k + 1;
+    }
+    let digits: Str = tw_bn_to_decimal(&bn);
+    return TwDecimal { digits: digits, exp10: tw_len(digits) - 1 + e };
+}
+
+fn tw_round_sig(dec: TwDecimal, prec: i64) -> TwDecimal {
+    let digits: Str = dec.digits;
+    let exp10: i64 = dec.exp10;
+    if tw_len(digits) <= prec {
+        return TwDecimal { digits: digits, exp10: exp10 };
+    };
+    let keep: Str = tw_sub(digits, 0, prec);
+    let first_dropped: i64 = tw_byte(digits, prec) - 48;
+    let rest_nonzero: bool = false;
+    let i: i64 = prec + 1;
+    while i < tw_len(digits) {
+        if tw_byte(digits, i) != 48 { rest_nonzero = true; };
+        i = i + 1;
+    }
+    let round_up: bool = false;
+    if first_dropped > 5 { round_up = true; }
+    else if first_dropped == 5 {
+        if rest_nonzero { round_up = true; }
+        else if (tw_byte(keep, prec - 1) - 48) % 2 == 1 { round_up = true; };
+    };
+    if !round_up {
+        return TwDecimal { digits: keep, exp10: exp10 };
+    };
+    let out: Vec<u8> = Vec::new();
+    let j: i64 = 0;
+    while j < prec {
+        out.push(tw_byte(keep, j) as u8);
+        j = j + 1;
+    }
+    let carry: bool = true;
+    let k: i64 = prec - 1;
+    while k >= 0 && carry {
+        if out[k] == 57 {
+            out[k] = 48;
+            k = k - 1;
+        } else {
+            out[k] = out[k] + 1;
+            carry = false;
+        };
+    }
+    if carry {
+        return TwDecimal { digits: tw_s("1"), exp10: exp10 + 1 };
+    };
+    return TwDecimal { digits: str_from_vec(out), exp10: exp10 };
+}
+
+fn tw_trim_trailing_zeros(s: Str) -> Str {
+    let stop: i64 = tw_len(s);
+    while stop > 0 && tw_byte(s, stop - 1) == 48 { stop = stop - 1; };
+    return tw_sub(s, 0, stop);
+}
+
+// OCaml string_of_float: %.12g with a trailing "." appended
+// when the result has no "." and no exponent TODO(G364).
+fn tw_string_of_float(f: f64) -> Str {
+    let bits: u64 = f64_to_bits(f);
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac_field: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac_field != 0 { return tw_s("nan"); };
+        if neg { return tw_s("-inf"); };
+        return tw_s("inf");
+    };
+    let sign: Str = str_empty();
+    if neg { sign = tw_s("-"); };
+    if exp_field == 0 && frac_field == 0 {
+        return str_cat(sign, tw_s("0."));
+    };
+    let m: u64 = frac_field;
+    let e: i64 = 0;
+    if exp_field == 0 {
+        e = 0 - 1074;
+    } else {
+        m = frac_field | 4503599627370496;
+        e = (exp_field as i64) - 1075;
+    };
+    let dec: TwDecimal = tw_round_sig(tw_exact_decimal(m, e), 12);
+    let digits: Str = dec.digits;
+    let exp10: i64 = dec.exp10;
+    let body: Str = str_empty();
+    if exp10 >= 0 - 4 && exp10 < 12 {
+        if exp10 >= 0 {
+            let int_len: i64 = exp10 + 1;
+            if tw_len(digits) <= int_len {
+                body = str_cat(body, digits);
+                let z: i64 = tw_len(digits);
+                while z < int_len {
+                    body = str_cat(body, tw_s("0"));
+                    z = z + 1;
+                }
+                body = str_cat(body, tw_s("."));
+            } else {
+                body = str_cat(body, tw_sub(digits, 0, int_len));
+                let frac: Str = tw_trim_trailing_zeros(tw_sub(digits, int_len, tw_len(digits) - int_len));
+                if tw_len(frac) > 0 {
+                    body = str_cat(body, tw_s("."));
+                    body = str_cat(body, frac);
+                } else {
+                    body = str_cat(body, tw_s("."));
+                };
+            };
+        } else {
+            body = str_cat(body, tw_s("0."));
+            let z: i64 = 0;
+            while z < 0 - exp10 - 1 {
+                body = str_cat(body, tw_s("0"));
+                z = z + 1;
+            }
+            body = str_cat(body, tw_trim_trailing_zeros(digits));
+        };
+    } else {
+        body = str_cat(body, tw_sub(digits, 0, 1));
+        let frac: Str = tw_trim_trailing_zeros(tw_sub(digits, 1, tw_len(digits) - 1));
+        if tw_len(frac) > 0 {
+            body = str_cat(body, tw_s("."));
+            body = str_cat(body, frac);
+        };
+        body = str_cat(body, tw_s("e"));
+        let ae: i64 = exp10;
+        if ae < 0 {
+            body = str_cat(body, tw_s("-"));
+            ae = 0 - ae;
+        } else {
+            body = str_cat(body, tw_s("+"));
+        };
+        let es: Str = tw_i64_str(ae);
+        if tw_len(es) < 2 { body = str_cat(body, tw_s("0")); };
+        body = str_cat(body, es);
+    };
+    return str_cat(sign, body);
+}
+
+fn tw_float_is_finite(f: f64) -> bool {
+    let bits: u64 = f64_to_bits(f);
+    return ((bits >> 52) & 2047) != 2047;
+}
+
+fn tw_float_is_integer(f: f64) -> bool {
+    if !tw_float_is_finite(f) { return false; };
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    if exp_field >= 1075 { return true; };
+    let t: i64 = f as i64;
+    return (t as f64) == f;
+}
+
+// OCaml int_of_float on 64-bit: truncate toward zero, then
+// wrap into the 63-bit int range; NaN and |f| >= 2^63 give 0
+// (cvttsd2si indefinite value shifted through Val_long) TODO(G365).
+fn tw_int_of_float(f: f64) -> i64 {
+    let bits: u64 = f64_to_bits(f);
+    if ((bits >> 52) & 2047) == 2047 { return 0; };
+    if f >= 9223372036854775808.0 { return 0; };
+    if f <= 0.0 - 9223372036854775808.0 { return 0; };
+    let t: i64 = f as i64;
+    if t >= 4611686018427387904 {
+        return t - 4611686018427387904 - 4611686018427387904;
+    };
+    if t < 0 - 4611686018427387904 {
+        return t + 4611686018427387904 + 4611686018427387904;
+    };
+    return t;
+}
+
+// ---------- shared records ----------
+
+struct TwPair {
+    key: Str,
+    value: Str,
+}
+
+fn tw_pair(key: Str, value: Str) -> TwPair {
+    return TwPair { key: key, value: value };
+}
+
+fn tw_pairs_copy(v: &Vec<TwPair>) -> Vec<TwPair> {
+    let out: Vec<TwPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(TwPair { key: v[i].key, value: v[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+struct TwPermReq {
+    action: Str,
+    resources: Vec<Str>,
+    save: Vec<Str>,
+    metadata: Vec<TwPair>,
+    has_metadata_json: bool,
+    metadata_json: JsonT,
+}
+
+fn tw_perm_req_copy(r: &TwPermReq) -> TwPermReq {
+    return TwPermReq {
+        action: r.action,
+        resources: tw_strs_copy(&r.resources),
+        save: tw_strs_copy(&r.save),
+        metadata: tw_pairs_copy(&r.metadata),
+        has_metadata_json: r.has_metadata_json,
+        metadata_json: r.metadata_json,
+    };
+}
+
+// ---------- HTML entities / text ----------
+
+fn tw_utf8_of_codepoint(cp: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    if cp < 128 {
+        out.push(cp as u8);
+    } else if cp < 2048 {
+        out.push((192 | (cp >> 6)) as u8);
+        out.push((128 | (cp & 63)) as u8);
+    } else if cp < 65536 {
+        out.push((224 | (cp >> 12)) as u8);
+        out.push((128 | ((cp >> 6) & 63)) as u8);
+        out.push((128 | (cp & 63)) as u8);
+    } else {
+        out.push((240 | (cp >> 18)) as u8);
+        out.push((128 | ((cp >> 12) & 63)) as u8);
+        out.push((128 | ((cp >> 6) & 63)) as u8);
+        out.push((128 | (cp & 63)) as u8);
+    };
+    return str_from_vec(out);
+}
+
+fn tw_named_entity_1(name: Str) -> Option<Str> {
+    if tw_eq(name, tw_s("amp")) { return Some(tw_s("&")); };
+    if tw_eq(name, tw_s("lt")) { return Some(tw_s("<")); };
+    if tw_eq(name, tw_s("gt")) { return Some(tw_s(">")); };
+    if tw_eq(name, tw_s("quot")) { return Some(tw_s("\"")); };
+    if tw_eq(name, tw_s("apos")) { return Some(tw_s("'")); };
+    if tw_eq(name, tw_s("nbsp")) { return Some(tw_utf8_of_codepoint(160)); };
+    if tw_eq(name, tw_s("copy")) { return Some(tw_utf8_of_codepoint(169)); };
+    if tw_eq(name, tw_s("reg")) { return Some(tw_utf8_of_codepoint(174)); };
+    if tw_eq(name, tw_s("trade")) { return Some(tw_utf8_of_codepoint(8482)); };
+    if tw_eq(name, tw_s("hellip")) { return Some(tw_utf8_of_codepoint(8230)); };
+    if tw_eq(name, tw_s("mdash")) { return Some(tw_utf8_of_codepoint(8212)); };
+    if tw_eq(name, tw_s("ndash")) { return Some(tw_utf8_of_codepoint(8211)); };
+    if tw_eq(name, tw_s("lsquo")) { return Some(tw_utf8_of_codepoint(8216)); };
+    if tw_eq(name, tw_s("rsquo")) { return Some(tw_utf8_of_codepoint(8217)); };
+    if tw_eq(name, tw_s("ldquo")) { return Some(tw_utf8_of_codepoint(8220)); };
+    if tw_eq(name, tw_s("rdquo")) { return Some(tw_utf8_of_codepoint(8221)); };
+    if tw_eq(name, tw_s("laquo")) { return Some(tw_utf8_of_codepoint(171)); };
+    if tw_eq(name, tw_s("raquo")) { return Some(tw_utf8_of_codepoint(187)); };
+    if tw_eq(name, tw_s("eacute")) { return Some(tw_utf8_of_codepoint(233)); };
+    if tw_eq(name, tw_s("egrave")) { return Some(tw_utf8_of_codepoint(232)); };
+    if tw_eq(name, tw_s("agrave")) { return Some(tw_utf8_of_codepoint(224)); };
+    if tw_eq(name, tw_s("ccedil")) { return Some(tw_utf8_of_codepoint(231)); };
+    if tw_eq(name, tw_s("uuml")) { return Some(tw_utf8_of_codepoint(252)); };
+    if tw_eq(name, tw_s("ouml")) { return Some(tw_utf8_of_codepoint(246)); };
+    if tw_eq(name, tw_s("auml")) { return Some(tw_utf8_of_codepoint(228)); };
+    if tw_eq(name, tw_s("szlig")) { return Some(tw_utf8_of_codepoint(223)); };
+    if tw_eq(name, tw_s("iexcl")) { return Some(tw_utf8_of_codepoint(161)); };
+    if tw_eq(name, tw_s("cent")) { return Some(tw_utf8_of_codepoint(162)); };
+    if tw_eq(name, tw_s("pound")) { return Some(tw_utf8_of_codepoint(163)); };
+    if tw_eq(name, tw_s("curren")) { return Some(tw_utf8_of_codepoint(164)); };
+    if tw_eq(name, tw_s("yen")) { return Some(tw_utf8_of_codepoint(165)); };
+    if tw_eq(name, tw_s("brvbar")) { return Some(tw_utf8_of_codepoint(166)); };
+    if tw_eq(name, tw_s("sect")) { return Some(tw_utf8_of_codepoint(167)); };
+    if tw_eq(name, tw_s("uml")) { return Some(tw_utf8_of_codepoint(168)); };
+    if tw_eq(name, tw_s("ordf")) { return Some(tw_utf8_of_codepoint(170)); };
+    if tw_eq(name, tw_s("not")) { return Some(tw_utf8_of_codepoint(172)); };
+    if tw_eq(name, tw_s("shy")) { return Some(tw_utf8_of_codepoint(173)); };
+    if tw_eq(name, tw_s("macr")) { return Some(tw_utf8_of_codepoint(175)); };
+    if tw_eq(name, tw_s("deg")) { return Some(tw_utf8_of_codepoint(177)); };
+    if tw_eq(name, tw_s("plusmn")) { return Some(tw_utf8_of_codepoint(178)); };
+    if tw_eq(name, tw_s("sup2")) { return Some(tw_utf8_of_codepoint(179)); };
+    if tw_eq(name, tw_s("sup3")) { return Some(tw_utf8_of_codepoint(180)); };
+    if tw_eq(name, tw_s("acute")) { return Some(tw_utf8_of_codepoint(181)); };
+    if tw_eq(name, tw_s("micro")) { return Some(tw_utf8_of_codepoint(182)); };
+    if tw_eq(name, tw_s("para")) { return Some(tw_utf8_of_codepoint(183)); };
+    if tw_eq(name, tw_s("middot")) { return Some(tw_utf8_of_codepoint(184)); };
+    if tw_eq(name, tw_s("cedil")) { return Some(tw_utf8_of_codepoint(185)); };
+    if tw_eq(name, tw_s("sup1")) { return Some(tw_utf8_of_codepoint(186)); };
+    if tw_eq(name, tw_s("ordm")) { return Some(tw_utf8_of_codepoint(187)); };
+    if tw_eq(name, tw_s("frac14")) { return Some(tw_utf8_of_codepoint(188)); };
+    if tw_eq(name, tw_s("frac12")) { return Some(tw_utf8_of_codepoint(189)); };
+    if tw_eq(name, tw_s("frac34")) { return Some(tw_utf8_of_codepoint(190)); };
+    if tw_eq(name, tw_s("iquest")) { return Some(tw_utf8_of_codepoint(191)); };
+    if tw_eq(name, tw_s("Agrave")) { return Some(tw_utf8_of_codepoint(192)); };
+    if tw_eq(name, tw_s("Aacute")) { return Some(tw_utf8_of_codepoint(193)); };
+    if tw_eq(name, tw_s("Acirc")) { return Some(tw_utf8_of_codepoint(194)); };
+    if tw_eq(name, tw_s("Atilde")) { return Some(tw_utf8_of_codepoint(195)); };
+    if tw_eq(name, tw_s("Auml")) { return Some(tw_utf8_of_codepoint(196)); };
+    if tw_eq(name, tw_s("Aring")) { return Some(tw_utf8_of_codepoint(197)); };
+    if tw_eq(name, tw_s("AElig")) { return Some(tw_utf8_of_codepoint(198)); };
+    if tw_eq(name, tw_s("Ccedil")) { return Some(tw_utf8_of_codepoint(199)); };
+    if tw_eq(name, tw_s("Egrave")) { return Some(tw_utf8_of_codepoint(200)); };
+    if tw_eq(name, tw_s("Eacute")) { return Some(tw_utf8_of_codepoint(201)); };
+    if tw_eq(name, tw_s("Ecirc")) { return Some(tw_utf8_of_codepoint(202)); };
+    if tw_eq(name, tw_s("Euml")) { return Some(tw_utf8_of_codepoint(203)); };
+    if tw_eq(name, tw_s("Igrave")) { return Some(tw_utf8_of_codepoint(204)); };
+    if tw_eq(name, tw_s("Iacute")) { return Some(tw_utf8_of_codepoint(205)); };
+    if tw_eq(name, tw_s("Icirc")) { return Some(tw_utf8_of_codepoint(206)); };
+    if tw_eq(name, tw_s("Iuml")) { return Some(tw_utf8_of_codepoint(207)); };
+    if tw_eq(name, tw_s("ETH")) { return Some(tw_utf8_of_codepoint(208)); };
+    if tw_eq(name, tw_s("Ntilde")) { return Some(tw_utf8_of_codepoint(209)); };
+    if tw_eq(name, tw_s("Ograve")) { return Some(tw_utf8_of_codepoint(210)); };
+    if tw_eq(name, tw_s("Oacute")) { return Some(tw_utf8_of_codepoint(211)); };
+    if tw_eq(name, tw_s("Ocirc")) { return Some(tw_utf8_of_codepoint(212)); };
+    if tw_eq(name, tw_s("Otilde")) { return Some(tw_utf8_of_codepoint(213)); };
+    if tw_eq(name, tw_s("Ouml")) { return Some(tw_utf8_of_codepoint(214)); };
+    if tw_eq(name, tw_s("Oslash")) { return Some(tw_utf8_of_codepoint(216)); };
+    if tw_eq(name, tw_s("Ugrave")) { return Some(tw_utf8_of_codepoint(217)); };
+    if tw_eq(name, tw_s("Uacute")) { return Some(tw_utf8_of_codepoint(218)); };
+    if tw_eq(name, tw_s("Ucirc")) { return Some(tw_utf8_of_codepoint(219)); };
+    if tw_eq(name, tw_s("Uuml")) { return Some(tw_utf8_of_codepoint(220)); };
+    if tw_eq(name, tw_s("Yacute")) { return Some(tw_utf8_of_codepoint(221)); };
+    if tw_eq(name, tw_s("THORN")) { return Some(tw_utf8_of_codepoint(222)); };
+    if tw_eq(name, tw_s("aacute")) { return Some(tw_utf8_of_codepoint(225)); };
+    if tw_eq(name, tw_s("acirc")) { return Some(tw_utf8_of_codepoint(226)); };
+    if tw_eq(name, tw_s("atilde")) { return Some(tw_utf8_of_codepoint(227)); };
+    if tw_eq(name, tw_s("aring")) { return Some(tw_utf8_of_codepoint(229)); };
+    if tw_eq(name, tw_s("aelig")) { return Some(tw_utf8_of_codepoint(230)); };
+    if tw_eq(name, tw_s("ecirc")) { return Some(tw_utf8_of_codepoint(234)); };
+    if tw_eq(name, tw_s("euml")) { return Some(tw_utf8_of_codepoint(235)); };
+    if tw_eq(name, tw_s("igrave")) { return Some(tw_utf8_of_codepoint(236)); };
+    if tw_eq(name, tw_s("iacute")) { return Some(tw_utf8_of_codepoint(237)); };
+    if tw_eq(name, tw_s("icirc")) { return Some(tw_utf8_of_codepoint(238)); };
+    if tw_eq(name, tw_s("iuml")) { return Some(tw_utf8_of_codepoint(239)); };
+    if tw_eq(name, tw_s("eth")) { return Some(tw_utf8_of_codepoint(240)); };
+    if tw_eq(name, tw_s("ntilde")) { return Some(tw_utf8_of_codepoint(241)); };
+    if tw_eq(name, tw_s("ograve")) { return Some(tw_utf8_of_codepoint(242)); };
+    if tw_eq(name, tw_s("oacute")) { return Some(tw_utf8_of_codepoint(243)); };
+    if tw_eq(name, tw_s("ocirc")) { return Some(tw_utf8_of_codepoint(244)); };
+    if tw_eq(name, tw_s("otilde")) { return Some(tw_utf8_of_codepoint(245)); };
+    if tw_eq(name, tw_s("oslash")) { return Some(tw_utf8_of_codepoint(248)); };
+    if tw_eq(name, tw_s("ugrave")) { return Some(tw_utf8_of_codepoint(249)); };
+    if tw_eq(name, tw_s("uacute")) { return Some(tw_utf8_of_codepoint(250)); };
+    if tw_eq(name, tw_s("ucirc")) { return Some(tw_utf8_of_codepoint(251)); };
+    if tw_eq(name, tw_s("yacute")) { return Some(tw_utf8_of_codepoint(253)); };
+    if tw_eq(name, tw_s("thorn")) { return Some(tw_utf8_of_codepoint(254)); };
+    if tw_eq(name, tw_s("yuml")) { return Some(tw_utf8_of_codepoint(255)); };
+    return None;
+}
+
+fn tw_named_entity_2(name: Str) -> Option<Str> {
+    if tw_eq(name, tw_s("OElig")) { return Some(tw_utf8_of_codepoint(338)); };
+    if tw_eq(name, tw_s("oelig")) { return Some(tw_utf8_of_codepoint(339)); };
+    if tw_eq(name, tw_s("Scaron")) { return Some(tw_utf8_of_codepoint(352)); };
+    if tw_eq(name, tw_s("scaron")) { return Some(tw_utf8_of_codepoint(353)); };
+    if tw_eq(name, tw_s("Yuml")) { return Some(tw_utf8_of_codepoint(376)); };
+    if tw_eq(name, tw_s("fnof")) { return Some(tw_utf8_of_codepoint(402)); };
+    if tw_eq(name, tw_s("circ")) { return Some(tw_utf8_of_codepoint(710)); };
+    if tw_eq(name, tw_s("tilde")) { return Some(tw_utf8_of_codepoint(732)); };
+    if tw_eq(name, tw_s("Alpha")) { return Some(tw_utf8_of_codepoint(913)); };
+    if tw_eq(name, tw_s("Beta")) { return Some(tw_utf8_of_codepoint(914)); };
+    if tw_eq(name, tw_s("Gamma")) { return Some(tw_utf8_of_codepoint(915)); };
+    if tw_eq(name, tw_s("Delta")) { return Some(tw_utf8_of_codepoint(916)); };
+    if tw_eq(name, tw_s("Epsilon")) { return Some(tw_utf8_of_codepoint(917)); };
+    if tw_eq(name, tw_s("Zeta")) { return Some(tw_utf8_of_codepoint(918)); };
+    if tw_eq(name, tw_s("Eta")) { return Some(tw_utf8_of_codepoint(919)); };
+    if tw_eq(name, tw_s("Theta")) { return Some(tw_utf8_of_codepoint(920)); };
+    if tw_eq(name, tw_s("Iota")) { return Some(tw_utf8_of_codepoint(921)); };
+    if tw_eq(name, tw_s("Kappa")) { return Some(tw_utf8_of_codepoint(922)); };
+    if tw_eq(name, tw_s("Lambda")) { return Some(tw_utf8_of_codepoint(923)); };
+    if tw_eq(name, tw_s("Mu")) { return Some(tw_utf8_of_codepoint(924)); };
+    if tw_eq(name, tw_s("Nu")) { return Some(tw_utf8_of_codepoint(925)); };
+    if tw_eq(name, tw_s("Xi")) { return Some(tw_utf8_of_codepoint(926)); };
+    if tw_eq(name, tw_s("Omicron")) { return Some(tw_utf8_of_codepoint(927)); };
+    if tw_eq(name, tw_s("Pi")) { return Some(tw_utf8_of_codepoint(928)); };
+    if tw_eq(name, tw_s("Rho")) { return Some(tw_utf8_of_codepoint(929)); };
+    if tw_eq(name, tw_s("Sigma")) { return Some(tw_utf8_of_codepoint(931)); };
+    if tw_eq(name, tw_s("Tau")) { return Some(tw_utf8_of_codepoint(932)); };
+    if tw_eq(name, tw_s("Upsilon")) { return Some(tw_utf8_of_codepoint(933)); };
+    if tw_eq(name, tw_s("Phi")) { return Some(tw_utf8_of_codepoint(934)); };
+    if tw_eq(name, tw_s("Chi")) { return Some(tw_utf8_of_codepoint(935)); };
+    if tw_eq(name, tw_s("Psi")) { return Some(tw_utf8_of_codepoint(936)); };
+    if tw_eq(name, tw_s("Omega")) { return Some(tw_utf8_of_codepoint(937)); };
+    if tw_eq(name, tw_s("alpha")) { return Some(tw_utf8_of_codepoint(945)); };
+    if tw_eq(name, tw_s("beta")) { return Some(tw_utf8_of_codepoint(946)); };
+    if tw_eq(name, tw_s("gamma")) { return Some(tw_utf8_of_codepoint(947)); };
+    if tw_eq(name, tw_s("delta")) { return Some(tw_utf8_of_codepoint(948)); };
+    if tw_eq(name, tw_s("epsilon")) { return Some(tw_utf8_of_codepoint(949)); };
+    if tw_eq(name, tw_s("zeta")) { return Some(tw_utf8_of_codepoint(950)); };
+    if tw_eq(name, tw_s("eta")) { return Some(tw_utf8_of_codepoint(951)); };
+    if tw_eq(name, tw_s("theta")) { return Some(tw_utf8_of_codepoint(952)); };
+    if tw_eq(name, tw_s("iota")) { return Some(tw_utf8_of_codepoint(953)); };
+    if tw_eq(name, tw_s("kappa")) { return Some(tw_utf8_of_codepoint(954)); };
+    if tw_eq(name, tw_s("lambda")) { return Some(tw_utf8_of_codepoint(955)); };
+    if tw_eq(name, tw_s("mu")) { return Some(tw_utf8_of_codepoint(956)); };
+    if tw_eq(name, tw_s("nu")) { return Some(tw_utf8_of_codepoint(957)); };
+    if tw_eq(name, tw_s("xi")) { return Some(tw_utf8_of_codepoint(958)); };
+    if tw_eq(name, tw_s("omicron")) { return Some(tw_utf8_of_codepoint(959)); };
+    if tw_eq(name, tw_s("pi")) { return Some(tw_utf8_of_codepoint(960)); };
+    if tw_eq(name, tw_s("rho")) { return Some(tw_utf8_of_codepoint(961)); };
+    if tw_eq(name, tw_s("sigmaf")) { return Some(tw_utf8_of_codepoint(962)); };
+    if tw_eq(name, tw_s("sigma")) { return Some(tw_utf8_of_codepoint(963)); };
+    if tw_eq(name, tw_s("tau")) { return Some(tw_utf8_of_codepoint(964)); };
+    if tw_eq(name, tw_s("upsilon")) { return Some(tw_utf8_of_codepoint(965)); };
+    if tw_eq(name, tw_s("phi")) { return Some(tw_utf8_of_codepoint(966)); };
+    if tw_eq(name, tw_s("chi")) { return Some(tw_utf8_of_codepoint(967)); };
+    if tw_eq(name, tw_s("psi")) { return Some(tw_utf8_of_codepoint(968)); };
+    if tw_eq(name, tw_s("omega")) { return Some(tw_utf8_of_codepoint(969)); };
+    if tw_eq(name, tw_s("thetasym")) { return Some(tw_utf8_of_codepoint(977)); };
+    if tw_eq(name, tw_s("upsih")) { return Some(tw_utf8_of_codepoint(978)); };
+    if tw_eq(name, tw_s("piv")) { return Some(tw_utf8_of_codepoint(982)); };
+    if tw_eq(name, tw_s("ensp")) { return Some(tw_utf8_of_codepoint(8194)); };
+    if tw_eq(name, tw_s("emsp")) { return Some(tw_utf8_of_codepoint(8195)); };
+    if tw_eq(name, tw_s("thinsp")) { return Some(tw_utf8_of_codepoint(8201)); };
+    if tw_eq(name, tw_s("zwnj")) { return Some(tw_utf8_of_codepoint(8204)); };
+    if tw_eq(name, tw_s("zwj")) { return Some(tw_utf8_of_codepoint(8205)); };
+    if tw_eq(name, tw_s("lrm")) { return Some(tw_utf8_of_codepoint(8206)); };
+    if tw_eq(name, tw_s("rlm")) { return Some(tw_utf8_of_codepoint(8207)); };
+    if tw_eq(name, tw_s("sbquo")) { return Some(tw_utf8_of_codepoint(8218)); };
+    if tw_eq(name, tw_s("bdquo")) { return Some(tw_utf8_of_codepoint(8222)); };
+    if tw_eq(name, tw_s("dagger")) { return Some(tw_utf8_of_codepoint(8224)); };
+    if tw_eq(name, tw_s("Dagger")) { return Some(tw_utf8_of_codepoint(8225)); };
+    if tw_eq(name, tw_s("bull")) { return Some(tw_utf8_of_codepoint(8226)); };
+    if tw_eq(name, tw_s("permil")) { return Some(tw_utf8_of_codepoint(8240)); };
+    if tw_eq(name, tw_s("prime")) { return Some(tw_utf8_of_codepoint(8242)); };
+    if tw_eq(name, tw_s("Prime")) { return Some(tw_utf8_of_codepoint(8243)); };
+    if tw_eq(name, tw_s("oline")) { return Some(tw_utf8_of_codepoint(8254)); };
+    if tw_eq(name, tw_s("frasl")) { return Some(tw_utf8_of_codepoint(8260)); };
+    if tw_eq(name, tw_s("euro")) { return Some(tw_utf8_of_codepoint(8364)); };
+    if tw_eq(name, tw_s("image")) { return Some(tw_utf8_of_codepoint(8465)); };
+    if tw_eq(name, tw_s("weierp")) { return Some(tw_utf8_of_codepoint(8472)); };
+    if tw_eq(name, tw_s("real")) { return Some(tw_utf8_of_codepoint(8476)); };
+    if tw_eq(name, tw_s("alefsym")) { return Some(tw_utf8_of_codepoint(8501)); };
+    return None;
+}
+
+fn tw_named_entity_3(name: Str) -> Option<Str> {
+    if tw_eq(name, tw_s("larr")) { return Some(tw_utf8_of_codepoint(8592)); };
+    if tw_eq(name, tw_s("uarr")) { return Some(tw_utf8_of_codepoint(8593)); };
+    if tw_eq(name, tw_s("rarr")) { return Some(tw_utf8_of_codepoint(8594)); };
+    if tw_eq(name, tw_s("darr")) { return Some(tw_utf8_of_codepoint(8595)); };
+    if tw_eq(name, tw_s("harr")) { return Some(tw_utf8_of_codepoint(8596)); };
+    if tw_eq(name, tw_s("crarr")) { return Some(tw_utf8_of_codepoint(8629)); };
+    if tw_eq(name, tw_s("lArr")) { return Some(tw_utf8_of_codepoint(8656)); };
+    if tw_eq(name, tw_s("uArr")) { return Some(tw_utf8_of_codepoint(8657)); };
+    if tw_eq(name, tw_s("rArr")) { return Some(tw_utf8_of_codepoint(8658)); };
+    if tw_eq(name, tw_s("dArr")) { return Some(tw_utf8_of_codepoint(8659)); };
+    if tw_eq(name, tw_s("hArr")) { return Some(tw_utf8_of_codepoint(8660)); };
+    if tw_eq(name, tw_s("forall")) { return Some(tw_utf8_of_codepoint(8704)); };
+    if tw_eq(name, tw_s("exist")) { return Some(tw_utf8_of_codepoint(8707)); };
+    if tw_eq(name, tw_s("empty")) { return Some(tw_utf8_of_codepoint(8709)); };
+    if tw_eq(name, tw_s("nabla")) { return Some(tw_utf8_of_codepoint(8711)); };
+    if tw_eq(name, tw_s("isin")) { return Some(tw_utf8_of_codepoint(8712)); };
+    if tw_eq(name, tw_s("notin")) { return Some(tw_utf8_of_codepoint(8713)); };
+    if tw_eq(name, tw_s("ni")) { return Some(tw_utf8_of_codepoint(8715)); };
+    if tw_eq(name, tw_s("prod")) { return Some(tw_utf8_of_codepoint(8719)); };
+    if tw_eq(name, tw_s("sum")) { return Some(tw_utf8_of_codepoint(8721)); };
+    if tw_eq(name, tw_s("minus")) { return Some(tw_utf8_of_codepoint(8722)); };
+    if tw_eq(name, tw_s("lowast")) { return Some(tw_utf8_of_codepoint(8727)); };
+    if tw_eq(name, tw_s("radic")) { return Some(tw_utf8_of_codepoint(8730)); };
+    if tw_eq(name, tw_s("prop")) { return Some(tw_utf8_of_codepoint(8733)); };
+    if tw_eq(name, tw_s("infin")) { return Some(tw_utf8_of_codepoint(8734)); };
+    if tw_eq(name, tw_s("ang")) { return Some(tw_utf8_of_codepoint(8736)); };
+    if tw_eq(name, tw_s("and")) { return Some(tw_utf8_of_codepoint(8743)); };
+    if tw_eq(name, tw_s("or")) { return Some(tw_utf8_of_codepoint(8744)); };
+    if tw_eq(name, tw_s("cap")) { return Some(tw_utf8_of_codepoint(8745)); };
+    if tw_eq(name, tw_s("cup")) { return Some(tw_utf8_of_codepoint(8746)); };
+    if tw_eq(name, tw_s("int")) { return Some(tw_utf8_of_codepoint(8747)); };
+    if tw_eq(name, tw_s("there4")) { return Some(tw_utf8_of_codepoint(8756)); };
+    if tw_eq(name, tw_s("sim")) { return Some(tw_utf8_of_codepoint(8764)); };
+    if tw_eq(name, tw_s("cong")) { return Some(tw_utf8_of_codepoint(8773)); };
+    if tw_eq(name, tw_s("asymp")) { return Some(tw_utf8_of_codepoint(8776)); };
+    if tw_eq(name, tw_s("ne")) { return Some(tw_utf8_of_codepoint(8800)); };
+    if tw_eq(name, tw_s("equiv")) { return Some(tw_utf8_of_codepoint(8801)); };
+    if tw_eq(name, tw_s("le")) { return Some(tw_utf8_of_codepoint(8804)); };
+    if tw_eq(name, tw_s("ge")) { return Some(tw_utf8_of_codepoint(8805)); };
+    if tw_eq(name, tw_s("sub")) { return Some(tw_utf8_of_codepoint(8834)); };
+    if tw_eq(name, tw_s("sup")) { return Some(tw_utf8_of_codepoint(8835)); };
+    if tw_eq(name, tw_s("nsub")) { return Some(tw_utf8_of_codepoint(8836)); };
+    if tw_eq(name, tw_s("sube")) { return Some(tw_utf8_of_codepoint(8838)); };
+    if tw_eq(name, tw_s("supe")) { return Some(tw_utf8_of_codepoint(8839)); };
+    if tw_eq(name, tw_s("oplus")) { return Some(tw_utf8_of_codepoint(8853)); };
+    if tw_eq(name, tw_s("otimes")) { return Some(tw_utf8_of_codepoint(8855)); };
+    if tw_eq(name, tw_s("perp")) { return Some(tw_utf8_of_codepoint(8869)); };
+    if tw_eq(name, tw_s("sdot")) { return Some(tw_utf8_of_codepoint(8901)); };
+    if tw_eq(name, tw_s("lceil")) { return Some(tw_utf8_of_codepoint(8968)); };
+    if tw_eq(name, tw_s("rceil")) { return Some(tw_utf8_of_codepoint(8969)); };
+    if tw_eq(name, tw_s("lfloor")) { return Some(tw_utf8_of_codepoint(8970)); };
+    if tw_eq(name, tw_s("rfloor")) { return Some(tw_utf8_of_codepoint(8971)); };
+    if tw_eq(name, tw_s("lang")) { return Some(tw_utf8_of_codepoint(9001)); };
+    if tw_eq(name, tw_s("rang")) { return Some(tw_utf8_of_codepoint(9002)); };
+    if tw_eq(name, tw_s("loz")) { return Some(tw_utf8_of_codepoint(9674)); };
+    if tw_eq(name, tw_s("spades")) { return Some(tw_utf8_of_codepoint(9824)); };
+    if tw_eq(name, tw_s("clubs")) { return Some(tw_utf8_of_codepoint(9827)); };
+    if tw_eq(name, tw_s("hearts")) { return Some(tw_utf8_of_codepoint(9829)); };
+    if tw_eq(name, tw_s("diams")) { return Some(tw_utf8_of_codepoint(9830)); };
+    return None;
+}
+
+fn tw_named_entity(name: Str) -> Option<Str> {
+    let r1: Option<Str> = tw_named_entity_1(name);
+    match r1 {
+        Some(v) => { return Some(v); },
+        None => {}
+    }
+    let r2: Option<Str> = tw_named_entity_2(name);
+    match r2 {
+        Some(v) => { return Some(v); },
+        None => {}
+    }
+    return tw_named_entity_3(name);
+}
+
+fn tw_decode_numeric(digits: Str, base: i64) -> Option<Str> {
+    if tw_len(digits) == 0 { return None; };
+    let i: i64 = 0;
+    while i < tw_len(digits) {
+        let b: i64 = tw_byte(digits, i);
+        let ok: bool = (b >= 48 && b <= 57) || (base == 16 && ((b >= 97 && b <= 102) || (b >= 65 && b <= 70)));
+        if !ok { return None; };
+        i = i + 1;
+    }
+    let cp: i64 = 0;
+    let j: i64 = 0;
+    while j < tw_len(digits) {
+        let b: i64 = tw_byte(digits, j);
+        let digit: i64 = 0;
+        if b <= 57 { digit = b - 48; }
+        else if b <= 70 { digit = b - 65 + 10; }
+        else { digit = b - 97 + 10; };
+        cp = tw_min_i64(1114112, cp * base + digit);
+        j = j + 1;
+    }
+    if cp == 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        return Some(tw_utf8_of_codepoint(65533));
+    };
+    return Some(tw_utf8_of_codepoint(cp));
+}
+
+fn tw_decode_entities(s: Str) -> Str {
+    if !tw_contains_byte(s, 38) { return s; };
+    let len: i64 = tw_len(s);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len {
+        if tw_byte(s, i) == 38 {
+            let j: i64 = tw_find_sub_from(s, tw_s(";"), i);
+            let handled: bool = false;
+            if j >= 0 && j - i <= 12 && j > i + 1 {
+                let body: Str = tw_sub(s, i + 1, j - i - 1);
+                let decoded: Option<Str> = None;
+                if tw_starts_with(body, tw_s("#x")) || tw_starts_with(body, tw_s("#X")) {
+                    decoded = tw_decode_numeric(tw_sub(body, 2, tw_len(body) - 2), 16);
+                } else if tw_starts_with(body, tw_s("#")) {
+                    decoded = tw_decode_numeric(tw_sub(body, 1, tw_len(body) - 1), 10);
+                } else {
+                    decoded = tw_named_entity(body);
+                };
+                match decoded {
+                    Some(text) => {
+                        parts.push(text);
+                        i = j + 1;
+                        handled = true;
+                    },
+                    None => {}
+                }
+            };
+            if !handled {
+                parts.push(tw_sub(s, i, 1));
+                i = i + 1;
+            };
+        } else {
+            let j: i64 = i;
+            while j < len && tw_byte(s, j) != 38 { j = j + 1; };
+            parts.push(tw_sub(s, i, j - i));
+            i = j;
+        };
+    }
+    return tw_join(&parts, str_empty());
+}
+
+// ---------- tiny HTML tokenizer ----------
+
+// kind: 0 open, 1 close, 2 text.
+struct TwHtmlEvent {
+    kind: i64,
+    name: Str,
+    attrs: Vec<TwPair>,
+    self_closing: bool,
+    text: Str,
+}
+
+fn tw_html_open(name: Str, attrs: Vec<TwPair>, self_closing: bool) -> TwHtmlEvent {
+    return TwHtmlEvent { kind: 0, name: name, attrs: attrs, self_closing: self_closing, text: str_empty() };
+}
+
+fn tw_html_close(name: Str) -> TwHtmlEvent {
+    return TwHtmlEvent { kind: 1, name: name, attrs: Vec::new(), self_closing: false, text: str_empty() };
+}
+
+fn tw_html_text(text: Str) -> TwHtmlEvent {
+    return TwHtmlEvent { kind: 2, name: str_empty(), attrs: Vec::new(), self_closing: false, text: text };
+}
+
+fn tw_attr_is_ws(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+fn tw_parse_attrs(s: Str) -> Vec<TwPair> {
+    let len: i64 = tw_len(s);
+    let acc: Vec<TwPair> = Vec::new();
+    let i: i64 = 0;
+    while true {
+        while i < len && tw_attr_is_ws(tw_byte(s, i)) { i = i + 1; };
+        if i >= len || tw_byte(s, i) == 47 { break; };
+        let start: i64 = i;
+        let j: i64 = i;
+        while j < len && tw_byte(s, j) != 61 && !tw_attr_is_ws(tw_byte(s, j)) && tw_byte(s, j) != 47 && tw_byte(s, j) != 62 {
+            j = j + 1;
+        }
+        if j == start {
+            i = i + 1;
+            continue;
+        };
+        let name: Str = tw_lower_ascii(tw_sub(s, start, j - start));
+        while j < len && tw_attr_is_ws(tw_byte(s, j)) { j = j + 1; };
+        let value: Str = str_empty();
+        let next: i64 = j;
+        if j < len && tw_byte(s, j) == 61 {
+            let k0: i64 = j + 1;
+            while k0 < len && tw_attr_is_ws(tw_byte(s, k0)) { k0 = k0 + 1; };
+            if k0 < len && (tw_byte(s, k0) == 34 || tw_byte(s, k0) == 39) {
+                let quote: i64 = tw_byte(s, k0);
+                let k: i64 = k0 + 1;
+                while k < len && tw_byte(s, k) != quote { k = k + 1; };
+                value = tw_decode_entities(tw_sub(s, k0 + 1, k - k0 - 1));
+                next = tw_min_i64(len, k + 1);
+            } else {
+                let k: i64 = k0;
+                while k < len && !tw_attr_is_ws(tw_byte(s, k)) && tw_byte(s, k) != 62 { k = k + 1; };
+                value = tw_decode_entities(tw_sub(s, k0, k - k0));
+                next = k;
+            };
+        };
+        let dup: bool = false;
+        let d: i64 = 0;
+        while d < len(acc) {
+            if tw_eq(acc[d].key, name) { dup = true; };
+            d = d + 1;
+        }
+        if !dup {
+            acc.push(TwPair { key: name, value: value });
+        };
+        i = next;
+    }
+    return acc;
+}
+
+fn tw_is_void_tag(name: Str) -> bool {
+    if tw_eq(name, tw_s("area")) { return true; };
+    if tw_eq(name, tw_s("base")) { return true; };
+    if tw_eq(name, tw_s("br")) { return true; };
+    if tw_eq(name, tw_s("col")) { return true; };
+    if tw_eq(name, tw_s("embed")) { return true; };
+    if tw_eq(name, tw_s("hr")) { return true; };
+    if tw_eq(name, tw_s("img")) { return true; };
+    if tw_eq(name, tw_s("input")) { return true; };
+    if tw_eq(name, tw_s("link")) { return true; };
+    if tw_eq(name, tw_s("meta")) { return true; };
+    if tw_eq(name, tw_s("param")) { return true; };
+    if tw_eq(name, tw_s("source")) { return true; };
+    if tw_eq(name, tw_s("track")) { return true; };
+    if tw_eq(name, tw_s("wbr")) { return true; };
+    return false;
+}
+
+fn tw_is_raw_text_tag(name: Str) -> bool {
+    if tw_eq(name, tw_s("script")) { return true; };
+    if tw_eq(name, tw_s("style")) { return true; };
+    if tw_eq(name, tw_s("xmp")) { return true; };
+    if tw_eq(name, tw_s("iframe")) { return true; };
+    if tw_eq(name, tw_s("noembed")) { return true; };
+    if tw_eq(name, tw_s("noframes")) { return true; };
+    return false;
+}
+
+fn tw_is_rcdata_tag(name: Str) -> bool {
+    return tw_eq(name, tw_s("textarea")) || tw_eq(name, tw_s("title"));
+}
+
+fn tw_implied_close(new_tag: Str, open_tag: Str) -> bool {
+    if tw_eq(new_tag, tw_s("tr")) {
+        return tw_eq(open_tag, tw_s("tr")) || tw_eq(open_tag, tw_s("th")) || tw_eq(open_tag, tw_s("td"));
+    };
+    if tw_eq(new_tag, tw_s("th")) || tw_eq(new_tag, tw_s("td")) {
+        return tw_eq(open_tag, tw_s("th")) || tw_eq(open_tag, tw_s("td"));
+    };
+    if tw_eq(new_tag, tw_s("thead")) || tw_eq(new_tag, tw_s("tbody")) || tw_eq(new_tag, tw_s("tfoot")) {
+        return tw_eq(open_tag, tw_s("thead")) || tw_eq(open_tag, tw_s("tbody")) || tw_eq(open_tag, tw_s("tfoot")) || tw_eq(open_tag, tw_s("tr")) || tw_eq(open_tag, tw_s("th")) || tw_eq(open_tag, tw_s("td"));
+    };
+    if tw_eq(new_tag, tw_s("body")) {
+        return tw_eq(open_tag, tw_s("head")) || tw_eq(open_tag, tw_s("link")) || tw_eq(open_tag, tw_s("script"));
+    };
+    if tw_eq(new_tag, tw_s("li")) { return tw_eq(open_tag, tw_s("li")); };
+    if tw_eq(new_tag, tw_s("option")) { return tw_eq(open_tag, tw_s("option")); };
+    if tw_eq(new_tag, tw_s("optgroup")) {
+        return tw_eq(open_tag, tw_s("optgroup")) || tw_eq(open_tag, tw_s("option"));
+    };
+    if tw_eq(new_tag, tw_s("dd")) || tw_eq(new_tag, tw_s("dt")) {
+        return tw_eq(open_tag, tw_s("dd")) || tw_eq(open_tag, tw_s("dt"));
+    };
+    if tw_eq(new_tag, tw_s("button")) { return tw_eq(open_tag, tw_s("button")); };
+    if tw_eq(new_tag, tw_s("select")) || tw_eq(new_tag, tw_s("input")) || tw_eq(new_tag, tw_s("keygen")) || tw_eq(new_tag, tw_s("textarea")) {
+        return tw_eq(open_tag, tw_s("input")) || tw_eq(open_tag, tw_s("keygen")) || tw_eq(open_tag, tw_s("textarea")) || tw_eq(open_tag, tw_s("select"));
+    };
+    if !tw_eq(open_tag, tw_s("p")) { return false; };
+    if tw_eq(new_tag, tw_s("address")) { return true; };
+    if tw_eq(new_tag, tw_s("article")) { return true; };
+    if tw_eq(new_tag, tw_s("aside")) { return true; };
+    if tw_eq(new_tag, tw_s("blockquote")) { return true; };
+    if tw_eq(new_tag, tw_s("details")) { return true; };
+    if tw_eq(new_tag, tw_s("div")) { return true; };
+    if tw_eq(new_tag, tw_s("dl")) { return true; };
+    if tw_eq(new_tag, tw_s("fieldset")) { return true; };
+    if tw_eq(new_tag, tw_s("figcaption")) { return true; };
+    if tw_eq(new_tag, tw_s("figure")) { return true; };
+    if tw_eq(new_tag, tw_s("footer")) { return true; };
+    if tw_eq(new_tag, tw_s("form")) { return true; };
+    if tw_eq(new_tag, tw_s("h1")) { return true; };
+    if tw_eq(new_tag, tw_s("h2")) { return true; };
+    if tw_eq(new_tag, tw_s("h3")) { return true; };
+    if tw_eq(new_tag, tw_s("h4")) { return true; };
+    if tw_eq(new_tag, tw_s("h5")) { return true; };
+    if tw_eq(new_tag, tw_s("h6")) { return true; };
+    if tw_eq(new_tag, tw_s("header")) { return true; };
+    if tw_eq(new_tag, tw_s("hgroup")) { return true; };
+    if tw_eq(new_tag, tw_s("hr")) { return true; };
+    if tw_eq(new_tag, tw_s("listing")) { return true; };
+    if tw_eq(new_tag, tw_s("main")) { return true; };
+    if tw_eq(new_tag, tw_s("menu")) { return true; };
+    if tw_eq(new_tag, tw_s("nav")) { return true; };
+    if tw_eq(new_tag, tw_s("ol")) { return true; };
+    if tw_eq(new_tag, tw_s("p")) { return true; };
+    if tw_eq(new_tag, tw_s("plaintext")) { return true; };
+    if tw_eq(new_tag, tw_s("pre")) { return true; };
+    if tw_eq(new_tag, tw_s("section")) { return true; };
+    if tw_eq(new_tag, tw_s("table")) { return true; };
+    if tw_eq(new_tag, tw_s("ul")) { return true; };
+    return false;
+}
+
+struct TwEventsState {
+    events: Vec<TwHtmlEvent>,
+    open_stack: Vec<Str>,
+}
+
+fn tw_ev_close_through(st: &TwEventsState, name: Str) {
+    let present: bool = false;
+    let i: i64 = len(st.open_stack) - 1;
+    while i >= 0 && !present {
+        if tw_eq(st.open_stack[i], name) { present = true; };
+        i = i - 1;
+    }
+    if !present { return; };
+    while len(st.open_stack) > 0 {
+        let top: Str = st.open_stack[len(st.open_stack) - 1];
+        st.events.push(tw_html_close(top));
+        st.open_stack.pop().unwrap();
+        if tw_eq(top, name) { break; };
+    }
+}
+
+fn tw_ev_emit_open(st: &TwEventsState, name: Str, attrs: Vec<TwPair>, self_closing: bool) {
+    while len(st.open_stack) > 0 && tw_implied_close(name, st.open_stack[len(st.open_stack) - 1]) {
+        let top: Str = st.open_stack[len(st.open_stack) - 1];
+        st.events.push(tw_html_close(top));
+        st.open_stack.pop().unwrap();
+    }
+    st.events.push(tw_html_open(name, attrs, self_closing));
+    if self_closing || tw_is_void_tag(name) {
+        st.events.push(tw_html_close(name));
+    } else {
+        st.open_stack.push(name);
+    };
+}
+
+fn tw_find_tag_end(html: Str, from: i64) -> i64 {
+    let len: i64 = tw_len(html);
+    let j: i64 = from;
+    let quote: i64 = 0 - 1;
+    while j < len {
+        let b: i64 = tw_byte(html, j);
+        if quote >= 0 {
+            if b == quote { quote = 0 - 1; };
+        } else if b == 62 {
+            return j;
+        } else if b == 34 || b == 39 {
+            quote = b;
+        };
+        j = j + 1;
+    }
+    return 0 - 1;
+}
+
+fn tw_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+fn tw_find_raw_close(html: Str, name: Str, from: i64) -> i64 {
+    let len: i64 = tw_len(html);
+    let nlen: i64 = tw_len(name) + 2;
+    let j: i64 = from;
+    while j + nlen <= len {
+        let matches: bool = tw_byte(html, j) == 60 && tw_byte(html, j + 1) == 47;
+        if matches {
+            let k: i64 = 0;
+            while k < tw_len(name) && matches {
+                if tw_lower_byte(tw_byte(html, j + 2 + k)) != tw_byte(name, k) {
+                    matches = false;
+                };
+                k = k + 1;
+            }
+        };
+        if matches {
+            let after: i64 = j + nlen;
+            if after >= len || tw_attr_is_ws(tw_byte(html, after)) || tw_byte(html, after) == 47 || tw_byte(html, after) == 62 {
+                return j;
+            };
+        };
+        j = j + 1;
+    }
+    return 0 - 1;
+}
+
+fn tw_ev_handle_close(st: &TwEventsState, html: Str, i: i64, len: i64) -> i64 {
+    let j: i64 = tw_find_tag_end(html, i + 2);
+    if j < 0 {
+        st.events.push(tw_html_text(tw_decode_entities(tw_sub(html, i, len - i))));
+        return len;
+    };
+    let inside: Str = tw_trim(tw_sub(html, i + 2, j - i - 2));
+    let by_space: Vec<Str> = tw_split_char(inside, 32);
+    let first: Str = by_space[0];
+    let by_tab: Vec<Str> = tw_split_char(first, 9);
+    let name: Str = tw_lower_ascii(by_tab[0]);
+    if tw_len(name) > 0 {
+        tw_ev_close_through(st, name);
+    };
+    return j + 1;
+}
+
+fn tw_ev_handle_open(st: &TwEventsState, html: Str, i: i64, len: i64) -> i64 {
+    let j: i64 = tw_find_tag_end(html, i + 1);
+    if j < 0 {
+        st.events.push(tw_html_text(tw_decode_entities(tw_sub(html, i, len - i))));
+        return len;
+    };
+    let inside: Str = tw_sub(html, i + 1, j - i - 1);
+    let inside_trim: Str = tw_trim(inside);
+    let self_closing: bool = tw_ends_with(inside_trim, tw_s("/"));
+    let body: Str = inside_trim;
+    if self_closing {
+        body = tw_sub(inside_trim, 0, tw_len(inside_trim) - 1);
+    };
+    let k: i64 = 0;
+    while k < tw_len(body) && !tw_attr_is_ws(tw_byte(body, k)) && tw_byte(body, k) != 47 {
+        k = k + 1;
+    }
+    let name: Str = tw_lower_ascii(tw_sub(body, 0, k));
+    let rest: Str = tw_sub(body, k, tw_len(body) - k);
+    tw_ev_emit_open(st, name, tw_parse_attrs(rest), self_closing);
+    if !self_closing && (tw_is_raw_text_tag(name) || tw_is_rcdata_tag(name)) {
+        let close_start: i64 = tw_find_raw_close(html, name, j + 1);
+        if close_start >= 0 {
+            let content: Str = tw_sub(html, j + 1, close_start - j - 1);
+            if tw_len(content) > 0 {
+                if tw_is_rcdata_tag(name) {
+                    st.events.push(tw_html_text(tw_decode_entities(content)));
+                } else {
+                    st.events.push(tw_html_text(content));
+                };
+            };
+            return close_start;
+        };
+        let content: Str = tw_sub(html, j + 1, len - j - 1);
+        if tw_len(content) > 0 {
+            if tw_is_rcdata_tag(name) {
+                st.events.push(tw_html_text(tw_decode_entities(content)));
+            } else {
+                st.events.push(tw_html_text(content));
+            };
+        };
+        return len;
+    };
+    if !self_closing && tw_eq(name, tw_s("plaintext")) {
+        let content: Str = tw_sub(html, j + 1, len - j - 1);
+        if tw_len(content) > 0 {
+            st.events.push(tw_html_text(content));
+        };
+        return len;
+    };
+    return j + 1;
+}
+
+fn tw_html_events(html: Str) -> Vec<TwHtmlEvent> {
+    let len: i64 = tw_len(html);
+    let st: TwEventsState = TwEventsState { events: Vec::new(), open_stack: Vec::new() };
+    let i: i64 = 0;
+    while i < len {
+        if tw_byte(html, i) == 60 {
+            let rest4: Str = tw_sub(html, i, tw_min_i64(4, len - i));
+            let rest9: Str = tw_sub(html, i, tw_min_i64(9, len - i));
+            if tw_starts_with(rest4, tw_s("<!--")) {
+                let j: i64 = tw_find_sub_from(html, tw_s("-->"), i + 4);
+                if j < 0 {
+                    i = len;
+                } else {
+                    i = j + 3;
+                };
+            } else if tw_starts_with(rest9, tw_s("<![CDATA[")) {
+                let j: i64 = tw_find_sub_from(html, tw_s("]]>"), i + 9);
+                if j < 0 {
+                    i = len;
+                } else {
+                    st.events.push(tw_html_text(tw_sub(html, i + 9, j - i - 9)));
+                    i = j + 3;
+                };
+            } else if i + 1 < len && (tw_byte(html, i + 1) == 33 || tw_byte(html, i + 1) == 63) {
+                let j: i64 = tw_index_from(html, 62, i);
+                if j < 0 {
+                    i = len;
+                } else {
+                    i = j + 1;
+                };
+            } else if i + 1 < len && tw_byte(html, i + 1) == 47 {
+                i = tw_ev_handle_close(&st, html, i, len);
+            } else if i + 1 < len && ((tw_byte(html, i + 1) >= 97 && tw_byte(html, i + 1) <= 122) || (tw_byte(html, i + 1) >= 65 && tw_byte(html, i + 1) <= 90)) {
+                i = tw_ev_handle_open(&st, html, i, len);
+            } else {
+                st.events.push(tw_html_text(tw_s("<")));
+                i = i + 1;
+            };
+        } else {
+            let j: i64 = tw_index_from(html, 60, i);
+            if j < 0 { j = len; };
+            st.events.push(tw_html_text(tw_decode_entities(tw_sub(html, i, j - i))));
+            i = j;
+        };
+    }
+    while len(st.open_stack) > 0 {
+        let top: Str = st.open_stack[len(st.open_stack) - 1];
+        st.events.push(tw_html_close(top));
+        st.open_stack.pop().unwrap();
+    }
+    return st.events;
+}
+
+fn tw_attr(name: Str, attrs: &Vec<TwPair>) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(attrs) {
+        if tw_eq(attrs[i].key, name) { return Some(attrs[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tw_slice_bytes(value: Str, maximum: i64) -> Str {
+    if tw_len(value) <= maximum { return value; };
+    if maximum <= 0 { return str_empty(); };
+    let i: i64 = maximum;
+    while i > 0 {
+        let c: i64 = tw_byte(value, i);
+        if c < 128 || c >= 192 { break; };
+        i = i - 1;
+    }
+    return tw_sub(value, 0, i);
+}
+
+// ---------- webfetch ----------
+
+fn tw_wf_name() -> Str { return tw_s("webfetch"); }
+fn tw_wf_id() -> Str { return tw_s("opencode.tool.webfetch"); }
+fn tw_wf_codemode() -> bool { return false; }
+fn tw_wf_max_response_bytes() -> i64 { return 5 * 1024 * 1024; }
+fn tw_wf_default_timeout_seconds() -> f64 { return 30.0; }
+fn tw_wf_max_timeout_seconds() -> f64 { return 120.0; }
+fn tw_wf_max_redirects() -> i64 { return 10; }
+
+fn tw_wf_description() -> Str {
+    return tw_s("Fetch content from an HTTP or HTTPS URL and return it as text, markdown, or HTML. Markdown is the default.\n\nUse a more targeted tool when one is available. This tool is read-only. Large text results may be replaced with a preview while the complete output is retained in managed storage.");
+}
+
+// format: 0 text, 1 markdown, 2 html.
+fn tw_wf_format_text() -> i64 { return 0; }
+fn tw_wf_format_markdown() -> i64 { return 1; }
+fn tw_wf_format_html() -> i64 { return 2; }
+
+fn tw_wf_format_to_string(format: i64) -> Str {
+    if format == 0 { return tw_s("text"); };
+    if format == 2 { return tw_s("html"); };
+    return tw_s("markdown");
+}
+
+fn tw_wf_format_of_string(s: Str) -> Option<i64> {
+    if tw_eq(s, tw_s("text")) { return Some(0); };
+    if tw_eq(s, tw_s("markdown")) { return Some(1); };
+    if tw_eq(s, tw_s("html")) { return Some(2); };
+    return None;
+}
+
+struct TwWfInput {
+    url: Str,
+    format: i64,
+    has_timeout: bool,
+    timeout_bits: u64,
+}
+
+fn tw_wf_input_timeout(input: &TwWfInput) -> f64 {
+    return f64_from_bits(input.timeout_bits);
+}
+
+fn tw_wf_make_input(url: Str, format: i64, has_timeout: bool, timeout: f64) -> TwWfInput {
+    return TwWfInput { url: url, format: format, has_timeout: has_timeout, timeout_bits: f64_to_bits(timeout) };
+}
+
+fn tw_wf_default_input(url: Str) -> TwWfInput {
+    return TwWfInput { url: url, format: 1, has_timeout: false, timeout_bits: f64_to_bits(0.0) };
+}
+
+struct TwWfOutput {
+    content_type: Str,
+    output: Str,
+}
+
+struct TwWfResult {
+    output: TwWfOutput,
+    content: Str,
+    metadata_content_type: Str,
+}
+
+fn tw_wf_failure_message(input: &TwWfInput) -> Str {
+    return str_cat(tw_s("Unable to fetch "), input.url);
+}
+
+fn tw_wf_url_parameter() -> Str { return tw_s("The HTTP or HTTPS URL to fetch content from"); }
+
+fn tw_wf_format_parameter() -> Str { return tw_s("The format to return the content in. Defaults to markdown."); }
+
+fn tw_wf_timeout_parameter() -> Str {
+    return str_cat(tw_s("Optional timeout in seconds (maximum: "), str_cat(tw_i64_str(tw_int_of_float(tw_wf_max_timeout_seconds())), tw_s(")")));
+}
+
+fn tw_wf_accept_header(format: i64) -> Str {
+    if format == 0 {
+        return tw_s("text/plain;q=1.0, text/markdown;q=0.9, text/html;q=0.8, */*;q=0.1");
+    };
+    if format == 2 {
+        return tw_s("text/html;q=1.0, application/xhtml+xml;q=0.9, text/plain;q=0.8, text/markdown;q=0.7, */*;q=0.1");
+    };
+    return tw_s("text/markdown;q=1.0, text/x-markdown;q=0.9, text/plain;q=0.8, text/html;q=0.7, */*;q=0.1");
+}
+
+fn tw_wf_user_agent() -> Str {
+    return tw_s("Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; OpenCode-User/1.0; +https://opencode.ai");
+}
+
+fn tw_wf_headers(format: i64, agent: Str) -> Vec<TwPair> {
+    let out: Vec<TwPair> = Vec::new();
+    out.push(TwPair { key: tw_s("User-Agent"), value: agent });
+    out.push(TwPair { key: tw_s("Accept"), value: tw_wf_accept_header(format) });
+    out.push(TwPair { key: tw_s("Accept-Language"), value: tw_s("en-US,en;q=0.9") });
+    return out;
+}
+
+fn tw_wf_strip_fragment(url: Str) -> Str {
+    let i: i64 = tw_index_of(url, 35);
+    if i >= 0 { return tw_sub(url, 0, i); };
+    return url;
+}
+
+fn tw_wf_scheme_of(url: Str) -> Option<Str> {
+    let sp: TwSplit = tw_split_once(url, tw_s("://"));
+    if !sp.found { return None; };
+    return Some(tw_lower_ascii(sp.left));
+}
+
+fn tw_wf_authority_of(url: Str) -> Option<Str> {
+    let sp: TwSplit = tw_split_once(url, tw_s("://"));
+    if !sp.found { return None; };
+    let rest: Str = sp.right;
+    let stop: i64 = tw_len(rest);
+    let seps: Vec<i64> = Vec::new();
+    seps.push(47);
+    seps.push(63);
+    seps.push(35);
+    let k: i64 = 0;
+    while k < len(seps) {
+        let i: i64 = tw_index_of(rest, seps[k]);
+        if i >= 0 && i < stop { stop = i; };
+        k = k + 1;
+    }
+    return Some(tw_sub(rest, 0, stop));
+}
+
+fn tw_wf_clean_url_text(url: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < tw_len(url) {
+        let b: i64 = tw_byte(url, i);
+        if b != 9 && b != 10 && b != 13 {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return tw_trim(str_from_vec(out));
+}
+
+struct TwUrlCheck {
+    ok: bool,
+    message: Str,
+}
+
+fn tw_url_ok() -> TwUrlCheck { return TwUrlCheck { ok: true, message: str_empty() }; }
+fn tw_url_err(message: Str) -> TwUrlCheck { return TwUrlCheck { ok: false, message: message }; }
+
+fn tw_wf_validate_url(raw_url: Str) -> TwUrlCheck {
+    let url: Str = tw_wf_clean_url_text(raw_url);
+    let scheme: Option<Str> = tw_wf_scheme_of(url);
+    let has_scheme: bool = false;
+    let scheme_text: Str = str_empty();
+    match scheme {
+        Some(s) => { has_scheme = true; scheme_text = s; },
+        None => {}
+    }
+    if has_scheme && (tw_eq(scheme_text, tw_s("http")) || tw_eq(scheme_text, tw_s("https"))) {
+        let authority_opt: Option<Str> = tw_wf_authority_of(url);
+        let authority: Str = str_empty();
+        let has_authority: bool = false;
+        match authority_opt {
+            Some(a) => { authority = a; has_authority = true; },
+            None => {}
+        }
+        if has_authority && tw_len(authority) > 0 {
+            let at: i64 = tw_rindex_of(authority, 64);
+            let userinfo: Str = str_empty();
+            let host: Str = authority;
+            if at >= 0 {
+                userinfo = tw_sub(authority, 0, at);
+                host = tw_sub(authority, at + 1, tw_len(authority) - at - 1);
+            };
+            if tw_len(host) == 0 || tw_contains_byte(host, 32) {
+                return tw_url_err(tw_s("Invalid URL"));
+            };
+            let colon: i64 = tw_rindex_of(host, 58);
+            let bad_port: bool = false;
+            if colon >= 0 && !tw_contains_byte(host, 93) {
+                let port: Str = tw_sub(host, colon + 1, tw_len(host) - colon - 1);
+                if tw_len(port) > 0 {
+                    let parsed: TwIntOpt = tw_int_of_string_opt(port);
+                    if !parsed.found { bad_port = true; }
+                    else if parsed.value > 65535 { bad_port = true; };
+                };
+            };
+            if bad_port {
+                return tw_url_err(tw_s("Invalid URL"));
+            };
+            if tw_len(userinfo) > 0 {
+                return tw_url_err(tw_s("URL must not include credentials"));
+            };
+            return tw_url_ok();
+        };
+        return tw_url_err(tw_s("Invalid URL"));
+    };
+    if has_scheme {
+        return tw_url_err(tw_s("URL must use http:// or https://"));
+    };
+    let colon: i64 = tw_index_of(url, 58);
+    let scheme_like: bool = false;
+    if colon > 0 {
+        scheme_like = true;
+        let i: i64 = 0;
+        while i < colon {
+            let b: i64 = tw_byte(url, i);
+            let ok: bool = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46;
+            if !ok { scheme_like = false; };
+            i = i + 1;
+        }
+    };
+    if scheme_like {
+        return tw_url_err(tw_s("URL must use http:// or https://"));
+    };
+    return tw_url_err(tw_s("Invalid URL"));
+}
+
+fn tw_wf_timeout_text(timeout: f64) -> Str {
+    if tw_float_is_integer(timeout) {
+        return tw_i64_str(tw_int_of_float(timeout));
+    };
+    return tw_string_of_float(timeout);
+}
+
+struct TwMetadata {
+    pairs: Vec<TwPair>,
+    json: JsonT,
+}
+
+fn tw_wf_metadata_pairs(input: &TwWfInput, url: Str) -> Vec<TwPair> {
+    let pairs: Vec<TwPair> = Vec::new();
+    pairs.push(TwPair { key: tw_s("url"), value: url });
+    pairs.push(TwPair { key: tw_s("format"), value: tw_wf_format_to_string(input.format) });
+    if input.has_timeout {
+        pairs.push(TwPair { key: tw_s("timeout"), value: tw_wf_timeout_text(tw_wf_input_timeout(input)) });
+    };
+    return pairs;
+}
+
+fn tw_wf_metadata_json(input: &TwWfInput, url: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: tw_s("url"), value: JsonT::JString(url) });
+    fields.push(JsonTField { key: tw_s("format"), value: JsonT::JString(tw_wf_format_to_string(input.format)) });
+    if input.has_timeout {
+        fields.push(JsonTField { key: tw_s("timeout"), value: JsonT::JNumber(tw_wf_timeout_text(tw_wf_input_timeout(input))) });
+    };
+    return JsonT::JObject(fields);
+}
+
+fn tw_wf_metadata_of_input(input: &TwWfInput, url: Str) -> TwMetadata {
+    return TwMetadata { pairs: tw_wf_metadata_pairs(input, url), json: tw_wf_metadata_json(input, url) };
+}
+
+fn tw_wf_permission_request(input: &TwWfInput) -> TwPermReq {
+    let url: Str = tw_wf_strip_fragment(input.url);
+    let meta: TwMetadata = tw_wf_metadata_of_input(input, input.url);
+    let resources: Vec<Str> = Vec::new();
+    resources.push(url);
+    return TwPermReq {
+        action: tw_wf_name(),
+        resources: resources,
+        save: perm_site(url),
+        metadata: meta.pairs,
+        has_metadata_json: true,
+        metadata_json: meta.json,
+    };
+}
+
+fn tw_wf_redirect_request(input: &TwWfInput, next: Str) -> TwPermReq {
+    let meta: TwMetadata = tw_wf_metadata_of_input(input, next);
+    let resources: Vec<Str> = Vec::new();
+    resources.push(next);
+    return TwPermReq {
+        action: tw_wf_name(),
+        resources: resources,
+        save: Vec::new(),
+        metadata: meta.pairs,
+        has_metadata_json: true,
+        metadata_json: meta.json,
+    };
+}
+
+// ---------- redirect resolution ----------
+
+fn tw_wf_encode_url(text: Str) -> Str {
+    let hexd: Str = tw_s("0123456789ABCDEF");
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < tw_len(text) {
+        let b: i64 = tw_byte(text, i);
+        let encode: bool = b <= 32 || b > 126 || b == 34 || b == 60 || b == 62 || b == 96 || b == 94 || b == 123 || b == 125 || b == 124;
+        if encode {
+            out = str_cat(out, tw_s("%"));
+            out = str_cat(out, tw_sub(hexd, b >> 4, 1));
+            out = str_cat(out, tw_sub(hexd, b & 15, 1));
+        } else {
+            out = str_cat(out, tw_sub(text, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tw_is_dot_segment(segment: Str) -> bool {
+    let lower: Str = tw_lower_ascii(segment);
+    return tw_eq(lower, tw_s(".")) || tw_eq(lower, tw_s("%2e"));
+}
+
+fn tw_is_dotdot_segment(segment: Str) -> bool {
+    let lower: Str = tw_lower_ascii(segment);
+    return tw_eq(lower, tw_s("..")) || tw_eq(lower, tw_s(".%2e")) || tw_eq(lower, tw_s("%2e.")) || tw_eq(lower, tw_s("%2e%2e"));
+}
+
+fn tw_remove_dot_segments(path: Str) -> Str {
+    let base: Str = tw_filename_basename(path);
+    let trailing: bool = tw_ends_with(path, tw_s("/")) || tw_ends_with(path, tw_s("/.")) || tw_ends_with(path, tw_s("/..")) || tw_is_dot_segment(base) || tw_is_dotdot_segment(base);
+    let parts: Vec<Str> = tw_split_char(path, 47);
+    let segments: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let segment: Str = parts[i];
+        if tw_len(segment) == 0 {
+            i = i + 1;
+            continue;
+        };
+        if tw_is_dot_segment(segment) {
+            i = i + 1;
+            continue;
+        };
+        if tw_is_dotdot_segment(segment) {
+            if len(segments) > 0 {
+                segments.pop().unwrap();
+            };
+            i = i + 1;
+            continue;
+        };
+        segments.push(segment);
+        i = i + 1;
+    }
+    let out: Str = str_cat(tw_s("/"), tw_join(&segments, tw_s("/")));
+    if trailing && len(segments) > 0 {
+        out = str_cat(out, tw_s("/"));
+    };
+    return out;
+}
+
+struct TwParsedUrl {
+    found: bool,
+    scheme: Str,
+    authority: Str,
+    path: Str,
+    has_query: bool,
+    query: Str,
+}
+
+fn tw_parse_absolute(url: Str) -> TwParsedUrl {
+    let sp: TwSplit = tw_split_once(url, tw_s("://"));
+    if !sp.found {
+        return TwParsedUrl { found: false, scheme: str_empty(), authority: str_empty(), path: str_empty(), has_query: false, query: str_empty() };
+    };
+    let rest: Str = sp.right;
+    let stop: i64 = tw_len(rest);
+    let seps: Vec<i64> = Vec::new();
+    seps.push(47);
+    seps.push(63);
+    seps.push(92);
+    let k: i64 = 0;
+    while k < len(seps) {
+        let i: i64 = tw_index_of(rest, seps[k]);
+        if i >= 0 && i < stop { stop = i; };
+        k = k + 1;
+    }
+    let authority: Str = tw_sub(rest, 0, stop);
+    let tail: Str = tw_sub(rest, stop, tw_len(rest) - stop);
+    let q: i64 = tw_index_of(tail, 63);
+    if q >= 0 {
+        return TwParsedUrl {
+            found: true,
+            scheme: tw_lower_ascii(sp.left),
+            authority: authority,
+            path: tw_sub(tail, 0, q),
+            has_query: true,
+            query: tw_sub(tail, q + 1, tw_len(tail) - q - 1),
+        };
+    };
+    return TwParsedUrl {
+        found: true,
+        scheme: tw_lower_ascii(sp.left),
+        authority: authority,
+        path: tail,
+        has_query: false,
+        query: str_empty(),
+    };
+}
+
+fn tw_normalize_authority(scheme: Str, authority: Str) -> Str {
+    let at: i64 = tw_rindex_of(authority, 64);
+    let userinfo: Str = str_empty();
+    let hostport: Str = authority;
+    if at >= 0 {
+        userinfo = tw_sub(authority, 0, at + 1);
+        hostport = tw_sub(authority, at + 1, tw_len(authority) - at - 1);
+    };
+    if tw_starts_with(hostport, tw_s("[")) {
+        let close: i64 = tw_index_of(hostport, 93);
+        if close >= 0 {
+            hostport = str_cat(tw_lower_ascii(tw_sub(hostport, 0, close + 1)), tw_sub(hostport, close + 1, tw_len(hostport) - close - 1));
+        } else {
+            hostport = tw_lower_ascii(hostport);
+        };
+    } else {
+        let colon: i64 = tw_rindex_of(hostport, 58);
+        if colon >= 0 {
+            hostport = str_cat(tw_lower_ascii(tw_sub(hostport, 0, colon)), tw_sub(hostport, colon, tw_len(hostport) - colon));
+        } else {
+            hostport = tw_lower_ascii(hostport);
+        };
+    };
+    let default_port: Str = str_empty();
+    let has_default: bool = false;
+    if tw_eq(scheme, tw_s("http")) { default_port = tw_s(":80"); has_default = true; }
+    else if tw_eq(scheme, tw_s("https")) { default_port = tw_s(":443"); has_default = true; };
+    if has_default && tw_ends_with(hostport, default_port) {
+        hostport = tw_sub(hostport, 0, tw_len(hostport) - tw_len(default_port));
+    };
+    return str_cat(userinfo, hostport);
+}
+
+fn tw_render_url(scheme: Str, authority: Str, path: Str, has_query: bool, query: Str) -> Str {
+    let mapped: Str = tw_map_backslash_slash(path);
+    let rendered_path: Str = mapped;
+    if tw_len(mapped) == 0 {
+        rendered_path = tw_s("/");
+    } else {
+        rendered_path = tw_remove_dot_segments(mapped);
+    };
+    let out: Str = tw_cat4(scheme, tw_s("://"), tw_normalize_authority(scheme, authority), tw_wf_encode_url(rendered_path));
+    if has_query {
+        out = str_cat(out, str_cat(tw_s("?"), tw_wf_encode_url(query)));
+    };
+    return out;
+}
+
+fn tw_location_scheme(location: Str) -> Option<Str> {
+    let length: i64 = tw_len(location);
+    let index: i64 = 0;
+    while index < length {
+        let b: i64 = tw_byte(location, index);
+        if b == 58 && index > 0 {
+            return Some(tw_lower_ascii(tw_sub(location, 0, index)));
+        };
+        let alpha: bool = (b >= 97 && b <= 122) || (b >= 65 && b <= 90);
+        let rest_ok: bool = index > 0 && ((b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46);
+        if alpha || rest_ok {
+            index = index + 1;
+            continue;
+        };
+        return None;
+    }
+    return None;
+}
+
+fn tw_wf_resolve_redirect(current: Str, location_in: Str) -> Str {
+    let location: Str = tw_wf_strip_fragment(tw_wf_clean_url_text(location_in));
+    let base: TwParsedUrl = tw_parse_absolute(tw_wf_strip_fragment(tw_wf_clean_url_text(current)));
+    let loc_scheme_opt: Option<Str> = tw_location_scheme(location);
+    let has_loc_scheme: bool = false;
+    let loc_scheme: Str = str_empty();
+    match loc_scheme_opt {
+        Some(s) => { has_loc_scheme = true; loc_scheme = s; },
+        None => {}
+    }
+    if has_loc_scheme && (tw_eq(loc_scheme, tw_s("http")) || tw_eq(loc_scheme, tw_s("https"))) {
+        let rest: Str = tw_sub(location, tw_len(loc_scheme) + 1, tw_len(location) - tw_len(loc_scheme) - 1);
+        let stripped: Str = rest;
+        while tw_len(stripped) > 0 && (tw_byte(stripped, 0) == 47 || tw_byte(stripped, 0) == 92) {
+            stripped = tw_sub(stripped, 1, tw_len(stripped) - 1);
+        }
+        let parsed: TwParsedUrl = tw_parse_absolute(tw_cat3(loc_scheme, tw_s("://"), stripped));
+        if parsed.found {
+            return tw_render_url(parsed.scheme, parsed.authority, parsed.path, parsed.has_query, parsed.query);
+        };
+        return location;
+    };
+    if has_loc_scheme {
+        return location;
+    };
+    if !base.found {
+        return location;
+    };
+    let loc: Str = tw_map_backslash_slash(location);
+    if tw_starts_with(loc, tw_s("//")) {
+        let parsed: TwParsedUrl = tw_parse_absolute(str_cat(str_cat(base.scheme, tw_s(":")), loc));
+        if parsed.found {
+            return tw_render_url(parsed.scheme, parsed.authority, parsed.path, parsed.has_query, parsed.query);
+        };
+        return location;
+    };
+    if tw_len(loc) == 0 {
+        return tw_render_url(base.scheme, base.authority, base.path, base.has_query, base.query);
+    };
+    if tw_starts_with(loc, tw_s("?")) {
+        return tw_render_url(base.scheme, base.authority, base.path, true, tw_sub(loc, 1, tw_len(loc) - 1));
+    };
+    if tw_starts_with(loc, tw_s("/")) {
+        let q: i64 = tw_index_of(loc, 63);
+        if q >= 0 {
+            return tw_render_url(base.scheme, base.authority, tw_sub(loc, 0, q), true, tw_sub(loc, q + 1, tw_len(loc) - q - 1));
+        };
+        return tw_render_url(base.scheme, base.authority, loc, false, str_empty());
+    };
+    let q: i64 = tw_index_of(loc, 63);
+    let rel_path: Str = loc;
+    let has_query: bool = false;
+    let query: Str = str_empty();
+    if q >= 0 {
+        rel_path = tw_sub(loc, 0, q);
+        has_query = true;
+        query = tw_sub(loc, q + 1, tw_len(loc) - q - 1);
+    };
+    let slash: i64 = tw_rindex_of(base.path, 47);
+    let directory: Str = tw_s("/");
+    if slash >= 0 {
+        directory = tw_sub(base.path, 0, slash + 1);
+    };
+    return tw_render_url(base.scheme, base.authority, str_cat(directory, rel_path), has_query, query);
+}
+
+fn tw_normalize_fix(cleaned: Str, lower: Str, scheme: Str) -> Option<Str> {
+    let prefix: Str = str_cat(scheme, tw_s(":"));
+    if !tw_starts_with(lower, prefix) { return None; };
+    let rest: Str = tw_sub(cleaned, tw_len(prefix), tw_len(cleaned) - tw_len(prefix));
+    let mapped: Str = tw_map_backslash_slash(rest);
+    let stripped: Str = mapped;
+    while tw_starts_with(stripped, tw_s("/")) {
+        stripped = tw_sub(stripped, 1, tw_len(stripped) - 1);
+    }
+    return Some(tw_cat3(scheme, tw_s("://"), stripped));
+}
+
+fn tw_wf_normalize_url(raw_in: Str) -> Str {
+    let raw: Str = tw_wf_strip_fragment(raw_in);
+    let buf: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < tw_len(raw) {
+        let b: i64 = tw_byte(raw, i);
+        if b != 9 && b != 10 && b != 13 {
+            buf.push(b as u8);
+        };
+        i = i + 1;
+    }
+    let text: Str = str_from_vec(buf);
+    let start: i64 = 0;
+    while start < tw_len(text) && tw_byte(text, start) <= 32 { start = start + 1; };
+    let stop: i64 = tw_len(text);
+    while stop > start && tw_byte(text, stop - 1) <= 32 { stop = stop - 1; };
+    let cleaned: Str = tw_sub(text, start, stop - start);
+    let lower: Str = tw_lower_ascii(cleaned);
+    let url: Str = cleaned;
+    let fixed_https: Option<Str> = tw_normalize_fix(cleaned, lower, tw_s("https"));
+    match fixed_https {
+        Some(u) => { url = u; },
+        None => {
+            let fixed_http: Option<Str> = tw_normalize_fix(cleaned, lower, tw_s("http"));
+            match fixed_http {
+                Some(u) => { url = u; },
+                None => {}
+            }
+        }
+    }
+    let scheme: Option<Str> = tw_wf_scheme_of(url);
+    let special: bool = false;
+    match scheme {
+        Some(s) => {
+            if tw_eq(s, tw_s("http")) || tw_eq(s, tw_s("https")) { special = true; };
+        },
+        None => {}
+    }
+    if special {
+        return tw_wf_resolve_redirect(url, str_empty());
+    };
+    return url;
+}
+
+// ---------- HTML conversion ----------
+
+fn tw_is_omitted_tag(tag: Str) -> bool {
+    if tw_eq(tag, tw_s("script")) { return true; };
+    if tw_eq(tag, tw_s("style")) { return true; };
+    if tw_eq(tag, tw_s("noscript")) { return true; };
+    if tw_eq(tag, tw_s("iframe")) { return true; };
+    if tw_eq(tag, tw_s("object")) { return true; };
+    if tw_eq(tag, tw_s("embed")) { return true; };
+    return false;
+}
+
+fn tw_wf_extract_text_from_html(html: Str) -> Str {
+    let events: Vec<TwHtmlEvent> = tw_html_events(html);
+    let out: Str = str_empty();
+    let skip: i64 = 0;
+    let i: i64 = 0;
+    while i < len(events) {
+        let ev: TwHtmlEvent = events[i];
+        if ev.kind == 0 {
+            if skip > 0 || tw_is_omitted_tag(ev.name) {
+                if !ev.self_closing { skip = skip + 1; };
+            };
+        } else if ev.kind == 1 {
+            if skip > 0 { skip = skip - 1; };
+        } else {
+            if skip == 0 { out = str_cat(out, ev.text); };
+        };
+        i = i + 1;
+    }
+    return tw_trim(out);
+}
+
+fn tw_is_markdown_omitted(tag: Str) -> bool {
+    if tw_is_omitted_tag(tag) { return true; };
+    if tw_eq(tag, tw_s("meta")) { return true; };
+    if tw_eq(tag, tw_s("link")) { return true; };
+    if tw_eq(tag, tw_s("template")) { return true; };
+    return false;
+}
+
+fn tw_is_markdown_block(tag: Str) -> bool {
+    if tw_eq(tag, tw_s("address")) { return true; };
+    if tw_eq(tag, tw_s("article")) { return true; };
+    if tw_eq(tag, tw_s("aside")) { return true; };
+    if tw_eq(tag, tw_s("details")) { return true; };
+    if tw_eq(tag, tw_s("dialog")) { return true; };
+    if tw_eq(tag, tw_s("div")) { return true; };
+    if tw_eq(tag, tw_s("dl")) { return true; };
+    if tw_eq(tag, tw_s("fieldset")) { return true; };
+    if tw_eq(tag, tw_s("figcaption")) { return true; };
+    if tw_eq(tag, tw_s("figure")) { return true; };
+    if tw_eq(tag, tw_s("footer")) { return true; };
+    if tw_eq(tag, tw_s("form")) { return true; };
+    if tw_eq(tag, tw_s("header")) { return true; };
+    if tw_eq(tag, tw_s("main")) { return true; };
+    if tw_eq(tag, tw_s("nav")) { return true; };
+    if tw_eq(tag, tw_s("p")) { return true; };
+    if tw_eq(tag, tw_s("section")) { return true; };
+    if tw_eq(tag, tw_s("summary")) { return true; };
+    return false;
+}
+
+fn tw_wf_content_bytes() -> i64 { return tw_wf_max_response_bytes() - 64 * 1024; }
+
+fn tw_js_space3(s: Str, i: i64, b0: i64, b1: i64, b2: i64) -> bool {
+    if i + 2 >= tw_len(s) { return false; };
+    return tw_byte(s, i) == b0 && tw_byte(s, i + 1) == b1 && tw_byte(s, i + 2) == b2;
+}
+
+fn tw_is_js_space_at(s: Str, i: i64) -> i64 {
+    let b: i64 = tw_byte(s, i);
+    if b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13 { return 1; };
+    if i + 1 < tw_len(s) && tw_byte(s, i) == 194 && tw_byte(s, i + 1) == 160 { return 2; };
+    if tw_js_space3(s, i, 225, 154, 128) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 128) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 129) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 130) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 131) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 132) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 133) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 134) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 135) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 136) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 137) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 138) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 168) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 169) { return 3; };
+    if tw_js_space3(s, i, 226, 128, 175) { return 3; };
+    if tw_js_space3(s, i, 226, 129, 159) { return 3; };
+    if tw_js_space3(s, i, 227, 128, 128) { return 3; };
+    if tw_js_space3(s, i, 239, 187, 191) { return 3; };
+    return 0;
+}
+
+fn tw_trim_js(s: Str) -> Str {
+    let len: i64 = tw_len(s);
+    let start: i64 = 0;
+    while start < len {
+        let width: i64 = tw_is_js_space_at(s, start);
+        if width == 0 { break; };
+        start = start + width;
+    }
+    let stop: i64 = len;
+    while stop > start {
+        let j: i64 = stop;
+        while j > start {
+            let c: i64 = tw_byte(s, j - 1);
+            if c < 128 || c >= 192 { break; };
+            j = j - 1;
+        }
+        let cp_start: i64 = j - 1;
+        if cp_start < start { cp_start = start; };
+        if tw_is_js_space_at(s, cp_start) > 0 {
+            stop = cp_start;
+        } else {
+            break;
+        };
+    }
+    if stop <= start { return str_empty(); };
+    return tw_sub(s, start, stop - start);
+}
+
+fn tw_replace_ws_runs(s: Str, replacement: Str) -> Str {
+    let has_ws: bool = false;
+    let scan: i64 = 0;
+    while scan < tw_len(s) {
+        let b: i64 = tw_byte(s, scan);
+        if b == 9 || b == 13 || b == 10 || b == 32 { has_ws = true; };
+        scan = scan + 1;
+    }
+    if !has_ws { return s; };
+    let parts: Vec<Str> = Vec::new();
+    let in_run: bool = false;
+    let i: i64 = 0;
+    while i < tw_len(s) {
+        let b: i64 = tw_byte(s, i);
+        if b == 9 || b == 13 || b == 10 || b == 32 {
+            if !in_run { parts.push(replacement); };
+            in_run = true;
+            i = i + 1;
+        } else {
+            let j: i64 = i;
+            while j < tw_len(s) {
+                let bj: i64 = tw_byte(s, j);
+                if bj == 9 || bj == 13 || bj == 10 || bj == 32 { break; };
+                j = j + 1;
+            }
+            parts.push(tw_sub(s, i, j - i));
+            in_run = false;
+            i = j;
+        };
+    }
+    return tw_join(&parts, str_empty());
+}
+
+fn tw_escape_with(s: Str, chars: &Vec<i64>) -> Str {
+    let has_hit: bool = false;
+    let scan: i64 = 0;
+    while scan < tw_len(s) && !has_hit {
+        let b: i64 = tw_byte(s, scan);
+        let k: i64 = 0;
+        while k < len(chars) {
+            if chars[k] == b { has_hit = true; };
+            k = k + 1;
+        }
+        scan = scan + 1;
+    }
+    if !has_hit { return s; };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < tw_len(s) {
+        let b: i64 = tw_byte(s, i);
+        let hit: bool = false;
+        let k: i64 = 0;
+        while k < len(chars) {
+            if chars[k] == b { hit = true; };
+            k = k + 1;
+        }
+        if hit {
+            parts.push(tw_s("\\"));
+            parts.push(tw_sub(s, i, 1));
+            i = i + 1;
+        } else {
+            let j: i64 = i;
+            while j < tw_len(s) {
+                let bj: i64 = tw_byte(s, j);
+                let hitj: bool = false;
+                let k2: i64 = 0;
+                while k2 < len(chars) {
+                    if chars[k2] == bj { hitj = true; };
+                    k2 = k2 + 1;
+                }
+                if hitj { break; };
+                j = j + 1;
+            }
+            parts.push(tw_sub(s, i, j - i));
+            i = j;
+        };
+    }
+    return tw_join(&parts, str_empty());
+}
+
+fn tw_escape_chars2(a: i64, b: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn tw_escape_chars3(a: i64, b: i64, c: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn tw_escape_text_chars() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(92);
+    v.push(96);
+    v.push(42);
+    v.push(95);
+    v.push(91);
+    v.push(93);
+    v.push(60);
+    v.push(62);
+    v.push(124);
+    v.push(126);
+    return v;
+}
+
+fn tw_parse_int_js(value: Str) -> Option<i64> {
+    let len: i64 = tw_len(value);
+    let i: i64 = 0;
+    while i < len && (tw_byte(value, i) == 32 || tw_byte(value, i) == 9 || tw_byte(value, i) == 10 || tw_byte(value, i) == 13) {
+        i = i + 1;
+    }
+    let sign: i64 = 1;
+    if i < len && tw_byte(value, i) == 45 {
+        sign = 0 - 1;
+        i = i + 1;
+    } else if i < len && tw_byte(value, i) == 43 {
+        i = i + 1;
+    };
+    let start: i64 = i;
+    let acc: i64 = 0;
+    while i < len && tw_byte(value, i) >= 48 && tw_byte(value, i) <= 57 {
+        acc = acc * 10 + (tw_byte(value, i) - 48);
+        i = i + 1;
+    }
+    if i == start { return None; };
+    return Some(sign * acc);
+}
+
+fn tw_inline_marker(name: Str) -> Option<Str> {
+    if tw_eq(name, tw_s("strong")) || tw_eq(name, tw_s("b")) { return Some(tw_s("**")); };
+    if tw_eq(name, tw_s("em")) || tw_eq(name, tw_s("i")) { return Some(tw_s("*")); };
+    if tw_eq(name, tw_s("s")) || tw_eq(name, tw_s("strike")) || tw_eq(name, tw_s("del")) { return Some(tw_s("~~")); };
+    return None;
+}
+
+fn tw_language_capture(value: Str, i: i64) -> Option<Str> {
+    let j: i64 = i;
+    while j < tw_len(value) {
+        let b: i64 = tw_byte(value, j);
+        if b == 32 || b == 9 || b == 10 || b == 12 || b == 13 { break; };
+        j = j + 1;
+    }
+    if j == i { return None; };
+    return Some(tw_sub(value, i, j - i));
+}
+
+fn tw_language_of_class(value: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < tw_len(value) {
+        let rest9: Str = tw_sub(value, i, tw_min_i64(9, tw_len(value) - i));
+        if tw_starts_with(rest9, tw_s("language-")) {
+            return tw_language_capture(value, i + 9);
+        };
+        let rest5: Str = tw_sub(value, i, tw_min_i64(5, tw_len(value) - i));
+        if tw_starts_with(rest5, tw_s("lang-")) {
+            return tw_language_capture(value, i + 5);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tw_normalize_cell(value_in: Str) -> Str {
+    let value: Str = tw_trim_js(tw_replace_ws_runs(value_in, tw_s(" ")));
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < tw_len(value) {
+        let b: i64 = tw_byte(value, i);
+        if b == 124 && (i == 0 || tw_byte(value, i - 1) != 92) {
+            out = str_cat(out, tw_s("\\"));
+        };
+        out = str_cat(out, tw_sub(value, i, 1));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- markdown converter state ----------
+
+struct TwMdLink {
+    href: Str,
+    has_title: bool,
+    title: Str,
+}
+
+struct TwMdMarker {
+    index: i64,
+    block: i64,
+    leading_space: bool,
+    previous: i64,
+}
+
+struct TwMdCode {
+    is_inline: bool,
+    text: Str,
+    has_language: bool,
+    language: Str,
+}
+
+struct TwMdList {
+    ordered: bool,
+    next: i64,
+    previous: i64,
+}
+
+struct TwMdItem {
+    indent: Str,
+    previous: i64,
+}
+
+struct TwMdRow {
+    cells: Vec<Str>,
+}
+
+struct TwMdTable {
+    start: i64,
+    rows: Vec<TwMdRow>,
+    has_row: bool,
+    row: Vec<Str>,
+    has_caption: bool,
+    caption: Str,
+    fallback: bool,
+    previous: i64,
+}
+
+struct TwMdDetails {
+    open_: bool,
+    summary: bool,
+    previous: i64,
+}
+
+struct TwMdFrame {
+    suppressed: bool,
+    link: i64,
+    suspended_link: i64,
+    marker: i64,
+    code: i64,
+    link_code: i64,
+    resumed_code: i64,
+    list: i64,
+    item: i64,
+    table: i64,
+    cell_start: i64,
+    caption_start: i64,
+    details: i64,
+}
+
+fn tw_md_new_frame(suppressed: bool) -> TwMdFrame {
+    return TwMdFrame {
+        suppressed: suppressed,
+        link: 0 - 1,
+        suspended_link: 0 - 1,
+        marker: 0 - 1,
+        code: 0 - 1,
+        link_code: 0 - 1,
+        resumed_code: 0 - 1,
+        list: 0 - 1,
+        item: 0 - 1,
+        table: 0 - 1,
+        cell_start: 0 - 1,
+        caption_start: 0 - 1,
+        details: 0 - 1,
+    };
+}
+
+struct TwMdState {
+    chunks_text: Vec<Str>,
+    chunks_raw: Vec<bool>,
+    stack: Vec<TwMdFrame>,
+    pending_space: bool,
+    pending_indent: Str,
+    last: Str,
+    quote_depth: i64,
+    needs_quote_prefix: bool,
+    block_count: i64,
+    depth: i64,
+    stopped: bool,
+    output_bytes: i64,
+    active_code: i64,
+    active_link: i64,
+    link_open: bool,
+    active_marker: i64,
+    active_list: i64,
+    active_item: i64,
+    active_table: i64,
+    active_cell: bool,
+    table_depth: i64,
+    fallback_suppressed_depth: i64,
+    fallback_omitted_depth: i64,
+    active_details: i64,
+    links: Vec<TwMdLink>,
+    codes: Vec<TwMdCode>,
+    markers: Vec<TwMdMarker>,
+    lists: Vec<TwMdList>,
+    items: Vec<TwMdItem>,
+    tables: Vec<TwMdTable>,
+    details: Vec<TwMdDetails>,
+}
+
+fn tw_md_new_state() -> TwMdState {
+    return TwMdState {
+        chunks_text: Vec::new(),
+        chunks_raw: Vec::new(),
+        stack: Vec::new(),
+        pending_space: false,
+        pending_indent: str_empty(),
+        last: str_empty(),
+        quote_depth: 0,
+        needs_quote_prefix: false,
+        block_count: 0,
+        depth: 0,
+        stopped: false,
+        output_bytes: 0,
+        active_code: 0 - 1,
+        active_link: 0 - 1,
+        link_open: false,
+        active_marker: 0 - 1,
+        active_list: 0 - 1,
+        active_item: 0 - 1,
+        active_table: 0 - 1,
+        active_cell: false,
+        table_depth: 0,
+        fallback_suppressed_depth: 0,
+        fallback_omitted_depth: 0,
+        active_details: 0 - 1,
+        links: Vec::new(),
+        codes: Vec::new(),
+        markers: Vec::new(),
+        lists: Vec::new(),
+        items: Vec::new(),
+        tables: Vec::new(),
+        details: Vec::new(),
+    };
+}
+
+fn tw_md_chunk_count(st: &TwMdState) -> i64 {
+    return len(st.chunks_text);
+}
+
+fn tw_md_append(st: &TwMdState, value: Str, content: bool) {
+    let limit: i64 = tw_wf_max_response_bytes();
+    if content { limit = tw_wf_content_bytes(); };
+    if tw_len(value) > 0 && st.output_bytes < limit {
+        let bytes: i64 = tw_len(value);
+        let remaining: i64 = limit - st.output_bytes;
+        let next: Str = value;
+        if bytes > remaining {
+            next = tw_slice_bytes(value, remaining);
+        };
+        if tw_len(next) > 0 {
+            st.chunks_text.push(next);
+            st.chunks_raw.push(false);
+            st.output_bytes = st.output_bytes + tw_len(next);
+            st.last = tw_sub(next, tw_len(next) - 1, 1);
+        };
+    };
+}
+
+fn tw_md_append_raw(st: &TwMdState, value: Str) {
+    let before: i64 = tw_md_chunk_count(st);
+    tw_md_append(st, value, false);
+    if tw_md_chunk_count(st) > before {
+        st.chunks_raw[tw_md_chunk_count(st) - 1] = true;
+    };
+}
+
+fn tw_md_take(st: &TwMdState, start: i64) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = start;
+    while i < tw_md_chunk_count(st) {
+        parts.push(st.chunks_text[i]);
+        i = i + 1;
+    }
+    let value: Str = tw_join(&parts, str_empty());
+    while tw_md_chunk_count(st) > start {
+        st.chunks_text.pop().unwrap();
+        st.chunks_raw.pop().unwrap();
+    }
+    st.output_bytes = st.output_bytes - tw_len(value);
+    return value;
+}
+
+fn tw_md_quote_prefix(st: &TwMdState) -> Str {
+    let out: Str = str_empty();
+    let n: i64 = tw_min_i64(8, st.quote_depth);
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, tw_s("> "));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tw_md_prefix_quote(st: &TwMdState) {
+    if st.needs_quote_prefix && st.quote_depth > 0 && !st.active_cell {
+        tw_md_append(st, tw_md_quote_prefix(st), false);
+        st.needs_quote_prefix = false;
+    };
+}
+
+fn tw_md_flush_space(st: &TwMdState) {
+    if st.pending_space {
+        let handled: bool = false;
+        if st.active_marker >= 0 {
+            let marker: TwMdMarker = st.markers[st.active_marker];
+            if tw_md_chunk_count(st) == marker.index + 1 && !tw_eq(st.last, tw_s(" ")) && !tw_eq(st.last, tw_s("\n")) && marker.index >= 0 {
+                if !st.chunks_raw[marker.index] {
+                    st.chunks_text[marker.index] = str_cat(tw_s(" "), st.chunks_text[marker.index]);
+                };
+                st.output_bytes = st.output_bytes + 1;
+                st.markers[st.active_marker].leading_space = true;
+                handled = true;
+            };
+        };
+        if !handled && tw_len(st.last) > 0 && !tw_eq(st.last, tw_s("\n")) && !tw_eq(st.last, tw_s(" ")) {
+            tw_md_append(st, tw_s(" "), false);
+        };
+        st.pending_space = false;
+    };
+}
+
+fn tw_md_destination(value: Str) -> Str {
+    let chars: Vec<i64> = tw_escape_chars3(92, 40, 41);
+    return tw_replace_ws_runs(tw_escape_with(value, &chars), tw_s("%20"));
+}
+
+fn tw_md_title_text(has_title: bool, title: Str) -> Str {
+    if !has_title { return str_empty(); };
+    let normalized: Str = tw_trim_js(tw_replace_ws_runs(title, tw_s(" ")));
+    if tw_len(normalized) == 0 && tw_len(title) == 0 {
+        return str_empty();
+    };
+    let chars: Vec<i64> = tw_escape_chars2(92, 34);
+    return tw_cat4(tw_s(" \""), tw_escape_with(normalized, &chars), tw_s("\""), str_empty());
+}
+
+fn tw_md_close_link(st: &TwMdState, link_idx: i64) {
+    let link: TwMdLink = st.links[link_idx];
+    tw_md_append(st, tw_cat4(tw_s("]("), tw_md_destination(link.href), tw_md_title_text(link.has_title, link.title), tw_s(")")), false);
+}
+
+fn tw_md_block(st: &TwMdState) {
+    if st.active_link >= 0 && st.link_open {
+        tw_md_close_link(st, st.active_link);
+        st.link_open = false;
+    };
+    st.pending_space = false;
+    tw_md_append(st, tw_s("\n\n"), false);
+    st.block_count = st.block_count + 1;
+    st.needs_quote_prefix = st.quote_depth > 0;
+    if st.active_item >= 0 {
+        st.pending_indent = st.items[st.active_item].indent;
+    } else {
+        st.pending_indent = str_empty();
+    };
+}
+
+fn tw_md_suspend_link(st: &TwMdState, frame_idx: i64) {
+    if st.active_link >= 0 {
+        st.stack[frame_idx].suspended_link = st.active_link;
+        tw_md_block(st);
+        st.active_link = 0 - 1;
+        st.link_open = false;
+    };
+}
+
+fn tw_md_inline(st: &TwMdState, value: Str, open_: bool, content: bool) {
+    if open_ { tw_md_flush_space(st); };
+    tw_md_prefix_quote(st);
+    if tw_len(st.pending_indent) > 0 {
+        tw_md_append(st, st.pending_indent, false);
+        st.pending_indent = str_empty();
+    };
+    if st.active_link >= 0 && !st.link_open {
+        tw_md_append(st, tw_s("["), false);
+        st.link_open = true;
+    };
+    tw_md_append(st, value, content);
+}
+
+fn tw_md_text(st: &TwMdState, value: Str) {
+    if st.active_code >= 0 {
+        st.codes[st.active_code].text = str_cat(st.codes[st.active_code].text, value);
+        return;
+    };
+    let len: i64 = tw_len(value);
+    let i: i64 = 0;
+    while i < len {
+        let b: i64 = tw_byte(value, i);
+        if b == 9 || b == 10 || b == 12 || b == 13 || b == 32 {
+            st.pending_space = true;
+            i = i + 1;
+        } else {
+            let j: i64 = i;
+            while j < len {
+                let bj: i64 = tw_byte(value, j);
+                if bj == 9 || bj == 10 || bj == 12 || bj == 13 || bj == 32 { break; };
+                j = j + 1;
+            }
+            let part: Str = tw_sub(value, i, j - i);
+            let chars: Vec<i64> = tw_escape_text_chars();
+            let escaped: Str = tw_escape_with(part, &chars);
+            if tw_len(part) > 0 {
+                let b0: i64 = tw_byte(part, 0);
+                if b0 == 35 || b0 == 43 || b0 == 45 {
+                    escaped = str_cat(tw_s("\\"), escaped);
+                };
+            };
+            let k: i64 = 0;
+            while k < tw_len(part) && tw_byte(part, k) >= 48 && tw_byte(part, k) <= 57 {
+                k = k + 1;
+            }
+            if k > 0 && k < tw_len(part) && tw_byte(part, k) == 46 {
+                escaped = tw_cat4(tw_sub(escaped, 0, k), tw_s("\\."), tw_sub(escaped, k + 1, tw_len(escaped) - k - 1), str_empty());
+            };
+            tw_md_inline(st, escaped, true, true);
+            i = j;
+        };
+    }
+}
+
+fn tw_md_finish_code_inline(st: &TwMdState, code_text: Str, backticks: i64) {
+    let fence: Str = tw_make_str(tw_max_i64(1, backticks + 1), 96);
+    tw_md_flush_space(st);
+    tw_md_prefix_quote(st);
+    let available: i64 = tw_max_i64(0, tw_wf_content_bytes() - st.output_bytes - tw_len(fence) * 2);
+    let payload: Str = tw_slice_bytes(code_text, available);
+    while tw_len(payload) > 0 {
+        let all_spaces: bool = true;
+        let i: i64 = 0;
+        while i < tw_len(payload) {
+            if tw_byte(payload, i) != 32 { all_spaces = false; };
+            i = i + 1;
+        }
+        let padding: Str = str_empty();
+        if !all_spaces {
+            let first: i64 = tw_byte(payload, 0);
+            let last_b: i64 = tw_byte(payload, tw_len(payload) - 1);
+            if first == 32 || first == 96 || last_b == 32 || last_b == 96 {
+                padding = tw_s(" ");
+            };
+        };
+        let bytes: i64 = tw_len(payload);
+        if bytes + tw_len(padding) * 2 <= available {
+            tw_md_append_raw(st, tw_cat5(fence, padding, payload, padding, fence));
+            break;
+        };
+        payload = tw_slice_bytes(payload, bytes - 1);
+    }
+}
+
+fn tw_md_finish_code_block(st: &TwMdState, code_idx: i64, code_text: Str, backticks: i64, tildes: i64) {
+    let marker: i64 = 126;
+    let run: i64 = tildes;
+    if backticks <= tildes {
+        marker = 96;
+        run = backticks;
+    };
+    let fence: Str = tw_make_str(tw_max_i64(3, run + 1), marker);
+    tw_md_block(st);
+    let language: Str = str_empty();
+    if st.codes[code_idx].has_language {
+        language = st.codes[code_idx].language;
+    };
+    let prefix: Str = tw_cat3(fence, language, tw_s("\n"));
+    let quote: Str = str_empty();
+    if st.quote_depth > 0 {
+        quote = tw_md_quote_prefix(st);
+    };
+    let payload: Str = code_text;
+    while true {
+        let candidate: Str = str_cat(prefix, payload);
+        if !tw_ends_with(payload, tw_s("\n")) {
+            candidate = str_cat(candidate, tw_s("\n"));
+        };
+        candidate = str_cat(candidate, fence);
+        let value: Str = candidate;
+        if tw_len(quote) > 0 {
+            let lines: Vec<Str> = tw_split_char(candidate, 10);
+            let mapped: Vec<Str> = Vec::new();
+            let li: i64 = 0;
+            while li < len(lines) {
+                mapped.push(str_cat(quote, lines[li]));
+                li = li + 1;
+            }
+            value = tw_join(&mapped, tw_s("\n"));
+        };
+        let value_bytes: i64 = tw_len(value);
+        if st.output_bytes + value_bytes <= tw_wf_content_bytes() {
+            tw_md_append_raw(st, value);
+            tw_md_block(st);
+            break;
+        };
+        if tw_len(payload) == 0 {
+            break;
+        };
+        let excess: i64 = value_bytes - tw_max_i64(0, tw_wf_content_bytes() - st.output_bytes);
+        payload = tw_slice_bytes(payload, tw_max_i64(0, tw_len(payload) - excess));
+    }
+}
+
+fn tw_md_finish_code(st: &TwMdState, code_idx: i64) {
+    let code_text: Str = st.codes[code_idx].text;
+    if st.codes[code_idx].is_inline && tw_len(code_text) == 0 {
+        return;
+    };
+    let backticks: i64 = 0;
+    let tildes: i64 = 0;
+    let current_backticks: i64 = 0;
+    let current_tildes: i64 = 0;
+    let i: i64 = 0;
+    while i < tw_len(code_text) {
+        let b: i64 = tw_byte(code_text, i);
+        if b == 96 { current_backticks = current_backticks + 1; } else { current_backticks = 0; };
+        if b == 126 { current_tildes = current_tildes + 1; } else { current_tildes = 0; };
+        if current_backticks > backticks { backticks = current_backticks; };
+        if current_tildes > tildes { tildes = current_tildes; };
+        i = i + 1;
+    }
+    if st.codes[code_idx].is_inline {
+        tw_md_finish_code_inline(st, code_text, backticks);
+        return;
+    };
+    if st.active_cell {
+        tw_md_text(st, code_text);
+        return;
+    };
+    tw_md_finish_code_block(st, code_idx, code_text, backticks, tildes);
+}
+
+fn tw_md_find_frame_link_code(st: &TwMdState, link_idx: i64, code_idx: i64) -> i64 {
+    let i: i64 = len(st.stack) - 1;
+    while i >= 0 {
+        if st.stack[i].link == link_idx && st.stack[i].link_code == code_idx {
+            return i;
+        };
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+fn tw_md_find_frame_link(st: &TwMdState, link_idx: i64) -> i64 {
+    let i: i64 = len(st.stack) - 1;
+    while i >= 0 {
+        if st.stack[i].link == link_idx {
+            return i;
+        };
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+fn tw_md_attr_str(attrs: &Vec<TwPair>, name: Str) -> Str {
+    let v: Option<Str> = tw_attr(name, attrs);
+    return match v {
+        Some(s) => { s },
+        None => { str_empty() }
+    };
+}
+
+fn tw_md_make_link(st: &TwMdState, attrs: &Vec<TwPair>) -> i64 {
+    let href: Str = tw_md_attr_str(attrs, tw_s("href"));
+    let title_opt: Option<Str> = tw_attr(tw_s("title"), attrs);
+    let has_title: bool = false;
+    let title: Str = str_empty();
+    match title_opt {
+        Some(t) => { has_title = true; title = t; },
+        None => {}
+    }
+    st.links.push(TwMdLink { href: href, has_title: has_title, title: title });
+    return len(st.links) - 1;
+}
+
+fn tw_md_make_code(st: &TwMdState, is_inline: bool) -> i64 {
+    st.codes.push(TwMdCode { is_inline: is_inline, text: str_empty(), has_language: false, language: str_empty() });
+    return len(st.codes) - 1;
+}
+
+fn tw_md_open_anchor(st: &TwMdState, frame_idx: i64, attrs: &Vec<TwPair>) {
+    if st.active_link >= 0 && st.active_code >= 0 && st.codes[st.active_code].is_inline {
+        let parent: i64 = tw_md_find_frame_link_code(st, st.active_link, st.active_code);
+        if parent >= 0 {
+            let link_idx: i64 = st.active_link;
+            let code_idx: i64 = st.active_code;
+            tw_md_finish_code(st, code_idx);
+            if st.link_open {
+                tw_md_close_link(st, link_idx);
+            };
+            st.active_code = st.stack[parent].resumed_code;
+            st.stack[parent].link = 0 - 1;
+            st.stack[parent].link_code = 0 - 1;
+            st.active_link = 0 - 1;
+            st.link_open = false;
+        };
+    };
+    if st.active_code >= 0 && st.codes[st.active_code].is_inline {
+        let code_idx: i64 = st.active_code;
+        st.stack[frame_idx].resumed_code = code_idx;
+        if tw_len(st.codes[code_idx].text) > 0 {
+            tw_md_finish_code(st, code_idx);
+        };
+        st.codes[code_idx].text = str_empty();
+        st.active_code = 0 - 1;
+        let link_idx: i64 = tw_md_make_link(st, attrs);
+        st.stack[frame_idx].link = link_idx;
+        st.active_link = link_idx;
+        st.link_open = true;
+        tw_md_inline(st, tw_s("["), true, false);
+        let link_code: i64 = tw_md_make_code(st, true);
+        st.stack[frame_idx].link_code = link_code;
+        st.active_code = link_code;
+        return;
+    };
+    if st.active_link >= 0 {
+        let link_idx: i64 = st.active_link;
+        if st.link_open {
+            tw_md_close_link(st, link_idx);
+        };
+        let parent: i64 = tw_md_find_frame_link(st, link_idx);
+        if parent >= 0 {
+            st.stack[parent].link = 0 - 1;
+        };
+        st.active_link = 0 - 1;
+        st.link_open = false;
+    };
+    let link_idx: i64 = tw_md_make_link(st, attrs);
+    st.stack[frame_idx].link = link_idx;
+    st.active_link = link_idx;
+    st.link_open = true;
+    tw_md_inline(st, tw_s("["), true, false);
+}
+
+fn tw_md_open_img(st: &TwMdState, attrs: &Vec<TwPair>) {
+    let chars: Vec<i64> = tw_escape_chars2(92, 93);
+    let alt: Str = tw_escape_with(tw_md_attr_str(attrs, tw_s("alt")), &chars);
+    let src: Str = tw_md_attr_str(attrs, tw_s("src"));
+    let title_opt: Option<Str> = tw_attr(tw_s("title"), attrs);
+    let has_title: bool = false;
+    let title: Str = str_empty();
+    match title_opt {
+        Some(t) => { has_title = true; title = t; },
+        None => {}
+    }
+    let close: Str = tw_cat4(tw_s("]("), tw_md_destination(src), tw_md_title_text(has_title, title), tw_s(")"));
+    let available: i64 = tw_wf_content_bytes() - st.output_bytes - tw_len(str_cat(tw_s("!["), close));
+    let sliced: Str = tw_slice_bytes(alt, tw_max_i64(0, available));
+    tw_md_inline(st, tw_cat4(tw_s("!["), sliced, close, str_empty()), true, false);
+}
+
+fn tw_md_open_list(st: &TwMdState, frame_idx: i64, name: Str, attrs: &Vec<TwPair>) {
+    tw_md_suspend_link(st, frame_idx);
+    let start: i64 = 1;
+    let start_opt: Option<Str> = tw_attr(tw_s("start"), attrs);
+    match start_opt {
+        Some(v) => {
+            let parsed: Option<i64> = tw_parse_int_js(v);
+            match parsed {
+                Some(p) => { start = p; },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    st.lists.push(TwMdList { ordered: tw_eq(name, tw_s("ol")), next: start, previous: st.active_list });
+    let list_idx: i64 = len(st.lists) - 1;
+    st.stack[frame_idx].list = list_idx;
+    st.active_list = list_idx;
+    tw_md_block(st);
+}
+
+fn tw_md_open_li(st: &TwMdState, frame_idx: i64, attrs: &Vec<TwPair>) {
+    tw_md_block(st);
+    let value_opt: Option<Str> = tw_attr(tw_s("value"), attrs);
+    match value_opt {
+        Some(v) => {
+            if st.active_list >= 0 && st.lists[st.active_list].ordered {
+                let parsed: Option<i64> = tw_parse_int_js(v);
+                match parsed {
+                    Some(p) => { st.lists[st.active_list].next = p; },
+                    None => {}
+                }
+            };
+        },
+        None => {}
+    }
+    let marker: Str = tw_s("-");
+    if st.active_list >= 0 && st.lists[st.active_list].ordered {
+        marker = str_cat(tw_i64_str(st.lists[st.active_list].next), tw_s("."));
+        st.lists[st.active_list].next = st.lists[st.active_list].next + 1;
+    };
+    let parent_indent: Str = str_empty();
+    if st.active_item >= 0 {
+        let ind: Str = st.items[st.active_item].indent;
+        parent_indent = tw_sub(ind, 0, tw_min_i64(24, tw_len(ind)));
+    };
+    let prefix: Str = tw_cat3(parent_indent, marker, tw_s(" "));
+    st.items.push(TwMdItem { indent: tw_make_str(tw_len(prefix), 32), previous: st.active_item });
+    let item_idx: i64 = len(st.items) - 1;
+    st.stack[frame_idx].item = item_idx;
+    st.active_item = item_idx;
+    st.pending_indent = str_empty();
+    tw_md_inline(st, prefix, false, false);
+}
+
+fn tw_md_open_table(st: &TwMdState, frame_idx: i64, attrs: &Vec<TwPair>) {
+    tw_md_suspend_link(st, frame_idx);
+    st.table_depth = st.table_depth + 1;
+    if st.table_depth == 1 {
+        tw_md_block(st);
+        st.tables.push(TwMdTable {
+            start: tw_md_chunk_count(st),
+            rows: Vec::new(),
+            has_row: false,
+            row: Vec::new(),
+            has_caption: false,
+            caption: str_empty(),
+            fallback: false,
+            previous: st.active_table,
+        });
+        let table_idx: i64 = len(st.tables) - 1;
+        st.stack[frame_idx].table = table_idx;
+        st.active_table = table_idx;
+    } else {
+        st.pending_space = true;
+    };
+}
+
+fn tw_md_open_row_cell(st: &TwMdState, frame_idx: i64, name: Str, attrs: &Vec<TwPair>) {
+    if tw_eq(name, tw_s("tr")) {
+        if st.table_depth != 1 {
+            st.pending_space = true;
+        } else if st.active_table >= 0 {
+            st.tables[st.active_table].has_row = true;
+            st.tables[st.active_table].row = Vec::new();
+        };
+        return;
+    };
+    if st.table_depth != 1 {
+        st.pending_space = true;
+        return;
+    };
+    let has_colspan: bool = false;
+    let cs: Option<Str> = tw_attr(tw_s("colspan"), attrs);
+    match cs {
+        Some(v) => { has_colspan = true; },
+        None => {}
+    }
+    let has_rowspan: bool = false;
+    let rs: Option<Str> = tw_attr(tw_s("rowspan"), attrs);
+    match rs {
+        Some(v) => { has_rowspan = true; },
+        None => {}
+    }
+    if has_colspan || has_rowspan {
+        if st.active_table >= 0 {
+            st.tables[st.active_table].fallback = true;
+        };
+    };
+    st.stack[frame_idx].cell_start = tw_md_chunk_count(st);
+    st.active_cell = true;
+}
+
+fn tw_md_open_dispatch(st: &TwMdState, frame_idx: i64, name: Str, attrs: &Vec<TwPair>, details_idx: i64) {
+    if tw_eq(name, tw_s("details")) {
+        let open_opt: Option<Str> = tw_attr(tw_s("open"), attrs);
+        let is_open: bool = false;
+        match open_opt {
+            Some(v) => { is_open = true; },
+            None => {}
+        }
+        st.details.push(TwMdDetails { open_: is_open, summary: false, previous: st.active_details });
+        let d_idx: i64 = len(st.details) - 1;
+        st.stack[frame_idx].details = d_idx;
+        st.active_details = d_idx;
+        tw_md_block(st);
+        return;
+    };
+    if tw_eq(name, tw_s("summary")) {
+        if details_idx >= 0 {
+            st.details[details_idx].summary = true;
+        };
+        tw_md_block(st);
+        return;
+    };
+    if tw_eq(name, tw_s("pre")) {
+        tw_md_suspend_link(st, frame_idx);
+        let code_idx: i64 = tw_md_make_code(st, false);
+        st.stack[frame_idx].code = code_idx;
+        st.active_code = code_idx;
+        return;
+    };
+    if tw_eq(name, tw_s("code")) {
+        if st.active_code >= 0 && st.codes[st.active_code].is_inline {
+            return;
+        };
+        let code_idx: i64 = tw_md_make_code(st, true);
+        st.stack[frame_idx].code = code_idx;
+        st.active_code = code_idx;
+        return;
+    };
+    if tw_len(name) == 2 && tw_byte(name, 0) == 104 && tw_byte(name, 1) >= 49 && tw_byte(name, 1) <= 54 {
+        tw_md_block(st);
+        let hashes: Str = tw_make_str(tw_byte(name, 1) - 48, 35);
+        tw_md_inline(st, str_cat(hashes, tw_s(" ")), false, false);
+        return;
+    };
+    if tw_is_markdown_block(name) {
+        tw_md_suspend_link(st, frame_idx);
+        if !(tw_eq(name, tw_s("p")) && tw_eq(st.last, tw_s(" "))) {
+            tw_md_block(st);
+        };
+        return;
+    };
+    if tw_eq(name, tw_s("br")) {
+        st.pending_space = false;
+        tw_md_inline(st, tw_s("  \n"), false, false);
+        st.needs_quote_prefix = st.quote_depth > 0;
+        return;
+    };
+    if tw_eq(name, tw_s("hr")) {
+        tw_md_block(st);
+        tw_md_inline(st, tw_s("---"), false, false);
+        tw_md_block(st);
+        return;
+    };
+    let marker_opt: Option<Str> = tw_inline_marker(name);
+    let has_marker: bool = false;
+    let marker_text: Str = str_empty();
+    match marker_opt {
+        Some(m) => { has_marker = true; marker_text = m; },
+        None => {}
+    }
+    if has_marker {
+        tw_md_inline(st, marker_text, true, false);
+        st.markers.push(TwMdMarker { index: tw_md_chunk_count(st) - 1, block: st.block_count, leading_space: false, previous: st.active_marker });
+        let marker_idx: i64 = len(st.markers) - 1;
+        st.stack[frame_idx].marker = marker_idx;
+        st.active_marker = marker_idx;
+        return;
+    };
+    if tw_eq(name, tw_s("a")) {
+        tw_md_open_anchor(st, frame_idx, attrs);
+        return;
+    };
+    if tw_eq(name, tw_s("img")) {
+        tw_md_open_img(st, attrs);
+        return;
+    };
+    if tw_eq(name, tw_s("blockquote")) {
+        tw_md_suspend_link(st, frame_idx);
+        tw_md_block(st);
+        st.quote_depth = st.quote_depth + 1;
+        st.needs_quote_prefix = true;
+        return;
+    };
+    if tw_eq(name, tw_s("ul")) || tw_eq(name, tw_s("ol")) {
+        tw_md_open_list(st, frame_idx, name, attrs);
+        return;
+    };
+    if tw_eq(name, tw_s("li")) {
+        tw_md_open_li(st, frame_idx, attrs);
+        return;
+    };
+    if tw_eq(name, tw_s("table")) {
+        tw_md_open_table(st, frame_idx, attrs);
+        return;
+    };
+    if tw_eq(name, tw_s("tr")) || tw_eq(name, tw_s("th")) || tw_eq(name, tw_s("td")) {
+        tw_md_open_row_cell(st, frame_idx, name, attrs);
+        return;
+    };
+    if tw_eq(name, tw_s("caption")) {
+        st.stack[frame_idx].caption_start = tw_md_chunk_count(st);
+        return;
+    };
+    if tw_eq(name, tw_s("dt")) {
+        tw_md_block(st);
+        tw_md_inline(st, tw_s("**"), false, false);
+        return;
+    };
+    if tw_eq(name, tw_s("dd")) {
+        tw_md_inline(st, tw_s("\n: "), false, false);
+        return;
+    };
+}
+
+fn tw_md_on_open(st: &TwMdState, name: Str, attrs: &Vec<TwPair>) {
+    st.depth = st.depth + 1;
+    if st.depth > 10000 {
+        if len(st.stack) > 0 && st.stack[len(st.stack) - 1].suppressed {
+            let total: i64 = len(st.stack);
+            let visible: i64 = 0 - 1;
+            let idx: i64 = 0;
+            let scan: i64 = total - 1;
+            while scan >= 0 {
+                if !st.stack[scan].suppressed {
+                    visible = scan;
+                    break;
+                };
+                idx = idx + 1;
+                scan = scan - 1;
+            }
+            st.fallback_suppressed_depth = visible + 2;
+        };
+        st.active_code = 0 - 1;
+        st.stopped = true;
+    };
+    if st.stopped {
+        if tw_is_markdown_omitted(name) {
+            st.fallback_omitted_depth = st.fallback_omitted_depth + 1;
+        } else {
+            st.pending_space = true;
+        };
+        return;
+    };
+    let parent_suppressed: bool = false;
+    if len(st.stack) > 0 {
+        parent_suppressed = st.stack[len(st.stack) - 1].suppressed;
+    };
+    let frame: TwMdFrame = tw_md_new_frame(parent_suppressed || tw_is_markdown_omitted(name));
+    let hidden: bool = false;
+    let hidden_opt: Option<Str> = tw_attr(tw_s("hidden"), attrs);
+    match hidden_opt {
+        Some(v) => { hidden = true; },
+        None => {}
+    }
+    let aria_opt: Option<Str> = tw_attr(tw_s("aria-hidden"), attrs);
+    match aria_opt {
+        Some(v) => {
+            if tw_eq(tw_lower_ascii(v), tw_s("true")) { hidden = true; };
+        },
+        None => {}
+    }
+    if tw_eq(name, tw_s("head")) { hidden = true; };
+    let details_idx: i64 = st.active_details;
+    if hidden {
+        frame.suppressed = true;
+    };
+    if details_idx >= 0 && !st.details[details_idx].open_ && !st.details[details_idx].summary && !tw_eq(name, tw_s("summary")) {
+        frame.suppressed = true;
+    };
+    st.stack.push(frame);
+    let frame_idx: i64 = len(st.stack) - 1;
+    if st.stack[frame_idx].suppressed {
+        return;
+    };
+    if st.active_code >= 0 && !st.codes[st.active_code].is_inline {
+        if tw_eq(name, tw_s("br")) {
+            st.codes[st.active_code].text = str_cat(st.codes[st.active_code].text, tw_s("\n"));
+        };
+        if tw_eq(name, tw_s("code")) {
+            let class_opt: Option<Str> = tw_attr(tw_s("class"), attrs);
+            match class_opt {
+                Some(class_text) => {
+                    let lang: Option<Str> = tw_language_of_class(class_text);
+                    match lang {
+                        Some(language) => {
+                            st.codes[st.active_code].has_language = true;
+                            st.codes[st.active_code].language = language;
+                        },
+                        None => {}
+                    }
+                },
+                None => {}
+            }
+        };
+        return;
+    };
+    tw_md_open_dispatch(st, frame_idx, name, attrs, details_idx);
+}
+
+fn tw_md_on_text(st: &TwMdState, value: Str) {
+    if st.stopped {
+        if st.fallback_suppressed_depth == 0 && st.fallback_omitted_depth == 0 {
+            tw_md_text(st, value);
+        };
+        return;
+    };
+    if len(st.stack) > 0 && st.stack[len(st.stack) - 1].suppressed {
+        return;
+    };
+    tw_md_text(st, value);
+}
+
+fn tw_md_restore_suspended(st: &TwMdState, frame_idx: i64) {
+    if st.stack[frame_idx].suspended_link >= 0 {
+        st.active_link = st.stack[frame_idx].suspended_link;
+    };
+}
+
+fn tw_md_close_marker(st: &TwMdState, frame_idx: i64, name: Str) {
+    let marker_text: Str = tw_s("");
+    let marker_opt: Option<Str> = tw_inline_marker(name);
+    match marker_opt {
+        Some(m) => { marker_text = m; },
+        None => {}
+    }
+    let trailing_space: bool = st.pending_space;
+    st.pending_space = false;
+    let frame_marker: i64 = st.stack[frame_idx].marker;
+    if frame_marker >= 0 {
+        st.active_marker = st.markers[frame_marker].previous;
+    };
+    let removed: bool = false;
+    if frame_marker >= 0 {
+        let fm_block: i64 = st.markers[frame_marker].block;
+        let fm_index: i64 = st.markers[frame_marker].index;
+        if fm_block != st.block_count || tw_md_chunk_count(st) == fm_index + 1 {
+            if fm_index >= 0 && fm_index < tw_md_chunk_count(st) {
+                st.chunks_text[fm_index] = str_empty();
+            };
+            st.pending_space = trailing_space || st.markers[frame_marker].leading_space;
+            removed = true;
+        };
+    };
+    if !removed {
+        tw_md_inline(st, marker_text, false, false);
+        let leading: bool = false;
+        if frame_marker >= 0 {
+            leading = st.markers[frame_marker].leading_space;
+        };
+        st.pending_space = trailing_space || leading;
+    };
+}
+
+fn tw_md_close_table(st: &TwMdState, frame_idx: i64) {
+    st.table_depth = st.table_depth - 1;
+    if st.table_depth != 0 {
+        st.pending_space = true;
+        return;
+    };
+    let table_idx: i64 = st.stack[frame_idx].table;
+    if table_idx >= 0 {
+        st.active_table = st.tables[table_idx].previous;
+    } else {
+        st.active_table = 0 - 1;
+    };
+    if table_idx >= 0 {
+        let loose: Str = tw_trim_js(tw_replace_ws_runs(tw_md_take(st, st.tables[table_idx].start), tw_s(" ")));
+        let width: i64 = 0;
+        if len(st.tables[table_idx].rows) > 0 {
+            width = len(st.tables[table_idx].rows[0].cells);
+        };
+        let rectangular: bool = width > 0;
+        let ri: i64 = 0;
+        while ri < len(st.tables[table_idx].rows) {
+            if len(st.tables[table_idx].rows[ri].cells) != width {
+                rectangular = false;
+            };
+            ri = ri + 1;
+        }
+        if tw_len(loose) > 0 {
+            tw_md_append(st, loose, false);
+            tw_md_block(st);
+        };
+        if st.tables[table_idx].has_caption && tw_len(st.tables[table_idx].caption) > 0 {
+            tw_md_append(st, st.tables[table_idx].caption, false);
+            tw_md_block(st);
+        };
+        if !st.tables[table_idx].fallback && rectangular {
+            let prefix: Str = str_empty();
+            if st.quote_depth > 0 {
+                prefix = tw_md_quote_prefix(st);
+            };
+            prefix = str_cat(prefix, st.pending_indent);
+            st.pending_indent = str_empty();
+            let separator: Str = str_empty();
+            let si: i64 = 0;
+            while si < width {
+                separator = str_cat(separator, tw_s(" --- |"));
+                si = si + 1;
+            }
+            if len(st.tables[table_idx].rows) > 0 {
+                let first: Str = tw_join(&st.tables[table_idx].rows[0].cells, tw_s(" | "));
+                tw_md_append(st, tw_cat5(prefix, tw_s("| "), first, tw_s(" |\n"), str_cat(prefix, str_cat(tw_s("|"), separator))), false);
+                let rj: i64 = 1;
+                while rj < len(st.tables[table_idx].rows) {
+                    let row_text: Str = tw_join(&st.tables[table_idx].rows[rj].cells, tw_s(" | "));
+                    tw_md_append(st, tw_cat5(tw_s("\n"), prefix, tw_s("| "), row_text, tw_s(" |")), false);
+                    rj = rj + 1;
+                }
+            };
+        } else {
+            let rj: i64 = 0;
+            while rj < len(st.tables[table_idx].rows) {
+                if rj > 0 {
+                    tw_md_block(st);
+                };
+                tw_md_append(st, tw_join(&st.tables[table_idx].rows[rj].cells, tw_s(" | ")), false);
+                rj = rj + 1;
+            }
+        };
+    };
+    tw_md_block(st);
+    tw_md_restore_suspended(st, frame_idx);
+}
+
+fn tw_md_close_dispatch(st: &TwMdState, frame_idx: i64, name: Str) {
+    if tw_eq(name, tw_s("summary")) {
+        if st.active_details >= 0 {
+            st.details[st.active_details].summary = false;
+        };
+        tw_md_block(st);
+        return;
+    };
+    if tw_eq(name, tw_s("details")) {
+        let d_idx: i64 = st.stack[frame_idx].details;
+        if d_idx >= 0 {
+            st.active_details = st.details[d_idx].previous;
+        } else {
+            st.active_details = 0 - 1;
+        };
+        tw_md_block(st);
+        return;
+    };
+    if tw_eq(name, tw_s("dt")) {
+        tw_md_inline(st, tw_s("**"), false, false);
+        return;
+    };
+    if tw_eq(name, tw_s("dd")) {
+        tw_md_block(st);
+        return;
+    };
+    let marker_opt: Option<Str> = tw_inline_marker(name);
+    let has_marker: bool = false;
+    match marker_opt {
+        Some(m) => { has_marker = true; },
+        None => {}
+    }
+    if has_marker {
+        tw_md_close_marker(st, frame_idx, name);
+        return;
+    };
+    if tw_eq(name, tw_s("a")) {
+        let link_idx: i64 = st.stack[frame_idx].link;
+        if link_idx >= 0 {
+            let matches: bool = false;
+            if st.active_link < 0 {
+                matches = true;
+            } else if st.active_link == link_idx {
+                matches = true;
+            };
+            if matches {
+                st.active_link = link_idx;
+                if st.link_open || (tw_len(st.last) > 0 && !tw_eq(st.last, tw_s("\n"))) {
+                    tw_md_close_link(st, link_idx);
+                };
+                st.link_open = false;
+                st.active_link = 0 - 1;
+            };
+        };
+        return;
+    };
+    if tw_len(name) == 2 && tw_byte(name, 0) == 104 && tw_byte(name, 1) >= 49 && tw_byte(name, 1) <= 54 {
+        tw_md_block(st);
+        tw_md_restore_suspended(st, frame_idx);
+        return;
+    };
+    if tw_is_markdown_block(name) {
+        tw_md_block(st);
+        tw_md_restore_suspended(st, frame_idx);
+        return;
+    };
+    if tw_eq(name, tw_s("blockquote")) {
+        st.quote_depth = st.quote_depth - 1;
+        tw_md_block(st);
+        tw_md_restore_suspended(st, frame_idx);
+        return;
+    };
+    if tw_eq(name, tw_s("li")) {
+        let item_idx: i64 = st.stack[frame_idx].item;
+        if item_idx >= 0 {
+            st.active_item = st.items[item_idx].previous;
+        } else {
+            st.active_item = 0 - 1;
+        };
+        tw_md_block(st);
+        return;
+    };
+    if tw_eq(name, tw_s("ul")) || tw_eq(name, tw_s("ol")) {
+        let list_idx: i64 = st.stack[frame_idx].list;
+        if list_idx >= 0 {
+            st.active_list = st.lists[list_idx].previous;
+        } else {
+            st.active_list = 0 - 1;
+        };
+        tw_md_block(st);
+        tw_md_restore_suspended(st, frame_idx);
+        return;
+    };
+    if (tw_eq(name, tw_s("th")) || tw_eq(name, tw_s("td"))) && st.table_depth == 1 {
+        st.active_cell = false;
+        let cell_start: i64 = st.stack[frame_idx].cell_start;
+        if cell_start >= 0 {
+            let value: Str = tw_normalize_cell(tw_md_take(st, cell_start));
+            if st.active_table >= 0 && st.tables[st.active_table].has_row {
+                st.tables[st.active_table].row.push(value);
+            };
+        };
+        return;
+    };
+    if tw_eq(name, tw_s("tr")) {
+        if st.table_depth == 1 {
+            if st.active_table >= 0 {
+                if st.tables[st.active_table].has_row {
+                    let row_copy: Vec<Str> = tw_strs_copy(&st.tables[st.active_table].row);
+                    st.tables[st.active_table].rows.push(TwMdRow { cells: row_copy });
+                };
+                st.tables[st.active_table].has_row = false;
+            };
+            st.pending_space = true;
+        };
+        return;
+    };
+    if tw_eq(name, tw_s("caption")) {
+        let caption_start: i64 = st.stack[frame_idx].caption_start;
+        if caption_start >= 0 && st.active_table >= 0 {
+            st.tables[st.active_table].has_caption = true;
+            st.tables[st.active_table].caption = tw_trim_js(tw_replace_ws_runs(tw_md_take(st, caption_start), tw_s(" ")));
+        };
+        return;
+    };
+    if tw_eq(name, tw_s("table")) {
+        tw_md_close_table(st, frame_idx);
+        return;
+    };
+}
+
+fn tw_md_on_close(st: &TwMdState, name: Str) {
+    st.depth = st.depth - 1;
+    if st.stopped {
+        if st.fallback_omitted_depth > 0 && tw_is_markdown_omitted(name) {
+            st.fallback_omitted_depth = st.fallback_omitted_depth - 1;
+        };
+        if st.fallback_suppressed_depth > 0 && st.depth < st.fallback_suppressed_depth {
+            st.fallback_suppressed_depth = 0;
+        };
+        return;
+    };
+    if len(st.stack) == 0 {
+        return;
+    };
+    let frame_idx: i64 = len(st.stack) - 1;
+    if st.stack[frame_idx].suppressed {
+        st.stack.pop().unwrap();
+        return;
+    };
+    let link_code: i64 = st.stack[frame_idx].link_code;
+    if link_code >= 0 {
+        let link_idx: i64 = st.stack[frame_idx].link;
+        let link_matches: bool = link_idx >= 0 && st.active_link == link_idx;
+        if !link_matches || !st.link_open {
+            let resumed: i64 = st.stack[frame_idx].resumed_code;
+            if resumed >= 0 {
+                st.codes[resumed].text = str_cat(st.codes[resumed].text, st.codes[link_code].text);
+            };
+            st.active_code = resumed;
+            if link_matches {
+                st.active_link = 0 - 1;
+            };
+            st.link_open = false;
+        } else {
+            st.active_code = 0 - 1;
+            tw_md_finish_code(st, link_code);
+            if link_idx >= 0 && st.link_open {
+                tw_md_close_link(st, link_idx);
+            };
+            st.active_link = 0 - 1;
+            st.link_open = false;
+            st.active_code = st.stack[frame_idx].resumed_code;
+        };
+        st.stack.pop().unwrap();
+        return;
+    };
+    let frame_code: i64 = st.stack[frame_idx].code;
+    if st.active_code >= 0 && frame_code < 0 && !st.codes[st.active_code].is_inline {
+        st.stack.pop().unwrap();
+        return;
+    };
+    if frame_code >= 0 {
+        st.active_code = 0 - 1;
+        tw_md_finish_code(st, frame_code);
+        tw_md_restore_suspended(st, frame_idx);
+        st.stack.pop().unwrap();
+        return;
+    };
+    tw_md_close_dispatch(st, frame_idx, name);
+    st.stack.pop().unwrap();
+}
+
+fn tw_md_quote_len(line: Str) -> i64 {
+    let i: i64 = 0;
+    while i + 1 < tw_len(line) && tw_byte(line, i) == 62 && tw_byte(line, i + 1) == 32 {
+        i = i + 2;
+    }
+    return i;
+}
+
+fn tw_normalize_prose(pending: Str) -> Str {
+    let buf_parts: Vec<Str> = Vec::new();
+    let len: i64 = tw_len(pending);
+    let i: i64 = 0;
+    while i < len {
+        let b: i64 = tw_byte(pending, i);
+        if b == 32 || b == 9 {
+            let j: i64 = i;
+            while j < len && (tw_byte(pending, j) == 32 || tw_byte(pending, j) == 9) {
+                j = j + 1;
+            }
+            if j < len && tw_byte(pending, j) == 10 {
+                if j - i >= 2 && tw_byte(pending, i) == 32 && tw_byte(pending, i + 1) == 32 {
+                    buf_parts.push(tw_s("  \n"));
+                } else {
+                    buf_parts.push(tw_s("\n"));
+                };
+                i = j + 1;
+            } else {
+                buf_parts.push(tw_sub(pending, i, j - i));
+                i = j;
+            };
+        } else {
+            let j: i64 = i;
+            while j < len && tw_byte(pending, j) != 32 && tw_byte(pending, j) != 9 {
+                j = j + 1;
+            }
+            buf_parts.push(tw_sub(pending, i, j - i));
+            i = j;
+        };
+    }
+    let buf: Str = tw_join(&buf_parts, str_empty());
+    let collapsed_parts: Vec<Str> = Vec::new();
+    let tlen: i64 = tw_len(buf);
+    let t: i64 = 0;
+    while t < tlen {
+        if tw_byte(buf, t) == 10 {
+            let j: i64 = t;
+            while j < tlen && tw_byte(buf, j) == 10 { j = j + 1; };
+            if j - t >= 3 {
+                collapsed_parts.push(tw_s("\n\n"));
+            } else {
+                collapsed_parts.push(tw_sub(buf, t, j - t));
+            };
+            t = j;
+        } else {
+            let j: i64 = t;
+            while j < tlen && tw_byte(buf, j) != 10 { j = j + 1; };
+            collapsed_parts.push(tw_sub(buf, t, j - t));
+            t = j;
+        };
+    }
+    let collapsed: Str = tw_join(&collapsed_parts, str_empty());
+    let lines: Vec<Str> = tw_split_char(collapsed, 10);
+    let out_lines: Vec<Str> = Vec::new();
+    let li: i64 = 0;
+    while li < len(lines) {
+        let line: Str = lines[li];
+        if tw_len(line) > 0 {
+            out_lines.push(line);
+        } else {
+            let before: i64 = 0;
+            if li > 0 { before = tw_md_quote_len(lines[li - 1]); };
+            let after: i64 = 0;
+            if li + 1 < len(lines) { after = tw_md_quote_len(lines[li + 1]); };
+            if before == 0 || after == 0 || before == after {
+                out_lines.push(line);
+            } else {
+                let depth: i64 = tw_min_i64(before, after) / 2;
+                let parts: Vec<Str> = Vec::new();
+                let p: i64 = 0;
+                while p < depth {
+                    parts.push(tw_s(">"));
+                    p = p + 1;
+                }
+                out_lines.push(tw_join(&parts, tw_s(" ")));
+            };
+        };
+        li = li + 1;
+    }
+    return tw_join(&out_lines, tw_s("\n"));
+}
+
+fn tw_wf_convert_html_to_markdown(html: Str) -> Str {
+    let st: TwMdState = tw_md_new_state();
+    let events: Vec<TwHtmlEvent> = tw_html_events(html);
+    let i: i64 = 0;
+    while i < len(events) {
+        let ev: TwHtmlEvent = events[i];
+        if ev.kind == 0 {
+            tw_md_on_open(&st, ev.name, &ev.attrs);
+        } else if ev.kind == 1 {
+            tw_md_on_close(&st, ev.name);
+        } else {
+            tw_md_on_text(&st, ev.text);
+        };
+        i = i + 1;
+    }
+    let normalized_parts: Vec<Str> = Vec::new();
+    let pending_parts: Vec<Str> = Vec::new();
+    let ci: i64 = 0;
+    while ci < tw_md_chunk_count(&st) {
+        if st.chunks_raw[ci] {
+            if len(pending_parts) > 0 {
+                normalized_parts.push(tw_normalize_prose(tw_join(&pending_parts, str_empty())));
+                while len(pending_parts) > 0 {
+                    pending_parts.pop().unwrap();
+                }
+            };
+            normalized_parts.push(st.chunks_text[ci]);
+        } else {
+            pending_parts.push(st.chunks_text[ci]);
+        };
+        ci = ci + 1;
+    }
+    if len(pending_parts) > 0 {
+        normalized_parts.push(tw_normalize_prose(tw_join(&pending_parts, str_empty())));
+    };
+    let normalized: Str = tw_join(&normalized_parts, str_empty());
+    return tw_slice_bytes(tw_trim_js(normalized), tw_wf_max_response_bytes());
+}
+
+fn tw_wf_convert(content: Str, content_type: Str, format: i64) -> Str {
+    if !tw_contains_sub(content_type, tw_s("text/html")) {
+        return content;
+    };
+    if format == 1 {
+        return tw_wf_convert_html_to_markdown(content);
+    };
+    if format == 0 {
+        return tw_wf_extract_text_from_html(content);
+    };
+    return content;
+}
+
+// ---------- engine transport ----------
+
+struct TwWfResponse {
+    status: i64,
+    headers: Vec<TwPair>,
+    body: Str,
+    body_too_large: bool,
+}
+
+fn tw_wf_header_value(name: Str, headers: &Vec<TwPair>) -> Option<Str> {
+    return tw_attr(tw_lower_ascii(name), headers);
+}
+
+struct TwParseResponse {
+    found: bool,
+    response: TwWfResponse,
+}
+
+fn tw_wf_parse_response(raw: Str) -> TwParseResponse {
+    let offset: i64 = 0;
+    while true {
+        let header_end: i64 = tw_find_sub_from(raw, tw_s("\r\n\r\n"), offset);
+        if header_end < 0 {
+            return TwParseResponse { found: false, response: TwWfResponse { status: 0, headers: Vec::new(), body: str_empty(), body_too_large: false } };
+        };
+        let header_text: Str = tw_sub(raw, offset, header_end - offset);
+        let lines: Vec<Str> = tw_split_char(header_text, 10);
+        if len(lines) == 0 {
+            return TwParseResponse { found: false, response: TwWfResponse { status: 0, headers: Vec::new(), body: str_empty(), body_too_large: false } };
+        };
+        let status_line: Str = tw_trim(lines[0]);
+        let tokens: Vec<Str> = tw_split_char(status_line, 32);
+        let status: i64 = 0;
+        let has_status: bool = false;
+        if len(tokens) >= 2 {
+            let parsed: TwIntOpt = tw_int_of_string_opt(tokens[1]);
+            if parsed.found {
+                status = parsed.value;
+                has_status = true;
+            };
+        };
+        if !has_status {
+            return TwParseResponse { found: false, response: TwWfResponse { status: 0, headers: Vec::new(), body: str_empty(), body_too_large: false } };
+        };
+        let headers: Vec<TwPair> = Vec::new();
+        let li: i64 = 1;
+        while li < len(lines) {
+            let sp: TwSplit = tw_split_once(tw_trim(lines[li]), tw_s(":"));
+            if sp.found {
+                headers.push(TwPair { key: tw_lower_ascii(tw_trim(sp.left)), value: tw_trim(sp.right) });
+            };
+            li = li + 1;
+        }
+        let body_start: i64 = header_end + 4;
+        if status == 100 {
+            offset = body_start;
+            continue;
+        };
+        return TwParseResponse {
+            found: true,
+            response: TwWfResponse {
+                status: status,
+                headers: headers,
+                body: tw_sub(raw, body_start, tw_len(raw) - body_start),
+                body_too_large: false,
+            },
+        };
+    }
+    return TwParseResponse { found: false, response: TwWfResponse { status: 0, headers: Vec::new(), body: str_empty(), body_too_large: false } };
+}
+
+// ---------- scripted host world (G360-G363) ----------
+
+struct TwScript {
+    has_spawn_error: bool,
+    spawn_error: Str,
+    raw: Str,
+    stderr: Str,
+    status_kind: i64,
+    status_code: i64,
+    timed_out: bool,
+}
+
+fn tw_script_ok(raw: Str) -> TwScript {
+    return TwScript { has_spawn_error: false, spawn_error: str_empty(), raw: raw, stderr: str_empty(), status_kind: 0, status_code: 0, timed_out: false };
+}
+
+struct TwAuthStep {
+    ok: bool,
+    message: Str,
+}
+
+struct TwWsSearchResult {
+    url: Str,
+    has_title: bool,
+    title: Str,
+    has_content: bool,
+    content: Str,
+    has_published: bool,
+    published_bits: u64,
+}
+
+fn tw_ws_make_result(url: Str, has_title: bool, title: Str, has_content: bool, content: Str, has_published: bool, published: f64) -> TwWsSearchResult {
+    return TwWsSearchResult { url: url, has_title: has_title, title: title, has_content: has_content, content: content, has_published: has_published, published_bits: f64_to_bits(published) };
+}
+
+struct TwWsResponse {
+    provider_id: Str,
+    results: Vec<TwWsSearchResult>,
+}
+
+// kind: 0 provider_required, 1 provider_not_found, 2 disabled,
+// 3 request.
+struct TwWsSearchError {
+    kind: i64,
+    provider_id: Str,
+    has_status: bool,
+    status: i64,
+    has_mcp_message: bool,
+    mcp_message: Str,
+}
+
+struct TwWsSearchStep {
+    is_ok: bool,
+    response: TwWsResponse,
+    error: TwWsSearchError,
+}
+
+// selection kind: 0 random, 1 provider, 2 disable,
+// 3 cancelled, 4 already_selected.
+struct TwSelectStep {
+    is_error: bool,
+    error_message: Str,
+    selection: i64,
+    provider_id: Str,
+}
+
+struct TwWorld {
+    host: HeHost,
+    scripts: Vec<TwScript>,
+    script_idx: i64,
+    now_ms: i64,
+    year_now: i64,
+    auth_steps: Vec<TwAuthStep>,
+    auth_idx: i64,
+    assert_steps: Vec<TwAuthStep>,
+    assert_idx: i64,
+    search_steps: Vec<TwWsSearchStep>,
+    search_idx: i64,
+    has_select_provider: bool,
+    select_steps: Vec<TwSelectStep>,
+    select_idx: i64,
+    has_persist_selection: bool,
+    log: Vec<Str>,
+}
+
+fn tw_world_new() -> TwWorld {
+    return TwWorld {
+        host: HeHost {
+            transport_env: None,
+            sqrequest_found: None,
+            config_fd: 3,
+            head_fd: 4,
+            spawn_error: None,
+            pid: 4242,
+            argv_template: Vec::new(),
+        },
+        scripts: Vec::new(),
+        script_idx: 0,
+        now_ms: 1700000000000,
+        year_now: 2026,
+        auth_steps: Vec::new(),
+        auth_idx: 0,
+        assert_steps: Vec::new(),
+        assert_idx: 0,
+        search_steps: Vec::new(),
+        search_idx: 0,
+        has_select_provider: false,
+        select_steps: Vec::new(),
+        select_idx: 0,
+        has_persist_selection: false,
+        log: Vec::new(),
+    };
+}
+
+fn tw_world_log(w: &TwWorld, line: Str) {
+    w.log.push(line);
+}
+
+fn tw_perm_req_canonical(req: &TwPermReq) -> Str {
+    let out: Str = tw_cat3(tw_s("perm action="), req.action, tw_s(" resources=["));
+    let i: i64 = 0;
+    while i < len(req.resources) {
+        if i > 0 { out = str_cat(out, tw_s(",")); };
+        out = str_cat(out, req.resources[i]);
+        i = i + 1;
+    }
+    out = str_cat(out, tw_s("] save=["));
+    let j: i64 = 0;
+    while j < len(req.save) {
+        if j > 0 { out = str_cat(out, tw_s(",")); };
+        out = str_cat(out, req.save[j]);
+        j = j + 1;
+    }
+    out = str_cat(out, tw_s("] metadata=["));
+    let k: i64 = 0;
+    while k < len(req.metadata) {
+        if k > 0 { out = str_cat(out, tw_s(",")); };
+        out = str_cat(out, tw_cat3(req.metadata[k].key, tw_s("="), req.metadata[k].value));
+        k = k + 1;
+    }
+    out = str_cat(out, tw_s("] metadata_json="));
+    if req.has_metadata_json {
+        out = str_cat(out, json_t_to_string(req.metadata_json));
+    } else {
+        out = str_cat(out, tw_s("-"));
+    };
+    return out;
+}
+
+fn tw_world_authorize(w: &TwWorld, req: &TwPermReq) -> TwUrlCheck {
+    tw_world_log(w, str_cat(tw_s("authorize "), tw_perm_req_canonical(req)));
+    if w.auth_idx < len(w.auth_steps) {
+        let step: TwAuthStep = w.auth_steps[w.auth_idx];
+        w.auth_idx = w.auth_idx + 1;
+        if step.ok {
+            return tw_url_ok();
+        };
+        return tw_url_err(step.message);
+    };
+    return tw_url_ok();
+}
+
+fn tw_world_assert_not_denied(w: &TwWorld, req: &TwPermReq) -> TwUrlCheck {
+    tw_world_log(w, str_cat(tw_s("assert "), tw_perm_req_canonical(req)));
+    if w.assert_idx < len(w.assert_steps) {
+        let step: TwAuthStep = w.assert_steps[w.assert_idx];
+        w.assert_idx = w.assert_idx + 1;
+        if step.ok {
+            return tw_url_ok();
+        };
+        return tw_url_err(step.message);
+    };
+    return tw_url_ok();
+}
+
+// transport error kind: 0 message, 1 cloudflare, 2 timed_out.
+struct TwFetchOutcome {
+    is_ok: bool,
+    response: TwWfResponse,
+    err_kind: i64,
+    err_message: Str,
+}
+
+fn tw_fetch_err_message(message: Str) -> TwFetchOutcome {
+    return TwFetchOutcome { is_ok: false, response: TwWfResponse { status: 0, headers: Vec::new(), body: str_empty(), body_too_large: false }, err_kind: 0, err_message: message };
+}
+
+fn tw_wf_curl_argv(curl_path: Str, headers: &Vec<TwPair>, url: Str) -> Vec<Str> {
+    let argv: Vec<Str> = Vec::new();
+    argv.push(curl_path);
+    argv.push(tw_s("-q"));
+    argv.push(tw_s("-sS"));
+    argv.push(tw_s("-i"));
+    argv.push(tw_s("--max-redirs"));
+    argv.push(tw_s("0"));
+    let i: i64 = 0;
+    while i < len(headers) {
+        argv.push(tw_s("-H"));
+        argv.push(tw_cat3(headers[i].key, tw_s(": "), headers[i].value));
+        i = i + 1;
+    }
+    argv.push(tw_s("--"));
+    argv.push(url);
+    return argv;
+}
+
+fn tw_wf_run_curl(w: &TwWorld, curl_path: Str, deadline_ms: i64, url: Str, headers: &Vec<TwPair>) -> TwFetchOutcome {
+    let argv: Vec<Str> = tw_wf_curl_argv(curl_path, headers, url);
+    let argv_text: Str = str_empty();
+    let ai: i64 = 0;
+    while ai < len(argv) {
+        if ai > 0 { argv_text = str_cat(argv_text, tw_s("|")); };
+        argv_text = str_cat(argv_text, argv[ai]);
+        ai = ai + 1;
+    }
+    let headers_text: Str = str_empty();
+    let hi: i64 = 0;
+    while hi < len(headers) {
+        if hi > 0 { headers_text = str_cat(headers_text, tw_s("|")); };
+        headers_text = str_cat(headers_text, tw_cat3(headers[hi].key, tw_s(": "), headers[hi].value));
+        hi = hi + 1;
+    }
+    let cap: i64 = tw_wf_max_response_bytes() + 1024 * 1024;
+    tw_world_log(w, tw_cat5(tw_s("request method=GET url="), url, tw_s(" headers=["), headers_text, tw_cat3(tw_s("] redirects=0 cap="), tw_i64_str(cap), tw_cat3(tw_s(" argv=["), argv_text, tw_s("]")))));
+    let script: TwScript = TwScript { has_spawn_error: false, spawn_error: str_empty(), raw: str_empty(), stderr: str_empty(), status_kind: 0, status_code: 0, timed_out: false };
+    if w.script_idx < len(w.scripts) {
+        script = w.scripts[w.script_idx];
+        w.script_idx = w.script_idx + 1;
+    };
+    let host: HeHost = HeHost {
+        transport_env: w.host.transport_env,
+        sqrequest_found: w.host.sqrequest_found,
+        config_fd: w.host.config_fd,
+        head_fd: w.host.head_fd,
+        spawn_error: None,
+        pid: w.host.pid,
+        argv_template: w.host.argv_template,
+    };
+    if script.has_spawn_error {
+        host.spawn_error = Some(script.spawn_error);
+    };
+    let out_steps: Vec<HeIoStep> = Vec::new();
+    let raw_offset: i64 = 0;
+    while raw_offset < tw_len(script.raw) {
+        let take: i64 = tw_min_i64(65536, tw_len(script.raw) - raw_offset);
+        out_steps.push(HeIoStep { select_kind: 0, read_kind: 0, data: tw_sub(script.raw, raw_offset, take), err_msg: str_empty() });
+        raw_offset = raw_offset + take;
+    }
+    if len(out_steps) == 0 {
+        out_steps.push(HeIoStep { select_kind: 0, read_kind: 0, data: str_empty(), err_msg: str_empty() });
+    };
+    let clock_ms: Vec<i64> = Vec::new();
+    if script.timed_out {
+        clock_ms.push(deadline_ms);
+    } else {
+        clock_ms.push(0);
+    };
+    let io: HeIo = HeIo {
+        out_steps: out_steps,
+        head_steps: Vec::new(),
+        clock_ms: clock_ms,
+        status: HeStatus { kind: script.status_kind, code: script.status_code },
+        stderr: script.stderr,
+        stderr_fail: false,
+    };
+    let he_headers: Vec<HeHeader> = Vec::new();
+    let hhi: i64 = 0;
+    while hhi < len(headers) {
+        he_headers.push(HeHeader { name: headers[hhi].key, value: headers[hhi].value });
+        hhi = hhi + 1;
+    }
+    let result: Result<HeCollected, Str> = he_request(&host, curl_path, None, Some(deadline_ms), Some(cap), tw_s("GET"), url, he_headers, None, 0, io);
+    let collected: HeCollected = HeCollected { raw: str_empty(), stderr: str_empty(), status: HeStatus { kind: 0, code: 0 }, timed_out: false, too_large: false, engine: he_engine_curl(), killed: false };
+    let spawn_ok: bool = false;
+    let spawn_err: Str = str_empty();
+    match result {
+        Ok(c) => { collected = c; spawn_ok = true; },
+        Err(e) => { spawn_err = e; }
+    }
+    if !spawn_ok {
+        return tw_fetch_err_message(spawn_err);
+    };
+    if collected.timed_out {
+        return TwFetchOutcome { is_ok: false, response: TwWfResponse { status: 0, headers: Vec::new(), body: str_empty(), body_too_large: false }, err_kind: 2, err_message: str_empty() };
+    };
+    let parsed: TwParseResponse = tw_wf_parse_response(collected.raw);
+    if parsed.found {
+        let response: TwWfResponse = TwWfResponse {
+            status: parsed.response.status,
+            headers: parsed.response.headers,
+            body: parsed.response.body,
+            body_too_large: collected.too_large,
+        };
+        return TwFetchOutcome { is_ok: true, response: response, err_kind: 0, err_message: str_empty() };
+    };
+    let detail: Str = tw_trim(collected.stderr);
+    if tw_len(detail) > 0 {
+        return tw_fetch_err_message(detail);
+    };
+    return tw_fetch_err_message(str_cat(tw_s("curl exited with code "), tw_i64_str(he_exit_code(&collected.status))));
+}
+
+fn tw_is_redirect_status(status: i64) -> bool {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
+fn tw_wf_fetch_chain(w: &TwWorld, curl_path: Str, deadline_ms: i64, input: &TwWfInput, agent: Str, redirects: i64, url: Str) -> TwFetchOutcome {
+    let headers: Vec<TwPair> = tw_wf_headers(input.format, agent);
+    let outcome: TwFetchOutcome = tw_wf_run_curl(w, curl_path, deadline_ms, url, &headers);
+    if !outcome.is_ok {
+        return outcome;
+    };
+    let response: TwWfResponse = outcome.response;
+    let location_opt: Option<Str> = tw_wf_header_value(tw_s("location"), &response.headers);
+    let has_location: bool = false;
+    let location: Str = str_empty();
+    match location_opt {
+        Some(v) => { has_location = true; location = v; },
+        None => {}
+    }
+    if has_location && tw_len(location) > 0 && tw_is_redirect_status(response.status) {
+        if redirects >= tw_wf_max_redirects() {
+            return tw_fetch_err_message(str_cat(tw_s("Too many redirects (more than "), str_cat(tw_i64_str(tw_wf_max_redirects()), tw_s(")"))));
+        };
+        let next: Str = tw_wf_resolve_redirect(url, location);
+        let check: TwUrlCheck = tw_wf_validate_url(next);
+        if !check.ok {
+            return tw_fetch_err_message(check.message);
+        };
+        let redirect_req: TwPermReq = tw_wf_redirect_request(input, next);
+        let assert_result: TwUrlCheck = tw_world_assert_not_denied(w, &redirect_req);
+        if !assert_result.ok {
+            return tw_fetch_err_message(assert_result.message);
+        };
+        return tw_wf_fetch_chain(w, curl_path, deadline_ms, input, agent, redirects + 1, next);
+    };
+    if response.status == 403 {
+        let cf: Option<Str> = tw_wf_header_value(tw_s("cf-mitigated"), &response.headers);
+        let is_challenge: bool = false;
+        match cf {
+            Some(v) => {
+                if tw_eq(v, tw_s("challenge")) { is_challenge = true; };
+            },
+            None => {}
+        }
+        if is_challenge {
+            return TwFetchOutcome { is_ok: false, response: response, err_kind: 1, err_message: str_empty() };
+        };
+    };
+    if response.status < 200 || response.status >= 300 {
+        return tw_fetch_err_message(tw_cat5(tw_s("StatusCode: non 2xx status code ("), tw_i64_str(response.status), tw_s(" GET "), url, tw_s(")")));
+    };
+    return outcome;
+}
+
+fn tw_wf_mime_essence(content_type: Str) -> Str {
+    return mime_essence(content_type);
+}
+
+fn tw_wf_is_image_attachment(mime: Str) -> bool {
+    return tw_starts_with(mime, tw_s("image/")) && !tw_eq(mime, tw_s("image/svg+xml")) && !tw_eq(mime, tw_s("image/vnd.fastbidsheet"));
+}
+
+fn tw_wf_is_textual(mime: Str) -> bool {
+    return mime_is_textual(mime);
+}
+
+struct TwWfExecuteOutcome {
+    is_ok: bool,
+    result: TwWfResult,
+    error: Str,
+}
+
+fn tw_wf_execute_err(message: Str) -> TwWfExecuteOutcome {
+    return TwWfExecuteOutcome {
+        is_ok: false,
+        result: TwWfResult { output: TwWfOutput { content_type: str_empty(), output: str_empty() }, content: str_empty(), metadata_content_type: str_empty() },
+        error: message,
+    };
+}
+
+fn tw_wf_execute(w: &TwWorld, curl_path: Str, input: &TwWfInput) -> TwWfExecuteOutcome {
+    if input.has_timeout {
+        let timeout: f64 = tw_wf_input_timeout(input);
+        if !tw_float_is_finite(timeout) || timeout <= 0.0 || timeout > tw_wf_max_timeout_seconds() {
+            return tw_wf_execute_err(str_cat(tw_s("Invalid tool input: timeout must be greater than 0 and at most "), tw_i64_str(tw_int_of_float(tw_wf_max_timeout_seconds()))));
+        };
+    };
+    let url: Str = tw_wf_normalize_url(input.url);
+    let check: TwUrlCheck = tw_wf_validate_url(url);
+    if !check.ok {
+        return tw_wf_execute_err(check.message);
+    };
+    let perm_req: TwPermReq = tw_wf_permission_request(input);
+    let auth: TwUrlCheck = tw_world_authorize(w, &perm_req);
+    if !auth.ok {
+        return tw_wf_execute_err(auth.message);
+    };
+    let timeout: f64 = tw_wf_default_timeout_seconds();
+    if input.has_timeout {
+        timeout = tw_wf_input_timeout(input);
+    };
+    let deadline_ms: i64 = w.now_ms + tw_int_of_float(timeout * 1000.0);
+    let outcome: TwFetchOutcome = tw_wf_fetch_chain(w, curl_path, deadline_ms, input, tw_wf_user_agent(), 0, url);
+    if !outcome.is_ok && outcome.err_kind == 1 {
+        outcome = tw_wf_fetch_chain(w, curl_path, deadline_ms, input, tw_s("opencode"), 0, url);
+    };
+    if !outcome.is_ok {
+        if outcome.err_kind == 2 {
+            return tw_wf_execute_err(tw_s("Request timed out"));
+        };
+        if outcome.err_kind == 1 {
+            return tw_wf_execute_err(str_cat(tw_s("StatusCode: non 2xx status code (403 GET "), str_cat(url, tw_s(")"))));
+        };
+        return tw_wf_execute_err(outcome.err_message);
+    };
+    let response: TwWfResponse = outcome.response;
+    let content_type: Str = str_empty();
+    let ct_opt: Option<Str> = tw_wf_header_value(tw_s("content-type"), &response.headers);
+    match ct_opt {
+        Some(v) => { content_type = v; },
+        None => {}
+    }
+    let mime: Str = tw_wf_mime_essence(content_type);
+    if tw_wf_is_image_attachment(mime) {
+        return tw_wf_execute_err(str_cat(tw_s("Unsupported fetched image content type: "), mime));
+    };
+    if !tw_wf_is_textual(mime) {
+        return tw_wf_execute_err(str_cat(tw_s("Unsupported fetched file content type: "), mime));
+    };
+    if response.body_too_large || tw_len(response.body) > tw_wf_max_response_bytes() {
+        return tw_wf_execute_err(str_cat(tw_s("Response too large (exceeds "), str_cat(tw_i64_str(tw_wf_max_response_bytes()), tw_s(" byte limit)"))));
+    };
+    let output: Str = tw_wf_convert(response.body, content_type, input.format);
+    return TwWfExecuteOutcome {
+        is_ok: true,
+        result: TwWfResult {
+            output: TwWfOutput { content_type: content_type, output: output },
+            content: output,
+            metadata_content_type: content_type,
+        },
+        error: str_empty(),
+    };
+}
+
+// ---------- websearch ----------
+
+fn tw_ws_name() -> Str { return tw_s("websearch"); }
+fn tw_ws_id() -> Str { return tw_s("opencode.tool.websearch"); }
+fn tw_ws_no_results() -> Str { return tw_s("No search results found. Please try a different query."); }
+
+fn tw_ws_description(year_now: i64, has_year: bool, year: i64) -> Str {
+    let y: i64 = year_now;
+    if has_year { y = year; };
+    return tw_cat3(tw_s("Search the web using the user's selected search integration. Use this for current information beyond knowledge cutoff.\n\nThe current year is "), tw_i64_str(y), tw_s(". Use this year when searching for recent information or current events."));
+}
+
+struct TwWsInput {
+    query: Str,
+}
+
+fn tw_ws_query_parameter() -> Str { return tw_s("Websearch query"); }
+
+struct TwWsResult {
+    output: Vec<TwWsSearchResult>,
+    content: Str,
+    metadata_provider: Str,
+}
+
+fn tw_ws_permission_request(input: &TwWsInput) -> TwPermReq {
+    let resources: Vec<Str> = Vec::new();
+    resources.push(input.query);
+    let save: Vec<Str> = Vec::new();
+    save.push(tw_s("*"));
+    let metadata: Vec<TwPair> = Vec::new();
+    metadata.push(TwPair { key: tw_s("query"), value: input.query });
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: tw_s("query"), value: JsonT::JString(input.query) });
+    return TwPermReq {
+        action: tw_ws_name(),
+        resources: resources,
+        save: save,
+        metadata: metadata,
+        has_metadata_json: true,
+        metadata_json: JsonT::JObject(fields),
+    };
+}
+
+fn tw_ws_hosted_payment_required() -> Str {
+    let arrow: Str = tw_utf8_of_codepoint(8594);
+    return tw_cat5(tw_s("OpenCode Web Search requires payment (HTTP 402). Check workspace credits in Console "), arrow, tw_s(" Settings "), arrow, tw_s(" Billing or choose another websearch.provider."));
+}
+
+fn tw_ws_fallback_message(input: &TwWsInput) -> Str {
+    return str_cat(tw_s("Unable to search the web for "), input.query);
+}
+
+fn tw_ws_request_error_message(input: &TwWsInput, error: &TwWsSearchError) -> Str {
+    if error.kind == 3 {
+        if error.has_mcp_message {
+            return str_cat(tw_s("Web search failed: "), error.mcp_message);
+        };
+        if !error.has_status {
+            return tw_ws_fallback_message(input);
+        };
+        if error.status == 402 && tw_eq(error.provider_id, tw_s("opencode")) {
+            return tw_ws_hosted_payment_required();
+        };
+        if error.status == 429 {
+            return tw_s("Web search rate limited (HTTP 429)");
+        };
+        if error.status == 401 {
+            return tw_s("Web search authentication failed (HTTP 401)");
+        };
+        return str_cat(tw_s("Web search request failed (HTTP "), str_cat(tw_i64_str(error.status), tw_s(")")));
+    };
+    return tw_ws_fallback_message(input);
+}
+
+fn tw_pad_int(n: i64, width: i64) -> Str {
+    let neg: bool = n < 0;
+    let mag: i64 = n;
+    if neg { mag = 0 - n; };
+    let digits: Str = tw_i64_str(mag);
+    let out: Str = str_empty();
+    if neg { out = tw_s("-"); };
+    let total: i64 = tw_len(digits);
+    if neg { total = total + 1; };
+    let p: i64 = total;
+    while p < width {
+        out = str_cat(out, tw_s("0"));
+        p = p + 1;
+    }
+    return str_cat(out, digits);
+}
+
+fn tw_ws_iso_of_epoch_ms(ms: f64) -> Str {
+    let seconds: i64 = tw_int_of_float(ms / 1000.0);
+    let millis: i64 = tw_int_of_float(ms) - seconds * 1000;
+    let days: i64 = seconds / 86400;
+    let day_seconds: i64 = seconds % 86400;
+    if day_seconds < 0 {
+        days = days - 1;
+        day_seconds = day_seconds + 86400;
+    };
+    let z: i64 = days + 719468;
+    let era: i64 = 0;
+    if z >= 0 {
+        era = z / 146097;
+    } else {
+        era = (z - 146096) / 146097;
+    };
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let year: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let day: i64 = doy - (153 * mp + 2) / 5 + 1;
+    let month: i64 = 0;
+    if mp < 10 {
+        month = mp + 3;
+    } else {
+        month = mp - 9;
+    };
+    if month <= 2 {
+        year = year + 1;
+    };
+    return tw_cat5(
+        tw_pad_int(year, 4),
+        tw_cat3(tw_s("-"), tw_pad_int(month, 2), tw_s("-")),
+        tw_pad_int(day, 2),
+        tw_cat3(tw_s("T"), tw_pad_int(day_seconds / 3600, 2), tw_s(":")),
+        tw_cat5(tw_pad_int(day_seconds % 3600 / 60, 2), tw_s(":"), tw_pad_int(day_seconds % 60, 2), tw_s("."), str_cat(tw_pad_int(millis, 3), tw_s("Z")))
+    );
+}
+
+fn tw_ws_to_model_content(results: &Vec<TwWsSearchResult>) -> Str {
+    if len(results) == 0 {
+        return tw_ws_no_results();
+    };
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(results) {
+        let hit: TwWsSearchResult = results[i];
+        let title: Str = hit.url;
+        if hit.has_title {
+            title = hit.title;
+        };
+        let published: Str = str_empty();
+        if hit.has_published && f64_from_bits(hit.published_bits) != 0.0 {
+            published = str_cat(tw_s("\nPublished: "), tw_ws_iso_of_epoch_ms(f64_from_bits(hit.published_bits)));
+        };
+        let content: Str = str_empty();
+        if hit.has_content && tw_len(hit.content) > 0 {
+            content = str_cat(tw_s("\n\n"), hit.content);
+        };
+        parts.push(tw_cat5(tw_s("## ["), title, tw_s("]("), hit.url, tw_cat3(tw_s(")"), published, content)));
+        i = i + 1;
+    }
+    return tw_join(&parts, tw_s("\n\n"));
+}
+
+
+fn tw_ws_results_copy(v: &Vec<TwWsSearchResult>) -> Vec<TwWsSearchResult> {
+    let out: Vec<TwWsSearchResult> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(TwWsSearchResult { url: v[i].url, has_title: v[i].has_title, title: v[i].title, has_content: v[i].has_content, content: v[i].content, has_published: v[i].has_published, published_bits: v[i].published_bits });
+        i = i + 1;
+    }
+    return out;
+}
+
+struct TwWsFailure {
+    message: Str,
+    type_: Str,
+    has_provider: bool,
+    provider: Str,
+}
+
+struct TwWsExecuteOutcome {
+    is_ok: bool,
+    result: TwWsResult,
+    failure: TwWsFailure,
+}
+
+fn tw_ws_fallback_failure(input: &TwWsInput) -> TwWsFailure {
+    return TwWsFailure { message: tw_ws_fallback_message(input), type_: tw_s("unknown"), has_provider: false, provider: str_empty() };
+}
+
+fn tw_ws_search(w: &TwWorld, has_provider_id: bool, provider_id: Str, query: Str) -> TwWsSearchStep {
+    if has_provider_id {
+        tw_world_log(w, tw_cat3(tw_s("search provider="), provider_id, tw_cat3(tw_s(" query="), query, str_empty())));
+    } else {
+        tw_world_log(w, str_cat(tw_s("search provider=- query="), query));
+    };
+    if w.search_idx < len(w.search_steps) {
+        let step: TwWsSearchStep = w.search_steps[w.search_idx];
+        w.search_idx = w.search_idx + 1;
+        return step;
+    };
+    return TwWsSearchStep {
+        is_ok: false,
+        response: TwWsResponse { provider_id: str_empty(), results: Vec::new() },
+        error: TwWsSearchError { kind: 2, provider_id: str_empty(), has_status: false, status: 0, has_mcp_message: false, mcp_message: str_empty() },
+    };
+}
+
+fn tw_ws_run(w: &TwWorld, input: &TwWsInput, has_provider_id: bool, provider_id: Str) -> TwWsExecuteOutcome {
+    let step: TwWsSearchStep = tw_ws_search(w, has_provider_id, provider_id, input.query);
+    if step.is_ok {
+        let content: Str = tw_ws_to_model_content(&step.response.results);
+        let results_copy: Vec<TwWsSearchResult> = tw_ws_results_copy(&step.response.results);
+        return TwWsExecuteOutcome {
+            is_ok: true,
+            result: TwWsResult {
+                output: results_copy,
+                content: content,
+                metadata_provider: step.response.provider_id,
+            },
+            failure: tw_ws_fallback_failure(input),
+        };
+    };
+    if step.error.kind == 3 {
+        return TwWsExecuteOutcome {
+            is_ok: false,
+            result: TwWsResult { output: Vec::new(), content: str_empty(), metadata_provider: str_empty() },
+            failure: TwWsFailure {
+                message: tw_ws_request_error_message(input, &step.error),
+                type_: tw_s("tool.execution"),
+                has_provider: true,
+                provider: step.error.provider_id,
+            },
+        };
+    };
+    return TwWsExecuteOutcome {
+        is_ok: false,
+        result: TwWsResult { output: Vec::new(), content: str_empty(), metadata_provider: str_empty() },
+        failure: tw_ws_fallback_failure(input),
+    };
+}
+
+fn tw_ws_persist(w: &TwWorld, selection: i64, provider_id: Str) {
+    if !w.has_persist_selection {
+        return;
+    };
+    if selection == 0 {
+        tw_world_log(w, tw_s("persist random"));
+    } else if selection == 1 {
+        tw_world_log(w, str_cat(tw_s("persist provider="), provider_id));
+    } else if selection == 2 {
+        tw_world_log(w, tw_s("persist disable"));
+    } else if selection == 3 {
+        tw_world_log(w, tw_s("persist cancelled"));
+    } else {
+        tw_world_log(w, tw_s("persist already_selected"));
+    };
+}
+
+fn tw_ws_execute_full(w: &TwWorld, input: &TwWsInput) -> TwWsExecuteOutcome {
+    let perm_req: TwPermReq = tw_ws_permission_request(input);
+    let auth: TwUrlCheck = tw_world_authorize(w, &perm_req);
+    if !auth.ok {
+        return TwWsExecuteOutcome {
+            is_ok: false,
+            result: TwWsResult { output: Vec::new(), content: str_empty(), metadata_provider: str_empty() },
+            failure: TwWsFailure { message: auth.message, type_: tw_s("permission.rejected"), has_provider: false, provider: str_empty() },
+        };
+    };
+    let step: TwWsSearchStep = tw_ws_search(w, false, str_empty(), input.query);
+    if step.is_ok {
+        let content: Str = tw_ws_to_model_content(&step.response.results);
+        let results_copy: Vec<TwWsSearchResult> = tw_ws_results_copy(&step.response.results);
+        return TwWsExecuteOutcome {
+            is_ok: true,
+            result: TwWsResult {
+                output: results_copy,
+                content: content,
+                metadata_provider: step.response.provider_id,
+            },
+            failure: tw_ws_fallback_failure(input),
+        };
+    };
+    if step.error.kind == 3 {
+        return TwWsExecuteOutcome {
+            is_ok: false,
+            result: TwWsResult { output: Vec::new(), content: str_empty(), metadata_provider: str_empty() },
+            failure: TwWsFailure {
+                message: tw_ws_request_error_message(input, &step.error),
+                type_: tw_s("tool.execution"),
+                has_provider: true,
+                provider: step.error.provider_id,
+            },
+        };
+    };
+    if step.error.kind == 2 || step.error.kind == 1 {
+        return TwWsExecuteOutcome {
+            is_ok: false,
+            result: TwWsResult { output: Vec::new(), content: str_empty(), metadata_provider: str_empty() },
+            failure: tw_ws_fallback_failure(input),
+        };
+    };
+    if !w.has_select_provider {
+        return TwWsExecuteOutcome {
+            is_ok: false,
+            result: TwWsResult { output: Vec::new(), content: str_empty(), metadata_provider: str_empty() },
+            failure: tw_ws_fallback_failure(input),
+        };
+    };
+    tw_world_log(w, tw_s("select"));
+    let select_step: TwSelectStep = TwSelectStep { is_error: true, error_message: tw_s("no select step"), selection: 3, provider_id: str_empty() };
+    if w.select_idx < len(w.select_steps) {
+        select_step = w.select_steps[w.select_idx];
+        w.select_idx = w.select_idx + 1;
+    };
+    if select_step.is_error || select_step.selection == 3 {
+        return TwWsExecuteOutcome {
+            is_ok: false,
+            result: TwWsResult { output: Vec::new(), content: str_empty(), metadata_provider: str_empty() },
+            failure: tw_ws_fallback_failure(input),
+        };
+    };
+    if select_step.selection == 4 {
+        return tw_ws_run(w, input, false, str_empty());
+    };
+    if select_step.selection == 2 {
+        tw_ws_persist(w, 2, str_empty());
+        return TwWsExecuteOutcome {
+            is_ok: false,
+            result: TwWsResult { output: Vec::new(), content: str_empty(), metadata_provider: str_empty() },
+            failure: tw_ws_fallback_failure(input),
+        };
+    };
+    tw_ws_persist(w, select_step.selection, select_step.provider_id);
+    if select_step.selection == 1 {
+        return tw_ws_run(w, input, true, select_step.provider_id);
+    };
+    return tw_ws_run(w, input, false, str_empty());
+}
+
+struct TwWsSimpleOutcome {
+    is_ok: bool,
+    result: TwWsResult,
+    error: Str,
+}
+
+fn tw_ws_execute(w: &TwWorld, input: &TwWsInput) -> TwWsSimpleOutcome {
+    let outcome: TwWsExecuteOutcome = tw_ws_execute_full(w, input);
+    return TwWsSimpleOutcome { is_ok: outcome.is_ok, result: outcome.result, error: outcome.failure.message };
+}

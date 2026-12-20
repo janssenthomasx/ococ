@@ -1,0 +1,4 @@
+name = "tool_web"
+deps = ["str_util", "float_bits_util", "json", "mime", "permission", "http_engine"]
+entry = "src/tool_web.sla"
+oracle = "lib/tool_web.ml"

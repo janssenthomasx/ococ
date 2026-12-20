@@ -1,0 +1,1969 @@
+// Provider_media differential harness: mirrors
+// provider_media_oracle.ml case for case.
+
+@import "../src/provider_media.sla"
+
+fn h_lit(s: string) -> Str { return str_from_string(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 92 { out = str_cat(out, h_lit("\\\\")); }
+        else if b == 10 { out = str_cat(out, h_lit("\\n")); }
+        else if b == 13 { out = str_cat(out, h_lit("\\r")); }
+        else if b == 9 { out = str_cat(out, h_lit("\\t")); }
+        else if b < 32 || b > 126 {
+            let hexd: Str = h_lit("0123456789abcdef");
+            out = str_cat(out, h_lit("\\x"));
+            out = str_cat(out, str_sub(hexd, (b >> 4) as u64, 1));
+            out = str_cat(out, str_sub(hexd, (b & 15) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(s, i as u64, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_case(id: string) {
+    str_println(str_cat(h_lit("case "), h_lit(id)));
+}
+
+fn h_line(s: Str) {
+    str_println(s);
+}
+
+fn h_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn h_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+
+fn h_opt_str(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { str_cat(h_lit("+"), h_esc(s)) },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_opt_str2(has: bool, v: Str) -> Str {
+    if has { return str_cat(h_lit("+"), h_esc(v)); };
+    return h_lit("-");
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return h_lit("true"); };
+    return h_lit("false");
+}
+
+fn h_bits(bits: u64) -> Str {
+    let hi: i64 = (bits >> 32) as i64;
+    let lo: i64 = (bits & 4294967295) as i64;
+    return h_cat3(pmd_i64_s(hi), h_lit("."), pmd_i64_s(lo));
+}
+
+fn h_optf(v: PmdOptF) -> Str {
+    if v.has { return str_cat(h_lit("+"), h_bits(v.bits)); };
+    return h_lit("-");
+}
+
+fn h_json(v: &JsonT) -> Str {
+    return pmd_jto_string(v);
+}
+
+fn h_opt_json(v: Option<JsonT>) -> Str {
+    return match v {
+        Some(j) => { str_cat(h_lit("+"), h_json(&j)) },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_j(s: string) -> JsonT {
+    return match jsonm_parse(h_lit(s)) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn h_error(e: &PmdError) -> Str {
+    return h_cat3(
+        h_cat(h_lit("error op="), h_esc(e.operation)),
+        h_lit(" msg="),
+        h_esc(e.message)
+    );
+}
+
+fn h_json_result(r: &PmdJsonResult) -> Str {
+    if r.ok { return h_cat(h_lit("ok "), h_json(&r.json)); };
+    return h_error(&r.error);
+}
+
+fn h_size_result(r: &PmdSizeResult) -> Str {
+    if !r.ok { return h_error(&r.error); };
+    if r.has_size { return h_cat(h_lit("ok "), pmd_size_string(&r.size)); };
+    return h_lit("ok -");
+}
+
+fn h_route(r: &PmdRoute) -> Str {
+    let out: Str = h_cat(h_lit("route id="), h_esc(r.id));
+    out = h_cat(out, h_cat(h_lit(" name="), h_esc(r.name)));
+    out = h_cat(out, h_cat(h_lit(" provider="), h_esc(r.provider)));
+    out = h_cat(out, h_cat(h_lit(" kind="), pmd_kind_name(r.kind)));
+    out = h_cat(out, h_cat(h_lit(" base="), h_opt_str2(r.has_base, r.base_url)));
+    out = h_cat(out, h_cat(h_lit(" path="), h_esc(r.path)));
+    out = h_cat(out, h_cat(h_lit(" edit="), h_opt_str2(r.has_edit, r.edit_path)));
+    out = h_cat(out, h_cat(h_lit(" queued="), h_bool(r.queued)));
+    out = h_cat(out, h_cat(h_lit(" streaming="), h_bool(r.streaming)));
+    return out;
+}
+
+fn h_media_item(m: &PmdMediaItem) -> Str {
+    return h_cat3(
+        h_cat(h_lit("image "), h_esc(m.kind)),
+        h_cat(h_lit(" "), h_esc(m.value)),
+        h_cat(h_lit(" "), h_opt_str2(m.has_mime, m.mime))
+    );
+}
+
+fn h_image_result(r: &PmdImageResult) {
+    if !r.ok {
+        h_line(h_error(&r.error));
+        return;
+    };
+    h_line(h_lit("ok"));
+    let i: i64 = 0;
+    while i < len(r.images) {
+        h_line(h_media_item(&r.images[i]));
+        i = i + 1;
+    }
+    h_line(h_cat(h_lit("revised "), h_opt_str2(r.has_revised, r.revised)));
+    let j: i64 = 0;
+    while j < len(r.warnings) {
+        h_line(h_cat(h_lit("warning "), h_esc(r.warnings[j])));
+        j = j + 1;
+    }
+    if r.has_native {
+        h_line(h_cat(h_lit("native +"), h_json(&r.native)));
+    } else {
+        h_line(h_lit("native -"));
+    };
+}
+
+fn h_interactions_result(r: &PmdInteractionsResult) {
+    if !r.ok {
+        h_line(h_error(&r.error));
+        return;
+    };
+    h_line(h_lit("ok"));
+    let i: i64 = 0;
+    while i < len(r.images) {
+        h_line(h_media_item(&r.images[i]));
+        i = i + 1;
+    }
+    h_line(h_cat(h_lit("text "), h_opt_str2(r.has_text, r.text)));
+    if r.has_usage {
+        h_line(h_cat(h_lit("usage +"), h_json(&r.usage)));
+    } else {
+        h_line(h_lit("usage -"));
+    };
+    h_line(h_cat(h_lit("native "), h_json(&r.native)));
+}
+
+fn h_query_result(r: &PmdQueryResult) {
+    if !r.ok {
+        h_line(h_error(&r.error));
+        return;
+    };
+    h_line(h_lit("ok"));
+    let i: i64 = 0;
+    while i < len(r.fields) {
+        let out: Str = h_cat(h_lit("q "), h_esc(r.fields[i].key));
+        let j: i64 = 0;
+        while j < len(r.fields[i].values) {
+            out = h_cat(out, h_cat(h_lit(" |"), h_esc(r.fields[i].values[j])));
+            j = j + 1;
+        }
+        h_line(out);
+        i = i + 1;
+    }
+}
+
+fn h_fields(fields: &Vec<PmdStrPair>) {
+    let i: i64 = 0;
+    while i < len(fields) {
+        h_line(h_cat3(h_lit("f "), h_esc(fields[i].first), h_cat(h_lit(" "), h_esc(fields[i].second))));
+        i = i + 1;
+    }
+}
+
+fn h_embedding_result(r: &PmdEmbeddingResult) {
+    if !r.ok {
+        h_line(h_error(&r.error));
+        return;
+    };
+    h_line(h_lit("ok"));
+    let i: i64 = 0;
+    while i < len(r.embeddings) {
+        let out: Str = h_lit("vec");
+        let j: i64 = 0;
+        while j < len(r.embeddings[i].values) {
+            out = h_cat(out, h_cat(h_lit(" "), h_bits(r.embeddings[i].values[j])));
+            j = j + 1;
+        }
+        h_line(out);
+        i = i + 1;
+    }
+    h_line(h_cat(h_lit("input "), h_optf(r.input_tokens)));
+    h_line(h_cat(h_lit("total "), h_optf(r.total_tokens)));
+}
+
+fn h_answer(a: &PmdAnswer) -> Str {
+    let out: Str = h_cat(h_lit("answer "), h_esc(a.name));
+    if a.kind == 0 {
+        out = h_cat(out, h_cat(h_lit(" predicate "), h_bits(a.probability_bits)));
+        return out;
+    };
+    if a.kind == 1 {
+        out = h_cat(out, h_cat(h_lit(" choice "), h_esc(a.choice)));
+        let i: i64 = 0;
+        while i < len(a.probabilities) {
+            out = h_cat(out, h_cat(h_lit(" p:"), h_esc(a.probabilities[i].value)));
+            out = h_cat(out, h_cat(h_lit("="), h_bits(a.probabilities[i].bits)));
+            i = i + 1;
+        }
+        out = h_cat(out, h_cat(h_lit(" conf="), h_bits(a.confidence_bits)));
+        return out;
+    };
+    if a.kind == 2 {
+        out = h_cat(out, h_cat(h_lit(" score "), h_bits(a.score_bits)));
+        let j: i64 = 0;
+        while j < len(a.score_probabilities) {
+            out = h_cat(out, h_cat(h_lit(" p:"), pmd_i64_s(a.score_probabilities[j].value)));
+            out = h_cat(out, h_cat(h_lit("/"), h_esc(a.score_probabilities[j].label)));
+            out = h_cat(out, h_cat(h_lit("="), h_bits(a.score_probabilities[j].bits)));
+            j = j + 1;
+        }
+        out = h_cat(out, h_cat(h_lit(" conf="), h_bits(a.confidence_bits)));
+        return out;
+    };
+    out = h_cat(out, h_cat(h_lit(" refusal "), h_opt_str2(a.has_message, a.message)));
+    return out;
+}
+
+fn h_answers(r: &PmdAnswersResult) {
+    if !r.ok {
+        h_line(h_error(&r.error));
+        return;
+    };
+    h_line(h_lit("ok"));
+    let i: i64 = 0;
+    while i < len(r.answers) {
+        h_line(h_answer(&r.answers[i]));
+        i = i + 1;
+    }
+}
+
+fn h_img(model: string, prompt: string) -> PmdImageRequest {
+    return pmd_image_request_new(h_lit(model), h_lit(prompt));
+}
+
+fn h_set_native(r: &PmdImageRequest, json: string) {
+    r.has_native = true;
+    r.native = h_j(json);
+}
+
+fn h_shape(aspect: string, resolution: string) -> PmdShape {
+    let shape: PmdShape = pmd_shape_none();
+    if !str_eq(aspect, "") {
+        shape.has_aspect = true;
+        shape.aspect = h_lit(aspect);
+    };
+    if !str_eq(resolution, "") {
+        shape.has_resolution = true;
+        shape.resolution = h_lit(resolution);
+    };
+    return shape;
+}
+
+fn h_strs(items: &Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = h_cat(out, h_lit(",")); };
+        out = h_cat(out, h_esc(items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+
+fn h_emit_json(v: JsonT) {
+    let local_v: JsonT = v;
+    h_line(h_json(&local_v));
+}
+
+fn h_emit_json_result(r: PmdJsonResult) {
+    let local_r: PmdJsonResult = r;
+    h_line(h_json_result(&local_r));
+}
+
+fn h_emit_size_result(r: PmdSizeResult) {
+    let local_r: PmdSizeResult = r;
+    h_line(h_size_result(&local_r));
+}
+
+fn h_emit_image_result(r: PmdImageResult) {
+    let local_r: PmdImageResult = r;
+    h_image_result(&local_r);
+}
+
+fn h_emit_interactions_result(r: PmdInteractionsResult) {
+    let local_r: PmdInteractionsResult = r;
+    h_interactions_result(&local_r);
+}
+
+fn h_emit_query_result(r: PmdQueryResult) {
+    let local_r: PmdQueryResult = r;
+    h_query_result(&local_r);
+}
+
+fn h_emit_fields(v: Vec<PmdStrPair>) {
+    let local_v: Vec<PmdStrPair> = v;
+    h_fields(&local_v);
+}
+
+fn h_emit_embedding_result(r: PmdEmbeddingResult) {
+    let local_r: PmdEmbeddingResult = r;
+    h_embedding_result(&local_r);
+}
+
+fn h_emit_answers(r: PmdAnswersResult) {
+    let local_r: PmdAnswersResult = r;
+    h_answers(&local_r);
+}
+
+fn h_emit_merge(a: JsonT, b: JsonT) {
+    let local_a: JsonT = a;
+    let local_b: JsonT = b;
+    h_emit_json(pmd_merge(&local_a, &local_b));
+}
+
+fn h_emit_merge2(a: JsonT, b: JsonT, c: JsonT) {
+    let local_a: JsonT = a;
+    let local_b: JsonT = b;
+    let local_c: JsonT = c;
+    let mid: JsonT = pmd_merge(&local_a, &local_b);
+    h_emit_json(pmd_merge(&mid, &local_c));
+}
+
+fn h_emit_exact(route: &PmdRoute, aspect: string, resolution: string, limits: &PmdLimits) {
+    let shape: PmdShape = h_shape(aspect, resolution);
+    h_emit_size_result(pmd_exact(route, &shape, limits));
+}
+
+fn h_emit_describe(width: i64, height: i64) {
+    let size: PmdSize = PmdSize { width: width, height: height };
+    h_line(h_esc(pmd_describe_size(&size)));
+}
+
+fn h_emit_decode_images(has_format: bool, format: string, route: &PmdRoute, body: JsonT) {
+    let local_body: JsonT = body;
+    h_emit_image_result(pmd_decode_images(has_format, h_lit(format), route, &local_body));
+}
+
+fn h_emit_interactions_decode(provider: string, route: &PmdRoute, body: JsonT) {
+    let local_body: JsonT = body;
+    h_emit_interactions_result(pmd_decode_interactions_images(h_lit(provider), route, &local_body));
+}
+
+fn h_emit_status(body: JsonT) {
+    let local_body: JsonT = body;
+    h_line(h_esc(pmd_interactions_status(&local_body)));
+}
+
+fn h_emit_errors(body: JsonT) {
+    let local_body: JsonT = body;
+    h_line(h_errors_line(&local_body));
+}
+
+fn h_emit_event(body: JsonT) {
+    let local_body: JsonT = body;
+    let r: PmdSpeechEventResult = pmd_decode_speech_event(&local_body);
+    h_line(h_event_line(&r));
+}
+
+fn h_emit_transcription_decode(route: &PmdRoute, body: JsonT) {
+    let local_body: JsonT = body;
+    let r: PmdTranscriptionResult = pmd_decode_transcription(route, &local_body);
+    h_line(h_transcription_line(&r));
+}
+
+fn h_emit_assemblyai(body: JsonT) {
+    let local_body: JsonT = body;
+    h_line(pmd_i64_s(pmd_assemblyai_job_status(&local_body)));
+}
+
+fn h_emit_openai_emb(body: JsonT) {
+    let local_body: JsonT = body;
+    h_emit_embedding_result(pmd_decode_openai_embeddings(&local_body));
+}
+
+fn h_emit_google_emb(body: JsonT) {
+    let local_body: JsonT = body;
+    h_emit_embedding_result(pmd_decode_google_embeddings(&local_body));
+}
+
+fn h_emit_cohere_emb(body: JsonT) {
+    let local_body: JsonT = body;
+    h_emit_embedding_result(pmd_decode_cohere_embeddings(&local_body));
+}
+
+fn h_emit_decisions_decode(route: &PmdRoute, questions: &Vec<PmdQuestion>, body: JsonT) {
+    let local_body: JsonT = body;
+    h_emit_answers(pmd_decode_decisions(route, questions, &local_body));
+}
+
+fn h_emit_cf_unwrap(body: JsonT) {
+    let local_body: JsonT = body;
+    h_line(h_opt_json(pmd_cloudflare_decisions_unwrap(&local_body)));
+}
+
+fn h_emit_cf_body(body: JsonT) {
+    let local_body: JsonT = body;
+    h_emit_json(pmd_cloudflare_decisions_body(h_lit("cf-model"), &local_body));
+}
+
+fn h_emit_decisions_body(model: string, input: &Vec<PmdDecisionPart>, questions: &Vec<PmdQuestion>, has_native: bool, native: JsonT) {
+    let local_native: JsonT = native;
+    h_emit_json(pmd_openai_decisions_body(h_lit(model), input, questions, has_native, &local_native));
+}
+
+
+fn h_emit_fit_line(aspect: string, resolution: string, limits: &PmdLimits) {
+    let shape: PmdShape = h_shape(aspect, resolution);
+    h_line(h_fit_line(&shape, limits));
+}
+
+fn h_emit_target_pixels(aspect: string, resolution: string) {
+    let shape: PmdShape = h_shape(aspect, resolution);
+    h_line(h_bits(f64_to_bits(pmd_target_pixels(&shape))));
+}
+
+
+fn h_emit_nearest_line(aspect: string, resolution: string, sizes: &Vec<PmdSize>) {
+    let shape: PmdShape = h_shape(aspect, resolution);
+    h_line(h_nearest_line(&shape, sizes));
+}
+
+fn h_case_routes() {
+    h_case("routes-kinds");
+    h_line(pmd_kind_name(PmdKind::PmdImage));
+    h_line(pmd_kind_name(PmdKind::PmdSpeech));
+    h_line(pmd_kind_name(PmdKind::PmdTranscription));
+    h_line(pmd_kind_name(PmdKind::PmdEmbedding));
+    h_line(pmd_kind_name(PmdKind::PmdDecision));
+    h_case("routes-all");
+    let routes: Vec<PmdRoute> = pmd_routes();
+    let i: i64 = 0;
+    while i < len(routes) {
+        h_line(h_route(&routes[i]));
+        i = i + 1;
+    }
+    h_case("routes-find");
+    h_line(h_find_route("openai-images"));
+    h_line(h_find_route("google-images"));
+    h_line(h_find_route("interactions-images"));
+    h_line(h_find_route("system-one"));
+    h_line(h_find_route("openai-embeddings"));
+    h_line(h_find_route("nope"));
+    h_line(h_find_route(""));
+    h_case("routes-of-kind");
+    h_line(h_routes_of_kind(PmdKind::PmdImage));
+    h_line(h_routes_of_kind(PmdKind::PmdSpeech));
+    h_line(h_routes_of_kind(PmdKind::PmdTranscription));
+    h_line(h_routes_of_kind(PmdKind::PmdEmbedding));
+    h_line(h_routes_of_kind(PmdKind::PmdDecision));
+}
+
+fn h_find_route(id: string) -> Str {
+    let found: Option<PmdRoute> = pmd_find_route(h_lit(id));
+    return match found {
+        Some(r) => { h_route(&r) },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_routes_of_kind(kind: PmdKind) -> Str {
+    let routes: Vec<PmdRoute> = pmd_routes_of_kind(kind);
+    let out: Str = pmd_i64_s(len(routes));
+    let i: i64 = 0;
+    while i < len(routes) {
+        out = h_cat(out, h_cat(h_lit(" "), h_esc(routes[i].id)));
+        out = h_cat(out, h_cat(h_lit("/"), h_esc(routes[i].provider)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_case_paths() {
+    h_case("paths");
+    h_line(h_esc(pmd_fill_path(h_lit("/models/{model}:generateContent"), h_lit("gemini-2.5"), h_lit(""))));
+    h_line(h_esc(pmd_fill_path(h_lit("/v1/text-to-speech/{voice}"), h_lit("m"), h_lit("v1"))));
+    h_line(h_esc(pmd_fill_path(h_lit("/{model}/{model}/{voice}"), h_lit("a{voice}b"), h_lit("z"))));
+    h_line(h_esc(pmd_fill_path(h_lit("/{voice}"), h_lit("m"), h_lit("{model}"))));
+    h_line(h_esc(pmd_fill_path(h_lit(""), h_lit("m"), h_lit("v"))));
+    h_line(h_esc(pmd_fill_path(h_lit("{mode}"), h_lit("m"), h_lit("v"))));
+    let openai: PmdRoute = pmd_route_get("openai-images");
+    h_line(h_esc(pmd_path_of(&openai, h_lit("m"), h_lit("v"), false)));
+    h_line(h_esc(pmd_path_of(&openai, h_lit("m"), h_lit("v"), true)));
+    let google: PmdRoute = pmd_route_get("google-images");
+    h_line(h_esc(pmd_path_of(&google, h_lit("g-1"), h_lit("v"), true)));
+    let cf: PmdRoute = pmd_route_get("cloudflare-workers-ai-images");
+    h_line(h_esc(pmd_path_of(&cf, h_lit("@cf/x"), h_lit("v"), false)));
+}
+
+fn h_case_merge() {
+    h_case("merge");
+    h_emit_merge(h_j("{\"a\":1,\"b\":{\"x\":1,\"y\":2}}"), h_j("{\"b\":{\"y\":3,\"z\":4},\"c\":5}"));
+    h_emit_merge(h_j("{\"a\":{\"x\":1}}"), h_j("{\"a\":7}"));
+    h_emit_merge(h_j("{\"a\":7}"), h_j("{\"a\":{\"x\":1}}"));
+    h_emit_merge(h_j("[1,2]"), h_j("{\"a\":1}"));
+    h_emit_merge(h_j("{\"a\":1}"), h_j("[3]"));
+    h_emit_merge(h_j("{\"a\":1}"), h_j("null"));
+    h_emit_merge(h_j("{\"a\":{\"n\":{\"p\":1,\"q\":2}}}"), h_j("{\"a\":{\"n\":{\"q\":9}}}"));
+    h_emit_merge(h_j("{}"), h_j("{}"));
+    h_case_merge_dup();
+}
+
+fn h_num_field(key: string, num: string) -> JsonTField {
+    return JsonTField { key: h_lit(key), value: JsonT::JNumber(h_lit(num)) };
+}
+
+fn h_dup_base() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_num_field("a", "1"));
+    fields.push(h_num_field("b", "2"));
+    fields.push(JsonTField { key: h_lit("a"), value: JsonT::JObject(h_dup_inner()) });
+    return JsonT::JObject(fields);
+}
+
+fn h_case_merge_dup() {
+    h_case("merge-dup");
+    h_emit_merge(h_dup_base(), h_j("{\"a\":{\"y\":5}}"));
+    h_emit_merge(h_dup_base(), h_j("{\"a\":9}"));
+    h_case_merge_dup2();
+}
+
+fn h_case_merge_dup2() {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(h_num_field("a", "1"));
+    fields.push(h_num_field("a", "2"));
+    h_emit_merge(h_j("{\"b\":0}"), JsonT::JObject(fields));
+}
+
+fn h_dup_inner() -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: h_lit("x"), value: JsonT::JNumber(h_lit("1")) });
+    return fields;
+}
+
+fn h_case_sizing_basics() {
+    h_case("tier");
+    h_line(h_optf(pmd_tier(h_lit("1K"))));
+    h_line(h_optf(pmd_tier(h_lit("2k"))));
+    h_line(h_optf(pmd_tier(h_lit("0.5K"))));
+    h_line(h_optf(pmd_tier(h_lit("0.75K"))));
+    h_line(h_optf(pmd_tier(h_lit("1.5K"))));
+    h_line(h_optf(pmd_tier(h_lit("4K"))));
+    h_line(h_optf(pmd_tier(h_lit("10K"))));
+    h_line(h_optf(pmd_tier(h_lit("K"))));
+    h_line(h_optf(pmd_tier(h_lit("k"))));
+    h_line(h_optf(pmd_tier(h_lit("abc"))));
+    h_line(h_optf(pmd_tier(h_lit("1KK"))));
+    h_line(h_optf(pmd_tier(h_lit(" 1K"))));
+    h_line(h_optf(pmd_tier(h_lit("infK"))));
+    h_line(h_optf(pmd_tier(h_lit("-1K"))));
+    h_line(h_optf(pmd_tier(h_lit("1e1K"))));
+    h_line(h_optf(pmd_tier(h_lit("512"))));
+    h_line(h_optf(pmd_tier(h_lit(""))));
+    h_case("aspect-ratio");
+    h_line(h_ratio("16:9"));
+    h_line(h_ratio("1:1"));
+    h_line(h_ratio("0:9"));
+    h_line(h_ratio("9:0"));
+    h_line(h_ratio("a:b"));
+    h_line(h_ratio("1:2:3"));
+    h_line(h_ratio(":"));
+    h_line(h_ratio("-1:2"));
+    h_line(h_ratio("inf:1"));
+    h_line(h_ratio("nan:1"));
+    h_line(h_ratio("1e2:1"));
+    h_line(h_ratio("3.5:2"));
+    h_case("target-pixels");
+    h_emit_target_pixels("", "");
+    h_emit_target_pixels("16:9", "2K");
+    h_emit_target_pixels("", "0.5K");
+    h_emit_target_pixels("", "abc");
+    h_emit_target_pixels("", "infK");
+}
+
+fn h_ratio(aspect: string) -> Str {
+    let shape: PmdShape = PmdShape {
+        has_aspect: true,
+        aspect: h_lit(aspect),
+        has_resolution: false,
+        resolution: h_lit(""),
+    };
+    return h_bits(f64_to_bits(pmd_aspect_ratio(&shape)));
+}
+
+fn h_fit_line(shape: &PmdShape, limits: &PmdLimits) -> Str {
+    let size: PmdSize = pmd_fit(shape, limits);
+    return pmd_size_string(&size);
+}
+
+fn h_case_fit() {
+    h_case("fit");
+    let l16: PmdLimits = pmd_limits(16);
+    h_emit_fit_line("1:1", "", &l16);
+    h_emit_fit_line("16:9", "", &l16);
+    h_emit_fit_line("16:9", "2K", &l16);
+    h_emit_fit_line("9:16", "0.5K", &l16);
+    h_emit_fit_line("3:2", "4K", &l16);
+    h_emit_fit_line("21:9", "1K", &l16);
+    h_emit_fit_line("nan:1", "", &l16);
+    h_emit_fit_line("-1:2", "", &l16);
+    h_emit_fit_line("100:1", "", &l16);
+    h_emit_fit_line("1:100", "", &l16);
+    h_emit_fit_line("", "0.5K", &l16);
+    h_emit_fit_line("4:3", "abc", &l16);
+    let l8: PmdLimits = pmd_limits(8);
+    h_emit_fit_line("16:9", "2K", &l8);
+    let lmin: PmdLimits = pmd_limits(16);
+    lmin.has_min_edge = true;
+    lmin.min_edge = 512;
+    lmin.has_max_edge = true;
+    lmin.max_edge = 2048;
+    h_emit_fit_line("16:9", "0.5K", &lmin);
+    h_emit_fit_line("16:9", "4K", &lmin);
+    let lpix: PmdLimits = pmd_limits(16);
+    lpix.has_min_pixels = true;
+    lpix.min_pixels = 655360;
+    lpix.has_max_pixels = true;
+    lpix.max_pixels = 8294400;
+    lpix.has_max_edge = true;
+    lpix.max_edge = 3840;
+    lpix.has_max_ratio = true;
+    lpix.max_ratio_bits = f64_to_bits(3.0);
+    h_emit_fit_line("16:9", "1K", &lpix);
+    h_emit_fit_line("10:1", "2K", &lpix);
+    h_emit_fit_line("1:10", "0.5K", &lpix);
+    h_emit_fit_line("3:1", "4K", &lpix);
+    let l32: PmdLimits = pmd_limits(32);
+    l32.has_min_edge = true;
+    l32.min_edge = 1024;
+    l32.has_max_edge = true;
+    l32.max_edge = 2048;
+    l32.has_max_pixels = true;
+    l32.max_pixels = 4194304;
+    h_emit_fit_line("1:1", "1K", &l32);
+    h_emit_fit_line("16:9", "2K", &l32);
+    h_emit_fit_line("2:3", "", &l32);
+}
+
+fn h_case_nearest_describe() {
+    h_case("nearest");
+    let sizes: Vec<PmdSize> = Vec::new();
+    sizes.push(PmdSize { width: 1024, height: 1024 });
+    sizes.push(PmdSize { width: 1536, height: 1024 });
+    sizes.push(PmdSize { width: 1024, height: 1536 });
+    h_emit_nearest_line("3:2", "", &sizes);
+    h_emit_nearest_line("2:3", "", &sizes);
+    h_emit_nearest_line("1:1", "2K", &sizes);
+    h_emit_nearest_line("16:9", "", &sizes);
+    h_emit_nearest_line("", "", &sizes);
+    let empty: Vec<PmdSize> = Vec::new();
+    h_emit_nearest_line("1:1", "", &empty);
+    let tie: Vec<PmdSize> = Vec::new();
+    tie.push(PmdSize { width: 1000, height: 1000 });
+    tie.push(PmdSize { width: 2000, height: 2000 });
+    h_emit_nearest_line("1:1", "1K", &tie);
+    h_case("describe");
+    h_emit_describe(1024, 768);
+    h_emit_describe(100, 3);
+    h_emit_describe(3, 100);
+    h_emit_describe(0, 5);
+    h_emit_describe(5, 0);
+    h_emit_describe(2736, 1536);
+    h_emit_describe(32, 32);
+    h_emit_describe(33, 32);
+    h_emit_describe(12345, 678);
+    h_emit_describe(1000000, 3);
+}
+
+fn h_nearest_line(shape: &PmdShape, sizes: &Vec<PmdSize>) -> Str {
+    let near: Option<PmdSize> = pmd_nearest(shape, sizes);
+    return match near {
+        Some(s) => { pmd_size_string(&s) },
+        None => { h_lit("-") }
+    };
+}
+
+fn h_case_exact() {
+    h_case("exact");
+    let route: PmdRoute = pmd_route_get("zai-images");
+    let l16: PmdLimits = pmd_limits(16);
+    h_emit_exact(&route, "", "", &l16);
+    h_emit_exact(&route, "1:1", "", &l16);
+    h_emit_exact(&route, "16:9", "2K", &l16);
+    let ltight: PmdLimits = pmd_limits(16);
+    ltight.has_min_edge = true;
+    ltight.min_edge = 512;
+    ltight.has_max_edge = true;
+    ltight.max_edge = 2048;
+    ltight.has_max_pixels = true;
+    ltight.max_pixels = 2097152;
+    h_emit_exact(&route, "21:9", "4K", &ltight);
+    h_emit_exact(&route, "21:9", "", &ltight);
+    h_emit_exact(&route, "", "abc", &l16);
+    h_emit_exact(&route, "16:9", "abc", &l16);
+    h_emit_exact(&route, "", "0.5K", &ltight);
+    h_emit_exact(&route, "1:100", "", &ltight);
+}
+
+fn h_case_openai_images() {
+    h_case("openai-images-basic");
+    let r1: PmdImageRequest = h_img("gpt-image-1", "a cat");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r1));
+    let r2: PmdImageRequest = h_img("gpt-image-1", "a cat");
+    r2.has_aspect = true;
+    r2.aspect = h_lit("3:2");
+    r2.has_n = true;
+    r2.n = 2;
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r2));
+    let r3: PmdImageRequest = h_img("dall-e-3", "x");
+    r3.has_aspect = true;
+    r3.aspect = h_lit("9:16");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r3));
+    let r4: PmdImageRequest = h_img("dall-e-2", "x");
+    r4.has_resolution = true;
+    r4.resolution = h_lit("0.5K");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r4));
+    let r5: PmdImageRequest = h_img("gpt-image-2", "x");
+    r5.has_aspect = true;
+    r5.aspect = h_lit("16:9");
+    r5.has_resolution = true;
+    r5.resolution = h_lit("2K");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r5));
+    let r6: PmdImageRequest = h_img("chatgpt-image-latest", "x");
+    r6.has_aspect = true;
+    r6.aspect = h_lit("2:3");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r6));
+    let r7: PmdImageRequest = h_img("acme/gpt-image-1", "x");
+    r7.has_aspect = true;
+    r7.aspect = h_lit("3:2");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai-compatible"), false, h_lit(""), false, h_lit(""), &r7));
+    let r8: PmdImageRequest = h_img("some-model", "x");
+    r8.has_aspect = true;
+    r8.aspect = h_lit("4:3");
+    h_emit_json_result(pmd_openai_images_body(h_lit("azure"), false, h_lit(""), false, h_lit(""), &r8));
+}
+
+fn h_case_openai_images_refs() {
+    h_case("openai-images-refs");
+    let r1: PmdImageRequest = h_img("gpt-image-1", "edit");
+    r1.images.push(h_lit("file_abc"));
+    r1.images.push(h_lit("https://x/y.png"));
+    r1.images.push(h_lit("data:image/png;base64,AAAA"));
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r1));
+    let r2: PmdImageRequest = h_img("gpt-image-1", "edit");
+    r2.images.push(h_lit("file_abc"));
+    r2.has_mask = true;
+    r2.mask = h_lit("file_mask");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r2));
+    let r3: PmdImageRequest = h_img("gpt-image-1", "edit");
+    r3.has_mask = true;
+    r3.mask = h_lit("file_mask");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r3));
+    let r4: PmdImageRequest = h_img("gpt-image-1", "edit");
+    r4.images.push(h_lit("https://x/y.png"));
+    h_set_native(&r4, "{\"mask\":{\"data\":\"QUJD\",\"mime\":\"image/webp\"}}");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r4));
+    let r5: PmdImageRequest = h_img("gpt-image-1", "edit");
+    r5.images.push(h_lit("https://x/y.png"));
+    h_set_native(&r5, "{\"mask\":{\"uri\":\"file_m2\"}}");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r5));
+    let r6: PmdImageRequest = h_img("gpt-image-1", "edit");
+    r6.images.push(h_lit("https://x/y.png"));
+    h_set_native(&r6, "{\"mask\":\"https://m/1.png\"}");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r6));
+    h_case("openai-images-hosts");
+    let r7: PmdImageRequest = h_img("gpt-image-1", "edit");
+    r7.images.push(h_lit("file_abc"));
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), true, h_lit("https://chatgpt.com/backend"), false, h_lit(""), &r7));
+    let r8: PmdImageRequest = h_img("gpt-image-1", "edit");
+    r8.images.push(h_lit("file_abc"));
+    r8.images.push(h_lit("file_def"));
+    h_emit_json_result(pmd_openai_images_body(h_lit("deepinfra"), false, h_lit(""), false, h_lit(""), &r8));
+    let r9: PmdImageRequest = h_img("gpt-image-1", "edit");
+    r9.images.push(h_lit("file_abc"));
+    h_emit_json_result(pmd_openai_images_body(h_lit("deepinfra"), false, h_lit(""), false, h_lit(""), &r9));
+}
+
+fn h_case_openai_images_sizing() {
+    h_case("openai-images-openrouter");
+    let r1: PmdImageRequest = h_img("google/gemini-image", "x");
+    r1.has_aspect = true;
+    r1.aspect = h_lit("16:9");
+    r1.has_resolution = true;
+    r1.resolution = h_lit("0.5K");
+    r1.images.push(h_lit("https://x/y.png"));
+    h_emit_json_result(pmd_openai_images_body(h_lit("openrouter"), false, h_lit(""), false, h_lit(""), &r1));
+    let r2: PmdImageRequest = h_img("m", "x");
+    r2.has_resolution = true;
+    r2.resolution = h_lit("0.75K");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openrouter"), false, h_lit(""), false, h_lit(""), &r2));
+    let r3: PmdImageRequest = h_img("m", "x");
+    r3.has_resolution = true;
+    r3.resolution = h_lit("3K");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openrouter"), false, h_lit(""), false, h_lit(""), &r3));
+    let r4: PmdImageRequest = h_img("m", "x");
+    r4.has_resolution = true;
+    r4.resolution = h_lit("1.5k");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openrouter"), false, h_lit(""), false, h_lit(""), &r4));
+    let r5: PmdImageRequest = h_img("m", "x");
+    r5.images.push(h_lit("https://x/y.png"));
+    r5.has_mask = true;
+    r5.mask = h_lit("file_m");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openrouter"), false, h_lit(""), false, h_lit(""), &r5));
+    h_case("openai-images-vercel");
+    let r6: PmdImageRequest = h_img("spacexai/grok-2-image", "x");
+    r6.has_aspect = true;
+    r6.aspect = h_lit("16:9");
+    r6.has_resolution = true;
+    r6.resolution = h_lit("2K");
+    h_emit_json_result(pmd_openai_images_body(h_lit("vercel-ai-gateway"), false, h_lit(""), false, h_lit(""), &r6));
+    let r7: PmdImageRequest = h_img("xai/grok", "x");
+    r7.has_resolution = true;
+    r7.resolution = h_lit("1K");
+    h_emit_json_result(pmd_openai_images_body(h_lit("vercel-ai-gateway"), false, h_lit(""), false, h_lit(""), &r7));
+    let r8: PmdImageRequest = h_img("openai/gpt-image-1", "x");
+    r8.has_aspect = true;
+    r8.aspect = h_lit("3:2");
+    h_emit_json_result(pmd_openai_images_body(h_lit("vercel-ai-gateway"), false, h_lit(""), false, h_lit(""), &r8));
+    let r9: PmdImageRequest = h_img("xai/grok", "x");
+    h_emit_json_result(pmd_openai_images_body(h_lit("vercel-ai-gateway"), false, h_lit(""), false, h_lit(""), &r9));
+}
+
+fn h_case_openai_images_native() {
+    h_case("openai-images-native");
+    let r1: PmdImageRequest = h_img("gpt-image-1", "x");
+    h_set_native(&r1, "{\"outputFormat\":\"webp\",\"outputCompression\":80,\"quality\":\"high\"}");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r1));
+    let r2: PmdImageRequest = h_img("gpt-image-1", "x");
+    h_set_native(&r2, "{\"outputFormat\":\"webp\",\"output_format\":\"png\"}");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r2));
+    let r3: PmdImageRequest = h_img("gpt-image-1", "x");
+    h_set_native(&r3, "{\"partialImages\":2,\"background\":\"transparent\"}");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r3));
+    let r4: PmdImageRequest = h_img("gpt-image-1", "x");
+    r4.has_aspect = true;
+    r4.aspect = h_lit("1:1");
+    h_set_native(&r4, "{\"size\":\"1024x1024\"}");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r4));
+    let r5: PmdImageRequest = h_img("gpt-image-1", "x");
+    h_set_native(&r5, "{\"size\":\"512x512\"}");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r5));
+    h_case("openai-images-response-format");
+    let r6: PmdImageRequest = h_img("gpt-image-1", "x");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai-compatible"), false, h_lit(""), true, h_lit("b64_json"), &r6));
+    let r7: PmdImageRequest = h_img("gpt-image-1", "x");
+    h_set_native(&r7, "{\"response_format\":null}");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai-compatible"), false, h_lit(""), true, h_lit("b64_json"), &r7));
+    let r8: PmdImageRequest = h_img("gpt-image-1", "x");
+    h_set_native(&r8, "{\"response_format\":\"url\"}");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai-compatible"), false, h_lit(""), true, h_lit("b64_json"), &r8));
+    let r9: PmdImageRequest = h_img("gpt-image-1", "x");
+    h_set_native(&r9, "[1,2]");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r9));
+    let r10: PmdImageRequest = h_img("gpt-image-1", "x");
+    h_set_native(&r10, "{\"style\":{\"nested\":1},\"model\":\"override\"}");
+    h_emit_json_result(pmd_openai_images_body(h_lit("openai"), false, h_lit(""), false, h_lit(""), &r10));
+}
+
+fn h_case_xai_zai() {
+    h_case("xai-images");
+    let r1: PmdImageRequest = h_img("grok-2-image", "x");
+    h_emit_json(pmd_xai_images_body(&r1));
+    let r2: PmdImageRequest = h_img("grok-2-image", "x");
+    r2.images.push(h_lit("https://x/y.png"));
+    r2.has_aspect = true;
+    r2.aspect = h_lit("16:9");
+    r2.has_resolution = true;
+    r2.resolution = h_lit("2K");
+    h_emit_json(pmd_xai_images_body(&r2));
+    let r3: PmdImageRequest = h_img("grok-2-image", "x");
+    r3.images.push(h_lit("file_a"));
+    r3.images.push(h_lit("https://x/y.png"));
+    r3.has_n = true;
+    r3.n = 3;
+    h_emit_json(pmd_xai_images_body(&r3));
+    let r4: PmdImageRequest = h_img("grok-2-image", "x");
+    h_set_native(&r4, "{\"responseFormat\":\"url\"}");
+    h_emit_json(pmd_xai_images_body(&r4));
+    let r5: PmdImageRequest = h_img("grok-2-image", "x");
+    h_set_native(&r5, "{\"responseFormat\":\"url\",\"response_format\":\"b64_json\"}");
+    h_emit_json(pmd_xai_images_body(&r5));
+    let r6: PmdImageRequest = h_img("grok-2-image", "x");
+    h_set_native(&r6, "[\"x\"]");
+    h_emit_json(pmd_xai_images_body(&r6));
+    let r7: PmdImageRequest = h_img("grok-2-image", "x");
+    r7.has_resolution = true;
+    r7.resolution = h_lit("abc");
+    h_emit_json(pmd_xai_images_body(&r7));
+    h_case("zai-images");
+    let z1: PmdImageRequest = h_img("glm-image", "x");
+    z1.has_aspect = true;
+    z1.aspect = h_lit("16:9");
+    h_emit_json_result(pmd_zai_images_body(&z1));
+    let z2: PmdImageRequest = h_img("cogview-4", "x");
+    z2.has_aspect = true;
+    z2.aspect = h_lit("1:1");
+    z2.has_resolution = true;
+    z2.resolution = h_lit("2K");
+    h_emit_json_result(pmd_zai_images_body(&z2));
+    let z3: PmdImageRequest = h_img("glm-image", "x");
+    z3.images.push(h_lit("https://x/y.png"));
+    h_emit_json_result(pmd_zai_images_body(&z3));
+    let z4: PmdImageRequest = h_img("glm-image", "x");
+    z4.has_n = true;
+    z4.n = 0;
+    h_emit_json_result(pmd_zai_images_body(&z4));
+    let z5: PmdImageRequest = h_img("glm-image", "x");
+    z5.has_n = true;
+    z5.n = 2;
+    h_emit_json_result(pmd_zai_images_body(&z5));
+    let z6: PmdImageRequest = h_img("glm-image", "x");
+    z6.has_aspect = true;
+    z6.aspect = h_lit("21:9");
+    z6.has_resolution = true;
+    z6.resolution = h_lit("4K");
+    h_emit_json_result(pmd_zai_images_body(&z6));
+    let z7: PmdImageRequest = h_img("glm-image", "x");
+    h_set_native(&z7, "{\"userID\":\"u1\",\"quality\":\"hd\"}");
+    h_emit_json_result(pmd_zai_images_body(&z7));
+    let z8: PmdImageRequest = h_img("glm-image", "x");
+    h_set_native(&z8, "{\"userID\":\"u1\",\"user_id\":\"u2\"}");
+    h_emit_json_result(pmd_zai_images_body(&z8));
+}
+
+fn h_case_google_images() {
+    h_case("google-images");
+    let r1: PmdImageRequest = h_img("gemini-2.5-flash-image", "a cat");
+    h_emit_json_result(pmd_google_images_body(&r1));
+    let r2: PmdImageRequest = h_img("gemini-2.5-flash-image", "edit");
+    r2.images.push(h_lit("data:image/jpeg;base64,/9j/AAAA"));
+    r2.images.push(h_lit("data:;base64,AAAA"));
+    r2.has_aspect = true;
+    r2.aspect = h_lit("16:9");
+    r2.has_resolution = true;
+    r2.resolution = h_lit("0.5K");
+    h_emit_json_result(pmd_google_images_body(&r2));
+    let r3: PmdImageRequest = h_img("m", "x");
+    r3.images.push(h_lit("data:image/png;base64"));
+    h_emit_json_result(pmd_google_images_body(&r3));
+    let r4: PmdImageRequest = h_img("m", "x");
+    r4.images.push(h_lit("https://x/y.png"));
+    h_emit_json_result(pmd_google_images_body(&r4));
+    let r5: PmdImageRequest = h_img("m", "x");
+    r5.images.push(h_lit("file_abc"));
+    h_emit_json_result(pmd_google_images_body(&r5));
+    let r6: PmdImageRequest = h_img("m", "x");
+    r6.has_n = true;
+    r6.n = 2;
+    h_emit_json_result(pmd_google_images_body(&r6));
+    let r7: PmdImageRequest = h_img("m", "x");
+    r7.has_n = true;
+    r7.n = 0;
+    h_emit_json_result(pmd_google_images_body(&r7));
+    h_case("google-images-native");
+    let r8: PmdImageRequest = h_img("m", "x");
+    h_set_native(&r8, "{\"thinkingLevel\":\"high\",\"includeThoughts\":true,\"temperature\":0.7}");
+    h_emit_json_result(pmd_google_images_body(&r8));
+    let r9: PmdImageRequest = h_img("m", "x");
+    r9.has_resolution = true;
+    r9.resolution = h_lit("2k");
+    h_set_native(&r9, "{\"imageConfig\":{\"imageSize\":\"4K\"},\"responseModalities\":[\"TEXT\"]}");
+    h_emit_json_result(pmd_google_images_body(&r9));
+    let r10: PmdImageRequest = h_img("m", "x");
+    r10.images.push(h_lit("data:image/webp;charset=x;base64,AAAA"));
+    h_emit_json_result(pmd_google_images_body(&r10));
+}
+
+fn h_case_minimax() {
+    h_case("minimax-images");
+    let r1: PmdImageRequest = h_img("image-01", "x");
+    r1.has_aspect = true;
+    r1.aspect = h_lit("16:9");
+    h_emit_json_result(pmd_minimax_images_body(&r1));
+    let r2: PmdImageRequest = h_img("image-01", "x");
+    r2.has_resolution = true;
+    r2.resolution = h_lit("1K");
+    h_emit_json_result(pmd_minimax_images_body(&r2));
+    let r3: PmdImageRequest = h_img("image-01", "x");
+    r3.has_aspect = true;
+    r3.aspect = h_lit("21:9");
+    h_emit_json_result(pmd_minimax_images_body(&r3));
+    let r4: PmdImageRequest = h_img("image-02", "x");
+    r4.has_aspect = true;
+    r4.aspect = h_lit("21:9");
+    h_emit_json_result(pmd_minimax_images_body(&r4));
+    let r5: PmdImageRequest = h_img("image-01", "x");
+    r5.has_aspect = true;
+    r5.aspect = h_lit("16:9");
+    r5.has_resolution = true;
+    r5.resolution = h_lit("2K");
+    h_emit_json_result(pmd_minimax_images_body(&r5));
+    let r6: PmdImageRequest = h_img("image-02", "x");
+    r6.has_aspect = true;
+    r6.aspect = h_lit("16:9");
+    r6.has_resolution = true;
+    r6.resolution = h_lit("2K");
+    h_emit_json_result(pmd_minimax_images_body(&r6));
+    let r7: PmdImageRequest = h_img("image-01", "x");
+    r7.images.push(h_lit("https://x/1.png"));
+    r7.images.push(h_lit("https://x/2.png"));
+    h_emit_json_result(pmd_minimax_images_body(&r7));
+    let r8: PmdImageRequest = h_img("image-01", "x");
+    r8.images.push(h_lit("https://x/1.png"));
+    r8.has_n = true;
+    r8.n = 2;
+    h_emit_json_result(pmd_minimax_images_body(&r8));
+    let r9: PmdImageRequest = h_img("image-01", "x");
+    r9.has_aspect = true;
+    r9.aspect = h_lit("1:1");
+    h_set_native(&r9, "{\"width\":1024}");
+    h_emit_json_result(pmd_minimax_images_body(&r9));
+    let r10: PmdImageRequest = h_img("image-01", "x");
+    h_set_native(&r10, "{\"responseFormat\":\"url\",\"promptOptimizer\":true}");
+    h_emit_json_result(pmd_minimax_images_body(&r10));
+    let r11: PmdImageRequest = h_img("image-01", "x");
+    r11.has_aspect = true;
+    r11.aspect = h_lit("5:4");
+    h_emit_json_result(pmd_minimax_images_body(&r11));
+    let r12: PmdImageRequest = h_img("image-02", "x");
+    r12.has_aspect = true;
+    r12.aspect = h_lit("5:4");
+    h_emit_json_result(pmd_minimax_images_body(&r12));
+}
+
+fn h_case_meta_alibaba_cloudflare() {
+    h_case("meta-images");
+    let r1: PmdImageRequest = h_img("meta-image-1", "x");
+    r1.has_aspect = true;
+    r1.aspect = h_lit("16:9");
+    r1.images.push(h_lit("https://x/y.png"));
+    h_emit_json_result(pmd_meta_images_body(&r1));
+    let r2: PmdImageRequest = h_img("m", "x");
+    r2.has_aspect = true;
+    r2.aspect = h_lit("1:1");
+    h_set_native(&r2, "{\"size\":\"1024x1024\"}");
+    h_emit_json_result(pmd_meta_images_body(&r2));
+    let r3: PmdImageRequest = h_img("m", "x");
+    h_set_native(&r3, "{\"outputFormat\":\"png\",\"reasoningStrength\":\"low\",\"toolEnablement\":[\"a\"]}");
+    h_emit_json_result(pmd_meta_images_body(&r3));
+    h_case("alibaba-images");
+    let a1: PmdImageRequest = h_img("qwen-image", "x");
+    a1.has_aspect = true;
+    a1.aspect = h_lit("16:9");
+    a1.has_n = true;
+    a1.n = 2;
+    a1.images.push(h_lit("https://x/y.png"));
+    h_emit_json_result(pmd_alibaba_images_body(&a1));
+    let a2: PmdImageRequest = h_img("qwen-image", "x");
+    h_emit_json_result(pmd_alibaba_images_body(&a2));
+    let a3: PmdImageRequest = h_img("qwen-image", "x");
+    h_set_native(&a3, "{\"negativePrompt\":\"blurry\",\"promptExtend\":false,\"seed\":7}");
+    h_emit_json_result(pmd_alibaba_images_body(&a3));
+    let a4: PmdImageRequest = h_img("qwen-image", "x");
+    a4.has_aspect = true;
+    a4.aspect = h_lit("21:9");
+    a4.has_resolution = true;
+    a4.resolution = h_lit("4K");
+    h_emit_json_result(pmd_alibaba_images_body(&a4));
+    let a5: PmdImageRequest = h_img("qwen-image", "x");
+    h_set_native(&a5, "{\"n\":5}");
+    h_emit_json_result(pmd_alibaba_images_body(&a5));
+    h_case("cloudflare-images");
+    let c1: PmdImageRequest = h_img("@cf/black-forest-labs/flux-1-schnell", "x");
+    c1.has_aspect = true;
+    c1.aspect = h_lit("16:9");
+    h_emit_json_result(pmd_cloudflare_images_body(&c1));
+    let c2: PmdImageRequest = h_img("@cf/black-forest-labs/flux-1-schnell", "x");
+    c2.images.push(h_lit("data:image/png;base64,AAAA"));
+    h_emit_json_result(pmd_cloudflare_images_body(&c2));
+    let c3: PmdImageRequest = h_img("@cf/black-forest-labs/flux-1-schnell", "x");
+    c3.images.push(h_lit("https://x/y.png"));
+    h_emit_json_result(pmd_cloudflare_images_body(&c3));
+    let c4: PmdImageRequest = h_img("@cf/black-forest-labs/flux-1-schnell", "x");
+    c4.images.push(h_lit("data:image/png;base64,AAAA"));
+    c4.images.push(h_lit("data:image/png;base64,BBBB"));
+    h_emit_json_result(pmd_cloudflare_images_body(&c4));
+    let c5: PmdImageRequest = h_img("@cf/black-forest-labs/flux-2-dev", "x");
+    c5.images.push(h_lit("data:image/png;base64,AAAA"));
+    c5.images.push(h_lit("data:image/png;base64,BBBB"));
+    h_emit_json_result(pmd_cloudflare_images_body(&c5));
+    let c6: PmdImageRequest = h_img("@cf/black-forest-labs/flux-2-dev", "x");
+    c6.images.push(h_lit("file_abc"));
+    h_emit_json_result(pmd_cloudflare_images_body(&c6));
+    let c7: PmdImageRequest = h_img("m", "x");
+    c7.has_n = true;
+    c7.n = 2;
+    h_emit_json_result(pmd_cloudflare_images_body(&c7));
+    let c8: PmdImageRequest = h_img("m", "x");
+    c8.has_aspect = true;
+    c8.aspect = h_lit("16:9");
+    c8.has_resolution = true;
+    c8.resolution = h_lit("4K");
+    h_emit_json_result(pmd_cloudflare_images_body(&c8));
+    let c9: PmdImageRequest = h_img("m", "x");
+    h_set_native(&c9, "{\"steps\":4}");
+    h_emit_json_result(pmd_cloudflare_images_body(&c9));
+}
+
+fn h_case_interactions_body() {
+    h_case("interactions-body");
+    let r1: PmdImageRequest = h_img("gemini-image", "a cat");
+    h_emit_json_result(pmd_interactions_images_body(&r1));
+    let r2: PmdImageRequest = h_img("gemini-image", "");
+    r2.images.push(h_lit("data:image/jpeg;base64,/9j/AAAA"));
+    r2.images.push(h_lit("https://x/pic.webp"));
+    r2.images.push(h_lit("gs://bucket/pic.jpg"));
+    r2.images.push(h_lit("file_ref"));
+    r2.has_aspect = true;
+    r2.aspect = h_lit("3:2");
+    r2.has_resolution = true;
+    r2.resolution = h_lit("0.5K");
+    h_emit_json_result(pmd_interactions_images_body(&r2));
+    let r3: PmdImageRequest = h_img("m", "x");
+    r3.images.push(h_lit("data:image/png;base64"));
+    h_emit_json_result(pmd_interactions_images_body(&r3));
+    let r4: PmdImageRequest = h_img("m", "x");
+    r4.has_n = true;
+    r4.n = 2;
+    h_emit_json_result(pmd_interactions_images_body(&r4));
+    h_case("interactions-body-mask");
+    let r5: PmdImageRequest = h_img("m", "edit");
+    r5.images.push(h_lit("https://x/base.png"));
+    h_set_native(&r5, "{\"mask\":\"https://x/mask.png\"}");
+    h_emit_json_result(pmd_interactions_images_body(&r5));
+    let r6: PmdImageRequest = h_img("m", "edit");
+    r6.images.push(h_lit("https://x/base.png"));
+    r6.images.push(h_lit("https://x/second.png"));
+    h_set_native(&r6, "{\"mask\":{\"data\":\"QUJD\",\"mediaType\":\"image/jpeg\"}}");
+    h_emit_json_result(pmd_interactions_images_body(&r6));
+    let r7: PmdImageRequest = h_img("m", "edit");
+    h_set_native(&r7, "{\"mask\":\"https://x/mask.png\"}");
+    h_emit_json_result(pmd_interactions_images_body(&r7));
+    let r8: PmdImageRequest = h_img("m", "edit");
+    r8.images.push(h_lit("https://x/base.png"));
+    h_set_native(&r8, "{\"mask\":42}");
+    h_emit_json_result(pmd_interactions_images_body(&r8));
+    let r9: PmdImageRequest = h_img("m", "edit");
+    r9.images.push(h_lit("https://x/base.png"));
+    h_set_native(&r9, "{\"mask\":{},\"imageAnnotations\":[[{\"type\":\"image_metadata\",\"reference_type\":\"base_image\"}]]}");
+    h_emit_json_result(pmd_interactions_images_body(&r9));
+    h_case("interactions-body-annotations");
+    let r10: PmdImageRequest = h_img("m", "edit");
+    r10.images.push(h_lit("https://x/a.png"));
+    r10.images.push(h_lit("https://x/b.png"));
+    h_set_native(&r10, "{\"imageAnnotations\":[[{\"type\":\"note\",\"text\":\"first\"}],\"bad\",[{\"type\":\"note\",\"text\":\"third\"}]]}");
+    h_emit_json_result(pmd_interactions_images_body(&r10));
+    let r11: PmdImageRequest = h_img("m", "edit");
+    r11.images.push(h_lit("https://x/a.png"));
+    h_set_native(&r11, "{\"mask\":\"https://x/m.png\",\"imageAnnotations\":[[{\"type\":\"image_metadata\",\"reference_type\":\"other\"}]]}");
+    h_emit_json_result(pmd_interactions_images_body(&r11));
+    h_case("interactions-body-format");
+    let r12: PmdImageRequest = h_img("m", "x");
+    r12.has_aspect = true;
+    r12.aspect = h_lit("1:1");
+    h_set_native(&r12, "{\"response_format\":{\"image_size\":\"4K\",\"extra\":1},\"temperature\":0.5}");
+    h_emit_json_result(pmd_interactions_images_body(&r12));
+    let r13: PmdImageRequest = h_img("m", "x");
+    h_set_native(&r13, "{\"response_format\":[{\"type\":\"text\"},{\"type\":\"image\",\"aspect_ratio\":\"16:9\"}]}");
+    h_emit_json_result(pmd_interactions_images_body(&r13));
+    let r14: PmdImageRequest = h_img("m", "x");
+    h_set_native(&r14, "{\"response_format\":\"b64\"}");
+    h_emit_json_result(pmd_interactions_images_body(&r14));
+}
+
+fn h_case_interactions_decode() {
+    h_case("interactions-status");
+    h_emit_status(h_j("{\"status\":\"queued\"}"));
+    h_emit_status(h_j("{\"status\":\"in_progress\"}"));
+    h_emit_status(h_j("{\"status\":\"requires_continuation\"}"));
+    h_emit_status(h_j("{\"status\":\"requires_action\"}"));
+    h_emit_status(h_j("{\"status\":\"completed\"}"));
+    h_emit_status(h_j("{\"status\":\"incomplete\"}"));
+    h_emit_status(h_j("{\"status\":\"idle\"}"));
+    h_emit_status(h_j("{\"status\":\"budget_exceeded\"}"));
+    h_emit_status(h_j("{\"status\":\"failed\"}"));
+    h_emit_status(h_j("{\"status\":\"cancelled\"}"));
+    h_emit_status(h_j("{\"status\":\"weird\"}"));
+    h_emit_status(h_j("{}"));
+    h_emit_status(h_j("{\"status\":3}"));
+    h_case("interactions-errors");
+    h_emit_errors(h_j("{\"errors\":[{\"code\":\"google/image-safety\",\"message\":\" blocked \"},{\"code\":\"RECITATION\"},{\"message\":\"no code\"},{\"code\":\"a/b/c-d\",\"message\":\"m\"}]}"));
+    h_emit_errors(h_j("{\"errors\":\"nope\"}"));
+    h_emit_errors(h_j("{}"));
+    h_emit_errors(h_j("{\"errors\":[{\"code\":\"\",\"message\":\"\"}]}"));
+}
+
+fn h_errors_line(body: &JsonT) -> Str {
+    let errors: Vec<PmdStrPair> = pmd_interactions_errors(body);
+    let out: Str = pmd_i64_s(len(errors));
+    let i: i64 = 0;
+    while i < len(errors) {
+        out = h_cat(out, h_cat(h_lit(" "), h_esc(errors[i].first)));
+        out = h_cat(out, h_cat(h_lit("="), h_esc(errors[i].second)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_case_interactions_decode2() {
+    h_case("interactions-decode");
+    let route: PmdRoute = pmd_route_get("interactions-images");
+    h_emit_interactions_decode("google", &route, h_j("{\"id\":\"int_1\",\"model\":\"m\",\"status\":\"completed\",\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"image\",\"data\":\"QUJD\",\"mime_type\":\"image/png\"},{\"type\":\"text\",\"text\":\" hello \"},{\"type\":\"image\",\"uri\":\"https://x/y.png\"},{\"type\":\"image\",\"uri\":\"gs://b/z.png\",\"mime_type\":\"image/webp\"}]},{\"type\":\"user_input\",\"content\":[{\"type\":\"image\",\"data\":\"XXXX\"}]}]}"));
+    h_emit_interactions_decode("google", &route, h_j("{\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"image\",\"data\":\"QUJD\"},{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"text\",\"text\":\"  \"},{\"type\":\"text\",\"text\":\"two\"}]}],\"usage\":{\"total_input_tokens\":100,\"total_cached_tokens\":30,\"total_output_tokens\":50,\"total_thought_tokens\":10,\"total_tokens\":160,\"output_tokens_by_modality\":[{\"modality\":\"text\",\"tokens\":5},{\"modality\":\"image\",\"tokens\":42}]}}"));
+    h_emit_interactions_decode("vertex", &route, h_j("{\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"image\",\"uri\":\"http://x/y.png\"}]}],\"usage\":{\"total_input_tokens\":10,\"total_cached_tokens\":25,\"total_thought_tokens\":7}}"));
+    h_emit_interactions_decode("google", &route, h_j("{\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"image\",\"data\":\"QUJD\"}]}],\"usage\":\"nope\"}"));
+    h_case("interactions-decode-empty");
+    h_emit_interactions_decode("google", &route, h_j("{\"errors\":[{\"code\":\"CONTENT_BLOCKED\",\"message\":\"nope\"}]}"));
+    h_emit_interactions_decode("google", &route, h_j("{\"errors\":[{\"code\":\"x/image-safety\",\"message\":\"bad\"},{\"code\":\"OTHER\",\"message\":\"meh\"}]}"));
+    h_emit_interactions_decode("google", &route, h_j("{\"status\":\"failed\",\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"sorry\"}]}]}"));
+    h_emit_interactions_decode("google", &route, h_j("{}"));
+    h_emit_interactions_decode("google", &route, h_j("{\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"image\"}]}]}"));
+}
+
+fn h_case_b64_sniff() {
+    h_case("valid-base64");
+    h_line(h_bool(pmd_valid_base64(h_lit("QUJD"))));
+    h_line(h_bool(pmd_valid_base64(h_lit("QUE="))));
+    h_line(h_bool(pmd_valid_base64(h_lit("QQ=="))));
+    h_line(h_bool(pmd_valid_base64(h_lit(""))));
+    h_line(h_bool(pmd_valid_base64(h_lit("QUJ"))));
+    h_line(h_bool(pmd_valid_base64(h_lit("QUJ*"))));
+    h_line(h_bool(pmd_valid_base64(h_lit("===="))));
+    h_line(h_bool(pmd_valid_base64(h_lit("AB=C"))));
+    h_line(h_bool(pmd_valid_base64(h_lit("QUJDRA=="))));
+    h_line(h_bool(pmd_valid_base64(h_lit("QUJDRA"))));
+    h_case("sniff");
+    h_line(h_opt_str(pmd_sniff_image_mime(h_lit("iVBORw0KGgo="))));
+    h_line(h_opt_str(pmd_sniff_image_mime(h_lit("/9j/AAAA"))));
+    h_line(h_opt_str(pmd_sniff_image_mime(h_lit("R0lGODlh"))));
+    h_line(h_opt_str(pmd_sniff_image_mime(h_lit("UklGRgAAAABXRUJQ"))));
+    h_line(h_opt_str(pmd_sniff_image_mime(h_lit("QUJD"))));
+    h_line(h_opt_str(pmd_sniff_image_mime(h_lit(""))));
+    h_line(h_opt_str(pmd_sniff_image_mime(h_lit("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=="))));
+}
+
+fn h_case_decode_data() {
+    h_case("decode-images-data");
+    let openai: PmdRoute = pmd_route_get("openai-images");
+    h_emit_decode_images(false, "", &openai, h_j("{\"data\":[{\"b64_json\":\"iVBORw0KGgo=\"},{\"url\":\"https://x/y.png\"}]}"));
+    h_emit_decode_images(false, "", &openai, h_j("{\"output_format\":\"webp\",\"data\":[{\"b64_json\":\"QUJD\"}]}"));
+    h_emit_decode_images(false, "", &openai, h_j("{\"data\":[{\"b64_json\":\"!!\"}]}"));
+    h_emit_decode_images(false, "", &openai, h_j("{\"data\":[{\"b64_json\":\"\",\"url\":\"https://x/y.png\"}]}"));
+    h_emit_decode_images(false, "", &openai, h_j("{\"data\":[{\"url\":\"data:image/jpeg;base64,/9j/AAAA\"}]}"));
+    h_emit_decode_images(false, "", &openai, h_j("{\"data\":[{\"url\":\"data:;base64,AAAA\"}]}"));
+    h_emit_decode_images(false, "", &openai, h_j("{\"data\":[{\"url\":\"data:image/png;base64\"}]}"));
+    h_emit_decode_images(false, "", &openai, h_j("{\"data\":[{\"url\":\"data:image/png;base64,!!!\"}]}"));
+    h_emit_decode_images(false, "", &openai, h_j("{\"data\":[{}]}"));
+    h_emit_decode_images(false, "", &openai, h_j("{\"data\":[]}"));
+    h_emit_decode_images(false, "", &openai, h_j("{\"data\":[{\"url\":\"\"}]}"));
+    h_case("decode-images-meta");
+    let meta: PmdRoute = pmd_route_get("meta-images");
+    h_emit_decode_images(false, "", &meta, h_j("{\"data\":[{\"b64_json\":\"QUJD\"}]}"));
+    h_emit_decode_images(true, "png", &meta, h_j("{\"data\":[{\"b64_json\":\"QUJD\"}]}"));
+    h_emit_decode_images(true, "png", &meta, h_j("{\"output_format\":\"jpeg\",\"data\":[{\"url\":\"https://x/y\"}]}"));
+}
+
+fn h_case_decode_xai_zai() {
+    h_case("decode-images-xai");
+    let xai: PmdRoute = pmd_route_get("xai-images");
+    h_emit_decode_images(false, "", &xai, h_j("{\"data\":[{\"b64_json\":\"QUJD\",\"revised_prompt\":\"better\",\"mime_type\":\"image/png\"},{\"b64_json\":\"QUJD\",\"respect_moderation\":false}]}"));
+    h_emit_decode_images(false, "", &xai, h_j("{\"data\":[{\"b64_json\":\"QUJD\",\"respect_moderation\":false},{\"b64_json\":\"QUJD\"},{\"b64_json\":\"QUJD\",\"respect_moderation\":false},{\"b64_json\":\"QUJD\"},{\"b64_json\":\"QUJD\",\"respect_moderation\":false}]}"));
+    h_emit_decode_images(false, "", &xai, h_j("{\"data\":[{\"b64_json\":\"QUJD\",\"respect_moderation\":false},{\"url\":\"https://x/y\",\"respect_moderation\":false}]}"));
+    h_emit_decode_images(false, "", &xai, h_j("{\"data\":[{\"b64_json\":\"QUJD\",\"respect_moderation\":false,\"revised_prompt\":\"first\"},{\"b64_json\":\"QUJD\"}]}"));
+    h_emit_decode_images(false, "", &xai, h_j("{\"data\":[{\"b64_json\":\"!!\"},{\"b64_json\":\"QUJD\",\"respect_moderation\":false}]}"));
+    h_case("decode-images-zai");
+    let zai: PmdRoute = pmd_route_get("zai-images");
+    h_emit_decode_images(false, "", &zai, h_j("{\"created\":123,\"id\":\"z1\",\"request_id\":\"r1\",\"data\":[{\"url\":\"https://x/y.png\"}],\"content_filter\":[{\"role\":\"user\",\"level\":1}]}"));
+    h_emit_decode_images(false, "", &zai, h_j("{\"data\":[{\"b64_json\":\"QUJD\"}]}"));
+    h_emit_decode_images(false, "", &zai, h_j("{\"data\":[{\"url\":\"https://x/y.png\"}],\"content_filter\":[{\"role\":3}]}"));
+    h_emit_decode_images(false, "", &zai, h_j("{\"data\":[{\"url\":\"https://x/y.png\"}],\"content_filter\":[{\"level\":\"high\"}]}"));
+    h_emit_decode_images(false, "", &zai, h_j("{\"data\":[{\"url\":\"https://x/y.png\"}],\"content_filter\":[\"x\"]}"));
+    h_emit_decode_images(false, "", &zai, h_j("{\"data\":[{\"url\":\"https://x/y.png\"}],\"content_filter\":{}}"));
+    h_emit_decode_images(false, "", &zai, h_j("{\"data\":[{\"url\":\"https://x/y.png\"}],\"content_filter\":[{\"role\":null}]}"));
+}
+
+fn h_case_decode_native_google() {
+    h_case("decode-images-google");
+    let google: PmdRoute = pmd_route_get("google-images");
+    h_emit_decode_images(false, "", &google, h_j("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"draft\",\"thought\":true},{\"inlineData\":{\"data\":\"iVBORw0KGgo=\",\"thought\":true}},{\"inlineData\":{\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"}},{\"inlineData\":{\"data\":\"R0lGODlh\"}}]}}]}"));
+    h_emit_decode_images(false, "", &google, h_j("{\"candidates\":[{\"finishReason\":\"IMAGE_SAFETY\",\"content\":{\"parts\":[]}},{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}"));
+    h_emit_decode_images(false, "", &google, h_j("{\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"blockReasonMessage\":\"bad prompt\"},\"candidates\":[]}"));
+    h_emit_decode_images(false, "", &google, h_j("{\"promptFeedback\":{\"blockReason\":\"OTHER\"}}"));
+    h_emit_decode_images(false, "", &google, h_j("{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"  no image for you \"}]}}]}"));
+    h_emit_decode_images(false, "", &google, h_j("{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\",\"content\":{\"parts\":[]}}]}"));
+    h_emit_decode_images(false, "", &google, h_j("{}"));
+    h_emit_decode_images(false, "", &google, h_j("{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\"}},{\"inlineData\":{\"data\":42}}]}}]}"));
+}
+
+fn h_case_decode_native_others() {
+    h_case("decode-images-minimax");
+    let minimax: PmdRoute = pmd_route_get("minimax-images");
+    h_emit_decode_images(false, "", &minimax, h_j("{\"id\":\"mm1\",\"data\":{\"image_base64\":[\"iVBORw0KGgo=\",\"QUJD\"],\"image_urls\":[\"https://x/y.png\"]},\"metadata\":{\"success_count\":3,\"failed_count\":0}}"));
+    h_emit_decode_images(false, "", &minimax, h_j("{\"data\":{\"image_base64\":[\"QUJD\",\"!!\"]}}"));
+    h_emit_decode_images(false, "", &minimax, h_j("{\"base_resp\":{\"status_code\":1026,\"status_msg\":\"sensitive\"}}"));
+    h_emit_decode_images(false, "", &minimax, h_j("{\"base_resp\":{\"status_code\":1008}}"));
+    h_emit_decode_images(false, "", &minimax, h_j("{\"base_resp\":{\"status_code\":1002,\"status_msg\":\"slow down\"}}"));
+    h_emit_decode_images(false, "", &minimax, h_j("{\"base_resp\":{\"status_code\":2049,\"status_msg\":\"bad key\"}}"));
+    h_emit_decode_images(false, "", &minimax, h_j("{\"base_resp\":{\"status_code\":2013,\"status_msg\":\"bad param\"}}"));
+    h_emit_decode_images(false, "", &minimax, h_j("{\"base_resp\":{\"status_code\":9999,\"status_msg\":\"???\"}}"));
+    h_emit_decode_images(false, "", &minimax, h_j("{\"base_resp\":{\"status_code\":0},\"metadata\":{\"failed_count\":2}}"));
+    h_emit_decode_images(false, "", &minimax, h_j("{\"metadata\":{\"failed_count\":\"1\"}}"));
+    h_emit_decode_images(false, "", &minimax, h_j("{\"id\":null,\"data\":{\"image_urls\":[\"https://x/y.png\"]}}"));
+    h_case("decode-images-alibaba-cloudflare");
+    let alibaba: PmdRoute = pmd_route_get("alibaba-images");
+    h_emit_decode_images(false, "", &alibaba, h_j("{\"request_id\":\"r1\",\"usage\":{\"image_count\":2},\"output\":{\"choices\":[{\"message\":{\"content\":[{\"image\":\"https://x/1.png\"},{\"text\":\"done\"},{\"image\":\"https://x/2.png\"}]}}]}}"));
+    h_emit_decode_images(false, "", &alibaba, h_j("{}"));
+    let cf: PmdRoute = pmd_route_get("cloudflare-workers-ai-images");
+    h_emit_decode_images(false, "", &cf, h_j("{\"result\":{\"image\":\"iVBORw0KGgo=\",\"usage\":{\"neurons\":3}}}"));
+    h_emit_decode_images(false, "", &cf, h_j("{\"result\":{\"image\":\"!!\"}}"));
+    h_emit_decode_images(false, "", &cf, h_j("{\"result\":\"QUJD\"}"));
+    h_emit_decode_images(false, "", &cf, h_j("{\"result\":\"!!\"}"));
+    h_emit_decode_images(false, "", &cf, h_j("{\"result\":{}}"));
+    let openai: PmdRoute = pmd_route_get("openai-images");
+    h_emit_decode_images(false, "", &openai, h_j("{}"));
+    h_emit_decode_images(false, "", &openai, h_j("{\"data\":\"nope\"}"));
+}
+
+fn h_speech(model: string, text: string) -> PmdSpeechRequest {
+    return pmd_speech_request_new(h_lit(model), h_lit(text));
+}
+
+fn h_speech_native(r: &PmdSpeechRequest, json: string) {
+    r.has_native = true;
+    r.native = h_j(json);
+}
+
+fn h_speech_http(r: &PmdSpeechRequest, json: string) {
+    r.has_http = true;
+    r.http_body = h_j(json);
+}
+
+fn h_case_speech_openai() {
+    h_case("speech-openai");
+    let r1: PmdSpeechRequest = h_speech("tts-1", "hello");
+    r1.has_voice = true;
+    r1.voice = h_lit("alloy");
+    h_emit_json_result(pmd_openai_speech_body(false, &r1));
+    let r2: PmdSpeechRequest = h_speech("gpt-4o-mini-tts", "hello");
+    r2.has_voice = true;
+    r2.voice = h_lit("alloy");
+    r2.stream = true;
+    r2.has_format = true;
+    r2.format = h_lit("pcm");
+    r2.speed = pmd_optf_some(1.25);
+    r2.has_instructions = true;
+    r2.instructions = h_lit("cheerful");
+    h_emit_json_result(pmd_openai_speech_body(false, &r2));
+    let r3: PmdSpeechRequest = h_speech("tts-1-hd", "hello");
+    r3.stream = true;
+    h_emit_json_result(pmd_openai_speech_body(false, &r3));
+    let r4: PmdSpeechRequest = h_speech("tts-1-2024", "hello");
+    r4.stream = true;
+    h_emit_json_result(pmd_openai_speech_body(false, &r4));
+    let r5: PmdSpeechRequest = h_speech("tts-1", "hello");
+    r5.has_format = true;
+    r5.format = h_lit("ogg");
+    h_emit_json_result(pmd_openai_speech_body(false, &r5));
+    let r6: PmdSpeechRequest = h_speech("tts-1", "hello");
+    r6.has_language = true;
+    r6.language = h_lit("en");
+    h_emit_json_result(pmd_openai_speech_body(false, &r6));
+    h_emit_json_result(pmd_openai_speech_body(true, &r6));
+    let r7: PmdSpeechRequest = h_speech("tts-1", "hello");
+    r7.timestamps = true;
+    h_emit_json_result(pmd_openai_speech_body(false, &r7));
+    let r8: PmdSpeechRequest = h_speech("tts-1", "hello");
+    r8.has_voice_json = true;
+    r8.voice_json = h_j("{\"id\":\"custom-1\"}");
+    r8.has_voice = true;
+    r8.voice = h_lit("alloy");
+    h_emit_json_result(pmd_openai_speech_body(false, &r8));
+    let r9: PmdSpeechRequest = h_speech("tts-1", "hello");
+    r9.has_voice_json = true;
+    r9.voice_json = JsonT::JNull;
+    h_emit_json_result(pmd_openai_speech_body(false, &r9));
+    let r10: PmdSpeechRequest = h_speech("tts-1", "hello");
+    h_speech_native(&r10, "{\"speed\":2,\"extra\":{\"a\":1}}");
+    h_speech_http(&r10, "{\"extra\":{\"b\":2},\"model\":\"other\"}");
+    h_emit_json_result(pmd_openai_speech_body(false, &r10));
+    h_case("speech-openai-sse");
+    h_line(h_bool(pmd_openai_speech_supports_sse(h_lit("tts-1"))));
+    h_line(h_bool(pmd_openai_speech_supports_sse(h_lit("tts-1-hd"))));
+    h_line(h_bool(pmd_openai_speech_supports_sse(h_lit("tts-1-x"))));
+    h_line(h_bool(pmd_openai_speech_supports_sse(h_lit("tts-1-hd-x"))));
+    h_line(h_bool(pmd_openai_speech_supports_sse(h_lit("tts-10"))));
+    h_line(h_bool(pmd_openai_speech_supports_sse(h_lit("gpt-4o"))));
+}
+
+fn h_case_speech_cartesia() {
+    h_case("speech-cartesia");
+    let r1: PmdSpeechRequest = h_speech("sonic-3", "hello");
+    r1.has_voice = true;
+    r1.voice = h_lit("v1");
+    h_line(h_esc(pmd_cartesia_speech_path(&r1)));
+    h_emit_json_result(pmd_cartesia_speech_body(&r1));
+    let r2: PmdSpeechRequest = h_speech("sonic-3", "hello");
+    r2.has_voice = true;
+    r2.voice = h_lit("v1");
+    r2.stream = true;
+    h_line(h_esc(pmd_cartesia_speech_path(&r2)));
+    h_emit_json_result(pmd_cartesia_speech_body(&r2));
+    let r3: PmdSpeechRequest = h_speech("sonic-3", "hello");
+    r3.has_voice = true;
+    r3.voice = h_lit("v1");
+    r3.timestamps = true;
+    r3.has_format = true;
+    r3.format = h_lit("wav");
+    h_emit_json_result(pmd_cartesia_speech_body(&r3));
+    let r4: PmdSpeechRequest = h_speech("sonic-3", "hello");
+    r4.has_voice = true;
+    r4.voice = h_lit("v1");
+    r4.has_format = true;
+    r4.format = h_lit("ogg");
+    h_emit_json_result(pmd_cartesia_speech_body(&r4));
+    let r5: PmdSpeechRequest = h_speech("sonic-3", "hello");
+    h_emit_json_result(pmd_cartesia_speech_body(&r5));
+    let r6: PmdSpeechRequest = h_speech("sonic-3", "hello");
+    r6.has_voice = true;
+    r6.voice = h_lit("v1");
+    r6.speed = pmd_optf_some(0.5);
+    r6.has_language = true;
+    r6.language = h_lit("fr");
+    h_speech_native(&r6, "{\"sampleRate\":22050,\"bitRate\":64000,\"encoding\":\"pcm_f32le\",\"extra\":1}");
+    h_emit_json_result(pmd_cartesia_speech_body(&r6));
+    let r7: PmdSpeechRequest = h_speech("sonic-3", "hello");
+    r7.has_voice = true;
+    r7.voice = h_lit("v1");
+    r7.has_format = true;
+    r7.format = h_lit("wav");
+    h_speech_native(&r7, "{\"sampleRate\":8000.5}");
+    h_emit_json_result(pmd_cartesia_output_format(&r7));
+}
+
+fn h_case_speech_deepgram() {
+    h_case("speech-deepgram-body");
+    let r1: PmdSpeechRequest = h_speech("aura-2", "hello");
+    h_emit_json_result(pmd_deepgram_speech_body(&r1));
+    let r2: PmdSpeechRequest = h_speech("aura-2", "hello");
+    r2.timestamps = true;
+    h_emit_json_result(pmd_deepgram_speech_body(&r2));
+    let r3: PmdSpeechRequest = h_speech("aura-2", "hello");
+    r3.has_format = true;
+    r3.format = h_lit("ogg");
+    h_emit_json_result(pmd_deepgram_speech_body(&r3));
+    let r4: PmdSpeechRequest = h_speech("aura-2", "hello");
+    r4.has_format = true;
+    r4.format = h_lit("ogg");
+    h_speech_native(&r4, "{\"encoding\":\"opus\"}");
+    h_emit_json_result(pmd_deepgram_speech_body(&r4));
+    let r5: PmdSpeechRequest = h_speech("aura-2", "hello");
+    h_speech_http(&r5, "{\"text\":\"override\"}");
+    h_emit_json_result(pmd_deepgram_speech_body(&r5));
+    h_case("speech-deepgram-query");
+    h_emit_query_result(pmd_deepgram_speech_query(&r1));
+    let r6: PmdSpeechRequest = h_speech("aura-2", "hello");
+    r6.has_format = true;
+    r6.format = h_lit("wav");
+    r6.speed = pmd_optf_some(1.5);
+    h_speech_native(&r6, "{\"sampleRate\":16000,\"mip_opt_out\":true,\"tag\":[\"a\",\"b\"]}");
+    h_emit_query_result(pmd_deepgram_speech_query(&r6));
+    let r7: PmdSpeechRequest = h_speech("aura-2", "hello");
+    h_speech_native(&r7, "{\"model\":\"native-model\",\"encoding\":\"linear16\"}");
+    h_emit_query_result(pmd_deepgram_speech_query(&r7));
+    let r8: PmdSpeechRequest = h_speech("aura-2", "hello");
+    h_speech_native(&r8, "{\"a\":1e3,\"b\":2.0,\"c\":1.50,\"d\":-0,\"e\":123456789012345678,\"f\":null,\"g\":[1,true,\"x\"]}");
+    h_emit_query_result(pmd_deepgram_speech_query(&r8));
+    let r9: PmdSpeechRequest = h_speech("aura-2", "hello");
+    h_speech_native(&r9, "{\"bad\":{\"x\":1}}");
+    h_emit_query_result(pmd_deepgram_speech_query(&r9));
+    let r10: PmdSpeechRequest = h_speech("aura-2", "hello");
+    h_speech_native(&r10, "{\"bad\":[1,{}]}");
+    h_emit_query_result(pmd_deepgram_speech_query(&r10));
+    let r11: PmdSpeechRequest = h_speech("aura-2", "hello");
+    h_speech_native(&r11, "{\"empty\":[],\"container\":\"ogg\"}");
+    h_emit_query_result(pmd_deepgram_speech_query(&r11));
+    let r12: PmdSpeechRequest = h_speech("aura-2", "hello");
+    r12.has_format = true;
+    r12.format = h_lit("pcm");
+    h_speech_native(&r12, "{\"bitRate\":32000}");
+    h_emit_query_result(pmd_deepgram_speech_query(&r12));
+}
+
+fn h_case_speech_elevenlabs() {
+    h_case("speech-elevenlabs");
+    let r1: PmdSpeechRequest = h_speech("eleven_multilingual_v2", "hello");
+    r1.has_voice = true;
+    r1.voice = h_lit("voice-1");
+    h_line(h_esc(pmd_elevenlabs_speech_path(&r1)));
+    h_emit_query_result(pmd_elevenlabs_speech_query(&r1));
+    h_emit_json_result(pmd_elevenlabs_speech_body(&r1));
+    let r2: PmdSpeechRequest = h_speech("m", "hello");
+    r2.has_voice = true;
+    r2.voice = h_lit("v x/y!z'()*~");
+    r2.stream = true;
+    r2.timestamps = true;
+    r2.has_format = true;
+    r2.format = h_lit("pcm");
+    h_line(h_esc(pmd_elevenlabs_speech_path(&r2)));
+    h_emit_json_result(pmd_elevenlabs_speech_body(&r2));
+    let r3: PmdSpeechRequest = h_speech("m", "hello");
+    r3.has_voice = true;
+    r3.voice = h_lit("v");
+    r3.has_format = true;
+    r3.format = h_lit("flac");
+    h_emit_json_result(pmd_elevenlabs_speech_body(&r3));
+    let r4: PmdSpeechRequest = h_speech("m", "hello");
+    r4.has_voice = true;
+    r4.voice = h_lit("v");
+    r4.has_format = true;
+    r4.format = h_lit("flac");
+    h_speech_native(&r4, "{\"outputFormat\":\"flac_44100\",\"stability\":0.5}");
+    h_emit_json_result(pmd_elevenlabs_speech_body(&r4));
+    let r5: PmdSpeechRequest = h_speech("m", "hello");
+    r5.has_voice = true;
+    r5.voice = h_lit("v");
+    r5.stream = true;
+    r5.has_format = true;
+    r5.format = h_lit("wav");
+    h_emit_json_result(pmd_elevenlabs_speech_body(&r5));
+    let r6: PmdSpeechRequest = h_speech("m", "hello");
+    h_emit_json_result(pmd_elevenlabs_speech_body(&r6));
+    h_line(h_esc(pmd_elevenlabs_speech_path(&r6)));
+    let r7: PmdSpeechRequest = h_speech("m", "hello");
+    r7.has_voice = true;
+    r7.voice = h_lit("v");
+    r7.speed = pmd_optf_some(0.9);
+    r7.has_language = true;
+    r7.language = h_lit("de");
+    h_emit_json_result(pmd_elevenlabs_speech_body(&r7));
+    h_case("encode-uri");
+    h_line(h_esc(pmd_encode_uri_component(h_lit("abc XYZ-_.~!'()*"))));
+    h_line(h_esc(pmd_encode_uri_component(h_lit("a/b?c=d&e"))));
+    h_line(h_esc(pmd_encode_uri_component(h_lit(""))));
+}
+
+fn h_case_speech_xai_google() {
+    h_case("speech-xai");
+    let r1: PmdSpeechRequest = h_speech("grok-tts", "hello");
+    h_emit_json_result(pmd_xai_speech_body(&r1));
+    let r2: PmdSpeechRequest = h_speech("grok-tts", "hello");
+    r2.has_voice = true;
+    r2.voice = h_lit("ara");
+    r2.has_language = true;
+    r2.language = h_lit("es");
+    r2.has_format = true;
+    r2.format = h_lit("wav");
+    r2.timestamps = true;
+    r2.speed = pmd_optf_some(2.0);
+    h_emit_json_result(pmd_xai_speech_body(&r2));
+    let r3: PmdSpeechRequest = h_speech("grok-tts", "hello");
+    h_speech_native(&r3, "{\"sampleRate\":44100,\"bitRate\":96000,\"extra\":\"y\"}");
+    h_emit_json_result(pmd_xai_speech_body(&r3));
+    let r4: PmdSpeechRequest = h_speech("grok-tts", "hello");
+    r4.has_format = true;
+    r4.format = h_lit("ogg");
+    h_emit_json_result(pmd_xai_speech_body(&r4));
+    let r5: PmdSpeechRequest = h_speech("grok-tts", "hello");
+    r5.has_format = true;
+    r5.format = h_lit("pcm");
+    h_speech_native(&r5, "{\"bitRate\":96000}");
+    h_emit_json_result(pmd_xai_speech_body(&r5));
+    h_case("speech-google");
+    let g1: PmdSpeechRequest = h_speech("gemini-tts", "hello");
+    g1.has_voice = true;
+    g1.voice = h_lit("Kore");
+    g1.has_language = true;
+    g1.language = h_lit("en-US");
+    h_emit_json_result(pmd_google_speech_body(&g1));
+    let g2: PmdSpeechRequest = h_speech("gemini-tts", "hello");
+    g2.has_format = true;
+    g2.format = h_lit("mp3");
+    h_emit_json_result(pmd_google_speech_body(&g2));
+    let g3: PmdSpeechRequest = h_speech("gemini-tts", "hello");
+    g3.timestamps = true;
+    h_emit_json_result(pmd_google_speech_body(&g3));
+    let g4: PmdSpeechRequest = h_speech("gemini-tts", "hello");
+    g4.has_format = true;
+    g4.format = h_lit("pcm");
+    h_speech_native(&g4, "{\"speechConfig\":{\"languageCode\":\"fr\"},\"temperature\":0.2}");
+    h_speech_http(&g4, "{\"generationConfig\":{\"temperature\":0.9}}");
+    h_emit_json_result(pmd_google_speech_body(&g4));
+    h_line(h_esc(pmd_google_speech_path(h_lit("gemini-tts"), false)));
+    h_line(h_esc(pmd_google_speech_path(h_lit("gemini-tts"), true)));
+}
+
+fn h_case_speech_events() {
+    h_case("speech-events");
+    h_emit_event(h_j("{\"type\":\"speech.audio.delta\",\"audio\":\"QUJD\"}"));
+    h_emit_event(h_j("{\"type\":\"speech.audio.delta\"}"));
+    h_emit_event(h_j("{\"type\":\"speech.audio.delta\",\"audio\":3}"));
+    h_emit_event(h_j("{\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":10,\"output_tokens\":20.5,\"total_tokens\":30}}"));
+    h_emit_event(h_j("{\"type\":\"speech.audio.done\"}"));
+    h_emit_event(h_j("{\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":\"10\"}}"));
+    h_emit_event(h_j("{\"type\":\"other.event\"}"));
+    h_emit_event(h_j("{}"));
+    h_emit_event(h_j("{\"type\":3}"));
+}
+
+fn h_event_line(r: &PmdSpeechEventResult) -> Str {
+    if !r.ok { return h_error(&r.error); };
+    if r.event.kind == 0 {
+        return h_cat(h_lit("delta "), h_esc(r.event.text));
+    };
+    if r.event.kind == 1 {
+        let out: Str = h_cat(h_lit("done in="), h_optf(r.event.input));
+        out = h_cat(out, h_cat(h_lit(" out="), h_optf(r.event.output)));
+        out = h_cat(out, h_cat(h_lit(" total="), h_optf(r.event.total)));
+        return out;
+    };
+    return h_cat(h_lit("unknown "), h_esc(r.event.text));
+}
+
+fn h_transcription(model: string) -> PmdTranscriptionRequest {
+    return pmd_transcription_request_new(h_lit(model));
+}
+
+fn h_case_transcription() {
+    h_case("transcription-fields");
+    let r1: PmdTranscriptionRequest = h_transcription("whisper-1");
+    r1.has_language = true;
+    r1.language = h_lit("en");
+    r1.has_prompt = true;
+    r1.prompt = h_lit("names");
+    r1.has_format = true;
+    r1.format = h_lit("verbose_json");
+    r1.timestamps = true;
+    h_emit_fields(pmd_openai_transcription_fields(&r1));
+    let r2: PmdTranscriptionRequest = h_transcription("whisper-1");
+    h_emit_fields(pmd_openai_transcription_fields(&r2));
+    let r3: PmdTranscriptionRequest = h_transcription("scribe_v1");
+    r3.diarize = true;
+    r3.timestamps = true;
+    h_emit_fields(pmd_elevenlabs_transcription_fields(&r3));
+    h_case("transcription-bodies");
+    let r4: PmdTranscriptionRequest = h_transcription("universal");
+    r4.has_audio_url = true;
+    r4.audio_url = h_lit("https://x/a.mp3");
+    r4.has_language = true;
+    r4.language = h_lit("en");
+    r4.diarize = true;
+    r4.has_native = true;
+    r4.native = h_j("{\"punctuate\":true}");
+    h_emit_json(pmd_assemblyai_transcription_body(&r4));
+    let r5: PmdTranscriptionRequest = h_transcription("nova-3");
+    h_line(h_esc(pmd_deepgram_transcription_query(&r5)));
+    r5.has_language = true;
+    r5.language = h_lit("multi");
+    r5.diarize = true;
+    h_line(h_esc(pmd_deepgram_transcription_query(&r5)));
+    let r6: PmdTranscriptionRequest = h_transcription("gemini");
+    r6.has_audio_url = true;
+    r6.audio_url = h_lit("gs://b/a.wav");
+    h_emit_json(pmd_google_transcription_body(&r6));
+    let r7: PmdTranscriptionRequest = h_transcription("gemini");
+    r7.has_prompt = true;
+    r7.prompt = h_lit("Transcribe verbatim.");
+    r7.has_native = true;
+    r7.native = h_j("{\"generationConfig\":{\"temperature\":0}}");
+    h_emit_json(pmd_google_transcription_body(&r7));
+    h_case("transcription-decode");
+    let route: PmdRoute = pmd_route_get("openai-transcription");
+    h_emit_transcription_decode(&route, h_j("{\"text\":\"hello\",\"language\":\"en\",\"duration\":12.5}"));
+    h_emit_transcription_decode(&route, h_j("{\"transcript\":\"hi\"}"));
+    h_emit_transcription_decode(&route, h_j("{\"text\":\"a\",\"transcript\":\"b\"}"));
+    h_emit_transcription_decode(&route, h_j("{\"text\":3,\"transcript\":\"b\"}"));
+    h_emit_transcription_decode(&route, h_j("{}"));
+    h_emit_transcription_decode(&route, h_j("{\"text\":\"x\",\"duration\":\"12\"}"));
+    h_case("assemblyai-status");
+    h_emit_assemblyai(h_j("{\"status\":\"queued\"}"));
+    h_emit_assemblyai(h_j("{\"status\":\"processing\"}"));
+    h_emit_assemblyai(h_j("{\"status\":\"completed\"}"));
+    h_emit_assemblyai(h_j("{\"status\":\"error\"}"));
+    h_emit_assemblyai(h_j("{\"status\":\"weird\"}"));
+    h_emit_assemblyai(h_j("{}"));
+    h_emit_assemblyai(h_j("{\"status\":3}"));
+}
+
+fn h_transcription_line(r: &PmdTranscriptionResult) -> Str {
+    if !r.ok { return h_error(&r.error); };
+    let out: Str = h_cat(h_lit("ok text="), h_esc(r.text));
+    out = h_cat(out, h_cat(h_lit(" lang="), h_opt_str2(r.has_language, r.language)));
+    out = h_cat(out, h_cat(h_lit(" dur="), h_optf(r.duration)));
+    return out;
+}
+
+fn h_embedding(model: string) -> PmdEmbeddingRequest {
+    let values: Vec<Str> = Vec::new();
+    values.push(h_lit("hello"));
+    values.push(h_lit("world"));
+    return pmd_embedding_request_new(h_lit(model), values);
+}
+
+fn h_case_embeddings() {
+    h_case("embeddings-bodies");
+    let r1: PmdEmbeddingRequest = h_embedding("text-embedding-3-small");
+    r1.has_dimensions = true;
+    r1.dimensions = 256;
+    h_emit_json(pmd_openai_embeddings_body(&r1));
+    let r2: PmdEmbeddingRequest = h_embedding("text-embedding-3-small");
+    r2.has_native = true;
+    r2.native = h_j("{\"encoding_format\":\"base64\",\"user\":\"u1\"}");
+    h_emit_json(pmd_openai_embeddings_body(&r2));
+    let r3: PmdEmbeddingRequest = h_embedding("gemini-embedding");
+    r3.has_input_type = true;
+    r3.input_type = h_lit("query");
+    r3.has_dimensions = true;
+    r3.dimensions = 768;
+    h_emit_json(pmd_google_embed_body(&r3));
+    let r4: PmdEmbeddingRequest = h_embedding("gemini-embedding");
+    r4.has_input_type = true;
+    r4.input_type = h_lit("document");
+    h_emit_json(pmd_google_embed_body(&r4));
+    let r5: PmdEmbeddingRequest = h_embedding("gemini-embedding");
+    r5.has_input_type = true;
+    r5.input_type = h_lit("classification");
+    r5.has_native = true;
+    r5.native = h_j("{\"requests\":[]}");
+    h_emit_json(pmd_google_embed_body(&r5));
+    let r6: PmdEmbeddingRequest = h_embedding("text-embedding-005");
+    r6.has_input_type = true;
+    r6.input_type = h_lit("query");
+    h_emit_json(pmd_vertex_predict_embeddings_body(&r6));
+    let r7: PmdEmbeddingRequest = h_embedding("text-embedding-005");
+    r7.has_dimensions = true;
+    r7.dimensions = 128;
+    h_emit_json(pmd_vertex_predict_embeddings_body(&r7));
+    h_case("embeddings-cohere-body");
+    let r8: PmdEmbeddingRequest = h_embedding("embed-v4.0");
+    r8.has_input_type = true;
+    r8.input_type = h_lit("query");
+    r8.has_dimensions = true;
+    r8.dimensions = 512;
+    h_emit_json(pmd_cohere_embed_body(&r8));
+    let r9: PmdEmbeddingRequest = h_embedding("embed-v4.0");
+    r9.has_input_type = true;
+    r9.input_type = h_lit("document");
+    h_emit_json(pmd_cohere_embed_body(&r9));
+    let r10: PmdEmbeddingRequest = h_embedding("embed-v4.0");
+    r10.has_input_type = true;
+    r10.input_type = h_lit("clustering");
+    r10.has_native = true;
+    r10.native = h_j("{\"truncate\":\"END\"}");
+    h_emit_json(pmd_cohere_embed_body(&r10));
+    let r11: PmdEmbeddingRequest = pmd_embedding_request_new(h_lit("embed-v4.0"), Vec::new());
+    h_emit_json(pmd_cohere_embed_body(&r11));
+    let r12: PmdEmbeddingRequest = h_embedding("embed-v4.0");
+    r12.has_native = true;
+    r12.native = h_j("{\"model\":\"override\"}");
+    h_emit_json(pmd_cohere_embed_body(&r12));
+}
+
+fn h_case_embeddings_decode() {
+    h_case("embeddings-decode-openai");
+    h_emit_openai_emb(h_j("{\"data\":[{\"index\":1,\"embedding\":[0.5,-1.25]},{\"index\":0,\"embedding\":[3,4.5]}],\"usage\":{\"prompt_tokens\":7,\"total_tokens\":7}}"));
+    h_emit_openai_emb(h_j("{\"data\":[{\"embedding\":[1,\"x\",true,null,2]}]}"));
+    h_emit_openai_emb(h_j("{\"data\":[{\"index\":\"1\",\"embedding\":[9]},{\"index\":0,\"embedding\":[8]}]}"));
+    h_emit_openai_emb(h_j("{\"data\":[{\"index\":1.5,\"embedding\":[9]},{\"index\":0,\"embedding\":[8]}]}"));
+    h_emit_openai_emb(h_j("{\"data\":[{\"index\":0,\"embedding\":[1]},{\"index\":0,\"embedding\":[2]}]}"));
+    h_emit_openai_emb(h_j("{\"data\":[]}"));
+    h_emit_openai_emb(h_j("{}"));
+    h_emit_openai_emb(h_j("{\"data\":[{\"index\":0}]}"));
+    h_emit_openai_emb(h_j("{\"data\":[{\"embedding\":42}]}"));
+    h_case("embeddings-decode-b64");
+    h_emit_openai_emb(h_j("{\"data\":[{\"embedding\":\"AACAPw==\"}]}"));
+    h_emit_openai_emb(h_j("{\"data\":[{\"embedding\":\"AAAACg==\"}]}"));
+    h_emit_openai_emb(h_j("{\"data\":[{\"embedding\":\"AACA\"}]}"));
+    h_emit_openai_emb(h_j("{\"data\":[{\"embedding\":\"\"}]}"));
+    h_emit_openai_emb(h_j("{\"data\":[{\"embedding\":\"AAAAAA==\"}]}"));
+    h_emit_openai_emb(h_j("{\"data\":[{\"embedding\":\"AAABAA==\"}]}"));
+    h_emit_openai_emb(h_j("{\"data\":[{\"embedding\":\"AAABgA==\"}]}"));
+    h_emit_openai_emb(h_j("{\"data\":[{\"embedding\":\"AAAgQA==\"}]}"));
+    h_case("embeddings-decode-google-cohere");
+    h_emit_google_emb(h_j("{\"embeddings\":[{\"values\":[0.1,0.2]},{\"values\":[]},{}]}"));
+    h_emit_google_emb(h_j("{\"embeddings\":[{\"values\":\"nope\"}]}"));
+    h_emit_google_emb(h_j("{}"));
+    h_emit_cohere_emb(h_j("{\"id\":\"e1\",\"embeddings\":{\"float\":[[0.5,1.5],[2]]},\"meta\":{\"billed_units\":{\"input_tokens\":3}}}"));
+    h_emit_cohere_emb(h_j("{\"embeddings\":[[0.25]]}"));
+    h_emit_cohere_emb(h_j("{\"embeddings\":{\"float\":[[1e2,0.30000000000000004]]},\"meta\":{\"billed_units\":{\"input_tokens\":1.5}}}"));
+    h_emit_cohere_emb(h_j("{}"));
+    h_emit_cohere_emb(h_j("{\"embeddings\":{\"int8\":[[1,2]]}}"));
+}
+
+fn h_part_text(text: string) -> PmdDecisionPart {
+    return PmdDecisionPart { kind: 0, text: h_lit(text), json: JsonT::JNull };
+}
+
+fn h_part_json(json: string) -> PmdDecisionPart {
+    return PmdDecisionPart { kind: 1, text: h_lit(""), json: h_j(json) };
+}
+
+fn h_part_image(url: string) -> PmdDecisionPart {
+    return PmdDecisionPart { kind: 2, text: h_lit(url), json: JsonT::JNull };
+}
+
+fn h_add_part(parts: &Vec<PmdDecisionPart>, kind: i64, text: string, json: string) {
+    let part: PmdDecisionPart = PmdDecisionPart { kind: kind, text: h_lit(text), json: JsonT::JNull };
+    if kind == 1 {
+        part.json = h_j(json);
+    };
+    parts.push(part);
+}
+
+fn h_add_question(questions: &Vec<PmdQuestion>, q: PmdQuestion) {
+    questions.push(q);
+}
+
+fn h_decision_input() -> Vec<PmdDecisionPart> {
+    let input: Vec<PmdDecisionPart> = Vec::new();
+    h_add_part(&input, 0, "Is this spam?", "");
+    h_add_part(&input, 1, "", "{\"a\":1}");
+    h_add_part(&input, 1, "", "[{\"a\":1},{\"b\":2}]");
+    h_add_part(&input, 1, "", "[1,2]");
+    h_add_part(&input, 1, "", "\"plain\"");
+    h_add_part(&input, 1, "", "42");
+    h_add_part(&input, 1, "", "[]");
+    h_add_part(&input, 2, "https://x/y.png", "");
+    return input;
+}
+
+fn h_pred_full() -> PmdQuestion {
+    let q: PmdQuestion = pmd_question_predicate(h_lit("spam"), h_lit("Decide if spam"));
+    q.has_true = true;
+    q.criteria_true = h_lit("unsolicited ads");
+    q.has_false = true;
+    q.criteria_false = h_lit("personal mail");
+    return q;
+}
+
+fn h_pred_partial() -> PmdQuestion {
+    let q: PmdQuestion = pmd_question_predicate(h_lit("urgent"), h_lit("Is it urgent?"));
+    q.has_true = true;
+    q.criteria_true = h_lit("needs reply today");
+    return q;
+}
+
+fn h_choice_q() -> PmdQuestion {
+    let choices: Vec<PmdChoice> = Vec::new();
+    choices.push(PmdChoice { value: h_lit("low"), has_description: true, description: h_lit("not important") });
+    choices.push(PmdChoice { value: h_lit("high"), has_description: false, description: h_lit("") });
+    return pmd_question_choice(h_lit("priority"), h_lit("Pick priority"), choices);
+}
+
+fn h_score_q() -> PmdQuestion {
+    let labels: Vec<Str> = Vec::new();
+    labels.push(h_lit("bad"));
+    labels.push(h_lit("ok"));
+    labels.push(h_lit("great"));
+    return pmd_question_score(h_lit("quality"), h_lit("Rate quality"), labels);
+}
+
+fn h_case_decisions_body() {
+    h_case("decisions-body");
+    let input: Vec<PmdDecisionPart> = h_decision_input();
+    let questions: Vec<PmdQuestion> = Vec::new();
+    h_add_question(&questions, h_pred_full());
+    h_add_question(&questions, h_pred_partial());
+    h_add_question(&questions, h_choice_q());
+    h_add_question(&questions, h_score_q());
+    h_emit_decisions_body("gpt-decide", &input, &questions, false, JsonT::JNull);
+    h_emit_decisions_body("gpt-decide", &input, &questions, true, h_j("{\"temperature\":0,\"model\":\"override\"}"));
+    let empty_input: Vec<PmdDecisionPart> = Vec::new();
+    let empty_q: Vec<PmdQuestion> = Vec::new();
+    h_emit_decisions_body("m", &empty_input, &empty_q, false, JsonT::JNull);
+}
+
+fn h_decision_questions() -> Vec<PmdQuestion> {
+    let questions: Vec<PmdQuestion> = Vec::new();
+    h_add_question(&questions, pmd_question_predicate(h_lit("spam"), h_lit("Is spam?")));
+    h_add_question(&questions, h_choice_q());
+    h_add_question(&questions, h_score_q());
+    return questions;
+}
+
+fn h_case_decisions_decode() {
+    h_case("decisions-decode");
+    let route: PmdRoute = pmd_route_get("openai-decisions");
+    let questions: Vec<PmdQuestion> = h_decision_questions();
+    h_emit_decisions_decode(&route, &questions, h_j("{\"answers\":[{\"name\":\"quality\",\"type\":\"score\",\"score\":2.5,\"probabilities\":[{\"value\":0,\"label\":\"bad\",\"probability\":0.1},{\"value\":2.0,\"label\":\"ok\",\"probability\":0.7},{\"value\":2.5,\"label\":\"x\",\"probability\":0.2}],\"confidence\":0.8},{\"name\":\"spam\",\"type\":\"predicate\",\"probability\":0.9},{\"name\":\"priority\",\"type\":\"choice\",\"choice\":\"low\",\"probabilities\":[{\"value\":\"low\",\"probability\":0.6},{\"value\":true,\"probability\":0.4}],\"confidence\":0.6}]}"));
+    h_emit_decisions_decode(&route, &questions, h_j("{\"answers\":[{\"name\":\"spam\",\"type\":\"predicate\",\"probability\":0.5}]}"));
+    h_emit_decisions_decode(&route, &questions, h_j("{\"answers\":[{\"name\":\"spam\",\"type\":\"predicate\",\"probability\":1.5}]}"));
+    h_emit_decisions_decode(&route, &questions, h_j("{\"answers\":[{\"name\":\"spam\",\"type\":\"predicate\"}]}"));
+    h_emit_decisions_decode(&route, &questions, h_j("{\"answers\":[{\"name\":\"spam\",\"type\":\"predicate\",\"probability\":\"0.5\"}]}"));
+    h_emit_decisions_decode(&route, &questions, h_j("{\"answers\":[{\"name\":\"priority\",\"type\":\"choice\",\"choice\":true}]}"));
+    h_emit_decisions_decode(&route, &questions, h_j("{\"answers\":[{\"name\":\"x\",\"type\":\"refusal\",\"message\":\"no\"},{\"type\":\"refusal\"}]}"));
+    h_emit_decisions_decode(&route, &questions, h_j("{\"answers\":[{\"name\":\"spam\",\"type\":\"weird\"}]}"));
+    h_emit_decisions_decode(&route, &questions, h_j("{\"answers\":[{\"name\":\"spam\"}]}"));
+    h_emit_decisions_decode(&route, &questions, h_j("{}"));
+    h_emit_decisions_decode(&route, &questions, h_j("{\"answers\":[]}"));
+    h_emit_decisions_decode(&route, &questions, h_j("{\"answers\":[{\"name\":\"quality\",\"type\":\"score\"}]}"));
+    h_case("decisions-cloudflare");
+    h_emit_cf_body(h_j("{\"a\":1}"));
+    h_emit_cf_unwrap(h_j("{\"result\":{\"answers\":[]}}"));
+    h_emit_cf_unwrap(h_j("{\"result\":{\"state\":\"Completed\",\"result\":{\"answers\":[1]}}}"));
+    h_emit_cf_unwrap(h_j("{\"result\":{\"state\":\"Running\",\"result\":{\"answers\":[]}}}"));
+    h_emit_cf_unwrap(h_j("{\"result\":{\"state\":\"Completed\"}}"));
+    h_emit_cf_unwrap(h_j("{\"result\":42}"));
+    h_emit_cf_unwrap(h_j("{}"));
+}
+
+fn main() {
+    h_case_routes();
+    h_case_paths();
+    h_case_merge();
+    h_case_sizing_basics();
+    h_case_fit();
+    h_case_nearest_describe();
+    h_case_exact();
+    h_case_openai_images();
+    h_case_openai_images_refs();
+    h_case_openai_images_sizing();
+    h_case_openai_images_native();
+    h_case_xai_zai();
+    h_case_google_images();
+    h_case_minimax();
+    h_case_meta_alibaba_cloudflare();
+    h_case_interactions_body();
+    h_case_interactions_decode();
+    h_case_interactions_decode2();
+    h_case_b64_sniff();
+    h_case_decode_data();
+    h_case_decode_xai_zai();
+    h_case_decode_native_google();
+    h_case_decode_native_others();
+    h_case_speech_openai();
+    h_case_speech_cartesia();
+    h_case_speech_deepgram();
+    h_case_speech_elevenlabs();
+    h_case_speech_xai_google();
+    h_case_speech_events();
+    h_case_transcription();
+    h_case_embeddings();
+    h_case_embeddings_decode();
+    h_case_decisions_body();
+    h_case_decisions_decode();
+}
