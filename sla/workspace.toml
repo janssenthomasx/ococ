@@ -127,4 +127,5 @@ members = [
     "api_with",
     "connect_exec",
     "wellknown",
+    "qr",
 ]

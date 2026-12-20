@@ -1,0 +1,131 @@
+// Differential harness for qr: mirrors oracle_qr.ml and
+// prints the identical canonical trace (grid rows of #/.,
+// SVG text, unicode render lines).
+
+@import "../src/qr.sla"
+
+fn h_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn h_grid_canon(label: Str, size: i64, modules: &Vec<bool>) {
+    str_println(str_cat(str_cat(str_cat(h_lit("E "), label), h_lit(" size=")), qr_i64_str(size)));
+    let y: i64 = 0;
+    while y < size {
+        let out: Vec<u8> = Vec::new();
+        let x: i64 = 0;
+        while x < size {
+            if modules[y * size + x] {
+                out.push(35);
+            } else {
+                out.push(46);
+            };
+            x = x + 1;
+        }
+        str_println(str_from_vec(out));
+        y = y + 1;
+    }
+}
+
+fn h_encode_step(label: Str, text: Str) {
+    let r: QrResult = qr_encode(text);
+    if r.ok {
+        h_grid_canon(label, r.size, &r.modules);
+    } else {
+        str_println(str_cat(str_cat(str_cat(h_lit("E "), label), h_lit(" err=")), r.err));
+    };
+}
+
+fn h_border_step(label: Str, text: Str, border: i64) {
+    let r: QrResult = qr_encode(text);
+    if r.ok {
+        let bordered: QrResult = qr_add_border(&r.modules, r.size, border);
+        h_grid_canon(label, bordered.size, &bordered.modules);
+    } else {
+        str_println(str_cat(str_cat(str_cat(h_lit("E "), label), h_lit(" err=")), r.err));
+    };
+}
+
+fn h_svg_step(label: Str, text: Str, border: i64, black: Str, white: Str) {
+    let r: QrTextResult = qr_render_svg(text, border, black, white);
+    if r.ok {
+        str_println(str_cat(str_cat(str_cat(h_lit("V "), label), h_lit(" ")), r.text));
+    } else {
+        str_println(str_cat(str_cat(str_cat(h_lit("V "), label), h_lit(" err=")), r.err));
+    };
+}
+
+fn h_unicode_step(label: Str, text: Str, border: i64) {
+    let r: QrTextResult = qr_render_unicode_compact(text, border);
+    if r.ok {
+        str_println(str_cat(h_lit("U "), label));
+        str_println(r.text);
+    } else {
+        str_println(str_cat(str_cat(str_cat(h_lit("U "), label), h_lit(" err=")), r.err));
+    };
+}
+
+fn h_repeat(byte: i64, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(byte as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_utf8() -> Str {
+    let out: Vec<u8> = Vec::new();
+    out = qr_append_str(out, h_lit("h"));
+    out.push(195); out.push(169);
+    out = qr_append_str(out, h_lit("llo w"));
+    out.push(195); out.push(182);
+    out = qr_append_str(out, h_lit("rld "));
+    out.push(226); out.push(156); out.push(147);
+    return str_from_vec(out);
+}
+
+fn h_encodes_a() {
+    h_encode_step(h_lit("empty"), h_lit(""));
+    h_encode_step(h_lit("a"), h_lit("A"));
+    h_encode_step(h_lit("hello"), h_lit("HELLO WORLD"));
+    h_encode_step(h_lit("url"), h_lit("https://example.com/path?q=1&x=2"));
+    h_encode_step(h_lit("utf8"), h_utf8());
+    h_encode_step(h_lit("v1-max"), h_repeat(97, 17));
+    h_encode_step(h_lit("v2-min"), h_repeat(97, 18));
+    h_encode_step(h_lit("v7"), h_repeat(98, 140));
+}
+
+fn h_encodes_b() {
+    h_encode_step(h_lit("v9-max"), h_repeat(99, 230));
+    h_encode_step(h_lit("v10-min"), h_repeat(99, 231));
+    h_encode_step(h_lit("mid-500"), h_repeat(100, 500));
+    h_encode_step(h_lit("mid-1000"), h_repeat(101, 1000));
+    h_encode_step(h_lit("v40-max"), h_repeat(102, 2953));
+    h_encode_step(h_lit("too-long"), h_repeat(102, 2954));
+    h_encode_step(h_lit("digits"), h_lit("0123456789012345678901234567890123456789"));
+    h_encode_step(h_lit("mixed-case"), h_lit("The Quick Brown Fox Jumps Over 13 Lazy Dogs!"));
+}
+
+fn h_renders() {
+    h_border_step(h_lit("border-0"), h_lit("A"), 0);
+    h_border_step(h_lit("border-1"), h_lit("A"), 1);
+    h_border_step(h_lit("border-4"), h_lit("HELLO"), 4);
+    h_svg_step(h_lit("svg-default"), h_lit("A"), 1, h_lit("black"), h_lit("white"));
+    h_svg_step(h_lit("svg-border0"), h_lit("HELLO"), 0, h_lit("black"), h_lit("white"));
+    h_svg_step(h_lit("svg-colors"), h_lit("x"), 2, h_lit("#111"), h_lit("#eee"));
+    h_svg_step(h_lit("svg-escape"), h_lit("x"), 1, h_lit("a&\"<b>"), h_lit("w&\"<>"));
+    h_svg_step(h_lit("svg-err"), h_repeat(102, 2954), 1, h_lit("black"), h_lit("white"));
+    h_unicode_step(h_lit("uni-default"), h_lit("A"), 1);
+    h_unicode_step(h_lit("uni-border0"), h_lit("HELLO"), 0);
+    h_unicode_step(h_lit("uni-border2"), h_lit("https://x.example"), 2);
+    h_unicode_step(h_lit("uni-err"), h_repeat(102, 2954), 1);
+}
+
+fn main() {
+    h_encodes_a();
+    h_encodes_b();
+    h_renders();
+    str_println(h_lit("END"));
+}

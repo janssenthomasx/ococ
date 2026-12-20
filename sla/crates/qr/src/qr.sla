@@ -1,0 +1,843 @@
+// Qr -- SLA port of lib/qr.ml: QR Code encoder (ISO/IEC
+// 18004) for byte-mode text at error correction level L,
+// plus SVG and terminal renderers. Invalid_argument from
+// encode (text beyond version 40) is carried as a result
+// error with the original message (G57 pattern).
+
+@import "../../str_util/src/str_util.sla"
+
+struct QrGrid {
+    size: i64,
+    modules: Vec<bool>,
+    reserved: Vec<bool>,
+}
+
+struct QrResult {
+    ok: bool,
+    err: Str,
+    size: i64,
+    modules: Vec<bool>,
+}
+
+struct QrTextResult {
+    ok: bool,
+    err: Str,
+    text: Str,
+}
+
+fn qr_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn qr_i64_str(n: i64) -> Str {
+    if n == 0 { return qr_lit("0"); };
+    let digits: Vec<u8> = Vec::new();
+    let m: i64 = n;
+    while m > 0 {
+        digits.push((48 + (m % 10)) as u8);
+        m = m / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn qr_ecc_per_block(version: i64) -> i64 {
+    let table: Vec<i64> = Vec::new();
+    table.push(7); table.push(10); table.push(15); table.push(20); table.push(26);
+    table.push(18); table.push(20); table.push(24); table.push(30); table.push(18);
+    table.push(20); table.push(24); table.push(26); table.push(30); table.push(22);
+    table.push(24); table.push(28); table.push(30); table.push(28); table.push(28);
+    table.push(28); table.push(28); table.push(30); table.push(30); table.push(26);
+    table.push(28); table.push(30); table.push(30); table.push(30); table.push(30);
+    table.push(30); table.push(30); table.push(30); table.push(30); table.push(30);
+    table.push(30); table.push(30); table.push(30); table.push(30); table.push(30);
+    return table[version - 1];
+}
+
+fn qr_blocks(version: i64) -> i64 {
+    let table: Vec<i64> = Vec::new();
+    table.push(1); table.push(1); table.push(1); table.push(1); table.push(1);
+    table.push(2); table.push(2); table.push(2); table.push(2); table.push(4);
+    table.push(4); table.push(4); table.push(4); table.push(4); table.push(6);
+    table.push(6); table.push(6); table.push(6); table.push(7); table.push(8);
+    table.push(8); table.push(9); table.push(9); table.push(10); table.push(12);
+    table.push(12); table.push(12); table.push(13); table.push(14); table.push(15);
+    table.push(16); table.push(17); table.push(18); table.push(19); table.push(19);
+    table.push(20); table.push(21); table.push(22); table.push(24); table.push(25);
+    return table[version - 1];
+}
+
+fn qr_mask(index: i64, x: i64, y: i64) -> bool {
+    if index == 0 { return (x + y) % 2 == 0; };
+    if index == 1 { return y % 2 == 0; };
+    if index == 2 { return x % 3 == 0; };
+    if index == 3 { return (x + y) % 3 == 0; };
+    if index == 4 { return (x / 3 + y / 2) % 2 == 0; };
+    if index == 5 { return (x * y % 2) + (x * y % 3) == 0; };
+    if index == 6 { return ((x * y % 2) + (x * y % 3)) % 2 == 0; };
+    return (((x + y) % 2) + (x * y % 3)) % 2 == 0;
+}
+
+fn qr_raw_modules(version: i64) -> i64 {
+    let base: i64 = ((16 * version) + 128) * version + 64;
+    if version < 2 { return base; };
+    let count: i64 = version / 7 + 2;
+    let adjust: i64 = 0;
+    if version >= 7 { adjust = 36; };
+    return base - ((25 * count - 10) * count - 55) - adjust;
+}
+
+fn qr_data_capacity(version: i64) -> i64 {
+    return qr_raw_modules(version) / 8 - qr_ecc_per_block(version) * qr_blocks(version);
+}
+
+fn qr_bch(data: i64, degree: i64, generator: i64) -> i64 {
+    let remainder: i64 = data;
+    let i: i64 = 0;
+    while i < degree {
+        remainder = (remainder << 1) ^ ((remainder >> (degree - 1)) * generator);
+        i = i + 1;
+    }
+    return (data << degree) | remainder;
+}
+
+fn qr_alignment_positions(version: i64, size: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    if version == 1 { return out; };
+    let count: i64 = version / 7 + 2;
+    let step: i64 = 26;
+    if version != 32 {
+        step = ((version * 4 + 4 + (count * 2 - 3)) / (count * 2 - 2)) * 2;
+    };
+    out.push(6);
+    let i: i64 = 0;
+    while i < count - 1 {
+        out.push(size - 7 - ((count - 2 - i) * step));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn qr_set_reserved(grid: QrGrid, x: i64, y: i64, dark: bool) -> QrGrid {
+    grid.modules[y * grid.size + x] = dark;
+    grid.reserved[y * grid.size + x] = true;
+    return grid;
+}
+
+fn qr_set_module(grid: QrGrid, x: i64, y: i64, dark: bool) -> QrGrid {
+    grid.modules[y * grid.size + x] = dark;
+    return grid;
+}
+
+fn qr_format_write(grid: QrGrid, x: i64, y: i64, dark: bool, mark_reserved: bool) -> QrGrid {
+    grid.modules[y * grid.size + x] = dark;
+    if mark_reserved {
+        grid.reserved[y * grid.size + x] = true;
+    };
+    return grid;
+}
+
+fn qr_draw_format(grid: QrGrid, mask: i64, mark_reserved: bool) -> QrGrid {
+    let bits: i64 = qr_bch((1 << 3) | mask, 10, 0x537) ^ 0x5412;
+    let i: i64 = 0;
+    while i <= 5 {
+        grid.modules[i * grid.size + 8] = ((bits >> i) & 1) == 1;
+        if mark_reserved { grid.reserved[i * grid.size + 8] = true; };
+        i = i + 1;
+    }
+    grid = qr_format_write(grid, 8, 7, ((bits >> 6) & 1) == 1, mark_reserved);
+    grid = qr_format_write(grid, 8, 8, ((bits >> 7) & 1) == 1, mark_reserved);
+    grid = qr_format_write(grid, 7, 8, ((bits >> 8) & 1) == 1, mark_reserved);
+    i = 9;
+    while i <= 14 {
+        grid = qr_format_write(grid, 14 - i, 8, ((bits >> i) & 1) == 1, mark_reserved);
+        i = i + 1;
+    }
+    i = 0;
+    while i <= 7 {
+        grid = qr_format_write(grid, grid.size - 1 - i, 8, ((bits >> i) & 1) == 1, mark_reserved);
+        i = i + 1;
+    }
+    i = 8;
+    while i <= 14 {
+        grid = qr_format_write(grid, 8, grid.size - 15 + i, ((bits >> i) & 1) == 1, mark_reserved);
+        i = i + 1;
+    }
+    grid = qr_format_write(grid, 8, grid.size - 8, true, mark_reserved);
+    return grid;
+}
+
+fn qr_abs(v: i64) -> i64 {
+    if v < 0 { return 0 - v; };
+    return v;
+}
+
+fn qr_max(a: i64, b: i64) -> i64 {
+    if a > b { return a; };
+    return b;
+}
+
+fn qr_draw_finder(grid: QrGrid, cx: i64, cy: i64) -> QrGrid {
+    let dy: i64 = 0 - 4;
+    while dy <= 4 {
+        let dx: i64 = 0 - 4;
+        while dx <= 4 {
+            let x: i64 = cx + dx;
+            let y: i64 = cy + dy;
+            let distance: i64 = qr_max(qr_abs(dx), qr_abs(dy));
+            if x >= 0 && x < grid.size && y >= 0 && y < grid.size {
+                grid.modules[y * grid.size + x] = distance != 2 && distance != 4;
+                grid.reserved[y * grid.size + x] = true;
+            };
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+    return grid;
+}
+
+fn qr_draw_alignment(grid: QrGrid, cx: i64, cy: i64) -> QrGrid {
+    let dy: i64 = 0 - 2;
+    while dy <= 2 {
+        let dx: i64 = 0 - 2;
+        while dx <= 2 {
+            grid.modules[(cy + dy) * grid.size + cx + dx] = qr_max(qr_abs(dx), qr_abs(dy)) != 1;
+            grid.reserved[(cy + dy) * grid.size + cx + dx] = true;
+            dx = dx + 1;
+        }
+        dy = dy + 1;
+    }
+    return grid;
+}
+
+fn qr_draw_alignments(grid: QrGrid, positions: &Vec<i64>) -> QrGrid {
+    let last: i64 = len(positions) - 1;
+    let i: i64 = 0;
+    while i < len(positions) {
+        let j: i64 = 0;
+        while j < len(positions) {
+            let skip: bool = (i == 0 && j == 0) || (i == 0 && j == last) || (i == last && j == 0);
+            if !skip {
+                grid = qr_draw_alignment(grid, positions[i], positions[j]);
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return grid;
+}
+
+fn qr_draw_version_info(grid: QrGrid, version: i64) -> QrGrid {
+    let bits: i64 = qr_bch(version, 12, 0x1f25);
+    let i: i64 = 0;
+    while i <= 17 {
+        let a: i64 = grid.size - 11 + (i % 3);
+        let b: i64 = i / 3;
+        let dark: bool = ((bits >> i) & 1) == 1;
+        grid.modules[b * grid.size + a] = dark;
+        grid.reserved[b * grid.size + a] = true;
+        grid.modules[a * grid.size + b] = dark;
+        grid.reserved[a * grid.size + b] = true;
+        i = i + 1;
+    }
+    return grid;
+}
+
+fn qr_draw_function_patterns(grid: QrGrid, version: i64) -> QrGrid {
+    let i: i64 = 0;
+    while i < grid.size {
+        grid.modules[i * grid.size + 6] = i % 2 == 0;
+        grid.reserved[i * grid.size + 6] = true;
+        grid.modules[6 * grid.size + i] = i % 2 == 0;
+        grid.reserved[6 * grid.size + i] = true;
+        i = i + 1;
+    }
+    grid = qr_draw_finder(grid, 3, 3);
+    grid = qr_draw_finder(grid, grid.size - 4, 3);
+    grid = qr_draw_finder(grid, 3, grid.size - 4);
+    let positions: Vec<i64> = qr_alignment_positions(version, grid.size);
+    grid = qr_draw_alignments(grid, &positions);
+    grid = qr_draw_format(grid, 0, true);
+    if version >= 7 {
+        grid = qr_draw_version_info(grid, version);
+    };
+    return grid;
+}
+
+fn qr_data_codewords(bytes: Str, version: i64) -> Vec<i64> {
+    let capacity: i64 = qr_data_capacity(version);
+    let bits: Vec<i64> = Vec::new();
+    bits.push(0); bits.push(1); bits.push(0); bits.push(0);
+    let len_bits: i64 = 8;
+    if version >= 10 { len_bits = 16; };
+    let li: i64 = len_bits - 1;
+    while li >= 0 {
+        bits.push(((bytes.len as i64) >> li) & 1);
+        li = li - 1;
+    }
+    let i: u64 = 0;
+    while i < bytes.len {
+        let byte: i64 = str_byte(bytes, i);
+        let bi: i64 = 7;
+        while bi >= 0 {
+            bits.push((byte >> bi) & 1);
+            bi = bi - 1;
+        }
+        i = i + 1;
+    }
+    let terminator: i64 = capacity * 8 - len(bits);
+    if terminator > 4 { terminator = 4; };
+    let k: i64 = 0;
+    while k < terminator {
+        bits.push(0);
+        k = k + 1;
+    }
+    let pad_bits: i64 = (8 - (len(bits) % 8)) % 8;
+    k = 0;
+    while k < pad_bits {
+        bits.push(0);
+        k = k + 1;
+    }
+    let data: Vec<i64> = Vec::new();
+    let at: i64 = 0;
+    while at < len(bits) {
+        let byte: i64 = (bits[at] << 7) | (bits[at + 1] << 6) | (bits[at + 2] << 5) | (bits[at + 3] << 4) | (bits[at + 4] << 3) | (bits[at + 5] << 2) | (bits[at + 6] << 1) | bits[at + 7];
+        data.push(byte);
+        at = at + 8;
+    }
+    let pad_index: i64 = 0;
+    while len(data) < capacity {
+        if pad_index % 2 == 0 {
+            data.push(0xec);
+        } else {
+            data.push(0x11);
+        };
+        pad_index = pad_index + 1;
+    }
+    return data;
+}
+
+fn qr_multiply(x: i64, y: i64) -> i64 {
+    let z: i64 = 0;
+    let i: i64 = 7;
+    while i >= 0 {
+        z = ((z << 1) ^ ((z >> 7) * 0x11d));
+        z = z ^ (((y >> i) & 1) * x);
+        i = i - 1;
+    }
+    return z;
+}
+
+fn qr_rs_divisor(degree: i64) -> Vec<i64> {
+    let result: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < degree {
+        result.push(0);
+        i = i + 1;
+    }
+    result[degree - 1] = 1;
+    let root: i64 = 1;
+    let round: i64 = 0;
+    while round < degree {
+        let j: i64 = 0;
+        while j < degree {
+            result[j] = qr_multiply(result[j], root);
+            if j + 1 < degree {
+                result[j] = result[j] ^ result[j + 1];
+            };
+            j = j + 1;
+        }
+        root = qr_multiply(root, 2);
+        round = round + 1;
+    }
+    return result;
+}
+
+fn qr_rs_remainder(data: &Vec<i64>, divisor: &Vec<i64>) -> Vec<i64> {
+    let degree: i64 = len(divisor);
+    let remainder: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < degree {
+        remainder.push(0);
+        i = i + 1;
+    }
+    let at: i64 = 0;
+    while at < len(data) {
+        let factor: i64 = data[at] ^ remainder[0];
+        let j: i64 = 0;
+        while j < degree {
+            let next: i64 = 0;
+            if j + 1 < degree { next = remainder[j + 1]; };
+            remainder[j] = next ^ qr_multiply(divisor[j], factor);
+            j = j + 1;
+        }
+        at = at + 1;
+    }
+    return remainder;
+}
+
+struct QrBlockLayout {
+    block_count: i64,
+    ecc: i64,
+    short_count: i64,
+    short_length: i64,
+}
+
+fn qr_block_start(layout: &QrBlockLayout, index: i64) -> i64 {
+    let extra: i64 = index - layout.short_count;
+    if extra < 0 { extra = 0; };
+    return index * layout.short_length + extra;
+}
+
+fn qr_block_length(layout: &QrBlockLayout, index: i64) -> i64 {
+    if index < layout.short_count { return layout.short_length; };
+    return layout.short_length + 1;
+}
+
+fn qr_interleave_data(out: Vec<i64>, data: &Vec<i64>, layout: &QrBlockLayout) -> Vec<i64> {
+    let i: i64 = 0;
+    while i < layout.short_length + 1 {
+        let b: i64 = 0;
+        while b < layout.block_count {
+            if i < qr_block_length(layout, b) {
+                out.push(data[qr_block_start(layout, b) + i]);
+            };
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn qr_block_data(data: &Vec<i64>, layout: &QrBlockLayout, index: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let start: i64 = qr_block_start(layout, index);
+    let length: i64 = qr_block_length(layout, index);
+    let i: i64 = 0;
+    while i < length {
+        out.push(data[start + i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn qr_interleave_ecc(out: Vec<i64>, data: &Vec<i64>, layout: &QrBlockLayout, divisor: &Vec<i64>) -> Vec<i64> {
+    let remainders: Vec<i64> = Vec::new();
+    let b: i64 = 0;
+    while b < layout.block_count {
+        let block: Vec<i64> = qr_block_data(data, layout, b);
+        let rem: Vec<i64> = qr_rs_remainder(&block, divisor);
+        let i: i64 = 0;
+        while i < layout.ecc {
+            remainders.push(rem[i]);
+            i = i + 1;
+        }
+        b = b + 1;
+    }
+    let i: i64 = 0;
+    while i < layout.ecc {
+        b = 0;
+        while b < layout.block_count {
+            out.push(remainders[b * layout.ecc + i]);
+            b = b + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn qr_add_error_correction(data: Vec<i64>, version: i64) -> Vec<i64> {
+    let block_count: i64 = qr_blocks(version);
+    let ecc: i64 = qr_ecc_per_block(version);
+    let raw: i64 = qr_raw_modules(version) / 8;
+    let layout: QrBlockLayout = QrBlockLayout {
+        block_count: block_count,
+        ecc: ecc,
+        short_count: block_count - (raw % block_count),
+        short_length: raw / block_count - ecc,
+    };
+    let divisor: Vec<i64> = qr_rs_divisor(ecc);
+    let out: Vec<i64> = Vec::new();
+    out = qr_interleave_data(out, &data, &layout);
+    out = qr_interleave_ecc(out, &data, &layout, &divisor);
+    return out;
+}
+
+fn qr_column_y(size: i64, right: i64, vertical: i64) -> i64 {
+    if ((right + 1) & 2) == 0 {
+        return size - 1 - vertical;
+    };
+    return vertical;
+}
+
+fn qr_draw_codewords(grid: QrGrid, codewords: &Vec<i64>) -> QrGrid {
+    let size: i64 = grid.size;
+    let i: i64 = 0;
+    let total_bits: i64 = len(codewords) * 8;
+    let right: i64 = size - 1;
+    while right >= 1 {
+        if right == 6 { right = 5; };
+        let vertical: i64 = 0;
+        while vertical < size {
+            let j: i64 = 0;
+            while j <= 1 {
+                let x: i64 = right - j;
+                let y: i64 = qr_column_y(size, right, vertical);
+                if !grid.reserved[y * size + x] && i < total_bits {
+                    grid.modules[y * size + x] = ((codewords[i / 8] >> (7 - (i % 8))) & 1) == 1;
+                    i = i + 1;
+                };
+                j = j + 1;
+            }
+            vertical = vertical + 1;
+        }
+        right = right - 2;
+    }
+    return grid;
+}
+
+fn qr_line_push(history: Vec<i64>, size: i64, length: i64) -> Vec<i64> {
+    let i: i64 = 6;
+    while i >= 1 {
+        history[i] = history[i - 1];
+        i = i - 1;
+    }
+    if history[1] == 0 {
+        history[0] = length + size;
+    } else {
+        history[0] = length;
+    };
+    return history;
+}
+
+fn qr_line_finders(history: &Vec<i64>) -> i64 {
+    let n: i64 = history[1];
+    let core: bool = n > 0 && history[2] == n && history[3] == n * 3 && history[4] == n && history[5] == n;
+    let count: i64 = 0;
+    if core && history[0] >= n * 4 && history[6] >= n {
+        count = count + 1;
+    };
+    if core && history[6] >= n * 4 && history[0] >= n {
+        count = count + 1;
+    };
+    return count;
+}
+
+fn qr_line_cell(grid: &QrGrid, is_row: bool, index: i64, at: i64) -> bool {
+    if is_row {
+        return grid.modules[index * grid.size + at];
+    };
+    return grid.modules[at * grid.size + index];
+}
+
+fn qr_line_penalty(grid: &QrGrid, is_row: bool, index: i64) -> i64 {
+    let size: i64 = grid.size;
+    let history: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 7 {
+        history.push(0);
+        i = i + 1;
+    }
+    let result: i64 = 0;
+    let color: bool = false;
+    let run: i64 = 0;
+    i = 0;
+    while i < size {
+        let dark: bool = qr_line_cell(grid, is_row, index, i);
+        if dark == color {
+            run = run + 1;
+            if run == 5 { result = result + 3; };
+            if run > 5 { result = result + 1; };
+        } else {
+            history = qr_line_push(history, size, run);
+            if !color {
+                result = result + qr_line_finders(&history) * 40;
+            };
+            color = dark;
+            run = 1;
+        };
+        i = i + 1;
+    }
+    if color {
+        history = qr_line_push(history, size, run);
+        run = 0;
+    };
+    history = qr_line_push(history, size, run + size);
+    return result + qr_line_finders(&history) * 40;
+}
+
+fn qr_penalty_lines(grid: &QrGrid) -> i64 {
+    let lines: i64 = 0;
+    let y: i64 = 0;
+    while y < grid.size {
+        lines = lines + qr_line_penalty(grid, true, y);
+        y = y + 1;
+    }
+    let x: i64 = 0;
+    while x < grid.size {
+        lines = lines + qr_line_penalty(grid, false, x);
+        x = x + 1;
+    }
+    return lines;
+}
+
+fn qr_penalty_boxes(grid: &QrGrid) -> i64 {
+    let boxes: i64 = 0;
+    let y: i64 = 1;
+    while y < grid.size {
+        let x: i64 = 1;
+        while x < grid.size {
+            let dark: bool = grid.modules[y * grid.size + x];
+            if dark == grid.modules[y * grid.size + x - 1] && dark == grid.modules[(y - 1) * grid.size + x - 1] && dark == grid.modules[(y - 1) * grid.size + x] {
+                boxes = boxes + 1;
+            };
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return boxes;
+}
+
+fn qr_penalty(grid: &QrGrid) -> i64 {
+    let lines: i64 = qr_penalty_lines(grid);
+    let boxes: i64 = qr_penalty_boxes(grid);
+    let dark: i64 = 0;
+    let i: i64 = 0;
+    while i < len(grid.modules) {
+        if grid.modules[i] { dark = dark + 1; };
+        i = i + 1;
+    }
+    let total: i64 = grid.size * grid.size;
+    let balance: i64 = ((qr_abs(dark * 20 - total * 10) + total - 1) / total - 1) * 10;
+    return lines + boxes * 3 + balance;
+}
+
+fn qr_find_version(text: Str) -> i64 {
+    let v: i64 = 1;
+    while v <= 40 {
+        let len_bits: i64 = 8;
+        if v >= 10 { len_bits = 16; };
+        if 4 + len_bits + (text.len as i64) * 8 <= qr_data_capacity(v) * 8 {
+            return v;
+        };
+        v = v + 1;
+    }
+    return 0;
+}
+
+fn qr_empty_grid(size: i64) -> QrGrid {
+    let modules: Vec<bool> = Vec::new();
+    let reserved: Vec<bool> = Vec::new();
+    let i: i64 = 0;
+    while i < size * size {
+        modules.push(false);
+        reserved.push(false);
+        i = i + 1;
+    }
+    return QrGrid { size: size, modules: modules, reserved: reserved };
+}
+
+fn qr_clone_grid(grid: &QrGrid) -> QrGrid {
+    let modules: Vec<bool> = Vec::new();
+    let i: i64 = 0;
+    while i < len(grid.modules) {
+        modules.push(grid.modules[i]);
+        i = i + 1;
+    }
+    return QrGrid { size: grid.size, modules: modules, reserved: grid.reserved };
+}
+
+fn qr_apply_mask(grid: QrGrid, index: i64) -> QrGrid {
+    let y: i64 = 0;
+    while y < grid.size {
+        let x: i64 = 0;
+        while x < grid.size {
+            let at: i64 = y * grid.size + x;
+            let flip: bool = !grid.reserved[at] && qr_mask(index, x, y);
+            if flip {
+                grid.modules[at] = !grid.modules[at];
+            };
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return qr_draw_format(grid, index, false);
+}
+
+struct QrBest {
+    grid: QrGrid,
+    score: i64,
+}
+
+fn qr_pick_best(grid: QrGrid) -> QrGrid {
+    let candidate: QrGrid = qr_apply_mask(qr_clone_grid(&grid), 0);
+    let first_score: i64 = qr_penalty(&candidate);
+    let best: QrBest = QrBest { grid: candidate, score: first_score };
+    let i: i64 = 1;
+    while i <= 7 {
+        let masked: QrGrid = qr_apply_mask(qr_clone_grid(&grid), i);
+        let score: i64 = qr_penalty(&masked);
+        if score < best.score {
+            best = QrBest { grid: masked, score: score };
+        };
+        i = i + 1;
+    }
+    return best.grid;
+}
+
+fn qr_encode(text: Str) -> QrResult {
+    let version: i64 = qr_find_version(text);
+    if version == 0 {
+        let err: Str = str_cat(str_cat(qr_lit("Text is too long for a QR Code: "), qr_i64_str(text.len as i64)), qr_lit(" bytes"));
+        return QrResult { ok: false, err: err, size: 0, modules: Vec::new() };
+    };
+    let size: i64 = version * 4 + 17;
+    let grid: QrGrid = qr_draw_function_patterns(qr_empty_grid(size), version);
+    let codewords: Vec<i64> = qr_add_error_correction(qr_data_codewords(text, version), version);
+    grid = qr_draw_codewords(grid, &codewords);
+    grid = qr_pick_best(grid);
+    return QrResult { ok: true, err: qr_lit(""), size: size, modules: grid.modules };
+}
+
+fn qr_add_border(modules: &Vec<bool>, size: i64, border: i64) -> QrResult {
+    let width: i64 = size + border * 2;
+    let out: Vec<bool> = Vec::new();
+    let y: i64 = 0;
+    while y < width {
+        let x: i64 = 0;
+        while x < width {
+            let mx: i64 = x - border;
+            let my: i64 = y - border;
+            let dark: bool = mx >= 0 && my >= 0 && mx < size && my < size && modules[my * size + mx];
+            out.push(dark);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return QrResult { ok: true, err: qr_lit(""), size: width, modules: out };
+}
+
+fn qr_append_str(out: Vec<u8>, s: Str) -> Vec<u8> {
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn qr_escape_attribute(value: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < value.len {
+        let b: i64 = str_byte(value, i);
+        if b == 38 {
+            out = qr_append_str(out, qr_lit("&amp;"));
+        } else if b == 34 {
+            out = qr_append_str(out, qr_lit("&quot;"));
+        } else if b == 60 {
+            out = qr_append_str(out, qr_lit("&lt;"));
+        } else if b == 62 {
+            out = qr_append_str(out, qr_lit("&gt;"));
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn qr_svg_path(modules: &Vec<bool>, size: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let y: i64 = 0;
+    while y < size {
+        let x: i64 = 0;
+        while x < size {
+            if modules[y * size + x] {
+                out = qr_append_str(out, qr_lit("M"));
+                out = qr_append_str(out, qr_i64_str(x * 10));
+                out = qr_append_str(out, qr_lit(","));
+                out = qr_append_str(out, qr_i64_str(y * 10));
+                out = qr_append_str(out, qr_lit("h10v10h-10z"));
+            };
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn qr_render_svg(text: Str, border: i64, black_color: Str, white_color: Str) -> QrTextResult {
+    let encoded: QrResult = qr_encode(text);
+    if !encoded.ok {
+        return QrTextResult { ok: false, err: encoded.err, text: qr_lit("") };
+    };
+    let bordered: QrResult = qr_add_border(&encoded.modules, encoded.size, border);
+    let width: i64 = bordered.size * 10;
+    let svg: Str = qr_lit("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ");
+    svg = str_cat(svg, qr_i64_str(width));
+    svg = str_cat(svg, qr_lit(" "));
+    svg = str_cat(svg, qr_i64_str(width));
+    svg = str_cat(svg, qr_lit("\"><rect fill=\""));
+    svg = str_cat(svg, qr_escape_attribute(white_color));
+    svg = str_cat(svg, qr_lit("\" width=\""));
+    svg = str_cat(svg, qr_i64_str(width));
+    svg = str_cat(svg, qr_lit("\" height=\""));
+    svg = str_cat(svg, qr_i64_str(width));
+    svg = str_cat(svg, qr_lit("\"/><path fill=\""));
+    svg = str_cat(svg, qr_escape_attribute(black_color));
+    svg = str_cat(svg, qr_lit("\" d=\""));
+    svg = str_cat(svg, qr_svg_path(&bordered.modules, bordered.size));
+    svg = str_cat(svg, qr_lit("\"/></svg>"));
+    return QrTextResult { ok: true, err: qr_lit(""), text: svg };
+}
+
+fn qr_unicode_line(modules: &Vec<bool>, size: i64, line: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let x: i64 = 0;
+    while x < size {
+        let top: bool = modules[line * 2 * size + x];
+        let bottom: bool = true;
+        if line * 2 + 1 < size {
+            bottom = modules[(line * 2 + 1) * size + x];
+        };
+        if top {
+            if bottom {
+                out.push(32);
+            } else {
+                out.push(226); out.push(150); out.push(132);
+            };
+        } else if bottom {
+            out.push(226); out.push(150); out.push(128);
+        } else {
+            out.push(226); out.push(150); out.push(136);
+        };
+        x = x + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn qr_render_unicode_compact(text: Str, border: i64) -> QrTextResult {
+    let encoded: QrResult = qr_encode(text);
+    if !encoded.ok {
+        return QrTextResult { ok: false, err: encoded.err, text: qr_lit("") };
+    };
+    let bordered: QrResult = qr_add_border(&encoded.modules, encoded.size, border);
+    let size: i64 = bordered.size;
+    let lines: i64 = (size + 1) / 2;
+    let out: Str = qr_lit("");
+    let line: i64 = 0;
+    while line < lines {
+        if line > 0 {
+            out = str_cat(out, qr_lit("\n"));
+        };
+        out = str_cat(out, qr_unicode_line(&bordered.modules, size, line));
+        line = line + 1;
+    }
+    return QrTextResult { ok: true, err: qr_lit(""), text: out };
+}

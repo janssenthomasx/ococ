@@ -1,0 +1,3 @@
+name = "qr"
+deps = ["str_util"]
+entry = "src/qr.sla"
