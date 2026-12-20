@@ -1,0 +1,2599 @@
+// Provider_compact -- SLA port of lib/provider_compact.ml
+// (ai.compact execution: endpoint POST <responses>/compact
+// replacement window, trigger streamed compaction_trigger
+// checkpoint, compact dispatch, native window JSON).
+//
+// Ported for real: capabilities/provider_of/route_of/
+// can_compact, error constructors + unsupported_error,
+// default_config, transport_error, make_transport (incl.
+// Provider_openai.json_to_string and Provider_transport.
+// make_request's sanitize_surrogates), compact_url /
+// responses_url, endpoint_fields/compact_overlay/
+// endpoint_body, replay_media (Ai_core.Media.parse_data_url/
+// url/base64/of_source), replacement_part /
+// replacement_of_item, parse_endpoint_response (incl.
+// Stream.Json.parse_opt and Provider_responses.map_usage
+// with sum_tokens + Turn.reported_billing), compact_endpoint,
+// trigger_body, on_output_item, trigger_step,
+// parse_trigger_payloads, compact_trigger, compact dispatch,
+// media_part_json (incl. Media.base64_encode),
+// content_part_json, checkpoint_json (Compaction.part_to_json),
+// replacement_window_json. Printf %g / %.1f in json_to_string
+// are exact decimal expansions copied from stats_debug
+// (sd_sprintf_g/sd_sprintf_f, renamed pc_*); float_of_string
+// in the JSON parser reuses form_elicitation's
+// fe_parse_f64_bits; Message.json is the message crate's Json
+// (Float rides as u64 bits).
+//
+// Host surface by injection (GAPS AE5-provider_compact-*):
+// Provider_responses.request/body is the scripted wire body
+// (PcResponsesRequest.body); config send_collect /
+// send_payloads are script tables, and the None defaults
+// (Provider_transport.send_collect / collect_sse, the real
+// curl engine) are default_collect / default_payloads
+// scripts. Results carry calls + the transport request that
+// was handed to the send script so the harness can observe
+// URL/body/headers/auth/timeouts/curl_path/encoding.
+//
+// Representation: options are has/value structs; variants
+// are kind-tagged structs (api 0=openai 1=xai 2=azure
+// 3=unsupported; auth 0=none 1=bearer 2=header 3=api_key;
+// encoding 0=zstd 1=gzip 2=none; asset source 0=bytes
+// 1=base64 2=url 3=ref; content part 0=text 1=media;
+// replacement 0=compaction 1=reasoning 2=user_parts
+// 3=assistant_text; compaction repr 0=encrypted 1=summary).
+@import "../../str_util/src/str_util.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../message/src/message.sla";
+@import "../../form_elicitation/src/form_elicitation.sla";
+
+fn pc_s(s: string) -> Str { return str_from_string(s); }
+fn pc_len(s: Str) -> i64 { return s.len as i64; }
+fn pc_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn pc_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+fn pc_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn pc_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn pc_eq_lit(a: Str, b: string) -> bool { return str_equal(a, pc_s(b)); }
+fn pc_int_str(v: i64) -> Str { return pc_s(format("{}", v)); }
+fn pc_repeat(c: i64, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(c as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+fn pc_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+fn pc_lower(s: Str) -> Str {
+    let out: Str = pc_s("");
+    let i: i64 = 0;
+    while i < pc_len(s) {
+        let c: i64 = pc_byte(s, i);
+        if c >= 65 && c <= 90 {
+            out = pc_cat(out, pc_byte_str(c + 32));
+        } else {
+            out = pc_cat(out, pc_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+fn pc_is_ws(c: i64) -> bool {
+    return c == 32 || c == 12 || c == 10 || c == 13 || c == 9;
+}
+fn pc_trim(s: Str) -> Str {
+    let lo: i64 = 0;
+    let hi: i64 = pc_len(s);
+    while lo < hi && pc_is_ws(pc_byte(s, lo)) { lo = lo + 1; }
+    while hi > lo && pc_is_ws(pc_byte(s, hi - 1)) { hi = hi - 1; }
+    return pc_sub(s, lo, hi - lo);
+}
+fn pc_starts_with(s: Str, prefix: Str) -> bool {
+    let n: i64 = pc_len(prefix);
+    return pc_len(s) >= n && pc_eq(pc_sub(s, 0, n), prefix);
+}
+fn pc_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = pc_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = pc_cat(out, sep); };
+        out = pc_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Printf %g / %.Nf exact expansions, copied from stats_debug
+// (sd_dec_of/sd_sprintf_g/sd_sprintf_f renamed pc_*).
+struct PcDec {
+    neg: bool,
+    kind: i64,
+    digits: Vec<i64>,
+    exp10: i64,
+}
+
+fn pc_digits_mul_small(digits: Vec<i64>, x: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let carry: i64 = 0;
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        let cur: i64 = digits[i] * x + carry;
+        out.push(cur % 10);
+        carry = cur / 10;
+        i = i - 1;
+    }
+    while carry > 0 {
+        out.push(carry % 10);
+        carry = carry / 10;
+    }
+    let rev: Vec<i64> = Vec::new();
+    let j: i64 = len(out) - 1;
+    while j >= 0 {
+        rev.push(out[j]);
+        j = j - 1;
+    }
+    return rev;
+}
+
+fn pc_dec_of(x: f64) -> PcDec {
+    let bits: u64 = f64_to_bits(x);
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: i64 = ((bits >> 52) & 2047) as i64;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        let kind: i64 = if frac != 0 { 2 } else { 1 };
+        let zero: Vec<i64> = Vec::new();
+        zero.push(0);
+        return PcDec { neg: neg, kind: kind, digits: zero, exp10: 0 };
+    };
+    let mantissa: u64 = 0;
+    let e2: i64 = 0;
+    if exp_field == 0 {
+        mantissa = frac;
+        e2 = -1074;
+    } else {
+        mantissa = frac | 4503599627370496;
+        e2 = exp_field - 1075;
+    };
+    if mantissa == 0 {
+        let zero: Vec<i64> = Vec::new();
+        zero.push(0);
+        return PcDec { neg: neg, kind: 0, digits: zero, exp10: 0 };
+    };
+    // digits of mantissa
+    let rev: Vec<i64> = Vec::new();
+    let m: u64 = mantissa;
+    while m > 0 {
+        rev.push((m % 10) as i64);
+        m = m / 10;
+    }
+    let digits: Vec<i64> = Vec::new();
+    let i: i64 = len(rev) - 1;
+    while i >= 0 {
+        digits.push(rev[i]);
+        i = i - 1;
+    }
+    let exp10: i64 = 0;
+    if e2 >= 0 {
+        let k: i64 = 0;
+        while k < e2 {
+            digits = pc_digits_mul_small(digits, 2);
+            k = k + 1;
+        }
+    } else {
+        let k: i64 = 0;
+        while k < 0 - e2 {
+            digits = pc_digits_mul_small(digits, 5);
+            k = k + 1;
+        }
+        exp10 = e2;
+    };
+    return PcDec { neg: neg, kind: 0, digits: digits, exp10: exp10 };
+}
+
+fn pc_digits_str(digits: &Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(digits) {
+        out.push((48 + digits[i]) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// Round digits (most significant first) to keep_count
+// digits, half-even on the exact tail. keep_count may be
+// <= 0 (result is [0] or [1] at the kept place) or >=
+// len(digits) (zero-padded). Returns the kept digits; a
+// carry out of the top digit grows the vector by one.
+fn pc_round_digits(digits: &Vec<i64>, keep_count: i64) -> Vec<i64> {
+    let n: i64 = len(digits);
+    if keep_count >= n {
+        let out: Vec<i64> = Vec::new();
+        let i: i64 = 0;
+        while i < n { out.push(digits[i]); i = i + 1; }
+        while i < keep_count { out.push(0); i = i + 1; }
+        return out;
+    };
+    if keep_count < 0 {
+        let out: Vec<i64> = Vec::new();
+        out.push(0);
+        return out;
+    };
+    // tail starts at index keep_count; compare with half.
+    let first: i64 = digits[keep_count];
+    let rest_nonzero: bool = false;
+    let i: i64 = keep_count + 1;
+    while i < n {
+        if digits[i] != 0 { rest_nonzero = true; };
+        i = i + 1;
+    }
+    let up: bool = false;
+    if first > 5 { up = true; }
+    else if first == 5 {
+        if rest_nonzero { up = true; }
+        else if keep_count > 0 && digits[keep_count - 1] % 2 == 1 {
+            up = true;
+        };
+    };
+    let out: Vec<i64> = Vec::new();
+    if keep_count == 0 {
+        if up { out.push(1); } else { out.push(0); };
+        return out;
+    };
+    let j: i64 = 0;
+    while j < keep_count { out.push(digits[j]); j = j + 1; }
+    if up {
+        let k: i64 = keep_count - 1;
+        let carry: bool = true;
+        while k >= 0 && carry {
+            if out[k] == 9 {
+                out[k] = 0;
+                k = k - 1;
+            } else {
+                out[k] = out[k] + 1;
+                carry = false;
+            };
+        }
+        if carry {
+            let grown: Vec<i64> = Vec::new();
+            grown.push(1);
+            let t: i64 = 0;
+            while t < len(out) { grown.push(out[t]); t = t + 1; }
+            return grown;
+        };
+    };
+    return out;
+}
+
+// Printf "%g" (precision 6).
+fn pc_sprintf_g(x: f64) -> Str {
+    let dec: PcDec = pc_dec_of(x);
+    if dec.kind == 2 { return pc_s("nan"); };
+    if dec.kind == 1 {
+        if dec.neg { return pc_s("-inf"); };
+        return pc_s("inf");
+    };
+    let sign: Str = if dec.neg { pc_s("-") } else { pc_s("") };
+    if len(dec.digits) == 1 && dec.digits[0] == 0 {
+        return pc_cat(sign, pc_s("0"));
+    };
+    let rounded: Vec<i64> = pc_round_digits(&dec.digits, 6);
+    // decimal exponent of the first digit after rounding
+    let x_exp: i64 = (len(dec.digits) - 1) + dec.exp10
+        + (len(rounded) - 6);
+    // significant digits with trailing zeros stripped
+    let sig_len: i64 = len(rounded);
+    while sig_len > 1 && rounded[sig_len - 1] == 0 {
+        sig_len = sig_len - 1;
+    }
+    let sig: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < sig_len { sig.push(rounded[i]); i = i + 1; }
+    let sig_str: Str = pc_digits_str(&sig);
+    if x_exp < -4 || x_exp >= 6 {
+        let out: Str = pc_cat(sign, pc_sub(sig_str, 0, 1));
+        if sig_len > 1 {
+            out = pc_cat(out, pc_cat(pc_s("."), pc_sub(sig_str, 1, sig_len - 1)));
+        };
+        out = pc_cat(out, pc_s("e"));
+        if x_exp < 0 {
+            out = pc_cat(out, pc_s("-"));
+        } else {
+            out = pc_cat(out, pc_s("+"));
+        };
+        let ad: i64 = if x_exp < 0 { 0 - x_exp } else { x_exp };
+        if ad < 10 { out = pc_cat(out, pc_s("0")); };
+        out = pc_cat(out, pc_int_str(ad));
+        return out;
+    };
+    if x_exp >= 0 {
+        let int_len: i64 = x_exp + 1;
+        let out: Str = sign;
+        let k: i64 = 0;
+        while k < int_len {
+            if k < sig_len {
+                out = pc_cat(out, pc_sub(sig_str, k, 1));
+            } else {
+                out = pc_cat(out, pc_s("0"));
+            };
+            k = k + 1;
+        }
+        if sig_len > int_len {
+            out = pc_cat(out, pc_cat(pc_s("."),
+                pc_sub(sig_str, int_len, sig_len - int_len)));
+        };
+        return out;
+    };
+    let out: Str = pc_cat(sign, pc_s("0."));
+    out = pc_cat(out, pc_repeat(48, 0 - x_exp - 1));
+    out = pc_cat(out, sig_str);
+    return out;
+}
+
+// Printf "%.<prec>f".
+fn pc_sprintf_f(x: f64, prec: i64) -> Str {
+    let dec: PcDec = pc_dec_of(x);
+    if dec.kind == 2 { return pc_s("nan"); };
+    if dec.kind == 1 {
+        if dec.neg { return pc_s("-inf"); };
+        return pc_s("inf");
+    };
+    let sign: Str = if dec.neg { pc_s("-") } else { pc_s("") };
+    // scaled = round(|x| * 10^prec) as integer digits
+    let keep: i64 = len(dec.digits) + dec.exp10 + prec;
+    let scaled: Vec<i64> = pc_round_digits(&dec.digits, keep);
+    let digits: Str = pc_digits_str(&scaled);
+    let total: i64 = pc_len(digits);
+    if prec == 0 {
+        return pc_cat(sign, digits);
+    };
+    if total > prec {
+        return pc_cat(sign, pc_cat(
+            pc_cat(pc_sub(digits, 0, total - prec), pc_s(".")),
+            pc_sub(digits, total - prec, prec)));
+    };
+    return pc_cat(sign, pc_cat(pc_s("0."),
+        pc_cat(pc_repeat(48, prec - total), digits)));
+}
+
+// Printf "%04d-%02d-%02d" style zero padding (values here
+// are never negative in the original's reachable paths;
+// OCaml pads after the sign, mirrored anyway).
+
+
+struct PcPair { key: Str, value: Str }
+struct PcStrOpt { has: bool, value: Str }
+struct PcIntOpt { has: bool, value: i64 }
+struct PcFloatOpt { has: bool, bits: u64 }
+struct PcApi { kind: i64, provider: Str, route: Str }
+struct PcCaps { endpoint: bool, trigger: bool }
+struct PcHttp { url: Str, status: i64, headers: Vec<PcPair> }
+struct PcError {
+    message: Str, problem: Str, status: PcIntOpt, code: PcStrOpt,
+    retry_after_ms: PcIntOpt, body: PcStrOpt, has_http: bool,
+    http: PcHttp, cause: PcStrOpt,
+}
+struct PcTransportError {
+    message: Str, problem: Str, status: PcIntOpt, code: PcStrOpt,
+    retry_after_ms: PcIntOpt, retryable: bool, scope: PcStrOpt,
+    timeout_ms: PcIntOpt, headers: Vec<PcPair>, body: PcStrOpt,
+    has_http: bool, http: PcHttp, cause: PcStrOpt,
+    delivery: PcStrOpt, operation: PcStrOpt,
+}
+struct PcAuth { kind: i64, a: Str, b: Str, c: Str }
+struct PcTimeouts { total: PcIntOpt, headers: PcIntOpt, chunk: PcIntOpt }
+struct PcTransportRequest {
+    url: Str, body: Str, headers: Vec<PcPair>, auth: PcAuth,
+    timeouts: PcTimeouts, curl_path: Str, method: Str,
+    content_type: Str, has_encoding: bool, encoding: i64,
+}
+struct PcCollectScript {
+    present: bool, is_error: bool, status: i64,
+    resp_headers: Vec<PcPair>, text: Str, error: PcTransportError,
+}
+struct PcPayloadsScript {
+    present: bool, is_error: bool, payloads: Vec<Str>,
+    error: PcTransportError,
+}
+struct PcConfig {
+    base_url: Str, headers: Vec<PcPair>, auth: PcAuth,
+    timeouts: PcTimeouts, curl_path: Str, has_encoding: bool,
+    encoding: i64, send_collect: PcCollectScript,
+    send_payloads: PcPayloadsScript,
+    default_collect: PcCollectScript,
+    default_payloads: PcPayloadsScript,
+}
+struct PcResponsesRequest { body: Json }
+struct PcUsage {
+    context: PcFloatOpt, input: PcFloatOpt, output: PcFloatOpt,
+    non_cached: PcFloatOpt, cache_read: PcFloatOpt,
+    cache_write: PcFloatOpt, reasoning: PcFloatOpt,
+    total: PcFloatOpt, cost: PcFloatOpt, cost_source: PcStrOpt,
+}
+struct PcPart {
+    provider: Str, id: PcStrOpt, repr_kind: i64, repr_text: PcStrOpt,
+}
+// PcAsset: source_kind 0=bytes 1=base64 2=url 3=ref, +8
+// expires_at present (expires_bits). data is bytes/base64
+// payload or url or (ref) provider; extra is the ref id. The asset media_type is
+// derived: src_media_type or application/octet-stream
+// (Ai_core.Media.of_source; Bytes always declares).
+struct PcAsset {
+    source_kind: i64, data: Str, extra: Str,
+    src_media_type: PcStrOpt, expires_bits: u64,
+}
+// PcContentPart: kind 0=text, 1=media, +2 filename present,
+// +4 native present. text is the text payload (kind 0) or
+// the filename (media with +2).
+struct PcContentPart {
+    kind: i64, text: Str, asset: PcAsset, native: Json,
+}
+// PcReplacement: for reasoning/assistant_text (kind 1/3)
+// the text rides in part.provider (unused for those kinds);
+// reasoning id/encrypted ride in part.id/part.repr_text.
+struct PcReplacement {
+    kind: i64, part: PcPart, parts: Vec<PcContentPart>,
+}
+struct PcEndpointResponse {
+    replacement: Vec<PcReplacement>, has_usage: bool, usage: PcUsage,
+}
+struct PcTriggerResponse {
+    checkpoint: PcPart, response_id: Str, has_usage: bool,
+    usage: PcUsage,
+}
+struct PcEndpointResult {
+    is_error: bool, error: PcError, response: PcEndpointResponse,
+    calls: i64, has_request: bool, request: PcTransportRequest,
+}
+struct PcTriggerResult {
+    is_error: bool, error: PcError, response: PcTriggerResponse,
+    calls: i64, has_request: bool, request: PcTransportRequest,
+}
+struct PcCompactResult {
+    is_error: bool, error: PcError, kind: i64,
+    endpoint: PcEndpointResponse, trigger: PcTriggerResponse,
+    calls: i64, has_request: bool, request: PcTransportRequest,
+}
+struct PcIndexPair { index: i64, id: Str }
+struct PcTriggerState {
+    response_id: PcStrOpt, checkpoints: Vec<PcPair>,
+    output_items: Vec<PcIndexPair>, has_result: bool,
+    result: PcTriggerResponse,
+}
+struct PcStepResult { is_error: bool, error: PcError, state: PcTriggerState }
+struct PcJsonOpt { has: bool, value: Json }
+
+fn pc_no_str() -> PcStrOpt { return PcStrOpt { has: false, value: pc_s("") }; }
+fn pc_some_str(v: Str) -> PcStrOpt { return PcStrOpt { has: true, value: v }; }
+fn pc_no_int() -> PcIntOpt { return PcIntOpt { has: false, value: 0 }; }
+fn pc_some_int(v: i64) -> PcIntOpt { return PcIntOpt { has: true, value: v }; }
+fn pc_no_float() -> PcFloatOpt { return PcFloatOpt { has: false, bits: 0 }; }
+fn pc_some_float(x: f64) -> PcFloatOpt {
+    return PcFloatOpt { has: true, bits: f64_to_bits(x) };
+}
+fn pc_empty_http() -> PcHttp {
+    let headers: Vec<PcPair> = Vec::new();
+    return PcHttp { url: pc_s(""), status: 0, headers: headers };
+}
+fn pc_empty_error() -> PcError {
+    return PcError {
+        message: pc_s(""), problem: pc_s(""), status: pc_no_int(),
+        code: pc_no_str(), retry_after_ms: pc_no_int(),
+        body: pc_no_str(), has_http: false, http: pc_empty_http(),
+        cause: pc_no_str(),
+    };
+}
+fn pc_empty_transport_error() -> PcTransportError {
+    let headers: Vec<PcPair> = Vec::new();
+    return PcTransportError {
+        message: pc_s(""), problem: pc_s(""), status: pc_no_int(),
+        code: pc_no_str(), retry_after_ms: pc_no_int(),
+        retryable: false, scope: pc_no_str(), timeout_ms: pc_no_int(),
+        headers: headers, body: pc_no_str(), has_http: false,
+        http: pc_empty_http(), cause: pc_no_str(),
+        delivery: pc_no_str(), operation: pc_no_str(),
+    };
+}
+fn pc_empty_usage() -> PcUsage {
+    return PcUsage {
+        context: pc_no_float(), input: pc_no_float(),
+        output: pc_no_float(), non_cached: pc_no_float(),
+        cache_read: pc_no_float(), cache_write: pc_no_float(),
+        reasoning: pc_no_float(), total: pc_no_float(),
+        cost: pc_no_float(), cost_source: pc_no_str(),
+    };
+}
+fn pc_empty_part() -> PcPart {
+    return PcPart {
+        provider: pc_s(""), id: pc_no_str(), repr_kind: 0,
+        repr_text: pc_no_str(),
+    };
+}
+fn pc_empty_asset() -> PcAsset {
+    return PcAsset {
+        source_kind: 0, data: pc_s(""), extra: pc_s(""),
+        src_media_type: pc_no_str(), expires_bits: 0,
+    };
+}
+fn pc_empty_content_part() -> PcContentPart {
+    return PcContentPart {
+        kind: 0, text: pc_s(""), asset: pc_empty_asset(),
+        native: Json::Null,
+    };
+}
+fn pc_empty_replacement() -> PcReplacement {
+    let parts: Vec<PcContentPart> = Vec::new();
+    return PcReplacement {
+        kind: 0, part: pc_empty_part(), parts: parts,
+    };
+}
+fn pc_empty_endpoint_response() -> PcEndpointResponse {
+    let replacement: Vec<PcReplacement> = Vec::new();
+    return PcEndpointResponse {
+        replacement: replacement, has_usage: false,
+        usage: pc_empty_usage(),
+    };
+}
+fn pc_empty_trigger_response() -> PcTriggerResponse {
+    return PcTriggerResponse {
+        checkpoint: pc_empty_part(), response_id: pc_s(""),
+        has_usage: false, usage: pc_empty_usage(),
+    };
+}
+fn pc_empty_transport_request() -> PcTransportRequest {
+    let headers: Vec<PcPair> = Vec::new();
+    return PcTransportRequest {
+        url: pc_s(""), body: pc_s(""), headers: headers,
+        auth: PcAuth { kind: 0, a: pc_s(""), b: pc_s(""), c: pc_s("") },
+        timeouts: PcTimeouts {
+            total: pc_no_int(), headers: pc_no_int(), chunk: pc_no_int(),
+        },
+        curl_path: pc_s(""), method: pc_s(""), content_type: pc_s(""),
+        has_encoding: false, encoding: 0,
+    };
+}
+fn pc_empty_collect_script() -> PcCollectScript {
+    let headers: Vec<PcPair> = Vec::new();
+    return PcCollectScript {
+        present: false, is_error: false, status: 0,
+        resp_headers: headers, text: pc_s(""),
+        error: pc_empty_transport_error(),
+    };
+}
+fn pc_empty_payloads_script() -> PcPayloadsScript {
+    let payloads: Vec<Str> = Vec::new();
+    return PcPayloadsScript {
+        present: false, is_error: false, payloads: payloads,
+        error: pc_empty_transport_error(),
+    };
+}
+
+// ---------- Json (Message.json) helpers ----------
+fn pc_clone_json_items(items: &Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(pc_clone_json(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn pc_clone_json_fields(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField {
+            key: fields[i].key, value: pc_clone_json(&fields[i].value),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+fn pc_clone_json(j: &Json) -> Json {
+    return match j {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(v) => { Json::Int(v) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(s) => { Json::Text(s) },
+        Json::Arr(items) => {
+            let its: Vec<Json> = items;
+            Json::Arr(pc_clone_json_items(&its))
+        },
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            Json::Obj(pc_clone_json_fields(&fs))
+        }
+    };
+}
+fn pc_json_kind(j: &Json) -> i64 {
+    return match j {
+        Json::Null => { 0 },
+        Json::Bool(b) => { 1 },
+        Json::Int(v) => { 2 },
+        Json::Float(bits) => { 3 },
+        Json::Text(s) => { 4 },
+        Json::Arr(items) => { 5 },
+        Json::Obj(fields) => { 6 }
+    };
+}
+fn pc_field(name: Str, j: &Json) -> PcJsonOpt {
+    let out: PcJsonOpt = PcJsonOpt { has: false, value: Json::Null };
+    match j {
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            let i: i64 = 0;
+            while i < len(fs) && !out.has {
+                if pc_eq(fs[i].key, name) {
+                    out = PcJsonOpt {
+                        has: true, value: pc_clone_json(&fs[i].value),
+                    };
+                };
+                i = i + 1;
+            }
+        },
+        _ => {}
+    };
+    return out;
+}
+fn pc_string_field(name: Str, j: &Json) -> PcStrOpt {
+    let f: PcJsonOpt = pc_field(name, j);
+    if !f.has { return pc_no_str(); };
+    return match f.value {
+        Json::Text(s) => { pc_some_str(s) },
+        _ => { pc_no_str() }
+    };
+}
+fn pc_float_field(name: Str, j: &Json) -> PcFloatOpt {
+    let f: PcJsonOpt = pc_field(name, j);
+    if !f.has { return pc_no_float(); };
+    return match f.value {
+        Json::Int(v) => { pc_some_float(v as f64) },
+        Json::Float(bits) => { PcFloatOpt { has: true, bits: bits } },
+        _ => { pc_no_float() }
+    };
+}
+fn pc_obj_fields(j: &Json) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    match j {
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            return pc_clone_json_fields(&fs);
+        },
+        _ => {}
+    };
+    return out;
+}
+fn pc_arr_items(j: &Json) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    match j {
+        Json::Arr(items) => {
+            let its: Vec<Json> = items;
+            return pc_clone_json_items(&its);
+        },
+        _ => {}
+    };
+    return out;
+}
+fn pc_is_obj(j: &Json) -> bool { return pc_json_kind(j) == 6; }
+fn pc_is_arr(j: &Json) -> bool { return pc_json_kind(j) == 5; }
+
+// Json.escape_into (lib/json.ml) over a string.
+fn pc_json_escape(s: Str) -> Str {
+    let out: Str = pc_s("\"");
+    let i: i64 = 0;
+    while i < pc_len(s) {
+        let c: i64 = pc_byte(s, i);
+        if c == 34 { out = pc_cat(out, pc_s("\\\"")); }
+        else if c == 92 { out = pc_cat(out, pc_s("\\\\")); }
+        else if c == 10 { out = pc_cat(out, pc_s("\\n")); }
+        else if c == 13 { out = pc_cat(out, pc_s("\\r")); }
+        else if c == 9 { out = pc_cat(out, pc_s("\\t")); }
+        else if c == 8 { out = pc_cat(out, pc_s("\\b")); }
+        else if c == 12 { out = pc_cat(out, pc_s("\\f")); }
+        else if c < 32 {
+            let hex: Str = pc_s("0123456789abcdef");
+            out = pc_cat(out, pc_s("\\u00"));
+            out = pc_cat(out, pc_sub(hex, c / 16, 1));
+            out = pc_cat(out, pc_sub(hex, c % 16, 1));
+        } else {
+            out = pc_cat(out, pc_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    return pc_cat(out, pc_s("\""));
+}
+// Provider_openai.json_to_string.
+fn pc_json_to_string(j: &Json) -> Str {
+    return match j {
+        Json::Null => { pc_s("null") },
+        Json::Bool(b) => { if b { pc_s("true") } else { pc_s("false") } },
+        Json::Int(v) => { pc_int_str(v) },
+        Json::Float(bits) => {
+            let f: f64 = f64_from_bits(bits);
+            // Float.is_integer via exponent/mantissa bits.
+            let exp_field: u64 = (bits >> 52) & 2047;
+            let mantissa: u64 = bits & 4503599627370495;
+            let is_int: bool = exp_field != 2047
+                && (exp_field >= 1075
+                    || (exp_field >= 1023
+                        && (mantissa
+                            & ((1 << (1075 - exp_field)) - 1)) == 0)
+                    || (exp_field == 0 && mantissa == 0));
+            if is_int { pc_sprintf_f(f, 1) } else { pc_sprintf_g(f) }
+        },
+        Json::Text(s) => { pc_json_escape(s) },
+        Json::Arr(items) => {
+            let its: Vec<Json> = items;
+            let out: Str = pc_s("[");
+            let i: i64 = 0;
+            while i < len(its) {
+                if i > 0 { out = pc_cat(out, pc_s(",")); };
+                out = pc_cat(out, pc_json_to_string(&its[i]));
+                i = i + 1;
+            }
+            pc_cat(out, pc_s("]"))
+        },
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            let out: Str = pc_s("{");
+            let i: i64 = 0;
+            while i < len(fs) {
+                if i > 0 { out = pc_cat(out, pc_s(",")); };
+                out = pc_cat(out, pc_json_escape(fs[i].key));
+                out = pc_cat(out, pc_s(":"));
+                out = pc_cat(out, pc_json_to_string(&fs[i].value));
+                i = i + 1;
+            }
+            pc_cat(out, pc_s("}"))
+        }
+    };
+}
+
+// Ai_core.add_utf8 / sanitize_surrogates.
+fn pc_add_utf8(out: Str, cp: i64) -> Str {
+    if cp < 128 { return pc_cat(out, pc_byte_str(cp)); };
+    if cp < 2048 {
+        out = pc_cat(out, pc_byte_str(192 | (cp >> 6)));
+        return pc_cat(out, pc_byte_str(128 | (cp & 63)));
+    };
+    if cp < 65536 {
+        out = pc_cat(out, pc_byte_str(224 | (cp >> 12)));
+        out = pc_cat(out, pc_byte_str(128 | ((cp >> 6) & 63)));
+        return pc_cat(out, pc_byte_str(128 | (cp & 63)));
+    };
+    out = pc_cat(out, pc_byte_str(240 | (cp >> 18)));
+    out = pc_cat(out, pc_byte_str(128 | ((cp >> 12) & 63)));
+    out = pc_cat(out, pc_byte_str(128 | ((cp >> 6) & 63)));
+    return pc_cat(out, pc_byte_str(128 | (cp & 63)));
+}
+struct PcDecode { has: bool, cp: i64, width: i64 }
+fn pc_decode_at(s: Str, i: i64) -> PcDecode {
+    let len_s: i64 = pc_len(s);
+    let b0: i64 = pc_byte(s, i);
+    if b0 < 128 { return PcDecode { has: true, cp: b0, width: 1 }; };
+    if (b0 & 224) == 192 && i + 1 < len_s {
+        return PcDecode {
+            has: true,
+            cp: ((b0 & 31) << 6) | (pc_byte(s, i + 1) & 63), width: 2,
+        };
+    };
+    if (b0 & 240) == 224 && i + 2 < len_s {
+        return PcDecode {
+            has: true,
+            cp: ((b0 & 15) << 12) | ((pc_byte(s, i + 1) & 63) << 6)
+                | (pc_byte(s, i + 2) & 63),
+            width: 3,
+        };
+    };
+    if (b0 & 248) == 240 && i + 3 < len_s {
+        return PcDecode {
+            has: true,
+            cp: ((b0 & 7) << 18) | ((pc_byte(s, i + 1) & 63) << 12)
+                | ((pc_byte(s, i + 2) & 63) << 6)
+                | (pc_byte(s, i + 3) & 63),
+            width: 4,
+        };
+    };
+    return PcDecode { has: false, cp: 0, width: 0 };
+}
+fn pc_sanitize_surrogates(s: Str) -> Str {
+    let out: Str = pc_s("");
+    let len_s: i64 = pc_len(s);
+    let i: i64 = 0;
+    while i < len_s {
+        let d: PcDecode = pc_decode_at(s, i);
+        if !d.has {
+            out = pc_cat(out, pc_sub(s, i, 1));
+            i = i + 1;
+        } else if d.cp >= 55296 && d.cp <= 56319 {
+            let paired: bool = false;
+            if i + d.width < len_s {
+                let d2: PcDecode = pc_decode_at(s, i + d.width);
+                if d2.has && d2.cp >= 56320 && d2.cp <= 57343 {
+                    out = pc_add_utf8(out,
+                        65536 + ((d.cp - 55296) << 10) + (d2.cp - 56320));
+                    i = i + d.width + d2.width;
+                    paired = true;
+                };
+            };
+            if !paired {
+                out = pc_add_utf8(out, 65533);
+                i = i + d.width;
+            };
+        } else if d.cp >= 56320 && d.cp <= 57343 {
+            out = pc_add_utf8(out, 65533);
+            i = i + d.width;
+        } else {
+            out = pc_cat(out, pc_sub(s, i, d.width));
+            i = i + d.width;
+        };
+    }
+    return out;
+}
+
+// Stream.Json.parse_opt: recursive descent over an explicit
+// cursor struct; failures are ok=false (Error/Failure/
+// Invalid_argument all collapse to None in parse_opt).
+struct PcParser { input: Str, pos: i64, ok: bool }
+struct PcParsed { parser: PcParser, value: Json }
+struct PcParsedStr { parser: PcParser, value: Str }
+fn pc_parse_skip_ws(p: PcParser) -> PcParser {
+    while p.pos < pc_len(p.input) {
+        let c: i64 = pc_byte(p.input, p.pos);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            p.pos = p.pos + 1;
+        } else {
+            return p;
+        };
+    }
+    return p;
+}
+fn pc_parse_peek(p: PcParser) -> i64 {
+    if p.pos < pc_len(p.input) { return pc_byte(p.input, p.pos); };
+    return 0 - 1;
+}
+fn pc_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return 0 - 1;
+}
+// int_of_string ("0x" ^ hex): OCaml also accepts underscores
+// and a sign; the 4 chars here come from a \u escape. A bad
+// digit raises Failure -> parse failure.
+struct PcHex { ok: bool, value: i64 }
+fn pc_parse_hex4(s: Str, start: i64) -> PcHex {
+    let value: i64 = 0;
+    let digits: i64 = 0;
+    let i: i64 = 0;
+    while i < 4 {
+        let c: i64 = pc_byte(s, start + i);
+        if c == 95 {
+            // underscore: allowed between digits by int_of_string
+            if digits == 0 { return PcHex { ok: false, value: 0 }; };
+        } else {
+            let v: i64 = pc_hex_val(c);
+            if v < 0 { return PcHex { ok: false, value: 0 }; };
+            value = value * 16 + v;
+            digits = digits + 1;
+        };
+        i = i + 1;
+    }
+    if digits == 0 { return PcHex { ok: false, value: 0 }; };
+    return PcHex { ok: true, value: value };
+}
+fn pc_parse_string(p: PcParser) -> PcParsedStr {
+    // p.pos at opening quote; bump past it.
+    p.pos = p.pos + 1;
+    let out: Str = pc_s("");
+    let done: bool = false;
+    while !done {
+        let c: i64 = pc_parse_peek(p);
+        if c < 0 {
+            p.ok = false;
+            done = true;
+        } else if c == 34 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else if c == 92 {
+            p.pos = p.pos + 1;
+            let e: i64 = pc_parse_peek(p);
+            if e == 34 { out = pc_cat(out, pc_s("\"")); }
+            else if e == 92 { out = pc_cat(out, pc_s("\\")); }
+            else if e == 47 { out = pc_cat(out, pc_s("/")); }
+            else if e == 98 { out = pc_cat(out, pc_byte_str(8)); }
+            else if e == 102 { out = pc_cat(out, pc_byte_str(12)); }
+            else if e == 110 { out = pc_cat(out, pc_s("\n")); }
+            else if e == 114 { out = pc_cat(out, pc_s("\r")); }
+            else if e == 116 { out = pc_cat(out, pc_s("\t")); }
+            else if e == 117 {
+                if p.pos + 4 < pc_len(p.input) {
+                    let h: PcHex = pc_parse_hex4(p.input, p.pos + 1);
+                    if !h.ok {
+                        p.ok = false;
+                        done = true;
+                    } else {
+                        p.pos = p.pos + 4;
+                        let code: i64 = h.value;
+                        if code >= 55296 && code <= 56319 {
+                            let combined: bool = false;
+                            if p.pos + 6 < pc_len(p.input)
+                                && pc_byte(p.input, p.pos + 1) == 92
+                                && pc_byte(p.input, p.pos + 2) == 117 {
+                                let h2: PcHex = pc_parse_hex4(
+                                    p.input, p.pos + 3);
+                                if !h2.ok {
+                                    p.ok = false;
+                                    done = true;
+                                } else if h2.value >= 56320
+                                    && h2.value <= 57343 {
+                                    code = 65536
+                                        + ((code - 55296) << 10)
+                                        + (h2.value - 56320);
+                                    p.pos = p.pos + 6;
+                                    combined = true;
+                                };
+                            };
+                            if !combined && p.ok { code = 65533; };
+                        } else if code >= 56320 && code <= 57343 {
+                            code = 65533;
+                        };
+                        if p.ok { out = pc_add_utf8(out, code); };
+                    };
+                } else {
+                    p.ok = false;
+                    done = true;
+                };
+            } else {
+                p.ok = false;
+                done = true;
+            };
+            if p.ok && !done { p.pos = p.pos + 1; };
+        } else {
+            out = pc_cat(out, pc_sub(p.input, p.pos, 1));
+            p.pos = p.pos + 1;
+        };
+    }
+    return PcParsedStr { parser: p, value: out };
+}
+fn pc_parse_literal(p: PcParser, word: Str, value: Json) -> PcParsed {
+    let n: i64 = pc_len(word);
+    if p.pos + n <= pc_len(p.input)
+        && pc_eq(pc_sub(p.input, p.pos, n), word) {
+        p.pos = p.pos + n;
+        return PcParsed { parser: p, value: value };
+    };
+    p.ok = false;
+    return PcParsed { parser: p, value: Json::Null };
+}
+// int_of_string_opt: optional sign, digits, underscores
+// between digits; overflow -> None (then float_of_string_opt).
+struct PcIntParse { ok: bool, value: i64 }
+fn pc_int_of_string_opt(text: Str) -> PcIntParse {
+    let n: i64 = pc_len(text);
+    let i: i64 = 0;
+    let neg: bool = false;
+    if i < n && (pc_byte(text, i) == 43 || pc_byte(text, i) == 45) {
+        neg = pc_byte(text, i) == 45;
+        i = i + 1;
+    };
+    let value: i64 = 0;
+    let digits: i64 = 0;
+    let prev_digit: bool = false;
+    while i < n {
+        let c: i64 = pc_byte(text, i);
+        if c == 95 {
+            if !prev_digit {
+                return PcIntParse { ok: false, value: 0 };
+            };
+            prev_digit = false;
+        } else if c >= 48 && c <= 57 {
+            let d: i64 = c - 48;
+            // OCaml int is 63-bit: bound 4611686018427387903.
+            if value > (4611686018427387903 - d) / 10 {
+                return PcIntParse { ok: false, value: 0 };
+            };
+            value = value * 10 + d;
+            digits = digits + 1;
+            prev_digit = true;
+        } else {
+            return PcIntParse { ok: false, value: 0 };
+        };
+        i = i + 1;
+    }
+    if digits == 0 || !prev_digit {
+        return PcIntParse { ok: false, value: 0 };
+    };
+    if neg { value = 0 - value; };
+    return PcIntParse { ok: true, value: value };
+}
+fn pc_parse_number(p: PcParser) -> PcParsed {
+    let start: i64 = p.pos;
+    let scanning: bool = true;
+    while scanning && p.pos < pc_len(p.input) {
+        let c: i64 = pc_byte(p.input, p.pos);
+        if (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46
+            || c == 101 || c == 69 {
+            p.pos = p.pos + 1;
+        } else {
+            scanning = false;
+        };
+    }
+    let text: Str = pc_sub(p.input, start, p.pos - start);
+    let ip: PcIntParse = pc_int_of_string_opt(text);
+    if ip.ok {
+        return PcParsed { parser: p, value: Json::Int(ip.value) };
+    };
+    let fp: Option<u64> = fe_parse_f64_bits(text);
+    match fp {
+        Some(bits) => {
+            return PcParsed { parser: p, value: Json::Float(bits) };
+        },
+        None => {}
+    };
+    p.ok = false;
+    return PcParsed { parser: p, value: Json::Null };
+}
+struct PcParsedMember {
+    parser: PcParser, key: Str, value: Json, sep: i64,
+}
+fn pc_parse_member(p: PcParser) -> PcParsedMember {
+    let bad: PcParsedMember = PcParsedMember {
+        parser: p, key: pc_s(""), value: Json::Null, sep: 0,
+    };
+    let kr: PcParsed = pc_parse_value(p);
+    p = kr.parser;
+    if !p.ok { bad.parser = p; return bad; };
+    let key: Str = pc_s("");
+    let key_ok: bool = false;
+    match kr.value {
+        Json::Text(s) => { key = s; key_ok = true; },
+        _ => {}
+    };
+    if !key_ok {
+        p.ok = false;
+        bad.parser = p;
+        return bad;
+    };
+    p = pc_parse_skip_ws(p);
+    if pc_parse_peek(p) != 58 {
+        p.ok = false;
+        bad.parser = p;
+        return bad;
+    };
+    p.pos = p.pos + 1;
+    let vr: PcParsed = pc_parse_value(p);
+    p = vr.parser;
+    if !p.ok { bad.parser = p; return bad; };
+    p = pc_parse_skip_ws(p);
+    let sep: i64 = pc_parse_peek(p);
+    if sep == 44 || sep == 125 {
+        p.pos = p.pos + 1;
+    } else {
+        p.ok = false;
+        bad.parser = p;
+        return bad;
+    };
+    return PcParsedMember {
+        parser: p, key: key, value: vr.value, sep: sep,
+    };
+}
+fn pc_parse_object(p: PcParser) -> PcParsed {
+    p.pos = p.pos + 1;
+    p = pc_parse_skip_ws(p);
+    if pc_parse_peek(p) == 125 {
+        p.pos = p.pos + 1;
+        let fields: Vec<JsonField> = Vec::new();
+        return PcParsed { parser: p, value: Json::Obj(fields) };
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    let done: bool = false;
+    while !done {
+        let m: PcParsedMember = pc_parse_member(p);
+        p = m.parser;
+        if !p.ok { return PcParsed { parser: p, value: Json::Null }; };
+        fields.push(JsonField { key: m.key, value: m.value });
+        if m.sep == 125 { done = true; };
+    }
+    return PcParsed { parser: p, value: Json::Obj(fields) };
+}
+fn pc_parse_array(p: PcParser) -> PcParsed {
+    p.pos = p.pos + 1;
+    p = pc_parse_skip_ws(p);
+    if pc_parse_peek(p) == 93 {
+        p.pos = p.pos + 1;
+        let items: Vec<Json> = Vec::new();
+        return PcParsed { parser: p, value: Json::Arr(items) };
+    };
+    let items: Vec<Json> = Vec::new();
+    let done: bool = false;
+    while !done {
+        let vr: PcParsed = pc_parse_value(p);
+        p = vr.parser;
+        if !p.ok { return PcParsed { parser: p, value: Json::Null }; };
+        items.push(vr.value);
+        p = pc_parse_skip_ws(p);
+        let sep: i64 = pc_parse_peek(p);
+        if sep == 44 {
+            p.pos = p.pos + 1;
+        } else if sep == 93 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else {
+            p.ok = false;
+            return PcParsed { parser: p, value: Json::Null };
+        };
+    }
+    return PcParsed { parser: p, value: Json::Arr(items) };
+}
+fn pc_parse_atom(p: PcParser, c: i64) -> PcParsed {
+    if c == 34 {
+        let sr: PcParsedStr = pc_parse_string(p);
+        return PcParsed {
+            parser: sr.parser, value: Json::Text(sr.value),
+        };
+    };
+    if c == 116 { return pc_parse_literal(p, pc_s("true"), Json::Bool(true)); };
+    if c == 102 {
+        return pc_parse_literal(p, pc_s("false"), Json::Bool(false));
+    };
+    if c == 110 { return pc_parse_literal(p, pc_s("null"), Json::Null); };
+    if c == 45 || (c >= 48 && c <= 57) { return pc_parse_number(p); };
+    p.ok = false;
+    return PcParsed { parser: p, value: Json::Null };
+}
+fn pc_parse_value(p: PcParser) -> PcParsed {
+    p = pc_parse_skip_ws(p);
+    let c: i64 = pc_parse_peek(p);
+    if c == 123 { return pc_parse_object(p); };
+    if c == 91 { return pc_parse_array(p); };
+    return pc_parse_atom(p, c);
+}
+fn pc_json_parse_opt(input: Str) -> PcJsonOpt {
+    let p: PcParser = PcParser { input: input, pos: 0, ok: true };
+    let r: PcParsed = pc_parse_value(p);
+    let p2: PcParser = pc_parse_skip_ws(r.parser);
+    if !p2.ok || p2.pos != pc_len(input) {
+        return PcJsonOpt { has: false, value: Json::Null };
+    };
+    return PcJsonOpt { has: true, value: r.value };
+}
+
+// ---------- api / capabilities / errors ----------
+fn pc_capabilities(api: PcApi) -> PcCaps {
+    if api.kind == 0 { return PcCaps { endpoint: true, trigger: true }; };
+    if api.kind == 1 { return PcCaps { endpoint: true, trigger: false }; };
+    if api.kind == 2 { return PcCaps { endpoint: true, trigger: false }; };
+    return PcCaps { endpoint: false, trigger: false };
+}
+fn pc_provider_of(api: PcApi) -> Str {
+    if api.kind == 0 { return pc_s("openai"); };
+    if api.kind == 1 { return pc_s("xai"); };
+    if api.kind == 2 { return pc_s("azure"); };
+    return api.provider;
+}
+fn pc_route_of(api: PcApi) -> Str {
+    if api.kind == 3 { return api.route; };
+    return pc_s("responses");
+}
+// Ai_core.Compaction.can_compact.
+fn pc_can_compact_caps(mechanism: PcStrOpt, caps: PcCaps) -> bool {
+    if !mechanism.has || pc_eq_lit(mechanism.value, "endpoint") {
+        return caps.endpoint;
+    };
+    if pc_eq_lit(mechanism.value, "trigger") { return caps.trigger; };
+    return false;
+}
+fn pc_can_compact(mechanism: PcStrOpt, api: PcApi) -> bool {
+    return pc_can_compact_caps(mechanism, pc_capabilities(api));
+}
+fn pc_invalid_request(message: Str) -> PcError {
+    let e: PcError = pc_empty_error();
+    e.message = message;
+    e.problem = pc_s("invalid-request");
+    return e;
+}
+fn pc_invalid_output(status: PcIntOpt, message: Str) -> PcError {
+    let e: PcError = pc_empty_error();
+    e.message = message;
+    e.problem = pc_s("invalid-output");
+    e.status = status;
+    return e;
+}
+fn pc_event_error(message: Str) -> PcError {
+    return pc_invalid_output(pc_no_int(), message);
+}
+// Ai_core.Compaction.unsupported_compaction + unsupported_error.
+fn pc_unsupported_error(api: PcApi, mechanism: PcStrOpt) -> PcError {
+    if mechanism.has && !pc_eq_lit(mechanism.value, "endpoint")
+        && !pc_eq_lit(mechanism.value, "trigger") {
+        return pc_invalid_request(pc_cat(
+            pc_s("Unknown compaction mechanism: "), mechanism.value));
+    };
+    let trigger: bool = mechanism.has
+        && pc_eq_lit(mechanism.value, "trigger");
+    let e: PcError = pc_empty_error();
+    e.message = pc_cat(pc_cat(pc_cat(pc_cat(
+        pc_provider_of(api), pc_s("/")), pc_route_of(api)),
+        pc_s(" does not support ")),
+        if trigger { pc_s("trigger") } else { pc_s("explicit") });
+    e.message = pc_cat(e.message, pc_s(" compaction"));
+    e.problem = pc_s("unsupported");
+    return e;
+}
+
+// ---------- config / transport ----------
+fn pc_default_timeouts() -> PcTimeouts {
+    return PcTimeouts {
+        total: pc_no_int(), headers: pc_some_int(300000),
+        chunk: pc_some_int(900000),
+    };
+}
+fn pc_default_config(base_url: Str) -> PcConfig {
+    let headers: Vec<PcPair> = Vec::new();
+    return PcConfig {
+        base_url: base_url, headers: headers,
+        auth: PcAuth { kind: 0, a: pc_s(""), b: pc_s(""), c: pc_s("") },
+        timeouts: pc_default_timeouts(), curl_path: pc_s("curl"),
+        has_encoding: false, encoding: 0,
+        send_collect: pc_empty_collect_script(),
+        send_payloads: pc_empty_payloads_script(),
+        default_collect: pc_empty_collect_script(),
+        default_payloads: pc_empty_payloads_script(),
+    };
+}
+fn pc_transport_error(e: PcTransportError) -> PcError {
+    return PcError {
+        message: e.message, problem: e.problem, status: e.status,
+        code: e.code, retry_after_ms: e.retry_after_ms, body: e.body,
+        has_http: e.has_http, http: e.http, cause: e.cause,
+    };
+}
+// Provider_transport.make_request with method POST and
+// content_type application/json (the defaults make_transport
+// relies on): the JSON body is surrogate-sanitized.
+fn pc_make_transport(config: &PcConfig, url: Str, body: Json)
+    -> PcTransportRequest {
+    let text: Str = pc_json_to_string(&body);
+    let sanitized: Str = pc_sanitize_surrogates(text);
+    if !pc_eq(sanitized, text) { text = sanitized; };
+    return PcTransportRequest {
+        url: url, body: text, headers: config.headers,
+        auth: config.auth, timeouts: config.timeouts,
+        curl_path: config.curl_path, method: pc_s("POST"),
+        content_type: pc_s("application/json"),
+        has_encoding: config.has_encoding, encoding: config.encoding,
+    };
+}
+fn pc_trim_trailing_slashes(value: Str) -> Str {
+    let length: i64 = pc_len(value);
+    while length > 0 && pc_byte(value, length - 1) == 47 {
+        length = length - 1;
+    }
+    return pc_sub(value, 0, length);
+}
+fn pc_ends_with(suffix: Str, value: Str) -> bool {
+    return pc_len(value) >= pc_len(suffix)
+        && pc_eq(pc_sub(value, pc_len(value) - pc_len(suffix),
+            pc_len(suffix)), suffix);
+}
+fn pc_compact_url(base_url: Str) -> Str {
+    let base: Str = pc_trim_trailing_slashes(pc_trim(base_url));
+    if pc_ends_with(pc_s("/responses"), base) {
+        return pc_cat(base, pc_s("/compact"));
+    };
+    return pc_cat(base, pc_s("/responses/compact"));
+}
+fn pc_responses_url(base_url: Str) -> Str {
+    let base: Str = pc_trim_trailing_slashes(pc_trim(base_url));
+    if pc_ends_with(pc_s("/responses"), base) { return base; };
+    return pc_cat(base, pc_s("/responses"));
+}
+
+// ---------- endpoint ----------
+fn pc_is_endpoint_field(key: Str) -> bool {
+    return pc_eq_lit(key, "model") || pc_eq_lit(key, "input")
+        || pc_eq_lit(key, "instructions")
+        || pc_eq_lit(key, "previous_response_id")
+        || pc_eq_lit(key, "service_tier") || pc_eq_lit(key, "reasoning")
+        || pc_eq_lit(key, "text") || pc_eq_lit(key, "include")
+        || pc_eq_lit(key, "parallel_tool_calls")
+        || pc_eq_lit(key, "tools") || pc_eq_lit(key, "prompt_cache_key")
+        || pc_eq_lit(key, "prompt_cache_retention")
+        || pc_eq_lit(key, "prompt_cache_options");
+}
+fn pc_compact_overlay(overlay: PcJsonOpt) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    if !overlay.has { return out; };
+    if !pc_is_obj(&overlay.value) { return out; };
+    let fields: Vec<JsonField> = pc_obj_fields(&overlay.value);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !pc_eq_lit(fields[i].key, "stream")
+            && !pc_eq_lit(fields[i].key, "store") {
+            out.push(fields[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+fn pc_remove_assoc(key: Str, fields: &Vec<JsonField>) -> Vec<JsonField> {
+    // List.remove_assoc removes the first matching pair only.
+    let out: Vec<JsonField> = Vec::new();
+    let removed: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !removed && pc_eq(fields[i].key, key) {
+            removed = true;
+        } else {
+            out.push(JsonField {
+                key: fields[i].key,
+                value: pc_clone_json(&fields[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+fn pc_mem_assoc(key: Str, fields: &Vec<JsonField>) -> bool {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if pc_eq(fields[i].key, key) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+fn pc_assoc_opt(key: Str, fields: &Vec<JsonField>) -> PcJsonOpt {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if pc_eq(fields[i].key, key) {
+            return PcJsonOpt {
+                has: true, value: pc_clone_json(&fields[i].value),
+            };
+        };
+        i = i + 1;
+    }
+    return PcJsonOpt { has: false, value: Json::Null };
+}
+fn pc_prepend_field(field: JsonField, fields: &Vec<JsonField>)
+    -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    out.push(field);
+    let i: i64 = 0;
+    while i < len(fields) { out.push(fields[i]); i = i + 1; }
+    return out;
+}
+fn pc_filter_endpoint_fields(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let kept: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if pc_is_endpoint_field(fields[i].key) {
+            kept.push(fields[i]);
+        };
+        i = i + 1;
+    }
+    return kept;
+}
+fn pc_merge_overlay(merged: Vec<JsonField>, over: &Vec<JsonField>)
+    -> Vec<JsonField> {
+    let k: i64 = 0;
+    while k < len(over) {
+        if pc_is_endpoint_field(over[k].key) {
+            let rest: Vec<JsonField> =
+                pc_remove_assoc(over[k].key, &merged);
+            merged = pc_prepend_field(over[k], &rest);
+        };
+        k = k + 1;
+    }
+    return merged;
+}
+fn pc_rev_fields(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let rev: Vec<JsonField> = Vec::new();
+    let r: i64 = len(fields) - 1;
+    while r >= 0 { rev.push(fields[r]); r = r - 1; }
+    return rev;
+}
+fn pc_endpoint_body(overlay: PcJsonOpt, request: &PcResponsesRequest) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    if pc_is_obj(&request.body) {
+        fields = pc_obj_fields(&request.body);
+    };
+    let kept: Vec<JsonField> = pc_filter_endpoint_fields(&fields);
+    // fold_left: overlay endpoint fields replace (remove_assoc)
+    // and prepend; final List.rev.
+    let over: Vec<JsonField> = pc_compact_overlay(overlay);
+    let merged: Vec<JsonField> = pc_merge_overlay(kept, &over);
+    return Json::Obj(pc_rev_fields(&merged));
+}
+
+// Ai_core.Media.of_source / base64 / url / parse_data_url.
+fn pc_media_of_source(asset: PcAsset) -> PcAsset {
+    // media_type is derived by pc_asset_media_type.
+    return asset;
+}
+fn pc_asset_media_type(asset: PcAsset) -> Str {
+    if asset.src_media_type.has { return asset.src_media_type.value; };
+    return pc_s("application/octet-stream");
+}
+fn pc_part_filename(part: PcContentPart) -> PcStrOpt {
+    if (part.kind & 2) != 0 { return pc_some_str(part.text); };
+    return pc_no_str();
+}
+fn pc_media_base64(data: Str, media_type: Str) -> PcAsset {
+    let asset: PcAsset = pc_empty_asset();
+    asset.source_kind = 1;
+    asset.data = data;
+    asset.src_media_type = pc_some_str(media_type);
+    return pc_media_of_source(asset);
+}
+fn pc_media_url(media_type: PcStrOpt, value: Str) -> PcAsset {
+    let asset: PcAsset = pc_empty_asset();
+    asset.source_kind = 2;
+    asset.data = value;
+    asset.src_media_type = media_type;
+    return pc_media_of_source(asset);
+}
+struct PcAssetOpt { has: bool, asset: PcAsset }
+fn pc_parse_data_url(value: Str) -> PcAssetOpt {
+    let none: PcAssetOpt = PcAssetOpt {
+        has: false, asset: pc_empty_asset(),
+    };
+    let n: i64 = pc_len(value);
+    if n < 5 || !pc_eq_lit(pc_lower(pc_sub(value, 0, 5)), "data:") {
+        return none;
+    };
+    let comma: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < n && comma < 0 {
+        if pc_byte(value, i) == 44 { comma = i; };
+        i = i + 1;
+    }
+    if comma < 0 { return none; };
+    let header: Str = pc_sub(value, 5, comma - 5);
+    // String.split_on_char ';' header
+    let parts: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let k: i64 = 0;
+    while k <= pc_len(header) {
+        if k == pc_len(header) || pc_byte(header, k) == 59 {
+            parts.push(pc_sub(header, start, k - start));
+            start = k + 1;
+        };
+        k = k + 1;
+    }
+    let mime: Str = parts[0];
+    let has_base64: bool = false;
+    let all_nonempty: bool = true;
+    let j: i64 = 0;
+    while j < len(parts) {
+        if pc_len(parts[j]) == 0 { all_nonempty = false; };
+        if j > 0 && pc_eq_lit(pc_lower(parts[j]), "base64") {
+            has_base64 = true;
+        };
+        j = j + 1;
+    }
+    if pc_len(mime) == 0 || !has_base64 || !all_nonempty {
+        return none;
+    };
+    return PcAssetOpt {
+        has: true,
+        asset: pc_media_base64(pc_sub(value, comma + 1, n - comma - 1), mime),
+    };
+}
+fn pc_replay_media(value: Str, fallback_type: Str) -> PcAsset {
+    let parsed: PcAssetOpt = pc_parse_data_url(value);
+    if parsed.has { return parsed.asset; };
+    let lower: Str = pc_lower(value);
+    if (pc_len(lower) >= 7 && pc_eq_lit(pc_sub(lower, 0, 7), "http://"))
+        || (pc_len(lower) >= 8
+            && pc_eq_lit(pc_sub(lower, 0, 8), "https://")) {
+        return pc_media_url(pc_some_str(fallback_type), value);
+    };
+    return pc_media_base64(value, fallback_type);
+}
+
+struct PcPartResult {
+    is_error: bool, err_message: Str, part: PcContentPart,
+}
+fn pc_part_bad() -> PcPartResult {
+    return PcPartResult {
+        is_error: true, err_message: pc_s("Invalid compaction response"),
+        part: pc_empty_content_part(),
+    };
+}
+fn pc_part_ok(part: PcContentPart) -> PcPartResult {
+    return PcPartResult {
+        is_error: false, err_message: pc_s(""), part: part,
+    };
+}
+fn pc_replacement_text_part(part: &Json) -> PcPartResult {
+    let text: PcStrOpt = pc_string_field(pc_s("text"), part);
+    if !text.has { return pc_part_bad(); };
+    let out: PcContentPart = pc_empty_content_part();
+    out.kind = 0;
+    out.text = text.value;
+    return pc_part_ok(out);
+}
+fn pc_replacement_image_part(part: &Json) -> PcPartResult {
+    let url: PcStrOpt = pc_string_field(pc_s("image_url"), part);
+    if !url.has { return pc_part_bad(); };
+    let out: PcContentPart = pc_empty_content_part();
+    out.kind = 1;
+    out.asset = pc_replay_media(url.value, pc_s("image/*"));
+    return pc_part_ok(out);
+}
+fn pc_replacement_file_part(part: &Json) -> PcPartResult {
+    let value: PcStrOpt = pc_string_field(pc_s("file_url"), part);
+    if !value.has {
+        value = pc_string_field(pc_s("file_data"), part);
+    };
+    if !value.has { return pc_part_bad(); };
+    let out: PcContentPart = pc_empty_content_part();
+    out.kind = 1;
+    out.asset = pc_replay_media(
+        value.value, pc_s("application/octet-stream"));
+    let filename: PcStrOpt = pc_string_field(pc_s("filename"), part);
+    if filename.has {
+        out.kind = out.kind + 2;
+        out.text = filename.value;
+    };
+    return pc_part_ok(out);
+}
+fn pc_replacement_part(role: Str, part: &Json) -> PcPartResult {
+    let ty: PcStrOpt = pc_string_field(pc_s("type"), part);
+    if ty.has && (pc_eq_lit(ty.value, "input_text")
+        || pc_eq_lit(ty.value, "output_text")) {
+        return pc_replacement_text_part(part);
+    };
+    if ty.has && pc_eq_lit(ty.value, "input_image")
+        && pc_eq_lit(role, "user") {
+        return pc_replacement_image_part(part);
+    };
+    if ty.has && pc_eq_lit(ty.value, "input_file")
+        && pc_eq_lit(role, "user") {
+        return pc_replacement_file_part(part);
+    };
+    return pc_part_bad();
+}
+
+struct PcItemResult {
+    is_error: bool, err_message: Str, has_message: bool,
+    message: PcReplacement,
+}
+fn pc_item_error() -> PcItemResult {
+    return PcItemResult {
+        is_error: true, err_message: pc_s("Invalid compaction response"),
+        has_message: false, message: pc_empty_replacement(),
+    };
+}
+fn pc_item_some(message: PcReplacement) -> PcItemResult {
+    return PcItemResult {
+        is_error: false, err_message: pc_s(""), has_message: true,
+        message: message,
+    };
+}
+fn pc_item_compaction(provider: Str, item: &Json) -> PcItemResult {
+    let encrypted: PcStrOpt =
+        pc_string_field(pc_s("encrypted_content"), item);
+    if !encrypted.has { return pc_item_error(); };
+    let message: PcReplacement = pc_empty_replacement();
+    message.kind = 0;
+    message.part = PcPart {
+        provider: provider,
+        id: pc_string_field(pc_s("id"), item),
+        repr_kind: 0, repr_text: pc_some_str(encrypted.value),
+    };
+    return pc_item_some(message);
+}
+fn pc_item_reasoning(item: &Json) -> PcItemResult {
+    let texts: Vec<Str> = Vec::new();
+    let summary: PcJsonOpt = pc_field(pc_s("summary"), item);
+    if summary.has && pc_is_arr(&summary.value) {
+        let parts: Vec<Json> = pc_arr_items(&summary.value);
+        let i: i64 = 0;
+        while i < len(parts) {
+            let tx: PcStrOpt = pc_string_field(pc_s("text"), &parts[i]);
+            if tx.has { texts.push(tx.value); };
+            i = i + 1;
+        }
+    };
+    if len(texts) == 0 { texts.push(pc_s("")); };
+    let message: PcReplacement = pc_empty_replacement();
+    message.kind = 1;
+    message.part.provider = pc_join(&texts, pc_s(""));
+    message.part.id = pc_string_field(pc_s("id"), item);
+    message.part.repr_text =
+        pc_string_field(pc_s("encrypted_content"), item);
+    return pc_item_some(message);
+}
+struct PcPartsResult {
+    is_error: bool, parts: Vec<PcContentPart>,
+}
+fn pc_push_content_part(parts: Vec<PcContentPart>, part: PcContentPart)
+    -> Vec<PcContentPart> {
+    parts.push(part);
+    return parts;
+}
+fn pc_item_message_parts(role: Str, items: &Vec<Json>) -> PcPartsResult {
+    let parts: Vec<PcContentPart> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let r: PcPartResult = pc_replacement_part(role, &items[i]);
+        if r.is_error {
+            return PcPartsResult { is_error: true, parts: parts };
+        };
+        parts = pc_push_content_part(parts, r.part);
+        i = i + 1;
+    }
+    return PcPartsResult { is_error: false, parts: parts };
+}
+struct PcJsonItems { has: bool, items: Vec<Json> }
+fn pc_field_arr_items(name: Str, j: &Json) -> PcJsonItems {
+    let f: PcJsonOpt = pc_field(name, j);
+    let items: Vec<Json> = Vec::new();
+    if !f.has || !pc_is_arr(&f.value) {
+        return PcJsonItems { has: false, items: items };
+    };
+    return PcJsonItems { has: true, items: pc_arr_items(&f.value) };
+}
+fn pc_item_none() -> PcItemResult {
+    return PcItemResult {
+        is_error: false, err_message: pc_s(""),
+        has_message: false, message: pc_empty_replacement(),
+    };
+}
+fn pc_item_role_kind(item: &Json) -> i64 {
+    let role: PcStrOpt = pc_string_field(pc_s("role"), item);
+    if role.has && pc_eq_lit(role.value, "developer") { return 0; };
+    if role.has && pc_eq_lit(role.value, "user") { return 1; };
+    if role.has && pc_eq_lit(role.value, "assistant") { return 2; };
+    return 3;
+}
+fn pc_item_message(item: &Json) -> PcItemResult {
+    let role_kind: i64 = pc_item_role_kind(item);
+    if role_kind == 0 { return pc_item_none(); };
+    if role_kind == 3 { return pc_item_error(); };
+    let content: PcJsonItems = pc_field_arr_items(pc_s("content"), item);
+    if !content.has || len(content.items) == 0 {
+        return pc_item_error();
+    };
+    let items: Vec<Json> = content.items;
+    let role: Str = pc_s("assistant");
+    if role_kind == 1 { role = pc_s("user"); };
+    let pr: PcPartsResult = pc_item_message_parts(role, &items);
+    if pr.is_error { return pc_item_error(); };
+    return pc_item_message_finish(role, pr.parts);
+}
+fn pc_item_message_finish(role: Str, parts: Vec<PcContentPart>)
+    -> PcItemResult {
+    let message: PcReplacement = pc_empty_replacement();
+    if pc_eq_lit(role, "user") {
+        message.kind = 2;
+        message.parts = parts;
+    } else {
+        message.kind = 3;
+        let texts: Vec<Str> = Vec::new();
+        let k: i64 = 0;
+        while k < len(parts) {
+            if parts[k].kind == 0 { texts.push(parts[k].text); };
+            k = k + 1;
+        }
+        message.part.provider = pc_join(&texts, pc_s(""));
+    };
+    return pc_item_some(message);
+}
+fn pc_replacement_of_item(provider: Str, item: &Json) -> PcItemResult {
+    let ty: PcStrOpt = pc_string_field(pc_s("type"), item);
+    if ty.has && pc_eq_lit(ty.value, "compaction") {
+        return pc_item_compaction(provider, item);
+    };
+    if ty.has && pc_eq_lit(ty.value, "reasoning") {
+        return pc_item_reasoning(item);
+    };
+    if ty.has && pc_eq_lit(ty.value, "message") {
+        return pc_item_message(item);
+    };
+    return pc_item_error();
+}
+
+// Provider_openai.sum_tokens + Turn.reported_billing +
+// Provider_responses.map_usage.
+fn pc_sum_tokens(a: PcFloatOpt, b: PcFloatOpt) -> PcFloatOpt {
+    if !a.has && !b.has { return pc_no_float(); };
+    let total: f64 = 0.0;
+    if a.has { total = total + f64_from_bits(a.bits); };
+    if b.has { total = total + f64_from_bits(b.bits); };
+    // fold_left (+.) 0. over present values in order: 0 + a + b
+    // (with a single present value this is 0 + v, which also
+    // normalizes -0.0 to 0.0 exactly like the original).
+    return pc_some_float(total);
+}
+struct PcBilling { cost: PcFloatOpt, source: PcStrOpt }
+fn pc_reported_billing(cost: PcFloatOpt, nano: PcFloatOpt) -> PcBilling {
+    if cost.has {
+        let c: f64 = f64_from_bits(cost.bits);
+        if c == c && c != (1.0 / 0.0) && c != (0.0 - 1.0 / 0.0)
+            && c >= 0.0 {
+            return PcBilling {
+                cost: cost, source: pc_some_str(pc_s("provider")),
+            };
+        };
+    };
+    if nano.has {
+        let v: f64 = f64_from_bits(nano.bits);
+        if v == v && v != (1.0 / 0.0) && v != (0.0 - 1.0 / 0.0)
+            && v >= 0.0 {
+            return PcBilling {
+                cost: pc_some_float(v / 100000000000.0),
+                source: pc_some_str(pc_s("provider")),
+            };
+        };
+    };
+    return PcBilling { cost: pc_no_float(), source: pc_no_str() };
+}
+struct PcUsageOpt { has: bool, usage: PcUsage }
+fn pc_map_usage(usage_json: PcJsonOpt) -> PcUsageOpt {
+    let none: PcUsageOpt = PcUsageOpt {
+        has: false, usage: pc_empty_usage(),
+    };
+    if !usage_json.has { return none; };
+    if pc_json_kind(&usage_json.value) == 0 { return none; };
+    let usage: Json = usage_json.value;
+    let input: PcFloatOpt = pc_float_field(pc_s("input_tokens"), &usage);
+    let output: PcFloatOpt = pc_float_field(pc_s("output_tokens"), &usage);
+    let input_details: PcJsonOpt =
+        pc_field(pc_s("input_tokens_details"), &usage);
+    let cached: PcFloatOpt = pc_no_float();
+    let cache_write: PcFloatOpt = pc_no_float();
+    if input_details.has {
+        cached = pc_float_field(pc_s("cached_tokens"), &input_details.value);
+        cache_write = pc_float_field(
+            pc_s("cache_write_tokens"), &input_details.value);
+    };
+    let output_details: PcJsonOpt =
+        pc_field(pc_s("output_tokens_details"), &usage);
+    let reasoning: PcFloatOpt = pc_no_float();
+    if output_details.has {
+        reasoning = pc_float_field(
+            pc_s("reasoning_tokens"), &output_details.value);
+    };
+    let non_cached: PcFloatOpt = pc_no_float();
+    if input.has {
+        let sub: PcFloatOpt = pc_sum_tokens(cached, cache_write);
+        let sub_v: f64 = 0.0;
+        if sub.has { sub_v = f64_from_bits(sub.bits); };
+        let diff: f64 = f64_from_bits(input.bits) - sub_v;
+        // max 0. diff (OCaml max: NaN propagates per compare)
+        // Stdlib max: if 0. >= diff then 0. else diff
+        // (NaN diff falls through to diff).
+        let clamped: f64 = diff;
+        if 0.0 >= diff { clamped = 0.0; };
+        non_cached = pc_some_float(clamped);
+    };
+    let copilot: PcJsonOpt = pc_field(pc_s("copilot_usage"), &usage);
+    let nano: PcFloatOpt = pc_no_float();
+    if copilot.has {
+        nano = pc_float_field(pc_s("total_nano_aiu"), &copilot.value);
+    };
+    let billing: PcBilling = pc_reported_billing(
+        pc_float_field(pc_s("cost"), &usage), nano);
+    let total_field: PcFloatOpt =
+        pc_float_field(pc_s("total_tokens"), &usage);
+    let total: PcFloatOpt = total_field;
+    if !total.has { total = pc_sum_tokens(input, output); };
+    let out: PcUsage = pc_empty_usage();
+    out.input = input;
+    out.output = output;
+    out.non_cached = non_cached;
+    out.cache_read = cached;
+    out.cache_write = cache_write;
+    out.reasoning = reasoning;
+    out.total = total;
+    out.cost = billing.cost;
+    out.cost_source = billing.source;
+    return PcUsageOpt { has: true, usage: out };
+}
+
+struct PcParseEndpointResult {
+    is_error: bool, error: PcError, response: PcEndpointResponse,
+}
+fn pc_parse_endpoint_bad(status: PcIntOpt) -> PcParseEndpointResult {
+    return PcParseEndpointResult {
+        is_error: true,
+        error: pc_invalid_output(status, pc_s("Invalid compaction response")),
+        response: pc_empty_endpoint_response(),
+    };
+}
+struct PcCollectResult {
+    is_error: bool, error: PcError,
+    replacement: Vec<PcReplacement>, has_checkpoint: bool,
+}
+fn pc_push_replacement(list: Vec<PcReplacement>, message: PcReplacement)
+    -> Vec<PcReplacement> {
+    list.push(message);
+    return list;
+}
+fn pc_collect_replacement(provider: Str, items: &Vec<Json>,
+    status: PcIntOpt) -> PcCollectResult {
+    let replacement: Vec<PcReplacement> = Vec::new();
+    let has_checkpoint: bool = false;
+    let i: i64 = 0;
+    while i < len(items) {
+        let r: PcItemResult = pc_replacement_of_item(provider, &items[i]);
+        if r.is_error {
+            return PcCollectResult {
+                is_error: true,
+                error: pc_invalid_output(status, r.err_message),
+                replacement: replacement, has_checkpoint: has_checkpoint,
+            };
+        };
+        if r.has_message {
+            if r.message.kind == 0 { has_checkpoint = true; };
+            replacement = pc_push_replacement(replacement, r.message);
+        };
+        i = i + 1;
+    }
+    return PcCollectResult {
+        is_error: false, error: pc_empty_error(),
+        replacement: replacement, has_checkpoint: has_checkpoint,
+    };
+}
+fn pc_parse_endpoint_finish(provider: Str, status: PcIntOpt, json: Json,
+    items: Vec<Json>) -> PcParseEndpointResult {
+    let collected: PcCollectResult =
+        pc_collect_replacement(provider, &items, status);
+    if collected.is_error {
+        return pc_parse_endpoint_err(collected.error);
+    };
+    if !collected.has_checkpoint {
+        return pc_parse_endpoint_err(pc_invalid_output(status,
+            pc_s("Compaction response did not contain a checkpoint")));
+    };
+    let usage: PcUsageOpt = pc_map_usage(pc_field(pc_s("usage"), &json));
+    return pc_parse_endpoint_ok(collected.replacement, usage);
+}
+fn pc_parse_endpoint_err(error: PcError) -> PcParseEndpointResult {
+    return PcParseEndpointResult {
+        is_error: true, error: error,
+        response: pc_empty_endpoint_response(),
+    };
+}
+fn pc_parse_endpoint_ok(replacement: Vec<PcReplacement>,
+    usage: PcUsageOpt) -> PcParseEndpointResult {
+    let response: PcEndpointResponse = pc_empty_endpoint_response();
+    response.replacement = replacement;
+    response.has_usage = usage.has;
+    response.usage = usage.usage;
+    return PcParseEndpointResult {
+        is_error: false, error: pc_empty_error(), response: response,
+    };
+}
+fn pc_parse_endpoint_response(provider: Str, status: PcIntOpt, text: Str)
+    -> PcParseEndpointResult {
+    let parsed: PcJsonOpt = pc_json_parse_opt(text);
+    if !parsed.has { return pc_parse_endpoint_bad(status); };
+    let json: Json = parsed.value;
+    let object: PcStrOpt = pc_string_field(pc_s("object"), &json);
+    let output: PcJsonItems = pc_field_arr_items(pc_s("output"), &json);
+    if !object.has || !pc_eq_lit(object.value, "response.compaction")
+        || !output.has {
+        return pc_parse_endpoint_bad(status);
+    };
+    return pc_parse_endpoint_finish(provider, status, json, output.items);
+}
+
+fn pc_endpoint_result_err(error: PcError, calls: i64,
+    has_request: bool, request: PcTransportRequest) -> PcEndpointResult {
+    return PcEndpointResult {
+        is_error: true, error: error,
+        response: pc_empty_endpoint_response(), calls: calls,
+        has_request: has_request, request: request,
+    };
+}
+fn pc_compact_endpoint_send(config: &PcConfig, api: PcApi,
+    transport: PcTransportRequest) -> PcEndpointResult {
+    let script: PcCollectScript = config.send_collect;
+    if !script.present { script = config.default_collect; };
+    if script.is_error {
+        return pc_endpoint_result_err(
+            pc_transport_error(script.error), 1, true, transport);
+    };
+    let parsed: PcParseEndpointResult = pc_parse_endpoint_response(
+        pc_provider_of(api), pc_some_int(script.status), script.text);
+    return pc_endpoint_result_parsed(parsed, transport);
+}
+fn pc_endpoint_result_parsed(parsed: PcParseEndpointResult,
+    transport: PcTransportRequest) -> PcEndpointResult {
+    return PcEndpointResult {
+        is_error: parsed.is_error, error: parsed.error,
+        response: parsed.response, calls: 1, has_request: true,
+        request: transport,
+    };
+}
+fn pc_compact_endpoint(config: &PcConfig, api: PcApi, overlay: PcJsonOpt,
+    request: &PcResponsesRequest) -> PcEndpointResult {
+    if !pc_capabilities(api).endpoint {
+        return pc_endpoint_result_err(
+            pc_unsupported_error(api, pc_some_str(pc_s("endpoint"))),
+            0, false, pc_empty_transport_request());
+    };
+    let transport: PcTransportRequest = pc_make_transport(&config,
+        pc_compact_url(config.base_url),
+        pc_endpoint_body(overlay, request));
+    return pc_compact_endpoint_send(&config, api, transport);
+}
+
+// ---------- trigger ----------
+struct PcBodyResult { is_error: bool, error: PcError, body: Json }
+fn pc_body_err(error: PcError) -> PcBodyResult {
+    return PcBodyResult { is_error: true, error: error, body: Json::Null };
+}
+fn pc_body_ok(body: Json) -> PcBodyResult {
+    return PcBodyResult {
+        is_error: false, error: pc_empty_error(), body: body,
+    };
+}
+struct PcOverlayCheck { is_error: bool, error: PcError }
+fn pc_trigger_overlay_check(overlay_fields: &Vec<JsonField>)
+    -> PcOverlayCheck {
+    if pc_mem_assoc(pc_s("input"), overlay_fields)
+        || pc_mem_assoc(pc_s("previous_response_id"), overlay_fields)
+        || pc_mem_assoc(pc_s("conversation"), overlay_fields) {
+        return PcOverlayCheck {
+            is_error: true,
+            error: pc_invalid_request(pc_s(
+                "Trigger compaction requires complete canonical history, not an input or continuation override")),
+        };
+    };
+    let stream: PcJsonOpt = pc_assoc_opt(pc_s("stream"), overlay_fields);
+    let stream_bad: bool = false;
+    if stream.has {
+        match stream.value {
+            Json::Bool(b) => { if !b { stream_bad = true; }; },
+            _ => { stream_bad = true; }
+        };
+    };
+    if stream_bad {
+        return PcOverlayCheck {
+            is_error: true,
+            error: pc_invalid_request(pc_s(
+                "Trigger compaction requires a streamed response")),
+        };
+    };
+    return PcOverlayCheck { is_error: false, error: pc_empty_error() };
+}
+fn pc_trigger_input_items(fields: &Vec<JsonField>) -> Vec<Json> {
+    let input_field: PcJsonOpt = pc_assoc_opt(pc_s("input"), fields);
+    let input: Vec<Json> = Vec::new();
+    if input_field.has && pc_is_arr(&input_field.value) {
+        return pc_arr_items(&input_field.value);
+    };
+    return input;
+}
+fn pc_append_trigger_item(input: &Vec<Json>) -> Json {
+    let items: Vec<Json> = Vec::new();
+    let k: i64 = 0;
+    while k < len(input) { items.push(input[k]); k = k + 1; }
+    let trigger_fields: Vec<JsonField> = Vec::new();
+    trigger_fields.push(JsonField {
+        key: pc_s("type"), value: Json::Text(pc_s("compaction_trigger")),
+    });
+    items.push(Json::Obj(trigger_fields));
+    return Json::Arr(items);
+}
+fn pc_trigger_body_fields(fields: Vec<JsonField>) -> Json {
+    let input: Vec<Json> = pc_trigger_input_items(&fields);
+    let out_fields: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if pc_eq_lit(fields[i].key, "input") {
+            out_fields.push(JsonField {
+                key: fields[i].key,
+                value: pc_append_trigger_item(&input),
+            });
+        } else {
+            out_fields.push(fields[i]);
+        };
+        i = i + 1;
+    }
+    return Json::Obj(out_fields);
+}
+fn pc_trigger_body(overlay: PcJsonOpt, request: &PcResponsesRequest)
+    -> PcBodyResult {
+    let overlay_fields: Vec<JsonField> = Vec::new();
+    if overlay.has && pc_is_obj(&overlay.value) {
+        overlay_fields = pc_obj_fields(&overlay.value);
+    };
+    let check: PcOverlayCheck = pc_trigger_overlay_check(&overlay_fields);
+    if check.is_error { return pc_body_err(check.error); };
+    if !pc_is_obj(&request.body) {
+        return pc_body_ok(pc_clone_json(&request.body));
+    };
+    return pc_body_ok(
+        pc_trigger_body_fields(pc_obj_fields(&request.body)));
+}
+
+fn pc_initial_trigger_state() -> PcTriggerState {
+    let checkpoints: Vec<PcPair> = Vec::new();
+    let output_items: Vec<PcIndexPair> = Vec::new();
+    return PcTriggerState {
+        response_id: pc_no_str(), checkpoints: checkpoints,
+        output_items: output_items, has_result: false,
+        result: pc_empty_trigger_response(),
+    };
+}
+fn pc_step_error(message: Str, state: PcTriggerState) -> PcStepResult {
+    return PcStepResult {
+        is_error: true, error: pc_event_error(message), state: state,
+    };
+}
+fn pc_update_output_items(items: Vec<PcIndexPair>, index: i64,
+    item_id: Str) -> Vec<PcIndexPair> {
+    let current: PcStrOpt = pc_no_str();
+    let i: i64 = 0;
+    while i < len(items) && !current.has {
+        if items[i].index == index {
+            current = pc_some_str(items[i].id);
+        };
+        i = i + 1;
+    }
+    if current.has && pc_eq(current.value, item_id) { return items; };
+    let rest: Vec<PcIndexPair> = Vec::new();
+    let removed: bool = false;
+    let k: i64 = 0;
+    while k < len(items) {
+        if !removed && items[k].index == index {
+            removed = true;
+        } else {
+            rest.push(items[k]);
+        };
+        k = k + 1;
+    }
+    let next: Vec<PcIndexPair> = Vec::new();
+    next.push(PcIndexPair { index: index, id: item_id });
+    let j: i64 = 0;
+    while j < len(rest) { next.push(rest[j]); j = j + 1; }
+    return next;
+}
+fn pc_on_output_item(provider: Str, state: PcTriggerState,
+    output_index: PcIntOpt, item: &Json) -> PcStepResult {
+    let id_opt: PcStrOpt = pc_string_field(pc_s("id"), item);
+    let item_id: Str = pc_s("");
+    if id_opt.has { item_id = id_opt.value; };
+    if output_index.has {
+        state.output_items = pc_update_output_items(
+            state.output_items, output_index.value, item_id);
+    };
+    let ty: PcStrOpt = pc_string_field(pc_s("type"), item);
+    if !ty.has || !pc_eq_lit(ty.value, "compaction") {
+        return PcStepResult {
+            is_error: false, error: pc_empty_error(), state: state,
+        };
+    };
+    if output_index.has {
+        let i: i64 = 0;
+        while i < len(state.output_items) {
+            if pc_eq(state.output_items[i].id, item_id)
+                && state.output_items[i].index != output_index.value {
+                return pc_step_error(pc_s(
+                    "Compaction checkpoint appeared in multiple output slots"),
+                    state);
+            };
+            i = i + 1;
+        }
+    };
+    let encrypted: PcStrOpt =
+        pc_string_field(pc_s("encrypted_content"), item);
+    if !encrypted.has || pc_len(encrypted.value) == 0 {
+        return pc_step_error(pc_s(
+            "Compaction output is missing its encrypted content"), state);
+    };
+    let previous: PcStrOpt = pc_no_str();
+    let i: i64 = 0;
+    while i < len(state.checkpoints) && !previous.has {
+        if pc_eq(state.checkpoints[i].key, item_id) {
+            previous = pc_some_str(state.checkpoints[i].value);
+        };
+        i = i + 1;
+    }
+    if previous.has {
+        if !pc_eq(previous.value, encrypted.value) {
+            return pc_step_error(pc_s(
+                "Compaction output changed after completion"), state);
+        };
+        return PcStepResult {
+            is_error: false, error: pc_empty_error(), state: state,
+        };
+    };
+    let next: Vec<PcPair> = Vec::new();
+    next.push(PcPair { key: item_id, value: encrypted.value });
+    let k: i64 = 0;
+    while k < len(state.checkpoints) {
+        next.push(state.checkpoints[k]);
+        k = k + 1;
+    }
+    state.checkpoints = next;
+    return PcStepResult {
+        is_error: false, error: pc_empty_error(), state: state,
+    };
+}
+
+fn pc_step_ok(state: PcTriggerState) -> PcStepResult {
+    return PcStepResult {
+        is_error: false, error: pc_empty_error(), state: state,
+    };
+}
+fn pc_trigger_error_message(json: &Json, response: PcJsonOpt) -> Str {
+    let message: Str = pc_s("Compaction request failed");
+    let err_field: PcJsonOpt = pc_field(pc_s("error"), json);
+    if err_field.has {
+        let m: PcStrOpt =
+            pc_string_field(pc_s("message"), &err_field.value);
+        if m.has { message = m.value; };
+    } else if response.has {
+        let resp_err: PcJsonOpt =
+            pc_field(pc_s("error"), &response.value);
+        if resp_err.has {
+            let m: PcStrOpt =
+                pc_string_field(pc_s("message"), &resp_err.value);
+            if m.has { message = m.value; };
+        };
+    };
+    return message;
+}
+fn pc_trigger_done(provider: Str, state: PcTriggerState, json: &Json)
+    -> PcStepResult {
+    let item: PcJsonOpt = pc_field(pc_s("item"), json);
+    if !item.has { return pc_step_ok(state); };
+    let index: PcIntOpt = pc_no_int();
+    let index_field: PcJsonOpt = pc_field(pc_s("output_index"), json);
+    if index_field.has {
+        match index_field.value {
+            Json::Int(v) => { index = pc_some_int(v); },
+            _ => {}
+        };
+    };
+    return pc_on_output_item(provider, state, index, &item.value);
+}
+fn pc_trigger_completed_fold(provider: Str, state: PcTriggerState,
+    output: &Vec<Json>) -> PcStepResult {
+    let i: i64 = 0;
+    while i < len(output) {
+        let r: PcStepResult = pc_on_output_item(
+            provider, state, pc_some_int(i), &output[i]);
+        if r.is_error { return r; };
+        state = r.state;
+        i = i + 1;
+    }
+    return pc_step_ok(state);
+}
+fn pc_trigger_completed_finish(provider: Str, state: PcTriggerState,
+    response: PcJsonOpt, response_id: Str) -> PcStepResult {
+    if len(state.checkpoints) != 1 {
+        return pc_step_error(pc_s(
+            "Compaction response must contain exactly one checkpoint"),
+            state);
+    };
+    let usage_json: PcJsonOpt = PcJsonOpt {
+        has: false, value: Json::Null,
+    };
+    if response.has {
+        usage_json = pc_field(pc_s("usage"), &response.value);
+    };
+    let usage: PcUsageOpt = pc_map_usage(usage_json);
+    let result: PcTriggerResponse = pc_empty_trigger_response();
+    result.checkpoint = PcPart {
+        provider: provider,
+        id: pc_some_str(state.checkpoints[0].key),
+        repr_kind: 0,
+        repr_text: pc_some_str(state.checkpoints[0].value),
+    };
+    result.response_id = response_id;
+    result.has_usage = usage.has;
+    result.usage = usage.usage;
+    state.has_result = true;
+    state.result = result;
+    return pc_step_ok(state);
+}
+fn pc_trigger_completed(provider: Str, state: PcTriggerState,
+    response: PcJsonOpt, response_id: PcStrOpt) -> PcStepResult {
+    if !response_id.has || pc_len(pc_trim(response_id.value)) == 0 {
+        return pc_step_error(pc_s(
+            "Compaction response is missing its response ID"), state);
+    };
+    let status: PcStrOpt = pc_no_str();
+    if response.has {
+        status = pc_string_field(pc_s("status"), &response.value);
+    };
+    if status.has && !pc_eq_lit(status.value, "completed") {
+        return pc_step_error(pc_s(
+            "Compaction response did not complete successfully"), state);
+    };
+    let output: Vec<Json> = Vec::new();
+    if response.has {
+        let out_items: PcJsonItems =
+            pc_field_arr_items(pc_s("output"), &response.value);
+        if out_items.has { output = out_items.items; };
+    };
+    let folded: PcStepResult =
+        pc_trigger_completed_fold(provider, state, &output);
+    if folded.is_error { return folded; };
+    return pc_trigger_completed_finish(
+        provider, folded.state, response, response_id.value);
+}
+fn pc_trigger_step(provider: Str, state: PcTriggerState, payload: Str)
+    -> PcStepResult {
+    let parsed: PcJsonOpt = pc_json_parse_opt(payload);
+    if !parsed.has { return pc_step_ok(state); };
+    let json: Json = parsed.value;
+    let response: PcJsonOpt = pc_field(pc_s("response"), &json);
+    let response_id: PcStrOpt = pc_no_str();
+    if response.has {
+        response_id = pc_string_field(pc_s("id"), &response.value);
+    };
+    if state.response_id.has && response_id.has
+        && !pc_eq(state.response_id.value, response_id.value) {
+        return pc_step_error(pc_s(
+            "Compaction response ID changed during execution"), state);
+    };
+    let ty: PcStrOpt = pc_string_field(pc_s("type"), &json);
+    if ty.has && pc_eq_lit(ty.value, "response.created") {
+        state.response_id = response_id;
+        return pc_step_ok(state);
+    };
+    if ty.has && (pc_eq_lit(ty.value, "error")
+        || pc_eq_lit(ty.value, "response.failed")) {
+        return pc_step_error(
+            pc_trigger_error_message(&json, response), state);
+    };
+    if ty.has && pc_eq_lit(ty.value, "response.incomplete") {
+        return pc_step_error(
+            pc_s("Compaction response was incomplete"), state);
+    };
+    if ty.has && pc_eq_lit(ty.value, "response.output_item.added") {
+        return pc_step_ok(state);
+    };
+    if ty.has && pc_eq_lit(ty.value, "response.output_item.done") {
+        return pc_trigger_done(provider, state, &json);
+    };
+    if ty.has && pc_eq_lit(ty.value, "response.completed") {
+        return pc_trigger_completed(provider, state, response,
+            response_id);
+    };
+    return pc_step_ok(state);
+}
+
+struct PcParseTriggerResult {
+    is_error: bool, error: PcError, response: PcTriggerResponse,
+}
+fn pc_parse_trigger_payloads(provider: Str, payloads: &Vec<Str>)
+    -> PcParseTriggerResult {
+    let state: PcTriggerState = pc_initial_trigger_state();
+    let i: i64 = 0;
+    while i < len(payloads) {
+        let r: PcStepResult =
+            pc_trigger_step(provider, state, payloads[i]);
+        if r.is_error {
+            return PcParseTriggerResult {
+                is_error: true, error: r.error,
+                response: pc_empty_trigger_response(),
+            };
+        };
+        state = r.state;
+        i = i + 1;
+    }
+    if state.has_result {
+        return PcParseTriggerResult {
+            is_error: false, error: pc_empty_error(),
+            response: state.result,
+        };
+    };
+    return PcParseTriggerResult {
+        is_error: true,
+        error: pc_event_error(
+            pc_s("Compaction response ended without a checkpoint")),
+        response: pc_empty_trigger_response(),
+    };
+}
+
+fn pc_trigger_result_err(error: PcError, calls: i64,
+    has_request: bool, request: PcTransportRequest) -> PcTriggerResult {
+    return PcTriggerResult {
+        is_error: true, error: error,
+        response: pc_empty_trigger_response(), calls: calls,
+        has_request: has_request, request: request,
+    };
+}
+fn pc_compact_trigger_send(config: &PcConfig, api: PcApi,
+    transport: PcTransportRequest) -> PcTriggerResult {
+    let script: PcPayloadsScript = config.send_payloads;
+    if !script.present { script = config.default_payloads; };
+    if script.is_error {
+        return pc_trigger_result_err(
+            pc_transport_error(script.error), 1, true, transport);
+    };
+    let parsed: PcParseTriggerResult =
+        pc_parse_trigger_payloads(pc_provider_of(api), &script.payloads);
+    return PcTriggerResult {
+        is_error: parsed.is_error, error: parsed.error,
+        response: parsed.response, calls: 1, has_request: true,
+        request: transport,
+    };
+}
+fn pc_compact_trigger(config: &PcConfig, api: PcApi, overlay: PcJsonOpt,
+    request: &PcResponsesRequest) -> PcTriggerResult {
+    if !pc_capabilities(api).trigger {
+        return pc_trigger_result_err(
+            pc_unsupported_error(api, pc_some_str(pc_s("trigger"))),
+            0, false, pc_empty_transport_request());
+    };
+    let body: PcBodyResult = pc_trigger_body(overlay, request);
+    if body.is_error {
+        return pc_trigger_result_err(body.error, 0, false,
+            pc_empty_transport_request());
+    };
+    let transport: PcTransportRequest = pc_make_transport(&config,
+        pc_responses_url(config.base_url), body.body);
+    return pc_compact_trigger_send(&config, api, transport);
+}
+
+fn pc_compact_from_trigger(r: PcTriggerResult) -> PcCompactResult {
+    return PcCompactResult {
+        is_error: r.is_error, error: r.error, kind: 1,
+        endpoint: pc_empty_endpoint_response(), trigger: r.response,
+        calls: r.calls, has_request: r.has_request, request: r.request,
+    };
+}
+fn pc_compact_from_endpoint(r: PcEndpointResult) -> PcCompactResult {
+    return PcCompactResult {
+        is_error: r.is_error, error: r.error, kind: 0,
+        endpoint: r.response, trigger: pc_empty_trigger_response(),
+        calls: r.calls, has_request: r.has_request, request: r.request,
+    };
+}
+fn pc_compact_unsupported(api: PcApi, mechanism: PcStrOpt)
+    -> PcCompactResult {
+    return PcCompactResult {
+        is_error: true, error: pc_unsupported_error(api, mechanism),
+        kind: 0, endpoint: pc_empty_endpoint_response(),
+        trigger: pc_empty_trigger_response(), calls: 0,
+        has_request: false, request: pc_empty_transport_request(),
+    };
+}
+fn pc_overlay_value(overlay: &PcJsonOpt) -> PcJsonOpt {
+    return PcJsonOpt {
+        has: overlay.has, value: pc_clone_json(&overlay.value),
+    };
+}
+fn pc_compact_trigger_path(config: &PcConfig, api: PcApi,
+    overlay: &PcJsonOpt, request: &PcResponsesRequest) -> PcCompactResult {
+    return pc_compact_from_trigger(pc_compact_trigger(
+        config, api, pc_overlay_value(overlay), request));
+}
+fn pc_compact_endpoint_path(config: &PcConfig, api: PcApi,
+    overlay: &PcJsonOpt, request: &PcResponsesRequest) -> PcCompactResult {
+    return pc_compact_from_endpoint(pc_compact_endpoint(
+        config, api, pc_overlay_value(overlay), request));
+}
+fn pc_compact_decide(caps: PcCaps, mechanism: &PcStrOpt) -> i64 {
+    let is_trigger: bool = mechanism.has
+        && pc_eq_lit(mechanism.value, "trigger");
+    if is_trigger && caps.trigger { return 0; };
+    if is_trigger { return 1; };
+    if (!mechanism.has || pc_eq_lit(mechanism.value, "endpoint"))
+        && caps.endpoint {
+        return 2;
+    };
+    return 3;
+}
+fn pc_compact(config: &PcConfig, api: &PcApi, mechanism: &PcStrOpt,
+    overlay: &PcJsonOpt, request: &PcResponsesRequest) -> PcCompactResult {
+    let api_value: PcApi = PcApi {
+        kind: api.kind, provider: api.provider, route: api.route,
+    };
+    let action: i64 =
+        pc_compact_decide(pc_capabilities(api_value), mechanism);
+    if action == 0 {
+        return pc_compact_trigger_path(config, api_value, overlay, request);
+    };
+    if action == 2 {
+        return pc_compact_endpoint_path(config, api_value, overlay, request);
+    };
+    return pc_compact_unsupported(api_value, pc_str_opt_value(mechanism));
+}
+fn pc_str_opt_value(opt: &PcStrOpt) -> PcStrOpt {
+    return PcStrOpt { has: opt.has, value: opt.value };
+}
+
+// ---------- native window JSON ----------
+fn pc_base64_encode(data: Str) -> Str {
+    let alphabet: Str = pc_s(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let out: Str = pc_s("");
+    let n: i64 = pc_len(data);
+    let i: i64 = 0;
+    while i < n {
+        let a: i64 = pc_byte(data, i);
+        let b: i64 = 0;
+        if i + 1 < n { b = pc_byte(data, i + 1); };
+        let c: i64 = 0;
+        if i + 2 < n { c = pc_byte(data, i + 2); };
+        out = pc_cat(out, pc_sub(alphabet, a >> 2, 1));
+        out = pc_cat(out,
+            pc_sub(alphabet, ((a & 3) << 4) | (b >> 4), 1));
+        if i + 1 < n {
+            out = pc_cat(out,
+                pc_sub(alphabet, ((b & 15) << 2) | (c >> 6), 1));
+        } else {
+            out = pc_cat(out, pc_s("="));
+        };
+        if i + 2 < n {
+            out = pc_cat(out, pc_sub(alphabet, c & 63, 1));
+        } else {
+            out = pc_cat(out, pc_s("="));
+        };
+        i = i + 3;
+    }
+    return out;
+}
+fn pc_jfield(key: string, value: Json) -> JsonField {
+    return JsonField { key: pc_s(key), value: value };
+}
+fn pc_media_source_bytes(asset: PcAsset) -> Vec<JsonField> {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(pc_jfield("type", Json::Text(pc_s("bytes"))));
+    fields.push(pc_jfield("data",
+        Json::Text(pc_base64_encode(asset.data))));
+    fields.push(pc_jfield("mediaType",
+        Json::Text(asset.src_media_type.value)));
+    return fields;
+}
+fn pc_media_source_base64(asset: PcAsset) -> Vec<JsonField> {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(pc_jfield("type", Json::Text(pc_s("base64"))));
+    fields.push(pc_jfield("data", Json::Text(asset.data)));
+    fields.push(pc_jfield("mediaType",
+        Json::Text(asset.src_media_type.value)));
+    return fields;
+}
+fn pc_media_source_url(asset: PcAsset) -> Vec<JsonField> {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(pc_jfield("type", Json::Text(pc_s("url"))));
+    fields.push(pc_jfield("url", Json::Text(asset.data)));
+    if asset.src_media_type.has {
+        fields.push(pc_jfield("mediaType",
+            Json::Text(asset.src_media_type.value)));
+    };
+    if (asset.source_kind & 8) != 0 {
+        fields.push(pc_jfield("expiresAt",
+            Json::Float(asset.expires_bits)));
+    };
+    return fields;
+}
+fn pc_media_source_ref(asset: PcAsset) -> Vec<JsonField> {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(pc_jfield("type", Json::Text(pc_s("ref"))));
+    fields.push(pc_jfield("provider", Json::Text(asset.data)));
+    fields.push(pc_jfield("id", Json::Text(asset.extra)));
+    if asset.src_media_type.has {
+        fields.push(pc_jfield("mediaType",
+            Json::Text(asset.src_media_type.value)));
+    };
+    return fields;
+}
+fn pc_media_source_fields(asset: PcAsset) -> Vec<JsonField> {
+    let kind: i64 = asset.source_kind & 7;
+    if kind == 0 { return pc_media_source_bytes(asset); };
+    if kind == 1 { return pc_media_source_base64(asset); };
+    if kind == 2 { return pc_media_source_url(asset); };
+    return pc_media_source_ref(asset);
+}
+fn pc_media_part_json(asset: PcAsset, filename: PcStrOpt) -> Json {
+    let media_fields: Vec<JsonField> = Vec::new();
+    media_fields.push(pc_jfield("source",
+        Json::Obj(pc_media_source_fields(asset))));
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(pc_jfield("type", Json::Text(pc_s("media"))));
+    fields.push(pc_jfield("media", Json::Obj(media_fields)));
+    if filename.has {
+        fields.push(pc_jfield("filename", Json::Text(filename.value)));
+    };
+    return Json::Obj(fields);
+}
+fn pc_text_part_json(text: Str) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(pc_jfield("type", Json::Text(pc_s("text"))));
+    fields.push(pc_jfield("text", Json::Text(text)));
+    return Json::Obj(fields);
+}
+fn pc_content_part_json(part: PcContentPart) -> Json {
+    if part.kind == 0 { return pc_text_part_json(part.text); };
+    return pc_media_part_json(part.asset, pc_part_filename(part));
+}
+// Ai_core.Compaction.part_to_json.
+fn pc_part_repr_field(part: PcPart) -> JsonField {
+    if part.repr_kind == 0 {
+        return pc_jfield("encrypted", Json::Text(part.repr_text.value));
+    };
+    if part.repr_text.has {
+        return pc_jfield("text", Json::Text(part.repr_text.value));
+    };
+    return pc_jfield("text", Json::Null);
+}
+fn pc_part_to_json(part: PcPart) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(pc_jfield("type", Json::Text(pc_s("compaction"))));
+    fields.push(pc_jfield("provider", Json::Text(part.provider)));
+    if part.id.has {
+        fields.push(pc_jfield("id", Json::Text(part.id.value)));
+    };
+    fields.push(pc_part_repr_field(part));
+    return Json::Obj(fields);
+}
+fn pc_role_message(role: string, content: Vec<Json>) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(pc_jfield("role", Json::Text(pc_s(role))));
+    fields.push(pc_jfield("content", Json::Arr(content)));
+    return Json::Obj(fields);
+}
+fn pc_single_content(item: Json) -> Vec<Json> {
+    let content: Vec<Json> = Vec::new();
+    content.push(item);
+    return content;
+}
+fn pc_checkpoint_json(part: PcPart) -> Json {
+    return pc_role_message("assistant",
+        pc_single_content(pc_part_to_json(part)));
+}
+fn pc_reasoning_fields(message: PcReplacement) -> Vec<JsonField> {
+    let inner: Vec<JsonField> = Vec::new();
+    inner.push(pc_jfield("type", Json::Text(pc_s("reasoning"))));
+    inner.push(pc_jfield("text", Json::Text(message.part.provider)));
+    if message.part.id.has {
+        inner.push(pc_jfield("id", Json::Text(message.part.id.value)));
+    };
+    if message.part.repr_text.has {
+        inner.push(pc_jfield("encrypted",
+            Json::Text(message.part.repr_text.value)));
+    };
+    return inner;
+}
+fn pc_reasoning_message_json(message: PcReplacement) -> Json {
+    return pc_role_message("assistant",
+        pc_single_content(Json::Obj(pc_reasoning_fields(message))));
+}
+fn pc_user_message_json(message: PcReplacement) -> Json {
+    let content: Vec<Json> = Vec::new();
+    let k: i64 = 0;
+    while k < len(message.parts) {
+        content.push(pc_content_part_json(message.parts[k]));
+        k = k + 1;
+    }
+    return pc_role_message("user", content);
+}
+fn pc_replacement_message_json(message: PcReplacement) -> Json {
+    if message.kind == 0 { return pc_checkpoint_json(message.part); };
+    if message.kind == 1 { return pc_reasoning_message_json(message); };
+    if message.kind == 2 { return pc_user_message_json(message); };
+    return pc_role_message("assistant",
+        pc_single_content(pc_text_part_json(message.part.provider)));
+}
+fn pc_replacement_window_json(replacement: &Vec<PcReplacement>)
+    -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(replacement) {
+        out.push(pc_replacement_message_json(replacement[i]));
+        i = i + 1;
+    }
+    return out;
+}
