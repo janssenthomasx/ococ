@@ -85,6 +85,53 @@ enum TnCompactionRepresentation {
     Summary(Option<Str>),
 }
 
+// --- heavy-payload store ---
+// Vec<JsonField>/Json payloads live in TnState.store and are
+// referenced by i64 index (-1 = absent).  Keeping them out of
+// the event/content aggregates keeps by-value copies of those
+// aggregates shallow (fn-size guard: deep-copy glue for a
+// Vec-bearing 18-variant enum expands past the 5000 cap at
+// every transfer site).  Store entries are immutable once
+// pushed, so index sharing preserves clone semantics.
+
+struct TnStore {
+    fields: Vec<Vec<JsonField>>,
+    jsons: Vec<Json>,
+}
+
+fn tn_store_fields(state: &TnState, v: Option<Vec<JsonField>>) -> i64 {
+    return match v {
+        Some(fs) => {
+            let idx: i64 = len(state.store.fields);
+            state.store.fields.push(fs);
+            idx
+        },
+        None => { 0 - 1 }
+    };
+}
+
+fn tn_store_fields_list(state: &TnState, v: Vec<JsonField>) -> i64 {
+    let idx: i64 = len(state.store.fields);
+    state.store.fields.push(v);
+    return idx;
+}
+
+fn tn_store_json(state: &TnState, j: Json) -> i64 {
+    let idx: i64 = len(state.store.jsons);
+    state.store.jsons.push(j);
+    return idx;
+}
+
+fn tn_store_opt_fields(state: &TnState, idx: i64) -> Option<Vec<JsonField>> {
+    if idx < 0 { return None; };
+    return Some(tn_fields_clone(&state.store.fields[idx]));
+}
+
+fn tn_store_fields_or_empty(state: &TnState, idx: i64) -> Vec<JsonField> {
+    if idx < 0 { return Vec::new(); };
+    return tn_fields_clone(&state.store.fields[idx]);
+}
+
 // --- event payloads ---
 
 struct TnStepStart {
@@ -93,19 +140,19 @@ struct TnStepStart {
 
 struct TnIdNative {
     id: Str,
-    native: Option<Vec<JsonField>>,
+    native: i64,
 }
 
 struct TnIdTextNative {
     id: Str,
     text: Str,
-    native: Option<Vec<JsonField>>,
+    native: i64,
 }
 
 struct TnIdOptTextNative {
     id: Str,
     text: Option<Str>,
-    native: Option<Vec<JsonField>>,
+    native: i64,
 }
 
 struct TnToolInputStart {
@@ -113,7 +160,7 @@ struct TnToolInputStart {
     name: Str,
     namespace: Option<Str>,
     provider_executed: Option<bool>,
-    native: Option<Vec<JsonField>>,
+    native: i64,
 }
 
 struct TnToolInputDelta {
@@ -127,7 +174,7 @@ struct TnToolInputEnd {
     id: Str,
     name: Str,
     namespace: Option<Str>,
-    native: Option<Vec<JsonField>>,
+    native: i64,
 }
 
 struct TnToolInputError {
@@ -141,37 +188,37 @@ struct TnToolCall {
     id: Str,
     name: Str,
     namespace: Option<Str>,
-    input: Json,
+    input: i64,
     provider_executed: Option<bool>,
-    native: Option<Vec<JsonField>>,
+    native: i64,
 }
 
 struct TnToolResult {
     id: Str,
     name: Str,
     namespace: Option<Str>,
-    result: Json,
+    result: i64,
     provider_executed: Option<bool>,
-    native: Option<Vec<JsonField>>,
-    metadata: Option<Vec<JsonField>>,
+    native: i64,
+    metadata: i64,
 }
 
 struct TnToolProgress {
     id: Str,
-    metadata: Vec<JsonField>,
+    metadata: i64,
 }
 
 struct TnStepFinish {
     index: i64,
     finish: TnFinishDetails,
     usage: Option<TnUsage>,
-    native: Option<Vec<JsonField>>,
+    native: i64,
 }
 
 struct TnFinish {
     finish: TnFinishDetails,
     usage: Option<TnUsage>,
-    native: Option<Vec<JsonField>>,
+    native: i64,
 }
 
 struct TnCompaction {
@@ -198,7 +245,7 @@ enum TnEvent {
     StepFinish(TnStepFinish),
     Finish(TnFinish),
     Compaction(TnCompaction),
-    Raw(Json),
+    Raw(i64),
 }
 
 // --- Message face mirror (assistant content) ---
@@ -222,22 +269,22 @@ enum TnToolContent {
 }
 
 struct TnRunning {
-    input: Vec<JsonField>,
-    metadata: Vec<JsonField>,
-    data: Option<Json>,
+    input: i64,
+    metadata: i64,
+    data: i64,
 }
 
 struct TnCompleted {
-    input: Vec<JsonField>,
+    input: i64,
     content: Vec<TnToolContent>,
-    metadata: Option<Vec<JsonField>>,
+    metadata: i64,
 }
 
 struct TnToolErrorState {
-    input: Vec<JsonField>,
+    input: i64,
     error: TnError,
     content: Option<Vec<TnToolContent>>,
-    metadata: Option<Vec<JsonField>>,
+    metadata: i64,
 }
 
 enum TnToolState {
@@ -251,7 +298,7 @@ struct TnToolPart {
     id: Str,
     name: Str,
     executed: Option<bool>,
-    native: Option<Vec<JsonField>>,
+    native: i64,
     state: TnToolState,
     time_created: i64,
     time_ran: Option<i64>,
@@ -260,12 +307,12 @@ struct TnToolPart {
 
 struct TnTextPart {
     text: Str,
-    native: Option<Vec<JsonField>>,
+    native: i64,
 }
 
 struct TnReasoningPart {
     text: Str,
-    native: Option<Vec<JsonField>>,
+    native: i64,
     time_created: Option<i64>,
     time_completed: Option<i64>,
 }
@@ -290,7 +337,7 @@ struct TnSlot {
     kind: i64,
     chunks: Vec<Str>,
     final: Option<Str>,
-    native: Option<Vec<JsonField>>,
+    native: i64,
     time_created: Option<i64>,
     time_completed: Option<i64>,
 }
@@ -322,6 +369,7 @@ struct TnInvalid {
 }
 
 struct TnState {
+    store: TnStore,
     now: i64,
     entries: Vec<TnEntry>,
     slots: Vec<TnSlot>,
@@ -605,16 +653,31 @@ fn tn_field(name: Str, json: &Json) -> Option<Json> {
     };
 }
 
-fn tn_string_field(name: Str, json: &Json) -> Option<Str> {
-    let v: Option<Json> = tn_field(name, json);
+fn tn_json_text_opt(v: &Json) -> Option<Str> {
     return match v {
-        Some(j) => {
-            match j {
-                Json::Text(s) => { Some(s) },
-                _ => { None }
-            }
-        },
-        None => { None }
+        Json::Text(s) => { Some(s) },
+        _ => { None }
+    };
+}
+
+fn tn_string_field_in(name: Str, fields: &Vec<JsonField>) -> Option<Str> {
+    let found: Option<Str> = None;
+    let done: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) && !done {
+        if str_equal(fields[i].key, name) {
+            found = tn_json_text_opt(&fields[i].value);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn tn_string_field(name: Str, json: &Json) -> Option<Str> {
+    return match json {
+        Json::Obj(fields) => { tn_string_field_in(name, &fields) },
+        _ => { None }
     };
 }
 
@@ -781,25 +844,25 @@ fn tn_field_or_null(name: Str, json: &Json) -> Json {
 
 // --- decode ---
 
-fn tn_ev_id_native(json: &Json) -> TnIdNative {
-    return TnIdNative { id: tn_id(json), native: tn_native_field(json) };
+fn tn_ev_id_native(state: &TnState, json: &Json) -> TnIdNative {
+    return TnIdNative { id: tn_id(json), native: tn_store_fields(state, tn_native_field(json)) };
 }
 
-fn tn_ev_id_text_native(json: &Json) -> TnIdTextNative {
-    return TnIdTextNative { id: tn_id(json), text: tn_text_or_empty(json), native: tn_native_field(json) };
+fn tn_ev_id_text_native(state: &TnState, json: &Json) -> TnIdTextNative {
+    return TnIdTextNative { id: tn_id(json), text: tn_text_or_empty(json), native: tn_store_fields(state, tn_native_field(json)) };
 }
 
-fn tn_ev_id_opt_text_native(json: &Json) -> TnIdOptTextNative {
-    return TnIdOptTextNative { id: tn_id(json), text: tn_string_field(tn_s("text"), json), native: tn_native_field(json) };
+fn tn_ev_id_opt_text_native(state: &TnState, json: &Json) -> TnIdOptTextNative {
+    return TnIdOptTextNative { id: tn_id(json), text: tn_string_field(tn_s("text"), json), native: tn_store_fields(state, tn_native_field(json)) };
 }
 
-fn tn_ev_tool_input_start(json: &Json) -> TnToolInputStart {
+fn tn_ev_tool_input_start(state: &TnState, json: &Json) -> TnToolInputStart {
     return TnToolInputStart {
         id: tn_id(json),
         name: tn_name(json),
         namespace: tn_string_field(tn_s("namespace"), json),
         provider_executed: tn_bool_field(tn_s("providerExecuted"), json),
-        native: tn_native_field(json)
+        native: tn_store_fields(state, tn_native_field(json))
     };
 }
 
@@ -812,12 +875,12 @@ fn tn_ev_tool_input_delta(json: &Json) -> TnToolInputDelta {
     };
 }
 
-fn tn_ev_tool_input_end(json: &Json) -> TnToolInputEnd {
+fn tn_ev_tool_input_end(state: &TnState, json: &Json) -> TnToolInputEnd {
     return TnToolInputEnd {
         id: tn_id(json),
         name: tn_name(json),
         namespace: tn_string_field(tn_s("namespace"), json),
-        native: tn_native_field(json)
+        native: tn_store_fields(state, tn_native_field(json))
     };
 }
 
@@ -835,158 +898,272 @@ fn tn_ev_tool_input_error(json: &Json) -> TnToolInputError {
     };
 }
 
-fn tn_ev_tool_call(json: &Json) -> TnToolCall {
+fn tn_ev_tool_call(state: &TnState, json: &Json) -> TnToolCall {
     return TnToolCall {
         id: tn_id(json),
         name: tn_name(json),
         namespace: tn_string_field(tn_s("namespace"), json),
-        input: tn_field_or_null(tn_s("input"), json),
+        input: tn_store_json(state, tn_field_or_null(tn_s("input"), json)),
         provider_executed: tn_bool_field(tn_s("providerExecuted"), json),
-        native: tn_native_field(json)
+        native: tn_store_fields(state, tn_native_field(json))
     };
 }
 
-fn tn_ev_tool_result(json: &Json) -> TnToolResult {
+fn tn_ev_tool_result(state: &TnState, json: &Json) -> TnToolResult {
     return TnToolResult {
         id: tn_id(json),
         name: tn_name(json),
         namespace: tn_string_field(tn_s("namespace"), json),
-        result: tn_field_or_null(tn_s("result"), json),
+        result: tn_store_json(state, tn_field_or_null(tn_s("result"), json)),
         provider_executed: tn_bool_field(tn_s("providerExecuted"), json),
-        native: tn_native_field(json),
-        metadata: tn_metadata_opt(json)
+        native: tn_store_fields(state, tn_native_field(json)),
+        metadata: tn_store_fields(state, tn_metadata_opt(json))
     };
 }
 
 fn tn_ev_compaction(json: &Json) -> Option<TnEvent> {
-    let provider: Option<Str> = tn_string_field(tn_s("provider"), json);
-    return match provider {
-        None => { None },
-        Some(prov) => {
-            let cid: Option<Str> = tn_string_field(tn_s("id"), json);
-            let enc: Option<Json> = tn_field(tn_s("encrypted"), json);
-            let txt: Option<Json> = tn_field(tn_s("text"), json);
-            tn_compaction_repr(prov, cid, enc, txt)
-        }
-    };
-}
-
-fn tn_compaction_repr(provider: Str, cid: Option<Str>, enc: Option<Json>, txt: Option<Json>) -> Option<TnEvent> {
-    match enc {
-        Some(ej) => {
-            match ej {
-                Json::Text(enc_s) => {
-                    match txt {
-                        None => {
-                            return Some(TnEvent::Compaction(TnCompaction {
-                                provider: provider,
-                                id: cid,
-                                representation: TnCompactionRepresentation::Encrypted(enc_s)
-                            }));
-                        },
-                        Some(_) => { return None; }
-                    }
-                },
-                _ => { return None; }
-            }
-        },
-        None => {}
+    let c: Option<TnCompaction> = tn_ev_compaction_c(json);
+    match c {
+        Some(comp) => { return Some(TnEvent::Compaction(comp)); },
+        None => { return None; }
     }
-    return match txt {
-        Some(tj) => {
-            match tj {
-                Json::Text(t) => {
-                    Some(TnEvent::Compaction(TnCompaction {
-                        provider: provider,
-                        id: cid,
-                        representation: TnCompactionRepresentation::Summary(Some(t))
-                    }))
-                },
-                Json::Null => {
-                    Some(TnEvent::Compaction(TnCompaction {
-                        provider: provider,
-                        id: cid,
-                        representation: TnCompactionRepresentation::Summary(None)
-                    }))
-                },
-                _ => { None }
-            }
-        },
-        None => { None }
+    return None;
+}
+
+fn tn_ev_compaction_c(json: &Json) -> Option<TnCompaction> {
+    let provider: Option<Str> = tn_string_field(tn_s("provider"), json);
+    match provider {
+        None => { return None; },
+        Some(prov) => { return tn_ev_compaction_rest(prov, json); }
+    }
+    return None;
+}
+
+struct TnFieldScan {
+    present: bool,
+    is_text: bool,
+    is_null: bool,
+    text: Str,
+}
+
+fn tn_scan_value(v: &Json) -> TnFieldScan {
+    return match v {
+        Json::Text(s) => { TnFieldScan { present: true, is_text: true, is_null: false, text: s } },
+        Json::Null => { TnFieldScan { present: true, is_text: false, is_null: true, text: tn_s("") } },
+        _ => { TnFieldScan { present: true, is_text: false, is_null: false, text: tn_s("") } }
     };
 }
 
-fn tn_decode(json: &Json) -> Option<TnEvent> {
+fn tn_scan_field_in(name: Str, fields: &Vec<JsonField>) -> TnFieldScan {
+    let out: TnFieldScan = TnFieldScan { present: false, is_text: false, is_null: false, text: tn_s("") };
+    let done: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) && !done {
+        if str_equal(fields[i].key, name) {
+            out = tn_scan_value(&fields[i].value);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tn_scan_field(name: Str, json: &Json) -> TnFieldScan {
+    return match json {
+        Json::Obj(fields) => { tn_scan_field_in(name, &fields) },
+        _ => { TnFieldScan { present: false, is_text: false, is_null: false, text: tn_s("") } }
+    };
+}
+
+fn tn_ev_compaction_rest(prov: Str, json: &Json) -> Option<TnCompaction> {
+    let cid: Option<Str> = tn_string_field(tn_s("id"), json);
+    let enc: TnFieldScan = tn_scan_field(tn_s("encrypted"), json);
+    let txt: TnFieldScan = tn_scan_field(tn_s("text"), json);
+    return tn_compaction_repr(prov, cid, enc, txt);
+}
+
+fn tn_compaction_repr(provider: Str, cid: Option<Str>, enc: TnFieldScan, txt: TnFieldScan) -> Option<TnCompaction> {
+    if enc.present {
+        if !enc.is_text { return None; };
+        if txt.present { return None; };
+        return Some(TnCompaction {
+            provider: provider,
+            id: cid,
+            representation: TnCompactionRepresentation::Encrypted(enc.text)
+        });
+    };
+    return tn_compaction_summary(provider, cid, txt);
+}
+
+fn tn_compaction_summary(provider: Str, cid: Option<Str>, txt: TnFieldScan) -> Option<TnCompaction> {
+    if !txt.present { return None; };
+    if txt.is_text {
+        return Some(TnCompaction {
+            provider: provider,
+            id: cid,
+            representation: TnCompactionRepresentation::Summary(Some(txt.text))
+        });
+    };
+    if txt.is_null {
+        return Some(TnCompaction {
+            provider: provider,
+            id: cid,
+            representation: TnCompactionRepresentation::Summary(None)
+        });
+    };
+    return None;
+}
+
+fn tn_decode(state: &TnState, json: &Json) -> Option<TnEvent> {
     let ty: Option<Str> = tn_string_field(tn_s("type"), json);
     return match ty {
         None => { None },
-        Some(t) => { tn_decode_typed(t, json) }
+        Some(t) => { tn_decode_typed(state, t, json) }
     };
 }
 
-fn tn_decode_typed(t: Str, json: &Json) -> Option<TnEvent> {
+fn tn_decode_typed(state: &TnState, t: Str, json: &Json) -> Option<TnEvent> {
+    let a: Option<TnEvent> = tn_decode_typed_h1(state, t, json);
+    match a {
+        Some(_) => { return a; },
+        None => {}
+    }
+    return tn_decode_typed_h2(state, t, json);
+}
+
+fn tn_decode_typed_h1(state: &TnState, t: Str, json: &Json) -> Option<TnEvent> {
+    let r0: Option<TnEvent> = tn_decode_typed_g0(state, t, json);
+    match r0 {
+        Some(_) => { return r0; },
+        None => {}
+    }
+    let r1: Option<TnEvent> = tn_decode_typed_g1(state, t, json);
+    match r1 {
+        Some(_) => { return r1; },
+        None => {}
+    }
+    let r2: Option<TnEvent> = tn_decode_typed_g2(state, t, json);
+    match r2 {
+        Some(_) => { return r2; },
+        None => {}
+    }
+    return tn_decode_typed_g3(state, t, json);
+}
+
+fn tn_decode_typed_h2(state: &TnState, t: Str, json: &Json) -> Option<TnEvent> {
+    let r4: Option<TnEvent> = tn_decode_typed_g4(state, t, json);
+    match r4 {
+        Some(_) => { return r4; },
+        None => {}
+    }
+    let r5: Option<TnEvent> = tn_decode_typed_g5(state, t, json);
+    match r5 {
+        Some(_) => { return r5; },
+        None => {}
+    }
+    let r6: Option<TnEvent> = tn_decode_typed_g6(state, t, json);
+    match r6 {
+        Some(_) => { return r6; },
+        None => {}
+    }
+    return tn_decode_typed_tail(state, t, json);
+}
+
+fn tn_decode_typed_g0(state: &TnState, t: Str, json: &Json) -> Option<TnEvent> {
     if str_equal(t, tn_s("step-start")) {
         return Some(TnEvent::StepStart(TnStepStart { index: tn_index_or_zero(json) }));
     };
     if str_equal(t, tn_s("text-start")) {
-        return Some(TnEvent::TextStart(tn_ev_id_native(json)));
+        return Some(TnEvent::TextStart(tn_ev_id_native(state, json)));
     };
+    return None;
+}
+
+fn tn_decode_typed_g1(state: &TnState, t: Str, json: &Json) -> Option<TnEvent> {
     if str_equal(t, tn_s("text-delta")) {
-        return Some(TnEvent::TextDelta(tn_ev_id_text_native(json)));
+        return Some(TnEvent::TextDelta(tn_ev_id_text_native(state, json)));
     };
     if str_equal(t, tn_s("text-end")) {
-        return Some(TnEvent::TextEnd(tn_ev_id_opt_text_native(json)));
+        return Some(TnEvent::TextEnd(tn_ev_id_opt_text_native(state, json)));
     };
+    return None;
+}
+
+fn tn_decode_typed_g2(state: &TnState, t: Str, json: &Json) -> Option<TnEvent> {
     if str_equal(t, tn_s("reasoning-start")) {
-        return Some(TnEvent::ReasoningStart(tn_ev_id_native(json)));
+        return Some(TnEvent::ReasoningStart(tn_ev_id_native(state, json)));
     };
     if str_equal(t, tn_s("reasoning-delta")) {
-        return Some(TnEvent::ReasoningDelta(tn_ev_id_text_native(json)));
+        return Some(TnEvent::ReasoningDelta(tn_ev_id_text_native(state, json)));
     };
+    return None;
+}
+
+fn tn_decode_typed_g3(state: &TnState, t: Str, json: &Json) -> Option<TnEvent> {
     if str_equal(t, tn_s("reasoning-end")) {
-        return Some(TnEvent::ReasoningEnd(tn_ev_id_opt_text_native(json)));
+        return Some(TnEvent::ReasoningEnd(tn_ev_id_opt_text_native(state, json)));
     };
     if str_equal(t, tn_s("tool-input-start")) {
-        return Some(TnEvent::ToolInputStart(tn_ev_tool_input_start(json)));
+        return Some(TnEvent::ToolInputStart(tn_ev_tool_input_start(state, json)));
     };
+    return None;
+}
+
+fn tn_decode_typed_g4(state: &TnState, t: Str, json: &Json) -> Option<TnEvent> {
     if str_equal(t, tn_s("tool-input-delta")) {
         return Some(TnEvent::ToolInputDelta(tn_ev_tool_input_delta(json)));
     };
     if str_equal(t, tn_s("tool-input-end")) {
-        return Some(TnEvent::ToolInputEnd(tn_ev_tool_input_end(json)));
+        return Some(TnEvent::ToolInputEnd(tn_ev_tool_input_end(state, json)));
     };
+    return None;
+}
+
+fn tn_decode_typed_g5(state: &TnState, t: Str, json: &Json) -> Option<TnEvent> {
     if str_equal(t, tn_s("tool-input-error")) {
         return Some(TnEvent::ToolInputError(tn_ev_tool_input_error(json)));
     };
     if str_equal(t, tn_s("tool-call")) {
-        return Some(TnEvent::ToolCall(tn_ev_tool_call(json)));
+        return Some(TnEvent::ToolCall(tn_ev_tool_call(state, json)));
     };
+    return None;
+}
+
+fn tn_decode_typed_g6(state: &TnState, t: Str, json: &Json) -> Option<TnEvent> {
     if str_equal(t, tn_s("tool-result")) {
-        return Some(TnEvent::ToolResult(tn_ev_tool_result(json)));
+        return Some(TnEvent::ToolResult(tn_ev_tool_result(state, json)));
     };
     if str_equal(t, tn_s("tool-progress")) {
-        return Some(TnEvent::ToolProgress(TnToolProgress { id: tn_id(json), metadata: tn_metadata_list(json) }));
+        return Some(TnEvent::ToolProgress(TnToolProgress { id: tn_id(json), metadata: tn_store_fields_list(state, tn_metadata_list(json)) }));
     };
+    return None;
+}
+
+fn tn_decode_typed_tail(state: &TnState, t: Str, json: &Json) -> Option<TnEvent> {
     if str_equal(t, tn_s("step-finish")) {
         return Some(TnEvent::StepFinish(TnStepFinish {
             index: tn_index_or_zero(json),
             finish: tn_finish_of_json(json),
             usage: tn_usage_opt_of_json(json),
-            native: tn_native_field(json)
+            native: tn_store_fields(state, tn_native_field(json))
         }));
     };
     if str_equal(t, tn_s("finish")) {
         return Some(TnEvent::Finish(TnFinish {
             finish: tn_finish_of_json(json),
             usage: tn_usage_opt_of_json(json),
-            native: tn_native_field(json)
+            native: tn_store_fields(state, tn_native_field(json))
         }));
     };
+    return tn_decode_typed_tail_b(state, t, json);
+}
+
+fn tn_decode_typed_tail_b(state: &TnState, t: Str, json: &Json) -> Option<TnEvent> {
     if str_equal(t, tn_s("compaction")) {
         return tn_ev_compaction(json);
     };
     if str_equal(t, tn_s("raw")) {
-        return Some(TnEvent::Raw(tn_field_or_null(tn_s("data"), json)));
+        return Some(TnEvent::Raw(tn_store_json(state, tn_field_or_null(tn_s("data"), json))));
     };
     return None;
 }
@@ -1050,13 +1227,13 @@ fn tnp_peek(p: TnP) -> i64 {
 
 fn tnp_skip_ws(p: TnP) -> TnP {
     let pos: u64 = p.pos;
-    let go: bool = true;
-    while go {
+    let go_on: bool = true;
+    while go_on {
         let b: i64 = tnp_byte(p, pos);
         if b == 32 || b == 9 || b == 10 || b == 13 {
             pos = pos + 1;
         } else {
-            go = false;
+            go_on = false;
         };
     }
     return TnP { input: p.input, pos: pos };
@@ -1511,13 +1688,13 @@ fn tn_number_value(text: Str) -> TnNumScan {
 fn tnp_number(p: TnP) -> TnPValue {
     let start: u64 = p.pos;
     let pos: u64 = p.pos;
-    let go: bool = true;
-    while go {
+    let go_on: bool = true;
+    while go_on {
         let b: i64 = tnp_byte(p, pos);
         if tnp_is_digit(b) || b == 45 || b == 43 || b == 46 || b == 101 || b == 69 {
             pos = pos + 1;
         } else {
-            go = false;
+            go_on = false;
         };
     }
     let text: Str = str_sub(p.input, start, pos - start);
@@ -1554,8 +1731,9 @@ fn tnp_hex4(p: TnP) -> TnPHex {
         let v: i64 = tn_hex_val(b);
         if v >= 0 {
             code = code * 16 + v;
-        } else if b == 95 && i > 1 && i < 4 {
-            // underscore between hex digits: skipped
+        } else if b == 95 && i > 1 {
+            // underscore after the first hex digit: skipped
+            // (oracle json.ml accepts \u1_23, \u123_, \u1__2)
         } else {
             ok = false;
         };
@@ -1699,6 +1877,10 @@ fn tnp_value(p: TnP, depth: i64) -> TnPValue {
     let b: i64 = tnp_peek(q);
     if b == 123 { return tnp_object(q, depth); };
     if b == 91 { return tnp_array(q, depth); };
+    return tnp_value_scalar(q, b);
+}
+
+fn tnp_value_scalar(q: TnP, b: i64) -> TnPValue {
     if b == 34 {
         let s: TnPStr = tnp_string(q);
         if !s.ok { return tnp_fail(s.p); };
@@ -2079,34 +2261,46 @@ fn tn_parse_all(include_done: bool, body: Str) -> TnSseOutcome {
 
 // --- raw frames ---
 
-fn tn_raw_of_payload(payload: Str) -> TnEvent {
+fn tn_raw_of_payload(state: &TnState, payload: Str) -> TnEvent {
     return match tn_parse_opt(payload) {
-        Some(json) => { TnEvent::Raw(json) },
-        None => { TnEvent::Raw(Json::Text(payload)) }
+        Some(json) => { TnEvent::Raw(tn_store_json(state, json)) },
+        None => { TnEvent::Raw(tn_store_json(state, Json::Text(payload))) }
     };
 }
 
-fn tn_events_push(out: Vec<TnEvent>, ev: TnEvent) -> Vec<TnEvent> {
+fn tn_events_push(out: &Vec<TnEvent>, ev: TnEvent) {
     out.push(ev);
+}
+
+fn tn_events_copy_range(out: &Vec<TnEvent>, events: &Vec<TnEvent>, from: i64, to: i64) {
+    let i: i64 = from;
+    while i < to {
+        out.push(events[i]);
+        i = i + 1;
+    }
+}
+
+fn tn_with_raw_ok(state: &TnState, payload: Str, events: &Vec<TnEvent>) -> Vec<TnEvent> {
+    let out: Vec<TnEvent> = Vec::new();
+    out.push(tn_raw_of_payload(state, payload));
+    let mid: i64 = len(events) / 2;
+    tn_events_copy_range(&out, events, 0, mid);
+    tn_events_copy_range(&out, events, mid, len(events));
     return out;
 }
 
-fn tn_with_raw(include_raw: bool, payload: Str, result: TnEventsResult) -> TnEventsResult {
+fn tn_with_raw_ok_result(state: &TnState, include_raw: bool, payload: Str, events: &Vec<TnEvent>) -> TnEventsResult {
+    if include_raw {
+        return TnEventsResult::Ok(tn_with_raw_ok(state, payload, events));
+    };
+    let out: Vec<TnEvent> = Vec::new();
+    tn_events_copy_range(&out, events, 0, len(events));
+    return TnEventsResult::Ok(out);
+}
+
+fn tn_with_raw(state: &TnState, include_raw: bool, payload: Str, result: &TnEventsResult) -> TnEventsResult {
     return match result {
-        TnEventsResult::Ok(events) => {
-            if include_raw {
-                let out: Vec<TnEvent> = Vec::new();
-                out = tn_events_push(out, tn_raw_of_payload(payload));
-                let i: i64 = 0;
-                while i < len(events) {
-                    out = tn_events_push(out, events[i]);
-                    i = i + 1;
-                }
-                TnEventsResult::Ok(out)
-            } else {
-                TnEventsResult::Ok(events)
-            }
-        },
+        TnEventsResult::Ok(events) => { tn_with_raw_ok_result(state, include_raw, payload, &events) },
         TnEventsResult::Err(e) => { TnEventsResult::Err(e) }
     };
 }
@@ -2153,6 +2347,7 @@ fn tn_json_text(value: &Json) -> Str {
 
 fn tn_empty() -> TnState {
     return TnState {
+        store: TnStore { fields: Vec::new(), jsons: Vec::new() },
         now: 0,
         entries: Vec::new(),
         slots: Vec::new(),
@@ -2191,7 +2386,7 @@ fn tn_find_slot(state: &TnState, kind: i64, id: Str) -> i64 {
     return 0 - 1;
 }
 
-fn tn_ensure_slot(state: &TnState, kind: i64, id: Str, native: &Option<Vec<JsonField>>) -> i64 {
+fn tn_ensure_slot(state: &TnState, kind: i64, id: Str, native: i64) -> i64 {
     let found: i64 = tn_find_slot(state, kind, id);
     if found >= 0 { return found; };
     let slot_idx: i64 = len(state.slots);
@@ -2199,7 +2394,7 @@ fn tn_ensure_slot(state: &TnState, kind: i64, id: Str, native: &Option<Vec<JsonF
         kind: kind,
         chunks: Vec::new(),
         final: Some(tn_s("")),
-        native: tn_opt_fields_clone(native),
+        native: native,
         time_created: Some(state.now),
         time_completed: None
     });
@@ -2217,7 +2412,7 @@ fn tn_chunks_push(chunks: Vec<Str>, x: Str) -> Vec<Str> {
     return chunks;
 }
 
-fn tn_reduce_delta(state: &TnState, kind: i64, id: Str, text: Str, native: &Option<Vec<JsonField>>) {
+fn tn_reduce_delta(state: &TnState, kind: i64, id: Str, text: Str, native: i64) {
     let idx: i64 = tn_ensure_slot(state, kind, id, native);
     if text.len > 0 {
         match state.slots[idx].final {
@@ -2231,13 +2426,10 @@ fn tn_reduce_delta(state: &TnState, kind: i64, id: Str, text: Str, native: &Opti
         }
         state.slots[idx].chunks = tn_chunks_push(state.slots[idx].chunks, text);
     };
-    match native {
-        Some(_) => { state.slots[idx].native = tn_opt_fields_clone(native); },
-        None => {}
-    }
+    if native >= 0 { state.slots[idx].native = native; };
 }
 
-fn tn_reduce_end(state: &TnState, kind: i64, id: Str, text: &Option<Str>, native: &Option<Vec<JsonField>>) {
+fn tn_reduce_end(state: &TnState, kind: i64, id: Str, text: &Option<Str>, native: i64) {
     let idx: i64 = 0 - 1;
     match text {
         Some(_) => { idx = tn_ensure_slot(state, kind, id, native); },
@@ -2251,10 +2443,7 @@ fn tn_reduce_end(state: &TnState, kind: i64, id: Str, text: &Option<Str>, native
         },
         None => {}
     }
-    match native {
-        Some(_) => { state.slots[idx].native = tn_opt_fields_clone(native); },
-        None => {}
-    }
+    if native >= 0 { state.slots[idx].native = native; };
     state.slots[idx].time_completed = Some(state.now);
 }
 
@@ -2309,12 +2498,12 @@ fn tn_upsert_tool(state: &TnState, id: Str, part: TnToolPart) {
     state.entries.push(TnEntry::Tool(store_idx));
 }
 
-fn tn_tool_content(state: &TnState, id: Str, name: Str, executed: &Option<bool>, native: &Option<Vec<JsonField>>, tool_state: TnToolState) -> TnToolPart {
+fn tn_tool_content(state: &TnState, id: Str, name: Str, executed: &Option<bool>, native: i64, tool_state: TnToolState) -> TnToolPart {
     return TnToolPart {
         id: id,
         name: name,
         executed: tn_opt_bool_clone(executed),
-        native: tn_opt_fields_clone(native),
+        native: native,
         state: tool_state,
         time_created: state.now,
         time_ran: None,
@@ -2370,12 +2559,12 @@ fn tn_reset_step(state: &TnState) {
 // --- tool result classification ---
 
 struct TnPrior {
-    input: Vec<JsonField>,
-    native: Option<Vec<JsonField>>,
+    input: i64,
+    native: i64,
 }
 
 fn tn_tool_result_prior(state: &TnState, id: Str) -> TnPrior {
-    let empty: TnPrior = TnPrior { input: Vec::new(), native: None };
+    let empty: TnPrior = TnPrior { input: tn_store_fields_list(state, Vec::new()), native: 0 - 1 };
     let ridx: i64 = tn_tool_ref_index(state, id);
     if ridx < 0 { return empty; };
     let store_idx: i64 = tn_entry_tool_store(state, state.tools[ridx].entry);
@@ -2383,15 +2572,15 @@ fn tn_tool_result_prior(state: &TnState, id: Str) -> TnPrior {
     return match state.tools_store[store_idx].state {
         TnToolState::Running(running) => {
             TnPrior {
-                input: tn_fields_clone(&running.input),
-                native: tn_opt_fields_clone(&state.tools_store[store_idx].native)
+                input: running.input,
+                native: state.tools_store[store_idx].native
             }
         },
         _ => { empty }
     };
 }
 
-fn tn_tr_error_state(prior_input: Vec<JsonField>, message: Str) -> TnToolState {
+fn tn_tr_error_state(prior_input: i64, message: Str) -> TnToolState {
     return TnToolState::Error(TnToolErrorState {
         input: prior_input,
         error: TnError {
@@ -2401,15 +2590,15 @@ fn tn_tr_error_state(prior_input: Vec<JsonField>, message: Str) -> TnToolState {
             retry_after_ms: None
         },
         content: None,
-        metadata: None
+        metadata: 0 - 1
     });
 }
 
-fn tn_tr_completed(prior_input: Vec<JsonField>, content: Vec<TnToolContent>, metadata: &Option<Vec<JsonField>>) -> TnToolState {
+fn tn_tr_completed(prior_input: i64, content: Vec<TnToolContent>, metadata: i64) -> TnToolState {
     return TnToolState::Completed(TnCompleted {
         input: prior_input,
         content: content,
-        metadata: tn_opt_fields_clone(metadata)
+        metadata: metadata
     });
 }
 
@@ -2502,19 +2691,16 @@ fn tn_tr_error_message(fields: &Vec<JsonField>) -> Str {
 }
 
 struct TnTrOutcome {
-    native: Option<Vec<JsonField>>,
+    native: i64,
     tool_state: TnToolState,
 }
 
-fn tn_tr_json_outcome(fields: &Vec<JsonField>, prior: TnPrior, native: Option<Vec<JsonField>>, metadata: &Option<Vec<JsonField>>) -> TnTrOutcome {
+fn tn_tr_json_outcome(state: &TnState, fields: &Vec<JsonField>, prior: TnPrior, native: i64, metadata: i64) -> TnTrOutcome {
     let value: Json = match tn_field_in(tn_s("value"), fields) {
         Some(v) => { v },
         None => { Json::Null }
     };
-    let base: Vec<JsonField> = match native {
-        Some(fs) => { fs },
-        None => { Vec::new() }
-    };
+    let base: Vec<JsonField> = tn_store_fields_or_empty(state, native);
     let marked: Vec<JsonField> = Vec::new();
     marked.push(JsonField { key: tn_s("$opencodeJsonResult"), value: Json::Bool(true) });
     let i: i64 = 0;
@@ -2525,12 +2711,12 @@ fn tn_tr_json_outcome(fields: &Vec<JsonField>, prior: TnPrior, native: Option<Ve
     let content: Vec<TnToolContent> = Vec::new();
     content.push(TnToolContent::ToolText(tn_json_text(&value)));
     return TnTrOutcome {
-        native: Some(marked),
+        native: tn_store_fields_list(state, marked),
         tool_state: tn_tr_completed(prior.input, content, metadata)
     };
 }
 
-fn tn_tr_content_outcome(fields: &Vec<JsonField>, prior: TnPrior, native: Option<Vec<JsonField>>, metadata: &Option<Vec<JsonField>>) -> TnTrOutcome {
+fn tn_tr_content_outcome(fields: &Vec<JsonField>, prior: TnPrior, native: i64, metadata: i64) -> TnTrOutcome {
     let items: Vec<Json> = match tn_field_in(tn_s("value"), fields) {
         Some(j) => {
             match j {
@@ -2546,14 +2732,14 @@ fn tn_tr_content_outcome(fields: &Vec<JsonField>, prior: TnPrior, native: Option
     };
 }
 
-fn tn_tr_object_outcome(fields: &Vec<JsonField>, prior: TnPrior, native: Option<Vec<JsonField>>, metadata: &Option<Vec<JsonField>>) -> TnTrOutcome {
+fn tn_tr_object_outcome(state: &TnState, fields: &Vec<JsonField>, prior: TnPrior, native: i64, metadata: i64) -> TnTrOutcome {
     let ty: Option<Str> = tn_tr_string_in(tn_s("type"), fields);
     return match ty {
         Some(t) => {
             if str_equal(t, tn_s("error")) {
                 TnTrOutcome { native: native, tool_state: tn_tr_error_state(prior.input, tn_tr_error_message(fields)) }
             } else if str_equal(t, tn_s("json")) {
-                tn_tr_json_outcome(fields, prior, native, metadata)
+                tn_tr_json_outcome(state, fields, prior, native, metadata)
             } else if str_equal(t, tn_s("content")) {
                 tn_tr_content_outcome(fields, prior, native, metadata)
             } else {
@@ -2566,9 +2752,9 @@ fn tn_tr_object_outcome(fields: &Vec<JsonField>, prior: TnPrior, native: Option<
     };
 }
 
-fn tn_tr_outcome(result: &Json, prior: TnPrior, native: Option<Vec<JsonField>>, metadata: &Option<Vec<JsonField>>) -> TnTrOutcome {
+fn tn_tr_outcome(state: &TnState, result: &Json, prior: TnPrior, native: i64, metadata: i64) -> TnTrOutcome {
     return match result {
-        Json::Obj(fields) => { tn_tr_object_outcome(&fields, prior, native, metadata) },
+        Json::Obj(fields) => { tn_tr_object_outcome(state, &fields, prior, native, metadata) },
         Json::Text(text) => {
             let content: Vec<TnToolContent> = Vec::new();
             content.push(TnToolContent::ToolText(text));
@@ -2582,12 +2768,10 @@ fn tn_tr_outcome(result: &Json, prior: TnPrior, native: Option<Vec<JsonField>>, 
 
 fn tn_reduce_tool_result(state: &TnState, r: &TnToolResult) {
     let prior: TnPrior = tn_tool_result_prior(state, r.id);
-    let native: Option<Vec<JsonField>> = match r.native {
-        Some(_) => { tn_opt_fields_clone(&r.native) },
-        None => { tn_opt_fields_clone(&prior.native) }
-    };
-    let outcome: TnTrOutcome = tn_tr_outcome(&r.result, prior, native, &r.metadata);
-    let part: TnToolPart = tn_tool_content(state, r.id, r.name, &r.provider_executed, &outcome.native, outcome.tool_state);
+    let native: i64 = r.native;
+    if native < 0 { native = prior.native; };
+    let outcome: TnTrOutcome = tn_tr_outcome(state, &state.store.jsons[r.result], prior, native, r.metadata);
+    let part: TnToolPart = tn_tool_content(state, r.id, r.name, &r.provider_executed, outcome.native, outcome.tool_state);
     tn_upsert_tool(state, r.id, part);
 }
 
@@ -2599,9 +2783,9 @@ fn tn_reduce_tool_progress(state: &TnState, p: &TnToolProgress) {
     match state.tools_store[store_idx].state {
         TnToolState::Running(running) => {
             state.tools_store[store_idx].state = TnToolState::Running(TnRunning {
-                input: tn_fields_clone(&running.input),
-                metadata: tn_fields_clone(&p.metadata),
-                data: tn_opt_json_clone(&running.data)
+                input: running.input,
+                metadata: p.metadata,
+                data: running.data
             });
         },
         _ => {}
@@ -2663,10 +2847,10 @@ fn tn_reduce_output(state: &TnState, ev: &TnEvent) {
 fn tn_reduce_text_group(state: &TnState, ev: &TnEvent) {
     match ev {
         TnEvent::TextStart(d) => {
-            tn_ensure_slot(state, 0, d.id, &d.native);
+            tn_ensure_slot(state, 0, d.id, d.native);
         },
-        TnEvent::TextDelta(d) => { tn_reduce_delta(state, 0, d.id, d.text, &d.native); },
-        TnEvent::TextEnd(d) => { tn_reduce_end(state, 0, d.id, &d.text, &d.native); },
+        TnEvent::TextDelta(d) => { tn_reduce_delta(state, 0, d.id, d.text, d.native); },
+        TnEvent::TextEnd(d) => { tn_reduce_end(state, 0, d.id, &d.text, d.native); },
         _ => {}
     }
 }
@@ -2674,10 +2858,10 @@ fn tn_reduce_text_group(state: &TnState, ev: &TnEvent) {
 fn tn_reduce_rsn_group(state: &TnState, ev: &TnEvent) {
     match ev {
         TnEvent::ReasoningStart(d) => {
-            tn_ensure_slot(state, 1, d.id, &d.native);
+            tn_ensure_slot(state, 1, d.id, d.native);
         },
-        TnEvent::ReasoningDelta(d) => { tn_reduce_delta(state, 1, d.id, d.text, &d.native); },
-        TnEvent::ReasoningEnd(d) => { tn_reduce_end(state, 1, d.id, &d.text, &d.native); },
+        TnEvent::ReasoningDelta(d) => { tn_reduce_delta(state, 1, d.id, d.text, d.native); },
+        TnEvent::ReasoningEnd(d) => { tn_reduce_end(state, 1, d.id, &d.text, d.native); },
         _ => {}
     }
 }
@@ -2686,12 +2870,13 @@ fn tn_reduce_tool_input_group(state: &TnState, ev: &TnEvent) {
     match ev {
         TnEvent::ToolInputStart(d) => {
             tn_input_text_reset(state, d.id);
-            let part: TnToolPart = tn_tool_content(state, d.id, d.name, &d.provider_executed, &d.native, TnToolState::Streaming(tn_s("")));
+            let part: TnToolPart = tn_tool_content(state, d.id, d.name, &d.provider_executed, d.native, TnToolState::Streaming(tn_s("")));
             tn_upsert_tool(state, d.id, part);
         },
         TnEvent::ToolInputDelta(d) => {
             let input: Str = tn_input_text_append(state, d.id, d.text);
-            let part: TnToolPart = tn_tool_content(state, d.id, d.name, &None, &None, TnToolState::Streaming(input));
+            let no_executed: Option<bool> = None;
+            let part: TnToolPart = tn_tool_content(state, d.id, d.name, &no_executed, 0 - 1, TnToolState::Streaming(input));
             tn_upsert_tool(state, d.id, part);
         },
         _ => {}
@@ -2711,10 +2896,10 @@ fn tn_reduce_tool_input_group_b(state: &TnState, ev: &TnEvent) {
 fn tn_reduce_tc_call(state: &TnState, ev: &TnEvent) {
     match ev {
         TnEvent::ToolCall(d) => {
-            let part: TnToolPart = tn_tool_content(state, d.id, d.name, &d.provider_executed, &d.native, TnToolState::Running(TnRunning {
-                input: tn_input_record(&d.input),
-                metadata: Vec::new(),
-                data: None
+            let part: TnToolPart = tn_tool_content(state, d.id, d.name, &d.provider_executed, d.native, TnToolState::Running(TnRunning {
+                input: tn_store_fields_list(state, tn_input_record(&state.store.jsons[d.input])),
+                metadata: tn_store_fields_list(state, Vec::new()),
+                data: 0 - 1
             }));
             tn_upsert_tool(state, d.id, part);
         },
@@ -2836,21 +3021,21 @@ fn tn_clone_tool_state(s: &TnToolState) -> TnToolState {
         TnToolState::Streaming(input) => { TnToolState::Streaming(input) },
         TnToolState::Running(r) => {
             TnToolState::Running(TnRunning {
-                input: tn_fields_clone(&r.input),
-                metadata: tn_fields_clone(&r.metadata),
-                data: tn_opt_json_clone(&r.data)
+                input: r.input,
+                metadata: r.metadata,
+                data: r.data
             })
         },
         TnToolState::Completed(c) => {
             TnToolState::Completed(TnCompleted {
-                input: tn_fields_clone(&c.input),
+                input: c.input,
                 content: tn_clone_tool_contents(&c.content),
-                metadata: tn_opt_fields_clone(&c.metadata)
+                metadata: c.metadata
             })
         },
         TnToolState::Error(e) => {
             TnToolState::Error(TnToolErrorState {
-                input: tn_fields_clone(&e.input),
+                input: e.input,
                 error: TnError {
                     type_: e.error.type_,
                     message: e.error.message,
@@ -2858,7 +3043,7 @@ fn tn_clone_tool_state(s: &TnToolState) -> TnToolState {
                     retry_after_ms: tn_opt_i64_clone(&e.error.retry_after_ms)
                 },
                 content: tn_clone_opt_tool_contents(&e.content),
-                metadata: tn_opt_fields_clone(&e.metadata)
+                metadata: e.metadata
             })
         }
     };
@@ -2869,7 +3054,7 @@ fn tn_clone_tool_part(p: &TnToolPart) -> TnToolPart {
         id: p.id,
         name: p.name,
         executed: tn_opt_bool_clone(&p.executed),
-        native: tn_opt_fields_clone(&p.native),
+        native: p.native,
         state: tn_clone_tool_state(&p.state),
         time_created: p.time_created,
         time_ran: tn_opt_i64_clone(&p.time_ran),
@@ -2882,12 +3067,12 @@ fn tn_content_push_slot(out: Vec<TnContent>, state: &TnState, slot_idx: i64) -> 
     if slot.kind == 0 {
         out.push(TnContent::Text(TnTextPart {
             text: tn_slot_text(slot),
-            native: tn_opt_fields_clone(&slot.native)
+            native: slot.native
         }));
     } else {
         out.push(TnContent::Reasoning(TnReasoningPart {
             text: tn_slot_text(slot),
-            native: tn_opt_fields_clone(&slot.native),
+            native: slot.native,
             time_created: tn_opt_i64_clone(&slot.time_created),
             time_completed: tn_opt_i64_clone(&slot.time_completed)
         }));
@@ -2991,30 +3176,27 @@ fn tn_complete(state: &TnState) -> TnCompleteResult {
     };
 }
 
-fn tn_fold(events: &Vec<TnEvent>, nows: &Vec<i64>) -> TnState {
-    let state: TnState = tn_empty();
+fn tn_fold(state: &TnState, events: &Vec<TnEvent>, nows: &Vec<i64>) {
     let i: i64 = 0;
     while i < len(events) {
         let now: i64 = 0;
         if i < len(nows) { now = nows[i]; };
-        tn_reduce(&state, &events[i], now);
+        tn_reduce(state, &events[i], now);
         i = i + 1;
     }
-    return state;
 }
 
-fn tn_of_sse(include_done: bool, body: Str, now_ms: i64) -> TnOfSseResult {
+fn tn_of_sse(state: &TnState, include_done: bool, body: Str, now_ms: i64) -> TnOfSseResult {
     let outcome: TnSseOutcome = tn_parse_all(include_done, body);
     return match outcome.framing_error {
         Some(msg) => { TnOfSseResult::FramingError(msg) },
         None => {
-            let state: TnState = tn_empty();
             let i: i64 = 0;
             while i < len(outcome.payloads) {
                 match tn_parse_opt(outcome.payloads[i]) {
                     Some(json) => {
-                        match tn_decode(&json) {
-                            Some(ev) => { tn_reduce(&state, &ev, now_ms); },
+                        match tn_decode(state, &json) {
+                            Some(ev) => { tn_reduce(state, &ev, now_ms); },
                             None => {}
                         }
                     },
@@ -3022,7 +3204,7 @@ fn tn_of_sse(include_done: bool, body: Str, now_ms: i64) -> TnOfSseResult {
                 }
                 i = i + 1;
             }
-            TnOfSseResult::Completed(tn_complete(&state))
+            TnOfSseResult::Completed(tn_complete(state))
         }
     };
 }

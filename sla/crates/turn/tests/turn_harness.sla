@@ -70,6 +70,8 @@ fn h_opt_str(o: &Option<Str>) -> Str {
     };
 }
 
+fn h_opt_str_v(o: Option<Str>) -> Str { return h_opt_str(&o); }
+
 fn h_opt_bool(o: &Option<bool>) -> Str {
     return match o {
         Some(b) => { if b { tn_s("true") } else { tn_s("false") } },
@@ -125,6 +127,24 @@ fn h_opt_fields(o: &Option<Vec<JsonField>>) -> Str {
     };
 }
 
+fn h_opt_fields_idx(state: &TnState, idx: i64) -> Str {
+    if idx < 0 { return tn_s("-"); };
+    return h_fields_obj(&state.store.fields[idx]);
+}
+
+fn h_fields_obj_idx(state: &TnState, idx: i64) -> Str {
+    return h_fields_obj(&state.store.fields[idx]);
+}
+
+fn h_json_idx(state: &TnState, idx: i64) -> Str {
+    return h_json(&state.store.jsons[idx]);
+}
+
+fn h_opt_json_idx(state: &TnState, idx: i64) -> Str {
+    if idx < 0 { return tn_s("-"); };
+    return h_json(&state.store.jsons[idx]);
+}
+
 fn h_usage(u: &TnUsage) -> Str {
     let out: Str = tn_s("u[ctx=");
     out = str_cat(out, h_opt_bits(&u.context_tokens));
@@ -151,10 +171,12 @@ fn h_usage(u: &TnUsage) -> Str {
 
 fn h_opt_usage(o: &Option<TnUsage>) -> Str {
     return match o {
-        Some(u) => { h_usage(u) },
+        Some(u) => { h_usage(&u) },
         None => { tn_s("-") }
     };
 }
+
+fn h_usage_v(u: TnUsage) -> Str { return h_usage(&u); }
 
 fn h_finish(f: &TnFinishDetails) -> Str {
     let out: Str = str_cat(tn_s("fin["), tn_finish_reason_to_string(f.reason));
@@ -230,55 +252,56 @@ fn h_obj2(a: JsonField, b: JsonField) -> Json {
     return Json::Obj(v);
 }
 
-fn h_obj3(a: JsonField, b: JsonField, c: JsonField) -> Json {
+fn h_f1(a: JsonField) -> Vec<JsonField> {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_f2(a: JsonField, b: JsonField) -> Vec<JsonField> {
     let v: Vec<JsonField> = Vec::new();
     v.push(a);
     v.push(b);
-    v.push(c);
-    return Json::Obj(v);
+    return v;
+}
+
+fn h_fcat(a: Vec<JsonField>, b: &Vec<JsonField>) -> Vec<JsonField> {
+    let i: i64 = 0;
+    while i < len(b) {
+        a.push(b[i]);
+        i = i + 1;
+    }
+    return a;
+}
+
+fn h_obj3(a: JsonField, b: JsonField, c: JsonField) -> Json {
+    let c1: Vec<JsonField> = h_f1(c);
+    return Json::Obj(h_fcat(h_f2(a, b), &c1));
 }
 
 fn h_obj4(a: JsonField, b: JsonField, c: JsonField, d: JsonField) -> Json {
-    let v: Vec<JsonField> = Vec::new();
-    v.push(a);
-    v.push(b);
-    v.push(c);
-    v.push(d);
-    return Json::Obj(v);
+    let cd: Vec<JsonField> = h_f2(c, d);
+    return Json::Obj(h_fcat(h_f2(a, b), &cd));
 }
 
 fn h_obj5(a: JsonField, b: JsonField, c: JsonField, d: JsonField, e: JsonField) -> Json {
-    let v: Vec<JsonField> = Vec::new();
-    v.push(a);
-    v.push(b);
-    v.push(c);
-    v.push(d);
-    v.push(e);
-    return Json::Obj(v);
+    let cd: Vec<JsonField> = h_f2(c, d);
+    let e1: Vec<JsonField> = h_f1(e);
+    return Json::Obj(h_fcat(h_fcat(h_f2(a, b), &cd), &e1));
 }
 
 fn h_obj6(a: JsonField, b: JsonField, c: JsonField, d: JsonField, e: JsonField, f: JsonField) -> Json {
-    let v: Vec<JsonField> = Vec::new();
-    v.push(a);
-    v.push(b);
-    v.push(c);
-    v.push(d);
-    v.push(e);
-    v.push(f);
-    return Json::Obj(v);
+    let cd: Vec<JsonField> = h_f2(c, d);
+    let ef: Vec<JsonField> = h_f2(e, f);
+    return Json::Obj(h_fcat(h_fcat(h_f2(a, b), &cd), &ef));
 }
 
 fn h_obj8(a: JsonField, b: JsonField, c: JsonField, d: JsonField, e: JsonField, f: JsonField, g: JsonField, h: JsonField) -> Json {
-    let v: Vec<JsonField> = Vec::new();
-    v.push(a);
-    v.push(b);
-    v.push(c);
-    v.push(d);
-    v.push(e);
-    v.push(f);
-    v.push(g);
-    v.push(h);
-    return Json::Obj(v);
+    let cd: Vec<JsonField> = h_f2(c, d);
+    let ef: Vec<JsonField> = h_f2(e, f);
+    let gh: Vec<JsonField> = h_f2(g, h);
+    let efgh: Vec<JsonField> = h_fcat(ef, &gh);
+    return Json::Obj(h_fcat(h_fcat(h_f2(a, b), &cd), &efgh));
 }
 
 fn h_obj0() -> Json {
@@ -317,24 +340,24 @@ fn h_pushj(v: Vec<Json>, x: Json) -> Vec<Json> {
 
 // --- event canonical ---
 
-fn h_ev_id_native(d: &TnIdNative) -> Str {
-    return str_cat(str_cat(tn_s("id="), h_esc(d.id)), str_cat(tn_s("|nat="), h_opt_fields(&d.native)));
+fn h_ev_id_native(state: &TnState, d: &TnIdNative) -> Str {
+    return str_cat(str_cat(tn_s("id="), h_esc(d.id)), str_cat(tn_s("|nat="), h_opt_fields_idx(state, d.native)));
 }
 
-fn h_ev_id_text_native(d: &TnIdTextNative) -> Str {
+fn h_ev_id_text_native(state: &TnState, d: &TnIdTextNative) -> Str {
     let out: Str = str_cat(tn_s("id="), h_esc(d.id));
     out = str_cat(out, tn_s("|text="));
     out = str_cat(out, h_esc(d.text));
     out = str_cat(out, tn_s("|nat="));
-    return str_cat(out, h_opt_fields(&d.native));
+    return str_cat(out, h_opt_fields_idx(state, d.native));
 }
 
-fn h_ev_id_opt_text_native(d: &TnIdOptTextNative) -> Str {
+fn h_ev_id_opt_text_native(state: &TnState, d: &TnIdOptTextNative) -> Str {
     let out: Str = str_cat(tn_s("id="), h_esc(d.id));
     out = str_cat(out, tn_s("|text="));
     out = str_cat(out, h_opt_str(&d.text));
     out = str_cat(out, tn_s("|nat="));
-    return str_cat(out, h_opt_fields(&d.native));
+    return str_cat(out, h_opt_fields_idx(state, d.native));
 }
 
 fn h_ev_tool_head(id: Str, name: Str, ns: &Option<Str>) -> Str {
@@ -345,27 +368,27 @@ fn h_ev_tool_head(id: Str, name: Str, ns: &Option<Str>) -> Str {
     return str_cat(out, h_opt_str(ns));
 }
 
-fn h_ev_g1(ev: &TnEvent) -> Str {
+fn h_ev_g1(state: &TnState, ev: &TnEvent) -> Str {
     return match ev {
         TnEvent::StepStart(d) => { str_cat(tn_s("idx="), tn_i64_to_str(d.index)) },
-        TnEvent::TextStart(d) => { h_ev_id_native(&d) },
-        TnEvent::TextDelta(d) => { h_ev_id_text_native(&d) },
-        TnEvent::TextEnd(d) => { h_ev_id_opt_text_native(&d) },
-        TnEvent::ReasoningStart(d) => { h_ev_id_native(&d) },
-        TnEvent::ReasoningDelta(d) => { h_ev_id_text_native(&d) },
-        TnEvent::ReasoningEnd(d) => { h_ev_id_opt_text_native(&d) },
+        TnEvent::TextStart(d) => { h_ev_id_native(state, &d) },
+        TnEvent::TextDelta(d) => { h_ev_id_text_native(state, &d) },
+        TnEvent::TextEnd(d) => { h_ev_id_opt_text_native(state, &d) },
+        TnEvent::ReasoningStart(d) => { h_ev_id_native(state, &d) },
+        TnEvent::ReasoningDelta(d) => { h_ev_id_text_native(state, &d) },
+        TnEvent::ReasoningEnd(d) => { h_ev_id_opt_text_native(state, &d) },
         _ => { tn_s("") }
     };
 }
 
-fn h_ev_g2(ev: &TnEvent) -> Str {
+fn h_ev_g2(state: &TnState, ev: &TnEvent) -> Str {
     return match ev {
         TnEvent::ToolInputStart(d) => {
             let out: Str = h_ev_tool_head(d.id, d.name, &d.namespace);
             out = str_cat(out, tn_s("|pe="));
             out = str_cat(out, h_opt_bool(&d.provider_executed));
             out = str_cat(out, tn_s("|nat="));
-            str_cat(out, h_opt_fields(&d.native))
+            str_cat(out, h_opt_fields_idx(state, d.native))
         },
         TnEvent::ToolInputDelta(d) => {
             let out: Str = h_ev_tool_head(d.id, d.name, &d.namespace);
@@ -375,7 +398,7 @@ fn h_ev_g2(ev: &TnEvent) -> Str {
         TnEvent::ToolInputEnd(d) => {
             let out: Str = h_ev_tool_head(d.id, d.name, &d.namespace);
             out = str_cat(out, tn_s("|nat="));
-            str_cat(out, h_opt_fields(&d.native))
+            str_cat(out, h_opt_fields_idx(state, d.native))
         },
         TnEvent::ToolInputError(d) => {
             let out: Str = h_ev_tool_head(d.id, d.name, &d.namespace);
@@ -386,38 +409,38 @@ fn h_ev_g2(ev: &TnEvent) -> Str {
     };
 }
 
-fn h_ev_g3(ev: &TnEvent) -> Str {
+fn h_ev_g3(state: &TnState, ev: &TnEvent) -> Str {
     return match ev {
         TnEvent::ToolCall(d) => {
             let out: Str = h_ev_tool_head(d.id, d.name, &d.namespace);
             out = str_cat(out, tn_s("|input="));
-            out = str_cat(out, h_json(&d.input));
+            out = str_cat(out, h_json_idx(state, d.input));
             out = str_cat(out, tn_s("|pe="));
             out = str_cat(out, h_opt_bool(&d.provider_executed));
             out = str_cat(out, tn_s("|nat="));
-            str_cat(out, h_opt_fields(&d.native))
+            str_cat(out, h_opt_fields_idx(state, d.native))
         },
         TnEvent::ToolResult(d) => {
             let out: Str = h_ev_tool_head(d.id, d.name, &d.namespace);
             out = str_cat(out, tn_s("|result="));
-            out = str_cat(out, h_json(&d.result));
+            out = str_cat(out, h_json_idx(state, d.result));
             out = str_cat(out, tn_s("|pe="));
             out = str_cat(out, h_opt_bool(&d.provider_executed));
             out = str_cat(out, tn_s("|nat="));
-            out = str_cat(out, h_opt_fields(&d.native));
+            out = str_cat(out, h_opt_fields_idx(state, d.native));
             out = str_cat(out, tn_s("|meta="));
-            str_cat(out, h_opt_fields(&d.metadata))
+            str_cat(out, h_opt_fields_idx(state, d.metadata))
         },
         TnEvent::ToolProgress(d) => {
             let out: Str = str_cat(tn_s("id="), h_esc(d.id));
             out = str_cat(out, tn_s("|meta="));
-            str_cat(out, h_fields_obj(&d.metadata))
+            str_cat(out, h_fields_obj_idx(state, d.metadata))
         },
         _ => { tn_s("") }
     };
 }
 
-fn h_ev_g4(ev: &TnEvent) -> Str {
+fn h_ev_g4(state: &TnState, ev: &TnEvent) -> Str {
     return match ev {
         TnEvent::StepFinish(d) => {
             let out: Str = str_cat(tn_s("idx="), tn_i64_to_str(d.index));
@@ -426,14 +449,14 @@ fn h_ev_g4(ev: &TnEvent) -> Str {
             out = str_cat(out, tn_s("|usage="));
             out = str_cat(out, h_opt_usage(&d.usage));
             out = str_cat(out, tn_s("|nat="));
-            str_cat(out, h_opt_fields(&d.native))
+            str_cat(out, h_opt_fields_idx(state, d.native))
         },
         TnEvent::Finish(d) => {
             let out: Str = h_finish(&d.finish);
             out = str_cat(out, tn_s("|usage="));
             out = str_cat(out, h_opt_usage(&d.usage));
             out = str_cat(out, tn_s("|nat="));
-            str_cat(out, h_opt_fields(&d.native))
+            str_cat(out, h_opt_fields_idx(state, d.native))
         },
         TnEvent::Compaction(d) => {
             let out: Str = str_cat(tn_s("prov="), h_esc(d.provider));
@@ -445,29 +468,29 @@ fn h_ev_g4(ev: &TnEvent) -> Str {
                 TnCompactionRepresentation::Summary(t) => { str_cat(out, str_cat(tn_s("sum:"), h_opt_str(&t))) }
             }
         },
-        TnEvent::Raw(j) => { h_json(&j) },
+        TnEvent::Raw(j) => { h_json_idx(state, j) },
         _ => { tn_s("") }
     };
 }
 
-fn h_event(ev: &TnEvent) -> Str {
+fn h_event(state: &TnState, ev: &TnEvent) -> Str {
     let head: Str = str_cat(tn_event_type(ev), tn_s("|"));
     let kind: i64 = tn_event_kind(ev);
     if kind == 2 {
-        return str_cat(head, h_ev_g2(ev));
+        return str_cat(head, h_ev_g2(state, ev));
     };
     if kind == 3 {
-        return str_cat(head, h_ev_g3(ev));
+        return str_cat(head, h_ev_g3(state, ev));
     };
     if kind == 4 || kind == 5 {
-        return str_cat(head, h_ev_g4(ev));
+        return str_cat(head, h_ev_g4(state, ev));
     };
-    return str_cat(head, h_ev_g1(ev));
+    return str_cat(head, h_ev_g1(state, ev));
 }
 
-fn h_opt_event(o: &Option<TnEvent>) -> Str {
+fn h_opt_event(state: &TnState, o: &Option<TnEvent>) -> Str {
     return match o {
-        Some(ev) => { h_event(ev) },
+        Some(ev) => { h_event(state, &ev) },
         None => { tn_s("none") }
     };
 }
@@ -475,8 +498,9 @@ fn h_opt_event(o: &Option<TnEvent>) -> Str {
 // --- finish reason section ---
 
 fn h_fr_one(s: string) {
-    let r: TnFinishReason = tn_finish_reason_of_string(tn_s(s));
-    str_println(str_cat(str_cat(tn_s("fr:"), h_esc(tn_s(s))), str_cat(tn_s("="), tn_finish_reason_to_string(r))));
+    let s_str: Str = tn_s(s);
+    let r: TnFinishReason = tn_finish_reason_of_string(s_str);
+    str_println(str_cat(str_cat(tn_s("fr:"), h_esc(s_str)), str_cat(tn_s("="), tn_finish_reason_to_string(r))));
 }
 
 fn h_fr() {
@@ -538,14 +562,15 @@ fn h_bill() {
     h_bill_one(12, Some(h_minsub()), None);
     h_bill_one(13, Some(h_ninf()), Some(h_nzero()));
     h_bill_one(14, None, Some(h_minsub()));
-    str_println(str_cat(tn_s("empty_usage="), h_usage(&tn_empty_usage())));
+    str_println(str_cat(tn_s("empty_usage="), h_usage_v(tn_empty_usage())));
 }
 
 // --- decode section ---
 
 fn h_dec(i: i64, j: Json) {
-    let o: Option<TnEvent> = tn_decode(&j);
-    str_println(str_cat(str_cat(tn_s("dec:"), tn_i64_to_str(i)), str_cat(tn_s("="), h_opt_event(&o))));
+    let state: TnState = tn_empty();
+    let o: Option<TnEvent> = tn_decode(&state, &j);
+    str_println(str_cat(str_cat(tn_s("dec:"), tn_i64_to_str(i)), str_cat(tn_s("="), h_opt_event(&state, &o))));
 }
 
 fn h_dec_a() {
@@ -670,8 +695,9 @@ fn h_pdec(i: i64, text: Str) {
     out = str_cat(out, tn_s("="));
     match tn_parse_opt(text) {
         Some(j) => {
-            let ev: Option<TnEvent> = tn_decode(&j);
-            out = str_cat(out, h_opt_event(&ev));
+            let state: TnState = tn_empty();
+            let ev: Option<TnEvent> = tn_decode(&state, &j);
+            out = str_cat(out, h_opt_event(&state, &ev));
         },
         None => { out = str_cat(out, tn_s("none")); }
     }
@@ -872,7 +898,7 @@ fn h_tool_contents(v: &Vec<TnToolContent>) -> Str {
 
 fn h_opt_tool_contents(o: &Option<Vec<TnToolContent>>) -> Str {
     return match o {
-        Some(v) => { h_tool_contents(v) },
+        Some(v) => { h_tool_contents(&v) },
         None => { tn_s("-") }
     };
 }
@@ -884,27 +910,27 @@ fn h_opt_json(o: &Option<Json>) -> Str {
     };
 }
 
-fn h_tool_state(s: &TnToolState) -> Str {
+fn h_tool_state(state: &TnState, s: &TnToolState) -> Str {
     return match s {
         TnToolState::Streaming(input) => { str_cat(str_cat(tn_s("streaming["), h_esc(input)), tn_s("]")) },
         TnToolState::Running(r) => {
-            let out: Str = str_cat(tn_s("running[in="), h_fields_obj(&r.input));
+            let out: Str = str_cat(tn_s("running[in="), h_fields_obj_idx(state, r.input));
             out = str_cat(out, tn_s("|meta="));
-            out = str_cat(out, h_fields_obj(&r.metadata));
+            out = str_cat(out, h_fields_obj_idx(state, r.metadata));
             out = str_cat(out, tn_s("|data="));
-            out = str_cat(out, h_opt_json(&r.data));
+            out = str_cat(out, h_opt_json_idx(state, r.data));
             str_cat(out, tn_s("]"))
         },
         TnToolState::Completed(c) => {
-            let out: Str = str_cat(tn_s("completed[in="), h_fields_obj(&c.input));
+            let out: Str = str_cat(tn_s("completed[in="), h_fields_obj_idx(state, c.input));
             out = str_cat(out, tn_s("|ct="));
             out = str_cat(out, h_tool_contents(&c.content));
             out = str_cat(out, tn_s("|meta="));
-            out = str_cat(out, h_opt_fields(&c.metadata));
+            out = str_cat(out, h_opt_fields_idx(state, c.metadata));
             str_cat(out, tn_s("]"))
         },
         TnToolState::Error(e) => {
-            let out: Str = str_cat(tn_s("error[in="), h_fields_obj(&e.input));
+            let out: Str = str_cat(tn_s("error[in="), h_fields_obj_idx(state, e.input));
             out = str_cat(out, tn_s("|err="));
             out = str_cat(out, h_esc(e.error.type_));
             out = str_cat(out, tn_s("/"));
@@ -916,22 +942,22 @@ fn h_tool_state(s: &TnToolState) -> Str {
             out = str_cat(out, tn_s("|ct="));
             out = str_cat(out, h_opt_tool_contents(&e.content));
             out = str_cat(out, tn_s("|meta="));
-            out = str_cat(out, h_opt_fields(&e.metadata));
+            out = str_cat(out, h_opt_fields_idx(state, e.metadata));
             str_cat(out, tn_s("]"))
         }
     };
 }
 
-fn h_tool_part(p: &TnToolPart) -> Str {
+fn h_tool_part(state: &TnState, p: &TnToolPart) -> Str {
     let out: Str = str_cat(tn_s("tool[id="), h_esc(p.id));
     out = str_cat(out, tn_s("|name="));
     out = str_cat(out, h_esc(p.name));
     out = str_cat(out, tn_s("|ex="));
     out = str_cat(out, h_opt_bool(&p.executed));
     out = str_cat(out, tn_s("|nat="));
-    out = str_cat(out, h_opt_fields(&p.native));
+    out = str_cat(out, h_opt_fields_idx(state, p.native));
     out = str_cat(out, tn_s("|st="));
-    out = str_cat(out, h_tool_state(&p.state));
+    out = str_cat(out, h_tool_state(state, &p.state));
     out = str_cat(out, tn_s("|tc="));
     out = str_cat(out, tn_i64_to_str(p.time_created));
     out = str_cat(out, tn_s("|tr="));
@@ -941,18 +967,18 @@ fn h_tool_part(p: &TnToolPart) -> Str {
     return str_cat(out, tn_s("]"));
 }
 
-fn h_content(c: &TnContent) -> Str {
+fn h_content(state: &TnState, c: &TnContent) -> Str {
     return match c {
         TnContent::Text(t) => {
             let out: Str = str_cat(tn_s("text["), h_esc(t.text));
             out = str_cat(out, tn_s("|nat="));
-            out = str_cat(out, h_opt_fields(&t.native));
+            out = str_cat(out, h_opt_fields_idx(state, t.native));
             str_cat(out, tn_s("]"))
         },
         TnContent::Reasoning(r) => {
             let out: Str = str_cat(tn_s("rsn["), h_esc(r.text));
             out = str_cat(out, tn_s("|nat="));
-            out = str_cat(out, h_opt_fields(&r.native));
+            out = str_cat(out, h_opt_fields_idx(state, r.native));
             out = str_cat(out, tn_s("|tc="));
             out = str_cat(out, h_opt_i64(&r.time_created));
             out = str_cat(out, tn_s("|td="));
@@ -969,11 +995,11 @@ fn h_content(c: &TnContent) -> Str {
             out = str_cat(out, h_opt_str(&cp.text));
             str_cat(out, tn_s("]"))
         },
-        TnContent::Tool(p) => { h_tool_part(p) }
+        TnContent::Tool(p) => { h_tool_part(state, &p) }
     };
 }
 
-fn h_print_complete(prefix: Str, r: &TnCompleteResult) {
+fn h_print_complete(state: &TnState, prefix: Str, r: &TnCompleteResult) {
     match r {
         TnCompleteResult::Err(e) => {
             str_println(str_cat(str_cat(prefix, tn_s("err=")), h_esc(e)));
@@ -985,7 +1011,7 @@ fn h_print_complete(prefix: Str, r: &TnCompleteResult) {
                 let line: Str = str_cat(prefix, tn_s("c:"));
                 line = str_cat(line, tn_i64_to_str(i));
                 line = str_cat(line, tn_s("="));
-                str_println(str_cat(line, h_content(&res.content[i])));
+                str_println(str_cat(line, h_content(state, &res.content[i])));
                 i = i + 1;
             }
             str_println(str_cat(str_cat(prefix, tn_s("usage=")), h_opt_usage(&res.usage)));
@@ -1011,19 +1037,21 @@ fn h_print_complete(prefix: Str, r: &TnCompleteResult) {
 
 // --- fold driver ---
 
+fn h_print_complete_v(state: &TnState, prefix: Str, r: TnCompleteResult) { h_print_complete(state, prefix, &r); }
+
 fn h_fold(seq: i64, jsons: Vec<Json>) {
     let state: TnState = tn_empty();
     let ev_idx: i64 = 0;
     let i: i64 = 0;
     while i < len(jsons) {
-        match tn_decode(&jsons[i]) {
+        match tn_decode(&state, &jsons[i]) {
             Some(ev) => {
                 tn_reduce(&state, &ev, 10000 + ev_idx * 100);
                 let line: Str = str_cat(tn_s("fp:"), tn_i64_to_str(seq));
                 line = str_cat(line, tn_s(":"));
                 line = str_cat(line, tn_i64_to_str(ev_idx));
                 line = str_cat(line, tn_s("="));
-                line = str_cat(line, h_opt_str(&tn_partial_text(&state)));
+                line = str_cat(line, h_opt_str_v(tn_partial_text(&state)));
                 str_println(line);
                 ev_idx = ev_idx + 1;
             },
@@ -1038,8 +1066,8 @@ fn h_fold(seq: i64, jsons: Vec<Json>) {
     }
     let prefix: Str = str_cat(str_cat(tn_s("fc:"), tn_i64_to_str(seq)), tn_s(":"));
     str_println(str_cat(str_cat(prefix, tn_s("text=")), h_esc(tn_text(&state))));
-    str_println(str_cat(str_cat(prefix, tn_s("partial=")), h_opt_str(&tn_partial_text(&state))));
-    h_print_complete(prefix, &tn_complete(&state));
+    str_println(str_cat(str_cat(prefix, tn_s("partial=")), h_opt_str_v(tn_partial_text(&state))));
+    h_print_complete_v(&state, prefix, tn_complete(&state));
 }
 
 // --- fold event builders ---
@@ -1228,6 +1256,11 @@ fn h_seq9() -> Vec<Json> {
     v = h_seq_push(v, h_ej_tool_result("t1", "f", h_obj2(h_f("type", h_sv("error")), h_f("value", h_sv("boom")))));
     v = h_seq_push(v, h_ej_tool_call("t2", "g", h_arr2(h_iv(1), h_iv(2))));
     v = h_seq_push(v, h_ej_tool_result("t2", "g", h_obj2(h_f("type", h_sv("error")), h_f("value", h_obj1(h_f("code", h_iv(42)))))));
+    v = h_seq11_b(v);
+    return v;
+}
+
+fn h_seq11_b(v: Vec<Json>) -> Vec<Json> {
     v = h_seq_push(v, h_ej_tool_call("t3", "h", h_obj0()));
     v = h_seq_push(v, h_ej_tool_result("t3", "h", h_obj1(h_f("type", h_sv("error")))));
     v = h_seq_push(v, h_ej_tool_call("t4", "i", h_obj0()));
@@ -1250,7 +1283,7 @@ fn h_seq10() -> Vec<Json> {
     return v;
 }
 
-fn h_seq11() -> Vec<Json> {
+fn h_seq11_items() -> Vec<Json> {
     let items: Vec<Json> = Vec::new();
     items = h_pushj(items, h_obj2(h_f("type", h_sv("text")), h_f("text", h_sv("hi"))));
     items = h_pushj(items, h_obj3(h_f("type", h_sv("file")), h_f("uri", h_sv("u")), h_f("mime", h_sv("text/plain"))));
@@ -1262,6 +1295,11 @@ fn h_seq11() -> Vec<Json> {
     items = h_pushj(items, h_obj2(h_f("type", h_sv("text")), h_f("text", h_iv(5))));
     items = h_pushj(items, h_obj3(h_f("type", h_sv("file")), h_f("uri", h_iv(5)), h_f("mime", h_sv("m"))));
     items = h_pushj(items, h_iv(5));
+    return items;
+}
+
+fn h_seq11() -> Vec<Json> {
+    let items: Vec<Json> = h_seq11_items();
     let v: Vec<Json> = Vec::new();
     v = h_seq_push(v, h_ej_tool_call("t1", "f", h_obj0()));
     v = h_seq_push(v, h_ej_tool_result("t1", "f", h_obj2(h_f("type", h_sv("content")), h_f("value", Json::Arr(items)))));
@@ -1485,33 +1523,42 @@ fn h_fold_all() {
 // --- raw frames section ---
 
 fn h_wr_one(i: i64, payload: string) {
-    let ev: TnEvent = tn_raw_of_payload(tn_s(payload));
-    str_println(str_cat(str_cat(tn_s("wr:"), tn_i64_to_str(i)), str_cat(tn_s("="), h_event(&ev))));
+    let state: TnState = tn_empty();
+    let ev: TnEvent = tn_raw_of_payload(&state, tn_s(payload));
+    str_println(str_cat(str_cat(tn_s("wr:"), tn_i64_to_str(i)), str_cat(tn_s("="), h_event(&state, &ev))));
 }
 
-fn h_events_join(events: &Vec<TnEvent>) -> Str {
+fn h_events_join(state: &TnState, events: &Vec<TnEvent>) -> Str {
     let out: Str = tn_s("[");
     let i: i64 = 0;
     while i < len(events) {
         if i > 0 { out = str_cat(out, tn_s(";")); };
-        out = str_cat(out, h_event(&events[i]));
+        out = str_cat(out, h_event(state, &events[i]));
         i = i + 1;
     }
     return str_cat(out, tn_s("]"));
 }
 
 fn h_ww_one(i: i64, include_raw: bool, payload: string, result: TnEventsResult) {
-    let r: TnEventsResult = tn_with_raw(include_raw, tn_s(payload), result);
+    let state: TnState = tn_empty();
+    let r: TnEventsResult = tn_with_raw(&state, include_raw, tn_s(payload), &result);
     let out: Str = str_cat(tn_s("ww:"), tn_i64_to_str(i));
     out = str_cat(out, tn_s("="));
     match r {
-        TnEventsResult::Ok(events) => { out = str_cat(out, str_cat(tn_s("ok"), h_events_join(&events))); },
+        TnEventsResult::Ok(events) => { out = str_cat(out, str_cat(tn_s("ok"), h_events_join(&state, &events))); },
         TnEventsResult::Err(e) => { out = str_cat(out, str_cat(tn_s("err:"), h_esc(e))); }
     }
     str_println(out);
 }
 
 fn h_wr() {
+    h_wr_a();
+    h_wr_b();
+    h_wr_b2();
+    h_wr_c();
+}
+
+fn h_wr_a() {
     h_wr_one(0, "{\"a\":1}");
     h_wr_one(1, "[DONE]");
     h_wr_one(2, "not json");
@@ -1519,12 +1566,21 @@ fn h_wr() {
     h_wr_one(4, "");
     h_wr_one(5, " null ");
     h_wr_one(6, "[1,2]");
+}
+
+fn h_wr_b() {
     let evs: Vec<TnEvent> = Vec::new();
-    evs.push(TnEvent::TextDelta(TnIdTextNative { id: tn_s("a"), text: tn_s("hi"), native: None }));
-    let evs2: Vec<TnEvent> = Vec::new();
-    evs2.push(TnEvent::TextDelta(TnIdTextNative { id: tn_s("a"), text: tn_s("hi"), native: None }));
+    evs.push(TnEvent::TextDelta(TnIdTextNative { id: tn_s("a"), text: tn_s("hi"), native: 0 - 1 }));
     h_ww_one(0, true, "{\"x\":1}", TnEventsResult::Ok(evs));
+}
+
+fn h_wr_b2() {
+    let evs2: Vec<TnEvent> = Vec::new();
+    evs2.push(TnEvent::TextDelta(TnIdTextNative { id: tn_s("a"), text: tn_s("hi"), native: 0 - 1 }));
     h_ww_one(1, false, "{\"x\":1}", TnEventsResult::Ok(evs2));
+}
+
+fn h_wr_c() {
     h_ww_one(2, true, "{\"x\":1}", TnEventsResult::Err(tn_s("boom")));
     h_ww_one(3, false, "{\"x\":1}", TnEventsResult::Err(tn_s("boom")));
     h_ww_one(4, true, "[DONE]", TnEventsResult::Ok(Vec::new()));
@@ -1533,14 +1589,15 @@ fn h_wr() {
 // --- SSE section ---
 
 fn h_sse(i: i64, include_done: bool, body: Str) {
-    let r: TnOfSseResult = tn_of_sse(include_done, body, 777000);
+    let state: TnState = tn_empty();
+    let r: TnOfSseResult = tn_of_sse(&state, include_done, body, 777000);
     let prefix: Str = str_cat(str_cat(tn_s("sse:"), tn_i64_to_str(i)), tn_s(":"));
     match r {
         TnOfSseResult::FramingError(msg) => {
             str_println(str_cat(str_cat(prefix, tn_s("framing=")), h_esc(msg)));
         },
         TnOfSseResult::Completed(cr) => {
-            h_print_complete(prefix, &cr);
+            h_print_complete(&state, prefix, &cr);
         }
     }
 }
@@ -1795,12 +1852,13 @@ fn h_tok_all() {
 // --- direct fold / parse_all surfaces ---
 
 fn h_fold_direct() {
+    let state: TnState = tn_empty();
     let jsons: Vec<Json> = h_seq8();
     let events: Vec<TnEvent> = Vec::new();
     let nows: Vec<i64> = Vec::new();
     let i: i64 = 0;
     while i < len(jsons) {
-        match tn_decode(&jsons[i]) {
+        match tn_decode(&state, &jsons[i]) {
             Some(ev) => {
                 events.push(ev);
                 nows.push(50000 + i * 7);
@@ -1809,14 +1867,15 @@ fn h_fold_direct() {
         }
         i = i + 1;
     }
-    let state: TnState = tn_fold(&events, &nows);
+    tn_fold(&state, &events, &nows);
     str_println(str_cat(tn_s("fd:text="), h_esc(tn_text(&state))));
-    h_print_complete(tn_s("fd:"), &tn_complete(&state));
+    h_print_complete_v(&state, tn_s("fd:"), tn_complete(&state));
     let no_events: Vec<TnEvent> = Vec::new();
     let no_nows: Vec<i64> = Vec::new();
-    let empty_state: TnState = tn_fold(&no_events, &no_nows);
-    str_println(str_cat(tn_s("fd:empty_partial="), h_opt_str(&tn_partial_text(&empty_state))));
-    h_print_complete(tn_s("fd:empty:"), &tn_complete(&empty_state));
+    let empty_state: TnState = tn_empty();
+    tn_fold(&empty_state, &no_events, &no_nows);
+    str_println(str_cat(tn_s("fd:empty_partial="), h_opt_str_v(tn_partial_text(&empty_state))));
+    h_print_complete_v(&empty_state, tn_s("fd:empty:"), tn_complete(&empty_state));
 }
 
 fn h_pa(i: i64, include_done: bool, body: Str) {
