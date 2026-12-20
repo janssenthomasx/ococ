@@ -1,0 +1,4 @@
+name = "system_prompt"
+deps = ["str_util", "filename_util", "json", "instruction_builtins"]
+entry = "src/system_prompt.sla"
+oracle = "lib/system_prompt.ml"

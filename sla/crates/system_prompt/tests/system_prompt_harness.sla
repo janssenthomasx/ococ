@@ -1,0 +1,611 @@
+// Differential harness for system_prompt: mirrors
+// oracle_system_prompt.ml case-for-case. Canonical form for
+// a string s: len <= 200 -> "T:" + esc(s); else
+// "L:<len>:H:<fnv1a64 hex>:F:<esc first 40 bytes>
+// :E:<esc last 40 bytes>:S:<esc '#' header lines, ';'-joined>".
+// esc maps bytes < 32, > 126, and backslash to \xNN.
+@import "../src/system_prompt.sla";
+
+fn h_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn h_hex_digit(n: i64) -> i64 {
+    if n < 10 { return 48 + n; };
+    return 87 + n;
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sp_len(s) {
+        let b: i64 = sp_byte(s, i);
+        if b < 32 || b > 126 || b == 92 {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            out.push(h_hex_digit(b / 16) as u8);
+            out.push(h_hex_digit(b % 16) as u8);
+        };
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_fnv(s: Str) -> Str {
+    // FNV-1a 64 offset basis 14695981039346656037, composed
+    // from i64-range halves (SLA literals are i64-bounded).
+    let h: u64 = ((3421674724 as u64) << 32) | 2216829733;
+    let i: i64 = 0;
+    while i < sp_len(s) {
+        h = (h ^ (sp_byte(s, i) as u64)) * 1099511628211;
+        i = i + 1;
+    }
+    let out: Vec<u8> = Vec::new();
+    let k: i64 = 15;
+    while k >= 0 {
+        let nib: u64 = (h >> ((k * 4) as u64)) & 15;
+        out.push(h_hex_digit(nib as i64) as u8);
+        k = k - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_headers(s: Str) -> Str {
+    let out: Str = h_s("");
+    let first: bool = true;
+    let i: i64 = 0;
+    let n: i64 = sp_len(s);
+    while i < n {
+        let j: i64 = i;
+        while j < n && sp_byte(s, j) != 10 {
+            j = j + 1;
+        }
+        if j > i && sp_byte(s, i) == 35 {
+            if !first { out = str_cat(out, h_s(";")); };
+            first = false;
+            out = str_cat(out, h_esc(sp_sub(s, i, j - i)));
+        };
+        i = j + 1;
+    }
+    return out;
+}
+
+fn h_canon(s: Str) -> Str {
+    let n: i64 = sp_len(s);
+    if n <= 200 {
+        return str_cat(h_s("T:"), h_esc(s));
+    };
+    let out: Str = str_cat(h_s("L:"), sp_int_to_str(n));
+    out = str_cat(out, h_s(":H:"));
+    out = str_cat(out, h_fnv(s));
+    out = str_cat(out, h_s(":F:"));
+    out = str_cat(out, h_esc(sp_sub(s, 0, 40)));
+    out = str_cat(out, h_s(":E:"));
+    out = str_cat(out, h_esc(sp_sub(s, n - 40, 40)));
+    out = str_cat(out, h_s(":S:"));
+    out = str_cat(out, h_headers(s));
+    return out;
+}
+
+fn h_line(tag: Str, value: Str) {
+    str_println(str_cat(tag, str_cat(h_s("="), h_canon(value))));
+}
+
+fn h_bline(tag: Str, b: bool) {
+    let v: Str = h_s("false");
+    if b { v = h_s("true"); };
+    str_println(str_cat(tag, str_cat(h_s("="), v)));
+}
+
+fn h_oline(tag: Str, value: Option<Str>) {
+    match value {
+        None => { str_println(str_cat(tag, h_s("=none"))); },
+        Some(v) => {
+            str_println(str_cat(tag, str_cat(h_s("=some:"), h_canon(v))));
+        },
+    }
+}
+
+fn h_tag_idx(prefix: string, i: i64) -> Str {
+    return str_cat(h_s(prefix), sp_int_to_str(i));
+}
+
+fn h_count_sub(s: Str, needle: Str) -> i64 {
+    let n: i64 = sp_len(needle);
+    let h: i64 = sp_len(s);
+    if n == 0 { return 0; };
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    while i + n <= h {
+        let eq: bool = true;
+        let j: i64 = 0;
+        while j < n && eq {
+            if sp_byte(s, i + j) != sp_byte(needle, j) { eq = false; };
+            j = j + 1;
+        }
+        if eq { acc = acc + 1; };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn h_tools(spec: i64) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    if spec == 1 { v.push(h_s("shell")); };
+    if spec == 2 { v.push(h_s("write")); };
+    if spec == 3 { v.push(h_s("edit")); };
+    if spec == 4 { v.push(h_s("question")); };
+    if spec == 5 {
+        v.push(h_s("shell"));
+        v.push(h_s("write"));
+        v.push(h_s("edit"));
+        v.push(h_s("question"));
+    };
+    if spec == 6 {
+        v.push(h_s("shell"));
+        v.push(h_s("shell"));
+    };
+    if spec == 7 { v.push(h_s("Shell")); };
+    if spec == 8 { v.push(h_s("shell ")); };
+    if spec == 9 {
+        v.push(h_s("x"));
+        v.push(h_s("edit"));
+        v.push(h_s("shellx"));
+    };
+    return v;
+}
+
+fn h_tool_name(spec: i64) -> Str {
+    if spec == 0 { return h_s("none"); };
+    if spec == 1 { return h_s("shell"); };
+    if spec == 2 { return h_s("write"); };
+    if spec == 3 { return h_s("edit"); };
+    if spec == 4 { return h_s("question"); };
+    if spec == 5 { return h_s("all"); };
+    if spec == 6 { return h_s("dup"); };
+    if spec == 7 { return h_s("case"); };
+    if spec == 8 { return h_s("trail"); };
+    return h_s("mixed");
+}
+
+fn h_prompts() {
+    let names: Vec<Str> = Vec::new();
+    names.push(h_s("baseline"));
+    names.push(h_s("gpt"));
+    names.push(h_s("gpt_6_2"));
+    names.push(h_s("gpt_astra"));
+    names.push(h_s("gpt_astra_6_3"));
+    names.push(h_s("meta"));
+    names.push(h_s("kimi"));
+    names.push(h_s("trinity"));
+    names.push(h_s("anthropic"));
+    let texts: Vec<Str> = Vec::new();
+    texts.push(sp_prompt_baseline());
+    texts.push(sp_prompt_gpt());
+    texts.push(sp_prompt_gpt_6_2());
+    texts.push(sp_prompt_gpt_astra());
+    texts.push(sp_prompt_gpt_astra_6_3());
+    texts.push(sp_prompt_meta());
+    texts.push(sp_prompt_kimi());
+    texts.push(sp_prompt_trinity());
+    texts.push(sp_prompt_anthropic());
+    let i: i64 = 0;
+    while i < len(names) {
+        h_line(str_cat(h_s("prompt:"), names[i]), texts[i]);
+        str_println(str_cat(str_cat(h_s("phcount:"), names[i]), str_cat(h_s("="), sp_int_to_str(h_count_sub(texts[i], h_s("${OPENCODE_TOOL_GUIDANCE}"))))));
+        i = i + 1;
+    }
+    h_line(h_s("parallel_tools_line"), sp_parallel_tools_line());
+    h_line(h_s("codemode_parallel_line"), sp_codemode_parallel_line());
+    h_line(h_s("worktree_hint"), sp_worktree_hint());
+    h_line(h_s("skills_guidance"), sp_skills_guidance());
+}
+
+fn h_render() {
+    let spec: i64 = 0;
+    while spec <= 9 {
+        let tools: Vec<Str> = h_tools(spec);
+        h_line(str_cat(h_s("render:baseline:"), h_tool_name(spec)), sp_render(sp_prompt_baseline(), &tools));
+        h_line(str_cat(h_s("make:"), h_tool_name(spec)), sp_make(&tools));
+        spec = spec + 1;
+    }
+    let names: Vec<Str> = Vec::new();
+    names.push(h_s("noplaceholder"));
+    names.push(h_s("twice"));
+    names.push(h_s("only"));
+    names.push(h_s("empty"));
+    names.push(h_s("partial"));
+    names.push(h_s("caseph"));
+    let prompts: Vec<Str> = Vec::new();
+    prompts.push(h_s("plain text\nsecond line"));
+    prompts.push(h_s("A${OPENCODE_TOOL_GUIDANCE}B${OPENCODE_TOOL_GUIDANCE}C"));
+    prompts.push(h_s("${OPENCODE_TOOL_GUIDANCE}"));
+    prompts.push(h_s(""));
+    prompts.push(h_s("${OPENCODE_TOOL_GUIDANC"));
+    prompts.push(h_s("${opencode_tool_guidance}"));
+    let none_tools: Vec<Str> = h_tools(0);
+    let all_tools: Vec<Str> = h_tools(5);
+    let i: i64 = 0;
+    while i < len(names) {
+        h_line(str_cat(str_cat(h_s("render:custom:"), names[i]), h_s(":none")), sp_render(prompts[i], &none_tools));
+        h_line(str_cat(str_cat(h_s("render:custom:"), names[i]), h_s(":all")), sp_render(prompts[i], &all_tools));
+        i = i + 1;
+    }
+}
+
+fn h_contains() {
+    let hs: Vec<Str> = Vec::new();
+    hs.push(h_s(""));
+    hs.push(h_s("abc"));
+    hs.push(h_s(""));
+    hs.push(h_s("abc"));
+    hs.push(h_s("abc"));
+    hs.push(h_s("aaaa"));
+    hs.push(h_s("abc"));
+    hs.push(h_s("abc"));
+    hs.push(h_s("aXbXc"));
+    hs.push(h_s("gpt-6.3-astra"));
+    let ns: Vec<Str> = Vec::new();
+    ns.push(h_s(""));
+    ns.push(h_s(""));
+    ns.push(h_s("a"));
+    ns.push(h_s("b"));
+    ns.push(h_s("d"));
+    ns.push(h_s("aa"));
+    ns.push(h_s("abcd"));
+    ns.push(h_s("abc"));
+    ns.push(h_s("Xb"));
+    ns.push(h_s("astra"));
+    let i: i64 = 0;
+    while i < len(hs) {
+        h_bline(h_tag_idx("contains:", i), sp_contains(hs[i], ns[i]));
+        i = i + 1;
+    }
+}
+
+fn h_trim() {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(h_s(""));
+    cases.push(h_s("a"));
+    cases.push(h_s("a\n"));
+    cases.push(h_s("a\r\n \t"));
+    cases.push(h_s("   "));
+    cases.push(h_s("\n\n"));
+    cases.push(h_s("a b "));
+    cases.push(h_s("a\tb"));
+    cases.push(h_s("\ta\n\n"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        h_line(h_tag_idx("trim:", i), sp_trim_end(cases[i]));
+        i = i + 1;
+    }
+}
+
+fn h_combine() {
+    let texts: Vec<Str> = Vec::new();
+    texts.push(h_s("one\ntwo\nthree"));
+    texts.push(h_s("one"));
+    texts.push(h_s("one\n"));
+    texts.push(h_s("one\n\n\n"));
+    texts.push(h_s(""));
+    texts.push(h_s("\n"));
+    texts.push(h_s("one\ntwo"));
+    texts.push(h_s("one\ntwo"));
+    texts.push(h_s("one\ntwo"));
+    texts.push(h_s("\n\nbody"));
+    texts.push(h_s("head\r\nbody"));
+    let rendered: Vec<Str> = Vec::new();
+    rendered.push(h_s("R"));
+    rendered.push(h_s("R"));
+    rendered.push(h_s("R"));
+    rendered.push(h_s("R"));
+    rendered.push(h_s("R"));
+    rendered.push(h_s("R"));
+    rendered.push(h_s("R\n\n"));
+    rendered.push(h_s(""));
+    rendered.push(h_s("R \t\r\n"));
+    rendered.push(h_s("R"));
+    rendered.push(h_s("R"));
+    let i: i64 = 0;
+    while i < len(texts) {
+        h_line(str_cat(h_tag_idx("combine:", i), h_s(":override")), sp_combine(texts[i], rendered[i], SpMode::SpOverride));
+        h_line(str_cat(h_tag_idx("combine:", i), h_s(":append")), sp_combine(texts[i], rendered[i], SpMode::SpAppend));
+        h_line(str_cat(h_tag_idx("combine:", i), h_s(":after")), sp_combine(texts[i], rendered[i], SpMode::SpAfterFirstLine));
+        i = i + 1;
+    }
+}
+
+fn h_astra() {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(h_s("gpt-5-astra"));
+    cases.push(h_s("gpt-6.3-astra"));
+    cases.push(h_s("gpt-6-3-astra"));
+    cases.push(h_s("gpt-6.2-astra"));
+    cases.push(h_s("gpt-7-astra"));
+    cases.push(h_s("gpt-6.10-astra"));
+    cases.push(h_s("gpt-6.3-astrax"));
+    cases.push(h_s("gpt-6.3-astra_x"));
+    cases.push(h_s("gpt-6.3-astra-x"));
+    cases.push(h_s("gpt-6.3-astra."));
+    cases.push(h_s("gpt--astra"));
+    cases.push(h_s("gpt-x-astra"));
+    cases.push(h_s("agpt-6.3-astra"));
+    cases.push(h_s("gpt-gpt-6.3-astra"));
+    cases.push(h_s("gpt-6-astra"));
+    cases.push(h_s("gpt-6.-astra"));
+    cases.push(h_s("gpt-66.3-astra"));
+    cases.push(h_s(""));
+    cases.push(h_s("gpt-6.3-astra "));
+    let i: i64 = 0;
+    while i < len(cases) {
+        let v: Option<SpVersion> = sp_astra_version(cases[i]);
+        match v {
+            None => { str_println(str_cat(h_tag_idx("astra:", i), h_s("=none"))); },
+            Some(ver) => {
+                let out: Str = str_cat(h_tag_idx("astra:", i), h_s("="));
+                out = str_cat(out, sp_int_to_str(ver.major));
+                out = str_cat(out, h_s(","));
+                out = str_cat(out, sp_int_to_str(ver.minor));
+                str_println(out);
+            },
+        }
+        i = i + 1;
+    }
+}
+
+fn h_openai() {
+    let cases: Vec<Str> = Vec::new();
+    cases.push(h_s("gpt-astra-latest"));
+    cases.push(h_s("gpt-6.2"));
+    cases.push(h_s("gpt-62-x"));
+    cases.push(h_s("gpt-latest"));
+    cases.push(h_s("gpt-sol-latest"));
+    cases.push(h_s("gpt-terra-latest"));
+    cases.push(h_s("gpt-5"));
+    cases.push(h_s("gpt-5-astra"));
+    cases.push(h_s("gpt-6.3-astra"));
+    cases.push(h_s("gpt-6.2-astra"));
+    cases.push(h_s("claude-gpt"));
+    cases.push(h_s("astra"));
+    cases.push(h_s("GPT-5"));
+    cases.push(h_s("xgpt-6.2y"));
+    cases.push(h_s(""));
+    let i: i64 = 0;
+    while i < len(cases) {
+        h_oline(h_tag_idx("openai:", i), sp_openai_prompt(cases[i]));
+        i = i + 1;
+    }
+}
+
+fn h_opt_case(base: Str, name: Str, id: Str, nm: Option<Str>, fam: Option<Str>, tools: &Vec<Str>) {
+    h_line(str_cat(h_s("optimize:"), name), sp_apply_optimize(base, id, nm, fam, tools));
+}
+
+fn h_optimize() {
+    let base: Str = h_s("BASE first line\n\nBASE body text");
+    let none_tools: Vec<Str> = h_tools(0);
+    let shell_tools: Vec<Str> = h_tools(1);
+    let edit_tools: Vec<Str> = h_tools(3);
+    let question_tools: Vec<Str> = h_tools(4);
+    h_opt_case(base, h_s("claude"), h_s("claude-3"), None, None, &none_tools);
+    h_opt_case(base, h_s("gpt5"), h_s("gpt-5"), None, None, &none_tools);
+    h_opt_case(base, h_s("gptclaude"), h_s("gpt-5-claude"), None, None, &shell_tools);
+    h_opt_case(base, h_s("trinity"), h_s("trinity-x"), None, None, &none_tools);
+    h_opt_case(base, h_s("muse"), h_s("muse-1"), None, None, &none_tools);
+    h_opt_case(base, h_s("kimi"), h_s("kimi-k2"), None, None, &none_tools);
+    h_opt_case(base, h_s("kimiupper"), h_s("KIMI-K2"), None, None, &none_tools);
+    h_opt_case(base, h_s("famkimi"), h_s("x-model"), None, Some(h_s("Kimi")), &none_tools);
+    h_opt_case(base, h_s("famkimi2"), h_s("x-model"), None, Some(h_s("kimi2")), &none_tools);
+    h_opt_case(base, h_s("famkim"), h_s("x-model"), None, Some(h_s("kim")), &none_tools);
+    h_opt_case(base, h_s("famemptyname"), h_s("x-model"), Some(h_s("Kimi K2")), Some(h_s("")), &none_tools);
+    h_opt_case(base, h_s("namekimi"), h_s("x-model"), Some(h_s("Kimi K2")), None, &none_tools);
+    h_opt_case(base, h_s("famothername"), h_s("x-model"), Some(h_s("Kimi K2")), Some(h_s("other")), &none_tools);
+    h_opt_case(base, h_s("stack"), h_s("gpt-6.3-astra-claude-muse-trinity-kimi"), None, None, &edit_tools);
+    h_opt_case(base, h_s("none"), h_s("plain-model"), None, None, &none_tools);
+    h_opt_case(base, h_s("gpt62"), h_s("gpt-6.2"), None, None, &question_tools);
+    h_line(h_s("optimize:emptybase"), sp_apply_optimize(h_s(""), h_s("claude"), None, None, &none_tools));
+}
+
+fn h_dates() {
+    str_println(str_cat(h_s("date:0="), sp_date_string_parts(4, 0, 1, 70)));
+    str_println(str_cat(h_s("date:1="), sp_date_string_parts(3, 11, 16, 126)));
+    str_println(str_cat(h_s("date:2="), sp_date_string_parts(4, 1, 29, 124)));
+    str_println(str_cat(h_s("date:3="), sp_date_string_parts(5, 11, 31, 99)));
+    str_println(str_cat(h_s("date:4="), sp_date_string_parts(6, 0, 1, 100)));
+    str_println(str_cat(h_s("date:5="), sp_date_string_parts(6, 5, 15, -901)));
+    str_println(str_cat(h_s("date:6="), sp_date_string_parts(5, 11, 31, 8099)));
+}
+
+fn h_platform_case(i: i64, os_type: Str, ostype: Option<Str>) {
+    str_println(str_cat(h_tag_idx("platform:", i), str_cat(h_s("="), sp_platform(os_type, ostype))));
+}
+
+fn h_platform() {
+    str_println(str_cat(h_s("platform:host="), sp_platform(h_s("Unix"), Some(h_s("Linux\n")))));
+    h_platform_case(0, h_s("Win32"), None);
+    h_platform_case(1, h_s("Cygwin"), Some(h_s("Linux")));
+    h_platform_case(2, h_s("Unix"), Some(h_s("Darwin\n")));
+    h_platform_case(3, h_s("Unix"), Some(h_s("Linux")));
+    h_platform_case(4, h_s("Unix"), None);
+    h_platform_case(5, h_s("Unix"), Some(h_s("  DARWIN  ")));
+    h_platform_case(6, h_s("win32"), None);
+    h_platform_case(7, h_s("Unix"), Some(h_s("")));
+    h_platform_case(8, h_s("Unix"), Some(h_s("\x0cDarwin\x0c")));
+    h_platform_case(9, h_s("Unix"), Some(h_s("darwin2")));
+}
+
+fn h_env() {
+    h_line(h_s("env:git"), sp_environment_block(h_s("/work/proj"), h_s("/work"), true, h_s("linux"), h_s("/tmp/oc")));
+    h_line(h_s("env:nogit"), sp_environment_block(h_s(""), h_s(""), false, h_s("darwin"), h_s("")));
+    h_line(h_s("env:unicode"), sp_environment_block(h_s("/w/\xc3\xa9t\xc3\xa9"), h_s("/w"), true, h_s("win32"), h_s("C:\\tmp")));
+}
+
+fn h_builtin(tag: Str, git: bool) {
+    let parts: Vec<Str> = sp_builtin_instructions(h_s("/work/proj"), h_s("/work"), git, h_s("linux"), h_s("/tmp/oc"), 3, 11, 16, 126);
+    let date_ok: bool = str_equal(parts[0], h_s("Today's date: Wed Dec 16 2026"));
+    h_bline(str_cat(str_cat(h_s("builtin:"), tag), h_s(":date_ok")), date_ok);
+    h_line(str_cat(str_cat(h_s("builtin:"), tag), h_s(":env")), parts[1]);
+}
+
+fn h_existing() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(h_s("@/a/.git"));
+    v.push(h_s("@/h/.hg"));
+    v.push(h_s("@/w/.git"));
+    return v;
+}
+
+fn h_walks() {
+    let existing: Vec<Str> = h_existing();
+    let dirs: Vec<Str> = Vec::new();
+    dirs.push(h_s("@/a/b/c"));
+    dirs.push(h_s("@/a"));
+    dirs.push(h_s("@/a/b/"));
+    dirs.push(h_s("@/h/x"));
+    dirs.push(h_s("@/h"));
+    dirs.push(h_s("@/plain/x"));
+    dirs.push(h_s("@/w"));
+    dirs.push(h_s("@/w/sub"));
+    dirs.push(h_s("@"));
+    let i: i64 = 0;
+    while i < len(dirs) {
+        h_bline(h_tag_idx("isgit:", i), sp_is_git_directory(dirs[i], &existing));
+        str_println(str_cat(h_tag_idx("projdir:", i), str_cat(h_s("="), sp_project_directory(dirs[i], &existing))));
+        i = i + 1;
+    }
+    let rel_r: Vec<Str> = Vec::new();
+    rel_r.push(h_s("./.git"));
+    h_bline(h_s("isgit:rel_r"), sp_is_git_directory(h_s("c"), &rel_r));
+    str_println(str_cat(h_s("projdir:rel_r="), sp_project_directory(h_s("c"), &rel_r)));
+    let rel_plain: Vec<Str> = Vec::new();
+    h_bline(h_s("isgit:rel_plain"), sp_is_git_directory(h_s("x"), &rel_plain));
+    str_println(str_cat(h_s("projdir:rel_plain="), sp_project_directory(h_s("x"), &rel_plain)));
+}
+
+fn h_source_case(i: i64, src: &SpSource) {
+    str_println(str_cat(h_tag_idx("src:", i), str_cat(h_s(":key="), src.key)));
+    let observed: SpObserved = sp_source_read(src);
+    match observed {
+        SpObserved::SpObsValue(j) => {
+            let v: Option<Str> = json_as_string(&j);
+            match v {
+                Some(s) => { h_line(str_cat(h_tag_idx("src:", i), h_s(":read")), s); },
+                None => { str_println(str_cat(h_tag_idx("src:", i), h_s(":read=other_json"))); },
+            }
+        },
+        SpObserved::SpObsUnavailable => { str_println(str_cat(h_tag_idx("src:", i), h_s(":read=unavailable"))); },
+        SpObserved::SpObsRemoved => { str_println(str_cat(h_tag_idx("src:", i), h_s(":read=removed"))); },
+    }
+    let js: JsonT = JsonT::JString(h_s("X"));
+    let jn: JsonT = JsonT::JNull;
+    let jnum: JsonT = JsonT::JNumber(h_s("1"));
+    let jold: JsonT = JsonT::JString(h_s("old"));
+    let jnew: JsonT = JsonT::JString(h_s("new"));
+    h_oline(str_cat(h_tag_idx("src:", i), h_s(":initial_str")), sp_source_initial(src, &js));
+    h_oline(str_cat(h_tag_idx("src:", i), h_s(":initial_null")), sp_source_initial(src, &jn));
+    h_oline(str_cat(h_tag_idx("src:", i), h_s(":initial_num")), sp_source_initial(src, &jnum));
+    h_oline(str_cat(h_tag_idx("src:", i), h_s(":changed_ss")), sp_source_changed(src, &jold, &jnew));
+    h_oline(str_cat(h_tag_idx("src:", i), h_s(":changed_ns")), sp_source_changed(src, &jn, &jnew));
+    h_oline(str_cat(h_tag_idx("src:", i), h_s(":changed_sn")), sp_source_changed(src, &jold, &jn));
+    h_oline(str_cat(h_tag_idx("src:", i), h_s(":changed_nn")), sp_source_changed(src, &jn, &jn));
+    h_oline(str_cat(h_tag_idx("src:", i), h_s(":removed_str")), sp_source_removed(src, &jold));
+    h_oline(str_cat(h_tag_idx("src:", i), h_s(":removed_null")), sp_source_removed(src, &jn));
+}
+
+fn h_sources() {
+    let sources: Vec<SpSource> = sp_builtin_sources(h_s("Wed Dec 16 2026"), h_s("/work/proj"), h_s("/work"), false, h_s("linux"), h_s("/tmp/oc"));
+    str_println(str_cat(h_s("sources="), sp_int_to_str(len(sources))));
+    let i: i64 = 0;
+    while i < len(sources) {
+        h_source_case(i, &sources[i]);
+        i = i + 1;
+    }
+}
+
+fn h_identity() {
+    h_line(h_s("identity:basic"), sp_identity(h_s("Model X"), h_s("prov"), h_s("m-1")));
+    h_line(h_s("identity:empty"), sp_identity(h_s(""), h_s(""), h_s("")));
+    h_line(h_s("identity:nl"), sp_identity(h_s("A\nB"), h_s("p\xc3\xa9"), h_s("m")));
+}
+
+fn h_entry(path: string, description: string, signature: string, pinned: bool, nd: Vec<Str>) -> SpCatalogEntry {
+    return SpCatalogEntry {
+        path: h_s(path),
+        description: h_s(description),
+        signature: h_s(signature),
+        pinned: pinned,
+        namespace_description: nd,
+    };
+}
+
+fn h_nd0() -> Vec<Str> {
+    return Vec::new();
+}
+
+fn h_nd1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(h_s(a));
+    return v;
+}
+
+fn h_nd2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(h_s(a));
+    v.push(h_s(b));
+    return v;
+}
+
+fn h_catalog() {
+    let empty: Vec<SpCatalogEntry> = Vec::new();
+    h_line(h_s("catalog:empty"), sp_codemode_catalog(&empty));
+    let one_pinned: Vec<SpCatalogEntry> = Vec::new();
+    one_pinned.push(h_entry("tools.read", "Read a file.\nMore detail", "tools.read { path }", true, h_nd1("File tools.\nSecond line")));
+    h_line(h_s("catalog:one_pinned"), sp_codemode_catalog(&one_pinned));
+    let one_unpinned: Vec<SpCatalogEntry> = Vec::new();
+    one_unpinned.push(h_entry("tools.read", "Read a file.", "{ path }", false, h_nd0()));
+    h_line(h_s("catalog:one_unpinned"), sp_codemode_catalog(&one_unpinned));
+    let sort_ns: Vec<SpCatalogEntry> = Vec::new();
+    sort_ns.push(h_entry("zeta.b", "B tool", "tools.zeta.b x", true, h_nd1("Zeta ns")));
+    sort_ns.push(h_entry("alpha.a", "A tool", "tools.alpha.a x", false, h_nd0()));
+    sort_ns.push(h_entry("zeta.a", "A2 tool", "y", true, h_nd0()));
+    h_line(h_s("catalog:sort_ns"), sp_codemode_catalog(&sort_ns));
+    let nodot: Vec<SpCatalogEntry> = Vec::new();
+    nodot.push(h_entry("plain", "Plain tool", "tools.plain", true, h_nd1("Plain ns")));
+    h_line(h_s("catalog:nodot"), sp_codemode_catalog(&nodot));
+    let multidot: Vec<SpCatalogEntry> = Vec::new();
+    multidot.push(h_entry("a.b.c", "Deep", "tools.a.b.c", true, h_nd1("A ns")));
+    h_line(h_s("catalog:multidot"), sp_codemode_catalog(&multidot));
+    let desc_edges: Vec<SpCatalogEntry> = Vec::new();
+    desc_edges.push(h_entry("n.one", "First line\nSecond", "tools.n.one", true, h_nd2("NS first\nNS second", "ignored")));
+    desc_edges.push(h_entry("n.two", "  \nlead", "tools.n.two", true, h_nd0()));
+    desc_edges.push(h_entry("n.three", "trail\n\n\n", "tools.n.three", true, h_nd1("")));
+    desc_edges.push(h_entry("n.four", "", "tools.n.four", true, h_nd0()));
+    h_line(h_s("catalog:desc_edges"), sp_codemode_catalog(&desc_edges));
+    let plural: Vec<SpCatalogEntry> = Vec::new();
+    plural.push(h_entry("p.a", "a", "tools.p.a", false, h_nd0()));
+    plural.push(h_entry("p.b", "b", "tools.p.b", false, h_nd0()));
+    h_line(h_s("catalog:plural"), sp_codemode_catalog(&plural));
+}
+
+fn main() {
+    h_prompts();
+    h_render();
+    h_contains();
+    h_trim();
+    h_combine();
+    h_astra();
+    h_openai();
+    h_optimize();
+    h_dates();
+    h_platform();
+    h_env();
+    h_builtin(h_s("git"), true);
+    h_builtin(h_s("nogit"), false);
+    h_walks();
+    h_sources();
+    h_identity();
+    h_catalog();
+}

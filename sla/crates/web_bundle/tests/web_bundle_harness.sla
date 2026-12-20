@@ -1,0 +1,245 @@
+// Differential harness for web_bundle: mirrors oracle_web_bundle.ml.
+//
+// Canonicalization: every emitted line is ASCII. Byte ranges are
+// rendered with h_render (printable ASCII as-is except backslash,
+// backslash doubled, every other byte as \xNN lowercase hex), so
+// the diff is byte-exact without raw control or UTF-8 bytes in the
+// output. Files under 2048 bytes (icons/icon.svg, index.html,
+// manifest.webmanifest) are printed in full. Larger files
+// (assets/app.css, assets/app.js) get structured probes: length,
+// newline count, first/last lines, 48-byte rendered windows every
+// 512 bytes (css) or 2048 bytes (js) plus a tail window, and key
+// substrings with their exact offsets. Lookup lines exercise the
+// consumer-side assoc lookup (List.assoc_opt shape) over wb_files()
+// for hit, miss, case, whitespace and prefix/suffix near-misses.
+@import "../src/web_bundle.sla";
+
+fn h_int(v: i64) -> Str {
+    if v == 0 { return wb_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let out: Vec<u8> = Vec::new();
+    while n > 0 {
+        out.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let rev: Vec<u8> = Vec::new();
+    if neg { rev.push(45 as u8); };
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        rev.push(out[i]);
+        i = i - 1;
+    }
+    return str_from_vec(rev);
+}
+
+fn h_hex_digit(d: i64) -> u8 {
+    if d < 10 { return (48 + d) as u8; };
+    return (87 + d) as u8;
+}
+
+// Render bytes [start, start+count) of s as ASCII: printable
+// bytes (32..126) as-is except backslash (doubled); every other
+// byte as \xNN with lowercase hex.
+fn h_render(s: Str, start: i64, count: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < count {
+        let b: i64 = str_byte(s, (start + i) as u64);
+        if b == 92 {
+            out.push(92 as u8);
+            out.push(92 as u8);
+        } else if b >= 32 && b < 127 {
+            out.push(b as u8);
+        } else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            out.push(h_hex_digit(b / 16));
+            out.push(h_hex_digit(b % 16));
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_count_nl(s: Str) -> i64 {
+    let n: i64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == 10 { n = n + 1; };
+        i = i + 1;
+    }
+    return n;
+}
+
+fn h_last_nl(s: Str) -> i64 {
+    let last: i64 = -1;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == 10 { last = i as i64; };
+        i = i + 1;
+    }
+    return last;
+}
+
+// Naive substring search: first offset of needle in hay, or -1.
+fn h_find_sub(hay: Str, needle: Str) -> i64 {
+    let hn: i64 = hay.len as i64;
+    let nn: i64 = needle.len as i64;
+    if nn == 0 { return 0; };
+    let found: i64 = -1;
+    let i: i64 = 0;
+    let done: bool = false;
+    while !done && i + nn <= hn {
+        let eq: bool = true;
+        let j: i64 = 0;
+        while j < nn {
+            if str_byte(hay, (i + j) as u64) != str_byte(needle, j as u64) { eq = false; };
+            j = j + 1;
+        }
+        if eq {
+            found = i;
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn h_line2(a: Str, b: Str) {
+    str_println(str_cat(a, b));
+}
+
+fn h_key(i: i64, j: i64, content: Str, needle: Str) {
+    let off: i64 = h_find_sub(content, needle);
+    let out: Str = str_cat(wb_s("f:"), h_int(i));
+    out = str_cat(out, wb_s(":k"));
+    out = str_cat(out, h_int(j));
+    out = str_cat(out, wb_s(":"));
+    out = str_cat(out, h_int(off));
+    out = str_cat(out, wb_s(":"));
+    out = str_cat(out, h_render(needle, 0, needle.len as i64));
+    str_println(out);
+}
+
+fn h_keys(i: i64, content: Str) {
+    if i == 0 {
+        h_key(i, 0, content, wb_s("--accent:#f59e0b"));
+        h_key(i, 1, content, wb_s("@keyframes preload-slide"));
+        h_key(i, 2, content, wb_s(".sidebar.open"));
+        h_key(i, 3, content, wb_s("grid-template-columns:280px 1fr"));
+    };
+    if i == 1 {
+        h_key(i, 0, content, wb_s("const state = {"));
+        h_key(i, 1, content, wb_s("function permissionDiffHtml"));
+        h_key(i, 2, content, wb_s("session.execution.succeeded"));
+        h_key(i, 3, content, wb_s("subscribeEvents();"));
+        h_key(i, 4, content, wb_s("encodeURIComponent(sessionId)"));
+        h_key(i, 5, content, wb_s("boot();"));
+    };
+}
+
+fn h_file(i: i64, f: &WbFile) {
+    let n: i64 = f.content.len as i64;
+    let head: Str = str_cat(wb_s("f:"), h_int(i));
+    head = str_cat(head, wb_s(":"));
+    head = str_cat(head, f.path);
+    head = str_cat(head, wb_s(":len="));
+    head = str_cat(head, h_int(n));
+    head = str_cat(head, wb_s(":nl="));
+    head = str_cat(head, h_int(h_count_nl(f.content)));
+    str_println(head);
+    let fnl: i64 = str_find_byte(f.content, 0, 10);
+    let flen: i64 = n;
+    if fnl >= 0 { flen = fnl; };
+    h_line2(str_cat(wb_s("f:"), str_cat(h_int(i), wb_s(":first:"))), h_render(f.content, 0, flen));
+    let lnl: i64 = h_last_nl(f.content);
+    let lstart: i64 = 0;
+    if lnl >= 0 { lstart = lnl + 1; };
+    h_line2(str_cat(wb_s("f:"), str_cat(h_int(i), wb_s(":last:"))), h_render(f.content, lstart, n - lstart));
+    if n < 2048 {
+        h_line2(str_cat(wb_s("f:"), str_cat(h_int(i), wb_s(":full:"))), h_render(f.content, 0, n));
+    } else {
+        let stride: i64 = 512;
+        if n >= 10000 { stride = 2048; };
+        let start: i64 = 0;
+        while start < n {
+            let cnt: i64 = 48;
+            if start + cnt > n { cnt = n - start; };
+            let w: Str = str_cat(wb_s("f:"), h_int(i));
+            w = str_cat(w, wb_s(":w"));
+            w = str_cat(w, h_int(start));
+            w = str_cat(w, wb_s(":"));
+            w = str_cat(w, h_render(f.content, start, cnt));
+            str_println(w);
+            start = start + stride;
+        }
+        let tstart: i64 = n - 48;
+        if tstart < 0 { tstart = 0; };
+        h_line2(str_cat(wb_s("f:"), str_cat(h_int(i), wb_s(":wt:"))), h_render(f.content, tstart, n - tstart));
+        h_keys(i, f.content);
+    };
+}
+
+// Consumer-side assoc lookup over the files list (the shape
+// Http_server.web_ui_response uses): index of path, or -1.
+fn h_find_file(files: &Vec<WbFile>, path: Str) -> i64 {
+    let found: i64 = -1;
+    let i: i64 = 0;
+    let done: bool = false;
+    while !done && i < len(files) {
+        if str_equal(files[i].path, path) {
+            found = i;
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn h_lookup(files: &Vec<WbFile>, path: Str) {
+    let idx: i64 = h_find_file(files, path);
+    if idx < 0 {
+        h_line2(str_cat(wb_s("lk:"), path), wb_s("=none"));
+    } else {
+        h_line2(str_cat(wb_s("lk:"), str_cat(path, wb_s("="))), h_int(files[idx].content.len as i64));
+    };
+}
+
+fn main() {
+    let files: Vec<WbFile> = wb_files();
+    h_line2(wb_s("total="), h_int(wb_total_bytes()));
+    h_line2(wb_s("files="), h_int(len(files)));
+    let sum: i64 = 0;
+    let i: i64 = 0;
+    while i < len(files) {
+        sum = sum + (files[i].content.len as i64);
+        i = i + 1;
+    }
+    h_line2(wb_s("sum="), h_int(sum));
+    let uniq: i64 = 0;
+    i = 0;
+    while i < len(files) {
+        if h_find_file(&files, files[i].path) == i { uniq = uniq + 1; };
+        i = i + 1;
+    }
+    h_line2(wb_s("uniq="), h_int(uniq));
+    i = 0;
+    while i < len(files) {
+        h_file(i, &files[i]);
+        i = i + 1;
+    }
+    h_lookup(&files, wb_s("assets/app.css"));
+    h_lookup(&files, wb_s("assets/app.js"));
+    h_lookup(&files, wb_s("icons/icon.svg"));
+    h_lookup(&files, wb_s("index.html"));
+    h_lookup(&files, wb_s("manifest.webmanifest"));
+    h_lookup(&files, wb_s(""));
+    h_lookup(&files, wb_s("assets"));
+    h_lookup(&files, wb_s("assets/app.css "));
+    h_lookup(&files, wb_s("ASSETS/APP.CSS"));
+    h_lookup(&files, wb_s("/assets/app.js"));
+    h_lookup(&files, wb_s("app.js"));
+    h_lookup(&files, wb_s("index.htm"));
+}

@@ -1,0 +1,4 @@
+name = "web_bundle"
+deps = ["str_util"]
+entry = "src/web_bundle.sla"
+oracle = "lib/web_bundle.ml (Web_bundle.total_bytes, Web_bundle.files)"

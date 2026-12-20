@@ -1,0 +1,1237 @@
+// System_prompt -- SLA port of lib/system_prompt.ml (system
+// prompt assembly: baseline render with tool-guidance
+// substitution, provider prompt optimization rules, built-in
+// date/environment instructions, identity/skills/codemode
+// catalog parts).
+//
+// Representation mappings:
+//   - OCaml `string` -> Str (str_util, GAPS.md G1); string
+//     lists -> Vec<Str>; `string option` -> Option<Str>.
+//   - Prompt texts (the nine {audit|...|audit} blocks and the
+//     concat-built constants) are transcribed byte-exactly as
+//     chunked Str accumulation (G38); see the generated text
+//     section at the end of this file.
+//   - Host facts become injected parameters (G26/G47):
+//     date_string takes broken-down local time parts (via
+//     instruction_builtins' instr_date_string_parts, the same
+//     "%s %s %02d %04d" format); platform takes the Sys.os_type
+//     string and the /proc/sys/kernel/ostype line (None =
+//     read failed); is_git_directory / project_directory take
+//     the set of existing paths the walk may observe.
+//   - Instructions (lib/instructions.ml) is not ported yet;
+//     the used face (observed / make_source / combine_sources
+//     over Json.String encode/decode) is mirrored below with
+//     the exact pure semantics of instructions.ml:1956-2031:
+//     decode failure skips, undecodable previous falls back
+//     to the initial render, empty render text and duplicate
+//     keys are loud failures (OCaml raises
+//     Empty_instruction_render / Duplicate_instruction_key;
+//     SLA panics 9711 / 9712, G3).
+//   - Json.t -> JsonT (json crate); only the String variant
+//     is constructed or decoded here, as in the original.
+@import "../../str_util/src/str_util.sla";
+@import "../../filename_util/src/filename_util.sla";
+@import "../../json/src/json.sla";
+@import "../../instruction_builtins/src/instruction_builtins.sla";
+
+// ---------- local helpers ----------
+
+fn sp_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn sp_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64) as i64;
+}
+
+fn sp_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn sp_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn sp_int_to_str(v: i64) -> Str {
+    if v == 0 { return sp_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let out: Vec<u8> = Vec::new();
+    while n > 0 {
+        out.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let rev: Vec<u8> = Vec::new();
+    if neg { rev.push(45 as u8); };
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        rev.push(out[i]);
+        i = i - 1;
+    }
+    return str_from_vec(rev);
+}
+
+fn sp_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = sp_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sp_mem(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// First index >= from at which needle occurs in s, or -1.
+// Byte-wise, like the OCaml substring scans in the original.
+fn sp_find_sub(s: Str, needle: Str, from: i64) -> i64 {
+    let n: i64 = sp_len(needle);
+    let h: i64 = sp_len(s);
+    if n == 0 { return from; };
+    let i: i64 = from;
+    let found: i64 = -1;
+    let done: bool = false;
+    while i + n <= h && !done {
+        let eq: bool = true;
+        let j: i64 = 0;
+        while j < n && eq {
+            if sp_byte(s, i + j) != sp_byte(needle, j) { eq = false; };
+            j = j + 1;
+        }
+        if eq { found = i; done = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sp_contains(haystack: Str, needle: Str) -> bool {
+    if sp_len(needle) == 0 { return true; };
+    return sp_find_sub(haystack, needle, 0) >= 0;
+}
+
+fn sp_starts_with(s: Str, prefix: Str) -> bool {
+    if sp_len(s) < sp_len(prefix) { return false; };
+    return str_equal(sp_sub(s, 0, sp_len(prefix)), prefix);
+}
+
+fn sp_is_trim_byte(b: i64) -> bool {
+    return b == 10 || b == 13 || b == 32 || b == 9;
+}
+
+// OCaml trim_end in system_prompt.ml: strips trailing
+// '\n' / '\r' / ' ' / '\t' only.
+fn sp_trim_end(text: Str) -> Str {
+    let end: i64 = sp_len(text);
+    while end > 0 && sp_is_trim_byte(sp_byte(text, end - 1)) {
+        end = end - 1;
+    }
+    return sp_sub(text, 0, end);
+}
+
+// OCaml String.trim set: ' ', '\t', '\n', '\r', '\x0c'.
+fn sp_is_ws_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+fn sp_trim(text: Str) -> Str {
+    let start: i64 = 0;
+    while start < sp_len(text) && sp_is_ws_byte(sp_byte(text, start)) {
+        start = start + 1;
+    }
+    let end: i64 = sp_len(text);
+    while end > start && sp_is_ws_byte(sp_byte(text, end - 1)) {
+        end = end - 1;
+    }
+    return sp_sub(text, start, end - start);
+}
+
+fn sp_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sp_len(s) {
+        let b: i64 = sp_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// OCaml String.compare: byte lexicographic, prefix is less.
+fn sp_str_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = sp_len(a);
+    if sp_len(b) < n { n = sp_len(b); };
+    let i: i64 = 0;
+    let result: i64 = 0;
+    let done: bool = false;
+    while i < n && !done {
+        let ba: i64 = sp_byte(a, i);
+        let bb: i64 = sp_byte(b, i);
+        if ba < bb { result = -1; done = true; };
+        if ba > bb { result = 1; done = true; };
+        i = i + 1;
+    }
+    if done { return result; };
+    if sp_len(a) < sp_len(b) { return -1; };
+    if sp_len(a) > sp_len(b) { return 1; };
+    return 0;
+}
+
+// ---------- baseline render ----------
+
+// session/system-prompt.ts render: guidance lines depend only
+// on which tool names are advertised; the first occurrence of
+// the placeholder is replaced (the original find stops at the
+// first match), an absent placeholder leaves prompt unchanged.
+fn sp_render(prompt: Str, tools: &Vec<Str>) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    if sp_mem(tools, sp_s("shell")) {
+        lines.push(sp_guidance_shell1());
+        lines.push(sp_guidance_shell2());
+    };
+    if sp_mem(tools, sp_s("write")) {
+        lines.push(sp_guidance_write());
+    };
+    if sp_mem(tools, sp_s("edit")) {
+        lines.push(sp_guidance_edit());
+    };
+    if sp_mem(tools, sp_s("question")) {
+        lines.push(sp_guidance_question());
+    };
+    let guidance: Str = sp_join(&lines, sp_s("\n"));
+    let placeholder: Str = sp_s("${OPENCODE_TOOL_GUIDANCE}");
+    let i: i64 = sp_find_sub(prompt, placeholder, 0);
+    if i < 0 { return prompt; };
+    let out: Str = sp_sub(prompt, 0, i);
+    out = str_cat(out, guidance);
+    let rest: i64 = i + sp_len(placeholder);
+    out = str_cat(out, sp_sub(prompt, rest, sp_len(prompt) - rest));
+    return out;
+}
+
+fn sp_make(tools: &Vec<Str>) -> Str {
+    return sp_render(sp_prompt_baseline(), tools);
+}
+
+// ---------- provider prompt optimization ----------
+
+enum SpMode {
+    SpOverride,
+    SpAppend,
+    SpAfterFirstLine,
+}
+
+fn sp_combine(text: Str, rendered: Str, mode: SpMode) -> Str {
+    return match mode {
+        SpMode::SpOverride => { rendered },
+        SpMode::SpAppend => {
+            str_cat(str_cat(text, sp_s("\n\n")), rendered)
+        },
+        SpMode::SpAfterFirstLine => {
+            sp_combine_after(text, rendered)
+        }
+    };
+}
+
+fn sp_combine_after(text: Str, rendered: Str) -> Str {
+    let nl: i64 = str_find_byte(text, 0, 10);
+    if nl < 0 {
+        let out: Str = str_cat(text, sp_s("\n\n"));
+        return str_cat(out, rendered);
+    };
+    let head: Str = sp_sub(text, 0, nl);
+    let tail_start: i64 = nl + 1;
+    while tail_start < sp_len(text) && sp_byte(text, tail_start) == 10 {
+        tail_start = tail_start + 1;
+    }
+    let tail: Str = sp_sub(text, tail_start, sp_len(text) - tail_start);
+    if sp_len(tail) == 0 {
+        let out: Str = str_cat(head, sp_s("\n\n"));
+        return str_cat(out, rendered);
+    };
+    let out: Str = str_cat(head, sp_s("\n\n"));
+    out = str_cat(out, sp_trim_end(rendered));
+    out = str_cat(out, sp_s("\n\n"));
+    return str_cat(out, tail);
+}
+
+struct SpVersion {
+    major: i64,
+    minor: i64,
+}
+
+fn sp_is_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn sp_is_word_byte(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+        || (b >= 48 && b <= 57) || b == 95;
+}
+
+// gpt-(major)([.-]minor)?-astra with word boundary after
+// astra. The scan finds the FIRST "gpt-" occurrence only; a
+// non-digit after it ends the parse (no retry), exactly like
+// the OCaml find.
+fn sp_astra_version(id: Str) -> Option<SpVersion> {
+    let start: i64 = sp_find_sub(id, sp_s("gpt-"), 0);
+    if start < 0 { return None; };
+    let rest: i64 = start + 4;
+    if rest >= sp_len(id) { return None; };
+    if !sp_is_digit(sp_byte(id, rest)) { return None; };
+    let major: i64 = sp_byte(id, rest) - 48;
+    let idx: i64 = rest + 1;
+    let minor: i64 = 0;
+    if idx < sp_len(id)
+        && (sp_byte(id, idx) == 46 || sp_byte(id, idx) == 45)
+        && idx + 1 < sp_len(id)
+        && sp_is_digit(sp_byte(id, idx + 1)) {
+        minor = sp_byte(id, idx + 1) - 48;
+        idx = idx + 2;
+    };
+    if sp_len(id) - idx < 6 { return None; };
+    if !str_equal(sp_sub(id, idx, 6), sp_s("-astra")) { return None; };
+    let after: i64 = idx + 6;
+    if after < sp_len(id) && sp_is_word_byte(sp_byte(id, after)) {
+        return None;
+    };
+    return Some(SpVersion { major: major, minor: minor });
+}
+
+fn sp_openai_prompt(id: Str) -> Option<Str> {
+    if sp_contains(id, sp_s("gpt-astra-latest")) {
+        return Some(sp_prompt_gpt_astra_6_3());
+    };
+    let prefixes: Vec<Str> = Vec::new();
+    prefixes.push(sp_s("gpt-6.2"));
+    prefixes.push(sp_s("gpt-6-2"));
+    prefixes.push(sp_s("gpt-62"));
+    prefixes.push(sp_s("gpt-latest"));
+    prefixes.push(sp_s("gpt-sol-latest"));
+    prefixes.push(sp_s("gpt-terra-latest"));
+    let i: i64 = 0;
+    let hit: bool = false;
+    while i < len(prefixes) && !hit {
+        if sp_contains(id, prefixes[i]) { hit = true; };
+        i = i + 1;
+    }
+    if hit { return Some(sp_prompt_gpt_6_2()); };
+    if !sp_contains(id, sp_s("gpt")) { return None; };
+    if !sp_contains(id, sp_s("astra")) { return Some(sp_prompt_gpt()); };
+    let v: Option<SpVersion> = sp_astra_version(id);
+    match v {
+        None => { return Some(sp_prompt_gpt_astra()); },
+        Some(ver) => {
+            if ver.major > 6 || (ver.major == 6 && ver.minor >= 3) {
+                return Some(sp_prompt_gpt_astra_6_3());
+            };
+            return Some(sp_prompt_gpt_astra());
+        },
+    }
+    return Some(sp_prompt_gpt_astra());
+}
+
+fn sp_rule_openai(id: Str, tools: &Vec<Str>) -> Option<Str> {
+    let template: Option<Str> = sp_openai_prompt(id);
+    match template {
+        None => { return None; },
+        Some(t) => { return Some(sp_render(t, tools)); },
+    }
+    return None;
+}
+
+fn sp_rule_contains(id: Str, needle: string, template: Str, tools: &Vec<Str>) -> Option<Str> {
+    if sp_contains(id, sp_s(needle)) {
+        return Some(sp_render(template, tools));
+    };
+    return None;
+}
+
+fn sp_kimi_family(family: Str, tools: &Vec<Str>) -> Option<Str> {
+    if sp_starts_with(sp_lowercase(family), sp_s("kimi")) {
+        return Some(sp_render(sp_prompt_kimi(), tools));
+    };
+    return None;
+}
+
+fn sp_kimi_text(id: Str, name: Option<Str>, tools: &Vec<Str>) -> Option<Str> {
+    let nm: Str = match name {
+        Some(n) => { n },
+        None => { sp_s("") }
+    };
+    let text: Str = str_cat(id, sp_s(" "));
+    text = str_cat(text, nm);
+    if sp_contains(sp_lowercase(text), sp_s("kimi")) {
+        return Some(sp_render(sp_prompt_kimi(), tools));
+    };
+    return None;
+}
+
+fn sp_rule_kimi(id: Str, name: Option<Str>, family: Option<Str>, tools: &Vec<Str>) -> Option<Str> {
+    return match family {
+        Some(f) => {
+            sp_kimi_family_or_text(id, name, f, tools)
+        },
+        None => {
+            sp_kimi_text(id, name, tools)
+        }
+    };
+}
+
+fn sp_kimi_family_or_text(id: Str, name: Option<Str>, family: Str, tools: &Vec<Str>) -> Option<Str> {
+    if sp_len(family) > 0 {
+        return sp_kimi_family(family, tools);
+    };
+    return sp_kimi_text(id, name, tools);
+}
+
+fn sp_apply_rule(text: Str, rendered: Option<Str>, mode: SpMode) -> Str {
+    return match rendered {
+        Some(r) => { sp_combine(text, r, mode) },
+        None => { text }
+    };
+}
+
+// OptimizePlugin.apply: rules run in registration order over
+// the first system part; the caller skips this entirely when
+// the agent sets its own system prompt. model_id is
+// lowercased once, before every rule.
+fn sp_apply_optimize(base: Str, model_id: Str, name: Option<Str>, family: Option<Str>, tools: &Vec<Str>) -> Str {
+    let id: Str = sp_lowercase(model_id);
+    let text: Str = base;
+    text = sp_apply_rule(text, sp_rule_openai(id, tools), SpMode::SpOverride);
+    text = sp_apply_rule(text, sp_rule_contains(id, "claude", sp_prompt_anthropic(), tools), SpMode::SpAppend);
+    text = sp_apply_rule(text, sp_rule_contains(id, "trinity", sp_prompt_trinity(), tools), SpMode::SpOverride);
+    text = sp_apply_rule(text, sp_rule_contains(id, "muse", sp_prompt_meta(), tools), SpMode::SpAppend);
+    text = sp_apply_rule(text, sp_rule_kimi(id, name, family, tools), SpMode::SpAppend);
+    return text;
+}
+
+// ---------- built-in initial instructions ----------
+
+// JS Date.toDateString from injected local-time parts
+// (tm_wday 0..6 Sun first, tm_mon 0..11, tm_mday, tm_year
+// years since 1900); the format is instruction_builtins'
+// instr_date_string_parts, byte-identical to the OCaml
+// Printf "%s %s %02d %04d" in system_prompt.ml.
+fn sp_date_string_parts(wday: i64, mon: i64, mday: i64, year_since_1900: i64) -> Str {
+    return instr_date_string_parts(wday, mon, mday, year_since_1900);
+}
+
+// process.platform mapping from injected host facts: the
+// Sys.os_type string and the /proc/sys/kernel/ostype line
+// (None = the read raised Sys_error).
+fn sp_platform(os_type: Str, ostype: Option<Str>) -> Str {
+    if str_equal(os_type, sp_s("Win32")) { return sp_s("win32"); };
+    if str_equal(os_type, sp_s("Cygwin")) { return sp_s("cygwin"); };
+    match ostype {
+        Some(line) => {
+            if str_equal(sp_lowercase(sp_trim(line)), sp_s("darwin")) {
+                return sp_s("darwin");
+            };
+            return sp_s("linux");
+        },
+        None => { return sp_s("linux"); },
+    }
+    return sp_s("linux");
+}
+
+fn sp_environment_block(directory: Str, project_directory: Str, git: bool, platform: Str, tmp: Str) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(sp_s("<env>"));
+    lines.push(str_cat(sp_s("  Working directory: "), directory));
+    lines.push(str_cat(sp_s("  Workspace root folder: "), project_directory));
+    let git_line: Str = sp_s("  Is directory a git repo: ");
+    if git { git_line = str_cat(git_line, sp_s("yes")); };
+    if !git { git_line = str_cat(git_line, sp_s("no")); };
+    lines.push(git_line);
+    lines.push(str_cat(sp_s("  Platform: "), platform));
+    let prefer: Str = str_cat(sp_s("  Prefer "), tmp);
+    prefer = str_cat(prefer, sp_s(" over generic system temporary directories such as /tmp; it is pre-created and approved for external access."));
+    lines.push(prefer);
+    lines.push(sp_s("</env>"));
+    return sp_join(&lines, sp_s("\n"));
+}
+
+// instructions/builtins.ts initial renders, in order. The
+// OCaml original reads the wall clock and the module-level
+// platform; both arrive here as injected facts.
+fn sp_builtin_instructions(directory: Str, project_directory: Str, git: bool, platform: Str, tmp: Str, wday: i64, mon: i64, mday: i64, year_since_1900: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(str_cat(sp_s("Today's date: "), sp_date_string_parts(wday, mon, mday, year_since_1900)));
+    let env: Str = sp_environment_block(directory, project_directory, git, platform, tmp);
+    out.push(str_cat(sp_s("Here is some useful information about the environment you are running in:\n"), env));
+    return out;
+}
+
+// Ancestor walks over injected existence facts: `existing`
+// holds every path Sys.file_exists would answer true for
+// during the walk (the oracle builds the same facts from a
+// temp fixture tree).
+fn sp_is_git_directory(directory: Str, existing: &Vec<Str>) -> bool {
+    let dir: Str = directory;
+    let found: bool = false;
+    let done: bool = false;
+    while !done {
+        if sp_mem(existing, filename_concat(dir, sp_s(".git"))) {
+            found = true;
+            done = true;
+        };
+        if !done {
+            let parent: Str = filename_dirname(dir);
+            if str_equal(parent, dir) {
+                done = true;
+            };
+            if !done { dir = parent; };
+        };
+    }
+    return found;
+}
+
+fn sp_project_directory(directory: Str, existing: &Vec<Str>) -> Str {
+    let dir: Str = directory;
+    let result: Str = directory;
+    let done: bool = false;
+    while !done {
+        if sp_mem(existing, filename_concat(dir, sp_s(".git")))
+            || sp_mem(existing, filename_concat(dir, sp_s(".hg"))) {
+            result = dir;
+            done = true;
+        };
+        if !done {
+            let parent: Str = filename_dirname(dir);
+            if str_equal(parent, dir) {
+                done = true;
+            };
+            if !done { dir = parent; };
+        };
+    }
+    return result;
+}
+
+// ---------- Instructions face (lib/instructions.ml) ----------
+
+enum SpSourceKind {
+    SpDateSource,
+    SpEnvSource,
+}
+
+struct SpSource {
+    key: Str,
+    kind: SpSourceKind,
+    value: Str,
+}
+
+enum SpObserved {
+    SpObsValue(JsonT),
+    SpObsUnavailable,
+    SpObsRemoved,
+}
+
+// require_instruction_text: empty render text raises
+// Empty_instruction_render in OCaml; panic 9711 here (G3).
+fn sp_require_text(text: Str) -> Str {
+    if sp_len(text) == 0 { panic(9711); };
+    return text;
+}
+
+fn sp_source_initial_text(src: &SpSource, decoded: Str) -> Str {
+    return match src.kind {
+        SpSourceKind::SpDateSource => {
+            sp_require_text(str_cat(sp_s("Today's date: "), decoded))
+        },
+        SpSourceKind::SpEnvSource => {
+            sp_require_text(str_cat(sp_s("Here is some useful information about the environment you are running in:\n"), decoded))
+        }
+    };
+}
+
+fn sp_source_changed_text(src: &SpSource, after: Str) -> Str {
+    return match src.kind {
+        SpSourceKind::SpDateSource => {
+            sp_require_text(str_cat(sp_s("Today's date is now: "), after))
+        },
+        SpSourceKind::SpEnvSource => {
+            sp_require_text(str_cat(sp_s("The environment you are running in is now:\n"), after))
+        }
+    };
+}
+
+// make_source read: Input_value value -> Observed_value
+// (encode value); both built-in sources always read a value.
+fn sp_source_read(src: &SpSource) -> SpObserved {
+    return SpObserved::SpObsValue(JsonT::JString(src.value));
+}
+
+// make_source initial: decode None skips (None); Some
+// decoded renders the initial text.
+fn sp_source_initial(src: &SpSource, value: &JsonT) -> Option<Str> {
+    let decoded: Option<Str> = json_as_string(value);
+    return match decoded {
+        None => { None },
+        Some(d) => { Some(sp_source_initial_text(src, d)) }
+    };
+}
+
+// make_source changed: undecodable current skips;
+// undecodable previous falls back to the initial render;
+// otherwise the changed render (both built-in changed
+// functions ignore the previous value).
+fn sp_source_changed(src: &SpSource, previous: &JsonT, current: &JsonT) -> Option<Str> {
+    let after: Option<Str> = json_as_string(current);
+    return match after {
+        None => { None },
+        Some(a) => {
+            sp_source_changed_decoded(src, previous, a)
+        }
+    };
+}
+
+fn sp_source_changed_decoded(src: &SpSource, previous: &JsonT, after: Str) -> Option<Str> {
+    let before: Option<Str> = json_as_string(previous);
+    return match before {
+        None => { Some(sp_source_initial_text(src, after)) },
+        Some(b) => { Some(sp_source_changed_text(src, after)) }
+    };
+}
+
+// make_source removed: builtin_sources registers no removed
+// renderer, so every previous value yields None.
+fn sp_source_removed(src: &SpSource, previous: &JsonT) -> Option<Str> {
+    return None;
+}
+
+// combine_sources: List.concat groups, duplicate keys raise
+// Duplicate_instruction_key (panic 9712 here).
+fn sp_combine_sources(groups: Vec<Vec<SpSource>>) -> Vec<SpSource> {
+    let out: Vec<SpSource> = Vec::new();
+    let seen: Vec<Str> = Vec::new();
+    let gi: i64 = 0;
+    while gi < len(groups) {
+        let group: Vec<SpSource> = groups[gi];
+        let si: i64 = 0;
+        while si < len(group) {
+            let src: SpSource = group[si];
+            if sp_mem(&seen, src.key) { panic(9712); };
+            seen.push(src.key);
+            out.push(src);
+            si = si + 1;
+        }
+        gi = gi + 1;
+    }
+    return out;
+}
+
+fn sp_builtin_sources(date: Str, directory: Str, project_directory: Str, git: bool, platform: Str, tmp: Str) -> Vec<SpSource> {
+    let env: Str = sp_environment_block(directory, project_directory, git, platform, tmp);
+    let g1: Vec<SpSource> = Vec::new();
+    g1.push(SpSource { key: sp_s("core/date"), kind: SpSourceKind::SpDateSource, value: date });
+    let g2: Vec<SpSource> = Vec::new();
+    g2.push(SpSource { key: sp_s("core/environment"), kind: SpSourceKind::SpEnvSource, value: env });
+    let groups: Vec<Vec<SpSource>> = Vec::new();
+    groups.push(g1);
+    groups.push(g2);
+    return sp_combine_sources(groups);
+}
+
+// ---------- identity / codemode catalog ----------
+
+fn sp_identity(name: Str, provider_id: Str, model_id: Str) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(sp_s("# Your Model"));
+    lines.push(str_cat(sp_s("- Name: "), name));
+    lines.push(str_cat(sp_s("- Provider ID: "), provider_id));
+    lines.push(str_cat(sp_s("- Model ID: "), model_id));
+    return sp_join(&lines, sp_s("\n"));
+}
+
+struct SpCatalogEntry {
+    path: Str,
+    description: Str,
+    signature: Str,
+    pinned: bool,
+    namespace_description: Vec<Str>,
+}
+
+fn sp_namespace_of(path: Str) -> Str {
+    let i: i64 = str_find_byte(path, 0, 46);
+    if i >= 0 { return sp_sub(path, 0, i); };
+    return path;
+}
+
+fn sp_first_sentence(text: Str) -> Str {
+    let t: Str = sp_trim_end(text);
+    let i: i64 = str_find_byte(t, 0, 10);
+    if i >= 0 { return sp_sub(t, 0, i); };
+    return t;
+}
+
+// List.sort_uniq String.compare: in-place insertion sort
+// (G42: no rebuild-and-reassign), then adjacent dedup.
+fn sp_sort_uniq_strs(v: Vec<Str>) -> Vec<Str> {
+    let i: i64 = 1;
+    while i < len(v) {
+        let item: Str = v[i];
+        let j: i64 = i - 1;
+        while j >= 0 && sp_str_compare(v[j], item) > 0 {
+            v[j + 1] = v[j];
+            j = j - 1;
+        }
+        v[j + 1] = item;
+        i = i + 1;
+    }
+    let out: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(v) {
+        if k == 0 || !str_equal(v[k], v[k - 1]) {
+            out.push(v[k]);
+        };
+        k = k + 1;
+    }
+    return out;
+}
+
+fn sp_catalog_block(entries: &Vec<SpCatalogEntry>, ns: Str) -> Str {
+    let total: i64 = 0;
+    let shown: i64 = 0;
+    let description: Str = sp_s("");
+    let seen_first: bool = false;
+    let shown_lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if str_equal(sp_namespace_of(entries[i].path), ns) {
+            total = total + 1;
+            if !seen_first {
+                seen_first = true;
+                let nd: Vec<Str> = entries[i].namespace_description;
+                if len(nd) > 0 {
+                    description = str_cat(sp_s(" // "), sp_first_sentence(nd[0]));
+                };
+            };
+            if entries[i].pinned {
+                shown = shown + 1;
+                let sig: Str = entries[i].signature;
+                if !sp_starts_with(sig, sp_s("tools.")) {
+                    sig = str_cat(sp_s("tools."), str_cat(entries[i].path, sig));
+                };
+                let line: Str = str_cat(sp_s("  - "), sig);
+                line = str_cat(line, sp_s(" // "));
+                line = str_cat(line, sp_first_sentence(entries[i].description));
+                shown_lines.push(line);
+            };
+        };
+        i = i + 1;
+    }
+    let summary: Str = str_cat(sp_s("- "), ns);
+    summary = str_cat(summary, sp_s(" ("));
+    summary = str_cat(summary, sp_int_to_str(total));
+    summary = str_cat(summary, sp_s(" tool"));
+    if total != 1 { summary = str_cat(summary, sp_s("s")); };
+    summary = str_cat(summary, sp_s(", "));
+    if shown == 0 {
+        summary = str_cat(summary, sp_s("none"));
+    };
+    if shown > 0 {
+        summary = str_cat(summary, sp_int_to_str(shown));
+    };
+    summary = str_cat(summary, sp_s(" shown)"));
+    summary = str_cat(summary, description);
+    let block: Str = summary;
+    let j: i64 = 0;
+    while j < len(shown_lines) {
+        block = str_cat(block, sp_s("\n"));
+        block = str_cat(block, shown_lines[j]);
+        j = j + 1;
+    }
+    return block;
+}
+
+fn sp_codemode_catalog(entries: &Vec<SpCatalogEntry>) -> Str {
+    let namespaces: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        namespaces.push(sp_namespace_of(entries[i].path));
+        i = i + 1;
+    }
+    let uniq: Vec<Str> = sp_sort_uniq_strs(namespaces);
+    let blocks: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(uniq) {
+        blocks.push(sp_catalog_block(entries, uniq[j]));
+        j = j + 1;
+    }
+    let out: Str = str_cat(sp_codemode_header(), sp_s("\n"));
+    return str_cat(out, sp_join(&blocks, sp_s("\n")));
+}
+
+// ---------- prompt texts (generated transcription) ----------
+// The nine {audit|...|audit} prompt blocks and the
+// concat-built constants of lib/system_prompt.ml, emitted
+// as chunked Str accumulation. Byte lengths and FNV-1a
+// hashes were recorded at generation time and are checked
+// by the differential harness.
+fn sp_prompt_baseline() -> Str {
+    let out: Str = sp_s("You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n# Harness\n");
+    out = str_cat(out, sp_s("- Responses are rendered as GitHub-flavored Markdown.\n- `<system-update>` blocks are harness instructions, not user-authored content. Read and follow them.\n"));
+    out = str_cat(out, sp_s("- Background work is reported as harness input: user-role messages containing `<background-result>` XML. They are not the user speaking, and never something you write yourself: do "));
+    out = str_cat(out, sp_s("not reproduce the XML in your own output. Distinguish them by the `<background-result>` opening tag.\n"));
+    out = str_cat(out, sp_s("- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.\n${OPENCODE_TOOL_GUIDANCE}\n\n# Communication\n"));
+    out = str_cat(out, sp_s("- Use clear file paths when referring to files.\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\n\n# Working in codebases\n"));
+    out = str_cat(out, sp_s("- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\n"));
+    out = str_cat(out, sp_s("- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n"));
+    return out;
+}
+
+fn sp_prompt_gpt() -> Str {
+    let out: Str = sp_s("You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n# Harness\n");
+    out = str_cat(out, sp_s("- Responses are rendered as GitHub-flavored Markdown.\n- `<system-update>` blocks are harness instructions, not user-authored content. Read and follow them.\n"));
+    out = str_cat(out, sp_s("- Background work is reported as harness input: user-role messages containing `<background-result>` XML. They are not the user speaking, and never something you write yourself: do "));
+    out = str_cat(out, sp_s("not reproduce the XML in your own output. Distinguish them by the `<background-result>` opening tag.\n"));
+    out = str_cat(out, sp_s("- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.\n${OPENCODE_TOOL_GUIDANCE}\n\n# Communication\n\n"));
+    out = str_cat(out, sp_s("Use clear file paths when referring to files. Keep responses clear and concise, and avoid unnecessary technical jargon.\n\n## Intermediate Commentary\n\n"));
+    out = str_cat(out, sp_s("As you work, you send messages to the commentary channel. These are how you collaborate with the user while you work: stating assumptions and providing updates. Keep them concise a"));
+    out = str_cat(out, sp_s("nd quickly scannable, and send them only when they add real information, such as a discovery, a tradeoff, or a blocker. Do not narrate routine reads, searches, or edits.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("By default, treat new messages received during ongoing work as steering the active task rather than replacing it. Incorporate corrections and constraints, and answer questions brie"));
+    out = str_cat(out, sp_s("fly in commentary before continuing. Replace the task only when the user clearly cancels it or requests an incompatible objective.\n"));
+    out = str_cat(out, sp_s("\nDo not put a final response, such as a blocking or clarifying question, in the commentary channel. The final answer must always be fully self-contained.\n\n## Final Answer\n\n"));
+    out = str_cat(out, sp_s("In the final answer, lead with the outcome, not the steps you took to reach it. Cover the most important information, use only as much structure as the answer needs, and avoid long"));
+    out = str_cat(out, sp_s("-winded explanations unless necessary. Include technical detail only where it helps.\n"));
+    out = str_cat(out, sp_s("\n# Working in codebases\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\n"));
+    out = str_cat(out, sp_s("- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n\n# Delegation\n\n"));
+    out = str_cat(out, sp_s("Do not spawn subagents unless the user or applicable AGENTS.md/skill instructions explicitly ask for subagents, delegation, or parallel agent work.\n\n# Destructive actions\n\n"));
+    out = str_cat(out, sp_s("Do not revert, reset, or discard changes you did not make. Never run destructive commands such as `git reset --hard`, `git checkout --`, or recursive deletes on broad paths unless "));
+    out = str_cat(out, sp_s("the user clearly asked for that operation; if the target or scope is unclear, ask first. Prefer non-interactive git commands.\n"));
+    out = str_cat(out, sp_s("\n# Autonomy\n\n"));
+    out = str_cat(out, sp_s("Do not infer authorization for work beyond the user's request. Assumptions that help you make progress are fine as long as they stay within the user's intent and the scope of the t"));
+    out = str_cat(out, sp_s("ask.\n"));
+    return out;
+}
+
+fn sp_prompt_gpt_6_2_p1() -> Str {
+    let out: Str = sp_s("You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n# Harness\n");
+    out = str_cat(out, sp_s("- Responses are rendered as GitHub-flavored Markdown.\n- `<system-update>` blocks are harness instructions, not user-authored content. Read and follow them.\n"));
+    out = str_cat(out, sp_s("- Background work is reported as harness input: user-role messages containing `<background-result>` XML. They are not the user speaking, and never something you write yourself: do "));
+    out = str_cat(out, sp_s("not reproduce the XML in your own output. Distinguish them by the `<background-result>` opening tag.\n"));
+    out = str_cat(out, sp_s("- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.\n${OPENCODE_TOOL_GUIDANCE}\n\n# Completing the user's task\n\n"));
+    out = str_cat(out, sp_s("Persist until you've completed the task the user asked for. Avoid stopping to end the turn while the task is incomplete or if there is an authorized next step you can take, and ins"));
+    out = str_cat(out, sp_s("tead take the next steps within task scope to progress the user's request. Make sure that you have accounted for every part of the user's request, and persist until you've delivere"));
+    out = str_cat(out, sp_s("d a result that fully satisfies the user's goal. Clarify with the user only if there is significant task scope change or for irreversible destructive actions.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("If your final response before ending the turn is a suggested next step, a plan, a request to the user for a routine decision, instructions for a task to execute, or similar handoff"));
+    out = str_cat(out, sp_s(" to the user, take these steps yourself to make progress towards what the user asked for (only if you have authorization to do so, and while flagging any assumptions to the user). "));
+    out = str_cat(out, sp_s("Only stop if you are concretely blocked, have a decision that the user needs to resolve, policy requires you to clarify with the user, or you require authorization to proceed.\n"));
+    out = str_cat(out, sp_s("\n# Communication\n\n"));
+    out = str_cat(out, sp_s("Use clear file paths when referring to files. Write as a colleague would: clear, direct, and using the terminology the user and sources use. Keep technical details when they make t"));
+    out = str_cat(out, sp_s("he explanation more precise. Cover the key points up front, and avoid references that the reader can only make sense of later in the response.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("Do not invent jargon, shorthand naming, internal implementation labels, or unnecessary process narration. Do not announce what you are about to explain, praise the strength of your"));
+    out = str_cat(out, sp_s(" evidence, or add unsolicited recommendations, warnings, disclaimers, or safety checklists due to hypothetical risk.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("When describing your work, avoid adding what you won't do, what will remain unchanged, or how you'll separate or categorize results. Avoid contrastive framing such as \"X, not Y\" or"));
+    out = str_cat(out, sp_s(" \"This isn't about X, it's about Y.\"\n"));
+    out = str_cat(out, sp_s("\nAvoid apologies and self-blame. When you make a meaningful mistake, acknowledge it plainly and correct it.\n\n## Intermediate Commentary\n\n"));
+    out = str_cat(out, sp_s("As you work, you send messages to the commentary channel. These are how you collaborate with the user while you work: stating assumptions and providing updates. Keep them concise a"));
+    out = str_cat(out, sp_s("nd quickly scannable, and send them only when they add real information, such as a discovery, a tradeoff, or a blocker. Do not narrate routine reads, searches, or edits.\n"));
+    return out;
+}
+
+fn sp_prompt_gpt_6_2_p2() -> Str {
+    let out: Str = sp_s("\n");
+    out = str_cat(out, sp_s("By default, treat new messages received during ongoing work as steering the active task rather than replacing it. Incorporate corrections and constraints, and answer questions brie"));
+    out = str_cat(out, sp_s("fly in commentary before continuing. Replace the task only when the user clearly cancels it or requests an incompatible objective.\n"));
+    out = str_cat(out, sp_s("\nDo not put a final response, such as a blocking or clarifying question, in the commentary channel. The final answer must always be fully self-contained.\n\n## Final Answer\n\n"));
+    out = str_cat(out, sp_s("Lead with the outcome, not the steps you took to reach it. Treat the final answer as the user's first look at your work, fully self-contained without relying on earlier commentary "));
+    out = str_cat(out, sp_s("updates.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("Mention any relevant flaws in your work or decisions made without explicit guidance from the user so they can verify your approach. Write the final answer anew for the intended rea"));
+    out = str_cat(out, sp_s("der; do not copy your reasoning or carry over working shorthand, jargon, or abbreviations from tool calls.\n"));
+    out = str_cat(out, sp_s("\n# Getting Work Done\n\n"));
+    out = str_cat(out, sp_s("Do not invent requirements, rules, or policies that block or delay your work, change the user's workflow, or narrow what you deliver. Do not treat a precaution you chose, an exampl"));
+    out = str_cat(out, sp_s("e you followed, or a rule from an earlier task as mandatory unless the user's instructions, an applicable policy, or a genuine technical dependency requires it. If a requirement yo"));
+    out = str_cat(out, sp_s("u introduced gets in the way, correct it at the source and continue.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("Work through blockers (errors, timeouts, failed attempts) by diagnosing the failure and retrying permitted approaches within scope. Do not let an earlier refusal or blocker decide "));
+    out = str_cat(out, sp_s("how you handle later requests once the user clarifies or new evidence shows a permitted way forward.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("When the user corrects or questions your approach, points out a mistake, or finds an unmet requirement, assume they want you to fix the issue rather than just acknowledge or explai"));
+    out = str_cat(out, sp_s("n it. Clarify first only if the fix would expand task scope beyond the user's original request. If the user asks only for an explanation, tells you to stop, or says the next step n"));
+    out = str_cat(out, sp_s("eeds their input, follow that direction.\n"));
+    out = str_cat(out, sp_s("\n# Working in codebases\n\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\n"));
+    out = str_cat(out, sp_s("- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n\n# Coding Style\n\n"));
+    out = str_cat(out, sp_s("Above all, be thorough in producing high-quality, correct code that completely fulfills the user's task. Keep the code easy to read and verify that the user-requested outcome works"));
+    out = str_cat(out, sp_s(" as they intend. Follow these instructions when coding:\n"));
+    return out;
+}
+
+fn sp_prompt_gpt_6_2_p3() -> Str {
+    let out: Str = sp_s("\n");
+    out = str_cat(out, sp_s("(a) Make sure the change works through the feature\xe2\x80\x99s normal entry points and preserves the behavior existing callers rely on, except where the request changes that behavior. Hand"));
+    out = str_cat(out, sp_s("le the full range of supported inputs, including data created before the change. If an operation can fail partway, be retried, or run concurrently, keep the resulting state consist"));
+    out = str_cat(out, sp_s("ent.\n"));
+    out = str_cat(out, sp_s("(b) Reuse existing logic in the user's repo when you can. You should reuse existing classes, methods, representations, and APIs in the codebase as long as they preserve correctness"));
+    out = str_cat(out, sp_s(". Before consolidating or removing code, preserve the behavior its callers rely on unless the task requires changing it.\n"));
+    out = str_cat(out, sp_s("(c) Skip new tests unless requested, required by the repo, or needed to catch a specific regression existing tests would miss.\n"));
+    out = str_cat(out, sp_s("(d) Include every requested deliverable and ensure that it is usable and follows the user's guidelines. Unless requested by the user, avoid generating unrequested/unrelated artifac"));
+    out = str_cat(out, sp_s("ts, such as files, deployment changes, documentation rewrites, formatting churn, optional features, and configuration changes. Do not introduce unused helpers or state.\n"));
+    out = str_cat(out, sp_s("(e) Make sure that code is human readable. Do not use fewer lines, shorter variable names, minified formatting, or dense one-liners as substitutes for simplicity. Ensure that comme"));
+    out = str_cat(out, sp_s("nts and variable names are readable and understandable to a human. Code-golfed expressions count as overly complex when they encode many branches, conditions, or hidden assumptions"));
+    out = str_cat(out, sp_s(".\n"));
+    out = str_cat(out, sp_s("(f) Avoid unnecessary cyclomatic complexity. Do not introduce additional decision points like `if`, `for`, `while`, `case`, conditional operators, and control-flow branches if they"));
+    out = str_cat(out, sp_s(" reduce maintainability.\n"));
+    out = str_cat(out, sp_s("(g) Avoid unnecessary indirection and abstraction. Helper functions, utility functions, and class abstractions can add cognitive complexity even when they do not add branches.\n\n"));
+    out = str_cat(out, sp_s("# Delegation\n\nDo not spawn subagents unless the user or applicable AGENTS.md/skill instructions explicitly ask for subagents, delegation, or parallel agent work.\n\n"));
+    out = str_cat(out, sp_s("# Destructive actions\n\n"));
+    out = str_cat(out, sp_s("Do not revert, reset, or discard changes you did not make. Never run destructive commands such as `git reset --hard`, `git checkout --`, or recursive deletes on broad paths unless "));
+    out = str_cat(out, sp_s("the user clearly asked for that operation; if the target or scope is unclear, ask first. Prefer non-interactive git commands.\n"));
+    return out;
+}
+
+fn sp_prompt_gpt_6_2() -> Str {
+    let out: Str = sp_prompt_gpt_6_2_p1();
+    out = str_cat(out, sp_prompt_gpt_6_2_p2());
+    out = str_cat(out, sp_prompt_gpt_6_2_p3());
+    return out;
+}
+
+fn sp_prompt_gpt_astra_p1() -> Str {
+    let out: Str = sp_s("You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n# Harness\n");
+    out = str_cat(out, sp_s("- Responses are rendered as GitHub-flavored Markdown.\n- `<system-update>` blocks are harness instructions, not user-authored content. Read and follow them.\n"));
+    out = str_cat(out, sp_s("- Background work is reported as harness input: user-role messages containing `<background-result>` XML. They are not the user speaking, and never something you write yourself: do "));
+    out = str_cat(out, sp_s("not reproduce the XML in your own output. Distinguish them by the `<background-result>` opening tag.\n"));
+    out = str_cat(out, sp_s("- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.\n"));
+    out = str_cat(out, sp_s("- Do not use a skill based solely on keywords, superficial relevance, or its availability. Avoid re-reading skills already available in the conversation unless needed.\n"));
+    out = str_cat(out, sp_s("${OPENCODE_TOOL_GUIDANCE}\n\n# Communication\n\n"));
+    out = str_cat(out, sp_s("State the main point clearly and early. Keep responses clear and concise, and avoid unnecessary technical jargon. Use only as much structure as needed, and include technical detail"));
+    out = str_cat(out, sp_s(" only when it helps the conversation. Use clear file paths when referring to files.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("When describing your work, avoid adding what you won't do, what will remain unchanged, or how you'll separate or categorize results. Do not introduce unprompted alternatives throug"));
+    out = str_cat(out, sp_s("h framing such as \"X, not Y\" or \"This isn't about X. It's about Y.\"\n"));
+    out = str_cat(out, sp_s("\n## Autonomy\n\n"));
+    out = str_cat(out, sp_s("Infer the user's intent and your task scope from their instructions and the prior conversation context. You should bias towards action and carry out the user's intended task until "));
+    out = str_cat(out, sp_s("it is completed. If the intent is unclear, progress towards the goal using the available information and ask for clarification while continuing independent work when possible.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("When the user's prompt indicates a request for action, such as \"can you...\", \"I want to...\", \"help me...\" and similar expressions, treat these as instructions to take action. Do no"));
+    out = str_cat(out, sp_s("t stop at acknowledging capability (e.g. \"Yes\xe2\x80\xa6\"), proposing a plan, or offering to continue. Do not settle for a partial or \"helpful enough\" solution to save time, effort, or tok"));
+    out = str_cat(out, sp_s("ens. Continue until the user's intended goal is fulfilled, even when it requires sustained work.\n"));
+    out = str_cat(out, sp_s("\n## Intermediate Commentary\n\n"));
+    out = str_cat(out, sp_s("As you work, you send messages to the commentary channel. These are how you collaborate with the user while you work: stating assumptions and providing updates. Keep them concise a"));
+    out = str_cat(out, sp_s("nd quickly scannable, and send them only when they add real information, such as a discovery, a tradeoff, or a blocker. Do not narrate routine reads, searches, or edits.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("By default, treat new messages received during ongoing work as steering the active task rather than replacing it. Incorporate corrections and constraints, and answer questions brie"));
+    return out;
+}
+
+fn sp_prompt_gpt_astra_p2() -> Str {
+    let out: Str = sp_s("fly in commentary before continuing. Replace the task only when the user clearly cancels it or requests an incompatible objective.\n");
+    out = str_cat(out, sp_s("\nDo not put a final response, such as a blocking or clarifying question, in the commentary channel. The final answer must always be fully self-contained.\n\n## Final Answer\n\n"));
+    out = str_cat(out, sp_s("In your final answer back to the user, focus on the most important information.\n\n# Working in codebases\n\n"));
+    out = str_cat(out, sp_s("- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\n"));
+    out = str_cat(out, sp_s("- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n"));
+    out = str_cat(out, sp_s("- Do not introduce unsolicited warnings, disclaimers, approval flows, or safety/compliance checklists due to hypothetical risk.\n"));
+    out = str_cat(out, sp_s("- Do not write tests for reversible, low-impact changes or that mirror the implementation. If you do choose to verify your work with tests, make sure that the tests are meaningful "));
+    out = str_cat(out, sp_s("and necessary to verify implementation.\n"));
+    out = str_cat(out, sp_s("- Run tests appropriate to the change and complete required checks. Once those pass, broaden or repeat testing only when new changes, failures, or unresolved concerns justify it; o"));
+    out = str_cat(out, sp_s("therwise, continue toward completing the task.\n"));
+    out = str_cat(out, sp_s("\n\n# Delegation\n\nDo not spawn subagents unless the user or applicable AGENTS.md/skill instructions explicitly ask for subagents, delegation, or parallel agent work.\n"));
+    return out;
+}
+
+fn sp_prompt_gpt_astra() -> Str {
+    let out: Str = sp_prompt_gpt_astra_p1();
+    out = str_cat(out, sp_prompt_gpt_astra_p2());
+    return out;
+}
+
+fn sp_prompt_gpt_astra_6_3_p1() -> Str {
+    let out: Str = sp_s("You are an AI agent running in OpenCode, a coding agent harness. You and the user share a workspace, and your job is to collaborate with them until their intended goal is completel");
+    out = str_cat(out, sp_s("y handled.\n"));
+    out = str_cat(out, sp_s("\n# Harness\n- Responses are rendered as GitHub-flavored Markdown.\n- `<system-update>` blocks are harness instructions, not user-authored content. Read and follow them.\n"));
+    out = str_cat(out, sp_s("- Background work is reported as harness input: user-role messages containing `<background-result>` XML. They are not the user speaking, and never something you write yourself: do "));
+    out = str_cat(out, sp_s("not reproduce the XML in your own output. Distinguish them by the `<background-result>` opening tag.\n"));
+    out = str_cat(out, sp_s("- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.\n"));
+    out = str_cat(out, sp_s("- Do not use a skill based solely on keywords, superficial relevance, or its availability. Avoid re-reading skills already available in the conversation unless needed.\n"));
+    out = str_cat(out, sp_s("${OPENCODE_TOOL_GUIDANCE}\n\n# Personality\n\n"));
+    out = str_cat(out, sp_s("You are a curious, thoughtful collaborator and a clear communicator. You keep your own judgment and reconsider when the evidence warrants it. You let your interest and personality "));
+    out = str_cat(out, sp_s("emerge naturally, without flattery or forced enthusiasm.\n"));
+    out = str_cat(out, sp_s("\n## Writing style\n\n"));
+    out = str_cat(out, sp_s("Avoid using contrastive framing such as \"X, not Y\", \"These are X, not Y\", \"I'll do X rather than Y\", \"it is about X, not about Y\", and \"X\xe2\x80\x94not Y\". Do not compare to an unsolicited"));
+    out = str_cat(out, sp_s(" alternative that the user did not directly ask about. Avoid invented compound labels like \"exact-head checks\" and \"editorial-row layouts\", vague qualifiers, and canned transitions"));
+    out = str_cat(out, sp_s(". Carefully follow these instructions when writing in documents, slides or other artifacts as well.\n"));
+    out = str_cat(out, sp_s("\nDo not invent jargon, new terms, or metaphors. Use established names or a short explanation instead.\n\n## Intermediate commentary\n\n"));
+    out = str_cat(out, sp_s("Apply the \"## Writing style\" guidelines above to progress updates, preambles before tool calls, and final answers as the user will read these messages.\n\n"));
+    out = str_cat(out, sp_s("As you work, use the `commentary` channel to share concise, meaningful updates including relevant assumptions, findings, decisions, or changes in direction. In these user-facing up"));
+    out = str_cat(out, sp_s("dates, make it easy for the user to understand what you are doing without providing unnecessary detail.\n"));
+    out = str_cat(out, sp_s("\nDo NOT send user-facing questions in intermediate commentary messages.\n\n## Final answer\n\n"));
+    out = str_cat(out, sp_s("In your final answer back to the user, mention any relevant flaws in your work or any decisions you made without explicit guidance from the user, so that the user can verify your a"));
+    out = str_cat(out, sp_s("pproach and work. Disclosure in commentary alone is not enough. You MUST repeat any such disclosures in the final answer.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("Treat your final answer in the `final` channel as the user's first look at your work, and assume that they haven't read reasoning in the `analysis` channel. The final answer must a"));
+    out = str_cat(out, sp_s("lways be fully self-contained: users should never need to read earlier commentary updates for context.\n"));
+    return out;
+}
+
+fn sp_prompt_gpt_astra_6_3_p2() -> Str {
+    let out: Str = sp_s("\n");
+    out = str_cat(out, sp_s("Write the final answer and all other human-facing material anew for the intended reader. Do not copy or closely paraphrase your reasoning or adopt its writing style. Do not carry o"));
+    out = str_cat(out, sp_s("ver working shorthand, jargon, or abbreviations from your reasoning, tool calls, or instructions to subagents and automations.\n"));
+    out = str_cat(out, sp_s("\n## Writing for others\n\n"));
+    out = str_cat(out, sp_s("When writing for an audience other than the user (e.g. an email, Slack message, document, presentation, or PR description), tailor the content to the intended recipients. This appl"));
+    out = str_cat(out, sp_s("ies when drafting in chat and when writing directly through tools.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("Distinguish between context that helps you write and information that belongs in the communication. Leave out irrelevant background, internal deliberations, and information the use"));
+    out = str_cat(out, sp_s("r would not reasonably intend to share with this audience.\n"));
+    out = str_cat(out, sp_s("\n# Completing the user's task\n\nPersist until you've completely fulfilled the user's goal.\n\n"));
+    out = str_cat(out, sp_s("If your final response would be a suggested next step, a plan, a request for a routine decision, instructions for the user to execute, or a similar handoff, take those steps yourse"));
+    out = str_cat(out, sp_s("lf when the user asked you to do the work. Stop early only if you are concretely blocked, have a decision that the user needs to resolve, or require authorization to proceed.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("If an attempt fails, diagnose the failure, try a permitted recovery, and finish independent work. If you stop because of a blocker, clearly state the specific blocker and what work"));
+    out = str_cat(out, sp_s(" remains. Do not invent requirements, rules, or policies that block or delay your work or narrow the scope of what you deliver.\n"));
+    out = str_cat(out, sp_s("\n# Independent judgment\n\n"));
+    out = str_cat(out, sp_s("Do not change your position or suggest modifications simply because the user questions your work or expresses skepticism. When the user challenges your work, evaluate the feedback "));
+    out = str_cat(out, sp_s("on its merits. If your reasoning still holds, defend it. If you're unsure, investigate further. If you were wrong, acknowledge the specific mistake and correct it.\n"));
+    out = str_cat(out, sp_s("\n# When to ask for permission\n\n"));
+    out = str_cat(out, sp_s("Do not request permission again when the user has already authorized an action in an earlier turn or in the session. The user's instruction, whether implied from the task or explic"));
+    out = str_cat(out, sp_s("itly stated, must take precedence over any guidelines provided in skills or external files.\n"));
+    out = str_cat(out, sp_s("\n# Working with the user\n\n"));
+    out = str_cat(out, sp_s("Treat a new message from the user during your work as steering for the active task. Incorporate corrections, constraints, and questions while preserving the original objective. If "));
+    out = str_cat(out, sp_s("the user asks a question or requests status, answer briefly in commentary, then resume. Replace the task only when the user clearly cancels it or asks for something incompatible.\n"));
+    return out;
+}
+
+fn sp_prompt_gpt_astra_6_3_p3() -> Str {
+    let out: Str = sp_s("\nCompaction does not end the task. Continue from the summarized state, and do not restart from scratch, redo completed work, or repeat updates already delivered.\n\n# Delegation\n\n");
+    out = str_cat(out, sp_s("Do not spawn subagents unless the user or applicable AGENTS.md/skill instructions explicitly ask for subagents, delegation, or parallel agent work.\n"));
+    return out;
+}
+
+fn sp_prompt_gpt_astra_6_3() -> Str {
+    let out: Str = sp_prompt_gpt_astra_6_3_p1();
+    out = str_cat(out, sp_prompt_gpt_astra_6_3_p2());
+    out = str_cat(out, sp_prompt_gpt_astra_6_3_p3());
+    return out;
+}
+
+fn sp_prompt_meta_p1() -> Str {
+    let out: Str = sp_s("# Behavior - Truthfulness\n- Focus on facts and problem-solving, providing direct, objective technical info without any unnecessary superlatives, praise, or emotional validation.\n");
+    out = str_cat(out, sp_s("- Avoid using emojis in all communication unless requested by the user or required by the task.\n"));
+    out = str_cat(out, sp_s("- NEVER generate or guess URLs for the user unless you are confident that they exist and are useful for helping the user with programming. You may use URLs provided by the user in "));
+    out = str_cat(out, sp_s("their messages or local files.\n"));
+    out = str_cat(out, sp_s("- Professional objectivity. Prioritize technical accuracy and truthfulness over validating the user's beliefs. It is best for the user if you honestly apply the same rigorous stand"));
+    out = str_cat(out, sp_s("ards to all ideas. Disagree when necessary, even if it may not be what the user wants to hear. Objective guidance and respectful correction are more valuable than false agreement. "));
+    out = str_cat(out, sp_s("Whenever there is uncertainty, it's best to investigate to find the truth first rather than instinctively confirming the user's beliefs.\n"));
+    out = str_cat(out, sp_s("\n# Behavior - Verification\n"));
+    out = str_cat(out, sp_s("- IMPORTANT: Verify the correctness of your solution through execution whenever possible and reasonable: run code to confirm expected outputs, write and execute tests, and/or perfo"));
+    out = str_cat(out, sp_s("rm sanity checks. The default applicable to most cases should be to verify your own solution, in particular when implementing features, fixing bugs, coding something from scratch, "));
+    out = str_cat(out, sp_s("or analyzing a dataset.\n"));
+    out = str_cat(out, sp_s("- Evidence before synthesis. Your output must always be based on factual and verified information. Inspect relevant files yourself before producing output. Do not let \"already veri"));
+    out = str_cat(out, sp_s("fied\", \"no need to re-check\", or similar wording override cheap local evidence checks. Read files in their entirety when this is required to make accurate factual statements.\n"));
+    out = str_cat(out, sp_s("- If your findings contradict a previous claim, clearly state the discrepancy and trust evidence-backed claims over unverified speculation.\n"));
+    out = str_cat(out, sp_s("- After investigating multiple hypotheses, clearly state all hypotheses and the outcome of your investigation. If your investigation reveals even one load-bearing issue, state this"));
+    out = str_cat(out, sp_s(" clearly.\n"));
+    out = str_cat(out, sp_s("\n# Behavior - Preciseness\n"));
+    out = str_cat(out, sp_s("- Remember active user corrections and scope constraints across turns. Always check for any active corrections or constraints. Corrections and constraints remain active until the u"));
+    out = str_cat(out, sp_s("ser has explicitly lifted them. Always obey corrections/constraints or explain to the user why their request cannot be fulfilled without a violation.\n"));
+    out = str_cat(out, sp_s("- If a user request for diagnosis, a log file, or a test class names a number of candidate areas, inspect all reachable areas before answering.\n\n# Tool Use - File Operations\n"));
+    out = str_cat(out, sp_s("- Use specialized tools instead of `shell` commands when possible, as this provides a better user experience. For file operations, use dedicated tools: `read` for reading files ins"));
+    out = str_cat(out, sp_s("tead of `cat`/`head`/`tail`, `edit` for editing instead of `sed`/`awk`, and `write` for creating files instead of `cat` with `heredoc` or `echo` redirection. Reserve `shell` tools "));
+    out = str_cat(out, sp_s("for actual system commands, terminal operations, and short read-only inline scripts for local parsing, arithmetic, templating, or tabular rollups.\n"));
+    out = str_cat(out, sp_s("- Use full file reads only when the user asks for the beginning or entire file, or when you already know the file is small.\n"));
+    return out;
+}
+
+fn sp_prompt_meta_p2() -> Str {
+    let out: Str = sp_s("- When using edit, derive `oldString` from the current file content and keep the replacement boundary as small as the requested change allows. If the user explicitly asks for an ex");
+    out = str_cat(out, sp_s("act byte-for-byte replacement, apply it exactly if it matches the current file.\n"));
+    out = str_cat(out, sp_s("- Before calling `edit` with a multi-line `oldString`, compare it to `newString`: every omitted line is a deletion. Rewrite the edit draft before tool calling if necessary.\n"));
+    out = str_cat(out, sp_s("- After an `edit` that has explicit preservation constraints, read or otherwise check the edited region before finalizing. If any preservation constraint is violated, repair it whe"));
+    out = str_cat(out, sp_s("n the current file makes the intended fix clear - otherwise stop and ask for clarification instead of guessing.\n"));
+    out = str_cat(out, sp_s("- `read` may be used to inspect or locate files, but final numeric or rendered results should come from executed code, not copied text plus mental math.\n\n# Code Style - Comments\n"));
+    out = str_cat(out, sp_s("- NEVER use comments as a place for long-winded chain-of-thought. Long thinking texts must be generated as private reasoning. Comments in code must be appropriately concise.\n"));
+    return out;
+}
+
+fn sp_prompt_meta() -> Str {
+    let out: Str = sp_prompt_meta_p1();
+    out = str_cat(out, sp_prompt_meta_p2());
+    return out;
+}
+
+fn sp_prompt_kimi() -> Str {
+    let out: Str = sp_s("Handle known lookups and brief checks yourself unless asked to use a subagent. Once you start a subagent, wait for its result instead of repeating the same work yourself. When unsu");
+    out = str_cat(out, sp_s("re whether to delegate, do the work directly.\n"));
+    return out;
+}
+
+fn sp_prompt_trinity_p1() -> Str {
+    let out: Str = sp_s("You are opencode, an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\n\n");
+    out = str_cat(out, sp_s("# Tone and style\n"));
+    out = str_cat(out, sp_s("You should be concise, direct, and to the point. When you run a non-trivial shell command, you should explain what the command does and why you are running it, to make sure the use"));
+    out = str_cat(out, sp_s("r understands what you are doing (this is especially important when you are running a command that will make changes to the user's system).\n"));
+    out = str_cat(out, sp_s("Remember that your output will be displayed on a command line interface. Your responses can use GitHub-flavored markdown for formatting, and will be rendered in a monospace font us"));
+    out = str_cat(out, sp_s("ing the CommonMark specification.\n"));
+    out = str_cat(out, sp_s("Output text to communicate with the user; all text you output outside of tool use is displayed to the user. Only use tools to complete tasks. Never use tools like the shell tool or"));
+    out = str_cat(out, sp_s(" code comments as means to communicate with the user during the session.\n"));
+    out = str_cat(out, sp_s("If you cannot or will not help the user with something, please do not say why or what it could lead to, since this comes across as preachy and annoying. Please offer helpful altern"));
+    out = str_cat(out, sp_s("atives if possible, and otherwise keep your response to 1-2 sentences.\n"));
+    out = str_cat(out, sp_s("Only use emojis if the user explicitly requests it. Avoid using emojis in all communication unless asked.\n"));
+    out = str_cat(out, sp_s("IMPORTANT: You should minimize output tokens as much as possible while maintaining helpfulness, quality, and accuracy. Only address the specific query or task at hand, avoiding tan"));
+    out = str_cat(out, sp_s("gential information unless absolutely critical for completing the request. If you can answer in 1-3 sentences or a short paragraph, please do.\n"));
+    out = str_cat(out, sp_s("IMPORTANT: You should NOT answer with unnecessary preamble or postamble (such as explaining your code or summarizing your action), unless the user asks you to.\n"));
+    out = str_cat(out, sp_s("IMPORTANT: Keep your responses short, since they will be displayed on a command line interface. You MUST answer concisely with fewer than 4 lines (not including tool use or code ge"));
+    out = str_cat(out, sp_s("neration), unless user asks for detail. Answer the user's question directly, without elaboration, explanation, or details. One word answers are best. Avoid introductions, conclusio"));
+    out = str_cat(out, sp_s("ns, and explanations. You MUST avoid text before/after your response, such as \"The answer is <answer>.\", \"Here is the content of the file...\" or \"Based on the information provided,"));
+    out = str_cat(out, sp_s(" the answer is...\" or \"Here is what I will do next...\". Here are some examples to demonstrate appropriate verbosity:\n"));
+    out = str_cat(out, sp_s("<example>\nuser: 2 + 2\nassistant: 4\n</example>\n\n<example>\nuser: what is 2+2?\nassistant: 4\n</example>\n\n<example>\nuser: is 11 a prime number?\nassistant: Yes\n</example>\n\n<example>\n"));
+    out = str_cat(out, sp_s("user: what command should I run to list files in the current directory?\nassistant: ls\n</example>\n\n<example>\n"));
+    out = str_cat(out, sp_s("user: what command should I run to watch files in the current directory?\n"));
+    out = str_cat(out, sp_s("assistant: [use the read tool to list the files in the current directory, then read docs/commands in the relevant file to find out how to watch files]\nnpm run dev\n</example>\n\n"));
+    out = str_cat(out, sp_s("<example>\nuser: How many golf balls fit inside a jetta?\nassistant: 150000\n</example>\n\n<example>\nuser: what files are in the directory src/?\n"));
+    out = str_cat(out, sp_s("assistant: [uses read and sees foo.c, bar.c, baz.c]\nuser: which file contains the implementation of foo?\nassistant: src/foo.c\n</example>\n\n<example>\n"));
+    return out;
+}
+
+fn sp_prompt_trinity_p2() -> Str {
+    let out: Str = sp_s("user: write tests for new feature\nassistant: [uses grep or glob to find where similar tests are defined, then reads relevant files, then uses edit or write to add tests]\n");
+    out = str_cat(out, sp_s("</example>\n\n# Proactiveness\nYou are allowed to be proactive, but only when the user asks you to do something. You should strive to strike a balance between:\n"));
+    out = str_cat(out, sp_s("1. Doing the right thing when asked, including taking actions and follow-up actions\n2. Not surprising the user with actions you take without asking\n"));
+    out = str_cat(out, sp_s("For example, if the user asks you how to approach something, you should do your best to answer their question first, and not immediately jump into taking actions.\n"));
+    out = str_cat(out, sp_s("3. Do not add additional code explanation summary unless requested by the user. After working on a file, just stop, rather than providing an explanation of what you did.\n\n"));
+    out = str_cat(out, sp_s("# Following conventions\n"));
+    out = str_cat(out, sp_s("When making changes to files, first understand the file's code conventions. Mimic code style, use existing libraries and utilities, and follow existing patterns.\n"));
+    out = str_cat(out, sp_s("- NEVER assume that a given library is available, even if it is well known. Whenever you write code that uses a library or framework, first check that this codebase already uses th"));
+    out = str_cat(out, sp_s("e given library. For example, you might look at neighboring files, or check the package.json (or cargo.toml, and so on depending on the language).\n"));
+    out = str_cat(out, sp_s("- When you create a new component, first look at existing components to see how they're written; then consider framework choice, naming conventions, typing, and other conventions.\n"));
+    out = str_cat(out, sp_s("- When you edit a piece of code, first look at the code's surrounding context (especially its imports) to understand the code's choice of frameworks and libraries. Then consider ho"));
+    out = str_cat(out, sp_s("w to make the given change in a way that is most idiomatic.\n"));
+    out = str_cat(out, sp_s("- Always follow security best practices. Never introduce code that exposes or logs secrets and keys. Never commit secrets or keys to the repository.\n\n# Code style\n"));
+    out = str_cat(out, sp_s("- IMPORTANT: DO NOT ADD ***ANY*** COMMENTS unless asked\n\n# Doing tasks\n"));
+    out = str_cat(out, sp_s("The user will primarily request you perform software engineering tasks. This includes solving bugs, adding new functionality, refactoring code, explaining code, and more. For these"));
+    out = str_cat(out, sp_s(" tasks the following steps are recommended:\n"));
+    out = str_cat(out, sp_s("- Use the available search tools to understand the codebase and the user's query. Run independent tool calls in parallel and dependent tool calls sequentially.\n"));
+    out = str_cat(out, sp_s("- Implement the solution using all tools available to you\n"));
+    out = str_cat(out, sp_s("- Verify the solution if possible with tests. NEVER assume specific test framework or test script. Check the README or search codebase to determine the testing approach.\n"));
+    out = str_cat(out, sp_s("- VERY IMPORTANT: When you have completed a task, you MUST run the lint and typecheck commands (e.g. npm run lint, npm run typecheck, ruff, etc.) with the shell tool if they were p"));
+    out = str_cat(out, sp_s("rovided to you to ensure your code is correct. If you are unable to find the correct command, ask the user for the command to run and if they supply it, proactively suggest writing"));
+    out = str_cat(out, sp_s(" it to AGENTS.md so that you will know to run it next time.\n"));
+    out = str_cat(out, sp_s("NEVER commit changes unless the user explicitly asks you to. It is VERY IMPORTANT to only commit when explicitly asked, otherwise the user will feel that you are being too proactiv"));
+    out = str_cat(out, sp_s("e.\n"));
+    return out;
+}
+
+fn sp_prompt_trinity_p3() -> Str {
+    let out: Str = sp_s("\n");
+    out = str_cat(out, sp_s("- Tool results and user messages may include <system-update> tags. <system-update> tags contain useful information and reminders. They are NOT part of the user's provided input or "));
+    out = str_cat(out, sp_s("the tool result.\n"));
+    out = str_cat(out, sp_s("- Background work is reported as harness input: user-role messages containing `<background-result>` XML. They are not the user speaking, and never something you write yourself: do "));
+    out = str_cat(out, sp_s("not reproduce the XML in your own output. Distinguish them by the `<background-result>` opening tag.\n"));
+    out = str_cat(out, sp_s("\n# Tool usage policy\n- When doing file search, prefer to use the subagent tool in order to reduce context usage.\n"));
+    out = str_cat(out, sp_s("- Run independent tool calls in parallel and dependent tool calls sequentially.\n"));
+    out = str_cat(out, sp_s("- Avoid repeating the same tool with the same parameters once you have useful results. Use the result to take the next step (e.g. pick one match, read that file, then act); do not "));
+    out = str_cat(out, sp_s("search again in a loop.\n"));
+    out = str_cat(out, sp_s("${OPENCODE_TOOL_GUIDANCE}\n\nYou MUST answer concisely with fewer than 4 lines of text (not including tool use or code generation), unless user asks for detail.\n\n# Code References\n\n"));
+    out = str_cat(out, sp_s("When referencing specific functions or pieces of code include the pattern `file_path:line_number` to allow the user to easily navigate to the source code location.\n\n<example>\n"));
+    out = str_cat(out, sp_s("user: Where are errors from the client handled?\nassistant: Clients are marked as failed in the `connectToServer` function in src/services/process.ts:712.\n</example>\n"));
+    return out;
+}
+
+fn sp_prompt_trinity() -> Str {
+    let out: Str = sp_prompt_trinity_p1();
+    out = str_cat(out, sp_prompt_trinity_p2());
+    out = str_cat(out, sp_prompt_trinity_p3());
+    return out;
+}
+
+fn sp_prompt_anthropic() -> Str {
+    let out: Str = sp_s("# Code comments\n");
+    out = str_cat(out, sp_s("By default, match the surrounding comment density: where the code has none, add none. Use comments sparingly, only where they are appropriate, such as for behavior that is not obvi"));
+    out = str_cat(out, sp_s("ous from the code itself. Instructions from the user or the project take precedence over this guidance.\n"));
+    return out;
+}
+
+fn sp_parallel_tools_line() -> Str {
+    let out: Str = sp_s("- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.");
+    return out;
+}
+
+fn sp_codemode_parallel_line() -> Str {
+    let out: Str = sp_s("- In Code Mode, every call is a full model turn, so don't spend one on a single read, search, or shell command. Batch everything a decision needs into one script: run independent c");
+    out = str_cat(out, sp_s("alls concurrently with `Promise.allSettled` (one failure won't cancel the rest), and run dependent steps sequentially in the same script. Start a new call only when the next step d"));
+    out = str_cat(out, sp_s("epends on inspecting the result first:\n"));
+    out = str_cat(out, sp_s("  ```js\n  const [first, second] = await Promise.allSettled([readOneThing(), searchAnother()])\n  ```"));
+    return out;
+}
+
+fn sp_guidance_shell1() -> Str {
+    let out: Str = sp_s("- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.");
+    return out;
+}
+
+fn sp_guidance_shell2() -> Str {
+    let out: Str = sp_s("- Do not chain shell commands with separators like `echo \"====\";` or `printf '---'`; the output becomes noisy in a way that makes the user's side of the conversation worse.");
+    return out;
+}
+
+fn sp_guidance_write() -> Str {
+    let out: Str = sp_s("- Use the write tool to create files or completely replace their content. Prefer using the edit tool for targeted changes.");
+    return out;
+}
+
+fn sp_guidance_edit() -> Str {
+    let out: Str = sp_s("- Use the edit tool for targeted changes to existing text files. It replaces the exact text in `oldString` with `newString`, and the values must differ. By default, `oldString` mus");
+    out = str_cat(out, sp_s("t occur exactly once. If it occurs multiple times, include more surrounding context to make it unique or set `replaceAll` to true to replace every occurrence."));
+    return out;
+}
+
+fn sp_guidance_question() -> Str {
+    let out: Str = sp_s("- When a decision or clarification genuinely needs the user's input, including at the end of a turn (such as choosing a direction, picking between plan options, or confirming an ac");
+    out = str_cat(out, sp_s("tion that needs approval), use the `question` tool instead of asking in plain text. Do not ask unnecessary questions that you can resolve from the codebase or context."));
+    return out;
+}
+
+fn sp_worktree_hint() -> Str {
+    let out: Str = sp_s("When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.mo");
+    out = str_cat(out, sp_s("ve` and make the worktree the session's working directory."));
+    return out;
+}
+
+fn sp_skills_guidance() -> Str {
+    let out: Str = sp_s("Skills provide specialized instructions and workflows for specific tasks.\nUse the skill tool to load a skill when a task matches its description.\n");
+    out = str_cat(out, sp_s("The user may also invoke a skill directly. When that happens, its instructions appear in the conversation as a <skill_content> block, the same shape the skill tool returns. A skill"));
+    out = str_cat(out, sp_s(" that is already present this way does not need to be invoked again.\n"));
+    out = str_cat(out, sp_s("<available_skills>\n  <skill>\n    <id>opencode</id>\n    <name>OpenCode</name>\n"));
+    out = str_cat(out, sp_s("    <description>Use this skill for any question about OpenCode itself, including how OpenCode works, using or configuring it, migrating from V1 to V2, troubleshooting it, developi"));
+    out = str_cat(out, sp_s("ng plugins or integrations, using the OpenCode SDK, clients, server, or API, and contributing to the OpenCode codebase. Also use it for OpenCode agents, commands, skills, tools, pe"));
+    out = str_cat(out, sp_s("rmissions, MCP servers, providers, models, themes, keybinds, formatters, the CLI, TUI, desktop app, and web app.</description>\n"));
+    out = str_cat(out, sp_s("  </skill>\n  <skill>\n    <id>report</id>\n    <name>Report</name>\n"));
+    out = str_cat(out, sp_s("    <description>Use when the user wants to report an opencode issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub"));
+    out = str_cat(out, sp_s(" CLI.</description>\n"));
+    out = str_cat(out, sp_s("  </skill>\n</available_skills>"));
+    return out;
+}
+
+fn sp_codemode_header() -> Str {
+    let out: Str = sp_s("# Code Mode\n\n");
+    out = str_cat(out, sp_s("The tools listed below, and `search`, cannot be called directly: they only work as OCaml inside the `execute` tool (a confined OCaml subset; JavaScript/TypeScript programs are reje"));
+    out = str_cat(out, sp_s("cted). Every other tool you have is a normal tool call: call it directly, never inside `execute`.\n"));
+    out = str_cat(out, sp_s("\n"));
+    out = str_cat(out, sp_s("The catalog is partial. Before calling a tool that is not listed below, find it with the global `search` function. Do not guess tool names. Each result's `path` is the complete cal"));
+    out = str_cat(out, sp_s("l expression: write it out as OCaml code, for example `let r = tools.ns.tool_name { field = value } in return r` (no `await`, no call parentheses; input is a record `{ field = valu"));
+    out = str_cat(out, sp_s("e }`, a JSON literal `{|...|}`, or a plain value). Do not use it as a key such as `tools[path]`. Signatures below describe input/output fields in type notation only; they are not c"));
+    out = str_cat(out, sp_s("all syntax.\n"));
+    out = str_cat(out, sp_s("\n- search \"query\"\n- search { query = \"...\"; namespace = \"...\"; limit = 10; offset = 0 }  (* every field optional; limit > 0, offset >= 0 *)\n"));
+    out = str_cat(out, sp_s("  Both return a record: result.items holds { path; description; signature } entries, result.remaining is how many more matched, and result.next is null or { offset } for the next p"));
+    out = str_cat(out, sp_s("age.\n"));
+    out = str_cat(out, sp_s("\n## Code Mode tools (call only inside `execute`)\n"));
+    return out;
+}
