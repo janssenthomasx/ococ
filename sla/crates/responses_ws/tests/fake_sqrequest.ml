@@ -3,7 +3,11 @@
    {"ready":true} (or an error line for a CONNECTFAIL script),
    then for each message line emits scripted host lines until
    a "W" directive (wait for the next message) or EOF.
-   Directives: "W", "SLEEP <ms>", anything else is sent raw.
+   Directives: "W", "SLEEP <ms>", "PRE" (only as the first
+   directive: emit the following lines up to "W" right after
+   ready, before any message, so the exchange reader finds
+   them already queued and no idle clock races delivery),
+   anything else is sent raw.
    Script/state/received paths come from FAKE_SCRIPT /
    FAKE_STATE / FAKE_RECEIVED; the state file carries the
    script index across respawns (rotation scenarios), and
@@ -63,6 +67,22 @@ let () =
     exit 0
   end;
   emit "{\"ready\":true}";
+  if !index < Array.length script && script.(!index) = "PRE" then begin
+    incr index;
+    let rec pre () =
+      if !index < Array.length script then begin
+        let directive = script.(!index) in
+        incr index;
+        save ();
+        if directive <> "W" then begin
+          emit directive;
+          pre ()
+        end
+      end
+    in
+    save ();
+    pre ()
+  end;
   let rec loop () =
     match input_line stdin with
     | line ->

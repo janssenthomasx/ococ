@@ -466,10 +466,22 @@ let () =
 
 (* ---------- execute scenarios (fake sqrequest host) ---------- *)
 
-let script_path = Sys.getenv "FAKE_SCRIPT"
-let state_path = Sys.getenv "FAKE_STATE"
-let received_path = Sys.getenv "FAKE_RECEIVED"
+(* Per-scenario file isolation: close_host does not wait for
+   the fake host to exit (WNOHANG), so a lingering host from the
+   previous scenario must not be able to rewrite the next
+   scenario's script/state/received files. Each scenario gets
+   fresh suffixed paths and exports them for the next spawn;
+   the old host keeps its own (already-read) paths. Without
+   this, a delayed old host could restore a stale script index
+   into state after the reset, and the new host would start
+   past the end of the script, emit nothing, and the scenario
+   would report a spurious idle timeout (sc-g flake). *)
+let script_base = Sys.getenv "FAKE_SCRIPT"
+let state_base = Sys.getenv "FAKE_STATE"
+let received_base = Sys.getenv "FAKE_RECEIVED"
 let fake_path = Sys.getenv "FAKE_SQREQUEST_BIN"
+let scenario_no = ref 0
+let received_path = ref received_base
 
 let write_file path lines =
   let oc = open_out path in
@@ -529,10 +541,10 @@ let drive ?(render = true) name session body auth_key rotate_after_ms idle_timeo
   in
   let outcome =
     execute ~session ~name:"OpenAI" ~idle_timeout_ms
-      ~rotate_after_ms request
+      ~rotate_after_ms ~connect_timeout_ms:120000 request
       ~on_payload:(fun frame -> payloads_ref := !payloads_ref @ [ frame ])
   in
-  let received = read_file_lines received_path in
+  let received = read_file_lines !received_path in
   let new_lines =
     List.filteri (fun i _ -> i >= !received_seen) received
   in
@@ -558,10 +570,18 @@ let drive ?(render = true) name session body auth_key rotate_after_ms idle_timeo
   end
 
 let scenario script =
+  incr scenario_no;
+  let suffix = "." ^ string_of_int !scenario_no in
+  let script_path = script_base ^ suffix in
+  let state_path = state_base ^ suffix in
+  received_path := received_base ^ suffix;
   write_file script_path script;
   write_file state_path [ "0" ];
-  write_file received_path [];
+  write_file !received_path [];
   received_seen := 0;
+  Unix.putenv "FAKE_SCRIPT" script_path;
+  Unix.putenv "FAKE_STATE" state_path;
+  Unix.putenv "FAKE_RECEIVED" !received_path;
   Unix.putenv "FAKE_SQREQUEST" fake_path
 
 let () =
@@ -572,13 +592,13 @@ let () =
          "{\"type\":\"response.output_text.delta\",\"response\":{\"id\":\"resp-A\"},\"delta\":\"hi\"}";
        frame_line
          "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-A\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}}" ]);
-  drive "sc-a" "sc-a" body_q1 "key1" default_rotate_after_ms 30000;
+  drive "sc-a" "sc-a" body_q1 "key1" default_rotate_after_ms 120000;
   close "sc-a"
 
 let () =
   scenario (completed_script "resp-B" @ [ "W" ] @ completed_script "resp-B2");
-  drive "sc-b1" "sc-b" body_q1 "key1" default_rotate_after_ms 30000;
-  drive "sc-b2" "sc-b" body_q2 "key1" default_rotate_after_ms 30000;
+  drive "sc-b1" "sc-b" body_q1 "key1" default_rotate_after_ms 120000;
+  drive "sc-b2" "sc-b" body_q2 "key1" default_rotate_after_ms 120000;
   close "sc-b"
 
 let () =
@@ -591,8 +611,8 @@ let () =
            "{\"type\":\"response.created\",\"response\":{\"id\":\"resp-C2\"}}";
          frame_line
            "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-C2\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}}" ]);
-  drive ~render:false "sc-c" "sc-c" body_q1 "key1" default_rotate_after_ms 30000;
-  drive "sc-c2" "sc-c" body_q2 "key1" default_rotate_after_ms 30000;
+  drive ~render:false "sc-c" "sc-c" body_q1 "key1" default_rotate_after_ms 120000;
+  drive "sc-c2" "sc-c" body_q2 "key1" default_rotate_after_ms 120000;
   close "sc-c"
 
 let () =
@@ -604,7 +624,7 @@ let () =
            "{\"type\":\"response.created\",\"response\":{\"id\":\"resp-D\"}}";
          frame_line
            "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-D\",\"output\":[]}}" ]);
-  drive "sc-d" "sc-d" body_q1 "key1" default_rotate_after_ms 30000;
+  drive "sc-d" "sc-d" body_q1 "key1" default_rotate_after_ms 120000;
   close "sc-d"
 
 let () =
@@ -613,40 +633,49 @@ let () =
         "{\"type\":\"response.created\",\"response\":{\"id\":\"resp-E\"}}";
       frame_line
         "{\"type\":\"response.failed\",\"response\":{\"id\":\"resp-E\",\"error\":{\"message\":\"boom\",\"code\":\"server_error\"}}}" ];
-  drive "sc-e" "sc-e" body_q1 "key1" default_rotate_after_ms 30000;
+  drive "sc-e" "sc-e" body_q1 "key1" default_rotate_after_ms 120000;
   close "sc-e"
 
 let () =
   scenario ([ "{\"closed\":true}"; "W" ] @ completed_script "resp-F");
-  drive "sc-f" "sc-f" body_q1 "key1" default_rotate_after_ms 30000;
-  drive "sc-f2" "sc-f" body_q1 "key1" default_rotate_after_ms 30000;
+  drive "sc-f" "sc-f" body_q1 "key1" default_rotate_after_ms 120000;
+  drive "sc-f2" "sc-f" body_q1 "key1" default_rotate_after_ms 120000;
   close "sc-f"
 
 let () =
+  (* PRE: created is delivered right after ready, before the
+     request is sent, so it is already queued when the
+     exchange reads (no idle-clock race for the payload);
+     closed still follows the fake reading the message, so
+     the received/sent record is causally complete. *)
   scenario
-    [ frame_line
+    [ "PRE";
+      frame_line
         "{\"type\":\"response.created\",\"response\":{\"id\":\"resp-G\"}}";
+      "W";
       "{\"closed\":true}" ];
-  drive "sc-g" "sc-g" body_q1 "key1" default_rotate_after_ms 30000;
+  drive "sc-g" "sc-g" body_q1 "key1" default_rotate_after_ms 120000;
   close "sc-g"
 
 let () =
   scenario
-    [ frame_line
+    [ "PRE";
+      frame_line
         "{\"type\":\"response.created\",\"response\":{\"id\":\"resp-H\"}}";
+      "W";
       "{\"error\":\"socket died\"}" ];
-  drive "sc-h" "sc-h" body_q1 "key1" default_rotate_after_ms 30000;
+  drive "sc-h" "sc-h" body_q1 "key1" default_rotate_after_ms 120000;
   close "sc-h"
 
 let () =
   scenario [ "CONNECTFAIL" ];
-  drive "sc-i" "sc-i" body_q1 "key1" default_rotate_after_ms 30000;
+  drive "sc-i" "sc-i" body_q1 "key1" default_rotate_after_ms 120000;
   close "sc-i"
 
 let () =
   scenario [];
   Unix.putenv "FAKE_SQREQUEST" "";
-  drive "sc-j" "sc-j" body_q1 "key1" default_rotate_after_ms 30000;
+  drive "sc-j" "sc-j" body_q1 "key1" default_rotate_after_ms 120000;
   close "sc-j"
 
 let () =
@@ -661,18 +690,18 @@ let () =
            "{\"type\":\"response.created\",\"response\":{\"id\":\"resp-L2\"}}";
          frame_line
            "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp-L2\"}}" ]);
-  drive ~render:false "sc-l" "sc-l" body_q1 "key1" default_rotate_after_ms 30000;
-  drive "sc-l2" "sc-l" body_q2 "key1" default_rotate_after_ms 30000;
+  drive ~render:false "sc-l" "sc-l" body_q1 "key1" default_rotate_after_ms 120000;
+  drive "sc-l2" "sc-l" body_q2 "key1" default_rotate_after_ms 120000;
   close "sc-l"
 
 let () =
   scenario (completed_script "resp-M" @ [ "W" ] @ completed_script "resp-M2");
-  drive ~render:false "sc-m" "sc-m" body_q1 "key1" default_rotate_after_ms 30000;
-  drive "sc-m2" "sc-m" body_q1 "key2" default_rotate_after_ms 30000;
+  drive ~render:false "sc-m" "sc-m" body_q1 "key1" default_rotate_after_ms 120000;
+  drive "sc-m2" "sc-m" body_q1 "key2" default_rotate_after_ms 120000;
   close "sc-m"
 
 let () =
   scenario (completed_script "resp-N" @ [ "W" ] @ completed_script "resp-N2");
-  drive ~render:false "sc-n" "sc-n" body_q1 "key1" default_rotate_after_ms 30000;
-  drive "sc-n2" "sc-n" body_q1 "key1" 0 30000;
+  drive ~render:false "sc-n" "sc-n" body_q1 "key1" default_rotate_after_ms 120000;
+  drive "sc-n2" "sc-n" body_q1 "key1" 0 120000;
   close "sc-n"

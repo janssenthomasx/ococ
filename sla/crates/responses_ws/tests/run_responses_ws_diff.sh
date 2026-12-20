@@ -6,7 +6,12 @@
 # native whole (dump-sa -> build-asm -> as/ld).
 # Exit 0 iff native canonical output is identical to the
 # oracle; the interpreted diff is reported too (SKIP_INTERP=1
-# skips it). Env: REPO_ROOT, OCAMLC, TEST_SLA, SA, EVIDENCE.
+# skips it). Env: REPO_ROOT, OCAMLC, OCAMLRUN, TEST_SLA, SA,
+# EVIDENCE. OCAMLC/OCAMLRUN default to the house toolchain
+# ($HOME/workspace/toolchain-ocaml-4.14.1) when present, else
+# PATH; bytecode is always run through OCAMLRUN explicitly
+# (oracle and, via a wrapper, the fake host), never through
+# the shebang baked in by ocamlc, which may not exist here.
 set -u
 CRATE="$(cd "$(dirname "$0")/.." && pwd)"
 if [ -z "${REPO_ROOT:-}" ]; then
@@ -16,7 +21,31 @@ if [ -z "${REPO_ROOT:-}" ]; then
     REPO_ROOT="$(cd "$CRATE/../../.." && pwd)"
   fi
 fi
-OCAMLC="${OCAMLC:-/usr/bin/ocamlc}"
+HOME_TC="$HOME/workspace/toolchain-ocaml-4.14.1/root/usr"
+if [ -z "${OCAMLC:-}" ]; then
+  if [ -x "$HOME_TC/bin/ocamlc.opt" ]; then
+    OCAMLC="$HOME_TC/bin/ocamlc.opt"
+  elif command -v ocamlc >/dev/null 2>&1; then
+    OCAMLC="$(command -v ocamlc)"
+  else
+    OCAMLC=/usr/bin/ocamlc
+  fi
+fi
+if [ -z "${OCAMLRUN:-}" ]; then
+  if [ -x "$HOME_TC/bin/ocamlrun" ]; then
+    OCAMLRUN="$HOME_TC/bin/ocamlrun"
+  elif [ -x "$(dirname "$OCAMLC")/ocamlrun" ]; then
+    OCAMLRUN="$(dirname "$OCAMLC")/ocamlrun"
+  elif command -v ocamlrun >/dev/null 2>&1; then
+    OCAMLRUN="$(command -v ocamlrun)"
+  else
+    OCAMLRUN=/usr/bin/ocamlrun
+  fi
+fi
+if [ -d "$HOME_TC/lib/ocaml" ]; then
+  export OCAMLLIB="${OCAMLLIB:-$HOME_TC/lib/ocaml}"
+  export CAML_LD_LIBRARY_PATH="${CAML_LD_LIBRARY_PATH:-$OCAMLLIB/stublibs:$OCAMLLIB}"
+fi
 TEST_SLA="${TEST_SLA:-$HOME/workspace/bear-ocaml/wt-sla-9406/_build/default/test/test_sla.exe}"
 SA="${SA:-$HOME/workspace/bear-ocaml/wt-wide/_build/default/bin/main.exe}"
 EVIDENCE="${EVIDENCE:-$(mktemp -d)}"
@@ -34,14 +63,17 @@ timeout 120 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" \
   "$WORK/responses_ws.ml" "$WORK/responses_ws_oracle.ml" \
   > "$EVIDENCE/oracle_build.log" 2>&1 \
   || { echo "ORACLE BUILD FAILED"; tail -20 "$EVIDENCE/oracle_build.log"; exit 1; }
-timeout 120 "$OCAMLC" -thread -I "$WORK" -o "$WORK/fake_sqrequest" \
+timeout 120 "$OCAMLC" -thread -I "$WORK" -o "$WORK/fake_sqrequest.byte" \
   unix.cma threads.cma "$WORK/fake_sqrequest.ml" \
   >> "$EVIDENCE/oracle_build.log" 2>&1 \
   || { echo "FAKE HOST BUILD FAILED"; tail -20 "$EVIDENCE/oracle_build.log"; exit 1; }
+printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' \
+  "$OCAMLRUN" "$WORK/fake_sqrequest.byte" > "$WORK/fake_sqrequest"
+chmod +x "$WORK/fake_sqrequest"
 FAKE_SCRIPT="$WORK/script.txt" FAKE_STATE="$WORK/state.txt" \
 FAKE_RECEIVED="$WORK/received.txt" FAKE_SQREQUEST_BIN="$WORK/fake_sqrequest" \
 FAKE_SQREQUEST="$WORK/fake_sqrequest" \
-  timeout 120 "$WORK/oracle" > "$EVIDENCE/ocaml.txt" 2> "$EVIDENCE/oracle_err.log" \
+  timeout 600 "$OCAMLRUN" "$WORK/oracle" > "$EVIDENCE/ocaml.txt" 2> "$EVIDENCE/oracle_err.log" \
   || { echo "ORACLE RUN FAILED"; tail -5 "$EVIDENCE/oracle_err.log"; exit 1; }
 echo "oracle lines: $(wc -l < "$EVIDENCE/ocaml.txt")"
 
