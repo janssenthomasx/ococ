@@ -1350,3 +1350,44 @@ TeClipboardFacts with recorded runs, TeOpenResult inputs). The
 oracle runs the real module against a real temp filesystem, the
 module's own injectable clipboard hooks, and this machine's real
 /usr/bin/open + /usr/bin/xdg-open probe.
+
+## Batch S gaps (renumbered G78-G84)
+
+- G78: Identifier.ascending clock/entropy not modelled (batch S, credential). create() with no id generates "cred_" ^ Identifier.ascending (12 lowercase-hex time/counter chars + 14 base62 random chars, Random.self_init). SLA has no clock/entropy host face here; the port derives a same-shape id deterministically from a per-store counter (golden-ratio mix). Uniqueness within a store is preserved; time-ordering and cross-process entropy are not. The differential normalizes cred_<26 chars> to cred_# on both sides. TODO(G78) in credential.sla.
+- G79: subprocess/stat/external-resolution host faces injected (batch S, tool_glob). run_rg's fork/pipe/select runner (30s timeout, early stop at limit+1 items, 8KiB stderr cap, kill/waitpid code mapping) is injected as TgHost rg outcome (raw stdout split lines, exit code, stderr, timed_out); Unix.stat path typing as path_kind; File_access external-directory resolution (Tool_read.resolve_target) as TgExternal; the authorize callback as deny_at with a checked-request trace; HOME as Option<Str> (G26). run_rg's line post-processing (split, drop empties, Tool_bash.utf8_lossy) is reproduced in the port. The oracle runs the real run_rg against a fake rg script and real fixture dirs, so args/order/truncation/code mapping are differentially verified end to end. TODO(G79) in tool_glob.sla.
+- G80: drop_last on text ending in invalid UTF-8 bytes: the original raises (negative
+  String.sub length after FFFD replacement widens the last cluster); the port returns
+  the text unchanged (form_present fp_drop_last). Differential avoids invalid-tail
+  backspace cases.
+- G81: presenter callbacks (read_key / render / on_event closures) have no SLA
+  counterpart; form_present models the presenter as scripted key/event queues
+  (FpPresenter) and the run loop's observable outcomes are compared. TODO(G81) in
+  form_present.sla.
+- G82: wall clock (Message.now_ms), Sys.getcwd and Identifier id generation have no
+  SLA host face; session injects SeHost { now, cwd } and derives generated message
+  ids from the live message count ("msg_gen<n>"). Differentials normalize generated
+  ids and wall-clock time values, and compare time-advance relations as booleans.
+  TODO(G82) in session.sla.
+- G83 (native backend): copying a large struct with several Vec fields plus a
+  recursive-enum field through a struct-literal field fill / field read corrupts
+  Vec headers natively (SeSession via SeAddOut: runaway allocation; direct
+  return/parameter copies are correct). Workaround: mutators return the struct
+  directly, never wrapped in a carrier struct. Probe: session chunk-chain
+  reproduction 2026-12-20.
+- G84: goal_wire host faces injected (batch S, goal_wire). The ops record
+  (storage get/set/remove/scan, emit_changed, synthetic, prompt, generate,
+  compact, get_session, update_title, history, now_ms, new_id, boot,
+  arm/disarm/has timer, log_warning) plus the current-wire registry and
+  timer callbacks are modelled as GwWorld state: storage as an ordered
+  assoc list (set replaces in place, scan is prefix-filtered), generate
+  as a scripted queue (empty queue yields Error "unscripted generate"),
+  timers as (session, delay, captured goal) entries fired explicitly
+  (disarm-then-settle), sessions as GwSessionInfo (parent/title/created
+  minimal face), history as GwMsg minimal face (kind/text/tool/compaction
+  completed/goalID), now injected as f64 bits, new_id as "gid<n>"
+  counter, boot as world state, current wire as an index. Goal pure
+  layer (lib/goal.ml state/command/idle/verdict/round/reminder/event/
+  sweep/templates) is ported inside the crate as Gw* mirrors; templates
+  are mechanically extracted from lib/goal.ml. Message ids for the
+  context reminder are the fixed "msg_reminder" (differential
+  normalizes msg_*). TODO(G84) in goal_wire.sla.
