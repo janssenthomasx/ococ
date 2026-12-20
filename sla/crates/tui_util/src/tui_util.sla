@@ -1,0 +1,2720 @@
+// Tui_util -- SLA port of lib/tui_util.ml (pure TUI/CLI decision
+// helpers mirroring opencode util/{path-format,locale,filetype,
+// marquee,connected-provider,model,session,diff,permission,
+// error-details,collapse-tool-output,presentation}.ts,
+// prompt/{parse,traits}.ts, routes/session/permission.ts).
+// Behavior-equivalent: same UTF-8 decode/sanitize/prefix rules,
+// same grapheme segmentation (UAX #29 subset) and terminal
+// width tables, same truncation/wrap/path/filetype/marquee/
+// session/permission/error/collapse/slash/traits decisions.
+//
+// Representation mappings (behavior identical, see GAPS.md
+// AE3-tui_util-*):
+//   - OCaml string -> Str (str_util); string list -> Vec<Str>;
+//     int list -> Vec<i64>; (string * string) list -> Vec<TuPair>;
+//     option -> Option<T>; tuples -> small structs (TuIntPair,
+//     TuSlashHead, TuCollapse, TuTraits, ...).
+//   - Range tables (extend/spacing_mark/prepend/
+//     extended_pictographic/wide, virama list) are base36
+//     fixed-width (4 chars/value) packed string literals
+//     extracted mechanically from lib/tui_util.ml, bisected in
+//     place (tu_in_ranges); language_extensions is a packed
+//     "ext=lang;..." literal scanned in order (List.assoc_opt
+//     first-match semantics).
+//   - Callbacks are scripted host facts: map_tail's function is
+//     a Vec<TuPair> lookup table (first match, identity when
+//     unmapped) and owned_jobs' parent_id function is a
+//     Vec<TuPair> parent map (first match, None when unmapped).
+//     timing_log's env/clock/file append are injected:
+//     tu_timing_log(label, started, env, now) returns the
+//     (path, line) append the original would perform, or None
+//     when OPENCODE_DEBUG_TIMING is unset.
+//   - Printf "%.1f" and string_of_float (%.12g + trailing dot)
+//     are exact local implementations over the f64's exact
+//     decimal expansion (round-half-even), as is OCaml's
+//     63-bit int_of_float wrap in locale_number.
+@import "../../str_util/src/str_util.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+
+fn tu_s(s: string) -> Str { return str_from_string(s); }
+fn tu_len(s: Str) -> i64 { return s.len as i64; }
+fn tu_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn tu_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+fn tu_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn tu_int_str(n: i64) -> Str { return str_from_string(format("{}", n)); }
+
+fn tu_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+struct TuPair {
+    a: Str,
+    b: Str,
+}
+
+struct TuIntPair {
+    a: i64,
+    b: i64,
+}
+
+fn tu_clone_strs(xs: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(xs) {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tu_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = tu_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// String.split_on_char: always at least one piece.
+fn tu_split_on_char(s: Str, c: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < tu_len(s) {
+        if tu_byte(s, i) == c {
+            out.push(tu_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(tu_sub(s, start, tu_len(s) - start));
+    return out;
+}
+
+fn tu_index_of(s: Str, c: i64) -> i64 {
+    let i: i64 = 0;
+    while i < tu_len(s) {
+        if tu_byte(s, i) == c { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn tu_index_from(s: Str, from: i64, c: i64) -> i64 {
+    let i: i64 = from;
+    while i < tu_len(s) {
+        if tu_byte(s, i) == c { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn tu_rindex_of(s: Str, c: i64) -> i64 {
+    let i: i64 = tu_len(s) - 1;
+    while i >= 0 {
+        if tu_byte(s, i) == c { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn tu_contains_byte(s: Str, c: i64) -> bool {
+    return tu_index_of(s, c) >= 0;
+}
+
+// String.trim: space, form feed, newline, carriage return, tab.
+fn tu_trim(s: Str) -> Str {
+    let lo: i64 = 0;
+    while lo < tu_len(s) && tu_trim_byte(tu_byte(s, lo)) { lo = lo + 1; };
+    let hi: i64 = tu_len(s);
+    while hi > lo && tu_trim_byte(tu_byte(s, hi - 1)) { hi = hi - 1; };
+    return tu_sub(s, lo, hi - lo);
+}
+
+fn tu_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 12 || c == 10 || c == 13 || c == 9;
+}
+
+fn tu_assoc(pairs: &Vec<TuPair>, key: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if tu_eq(pairs[i].a, key) { return Some(pairs[i].b); };
+        i = i + 1;
+    }
+    return None;
+}
+
+// ---- exact float formatting (Printf %.1f, string_of_float) ----
+
+// Exact decimal expansion: value = d.ddd... * 10^exp10, digits
+// has no leading zero (zero itself is digits="0", exp10=0).
+struct TuDec {
+    neg: bool,
+    digits: Str,
+    exp10: i64,
+}
+
+fn tu_big_mul_small(limbs: &Vec<u64>, m: u64) -> Vec<u64> {
+    // base 1e9 limbs, little-endian; m < 2^31 keeps products in u64
+    let out: Vec<u64> = Vec::new();
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(limbs) {
+        let cur: u64 = limbs[i] * m + carry;
+        out.push(cur % 1000000000);
+        carry = cur / 1000000000;
+        i = i + 1;
+    }
+    while carry != 0 {
+        out.push(carry % 1000000000);
+        carry = carry / 1000000000;
+    }
+    return out;
+}
+
+fn tu_big_digits(limbs: &Vec<u64>) -> Str {
+    let out: Str = tu_s("");
+    let i: i64 = len(limbs) - 1;
+    while i >= 0 {
+        let g: Str = tu_int_str(limbs[i] as i64);
+        if i != len(limbs) - 1 {
+            let pad: i64 = 9 - tu_len(g);
+            while pad > 0 {
+                out = str_cat(out, tu_s("0"));
+                pad = pad - 1;
+            }
+        };
+        out = str_cat(out, g);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn tu_dec_of_f64(x: f64) -> TuDec {
+    let bits: u64 = f64_to_bits(x);
+    let neg: bool = (bits >> 63) == 1;
+    let exp: i64 = ((bits >> 52) & 2047) as i64;
+    let frac: u64 = bits & 4503599627370495;
+    let m: u64 = 0;
+    let e2: i64 = 0;
+    if exp == 0 {
+        m = frac;
+        e2 = -1074;
+    } else {
+        m = frac | 4503599627370496;
+        e2 = exp - 1075;
+    };
+    if m == 0 {
+        return TuDec { neg: neg, digits: tu_s("0"), exp10: 0 };
+    };
+    let limbs: Vec<u64> = Vec::new();
+    limbs.push(m % 1000000000);
+    limbs.push((m / 1000000000) % 1000000000);
+    let hi: u64 = m / 1000000000000000000;
+    if hi != 0 { limbs.push(hi); };
+    let exp10: i64 = 0;
+    if e2 >= 0 {
+        let left: i64 = e2;
+        while left >= 29 {
+            limbs = tu_big_mul_small(&limbs, 536870912);
+            left = left - 29;
+        }
+        if left > 0 {
+            let p: u64 = 1;
+            let k: i64 = 0;
+            while k < left { p = p * 2; k = k + 1; }
+            limbs = tu_big_mul_small(&limbs, p);
+        };
+        let digits: Str = tu_big_digits(&limbs);
+        exp10 = tu_len(digits) - 1;
+        return TuDec { neg: neg, digits: digits, exp10: exp10 };
+    };
+    // value = m * 5^(-e2) * 10^e2
+    let left: i64 = 0 - e2;
+    while left >= 13 {
+        limbs = tu_big_mul_small(&limbs, 1220703125);
+        left = left - 13;
+    }
+    if left > 0 {
+        let p: u64 = 1;
+        let k: i64 = 0;
+        while k < left { p = p * 5; k = k + 1; }
+        limbs = tu_big_mul_small(&limbs, p);
+    };
+    let digits: Str = tu_big_digits(&limbs);
+    exp10 = tu_len(digits) - 1 + e2;
+    return TuDec { neg: neg, digits: digits, exp10: exp10 };
+}
+
+// Round exact digits to keep significant digits, half-even.
+// Returns digits of length keep (zero-padded); carry=true when
+// rounding overflowed (999 -> 1000), digits then "1000...0" of
+// length keep and the caller bumps exp10.
+struct TuRound {
+    digits: Str,
+    carry: bool,
+}
+
+fn tu_round_digits(digits: Str, keep: i64) -> TuRound {
+    if keep <= 0 {
+        // value < 1 in the last kept place: rounds to 0 or 1
+        // unit; only keep == 0 can reach the half.
+        if keep == 0 && tu_len(digits) > 0 {
+            let first: i64 = tu_byte(digits, 0) - 48;
+            let sticky: bool = false;
+            let i: i64 = 1;
+            while i < tu_len(digits) {
+                if tu_byte(digits, i) != 48 { sticky = true; };
+                i = i + 1;
+            }
+            if first > 5 || (first == 5 && sticky) {
+                return TuRound { digits: tu_s("1"), carry: true };
+            };
+        };
+        return TuRound { digits: tu_s(""), carry: false };
+    };
+    let kept: Str = tu_s("");
+    let i: i64 = 0;
+    while i < keep {
+        if i < tu_len(digits) {
+            kept = str_cat(kept, tu_sub(digits, i, 1));
+        } else {
+            kept = str_cat(kept, tu_s("0"));
+        };
+        i = i + 1;
+    }
+    if tu_len(digits) <= keep {
+        return TuRound { digits: kept, carry: false };
+    };
+    let rd: i64 = tu_byte(digits, keep) - 48;
+    let sticky: bool = false;
+    let j: i64 = keep + 1;
+    while j < tu_len(digits) {
+        if tu_byte(digits, j) != 48 { sticky = true; };
+        j = j + 1;
+    }
+    let up: bool = false;
+    if rd > 5 { up = true; };
+    if rd == 5 && (sticky || (tu_byte(kept, keep - 1) - 48) % 2 == 1) {
+        up = true;
+    };
+    if !up {
+        return TuRound { digits: kept, carry: false };
+    };
+    // increment kept as a decimal integer
+    let out: Vec<u8> = Vec::new();
+    let k: i64 = 0;
+    while k < keep {
+        out.push(tu_byte(kept, k) as u8);
+        k = k + 1;
+    }
+    let pos: i64 = keep - 1;
+    let carry: bool = true;
+    while pos >= 0 && carry {
+        if out[pos] == 57 {
+            out[pos] = 48 as u8;
+            pos = pos - 1;
+        } else {
+            out[pos] = (out[pos] as i64 + 1) as u8;
+            carry = false;
+        };
+    }
+    if carry {
+        let s: Str = tu_s("1");
+        let z: i64 = 1;
+        while z < keep {
+            s = str_cat(s, tu_s("0"));
+            z = z + 1;
+        }
+        return TuRound { digits: s, carry: true };
+    };
+    return TuRound { digits: str_from_vec(out), carry: false };
+}
+
+fn tu_is_nan(x: f64) -> bool { return x != x; }
+fn tu_is_inf(x: f64) -> bool {
+    return x > 1.7976931348623157e308 || x < -1.7976931348623157e308;
+}
+
+// Printf "%.1f" (glibc): inf -> "inf", nan -> "nan".
+fn tu_format_f1(x: f64) -> Str {
+    // OCaml-produced NaN (0.0/0.0, inf-inf) carries the sign
+    // bit and glibc prints "-nan"; the f64 bit pattern is not
+    // observable in SLA (f64_to_bits canonicalizes NaN), so a
+    // positive NaN also prints "-nan" (GAPS AE3-tui_util-3).
+    if tu_is_nan(x) { return tu_s("-nan"); };
+    if tu_is_inf(x) {
+        if x < 0.0 { return tu_s("-inf"); };
+        return tu_s("inf");
+    };
+    let d: TuDec = tu_dec_of_f64(x);
+    // scaled = round(|x| * 10) as integer digit string
+    let keep: i64 = d.exp10 + 2;
+    let r: TuRound = tu_round_digits(d.digits, keep);
+    let scaled: Str = r.digits;
+    if r.carry && keep <= 0 {
+        scaled = tu_s("1");
+    } else if r.carry {
+        // rounded up past the kept digits: scaled is 10^keep
+        scaled = str_cat(scaled, tu_s("0"));
+    } else if tu_len(scaled) == 0 {
+        scaled = tu_s("0");
+    };
+    // strip leading zeros (keep >= 1 digit)
+    let start: i64 = 0;
+    while start + 1 < tu_len(scaled) && tu_byte(scaled, start) == 48 {
+        start = start + 1;
+    }
+    scaled = tu_sub(scaled, start, tu_len(scaled) - start);
+    let body: Str = tu_s("");
+    if tu_len(scaled) == 1 {
+        body = str_cat(tu_s("0."), scaled);
+    } else {
+        body = str_cat(
+            str_cat(tu_sub(scaled, 0, tu_len(scaled) - 1), tu_s(".")),
+            tu_sub(scaled, tu_len(scaled) - 1, 1));
+    };
+    if d.neg { return str_cat(tu_s("-"), body); };
+    return body;
+}
+
+// OCaml string_of_float: %.12g with a trailing dot when the
+// result would otherwise look like an integer.
+fn tu_string_of_float(x: f64) -> Str {
+    if tu_is_nan(x) { return tu_s("-nan"); };
+    if tu_is_inf(x) {
+        if x < 0.0 { return tu_s("-inf"); };
+        return tu_s("inf");
+    };
+    let d: TuDec = tu_dec_of_f64(x);
+    let r: TuRound = tu_round_digits(d.digits, 12);
+    let digits: Str = r.digits;
+    let exp10: i64 = d.exp10;
+    if r.carry { exp10 = exp10 + 1; };
+    // strip trailing zeros, keep at least one digit
+    let end: i64 = tu_len(digits);
+    while end > 1 && tu_byte(digits, end - 1) == 48 { end = end - 1; };
+    digits = tu_sub(digits, 0, end);
+    let body: Str = tu_s("");
+    if exp10 < -4 || exp10 >= 12 {
+        body = tu_sub(digits, 0, 1);
+        if tu_len(digits) > 1 {
+            body = str_cat(str_cat(body, tu_s(".")),
+                           tu_sub(digits, 1, tu_len(digits) - 1));
+        };
+        let esign: Str = tu_s("+");
+        let eabs: i64 = exp10;
+        if exp10 < 0 { esign = tu_s("-"); eabs = 0 - exp10; };
+        let estr: Str = tu_int_str(eabs);
+        if tu_len(estr) < 2 { estr = str_cat(tu_s("0"), estr); };
+        body = str_cat(str_cat(str_cat(body, tu_s("e")), esign), estr);
+    } else if exp10 >= 0 {
+        if tu_len(digits) > exp10 + 1 {
+            body = str_cat(
+                str_cat(tu_sub(digits, 0, exp10 + 1), tu_s(".")),
+                tu_sub(digits, exp10 + 1, tu_len(digits) - exp10 - 1));
+        } else {
+            body = digits;
+            let pad: i64 = exp10 + 1 - tu_len(digits);
+            while pad > 0 {
+                body = str_cat(body, tu_s("0"));
+                pad = pad - 1;
+            }
+        };
+    } else {
+        body = tu_s("0.");
+        let pad: i64 = 0 - exp10 - 1;
+        while pad > 0 {
+            body = str_cat(body, tu_s("0"));
+            pad = pad - 1;
+        }
+        body = str_cat(body, digits);
+    };
+    if !tu_contains_byte(body, 46) && !tu_contains_byte(body, 101) {
+        body = str_cat(body, tu_s("."));
+    };
+    if d.neg { return str_cat(tu_s("-"), body); };
+    return body;
+}
+
+// Float.is_integer: finite and integer-valued.
+fn tu_float_is_integer(x: f64) -> bool {
+    if tu_is_nan(x) || tu_is_inf(x) { return false; };
+    let bits: u64 = f64_to_bits(x);
+    let exp: i64 = ((bits >> 52) & 2047) as i64;
+    if exp == 0 { return x == 0.0; };
+    let e2: i64 = exp - 1075;
+    if e2 >= 0 { return true; };
+    let frac: u64 = bits & 4503599627370495;
+    let m: u64 = frac | 4503599627370496;
+    let shift: i64 = 0 - e2;
+    if shift >= 53 { return false; };
+    let mask: u64 = (1 as u64 << (shift as u64)) - 1;
+    return (m & mask) == 0;
+}
+
+// OCaml int_of_float (63-bit): trunc toward zero, wrap modulo
+// 2^63 into [-2^62, 2^62); NaN or |f| >= 2^63 yields 0.
+fn tu_int_of_float(x: f64) -> i64 {
+    let lim: f64 = 9223372036854775808.0;
+    if !(x >= (0.0 - lim) && x < lim) { return 0; };
+    let t: i64 = x as i64;
+    return (t << 1) >> 1;
+}
+
+// ---- timing_log (host surface injected) ----
+
+// Original: when OPENCODE_DEBUG_TIMING names a file, append
+// "%s %.1fms\n" % (label, (now - started) * 1000), swallowing
+// errors. Port returns Some((path, line)) for the host to
+// append, None when the env var is unset.
+fn tu_timing_log(label: Str, started: f64, env: Option<Str>, now: f64)
+    -> Option<TuPair> {
+    return match env {
+        None => { None },
+        Some(path) => {
+            let ms: f64 = (now - started) * 1000.0;
+            let line: Str = str_cat(
+                str_cat(str_cat(label, tu_s(" ")), tu_format_f1(ms)),
+                tu_s("ms\n"));
+            Some(TuPair { a: path, b: line })
+        }
+    };
+}
+
+fn tu_clamp_terminal_size(width: i64, height: i64) -> TuIntPair {
+    let w: i64 = width;
+    if w > 2000 { w = 2000; };
+    if w < 1 { w = 1; };
+    let h: i64 = height;
+    if h > 1000 { h = 1000; };
+    if h < 1 { h = 1; };
+    return TuIntPair { a: w, b: h };
+}
+
+// map_tail with the mapped function as a scripted lookup table
+// (first match wins, identity when unmapped).
+fn tu_map_tail(xs: Vec<Str>, mapping: Vec<TuPair>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(xs) {
+        match tu_assoc(&mapping, xs[i]) {
+            Some(v) => { out.push(v); },
+            None => { out.push(xs[i]); }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tu_take_tail(n: i64, xs: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(xs) && i < n {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tu_starts_with(prefix: Str, s: Str) -> bool {
+    if tu_len(s) < tu_len(prefix) { return false; };
+    return tu_eq(tu_sub(s, 0, tu_len(prefix)), prefix);
+}
+
+fn tu_ends_with(suffix: Str, s: Str) -> bool {
+    if tu_len(s) < tu_len(suffix) { return false; };
+    return tu_eq(
+        tu_sub(s, tu_len(s) - tu_len(suffix), tu_len(suffix)), suffix);
+}
+
+fn tu_contains_sub(haystack: Str, needle: Str) -> bool {
+    let h: i64 = tu_len(haystack);
+    let n: i64 = tu_len(needle);
+    if n == 0 { return true; };
+    let i: i64 = 0;
+    while i + n <= h {
+        if tu_eq(tu_sub(haystack, i, n), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tu_replace_all(pattern: Str, with_: Str, s: Str) -> Str {
+    if tu_len(pattern) == 0 { return s; };
+    let out: Str = tu_s("");
+    let i: i64 = 0;
+    while i < tu_len(s) {
+        if i + tu_len(pattern) <= tu_len(s)
+            && tu_eq(tu_sub(s, i, tu_len(pattern)), pattern) {
+            out = str_cat(out, with_);
+            i = i + tu_len(pattern);
+        } else {
+            out = str_cat(out, tu_sub(s, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+// ---- UTF-8 codepoints, graphemes, terminal width ----
+
+struct TuDecode {
+    cp: i64,
+    step: i64,
+    invalid: bool, // cp = 0xFFFD, step 1, lead byte >= 0x80
+}
+
+// Strict UTF-8 decode at i (no overlongs, no surrogates,
+// nothing above U+10FFFF); invalid/truncated -> (0xFFFD, 1).
+fn tu_decode(s: Str, i: i64) -> TuDecode {
+    let n: i64 = tu_len(s);
+    let c: i64 = tu_byte(s, i);
+    if c < 0x80 {
+        return TuDecode { cp: c, step: 1, invalid: false };
+    };
+    if c >= 0xC2 && c < 0xE0 && i + 1 < n {
+        let b1: i64 = tu_byte(s, i + 1);
+        if b1 >= 0x80 && b1 < 0xC0 {
+            return TuDecode {
+                cp: ((c & 0x1F) << 6) | (b1 & 0x3F),
+                step: 2, invalid: false };
+        };
+    };
+    if c >= 0xE0 && c < 0xF0 && i + 2 < n {
+        let b1: i64 = tu_byte(s, i + 1);
+        let b2: i64 = tu_byte(s, i + 2);
+        let ok1: bool = true;
+        if c == 0xE0 { ok1 = b1 >= 0xA0; };
+        if c == 0xED { ok1 = b1 < 0xA0; };
+        if ok1 && b1 >= 0x80 && b1 < 0xC0 && b2 >= 0x80 && b2 < 0xC0 {
+            return TuDecode {
+                cp: ((c & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F),
+                step: 3, invalid: false };
+        };
+    };
+    if c >= 0xF0 && c <= 0xF4 && i + 3 < n {
+        let b1: i64 = tu_byte(s, i + 1);
+        let b2: i64 = tu_byte(s, i + 2);
+        let b3: i64 = tu_byte(s, i + 3);
+        let ok1: bool = true;
+        if c == 0xF0 { ok1 = b1 >= 0x90; };
+        if c == 0xF4 { ok1 = b1 < 0x90; };
+        if ok1 && b1 >= 0x80 && b1 < 0xC0 && b2 >= 0x80 && b2 < 0xC0
+            && b3 >= 0x80 && b3 < 0xC0 {
+            return TuDecode {
+                cp: ((c & 0x07) << 18) | ((b1 & 0x3F) << 12)
+                    | ((b2 & 0x3F) << 6) | (b3 & 0x3F),
+                step: 4, invalid: false };
+        };
+    };
+    return TuDecode { cp: 0xFFFD, step: 1, invalid: true };
+}
+
+fn tu_replacement() -> Str { return tu_s("�"); }
+
+fn tu_truncated_tail(s: Str, i: i64) -> bool {
+    let n: i64 = tu_len(s);
+    let c: i64 = tu_byte(s, i);
+    let need: i64 = 0;
+    if c >= 0xC2 && c < 0xE0 { need = 2; }
+    else if c >= 0xE0 && c < 0xF0 { need = 3; }
+    else if c >= 0xF0 && c <= 0xF4 { need = 4; };
+    if need == 0 || i + need <= n { return false; };
+    let j: i64 = i + 1;
+    while j < n {
+        let b: i64 = tu_byte(s, j);
+        if b < 0x80 || b >= 0xC0 { return false; };
+        if j == i + 1 {
+            if c == 0xE0 && b < 0xA0 { return false; };
+            if c == 0xED && b >= 0xA0 { return false; };
+            if c == 0xF0 && b < 0x90 { return false; };
+            if c == 0xF4 && b >= 0x90 { return false; };
+        };
+        j = j + 1;
+    }
+    return true;
+}
+
+fn tu_utf8_sanitize(s: Str) -> Str {
+    let n: i64 = tu_len(s);
+    let out: Str = tu_s("");
+    let i: i64 = 0;
+    while i < n {
+        let d: TuDecode = tu_decode(s, i);
+        if d.invalid {
+            if tu_truncated_tail(s, i) {
+                i = n;
+            } else {
+                out = str_cat(out, tu_replacement());
+                i = i + 1;
+            };
+        } else {
+            out = str_cat(out, tu_sub(s, i, d.step));
+            i = i + d.step;
+        };
+    }
+    return out;
+}
+
+fn tu_utf8_prefix(s: Str, count: i64) -> Str {
+    if count <= 0 { return tu_s(""); };
+    let n: i64 = tu_len(s);
+    let out: Str = tu_s("");
+    let i: i64 = 0;
+    let kept: i64 = 0;
+    while i < n && kept < count {
+        let d: TuDecode = tu_decode(s, i);
+        if d.invalid {
+            out = str_cat(out, tu_replacement());
+        } else {
+            out = str_cat(out, tu_sub(s, i, d.step));
+        };
+        i = i + d.step;
+        kept = kept + 1;
+    }
+    return out;
+}
+
+fn tu_utf8_length(s: Str) -> i64 {
+    let n: i64 = tu_len(s);
+    let i: i64 = 0;
+    let count: i64 = 0;
+    while i < n {
+        let d: TuDecode = tu_decode(s, i);
+        i = i + d.step;
+        count = count + 1;
+    }
+    return count;
+}
+
+fn tu_utf8_byte_prefix(s: Str, max: i64) -> Str {
+    if max <= 0 { return tu_s(""); };
+    let n: i64 = tu_len(s);
+    if max < n { n = max; };
+    let out: Str = tu_s("");
+    let i: i64 = 0;
+    while i < n {
+        let d: TuDecode = tu_decode(s, i);
+        if i + d.step > n { return out; };
+        if d.invalid {
+            out = str_cat(out, tu_replacement());
+        } else {
+            out = str_cat(out, tu_sub(s, i, d.step));
+        };
+        i = i + d.step;
+    }
+    return out;
+}
+
+struct TuCp {
+    cp: i64,
+    text: Str,
+}
+
+fn tu_codepoints(s: Str) -> Vec<TuCp> {
+    let out: Vec<TuCp> = Vec::new();
+    let i: i64 = 0;
+    while i < tu_len(s) {
+        let d: TuDecode = tu_decode(s, i);
+        let text: Str = tu_s("");
+        if d.invalid {
+            text = tu_replacement();
+        } else {
+            text = tu_sub(s, i, d.step);
+        };
+        out.push(TuCp { cp: d.cp, text: text });
+        i = i + d.step;
+    }
+    return out;
+}
+
+// Range tables packed base36 fixed-width (4 chars per value,
+// (lo,hi) pairs), extracted mechanically from lib/tui_util.ml.
+
+fn tu_extend_ranges_packed() -> string { return "00lc00of00w300w9013l014t014v014v014x014y015001530174017e018r019b019s019s01cm01cs01cv01d001d301d401d601d901e901e901f401fu01ie01io01kb01kj01li01ll01ln01lv01lx01lz01m101m501nd01nf01qr01s201tm01tm01to01to01tt01u001u501u501u901uf01uq01ur01vl01vl01x801x801xd01xg01xp01xp01ya01yb01z501z6020s020s020x020y0213021402170219021d021d02280229022d022d022p022q024c024c024h024l024n024o024t024t025e025f02690269027w027w027z027z02810284028d028d028m028m028y028z029u029u02bk02bk02bx02bx02dc02dc02f202f402fa02fc02fe02fh02fp02fq02g202g302gx02gx02ik02ik02in02in02iu02iu02j002j102jm02jn02kh02kh02m902mc02ml02ml02n602n702q202q202qa02qc02qe02qe02sx02sx02t002t602tj02tq02wh02wh02wk02wp02wr02ws02x402x902zc02zd030503050307030703090309031t03260328032c032e032f032l032v032x033w03460346037103740376037b037d037e037h037i03880389038e038g038x0390039e039e039h039i039p039p03a503a503fk03jz03tp03tr04k204k404ky04l004lu04lv04mq04mr04ok04ol04on04ot04p204p204p504pf04pp04pp04qz04r204vd04vd04yo04yq04yv04yw04z604z604zd04zf055j055k055n055n057a057a057c057i057k057k057m057m057p057w0583058c058f058f059s05a605c005c305dg05dg05di05dm05do05do05du05du05ez05f705fk05fl05gi05gl05go05gp05gr05gt05ie05ie05ig05ih05il05il05in05ip05kc05kj05km05kn05ow05oy05p005pc05pe05pk05pp05pp05pw05pw05q005q105vk05x105x805xb06bw06bw06hc06i808vj08vl08zj08zj0928093309ii09in09ll09lm0wvj0wvm0wvo0wvx0wwu0wwv0wz40wz50x6q0x6q0x6u0x6u0x6z0x6z0x7p0x7q0xc40xc40xcw0xdd0xeu0xf10xfr0xg10xhc0xhe0xir0xir0xiu0xix0xj00xj00xk50xk50xm10xm60xm90xma0xmd0xme0xmr0xmr0xn00xn00xoc0xoc0xps0xps0xpu0xpw0xpz0xq00xq60xq70xq90xq90xrg0xrh0xrq0xrq0xyd0xyd0xyg0xyg0xyl0xyl1dlq1dlq1e681e6n1e741e7j1eyl1eyl1f4w1f4w1f921f961gjl1gjn1gjp1gjq1gjw1gjz1gl41gl61glb1glb1gpx1gpy1hq91hq91hrs1hs61htc1htc1htf1htg1htr1htt1hv71hva1hvd1hve1hxc1hxe1hyf1hyj1hyl1hys1i0j1i0j1i0w1i0x1i2e1i2m1i2y1i301i5r1i5t1i5w1i5w1i5y1i5z1ian1ian1iar1iay1ibk1ibl1id81id81idc1idc1iee1iek1ieo1ies1ik81ikf1iki1ikk1ikm1ikm1inn1ins1inu1inu1inz1io01io21io31iuq1iut1iv01iv11iv31iv41ivw1ivx1iyb1iyi1iyl1iyl1iyn1iyo1j1n1j1n1j1p1j1p1j1s1j1x1j1z1j1z1j4t1j4v1j4y1j511j531j571jpd1jpm1jqr1jqw1jqz1jr21jrb1jrb1jrl1jrq1jrt1jrv1jt61jti1jtk1jtl1k4w1k521k541k591k5b1k5b1k7m1k871k8a1k8g1k8i1k8j1k8l1k8m1zow1zp01zqo1zqu20jz20jz20lr20lu20o420o42ftp2ftq2jxj2jxl2jy32jya2jyd2jyj2jze2jzh2k3m2k3o2lmo2lo62lob2lpo2lpx2lpx2lqc2lqc2lqz2lr32lr52lrj2ok02ok6jo5cjobz"; } // 287 ranges
+fn tu_spacing_mark_ranges_packed() -> string { return "01s301s301tn01tn01tq01ts01u101u401u601u701vm01vn01xa01xc01xj01xk01xn01xo01xz01xz01z701z7020u020w022r022r024e024g024p024p024r024s026a026b027y027y0280028002870288028b028c028n028n02bi02bj02bl02bm02bq02bs02bu02bw02c702c702dd02df02f502f802gy02gz02im02im02io02is02iv02iw02iy02iz02j902ja02ki02kj02m602m802me02mg02mi02mk02mv02mv02o202o202q202q202q702q902qg02qn02r602r702sy02sz02th02ti02wi02wj02x102x2030e030e030f030f03270327036z037003750375037c037c037f037g03860387038i038k038n038t039f039g039j039o039r039r03a203a404om04om04ou04p104p304p404yr04yu04yx04yz04z404z504z704zc052o0534053c053d055l055m05790579057b057b057l057l057n057o057x058205c405c405dh05dh05dn05dn05dp05dt05dv05dw05fm05fm05gh05gh05gm05gn05gq05gq05if05if05ii05ik05im05im05iq05ir05k405kb05kk05kl05pd05pd05pz05pz09im09in0x3c0x3c0x7n0x7o0x7r0x7r0xa80xa90xbo0xc30xg20xg30xhf0xhf0xis0xit0xiy0xiz0xj20xj40xk60xk60xm70xm80xmb0xmc0xmo0xmq0xob0xob0xpt0xpt0xpx0xpy0xq10xq50xq80xq80xqa0xqa0xqz0xr10xyb0xyc0xye0xyf0xyh0xyi0xyk0xyk1hqb1hqb1htu1htu1hv41hv61hvb1hvc1hxf1hxf1i0y1i0y1i2b1i2d1i2n1i2o1i2q1i2r1i2x1i2x1i321i331i5o1i5q1i5u1i5v1i5x1i5x1iao1iaq1ibm1ibn1id91ida1idb1idb1idd1idk1idn1ido1idz1idz1ie51ie91ik51ik71ikg1ikh1ikl1ikl1inl1inm1int1int1inv1iny1io11io11iun1iup1iuw1iuz1iv21iv21iv51ivv1iy81iya1iyj1iyk1iym1iym1iyr1iyr1iz11iz11j1y1j1y1j401j411j441j441j4w1j4x1j521j521jpn1jqq1jqx1jqy1jr31jra1jrc1jre1jrr1jrs1jrw1jsz1jt21jt51jtj1jtj1k4s1k4v1k5a1k5a1k5c1k5h1k5s1k6k1k7m1k7m1zqt1zqt20k120la20lv20m720o320o32ftr2ftr2jxh2jxi2jxp2jxu"; } // 184 ranges
+fn tu_prepend_ranges_packed() -> string { return "016o016t01ct01ct01e701e701ow01ox01r601r602mm02mm1gjq1gjv1gk51gk51gl41gl61glb1glb1gpx1gpy1hvh1hvh1hvx1hvx1i2o1i2o1i2q1i2t1i2x1i2x1i341i342fts2ftv2jxv2jy2"; } // 19 ranges
+fn tu_extended_pictographic_ranges_packed() -> string { return "004p004p004u004u06d806d806dl06dl06jm06jm06k906k906ms06mx06nd06ne06xm06xn06y006y0070o070o072n072n073d073n073s073u079e079e07fu07fv07g607g607gg07gg07i307i607i807un0850085108hx08hz08ij08ik08k008k008k508k509io09io09j109j109zr09zr09zt09zt2pz42s5b"; } // 30 ranges
+fn tu_wide_ranges_packed() -> string { return "03cw03fj06xm06xn06y106y2073d073g073k073k073n073n07i507i607is07it07k807kj07lr07lr07mb07mb07mp07mp07my07mz07nh07ni07no07np07ny07ny07o407o407oq07oq07oy07oz07p107p107p607p607p907p907ph07ph07pm07pn07qg07qg07rg07rg07ri07ri07rn07rp07rr07rr07th07tj07u807u807un07un08ij08ik08k008k008k508k5096o09j209j50a9r0a9s0fcv0feo0vlr0vls0wjz0xz416lf1d6o1dkv1e6o1e6x1e7k1e8i1e8k1e921e941e971edc1eg01ejk1ejq20o020o420ow25fb25fk26dx26f426fc2dbk2dbn2dbp2dbv2dbx2dby2dc02dle2dlw2dlz2dm82dx72pz82pz82q4v2q4v2qa62qa62qa92qai2qdc2qde2qds2qez2qf42qfc2qfk2qfl2qg02qg52qkg2qlc2qlp2qlx2qlz2qnw2qny2qoj2qow2qq22qq72qqb2qqo2qr42qr82qr82qrc2qta2qtc2qtc2qte2qyk2qyn2r0d2r0r2r0u2r0w2r1j2r222r222r2t2r2u2r382r382r5n2r7z2r9c2rb92rbg2rbg2rbk2rbm2rbp2rbr2rbw2rbz2rcb2rcc2rck2rcs2rj42rjf2rjk2rjk2rrg2rsq2rss2rt12rt32ry72s1c2s1g2s1k2s1o2s1s2s1y2s282s302s342s3e2s3k2s3p2s402s492s4g2s4n2s4w2s522t4w47p947pc5m9p"; } // 108 ranges
+fn tu_virama_packed() -> string { return "01u501xp0219024t028d02bx02fh02j102ml02q2037d04pd04pf05dx0xhn0xj40xrq02wp02wq1hvd1hyr1i2o1i691j4y1jrb1k5b1zp1"; } // 27 values
+fn tu_language_extensions_packed() -> string { return ".abap=abap;.bat=bat;.bib=bibtex;.bibtex=bibtex;.clj=clojure;.cljs=clojure;.cljc=clojure;.edn=clojure;.coffee=coffeescript;.c=c;.cpp=cpp;.cxx=cpp;.cc=cpp;.c++=cpp;.cppm=cpp;.ccm=cpp;.cxxm=cpp;.c++m=cpp;.ixx=cpp;.cs=csharp;.csx=csharp;.css=css;.d=d;.pas=pascal;.pascal=pascal;.diff=diff;.patch=diff;.dart=dart;.dockerfile=dockerfile;.ex=elixir;.exs=elixir;.erl=erlang;.ets=typescript;.hrl=erlang;.fs=fsharp;.fsi=fsharp;.fsx=fsharp;.fsscript=fsharp;.gitcommit=git-commit;.gitrebase=git-rebase;.go=go;.groovy=groovy;.gleam=gleam;.hbs=handlebars;.handlebars=handlebars;.hs=haskell;.lhs=haskell;.html=html;.htm=html;.ini=ini;.java=java;.jl=julia;.js=javascript;.kt=kotlin;.kts=kotlin;.jsx=javascriptreact;.json=json;.tex=latex;.latex=latex;.less=less;.lua=lua;.makefile=makefile;makefile=makefile;.md=markdown;.markdown=markdown;.m=objective-c;.mm=objective-cpp;.pl=perl;.pm=perl;.pm6=perl6;.php=php;.ps1=powershell;.psm1=powershell;.pug=jade;.jade=jade;.py=python;.r=r;.cshtml=razor;.razor=razor;.rb=ruby;.rake=ruby;.gemspec=ruby;.ru=ruby;.erb=erb;.html.erb=erb;.js.erb=erb;.css.erb=erb;.json.erb=erb;.rs=rust;.scss=scss;.sass=sass;.scala=scala;.shader=shaderlab;.sh=bash;.bash=bash;.zsh=bash;.ksh=bash;.sql=sql;.svelte=svelte;.swift=swift;.ts=typescript;.tsx=typescriptreact;.mts=typescript;.cts=typescript;.mtsx=typescriptreact;.ctsx=typescriptreact;.xml=xml;.xsl=xsl;.yaml=yaml;.yml=yaml;.mjs=javascript;.cjs=javascript;.vue=vue;.zig=zig;.zon=zig;.astro=astro;.ml=ocaml;.mli=ocaml;.tf=terraform;.tfvars=terraform-vars;.hcl=hcl;.nix=nix;.typ=typst;.typc=typst"; } // 124 entries
+
+fn tu_b36_digit(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    return b - 87;
+}
+
+fn tu_packed_val(packed: &string, index: i64) -> i64 {
+    let base: i64 = index * 4;
+    let v: i64 = 0;
+    let k: i64 = 0;
+    while k < 4 {
+        let b: i64 = PTR_BYTE_AT(STR_PTR(packed), base + k) as i64;
+        v = v * 36 + tu_b36_digit(b);
+        k = k + 1;
+    }
+    return v;
+}
+
+// OCaml in_ranges bisection over the packed (lo,hi) pairs.
+fn tu_in_ranges(packed: string, cp: i64) -> bool {
+    let count: i64 = (STR_LEN(packed) as i64) / 8;
+    let lo: i64 = 0;
+    let hi: i64 = count - 1;
+    let found: bool = false;
+    while !found && lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        let a: i64 = tu_packed_val(&packed, mid * 2);
+        let b: i64 = tu_packed_val(&packed, mid * 2 + 1);
+        if cp < a { hi = mid - 1; }
+        else if cp > b { lo = mid + 1; }
+        else { found = true; };
+    }
+    return found;
+}
+
+fn tu_is_extend(cp: i64) -> bool {
+    if cp >= 0x1F3FB && cp <= 0x1F3FF { return true; };
+    return tu_in_ranges(tu_extend_ranges_packed(), cp);
+}
+
+fn tu_is_spacing_mark(cp: i64) -> bool {
+    return tu_in_ranges(tu_spacing_mark_ranges_packed(), cp);
+}
+
+fn tu_is_prepend(cp: i64) -> bool {
+    return tu_in_ranges(tu_prepend_ranges_packed(), cp);
+}
+
+fn tu_is_control(cp: i64) -> bool {
+    if cp < 0x20 && cp != 0x0D && cp != 0x0A { return true; };
+    if cp >= 0x7F && cp <= 0x9F { return true; };
+    if cp == 0xAD || cp == 0x61C || cp == 0x180E { return true; };
+    if cp == 0x200B || (cp >= 0x200E && cp <= 0x200F) { return true; };
+    if cp >= 0x202A && cp <= 0x202E { return true; };
+    if cp >= 0x2060 && cp <= 0x2064 { return true; };
+    if cp >= 0x2066 && cp <= 0x206F { return true; };
+    if cp == 0xFEFF || (cp >= 0xFFF0 && cp <= 0xFFFB) { return true; };
+    return false;
+}
+
+fn tu_is_extended_pictographic(cp: i64) -> bool {
+    return tu_in_ranges(tu_extended_pictographic_ranges_packed(), cp);
+}
+
+fn tu_is_virama(cp: i64) -> bool {
+    let packed: string = tu_virama_packed();
+    let count: i64 = (STR_LEN(packed) as i64) / 4;
+    let i: i64 = 0;
+    while i < count {
+        if tu_packed_val(&packed, i) == cp { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// jamo classes: 0 Other, 1 L, 2 V, 3 T, 4 LV, 5 LVT
+// (V is tested before T, exactly as the original).
+fn tu_jamo_class(cp: i64) -> i64 {
+    if (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0xA960 && cp <= 0xA97C) {
+        return 1;
+    };
+    if (cp >= 0x1160 && cp <= 0x11FF) || (cp >= 0xD7B0 && cp <= 0xD7C6) {
+        return 2;
+    };
+    if (cp >= 0x11A8 && cp <= 0x11FF) || (cp >= 0xD7FB && cp <= 0xD7FF) {
+        return 3;
+    };
+    if cp >= 0xAC00 && cp <= 0xD7A3 {
+        if (cp - 0xAC00) % 28 == 0 { return 4; };
+        return 5;
+    };
+    return 0;
+}
+
+fn tu_ri_run_before(cps: &Vec<TuCp>, i: i64) -> i64 {
+    let count: i64 = 0;
+    let j: i64 = i - 1;
+    while j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if cp >= 0x1F1E6 && cp <= 0x1F1FF {
+            count = count + 1;
+            j = j - 1;
+        } else {
+            return count;
+        };
+    }
+    return count;
+}
+
+fn tu_emoji_zwj_before(cps: &Vec<TuCp>, i: i64) -> bool {
+    if i < 2 { return false; };
+    if cps[i - 1].cp != 0x200D { return false; };
+    let j: i64 = i - 2;
+    while j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if tu_is_extend(cp) {
+            j = j - 1;
+        } else {
+            return tu_is_extended_pictographic(cp);
+        };
+    }
+    return false;
+}
+
+fn tu_break_before(cps: &Vec<TuCp>, i: i64) -> bool {
+    if i == 0 { return true; };
+    let prev: i64 = cps[i - 1].cp;
+    let cp: i64 = cps[i].cp;
+    if prev == 0x0D && cp == 0x0A { return false; }; // GB3
+    if prev == 0x0D || prev == 0x0A || tu_is_control(prev) {
+        return true;
+    };
+    if cp == 0x0D || cp == 0x0A || tu_is_control(cp) { return true; };
+    let a: i64 = tu_jamo_class(prev);
+    let b: i64 = tu_jamo_class(cp);
+    if a == 1 && (b == 1 || b == 2 || b == 4 || b == 5) { return false; };
+    if (a == 4 || a == 2) && (b == 2 || b == 3) { return false; };
+    if (a == 5 || a == 3) && b == 3 { return false; };
+    if tu_is_extend(cp) || cp == 0x200D { return false; }; // GB9
+    if tu_is_spacing_mark(cp) { return false; }; // GB9a
+    if tu_is_prepend(prev) { return false; }; // GB9b
+    // GB9c: Indic consonant [Extend|Link]* Link x consonant
+    if tu_is_virama(prev) { return false; };
+    if tu_is_extend(prev) && i >= 2 && tu_is_virama(cps[i - 2].cp) {
+        return false;
+    };
+    if tu_emoji_zwj_before(cps, i) && tu_is_extended_pictographic(cp) {
+        return false; // GB11
+    };
+    if cp >= 0x1F1E6 && cp <= 0x1F1FF && prev >= 0x1F1E6
+        && prev <= 0x1F1FF && tu_ri_run_before(cps, i) % 2 == 1 {
+        return false; // GB12/GB13
+    };
+    return true;
+}
+
+fn tu_graphemes(s: Str) -> Vec<Str> {
+    let cps: Vec<TuCp> = tu_codepoints(s);
+    let clusters: Vec<Str> = Vec::new();
+    let current: Str = tu_s("");
+    let i: i64 = 0;
+    while i < len(cps) {
+        if tu_break_before(&cps, i) && tu_len(current) > 0 {
+            clusters.push(current);
+            current = tu_s("");
+        };
+        current = str_cat(current, cps[i].text);
+        i = i + 1;
+    }
+    if tu_len(current) > 0 { clusters.push(current); };
+    return clusters;
+}
+
+fn tu_is_wide(cp: i64) -> bool {
+    return tu_in_ranges(tu_wide_ranges_packed(), cp);
+}
+
+fn tu_cp_width(cp: i64) -> i64 {
+    if cp < 0x300 {
+        if cp == 0 || tu_is_control(cp) { return 0; };
+        return 1;
+    };
+    if cp >= 0x4E00 && cp <= 0x9FFF { return 2; };
+    if cp == 0x200D || cp == 0x200C || tu_is_control(cp) { return 0; };
+    if tu_is_extend(cp) { return 0; };
+    if cp >= 0x1160 && cp <= 0x11FF { return 0; };
+    if tu_is_wide(cp) { return 2; };
+    if cp == 0x29C9 { return 2; };
+    return 1;
+}
+
+fn tu_grapheme_width(g: Str) -> i64 {
+    let cps: Vec<TuCp> = tu_codepoints(g);
+    let has_zwj: bool = false;
+    let has_keycap: bool = false;
+    let has_vs16: bool = false;
+    let has_ri: bool = false;
+    let has_picto: bool = false;
+    let sum: i64 = 0;
+    let i: i64 = 0;
+    while i < len(cps) {
+        let cp: i64 = cps[i].cp;
+        if cp == 0x200D { has_zwj = true; };
+        if cp == 0x20E3 { has_keycap = true; };
+        if cp == 0xFE0F { has_vs16 = true; };
+        if cp >= 0x1F1E6 && cp <= 0x1F1FF { has_ri = true; };
+        if tu_is_extended_pictographic(cp) { has_picto = true; };
+        sum = sum + tu_cp_width(cp);
+        i = i + 1;
+    }
+    if has_zwj { return 2; };
+    if has_keycap { return 2; };
+    if has_vs16 {
+        if has_picto { return 2; };
+        return sum;
+    };
+    if has_ri { return 2; };
+    return sum;
+}
+
+fn tu_strip_ansi(s: Str) -> Str {
+    let n: i64 = tu_len(s);
+    let out: Str = tu_s("");
+    let i: i64 = 0;
+    while i < n {
+        if tu_byte(s, i) == 27 && i + 1 < n && tu_byte(s, i + 1) == 91 {
+            // CSI: skip through the final byte 0x40..0x7E
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                let c: i64 = tu_byte(s, j);
+                j = j + 1;
+                if c >= 0x40 && c <= 0x7E { done = true; };
+            }
+            i = j;
+        } else if tu_byte(s, i) == 27 && i + 1 < n
+            && tu_byte(s, i + 1) == 93 {
+            // OSC: skip through BEL or ST (ESC \)
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                if tu_byte(s, j) == 7 {
+                    j = j + 1;
+                    done = true;
+                } else if tu_byte(s, j) == 27 && j + 1 < n
+                    && tu_byte(s, j + 1) == 92 {
+                    j = j + 2;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            i = j;
+        } else {
+            out = str_cat(out, tu_sub(s, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn tu_string_width(s: Str) -> i64 {
+    let n: i64 = tu_len(s);
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        if tu_byte(s, i) == 27 && i + 1 < n && tu_byte(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                let c: i64 = tu_byte(s, j);
+                j = j + 1;
+                if c >= 0x40 && c <= 0x7E { done = true; };
+            }
+            i = j;
+        } else if tu_byte(s, i) == 27 && i + 1 < n
+            && tu_byte(s, i + 1) == 93 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                if tu_byte(s, j) == 7 {
+                    j = j + 1;
+                    done = true;
+                } else if tu_byte(s, j) == 27 && j + 1 < n
+                    && tu_byte(s, j + 1) == 92 {
+                    j = j + 2;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            i = j;
+        } else {
+            let d: TuDecode = tu_decode(s, i);
+            if d.cp == 0x200D || d.cp == 0x20E3 || d.cp == 0xFE0F
+                || (d.cp >= 0x1F1E6 && d.cp <= 0x1F1FF) {
+                let gs: Vec<Str> = tu_graphemes(tu_strip_ansi(s));
+                let total: i64 = 0;
+                let k: i64 = 0;
+                while k < len(gs) {
+                    total = total + tu_grapheme_width(gs[k]);
+                    k = k + 1;
+                }
+                return total;
+            };
+            acc = acc + tu_cp_width(d.cp);
+            i = i + d.step;
+        };
+    }
+    return acc;
+}
+
+// ---- util/locale.ts ----
+
+fn tu_titlecase(s: Str) -> Str {
+    let out: Str = tu_s("");
+    let word: bool = false;
+    let i: i64 = 0;
+    while i < tu_len(s) {
+        let c: i64 = tu_byte(s, i);
+        let is_word: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+            || (c >= 48 && c <= 57) || c == 95;
+        let o: i64 = c;
+        if is_word && !word && c >= 97 && c <= 122 { o = c - 32; };
+        out = str_cat(out, tu_byte_str(o));
+        word = is_word;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tu_locale_number(num: f64) -> Str {
+    if num >= 999950.0 {
+        return str_cat(tu_format_f1(num / 1000000.0), tu_s("M"));
+    };
+    if num >= 1000.0 {
+        return str_cat(tu_format_f1(num / 1000.0), tu_s("K"));
+    };
+    if tu_float_is_integer(num) {
+        return tu_int_str(tu_int_of_float(num));
+    };
+    return tu_string_of_float(num);
+}
+
+// Truncate to width visible cells; ANSI CSI/OSC sequences are
+// zero-width and pass through, a cut inside a styled segment
+// appends a reset.
+fn tu_take_width(s: Str, width: i64) -> Str {
+    if width <= 0 { return tu_s(""); };
+    if tu_string_width(s) <= width { return s; };
+    let n: i64 = tu_len(s);
+    let out: Str = tu_s("");
+    let used: i64 = 0;
+    let saw_escape: bool = false;
+    let stopped: bool = false;
+    let i: i64 = 0;
+    while !stopped && i < n {
+        if tu_byte(s, i) == 27 && i + 1 < n && tu_byte(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            while j < n && !(tu_byte(s, j) >= 0x40 && tu_byte(s, j) <= 0x7E) {
+                j = j + 1;
+            }
+            let stop: i64 = j + 1;
+            if stop > n { stop = n; };
+            out = str_cat(out, tu_sub(s, i, stop - i));
+            saw_escape = true;
+            i = stop;
+        } else if tu_byte(s, i) == 27 && i + 1 < n
+            && tu_byte(s, i + 1) == 93 {
+            let j: i64 = i + 2;
+            while j < n && tu_byte(s, j) != 7
+                && !(tu_byte(s, j) == 27 && j + 1 < n
+                     && tu_byte(s, j + 1) == 92) {
+                j = j + 1;
+            }
+            let stop: i64 = 0;
+            if j < n && tu_byte(s, j) == 27 {
+                stop = j + 2;
+            } else {
+                stop = j + 1;
+            };
+            if stop > n { stop = n; };
+            out = str_cat(out, tu_sub(s, i, stop - i));
+            saw_escape = true;
+            i = stop;
+        } else {
+            let j: i64 = i;
+            while j < n && tu_byte(s, j) != 27 { j = j + 1; }
+            let run: Str = tu_sub(s, i, j - i);
+            let gs: Vec<Str> = tu_graphemes(run);
+            let k: i64 = 0;
+            while k < len(gs) && !stopped {
+                let next: i64 = tu_string_width(gs[k]);
+                if used + next > width {
+                    stopped = true;
+                } else {
+                    out = str_cat(out, gs[k]);
+                    used = used + next;
+                };
+                k = k + 1;
+            }
+            i = j;
+        };
+    }
+    if saw_escape {
+        out = str_cat(out, str_cat(tu_byte_str(27), tu_s("[0m")));
+    };
+    return out;
+}
+
+fn tu_take_end_width(s: Str, width: i64) -> Str {
+    if width <= 0 { return tu_s(""); };
+    if tu_string_width(s) <= width { return s; };
+    let gs: Vec<Str> = tu_graphemes(s);
+    let used: i64 = 0;
+    let start: i64 = len(gs);
+    let i: i64 = len(gs) - 1;
+    let done: bool = false;
+    while i >= 0 && !done {
+        let next: i64 = tu_string_width(gs[i]);
+        if used + next > width {
+            done = true;
+        } else {
+            used = used + next;
+            start = i;
+            i = i - 1;
+        };
+    }
+    let out: Str = tu_s("");
+    let k: i64 = start;
+    while k < len(gs) {
+        out = str_cat(out, gs[k]);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn tu_truncate_basename(value: Str, max_width: i64) -> Str {
+    if tu_string_width(value) <= max_width { return value; };
+    if max_width <= 1 {
+        return tu_take_width(tu_s("…"), max_width);
+    };
+    let dot: i64 = tu_rindex_of(value, 46);
+    let has_dot: bool = dot > 0;
+    let extension: Str = tu_s("");
+    if has_dot {
+        extension = tu_sub(value, dot, tu_len(value) - dot);
+    };
+    let extension_width: i64 = tu_string_width(extension);
+    if extension_width >= max_width {
+        return str_cat(tu_s("…"),
+                       tu_take_end_width(extension, max_width - 1));
+    };
+    let stem: Str = value;
+    if has_dot { stem = tu_sub(value, 0, dot); };
+    return str_cat(
+        str_cat(tu_take_width(stem, max_width - extension_width - 1),
+                tu_s("…")),
+        extension);
+}
+
+// ui/file-path.tsx truncateFilePath: root + ellipsis + as many
+// trailing segments as fit.
+fn tu_is_sep(c: i64) -> bool { return c == 47 || c == 92; }
+fn tu_is_alpha(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+fn tu_truncate_file_path(value: Str, max_width: i64) -> Str {
+    if max_width <= 0 { return tu_s(""); };
+    if tu_string_width(value) <= max_width { return value; };
+    let vlen: i64 = tu_len(value);
+    // drive: Some((drive, sep))
+    let has_drive: bool = vlen >= 3 && tu_is_alpha(tu_byte(value, 0))
+        && tu_byte(value, 1) == 58 && tu_is_sep(tu_byte(value, 2));
+    let drive: Str = tu_s("");
+    let drive_sep: Str = tu_s("");
+    if has_drive {
+        drive = tu_sub(value, 0, 2);
+        drive_sep = tu_sub(value, 2, 1);
+    };
+    // unc: Some((prefix, host, sep, share))
+    let has_unc: bool = false;
+    let unc_prefix: Str = tu_s("");
+    let unc_host: Str = tu_s("");
+    let unc_sep: Str = tu_s("");
+    let unc_share: Str = tu_s("");
+    if vlen >= 2 && tu_is_sep(tu_byte(value, 0))
+        && tu_is_sep(tu_byte(value, 1)) {
+        let rest: Str = tu_sub(value, 2, vlen - 2);
+        let idx_slash: i64 = tu_index_of(rest, 47);
+        let idx_back: i64 = tu_index_of(rest, 92);
+        if idx_slash >= 0 || idx_back >= 0 {
+            let sep_at: i64 = idx_slash;
+            if sep_at < 0 || (idx_back >= 0 && idx_back < sep_at) {
+                sep_at = idx_back;
+            };
+            let host: Str = tu_sub(rest, 0, sep_at);
+            let after: Str = tu_sub(rest, sep_at + 1,
+                                     tu_len(rest) - sep_at - 1);
+            let a2: i64 = tu_index_of(after, 47);
+            let b2: i64 = tu_index_of(after, 92);
+            let share_end: i64 = -1;
+            if a2 >= 0 { share_end = a2; };
+            if b2 >= 0 && (share_end < 0 || b2 < share_end) {
+                share_end = b2;
+            };
+            if tu_len(host) > 0 && share_end != 0 {
+                let share: Str = after;
+                if share_end >= 0 {
+                    share = tu_sub(after, 0, share_end);
+                };
+                if tu_len(share) > 0 {
+                    has_unc = true;
+                    unc_prefix = tu_sub(value, 0, 2);
+                    unc_host = host;
+                    unc_sep = tu_sub(rest, sep_at, 1);
+                    unc_share = share;
+                };
+            };
+        };
+    };
+    let windows: bool = has_drive || has_unc
+        || (!tu_contains_byte(value, 47) && tu_contains_byte(value, 92));
+    let separator: Str = tu_s("/");
+    if has_drive {
+        separator = drive_sep;
+    } else if has_unc && tu_eq(unc_prefix, tu_s("//")) {
+        separator = tu_s("/");
+    } else if windows {
+        separator = tu_s("\\");
+    };
+    let root: Str = tu_s("");
+    let source: Str = value;
+    if has_drive {
+        root = str_cat(drive, drive_sep);
+        source = tu_sub(value, 3, vlen - 3);
+    } else if has_unc {
+        root = str_cat(str_cat(str_cat(str_cat(unc_prefix, unc_host),
+                                       unc_sep), unc_share), unc_sep);
+        let consumed: i64 = tu_len(root);
+        if consumed > vlen { consumed = vlen; };
+        source = tu_sub(value, consumed, vlen - consumed);
+    } else if vlen > 0 && tu_byte(value, 0) == 47 {
+        root = tu_s("/");
+        source = tu_sub(value, 1, vlen - 1);
+    };
+    let segments: Vec<Str> = tu_split_on_char(source, tu_byte(separator, 0));
+    if windows {
+        let other: i64 = 47;
+        if tu_eq(separator, tu_s("/")) { other = 92; };
+        let flat: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(segments) {
+            let parts: Vec<Str> = tu_split_on_char(segments[i], other);
+            let j: i64 = 0;
+            while j < len(parts) {
+                flat.push(parts[j]);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        segments = flat;
+    };
+    let filtered: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(segments) {
+        if tu_len(segments[i]) > 0 { filtered.push(segments[i]); };
+        i = i + 1;
+    }
+    segments = filtered;
+    let basename: Str = value;
+    if len(segments) > 0 { basename = segments[len(segments) - 1]; };
+    if len(segments) < 2 {
+        let root_width: i64 = tu_string_width(root);
+        if root_width >= max_width {
+            return tu_take_width(root, max_width);
+        };
+        return str_cat(root,
+            tu_truncate_basename(basename, max_width - root_width));
+    };
+    let prefix: Str = str_cat(str_cat(root, tu_s("…")), separator);
+    let basename_width: i64 = max_width - tu_string_width(prefix);
+    if basename_width <= 0 {
+        return tu_take_width(prefix, max_width);
+    };
+    let compact: Str = tu_truncate_basename(basename, basename_width);
+    if !tu_eq(compact, basename) {
+        return str_cat(prefix, compact);
+    };
+    let separator_width: i64 = tu_string_width(separator);
+    // selected segments, built front-to-back via prepend list
+    let selected: Vec<Str> = Vec::new();
+    selected.push(basename);
+    let width: i64 = tu_string_width(str_cat(prefix, basename));
+    let idx: i64 = len(segments) - 2;
+    let done: bool = false;
+    while idx >= 0 && !done {
+        let segment: Str = segments[idx];
+        let next: i64 = tu_string_width(segment) + separator_width;
+        if width + next > max_width {
+            let available: i64 = max_width - width - separator_width;
+            if available > 1 {
+                let head: Str = str_cat(
+                    tu_take_width(segment, available - 1), tu_s("…"));
+                // prepend head
+                let rebuilt: Vec<Str> = Vec::new();
+                rebuilt.push(head);
+                let k: i64 = 0;
+                while k < len(selected) {
+                    rebuilt.push(selected[k]);
+                    k = k + 1;
+                }
+                selected = rebuilt;
+            };
+            done = true;
+        } else {
+            let rebuilt: Vec<Str> = Vec::new();
+            rebuilt.push(segment);
+            let k: i64 = 0;
+            while k < len(selected) {
+                rebuilt.push(selected[k]);
+                k = k + 1;
+            }
+            selected = rebuilt;
+            width = width + next;
+            idx = idx - 1;
+        };
+    }
+    return str_cat(prefix, tu_join(&selected, separator));
+}
+
+// Soft-wrap text into visual rows of at most width cells;
+// returns (start, stop) byte ranges.
+fn tu_wrap_rows(width_in: i64, text: Str) -> Vec<TuIntPair> {
+    let width: i64 = width_in;
+    if width < 1 { width = 1; };
+    let n: i64 = tu_len(text);
+    let rows: Vec<TuIntPair> = Vec::new();
+    let ls: i64 = 0;
+    let more: bool = true;
+    while more {
+        let le: i64 = tu_index_from(text, ls, 10);
+        if le < 0 { le = n; };
+        // graphemes of text[ls..le] with byte positions
+        let gs: Vec<Str> = tu_graphemes(tu_sub(text, ls, le - ls));
+        let row_start: i64 = ls;
+        let row_w: i64 = 0;
+        let last_break: i64 = ls;
+        let pos: i64 = ls;
+        let gi: i64 = 0;
+        let line_done: bool = false;
+        while !line_done {
+            if gi >= len(gs) {
+                rows.push(TuIntPair { a: row_start, b: le });
+                line_done = true;
+            } else {
+                let g: Str = gs[gi];
+                let w: i64 = tu_grapheme_width(g);
+                if row_w + w > width && pos > row_start {
+                    if last_break > row_start && last_break <= pos {
+                        rows.push(TuIntPair { a: row_start, b: last_break });
+                        row_start = last_break;
+                        row_w = tu_string_width(
+                            tu_sub(text, row_start, pos - row_start));
+                        last_break = row_start;
+                        // reprocess same grapheme
+                    } else {
+                        rows.push(TuIntPair { a: row_start, b: pos });
+                        row_start = pos;
+                        row_w = 0;
+                        last_break = pos;
+                    };
+                } else {
+                    row_w = row_w + w;
+                    if tu_eq(g, tu_s(" ")) { last_break = pos + 1; };
+                    pos = pos + tu_len(g);
+                    gi = gi + 1;
+                };
+            };
+        }
+        if le < n {
+            ls = le + 1;
+        } else {
+            more = false;
+        };
+    }
+    return rows;
+}
+
+fn tu_wrap_cursor(width_in: i64, text: Str, cursor_in: i64) -> TuIntPair {
+    let width: i64 = width_in;
+    if width < 1 { width = 1; };
+    let cursor: i64 = cursor_in;
+    if cursor < 0 { cursor = 0; };
+    if cursor > tu_len(text) { cursor = tu_len(text); };
+    let rows: Vec<TuIntPair> = tu_wrap_rows(width, text);
+    let index: i64 = 0;
+    while index < len(rows) {
+        let start: i64 = rows[index].a;
+        let stop: i64 = rows[index].b;
+        let next_start: i64 = tu_len(text) + 1;
+        let is_last: bool = index + 1 >= len(rows);
+        if !is_last { next_start = rows[index + 1].a; };
+        if cursor < next_start || is_last {
+            let upto: i64 = cursor;
+            if upto > stop { upto = stop; };
+            let col: i64 = tu_string_width(
+                tu_sub(text, start, upto - start));
+            return TuIntPair { a: index, b: col };
+        };
+        index = index + 1;
+    }
+    return TuIntPair { a: 0, b: 0 };
+}
+
+fn tu_truncate_width(s: Str, width: i64) -> Str {
+    if width <= 0 { return tu_s(""); };
+    if tu_string_width(s) <= width { return s; };
+    if width == 1 { return tu_s("…"); };
+    return str_cat(tu_take_width(s, width - 1), tu_s("…"));
+}
+
+fn tu_truncate_middle(s: Str, max_length: i64) -> Str {
+    let chars: Vec<Str> = tu_graphemes(s);
+    let clen: i64 = len(chars);
+    if max_length <= 0 { return tu_s(""); };
+    if clen <= max_length { return s; };
+    let keep_start: i64 = (max_length - 1 + 1) / 2;
+    let keep_end: i64 = (max_length - 1) / 2;
+    let out: Str = tu_s("");
+    let i: i64 = 0;
+    while i < keep_start && i < clen {
+        out = str_cat(out, chars[i]);
+        i = i + 1;
+    }
+    out = str_cat(out, tu_s("…"));
+    if keep_end > 0 {
+        let j: i64 = clen - keep_end;
+        while j < clen {
+            out = str_cat(out, chars[j]);
+            j = j + 1;
+        }
+    };
+    return out;
+}
+
+// ---- util/path-format.ts ----
+
+fn tu_windows_path(s: Str) -> bool {
+    if tu_len(s) >= 3 && tu_is_alpha(tu_byte(s, 0))
+        && tu_byte(s, 1) == 58
+        && (tu_byte(s, 2) == 92 || tu_byte(s, 2) == 47) {
+        return true;
+    };
+    return tu_starts_with(tu_s("\\\\"), s);
+}
+
+fn tu_normalize_segments(segments: Vec<Str>) -> Vec<Str> {
+    let acc: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(segments) {
+        let seg: Str = segments[i];
+        if tu_len(seg) == 0 || tu_eq(seg, tu_s(".")) {
+            // skip
+        } else if tu_eq(seg, tu_s("..")) {
+            if len(acc) > 0 {
+                // pop last: rebuild without it
+                let rebuilt: Vec<Str> = Vec::new();
+                let k: i64 = 0;
+                while k < len(acc) - 1 {
+                    rebuilt.push(acc[k]);
+                    k = k + 1;
+                }
+                acc = rebuilt;
+            };
+        } else {
+            acc.push(seg);
+        };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn tu_split_path(windows: bool, s: Str) -> Vec<Str> {
+    if windows {
+        let converted: Str = tu_replace_all(tu_s("/"), tu_s("\\"), s);
+        return tu_split_on_char(converted, 92);
+    };
+    return tu_split_on_char(s, 47);
+}
+
+fn tu_join_path(windows: bool, segments: &Vec<Str>) -> Str {
+    if windows { return tu_join(segments, tu_s("\\")); };
+    return tu_join(segments, tu_s("/"));
+}
+
+struct TuAbsParts {
+    root: Str,
+    segments: Vec<Str>,
+}
+
+fn tu_absolute_parts(windows: bool, s: Str) -> TuAbsParts {
+    if windows {
+        let drive: Str = tu_s("");
+        if tu_len(s) >= 2 && tu_byte(s, 1) == 58 {
+            drive = tu_sub(s, 0, 2);
+        };
+        let rest: Str = s;
+        if tu_len(drive) > 0 {
+            rest = tu_sub(s, 2, tu_len(s) - 2);
+        };
+        let segs: Vec<Str> = tu_split_path(true, rest);
+        return TuAbsParts {
+            root: drive, segments: tu_normalize_segments(segs) };
+    };
+    let segs: Vec<Str> = tu_split_path(false, s);
+    return TuAbsParts {
+        root: tu_s(""), segments: tu_normalize_segments(segs) };
+}
+
+fn tu_is_absolute(windows: bool, s: Str) -> bool {
+    if windows {
+        return tu_windows_path(s) || tu_starts_with(tu_s("\\"), s);
+    };
+    return tu_starts_with(tu_s("/"), s);
+}
+
+fn tu_resolve_path(windows: bool, base: Str, input: Str) -> TuAbsParts {
+    if tu_is_absolute(windows, input) {
+        return tu_absolute_parts(windows, input);
+    };
+    let base_parts: TuAbsParts = tu_absolute_parts(windows, base);
+    let combined: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(base_parts.segments) {
+        combined.push(base_parts.segments[i]);
+        i = i + 1;
+    }
+    let input_segs: Vec<Str> = tu_split_path(windows, input);
+    let j: i64 = 0;
+    while j < len(input_segs) {
+        combined.push(input_segs[j]);
+        j = j + 1;
+    }
+    return TuAbsParts {
+        root: base_parts.root,
+        segments: tu_normalize_segments(combined) };
+}
+
+fn tu_relative_segments(from_segments: Vec<Str>, to_segments: Vec<Str>)
+    -> Vec<Str> {
+    let common: i64 = 0;
+    while common < len(from_segments) && common < len(to_segments)
+        && tu_eq(from_segments[common], to_segments[common]) {
+        common = common + 1;
+    }
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = common;
+    while i < len(from_segments) {
+        out.push(tu_s(".."));
+        i = i + 1;
+    }
+    let j: i64 = common;
+    while j < len(to_segments) {
+        out.push(to_segments[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn tu_abbreviate_home(home: Str, input: Str) -> Str {
+    if tu_len(home) == 0 { return input; };
+    let windows: bool = tu_windows_path(home);
+    let home_parts: TuAbsParts = tu_absolute_parts(windows, home);
+    let input_parts: TuAbsParts = tu_absolute_parts(windows, input);
+    if !tu_eq(home_parts.root, input_parts.root) { return input; };
+    let relative: Vec<Str> = tu_relative_segments(
+        home_parts.segments, input_parts.segments);
+    if len(relative) == 0 { return tu_s("~"); };
+    if tu_eq(relative[0], tu_s("..")) { return input; };
+    return str_cat(tu_s("~/"), tu_join(&relative, tu_s("/")));
+}
+
+fn tu_format_path(home: Option<Str>, forward_slashes: bool, base: Str,
+                  input: Option<Str>) -> Str {
+    let input_str: Str = tu_s("");
+    match input {
+        None => { return tu_s(""); },
+        Some(v) => { input_str = v; }
+    };
+    if tu_len(input_str) == 0 { return tu_s(""); };
+    let windows: bool = tu_windows_path(base);
+    if !windows && tu_windows_path(input_str) {
+        if forward_slashes {
+            return tu_replace_all(tu_s("\\"), tu_s("/"), input_str);
+        };
+        return input_str;
+    };
+    let resolved: TuAbsParts = tu_resolve_path(windows, base, input_str);
+    let base_parts: TuAbsParts = tu_absolute_parts(windows, base);
+    let relative: Vec<Str> = tu_relative_segments(
+        base_parts.segments, tu_clone_strs(&resolved.segments));
+    let absolute_string: Str = tu_s("");
+    if windows {
+        absolute_string = str_cat(
+            str_cat(resolved.root, tu_s("\\")),
+            tu_join_path(true, &resolved.segments));
+    } else {
+        absolute_string = str_cat(tu_s("/"),
+            tu_join_path(false, &resolved.segments));
+    };
+    let formatted: Str = tu_s("");
+    if len(relative) == 0 {
+        formatted = tu_s(".");
+    } else if tu_eq(relative[0], tu_s("..")) {
+        match home {
+            Some(h) => { formatted = tu_abbreviate_home(h, absolute_string); },
+            None => { formatted = absolute_string; }
+        };
+    } else {
+        formatted = tu_join_path(windows, &relative);
+    };
+    if forward_slashes {
+        return tu_replace_all(tu_s("\\"), tu_s("/"), formatted);
+    };
+    return formatted;
+}
+
+// ---- util/filetype.ts ----
+
+fn tu_language_lookup(ext: Str) -> Option<Str> {
+    let packed: Str = tu_s(tu_language_extensions_packed());
+    let entries: Vec<Str> = tu_split_on_char(packed, 59);
+    let i: i64 = 0;
+    while i < len(entries) {
+        let eq: i64 = tu_index_of(entries[i], 61);
+        let key: Str = tu_sub(entries[i], 0, eq);
+        if tu_eq(key, ext) {
+            return Some(tu_sub(entries[i], eq + 1,
+                               tu_len(entries[i]) - eq - 1));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn tu_filetype(input: Option<Str>) -> Option<Str> {
+    let input_str: Str = tu_s("");
+    match input {
+        None => { return Some(tu_s("none")); },
+        Some(v) => { input_str = v; }
+    };
+    if tu_len(input_str) == 0 { return Some(tu_s("none")); };
+    let base: Str = input_str;
+    let slash: i64 = tu_rindex_of(input_str, 47);
+    if slash >= 0 {
+        base = tu_sub(input_str, slash + 1, tu_len(input_str) - slash - 1);
+    };
+    let ext: Str = base;
+    let dot: i64 = tu_rindex_of(base, 46);
+    if dot > 0 {
+        ext = tu_sub(base, dot, tu_len(base) - dot);
+    };
+    match tu_language_lookup(ext) {
+        Some(lang) => {
+            if tu_eq(lang, tu_s("typescriptreact"))
+                || tu_eq(lang, tu_s("javascriptreact"))
+                || tu_eq(lang, tu_s("javascript")) {
+                return Some(tu_s("typescript"));
+            };
+            return Some(lang);
+        },
+        None => { return None; }
+    };
+}
+
+// ---- util/marquee.ts ----
+
+fn tu_marquee_gap() -> Str { return tu_s(" · "); }
+fn tu_marquee_cycle_width(value: Str) -> i64 {
+    return tu_string_width(str_cat(value, tu_marquee_gap()));
+}
+fn tu_marquee_overflows(value: Str, width: i64) -> bool {
+    return tu_string_width(value) > width;
+}
+
+struct TuMarqueePart {
+    value: Str,
+    separator: bool,
+}
+
+fn tu_marquee_text_parts(value: Str, width: i64, offset: i64)
+    -> Vec<TuMarqueePart> {
+    let out: Vec<TuMarqueePart> = Vec::new();
+    if width <= 0 { return out; };
+    if tu_string_width(value) <= width || offset <= 0 {
+        let gs: Vec<Str> = tu_graphemes(tu_take_width(value, width));
+        let i: i64 = 0;
+        while i < len(gs) {
+            out.push(TuMarqueePart { value: gs[i], separator: false });
+            i = i + 1;
+        }
+        return out;
+    };
+    let loop_parts: Vec<TuMarqueePart> = Vec::new();
+    let gs: Vec<Str> = tu_graphemes(value);
+    let i: i64 = 0;
+    while i < len(gs) {
+        loop_parts.push(TuMarqueePart { value: gs[i], separator: false });
+        i = i + 1;
+    }
+    let gap_gs: Vec<Str> = tu_graphemes(tu_marquee_gap());
+    let j: i64 = 0;
+    while j < len(gap_gs) {
+        loop_parts.push(TuMarqueePart {
+            value: gap_gs[j], separator: tu_eq(gap_gs[j], tu_s("·")) });
+        j = j + 1;
+    }
+    let cursor: i64 = offset % tu_marquee_cycle_width(value);
+    // parts = loop @ loop
+    let parts: Vec<TuMarqueePart> = Vec::new();
+    let a: i64 = 0;
+    while a < len(loop_parts) {
+        parts.push(loop_parts[a]);
+        a = a + 1;
+    }
+    let b: i64 = 0;
+    while b < len(loop_parts) {
+        parts.push(loop_parts[b]);
+        b = b + 1;
+    }
+    let start: i64 = 0;
+    let wsum: i64 = 0;
+    let scanning: bool = true;
+    while scanning {
+        if start >= len(parts) || wsum >= cursor {
+            scanning = false;
+        } else {
+            wsum = wsum + tu_string_width(parts[start].value);
+            start = start + 1;
+        };
+    }
+    let count: i64 = 0;
+    let used: i64 = 0;
+    let idx: i64 = start;
+    let taking: bool = true;
+    while taking {
+        if idx >= len(parts) {
+            taking = false;
+        } else {
+            let next: i64 = tu_string_width(parts[idx].value);
+            if used + next > width {
+                taking = false;
+            } else {
+                count = count + 1;
+                used = used + next;
+                idx = idx + 1;
+            };
+        };
+    }
+    let k: i64 = 0;
+    while k < count {
+        out.push(parts[start + k]);
+        k = k + 1;
+    }
+    return out;
+}
+
+fn tu_marquee_text(value: Str, width: i64, offset: i64) -> Str {
+    let parts: Vec<TuMarqueePart> = tu_marquee_text_parts(value, width, offset);
+    let out: Str = tu_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        out = str_cat(out, parts[i].value);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- util/connected-provider.ts ----
+
+struct TuProviderStatus {
+    provider_id: Str,
+    status: Option<Str>,
+}
+
+fn tu_has_connected_provider(counts: Vec<i64>, provider_ids: Vec<Str>,
+                             models: Vec<TuProviderStatus>) -> bool {
+    let i: i64 = 0;
+    while i < len(counts) {
+        if counts[i] > 0 { return true; };
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(models) {
+        let deprecated: bool = false;
+        match models[j].status {
+            Some(st) => { deprecated = tu_eq(st, tu_s("deprecated")); },
+            None => { }
+        };
+        if !tu_eq(models[j].provider_id, tu_s("opencode")) && !deprecated {
+            let k: i64 = 0;
+            while k < len(provider_ids) {
+                if tu_eq(provider_ids[k], models[j].provider_id) {
+                    return true;
+                };
+                k = k + 1;
+            }
+        };
+        j = j + 1;
+    }
+    return false;
+}
+
+// ---- util/model.ts ----
+
+struct TuModelRef {
+    provider_id: Str,
+    model_id: Str,
+    variant: Option<Str>,
+}
+
+fn tu_parse_model(value: Str) -> TuModelRef {
+    let parts: Vec<Str> = tu_split_on_char(value, 47);
+    // split_on_char never returns [] (OCaml's [] case is dead)
+    let rest: Vec<Str> = Vec::new();
+    let i: i64 = 1;
+    while i < len(parts) {
+        rest.push(parts[i]);
+        i = i + 1;
+    }
+    return TuModelRef {
+        provider_id: parts[0],
+        model_id: tu_join(&rest, tu_s("/")),
+        variant: None };
+}
+
+fn tu_format_model_ref(model: TuModelRef) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(model.provider_id);
+    parts.push(model.model_id);
+    match model.variant {
+        Some(v) => { parts.push(v); },
+        None => { }
+    };
+    return tu_join(&parts, tu_s("/"));
+}
+
+struct TuModelName {
+    provider_id: Str,
+    id: Str,
+    name: Str,
+}
+
+fn tu_switch_label(models: Option<Vec<TuModelName>>,
+                   previous: Option<TuModelRef>, model: TuModelRef)
+    -> Str {
+    let same: bool = false;
+    match previous {
+        Some(prev) => {
+            same = tu_eq(prev.provider_id, model.provider_id)
+                && tu_eq(prev.model_id, model.model_id);
+        },
+        None => { }
+    };
+    if same {
+        let variant: Str = tu_s("default");
+        match model.variant {
+            Some(v) => { variant = v; },
+            None => { }
+        };
+        return str_cat(tu_s("Switched variant to "), variant);
+    };
+    let display: Option<Str> = None;
+    match models {
+        Some(list) => {
+            let i: i64 = 0;
+            let found: bool = false;
+            while i < len(list) && !found {
+                if tu_eq(list[i].provider_id, model.provider_id)
+                    && tu_eq(list[i].id, model.model_id) {
+                    display = Some(list[i].name);
+                    found = true;
+                };
+                i = i + 1;
+            }
+        },
+        None => { }
+    };
+    match display {
+        None => {
+            return str_cat(tu_s("Switched model to "),
+                           tu_format_model_ref(model));
+        },
+        Some(name) => {
+            let variant: Str = tu_s("");
+            match model.variant {
+                Some(v) => {
+                    if !tu_eq(v, tu_s("default")) {
+                        variant = str_cat(str_cat(tu_s(" ("), v), tu_s(")"));
+                    };
+                },
+                None => { }
+            };
+            return str_cat(str_cat(tu_s("Switched model to "), name), variant);
+        }
+    };
+}
+
+// ---- util/session.ts ----
+
+struct TuSessionNode {
+    id: Str,
+    parent_id: Option<Str>,
+}
+
+struct TuSessionFamilyEntry {
+    session: TuSessionNode,
+    prefix: Str,
+}
+
+fn tu_session_by_id(sessions: Vec<TuSessionNode>, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(sessions) {
+        if tu_eq(sessions[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn tu_session_family(sessions: Vec<TuSessionNode>, session_id: Str)
+    -> Vec<TuSessionFamilyEntry> {
+    let out: Vec<TuSessionFamilyEntry> = Vec::new();
+    let cur_idx: i64 = tu_session_by_id(sessions, session_id);
+    if cur_idx < 0 { return out; };
+    // walk to the root
+    let root_idx: i64 = cur_idx;
+    let climbing: bool = true;
+    while climbing {
+        match sessions[root_idx].parent_id {
+            Some(parent) => {
+                let pidx: i64 = tu_session_by_id(sessions, parent);
+                if pidx >= 0 {
+                    root_idx = pidx;
+                } else {
+                    climbing = false;
+                };
+            },
+            None => { climbing = false; }
+        };
+    }
+    // iterative DFS with explicit frame stack: each frame is a
+    // node whose children are being walked.
+    // Frame: node index, ancestors (last-flags), next child slot.
+    tu_session_walk(sessions, sessions[root_idx].id, &out);
+    return out;
+}
+
+struct TuWalkFrame {
+    parent_id: Str,
+    ancestors: Vec<bool>,
+    child_pos: i64,
+    total: i64,
+}
+
+fn tu_session_children(sessions: Vec<TuSessionNode>, parent_id: Str)
+    -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sessions) {
+        match sessions[i].parent_id {
+            Some(p) => {
+                if tu_eq(p, parent_id) { out.push(i); };
+            },
+            None => { }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tu_session_walk(sessions: Vec<TuSessionNode>, root_id: Str,
+                   out: &Vec<TuSessionFamilyEntry>) {
+    // The original walk(parent_id, ancestors) emits each child
+    // then recurses into it before the next sibling. Frames
+    // carry the child list position; ancestors is the last-flag
+    // list of the frame's own level chain.
+    let stack: Vec<TuWalkFrame> = Vec::new();
+    let root_children: Vec<i64> = tu_session_children(sessions, root_id);
+    stack.push(TuWalkFrame {
+        parent_id: root_id, ancestors: Vec::new(),
+        child_pos: 0, total: len(root_children) });
+    while len(stack) > 0 {
+        let top: i64 = len(stack) - 1;
+        let children: Vec<i64> = tu_session_children(
+            sessions, stack[top].parent_id);
+        if stack[top].child_pos >= len(children) {
+            // pop
+            let rebuilt: Vec<TuWalkFrame> = Vec::new();
+            let k: i64 = 0;
+            while k < top {
+                rebuilt.push(stack[k]);
+                k = k + 1;
+            }
+            stack = rebuilt;
+        } else {
+            let index: i64 = stack[top].child_pos;
+            let total: i64 = stack[top].total;
+            let ancestors: Vec<bool> = stack[top].ancestors;
+            stack[top].child_pos = index + 1;
+            let node_idx: i64 = children[index];
+            let last: bool = index == total - 1;
+            let prefix: Str = tu_s("");
+            if len(ancestors) > 0 {
+                let a: i64 = 1;
+                while a < len(ancestors) {
+                    if ancestors[a] {
+                        prefix = str_cat(prefix, tu_s("   "));
+                    } else {
+                        prefix = str_cat(prefix, tu_s("│  "));
+                    };
+                    a = a + 1;
+                }
+                if last {
+                    prefix = str_cat(prefix, tu_s("└─ "));
+                } else {
+                    prefix = str_cat(prefix, tu_s("├─ "));
+                };
+            };
+            out.push(TuSessionFamilyEntry {
+                session: sessions[node_idx], prefix: prefix });
+            let child_ancestors: Vec<bool> = Vec::new();
+            let a2: i64 = 0;
+            while a2 < len(ancestors) {
+                child_ancestors.push(ancestors[a2]);
+                a2 = a2 + 1;
+            }
+            child_ancestors.push(last);
+            let grand: Vec<i64> = tu_session_children(
+                sessions, sessions[node_idx].id);
+            stack.push(TuWalkFrame {
+                parent_id: sessions[node_idx].id,
+                ancestors: child_ancestors,
+                child_pos: 0, total: len(grand) });
+        };
+    }
+}
+
+struct TuJob {
+    kind: Str,
+    job_id: Str,
+    session_id: Str,
+    child_session_id: Option<Str>,
+    title: Option<Str>,
+}
+
+// parent_map is the scripted parent_id function (first match
+// wins, unmapped -> None).
+fn tu_owned_jobs(jobs: Vec<TuJob>, session_id: Str,
+                 parent_map: Vec<TuPair>) -> Vec<TuJob> {
+    let out: Vec<TuJob> = Vec::new();
+    let i: i64 = 0;
+    while i < len(jobs) {
+        let job: TuJob = jobs[i];
+        let current: Option<Str> = None;
+        if tu_eq(job.kind, tu_s("subagent")) {
+            current = job.child_session_id;
+        } else {
+            current = Some(job.session_id);
+        };
+        let seen: Vec<Str> = Vec::new();
+        let owned: bool = false;
+        let walking: bool = true;
+        while walking {
+            match current {
+                None => { walking = false; },
+                Some(cur) => {
+                    if tu_eq(cur, session_id) {
+                        owned = true;
+                        walking = false;
+                    } else {
+                        let in_seen: bool = false;
+                        let k: i64 = 0;
+                        while k < len(seen) {
+                            if tu_eq(seen[k], cur) { in_seen = true; };
+                            k = k + 1;
+                        }
+                        if in_seen {
+                            walking = false;
+                        } else {
+                            let next: Option<Str> = tu_assoc(&parent_map, cur);
+                            match next {
+                                Some(_) => { },
+                                None => {
+                                    if tu_eq(job.kind, tu_s("subagent")) {
+                                        match job.child_session_id {
+                                            Some(child) => {
+                                                if tu_eq(child, cur) {
+                                                    next = Some(job.session_id);
+                                                };
+                                            },
+                                            None => { }
+                                        };
+                                    };
+                                }
+                            };
+                            seen.push(cur);
+                            current = next;
+                        };
+                    };
+                }
+            };
+        }
+        if owned { out.push(job); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tu_script_label(codes: Vec<Str>, job: TuJob) -> Str {
+    if len(codes) > 0 {
+        let code: Str = codes[len(codes) - 1];
+        let lines: Vec<Str> = tu_split_on_char(code, 10);
+        let i: i64 = 0;
+        while i < len(lines) {
+            let trimmed: Str = tu_trim(lines[i]);
+            if tu_len(trimmed) > 0 { return trimmed; };
+            i = i + 1;
+        }
+    };
+    match job.title {
+        Some(t) => { return t; },
+        None => { return tu_s("Script"); }
+    };
+}
+
+fn tu_format_context_usage(tokens: i64, percent: Option<i64>) -> Str {
+    let value: Str = tu_locale_number(tokens as f64);
+    match percent {
+        None => { return value; },
+        Some(p) => {
+            return str_cat(str_cat(str_cat(value, tu_s(" (")),
+                                   tu_int_str(p)), tu_s("%)"));
+        }
+    };
+}
+
+// ---- util/diff.ts splitAddedPatch ----
+
+struct TuPatchChunk {
+    patch: Str,
+    lines: Vec<Str>,
+    rows: i64,
+}
+
+// OCaml int_of_string_opt on a digit run: None on overflow
+// past the 63-bit int range.
+fn tu_int_of_digits(s: Str) -> Option<i64> {
+    if tu_len(s) == 0 { return None; };
+    let v: i64 = 0;
+    let i: i64 = 0;
+    while i < tu_len(s) {
+        let c: i64 = tu_byte(s, i);
+        if c < 48 || c > 57 { return None; };
+        let d: i64 = c - 48;
+        if v > (4611686018427387903 - d) / 10 { return None; };
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    return Some(v);
+}
+
+fn tu_split_added_patch(patch: Str, size: i64)
+    -> Option<Vec<TuPatchChunk>> {
+    let lines_all: Vec<Str> = tu_split_on_char(patch, 10);
+    let header_index: i64 = -1;
+    let count: i64 = 0;
+    let i: i64 = 0;
+    while i < len(lines_all) && header_index < 0 {
+        let line: Str = lines_all[i];
+        if tu_starts_with(tu_s("@@ -0,0 +1,"), line) {
+            let after: Str = tu_sub(line, 11, tu_len(line) - 11);
+            let sp: i64 = tu_index_of(after, 32);
+            if sp >= 0 {
+                match tu_int_of_digits(tu_sub(after, 0, sp)) {
+                    Some(c) => {
+                        header_index = i;
+                        count = c;
+                    },
+                    None => { }
+                };
+            };
+        };
+        i = i + 1;
+    }
+    if header_index < 0 { return None; };
+    let body: Vec<Str> = Vec::new();
+    let j: i64 = header_index + 1;
+    while j < len(lines_all) {
+        body.push(lines_all[j]);
+        j = j + 1;
+    }
+    if len(body) > 0 && tu_len(body[len(body) - 1]) == 0 {
+        let rebuilt: Vec<Str> = Vec::new();
+        let k: i64 = 0;
+        while k < len(body) - 1 {
+            rebuilt.push(body[k]);
+            k = k + 1;
+        }
+        body = rebuilt;
+    };
+    let marker: Option<Str> = None;
+    if len(body) > 0
+        && tu_starts_with(tu_s("\\ No newline at end of file"),
+                          body[len(body) - 1]) {
+        marker = Some(body[len(body) - 1]);
+        let rebuilt: Vec<Str> = Vec::new();
+        let k: i64 = 0;
+        while k < len(body) - 1 {
+            rebuilt.push(body[k]);
+            k = k + 1;
+        }
+        body = rebuilt;
+    };
+    if len(body) != count { return None; };
+    let m: i64 = 0;
+    while m < len(body) {
+        if !tu_starts_with(tu_s("+"), body[m]) { return None; };
+        m = m + 1;
+    }
+    let prefix: Str = tu_s("");
+    if header_index > 0 {
+        let prefix_lines: Vec<Str> = Vec::new();
+        let k: i64 = 0;
+        while k < header_index {
+            prefix_lines.push(lines_all[k]);
+            k = k + 1;
+        }
+        prefix = str_cat(tu_join(&prefix_lines, tu_s("\n")), tu_s("\n"));
+    };
+    let chunks: i64 = (count + size - 1) / size;
+    let out: Vec<TuPatchChunk> = Vec::new();
+    let index: i64 = 0;
+    while index < chunks {
+        let start: i64 = index * size;
+        let slice: Vec<Str> = Vec::new();
+        let k: i64 = start;
+        while k < start + size && k < len(body) {
+            slice.push(body[k]);
+            k = k + 1;
+        }
+        let text: Str = str_cat(prefix,
+            str_cat(str_cat(str_cat(str_cat(tu_s("@@ -0,0 +"),
+                tu_int_str(start + 1)), tu_s(",")),
+                tu_int_str(len(slice))), tu_s(" @@\n")));
+        text = str_cat(text, tu_join(&slice, tu_s("\n")));
+        match marker {
+            Some(mk) => {
+                if start + size >= count {
+                    text = str_cat(str_cat(text, tu_s("\n")), mk);
+                };
+            },
+            None => { }
+        };
+        out.push(TuPatchChunk {
+            patch: text, lines: slice, rows: len(slice) });
+        index = index + 1;
+    }
+    return Some(out);
+}
+
+// ---- util/permission.ts (presentation subset) ----
+
+struct TuPermissionPresentation {
+    icon: Str,
+    title: Str,
+    lines: Vec<Str>,
+}
+
+fn tu_wildcard_directory(value: Str) -> Str {
+    let wildcard: i64 = tu_index_of(value, 42);
+    if wildcard < 0 { return value; };
+    let prefix: Str = tu_sub(value, 0, wildcard);
+    let all_slashes: bool = tu_len(prefix) > 0;
+    let i: i64 = 0;
+    while i < tu_len(prefix) {
+        if !tu_is_sep(tu_byte(prefix, i)) { all_slashes = false; };
+        i = i + 1;
+    }
+    let drive_root: bool = tu_len(prefix) == 3
+        && tu_byte(prefix, 1) == 58 && tu_is_sep(tu_byte(prefix, 2));
+    if all_slashes || drive_root { return prefix; };
+    let vlen: i64 = tu_len(prefix);
+    while vlen > 0 && tu_is_sep(tu_byte(prefix, vlen - 1)) {
+        vlen = vlen - 1;
+    }
+    return tu_sub(prefix, 0, vlen);
+}
+
+fn tu_meta(metadata: &Vec<TuPair>, key: string) -> Str {
+    match tu_assoc(metadata, tu_s(key)) {
+        Some(v) => { return v; },
+        None => { return tu_s(""); }
+    };
+}
+
+fn tu_permission_presentation(action: Str, resources: Vec<Str>,
+                              metadata: Vec<TuPair>)
+    -> TuPermissionPresentation {
+    if tu_eq(action, tu_s("external_directory")) {
+        let parent_dir: Str = tu_meta(&metadata, "parentDir");
+        let filepath: Str = tu_meta(&metadata, "filepath");
+        let raw: Str = parent_dir;
+        if tu_len(parent_dir) == 0 && tu_len(filepath) == 0
+            && len(resources) > 0 {
+            raw = resources[0];
+        } else if tu_len(parent_dir) == 0 && tu_len(filepath) > 0 {
+            raw = filepath;
+        };
+        let lines: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(resources) {
+            lines.push(str_cat(tu_s("- "), resources[i]));
+            i = i + 1;
+        }
+        return TuPermissionPresentation {
+            icon: tu_s("←"),
+            title: str_cat(tu_s("Access external directory "),
+                           tu_wildcard_directory(raw)),
+            lines: lines };
+    };
+    if tu_eq(action, tu_s("webfetch")) {
+        let url: Str = tu_meta(&metadata, "url");
+        let lines: Vec<Str> = Vec::new();
+        if tu_len(url) > 0 {
+            lines.push(str_cat(tu_s("URL: "), url));
+        };
+        return TuPermissionPresentation {
+            icon: tu_s("%"),
+            title: str_cat(tu_s("WebFetch "), url),
+            lines: lines };
+    };
+    if tu_eq(action, tu_s("websearch")) {
+        let query: Str = tu_meta(&metadata, "query");
+        let title: Str = tu_s("Web Search");
+        let lines: Vec<Str> = Vec::new();
+        if tu_len(query) > 0 {
+            title = str_cat(str_cat(tu_s("Web Search \""), query),
+                            tu_s("\""));
+            lines.push(str_cat(tu_s("Query: "), query));
+        };
+        return TuPermissionPresentation {
+            icon: tu_s("◈"), title: title, lines: lines };
+    };
+    if tu_eq(action, tu_s("artifact_publish")) {
+        let title: Str = str_cat(
+            str_cat(str_cat(str_cat(str_cat(str_cat(
+                tu_s("Publish \""), tu_meta(&metadata, "title")),
+                tu_s("\" to ")), tu_meta(&metadata, "destination")),
+                tu_s(" (")), tu_meta(&metadata, "visibility")),
+            tu_s(")"));
+        return TuPermissionPresentation {
+            icon: tu_s("↑"), title: title, lines: Vec::new() };
+    };
+    if tu_eq(action, tu_s("doom_loop")) {
+        let lines: Vec<Str> = Vec::new();
+        lines.push(tu_s(
+            "This keeps the session running despite repeated failures."));
+        return TuPermissionPresentation {
+            icon: tu_s("⟳"),
+            title: tu_s("Continue after repeated failures"),
+            lines: lines };
+    };
+    if tu_eq(action, tu_s("shell")) {
+        let lines: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(resources) {
+            lines.push(str_cat(tu_s("- "), resources[i]));
+            i = i + 1;
+        }
+        return TuPermissionPresentation {
+            icon: tu_s("#"), title: tu_s("Shell command"), lines: lines };
+    };
+    let lines: Vec<Str> = Vec::new();
+    lines.push(str_cat(tu_s("Tool: "), action));
+    return TuPermissionPresentation {
+        icon: tu_s("⚙"),
+        title: str_cat(tu_s("Call tool "), action),
+        lines: lines };
+}
+
+fn tu_permission_always_lines(action: Str, save: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if len(save) == 1 && tu_eq(save[0], tu_s("*")) {
+        out.push(str_cat(str_cat(
+            tu_s("This will always allow "), action),
+            tu_s(" for this project.")));
+        return out;
+    };
+    out.push(tu_s(
+        "This will always allow the following patterns for this project."));
+    let i: i64 = 0;
+    while i < len(save) {
+        out.push(str_cat(tu_s("- "), save[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tu_permission_option_label(option: Str) -> Str {
+    if tu_eq(option, tu_s("once")) { return tu_s("Allow once"); };
+    if tu_eq(option, tu_s("always")) { return tu_s("Always allow"); };
+    if tu_eq(option, tu_s("reject")) { return tu_s("Reject"); };
+    if tu_eq(option, tu_s("confirm")) { return tu_s("Confirm"); };
+    return tu_s("Cancel");
+}
+
+fn tu_permission_semantic_label(action: Str, title: Option<Str>) -> Str {
+    let chosen: Str = action;
+    match title {
+        Some(t) => {
+            if tu_len(t) > 0 { chosen = t; };
+        },
+        None => { }
+    };
+    return str_cat(tu_s("Permission required: "), chosen);
+}
+
+// ---- util/error-details.ts ----
+
+fn tu_error_details(title: Str, error: Str, context: Option<Str>,
+                    diagnostic_ref: Option<Str>) -> TuPair {
+    let text_parts: Vec<Str> = Vec::new();
+    text_parts.push(title);
+    match context {
+        Some(c) => { text_parts.push(c); },
+        None => { }
+    };
+    text_parts.push(str_cat(tu_s("Error: "), error));
+    match diagnostic_ref {
+        Some(r) => {
+            text_parts.push(str_cat(tu_s("Reference: "), r));
+        },
+        None => { }
+    };
+    let text: Str = tu_join(&text_parts, tu_s("\n"));
+    let prompt_parts: Vec<Str> = Vec::new();
+    prompt_parts.push(tu_s(
+        "Investigate why this OpenCode component failed in the current project."));
+    prompt_parts.push(text);
+    match diagnostic_ref {
+        Some(r) => {
+            prompt_parts.push(str_cat(str_cat(
+                tu_s("Find the server log entry matching reference "), r),
+                tu_s(" and inspect its original cause. If the server logs are not accessible from this session, say so and ask for the matching log entry; do not infer the cause from the reference alone.")));
+        },
+        None => { }
+    };
+    prompt_parts.push(tu_s(
+        "Inspect the relevant project and global OpenCode configuration, startup or loading behavior, required environment variables or credentials, dependencies, and logs. Identify the root cause and recommend a fix. Do not expose credentials."));
+    let prompt: Str = tu_join(&prompt_parts, tu_s("\n\n"));
+    return TuPair { a: text, b: prompt };
+}
+
+// ---- util/presentation.ts epilogue rows ----
+
+fn tu_epilogue_rows(session: Option<TuPair>, updated_version: Option<Str>)
+    -> Option<Vec<Str>> {
+    let has_session: bool = false;
+    match session {
+        Some(_) => { has_session = true; },
+        None => { }
+    };
+    let has_version: bool = false;
+    match updated_version {
+        Some(_) => { has_version = true; },
+        None => { }
+    };
+    if !has_session && !has_version { return None; };
+    let out: Vec<Str> = Vec::new();
+    match updated_version {
+        Some(version) => {
+            out.push(str_cat(tu_s("  Run opencode to use "), version));
+        },
+        None => { }
+    };
+    match session {
+        Some(pair) => {
+            out.push(str_cat(tu_s("  Session   "), pair.a));
+            out.push(str_cat(tu_s("  Continue  opencode -s "), pair.b));
+        },
+        None => { }
+    };
+    return Some(out);
+}
+
+// ---- util/collapse-tool-output.ts ----
+
+struct TuCollapse {
+    text: Str,
+    collapsed: bool,
+}
+
+fn tu_collapse_tool_output(output: Str, max_lines: i64, max_chars: i64)
+    -> TuCollapse {
+    let lines: Vec<Str> = tu_split_on_char(output, 10);
+    let char_count: i64 = len(tu_codepoints(output));
+    if len(lines) <= max_lines && char_count <= max_chars {
+        return TuCollapse { text: output, collapsed: false };
+    };
+    let visible: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) && i < max_lines {
+        visible.push(lines[i]);
+        i = i + 1;
+    }
+    if len(lines) > max_lines && len(visible) > 0 {
+        let last: i64 = len(visible) - 1;
+        visible[last] = str_cat(visible[last], tu_s("…"));
+    };
+    let preview: Str = tu_join(&visible, tu_s("\n"));
+    let preview_chars: Vec<TuCp> = tu_codepoints(preview);
+    if len(preview_chars) > max_chars {
+        let keep: i64 = max_chars - 1;
+        if keep < 0 { keep = 0; };
+        let out: Str = tu_s("");
+        let k: i64 = 0;
+        while k < keep && k < len(preview_chars) {
+            out = str_cat(out, preview_chars[k].text);
+            k = k + 1;
+        }
+        return TuCollapse {
+            text: str_cat(out, tu_s("…")), collapsed: true };
+    };
+    return TuCollapse { text: preview, collapsed: true };
+}
+
+// ---- prompt/parse.ts ----
+
+struct TuLineRange {
+    start: i64,
+    end_: Option<i64>,
+}
+
+struct TuFileLineRange {
+    base: Str,
+    line_range: Option<TuLineRange>,
+}
+
+fn tu_digits_only(s: Str) -> bool {
+    if tu_len(s) == 0 { return false; };
+    let i: i64 = 0;
+    while i < tu_len(s) {
+        let c: i64 = tu_byte(s, i);
+        if c < 48 || c > 57 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tu_parse_file_line_range(input: Str) -> TuFileLineRange {
+    let hash: i64 = tu_rindex_of(input, 35);
+    if hash <= 0 {
+        return TuFileLineRange { base: input, line_range: None };
+    };
+    let tail: Str = tu_sub(input, hash + 1, tu_len(input) - hash - 1);
+    let parts: Vec<Str> = tu_split_on_char(tail, 45);
+    let parsed: Option<TuLineRange> = None;
+    if len(parts) == 1 && tu_digits_only(parts[0]) {
+        match tu_int_of_digits(parts[0]) {
+            Some(start) => {
+                parsed = Some(TuLineRange {
+                    start: start, end_: Some(start) });
+            },
+            None => { }
+        };
+    } else if len(parts) == 2 && tu_digits_only(parts[0])
+        && tu_len(parts[1]) == 0 {
+        match tu_int_of_digits(parts[0]) {
+            Some(start) => {
+                parsed = Some(TuLineRange { start: start, end_: None });
+            },
+            None => { }
+        };
+    } else if len(parts) == 2 && tu_digits_only(parts[0])
+        && tu_digits_only(parts[1]) {
+        match tu_int_of_digits(parts[0]) {
+            Some(start) => {
+                match tu_int_of_digits(parts[1]) {
+                    Some(end_v) => {
+                        let end_opt: Option<i64> = None;
+                        if end_v >= start { end_opt = Some(end_v); };
+                        parsed = Some(TuLineRange {
+                            start: start, end_: end_opt });
+                    },
+                    None => { }
+                };
+            },
+            None => { }
+        };
+    };
+    match parsed {
+        None => {
+            return TuFileLineRange { base: input, line_range: None };
+        },
+        Some(range) => {
+            return TuFileLineRange {
+                base: tu_sub(input, 0, hash), line_range: Some(range) };
+        }
+    };
+}
+
+fn tu_strip_file_line_range(input: Str) -> Str {
+    return tu_parse_file_line_range(input).base;
+}
+
+struct TuSlashHead {
+    head: Str,
+    rest: Str,
+    split: i64,
+}
+
+fn tu_parse_slash_head(any_whitespace: bool, text: Str)
+    -> Option<TuSlashHead> {
+    if !tu_starts_with(tu_s("/"), text) { return None; };
+    let i: i64 = 1;
+    let split: i64 = -1;
+    while i < tu_len(text) && split < 0 {
+        let c: i64 = tu_byte(text, i);
+        let is_sep: bool = c == 32 || c == 9 || c == 10
+            || (any_whitespace && (c == 13 || c == 11 || c == 12));
+        if is_sep { split = i; };
+        i = i + 1;
+    }
+    if split < 0 {
+        return Some(TuSlashHead {
+            head: tu_sub(text, 1, tu_len(text) - 1),
+            rest: tu_s(""),
+            split: tu_len(text) });
+    };
+    return Some(TuSlashHead {
+        head: tu_sub(text, 1, split - 1),
+        rest: tu_sub(text, split + 1, tu_len(text) - split - 1),
+        split: split });
+}
+
+// ---- prompt/traits.ts ----
+
+struct TuTraits {
+    capture: Option<Vec<Str>>,
+    status: Option<Str>,
+}
+
+fn tu_prompt_traits(mode: Str, autocomplete_visible: bool) -> TuTraits {
+    let capture: Option<Vec<Str>> = None;
+    if tu_eq(mode, tu_s("normal")) {
+        let keys: Vec<Str> = Vec::new();
+        if autocomplete_visible {
+            keys.push(tu_s("escape"));
+            keys.push(tu_s("navigate"));
+            keys.push(tu_s("submit"));
+            keys.push(tu_s("tab"));
+        } else {
+            keys.push(tu_s("tab"));
+        };
+        capture = Some(keys);
+    };
+    let status: Option<Str> = None;
+    if tu_eq(mode, tu_s("shell")) { status = Some(tu_s("SHELL")); };
+    return TuTraits { capture: capture, status: status };
+}
