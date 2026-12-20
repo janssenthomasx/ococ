@@ -6,13 +6,13 @@
 //
 // Port notes:
 // - Mcp.skill / Instructions surfaces are mirrored locally
-//   (G72): skill records, is_safe_segment /
+//   (G120): skill records, is_safe_segment /
 //   is_safe_relative_path (with URI-component decoding),
 //   the skill:// URI form, and the origin-version table.
 // - Provider_bedrock.sha256_hex is mirrored by a local
-//   SHA-256 (G72); the differential pins it against the
+//   SHA-256 (G120); the differential pins it against the
 //   real implementation and known vectors.
-// - read_skill / get_skill are host effects (G72):
+// - read_skill / get_skill are host effects (G120):
 //   scripted in MsEnv with a call log. Entry frontmatter
 //   and raw JSON are stored as printed text (G62).
 

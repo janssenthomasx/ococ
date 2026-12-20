@@ -1989,3 +1989,158 @@ module's own injectable clipboard hooks, and this machine's real
   oa_resolve_name reproduce the two original
   closures, including cycle termination by the
   visited set.
+## G112. Unported dependency surfaces mirrored locally (batch R)
+
+- Symptom: api_with depends on Ai_loop (request/message/part/
+  event records, fold_tool_updates) and
+  Embedding.merge_native_options; neither module is ported yet.
+- Expected: the ai_loop and embedding crates provide these
+  surfaces when they land.
+- Workaround: api_with mirrors the Ai_loop records and
+  plan/fold_tool_updates over ToolEntry, and merge_json_records
+  locally. Replace the mirrors when the crates land; the
+  differential pins the behavior meanwhile.
+
+## G113. Closure-valued fields scripted as data (batch R)
+
+- Symptom: by_model's By_model (string -> Json.t option),
+  base_url_lazy (unit -> string), and Ai_loop.plan's
+  declarable/placeable closures cannot be stored or composed
+  (G12/G22).
+- Expected: first-class closures, or per-module scripted
+  equivalents.
+- Workaround: By_model is a model table plus default (merge
+  composition computes the merged table entry-wise);
+  base_url_lazy carries its resolved value; declarable is a
+  name denylist, placeable an allowed-index list. Observable
+  results match on every input the differential names.
+
+## G114. Custom stream function scripted (batch R)
+
+- Symptom: Api.make's stream (request -> key -> events) is a
+  host function.
+- Expected: the host supplies the stream at the IO layer.
+- Workaround: AwStreamScript modes (fixed events, key-selected
+  events, tools-count delta plus events); run_custom's
+  key resolution, normalization and finish check are exact.
+
+## G115. Environment lookup is host state (batch R)
+
+- Symptom: resolveApiKey reads environment variables.
+- Expected: a getenv host surface (G26).
+- Workaround: the caller passes an env table; first-set-wins
+  and empty-string skipping are exact.
+
+### G116 -- Unported dependency surfaces mirrored locally (connect_exec)
+
+- **What ococ does**: Connect_exec drives /connect effects
+  against Tui_app state, Connect domain types, and the
+  Auth_login client.
+- **What SLA can't do (yet)**: Tui_app (15942 lines), Connect
+  (1290) and Auth_login (1392) are not ported yet.
+- **Workaround**: connect_exec mirrors the exact surfaces it
+  touches -- connect_view payloads, the set_connect_* setters,
+  toast_show coalescing, integration/method/attempt types,
+  members/choices/accounts, connected/disconnected toasts --
+  and the accounts dialog is mirrored as the accounts data it
+  displays (dialog rendering stays host-side). Oracle stubs
+  carry the same mirrored surfaces verbatim from the originals.
+- **Fix**: port Tui_app/Connect/Auth_login; retire mirrors.
+
+### G117 -- Host effects scripted (connect_exec)
+
+- **What ococ does**: the Auth_login client performs HTTP
+  calls; env.open_url/copy_to_clipboard/now_ms/credential
+  store mutations and on_connected are runtime effects.
+- **What SLA can't do (yet)**: no host callback/HTTP surface.
+- **Workaround**: CeEnv scripts per-operation results, status
+  queues, store mutations (rename/remove/activate/add), a
+  scripted clock, and an on_connected script; every host call
+  appends to env.call_log, which the differential observes.
+- **Fix**: host callback surface; wire real client.
+
+### G118 -- Host effects scripted + local JSON parser (wellknown)
+
+- **What ococ does**: Wellknown fetches manifests over HTTP,
+  persists sources/manifests/configs in KV, publishes the
+  updated event, substitutes {env:NAME} from the process
+  environment, and parses JSON with lib/json.ml (JSONC:
+  comments, BOM, trailing commas, duplicate keys
+  first-position/last-value, depth cap 512, positioned
+  error messages). Json.equal compares numbers as floats.
+- **What SLA can't do (yet)**: no HTTP/KV/publish/getenv host
+  surface; the jsonm face exposes no parse error detail and
+  no float parser for Json.equal's number semantics.
+- **Workaround**: WkEnv scripts per-URL HTTP response queues,
+  a KV table, an env-var table and a publish counter; every
+  host call appends to env.log, which the differential
+  observes. The service Mutex is uncontended in the
+  differential (ops are atomic units). A local parser
+  mirrors lib/json.ml exactly, including error messages and
+  line/column. Number equality uses exact decimal
+  normalization, which differs from float equality only for
+  distinct decimals that round to the same f64.
+- **Fix**: host HTTP/KV/env surface; a json face with
+  positioned parse errors and float parsing.
+
+### G119 -- SA arena churn from by-value aggregate copies (qr)
+
+- **What ococ does**: qr.ml mutates module matrices in
+  place (Array.make_matrix + cell writes).
+- **What SLA can't do (yet)**: a by-value struct parameter
+  deep-copies its Vec fields on every call, and the SA heap
+  arena does not reclaim the intermediates within a run;
+  a per-cell setter over a 177x177 grid exhausts the 2 GiB
+  arena across a handful of encodes.
+- **Workaround**: grid writes are direct index writes on
+  the owning local (one copy per draw phase, not per
+  cell); bit appends and penalty line scans are inlined
+  into their owning loops. Invalid_argument from encode is
+  carried as a result error (G57 pattern).
+- **Fix**: backend copy elision / arena reclamation for
+  dead by-value aggregates.
+
+### G120 -- Unported dependency surfaces + host effects scripted (mcp_skill)
+
+- **What ococ does**: Mcp_skill parses Mcp.skill entries,
+  registers them through Instructions (safe-segment/path
+  checks, skill:// URIs, the origin-version table), hashes
+  versions with Provider_bedrock.sha256_hex, and reads
+  verified files through injected read_skill / get_skill.
+- **What SLA can't do (yet)**: Mcp, Instructions and
+  Provider_bedrock are not ported; no host callback
+  surface for the injected readers.
+- **Workaround**: mcp_skill mirrors the exact surfaces it
+  touches -- skill records, is_safe_segment /
+  is_safe_relative_path with URI-component decoding, the
+  skill:// URI form, the origin-version table -- plus a
+  local SHA-256 pinned against the real implementation
+  and known vectors. read_skill / get_skill are scripted
+  in MsEnv with a call log; entry frontmatter/raw JSON
+  are stored as printed text (G62).
+- **Fix**: port Mcp/Instructions/Provider_bedrock; host
+  callback surface; retire mirrors.
+
+### G121 Worktree core surface mirrored locally; FS/git/start/sqlite host scripted; Fuzzy fuzzysort mirrored (worktree_wire)
+
+worktree_wire ports lib/worktree_wire.ml (424 lines) plus the Fuzzy
+filter (lib/fuzzy.ml + lib/fuzzy_accents.ml) it uses. Worktree
+itself is not ported yet, so its core surface (types, settings,
+strategies, store, service) is mirrored locally in the crate,
+following the wire's exact calls; when lib/worktree.ml lands as its
+own crate the mirror should collapse onto it. Host effects are
+scripted in WwEnv: a filesystem table (is_dir/exists/canonical/
+mkdir_p/remove_recursive with OCaml stdlib semantics), git
+subprocess results (discover/add/remove/list with porcelain parsing
+and error texts verbatim), start-command exit codes, a slug queue,
+and project-id resolution. The store's sqlite backend is modeled
+with its observable semantics (absolute-path validation, claim
+rules, scripted clock) since there is no sqlite host surface. Fuzzy
+is a faithful fuzzysort mirror (JS String.toLowerCase via full
+codepoint ranges, accent fold table, UTF-16 scoring with
+normalize/denormalize, priority queue), because dialog filtering
+depends on its exact ranking. JSON body parsing uses jsonm (JSONC
+tolerant) against lib Json.parse; scenario bodies are strict JSON
+or malformed, where the two agree. The libm externs (exp/log/pow)
+are declared with extern "C" fn in the crate because sa_std/math.sai
+is a shim whose nested import the frontend does not chase.

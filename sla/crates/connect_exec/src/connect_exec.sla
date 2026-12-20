@@ -4,7 +4,7 @@
 // connected toast + sync).
 //
 // Port notes:
-// - Tui_app (15942 lines) is not ported yet (G68): the state
+// - Tui_app (15942 lines) is not ported yet (G116): the state
 //   surface connect_exec touches is mirrored here --
 //   connect_view variants with their payloads, the toast queue
 //   (Tui_screens.toast_show coalescing), the integrations
@@ -13,14 +13,14 @@
 //   mirrored as the accounts data it displays (Connect.accounts
 //   over members); dialog layout/theme stay host rendering.
 // - Connect (1290 lines) and Auth_login (1392 lines) are not
-//   ported yet (G68): the surfaces used here are mirrored --
+//   ported yet (G116): the surfaces used here are mirrored --
 //   integration/method/attempt types, credential_connections,
 //   members (listed_under), connect_methods, choices,
 //   method_value, accounts, connected/disconnected toasts, and
 //   the client record shape. Auth_models connections come from
 //   the auth_models crate.
 // - The Auth_login.client and env callbacks are host effects
-//   (G69): scripted as tables in CeEnv -- per-operation results,
+//   (G117): scripted as tables in CeEnv -- per-operation results,
 //   status queues consumed in order, credential-store mutations
 //   on rename/remove/activate, connection additions on connect
 //   success, a scripted clock, and an on_connected script
@@ -33,7 +33,7 @@
 @import "../../json/src/json.sla"
 @import "../../auth_models/src/auth_models.sla"
 
-// --- Auth_login / Connect mirrors (G68) ---
+// --- Auth_login / Connect mirrors (G116) ---
 
 enum CeMethod {
     CeKeyMethod(Option<Str>),
@@ -374,7 +374,7 @@ fn ce_could_not_open_browser() -> Str { return ce_lit("Could not open the browse
 fn ce_authentication_expired() -> Str { return ce_lit("Authentication expired"); }
 fn ce_authorization_expired() -> Str { return ce_lit("Authorization expired"); }
 
-// --- Tui_app state mirror (G68) ---
+// --- Tui_app state mirror (G116) ---
 
 struct CeToast {
     variant: i64,
@@ -692,7 +692,7 @@ fn ce_view_is_none(view: &CeView) -> bool {
     };
 }
 
-// --- scripted host env (G69) ---
+// --- scripted host env (G117) ---
 // Script tables are stored as pipe-separated text rows
 // (G62 text storage: keeps CeExec by-value copy glue under
 // the fn-size guard). Row formats:

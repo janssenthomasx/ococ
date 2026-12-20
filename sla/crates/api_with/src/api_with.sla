@@ -9,29 +9,29 @@
 //   reproduced exactly; folds prepend then reverse, as the
 //   original.
 // - by_model's By_model closure (string -> Json.t option) is
-//   scripted as a model table plus default (G65: no first-class
+//   scripted as a model table plus default (G113: no first-class
 //   functions). Composition of two scripted tables computes the
 //   merged table entry-wise, which is exactly the closure
 //   composition on every model id the table names and on the
 //   default.
 // - base_url_lazy's (unit -> string) closure is scripted as its
-//   resolved value (G65); resolved_base_url reads it at request
+//   resolved value (G113); resolved_base_url reads it at request
 //   time, same observable result.
 // - custom_stream (request -> key -> events) is scripted as an
-//   AwStreamScript (G66): fixed events, key-presence-selected
+//   AwStreamScript (G114): fixed events, key-presence-selected
 //   events, or fixed events plus a tools-count delta computed
 //   from the normalized request.
 // - resolve_api_key's env lookup (string -> string option) is a
-//   host-supplied table (G67).
-// - Ai_loop is not ported yet (G64): the request/message/part/
+//   host-supplied table (G115).
+// - Ai_loop is not ported yet (G112): the request/message/part/
 //   event records and fold_tool_updates (= plan with no native
 //   kinds) are mirrored here over ToolEntry (tool_updates
 //   crate). plan's declarable/placeable closures are scripted:
 //   declarable as a name denylist, placeable as an allowed-index
-//   list (G65).
+//   list (G113).
 // - Embedding.merge_native_options is merge_json_records (deep
 //   merge); mirrored locally until the embedding crate lands
-//   (G64).
+//   (G112).
 
 @import "../../str_util/src/str_util.sla"
 @import "../../json/src/json.sla"
@@ -126,7 +126,7 @@ struct AwErr {
     message: Str,
 }
 
-// --- Ai_loop mirror (G64) ---
+// --- Ai_loop mirror (G112) ---
 
 struct AwToolCall {
     id: Str,
@@ -982,7 +982,7 @@ fn aw_withdrawn_nonempty(before: &Vec<ToolEntry>, after: &Vec<ToolEntry>) -> boo
     return false;
 }
 
-// --- Ai_loop plan / fold_tool_updates mirror (G64) ---
+// --- Ai_loop plan / fold_tool_updates mirror (G112) ---
 
 fn aw_declarable(req: &AwRequest, entry: ToolEntry) -> bool {
     if !req.declarable_set { return true; };

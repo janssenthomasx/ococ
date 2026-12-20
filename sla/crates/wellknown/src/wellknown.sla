@@ -6,7 +6,7 @@
 //
 // Port notes:
 // - HTTP, KV, publish and process env are host effects
-//   (G70): scripted in WkEnv -- per-URL response queues, a
+//   (G118): scripted in WkEnv -- per-URL response queues, a
 //   KV table, an env-var table, a publish counter; every
 //   host call appends to env.log. The service Mutex is
 //   uncontended in the differential (ops are atomic).
@@ -14,9 +14,9 @@
 //   exactly (JSONC comments/BOM/trailing commas, duplicate
 //   keys first-position/last-value, depth cap 512, and the
 //   same error messages with line/column), because the
-//   jsonm face exposes no error detail (G70). Printing
+//   jsonm face exposes no error detail (G118). Printing
 //   reuses jsonm_to_string. Json.equal number comparison
-//   uses exact decimal normalization (G70: differs from
+//   uses exact decimal normalization (G118: differs from
 //   float equality only for distinct decimals rounding to
 //   the same f64).
 // - Manifest config and KV values are stored as printed

@@ -1,7 +1,7 @@
 (* Oracle for connect_exec: the real lib/connect_exec.ml over
    stub Tui_app/Connect/Auth_login/Tui_screens/Auth_models
    surfaces, driven by the same scripted host env as the SLA
-   harness (G69). *)
+   harness (G117). *)
 
 module CE = Connect_exec
 

@@ -1,7 +1,7 @@
 // Differential harness for connect_exec. Prints canonical
 // lines; oracle_connect_exec.ml prints the identical format
 // from lib/connect_exec.ml over stub dependency surfaces.
-// Injection surfaces (G69): the Auth_login client and env
+// Injection surfaces (G117): the Auth_login client and env
 // callbacks are scripted tables (CeEnv) -- per-operation
 // results, status queues, credential-store mutations, a
 // scripted clock, an on_connected script; the oracle

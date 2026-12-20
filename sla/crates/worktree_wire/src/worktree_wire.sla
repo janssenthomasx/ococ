@@ -7,7 +7,7 @@
 // fuzzysort mirror its dialog filter uses (lib/fuzzy.ml +
 // lib/fuzzy_accents.ml). Host boundaries are scripted in WwEnv:
 // filesystem table, git subprocess results, start-command exit
-// codes, slug randomness, project-id resolution (GAPS.md G73).
+// codes, slug randomness, project-id resolution (GAPS.md G121).
 // Http_server/Protocol/Config surfaces are mirrored as data.
 // JSON values cross as JsonT; config crosses as printed JSON text
 // (G62 pattern).
@@ -16,7 +16,7 @@
 @import "../../json/src/json.sla"
 @import "../../float_bits_util/src/float_bits_util.sla"
 // sa_std/math.sai is a shim whose nested import the frontend does
-// not chase (G73); declare the libm externs directly.
+// not chase (G121); declare the libm externs directly.
 extern "C" fn sa_math_exp(x: f64) -> f64;
 extern "C" fn sa_math_log(x: f64) -> f64;
 extern "C" fn sa_math_pow(base: f64, exp: f64) -> f64;
