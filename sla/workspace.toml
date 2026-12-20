@@ -68,4 +68,5 @@ members = [
     "shell_select",
     "ai_media_outcomes",
     "session_blob",
+    "unicode_norm",
 ]
