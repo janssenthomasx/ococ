@@ -1,0 +1,2016 @@
+// Differential harness for schema_contracts: mirrors
+// oracle_schema_contracts.ml case for case (same labels,
+// same JSON input texts parsed with jsonm_parse, same
+// hand-built duplicate-key / raw-Number objects).
+@import "../src/schema_contracts.sla";
+
+fn h_s(s: string) -> Str { return sc_s(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < sc_len(s) {
+        let c: i64 = sc_byte(s, i);
+        if c == 92 { out = sc_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = sc_cat(out, h_s("\\n")); }
+        else if c == 13 { out = sc_cat(out, h_s("\\r")); }
+        else if c == 9 { out = sc_cat(out, h_s("\\t")); }
+        else if c < 32 || c > 126 {
+            let hex: Str = h_s("0123456789abcdef");
+            out = sc_cat(out, sc_cat(sc_cat(h_s("\\x"),
+                sc_sub(hex, c / 16, 1)), sc_sub(hex, c % 16, 1)));
+        }
+        else { out = sc_cat(out, sc_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_line(label: Str, value: Str) {
+    str_println(sc_cat(sc_cat(label, h_s("=")), value));
+}
+fn h_bool(b: bool) -> Str {
+    if b { return h_s("1"); };
+    return h_s("0");
+}
+fn h_j(text: string) -> JsonT {
+    return match jsonm_parse(h_s(text)) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+fn h_j2(text: Str) -> JsonT {
+    return match jsonm_parse(text) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+fn h_js(v: &JsonT) -> Str { return jsonm_to_string(v); }
+fn h_res_json(r: Result<JsonT, Str>) -> Str {
+    return match r {
+        Ok(v) => { sc_cat(h_s("ok:"), h_js(&v)) },
+        Err(e) => { sc_cat(h_s("err:"), h_esc(e)) }
+    };
+}
+fn h_res_str(r: Result<Str, Str>) -> Str {
+    return match r {
+        Ok(v) => { sc_cat(h_s("ok:"), h_esc(v)) },
+        Err(e) => { sc_cat(h_s("err:"), h_esc(e)) }
+    };
+}
+fn h_strs(items: &Vec<Str>) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = sc_cat(out, h_s(",")); };
+        out = sc_cat(out, h_esc(items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+fn h_hex64(v: u64) -> Str {
+    let hex: Str = h_s("0123456789abcdef");
+    let out: Str = h_s("");
+    let i: i64 = 15;
+    while i >= 0 {
+        let shift: u64 = (i * 4) as u64;
+        let d: i64 = ((v >> shift) & 15) as i64;
+        out = sc_cat(out, sc_sub(hex, d, 1));
+        i = i - 1;
+    }
+    return out;
+}
+fn h_f64(f: f64) -> Str {
+    if f != f { return h_s("nan"); };
+    return h_hex64(f64_to_bits(f));
+}
+fn h_target(r: Result<AutomationTarget, Str>) -> Str {
+    return match r {
+        Ok(t) => {
+            let head: Str = h_s("");
+            if t.kind == 0 {
+                head = sc_cat(h_s("ok:session:"), h_esc(t.session));
+            } else {
+                head = sc_cat(h_s("ok:subagent:"), h_esc(t.subagent));
+                head = sc_cat(head, h_s(":"));
+                if t.has_model {
+                    head = sc_cat(head, h_esc(t.model));
+                } else {
+                    head = sc_cat(head, h_s("-"));
+                };
+            };
+            sc_cat(sc_cat(head, h_s("|")), h_jsv(sc_automation_target_encode(t)))
+        },
+        Err(e) => { sc_cat(h_s("err:"), h_esc(e)) }
+    };
+}
+fn h_action(a: Option<GoAction>) -> Str {
+    return match a {
+        Some(v) => {
+            sc_cat(sc_cat(h_esc(v.kind), h_s("@")), h_esc(v.url))
+        },
+        None => { h_s("-") }
+    };
+}
+fn h_opt_str(has: bool, v: Str) -> Str {
+    if has { return h_esc(v); };
+    return h_s("-");
+}
+fn h_refusal(r: Option<GoRefusal>) -> Str {
+    return match r {
+        Some(g) => {
+            let out: Str = h_s("some:");
+            out = sc_cat(out, h_opt_str(g.has_workspace, g.workspace));
+            out = sc_cat(out, h_s("|"));
+            out = sc_cat(out, h_opt_str(g.has_reason, g.reason));
+            out = sc_cat(out, h_s("|"));
+            if g.has_resumes_at_ms {
+                out = sc_cat(out, h_f64(f64_from_bits(g.resumes_at_ms)));
+            } else {
+                out = sc_cat(out, h_s("-"));
+            };
+            out = sc_cat(out, h_s("|"));
+            out = sc_cat(out, h_opt_str(g.has_limit_name, g.limit_name));
+            out = sc_cat(out, h_s("|"));
+            out = sc_cat(out, h_opt_str(g.has_product, g.product));
+            out = sc_cat(out, h_s("|"));
+            out = sc_cat(out, h_opt_str(g.has_source, g.source));
+            out = sc_cat(out, h_s("|"));
+            let action: Option<GoAction> = None;
+            if g.has_action { action = Some(g.action); };
+            out = sc_cat(out, h_action(action));
+            out = sc_cat(out, h_s("|"));
+            let secondary: Option<GoAction> = None;
+            if g.has_secondary { secondary = Some(g.secondary); };
+            out = sc_cat(out, h_action(secondary));
+            out
+        },
+        None => { h_s("none") }
+    };
+}
+fn h_entries(entries: &Vec<ScEventEntry>) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(entries) {
+        if i > 0 { out = sc_cat(out, h_s(";")); };
+        let d: EventDefinition = entries[i].definition;
+        out = sc_cat(out, h_esc(entries[i].key));
+        out = sc_cat(out, h_s(":"));
+        out = sc_cat(out, h_esc(d.type_));
+        out = sc_cat(out, h_s(":"));
+        if d.has_durable {
+            out = sc_cat(out, h_esc(d.aggregate));
+            out = sc_cat(out, h_s(":"));
+            out = sc_cat(out, sc_int_to_str(d.version));
+        } else {
+            out = sc_cat(out, h_s("-"));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+fn h_jsv(v: JsonT) -> Str { return h_js(&v); }
+fn h_strsv(items: Vec<Str>) -> Str { return h_strs(&items); }
+fn h_entriesv(entries: Vec<ScEventEntry>) -> Str { return h_entries(&entries); }
+fn h_targetv(v: JsonT) -> Str { return h_target(sc_automation_target_decode(&v)); }
+fn h_trigv(v: JsonT) -> Str { return h_res_json(sc_automation_trigger_decode(&v)); }
+fn h_polv(v: JsonT) -> Str { return h_res_json(sc_policy_decode(&v)); }
+fn h_wtcv(v: JsonT) -> Str { return h_res_json(sc_worktree_create_input_decode(&v)); }
+fn h_serv(v: JsonT) -> Str { return h_res_json(sc_session_error_decode(&v)); }
+fn h_gacv(v: JsonT) -> Str { return h_action(sc_go_console_action(&v)); }
+fn h_trigencv(v: JsonT) -> Str { return h_jsv(sc_automation_trigger_encode(&v)); }
+fn h_field(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: h_s(key), value: value };
+}
+fn h_obj(fields: Vec<JsonTField>) -> JsonT { return JsonT::JObject(fields); }
+
+fn h_texts_0(texts: Vec<Str>) -> Vec<Str> {
+    texts.push(h_s("null"));
+    texts.push(h_s("true"));
+    texts.push(h_s("false"));
+    texts.push(h_s("0"));
+    texts.push(h_s("-1"));
+    texts.push(h_s("3.14"));
+    texts.push(h_s("\"\""));
+    texts.push(h_s("\"x\""));
+    texts.push(h_s("[]"));
+    texts.push(h_s("[1,2]"));
+    texts.push(h_s("{}"));
+    texts.push(h_s("{\"session\":\"s1\"}"));
+    texts.push(h_s("{\"session\":\"\"}"));
+    texts.push(h_s("{\"session\":1}"));
+    texts.push(h_s("{\"session\":\"s\",\"x\":1}"));
+    texts.push(h_s("{\"session\":\"s\",\"subagent\":\"a\"}"));
+    texts.push(h_s("{\"subagent\":\"a\"}"));
+    texts.push(h_s("{\"subagent\":\"\"}"));
+    texts.push(h_s("{\"subagent\":\"a\",\"model\":\"p/m\"}"));
+    texts.push(h_s("{\"subagent\":\"a\",\"model\":\"p/m#v\"}"));
+    texts.push(h_s("{\"subagent\":\"a\",\"model\":\"bad\"}"));
+    texts.push(h_s("{\"subagent\":\"a\",\"model\":\"\"}"));
+    texts.push(h_s("{\"subagent\":\"a\",\"model\":null}"));
+    texts.push(h_s("{\"subagent\":\"a\",\"model\":\"p/\"}"));
+    texts.push(h_s("{\"subagent\":\"a\",\"model\":\"/m\"}"));
+    return texts;
+}
+fn h_texts_1(texts: Vec<Str>) -> Vec<Str> {
+    texts.push(h_s("{\"subagent\":\"a\",\"model\":\"p/m#\"}"));
+    texts.push(h_s("{\"subagent\":\"a\",\"model\":\"p#x/m\"}"));
+    texts.push(h_s("{\"subagent\":\"a\",\"extra\":1}"));
+    texts.push(h_s("{\"type\":\"event\",\"server\":\"s\",\"event\":\"e\"}"));
+    texts.push(h_s("{\"type\":\"event\",\"server\":\"s\",\"event\":\"e\",\"args\":{}}"));
+    texts.push(h_s("{\"type\":\"event\",\"server\":\"s\",\"event\":\"e\",\"args\":{\"a\":1}}"));
+    texts.push(h_s("{\"type\":\"event\",\"server\":\"s\",\"event\":\"e\",\"args\":null}"));
+    texts.push(h_s("{\"type\":\"event\",\"server\":\"s\",\"event\":\"e\",\"args\":[]}"));
+    texts.push(h_s("{\"type\":\"event\",\"server\":\"\",\"event\":\"e\"}"));
+    texts.push(h_s("{\"type\":\"event\",\"server\":\"s\"}"));
+    texts.push(h_s("{\"type\":\"event\",\"event\":\"e\"}"));
+    texts.push(h_s("{\"type\":\"at\",\"at\":\"2027-01-01\"}"));
+    texts.push(h_s("{\"type\":\"every\",\"ms\":5}"));
+    texts.push(h_s("{\"type\":\"cron\",\"expr\":\"* * * * *\"}"));
+    texts.push(h_s("{\"type\":\"at\"}"));
+    texts.push(h_s("{\"type\":\"bogus\"}"));
+    texts.push(h_s("{\"type\":1}"));
+    texts.push(h_s("{\"server\":\"s\",\"event\":\"e\"}"));
+    texts.push(h_s("{\"state\":\"x\"}"));
+    texts.push(h_s("{\"state\":1,\"done\":true}"));
+    texts.push(h_s("{\"done\":false}"));
+    texts.push(h_s("{\"done\":null}"));
+    texts.push(h_s("{\"done\":\"yes\"}"));
+    texts.push(h_s("{\"send\":{\"prompt\":\"hi\"}}"));
+    texts.push(h_s("{\"send\":{\"prompt\":\"  \"}}"));
+    return texts;
+}
+fn h_texts_2(texts: Vec<Str>) -> Vec<Str> {
+    texts.push(h_s("{\"send\":{\"prompt\":\"\"}}"));
+    texts.push(h_s("{\"send\":{}}"));
+    texts.push(h_s("{\"send\":null}"));
+    texts.push(h_s("{\"send\":{\"prompt\":\"hi\",\"to\":{\"subagent\":\"a\"}}}"));
+    texts.push(h_s("{\"send\":{\"prompt\":\"hi\",\"to\":{\"subagent\":\" \"}}}"));
+    texts.push(h_s("{\"send\":{\"prompt\":\"hi\",\"to\":{\"subagent\":\"a\",\"model\":\"p/m\"}}}"));
+    texts.push(h_s("{\"send\":{\"prompt\":\"hi\",\"to\":{\"subagent\":\"a\",\"model\":\"bad\"}}}"));
+    texts.push(h_s("{\"send\":{\"prompt\":\"hi\",\"to\":{\"subagent\":\"a\",\"model\":2}}}"));
+    texts.push(h_s("{\"send\":{\"prompt\":\"hi\",\"to\":{\"model\":\"p/m\"}}}"));
+    texts.push(h_s("{\"send\":{\"prompt\":\"hi\",\"to\":null}}"));
+    texts.push(h_s("{\"send\":{\"prompt\":\"hi\",\"extra\":1}}"));
+    texts.push(h_s("{\"send\":{\"prompt\":\"hi\",\"to\":{\"subagent\":\"a\",\"x\":1}}}"));
+    texts.push(h_s("{\"state\":\"done\",\"done\":true,\"send\":{\"prompt\":\"go\"},\"extra\":1}"));
+    texts.push(h_s("{\"name\":\"main\",\"ref\":\"abc\",\"source\":\"reflog\"}"));
+    texts.push(h_s("{\"name\":\"\",\"ref\":\"\",\"source\":\"default\"}"));
+    texts.push(h_s("{\"name\":\"main\",\"ref\":\"abc\",\"source\":\"other\"}"));
+    texts.push(h_s("{\"name\":\"main\",\"source\":\"reflog\"}"));
+    texts.push(h_s("{\"name\":1,\"ref\":\"a\",\"source\":\"reflog\"}"));
+    texts.push(h_s("{\"name\":\"m\",\"ref\":\"r\",\"source\":\"reflog\",\"extra\":[1]}"));
+    texts.push(h_s("{\"projectID\":\"p1\"}"));
+    texts.push(h_s("{\"projectID\":\"\"}"));
+    texts.push(h_s("{\"projectID\":1}"));
+    texts.push(h_s("{\"projectID\":\"p\",\"strategy\":\"s\"}"));
+    texts.push(h_s("{\"projectID\":\"p\",\"location\":null}"));
+    texts.push(h_s("{\"projectID\":\"p\",\"directory\":\"/d\"}"));
+    return texts;
+}
+fn h_texts_3(texts: Vec<Str>) -> Vec<Str> {
+    texts.push(h_s("{\"directory\":\"/d\"}"));
+    texts.push(h_s("{\"directory\":\"/d\",\"strategy\":\"copy\"}"));
+    texts.push(h_s("{\"directory\":\"/d\",\"strategy\":1}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\"}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"status\":200}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"status\":100}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"status\":599}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"status\":99}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"status\":600}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"status\":200.0}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"status\":200.5}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"status\":\"200\"}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"status\":null}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"status\":2e2}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"response\":{\"body\":\"b\",\"extra\":1}}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"response\":{\"body\":\"\"}}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"response\":{}}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"response\":\"b\"}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"response\":null}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"retryAfterMs\":0}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"retryAfterMs\":1500}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"retryAfterMs\":-1}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"retryAfterMs\":1.5}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"status\":500,\"response\":{\"body\":\"x\"},\"retryAfterMs\":9,\"future\":{\"z\":1}}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"status\":99,\"response\":{},\"retryAfterMs\":-1}"));
+    return texts;
+}
+fn h_texts_4(texts: Vec<Str>) -> Vec<Str> {
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"response\":{},\"retryAfterMs\":-1}"));
+    texts.push(h_s("{\"type\":\"E\",\"message\":\"m\",\"retryAfterMs\":\"9\"}"));
+    texts.push(h_s("{\"type\":\"E\"}"));
+    texts.push(h_s("{\"message\":\"m\"}"));
+    texts.push(h_s("{\"type\":1,\"message\":\"m\"}"));
+    texts.push(h_s("{\"type\":\"\",\"message\":\"\"}"));
+    texts.push(h_s("{\"finish\":\"content-filter\"}"));
+    texts.push(h_s("{\"finish\":\"stop\"}"));
+    texts.push(h_s("{\"finish\":null}"));
+    texts.push(h_s("{\"finish\":1}"));
+    texts.push(h_s("{\"other\":1}"));
+    texts.push(h_s("{\"reasoningField\":\"r\",\"requireReasoning\":true}"));
+    texts.push(h_s("{\"reasoningField\":\"r\",\"bogus\":1}"));
+    texts.push(h_s("{\"maxTokensField\":\"max_tokens\"}"));
+    texts.push(h_s("{\"supportsEffortUpdates\":false,\"supportsThinkingBlockBinding\":true,\"requireFinishReason\":1,\"requireAssistantAfterTool\":null,\"requireSignature\":\"x\"}"));
+    texts.push(h_s("{\"type\":\"native\"}"));
+    texts.push(h_s("{\"type\":\"summary\",\"x\":1}"));
+    texts.push(h_s("{\"type\":\"other\"}"));
+    texts.push(h_s("{\"protocol\":\"ws\"}"));
+    texts.push(h_s("{\"protocol\":\"\"}"));
+    texts.push(h_s("{\"protocol\":\"ws\",\"auth\":\"ephemeral\"}"));
+    texts.push(h_s("{\"protocol\":\"ws\",\"auth\":\"none\"}"));
+    texts.push(h_s("{\"protocol\":\"ws\",\"auth\":\"direct\"}"));
+    texts.push(h_s("{\"protocol\":\"ws\",\"auth\":\"bogus\"}"));
+    texts.push(h_s("{\"protocol\":\"ws\",\"auth\":null}"));
+    return texts;
+}
+fn h_texts_5(texts: Vec<Str>) -> Vec<Str> {
+    texts.push(h_s("{\"auth\":\"none\"}"));
+    texts.push(h_s("{\"protocol\":1}"));
+    texts.push(h_s("{\"action\":\"provider.use\",\"resource\":\"openai\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"tool.use\",\"resource\":\"bash\",\"effect\":\"deny\"}"));
+    texts.push(h_s("{\"action\":\"integration.use\",\"resource\":\"mcp:server1\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"integration.use\",\"resource\":\"skill:foo\",\"effect\":\"deny\"}"));
+    texts.push(h_s("{\"action\":\"integration.use\",\"resource\":\"plugin:bar:baz\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"integration.use\",\"resource\":\"other:x\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"integration.use\",\"resource\":\"mcp:\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"integration.use\",\"resource\":\":x\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"integration.use\",\"resource\":\"nocolon\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"mcp.use\",\"resource\":\"mcp:x\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"bogus.use\",\"resource\":\"x\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"tool.use\",\"resource\":\"x\",\"effect\":\"maybe\"}"));
+    texts.push(h_s("{\"action\":\"tool.use\",\"resource\":\"x\"}"));
+    texts.push(h_s("{\"action\":\"tool.use\",\"resource\":\"x\",\"effect\":\"allow\",\"extra\":1}"));
+    texts.push(h_s("{\"action\":\"experimental.tool.auto\",\"resource\":\"\",\"effect\":\"deny\"}"));
+    texts.push(h_s("{\"action\":\"experimental.permission.save\",\"resource\":\"r\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"experimental.server.pair\",\"resource\":\"r\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"integration.connect\",\"resource\":\"r\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"skill.use\",\"resource\":\"r\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"plugin.use\",\"resource\":\"r\",\"effect\":\"allow\"}"));
+    texts.push(h_s("{\"action\":\"websearch.use\",\"resource\":\"r\",\"effect\":\"allow\"}"));
+    texts.push(h_s("[{\"action\":\"tool.use\",\"resource\":\"x\",\"effect\":\"allow\"}]"));
+    texts.push(h_s("[{\"action\":\"tool.use\",\"resource\":\"x\",\"effect\":\"allow\"},{\"action\":\"bad\",\"resource\":\"x\",\"effect\":\"allow\"}]"));
+    return texts;
+}
+fn h_texts_6(texts: Vec<Str>) -> Vec<Str> {
+    texts.push(h_s("[{\"action\":\"integration.use\",\"resource\":\"skill:s\",\"effect\":\"deny\"},{\"action\":\"tool.use\",\"resource\":\"y\",\"effect\":\"allow\"}]"));
+    texts.push(h_s("{\"directory\":\"/work\"}"));
+    texts.push(h_s("{\"directory\":\"  \"}"));
+    texts.push(h_s("{\"directory\":\"\"}"));
+    texts.push(h_s("{\"directory\":\"\\t\\n\"}"));
+    texts.push(h_s("{\"directory\":\" x \"}"));
+    texts.push(h_s("{\"directory\":1}"));
+    texts.push(h_s("{\"provider\":\"exa\"}"));
+    texts.push(h_s("{\"provider\":\"\"}"));
+    texts.push(h_s("{\"provider\":\"random\"}"));
+    texts.push(h_s("{\"provider\":1}"));
+    texts.push(h_s("{\"provider\":\"exa\",\"extra\":2}"));
+    texts.push(h_s("{\"resources\":[],\"templates\":[]}"));
+    texts.push(h_s("{\"resources\":[{\"server\":\"s\",\"name\":\"n\",\"uri\":\"u\"}],\"templates\":[{\"server\":\"s\",\"name\":\"n\",\"uriTemplate\":\"t\"}]}"));
+    texts.push(h_s("{\"resources\":[{\"server\":\"s\",\"name\":\"n\"}],\"templates\":[]}"));
+    texts.push(h_s("{\"resources\":[{\"server\":\"s\",\"name\":\"n\",\"uri\":1}],\"templates\":[]}"));
+    texts.push(h_s("{\"resources\":[],\"templates\":[{\"server\":\"s\",\"name\":\"n\",\"uri\":\"u\"}]}"));
+    texts.push(h_s("{\"resources\":{},\"templates\":[]}"));
+    texts.push(h_s("{\"resources\":[]}"));
+    texts.push(h_s("{\"resources\":[1],\"templates\":[]}"));
+    texts.push(h_s("{\"resources\":[{\"server\":\"\",\"name\":\"\",\"uri\":\"\",\"extra\":1}],\"templates\":[]}"));
+    texts.push(h_s("{\"server\":\"s\",\"uri\":\"u\",\"contents\":[]}"));
+    texts.push(h_s("{\"server\":\"s\",\"uri\":\"u\",\"contents\":[{\"type\":\"text\",\"text\":\"hi\"}]}"));
+    texts.push(h_s("{\"server\":\"s\",\"uri\":\"u\",\"contents\":[{\"type\":\"blob\",\"blob\":\"AA==\"}]}"));
+    texts.push(h_s("{\"server\":\"s\",\"uri\":\"u\",\"contents\":[{\"type\":\"text\"}]}"));
+    return texts;
+}
+fn h_texts_7(texts: Vec<Str>) -> Vec<Str> {
+    texts.push(h_s("{\"server\":\"s\",\"uri\":\"u\",\"contents\":[{\"type\":\"blob\",\"text\":\"hi\"}]}"));
+    texts.push(h_s("{\"server\":\"s\",\"uri\":\"u\",\"contents\":[{\"type\":\"other\",\"text\":\"hi\"}]}"));
+    texts.push(h_s("{\"server\":\"s\",\"uri\":\"u\",\"contents\":[{\"text\":\"hi\"}]}"));
+    texts.push(h_s("{\"server\":\"s\",\"uri\":\"u\",\"contents\":{}}"));
+    texts.push(h_s("{\"server\":\"s\",\"contents\":[]}"));
+    texts.push(h_s("{\"server\":\"s\",\"uri\":\"u\",\"contents\":[1]}"));
+    texts.push(h_s("{\"a\":null,\"b\":1,\"c\":null}"));
+    texts.push(h_s("{\"a\":{\"x\":null},\"b\":[null]}"));
+    texts.push(h_s("{\"args\":null,\"type\":\"event\"}"));
+    texts.push(h_s("\"stop\""));
+    texts.push(h_s("\"length\""));
+    texts.push(h_s("\"tool-calls\""));
+    texts.push(h_s("\"content-filter\""));
+    texts.push(h_s("\"error\""));
+    texts.push(h_s("\"unknown\""));
+    texts.push(h_s("\"bogus\""));
+    texts.push(h_s("\"working\""));
+    texts.push(h_s("\"branch\""));
+    texts.push(h_s("\"committed\""));
+    texts.push(h_s("\"main\""));
+    texts.push(h_s("\"reasoning_content\""));
+    texts.push(h_s("\" \""));
+    return texts;
+}
+fn h_texts() -> Vec<Str> {
+    let texts: Vec<Str> = Vec::new();
+    texts = h_texts_0(texts);
+    texts = h_texts_1(texts);
+    texts = h_texts_2(texts);
+    texts = h_texts_3(texts);
+    texts = h_texts_4(texts);
+    texts = h_texts_5(texts);
+    texts = h_texts_6(texts);
+    texts = h_texts_7(texts);
+    return texts;
+}
+fn h_bat_trg(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("trg"), sc_int_to_str(i)), h_res_json(sc_automation_trigger_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_cod(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("cod"), sc_int_to_str(i)), h_res_json(sc_automation_code_result_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_vcs(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("vcs"), sc_int_to_str(i)), h_res_json(sc_vcs_base_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_wtc(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("wtc"), sc_int_to_str(i)), h_res_json(sc_worktree_create_input_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_wtr(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("wtr"), sc_int_to_str(i)), h_res_json(sc_worktree_remove_input_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_wtd(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("wtd"), sc_int_to_str(i)), h_res_json(sc_worktree_directory_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_ser(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("ser"), sc_int_to_str(i)), h_res_json(sc_session_error_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_stf(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("stf"), sc_int_to_str(i)), h_res_json(sc_step_failed_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_mcp(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("mcp"), sc_int_to_str(i)), h_res_json(sc_model_compatibility_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_pco(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("pco"), sc_int_to_str(i)), h_res_json(sc_provider_compaction_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_rea(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("rea"), sc_int_to_str(i)), h_res_json(sc_model_realtime_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_pol(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("pol"), sc_int_to_str(i)), h_res_json(sc_policy_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_pls(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("pls"), sc_int_to_str(i)), h_res_json(sc_policies_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_cwt(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("cwt"), sc_int_to_str(i)), h_res_json(sc_config_worktree_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_cws(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("cws"), sc_int_to_str(i)), h_res_json(sc_config_websearch_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_mct(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("mct"), sc_int_to_str(i)), h_res_json(sc_mcp_resource_catalog_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_mcc(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("mcc"), sc_int_to_str(i)), h_res_json(sc_mcp_resource_content_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_vmd(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("vmd"), sc_int_to_str(i)), h_res_str(sc_vcs_mode_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_fin(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("fin"), sc_int_to_str(i)), h_res_str(sc_finish_reason_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_rsn(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("rsn"), sc_int_to_str(i)), h_res_str(sc_reasoning_field_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_tgt(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("tgt"), sc_int_to_str(i)), h_target(sc_automation_target_decode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_ten(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("ten"), sc_int_to_str(i)), h_jsv(sc_automation_trigger_encode(&v)));
+        i = i + 1;
+    }
+}
+fn h_bat_fld(texts: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(texts) {
+        let v: JsonT = h_j2(texts[i]);
+        h_line(sc_cat(h_s("fld"), sc_int_to_str(i)), h_field_probe(&v));
+        i = i + 1;
+    }
+}
+fn h_field_probe(v: &JsonT) -> Str {
+    let out: Str = h_s("");
+    let names: Vec<Str> = Vec::new();
+    names.push(h_s("type"));
+    names.push(h_s("session"));
+    names.push(h_s("missing"));
+    let i: i64 = 0;
+    while i < len(names) {
+        if i > 0 { out = sc_cat(out, h_s("|")); };
+        match sc_field(names[i], v) {
+            Some(fv) => { out = sc_cat(out, h_js(&fv)); },
+            None => { out = sc_cat(out, h_s("-")); }
+        }
+        out = sc_cat(out, h_s("/"));
+        match sc_string_field(names[i], v) {
+            Some(sv) => { out = sc_cat(out, h_esc(sv)); },
+            None => { out = sc_cat(out, h_s("-")); }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_part0() {
+    h_line(h_s("const_vcs_sources"), h_strsv(sc_vcs_base_sources()));
+}
+fn h_part1() {
+    h_line(h_s("const_vcs_modes"), h_strsv(sc_vcs_modes()));
+}
+fn h_part2() {
+    h_line(h_s("const_finish"), h_strsv(sc_finish_reasons()));
+}
+fn h_part3() {
+    h_line(h_s("const_compat"), h_strsv(sc_model_compatibility_fields()));
+}
+fn h_part4() {
+    h_line(h_s("const_realtime_auth"), h_strsv(sc_realtime_auth_values()));
+}
+fn h_part5() {
+    h_line(h_s("const_policy_actions"), h_strsv(sc_policy_actions()));
+}
+fn h_part6() {
+    h_line(h_s("const_go_kinds"), h_strsv(sc_go_action_kinds()));
+}
+fn h_part7() {
+    h_line(h_s("const_legacy_session"), h_strsv(sc_legacy_session_event_types()));
+}
+fn h_part8() {
+    h_line(h_s("const_legacy_transient"), h_strsv(sc_legacy_transient_event_types()));
+}
+fn h_part9() {
+    h_line(h_s("const_session_error_id"), h_esc(sc_session_error_identifier()));
+}
+fn h_part10() {
+    h_line(h_s("const_flag_wildcard"), h_esc(sc_flag_wildcard()));
+}
+fn h_part11() {
+    h_line(h_s("const_inventory"), sc_int_to_str(len(sc_event_inventory())));
+}
+fn h_part12() {
+    let created: Str = sc_workspace_id_create(h_s("0123456789abcdefghijklmnop"));
+    h_line(h_s("ws_create_shape"), sc_cat(sc_cat(sc_sub(created, 0, 4), h_s(":")), sc_cat(sc_int_to_str(sc_len(created)), sc_cat(h_s(":"), h_bool(sc_is_workspace_id(created))))));
+}
+fn h_part13() {
+    h_line(h_s("hns0"), h_bool(sc_has_non_space(h_s(""))));
+}
+fn h_part14() {
+    h_line(h_s("hns1"), h_bool(sc_has_non_space(h_s(" "))));
+}
+fn h_part15() {
+    h_line(h_s("hns2"), h_bool(sc_has_non_space(h_s("  x  "))));
+}
+fn h_part16() {
+    h_line(h_s("hns3"), h_bool(sc_has_non_space(h_s("\t\n\r"))));
+}
+fn h_part17() {
+    h_line(h_s("hns4"), h_bool(sc_has_non_space(h_s("a"))));
+}
+fn h_part18() {
+    h_line(h_s("hns5"), h_bool(sc_has_non_space(h_s(" \t x"))));
+}
+fn h_part19() {
+    h_line(h_s("hns6"), h_bool(sc_has_non_space(sc_byte_str(11))));
+}
+fn h_part20() {
+    h_line(h_s("hns7"), h_bool(sc_has_non_space(sc_byte_str(12))));
+}
+fn h_part21() {
+    h_line(h_s("hns8"), h_bool(sc_has_non_space(sc_cat(sc_cat(h_s(" "), sc_byte_str(11)), h_s(" ")))));
+}
+fn h_part22() {
+    h_line(h_s("col0"), h_esc(sc_agent_color_encode(h_s(""))));
+}
+fn h_part23() {
+    h_line(h_s("col1"), h_esc(sc_agent_color_encode(h_s("red"))));
+}
+fn h_part24() {
+    h_line(h_s("col2"), h_esc(sc_agent_color_encode(h_s("#fff"))));
+}
+fn h_part25() {
+    h_line(h_s("col3"), h_esc(sc_agent_color_encode(h_s("not a color"))));
+}
+fn h_part26() {
+    h_line(h_s("col4"), h_esc(sc_agent_color_encode(h_s("tab\there"))));
+}
+fn h_part27() {
+    h_line(h_s("amv0"), h_bool(sc_automation_model_valid(h_s("p/m"))));
+}
+fn h_part28() {
+    h_line(h_s("amv1"), h_bool(sc_automation_model_valid(h_s("p/m#v"))));
+}
+fn h_part29() {
+    h_line(h_s("amv2"), h_bool(sc_automation_model_valid(h_s("p/a/b"))));
+}
+fn h_part30() {
+    h_line(h_s("amv3"), h_bool(sc_automation_model_valid(h_s("p/a/b#v"))));
+}
+fn h_part31() {
+    h_line(h_s("amv4"), h_bool(sc_automation_model_valid(h_s("bad"))));
+}
+fn h_part32() {
+    h_line(h_s("amv5"), h_bool(sc_automation_model_valid(h_s("p/"))));
+}
+fn h_part33() {
+    h_line(h_s("amv6"), h_bool(sc_automation_model_valid(h_s("/m"))));
+}
+fn h_part34() {
+    h_line(h_s("amv7"), h_bool(sc_automation_model_valid(h_s("p/m#"))));
+}
+fn h_part35() {
+    h_line(h_s("amv8"), h_bool(sc_automation_model_valid(h_s("p#x/m"))));
+}
+fn h_part36() {
+    h_line(h_s("amv9"), h_bool(sc_automation_model_valid(h_s(""))));
+}
+fn h_part37() {
+    h_line(h_s("amv10"), h_bool(sc_automation_model_valid(h_s("p/m#v#w"))));
+}
+fn h_part38() {
+    h_line(h_s("amv11"), h_bool(sc_automation_model_valid(h_s("#"))));
+}
+fn h_part39() {
+    h_line(h_s("amv12"), h_bool(sc_automation_model_valid(h_s("/"))));
+}
+fn h_part40() {
+    h_line(h_s("amv13"), h_bool(sc_automation_model_valid(h_s("p//m"))));
+}
+fn h_part41() {
+    h_line(h_s("amv14"), h_bool(sc_automation_model_valid(h_s("a b/c d"))));
+}
+fn h_part42() {
+    h_line(h_s("wid0"), h_bool(sc_is_workspace_id(h_s("wrk_a"))));
+}
+fn h_part43() {
+    h_line(h_s("wid1"), h_bool(sc_is_workspace_id(h_s("wrk_"))));
+}
+fn h_part44() {
+    h_line(h_s("wid2"), h_bool(sc_is_workspace_id(h_s("wrk"))));
+}
+fn h_part45() {
+    h_line(h_s("wid3"), h_bool(sc_is_workspace_id(h_s("wrk_A-1_z"))));
+}
+fn h_part46() {
+    h_line(h_s("wid4"), h_bool(sc_is_workspace_id(h_s("org_a"))));
+}
+fn h_part47() {
+    h_line(h_s("wid5"), h_bool(sc_is_workspace_id(h_s("wrk_a b"))));
+}
+fn h_part48() {
+    h_line(h_s("wid6"), h_bool(sc_is_workspace_id(h_s("wrk_a.b"))));
+}
+fn h_part49() {
+    h_line(h_s("wid7"), h_bool(sc_is_workspace_id(h_s("WRK_a"))));
+}
+fn h_part50() {
+    h_line(h_s("wid8"), h_bool(sc_is_workspace_id(h_s("wrk__"))));
+}
+fn h_part51() {
+    h_line(h_s("wid9"), h_bool(sc_is_workspace_id(h_s("wrk_-"))));
+}
+fn h_part52() {
+    h_line(h_s("wid10"), h_bool(sc_is_workspace_id(h_s("xwrk_a"))));
+}
+fn h_part53() {
+    h_line(h_s("wid11"), h_bool(sc_is_workspace_id(h_s("wrk_a/b"))));
+}
+fn h_part54() {
+    h_line(h_s("gwv0"), h_bool(sc_go_workspace_valid(h_s("org_a"))));
+}
+fn h_part55() {
+    h_line(h_s("gwv1"), h_bool(sc_go_workspace_valid(h_s("wrk_a"))));
+}
+fn h_part56() {
+    h_line(h_s("gwv2"), h_bool(sc_go_workspace_valid(h_s("org_"))));
+}
+fn h_part57() {
+    h_line(h_s("gwv3"), h_bool(sc_go_workspace_valid(h_s("wrk_"))));
+}
+fn h_part58() {
+    h_line(h_s("gwv4"), h_bool(sc_go_workspace_valid(h_s("org"))));
+}
+fn h_part59() {
+    h_line(h_s("gwv5"), h_bool(sc_go_workspace_valid(h_s("team_a"))));
+}
+fn h_part60() {
+    h_line(h_s("gwv6"), h_bool(sc_go_workspace_valid(h_s("org_a-b_C9"))));
+}
+fn h_part61() {
+    h_line(h_s("gwv7"), h_bool(sc_go_workspace_valid(h_s("org_a.b"))));
+}
+fn h_part62() {
+    h_line(h_s("gwv8"), h_bool(sc_go_workspace_valid(h_s("ORG_a"))));
+}
+fn h_part63() {
+    h_line(h_s("gwv9"), h_bool(sc_go_workspace_valid(h_s("org_a b"))));
+}
+fn h_part64() {
+    h_line(h_s("flg0"), h_bool(sc_flag_registry_contains(h_s("all"))));
+}
+fn h_part65() {
+    h_line(h_s("flg1"), h_bool(sc_flag_registry_contains(h_s("all_flags"))));
+}
+fn h_part66() {
+    h_line(h_s("flg2"), h_bool(sc_flag_registry_contains(h_s("foo"))));
+}
+fn h_part67() {
+    h_line(h_s("flg3"), h_bool(sc_flag_registry_contains(h_s(""))));
+}
+fn h_part68() {
+    h_line(h_s("flg4"), h_bool(sc_flag_registry_contains(h_s("ALL"))));
+}
+fn h_part69() {
+    h_line(h_s("flg5"), h_bool(sc_flag_registry_contains(h_s("all_"))));
+}
+fn h_part70() {
+    h_line(h_s("flg6"), h_bool(sc_flag_registry_contains(h_s("all_flags2"))));
+}
+fn h_part71() {
+    let texts: Vec<Str> = h_texts();
+    h_bat_trg(&texts);
+    h_bat_cod(&texts);
+    h_bat_vcs(&texts);
+    h_bat_wtc(&texts);
+    h_bat_wtr(&texts);
+    h_bat_wtd(&texts);
+    h_bat_ser(&texts);
+    h_bat_stf(&texts);
+    h_bat_mcp(&texts);
+    h_bat_pco(&texts);
+    h_bat_rea(&texts);
+    h_bat_pol(&texts);
+    h_bat_pls(&texts);
+    h_bat_cwt(&texts);
+    h_bat_cws(&texts);
+    h_bat_mct(&texts);
+    h_bat_mcc(&texts);
+    h_bat_vmd(&texts);
+    h_bat_fin(&texts);
+    h_bat_rsn(&texts);
+    h_bat_tgt(&texts);
+    h_bat_ten(&texts);
+    h_bat_fld(&texts);
+}
+fn h_part72() {
+    h_line(h_s("ope0"), h_jsv(sc_worktree_operation_error_encode(h_s("boom"), None)));
+}
+fn h_part73() {
+    h_line(h_s("ope1"), h_jsv(sc_worktree_operation_error_encode(h_s("boom"), Some(true))));
+}
+fn h_part74() {
+    h_line(h_s("ope2"), h_jsv(sc_worktree_operation_error_encode(h_s("x y"), Some(false))));
+}
+fn h_part75() {
+    h_line(h_s("ope3"), h_jsv(sc_worktree_operation_error_encode(h_s(""), None)));
+}
+fn h_part76() {
+    h_line(h_s("syn0"), h_jsv(sc_event_log_synced_encode(h_s("agg1"), None)));
+}
+fn h_part77() {
+    h_line(h_s("syn1"), h_jsv(sc_event_log_synced_encode(h_s("agg1"), Some(0))));
+}
+fn h_part78() {
+    h_line(h_s("syn2"), h_jsv(sc_event_log_synced_encode(h_s("agg1"), Some(-5))));
+}
+fn h_part79() {
+    h_line(h_s("syn3"), h_jsv(sc_event_log_synced_encode(h_s("agg1"), Some(42))));
+}
+fn h_part80() {
+    h_line(h_s("syn4"), h_jsv(sc_event_log_synced_encode(h_s("agg1"), Some(9007199254740991))));
+}
+fn h_part81() {
+    h_line(h_s("synx"), h_jsv(sc_event_log_synced_encode(h_s(""), Some(0))));
+}
+fn h_part82() {
+    h_line(h_s("tenc0"), h_jsv(sc_automation_target_encode(sc_session_target(h_s("s1")))));
+}
+fn h_part83() {
+    h_line(h_s("tenc1"), h_jsv(sc_automation_target_encode(sc_subagent_target(h_s("sub"), false, h_s("")))));
+}
+fn h_part84() {
+    h_line(h_s("tenc2"), h_jsv(sc_automation_target_encode(sc_subagent_target(h_s("sub"), true, h_s("p/m")))));
+}
+fn h_part85() {
+    h_line(h_s("tok0"), h_f64(sc_token_usage_total(TokenUsage { input: f64_to_bits(0.0), output: f64_to_bits(0.0), reasoning: f64_to_bits(0.0), cache_read: f64_to_bits(0.0), cache_write: f64_to_bits(0.0) })));
+}
+fn h_part86() {
+    h_line(h_s("tok1"), h_f64(sc_token_usage_total(TokenUsage { input: f64_to_bits(1.0), output: f64_to_bits(2.0), reasoning: f64_to_bits(3.0), cache_read: f64_to_bits(4.0), cache_write: f64_to_bits(5.0) })));
+}
+fn h_part87() {
+    h_line(h_s("tok2"), h_f64(sc_token_usage_total(TokenUsage { input: f64_to_bits(0.1), output: f64_to_bits(0.2), reasoning: f64_to_bits(0.3), cache_read: f64_to_bits(0.4), cache_write: f64_to_bits(0.5) })));
+}
+fn h_part88() {
+    h_line(h_s("tok3"), h_f64(sc_token_usage_total(TokenUsage { input: f64_to_bits(-1.5), output: f64_to_bits(2.5), reasoning: f64_to_bits(-0.0), cache_read: f64_to_bits(0.0), cache_write: f64_to_bits(100.25) })));
+}
+fn h_part89() {
+    h_line(h_s("tok4"), h_f64(sc_token_usage_total(TokenUsage { input: f64_to_bits(1e308), output: f64_to_bits(1e308), reasoning: f64_to_bits(0.0), cache_read: f64_to_bits(0.0), cache_write: f64_to_bits(0.0) })));
+}
+fn h_part90() {
+    h_line(h_s("tok5"), h_f64(sc_token_usage_total(TokenUsage { input: f64_to_bits((1.0e308 * 10.0)), output: f64_to_bits(1.0), reasoning: f64_to_bits(0.0), cache_read: f64_to_bits(0.0), cache_write: f64_to_bits(0.0) })));
+}
+fn h_part91() {
+    h_line(h_s("tok6"), h_f64(sc_token_usage_total(TokenUsage { input: f64_to_bits((0.0 / 0.0)), output: f64_to_bits(1.0), reasoning: f64_to_bits(0.0), cache_read: f64_to_bits(0.0), cache_write: f64_to_bits(0.0) })));
+}
+fn h_part92() {
+    h_line(h_s("tok7"), h_f64(sc_token_usage_total(TokenUsage { input: f64_to_bits((1.0e308 * 10.0)), output: f64_to_bits((0.0 - 1.0e308 * 10.0)), reasoning: f64_to_bits(0.0), cache_read: f64_to_bits(0.0), cache_write: f64_to_bits(0.0) })));
+}
+fn h_part93() {
+    h_line(h_s("tok8"), h_f64(sc_token_usage_total(TokenUsage { input: f64_to_bits(9007199254740992.0), output: f64_to_bits(1.0), reasoning: f64_to_bits(0.0), cache_read: f64_to_bits(0.0), cache_write: f64_to_bits(0.0) })));
+}
+fn h_part94() {
+    h_line(h_s("tok9"), h_f64(sc_token_usage_total(TokenUsage { input: f64_to_bits(5e-324), output: f64_to_bits(5e-324), reasoning: f64_to_bits(0.0), cache_read: f64_to_bits(0.0), cache_write: f64_to_bits(0.0) })));
+}
+fn h_part95() {
+    let defs0: Vec<EventDefinition> = Vec::new();
+    h_line(h_s("evl0"), h_entriesv(sc_event_latest(&defs0)));
+    h_line(h_s("evd0"), h_entriesv(sc_event_durable_map(&defs0)));
+}
+fn h_part96() {
+    let defs1: Vec<EventDefinition> = Vec::new();
+    defs1.push(sc_ephemeral_definition(h_s("a")));
+    h_line(h_s("evl1"), h_entriesv(sc_event_latest(&defs1)));
+    h_line(h_s("evd1"), h_entriesv(sc_event_durable_map(&defs1)));
+}
+fn h_part97() {
+    let defs2: Vec<EventDefinition> = Vec::new();
+    defs2.push(sc_durable_definition(h_s("a"), h_s("agg"), 1));
+    h_line(h_s("evl2"), h_entriesv(sc_event_latest(&defs2)));
+    h_line(h_s("evd2"), h_entriesv(sc_event_durable_map(&defs2)));
+}
+fn h_part98() {
+    let defs3: Vec<EventDefinition> = Vec::new();
+    defs3.push(sc_durable_definition(h_s("a"), h_s("agg"), 1));
+    defs3.push(sc_durable_definition(h_s("a"), h_s("agg"), 2));
+    defs3.push(sc_durable_definition(h_s("a"), h_s("agg"), 1));
+    h_line(h_s("evl3"), h_entriesv(sc_event_latest(&defs3)));
+    h_line(h_s("evd3"), h_entriesv(sc_event_durable_map(&defs3)));
+}
+fn h_part99() {
+    let defs4: Vec<EventDefinition> = Vec::new();
+    defs4.push(sc_durable_definition(h_s("a"), h_s("agg"), 2));
+    defs4.push(sc_durable_definition(h_s("b"), h_s("agg"), 1));
+    defs4.push(sc_durable_definition(h_s("a"), h_s("agg"), 3));
+    defs4.push(sc_ephemeral_definition(h_s("c")));
+    defs4.push(sc_durable_definition(h_s("b"), h_s("agg"), 1));
+    h_line(h_s("evl4"), h_entriesv(sc_event_latest(&defs4)));
+    h_line(h_s("evd4"), h_entriesv(sc_event_durable_map(&defs4)));
+}
+fn h_part100() {
+    let defs5: Vec<EventDefinition> = Vec::new();
+    defs5.push(sc_durable_definition(h_s("x"), h_s("g"), 0));
+    defs5.push(sc_durable_definition(h_s("x"), h_s("g"), -1));
+    defs5.push(sc_durable_definition(h_s("x"), h_s("h"), 0));
+    h_line(h_s("evl5"), h_entriesv(sc_event_latest(&defs5)));
+    h_line(h_s("evd5"), h_entriesv(sc_event_durable_map(&defs5)));
+}
+fn h_part101() {
+    let defs6: Vec<EventDefinition> = Vec::new();
+    defs6.push(sc_durable_definition(h_s("s.created"), h_s("session"), 1));
+    defs6.push(sc_durable_definition(h_s("s.updated"), h_s("session"), 2));
+    defs6.push(sc_durable_definition(h_s("s.created"), h_s("session"), 5));
+    h_line(h_s("evl6"), h_entriesv(sc_event_latest(&defs6)));
+    h_line(h_s("evd6"), h_entriesv(sc_event_durable_map(&defs6)));
+}
+fn h_part102() {
+    h_line(h_s("iso0"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:00.000Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part103() {
+    h_line(h_s("iso1"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part104() {
+    h_line(h_s("iso2"), match sc_parse_iso_ms(h_s("1970-01-01T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part105() {
+    h_line(h_s("iso3"), match sc_parse_iso_ms(h_s("1970-01-01T00:00:00.001Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part106() {
+    h_line(h_s("iso4"), match sc_parse_iso_ms(h_s("1969-12-31T23:59:59.999Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part107() {
+    h_line(h_s("iso5"), match sc_parse_iso_ms(h_s("2024-02-29T12:34:56.789Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part108() {
+    h_line(h_s("iso6"), match sc_parse_iso_ms(h_s("2023-02-29T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part109() {
+    h_line(h_s("iso7"), match sc_parse_iso_ms(h_s("0001-01-01T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part110() {
+    h_line(h_s("iso8"), match sc_parse_iso_ms(h_s("0000-01-01T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part111() {
+    h_line(h_s("iso9"), match sc_parse_iso_ms(h_s("9999-12-31T23:59:59.999Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part112() {
+    h_line(h_s("iso10"), match sc_parse_iso_ms(h_s("2027-13-01T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part113() {
+    h_line(h_s("iso11"), match sc_parse_iso_ms(h_s("2027-00-10T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part114() {
+    h_line(h_s("iso12"), match sc_parse_iso_ms(h_s("2027-01-32T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part115() {
+    h_line(h_s("iso13"), match sc_parse_iso_ms(h_s("2027-01-00T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part116() {
+    h_line(h_s("iso14"), match sc_parse_iso_ms(h_s("2027-01-10T24:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part117() {
+    h_line(h_s("iso15"), match sc_parse_iso_ms(h_s("2027-01-10T00:60:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part118() {
+    h_line(h_s("iso16"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:60Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part119() {
+    h_line(h_s("iso17"), match sc_parse_iso_ms(h_s("2027-01-10 00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part120() {
+    h_line(h_s("iso18"), match sc_parse_iso_ms(h_s("2027/01/10T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part121() {
+    h_line(h_s("iso19"), match sc_parse_iso_ms(h_s("2027-01-10t00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part122() {
+    h_line(h_s("iso20"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:00")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part123() {
+    h_line(h_s("iso21"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:0")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part124() {
+    h_line(h_s("iso22"), match sc_parse_iso_ms(h_s("2027-01-10")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part125() {
+    h_line(h_s("iso23"), match sc_parse_iso_ms(h_s("")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part126() {
+    h_line(h_s("iso24"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:00.5Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part127() {
+    h_line(h_s("iso25"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:00.05Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part128() {
+    h_line(h_s("iso26"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:00.005Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part129() {
+    h_line(h_s("iso27"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:00.123456Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part130() {
+    h_line(h_s("iso28"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:00.9999Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part131() {
+    h_line(h_s("iso29"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:00.Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part132() {
+    h_line(h_s("iso30"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:00+09:00")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part133() {
+    h_line(h_s("iso31"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:00XYZ")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part134() {
+    h_line(h_s("iso32"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:00.123XYZ")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part135() {
+    h_line(h_s("iso33"), match sc_parse_iso_ms(h_s("abcd-01-10T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part136() {
+    h_line(h_s("iso34"), match sc_parse_iso_ms(h_s("+027-01-10T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part137() {
+    h_line(h_s("iso35"), match sc_parse_iso_ms(h_s("-001-01-01T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part138() {
+    h_line(h_s("iso36"), match sc_parse_iso_ms(h_s("0x10-01-10T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part139() {
+    h_line(h_s("iso37"), match sc_parse_iso_ms(h_s("2027-+1-10T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part140() {
+    h_line(h_s("iso38"), match sc_parse_iso_ms(h_s("2027-1_-10T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part141() {
+    h_line(h_s("iso39"), match sc_parse_iso_ms(h_s("2_27-01-10T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part142() {
+    h_line(h_s("iso40"), match sc_parse_iso_ms(h_s("_027-01-10T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part143() {
+    h_line(h_s("iso41"), match sc_parse_iso_ms(h_s("2027-01-10T0a:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part144() {
+    h_line(h_s("iso42"), match sc_parse_iso_ms(h_s("2027-01-10T00:00:0bZ")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part145() {
+    h_line(h_s("iso43"), match sc_parse_iso_ms(h_s(" 027-01-10T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part146() {
+    h_line(h_s("iso44"), match sc_parse_iso_ms(h_s("2027--1-10T00:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part147() {
+    h_line(h_s("iso45"), match sc_parse_iso_ms(h_s("2027-01-10T-1:00:00Z")) {
+        Some(ms) => { h_f64(f64_from_bits(ms)) },
+        None => { h_s("none") }
+    });
+}
+fn h_part148() {
+    h_line(h_s("gor0"), h_refusal(sc_go_refusal_decode(None)));
+}
+fn h_part149() {
+    h_line(h_s("gor1"), h_refusal(sc_go_refusal_decode(Some(h_s("")))));
+}
+fn h_part150() {
+    h_line(h_s("gor2"), h_refusal(sc_go_refusal_decode(Some(h_s("not json")))));
+}
+fn h_part151() {
+    h_line(h_s("gor3"), h_refusal(sc_go_refusal_decode(Some(h_s("null")))));
+}
+fn h_part152() {
+    h_line(h_s("gor4"), h_refusal(sc_go_refusal_decode(Some(h_s("[]")))));
+}
+fn h_part153() {
+    h_line(h_s("gor5"), h_refusal(sc_go_refusal_decode(Some(h_s("{}")))));
+}
+fn h_part154() {
+    h_line(h_s("gor6"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":null}"))))));
+}
+fn h_part155() {
+    h_line(h_s("gor7"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{}}"))))));
+}
+fn h_part156() {
+    h_line(h_s("gor8"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("reason")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("lapsed")), sc_byte_str(34)), h_s("}}"))))));
+}
+fn h_part157() {
+    h_line(h_s("gor9"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("reason")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("bogus")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("source")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("balance")), sc_byte_str(34)), h_s("}}"))))));
+}
+fn h_part158() {
+    h_line(h_s("gor10"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("reason")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("none")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("source")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("go_balance")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("limitName")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("weekly")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("product")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("go-plus")), sc_byte_str(34)), h_s("}}"))))));
+}
+fn h_part159() {
+    h_line(h_s("gor11"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("workspace")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("org_abc-1")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("reason")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("upcoming")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("resumesAt")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("2027-01-10T00:00:00.000Z")), sc_byte_str(34)), h_s("}}"))))));
+}
+fn h_part160() {
+    h_line(h_s("gor12"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("workspace")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("team_x")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("resumesAt")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("bogus")), sc_byte_str(34)), h_s("}}"))))));
+}
+fn h_part161() {
+    h_line(h_s("gor13"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("workspace")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("wrk_9")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("product")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("go-teams")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("limitName")), sc_byte_str(34)), h_s(":5}}"))))));
+}
+fn h_part162() {
+    h_line(h_s("gor14"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("reason")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("paused")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("action")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("kind")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("renew")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("url")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("https://opencode.ai/console")), sc_byte_str(34)), h_s("}}}"))))));
+}
+fn h_part163() {
+    h_line(h_s("gor15"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("action")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("kind")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("pay")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("url")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("https://app.opencode.ai/x?y=1")), sc_byte_str(34)), h_s("}}}"))))));
+}
+fn h_part164() {
+    h_line(h_s("gor16"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("action")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("kind")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("pay")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("url")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("http://opencode.ai/x")), sc_byte_str(34)), h_s("}}}"))))));
+}
+fn h_part165() {
+    h_line(h_s("gor17"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("action")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("kind")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("bogus")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("url")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("https://opencode.ai/x")), sc_byte_str(34)), h_s("}}}"))))));
+}
+fn h_part166() {
+    h_line(h_s("gor18"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("action")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("kind")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("upgrade")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("url")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("https://opencode.ai.evil.com/x")), sc_byte_str(34)), h_s("}}}"))))));
+}
+fn h_part167() {
+    h_line(h_s("gor19"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("action")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("kind")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("upgrade")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("url")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("https://evilopencode.ai/x")), sc_byte_str(34)), h_s("}}}"))))));
+}
+fn h_part168() {
+    h_line(h_s("gor20"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("secondary")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("kind")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("add_balance")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("url")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("https://a.b.opencode.ai")), sc_byte_str(34)), h_s("}}}"))))));
+}
+fn h_part169() {
+    h_line(h_s("gor21"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("reason")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("ended")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("source")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("other")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("resumesAt")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("2026-12-21T02:42:07.500Z")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("action")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("kind")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("resume")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("url")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("https://opencode.ai")), sc_byte_str(34)), h_s("},")), sc_byte_str(34)), h_s("secondary")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("kind")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("extra_usage")), sc_byte_str(34)), h_s(",")), sc_byte_str(34)), h_s("url")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("https://opencode.ai/go")), sc_byte_str(34)), h_s("}}}"))))));
+}
+fn h_part170() {
+    h_line(h_s("gor22"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("other")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("reason")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("lapsed")), sc_byte_str(34)), h_s("}}"))))));
+}
+fn h_part171() {
+    h_line(h_s("gor23"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":[]}"))))));
+}
+fn h_part172() {
+    h_line(h_s("gor24"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("// comment\n{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("reason")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("lapsed")), sc_byte_str(34)), h_s(",}}"))))));
+}
+fn h_part173() {
+    h_line(h_s("gor25"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(h_s("{"), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("reason")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("lapsed")), sc_byte_str(34)), h_s("}} trailing"))))));
+}
+fn h_part174() {
+    h_line(h_s("gor26"), h_refusal(sc_go_refusal_decode(Some(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_cat(sc_byte_str(239), sc_byte_str(187)), sc_byte_str(191)), h_s("{")), sc_byte_str(34)), h_s("metadata")), sc_byte_str(34)), h_s(":{")), sc_byte_str(34)), h_s("reason")), sc_byte_str(34)), h_s(":")), sc_byte_str(34)), h_s("ended")), sc_byte_str(34)), h_s("}}"))))));
+}
+fn h_part175() {
+    h_line(h_s("gac0"), h_gacv(h_j("{\"kind\":\"renew\",\"url\":\"https://opencode.ai\"}")));
+}
+fn h_part176() {
+    h_line(h_s("gac1"), h_gacv(h_j("{\"kind\":\"renew\",\"url\":\"https://opencode.ai/\"}")));
+}
+fn h_part177() {
+    h_line(h_s("gac2"), h_gacv(h_j("{\"kind\":\"renew\",\"url\":\"https://opencode.ai:443/x\"}")));
+}
+fn h_part178() {
+    h_line(h_s("gac3"), h_gacv(h_j("{\"kind\":\"renew\",\"url\":\"https://user@opencode.ai/x\"}")));
+}
+fn h_part179() {
+    h_line(h_s("gac4"), h_gacv(h_j("{\"kind\":\"renew\",\"url\":\"https://user:pass@opencode.ai/x\"}")));
+}
+fn h_part180() {
+    h_line(h_s("gac5"), h_gacv(h_j("{\"kind\":\"renew\",\"url\":\"https://.opencode.ai/x\"}")));
+}
+fn h_part181() {
+    h_line(h_s("gac6"), h_gacv(h_j("{\"kind\":\"renew\",\"url\":\"https://a.opencode.ai\"}")));
+}
+fn h_part182() {
+    h_line(h_s("gac7"), h_gacv(h_j("{\"kind\":\"renew\",\"url\":\"https://OPENCODE.AI/x\"}")));
+}
+fn h_part183() {
+    h_line(h_s("gac8"), h_gacv(h_j("{\"kind\":\"renew\",\"url\":\"https://opencode.ai@evil.com/x\"}")));
+}
+fn h_part184() {
+    h_line(h_s("gac9"), h_gacv(h_j("{\"kind\":\"renew\",\"url\":\"https://evil.com/@opencode.ai\"}")));
+}
+fn h_part185() {
+    h_line(h_s("gac10"), h_gacv(h_j("{\"kind\":\"renew\",\"url\":\"https://\"}")));
+}
+fn h_part186() {
+    h_line(h_s("gac11"), h_gacv(h_j("{\"kind\":\"renew\",\"url\":\"https://a\"}")));
+}
+fn h_part187() {
+    h_line(h_s("gac12"), h_gacv(h_j("{\"kind\":\"renew\",\"url\":\"https:/opencode.ai\"}")));
+}
+fn h_part188() {
+    h_line(h_s("gac13"), h_gacv(h_j("{\"kind\":\"update_payment\",\"url\":\"https://opencode.ai/pay\"}")));
+}
+fn h_part189() {
+    h_line(h_s("gac14"), h_gacv(h_j("{\"kind\":\"extra_usage\",\"url\":\"https://opencode.ai/x\"}")));
+}
+fn h_part190() {
+    h_line(h_s("gac15"), h_gacv(h_j("{\"kind\":\"add_balance\",\"url\":\"https://opencode.ai/x\"}")));
+}
+fn h_part191() {
+    h_line(h_s("gac16"), h_gacv(h_j("{\"kind\":\"resume\",\"url\":\"https://opencode.ai/x\"}")));
+}
+fn h_part192() {
+    h_line(h_s("gac17"), h_gacv(h_j("{\"kind\":\"upgrade\",\"url\":\"https://opencode.ai/x\"}")));
+}
+fn h_part193() {
+    h_line(h_s("gac18"), h_gacv(h_j("{\"kind\":\"pay\"}")));
+}
+fn h_part194() {
+    h_line(h_s("gac19"), h_gacv(h_j("{\"url\":\"https://opencode.ai/x\"}")));
+}
+fn h_part195() {
+    h_line(h_s("gac20"), h_gacv(h_j("null")));
+}
+fn h_part196() {
+    h_line(h_s("gac21"), h_gacv(h_j("\"x\"")));
+}
+fn h_part197() {
+    h_line(h_s("gac22"), h_gacv(h_j("{\"kind\":1,\"url\":\"https://opencode.ai/x\"}")));
+}
+fn h_part198() {
+    h_line(h_s("gpl0"), h_esc(sc_go_plan_name(None)));
+}
+fn h_part199() {
+    h_line(h_s("gpl1"), h_esc(sc_go_plan_name(Some(h_s("go-teams")))));
+}
+fn h_part200() {
+    h_line(h_s("gpl2"), h_esc(sc_go_plan_name(Some(h_s("go-plus")))));
+}
+fn h_part201() {
+    h_line(h_s("gpl3"), h_esc(sc_go_plan_name(Some(h_s("go")))));
+}
+fn h_part202() {
+    h_line(h_s("gpl4"), h_esc(sc_go_plan_name(Some(h_s("GO-PLUS")))));
+}
+fn h_part203() {
+    h_line(h_s("gpl5"), h_esc(sc_go_plan_name(Some(h_s("")))));
+}
+fn h_part204() {
+    h_line(h_s("gpg0"), h_esc(sc_go_page(None)));
+}
+fn h_part205() {
+    h_line(h_s("gpg1"), h_esc(sc_go_page(Some(h_s("org_abc")))));
+}
+fn h_part206() {
+    h_line(h_s("gpg2"), h_esc(sc_go_page(Some(h_s("wrk_1")))));
+}
+fn h_part207() {
+    h_line(h_s("gpg3"), h_esc(sc_go_page(Some(h_s("")))));
+}
+fn h_part208() {
+    let dup1: Vec<JsonTField> = Vec::new();
+    dup1.push(h_field("session", JsonT::JString(h_s("first"))));
+    dup1.push(h_field("session", JsonT::JString(h_s("second"))));
+    h_line(h_s("dup_target"), h_targetv(h_obj(dup1)));
+}
+fn h_part209() {
+    let dup2: Vec<JsonTField> = Vec::new();
+    dup2.push(h_field("session", JsonT::JString(h_s("s"))));
+    dup2.push(h_field("subagent", JsonT::JString(h_s("a"))));
+    dup2.push(h_field("session", JsonT::JString(h_s("s2"))));
+    h_line(h_s("dup_target2"), h_targetv(h_obj(dup2)));
+}
+fn h_part210() {
+    let dup3: Vec<JsonTField> = Vec::new();
+    dup3.push(h_field("a", JsonT::JNull));
+    dup3.push(h_field("a", JsonT::JNumber(h_s("1"))));
+    dup3.push(h_field("b", JsonT::JNull));
+    h_line(h_s("dup_trig_enc"), h_trigencv(h_obj(dup3)));
+}
+fn h_part211() {
+    let dup4: Vec<JsonTField> = Vec::new();
+    dup4.push(h_field("action", JsonT::JString(h_s("tool.use"))));
+    dup4.push(h_field("action", JsonT::JString(h_s("bad.use"))));
+    dup4.push(h_field("resource", JsonT::JString(h_s("x"))));
+    dup4.push(h_field("effect", JsonT::JString(h_s("allow"))));
+    h_line(h_s("dup_policy"), h_polv(h_obj(dup4)));
+}
+fn h_part212() {
+    let dup5: Vec<JsonTField> = Vec::new();
+    dup5.push(h_field("type", JsonT::JString(h_s("event"))));
+    dup5.push(h_field("type", JsonT::JString(h_s("at"))));
+    dup5.push(h_field("server", JsonT::JString(h_s("s"))));
+    dup5.push(h_field("event", JsonT::JString(h_s("e"))));
+    h_line(h_s("dup_trigger"), h_trigv(h_obj(dup5)));
+}
+fn h_part213() {
+    let dup6: Vec<JsonTField> = Vec::new();
+    dup6.push(h_field("projectID", JsonT::JString(h_s("p"))));
+    dup6.push(h_field("strategy", JsonT::JNull));
+    dup6.push(h_field("strategy", JsonT::JString(h_s("x"))));
+    h_line(h_s("dup_wtc"), h_wtcv(h_obj(dup6)));
+}
+fn h_part214() {
+    let raw0: Vec<JsonTField> = Vec::new();
+    raw0.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw0.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw0.push(h_field("status", JsonT::JNumber(h_s("200"))));
+    raw0.push(h_field("retryAfterMs", JsonT::JNumber(h_s("200"))));
+    h_line(h_s("raw0"), h_serv(h_obj(raw0)));
+}
+fn h_part215() {
+    let raw1: Vec<JsonTField> = Vec::new();
+    raw1.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw1.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw1.push(h_field("status", JsonT::JNumber(h_s("0200"))));
+    raw1.push(h_field("retryAfterMs", JsonT::JNumber(h_s("0200"))));
+    h_line(h_s("raw1"), h_serv(h_obj(raw1)));
+}
+fn h_part216() {
+    let raw2: Vec<JsonTField> = Vec::new();
+    raw2.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw2.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw2.push(h_field("status", JsonT::JNumber(h_s("+200"))));
+    raw2.push(h_field("retryAfterMs", JsonT::JNumber(h_s("+200"))));
+    h_line(h_s("raw2"), h_serv(h_obj(raw2)));
+}
+fn h_part217() {
+    let raw3: Vec<JsonTField> = Vec::new();
+    raw3.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw3.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw3.push(h_field("status", JsonT::JNumber(h_s(" 200"))));
+    raw3.push(h_field("retryAfterMs", JsonT::JNumber(h_s(" 200"))));
+    h_line(h_s("raw3"), h_serv(h_obj(raw3)));
+}
+fn h_part218() {
+    let raw4: Vec<JsonTField> = Vec::new();
+    raw4.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw4.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw4.push(h_field("status", JsonT::JNumber(h_s("200 "))));
+    raw4.push(h_field("retryAfterMs", JsonT::JNumber(h_s("200 "))));
+    h_line(h_s("raw4"), h_serv(h_obj(raw4)));
+}
+fn h_part219() {
+    let raw5: Vec<JsonTField> = Vec::new();
+    raw5.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw5.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw5.push(h_field("status", JsonT::JNumber(h_s("2_00"))));
+    raw5.push(h_field("retryAfterMs", JsonT::JNumber(h_s("2_00"))));
+    h_line(h_s("raw5"), h_serv(h_obj(raw5)));
+}
+fn h_part220() {
+    let raw6: Vec<JsonTField> = Vec::new();
+    raw6.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw6.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw6.push(h_field("status", JsonT::JNumber(h_s("_200"))));
+    raw6.push(h_field("retryAfterMs", JsonT::JNumber(h_s("_200"))));
+    h_line(h_s("raw6"), h_serv(h_obj(raw6)));
+}
+fn h_part221() {
+    let raw7: Vec<JsonTField> = Vec::new();
+    raw7.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw7.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw7.push(h_field("status", JsonT::JNumber(h_s("200_"))));
+    raw7.push(h_field("retryAfterMs", JsonT::JNumber(h_s("200_"))));
+    h_line(h_s("raw7"), h_serv(h_obj(raw7)));
+}
+fn h_part222() {
+    let raw8: Vec<JsonTField> = Vec::new();
+    raw8.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw8.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw8.push(h_field("status", JsonT::JNumber(h_s("0xC8"))));
+    raw8.push(h_field("retryAfterMs", JsonT::JNumber(h_s("0xC8"))));
+    h_line(h_s("raw8"), h_serv(h_obj(raw8)));
+}
+fn h_part223() {
+    let raw9: Vec<JsonTField> = Vec::new();
+    raw9.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw9.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw9.push(h_field("status", JsonT::JNumber(h_s("0x1.9p7"))));
+    raw9.push(h_field("retryAfterMs", JsonT::JNumber(h_s("0x1.9p7"))));
+    h_line(h_s("raw9"), h_serv(h_obj(raw9)));
+}
+fn h_part224() {
+    let raw10: Vec<JsonTField> = Vec::new();
+    raw10.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw10.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw10.push(h_field("status", JsonT::JNumber(h_s("0x10"))));
+    raw10.push(h_field("retryAfterMs", JsonT::JNumber(h_s("0x10"))));
+    h_line(h_s("raw10"), h_serv(h_obj(raw10)));
+}
+fn h_part225() {
+    let raw11: Vec<JsonTField> = Vec::new();
+    raw11.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw11.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw11.push(h_field("status", JsonT::JNumber(h_s("1e2"))));
+    raw11.push(h_field("retryAfterMs", JsonT::JNumber(h_s("1e2"))));
+    h_line(h_s("raw11"), h_serv(h_obj(raw11)));
+}
+fn h_part226() {
+    let raw12: Vec<JsonTField> = Vec::new();
+    raw12.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw12.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw12.push(h_field("status", JsonT::JNumber(h_s("2.0e2"))));
+    raw12.push(h_field("retryAfterMs", JsonT::JNumber(h_s("2.0e2"))));
+    h_line(h_s("raw12"), h_serv(h_obj(raw12)));
+}
+fn h_part227() {
+    let raw13: Vec<JsonTField> = Vec::new();
+    raw13.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw13.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw13.push(h_field("status", JsonT::JNumber(h_s(".5e3"))));
+    raw13.push(h_field("retryAfterMs", JsonT::JNumber(h_s(".5e3"))));
+    h_line(h_s("raw13"), h_serv(h_obj(raw13)));
+}
+fn h_part228() {
+    let raw14: Vec<JsonTField> = Vec::new();
+    raw14.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw14.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw14.push(h_field("status", JsonT::JNumber(h_s("5.e2"))));
+    raw14.push(h_field("retryAfterMs", JsonT::JNumber(h_s("5.e2"))));
+    h_line(h_s("raw14"), h_serv(h_obj(raw14)));
+}
+fn h_part229() {
+    let raw15: Vec<JsonTField> = Vec::new();
+    raw15.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw15.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw15.push(h_field("status", JsonT::JNumber(h_s("inf"))));
+    raw15.push(h_field("retryAfterMs", JsonT::JNumber(h_s("inf"))));
+    h_line(h_s("raw15"), h_serv(h_obj(raw15)));
+}
+fn h_part230() {
+    let raw16: Vec<JsonTField> = Vec::new();
+    raw16.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw16.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw16.push(h_field("status", JsonT::JNumber(h_s("-inf"))));
+    raw16.push(h_field("retryAfterMs", JsonT::JNumber(h_s("-inf"))));
+    h_line(h_s("raw16"), h_serv(h_obj(raw16)));
+}
+fn h_part231() {
+    let raw17: Vec<JsonTField> = Vec::new();
+    raw17.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw17.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw17.push(h_field("status", JsonT::JNumber(h_s("Infinity"))));
+    raw17.push(h_field("retryAfterMs", JsonT::JNumber(h_s("Infinity"))));
+    h_line(h_s("raw17"), h_serv(h_obj(raw17)));
+}
+fn h_part232() {
+    let raw18: Vec<JsonTField> = Vec::new();
+    raw18.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw18.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw18.push(h_field("status", JsonT::JNumber(h_s("nan"))));
+    raw18.push(h_field("retryAfterMs", JsonT::JNumber(h_s("nan"))));
+    h_line(h_s("raw18"), h_serv(h_obj(raw18)));
+}
+fn h_part233() {
+    let raw19: Vec<JsonTField> = Vec::new();
+    raw19.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw19.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw19.push(h_field("status", JsonT::JNumber(h_s("nan(x)"))));
+    raw19.push(h_field("retryAfterMs", JsonT::JNumber(h_s("nan(x)"))));
+    h_line(h_s("raw19"), h_serv(h_obj(raw19)));
+}
+fn h_part234() {
+    let raw20: Vec<JsonTField> = Vec::new();
+    raw20.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw20.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw20.push(h_field("status", JsonT::JNumber(h_s("1e+-2"))));
+    raw20.push(h_field("retryAfterMs", JsonT::JNumber(h_s("1e+-2"))));
+    h_line(h_s("raw20"), h_serv(h_obj(raw20)));
+}
+fn h_part235() {
+    let raw21: Vec<JsonTField> = Vec::new();
+    raw21.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw21.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw21.push(h_field("status", JsonT::JNumber(h_s("1e-+2"))));
+    raw21.push(h_field("retryAfterMs", JsonT::JNumber(h_s("1e-+2"))));
+    h_line(h_s("raw21"), h_serv(h_obj(raw21)));
+}
+fn h_part236() {
+    let raw22: Vec<JsonTField> = Vec::new();
+    raw22.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw22.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw22.push(h_field("status", JsonT::JNumber(h_s("200.00000000000001"))));
+    raw22.push(h_field("retryAfterMs", JsonT::JNumber(h_s("200.00000000000001"))));
+    h_line(h_s("raw22"), h_serv(h_obj(raw22)));
+}
+fn h_part237() {
+    let raw23: Vec<JsonTField> = Vec::new();
+    raw23.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw23.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw23.push(h_field("status", JsonT::JNumber(h_s("9007199254740991"))));
+    raw23.push(h_field("retryAfterMs", JsonT::JNumber(h_s("9007199254740991"))));
+    h_line(h_s("raw23"), h_serv(h_obj(raw23)));
+}
+fn h_part238() {
+    let raw24: Vec<JsonTField> = Vec::new();
+    raw24.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw24.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw24.push(h_field("status", JsonT::JNumber(h_s("9007199254740992"))));
+    raw24.push(h_field("retryAfterMs", JsonT::JNumber(h_s("9007199254740992"))));
+    h_line(h_s("raw24"), h_serv(h_obj(raw24)));
+}
+fn h_part239() {
+    let raw25: Vec<JsonTField> = Vec::new();
+    raw25.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw25.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw25.push(h_field("status", JsonT::JNumber(h_s("9007199254740993"))));
+    raw25.push(h_field("retryAfterMs", JsonT::JNumber(h_s("9007199254740993"))));
+    h_line(h_s("raw25"), h_serv(h_obj(raw25)));
+}
+fn h_part240() {
+    let raw26: Vec<JsonTField> = Vec::new();
+    raw26.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw26.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw26.push(h_field("status", JsonT::JNumber(h_s("-0"))));
+    raw26.push(h_field("retryAfterMs", JsonT::JNumber(h_s("-0"))));
+    h_line(h_s("raw26"), h_serv(h_obj(raw26)));
+}
+fn h_part241() {
+    let raw27: Vec<JsonTField> = Vec::new();
+    raw27.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw27.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw27.push(h_field("status", JsonT::JNumber(h_s("0"))));
+    raw27.push(h_field("retryAfterMs", JsonT::JNumber(h_s("0"))));
+    h_line(h_s("raw27"), h_serv(h_obj(raw27)));
+}
+fn h_part242() {
+    let raw28: Vec<JsonTField> = Vec::new();
+    raw28.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw28.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw28.push(h_field("status", JsonT::JNumber(h_s("599.0"))));
+    raw28.push(h_field("retryAfterMs", JsonT::JNumber(h_s("599.0"))));
+    h_line(h_s("raw28"), h_serv(h_obj(raw28)));
+}
+fn h_part243() {
+    let raw29: Vec<JsonTField> = Vec::new();
+    raw29.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw29.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw29.push(h_field("status", JsonT::JNumber(h_s("1_0_0"))));
+    raw29.push(h_field("retryAfterMs", JsonT::JNumber(h_s("1_0_0"))));
+    h_line(h_s("raw29"), h_serv(h_obj(raw29)));
+}
+fn h_part244() {
+    let raw30: Vec<JsonTField> = Vec::new();
+    raw30.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw30.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw30.push(h_field("status", JsonT::JNumber(h_s("0b11001000"))));
+    raw30.push(h_field("retryAfterMs", JsonT::JNumber(h_s("0b11001000"))));
+    h_line(h_s("raw30"), h_serv(h_obj(raw30)));
+}
+fn h_part245() {
+    let raw31: Vec<JsonTField> = Vec::new();
+    raw31.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw31.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw31.push(h_field("status", JsonT::JNumber(h_s("0o310"))));
+    raw31.push(h_field("retryAfterMs", JsonT::JNumber(h_s("0o310"))));
+    h_line(h_s("raw31"), h_serv(h_obj(raw31)));
+}
+fn h_part246() {
+    let raw32: Vec<JsonTField> = Vec::new();
+    raw32.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw32.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw32.push(h_field("status", JsonT::JNumber(h_s("2e999"))));
+    raw32.push(h_field("retryAfterMs", JsonT::JNumber(h_s("2e999"))));
+    h_line(h_s("raw32"), h_serv(h_obj(raw32)));
+}
+fn h_part247() {
+    let raw33: Vec<JsonTField> = Vec::new();
+    raw33.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw33.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw33.push(h_field("status", JsonT::JNumber(h_s("1e-999"))));
+    raw33.push(h_field("retryAfterMs", JsonT::JNumber(h_s("1e-999"))));
+    h_line(h_s("raw33"), h_serv(h_obj(raw33)));
+}
+fn h_part248() {
+    let raw34: Vec<JsonTField> = Vec::new();
+    raw34.push(h_field("type", JsonT::JString(h_s("E"))));
+    raw34.push(h_field("message", JsonT::JString(h_s("m"))));
+    raw34.push(h_field("status", JsonT::JNumber(h_s(""))));
+    raw34.push(h_field("retryAfterMs", JsonT::JNumber(h_s(""))));
+    h_line(h_s("raw34"), h_serv(h_obj(raw34)));
+}
+fn main() {
+    h_part0();
+    h_part1();
+    h_part2();
+    h_part3();
+    h_part4();
+    h_part5();
+    h_part6();
+    h_part7();
+    h_part8();
+    h_part9();
+    h_part10();
+    h_part11();
+    h_part12();
+    h_part13();
+    h_part14();
+    h_part15();
+    h_part16();
+    h_part17();
+    h_part18();
+    h_part19();
+    h_part20();
+    h_part21();
+    h_part22();
+    h_part23();
+    h_part24();
+    h_part25();
+    h_part26();
+    h_part27();
+    h_part28();
+    h_part29();
+    h_part30();
+    h_part31();
+    h_part32();
+    h_part33();
+    h_part34();
+    h_part35();
+    h_part36();
+    h_part37();
+    h_part38();
+    h_part39();
+    h_part40();
+    h_part41();
+    h_part42();
+    h_part43();
+    h_part44();
+    h_part45();
+    h_part46();
+    h_part47();
+    h_part48();
+    h_part49();
+    h_part50();
+    h_part51();
+    h_part52();
+    h_part53();
+    h_part54();
+    h_part55();
+    h_part56();
+    h_part57();
+    h_part58();
+    h_part59();
+    h_part60();
+    h_part61();
+    h_part62();
+    h_part63();
+    h_part64();
+    h_part65();
+    h_part66();
+    h_part67();
+    h_part68();
+    h_part69();
+    h_part70();
+    h_part71();
+    h_part72();
+    h_part73();
+    h_part74();
+    h_part75();
+    h_part76();
+    h_part77();
+    h_part78();
+    h_part79();
+    h_part80();
+    h_part81();
+    h_part82();
+    h_part83();
+    h_part84();
+    h_part85();
+    h_part86();
+    h_part87();
+    h_part88();
+    h_part89();
+    h_part90();
+    h_part91();
+    h_part92();
+    h_part93();
+    h_part94();
+    h_part95();
+    h_part96();
+    h_part97();
+    h_part98();
+    h_part99();
+    h_part100();
+    h_part101();
+    h_part102();
+    h_part103();
+    h_part104();
+    h_part105();
+    h_part106();
+    h_part107();
+    h_part108();
+    h_part109();
+    h_part110();
+    h_part111();
+    h_part112();
+    h_part113();
+    h_part114();
+    h_part115();
+    h_part116();
+    h_part117();
+    h_part118();
+    h_part119();
+    h_part120();
+    h_part121();
+    h_part122();
+    h_part123();
+    h_part124();
+    h_part125();
+    h_part126();
+    h_part127();
+    h_part128();
+    h_part129();
+    h_part130();
+    h_part131();
+    h_part132();
+    h_part133();
+    h_part134();
+    h_part135();
+    h_part136();
+    h_part137();
+    h_part138();
+    h_part139();
+    h_part140();
+    h_part141();
+    h_part142();
+    h_part143();
+    h_part144();
+    h_part145();
+    h_part146();
+    h_part147();
+    h_part148();
+    h_part149();
+    h_part150();
+    h_part151();
+    h_part152();
+    h_part153();
+    h_part154();
+    h_part155();
+    h_part156();
+    h_part157();
+    h_part158();
+    h_part159();
+    h_part160();
+    h_part161();
+    h_part162();
+    h_part163();
+    h_part164();
+    h_part165();
+    h_part166();
+    h_part167();
+    h_part168();
+    h_part169();
+    h_part170();
+    h_part171();
+    h_part172();
+    h_part173();
+    h_part174();
+    h_part175();
+    h_part176();
+    h_part177();
+    h_part178();
+    h_part179();
+    h_part180();
+    h_part181();
+    h_part182();
+    h_part183();
+    h_part184();
+    h_part185();
+    h_part186();
+    h_part187();
+    h_part188();
+    h_part189();
+    h_part190();
+    h_part191();
+    h_part192();
+    h_part193();
+    h_part194();
+    h_part195();
+    h_part196();
+    h_part197();
+    h_part198();
+    h_part199();
+    h_part200();
+    h_part201();
+    h_part202();
+    h_part203();
+    h_part204();
+    h_part205();
+    h_part206();
+    h_part207();
+    h_part208();
+    h_part209();
+    h_part210();
+    h_part211();
+    h_part212();
+    h_part213();
+    h_part214();
+    h_part215();
+    h_part216();
+    h_part217();
+    h_part218();
+    h_part219();
+    h_part220();
+    h_part221();
+    h_part222();
+    h_part223();
+    h_part224();
+    h_part225();
+    h_part226();
+    h_part227();
+    h_part228();
+    h_part229();
+    h_part230();
+    h_part231();
+    h_part232();
+    h_part233();
+    h_part234();
+    h_part235();
+    h_part236();
+    h_part237();
+    h_part238();
+    h_part239();
+    h_part240();
+    h_part241();
+    h_part242();
+    h_part243();
+    h_part244();
+    h_part245();
+    h_part246();
+    h_part247();
+    h_part248();
+}
