@@ -1,0 +1,3373 @@
+// Stats_debug -- SLA port of lib/stats_debug.ml (stats /
+// debug / upgrade / uninstall command logic: stats options,
+// range, activity calendar, rendering, stats JSON in/out,
+// debug paths/redact/agents/heap-dump, upgrade method /
+// release-version / commands / error formatting / plan,
+// uninstall shell-config and plan lines).
+// Behavior-equivalent pure logic; see GAPS.md
+// AE4-stats_debug-* for the representation mappings:
+//   - OCaml string -> Str; string list -> Vec<Str>;
+//     Json.t -> JsonT (json crate; json_t_to_string_pretty
+//     is Json.to_string_pretty, json_find is Json.find).
+//   - Options are has_<f> + <f> field pairs; variants are
+//     kind-tagged structs / i64 tags (tool_mode 0=none
+//     1=summary 2=detail; method 0=curl 1=npm 2=pnpm 3=bun
+//     4=yarn 5=vp 6=brew 7=winget; policy 0=disable
+//     1=notify 2=auto; update_action 0=none 1=notify
+//     2=auto; tools kind 0=none 1=summary 2=detail;
+//     upgrade_plan kind 0=error 1=skipped 2=run).
+//   - float is f64; Printf %g / %.Nf are exact decimal
+//     expansions of the binary value rounded half-even
+//     (sd_sprintf_g / sd_sprintf_f); float_of_string_opt
+//     and int_of_float keep OCaml semantics via
+//     form_elicitation's fe_parse_f64_bits /
+//     fe_int_of_float.
+//   - Unix.localtime / Unix.mktime (the only host face)
+//     are injected as SdTz: a base UTC offset plus
+//     (from_ms, offset_ms) transitions, i.e. the local
+//     timezone as data. sd_local_ordinal /
+//     sd_local_midnight_ms reproduce the original's
+//     localtime fields and its mktime+correction result
+//     for every date whose local midnight exists.
+//   - Global_paths.get/entries/join/join_all come from
+//     the global_paths crate (gp_get/gp_entries/gp_join/
+//     gp_join_all over GlobalPaths).
+//   - Fuzzy.locale_compare is a local exact copy
+//     (sd_locale_compare, incl. Tui_util.decode).
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../global_paths/src/global_paths.sla";
+@import "../../form_elicitation/src/form_elicitation.sla";
+
+// ---------- small string helpers ----------
+
+fn sd_s(s: string) -> Str { return str_from_string(s); }
+fn sd_len(s: Str) -> i64 { return s.len as i64; }
+fn sd_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn sd_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+fn sd_cat(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn sd_eq(a: Str, b: Str) -> bool { return str_equal(a, b); }
+fn sd_eq_lit(a: Str, b: string) -> bool { return str_equal(a, sd_s(b)); }
+fn sd_int_str(v: i64) -> Str { return sd_s(format("{}", v)); }
+
+fn sd_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn sd_join(items: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = sd_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = sd_cat(out, sep); };
+        out = sd_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sd_is_trim_byte(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+// stats_debug trim: ' ', '\t', '\n', '\r' (not '\012').
+fn sd_trim(s: Str) -> Str {
+    let n: i64 = sd_len(s);
+    let i: i64 = 0;
+    let j: i64 = n - 1;
+    while i < n && sd_is_trim_byte(sd_byte(s, i)) { i = i + 1; }
+    while j >= i && sd_is_trim_byte(sd_byte(s, j)) { j = j - 1; }
+    if j < i { return sd_s(""); };
+    return sd_sub(s, i, j - i + 1);
+}
+
+// trim_end: ' ', '\t', '\r' (not '\n').
+fn sd_trim_end(s: Str) -> Str {
+    let j: i64 = sd_len(s) - 1;
+    while j >= 0 && (sd_byte(s, j) == 32 || sd_byte(s, j) == 9
+                     || sd_byte(s, j) == 13) {
+        j = j - 1;
+    }
+    return sd_sub(s, 0, j + 1);
+}
+
+fn sd_starts_with(s: Str, prefix: Str) -> bool {
+    let n: i64 = sd_len(prefix);
+    return sd_len(s) >= n && sd_eq(sd_sub(s, 0, n), prefix);
+}
+
+fn sd_ends_with(s: Str, suffix: Str) -> bool {
+    let n: i64 = sd_len(suffix);
+    let m: i64 = sd_len(s);
+    return m >= n && sd_eq(sd_sub(s, m - n, n), suffix);
+}
+
+fn sd_contains_sub(s: Str, sub: Str) -> bool {
+    let n: i64 = sd_len(s);
+    let m: i64 = sd_len(sub);
+    if m == 0 { return true; };
+    let i: i64 = 0;
+    while i + m <= n {
+        if sd_eq(sd_sub(s, i, m), sub) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sd_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < sd_len(s) {
+        let c: i64 = sd_byte(s, i);
+        if c >= 65 && c <= 90 { out.push((c + 32) as u8); }
+        else { out.push(c as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn sd_contains_ci(s: Str, sub: Str) -> bool {
+    return sd_contains_sub(sd_lowercase(s), sd_lowercase(sub));
+}
+
+fn sd_utf8_step(c: i64) -> i64 {
+    if c < 128 { return 1; };
+    if c < 224 { return 2; };
+    if c < 240 { return 3; };
+    return 4;
+}
+
+fn sd_utf8_len(s: Str) -> i64 {
+    let n: i64 = sd_len(s);
+    let i: i64 = 0;
+    let acc: i64 = 0;
+    while i < n {
+        i = i + sd_utf8_step(sd_byte(s, i));
+        acc = acc + 1;
+    }
+    return acc;
+}
+
+fn sd_utf8_slice(s: Str, count: i64) -> Str {
+    let n: i64 = sd_len(s);
+    let i: i64 = 0;
+    let k: i64 = count;
+    while i < n && k != 0 {
+        let step: i64 = sd_utf8_step(sd_byte(s, i));
+        if i + step < n { i = i + step; } else { i = n; };
+        k = k - 1;
+    }
+    return sd_sub(s, 0, i);
+}
+
+fn sd_repeat(c: i64, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(c as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn sd_pad_end(s: Str, width: i64) -> Str {
+    let l: i64 = sd_utf8_len(s);
+    if l >= width { return s; };
+    return sd_cat(s, sd_repeat(32, width - l));
+}
+
+fn sd_pad_start(s: Str, width: i64) -> Str {
+    let l: i64 = sd_utf8_len(s);
+    if l >= width { return s; };
+    return sd_cat(sd_repeat(32, width - l), s);
+}
+
+fn sd_split_char(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < sd_len(s) {
+        if sd_byte(s, i) == sep {
+            out.push(sd_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(sd_sub(s, start, sd_len(s) - start));
+    return out;
+}
+
+fn sd_split_lines(s: Str) -> Vec<Str> { return sd_split_char(s, 10); }
+
+fn sd_replace_all(from: Str, repl: Str, s: Str) -> Str {
+    if sd_len(from) == 0 { return s; };
+    let out: Str = sd_s("");
+    let n: i64 = sd_len(s);
+    let m: i64 = sd_len(from);
+    let i: i64 = 0;
+    while i < n {
+        if i + m <= n && sd_eq(sd_sub(s, i, m), from) {
+            out = sd_cat(out, repl);
+            i = i + m;
+        } else {
+            out = sd_cat(out, sd_sub(s, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn sd_index_of(s: Str, c: i64) -> i64 {
+    let i: i64 = 0;
+    while i < sd_len(s) {
+        if sd_byte(s, i) == c { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sd_rindex_of(s: Str, c: i64) -> i64 {
+    let i: i64 = sd_len(s) - 1;
+    while i >= 0 {
+        if sd_byte(s, i) == c { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+// String.compare (byte lexicographic, shorter-is-less).
+fn sd_str_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = sd_len(a);
+    let m: i64 = sd_len(b);
+    let lim: i64 = if n < m { n } else { m };
+    let i: i64 = 0;
+    while i < lim {
+        let ca: i64 = sd_byte(a, i);
+        let cb: i64 = sd_byte(b, i);
+        if ca != cb {
+            if ca < cb { return -1; };
+            return 1;
+        };
+        i = i + 1;
+    }
+    if n == m { return 0; };
+    if n < m { return -1; };
+    return 1;
+}
+
+// ---------- float helpers (OCaml semantics) ----------
+
+fn sd_int_of_float(x: f64) -> i64 {
+    return fe_int_of_float(f64_to_bits(x));
+}
+
+struct SdFloatOpt {
+    has: bool,
+    bits: u64,
+}
+
+fn sd_float_of_string_opt(s: Str) -> SdFloatOpt {
+    let parsed: Option<u64> = fe_parse_f64_bits(s);
+    return match parsed {
+        Some(bits) => { SdFloatOpt { has: true, bits: bits } },
+        None => { SdFloatOpt { has: false, bits: 0 } }
+    };
+}
+
+fn sd_floor(x: f64) -> f64 {
+    if x != x { return x; };
+    if x >= 9007199254740992.0 || x <= -9007199254740992.0 { return x; };
+    let t: i64 = x as i64;
+    let tf: f64 = (t as f64);
+    if x < tf { return tf - 1.0; };
+    return tf;
+}
+
+fn sd_ceil(x: f64) -> f64 {
+    if x != x { return x; };
+    if x >= 9007199254740992.0 || x <= -9007199254740992.0 { return x; };
+    let t: i64 = x as i64;
+    let tf: f64 = (t as f64);
+    if x > tf { return tf + 1.0; };
+    return tf;
+}
+
+// Exact decimal expansion of a finite f64: value =
+// D * 10^exp10 where D is the integer spelled by digits
+// (most significant first, first digit nonzero unless the
+// value is zero, digits = [0]).
+struct SdDec {
+    neg: bool,
+    kind: i64,
+    digits: Vec<i64>,
+    exp10: i64,
+}
+
+fn sd_digits_mul_small(digits: Vec<i64>, x: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let carry: i64 = 0;
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        let cur: i64 = digits[i] * x + carry;
+        out.push(cur % 10);
+        carry = cur / 10;
+        i = i - 1;
+    }
+    while carry > 0 {
+        out.push(carry % 10);
+        carry = carry / 10;
+    }
+    let rev: Vec<i64> = Vec::new();
+    let j: i64 = len(out) - 1;
+    while j >= 0 {
+        rev.push(out[j]);
+        j = j - 1;
+    }
+    return rev;
+}
+
+fn sd_dec_of(x: f64) -> SdDec {
+    let bits: u64 = f64_to_bits(x);
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: i64 = ((bits >> 52) & 2047) as i64;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        let kind: i64 = if frac != 0 { 2 } else { 1 };
+        let zero: Vec<i64> = Vec::new();
+        zero.push(0);
+        return SdDec { neg: neg, kind: kind, digits: zero, exp10: 0 };
+    };
+    let mantissa: u64 = 0;
+    let e2: i64 = 0;
+    if exp_field == 0 {
+        mantissa = frac;
+        e2 = -1074;
+    } else {
+        mantissa = frac | 4503599627370496;
+        e2 = exp_field - 1075;
+    };
+    if mantissa == 0 {
+        let zero: Vec<i64> = Vec::new();
+        zero.push(0);
+        return SdDec { neg: neg, kind: 0, digits: zero, exp10: 0 };
+    };
+    // digits of mantissa
+    let rev: Vec<i64> = Vec::new();
+    let m: u64 = mantissa;
+    while m > 0 {
+        rev.push((m % 10) as i64);
+        m = m / 10;
+    }
+    let digits: Vec<i64> = Vec::new();
+    let i: i64 = len(rev) - 1;
+    while i >= 0 {
+        digits.push(rev[i]);
+        i = i - 1;
+    }
+    let exp10: i64 = 0;
+    if e2 >= 0 {
+        let k: i64 = 0;
+        while k < e2 {
+            digits = sd_digits_mul_small(digits, 2);
+            k = k + 1;
+        }
+    } else {
+        let k: i64 = 0;
+        while k < 0 - e2 {
+            digits = sd_digits_mul_small(digits, 5);
+            k = k + 1;
+        }
+        exp10 = e2;
+    };
+    return SdDec { neg: neg, kind: 0, digits: digits, exp10: exp10 };
+}
+
+fn sd_digits_str(digits: &Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(digits) {
+        out.push((48 + digits[i]) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// Round digits (most significant first) to keep_count
+// digits, half-even on the exact tail. keep_count may be
+// <= 0 (result is [0] or [1] at the kept place) or >=
+// len(digits) (zero-padded). Returns the kept digits; a
+// carry out of the top digit grows the vector by one.
+fn sd_round_digits(digits: &Vec<i64>, keep_count: i64) -> Vec<i64> {
+    let n: i64 = len(digits);
+    if keep_count >= n {
+        let out: Vec<i64> = Vec::new();
+        let i: i64 = 0;
+        while i < n { out.push(digits[i]); i = i + 1; }
+        while i < keep_count { out.push(0); i = i + 1; }
+        return out;
+    };
+    if keep_count < 0 {
+        let out: Vec<i64> = Vec::new();
+        out.push(0);
+        return out;
+    };
+    // tail starts at index keep_count; compare with half.
+    let first: i64 = digits[keep_count];
+    let rest_nonzero: bool = false;
+    let i: i64 = keep_count + 1;
+    while i < n {
+        if digits[i] != 0 { rest_nonzero = true; };
+        i = i + 1;
+    }
+    let up: bool = false;
+    if first > 5 { up = true; }
+    else if first == 5 {
+        if rest_nonzero { up = true; }
+        else if keep_count > 0 && digits[keep_count - 1] % 2 == 1 {
+            up = true;
+        };
+    };
+    let out: Vec<i64> = Vec::new();
+    if keep_count == 0 {
+        if up { out.push(1); } else { out.push(0); };
+        return out;
+    };
+    let j: i64 = 0;
+    while j < keep_count { out.push(digits[j]); j = j + 1; }
+    if up {
+        let k: i64 = keep_count - 1;
+        let carry: bool = true;
+        while k >= 0 && carry {
+            if out[k] == 9 {
+                out[k] = 0;
+                k = k - 1;
+            } else {
+                out[k] = out[k] + 1;
+                carry = false;
+            };
+        }
+        if carry {
+            let grown: Vec<i64> = Vec::new();
+            grown.push(1);
+            let t: i64 = 0;
+            while t < len(out) { grown.push(out[t]); t = t + 1; }
+            return grown;
+        };
+    };
+    return out;
+}
+
+// Printf "%g" (precision 6).
+fn sd_sprintf_g(x: f64) -> Str {
+    let dec: SdDec = sd_dec_of(x);
+    if dec.kind == 2 { return sd_s("nan"); };
+    if dec.kind == 1 {
+        if dec.neg { return sd_s("-inf"); };
+        return sd_s("inf");
+    };
+    let sign: Str = if dec.neg { sd_s("-") } else { sd_s("") };
+    if len(dec.digits) == 1 && dec.digits[0] == 0 {
+        return sd_cat(sign, sd_s("0"));
+    };
+    let rounded: Vec<i64> = sd_round_digits(&dec.digits, 6);
+    // decimal exponent of the first digit after rounding
+    let x_exp: i64 = (len(dec.digits) - 1) + dec.exp10
+        + (len(rounded) - 6);
+    // significant digits with trailing zeros stripped
+    let sig_len: i64 = len(rounded);
+    while sig_len > 1 && rounded[sig_len - 1] == 0 {
+        sig_len = sig_len - 1;
+    }
+    let sig: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < sig_len { sig.push(rounded[i]); i = i + 1; }
+    let sig_str: Str = sd_digits_str(&sig);
+    if x_exp < -4 || x_exp >= 6 {
+        let out: Str = sd_cat(sign, sd_sub(sig_str, 0, 1));
+        if sig_len > 1 {
+            out = sd_cat(out, sd_cat(sd_s("."), sd_sub(sig_str, 1, sig_len - 1)));
+        };
+        out = sd_cat(out, sd_s("e"));
+        if x_exp < 0 {
+            out = sd_cat(out, sd_s("-"));
+        } else {
+            out = sd_cat(out, sd_s("+"));
+        };
+        let ad: i64 = if x_exp < 0 { 0 - x_exp } else { x_exp };
+        if ad < 10 { out = sd_cat(out, sd_s("0")); };
+        out = sd_cat(out, sd_int_str(ad));
+        return out;
+    };
+    if x_exp >= 0 {
+        let int_len: i64 = x_exp + 1;
+        let out: Str = sign;
+        let k: i64 = 0;
+        while k < int_len {
+            if k < sig_len {
+                out = sd_cat(out, sd_sub(sig_str, k, 1));
+            } else {
+                out = sd_cat(out, sd_s("0"));
+            };
+            k = k + 1;
+        }
+        if sig_len > int_len {
+            out = sd_cat(out, sd_cat(sd_s("."),
+                sd_sub(sig_str, int_len, sig_len - int_len)));
+        };
+        return out;
+    };
+    let out: Str = sd_cat(sign, sd_s("0."));
+    out = sd_cat(out, sd_repeat(48, 0 - x_exp - 1));
+    out = sd_cat(out, sig_str);
+    return out;
+}
+
+// Printf "%.<prec>f".
+fn sd_sprintf_f(x: f64, prec: i64) -> Str {
+    let dec: SdDec = sd_dec_of(x);
+    if dec.kind == 2 { return sd_s("nan"); };
+    if dec.kind == 1 {
+        if dec.neg { return sd_s("-inf"); };
+        return sd_s("inf");
+    };
+    let sign: Str = if dec.neg { sd_s("-") } else { sd_s("") };
+    // scaled = round(|x| * 10^prec) as integer digits
+    let keep: i64 = len(dec.digits) + dec.exp10 + prec;
+    let scaled: Vec<i64> = sd_round_digits(&dec.digits, keep);
+    let digits: Str = sd_digits_str(&scaled);
+    let total: i64 = sd_len(digits);
+    if prec == 0 {
+        return sd_cat(sign, digits);
+    };
+    if total > prec {
+        return sd_cat(sign, sd_cat(
+            sd_cat(sd_sub(digits, 0, total - prec), sd_s(".")),
+            sd_sub(digits, total - prec, prec)));
+    };
+    return sd_cat(sign, sd_cat(sd_s("0."),
+        sd_cat(sd_repeat(48, prec - total), digits)));
+}
+
+// Printf "%04d-%02d-%02d" style zero padding (values here
+// are never negative in the original's reachable paths;
+// OCaml pads after the sign, mirrored anyway).
+fn sd_pad_zero(v: i64, width: i64) -> Str {
+    let neg: bool = v < 0;
+    let digits: Str = sd_int_str(if neg { 0 - v } else { v });
+    let body: Str = digits;
+    if sd_len(digits) < width - (if neg { 1 } else { 0 }) {
+        body = sd_cat(sd_repeat(48,
+            width - (if neg { 1 } else { 0 }) - sd_len(digits)), digits);
+    };
+    if neg { return sd_cat(sd_s("-"), body); };
+    return body;
+}
+
+// ---------- stats: types ----------
+
+struct SdTokens {
+    input_bits: u64,
+    output_bits: u64,
+    reasoning_bits: u64,
+    cache_read_bits: u64,
+    cache_write_bits: u64,
+}
+
+fn sd_zero_tokens() -> SdTokens {
+    return SdTokens { input_bits: f64_to_bits(0.0), output_bits: f64_to_bits(0.0), reasoning_bits: f64_to_bits(0.0),
+                      cache_read_bits: f64_to_bits(0.0), cache_write_bits: f64_to_bits(0.0)};
+}
+
+fn sd_total_tokens(t: SdTokens) -> f64 {
+    return f64_from_bits(t.input_bits) + f64_from_bits(t.output_bits) + f64_from_bits(t.reasoning_bits) + f64_from_bits(t.cache_read_bits)
+        + f64_from_bits(t.cache_write_bits);
+}
+
+struct SdModelUsage {
+    provider_id: Str,
+    model_id: Str,
+    has_variant: bool,
+    variant: Str,
+    steps: i64,
+    tokens: SdTokens,
+    cost_bits: u64,
+}
+
+struct SdToolUsage {
+    name: Str,
+    calls: i64,
+    succeeded: i64,
+    failed: i64,
+    unfinished: i64,
+    has_duration_p50: bool,
+    duration_p50_bits: u64,
+}
+
+struct SdToolTotals {
+    t_calls: i64,
+    t_succeeded: i64,
+    t_failed: i64,
+    t_unfinished: i64,
+}
+
+fn sd_zero_totals() -> SdToolTotals {
+    return SdToolTotals { t_calls: 0, t_succeeded: 0, t_failed: 0,
+                          t_unfinished: 0 };
+}
+
+// kind: 0=Tools_none 1=Tools_summary 2=Tools_detail
+struct SdTools {
+    kind: i64,
+    totals: SdToolTotals,
+    usage: Vec<SdToolUsage>,
+}
+
+struct SdActivity {
+    date: Str,
+    steps: i64,
+}
+
+struct SdStats {
+    range_from_ms_bits: u64,
+    range_to_ms_bits: u64,
+    sessions: i64,
+    subagents: i64,
+    prompts: i64,
+    steps: i64,
+    tokens: SdTokens,
+    cost_bits: u64,
+    tools: SdTools,
+    active_days: i64,
+    streak: i64,
+    activity: Vec<SdActivity>,
+    models: Vec<SdModelUsage>,
+}
+
+// ---------- stats: options / range ----------
+
+struct SdStatsOptions {
+    has_days: bool,
+    days: i64,
+    has_year: bool,
+    year: i64,
+    all: bool,
+    has_project: bool,
+    project: Str,
+    models: bool,
+    tools: bool,
+    cost: bool,
+    full: bool,
+    limit: i64,
+    json: bool,
+}
+
+fn sd_default_stats_options() -> SdStatsOptions {
+    return SdStatsOptions {
+        has_days: false, days: 0, has_year: false, year: 0,
+        all: false, has_project: false, project: sd_s(""),
+        models: false, tools: false, cost: false, full: false,
+        limit: 5, json: false
+    };
+}
+
+struct SdValidateResult {
+    ok: bool,
+    options: SdStatsOptions,
+    error: Str,
+}
+
+fn sd_validate_stats_options(o: SdStatsOptions) -> SdValidateResult {
+    let opts: SdStatsOptions = o;
+    if opts.has_project && sd_len(opts.project) == 0 {
+        opts.has_project = false;
+        opts.project = sd_s("");
+    };
+    if opts.has_days && opts.days < 0 {
+        return SdValidateResult {
+            ok: false, options: opts,
+            error: sd_cat(sd_cat(
+                sd_s("Invalid value for flag --days: \""),
+                sd_int_str(opts.days)),
+                sd_s("\". Expected: Schema validation failed: Expected a value greater than or equal to 0"))
+        };
+    };
+    if opts.has_year && (opts.year < 1970 || opts.year > 9999) {
+        return SdValidateResult {
+            ok: false, options: opts,
+            error: sd_cat(sd_cat(
+                sd_s("Invalid value for flag --year: \""),
+                sd_int_str(opts.year)),
+                sd_s("\". Expected: Schema validation failed: Expected a value between 1970 and 9999"))
+        };
+    };
+    if opts.limit < 1 {
+        return SdValidateResult {
+            ok: false, options: opts,
+            error: sd_cat(sd_cat(
+                sd_s("Invalid value for flag --limit: \""),
+                sd_int_str(opts.limit)),
+                sd_s("\". Expected: Schema validation failed: Expected a value greater than or equal to 1"))
+        };
+    };
+    let chosen: i64 = 0;
+    if opts.has_days { chosen = chosen + 1; };
+    if opts.has_year { chosen = chosen + 1; };
+    if opts.all { chosen = chosen + 1; };
+    if chosen > 1 {
+        return SdValidateResult {
+            ok: false, options: opts,
+            error: sd_s("--days, --year, and --all cannot be combined")
+        };
+    };
+    return SdValidateResult { ok: true, options: opts, error: sd_s("") };
+}
+
+// tool_mode: 0=Mode_none 1=Mode_summary 2=Mode_detail
+fn sd_tool_mode_name(mode: i64) -> Str {
+    if mode == 0 { return sd_s("none"); };
+    if mode == 1 { return sd_s("summary"); };
+    return sd_s("detail");
+}
+
+fn sd_requested_tool_mode(o: SdStatsOptions) -> i64 {
+    if o.json || o.tools || o.full { return 2; };
+    if o.models || o.cost { return 0; };
+    return 1;
+}
+
+fn sd_stats_scope(has_project: bool, project: Str) -> Str {
+    if !has_project { return sd_s("all projects"); };
+    if sd_eq_lit(project, ".") { return sd_s("current project"); };
+    return sd_s("selected project");
+}
+
+// Civil date <-> ordinal (ordinal 0 = 1970-01-01).
+fn sd_days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y: i64 = if m <= 2 { y0 - 1 } else { y0 };
+    let era0: i64 = if y >= 0 { y } else { y - 399 };
+    let era: i64 = era0 / 400;
+    let yoe: i64 = y - era * 400;
+    let mp: i64 = (m + 9) % 12;
+    let doy: i64 = (153 * mp + 2) / 5 + d - 1;
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+struct SdCivil {
+    year: i64,
+    month: i64,
+    day: i64,
+}
+
+fn sd_civil_from_days(z0: i64) -> SdCivil {
+    let z: i64 = z0 + 719468;
+    let era0: i64 = if z >= 0 { z } else { z - 146096 };
+    let era: i64 = era0 / 146097;
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year: i64 = if m <= 2 { y + 1 } else { y };
+    return SdCivil { year: year, month: m, day: d };
+}
+
+// Injected local timezone (Unix.localtime/mktime face):
+// offset at t is the last transition with from_ms <= t,
+// else base_offset_ms.
+struct SdTzTrans {
+    from_ms_bits: u64,
+    offset_ms: i64,
+}
+
+struct SdTz {
+    base_offset_ms: i64,
+    transitions: Vec<SdTzTrans>,
+}
+
+fn sd_tz_offset_ms(tz: &SdTz, t_ms: f64) -> i64 {
+    let offset: i64 = tz.base_offset_ms;
+    let i: i64 = 0;
+    while i < len(tz.transitions) {
+        if f64_from_bits(tz.transitions[i].from_ms_bits) <= t_ms {
+            offset = tz.transitions[i].offset_ms;
+        };
+        i = i + 1;
+    }
+    return offset;
+}
+
+// Ordinal of the local date containing t_ms
+// (Unix.localtime fields -> days_from_civil).
+fn sd_local_ordinal(tz: &SdTz, t_ms: f64) -> i64 {
+    let local_ms: f64 = t_ms + (sd_tz_offset_ms(tz, t_ms) as f64);
+    return sd_int_of_float(sd_floor(local_ms / 86400000.0));
+}
+
+fn sd_local_year(tz: &SdTz, t_ms: f64) -> i64 {
+    let civil: SdCivil = sd_civil_from_days(sd_local_ordinal(tz, t_ms));
+    return civil.year;
+}
+
+// local_midnight_ms: the instant whose local time is
+// 00:00:00 on y-m-d (mktime + correction loop result).
+fn sd_local_midnight_ms(tz: &SdTz, y: i64, m: i64, d: i64) -> f64 {
+    let ordinal: i64 = sd_days_from_civil(y, m, d);
+    let target: f64 = ((ordinal as f64)) * 86400000.0;
+    let t: f64 = target - (sd_tz_offset_ms(tz, target) as f64);
+    let tries: i64 = 0;
+    while tries < 4 {
+        let next: f64 = target - (sd_tz_offset_ms(tz, t) as f64);
+        if next == t { return t; };
+        t = next;
+        tries = tries + 1;
+    }
+    return t;
+}
+
+struct SdStatsRange {
+    has_from: bool,
+    from_ms_bits: u64,
+    to_ms_bits: u64,
+    label: Str,
+}
+
+fn sd_stats_range(tz: &SdTz, now_ms: f64, o: SdStatsOptions)
+    -> SdStatsRange {
+    let to_ms: f64 = now_ms + 1.0;
+    if o.all {
+        return SdStatsRange { has_from: false, from_ms_bits: f64_to_bits(0.0),
+                              to_ms_bits: f64_to_bits(to_ms), label: sd_s("all time") };
+    };
+    if o.has_days {
+        let back: i64 = o.days - 1;
+        if back < 0 { back = 0; };
+        let ordinal: i64 = sd_local_ordinal(tz, now_ms) - back;
+        let civil: SdCivil = sd_civil_from_days(ordinal);
+        let label: Str = sd_s("today");
+        if o.days != 0 && o.days != 1 {
+            label = sd_cat(sd_cat(sd_s("last "), sd_int_str(o.days)),
+                           sd_s(" days"));
+        };
+        return SdStatsRange {
+            has_from: true,
+            from_ms_bits: f64_to_bits(sd_local_midnight_ms(
+                tz, civil.year, civil.month, civil.day)),
+            to_ms_bits: f64_to_bits(to_ms), label: label
+        };
+    };
+    let current_year: i64 = sd_local_year(tz, now_ms);
+    let year: i64 = if o.has_year { o.year } else { current_year };
+    let range_to: f64 = to_ms;
+    let label: Str = sd_cat(sd_int_str(year), sd_s(" so far"));
+    if year != current_year {
+        range_to = sd_local_midnight_ms(tz, year + 1, 1, 1);
+        label = sd_int_str(year);
+    };
+    return SdStatsRange {
+        has_from: true,
+        from_ms_bits: f64_to_bits(sd_local_midnight_ms(tz, year, 1, 1)),
+        to_ms_bits: f64_to_bits(range_to), label: label
+    };
+}
+
+// ---------- stats: activity calendar ----------
+
+struct SdWeek {
+    levels: Vec<i64>,
+}
+
+struct SdMonthSpan {
+    label: Str,
+    span: i64,
+}
+
+struct SdCalendar {
+    weeks: Vec<SdWeek>,
+    months: Vec<SdMonthSpan>,
+    clipped: bool,
+}
+
+fn sd_month_name(m: i64) -> Str {
+    if m == 1 { return sd_s("Jan"); };
+    if m == 2 { return sd_s("Feb"); };
+    if m == 3 { return sd_s("Mar"); };
+    if m == 4 { return sd_s("Apr"); };
+    if m == 5 { return sd_s("May"); };
+    if m == 6 { return sd_s("Jun"); };
+    if m == 7 { return sd_s("Jul"); };
+    if m == 8 { return sd_s("Aug"); };
+    if m == 9 { return sd_s("Sep"); };
+    if m == 10 { return sd_s("Oct"); };
+    if m == 11 { return sd_s("Nov"); };
+    return sd_s("Dec");
+}
+
+fn sd_activity_calendar(tz: &SdTz, activity: &Vec<SdActivity>,
+                        from_ms: f64, to_ms: f64, max_weeks: i64)
+    -> SdCalendar {
+    let from: i64 = sd_local_ordinal(tz, from_ms);
+    let to_ord: i64 = sd_local_ordinal(tz, to_ms - 1.0);
+    let utc_day_from: i64 = ((from + 4) % 7 + 7) % 7;
+    let monday: i64 = from - ((utc_day_from + 6) % 7);
+    let total: i64 = 0;
+    if to_ms > from_ms { total = (to_ord - monday) / 7 + 1; };
+    let cap: i64 = max_weeks;
+    if cap < 1 { cap = 1; };
+    if cap > 53 { cap = 53; };
+    let count: i64 = if total < cap { total } else { cap };
+    let skip: i64 = total - count;
+    if skip < 0 { skip = 0; };
+    let start: i64 = monday + skip * 7;
+    // levels: sorted unique positive steps
+    let levels: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(activity) {
+        if activity[i].steps > 0 { levels.push(activity[i].steps); };
+        i = i + 1;
+    }
+    // insertion sort (List.sort_uniq compare)
+    let a: i64 = 1;
+    while a < len(levels) {
+        let v: i64 = levels[a];
+        let b: i64 = a - 1;
+        while b >= 0 && levels[b] > v {
+            levels[b + 1] = levels[b];
+            b = b - 1;
+        }
+        levels[b + 1] = v;
+        a = a + 1;
+    }
+    let uniq: Vec<i64> = Vec::new();
+    let u: i64 = 0;
+    while u < len(levels) {
+        if u == 0 || levels[u] != levels[u - 1] {
+            uniq.push(levels[u]);
+        };
+        u = u + 1;
+    }
+    let weeks: Vec<SdWeek> = Vec::new();
+    let week: i64 = 0;
+    while week < count {
+        let days: Vec<i64> = Vec::new();
+        let day: i64 = 0;
+        while day < 7 {
+            let date: i64 = start + week * 7 + day;
+            if date < from || date > to_ord {
+                days.push(-1);
+            } else {
+                let civil: SdCivil = sd_civil_from_days(date);
+                let key: Str = sd_cat(sd_cat(sd_cat(sd_cat(
+                    sd_pad_zero(civil.year, 4), sd_s("-")),
+                    sd_pad_zero(civil.month, 2)), sd_s("-")),
+                    sd_pad_zero(civil.day, 2));
+                let steps: i64 = 0;
+                let found: bool = false;
+                let k: i64 = 0;
+                while k < len(activity) && !found {
+                    if sd_eq(activity[k].date, key) {
+                        steps = activity[k].steps;
+                        found = true;
+                    };
+                    k = k + 1;
+                }
+                if steps == 0 {
+                    days.push(0);
+                } else {
+                    let idx: i64 = 0;
+                    let searching: bool = true;
+                    while searching && idx < len(uniq) {
+                        if uniq[idx] == steps {
+                            searching = false;
+                        } else {
+                            idx = idx + 1;
+                        };
+                    }
+                    let level: i64 = sd_int_of_float(sd_ceil(
+                        ((idx + 1) as f64) / (len(uniq) as f64) * 4.0));
+                    if level < 1 { level = 1; };
+                    days.push(level);
+                };
+            };
+            day = day + 1;
+        }
+        weeks.push(SdWeek { levels: days });
+        week = week + 1;
+    }
+    // month starts
+    let start_weeks: Vec<i64> = Vec::new();
+    let start_labels: Vec<Str> = Vec::new();
+    let prev: Str = sd_s("");
+    let w: i64 = 0;
+    while w < count {
+        let ordinal: i64 = start + w * 7 + 3;
+        if ordinal < from { ordinal = from; };
+        if ordinal > to_ord { ordinal = to_ord; };
+        let civil: SdCivil = sd_civil_from_days(ordinal);
+        let label: Str = sd_month_name(civil.month);
+        if w == 0 || !sd_eq(label, prev) {
+            start_weeks.push(w);
+            start_labels.push(label);
+            prev = label;
+        };
+        w = w + 1;
+    }
+    let months: Vec<SdMonthSpan> = Vec::new();
+    let mi: i64 = 0;
+    while mi < len(start_weeks) {
+        let next: i64 = count;
+        if mi + 1 < len(start_weeks) { next = start_weeks[mi + 1]; };
+        months.push(SdMonthSpan { label: start_labels[mi],
+                                  span: next - start_weeks[mi] });
+        mi = mi + 1;
+    }
+    return SdCalendar { weeks: weeks, months: months,
+                        clipped: count < total };
+}
+
+// ---------- stats: rendering ----------
+
+struct SdPalette {
+    primary: Str,
+    activity: Vec<Str>,
+}
+
+fn sd_terminal_palette(has_colorfgbg: bool, colorfgbg: Str)
+    -> SdPalette {
+    let has_bg: bool = false;
+    let bg: f64 = 0.0;
+    if has_colorfgbg {
+        let parts: Vec<Str> = sd_split_char(colorfgbg, 59);
+        let last: Str = parts[len(parts) - 1];
+        let parsed: SdFloatOpt = sd_float_of_string_opt(sd_trim(last));
+        if parsed.has && f64_from_bits(parsed.bits) == f64_from_bits(parsed.bits)
+            && ((parsed.bits >> 52) & 2047) != 2047 {
+            has_bg = true;
+            bg = f64_from_bits(parsed.bits);
+        };
+    };
+    if has_bg && bg >= 7.0 {
+        let activity: Vec<Str> = Vec::new();
+        activity.push(sd_s("38;2;153;169;192"));
+        activity.push(sd_s("38;2;122;155;200"));
+        activity.push(sd_s("38;2;90;140;208"));
+        activity.push(sd_s("38;2;59;125;216"));
+        return SdPalette { primary: sd_s("38;2;59;125;216"),
+                           activity: activity };
+    };
+    if has_bg {
+        let activity: Vec<Str> = Vec::new();
+        activity.push(sd_s("38;2;117;99;87"));
+        activity.push(sd_s("38;2;161;125;102"));
+        activity.push(sd_s("38;2;206;152;116"));
+        activity.push(sd_s("38;2;250;178;131"));
+        return SdPalette { primary: sd_s("38;2;250;178;131"),
+                           activity: activity };
+    };
+    let activity: Vec<Str> = Vec::new();
+    activity.push(sd_s("2;36"));
+    activity.push(sd_s("36"));
+    activity.push(sd_s("1;36"));
+    activity.push(sd_s("1;96"));
+    return SdPalette { primary: sd_s("36"), activity: activity };
+}
+
+fn sd_style(color: bool, code: Str, value: Str) -> Str {
+    if !color { return value; };
+    return sd_cat(sd_cat(sd_cat(sd_cat(sd_byte_str(27), sd_s("[")),
+        code), sd_s("m")), sd_cat(value,
+        sd_cat(sd_byte_str(27), sd_s("[0m"))));
+}
+
+fn sd_trim_decimal(value: f64) -> Str {
+    let s: Str = sd_sprintf_f(value, 1);
+    if sd_ends_with(s, sd_s(".0")) {
+        return sd_sub(s, 0, sd_len(s) - 2);
+    };
+    return s;
+}
+
+fn sd_format_number(value: f64) -> Str {
+    if value >= 1000000000.0 {
+        return sd_cat(sd_trim_decimal(value / 1000000000.0), sd_s("b"));
+    };
+    if value >= 1000000.0 {
+        return sd_cat(sd_trim_decimal(value / 1000000.0), sd_s("m"));
+    };
+    if value >= 1000.0 {
+        return sd_cat(sd_trim_decimal(value / 1000.0), sd_s("k"));
+    };
+    let rounded: i64 = sd_int_of_float(sd_floor(value + 0.5));
+    let abs_rounded: i64 = if rounded < 0 { 0 - rounded } else { rounded };
+    let digits: Str = sd_int_str(abs_rounded);
+    let n: i64 = sd_len(digits);
+    let out: Str = sd_s("");
+    if rounded < 0 { out = sd_s("-"); };
+    let i: i64 = 0;
+    while i < n {
+        if i > 0 && (n - i) % 3 == 0 {
+            out = sd_cat(out, sd_s(","));
+        };
+        out = sd_cat(out, sd_sub(digits, i, 1));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sd_format_percent(value: f64) -> Str {
+    let prec: i64 = if value >= 10.0 { 1 } else { 2 };
+    return sd_cat(sd_sprintf_f(value, prec), sd_s("%"));
+}
+
+fn sd_format_duration(value: f64) -> Str {
+    if value < 1000.0 {
+        return sd_cat(sd_int_str(
+            sd_int_of_float(sd_floor(value + 0.5))), sd_s("ms"));
+    };
+    return sd_cat(sd_trim_decimal(value / 1000.0), sd_s("s"));
+}
+
+fn sd_truncate(value: Str, width: i64) -> Str {
+    if sd_utf8_len(value) <= width { return value; };
+    return sd_cat(sd_utf8_slice(value, width - 1), sd_s("…"));
+}
+
+struct SdRenderOptions {
+    label: Str,
+    scope: Str,
+    show_models: bool,
+    show_tools: bool,
+    show_cost: bool,
+    limit: i64,
+    color: bool,
+    width: i64,
+    has_colorfgbg: bool,
+    colorfgbg: Str,
+}
+
+fn sd_metric_count(color: bool, primary: Str, value: i64, noun: Str)
+    -> Str {
+    let plural: Str = if value == 1 { sd_s("") } else { sd_s("s") };
+    return sd_cat(sd_cat(sd_cat(
+        sd_style(color, primary, sd_format_number((value as f64))),
+        sd_s(" ")), noun), plural);
+}
+
+fn sd_paint_activity(color: bool, palette: &SdPalette, level: i64)
+    -> Str {
+    let glyph: Str = sd_s("█");
+    if level == 0 { glyph = sd_s("·"); }
+    else if level == 1 { glyph = sd_s("░"); }
+    else if level == 2 { glyph = sd_s("▒"); }
+    else if level == 3 { glyph = sd_s("▓"); };
+    if !color { return glyph; };
+    if level == 0 {
+        return sd_cat(sd_cat(sd_byte_str(27), sd_s("[2m")),
+            sd_cat(glyph, sd_cat(sd_byte_str(27), sd_s("[22m"))));
+    };
+    return sd_cat(sd_cat(sd_cat(sd_cat(sd_byte_str(27), sd_s("[")),
+        palette.activity[level - 1]), sd_s("m")),
+        sd_cat(glyph, sd_cat(sd_byte_str(27), sd_s("[39m"))));
+}
+
+fn sd_render_activity(tz: &SdTz, stats: &SdStats, o: &SdRenderOptions,
+                      palette: &SdPalette, primary: Str) -> Vec<Str> {
+    let calendar: SdCalendar = sd_activity_calendar(tz, &stats.activity,
+        f64_from_bits(stats.range_from_ms_bits), f64_from_bits(stats.range_to_ms_bits), o.width - 4);
+    let months_text: Str = sd_s("");
+    let mi: i64 = 0;
+    while mi < len(calendar.months) {
+        let label: Str = calendar.months[mi].label;
+        let span: i64 = calendar.months[mi].span;
+        let text: Str = sd_s("");
+        if mi == len(calendar.months) - 1 || sd_len(label) <= span {
+            text = label;
+        };
+        months_text = sd_cat(months_text, sd_pad_end(text, span));
+        mi = mi + 1;
+    }
+    months_text = sd_trim_end(months_text);
+    let lines: Vec<Str> = Vec::new();
+    let title: Str = sd_s("activity");
+    if calendar.clipped {
+        title = sd_cat(sd_cat(sd_s("activity · last "),
+            sd_int_str(len(calendar.weeks))), sd_s(" weeks"));
+    };
+    lines.push(sd_style(o.color, primary, title));
+    lines.push(sd_cat(sd_s("   "),
+        sd_style(o.color, sd_s("2"), months_text)));
+    let day: i64 = 0;
+    while day < 7 {
+        let label: Str = sd_s("Su");
+        if day == 0 { label = sd_s("Mo"); }
+        else if day == 1 { label = sd_s("Tu"); }
+        else if day == 2 { label = sd_s("We"); }
+        else if day == 3 { label = sd_s("Th"); }
+        else if day == 4 { label = sd_s("Fr"); }
+        else if day == 5 { label = sd_s("Sa"); };
+        let cells: Str = sd_s("");
+        let w: i64 = 0;
+        while w < len(calendar.weeks) {
+            let level: i64 = calendar.weeks[w].levels[day];
+            if level < 0 {
+                cells = sd_cat(cells, sd_s(" "));
+            } else {
+                cells = sd_cat(cells,
+                    sd_paint_activity(o.color, palette, level));
+            };
+            w = w + 1;
+        }
+        lines.push(sd_cat(sd_cat(sd_style(o.color, sd_s("2"), label),
+            sd_s(" ")), cells));
+        if day != 6 { lines.push(sd_s("")); };
+        day = day + 1;
+    }
+    lines.push(sd_s(""));
+    let ramp: Str = sd_s("");
+    let level: i64 = 0;
+    while level <= 4 {
+        ramp = sd_cat(ramp, sd_paint_activity(o.color, palette, level));
+        level = level + 1;
+    }
+    lines.push(sd_cat(sd_cat(sd_cat(sd_cat(sd_s("   "),
+        sd_style(o.color, sd_s("2"), sd_s("less"))), sd_s(" ")), ramp),
+        sd_cat(sd_s(" "), sd_style(o.color, sd_s("2"), sd_s("more")))));
+    return lines;
+}
+
+fn sd_row(label: Str, value: Str) -> Str {
+    return sd_cat(sd_cat(sd_s("  "), sd_pad_end(label, 20)), value);
+}
+
+fn sd_table_row(label: Str, second: Str, third: Str, fourth: Str)
+    -> Str {
+    return sd_cat(sd_cat(sd_cat(sd_pad_end(sd_truncate(label, 34), 34),
+        sd_pad_start(second, 10)), sd_pad_start(third, 12)),
+        sd_pad_start(fourth, 12));
+}
+
+fn sd_render_cost(stats: &SdStats) -> Vec<Str> {
+    let input: f64 = f64_from_bits(stats.tokens.input_bits) + f64_from_bits(stats.tokens.cache_read_bits)
+        + f64_from_bits(stats.tokens.cache_write_bits);
+    let cached: f64 = 0.0;
+    if input != 0.0 {
+        cached = f64_from_bits(stats.tokens.cache_read_bits) / input * 100.0;
+    };
+    let lines: Vec<Str> = Vec::new();
+    lines.push(sd_s("COST & TOKENS"));
+    lines.push(sd_row(sd_s("cost"),
+        sd_cat(sd_s("$"), sd_sprintf_f(f64_from_bits(stats.cost_bits), 2))));
+    lines.push(sd_row(sd_s("input"),
+        sd_format_number(f64_from_bits(stats.tokens.input_bits))));
+    lines.push(sd_row(sd_s("output"),
+        sd_format_number(f64_from_bits(stats.tokens.output_bits))));
+    lines.push(sd_row(sd_s("reasoning"),
+        sd_format_number(f64_from_bits(stats.tokens.reasoning_bits))));
+    lines.push(sd_row(sd_s("cache read"),
+        sd_format_number(f64_from_bits(stats.tokens.cache_read_bits))));
+    lines.push(sd_row(sd_s("cache write"),
+        sd_format_number(f64_from_bits(stats.tokens.cache_write_bits))));
+    lines.push(sd_row(sd_s("cached input"), sd_format_percent(cached)));
+    return lines;
+}
+
+fn sd_model_name(item: &SdModelUsage) -> Str {
+    let name: Str = sd_cat(sd_cat(item.provider_id, sd_s("/")),
+                            item.model_id);
+    if item.has_variant {
+        name = sd_cat(name, sd_cat(sd_s("#"), item.variant));
+    };
+    return name;
+}
+
+fn sd_render_models(stats: &SdStats, o: &SdRenderOptions) -> Vec<Str> {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(sd_s("MODELS"));
+    if len(stats.models) == 0 {
+        lines.push(sd_s("  no model usage"));
+        return lines;
+    };
+    let shown: i64 = len(stats.models);
+    if o.limit < shown { shown = o.limit; };
+    if o.limit < 0 { shown = len(stats.models); };
+    let more: i64 = len(stats.models) - shown;
+    if o.width < 68 {
+        let i: i64 = 0;
+        while i < shown {
+            let item: SdModelUsage = stats.models[i];
+            lines.push(sd_truncate(sd_model_name(&item), o.width));
+            lines.push(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+                sd_s("  "),
+                sd_format_number(sd_total_tokens(item.tokens))),
+                sd_s(" tokens · ")),
+                sd_format_number((item.steps as f64))),
+                sd_s(" steps · $")), sd_sprintf_f(f64_from_bits(item.cost_bits), 2)));
+            i = i + 1;
+        }
+    } else {
+        lines.push(sd_table_row(sd_s("model"), sd_s("tokens"),
+                                sd_s("steps"), sd_s("cost")));
+        let i: i64 = 0;
+        while i < shown {
+            let item: SdModelUsage = stats.models[i];
+            lines.push(sd_table_row(sd_model_name(&item),
+                sd_format_number(sd_total_tokens(item.tokens)),
+                sd_format_number((item.steps as f64)),
+                sd_cat(sd_s("$"), sd_sprintf_f(f64_from_bits(item.cost_bits), 2))));
+            i = i + 1;
+        }
+    };
+    if more > 0 {
+        lines.push(sd_s(""));
+        let plural: Str = if more == 1 { sd_s("") } else { sd_s("s") };
+        lines.push(sd_cat(sd_cat(sd_cat(sd_s("+"),
+            sd_format_number((more as f64))), sd_s(" more model")), plural));
+    };
+    return lines;
+}
+
+fn sd_tool_error(tool: &SdToolUsage) -> Str {
+    let terminal: i64 = tool.succeeded + tool.failed;
+    if terminal == 0 { return sd_s("-"); };
+    return sd_format_percent(
+        ((tool.failed as f64)) / ((terminal as f64)) * 100.0);
+}
+
+fn sd_tool_p50(tool: &SdToolUsage) -> Str {
+    if !tool.has_duration_p50 { return sd_s("-"); };
+    return sd_format_duration(f64_from_bits(tool.duration_p50_bits));
+}
+
+fn sd_render_tools(stats: &SdStats, o: &SdRenderOptions) -> Vec<Str> {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(sd_s("TOOL RELIABILITY"));
+    if stats.tools.kind != 2 {
+        lines.push(sd_s("  tool details unavailable"));
+        return lines;
+    };
+    let usage: Vec<SdToolUsage> = stats.tools.usage;
+    if len(usage) == 0 {
+        lines.push(sd_s("  no tool calls"));
+        return lines;
+    };
+    let shown: i64 = len(usage);
+    if o.limit < shown { shown = o.limit; };
+    if o.limit < 0 { shown = len(usage); };
+    let more: i64 = len(usage) - shown;
+    if o.width < 68 {
+        let i: i64 = 0;
+        while i < shown {
+            let tool: SdToolUsage = usage[i];
+            lines.push(sd_truncate(tool.name, o.width));
+            lines.push(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+                sd_s("  "), sd_format_number((tool.calls as f64))),
+                sd_s(" calls · ")), sd_tool_error(&tool)),
+                sd_s(" error · ")), sd_cat(sd_tool_p50(&tool),
+                sd_s(" p50"))));
+            i = i + 1;
+        }
+    } else {
+        lines.push(sd_table_row(sd_s("tool"), sd_s("calls"),
+                                sd_s("error"), sd_s("p50")));
+        let i: i64 = 0;
+        while i < shown {
+            let tool: SdToolUsage = usage[i];
+            lines.push(sd_table_row(tool.name,
+                sd_format_number((tool.calls as f64)),
+                sd_tool_error(&tool), sd_tool_p50(&tool)));
+            i = i + 1;
+        }
+    };
+    let totals: SdToolTotals = stats.tools.totals;
+    lines.push(sd_s(""));
+    lines.push(sd_cat(sd_cat(sd_cat(
+        sd_format_number((totals.t_succeeded + totals.t_failed) as f64),
+        sd_s(" finished calls · ")),
+        sd_format_number((totals.t_unfinished as f64))),
+        sd_s(" unfinished")));
+    if more > 0 {
+        let plural: Str = if more == 1 { sd_s("") } else { sd_s("s") };
+        lines.push(sd_cat(sd_cat(sd_cat(sd_s("+"),
+            sd_format_number((more as f64))), sd_s(" more tool")), plural));
+    };
+    return lines;
+}
+
+fn sd_append_section(lines: Vec<Str>, section: Vec<Str>) -> Vec<Str> {
+    if len(lines) > 0 { lines.push(sd_s("")); };
+    let i: i64 = 0;
+    while i < len(section) {
+        lines.push(section[i]);
+        i = i + 1;
+    }
+    return lines;
+}
+
+fn sd_render_stats(tz: &SdTz, stats: SdStats, o: SdRenderOptions)
+    -> Str {
+    let palette: SdPalette = sd_terminal_palette(o.has_colorfgbg,
+                                                  o.colorfgbg);
+    let primary: Str = sd_cat(sd_s("1;"), palette.primary);
+    let tool_summary: Str = sd_s("tool stats unavailable");
+    if stats.tools.kind != 0 {
+        let totals: SdToolTotals = stats.tools.totals;
+        let terminal: i64 = totals.t_succeeded + totals.t_failed;
+        if terminal == 0 {
+            tool_summary = sd_s("no tool calls");
+        } else {
+            tool_summary = sd_cat(
+                sd_style(o.color, primary, sd_format_percent(
+                    ((totals.t_succeeded as f64))
+                    / ((terminal as f64)) * 100.0)),
+                sd_s(" tool success"));
+        };
+    };
+    let details: bool = o.show_models || o.show_tools || o.show_cost;
+    let empty: bool = stats.sessions == 0 && stats.prompts == 0
+        && stats.steps == 0;
+    let heading: Str = sd_cat(sd_cat(
+        sd_style(o.color, primary, sd_s("opencode stats")), sd_s(" ")),
+        sd_style(o.color, sd_s("2"),
+            sd_cat(sd_cat(sd_s("· "), o.label),
+                   sd_cat(sd_s(" · "), o.scope))));
+    let lines: Vec<Str> = Vec::new();
+    if details {
+        lines.push(sd_style(o.color, sd_s("2"),
+            sd_cat(sd_cat(o.label, sd_s(" · ")), o.scope)));
+    } else if empty {
+        lines.push(heading);
+        lines.push(sd_s(""));
+        lines.push(sd_style(o.color, sd_s("2"),
+            sd_s("no activity in this range")));
+        lines.push(sd_s(""));
+        lines.push(sd_style(o.color, sd_s("2"), sd_s("opencode.ai")));
+    } else {
+        lines.push(heading);
+        lines.push(sd_s(""));
+        let activity_lines: Vec<Str> = sd_render_activity(tz, &stats,
+            &o, &palette, primary);
+        let i: i64 = 0;
+        while i < len(activity_lines) {
+            lines.push(activity_lines[i]);
+            i = i + 1;
+        }
+        lines.push(sd_s(""));
+        let session_line: Str = sd_metric_count(o.color, primary,
+            stats.sessions, sd_s("session"));
+        if stats.subagents > 0 {
+            session_line = sd_cat(session_line, sd_cat(sd_s(" · "),
+                sd_metric_count(o.color, primary, stats.subagents,
+                                sd_s("subagent"))));
+        };
+        lines.push(session_line);
+        let total: f64 = sd_total_tokens(stats.tokens);
+        let token_word: Str = if total == 1.0 {
+            sd_s(" token")
+        } else {
+            sd_s(" tokens")
+        };
+        lines.push(sd_cat(sd_cat(sd_cat(sd_cat(
+            sd_metric_count(o.color, primary, stats.prompts,
+                            sd_s("prompt")),
+            sd_s(" · ")),
+            sd_metric_count(o.color, primary, stats.steps,
+                            sd_s("step"))),
+            sd_s(" · ")),
+            sd_cat(sd_style(o.color, primary, sd_format_number(total)),
+                   token_word)));
+        let streak_plural: Str = if stats.streak == 1 {
+            sd_s("")
+        } else {
+            sd_s("s")
+        };
+        lines.push(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+            tool_summary, sd_s(" · ")),
+            sd_metric_count(o.color, primary, stats.active_days,
+                            sd_s("active day"))),
+            sd_s(" · best streak ")),
+            sd_style(o.color, primary, sd_int_str(stats.streak))),
+            sd_s(" day")), streak_plural));
+        lines.push(sd_s(""));
+        lines.push(sd_style(o.color, sd_s("2"), sd_s("opencode.ai")));
+    };
+    if o.show_cost {
+        lines = sd_append_section(lines, sd_render_cost(&stats));
+    };
+    if o.show_models {
+        lines = sd_append_section(lines, sd_render_models(&stats, &o));
+    };
+    if o.show_tools {
+        lines = sd_append_section(lines, sd_render_tools(&stats, &o));
+    };
+    return sd_join(&lines, sd_s("\n"));
+}
+
+// ---------- stats JSON ----------
+
+fn sd_jnum(raw: Str) -> JsonT { return JsonT::JNumber(raw); }
+fn sd_jstr(s: Str) -> JsonT { return JsonT::JString(s); }
+
+fn sd_jfield(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: sd_s(key), value: value };
+}
+
+fn sd_g_bits(bits: u64) -> Str {
+    return sd_sprintf_g(f64_from_bits(bits));
+}
+
+fn sd_tokens_cache_json(t: SdTokens) -> JsonT {
+    let cache: Vec<JsonTField> = Vec::new();
+    cache.push(sd_jfield("read", sd_jnum(sd_g_bits(t.cache_read_bits))));
+    cache.push(sd_jfield("write",
+                         sd_jnum(sd_g_bits(t.cache_write_bits))));
+    return JsonT::JObject(cache);
+}
+
+fn sd_tokens_json(t: SdTokens) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sd_jfield("input", sd_jnum(sd_g_bits(t.input_bits))));
+    fields.push(sd_jfield("output", sd_jnum(sd_g_bits(t.output_bits))));
+    fields.push(sd_jfield("reasoning",
+                          sd_jnum(sd_g_bits(t.reasoning_bits))));
+    fields.push(sd_jfield("cache", sd_tokens_cache_json(t)));
+    return JsonT::JObject(fields);
+}
+
+fn sd_jint_field(key: string, value: i64) -> JsonTField {
+    return sd_jfield(key, sd_jnum(sd_int_str(value)));
+}
+
+fn sd_totals_fields_head(t: SdToolTotals) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sd_jint_field("calls", t.t_calls));
+    fields.push(sd_jint_field("succeeded", t.t_succeeded));
+    return fields;
+}
+
+fn sd_totals_json(t: SdToolTotals) -> JsonT {
+    let fields: Vec<JsonTField> = sd_totals_fields_head(t);
+    fields.push(sd_jint_field("failed", t.t_failed));
+    fields.push(sd_jint_field("unfinished", t.t_unfinished));
+    return JsonT::JObject(fields);
+}
+
+fn sd_f0_bits(bits: u64) -> Str {
+    return sd_sprintf_f(f64_from_bits(bits), 0);
+}
+
+fn sd_tool_usage_fields_head(tool: SdToolUsage) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sd_jfield("name", sd_jstr(tool.name)));
+    fields.push(sd_jint_field("calls", tool.calls));
+    fields.push(sd_jint_field("succeeded", tool.succeeded));
+    return fields;
+}
+
+fn sd_tool_usage_fields(tool: SdToolUsage) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = sd_tool_usage_fields_head(tool);
+    fields.push(sd_jint_field("failed", tool.failed));
+    fields.push(sd_jint_field("unfinished", tool.unfinished));
+    return fields;
+}
+
+fn sd_tool_usage_json(tool: SdToolUsage) -> JsonT {
+    let fields: Vec<JsonTField> = sd_tool_usage_fields(tool);
+    if tool.has_duration_p50 {
+        fields.push(sd_jfield("durationP50",
+                              sd_jnum(sd_g_bits(tool.duration_p50_bits))));
+    };
+    return JsonT::JObject(fields);
+}
+
+fn sd_usage_json(usage: Vec<SdToolUsage>) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(usage) {
+        out.push(sd_tool_usage_json(usage[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(out);
+}
+
+fn sd_tools_detail_json(tools: SdTools) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sd_jfield("mode", sd_jstr(sd_s("detail"))));
+    fields.push(sd_jfield("totals", sd_totals_json(tools.totals)));
+    fields.push(sd_jfield("usage", sd_usage_json(tools.usage)));
+    return JsonT::JObject(fields);
+}
+
+fn sd_tools_json(tools: SdTools) -> JsonT {
+    if tools.kind == 2 {
+        return sd_tools_detail_json(tools);
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    if tools.kind == 0 {
+        fields.push(sd_jfield("mode", sd_jstr(sd_s("none"))));
+    } else {
+        fields.push(sd_jfield("mode", sd_jstr(sd_s("summary"))));
+        fields.push(sd_jfield("totals", sd_totals_json(tools.totals)));
+    };
+    return JsonT::JObject(fields);
+}
+
+fn sd_range_json(stats: SdStats) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sd_jfield("from",
+                          sd_jnum(sd_f0_bits(stats.range_from_ms_bits))));
+    fields.push(sd_jfield("to",
+                          sd_jnum(sd_f0_bits(stats.range_to_ms_bits))));
+    return JsonT::JObject(fields);
+}
+
+fn sd_activity_json(activity: Vec<SdActivity>) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(activity) {
+        let fields: Vec<JsonTField> = Vec::new();
+        fields.push(sd_jfield("date", sd_jstr(activity[i].date)));
+        fields.push(sd_jfield("steps",
+                              sd_jnum(sd_int_str(activity[i].steps))));
+        out.push(JsonT::JObject(fields));
+        i = i + 1;
+    }
+    return JsonT::JArray(out);
+}
+
+fn sd_model_ref_json(item: SdModelUsage) -> JsonT {
+    let model_fields: Vec<JsonTField> = Vec::new();
+    model_fields.push(sd_jfield("id", sd_jstr(item.model_id)));
+    model_fields.push(sd_jfield("providerID",
+                                sd_jstr(item.provider_id)));
+    if item.has_variant {
+        model_fields.push(sd_jfield("variant", sd_jstr(item.variant)));
+    };
+    return JsonT::JObject(model_fields);
+}
+
+fn sd_model_json(item: SdModelUsage) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sd_jfield("model", sd_model_ref_json(item)));
+    fields.push(sd_jint_field("steps", item.steps));
+    fields.push(sd_jfield("tokens", sd_tokens_json(item.tokens)));
+    fields.push(sd_jfield("cost", sd_jnum(sd_g_bits(item.cost_bits))));
+    return JsonT::JObject(fields);
+}
+
+fn sd_models_json(models: Vec<SdModelUsage>) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(models) {
+        out.push(sd_model_json(models[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(out);
+}
+
+fn sd_stats_json_head_a(stats: SdStats) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(sd_jfield("range", sd_range_json(stats)));
+    fields.push(sd_jint_field("sessions", stats.sessions));
+    fields.push(sd_jint_field("subagents", stats.subagents));
+    fields.push(sd_jint_field("prompts", stats.prompts));
+    return fields;
+}
+
+fn sd_stats_json_head(stats: SdStats) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = sd_stats_json_head_a(stats);
+    fields.push(sd_jint_field("steps", stats.steps));
+    fields.push(sd_jfield("tokens", sd_tokens_json(stats.tokens)));
+    fields.push(sd_jfield("cost",
+                          sd_jnum(sd_g_bits(stats.cost_bits))));
+    return fields;
+}
+
+fn sd_stats_json_tail(stats: SdStats) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = sd_stats_json_head(stats);
+    fields.push(sd_jfield("tools", sd_tools_json(stats.tools)));
+    fields.push(sd_jint_field("activeDays", stats.active_days));
+    fields.push(sd_jint_field("streak", stats.streak));
+    return fields;
+}
+
+fn sd_stats_json(stats: SdStats) -> JsonT {
+    let fields: Vec<JsonTField> = sd_stats_json_tail(stats);
+    fields.push(sd_jfield("activity",
+                          sd_activity_json(stats.activity)));
+    fields.push(sd_jfield("models", sd_models_json(stats.models)));
+    return JsonT::JObject(fields);
+}
+
+// Json.find name value, as an optional JsonT carried as
+// has + value.
+struct SdJsonOpt {
+    has: bool,
+    value: JsonT,
+}
+
+fn sd_json_find(name: string, value: &JsonT) -> SdJsonOpt {
+    let found: Option<JsonT> = json_find(sd_s(name), value);
+    return match found {
+        Some(v) => { SdJsonOpt { has: true, value: v } },
+        None => { SdJsonOpt { has: false, value: JsonT::JNull } }
+    };
+}
+
+fn sd_json_num(name: string, value: &JsonT) -> SdFloatOpt {
+    let found: SdJsonOpt = sd_json_find(name, value);
+    if !found.has {
+        return SdFloatOpt { has: false, bits: 0 };
+    };
+    return match found.value {
+        JsonT::JNumber(raw) => { sd_float_of_string_opt(raw) },
+        _ => { SdFloatOpt { has: false, bits: 0 } }
+    };
+}
+
+fn sd_json_num_or(name: string, value: &JsonT, fallback: f64) -> f64 {
+    let parsed: SdFloatOpt = sd_json_num(name, value);
+    if parsed.has { return f64_from_bits(parsed.bits); };
+    return fallback;
+}
+
+fn sd_json_int_or(name: string, value: &JsonT, fallback: i64) -> i64 {
+    let parsed: SdFloatOpt = sd_json_num(name, value);
+    if parsed.has { return sd_int_of_float(f64_from_bits(parsed.bits)); };
+    return fallback;
+}
+
+fn sd_tokens_of(has_value: bool, value: JsonT) -> SdTokens {
+    if !has_value { return sd_zero_tokens(); };
+    let cache: SdJsonOpt = sd_json_find("cache", &value);
+    let cache_read: f64 = 0.0;
+    let cache_write: f64 = 0.0;
+    if cache.has {
+        cache_read = sd_json_num_or("read", &cache.value, 0.0);
+        cache_write = sd_json_num_or("write", &cache.value, 0.0);
+    };
+    return SdTokens {
+        input_bits: f64_to_bits(sd_json_num_or("input", &value, 0.0)),
+        output_bits: f64_to_bits(sd_json_num_or("output", &value, 0.0)),
+        reasoning_bits: f64_to_bits(sd_json_num_or("reasoning", &value, 0.0)),
+        cache_read_bits: f64_to_bits(cache_read),
+        cache_write_bits: f64_to_bits(cache_write)};
+}
+
+fn sd_totals_of(value: JsonT) -> SdToolTotals {
+    return SdToolTotals {
+        t_calls: sd_json_int_or("calls", &value, 0),
+        t_succeeded: sd_json_int_or("succeeded", &value, 0),
+        t_failed: sd_json_int_or("failed", &value, 0),
+        t_unfinished: sd_json_int_or("unfinished", &value, 0)
+    };
+}
+
+fn sd_stats_of_json(json: JsonT) -> SdStats {
+    let tools: SdTools = SdTools { kind: 0,
+        totals: sd_zero_totals(), usage: Vec::new() };
+    let tools_opt: SdJsonOpt = sd_json_find("tools", &json);
+    if tools_opt.has {
+        let mode: SdJsonOpt = sd_json_find("mode", &tools_opt.value);
+        let mode_str: Str = sd_s("");
+        let has_mode_str: bool = false;
+        if mode.has {
+            match mode.value {
+                JsonT::JString(s) => {
+                    mode_str = s;
+                    has_mode_str = true;
+                },
+                _ => {}
+            };
+        };
+        if has_mode_str && sd_eq_lit(mode_str, "detail") {
+            let usage: Vec<SdToolUsage> = Vec::new();
+            let usage_opt: SdJsonOpt = sd_json_find("usage",
+                                                    &tools_opt.value);
+            if usage_opt.has {
+                match usage_opt.value {
+                    JsonT::JArray(rows) => {
+                        let i: i64 = 0;
+                        while i < len(rows) {
+                            let row: JsonT = rows[i];
+                            let name_opt: SdJsonOpt =
+                                sd_json_find("name", &row);
+                            if name_opt.has {
+                                match name_opt.value {
+                                    JsonT::JString(name) => {
+                                        let p50: SdFloatOpt =
+                                            sd_json_num("durationP50",
+                                                        &row);
+                                        usage.push(SdToolUsage {
+                                            name: name,
+                                            calls: sd_json_int_or(
+                                                "calls", &row, 0),
+                                            succeeded: sd_json_int_or(
+                                                "succeeded", &row, 0),
+                                            failed: sd_json_int_or(
+                                                "failed", &row, 0),
+                                            unfinished: sd_json_int_or(
+                                                "unfinished", &row, 0),
+                                            has_duration_p50: p50.has,
+                                            duration_p50_bits: p50.bits});
+                                    },
+                                    _ => {}
+                                };
+                            };
+                            i = i + 1;
+                        }
+                    },
+                    _ => {}
+                };
+            };
+            let totals_opt: SdJsonOpt = sd_json_find("totals",
+                                                     &tools_opt.value);
+            let totals_value: JsonT = JsonT::JNull;
+            if totals_opt.has { totals_value = totals_opt.value; };
+            tools = SdTools { kind: 2,
+                              totals: sd_totals_of(totals_value),
+                              usage: usage };
+        } else if has_mode_str && sd_eq_lit(mode_str, "summary") {
+            let totals_opt: SdJsonOpt = sd_json_find("totals",
+                                                     &tools_opt.value);
+            let totals_value: JsonT = JsonT::JNull;
+            if totals_opt.has { totals_value = totals_opt.value; };
+            tools = SdTools { kind: 1,
+                              totals: sd_totals_of(totals_value),
+                              usage: Vec::new() };
+        };
+    };
+    let range: SdJsonOpt = sd_json_find("range", &json);
+    let range_from: f64 = 0.0;
+    let range_to: f64 = 0.0;
+    if range.has {
+        range_from = sd_json_num_or("from", &range.value, 0.0);
+        range_to = sd_json_num_or("to", &range.value, 0.0);
+    };
+    let tokens_opt: SdJsonOpt = sd_json_find("tokens", &json);
+    let activity: Vec<SdActivity> = Vec::new();
+    let activity_opt: SdJsonOpt = sd_json_find("activity", &json);
+    if activity_opt.has {
+        match activity_opt.value {
+            JsonT::JArray(rows) => {
+                let i: i64 = 0;
+                while i < len(rows) {
+                    let row: JsonT = rows[i];
+                    let date_opt: SdJsonOpt = sd_json_find("date", &row);
+                    if date_opt.has {
+                        match date_opt.value {
+                            JsonT::JString(date) => {
+                                activity.push(SdActivity {
+                                    date: date,
+                                    steps: sd_json_int_or("steps",
+                                                          &row, 0)
+                                });
+                            },
+                            _ => {}
+                        };
+                    };
+                    i = i + 1;
+                }
+            },
+            _ => {}
+        };
+    };
+    let models: Vec<SdModelUsage> = Vec::new();
+    let models_opt: SdJsonOpt = sd_json_find("models", &json);
+    if models_opt.has {
+        match models_opt.value {
+            JsonT::JArray(rows) => {
+                let i: i64 = 0;
+                while i < len(rows) {
+                    let row: JsonT = rows[i];
+                    let model_opt: SdJsonOpt = sd_json_find("model",
+                                                            &row);
+                    if model_opt.has {
+                        let id_opt: SdJsonOpt =
+                            sd_json_find("id", &model_opt.value);
+                        let provider_opt: SdJsonOpt =
+                            sd_json_find("providerID", &model_opt.value);
+                        let model_id: Str = sd_s("");
+                        let provider_id: Str = sd_s("");
+                        let has_id: bool = false;
+                        let has_provider: bool = false;
+                        if id_opt.has {
+                            match id_opt.value {
+                                JsonT::JString(s) => {
+                                    model_id = s;
+                                    has_id = true;
+                                },
+                                _ => {}
+                            };
+                        };
+                        if provider_opt.has {
+                            match provider_opt.value {
+                                JsonT::JString(s) => {
+                                    provider_id = s;
+                                    has_provider = true;
+                                },
+                                _ => {}
+                            };
+                        };
+                        if has_id && has_provider {
+                            let variant_opt: SdJsonOpt =
+                                sd_json_find("variant", &model_opt.value);
+                            let has_variant: bool = false;
+                            let variant: Str = sd_s("");
+                            if variant_opt.has {
+                                match variant_opt.value {
+                                    JsonT::JString(s) => {
+                                        variant = s;
+                                        has_variant = true;
+                                    },
+                                    _ => {}
+                                };
+                            };
+                            let row_tokens: SdJsonOpt =
+                                sd_json_find("tokens", &row);
+                            models.push(SdModelUsage {
+                                provider_id: provider_id,
+                                model_id: model_id,
+                                has_variant: has_variant,
+                                variant: variant,
+                                steps: sd_json_int_or("steps", &row, 0),
+                                tokens: sd_tokens_of(row_tokens.has,
+                                                     row_tokens.value),
+                                cost_bits: f64_to_bits(sd_json_num_or("cost", &row, 0.0))
+                            });
+                        };
+                    };
+                    i = i + 1;
+                }
+            },
+            _ => {}
+        };
+    };
+    return SdStats {
+        range_from_ms_bits: f64_to_bits(range_from),
+        range_to_ms_bits: f64_to_bits(range_to),
+        sessions: sd_json_int_or("sessions", &json, 0),
+        subagents: sd_json_int_or("subagents", &json, 0),
+        prompts: sd_json_int_or("prompts", &json, 0),
+        steps: sd_json_int_or("steps", &json, 0),
+        tokens: sd_tokens_of(tokens_opt.has, tokens_opt.value),
+        cost_bits: f64_to_bits(sd_json_num_or("cost", &json, 0.0)),
+        tools: tools,
+        active_days: sd_json_int_or("activeDays", &json, 0),
+        streak: sd_json_int_or("streak", &json, 0),
+        activity: activity,
+        models: models
+    };
+}
+
+fn sd_stats_output(tz: &SdTz, stats: SdStats, o: SdStatsOptions,
+                   label: Str, color: bool, width: i64,
+                   has_colorfgbg: bool, colorfgbg: Str) -> Str {
+    if o.json {
+        return json_t_to_string_pretty(sd_stats_json(stats));
+    };
+    return sd_render_stats(tz, stats, SdRenderOptions {
+        label: label,
+        scope: sd_stats_scope(o.has_project, o.project),
+        show_models: o.models || o.full,
+        show_tools: o.tools || o.full,
+        show_cost: o.cost || o.full,
+        limit: o.limit,
+        color: color,
+        width: width,
+        has_colorfgbg: has_colorfgbg,
+        colorfgbg: colorfgbg
+    });
+}
+
+fn sd_stats_request_error(url: Str) -> Str {
+    return sd_cat(sd_s("Could not reach server at "), url);
+}
+
+// ---------- debug ----------
+
+struct SdStrResult {
+    ok: bool,
+    value: Str,
+    error: Str,
+}
+
+fn sd_debug_paths_output(paths: GlobalPaths, has_name: bool, name: Str)
+    -> SdStrResult {
+    if has_name {
+        let found: Option<Str> = gp_get(paths, name);
+        return match found {
+            Some(value) => {
+                SdStrResult { ok: true, value: value, error: sd_s("") }
+            },
+            None => {
+                SdStrResult {
+                    ok: false, value: sd_s(""),
+                    error: sd_cat(sd_cat(
+                        sd_s("Invalid value for argument <name>: \""),
+                        name),
+                        sd_s("\". Expected: \"db\" | \"home\" | \"data\" | \"config\" | \"cache\" | \"state\" | \"tmp\" | \"bin\" | \"log\" | \"repos\""))
+                }
+            }
+        };
+    };
+    let entries: Vec<EnvPair> = gp_entries(paths);
+    let lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        lines.push(sd_cat(sd_cat(sd_pad_end(entries[i].key, 10),
+                                 sd_s(" ")), entries[i].value));
+        i = i + 1;
+    }
+    return SdStrResult { ok: true, value: sd_join(&lines, sd_s("\n")),
+                         error: sd_s("") };
+}
+
+fn sd_secret_name(key: Str) -> bool {
+    let k: Str = sd_lowercase(key);
+    let api_key: bool = sd_contains_sub(k, sd_s("apikey"));
+    if !api_key {
+        let n: i64 = sd_len(k);
+        let i: i64 = 0;
+        while i + 6 <= n && !api_key {
+            if sd_eq(sd_sub(k, i, 3), sd_s("api"))
+                && sd_eq(sd_sub(k, i + 4, 3), sd_s("key")) {
+                api_key = true;
+            };
+            i = i + 1;
+        }
+    };
+    let private_key: bool = sd_contains_sub(k, sd_s("privatekey"))
+        || (sd_contains_sub(k, sd_s("private"))
+            && sd_contains_sub(k, sd_s("key")));
+    return api_key || private_key
+        || sd_contains_sub(k, sd_s("secret"))
+        || sd_contains_sub(k, sd_s("password"))
+        || sd_ends_with(k, sd_s("token"))
+        || sd_ends_with(k, sd_s("authorization"))
+        || sd_ends_with(k, sd_s("cookie"))
+        || sd_contains_sub(k, sd_s("credential"));
+}
+
+struct SdBoolOpt {
+    has: bool,
+    value: bool,
+}
+
+// url_has_secret: has=false is None.
+fn sd_url_has_secret(value: Str) -> SdBoolOpt {
+    let lower: Str = sd_lowercase(value);
+    if !sd_starts_with(lower, sd_s("http://"))
+        && !sd_starts_with(lower, sd_s("https://")) {
+        return SdBoolOpt { has: false, value: false };
+    };
+    let slash: i64 = sd_index_of(value, 47);
+    let rest: Str = sd_sub(value, slash + 2,
+                           sd_len(value) - slash - 2);
+    if sd_len(rest) == 0 || sd_contains_sub(rest, sd_s(" ")) {
+        return SdBoolOpt { has: true, value: true };
+    };
+    let q: i64 = sd_index_of(rest, 63);
+    let authority: Str = rest;
+    let has_query: bool = false;
+    let query: Str = sd_s("");
+    if q >= 0 {
+        authority = sd_sub(rest, 0, q);
+        query = sd_sub(rest, q + 1, sd_len(rest) - q - 1);
+        has_query = true;
+    };
+    let path_slash: i64 = sd_index_of(authority, 47);
+    if path_slash >= 0 {
+        authority = sd_sub(authority, 0, path_slash);
+    };
+    if sd_len(authority) == 0 {
+        return SdBoolOpt { has: true, value: true };
+    };
+    if sd_contains_sub(authority, sd_s("@")) {
+        return SdBoolOpt { has: true, value: true };
+    };
+    if !has_query {
+        return SdBoolOpt { has: true, value: false };
+    };
+    let pairs: Vec<Str> = sd_split_char(query, 38);
+    let i: i64 = 0;
+    while i < len(pairs) {
+        let eq: i64 = sd_index_of(pairs[i], 61);
+        let name: Str = pairs[i];
+        if eq >= 0 { name = sd_sub(pairs[i], 0, eq); };
+        if sd_secret_name(name) {
+            return SdBoolOpt { has: true, value: true };
+        };
+        i = i + 1;
+    }
+    return SdBoolOpt { has: true, value: false };
+}
+
+fn sd_redact_field(headers: bool, key: Str, item: JsonT) -> JsonT {
+    let child_headers: bool = headers
+        || sd_eq_lit(sd_lowercase(key), "headers");
+    let redacted: JsonT = item;
+    let decided: bool = false;
+    match item {
+        JsonT::JString(s) => {
+            if headers || sd_secret_name(key) {
+                redacted = sd_jstr(sd_s("***"));
+                decided = true;
+            } else {
+                let url: SdBoolOpt = sd_url_has_secret(s);
+                if url.has && url.value {
+                    redacted = sd_jstr(sd_s("***"));
+                    decided = true;
+                };
+            };
+        },
+        _ => {}
+    };
+    if !decided {
+        redacted = sd_redact_config(child_headers, item);
+    };
+    return redacted;
+}
+
+fn sd_redact_object(headers: bool, fields: Vec<JsonTField>) -> JsonT {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField {
+            key: fields[i].key,
+            value: sd_redact_field(headers, fields[i].key,
+                                   fields[i].value)
+        });
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn sd_redact_array(headers: bool, items: Vec<JsonT>) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(sd_redact_config(headers, items[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(out);
+}
+
+fn sd_redact_config(headers: bool, value: JsonT) -> JsonT {
+    return match value {
+        JsonT::JArray(items) => { sd_redact_array(headers, items) },
+        JsonT::JObject(fields) => { sd_redact_object(headers, fields) },
+        _ => { value }
+    };
+}
+
+fn sd_debug_config_output(entries: JsonT) -> Str {
+    return json_t_to_string_pretty(sd_redact_config(false, entries));
+}
+
+// Fuzzy.locale_compare exact copy (incl. Tui_util.decode).
+fn sd_decode_cp(s: Str, i: i64) -> SdCivil {
+    let n: i64 = sd_len(s);
+    let c: i64 = sd_byte(s, i);
+    if c < 128 {
+        return SdCivil { year: c, month: 1, day: 0 };
+    };
+    if c >= 194 && c < 224 && i + 1 < n
+        && sd_byte(s, i + 1) >= 128 && sd_byte(s, i + 1) < 192 {
+        return SdCivil {
+            year: ((c & 31) << 6) | (sd_byte(s, i + 1) & 63),
+            month: 2, day: 0
+        };
+    };
+    if c >= 224 && c < 240 && i + 2 < n
+        && sd_byte(s, i + 1) >= 128 && sd_byte(s, i + 1) < 192
+        && sd_byte(s, i + 2) >= 128 && sd_byte(s, i + 2) < 192 {
+        let ok: bool = true;
+        if c == 224 && sd_byte(s, i + 1) < 160 { ok = false; };
+        if c == 237 && sd_byte(s, i + 1) >= 160 { ok = false; };
+        if ok {
+            return SdCivil {
+                year: ((c & 15) << 12)
+                    | ((sd_byte(s, i + 1) & 63) << 6)
+                    | (sd_byte(s, i + 2) & 63),
+                month: 3, day: 0
+            };
+        };
+    };
+    if c >= 240 && c <= 244 && i + 3 < n
+        && sd_byte(s, i + 1) >= 128 && sd_byte(s, i + 1) < 192
+        && sd_byte(s, i + 2) >= 128 && sd_byte(s, i + 2) < 192
+        && sd_byte(s, i + 3) >= 128 && sd_byte(s, i + 3) < 192 {
+        let ok: bool = true;
+        if c == 240 && sd_byte(s, i + 1) < 144 { ok = false; };
+        if c == 244 && sd_byte(s, i + 1) >= 144 { ok = false; };
+        if ok {
+            return SdCivil {
+                year: ((c & 7) << 18)
+                    | ((sd_byte(s, i + 1) & 63) << 12)
+                    | ((sd_byte(s, i + 2) & 63) << 6)
+                    | (sd_byte(s, i + 3) & 63),
+                month: 4, day: 0
+            };
+        };
+    };
+    return SdCivil { year: 65533, month: 1, day: 0 };
+}
+
+fn sd_codepoints(s: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < sd_len(s) {
+        let decoded: SdCivil = sd_decode_cp(s, i);
+        out.push(decoded.year);
+        i = i + decoded.month;
+    }
+    return out;
+}
+
+fn sd_locale_primary(cp: i64) -> SdCivil {
+    let symbols: Str = sd_s(" _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$");
+    let i: i64 = 0;
+    while i < sd_len(symbols) {
+        if sd_byte(symbols, i) == cp {
+            return SdCivil { year: 0, month: i, day: 0 };
+        };
+        i = i + 1;
+    }
+    if cp >= 48 && cp <= 57 {
+        return SdCivil { year: 1, month: cp, day: 0 };
+    };
+    if cp >= 65 && cp <= 90 {
+        return SdCivil { year: 2, month: cp + 32, day: 0 };
+    };
+    if cp >= 97 && cp <= 122 {
+        return SdCivil { year: 2, month: cp, day: 0 };
+    };
+    return SdCivil { year: 3, month: cp, day: 0 };
+}
+
+fn sd_is_uppercase_cp(cp: i64) -> bool {
+    return (cp >= 65 && cp <= 90)
+        || (cp >= 192 && cp <= 222 && cp != 215)
+        || (cp >= 913 && cp <= 939 && cp != 930)
+        || (cp >= 1040 && cp <= 1071);
+}
+
+fn sd_locale_compare(a: Str, b: Str) -> i64 {
+    let a_cps: Vec<i64> = sd_codepoints(a);
+    let b_cps: Vec<i64> = sd_codepoints(b);
+    let lim: i64 = len(a_cps);
+    if len(b_cps) < lim { lim = len(b_cps); };
+    let i: i64 = 0;
+    while i < lim {
+        let pa: SdCivil = sd_locale_primary(a_cps[i]);
+        let pb: SdCivil = sd_locale_primary(b_cps[i]);
+        if pa.year != pb.year {
+            if pa.year < pb.year { return -1; };
+            return 1;
+        };
+        if pa.month != pb.month {
+            if pa.month < pb.month { return -1; };
+            return 1;
+        };
+        i = i + 1;
+    }
+    if len(a_cps) != len(b_cps) {
+        if len(a_cps) < len(b_cps) { return -1; };
+        return 1;
+    };
+    let j: i64 = 0;
+    while j < lim {
+        let ua: bool = sd_is_uppercase_cp(a_cps[j]);
+        let ub: bool = sd_is_uppercase_cp(b_cps[j]);
+        if ua != ub {
+            if !ua { return -1; };
+            return 1;
+        };
+        j = j + 1;
+    }
+    return sd_str_compare(a, b);
+}
+
+fn sd_agent_id(agent: &JsonT) -> Str {
+    return match agent {
+        JsonT::JObject(fields) => {
+            let found: Str = sd_s("");
+            let done: bool = false;
+            let i: i64 = 0;
+            while i < len(fields) && !done {
+                if sd_eq_lit(fields[i].key, "id") {
+                    done = true;
+                    match fields[i].value {
+                        JsonT::JString(id) => { found = id; },
+                        _ => {}
+                    };
+                };
+                i = i + 1;
+            }
+            found
+        },
+        _ => { sd_s("") }
+    };
+}
+
+fn sd_debug_agents_output(agents: Vec<JsonT>) -> Str {
+    // List.sort is stable; insertion sort keeping equal
+    // elements in place is the same observable order.
+    let sorted: Vec<JsonT> = agents;
+    let i: i64 = 1;
+    while i < len(sorted) {
+        let v: JsonT = sorted[i];
+        let v_id: Str = sd_agent_id(&v);
+        let j: i64 = i - 1;
+        while j >= 0
+            && sd_locale_compare(sd_agent_id(&sorted[j]), v_id) > 0 {
+            sorted[j + 1] = sorted[j];
+            j = j - 1;
+        }
+        sorted[j + 1] = v;
+        i = i + 1;
+    }
+    return json_t_to_string_pretty(JsonT::JArray(sorted));
+}
+
+fn sd_heap_dump_no_server_error() -> Str {
+    return sd_s("No background server is running. Pass --server <url> to capture a server started another way.");
+}
+
+fn sd_heap_dump_unsupported_error(url: Str) -> Str {
+    return sd_cat(sd_cat(sd_s("The server at "), url),
+        sd_s(" does not support heap dumps. Update and restart it first."));
+}
+
+fn sd_heap_dump_ignored_directory_warning() -> Str {
+    return sd_s("The server ignored --directory. Update and restart it to choose where snapshots go.");
+}
+
+struct SdStrOpt {
+    has: bool,
+    value: Str,
+}
+
+fn sd_heap_dump_directory(cwd: Str, has_directory: bool,
+                          directory: Str) -> SdStrOpt {
+    if !has_directory {
+        return SdStrOpt { has: false, value: sd_s("") };
+    };
+    if sd_len(directory) > 0 && sd_byte(directory, 0) == 47 {
+        return SdStrOpt { has: true, value: directory };
+    };
+    return SdStrOpt { has: true, value: gp_join(cwd, directory) };
+}
+
+fn sd_heap_dump_directory_ignored(has_directory: bool, directory: Str,
+                                  snapshot_path: Str) -> bool {
+    if !has_directory { return false; };
+    let windows: bool = sd_len(snapshot_path) >= 2
+        && ((sd_byte(snapshot_path, 1) == 58
+             && sd_byte(snapshot_path, 0) >= 65
+             && sd_byte(snapshot_path, 0) <= 122)
+            || sd_starts_with(snapshot_path, sd_s("\\\\")));
+    let sep: i64 = if windows { 92 } else { 47 };
+    let idx: i64 = sd_rindex_of(snapshot_path, sep);
+    let basename: Str = snapshot_path;
+    if idx >= 0 {
+        basename = sd_sub(snapshot_path, idx + 1,
+                          sd_len(snapshot_path) - idx - 1);
+    };
+    let joined: Str = sd_s("");
+    if sd_ends_with(directory, sd_byte_str(sep)) {
+        joined = sd_cat(directory, basename);
+    } else {
+        joined = sd_cat(sd_cat(directory, sd_byte_str(sep)), basename);
+    };
+    return !sd_eq(joined, snapshot_path);
+}
+
+// ---------- upgrade ----------
+
+// method: 0=Curl 1=Npm 2=Pnpm 3=Bun 4=Yarn 5=Vp 6=Brew
+// 7=Winget
+fn sd_methods() -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 8 { out.push(i); i = i + 1; }
+    return out;
+}
+
+fn sd_method_name(method_: i64) -> Str {
+    if method_ == 0 { return sd_s("curl"); };
+    if method_ == 1 { return sd_s("npm"); };
+    if method_ == 2 { return sd_s("pnpm"); };
+    if method_ == 3 { return sd_s("bun"); };
+    if method_ == 4 { return sd_s("yarn"); };
+    if method_ == 5 { return sd_s("vp"); };
+    if method_ == 6 { return sd_s("brew"); };
+    return sd_s("winget");
+}
+
+struct SdMethodOpt {
+    has: bool,
+    value: i64,
+}
+
+fn sd_method_of_string(s: Str) -> SdMethodOpt {
+    let i: i64 = 0;
+    while i < 8 {
+        if sd_eq(sd_method_name(i), s) {
+            return SdMethodOpt { has: true, value: i };
+        };
+        i = i + 1;
+    }
+    return SdMethodOpt { has: false, value: 0 };
+}
+
+fn sd_install_name(method_: i64) -> Str {
+    if method_ == 0 { return sd_s("The OpenCode installer"); };
+    if method_ == 1 { return sd_s("npm"); };
+    if method_ == 2 { return sd_s("pnpm"); };
+    if method_ == 3 { return sd_s("Bun"); };
+    if method_ == 4 { return sd_s("Yarn"); };
+    if method_ == 5 { return sd_s("Vite+"); };
+    if method_ == 6 { return sd_s("Homebrew"); };
+    return sd_s("WinGet");
+}
+
+struct SdUpgradeError {
+    title: Str,
+    detail: Str,
+    has_command: bool,
+    command: Str,
+    retry: Str,
+}
+
+struct SdReleaseVersion {
+    has: bool,
+    major: Str,
+    core: Str,
+    prerelease: Vec<Str>,
+}
+
+fn sd_is_digits(s: Str) -> bool {
+    if sd_len(s) == 0 { return false; };
+    let i: i64 = 0;
+    while i < sd_len(s) {
+        let c: i64 = sd_byte(s, i);
+        if c < 48 || c > 57 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sd_is_ident(s: Str) -> bool {
+    if sd_len(s) == 0 { return false; };
+    let i: i64 = 0;
+    while i < sd_len(s) {
+        let c: i64 = sd_byte(s, i);
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 122)
+             || (c >= 65 && c <= 90) || c == 45) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sd_no_release() -> SdReleaseVersion {
+    return SdReleaseVersion { has: false, major: sd_s(""),
+                              core: sd_s(""), prerelease: Vec::new() };
+}
+
+fn sd_parse_release_version(input: Str) -> SdReleaseVersion {
+    if sd_len(input) > 256 { return sd_no_release(); };
+    let s: Str = sd_trim(input);
+    if sd_starts_with(s, sd_s("v")) {
+        s = sd_sub(s, 1, sd_len(s) - 1);
+    };
+    let core_part: Str = s;
+    let has_rest: bool = false;
+    let rest: Str = sd_s("");
+    let dash: i64 = sd_index_of(s, 45);
+    if dash >= 0 {
+        core_part = sd_sub(s, 0, dash);
+        rest = sd_sub(s, dash + 1, sd_len(s) - dash - 1);
+        has_rest = true;
+    } else {
+        let plus: i64 = sd_index_of(s, 43);
+        if plus >= 0 {
+            core_part = sd_sub(s, 0, plus);
+            rest = sd_cat(sd_s("+"),
+                          sd_sub(s, plus + 1, sd_len(s) - plus - 1));
+            has_rest = true;
+        };
+    };
+    let has_prerelease: bool = false;
+    let prerelease_part: Str = sd_s("");
+    let has_build: bool = false;
+    let build_part: Str = sd_s("");
+    if has_rest {
+        if sd_starts_with(rest, sd_s("+")) {
+            build_part = sd_sub(rest, 1, sd_len(rest) - 1);
+            has_build = true;
+        } else {
+            let plus: i64 = sd_index_of(rest, 43);
+            if plus >= 0 {
+                prerelease_part = sd_sub(rest, 0, plus);
+                build_part = sd_sub(rest, plus + 1,
+                                    sd_len(rest) - plus - 1);
+                has_prerelease = true;
+                has_build = true;
+            } else {
+                prerelease_part = rest;
+                has_prerelease = true;
+            };
+        };
+    };
+    let parts: Vec<Str> = sd_split_char(core_part, 46);
+    if len(parts) != 3 { return sd_no_release(); };
+    let major: Str = parts[0];
+    let minor: Str = parts[1];
+    let patch: Str = parts[2];
+    if !sd_is_digits(major) || !sd_is_digits(minor)
+        || !sd_is_digits(patch) {
+        return sd_no_release();
+    };
+    let ci: i64 = 0;
+    while ci < 3 {
+        let component: Str = parts[ci];
+        if (sd_len(component) > 1 && sd_byte(component, 0) == 48)
+            || sd_len(component) > 16
+            || (sd_len(component) == 16
+                && sd_str_compare(component,
+                                  sd_s("9007199254740991")) > 0) {
+            return sd_no_release();
+        };
+        ci = ci + 1;
+    }
+    let prerelease: Vec<Str> = Vec::new();
+    if has_prerelease {
+        let ids: Vec<Str> = sd_split_char(prerelease_part, 46);
+        let i: i64 = 0;
+        while i < len(ids) {
+            let id: Str = ids[i];
+            if !sd_is_ident(id)
+                || (sd_len(id) > 1 && sd_byte(id, 0) == 48
+                    && sd_is_digits(id)) {
+                return sd_no_release();
+            };
+            prerelease.push(id);
+            i = i + 1;
+        }
+    };
+    if has_build {
+        let ids: Vec<Str> = sd_split_char(build_part, 46);
+        let i: i64 = 0;
+        while i < len(ids) {
+            if !sd_is_ident(ids[i]) { return sd_no_release(); };
+            i = i + 1;
+        }
+    };
+    return SdReleaseVersion {
+        has: true, major: major,
+        core: sd_cat(sd_cat(sd_cat(sd_cat(major, sd_s(".")), minor),
+                            sd_s(".")), patch),
+        prerelease: prerelease
+    };
+}
+
+fn sd_same_release(a: &SdReleaseVersion, b: &SdReleaseVersion) -> bool {
+    if !sd_eq(a.core, b.core) { return false; };
+    if len(a.prerelease) != len(b.prerelease) { return false; };
+    let i: i64 = 0;
+    while i < len(a.prerelease) {
+        let x: Str = a.prerelease[i];
+        let y: Str = b.prerelease[i];
+        if !sd_eq(x, y) {
+            if !(sd_is_digits(x) && sd_is_digits(y)
+                 && f64_from_bits(sd_float_of_string_opt(x).bits)
+                    == f64_from_bits(sd_float_of_string_opt(y).bits)) {
+                return false;
+            };
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+// policy: 0=Policy_disable 1=Policy_notify 2=Policy_auto
+// action: 0=Action_none 1=Action_notify 2=Action_auto
+fn sd_update_action(current: Str, latest: Str, policy: i64) -> i64 {
+    if policy == 0 { return 0; };
+    let c: SdReleaseVersion = sd_parse_release_version(current);
+    let l: SdReleaseVersion = sd_parse_release_version(latest);
+    if c.has && l.has && !sd_same_release(&c, &l) {
+        if policy == 1 { return 1; };
+        if policy == 2 { return 2; };
+        return 0;
+    };
+    return 0;
+}
+
+fn sd_normalize_version(target: Str) -> Str {
+    let s: Str = sd_trim(target);
+    if sd_starts_with(s, sd_s("v")) {
+        return sd_sub(s, 1, sd_len(s) - 1);
+    };
+    return s;
+}
+
+fn sd_release_url(channel: Str, artifact: Str, has_method: bool,
+                  method_: i64, current: Str, brew_core: bool) -> Str {
+    if brew_core {
+        return sd_s("https://formulae.brew.sh/api/formula/opencode.json");
+    };
+    let distribution: Str = sd_s("npm");
+    if has_method && method_ == 6 { distribution = sd_s("homebrew"); };
+    return sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+        sd_s("https://opencode.ai/update/api/"), channel), sd_s("/")),
+        artifact), sd_s("/")), distribution),
+        sd_cat(sd_s("?current="), current));
+}
+
+fn sd_winget_package() -> Str { return sd_s("Anomaly.OpenCode"); }
+
+fn sd_winget_args() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sd_s("--id"));
+    out.push(sd_winget_package());
+    out.push(sd_s("--exact"));
+    out.push(sd_s("--source"));
+    out.push(sd_s("winget"));
+    out.push(sd_s("--accept-source-agreements"));
+    out.push(sd_s("--disable-interactivity"));
+    return out;
+}
+
+struct SdCommandOpt {
+    has: bool,
+    command: Vec<Str>,
+}
+
+fn sd_strs1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sd_s(a));
+    return out;
+}
+
+fn sd_concat_strs(a: Vec<Str>, b: Vec<Str>) -> Vec<Str> {
+    let i: i64 = 0;
+    while i < len(b) {
+        a.push(b[i]);
+        i = i + 1;
+    }
+    return a;
+}
+
+fn sd_removal_command(npm: Str, npm_prefix_args: Vec<Str>,
+                      has_package: bool, package: Str, method_: i64)
+    -> SdCommandOpt {
+    if method_ == 7 {
+        let command: Vec<Str> = Vec::new();
+        command.push(sd_s("winget"));
+        command.push(sd_s("uninstall"));
+        return SdCommandOpt { has: true,
+            command: sd_concat_strs(command, sd_winget_args()) };
+    };
+    if method_ == 0 || method_ == 6 {
+        return SdCommandOpt { has: false, command: Vec::new() };
+    };
+    if !has_package {
+        return SdCommandOpt { has: false, command: Vec::new() };
+    };
+    let command: Vec<Str> = Vec::new();
+    if method_ == 1 {
+        command.push(npm);
+        command.push(sd_s("uninstall"));
+        command.push(sd_s("--global"));
+        command = sd_concat_strs(command, npm_prefix_args);
+        command.push(package);
+    } else if method_ == 2 {
+        command.push(sd_s("pnpm"));
+        command.push(sd_s("remove"));
+        command.push(sd_s("--global"));
+        command.push(package);
+    } else if method_ == 3 {
+        command.push(sd_s("bun"));
+        command.push(sd_s("remove"));
+        command.push(sd_s("--global"));
+        command.push(package);
+    } else if method_ == 4 {
+        command.push(sd_s("yarn"));
+        command.push(sd_s("global"));
+        command.push(sd_s("remove"));
+        command.push(package);
+    } else if method_ == 5 {
+        command.push(sd_s("vp"));
+        command.push(sd_s("uninstall"));
+        command.push(sd_s("-g"));
+        command.push(package);
+    } else {
+        return SdCommandOpt { has: false, command: Vec::new() };
+    };
+    return SdCommandOpt { has: true, command: command };
+}
+
+struct SdUpgradeCommand {
+    command: Vec<Str>,
+    display_command: Vec<Str>,
+    has_title: bool,
+    title: Str,
+    has_retry: bool,
+    retry: Str,
+}
+
+fn sd_plain_command(command: Vec<Str>) -> SdUpgradeCommand {
+    return SdUpgradeCommand {
+        command: command, display_command: command,
+        has_title: false, title: sd_s(""),
+        has_retry: false, retry: sd_s("")
+    };
+}
+
+fn sd_upgrade_bun(target: Str, cache_dir: Str)
+    -> Vec<SdUpgradeCommand> {
+    let command: Vec<Str> = Vec::new();
+    command.push(sd_s("bun"));
+    command.push(sd_s("install"));
+    command.push(sd_s("--global"));
+    command.push(sd_s("--trust"));
+    command.push(sd_s("--cache-dir"));
+    command.push(cache_dir);
+    command.push(target);
+    let display: Vec<Str> = Vec::new();
+    display.push(sd_s("bun"));
+    display.push(sd_s("install"));
+    display.push(sd_s("--global"));
+    display.push(sd_s("--trust"));
+    display.push(target);
+    let out: Vec<SdUpgradeCommand> = Vec::new();
+    out.push(SdUpgradeCommand {
+        command: command, display_command: display,
+        has_title: false, title: sd_s(""),
+        has_retry: false, retry: sd_s("")
+    });
+    return out;
+}
+
+fn sd_upgrade_curl(version: Str, bash: Str, installer: Str)
+    -> Vec<SdUpgradeCommand> {
+    let out: Vec<SdUpgradeCommand> = Vec::new();
+    let command: Vec<Str> = Vec::new();
+    command.push(sd_s("curl"));
+    command.push(sd_s("-fsSL"));
+    command.push(sd_s("-o"));
+    command.push(installer);
+    command.push(sd_s("https://opencode.ai/v2/install"));
+    let display: Vec<Str> = Vec::new();
+    display.push(sd_s("curl"));
+    display.push(sd_s("-fsSL"));
+    display.push(sd_s("https://opencode.ai/v2/install"));
+    out.push(SdUpgradeCommand {
+        command: command, display_command: display,
+        has_title: true,
+        title: sd_s("Could not download the OpenCode installer"),
+        has_retry: true,
+        retry: sd_s("Check your network, then run opencode upgrade again.")
+    });
+    let command2: Vec<Str> = Vec::new();
+    command2.push(bash);
+    command2.push(installer);
+    command2.push(sd_s("--version"));
+    command2.push(version);
+    command2.push(sd_s("--no-modify-path"));
+    let display2: Vec<Str> = Vec::new();
+    display2.push(sd_s("opencode"));
+    display2.push(sd_s("upgrade"));
+    display2.push(version);
+    display2.push(sd_s("--method"));
+    display2.push(sd_s("curl"));
+    out.push(SdUpgradeCommand {
+        command: command2, display_command: display2,
+        has_title: true,
+        title: sd_s("The OpenCode installer failed"),
+        has_retry: false, retry: sd_s("")
+    });
+    return out;
+}
+
+fn sd_upgrade_brew_winget(method_: i64, version: Str, package: Str)
+    -> Vec<SdUpgradeCommand> {
+    let out: Vec<SdUpgradeCommand> = Vec::new();
+    if method_ == 6 {
+        let command: Vec<Str> = Vec::new();
+        command.push(sd_s("brew"));
+        command.push(sd_s("upgrade"));
+        command.push(package);
+        out.push(sd_plain_command(command));
+        return out;
+    };
+    let command: Vec<Str> = Vec::new();
+    command.push(sd_s("winget"));
+    command.push(sd_s("upgrade"));
+    command = sd_concat_strs(command, sd_winget_args());
+    command.push(sd_s("--version"));
+    command.push(version);
+    command.push(sd_s("--silent"));
+    command.push(sd_s("--accept-package-agreements"));
+    out.push(sd_plain_command(command));
+    return out;
+}
+
+fn sd_upgrade_npm(package: Str, target: Str, has_installed: bool,
+                  installed_package: Str, artifact: Str, npm: Str,
+                  npm_prefix_args: Vec<Str>)
+    -> Vec<SdUpgradeCommand> {
+    let installed_cli_node: bool = has_installed
+        && sd_ends_with(installed_package, sd_s("/cli-node"));
+    let force: bool = (sd_eq_lit(artifact, "cli")
+                        && !installed_cli_node)
+        || (has_installed && !sd_eq(installed_package, package));
+    let command: Vec<Str> = Vec::new();
+    command.push(npm);
+    command.push(sd_s("install"));
+    command.push(sd_s("--global"));
+    command = sd_concat_strs(command, npm_prefix_args);
+    command.push(sd_cat(sd_s("--allow-scripts="), package));
+    if force { command.push(sd_s("--force")); };
+    command.push(target);
+    let out: Vec<SdUpgradeCommand> = Vec::new();
+    out.push(sd_plain_command(command));
+    return out;
+}
+
+fn sd_upgrade_rest(method_: i64, package: Str, target: Str,
+                   has_installed: bool, installed_package: Str)
+    -> Vec<SdUpgradeCommand> {
+    let command: Vec<Str> = Vec::new();
+    if method_ == 2 {
+        command.push(sd_s("pnpm"));
+        command.push(sd_s("add"));
+        command.push(sd_s("--global"));
+        command.push(sd_cat(sd_s("--allow-build="), package));
+        command.push(target);
+    } else if method_ == 4 {
+        command.push(sd_s("yarn"));
+        command.push(sd_s("global"));
+        command.push(sd_s("add"));
+        command.push(target);
+    } else if has_installed && !sd_eq(installed_package, package) {
+        command.push(sd_s("vp"));
+        command.push(sd_s("install"));
+        command.push(sd_s("-g"));
+        command.push(sd_s("--force"));
+        command.push(target);
+    } else {
+        command.push(sd_s("vp"));
+        command.push(sd_s("update"));
+        command.push(sd_s("-g"));
+        command.push(target);
+    };
+    let out: Vec<SdUpgradeCommand> = Vec::new();
+    out.push(sd_plain_command(command));
+    return out;
+}
+
+fn sd_upgrade_commands(method_: i64, version: Str, package: Str,
+                       has_installed: bool, installed_package: Str,
+                       artifact: Str, npm: Str,
+                       npm_prefix_args: Vec<Str>, bash: Str,
+                       installer: Str, cache_dir: Str)
+    -> Vec<SdUpgradeCommand> {
+    let target: Str = sd_cat(sd_cat(package, sd_s("@")), version);
+    if method_ == 3 {
+        return sd_upgrade_bun(target, cache_dir);
+    };
+    if method_ == 0 {
+        return sd_upgrade_curl(version, bash, installer);
+    };
+    if method_ == 6 || method_ == 7 {
+        return sd_upgrade_brew_winget(method_, version, package);
+    };
+    if method_ == 1 {
+        return sd_upgrade_npm(package, target, has_installed,
+                              installed_package, artifact, npm,
+                              npm_prefix_args);
+    };
+    return sd_upgrade_rest(method_, package, target, has_installed,
+                           installed_package);
+}
+
+fn sd_upgrade_migration_error(method_: i64, package: Str,
+                              version: Str, has_installed: bool,
+                              installed_package: Str) -> SdStrOpt {
+    if (method_ == 2 || method_ == 4) && has_installed
+        && !sd_eq(installed_package, package) {
+        return SdStrOpt {
+            has: true,
+            value: sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+                sd_s("Reinstall "), package), sd_s("@")), version),
+                sd_s(" with ")), sd_method_name(method_)),
+                sd_s(" to migrate from ")),
+                sd_cat(installed_package, sd_s(".")))
+        };
+    };
+    return SdStrOpt { has: false, value: sd_s("") };
+}
+
+fn sd_managed_error(owner_name: Str, owner_command: Str, target: Str)
+    -> SdUpgradeError {
+    return SdUpgradeError {
+        title: sd_cat(sd_s("OpenCode is managed by "), owner_name),
+        detail: sd_cat(sd_cat(
+            sd_s("This copy was installed with "), owner_name),
+            sd_s(", which keeps its own record of the installed version, so OpenCode won't update it directly.")),
+        has_command: true,
+        command: sd_cat(owner_command, target),
+        retry: sd_s("Run the command above, then restart OpenCode.")
+    };
+}
+
+fn sd_managed_message(error: SdUpgradeError) -> Str {
+    let command: Str = sd_s("");
+    if error.has_command { command = error.command; };
+    return sd_cat(sd_cat(sd_cat(error.title, sd_s(". Update it with ")),
+                         command), sd_s(""));
+}
+
+fn sd_could_not_detect_method_error() -> Str {
+    return sd_s("Could not detect the installation method. Pass --method to choose how to upgrade OpenCode.");
+}
+
+fn sd_could_not_detect_method_check_message() -> Str {
+    return sd_s("Could not detect the installation method. Update with your package manager or download the latest release.");
+}
+
+fn sd_strip_vt(s: Str) -> Str {
+    let out: Str = sd_s("");
+    let n: i64 = sd_len(s);
+    let i: i64 = 0;
+    while i < n {
+        if sd_byte(s, i) == 27 && i + 1 < n
+            && sd_byte(s, i + 1) == 91 {
+            let j: i64 = i + 2;
+            while j < n && !(sd_byte(s, j) >= 64
+                             && sd_byte(s, j) <= 126) {
+                j = j + 1;
+            }
+            if j + 1 < n { i = j + 1; } else { i = n; };
+        } else if sd_byte(s, i) == 27 && i + 1 < n
+            && sd_byte(s, i + 1) == 93 {
+            let j: i64 = i + 2;
+            while j < n && sd_byte(s, j) != 7 { j = j + 1; }
+            if j + 1 < n { i = j + 1; } else { i = n; };
+        } else {
+            out = sd_cat(out, sd_sub(s, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn sd_concise_detail(input: Str) -> SdStrOpt {
+    let cleaned: Str = sd_replace_all(sd_s("\r"), sd_s("\n"),
+        sd_trim(sd_strip_vt(input)));
+    let raw_lines: Vec<Str> = sd_split_lines(cleaned);
+    let lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw_lines) {
+        let line: Str = sd_trim_end(raw_lines[i]);
+        if sd_len(sd_trim(line)) > 0 { lines.push(line); };
+        i = i + 1;
+    }
+    let drop: i64 = len(lines) - 12;
+    if drop < 0 { drop = 0; };
+    let tail: Vec<Str> = Vec::new();
+    let j: i64 = drop;
+    while j < len(lines) {
+        tail.push(lines[j]);
+        j = j + 1;
+    }
+    let tail_text: Str = sd_join(&tail, sd_s("\n"));
+    let clipped: bool = sd_len(tail_text) > 2000;
+    let detail: Str = tail_text;
+    if clipped {
+        detail = sd_cat(sd_s("…"),
+            sd_sub(tail_text, sd_len(tail_text) - 1999, 1999));
+    };
+    if sd_len(detail) == 0 {
+        return SdStrOpt { has: false, value: sd_s("") };
+    };
+    if len(lines) <= 12 && !clipped {
+        return SdStrOpt { has: true, value: detail };
+    };
+    return SdStrOpt {
+        has: true,
+        value: sd_cat(detail,
+            sd_s("\n\nOutput shortened to the last 12 lines."))
+    };
+}
+
+fn sd_result_detail(code: i64, stdout: Str, stderr: Str) -> Str {
+    let from_stderr: SdStrOpt = sd_concise_detail(stderr);
+    if from_stderr.has { return from_stderr.value; };
+    let from_stdout: SdStrOpt = sd_concise_detail(stdout);
+    if from_stdout.has { return from_stdout.value; };
+    return sd_cat(sd_cat(
+        sd_s("The command exited with code "), sd_int_str(code)),
+        sd_s(" without any error output."));
+}
+
+fn sd_wrap_text(value: Str, width: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let sources: Vec<Str> = sd_split_lines(value);
+    let si: i64 = 0;
+    while si < len(sources) {
+        let source: Str = sources[si];
+        if sd_utf8_len(source) <= width {
+            out.push(source);
+        } else {
+            let words: Vec<Str> = Vec::new();
+            let by_space: Vec<Str> = sd_split_char(source, 32);
+            let i: i64 = 0;
+            while i < len(by_space) {
+                let by_tab: Vec<Str> = sd_split_char(by_space[i], 9);
+                let j: i64 = 0;
+                while j < len(by_tab) {
+                    if sd_len(by_tab[j]) > 0 {
+                        words.push(by_tab[j]);
+                    };
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+            let current: Str = sd_s("");
+            let k: i64 = 0;
+            while k < len(words) {
+                let word: Str = words[k];
+                if sd_len(current) == 0 {
+                    current = word;
+                } else if sd_utf8_len(current) + sd_utf8_len(word) + 1
+                    > width {
+                    out.push(current);
+                    current = word;
+                } else {
+                    current = sd_cat(sd_cat(current, sd_s(" ")), word);
+                };
+                k = k + 1;
+            }
+            if sd_len(current) > 0 { out.push(current); };
+        };
+        si = si + 1;
+    }
+    return out;
+}
+
+fn sd_clean_line(value: Str) -> Str {
+    let clean: Str = sd_trim(sd_replace_all(sd_s("\r"), sd_s(""),
+                                            sd_strip_vt(value)));
+    let words: Vec<Str> = Vec::new();
+    let by_space: Vec<Str> = sd_split_char(clean, 32);
+    let i: i64 = 0;
+    while i < len(by_space) {
+        let by_tab: Vec<Str> = sd_split_char(by_space[i], 9);
+        let j: i64 = 0;
+        while j < len(by_tab) {
+            let by_line: Vec<Str> = sd_split_char(by_tab[j], 10);
+            let k: i64 = 0;
+            while k < len(by_line) {
+                if sd_len(by_line[k]) > 0 {
+                    words.push(by_line[k]);
+                };
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return sd_join(&words, sd_s(" "));
+}
+
+fn sd_format_upgrade_error(width: i64, error: SdUpgradeError) -> Str {
+    let detail_width: i64 = width - 7;
+    if detail_width < 24 { detail_width = 24; };
+    let detail_lines: Vec<Str> = sd_wrap_text(
+        sd_trim(sd_replace_all(sd_s("\r"), sd_s(""),
+                               sd_strip_vt(error.detail))),
+        detail_width);
+    let detail: Str = sd_join(&detail_lines, sd_s("\n"));
+    let lines: Vec<Str> = Vec::new();
+    lines.push(sd_clean_line(error.title));
+    lines.push(sd_s(""));
+    lines.push(detail);
+    if error.has_command {
+        lines.push(sd_s(""));
+        let field_lines: Vec<Str> = sd_error_field(width,
+            sd_s("Command"), sd_clean_line(error.command));
+        let i: i64 = 0;
+        while i < len(field_lines) {
+            lines.push(field_lines[i]);
+            i = i + 1;
+        }
+    };
+    let retry_lines: Vec<Str> = sd_error_field(width, sd_s("Retry"),
+                                               sd_clean_line(error.retry));
+    let j: i64 = 0;
+    while j < len(retry_lines) {
+        lines.push(retry_lines[j]);
+        j = j + 1;
+    }
+    return sd_join(&lines, sd_s("\n"));
+}
+
+fn sd_error_field(width: i64, label: Str, value: Str) -> Vec<Str> {
+    let prefix: Str = sd_pad_end(label, 9);
+    let field_width: i64 = width - sd_len(prefix) - 10;
+    if field_width > 61 { field_width = 61; };
+    if field_width < 24 { field_width = 24; };
+    let wrapped: Vec<Str> = sd_wrap_text(value, field_width);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(wrapped) {
+        let head: Str = prefix;
+        if i > 0 { head = sd_repeat(32, sd_len(prefix)); };
+        out.push(sd_cat(head, wrapped[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// kind: 0=Upgrade_error 1=Upgrade_skipped 2=Upgrade_run
+struct SdUpgradePlan {
+    kind: i64,
+    lines: Vec<Str>,
+    method_: i64,
+    version: Str,
+}
+
+fn sd_plan_upgrade(current: Str, has_requested: bool,
+                   requested_method: i64, has_detected: bool,
+                   detected_method: i64, has_managed: bool,
+                   managed: SdUpgradeError, has_target: bool,
+                   target: Str, latest: Str) -> SdUpgradePlan {
+    let has_method: bool = has_requested || has_detected;
+    let method_: i64 = if has_requested {
+        requested_method
+    } else {
+        detected_method
+    };
+    if !has_method {
+        let lines: Vec<Str> = Vec::new();
+        if has_managed {
+            lines.push(sd_format_upgrade_error(80, managed));
+        } else {
+            lines.push(sd_could_not_detect_method_error());
+        };
+        return SdUpgradePlan { kind: 0, lines: lines, method_: 0,
+                               version: sd_s("") };
+    };
+    let chosen_target: Str = if has_target { target } else { latest };
+    let version: Str = sd_normalize_version(chosen_target);
+    let using_line: Str = sd_cat(sd_s("Using method: "),
+                             sd_method_name(method_));
+    let lines: Vec<Str> = Vec::new();
+    lines.push(sd_s("Upgrade"));
+    lines.push(using_line);
+    if sd_eq(version, current) {
+        lines.push(sd_cat(sd_cat(sd_s("OpenCode upgrade skipped: "),
+                                 version),
+                          sd_s(" is already installed")));
+        lines.push(sd_s("Done"));
+        return SdUpgradePlan { kind: 1, lines: lines,
+                               method_: method_, version: version };
+    };
+    lines.push(sd_cat(sd_cat(sd_cat(sd_s("From "), current),
+                             sd_s(" → ")), version));
+    lines.push(sd_s("Upgrading..."));
+    return SdUpgradePlan { kind: 2, lines: lines, method_: method_,
+                           version: version };
+}
+
+fn sd_upgrade_complete_lines() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sd_s("Upgrade complete"));
+    out.push(sd_s("Done"));
+    return out;
+}
+
+fn sd_upgrade_failed_lines() -> Vec<Str> {
+    return sd_strs1("Upgrade failed");
+}
+
+// ---------- uninstall ----------
+
+fn sd_is_service_registration(name: Str) -> bool {
+    if !sd_starts_with(name, sd_s("service")) { return false; };
+    if !sd_ends_with(name, sd_s(".json")) { return false; };
+    let middle: Str = sd_sub(name, 7, sd_len(name) - 7 - 5);
+    return sd_len(middle) == 0 || sd_starts_with(middle, sd_s("-"));
+}
+
+fn sd_clean_shell_config(content: Str) -> Str {
+    let lines: Vec<Str> = sd_split_lines(content);
+    let kept: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        let next: Str = sd_s("");
+        if i + 1 < len(lines) { next = lines[i + 1]; };
+        if !sd_shell_entry(line)
+            && !(sd_eq_lit(sd_trim(line), "# opencode")
+                 && sd_shell_entry(next)) {
+            kept.push(line);
+        };
+        i = i + 1;
+    }
+    return sd_join(&kept, sd_s("\n"));
+}
+
+fn sd_shell_entry(line: Str) -> bool {
+    let t: Str = sd_trim(line);
+    return (sd_starts_with(t, sd_s("export PATH="))
+            || sd_starts_with(t, sd_s("fish_add_path ")))
+        && sd_contains_sub(line, sd_s(".opencode/bin"));
+}
+
+fn sd_shell_config_candidates(home: Str, xdg_config: Str,
+                              zdotdir: Str, shell: Str) -> Vec<Str> {
+    let candidates: Vec<Str> = Vec::new();
+    if sd_eq_lit(shell, "fish") {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(sd_s(".config"));
+        parts.push(sd_s("fish"));
+        parts.push(sd_s("config.fish"));
+        candidates.push(gp_join_all(home, parts));
+        let parts2: Vec<Str> = Vec::new();
+        parts2.push(sd_s("fish"));
+        parts2.push(sd_s("config.fish"));
+        candidates.push(gp_join_all(xdg_config, parts2));
+    } else if sd_eq_lit(shell, "zsh") {
+        candidates.push(gp_join(zdotdir, sd_s(".zshrc")));
+        candidates.push(gp_join(zdotdir, sd_s(".zshenv")));
+        let parts: Vec<Str> = Vec::new();
+        parts.push(sd_s("zsh"));
+        parts.push(sd_s(".zshrc"));
+        candidates.push(gp_join_all(xdg_config, parts));
+        let parts2: Vec<Str> = Vec::new();
+        parts2.push(sd_s("zsh"));
+        parts2.push(sd_s(".zshenv"));
+        candidates.push(gp_join_all(xdg_config, parts2));
+    } else if sd_eq_lit(shell, "ash") || sd_eq_lit(shell, "sh") {
+        candidates.push(gp_join(home, sd_s(".ashrc")));
+        candidates.push(gp_join(home, sd_s(".profile")));
+    } else {
+        candidates.push(gp_join(home, sd_s(".bashrc")));
+        candidates.push(gp_join(home, sd_s(".bash_profile")));
+        candidates.push(gp_join(home, sd_s(".profile")));
+        let parts: Vec<Str> = Vec::new();
+        parts.push(sd_s("bash"));
+        parts.push(sd_s(".bashrc"));
+        candidates.push(gp_join_all(xdg_config, parts));
+        let parts2: Vec<Str> = Vec::new();
+        parts2.push(sd_s("bash"));
+        parts2.push(sd_s(".bash_profile"));
+        candidates.push(gp_join_all(xdg_config, parts2));
+    };
+    // sort_uniq then first-seen order (net: dedup in place)
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(candidates) {
+        let seen: bool = false;
+        let j: i64 = 0;
+        while j < len(out) {
+            if sd_eq(out[j], candidates[i]) { seen = true; };
+            j = j + 1;
+        }
+        if !seen { out.push(candidates[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct SdUninstallInput {
+    has_method: bool,
+    method_: i64,
+    cache: Str,
+    cache_exists: bool,
+    state: Str,
+    services: Vec<Str>,
+    shell_files: Vec<Str>,
+    has_removal: bool,
+    removal: Vec<Str>,
+    exec_path: Str,
+}
+
+fn sd_uninstall_plan_lines(input: SdUninstallInput) -> Vec<Str> {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(sd_s("Uninstall OpenCode"));
+    let method_name: Str = sd_s("unknown");
+    if input.has_method {
+        method_name = sd_method_name(input.method_);
+    };
+    lines.push(sd_cat(sd_s("Installation method: "), method_name));
+    lines.push(sd_s("The following global files will be removed (shared by OpenCode versions and channels):"));
+    if input.cache_exists {
+        lines.push(sd_cat(sd_s("  Cache: "), input.cache));
+    };
+    let i: i64 = 0;
+    while i < len(input.services) {
+        lines.push(sd_cat(
+            sd_s("  Stop background service and persistent terminals: "),
+            gp_join(input.state, input.services[i])));
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(input.shell_files) {
+        lines.push(sd_cat(sd_s("  Shell PATH: "),
+                          input.shell_files[j]));
+        j = j + 1;
+    }
+    if input.has_removal {
+        lines.push(sd_cat(sd_s("  Package: "),
+                          sd_join(&input.removal, sd_s(" "))));
+    };
+    if input.has_method && input.method_ == 0 {
+        lines.push(sd_cat(sd_s("  Binary (manual removal): "),
+                          input.exec_path));
+    };
+    if !input.has_method {
+        lines.push(sd_s("Could not detect the installation method. Remove the installation manually after cleanup."));
+    };
+    return lines;
+}
+
+fn sd_uninstall_dry_run_lines() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sd_s("Dry run - no changes made"));
+    out.push(sd_s("Done"));
+    return out;
+}
+
+fn sd_uninstall_cancelled_lines() -> Vec<Str> {
+    return sd_strs1("Cancelled");
+}
+
+fn sd_uninstall_confirm_message() -> Str {
+    return sd_s("Are you sure you want to uninstall?");
+}
+
+fn sd_uninstall_noninteractive_error() -> Str {
+    return sd_s("Use --force to uninstall without an interactive terminal, or --dry-run to preview.");
+}
+
+fn sd_uninstall_binary_removal_lines(exec_path: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sd_s("To finish removing the binary, run:"));
+    out.push(sd_cat(sd_cat(sd_s("  rm '"),
+        sd_replace_all(sd_s("'"), sd_s("'\\''"), exec_path)),
+        sd_s("'")));
+    return out;
+}

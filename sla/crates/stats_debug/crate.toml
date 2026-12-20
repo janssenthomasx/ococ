@@ -1,0 +1,2 @@
+name = "stats_debug"
+entry = "src/stats_debug.sla"

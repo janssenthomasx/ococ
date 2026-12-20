@@ -1,0 +1,1461 @@
+// Differential harness for stats_debug: mirrors
+// oracle_stats_debug.ml case for case. The oracle runs
+// under TZ=Asia/Shanghai then TZ=America/New_York; here
+// both timezones are injected as SdTz data (Shanghai:
+// fixed +08:00; New York: EST/EDT transitions 2023-2027).
+@import "../src/stats_debug.sla";
+
+fn h_string_helpers() {
+    let i: i64 = 0;
+    // ---- string helpers ----
+    let trim_cases: Vec<Str> = Vec::new();
+    trim_cases.push(h_s("  hello  "));
+    trim_cases.push(h_s("\t\n\r x \r\n"));
+    trim_cases.push(h_s(""));
+    trim_cases.push(h_s("   "));
+    trim_cases.push(sd_cat(sd_cat(sd_byte_str(12), h_s("x")),
+                           sd_byte_str(12)));
+    trim_cases.push(h_s("a b"));
+    i = 0;
+    while i < len(trim_cases) {
+        h_line("trim", sd_trim(trim_cases[i]));
+        i = i + 1;
+    }
+    let trim_end_cases: Vec<Str> = Vec::new();
+    trim_end_cases.push(h_s("hello  \t\r"));
+    trim_end_cases.push(h_s("hello\n"));
+    trim_end_cases.push(h_s(""));
+    trim_end_cases.push(h_s("  "));
+    trim_end_cases.push(h_s("x \n "));
+    i = 0;
+    while i < len(trim_end_cases) {
+        h_line("trim_end", sd_trim_end(trim_end_cases[i]));
+        i = i + 1;
+    }
+    h_raw("starts", h_bool(sd_starts_with(h_s("hello"), h_s("he"))));
+    h_raw("starts", h_bool(sd_starts_with(h_s("hello"), h_s(""))));
+    h_raw("starts", h_bool(sd_starts_with(h_s("he"), h_s("hello"))));
+    h_raw("starts", h_bool(sd_starts_with(h_s(""), h_s(""))));
+    h_raw("ends", h_bool(sd_ends_with(h_s("hello"), h_s("lo"))));
+    h_raw("ends", h_bool(sd_ends_with(h_s("hello"), h_s(""))));
+    h_raw("ends", h_bool(sd_ends_with(h_s("lo"), h_s("hello"))));
+    h_raw("contains", h_bool(sd_contains_sub(h_s("hello"), h_s("ell"))));
+    h_raw("contains", h_bool(sd_contains_sub(h_s("hello"), h_s(""))));
+    h_raw("contains", h_bool(sd_contains_sub(h_s("hello"), h_s("z"))));
+    h_raw("contains", h_bool(sd_contains_sub(h_s(""), h_s("a"))));
+    h_raw("contains_ci",
+          h_bool(sd_contains_ci(h_s("HeLLo"), h_s("ell"))));
+    h_raw("contains_ci", h_bool(sd_contains_ci(h_s("abc"), h_s("D"))));
+    h_raw("contains_ci",
+          h_bool(sd_contains_ci(h_s("API_KEY"), h_s("api_key"))));
+    let utf8_cases: Vec<Str> = Vec::new();
+    utf8_cases.push(h_s(""));
+    utf8_cases.push(h_s("abc"));
+    utf8_cases.push(h_s("héllo"));
+    utf8_cases.push(h_s("→→"));
+    utf8_cases.push(sd_cat(sd_byte_str(255), sd_byte_str(254)));
+    utf8_cases.push(sd_cat(h_s("a"), sd_byte_str(195)));
+    i = 0;
+    while i < len(utf8_cases) {
+        h_raw("utf8_len", sd_int_str(sd_utf8_len(utf8_cases[i])));
+        i = i + 1;
+    }
+    h_line("utf8_slice", sd_utf8_slice(h_s("héllo"), 2));
+    h_line("utf8_slice", sd_utf8_slice(h_s("héllo"), 0));
+    h_line("utf8_slice", sd_utf8_slice(h_s("héllo"), 99));
+    h_line("utf8_slice", sd_utf8_slice(h_s("abc"), -1));
+    h_line("utf8_slice", sd_utf8_slice(h_s("→→→"), 2));
+    h_line("pad_end", sd_pad_end(h_s("ab"), 5));
+    h_line("pad_end", sd_pad_end(h_s("abcde"), 3));
+    h_line("pad_end", sd_pad_end(h_s("hé"), 4));
+    h_line("pad_end", sd_pad_end(h_s(""), 0));
+    h_line("pad_start", sd_pad_start(h_s("ab"), 5));
+    h_line("pad_start", sd_pad_start(h_s("abcde"), 3));
+    h_line("pad_start", sd_pad_start(h_s("hé"), 4));
+    h_raw("split_lines", h_strs(sd_split_lines(h_s("a\nb\n"))));
+    h_raw("split_lines", h_strs(sd_split_lines(h_s(""))));
+    h_raw("split_lines", h_strs(sd_split_lines(h_s("\n"))));
+    h_raw("split_lines", h_strs(sd_split_lines(h_s("abc"))));
+    h_line("replace_all",
+           sd_replace_all(h_s("a"), h_s("bb"), h_s("banana")));
+    h_line("replace_all",
+           sd_replace_all(h_s(""), h_s("x"), h_s("abc")));
+    h_line("replace_all",
+           sd_replace_all(h_s("aa"), h_s("b"), h_s("aaaa")));
+    h_line("replace_all",
+           sd_replace_all(h_s("'"), h_s("'\\''"), h_s("it's")));
+}
+
+fn h_options() {
+    let i: i64 = 0;
+    // ---- options ----
+    let opt_index: i64 = 0;
+    while opt_index < 10 {
+        let o: SdStatsOptions = sd_default_stats_options();
+        if opt_index == 1 { o.has_days = true; o.days = -1; }
+        else if opt_index == 2 { o.has_year = true; o.year = 1969; }
+        else if opt_index == 3 { o.has_year = true; o.year = 10000; }
+        else if opt_index == 4 { o.limit = 0; }
+        else if opt_index == 5 {
+            o.has_days = true; o.days = 3; o.all = true;
+        }
+        else if opt_index == 6 {
+            o.has_year = true; o.year = 2025;
+            o.has_days = true; o.days = 3;
+        }
+        else if opt_index == 7 {
+            o.has_project = true; o.project = h_s("");
+        }
+        else if opt_index == 8 {
+            o.has_project = true; o.project = h_s(".");
+        }
+        else if opt_index == 9 {
+            o.has_days = true; o.days = -5;
+            o.has_year = true; o.year = 100; o.limit = 0;
+        };
+        let result: SdValidateResult = sd_validate_stats_options(o);
+        if result.ok {
+            let days_s: Str = h_s("-");
+            if result.options.has_days {
+                days_s = sd_int_str(result.options.days);
+            };
+            h_raw("validate", sd_cat(sd_cat(sd_cat(h_s("ok|"),
+                h_opt(result.options.has_project,
+                      result.options.project)), h_s("|")), days_s));
+        } else {
+            h_line("validate", sd_cat(h_s("error:"), result.error));
+        };
+        opt_index = opt_index + 1;
+    }
+    let mode_index: i64 = 0;
+    while mode_index < 7 {
+        let o: SdStatsOptions = sd_default_stats_options();
+        if mode_index == 1 { o.json = true; }
+        else if mode_index == 2 { o.tools = true; }
+        else if mode_index == 3 { o.full = true; }
+        else if mode_index == 4 { o.models = true; }
+        else if mode_index == 5 { o.cost = true; }
+        else if mode_index == 6 { o.models = true; o.tools = true; };
+        h_line("tool_mode",
+               sd_tool_mode_name(sd_requested_tool_mode(o)));
+        mode_index = mode_index + 1;
+    }
+    h_line("scope", sd_stats_scope(false, h_s("")));
+    h_line("scope", sd_stats_scope(true, h_s(".")));
+    h_line("scope", sd_stats_scope(true, h_s("/x")));
+    h_line("scope", sd_stats_scope(true, h_s("")));
+    let civil_y: Vec<i64> = Vec::new();
+    let civil_m: Vec<i64> = Vec::new();
+    let civil_d: Vec<i64> = Vec::new();
+    civil_y.push(1970); civil_m.push(1); civil_d.push(1);
+    civil_y.push(1969); civil_m.push(12); civil_d.push(31);
+    civil_y.push(2000); civil_m.push(2); civil_d.push(29);
+    civil_y.push(1900); civil_m.push(3); civil_d.push(1);
+    civil_y.push(2025); civil_m.push(6); civil_d.push(15);
+    civil_y.push(1); civil_m.push(1); civil_d.push(1);
+    civil_y.push(9999); civil_m.push(12); civil_d.push(31);
+    civil_y.push(2024); civil_m.push(2); civil_d.push(29);
+    i = 0;
+    while i < len(civil_y) {
+        let ord: i64 = sd_days_from_civil(civil_y[i], civil_m[i],
+                                          civil_d[i]);
+        let back: SdCivil = sd_civil_from_days(ord);
+        h_raw("civil", sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+            sd_int_str(ord), h_s("|")), sd_int_str(back.year)),
+            h_s("-")), sd_int_str(back.month)), h_s("-")),
+            sd_int_str(back.day)));
+        i = i + 1;
+    }
+    let ordinals: Vec<i64> = Vec::new();
+    ordinals.push(0);
+    ordinals.push(-1);
+    ordinals.push(-719468);
+    ordinals.push(20000);
+    ordinals.push(-100000);
+    i = 0;
+    while i < len(ordinals) {
+        let civil: SdCivil = sd_civil_from_days(ordinals[i]);
+        h_raw("civil_from", sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+            sd_int_str(ordinals[i]), h_s("|")), sd_int_str(civil.year)),
+            h_s("-")), sd_int_str(civil.month)), h_s("-")),
+            sd_int_str(civil.day)));
+        i = i + 1;
+    }
+}
+
+fn h_palette_format() {
+    let i: i64 = 0;
+    // ---- palette / formatting ----
+    let palette_cases: Vec<Str> = Vec::new();
+    let palette_has: Vec<bool> = Vec::new();
+    palette_has.push(false); palette_cases.push(h_s(""));
+    palette_has.push(true); palette_cases.push(h_s("15;0"));
+    palette_has.push(true); palette_cases.push(h_s("0;15"));
+    palette_has.push(true); palette_cases.push(h_s("7"));
+    palette_has.push(true); palette_cases.push(h_s("6.9"));
+    palette_has.push(true); palette_cases.push(h_s("x"));
+    palette_has.push(true); palette_cases.push(h_s(""));
+    palette_has.push(true); palette_cases.push(h_s("1;2;"));
+    palette_has.push(true); palette_cases.push(h_s(" 15 ; 8 "));
+    palette_has.push(true); palette_cases.push(h_s("nan"));
+    palette_has.push(true); palette_cases.push(h_s("inf"));
+    palette_has.push(true); palette_cases.push(h_s("-3"));
+    palette_has.push(true); palette_cases.push(h_s("0x10"));
+    i = 0;
+    while i < len(palette_cases) {
+        let p: SdPalette = sd_terminal_palette(palette_has[i],
+                                               palette_cases[i]);
+        h_raw("palette", sd_cat(sd_cat(p.primary, h_s("|")),
+                                h_strs(p.activity)));
+        i = i + 1;
+    }
+    h_line("style_on", sd_style(true, h_s("1;36"), h_s("hi")));
+    h_line("style_off", sd_style(false, h_s("1;36"), h_s("hi")));
+    let td_cases: Vec<u64> = Vec::new();
+    td_cases.push(f64_to_bits(1.0)); td_cases.push(f64_to_bits(1.25)); td_cases.push(f64_to_bits(1.05));
+    td_cases.push(f64_to_bits(0.04)); td_cases.push(f64_to_bits(0.05)); td_cases.push(f64_to_bits(2.675));
+    td_cases.push(f64_to_bits(123.45)); td_cases.push(f64_to_bits(-1.25)); td_cases.push(f64_to_bits(0.0));
+    td_cases.push(f64_to_bits(-0.04));
+    i = 0;
+    while i < len(td_cases) {
+        h_line("trim_decimal", sd_trim_decimal(f64_from_bits(td_cases[i])));
+        i = i + 1;
+    }
+    h_format_cases();
+}
+
+fn h_format_cases() {
+    let i: i64 = 0;
+    let fn_cases: Vec<u64> = Vec::new();
+    fn_cases.push(f64_to_bits(0.0)); fn_cases.push(f64_to_bits(1.0)); fn_cases.push(f64_to_bits(12.0));
+    fn_cases.push(f64_to_bits(999.0)); fn_cases.push(f64_to_bits(999.5)); fn_cases.push(f64_to_bits(1000.0));
+    fn_cases.push(f64_to_bits(1234.0)); fn_cases.push(f64_to_bits(999499.0));
+    fn_cases.push(f64_to_bits(999500.0)); fn_cases.push(f64_to_bits(1000000.0));
+    fn_cases.push(f64_to_bits(1234567.0)); fn_cases.push(f64_to_bits(999999999.0));
+    fn_cases.push(f64_to_bits(1000000000.0)); fn_cases.push(f64_to_bits(2500000000.0));
+    fn_cases.push(f64_to_bits(-5.0)); fn_cases.push(f64_to_bits(-1234.0)); fn_cases.push(f64_to_bits(0.4));
+    fn_cases.push(f64_to_bits(0.5)); fn_cases.push(f64_to_bits(1000000000000000.0));
+    fn_cases.push(9221120237041090560);
+    fn_cases.push(9218868437227405312);
+    i = 0;
+    while i < len(fn_cases) {
+        h_line("format_number", sd_format_number(f64_from_bits(fn_cases[i])));
+        i = i + 1;
+    }
+    let fp_cases: Vec<u64> = Vec::new();
+    fp_cases.push(f64_to_bits(0.0)); fp_cases.push(f64_to_bits(0.125)); fp_cases.push(f64_to_bits(9.99));
+    fp_cases.push(f64_to_bits(10.0)); fp_cases.push(f64_to_bits(99.95)); fp_cases.push(f64_to_bits(100.0));
+    fp_cases.push(f64_to_bits(33.333)); fp_cases.push(f64_to_bits(0.004)); fp_cases.push(f64_to_bits(0.005));
+    i = 0;
+    while i < len(fp_cases) {
+        h_line("format_percent", sd_format_percent(f64_from_bits(fp_cases[i])));
+        i = i + 1;
+    }
+    let fd_cases: Vec<u64> = Vec::new();
+    fd_cases.push(f64_to_bits(0.0)); fd_cases.push(f64_to_bits(0.4)); fd_cases.push(f64_to_bits(0.5));
+    fd_cases.push(f64_to_bits(42.4)); fd_cases.push(f64_to_bits(999.4)); fd_cases.push(f64_to_bits(999.5));
+    fd_cases.push(f64_to_bits(1000.0)); fd_cases.push(f64_to_bits(1234.5)); fd_cases.push(f64_to_bits(59999.0));
+    fd_cases.push(f64_to_bits(60000.0)); fd_cases.push(f64_to_bits(-5.0));
+    i = 0;
+    while i < len(fd_cases) {
+        h_line("format_duration", sd_format_duration(f64_from_bits(fd_cases[i])));
+        i = i + 1;
+    }
+    h_line("truncate", sd_truncate(h_s("hello"), 10));
+    h_line("truncate", sd_truncate(h_s("hello"), 5));
+    h_line("truncate", sd_truncate(h_s("hello"), 4));
+    h_line("truncate", sd_truncate(h_s("héllo"), 3));
+    h_line("truncate", sd_truncate(h_s("hello"), 1));
+    h_line("truncate", sd_truncate(h_s("hello"), 0));
+    h_raw("total_tokens",
+          h_fbits(sd_total_tokens(h_stats_full().tokens)));
+    h_raw("zero_tokens", h_fbits(sd_total_tokens(sd_zero_tokens())));
+}
+
+fn h_rendering(shanghai: &SdTz) {
+    // ---- rendering ----
+    h_render(shanghai, "render_empty", h_stats_empty(), "today",
+        "all projects", false, false, false, 5, false, 80, false, "");
+    h_render(shanghai, "render_empty_color", h_stats_empty(), "today",
+        "all projects", false, false, false, 5, true, 80, false, "");
+    h_render(shanghai, "render_cost", h_stats_full(), "last 30 days",
+        "all projects", false, false, true, 5, false, 80, false, "");
+    h_render(shanghai, "render_models", h_stats_full(),
+        "last 30 days", "all projects", true, false, false, 2, false,
+        80, false, "");
+    h_render(shanghai, "render_models_narrow", h_stats_full(),
+        "last 30 days", "all projects", true, false, false, 2, false,
+        40, false, "");
+    h_render(shanghai, "render_models_all", h_stats_full(), "x", "y",
+        true, false, false, 99, false, 80, false, "");
+    h_render(shanghai, "render_models_none", h_stats_empty(), "x",
+        "y", true, false, false, 5, false, 80, false, "");
+    h_render(shanghai, "render_tools", h_stats_full(),
+        "last 30 days", "all projects", false, true, false, 3, false,
+        80, false, "");
+    h_render(shanghai, "render_tools_narrow", h_stats_full(),
+        "last 30 days", "all projects", false, true, false, 3, false,
+        40, false, "");
+    let summary_tools: SdStats = h_stats_full();
+    summary_tools.tools = SdTools { kind: 1,
+        totals: h_totals(10, 9, 1, 0), usage: Vec::new() };
+    h_render(shanghai, "render_tools_summary", summary_tools, "x",
+        "y", false, true, false, 5, false, 80, false, "");
+    h_render(shanghai, "render_tools_none", h_stats_empty(), "x",
+        "y", false, true, false, 5, false, 80, false, "");
+    let empty_detail: SdStats = h_stats_full();
+    empty_detail.tools = SdTools { kind: 2,
+        totals: h_totals(0, 0, 0, 0), usage: Vec::new() };
+    h_render(shanghai, "render_tools_empty_detail", empty_detail,
+        "x", "y", false, true, false, 5, false, 80, false, "");
+    h_render(shanghai, "render_full", h_stats_full(), "last 30 days",
+        "all projects", true, true, true, 1, true, 80, true, "0;15");
+    let singular: SdStats = h_stats_full();
+    singular.sessions = 1;
+    singular.subagents = 0;
+    singular.prompts = 1;
+    singular.steps = 1;
+    singular.tokens = h_tokens(1.0, 0.0, 0.0, 0.0, 0.0);
+    singular.tools = SdTools { kind: 1, totals: h_totals(1, 1, 0, 0),
+                               usage: Vec::new() };
+    singular.active_days = 1;
+    singular.streak = 1;
+    h_render(shanghai, "render_singular", singular, "today",
+        "current project", false, false, false, 5, false, 80, false,
+        "");
+    let no_tool_calls: SdStats = h_stats_full();
+    no_tool_calls.tools = SdTools { kind: 1,
+        totals: h_totals(0, 0, 0, 3), usage: Vec::new() };
+    h_render(shanghai, "render_no_tool_calls", no_tool_calls, "today",
+        "all projects", false, false, false, 5, false, 80, false, "");
+}
+
+
+fn h_s(s: string) -> Str { return sd_s(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < sd_len(s) {
+        let c: i64 = sd_byte(s, i);
+        if c == 92 { out = sd_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = sd_cat(out, h_s("\\n")); }
+        else if c == 13 { out = sd_cat(out, h_s("\\r")); }
+        else if c == 9 { out = sd_cat(out, h_s("\\t")); }
+        else if c < 32 || c > 126 {
+            let hex: Str = h_s("0123456789abcdef");
+            out = sd_cat(out, sd_cat(sd_cat(h_s("\\x"),
+                sd_sub(hex, c / 16, 1)), sd_sub(hex, c % 16, 1)));
+        }
+        else { out = sd_cat(out, sd_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_line(label: string, value: Str) {
+    str_println(sd_cat(sd_cat(h_s(label), h_s("=")), h_esc(value)));
+}
+
+fn h_raw(label: string, value: Str) {
+    str_println(sd_cat(sd_cat(h_s(label), h_s("=")), value));
+}
+
+fn h_raw_str(label: Str, value: Str) {
+    str_println(sd_cat(sd_cat(label, h_s("=")), value));
+}
+
+fn h_line_str(label: Str, value: Str) {
+    str_println(sd_cat(sd_cat(label, h_s("=")), h_esc(value)));
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return h_s("1"); };
+    return h_s("0");
+}
+
+fn h_opt(has: bool, value: Str) -> Str {
+    if has { return h_esc(value); };
+    return h_s("-");
+}
+
+fn h_hex64(v: u64) -> Str {
+    let hex: Str = h_s("0123456789abcdef");
+    let out: Str = h_s("");
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let nibble: i64 = ((v >> (shift as u64)) & 15) as i64;
+        out = sd_cat(out, sd_sub(hex, nibble, 1));
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn h_fbits(f: f64) -> Str { return h_hex64(f64_to_bits(f)); }
+
+fn h_strs(items: Vec<Str>) -> Str {
+    let escaped: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        escaped.push(h_esc(items[i]));
+        i = i + 1;
+    }
+    return sd_join(&escaped, h_s(","));
+}
+
+fn h_lines(label: string, items: Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(items) {
+        h_line(label, items[i]);
+        i = i + 1;
+    }
+}
+
+fn h_tokens(i: f64, o: f64, r: f64, cr: f64, cw: f64) -> SdTokens {
+    return SdTokens { input_bits: f64_to_bits(i), output_bits: f64_to_bits(o), reasoning_bits: f64_to_bits(r),
+                      cache_read_bits: f64_to_bits(cr), cache_write_bits: f64_to_bits(cw)};
+}
+
+fn h_model(provider: string, id: string, has_variant: bool,
+           variant: string, steps: i64, toks: SdTokens, cost: f64)
+    -> SdModelUsage {
+    return SdModelUsage {
+        provider_id: h_s(provider), model_id: h_s(id),
+        has_variant: has_variant, variant: h_s(variant),
+        steps: steps, tokens: toks, cost_bits: f64_to_bits(cost)};
+}
+
+fn h_tool(name: string, calls: i64, ok: i64, fail: i64, unfin: i64,
+          has_p50: bool, p50: f64) -> SdToolUsage {
+    return SdToolUsage {
+        name: h_s(name), calls: calls, succeeded: ok, failed: fail,
+        unfinished: unfin, has_duration_p50: has_p50, duration_p50_bits: f64_to_bits(p50)};
+}
+
+fn h_totals(c: i64, ok: i64, fail: i64, unfin: i64) -> SdToolTotals {
+    return SdToolTotals { t_calls: c, t_succeeded: ok, t_failed: fail,
+                          t_unfinished: unfin };
+}
+
+fn h_stats_full() -> SdStats {
+    let activity: Vec<SdActivity> = Vec::new();
+    activity.push(SdActivity { date: h_s("2025-05-20"), steps: 3 });
+    activity.push(SdActivity { date: h_s("2025-05-21"), steps: 0 });
+    activity.push(SdActivity { date: h_s("2025-05-27"), steps: 9 });
+    activity.push(SdActivity { date: h_s("2025-06-02"), steps: 1 });
+    activity.push(SdActivity { date: h_s("2025-06-03"), steps: 9 });
+    activity.push(SdActivity { date: h_s("2025-06-10"), steps: 40 });
+    activity.push(SdActivity { date: h_s("2025-06-14"), steps: 2 });
+    activity.push(SdActivity { date: h_s("2025-06-15"), steps: 17 });
+    activity.push(SdActivity { date: h_s("2025-06-15"), steps: 99 });
+    let usage: Vec<SdToolUsage> = Vec::new();
+    usage.push(h_tool("bash", 50, 45, 3, 2, true, 1234.5));
+    usage.push(h_tool("read", 30, 30, 0, 0, true, 42.4));
+    usage.push(h_tool("edit", 20, 15, 2, 3, false, 0.0));
+    usage.push(h_tool("grep", 0, 0, 0, 0, false, 0.0));
+    let models: Vec<SdModelUsage> = Vec::new();
+    models.push(h_model("anthropic", "claude-sonnet-4", true, "high",
+        100, h_tokens(1000000.0, 50000.0, 3000.0, 400000.0, 10000.0),
+        10.5));
+    models.push(h_model("openai", "gpt-5", false, "", 80,
+        h_tokens(200000.0, 30000.0, 400.0, 50000.0, 2000.0), 1.845));
+    models.push(h_model("local", "tiny", false, "", 51,
+        h_tokens(36567.0, 9012.0, 56.0, 6789.0, 345.0), 0.0));
+    return SdStats {
+        range_from_ms_bits: f64_to_bits(1747267200000.0),
+        range_to_ms_bits: f64_to_bits(1749988800001.0),
+        sessions: 12, subagents: 3, prompts: 40, steps: 231,
+        tokens: h_tokens(1234567.0, 89012.0, 3456.0, 456789.0, 12345.0),
+        cost_bits: f64_to_bits(12.345),
+        tools: SdTools { kind: 2, totals: h_totals(100, 90, 5, 5),
+                         usage: usage },
+        active_days: 9, streak: 4, activity: activity, models: models
+    };
+}
+
+fn h_stats_empty() -> SdStats {
+    let s: SdStats = h_stats_full();
+    s.sessions = 0;
+    s.subagents = 0;
+    s.prompts = 0;
+    s.steps = 0;
+    s.tools = SdTools { kind: 0, totals: sd_zero_totals(),
+                        usage: Vec::new() };
+    s.activity = Vec::new();
+    s.models = Vec::new();
+    return s;
+}
+
+fn h_render(tz: &SdTz, label: string, stats: SdStats,
+            label_text: string, scope: string, models: bool,
+            tools: bool, cost: bool, limit: i64, color: bool,
+            width: i64, has_colorfgbg: bool, colorfgbg: string) {
+    h_line(label, sd_render_stats(tz, stats, SdRenderOptions {
+        label: h_s(label_text), scope: h_s(scope),
+        show_models: models, show_tools: tools, show_cost: cost,
+        limit: limit, color: color, width: width,
+        has_colorfgbg: has_colorfgbg, colorfgbg: h_s(colorfgbg)
+    }));
+}
+
+fn h_tz_shanghai() -> SdTz {
+    return SdTz { base_offset_ms: 28800000, transitions: Vec::new() };
+}
+
+fn h_tz_new_york() -> SdTz {
+    let transitions: Vec<SdTzTrans> = Vec::new();
+    transitions.push(SdTzTrans { from_ms_bits: f64_to_bits(1678604400000.0),
+                                 offset_ms: -14400000 });
+    transitions.push(SdTzTrans { from_ms_bits: f64_to_bits(1699164000000.0),
+                                 offset_ms: -18000000 });
+    transitions.push(SdTzTrans { from_ms_bits: f64_to_bits(1710054000000.0),
+                                 offset_ms: -14400000 });
+    transitions.push(SdTzTrans { from_ms_bits: f64_to_bits(1730613600000.0),
+                                 offset_ms: -18000000 });
+    transitions.push(SdTzTrans { from_ms_bits: f64_to_bits(1741503600000.0),
+                                 offset_ms: -14400000 });
+    transitions.push(SdTzTrans { from_ms_bits: f64_to_bits(1762063200000.0),
+                                 offset_ms: -18000000 });
+    transitions.push(SdTzTrans { from_ms_bits: f64_to_bits(1772953200000.0),
+                                 offset_ms: -14400000 });
+    transitions.push(SdTzTrans { from_ms_bits: f64_to_bits(1793512800000.0),
+                                 offset_ms: -18000000 });
+    transitions.push(SdTzTrans { from_ms_bits: f64_to_bits(1805007600000.0),
+                                 offset_ms: -14400000 });
+    transitions.push(SdTzTrans { from_ms_bits: f64_to_bits(1825567200000.0),
+                                 offset_ms: -18000000 });
+    return SdTz { base_offset_ms: -18000000,
+                  transitions: transitions };
+}
+
+fn h_opt_variant(index: i64) -> SdStatsOptions {
+    let o: SdStatsOptions = sd_default_stats_options();
+    if index == 1 { o.all = true; }
+    else if index == 2 { o.has_days = true; o.days = 0; }
+    else if index == 3 { o.has_days = true; o.days = 1; }
+    else if index == 4 { o.has_days = true; o.days = 2; }
+    else if index == 5 { o.has_days = true; o.days = 30; }
+    else if index == 6 { o.has_days = true; o.days = 365; }
+    else if index == 7 { o.has_year = true; o.year = 2024; }
+    else if index == 8 { o.has_year = true; o.year = 2025; }
+    else if index == 9 { o.has_year = true; o.year = 2027; };
+    return o;
+}
+
+fn h_tz_cases(tz: &SdTz) {
+    let nows: Vec<u64> = Vec::new();
+    nows.push(f64_to_bits(1749988800000.0));
+    nows.push(f64_to_bits(1741532400000.0));
+    nows.push(f64_to_bits(1762084800000.0));
+    nows.push(f64_to_bits(1767227400000.0));
+    nows.push(f64_to_bits(1709247600000.0));
+    let ni: i64 = 0;
+    while ni < len(nows) {
+        let oi: i64 = 0;
+        while oi < 10 {
+            let r: SdStatsRange = sd_stats_range(tz, f64_from_bits(nows[ni]),
+                                                 h_opt_variant(oi));
+            let from_s: Str = h_s("-");
+            if r.has_from { from_s = h_fbits(f64_from_bits(r.from_ms_bits)); };
+            h_raw("range", sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+                h_fbits(f64_from_bits(nows[ni])), h_s("|")), from_s), h_s("|")),
+                h_fbits(f64_from_bits(r.to_ms_bits))), sd_cat(h_s("|"), h_esc(r.label))));
+            oi = oi + 1;
+        }
+        ni = ni + 1;
+    }
+    let stats: SdStats = h_stats_full();
+    let cal_from: Vec<u64> = Vec::new();
+    let cal_to: Vec<u64> = Vec::new();
+    let cal_max: Vec<i64> = Vec::new();
+    cal_from.push(f64_to_bits(1747267200000.0)); cal_to.push(f64_to_bits(1749988800001.0));
+    cal_max.push(80);
+    cal_from.push(f64_to_bits(1747267200000.0)); cal_to.push(f64_to_bits(1749988800001.0));
+    cal_max.push(8);
+    cal_from.push(f64_to_bits(1747267200000.0)); cal_to.push(f64_to_bits(1749988800001.0));
+    cal_max.push(1);
+    cal_from.push(f64_to_bits(1747267200000.0)); cal_to.push(f64_to_bits(1749988800001.0));
+    cal_max.push(0);
+    cal_from.push(f64_to_bits(1749988800000.0)); cal_to.push(f64_to_bits(1747267200000.0));
+    cal_max.push(80);
+    cal_from.push(f64_to_bits(1735689600000.0)); cal_to.push(f64_to_bits(1767225600000.0));
+    cal_max.push(200);
+    cal_from.push(f64_to_bits(1741532400000.0)); cal_to.push(f64_to_bits(1741618800000.0));
+    cal_max.push(80);
+    let ci: i64 = 0;
+    while ci < len(cal_from) {
+        let cal: SdCalendar = sd_activity_calendar(tz, &stats.activity,
+            f64_from_bits(cal_from[ci]), f64_from_bits(cal_to[ci]), cal_max[ci]);
+        let weeks_s: Str = h_s("");
+        let w: i64 = 0;
+        while w < len(cal.weeks) {
+            if w > 0 { weeks_s = sd_cat(weeks_s, h_s(";")); };
+            let d: i64 = 0;
+            while d < len(cal.weeks[w].levels) {
+                if d > 0 { weeks_s = sd_cat(weeks_s, h_s(",")); };
+                weeks_s = sd_cat(weeks_s,
+                    sd_int_str(cal.weeks[w].levels[d]));
+                d = d + 1;
+            }
+            w = w + 1;
+        }
+        let months_s: Str = h_s("");
+        let m: i64 = 0;
+        while m < len(cal.months) {
+            if m > 0 { months_s = sd_cat(months_s, h_s(";")); };
+            months_s = sd_cat(months_s, sd_cat(sd_cat(
+                cal.months[m].label, h_s(":")),
+                sd_int_str(cal.months[m].span)));
+            m = m + 1;
+        }
+        h_raw("calendar", sd_cat(sd_cat(sd_cat(sd_cat(
+            h_bool(cal.clipped), h_s("|")), weeks_s), h_s("|")),
+            months_s));
+        ci = ci + 1;
+    }
+    h_render(tz, "render_summary", h_stats_full(), "last 30 days",
+        "all projects", false, false, false, 5, false, 80, false, "");
+    h_render(tz, "render_summary_color", h_stats_full(), "2025 so far",
+        "current project", false, false, false, 5, true, 80, true,
+        "15;0");
+    h_render(tz, "render_narrow_clipped", h_stats_full(), "all time",
+        "selected project", false, false, false, 5, true, 30, true,
+        "0;15");
+}
+
+fn h_str_vec(items: Vec<Str>) -> Vec<Str> { return items; }
+
+fn h_show_stats(label: string, s: SdStats) {
+    let tools_s: Str = h_s("none");
+    if s.tools.kind == 1 {
+        let t: SdToolTotals = s.tools.totals;
+        tools_s = sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+            h_s("summary:"), sd_int_str(t.t_calls)), h_s(",")),
+            sd_int_str(t.t_succeeded)), h_s(",")),
+            sd_int_str(t.t_failed)), h_s(",")),
+            sd_int_str(t.t_unfinished));
+    } else if s.tools.kind == 2 {
+        let t: SdToolTotals = s.tools.totals;
+        let usage_s: Str = h_s("");
+        let i: i64 = 0;
+        while i < len(s.tools.usage) {
+            let u: SdToolUsage = s.tools.usage[i];
+            if i > 0 { usage_s = sd_cat(usage_s, h_s(";")); };
+            let p50: Str = h_s("-");
+            if u.has_duration_p50 { p50 = h_fbits(f64_from_bits(u.duration_p50_bits)); };
+            usage_s = sd_cat(usage_s, sd_cat(sd_cat(sd_cat(sd_cat(
+                sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+                h_esc(u.name), h_s(",")), sd_int_str(u.calls)),
+                h_s(",")), sd_int_str(u.succeeded)), h_s(",")),
+                sd_int_str(u.failed)), h_s(",")),
+                sd_int_str(u.unfinished)), sd_cat(h_s(","), p50)));
+            i = i + 1;
+        }
+        tools_s = sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+            sd_cat(h_s("detail:"), sd_int_str(t.t_calls)), h_s(",")),
+            sd_int_str(t.t_succeeded)), h_s(",")),
+            sd_int_str(t.t_failed)), h_s(",")),
+            sd_int_str(t.t_unfinished)),
+            sd_cat(sd_cat(h_s(":["), usage_s), h_s("]")));
+    };
+    let activity_s: Str = h_s("");
+    let ai: i64 = 0;
+    while ai < len(s.activity) {
+        if ai > 0 { activity_s = sd_cat(activity_s, h_s(";")); };
+        activity_s = sd_cat(activity_s, sd_cat(sd_cat(
+            h_esc(s.activity[ai].date), h_s(":")),
+            sd_int_str(s.activity[ai].steps)));
+        ai = ai + 1;
+    }
+    let models_s: Str = h_s("");
+    let mi: i64 = 0;
+    while mi < len(s.models) {
+        let m: SdModelUsage = s.models[mi];
+        if mi > 0 { models_s = sd_cat(models_s, h_s(";")); };
+        models_s = sd_cat(models_s, sd_cat(sd_cat(sd_cat(sd_cat(
+            sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+            h_esc(m.provider_id), h_s(",")), h_esc(m.model_id)),
+            h_s(",")), h_opt(m.has_variant, m.variant)), h_s(",")),
+            sd_int_str(m.steps)), h_s(",")), h_fbits(f64_from_bits(m.tokens.input_bits))),
+            h_s(",")), h_fbits(f64_from_bits(m.cost_bits))));
+        mi = mi + 1;
+    }
+    let fields: Vec<Str> = Vec::new();
+    fields.push(h_fbits(f64_from_bits(s.range_from_ms_bits)));
+    fields.push(h_fbits(f64_from_bits(s.range_to_ms_bits)));
+    fields.push(sd_int_str(s.sessions));
+    fields.push(sd_int_str(s.subagents));
+    fields.push(sd_int_str(s.prompts));
+    fields.push(sd_int_str(s.steps));
+    fields.push(h_fbits(f64_from_bits(s.tokens.input_bits)));
+    fields.push(h_fbits(f64_from_bits(s.tokens.output_bits)));
+    fields.push(h_fbits(f64_from_bits(s.tokens.reasoning_bits)));
+    fields.push(h_fbits(f64_from_bits(s.tokens.cache_read_bits)));
+    fields.push(h_fbits(f64_from_bits(s.tokens.cache_write_bits)));
+    fields.push(h_fbits(f64_from_bits(s.cost_bits)));
+    fields.push(tools_s);
+    fields.push(sd_int_str(s.active_days));
+    fields.push(sd_int_str(s.streak));
+    fields.push(activity_s);
+    fields.push(models_s);
+    h_raw(label, sd_join(&fields, h_s("|")));
+}
+
+fn h_jobj(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+
+fn h_jarr(items: Vec<JsonT>) -> JsonT { return JsonT::JArray(items); }
+
+fn main() {
+    let shanghai: SdTz = h_tz_shanghai();
+    h_raw("section", h_s("shanghai"));
+    h_tz_cases(&shanghai);
+    h_string_helpers();
+    h_options();
+    h_palette_format();
+    h_rendering(&shanghai);
+    h_rest(&shanghai);
+    let new_york: SdTz = h_tz_new_york();
+    h_raw("section", h_s("new_york"));
+    h_tz_cases(&new_york);
+}
+
+fn h_parse(text: string) -> JsonT {
+    let parsed: Option<JsonT> = jsonm_parse(h_s(text));
+    return match parsed {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn h_payloads_a() {
+    h_show_stats("of_json", sd_stats_of_json(h_parse("{}")));
+    h_show_stats("of_json", sd_stats_of_json(h_parse("\"nope\"")));
+}
+
+fn h_payload_3() {
+    h_show_stats("of_json", sd_stats_of_json(h_parse(
+        "{\"range\":{\"from\":1.5e3},\"sessions\":3.9,\"tokens\":{\"input\":\"5\",\"cache\":7},\"tools\":{\"mode\":\"summary\"},\"activity\":[{\"steps\":2},{\"date\":\"2025-01-01\"}],\"models\":[{\"model\":{\"id\":\"m\"}},{\"model\":{\"id\":\"m2\",\"providerID\":\"p\",\"variant\":3},\"steps\":2.7,\"cost\":1e999}]}")));
+}
+
+fn h_payload_4() {
+    h_show_stats("of_json", sd_stats_of_json(h_parse(
+        "{\"tools\":{\"mode\":\"detail\",\"usage\":[{\"calls\":1},{\"name\":\"bash\",\"durationP50\":\"x\"},{\"name\":\"read\",\"durationP50\":12.5}]}}")));
+}
+
+fn h_payload_5() {
+    h_show_stats("of_json", sd_stats_of_json(h_parse(
+        "{\"tools\":{\"mode\":\"bogus\"}}")));
+}
+
+
+fn h_stats_json_cases(tz: &SdTz) {
+    // ---- stats JSON ----
+    let json_opts: SdStatsOptions = sd_default_stats_options();
+    json_opts.json = true;
+    h_line("stats_output_json", sd_stats_output(tz, h_stats_full(),
+        json_opts, h_s("x"), false, 80, false, h_s("")));
+    let full_opts: SdStatsOptions = sd_default_stats_options();
+    full_opts.full = true;
+    full_opts.limit = 2;
+    h_line("stats_output_text", sd_stats_output(tz, h_stats_full(),
+        full_opts, h_s("last 30 days"), false, 80, false, h_s("")));
+    let weird: SdStats = h_stats_full();
+    weird.tokens = h_tokens(0.1, -0.0, 1000000000000000000000.0,
+                            123456.789, 0.000012345);
+    weird.cost_bits = f64_to_bits(2.675);
+    let weird_usage: Vec<SdToolUsage> = Vec::new();
+    weird_usage.push(h_tool("x", 1, 1, 0, 0, true, 0.000099999));
+    weird.tools = SdTools { kind: 2, totals: h_totals(1, 1, 0, 0),
+                            usage: weird_usage };
+    h_line("stats_json_weird",
+           json_t_to_string_pretty(sd_stats_json(weird)));
+    h_show_stats("of_json_roundtrip",
+                 sd_stats_of_json(sd_stats_json(h_stats_full())));
+    h_payloads_a();
+    h_payload_3();
+    h_payload_4();
+    h_payload_5();
+    h_line("request_error",
+           sd_stats_request_error(h_s("http://localhost:4096")));
+}
+
+fn h_debug_paths_cases() {
+    let i: i64 = 0;
+    // ---- debug ----
+    let paths: GlobalPaths = GlobalPaths {
+        home: h_s("/home/u"),
+        data: h_s("/home/u/.local/share/opencode"),
+        cache: h_s("/home/u/.cache/opencode"),
+        config: h_s("/home/u/.config/opencode"),
+        state: h_s("/home/u/.local/state/opencode"),
+        tmp: h_s("/tmp/opencode"),
+        bin: h_s("/home/u/.cache/opencode/bin"),
+        log: h_s("/home/u/.local/share/opencode/log"),
+        repos: h_s("/home/u/.local/share/opencode/repos"),
+        db: h_s("/home/u/.local/share/opencode/opencode.db")
+    };
+    let path_names: Vec<Str> = Vec::new();
+    let path_has: Vec<bool> = Vec::new();
+    path_has.push(false); path_names.push(h_s(""));
+    path_has.push(true); path_names.push(h_s("home"));
+    path_has.push(true); path_names.push(h_s("db"));
+    path_has.push(true); path_names.push(h_s("bogus"));
+    path_has.push(true); path_names.push(h_s(""));
+    i = 0;
+    while i < len(path_names) {
+        let result: SdStrResult = sd_debug_paths_output(paths,
+            path_has[i], path_names[i]);
+        if result.ok {
+            h_line("debug_paths", result.value);
+        } else {
+            h_line("debug_paths", sd_cat(h_s("error:"), result.error));
+        };
+        i = i + 1;
+    }
+}
+
+fn h_secret_cases() {
+    let i: i64 = 0;
+    let secret_cases: Vec<Str> = Vec::new();
+    secret_cases.push(h_s("apiKey"));
+    secret_cases.push(h_s("api_key"));
+    secret_cases.push(h_s("api-key"));
+    secret_cases.push(h_s("apikey"));
+    secret_cases.push(h_s("apiXkey"));
+    secret_cases.push(h_s("x-api-key"));
+    secret_cases.push(h_s("privateKey"));
+    secret_cases.push(h_s("private_key"));
+    secret_cases.push(h_s("myprivatekey"));
+    secret_cases.push(h_s("secret"));
+    secret_cases.push(h_s("clientSecret"));
+    secret_cases.push(h_s("password"));
+    secret_cases.push(h_s("token"));
+    secret_cases.push(h_s("access_token"));
+    secret_cases.push(h_s("tokens"));
+    secret_cases.push(h_s("authorization"));
+    secret_cases.push(h_s("Proxy-Authorization"));
+    secret_cases.push(h_s("cookie"));
+    secret_cases.push(h_s("set-cookie"));
+    secret_cases.push(h_s("credentials"));
+    secret_cases.push(h_s("credentialId"));
+    secret_cases.push(h_s("username"));
+    secret_cases.push(h_s("monkey"));
+    secret_cases.push(h_s("keyboard"));
+    secret_cases.push(h_s("private"));
+    secret_cases.push(h_s("key"));
+    secret_cases.push(h_s("auth"));
+    i = 0;
+    while i < len(secret_cases) {
+        h_raw("secret_name", sd_cat(sd_cat(secret_cases[i], h_s("|")),
+            h_bool(sd_secret_name(secret_cases[i]))));
+        i = i + 1;
+    }
+}
+
+fn h_url_cases() {
+    let i: i64 = 0;
+    let url_cases: Vec<Str> = Vec::new();
+    url_cases.push(h_s("https://example.com/path"));
+    url_cases.push(h_s("https://example.com/?api_key=x"));
+    url_cases.push(h_s("https://user:pass@example.com/"));
+    url_cases.push(h_s("http://example.com/?q=1&token=2"));
+    url_cases.push(h_s("ftp://example.com/?token=2"));
+    url_cases.push(h_s("https://"));
+    url_cases.push(h_s("https://exa mple.com"));
+    url_cases.push(h_s("HTTPS://EXAMPLE.COM/?TOKEN=2"));
+    url_cases.push(h_s("https://example.com?next=/x"));
+    url_cases.push(h_s("https:///path"));
+    url_cases.push(h_s("https://example.com/?monkey=1"));
+    url_cases.push(h_s("https://example.com/?a&secret"));
+    url_cases.push(h_s("not a url"));
+    i = 0;
+    while i < len(url_cases) {
+        let result: SdBoolOpt = sd_url_has_secret(url_cases[i]);
+        let shown: Str = h_s("none");
+        if result.has { shown = h_bool(result.value); };
+        h_raw("url_secret", sd_cat(sd_cat(h_esc(url_cases[i]),
+                                          h_s("|")), shown));
+        i = i + 1;
+    }
+}
+
+fn h_config_cases() {
+    h_line("debug_config", sd_debug_config_output(h_parse(
+        "{\"apiKey\":\"sk-123\",\"model\":\"gpt-5\",\"baseURL\":\"https://api.example.com/v1?api_key=zzz\",\"plainURL\":\"https://example.com/docs\",\"headers\":{\"Authorization\":\"Bearer x\",\"X-Custom\":3},\"nested\":[{\"password\":\"hunter2\",\"count\":2,\"enabled\":true},\"https://example.com/?token=abc\",null],\"tokenCount\":42,\"secretFlag\":false}")));
+    h_line("redact_headers", json_t_to_string_pretty(
+        sd_redact_config(true, h_parse("{\"a\":\"1\",\"b\":2}"))));
+}
+
+fn h_agents_cases() {
+    let agents: Vec<JsonT> = Vec::new();
+    let parsed: JsonT = h_parse(
+        "[{\"id\":\"beta\",\"n\":1},{\"id\":\"Alpha\"},{\"id\":\"alpha\"},{\"name\":\"noid\"},\"raw\",{\"id\":\"10x\"},{\"id\":\"_under\"},{\"id\":\"beta\",\"n\":2},{\"id\":7}]");
+    match parsed {
+        JsonT::JArray(items) => { agents = items; },
+        _ => {}
+    };
+    h_line("debug_agents", sd_debug_agents_output(agents));
+}
+
+
+fn h_heap_cases() {
+    let i: i64 = 0;
+    h_line("heap_no_server", sd_heap_dump_no_server_error());
+    h_line("heap_unsupported",
+           sd_heap_dump_unsupported_error(h_s("http://x:1")));
+    h_line("heap_ignored_warning",
+           sd_heap_dump_ignored_directory_warning());
+    let heap_cwd: Vec<Str> = Vec::new();
+    let heap_has: Vec<bool> = Vec::new();
+    let heap_dir: Vec<Str> = Vec::new();
+    heap_cwd.push(h_s("/work")); heap_has.push(false);
+    heap_dir.push(h_s(""));
+    heap_cwd.push(h_s("/work")); heap_has.push(true);
+    heap_dir.push(h_s("/abs/dir"));
+    heap_cwd.push(h_s("/work")); heap_has.push(true);
+    heap_dir.push(h_s("rel"));
+    heap_cwd.push(h_s("/work/")); heap_has.push(true);
+    heap_dir.push(h_s("rel"));
+    heap_cwd.push(h_s("/work")); heap_has.push(true);
+    heap_dir.push(h_s(""));
+    heap_cwd.push(h_s("")); heap_has.push(true);
+    heap_dir.push(h_s("rel"));
+    i = 0;
+    while i < len(heap_cwd) {
+        let result: SdStrOpt = sd_heap_dump_directory(heap_cwd[i],
+            heap_has[i], heap_dir[i]);
+        h_raw("heap_dir", h_opt(result.has, result.value));
+        i = i + 1;
+    }
+    let ign_has: Vec<bool> = Vec::new();
+    let ign_dir: Vec<Str> = Vec::new();
+    let ign_snap: Vec<Str> = Vec::new();
+    ign_has.push(false); ign_dir.push(h_s(""));
+    ign_snap.push(h_s("/tmp/a.heapsnapshot"));
+    ign_has.push(true); ign_dir.push(h_s("/tmp"));
+    ign_snap.push(h_s("/tmp/a.heapsnapshot"));
+    ign_has.push(true); ign_dir.push(h_s("/tmp/"));
+    ign_snap.push(h_s("/tmp/a.heapsnapshot"));
+    ign_has.push(true); ign_dir.push(h_s("/other"));
+    ign_snap.push(h_s("/tmp/a.heapsnapshot"));
+    ign_has.push(true); ign_dir.push(h_s("C:\\snaps"));
+    ign_snap.push(h_s("C:\\snaps\\a.heapsnapshot"));
+    ign_has.push(true); ign_dir.push(h_s("C:\\snaps\\"));
+    ign_snap.push(h_s("C:\\snaps\\a.heapsnapshot"));
+    ign_has.push(true); ign_dir.push(h_s("\\\\srv\\share"));
+    ign_snap.push(h_s("\\\\srv\\share\\a.heapsnapshot"));
+    ign_has.push(true); ign_dir.push(h_s("/tmp"));
+    ign_snap.push(h_s("a.heapsnapshot"));
+    i = 0;
+    while i < len(ign_dir) {
+        h_raw("heap_ignored", h_bool(sd_heap_dump_directory_ignored(
+            ign_has[i], ign_dir[i], ign_snap[i])));
+        i = i + 1;
+    }
+}
+
+fn h_rest(tz: &SdTz) {
+    h_stats_json_cases(tz);
+    h_debug_paths_cases();
+    h_secret_cases();
+    h_url_cases();
+    h_config_cases();
+    h_agents_cases();
+    h_heap_cases();
+    h_upgrade_uninstall();
+}
+
+fn h_show_commands(label: Str, cmds: Vec<SdUpgradeCommand>) {
+    let i: i64 = 0;
+    while i < len(cmds) {
+        let c: SdUpgradeCommand = cmds[i];
+        h_raw_str(label, sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+            h_strs(c.command), h_s("|")), h_strs(c.display_command)),
+            h_s("|")), h_opt(c.has_title, c.title)), h_s("|")),
+            h_opt(c.has_retry, c.retry)));
+        i = i + 1;
+    }
+}
+
+fn h_method_cases() {
+    let i: i64 = 0;
+    let method_index: i64 = 0;
+    method_index = 0;
+    while method_index < 8 {
+        let back: SdMethodOpt = sd_method_of_string(
+            sd_method_name(method_index));
+        let back_name: Str = h_s("-");
+        if back.has { back_name = sd_method_name(back.value); };
+        h_raw("method", sd_cat(sd_cat(sd_cat(sd_cat(
+            sd_method_name(method_index), h_s("|")),
+            sd_install_name(method_index)), h_s("|")), back_name));
+        method_index = method_index + 1;
+    }
+    let method_cases: Vec<Str> = Vec::new();
+    method_cases.push(h_s("curl"));
+    method_cases.push(h_s("CURL"));
+    method_cases.push(h_s(""));
+    method_cases.push(h_s("winget"));
+    method_cases.push(h_s("vite+"));
+    i = 0;
+    while i < len(method_cases) {
+        let result: SdMethodOpt = sd_method_of_string(method_cases[i]);
+        let shown: Str = h_s("-");
+        if result.has { shown = sd_method_name(result.value); };
+        h_raw("method_of", sd_cat(sd_cat(h_esc(method_cases[i]),
+                                         h_s("|")), shown));
+        i = i + 1;
+    }
+}
+
+fn h_release_cases() {
+    let i: i64 = 0;
+    let method_index: i64 = 0;
+    let release_cases: Vec<Str> = Vec::new();
+    release_cases.push(h_s("1.2.3"));
+    release_cases.push(h_s("v1.2.3"));
+    release_cases.push(h_s(" 1.2.3 "));
+    release_cases.push(h_s("1.2.3-alpha.1"));
+    release_cases.push(h_s("1.2.3+build.5"));
+    release_cases.push(h_s("1.2.3-rc.1+build"));
+    release_cases.push(h_s("01.2.3"));
+    release_cases.push(h_s("1.02.3"));
+    release_cases.push(h_s("1.2"));
+    release_cases.push(h_s("1.2.3.4"));
+    release_cases.push(h_s("1.2.x"));
+    release_cases.push(h_s("9007199254740991.0.0"));
+    release_cases.push(h_s("9007199254740992.0.0"));
+    release_cases.push(h_s("12345678901234567.0.0"));
+    release_cases.push(h_s("1.2.3-01"));
+    release_cases.push(h_s("1.2.3-alpha_beta"));
+    release_cases.push(h_s("1.2.3-"));
+    release_cases.push(h_s("1.2.3+"));
+    release_cases.push(h_s("1.2.3-alpha..1"));
+    release_cases.push(h_s("v"));
+    release_cases.push(h_s(""));
+    release_cases.push(h_s("1.2.3-0"));
+    release_cases.push(h_s("0.0.0"));
+    release_cases.push(sd_repeat(49, 300));
+    i = 0;
+    while i < len(release_cases) {
+        let r: SdReleaseVersion = sd_parse_release_version(
+            release_cases[i]);
+        if r.has {
+            h_raw("release", sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+                h_esc(release_cases[i]), h_s("|")), r.major), h_s("|")),
+                r.core), h_s("|")), h_strs(r.prerelease)));
+        } else {
+            h_raw("release", sd_cat(h_esc(release_cases[i]), h_s("|-")));
+        };
+        i = i + 1;
+    }
+    let same_a: Vec<Str> = Vec::new();
+    let same_b: Vec<Str> = Vec::new();
+    same_a.push(h_s("1.2.3")); same_b.push(h_s("v1.2.3"));
+    same_a.push(h_s("1.2.3-alpha")); same_b.push(h_s("1.2.3-beta"));
+    same_a.push(h_s("1.2.3-alpha.1")); same_b.push(h_s("1.2.3-alpha.1"));
+    same_a.push(h_s("1.2.4")); same_b.push(h_s("1.2.3"));
+    same_a.push(h_s("1.2.3+build")); same_b.push(h_s("1.2.3"));
+    i = 0;
+    while i < len(same_a) {
+        let a: SdReleaseVersion = sd_parse_release_version(same_a[i]);
+        let b: SdReleaseVersion = sd_parse_release_version(same_b[i]);
+        let shown: Str = h_s("-");
+        if a.has && b.has { shown = h_bool(sd_same_release(&a, &b)); };
+        h_raw("same_release", sd_cat(sd_cat(sd_cat(sd_cat(
+            same_a[i], h_s("|")), same_b[i]), h_s("|")), shown));
+        i = i + 1;
+    }
+}
+
+fn h_action_cases() {
+    let i: i64 = 0;
+    let method_index: i64 = 0;
+    let ua_current: Vec<Str> = Vec::new();
+    let ua_latest: Vec<Str> = Vec::new();
+    let ua_policy: Vec<i64> = Vec::new();
+    ua_current.push(h_s("1.2.3")); ua_latest.push(h_s("1.2.4"));
+    ua_policy.push(1);
+    ua_current.push(h_s("1.2.3")); ua_latest.push(h_s("1.2.4"));
+    ua_policy.push(2);
+    ua_current.push(h_s("1.2.3")); ua_latest.push(h_s("1.2.4"));
+    ua_policy.push(0);
+    ua_current.push(h_s("1.2.3")); ua_latest.push(h_s("1.2.3"));
+    ua_policy.push(2);
+    ua_current.push(h_s("bogus")); ua_latest.push(h_s("1.2.4"));
+    ua_policy.push(2);
+    ua_current.push(h_s("1.2.3")); ua_latest.push(h_s("bogus"));
+    ua_policy.push(1);
+    i = 0;
+    while i < len(ua_current) {
+        let action: i64 = sd_update_action(ua_current[i], ua_latest[i],
+                                           ua_policy[i]);
+        let shown: Str = h_s("none");
+        if action == 1 { shown = h_s("notify"); }
+        else if action == 2 { shown = h_s("auto"); };
+        h_raw("update_action", sd_cat(sd_cat(sd_cat(sd_cat(
+            ua_current[i], h_s("|")), ua_latest[i]), h_s("|")), shown));
+        i = i + 1;
+    }
+    h_line("normalize", sd_normalize_version(h_s("v1.2.3")));
+    h_line("normalize", sd_normalize_version(h_s(" 1.2.3 ")));
+    h_line("normalize", sd_normalize_version(h_s("vv1")));
+    h_line("normalize", sd_normalize_version(h_s("")));
+    h_line("release_url", sd_release_url(h_s("latest"), h_s("cli"),
+        true, 1, h_s("1.2.3"), false));
+    h_line("release_url", sd_release_url(h_s("beta"), h_s("cli"),
+        true, 6, h_s("1.2.3"), false));
+    h_line("release_url", sd_release_url(h_s("latest"), h_s("cli"),
+        false, 0, h_s("1.2.3"), false));
+    h_line("release_url", sd_release_url(h_s("latest"), h_s("cli"),
+        true, 6, h_s("1.2.3"), true));
+    h_raw("winget", sd_cat(sd_cat(sd_winget_package(), h_s("|")),
+                           h_strs(sd_winget_args())));
+}
+
+fn h_removal_cases() {
+    let i: i64 = 0;
+    let method_index: i64 = 0;
+    let prefix_args: Vec<Str> = Vec::new();
+    prefix_args.push(h_s("--prefix"));
+    prefix_args.push(h_s("/x"));
+    method_index = 0;
+    while method_index < 8 {
+        let with_pkg: SdCommandOpt = sd_removal_command(h_s("npm"),
+            prefix_args, true, h_s("opencode-ai"), method_index);
+        let shown: Str = h_s("-");
+        if with_pkg.has { shown = h_strs(with_pkg.command); };
+        h_raw("removal", sd_cat(sd_cat(sd_method_name(method_index),
+                                       h_s("|")), shown));
+        let without_pkg: SdCommandOpt = sd_removal_command(h_s("npm"),
+            prefix_args, false, h_s(""), method_index);
+        shown = h_s("-");
+        if without_pkg.has { shown = h_strs(without_pkg.command); };
+        h_raw("removal", sd_cat(sd_cat(sd_method_name(method_index),
+                                       h_s("|")), shown));
+        method_index = method_index + 1;
+    }
+}
+
+fn h_upgrade_cmd_cases() {
+    let i: i64 = 0;
+    let method_index: i64 = 0;
+    let no_prefix: Vec<Str> = Vec::new();
+    method_index = 0;
+    while method_index < 8 {
+        h_show_commands(sd_cat(h_s("upgrade_cmd_"),
+                               sd_method_name(method_index)),
+            sd_upgrade_commands(method_index, h_s("1.2.4"),
+                h_s("opencode-ai"), true, h_s("opencode-ai"),
+                h_s("cli"), h_s("npm"), no_prefix, h_s("/bin/bash"),
+                h_s("/tmp/install.sh"), h_s("/tmp/cache")));
+        method_index = method_index + 1;
+    }
+    let opt_prefix: Vec<Str> = Vec::new();
+    opt_prefix.push(h_s("--prefix"));
+    opt_prefix.push(h_s("/opt"));
+    h_show_commands(h_s("upgrade_cmd_npm_migrate"),
+        sd_upgrade_commands(1, h_s("1.2.4"), h_s("opencode-ai"), true,
+            h_s("@opencode/cli-node"), h_s("cli"), h_s("/usr/bin/npm"),
+            opt_prefix, h_s("bash"), h_s("i"), h_s("c")));
+    h_show_commands(h_s("upgrade_cmd_npm_none"),
+        sd_upgrade_commands(1, h_s("1.2.4"), h_s("opencode-ai"),
+            false, h_s(""), h_s("desktop"), h_s("npm"), no_prefix,
+            h_s("bash"), h_s("i"), h_s("c")));
+    h_show_commands(h_s("upgrade_cmd_vp_migrate"),
+        sd_upgrade_commands(5, h_s("1.2.4"), h_s("opencode-ai"), true,
+            h_s("other"), h_s("cli"), h_s("npm"), no_prefix,
+            h_s("bash"), h_s("i"), h_s("c")));
+}
+
+fn h_migration_cases() {
+    let i: i64 = 0;
+    let method_index: i64 = 0;
+    let mig_method: Vec<i64> = Vec::new();
+    let mig_has: Vec<bool> = Vec::new();
+    let mig_installed: Vec<Str> = Vec::new();
+    mig_method.push(2); mig_has.push(true);
+    mig_installed.push(h_s("old-pkg"));
+    mig_method.push(4); mig_has.push(true);
+    mig_installed.push(h_s("old-pkg"));
+    mig_method.push(1); mig_has.push(true);
+    mig_installed.push(h_s("old-pkg"));
+    mig_method.push(2); mig_has.push(true);
+    mig_installed.push(h_s("opencode-ai"));
+    mig_method.push(2); mig_has.push(false);
+    mig_installed.push(h_s(""));
+    i = 0;
+    while i < len(mig_method) {
+        let result: SdStrOpt = sd_upgrade_migration_error(
+            mig_method[i], h_s("opencode-ai"), h_s("1.2.4"),
+            mig_has[i], mig_installed[i]);
+        h_raw("migration", h_opt(result.has, result.value));
+        i = i + 1;
+    }
+    let managed: SdUpgradeError = sd_managed_error(h_s("Homebrew"),
+        h_s("brew upgrade "), h_s("opencode"));
+    h_raw("managed", sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+        h_esc(managed.title), h_s("|")), h_esc(managed.detail)),
+        h_s("|")), h_opt(managed.has_command, managed.command)),
+        h_s("|")), h_esc(managed.retry)));
+    h_line("managed_message", sd_managed_message(managed));
+    let managed_none: SdUpgradeError = managed;
+    managed_none.has_command = false;
+    managed_none.command = h_s("");
+    h_line("managed_message_none", sd_managed_message(managed_none));
+    h_line("detect_error", sd_could_not_detect_method_error());
+    h_line("detect_check",
+           sd_could_not_detect_method_check_message());
+}
+
+fn h_vt_cases() {
+    let i: i64 = 0;
+    let method_index: i64 = 0;
+    let vt_cases: Vec<Str> = Vec::new();
+    vt_cases.push(sd_cat(sd_cat(sd_cat(sd_byte_str(27), h_s("[31m")),
+        h_s("red")), sd_cat(sd_cat(sd_byte_str(27), h_s("[0m")),
+        h_s(" plain"))));
+    vt_cases.push(sd_cat(sd_cat(sd_cat(sd_byte_str(27),
+        h_s("]8;;http://x")), sd_byte_str(7)),
+        sd_cat(sd_cat(h_s("link"), sd_byte_str(27)),
+               sd_cat(h_s("]8;;"), sd_byte_str(7)))));
+    vt_cases.push(h_s("no escapes"));
+    vt_cases.push(sd_cat(sd_cat(sd_byte_str(27), h_s("[1;2H")),
+                         h_s("pos")));
+    vt_cases.push(sd_cat(h_s("trailing"),
+                         sd_cat(sd_byte_str(27), h_s("["))));
+    vt_cases.push(sd_cat(sd_cat(h_s("a"), sd_byte_str(27)), h_s("b")));
+    i = 0;
+    while i < len(vt_cases) {
+        h_line("strip_vt", sd_strip_vt(vt_cases[i]));
+        i = i + 1;
+    }
+}
+
+fn h_concise_cases() {
+    let i: i64 = 0;
+    let method_index: i64 = 0;
+    let many: Str = h_s("");
+    let li: i64 = 0;
+    while li < 20 {
+        if li > 0 { many = sd_cat(many, h_s("\n")); };
+        many = sd_cat(many, sd_cat(h_s("line "), sd_int_str(li)));
+        li = li + 1;
+    }
+    let twelve: Str = h_s("");
+    li = 0;
+    while li < 12 {
+        if li > 0 { twelve = sd_cat(twelve, h_s("\n")); };
+        twelve = sd_cat(twelve, sd_cat(h_s("l"), sd_int_str(li)));
+        li = li + 1;
+    }
+    let concise_cases: Vec<Str> = Vec::new();
+    concise_cases.push(h_s(""));
+    concise_cases.push(h_s("  \n \n"));
+    concise_cases.push(h_s("one line"));
+    concise_cases.push(h_s("a\r\nb\r\n"));
+    concise_cases.push(many);
+    concise_cases.push(sd_cat(sd_cat(sd_cat(sd_byte_str(27),
+        h_s("[31m")), h_s("error")),
+        sd_cat(sd_cat(sd_byte_str(27), h_s("[0m")),
+               h_s(" happened\n  \nsecond"))));
+    concise_cases.push(sd_repeat(120, 2500));
+    concise_cases.push(twelve);
+    i = 0;
+    while i < len(concise_cases) {
+        let result: SdStrOpt = sd_concise_detail(concise_cases[i]);
+        h_raw("concise", h_opt(result.has, result.value));
+        i = i + 1;
+    }
+    h_line("result_detail",
+           sd_result_detail(1, h_s("out"), h_s("err text")));
+    h_line("result_detail",
+           sd_result_detail(2, h_s("out text"), h_s("")));
+    h_line("result_detail", sd_result_detail(3, h_s(""), h_s("")));
+    h_line("result_detail", sd_result_detail(0, h_s(""), h_s("  ")));
+    h_raw("wrap", h_strs(sd_wrap_text(
+        h_s("the quick brown fox jumps over"), 10)));
+    h_raw("wrap", h_strs(sd_wrap_text(h_s("short"), 80)));
+    h_raw("wrap", h_strs(sd_wrap_text(h_s("a\tb c d e f g"), 3)));
+    h_raw("wrap", h_strs(sd_wrap_text(
+        h_s("one\ntwo three four five"), 7)));
+    h_raw("wrap", h_strs(sd_wrap_text(
+        h_s("supercalifragilistic expialidocious"), 10)));
+    h_raw("wrap", h_strs(sd_wrap_text(h_s(""), 10)));
+}
+
+fn h_format_error_cases() {
+    let i: i64 = 0;
+    let method_index: i64 = 0;
+    let managed: SdUpgradeError = sd_managed_error(h_s("Homebrew"),
+        h_s("brew upgrade "), h_s("opencode"));
+    let upgrade_err: SdUpgradeError = SdUpgradeError {
+        title: h_s("Upgrade failed"),
+        detail: h_s("The package manager exited with an error while installing the new version of OpenCode."),
+        has_command: true,
+        command: h_s("npm install --global opencode-ai@1.2.4"),
+        retry: h_s("Check your network connection, then run opencode upgrade again.")
+    };
+    let widths: Vec<i64> = Vec::new();
+    widths.push(80);
+    widths.push(40);
+    widths.push(120);
+    widths.push(20);
+    i = 0;
+    while i < len(widths) {
+        h_line("format_upgrade_error",
+               sd_format_upgrade_error(widths[i], upgrade_err));
+        i = i + 1;
+    }
+    let no_cmd: SdUpgradeError = upgrade_err;
+    no_cmd.has_command = false;
+    no_cmd.command = h_s("");
+    h_line("format_upgrade_error_nocmd",
+           sd_format_upgrade_error(80, no_cmd));
+    let vt_title: Str = sd_cat(sd_cat(sd_cat(sd_cat(
+        sd_byte_str(27), h_s("[31m")), h_s("Bad")),
+        sd_cat(sd_byte_str(27), h_s("[0m"))),
+        h_s("  title\nsecond"));
+    h_line("format_upgrade_error_vt", sd_format_upgrade_error(60,
+        SdUpgradeError {
+            title: vt_title,
+            detail: h_s("detail\rwith\rcarriage"),
+            has_command: true,
+            command: h_s("run  this\t now"),
+            retry: h_s("retry  later")
+        }));
+    h_show_plan(h_s("plan_none"), sd_plan_upgrade(h_s("1.2.3"),
+        false, 0, false, 0, false, managed, false, h_s(""),
+        h_s("1.2.4")));
+    h_show_plan(h_s("plan_managed"), sd_plan_upgrade(h_s("1.2.3"),
+        false, 0, false, 0, true, managed, false, h_s(""),
+        h_s("1.2.4")));
+    h_show_plan(h_s("plan_skip"), sd_plan_upgrade(h_s("1.2.3"),
+        true, 1, true, 3, false, managed, false, h_s(""),
+        h_s("v1.2.3")));
+    h_show_plan(h_s("plan_run"), sd_plan_upgrade(h_s("1.2.3"),
+        false, 0, true, 6, false, managed, true, h_s("v1.3.0"),
+        h_s("1.2.4")));
+    h_lines("complete_lines", sd_upgrade_complete_lines());
+    h_lines("failed_lines", sd_upgrade_failed_lines());
+}
+
+fn h_uninstall_cases() {
+    let i: i64 = 0;
+    let method_index: i64 = 0;
+    // ---- uninstall ----
+    let service_cases: Vec<Str> = Vec::new();
+    service_cases.push(h_s("service.json"));
+    service_cases.push(h_s("service-abc.json"));
+    service_cases.push(h_s("serviceabc.json"));
+    service_cases.push(h_s("service-.json"));
+    service_cases.push(h_s("other.json"));
+    service_cases.push(h_s("service.json.bak"));
+    service_cases.push(h_s("service"));
+    service_cases.push(h_s("service-x.txt"));
+    i = 0;
+    while i < len(service_cases) {
+        h_raw("service_reg", sd_cat(sd_cat(h_esc(service_cases[i]),
+            h_s("|")), h_bool(sd_is_service_registration(
+                service_cases[i]))));
+        i = i + 1;
+    }
+    let clean_cases: Vec<Str> = Vec::new();
+    clean_cases.push(h_s("# opencode\nexport PATH=\"$HOME/.opencode/bin:$PATH\"\nexport EDITOR=vim\n"));
+    clean_cases.push(h_s("export PATH=/usr/bin:$PATH\n# opencode\nfish_add_path $HOME/.opencode/bin\n"));
+    clean_cases.push(h_s("# opencode\n# keep\nexport PATH=\"$HOME/.opencode/bin:$PATH\""));
+    clean_cases.push(h_s("  export PATH=\"$HOME/.opencode/bin:$PATH\"  \nfoo"));
+    clean_cases.push(h_s(""));
+    clean_cases.push(h_s("no changes\nhere\n"));
+    i = 0;
+    while i < len(clean_cases) {
+        h_line("clean_shell", sd_clean_shell_config(clean_cases[i]));
+        i = i + 1;
+    }
+    h_shell_candidates(h_s("/home/u"), h_s("/home/u/.config"),
+                       h_s("/home/u"), h_s("fish"));
+    h_shell_candidates(h_s("/home/u"), h_s("/home/u/.config"),
+                       h_s("/home/u/.config/zsh"), h_s("zsh"));
+    h_shell_candidates(h_s("/home/u"), h_s("/xdg"), h_s("/zdot"),
+                       h_s("ash"));
+    h_shell_candidates(h_s("/home/u"), h_s("/xdg"), h_s("/zdot"),
+                       h_s("sh"));
+    h_shell_candidates(h_s("/home/u"), h_s("/home/u/.config"),
+                       h_s("/home/u"), h_s("bash"));
+    h_shell_candidates(h_s("/home/u"), h_s("/home/u"), h_s("/home/u"),
+                       h_s("fish"));
+    h_shell_candidates(h_s("/home/u"), h_s("/xdg"), h_s("/zdot"),
+                       h_s("tcsh"));
+    let services: Vec<Str> = Vec::new();
+    services.push(h_s("service-abc.json"));
+    let shell_files: Vec<Str> = Vec::new();
+    shell_files.push(h_s("/home/u/.bashrc"));
+    let removal: Vec<Str> = Vec::new();
+    removal.push(h_s("npm"));
+    removal.push(h_s("uninstall"));
+    removal.push(h_s("--global"));
+    removal.push(h_s("opencode-ai"));
+    let base: SdUninstallInput = SdUninstallInput {
+        has_method: true, method_: 1,
+        cache: h_s("/home/u/.cache/opencode"), cache_exists: true,
+        state: h_s("/home/u/.local/state/opencode"),
+        services: services, shell_files: shell_files,
+        has_removal: true, removal: removal,
+        exec_path: h_s("/usr/local/bin/opencode")
+    };
+    h_lines("uninstall_plan", sd_uninstall_plan_lines(base));
+    let curl_plan: SdUninstallInput = base;
+    curl_plan.method_ = 0;
+    curl_plan.has_removal = false;
+    curl_plan.removal = Vec::new();
+    h_lines("uninstall_plan_curl", sd_uninstall_plan_lines(curl_plan));
+    let unknown_plan: SdUninstallInput = base;
+    unknown_plan.has_method = false;
+    unknown_plan.cache_exists = false;
+    unknown_plan.services = Vec::new();
+    unknown_plan.shell_files = Vec::new();
+    unknown_plan.has_removal = false;
+    unknown_plan.removal = Vec::new();
+    h_lines("uninstall_plan_unknown",
+            sd_uninstall_plan_lines(unknown_plan));
+    h_lines("dry_run", sd_uninstall_dry_run_lines());
+    h_lines("cancelled", sd_uninstall_cancelled_lines());
+    h_line("confirm", sd_uninstall_confirm_message());
+    h_line("noninteractive", sd_uninstall_noninteractive_error());
+    h_lines("binary_removal", sd_uninstall_binary_removal_lines(
+        h_s("/usr/local/bin/opencode")));
+    h_lines("binary_removal", sd_uninstall_binary_removal_lines(
+        h_s("/home/o'brien/opencode")));
+}
+
+fn h_upgrade_uninstall() {
+    h_method_cases();
+    h_release_cases();
+    h_action_cases();
+    h_removal_cases();
+    h_upgrade_cmd_cases();
+    h_migration_cases();
+    h_vt_cases();
+    h_concise_cases();
+    h_format_error_cases();
+    h_uninstall_cases();
+}
+
+fn h_show_plan(label: Str, plan: SdUpgradePlan) {
+    if plan.kind == 0 {
+        h_line_str(label, sd_cat(h_s("error:"), plan.lines[0]));
+    } else if plan.kind == 1 {
+        h_raw_str(label, sd_cat(h_s("skipped|"), h_strs(plan.lines)));
+    } else {
+        h_raw_str(label, sd_cat(sd_cat(sd_cat(sd_cat(sd_cat(
+            h_s("run|"), h_strs(plan.lines)), h_s("|")),
+            sd_method_name(plan.method_)), h_s("|")), plan.version));
+    };
+}
+
+fn h_shell_candidates(home: Str, xdg: Str, zdot: Str, shell: Str) {
+    h_raw("shell_candidates", sd_cat(sd_cat(shell, h_s("|")),
+        h_strs(sd_shell_config_candidates(home, xdg, zdot, shell))));
+}

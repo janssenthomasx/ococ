@@ -232,4 +232,5 @@ members = [
     "service",
     "provider_openai",
     "snapshot",
+    "stats_debug",
 ]
