@@ -1,0 +1,1578 @@
+@import "../src/server_handlers.sla";
+
+// Differential harness mirroring tests/server_handlers_oracle.ml:
+// same cases, same call sequences, same printed format.
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < sh_len(s) {
+        let c: i64 = sh_byte(s, i);
+        if c == 92 {
+            out = str_cat(out, sh_s("\\\\"));
+        } else if c == 10 {
+            out = str_cat(out, sh_s("\\n"));
+        } else if c == 13 {
+            out = str_cat(out, sh_s("\\r"));
+        } else {
+            out = str_cat(out, sh_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_is_hex(c: i64) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+}
+
+fn h_normalize(s: Str) -> Str {
+    let out: Str = str_empty();
+    let n: i64 = sh_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let is_err: bool = false;
+        if i + 12 <= n && str_equal(sh_sub(s, i, 4), sh_s("err_")) {
+            if h_is_hex(sh_byte(s, i + 4)) && h_is_hex(sh_byte(s, i + 5)) && h_is_hex(sh_byte(s, i + 6)) && h_is_hex(sh_byte(s, i + 7)) && h_is_hex(sh_byte(s, i + 8)) && h_is_hex(sh_byte(s, i + 9)) && h_is_hex(sh_byte(s, i + 10)) && h_is_hex(sh_byte(s, i + 11)) {
+                is_err = true;
+            };
+        };
+        if is_err {
+            out = str_cat(out, sh_s("err_#"));
+            i = i + 12;
+        } else if i + 6 <= n && str_equal(sh_sub(s, i, 6), sh_s("\"pid\":")) {
+            out = str_cat(out, sh_s("\"pid\":4242"));
+            i = i + 6;
+            while i < n && sh_byte(s, i) >= 48 && sh_byte(s, i) <= 57 {
+                i = i + 1;
+            }
+        } else {
+            out = str_cat(out, sh_sub(s, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn h_print_resp(r: &Option<ShRes>) {
+    match r {
+        Some(res) => {
+            str_println(sh_cat(sh_s("STATUS "), sh_i64_str(res.resp.status)));
+            let i: i64 = 0;
+            while i < len(res.resp.headers) {
+                str_println(sh_cat4(sh_s("H "), res.resp.headers[i].k, sh_s(": "), res.resp.headers[i].v));
+                i = i + 1;
+            }
+            str_println(sh_cat(sh_s("BODY "), h_esc(h_normalize(res.resp.body))));
+        },
+        None => { str_println(sh_s("STATUS none")); }
+    }
+}
+
+fn h_pair_push(pairs: &Vec<ShPair>, k: Str, v: Str) {
+    pairs.push(ShPair { k: k, v: v });
+}
+
+fn h_pairs1(k: Str, v: Str) -> Vec<ShPair> {
+    let pairs: Vec<ShPair> = Vec::new();
+    h_pair_push(&pairs, k, v);
+    return pairs;
+}
+
+fn h_pairs2(k1: Str, v1: Str, k2: Str, v2: Str) -> Vec<ShPair> {
+    let pairs: Vec<ShPair> = Vec::new();
+    h_pair_push(&pairs, k1, v1);
+    h_pair_push(&pairs, k2, v2);
+    return pairs;
+}
+
+fn h_pairs3(k1: Str, v1: Str, k2: Str, v2: Str, k3: Str, v3: Str) -> Vec<ShPair> {
+    let pairs: Vec<ShPair> = Vec::new();
+    h_pair_push(&pairs, k1, v1);
+    h_pair_push(&pairs, k2, v2);
+    h_pair_push(&pairs, k3, v3);
+    return pairs;
+}
+
+fn h_req(params: Vec<ShPair>, query: Vec<ShPair>, headers: Vec<ShPair>, body: Str) -> ShReq {
+    return ShReq {
+        method_: sh_s("POST"),
+        path: sh_s("/api/session"),
+        params: params,
+        query: query,
+        headers: headers,
+        body: body
+    };
+}
+
+fn h_call_resp(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, operation: Str, req: &ShReq) -> Option<ShRes> {
+    return sh_handler(wc, wd, wt, wa, wb, req, operation);
+}
+
+fn h_call(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, operation: Str, req: &ShReq) {
+    let r: Option<ShRes> = h_call_resp(wc, wd, wt, wa, wb, operation, req);
+    h_print_resp(&r);
+}
+
+fn h_call_b(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, operation: Str, body: Str) {
+    let req: ShReq = h_req(Vec::new(), Vec::new(), Vec::new(), body);
+    h_call(wc, wd, wt, wa, wb, operation, &req);
+}
+
+fn h_call_p(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, operation: Str, params: Vec<ShPair>) {
+    let req: ShReq = h_req(params, Vec::new(), Vec::new(), str_empty());
+    h_call(wc, wd, wt, wa, wb, operation, &req);
+}
+
+fn h_call_pb(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, operation: Str, params: Vec<ShPair>, body: Str) {
+    let req: ShReq = h_req(params, Vec::new(), Vec::new(), body);
+    h_call(wc, wd, wt, wa, wb, operation, &req);
+}
+
+fn h_call_q(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, operation: Str, query: Vec<ShPair>) {
+    let req: ShReq = h_req(Vec::new(), query, Vec::new(), str_empty());
+    h_call(wc, wd, wt, wa, wb, operation, &req);
+}
+
+fn h_call_pq(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, operation: Str, params: Vec<ShPair>, query: Vec<ShPair>) {
+    let req: ShReq = h_req(params, query, Vec::new(), str_empty());
+    h_call(wc, wd, wt, wa, wb, operation, &req);
+}
+
+fn h_cursor_next(r: &Option<ShRes>) -> Str {
+    let result: Str = str_empty();
+    match r {
+        Some(res) => {
+            let parsed: Option<JsonT> = jsonm_parse(res.resp.body);
+            match parsed {
+                Some(v) => {
+                    let cursor: Option<JsonT> = sh_jfind(sh_s("cursor"), &v);
+                    match cursor {
+                        Some(c) => {
+                            let next: Option<Str> = sh_jfind_str(sh_s("next"), &c);
+                            match next {
+                                Some(s) => { result = s; },
+                                None => {}
+                            }
+                        },
+                        None => {}
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    return result;
+}
+
+
+fn h_fs_dir(wa: &ShScriptsA, path: Str) {
+    let entry: ShFsEntry = ShFsEntry { path: path, is_dir: true };
+    wa.fs.push(entry);
+}
+
+fn h_fs_file(wa: &ShScriptsA, path: Str) {
+    let entry: ShFsEntry = ShFsEntry { path: path, is_dir: false };
+    wa.fs.push(entry);
+    wa.scan_files.push(path);
+}
+
+fn h_seed_fs(wa: &ShScriptsA) {
+    h_fs_dir(wa, sh_s("/tmp/shfix"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/work"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/home"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/proj"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/proj/.git"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/proj/sub"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/proj2"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/proj2/.git"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/plain"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/skills"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/skills/alpha"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/skills/alpha/scripts"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/skills/alpha/ref"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/skills/beta"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/skills/node_modules"));
+    h_fs_dir(wa, sh_s("/tmp/shfix/skills/node_modules/x"));
+    h_fs_file(wa, sh_s("/tmp/shfix/proj/.git/HEAD"));
+    h_fs_file(wa, sh_s("/tmp/shfix/proj2/.git/HEAD"));
+    h_fs_file(wa, sh_s("/tmp/shfix/plain/file.txt"));
+    h_fs_file(wa, sh_s("/tmp/shfix/skills/alpha/SKILL.md"));
+    h_fs_file(wa, sh_s("/tmp/shfix/skills/alpha/scripts/run.sh"));
+    h_fs_file(wa, sh_s("/tmp/shfix/skills/alpha/ref/note.md"));
+    h_fs_file(wa, sh_s("/tmp/shfix/skills/beta/SKILL.md"));
+    h_fs_file(wa, sh_s("/tmp/shfix/skills/node_modules/x/SKILL.md"));
+    wa.zoneinfo.push(sh_s("UTC"));
+    wa.zoneinfo.push(sh_s("GMT"));
+    wa.zoneinfo.push(sh_s("Etc/UTC"));
+    wa.zoneinfo.push(sh_s("Asia/Shanghai"));
+    wa.zoneinfo.push(sh_s("Asia/Tokyo"));
+    wa.zoneinfo.push(sh_s("EST"));
+    wa.zoneinfo.push(sh_s("EST5EDT"));
+    wa.zoneinfo.push(sh_s("America/New_York"));
+    wa.zoneinfo.push(sh_s("Europe/London"));
+    h_pair_push(&wa.tz_offsets, sh_s("UTC"), sh_s("0"));
+    h_pair_push(&wa.tz_offsets, sh_s("GMT"), sh_s("0"));
+    h_pair_push(&wa.tz_offsets, sh_s("Etc/UTC"), sh_s("0"));
+    h_pair_push(&wa.tz_offsets, sh_s("Asia/Shanghai"), sh_s("480"));
+    h_pair_push(&wa.tz_offsets, sh_s("Asia/Tokyo"), sh_s("540"));
+    h_pair_push(&wa.tz_offsets, sh_s("EST"), sh_s("-300"));
+    h_pair_push(&wa.tz_offsets, sh_s("America/New_York"), sh_s("-240"));
+    h_pair_push(&wa.tz_offsets, sh_s("Europe/London"), sh_s("60"));
+}
+
+fn h_seed_world(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB) {
+    h_seed_ctx(wb);
+    h_seed_fs(wa);
+}
+
+fn h_seed_ctx(wb: &ShScriptsB) {
+    wb.ctx_version = sh_s("9.9.9");
+    wb.ctx_hostname = Some(sh_s("testhost"));
+    wb.ctx_urls.push(sh_s("http://127.0.0.1:4096"));
+    wb.has_compaction_wake = true;
+    wb.has_prompt_wake = true;
+    wb.has_on_enqueued = true;
+    wb.has_prompt_wake_inbox = true;
+    wb.has_on_skill = true;
+    wb.has_persist = true;
+}
+
+fn h_seed_session(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, id: Str, parent: Option<Str>, project: Option<Str>, agent: Option<Str>, title: Option<Str>, loc_dir: Option<Str>, subpath: Option<Str>) -> i64 {
+    let has_location: bool = false;
+    let directory: Str = str_empty();
+    match loc_dir {
+        Some(d) => { has_location = true; directory = d; },
+        None => {}
+    }
+    return sh_store_create(wc, wd, wt, wa, wb, Some(id), parent, project, agent, None, title, has_location, directory, None, subpath, false, Vec::new(), 0 - 1);
+}
+
+fn h_sess_index(wt: &ShTables, sid: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(wt.sessions) {
+        if str_equal(wt.sessions[i].id, sid) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn h_add_user(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, sid: Str, id: Str, text: Str) {
+    let si: i64 = h_sess_index(wt, sid);
+    let m: ShMsg = sh_msg_user(wc, wd, wt, wa, wb, Some(id), None, None, None, None, None, text);
+    sh_sess_add_message(wc, wd, wt, wa, wb, &wt.sessions[si], m);
+}
+
+fn h_text_part(text: Str) -> ShPart {
+    let p: ShPart = sh_part_empty();
+    p.kind = 0;
+    p.text = text;
+    return p;
+}
+
+fn h_add_asst_text(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, sid: Str, id: Str, text: Str, time_completed: Option<i64>) {
+    let si: i64 = h_sess_index(wt, sid);
+    let parts: Vec<ShPart> = Vec::new();
+    sh_parts_push(&parts, h_text_part(text));
+    let m: ShMsg = sh_msg_assistant(wc, wd, wt, wa, wb, sh_s("build"), sh_model_ref(sh_s("m1"), sh_s("prov"), None), parts);
+    m.id = id;
+    m.time_completed = time_completed;
+    sh_sess_add_message(wc, wd, wt, wa, wb, &wt.sessions[si], m);
+}
+
+// ---------- state dump ----------
+
+fn h_sort_strs(items: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(items[i]);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(out) {
+        let v: Str = out[i];
+        let j: i64 = i - 1;
+        while j >= 0 && sh_str_cmp(out[j], v) > 0 {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = v;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_dump_a(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB) {
+    let i: i64 = 0;
+    while i < len(wt.sessions) {
+        str_println(sh_cat(sh_s("SES "), json_t_to_string(sh_info_json(wc, wd, wt, wa, wb, i))));
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(wt.sessions) {
+        let msgs: Vec<ShMsg> = sh_sess_msgs_of(wc, wd, wt, wa, wb, &wt.sessions[i]);
+        let j: i64 = 0;
+        while j < len(msgs) {
+            let mj: Json = sh_msg_to_mj(wc, wd, wt, wa, wb, &msgs[j]);
+            str_println(sh_cat4(sh_s("MSG "), wt.sessions[i].id, sh_s(" "), json_t_to_string(sh_mj_to_jt(&mj))));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(wt.sessions) {
+        let j: i64 = 0;
+        while j < len(wt.inbox) {
+            if str_equal(wt.inbox[j].session_id, wt.sessions[i].id) {
+                str_println(sh_cat(sh_s("INBOX "), json_t_to_string(sh_inbox_item_json(wc, wd, wt, wa, wb, &wt.inbox[j]))));
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(wt.form_order) {
+        let j: i64 = 0;
+        while j < len(wt.forms) {
+            if str_equal(wt.forms[j].id, wt.form_order[i]) {
+                str_println(sh_cat(sh_s("FORM "), json_t_to_string(sh_form_detail_json(wc, wd, wt, wa, wb, &wt.forms[j]))));
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(wt.perm_pending) {
+        if !wt.perm_pending[i].answered {
+            str_println(sh_cat(sh_s("PERM "), json_t_to_string(sh_perm_request_json(wc, wd, wt, wa, wb, &wt.perm_pending[i].request))));
+        };
+        i = i + 1;
+    }
+}
+
+fn h_dump_b(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB) {
+    let i: i64 = 0;
+    while i < len(wd.events) {
+        let line: Str = sh_cat4(sh_s("EVT "), wd.events[i].type_, sh_s(" "), json_t_to_string(sh_jpool_get(wc, wd, wt, wa, wb, wd.events[i].data_idx)));
+        if wd.events[i].has_id {
+            line = sh_cat3(line, sh_s(" id="), wd.events[i].id);
+        };
+        str_println(line);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(wt.sessions) {
+        let j: i64 = 0;
+        while j < len(wt.env_vars) {
+            if str_equal(wt.env_vars[j].session_id, wt.sessions[i].id) {
+                let k: i64 = 0;
+                while k < len(wt.env_vars[j].vars) {
+                    str_println(sh_cat4(sh_s("ENV "), wt.sessions[i].id, sh_s(" "), sh_cat3(wt.env_vars[j].vars[k].k, sh_s("="), wt.env_vars[j].vars[k].v)));
+                    k = k + 1;
+                }
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(wt.sessions) {
+        let j: i64 = 0;
+        while j < len(wt.instruction_entries) {
+            if str_equal(wt.instruction_entries[j].session_id, wt.sessions[i].id) {
+                h_dump_instr(wc, wd, wt, wa, wb, wt.sessions[i].id, wt.instruction_entries[j].entries_idx);
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(wa.opened) {
+        str_println(sh_cat(sh_s("LOC "), wa.opened[i].dir));
+        i = i + 1;
+    }
+    h_dump_bg(wc, wd, wt, wa, wb);
+    let exec_sorted: Vec<Str> = h_sort_strs(&wt.exec_active);
+    i = 0;
+    while i < len(exec_sorted) {
+        str_println(sh_cat(sh_s("EXEC "), exec_sorted[i]));
+        i = i + 1;
+    }
+    let active_sorted: Vec<Str> = h_sort_strs(&wt.active);
+    i = 0;
+    while i < len(active_sorted) {
+        str_println(sh_cat(sh_s("ACTIVE "), active_sorted[i]));
+        i = i + 1;
+    }
+    str_println(sh_cat4(sh_s("CTR id="), sh_i64_str(wd.id_counter), sh_s(" now="), sh_i64_str(wd.now_counter)));
+}
+
+fn h_dump_instr(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, sid: Str, entries_idx: i64) {
+    let fields: Vec<JsonTField> = sh_jpool_fields(wc, wd, wt, wa, wb, entries_idx);
+    let order: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        order.push(i);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(order) {
+        let v: i64 = order[i];
+        let j: i64 = i - 1;
+        while j >= 0 && sh_str_cmp(fields[order[j]].key, fields[v].key) > 0 {
+            order[j + 1] = order[j];
+            j = j - 1;
+        }
+        order[j + 1] = v;
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(order) {
+        str_println(sh_cat4(sh_s("INSTR "), sid, sh_s(" "), sh_cat3(fields[order[i]].key, sh_s(" "), json_t_to_string(fields[order[i]].value))));
+        i = i + 1;
+    }
+}
+
+fn h_dump_bg(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB) {
+    let order: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(wa.bg_entries) {
+        order.push(i);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(order) {
+        let v: i64 = order[i];
+        let j: i64 = i - 1;
+        while j >= 0 && sh_str_cmp(wa.bg_entries[order[j]].id, wa.bg_entries[v].id) > 0 {
+            order[j + 1] = order[j];
+            j = j - 1;
+        }
+        order[j + 1] = v;
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(order) {
+        let flag: Str = if wa.bg_entries[order[i]].flagged { sh_s("true") } else { sh_s("false") };
+        str_println(sh_cat4(sh_s("BG "), wa.bg_entries[order[i]].id, sh_s(" "), flag));
+        i = i + 1;
+    }
+}
+
+
+// ---------- group 2 helpers ----------
+
+fn h_json_items(text: Str) -> Vec<JsonT> {
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    return match parsed {
+        Some(v) => { sh_jitems(&v) },
+        None => { Vec::new() }
+    };
+}
+
+fn h_json_obj(text: Str) -> JsonT {
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    return match parsed {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn h_add_asst_snap(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, sid: Str, id: Str, text: Str, time_completed: Option<i64>, snap_start: Option<Str>, snap_end: Option<Str>, snap_files: Vec<Str>, has_files: bool) {
+    let si: i64 = h_sess_index(wt, sid);
+    let parts: Vec<ShPart> = Vec::new();
+    sh_parts_push(&parts, h_text_part(text));
+    let m: ShMsg = sh_msg_assistant(wc, wd, wt, wa, wb, sh_s("build"), sh_model_ref(sh_s("m1"), sh_s("prov"), None), parts);
+    m.id = id;
+    m.time_completed = time_completed;
+    m.has_snapshot = true;
+    m.snap_start = snap_start;
+    m.snap_end = snap_end;
+    if has_files {
+        m.has_snap_files = true;
+        m.snap_files_idx = sh_strpool_put(wc, wd, wt, wa, wb, snap_files);
+    };
+    sh_sess_add_message(wc, wd, wt, wa, wb, &wt.sessions[si], m);
+}
+
+fn h_strs2(a: Str, b: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+fn h_strs1(a: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_snap_capture(wa: &ShScriptsA, value: Option<Str>) {
+    let entry: ShOptStr = ShOptStr { has: false, v: str_empty() };
+    match value {
+        Some(v) => { entry.has = true; entry.v = v; },
+        None => {}
+    }
+    wa.snap_captures.push(entry);
+}
+
+fn h_snap_diff_ok(wa: &ShScriptsA, diffs: Vec<ShFileDiff>) {
+    let entry: ShSnapDiffRes = ShSnapDiffRes { ok: true, diffs: diffs, error: str_empty() };
+    wa.snap_diffs.push(entry);
+}
+
+fn h_fdiff(file: Str, patch: Str, additions: i64, deletions: i64, status: Str) -> ShFileDiff {
+    return ShFileDiff { file: file, patch: patch, additions: additions, deletions: deletions, status: status };
+}
+
+fn h_attach_snapshot(wa: &ShScriptsA) {
+    wa.snap_attached = true;
+}
+
+fn h_mark_deep_active(wt: &ShTables, sid: Str) {
+    wt.active.push(sid);
+}
+
+fn h_mark_exec_active(wt: &ShTables, sid: Str) {
+    wt.exec_active.push(sid);
+}
+
+fn h_seed_closed(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB) {
+    let si: i64 = h_seed_session(wc, wd, wt, wa, wb, sh_s("ses_closed"), None, None, None, None, None, None);
+    let marker: Vec<JsonTField> = Vec::new();
+    sh_jpush(&marker, sh_s("childID"), sh_jstr(sh_s("ses_closed")));
+    sh_jpush(&marker, sh_s("structured"), JsonT::JBool(true));
+    sh_jpush(&marker, sh_s("closed"), JsonT::JBool(true));
+    let fields: Vec<JsonTField> = Vec::new();
+    sh_jpush(&fields, sh_s("codemodeAgent"), sh_jobj(marker));
+    sh_sess_set_metadata(wc, wd, wt, wa, wb, &wt.sessions[si], fields);
+}
+
+fn h_seed_agents(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB) {
+    wb.ctx_agents_idx = sh_jpool_put_items(wc, wd, wt, wa, wb, h_json_items(sh_s("[{\"id\":\"build\",\"permissions\":[{\"action\":\"read\",\"resource\":\"*\",\"effect\":\"allow\"},{\"action\":\"edit\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"bash\",\"resource\":\"*\",\"effect\":\"ask\"}]}]")));
+}
+
+fn h_seed_policies(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, text: Str) {
+    wb.policies_idx = sh_jpool_put_items(wc, wd, wt, wa, wb, h_json_items(text));
+}
+
+fn h_seed_saved(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, text: Str) {
+    let entry: ShCollection = ShCollection { name: sh_s("permission_saved"), items_idx: sh_jpool_put_items(wc, wd, wt, wa, wb, h_json_items(text)) };
+    wt.collections.push(entry);
+}
+
+fn h_seed_permissions(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB, sid: Str, text: Str) {
+    let si: i64 = h_sess_index(wt, sid);
+    wt.sessions[si].permissions_idx = sh_jpool_put_items(wc, wd, wt, wa, wb, h_json_items(text));
+}
+
+fn h_pattern(wa: &ShScriptsA, pattern: Str, value: Str, kind: i64) {
+    let entry: ShPatternRes = ShPatternRes { pattern: pattern, value: value, kind: kind };
+    wa.pattern_results.push(entry);
+}
+
+fn h_mark_stopping(wt: &ShTables, sid: Str) {
+    h_pair_push(&wt.stopping, sid, sh_s("1"));
+}
+
+fn h_unmark_stopping(wt: &ShTables, sid: Str) {
+    let i: i64 = 0;
+    while i < len(wt.stopping) {
+        if str_equal(wt.stopping[i].k, sid) {
+            wt.stopping[i].v = sh_s("0");
+        };
+        i = i + 1;
+    }
+}
+
+fn h_case_end(wc: &ShCore, wd: &ShCoreB, wt: &ShTables, wa: &ShScriptsA, wb: &ShScriptsB) {
+    str_println(sh_s("LOG"));
+    let i: i64 = 0;
+    while i < len(wd.log) {
+        str_println(sh_cat(sh_s("L "), h_esc(wd.log[i])));
+        i = i + 1;
+    }
+    str_println(sh_s("STATE"));
+    h_dump_a(wc, wd, wt, wa, wb);
+    h_dump_b(wc, wd, wt, wa, wb);
+}
+
+// ================= group 1 =================
+
+fn case_server_info() {
+    str_println(sh_s("CASE server_info"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("server.info"), str_empty());
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_create_basic() {
+    str_println(sh_s("CASE create_basic"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"title\":\"Hello\"}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"id\":\"ses_custom\"}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"id\":\"ses_custom\"}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_create_parent() {
+    str_println(sh_s("CASE create_parent"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_p"), None, None, Some(sh_s("build")), Some(sh_s("Parent")), Some(sh_s("/tmp/shfix/proj")), None);
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"parentID\":\"ses_p\"}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"parentID\":\"ses_missing\"}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_create_location() {
+    str_println(sh_s("CASE create_location"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"location\":{\"directory\":\"/tmp/shfix/proj\"}}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"location\":{\"directory\":\"/tmp/shfix/proj/sub\",\"workspaceID\":\"ws1\"}}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"location\":{\"directory\":\"relative\"}}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"location\":{\"directory\":\"\"}}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"location\":5}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_create_fields() {
+    str_println(sh_s("CASE create_fields"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"model\":{\"id\":\"m1\",\"providerID\":\"prov\",\"variant\":\"v1\"},\"agent\":\"build\",\"metadata\":{\"k\":\"v\",\"n\":3},\"permissions\":[{\"action\":\"read\",\"resource\":\"*\",\"effect\":\"allow\"}]}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"model\":{\"id\":\"m1\"}}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"model\":{\"providerID\":\"p\"}}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"model\":{\"id\":5,\"providerID\":\"p\"}}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"model\":5}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("{\"title\":5}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("not json"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), sh_s("[1,2]"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.create"), str_empty());
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_get_basic() {
+    str_println(sh_s("CASE get_basic"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, Some(sh_s("Alpha")), None, None);
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.get"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.get"), h_pairs1(sh_s("sessionID"), sh_s("ses_nope")));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.get"), str_empty());
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.get"), h_pairs1(sh_s("sessionID"), sh_s("bad")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_list_basic() {
+    str_println(sh_s("CASE list_basic"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, Some(sh_s("Alpha")), None, None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_b"), None, None, None, Some(sh_s("Beta")), None, None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_c"), Some(sh_s("ses_a")), None, None, Some(sh_s("Child")), None, None);
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), str_empty());
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("order"), sh_s("asc")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("limit"), sh_s("2")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("parentID"), sh_s("null")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("parentID"), sh_s("ses_a")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("search"), sh_s("alp")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("search"), sh_s("zzz")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_list_cursor() {
+    str_println(sh_s("CASE list_cursor"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, Some(sh_s("Alpha")), None, None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_b"), None, None, None, Some(sh_s("Beta")), None, None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_c"), None, None, None, Some(sh_s("Gamma")), None, None);
+    let req: ShReq = h_req(Vec::new(), h_pairs1(sh_s("limit"), sh_s("2")), Vec::new(), str_empty());
+    let resp: Option<ShRes> = h_call_resp(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), &req);
+    h_print_resp(&resp);
+    let next_cursor: Str = h_cursor_next(&resp);
+    str_println(sh_cat(sh_s("CURSOR "), next_cursor));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("cursor"), next_cursor));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("cursor"), sh_s("garbage!!")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("cursor"), sh_s("aGVsbG8")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_list_errors() {
+    str_println(sh_s("CASE list_errors"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("limit"), sh_s("0")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("limit"), sh_s("-3")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("limit"), sh_s("abc")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("limit"), sh_s("2.5")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("limit"), sh_s("1e3")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("order"), sh_s("up")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("parentID"), sh_s("xyz")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("archived"), sh_s("yes")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs2(sh_s("limit"), sh_s("1"), sh_s("limit"), sh_s("2")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs3(sh_s("limit"), sh_s("1"), sh_s("limit"), sh_s("2"), sh_s("order"), sh_s("up")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs3(sh_s("order"), sh_s("up"), sh_s("limit"), sh_s("1"), sh_s("limit"), sh_s("2")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_list_filters() {
+    str_println(sh_s("CASE list_filters"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, Some(sh_s("proj1")), None, Some(sh_s("Alpha")), Some(sh_s("/tmp/shfix/proj")), None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_b"), None, Some(sh_s("proj2")), None, Some(sh_s("Beta")), Some(sh_s("/tmp/shfix/proj2")), None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_c"), None, Some(sh_s("proj1")), None, Some(sh_s("Gamma")), Some(sh_s("/tmp/shfix/proj")), Some(sh_s("sub")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("directory"), sh_s("/tmp/shfix/proj")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("project"), sh_s("proj1")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs2(sh_s("project"), sh_s("proj1"), sh_s("subpath"), sh_s("sub")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs2(sh_s("project"), sh_s("proj1"), sh_s("subpath"), str_empty()));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("subpath"), sh_s("sub")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("archived"), sh_s("true")));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.update"), h_pairs1(sh_s("sessionID"), sh_s("ses_b")), sh_s("{\"archived\":true}"));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("archived"), sh_s("true")));
+    h_call_q(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), h_pairs1(sh_s("archived"), sh_s("false")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_update_basic() {
+    str_println(sh_s("CASE update_basic"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, Some(sh_s("Alpha")), None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.update"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"title\":\"Renamed\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.update"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"title\":\"\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.update"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"metadata\":{\"x\":1}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.update"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"metadata\":{}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.update"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"permissions\":[{\"action\":\"edit\",\"resource\":\"*\",\"effect\":\"deny\"}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.update"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"archived\":true}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.update"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"archived\":true}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.update"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"archived\":false}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.update"), h_pairs1(sh_s("sessionID"), sh_s("ses_missing")), sh_s("{\"title\":\"x\"}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.get"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_remove_basic() {
+    str_println(sh_s("CASE remove_basic"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_b"), Some(sh_s("ses_a")), None, None, None, None, None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_c"), Some(sh_s("ses_b")), None, None, None, None, None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_d"), None, None, None, None, None, None);
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.remove"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.remove"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.list"), str_empty());
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_switch_agent_model() {
+    str_println(sh_s("CASE switch_agent_model"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, Some(sh_s("build")), None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.switchAgent"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"agent\":\"plan\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.switchAgent"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"agent\":\"plan\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.switchAgent"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.switchModel"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"model\":{\"id\":\"m1\",\"providerID\":\"prov\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.switchModel"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"model\":{\"id\":\"m2\",\"providerID\":\"prov\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.switchModel"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"model\":{\"id\":\"m2\",\"providerID\":\"prov\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.switchModel"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+// ================= group 1b =================
+
+fn case_prompt_basic() {
+    str_println(sh_s("CASE prompt_basic"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"text\":\"hello\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"text\":\"queued\",\"delivery\":\"queue\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"text\":\"no resume\",\"resume\":false}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"msg_fixed\",\"text\":\"fixed id\"}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_prompt_idempotent() {
+    str_println(sh_s("CASE prompt_idempotent"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_b"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"msg_x\",\"text\":\"first\",\"resume\":false}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"msg_x\",\"text\":\"second\",\"resume\":false}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_b")), sh_s("{\"id\":\"msg_x\",\"text\":\"other\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"msg_y\",\"text\":\"stored\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"msg_y\",\"text\":\"stored again\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_b")), sh_s("{\"id\":\"msg_y\",\"text\":\"cross\"}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_prompt_errors() {
+    str_println(sh_s("CASE prompt_errors"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"text\":\"x\",\"delivery\":\"later\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"text\":\"x\",\"delivery\":null}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_missing")), sh_s("{\"text\":\"x\"}"));
+    h_call_b(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), sh_s("{\"text\":\"x\"}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_prompt_attachments() {
+    str_println(sh_s("CASE prompt_attachments"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"text\":\"with files\",\"files\":[{\"uri\":\"file:///tmp/a.txt\",\"source\":{\"type\":\"uri\",\"uri\":\"file:///tmp/a.txt\"},\"name\":\"a.txt\"}],\"agents\":[{\"name\":\"build\"}],\"metadata\":{\"k\":\"v\"}}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_messages_basic() {
+    str_println(sh_s("CASE messages_basic"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_1"), sh_s("first"));
+    h_add_asst_text(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_2"), sh_s("reply"), Some(1700000005000));
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_3"), sh_s("second"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs1(sh_s("order"), sh_s("asc")));
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs1(sh_s("limit"), sh_s("2")));
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs1(sh_s("type"), sh_s("user")));
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs1(sh_s("type"), sh_s("assistant")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.message"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("messageID"), sh_s("msg_2")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.message"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("messageID"), sh_s("msg_nope")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_messages_cursor() {
+    str_println(sh_s("CASE messages_cursor"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_1"), sh_s("one"));
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_2"), sh_s("two"));
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_3"), sh_s("three"));
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_4"), sh_s("four"));
+    let req: ShReq = h_req(h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs1(sh_s("limit"), sh_s("2")), Vec::new(), str_empty());
+    let resp: Option<ShRes> = h_call_resp(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), &req);
+    h_print_resp(&resp);
+    let next_cursor: Str = h_cursor_next(&resp);
+    str_println(sh_cat(sh_s("CURSOR "), next_cursor));
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs1(sh_s("cursor"), next_cursor));
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs2(sh_s("cursor"), next_cursor, sh_s("order"), sh_s("asc")));
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs1(sh_s("cursor"), sh_s("junk")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_messages_errors() {
+    str_println(sh_s("CASE messages_errors"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs1(sh_s("limit"), sh_s("0")));
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs1(sh_s("limit"), sh_s("201")));
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs1(sh_s("limit"), sh_s("abc")));
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs1(sh_s("order"), sh_s("sideways")));
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs1(sh_s("type"), sh_s("bogus")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.messages"), h_pairs1(sh_s("sessionID"), sh_s("ses_missing")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+
+// ================= group 2 =================
+
+fn case_fork_basic() {
+    str_println(sh_s("CASE fork_basic"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, Some(sh_s("Work")), None, None);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_1"), sh_s("one"));
+    h_add_asst_text(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_2"), sh_s("reply"), Some(1700000005000));
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_3"), sh_s("two"));
+    h_add_asst_text(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_4"), sh_s("pending"), None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_e"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.fork"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.fork"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"before\":\"msg_3\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.fork"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"before\":\"msg_2\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.fork"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"before\":\"msg_nope\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.fork"), h_pairs1(sh_s("sessionID"), sh_s("ses_e")), sh_s("{}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.fork"), h_pairs1(sh_s("sessionID"), sh_s("ses_missing")), sh_s("{}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_fork_title() {
+    str_println(sh_s("CASE fork_title"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, Some(sh_s("Work (fork #1)")), None, None);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_1"), sh_s("one"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.fork"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{}"));
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_b"), None, None, None, Some(sh_s("Plan (fork #x)")), None, None);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_b"), sh_s("msg_1"), sh_s("one"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.fork"), h_pairs1(sh_s("sessionID"), sh_s("ses_b")), sh_s("{}"));
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_c"), None, None, None, None, None, None);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_c"), sh_s("msg_1"), sh_s("one"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.fork"), h_pairs1(sh_s("sessionID"), sh_s("ses_c")), sh_s("{}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_move_basic() {
+    str_println(sh_s("CASE move_basic"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_pair_push(&wa.project_ids, sh_s("/tmp/shfix/proj"), sh_s("proj1"));
+    h_pair_push(&wa.project_ids, sh_s("/tmp/shfix/proj/sub"), sh_s("proj1"));
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.move"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"directory\":\"/tmp/shfix/proj\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.move"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"directory\":\"/tmp/shfix/proj/sub\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.move"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"directory\":\"relative\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.move"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"directory\":\"/tmp/shfix/plain/file.txt\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.move"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"directory\":\"~/proj\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.move"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.move"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"directory\":\"/tmp/shfix/proj\",\"delivery\":\"bogus\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.move"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"directory\":\"/tmp/shfix/proj\",\"delivery\":null}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.move"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"directory\":\"  /tmp/shfix/proj2  \"}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_move_children() {
+    str_println(sh_s("CASE move_children"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, Some(sh_s("/tmp/shfix/proj")), None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_c"), Some(sh_s("ses_a")), None, None, None, Some(sh_s("/tmp/shfix/proj")), None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_d"), Some(sh_s("ses_a")), None, None, None, Some(sh_s("/tmp/shfix/proj2")), None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_g"), Some(sh_s("ses_c")), None, None, None, Some(sh_s("/tmp/shfix/proj")), None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.move"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"directory\":\"/tmp/shfix/proj2\"}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_move_active() {
+    str_println(sh_s("CASE move_active"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, Some(sh_s("/tmp/shfix/proj")), None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_c"), Some(sh_s("ses_a")), None, None, None, Some(sh_s("/tmp/shfix/proj")), None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_x"), None, None, None, None, Some(sh_s("/tmp/shfix/gone")), None);
+    h_mark_deep_active(&wt, sh_s("ses_a"));
+    h_mark_deep_active(&wt, sh_s("ses_x"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.move"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"directory\":\"/tmp/shfix/proj2\",\"delivery\":\"queue\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.move"), h_pairs1(sh_s("sessionID"), sh_s("ses_x")), sh_s("{\"directory\":\"/tmp/shfix/proj\"}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_compact_basic() {
+    str_println(sh_s("CASE compact_basic"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_1"), sh_s("one"));
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_2"), sh_s("two"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.compact"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.compact"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.compact"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"msg_c1\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.compact"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"msg_1\"}"));
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_b"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.compact"), h_pairs1(sh_s("sessionID"), sh_s("ses_b")), sh_s("{\"delivery\":\"queue\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.compact"), h_pairs1(sh_s("sessionID"), sh_s("ses_b")), sh_s("{\"id\":\"msg_1\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.compact"), h_pairs1(sh_s("sessionID"), sh_s("ses_missing")), sh_s("{}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_revert_stage() {
+    str_println(sh_s("CASE revert_stage"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_attach_snapshot(&wa);
+    h_snap_capture(&wa, Some(sh_s("orig1")));
+    h_snap_capture(&wa, Some(sh_s("cur1")));
+    let diffs: Vec<ShFileDiff> = Vec::new();
+    diffs.push(h_fdiff(sh_s("b.txt"), sh_s("@@ -1 +1 @@"), 1, 1, sh_s("modified")));
+    diffs.push(h_fdiff(sh_s("c.txt"), sh_s("@@ -0 +2 @@"), 2, 0, sh_s("added")));
+    h_snap_diff_ok(&wa, diffs);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_1"), sh_s("one"));
+    h_add_asst_snap(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_2"), sh_s("r1"), Some(1700000005000), Some(sh_s("s1")), Some(sh_s("e1")), h_strs2(sh_s("a.txt"), sh_s("b.txt")), true);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_3"), sh_s("two"));
+    h_add_asst_snap(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_4"), sh_s("r2"), Some(1700000009000), Some(sh_s("s2")), Some(sh_s("e2")), h_strs2(sh_s("b.txt"), sh_s("c.txt")), true);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_5"), sh_s("three"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.stage"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"messageID\":\"msg_3\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.stage"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"messageID\":\"msg_1\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.stage"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"messageID\":\"msg_nope\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.stage"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.stage"), h_pairs1(sh_s("sessionID"), sh_s("ses_missing")), sh_s("{\"messageID\":\"msg_1\"}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_revert_stage_files_false() {
+    str_println(sh_s("CASE revert_stage_files_false"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_attach_snapshot(&wa);
+    h_snap_capture(&wa, Some(sh_s("orig1")));
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_1"), sh_s("one"));
+    h_add_asst_snap(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_2"), sh_s("r1"), Some(1700000005000), Some(sh_s("s1")), None, h_strs1(sh_s("a.txt")), true);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.stage"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"messageID\":\"msg_1\",\"files\":false}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_revert_stage_no_service() {
+    str_println(sh_s("CASE revert_stage_no_service"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_1"), sh_s("one"));
+    h_add_asst_snap(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_2"), sh_s("r1"), Some(1700000005000), Some(sh_s("s1")), None, h_strs1(sh_s("a.txt")), true);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.stage"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"messageID\":\"msg_1\"}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_revert_clear_commit() {
+    str_println(sh_s("CASE revert_clear_commit"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_attach_snapshot(&wa);
+    h_snap_capture(&wa, Some(sh_s("orig1")));
+    h_snap_capture(&wa, Some(sh_s("cur1")));
+    let diffs: Vec<ShFileDiff> = Vec::new();
+    diffs.push(h_fdiff(sh_s("a.txt"), sh_s("@@ -1 +1 @@"), 1, 1, sh_s("modified")));
+    h_snap_diff_ok(&wa, diffs);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_1"), sh_s("one"));
+    h_add_asst_snap(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_2"), sh_s("r1"), Some(1700000005000), Some(sh_s("s1")), Some(sh_s("e1")), h_strs1(sh_s("a.txt")), true);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_3"), sh_s("two"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.stage"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"messageID\":\"msg_1\"}"));
+    sh_admit(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_keep"), sh_s("user"), h_json_obj(sh_s("{\"text\":\"keep\"}")), sh_s("steer"), 0);
+    sh_admit(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_drop"), sh_s("user"), h_json_obj(sh_s("{\"text\":\"drop\"}")), sh_s("steer"), 2);
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.clear"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.commit"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.stage"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"messageID\":\"msg_3\"}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.commit"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.clear"), h_pairs1(sh_s("sessionID"), sh_s("ses_missing")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_revert_busy() {
+    str_println(sh_s("CASE revert_busy"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_add_user(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("msg_1"), sh_s("one"));
+    h_mark_deep_active(&wt, sh_s("ses_a"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.stage"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"messageID\":\"msg_1\"}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.clear"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.revert.commit"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_inbox_ops() {
+    str_println(sh_s("CASE inbox_ops"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_b"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"msg_i1\",\"text\":\"first\",\"resume\":false}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"msg_i2\",\"text\":\"second\",\"delivery\":\"queue\",\"resume\":false}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.inbox.list"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.inbox.update"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("inboxID"), sh_s("msg_i1")), sh_s("{\"delivery\":\"queue\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.inbox.update"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("inboxID"), sh_s("msg_i1")), sh_s("{\"delivery\":\"queue\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.inbox.update"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("inboxID"), sh_s("msg_i1")), sh_s("{}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.inbox.update"), h_pairs2(sh_s("sessionID"), sh_s("ses_b"), sh_s("inboxID"), sh_s("msg_i1")), sh_s("{\"delivery\":\"steer\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.inbox.update"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("inboxID"), sh_s("msg_i1")), sh_s("{\"delivery\":\"bogus\"}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.inbox.cancel"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("inboxID"), sh_s("msg_i2")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.inbox.cancel"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("inboxID"), sh_s("msg_i2")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.inbox.cancel"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.inbox.list"), h_pairs1(sh_s("sessionID"), sh_s("ses_missing")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_form_create_list() {
+    str_println(sh_s("CASE form_create_list"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_b"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"title\":\"Survey\",\"fields\":[{\"key\":\"name\",\"type\":\"string\",\"required\":true},{\"key\":\"age\",\"type\":\"integer\"}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"frm_custom\",\"title\":\"Second\",\"metadata\":{\"src\":\"test\"},\"fields\":[{\"key\":\"ok\",\"type\":\"boolean\"}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"frm_custom\",\"title\":\"Dup\",\"fields\":[{\"key\":\"ok\",\"type\":\"boolean\"}]}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.list"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.list"), h_pairs1(sh_s("sessionID"), sh_s("ses_b")));
+    let empty_req: ShReq = h_req(Vec::new(), Vec::new(), Vec::new(), sh_s(""));
+    h_call(&wc, &wd, &wt, &wa, &wb, sh_s("form.list"), &empty_req);
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.get"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_custom")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.get"), h_pairs2(sh_s("sessionID"), sh_s("ses_b"), sh_s("formID"), sh_s("frm_custom")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.get"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_nope")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.get"), h_pairs2(sh_s("sessionID"), sh_s("ses_missing"), sh_s("formID"), sh_s("frm_custom")));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_missing")), sh_s("{\"title\":\"T\",\"fields\":[{\"key\":\"a\",\"type\":\"string\"}]}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_form_create_invalid() {
+    str_println(sh_s("CASE form_create_invalid"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"title\":\"T\",\"fields\":[]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"title\":\"T\",\"fields\":[{\"key\":\"a\",\"type\":\"string\"},{\"key\":\"a\",\"type\":\"string\"}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"title\":\"T\",\"fields\":[{\"type\":\"string\"}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"title\":\"T\",\"fields\":[{\"key\":\"a\",\"type\":\"string\",\"when\":[{\"key\":\"b\",\"op\":\"eq\",\"value\":\"x\"}]},{\"key\":\"b\",\"type\":\"string\"}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"title\":\"T\",\"fields\":[{\"key\":\"b\",\"type\":\"boolean\"},{\"key\":\"a\",\"type\":\"string\",\"when\":[{\"key\":\"b\",\"op\":\"eq\",\"value\":\"x\"}]}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"title\":\"T\",\"fields\":[{\"key\":\"n\",\"type\":\"number\"},{\"key\":\"a\",\"type\":\"string\",\"when\":[{\"key\":\"n\",\"op\":\"eq\",\"value\":\"x\"}]}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"title\":\"T\",\"fields\":[{\"key\":\"s\",\"type\":\"string\",\"options\":[{\"value\":\"x\",\"label\":\"X\"}]},{\"key\":\"a\",\"type\":\"string\",\"when\":[{\"key\":\"s\",\"op\":\"eq\",\"value\":\"y\"}]}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"title\":\"T\",\"fields\":[{\"key\":\"ext\",\"type\":\"external\",\"url\":\"https://example.com\"},{\"key\":\"a\",\"type\":\"string\",\"when\":[{\"key\":\"ext\",\"op\":\"eq\",\"value\":true}]}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"fields\":[{\"key\":\"a\",\"type\":\"string\"}]}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_form_reply() {
+    str_println(sh_s("CASE form_reply"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"frm_1\",\"title\":\"T\",\"fields\":[{\"key\":\"name\",\"type\":\"string\",\"required\":true,\"minLength\":2,\"maxLength\":4},{\"key\":\"age\",\"type\":\"integer\",\"minimum\":0,\"maximum\":150},{\"key\":\"ok\",\"type\":\"boolean\"},{\"key\":\"tags\",\"type\":\"multiselect\",\"options\":[{\"value\":\"x\",\"label\":\"X\"},{\"value\":\"y\",\"label\":\"Y\"}],\"minItems\":1,\"maxItems\":2}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"age\":3}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"name\":\"a\",\"age\":3}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"name\":\"abcde\",\"age\":3}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"name\":\"ab\",\"age\":-1}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"name\":\"ab\",\"age\":151}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"name\":\"ab\",\"age\":2.5}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"name\":\"ab\",\"age\":\"3\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"name\":\"ab\",\"ok\":\"yes\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"name\":\"ab\",\"tags\":[]}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"name\":\"ab\",\"tags\":[\"x\",\"y\",\"x\"]}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"name\":\"ab\",\"tags\":[\"z\"]}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"name\":\"ab\",\"bogus\":1}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"name\":\"ab\",\"age\":3,\"ok\":true,\"tags\":[\"x\"]}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"name\":\"ab\"}}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.get"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_form_reply_formats() {
+    str_println(sh_s("CASE form_reply_formats"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_pattern(&wa, sh_s("^[a-z]+$"), sh_s("ABC"), 1);
+    h_pattern(&wa, sh_s("^[a-z]+$"), sh_s("abc"), 0);
+    h_pattern(&wa, sh_s("["), sh_s("x"), 2);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"frm_1\",\"title\":\"T\",\"fields\":[{\"key\":\"email\",\"type\":\"string\",\"format\":\"email\"},{\"key\":\"uri\",\"type\":\"string\",\"format\":\"uri\"},{\"key\":\"date\",\"type\":\"string\",\"format\":\"date\"},{\"key\":\"dt\",\"type\":\"string\",\"format\":\"date-time\"},{\"key\":\"code\",\"type\":\"string\",\"pattern\":\"^[a-z]+$\"},{\"key\":\"bad\",\"type\":\"string\",\"pattern\":\"[\"}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"email\":\"not-an-email\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"email\":\"a@b\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"uri\":\"no scheme\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"date\":\"2023-02-29\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"date\":\"2023-2-09\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"dt\":\"2023-01-01\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"code\":\"ABC\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"bad\":\"x\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"email\":\"a@b.co\",\"uri\":\"https://x.y/z\",\"date\":\"2024-02-29\",\"dt\":\"2024-02-29T10:00:00\",\"code\":\"abc\"}}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_form_reply_when() {
+    str_println(sh_s("CASE form_reply_when"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"frm_1\",\"title\":\"T\",\"fields\":[{\"key\":\"kind\",\"type\":\"string\",\"options\":[{\"value\":\"a\",\"label\":\"A\"},{\"value\":\"b\",\"label\":\"B\"}]},{\"key\":\"detail\",\"type\":\"string\",\"required\":true,\"when\":[{\"key\":\"kind\",\"op\":\"eq\",\"value\":\"a\"}]},{\"key\":\"ext\",\"type\":\"external\",\"url\":\"https://example.com\"}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"kind\":\"b\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"kind\":\"a\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"kind\":\"b\",\"detail\":\"x\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"kind\":\"a\",\"detail\":\"x\",\"ext\":false}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), sh_s("{\"answer\":{\"kind\":\"a\",\"detail\":\"x\",\"ext\":true}}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.get"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_form_cancel() {
+    str_println(sh_s("CASE form_cancel"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"frm_1\",\"title\":\"T\",\"fields\":[{\"key\":\"a\",\"type\":\"string\"}]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"frm_2\",\"title\":\"T\",\"fields\":[{\"key\":\"a\",\"type\":\"string\"}]}"));
+    let cancel_req: ShReq = h_req(h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")), h_pairs1(sh_s("message"), sh_s("no thanks")), Vec::new(), sh_s(""));
+    h_call(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.cancel"), &cancel_req);
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.cancel"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.cancel"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_2")));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_2")), sh_s("{\"answer\":{\"a\":\"x\"}}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.get"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_1")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.get"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("formID"), sh_s("frm_2")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.list"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_permission_create() {
+    str_println(sh_s("CASE permission_create"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_agents(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"read\",\"resources\":[\"a.txt\"]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"edit\",\"resources\":[\"a.txt\"]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"bash\",\"resources\":[\"ls -la\"]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"webfetch\",\"resources\":[\"https://x.y\"]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"resources\":[\"a.txt\"]}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.list"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.get"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("requestID"), sh_s("per_00000000000000000000000003")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.get"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("requestID"), sh_s("per_nope")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_permission_session_rules() {
+    str_println(sh_s("CASE permission_session_rules"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_agents(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_seed_permissions(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), sh_s("[{\"action\":\"read\",\"resource\":\"/tmp/*\",\"effect\":\"deny\"},{\"action\":\"bash\",\"resource\":\"ls *\",\"effect\":\"allow\"}]"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"read\",\"resources\":[\"/tmp/x.txt\"]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"read\",\"resources\":[\"/etc/x.txt\"]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"bash\",\"resources\":[\"ls -la\"]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"bash\",\"resources\":[\"rm -rf /\"]}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_permission_saved_managed() {
+    str_println(sh_s("CASE permission_saved_managed"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    wb.ctx_project_id = sh_s("proj1");
+    h_seed_agents(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_seed_saved(&wc, &wd, &wt, &wa, &wb, sh_s("[{\"projectID\":\"proj1\",\"action\":\"bash\",\"resource\":\"ls *\"},{\"projectID\":\"other\",\"action\":\"bash\",\"resource\":\"rm *\"}]"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"bash\",\"resources\":[\"ls -la\"]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"bash\",\"resources\":[\"rm -rf /\"]}"));
+    h_seed_policies(&wc, &wd, &wt, &wa, &wb, sh_s("[{\"action\":\"tool.use\",\"resource\":\"bash\",\"effect\":\"deny\",\"message\":\"No bash\"}]"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"bash\",\"resources\":[\"ls -la\"]}"));
+    h_seed_policies(&wc, &wd, &wt, &wa, &wb, sh_s("[{\"action\":\"experimental.tool.auto\",\"resource\":\"bash\",\"effect\":\"deny\"}]"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"bash\",\"resources\":[\"ls -la\"],\"save\":[\"ls *\"]}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.list"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_seed_policies(&wc, &wd, &wt, &wa, &wb, sh_s("[{\"action\":\"experimental.permission.save\",\"resource\":\"bash:ls *\",\"effect\":\"deny\"}]"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"bash\",\"resources\":[\"ls -la\"],\"save\":[\"ls *\"]}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.list"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_permission_metadata() {
+    str_println(sh_s("CASE permission_metadata"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_agents(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"per_custom\",\"action\":\"webfetch\",\"resources\":[\"https://x.y\"],\"metadata\":{\"timeout\":\"5\",\"command\":\"curl\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"per_custom\",\"action\":\"webfetch\",\"resources\":[\"https://x.y\"]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"action\":\"edit\",\"resources\":[\"a.txt\"],\"source\":{\"type\":\"tool\",\"messageID\":\"msg_1\",\"id\":\"call1\"},\"metadata\":{\"files\":[{\"file\":\"a.txt\",\"patch\":\"@@\",\"additions\":1,\"deletions\":0,\"status\":\"modified\"}]}}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.list"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_permission_reply() {
+    str_println(sh_s("CASE permission_reply"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_agents(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_b"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"per_1\",\"action\":\"bash\",\"resources\":[\"a.txt\"],\"save\":[\"*.txt\"]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"per_2\",\"action\":\"bash\",\"resources\":[\"b.txt\"]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_b")), sh_s("{\"id\":\"per_3\",\"action\":\"bash\",\"resources\":[\"c.txt\"]}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("requestID"), sh_s("per_1")), sh_s("{\"decision\":\"always\"}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.list"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.list"), h_pairs1(sh_s("sessionID"), sh_s("ses_b")));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"per_4\",\"action\":\"bash\",\"resources\":[\"d.txt\"],\"source\":{\"type\":\"tool\",\"messageID\":\"msg_9\",\"id\":\"c1\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"per_5\",\"action\":\"bash\",\"resources\":[\"e.txt\"],\"source\":{\"type\":\"tool\",\"messageID\":\"msg_9\",\"id\":\"c2\"}}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("requestID"), sh_s("per_4")), sh_s("{\"decision\":\"reject\",\"message\":\"no\"}"));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.list"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_b"), sh_s("requestID"), sh_s("per_3")), sh_s("{\"decision\":\"once\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_b"), sh_s("requestID"), sh_s("per_3")), sh_s("{\"decision\":\"once\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.reply"), h_pairs2(sh_s("sessionID"), sh_s("ses_a"), sh_s("requestID"), sh_s("per_nope")), sh_s("{\"decision\":\"bogus\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.reply"), h_pairs1(sh_s("requestID"), sh_s("per_3")), sh_s("{\"decision\":\"once\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.permission.reply"), h_pairs2(sh_s("sessionID"), sh_s("bogus"), sh_s("requestID"), sh_s("per_3")), sh_s("{\"decision\":\"once\"}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_active_interrupt_wait() {
+    str_println(sh_s("CASE active_interrupt_wait"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_a"), None, None, None, None, None, None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_b"), None, None, None, None, None, None);
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_c"), None, None, None, None, None, None);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.form.create"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), sh_s("{\"id\":\"frm_1\",\"title\":\"T\",\"fields\":[{\"key\":\"a\",\"type\":\"string\"}]}"));
+    h_mark_exec_active(&wt, sh_s("ses_a"));
+    h_mark_deep_active(&wt, sh_s("ses_b"));
+    let empty_req: ShReq = h_req(Vec::new(), Vec::new(), Vec::new(), sh_s(""));
+    h_call(&wc, &wd, &wt, &wa, &wb, sh_s("session.active"), &empty_req);
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.interrupt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.interrupt"), h_pairs1(sh_s("sessionID"), sh_s("ses_b")), h_pairs1(sh_s("resume"), sh_s("false")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("session.interrupt"), h_pairs1(sh_s("sessionID"), sh_s("ses_c")));
+    h_call_pq(&wc, &wd, &wt, &wa, &wb, sh_s("session.interrupt"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")), h_pairs1(sh_s("resume"), sh_s("maybe")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("experimental.session.wait"), h_pairs1(sh_s("sessionID"), sh_s("ses_a")));
+    h_call_p(&wc, &wd, &wt, &wa, &wb, sh_s("experimental.session.wait"), h_pairs1(sh_s("sessionID"), sh_s("ses_missing")));
+    h_call(&wc, &wd, &wt, &wa, &wb, sh_s("session.active"), &empty_req);
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn case_closed_session() {
+    str_println(sh_s("CASE closed_session"));
+    let wc: ShCore = sh_core_new();
+    let wd: ShCoreB = sh_core_b_new();
+    let wt: ShTables = sh_tables_new();
+    let wa: ShScriptsA = sh_scripts_a_new();
+    let wb: ShScriptsB = sh_scripts_b_new();
+    h_seed_world(&wc, &wd, &wt, &wa, &wb);
+    h_seed_closed(&wc, &wd, &wt, &wa, &wb);
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_closed")), sh_s("{\"text\":\"hi\"}"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.compact"), h_pairs1(sh_s("sessionID"), sh_s("ses_closed")), sh_s("{}"));
+    h_mark_stopping(&wt, sh_s("ses_closed"));
+    h_seed_session(&wc, &wd, &wt, &wa, &wb, sh_s("ses_stop"), None, None, None, None, None, None);
+    h_mark_stopping(&wt, sh_s("ses_stop"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_stop")), sh_s("{\"text\":\"hi\"}"));
+    h_unmark_stopping(&wt, sh_s("ses_stop"));
+    h_call_pb(&wc, &wd, &wt, &wa, &wb, sh_s("session.prompt"), h_pairs1(sh_s("sessionID"), sh_s("ses_stop")), sh_s("{\"text\":\"hi\"}"));
+    h_case_end(&wc, &wd, &wt, &wa, &wb);
+}
+
+fn main() -> i64 {
+    case_server_info();
+    case_create_basic();
+    case_create_parent();
+    case_create_location();
+    case_create_fields();
+    case_get_basic();
+    case_list_basic();
+    case_list_cursor();
+    case_list_errors();
+    case_list_filters();
+    case_update_basic();
+    case_remove_basic();
+    case_switch_agent_model();
+    case_prompt_basic();
+    case_prompt_idempotent();
+    case_prompt_errors();
+    case_prompt_attachments();
+    case_messages_basic();
+    case_messages_cursor();
+    case_messages_errors();
+    case_fork_basic();
+    case_fork_title();
+    case_move_basic();
+    case_move_children();
+    case_move_active();
+    case_compact_basic();
+    case_revert_stage();
+    case_revert_stage_files_false();
+    case_revert_stage_no_service();
+    case_revert_clear_commit();
+    case_revert_busy();
+    case_inbox_ops();
+    case_form_create_list();
+    case_form_create_invalid();
+    case_form_reply();
+    case_form_reply_formats();
+    case_form_reply_when();
+    case_form_cancel();
+    case_permission_create();
+    case_permission_session_rules();
+    case_permission_saved_managed();
+    case_permission_metadata();
+    case_permission_reply();
+    case_active_interrupt_wait();
+    case_closed_session();
+    str_println(sh_s("DONE"));
+    return 0;
+}
